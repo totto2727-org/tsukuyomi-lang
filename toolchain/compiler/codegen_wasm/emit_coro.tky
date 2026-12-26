@@ -1,0 +1,1306 @@
+-- Stackless continuation-frame emission for Wasm (wasm-jspi and wasm-cm).
+-- Lowers @mir_coro.CoroFn state machines to <sym>_coro_create, <sym>_coro_resume,
+-- <sym>_coro_drop, and boxed entry wrappers delegating to coro.driveSync.
+
+record CoroSymInfo {
+  symbol : String,
+  isClosure : Bool,
+  createFidx : Int,
+  resumeFidx : Int,
+  dropFidx : Int,
+  resumeTab : Int,
+  dropTab : Int,
+  closTab : Int
+}
+
+fn coroPlanActive : @mir_coro.CoroProgramPlan -> Bool with { Mut }
+fn coroPlanActive plan =
+  @mutableMap.len plan.coroFns > 0 || @mutableMap.len plan.coroClosures > 0
+
+fn buildCoroEnvMap : List @mir_coro.CoroEnvSlot -> Int -> MutableMap String Int -> Unit with { Mut }
+fn buildCoroEnvMap xs i out =
+  if i >= @list.len xs then ()
+  else
+    let e = @wcore.mirListItem xs i
+    let _ = @mutableMap.set out e.envName e.slotIdx
+    buildCoroEnvMap xs (i + 1) out
+
+fn buildResumeDstArr : List @mir_coro.CoroState -> Int -> MutableArray Int -> Unit with { Mut }
+fn buildResumeDstArr states i out =
+  if i >= @list.len states then ()
+  else
+    let s = @wcore.mirListItem states i
+    let _ =
+      match s.term with
+        | @mir_coro.CtSuspend _ dstLocal resumeState _ ->
+          if resumeState >= 0 && resumeState < @mutableArray.len out then
+            @wcore.writeEmitterSlot out resumeState dstLocal
+          else ()
+        | _ -> ()
+    buildResumeDstArr states (i + 1) out
+
+fn coroHasSelfTail : List @mir_coro.CoroState -> Int -> Bool
+fn coroHasSelfTail states i =
+  if i >= @list.len states then false
+  else
+    match (@wcore.mirListItem states i).term with
+      | @mir_coro.CtSelfTailCall _ -> true
+      | _ -> coroHasSelfTail states (i + 1)
+
+fn scanCoroFrameStmts : List @mir_coro.CoroState -> Int -> MutableArray String -> Ref -> Ref -> Ref -> Unit with { Mut }
+fn scanCoroFrameStmts states i envNames maxArr hasSimd maxSimd =
+  if i >= @list.len states then ()
+  else
+    let s = @wcore.mirListItem states i
+    let _ = scanFrameStmts s.stmts 0 (@list.len s.stmts) envNames maxArr hasSimd maxSimd
+    let _ =
+      match s.term with
+        | @mir_coro.CtSuspend kind _ _ _ ->
+          match kind with
+            | @mir_coro.CsBlockingBoundary st ->
+              scanFrameStmts [st] 0 1 envNames maxArr hasSimd maxSimd
+            | @mir_coro.CsCallClosure _ args _ _ ->
+              if @list.len args > @ref.get maxArr then @ref.set maxArr (@list.len args) else ()
+            | _ -> ()
+        | _ -> ()
+    scanCoroFrameStmts states (i + 1) envNames maxArr hasSimd maxSimd
+
+fn computeCoroScratchPlan : @mir_coro.CoroFn -> FramePlan with { Mut }
+fn computeCoroScratchPlan cf =
+  let envNames = @mutableArray.new ()
+  let maxArr = @ref.new (if cf.paramCount > 4 then cf.paramCount else 4)
+  let hasSimd = @ref.new (if @list.len cf.simdLocalTys > 0 then 1 else 0)
+  let maxSimd = @ref.new 64
+  let _ = scanSimdLocalListBytes cf.simdLocalTys 0 (@list.len cf.simdLocalTys) maxSimd
+  let _ = scanCoroFrameStmts cf.states 0 envNames maxArr hasSimd maxSimd
+  let cursor = @ref.new (16 + @ref.get maxArr * 16)
+  let simdScratchOff =
+    if @ref.get hasSimd > 0 then
+      let c = ((@ref.get cursor + 15) / 16) * 16
+      let stride = ((@ref.get maxSimd + 15) / 16) * 16
+      let _ = @ref.set cursor (c + stride * 4)
+      c
+    else (-1)
+  let total = ((@ref.get cursor + 15) / 16) * 16
+  FramePlan { envOffsets = @mutableMap.new (), simdScratchOff = simdScratchOff, totalSize = total }
+
+fn buildCoroParamTypes : Int -> Int -> MutableArray Int -> List Int with { Mut }
+fn buildCoroParamTypes i n acc =
+  if i >= n then @mutableArray.toList acc
+  else
+    let _ = @mutableArray.push acc (@wcore.vtI32 ())
+    let _ = @mutableArray.push acc (@wcore.vtI64 ())
+    buildCoroParamTypes (i + 1) n acc
+
+fn declareCoroFnMap : @wcore.WasmMod -> MutableMap String @mir_coro.CoroFn -> List String -> Int -> Bool -> MutableMap String Int -> MutableMap String CoroSymInfo -> Unit with { Mut }
+fn declareCoroFnMap m cmap keys i isClos closTabIdx out =
+  if i >= @list.len keys then ()
+  else
+    let sym = @wcore.mirListItem keys i
+    let cf = @mutableMap.getOr cmap sym (emptyDummyCoroFn ())
+    let i32 = @wcore.vtI32 ()
+    let i64 = @wcore.vtI64 ()
+    let createFidx =
+      if isClos then @wcore.declareFunc m [i32, i32, i32, i32] [i32]
+      else
+        let pvec = @mutableArray.new ()
+        let _ = @mutableArray.push pvec i32
+        @wcore.declareFunc m (buildCoroParamTypes 0 cf.paramCount pvec) [i32]
+    let resumeFidx = @wcore.declareFunc m [i32, i32, i32, i64, i32, i32] [i32]
+    let dropFidx = @wcore.declareFunc m [i32] []
+    let resumeTab = @wcore.addTableFunc m resumeFidx
+    let dropTab = @wcore.addTableFunc m dropFidx
+    let cTab = if isClos then @mutableMap.getOr closTabIdx sym (-1) else (-1)
+    let _ = @mutableMap.set out sym (CoroSymInfo {
+      symbol = sym, isClosure = isClos,
+      createFidx = createFidx, resumeFidx = resumeFidx, dropFidx = dropFidx,
+      resumeTab = resumeTab, dropTab = dropTab, closTab = cTab
+    })
+    declareCoroFnMap m cmap keys (i + 1) isClos closTabIdx out
+
+fn emptyDummyCoroFn : Unit -> @mir_coro.CoroFn
+fn emptyDummyCoroFn () =
+  @mir_coro.CoroFn {
+    symbol = "", isClosure = false, captureCount = 0, paramCount = 0, localsCount = 0,
+    frameSlots = [], frameSlotCount = 0, frameSlotLocals = [],
+    paramSlots = [], captureSlots = [], envSlots = [], simdLocalTys = [],
+    states = [], entryState = 0, hasBlockingBoundary = false
+  }
+
+fn emptyDummyCoroInfo : Unit -> CoroSymInfo
+fn emptyDummyCoroInfo () =
+  CoroSymInfo {
+    symbol = "", isClosure = false, createFidx = (-1), resumeFidx = (-1),
+    dropFidx = (-1), resumeTab = (-1), dropTab = (-1), closTab = (-1)
+  }
+
+fn declareCoroSymbols : @wcore.WasmMod -> @mir_coro.CoroProgramPlan -> MutableMap String Int -> (MutableMap String CoroSymInfo, MutableMap String CoroSymInfo) with { Mut }
+fn declareCoroSymbols m plan closTabIdx =
+  let fnInfos = @mutableMap.new ()
+  let closInfos = @mutableMap.new ()
+  let _ = declareCoroFnMap m plan.coroFns (@mutableMap.keys plan.coroFns) 0 false closTabIdx fnInfos
+  let _ = declareCoroFnMap m plan.coroClosures (@mutableMap.keys plan.coroClosures) 0 true closTabIdx closInfos
+  (fnInfos, closInfos)
+
+fn emitCoroStoreCaptures : @wcore.FuncBuf -> @wcore.WasmRt -> Int -> List Int -> Int -> Unit with { Mut }
+fn emitCoroStoreCaptures fb rt frame capSlots i =
+  if i >= @list.len capSlots then ()
+  else
+    let sl = @wcore.mirListItem capSlots i
+    let _ =
+      if sl >= 0 then
+        let off = 32 + sl * 16
+        let srcOff = i * 16
+        let _ = @wcore.localGet fb 1
+        let _ = @wcore.i32Load fb 2 srcOff
+        let _ = @wcore.localGet fb 1
+        let _ = @wcore.i64Load fb 3 (srcOff + 8)
+        let _ = @wcore.callFn fb rt.retain
+        let _ = @wcore.localGet fb frame
+        let _ = @wcore.localGet fb 1
+        let _ = @wcore.i32Load fb 2 srcOff
+        let _ = @wcore.i32Store fb 2 off
+        let _ = @wcore.localGet fb frame
+        let _ = @wcore.localGet fb 1
+        let _ = @wcore.i64Load fb 3 (srcOff + 8)
+        @wcore.i64Store fb 3 (off + 8)
+      else ()
+    emitCoroStoreCaptures fb rt frame capSlots (i + 1)
+
+fn emitCoroStoreParamsDirect : @wcore.FuncBuf -> @wcore.WasmRt -> Int -> List Int -> Int -> Unit with { Mut }
+fn emitCoroStoreParamsDirect fb rt frame paramSlots i =
+  if i >= @list.len paramSlots then ()
+  else
+    let sl = @wcore.mirListItem paramSlots i
+    let _ =
+      if sl >= 0 then
+        let off = 32 + sl * 16
+        let _ = @wcore.localGet fb (1 + i * 2)
+        let _ = @wcore.localGet fb (2 + i * 2)
+        let _ = @wcore.callFn fb rt.retain
+        let _ = @wcore.localGet fb frame
+        let _ = @wcore.localGet fb (1 + i * 2)
+        let _ = @wcore.i32Store fb 2 off
+        let _ = @wcore.localGet fb frame
+        let _ = @wcore.localGet fb (2 + i * 2)
+        @wcore.i64Store fb 3 (off + 8)
+      else ()
+    emitCoroStoreParamsDirect fb rt frame paramSlots (i + 1)
+
+fn emitCoroStoreParamsClos : @wcore.FuncBuf -> @wcore.WasmRt -> Int -> List Int -> Int -> Unit with { Mut }
+fn emitCoroStoreParamsClos fb rt frame paramSlots i =
+  if i >= @list.len paramSlots then ()
+  else
+    let sl = @wcore.mirListItem paramSlots i
+    let _ =
+      if sl >= 0 then
+        let off = 32 + sl * 16
+        let srcOff = i * 16
+        let _ = @wcore.i32Const fb i
+        let _ = @wcore.localGet fb 2
+        let _ = @wcore.op fb 72
+        let _ = @wcore.ifEmpty fb
+        let _ = @wcore.localGet fb 3
+        let _ = @wcore.i32Load fb 2 srcOff
+        let _ = @wcore.localGet fb 3
+        let _ = @wcore.i64Load fb 3 (srcOff + 8)
+        let _ = @wcore.callFn fb rt.retain
+        let _ = @wcore.localGet fb frame
+        let _ = @wcore.localGet fb 3
+        let _ = @wcore.i32Load fb 2 srcOff
+        let _ = @wcore.i32Store fb 2 off
+        let _ = @wcore.localGet fb frame
+        let _ = @wcore.localGet fb 3
+        let _ = @wcore.i64Load fb 3 (srcOff + 8)
+        let _ = @wcore.i64Store fb 3 (off + 8)
+        @wcore.endOp fb
+      else ()
+    emitCoroStoreParamsClos fb rt frame paramSlots (i + 1)
+
+fn emitCoroCreate : @wcore.WasmMod -> @wcore.WasmRt -> @wcore.WasmCoroRt -> @mir_coro.CoroFn -> CoroSymInfo -> Unit with { Mut }
+fn emitCoroCreate m rt coro cf info =
+  let nParams = if info.isClosure then 4 else 1 + cf.paramCount * 2
+  let fb = @wcore.newFuncBuf nParams
+  let frame = @wcore.addLocal fb (@wcore.vtI32 ())
+  let extra = @wcore.addLocal fb (@wcore.vtI32 ())
+  let _ = @wcore.i32Const fb info.resumeTab
+  let _ = @wcore.i32Const fb info.dropTab
+  let _ = @wcore.localGet fb 0
+  let _ = @wcore.i32Const fb cf.frameSlotCount
+  let _ = @wcore.callFn fb coro.frameAlloc
+  let _ = @wcore.localSet fb frame
+  let nEnv = @list.len cf.envSlots
+  let _ =
+    if nEnv > 0 then
+      let _ = @wcore.i32Const fb (nEnv * 4)
+      let _ = @wcore.i32Const fb 8
+      let _ = @wcore.callFn fb rt.allocRaw
+      let _ = @wcore.localTee fb extra
+      let _ = @wcore.i32Const fb (nEnv * 4)
+      let _ = @wcore.callFn fb rt.memzero
+      let _ = @wcore.localGet fb frame
+      let _ = @wcore.localGet fb extra
+      @wcore.i32Store fb 2 28
+    else ()
+  let _ =
+    if info.isClosure then
+      let _ = emitCoroStoreCaptures fb rt frame cf.captureSlots 0
+      emitCoroStoreParamsClos fb rt frame cf.paramSlots 0
+    else
+      emitCoroStoreParamsDirect fb rt frame cf.paramSlots 0
+  let _ = @wcore.localGet fb frame
+  let _ = @wcore.i32Const fb cf.entryState
+  let _ = @wcore.i32Store fb 2 16
+  let _ = @wcore.localGet fb frame
+  @wcore.defineFunc m info.createFidx fb
+
+fn emitCoroDropSlots : @wcore.FuncBuf -> @wcore.WasmRt -> Int -> Int -> Unit with { Mut }
+fn emitCoroDropSlots fb rt slotCount i =
+  if i >= slotCount then ()
+  else
+    let off = 32 + i * 16
+    let _ = @wcore.localGet fb 0
+    let _ = @wcore.i32Load fb 2 off
+    let _ = @wcore.localGet fb 0
+    let _ = @wcore.i64Load fb 3 (off + 8)
+    let _ = @wcore.callFn fb rt.release
+    let _ = @wcore.localGet fb 0
+    let _ = @wcore.i32Const fb 0
+    let _ = @wcore.i32Store fb 2 off
+    let _ = @wcore.localGet fb 0
+    let _ = @wcore.i64Const fb 0
+    let _ = @wcore.i64Store fb 3 (off + 8)
+    emitCoroDropSlots fb rt slotCount (i + 1)
+
+fn emitCoroDrop : @wcore.WasmMod -> @wcore.WasmRt -> @mir_coro.CoroFn -> CoroSymInfo -> Unit with { Mut }
+fn emitCoroDrop m rt cf info =
+  let fb = @wcore.newFuncBuf 1
+  let nEnv = @list.len cf.envSlots
+  let _ =
+    if nEnv > 0 then
+      let extra = @wcore.addLocal fb (@wcore.vtI32 ())
+      let k = @wcore.addLocal fb (@wcore.vtI32 ())
+      let ptr = @wcore.addLocal fb (@wcore.vtI32 ())
+      let _ = @wcore.localGet fb 0
+      let _ = @wcore.i32Load fb 2 28
+      let _ = @wcore.localTee fb extra
+      let _ = @wcore.i32Const fb 0
+      let _ = @wcore.op fb 71
+      let _ = @wcore.ifEmpty fb
+      let _ = @wcore.i32Const fb 0
+      let _ = @wcore.localSet fb k
+      let d = @wcore.blockEmpty fb
+      let lp = @wcore.loopEmpty fb
+      let _ = @wcore.localGet fb k
+      let _ = @wcore.i32Const fb nEnv
+      let _ = @wcore.op fb 79
+      let _ = @wcore.brIfTo fb d
+      let _ = @wcore.localGet fb extra
+      let _ = @wcore.localGet fb k
+      let _ = @wcore.i32Const fb 4
+      let _ = @wcore.op fb 108
+      let _ = @wcore.op fb 106
+      let _ = @wcore.i32Load fb 2 0
+      let _ = @wcore.localTee fb ptr
+      let _ = @wcore.i32Const fb 0
+      let _ = @wcore.op fb 71
+      let _ = @wcore.ifEmpty fb
+      let _ = @wcore.localGet fb ptr
+      let _ = @wcore.callFn fb rt.freeRaw
+      let _ = @wcore.endOp fb
+      let _ = @wcore.localGet fb k
+      let _ = @wcore.i32Const fb 1
+      let _ = @wcore.op fb 106
+      let _ = @wcore.localSet fb k
+      let _ = @wcore.brTo fb lp
+      let _ = @wcore.endOp fb
+      let _ = @wcore.endOp fb
+      let _ = @wcore.localGet fb extra
+      let _ = @wcore.callFn fb rt.freeRaw
+      let _ = @wcore.localGet fb 0
+      let _ = @wcore.i32Const fb 0
+      let _ = @wcore.i32Store fb 2 28
+      @wcore.endOp fb
+    else ()
+  let _ = emitCoroDropSlots fb rt cf.frameSlotCount 0
+  @wcore.defineFunc m info.dropFidx fb
+
+fn initRcAllMayObj : Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn initRcAllMayObj i n arr =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push arr (rcMayObj ())
+    initRcAllMayObj (i + 1) n arr
+
+fn initIntArr : Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn initIntArr i n val arr =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push arr val
+    initIntArr (i + 1) n val arr
+
+fn emitCoroReleaseAllLocals : WasmEmit -> Int -> Unit with { Mut }
+fn emitCoroReleaseAllLocals e i =
+  if i >= @mutableArray.len e.vTag then ()
+  else
+    let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag i)
+    let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal i)
+    let _ = @wcore.callFn e.fb e.rt.release
+    let _ = @wcore.i32Const e.fb 0
+    let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.vTag i)
+    let _ = @wcore.i64Const e.fb 0
+    let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.vVal i)
+    emitCoroReleaseAllLocals e (i + 1)
+
+fn emitCoroLoadLiveSlots : WasmEmit -> List Int -> List Int -> Int -> Unit with { Mut }
+fn emitCoroLoadLiveSlots e slotLocals live i =
+  if i >= @list.len live then ()
+  else
+    let sl = @wcore.mirListItem live i
+    let lid = if sl >= 0 && sl < @list.len slotLocals then @wcore.mirListItem slotLocals sl else (-1)
+    let _ =
+      if lid >= 0 && lid < @mutableArray.len e.vTag then
+        let off = 32 + sl * 16
+        let _ = @wcore.localGet e.fb 1
+        let _ = @wcore.i32Load e.fb 2 off
+        let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.vTag lid)
+        let _ = @wcore.localGet e.fb 1
+        let _ = @wcore.i64Load e.fb 3 (off + 8)
+        let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.vVal lid)
+        let _ = @wcore.localGet e.fb 1
+        let _ = @wcore.i32Const e.fb 0
+        let _ = @wcore.i32Store e.fb 2 off
+        let _ = @wcore.localGet e.fb 1
+        let _ = @wcore.i64Const e.fb 0
+        @wcore.i64Store e.fb 3 (off + 8)
+      else ()
+    emitCoroLoadLiveSlots e slotLocals live (i + 1)
+
+fn emitCoroDropSlotListFromLocals : WasmEmit -> List Int -> List Int -> Int -> Int -> Unit with { Mut }
+fn emitCoroDropSlotListFromLocals e slotLocals dropSlots skipLocal i =
+  if i >= @list.len dropSlots then ()
+  else
+    let sl = @wcore.mirListItem dropSlots i
+    let lid = if sl >= 0 && sl < @list.len slotLocals then @wcore.mirListItem slotLocals sl else (-1)
+    let _ =
+      if lid >= 0 && lid != skipLocal && lid < @mutableArray.len e.vTag then
+        let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag lid)
+        let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal lid)
+        let _ = @wcore.callFn e.fb e.rt.release
+        let _ = @wcore.i32Const e.fb 0
+        let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.vTag lid)
+        let _ = @wcore.i64Const e.fb 0
+        @wcore.localSet e.fb (@wcore.emitterSlot e.vVal lid)
+      else ()
+    emitCoroDropSlotListFromLocals e slotLocals dropSlots skipLocal (i + 1)
+
+fn emitCoroSaveLiveAndPark : WasmEmit -> @mir_coro.CoroFn -> Int -> Int -> Unit with { Mut }
+fn emitCoroSaveLiveAndPark e cf resumeState parkStatus =
+  let s = @wcore.mirListItem cf.states resumeState
+  let live = s.liveAtSuspend
+  let _ = emitCoroSaveLiveLoop e cf.frameSlotLocals live 0
+  let keep = @mutableArray.new ()
+  let _ = initIntArr 0 cf.localsCount 0 keep
+  let _ = markKeepLocals cf.frameSlotLocals live 0 keep
+  let _ = emitCoroReleaseDeadLocals e keep 0
+  let _ = @wcore.localGet e.fb 1
+  let _ = @wcore.i32Const e.fb resumeState
+  let _ = @wcore.i32Store e.fb 2 16
+  let _ = @wcore.localGet e.fb 0
+  let _ = @wcore.localGet e.fb e.framePtr
+  let _ = @wcore.i32Store e.fb 2 16
+  let _ = @wcore.i32Const e.fb parkStatus
+  @wcore.retOp e.fb
+
+fn emitCoroSaveLiveLoop : WasmEmit -> List Int -> List Int -> Int -> Unit with { Mut }
+fn emitCoroSaveLiveLoop e slotLocals live i =
+  if i >= @list.len live then ()
+  else
+    let sl = @wcore.mirListItem live i
+    let lid = if sl >= 0 && sl < @list.len slotLocals then @wcore.mirListItem slotLocals sl else (-1)
+    let _ =
+      if lid >= 0 && lid < @mutableArray.len e.vTag then
+        let off = 32 + sl * 16
+        let _ = @wcore.localGet e.fb 1
+        let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag lid)
+        let _ = @wcore.i32Store e.fb 2 off
+        let _ = @wcore.localGet e.fb 1
+        let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal lid)
+        let _ = @wcore.i64Store e.fb 3 (off + 8)
+        let _ = @wcore.i32Const e.fb 0
+        let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.vTag lid)
+        let _ = @wcore.i64Const e.fb 0
+        @wcore.localSet e.fb (@wcore.emitterSlot e.vVal lid)
+      else ()
+    emitCoroSaveLiveLoop e slotLocals live (i + 1)
+
+fn markKeepLocals : List Int -> List Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn markKeepLocals slotLocals live i keep =
+  if i >= @list.len live then ()
+  else
+    let sl = @wcore.mirListItem live i
+    let lid = if sl >= 0 && sl < @list.len slotLocals then @wcore.mirListItem slotLocals sl else (-1)
+    let _ = if lid >= 0 && lid < @mutableArray.len keep then @wcore.writeEmitterSlot keep lid 1 else ()
+    markKeepLocals slotLocals live (i + 1) keep
+
+fn emitCoroReleaseDeadLocals : WasmEmit -> MutableArray Int -> Int -> Unit with { Mut }
+fn emitCoroReleaseDeadLocals e keep i =
+  if i >= @mutableArray.len keep then ()
+  else
+    let _ =
+      if @wcore.emitterSlot keep i == 0 then
+        let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag i)
+        let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal i)
+        let _ = @wcore.callFn e.fb e.rt.release
+        let _ = @wcore.i32Const e.fb 0
+        let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.vTag i)
+        let _ = @wcore.i64Const e.fb 0
+        @wcore.localSet e.fb (@wcore.emitterSlot e.vVal i)
+      else ()
+    emitCoroReleaseDeadLocals e keep (i + 1)
+
+fn emitCoroExitWithStatus : WasmEmit -> CoroSymInfo -> Int -> Unit with { Mut }
+fn emitCoroExitWithStatus e info stCode =
+  let _ = emitCoroReleaseAllLocals e 0
+  let _ = @wcore.localGet e.fb 1
+  let _ = @wcore.callFn e.fb info.dropFidx
+  let _ = @wcore.localGet e.fb 0
+  let _ = @wcore.localGet e.fb e.framePtr
+  let _ = @wcore.i32Store e.fb 2 16
+  let _ = @wcore.i32Const e.fb stCode
+  @wcore.retOp e.fb
+
+fn emitCoroTailReplace : WasmEmit -> CoroSymInfo -> Unit with { Mut }
+fn emitCoroTailReplace e info =
+  -- Top of stack has nothing; out_ptr@0 holds newFrame.
+  let _ = @wcore.localGet e.fb 5
+  let _ = @wcore.i32Load e.fb 2 0
+  let _ = @wcore.localGet e.fb 1
+  let _ = @wcore.i32Load e.fb 2 8
+  let _ = @wcore.i32Store e.fb 2 8
+  emitCoroExitWithStatus e info 4
+
+fn emitCoroSyncRetainPtr : WasmEmit -> Int -> Int -> Unit with { Mut }
+fn emitCoroSyncRetainPtr e localId off =
+  -- Bumps ref_count at obj+16 (syncPtr+0) before dropping dead locals
+  let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal localId)
+  let _ = @wcore.op e.fb 167
+  let _ = @wcore.i32Load e.fb 2 16
+  let _ = @wcore.localTee e.fb e.tmpI32
+  let _ = @wcore.localGet e.fb e.tmpI32
+  let _ = @wcore.i32Load e.fb 2 0
+  let _ = @wcore.i32Const e.fb 1
+  let _ = @wcore.op e.fb 106
+  let _ = @wcore.i32Store e.fb 2 0
+  let _ = @wcore.localGet e.fb 5
+  let _ = @wcore.localGet e.fb e.tmpI32
+  @wcore.i32Store e.fb 2 off
+
+fn emitCoroPushChildAndPark : WasmEmit -> @mir_coro.CoroFn -> Int -> Int -> Unit with { Mut }
+fn emitCoroPushChildAndPark e cf childLocal resumeState =
+  let _ = @wcore.localGet e.fb childLocal
+  let _ = @wcore.localGet e.fb 1
+  let _ = @wcore.i32Store e.fb 2 8
+  let _ = @wcore.localGet e.fb 5
+  let _ = @wcore.localGet e.fb childLocal
+  let _ = @wcore.i32Store e.fb 2 0
+  emitCoroSaveLiveAndPark e cf resumeState 3
+
+fn emitCoroSuspend : WasmEmit -> @wcore.WasmCoroRt -> MutableMap String CoroSymInfo -> @mir_coro.CoroFn -> CoroSymInfo -> @mir_coro.CoroSuspendKind -> Int -> Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn emitCoroSuspend e coro fnInfos cf info kind dstLocal resumeState _dropBefore curStateL enteredL stateLoopD =
+  match kind with
+    | @mir_coro.CsCallDirect callee args envVar isTail ->
+      if @mutableMap.has fnInfos callee then
+        let cinfo = @mutableMap.getOr fnInfos callee (emptyDummyCoroInfo ())
+        let tempBoxed = @mutableArray.new ()
+        let _ = emitEnvPtr e envVar
+        let _ = emitPushCallArgsTrack e args 0 (@list.len args) tempBoxed
+        let _ = @wcore.callFn e.fb cinfo.createFidx
+        let _ = @wcore.localSet e.fb e.tmpI32
+        let _ = releaseTempBoxedArgs e tempBoxed 0 (@mutableArray.len tempBoxed)
+        if isTail then
+          let _ = @wcore.localGet e.fb 5
+          let _ = @wcore.localGet e.fb e.tmpI32
+          let _ = @wcore.i32Store e.fb 2 0
+          emitCoroTailReplace e info
+        else
+          emitCoroPushChildAndPark e cf e.tmpI32 resumeState
+      else
+        let _ = emitWasmStmt e (@mir.MCallDirect dstLocal callee args envVar)
+        if isTail then
+          let _ = @wcore.localGet e.fb 5
+          let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag dstLocal)
+          let _ = @wcore.i32Store e.fb 2 0
+          let _ = @wcore.localGet e.fb 5
+          let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal dstLocal)
+          let _ = @wcore.i64Store e.fb 3 8
+          let _ = @wcore.i32Const e.fb 0
+          let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.vTag dstLocal)
+          let _ = @wcore.i64Const e.fb 0
+          let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.vVal dstLocal)
+          emitCoroExitWithStatus e info 0
+        else
+          let _ = @wcore.i32Const e.fb resumeState
+          let _ = @wcore.localSet e.fb curStateL
+          let _ = @wcore.i32Const e.fb 0
+          let _ = @wcore.localSet e.fb enteredL
+          @wcore.brTo e.fb stateLoopD
+    | @mir_coro.CsCallClosure clos args envVar isTail ->
+      let na = @list.len args
+      let _ = emitWriteScratch e args 0 na
+      let _ = @wcore.localGet e.fb 0
+      let _ = emitEnvPtr e envVar
+      let _ = @wcore.localGet e.fb 1
+      let _ = @wcore.i32Const e.fb resumeState
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag clos)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal clos)
+      let _ = @wcore.i32Const e.fb na
+      let _ =
+        if na == 0 then @wcore.i32Const e.fb 0
+        else
+          let _ = @wcore.localGet e.fb e.framePtr
+          let _ = @wcore.i32Const e.fb 16
+          @wcore.op e.fb 106
+      let _ =
+        if isTail then @wcore.localGet e.fb 5
+        else @wcore.localGet e.fb e.framePtr
+      let _ = @wcore.callFn e.fb coro.callClosOrPush
+      let _ = @wcore.localTee e.fb e.stLocal
+      let _ = @wcore.i32Const e.fb 3
+      let _ = @wcore.op e.fb 70
+      let _ = @wcore.ifEmpty e.fb
+      let _ =
+        if isTail then emitCoroTailReplace e info
+        else
+          let _ = @wcore.localGet e.fb 5
+          let _ = @wcore.localGet e.fb e.framePtr
+          let _ = @wcore.i32Load e.fb 2 0
+          let _ = @wcore.i32Store e.fb 2 0
+          emitCoroSaveLiveAndPark e cf resumeState 3
+      let _ = @wcore.endOp e.fb
+      if isTail then
+        let _ = emitCoroReleaseAllLocals e 0
+        let _ = @wcore.localGet e.fb 1
+        let _ = @wcore.callFn e.fb info.dropFidx
+        let _ = @wcore.localGet e.fb 0
+        let _ = @wcore.localGet e.fb e.framePtr
+        let _ = @wcore.i32Store e.fb 2 16
+        let _ = @wcore.localGet e.fb e.stLocal
+        @wcore.retOp e.fb
+      else
+        let _ = emitCheckSt e dstLocal
+        let _ = @wcore.i32Const e.fb resumeState
+        let _ = @wcore.localSet e.fb curStateL
+        let _ = @wcore.i32Const e.fb 0
+        let _ = @wcore.localSet e.fb enteredL
+        @wcore.brTo e.fb stateLoopD
+    | @mir_coro.CsSleepMs msL ->
+      let _ = @wcore.localGet e.fb 5
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal msL)
+      let _ = @wcore.i64Store e.fb 3 8
+      emitCoroSaveLiveAndPark e cf resumeState 5
+    | @mir_coro.CsYieldNow -> emitCoroSaveLiveAndPark e cf resumeState 6
+    | @mir_coro.CsSafepointYield -> emitCoroSaveLiveAndPark e cf resumeState 6
+    | @mir_coro.CsFiberJoin fibL ->
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal fibL)
+      let _ = @wcore.op e.fb 167
+      let _ = @wcore.i32Load e.fb 2 16
+      let _ = @wcore.localTee e.fb e.tmpI32
+      let _ = @wcore.callFn e.fb coro.fiberRetain
+      let _ = @wcore.localGet e.fb 5
+      let _ = @wcore.localGet e.fb e.tmpI32
+      let _ = @wcore.i32Store e.fb 2 0
+      emitCoroSaveLiveAndPark e cf resumeState 7
+    | @mir_coro.CsDeferredAwait defL ->
+      let _ = emitCoroSyncRetainPtr e defL 0
+      emitCoroSaveLiveAndPark e cf resumeState 8
+    | @mir_coro.CsQueueOffer qL valL ->
+      let _ = emitCoroSyncRetainPtr e qL 0
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag valL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal valL)
+      let _ = @wcore.callFn e.fb e.rt.retain
+      let _ = @wcore.localGet e.fb 5
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag valL)
+      let _ = @wcore.i32Store e.fb 2 4
+      let _ = @wcore.localGet e.fb 5
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal valL)
+      let _ = @wcore.i64Store e.fb 3 8
+      emitCoroSaveLiveAndPark e cf resumeState 9
+    | @mir_coro.CsQueueTake qL ->
+      let _ = emitCoroSyncRetainPtr e qL 0
+      emitCoroSaveLiveAndPark e cf resumeState 10
+    | @mir_coro.CsFiberZip aL bL envVar ->
+      let _ = @wcore.localGet e.fb 1
+      let _ = @wcore.i32Const e.fb resumeState
+      let _ = emitEnvPtr e envVar
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag aL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal aL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag bL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal bL)
+      let _ = @wcore.localGet e.fb 5
+      let _ = @wcore.callFn e.fb coro.combStartZip
+      let _ = @wcore.op e.fb 26
+      emitCoroSaveLiveAndPark e cf resumeState 11
+    | @mir_coro.CsFiberRace aL bL envVar ->
+      let _ = @wcore.localGet e.fb 1
+      let _ = @wcore.i32Const e.fb resumeState
+      let _ = emitEnvPtr e envVar
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag aL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal aL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag bL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal bL)
+      let _ = @wcore.localGet e.fb 5
+      let _ = @wcore.callFn e.fb coro.combStartRace
+      let _ = @wcore.op e.fb 26
+      emitCoroSaveLiveAndPark e cf resumeState 11
+    | @mir_coro.CsFiberAll listL envVar ->
+      let _ = @wcore.localGet e.fb 1
+      let _ = @wcore.i32Const e.fb resumeState
+      let _ = emitEnvPtr e envVar
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag listL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal listL)
+      let _ = @wcore.localGet e.fb 5
+      let _ = @wcore.callFn e.fb coro.combStartAll
+      let _ = @wcore.op e.fb 69
+      let _ = @wcore.ifEmpty e.fb
+      let _ = @wcore.localGet e.fb 5
+      let _ = @wcore.i32Load e.fb 2 0
+      let _ = @wcore.localSet e.fb e.nvTag
+      let _ = @wcore.localGet e.fb 5
+      let _ = @wcore.i64Load e.fb 3 8
+      let _ = @wcore.localSet e.fb e.nvVal
+      let _ = emitCommitNv e dstLocal
+      let _ = @wcore.i32Const e.fb resumeState
+      let _ = @wcore.localSet e.fb curStateL
+      let _ = @wcore.i32Const e.fb 0
+      let _ = @wcore.localSet e.fb enteredL
+      let _ = @wcore.brTo e.fb stateLoopD
+      let _ = @wcore.endOp e.fb
+      emitCoroSaveLiveAndPark e cf resumeState 11
+    | @mir_coro.CsClockTimeout msL thunkL envVar ->
+      let _ = @wcore.localGet e.fb 1
+      let _ = @wcore.i32Const e.fb resumeState
+      let _ = emitEnvPtr e envVar
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal msL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag thunkL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal thunkL)
+      let _ = @wcore.localGet e.fb 5
+      let _ = @wcore.callFn e.fb coro.combStartTimeout
+      let _ = @wcore.op e.fb 26
+      emitCoroSaveLiveAndPark e cf resumeState 11
+    | @mir_coro.CsScheduleRetry schedL thunkL envVar ->
+      let _ = emitEnvPtr e envVar
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag schedL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal schedL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag thunkL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal thunkL)
+      let _ = @wcore.callFn e.fb coro.combScheduleRetryCreate
+      let _ = @wcore.localSet e.fb e.tmpI32
+      emitCoroPushChildAndPark e cf e.tmpI32 resumeState
+    | @mir_coro.CsSemWithPermits semL permL thunkL envVar ->
+      let _ = emitEnvPtr e envVar
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag semL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal semL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal permL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag thunkL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal thunkL)
+      let _ = @wcore.callFn e.fb coro.combSemWithPermitsCreate
+      let _ = @wcore.localSet e.fb e.tmpI32
+      emitCoroPushChildAndPark e cf e.tmpI32 resumeState
+    | @mir_coro.CsScopeAcquireRelease acqL relL useL envVar ->
+      let _ = emitEnvPtr e envVar
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag acqL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal acqL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag relL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal relL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag useL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal useL)
+      let _ = @wcore.callFn e.fb coro.combScopeAcqRelCreate
+      let _ = @wcore.localSet e.fb e.tmpI32
+      emitCoroPushChildAndPark e cf e.tmpI32 resumeState
+    | @mir_coro.CsScopeEnsuring bodyL finL envVar ->
+      let _ = emitEnvPtr e envVar
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag bodyL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal bodyL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag finL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal finL)
+      let _ = @wcore.callFn e.fb coro.combScopeEnsuringCreate
+      let _ = @wcore.localSet e.fb e.tmpI32
+      emitCoroPushChildAndPark e cf e.tmpI32 resumeState
+    | @mir_coro.CsScopeOnInterrupt bodyL intL envVar ->
+      let _ = emitEnvPtr e envVar
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag bodyL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal bodyL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag intL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal intL)
+      let _ = @wcore.callFn e.fb coro.combScopeOnIntCreate
+      let _ = @wcore.localSet e.fb e.tmpI32
+      emitCoroPushChildAndPark e cf e.tmpI32 resumeState
+    | @mir_coro.CsLayerProvide layL bodyL envVar ->
+      let _ = emitEnvPtr e envVar
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag layL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal layL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag bodyL)
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal bodyL)
+      let _ = @wcore.callFn e.fb coro.combLayerProvideCreate
+      let _ = @wcore.localSet e.fb e.tmpI32
+      emitCoroPushChildAndPark e cf e.tmpI32 resumeState
+    | @mir_coro.CsBlockingBoundary stmt ->
+      let _ = emitWasmStmt e stmt
+      let _ = @wcore.i32Const e.fb resumeState
+      let _ = @wcore.localSet e.fb curStateL
+      let _ = @wcore.i32Const e.fb 0
+      let _ = @wcore.localSet e.fb enteredL
+      @wcore.brTo e.fb stateLoopD
+
+fn emitCoroMatchTargets : WasmEmit -> List @mir_coro.CoroMatchTarget -> Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn emitCoroMatchTargets e targets i scrut curStateL enteredL stateLoopD =
+  if i >= @list.len targets then ()
+  else
+    let t = @wcore.mirListItem targets i
+    let _ =
+      match t.cond with
+        | @mir.CondAlways -> @wcore.i32Const e.fb 1
+        | @mir.CondIntEq v ->
+          let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal scrut)
+          let _ = @wcore.i64Const e.fb v
+          @wcore.op e.fb 81
+        | @mir.CondBoolEq b ->
+          let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal scrut)
+          let _ = @wcore.i64Const e.fb (if b then 1 else 0)
+          @wcore.op e.fb 81
+        | @mir.CondStrEq lit ->
+          let off = @mutableMap.getOr e.si.offsets lit 1600
+          let len = @mutableMap.getOr e.si.lens lit 0
+          let _ = @wcore.i32Const e.fb off
+          let _ = @wcore.i32Const e.fb len
+          let _ = @wcore.callFn e.fb e.rt.strNew
+          let _ = @wcore.localSet e.fb e.tmpI32
+          let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag scrut)
+          let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal scrut)
+          let _ = @wcore.i32Const e.fb 3
+          let _ = @wcore.localGet e.fb e.tmpI32
+          let _ = @wcore.op e.fb 173
+          let _ = @wcore.callFn e.fb e.rt.valEq
+          let _ = @wcore.localSet e.fb e.nvTag
+          let _ = @wcore.i32Const e.fb 3
+          let _ = @wcore.localGet e.fb e.tmpI32
+          let _ = @wcore.op e.fb 173
+          let _ = @wcore.callFn e.fb e.rt.release
+          @wcore.localGet e.fb e.nvTag
+        | @mir.CondTagEq tg ->
+          let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag scrut)
+          let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal scrut)
+          let _ = @wcore.callFn e.fb e.rt.boxTag
+          let _ = @wcore.i32Const e.fb tg
+          @wcore.op e.fb 70
+    let _ = @wcore.ifEmpty e.fb
+    let _ = emitWasmMatchBinds e t.binds 0 (@list.len t.binds) scrut
+    let _ = @wcore.i32Const e.fb t.targetState
+    let _ = @wcore.localSet e.fb curStateL
+    let _ = @wcore.i32Const e.fb 0
+    let _ = @wcore.localSet e.fb enteredL
+    let _ = @wcore.brTo e.fb stateLoopD
+    let _ = @wcore.endOp e.fb
+    emitCoroMatchTargets e targets (i + 1) scrut curStateL enteredL stateLoopD
+
+fn emitCoroSelfTailArgsSave : WasmEmit -> List Int -> Int -> Unit with { Mut }
+fn emitCoroSelfTailArgsSave e args i =
+  if i >= @list.len args then ()
+  else
+    let id = @wcore.mirListItem args i
+    let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag id)
+    let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal id)
+    let _ = @wcore.callFn e.fb e.rt.retain
+    let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag id)
+    let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.taTag i)
+    let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal id)
+    let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.taVal i)
+    emitCoroSelfTailArgsSave e args (i + 1)
+
+fn emitCoroSelfTailStoreParams : WasmEmit -> List Int -> Int -> Unit with { Mut }
+fn emitCoroSelfTailStoreParams e paramSlots i =
+  if i >= @list.len paramSlots then ()
+  else
+    let sl = @wcore.mirListItem paramSlots i
+    let _ =
+      if sl >= 0 then
+        let off = 32 + sl * 16
+        let _ = @wcore.localGet e.fb 1
+        let _ = @wcore.i32Load e.fb 2 off
+        let _ = @wcore.localGet e.fb 1
+        let _ = @wcore.i64Load e.fb 3 (off + 8)
+        let _ = @wcore.callFn e.fb e.rt.release
+        let _ = @wcore.localGet e.fb 1
+        let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.taTag i)
+        let _ = @wcore.i32Store e.fb 2 off
+        let _ = @wcore.localGet e.fb 1
+        let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.taVal i)
+        let _ = @wcore.i64Store e.fb 3 (off + 8)
+        let _ = @wcore.i32Const e.fb 0
+        let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.taTag i)
+        let _ = @wcore.i64Const e.fb 0
+        @wcore.localSet e.fb (@wcore.emitterSlot e.taVal i)
+      else
+        let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.taTag i)
+        let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.taVal i)
+        let _ = @wcore.callFn e.fb e.rt.release
+        let _ = @wcore.i32Const e.fb 0
+        let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.taTag i)
+        let _ = @wcore.i64Const e.fb 0
+        @wcore.localSet e.fb (@wcore.emitterSlot e.taVal i)
+    emitCoroSelfTailStoreParams e paramSlots (i + 1)
+
+fn emitCoroStateBody : WasmEmit -> @wcore.WasmCoroRt -> MutableMap String CoroSymInfo -> @mir_coro.CoroFn -> CoroSymInfo -> @mir_coro.CoroState -> Int -> Int -> Int -> Unit with { Mut }
+fn emitCoroStateBody e coro fnInfos cf info s curStateL enteredL stateLoopD =
+  let _ =
+    match s.catchInfo with
+      | Some ci ->
+        let afterTry = @wcore.blockEmpty e.fb
+        let catchBlk = @wcore.blockEmpty e.fb
+        let _ = @mutableArray.push e.catchStack (WasmCatchFrame { handlerDepth = catchBlk, errLocal = ci.errLocal })
+        let _ = emitWasmStmts e s.stmts 0 (@list.len s.stmts)
+        let _ = emitCoroTerm e coro fnInfos cf info s.term s.catchInfo curStateL enteredL stateLoopD
+        let _ = @wcore.brTo e.fb afterTry
+        let _ = @wcore.endOp e.fb
+        let _ = @mutableArray.pop e.catchStack
+        let _ = emitCoroDropSlotListFromLocals e cf.frameSlotLocals ci.dropOnCatch ci.errLocal 0
+        let _ = @wcore.i32Const e.fb ci.catchState
+        let _ = @wcore.localSet e.fb curStateL
+        let _ = @wcore.i32Const e.fb 0
+        let _ = @wcore.localSet e.fb enteredL
+        let _ = @wcore.brTo e.fb stateLoopD
+        @wcore.endOp e.fb
+      | None ->
+        let _ = emitWasmStmts e s.stmts 0 (@list.len s.stmts)
+        emitCoroTerm e coro fnInfos cf info s.term None curStateL enteredL stateLoopD
+  ()
+
+fn emitCoroTerm : WasmEmit -> @wcore.WasmCoroRt -> MutableMap String CoroSymInfo -> @mir_coro.CoroFn -> CoroSymInfo -> @mir_coro.CoroTerm -> Option @mir_coro.CoroCatchInfo -> Int -> Int -> Int -> Unit with { Mut }
+fn emitCoroTerm e coro fnInfos cf info term catchOpt curStateL enteredL stateLoopD =
+  match term with
+    | @mir_coro.CtGoto target ->
+      let _ = @wcore.i32Const e.fb target
+      let _ = @wcore.localSet e.fb curStateL
+      let _ = @wcore.i32Const e.fb 0
+      let _ = @wcore.localSet e.fb enteredL
+      @wcore.brTo e.fb stateLoopD
+    | @mir_coro.CtBranch cond tTarget fTarget ->
+      let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal cond)
+      let _ = @wcore.op e.fb 167
+      let _ = @wcore.ifEmpty e.fb
+      let _ = @wcore.i32Const e.fb tTarget
+      let _ = @wcore.localSet e.fb curStateL
+      let _ = @wcore.elseOp e.fb
+      let _ = @wcore.i32Const e.fb fTarget
+      let _ = @wcore.localSet e.fb curStateL
+      let _ = @wcore.endOp e.fb
+      let _ = @wcore.i32Const e.fb 0
+      let _ = @wcore.localSet e.fb enteredL
+      @wcore.brTo e.fb stateLoopD
+    | @mir_coro.CtMatch scrut targets defaultTarget ->
+      let _ = emitCoroMatchTargets e targets 0 scrut curStateL enteredL stateLoopD
+      let _ = @wcore.i32Const e.fb defaultTarget
+      let _ = @wcore.localSet e.fb curStateL
+      let _ = @wcore.i32Const e.fb 0
+      let _ = @wcore.localSet e.fb enteredL
+      @wcore.brTo e.fb stateLoopD
+    | @mir_coro.CtSuspend kind dst resumeState dropBefore ->
+      emitCoroSuspend e coro fnInfos cf info kind dst resumeState dropBefore curStateL enteredL stateLoopD
+    | @mir_coro.CtReturn retLocal ->
+      let _ =
+        if retLocal < 0 then
+          let _ = @wcore.localGet e.fb 5
+          let _ = @wcore.i32Const e.fb 0
+          let _ = @wcore.i32Store e.fb 2 0
+          let _ = @wcore.localGet e.fb 5
+          let _ = @wcore.i64Const e.fb 0
+          @wcore.i64Store e.fb 3 8
+        else if retLocal < @mutableArray.len e.vSimdHas && @wcore.emitterSlot e.vSimdHas retLocal then
+          let _ = emitWasmBoxSimdLocal e retLocal
+          let _ = @wcore.localSet e.fb e.tmpI32
+          let _ = @wcore.localGet e.fb 5
+          let _ = @wcore.i32Const e.fb 3
+          let _ = @wcore.i32Store e.fb 2 0
+          let _ = @wcore.localGet e.fb 5
+          let _ = @wcore.localGet e.fb e.tmpI32
+          let _ = @wcore.op e.fb 173
+          @wcore.i64Store e.fb 3 8
+        else
+          let _ = @wcore.localGet e.fb 5
+          let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag retLocal)
+          let _ = @wcore.i32Store e.fb 2 0
+          let _ = @wcore.localGet e.fb 5
+          let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal retLocal)
+          let _ = @wcore.i64Store e.fb 3 8
+          let _ = @wcore.i32Const e.fb 0
+          let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.vTag retLocal)
+          let _ = @wcore.i64Const e.fb 0
+          @wcore.localSet e.fb (@wcore.emitterSlot e.vVal retLocal)
+      emitCoroExitWithStatus e info 0
+    | @mir_coro.CtRaise errLocal catchState ->
+      if catchState >= 0 then
+        let cState = @wcore.mirListItem cf.states catchState
+        let _ = emitCopyLocal e cState.catchErrLocal errLocal
+        let _ =
+          match catchOpt with
+            | Some ci -> emitCoroDropSlotListFromLocals e cf.frameSlotLocals ci.dropOnCatch cState.catchErrLocal 0
+            | None -> ()
+        let _ = @wcore.i32Const e.fb catchState
+        let _ = @wcore.localSet e.fb curStateL
+        let _ = @wcore.i32Const e.fb 0
+        let _ = @wcore.localSet e.fb enteredL
+        @wcore.brTo e.fb stateLoopD
+      else
+        let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag errLocal)
+        let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal errLocal)
+        let _ = @wcore.callFn e.fb e.rt.retain
+        let _ = @wcore.localGet e.fb 5
+        let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag errLocal)
+        let _ = @wcore.i32Store e.fb 2 0
+        let _ = @wcore.localGet e.fb 5
+        let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal errLocal)
+        let _ = @wcore.i64Store e.fb 3 8
+        emitCoroExitWithStatus e info 1
+    | @mir_coro.CtSelfTailCall args ->
+      let _ = emitCoroSelfTailArgsSave e args 0
+      let _ = emitCoroReleaseAllLocals e 0
+      let _ = emitCoroSelfTailStoreParams e cf.paramSlots 0
+      let _ = @wcore.i32Const e.fb cf.entryState
+      let _ = @wcore.localSet e.fb curStateL
+      let _ = @wcore.i32Const e.fb 0
+      let _ = @wcore.localSet e.fb enteredL
+      @wcore.brTo e.fb stateLoopD
+
+fn openCoroBlocks : @wcore.FuncBuf -> Int -> MutableArray Int -> Unit with { Mut }
+fn openCoroBlocks fb n depths =
+  if n <= 0 then ()
+  else
+    let _ = @mutableArray.push depths (@wcore.blockEmpty fb)
+    openCoroBlocks fb (n - 1) depths
+
+fn resetRcAllMayObj : MutableArray Int -> Int -> Unit with { Mut }
+fn resetRcAllMayObj arr i =
+  if i >= @mutableArray.len arr then ()
+  else
+    let _ = @mutableArray.set arr i (rcMayObj ())
+    resetRcAllMayObj arr (i + 1)
+
+fn emitCoroResumeDispatch : WasmEmit -> @wcore.WasmCoroRt -> MutableMap String CoroSymInfo -> @mir_coro.CoroFn -> CoroSymInfo -> List @mir_coro.CoroState -> Int -> Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn emitCoroResumeDispatch e coro fnInfos cf info states i n exitD curStateL enteredL stateLoopD =
+  if i >= n then ()
+  else
+    let _ = @wcore.endOp e.fb
+    let _ = resetRcAllMayObj e.rcState 0
+    let _ = emitCoroStateBody e coro fnInfos cf info (@wcore.mirListItem states i) curStateL enteredL stateLoopD
+    let _ = @wcore.brTo e.fb exitD
+    emitCoroResumeDispatch e coro fnInfos cf info states (i + 1) n exitD curStateL enteredL stateLoopD
+
+fn buildBrTableTargets : MutableArray Int -> Int -> MutableArray Int -> List Int with { Mut }
+fn buildBrTableTargets depths n out =
+  if @mutableArray.len out >= n then @mutableArray.toList out
+  else
+    let k = @mutableArray.len out
+    let _ = @mutableArray.push out (@wcore.emitterSlot depths (n - 1 - k))
+    buildBrTableTargets depths n out
+
+fn findResumeCatchInfo : List @mir_coro.CoroState -> Int -> Int -> Option @mir_coro.CoroCatchInfo
+fn findResumeCatchInfo states i targetState =
+  if i >= @list.len states then None
+  else
+    let st = @wcore.mirListItem states i
+    match st.term with
+      | @mir_coro.CtSuspend _ _ rs _ ->
+        if rs == targetState then
+          match st.catchInfo with
+            | Some ci -> Some ci
+            | None -> findResumeCatchInfo states (i + 1) targetState
+        else findResumeCatchInfo states (i + 1) targetState
+      | _ -> findResumeCatchInfo states (i + 1) targetState
+
+fn emitCoroResumeEntryCases : WasmEmit -> @mir_coro.CoroFn -> MutableArray Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn emitCoroResumeEntryCases e cf resumeDst i curStateL enteredL stateLoopD =
+  if i >= @list.len cf.states then ()
+  else
+    let s = @wcore.mirListItem cf.states i
+    let _ = @wcore.localGet e.fb curStateL
+    let _ = @wcore.i32Const e.fb i
+    let _ = @wcore.op e.fb 70
+    let _ = @wcore.ifEmpty e.fb
+    let _ = emitCoroLoadLiveSlots e cf.frameSlotLocals s.liveAtSuspend 0
+    let _ = @wcore.localGet e.fb 4
+    let _ = @wcore.i32Const e.fb 1
+    let _ = @wcore.op e.fb 70
+    let _ = @wcore.ifEmpty e.fb
+    let _ =
+      match findResumeCatchInfo cf.states 0 i with
+        | Some ci ->
+          let _ = emitCoroDropSlotListFromLocals e cf.frameSlotLocals ci.dropOnCatch ci.errLocal 0
+          let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag ci.errLocal)
+          let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal ci.errLocal)
+          let _ = @wcore.callFn e.fb e.rt.release
+          let _ = @wcore.localGet e.fb 2
+          let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.vTag ci.errLocal)
+          let _ = @wcore.localGet e.fb 3
+          let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.vVal ci.errLocal)
+          let _ = @wcore.i32Const e.fb ci.catchState
+          let _ = @wcore.localSet e.fb curStateL
+          let _ = @wcore.i32Const e.fb 0
+          let _ = @wcore.localSet e.fb enteredL
+          @wcore.brTo e.fb stateLoopD
+        | None ->
+          let _ = @wcore.localGet e.fb 5
+          let _ = @wcore.localGet e.fb 2
+          let _ = @wcore.i32Store e.fb 2 0
+          let _ = @wcore.localGet e.fb 5
+          let _ = @wcore.localGet e.fb 3
+          let _ = @wcore.i64Store e.fb 3 8
+          let _ = @wcore.i32Const e.fb 1
+          let _ = @wcore.localSet e.fb e.stLocal
+          @wcore.brTo e.fb e.cleanupDepth
+    let _ = @wcore.elseOp e.fb
+    let rdst = @wcore.emitterSlot resumeDst i
+    let _ =
+      if rdst >= 0 && rdst < @mutableArray.len e.vTag then
+        let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag rdst)
+        let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal rdst)
+        let _ = @wcore.callFn e.fb e.rt.release
+        let _ = @wcore.localGet e.fb 2
+        let _ = @wcore.localSet e.fb (@wcore.emitterSlot e.vTag rdst)
+        let _ = @wcore.localGet e.fb 3
+        @wcore.localSet e.fb (@wcore.emitterSlot e.vVal rdst)
+      else ()
+    let _ = @wcore.endOp e.fb
+    let _ = @wcore.endOp e.fb
+    emitCoroResumeEntryCases e cf resumeDst (i + 1) curStateL enteredL stateLoopD
+
+fn emitCoroResume :
+  @wcore.WasmMod -> @wcore.WasmRt -> @wcore.WasmCoroRt -> @wcore.StrInterner ->
+  MutableMap String Int -> List @mir.MirWasmForeignDecl -> MutableMap Int Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableMap String CoroSymInfo -> @mir_coro.CoroFn -> CoroSymInfo -> Unit with { Mut }
+fn emitCoroResume m rt coro si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fnInfos cf info =
+  let fb = @wcore.newFuncBuf 6
+  let i32 = @wcore.vtI32 ()
+  let i64 = @wcore.vtI64 ()
+  -- Check cancellation (in_st == 2) immediately before borrowing ctx->sp
+  let _ = @wcore.localGet fb 4
+  let _ = @wcore.i32Const fb 2
+  let _ = @wcore.op fb 70
+  let _ = @wcore.ifEmpty fb
+  let _ = @wcore.localGet fb 1
+  let _ = @wcore.callFn fb info.dropFidx
+  let _ = @wcore.localGet fb 5
+  let _ = @wcore.i32Const fb 0
+  let _ = @wcore.i32Store fb 2 0
+  let _ = @wcore.localGet fb 5
+  let _ = @wcore.i64Const fb 0
+  let _ = @wcore.i64Store fb 3 8
+  let _ = @wcore.i32Const fb 2
+  let _ = @wcore.retOp fb
+  let _ = @wcore.endOp fb
+  let frame = computeCoroScratchPlan cf
+  let envL = @wcore.addLocal fb i32
+  let extraL = @wcore.addLocal fb i32
+  let curStateL = @wcore.addLocal fb i32
+  let enteredL = @wcore.addLocal fb i32
+  let stLocal = @wcore.addLocal fb i32
+  let framePtr = @wcore.addLocal fb i32
+  let nvTag = @wcore.addLocal fb i32
+  let nvVal = @wcore.addLocal fb i64
+  let tmpI32 = @wcore.addLocal fb i32
+  let curT = @wcore.addLocal fb i32
+  let curV = @wcore.addLocal fb i64
+  let vTag = @mutableArray.new ()
+  let vVal = @mutableArray.new ()
+  let _ = allocLocalsLoop fb 0 cf.localsCount vTag vVal
+  let vSimdHas = @mutableArray.new ()
+  let vSimdBase = @mutableArray.new ()
+  let vSimdChunks = @mutableArray.new ()
+  let vSimdTy = @mutableArray.new ()
+  let _ = initSimdLocalArrays 0 cf.localsCount vSimdHas vSimdBase vSimdChunks vSimdTy
+  let _ = allocSimdLocalsFromList fb cf.simdLocalTys 0 (@list.len cf.simdLocalTys) cf.localsCount vSimdHas vSimdBase vSimdChunks vSimdTy
+  let simdScratch = if frame.simdScratchOff >= 0 then @wcore.addLocal fb i32 else (-1)
+  let taTag = @mutableArray.new ()
+  let taVal = @mutableArray.new ()
+  let _ = if coroHasSelfTail cf.states 0 then allocLocalsLoop fb 0 cf.paramCount taTag taVal else ()
+  let _ = @wcore.localGet fb 1
+  let _ = @wcore.i32Load fb 2 12
+  let _ = @wcore.localSet fb envL
+  let _ = @wcore.localGet fb 1
+  let _ = @wcore.i32Load fb 2 28
+  let _ = @wcore.localSet fb extraL
+  let _ = @wcore.localGet fb 1
+  let _ = @wcore.i32Load fb 2 16
+  let _ = @wcore.localSet fb curStateL
+  let _ = @wcore.i32Const fb 1
+  let _ = @wcore.localSet fb enteredL
+  let _ = @wcore.i32Const fb 0
+  let _ = @wcore.localSet fb stLocal
+  let _ = @wcore.localGet fb 0
+  let _ = @wcore.i32Load fb 2 16
+  let _ = @wcore.localSet fb framePtr
+  let _ = @wcore.guardFiberFrame fb framePtr frame.totalSize
+  let _ = @wcore.localGet fb 0
+  let _ = @wcore.localGet fb framePtr
+  let _ = @wcore.i32Const fb frame.totalSize
+  let _ = @wcore.op fb 106
+  let _ = @wcore.i32Store fb 2 16
+  let _ =
+    if frame.simdScratchOff >= 0 then
+      let _ = @wcore.localGet fb framePtr
+      let _ = @wcore.i32Const fb frame.simdScratchOff
+      let _ = @wcore.op fb 106
+      @wcore.localSet fb simdScratch
+    else ()
+  let envSlots = @mutableMap.new ()
+  let _ = buildCoroEnvMap cf.envSlots 0 envSlots
+  let rcState = @mutableArray.new ()
+  let cleanupState = @mutableArray.new ()
+  let _ = initRcAllMayObj 0 cf.localsCount rcState
+  let _ = initRcAllMayObj 0 cf.localsCount cleanupState
+  let cleanupDepth = @wcore.blockEmpty fb
+  let stateLoopD = @wcore.loopEmpty fb
+  let em = WasmEmit {
+    fb = fb, rt = rt, si = si, fnIdx = fnIdx,
+    wasmForeignDecls = wasmForeignDecls, wasmForeignIdx = wasmForeignIdx,
+    fastFns = fastFns, fastFnIdx = fastFnIdx,
+    fastPureFnIdx = fastPureFnIdx, fastPureNeedsCtx = fastPureNeedsCtx, closTabIdx = closTabIdx,
+    frame = frame, isClosure = info.isClosure, fnSym = cf.symbol, paramCount = cf.paramCount,
+    ownedParamsLocal = (-1), taTag = taTag, taVal = taVal, tailLoopDepth = (-1),
+    moveParamDsts = @mutableMap.new (),
+    outParam = 5, stLocal = stLocal,
+    framePtr = framePtr, nvTag = nvTag, nvVal = nvVal, tmpI32 = tmpI32,
+    curT = curT, curV = curV, vTag = vTag, vVal = vVal,
+    vSimdHas = vSimdHas, vSimdBase = vSimdBase, vSimdChunks = vSimdChunks, vSimdTy = vSimdTy,
+    simdScratch = simdScratch, cleanupDepth = cleanupDepth, catchStack = @mutableArray.new (),
+    rcState = rcState, cleanupState = cleanupState,
+    envLocal = envL, coroRt = Some coro,
+    coroFrameLocal = 1, coroExtraLocal = if @list.len cf.envSlots > 0 then extraL else (-1),
+    coroEnvSlots = envSlots, coroParamSlots = cf.paramSlots, coroCapSlots = cf.captureSlots
+  }
+  let nStates = @list.len cf.states
+  let resumeDst = @mutableArray.new ()
+  let _ = initIntArr 0 nStates (-1) resumeDst
+  let _ = buildResumeDstArr cf.states 0 resumeDst
+  let _ = @wcore.localGet fb enteredL
+  let _ = @wcore.ifEmpty fb
+  let _ = emitCoroResumeEntryCases em cf resumeDst 0 curStateL enteredL stateLoopD
+  let _ = @wcore.i32Const fb 0
+  let _ = @wcore.localSet fb enteredL
+  let _ = @wcore.endOp fb
+  let exitD = @wcore.blockEmpty fb
+  let defaultD = @wcore.blockEmpty fb
+  let depths = @mutableArray.new ()
+  let _ = openCoroBlocks fb nStates depths
+  let targets = buildBrTableTargets depths nStates (@mutableArray.new ())
+  let _ = @wcore.localGet fb curStateL
+  let _ = @wcore.brTable fb targets defaultD
+  let _ = emitCoroResumeDispatch em coro fnInfos cf info cf.states 0 nStates exitD curStateL enteredL stateLoopD
+  let _ = @wcore.endOp fb
+  let _ = @wcore.op fb 0
+  let _ = @wcore.endOp fb
+  let _ = @wcore.endOp fb
+  let _ = @wcore.endOp fb
+  let _ = emitCoroReleaseAllLocals em 0
+  let _ = @wcore.localGet fb 1
+  let _ = @wcore.callFn fb info.dropFidx
+  let _ = @wcore.localGet fb 0
+  let _ = @wcore.localGet fb framePtr
+  let _ = @wcore.i32Store fb 2 16
+  let _ = @wcore.localGet fb stLocal
+  @wcore.defineFunc m info.resumeFidx fb
+
+fn emitCoroWrapperFn : @wcore.WasmMod -> @wcore.WasmCoroRt -> Int -> Int -> Int -> Unit with { Mut }
+fn emitCoroWrapperFn m coro fidx paramCount createFidx =
+  let total = 2 + paramCount * 2 + 1
+  let outP = total - 1
+  let fb = @wcore.newFuncBuf total
+  let _ = @wcore.localGet fb 0
+  let _ = @wcore.localGet fb 1
+  let _ = @wcore.localGet fb 1
+  let _ = pushCoroWrapParams fb 0 paramCount
+  let _ = @wcore.callFn fb createFidx
+  let _ = @wcore.localGet fb outP
+  let _ = @wcore.callFn fb coro.driveSync
+  @wcore.defineFunc m fidx fb
+
+fn pushCoroWrapParams : @wcore.FuncBuf -> Int -> Int -> Unit with { Mut }
+fn pushCoroWrapParams fb i n =
+  if i >= n then ()
+  else
+    let _ = @wcore.localGet fb (2 + i * 2)
+    let _ = @wcore.localGet fb (2 + i * 2 + 1)
+    pushCoroWrapParams fb (i + 1) n
+
+fn emitCoroWrapperClos : @wcore.WasmMod -> @wcore.WasmCoroRt -> Int -> Int -> Unit with { Mut }
+fn emitCoroWrapperClos m coro fidx createFidx =
+  let fb = @wcore.newFuncBuf 6
+  let _ = @wcore.localGet fb 0
+  let _ = @wcore.localGet fb 1
+  let _ = @wcore.localGet fb 1
+  let _ = @wcore.localGet fb 2
+  let _ = @wcore.localGet fb 3
+  let _ = @wcore.localGet fb 4
+  let _ = @wcore.callFn fb createFidx
+  let _ = @wcore.localGet fb 5
+  let _ = @wcore.callFn fb coro.driveSync
+  @wcore.defineFunc m fidx fb
+
+fn emitCoroClosDispatchCases : @wcore.FuncBuf -> MutableMap String CoroSymInfo -> List String -> Int -> Unit with { Mut }
+fn emitCoroClosDispatchCases fb closInfos keys i =
+  if i >= @list.len keys then ()
+  else
+    let sym = @wcore.mirListItem keys i
+    let info = @mutableMap.getOr closInfos sym (emptyDummyCoroInfo ())
+    let _ =
+      if info.closTab >= 0 then
+        let _ = @wcore.localGet fb 0
+        let _ = @wcore.i32Const fb info.closTab
+        let _ = @wcore.op fb 70
+        let _ = @wcore.ifEmpty fb
+        let _ = @wcore.localGet fb 1
+        let _ = @wcore.localGet fb 2
+        let _ = @wcore.localGet fb 3
+        let _ = @wcore.localGet fb 4
+        let _ = @wcore.callFn fb info.createFidx
+        let _ = @wcore.retOp fb
+        @wcore.endOp fb
+      else ()
+    emitCoroClosDispatchCases fb closInfos keys (i + 1)
+
+fn emitCoroClosDispatch : @wcore.WasmMod -> @wcore.WasmCoroRt -> MutableMap String CoroSymInfo -> Unit with { Mut }
+fn emitCoroClosDispatch m coro closInfos =
+  let fb = @wcore.newFuncBuf 5
+  let _ = emitCoroClosDispatchCases fb closInfos (@mutableMap.keys closInfos) 0
+  let _ = @wcore.i32Const fb 0
+  @wcore.defineFunc m coro.closDispatch fb
+
+fn emitAllCoroBodies :
+  @wcore.WasmMod -> @wcore.WasmRt -> @wcore.WasmCoroRt -> @wcore.StrInterner ->
+  MutableMap String Int -> List @mir.MirWasmForeignDecl -> MutableMap Int Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  @mir_coro.CoroProgramPlan -> MutableMap String CoroSymInfo -> MutableMap String CoroSymInfo -> Unit with { Mut }
+fn emitAllCoroBodies m rt coro si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx plan fnInfos closInfos =
+  let _ = emitCoroMapBodies m rt coro si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx plan.coroFns fnInfos fnInfos (@mutableMap.keys plan.coroFns) 0
+  let _ = emitCoroMapBodies m rt coro si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx plan.coroClosures fnInfos closInfos (@mutableMap.keys plan.coroClosures) 0
+  emitCoroClosDispatch m coro closInfos
+
+fn emitCoroMapBodies :
+  @wcore.WasmMod -> @wcore.WasmRt -> @wcore.WasmCoroRt -> @wcore.StrInterner ->
+  MutableMap String Int -> List @mir.MirWasmForeignDecl -> MutableMap Int Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableMap String @mir_coro.CoroFn -> MutableMap String CoroSymInfo -> MutableMap String CoroSymInfo -> List String -> Int -> Unit with { Mut }
+fn emitCoroMapBodies m rt coro si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cmap fnInfos targetInfos keys i =
+  if i >= @list.len keys then ()
+  else
+    let sym = @wcore.mirListItem keys i
+    let cf = @mutableMap.getOr cmap sym (emptyDummyCoroFn ())
+    let info = @mutableMap.getOr targetInfos sym (emptyDummyCoroInfo ())
+    let _ = emitCoroCreate m rt coro cf info
+    let _ = emitCoroDrop m rt cf info
+    let _ = emitCoroResume m rt coro si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fnInfos cf info
+    emitCoroMapBodies m rt coro si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cmap fnInfos targetInfos keys (i + 1)

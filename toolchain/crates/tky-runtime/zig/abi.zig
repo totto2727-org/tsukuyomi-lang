@@ -251,6 +251,53 @@ pub const TkyClosureFn = *const fn (
     ?*TkyOutcome,
 ) callconv(.c) c_int;
 
+pub const TKY_CTX_FLAG_STACKLESS: i32 = 1;
+
+pub const TkyCoroPoll = enum(c_int) {
+    ready = 0,
+    suspended = 1,
+    tail_call = 2,
+    need_stack = 3,
+};
+
+pub const TKY_CORO_READY: c_int = @intFromEnum(TkyCoroPoll.ready);
+pub const TKY_CORO_SUSPENDED: c_int = @intFromEnum(TkyCoroPoll.suspended);
+pub const TKY_CORO_TAIL_CALL: c_int = @intFromEnum(TkyCoroPoll.tail_call);
+pub const TKY_CORO_NEED_STACK: c_int = @intFromEnum(TkyCoroPoll.need_stack);
+
+pub const TKY_CLOS_FLAG_NONE: u32 = 0;
+pub const TKY_CLOS_FLAG_NEEDS_STACKFUL: u32 = 1;
+pub const TKY_CLOS_FLAG_SYNC_SAFE: u32 = 2;
+
+pub const TkySharedEnv = opaque {};
+
+pub const TkyCoroPollFn = *const fn (
+    ?*TkyFiberCtx,
+    ?*const TkyEnv,
+    ?*TkyCoroFrame,
+    c_int,
+    TkyVal,
+    ?*c_int,
+    ?*TkyOutcome,
+) callconv(.c) c_int;
+
+pub const TkyCoroDropFn = *const fn (?*TkyCoroFrame) callconv(.c) void;
+
+pub const TkyCoroClosureCreateFn = *const fn (
+    ?[*]const TkyVal,
+    u32,
+    ?[*]const TkyVal,
+) callconv(.c) ?*TkyCoroFrame;
+
+pub const TkyCoroFrame = extern struct {
+    resume_fn: TkyCoroPollFn,
+    drop_fn: TkyCoroDropFn,
+    parent: ?*TkyCoroFrame = null,
+    owned_env: ?*TkySharedEnv = null,
+    state: i32 = 0,
+    flags: u32 = 0,
+};
+
 pub const TkyFileDigest = ?*const fn (c_int, [*]u8, *u64) callconv(.c) bool;
 
 // Shared internal runtime object layouts (used across rc.zig, collections.zig, fiber.zig)
@@ -258,7 +305,8 @@ pub const TkyClosure = extern struct {
     hdr: TkyObjHeader = .{},
     fn_ptr: TkyClosureFn,
     ncaptures: u32 = 0,
-    _pad: u32 = 0,
+    flags: u32 = 0,
+    coro_create_fn: ?TkyCoroClosureCreateFn = null,
 
     pub inline fn capturesPtr(self: *TkyClosure) [*]TkyVal {
         const base: [*]u8 = @ptrCast(self);
@@ -376,12 +424,24 @@ comptime {
     std.debug.assert(@offsetOf(TkyFiberCtx, "cancel_mask_depth") == 12);
     std.debug.assert(@offsetOf(TkyFiberCtx, "fiber") == 16);
     std.debug.assert(@offsetOf(TkyFiberCtx, "fuel") == 24);
+    std.debug.assert(@offsetOf(TkyFiberCtx, "_fuel_pad") == 28);
     std.debug.assert(@sizeOf(TkyFiberCtx) == 32);
+
+    // TkyCoroFrame
+    std.debug.assert(@sizeOf(TkyCoroFrame) == 40);
+    std.debug.assert(@offsetOf(TkyCoroFrame, "resume_fn") == 0);
+    std.debug.assert(@offsetOf(TkyCoroFrame, "drop_fn") == 8);
+    std.debug.assert(@offsetOf(TkyCoroFrame, "parent") == 16);
+    std.debug.assert(@offsetOf(TkyCoroFrame, "owned_env") == 24);
+    std.debug.assert(@offsetOf(TkyCoroFrame, "state") == 32);
+    std.debug.assert(@offsetOf(TkyCoroFrame, "flags") == 36);
 
     // TkyClosure / TkyLayer / TkyRef / TkyCpuCtx
     std.debug.assert(@offsetOf(TkyClosure, "fn_ptr") == 24);
     std.debug.assert(@offsetOf(TkyClosure, "ncaptures") == 32);
-    std.debug.assert(@sizeOf(TkyClosure) == 40);
+    std.debug.assert(@offsetOf(TkyClosure, "flags") == 36);
+    std.debug.assert(@offsetOf(TkyClosure, "coro_create_fn") == 40);
+    std.debug.assert(@sizeOf(TkyClosure) == 48);
     std.debug.assert(@offsetOf(TkyLayer, "count") == 24);
     std.debug.assert(@sizeOf(TkyLayer) == 32);
     std.debug.assert(@sizeOf(TkyRef) == 32);
@@ -433,6 +493,10 @@ pub inline fn isCancelled(ctx: *const TkyFiberCtx) bool {
     const mask = @atomicLoad(u32, @constCast(&ctx.cancel_mask_depth), .acquire);
     if (mask != 0) return false;
     return @atomicLoad(u32, @constCast(&ctx.cancelled), .acquire) != 0;
+}
+
+pub inline fn isStackless(ctx: *const TkyFiberCtx) bool {
+    return (ctx._fuel_pad & TKY_CTX_FLAG_STACKLESS) != 0;
 }
 
 pub inline fn f64ToBits(d: f64) u64 {

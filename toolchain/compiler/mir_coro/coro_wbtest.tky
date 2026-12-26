@@ -1,0 +1,309 @@
+-- White-box unit tests for mir_coro analysis, CFG lowering, tail-call detection,
+-- liveness/drop-maps, layer envs, catch dispatch, and blocking boundaries.
+
+fn mkTestProg : List @mir.MirFn -> List @mir.MirClosureFn -> @mir.MirProgram
+fn mkTestProg fns cs =
+  @mir.MirProgram {
+    moduleName = "coro_test",
+    functions = fns,
+    closures = cs,
+    foreignDecls = [],
+    tsForeignDecls = [],
+    swiftForeignDecls = [],
+    kotlinForeignDecls = [],
+    wasmForeignDecls = [],
+    exports = [],
+    cSources = [],
+    nativeLibs = [],
+    entryFn = "main"
+  }
+
+fn mkTestFn : String -> Int -> Int -> List @mir.MirStmt -> Int -> @mir.MirFn
+fn mkTestFn sym params locals body retL =
+  @mir.MirFn {
+    symbol = sym,
+    paramCount = params,
+    localsCount = locals,
+    body = body,
+    retLocal = retL,
+    simdLocalTys = []
+  }
+
+fn mkTestClos : String -> Int -> Int -> Int -> List @mir.MirStmt -> Int -> @mir.MirClosureFn
+fn mkTestClos sym caps params locals body retL =
+  @mir.MirClosureFn {
+    symbol = sym,
+    captureCount = caps,
+    paramCount = params,
+    localsCount = locals,
+    body = body,
+    retLocal = retL,
+    simdLocalTys = []
+  }
+
+fn hasSlot : List Int -> Int -> Int -> Int -> Bool
+fn hasSlot xs target i n =
+  if i < 0 || i >= n || i >= @list.len xs then false
+  else if @list.at xs i == target then true
+  else hasSlot xs target (i + 1) n
+
+fn findStateWithSuspend : List CoroState -> Int -> Int -> Option CoroState
+fn findStateWithSuspend states i n =
+  if i < 0 || i >= n || i >= @list.len states then None
+  else
+    let st = @list.at states i
+    match st.term with
+      | CtSuspend _ _ _ _ -> Some st
+      | _ -> findStateWithSuspend states (i + 1) n
+
+fn hasSelfTailCall : List CoroState -> Int -> Int -> Bool
+fn hasSelfTailCall states i n =
+  if i < 0 || i >= n || i >= @list.len states then false
+  else
+    let st = @list.at states i
+    match st.term with
+      | CtSelfTailCall _ -> true
+      | _ -> hasSelfTailCall states (i + 1) n
+
+fn hasDirectTailCall : List CoroState -> Int -> Int -> Bool
+fn hasDirectTailCall states i n =
+  if i < 0 || i >= n || i >= @list.len states then false
+  else
+    let st = @list.at states i
+    match st.term with
+      | CtSuspend (CsCallDirect _ _ _ true) _ _ _ -> true
+      | _ -> hasDirectTailCall states (i + 1) n
+
+fn hasCatchEntry : List CoroState -> Int -> Int -> Bool
+fn hasCatchEntry states i n =
+  if i < 0 || i >= n || i >= @list.len states then false
+  else if (@list.at states i).isCatchEntry then true
+  else hasCatchEntry states (i + 1) n
+
+fn hasDropOnCatchFor : List CoroState -> Int -> Int -> Int -> Bool
+fn hasDropOnCatchFor states slot i n =
+  if i < 0 || i >= n || i >= @list.len states then false
+  else
+    let st = @list.at states i
+    let matched =
+      match st.catchInfo with
+        | Some ci -> hasSlot ci.dropOnCatch slot 0 (@list.len ci.dropOnCatch)
+        | None -> false
+    if matched then true else hasDropOnCatchFor states slot (i + 1) n
+
+test "effectRowMaySuspend classifies builtin and user capabilities" =
+  let pureRow = @typ.EffectRow { errors = @map.empty (), caps = @map.empty (), hasLinear = false }
+  let ioRow = @typ.EffectRow { errors = @map.empty (), caps = @map.fromList [("Io", @typ.CapBuiltin "Io")], hasLinear = false }
+  let asyncRow = @typ.EffectRow { errors = @map.empty (), caps = @map.fromList [("Async", @typ.CapBuiltin "Async")], hasLinear = false }
+  let clockRow = @typ.EffectRow { errors = @map.empty (), caps = @map.fromList [("Clock", @typ.CapBuiltin "Clock")], hasLinear = false }
+  let ffiRow = @typ.EffectRow { errors = @map.empty (), caps = @map.fromList [("Ffi", @typ.CapBuiltin "Ffi")], hasLinear = false }
+  let userRow = @typ.EffectRow {
+    errors = @map.empty (),
+    caps = @map.fromList [("Db", @typ.CapUser (@typ.DefId { pkg = 0, name = "Db" }))],
+    hasLinear = false
+  }
+  let _ = @test.assertTrue (not (effectRowMaySuspend pureRow))
+  let _ = @test.assertTrue (not (effectRowMaySuspend ioRow))
+  let _ = @test.assertTrue (effectRowMaySuspend asyncRow)
+  let _ = @test.assertTrue (effectRowMaySuspend clockRow)
+  let _ = @test.assertTrue (effectRowMaySuspend ffiRow)
+  @test.assertTrue (effectRowMaySuspend userRow)
+
+test "builtin classification separates suspending, non-suspending, blocking, and hof" =
+  let _ = @test.assertTrue (isSuspendingBuiltinName "clock.sleepMs")
+  let _ = @test.assertTrue (isSuspendingBuiltinName "fiber.yieldNow")
+  let _ = @test.assertTrue (isSuspendingBuiltinName "fiber.join")
+  let _ = @test.assertTrue (isSuspendingBuiltinName "deferred.await")
+  let _ = @test.assertTrue (isSuspendingBuiltinName "queue.offer")
+  let _ = @test.assertTrue (isSuspendingBuiltinName "queue.take")
+  let _ = @test.assertTrue (isSuspendingBuiltinName "semaphore.withPermits")
+  let _ = @test.assertTrue (isSuspendingBuiltinName "scope.acquireRelease")
+  let _ = @test.assertTrue (isSuspendingBuiltinName "layer.provide")
+  let _ = @test.assertTrue (not (isSuspendingBuiltinName "fiber.fork"))
+  let _ = @test.assertTrue (not (isSuspendingBuiltinName "clock.nowMs"))
+  let _ = @test.assertTrue (not (isSuspendingBuiltinName "deferred.succeed"))
+  let _ = @test.assertTrue (not (isSuspendingBuiltinName "queue.size"))
+  let _ = @test.assertTrue (isBlockingBuiltinName "proc.run")
+  let _ = @test.assertTrue (isBlockingBuiltinName "io.readLine")
+  let _ = @test.assertTrue (isBlockingBuiltinName "array.parallelMap")
+  let _ = @test.assertTrue (isHofBuiltinName "list.map")
+  @test.assertTrue (isHofBuiltinName "array.fold")
+
+test "analyzeProgramCoro fixed point propagates suspendability and blocking" =
+  let leaf = mkTestFn "leaf" 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallBuiltin 1 "clock.sleepMs" [0] ""
+  ] 1
+  let caller = mkTestFn "caller" 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallDirect 1 "leaf" [0] ""
+  ] 1
+  let pureFn = mkTestFn "pure_fn" 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MConstInt 1 42
+  ] 1
+  let blkFn = mkTestFn "blk_fn" 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallBuiltin 1 "proc.run" [0] ""
+  ] 1
+  let hofFn = mkTestFn "hof_fn" 2 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MAssignCopy 1 (@mir.PParam 1),
+    @mir.MCallBuiltin 2 "list.map" [0, 1] ""
+  ] 2
+  let clos = mkTestClos "susp_clos" 1 1 2 [
+    @mir.MAssignCopy 0 (@mir.PCapture 0),
+    @mir.MCallBuiltin 1 "fiber.yieldNow" [] ""
+  ] 1
+  let prog = mkTestProg [leaf, caller, pureFn, blkFn, hofFn] [clos]
+  let a = analyzeProgramCoro prog None
+  let _ = @test.assertTrue (@mutableMap.has a.canSuspendFns "leaf")
+  let _ = @test.assertTrue (@mutableMap.has a.canSuspendFns "caller")
+  let _ = @test.assertTrue (not (@mutableMap.has a.canSuspendFns "pure_fn"))
+  let _ = @test.assertTrue (@mutableMap.has a.needsStackfulFns "blk_fn")
+  let _ = @test.assertTrue (@mutableMap.has a.needsStackfulFns "hof_fn")
+  @test.assertTrue (@mutableMap.has a.canSuspendClosures "susp_clos")
+
+test "lowerCoroPlan detects self tail call and cross-fn tail call" =
+  let helper = mkTestFn "helper" 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallBuiltin 1 "clock.sleepMs" [0] ""
+  ] 1
+  let tailRec = mkTestFn "tail_rec" 1 4 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MConstBool 1 false,
+    @mir.MIf 1
+      [@mir.MCallDirect 2 "tail_rec" [0] ""]
+      [@mir.MCallDirect 3 "helper" [0] ""]
+      0 2 3
+  ] 0
+  let plan = lowerCoroPlan (mkTestProg [helper, tailRec] []) None
+  let _ = @test.assertTrue (@mutableMap.has plan.coroFns "tail_rec")
+  let dummy = CoroFn {
+    symbol = "", isClosure = false, captureCount = 0, paramCount = 0, localsCount = 0,
+    frameSlots = [], frameSlotCount = 0, frameSlotLocals = [], paramSlots = [], captureSlots = [],
+    envSlots = [], simdLocalTys = [], states = [], entryState = 0, hasBlockingBoundary = false
+  }
+  let cf = @mutableMap.getOr plan.coroFns "tail_rec" dummy
+  let _ = @test.assertTrue (hasSelfTailCall cf.states 0 (@list.len cf.states))
+  @test.assertTrue (hasDirectTailCall cf.states 0 (@list.len cf.states))
+
+test "lowerCoroPlan tracks paramSlots, captureSlots, liveAtSuspend, and catch drops" =
+  let f = mkTestFn "with_catch" 1 6 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MConstStr 1 "try_only",
+    @mir.MCatch
+      [
+        @mir.MCallBuiltin 2 "fiber.yieldNow" [] "",
+        @mir.MAssignCopy 3 (@mir.PLocal 1)
+      ]
+      3
+      4
+      [
+        @mir.MirCatchArm {
+          hasTag = true,
+          errorTag = 7,
+          hasErrBind = true,
+          errBind = 5,
+          fieldBinds = [],
+          body = [@mir.MConstInt 5 99],
+          resultVal = 5
+        }
+      ]
+      0
+  ] 0
+  let clos = mkTestClos "cap_clos" 1 1 3 [
+    @mir.MAssignCopy 0 (@mir.PCapture 0),
+    @mir.MAssignCopy 1 (@mir.PParam 0),
+    @mir.MCallBuiltin 2 "fiber.yieldNow" [] ""
+  ] 2
+  let plan = lowerCoroPlan (mkTestProg [f] [clos]) None
+  let dummy = CoroFn {
+    symbol = "", isClosure = false, captureCount = 0, paramCount = 0, localsCount = 0,
+    frameSlots = [], frameSlotCount = 0, frameSlotLocals = [], paramSlots = [], captureSlots = [],
+    envSlots = [], simdLocalTys = [], states = [], entryState = 0, hasBlockingBoundary = false
+  }
+  let cf = @mutableMap.getOr plan.coroFns "with_catch" dummy
+  let _ = @test.assertTrue (hasCatchEntry cf.states 0 (@list.len cf.states))
+  let slot1 = listIntAt cf.frameSlots 1
+  let _ = @test.assertTrue (slot1 >= 0)
+  let _ = @test.assertTrue (hasDropOnCatchFor cf.states slot1 0 (@list.len cf.states))
+  let _ =
+    match @list.get cf.states 0 with
+      | Some entry ->
+        let pSlot0 = listIntAt cf.paramSlots 0
+        let _ = @test.assertTrue (pSlot0 >= 0)
+        @test.assertTrue (hasSlot entry.liveAtSuspend pSlot0 0 (@list.len entry.liveAtSuspend))
+      | None -> @test.assertTrue false
+  let ccf = @mutableMap.getOr plan.coroClosures "cap_clos" dummy
+  let cSlot0 = listIntAt ccf.captureSlots 0
+  let _ = @test.assertTrue (cSlot0 >= 0)
+  match @list.get ccf.states 0 with
+    | Some cEntry ->
+      @test.assertTrue (hasSlot cEntry.liveAtSuspend cSlot0 0 (@list.len cEntry.liveAtSuspend))
+    | None -> @test.assertTrue false
+
+test "lowerCoroPlan records layer env slots and blocking boundaries" =
+  let f = mkTestFn "env_and_blk" 1 4 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MWithLayerEnv "env_1" "" 0 [
+      @mir.MCallBuiltin 1 "fiber.yieldNow" [] "env_1",
+      @mir.MCallBuiltin 2 "proc.run" [0] "env_1",
+      @mir.MAssignCopy 3 (@mir.PLocal 2)
+    ]
+  ] 3
+  let plan = lowerCoroPlan (mkTestProg [f] []) None
+  let dummy = CoroFn {
+    symbol = "", isClosure = false, captureCount = 0, paramCount = 0, localsCount = 0,
+    frameSlots = [], frameSlotCount = 0, frameSlotLocals = [], paramSlots = [], captureSlots = [],
+    envSlots = [], simdLocalTys = [], states = [], entryState = 0, hasBlockingBoundary = false
+  }
+  let cf = @mutableMap.getOr plan.coroFns "env_and_blk" dummy
+  let _ = @test.assertTrue cf.hasBlockingBoundary
+  let _ = @test.assertEq (@list.len cf.envSlots) 1
+  let _ =
+    match @list.get cf.envSlots 0 with
+      | Some es -> @test.assertEq es.envName "env_1"
+      | None -> @test.assertTrue false
+  match findStateWithSuspend cf.states 0 (@list.len cf.states) with
+    | Some _ -> @test.assertTrue true
+    | None -> @test.assertTrue false
+
+test "lowerUnitsCoroPlan lowers suspending units and keeps pure MIf verbatim" =
+  let f = mkTestFn "unit_fn" 1 5 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MConstBool 1 true,
+    @mir.MIf 1 [@mir.MConstInt 2 1] [@mir.MConstInt 3 2] 4 2 3,
+    @mir.MCallBuiltin 4 "fiber.yieldNow" [] ""
+  ] 4
+  let u = @mir.PkgMirUnit {
+    pkgId = 0,
+    pkgPath = "demo",
+    functions = [f],
+    closures = [],
+    foreignDecls = [],
+    exports = [],
+    cSources = [],
+    nativeLibs = [],
+    fastMetas = [],
+    hasMain = false,
+    mainSymbol = "",
+    mainParamCount = 0,
+    usesSpecialForeign = false
+  }
+  let plan = lowerUnitsCoroPlan [u] None
+  let _ = @test.assertTrue (@mutableMap.has plan.coroFns "unit_fn")
+  let dummy = CoroFn {
+    symbol = "", isClosure = false, captureCount = 0, paramCount = 0, localsCount = 0,
+    frameSlots = [], frameSlotCount = 0, frameSlotLocals = [], paramSlots = [], captureSlots = [],
+    envSlots = [], simdLocalTys = [], states = [], entryState = 0, hasBlockingBoundary = false
+  }
+  let cf = @mutableMap.getOr plan.coroFns "unit_fn" dummy
+  let keptIf =
+    match @list.get cf.states 0 with
+      | Some entry ->
+        match @list.get entry.stmts 2 with
+          | Some (@mir.MIf _ _ _ _ _ _) -> true
+          | _ -> false
+      | None -> false
+  @test.assertTrue keptIf

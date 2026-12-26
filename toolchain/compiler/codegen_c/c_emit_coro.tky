@@ -1,0 +1,927 @@
+-- C11 stackless continuation-frame emitter for @codegen_c (Phase O2-B).
+--
+-- Frame flags stored in TkyCoroFrame.flags:
+--   bit 0 (1U): TKY_CORO_F_RETRY      - parked inside join/await/offer/take retry loop; pending[0..1] live
+--   bit 1 (2U): TKY_CORO_F_WAIT_RES   - next entry to resume_state receives (resume_status, resume_val)
+--   bit 2 (4U): TKY_CORO_F_NEED_STACK - promoted after NEED_STACK; resume skips s.stmts and runs s.term
+
+fn coroRcFillMayObjLoop : MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn coroRcFillMayObjLoop st i n =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.set st i (cRcMayObj ())
+    coroRcFillMayObjLoop st (i + 1) n
+
+fn coroRcFillMayObj : MutableArray Int -> Unit with { Mut }
+fn coroRcFillMayObj st =
+  coroRcFillMayObjLoop st 0 (@mutableArray.len st)
+
+fn coroRcNewMayObj : Int -> MutableArray Int with { Mut }
+fn coroRcNewMayObj n =
+  let st = cRcNew n
+  let _ = coroRcFillMayObj st
+  st
+
+fn coroSuspendNeedsPending : @mir_coro.CoroSuspendKind -> Bool
+fn coroSuspendNeedsPending kind =
+  match kind with
+    | @mir_coro.CsFiberJoin _ -> true
+    | @mir_coro.CsDeferredAwait _ -> true
+    | @mir_coro.CsQueueOffer _ _ -> true
+    | @mir_coro.CsQueueTake _ -> true
+    | _ -> false
+
+fn coroStatesNeedPending : List @mir_coro.CoroState -> Int -> Int -> Bool
+fn coroStatesNeedPending states i n =
+  if i >= n then false
+  else
+    let st = mirListItem states i
+    let hit =
+      match st.term with
+        | @mir_coro.CtSuspend kind _ _ _ -> coroSuspendNeedsPending kind
+        | _ -> false
+    if hit then true else coroStatesNeedPending states (i + 1) n
+
+fn coroFindStateById : List @mir_coro.CoroState -> Int -> Int -> Int -> @mir_coro.CoroState
+fn coroFindStateById states i n targetId =
+  let s = mirListItem states i
+  if s.id == targetId || i + 1 >= n then s
+  else coroFindStateById states (i + 1) n targetId
+
+fn coroBuildEnvMaps : List @mir_coro.CoroEnvSlot -> Int -> Int -> MutableMap String String -> MutableMap String Int -> Unit with { Mut }
+fn coroBuildEnvMaps slots i n exprOut idxOut =
+  if i >= n then ()
+  else
+    let es = mirListItem slots i
+    let _ = @mutableMap.set exprOut es.envName ("tky_shared_env_ptr(f->envs[" ++ @int.toString es.slotIdx ++ "])")
+    let _ = @mutableMap.set idxOut es.envName es.slotIdx
+    coroBuildEnvMaps slots (i + 1) n exprOut idxOut
+
+fn coroMarkCaptureSlots : List Int -> Int -> Int -> MutableMap Int Int -> Unit with { Mut }
+fn coroMarkCaptureSlots capSlots i n out =
+  if i >= n then ()
+  else
+    let sl = mirListItem capSlots i
+    let _ = if sl >= 0 then @mutableMap.set out sl 1 else ()
+    coroMarkCaptureSlots capSlots (i + 1) n out
+
+fn coroReleaseSlotExpr : MutableBuffer -> String -> Int -> Unit with { Mut }
+fn coroReleaseSlotExpr out ind slotIdx =
+  let k = @int.toString slotIdx
+  wl out (ind ++ "tky_release(f->slots[" ++ k ++ "]); f->slots[" ++ k ++ "] = tky_unit();")
+
+fn coroEmitDropSlotList : MutableBuffer -> String -> List Int -> Int -> Int -> Unit with { Mut }
+fn coroEmitDropSlotList out ind slots i n =
+  if i >= n then ()
+  else
+    let _ = coroReleaseSlotExpr out ind (mirListItem slots i)
+    coroEmitDropSlotList out ind slots (i + 1) n
+
+fn coroEmitDropAllSlots : MutableBuffer -> String -> Int -> Unit with { Mut }
+fn coroEmitDropAllSlots out ind slotCount =
+  if slotCount <= 0 then ()
+  else
+    wl out (ind ++ "for (size_t _i = 0; _i < " ++ @int.toString slotCount ++ "; _i++) { tky_release(f->slots[_i]); f->slots[_i] = tky_unit(); }")
+
+fn coroEmitDropFrameEnvs : MutableBuffer -> String -> Int -> Unit with { Mut }
+fn coroEmitDropFrameEnvs out ind envCount =
+  if envCount <= 0 then ()
+  else
+    wl out (ind ++ "for (size_t _e = 0; _e < " ++ @int.toString envCount ++ "; _e++) { if (f->envs[_e] != NULL) { tky_shared_env_unref(f->envs[_e]); f->envs[_e] = NULL; } }")
+
+fn coroEmitSaveLocalsForSlots : MutableBuffer -> String -> @mir_coro.CoroFn -> List Int -> Int -> Int -> Int -> Unit with { Mut }
+fn coroEmitSaveLocalsForSlots out ind cf slots i n skipLocal =
+  if i >= n then ()
+  else
+    let sl = mirListItem slots i
+    let _ =
+      if sl >= 0 && sl < @list.len cf.frameSlotLocals then
+        let loc = mirListItem cf.frameSlotLocals sl
+        if loc >= 0 && loc != skipLocal then
+          let ln = cLocName (useScalarLocalsC cf.localsCount) loc
+          let ks = @int.toString sl
+          wl out (ind ++ "tky_release(f->slots[" ++ ks ++ "]); f->slots[" ++ ks ++ "] = " ++ ln ++ "; " ++ ln ++ " = tky_unit();")
+        else ()
+      else ()
+    coroEmitSaveLocalsForSlots out ind cf slots (i + 1) n skipLocal
+
+fn coroEmitSaveAllFrameLocals : MutableBuffer -> String -> @mir_coro.CoroFn -> Int -> Int -> Unit with { Mut }
+fn coroEmitSaveAllFrameLocals out ind cf sl n =
+  if sl >= n then ()
+  else
+    let loc = mirListItem cf.frameSlotLocals sl
+    let _ =
+      if loc >= 0 then
+        let ln = cLocName (useScalarLocalsC cf.localsCount) loc
+        let ks = @int.toString sl
+        wl out (ind ++ "tky_release(f->slots[" ++ ks ++ "]); f->slots[" ++ ks ++ "] = " ++ ln ++ "; " ++ ln ++ " = tky_unit();")
+      else ()
+    coroEmitSaveAllFrameLocals out ind cf (sl + 1) n
+
+fn coroEmitLoadAllFrameLocals : MutableBuffer -> String -> @mir_coro.CoroFn -> Int -> Int -> Unit with { Mut }
+fn coroEmitLoadAllFrameLocals out ind cf sl n =
+  if sl >= n then ()
+  else
+    let loc = mirListItem cf.frameSlotLocals sl
+    let _ =
+      if loc >= 0 then
+        let ln = cLocName (useScalarLocalsC cf.localsCount) loc
+        let ks = @int.toString sl
+        wl out (ind ++ "tky_release(" ++ ln ++ "); " ++ ln ++ " = f->slots[" ++ ks ++ "]; f->slots[" ++ ks ++ "] = tky_unit();")
+      else ()
+    coroEmitLoadAllFrameLocals out ind cf (sl + 1) n
+
+fn coroEmitLoadLocalsForSlots : MutableBuffer -> String -> @mir_coro.CoroFn -> List Int -> Int -> Int -> Int -> Unit with { Mut }
+fn coroEmitLoadLocalsForSlots out ind cf slots i n skipLocal =
+  if i >= n then ()
+  else
+    let sl = mirListItem slots i
+    let _ =
+      if sl >= 0 && sl < @list.len cf.frameSlotLocals then
+        let loc = mirListItem cf.frameSlotLocals sl
+        if loc >= 0 && loc != skipLocal then
+          let ln = cLocName (useScalarLocalsC cf.localsCount) loc
+          let ks = @int.toString sl
+          wl out (ind ++ "tky_release(" ++ ln ++ "); " ++ ln ++ " = f->slots[" ++ ks ++ "]; f->slots[" ++ ks ++ "] = tky_unit();")
+        else ()
+      else ()
+    coroEmitLoadLocalsForSlots out ind cf slots (i + 1) n skipLocal
+
+fn coroEmitClearLocalArrLoop : MutableBuffer -> String -> Int -> Int -> Unit with { Mut }
+fn coroEmitClearLocalArrLoop out ind i n =
+  if i >= n then ()
+  else
+    let vn = cLocName true i
+    let _ = wl out (ind ++ "tky_release(" ++ vn ++ "); " ++ vn ++ " = tky_unit();")
+    coroEmitClearLocalArrLoop out ind (i + 1) n
+
+fn coroEmitClearLocalArr : MutableBuffer -> String -> Int -> Unit with { Mut }
+fn coroEmitClearLocalArr out ind localsCount =
+  if localsCount <= 0 then ()
+  else if useScalarLocalsC localsCount then
+    coroEmitClearLocalArrLoop out ind 0 localsCount
+  else
+    wl out (ind ++ "for (size_t _li = 0; _li < " ++ @int.toString localsCount ++ "; _li++) { tky_release(locals[_li]); locals[_li] = tky_unit(); }")
+
+fn coroEmitStoreValToLocalOrSlot : MutableBuffer -> String -> @mir_coro.CoroFn -> Int -> String -> Bool -> Unit with { Mut }
+fn coroEmitStoreValToLocalOrSlot out ind cf localId valExpr toFrame =
+  if localId < 0 then
+    wl out (ind ++ "tky_release(" ++ valExpr ++ ");")
+  else if toFrame && localId < @list.len cf.frameSlots && mirListItem cf.frameSlots localId >= 0 then
+    let ks = @int.toString (mirListItem cf.frameSlots localId)
+    wl out (ind ++ "tky_release(f->slots[" ++ ks ++ "]); f->slots[" ++ ks ++ "] = " ++ valExpr ++ ";")
+  else
+    let ln = cLocName (useScalarLocalsC cf.localsCount) localId
+    wl out (ind ++ "tky_release(" ++ ln ++ "); " ++ ln ++ " = " ++ valExpr ++ ";")
+
+fn coroEmitDropPending : MutableBuffer -> String -> Bool -> Unit with { Mut }
+fn coroEmitDropPending out ind needsPending =
+  if not needsPending then ()
+  else
+    let _ = wl out (ind ++ "tky_release(f->pending[0]); f->pending[0] = tky_unit();")
+    wl out (ind ++ "tky_release(f->pending[1]); f->pending[1] = tky_unit();")
+
+fn coroEmitDropSwitchCases : MutableBuffer -> List @mir_coro.CoroState -> Int -> Int -> Unit with { Mut }
+fn coroEmitDropSwitchCases out states i n =
+  if i >= n then ()
+  else
+    let s = mirListItem states i
+    let _ =
+      if @list.len s.liveAtSuspend > 0 then
+        let _ = wl out ("            case " ++ @int.toString s.id ++ ":")
+        let _ = coroEmitDropSlotList out "                " s.liveAtSuspend 0 (@list.len s.liveAtSuspend)
+        wl out "                break;"
+      else ()
+    coroEmitDropSwitchCases out states (i + 1) n
+
+fn coroEmitRetryDropCases : MutableBuffer -> List @mir_coro.CoroState -> Int -> Int -> Unit with { Mut }
+fn coroEmitRetryDropCases out states i n =
+  if i >= n then ()
+  else
+    let s = mirListItem states i
+    let _ =
+      match s.term with
+        | @mir_coro.CtSuspend kind _ resumeState _ ->
+          if coroSuspendNeedsPending kind then
+            let rs = coroFindStateById states 0 n resumeState
+            let _ = wl out ("            case " ++ @int.toString s.id ++ ":")
+            let _ = coroEmitDropSlotList out "                " rs.liveAtSuspend 0 (@list.len rs.liveAtSuspend)
+            wl out "                break;"
+          else ()
+        | _ -> ()
+    coroEmitRetryDropCases out states (i + 1) n
+
+fn emitCoroStructAndDrop : MutableBuffer -> @mir_coro.CoroFn -> Bool -> Unit with { Mut }
+fn emitCoroStructAndDrop out cf needsPending =
+  let sym = cf.symbol
+  let frameTy = sym ++ "_CoroFrame"
+  let slotCap = if cf.frameSlotCount > 0 then cf.frameSlotCount else 1
+  let envCount = @list.len cf.envSlots
+  let _ = wl out ("typedef struct {")
+  let _ = wl out "    TkyCoroFrame hdr;"
+  let _ = wl out ("    TkyVal slots[" ++ @int.toString slotCap ++ "];")
+  let _ = if needsPending then wl out "    TkyVal pending[2];" else ()
+  let _ = if envCount > 0 then wl out ("    TkySharedEnv* envs[" ++ @int.toString envCount ++ "];") else ()
+  let _ = wl out ("} " ++ frameTy ++ ";\n")
+  let _ = wl out ("static void " ++ sym ++ "_coro_drop(TkyCoroFrame* raw) {")
+  let _ = wl out ("    " ++ frameTy ++ "* f = (" ++ frameTy ++ "*)raw;")
+  let _ = wl out "    if (f->hdr.state >= 0) {"
+  let _ = wl out "        if ((f->hdr.flags & 4U) != 0U) {"
+  let _ = coroEmitDropAllSlots out "            " cf.frameSlotCount
+  let _ = wl out "        } else if ((f->hdr.flags & 1U) != 0U) {"
+  let _ =
+    if needsPending then
+      let _ = coroEmitDropPending out "            " true
+      let _ = wl out "            switch (f->hdr.state) {"
+      let _ = coroEmitRetryDropCases out cf.states 0 (@list.len cf.states)
+      let _ = wl out "                default: break;"
+      wl out "            }"
+    else ()
+  let _ = wl out "        } else {"
+  let _ = wl out "            switch (f->hdr.state) {"
+  let _ = coroEmitDropSwitchCases out cf.states 0 (@list.len cf.states)
+  let _ = wl out "                default: break;"
+  let _ = wl out "            }"
+  let _ = wl out "        }"
+  let _ = wl out "        f->hdr.state = -1;"
+  let _ = wl out "    }"
+  let _ = coroEmitDropFrameEnvs out "    " envCount
+  let _ = wl out "    if (f->hdr.owned_env != NULL) { tky_shared_env_unref(f->hdr.owned_env); f->hdr.owned_env = NULL; }"
+  let _ = wl out ("    tky_coro_free(f, sizeof(" ++ frameTy ++ "));")
+  wl out "}\n"
+
+fn emitCoroStoreCaptures : MutableBuffer -> List Int -> Int -> Int -> Unit with { Mut }
+fn emitCoroStoreCaptures out capSlots i n =
+  if i >= n then ()
+  else
+    let sl = mirListItem capSlots i
+    let _ =
+      if sl >= 0 then
+        wl out ("    f->slots[" ++ @int.toString sl ++ "] = tky_retain(captures[" ++ @int.toString i ++ "]);")
+      else ()
+    emitCoroStoreCaptures out capSlots (i + 1) n
+
+fn emitCoroStoreParamsClos : MutableBuffer -> List Int -> Int -> Int -> Unit with { Mut }
+fn emitCoroStoreParamsClos out paramSlots i n =
+  if i >= n then ()
+  else
+    let sl = mirListItem paramSlots i
+    let _ =
+      if sl >= 0 then
+        let is = @int.toString i
+        wl out ("    f->slots[" ++ @int.toString sl ++ "] = (" ++ is ++ "U < argc) ? tky_retain(argv[" ++ is ++ "]) : tky_unit();")
+      else ()
+    emitCoroStoreParamsClos out paramSlots (i + 1) n
+
+fn emitCoroStoreParamsDirect : MutableBuffer -> List Int -> Int -> Int -> Unit with { Mut }
+fn emitCoroStoreParamsDirect out paramSlots i n =
+  if i >= n then ()
+  else
+    let sl = mirListItem paramSlots i
+    let _ =
+      if sl >= 0 then
+        wl out ("    f->slots[" ++ @int.toString sl ++ "] = tky_retain(arg_" ++ @int.toString i ++ ");")
+      else ()
+    emitCoroStoreParamsDirect out paramSlots (i + 1) n
+
+fn emitCoroCreateFn : MutableBuffer -> @mir_coro.CoroFn -> Unit with { Mut }
+fn emitCoroCreateFn out cf =
+  let sym = cf.symbol
+  let frameTy = sym ++ "_CoroFrame"
+  let _ =
+    if cf.isClosure then
+      let _ = wl out ("TkyCoroFrame* " ++ sym ++ "_coro_create(const TkyVal* captures, uint32_t argc, const TkyVal* argv) {")
+      wl out "    (void)captures; (void)argc; (void)argv;"
+    else
+      let _ = w out ("TkyCoroFrame* " ++ sym ++ "_coro_create(")
+      let _ =
+        if cf.paramCount == 0 then w out "void"
+        else
+          let _ = w out "TkyVal arg_0"
+          emitFnParams out 1 cf.paramCount
+      wl out ") {"
+  let _ = wl out ("    " ++ frameTy ++ "* f = (" ++ frameTy ++ "*)tky_coro_alloc(sizeof(" ++ frameTy ++ "));")
+  let _ = wl out ("    memset(f, 0, sizeof(" ++ frameTy ++ "));")
+  let _ = wl out ("    f->hdr.resume_fn = " ++ sym ++ "_coro_resume;")
+  let _ = wl out ("    f->hdr.drop_fn = " ++ sym ++ "_coro_drop;")
+  let _ = wl out ("    f->hdr.state = " ++ @int.toString cf.entryState ++ ";")
+  let _ =
+    if cf.isClosure then
+      let _ = emitCoroStoreCaptures out cf.captureSlots 0 (@list.len cf.captureSlots)
+      emitCoroStoreParamsClos out cf.paramSlots 0 (@list.len cf.paramSlots)
+    else
+      emitCoroStoreParamsDirect out cf.paramSlots 0 (@list.len cf.paramSlots)
+  let _ = wl out "    return &f->hdr;"
+  wl out "}\n"
+
+fn coroEmitRetainChildEnv : MutableBuffer -> String -> CEmitter -> String -> String -> Unit with { Mut }
+fn coroEmitRetainChildEnv out ind e envVar childName =
+  if @str.len envVar > 0 && @mutableMap.has e.coroEnvSlotMap envVar then
+    let sidx = @int.toString (@mutableMap.getOr e.coroEnvSlotMap envVar 0)
+    wl out (ind ++ "if (f->envs[" ++ sidx ++ "] != NULL) { tky_shared_env_retain(f->envs[" ++ sidx ++ "]); " ++ childName ++ "->owned_env = f->envs[" ++ sidx ++ "]; }")
+  else ()
+
+fn coroEmitDeliverResult : MutableBuffer -> String -> @mir_coro.CoroFn -> Int -> Int -> Int -> Option @mir_coro.CoroCatchInfo -> String -> String -> Unit with { Mut }
+fn coroEmitDeliverResult out ind cf dst resumeState catchState catchInfoOpt stExpr valExpr =
+  let _ = wl out (ind ++ "f->hdr.state = " ++ @int.toString resumeState ++ ";")
+  let _ = wl out (ind ++ "if (__builtin_expect(" ++ stExpr ++ " != TKY_DONE_OK, 0)) {")
+  let _ =
+    if catchState >= 0 then
+      let cs = coroFindStateById cf.states 0 (@list.len cf.states) catchState
+      let _ = wl out (ind ++ "    if (" ++ stExpr ++ " == TKY_DONE_ERR) {")
+      let _ =
+        match catchInfoOpt with
+          | Some ci ->
+            let _ = coroEmitDropSlotList out (ind ++ "        ") ci.dropOnCatch 0 (@list.len ci.dropOnCatch)
+            coroEmitStoreValToLocalOrSlot out (ind ++ "        ") cf ci.errLocal valExpr false
+          | None ->
+            coroEmitStoreValToLocalOrSlot out (ind ++ "        ") cf cs.catchErrLocal valExpr false
+      let _ = wl out (ind ++ "        f->hdr.state = " ++ @int.toString catchState ++ ";")
+      let _ = wl out (ind ++ "        continue;")
+      let _ = wl out (ind ++ "    }")
+      ()
+    else ()
+  let _ = wl out (ind ++ "    *out_st = " ++ stExpr ++ ";")
+  let _ = wl out (ind ++ "    out->value = " ++ valExpr ++ ";")
+  let _ = wl out (ind ++ "    return TKY_CORO_READY;")
+  let _ = wl out (ind ++ "}")
+  let _ = coroEmitStoreValToLocalOrSlot out ind cf dst valExpr false
+  let _ = wl out (ind ++ "f->hdr.state = " ++ @int.toString resumeState ++ ";")
+  wl out (ind ++ "continue;")
+
+fn coroEmitResumeEntryCheck : MutableBuffer -> String -> @mir_coro.CoroFn -> Int -> Int -> Int -> Option @mir_coro.CoroCatchInfo -> Unit with { Mut }
+fn coroEmitResumeEntryCheck out ind cf dst resumeState catchState catchInfoOpt =
+  let _ = wl out (ind ++ "if ((f->hdr.flags & 2U) != 0U) {")
+  let _ = wl out (ind ++ "    f->hdr.flags &= ~2U;")
+  let _ = coroEmitDeliverResult out (ind ++ "    ") cf dst resumeState catchState catchInfoOpt "resume_status" "resume_val"
+  wl out (ind ++ "}")
+
+fn coroEmitSelfTailCall : MutableBuffer -> String -> @mir_coro.CoroFn -> List Int -> Int -> Unit with { Mut }
+fn coroEmitSelfTailCall out ind cf args localsCount =
+  let na = @list.len args
+  let capSet = @mutableMap.new ()
+  let _ = coroMarkCaptureSlots cf.captureSlots 0 (@list.len cf.captureSlots) capSet
+  let _ = wl out (ind ++ "{")
+  let inner = ind ++ "    "
+  let _ =
+    if na > 0 then
+      emitCoroRetainTailArgs out inner (useScalarLocalsC localsCount) args 0 na
+    else ()
+  let _ = coroEmitClearLocalArr out inner localsCount
+  let _ = emitCoroClearNonCaptureSlots out inner cf.frameSlotCount capSet 0
+  let _ = coroEmitDropFrameEnvs out inner (@list.len cf.envSlots)
+  let _ = emitCoroStoreTailArgs out inner cf.paramSlots args 0 na
+  let _ = wl out (inner ++ "f->hdr.state = " ++ @int.toString cf.entryState ++ ";")
+  let _ = wl out (inner ++ "f->hdr.flags = 0U;")
+  let _ = wl out (inner ++ "continue;")
+  wl out (ind ++ "}")
+
+fn emitCoroRetainTailArgs : MutableBuffer -> String -> Bool -> List Int -> Int -> Int -> Unit with { Mut }
+fn emitCoroRetainTailArgs out ind scalar args i n =
+  if i >= n then ()
+  else
+    let _ = wl out (ind ++ "TkyVal _ta_" ++ @int.toString i ++ " = tky_retain(" ++ cLocName scalar (mirListItem args i) ++ ");")
+    emitCoroRetainTailArgs out ind scalar args (i + 1) n
+
+fn emitCoroClearNonCaptureSlots : MutableBuffer -> String -> Int -> MutableMap Int Int -> Int -> Unit with { Mut }
+fn emitCoroClearNonCaptureSlots out ind slotCount capSet sl =
+  if sl >= slotCount then ()
+  else
+    let _ = if @mutableMap.has capSet sl then () else coroReleaseSlotExpr out ind sl
+    emitCoroClearNonCaptureSlots out ind slotCount capSet (sl + 1)
+
+fn emitCoroStoreTailArgs : MutableBuffer -> String -> List Int -> List Int -> Int -> Int -> Unit with { Mut }
+fn emitCoroStoreTailArgs out ind paramSlots args i n =
+  if i >= n then ()
+  else
+    let _ =
+      if i < @list.len paramSlots then
+        let sl = mirListItem paramSlots i
+        if sl >= 0 then
+          wl out (ind ++ "f->slots[" ++ @int.toString sl ++ "] = _ta_" ++ @int.toString i ++ ";")
+        else
+          wl out (ind ++ "tky_release(_ta_" ++ @int.toString i ++ ");")
+      else
+        wl out (ind ++ "tky_release(_ta_" ++ @int.toString i ++ ");")
+    emitCoroStoreTailArgs out ind paramSlots args (i + 1) n
+
+fn coroEmitSaveAndClearForPark : MutableBuffer -> String -> @mir_coro.CoroFn -> Int -> Int -> Unit with { Mut }
+fn coroEmitSaveAndClearForPark out ind cf resumeState dst =
+  let rs = coroFindStateById cf.states 0 (@list.len cf.states) resumeState
+  let _ = coroEmitSaveLocalsForSlots out ind cf rs.liveAtSuspend 0 (@list.len rs.liveAtSuspend) dst
+  coroEmitClearLocalArr out ind cf.localsCount
+
+fn coroEmitPushOrTailChild : MutableBuffer -> String -> CEmitter -> @mir_coro.CoroFn -> String -> String -> Int -> Int -> Bool -> Unit with { Mut }
+fn coroEmitPushOrTailChild out ind e cf childExpr envVar resumeState dst isTail =
+  if isTail then
+    let _ = wl out (ind ++ "TkyCoroFrame* _ch = " ++ childExpr ++ ";")
+    let _ = coroEmitRetainChildEnv out ind e envVar "_ch"
+    let _ = coroEmitClearLocalArr out ind cf.localsCount
+    let _ = wl out (ind ++ "return tky_coro_replace_frame(ctx, _ch, raw);")
+    ()
+  else
+    let _ = wl out (ind ++ "TkyCoroFrame* _ch = " ++ childExpr ++ ";")
+    let _ = coroEmitRetainChildEnv out ind e envVar "_ch"
+    let _ = coroEmitSaveAndClearForPark out ind cf resumeState dst
+    let _ = wl out (ind ++ "f->hdr.flags |= 2U;")
+    wl out (ind ++ "return tky_coro_push_frame(ctx, _ch, " ++ @int.toString resumeState ++ ", raw);")
+
+fn coroEmitParkRetryStmt : MutableBuffer -> String -> @mir_coro.CoroFn -> Int -> Int -> Int -> Int -> Option @mir_coro.CoroCatchInfo -> String -> String -> String -> Unit with { Mut }
+fn coroEmitParkRetryStmt out ind cf stateId dst resumeState catchState catchInfoOpt p0Expr p1Expr callExpr =
+  let _ = wl out (ind ++ "if ((f->hdr.flags & 1U) == 0U) {")
+  let _ = wl out (ind ++ "    f->pending[0] = " ++ p0Expr ++ ";")
+  let _ = wl out (ind ++ "    f->pending[1] = " ++ p1Expr ++ ";")
+  let _ = coroEmitSaveAndClearForPark out (ind ++ "    ") cf resumeState dst
+  let _ = wl out (ind ++ "    f->hdr.state = " ++ @int.toString stateId ++ ";")
+  let _ = wl out (ind ++ "    f->hdr.flags |= 1U;")
+  let _ = wl out (ind ++ "}")
+  let _ = wl out (ind ++ "TkyStatus _ps = TKY_DONE_OK;")
+  let _ = wl out (ind ++ "TkyOutcome _po = { tky_unit() };")
+  let _ = wl out (ind ++ "TkyCoroPoll _pp = " ++ callExpr ++ ";")
+  let _ = wl out (ind ++ "if (_pp == TKY_CORO_SUSPENDED) return TKY_CORO_SUSPENDED;")
+  let _ = wl out (ind ++ "f->hdr.flags &= ~1U;")
+  let _ = coroEmitDropPending out ind true
+  coroEmitDeliverResult out ind cf dst resumeState catchState catchInfoOpt "_ps" "_po.value"
+
+fn coroEmitSuspendDirect : MutableBuffer -> String -> CEmitter -> @mir_coro.CoroFn -> Int -> @mir_coro.CoroSuspendKind -> Int -> Int -> Int -> Option @mir_coro.CoroCatchInfo -> Unit with { Mut }
+fn coroEmitSuspendDirect out ind e cf stateId kind dst resumeState catchState catchInfoOpt =
+  let sc = e.scalarLocals
+  match kind with
+    | @mir_coro.CsCallDirect callee args envVar isTail ->
+      if @mutableMap.has e.coroPlan.analysis.canSuspendFns callee then
+        let na = @list.len args
+        let argStr = if na == 0 then "" else formatLocalList sc args 0 na (@mutableBuffer.new ())
+        coroEmitPushOrTailChild out ind e cf (callee ++ "_coro_create(" ++ argStr ++ ")") envVar resumeState dst isTail
+      else
+        let _ = emitCallDirectStmt e ind dst callee args envVar
+        let _ =
+          if dst >= 0 then
+            let dn = cLocName sc dst
+            let _ = wl out (ind ++ "TkyVal _sync_dst = " ++ dn ++ "; " ++ dn ++ " = tky_unit();")
+            let _ = coroEmitSaveAndClearForPark out ind cf resumeState dst
+            wl out (ind ++ dn ++ " = _sync_dst;")
+          else
+            coroEmitSaveAndClearForPark out ind cf resumeState (-1)
+        let _ = wl out (ind ++ "f->hdr.state = " ++ @int.toString resumeState ++ ";")
+        wl out (ind ++ "continue;")
+    | @mir_coro.CsCallClosure closLocal args envVar isTail ->
+      let na = @list.len args
+      let _ =
+        if na == 0 then
+          wl out (ind ++ "TkyCoroFrame* _ch = tky_coro_from_closure(" ++ cLocName sc closLocal ++ ", 0U, NULL);")
+        else
+          let astr = formatLocalList sc args 0 na (@mutableBuffer.new ())
+          let _ = wl out (ind ++ "TkyVal _ca[] = { " ++ astr ++ " };")
+          wl out (ind ++ "TkyCoroFrame* _ch = tky_coro_from_closure(" ++ cLocName sc closLocal ++ ", " ++ @int.toString na ++ "U, _ca);")
+      let _ = wl out (ind ++ "if (_ch != NULL) {")
+      let _ = coroEmitRetainChildEnv out (ind ++ "    ") e envVar "_ch"
+      let _ =
+        if isTail then
+          let _ = coroEmitClearLocalArr out (ind ++ "    ") cf.localsCount
+          wl out (ind ++ "    return tky_coro_replace_frame(ctx, _ch, raw);")
+        else
+          let _ = coroEmitSaveAndClearForPark out (ind ++ "    ") cf resumeState dst
+          let _ = wl out (ind ++ "    f->hdr.flags |= 2U;")
+          wl out (ind ++ "    return tky_coro_push_frame(ctx, _ch, " ++ @int.toString resumeState ++ ", raw);")
+      let _ = wl out (ind ++ "}")
+      let _ = wl out (ind ++ "if (tky_ctx_is_stackless(ctx)) {")
+      let _ = coroEmitSaveAllFrameLocals out (ind ++ "    ") cf 0 cf.frameSlotCount
+      let _ = coroEmitClearLocalArr out (ind ++ "    ") cf.localsCount
+      let _ = wl out (ind ++ "    f->hdr.state = " ++ @int.toString stateId ++ ";")
+      let _ = wl out (ind ++ "    f->hdr.flags |= 4U;")
+      let _ = wl out (ind ++ "    return TKY_CORO_NEED_STACK;")
+      let _ = wl out (ind ++ "}")
+      let _ = emitCallClosureStmt e ind dst closLocal args envVar
+      let _ =
+        if isTail then
+          let _ = wl out (ind ++ "*out_st = TKY_DONE_OK;")
+          let _ =
+            if dst >= 0 then
+              let dn = cLocName sc dst
+              let _ = wl out (ind ++ "out->value = " ++ dn ++ ";")
+              wl out (ind ++ dn ++ " = tky_unit();")
+            else
+              wl out (ind ++ "out->value = tky_unit();")
+          let _ = coroEmitClearLocalArr out ind cf.localsCount
+          wl out (ind ++ "return TKY_CORO_READY;")
+        else
+          let _ =
+            if dst >= 0 then
+              let dn = cLocName sc dst
+              let _ = wl out (ind ++ "TkyVal _sync_dst = " ++ dn ++ "; " ++ dn ++ " = tky_unit();")
+              let _ = coroEmitSaveAndClearForPark out ind cf resumeState dst
+              wl out (ind ++ dn ++ " = _sync_dst;")
+            else
+              coroEmitSaveAndClearForPark out ind cf resumeState (-1)
+          let _ = wl out (ind ++ "f->hdr.state = " ++ @int.toString resumeState ++ ";")
+          wl out (ind ++ "continue;")
+      ()
+    | @mir_coro.CsYieldNow ->
+      let _ = coroEmitSaveAndClearForPark out ind cf resumeState dst
+      let _ = wl out (ind ++ "f->hdr.state = " ++ @int.toString resumeState ++ ";")
+      let _ = wl out (ind ++ "if (tky_ctx_is_cancelled(ctx)) { *out_st = TKY_DONE_CANCELLED; out->value = tky_unit(); return TKY_CORO_READY; }")
+      let _ = wl out (ind ++ "f->hdr.flags |= 2U;")
+      let _ = wl out (ind ++ "if (tky_coro_park_yield(ctx, " ++ @int.toString resumeState ++ ", raw) == TKY_CORO_SUSPENDED) return TKY_CORO_SUSPENDED;")
+      let _ = wl out (ind ++ "f->hdr.flags &= ~2U;")
+      let _ = wl out (ind ++ "if (tky_ctx_is_cancelled(ctx)) { *out_st = TKY_DONE_CANCELLED; out->value = tky_unit(); return TKY_CORO_READY; }")
+      let _ = coroEmitStoreValToLocalOrSlot out ind cf dst "tky_unit()" false
+      wl out (ind ++ "continue;")
+    | @mir_coro.CsSafepointYield ->
+      let _ = wl out (ind ++ "if (tky_ctx_is_cancelled(ctx)) { *out_st = TKY_DONE_CANCELLED; out->value = tky_unit(); " ++ (if cf.localsCount > 0 then "goto cleanup;" else "return TKY_CORO_READY;") ++ " }")
+      let _ = wl out (ind ++ "if (--ctx->fuel <= 0) {")
+      let _ = wl out (ind ++ "    ctx->fuel = 4096;")
+      let _ = coroEmitSaveAndClearForPark out (ind ++ "    ") cf resumeState (-1)
+      let _ = wl out (ind ++ "    f->hdr.state = " ++ @int.toString resumeState ++ ";")
+      let _ = wl out (ind ++ "    f->hdr.flags |= 2U;")
+      let _ = wl out (ind ++ "    if (tky_coro_park_yield(ctx, " ++ @int.toString resumeState ++ ", raw) == TKY_CORO_SUSPENDED) return TKY_CORO_SUSPENDED;")
+      let _ = wl out (ind ++ "    f->hdr.flags &= ~2U;")
+      let _ = wl out (ind ++ "    continue;")
+      let _ = wl out (ind ++ "}")
+      let _ = coroEmitSaveAndClearForPark out ind cf resumeState (-1)
+      let _ = wl out (ind ++ "f->hdr.state = " ++ @int.toString resumeState ++ ";")
+      wl out (ind ++ "continue;")
+    | @mir_coro.CsSleepMs msL ->
+      let _ = wl out (ind ++ "int64_t _ms = " ++ cLocName sc msL ++ ".i64;")
+      let _ = coroEmitSaveAndClearForPark out ind cf resumeState dst
+      let _ = wl out (ind ++ "f->hdr.state = " ++ @int.toString resumeState ++ ";")
+      let _ = wl out (ind ++ "TkyStatus _ps = TKY_DONE_OK;")
+      let _ = wl out (ind ++ "TkyOutcome _po = { tky_unit() };")
+      let _ = wl out (ind ++ "f->hdr.flags |= 2U;")
+      let _ = wl out (ind ++ "if (tky_coro_park_sleep_ms(ctx, _ms, " ++ @int.toString resumeState ++ ", raw, &_ps, &_po) == TKY_CORO_SUSPENDED) return TKY_CORO_SUSPENDED;")
+      let _ = wl out (ind ++ "f->hdr.flags &= ~2U;")
+      coroEmitDeliverResult out ind cf dst resumeState catchState catchInfoOpt "_ps" "_po.value"
+    | @mir_coro.CsFiberJoin fibL ->
+      coroEmitParkRetryStmt out ind cf stateId dst resumeState catchState catchInfoOpt ("tky_retain(" ++ cLocName sc fibL ++ ")") "tky_unit()" ("tky_coro_park_join(ctx, f->pending[0], " ++ @int.toString resumeState ++ ", raw, &_ps, &_po)")
+    | @mir_coro.CsDeferredAwait defL ->
+      coroEmitParkRetryStmt out ind cf stateId dst resumeState catchState catchInfoOpt ("tky_retain(" ++ cLocName sc defL ++ ")") "tky_unit()" ("tky_coro_park_deferred_await(ctx, f->pending[0], " ++ @int.toString resumeState ++ ", raw, &_ps, &_po)")
+    | @mir_coro.CsQueueOffer qL vL ->
+      coroEmitParkRetryStmt out ind cf stateId dst resumeState catchState catchInfoOpt ("tky_retain(" ++ cLocName sc qL ++ ")") ("tky_retain(" ++ cLocName sc vL ++ ")") ("tky_coro_park_queue_offer(ctx, f->pending[0], f->pending[1], " ++ @int.toString resumeState ++ ", raw, &_ps, &_po)")
+    | @mir_coro.CsQueueTake qL ->
+      coroEmitParkRetryStmt out ind cf stateId dst resumeState catchState catchInfoOpt ("tky_retain(" ++ cLocName sc qL ++ ")") "tky_unit()" ("tky_coro_park_queue_take(ctx, f->pending[0], " ++ @int.toString resumeState ++ ", raw, &_ps, &_po)")
+    | @mir_coro.CsFiberZip lL rL envVar ->
+      coroEmitPushOrTailChild out ind e cf ("tky_coro_new_fiber_zip(" ++ coroEnvPtrExpr e envVar ++ ", " ++ cLocName sc lL ++ ", " ++ cLocName sc rL ++ ")") "" resumeState dst false
+    | @mir_coro.CsFiberAll listL envVar ->
+      coroEmitPushOrTailChild out ind e cf ("tky_coro_new_fiber_all(" ++ coroEnvPtrExpr e envVar ++ ", " ++ cLocName sc listL ++ ")") "" resumeState dst false
+    | @mir_coro.CsFiberRace lL rL envVar ->
+      coroEmitPushOrTailChild out ind e cf ("tky_coro_new_fiber_race(" ++ coroEnvPtrExpr e envVar ++ ", " ++ cLocName sc lL ++ ", " ++ cLocName sc rL ++ ")") "" resumeState dst false
+    | @mir_coro.CsClockTimeout msL thL envVar ->
+      coroEmitPushOrTailChild out ind e cf ("tky_coro_new_clock_timeout(" ++ coroEnvPtrExpr e envVar ++ ", " ++ cLocName sc msL ++ ".i64, " ++ cLocName sc thL ++ ")") "" resumeState dst false
+    | @mir_coro.CsScheduleRetry scL thL envVar ->
+      coroEmitPushOrTailChild out ind e cf ("tky_coro_new_schedule_retry(" ++ coroEnvPtrExpr e envVar ++ ", " ++ cLocName sc scL ++ ", " ++ cLocName sc thL ++ ")") "" resumeState dst false
+    | @mir_coro.CsSemWithPermits semL pL thL envVar ->
+      coroEmitPushOrTailChild out ind e cf ("tky_coro_new_sem_with_permits(" ++ coroEnvPtrExpr e envVar ++ ", " ++ cLocName sc semL ++ ", " ++ cLocName sc pL ++ ".i64, " ++ cLocName sc thL ++ ")") "" resumeState dst false
+    | @mir_coro.CsScopeAcquireRelease aL rL uL envVar ->
+      coroEmitPushOrTailChild out ind e cf ("tky_coro_new_scope_acquire_release(" ++ coroEnvPtrExpr e envVar ++ ", " ++ cLocName sc aL ++ ", " ++ cLocName sc rL ++ ", " ++ cLocName sc uL ++ ")") "" resumeState dst false
+    | @mir_coro.CsScopeEnsuring bL fL envVar ->
+      coroEmitPushOrTailChild out ind e cf ("tky_coro_new_scope_ensuring(" ++ coroEnvPtrExpr e envVar ++ ", " ++ cLocName sc bL ++ ", " ++ cLocName sc fL ++ ")") "" resumeState dst false
+    | @mir_coro.CsScopeOnInterrupt bL oL envVar ->
+      coroEmitPushOrTailChild out ind e cf ("tky_coro_new_scope_on_interrupt(" ++ coroEnvPtrExpr e envVar ++ ", " ++ cLocName sc bL ++ ", " ++ cLocName sc oL ++ ")") "" resumeState dst false
+    | @mir_coro.CsLayerProvide layL bL envVar ->
+      coroEmitPushOrTailChild out ind e cf ("tky_coro_new_layer_provide(" ++ coroEnvPtrExpr e envVar ++ ", " ++ cLocName sc layL ++ ", " ++ cLocName sc bL ++ ")") "" resumeState dst false
+    | @mir_coro.CsBlockingBoundary stmt ->
+      let _ = wl out (ind ++ "if (tky_ctx_is_stackless(ctx)) {")
+      let _ = coroEmitSaveAllFrameLocals out (ind ++ "    ") cf 0 cf.frameSlotCount
+      let _ = coroEmitClearLocalArr out (ind ++ "    ") cf.localsCount
+      let _ = wl out (ind ++ "    f->hdr.state = " ++ @int.toString stateId ++ ";")
+      let _ = wl out (ind ++ "    f->hdr.flags |= 4U;")
+      let _ = wl out (ind ++ "    return TKY_CORO_NEED_STACK;")
+      let _ = wl out (ind ++ "}")
+      let _ = emitStmt e stmt ind
+      let _ =
+        if dst >= 0 then
+          let dn = cLocName sc dst
+          let _ = wl out (ind ++ "TkyVal _sync_dst = " ++ dn ++ "; " ++ dn ++ " = tky_unit();")
+          let _ = coroEmitSaveAndClearForPark out ind cf resumeState dst
+          wl out (ind ++ dn ++ " = _sync_dst;")
+        else
+          coroEmitSaveAndClearForPark out ind cf resumeState (-1)
+      let _ = wl out (ind ++ "f->hdr.state = " ++ @int.toString resumeState ++ ";")
+      wl out (ind ++ "continue;")
+
+fn coroEmitMatchTargets : MutableBuffer -> String -> @mir_coro.CoroFn -> Int -> List @mir_coro.CoroMatchTarget -> Int -> Int -> Int -> CLitPool -> Unit with { Mut }
+fn coroEmitMatchTargets out ind cf scrut targets i n defaultState lits =
+  if i >= n then
+    let _ = wl out (ind ++ "else {")
+    let _ = coroEmitSaveAndClearForPark out (ind ++ "    ") cf defaultState (-1)
+    let _ = wl out (ind ++ "    f->hdr.state = " ++ @int.toString defaultState ++ ";")
+    let _ = wl out (ind ++ "    continue;")
+    wl out (ind ++ "}")
+  else
+    let t = mirListItem targets i
+    let kw = if i == 0 then "if" else "else if"
+    let sn = cLocName (useScalarLocalsC cf.localsCount) scrut
+    let _ =
+      match t.cond with
+        | @mir.CondAlways -> wl out (ind ++ kw ++ " (true) {")
+        | @mir.CondIntEq v -> wl out (ind ++ kw ++ " (" ++ sn ++ ".i64 == " ++ @int.toString v ++ "LL) {")
+        | @mir.CondBoolEq b -> wl out (ind ++ kw ++ " (" ++ sn ++ ".b == " ++ (if b then "true" else "false") ++ ") {")
+        | @mir.CondStrEq lit -> wl out (ind ++ kw ++ stringMatchC sn lit)
+        | @mir.CondTagEq tag -> wl out (ind ++ kw ++ " (tky_box_tag(" ++ sn ++ ") == " ++ @int.toString tag ++ ") {")
+    let inner = ind ++ "    "
+    let dummyEm = CEmitter {
+      out = out, nextLabel = @ref.new 0, catchStack = @mutableArray.new (), isClosure = false,
+      tsDecls = [], swiftDecls = [], kotlinDecls = [], fastFns = @mutableMap.new (),
+      fnAbis = @mutableMap.new (), closureAbis = @mutableMap.new (),
+      directClosSym = @mutableMap.new (), directClosCaps = @mutableMap.new (),
+      fnSym = "", paramCount = 0, usedTailLoop = @ref.new 0, simdMap = @mutableMap.new (),
+      rcState = coroRcNewMayObj cf.localsCount, cleanupState = coroRcNewMayObj cf.localsCount,
+      tailResetState = cRcNew cf.localsCount, lits = lits, hasTailReset = false,
+      moveParamDsts = @mutableMap.new (),
+      scalarLocals = useScalarLocalsC cf.localsCount,
+      coroEnabled = false, coroPlan = @mir_coro.emptyCoroPlan (), isCoro = true,
+      coroParamSlots = [], coroCapSlots = [], coroEnvMap = @mutableMap.new (), coroEnvSlotMap = @mutableMap.new ()
+    }
+    let _ = emitMatchBinds dummyEm t.binds 0 (@list.len t.binds) scrut inner
+    let _ = coroEmitSaveAndClearForPark out inner cf t.targetState (-1)
+    let _ = wl out (inner ++ "f->hdr.state = " ++ @int.toString t.targetState ++ ";")
+    let _ = wl out (inner ++ "continue;")
+    let _ = wl out (ind ++ "}")
+    coroEmitMatchTargets out ind cf scrut targets (i + 1) n defaultState lits
+
+fn coroFindResumeInfo : List @mir_coro.CoroState -> Int -> Int -> Int -> Option (Int, Int, Int, Option @mir_coro.CoroCatchInfo)
+fn coroFindResumeInfo states i n targetId =
+  if i >= n then None
+  else
+    let s = mirListItem states i
+    match s.term with
+      | @mir_coro.CtSuspend _ dst resumeState catchState ->
+        if resumeState == targetId then Some (dst, resumeState, catchState, s.catchInfo)
+        else coroFindResumeInfo states (i + 1) n targetId
+      | _ -> coroFindResumeInfo states (i + 1) n targetId
+
+fn emitCoroCase :
+  MutableBuffer -> Ref -> List @mir.MirTsForeignDecl -> List @mir.MirSwiftForeignDecl -> List @mir.MirKotlinForeignDecl ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String @mir_parity.MirFnAbi -> MutableMap String @mir_parity.MirClosureAbi ->
+  CLitPool -> @mir_coro.CoroProgramPlan -> @mir_coro.CoroFn ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String @simd_opt.SimdTy ->
+  @mir_coro.CoroState -> Bool -> Unit with { Mut }
+fn emitCoroCase out nextLabel tsDecls swiftDecls kotlinDecls fastFns fnAbis closureAbis lits coroPlan cf envExprMap envSlotMap simdMap s needsPending =
+  let ind = "                "
+  let _ = wl out ("            case " ++ @int.toString s.id ++ ": {")
+  let _ =
+    match coroFindResumeInfo cf.states 0 (@list.len cf.states) s.id with
+      | Some (dst, rs, cs, ciOpt) -> coroEmitResumeEntryCheck out ind cf dst rs cs ciOpt
+      | None -> ()
+  let retryGuard =
+    match s.term with
+      | @mir_coro.CtSuspend kind _ _ _ -> coroSuspendNeedsPending kind
+      | _ -> false
+  let needStackGuard =
+    match s.term with
+      | @mir_coro.CtSuspend kind _ _ _ ->
+        match kind with
+          | @mir_coro.CsBlockingBoundary _ -> true
+          | @mir_coro.CsCallClosure _ _ _ _ -> true
+          | _ -> false
+      | _ -> false
+  let cs = @mutableArray.new ()
+  let catchFrameOpt =
+    match s.catchInfo with
+      | Some ci ->
+        let cid = @ref.get nextLabel
+        let _ = @ref.set nextLabel (cid + 1)
+        let fr = CatchFrame { cid = cid, errLocal = ci.errLocal, used = @ref.new 0 }
+        let _ = @mutableArray.push cs fr
+        Some (fr, ci)
+      | None -> None
+  let em = CEmitter {
+    out = out, nextLabel = nextLabel, catchStack = cs, isClosure = cf.isClosure,
+    tsDecls = tsDecls, swiftDecls = swiftDecls, kotlinDecls = kotlinDecls, fastFns = fastFns,
+    fnAbis = fnAbis, closureAbis = closureAbis,
+    directClosSym = @mutableMap.new (), directClosCaps = @mutableMap.new (),
+    fnSym = cf.symbol, paramCount = cf.paramCount, usedTailLoop = @ref.new 0, simdMap = simdMap,
+    rcState = coroRcNewMayObj cf.localsCount, cleanupState = coroRcNewMayObj cf.localsCount,
+    tailResetState = cRcNew cf.localsCount, lits = lits, hasTailReset = false,
+    moveParamDsts = @mutableMap.new (),
+    scalarLocals = useScalarLocalsC cf.localsCount,
+    coroEnabled = true, coroPlan = coroPlan, isCoro = true,
+    coroParamSlots = cf.paramSlots, coroCapSlots = cf.captureSlots,
+    coroEnvMap = envExprMap, coroEnvSlotMap = envSlotMap
+  }
+  let skipLoadLocal =
+    if s.isCatchEntry then s.catchErrLocal
+    else
+      match coroFindResumeInfo cf.states 0 (@list.len cf.states) s.id with
+        | Some (rdst, _, _, _) -> rdst
+        | None -> (-1)
+  let _ =
+    if retryGuard && needsPending then
+      let _ = wl out (ind ++ "if ((f->hdr.flags & 1U) == 0U) {")
+      let _ = coroEmitLoadLocalsForSlots out (ind ++ "    ") cf s.liveAtSuspend 0 (@list.len s.liveAtSuspend) skipLoadLocal
+      let _ = emitStmts em s.stmts 0 (@list.len s.stmts) (ind ++ "    ")
+      let _ = coroRcFillMayObj em.rcState
+      wl out (ind ++ "}")
+    else if needStackGuard then
+      let _ = wl out (ind ++ "if ((f->hdr.flags & 4U) != 0U) {")
+      let _ = wl out (ind ++ "    f->hdr.flags &= ~4U;")
+      let _ = coroEmitLoadAllFrameLocals out (ind ++ "    ") cf 0 cf.frameSlotCount
+      let _ = wl out (ind ++ "} else {")
+      let _ = coroEmitLoadLocalsForSlots out (ind ++ "    ") cf s.liveAtSuspend 0 (@list.len s.liveAtSuspend) skipLoadLocal
+      let _ = emitStmts em s.stmts 0 (@list.len s.stmts) (ind ++ "    ")
+      let _ = coroRcFillMayObj em.rcState
+      wl out (ind ++ "}")
+    else
+      let _ = coroEmitLoadLocalsForSlots out ind cf s.liveAtSuspend 0 (@list.len s.liveAtSuspend) skipLoadLocal
+      emitStmts em s.stmts 0 (@list.len s.stmts) ind
+  let _ =
+    match s.term with
+      | @mir_coro.CtGoto target ->
+        let _ = coroEmitSaveAndClearForPark out ind cf target (-1)
+        let _ = wl out (ind ++ "f->hdr.state = " ++ @int.toString target ++ ";")
+        wl out (ind ++ "continue;")
+      | @mir_coro.CtBranch cond tState eState ->
+        let _ = wl out (ind ++ "if (" ++ cLocName em.scalarLocals cond ++ ".b) {")
+        let _ = coroEmitSaveAndClearForPark out (ind ++ "    ") cf tState (-1)
+        let _ = wl out (ind ++ "    f->hdr.state = " ++ @int.toString tState ++ ";")
+        let _ = wl out (ind ++ "    continue;")
+        let _ = wl out (ind ++ "} else {")
+        let _ = coroEmitSaveAndClearForPark out (ind ++ "    ") cf eState (-1)
+        let _ = wl out (ind ++ "    f->hdr.state = " ++ @int.toString eState ++ ";")
+        let _ = wl out (ind ++ "    continue;")
+        wl out (ind ++ "}")
+      | @mir_coro.CtMatch scrut targets defaultState ->
+        coroEmitMatchTargets out ind cf scrut targets 0 (@list.len targets) defaultState lits
+      | @mir_coro.CtSuspend kind dst resumeState catchState ->
+        coroEmitSuspendDirect out ind em cf s.id kind dst resumeState catchState s.catchInfo
+      | @mir_coro.CtReturn retL ->
+        let _ = wl out (ind ++ "*out_st = TKY_DONE_OK;")
+        let _ =
+          if retL >= 0 then
+            let rn = cLocName em.scalarLocals retL
+            let _ = wl out (ind ++ "out->value = " ++ rn ++ ";")
+            wl out (ind ++ rn ++ " = tky_unit();")
+          else
+            wl out (ind ++ "out->value = tky_unit();")
+        let _ = coroEmitClearLocalArr out ind cf.localsCount
+        wl out (ind ++ "return TKY_CORO_READY;")
+      | @mir_coro.CtRaise errL catchState ->
+        if catchState >= 0 then
+          let csInfo = coroFindStateById cf.states 0 (@list.len cf.states) catchState
+          let _ = wl out (ind ++ "TkyVal _err = tky_retain(" ++ cLocName em.scalarLocals errL ++ ");")
+          let _ =
+            match s.catchInfo with
+              | Some ci -> coroEmitDropSlotList out ind ci.dropOnCatch 0 (@list.len ci.dropOnCatch)
+              | None -> ()
+          let _ = coroEmitSaveAndClearForPark out ind cf catchState errL
+          let _ = coroEmitStoreValToLocalOrSlot out ind cf csInfo.catchErrLocal "_err" false
+          let _ = wl out (ind ++ "f->hdr.state = " ++ @int.toString catchState ++ ";")
+          wl out (ind ++ "continue;")
+        else
+          let _ = wl out (ind ++ "*out_st = TKY_DONE_ERR;")
+          let _ = wl out (ind ++ "out->value = tky_retain(" ++ cLocName em.scalarLocals errL ++ ");")
+          let _ = coroEmitClearLocalArr out ind cf.localsCount
+          wl out (ind ++ "return TKY_CORO_READY;")
+      | @mir_coro.CtSelfTailCall args ->
+        coroEmitSelfTailCall out ind cf args cf.localsCount
+  let _ =
+    match catchFrameOpt with
+      | Some (fr, ci) ->
+        if @ref.get fr.used != 0 then
+          let en = cLocName em.scalarLocals ci.errLocal
+          let _ = wl out ("catch_" ++ @int.toString fr.cid ++ ": {")
+          let _ = wl out (ind ++ "TkyVal _cerr = " ++ en ++ ";")
+          let _ = wl out (ind ++ en ++ " = tky_unit();")
+          let _ = coroEmitSaveAndClearForPark out ind cf ci.catchState ci.errLocal
+          let _ = coroEmitStoreValToLocalOrSlot out ind cf ci.errLocal "_cerr" false
+          let _ = wl out (ind ++ "f->hdr.state = " ++ @int.toString ci.catchState ++ ";")
+          let _ = wl out (ind ++ "continue;")
+          wl out "            }"
+        else ()
+      | None -> ()
+  wl out "            }"
+
+fn emitCoroCasesLoop :
+  MutableBuffer -> Ref -> List @mir.MirTsForeignDecl -> List @mir.MirSwiftForeignDecl -> List @mir.MirKotlinForeignDecl ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String @mir_parity.MirFnAbi -> MutableMap String @mir_parity.MirClosureAbi ->
+  CLitPool -> @mir_coro.CoroProgramPlan -> @mir_coro.CoroFn ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String @simd_opt.SimdTy ->
+  Int -> Int -> Bool -> Unit with { Mut }
+fn emitCoroCasesLoop out nextLabel tsDecls swiftDecls kotlinDecls fastFns fnAbis closureAbis lits coroPlan cf envExprMap envSlotMap simdMap i n needsPending =
+  if i >= n then ()
+  else
+    let s = mirListItem cf.states i
+    let _ = emitCoroCase out nextLabel tsDecls swiftDecls kotlinDecls fastFns fnAbis closureAbis lits coroPlan cf envExprMap envSlotMap simdMap s needsPending
+    emitCoroCasesLoop out nextLabel tsDecls swiftDecls kotlinDecls fastFns fnAbis closureAbis lits coroPlan cf envExprMap envSlotMap simdMap (i + 1) n needsPending
+
+fn emitCoroResumeAndWrapper :
+  MutableBuffer -> Ref -> List @mir.MirTsForeignDecl -> List @mir.MirSwiftForeignDecl -> List @mir.MirKotlinForeignDecl ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String @mir_parity.MirFnAbi -> MutableMap String @mir_parity.MirClosureAbi ->
+  CLitPool -> @mir_coro.CoroProgramPlan -> @mir_coro.CoroFn -> Unit with { Mut }
+fn emitCoroResumeAndWrapper out nextLabel tsDecls swiftDecls kotlinDecls fastFns fnAbis closureAbis lits coroPlan cf =
+  let sym = cf.symbol
+  let frameTy = sym ++ "_CoroFrame"
+  let needsPending = coroStatesNeedPending cf.states 0 (@list.len cf.states)
+  let envExprMap = @mutableMap.new ()
+  let envSlotMap = @mutableMap.new ()
+  let _ = coroBuildEnvMaps cf.envSlots 0 (@list.len cf.envSlots) envExprMap envSlotMap
+  let simdMap = buildSimdLocalMapC cf.simdLocalTys 0 (@list.len cf.simdLocalTys) (@mutableMap.new ())
+  let bodyBuf = @mutableBuffer.new ()
+  let _ = emitCoroCasesLoop bodyBuf nextLabel tsDecls swiftDecls kotlinDecls fastFns fnAbis closureAbis lits coroPlan cf envExprMap envSlotMap simdMap 0 (@list.len cf.states) needsPending
+  let bodyStr = @mutableBuffer.toString bodyBuf
+  let usesTmpOut = @str.contains bodyStr "&tmp_out"
+  let usesCleanup = @str.contains bodyStr "goto cleanup;"
+  let _ = wl out ("static TkyCoroPoll " ++ sym ++ "_coro_resume(TkyFiberCtx* restrict ctx, const TkyEnv* restrict env, TkyCoroFrame* restrict raw, TkyStatus resume_status, TkyVal resume_val, TkyStatus* restrict out_st, TkyOutcome* restrict out) {")
+  let _ = wl out "    (void)ctx; (void)env; (void)resume_status; (void)resume_val;"
+  let _ = wl out ("    " ++ frameTy ++ "* f = (" ++ frameTy ++ "*)raw;")
+  let _ = wl out "    TkyStatus st = TKY_DONE_OK;"
+  let _ = if usesTmpOut then wl out "    TkyOutcome tmp_out = { tky_unit() };" else ()
+  let _ = emitSimdLocalDeclsC out cf.simdLocalTys 0 (@list.len cf.simdLocalTys)
+  let _ = emitLocalDecls out cf.localsCount
+  let _ = wl out "    for (;;) {"
+  let _ = wl out "        switch (f->hdr.state) {"
+  let _ = w out bodyStr
+  let _ = wl out "            default:"
+  let _ = wl out "                *out_st = TKY_DONE_OK; out->value = tky_unit(); return TKY_CORO_READY;"
+  let _ = wl out "        }"
+  let _ = wl out "    }"
+  let _ =
+    if usesCleanup then
+      let _ = wl out "cleanup:"
+      let _ = coroEmitClearLocalArr out "    " cf.localsCount
+      let _ = wl out "    *out_st = st;"
+      wl out "    return TKY_CORO_READY;"
+    else
+      let _ = wl out "    (void)st;"
+      ()
+  let _ = wl out "}\n"
+  let _ = emitCoroCreateFn out cf
+  if cf.isClosure then
+    let _ = wl out ("TkyStatus " ++ sym ++ "(TkyFiberCtx* restrict ctx, const TkyEnv* restrict env, const TkyVal* restrict captures, uint32_t argc, const TkyVal* restrict argv, TkyOutcome* restrict out) {")
+    let _ = wl out ("    TkyCoroFrame* _cf = " ++ sym ++ "_coro_create(captures, argc, argv);")
+    let _ = wl out "    return tky_coro_drive_sync(ctx, env, _cf, out);"
+    wl out "}\n"
+  else
+    let _ = w out ("TkyStatus " ++ sym ++ "(TkyFiberCtx* restrict ctx, const TkyEnv* restrict env")
+    let _ = emitFnParams out 0 cf.paramCount
+    let _ = wl out ", TkyOutcome* restrict out) {"
+    let _ = w out ("    TkyCoroFrame* _cf = " ++ sym ++ "_coro_create(")
+    let _ =
+      if cf.paramCount == 0 then ()
+      else
+        let _ = w out "arg_0"
+        emitFnArgNames out 1 cf.paramCount
+    let _ = wl out ");"
+    let _ = wl out "    return tky_coro_drive_sync(ctx, env, _cf, out);"
+    wl out "}\n"
+
+fn emitOneCoroFn :
+  MutableBuffer -> Ref -> List @mir.MirTsForeignDecl -> List @mir.MirSwiftForeignDecl -> List @mir.MirKotlinForeignDecl ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String @mir_parity.MirFnAbi -> MutableMap String @mir_parity.MirClosureAbi ->
+  CLitPool -> @mir_coro.CoroProgramPlan -> @mir_coro.CoroFn -> Unit with { Mut }
+fn emitOneCoroFn out nextLabel tsDecls swiftDecls kotlinDecls fastFns fnAbis closureAbis lits coroPlan cf =
+  let needsPending = coroStatesNeedPending cf.states 0 (@list.len cf.states)
+  let _ = wl out ("static TkyCoroPoll " ++ cf.symbol ++ "_coro_resume(TkyFiberCtx* restrict ctx, const TkyEnv* restrict env, TkyCoroFrame* restrict raw, TkyStatus resume_status, TkyVal resume_val, TkyStatus* restrict out_st, TkyOutcome* restrict out);")
+  let _ = emitCoroStructAndDrop out cf needsPending
+  emitCoroResumeAndWrapper out nextLabel tsDecls swiftDecls kotlinDecls fastFns fnAbis closureAbis lits coroPlan cf
+
+fn emitCoroCreateFwdDecl : MutableBuffer -> @mir_coro.CoroFn -> Bool -> Unit with { Mut }
+fn emitCoroCreateFwdDecl out cf isExt =
+  let pfx = if isExt then "extern " else ""
+  if cf.isClosure then
+    wl out (pfx ++ "TkyCoroFrame* " ++ cf.symbol ++ "_coro_create(const TkyVal* captures, uint32_t argc, const TkyVal* argv);")
+  else
+    let _ = w out (pfx ++ "TkyCoroFrame* " ++ cf.symbol ++ "_coro_create(")
+    let _ =
+      if cf.paramCount == 0 then w out "void"
+      else
+        let _ = w out "TkyVal arg_0"
+        emitFnParams out 1 cf.paramCount
+    wl out ");"
+
+fn emitLocalCoroCreateFwdDecls : MutableBuffer -> @mir_coro.CoroProgramPlan -> List @mir.MirFn -> List @mir.MirClosureFn -> Unit with { Mut }
+fn emitLocalCoroCreateFwdDecls out coroPlan fns closures =
+  let _ = emitLocalCoroFnDeclsLoop out coroPlan.coroFns fns 0 (@list.len fns)
+  emitLocalCoroClosDeclsLoop out coroPlan.coroClosures closures 0 (@list.len closures)
+
+fn emitLocalCoroFnDeclsLoop : MutableBuffer -> MutableMap String @mir_coro.CoroFn -> List @mir.MirFn -> Int -> Int -> Unit with { Mut }
+fn emitLocalCoroFnDeclsLoop out coroFns fns i n =
+  if i >= n then ()
+  else
+    let sym = (mirListItem fns i).symbol
+    let _ =
+      if @mutableMap.has coroFns sym then
+        let cf = @mutableMap.getOr coroFns sym (dummyCoroFnC ())
+        emitCoroCreateFwdDecl out cf false
+      else ()
+    emitLocalCoroFnDeclsLoop out coroFns fns (i + 1) n
+
+fn emitLocalCoroClosDeclsLoop : MutableBuffer -> MutableMap String @mir_coro.CoroFn -> List @mir.MirClosureFn -> Int -> Int -> Unit with { Mut }
+fn emitLocalCoroClosDeclsLoop out coroClos closures i n =
+  if i >= n then ()
+  else
+    let sym = (mirListItem closures i).symbol
+    let _ =
+      if @mutableMap.has coroClos sym then
+        let cf = @mutableMap.getOr coroClos sym (dummyCoroFnC ())
+        emitCoroCreateFwdDecl out cf false
+      else ()
+    emitLocalCoroClosDeclsLoop out coroClos closures (i + 1) n
+
+fn dummyCoroFnC : Unit -> @mir_coro.CoroFn
+fn dummyCoroFnC () =
+  @mir_coro.CoroFn {
+    symbol = "", isClosure = false, captureCount = 0, paramCount = 0, localsCount = 0,
+    frameSlots = [], frameSlotCount = 0, frameSlotLocals = [], paramSlots = [],
+    captureSlots = [], envSlots = [], simdLocalTys = [], states = [],
+    entryState = 0, hasBlockingBoundary = false
+  }

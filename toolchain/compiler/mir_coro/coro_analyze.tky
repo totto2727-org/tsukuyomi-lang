@@ -1,0 +1,362 @@
+-- Fixed-point suspendability and stackful-boundary analysis for MIR (O2b).
+
+fn capIdMaySuspend : @typ.CapId -> Bool
+fn capIdMaySuspend cap =
+  match cap with
+    | @typ.CapBuiltin name ->
+      name == "Async" || name == "Clock" || name == "Ffi"
+    | @typ.CapUser _ -> true
+
+fn checkCapKeysSuspend : Map String @typ.CapId -> List String -> Int -> Int -> Bool
+fn checkCapKeysSuspend caps ks i n =
+  if i < 0 || i >= n || i >= @list.len ks then false
+  else
+    let k = @list.at ks i
+    let cid = @map.getOr caps k (@typ.CapBuiltin "")
+    if capIdMaySuspend cid then true
+    else checkCapKeysSuspend caps ks (i + 1) n
+
+pub fn effectRowMaySuspend : @typ.EffectRow -> Bool
+pub fn effectRowMaySuspend row =
+  let ks = @map.keys row.caps
+  checkCapKeysSuspend row.caps ks 0 (@list.len ks)
+
+fn isDirectSuspendingBuiltinName : String -> Bool
+fn isDirectSuspendingBuiltinName name =
+  match name with
+    | "clock.sleepMs" -> true
+    | "clock.timeout" -> true
+    | "schedule.retry" -> true
+    | "fiber.yieldNow" -> true
+    | "fiber.join" -> true
+    | "fiber.zip" -> true
+    | "fiber.all" -> true
+    | "fiber.race" -> true
+    | "deferred.await" -> true
+    | "queue.offer" -> true
+    | "queue.take" -> true
+    | "semaphore.withPermits" -> true
+    | _ -> false
+
+fn isScopedSuspendingBuiltinName : String -> Bool
+fn isScopedSuspendingBuiltinName name =
+  match name with
+    | "scope.acquireRelease" -> true
+    | "scope.ensuring" -> true
+    | "scope.onInterrupt" -> true
+    | "layer.provide" -> true
+    | _ -> false
+
+pub fn isSuspendingBuiltinName : String -> Bool
+pub fn isSuspendingBuiltinName name =
+  isDirectSuspendingBuiltinName name || isScopedSuspendingBuiltinName name
+
+pub fn isBlockingBuiltinName : String -> Bool
+pub fn isBlockingBuiltinName name =
+  match name with
+    | "proc.run" -> true
+    | "proc.capture" -> true
+    | "io.readLine" -> true
+    | "io.readBytes" -> true
+    | "io.readStdinBytes" -> true
+    | "array.parallelFill" -> true
+    | "array.parallelMap" -> true
+    | "array.parallelMapWithIndex" -> true
+    | "array.parallelFillChunked" -> true
+    | "array.parallelMapChunked" -> true
+    | "array.parallelMapWithIndexChunked" -> true
+    | _ -> false
+
+pub fn isHofBuiltinName : String -> Bool
+pub fn isHofBuiltinName name =
+  match name with
+    | "list.map" -> true
+    | "list.fold" -> true
+    | "array.map" -> true
+    | "array.fold" -> true
+    | "array.filter" -> true
+    | "array.tabulate" -> true
+    | "array.mapWithIndex" -> true
+    | _ -> false
+
+record AnalyzeCtx {
+  analysis : CoroAnalysis,
+  nonSuspendingByEffect : MutableMap String Int,
+  swiftAsyncIds : MutableMap String Int,
+  kotlinAsyncIds : MutableMap String Int,
+  wasmAsyncIds : MutableMap String Int,
+  wasmPureIds : MutableMap String Int,
+  anyClosCanSuspend : Bool,
+  anyClosNeedsStackful : Bool
+}
+
+fn markSym : MutableMap String Int -> String -> Bool with { Mut }
+fn markSym m sym =
+  if @mutableMap.has m sym then false
+  else
+    let _ = @mutableMap.set m sym 1
+    true
+
+fn collectPkgEffectsAndForeigns : @typ.CheckedPkg -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn collectPkgEffectsAndForeigns pkg nonSusp pureFns =
+  let _ = collectPkgFnEffects pkg pkg.pkgId pkg.fnNames 0 (@list.len pkg.fnNames) nonSusp
+  collectPkgForeignPures pkg pkg.foreignFnNames 0 (@list.len pkg.foreignFnNames) pureFns
+
+fn collectPkgFnEffects : @typ.CheckedPkg -> Int -> List String -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn collectPkgFnEffects pkg pid names i n nonSusp =
+  if i < 0 || i >= n || i >= @list.len names then ()
+  else
+    let fname = @list.at names i
+    let _ =
+      if @map.has pkg.fns fname then
+        let fi = @map.getOr pkg.fns fname (@mir_type.dummyFn ())
+        if not (effectRowMaySuspend fi.effects) then
+          @mutableMap.set nonSusp (@mir_type.fnSymbol pid fname) 1
+        else ()
+      else ()
+    collectPkgFnEffects pkg pid names (i + 1) n nonSusp
+
+fn collectPkgForeignPures : @typ.CheckedPkg -> List String -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn collectPkgForeignPures pkg names i n pureFns =
+  if i < 0 || i >= n || i >= @list.len names then ()
+  else
+    let fname = @list.at names i
+    let _ =
+      if @map.has pkg.foreignFns fname then
+        let ff = @map.getOr pkg.foreignFns fname (@mir_type.dummyForeign ())
+        if ff.isPure then
+          @mutableMap.set pureFns ff.symbol 1
+        else ()
+      else ()
+    collectPkgForeignPures pkg names (i + 1) n pureFns
+
+fn collectAllWsMeta : List @typ.CheckedPkg -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn collectAllWsMeta pkgs i n nonSusp pureFns =
+  if i < 0 || i >= n || i >= @list.len pkgs then ()
+  else
+    let _ = collectPkgEffectsAndForeigns (@list.at pkgs i) nonSusp pureFns
+    collectAllWsMeta pkgs (i + 1) n nonSusp pureFns
+
+fn indexSwiftDecls : List @mir.MirSwiftForeignDecl -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn indexSwiftDecls ds i n out =
+  if i < 0 || i >= n || i >= @list.len ds then ()
+  else
+    let d = @list.at ds i
+    let _ = if d.isAsync then @mutableMap.set out (@int.toString d.id) 1 else ()
+    indexSwiftDecls ds (i + 1) n out
+
+fn indexKotlinDecls : List @mir.MirKotlinForeignDecl -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn indexKotlinDecls ds i n out =
+  if i < 0 || i >= n || i >= @list.len ds then ()
+  else
+    let d = @list.at ds i
+    let _ = if d.isAsync then @mutableMap.set out (@int.toString d.id) 1 else ()
+    indexKotlinDecls ds (i + 1) n out
+
+fn indexWasmDecls : List @mir.MirWasmForeignDecl -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn indexWasmDecls ds i n asyncOut pureOut =
+  if i < 0 || i >= n || i >= @list.len ds then ()
+  else
+    let d = @list.at ds i
+    let k = @int.toString d.id
+    let _ = if d.isAsync then @mutableMap.set asyncOut k 1 else ()
+    let _ = if d.isPure && not d.isAsync then @mutableMap.set pureOut k 1 else ()
+    indexWasmDecls ds (i + 1) n asyncOut pureOut
+
+-- Returns (addedSuspend, addedStackful)
+fn scanStmt : AnalyzeCtx -> Bool -> @mir.MirStmt -> (Bool, Bool) with { Mut }
+fn scanStmt ctx allowSuspByEffect stmt =
+  let a = ctx.analysis
+  match stmt with
+    | @mir.MCallDirect _ calleeSym _ _ ->
+      let s = allowSuspByEffect && @mutableMap.has a.canSuspendFns calleeSym
+      let k = @mutableMap.has a.needsStackfulFns calleeSym
+      (s, k)
+    | @mir.MCallClosure _ _ _ _ ->
+      let s = allowSuspByEffect && ctx.anyClosCanSuspend
+      let k = allowSuspByEffect && ctx.anyClosNeedsStackful
+      (s, k)
+    | @mir.MCapGetOp _ _ _ _ ->
+      let s = allowSuspByEffect && ctx.anyClosCanSuspend
+      (s, false)
+    | @mir.MCallBuiltin _ name _ _ ->
+      scanBuiltin ctx allowSuspByEffect name
+    | @mir.MCallBuiltinUnchecked _ name _ _ ->
+      scanBuiltin ctx allowSuspByEffect name
+    | @mir.MCallForeign _ sym _ _ ->
+      (false, not (@mutableMap.has a.pureForeignSyms sym))
+    | @mir.MCallForeignTs _ _ _ _ _ ->
+      (false, true)
+    | @mir.MCallForeignSwift _ did _ _ _ ->
+      (allowSuspByEffect && @mutableMap.has ctx.swiftAsyncIds (@int.toString did), true)
+    | @mir.MCallForeignKotlin _ did _ _ _ ->
+      (allowSuspByEffect && @mutableMap.has ctx.kotlinAsyncIds (@int.toString did), true)
+    | @mir.MCallForeignWasm _ did _ _ ->
+      let k = @int.toString did
+      let isAsync = @mutableMap.has ctx.wasmAsyncIds k
+      let isPure = @mutableMap.has ctx.wasmPureIds k
+      (isAsync, not isPure)
+    | @mir.MIf _ tb eb _ _ _ ->
+      let (s1, k1) = scanStmts ctx allowSuspByEffect tb 0 (@list.len tb) false false
+      let (s2, k2) = scanStmts ctx allowSuspByEffect eb 0 (@list.len eb) false false
+      (s1 || s2, k1 || k2)
+    | @mir.MMatch _ arms _ ->
+      scanMatchArms ctx allowSuspByEffect arms 0 (@list.len arms) false false
+    | @mir.MCatch tb _ _ arms _ ->
+      let (s1, k1) = scanStmts ctx allowSuspByEffect tb 0 (@list.len tb) false false
+      let (s2, k2) = scanCatchArms ctx allowSuspByEffect arms 0 (@list.len arms) false false
+      (s1 || s2, k1 || k2)
+    | @mir.MWithLayerEnv _ _ _ body ->
+      scanStmts ctx allowSuspByEffect body 0 (@list.len body) false false
+    | @mir.MStripMinedLoop _ _ _ _ _ body ->
+      scanStmts ctx allowSuspByEffect body 0 (@list.len body) false false
+    | _ -> (false, false)
+
+fn scanBuiltin : AnalyzeCtx -> Bool -> String -> (Bool, Bool)
+fn scanBuiltin ctx allowSuspByEffect name =
+  let susp =
+    if isDirectSuspendingBuiltinName name then true
+    else if isScopedSuspendingBuiltinName name then allowSuspByEffect && ctx.anyClosCanSuspend
+    else false
+  let stack =
+    if isBlockingBuiltinName name then true
+    else if isHofBuiltinName name then allowSuspByEffect && ctx.anyClosCanSuspend
+    else false
+  (susp, stack)
+
+fn scanStmts : AnalyzeCtx -> Bool -> List @mir.MirStmt -> Int -> Int -> Bool -> Bool -> (Bool, Bool) with { Mut }
+fn scanStmts ctx allowSuspByEffect stmts i n accS accK =
+  if i < 0 || i >= n || i >= @list.len stmts then (accS, accK)
+  else
+    let (s, k) = scanStmt ctx allowSuspByEffect (@list.at stmts i)
+    scanStmts ctx allowSuspByEffect stmts (i + 1) n (accS || s) (accK || k)
+
+fn scanMatchArms : AnalyzeCtx -> Bool -> List @mir.MirMatchArm -> Int -> Int -> Bool -> Bool -> (Bool, Bool) with { Mut }
+fn scanMatchArms ctx allowSuspByEffect arms i n accS accK =
+  if i < 0 || i >= n || i >= @list.len arms then (accS, accK)
+  else
+    let a = @list.at arms i
+    let (s, k) = scanStmts ctx allowSuspByEffect a.body 0 (@list.len a.body) false false
+    scanMatchArms ctx allowSuspByEffect arms (i + 1) n (accS || s) (accK || k)
+
+fn scanCatchArms : AnalyzeCtx -> Bool -> List @mir.MirCatchArm -> Int -> Int -> Bool -> Bool -> (Bool, Bool) with { Mut }
+fn scanCatchArms ctx allowSuspByEffect arms i n accS accK =
+  if i < 0 || i >= n || i >= @list.len arms then (accS, accK)
+  else
+    let a = @list.at arms i
+    let (s, k) = scanStmts ctx allowSuspByEffect a.body 0 (@list.len a.body) false false
+    scanCatchArms ctx allowSuspByEffect arms (i + 1) n (accS || s) (accK || k)
+
+fn scanFnPass : AnalyzeCtx -> List @mir.MirFn -> Int -> Int -> Bool -> Bool with { Mut }
+fn scanFnPass ctx fns i n changed =
+  if i < 0 || i >= n || i >= @list.len fns then changed
+  else
+    let f = @list.at fns i
+    let allowSusp = not (@mutableMap.has ctx.nonSuspendingByEffect f.symbol)
+    let (s, k) = scanStmts ctx allowSusp f.body 0 (@list.len f.body) false false
+    let c1 = if s then markSym ctx.analysis.canSuspendFns f.symbol else false
+    let c2 = if k then markSym ctx.analysis.needsStackfulFns f.symbol else false
+    scanFnPass ctx fns (i + 1) n (changed || c1 || c2)
+
+fn scanClosPass : AnalyzeCtx -> List @mir.MirClosureFn -> Int -> Int -> Bool -> (Bool, Bool, Bool) with { Mut }
+fn scanClosPass ctx cs i n changed =
+  if i < 0 || i >= n || i >= @list.len cs then
+    (changed, @mutableMap.len ctx.analysis.canSuspendClosures > 0, @mutableMap.len ctx.analysis.needsStackfulClosures > 0)
+  else
+    let c = @list.at cs i
+    let (s, k) = scanStmts ctx true c.body 0 (@list.len c.body) false false
+    let c1 = if s then markSym ctx.analysis.canSuspendClosures c.symbol else false
+    let c2 = if k then markSym ctx.analysis.needsStackfulClosures c.symbol else false
+    scanClosPass ctx cs (i + 1) n (changed || c1 || c2)
+
+fn runFixedPoint : AnalyzeCtx -> List @mir.MirFn -> List @mir.MirClosureFn -> CoroAnalysis with { Mut }
+fn runFixedPoint ctx fns cs =
+  let cF = scanFnPass ctx fns 0 (@list.len fns) false
+  let (cC, anyCS, anyCK) = scanClosPass ctx cs 0 (@list.len cs) false
+  let flagChanged = (anyCS && not ctx.anyClosCanSuspend) || (anyCK && not ctx.anyClosNeedsStackful)
+  if cF || cC || flagChanged then
+    let nextCtx = AnalyzeCtx {
+      analysis = ctx.analysis,
+      nonSuspendingByEffect = ctx.nonSuspendingByEffect,
+      swiftAsyncIds = ctx.swiftAsyncIds,
+      kotlinAsyncIds = ctx.kotlinAsyncIds,
+      wasmAsyncIds = ctx.wasmAsyncIds,
+      wasmPureIds = ctx.wasmPureIds,
+      anyClosCanSuspend = anyCS,
+      anyClosNeedsStackful = anyCK
+    }
+    runFixedPoint nextCtx fns cs
+  else ctx.analysis
+
+fn collectUnitItems : List @mir.PkgMirUnit -> Int -> Int -> MutableArray @mir.MirFn -> MutableArray @mir.MirClosureFn -> Unit with { Mut }
+fn collectUnitItems units i n fnOut clOut =
+  if i < 0 || i >= n || i >= @list.len units then ()
+  else
+    let u = @list.at units i
+    let _ = pushFns u.functions 0 (@list.len u.functions) fnOut
+    let _ = pushClos u.closures 0 (@list.len u.closures) clOut
+    collectUnitItems units (i + 1) n fnOut clOut
+
+fn pushFns : List @mir.MirFn -> Int -> Int -> MutableArray @mir.MirFn -> Unit with { Mut }
+fn pushFns xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    pushFns xs (i + 1) n out
+
+fn pushClos : List @mir.MirClosureFn -> Int -> Int -> MutableArray @mir.MirClosureFn -> Unit with { Mut }
+fn pushClos xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    pushClos xs (i + 1) n out
+
+fn populateWsMeta : Option @typ.CheckedWorkspace -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn populateWsMeta wsOpt nonSusp pureFns =
+  match wsOpt with
+    | Some ws -> collectAllWsMeta ws.packages 0 (@list.len ws.packages) nonSusp pureFns
+    | None -> ()
+
+pub fn analyzeProgramCoro : @mir.MirProgram -> Option @typ.CheckedWorkspace -> CoroAnalysis with { Mut }
+pub fn analyzeProgramCoro prog wsOpt =
+  let a = emptyCoroAnalysis ()
+  let nonSusp = @mutableMap.new ()
+  let _ = populateWsMeta wsOpt nonSusp a.pureForeignSyms
+  let swiftAsync = @mutableMap.new ()
+  let kotlinAsync = @mutableMap.new ()
+  let wasmAsync = @mutableMap.new ()
+  let wasmPure = @mutableMap.new ()
+  let _ = indexSwiftDecls prog.swiftForeignDecls 0 (@list.len prog.swiftForeignDecls) swiftAsync
+  let _ = indexKotlinDecls prog.kotlinForeignDecls 0 (@list.len prog.kotlinForeignDecls) kotlinAsync
+  let _ = indexWasmDecls prog.wasmForeignDecls 0 (@list.len prog.wasmForeignDecls) wasmAsync wasmPure
+  let ctx = AnalyzeCtx {
+    analysis = a,
+    nonSuspendingByEffect = nonSusp,
+    swiftAsyncIds = swiftAsync,
+    kotlinAsyncIds = kotlinAsync,
+    wasmAsyncIds = wasmAsync,
+    wasmPureIds = wasmPure,
+    anyClosCanSuspend = false,
+    anyClosNeedsStackful = false
+  }
+  runFixedPoint ctx prog.functions prog.closures
+
+pub fn analyzeUnitsCoro : List @mir.PkgMirUnit -> Option @typ.CheckedWorkspace -> CoroAnalysis with { Mut }
+pub fn analyzeUnitsCoro units wsOpt =
+  let a = emptyCoroAnalysis ()
+  let nonSusp = @mutableMap.new ()
+  let _ = populateWsMeta wsOpt nonSusp a.pureForeignSyms
+  let fnBuf = @mutableArray.new ()
+  let clBuf = @mutableArray.new ()
+  let _ = collectUnitItems units 0 (@list.len units) fnBuf clBuf
+  let ctx = AnalyzeCtx {
+    analysis = a,
+    nonSuspendingByEffect = nonSusp,
+    swiftAsyncIds = @mutableMap.new (),
+    kotlinAsyncIds = @mutableMap.new (),
+    wasmAsyncIds = @mutableMap.new (),
+    wasmPureIds = @mutableMap.new (),
+    anyClosCanSuspend = false,
+    anyClosNeedsStackful = false
+  }
+  runFixedPoint ctx (@mutableArray.toList fnBuf) (@mutableArray.toList clBuf)

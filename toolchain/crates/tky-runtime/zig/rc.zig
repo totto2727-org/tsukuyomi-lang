@@ -511,47 +511,51 @@ pub export fn tky_obj_drop_slow(obj: ?*abi.TkyObjHeader) callconv(.c) void {
         const live = @atomicLoad(i64, &t.live_delta, .monotonic);
         @atomicStore(i64, &t.live_delta, live - 1, .monotonic);
 
-        if (pc > 0 and pc < TKY_POOL_CLASSES) {
-            if (from_slab == 0 and t.freelist_counts[pc] >= TKY_POOL_MAX_PER_CLASS) {
-                std.c.free(base);
-            } else {
-                const node: *TkyFreeNode = @ptrCast(@alignCast(base));
-                node.next = t.freelists[pc];
-                node.from_slab = from_slab;
-                t.freelists[pc] = node;
-                t.freelist_counts[pc] += 1;
+        poolFreeBase(t, base, pc, from_slab);
+        cur_opt = tail_next;
+    }
+}
 
-                if (t.freelist_counts[pc] > TKY_POOL_MAX_PER_CLASS) {
-                    // Leave just-freed head intact (preserves LIFO reuse) and detach older tail batch.
-                    var slab_head: ?*TkyFreeNode = null;
-                    var slab_tail: ?*TkyFreeNode = null;
-                    var slab_count: u32 = 0;
-                    var cursor = node.next;
-                    var detached: u32 = 0;
-                    while (detached < TKY_POOL_BATCH) {
-                        const n = cursor orelse break;
-                        cursor = n.next;
-                        detached += 1;
-                        if (n.from_slab == 1) {
-                            n.next = slab_head;
-                            if (slab_tail == null) slab_tail = n;
-                            slab_head = n;
-                            slab_count += 1;
-                        } else {
-                            std.c.free(n);
-                        }
-                    }
-                    node.next = cursor;
-                    t.freelist_counts[pc] -= detached;
-                    if (slab_head) |sh| {
-                        centralPushChain(pc, sh, slab_tail.?, slab_count);
+fn poolFreeBase(tls: *TkyTlsState, base: [*]u8, pc: u8, from_slab: u8) void {
+    if (pc > 0 and pc < TKY_POOL_CLASSES) {
+        if (from_slab == 0 and tls.freelist_counts[pc] >= TKY_POOL_MAX_PER_CLASS) {
+            std.c.free(base);
+        } else {
+            const node: *TkyFreeNode = @ptrCast(@alignCast(base));
+            node.next = tls.freelists[pc];
+            node.from_slab = from_slab;
+            tls.freelists[pc] = node;
+            tls.freelist_counts[pc] += 1;
+
+            if (tls.freelist_counts[pc] > TKY_POOL_MAX_PER_CLASS) {
+                // Leave just-freed head intact (preserves LIFO reuse) and detach older tail batch.
+                var slab_head: ?*TkyFreeNode = null;
+                var slab_tail: ?*TkyFreeNode = null;
+                var slab_count: u32 = 0;
+                var cursor = node.next;
+                var detached: u32 = 0;
+                while (detached < TKY_POOL_BATCH) {
+                    const n = cursor orelse break;
+                    cursor = n.next;
+                    detached += 1;
+                    if (n.from_slab == 1) {
+                        n.next = slab_head;
+                        if (slab_tail == null) slab_tail = n;
+                        slab_head = n;
+                        slab_count += 1;
+                    } else {
+                        std.c.free(n);
                     }
                 }
+                node.next = cursor;
+                tls.freelist_counts[pc] -= detached;
+                if (slab_head) |sh| {
+                    centralPushChain(pc, sh, slab_tail.?, slab_count);
+                }
             }
-        } else if (from_slab == 0) {
-            std.c.free(base);
         }
-        cur_opt = tail_next;
+    } else if (from_slab == 0) {
+        std.c.free(base);
     }
 }
 
@@ -1286,8 +1290,203 @@ fn closureDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     }
 }
 
-pub export fn tky_closure_new(
+pub const k_empty_env: abi.TkyEnv = .{};
+
+const RawAllocMeta = extern struct {
+    pool_class: u8 = 0,
+    from_slab: u8 = 0,
+    _pad0: u16 = 0,
+    _pad1: u32 = 0,
+    _pad2: u64 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(RawAllocMeta) == 16);
+}
+
+pub export fn tky_coro_alloc(size: usize) callconv(.c) ?*anyopaque {
+    const req = if (size == 0) @as(usize, 1) else size;
+    if (req > std.math.maxInt(usize) - @sizeOf(RawAllocMeta)) {
+        stderrWrite("tky_rt: coroutine allocation size overflow\n");
+        std.c.abort();
+    }
+    const total = @sizeOf(RawAllocMeta) + req;
+    const pc = sizeToPoolClass(total);
+    const tls = tlsGet();
+    var base: [*]u8 = undefined;
+    var from_slab: u8 = 0;
+
+    if (pc > 0) {
+        if (tls.freelists[pc]) |node| {
+            tls.freelists[pc] = node.next;
+            from_slab = node.from_slab;
+            tls.freelist_counts[pc] -= 1;
+            base = @ptrCast(node);
+        } else {
+            const batch = centralPopBatch(pc, TKY_POOL_BATCH);
+            if (batch.head) |head| {
+                tls.freelists[pc] = head.next;
+                tls.freelist_counts[pc] = batch.count - 1;
+                from_slab = head.from_slab;
+                base = @ptrCast(head);
+            } else {
+                base = slabRefill(tls, pc);
+                from_slab = 1;
+            }
+        }
+        @memset(base[@sizeOf(RawAllocMeta) .. @sizeOf(RawAllocMeta) + req], 0);
+    } else {
+        const raw = std.c.calloc(1, total) orelse {
+            stderrPrint("tky_rt: out of memory allocating {d} coro bytes\n", .{total});
+            std.c.abort();
+        };
+        base = @ptrCast(raw);
+    }
+
+    const meta: *RawAllocMeta = @ptrCast(@alignCast(base));
+    meta.* = .{
+        .pool_class = pc,
+        .from_slab = from_slab,
+    };
+    const cur = @atomicLoad(i64, &tls.live_delta, .monotonic);
+    @atomicStore(i64, &tls.live_delta, cur + 1, .monotonic);
+    return @ptrCast(base + @sizeOf(RawAllocMeta));
+}
+
+pub export fn tky_coro_free(ptr: ?*anyopaque, size: usize) callconv(.c) void {
+    _ = size;
+    const p = ptr orelse return;
+    const base: [*]u8 = @as([*]u8, @ptrCast(p)) - @sizeOf(RawAllocMeta);
+    const meta: *const RawAllocMeta = @ptrCast(@alignCast(base));
+    const pc = meta.pool_class;
+    const from_slab = meta.from_slab;
+
+    const tls = tlsGet();
+    const cur = @atomicLoad(i64, &tls.live_delta, .monotonic);
+    @atomicStore(i64, &tls.live_delta, cur - 1, .monotonic);
+
+    poolFreeBase(tls, base, pc, from_slab);
+}
+
+const SharedEnvImpl = struct {
+    refs: u32 = 1,
+    env: abi.TkyEnv = .{},
+};
+
+fn envHasAnyCap(env: *const abi.TkyEnv) bool {
+    for (0..abi.MAX_CAPS) |i| {
+        if (env.caps[i].tag != abi.TKY_TAG_UNIT) return true;
+    }
+    return false;
+}
+
+pub fn sharedEnvFromRaw(env_opt: ?*const abi.TkyEnv) ?*abi.TkySharedEnv {
+    const e = env_opt orelse return null;
+    if (e == &k_empty_env or !envHasAnyCap(e)) return null;
+    const se: *SharedEnvImpl = @ptrCast(@alignCast(tky_coro_alloc(@sizeOf(SharedEnvImpl)).?));
+    @atomicStore(u32, &se.refs, 1, .monotonic);
+    for (0..abi.MAX_CAPS) |i| {
+        if (e.caps[i].tag != abi.TKY_TAG_UNIT) {
+            tky_promote_shared_val(e.caps[i]);
+            se.env.caps[i] = retain(e.caps[i]);
+        } else {
+            se.env.caps[i] = abi.tkyUnit();
+        }
+    }
+    return @ptrCast(se);
+}
+
+pub fn sharedEnvClone(env_opt: ?*const abi.TkyEnv) *abi.TkySharedEnv {
+    const se: *SharedEnvImpl = @ptrCast(@alignCast(tky_coro_alloc(@sizeOf(SharedEnvImpl)).?));
+    @atomicStore(u32, &se.refs, 1, .monotonic);
+    if (env_opt) |e| {
+        if (e != &k_empty_env) {
+            for (0..abi.MAX_CAPS) |i| {
+                if (e.caps[i].tag != abi.TKY_TAG_UNIT) {
+                    tky_promote_shared_val(e.caps[i]);
+                    se.env.caps[i] = retain(e.caps[i]);
+                } else {
+                    se.env.caps[i] = abi.tkyUnit();
+                }
+            }
+            return @ptrCast(se);
+        }
+    }
+    se.env = .{};
+    return @ptrCast(se);
+}
+
+pub fn sharedEnvSetCapCow(cur_opt: ?*abi.TkySharedEnv, slot: u32, val: abi.TkyVal) ?*abi.TkySharedEnv {
+    if (slot >= abi.MAX_CAPS) return cur_opt;
+    tky_promote_shared_val(val);
+    if (cur_opt) |cur_opaque| {
+        const cur: *SharedEnvImpl = @ptrCast(@alignCast(cur_opaque));
+        if (@atomicLoad(u32, &cur.refs, .acquire) == 1) {
+            const old = cur.env.caps[slot];
+            cur.env.caps[slot] = retain(val);
+            release(old);
+            return cur_opaque;
+        }
+        const next_opaque = sharedEnvClone(&cur.env);
+        const next: *SharedEnvImpl = @ptrCast(@alignCast(next_opaque));
+        const old = next.env.caps[slot];
+        next.env.caps[slot] = retain(val);
+        release(old);
+        tky_shared_env_unref(cur_opaque);
+        return next_opaque;
+    }
+    if (val.tag == abi.TKY_TAG_UNIT) return null;
+    const next_opaque = sharedEnvClone(null);
+    const next: *SharedEnvImpl = @ptrCast(@alignCast(next_opaque));
+    next.env.caps[slot] = retain(val);
+    return next_opaque;
+}
+
+pub export fn tky_shared_env_apply(base_env: ?*const abi.TkyEnv, layer: abi.TkyVal) callconv(.c) ?*abi.TkySharedEnv {
+    const obj = abi.tkyValAsObj(layer, abi.TKY_OBJ_LAYER) orelse return sharedEnvFromRaw(base_env);
+    const l: *const abi.TkyLayer = @ptrCast(@alignCast(obj));
+    if (l.count == 0) return sharedEnvFromRaw(base_env);
+    const se_opaque = sharedEnvClone(base_env);
+    const se: *SharedEnvImpl = @ptrCast(@alignCast(se_opaque));
+    const entries = l.entriesConstPtr();
+    for (0..l.count) |i| {
+        const slot = entries[i].cap_slot;
+        if (slot < abi.MAX_CAPS) {
+            tky_promote_shared_val(entries[i].vtable);
+            const old = se.env.caps[slot];
+            se.env.caps[slot] = retain(entries[i].vtable);
+            release(old);
+        }
+    }
+    return se_opaque;
+}
+
+pub export fn tky_shared_env_retain(env_opt: ?*abi.TkySharedEnv) callconv(.c) void {
+    const se: *SharedEnvImpl = @ptrCast(@alignCast(env_opt orelse return));
+    _ = @atomicRmw(u32, &se.refs, .Add, 1, .monotonic);
+}
+
+pub export fn tky_shared_env_unref(env_opt: ?*abi.TkySharedEnv) callconv(.c) void {
+    const se: *SharedEnvImpl = @ptrCast(@alignCast(env_opt orelse return));
+    if (@atomicRmw(u32, &se.refs, .Sub, 1, .acq_rel) == 1) {
+        for (0..abi.MAX_CAPS) |i| {
+            if (se.env.caps[i].tag == abi.TKY_TAG_OBJ) {
+                releaseObj(se.env.caps[i].payload.obj);
+            }
+        }
+        tky_coro_free(@ptrCast(se), @sizeOf(SharedEnvImpl));
+    }
+}
+
+pub export fn tky_shared_env_ptr(env_opt: ?*const abi.TkySharedEnv) callconv(.c) *const abi.TkyEnv {
+    const se: *const SharedEnvImpl = @ptrCast(@alignCast(env_opt orelse return &k_empty_env));
+    return &se.env;
+}
+
+pub export fn tky_closure_new_coro(
     fn_ptr: abi.TkyClosureFn,
+    coro_create_fn: ?abi.TkyCoroClosureCreateFn,
+    flags: u32,
     ncaptures: u32,
     captures: ?[*]const abi.TkyVal,
 ) callconv(.c) abi.TkyVal {
@@ -1300,7 +1499,8 @@ pub export fn tky_closure_new(
     const c: *abi.TkyClosure = @ptrCast(@alignCast(obj));
     c.fn_ptr = fn_ptr;
     c.ncaptures = ncaptures;
-    c._pad = 0;
+    c.flags = flags;
+    c.coro_create_fn = coro_create_fn;
     if (ncaptures > 0) {
         const src = captures.?;
         const dst = c.capturesPtr();
@@ -1309,6 +1509,14 @@ pub export fn tky_closure_new(
         }
     }
     return abi.tkyObj(&c.hdr);
+}
+
+pub export fn tky_closure_new(
+    fn_ptr: abi.TkyClosureFn,
+    ncaptures: u32,
+    captures: ?[*]const abi.TkyVal,
+) callconv(.c) abi.TkyVal {
+    return tky_closure_new_coro(fn_ptr, null, abi.TKY_CLOS_FLAG_NEEDS_STACKFUL, ncaptures, captures);
 }
 
 pub export fn tky_closure_call(
@@ -1923,6 +2131,33 @@ test "scoped layer LIFO unwind and rollback on make failure" {
     try std.testing.expectEqual(@as(i64, 21), tky_ref_get(log));
     try std.testing.expectEqual(@as(u32, 0), ctx.cancel_mask_depth);
     _ = base;
+}
+
+test "tky_coro_free overflows per-thread freelist to central pool without corrupting chain" {
+    const base = tky_live_allocations();
+    const total: usize = TKY_POOL_MAX_PER_CLASS + 512;
+    const ptrs = std.heap.c_allocator.alloc(?*anyopaque, total) catch unreachable;
+    defer std.heap.c_allocator.free(ptrs);
+
+    for (0..total) |i| {
+        ptrs[i] = tky_coro_alloc(64);
+        try std.testing.expect(ptrs[i] != null);
+    }
+    try std.testing.expectEqual(base + @as(i64, @intCast(total)), tky_live_allocations());
+
+    for (0..total) |i| {
+        tky_coro_free(ptrs[i], 64);
+    }
+    try std.testing.expectEqual(base, tky_live_allocations());
+
+    for (0..1024) |i| {
+        ptrs[i] = tky_coro_alloc(64);
+        try std.testing.expect(ptrs[i] != null);
+    }
+    for (0..1024) |i| {
+        tky_coro_free(ptrs[i], 64);
+    }
+    try std.testing.expectEqual(base, tky_live_allocations());
 }
 
 test "live allocations return to zero after test block" {

@@ -178,7 +178,7 @@ ael.Invariant("std_concurrent_thread_safety") {
 
 ael.Interface("tky_rt_abi") {
     title = "Tsukuyomi C11 Runtime ABI"
-    statement = "C11 static library ABI exposing Perceus RC, M:N stackful fibers, structured concurrency, and Scope finalizers to compiled Tsukuyomi programs."
+    statement = "C11 static library ABI exposing Perceus RC, hybrid stackless continuation + pooled M:N stackful fibers, structured concurrency, and Scope finalizers to compiled Tsukuyomi programs."
     mechanism = "api"
     preserves = [
         ref.invariant("exclusive_stack_ownership"),
@@ -662,6 +662,10 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("toolchain/compiler/mir/lower_control.tky", "One-shot continuation, handle, catch, and match cascade MIR lowering"),
         impl.file("toolchain/compiler/mir/lower_driver.tky", "Package/impl/monomorphization lowering, assembly, and workspace pipeline"),
         impl.file("toolchain/compiler/mir/perceus.tky", "Perceus last-use MRelease insertion pass"),
+        impl.file("toolchain/compiler/mir_coro/coro_ir.tky", "Stackless coroutine CFG IR, frame slots, and drop-map representation"),
+        impl.file("toolchain/compiler/mir_coro/coro_analyze.tky", "Effect-row canSuspend and needsStackful fixed-point analysis"),
+        impl.file("toolchain/compiler/mir_coro/coro_lower.tky", "Structured MIR to continuation-frame state-machine lowering and drop maps"),
+        impl.file("toolchain/compiler/mir_coro/coro_wbtest.tky", "Unit tests for mir_coro effect-row analysis and frame lowering"),
         impl.file("toolchain/compiler/mir/fast_analysis.tky", "Worker/wrapper unboxed fast-path analysis"),
         impl.file("toolchain/compiler/mir/pgo.tky", "Fail-closed proof-guided MIR optimizer"),
         impl.file("toolchain/compiler/mir/liveness_dce.tky", "Shared MIR backward liveness analysis, copy propagation, DCE, and local compaction"),
@@ -678,6 +682,7 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("toolchain/compiler/prove/testgen.tky", "Automated @oracle and constraint test generator for tky test --gen"),
         impl.file("toolchain/compiler/codegen_c/codegen_c.tky", "Warning-clean C11 TKY-ABI code generator"),
         impl.file("toolchain/compiler/codegen_c/c_emit_core.tky", "C11 emitter state, type conversion, symbol validation, and escaping helpers"),
+        impl.file("toolchain/compiler/codegen_c/c_emit_coro.tky", "C11 stackless continuation-frame struct, resume state machine, and drop-map emitter"),
         impl.file("toolchain/compiler/codegen_c/c_emit_boxed.tky", "Boxed C11 statement, foreign call, match/catch, and builtin emission"),
         impl.file("toolchain/compiler/codegen_c/c_emit_fast.tky", "Fast unboxed worker/wrapper C11 emission, musttail, and readonly-arg analysis"),
         impl.file("toolchain/compiler/codegen_c/c_chunk_split.tky", "Deterministic automatic C chunk splitting and foreign decl filtering"),
@@ -692,10 +697,14 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("toolchain/compiler/codegen_wasm_core/wasm_enc.tky", "Zero-LLVM Wasm binary encoder, DCE, features, runtime types, numeric/SIMD helpers"),
         impl.file("toolchain/compiler/codegen_wasm_rt_ext/rt_coll_array_core.tky", "Wasm runtime extensions for collections, stdlib, and SIMD bodies"),
         impl.file("toolchain/compiler/codegen_wasm_rt/rt_mem.tky", "Wasm core runtime allocator, Perceus RC, values, layers, slab, and control flow"),
+        impl.file("toolchain/compiler/codegen_wasm_coro/rt_coro.tky", "In-Wasm stackless continuation frame scheduler and timer/waiter queues"),
+        impl.file("toolchain/compiler/codegen_wasm_coro/rt_coro_sync.tky", "In-Wasm stackless Deferred, Queue, Semaphore, and layer.provide runtime"),
+        impl.file("toolchain/compiler/codegen_wasm_coro/rt_coro_comb.tky", "In-Wasm stackless zip, all, race, timeout, retry, scope, and withPermits combinators"),
         impl.file("toolchain/compiler/codegen_wasm_js/js_wrapper.tky", "Wasm JSPI/Web JavaScript and TypeScript declaration wrapper generator"),
         impl.file("toolchain/compiler/codegen_wasm_cm/cm_component.tky", "Wasm Component Model Canonical ABI lowering, lifting, and wrapper encoder"),
         impl.file("toolchain/compiler/codegen_wasm_fast/fast_fn.tky", "Wasm unboxed fast-path worker/wrapper MIR emitter"),
         impl.file("toolchain/compiler/codegen_wasm/codegen_wasm.tky", "Zero-LLVM direct WebAssembly binary encoder and top-level MIR lowering"),
+        impl.file("toolchain/compiler/codegen_wasm/emit_coro.tky", "Wasm stackless continuation-frame struct, resume dispatch, and wrapper emitter"),
         impl.file("toolchain/compiler/wasm_cm/component_enc.tky", "WebAssembly Component Model binary encoder"),
         impl.file("toolchain/compiler/wasm_release/wasm_release.tky", "Release Wasm optimization and artifact pipeline"),
         impl.file("toolchain/compiler/cache/cache.tky", "Content-hashed incremental build cache and CacheOs/PureCacheOs"),

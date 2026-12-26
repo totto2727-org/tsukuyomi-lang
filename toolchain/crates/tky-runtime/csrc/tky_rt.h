@@ -186,11 +186,19 @@ typedef struct TkyFiberCtx {
     int32_t _fuel_pad;
 } TkyFiberCtx;
 
+_Static_assert(sizeof(TkyFiberCtx) == 32, "TkyFiberCtx size must be 32");
 _Static_assert(offsetof(TkyFiberCtx, cancelled) == 4, "TkyFiberCtx.cancelled offset must be 4");
 _Static_assert(offsetof(TkyFiberCtx, worker_id) == 8, "TkyFiberCtx.worker_id offset must be 8");
 _Static_assert(offsetof(TkyFiberCtx, cancel_mask_depth) == 12, "TkyFiberCtx.cancel_mask_depth offset must be 12");
 _Static_assert(offsetof(TkyFiberCtx, fiber) == 16, "TkyFiberCtx.fiber offset must be 16");
 _Static_assert(offsetof(TkyFiberCtx, fuel) == 24, "TkyFiberCtx.fuel offset must be 24");
+_Static_assert(offsetof(TkyFiberCtx, _fuel_pad) == 28, "TkyFiberCtx._fuel_pad offset must be 28");
+
+#define TKY_CTX_FLAG_STACKLESS 1U
+
+static inline bool tky_ctx_is_stackless(const TkyFiberCtx* ctx) {
+    return (ctx->_fuel_pad & (int32_t)TKY_CTX_FLAG_STACKLESS) != 0;
+}
 
 typedef TkyStatus (*TkyClosureFn)(
     TkyFiberCtx* ctx,
@@ -200,6 +208,57 @@ typedef TkyStatus (*TkyClosureFn)(
     const TkyVal* argv,
     TkyOutcome* out
 );
+
+/* ---- Hybrid Stackless Coroutine Frame ABI (strictly additive) ---- */
+
+typedef enum {
+    TKY_CORO_READY = 0,
+    TKY_CORO_SUSPENDED = 1,
+    TKY_CORO_TAIL_CALL = 2,
+    TKY_CORO_NEED_STACK = 3
+} TkyCoroPoll;
+
+typedef struct TkySharedEnv TkySharedEnv;
+typedef struct TkyCoroFrame TkyCoroFrame;
+
+typedef TkyCoroPoll (*TkyCoroPollFn)(
+    TkyFiberCtx* ctx,
+    const TkyEnv* env,
+    TkyCoroFrame* frame,
+    TkyStatus resume_status,
+    TkyVal resume_val,
+    TkyStatus* out_status,
+    TkyOutcome* out_val
+);
+
+typedef void (*TkyCoroDropFn)(TkyCoroFrame* frame);
+
+typedef TkyCoroFrame* (*TkyCoroClosureCreateFn)(
+    const TkyVal* captures,
+    uint32_t argc,
+    const TkyVal* argv
+);
+
+struct TkyCoroFrame {
+    TkyCoroPollFn resume_fn;
+    TkyCoroDropFn drop_fn;
+    TkyCoroFrame* parent;
+    TkySharedEnv* owned_env;
+    int32_t state;
+    uint32_t flags;
+};
+
+_Static_assert(sizeof(TkyCoroFrame) == 40, "TkyCoroFrame size must be 40");
+_Static_assert(offsetof(TkyCoroFrame, resume_fn) == 0, "TkyCoroFrame.resume_fn offset must be 0");
+_Static_assert(offsetof(TkyCoroFrame, drop_fn) == 8, "TkyCoroFrame.drop_fn offset must be 8");
+_Static_assert(offsetof(TkyCoroFrame, parent) == 16, "TkyCoroFrame.parent offset must be 16");
+_Static_assert(offsetof(TkyCoroFrame, owned_env) == 24, "TkyCoroFrame.owned_env offset must be 24");
+_Static_assert(offsetof(TkyCoroFrame, state) == 32, "TkyCoroFrame.state offset must be 32");
+_Static_assert(offsetof(TkyCoroFrame, flags) == 36, "TkyCoroFrame.flags offset must be 36");
+
+#define TKY_CLOS_FLAG_NONE 0U
+#define TKY_CLOS_FLAG_NEEDS_STACKFUL 1U
+#define TKY_CLOS_FLAG_SYNC_SAFE 2U
 
 /* ---- Value Constructors ---- */
 
@@ -1033,6 +1092,13 @@ TkyStatus tky_list_fold(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal fn_val, TkyV
 
 /* Closure */
 TkyVal tky_closure_new(TkyClosureFn fn, uint32_t ncaptures, const TkyVal* captures);
+TkyVal tky_closure_new_coro(
+    TkyClosureFn fn,
+    TkyCoroClosureCreateFn coro_create_fn,
+    uint32_t flags,
+    uint32_t ncaptures,
+    const TkyVal* captures
+);
 TkyStatus tky_closure_call(
     TkyFiberCtx* ctx,
     const TkyEnv* env,
@@ -1950,6 +2016,54 @@ TkyStatus tky_semaphore_with_permits(
 
 void tky_test_assert_eq(TkyVal a, TkyVal b);
 void tky_test_assert_true(bool cond);
+
+/* ---- Hybrid Stackless Coroutine Runtime API ---- */
+
+/* Coroutine allocation & refcounted shared capability environment helpers */
+void* tky_coro_alloc(size_t size);
+void tky_coro_free(void* ptr, size_t size);
+TkySharedEnv* tky_shared_env_apply(const TkyEnv* base_env, TkyVal layer);
+void tky_shared_env_retain(TkySharedEnv* env);
+void tky_shared_env_unref(TkySharedEnv* env);
+const TkyEnv* tky_shared_env_ptr(const TkySharedEnv* env);
+
+/* Frame creation, push/tail-call, synchronous driver, and parking helpers.
+ * Wakeup contracts:
+ * - tky_coro_park_yield and tky_coro_park_sleep_ms advance frame->state to resume_state
+ *   before returning TKY_CORO_SUSPENDED; on resume, resume_status is TKY_DONE_CANCELLED
+ *   if unmasked cancellation occurred, else TKY_DONE_OK (resume_val is unit).
+ * - tky_coro_park_join, tky_coro_park_deferred_await, tky_coro_park_queue_offer, and
+ *   tky_coro_park_queue_take do NOT advance frame->state when returning TKY_CORO_SUSPENDED
+ *   so spurious wakeups retry cleanly in the same state. On completion or unmasked
+ *   cancellation they fill out_status/out_val and return TKY_CORO_READY.
+ *   For queue_offer, the caller must keep v retained in its frame across suspension. */
+TkyCoroFrame* tky_coro_from_closure(TkyVal closure, uint32_t argc, const TkyVal* argv);
+TkyCoroPoll tky_coro_push_frame(TkyFiberCtx* ctx, TkyCoroFrame* child, int32_t resume_state, TkyCoroFrame* parent);
+TkyCoroPoll tky_coro_replace_frame(TkyFiberCtx* ctx, TkyCoroFrame* next, TkyCoroFrame* current);
+TkyStatus tky_coro_drive_sync(TkyFiberCtx* ctx, const TkyEnv* env, TkyCoroFrame* root, TkyOutcome* out);
+TkyCoroPoll tky_coro_park_yield(TkyFiberCtx* ctx, int32_t resume_state, TkyCoroFrame* frame);
+TkyCoroPoll tky_coro_park_sleep_ms(TkyFiberCtx* ctx, int64_t ms, int32_t resume_state, TkyCoroFrame* frame, TkyStatus* out_status, TkyOutcome* out_val);
+TkyCoroPoll tky_coro_park_join(TkyFiberCtx* ctx, TkyVal fiber_val, int32_t resume_state, TkyCoroFrame* frame, TkyStatus* out_status, TkyOutcome* out_val);
+TkyCoroPoll tky_coro_park_deferred_await(TkyFiberCtx* ctx, TkyVal d, int32_t resume_state, TkyCoroFrame* frame, TkyStatus* out_status, TkyOutcome* out_val);
+TkyCoroPoll tky_coro_park_queue_offer(TkyFiberCtx* ctx, TkyVal q, TkyVal v, int32_t resume_state, TkyCoroFrame* frame, TkyStatus* out_status, TkyOutcome* out_val);
+TkyCoroPoll tky_coro_park_queue_take(TkyFiberCtx* ctx, TkyVal q, int32_t resume_state, TkyCoroFrame* frame, TkyStatus* out_status, TkyOutcome* out_val);
+
+/* Built-in stackless combinator frame constructors */
+TkyCoroFrame* tky_coro_new_fiber_zip(const TkyEnv* env, TkyVal left_thunk, TkyVal right_thunk);
+TkyCoroFrame* tky_coro_new_fiber_all(const TkyEnv* env, TkyVal thunk_list);
+TkyCoroFrame* tky_coro_new_fiber_race(const TkyEnv* env, TkyVal left_thunk, TkyVal right_thunk);
+TkyCoroFrame* tky_coro_new_clock_timeout(const TkyEnv* env, int64_t ms, TkyVal thunk);
+TkyCoroFrame* tky_coro_new_schedule_retry(const TkyEnv* env, TkyVal sched, TkyVal thunk);
+TkyCoroFrame* tky_coro_new_sem_with_permits(const TkyEnv* env, TkyVal sem, int64_t permits, TkyVal thunk);
+TkyCoroFrame* tky_coro_new_scope_acquire_release(const TkyEnv* env, TkyVal acq_thunk, TkyVal rel_fn, TkyVal use_fn);
+TkyCoroFrame* tky_coro_new_scope_ensuring(const TkyEnv* env, TkyVal body_thunk, TkyVal fin_thunk);
+TkyCoroFrame* tky_coro_new_scope_on_interrupt(const TkyEnv* env, TkyVal body_thunk, TkyVal int_thunk);
+TkyCoroFrame* tky_coro_new_layer_provide(const TkyEnv* env, TkyVal layer, TkyVal body_thunk);
+
+/* Hybrid runtime telemetry */
+int64_t tky_rt_stackless_fibers_spawned(void);
+int64_t tky_rt_stackful_fibers_spawned(void);
+int64_t tky_rt_stackful_promotions(void);
 
 /* ---- Runtime Entry Point ---- */
 typedef TkyStatus (*TkyMainFn)(TkyFiberCtx* ctx, const TkyEnv* env, TkyOutcome* out);

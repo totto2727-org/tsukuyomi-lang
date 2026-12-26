@@ -1,0 +1,1886 @@
+-- Structured MIR to stackless coroutine CFG lowering, liveness, frame layout,
+-- and Perceus drop-map synthesis (O2b).
+
+-- ---- Small Helpers ----
+
+fn listIntAt : List Int -> Int -> Int
+fn listIntAt xs i =
+  if i >= 0 && i < @list.len xs then @list.at xs i else -1
+
+fn maxInt : Int -> Int -> Int
+fn maxInt a b = if a > b then a else b
+
+fn makeBoolArr : Int -> Bool -> MutableArray Bool with { Mut }
+fn makeBoolArr n val =
+  let out = @mutableArray.new ()
+  let _ = fillBoolArr out 0 n val
+  out
+
+fn fillBoolArr : MutableArray Bool -> Int -> Int -> Bool -> Unit with { Mut }
+fn fillBoolArr out i n val =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out val
+    fillBoolArr out (i + 1) n val
+
+fn makeIntArr : Int -> Int -> MutableArray Int with { Mut }
+fn makeIntArr n val =
+  let out = @mutableArray.new ()
+  let _ = fillIntArr out 0 n val
+  out
+
+fn fillIntArr : MutableArray Int -> Int -> Int -> Int -> Unit with { Mut }
+fn fillIntArr out i n val =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out val
+    fillIntArr out (i + 1) n val
+
+fn setBoolAt : MutableArray Bool -> Int -> Bool -> Unit with { Mut }
+fn setBoolAt arr i v =
+  if i >= 0 && i < @mutableArray.len arr then @mutableArray.setAt arr i v else ()
+
+fn getBoolAt : MutableArray Bool -> Int -> Bool with { Mut }
+fn getBoolAt arr i =
+  if i >= 0 && i < @mutableArray.len arr then @mutableArray.at arr i else false
+
+fn cloneBoolArr : MutableArray Bool -> MutableArray Bool with { Mut }
+fn cloneBoolArr src =
+  let n = @mutableArray.len src
+  let out = @mutableArray.new ()
+  let _ = copyBoolArr src 0 n out
+  out
+
+fn copyBoolArr : MutableArray Bool -> Int -> Int -> MutableArray Bool -> Unit with { Mut }
+fn copyBoolArr src i n dst =
+  if i < 0 || i >= n || i >= @mutableArray.len src then ()
+  else
+    let _ = @mutableArray.push dst (@mutableArray.at src i)
+    copyBoolArr src (i + 1) n dst
+
+fn unionBoolArrInto : MutableArray Bool -> MutableArray Bool -> Bool with { Mut }
+fn unionBoolArrInto dst src =
+  unionBoolArrRange dst src 0 (@mutableArray.len src) false
+
+fn unionBoolArrRange : MutableArray Bool -> MutableArray Bool -> Int -> Int -> Bool -> Bool with { Mut }
+fn unionBoolArrRange dst src i n changed =
+  if i < 0 || i >= n || i >= @mutableArray.len src || i >= @mutableArray.len dst then changed
+  else
+    let c =
+      if @mutableArray.at src i && not (@mutableArray.at dst i) then
+        let _ = @mutableArray.setAt dst i true
+        true
+      else false
+    unionBoolArrRange dst src (i + 1) n (changed || c)
+
+fn pushUniqueInt : MutableArray Int -> Int -> Unit with { Mut }
+fn pushUniqueInt out x =
+  if x >= 0 && not (arrContainsInt out x 0 (@mutableArray.len out)) then
+    @mutableArray.push out x
+  else ()
+
+fn arrContainsInt : MutableArray Int -> Int -> Int -> Int -> Bool with { Mut }
+fn arrContainsInt arr x i n =
+  if i < 0 || i >= n || i >= @mutableArray.len arr then false
+  else if @mutableArray.at arr i == x then true
+  else arrContainsInt arr x (i + 1) n
+
+fn buildSimdSet : List (Int, @simd_opt.SimdTy) -> Int -> Int -> MutableMap String Int -> MutableMap String Int with { Mut }
+fn buildSimdSet xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then out
+  else
+    let (lid, _) = @list.at xs i
+    let _ = @mutableMap.set out (@int.toString lid) 1
+    buildSimdSet xs (i + 1) n out
+
+fn isSimdLocal : MutableMap String Int -> Int -> Bool with { Mut }
+fn isSimdLocal simdSet lid =
+  lid >= 0 && @mutableMap.has simdSet (@int.toString lid)
+
+-- ---- Statement Classification ----
+
+fn isBoundaryBuiltin : String -> Bool -> Bool
+fn isBoundaryBuiltin name anyClosCanSuspend =
+  isSuspendingBuiltinName name
+    || isBlockingBuiltinName name
+    || (isHofBuiltinName name && anyClosCanSuspend)
+
+fn stmtHasBoundary : @mir.MirStmt -> CoroAnalysis -> Bool -> MutableMap String Int -> Bool with { Mut }
+fn stmtHasBoundary stmt analysis anyClosCanSuspend wasmPureIds =
+  match stmt with
+    | @mir.MSafepoint -> true
+    | @mir.MCallDirect _ sym _ _ -> @mutableMap.has analysis.canSuspendFns sym
+    | @mir.MCallClosure _ _ _ _ -> anyClosCanSuspend
+    | @mir.MCallBuiltin _ name _ _ -> isBoundaryBuiltin name anyClosCanSuspend
+    | @mir.MCallBuiltinUnchecked _ name _ _ -> isBoundaryBuiltin name anyClosCanSuspend
+    | @mir.MCallForeign _ sym _ _ -> not (@mutableMap.has analysis.pureForeignSyms sym)
+    | @mir.MCallForeignTs _ _ _ _ _ -> true
+    | @mir.MCallForeignSwift _ _ _ _ _ -> true
+    | @mir.MCallForeignKotlin _ _ _ _ _ -> true
+    | @mir.MCallForeignWasm _ did _ _ -> not (@mutableMap.has wasmPureIds (@int.toString did))
+    | @mir.MIf _ tb eb _ _ _ ->
+      stmtsHaveBoundary tb 0 (@list.len tb) analysis anyClosCanSuspend wasmPureIds
+        || stmtsHaveBoundary eb 0 (@list.len eb) analysis anyClosCanSuspend wasmPureIds
+    | @mir.MMatch _ arms _ ->
+      matchArmsHaveBoundary arms 0 (@list.len arms) analysis anyClosCanSuspend wasmPureIds
+    | @mir.MCatch tb _ _ arms _ ->
+      stmtsHaveBoundary tb 0 (@list.len tb) analysis anyClosCanSuspend wasmPureIds
+        || catchArmsHaveBoundary arms 0 (@list.len arms) analysis anyClosCanSuspend wasmPureIds
+    | @mir.MWithLayerEnv _ _ _ body ->
+      stmtsHaveBoundary body 0 (@list.len body) analysis anyClosCanSuspend wasmPureIds
+    | @mir.MStripMinedLoop _ _ _ _ _ body ->
+      stmtsHaveBoundary body 0 (@list.len body) analysis anyClosCanSuspend wasmPureIds
+    | _ -> false
+
+fn stmtsHaveBoundary : List @mir.MirStmt -> Int -> Int -> CoroAnalysis -> Bool -> MutableMap String Int -> Bool with { Mut }
+fn stmtsHaveBoundary stmts i n analysis anyClosCanSuspend wasmPureIds =
+  if i < 0 || i >= n || i >= @list.len stmts then false
+  else if stmtHasBoundary (@list.at stmts i) analysis anyClosCanSuspend wasmPureIds then true
+  else stmtsHaveBoundary stmts (i + 1) n analysis anyClosCanSuspend wasmPureIds
+
+fn matchArmsHaveBoundary : List @mir.MirMatchArm -> Int -> Int -> CoroAnalysis -> Bool -> MutableMap String Int -> Bool with { Mut }
+fn matchArmsHaveBoundary arms i n analysis anyClosCanSuspend wasmPureIds =
+  if i < 0 || i >= n || i >= @list.len arms then false
+  else
+    let a = @list.at arms i
+    if stmtsHaveBoundary a.body 0 (@list.len a.body) analysis anyClosCanSuspend wasmPureIds then true
+    else matchArmsHaveBoundary arms (i + 1) n analysis anyClosCanSuspend wasmPureIds
+
+fn catchArmsHaveBoundary : List @mir.MirCatchArm -> Int -> Int -> CoroAnalysis -> Bool -> MutableMap String Int -> Bool with { Mut }
+fn catchArmsHaveBoundary arms i n analysis anyClosCanSuspend wasmPureIds =
+  if i < 0 || i >= n || i >= @list.len arms then false
+  else
+    let a = @list.at arms i
+    if stmtsHaveBoundary a.body 0 (@list.len a.body) analysis anyClosCanSuspend wasmPureIds then true
+    else catchArmsHaveBoundary arms (i + 1) n analysis anyClosCanSuspend wasmPureIds
+
+fn onlyReleasesAfter : List @mir.MirStmt -> Int -> Int -> Bool
+fn onlyReleasesAfter stmts i n =
+  if i < 0 || i >= n || i >= @list.len stmts then true
+  else
+    match @list.at stmts i with
+      | @mir.MRelease _ -> onlyReleasesAfter stmts (i + 1) n
+      | _ -> false
+
+-- ---- Builder State & CFG Flattening ----
+
+record StateDraft {
+  id : Int,
+  stmts : MutableArray @mir.MirStmt,
+  term : CoroTerm,
+  hasTerm : Bool,
+  catchErrLocal : Int,
+  catchState : Int,
+  isCatchEntry : Bool,
+  isSuspendResume : Bool,
+  suspendDstLocal : Int
+}
+
+record LowerBuilder {
+  symbol : String,
+  isClosure : Bool,
+  analysis : CoroAnalysis,
+  anyClosCanSuspend : Bool,
+  wasmPureIds : MutableMap String Int,
+  states : MutableArray StateDraft,
+  envSlots : MutableArray CoroEnvSlot,
+  envSlotMap : MutableMap String Int,
+  hasBlocking : Ref
+}
+
+fn newDraft : LowerBuilder -> Bool -> Int -> Int -> Int -> Int with { Mut }
+fn newDraft b isCatchEntry errLocal catchState suspendDst =
+  let id = @mutableArray.len b.states
+  let d = StateDraft {
+    id = id,
+    stmts = @mutableArray.new (),
+    term = CtReturn (-1),
+    hasTerm = false,
+    catchErrLocal = errLocal,
+    catchState = catchState,
+    isCatchEntry = isCatchEntry,
+    isSuspendResume = suspendDst != -999,
+    suspendDstLocal = if suspendDst == -999 then -1 else suspendDst
+  }
+  let _ = @mutableArray.push b.states d
+  id
+
+fn emitDraftStmt : LowerBuilder -> Int -> @mir.MirStmt -> Unit with { Mut }
+fn emitDraftStmt b sid stmt =
+  if sid >= 0 && sid < @mutableArray.len b.states then
+    let d = @mutableArray.at b.states sid
+    @mutableArray.push d.stmts stmt
+  else ()
+
+fn finishDraft : LowerBuilder -> Int -> CoroTerm -> Int -> Int -> Unit with { Mut }
+fn finishDraft b sid term catchErr catchSt =
+  if sid >= 0 && sid < @mutableArray.len b.states then
+    let d = @mutableArray.at b.states sid
+    let next = StateDraft {
+      id = d.id,
+      stmts = d.stmts,
+      term = term,
+      hasTerm = true,
+      catchErrLocal = if d.isCatchEntry then d.catchErrLocal else catchErr,
+      catchState = catchSt,
+      isCatchEntry = d.isCatchEntry,
+      isSuspendResume = d.isSuspendResume,
+      suspendDstLocal = d.suspendDstLocal
+    }
+    @mutableArray.setAt b.states sid next
+  else ()
+
+fn recordEnvSlot : LowerBuilder -> String -> Int with { Mut }
+fn recordEnvSlot b envName =
+  if @mutableMap.has b.envSlotMap envName then
+    @mutableMap.getOr b.envSlotMap envName 0
+  else
+    let idx = @mutableArray.len b.envSlots
+    let _ = @mutableMap.set b.envSlotMap envName idx
+    let _ = @mutableArray.push b.envSlots (CoroEnvSlot { envName = envName, slotIdx = idx })
+    idx
+
+fn suspendKindForBuiltin : @mir.MirStmt -> String -> List Int -> String -> (CoroSuspendKind, Bool)
+fn suspendKindForBuiltin origStmt name args envVar =
+  match name with
+    | "clock.sleepMs" ->
+      if @list.len args >= 1 then (CsSleepMs (listIntAt args 0), false)
+      else (CsBlockingBoundary origStmt, true)
+    | "fiber.yieldNow" -> (CsYieldNow, false)
+    | "fiber.join" ->
+      if @list.len args >= 1 then (CsFiberJoin (listIntAt args 0), false)
+      else (CsBlockingBoundary origStmt, true)
+    | "deferred.await" ->
+      if @list.len args >= 1 then (CsDeferredAwait (listIntAt args 0), false)
+      else (CsBlockingBoundary origStmt, true)
+    | "queue.offer" ->
+      if @list.len args >= 2 then (CsQueueOffer (listIntAt args 0) (listIntAt args 1), false)
+      else (CsBlockingBoundary origStmt, true)
+    | "queue.take" ->
+      if @list.len args >= 1 then (CsQueueTake (listIntAt args 0), false)
+      else (CsBlockingBoundary origStmt, true)
+    | "fiber.zip" ->
+      if @list.len args >= 2 then (CsFiberZip (listIntAt args 0) (listIntAt args 1) envVar, false)
+      else (CsBlockingBoundary origStmt, true)
+    | "fiber.all" ->
+      if @list.len args >= 1 then (CsFiberAll (listIntAt args 0) envVar, false)
+      else (CsBlockingBoundary origStmt, true)
+    | "fiber.race" ->
+      if @list.len args >= 2 then (CsFiberRace (listIntAt args 0) (listIntAt args 1) envVar, false)
+      else (CsBlockingBoundary origStmt, true)
+    | "clock.timeout" ->
+      if @list.len args >= 2 then (CsClockTimeout (listIntAt args 0) (listIntAt args 1) envVar, false)
+      else (CsBlockingBoundary origStmt, true)
+    | "schedule.retry" ->
+      if @list.len args >= 2 then (CsScheduleRetry (listIntAt args 0) (listIntAt args 1) envVar, false)
+      else (CsBlockingBoundary origStmt, true)
+    | "semaphore.withPermits" ->
+      if @list.len args >= 3 then (CsSemWithPermits (listIntAt args 0) (listIntAt args 1) (listIntAt args 2) envVar, false)
+      else (CsBlockingBoundary origStmt, true)
+    | "scope.acquireRelease" ->
+      if @list.len args >= 3 then (CsScopeAcquireRelease (listIntAt args 0) (listIntAt args 1) (listIntAt args 2) envVar, false)
+      else (CsBlockingBoundary origStmt, true)
+    | "scope.ensuring" ->
+      if @list.len args >= 2 then (CsScopeEnsuring (listIntAt args 0) (listIntAt args 1) envVar, false)
+      else (CsBlockingBoundary origStmt, true)
+    | "scope.onInterrupt" ->
+      if @list.len args >= 2 then (CsScopeOnInterrupt (listIntAt args 0) (listIntAt args 1) envVar, false)
+      else (CsBlockingBoundary origStmt, true)
+    | "layer.provide" ->
+      if @list.len args >= 2 then (CsLayerProvide (listIntAt args 0) (listIntAt args 1) envVar, false)
+      else (CsBlockingBoundary origStmt, true)
+    | _ -> (CsBlockingBoundary origStmt, true)
+
+fn emitCopyAndGoto : LowerBuilder -> Int -> Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn emitCopyAndGoto b sid dst src target catchErr catchSt =
+  let _ =
+    if dst >= 0 && src >= 0 && dst != src then
+      emitDraftStmt b sid (@mir.MAssignCopy dst (@mir.PLocal src))
+    else ()
+  finishDraft b sid (CtGoto target) catchErr catchSt
+
+-- Lowers a list of MIR statements starting in open state `sid`.
+-- Returns Some openEndState if control falls through, None if terminated.
+fn lowerStmts : LowerBuilder -> List @mir.MirStmt -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Option Int with { Mut }
+fn lowerStmts b stmts i n sid catchErr catchSt envDepth tailTarget =
+  if i < 0 || i >= n || i >= @list.len stmts then Some sid
+  else
+    let stmt = @list.at stmts i
+    let isLastNonRel = onlyReleasesAfter stmts (i + 1) n
+    let canTail = catchSt < 0 && envDepth == 0 && tailTarget >= 0 && isLastNonRel
+    match stmt with
+      | @mir.MRaise err ->
+        let _ = finishDraft b sid (CtRaise err catchSt) catchErr catchSt
+        None
+      | @mir.MSafepoint ->
+        let res = newDraft b false catchErr catchSt (-1)
+        let _ = finishDraft b sid (CtSuspend CsSafepointYield (-1) res catchSt) catchErr catchSt
+        lowerStmts b stmts (i + 1) n res catchErr catchSt envDepth tailTarget
+      | @mir.MCallDirect dst sym args envVar ->
+        if @mutableMap.has b.analysis.canSuspendFns sym then
+          let isTail = canTail && dst == tailTarget && @str.len envVar == 0
+          if isTail && not b.isClosure && sym == b.symbol then
+            let _ = finishDraft b sid (CtSelfTailCall args) catchErr catchSt
+            None
+          else
+            let res = newDraft b false catchErr catchSt dst
+            let _ = finishDraft b sid (CtSuspend (CsCallDirect sym args envVar isTail) dst res catchSt) catchErr catchSt
+            if isTail then
+              let _ = finishDraft b res (CtReturn tailTarget) catchErr catchSt
+              None
+            else
+              lowerStmts b stmts (i + 1) n res catchErr catchSt envDepth tailTarget
+        else
+          let _ = emitDraftStmt b sid stmt
+          lowerStmts b stmts (i + 1) n sid catchErr catchSt envDepth tailTarget
+      | @mir.MCallClosure dst clos args envVar ->
+        if b.anyClosCanSuspend then
+          let isTail = canTail && dst == tailTarget && @str.len envVar == 0
+          let res = newDraft b false catchErr catchSt dst
+          let _ = finishDraft b sid (CtSuspend (CsCallClosure clos args envVar isTail) dst res catchSt) catchErr catchSt
+          if isTail then
+            let _ = finishDraft b res (CtReturn tailTarget) catchErr catchSt
+            None
+          else
+            lowerStmts b stmts (i + 1) n res catchErr catchSt envDepth tailTarget
+        else
+          let _ = emitDraftStmt b sid stmt
+          lowerStmts b stmts (i + 1) n sid catchErr catchSt envDepth tailTarget
+      | @mir.MCallBuiltin dst name args envVar ->
+        if isBoundaryBuiltin name b.anyClosCanSuspend then
+          let (kind, isBlk) = suspendKindForBuiltin stmt name args envVar
+          let _ = if isBlk then @ref.set b.hasBlocking 1 else ()
+          let res = newDraft b false catchErr catchSt dst
+          let _ = finishDraft b sid (CtSuspend kind dst res catchSt) catchErr catchSt
+          lowerStmts b stmts (i + 1) n res catchErr catchSt envDepth tailTarget
+        else
+          let _ = emitDraftStmt b sid stmt
+          lowerStmts b stmts (i + 1) n sid catchErr catchSt envDepth tailTarget
+      | @mir.MCallBuiltinUnchecked dst name args envVar ->
+        if isBoundaryBuiltin name b.anyClosCanSuspend then
+          let (kind, isBlk) = suspendKindForBuiltin stmt name args envVar
+          let _ = if isBlk then @ref.set b.hasBlocking 1 else ()
+          let res = newDraft b false catchErr catchSt dst
+          let _ = finishDraft b sid (CtSuspend kind dst res catchSt) catchErr catchSt
+          lowerStmts b stmts (i + 1) n res catchErr catchSt envDepth tailTarget
+        else
+          let _ = emitDraftStmt b sid stmt
+          lowerStmts b stmts (i + 1) n sid catchErr catchSt envDepth tailTarget
+      | @mir.MCallForeign dst sym _ _ ->
+        if not (@mutableMap.has b.analysis.pureForeignSyms sym) then
+          let _ = @ref.set b.hasBlocking 1
+          let res = newDraft b false catchErr catchSt dst
+          let _ = finishDraft b sid (CtSuspend (CsBlockingBoundary stmt) dst res catchSt) catchErr catchSt
+          lowerStmts b stmts (i + 1) n res catchErr catchSt envDepth tailTarget
+        else
+          let _ = emitDraftStmt b sid stmt
+          lowerStmts b stmts (i + 1) n sid catchErr catchSt envDepth tailTarget
+      | @mir.MCallForeignTs dst _ _ _ _ ->
+        let _ = @ref.set b.hasBlocking 1
+        let res = newDraft b false catchErr catchSt dst
+        let _ = finishDraft b sid (CtSuspend (CsBlockingBoundary stmt) dst res catchSt) catchErr catchSt
+        lowerStmts b stmts (i + 1) n res catchErr catchSt envDepth tailTarget
+      | @mir.MCallForeignSwift dst _ _ _ _ ->
+        let _ = @ref.set b.hasBlocking 1
+        let res = newDraft b false catchErr catchSt dst
+        let _ = finishDraft b sid (CtSuspend (CsBlockingBoundary stmt) dst res catchSt) catchErr catchSt
+        lowerStmts b stmts (i + 1) n res catchErr catchSt envDepth tailTarget
+      | @mir.MCallForeignKotlin dst _ _ _ _ ->
+        let _ = @ref.set b.hasBlocking 1
+        let res = newDraft b false catchErr catchSt dst
+        let _ = finishDraft b sid (CtSuspend (CsBlockingBoundary stmt) dst res catchSt) catchErr catchSt
+        lowerStmts b stmts (i + 1) n res catchErr catchSt envDepth tailTarget
+      | @mir.MCallForeignWasm dst did _ _ ->
+        if not (@mutableMap.has b.wasmPureIds (@int.toString did)) then
+          let _ = @ref.set b.hasBlocking 1
+          let res = newDraft b false catchErr catchSt dst
+          let _ = finishDraft b sid (CtSuspend (CsBlockingBoundary stmt) dst res catchSt) catchErr catchSt
+          lowerStmts b stmts (i + 1) n res catchErr catchSt envDepth tailTarget
+        else
+          let _ = emitDraftStmt b sid stmt
+          lowerStmts b stmts (i + 1) n sid catchErr catchSt envDepth tailTarget
+      | @mir.MIf cond tb eb dst tv ev ->
+        if stmtsHaveBoundary tb 0 (@list.len tb) b.analysis b.anyClosCanSuspend b.wasmPureIds
+          || stmtsHaveBoundary eb 0 (@list.len eb) b.analysis b.anyClosCanSuspend b.wasmPureIds then
+          let thenSt = newDraft b false catchErr catchSt (-999)
+          let elseSt = newDraft b false catchErr catchSt (-999)
+          let joinSt = newDraft b false catchErr catchSt (-999)
+          let _ = finishDraft b sid (CtBranch cond thenSt elseSt) catchErr catchSt
+          let brTailT = if canTail && dst == tailTarget then tv else -1
+          let brTailE = if canTail && dst == tailTarget then ev else -1
+          let tEnd = lowerStmts b tb 0 (@list.len tb) thenSt catchErr catchSt envDepth brTailT
+          let eEnd = lowerStmts b eb 0 (@list.len eb) elseSt catchErr catchSt envDepth brTailE
+          let reachedJoin =
+            let r1 =
+              match tEnd with
+                | Some ts ->
+                  let _ = emitCopyAndGoto b ts dst tv joinSt catchErr catchSt
+                  true
+                | None -> false
+            let r2 =
+              match eEnd with
+                | Some es ->
+                  let _ = emitCopyAndGoto b es dst ev joinSt catchErr catchSt
+                  true
+                | None -> false
+            r1 || r2
+          if reachedJoin then
+            lowerStmts b stmts (i + 1) n joinSt catchErr catchSt envDepth tailTarget
+          else
+            let _ = finishDraft b joinSt (CtReturn (-1)) catchErr catchSt
+            None
+        else
+          let _ = emitDraftStmt b sid stmt
+          lowerStmts b stmts (i + 1) n sid catchErr catchSt envDepth tailTarget
+      | @mir.MMatch scrut arms dst ->
+        if matchArmsHaveBoundary arms 0 (@list.len arms) b.analysis b.anyClosCanSuspend b.wasmPureIds then
+          let joinSt = newDraft b false catchErr catchSt (-999)
+          let targets = @mutableArray.new ()
+          let matchTail = canTail && dst == tailTarget
+          let reachedJoin = lowerMatchArms b arms 0 (@list.len arms) dst joinSt catchErr catchSt envDepth matchTail targets false
+          let _ = finishDraft b sid (CtMatch scrut (@mutableArray.toList targets) joinSt) catchErr catchSt
+          let hasAlways = matchArmsHaveAlways arms 0 (@list.len arms)
+          if reachedJoin || not hasAlways then
+            lowerStmts b stmts (i + 1) n joinSt catchErr catchSt envDepth tailTarget
+          else
+            let _ = finishDraft b joinSt (CtReturn (-1)) catchErr catchSt
+            None
+        else
+          let _ = emitDraftStmt b sid stmt
+          lowerStmts b stmts (i + 1) n sid catchErr catchSt envDepth tailTarget
+      | @mir.MCatch tryBody tryVal errLocal arms dst ->
+        if stmtsHaveBoundary tryBody 0 (@list.len tryBody) b.analysis b.anyClosCanSuspend b.wasmPureIds
+          || catchArmsHaveBoundary arms 0 (@list.len arms) b.analysis b.anyClosCanSuspend b.wasmPureIds then
+          let catchEntry = newDraft b true errLocal catchSt (-999)
+          let joinSt = newDraft b false catchErr catchSt (-999)
+          let tryStart = newDraft b false errLocal catchEntry (-999)
+          let _ = finishDraft b sid (CtGoto tryStart) catchErr catchSt
+          let tryEnd = lowerStmts b tryBody 0 (@list.len tryBody) tryStart errLocal catchEntry envDepth (-1)
+          let rTry =
+            match tryEnd with
+              | Some ts ->
+                let _ = emitCopyAndGoto b ts dst tryVal joinSt catchErr catchSt
+                true
+              | None -> false
+          let catchTail = canTail && dst == tailTarget
+          let rCatch = lowerCatchDispatch b catchEntry errLocal arms dst joinSt catchErr catchSt envDepth catchTail
+          if rTry || rCatch then
+            lowerStmts b stmts (i + 1) n joinSt catchErr catchSt envDepth tailTarget
+          else
+            let _ = finishDraft b joinSt (CtReturn (-1)) catchErr catchSt
+            None
+        else
+          let _ = emitDraftStmt b sid stmt
+          lowerStmts b stmts (i + 1) n sid catchErr catchSt envDepth tailTarget
+      | @mir.MWithLayerEnv envName parentEnv layLocal body ->
+        if stmtsHaveBoundary body 0 (@list.len body) b.analysis b.anyClosCanSuspend b.wasmPureIds then
+          let _ = recordEnvSlot b envName
+          let _ = emitDraftStmt b sid (@mir.MWithLayerEnv envName parentEnv layLocal [])
+          let bodyEnd = lowerStmts b body 0 (@list.len body) sid catchErr catchSt (envDepth + 1) (-1)
+          match bodyEnd with
+            | Some bs -> lowerStmts b stmts (i + 1) n bs catchErr catchSt envDepth tailTarget
+            | None -> None
+        else
+          let _ = emitDraftStmt b sid stmt
+          lowerStmts b stmts (i + 1) n sid catchErr catchSt envDepth tailTarget
+      | @mir.MStripMinedLoop _ _ _ _ _ body ->
+        let _ =
+          if stmtsHaveBoundary body 0 (@list.len body) b.analysis b.anyClosCanSuspend b.wasmPureIds then
+            @ref.set b.hasBlocking 1
+          else ()
+        let _ = emitDraftStmt b sid stmt
+        lowerStmts b stmts (i + 1) n sid catchErr catchSt envDepth tailTarget
+      | _ ->
+        let _ = emitDraftStmt b sid stmt
+        lowerStmts b stmts (i + 1) n sid catchErr catchSt envDepth tailTarget
+
+fn matchArmsHaveAlways : List @mir.MirMatchArm -> Int -> Int -> Bool
+fn matchArmsHaveAlways arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then false
+  else
+    let a = @list.at arms i
+    match a.cond with
+      | @mir.CondAlways -> true
+      | _ -> matchArmsHaveAlways arms (i + 1) n
+
+fn lowerMatchArms : LowerBuilder -> List @mir.MirMatchArm -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Bool -> MutableArray CoroMatchTarget -> Bool -> Bool with { Mut }
+fn lowerMatchArms b arms i n dst joinSt catchErr catchSt envDepth matchTail targets anyReached =
+  if i < 0 || i >= n || i >= @list.len arms then anyReached
+  else
+    let a = @list.at arms i
+    let armSt = newDraft b false catchErr catchSt (-999)
+    let _ = @mutableArray.push targets (CoroMatchTarget { cond = a.cond, binds = a.binds, targetState = armSt })
+    let armTail = if matchTail then a.resultVal else -1
+    let armEnd = lowerStmts b a.body 0 (@list.len a.body) armSt catchErr catchSt envDepth armTail
+    let reached =
+      match armEnd with
+        | Some ae ->
+          let _ = emitCopyAndGoto b ae dst a.resultVal joinSt catchErr catchSt
+          true
+        | None -> false
+    lowerMatchArms b arms (i + 1) n dst joinSt catchErr catchSt envDepth matchTail targets (anyReached || reached)
+
+fn emitCatchFieldBinds : LowerBuilder -> Int -> Int -> List @mir.MirFieldBind -> Int -> Int -> Unit with { Mut }
+fn emitCatchFieldBinds b sid errLocal binds i n =
+  if i < 0 || i >= n || i >= @list.len binds then ()
+  else
+    let fb = @list.at binds i
+    let _ = emitDraftStmt b sid (@mir.MBoxGet fb.local errLocal fb.fieldIdx)
+    emitCatchFieldBinds b sid errLocal binds (i + 1) n
+
+fn lowerCatchArms : LowerBuilder -> Int -> List @mir.MirCatchArm -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Bool -> MutableArray CoroMatchTarget -> Bool -> Bool with { Mut }
+fn lowerCatchArms b errLocal arms i n dst joinSt outerCatchErr outerCatchSt envDepth catchTail targets anyReached =
+  if i < 0 || i >= n || i >= @list.len arms then anyReached
+  else
+    let a = @list.at arms i
+    let armSt = newDraft b false outerCatchErr outerCatchSt (-999)
+    let cond = if a.hasTag then @mir.CondTagEq a.errorTag else @mir.CondAlways
+    let _ = @mutableArray.push targets (CoroMatchTarget { cond = cond, binds = [], targetState = armSt })
+    let _ =
+      if a.hasErrBind && a.errBind >= 0 && a.errBind != errLocal then
+        emitDraftStmt b armSt (@mir.MAssignCopy a.errBind (@mir.PLocal errLocal))
+      else ()
+    let _ = emitCatchFieldBinds b armSt errLocal a.fieldBinds 0 (@list.len a.fieldBinds)
+    let armTail = if catchTail then a.resultVal else -1
+    let armEnd = lowerStmts b a.body 0 (@list.len a.body) armSt outerCatchErr outerCatchSt envDepth armTail
+    let reached =
+      match armEnd with
+        | Some ae ->
+          let _ = emitCopyAndGoto b ae dst a.resultVal joinSt outerCatchErr outerCatchSt
+          true
+        | None -> false
+    lowerCatchArms b errLocal arms (i + 1) n dst joinSt outerCatchErr outerCatchSt envDepth catchTail targets (anyReached || reached)
+
+fn lowerCatchDispatch : LowerBuilder -> Int -> Int -> List @mir.MirCatchArm -> Int -> Int -> Int -> Int -> Int -> Bool -> Bool with { Mut }
+fn lowerCatchDispatch b catchEntry errLocal arms dst joinSt outerCatchErr outerCatchSt envDepth catchTail =
+  if @list.len arms == 0 then
+    let _ = finishDraft b catchEntry (CtRaise errLocal outerCatchSt) outerCatchErr outerCatchSt
+    false
+  else
+    let targets = @mutableArray.new ()
+    let reached = lowerCatchArms b errLocal arms 0 (@list.len arms) dst joinSt outerCatchErr outerCatchSt envDepth catchTail targets false
+    let unmatchedSt = newDraft b false outerCatchErr outerCatchSt (-999)
+    let _ = finishDraft b unmatchedSt (CtRaise errLocal outerCatchSt) outerCatchErr outerCatchSt
+    let _ = finishDraft b catchEntry (CtMatch errLocal (@mutableArray.toList targets) unmatchedSt) outerCatchErr outerCatchSt
+    reached
+
+-- ---- Scanning Max Local ID & Referenced Params/Captures ----
+
+fn bumpMax : Ref -> Int -> Unit with { Mut }
+fn bumpMax r id =
+  if id > @ref.get r then @ref.set r id else ()
+
+fn bumpMaxList : Ref -> List Int -> Int -> Int -> Unit with { Mut }
+fn bumpMaxList r xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = bumpMax r (@list.at xs i)
+    bumpMaxList r xs (i + 1) n
+
+fn bumpMaxForeign : Ref -> List @mir.MirForeignArg -> Int -> Int -> Unit with { Mut }
+fn bumpMaxForeign r xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = bumpMax r (@list.at xs i).local
+    bumpMaxForeign r xs (i + 1) n
+
+fn scanStmtRefs : @mir.MirStmt -> Ref -> MutableArray Bool -> MutableArray Bool -> Unit with { Mut }
+fn scanStmtRefs s maxR usedParams usedCaps =
+  match s with
+    | @mir.MAssignCopy dst src ->
+      let _ = bumpMax maxR dst
+      match src with
+        | @mir.PLocal id -> bumpMax maxR id
+        | @mir.PParam idx -> setBoolAt usedParams idx true
+        | @mir.PCapture idx -> setBoolAt usedCaps idx true
+    | @mir.MRelease id -> bumpMax maxR id
+    | @mir.MConstInt dst _ -> bumpMax maxR dst
+    | @mir.MConstNum dst _ _ -> bumpMax maxR dst
+    | @mir.MNumUnary dst _ _ x ->
+      let _ = bumpMax maxR dst
+      bumpMax maxR x
+    | @mir.MNumBinary dst _ _ l r ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR l
+      bumpMax maxR r
+    | @mir.MNumCast dst _ _ x ->
+      let _ = bumpMax maxR dst
+      bumpMax maxR x
+    | @mir.MConstBool dst _ -> bumpMax maxR dst
+    | @mir.MConstStr dst _ -> bumpMax maxR dst
+    | @mir.MConstUnit dst -> bumpMax maxR dst
+    | @mir.MUnary dst _ x ->
+      let _ = bumpMax maxR dst
+      bumpMax maxR x
+    | @mir.MBinary dst _ l r ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR l
+      bumpMax maxR r
+    | @mir.MBinarySafe dst _ l r ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR l
+      bumpMax maxR r
+    | @mir.MMakeBox dst _ _ fs ->
+      let _ = bumpMax maxR dst
+      bumpMaxList maxR fs 0 (@list.len fs)
+    | @mir.MBoxGet dst t _ ->
+      let _ = bumpMax maxR dst
+      bumpMax maxR t
+    | @mir.MBoxTag dst t ->
+      let _ = bumpMax maxR dst
+      bumpMax maxR t
+    | @mir.MMakeList dst es ->
+      let _ = bumpMax maxR dst
+      bumpMaxList maxR es 0 (@list.len es)
+    | @mir.MMakeClosure dst _ cs ->
+      let _ = bumpMax maxR dst
+      bumpMaxList maxR cs 0 (@list.len cs)
+    | @mir.MCallDirect dst _ args _ ->
+      let _ = bumpMax maxR dst
+      bumpMaxList maxR args 0 (@list.len args)
+    | @mir.MCallClosure dst cl args _ ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR cl
+      bumpMaxList maxR args 0 (@list.len args)
+    | @mir.MCallBuiltin dst _ args _ ->
+      let _ = bumpMax maxR dst
+      bumpMaxList maxR args 0 (@list.len args)
+    | @mir.MCallBuiltinUnchecked dst _ args _ ->
+      let _ = bumpMax maxR dst
+      bumpMaxList maxR args 0 (@list.len args)
+    | @mir.MCallForeign dst _ args _ ->
+      let _ = bumpMax maxR dst
+      bumpMaxForeign maxR args 0 (@list.len args)
+    | @mir.MCallForeignTs dst _ args _ _ ->
+      let _ = bumpMax maxR dst
+      bumpMaxForeign maxR args 0 (@list.len args)
+    | @mir.MCallForeignSwift dst _ args _ _ ->
+      let _ = bumpMax maxR dst
+      bumpMaxForeign maxR args 0 (@list.len args)
+    | @mir.MCallForeignKotlin dst _ args _ _ ->
+      let _ = bumpMax maxR dst
+      bumpMaxForeign maxR args 0 (@list.len args)
+    | @mir.MCallForeignWasm dst _ args _ ->
+      let _ = bumpMax maxR dst
+      bumpMaxForeign maxR args 0 (@list.len args)
+    | @mir.MCapGetOp dst _ _ _ -> bumpMax maxR dst
+    | @mir.MMakeLayerSingle dst _ v ->
+      let _ = bumpMax maxR dst
+      bumpMax maxR v
+    | @mir.MMakeLayerEffect dst _ bf ->
+      let _ = bumpMax maxR dst
+      bumpMax maxR bf
+    | @mir.MMakeLayerScoped dst _ a r mk ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR a
+      let _ = bumpMax maxR r
+      bumpMax maxR mk
+    | @mir.MLayerMerge dst a b ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR a
+      bumpMax maxR b
+    | @mir.MWithLayerEnv _ _ lay body ->
+      let _ = bumpMax maxR lay
+      scanStmtsRefs body 0 (@list.len body) maxR usedParams usedCaps
+    | @mir.MRaise err -> bumpMax maxR err
+    | @mir.MIf cond tb eb dst tv ev ->
+      let _ = bumpMax maxR cond
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR tv
+      let _ = bumpMax maxR ev
+      let _ = scanStmtsRefs tb 0 (@list.len tb) maxR usedParams usedCaps
+      scanStmtsRefs eb 0 (@list.len eb) maxR usedParams usedCaps
+    | @mir.MMatch scrut arms dst ->
+      let _ = bumpMax maxR scrut
+      let _ = bumpMax maxR dst
+      scanMatchArmsRefs arms 0 (@list.len arms) maxR usedParams usedCaps
+    | @mir.MCatch tb tv el arms dst ->
+      let _ = bumpMax maxR tv
+      let _ = bumpMax maxR el
+      let _ = bumpMax maxR dst
+      let _ = scanStmtsRefs tb 0 (@list.len tb) maxR usedParams usedCaps
+      scanCatchArmsRefs arms 0 (@list.len arms) maxR usedParams usedCaps
+    | @mir.MSimdSplat dst _ s ->
+      let _ = bumpMax maxR dst
+      bumpMax maxR s
+    | @mir.MSimdZero dst _ -> bumpMax maxR dst
+    | @mir.MSimdFromLanes dst _ ls ->
+      let _ = bumpMax maxR dst
+      bumpMaxList maxR ls 0 (@list.len ls)
+    | @mir.MSimdFromArray dst _ a ->
+      let _ = bumpMax maxR dst
+      bumpMax maxR a
+    | @mir.MSimdFromList dst _ l ->
+      let _ = bumpMax maxR dst
+      bumpMax maxR l
+    | @mir.MSimdToArray dst _ v ->
+      let _ = bumpMax maxR dst
+      bumpMax maxR v
+    | @mir.MSimdUnary dst _ _ x ->
+      let _ = bumpMax maxR dst
+      bumpMax maxR x
+    | @mir.MSimdBinary dst _ _ l r ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR l
+      bumpMax maxR r
+    | @mir.MSimdFma dst _ a b c ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR a
+      let _ = bumpMax maxR b
+      bumpMax maxR c
+    | @mir.MSimdShift dst _ _ v sh ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR v
+      bumpMax maxR sh
+    | @mir.MSimdBitselect dst _ m tv fv ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR m
+      let _ = bumpMax maxR tv
+      bumpMax maxR fv
+    | @mir.MSimdCmp dst _ _ l r ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR l
+      bumpMax maxR r
+    | @mir.MSimdTest dst _ _ v ->
+      let _ = bumpMax maxR dst
+      bumpMax maxR v
+    | @mir.MSimdShuffle dst _ a b _ ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR a
+      bumpMax maxR b
+    | @mir.MSimdLoad dst _ _ buf off _ ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR buf
+      bumpMax maxR off
+    | @mir.MSimdStore _ _ buf off src _ ->
+      let _ = bumpMax maxR buf
+      let _ = bumpMax maxR off
+      bumpMax maxR src
+    | @mir.MSimdStoreSlab dst _ slab off src _ ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR slab
+      let _ = bumpMax maxR off
+      bumpMax maxR src
+    | @mir.MSimdExtractLane dst _ v _ ->
+      let _ = bumpMax maxR dst
+      bumpMax maxR v
+    | @mir.MSimdExtractLaneDyn dst _ v lane ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR v
+      bumpMax maxR lane
+    | @mir.MSimdInsertLane dst _ v _ val ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR v
+      bumpMax maxR val
+    | @mir.MSimdInsertLaneDyn dst _ v lane val ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR v
+      let _ = bumpMax maxR lane
+      bumpMax maxR val
+    | @mir.MSimdReduce dst _ _ l r ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR l
+      bumpMax maxR r
+    | @mir.MSimdConvert dst _ _ _ l r ->
+      let _ = bumpMax maxR dst
+      let _ = bumpMax maxR l
+      bumpMax maxR r
+    | @mir.MSimdBox dst _ v ->
+      let _ = bumpMax maxR dst
+      bumpMax maxR v
+    | @mir.MSimdUnbox dst _ v ->
+      let _ = bumpMax maxR dst
+      bumpMax maxR v
+    | @mir.MStripMinedLoop idxL stL endL _ _ body ->
+      let _ = bumpMax maxR idxL
+      let _ = bumpMax maxR stL
+      let _ = bumpMax maxR endL
+      scanStmtsRefs body 0 (@list.len body) maxR usedParams usedCaps
+    | @mir.MSafepoint -> ()
+
+fn scanStmtsRefs : List @mir.MirStmt -> Int -> Int -> Ref -> MutableArray Bool -> MutableArray Bool -> Unit with { Mut }
+fn scanStmtsRefs xs i n maxR usedParams usedCaps =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = scanStmtRefs (@list.at xs i) maxR usedParams usedCaps
+    scanStmtsRefs xs (i + 1) n maxR usedParams usedCaps
+
+fn scanMatchArmsRefs : List @mir.MirMatchArm -> Int -> Int -> Ref -> MutableArray Bool -> MutableArray Bool -> Unit with { Mut }
+fn scanMatchArmsRefs xs i n maxR usedParams usedCaps =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let a = @list.at xs i
+    let _ = scanPatBindMax maxR a.binds 0 (@list.len a.binds)
+    let _ = bumpMax maxR a.resultVal
+    let _ = scanStmtsRefs a.body 0 (@list.len a.body) maxR usedParams usedCaps
+    scanMatchArmsRefs xs (i + 1) n maxR usedParams usedCaps
+
+fn scanPatBindMax : Ref -> List @mir.MirPatBind -> Int -> Int -> Unit with { Mut }
+fn scanPatBindMax maxR bs i n =
+  if i < 0 || i >= n || i >= @list.len bs then ()
+  else
+    let _ = bumpMax maxR (@list.at bs i).local
+    scanPatBindMax maxR bs (i + 1) n
+
+fn scanCatchArmsRefs : List @mir.MirCatchArm -> Int -> Int -> Ref -> MutableArray Bool -> MutableArray Bool -> Unit with { Mut }
+fn scanCatchArmsRefs xs i n maxR usedParams usedCaps =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let a = @list.at xs i
+    let _ = if a.hasErrBind then bumpMax maxR a.errBind else ()
+    let _ = scanFieldBindMax maxR a.fieldBinds 0 (@list.len a.fieldBinds)
+    let _ = bumpMax maxR a.resultVal
+    let _ = scanStmtsRefs a.body 0 (@list.len a.body) maxR usedParams usedCaps
+    scanCatchArmsRefs xs (i + 1) n maxR usedParams usedCaps
+
+fn scanFieldBindMax : Ref -> List @mir.MirFieldBind -> Int -> Int -> Unit with { Mut }
+fn scanFieldBindMax maxR bs i n =
+  if i < 0 || i >= n || i >= @list.len bs then ()
+  else
+    let _ = bumpMax maxR (@list.at bs i).local
+    scanFieldBindMax maxR bs (i + 1) n
+
+-- ---- Exact Liveness & Ownership Dataflow ----
+
+fn markUseList : MutableArray Bool -> List Int -> Int -> Int -> Unit with { Mut }
+fn markUseList live xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = setBoolAt live (@list.at xs i) true
+    markUseList live xs (i + 1) n
+
+fn markUseForeign : MutableArray Bool -> List @mir.MirForeignArg -> Int -> Int -> Unit with { Mut }
+fn markUseForeign live xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = setBoolAt live (@list.at xs i).local true
+    markUseForeign live xs (i + 1) n
+
+fn markDefOwned : MutableArray Bool -> Int -> Unit with { Mut }
+fn markDefOwned defs id = setBoolAt defs id true
+
+fn markClearDef : MutableArray Bool -> Int -> Unit with { Mut }
+fn markClearDef defs id = setBoolAt defs id false
+
+fn applyStmtBackward : @mir.MirStmt -> MutableArray Bool -> Unit with { Mut }
+fn applyStmtBackward s live =
+  match s with
+    | @mir.MSafepoint -> ()
+    | @mir.MRelease id -> setBoolAt live id true
+    | @mir.MRaise err -> setBoolAt live err true
+    | @mir.MAssignCopy dst src ->
+      let _ = setBoolAt live dst false
+      match src with
+        | @mir.PLocal id -> setBoolAt live id true
+        | _ -> ()
+    | @mir.MConstInt dst _ -> setBoolAt live dst false
+    | @mir.MConstNum dst _ _ -> setBoolAt live dst false
+    | @mir.MNumUnary dst _ _ x ->
+      let _ = setBoolAt live dst false
+      setBoolAt live x true
+    | @mir.MNumBinary dst _ _ l r ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live l true
+      setBoolAt live r true
+    | @mir.MNumCast dst _ _ x ->
+      let _ = setBoolAt live dst false
+      setBoolAt live x true
+    | @mir.MConstBool dst _ -> setBoolAt live dst false
+    | @mir.MConstStr dst _ -> setBoolAt live dst false
+    | @mir.MConstUnit dst -> setBoolAt live dst false
+    | @mir.MUnary dst _ x ->
+      let _ = setBoolAt live dst false
+      setBoolAt live x true
+    | @mir.MBinary dst _ l r ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live l true
+      setBoolAt live r true
+    | @mir.MBinarySafe dst _ l r ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live l true
+      setBoolAt live r true
+    | @mir.MMakeBox dst _ _ fs ->
+      let _ = setBoolAt live dst false
+      markUseList live fs 0 (@list.len fs)
+    | @mir.MBoxGet dst t _ ->
+      let _ = setBoolAt live dst false
+      setBoolAt live t true
+    | @mir.MBoxTag dst t ->
+      let _ = setBoolAt live dst false
+      setBoolAt live t true
+    | @mir.MMakeList dst es ->
+      let _ = setBoolAt live dst false
+      markUseList live es 0 (@list.len es)
+    | @mir.MMakeClosure dst _ cs ->
+      let _ = setBoolAt live dst false
+      markUseList live cs 0 (@list.len cs)
+    | @mir.MCallDirect dst _ args _ ->
+      let _ = setBoolAt live dst false
+      markUseList live args 0 (@list.len args)
+    | @mir.MCallClosure dst cl args _ ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live cl true
+      markUseList live args 0 (@list.len args)
+    | @mir.MCallBuiltin dst _ args _ ->
+      let _ = setBoolAt live dst false
+      markUseList live args 0 (@list.len args)
+    | @mir.MCallBuiltinUnchecked dst _ args _ ->
+      let _ = setBoolAt live dst false
+      markUseList live args 0 (@list.len args)
+    | @mir.MCallForeign dst _ args _ ->
+      let _ = setBoolAt live dst false
+      markUseForeign live args 0 (@list.len args)
+    | @mir.MCallForeignTs dst _ args _ _ ->
+      let _ = setBoolAt live dst false
+      markUseForeign live args 0 (@list.len args)
+    | @mir.MCallForeignSwift dst _ args _ _ ->
+      let _ = setBoolAt live dst false
+      markUseForeign live args 0 (@list.len args)
+    | @mir.MCallForeignKotlin dst _ args _ _ ->
+      let _ = setBoolAt live dst false
+      markUseForeign live args 0 (@list.len args)
+    | @mir.MCallForeignWasm dst _ args _ ->
+      let _ = setBoolAt live dst false
+      markUseForeign live args 0 (@list.len args)
+    | @mir.MCapGetOp dst _ _ _ -> setBoolAt live dst false
+    | @mir.MMakeLayerSingle dst _ v ->
+      let _ = setBoolAt live dst false
+      setBoolAt live v true
+    | @mir.MMakeLayerEffect dst _ bf ->
+      let _ = setBoolAt live dst false
+      setBoolAt live bf true
+    | @mir.MMakeLayerScoped dst _ a r mk ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live a true
+      let _ = setBoolAt live r true
+      setBoolAt live mk true
+    | @mir.MLayerMerge dst a b ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live a true
+      setBoolAt live b true
+    | @mir.MWithLayerEnv _ _ lay body ->
+      let _ = applyStmtsBackward body (@list.len body - 1) live
+      setBoolAt live lay true
+    | @mir.MIf cond tb eb dst tv ev ->
+      let tLive = cloneBoolArr live
+      let _ = setBoolAt tLive dst false
+      let _ = setBoolAt tLive tv true
+      let _ = applyStmtsBackward tb (@list.len tb - 1) tLive
+      let eLive = cloneBoolArr live
+      let _ = setBoolAt eLive dst false
+      let _ = setBoolAt eLive ev true
+      let _ = applyStmtsBackward eb (@list.len eb - 1) eLive
+      let _ = setBoolAt live dst false
+      let _ = unionBoolArrInto live tLive
+      let _ = unionBoolArrInto live eLive
+      setBoolAt live cond true
+    | @mir.MMatch scrut arms dst ->
+      let nLoc = @mutableArray.len live
+      let acc = makeBoolArr nLoc false
+      let _ = applyMatchArmsBackward arms 0 (@list.len arms) live dst acc
+      let _ = setBoolAt live dst false
+      let _ = unionBoolArrInto live acc
+      setBoolAt live scrut true
+    | @mir.MCatch tb tv el arms dst ->
+      let nLoc = @mutableArray.len live
+      let catchLive = makeBoolArr nLoc false
+      let _ = applyCatchArmsBackward arms 0 (@list.len arms) live dst catchLive
+      let tryLive = cloneBoolArr live
+      let _ = setBoolAt tryLive dst false
+      let _ = setBoolAt tryLive tv true
+      let _ = unionBoolArrInto tryLive catchLive
+      let _ = applyStmtsBackward tb (@list.len tb - 1) tryLive
+      let _ = setBoolAt live dst false
+      let _ = unionBoolArrInto live tryLive
+      let _ = unionBoolArrInto live catchLive
+      setBoolAt live el false
+    | @mir.MSimdSplat dst _ x ->
+      let _ = setBoolAt live dst false
+      setBoolAt live x true
+    | @mir.MSimdZero dst _ -> setBoolAt live dst false
+    | @mir.MSimdFromLanes dst _ ls ->
+      let _ = setBoolAt live dst false
+      markUseList live ls 0 (@list.len ls)
+    | @mir.MSimdFromArray dst _ a ->
+      let _ = setBoolAt live dst false
+      setBoolAt live a true
+    | @mir.MSimdFromList dst _ l ->
+      let _ = setBoolAt live dst false
+      setBoolAt live l true
+    | @mir.MSimdToArray dst _ v ->
+      let _ = setBoolAt live dst false
+      setBoolAt live v true
+    | @mir.MSimdUnary dst _ _ x ->
+      let _ = setBoolAt live dst false
+      setBoolAt live x true
+    | @mir.MSimdBinary dst _ _ l r ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live l true
+      setBoolAt live r true
+    | @mir.MSimdFma dst _ a b c ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live a true
+      let _ = setBoolAt live b true
+      setBoolAt live c true
+    | @mir.MSimdShift dst _ _ v sh ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live v true
+      setBoolAt live sh true
+    | @mir.MSimdBitselect dst _ m tv fv ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live m true
+      let _ = setBoolAt live tv true
+      setBoolAt live fv true
+    | @mir.MSimdCmp dst _ _ l r ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live l true
+      setBoolAt live r true
+    | @mir.MSimdTest dst _ _ v ->
+      let _ = setBoolAt live dst false
+      setBoolAt live v true
+    | @mir.MSimdShuffle dst _ a b _ ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live a true
+      setBoolAt live b true
+    | @mir.MSimdLoad dst _ _ buf off _ ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live buf true
+      setBoolAt live off true
+    | @mir.MSimdStore _ _ buf off src _ ->
+      let _ = setBoolAt live buf true
+      let _ = setBoolAt live off true
+      setBoolAt live src true
+    | @mir.MSimdStoreSlab dst _ slab off src _ ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live slab true
+      let _ = setBoolAt live off true
+      setBoolAt live src true
+    | @mir.MSimdExtractLane dst _ v _ ->
+      let _ = setBoolAt live dst false
+      setBoolAt live v true
+    | @mir.MSimdExtractLaneDyn dst _ v lane ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live v true
+      setBoolAt live lane true
+    | @mir.MSimdInsertLane dst _ v _ val ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live v true
+      setBoolAt live val true
+    | @mir.MSimdInsertLaneDyn dst _ v lane val ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live v true
+      let _ = setBoolAt live lane true
+      setBoolAt live val true
+    | @mir.MSimdReduce dst _ _ l r ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live l true
+      setBoolAt live r true
+    | @mir.MSimdConvert dst _ _ _ l r ->
+      let _ = setBoolAt live dst false
+      let _ = setBoolAt live l true
+      setBoolAt live r true
+    | @mir.MSimdBox dst _ v ->
+      let _ = setBoolAt live dst false
+      setBoolAt live v true
+    | @mir.MSimdUnbox dst _ v ->
+      let _ = setBoolAt live dst false
+      setBoolAt live v true
+    | @mir.MStripMinedLoop idxL stL endL _ _ body ->
+      let bLive = cloneBoolArr live
+      let _ = applyStmtsBackward body (@list.len body - 1) bLive
+      let _ = setBoolAt bLive idxL false
+      let _ = unionBoolArrInto live bLive
+      let _ = setBoolAt live stL true
+      setBoolAt live endL true
+
+fn applyStmtsBackward : List @mir.MirStmt -> Int -> MutableArray Bool -> Unit with { Mut }
+fn applyStmtsBackward stmts i live =
+  if i < 0 || i >= @list.len stmts then ()
+  else
+    let _ = applyStmtBackward (@list.at stmts i) live
+    applyStmtsBackward stmts (i - 1) live
+
+fn clearPatBinds : MutableArray Bool -> List @mir.MirPatBind -> Int -> Int -> Unit with { Mut }
+fn clearPatBinds live bs i n =
+  if i < 0 || i >= n || i >= @list.len bs then ()
+  else
+    let _ = setBoolAt live (@list.at bs i).local false
+    clearPatBinds live bs (i + 1) n
+
+fn clearFieldBinds : MutableArray Bool -> List @mir.MirFieldBind -> Int -> Int -> Unit with { Mut }
+fn clearFieldBinds live bs i n =
+  if i < 0 || i >= n || i >= @list.len bs then ()
+  else
+    let _ = setBoolAt live (@list.at bs i).local false
+    clearFieldBinds live bs (i + 1) n
+
+fn applyMatchArmsBackward : List @mir.MirMatchArm -> Int -> Int -> MutableArray Bool -> Int -> MutableArray Bool -> Unit with { Mut }
+fn applyMatchArmsBackward arms i n liveAfter dst acc =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let armLive = cloneBoolArr liveAfter
+    let _ = setBoolAt armLive dst false
+    let _ = setBoolAt armLive a.resultVal true
+    let _ = applyStmtsBackward a.body (@list.len a.body - 1) armLive
+    let _ = clearPatBinds armLive a.binds 0 (@list.len a.binds)
+    let _ = unionBoolArrInto acc armLive
+    applyMatchArmsBackward arms (i + 1) n liveAfter dst acc
+
+fn applyCatchArmsBackward : List @mir.MirCatchArm -> Int -> Int -> MutableArray Bool -> Int -> MutableArray Bool -> Unit with { Mut }
+fn applyCatchArmsBackward arms i n liveAfter dst acc =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let armLive = cloneBoolArr liveAfter
+    let _ = setBoolAt armLive dst false
+    let _ = setBoolAt armLive a.resultVal true
+    let _ = applyStmtsBackward a.body (@list.len a.body - 1) armLive
+    let _ = if a.hasErrBind then setBoolAt armLive a.errBind false else ()
+    let _ = clearFieldBinds armLive a.fieldBinds 0 (@list.len a.fieldBinds)
+    let _ = unionBoolArrInto acc armLive
+    applyCatchArmsBackward arms (i + 1) n liveAfter dst acc
+
+fn markSuspendKindUses : CoroSuspendKind -> MutableArray Bool -> Unit with { Mut }
+fn markSuspendKindUses kind live =
+  match kind with
+    | CsCallDirect _ args _ _ -> markUseList live args 0 (@list.len args)
+    | CsCallClosure clos args _ _ ->
+      let _ = setBoolAt live clos true
+      markUseList live args 0 (@list.len args)
+    | CsSleepMs ms -> setBoolAt live ms true
+    | CsYieldNow -> ()
+    | CsFiberJoin f -> setBoolAt live f true
+    | CsDeferredAwait d -> setBoolAt live d true
+    | CsQueueOffer q v ->
+      let _ = setBoolAt live q true
+      setBoolAt live v true
+    | CsQueueTake q -> setBoolAt live q true
+    | CsFiberZip l r _ ->
+      let _ = setBoolAt live l true
+      setBoolAt live r true
+    | CsFiberAll lst _ -> setBoolAt live lst true
+    | CsFiberRace l r _ ->
+      let _ = setBoolAt live l true
+      setBoolAt live r true
+    | CsClockTimeout ms th _ ->
+      let _ = setBoolAt live ms true
+      setBoolAt live th true
+    | CsScheduleRetry sc th _ ->
+      let _ = setBoolAt live sc true
+      setBoolAt live th true
+    | CsSemWithPermits s p th _ ->
+      let _ = setBoolAt live s true
+      let _ = setBoolAt live p true
+      setBoolAt live th true
+    | CsScopeAcquireRelease a r u _ ->
+      let _ = setBoolAt live a true
+      let _ = setBoolAt live r true
+      setBoolAt live u true
+    | CsScopeEnsuring bd fnL _ ->
+      let _ = setBoolAt live bd true
+      setBoolAt live fnL true
+    | CsScopeOnInterrupt bd onI _ ->
+      let _ = setBoolAt live bd true
+      setBoolAt live onI true
+    | CsLayerProvide lay bd _ ->
+      let _ = setBoolAt live lay true
+      setBoolAt live bd true
+    | CsSafepointYield -> ()
+    | CsBlockingBoundary stmt ->
+      let _ = applyStmtBackward stmt live
+      ()
+
+fn computeTermLiveIn : MutableArray StateDraft -> Int -> List (MutableArray Bool) -> Int -> MutableArray Bool with { Mut }
+fn computeTermLiveIn drafts sid liveIns nLoc =
+  let out = makeBoolArr nLoc false
+  if sid < 0 || sid >= @mutableArray.len drafts then out
+  else
+    let d = @mutableArray.at drafts sid
+    match d.term with
+      | CtGoto target ->
+        let _ = if target >= 0 && target < @list.len liveIns then unionBoolArrInto out (@list.at liveIns target) else false
+        out
+      | CtBranch cond ts es ->
+        let _ = if ts >= 0 && ts < @list.len liveIns then unionBoolArrInto out (@list.at liveIns ts) else false
+        let _ = if es >= 0 && es < @list.len liveIns then unionBoolArrInto out (@list.at liveIns es) else false
+        let _ = setBoolAt out cond true
+        out
+      | CtMatch scrut targets defSt ->
+        let _ = if defSt >= 0 && defSt < @list.len liveIns then unionBoolArrInto out (@list.at liveIns defSt) else false
+        let _ = unionMatchTargetsLive targets 0 (@list.len targets) liveIns nLoc out
+        let _ = setBoolAt out scrut true
+        out
+      | CtSuspend kind dst resSt cSt ->
+        let _ =
+          if resSt >= 0 && resSt < @list.len liveIns then
+            let rl = cloneBoolArr (@list.at liveIns resSt)
+            let _ = setBoolAt rl dst false
+            unionBoolArrInto out rl
+          else false
+        let _ =
+          if cSt >= 0 && cSt < @list.len liveIns && cSt < @mutableArray.len drafts then
+            let cd = @mutableArray.at drafts cSt
+            let cl = cloneBoolArr (@list.at liveIns cSt)
+            let _ = if cd.isCatchEntry then setBoolAt cl cd.catchErrLocal false else ()
+            unionBoolArrInto out cl
+          else false
+        let _ = markSuspendKindUses kind out
+        out
+      | CtReturn retL ->
+        let _ = setBoolAt out retL true
+        out
+      | CtRaise errL cSt ->
+        let _ =
+          if cSt >= 0 && cSt < @list.len liveIns && cSt < @mutableArray.len drafts then
+            let cd = @mutableArray.at drafts cSt
+            let cl = cloneBoolArr (@list.at liveIns cSt)
+            let _ = if cd.isCatchEntry then setBoolAt cl cd.catchErrLocal false else ()
+            unionBoolArrInto out cl
+          else false
+        let _ = setBoolAt out errL true
+        out
+      | CtSelfTailCall args ->
+        let _ = markUseList out args 0 (@list.len args)
+        out
+
+fn unionMatchTargetsLive : List CoroMatchTarget -> Int -> Int -> List (MutableArray Bool) -> Int -> MutableArray Bool -> Unit with { Mut }
+fn unionMatchTargetsLive targets i n liveIns nLoc out =
+  if i < 0 || i >= n || i >= @list.len targets then ()
+  else
+    let t = @list.at targets i
+    let _ =
+      if t.targetState >= 0 && t.targetState < @list.len liveIns then
+        let tl = cloneBoolArr (@list.at liveIns t.targetState)
+        let _ = clearPatBinds tl t.binds 0 (@list.len t.binds)
+        unionBoolArrInto out tl
+      else false
+    unionMatchTargetsLive targets (i + 1) n liveIns nLoc out
+
+fn applyStmtForward : @mir.MirStmt -> MutableArray Bool -> Unit with { Mut }
+fn applyStmtForward s defs =
+  match s with
+    | @mir.MRelease id -> markClearDef defs id
+    | @mir.MAssignCopy dst _ -> markDefOwned defs dst
+    | @mir.MConstInt dst _ -> markDefOwned defs dst
+    | @mir.MConstNum dst _ _ -> markDefOwned defs dst
+    | @mir.MNumUnary dst _ _ _ -> markDefOwned defs dst
+    | @mir.MNumBinary dst _ _ _ _ -> markDefOwned defs dst
+    | @mir.MNumCast dst _ _ _ -> markDefOwned defs dst
+    | @mir.MConstBool dst _ -> markDefOwned defs dst
+    | @mir.MConstStr dst _ -> markDefOwned defs dst
+    | @mir.MConstUnit dst -> markDefOwned defs dst
+    | @mir.MUnary dst _ _ -> markDefOwned defs dst
+    | @mir.MBinary dst _ _ _ -> markDefOwned defs dst
+    | @mir.MBinarySafe dst _ _ _ -> markDefOwned defs dst
+    | @mir.MMakeBox dst _ _ _ -> markDefOwned defs dst
+    | @mir.MBoxGet dst _ _ -> markDefOwned defs dst
+    | @mir.MBoxTag dst _ -> markDefOwned defs dst
+    | @mir.MMakeList dst _ -> markDefOwned defs dst
+    | @mir.MMakeClosure dst _ _ -> markDefOwned defs dst
+    | @mir.MCallDirect dst _ _ _ -> markDefOwned defs dst
+    | @mir.MCallClosure dst _ _ _ -> markDefOwned defs dst
+    | @mir.MCallBuiltin dst _ _ _ -> markDefOwned defs dst
+    | @mir.MCallBuiltinUnchecked dst _ _ _ -> markDefOwned defs dst
+    | @mir.MCallForeign dst _ _ _ -> markDefOwned defs dst
+    | @mir.MCallForeignTs dst _ _ _ _ -> markDefOwned defs dst
+    | @mir.MCallForeignSwift dst _ _ _ _ -> markDefOwned defs dst
+    | @mir.MCallForeignKotlin dst _ _ _ _ -> markDefOwned defs dst
+    | @mir.MCallForeignWasm dst _ _ _ -> markDefOwned defs dst
+    | @mir.MCapGetOp dst _ _ _ -> markDefOwned defs dst
+    | @mir.MMakeLayerSingle dst _ _ -> markDefOwned defs dst
+    | @mir.MMakeLayerEffect dst _ _ -> markDefOwned defs dst
+    | @mir.MMakeLayerScoped dst _ _ _ _ -> markDefOwned defs dst
+    | @mir.MLayerMerge dst _ _ -> markDefOwned defs dst
+    | @mir.MWithLayerEnv _ _ _ body -> applyStmtsForward body 0 (@list.len body) defs
+    | @mir.MIf _ tb eb dst _ _ ->
+      let _ = applyStmtsForward tb 0 (@list.len tb) defs
+      let _ = applyStmtsForward eb 0 (@list.len eb) defs
+      markDefOwned defs dst
+    | @mir.MMatch _ arms dst ->
+      let _ = applyMatchArmsForward arms 0 (@list.len arms) defs
+      markDefOwned defs dst
+    | @mir.MCatch tb _ el arms dst ->
+      let _ = applyStmtsForward tb 0 (@list.len tb) defs
+      let _ = markDefOwned defs el
+      let _ = applyCatchArmsForward arms 0 (@list.len arms) defs
+      markDefOwned defs dst
+    | @mir.MSimdToArray dst _ _ -> markDefOwned defs dst
+    | @mir.MSimdTest dst _ _ _ -> markDefOwned defs dst
+    | @mir.MSimdStoreSlab dst _ _ _ _ _ -> markDefOwned defs dst
+    | @mir.MSimdExtractLane dst _ _ _ -> markDefOwned defs dst
+    | @mir.MSimdExtractLaneDyn dst _ _ _ -> markDefOwned defs dst
+    | @mir.MSimdReduce dst _ _ _ _ -> markDefOwned defs dst
+    | @mir.MSimdBox dst _ _ -> markDefOwned defs dst
+    | @mir.MStripMinedLoop idxL _ _ _ _ body ->
+      let _ = markDefOwned defs idxL
+      applyStmtsForward body 0 (@list.len body) defs
+    | _ -> ()
+
+fn applyStmtsForward : List @mir.MirStmt -> Int -> Int -> MutableArray Bool -> Unit with { Mut }
+fn applyStmtsForward xs i n defs =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = applyStmtForward (@list.at xs i) defs
+    applyStmtsForward xs (i + 1) n defs
+
+fn markPatBindsDef : MutableArray Bool -> List @mir.MirPatBind -> Int -> Int -> Unit with { Mut }
+fn markPatBindsDef defs bs i n =
+  if i < 0 || i >= n || i >= @list.len bs then ()
+  else
+    let _ = markDefOwned defs (@list.at bs i).local
+    markPatBindsDef defs bs (i + 1) n
+
+fn markFieldBindsDef : MutableArray Bool -> List @mir.MirFieldBind -> Int -> Int -> Unit with { Mut }
+fn markFieldBindsDef defs bs i n =
+  if i < 0 || i >= n || i >= @list.len bs then ()
+  else
+    let _ = markDefOwned defs (@list.at bs i).local
+    markFieldBindsDef defs bs (i + 1) n
+
+fn applyMatchArmsForward : List @mir.MirMatchArm -> Int -> Int -> MutableArray Bool -> Unit with { Mut }
+fn applyMatchArmsForward arms i n defs =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = markPatBindsDef defs a.binds 0 (@list.len a.binds)
+    let _ = applyStmtsForward a.body 0 (@list.len a.body) defs
+    applyMatchArmsForward arms (i + 1) n defs
+
+fn applyCatchArmsForward : List @mir.MirCatchArm -> Int -> Int -> MutableArray Bool -> Unit with { Mut }
+fn applyCatchArmsForward arms i n defs =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = if a.hasErrBind then markDefOwned defs a.errBind else ()
+    let _ = markFieldBindsDef defs a.fieldBinds 0 (@list.len a.fieldBinds)
+    let _ = applyStmtsForward a.body 0 (@list.len a.body) defs
+    applyCatchArmsForward arms (i + 1) n defs
+
+fn computeReachable : MutableArray StateDraft -> MutableArray Bool -> Unit with { Mut }
+fn computeReachable drafts reach =
+  let _ = setBoolAt reach 0 true
+  computeReachLoop drafts reach
+
+fn computeReachLoop : MutableArray StateDraft -> MutableArray Bool -> Unit with { Mut }
+fn computeReachLoop drafts reach =
+  let changed = computeReachPass drafts reach 0 (@mutableArray.len drafts) false
+  if changed then computeReachLoop drafts reach else ()
+
+fn markReach : MutableArray Bool -> Int -> Bool with { Mut }
+fn markReach reach sid =
+  if sid >= 0 && sid < @mutableArray.len reach then
+    if not (@mutableArray.at reach sid) then
+      let _ = @mutableArray.setAt reach sid true
+      true
+    else false
+  else false
+
+fn computeReachPass : MutableArray StateDraft -> MutableArray Bool -> Int -> Int -> Bool -> Bool with { Mut }
+fn computeReachPass drafts reach i n changed =
+  if i < 0 || i >= n || i >= @mutableArray.len reach || i >= @mutableArray.len drafts then changed
+  else if not (@mutableArray.at reach i) then
+    computeReachPass drafts reach (i + 1) n changed
+  else
+    let d = @mutableArray.at drafts i
+    let c =
+      match d.term with
+        | CtGoto t -> markReach reach t
+        | CtBranch _ ts es ->
+          let c1 = markReach reach ts
+          let c2 = markReach reach es
+          c1 || c2
+        | CtMatch _ targets defSt ->
+          let c1 = markMatchTargetsReach targets 0 (@list.len targets) reach false
+          let c2 = markReach reach defSt
+          c1 || c2
+        | CtSuspend _ _ resSt cSt ->
+          let c1 = markReach reach resSt
+          let c2 = markReach reach cSt
+          c1 || c2
+        | CtReturn _ -> false
+        | CtRaise _ cSt -> markReach reach cSt
+        | CtSelfTailCall _ -> false
+    computeReachPass drafts reach (i + 1) n (changed || c)
+
+fn markMatchTargetsReach : List CoroMatchTarget -> Int -> Int -> MutableArray Bool -> Bool -> Bool with { Mut }
+fn markMatchTargetsReach targets i n reach changed =
+  if i < 0 || i >= n || i >= @list.len targets then changed
+  else
+    let c = markReach reach (@list.at targets i).targetState
+    markMatchTargetsReach targets (i + 1) n reach (changed || c)
+
+fn computeLiveness : MutableArray StateDraft -> MutableArray Bool -> Int -> (List (MutableArray Bool), List (MutableArray Bool)) with { Mut }
+fn computeLiveness drafts reach nLoc =
+  let ns = @mutableArray.len drafts
+  let liveIns = makeBoolArrList ns nLoc
+  let liveOuts = makeBoolArrList ns nLoc
+  let _ = livenessLoop drafts reach ns nLoc liveIns liveOuts
+  (liveIns, liveOuts)
+
+fn makeBoolArrList : Int -> Int -> List (MutableArray Bool) with { Mut }
+fn makeBoolArrList n nLoc =
+  let out = @mutableArray.new ()
+  let _ = fillBoolArrList out 0 n nLoc
+  @mutableArray.toList out
+
+fn fillBoolArrList : MutableArray (MutableArray Bool) -> Int -> Int -> Int -> Unit with { Mut }
+fn fillBoolArrList out i n nLoc =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (makeBoolArr nLoc false)
+    fillBoolArrList out (i + 1) n nLoc
+
+fn livenessLoop : MutableArray StateDraft -> MutableArray Bool -> Int -> Int -> List (MutableArray Bool) -> List (MutableArray Bool) -> Unit with { Mut }
+fn livenessLoop drafts reach ns nLoc liveIns liveOuts =
+  let changed = livenessPass drafts reach (ns - 1) nLoc liveIns liveOuts false
+  if changed then livenessLoop drafts reach ns nLoc liveIns liveOuts else ()
+
+fn livenessPass : MutableArray StateDraft -> MutableArray Bool -> Int -> Int -> List (MutableArray Bool) -> List (MutableArray Bool) -> Bool -> Bool with { Mut }
+fn livenessPass drafts reach i nLoc liveIns liveOuts changed =
+  if i < 0 then changed
+  else if i >= @mutableArray.len reach || i >= @mutableArray.len drafts || i >= @list.len liveIns || i >= @list.len liveOuts then
+    livenessPass drafts reach (i - 1) nLoc liveIns liveOuts changed
+  else if not (@mutableArray.at reach i) then
+    livenessPass drafts reach (i - 1) nLoc liveIns liveOuts changed
+  else
+    let d = @mutableArray.at drafts i
+    let newOut = computeTermLiveIn drafts i liveIns nLoc
+    let curOut = @list.at liveOuts i
+    let cOut = unionBoolArrInto curOut newOut
+    let newIn = cloneBoolArr curOut
+    let stmts = @mutableArray.toList d.stmts
+    let _ = applyStmtsBackward stmts (@list.len stmts - 1) newIn
+    let curIn = @list.at liveIns i
+    let cIn = unionBoolArrInto curIn newIn
+    livenessPass drafts reach (i - 1) nLoc liveIns liveOuts (changed || cOut || cIn)
+
+fn computeDefs : MutableArray StateDraft -> MutableArray Bool -> Int -> (List (MutableArray Bool), List (MutableArray Bool)) with { Mut }
+fn computeDefs drafts reach nLoc =
+  let ns = @mutableArray.len drafts
+  let defIns = makeBoolArrList ns nLoc
+  let defOuts = makeBoolArrList ns nLoc
+  let _ = defsLoop drafts reach ns defIns defOuts
+  (defIns, defOuts)
+
+fn defsLoop : MutableArray StateDraft -> MutableArray Bool -> Int -> List (MutableArray Bool) -> List (MutableArray Bool) -> Unit with { Mut }
+fn defsLoop drafts reach ns defIns defOuts =
+  let changed = defsPass drafts reach 0 ns defIns defOuts false
+  if changed then defsLoop drafts reach ns defIns defOuts else ()
+
+fn propagateDefEdge : List (MutableArray Bool) -> Int -> MutableArray Bool -> Int -> Bool with { Mut }
+fn propagateDefEdge defIns target src dstExtra =
+  if target >= 0 && target < @list.len defIns then
+    let td = @list.at defIns target
+    let c1 = unionBoolArrInto td src
+    let c2 =
+      if dstExtra >= 0 && not (getBoolAt td dstExtra) then
+        let _ = setBoolAt td dstExtra true
+        true
+      else false
+    c1 || c2
+  else false
+
+fn defsPass : MutableArray StateDraft -> MutableArray Bool -> Int -> Int -> List (MutableArray Bool) -> List (MutableArray Bool) -> Bool -> Bool with { Mut }
+fn defsPass drafts reach i ns defIns defOuts changed =
+  if i < 0 || i >= ns || i >= @mutableArray.len reach || i >= @mutableArray.len drafts || i >= @list.len defIns || i >= @list.len defOuts then changed
+  else if not (@mutableArray.at reach i) then
+    defsPass drafts reach (i + 1) ns defIns defOuts changed
+  else
+    let d = @mutableArray.at drafts i
+    let work = cloneBoolArr (@list.at defIns i)
+    let stmts = @mutableArray.toList d.stmts
+    let _ = applyStmtsForward stmts 0 (@list.len stmts) work
+    let cOut = unionBoolArrInto (@list.at defOuts i) work
+    let cEdge =
+      match d.term with
+        | CtGoto t -> propagateDefEdge defIns t work (-1)
+        | CtBranch _ ts es ->
+          let c1 = propagateDefEdge defIns ts work (-1)
+          let c2 = propagateDefEdge defIns es work (-1)
+          c1 || c2
+        | CtMatch _ targets defSt ->
+          let c1 = propagateMatchDefs targets 0 (@list.len targets) defIns work false
+          let c2 = propagateDefEdge defIns defSt work (-1)
+          c1 || c2
+        | CtSuspend _ dst resSt cSt ->
+          let c1 = propagateDefEdge defIns resSt work dst
+          let cdErr = if cSt >= 0 && cSt < @mutableArray.len drafts then (@mutableArray.at drafts cSt).catchErrLocal else -1
+          let c2 = propagateDefEdge defIns cSt work cdErr
+          c1 || c2
+        | CtReturn _ -> false
+        | CtRaise _ cSt ->
+          let cdErr = if cSt >= 0 && cSt < @mutableArray.len drafts then (@mutableArray.at drafts cSt).catchErrLocal else -1
+          propagateDefEdge defIns cSt work cdErr
+        | CtSelfTailCall _ -> false
+    defsPass drafts reach (i + 1) ns defIns defOuts (changed || cOut || cEdge)
+
+fn propagateMatchDefs : List CoroMatchTarget -> Int -> Int -> List (MutableArray Bool) -> MutableArray Bool -> Bool -> Bool with { Mut }
+fn propagateMatchDefs targets i n defIns work changed =
+  if i < 0 || i >= n || i >= @list.len targets then changed
+  else
+    let t = @list.at targets i
+    let c1 = propagateDefEdge defIns t.targetState work (-1)
+    let c2 =
+      if t.targetState >= 0 && t.targetState < @list.len defIns then
+        let td = @list.at defIns t.targetState
+        let before = cloneBoolArr td
+        let _ = markPatBindsDef td t.binds 0 (@list.len t.binds)
+        unionBoolArrInto before td
+      else false
+    propagateMatchDefs targets (i + 1) n defIns work (changed || c1 || c2)
+
+-- ---- Frame Slot Assignment & Final State Materialization ----
+
+fn markLocalNeedFrame : MutableArray Bool -> Int -> Unit with { Mut }
+fn markLocalNeedFrame need lid = setBoolAt need lid true
+
+fn markLiveArrNeedFrame : MutableArray Bool -> MutableArray Bool -> Unit with { Mut }
+fn markLiveArrNeedFrame need live =
+  let _ = unionBoolArrInto need live
+  ()
+
+fn markNeedFrameAcrossStates : MutableArray StateDraft -> MutableArray Bool -> List (MutableArray Bool) -> MutableArray Bool -> Unit with { Mut }
+fn markNeedFrameAcrossStates drafts reach liveIns need =
+  markNeedFramePass drafts reach 0 (@mutableArray.len drafts) liveIns need
+
+fn markNeedFramePass : MutableArray StateDraft -> MutableArray Bool -> Int -> Int -> List (MutableArray Bool) -> MutableArray Bool -> Unit with { Mut }
+fn markNeedFramePass drafts reach i n liveIns need =
+  if i < 0 || i >= n || i >= @mutableArray.len reach || i >= @mutableArray.len drafts then ()
+  else
+    let _ =
+      if @mutableArray.at reach i then
+        let d = @mutableArray.at drafts i
+        let _ = if i > 0 && i < @list.len liveIns then markLiveArrNeedFrame need (@list.at liveIns i) else ()
+        let _ = if d.isCatchEntry then markLocalNeedFrame need d.catchErrLocal else ()
+        match d.term with
+          | CtSuspend _ dst resSt cSt ->
+            let _ = markLocalNeedFrame need dst
+            let _ =
+              if resSt >= 0 && resSt < @list.len liveIns then
+                markLiveArrNeedFrame need (@list.at liveIns resSt)
+              else ()
+            if cSt >= 0 && cSt < @list.len liveIns then
+              markLiveArrNeedFrame need (@list.at liveIns cSt)
+            else ()
+          | _ -> ()
+      else ()
+    markNeedFramePass drafts reach (i + 1) n liveIns need
+
+fn buildFrameMap : MutableArray Bool -> Int -> MutableArray Int -> MutableArray Int -> Unit with { Mut }
+fn buildFrameMap need localsCount frameSlotsArr slotLocals =
+  buildFrameMapLoop need 0 localsCount frameSlotsArr slotLocals
+
+fn buildFrameMapLoop : MutableArray Bool -> Int -> Int -> MutableArray Int -> MutableArray Int -> Unit with { Mut }
+fn buildFrameMapLoop need i localsCount frameSlotsArr slotLocals =
+  if i < 0 || i >= localsCount || i >= @mutableArray.len frameSlotsArr then ()
+  else
+    let _ =
+      if getBoolAt need i then
+        let slot = @mutableArray.len slotLocals
+        let _ = if i >= 0 && i < @mutableArray.len frameSlotsArr then @mutableArray.setAt frameSlotsArr i slot else ()
+        let _ = @mutableArray.push slotLocals i
+        ()
+      else ()
+    buildFrameMapLoop need (i + 1) localsCount frameSlotsArr slotLocals
+
+fn buildExtraSlots : MutableArray Bool -> Int -> MutableArray Int -> MutableArray Int -> MutableArray Int -> Unit with { Mut }
+fn buildExtraSlots used n outSlots slotLocals allExtra =
+  buildExtraSlotsLoop used 0 n outSlots slotLocals allExtra
+
+fn buildExtraSlotsLoop : MutableArray Bool -> Int -> Int -> MutableArray Int -> MutableArray Int -> MutableArray Int -> Unit with { Mut }
+fn buildExtraSlotsLoop used i n outSlots slotLocals allExtra =
+  if i >= n then ()
+  else
+    let _ =
+      if getBoolAt used i then
+        let slot = @mutableArray.len slotLocals
+        let _ = @mutableArray.push outSlots slot
+        let _ = @mutableArray.push slotLocals (-1)
+        let _ = @mutableArray.push allExtra slot
+        ()
+      else
+        @mutableArray.push outSlots (-1)
+    buildExtraSlotsLoop used (i + 1) n outSlots slotLocals allExtra
+
+fn liveLocalsToSlots : MutableArray Bool -> MutableArray Int -> MutableMap String Int -> List Int -> List Int with { Mut }
+fn liveLocalsToSlots live frameSlotsArr simdSet extraSlots =
+  let out = @mutableArray.new ()
+  let _ = pushLiveLocalSlots live 0 (@mutableArray.len live) frameSlotsArr simdSet out
+  let _ = pushExtraSlots extraSlots 0 (@list.len extraSlots) out
+  @mutableArray.toList out
+
+fn pushLiveLocalSlots : MutableArray Bool -> Int -> Int -> MutableArray Int -> MutableMap String Int -> MutableArray Int -> Unit with { Mut }
+fn pushLiveLocalSlots live i n frameSlotsArr simdSet out =
+  if i < 0 || i >= n || i >= @mutableArray.len live then ()
+  else
+    let _ =
+      if @mutableArray.at live i && not (isSimdLocal simdSet i) then
+        let slot = if i < @mutableArray.len frameSlotsArr then @mutableArray.at frameSlotsArr i else -1
+        if slot >= 0 then pushUniqueInt out slot else ()
+      else ()
+    pushLiveLocalSlots live (i + 1) n frameSlotsArr simdSet out
+
+fn pushExtraSlots : List Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn pushExtraSlots xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = pushUniqueInt out (@list.at xs i)
+    pushExtraSlots xs (i + 1) n out
+
+fn appendDeadReleases : MutableArray @mir.MirStmt -> MutableArray Bool -> MutableArray Bool -> MutableArray Bool -> MutableArray Int -> MutableMap String Int -> Unit with { Mut }
+fn appendDeadReleases stmts defOut liveOut termUses frameSlotsArr simdSet =
+  appendDeadReleasesLoop stmts defOut liveOut termUses frameSlotsArr simdSet 0 (@mutableArray.len defOut)
+
+fn appendDeadReleasesLoop : MutableArray @mir.MirStmt -> MutableArray Bool -> MutableArray Bool -> MutableArray Bool -> MutableArray Int -> MutableMap String Int -> Int -> Int -> Unit with { Mut }
+fn appendDeadReleasesLoop stmts defOut liveOut termUses frameSlotsArr simdSet i n =
+  if i < 0 || i >= n || i >= @mutableArray.len defOut then ()
+  else
+    let _ =
+      if @mutableArray.at defOut i
+        && not (getBoolAt liveOut i)
+        && not (getBoolAt termUses i)
+        && not (isSimdLocal simdSet i) then
+        let slot = if i < @mutableArray.len frameSlotsArr then @mutableArray.at frameSlotsArr i else -1
+        if slot >= 0 then @mutableArray.push stmts (@mir.MRelease i) else ()
+      else ()
+    appendDeadReleasesLoop stmts defOut liveOut termUses frameSlotsArr simdSet (i + 1) n
+
+fn buildDropOnCatch : MutableArray Bool -> MutableArray Bool -> Int -> MutableArray Int -> MutableMap String Int -> List Int with { Mut }
+fn buildDropOnCatch heldLocals catchLiveIn catchErrLocal frameSlotsArr simdSet =
+  let out = @mutableArray.new ()
+  let _ = buildDropOnCatchLoop heldLocals catchLiveIn catchErrLocal frameSlotsArr simdSet 0 (@mutableArray.len heldLocals) out
+  @mutableArray.toList out
+
+fn buildDropOnCatchLoop : MutableArray Bool -> MutableArray Bool -> Int -> MutableArray Int -> MutableMap String Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn buildDropOnCatchLoop heldLocals catchLiveIn catchErrLocal frameSlotsArr simdSet i n out =
+  if i < 0 || i >= n || i >= @mutableArray.len heldLocals then ()
+  else
+    let _ =
+      if @mutableArray.at heldLocals i
+        && not (getBoolAt catchLiveIn i)
+        && i != catchErrLocal
+        && not (isSimdLocal simdSet i) then
+        let slot = if i < @mutableArray.len frameSlotsArr then @mutableArray.at frameSlotsArr i else -1
+        if slot >= 0 then pushUniqueInt out slot else ()
+      else ()
+    buildDropOnCatchLoop heldLocals catchLiveIn catchErrLocal frameSlotsArr simdSet (i + 1) n out
+
+fn materializeStates : MutableArray StateDraft -> List (MutableArray Bool) -> List (MutableArray Bool) -> MutableArray Int -> MutableMap String Int -> List Int -> Int -> Int -> MutableArray CoroState -> List CoroState with { Mut }
+fn materializeStates drafts liveIns defOuts frameSlotsArr simdSet extraSlots i n out =
+  if i < 0 || i >= n || i >= @mutableArray.len drafts then @mutableArray.toList out
+  else
+    let d = @mutableArray.at drafts i
+    let nLoc = @mutableArray.len frameSlotsArr
+    let stmtsOut = cloneStmtArr d.stmts
+    let liveAtSusp =
+      if i == 0 then
+        extraSlots
+      else
+        let held = if i < @list.len liveIns then cloneBoolArr (@list.at liveIns i) else makeBoolArr nLoc false
+        let _ = if d.isSuspendResume then setBoolAt held d.suspendDstLocal false else ()
+        let _ = if d.isCatchEntry then setBoolAt held d.catchErrLocal false else ()
+        liveLocalsToSlots held frameSlotsArr simdSet extraSlots
+    let _ =
+      match d.term with
+        | CtSuspend kind dst resSt cSt ->
+          let termUses = makeBoolArr nLoc false
+          let _ = markSuspendKindUses kind termUses
+          let keepLive = makeBoolArr nLoc false
+          let _ =
+            if resSt >= 0 && resSt < @list.len liveIns then
+              let rl = cloneBoolArr (@list.at liveIns resSt)
+              let _ = setBoolAt rl dst false
+              unionBoolArrInto keepLive rl
+            else false
+          let _ =
+            if cSt >= 0 && cSt < @list.len liveIns && cSt < @mutableArray.len drafts then
+              let cd = @mutableArray.at drafts cSt
+              let cl = cloneBoolArr (@list.at liveIns cSt)
+              let _ = if cd.isCatchEntry then setBoolAt cl cd.catchErrLocal false else ()
+              unionBoolArrInto keepLive cl
+            else false
+          if i < @list.len defOuts then
+            appendDeadReleases stmtsOut (@list.at defOuts i) keepLive termUses frameSlotsArr simdSet
+          else ()
+        | _ -> ()
+    let catchInfo =
+      if d.catchState >= 0 && d.catchState < @mutableArray.len drafts && d.catchState < @list.len liveIns then
+        let cLive = @list.at liveIns d.catchState
+        let cd = @mutableArray.at drafts d.catchState
+        let drops =
+          match d.term with
+            | CtSuspend _ dst resSt _ ->
+              let held = if resSt >= 0 && resSt < @list.len liveIns then cloneBoolArr (@list.at liveIns resSt) else makeBoolArr nLoc false
+              let _ = setBoolAt held dst false
+              buildDropOnCatch held cLive cd.catchErrLocal frameSlotsArr simdSet
+            | CtRaise _ _ ->
+              if i < @list.len defOuts then
+                buildDropOnCatch (@list.at defOuts i) cLive cd.catchErrLocal frameSlotsArr simdSet
+              else []
+            | _ -> []
+        Some (CoroCatchInfo { errLocal = d.catchErrLocal, catchState = d.catchState, dropOnCatch = drops })
+      else None
+    let _ = @mutableArray.push out (CoroState {
+      id = d.id,
+      stmts = @mutableArray.toList stmtsOut,
+      term = d.term,
+      liveAtSuspend = liveAtSusp,
+      catchInfo = catchInfo,
+      isCatchEntry = d.isCatchEntry,
+      catchErrLocal = d.catchErrLocal
+    })
+    materializeStates drafts liveIns defOuts frameSlotsArr simdSet extraSlots (i + 1) n out
+
+fn cloneStmtArr : MutableArray @mir.MirStmt -> MutableArray @mir.MirStmt with { Mut }
+fn cloneStmtArr src =
+  let out = @mutableArray.new ()
+  let _ = copyStmtArr src 0 (@mutableArray.len src) out
+  out
+
+fn copyStmtArr : MutableArray @mir.MirStmt -> Int -> Int -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn copyStmtArr src i n dst =
+  if i < 0 || i >= n || i >= @mutableArray.len src then ()
+  else
+    let _ = @mutableArray.push dst (@mutableArray.at src i)
+    copyStmtArr src (i + 1) n dst
+
+-- ---- Function / Closure Lowering Entry ----
+
+fn lowerOne : String -> Bool -> Int -> Int -> Int -> List @mir.MirStmt -> Int -> List (Int, @simd_opt.SimdTy) -> CoroAnalysis -> Bool -> MutableMap String Int -> CoroFn with { Mut }
+fn lowerOne sym isClos capCount paramCount declLocalsCount body retLocal simdLocalTys analysis anyClosCanSuspend wasmPureIds =
+  let b = LowerBuilder {
+    symbol = sym,
+    isClosure = isClos,
+    analysis = analysis,
+    anyClosCanSuspend = anyClosCanSuspend,
+    wasmPureIds = wasmPureIds,
+    states = @mutableArray.new (),
+    envSlots = @mutableArray.new (),
+    envSlotMap = @mutableMap.new (),
+    hasBlocking = @ref.new 0
+  }
+  let entry = newDraft b false (-1) (-1) (-999)
+  let endOpt = lowerStmts b body 0 (@list.len body) entry (-1) (-1) 0 retLocal
+  let _ =
+    match endOpt with
+      | Some es -> finishDraft b es (CtReturn retLocal) (-1) (-1)
+      | None -> ()
+  let maxR = @ref.new (declLocalsCount - 1)
+  let _ = bumpMax maxR retLocal
+  let usedParams = makeBoolArr paramCount false
+  let usedCaps = makeBoolArr capCount false
+  let _ = scanStmtsRefs body 0 (@list.len body) maxR usedParams usedCaps
+  let nLoc = maxInt declLocalsCount (@ref.get maxR + 1)
+  let reach = makeBoolArr (@mutableArray.len b.states) false
+  let _ = computeReachable b.states reach
+  let (liveIns, _) = computeLiveness b.states reach nLoc
+  let (_, defOuts) = computeDefs b.states reach nLoc
+  let needFrame = makeBoolArr nLoc false
+  let _ = markNeedFrameAcrossStates b.states reach liveIns needFrame
+  let frameSlotsArr = makeIntArr nLoc (-1)
+  let slotLocals = @mutableArray.new ()
+  let _ = buildFrameMap needFrame nLoc frameSlotsArr slotLocals
+  let paramSlotsArr = @mutableArray.new ()
+  let capSlotsArr = @mutableArray.new ()
+  let extraSlotsArr = @mutableArray.new ()
+  let _ = buildExtraSlots usedParams paramCount paramSlotsArr slotLocals extraSlotsArr
+  let _ = buildExtraSlots usedCaps capCount capSlotsArr slotLocals extraSlotsArr
+  let extraSlots = @mutableArray.toList extraSlotsArr
+  let simdSet = buildSimdSet simdLocalTys 0 (@list.len simdLocalTys) (@mutableMap.new ())
+  let states = materializeStates b.states liveIns defOuts frameSlotsArr simdSet extraSlots 0 (@mutableArray.len b.states) (@mutableArray.new ())
+  let outFrameSlots = sliceIntArr frameSlotsArr 0 declLocalsCount (@mutableArray.new ())
+  CoroFn {
+    symbol = sym,
+    isClosure = isClos,
+    captureCount = capCount,
+    paramCount = paramCount,
+    localsCount = declLocalsCount,
+    frameSlots = outFrameSlots,
+    frameSlotCount = @mutableArray.len slotLocals,
+    frameSlotLocals = @mutableArray.toList slotLocals,
+    paramSlots = @mutableArray.toList paramSlotsArr,
+    captureSlots = @mutableArray.toList capSlotsArr,
+    envSlots = @mutableArray.toList b.envSlots,
+    simdLocalTys = simdLocalTys,
+    states = states,
+    entryState = entry,
+    hasBlockingBoundary = @ref.get b.hasBlocking != 0
+  }
+
+fn sliceIntArr : MutableArray Int -> Int -> Int -> MutableArray Int -> List Int with { Mut }
+fn sliceIntArr src i n out =
+  if i < 0 || i >= n then @mutableArray.toList out
+  else
+    let v = if i < @mutableArray.len src then @mutableArray.at src i else -1
+    let _ = @mutableArray.push out v
+    sliceIntArr src (i + 1) n out
+
+fn indexWasmPureIds : List @mir.MirWasmForeignDecl -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn indexWasmPureIds ds i n out =
+  if i < 0 || i >= n || i >= @list.len ds then ()
+  else
+    let d = @list.at ds i
+    let _ = if d.isPure && not d.isAsync then @mutableMap.set out (@int.toString d.id) 1 else ()
+    indexWasmPureIds ds (i + 1) n out
+
+fn lowerFnsList : List @mir.MirFn -> Int -> Int -> CoroAnalysis -> Bool -> MutableMap String Int -> MutableMap String CoroFn -> Unit with { Mut }
+fn lowerFnsList fns i n analysis anyCS wasmPureIds out =
+  if i < 0 || i >= n || i >= @list.len fns then ()
+  else
+    let f = @list.at fns i
+    let _ =
+      if @mutableMap.has analysis.canSuspendFns f.symbol then
+        let cf = lowerOne f.symbol false 0 f.paramCount f.localsCount f.body f.retLocal f.simdLocalTys analysis anyCS wasmPureIds
+        @mutableMap.set out f.symbol cf
+      else ()
+    lowerFnsList fns (i + 1) n analysis anyCS wasmPureIds out
+
+fn lowerClosuresList : List @mir.MirClosureFn -> Int -> Int -> CoroAnalysis -> Bool -> MutableMap String Int -> MutableMap String CoroFn -> Unit with { Mut }
+fn lowerClosuresList cs i n analysis anyCS wasmPureIds out =
+  if i < 0 || i >= n || i >= @list.len cs then ()
+  else
+    let c = @list.at cs i
+    let _ =
+      if @mutableMap.has analysis.canSuspendClosures c.symbol then
+        let cf = lowerOne c.symbol true c.captureCount c.paramCount c.localsCount c.body c.retLocal c.simdLocalTys analysis anyCS wasmPureIds
+        @mutableMap.set out c.symbol cf
+      else ()
+    lowerClosuresList cs (i + 1) n analysis anyCS wasmPureIds out
+
+fn lowerUnitsList : List @mir.PkgMirUnit -> Int -> Int -> CoroAnalysis -> Bool -> MutableMap String Int -> MutableMap String CoroFn -> MutableMap String CoroFn -> Unit with { Mut }
+fn lowerUnitsList units i n analysis anyCS wasmPureIds outFns outClos =
+  if i < 0 || i >= n || i >= @list.len units then ()
+  else
+    let u = @list.at units i
+    let _ = lowerFnsList u.functions 0 (@list.len u.functions) analysis anyCS wasmPureIds outFns
+    let _ = lowerClosuresList u.closures 0 (@list.len u.closures) analysis anyCS wasmPureIds outClos
+    lowerUnitsList units (i + 1) n analysis anyCS wasmPureIds outFns outClos
+
+pub fn lowerCoroPlan : @mir.MirProgram -> Option @typ.CheckedWorkspace -> CoroProgramPlan with { Mut }
+pub fn lowerCoroPlan prog wsOpt =
+  let analysis = analyzeProgramCoro prog wsOpt
+  let plan = CoroProgramPlan {
+    analysis = analysis,
+    coroFns = @mutableMap.new (),
+    coroClosures = @mutableMap.new ()
+  }
+  let anyCS = @mutableMap.len analysis.canSuspendClosures > 0
+  let wasmPure = @mutableMap.new ()
+  let _ = indexWasmPureIds prog.wasmForeignDecls 0 (@list.len prog.wasmForeignDecls) wasmPure
+  let _ = lowerFnsList prog.functions 0 (@list.len prog.functions) analysis anyCS wasmPure plan.coroFns
+  let _ = lowerClosuresList prog.closures 0 (@list.len prog.closures) analysis anyCS wasmPure plan.coroClosures
+  plan
+
+pub fn lowerUnitsCoroPlan : List @mir.PkgMirUnit -> Option @typ.CheckedWorkspace -> CoroProgramPlan with { Mut }
+pub fn lowerUnitsCoroPlan units wsOpt =
+  let analysis = analyzeUnitsCoro units wsOpt
+  let plan = CoroProgramPlan {
+    analysis = analysis,
+    coroFns = @mutableMap.new (),
+    coroClosures = @mutableMap.new ()
+  }
+  let anyCS = @mutableMap.len analysis.canSuspendClosures > 0
+  let wasmPure = @mutableMap.new ()
+  let _ = lowerUnitsList units 0 (@list.len units) analysis anyCS wasmPure plan.coroFns plan.coroClosures
+  plan

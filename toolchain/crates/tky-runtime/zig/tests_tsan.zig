@@ -431,3 +431,195 @@ test "tsan_o1b_pools: central slab overflow, fiber pool reuse, atomic join_state
     try std.testing.expectEqual(cow_before + 4 * 16 * 25, rc.tky_cow_reuses());
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+// ============================================================================
+// Hybrid Stackless + Pooled Stackful TSan Stress Test (1,024+ fibers)
+// ============================================================================
+
+var g_sl_done: i64 = 0;
+
+const TsanSleepFrame = struct {
+    hdr: abi.TkyCoroFrame,
+    ms: i64 = 0,
+    q: abi.TkyVal = .{},
+    d: abi.TkyVal = .{},
+    promote: bool = false,
+};
+
+fn tsanSleepResume(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    raw: ?*abi.TkyCoroFrame,
+    resume_status_in: c_int,
+    resume_val_in: abi.TkyVal,
+    out_status: ?*c_int,
+    out_val: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const f: *TsanSleepFrame = @ptrCast(@alignCast(raw.?));
+    var rs = resume_status_in;
+    var rv = resume_val_in;
+    while (true) {
+        if (f.hdr.state == 0) {
+            if (f.promote and abi.isStackless(ctx.?)) return abi.TKY_CORO_NEED_STACK;
+            if (f.d.tag == abi.TKY_TAG_OBJ) {
+                var st_out: c_int = abi.TKY_DONE_OK;
+                var val_out: abi.TkyOutcome = .{};
+                const p = fiber.tky_coro_park_deferred_await(ctx.?, f.d, 1, &f.hdr, &st_out, &val_out);
+                if (p == abi.TKY_CORO_SUSPENDED) return p;
+                rs = st_out;
+                rv = val_out.value;
+                f.hdr.state = 1;
+                continue;
+            }
+            return fiber.tky_coro_park_sleep_ms(ctx.?, f.ms, 1, &f.hdr, out_status.?, out_val.?);
+        }
+        if (f.hdr.state == 1) {
+            rc.release(rv);
+            rv = abi.tkyUnit();
+            if (rs != abi.TKY_DONE_OK) {
+                out_status.?.* = rs;
+                out_val.?.value = abi.tkyUnit();
+                return abi.TKY_CORO_READY;
+            }
+            if (f.q.tag == abi.TKY_TAG_OBJ) {
+                var st_out: c_int = abi.TKY_DONE_OK;
+                var val_out: abi.TkyOutcome = .{};
+                const p = fiber.tky_coro_park_queue_offer(ctx.?, f.q, abi.tkyInt(1), 2, &f.hdr, &st_out, &val_out);
+                if (p == abi.TKY_CORO_SUSPENDED) return p;
+                rc.release(val_out.value);
+                rs = st_out;
+                f.hdr.state = 2;
+                continue;
+            }
+            _ = @atomicRmw(i64, &g_sl_done, .Add, 1, .monotonic);
+            out_status.?.* = abi.TKY_DONE_OK;
+            out_val.?.value = abi.tkyInt(1);
+            return abi.TKY_CORO_READY;
+        }
+        _ = @atomicRmw(i64, &g_sl_done, .Add, 1, .monotonic);
+        out_status.?.* = rs;
+        out_val.?.value = abi.tkyInt(1);
+        return abi.TKY_CORO_READY;
+    }
+}
+
+fn tsanSleepDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+    const f: *TsanSleepFrame = @ptrCast(@alignCast(raw.?));
+    rc.release(f.q);
+    rc.release(f.d);
+    rc.tky_shared_env_unref(f.hdr.owned_env);
+    rc.tky_coro_free(@ptrCast(f), @sizeOf(TsanSleepFrame));
+}
+
+fn tsanSleepCreate(captures: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
+    const f: *TsanSleepFrame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(TsanSleepFrame)).?));
+    f.* = .{
+        .hdr = .{ .resume_fn = tsanSleepResume, .drop_fn = tsanSleepDrop },
+        .ms = captures.?[0].payload.i64_val,
+        .q = rc.retain(captures.?[1]),
+        .d = rc.retain(captures.?[2]),
+        .promote = captures.?[3].payload.b_val,
+    };
+    return &f.hdr;
+}
+
+fn tsanNoopLegacy(
+    _: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn hybridTsanMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    const n: usize = 1024;
+    const sl0 = fiber.tky_rt_stackless_fibers_spawned();
+    const pr0 = fiber.tky_rt_stackful_promotions();
+
+    const q = fiber.tky_queue_unbounded();
+    const d = fiber.tky_deferred_make();
+    var thunks: [n]abi.TkyVal = undefined;
+    for (&thunks, 0..) |*t, i| {
+        const use_d = (i & 3) == 0;
+        const do_promote = (i % 128) == 0;
+        const caps = [_]abi.TkyVal{
+            abi.tkyInt(@intCast(i % 3)),
+            q,
+            if (use_d) d else abi.tkyUnit(),
+            abi.tkyBool(do_promote),
+        };
+        t.* = rc.tky_closure_new_coro(tsanNoopLegacy, tsanSleepCreate, abi.TKY_CLOS_FLAG_NONE, 4, &caps);
+    }
+    const list = rc.tky_list_new(@intCast(n), &thunks);
+    for (thunks) |t| rc.release(t);
+
+    var fh: abi.TkyOutcome = .{};
+    const AllWrap = struct {
+        const Frame = struct { hdr: abi.TkyCoroFrame, list: abi.TkyVal };
+        fn r(c2: ?*abi.TkyFiberCtx, e2: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, _: c_int, _: abi.TkyVal, _: ?*c_int, _: ?*abi.TkyOutcome) callconv(.c) c_int {
+            const f: *Frame = @ptrCast(@alignCast(raw.?));
+            return fiber.tky_coro_replace_frame(c2.?, fiber.tky_coro_new_fiber_all(e2, f.list), &f.hdr);
+        }
+        fn drp(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+            const f: *Frame = @ptrCast(@alignCast(raw.?));
+            rc.release(f.list);
+            rc.tky_coro_free(@ptrCast(f), @sizeOf(Frame));
+        }
+        fn mk(caps: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
+            const f: *Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(Frame)).?));
+            f.* = .{ .hdr = .{ .resume_fn = r, .drop_fn = drp }, .list = rc.retain(caps.?[0]) };
+            return &f.hdr;
+        }
+    };
+    const wrap = rc.tky_closure_new_coro(tsanNoopLegacy, AllWrap.mk, abi.TKY_CLOS_FLAG_NONE, 1, @ptrCast(&list));
+    var st = fiber.tky_fiber_fork(ctx.?, env, wrap, &fh);
+    std.debug.assert(st == abi.TKY_DONE_OK);
+    _ = fiber.tky_clock_sleep_ms(ctx.?, 5);
+    std.debug.assert(fiber.tky_deferred_succeed(d, abi.tkyInt(99)));
+    var res: abi.TkyOutcome = .{};
+    st = fiber.tky_fiber_join(ctx.?, fh.value, &res);
+    std.debug.assert(st == abi.TKY_DONE_OK);
+    std.debug.assert(fiber.tky_queue_size(q) == @as(i64, @intCast(n)));
+    std.debug.assert(@atomicLoad(i64, &g_sl_done, .acquire) == @as(i64, @intCast(n)));
+    std.debug.assert(fiber.tky_rt_stackless_fibers_spawned() >= sl0 + @as(i64, @intCast(n)));
+    std.debug.assert(fiber.tky_rt_stackful_promotions() >= pr0 + 8);
+
+    // Race cancellation wave on stackless sleepers
+    var round: usize = 0;
+    while (round < 8) : (round += 1) {
+        const fast_caps = [_]abi.TkyVal{ abi.tkyInt(1), abi.tkyUnit(), abi.tkyUnit(), abi.tkyBool(false) };
+        const slow_caps = [_]abi.TkyVal{ abi.tkyInt(500), abi.tkyUnit(), abi.tkyUnit(), abi.tkyBool(false) };
+        const fast = rc.tky_closure_new_coro(tsanNoopLegacy, tsanSleepCreate, abi.TKY_CLOS_FLAG_NONE, 4, &fast_caps);
+        const slow = rc.tky_closure_new_coro(tsanNoopLegacy, tsanSleepCreate, abi.TKY_CLOS_FLAG_NONE, 4, &slow_caps);
+        var r_out: abi.TkyOutcome = .{};
+        st = fiber.tky_coro_drive_sync(ctx.?, env, fiber.tky_coro_new_fiber_race(env, fast, slow), &r_out);
+        std.debug.assert(st == abi.TKY_DONE_OK);
+        rc.release(r_out.value);
+        rc.release(fast);
+        rc.release(slow);
+    }
+
+    rc.release(res.value);
+    rc.release(fh.value);
+    rc.release(wrap);
+    rc.release(list);
+    rc.release(d);
+    rc.release(q);
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+test "tsan_hybrid: 1024+ stackless fibers, work-stealing, timer/deferred/queue, promotion" {
+    _ = c.pthread_mutex_lock(&g_tsan_mu);
+    defer _ = c.pthread_mutex_unlock(&g_tsan_mu);
+    @atomicStore(i64, &g_sl_done, 0, .seq_cst);
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "6", 1);
+    const exit_rc = fiber.tky_runtime_run(hybridTsanMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}

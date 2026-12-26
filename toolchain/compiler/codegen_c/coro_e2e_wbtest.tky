@@ -1,0 +1,274 @@
+-- End-to-end stackless fiber regression tests (Phase O2-B / Item 329).
+
+error CoroTestErr { code : Int, msg : String }
+
+fn coroRtInclude : Unit -> String with { Env }
+fn coroRtInclude () =
+  @env.getOr "TKY_RT_INCLUDE_DIR" "crates/tky-runtime/csrc"
+
+fn coroRtLib : Unit -> String with { Env }
+fn coroRtLib () =
+  @env.getOr "TKY_RT_LIB_PATH" "target/release/libtky_rt.a"
+
+fn coroMkProg : List @mir.MirFn -> List @mir.MirClosureFn -> String -> @mir.MirProgram
+fn coroMkProg fns clos entry =
+  @mir.MirProgram {
+    moduleName = "coro_e2e_wbtest",
+    functions = fns,
+    closures = clos,
+    foreignDecls = [],
+    tsForeignDecls = [],
+    swiftForeignDecls = [],
+    kotlinForeignDecls = [],
+    wasmForeignDecls = [],
+    exports = [],
+    cSources = [],
+    nativeLibs = [],
+    entryFn = entry
+  }
+
+fn coroTailYieldLoop : Int -> Int -> Int ! Never with { Async }
+fn coroTailYieldLoop i acc =
+  if i <= 0 then acc
+  else
+    let _ = @fiber.yieldNow ()
+    coroTailYieldLoop (i - 1) (acc + 1)
+
+fn coroNestedScopeInner : Int -> Ref -> Int ! Never with { Clock, Mut }
+fn coroNestedScopeInner sleepMs finLog =
+  @scope.acquireRelease (\() -> "inner-resource-payload") (\ires ->
+    let _ = @str.len ires
+    @ref.set finLog ((@ref.get finLog) * 10 + 2)) (\_ ->
+    let _ = @clock.sleepMs sleepMs
+    77)
+
+fn coroNestedScopeOnInt : Int -> Ref -> Int ! Never with { Clock, Mut }
+fn coroNestedScopeOnInt sleepMs finLog =
+  @scope.onInterrupt (\() -> coroNestedScopeInner sleepMs finLog) (\() -> @ref.set finLog ((@ref.get finLog) * 10 + 9))
+
+fn coroNestedScopeEnsuring : Int -> Ref -> Int ! Never with { Clock, Mut }
+fn coroNestedScopeEnsuring sleepMs finLog =
+  @scope.ensuring (\() -> coroNestedScopeOnInt sleepMs finLog) (\() -> @ref.set finLog ((@ref.get finLog) * 10 + 3))
+
+fn coroNestedScopeChild : Int -> Ref -> Int ! Never with { Clock, Mut }
+fn coroNestedScopeChild sleepMs finLog =
+  @scope.acquireRelease (\() -> "outer-resource-payload") (\res ->
+    let _ = @str.len res
+    @ref.set finLog ((@ref.get finLog) * 10 + 1)) (\_ -> coroNestedScopeEnsuring sleepMs finLog)
+
+fn coroFailingSibling : Unit -> Int ! [CoroTestErr] with { Clock }
+fn coroFailingSibling () =
+  let kept = "live-across-sleep"
+  let _ = @clock.sleepMs 5
+  raise (CoroTestErr { code = 42, msg = kept })
+
+fn coroZipScopedCancel : Ref -> (Int, Int) ! [CoroTestErr] with { Async, Clock, Mut }
+fn coroZipScopedCancel finLog =
+  @fiber.zip (\() -> coroNestedScopeChild 500 finLog) coroFailingSibling
+
+fn coroSlowTimeoutWork : Ref -> Int ! Never with { Clock, Mut }
+fn coroSlowTimeoutWork toLog =
+  @scope.onInterrupt (\() ->
+    let _ = @clock.sleepMs 500
+    99) (\() -> @ref.set toLog 1)
+
+fn coroTimeoutOnce : Ref -> Int ! [TimeoutError] with { Clock, Mut }
+fn coroTimeoutOnce toLog =
+  @clock.timeout 10 (\() -> coroSlowTimeoutWork toLog)
+
+fn coroRetryBody : Ref -> Int ! [CoroTestErr] with { Mut }
+fn coroRetryBody tries =
+  let n = @ref.inc tries
+  if n < 2 then raise (CoroTestErr { code = n, msg = "retry" })
+  else 777
+
+test "stackless fiber: zip/all/race, cancellation, Scope LIFO, MRaise/MCatch, sync primitives, timeout, retry, and 10k tail yields" =
+  let baseLeaks = @rt.liveAllocations ()
+  let finLog = @ref.new 0
+  let caughtCode =
+    coroZipScopedCancel finLog
+      |> catch
+        | CoroTestErr { code, msg } ->
+          let _ = @test.assertEq msg "live-across-sleep"
+          (code, 0)
+  let (code, _) = caughtCode
+  let _ = @test.assertEq code 42
+  -- Inner acquireRelease (2), onInterrupt (9), ensuring (3), outer acquireRelease (1)
+  let _ = @test.assertEq (@ref.get finLog) 2931
+
+  -- fiber.all preserves order
+  let a1 : Unit -> Int ! Never with { Clock } = \() ->
+    let _ = @clock.sleepMs 4
+    10
+  let a2 : Unit -> Int ! Never with { Async } = \() ->
+    let _ = @fiber.yieldNow ()
+    20
+  let a3 : Unit -> Int ! Never = \() -> 30
+  let _ = @test.assertEq (@fiber.all [a1, a2, a3]) [10, 20, 30]
+
+  -- fiber.race cancels loser and runs loser finalizer
+  let loserLog = @ref.new 0
+  let rLeft : Unit -> Int ! Never with { Clock, Mut } = \() ->
+    @scope.ensuring (\() ->
+      let _ = @clock.sleepMs 500
+      1) (\() -> @ref.set loserLog 1)
+  let rRight : Unit -> Int ! Never with { Clock } = \() ->
+    let _ = @clock.sleepMs 5
+    2
+  let winner = @fiber.race rLeft rRight
+  let _ = @test.assertEq winner 2
+  let _ = @test.assertEq (@ref.get loserLog) 1
+
+  -- clock.timeout raises TimeoutError and cancels work
+  let toLog = @ref.new 0
+  let toRes =
+    coroTimeoutOnce toLog
+      |> catch
+        | TimeoutError _ -> (-1)
+  let _ = @test.assertEq toRes (-1)
+  let _ = @test.assertEq (@ref.get toLog) 1
+
+  -- schedule.retry retries failing thunk
+  let tries = @ref.new 0
+  let retried =
+    @schedule.retry (@schedule.recurs 3) (\() -> coroRetryBody tries)
+      |> catch
+        | CoroTestErr _ -> (-1)
+  let _ = @test.assertEq retried 777
+
+  -- deferred, bounded/unbounded queue, and semaphore.withPermits
+  let def = @deferred.make ()
+  let q = @queue.bounded 1
+  let uq = @queue.unbounded ()
+  let sem = @semaphore.make 1
+  let fh = @fiber.fork (\() ->
+    let v = @queue.take q
+    let _ = @queue.offer uq (v + 1)
+    let _ = @deferred.succeed def (v + 2)
+    @semaphore.withPermits sem 1 (\() ->
+      let _ = @fiber.yieldNow ()
+      v + 3))
+  let _ = @queue.offer q 10
+  let _ = @queue.offer q 20
+  let _ = @test.assertEq (@deferred.await def) 12
+  let _ = @test.assertEq (@queue.take uq) 11
+  let _ = @test.assertEq (@queue.take q) 20
+  let _ = @test.assertEq (@fiber.join fh) 13
+
+  -- 10,000 cooperative yields via self-tail-recursive loop in O(1) frame memory
+  let _ = @test.assertEq (coroTailYieldLoop 10000 0) 10000
+
+  -- Verify generateCWithCoroPlan exercises the package under test
+  let fYield = @mir.MirFn {
+    symbol = "tky_coro_smoke_yield",
+    paramCount = 0,
+    localsCount = 2,
+    body = [
+      @mir.MConstUnit 0,
+      @mir.MCallBuiltin 1 "fiber.yieldNow" [0] ""
+    ],
+    retLocal = 1,
+    simdLocalTys = []
+  }
+  let prog = coroMkProg [fYield] [] "tky_coro_smoke_yield"
+  let plan = @mir_coro.lowerCoroPlan prog None
+  let cSrc = generateCWithCoroPlan prog (@mir.emptyOptMeta ()) plan
+  let _ = @test.assertTrue (@str.contains cSrc "_coro_resume")
+  let _ = @test.assertTrue (@str.contains cSrc "_coro_drop")
+  let _ = @test.assertEq (@rt.liveAllocations ()) baseLeaks
+  ()
+
+test "generateCWithCoroPlan dynamic blocking C FFI promotion compiles cleanly with -Werror and leaks zero allocations" =
+  let fMain = @mir.MirFn {
+    symbol = "tky_coro_promo_main",
+    paramCount = 0,
+    localsCount = 6,
+    body = [
+      @mir.MConstUnit 0,
+      @mir.MCallBuiltin 1 "fiber.yieldNow" [0] "",
+      @mir.MCallForeign 2 "tky_coro_test_blocking_c" [] @mir.FInt,
+      @mir.MConstInt 3 42,
+      @mir.MBinary 4 @syn.OpEq 2 3,
+      @mir.MCallBuiltin 5 "test.assertTrue" [4] ""
+    ],
+    retLocal = 0,
+    simdLocalTys = []
+  }
+  let fEntry = @mir.MirFn {
+    symbol = "tky_coro_promo_entry",
+    paramCount = 0,
+    localsCount = 5,
+    body = [
+      @mir.MConstInt 0 1,
+      @mir.MMakeClosure 1 "tky_coro_promo_clos" [],
+      @mir.MCallBuiltin 2 "fiber.fork" [1] "",
+      @mir.MCallBuiltin 3 "fiber.join" [2] "",
+      @mir.MConstInt 4 0
+    ],
+    retLocal = 4,
+    simdLocalTys = []
+  }
+  let cBody = @mir.MirClosureFn {
+    symbol = "tky_coro_promo_clos",
+    captureCount = 0,
+    paramCount = 1,
+    localsCount = 6,
+    body = [
+      @mir.MConstUnit 0,
+      @mir.MCallBuiltin 1 "fiber.yieldNow" [0] "",
+      @mir.MCallForeign 2 "tky_coro_test_blocking_c" [] @mir.FInt,
+      @mir.MConstInt 3 42,
+      @mir.MBinary 4 @syn.OpEq 2 3,
+      @mir.MCallBuiltin 5 "test.assertTrue" [4] ""
+    ],
+    retLocal = 0,
+    simdLocalTys = []
+  }
+  let prog = @mir.MirProgram {
+    moduleName = "coro_promo_wbtest",
+    functions = [fMain, fEntry],
+    closures = [cBody],
+    foreignDecls = [
+      @mir.MirForeignDecl { cSymbol = "tky_coro_test_blocking_c", params = [], ret = @mir.FInt }
+    ],
+    tsForeignDecls = [],
+    swiftForeignDecls = [],
+    kotlinForeignDecls = [],
+    wasmForeignDecls = [],
+    exports = [],
+    cSources = [],
+    nativeLibs = [],
+    entryFn = "tky_coro_promo_entry"
+  }
+  let plan = @mir_coro.lowerCoroPlan prog None
+  let cSrc = generateCWithCoroPlan prog (@mir.emptyOptMeta ()) plan
+  let _ = @test.assertTrue (@str.contains cSrc "TKY_CORO_NEED_STACK")
+  let _ = @test.assertTrue (@str.contains cSrc ".coro_create_fn = tky_coro_promo_clos_coro_create")
+  let helperC = "#include <stdint.h>\nint64_t tky_coro_test_blocking_c(void) { return 42; }\n"
+  let diag =
+    (
+      let tmp = @fs.mkdtemp "/tmp/tky-coro-promo-XXXXXX"
+      let cFile = tmp ++ "/promo.c"
+      let hFile = tmp ++ "/helper.c"
+      let bin = tmp ++ "/promo"
+      let _ = @fs.writeFile cFile cSrc
+      let _ = @fs.writeFile hFile helperC
+      let (rc, _, err) = @proc.capture "/usr/bin/clang" [
+        "-std=c11", "-O2", "-DTKY_RT_STATS=1",
+        "-Wall", "-Wextra", "-Wno-unused-parameter",
+        "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
+        "-I", coroRtInclude (),
+        cFile, hFile, coroRtLib (), "-lpthread", "-lm", "-o", bin
+      ]
+      let res =
+        if rc != 0 then "cc=" ++ err
+        else
+          let (runRc, _, runErr) = @proc.capture bin []
+          if runRc != 0 then "run=" ++ @int.toString runRc ++ " err=" ++ runErr
+          else if @str.contains runErr "PERCEUS RC LEAK" then "leak=" ++ runErr
+          else if runErr != "" then "stderr=" ++ runErr
+          else ""
+      let _ = @fs.removeAll tmp
+      res
+    ) |> catch | IoError { message } -> "io=" ++ message
+  @test.assertEq diag ""
