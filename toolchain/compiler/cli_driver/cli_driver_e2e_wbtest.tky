@@ -1130,3 +1130,247 @@ test "--no-cache --release stays parallel partitioned ThinLTO while --single-c -
     @fs.removeAll base
   ) |> catch
     | IoError { message } -> @test.assertEq message ""
+
+fn repeatStrLoop : String -> Int -> MutableBuffer -> Unit with { Mut }
+fn repeatStrLoop chunk n b =
+  if n <= 0 then ()
+  else
+    let _ = @mutableBuffer.pushStr b chunk
+    repeatStrLoop chunk (n - 1) b
+
+fn repeatStr : String -> Int -> String with { Mut }
+fn repeatStr chunk n =
+  let b = @mutableBuffer.new ()
+  let _ = repeatStrLoop chunk n b
+  @mutableBuffer.toString b
+
+fn writeBigPkgFns : Int -> Int -> String -> String -> MutableBuffer -> MutableBuffer -> Unit with { Mut }
+fn writeBigPkgFns i n payload mut0 srcBuf callBuf =
+  if i >= n then ()
+  else
+    let p = if i == 0 then mut0 else payload
+    let name = "chunkFn_" ++ @int.toString i
+    let _ = @mutableBuffer.pushStr srcBuf ("pub fn " ++ name ++ " : Int -> String\npub fn " ++ name ++ " n = if n > 0 then " ++ name ++ " (n - 1) else \"" ++ p ++ "\"\n")
+    let _ = if i > 0 then @mutableBuffer.pushStr callBuf " + " else ()
+    let _ = @mutableBuffer.pushStr callBuf ("@str.len (" ++ name ++ " 0)")
+    writeBigPkgFns (i + 1) n payload mut0 srcBuf callBuf
+
+fn writeBigPkgModule : String -> String -> String -> String -> Unit ! [IoError] with { Fs, Mut }
+fn writeBigPkgModule dir modName payload mut0 =
+  let _ = @fs.mkdirAll (dir ++ "/bigdep")
+  let _ = @fs.mkdirAll (dir ++ "/app")
+  let _ = @fs.writeFile (dir ++ "/tky.mod") ("module \"" ++ modName ++ "\"\nversion \"0.1.0\"\n")
+  let _ = @fs.writeFile (dir ++ "/bigdep/tky.pkg") "is_main false\n"
+  let srcBuf = @mutableBuffer.new ()
+  let callBuf = @mutableBuffer.new ()
+  let _ = writeBigPkgFns 0 64 payload mut0 srcBuf callBuf
+  let _ = @mutableBuffer.pushStr srcBuf ("pub fn sumAll : Unit -> Int\npub fn sumAll () = " ++ @mutableBuffer.toString callBuf ++ "\n")
+  let _ = @fs.writeFile (dir ++ "/bigdep/lib.tky") (@mutableBuffer.toString srcBuf)
+  let _ = @fs.writeFile (dir ++ "/app/tky.pkg") ("is_main true\nimport {\n  \"" ++ modName ++ "/bigdep\" as @bigdep\n}\n")
+  @fs.writeFile (dir ++ "/app/main.tky") "pub fn main () = @io.println (@int.toString (@bigdep.sumAll ()))\n"
+
+fn writeBigHarnessTests : Int -> Int -> String -> String -> MutableBuffer -> Unit with { Mut }
+fn writeBigHarnessTests i n payload mut0 buf =
+  if i >= n then ()
+  else
+    let p = if i == 0 then mut0 else payload
+    let expect = @int.toString (@str.len p)
+    let _ = @mutableBuffer.pushStr buf ("test \"big_case_" ++ @int.toString i ++ "\" = @test.assertEq (@str.len \"" ++ p ++ "\") " ++ expect ++ "\n")
+    writeBigHarnessTests (i + 1) n payload mut0 buf
+
+fn writeSizedTraceCc : String -> Unit ! [IoError] with { Fs }
+fn writeSizedTraceCc path =
+  let script =
+    "#!/bin/sh\n" ++
+    "src=\n" ++
+    "prev=\n" ++
+    "for arg do\n" ++
+    "  case \"$prev\" in -c) src=$arg;; esac\n" ++
+    "  prev=$arg\n" ++
+    "done\n" ++
+    "if [ -n \"$src\" ] && [ -f \"$src\" ]; then\n" ++
+    "  sz=$(wc -c < \"$src\" | tr -d ' ')\n" ++
+    "  printf 'CC %s %s %s\\n' \"$sz\" \"${src##*/}\" \"$*\" >> \"$0.log\"\n" ++
+    "else\n" ++
+    "  printf 'LD %s\\n' \"$*\" >> \"$0.log\"\n" ++
+    "fi\n" ++
+    "exec clang \"$@\"\n"
+  let _ = @fs.writeFile path script
+  @fs.chmod path 448
+
+fn checkLptTraceLines : List String -> Int -> Int -> Int -> Int
+fn checkLptTraceLines lines i prevSz count =
+  if i < 0 || i >= @list.len lines then count
+  else
+    let line = @list.at lines i
+    if @str.startsWith line "CC " then
+      let parts = @str.split line " "
+      let sz = @str.parseIntOr (@list.getOr parts 1 "0") 0
+      if prevSz >= 0 && sz > prevSz then (-1)
+      else checkLptTraceLines lines (i + 1) sz (count + 1)
+    else checkLptTraceLines lines (i + 1) prevSz count
+
+fn countMatchingLines : List String -> Int -> String -> String -> Int
+fn countMatchingLines lines i pfx needle =
+  if i < 0 || i >= @list.len lines then 0
+  else
+    let line = @list.at lines i
+    let hit = if @str.startsWith line pfx && @str.contains line needle then 1 else 0
+    hit + countMatchingLines lines (i + 1) pfx needle
+
+fn firstLinkLine : List String -> Int -> String
+fn firstLinkLine lines i =
+  if i < 0 || i >= @list.len lines then ""
+  else
+    let line = @list.at lines i
+    if @str.startsWith line "LD " then line else firstLinkLine lines (i + 1)
+
+test "Track 1 auto-chunks K>=4, dispatches LPT, hits K-1 chunk .o on 1-fn edit, and gates ThinLTO link cache" =
+  (
+    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+    let base = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-track1-build-XXXXXX")
+    let cache = base ++ "/cache"
+    let ws = base ++ "/ws"
+    let tools = @env.getOr "PATH" "/usr/bin:/bin"
+    let cc = base ++ "/trace-cc"
+    let _ = writeSizedTraceCc cc
+    let unit1k = repeatStr "abcdefghij" 100
+    let p75k = repeatStr unit1k 75
+    let p75kMod = p75k ++ "x"
+    let _ = writeBigPkgModule ws "trk1_big" p75k p75k
+
+    -- 1. Cold dev build (--jobs 1 to observe exact LPT order)
+    let (rc1, _, err1) = runTkyWithCustomEnv bin cache tools cc ["build", "--jobs", "1", ws]
+    let _ = if rc1 != 0 then @io.eprintln err1 else ()
+    let _ = @test.assertEq rc1 0
+    let log1 = @str.split (@fs.readFile (cc ++ ".log")) "\n"
+    let depChunks1 = countMatchingLines log1 0 "CC " "bigdep_c"
+    let _ = @test.assertTrue (depChunks1 >= 4)
+    let _ = @test.assertTrue (checkLptTraceLines log1 0 (-1) 0 >= depChunks1)
+    let (runRc1, runOut1, runErr1) = @proc.capture (ws ++ "/_build/trk1_big") []
+    let _ = @test.assertEq (runRc1, @str.trim runOut1, @str.trim runErr1) (0, "4800000", "")
+
+    -- 2. Edit 1 function in bigdep -> exactly 1 chunk recompiles, K-1 hit 100%
+    let _ = @fs.writeFile (cc ++ ".log") ""
+    let _ = writeBigPkgModule ws "trk1_big" p75k p75kMod
+    let (rc2, _, err2) = runTkyWithCustomEnv bin cache tools cc ["build", "--jobs", "3", ws]
+    let _ = if rc2 != 0 then @io.eprintln err2 else ()
+    let _ = @test.assertEq rc2 0
+    let log2 = @str.split (@fs.readFile (cc ++ ".log")) "\n"
+    let _ = @test.assertEq (countMatchingLines log2 0 "CC " "bigdep_c") 1
+    let (runRc2, runOut2, runErr2) = @proc.capture (ws ++ "/_build/trk1_big") []
+    let _ = @test.assertEq (runRc2, @str.trim runOut2, @str.trim runErr2) (0, "4800001", "")
+
+    -- 3. Release cached enables ThinLTO cache flag; --no-cache and --single-c disable it
+    let _ = @fs.writeFile (cc ++ ".log") ""
+    let (rRc, _, rErr) = runTkyWithCustomEnv bin cache tools cc ["build", "--release", ws]
+    let _ = if rRc != 0 then @io.eprintln rErr else ()
+    let _ = @test.assertEq rRc 0
+    let rLink = firstLinkLine (@str.split (@fs.readFile (cc ++ ".log")) "\n") 0
+    let _ = @test.assertTrue (@str.contains rLink "-cache_path_lto," || @str.contains rLink "--thinlto-cache-dir=")
+
+    let _ = @fs.writeFile (cc ++ ".log") ""
+    let (ncRc, _, ncErr) = runTkyWithCustomEnv bin cache tools cc ["build", "--no-cache", "--release", ws]
+    let _ = if ncRc != 0 then @io.eprintln ncErr else ()
+    let _ = @test.assertEq ncRc 0
+    let ncLink = firstLinkLine (@str.split (@fs.readFile (cc ++ ".log")) "\n") 0
+    let _ = @test.assertEq (@str.contains ncLink "cache_path_lto" || @str.contains ncLink "thinlto-cache-dir") false
+
+    let _ = @fs.writeFile (cc ++ ".log") ""
+    let (scRc, _, scErr) = runTkyWithCustomEnv bin cache tools cc ["build", "--single-c", "--release", "-o", base ++ "/single", ws]
+    let _ = if scRc != 0 then @io.eprintln scErr else ()
+    let _ = @test.assertEq scRc 0
+    let scLink = firstLinkLine (@str.split (@fs.readFile (cc ++ ".log")) "\n") 0
+    let _ = @test.assertEq (@str.contains scLink "cache_path_lto" || @str.contains scLink "thinlto-cache-dir") false
+
+    @fs.removeAll base
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
+
+test "Item 481 Route 1: tky test shares dev chunk .o cache built by tky build with 0 recompiles" =
+  (
+    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+    let base = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-i481-r1-XXXXXX")
+    let cache = base ++ "/cache"
+    let ws = base ++ "/ws"
+    let tools = @env.getOr "PATH" "/usr/bin:/bin"
+    let cc = base ++ "/trace-cc"
+    let _ = writeSizedTraceCc cc
+    let unit1k = repeatStr "abcdefghij" 100
+    let p75k = repeatStr unit1k 75
+    let _ = writeBigPkgModule ws "i481_r1" p75k p75k
+    let _ = @fs.writeFile (ws ++ "/app/main_wbtest.tky") "test \"uses bigdep\" = @test.assertEq (@bigdep.sumAll ()) 4800000\n"
+
+    let (bRc, _, bErr) = runTkyWithCustomEnv bin cache tools cc ["build", ws]
+    let _ = if bRc != 0 then @io.eprintln bErr else ()
+    let _ = @test.assertEq bRc 0
+    let bLog = @str.split (@fs.readFile (cc ++ ".log")) "\n"
+    let _ = @test.assertTrue (countMatchingLines bLog 0 "CC " "bigdep_c" >= 4)
+
+    let _ = @fs.writeFile (cc ++ ".log") ""
+    let (tRc, _, tErr) = runTkyWithCustomEnv bin cache tools cc ["test", "--no-sync", ws ++ "/app"]
+    let _ = if tRc != 0 then @io.eprintln tErr else ()
+    let _ = @test.assertEq tRc 0
+    let tLog = @str.split (@fs.readFile (cc ++ ".log")) "\n"
+    let _ = @test.assertEq (countMatchingLines tLog 0 "CC " "bigdep_c") 0
+    let tLink = firstLinkLine tLog 0
+    let _ = @test.assertTrue (@str.contains tLink "bigdep_c")
+    @fs.removeAll base
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
+
+test "Item 481 Route 2: large test_harness splits K>=4 with LPT, hits K-1 chunks on 1-test edit, and excludes stale .o" =
+  (
+    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+    let base = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-i481-r2-XXXXXX")
+    let cache = base ++ "/cache"
+    let ws = base ++ "/ws"
+    let tools = @env.getOr "PATH" "/usr/bin:/bin"
+    let cc = base ++ "/trace-cc"
+    let _ = writeSizedTraceCc cc
+    let unit1k = repeatStr "0123456789" 100
+    let p75k = repeatStr unit1k 75
+    let p75kMod = p75k ++ "z"
+    let _ = @fs.mkdirAll ws
+    let _ = @fs.writeFile (ws ++ "/tky.mod") "module \"i481_r2\"\nversion \"0.1.0\"\n"
+    let _ = @fs.writeFile (ws ++ "/tky.pkg") "is_main true\n"
+    let _ = @fs.writeFile (ws ++ "/main.tky") "pub fn main () = ()\n"
+    let tBuf1 = @mutableBuffer.new ()
+    let _ = writeBigHarnessTests 0 64 p75k p75k tBuf1
+    let _ = @fs.writeFile (ws ++ "/big_wbtest.tky") (@mutableBuffer.toString tBuf1)
+
+    let (rc1, _, err1) = runTkyWithCustomEnv bin cache tools cc ["test", "--no-sync", "--jobs", "1", ws]
+    let _ = if rc1 != 0 then @io.eprintln err1 else ()
+    let _ = @test.assertEq rc1 0
+    let log1 = @str.split (@fs.readFile (cc ++ ".log")) "\n"
+    let hChunks1 = countMatchingLines log1 0 "CC " "test_harness_c"
+    let _ = @test.assertTrue (hChunks1 >= 4)
+    let _ = @test.assertTrue (checkLptTraceLines log1 0 (-1) 0 >= hChunks1)
+
+    -- Record initial chunk .o objects BEFORE planting stale decoy
+    let (_, oldObjsRaw, _) = @proc.capture "find" [cache ++ "/v1/objs", "-name", "test_harness_c*of4_dev_*.o", "-print"]
+    let oldObjs = @str.split (@str.trim oldObjsRaw) "\n"
+    let _ = @test.assertTrue (@list.len oldObjs >= 4)
+    let decoy = cache ++ "/v1/objs/test_harness_c0of2_dev_stale.o"
+    let _ = @fs.writeFile decoy "STALE_DECOY"
+
+    -- Edit exactly 1 test case -> exactly 1 harness chunk recompiles, K-1 hit 100%
+    let _ = @fs.writeFile (cc ++ ".log") ""
+    let tBuf2 = @mutableBuffer.new ()
+    let _ = writeBigHarnessTests 0 64 p75k p75kMod tBuf2
+    let _ = @fs.writeFile (ws ++ "/big_wbtest.tky") (@mutableBuffer.toString tBuf2)
+    let (rc2, _, err2) = runTkyWithCustomEnv bin cache tools cc ["test", "--no-sync", "--jobs", "1", ws]
+    let _ = if rc2 != 0 then @io.eprintln err2 else ()
+    let _ = @test.assertEq rc2 0
+    let log2 = @str.split (@fs.readFile (cc ++ ".log")) "\n"
+    let _ = @test.assertEq (countMatchingLines log2 0 "CC " "test_harness_c") 1
+    let link2 = firstLinkLine log2 0
+    let _ = @test.assertEq (@str.contains link2 "test_harness_c0of2_dev_stale.o") false
+    let (_, newObjsRaw, _) = @proc.capture "find" [cache ++ "/v1/objs", "-name", "test_harness_c*of4_dev_*.o", "-print"]
+    let newObjs = @str.split (@str.trim newObjsRaw) "\n"
+    let _ = @test.assertEq (@list.len newObjs) (@list.len oldObjs + 1)
+    let superseded = @list.fold (\acc o -> if @str.len o > 0 && not (@str.contains link2 o) then acc + 1 else acc) 0 oldObjs
+    let _ = @test.assertEq superseded 1
+    @fs.removeAll base
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
