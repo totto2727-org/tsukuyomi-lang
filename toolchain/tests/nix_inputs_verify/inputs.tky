@@ -1,0 +1,377 @@
+-- E2E verification for Nix devShell closures, release separation, python3 ban, and native bootstrap inputs.
+-- Replaces scripts/test_dev_inputs.py and scripts/test_native_inputs.py.
+
+pub fn niFindRepoRoot : Unit -> String with { Fs, Proc }
+pub fn niFindRepoRoot () =
+  let rel =
+    if @fs.exists "flake.nix" then "."
+    else if @fs.exists "../flake.nix" then ".."
+    else if @fs.exists "../../flake.nix" then "../.."
+    else if @fs.exists "../../../flake.nix" then "../../.."
+    else ""
+  if @str.len rel == 0 then ""
+  else
+    let (rc, out, _) =
+      (@proc.capture "sh" ["-c", "cd \"$1\" && pwd -P", "_", rel])
+        |> catch
+          | IoError { message = _ } -> (1, "", "")
+    if rc == 0 then @str.trim out else rel
+
+pub fn niCleanup : String -> Unit with { Fs }
+pub fn niCleanup dir =
+  (@fs.removeAll dir)
+    |> catch
+      | IoError { message = _ } -> ()
+
+fn niJsonStr : @json.JsonValue -> String
+fn niJsonStr j =
+  match j with
+    | @json.JString s -> s
+    | _ -> ""
+
+fn niJsonObjField : @json.JsonValue -> String -> @json.JsonValue ! [IoError]
+fn niJsonObjField j key =
+  match @json.getField j key with
+    | Some v -> v
+    | None -> raise (IoError { message = "missing JSON field: " ++ key })
+
+fn niJsonObjMap : @json.JsonValue -> Map String @json.JsonValue ! [IoError]
+fn niJsonObjMap j =
+  match j with
+    | @json.JObject m -> m
+    | _ -> raise (IoError { message = "expected JSON object" })
+
+fn niJsonArrStrs : @json.JsonValue -> List String ! [IoError]
+fn niJsonArrStrs j =
+  match j with
+    | @json.JArray arr -> niJsonArrStrsLoop arr 0 []
+    | _ -> raise (IoError { message = "expected JSON array" })
+
+fn niJsonArrStrsLoop : Array @json.JsonValue -> Int -> List String -> List String
+fn niJsonArrStrsLoop arr i acc =
+  if i < 0 || i >= @array.len arr then acc
+  else niJsonArrStrsLoop arr (i + 1) (niAppendStr acc (niJsonStr (@array.at arr i)))
+
+fn niAppendStr : List String -> String -> List String
+fn niAppendStr xs s =
+  @mut.withLocalMut (\() ->
+    let a = @mutableArray.fromList xs
+    let _ = @mutableArray.push a s
+    @mutableArray.toList a)
+
+fn niAppendList : List String -> List String -> List String
+fn niAppendList a b =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.fromList a
+    let _ = niPushList out b 0
+    @mutableArray.toList out)
+
+fn niPushList : MutableArray String -> List String -> Int -> Unit with { Mut }
+fn niPushList out src i =
+  if i < 0 || i >= @list.len src then ()
+  else
+    let _ = @mutableArray.push out (@list.at src i)
+    niPushList out src (i + 1)
+
+fn niClosure : List String -> MutableSet String ! [IoError] with { Proc, Mut }
+fn niClosure paths =
+  let args = niAppendList ["--query", "--requisites"] paths
+  let (rc, out, err) = @proc.capture "nix-store" args
+  if rc != 0 then raise (IoError { message = "nix-store --query --requisites failed: " ++ err })
+  else
+    let set = @mutableSet.new ()
+    let lines = @str.split out "\n"
+    let _ = niAddLines set lines 0
+    set
+
+fn niAddLines : MutableSet String -> List String -> Int -> Unit with { Mut }
+fn niAddLines set lines i =
+  if i < 0 || i >= @list.len lines then ()
+  else
+    let line = @str.trim (@list.at lines i)
+    let _ = if @str.len line > 0 then @mutableSet.add set line else ()
+    niAddLines set lines (i + 1)
+
+fn niCheckHasAll : List String -> String -> List String -> Unit ! [IoError]
+fn niCheckHasAll xs label needles =
+  niCheckHasAllLoop xs label needles 0
+
+fn niCheckHasAllLoop : List String -> String -> List String -> Int -> Unit ! [IoError]
+fn niCheckHasAllLoop xs label needles i =
+  if i < 0 || i >= @list.len needles then ()
+  else
+    let need = @list.at needles i
+    if niListContains xs 0 need then niCheckHasAllLoop xs label needles (i + 1)
+    else raise (IoError { message = label ++ " missing entry: " ++ need })
+
+fn niListContains : List String -> Int -> String -> Bool
+fn niListContains xs i target =
+  if i < 0 || i >= @list.len xs then false
+  else if @list.at xs i == target then true
+  else niListContains xs (i + 1) target
+
+fn niCheckTextContainsAll : String -> String -> List String -> Int -> Unit ! [IoError]
+fn niCheckTextContainsAll text label needles i =
+  if i < 0 || i >= @list.len needles then ()
+  else
+    let need = @list.at needles i
+    if @str.contains text need then niCheckTextContainsAll text label needles (i + 1)
+    else raise (IoError { message = label ++ " missing substring: " ++ need })
+
+fn niAllInSet : List String -> MutableSet String -> Int -> Bool with { Mut }
+fn niAllInSet xs set i =
+  if i < 0 || i >= @list.len xs then true
+  else if @mutableSet.has set (@list.at xs i) then niAllInSet xs set (i + 1)
+  else false
+
+fn niAnyInputContains : List String -> String -> String -> Int -> Bool
+fn niAnyInputContains xs sub suffix i =
+  if i < 0 || i >= @list.len xs then false
+  else
+    let p = @list.at xs i
+    if @str.contains p sub && (@str.len suffix == 0 || @str.endsWith p suffix) then true
+    else niAnyInputContains xs sub suffix (i + 1)
+
+fn niHasClangHook : List String -> String -> Int -> Bool
+fn niHasClangHook xs hook i =
+  if i < 0 || i >= @list.len xs then false
+  else
+    let p = @list.at xs i
+    if @str.contains p "-clang-wrapper-" && @str.contains hook ("export CC=\"" ++ p ++ "/bin/clang\"") then true
+    else niHasClangHook xs hook (i + 1)
+
+fn niCheckShellGroup :
+  String -> String -> List String -> List String -> String ->
+  Map String @json.JsonValue -> Map String @json.JsonValue -> Map String @json.JsonValue -> Map String @json.JsonValue ->
+  Unit ! [IoError] with { Proc, Mut }
+fn niCheckShellGroup sys name paths forbidden bridges hooks opensslMap opensslInputsMap cliInputsMap =
+  let deps = niClosure paths
+  let _ = niCheckForbiddenDeps sys name forbidden deps 0
+  if @map.has cliInputsMap name then
+    let inputs = niJsonArrStrs (@map.getOr cliInputsMap name @json.JNull)
+    let _ =
+      if niAnyInputContains inputs "-python3-" "" 0 then
+        raise (IoError { message = sys ++ " " ++ name ++ " devShell must not include python3" })
+      else ()
+    if name == "default" || name == "ci" then
+      let hasSwift = niAnyInputContains inputs "-swift-" "" 0
+      if hasSwift != (name == "ci") then
+        raise (IoError { message = sys ++ " " ++ name ++ " has incorrect Swift compiler inputs" })
+      else if not (@mutableSet.has deps bridges) then
+        raise (IoError { message = sys ++ " " ++ name ++ " lost native bridges" })
+      else
+        let ossl = niJsonStr (@map.getOr opensslMap name @json.JNull)
+        let osslInputs = niJsonArrStrs (@map.getOr opensslInputsMap name @json.JNull)
+        if not (@str.endsWith ossl "/bin/openssl") || @list.len osslInputs == 0 || not (niAllInSet osslInputs deps 0) then
+          raise (IoError { message = sys ++ " " ++ name ++ " lost OpenSSL executable for keygen" })
+        else if not (niAnyInputContains inputs "-zstd-" "-bin" 0) then
+          raise (IoError { message = sys ++ " " ++ name ++ " lost zstd" })
+        else if not (niAnyInputContains inputs "-gzip-" "" 0) then
+          raise (IoError { message = sys ++ " " ++ name ++ " lost gzip" })
+        else if not (niHasClangHook inputs (niJsonStr (@map.getOr hooks name @json.JNull)) 0) then
+          raise (IoError { message = sys ++ " " ++ name ++ " must select Clang after stdenv setup" })
+        else ()
+    else ()
+  else ()
+
+fn niCheckForbiddenDeps : String -> String -> List String -> MutableSet String -> Int -> Unit ! [IoError] with { Mut }
+fn niCheckForbiddenDeps sys name forbidden deps i =
+  if i < 0 || i >= @list.len forbidden then ()
+  else
+    let bad = @list.at forbidden i
+    if @mutableSet.has deps bad then
+      raise (IoError { message = sys ++ " " ++ name ++ " builds the distribution: " ++ bad })
+    else niCheckForbiddenDeps sys name forbidden deps (i + 1)
+
+fn niCheckDevRow : @json.JsonValue -> Unit ! [IoError] with { Fs, Proc, Mut }
+fn niCheckDevRow row =
+  let sys = niJsonStr (niJsonObjField row "system")
+  let native = niJsonStr (niJsonObjField row "native")
+  let pkg = niJsonStr (niJsonObjField row "package")
+  let def = niJsonStr (niJsonObjField row "default")
+  let seed = niJsonStr (niJsonObjField row "seed")
+  let bridges = niJsonStr (niJsonObjField row "bridges")
+  let defDeps = niClosure [def]
+  let _ =
+    if not (@mutableSet.has defDeps native && @mutableSet.has defDeps pkg && @mutableSet.has defDeps seed) then
+      raise (IoError { message = sys ++ " distribution must bootstrap and verify compiler" })
+    else ()
+  let nativeDrv = @fs.readFile native
+  let _ = niCheckTextContainsAll nativeDrv (sys ++ " native.drv") ["stageB/tky", "stageC/tky", "--release", "cmp "] 0
+  let pkgDrv = @fs.readFile pkg
+  let _ =
+    if @str.contains pkgDrv "optimize.py" || @str.contains pkgDrv "python3" then
+      raise (IoError { message = sys ++ " tsukuyomi.drv must not reference optimize.py or python3" })
+    else if not (@str.contains pkgDrv "tests/wasm_command_verify") then
+      raise (IoError { message = sys ++ " tsukuyomi.drv must run tests/wasm_command_verify" })
+    else ()
+  let appsMap = niJsonObjMap (niJsonObjField row "apps")
+  let _ = niCheckDistApps sys appsMap pkg ["default", "tky", "tkyx"] 0
+  let appKeys = @map.keys appsMap
+  let _ = niCheckHasAll appKeys (sys ++ " workspace apps") ["dev", "verify", "ci", "check-tky", "test-tky", "check", "test"]
+  let launchers = niCollectLaunchers appsMap appKeys 0 []
+  let shellsMap = niJsonObjMap (niJsonObjField row "shells")
+  let hooksMap = niJsonObjMap (niJsonObjField row "hooks")
+  let osslMap = niJsonObjMap (niJsonObjField row "openssl")
+  let osslInputsMap = niJsonObjMap (niJsonObjField row "opensslInputs")
+  let cliInputsMap = niJsonObjMap (niJsonObjField row "cliInputs")
+  let forbidden = [native, pkg, def, seed]
+  let shellKeys = @map.keys shellsMap
+  let _ = niCheckAllShells sys shellKeys 0 shellsMap forbidden bridges hooksMap osslMap osslInputsMap cliInputsMap
+  niCheckShellGroup sys "launchers" launchers forbidden bridges hooksMap osslMap osslInputsMap cliInputsMap
+
+fn niCheckDistApps : String -> Map String @json.JsonValue -> String -> List String -> Int -> Unit ! [IoError]
+fn niCheckDistApps sys appsMap pkg keys i =
+  if i < 0 || i >= @list.len keys then ()
+  else
+    let k = @list.at keys i
+    let deps = niJsonArrStrs (@map.getOr appsMap k @json.JNull)
+    if @list.len deps != 1 || @list.at deps 0 != pkg then
+      raise (IoError { message = sys ++ " unexpected distribution app: " ++ k })
+    else niCheckDistApps sys appsMap pkg keys (i + 1)
+
+fn niCollectLaunchers : Map String @json.JsonValue -> List String -> Int -> List String -> List String ! [IoError]
+fn niCollectLaunchers appsMap keys i acc =
+  if i < 0 || i >= @list.len keys then acc
+  else
+    let k = @list.at keys i
+    if k == "default" || k == "tky" || k == "tkyx" then
+      niCollectLaunchers appsMap keys (i + 1) acc
+    else
+      let vals = niJsonArrStrs (@map.getOr appsMap k @json.JNull)
+      niCollectLaunchers appsMap keys (i + 1) (niAppendList acc vals)
+
+fn niCheckAllShells :
+  String -> List String -> Int -> Map String @json.JsonValue -> List String -> String ->
+  Map String @json.JsonValue -> Map String @json.JsonValue -> Map String @json.JsonValue -> Map String @json.JsonValue ->
+  Unit ! [IoError] with { Proc, Mut }
+fn niCheckAllShells sys keys i shellsMap forbidden bridges hooks osslMap osslInputsMap cliInputsMap =
+  if i < 0 || i >= @list.len keys then ()
+  else
+    let name = @list.at keys i
+    let drv = niJsonStr (@map.getOr shellsMap name @json.JNull)
+    let _ = niCheckShellGroup sys name [drv] forbidden bridges hooks osslMap osslInputsMap cliInputsMap
+    niCheckAllShells sys keys (i + 1) shellsMap forbidden bridges hooks osslMap osslInputsMap cliInputsMap
+
+pub fn niCheckDevRows : Array @json.JsonValue -> Int -> Unit ! [IoError] with { Fs, Proc, Mut }
+pub fn niCheckDevRows rows i =
+  if i < 0 || i >= @array.len rows then ()
+  else
+    let _ = niCheckDevRow (@array.at rows i)
+    niCheckDevRows rows (i + 1)
+
+fn niEvalNativeInputs : String -> String -> @json.JsonValue ! [IoError] with { Proc }
+fn niEvalNativeInputs root sys =
+  let expr = "p: { native = p.tsukuyomi.nativeTools.drvPath; source = p.tsukuyomi.nativeTools.src.outPath; package = p.tsukuyomi.drvPath; distribution = p.tsukuyomi.src.outPath; }"
+  let (rc, out, err) = @proc.capture "nix" [
+    "eval", "--offline", "--no-update-lock-file", "--json",
+    "path:" ++ root ++ "#packages." ++ sys,
+    "--apply", expr
+  ]
+  if rc != 0 then raise (IoError { message = "nix eval native inputs failed for " ++ sys ++ ": " ++ err })
+  else
+    match @json.parse out with
+      | @result.Err msg -> raise (IoError { message = "invalid JSON from nix eval: " ++ msg })
+      | @result.Ok val -> val
+
+fn niChangedKeys : @json.JsonValue -> @json.JsonValue -> List String -> Int -> List String ! [IoError]
+fn niChangedKeys base cur keys i =
+  if i < 0 || i >= @list.len keys then []
+  else
+    let k = @list.at keys i
+    let bv = niJsonStr (niJsonObjField base k)
+    let cv = niJsonStr (niJsonObjField cur k)
+    let rest = niChangedKeys base cur keys (i + 1)
+    if bv != cv then niAppendList [k] rest else rest
+
+fn niBuffersEqual : MutableBuffer -> MutableBuffer -> Bool with { Mut }
+fn niBuffersEqual a b =
+  let na = @mutableBuffer.len a
+  if na != @mutableBuffer.len b then false
+  else niBuffersEqualLoop a b 0 na
+
+fn niBuffersEqualLoop : MutableBuffer -> MutableBuffer -> Int -> Int -> Bool with { Mut }
+fn niBuffersEqualLoop a b i n =
+  if i >= n then true
+  else if @mutableBuffer.byteAtOr a i (-1) != @mutableBuffer.byteAtOr b i (-1) then false
+  else niBuffersEqualLoop a b (i + 1) n
+
+pub fn niCheckNativeHost : String -> String -> Unit ! [IoError] with { Fs, Proc, Mut }
+pub fn niCheckNativeHost root sys =
+  let tests = [
+    "std/sql_sqlite/sqlite_coverage_wbtest.tky",
+    "std/sql_sqlite/sql_sqlite_test.tky",
+    "compiler/codegen_wasm/js_wrapper_entry_wbtest.tky"
+  ]
+  let impl = "std/sql_sqlite/sqlite_native.tky"
+  let fixture = "examples/wasm_cm_demo/core_sync_app/main.tky"
+  let toolchain = root ++ "/toolchain"
+  let baseline = niEvalNativeInputs root sys
+  let nativeSrc = niJsonStr (niJsonObjField baseline "source")
+  let _ = niCheckExcludedTests nativeSrc tests 0
+  let _ = niCheckIncludedInputs nativeSrc toolchain [
+    impl, "cmd/tky/main.tky", "cmd/fsl_testgen_target_tky/main.tky",
+    "compiler/pkg/pkg.tky", "compiler/codegen_wasm/js_wrapper.tky"
+  ] 0
+  let probes = niAppendList tests [impl, fixture]
+  niRunProbes root toolchain sys baseline probes impl fixture 0
+
+fn niCheckExcludedTests : String -> List String -> Int -> Unit ! [IoError] with { Fs }
+fn niCheckExcludedTests nativeSrc tests i =
+  if i < 0 || i >= @list.len tests then ()
+  else
+    let rel = @list.at tests i
+    if @fs.exists (nativeSrc ++ "/" ++ rel) then
+      raise (IoError { message = "Test included in native bootstrap: " ++ rel })
+    else niCheckExcludedTests nativeSrc tests (i + 1)
+
+fn niCheckIncludedInputs : String -> String -> List String -> Int -> Unit ! [IoError] with { Fs, Mut }
+fn niCheckIncludedInputs nativeSrc toolchain files i =
+  if i < 0 || i >= @list.len files then ()
+  else
+    let rel = @list.at files i
+    if not (niBuffersEqual (@fs.readBytes (nativeSrc ++ "/" ++ rel)) (@fs.readBytes (toolchain ++ "/" ++ rel))) then
+      raise (IoError { message = "Missing bootstrap input: " ++ rel })
+    else niCheckIncludedInputs nativeSrc toolchain files (i + 1)
+
+fn niRunProbes : String -> String -> String -> @json.JsonValue -> List String -> String -> String -> Int -> Unit ! [IoError] with { Fs, Proc, Mut }
+fn niRunProbes root toolchain sys baseline probes impl fixture i =
+  if i < 0 || i >= @list.len probes then ()
+  else
+    let rel = @list.at probes i
+    let file = (if rel == fixture then root else toolchain) ++ "/" ++ rel
+    let original = @fs.readFile file
+    let probeErr =
+      (
+        let _ = @fs.writeFile file (original ++ "\n-- Input regression probe\n")
+        let result = niEvalNativeInputs root sys
+        let changed = niChangedKeys baseline result ["distribution", "native", "package", "source"] 0
+        let expected =
+          if rel == fixture then ["package"]
+          else if rel == impl then ["distribution", "native", "package", "source"]
+          else ["distribution", "package"]
+        let _ =
+          if @list.len changed != @list.len expected || not (niListsEqual changed expected 0) then
+            raise (IoError { message = sys ++ " " ++ rel ++ ": unexpected changed keys" })
+          else ()
+        let _ =
+          if rel != fixture then
+            let distPath = niJsonStr (niJsonObjField result "distribution")
+            if @fs.readFile (distPath ++ "/" ++ rel) != (original ++ "\n-- Input regression probe\n") then
+              raise (IoError { message = "Distribution did not retain " ++ rel })
+            else ()
+          else ()
+        ""
+      ) |> catch
+        | IoError { message } -> message
+    let _ = @fs.writeFile file original
+    if @str.len probeErr > 0 then raise (IoError { message = probeErr })
+    else niRunProbes root toolchain sys baseline probes impl fixture (i + 1)
+
+fn niListsEqual : List String -> List String -> Int -> Bool
+fn niListsEqual a b i =
+  if i < 0 then false
+  else if i >= @list.len a && i >= @list.len b then true
+  else if i >= @list.len a || i >= @list.len b then false
+  else if @list.at a i != @list.at b i then false
+  else niListsEqual a b (i + 1)

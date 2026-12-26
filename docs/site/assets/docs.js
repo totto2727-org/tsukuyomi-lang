@@ -246,7 +246,7 @@
     ta.select();
     try {
       document.execCommand("copy");
-    } catch (_err) {
+    } catch {
       // Ignore clipboard failures in restricted contexts.
     }
     document.body.removeChild(ta);

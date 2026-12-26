@@ -57,7 +57,7 @@ The first package command runs unit cases. The second runs only files that end i
 
 The `ci`, `ci-tky`, `test`, `workspace-test` and `packages` tasks run without live scenarios. Use `test-compat` to test the slug validator directly. Run `bash scripts/dev.sh check-compat` explicitly to compare generated files with their inputs. Use `test-e2e` for the same document check, the invalid-slug CLI diagnostic, toolchain cases, external projects, host bridges, demos and editor integration. It can run commands, use the network and access the clipboard. Select the E2E input on a manual CI run for the release matrix. Pull requests, pushes and merge queues do not select it. Keep the [distribution checks](../toolchain/BOOTSTRAP.md) separate.
 
-The combined `ci workspace-test` run selects the slug package and the toolchain root once, then adds the `examples/parallel_demo` directory. The E2E task selects the toolchain root and six external packages. Both `examples/domain_sql_ai_demo` and its `wasm` child have manifests, so the task names them separately. When adding an external E2E package, update the list in `scripts/dev.sh` and run `python3 -B scripts/test_dev.py`.
+The combined `ci workspace-test` run selects the slug package and the toolchain root once, then adds the `examples/parallel_demo` directory. The E2E task selects the toolchain root and six external packages. Both `examples/domain_sql_ai_demo` and its `wasm` child have manifests, so the task names them separately. When adding an external E2E package, update the list in `scripts/dev.tkyx` and run `(cd toolchain && tky test --no-sync --e2e tests/repo_verify)`.
 
 For an isolated VM snapshot test, set `CASEYARD_UNKERNEL_EROFS` to the guest image and run `bash scripts/dev.sh test-e2e-snapshot` on a VM-capable host. The separate `test-e2e-vm` task runs defensive QA.
 
@@ -82,7 +82,7 @@ Run `bash scripts/dev.sh ci` for the unit and static checks. The dispatcher ente
 | Command | Result |
 | --- | --- |
 | `nix run .#check` | All six checks below |
-| `nix run .#check-js` | Formatting, lint, Node syntax and tests, Effect import and compatibility JSON parsing |
+| `nix run .#check-js` | Vite+ formatting/lint (`vp check --deny-warnings`) and Node site/VS Code tests |
 | `nix run .#check-rust` | Workspace formatting and strict Clippy on the workspace and Ibex bridge |
 | `nix run .#check-tky` | `tky check .` and compile the workspace script with `--help` |
 | `nix run .#check-prove` | FSL target protocol check and read-only proofs for the root, `std/ui` and `examples/advanced_demo` |
@@ -92,7 +92,8 @@ Run `bash scripts/dev.sh ci` for the unit and static checks. The dispatcher ente
 | `nix run .#test` | Both test groups below |
 | `nix run .#test-rust` | Workspace and bridge tests with locked Cargo dependencies and the live VM snapshot excluded |
 | `nix run .#test-tky` | Read-only test sync and unit cases |
-| `nix run .#fix` | Apply Oxlint fixes and Oxfmt in the checkout, then check the result |
+| `nix run .#fix` | Apply Vite+ format and lint fixes (`vp check --fix --deny-warnings`) |
+| `nix run .#fmt-js` | Apply Vite+ format and lint fixes (`vp check --fix --deny-warnings`) |
 | `nix run .#test-e2e-qa` | Extended host QA |
 | `nix run .#test-e2e-vm` | Isolated VM QA, with a skip message if VM support is unavailable |
 | `nix run .#docs-api` | Generate the API reference locally |
@@ -139,23 +140,23 @@ bash scripts/dev.sh demo-advanced demo-ibex demo-go demo-kotlin
 bash scripts/dev.sh demo-swift
 ```
 
-Each demo runs from `toolchain/_build/demos`. See [demo.sh](demo.sh) for the inputs and [demo-bindings.sh](demo-bindings.sh) for the adapter compilers. For example, this emits only Go source, module metadata, a C adapter and its rename flags.
+Each demo runs from `toolchain/_build/demos`. See [demo.tkyx](demo.tkyx) for the inputs and [demo-bindings.tkyx](demo-bindings.tkyx) for the adapter compilers. For example, this emits only Go source, module metadata, a C adapter and its rename flags.
 
 ```sh
 tky build --emit-bindings "$PWD/toolchain/_build/bindings" toolchain/tests/foreign_go_demo/go_fixtures
 ```
 
-After the external build, [demo-link.sh](demo-link.sh) passes the resulting objects to `tky build`. Kotlin uses a JNI library and a Java launcher with the generated jar. Swift uses the host Swift runtime search path from `TKY_SWIFT_LIB_DIR`. Use `--emit-header` for a C ABI header and Tsukuyomi archive, or `--emit-go` for a reverse Go client.
+After the external build, [demo-link.tkyx](demo-link.tkyx) passes the resulting objects to `tky build`. Kotlin uses a JNI library and a Java launcher with the generated jar. Swift uses the host Swift runtime search path from `TKY_SWIFT_LIB_DIR`. Use `--emit-header` for a C ABI header and Tsukuyomi archive, or `--emit-go` for a reverse Go client.
 
 ## Select checks for a change
 
 Run the selector at the repository root. Stage new files first. The selector compares the tracked working tree with the specified base commit. Use the merge base for a feature branch.
 
 ```sh
-python3 -B scripts/test_verify.py
-python3 scripts/verify.py --mode affected --base "$(git merge-base HEAD origin/main)"
-python3 scripts/verify.py --mode integration --base HEAD^
-python3 scripts/verify.py --mode release
+(cd toolchain && tky test --no-sync tests/repo_verify)
+bash scripts/dev.sh plan --mode affected --base "$(git merge-base HEAD origin/main)"
+bash scripts/dev.sh plan --mode integration --base HEAD^
+bash scripts/dev.sh plan --mode release
 ```
 
 Run each row on the indicated OS at the same revision. Pass the selected names to one invocation, for example `with-auth-proxy bash scripts/dev.sh verify test-compat check-js`. CI uses this command with the selected targets. The release plan selects `ci test-e2e` on both hosts. It leaves distribution generation to the explicit release step.
@@ -170,6 +171,6 @@ Pull requests use the affected plan. Merge queues and pushes to main use the int
 
 ## Check native bootstrap inputs
 
-Stage the files you want to check. Run `with-auth-proxy python3 -B scripts/test_native_inputs.py` at the repository root with the locked Nix inputs cached locally. The script evaluates temporary copies of the Git index for macOS and Linux without building either toolchain.
+Stage the files you want to check. Run `(cd toolchain && with-auth-proxy tky test --no-sync --e2e tests/nix_inputs_verify)` with the locked Nix inputs cached locally. The E2E suite evaluates temporary copies of the Git index for macOS and Linux without building either toolchain.
 
-The native bootstrap excludes regular `*_test.tky` and `*_wbtest.tky` files. The distribution retains the full standard library, including its tests. Changes to standard library tests update the distribution source and remain visible to workspace tests. Changes to implementation files also invalidate the native compiler. Run `python3 -B scripts/test_dev_inputs.py` to check both hosts’ complete dependency closures without building any compiler. Run `python3 -B scripts/test_dev.py` to exercise workspace dispatch and cold and warm bootstrap selection with local fixtures.
+The native bootstrap excludes regular `*_test.tky` and `*_wbtest.tky` files. The distribution retains the full standard library, including its tests. Changes to standard library tests update the distribution source and remain visible to workspace tests. Changes to implementation files also invalidate the native compiler. The same `tests/nix_inputs_verify` suite checks both hosts’ complete dependency closures without building any compiler. Run `(cd toolchain && tky test --no-sync --e2e tests/repo_verify)` to exercise workspace dispatch and cold and warm bootstrap selection with local fixtures.

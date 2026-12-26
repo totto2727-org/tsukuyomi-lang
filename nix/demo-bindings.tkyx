@@ -1,0 +1,175 @@
+#!/usr/bin/env tkyx
+
+-- Build the demo-specific adapters after tky has emitted their text.
+-- The reusable host objects and runtime come from the bridges derivation.
+
+fn appendList : List String -> List String -> List String
+fn appendList xs ys =
+  @array.toList (@array.concat (@array.fromList xs) (@array.fromList ys))
+
+fn hasHelpArg : List String -> Int -> Bool
+fn hasHelpArg args i =
+  if i < 0 || i >= @list.len args then false
+  else
+    let a = @list.at args i
+    if a == "--help" || a == "-h" then true else hasHelpArg args (i + 1)
+
+fn runChecked : String -> List String -> String -> Unit ! [IoError] with { Proc }
+fn runChecked prog args label =
+  let (rc, out, err) = @proc.capture prog args
+  if rc != 0 then
+    raise (IoError { message = label ++ " failed (exit " ++ @int.toString rc ++ "):\nstdout:\n" ++ out ++ "\nstderr:\n" ++ err })
+  else ()
+
+fn requireEnv : String -> String ! [IoError] with { Env }
+fn requireEnv name =
+  let val = @str.trim (@env.getOr name "")
+  if @str.len val == 0 then
+    raise (IoError { message = "required environment variable is not set: " ++ name })
+  else val
+
+fn collectMatchingFiles : String -> String -> String -> List String -> Int -> List String
+fn collectMatchingFiles dir prefix suffix entries i =
+  if i < 0 || i >= @list.len entries then []
+  else
+    let name = @list.at entries i
+    let rest = collectMatchingFiles dir prefix suffix entries (i + 1)
+    if @str.startsWith name prefix && @str.endsWith name suffix then
+      appendList [dir ++ "/" ++ name] rest
+    else rest
+
+fn parseNonEmptyLines : String -> List String
+fn parseNonEmptyLines raw =
+  parseNonEmptyLoop (@str.split raw "\n") 0
+
+fn parseNonEmptyLoop : List String -> Int -> List String
+fn parseNonEmptyLoop lines i =
+  if i < 0 || i >= @list.len lines then []
+  else
+    let raw = @list.at lines i
+    let line = if @str.endsWith raw "\r" then @str.sliceClamped raw 0 (@str.len raw - 1) else raw
+    let rest = parseNonEmptyLoop lines (i + 1)
+    if @str.len (@str.trim line) > 0 then appendList [line] rest else rest
+
+fn detectJniOs : Unit -> String ! [IoError] with { Proc }
+fn detectJniOs () =
+  let (rc, out, err) = @proc.capture "/usr/bin/uname" ["-s"]
+  if rc != 0 then
+    raise (IoError { message = "uname -s failed: " ++ err })
+  else
+    let os = @str.trim out
+    if os == "Darwin" then "darwin"
+    else if os == "Linux" then "linux"
+    else raise (IoError { message = "unsupported OS for Kotlin bindings: " ++ os })
+
+fn buildBindings : String -> String -> String -> Unit ! [IoError] with { Fs, Env, Proc }
+fn buildBindings lang project dest =
+  let tkyBin = requireEnv "TKY_BIN"
+  let repoRoot = requireEnv "TKY_REPO_ROOT"
+  let rtInc = requireEnv "TKY_RT_INCLUDE_DIR"
+  let envCc = @str.trim (@env.getOr "CC" "")
+  let cc = if @str.len envCc > 0 then envCc else "clang"
+  let _ = @fs.mkdirAll dest
+  let _ = runChecked tkyBin ["build", "--emit-bindings", dest, project] "tky build --emit-bindings"
+  if lang == "swift" then
+    let bridge = repoRoot ++ "/bridges/swift"
+    let swiftDir = dest ++ "/swift"
+    let incFlags = ["-I" ++ rtInc, "-I" ++ bridge ++ "/include"]
+    let cArgs = appendList ["-std=c11", "-fPIC"] (appendList incFlags ["-c", swiftDir ++ "/tky_swift_glue.c", "-o", dest ++ "/glue.o"])
+    let _ = runChecked cc cArgs "compile swift glue"
+    let generated = collectMatchingFiles swiftDir "TkySwiftGenerated_" ".swift" (@fs.listDir swiftDir) 0
+    let _ =
+      if @list.len generated == 0 then
+        raise (IoError { message = "no TkySwiftGenerated_*.swift files emitted in " ++ swiftDir })
+      else ()
+    let swiftHead = appendList [
+      "-swift-version",
+      "6",
+      "-O",
+      "-parse-as-library",
+      "-emit-object",
+      "-whole-module-optimization"
+    ] (appendList incFlags [
+      "-import-objc-header",
+      swiftDir ++ "/tky_swift_combined.h",
+      bridge ++ "/src/TkySwiftBridge.swift",
+      project ++ "/Sources/HostApi.swift"
+    ])
+    let swiftArgs = appendList swiftHead (appendList generated ["-o", dest ++ "/swift.o"])
+    let swiftLibDir = @str.trim (@env.getOr "TKY_SWIFT_LIB_DIR" "")
+    let useNixSwift = @str.startsWith swiftLibDir "/nix/store/"
+    let swiftcBin =
+      if useNixSwift then "swiftc"
+      else if @fs.exists "/usr/bin/swiftc" then "/usr/bin/swiftc"
+      else "swiftc"
+    let cleanPrefix = if swiftcBin == "/usr/bin/swiftc" then ["-u", "SDKROOT", "-u", "DEVELOPER_DIR", "-u", "NIX_CFLAGS_COMPILE", "-u", "NIX_LDFLAGS", swiftcBin] else [swiftcBin]
+    runChecked "/usr/bin/env" (appendList cleanPrefix swiftArgs) "swiftc compile demo bindings"
+  else if lang == "kotlin" then
+    let bridge = repoRoot ++ "/bridges/kotlin"
+    let javaHome = requireEnv "JAVA_HOME"
+    let os = detectJniOs ()
+    let kotlinDir = dest ++ "/kotlin"
+    let cArgs = [
+      "-std=c11",
+      "-fPIC",
+      "-I" ++ rtInc,
+      "-I" ++ bridge ++ "/csrc",
+      "-I" ++ javaHome ++ "/include",
+      "-I" ++ javaHome ++ "/include/" ++ os,
+      "-c",
+      kotlinDir ++ "/tky_kotlin_glue.c",
+      "-o",
+      dest ++ "/glue.o"
+    ]
+    let _ = runChecked cc cArgs "compile kotlin glue"
+    let generated = collectMatchingFiles kotlinDir "" "Bridge.kt" (@fs.listDir kotlinDir) 0
+    let _ =
+      if @list.len generated == 0 then
+        raise (IoError { message = "no *Bridge.kt files emitted in " ++ kotlinDir })
+      else ()
+    let ktArgs = appendList [bridge ++ "/src/TkyKotlinBridge.kt", project ++ "/src/HostApi.kt"] (appendList generated ["-d", dest ++ "/bridge.jar"])
+    runChecked "kotlinc" ktArgs "kotlinc demo bindings"
+  else if lang == "go" then
+    let work = dest ++ "/go_bridge"
+    let envGo = @str.trim (@env.getOr "TKY_GO_BIN" "")
+    let goBin = if @str.len envGo > 0 then envGo else "go"
+    let goArgs = [
+      "-C",
+      work ++ "/go_unified",
+      "CGO_ENABLED=1",
+      "GOTOOLCHAIN=local",
+      goBin,
+      "build",
+      "-buildmode=c-archive",
+      "-trimpath",
+      "-o",
+      dest ++ "/libtky_go_bridge.a",
+      "."
+    ]
+    let _ = runChecked "/usr/bin/env" goArgs "go build demo c-archive"
+    let incFlags = ["-I" ++ rtInc, "-I" ++ repoRoot ++ "/bridges/go/include", "-I" ++ work ++ "/c_shim", "-I" ++ dest]
+    let renameFlags = parseNonEmptyLines (@fs.readFile (work ++ "/c_shim/rename_flags.txt"))
+    let glueArgs = appendList ["-std=c11", "-fPIC"] (appendList incFlags (appendList renameFlags ["-c", work ++ "/c_shim/tky_go_unified.c", "-o", dest ++ "/glue.o"]))
+    let _ = runChecked cc glueArgs "compile go unified glue"
+    let adapterArgs = appendList ["-std=c11", "-fPIC"] (appendList incFlags ["-c", work ++ "/c_shim/tky_go_direct_adapters.c", "-o", dest ++ "/adapters.o"])
+    runChecked cc adapterArgs "compile go direct adapters"
+  else
+    raise (IoError { message = "unknown binding language: " ++ lang })
+
+pub fn main () =
+  let args = @env.args ()
+  if hasHelpArg args 0 then
+    @io.println "Usage: tkyx nix/demo-bindings.tkyx <swift|kotlin|go> <project> <dest>"
+  else if @list.len args != 3 then
+    let _ = @io.eprintln "Usage: tkyx nix/demo-bindings.tkyx <swift|kotlin|go> <project> <dest>"
+    @sys.exit 2
+  else
+    let ok =
+      (
+        let _ = buildBindings (@list.at args 0) (@list.at args 1) (@list.at args 2)
+        true
+      ) |> catch
+        | IoError { message } ->
+          let _ = @io.eprintln ("demo-bindings error: " ++ message)
+          false
+    if ok then () else @sys.exit 1

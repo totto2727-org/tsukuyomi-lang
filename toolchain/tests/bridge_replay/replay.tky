@@ -1,0 +1,300 @@
+-- E2E FSL 5 trace replay for Swift, Kotlin/JNI, and Go bridges.
+-- Replaces toolchain/bridges/swift/tests/{replay,host_replay}.py and toolchain/bridges/go/tests/replay_remaining.py.
+
+fn brFindToolchainRoot : Unit -> String with { Fs }
+fn brFindToolchainRoot () =
+  if @fs.exists "bridges/host_lifecycle.fsl" then "."
+  else if @fs.exists "toolchain/bridges/host_lifecycle.fsl" then "toolchain"
+  else if @fs.exists "../../bridges/host_lifecycle.fsl" then "../.."
+  else ""
+
+fn brJsonStr : @json.JsonValue -> String
+fn brJsonStr j =
+  match j with
+    | @json.JString s -> s
+    | _ -> ""
+
+fn brJsonInt : @json.JsonValue -> Int
+fn brJsonInt j =
+  match j with
+    | @json.JInt v -> v
+    | _ -> 0
+
+fn brJsonBool : @json.JsonValue -> Bool
+fn brJsonBool j =
+  match j with
+    | @json.JBool b -> b
+    | _ -> false
+
+fn brField : @json.JsonValue -> String -> @json.JsonValue ! [IoError]
+fn brField j key =
+  match @json.getField j key with
+    | Some v -> v
+    | None -> raise (IoError { message = "missing JSON field: " ++ key })
+
+fn brInsertSorted : String -> List String -> List String
+fn brInsertSorted x xs =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = brInsertSortedLoop x xs 0 (@list.len xs) false out
+    @mutableArray.toList out)
+
+fn brInsertSortedLoop : String -> List String -> Int -> Int -> Bool -> MutableArray String -> Unit with { Mut }
+fn brInsertSortedLoop x xs i n inserted out =
+  if i < 0 || i >= n || i >= @list.len xs then
+    if inserted then () else @mutableArray.push out x
+  else
+    let h = @list.at xs i
+    if not inserted && x <= h then
+      let _ = @mutableArray.push out x
+      let _ = @mutableArray.push out h
+      brInsertSortedLoop x xs (i + 1) n true out
+    else
+      let _ = @mutableArray.push out h
+      brInsertSortedLoop x xs (i + 1) n inserted out
+
+fn brSortStrings : List String -> List String
+fn brSortStrings xs = brSortStringsLoop xs 0 (@list.len xs) []
+
+fn brSortStringsLoop : List String -> Int -> Int -> List String -> List String
+fn brSortStringsLoop xs i n acc =
+  if i < 0 || i >= n || i >= @list.len xs then acc
+  else brSortStringsLoop xs (i + 1) n (brInsertSorted (@list.at xs i) acc)
+
+fn brCanonicalJson : @json.JsonValue -> String
+fn brCanonicalJson j =
+  match j with
+    | @json.JObject m ->
+      let keys = brSortStrings (@map.keys m)
+      @mut.withLocalMut (\() ->
+        let buf = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushByte buf 123
+        let _ = brCanonicalObjLoop m keys 0 buf
+        let _ = @mutableBuffer.pushByte buf 125
+        @mutableBuffer.toString buf)
+    | @json.JArray arr ->
+      @mut.withLocalMut (\() ->
+        let buf = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushByte buf 91
+        let _ = brCanonicalArrLoop arr 0 buf
+        let _ = @mutableBuffer.pushByte buf 93
+        @mutableBuffer.toString buf)
+    | _ -> @json.stringify j
+
+fn brCanonicalObjLoop : Map String @json.JsonValue -> List String -> Int -> MutableBuffer -> Unit with { Mut }
+fn brCanonicalObjLoop m keys i buf =
+  if i < 0 || i >= @list.len keys then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let k = @list.at keys i
+    let _ = @mutableBuffer.pushStr buf (@json.escapeString k)
+    let _ = @mutableBuffer.pushByte buf 58
+    let _ = @mutableBuffer.pushStr buf (brCanonicalJson (@map.getOr m k @json.JNull))
+    brCanonicalObjLoop m keys (i + 1) buf
+
+fn brCanonicalArrLoop : Array @json.JsonValue -> Int -> MutableBuffer -> Unit with { Mut }
+fn brCanonicalArrLoop arr i buf =
+  if i < 0 || i >= @array.len arr then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let _ = @mutableBuffer.pushStr buf (brCanonicalJson (@array.at arr i))
+    brCanonicalArrLoop arr (i + 1) buf
+
+fn brIndexStates : Array @json.JsonValue -> Int -> MutableMap String String -> Unit ! [IoError] with { Mut }
+fn brIndexStates states i out =
+  if i < 0 || i >= @array.len states then ()
+  else
+    let row = @array.at states i
+    let key = brCanonicalJson (brField row "state")
+    let id = brJsonStr (brField row "id")
+    let _ = @mutableMap.set out key id
+    brIndexStates states (i + 1) out
+
+fn brRunFslcConformance : List String -> @json.JsonValue ! [IoError] with { Env, Proc }
+fn brRunFslcConformance args =
+  let fslc =
+    let raw = @str.trim (@env.getOr "TKY_FSLC" "")
+    if @str.len raw > 0 then raw else "fslc"
+  let (rc, out, err) = @proc.capture fslc args
+  if rc != 0 then raise (IoError { message = "fslc conformance failed: " ++ err })
+  else
+    match @json.parse out with
+      | @result.Err msg -> raise (IoError { message = "invalid fslc JSON: " ++ msg })
+      | @result.Ok val -> val
+
+fn brPushStrs : MutableArray String -> List String -> Int -> Unit with { Mut }
+fn brPushStrs dst src i =
+  if i < 0 || i >= @list.len src then ()
+  else
+    let _ = @mutableArray.push dst (@list.at src i)
+    brPushStrs dst src (i + 1)
+
+fn brRunWithStdin : List String -> String -> String -> Unit ! [IoError] with { Fs, Proc, Clock, Mut, Ffi }
+fn brRunWithStdin argv stdinData cwd =
+  let res =
+    (
+      let cmd = @sandbox.command argv |> @sandbox.withStdin stdinData |> @sandbox.withWorkingDir cwd
+      @sandbox.GuestEnv.run cmd
+        |> Effect.provide @sandbox_local.LocalSandboxLayer
+    ) |> catch
+      | @sandbox.SandboxError { code, message } ->
+        raise (IoError { message = "sandbox error [" ++ code ++ "]: " ++ message })
+  if res.exitCode != 0 then
+    raise (IoError { message = "replay command failed (exit " ++ @int.toString res.exitCode ++ "): " ++ res.stderr })
+  else ()
+
+fn brCompletionChar : String -> String ! [IoError]
+fn brCompletionChar name =
+  if name == "success" then "s"
+  else if name == "failure" then "f"
+  else if name == "cancel" then "c"
+  else if name == "consume" then "w"
+  else raise (IoError { message = "unknown completion action: " ++ name })
+
+fn brBuildCompletionTraces :
+  Array @json.JsonValue -> Int -> MutableMap String String -> MutableMap String String -> MutableBuffer -> Int ! [IoError] with { Mut }
+fn brBuildCompletionTraces vectors i ids paths out =
+  if i < 0 || i >= @array.len vectors then 0
+  else
+    let edge = @array.at vectors i
+    let outcome = brField edge "outcome"
+    let added =
+      if brJsonStr (brField outcome "kind") != "ok" then 0
+      else
+        let state = brField outcome "state"
+        let actionName = brJsonStr (brField (brField edge "action") "name")
+        let fromId = brJsonStr (brField edge "state")
+        let trace = @mutableMap.getOr paths fromId "" ++ brCompletionChar actionName
+        let key = brCanonicalJson state
+        let _ =
+          if @mutableMap.has ids key then
+            let id = @mutableMap.getOr ids key ""
+            if not (@mutableMap.has paths id) then @mutableMap.set paths id trace else ()
+          else ()
+        let _ = @mutableBuffer.pushStr out (trace ++ " " ++ brJsonStr (brField state "winner") ++ "\n")
+        1
+    added + brBuildCompletionTraces vectors (i + 1) ids paths out
+
+fn brBuildHostTraces :
+  Array @json.JsonValue -> Int -> MutableMap String String -> MutableMap String String -> MutableBuffer -> Int ! [IoError] with { Mut }
+fn brBuildHostTraces vectors i ids paths out =
+  if i < 0 || i >= @array.len vectors then 0
+  else
+    let edge = @array.at vectors i
+    let outcome = brField edge "outcome"
+    let added =
+      if brJsonStr (brField outcome "kind") != "ok" then 0
+      else
+        let state = brField outcome "state"
+        let actionName = brJsonStr (brField (brField edge "action") "name")
+        let fromId = brJsonStr (brField edge "state")
+        let ch = if @str.len actionName > 0 then @str.sliceClamped actionName 0 1 else ""
+        let trace = @mutableMap.getOr paths fromId "" ++ ch
+        let key = brCanonicalJson state
+        let _ =
+          if @mutableMap.has ids key then
+            let id = @mutableMap.getOr ids key ""
+            if not (@mutableMap.has paths id) then @mutableMap.set paths id trace else ()
+          else ()
+        let mounted = if brJsonBool (brField state "mounted") then "1" else "0"
+        let clicks = @int.toString (brJsonInt (brField state "clicks"))
+        let _ = @mutableBuffer.pushStr out (trace ++ " " ++ mounted ++ " " ++ clicks ++ "\n")
+        1
+    added + brBuildHostTraces vectors (i + 1) ids paths out
+
+fn brEncodeGoState : @json.JsonValue -> String ! [IoError]
+fn brEncodeGoState state =
+  match state with
+    | @json.JObject m ->
+      let keys = brSortStrings (@map.keys m)
+      @mut.withLocalMut (\() ->
+        let buf = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushStr buf "(@map.empty ()"
+        let _ = brEncodeGoPairs m keys 0 buf
+        let _ = @mutableBuffer.pushByte buf 41
+        @mutableBuffer.toString buf)
+    | _ -> raise (IoError { message = "expected Go state object" })
+
+fn brEncodeGoPairs : Map String @json.JsonValue -> List String -> Int -> MutableBuffer -> Unit with { Mut }
+fn brEncodeGoPairs m keys i buf =
+  if i < 0 || i >= @list.len keys then ()
+  else
+    let k = @list.at keys i
+    let v = @map.getOr m k @json.JNull
+    let enc =
+      match v with
+        | @json.JInt n -> "@json.JInt " ++ @int.toString n
+        | _ -> "@json.JString " ++ @json.escapeString (brJsonStr v)
+    let _ = @mutableBuffer.pushStr buf (" |> (\\m -> @map.set m " ++ @json.escapeString k ++ " (" ++ enc ++ "))")
+    brEncodeGoPairs m keys (i + 1) buf
+
+fn brJsonStrSet : @json.JsonValue -> MutableSet String ! [IoError] with { Mut }
+fn brJsonStrSet j =
+  match j with
+    | @json.JArray arr ->
+      let out = @mutableSet.new ()
+      let _ = brAddStrSet arr 0 out
+      out
+    | _ -> raise (IoError { message = "expected uncovered array" })
+
+fn brAddStrSet : Array @json.JsonValue -> Int -> MutableSet String -> Unit with { Mut }
+fn brAddStrSet arr i out =
+  if i < 0 || i >= @array.len arr then ()
+  else
+    let _ = @mutableSet.add out (brJsonStr (@array.at arr i))
+    brAddStrSet arr (i + 1) out
+
+fn brBuildGoCases :
+  Array @json.JsonValue -> Int -> MutableMap String String -> MutableMap String String -> MutableSet String -> String -> String -> MutableBuffer -> Int ! [IoError] with { Mut }
+fn brBuildGoCases vectors i ids paths uncovered name initEnc out =
+  if i < 0 || i >= @array.len vectors then 0
+  else
+    let edge = @array.at vectors i
+    let outcome = brField edge "outcome"
+    let kind = brJsonStr (brField outcome "kind")
+    let state = brField outcome "state"
+    let action = brJsonStr (brField (brField edge "action") "name")
+    let fromId = brJsonStr (brField edge "state")
+    let setup = @mutableMap.getOr paths fromId ""
+    let stateEnc = brEncodeGoState state
+    let key = brCanonicalJson state
+    let _ =
+      if kind == "ok" && @mutableMap.has ids key then
+        let id = @mutableMap.getOr ids key ""
+        if not (@mutableMap.has paths id) then
+          let step = "(\"" ++ action ++ "\", @map.empty (), " ++ stateEnc ++ ")"
+          let nextSetup = if @str.len setup == 0 then step else setup ++ ", " ++ step
+          @mutableMap.set paths id nextSetup
+        else ()
+      else ()
+    let vid = "v" ++ @int.toString i
+    let added =
+      if not (@mutableSet.has uncovered vid) then 0
+      else
+        let label = "ForeignGoCgoOwnership remaining " ++ vid
+        let prefix = "fsl_" ++ name ++ "_"
+        let _ = @mutableBuffer.pushStr out ("test \"" ++ label ++ "\" =\n")
+        let _ = @mutableBuffer.pushStr out (
+          "  " ++ prefix ++ "assertConfStatus \"" ++ label ++ "\" (" ++ prefix ++ "runPlanCase ("
+            ++ prefix ++ "makeAdapter ()) \"" ++ label ++ "\" " ++ initEnc
+            ++ " (@array.fromList [" ++ setup ++ "]) \"" ++ action ++ "\" (@map.empty ()) \""
+            ++ kind ++ "\" " ++ stateEnc ++ ")\n\n"
+        )
+        1
+    added + brBuildGoCases vectors (i + 1) ids paths uncovered name initEnc out
+
+fn brSplitNonEmptyLines : String -> List String
+fn brSplitNonEmptyLines raw =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let lines = @str.split raw "\n"
+    let _ = brFilterNonEmptyLines lines 0 out
+    @mutableArray.toList out)
+
+fn brFilterNonEmptyLines : List String -> Int -> MutableArray String -> Unit with { Mut }
+fn brFilterNonEmptyLines lines i out =
+  if i < 0 || i >= @list.len lines then ()
+  else
+    let line = @str.trim (@list.at lines i)
+    let _ = if @str.len line > 0 then @mutableArray.push out line else ()
+    brFilterNonEmptyLines lines (i + 1) out

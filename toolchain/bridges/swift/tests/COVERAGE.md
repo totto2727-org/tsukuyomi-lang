@@ -5,11 +5,11 @@ Run from `toolchain` with `JAVA_HOME`, `JACOCO_AGENT` (runtime JAR) and
 
 ```sh
 zsh bridges/swift/tests/coverage.zsh
-TKY_BIN=_build/bin/tky python3 bridges/go/tests/replay_remaining.py
+TKY_BIN=_build/bin/tky TKY_GO_REPLAY_RUN=1 _build/bin/tky test --no-sync --e2e tests/bridge_replay
 ```
 
 The coverage script uses the Xcode command line tools, FSL 5, Kotlin, Go,
-Python, tkyx and an existing CLI at `_build/bin/tky`. It prints its output
+tkyx and an existing CLI at `_build/bin/tky`. It prints its output
 directory and keeps the profiles there for inspection. The Go replay
 temporarily creates a companion test in `compiler/foreign_go`. Run it
 without concurrent package edits. It derives the omitted vector IDs from

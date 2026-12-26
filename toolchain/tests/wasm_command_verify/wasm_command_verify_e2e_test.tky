@@ -1,0 +1,363 @@
+-- E2E verification for statistics-enabled WASI Command tky.wasm artifacts.
+-- Replaces nix/verify-wasm.sh and toolchain/scripts/test_wasm_command_leak.sh.
+
+fn wcvResolveTool : String -> String -> String with { Env }
+fn wcvResolveTool envKey fallback =
+  let raw = @str.trim (@env.getOr envKey "")
+  if @str.len raw > 0 then raw else fallback
+
+fn wcvCleanup : String -> Unit with { Fs }
+fn wcvCleanup dir =
+  (@fs.removeAll dir)
+    |> catch
+      | IoError { message = _ } -> ()
+
+fn wcvBuffersEqual : MutableBuffer -> MutableBuffer -> Bool with { Mut }
+fn wcvBuffersEqual a b =
+  let na = @mutableBuffer.len a
+  if na != @mutableBuffer.len b then false
+  else wcvBuffersEqualLoop a b 0 na
+
+fn wcvBuffersEqualLoop : MutableBuffer -> MutableBuffer -> Int -> Int -> Bool with { Mut }
+fn wcvBuffersEqualLoop a b i n =
+  if i >= n then true
+  else if @mutableBuffer.byteAtOr a i (-1) != @mutableBuffer.byteAtOr b i (-1) then false
+  else wcvBuffersEqualLoop a b (i + 1) n
+
+fn wcvWsTokensLoop : String -> Int -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn wcvWsTokensLoop line i n start out =
+  if i >= n then
+    if start >= 0 then @mutableArray.push out (@str.sliceClamped line start n) else ()
+  else
+    let b = @str.byteAtOr line i (-1)
+    let isWs = b == 32 || b == 9 || b == 13
+    if isWs then
+      let _ = if start >= 0 then @mutableArray.push out (@str.sliceClamped line start i) else ()
+      wcvWsTokensLoop line (i + 1) n (-1) out
+    else
+      let nextStart = if start >= 0 then start else i
+      wcvWsTokensLoop line (i + 1) n nextStart out
+
+fn wcvWsTokens : String -> Array String
+fn wcvWsTokens line =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = wcvWsTokensLoop line 0 (@str.len line) (-1) out
+    @mutableArray.toArray out)
+
+fn wcvLeadingInt : String -> String
+fn wcvLeadingInt s =
+  let n = @str.len s
+  let stop = wcvLeadingDigits s 0 n
+  if stop == 0 then "" else @str.sliceClamped s 0 stop
+
+fn wcvLeadingDigits : String -> Int -> Int -> Int
+fn wcvLeadingDigits s i n =
+  if i >= n then i
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b >= 48 && b <= 57 then wcvLeadingDigits s (i + 1) n
+    else i
+
+fn wcvLineExact : List String -> Int -> String -> Bool
+fn wcvLineExact lines i target =
+  if i < 0 || i >= @list.len lines then false
+  else if @list.at lines i == target then true
+  else wcvLineExact lines (i + 1) target
+
+fn wcvCountLineExact : List String -> Int -> String -> Int -> Int
+fn wcvCountLineExact lines i target acc =
+  if i < 0 || i >= @list.len lines then acc
+  else
+    let next = if @list.at lines i == target then acc + 1 else acc
+    wcvCountLineExact lines (i + 1) target next
+
+fn wcvHasForbiddenArg : List String -> Int -> Bool
+fn wcvHasForbiddenArg lines i =
+  if i < 0 || i >= @list.len lines then false
+  else
+    let line = @list.at lines i
+    if @str.startsWith line "-O" || @str.startsWith line "@" || line == "-o" then true
+    else wcvHasForbiddenArg lines (i + 1)
+
+fn wcvAnyStartsWith : List String -> Int -> String -> Bool
+fn wcvAnyStartsWith lines i prefix =
+  if i < 0 || i >= @list.len lines then false
+  else if @str.startsWith (@list.at lines i) prefix then true
+  else wcvAnyStartsWith lines (i + 1) prefix
+
+fn wcvInjectLeakLoop :
+  List String -> Int -> Int -> Int -> String -> String -> Bool -> Int -> MutableBuffer -> Result Int String with { Mut }
+fn wcvInjectLeakLoop lines i n modIdx allocId sampleId inject count out =
+  if i < 0 || i >= n || i >= @list.len lines then
+    if count != 1 then Err ("Cannot locate the shared prelude allocation and statistics functions (injected " ++ @int.toString count ++ ")")
+    else Ok count
+  else
+    let line = @list.at lines i
+    let nextMod = if @str.startsWith line "  (core module " then modIdx + 1 else modIdx
+    let toks = wcvWsTokens line
+    let nt = @array.len toks
+    let t0 = if nt > 0 then @array.at toks 0 else ""
+    let t1 = if nt > 1 then @array.at toks 1 else ""
+    let t2 = if nt > 2 then @array.at toks 2 else ""
+    let t3 = if nt > 3 then @array.at toks 3 else ""
+    let tLast = if nt > 0 then @array.at toks (nt - 1) else ""
+    let nextAlloc =
+      if nextMod == 1 && t0 == "(export" && t2 == "(func" && t1 == "\"allocObj\"" then
+        wcvLeadingInt t3
+      else allocId
+    let nextSample =
+      if nextMod == 1 && t0 == "(export" && t2 == "(func" && t1 == "\"adapterAllocations\"" then
+        wcvLeadingInt t3
+      else sampleId
+    let (badSig, startInject) =
+      if nextMod == 1 && t0 == "(func" && @str.len nextSample > 0 && t1 == "(;" ++ nextSample ++ ";)" && @str.len nextAlloc > 0 then
+        if tLast != "i64)" then (true, false) else (false, true)
+      else (false, inject)
+    if badSig then
+      Err "adapterAllocations does not return i64"
+    else
+      let (nextInject, nextCount) =
+        if startInject && t0 != "(func" && t0 != "(local" then
+          let _ = @mutableBuffer.pushStr out "      i32.const 24\n"
+          let _ = @mutableBuffer.pushStr out "      i32.const 8\n"
+          let _ = @mutableBuffer.pushStr out "      i32.const 1\n"
+          let _ = @mutableBuffer.pushStr out "      i32.const 0\n"
+          let _ = @mutableBuffer.pushStr out ("      call " ++ nextAlloc ++ "\n")
+          let _ = @mutableBuffer.pushStr out "      drop\n"
+          (false, count + 1)
+        else (startInject, count)
+      let _ = @mutableBuffer.pushStr out line
+      let _ = @mutableBuffer.pushByte out 10
+      wcvInjectLeakLoop lines (i + 1) n nextMod nextAlloc nextSample nextInject nextCount out
+
+fn wcvInjectLeakWat : String -> Result String String
+fn wcvInjectLeakWat wat =
+  @mut.withLocalMut (\() ->
+    let lines = @str.split wat "\n"
+    let out = @mutableBuffer.new ()
+    match wcvInjectLeakLoop lines 0 (@list.len lines) 0 "" "" false 0 out with
+      | Err msg -> Err msg
+      | Ok _ -> Ok (@mutableBuffer.toString out))
+
+fn wcvCountWitImportsLoop : List String -> Int -> (Int, Int) -> (Int, Int)
+fn wcvCountWitImportsLoop lines i counts =
+  let (wasiCount, otherCount) = counts
+  if i < 0 || i >= @list.len lines then counts
+  else
+    let t = @str.trim (@list.at lines i)
+    if @str.startsWith t "import " then
+      if @str.startsWith t "import wasi:" && @str.contains t "@0.2.0" then
+        wcvCountWitImportsLoop lines (i + 1) (wasiCount + 1, otherCount)
+      else
+        wcvCountWitImportsLoop lines (i + 1) (wasiCount, otherCount + 1)
+    else
+      wcvCountWitImportsLoop lines (i + 1) counts
+
+fn wcvCheckPrintInvariants : List String -> Int -> Bool -> Int -> (Bool, Int)
+fn wcvCheckPrintInvariants lines i bad drops =
+  if i < 0 || i >= @list.len lines then (bad, drops)
+  else
+    let line = @list.at lines i
+    let nextBad = bad || @str.contains line "(import \"tky_host\""
+    let nextDrops = if @str.contains line "canon resource.drop" then drops + 1 else drops
+    wcvCheckPrintInvariants lines (i + 1) nextBad nextDrops
+
+fn wcvCopyIncludeFiles : String -> String -> List String -> Int -> Unit ! [IoError] with { Fs }
+fn wcvCopyIncludeFiles srcDir dstDir entries i =
+  if i < 0 || i >= @list.len entries then ()
+  else
+    let name = @list.at entries i
+    let src = srcDir ++ "/" ++ name
+    let _ =
+      if @fs.isDir src then ()
+      else @fs.writeBuffer (dstDir ++ "/" ++ name) (@fs.readBytes src)
+    wcvCopyIncludeFiles srcDir dstDir entries (i + 1)
+
+fn wcvAppendListsLoop : List String -> Int -> MutableArray String -> Unit with { Mut }
+fn wcvAppendListsLoop xs i out =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    wcvAppendListsLoop xs (i + 1) out
+
+fn wcvAppendLists : List String -> List String -> List String
+fn wcvAppendLists a b =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = wcvAppendListsLoop a 0 out
+    let _ = wcvAppendListsLoop b 0 out
+    @mutableArray.toList out)
+
+fn wcvRunEmitC :
+  String -> String -> String -> String -> String -> List String -> (Int, String, String) ! [IoError] with { Proc }
+fn wcvRunEmitC wasmtime work project stdDir modulePath extraArgs =
+  let base = [
+    "run",
+    "-W", "component-model=y,tail-call=y,simd=y,max-memory-size=4294967296,max-wasm-stack=16777216,async-stack-size=33554432",
+    "--dir", work ++ "/bridge::/bridge",
+    "--dir", project ++ "::/project",
+    "--dir", work ++ "::/out",
+    "--dir", stdDir ++ "::/std",
+    "--env", "TKY_STD_DIR=/std",
+    "--env", "TKY_TRIPLE=aarch64-unknown-linux-gnu",
+    "--env", "TKY_RT_INCLUDE_DIR=/bridge/include",
+    "--env", "TKY_RT_LIB_PATH=/bridge/lib/libtky_rt.a",
+    modulePath,
+    "emit-c"
+  ]
+  @proc.capture wasmtime (wcvAppendLists base extraArgs)
+
+fn wcvCheckArgs :
+  String -> String -> String -> String -> String -> MutableBuffer -> String -> List String -> Unit ! [IoError] with { Fs, Proc, Mut }
+fn wcvCheckArgs wasmtime work project stdDir modulePath refBytes label flagArgs =
+  let argsName = label ++ ".args"
+  let srcName = label ++ " output.c"
+  let argsPath = work ++ "/" ++ argsName
+  let srcPath = work ++ "/" ++ srcName
+  let emitArgs = wcvAppendLists flagArgs ["--emit-cc-args", "/out/" ++ argsName, "/project", "/out/" ++ srcName]
+  let (rc, out, err) = wcvRunEmitC wasmtime work project stdDir modulePath emitArgs
+  if rc != 0 then
+    raise (IoError { message = label ++ " emit-c failed: " ++ out ++ err })
+  else if not (@fs.exists srcPath) || not (wcvBuffersEqual refBytes (@fs.readBytes srcPath)) then
+    raise (IoError { message = label ++ " emit-c output differs from baseline" })
+  else
+    let lines = @str.split (@fs.readFile argsPath) "\n"
+    let required = ["-std=c11", "-I", "/bridge/include", "/out/" ++ srcName, "/bridge/lib/libtky_rt.a"]
+    let _ = wcvAssertAllLines lines required 0 label
+    if wcvHasForbiddenArg lines 0 then
+      raise (IoError { message = label ++ " cc args contain forbidden -O, -o, or @" })
+    else ()
+
+fn wcvAssertAllLines : List String -> List String -> Int -> String -> Unit ! [IoError]
+fn wcvAssertAllLines lines required i label =
+  if i < 0 || i >= @list.len required then ()
+  else
+    let need = @list.at required i
+    if not (wcvLineExact lines 0 need) then
+      raise (IoError { message = label ++ " cc args missing: " ++ need })
+    else wcvAssertAllLines lines required (i + 1) label
+
+test "WASI Command RC leak injection fails with PERCEUS RC LEAK live_allocations=1" =
+  let modulePath = @str.trim (@env.getOr "TKY_VERIFY_WASM_PATH" "")
+  let _ = @test.assertTrue (@str.len modulePath > 0)
+  let wasmtime = wcvResolveTool "TKY_WASMTIME" "wasmtime"
+  let wasmTools = wcvResolveTool "TKY_WASM_TOOLS" "wasm-tools"
+  let ok =
+    (
+      let tmp = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-leak-verify-XXXXXX")
+      let res =
+        (
+          let runFlags = ["run", "-W", "component-model=y,tail-call=y,simd=y,max-memory-size=4294967296"]
+          let (ctrlRc, _, ctrlErr) = @proc.capture wasmtime (wcvAppendLists runFlags [modulePath, "--help"])
+          if ctrlRc != 0 then raise (IoError { message = "control run failed: " ++ ctrlErr }) else ()
+          let controlWat = tmp ++ "/control.wat"
+          let leakWat = tmp ++ "/leak.wat"
+          let leakWasm = tmp ++ "/leak.wasm"
+          let (pRc, _, pErr) = @proc.capture wasmTools ["print", modulePath, "-o", controlWat]
+          if pRc != 0 then raise (IoError { message = "wasm-tools print failed: " ++ pErr }) else ()
+          match wcvInjectLeakWat (@fs.readFile controlWat) with
+            | Err msg -> raise (IoError { message = msg })
+            | Ok rewritten ->
+              let _ = @fs.writeFile leakWat rewritten
+              let (parseRc, _, parseErr) = @proc.capture wasmTools ["parse", leakWat, "-o", leakWasm]
+              if parseRc != 0 then raise (IoError { message = "wasm-tools parse failed: " ++ parseErr }) else ()
+              let (valRc, _, valErr) = @proc.capture wasmTools ["validate", leakWasm]
+              if valRc != 0 then raise (IoError { message = "wasm-tools validate failed: " ++ valErr }) else ()
+              let (leakRc, _, leakErr) = @proc.capture wasmtime (wcvAppendLists runFlags [leakWasm, "--help"])
+              if leakRc == 0 then raise (IoError { message = "Command succeeded with an outstanding RC allocation" })
+              else
+                let errLines = @str.split leakErr "\n"
+                if not (wcvLineExact errLines 0 "PERCEUS RC LEAK live_allocations=1") then
+                  raise (IoError { message = "expected exact PERCEUS RC LEAK live_allocations=1, got: " ++ leakErr })
+                else true
+        ) |> catch
+          | IoError { message } ->
+            let _ = wcvCleanup tmp
+            let _ = @test.fail message
+            false
+      let _ = wcvCleanup tmp
+      res
+    ) |> catch
+      | IoError { message } ->
+        let _ = @test.fail message
+        false
+  @test.assertTrue ok
+
+test "WASI Command passes wasm-tools validate, WASI 0.2 17/17 imports, emit-c, and darwin/linux cc args" =
+  let modulePath = @str.trim (@env.getOr "TKY_VERIFY_WASM_PATH" "")
+  let project = @str.trim (@env.getOr "TKY_VERIFY_WASM_PROJECT" "")
+  let stdDir = @str.trim (@env.getOr "TKY_STD_DIR" "")
+  let rtLib = @str.trim (@env.getOr "TKY_RT_LIB_PATH" "")
+  let rtInc = @str.trim (@env.getOr "TKY_RT_INCLUDE_DIR" "")
+  let _ = @test.assertTrue (@str.len modulePath > 0)
+  let _ = @test.assertTrue (@str.len project > 0)
+  let _ = @test.assertTrue (@str.len stdDir > 0)
+  let _ = @test.assertTrue (@str.len rtLib > 0)
+  let _ = @test.assertTrue (@str.len rtInc > 0)
+  let wasmtime = wcvResolveTool "TKY_WASMTIME" "wasmtime"
+  let wasmTools = wcvResolveTool "TKY_WASM_TOOLS" "wasm-tools"
+  let ok =
+    (
+      let work = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-wasm-verify-XXXXXX")
+      let res =
+        (
+          let (valRc, _, valErr) = @proc.capture wasmTools ["validate", modulePath]
+          if valRc != 0 then raise (IoError { message = "wasm-tools validate failed: " ++ valErr }) else ()
+          let (witRc, witOut, witErr) = @proc.capture wasmTools ["component", "wit", modulePath]
+          if witRc != 0 then raise (IoError { message = "wasm-tools component wit failed: " ++ witErr }) else ()
+          if not (@str.contains witOut "export wasi:cli/run@0.2.0") then
+            raise (IoError { message = "missing export wasi:cli/run@0.2.0" })
+          else ()
+          let (wasiImports, otherImports) = wcvCountWitImportsLoop (@str.split witOut "\n") 0 (0, 0)
+          if wasiImports != 17 || otherImports != 0 then
+            raise (IoError {
+              message = "expected strictly 17 WASI 0.2 imports and 0 other imports, got wasi="
+                ++ @int.toString wasiImports ++ " other=" ++ @int.toString otherImports
+            })
+          else ()
+          let (prRc, prOut, prErr) = @proc.capture wasmTools ["print", modulePath]
+          if prRc != 0 then raise (IoError { message = "wasm-tools print failed: " ++ prErr }) else ()
+          let (hasBadHost, drops) = wcvCheckPrintInvariants (@str.split prOut "\n") 0 false 0
+          if hasBadHost || drops == 0 then
+            raise (IoError { message = "component print invariant failed: badHost=" ++ (if hasBadHost then "true" else "false") ++ " drops=" ++ @int.toString drops })
+          else ()
+          let _ = @fs.mkdirAll (work ++ "/bridge/lib")
+          let _ = @fs.mkdirAll (work ++ "/bridge/include")
+          let _ = @fs.writeBuffer (work ++ "/bridge/lib/libtky_rt.a") (@fs.readBytes rtLib)
+          let _ = wcvCopyIncludeFiles rtInc (work ++ "/bridge/include") (@fs.listDir rtInc) 0
+          let (eRc, eOut, eErr) = wcvRunEmitC wasmtime work project stdDir modulePath ["/project", "/out/out.c"]
+          if eRc != 0 then raise (IoError { message = "baseline emit-c failed: " ++ eOut ++ eErr }) else ()
+          let outC = work ++ "/out.c"
+          let refBytes = @fs.readBytes outC
+          if @mutableBuffer.len refBytes == 0 then raise (IoError { message = "emitted out.c is empty" }) else ()
+          let _ = wcvCheckArgs wasmtime work project stdDir modulePath refBytes "darwin" ["--triple", "aarch64-apple-darwin"]
+          let _ = wcvCheckArgs wasmtime work project stdDir modulePath refBytes "linux" []
+          let linuxLines = @str.split (@fs.readFile (work ++ "/linux.args")) "\n"
+          let darwinLines = @str.split (@fs.readFile (work ++ "/darwin.args")) "\n"
+          let linuxOnly = ["-D_GNU_SOURCE", "-fPIC", "-Wl,-z,noexecstack", "-ldl"]
+          let _ = wcvAssertAllLines linuxLines linuxOnly 0 "linux"
+          let _ =
+            if wcvLineExact darwinLines 0 "-D_GNU_SOURCE"
+              || wcvLineExact darwinLines 0 "-fPIC"
+              || wcvLineExact darwinLines 0 "-Wl,-z,noexecstack"
+              || wcvLineExact darwinLines 0 "-ldl" then
+              raise (IoError { message = "darwin cc args unexpectedly contain Linux-only flag" })
+            else ()
+          if wcvCountLineExact linuxLines 0 "-fuse-ld=mold" 0 != 1 then
+            raise (IoError { message = "linux cc args must contain exactly one -fuse-ld=mold" })
+          else if wcvAnyStartsWith darwinLines 0 "-fuse-ld=" then
+            raise (IoError { message = "darwin cc args must not contain -fuse-ld=" })
+          else true
+        ) |> catch
+          | IoError { message } ->
+            let _ = wcvCleanup work
+            let _ = @test.fail message
+            false
+      let _ = wcvCleanup work
+      res
+    ) |> catch
+      | IoError { message } ->
+        let _ = @test.fail message
+        false
+  @test.assertTrue ok

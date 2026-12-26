@@ -2,15 +2,15 @@
 
 The compiler embeds a freestanding wasm32 module in
 `compiler/wasm_cm/command_adapter_bytes.tky`. Normal builds use this source
-directly. To regenerate it after editing `command_adapter.c`, install Python 3,
+directly. To regenerate it after editing `command_adapter.c`, install `tkyx`,
 Clang with the WebAssembly target, and wasm-ld with `--no-stack-first` support.
 The checked-in module was built with Clang 21.1.8 and the linker distributed
 with Rust 1.97.1. Other toolchain versions may produce different bytes.
 
-Run from the repository root with both tools on PATH.
+Run from `toolchain/` (or pass `toolchain/scripts/wasm_cm/generate_command_adapter.tkyx` from the repository root) with both tools on PATH.
 
 ```sh
-python3 scripts/wasm_cm/generate_command_adapter.py
+tkyx scripts/wasm_cm/generate_command_adapter.tkyx
 ```
 
 Set `CLANG` and `WASM_LD` to select specific executables. The linker places

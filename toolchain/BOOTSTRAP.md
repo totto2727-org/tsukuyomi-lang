@@ -65,11 +65,11 @@ Use compiler and sources from `d5837ecddda147cb75beb0deff1f0f2a28889e78`, the ma
 ```sh
 mkdir -p _build/wasm
 export TKY_STD_DIR="$PWD/std"
-"$TKY_BIN" build --no-cache --target wasm-cm cmd/tky_wasm -o _build/wasm/raw.wasm
-python3 "$TOOLS/toolchain/scripts/wasm_cm/optimize.py" _build/wasm/raw.wasm _build/wasm/candidate.wasm "$BINARYEN_133/bin/wasm-opt"
+TKY_WASM_OPT="$BINARYEN_133/bin/wasm-opt" "$TKY_BIN" build --no-cache --target wasm-cm --wasm-opt cmd/tky_wasm -o _build/wasm/candidate.wasm
 sha256sum _build/wasm/candidate.wasm
-bash "$TOOLS/toolchain/scripts/test_wasm_command_leak.sh" _build/wasm/candidate.wasm
-bash "$TOOLS/nix/verify-wasm.sh" _build/wasm/candidate.wasm "$PWD/examples/wasm_cm_demo/core_sync_app"
+TKY_VERIFY_WASM_PATH="$PWD/_build/wasm/candidate.wasm" \
+TKY_VERIFY_WASM_PROJECT="$PWD/examples/wasm_cm_demo/core_sync_app" \
+  "$TKY_BIN" test --no-sync --e2e "$TOOLS/toolchain/tests/wasm_command_verify"
 ```
 
 Set `TKY_RT_INCLUDE_DIR` and `TKY_RT_LIB_PATH` to the runtime headers and archive before verification.

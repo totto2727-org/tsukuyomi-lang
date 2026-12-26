@@ -1,6 +1,7 @@
 {
   lib,
   stdenv,
+  autoPatchelfHook,
   fetchurl,
   runCommand,
   nodejs,
@@ -8,7 +9,7 @@
   makeWrapper,
 }:
 let
-  # npm tarball integrity values from the former pnpm lock.
+  # npm tarball integrity values from the npm registry.
   unpack =
     name: version: hash:
     let
@@ -28,22 +29,24 @@ let
       x86_64-linux = "linux-x64-gnu";
     }
     .${stdenv.hostPlatform.system};
-  cli =
-    name: version: hash: bindings: extra:
-    runCommand "${name}-${version}"
-      {
-        nativeBuildInputs = [ makeWrapper ];
-        meta.mainProgram = name;
-      }
-      ''
-        ${unpack name version hash}
-        ${unpack "@${name}/binding-${platform}" version bindings.${platform}}
-        ${extra}
-        makeWrapper ${nodejs}/bin/node "$out/bin/${name}" \
-          ${lib.optionalString stdenv.hostPlatform.isLinux ''--prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath [ stdenv.cc.cc ]}"''} \
-          --add-flags "$out/node_modules/${name}/bin/${name}"
-        "$out/bin/${name}" --version
-      '';
+  vpVersion = "1.12.0";
+  oxfmtVersion = "0.84.0";
+  oxlintVersion = "1.99.0";
+  vpBindings = {
+    darwin-arm64 = "sha512-o0LryCQhmrpQZJtU15960PDJP4OWz534SjSA/o1OyQtMlPwlJE/ZUMmLGVA3MWIz8SOA/LyyAoNwq99yLTfGSg==";
+    linux-arm64-gnu = "sha512-Z39gdQq5m25c3KpuMzR75SILsevns+G0slRAQRTJWCy3B7b76uxKzL3C+oGpTTWNKBoKsUpTi/EwMJ9VGuy5pA==";
+    linux-x64-gnu = "sha512-nTWP6Gs6/qt2hamI5ZRSztic8mGSUOCN2T+IYYEh7cNWLGAChjnyWS1U1MvZlB3bXjf4gBcIM9cmSqTjnmafhw==";
+  };
+  oxfmtBindings = {
+    darwin-arm64 = "sha512-Li6F5nf6JPxnCf6+b8fpg4Ue8IX5kas7hCVHuGnecgFQNjtX3jbBrxSiJ30bn5w5VR+lwuTkypLDsyRMxCBaMw==";
+    linux-arm64-gnu = "sha512-vXxxMKxUKT6hppZ0NVbIL8vRKthDCrB96x4mI08QsQjmJQCuoEL0Habvl0CbtX7c/v5CVcpn8mmY6m/wJ4v1Fg==";
+    linux-x64-gnu = "sha512-s7kT/gcE/tpVxhYxWjTnzgGPW9P4pgI4e6bCf9pRq+hqtZdPy7mfn6+nzARz5LFFNZn4rD35E7Kz60yOfsp1MQ==";
+  };
+  oxlintBindings = {
+    darwin-arm64 = "sha512-nuVgl3QwGbQjRD10A776x0HVtJC7YlMQZO63IoGeCmKsxshb+hszANQBiVUUfzlV0wWewSyZGpor206uJziVHA==";
+    linux-arm64-gnu = "sha512-esHgJhagJBzHEqBS1H6Grg4TZrZ79TWxHG+Y66Sn45qsR4R0srjkzHwbdKwaQQ3qr/fn97/t3cKzVlb6hqdsrQ==";
+    linux-x64-gnu = "sha512-tSnRsPhvbpqkMc8fi9O85iQ2xZCqbhEruVs9yuXAASCeZUrzBImuDvqAR8AEDImdynDZlEQu0u0AAgJk0ADnnQ==";
+  };
 in
 {
   # nixpkgs installs the native module and CLI script without a bin link.
@@ -61,25 +64,68 @@ in
     + unpack "effect" "4.1.5"
       "sha512-xyR20KhQI0vg2gD8ILUSQRTTESEYJ0JKdP+QD8J37xbwPTqXRxFM/l0+vUVD9fuSvoYruoTqyt33C4FZv1s4TQ=="
   );
-  oxfmt =
-    cli "oxfmt" "0.83.0"
-      "sha512-adO1lpcbDm74FxJyBCbVUmYGP7I2mNYk+7nph3lcKVgmRklELS3x2dXVB0Os/tVN3DxY/13bWqGaXxRcKismSA=="
-      {
-        darwin-arm64 = "sha512-dobCsYvoc0pVY8c0I8MDZRbAnqmqThbCw4m+wOWjcP1syaPrPXtE9rSHeD101nPIB5N9YEUCnCpN2lLReh/xyA==";
-        linux-arm64-gnu = "sha512-RKiHnz+SS4st+OIWih1aUL167CVwtDgKC5qN79xorcthKS4CYU42m19kYHfXzTSDOiBBxcDs8e2KtgvTVRvd5g==";
-        linux-x64-gnu = "sha512-KRyITNuZN+l3ESj5YChrfEwquNz8Zio3dAXk2/Xo3/MGPc10HVjVbGXAt1GETTHBHDboKHx0oWLluEx26i4AuQ==";
-      }
-      (
-        unpack "tinypool" "2.2.0"
-          "sha512-jBrmx4lYmaC9k/mgPbylxs7kBUxHtD8256up+HjLaDFfXScKJQyil+SWXSvhAtT7XHo+yTVlpB81PGmHP8oLSQ=="
-      );
-  oxlint =
-    cli "oxlint" "1.98.0"
-      "sha512-k/3NgYWuZy5u6bTZ0vM5Wp3lFF31iu5fiUZ5VCLE6YtwOigHNg9+KNZpVTVpV5uhwloUAcwrbB5D+xpYmJ+aiQ=="
-      {
-        darwin-arm64 = "sha512-1BJPex6tudFE8Y6vsW8U1Iq3xBY1IjuNPpzd8oCfjAfuhiUkjcQibNgHcxZSNiex8dnaw8rr7XetxlbMIp+jQQ==";
-        linux-arm64-gnu = "sha512-zWr9H7hDK0NcjITzPjhiFzmnp7rbjrC+v3IAkw4j5FF5WY6IA6x3dFpFVq59SASSLCA5gE62LINAdZAKv+kzNA==";
-        linux-x64-gnu = "sha512-r6A3IyTU7U113qPuv/UsBexArktO8KUVk3ohboIi15H/IoxzjVgO45P+CAyBkv3cYqXBd/YMuJUd7JGkTLJmew==";
-      }
-      "";
+  vp = stdenv.mkDerivation {
+    pname = "vp";
+    version = vpVersion;
+    dontUnpack = true;
+    dontBuild = true;
+    dontStrip = true;
+    nativeBuildInputs = [
+      makeWrapper
+    ]
+    ++ lib.optionals stdenv.hostPlatform.isLinux [
+      autoPatchelfHook
+    ];
+    buildInputs = [
+      nodejs
+    ]
+    ++ lib.optionals stdenv.hostPlatform.isLinux [
+      stdenv.cc.cc.lib
+    ];
+    installPhase = ''
+      runHook preInstall
+      ${unpack "vite-plus" vpVersion "sha512-J0WhghI4/pbrmVAfdOOXcd7GdHJR2qyClgSLVPv/xY3OIw+vSmZ+WZctJTw2o2KMQfSvsSv1eFzHuR3q8vN+RA=="}
+      ${unpack "@voidzero-dev/vite-plus-${platform}" vpVersion vpBindings.${platform}}
+      ${unpack "oxfmt" oxfmtVersion "sha512-KqySqB7PaApbMHyfqV2b1k44MkNYgRB6SxHdA/kTFvZoe5a+5rMEy9ctAi6F9xPeNfMd8ZYqNwBj8LloSn1eww=="}
+      ${unpack "@oxfmt/binding-${platform}" oxfmtVersion oxfmtBindings.${platform}}
+      ${unpack "tinypool" "2.2.0" "sha512-jBrmx4lYmaC9k/mgPbylxs7kBUxHtD8256up+HjLaDFfXScKJQyil+SWXSvhAtT7XHo+yTVlpB81PGmHP8oLSQ=="}
+      ${unpack "oxlint" oxlintVersion "sha512-0zssG4TwCY0FtIsaSfanm4t/vPwb1jMhF0b58OMvQk/gwdC+Zexe3s074qfQrIGVN1sIORH0qNONfebafe9MqA=="}
+      ${unpack "@oxlint/binding-${platform}" oxlintVersion oxlintBindings.${platform}}
+      ${unpack "@oxlint/plugins" oxlintVersion "sha512-CjStYF1dca8eRftFH/oCDUCYSBOngmO191mve1OuDX4uPQKiHOHaG9zIeip1DTedkzXDyPfrQT5YuqLU0aalZw=="}
+      ${unpack "tsrs" "7.1.0" "sha512-6jCusprYTL125HEU/mbIkbNgGSz7WUCS5Hc6hWdRMffyNhJLOp/C0g83wl6To6woL+zIc7PKpHbMWSkQU+1DFA=="}
+      chmod +x \
+        "$out/node_modules/vite-plus/bin/vp" \
+        "$out/node_modules/oxfmt/bin/oxfmt" \
+        "$out/node_modules/oxlint/bin/oxlint"
+      if [ -d "$out/node_modules/vite-plus/templates" ]; then
+        find "$out/node_modules/vite-plus/templates" -type f -exec chmod a-x {} +
+      fi
+      makeWrapper ${nodejs}/bin/node "$out/bin/vp" \
+        --prefix PATH : "${lib.makeBinPath [ nodejs ]}" \
+        --add-flags "$out/node_modules/vite-plus/bin/vp"
+      runHook postInstall
+    '';
+    doInstallCheck = true;
+    installCheckPhase = ''
+      runHook preInstallCheck
+      smoke=$(mktemp -d)
+      HOME="$smoke/home" "$out/bin/vp" --version | grep -F "vp v${vpVersion}"
+      printf '{\n  "name": "vp-smoke",\n  "private": true\n}\n' > "$smoke/package.json"
+      printf 'export default {\n  fmt: { semi: false, singleQuote: true },\n  lint: {},\n}\n' > "$smoke/vite.config.mjs"
+      printf 'export const ok = 1\n' > "$smoke/ok.mjs"
+      (cd "$smoke" && HOME="$smoke/home" "$out/bin/vp" check --deny-warnings)
+      rm -rf "$smoke"
+      runHook postInstallCheck
+    '';
+    meta = {
+      description = "Vite+ (vp) JS/TS/JSON formatter and linter";
+      homepage = "https://viteplus.dev";
+      mainProgram = "vp";
+      platforms = [
+        "aarch64-darwin"
+        "aarch64-linux"
+        "x86_64-linux"
+      ];
+    };
+  };
 }

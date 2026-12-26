@@ -516,8 +516,8 @@ impl.Bind(ref.component("tky_optional_bridges")) {
         impl.glob("toolchain/crates/tky-ibex-bridge/**", "Optional JS/TS engine CapSec foreign ts staticlib bridge"),
     ]
     verified_by = [
-        impl.file("toolchain/tests/foreign_swift_kotlin_rt_check/run_swift_e2e.sh", "Swift 6.3 zero-copy IBSL v1 Slab, async throws, AppKit host, and live_allocations == 0 E2E"),
-        impl.file("toolchain/tests/foreign_swift_kotlin_rt_check/run_kotlin_e2e.sh", "Kotlin/JNI DirectByteBuffer Slab, pthread trampoline, Android view host, and live_allocations == 0 E2E"),
+        impl.file("toolchain/tests/foreign_swift_kotlin_rt_check/swift_e2e_test.tky", "Swift 6.3 zero-copy IBSL v1 Slab, async throws, AppKit host, and live_allocations == 0 E2E"),
+        impl.file("toolchain/tests/foreign_swift_kotlin_rt_check/kotlin_e2e_test.tky", "Kotlin/JNI DirectByteBuffer Slab, pthread trampoline, Android view host, and live_allocations == 0 E2E"),
         impl.file("toolchain/crates/tky-sqlite-bridge/src/lib.rs", "SQLite bridge unit and memory/file persistence tests"),
         impl.file("toolchain/crates/tky-compress-bridge/src/lib.rs", "flate2/zlib-rs, zstd, and brotli bridge unit, bomb-cap, and C-ABI tests"),
         impl.file("toolchain/crates/tky-tls-bridge/src/lib.rs", "rustls + HTTP/2 + loopback transport bridge unit and integration tests"),

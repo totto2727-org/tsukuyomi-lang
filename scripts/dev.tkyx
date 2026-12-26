@@ -1,0 +1,1491 @@
+#!/usr/bin/env tkyx
+---
+deps {
+  "repo_verify/planner" = { path = "../toolchain/tests/repo_verify/planner" }
+}
+import {
+  "repo_verify/planner" as @planner
+  "std/json" as @json
+  "std/result" as @result
+}
+---
+
+-- Workspace task orchestrator and isolated package runner.
+-- Invoked through the minimal pre-bootstrap shim scripts/dev.sh.
+
+-- ---- List / String Helpers ----
+
+fn dvPushStrs : MutableArray String -> List String -> Int -> Unit with { Mut }
+fn dvPushStrs dst src i =
+  if i < 0 || i >= @list.len src then ()
+  else
+    let _ = @mutableArray.push dst (@list.at src i)
+    dvPushStrs dst src (i + 1)
+
+fn dvPushPairs : MutableArray String -> List (String, String) -> Int -> Unit with { Mut }
+fn dvPushPairs dst pairs i =
+  if i < 0 || i >= @list.len pairs then ()
+  else
+    let (k, v) = @list.at pairs i
+    let _ = @mutableArray.push dst (k ++ "=" ++ v)
+    dvPushPairs dst pairs (i + 1)
+
+fn dvListHas : List String -> Int -> String -> Bool
+fn dvListHas xs i target =
+  if i < 0 || i >= @list.len xs then false
+  else if @list.at xs i == target then true
+  else dvListHas xs (i + 1) target
+
+fn dvListSlice : List String -> Int -> List String
+fn dvListSlice xs start =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = dvSliceLoop xs start (@list.len xs) out
+    @mutableArray.toList out)
+
+fn dvSliceLoop : List String -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn dvSliceLoop xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    dvSliceLoop xs (i + 1) n out
+
+fn dvUnique : List String -> List String
+fn dvUnique xs =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let seen : MutableSet String = @mutableSet.new ()
+    let _ = dvUniqueLoop xs 0 (@list.len xs) seen out
+    @mutableArray.toList out)
+
+fn dvUniqueLoop : List String -> Int -> Int -> MutableSet String -> MutableArray String -> Unit with { Mut }
+fn dvUniqueLoop xs i n seen out =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let item = @list.at xs i
+    let _ =
+      if @mutableSet.has seen item then ()
+      else
+        let _ = @mutableSet.add seen item
+        @mutableArray.push out item
+    dvUniqueLoop xs (i + 1) n seen out
+
+fn dvJoin : List String -> String -> String
+fn dvJoin xs sep =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = dvJoinLoop xs 0 (@list.len xs) sep buf
+    @mutableBuffer.toString buf)
+
+fn dvJoinLoop : List String -> Int -> Int -> String -> MutableBuffer -> Unit with { Mut }
+fn dvJoinLoop xs i n sep buf =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf sep else ()
+    let _ = @mutableBuffer.pushStr buf (@list.at xs i)
+    dvJoinLoop xs (i + 1) n sep buf
+
+fn dvReplaceSlash : String -> String
+fn dvReplaceSlash s =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = dvReplaceSlashLoop s 0 (@str.len s) buf
+    @mutableBuffer.toString buf)
+
+fn dvReplaceSlashLoop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn dvReplaceSlashLoop s i n buf =
+  if i < 0 || i >= n then ()
+  else
+    let b = @str.byteAtOr s i 0
+    let _ = @mutableBuffer.pushByte buf (if b == 47 then 45 else b)
+    dvReplaceSlashLoop s (i + 1) n buf
+
+fn dvShellQuote : String -> String
+fn dvShellQuote s =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushByte buf 39
+    let _ = dvShellQuoteLoop s 0 (@str.len s) buf
+    let _ = @mutableBuffer.pushByte buf 39
+    @mutableBuffer.toString buf)
+
+fn dvShellQuoteLoop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn dvShellQuoteLoop s i n buf =
+  if i < 0 || i >= n then ()
+  else
+    let b = @str.byteAtOr s i 0
+    let _ =
+      if b == 39 then @mutableBuffer.pushStr buf "'\\''"
+      else @mutableBuffer.pushByte buf b
+    dvShellQuoteLoop s (i + 1) n buf
+
+fn dvIsFile : String -> Bool with { Fs }
+fn dvIsFile p = @fs.exists p && not (@fs.isDir p)
+
+fn dvIsAsciiDigit : Int -> Bool
+fn dvIsAsciiDigit b = b >= 48 && b <= 57
+
+fn dvIsAllDigits : String -> Bool
+fn dvIsAllDigits s =
+  let n = @str.len s
+  n > 0 && dvAllDigitsLoop s 0 n
+
+fn dvAllDigitsLoop : String -> Int -> Int -> Bool
+fn dvAllDigitsLoop s i n =
+  if i >= n then true
+  else dvIsAsciiDigit (@str.byteAtOr s i (-1)) && dvAllDigitsLoop s (i + 1) n
+
+fn dvIsPkgSegStart : Int -> Bool
+fn dvIsPkgSegStart b =
+  (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+
+fn dvIsPkgSegChar : Int -> Bool
+fn dvIsPkgSegChar b = dvIsPkgSegStart b || b == 45
+
+fn dvIsValidPackagePath : String -> Bool
+fn dvIsValidPackagePath s =
+  let n = @str.len s
+  if n == 0 then false
+  else dvPkgPathLoop s 0 n true
+
+fn dvPkgPathLoop : String -> Int -> Int -> Bool -> Bool
+fn dvPkgPathLoop s i n segStart =
+  if i >= n then not segStart
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 47 then
+      if segStart then false else dvPkgPathLoop s (i + 1) n true
+    else if segStart then
+      if dvIsPkgSegStart b then dvPkgPathLoop s (i + 1) n false else false
+    else
+      if dvIsPkgSegChar b then dvPkgPathLoop s (i + 1) n false else false
+
+fn dvDirname : String -> String
+fn dvDirname p =
+  let idx = dvLastSlash p (@str.len p - 1)
+  if idx < 0 then "."
+  else if idx == 0 then "/"
+  else @str.sliceClamped p 0 idx
+
+fn dvLastSlash : String -> Int -> Int
+fn dvLastSlash p i =
+  if i < 0 then -1
+  else if @str.byteAtOr p i 0 == 47 then i
+  else dvLastSlash p (i - 1)
+
+fn dvRelpathFromToolchain : String -> String
+fn dvRelpathFromToolchain target =
+  if @str.startsWith target "toolchain/" then @str.sliceClamped target 10 (@str.len target)
+  else "../" ++ target
+
+fn dvSplitChar : String -> Int -> List String
+fn dvSplitChar s sep =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = dvSplitCharLoop s 0 (@str.len s) 0 sep out
+    @mutableArray.toList out)
+
+fn dvSplitCharLoop : String -> Int -> Int -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn dvSplitCharLoop s i n start sep out =
+  if i >= n then
+    let _ = @mutableArray.push out (@str.sliceClamped s start i)
+    ()
+  else if @str.byteAtOr s i (-1) == sep then
+    let _ = @mutableArray.push out (@str.sliceClamped s start i)
+    dvSplitCharLoop s (i + 1) n (i + 1) sep out
+  else
+    dvSplitCharLoop s (i + 1) n start sep out
+
+fn dvSplitLines : String -> List String
+fn dvSplitLines raw =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = dvSplitLinesLoop raw 0 (@str.len raw) 0 out
+    @mutableArray.toList out)
+
+fn dvSplitLinesLoop : String -> Int -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn dvSplitLinesLoop raw i n start out =
+  if i >= n then
+    if i > start then @mutableArray.push out (@str.sliceClamped raw start i) else ()
+  else if @str.byteAtOr raw i (-1) == 10 then
+    let end = if i > start && @str.byteAtOr raw (i - 1) (-1) == 13 then i - 1 else i
+    let _ = @mutableArray.push out (@str.sliceClamped raw start end)
+    dvSplitLinesLoop raw (i + 1) n (i + 1) out
+  else
+    dvSplitLinesLoop raw (i + 1) n start out
+
+-- ---- Environment Map & Subprocess Helpers ----
+
+fn dvLoadEnvMap : Unit -> Map String String with { Env }
+fn dvLoadEnvMap () =
+  let entries = @env.entries ()
+  @mut.withLocalMut (\() ->
+    let m : MutableMap String String = @mutableMap.new ()
+    let _ = dvLoadEnvLoop entries 0 m
+    @mutableMap.toMap m)
+
+fn dvLoadEnvLoop : List String -> Int -> MutableMap String String -> Unit with { Mut }
+fn dvLoadEnvLoop entries i m =
+  if i < 0 || i >= @list.len entries then ()
+  else
+    let entry = @list.at entries i
+    let eq = dvFirstByte entry 0 (@str.len entry) 61
+    let _ =
+      if eq > 0 then
+        let k = @str.sliceClamped entry 0 eq
+        let v = @str.sliceClamped entry (eq + 1) (@str.len entry)
+        @mutableMap.set m k v
+      else ()
+    dvLoadEnvLoop entries (i + 1) m
+
+fn dvFirstByte : String -> Int -> Int -> Int -> Int
+fn dvFirstByte s i n target =
+  if i >= n then -1
+  else if @str.byteAtOr s i (-1) == target then i
+  else dvFirstByte s (i + 1) n target
+
+fn dvEnvGet : Map String String -> String -> String
+fn dvEnvGet env k = @map.getOr env k ""
+
+fn dvEnvHas : Map String String -> String -> Bool
+fn dvEnvHas env k = @map.has env k
+
+fn dvEnvSet : (Map String String, Map String String) -> String -> String -> (Map String String, Map String String)
+fn dvEnvSet st k v =
+  let (env, ov) = st
+  (@map.set env k v, @map.set ov k v)
+
+fn dvResolveRelOv : (Map String String, Map String String) -> String -> String -> (Map String String, Map String String)
+fn dvResolveRelOv st callerPwd key =
+  let (env, _) = st
+  let v = dvEnvGet env key
+  if @str.len v == 0 || @str.startsWith v "/" then st
+  else dvEnvSet st key (callerPwd ++ "/" ++ v)
+
+fn dvResolveAllCallerPaths : Map String String -> String -> (Map String String, Map String String)
+fn dvResolveAllCallerPaths env0 callerPwd =
+  let keys = [
+    "TKY_TEST_BATCH_LOG_DIR", "TKY_VERIFY_RUN_DIR",
+    "TKY_PACKAGE_LANES", "TKY_PACKAGE_COMPILER", "TKY_PACKAGE_FIXED_PLAN", "TKY_PACKAGE_TIMINGS",
+    "TKY_CACHE_DIR", "TKYX_CACHE_DIR", "TKY_BOOTSTRAP_CLI", "TKY_COMMAND_SEED",
+    "TKY_BIN", "TKYX_BIN",
+    "TKY_NATIVE_LIB_DIR", "TKY_RT_INCLUDE_DIR", "TKY_RT_LIB_PATH",
+    "TKY_IBEX_BRIDGE_DIR", "TKY_IBEX_SOURCE"
+  ]
+  dvResolveKeysLoop (env0, @map.empty ()) callerPwd keys 0
+
+fn dvResolveKeysLoop : (Map String String, Map String String) -> String -> List String -> Int -> (Map String String, Map String String)
+fn dvResolveKeysLoop st callerPwd keys i =
+  if i < 0 || i >= @list.len keys then st
+  else dvResolveKeysLoop (dvResolveRelOv st callerPwd (@list.at keys i)) callerPwd keys (i + 1)
+
+fn dvEnvOverrides : Map String String -> List (String, String)
+fn dvEnvOverrides env =
+  let keys = @map.keys env
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = dvEnvPairsLoop env keys 0 out
+    @mutableArray.toList out)
+
+fn dvEnvPairsLoop : Map String String -> List String -> Int -> MutableArray (String, String) -> Unit with { Mut }
+fn dvEnvPairsLoop env keys i out =
+  if i < 0 || i >= @list.len keys then ()
+  else
+    let k = @list.at keys i
+    let _ = @mutableArray.push out (k, @map.getOr env k "")
+    dvEnvPairsLoop env keys (i + 1) out
+
+fn dvRunIn : String -> List (String, String) -> String -> List String -> Int ! [IoError] with { Proc }
+fn dvRunIn cwd envPairs prog args =
+  let script = "cd \"$1\" || exit 1; shift; while [ \"$1\" != \"--\" ]; do export \"$1\"; shift; done; shift; exec \"$@\""
+  let argv =
+    @mut.withLocalMut (\() ->
+      let a = @mutableArray.fromList ["-c", script, "_", cwd]
+      let _ = dvPushPairs a envPairs 0
+      let _ = @mutableArray.push a "--"
+      let _ = @mutableArray.push a prog
+      let _ = dvPushStrs a args 0
+      @mutableArray.toList a)
+  @proc.run "sh" argv
+
+fn dvRunToLog : String -> String -> List (String, String) -> String -> List String -> Int ! [IoError] with { Proc }
+fn dvRunToLog cwd logPath envPairs prog args =
+  let script = "cd \"$1\" || exit 1; shift; log=\"$1\"; shift; while [ \"$1\" != \"--\" ]; do export \"$1\"; shift; done; shift; exec \"$@\" >> \"$log\" 2>&1"
+  let argv =
+    @mut.withLocalMut (\() ->
+      let a = @mutableArray.fromList ["-c", script, "_", cwd, logPath]
+      let _ = dvPushPairs a envPairs 0
+      let _ = @mutableArray.push a "--"
+      let _ = @mutableArray.push a prog
+      let _ = dvPushStrs a args 0
+      @mutableArray.toList a)
+  @proc.run "sh" argv
+
+fn dvRealpath : String -> String ! [IoError] with { Proc }
+fn dvRealpath p =
+  let (rc, out, err) = @proc.capture "sh" ["-c", "cd \"$1\" && pwd -P", "_", p]
+  if rc != 0 then raise (IoError { message = "cannot resolve directory " ++ p ++ ": " ++ @str.trim err })
+  else @str.trim out
+
+fn dvIsSymlink : String -> Bool with { Proc }
+fn dvIsSymlink p =
+  let (rc, _, _) =
+    (@proc.capture "sh" ["-c", "test -L \"$1\"", "_", p])
+      |> catch
+        | IoError { message = _ } -> (1, "", "")
+  rc == 0
+
+fn dvIsExecutable : String -> Bool with { Proc }
+fn dvIsExecutable p =
+  if @str.len p == 0 then false
+  else
+    let (rc, _, _) =
+      (@proc.capture "sh" ["-c", "test -x \"$1\"", "_", p])
+        |> catch
+          | IoError { message = _ } -> (1, "", "")
+    rc == 0
+
+fn dvHasCmd : String -> Bool with { Proc }
+fn dvHasCmd name =
+  let (rc, _, _) =
+    (@proc.capture "sh" ["-c", "command -v \"$1\" >/dev/null 2>&1", "_", name])
+      |> catch
+        | IoError { message = _ } -> (1, "", "")
+  rc == 0
+
+fn dvCopyExec : String -> String -> Unit ! [IoError] with { Fs }
+fn dvCopyExec src dst =
+  if @fs.exists dst then raise (IoError { message = "refusing to overwrite existing lane compiler: " ++ dst })
+  else
+    let bytes = @fs.readBytes src
+    let ok = @fs.writeBytes dst bytes
+    if not ok then raise (IoError { message = "failed to write " ++ dst })
+    else @fs.chmod dst 493
+
+fn dvAppendFile : String -> String -> Unit ! [IoError] with { Fs, Mut }
+fn dvAppendFile path text =
+  let buf = @mutableBuffer.fromString text
+  let ok = @fs.appendBytes path buf
+  if not ok then raise (IoError { message = "failed to append " ++ path }) else ()
+
+fn dvMustRun : String -> List (String, String) -> String -> List String -> Unit ! [IoError] with { Proc }
+fn dvMustRun cwd envPairs prog args =
+  let rc = dvRunIn cwd envPairs prog args
+  if rc != 0 then @sys.exit rc else ()
+
+fn dvUnameS : Unit -> String with { Proc }
+fn dvUnameS () =
+  let (rc, out, _) =
+    (@proc.capture "uname" ["-s"])
+      |> catch
+        | IoError { message = _ } -> (1, "", "")
+  if rc == 0 then @str.trim out else ""
+
+fn dvRunTkyTests : String -> List (String, String) -> String -> List String -> Unit ! [IoError] with { Proc }
+fn dvRunTkyTests root envPairs target extraFlags =
+  let script =
+    "cd \"$1\" || exit 1; shift; "
+      ++ "log=$(mktemp \"$PWD/_build/test-stderr.XXXXXXXX\") || exit 1; "
+      ++ "trap 'rm -f \"$log\"' EXIT; "
+      ++ "target=\"$1\"; shift; "
+      ++ "{ tky test \"$@\" --timings --no-sync \"$target\" 2>&1 1>&3 | tee \"$log\" >&2; } 3>&1; "
+      ++ "rc=$?; if [ $rc -ne 0 ]; then exit $rc; fi; "
+      ++ "if grep -Fq 'PERCEUS RC LEAK' \"$log\"; then exit 1; fi"
+  let args =
+    @mut.withLocalMut (\() ->
+      let a = @mutableArray.fromList ["-euo", "pipefail", "-c", script, "_", root ++ "/toolchain", target]
+      let _ = dvPushStrs a extraFlags 0
+      @mutableArray.toList a)
+  let rc = dvRunIn root envPairs "bash" args
+  if rc != 0 then @sys.exit rc else ()
+
+fn dvRecordTestCli : Map String String -> Unit with { Fs, Proc, Mut }
+fn dvRecordTestCli env =
+  let runDir = dvEnvGet env "TKY_VERIFY_RUN_DIR"
+  let batchDir = dvEnvGet env "TKY_TEST_BATCH_LOG_DIR"
+  if @str.len runDir == 0 || runDir != batchDir then ()
+  else
+    let tkyBin = dvEnvGet env "TKY_BIN"
+    let hashLine =
+      let (rc1, out1, _) =
+        (@proc.capture "sh" ["-c", "if command -v sha256sum >/dev/null 2>&1; then sha256sum \"$1\"; elif command -v shasum >/dev/null 2>&1; then shasum -a 256 \"$1\"; else echo \"$1\"; fi", "_", tkyBin])
+          |> catch
+            | IoError { message = _ } -> (1, tkyBin ++ "\n", "")
+      if rc1 == 0 then out1 else tkyBin ++ "\n"
+    (dvAppendFile (runDir ++ "/run.txt") ("compiler " ++ hashLine))
+      |> catch
+        | IoError { message = _ } -> ()
+
+-- ---- Linux CPU Affinity Parsing ----
+
+fn dvParseCpusAllowed : String -> List Int
+fn dvParseCpusAllowed raw =
+  let lines = dvSplitLines raw
+  dvParseCpusLines lines 0
+
+fn dvParseCpusLines : List String -> Int -> List Int
+fn dvParseCpusLines lines i =
+  if i < 0 || i >= @list.len lines then []
+  else
+    let line = @list.at lines i
+    if @str.startsWith line "Cpus_allowed_list:" then
+      let rhs = @str.trim (@str.sliceClamped line 18 (@str.len line))
+      dvExpandCpuRanges rhs
+    else dvParseCpusLines lines (i + 1)
+
+fn dvExpandCpuRanges : String -> List Int
+fn dvExpandCpuRanges spec =
+  let parts = dvSplitChar spec 44
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = dvExpandCpuParts parts 0 out
+    @mutableArray.toList out)
+
+fn dvExpandCpuParts : List String -> Int -> MutableArray Int -> Unit with { Mut }
+fn dvExpandCpuParts parts i out =
+  if i < 0 || i >= @list.len parts then ()
+  else
+    let part = @str.trim (@list.at parts i)
+    let _ =
+      if @str.len part == 0 then ()
+      else
+        let dash = dvFirstByte part 0 (@str.len part) 45
+        if dash < 0 then
+          @mutableArray.push out (@str.parseIntOr part 0)
+        else
+          let lo = @str.parseIntOr (@str.sliceClamped part 0 dash) 0
+          let hi = @str.parseIntOr (@str.sliceClamped part (dash + 1) (@str.len part)) lo
+          dvPushRange out lo hi
+    dvExpandCpuParts parts (i + 1) out
+
+fn dvPushRange : MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn dvPushRange out cur hi =
+  if cur > hi then ()
+  else
+    let _ = @mutableArray.push out cur
+    dvPushRange out (cur + 1) hi
+
+fn dvCpuSliceStr : List Int -> Int -> Int -> String
+fn dvCpuSliceStr cpus start count =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = dvCpuSliceLoop cpus start (start + count) out
+    dvJoin (@mutableArray.toList out) ",")
+
+fn dvCpuSliceLoop : List Int -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn dvCpuSliceLoop cpus i stop out =
+  if i < 0 || i >= stop || i >= @list.len cpus then ()
+  else
+    let _ = @mutableArray.push out (@int.toString (@list.at cpus i))
+    dvCpuSliceLoop cpus (i + 1) stop out
+
+-- ---- Isolated Package Lanes ----
+
+fn dvListNumericLanes : String -> List String ! [IoError] with { Fs }
+fn dvListNumericLanes root =
+  let entries = @fs.listDir root
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = dvFilterNumericLanes entries 0 out
+    let sorted = dvSortStrings (@mutableArray.toList out)
+    sorted)
+
+fn dvFilterNumericLanes : List String -> Int -> MutableArray String -> Unit with { Mut }
+fn dvFilterNumericLanes entries i out =
+  if i < 0 || i >= @list.len entries then ()
+  else
+    let name = @list.at entries i
+    let _ = if dvIsAllDigits name then @mutableArray.push out name else ()
+    dvFilterNumericLanes entries (i + 1) out
+
+fn dvInsertSorted : String -> List String -> List String
+fn dvInsertSorted x xs =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = dvInsertSortedLoop x xs 0 (@list.len xs) false out
+    @mutableArray.toList out)
+
+fn dvInsertSortedLoop : String -> List String -> Int -> Int -> Bool -> MutableArray String -> Unit with { Mut }
+fn dvInsertSortedLoop x xs i n inserted out =
+  if i < 0 || i >= n || i >= @list.len xs then
+    if inserted then () else @mutableArray.push out x
+  else
+    let h = @list.at xs i
+    if not inserted && x <= h then
+      let _ = @mutableArray.push out x
+      let _ = @mutableArray.push out h
+      dvInsertSortedLoop x xs (i + 1) n true out
+    else
+      let _ = @mutableArray.push out h
+      dvInsertSortedLoop x xs (i + 1) n inserted out
+
+fn dvSortStrings : List String -> List String
+fn dvSortStrings xs = dvSortStringsLoop xs 0 (@list.len xs) []
+
+fn dvSortStringsLoop : List String -> Int -> Int -> List String -> List String
+fn dvSortStringsLoop xs i n acc =
+  if i < 0 || i >= n || i >= @list.len xs then acc
+  else dvSortStringsLoop xs (i + 1) n (dvInsertSorted (@list.at xs i) acc)
+
+fn dvLoadTimingsCost : String -> Map String Int ! [IoError] with { Fs }
+fn dvLoadTimingsCost path =
+  if @str.len path == 0 then @map.empty ()
+  else
+    let raw = @fs.readFile path
+    let lines = dvSplitLines raw
+    @mut.withLocalMut (\() ->
+      let m : MutableMap String Int = @mutableMap.new ()
+      let _ = dvTimingsLoop lines 0 m
+      @mutableMap.toMap m)
+
+fn dvTimingsLoop : List String -> Int -> MutableMap String Int -> Unit with { Mut }
+fn dvTimingsLoop lines i m =
+  if i < 0 || i >= @list.len lines then ()
+  else
+    let line = @list.at lines i
+    let _ =
+      if @str.len line == 0 then ()
+      else
+        let cols = dvSplitChar line 9
+        if @list.len cols >= 4 then
+          let name = @list.at cols 0
+          let dash = dvFirstByte name 0 (@str.len name) 45
+          if dash > 0 then
+            let kind = @str.sliceClamped name 0 dash
+            let label = @str.sliceClamped name (dash + 1) (@str.len name)
+            if kind == "check" || kind == "test" then
+              let secs = @str.parseIntOr (@list.at cols 3) 0
+              @mutableMap.set m label (@mutableMap.getOr m label 0 + secs)
+            else ()
+          else ()
+        else ()
+    dvTimingsLoop lines (i + 1) m
+
+fn dvSortByCostDesc : List String -> Map String Int -> List String
+fn dvSortByCostDesc targets cost = dvSortByCostLoop targets 0 (@list.len targets) cost []
+
+fn dvSortByCostLoop : List String -> Int -> Int -> Map String Int -> List String -> List String
+fn dvSortByCostLoop targets i n cost acc =
+  if i < 0 || i >= n || i >= @list.len targets then acc
+  else dvSortByCostLoop targets (i + 1) n cost (dvInsertByCostDesc (@list.at targets i) acc cost)
+
+fn dvInsertByCostDesc : String -> List String -> Map String Int -> List String
+fn dvInsertByCostDesc x xs cost =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = dvInsertByCostLoop x xs 0 (@list.len xs) cost false out
+    @mutableArray.toList out)
+
+fn dvInsertByCostLoop : String -> List String -> Int -> Int -> Map String Int -> Bool -> MutableArray String -> Unit with { Mut }
+fn dvInsertByCostLoop x xs i n cost inserted out =
+  if i < 0 || i >= n || i >= @list.len xs then
+    if inserted then () else @mutableArray.push out x
+  else
+    let h = @list.at xs i
+    let cx = @map.getOr cost (dvReplaceSlash x) 0
+    let ch = @map.getOr cost (dvReplaceSlash h) 0
+    if not inserted && cx > ch then
+      let _ = @mutableArray.push out x
+      let _ = @mutableArray.push out h
+      dvInsertByCostLoop x xs (i + 1) n cost true out
+    else
+      let _ = @mutableArray.push out h
+      dvInsertByCostLoop x xs (i + 1) n cost inserted out
+
+fn dvLoadFixedPlan : String -> List String -> List String -> Map String String ! [IoError] with { Fs }
+fn dvLoadFixedPlan path laneNames targets =
+  if @str.len path == 0 then @map.empty ()
+  else
+    let raw = @fs.readFile path
+    let lines = dvSplitLines raw
+    let fixed =
+      @mut.withLocalMut (\() ->
+        let m : MutableMap String String = @mutableMap.new ()
+        let _ = dvFixedPlanLoop lines 0 laneNames m
+        @mutableMap.toMap m)
+    if @map.len fixed != @list.len targets || not (dvAllKeysPresent fixed targets 0) then
+      raise (IoError { message = "Fixed package assignment must cover exactly the requested targets" })
+    else fixed
+
+fn dvFixedPlanLoop : List String -> Int -> List String -> MutableMap String String -> Unit ! [IoError] with { Mut }
+fn dvFixedPlanLoop lines i laneNames m =
+  if i < 0 || i >= @list.len lines then ()
+  else
+    let line = @list.at lines i
+    let _ =
+      if @str.len line == 0 then ()
+      else
+        let cols = dvSplitChar line 9
+        if @list.len cols != 2 then
+          raise (IoError { message = "Invalid fixed package assignment" })
+        else
+          let lane = @list.at cols 0
+          let target = @list.at cols 1
+          if @mutableMap.has m target || not (dvListHas laneNames 0 lane) then
+            raise (IoError { message = "Invalid fixed package assignment" })
+          else
+            @mutableMap.set m target lane
+    dvFixedPlanLoop lines (i + 1) laneNames m
+
+fn dvAllKeysPresent : Map String String -> List String -> Int -> Bool
+fn dvAllKeysPresent m keys i =
+  if i < 0 || i >= @list.len keys then true
+  else @map.has m (@list.at keys i) && dvAllKeysPresent m keys (i + 1)
+
+fn dvScanOutputStats : String -> Int -> (Int, Bool)
+fn dvScanOutputStats raw offset =
+  let slice = @str.sliceClamped raw offset (@str.len raw)
+  let lines = dvSplitLines slice
+  dvScanLines lines 0 0 false
+
+fn dvScanLines : List String -> Int -> Int -> Bool -> (Int, Bool)
+fn dvScanLines lines i count leak =
+  if i < 0 || i >= @list.len lines then (count, leak)
+  else
+    let line = @list.at lines i
+    let c2 = if @str.startsWith line "PASS " then count + 1 else count
+    let l2 = leak || @str.contains line "PERCEUS RC LEAK"
+    dvScanLines lines (i + 1) c2 l2
+
+fn dvValidateLanes : String -> List String -> List String -> String -> Unit ! [IoError] with { Fs, Proc }
+fn dvValidateLanes root laneNames targets cwd =
+  let _ =
+    if @list.len laneNames == 0 || root == cwd then
+      raise (IoError { message = "Expected numbered private package lanes" })
+    else ()
+  dvValidateLanesLoop root laneNames 0 targets cwd (@set.empty ())
+
+fn dvValidateLanesLoop : String -> List String -> Int -> List String -> String -> Set String -> Unit ! [IoError] with { Fs, Proc }
+fn dvValidateLanesLoop root laneNames i targets cwd seen =
+  if i < 0 || i >= @list.len laneNames then ()
+  else
+    let lane = root ++ "/" ++ @list.at laneNames i
+    let srcDir = lane ++ "/src"
+    let realSrc = dvRealpath srcDir
+    let nextSeen =
+      if @set.has seen realSrc || realSrc == cwd then
+        raise (IoError { message = "Package lanes must have independent sources" })
+      else
+        @set.add seen realSrc
+    let toolchain = realSrc ++ "/toolchain"
+    let _ =
+      if realSrc != srcDir || dvIsSymlink toolchain || not (dvIsFile (toolchain ++ "/tky.mod"))
+        || dvIsSymlink (toolchain ++ "/_build") || dvIsSymlink (toolchain ++ "/_build/bin")
+        || not (dvAllTargetPkgsExist realSrc targets 0) then
+        raise (IoError { message = "Invalid package checkout: " ++ lane })
+      else ()
+    dvValidateLanesLoop root laneNames (i + 1) targets cwd nextSeen
+
+fn dvAllTargetPkgsExist : String -> List String -> Int -> Bool with { Fs }
+fn dvAllTargetPkgsExist src targets i =
+  if i < 0 || i >= @list.len targets then true
+  else dvIsFile (src ++ "/" ++ @list.at targets i ++ "/tky.pkg") && dvAllTargetPkgsExist src targets (i + 1)
+
+fn dvPrepareLanes : String -> List String -> Map String String -> Map String String -> List (String, String, String, Map String String, String) ! [IoError] with { Fs, Proc }
+fn dvPrepareLanes root laneNames baseEnv baseOv =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = dvPrepareLanesLoop root laneNames baseEnv baseOv 0 out
+    @mutableArray.toList out)
+
+fn dvPrepareLanesLoop : String -> List String -> Map String String -> Map String String -> Int -> MutableArray (String, String, String, Map String String, String) -> Unit ! [IoError] with { Fs, Proc, Mut }
+fn dvPrepareLanesLoop root laneNames baseEnv baseOv i out =
+  if i < 0 || i >= @list.len laneNames then ()
+  else
+    let laneName = @list.at laneNames i
+    let lane = root ++ "/" ++ laneName
+    let src = lane ++ "/src/toolchain"
+    let privateDir = lane ++ "/run"
+    let tmp = privateDir ++ "/tmp"
+    let _ = @fs.mkdirAll privateDir
+    let _ = @fs.chmod privateDir 448
+    let _ = @fs.mkdirAll tmp
+    let binary = src ++ "/_build/bin/tky"
+    let _ = @fs.mkdirAll (src ++ "/_build/bin")
+    let _ = dvCopyExec (dvEnvGet baseEnv "TKY_BIN") binary
+    let o1 = @map.set baseOv "TKY_REPO_ROOT" src
+    let o2 = @map.set o1 "TKY_STD_DIR" (src ++ "/std")
+    let o3 = @map.set o2 "TKY_BIN" binary
+    let o4 = @map.set o3 "PATH" (src ++ "/_build/bin:" ++ dvEnvGet baseEnv "PATH")
+    let o5 = @map.set o4 "TKY_CACHE_DIR" (privateDir ++ "/cache")
+    let o6 = @map.set o5 "TKYX_CACHE_DIR" (privateDir ++ "/tkyx")
+    let o7 = @map.set o6 "XDG_CACHE_HOME" (privateDir ++ "/xdg")
+    let o8 = @map.set o7 "TMPDIR" tmp
+    let o9 = @map.set o8 "TMP" tmp
+    let laneOv = @map.set o9 "TEMP" tmp
+    let _ = @mutableArray.push out (laneName, src, binary, laneOv, privateDir)
+    dvPrepareLanesLoop root laneNames baseEnv baseOv (i + 1) out
+
+record LaneResult {
+  target : String,
+  lane : String,
+  logPath : String,
+  startNs : Int,
+  endNs : Int,
+  rc : Int,
+  hasInterval : Bool
+}
+
+fn dvIsolatedPackages : String -> (Map String String, Map String String) -> List String -> Unit ! [IoError] with { Fs, Proc, Io, Clock, Mut, Async }
+fn dvIsolatedPackages cwd st rawTargets =
+  let (env, ov) = st
+  let lanesRoot = dvRealpath (dvEnvGet env "TKY_PACKAGE_LANES")
+  let targets = dvUnique rawTargets
+  let laneNames = dvListNumericLanes lanesRoot
+  let _ = dvValidateLanes lanesRoot laneNames targets cwd
+  let cost = dvLoadTimingsCost (dvEnvGet env "TKY_PACKAGE_TIMINGS")
+  let orderedTargets = dvSortByCostDesc targets cost
+  let fixed = dvLoadFixedPlan (dvEnvGet env "TKY_PACKAGE_FIXED_PLAN") laneNames targets
+  let jobs = @str.parseIntOr (dvEnvGet env "TKY_JOBS") 1
+  let cpus =
+    if @fs.exists "/proc/self/status" then
+      let parsed = dvParseCpusAllowed (@fs.readFile "/proc/self/status")
+      let _ =
+        if jobs < 1 || jobs * @list.len laneNames > @list.len parsed then
+          raise (IoError { message = "Insufficient CPUs for package lanes" })
+        else ()
+      parsed
+    else []
+  let hasTaskset = @list.len cpus > 0 && dvHasCmd "taskset"
+  let logsDir = lanesRoot ++ "/results"
+  let _ = @fs.mkdirAll logsDir
+  let _ = @fs.chmod logsDir 448
+  let runOv1 = @map.set ov "TKY_JOBS" (@int.toString jobs)
+  let runOv = @map.set runOv1 "RAYON_NUM_THREADS" (@int.toString jobs)
+  let prepared = dvPrepareLanes lanesRoot laneNames env runOv
+  let mu = @semaphore.make 1
+  let nextIdx = @ref.new 0
+  let failure = @ref.new 0
+  let epochMs = @clock.nowMs ()
+  let thunksMut = @mutableArray.new ()
+  let _ = dvMakeLaneThunksLoop prepared 0 orderedTargets targets logsDir env mu nextIdx failure epochMs cpus jobs hasTaskset thunksMut
+  let thunks = @mutableArray.toList thunksMut
+  let laneLists = @fiber.all thunks
+  let wallNs = (@clock.nowMs () - epochMs) * 1000000
+  let finalFail = @ref.get failure
+  let started : MutableMap String String = @mutableMap.new ()
+  let intervalStartNs : MutableMap String Int = @mutableMap.new ()
+  let intervalEndNs : MutableMap String Int = @mutableMap.new ()
+  let intervalLane : MutableMap String String = @mutableMap.new ()
+  let intervalRc : MutableMap String Int = @mutableMap.new ()
+  let _ = dvMergeLaneLists laneLists 0 started intervalStartNs intervalEndNs intervalLane intervalRc
+  let targetsMut : MutableMap String @json.JsonValue = @mutableMap.new ()
+  let _ = dvBuildIntervalMap orderedTargets 0 intervalLane intervalStartNs intervalEndNs intervalRc targetsMut
+  let targetsObj = @mutableMap.toMap targetsMut
+  let report0 : Map String @json.JsonValue = @map.empty ()
+  let lanesJson = @json.JArray (@array.map (\s -> @json.JString s) (@array.fromList laneNames))
+  let r1 = @map.set report0 "jobs_per_lane" (@json.JInt jobs)
+  let r2 = @map.set r1 "lanes" lanesJson
+  let r3 = @map.set r2 "targets" (@json.JObject targetsObj)
+  let r4 = @map.set r3 "wall_ns" (@json.JInt wallNs)
+  let report1 = @map.set r4 "exit_code" (@json.JInt finalFail)
+  let report2 =
+    if @map.len fixed > 0 && finalFail == 0 && @map.len targetsObj == @list.len targets then
+      let ends : MutableMap String Int = @mutableMap.new ()
+      let _ = dvInitLaneEnds laneNames 0 ends
+      let _ = dvAccumFixedEnds targets 0 fixed intervalStartNs intervalEndNs ends
+      let out : MutableMap String @json.JsonValue = @mutableMap.new ()
+      let _ = dvIntsToJsonMap laneNames 0 ends out
+      @map.set report1 "estimated_fixed_lane_ns" (@json.JObject (@mutableMap.toMap out))
+    else report1
+  let _ = @fs.writeFile (logsDir ++ "/timing.json") (@json.stringifyPretty 2 (@json.JObject report2) ++ "\n")
+  let _ = dvReplayStartedTargets targets 0 started
+  if finalFail != 0 then @sys.exit finalFail else ()
+
+fn dvMergeLaneLists :
+  List (List LaneResult) -> Int -> MutableMap String String -> MutableMap String Int -> MutableMap String Int -> MutableMap String String -> MutableMap String Int -> Unit with { Mut }
+fn dvMergeLaneLists lists i started startNs endNs laneMap rcMap =
+  if i < 0 || i >= @list.len lists then ()
+  else
+    let _ = dvMergeLaneResults (@list.at lists i) 0 started startNs endNs laneMap rcMap
+    dvMergeLaneLists lists (i + 1) started startNs endNs laneMap rcMap
+
+fn dvMergeLaneResults :
+  List LaneResult -> Int -> MutableMap String String -> MutableMap String Int -> MutableMap String Int -> MutableMap String String -> MutableMap String Int -> Unit with { Mut }
+fn dvMergeLaneResults items i started startNs endNs laneMap rcMap =
+  if i < 0 || i >= @list.len items then ()
+  else
+    let r = @list.at items i
+    let _ = @mutableMap.set started r.target r.logPath
+    let _ = @mutableMap.set startNs r.target r.startNs
+    let _ =
+      if r.hasInterval then
+        let _ = @mutableMap.set laneMap r.target r.lane
+        let _ = @mutableMap.set endNs r.target r.endNs
+        @mutableMap.set rcMap r.target r.rc
+      else ()
+    dvMergeLaneResults items (i + 1) started startNs endNs laneMap rcMap
+
+fn dvMakeLaneThunksLoop :
+  List (String, String, String, Map String String, String) -> Int -> List String -> List String ->
+  String -> Map String String -> Semaphore -> Ref -> Ref ->
+  Int -> List Int -> Int -> Bool ->
+  MutableArray (Unit -> List LaneResult with { Fs, Proc, Io, Clock, Mut, Async }) -> Unit with { Mut }
+fn dvMakeLaneThunksLoop prepared i orderedTargets targets logsDir baseEnv mu nextIdx failure epochMs cpus jobs hasTaskset out =
+  if i < 0 || i >= @list.len prepared then ()
+  else
+    let item = @list.at prepared i
+    let cpuArg = if hasTaskset then dvCpuSliceStr cpus (i * jobs) jobs else ""
+    let thunk : Unit -> List LaneResult with { Fs, Proc, Io, Clock, Mut, Async } = \() ->
+      dvRunLaneWorker item cpuArg orderedTargets targets logsDir baseEnv mu nextIdx failure epochMs []
+    let _ = @mutableArray.push out thunk
+    dvMakeLaneThunksLoop prepared (i + 1) orderedTargets targets logsDir baseEnv mu nextIdx failure epochMs cpus jobs hasTaskset out
+
+fn dvTargetIndex : List String -> Int -> String -> Int
+fn dvTargetIndex targets i target =
+  if i < 0 || i >= @list.len targets then 0
+  else if @list.at targets i == target then i
+  else dvTargetIndex targets (i + 1) target
+
+fn dvAppendLaneResult : List LaneResult -> LaneResult -> List LaneResult
+fn dvAppendLaneResult xs item =
+  @mut.withLocalMut (\() ->
+    let a = @mutableArray.fromList xs
+    let _ = @mutableArray.push a item
+    @mutableArray.toList a)
+
+fn dvRunLaneWorker :
+  (String, String, String, Map String String, String) -> String -> List String -> List String ->
+  String -> Map String String -> Semaphore -> Ref -> Ref -> Int -> List LaneResult ->
+  List LaneResult with { Fs, Proc, Io, Clock, Mut, Async }
+fn dvRunLaneWorker item cpuArg orderedTargets targets logsDir baseEnv mu nextIdx failure epochMs acc =
+  let (laneName, src, binary, laneEnv0, privateDir) = item
+  let claim =
+    @semaphore.withPermits mu 1 (\() ->
+      if @ref.get failure != 0 then ("", 0)
+      else
+        let idx = @ref.get nextIdx
+        if idx < 0 || idx >= @list.len orderedTargets then ("", 0)
+        else
+          let _ = @ref.set nextIdx (idx + 1)
+          (@list.at orderedTargets idx, (@clock.nowMs () - epochMs) * 1000000))
+  let (claimTarget, claimedNs) = claim
+  if @str.len claimTarget == 0 then acc
+  else
+    let tIdx = dvTargetIndex targets 0 claimTarget
+    let logPath = logsDir ++ "/" ++ @int.toString tIdx
+    let pkg = dvRelpathFromToolchain claimTarget
+    let verifyRunDir = dvEnvGet baseEnv "TKY_VERIFY_RUN_DIR"
+    let hasBatchEnv = dvEnvHas baseEnv "TKY_TEST_BATCH_LOG_DIR"
+    let laneEnv =
+      if not hasBatchEnv || @str.len verifyRunDir > 0 then
+        let evRoot = if @str.len verifyRunDir > 0 then verifyRunDir else privateDir
+        let evDir = evRoot ++ "/target-" ++ @int.toString tIdx
+        let _ = (@fs.mkdirAll evDir) |> catch | IoError { message = _ } -> ()
+        let _ = (@fs.chmod evDir 448) |> catch | IoError { message = _ } -> ()
+        @map.set laneEnv0 "TKY_TEST_BATCH_LOG_DIR" evDir
+      else laneEnv0
+    let (stepOk, endNsVal, lastRc, hasIv) =
+      (
+        let envPairs = dvEnvOverrides laneEnv
+        let steps = [["check", "--timings", pkg], ["test", "--no-sync", "--timings", pkg]]
+        let (eNs, rcVal, gotIv) = dvRunLaneSteps src binary cpuArg logPath privateDir envPairs claimTarget steps 0 mu failure epochMs
+        (true, eNs, rcVal, gotIv)
+      ) |> catch
+        | IoError { message } ->
+          let _ =
+            @semaphore.withPermits mu 1 (\() ->
+              let _ = if @ref.get failure == 0 then @ref.set failure 1 else ()
+              ())
+          let _ = @io.eprintln ("lane error on " ++ claimTarget ++ ": " ++ message)
+          (false, (@clock.nowMs () - epochMs) * 1000000, 1, false)
+    let nextAcc = dvAppendLaneResult acc (LaneResult {
+      target = claimTarget,
+      lane = laneName,
+      logPath = logPath,
+      startNs = claimedNs,
+      endNs = endNsVal,
+      rc = lastRc,
+      hasInterval = hasIv
+    })
+    if stepOk then
+      dvRunLaneWorker item cpuArg orderedTargets targets logsDir baseEnv mu nextIdx failure epochMs nextAcc
+    else nextAcc
+
+fn dvRunLaneSteps :
+  String -> String -> String -> String -> String -> List (String, String) -> String ->
+  List (List String) -> Int -> Semaphore -> Ref -> Int ->
+  (Int, Int, Bool) ! [IoError] with { Fs, Proc, Clock, Mut, Async }
+fn dvRunLaneSteps src binary cpuArg logPath privateDir envPairs target steps i mu failure epochMs =
+  if i < 0 || i >= @list.len steps then (0, 0, false)
+  else
+    let args = @list.at steps i
+    let kind = @list.getOr args 0 ""
+    let offset =
+      if @fs.exists logPath then @str.len (@fs.readFile logPath) else 0
+    let beginS = @clock.nowMs () / 1000
+    let rc0 =
+      if @str.len cpuArg > 0 then
+        let wrapped =
+          @mut.withLocalMut (\() ->
+            let a = @mutableArray.fromList ["-c", cpuArg, binary]
+            let _ = dvPushStrs a args 0
+            @mutableArray.toList a)
+        dvRunToLog src logPath envPairs "taskset" wrapped
+      else
+        dvRunToLog src logPath envPairs binary args
+    let _ =
+      if rc0 != 0 then
+        @semaphore.withPermits mu 1 (\() ->
+          let _ = if @ref.get failure == 0 then @ref.set failure rc0 else ()
+          ())
+      else ()
+    let endS = @clock.nowMs () / 1000
+    let fullLog = if @fs.exists logPath then @fs.readFile logPath else ""
+    let (count, leak) = dvScanOutputStats fullLog offset
+    let rc = if leak then 88 else rc0
+    let row = kind ++ "-" ++ dvReplaceSlash target ++ "\t" ++ @int.toString rc ++ "\t" ++ @int.toString count ++ "\t" ++ @int.toString (endS - beginS) ++ "\t" ++ @int.toString beginS ++ "\t" ++ @int.toString endS ++ "\n"
+    let _ = dvAppendFile (privateDir ++ "/summary.tsv") row
+    if rc != 0 then
+      let _ =
+        @semaphore.withPermits mu 1 (\() ->
+          let _ = if @ref.get failure == 0 then @ref.set failure rc else ()
+          ())
+      ((@clock.nowMs () - epochMs) * 1000000, rc, true)
+    else if kind == "test" then
+      ((@clock.nowMs () - epochMs) * 1000000, rc, true)
+    else
+      dvRunLaneSteps src binary cpuArg logPath privateDir envPairs target steps (i + 1) mu failure epochMs
+
+fn dvBuildIntervalMap : List String -> Int -> MutableMap String String -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String @json.JsonValue -> Unit with { Mut }
+fn dvBuildIntervalMap targets i laneMap startNs endNs rcMap out =
+  if i < 0 || i >= @list.len targets then ()
+  else
+    let t = @list.at targets i
+    let _ =
+      if @mutableMap.has rcMap t then
+        let obj0 : Map String @json.JsonValue = @map.empty ()
+        let obj1 = @map.set obj0 "lane" (@json.JString (@mutableMap.getOr laneMap t ""))
+        let obj2 = @map.set obj1 "start_ns" (@json.JInt (@mutableMap.getOr startNs t 0))
+        let obj3 = @map.set obj2 "end_ns" (@json.JInt (@mutableMap.getOr endNs t 0))
+        let obj = @map.set obj3 "rc" (@json.JInt (@mutableMap.getOr rcMap t 0))
+        @mutableMap.set out t (@json.JObject obj)
+      else ()
+    dvBuildIntervalMap targets (i + 1) laneMap startNs endNs rcMap out
+
+fn dvInitLaneEnds : List String -> Int -> MutableMap String Int -> Unit with { Mut }
+fn dvInitLaneEnds lanes i ends =
+  if i < 0 || i >= @list.len lanes then ()
+  else
+    let _ = @mutableMap.set ends (@list.at lanes i) 0
+    dvInitLaneEnds lanes (i + 1) ends
+
+fn dvAccumFixedEnds : List String -> Int -> Map String String -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn dvAccumFixedEnds targets i fixed startNs endNs ends =
+  if i < 0 || i >= @list.len targets then ()
+  else
+    let t = @list.at targets i
+    let lane = @map.getOr fixed t ""
+    let dur = @mutableMap.getOr endNs t 0 - @mutableMap.getOr startNs t 0
+    let _ = @mutableMap.set ends lane (@mutableMap.getOr ends lane 0 + dur)
+    dvAccumFixedEnds targets (i + 1) fixed startNs endNs ends
+
+fn dvIntsToJsonMap : List String -> Int -> MutableMap String Int -> MutableMap String @json.JsonValue -> Unit with { Mut }
+fn dvIntsToJsonMap keys i src out =
+  if i < 0 || i >= @list.len keys then ()
+  else
+    let k = @list.at keys i
+    let _ = @mutableMap.set out k (@json.JInt (@mutableMap.getOr src k 0))
+    dvIntsToJsonMap keys (i + 1) src out
+
+fn dvReplayStartedTargets : List String -> Int -> MutableMap String String -> Unit ! [IoError] with { Fs, Io, Mut }
+fn dvReplayStartedTargets targets i started =
+  if i < 0 || i >= @list.len targets then ()
+  else
+    let t = @list.at targets i
+    let _ =
+      if @mutableMap.has started t then
+        let _ = @io.println ("==> " ++ t)
+        let lp = @mutableMap.getOr started t ""
+        if @fs.exists lp then
+          let content = @fs.readFile lp
+          if @str.len content > 0 then @io.print content else ()
+        else ()
+      else ()
+    dvReplayStartedTargets targets (i + 1) started
+
+-- ---- Task Runner ----
+
+fn dvSelectShell : List String -> Int -> Int -> String -> @result.Result String String
+fn dvSelectShell tasks i total shell =
+  if i < 0 || i >= total || i >= @list.len tasks then @result.Ok shell
+  else
+    let task = @list.at tasks i
+    if task == "check-js" || task == "fmt-js" || task == "check-ael" || task == "setup-js" || task == "fix" then
+      dvSelectShell tasks (i + 1) total shell
+    else if task == "test-e2e" || task == "workspace-test" || task == "test" || task == "test-tky"
+      || task == "ci" || task == "ci-tky" || task == "demo-kotlin" || task == "demo-swift" then
+      dvSelectShell tasks (i + 1) total "ci"
+    else if task == "test-e2e-vm" || task == "docs-deploy" then
+      if total != 1 then @result.Err ("Run " ++ task ++ " separately")
+      else @result.Ok (if task == "docs-deploy" then "deploy" else "vm")
+    else
+      let next = if shell == "tools" then "default" else shell
+      dvSelectShell tasks (i + 1) total next
+
+fn dvShellSatisfied : String -> String -> Bool
+fn dvShellSatisfied current wanted =
+  current == wanted
+    || (current == "default" && wanted == "tools")
+    || (current == "ci" && (wanted == "default" || wanted == "tools"))
+
+fn dvRunTask : String -> String -> List String -> Set String -> (Map String String, Map String String) -> ((Map String String, Map String String), Set String) ! [IoError] with { Fs, Proc, Io, Clock, Mut, Async }
+fn dvRunTask task root extra completed st =
+  if @set.has completed task then (st, completed)
+  else
+    let _ = @io.println ("==> " ++ task)
+    let (env, ov) = st
+    let envPairs = dvEnvOverrides ov
+    let (nextSt, doneAfter) =
+      match task with
+        | "packages" ->
+          let _ =
+            if @list.len extra == 0 then
+              let _ = @io.eprintln "Run packages separately"
+              @sys.exit 2
+            else ()
+          let lanes = dvEnvGet env "TKY_PACKAGE_LANES"
+          let comp = dvEnvGet env "TKY_PACKAGE_COMPILER"
+          let s1 =
+            if @str.len lanes > 0 && @str.len comp > 0 then
+              if not (dvIsExecutable comp) then
+                raise (IoError { message = "Package compiler is not executable: " ++ comp })
+              else dvEnvSet st "TKY_BIN" comp
+            else
+              let _ = dvMustRun (root ++ "/toolchain") envPairs "bash" ["../scripts/dev-cli.sh", "compiler-only"]
+              dvEnvSet st "TKY_BIN" (root ++ "/toolchain/_build/bin/tky")
+          let (e1, ov1) = s1
+          let _ = dvRecordTestCli e1
+          if @str.len lanes > 0 then
+            let _ = dvIsolatedPackages root s1 extra
+            (s1, completed)
+          else
+            let tkyBin = dvEnvGet e1 "TKY_BIN"
+            let e1Pairs = dvEnvOverrides ov1
+            let done1 = dvRunLocalPackages root tkyBin e1Pairs extra 0 completed
+            (s1, done1)
+        | "dev" ->
+          let _ = dvMustRun (root ++ "/toolchain") envPairs "bash" ["../scripts/dev-cli.sh"]
+          let s1 = dvEnvSet st "TKY_BIN" (root ++ "/toolchain/_build/bin/tky")
+          let (e1, _) = s1
+          let _ = dvRecordTestCli e1
+          (s1, completed)
+        | "setup-js" ->
+          let _ = @fs.mkdirAll (root ++ "/node_modules/@noble")
+          let needNoble = not (@fs.exists (root ++ "/node_modules/@noble/hashes")) && not (dvIsSymlink (root ++ "/node_modules/@noble/hashes"))
+          let needEffect = not (@fs.exists (root ++ "/node_modules/effect")) && not (dvIsSymlink (root ++ "/node_modules/effect"))
+          let _ =
+            if needNoble || needEffect then
+              let effectEntry = dvEnvGet env "TKY_EFFECT_ENTRY"
+              if @str.len effectEntry == 0 then
+                raise (IoError { message = "TKY_EFFECT_ENTRY is unset" })
+              else
+                let effectDir = dvDirname (dvDirname effectEntry)
+                let nobleDir = dvDirname effectDir ++ "/@noble/hashes"
+                let _ = if needNoble then dvMustRun root envPairs "ln" ["-s", nobleDir, "node_modules/@noble/hashes"] else ()
+                if needEffect then dvMustRun root envPairs "ln" ["-s", effectDir, "node_modules/effect"] else ()
+            else ()
+          let checkJs =
+            "import { readFileSync } from \"node:fs\"; "
+              ++ "import { expand } from \"@noble/hashes/hkdf.js\"; "
+              ++ "if (typeof expand !== \"function\") throw Error(\"Expected @noble/hashes HKDF expand\"); "
+              ++ "import { Effect } from \"effect\"; "
+              ++ "const pkg = JSON.parse(readFileSync(\"node_modules/effect/package.json\", \"utf8\")); "
+              ++ "if (pkg.version !== \"4.1.5\" || !Effect) throw Error(\"Expected effect 4.1.5 in node_modules\");"
+          let _ = dvMustRun root envPairs "node" ["--input-type=module", "-e", checkJs]
+          (st, completed)
+        | "check-js" ->
+          let (s1, d1) = dvRunTask "setup-js" root extra completed st
+          let (_, ov1) = s1
+          let ep = dvEnvOverrides ov1
+          let _ = dvMustRun root ep "vp" ["check", "--deny-warnings"]
+          let _ = dvMustRun root ep "node" ["--test", "docs/site/site_target.test.mjs", "toolchain/std/vscode/launch_policy.test.mjs"]
+          (s1, d1)
+        | "fix" ->
+          let (s1, d1) = dvRunTask "setup-js" root extra completed st
+          let (_, ov1) = s1
+          let _ = dvMustRun root (dvEnvOverrides ov1) "vp" ["check", "--fix", "--deny-warnings"]
+          (s1, d1)
+        | "fmt-js" ->
+          let (s1, d1) = dvRunTask "setup-js" root extra completed st
+          let (_, ov1) = s1
+          let _ = dvMustRun root (dvEnvOverrides ov1) "vp" ["check", "--fix", "--deny-warnings"]
+          (s1, d1)
+        | "check-ael" ->
+          let (_, ov1) = dvEnvSet st "AEL_NO_DAEMON" "1"
+          let _ = dvMustRun root (dvEnvOverrides ov1) "ael" ["check"]
+          (st, completed)
+        | "test-compat" ->
+          let (s1, d1) = dvRunTask "dev" root extra completed st
+          let (_, ov1) = s1
+          let _ = dvRunTkyTests root (dvEnvOverrides ov1) "../docs/compatibility/slug" []
+          (s1, d1)
+        | "check-compat" ->
+          let (s1, d1) = dvRunTask "dev" root extra completed st
+          let (_, ov1) = s1
+          let _ = dvMustRun root (dvEnvOverrides ov1) "tkyx" ["docs/compatibility/gen_compatibility_docs.tkyx", "--check"]
+          (s1, d1)
+        | "check-tky" ->
+          let (s1, d1) = dvRunTask "dev" root extra completed st
+          let (_, ov1) = s1
+          let ep = dvEnvOverrides ov1
+          let _ = dvMustRun (root ++ "/toolchain") ep "tky" ["check", "."]
+          let _ = dvMustRun (root ++ "/toolchain") ep "tkyx" ["scripts/test.tkyx", "--help"]
+          (s1, d1)
+        | "check-prove" ->
+          let (s1, d1) = dvRunTask "dev" root extra completed st
+          let (_, ov1) = s1
+          let ep = dvEnvOverrides ov1
+          let _ = dvMustRun root ep "fsl-testgen" ["plugin-check", "fsl-testgen-target-tky"]
+          let _ = dvMustRun (root ++ "/toolchain") ep "tky" ["prove", "--no-sync", "."]
+          let _ = dvMustRun (root ++ "/toolchain") ep "tky" ["prove", "--no-sync", "std/ui"]
+          let _ = dvMustRun (root ++ "/toolchain") ep "tky" ["prove", "--no-sync", "../examples/advanced_demo"]
+          (s1, d1)
+        | "ibex-source" ->
+          let _ = @fs.mkdirAll (root ++ "/toolchain/_build")
+          let ibexSrc = dvEnvGet env "TKY_IBEX_SOURCE"
+          let _ =
+            if @str.len ibexSrc == 0 then
+              raise (IoError { message = "TKY_IBEX_SOURCE is unset" })
+            else ()
+          let _ =
+            if not (@fs.exists (root ++ "/toolchain/_build/ibex")) && not (dvIsSymlink (root ++ "/toolchain/_build/ibex")) then
+              dvMustRun root envPairs "ln" ["-s", ibexSrc, "toolchain/_build/ibex"]
+            else ()
+          (st, completed)
+        | "workspace-test" ->
+          let (s1, d1) = dvRunTask "dev" root extra completed st
+          let (s2, d2) = dvRunTask "setup-js" root extra d1 s1
+          let (s3, d3) = dvRunTask "ibex-source" root extra d2 s2
+          let ciDone = if @set.has d3 "ci" then "1" else "0"
+          let s4a = dvEnvSet s3 "TKY_CI_DONE" ciDone
+          let (_, ov4) = dvEnvSet s4a "TKY_WORKSPACE_TEST" "1"
+          let _ = dvMustRun (root ++ "/toolchain") (dvEnvOverrides ov4) "tkyx" ["scripts/test.tkyx"]
+          (s3, d3)
+        | "check-rust" ->
+          let (s1, d1) = dvRunTask "ibex-source" root extra completed st
+          let (_, ov1) = s1
+          let ep = dvEnvOverrides ov1
+          let _ = dvMustRun (root ++ "/toolchain") ep "cargo" ["fmt", "--all", "--", "--check"]
+          let _ = dvMustRun (root ++ "/toolchain") ep "cargo" ["clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings", "-D", "unused", "-D", "dead_code"]
+          let _ = dvMustRun (root ++ "/toolchain") ep "cargo" ["clippy", "--locked", "--manifest-path", "crates/tky-ibex-bridge/Cargo.toml", "--all-targets", "--", "-D", "warnings", "-D", "unused", "-D", "dead_code"]
+          (s1, d1)
+        | "test-rust" ->
+          let (s1, d1) = dvRunTask "check-rust" root extra completed st
+          let (_, ov1) = s1
+          let ep = dvEnvOverrides ov1
+          let _ = dvMustRun (root ++ "/toolchain") ep "cargo" ["test", "--locked", "--workspace"]
+          let _ = dvRunCargoBridgeTests (root ++ "/toolchain") ep ["compress", "sqlite", "clipboard", "tls", "ui-layout", "wasmtime", "ibex", "unkernel"] 0 []
+          (s1, d1)
+        | "demo-advanced" -> dvRunDemo "advanced" root extra completed st
+        | "demo-ibex" -> dvRunDemo "ibex" root extra completed st
+        | "demo-kotlin" -> dvRunDemo "kotlin" root extra completed st
+        | "demo-go" -> dvRunDemo "go" root extra completed st
+        | "demo-swift" -> dvRunDemo "swift" root extra completed st
+        | "test-tky" ->
+          let (s1, d1) = dvRunTask "check-tky" root extra completed st
+          let (s2, d2) = dvRunTask "setup-js" root extra d1 s1
+          let (_, ov2) = s2
+          let ep = dvEnvOverrides ov2
+          let _ = dvRunTkyTests root ep "." []
+          let _ = dvRunTkyTests root ep "tests/repo_verify" []
+          (s2, d2)
+        | "test-e2e" ->
+          let (s1, d1) = dvRunTask "dev" root extra completed st
+          let (s2, d2) = dvRunTask "setup-js" root extra d1 s1
+          let (s3, d3) = dvRunTask "ibex-source" root extra d2 s2
+          let (_, ov3) = s3
+          let ep = dvEnvOverrides ov3
+          let _ = dvMustRun (root ++ "/toolchain") ep "tkyx" ["scripts/e2e_host_qa.tkyx", "--help"]
+          let _ = dvMustRun (root ++ "/toolchain") ep "tkyx" ["scripts/e2e_vm_qa.tkyx", "--help"]
+          let (s4, d4) = dvRunTask "check-compat" root extra d3 s3
+          let (_, ov4) = s4
+          let ep4 = dvEnvOverrides ov4
+          let _ = dvRunTkyTests root ep4 "." ["--e2e"]
+          let _ = dvRunTkyTests root ep4 "tests/repo_verify" ["--e2e"]
+          let _ = dvRunTkyTests root ep4 "tests/bridge_replay" ["--e2e"]
+          let _ = dvRunE2eTargets root ep4 [
+            "../projects/cli/tdu",
+            "../projects/cli/tfd",
+            "../examples/sandbox_demo",
+            "../examples/domain_sql_ai_demo",
+            "../examples/domain_sql_ai_demo/wasm"
+          ] 0
+          let _ = dvRunCargoBridgeTests (root ++ "/toolchain") ep4 ["tls", "clipboard", "crypto"] 0 ["--features", "e2e"]
+          let _ = dvMustRun (root ++ "/toolchain") ep4 "node" ["../projects/vscode/test/verify_vscode_ext.mjs"]
+          let (s5, d5) = dvRunTask "demo-advanced" root extra d4 s4
+          let (s6, d6) = dvRunTask "demo-ibex" root extra d5 s5
+          let (s7, d7) = dvRunTask "demo-go" root extra d6 s6
+          let (s8, d8) = dvRunTask "demo-kotlin" root extra d7 s7
+          let (s9, d9) =
+            if dvUnameS () == "Darwin" then
+              dvRunTask "demo-swift" root extra d8 s8
+            else (s8, d8)
+          let (_, ov9) = s9
+          let ep9 = dvEnvOverrides ov9
+          let _ = dvRunTkyTests root ep9 "tests/foreign_swift_kotlin_rt_check" ["--e2e"]
+          let _ = dvRunTkyTests root ep9 "tests/demo_e2e" ["--e2e"]
+          let _ = dvRunTkyTests root ep9 "tests/foreign_go_demo" ["--e2e"]
+          (s9, d9)
+        | "check" -> dvRunSeq ["check-js", "check-rust", "check-tky", "check-prove", "check-ael", "test-compat"] 0 root extra completed st
+        | "test" -> dvRunSeq ["test-rust", "test-tky"] 0 root extra completed st
+        | "ci-tky" -> dvRunSeq ["check-js", "check-ael", "test-compat", "check-prove", "test-tky"] 0 root extra completed st
+        | "ci" -> dvRunSeq ["check", "test"] 0 root extra completed st
+        | "docs-api" ->
+          let (s1, d1) = dvRunTask "dev" root extra completed st
+          let (e1, ov1) = s1
+          let prefix = dvEnvGet e1 "TKY_DOC_PREFIX"
+          let pfx = if @str.len prefix > 0 then prefix else "/api"
+          let fmt = dvEnvGet e1 "TKY_DOC_URL_FORMAT"
+          let urlFmt = if @str.len fmt > 0 then fmt else "clean"
+          let _ = dvMustRun (root ++ "/toolchain") (dvEnvOverrides ov1) "tky" ["doc", "--html", "--url-format", urlFmt, "--include-std", "--package", "std/", "--mount-prefix", pfx, "--out", "../docs/site/_site" ++ pfx, "."]
+          (s1, d1)
+        | "docs-build" ->
+          let (s1, d1) = dvRunTask "dev" root extra completed st
+          let (s2, d2) = dvRunTask "setup-js" root extra d1 s1
+          let (_, ov2) = s2
+          let ep = dvEnvOverrides ov2
+          let _ = (@fs.removeAll (root ++ "/docs/site/_site")) |> catch | IoError { message = _ } -> ()
+          let _ = dvMustRun root ep "tky" ["build", "--target", "web", "--emit-js", "docs/site/search"]
+          let (_, docOv) = dvEnvSet s2 "TKY_DOC_WORKSPACE" "."
+          let _ = dvMustRun (root ++ "/toolchain") (dvEnvOverrides docOv) "tky" ["run", "--backend", "c", "cmd/docs_site", "--", "../docs/site"]
+          let _ = dvMustRun root ep "node" ["docs/site/search/verify.mjs"]
+          let _ = dvMustRun root ep "node" ["docs/site/verify_docs_site.mjs"]
+          (s2, d2)
+        | "docs-deploy" ->
+          let (s1, d1) = dvRunTask "docs-build" root extra completed st
+          let (_, ov1) = s1
+          let args =
+            @mut.withLocalMut (\() ->
+              let a = @mutableArray.fromList ["deploy", "--config", "docs/site/wrangler.jsonc"]
+              let _ = dvPushStrs a extra 0
+              @mutableArray.toList a)
+          let _ = dvMustRun root (dvEnvOverrides ov1) "wrangler" args
+          (s1, d1)
+        | "test-e2e-snapshot" ->
+          let _ = dvMustRun (root ++ "/toolchain") envPairs "cargo" ["test", "--locked", "--manifest-path", "crates/tky-unkernel-bridge/Cargo.toml", "--lib", "--features", "e2e", "live_vm_snapshot_save_load_exec_file_and_isolation"]
+          (st, completed)
+        | "test-e2e-qa" ->
+          let (s1, d1) = dvRunTask "dev" root extra completed st
+          let (s2, d2) = dvRunTask "setup-js" root extra d1 s1
+          let (_, ov2) = s2
+          let args =
+            @mut.withLocalMut (\() ->
+              let a = @mutableArray.fromList ["scripts/e2e_host_qa.tkyx"]
+              let _ = dvPushStrs a extra 0
+              @mutableArray.toList a)
+          let _ = dvMustRun (root ++ "/toolchain") (dvEnvOverrides ov2) "tkyx" args
+          (s2, d2)
+        | "test-e2e-vm" ->
+          let (s1, d1) = dvRunTask "dev" root extra completed st
+          let (_, ov1) = s1
+          let args =
+            @mut.withLocalMut (\() ->
+              let a = @mutableArray.fromList ["scripts/e2e_vm_qa.tkyx"]
+              let _ = dvPushStrs a extra 0
+              @mutableArray.toList a)
+          let _ = dvMustRun (root ++ "/toolchain") (dvEnvOverrides ov1) "tkyx" args
+          (s1, d1)
+        | _ ->
+          let _ = @io.eprintln ("Unknown workspace task: " ++ task)
+          let _ = @sys.exit 2
+          (st, completed)
+    (nextSt, @set.add doneAfter task)
+
+fn dvRunSeq : List String -> Int -> String -> List String -> Set String -> (Map String String, Map String String) -> ((Map String String, Map String String), Set String) ! [IoError] with { Fs, Proc, Io, Clock, Mut, Async }
+fn dvRunSeq tasks i root extra completed st =
+  if i < 0 || i >= @list.len tasks then (st, completed)
+  else
+    let (nextSt, nextDone) = dvRunTask (@list.at tasks i) root extra completed st
+    dvRunSeq tasks (i + 1) root extra nextDone nextSt
+
+fn dvRunDemo : String -> String -> List String -> Set String -> (Map String String, Map String String) -> ((Map String String, Map String String), Set String) ! [IoError] with { Fs, Proc, Io, Clock, Mut, Async }
+fn dvRunDemo lang root extra completed st =
+  let (s1, d1) = dvRunTask "dev" root extra completed st
+  let (_, ov1) = s1
+  let _ = dvMustRun root (dvEnvOverrides ov1) "tkyx" ["nix/demo.tkyx", lang]
+  (s1, d1)
+
+fn dvRunLocalPackages : String -> String -> List (String, String) -> List String -> Int -> Set String -> Set String ! [IoError] with { Proc, Io }
+fn dvRunLocalPackages root tkyBin envPairs targets i completed =
+  if i < 0 || i >= @list.len targets then completed
+  else
+    let target = @list.at targets i
+    let key = "pkg:" ++ target
+    let nextDone =
+      if @set.has completed key then completed
+      else
+        let _ = @io.println ("==> " ++ target)
+        let pkg = dvRelpathFromToolchain target
+        let _ = dvMustRun (root ++ "/toolchain") envPairs tkyBin ["check", pkg]
+        let _ = dvMustRun (root ++ "/toolchain") envPairs tkyBin ["test", "--timings", "--no-sync", pkg]
+        @set.add completed key
+    dvRunLocalPackages root tkyBin envPairs targets (i + 1) nextDone
+
+fn dvRunE2eTargets : String -> List (String, String) -> List String -> Int -> Unit ! [IoError] with { Proc }
+fn dvRunE2eTargets root envPairs targets i =
+  if i < 0 || i >= @list.len targets then ()
+  else
+    let _ = dvRunTkyTests root envPairs (@list.at targets i) ["--e2e"]
+    dvRunE2eTargets root envPairs targets (i + 1)
+
+fn dvRunCargoBridgeTests : String -> List (String, String) -> List String -> Int -> List String -> Unit ! [IoError] with { Proc }
+fn dvRunCargoBridgeTests toolchain envPairs names i extraFlags =
+  if i < 0 || i >= @list.len names then ()
+  else
+    let name = @list.at names i
+    let args =
+      @mut.withLocalMut (\() ->
+        let a = @mutableArray.fromList ["test", "--locked", "--manifest-path", "crates/tky-" ++ name ++ "-bridge/Cargo.toml", "--lib"]
+        let _ = dvPushStrs a extraFlags 0
+        @mutableArray.toList a)
+    let _ = dvMustRun toolchain envPairs "cargo" args
+    dvRunCargoBridgeTests toolchain envPairs names (i + 1) extraFlags
+
+-- ---- CLI Entrypoint ----
+
+fn dvRunPlan : String -> List String -> Unit with { Proc, Io }
+fn dvRunPlan root planArgs =
+  match @planner.parsePlanArgs planArgs with
+    | @result.Err msg ->
+      let _ = @io.eprintln msg
+      @sys.exit 2
+    | @result.Ok (mode, base, matrix, help) ->
+      if help then
+        @io.println "Usage: bash scripts/dev.sh plan [--mode affected|integration|release] [--base REF] [--matrix]"
+      else
+        let paths =
+          if mode == "release" then []
+          else @planner.changedPaths root base
+        @io.println (@planner.planJson mode paths matrix)
+
+fn dvInitVerifyDir : String -> (Map String String, Map String String) -> List String -> (Map String String, Map String String) ! [IoError] with { Fs, Proc, Io }
+fn dvInitVerifyDir root st tasks =
+  let (env, _) = st
+  if dvEnvHas env "TKY_TEST_BATCH_LOG_DIR" then st
+  else
+    let verifyParent = root ++ "/toolchain/_build/verify"
+    let _ = @fs.mkdirAll verifyParent
+    let dir = @fs.mkdtemp (verifyParent ++ "/run.XXXXXXXX")
+    let _ = @fs.chmod dir 448
+    let _ = @io.eprintln ("Verification evidence: " ++ dir)
+    let rev =
+      let r = dvEnvGet env "TKY_VERIFY_REVISION"
+      if @str.len r > 0 then r
+      else
+        let (rc, out, _) =
+          (@proc.capture "git" ["-C", root, "rev-parse", "HEAD"])
+            |> catch
+              | IoError { message = _ } -> (1, "", "")
+        if rc == 0 then @str.trim out else "unknown"
+    let jobs =
+      let j = dvEnvGet env "TKY_JOBS"
+      if @str.len j > 0 then j else "auto"
+    let cmdLine =
+      @mut.withLocalMut (\() ->
+        let buf = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushStr buf "command"
+        let _ = dvWriteQuotedLoop buf tasks 0
+        let _ = @mutableBuffer.pushStr buf ("\nrevision " ++ rev ++ "\njobs " ++ jobs ++ "\n")
+        @mutableBuffer.toString buf)
+    let _ = @fs.writeFile (dir ++ "/run.txt") cmdLine
+    let s1 = dvEnvSet st "TKY_TEST_BATCH_LOG_DIR" dir
+    dvEnvSet s1 "TKY_VERIFY_RUN_DIR" dir
+
+fn dvWriteQuotedLoop : MutableBuffer -> List String -> Int -> Unit with { Mut }
+fn dvWriteQuotedLoop buf args i =
+  if i < 0 || i >= @list.len args then ()
+  else
+    let _ = @mutableBuffer.pushStr buf (" " ++ dvShellQuote (@list.at args i))
+    dvWriteQuotedLoop buf args (i + 1)
+
+fn dvValidatePackages : String -> List String -> Int -> Bool with { Fs, Io }
+fn dvValidatePackages root dirs i =
+  if i < 0 || i >= @list.len dirs then true
+  else
+    let dir = @list.at dirs i
+    if not (dvIsValidPackagePath dir) || not (dvIsFile (root ++ "/" ++ dir ++ "/tky.pkg")) then
+      let _ = @io.eprintln ("Expected a repository package directory: " ++ dir)
+      false
+    else dvValidatePackages root dirs (i + 1)
+
+fn dvRunMain : Unit -> Unit ! [IoError] with { Fs, Env, Proc, Io, Clock, Mut, Async }
+fn dvRunMain () =
+  let root = dvRealpath "."
+  let rawEnv = dvLoadEnvMap ()
+  let callerPwd =
+    let p = dvEnvGet rawEnv "TKY_CALLER_PWD"
+    if @str.len p > 0 then p else root
+  let st0 = dvResolveAllCallerPaths rawEnv callerPwd
+  let args0 = @env.args ()
+  if @list.len args0 == 0 then
+    let _ = @io.eprintln "Usage: bash scripts/dev.sh TASK ..."
+    @sys.exit 2
+  else if @list.at args0 0 == "plan" then
+    dvRunPlan root (dvListSlice args0 1)
+  else
+    let isVerify = @list.at args0 0 == "verify"
+    let args1 = if isVerify then dvListSlice args0 1 else args0
+    let st1 = if isVerify then dvInitVerifyDir root st0 args1 else st0
+    let (env1, ov1) = st1
+    if @list.len args1 == 0 then
+      let _ = @io.eprintln "Usage: bash scripts/dev.sh TASK ..."
+      @sys.exit 2
+    else
+      let first = @list.at args1 0
+      let (tasks, extra) =
+        if first == "packages" then
+          let dirs = dvListSlice args1 1
+          if @list.len dirs == 0 then
+            let _ = @io.eprintln "Usage: bash scripts/dev.sh packages DIR ..."
+            @sys.exit 2
+          else if not (dvValidatePackages root dirs 0) then
+            @sys.exit 2
+          else (["packages"], dirs)
+        else if first == "docs-deploy" || first == "test-e2e-qa" || first == "test-e2e-vm" then
+          ([first], dvListSlice args1 1)
+        else (args1, [])
+      match dvSelectShell tasks 0 (@list.len tasks) "tools" with
+        | @result.Err msg ->
+          let _ = @io.eprintln msg
+          @sys.exit 2
+        | @result.Ok shell ->
+          let curShell = dvEnvGet env1 "TKY_DEV_ENV"
+          if not (dvShellSatisfied curShell shell) then
+            let nixArgs =
+              @mut.withLocalMut (\() ->
+                let a = @mutableArray.fromList ["develop", "--no-update-lock-file", ".#" ++ shell, "--command", "bash", "scripts/dev.sh"]
+                let _ = dvPushStrs a tasks 0
+                let _ = dvPushStrs a extra 0
+                @mutableArray.toList a)
+            let rc = dvRunIn root (dvEnvOverrides ov1) "nix" nixArgs
+            @sys.exit rc
+          else
+            let cacheDir =
+              let c = dvEnvGet env1 "TKY_CACHE_DIR"
+              if @str.len c > 0 then c else root ++ "/toolchain/_build/cache"
+            let tkyxCacheDir =
+              let c = dvEnvGet env1 "TKYX_CACHE_DIR"
+              if @str.len c > 0 then c else root ++ "/toolchain/_build/tkyx-cache"
+            let stackKb =
+              let s = dvEnvGet env1 "TKY_FIBER_STACK_KB"
+              if @str.len s > 0 then s else "65536"
+            let s2a = dvEnvSet st1 "TKY_REPO_ROOT" (root ++ "/toolchain")
+            let s2b = dvEnvSet s2a "TKY_STD_DIR" (root ++ "/toolchain/std")
+            let s2c = dvEnvSet s2b "PATH" (root ++ "/toolchain/_build/bin:" ++ dvEnvGet env1 "PATH")
+            let s2d = dvEnvSet s2c "TKY_CACHE_DIR" cacheDir
+            let s2e = dvEnvSet s2d "TKYX_CACHE_DIR" tkyxCacheDir
+            let st2 = dvEnvSet s2e "TKY_FIBER_STACK_KB" stackKb
+            let _ = dvRunSeq tasks 0 root extra (@set.empty ()) st2
+            ()
+
+pub fn main () =
+  let ok =
+    (
+      let _ = dvRunMain ()
+      true
+    ) |> catch
+      | IoError { message } ->
+        let _ = @io.eprintln ("dev.tkyx error: " ++ message)
+        false
+  if ok then () else @sys.exit 1

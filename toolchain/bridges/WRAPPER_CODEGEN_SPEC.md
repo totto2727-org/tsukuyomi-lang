@@ -548,8 +548,8 @@ Recorded `2026-12-20` during live bridge verification on macOS `arm64`:
 | `kotlin` (`kotlinc`) | `kotlinc-jvm 2.5.0 (JRE 21.0.13.1+2-LTS)` | `nixpkgs#kotlin` |
 
 Live E2E runners:
-- Swift: `./tests/foreign_swift_kotlin_rt_check/run_swift_e2e.sh` -> asserts `SWIFT_E2E_LIVE_ALLOCATIONS=0`.
-- Kotlin: `./tests/foreign_swift_kotlin_rt_check/run_kotlin_e2e.sh` -> asserts `KOTLIN_E2E_LIVE_ALLOCATIONS=0`.
+- Swift: `tky test --e2e tests/foreign_swift_kotlin_rt_check` (`swift_e2e_test.tky`) -> asserts `SWIFT_E2E_LIVE_ALLOCATIONS=0`.
+- Kotlin: `tky test --e2e tests/foreign_swift_kotlin_rt_check` (`kotlin_e2e_test.tky`) -> asserts `KOTLIN_E2E_LIVE_ALLOCATIONS=0`.
 
 ## 7. Bridge regression tests
 

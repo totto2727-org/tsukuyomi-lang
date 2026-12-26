@@ -25,7 +25,7 @@ Before publication or replacement, verify the candidate and destination against 
 
 ### Local builds
 
-Use Nix only for development dependencies. The only development exception for a full Nix release build is an explicit compiler benchmark. Run Nix, [scripts/dev.sh](../../../scripts/dev.sh) and [scripts/verify.py](../../../scripts/verify.py) from the repository root. Run direct compiler commands from [toolchain/](../../../toolchain/), which contains `cmd/tky` and `std/`. Use the local standard library, runtime headers and archive specified in [AGENTS.md](../../../AGENTS.md#standard-commands).
+Use Nix only for development dependencies. The only development exception for a full Nix release build is an explicit compiler benchmark. Run Nix and [scripts/dev.sh](../../../scripts/dev.sh) (which delegates to [scripts/dev.tkyx](../../../scripts/dev.tkyx)) from the repository root. Run direct compiler commands from [toolchain/](../../../toolchain/), which contains `cmd/tky` and `std/`. Use the local standard library, runtime headers and archive specified in [AGENTS.md](../../../AGENTS.md#standard-commands).
 
 Share an immutable native CLI as a starting compiler only when its host architecture, OS, runtime ABI and accepted source language match. Record its source SHA. Rebuild after changes to the compiler, CLI, standard library, runtime or build inputs. Refresh native dependencies first if they changed. Test with the new executable. Keep caching enabled across edits.
 
@@ -37,7 +37,7 @@ Pass repository-relative directories that contain `tky.pkg`. From `toolchain/`, 
 
 To identify direct consumers of `toolchain/compiler/json`, run `git grep -l '"tsukuyomi/compiler/json"' -- '*/tky.pkg'` from the repository root. Repeat the search for each consumer to find indirect callers. Include generated bindings and host-specific tests separately. Pass the selected directories explicitly.
 
-Use `python3 scripts/verify.py --mode affected --base origin/main` to preview host gates for tracked changes. Use `--mode integration` for the combined tree and `--mode release` for both full suites. The planner prints a matrix without executing it. A missing or empty diff selects both full suites. Run the selected gates together with `bash scripts/dev.sh verify` followed by the target names for that host. Keep distribution and seed checks separate from local builds.
+Use `bash scripts/dev.sh plan --mode affected --base origin/main` to preview host gates for tracked changes. Use `--mode integration` for the combined tree and `--mode release` for both full suites. The planner prints a matrix without executing it. A missing or empty diff selects both full suites. Run the selected gates together with `bash scripts/dev.sh verify` followed by the target names for that host. Keep distribution and seed checks separate from local builds.
 
 ### Fixed points and seeds
 

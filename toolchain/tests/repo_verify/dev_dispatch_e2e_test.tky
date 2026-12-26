@@ -1,0 +1,708 @@
+-- E2E tests for workspace dispatch shims (scripts/dev.sh, scripts/dev-cli.sh),
+-- scripts/dev.tkyx, scripts/dev_cli.tkyx, and isolated package lanes.
+-- Replaces scripts/test_dev.py.
+
+fn ddFindRepoRoot : Unit -> String with { Fs }
+fn ddFindRepoRoot () =
+  if @fs.exists "flake.nix" then "."
+  else if @fs.exists "../flake.nix" then ".."
+  else if @fs.exists "../../flake.nix" then "../.."
+  else if @fs.exists "../../../flake.nix" then "../../.."
+  else ""
+
+fn ddTrimLines : String -> List String
+fn ddTrimLines raw =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = ddSplitLinesLoop raw 0 (@str.len raw) 0 out
+    @mutableArray.toList out)
+
+fn ddSplitLinesLoop : String -> Int -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn ddSplitLinesLoop raw i n start out =
+  if i >= n then
+    if i > start then @mutableArray.push out (@str.sliceClamped raw start i) else ()
+  else if @str.byteAtOr raw i (-1) == 10 then
+    let end = if i > start && @str.byteAtOr raw (i - 1) (-1) == 13 then i - 1 else i
+    let _ = @mutableArray.push out (@str.sliceClamped raw start end)
+    ddSplitLinesLoop raw (i + 1) n (i + 1) out
+  else
+    ddSplitLinesLoop raw (i + 1) n start out
+
+fn ddPushStrs : MutableArray String -> List String -> Int -> Unit with { Mut }
+fn ddPushStrs dst src i =
+  if i < 0 || i >= @list.len src then ()
+  else
+    let _ = @mutableArray.push dst (@list.at src i)
+    ddPushStrs dst src (i + 1)
+
+fn ddPushPairs : MutableArray String -> List (String, String) -> Int -> Unit with { Mut }
+fn ddPushPairs dst pairs i =
+  if i < 0 || i >= @list.len pairs then ()
+  else
+    let (k, v) = @list.at pairs i
+    let _ = @mutableArray.push dst (k ++ "=" ++ v)
+    ddPushPairs dst pairs (i + 1)
+
+fn ddListHas : List String -> Int -> String -> Bool
+fn ddListHas xs i target =
+  if i < 0 || i >= @list.len xs then false
+  else if @list.at xs i == target then true
+  else ddListHas xs (i + 1) target
+
+fn ddAnyContains : List String -> Int -> String -> Bool
+fn ddAnyContains xs i needle =
+  if i < 0 || i >= @list.len xs then false
+  else if @str.contains (@list.at xs i) needle then true
+  else ddAnyContains xs (i + 1) needle
+
+fn ddCountEq : List String -> Int -> String -> Int
+fn ddCountEq xs i target =
+  if i < 0 || i >= @list.len xs then 0
+  else (if @list.at xs i == target then 1 else 0) + ddCountEq xs (i + 1) target
+
+fn ddCountContains : List String -> Int -> String -> Int
+fn ddCountContains xs i needle =
+  if i < 0 || i >= @list.len xs then 0
+  else (if @str.contains (@list.at xs i) needle then 1 else 0) + ddCountContains xs (i + 1) needle
+
+fn ddRealpath : String -> String ! [IoError] with { Proc }
+fn ddRealpath p =
+  let (rc, out, err) = @proc.capture "sh" ["-c", "cd \"$1\" && pwd -P", "_", p]
+  if rc != 0 then raise (IoError { message = "realpath failed: " ++ p ++ ": " ++ err })
+  else @str.trim out
+
+fn ddWriteExec : String -> String -> Unit ! [IoError] with { Fs }
+fn ddWriteExec path body =
+  let _ = @fs.writeFile path body
+  @fs.chmod path 493
+
+fn ddCopyFile : String -> String -> Bool -> Unit ! [IoError] with { Fs }
+fn ddCopyFile src dst exec =
+  let bytes = @fs.readBytes src
+  let ok = @fs.writeBytes dst bytes
+  if not ok then raise (IoError { message = "copy failed: " ++ dst })
+  else if exec then @fs.chmod dst 493 else ()
+
+fn ddLinkTool : String -> String -> Unit ! [IoError] with { Proc }
+fn ddLinkTool name dst =
+  let (rc, out, _) = @proc.capture "sh" ["-c", "command -v \"$1\"", "_", name]
+  if rc != 0 || @str.len (@str.trim out) == 0 then
+    raise (IoError { message = "missing host tool: " ++ name })
+  else
+    let (rc2, _, err2) = @proc.capture "ln" ["-s", @str.trim out, dst]
+    if rc2 != 0 then raise (IoError { message = "ln failed: " ++ err2 }) else ()
+
+fn ddModeGroupOther : String -> Int ! [IoError] with { Proc }
+fn ddModeGroupOther p =
+  let (rc, out, _) = @proc.capture "sh" ["-c", "stat -c '%a' \"$1\" 2>/dev/null || stat -f '%Lp' \"$1\"", "_", p]
+  if rc != 0 then raise (IoError { message = "stat failed: " ++ p })
+  else @str.parseIntOr (@str.trim out) 777
+
+fn ddDirEntries : String -> List String ! [IoError] with { Fs }
+fn ddDirEntries p = @fs.listDir p
+
+fn ddCleanup : String -> Unit with { Fs }
+fn ddCleanup dir =
+  (@fs.removeAll dir)
+    |> catch
+      | IoError { message = _ } -> ()
+
+fn ddRealTkyx : String -> String ! [IoError] with { Env, Proc }
+fn ddRealTkyx repo =
+  let explicit = @env.getOr "TKYX_BIN" ""
+  if @str.len explicit > 0 then explicit
+  else
+    let local = repo ++ "/toolchain/_build/bin/tkyx"
+    let (rc, _, _) = (@proc.capture "sh" ["-c", "test -x \"$1\"", "_", local]) |> catch | IoError { message = _ } -> (1, "", "")
+    if rc == 0 then local
+    else
+      let (rc2, out, _) = @proc.capture "sh" ["-c", "command -v tkyx"]
+      if rc2 == 0 && @str.len (@str.trim out) > 0 then @str.trim out
+      else raise (IoError { message = "cannot locate tkyx (set TKYX_BIN)" })
+
+fn ddCompilerScript : String -> String
+fn ddCompilerScript pwdExpr =
+  "#!/usr/bin/env bash\n"
+    ++ "set -eu\n"
+    ++ "[[ $PWD == \"$TKY_REPO_ROOT\" && $TKY_STD_DIR == \"$PWD/std\" ]]\n"
+    ++ "[[ $TKY_NATIVE_LIB_DIR == \"" ++ pwdExpr ++ "/lib\" ]]\n"
+    ++ "[[ $TKY_RT_INCLUDE_DIR == \"" ++ pwdExpr ++ "/include\" && $TKY_RT_LIB_PATH == \"" ++ pwdExpr ++ "/runtime\" ]]\n"
+    ++ "echo \"compiler $* cache=$TKY_CACHE_DIR\" >> \"$LOG\"\n"
+    ++ "if [[ $1 == check || $1 == test ]]; then\n"
+    ++ "  [[ $0 == \"$PWD/_build/bin/tky\" && -f ${!#}/tky.pkg ]]\n"
+    ++ "  [[ $1 != \"${FAIL_AT:-}\" ]] || exit 42\n"
+    ++ "  exit 0\n"
+    ++ "fi\n"
+    ++ "[[ $6 == \"$PWD/_build/dev/tools/\"* ]]\n"
+    ++ "[[ $1 == build && $2 == --backend && $3 == c && $5 == -o ]]\n"
+    ++ "[[ $4 != \"${FAIL_AT:-}\" ]] || exit 42\n"
+    ++ "cp \"$0\" \"$6\"\n"
+    ++ "chmod +x \"$6\"\n"
+
+fn ddFindCachedBin : String -> String ! [IoError] with { Proc }
+fn ddFindCachedBin cacheDir =
+  let (rc, out, err) = @proc.capture "sh" ["-c", "find \"$1\" -maxdepth 3 -path '*/_build/tkyx_script' -type f | head -n 1", "_", cacheDir]
+  let bin = @str.trim out
+  if rc != 0 || @str.len bin == 0 then
+    raise (IoError { message = "cannot locate compiled tkyx_script in " ++ cacheDir ++ ": " ++ err })
+  else bin
+
+fn ddMakeFixture : String -> String -> String -> String ! [IoError] with { Fs, Env, Proc }
+fn ddMakeFixture repo devBin cliBin =
+  let raw = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/workspace dev XXXXXX")
+  let root = ddRealpath raw
+  let _ = @fs.mkdirAll (root ++ "/scripts")
+  let _ = @fs.mkdirAll (root ++ "/nix")
+  let _ = @fs.mkdirAll (root ++ "/tools")
+  let _ = @fs.mkdirAll (root ++ "/toolchain/_build/bin")
+  let _ = ddCopyFile (repo ++ "/scripts/dev.sh") (root ++ "/scripts/dev.sh") true
+  let _ = ddCopyFile (repo ++ "/scripts/dev-cli.sh") (root ++ "/scripts/dev-cli.sh") true
+  let _ = ddCopyFile (repo ++ "/scripts/dev.tkyx") (root ++ "/scripts/dev.tkyx") true
+  let _ = ddCopyFile (repo ++ "/scripts/dev_cli.tkyx") (root ++ "/scripts/dev_cli.tkyx") true
+  let _ = @fs.writeFile (root ++ "/toolchain/tky.mod") ""
+  let _ = @fs.writeFile (root ++ "/flake.nix") ""
+  let realTkyx = ddRealTkyx repo
+  let tkyxWrapper =
+    "#!/usr/bin/env bash\n"
+      ++ "set -euo pipefail\n"
+      ++ "s=\"$1\"; shift\n"
+      ++ "if [[ $s == scripts/dev.tkyx ]]; then\n"
+      ++ "  exec " ++ ddQuote devBin ++ " \"$@\"\n"
+      ++ "elif [[ $s == ../scripts/dev_cli.tkyx ]]; then\n"
+      ++ "  exec " ++ ddQuote cliBin ++ " \"$@\"\n"
+      ++ "fi\n"
+      ++ "exec " ++ ddQuote realTkyx ++ " \"$s\" \"$@\"\n"
+  let _ = ddWriteExec (root ++ "/tools/tkyx-wrap") tkyxWrapper
+  let _ = ddWriteExec (root ++ "/tools/initial") (ddCompilerScript "${PWD%/*}")
+  let _ = ddWriteExec (root ++ "/tools/nix") ("#!/usr/bin/env bash\necho \"nix $*\" >> \"$LOG\"\n[[ $* == \"build --no-link --no-update-lock-file --print-out-paths ..#seed\" ]] || exit 44\necho /fixture/seed.wasm\n")
+  let _ = ddWriteExec (root ++ "/nix/bootstrap-command.sh") ("#!/usr/bin/env bash\n[[ -f tky.mod && -f ../flake.nix && $stage_dir == \"$PWD/_build/dev/\"* ]] || exit 45\necho \"guest $*\" >> \"$LOG\"\ncp ../tools/initial \"$stage_dir/bin/tky\"\n")
+  let _ = ddLinkTools (root ++ "/tools") ["bash", "sh", "cp", "chmod", "mkdir", "mktemp", "mv", "rm"] 0
+  root
+
+fn ddQuote : String -> String
+fn ddQuote s =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushByte buf 39
+    let _ = ddQuoteLoop s 0 (@str.len s) buf
+    let _ = @mutableBuffer.pushByte buf 39
+    @mutableBuffer.toString buf)
+
+fn ddQuoteLoop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn ddQuoteLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr s i 0
+    let _ = if b == 39 then @mutableBuffer.pushStr buf "'\\''" else @mutableBuffer.pushByte buf b
+    ddQuoteLoop s (i + 1) n buf
+
+fn ddLinkTools : String -> List String -> Int -> Unit ! [IoError] with { Proc }
+fn ddLinkTools dir names i =
+  if i < 0 || i >= @list.len names then ()
+  else
+    let name = @list.at names i
+    let _ = ddLinkTool name (dir ++ "/" ++ name)
+    ddLinkTools dir names (i + 1)
+
+fn ddMkPkg : String -> String -> Unit ! [IoError] with { Fs }
+fn ddMkPkg root rel =
+  let d = root ++ "/" ++ rel
+  let _ = @fs.mkdirAll d
+  @fs.writeFile (d ++ "/tky.pkg") ""
+
+fn ddBaseEnv : String -> List (String, String)
+fn ddBaseEnv root = [
+  ("PATH", root ++ "/tools"),
+  ("LOG", root ++ "/commands"),
+  ("TKY_DEV_ENV", "default"),
+  ("TKY_HOST_TRIPLE", "fixture-host"),
+  ("TKY_NATIVE_LIB_DIR", "lib"),
+  ("TKY_RT_INCLUDE_DIR", "include"),
+  ("TKY_RT_LIB_PATH", "runtime"),
+  ("TKY_CACHE_DIR", "independent-cache"),
+  ("TKYX_BIN", root ++ "/tools/tkyx-wrap")
+]
+
+fn ddInvoke : String -> String -> List String -> List (String, String) -> Int -> (String, List String) ! [IoError] with { Fs, Proc }
+fn ddInvoke cwd script args extraEnv expectedStatus =
+  let scriptBody = "cd \"$1\" || exit 1; shift; shift; exec env -i \"$@\""
+  let logPath =
+    let rec = ddFindEnv extraEnv "LOG"
+    if @str.len rec > 0 then rec else ""
+  let argv =
+    @mut.withLocalMut (\() ->
+      let a = @mutableArray.fromList ["-c", scriptBody, "_", cwd, "_"]
+      let _ = ddPushPairs a extraEnv 0
+      let _ = @mutableArray.push a "bash"
+      let _ = @mutableArray.push a script
+      let _ = ddPushStrs a args 0
+      @mutableArray.toList a)
+  let (rc, out, err) = @proc.capture "sh" argv
+  if rc != expectedStatus then
+    raise (IoError { message = "expected exit " ++ @int.toString expectedStatus ++ " got " ++ @int.toString rc ++ "\nstdout:\n" ++ out ++ "\nstderr:\n" ++ err })
+  else
+    let rows =
+      if @str.len logPath > 0 && @fs.exists logPath then ddTrimLines (@fs.readFile logPath)
+      else []
+    (out, rows)
+
+fn ddFindEnv : List (String, String) -> String -> String
+fn ddFindEnv pairs key = ddFindEnvLoop pairs 0 key
+
+fn ddFindEnvLoop : List (String, String) -> Int -> String -> String
+fn ddFindEnvLoop pairs i key =
+  if i < 0 || i >= @list.len pairs then ""
+  else
+    let (k, v) = @list.at pairs i
+    if k == key then v else ddFindEnvLoop pairs (i + 1) key
+
+fn ddMergeEnv : List (String, String) -> List (String, String) -> List (String, String)
+fn ddMergeEnv base overrides =
+  @mut.withLocalMut (\() ->
+    let m : MutableMap String String = @mutableMap.new ()
+    let _ = ddPutPairs m base 0
+    let _ = ddPutPairs m overrides 0
+    let keys = @mutableMap.keys m
+    let out = @mutableArray.new ()
+    let _ = ddReadPairs m keys 0 out
+    @mutableArray.toList out)
+
+fn ddPutPairs : MutableMap String String -> List (String, String) -> Int -> Unit with { Mut }
+fn ddPutPairs m pairs i =
+  if i < 0 || i >= @list.len pairs then ()
+  else
+    let (k, v) = @list.at pairs i
+    let _ = @mutableMap.set m k v
+    ddPutPairs m pairs (i + 1)
+
+fn ddReadPairs : MutableMap String String -> List String -> Int -> MutableArray (String, String) -> Unit with { Mut }
+fn ddReadPairs m keys i out =
+  if i < 0 || i >= @list.len keys then ()
+  else
+    let k = @list.at keys i
+    let _ = @mutableArray.push out (k, @mutableMap.getOr m k "")
+    ddReadPairs m keys (i + 1) out
+
+fn ddClearLog : String -> Unit with { Fs }
+fn ddClearLog root =
+  (@fs.removeAll (root ++ "/commands")) |> catch | IoError { message = _ } -> ()
+
+fn ddSetupIsolated : String -> String -> Int -> Unit ! [IoError] with { Fs }
+fn ddSetupIsolated root customCheck lanes =
+  let body = ddReplace "${PWD%/*}" "${LOG%/*}" (ddCompilerScript "${PWD%/*}")
+  let patched = ddReplace "  [[ $1 != \"${FAIL_AT:-}\" ]] || exit 42" customCheck body
+  let _ = ddWriteExec (root ++ "/tools/initial") patched
+  let targets = ["toolchain/a", "toolchain/b", "toolchain/c"]
+  let _ = ddSetupIsolatedTargets root targets 0 lanes
+  let _ = ddSetupLaneMods root 0 lanes
+  ()
+
+fn ddSetupIsolatedTargets : String -> List String -> Int -> Int -> Unit ! [IoError] with { Fs }
+fn ddSetupIsolatedTargets root targets i lanes =
+  if i < 0 || i >= @list.len targets then ()
+  else
+    let t = @list.at targets i
+    let _ = ddMkPkg root t
+    let _ = ddSetupLaneTarget root t 0 lanes
+    ddSetupIsolatedTargets root targets (i + 1) lanes
+
+fn ddSetupLaneTarget : String -> String -> Int -> Int -> Unit ! [IoError] with { Fs }
+fn ddSetupLaneTarget root target lane lanes =
+  if lane >= lanes then ()
+  else
+    let _ = ddMkPkg root ("lanes/" ++ @int.toString lane ++ "/src/" ++ target)
+    ddSetupLaneTarget root target (lane + 1) lanes
+
+fn ddSetupLaneMods : String -> Int -> Int -> Unit ! [IoError] with { Fs }
+fn ddSetupLaneMods root lane lanes =
+  if lane >= lanes then ()
+  else
+    let _ = @fs.writeFile (root ++ "/lanes/" ++ @int.toString lane ++ "/src/toolchain/tky.mod") ""
+    ddSetupLaneMods root (lane + 1) lanes
+
+fn ddReplace : String -> String -> String -> String
+fn ddReplace needle repl src =
+  let nLen = @str.len needle
+  if nLen == 0 then src
+  else
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.new ()
+      let _ = ddReplaceLoop src needle repl 0 (@str.len src) nLen buf
+      @mutableBuffer.toString buf)
+
+fn ddReplaceLoop : String -> String -> String -> Int -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn ddReplaceLoop src needle repl i n nLen buf =
+  if i >= n then ()
+  else if i + nLen <= n && @str.sliceClamped src i (i + nLen) == needle then
+    let _ = @mutableBuffer.pushStr buf repl
+    ddReplaceLoop src needle repl (i + nLen) n nLen buf
+  else
+    let _ = @mutableBuffer.pushByte buf (@str.byteAtOr src i 0)
+    ddReplaceLoop src needle repl (i + 1) n nLen buf
+
+fn ddJsonObjField : @json.JsonValue -> String -> @json.JsonValue ! [IoError]
+fn ddJsonObjField j key =
+  match j with
+    | @json.JObject m ->
+      if @map.has m key then @map.getOr m key @json.JNull
+      else raise (IoError { message = "missing JSON key: " ++ key })
+    | _ -> raise (IoError { message = "expected JSON object" })
+
+fn ddJsonHasKey : @json.JsonValue -> String -> Bool
+fn ddJsonHasKey j key =
+  match j with
+    | @json.JObject m -> @map.has m key
+    | _ -> false
+
+fn ddJsonInt : @json.JsonValue -> Int ! [IoError]
+fn ddJsonInt j =
+  match j with
+    | @json.JInt v -> v
+    | _ -> raise (IoError { message = "expected JSON int" })
+
+fn ddWithFixture : (String -> String -> Unit ! [IoError] with { Fs, Env, Proc }) -> Unit with { Test, Fs, Env, Proc }
+fn ddWithFixture body =
+  let repo = ddFindRepoRoot ()
+  let _ = @test.assertTrue (@str.len repo > 0)
+  let ok =
+    (
+      let absRepo = ddRealpath repo
+      let cacheRoot = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-dev-tkyx-cache-XXXXXX")
+      let devCache = cacheRoot ++ "/dev"
+      let cliCache = cacheRoot ++ "/cli"
+      let _ = @fs.mkdirAll devCache
+      let _ = @fs.chmod devCache 448
+      let _ = @fs.mkdirAll cliCache
+      let _ = @fs.chmod cliCache 448
+      (
+        let realTkyx = ddRealTkyx absRepo
+        let (rc1, _, err1) = @proc.capture "sh" ["-c", "TKYX_CACHE_DIR=\"$1\" \"$2\" \"$3\" plan --mode release --matrix", "_", devCache, realTkyx, absRepo ++ "/scripts/dev.tkyx"]
+        if rc1 != 0 then raise (IoError { message = "warmup dev.tkyx failed: " ++ err1 }) else ()
+        let devBin = ddFindCachedBin devCache
+        let (_, _, _) = @proc.capture "sh" ["-c", "cd \"$1\" && TKYX_CACHE_DIR=\"$2\" \"$3\" \"$4\" >/dev/null 2>&1 || true", "_", cacheRoot, cliCache, realTkyx, absRepo ++ "/scripts/dev_cli.tkyx"]
+        let cliBin = ddFindCachedBin cliCache
+        let root = ddMakeFixture absRepo devBin cliBin
+        let res =
+          (
+            let _ = body absRepo root
+            true
+          ) |> catch
+            | IoError { message } ->
+              let _ = ddCleanup root
+              let _ = @test.fail message
+              false
+        let _ = ddCleanup root
+        let _ = ddCleanup cacheRoot
+        res
+      ) |> catch
+        | IoError { message } ->
+          let _ = ddCleanup cacheRoot
+          let _ = @test.fail message
+          false
+    ) |> catch
+      | IoError { message } ->
+        let _ = @test.fail message
+        false
+  @test.assertTrue ok
+
+fn ddAssertEq : String -> String -> Unit ! [IoError]
+fn ddAssertEq actual expected =
+  if actual != expected then
+    raise (IoError { message = "assertEq failed:\n  actual:   " ++ actual ++ "\n  expected: " ++ expected })
+  else ()
+
+fn ddAssertTrue : Bool -> String -> Unit ! [IoError]
+fn ddAssertTrue cond msg =
+  if not cond then raise (IoError { message = "assertion failed: " ++ msg }) else ()
+
+test "dev.sh plan mode release matrix emits compact JSON" =
+  let repo = ddFindRepoRoot ()
+  let _ = @test.assertTrue (@str.len repo > 0)
+  let ok =
+    (
+      let absRepo = ddRealpath repo
+      let tkyxBin = ddRealTkyx absRepo
+      let (rc, out, err) = @proc.capture "sh" ["-c", "cd \"$1\" && TKYX_BIN=\"$2\" bash scripts/dev.sh plan --mode release --matrix", "_", absRepo, tkyxBin]
+      let _ = ddAssertTrue (rc == 0) ("plan failed: " ++ err)
+      let _ = ddAssertEq (@str.trim out) "{\"include\":[{\"os\":\"macos-latest\",\"targets\":\"ci test-e2e\"},{\"os\":\"ubuntu-latest\",\"targets\":\"ci test-e2e\"}]}"
+      true
+    ) |> catch
+      | IoError { message } ->
+        let _ = @test.fail message
+        false
+  @test.assertTrue ok
+
+test "dev.sh isolated_packages ordering, timing report, and summary" =
+  ddWithFixture (\_repo root ->
+    let _ = ddSetupIsolated root "  echo \"PASS ${!#}\"" 1
+    let _ = @fs.writeFile (root ++ "/summary.tsv") "test-toolchain-c\t1\t1\t10\t0\t10\n"
+    let _ = @fs.writeFile (root ++ "/fixed.tsv") "0\ttoolchain/a\n0\ttoolchain/b\n0\ttoolchain/c\n"
+    let env = ddMergeEnv (ddBaseEnv root) [
+      ("TKY_PACKAGE_LANES", root ++ "/lanes"),
+      ("TKY_BOOTSTRAP_CLI", root ++ "/tools/initial"),
+      ("TKY_PACKAGE_TIMINGS", root ++ "/summary.tsv"),
+      ("TKY_PACKAGE_FIXED_PLAN", root ++ "/fixed.tsv")
+    ]
+    let (stdout, rows) = ddInvoke root "scripts/dev.sh" ["packages", "toolchain/a", "toolchain/b", "toolchain/c", "toolchain/a"] env 0
+    let reportRaw = @fs.readFile (root ++ "/lanes/results/timing.json")
+    match @json.parse reportRaw with
+      | @result.Err msg -> raise (IoError { message = "invalid timing.json: " ++ msg })
+      | @result.Ok report ->
+        let wallNs = ddJsonInt (ddJsonObjField report "wall_ns")
+        let estObj = ddJsonObjField report "estimated_fixed_lane_ns"
+        let est0 = ddJsonInt (ddJsonObjField estObj "0")
+        let _ = ddAssertTrue (est0 <= wallNs) "estimated_fixed_lane_ns <= wall_ns"
+        let _ = ddAssertTrue (@list.len rows == 7) ("expected 7 log rows, got " ++ @int.toString (@list.len rows))
+        let _ = ddAssertTrue (@str.contains (@list.getOr rows 1 "") "check --timings c") "expected c first"
+        let _ = ddAssertTrue (@str.contains (@list.getOr rows 3 "") "check --timings a") "expected a second"
+        let _ = ddAssertTrue (@str.contains (@list.getOr rows 5 "") "check --timings b") "expected b third"
+        let _ = ddAssertTrue (@str.contains stdout "==> toolchain/a\nPASS a\nPASS a\n==> toolchain/b\nPASS b\nPASS b\n==> toolchain/c\nPASS c\nPASS c") ("unexpected stdout: " ++ stdout)
+        let summaryLines = ddTrimLines (@fs.readFile (root ++ "/lanes/0/run/summary.tsv"))
+        ddAssertTrue (@list.len summaryLines == 6) "expected 6 summary.tsv rows")
+
+test "dev.sh isolated_packages existing compiler and Perceus RC leak exit 88" =
+  ddWithFixture (\_repo root ->
+    let _ = ddSetupIsolated root "  echo \"PERCEUS RC LEAK\"" 1
+    let env = ddMergeEnv (ddBaseEnv root) [
+      ("TKY_PACKAGE_LANES", root ++ "/lanes"),
+      ("TKY_PACKAGE_COMPILER", root ++ "/tools/initial")
+    ]
+    let (_, rows) = ddInvoke root "scripts/dev.sh" ["packages", "toolchain/a", "toolchain/b"] env 88
+    let _ = ddAssertTrue (@list.len rows == 1) ("expected 1 row, got " ++ @int.toString (@list.len rows))
+    ddAssertTrue (@str.contains (@list.getOr rows 0 "") "check --timings a") "expected check --timings a")
+
+test "dev.sh isolated_packages failure drains active lane" =
+  ddWithFixture (\_repo root ->
+    let body =
+      "  if [[ ${!#} == a ]]; then\n"
+        ++ "    for ((i=0; i<100; i++)); do\n"
+        ++ "      [[ ! -e $LOG.ready ]] || exit 42\n"
+        ++ "      sleep 0.01\n"
+        ++ "    done\n"
+        ++ "    exit 43\n"
+        ++ "  fi\n"
+        ++ "  if [[ $1 == check ]]; then\n"
+        ++ "    > \"$LOG.ready\"\n"
+        ++ "    sleep 0.2\n"
+        ++ "  fi"
+    let _ = ddSetupIsolated root body 2
+    let _ = ddLinkTool "sleep" (root ++ "/tools/sleep")
+    let env = ddMergeEnv (ddBaseEnv root) [
+      ("TKY_PACKAGE_LANES", root ++ "/lanes"),
+      ("TKY_BOOTSTRAP_CLI", root ++ "/tools/initial")
+    ]
+    let (stdout, rows) = ddInvoke root "scripts/dev.sh" ["packages", "toolchain/a", "toolchain/b", "toolchain/c"] env 42
+    let reportRaw = @fs.readFile (root ++ "/lanes/results/timing.json")
+    match @json.parse reportRaw with
+      | @result.Err msg -> raise (IoError { message = "invalid timing.json: " ++ msg })
+      | @result.Ok report ->
+        let _ = ddAssertTrue (ddJsonInt (ddJsonObjField report "exit_code") == 42) "exit_code 42"
+        let _ = ddAssertTrue (not (ddJsonHasKey report "estimated_fixed_lane_ns")) "no estimated_fixed_lane_ns on fail"
+        let _ = ddAssertTrue (@list.len rows == 4) ("expected 4 rows, got " ++ @int.toString (@list.len rows))
+        let _ = ddAssertTrue (@str.contains (@list.getOr rows 3 "") "test --no-sync --timings b") "expected drained test b"
+        ddAssertTrue (@str.contains stdout "==> toolchain/a\n==> toolchain/b") ("unexpected stdout: " ++ stdout))
+
+test "dev.sh package scope, cli_driver alone, reject before build, and failure stops" =
+  ddWithFixture (\_repo root ->
+    let _ = ddMkPkg root "toolchain/compiler/a"
+    let _ = ddMkPkg root "examples/b"
+    let _ = ddMkPkg root "toolchain/compiler/other"
+    let _ = ddMkPkg root "toolchain/compiler/cli_driver"
+    let _ = ddMkPkg root "toolchain/compiler/foreign_emit"
+    let env = ddMergeEnv (ddBaseEnv root) [("TKY_BOOTSTRAP_CLI", "tools/initial")]
+    let (_, rows) = ddInvoke root "scripts/dev.sh" ["packages", "toolchain/compiler/a", "toolchain/compiler/a", "examples/b"] env 0
+    let _ = ddAssertTrue (not (@fs.exists (root ++ "/_build"))) "no root _build"
+    let binEntries = ddDirEntries (root ++ "/toolchain/_build/bin")
+    let _ = ddAssertTrue (@list.len binEntries == 1 && @list.getOr binEntries 0 "" == "tky") "only tky in bin"
+    let _ = ddAssertTrue (@list.len rows == 5) "5 rows"
+    let _ = ddAssertTrue (@str.contains (@list.getOr rows 0 "") "build --backend c cmd/tky ") "builds cmd/tky"
+    let _ = ddClearLog root
+    let (_, rows2) = ddInvoke root "scripts/dev.sh" ["packages", "toolchain/compiler/cli_driver"] env 0
+    let _ = ddAssertTrue (@list.len rows2 == 3) "3 rows for cli_driver"
+    let _ = ddAssertTrue (@str.contains (@list.getOr rows2 1 "") "compiler check compiler/cli_driver") "check cli_driver"
+    let _ = ddAssertTrue (@str.contains (@list.getOr rows2 2 "") "compiler test --timings --no-sync compiler/cli_driver") "test cli_driver"
+    let _ = ddClearLog root
+    let _ = @fs.writeFile (root ++ "/commands") ""
+    let (_, r1) = ddInvoke root "scripts/dev.sh" ["packages"] (ddBaseEnv root) 2
+    let (_, r2) = ddInvoke root "scripts/dev.sh" ["packages", ""] (ddBaseEnv root) 2
+    let (_, r3) = ddInvoke root "scripts/dev.sh" ["packages", "."] (ddBaseEnv root) 2
+    let (_, r4) = ddInvoke root "scripts/dev.sh" ["packages", "../other"] (ddBaseEnv root) 2
+    let (_, r5) = ddInvoke root "scripts/dev.sh" ["packages", "toolchain/compiler/a", "missing"] (ddBaseEnv root) 2
+    let _ = ddAssertTrue (@list.len r1 == 0 && @list.len r2 == 0 && @list.len r3 == 0 && @list.len r4 == 0 && @list.len r5 == 0) "reject before build"
+    let _ = ddMkPkg root "toolchain/compiler/b"
+    let absInit = ddMergeEnv (ddBaseEnv root) [("TKY_BOOTSTRAP_CLI", root ++ "/tools/initial")]
+    let _ = ddClearLog root
+    let (_, f1) = ddInvoke root "scripts/dev.sh" ["packages", "toolchain/compiler/a", "toolchain/compiler/b"] (ddMergeEnv absInit [("FAIL_AT", "cmd/tky")]) 42
+    let _ = ddAssertTrue (@list.len f1 == 1) "fail cmd/tky"
+    let _ = ddClearLog root
+    let (_, f2) = ddInvoke root "scripts/dev.sh" ["packages", "toolchain/compiler/a", "toolchain/compiler/b"] (ddMergeEnv absInit [("FAIL_AT", "check")]) 42
+    let _ = ddAssertTrue (@list.len f2 == 2) "fail check"
+    let _ = ddClearLog root
+    let (_, f3) = ddInvoke root "scripts/dev.sh" ["packages", "toolchain/compiler/a", "toolchain/compiler/b"] (ddMergeEnv absInit [("FAIL_AT", "test")]) 42
+    ddAssertTrue (@list.len f3 == 3) "fail test")
+
+test "dev.sh verify private logs, override, and isolated evidence" =
+  ddWithFixture (\_repo root ->
+    let _ = ddWriteExec (root ++ "/tools/ael") "#!/bin/sh\necho \"${TKY_TEST_BATCH_LOG_DIR:-unset}\" >> \"$LOG\"\n"
+    let _ = ddInvoke root "scripts/dev.sh" ["check-ael"] (ddBaseEnv root) 0
+    let _ = ddInvoke root "scripts/dev.sh" ["verify", "check-ael"] (ddBaseEnv root) 0
+    let _ = ddInvoke root "scripts/dev.sh" ["verify", "check-ael"] (ddBaseEnv root) 0
+    let (_, rows) = ddInvoke root "scripts/dev.sh" ["verify", "check-ael"] (ddMergeEnv (ddBaseEnv root) [("TKY_TEST_BATCH_LOG_DIR", "own")]) 0
+    let _ = ddAssertEq (@list.getOr rows 0 "") "unset"
+    let _ = ddAssertTrue (@list.getOr rows 1 "" != @list.getOr rows 2 "") "unique verify dirs"
+    let m1 = ddModeGroupOther (@list.getOr rows 1 "")
+    let m2 = ddModeGroupOther (@list.getOr rows 2 "")
+    let _ = ddAssertTrue ((m1 % 100) == 0 && (m2 % 100) == 0) "mode 0700"
+    let _ = ddAssertTrue (@str.contains (@fs.readFile (@list.getOr rows 1 "" ++ "/run.txt")) "check-ael") "run.txt records target"
+    let _ = @fs.mkdirAll (root ++ "/own")
+    let _ = @fs.mkdirAll (root ++ "/toolchain/own")
+    let _ = ddAssertEq (ddRealpath (@list.getOr rows 3 "")) (ddRealpath (root ++ "/own"))
+    let (_, rows2) = ddInvoke (root ++ "/toolchain") "../scripts/dev.sh" ["verify", "check-ael"] (ddMergeEnv (ddBaseEnv root) [("TKY_TEST_BATCH_LOG_DIR", "own")]) 0
+    let _ = ddAssertEq (ddRealpath (@list.getOr rows2 4 "")) (ddRealpath (root ++ "/toolchain/own"))
+    let _ = ddClearLog root
+    let _ = ddSetupIsolated root "  echo \"$TKY_TEST_BATCH_LOG_DIR\" >> \"$LOG\"" 1
+    let isoEnv = ddMergeEnv (ddBaseEnv root) [
+      ("TKY_PACKAGE_LANES", root ++ "/lanes"),
+      ("TKY_BOOTSTRAP_CLI", root ++ "/tools/initial")
+    ]
+    let (_, irows) = ddInvoke root "scripts/dev.sh" ["packages", "toolchain/a"] isoEnv 0
+    let evPath = @list.getOr irows (@list.len irows - 1) ""
+    let _ = ddAssertEq (ddRealpath evPath) (root ++ "/lanes/0/run/target-0")
+    let _ = ddAssertTrue ((ddModeGroupOther evPath % 100) == 0) "isolated evidence 0700"
+    let _ = ddAssertTrue (@fs.exists (root ++ "/lanes/0/run/summary.tsv")) "summary.tsv exists"
+    ddAssertTrue (not (@fs.exists (root ++ "/lanes/0/src/run"))) "no run dir inside src")
+
+test "dev.sh cold/warm bootstrap, seed, direct cli, rebuild failure, and missing compiler" =
+  ddWithFixture (\_repo root ->
+    let (_, rows) = ddInvoke root "scripts/dev.sh" ["verify", "dev", "dev"] (ddBaseEnv root) 0
+    let _ = ddAssertTrue (@list.len rows == 5) ("expected 5 cold rows, got " ++ @int.toString (@list.len rows))
+    let _ = ddAssertEq (@list.getOr rows 1 "") "guest /fixture/seed.wasm fixture-host"
+    let _ = ddAssertTrue (@str.contains (@list.getOr rows 2 "") ("cache=" ++ root ++ "/independent-cache")) "cache path"
+    let _ = ddAssertTrue (not (ddAnyContains rows 0 "--release") && not (ddAnyContains rows 0 "--no-cache")) "no release/no-cache"
+    let _ = ddClearLog root
+    let (_, warm) = ddInvoke root "scripts/dev.sh" ["dev"] (ddBaseEnv root) 0
+    let _ = ddAssertTrue (@list.len warm == 3) "3 warm rows"
+    let _ = ddClearLog root
+    let _ = @fs.removeAll (root ++ "/toolchain/_build/bin")
+    let _ = @fs.mkdirAll (root ++ "/toolchain/_build/bin")
+    let (_, localSeed) = ddInvoke root "scripts/dev.sh" ["dev"] (ddMergeEnv (ddBaseEnv root) [("TKY_COMMAND_SEED", "/fixture/local seed")]) 0
+    let _ = ddAssertEq (@list.getOr localSeed 0 "") "guest /fixture/local seed fixture-host"
+    let _ = ddAssertTrue (@list.len localSeed == 4) "4 local seed rows"
+    let _ = ddClearLog root
+    let _ = @fs.removeAll (root ++ "/toolchain/_build/bin")
+    let _ = @fs.mkdirAll (root ++ "/toolchain/_build/bin")
+    let (_, relSeed) = ddInvoke root "scripts/dev.sh" ["dev"] (ddMergeEnv (ddBaseEnv root) [("TKY_COMMAND_SEED", "local seed"), ("TKY_CACHE_DIR", "")]) 0
+    let _ = ddAssertEq (@list.getOr relSeed 0 "") ("guest " ++ root ++ "/local seed fixture-host")
+    let _ = ddAssertTrue (@str.contains (@list.getOr relSeed 1 "") ("cache=" ++ root ++ "/toolchain/_build/cache")) "default cache"
+    let _ = ddAssertTrue (not (@fs.exists (root ++ "/_build"))) "no root _build"
+    let _ = ddClearLog root
+    let (_, cliRows) = ddInvoke root "scripts/dev-cli.sh" [] (ddMergeEnv (ddBaseEnv root) [("TKY_BOOTSTRAP_CLI", "tools/initial")]) 0
+    let _ = ddAssertTrue (@list.len cliRows == 3) "direct dev-cli.sh"
+    let _ = ddClearLog root
+    let child = root ++ "/toolchain"
+    let (_, reRows) = ddInvoke child "../scripts/dev.sh" ["dev"] (ddMergeEnv (ddBaseEnv root) [
+      ("TKY_NATIVE_LIB_DIR", root ++ "/lib"),
+      ("TKY_RT_INCLUDE_DIR", root ++ "/include"),
+      ("TKY_RT_LIB_PATH", root ++ "/runtime")
+    ]) 0
+    let _ = ddAssertTrue (@list.len reRows == 3) "toolchain reentry"
+    let _ = ddAssertTrue (@str.contains (@list.getOr reRows 0 "") ("cache=" ++ child ++ "/independent-cache")) "child cache"
+    let _ = ddInvoke root "scripts/dev.sh" ["dev"] (ddMergeEnv (ddBaseEnv root) [
+      ("TKY_BOOTSTRAP_CLI", "tools/initial"),
+      ("FAIL_AT", "cmd/fsl_testgen_target_tky")
+    ]) 42
+    let _ = @fs.removeAll (root ++ "/toolchain/_build/bin")
+    let _ = @fs.mkdirAll (root ++ "/toolchain/_build/bin")
+    let _ = ddClearLog root
+    let _ = @fs.writeFile (root ++ "/commands") ""
+    let (_, missRows) = ddInvoke root "scripts/dev.sh" ["dev"] (ddMergeEnv (ddBaseEnv root) [("TKY_BOOTSTRAP_CLI", "/missing/compiler")]) 1
+    let _ = ddAssertTrue (@list.len missRows == 0) "missing compiler fails closed"
+    ddAssertTrue (@list.len (ddDirEntries (root ++ "/toolchain/_build/bin")) == 0) "bin stays empty")
+
+test "dev.sh shell selection, linux-tools, repeated gates, and workspace reuse" =
+  ddWithFixture (\repo root ->
+    let _ = ddWriteExec (root ++ "/tools/nix") "#!/bin/sh\necho \"$*\" >> \"$LOG\"\n"
+    let (_, s1) = ddInvoke root "scripts/dev.sh" ["verify", "check-js"] (ddMergeEnv (ddBaseEnv root) [("TKY_DEV_ENV", "")]) 0
+    let _ = ddAssertEq (@list.getOr s1 (@list.len s1 - 1) "") "develop --no-update-lock-file .#tools --command bash scripts/dev.sh check-js"
+    let _ = ddClearLog root
+    let (_, sf) = ddInvoke root "scripts/dev.sh" ["verify", "fmt-js"] (ddMergeEnv (ddBaseEnv root) [("TKY_DEV_ENV", "")]) 0
+    let _ = ddAssertEq (@list.getOr sf (@list.len sf - 1) "") "develop --no-update-lock-file .#tools --command bash scripts/dev.sh fmt-js"
+    let _ = ddClearLog root
+    let (_, s2) = ddInvoke root "scripts/dev.sh" ["verify", "check-tky"] (ddMergeEnv (ddBaseEnv root) [("TKY_DEV_ENV", "")]) 0
+    let _ = ddAssertEq (@list.getOr s2 (@list.len s2 - 1) "") "develop --no-update-lock-file .#default --command bash scripts/dev.sh check-tky"
+    let _ = ddClearLog root
+    let (_, s3) = ddInvoke root "scripts/dev.sh" ["verify", "ci"] (ddMergeEnv (ddBaseEnv root) [("TKY_DEV_ENV", "")]) 0
+    let _ = ddAssertEq (@list.getOr s3 (@list.len s3 - 1) "") "develop --no-update-lock-file .#ci --command bash scripts/dev.sh ci"
+    let _ = ddWriteExec (root ++ "/tools/sed") "#!/bin/sh\npwd -P\n"
+    let ltPath = root ++ "/tools:" ++ @env.getOr "PATH" ""
+    let (lt1, _) = ddInvoke root (repo ++ "/nix/linux-tools.sh") [] [("PATH", ltPath)] 0
+    let _ = ddAssertEq (@str.trim lt1) (root ++ "/toolchain")
+    let (lt2, _) = ddInvoke (root ++ "/toolchain") (repo ++ "/nix/linux-tools.sh") [] [("PATH", ltPath)] 0
+    let _ = ddAssertEq (@str.trim lt2) (root ++ "/toolchain")
+    let _ = ddWriteExec (root ++ "/tools/ael") "#!/bin/sh\necho \"ael $*\" >> \"$LOG\"\n"
+    let _ = ddClearLog root
+    let (_, rep) = ddInvoke root "scripts/dev.sh" ["verify", "check-ael", "check-ael"] (ddMergeEnv (ddBaseEnv root) [("TKY_DEV_ENV", "tools")]) 0
+    let _ = ddAssertTrue (@list.len rep == 1 && @list.getOr rep 0 "" == "ael check") "repeated gate runs once"
+    let _ = ddWriteExec (root ++ "/tools/ael") "#!/bin/sh\nexit 0\n"
+    let _ = ddWriteExec (root ++ "/tools/fsl-testgen") "#!/bin/sh\nexit 0\n"
+    let _ = ddWriteExec (root ++ "/tools/node") "#!/bin/sh\necho \"node $*\" >> \"$LOG\"\n"
+    let _ = ddWriteExec (root ++ "/tools/vp") "#!/bin/sh\necho \"vp $*\" >> \"$LOG\"\n"
+    let _ = ddWriteExec (root ++ "/tools/cargo") "#!/bin/sh\necho \"$*\" >> \"$LOG\"\n"
+    let _ = ddLinkTools (root ++ "/tools") ["ln", "tee", "grep", "uname"] 0
+    let _ = @fs.mkdirAll (root ++ "/node_modules/effect")
+    let _ = @fs.mkdirAll (root ++ "/node_modules/@noble/hashes")
+    let mockTool =
+      "#!/bin/sh\n"
+        ++ "if [ \"$1\" = docs/compatibility/gen_compatibility_docs.tkyx ] || [ \"$1\" = nix/demo.tkyx ]; then\n"
+        ++ "  [ \"$PWD/toolchain\" = \"$TKY_REPO_ROOT\" ] || exit 44\n"
+        ++ "else\n"
+        ++ "  [ \"$PWD\" = \"$TKY_REPO_ROOT\" ] || exit 43\n"
+        ++ "fi\n"
+        ++ "echo \"$* ci=${TKY_CI_DONE:-}\" >> \"$LOG\"\n"
+        ++ "if [ \"${2:-}\" = --e2e ] && [ \"${5:-}\" = . ]; then\n"
+        ++ "  echo e2e >> \"$LOG\"\n"
+        ++ "  echo \"${MESSAGE:-}\" >&2\n"
+        ++ "  exit \"${E2E_STATUS:-${STATUS:-0}}\"\n"
+        ++ "fi\n"
+        ++ "if [ \"$1\" = test ]; then\n"
+        ++ "  echo \"${MESSAGE:-}\" >&2\n"
+        ++ "  exit \"${STATUS:-0}\"\n"
+        ++ "fi\n"
+    let _ = ddWriteExec (root ++ "/toolchain/_build/bin/tky") mockTool
+    let _ = ddWriteExec (root ++ "/toolchain/_build/bin/tkyx") mockTool
+    let _ = ddWriteExec (root ++ "/scripts/dev-cli.sh") "echo build >> \"$LOG\"\n"
+    let ciEnv = ddMergeEnv (ddBaseEnv root) [("TKY_DEV_ENV", "ci"), ("TKY_IBEX_SOURCE", "fixture")]
+    let _ = ddClearLog root
+    let (_, w0) = ddInvoke root "scripts/dev.sh" ["workspace-test"] (ddMergeEnv ciEnv [("TKY_CI_DONE", "1")]) 0
+    let _ = ddAssertTrue (ddCountEq w0 0 "build" == 1) "workspace-test builds once"
+    let _ = ddAssertEq (@list.getOr w0 (@list.len w0 - 1) "") "scripts/test.tkyx ci=0"
+    let _ = ddClearLog root
+    let (_, w1) = ddInvoke root "scripts/dev.sh" ["ci", "workspace-test"] (ddMergeEnv ciEnv [("TKY_CI_DONE", "1")]) 0
+    let _ = ddAssertTrue (ddCountEq w1 0 "build" == 1) "ci workspace-test builds once"
+    let _ = ddAssertEq (@list.getOr w1 (@list.len w1 - 1) "") "scripts/test.tkyx ci=1"
+    let _ = ddAssertTrue (ddListHas w1 0 "vp check --deny-warnings") "ci runs vp check --deny-warnings"
+    let _ = ddAssertTrue (ddListHas w1 0 "node --test docs/site/site_target.test.mjs toolchain/std/vscode/launch_policy.test.mjs") "ci runs node site/vscode tests"
+    let _ = ddAssertTrue (ddListHas w1 0 "test --timings --no-sync tests/repo_verify ci=1") "ci runs repo_verify unit tests"
+    let _ = ddAssertTrue (not (ddAnyContains w1 0 "--e2e")) "ci excludes --e2e"
+    let _ = ddClearLog root
+    let (_, fmtRows) = ddInvoke root "scripts/dev.sh" ["fmt-js"] (ddMergeEnv (ddBaseEnv root) [("TKY_DEV_ENV", "tools")]) 0
+    let _ = ddAssertTrue (ddListHas fmtRows 0 "vp check --fix --deny-warnings") "fmt-js runs vp check --fix --deny-warnings"
+    let _ = ddClearLog root
+    let (_, e2eRows) = ddInvoke root "scripts/dev.sh" ["test-e2e"] ciEnv 0
+    let _ = ddAssertTrue (ddCountEq e2eRows 0 "e2e" == 1) "e2e runs once"
+    let _ = ddAssertTrue (ddCountEq e2eRows 0 "docs/compatibility/gen_compatibility_docs.tkyx --check ci=" == 1) "compat check in e2e"
+    let _ = ddAssertTrue (ddCountContains e2eRows 0 "--features e2e" == 3) "3 cargo e2e bridges"
+    let _ = ddAssertTrue (ddAnyContains e2eRows 0 "tests/repo_verify") "e2e runs repo_verify"
+    let _ = ddAssertTrue (ddAnyContains e2eRows 0 "tests/bridge_replay") "e2e runs bridge_replay"
+    let _ = ddAssertTrue (ddAnyContains e2eRows 0 "nix/demo.tkyx advanced") "e2e runs demo advanced"
+    let _ = ddAssertTrue (ddAnyContains e2eRows 0 "nix/demo.tkyx go") "e2e runs demo go"
+    let _ = ddAssertTrue (ddAnyContains e2eRows 0 "nix/demo.tkyx kotlin") "e2e runs demo kotlin"
+    let _ = ddAssertTrue (ddAnyContains e2eRows 0 "tests/foreign_swift_kotlin_rt_check") "e2e runs foreign_swift_kotlin_rt_check"
+    let _ = ddAssertTrue (ddAnyContains e2eRows 0 "tests/demo_e2e") "e2e runs demo_e2e"
+    let _ = ddAssertTrue (ddAnyContains e2eRows 0 "tests/foreign_go_demo") "e2e runs foreign_go_demo"
+    let _ = ddClearLog root
+    let (_, leakRows) = ddInvoke root "scripts/dev.sh" ["test-e2e"] (ddMergeEnv ciEnv [("MESSAGE", "PERCEUS RC LEAK")]) 1
+    let _ = ddAssertTrue (not (ddAnyContains leakRows 0 "tests/foreign_go_demo")) "RC leak stops e2e"
+    let _ = ddClearLog root
+    let (_, failCi) = ddInvoke root "scripts/dev.sh" ["ci", "workspace-test"] (ddMergeEnv ciEnv [("STATUS", "42")]) 42
+    ddAssertTrue (not (ddAnyContains failCi 0 "scripts/test.tkyx ci=")) "failed ci blocks workspace-test")

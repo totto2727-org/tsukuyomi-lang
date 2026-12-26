@@ -1,0 +1,122 @@
+-- E2E test for Kotlin/JNI DirectByteBuffer Slab, pthread trampoline, Android view host, and live_allocations == 0.
+
+fn runCheckedKt : String -> List String -> String -> (String, String) ! [IoError] with { Proc }
+fn runCheckedKt prog args label =
+  let (rc, out, err) = @proc.capture prog args
+  if rc != 0 then
+    raise (IoError { message = label ++ " failed (exit " ++ @int.toString rc ++ "):\nstdout:\n" ++ out ++ "\nstderr:\n" ++ err })
+  else (out, err)
+
+fn resolveToolBin : String -> String ! [IoError] with { Proc }
+fn resolveToolBin name =
+  let (rc, out, _) = @proc.capture "/bin/sh" ["-c", "command -v \"$1\"", "_", name]
+  if rc != 0 || @str.len (@str.trim out) == 0 then
+    raise (IoError { message = "required tool not found on PATH: " ++ name })
+  else @str.trim out
+
+fn realpathTool : String -> String ! [IoError] with { Proc }
+fn realpathTool toolPath =
+  let (rc, out, err) = @proc.capture "readlink" ["-f", toolPath]
+  if rc != 0 || @str.len (@str.trim out) == 0 then
+    raise (IoError { message = "failed to resolve symlink for " ++ toolPath ++ ": " ++ err })
+  else @str.trim out
+
+fn resolveJavaHome : Unit -> String ! [IoError] with { Env, Proc }
+fn resolveJavaHome () =
+  let envVal = @str.trim (@env.getOr "JAVA_HOME" "")
+  if @str.len envVal > 0 then envVal
+  else
+    let javacReal = realpathTool (resolveToolBin "javac")
+    @foreign_swift_kotlin_rt_check.dirnamePath (@foreign_swift_kotlin_rt_check.dirnamePath javacReal)
+
+fn resolveKotlinLib : Unit -> String ! [IoError] with { Env, Proc }
+fn resolveKotlinLib () =
+  let envVal = @str.trim (@env.getOr "KOTLIN_LIB" "")
+  if @str.len envVal > 0 then envVal
+  else
+    let kotlincReal = realpathTool (resolveToolBin "kotlinc")
+    let root = @foreign_swift_kotlin_rt_check.dirnamePath (@foreign_swift_kotlin_rt_check.dirnamePath kotlincReal)
+    root ++ "/lib"
+
+fn runKotlinE2E : String -> Unit ! [IoError] with { Fs, Env, Proc, Test }
+fn runKotlinE2E buildDir =
+  let rootDir = @foreign_swift_kotlin_rt_check.findToolchainRoot ()
+  let e2eDir = rootDir ++ "/tests/foreign_swift_kotlin_rt_check/kotlin_e2e"
+  let rtLib = @foreign_swift_kotlin_rt_check.resolveRtLib rootDir
+  let rtInc = rootDir ++ "/crates/tky-runtime/csrc"
+  let bridgeInc = rootDir ++ "/bridges/kotlin/csrc"
+  let bridgeObj = @foreign_swift_kotlin_rt_check.resolveNativeLibDir rootDir ++ "/tky_jni_bridge.o"
+  let bridgeKtDir = rootDir ++ "/bridges/kotlin/src"
+  let opsC = e2eDir ++ "/tky_kotlin_e2e_ops.c"
+  let mainKt = e2eDir ++ "/KotlinE2EMain.kt"
+  let _ =
+    if not (@fs.exists rtLib) then
+      raise (IoError { message = "missing prebuilt runtime archive: " ++ rtLib })
+    else ()
+  let _ =
+    if not (@fs.exists bridgeObj) then
+      raise (IoError { message = "missing prebuilt JNI bridge object: " ++ bridgeObj })
+    else ()
+  let _ = @fs.mkdirAll (buildDir ++ "/classes")
+  let jdkHome = resolveJavaHome ()
+  let kotlinLib = resolveKotlinLib ()
+  let (uOut, _) = runCheckedKt "/usr/bin/uname" ["-s"] "uname -s"
+  let osName = @str.trim uOut
+  let jniOsInc = jdkHome ++ "/include/" ++ @foreign_swift_kotlin_rt_check.kotlinJniOsDir osName
+  let sharedExt = @foreign_swift_kotlin_rt_check.kotlinSharedExt osName
+  let sharedFlags = @foreign_swift_kotlin_rt_check.kotlinSharedLinkFlags osName
+  let envCc = @str.trim (@env.getOr "CC" "")
+  let cc =
+    if @str.len envCc > 0 then envCc
+    else if osName == "Darwin" then "/usr/bin/clang"
+    else "clang"
+  let outLib = buildDir ++ "/libtky_kotlin_e2e." ++ sharedExt
+  let ccBase = [
+    "-std=c11",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-I" ++ rtInc,
+    "-I" ++ bridgeInc,
+    "-I" ++ jdkHome ++ "/include",
+    "-I" ++ jniOsInc
+  ]
+  let ccTail = ["-o", outLib, bridgeObj, opsC, rtLib, "-lpthread"]
+  let ccArgs = @array.toList (@array.concat (@array.concat (@array.fromList ccBase) (@array.fromList sharedFlags)) (@array.fromList ccTail))
+  let _ = runCheckedKt cc ccArgs "compile libtky_kotlin_e2e"
+  let kotlincBin = resolveToolBin "kotlinc"
+  let _ = runCheckedKt kotlincBin [
+    bridgeKtDir ++ "/TkyKotlinBridge.kt",
+    bridgeKtDir ++ "/TkyAndroidViewHost.kt",
+    mainKt,
+    "-d",
+    buildDir ++ "/classes"
+  ] "compile kotlin e2e classes"
+  let javaBin = resolveToolBin "java"
+  let (out, _) = runCheckedKt javaBin [
+    "-Djava.library.path=" ++ buildDir,
+    "-cp",
+    buildDir ++ "/classes:" ++ kotlinLib ++ "/kotlin-stdlib.jar",
+    "dev.tsukuyomi.e2e.KotlinE2EMainKt"
+  ] "run kotlin e2e"
+  @test.assertTrue (@foreign_swift_kotlin_rt_check.hasExactLine out "KOTLIN_E2E_LIVE_ALLOCATIONS=0")
+
+test "kotlin JNI runtime bridge E2E passes with zero live allocations" =
+  (
+    let buildDir = @fs.mkdtemp "/tmp/tky-kotlin-e2e-XXXXXX"
+    let outcome =
+      (
+        let _ = runKotlinE2E buildDir
+        Ok ()
+      ) |> catch
+        | IoError { message } -> Err message
+    let _ =
+      (@fs.removeAll buildDir)
+        |> catch
+          | IoError { message = _ } -> ()
+    match outcome with
+      | Ok () -> ()
+      | Err msg -> @test.fail msg
+  ) |> catch
+    | IoError { message } -> @test.fail message

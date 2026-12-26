@@ -69,7 +69,7 @@ mkdir -p _build/browser/islands
 cp docs/site/search/browser.html docs/site/search/browser.mjs _build/browser/
 cp toolchain/std/ui_web/boot.mjs docs/site/search/_build/wasm/search.mjs docs/site/search/_build/wasm/search.wasm _build/browser/islands/
 cp docs/site/search/mirror/_build/wasm/mirror.mjs docs/site/search/mirror/_build/wasm/mirror.wasm _build/browser/islands/
-python3 -m http.server 8080 --bind 127.0.0.1 --directory _build/browser
+tky doc --serve --search-island --bind 127.0.0.1 --port 8080 --out _build/browser docs/site/search
 ```
 
 Open <http://127.0.0.1:8080/browser.html>. The fixture shows `PASS` after the shared and separate Wasm instances release all allocations.

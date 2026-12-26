@@ -10,13 +10,14 @@ let
     TKY_NODE = "${pkgs.nodejs}/bin/node";
     TKY_EFFECT_ENTRY = "${js.effect}/node_modules/effect/dist/index.js";
     AEL_NO_DAEMON = "1";
-    packages = [ pkgs.nodejs js.oxfmt js.oxlint pkgs.ael ];
+    packages = [ pkgs.nodejs js.vp pkgs.ael ];
   };
   native = common // {
     TKY_HOST_TRIPLE = pkgs.stdenv.hostPlatform.config;
     TKY_FSLC = "${pkgs.fsl}/bin/fslc";
     TKY_ROLLDOWN = "${js.rolldownCli}/bin/rolldown";
     TKY_WASM_OPT = "${pkgs.wasm-opt}/bin/wasm-opt";
+    TKY_WASM_TOOLS = "${pkgs.wasm-tools}/bin/wasm-tools";
     TKY_WASMTIME = "${pkgs.wasmtime}/bin/wasmtime";
     TKY_WAC = "${pkgs.wac-cli}/bin/wac";
     TKY_WASM_COMPONENT_DIR = "${wasmComponents}";
@@ -37,7 +38,7 @@ let
     '';
     packages = common.packages ++ (with pkgs; [
       bridges clang libiconv rustc cargo lld clippy rustfmt cmake pkg-config
-      wasmtime wasm-opt wasm-tools wac-cli fsl fsl-testgen go python3 coreutils gzip zstd.bin
+      wasmtime wasm-opt wasm-tools wac-cli fsl fsl-testgen go coreutils gzip zstd.bin
     ]) ++ lib.optional (!darwin) pkgs.mold;
   };
   ci = native // {
@@ -70,5 +71,29 @@ in
     "check-rust" "test" "test-tky" "test-rust" "ci" "ci-tky" "verify"
     "fix" "setup-js" "docs-api" "docs-build" "docs-deploy" "test-e2e" "test-e2e-snapshot" "test-e2e-qa" "test-e2e-vm"
     "demo-advanced" "demo-ibex" "demo-go" "demo-kotlin"
-  ] ++ lib.optional darwin "demo-swift") launcher;
+  ] ++ lib.optional darwin "demo-swift") launcher // {
+    check-js = {
+      type = "app";
+      meta.description = "Run Vite+ format and lint checks and Node tests";
+      program = toString (pkgs.writeShellScript "tky-check-js" ''
+        set -euo pipefail
+        ${js.vp}/bin/vp check --deny-warnings "$@"
+        ${pkgs.nodejs}/bin/node --test docs/site/site_target.test.mjs toolchain/std/vscode/launch_policy.test.mjs
+      '');
+    };
+    fix = {
+      type = "app";
+      meta.description = "Apply Vite+ format and lint fixes";
+      program = toString (pkgs.writeShellScript "tky-fix" ''
+        exec ${js.vp}/bin/vp check --fix --deny-warnings "$@"
+      '');
+    };
+    fmt-js = {
+      type = "app";
+      meta.description = "Apply Vite+ format and lint fixes";
+      program = toString (pkgs.writeShellScript "tky-fmt-js" ''
+        exec ${js.vp}/bin/vp check --fix --deny-warnings "$@"
+      '');
+    };
+  };
 }

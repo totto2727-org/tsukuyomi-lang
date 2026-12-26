@@ -16,4 +16,5 @@ ignore = [
   "toolchain/scripts/**",
   "toolchain/tests/**",
   "docs/compatibility/gen_compatibility_docs.tkyx",
+  "vite.config.mjs",
 ]

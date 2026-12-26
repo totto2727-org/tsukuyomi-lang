@@ -20,7 +20,6 @@
   effectJs ? (callPackage ../nix/javascript.nix { }).effect,
   nodejs,
   zip,
-  python3,
   seedWasm ? fetchurl {
     name = "tky-command.wasm";
     urls = [
@@ -72,6 +71,7 @@ let
       zip
       binaryen
       wasmtime
+      wasm-tools
       wac-cli
       fsl
       fsl-testgen
@@ -89,6 +89,7 @@ let
     export TKY_FIBER_STACK_KB=65536
     export TKY_JOBS="''${TKY_JOBS:-''${NIX_BUILD_CORES:-1}}"
     export TKY_WASM_OPT="${binaryen}/bin/wasm-opt"
+    export TKY_WASM_TOOLS="${wasm-tools}/bin/wasm-tools"
     export TKY_REPO_ROOT="$PWD"
 
     stage_dir="$TMPDIR/tky-build"
@@ -172,10 +173,12 @@ stdenv.mkDerivation {
     mkdir -p "$stage_dir/bin" "$stage_dir/wasm"
 
     cp ${nativeTools}/bin/* "$stage_dir/bin/"
-    "$stage_dir/bin/tky" build --no-cache --target wasm-cm "$PWD/cmd/tky_wasm" -o "$stage_dir/raw.wasm"
-    ${python3}/bin/python3 ${./scripts/wasm_cm/optimize.py} "$stage_dir/raw.wasm" "$stage_dir/wasm/tky.wasm" ${commandBinaryen}/bin/wasm-opt
-    bash ${./scripts/test_wasm_command_leak.sh} "$stage_dir/wasm/tky.wasm"
-    bash ${../nix/verify-wasm.sh} "$stage_dir/wasm/tky.wasm" "${lib.cleanSource ../examples/wasm_cm_demo/core_sync_app}"
+    TKY_WASM_OPT="${commandBinaryen}/bin/wasm-opt" \
+    TKY_WASM_TOOLS="${wasm-tools}/bin/wasm-tools" \
+      "$stage_dir/bin/tky" build --no-cache --target wasm-cm --wasm-opt "$PWD/cmd/tky_wasm" -o "$stage_dir/wasm/tky.wasm"
+    TKY_VERIFY_WASM_PATH="$stage_dir/wasm/tky.wasm" \
+    TKY_VERIFY_WASM_PROJECT="${lib.cleanSource ../examples/wasm_cm_demo/core_sync_app}" \
+      "$stage_dir/bin/tky" --target-dir "$stage_dir/verify-wasm-build" test --no-sync --e2e "$PWD/tests/wasm_command_verify"
 
     runHook postBuild
   '';
@@ -206,6 +209,7 @@ stdenv.mkDerivation {
         --set-default TKY_WASMTIME "${wasmtime}/bin/wasmtime" \
         --set-default TKY_EFFECT_ENTRY "${effectJs}/node_modules/effect/dist/index.js" \
         --set-default TKY_WASM_OPT "${binaryen}/bin/wasm-opt" \
+        --set-default TKY_WASM_TOOLS "${wasm-tools}/bin/wasm-tools" \
         --set-default TKY_WAC "${wac-cli}/bin/wac" \
         --set-default TKY_WASM_COMPONENT_DIR "${wasmComponents}" \
         --set-default TKY_WASM_COMPONENT_MANIFEST "${wasmComponents}/manifest.sha256" \

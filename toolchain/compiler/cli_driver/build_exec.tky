@@ -960,9 +960,9 @@ pub fn resolveNativeBackend raw =
     raise (IoError { message = "unknown backend `" ++ t ++ "` (expected `c` or `c11`)" })
 
 pub fn resolveLinkArtifactOpts :
-  @pkg.WorkspaceGraph -> String -> Option Bool -> Option Bool -> Option Bool -> Bool ->
+  @pkg.WorkspaceGraph -> String -> Option Bool -> Option Bool -> Option Bool -> Option Bool -> Bool ->
   @pkg.ResolvedArtifactOpts ! [IoError] with { Fs }
-pub fn resolveLinkArtifactOpts graph targetName emitHeader emitJs emitWit release =
+pub fn resolveLinkArtifactOpts graph targetName emitHeader emitJs emitWit wasmOpt release =
   let cfg =
     match findMainPkg graph.packages 0 (@list.len graph.packages) with
       | Some mainPkg ->
@@ -974,7 +974,7 @@ pub fn resolveLinkArtifactOpts graph targetName emitHeader emitJs emitWit releas
     emitHeader = emitHeader,
     emitJs = emitJs,
     emitWit = emitWit,
-    wasmOpt = None,
+    wasmOpt = wasmOpt,
     release = release
   }
   let (ok, resolved, errMsg) = @pkg.resolveArtifactOptions cfg targetName cli
@@ -2330,10 +2330,32 @@ fn verifyNeededWitPlugs entries i liveImports ifaceMap seenPaths out =
           @mutableArray.push out resolved
     verifyNeededWitPlugs entries (i + 1) liveImports ifaceMap seenPaths out
 
+fn checkOptimizedCommandSize : Int -> Unit ! [IoError]
+fn checkOptimizedCommandSize size =
+  if size <= 0 then
+    raise (IoError { message = "compiler Command output is empty" })
+  else if size >= 26214400 then
+    raise (IoError { message = "compiler Command reaches the 25 MiB limit (" ++ @int.toString size ++ " bytes >= 26214400)" })
+  else ()
+
+fn validateOptimizedCommandFile : String -> Unit ! [IoError] with { Fs, Env, Proc }
+fn validateOptimizedCommandFile path =
+  let info = @fs.stat path
+  if @array.len info < 3 || @array.at info 0 == 0 || @array.at info 1 != 1 then
+    raise (IoError { message = "compiler Command output is missing or not a regular file: " ++ path })
+  else
+    let _ = checkOptimizedCommandSize (@array.at info 2)
+    let rawTools = @str.trim (@env.getOr "TKY_WASM_TOOLS" "")
+    let wasmToolsBin = if @str.len rawTools > 0 then rawTools else @wasm_cm.pinnedWasmToolsPath ()
+    let (vrc, _, verr) = @proc.capture wasmToolsBin ["validate", path]
+    if vrc != 0 then
+      raise (IoError { message = "wasm-tools validate failed: " ++ @str.trim verr })
+    else ()
+
 fn plugAndPublishComponent :
   MutableBuffer -> List ResolvedWitPlug -> MutableMap String (Array String) ->
-  String -> String -> Unit ! [IoError] with { Fs, Env, Proc, @cache.CacheOs, Mut }
-fn plugAndPublishComponent compBuf entries ifaceMap stageDir finalWasm =
+  String -> String -> Bool -> Unit ! [IoError] with { Fs, Env, Proc, @cache.CacheOs, Mut }
+fn plugAndPublishComponent compBuf entries ifaceMap stageDir finalWasm validateOptimizedCommand =
   let liveImports = @wasm_cm.scanComponentImports compBuf
   let plugPathsVec = @mutableArray.new ()
   let _ = verifyNeededWitPlugs entries 0 liveImports ifaceMap (@mutableMap.new ()) plugPathsVec
@@ -2341,7 +2363,10 @@ fn plugAndPublishComponent compBuf entries ifaceMap stageDir finalWasm =
   if @array.len plugPaths == 0 then
     let tmpOut = @cache.uniqueTmpPath finalWasm
     let _ =
-      (@fs.writeBuffer tmpOut compBuf)
+      (
+        let _ = @fs.writeBuffer tmpOut compBuf
+        if validateOptimizedCommand then validateOptimizedCommandFile tmpOut else ()
+      )
         |> catch
           | IoError { message } ->
             let _ = @cache.unlinkFile tmpOut
@@ -2360,10 +2385,19 @@ fn plugAndPublishComponent compBuf entries ifaceMap stageDir finalWasm =
     if rc != 0 then
       let _ = @cache.unlinkFile tmpOut
       raise (IoError { message = "[TKY-WIT-PLUG-003] `wac plug` failed with exit code " ++ @int.toString rc ++ ": " ++ err })
-    else if @cache.atomicRename tmpOut finalWasm then ()
     else
-      let _ = @cache.unlinkFile tmpOut
-      raise (IoError { message = "[TKY-WIT-PLUG-003] atomic rename failed publishing plugged component to " ++ finalWasm })
+      let _ =
+        if validateOptimizedCommand then
+          (validateOptimizedCommandFile tmpOut)
+            |> catch
+              | IoError { message } ->
+                let _ = @cache.unlinkFile tmpOut
+                raise (IoError { message = message })
+        else ()
+      if @cache.atomicRename tmpOut finalWasm then ()
+      else
+        let _ = @cache.unlinkFile tmpOut
+        raise (IoError { message = "[TKY-WIT-PLUG-003] atomic rename failed publishing plugged component to " ++ finalWasm })
 
 fn emitWasmFromProgram :
   GlobalOpts -> @typ.CheckedWorkspace -> @mir.MirProgram -> @mir.MirOptMeta ->
@@ -2434,7 +2468,7 @@ fn emitWasmFromProgramWithCache g checked mirProg optMeta buildDir artOpts force
       if command then
         @wasm_cm.encodeWasiCommandWithWitPlugs prelude (@wasm_cm.commandAdapterBytes ()) coreBuf plugIfaces witPkgs
       else @wgen.wrapCmLibraryComponent mirProg checked rtStats coreBuf
-    let _ = plugAndPublishComponent compBuf witEntries witIfaceMap stageDir finalWasm
+    let _ = plugAndPublishComponent compBuf witEntries witIfaceMap stageDir finalWasm (command && artOpts.wasmOpt)
     let outputs =
       if artOpts.emitWit then (
         let witSrc =
@@ -2612,7 +2646,7 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
   let isWasm = isWasmCompileTarget effTarget
   let fileContents = @mutableMap.new ()
   let graph = @pkg.discoverWorkspaceForTargetWithModeAndCache dir effTarget @pkg.DiscoverBuild fileContents
-  let artOpts = resolveLinkArtifactOpts graph effTarget bOpts.emitHeader bOpts.emitJs bOpts.emitWit bOpts.release
+  let artOpts = resolveLinkArtifactOpts graph effTarget bOpts.emitHeader bOpts.emitJs bOpts.emitWit bOpts.wasmOpt bOpts.release
   let wStem = resolveWasmArtifactStem graph.moduleName
   let nStem = moduleStem graph.moduleName
   let effBackend =
@@ -2881,6 +2915,7 @@ pub fn execRun g rOpts =
     emitHeader = None,
     emitJs = rOpts.emitJs,
     emitWit = None,
+    wasmOpt = None,
     emitGo = false,
     release = rOpts.release,
     noCache = rOpts.noCache,
@@ -3047,6 +3082,7 @@ fn execSinglePackage g pOpts =
       emitHeader = None,
       emitJs = if resolved.canonicalName == "web" then Some true else None,
       emitWit = None,
+      wasmOpt = None,
       emitGo = false,
       release = false,
       noCache = pOpts.noCache,

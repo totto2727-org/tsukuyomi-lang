@@ -1,0 +1,172 @@
+#!/usr/bin/env tkyx
+
+-- Build checkout CLI tools (cmd/tky, and unless compiler-only, cmd/tkyx and
+-- cmd/fsl_testgen_target_tky) inside toolchain/ and publish atomically.
+
+fn dcIsExecutable : String -> Bool with { Proc }
+fn dcIsExecutable path =
+  if @str.len path == 0 then false
+  else
+    let (rc, _, _) =
+      (@proc.capture "sh" ["-c", "test -x \"$1\"", "_", path])
+        |> catch
+          | IoError { message = _ } -> (1, "", "")
+    rc == 0
+
+fn dcCommandPath : String -> String with { Proc }
+fn dcCommandPath name =
+  let (rc, out, _) =
+    (@proc.capture "sh" ["-c", "command -v \"$1\" 2>/dev/null || true", "_", name])
+      |> catch
+        | IoError { message = _ } -> (1, "", "")
+  if rc == 0 then @str.trim out else ""
+
+fn dcRunWithEnv : List (String, String) -> String -> List String -> Int ! [IoError] with { Proc }
+fn dcRunWithEnv envPairs prog args =
+  let script = "while [ \"$1\" != \"--\" ]; do export \"$1\"; shift; done; shift; exec \"$@\""
+  let argv =
+    @mut.withLocalMut (\() ->
+      let a = @mutableArray.fromList ["-c", script, "_"]
+      let _ = dcPushEnv a envPairs 0
+      let _ = @mutableArray.push a "--"
+      let _ = @mutableArray.push a prog
+      let _ = dcPushStrs a args 0
+      @mutableArray.toList a)
+  @proc.run "sh" argv
+
+fn dcPushEnv : MutableArray String -> List (String, String) -> Int -> Unit with { Mut }
+fn dcPushEnv dst pairs i =
+  if i < 0 || i >= @list.len pairs then ()
+  else
+    let (k, v) = @list.at pairs i
+    let _ = @mutableArray.push dst (k ++ "=" ++ v)
+    dcPushEnv dst pairs (i + 1)
+
+fn dcPushStrs : MutableArray String -> List String -> Int -> Unit with { Mut }
+fn dcPushStrs dst src i =
+  if i < 0 || i >= @list.len src then ()
+  else
+    let _ = @mutableArray.push dst (@list.at src i)
+    dcPushStrs dst src (i + 1)
+
+fn dcCaptureChecked : String -> List String -> String ! [IoError] with { Proc }
+fn dcCaptureChecked prog args =
+  let (rc, out, err) = @proc.capture prog args
+  if rc != 0 then
+    raise (IoError { message = prog ++ " failed (exit " ++ @int.toString rc ++ "): " ++ @str.trim err })
+  else @str.trim out
+
+fn dcCopyExec : String -> String -> Unit ! [IoError] with { Fs, Proc }
+fn dcCopyExec src dst =
+  let bytes = @fs.readBytes src
+  let ok = @fs.writeBytes dst bytes
+  if not ok then raise (IoError { message = "failed to write " ++ dst })
+  else
+    let _ =
+      (@fs.chmod dst 493)
+        |> catch
+          | IoError { message = _ } -> ()
+    if not (dcIsExecutable src) then
+      raise (IoError { message = "missing built executable: " ++ src })
+    else ()
+
+fn dcMoveForce : String -> String -> Unit ! [IoError] with { Proc }
+fn dcMoveForce src dst =
+  let rc = @proc.run "mv" ["-f", src, dst]
+  if rc != 0 then raise (IoError { message = "mv failed for " ++ dst }) else ()
+
+fn dcCleanup : String -> Unit with { Fs }
+fn dcCleanup dir =
+  (@fs.removeAll dir)
+    |> catch
+      | IoError { message = _ } -> ()
+
+fn dcRequireEnv : String -> String ! [IoError] with { Env }
+fn dcRequireEnv key =
+  let v = @env.getOr key ""
+  if @str.len v == 0 then raise (IoError { message = "missing required environment variable: " ++ key })
+  else v
+
+fn dcBuildTools : String -> Bool -> Bool -> Unit ! [IoError] with { Fs, Env, Proc }
+fn dcBuildTools cwd compilerOnly bootstrapOnly =
+  let _ = dcRequireEnv "TKY_NATIVE_LIB_DIR"
+  let _ = dcRequireEnv "TKY_RT_INCLUDE_DIR"
+  let _ = dcRequireEnv "TKY_RT_LIB_PATH"
+  let out = cwd ++ "/_build/dev/tools"
+  let binDir = cwd ++ "/_build/bin"
+  let _ = @fs.mkdirAll binDir
+  let _ = @fs.mkdirAll out
+  let stageDir = @fs.mkdtemp (cwd ++ "/_build/dev/next.XXXXXXXX")
+  let res =
+    (
+      let _ = @fs.mkdirAll (stageDir ++ "/bin")
+      let explicit = @env.getOr "TKY_BOOTSTRAP_CLI" ""
+      let initial =
+        if @str.len explicit > 0 then explicit
+        else if dcIsExecutable (binDir ++ "/tky") then binDir ++ "/tky"
+        else if dcIsExecutable (@env.getOr "TKY_BIN" "") then @env.getOr "TKY_BIN" ""
+        else
+          let onPath = dcCommandPath "tky"
+          if @str.len onPath > 0 then onPath
+          else
+            let seedEnv = @env.getOr "TKY_COMMAND_SEED" ""
+            let seed =
+              if @str.len seedEnv > 0 then seedEnv
+              else dcCaptureChecked "nix" ["build", "--no-link", "--no-update-lock-file", "--print-out-paths", "..#seed"]
+            let triple = dcRequireEnv "TKY_HOST_TRIPLE"
+            let rc = dcRunWithEnv [("stage_dir", stageDir)] "bash" ["../nix/bootstrap-command.sh", seed, triple]
+            if rc != 0 then raise (IoError { message = "bootstrap-command.sh failed (exit " ++ @int.toString rc ++ ")" })
+            else stageDir ++ "/bin/tky"
+      let _ =
+        if not (dcIsExecutable initial) then
+          raise (IoError { message = "Missing bootstrap compiler: " ++ initial })
+        else ()
+      if bootstrapOnly then
+        let rc = dcRunWithEnv [("TKY_BIN", initial)] initial ["build", "--backend", "c", "cmd/tkyx", "-o", out ++ "/tkyx"]
+        if rc != 0 then @sys.exit rc
+        else
+          let _ = dcCopyExec (out ++ "/tkyx") (stageDir ++ "/tkyx")
+          dcMoveForce (stageDir ++ "/tkyx") (binDir ++ "/tkyx")
+      else
+        let rc1 = dcRunWithEnv [("TKY_BIN", initial)] initial ["build", "--backend", "c", "cmd/tky", "-o", out ++ "/tky"]
+        if rc1 != 0 then @sys.exit rc1
+        else if compilerOnly then
+          let _ = dcCopyExec (out ++ "/tky") (stageDir ++ "/tky")
+          dcMoveForce (stageDir ++ "/tky") (binDir ++ "/tky")
+        else
+          let builtTky = out ++ "/tky"
+          let rc2 = dcRunWithEnv [("TKY_BIN", builtTky)] builtTky ["build", "--backend", "c", "cmd/tkyx", "-o", out ++ "/tkyx"]
+          if rc2 != 0 then @sys.exit rc2
+          else
+            let rc3 = dcRunWithEnv [("TKY_BIN", builtTky)] builtTky ["build", "--backend", "c", "cmd/fsl_testgen_target_tky", "-o", out ++ "/fsl-testgen-target-tky"]
+            if rc3 != 0 then @sys.exit rc3
+            else
+              let _ = dcCopyExec (out ++ "/tky") (stageDir ++ "/tky")
+              let _ = dcCopyExec (out ++ "/tkyx") (stageDir ++ "/tkyx")
+              let _ = dcCopyExec (out ++ "/fsl-testgen-target-tky") (stageDir ++ "/fsl-testgen-target-tky")
+              let _ = dcMoveForce (stageDir ++ "/tky") (binDir ++ "/tky")
+              let _ = dcMoveForce (stageDir ++ "/tkyx") (binDir ++ "/tkyx")
+              dcMoveForce (stageDir ++ "/fsl-testgen-target-tky") (binDir ++ "/fsl-testgen-target-tky")
+    ) |> catch
+      | IoError { message } ->
+        let _ = dcCleanup stageDir
+        raise (IoError { message = message })
+  let _ = dcCleanup stageDir
+  res
+
+pub fn main () =
+  let ok =
+    (
+      if not (@fs.exists "tky.mod") || not (@fs.exists "../flake.nix") then
+        raise (IoError { message = "Run at the repository root or in toolchain/" })
+      else
+        let cwd = dcCaptureChecked "sh" ["-c", "pwd -P"]
+        let args = @env.args ()
+        let mode = if @list.len args > 0 then @list.at args 0 else ""
+        dcBuildTools cwd (mode == "compiler-only") (mode == "bootstrap-tkyx")
+    ) |> catch
+      | IoError { message } ->
+        let _ = @io.eprintln message
+        let _ = @sys.exit 1
+        ()
+  ok

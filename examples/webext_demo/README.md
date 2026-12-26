@@ -5,7 +5,7 @@ Run `npm install` and `tky build --target webext` here. In chrome://extensions e
 Set `TKY_STD_DIR` to the absolute path of `toolchain/std` in the compiler checkout.
 Use a fresh output path for each build. For example, run
 `tky package --target chrome-ext -o _build/demo`, then
-`python3 verify.py _build/demo` to check the unpacked files and ZIP together.
+`TKY_WEBEXT_DIR="$PWD/_build/demo" tky test --no-sync --e2e ../../toolchain/tests/webext_verify` to check the unpacked files and ZIP together.
 The example injects its content script only on https://example.com/*.
 
 The CLI uses the pinned Rolldown 1.3.2 wrapper via `TKY_ROLLDOWN` or resolves `rolldown` on PATH. For a trusted local installation, set `TKY_ROLLDOWN="$PWD/node_modules/.bin/rolldown"`. Packaging requires Node.js and the Info-ZIP `zip` command on PATH. For a

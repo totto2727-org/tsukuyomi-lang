@@ -45,6 +45,9 @@ Run Nix and `scripts/dev.sh` from the repository root. Run compiler, Cargo and t
 - Keep `todo` release-gated: `TKY-TODO-001` warns in dev/check, traps at runtime in dev, and hard-fails `tky build --release` (native and Wasm).
 - Do not reintroduce `flow` syntax (`*_flow.tky`); model state machines in co-located `*.fsl` auto-synced by `tky prove` (`--no-sync` / `--check-sync` in CI).
 - Keep proof-guided MIR optimization (`toolchain/compiler/mir/pgo.tky`) fail-closed, Wasm split into `wasm-jspi` / `wasm-cm`, and linting/formatting unified under `tky check [--fix]`.
+- Do not use Python (`*.py` or `python3`) in builds, tests, verification, or helper scripts; optimize Wasm Commands inside `tky build --target wasm-cm --wasm-opt`. Only upstream tool definitions in `nix/packages/fsl.nix` and `nix/packages/fsl-testgen.nix` are exempt.
+- Consolidate all tests and verification into standard test runners (`tky test` / `tky test --e2e` / `cargo test`); do not add standalone test or verification scripts (including `.py`, `.mjs`, `.sh`, or `.tkyx`) without prior approval.
+- Unify non-test helper, generator, and launch-orchestration scripts in `.tkyx`; do not use `.mjs` for helper scripts, and restrict `.sh` to minimal pre-bootstrap launch shims.
 - Keep normal tests VM-free and isolated-VM QA strictly inside `nix run .#test-e2e-vm`.
 - Compose Effect Layers sequentially with `.pipe(Layer.provideMerge(...))`; avoid lint suppressions and shell heredocs.
 - Co-locate docs, tests, and `*.fsl` specs at minimal scope (`inline` -> sibling `*_test.tky`/`*_wbtest.tky`/`*.fsl` -> small submodule -> package + `README.md` -> feature/group -> repo root only when repo-wide).

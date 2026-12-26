@@ -68,6 +68,7 @@
         pkgs:
         {
           rolldown = (jsFor pkgs).rolldownCli;
+          vp = (jsFor pkgs).vp;
           seed = pkgs.tsukuyomi.seedWasm;
           bridges = pkgs.tsukuyomi.bridgeBundle;
           inherit (pkgs)
