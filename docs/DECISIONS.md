@@ -57,7 +57,7 @@ Tsukuyomi treats Effect typing as a static contract rather than a mandatory runt
 Tsukuyomi maintains a permanent boundary between routine tests and isolated-VM QA suites:
 
 - **Normal tests (VM-free):** `tky test`, `nix run .#test`, and `nix run .#ci` run without a hypervisor and include in-process security tests (`std/*_security_test.tky`).
-- **Isolated-VM defensive QA E2E:** `scripts/e2e_vm_qa.tkyx` / `nix run .#test-e2e-vm` runs separately against an isolated VM and exits safely with skip guidance when invoked on a host without VM capability.
+- **Isolated-VM defensive QA E2E:** `toolchain/qa/vm_qa` (`tky test --no-sync --e2e qa/vm_qa`) / `nix run .#test-e2e-vm` runs separately against an isolated VM and exits safely with skip guidance when invoked on a host without VM capability.
 
 ## Security Audit & Differential Review Policy
 

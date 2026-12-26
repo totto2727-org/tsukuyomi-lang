@@ -8,7 +8,7 @@
 - `toolchain/bridges/`: Foreign C-ABI/host bridges (`swift`, `kotlin`, `go`) and `WRAPPER_CODEGEN_SPEC.md`.
 - `toolchain/std/`: Pure-`.tky` standard library packages with co-located `*.fsl`, tests, and `README.md` (plus `toolchain/std/sandbox_guest_driver/guest_sys.c`, `toolchain/std/vscode/host_bridge.mjs`).
 - `toolchain/specs/`: Whole-repository runtime specs (`runtime_fiber_lifecycle.fsl`, `runtime_perceus_rc.fsl`, `mn_scheduler_wakeup.{tla,cfg}`), `testplans/`, and `VERIFICATION_REPORT.md`.
-- `.ael/`, `projects/cli/`, `toolchain/scripts/`, `toolchain/tests/`, `projects/vscode/`, `docs/`, `examples/`: Architecture lock model, `toolchain/cmd/fsl_testgen_target_tky`, executable `.tkyx` scripts, ADRs/compatibility/references, and runnable demos.
+- `.ael/`, `projects/cli/`, `toolchain/scripts/`, `toolchain/tests/`, `toolchain/qa/`, `projects/vscode/`, `docs/`, `examples/`: Architecture lock model, `toolchain/cmd/fsl_testgen_target_tky`, executable `.tkyx` scripts, opt-in QA packages, ADRs/compatibility/references, and runnable demos.
 - `toolchain/package.nix`, `flake.nix`, `flake.lock`: Nix packaging pinned to `nixpkgs` rev `2786a2a72088ecf32aea5b3ec52099e6a7cff78f`.
 
 ## Development workflow
@@ -28,10 +28,10 @@ Run Nix and `scripts/dev.sh` from the repository root. Run compiler, Cargo and t
 - `tky test --gen <path>`: Generates `@oracle` and constraint-based test skeletons from `.tky` and `*.fsl`.
 - `nix run .#docs-api`: Builds static 3-column HTML API docs (with `*.fsl` inline `<svg>` diagrams) under `docs/site/_site/api`.
 - Run `bash scripts/dev.sh test-e2e` explicitly for live builds, network and platform checks. Keep them out of routine integration. See [test selection](nix/README.md#test-selection).
-- `nix run .#test-e2e-vm`: Isolated-VM defensive QA (`toolchain/scripts/e2e_vm_qa.tkyx`); skips cleanly with exit `0` without VM capability.
-- `nix run .#test-e2e-qa`: Extended host defensive QA (`toolchain/scripts/e2e_host_qa.tkyx`), separate from fast `nix run .#ci`.
+- `nix run .#test-e2e-vm`: Isolated-VM defensive QA (`toolchain/qa/vm_qa` via `tky test --no-sync --e2e qa/vm_qa`); skips cleanly with exit `0` on non-VM hosts unless `TKY_REQUIRE_VM_QA=1` or Linux `TKY_DEV_ENV=vm`.
+- `nix run .#test-e2e-qa`: Extended host defensive QA (`toolchain/qa/host_qa` via `tky test --no-sync --e2e qa/host_qa`), separate from fast `nix run .#ci`.
 - `bash scripts/dev.sh check-ael test-compat` verifies AEL lock freshness and the slug validator. Run `ael lock` after `.ael/system.k` changes. Select `bash scripts/dev.sh check-compat` explicitly for generated compatibility docs.
-- `nix build .#tsukuyomi` / `nix build .#tsukuyomi.fixedPointCheck` / `(cd toolchain && tkyx scripts/test.tkyx)`: [2-stage Wasm seed bootstrap](toolchain/BOOTSTRAP.md) (`seedWasm -> Stage A -> bin/tky` and `tky.wasm`), opt-in Stage B/C byte-identical fixed-point check, and the independent workspace verification suite.
+- `nix build .#tsukuyomi` / `nix build .#tsukuyomi.fixedPointCheck` / `bash scripts/dev.sh workspace-test`: [2-stage Wasm seed bootstrap](toolchain/BOOTSTRAP.md) (`seedWasm -> Stage A -> bin/tky` and `tky.wasm`), opt-in Stage B/C byte-identical fixed-point check, and the workspace verification suite (including `tky test --no-sync --e2e tests/rust_pragma_check`).
 
 ## Core invariants
 
