@@ -23,10 +23,10 @@
   seedWasm ? fetchurl {
     name = "tky-command.wasm";
     urls = [
-      "https://tsukuyomi-wasm.totto2727.dev/v/0.3.0-cm.9a1ab9125d45/tky.wasm"
-      "https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/59e18091ed57ecc6ca7f8a3bfa8184183a0e3355/public/v/0.3.0-cm.9a1ab9125d45/tky.wasm"
+      "https://tsukuyomi-wasm.totto2727.dev/v/0.3.0-cm.d63df81dd7fc/tky.wasm"
+      "https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/354f1449bc6457dba621288cf90212d99f95b8f3/public/v/0.3.0-cm.d63df81dd7fc/tky.wasm"
     ];
-    hash = "sha256-bZNODsFnD7ljfNHRSZo5m5RYYzJ+a1KSBtgIwNopFrQ=";
+    hash = "sha256-I3cIhOc1RQc++yPqgWarsdX2qo/M1iyqy7to2cctZEA=";
   },
 }:
 let
@@ -127,7 +127,7 @@ let
         --env TKY_STD_DIR=/src/std --env TKY_REPO_ROOT=/src --env "TKY_TRIPLE=${stdenv.hostPlatform.config}" \
         --env TKY_NATIVE_LIB_DIR=/bridge/lib --env TKY_RT_INCLUDE_DIR=/bridge/include \
         --env TKY_RT_LIB_PATH=/bridge/lib/libtky_rt.a \
-        "${seedWasm}" emit-c --triple "${stdenv.hostPlatform.config}" --emit-cc-args /out/cc.args /src/cmd/tky /out/compiler.c
+        "${seedWasm}" lang c emit --triple "${stdenv.hostPlatform.config}" --emit-cc-args /out/cc.args /src/cmd/tky /out/compiler.c
       test -s "$stage_dir/bin/compiler.c"
       args=()
       while IFS= read -r arg || [[ -n "$arg" ]]; do
@@ -209,8 +209,8 @@ let
       "${stageA}/bin/tky" build --no-cache --backend c "$PWD/cmd/tky" -o "$stage_dir/stageB/tky"
       "$stage_dir/stageB/tky" build --no-cache --backend c --release "$PWD/cmd/tky" -o "$stage_dir/stageC/tky"
       "$stage_dir/stageC/tky" build --no-cache --backend c --release "$PWD/cmd/tky" -o "$stage_dir/stageD/tky"
-      "$stage_dir/stageC/tky" emit-c "$PWD/cmd/tky" "$stage_dir/stageC.c"
-      "$stage_dir/stageD/tky" emit-c "$PWD/cmd/tky" "$stage_dir/stageD.c"
+      "$stage_dir/stageC/tky" lang c emit "$PWD/cmd/tky" "$stage_dir/stageC.c"
+      "$stage_dir/stageD/tky" lang c emit "$PWD/cmd/tky" "$stage_dir/stageD.c"
       for suffix in .c /tky; do
         c="$stage_dir/stageC$suffix"
         d="$stage_dir/stageD$suffix"
