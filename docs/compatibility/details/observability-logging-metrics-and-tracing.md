@@ -23,7 +23,7 @@ Structured Logger capability (std/log) implemented today; OpenTelemetry tracing/
 
 | Tsukuyomi API                                               | Kind         | Source Equivalents      | Effect Contract | Notes                           |
 | ----------------------------------------------------------- | ------------ | ----------------------- | --------------- | ------------------------------- |
-| `type LogLevel / record LogRecord / capability Logger`      | `capability` | Effect Logger / moonlog | with { Logger } | Swappable log sinks             |
+| `type Level / record Record / capability Logger`            | `capability` | Effect Logger / moonlog | with { Logger } | Swappable log sinks             |
 | `levelToString / formatRecord / layerConsole / layerMemory` | `fn`         | Logger Layers           | Pure / Io       | Deterministic test capture      |
 | `log / debug (and level helpers)`                           | `fn`         | Effect.log / moonlog    | with { Logger } | Structured key-value Map fields |
 
@@ -84,7 +84,7 @@ Structured Logger capability (std/log) implemented today; OpenTelemetry tracing/
 | `effect-ts`        | `effect/ErrorReporter`           | `53597b351b66` | `std/log`        | `planned`     | -                                      | Structured error sink hooked into std/log and std/otel                |
 | `effect-ts`        | `effect/FiberDiagnostics`        | `53597b351b66` | `runtime/fiber`  | `planned`     | -                                      | Runtime fiber dump/trace hooks roadmap                                |
 | `effect-ts`        | `effect/Inspectable`             | `53597b351b66` | `std/log`        | `implemented` | -                                      | Structured formatting in std/log and std/expect                       |
-| `effect-ts`        | `effect/LogLevel`                | `53597b351b66` | `std/log`        | `implemented` | -                                      | LogLevel ADT in std/log                                               |
+| `effect-ts`        | `effect/LogLevel`                | `53597b351b66` | `std/log`        | `implemented` | -                                      | Level ADT in std/log                                                  |
 | `effect-ts`        | `effect/Logger`                  | `53597b351b66` | `std/log`        | `implemented` | -                                      | Logger capability with console/memory Layers                          |
 | `effect-ts`        | `effect/Metric`                  | `53597b351b66` | `std/metrics`    | `implemented` | `std/metrics/std_metrics_registry.fsl` | Unified counters/gauges/histograms with moonp8s                       |
 | `effect-ts`        | `effect/Tracer`                  | `53597b351b66` | `std/otel`       | `implemented` | `std/otel/std_otel_span_scope.fsl`     | Unified distributed tracing capability with moontel                   |

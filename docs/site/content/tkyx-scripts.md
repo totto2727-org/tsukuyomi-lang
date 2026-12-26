@@ -25,9 +25,9 @@ import:
 fn checkJson : String -> Int ! [IoError] with { Io, Fs }
 fn checkJson path =
   let raw = @fs.readFile path
-  match @json.parseJsonDoc raw with
+  match @json.parseDoc raw with
     | @result.Ok doc ->
-      let _ = @io.println (@json.stringifyJsonDoc doc)
+      let _ = @io.println (@json.stringifyDoc doc)
       0
     | @result.Err err ->
       let _ = @io.eprintln ("invalid JSON: " ++ err.message)

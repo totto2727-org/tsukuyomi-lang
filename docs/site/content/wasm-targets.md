@@ -77,8 +77,8 @@ link {
 
 ```tky
 let envSnap =
-  @cloudflare.cfEnvEmpty "req-1" 1
-    |> @cloudflare.cfEnvWithSecret "API_TOKEN" "secret-value"
+  @cloudflare.envEmpty "req-1" 1
+    |> @cloudflare.envWithSecret "API_TOKEN" "secret-value"
 let entry = @cloudflare.WorkerEntryConfig {
   workerName = "edge-api",
   wasmModulePath = "./edge_api.wasm",

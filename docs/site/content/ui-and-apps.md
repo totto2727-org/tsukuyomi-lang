@@ -18,9 +18,9 @@ slug: "ui-and-apps"
 pub fn demoView : @ui.ReactiveScope -> @ui.ReadSignal { count : Int, title : String } -> @ui.TemplatePlan
 pub fn demoView scope modelSig =
   @ui.view (\m ->
-    @ui.uiColumn (@array.fromList [
-      @ui.uiText m.title,
-      @ui.uiText (@int.toString m.count)
+    @ui.column (@array.fromList [
+      @ui.text m.title,
+      @ui.text (@int.toString m.count)
     ])) scope modelSig
 ```
 

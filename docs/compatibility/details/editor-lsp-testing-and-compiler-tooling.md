@@ -173,9 +173,9 @@ Active LSP 3.17 and VS Code extension capabilities (std/lsp, std/vscode), planne
 
 #### Key APIs
 
-| Tsukuyomi API                             | Kind | Source Equivalents | Effect Contract | Notes                                            |
-| ----------------------------------------- | ---- | ------------------ | --------------- | ------------------------------------------------ |
-| `withGoBoundary / decodeOk / decodeError` | `fn` | golang/cgo         | ! [GoError]     | Bidirectional Go cgo ownership envelope helpers. |
+| Tsukuyomi API                           | Kind | Source Equivalents | Effect Contract | Notes                                            |
+| --------------------------------------- | ---- | ------------------ | --------------- | ------------------------------------------------ |
+| `withBoundary / decodeOk / decodeError` | `fn` | golang/cgo         | ! [GoError]     | Bidirectional Go cgo ownership envelope helpers. |
 
 #### Constraints and Differences
 

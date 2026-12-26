@@ -4,12 +4,12 @@
 HTTP/1.1 & HTTP/2 client, the `ntex` (`tokio`) `SO_REUSEPORT` loopback server
 layer, and TLS-backed reverse-proxy helpers backed by `crates/tky-tls-bridge`.
 Programs that do not import `std/http_native` link zero TLS/HTTP/2 symbols.
-Pure Sans-IO routing, middleware, typed endpoints (`HttpEndpoint` / `HttpApi`),
+Pure Sans-IO routing, middleware, typed endpoints (`Endpoint` / `Api`),
 OpenAPI 3.1.0 projection, and in-memory testing live in `std/http`.
 
 ## Key Client APIs
 
-- `HttpClientConfig`, `defaultHttpClientConfig`, `sendDetailedWithConfig`, `sendWithConfig`, `sendDefault`, `clearClientPool`.
+- `ClientConfig`, `defaultClientConfig`, `sendDetailedWithConfig`, `sendWithConfig`, `sendDefault`, `clearClientPool`.
 - `RustlsHttpClientLayer`, `ConfiguredRustlsHttpClientLayer`, `RustlsDetailedHttpClientLayer`, `MockTlsHttpClientLayer`.
 - Pure SSRF, scheme allowlist, header-injection (CR/LF/NUL), cross-origin redirect credential stripping, timeout, and streaming body-size guards.
 
@@ -23,4 +23,4 @@ OpenAPI 3.1.0 projection, and in-memory testing live in `std/http`.
 
 - `http_client_security_guard.fsl` / `http_client_security_guard.testplan.json`: Formal security-guard state machine and testplan covering timeout, redirect, and body-limit invariants (synced via `tky prove`).
 - `http_tls_test.tky`, `http_tls_e2e_test.tky`, `http_tls_integration_e2e_test.tky`, `http_tls_conformance_test.tky`, `wire_policy_wbtest.tky`: Client unit, E2E, and FSL conformance suites.
-- `transport_test.tky`, `transport_e2e_test.tky`, `loopback_router_integration_e2e_test.tky`, `fullstack_e2e_test.tky`: Loopback `HttpRouter`, HTTP/2 multiplexing, `SO_REUSEPORT`, TLS proxy, and shared typed-endpoint/RPC E2E suites.
+- `transport_test.tky`, `transport_e2e_test.tky`, `loopback_router_integration_e2e_test.tky`, `fullstack_e2e_test.tky`: Loopback `Router`, HTTP/2 multiplexing, `SO_REUSEPORT`, TLS proxy, and shared typed-endpoint/RPC E2E suites.

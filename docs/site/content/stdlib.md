@@ -1,6 +1,6 @@
 ---
 title: "標準ライブラリ (std/)"
-description: "std/array・bytes・term・fs_walk・http_native・http・json (JsonDoc/NDJSON)・sql・cloudflare・sandbox・ui・oracle の実践リファレンス。"
+description: "std/array・bytes・term・fs_walk・http_native・http・json (Doc/NDJSON)・sql・cloudflare・sandbox・ui・oracle の実践リファレンス。"
 section: "標準ライブラリ"
 order: 6
 slug: "stdlib"
@@ -81,18 +81,18 @@ let router =
     |> (\r -> @http.routerUse r (@http.secureHeadersMiddleware (@http.defaultSecureHeadersConfig ())))
     |> (\r -> @http.routerUse r (@http.etagMiddleware (@http.defaultEtagConfig ())))
     |> (\r -> @http.routerUse r (@http.compressMiddleware (@http.defaultCompressConfig ())))
-    |> (\r -> @http.routerGet r "/health" (@http.HttpHandler (\_ -> @http.responseText 200 "ok")))
+    |> (\r -> @http.routerGet r "/health" (@http.Handler (\_ -> @http.responseText 200 "ok")))
 let client = @http.testClientNew router
 let checkResp = @http.testGet client "/health"
 let _ = (resp, checkResp)
 ```
 
-## JSON・`JsonDoc`・NDJSON（`std/json`） {#json}
+## JSON・`Doc`・NDJSON（`std/json`） {#json}
 
-キー順と浮動小数点表現をそのまま保持したい場合は `JsonDoc` を使い、ログなどの改行区切り JSON は NDJSON API で扱います。
+キー順と浮動小数点表現をそのまま保持したい場合は `Doc` を使い、ログなどの改行区切り JSON は NDJSON API で扱います。
 
 ```tky
-let parsed = @json.parseJsonDoc "{\"z\":1,\"a\":2.50}"
+let parsed = @json.parseDoc "{\"z\":1,\"a\":2.50}"
 let lines = @json.parseNdjsonDocs "{\"id\":1}\n{\"id\":2}\n"
 let _ = (parsed, lines)
 ```
@@ -111,8 +111,8 @@ let users = @sql.table "users" [
 let schema = @sql.dbSchema [users] []
 
 let envSnap =
-  @cloudflare.cfEnvEmpty "req-1" 1
-    |> @cloudflare.cfEnvWithSecret "API_TOKEN" "secret-value"
+  @cloudflare.envEmpty "req-1" 1
+    |> @cloudflare.envWithSecret "API_TOKEN" "secret-value"
 let _ = (schema, envSnap)
 ```
 
@@ -172,7 +172,7 @@ let _ = decoded
 | `tgrep`（高速文字列検索） | `std/fs_walk` + `std/bytes`（`indexOfByteSimd` / `forEachLineRange`） + `std/term` |
 | `tfd`（ファイル一覧検索） | `std/fs_walk`（`.gitignore` 対応 `walkTree`） + `std/glob` + `std/term` |
 | `tdu`（容量集計） | `std/fs_walk` + `std/term`（サイズ表記・バー表示） |
-| `tjq`（JSON 整形・抽出） | `std/json`（`JsonDoc` / NDJSON） + `std/num` + `std/term` |
+| `tjq`（JSON 整形・抽出） | `std/json`（`Doc` / NDJSON） + `std/num` + `std/term` |
 | `tawk`（区切り行集計） | `std/bytes`（`splitFieldsRanges` / `streamLinesFromChunks`） + `std/num` |
 
 ```tky

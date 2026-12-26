@@ -193,7 +193,7 @@ An initial scan of 4,156 public definitions flagged 11 functions for review. Ten
 | `mime.withMultipartSession`                                           | `Mut` on both the session body and wrapper                                                                                 |
 | `otel.withSpanOptions`, `otel.withSpanResult`, `otel.withSpanRaising` | `Tracer, Async, Mut` on the body and wrapper                                                                               |
 | `pool.withResourceIo`                                                 | `Async, Clock, Mut` on acquisition, callback and release                                                                   |
-| `rpc.rpcDispatchBatch`                                                | `Async, Mut, Tracer, Metrics, TimeSource` including the response builder                                                   |
+| `rpc.dispatchBatch`                                                   | `Async, Mut, Tracer, Metrics, TimeSource` including the response builder                                                   |
 | `stream.mapPar`                                                       | `Async, Clock, Mut` on the worker and enclosing call                                                                       |
 | `stream.groupedWithinPull`                                            | Constructs a `PullStream`. Its stored callback and subsequent `PullEmit` continuations require `Clock, Mut` when consumed. |
 

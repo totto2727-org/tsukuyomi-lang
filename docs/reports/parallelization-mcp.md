@@ -4,9 +4,9 @@
 
 ## 状態と実行順序
 
-- [ルーター](../../toolchain/std/mcp/router.tky)をセッションから分離した。`sessionNew ()` はフェーズとクライアント情報だけを持つ。`handleMessage` と `handleRawJson` は不変の `McpRouter` を第 1 引数に取る。
+- [ルーター](../../toolchain/std/mcp/router.tky)をセッションから分離した。`sessionNew ()` はフェーズとクライアント情報だけを持つ。`handleMessage` と `handleRawJson` は不変の `Router` を第 1 引数に取る。
 - [サーバー](../../toolchain/std/mcp/capabilities.tky)は初期化、要求の受け付け、終了をセマフォで同期する。準備完了後は不変のセッションを取得し、許可を返してからツールやリソース、プロンプトを処理する。終了時に状態を破棄し、受け付け済みの処理は完了まで進む。
-- `McpTransport.exchange` が要求ごとに応答を返す。`send`、`recv`、共有受信箱を削除した。通知の戻り値は `None`。クライアントは応答 ID を照合し、欠落や不一致を拒否する。`withMcpSession` 内では `Async` を使える。初期化結果は `clientInitialization` で取得する。
+- `McpTransport.exchange` が要求ごとに応答を返す。`send`、`recv`、共有受信箱を削除した。通知の戻り値は `None`。クライアントは応答 ID を照合し、欠落や不一致を拒否する。`withSession` 内では `Async` を使える。初期化結果は `clientInitialization` で取得する。
 - ツール、リソース、プロンプトの一覧では 256 件から記述子だけを `@parallelism.map` に渡す。コールバックと可変状態は渡さない。出力は直列時と同じ `@map.values` の順で、256 件未満は直列で処理する。
 - [FSL アダプター](../../toolchain/std/mcp/mcp_conformance_test.tky)の `stepMcpState` はルーター、状態、操作から次の状態と結果を返す純粋関数に変更した。状態の読み書きはアダプターの境界に限定した。
 

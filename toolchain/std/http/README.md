@@ -1,6 +1,6 @@
 # `std/http` (`@http`)
 
-Portable Sans-IO HTTP server, typed router, `HttpMiddleware.make` composition,
+Portable Sans-IO HTTP server, typed router, `Middleware.make` composition,
 built-in security/performance/operations middlewares, cookies, JWT/JWKS,
 content negotiation, streaming/SSE, WebSocket (RFC 6455), reverse proxy, static
 files, `std/schema` request validation with OpenAPI 3.1.0 generation,
@@ -60,7 +60,7 @@ let router =
     |> (\r -> @http.routerUse r (@http.etagMiddleware (@http.defaultEtagConfig ())))
     |> (\r -> @http.routerUse r (@http.compressMiddleware (@http.defaultCompressConfig ())))
     |> (\r -> @http.routerUse r (@http.cacheControlMiddleware (@http.defaultCacheControlConfig ())))
-    |> (\r -> @http.routerGet r "/health" (@http.HttpHandler (\_ -> @http.responseText 200 "ok")))
+    |> (\r -> @http.routerGet r "/health" (@http.Handler (\_ -> @http.responseText 200 "ok")))
 ```
 
 ### Cookies & Signed Cookies
@@ -130,7 +130,7 @@ let staticHandler =
 let proxy =
   @http_native.proxyHandlerWithTls
     (@http.defaultProxyConfig "https://backend.internal")
-    (@http_native.defaultHttpClientConfig ())
+    (@http_native.defaultClientConfig ())
 ```
 
 ### Deterministic `TestClient` & `ConnInfo`

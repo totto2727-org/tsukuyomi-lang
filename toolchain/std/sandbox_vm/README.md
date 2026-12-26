@@ -12,7 +12,7 @@ immutable snapshot capture, copy-on-write VM clones, and deterministic
   `std/crypto` and `tky_rt_file_content_sig`, atomic copy/save, and lockdir
   synchronization.
 - `guest_file.tky`: Binary-safe single-file guest transfer via `std/archive`
-  UStar archives over `vmExec`.
+  UStar archives over `exec`.
 
 ## Co-located Proofs & Tests
 

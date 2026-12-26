@@ -7,4 +7,4 @@ Pure `.tky` headless plotting package modeled as a separate optional package so 
 - `tween.tky`: Easing curves, `Tween`, and `PlotAppearScope` (`appearSlotsArray` for `@ui.CanvasRenderRequest`).
 - `hit.tky`: Circle, rect, annular wedge, and segment hit-testing plus `HoverState`.
 - `marks.tky`, `radial.tky`, `hierarchy.tky`, `plot.tky`: `Plot`, `Line`, `Area`, `Bar`, `Rule`, `Dot`, `Cell`, `Grid`, `Pie`, `Arc`, `RadialLine`, `RadialGrid`, `Sankey`, `Treemap`, `PlotAxis`, and `PlotLabel`.
-- `svg_emit.tky`: Canonical `@ui.uiSvgWith` + `@ui.serializeSvgUiNode` sanitized inline SVG emitter (delegating escaping and allowlist enforcement to `@ui`).
+- `svg_emit.tky`: Canonical `@ui.svgWith` + `@ui.serializeSvgUiNode` sanitized inline SVG emitter (delegating escaping and allowlist enforcement to `@ui`).

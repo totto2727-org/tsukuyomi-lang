@@ -1,7 +1,7 @@
 # `std/json` (`@json`)
 
 RFC 8259 JSON codec with UTF-8 surrogate-pair decoding, pretty printing,
-insertion-order- and float-lexeme-preserving `JsonDoc`, and streaming NDJSON
+insertion-order- and float-lexeme-preserving `Doc`, and streaming NDJSON
 framing via `@stream`.
 
 ## Co-located Proofs & Tests

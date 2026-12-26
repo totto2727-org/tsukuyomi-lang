@@ -78,9 +78,9 @@ Unified LanguageModel capability (std/ai), OpenAI/OpenAI-compatible Layer with o
 
 #### Key APIs
 
-| Tsukuyomi API                           | Kind | Source Equivalents   | Effect Contract                    | Notes                                                                  |
-| --------------------------------------- | ---- | -------------------- | ---------------------------------- | ---------------------------------------------------------------------- |
-| `withMcpSession / listTools / callTool` | `fn` | moonbitstack:moonmcp | ! [McpError] with { McpTransport } | Model Context Protocol session and capability lifecycle over JSON-RPC. |
+| Tsukuyomi API                        | Kind | Source Equivalents   | Effect Contract                    | Notes                                                                  |
+| ------------------------------------ | ---- | -------------------- | ---------------------------------- | ---------------------------------------------------------------------- |
+| `withSession / listTools / callTool` | `fn` | moonbitstack:moonmcp | ! [McpError] with { McpTransport } | Model Context Protocol session and capability lifecycle over JSON-RPC. |
 
 #### Constraints and Differences
 
