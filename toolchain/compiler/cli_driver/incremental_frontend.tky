@@ -1,0 +1,770 @@
+-- Wave-parallel incremental frontend & MIR lowering with semantic .iface v13 early cutoff.
+
+record IncFrontendMirResult {
+  checked : @typ.CheckedWorkspace,
+  units : List @mir.PkgMirUnit,
+  accumFastFns : MutableMap String @mir.MirFnFastMeta,
+  allArities : MutableMap String Int,
+  diags : List @diag.Diagnostic,
+  sources : MutableMap String String,
+  packagesCached : Int,
+  packagesCompiled : Int,
+  packagesCutoff : Int,
+  ifaceIoMs : Int,
+  parseMs : Int,
+  typecheckMs : Int,
+  mirIoMs : Int,
+  mirLowerMs : Int
+}
+
+fn pkgIsTestHolder : @pkg.PackageInfo -> Bool
+fn pkgIsTestHolder p =
+  @list.len p.wbtestFiles > 0 || @list.len p.bbtestFiles > 0
+
+fn loadWaveCachePair :
+  (@pkg.PackageInfo, Map String Int, String, String, String) ->
+  (Int, Option @typ.PkgIfaceRecord, Option @mir.PkgMirUnit) ! [IoError] with { Fs, Mut }
+fn loadWaveCachePair item =
+  let (p, imps, layoutKey, ifacePath, mirPath) = item
+  if not (@fs.exists ifacePath) || not (@fs.exists mirPath) then (p.pkgId, None, None)
+  else
+    match @typ.deserializePkgIface (@fs.readFile ifacePath) p imps with
+      | None -> (p.pkgId, None, None)
+      | Some rec ->
+        if rec.layout != layoutKey then (p.pkgId, None, None)
+        else
+          match @mir.deserializePkgMirUnit (@fs.readFile mirPath) with
+            | None -> (p.pkgId, None, None)
+            | Some u ->
+              if u.pkgId == p.pkgId && u.pkgPath == p.path then (p.pkgId, Some rec, Some u)
+              else (p.pkgId, None, None)
+
+fn loadWaveCachePairs :
+  Array (@pkg.PackageInfo, Map String Int, String, String, String) ->
+  Array (Int, Option @typ.PkgIfaceRecord, Option @mir.PkgMirUnit) ! [IoError] with { Fs, Mut, Async }
+fn loadWaveCachePairs items =
+  if @array.len items > 1 && @parallelism.jobs () > 1 then
+    @parallelism.mapFiles (\item -> loadWaveCachePair item) items
+  else
+    loadWaveCachePairsSerial items 0 (@mutableArray.new ())
+
+fn loadWaveCachePairsSerial :
+  Array (@pkg.PackageInfo, Map String Int, String, String, String) -> Int ->
+  MutableArray (Int, Option @typ.PkgIfaceRecord, Option @mir.PkgMirUnit) ->
+  Array (Int, Option @typ.PkgIfaceRecord, Option @mir.PkgMirUnit) ! [IoError] with { Fs, Mut }
+fn loadWaveCachePairsSerial items i out =
+  if i < 0 || i >= @array.len items then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (loadWaveCachePair (@array.at items i))
+    loadWaveCachePairsSerial items (i + 1) out
+
+fn buildAllImportsList : @pkg.WorkspaceGraph -> List @pkg.PackageInfo -> Int -> MutableArray (Map String Int) -> List (Map String Int) ! [IoError] with { Mut }
+fn buildAllImportsList graph pkgs i out =
+  if i < 0 || i >= @list.len pkgs then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@typ.packageImportsFor graph (@list.at pkgs i))
+    buildAllImportsList graph pkgs (i + 1) out
+
+fn bucketWaves : Array Int -> Int -> Int -> MutableArray (MutableArray Int) -> Unit with { Mut }
+fn bucketWaves depths i n waves =
+  if i < 0 || i >= n || i >= @array.len depths then ()
+  else
+    let d = @array.at depths i
+    let _ = if d >= 0 && d < @mutableArray.len waves then @mutableArray.push (@mutableArray.at waves d) i else ()
+    bucketWaves depths (i + 1) n waves
+
+fn makeEmptyWaves : Int -> MutableArray (MutableArray Int) -> Unit with { Mut }
+fn makeEmptyWaves rem out =
+  if rem < 0 then ()
+  else
+    let _ = @mutableArray.push out (@mutableArray.new ())
+    makeEmptyWaves (rem - 1) out
+
+fn publishMetaAndArtifacts :
+  String -> @pkg.PackageInfo -> @cache.PkgCacheEntry -> String -> String ->
+  @typ.CheckedPkg -> @typ.WavePkgIds -> @mir.PkgMirUnit -> String -> String -> List (String, Int) ->
+  Unit ! [IoError] with { Fs, Mut, @cache.CacheOs }
+fn publishMetaAndArtifacts base p e semKey layoutKey cp idCounts unit rawMir semHash pkgArities =
+  let safe = @pkg.sanitizeIdent p.path
+  let metaDir = base ++ "/meta"
+  let mirDir = base ++ "/mir"
+  let ifaceDir = base ++ "/ifaces"
+  let _ = @fs.mkdirAll metaDir
+  let _ = @fs.mkdirAll mirDir
+  let _ = @fs.mkdirAll ifaceDir
+  let metaPath = metaDir ++ "/" ++ safe ++ "_" ++ e.ownKey ++ "_p" ++ @int.toString p.pkgId ++ ".meta"
+  let tag = safe ++ "_" ++ semKey ++ "_p" ++ @int.toString p.pkgId
+  let mirPath = mirDir ++ "/" ++ tag ++ ".native.mir"
+  let ifacePath = ifaceDir ++ "/" ++ tag ++ ".iface"
+  let summaries = buildFastSigSummaries unit.fastMetas 0 (@list.len unit.fastMetas) (@mutableArray.new ())
+  let rawIface = @typ.serializePkgIfaceWithSemHash cp layoutKey semHash summaries pkgArities
+  let _ = publishCacheFile mirPath rawMir
+  let _ = publishCacheFile ifacePath rawIface
+  publishCacheFile metaPath (@int.toString idCounts.errors ++ ":" ++ @int.toString idCounts.caps)
+
+fn registerUnitCacheMaps :
+  @mir.PkgMirUnit -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> List (String, Int) with { Mut }
+fn registerUnitCacheMaps unit fast allArities =
+  let _ = registerUnitFastMetasLocal unit.fastMetas 0 (@list.len unit.fastMetas) fast
+  let pkgArities = @mutableArray.new ()
+  let _ = collectUnitArities unit.functions 0 (@list.len unit.functions) allArities pkgArities
+  @mutableArray.toList pkgArities
+
+fn buildOrderedList : List @pkg.PackageInfo -> MutableMap Int @typ.CheckedPkg -> Int -> MutableArray @typ.CheckedPkg -> List @typ.CheckedPkg with { Mut }
+fn buildOrderedList pkgs byId i out =
+  if i < 0 || i >= @list.len pkgs then @mutableArray.toList out
+  else
+    let p = @list.at pkgs i
+    let _ =
+      match @mutableMap.getOpt byId p.pkgId with
+        | Some cp -> @mutableArray.push out cp
+        | None -> ()
+    buildOrderedList pkgs byId (i + 1) out
+
+fn buildUnitsList : List @pkg.PackageInfo -> MutableMap Int @mir.PkgMirUnit -> Int -> MutableArray @mir.PkgMirUnit -> List @mir.PkgMirUnit with { Mut }
+fn buildUnitsList pkgs byId i out =
+  if i < 0 || i >= @list.len pkgs then @mutableArray.toList out
+  else
+    let p = @list.at pkgs i
+    let _ =
+      match @mutableMap.getOpt byId p.pkgId with
+        | Some u -> @mutableArray.push out u
+        | None -> ()
+    buildUnitsList pkgs byId (i + 1) out
+
+fn makeOrderedPlaceholders :
+  List @pkg.PackageInfo -> List (Map String Int) -> MutableMap Int @typ.CheckedPkg -> Int ->
+  MutableArray @typ.CheckedPkg -> List @typ.CheckedPkg with { Mut }
+fn makeOrderedPlaceholders pkgs allImps byId i out =
+  if i < 0 || i >= @list.len pkgs || i >= @list.len allImps then @mutableArray.toList out
+  else
+    let p = @list.at pkgs i
+    let cp =
+      match @mutableMap.getOpt byId p.pkgId with
+        | Some found -> found
+        | None -> @typ.emptyCheckedPkgPlaceholder p (@list.at allImps i)
+    let _ = @mutableArray.push out cp
+    makeOrderedPlaceholders pkgs allImps byId (i + 1) out
+
+fn computeLayoutsFromCounts :
+  List @pkg.PackageInfo -> MutableMap Int @typ.WavePkgIds -> Int -> Int -> Int -> String ->
+  MutableArray @typ.WavePkgIds -> MutableArray String -> Unit with { Mut }
+fn computeLayoutsFromCounts pkgs counts i errAcc capAcc layout idsOut layoutOut =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let _ = @mutableArray.push idsOut (@typ.WavePkgIds { errors = errAcc, caps = capAcc })
+    let _ = @mutableArray.push layoutOut layout
+    let c = @mutableMap.getOr counts i (@typ.WavePkgIds { errors = 0, caps = 0 })
+    let nextE = errAcc + c.errors
+    let nextC = capAcc + c.caps
+    let nextLayout =
+      if errAcc == nextE && capAcc == nextC then layout
+      else layout ++ "/" ++ @int.toString i ++ ":" ++ @int.toString nextE ++ ":" ++ @int.toString nextC
+    computeLayoutsFromCounts pkgs counts (i + 1) nextE nextC nextLayout idsOut layoutOut
+
+record ReuseLoopState {
+  errTags : Map String Int,
+  capSlots : Map String Int,
+  checkedById : Map Int @typ.CheckedPkg,
+  unitsById : Map Int @mir.PkgMirUnit,
+  semByPath : Map String String,
+  accumFast : Map String @mir.MirFnFastMeta,
+  allArities : Map String Int,
+  prepsById : Map Int @typ.PackagePreparation,
+  allTests : List @typ.CheckedTest,
+  allDiags : List @diag.Diagnostic,
+  allSources : Map String String,
+  ifaceIoMs : Int,
+  parseMs : Int,
+  tcMs : Int,
+  mirIoMs : Int,
+  mirLowMs : Int,
+  cached : Int,
+  compiled : Int,
+  cutoff : Int,
+  hasErr : Bool
+}
+
+fn runIncFallback :
+  String -> String -> List @pkg.PackageInfo -> Map String Int ->
+  @typ.CheckMode -> Bool -> Bool -> Map String Int ->
+  Bool -> Bool -> Map String String -> List (Map String Int) ->
+  Array (Array Int) -> Int ->
+  IncFrontendMirResult ! [IoError] with { Fs, Clock, Mut, Async }
+fn runIncFallback modName rootDir pkgs byPathMap mode wsHasMain release mainDirectMap hasSpecialForeign runBbTests fileContentsMap allImports waves maxDepth =
+  let n = @list.len pkgs
+  let fileContents = @mutableMap.fromMap fileContentsMap
+  let tP0 = @clock.nowMs ()
+  let inputsVec = @mutableArray.new ()
+  let _ = buildAllInputs pkgs 0 mode fileContents inputsVec
+  let inputsList = @mutableArray.toList inputsVec
+  let preps = @typ.preparePackageFilesParallel inputsList
+  let tP1 = @clock.nowMs ()
+  let counts = @mutableMap.new ()
+  let _ = recordPrepCounts preps 0 counts
+  let idsArr = @mutableArray.new ()
+  let layoutsArr = @mutableArray.new ()
+  let _ = computeLayoutsFromCounts pkgs counts 0 0 0 "" idsArr layoutsArr
+  let idsImm = @mutableArray.toArray idsArr
+  let tTc0 = @clock.nowMs ()
+  let (checkedMap, testsList, diagsList, sourcesMap) =
+    inferAllWavesFallback pkgs allImports preps idsImm waves 0 maxDepth mode (@map.empty ()) [] [] (@map.empty ())
+  let tTc1 = @clock.nowMs ()
+  let checkedById = @mutableMap.fromMap checkedMap
+  let allSources = @mutableMap.fromMap sourcesMap
+  let orderedPkgs = buildOrderedList pkgs checkedById 0 (@mutableArray.new ())
+  let graph = @pkg.WorkspaceGraph { moduleName = modName, rootDir = rootDir, packages = pkgs, byPath = @mutableMap.fromMap byPathMap }
+  let (ws, sortedDiags) =
+    @typ.buildCheckedWorkspaceFinal graph orderedPkgs testsList diagsList allSources runBbTests
+  if @diag.hasErrorDiagnostics sortedDiags then
+    IncFrontendMirResult {
+      checked = ws, units = [], accumFastFns = @mutableMap.new (), allArities = @mutableMap.new (),
+      diags = sortedDiags, sources = allSources, packagesCached = 0, packagesCompiled = n, packagesCutoff = 0,
+      ifaceIoMs = 0, parseMs = tP1 - tP0, typecheckMs = tTc1 - tTc0, mirIoMs = 0, mirLowerMs = 0
+    }
+  else
+    let _ = enforceTotality ws
+    let mainDirect = @mutableMap.fromMap mainDirectMap
+    let elideReqs = enforceReleaseContractsGate ws false wsHasMain mainDirect release
+    let bridgesOpt =
+      if hasSpecialForeign then
+        let bs = @mir.collectNativeBridgeProgram ws
+        Some (@mutableMap.toMap bs.tsIds, @mutableMap.toMap bs.swiftIds, @mutableMap.toMap bs.kotlinIds, @mutableMap.toMap bs.wasmIds)
+      else None
+    let wsModName = ws.moduleName
+    let errMap = @mutableMap.toMap ws.errorTags
+    let capMap = @mutableMap.toMap ws.capSlots
+    let elideMap = @mutableMap.toMap elideReqs
+    let tM0 = @clock.nowMs ()
+    let (fastMap, aritiesMap, unitsMap) =
+      lowerAllWavesFallback wsModName orderedPkgs errMap capMap checkedMap waves 0 maxDepth wsHasMain mainDirectMap bridgesOpt elideMap release (@map.empty ()) (@map.empty ()) (@map.empty ())
+    let tM1 = @clock.nowMs ()
+    IncFrontendMirResult {
+      checked = ws, units = buildUnitsList pkgs (@mutableMap.fromMap unitsMap) 0 (@mutableArray.new ()),
+      accumFastFns = @mutableMap.fromMap fastMap, allArities = @mutableMap.fromMap aritiesMap,
+      diags = sortedDiags, sources = allSources,
+      packagesCached = 0, packagesCompiled = n, packagesCutoff = 0,
+      ifaceIoMs = 0, parseMs = tP1 - tP0, typecheckMs = tTc1 - tTc0, mirIoMs = 0, mirLowerMs = tM1 - tM0
+    }
+
+fn buildAllInputs : List @pkg.PackageInfo -> Int -> @typ.CheckMode -> MutableMap String String -> MutableArray @typ.PackageInput -> Unit ! [IoError] with { Fs, Mut }
+fn buildAllInputs pkgs i mode fileContents out =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let _ = @mutableArray.push out (@typ.makePackageInput (@list.at pkgs i) mode fileContents)
+    buildAllInputs pkgs (i + 1) mode fileContents out
+
+fn recordPrepCounts : Array @typ.PackagePreparation -> Int -> MutableMap Int @typ.WavePkgIds -> Unit with { Mut }
+fn recordPrepCounts preps i out =
+  if i < 0 || i >= @array.len preps then ()
+  else
+    let pr = @array.at preps i
+    let _ = @mutableMap.set out pr.id (@typ.countDeclIds pr.decls)
+    recordPrepCounts preps (i + 1) out
+
+fn inferAllWavesFallback :
+  List @pkg.PackageInfo -> List (Map String Int) -> Array @typ.PackagePreparation -> Array @typ.WavePkgIds ->
+  Array (Array Int) -> Int -> Int -> @typ.CheckMode ->
+  Map Int @typ.CheckedPkg -> List @typ.CheckedTest -> List @diag.Diagnostic -> Map String String ->
+  (Map Int @typ.CheckedPkg, List @typ.CheckedTest, List @diag.Diagnostic, Map String String) with { Mut, Async }
+fn inferAllWavesFallback pkgs allImports preps idsImm waves w maxDepth mode checkedMap testsAcc diagsAcc sourcesMap =
+  if w > maxDepth || w < 0 || w >= @array.len waves then (checkedMap, testsAcc, diagsAcc, sourcesMap)
+  else
+    let idxs = @array.at waves w
+    let specsVec = @mutableArray.new ()
+    let _ = buildWaveInferSpecs pkgs allImports preps idsImm idxs 0 specsVec
+    let specsArr = @mutableArray.toArray specsVec
+    let rs = @typ.inferWavePackages checkedMap mode specsArr
+    let cMut = @mutableMap.fromMap checkedMap
+    let tMut = @mutableArray.fromList testsAcc
+    let dMut = @mutableArray.fromList diagsAcc
+    let sMut = @mutableMap.fromMap sourcesMap
+    let _ = storeWaveInferResults rs 0 cMut tMut dMut sMut
+    let nextC = @mutableMap.toMap cMut
+    let nextT = @mutableArray.toList tMut
+    let nextD = @mutableArray.toList dMut
+    let nextS = @mutableMap.toMap sMut
+    inferAllWavesFallback pkgs allImports preps idsImm waves (w + 1) maxDepth mode nextC nextT nextD nextS
+
+fn buildWaveInferSpecs :
+  List @pkg.PackageInfo -> List (Map String Int) -> Array @typ.PackagePreparation -> Array @typ.WavePkgIds ->
+  Array Int -> Int -> MutableArray (@pkg.PackageInfo, Map String Int, @typ.PackagePreparation, @typ.WavePkgIds) -> Unit with { Mut }
+fn buildWaveInferSpecs pkgs allImports preps idsImm idxs k out =
+  if k < 0 || k >= @array.len idxs then ()
+  else
+    let i = @array.at idxs k
+    let _ =
+      if i >= 0 && i < @list.len pkgs && i < @list.len allImports && i < @array.len preps && i < @array.len idsImm then
+        @mutableArray.push out (@list.at pkgs i, @list.at allImports i, @array.at preps i, @array.at idsImm i)
+      else ()
+    buildWaveInferSpecs pkgs allImports preps idsImm idxs (k + 1) out
+
+fn storeWaveInferResults :
+  Array @typ.WaveInferResult -> Int -> MutableMap Int @typ.CheckedPkg ->
+  MutableArray @typ.CheckedTest -> MutableArray @diag.Diagnostic -> MutableMap String String -> Unit with { Mut }
+fn storeWaveInferResults rs i checkedById allTests allDiags allSources =
+  if i < 0 || i >= @array.len rs then ()
+  else
+    let r = @array.at rs i
+    let _ = @mutableMap.set checkedById r.pkg.pkgId r.pkg
+    let _ = @list.fold (\_ t -> @mutableArray.push allTests t) () r.tests
+    let _ = @list.fold (\_ d -> @mutableArray.push allDiags d) () r.diags
+    let _ = @list.fold (\_ pair ->
+      let (fp, src) = pair
+      @mutableMap.set allSources fp src) () r.files
+    storeWaveInferResults rs (i + 1) checkedById allTests allDiags allSources
+
+fn lowerAllWavesFallback :
+  String -> List @typ.CheckedPkg -> Map String Int -> Map String Int -> Map Int @typ.CheckedPkg ->
+  Array (Array Int) -> Int -> Int -> Bool -> Map String Int ->
+  Option (Map String Int, Map String Int, Map String Int, Map String Int) -> Map String Int -> Bool ->
+  Map String @mir.MirFnFastMeta -> Map String Int -> Map Int @mir.PkgMirUnit ->
+  (Map String @mir.MirFnFastMeta, Map String Int, Map Int @mir.PkgMirUnit) ! [IoError] with { Fs, Mut, Async }
+fn lowerAllWavesFallback modName orderedPkgs errMap capMap checkedMap waves w maxDepth wsHasMain mainDirectMap bridgesOpt elideMap release fastMap aritiesMap unitsMap =
+  if w > maxDepth || w < 0 || w >= @array.len waves then (fastMap, aritiesMap, unitsMap)
+  else
+    let idxs = @array.at waves w
+    let wavePkgsVec = @mutableArray.new ()
+    let _ = collectWaveCheckedPkgs idxs 0 checkedMap wavePkgsVec
+    let wavePkgsArr = @mutableArray.toArray wavePkgsVec
+    let outs = @mir.lowerWavePackagesParallel modName orderedPkgs errMap capMap wavePkgsArr wsHasMain mainDirectMap fastMap bridgesOpt elideMap release false
+    let fMut = @mutableMap.fromMap fastMap
+    let aMut = @mutableMap.fromMap aritiesMap
+    let uMut = @mutableMap.fromMap unitsMap
+    let _ = storeWaveMirOuts outs 0 fMut aMut uMut
+    let nextF = @mutableMap.toMap fMut
+    let nextA = @mutableMap.toMap aMut
+    let nextU = @mutableMap.toMap uMut
+    lowerAllWavesFallback modName orderedPkgs errMap capMap checkedMap waves (w + 1) maxDepth wsHasMain mainDirectMap bridgesOpt elideMap release nextF nextA nextU
+
+fn collectWaveCheckedPkgs : Array Int -> Int -> Map Int @typ.CheckedPkg -> MutableArray @typ.CheckedPkg -> Unit with { Mut }
+fn collectWaveCheckedPkgs idxs k checkedMap out =
+  if k < 0 || k >= @array.len idxs then ()
+  else
+    match @map.getOpt checkedMap (@array.at idxs k) with
+      | Some cp ->
+        let _ = @mutableArray.push out cp
+        collectWaveCheckedPkgs idxs (k + 1) checkedMap out
+      | None -> collectWaveCheckedPkgs idxs (k + 1) checkedMap out
+
+fn storeWaveMirOuts :
+  Array (@mir.PkgMirUnit, String) -> Int -> MutableMap String @mir.MirFnFastMeta ->
+  MutableMap String Int -> MutableMap Int @mir.PkgMirUnit -> Unit with { Mut }
+fn storeWaveMirOuts outs i accumFast allArities unitsById =
+  if i < 0 || i >= @array.len outs then ()
+  else
+    let (u, _) = @array.at outs i
+    let _ = registerUnitCacheMaps u accumFast allArities
+    let _ = @mutableMap.set unitsById u.pkgId u
+    storeWaveMirOuts outs (i + 1) accumFast allArities unitsById
+
+fn freezeWaves : MutableArray (MutableArray Int) -> Int -> MutableArray (Array Int) -> Array (Array Int) with { Mut }
+fn freezeWaves waves i out =
+  if i < 0 || i >= @mutableArray.len waves then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (@mutableArray.toArray (@mutableArray.at waves i))
+    freezeWaves waves (i + 1) out
+
+fn runIncrementalFrontendAndMir :
+  String -> String -> List @pkg.PackageInfo -> Map String Int ->
+  @typ.CheckMode -> Map String @cache.PkgCacheEntry ->
+  String -> String -> Bool -> Map String Int -> Bool -> Bool ->
+  Bool -> Bool -> Bool -> Map String String ->
+  IncFrontendMirResult ! [IoError] with { Fs, Clock, @cache.CacheOs, Mut, Async }
+fn runIncrementalFrontendAndMir modName rootDir pkgs byPathMap mode entryByPathMap globalV1 stdCacheDir wsHasMain mainDirectMap release noCache hasSpecialForeign skipTestPkgs runBbTests fileContentsMap =
+  let n = @list.len pkgs
+  let graph = @pkg.WorkspaceGraph { moduleName = modName, rootDir = rootDir, packages = pkgs, byPath = @mutableMap.fromMap byPathMap }
+  let allImports = buildAllImportsList graph pkgs 0 (@mutableArray.new ())
+  let (depths, maxDepth) = @typ.computePkgDepDepths pkgs allImports
+  let wavesMut = @mutableArray.new ()
+  let _ = makeEmptyWaves maxDepth wavesMut
+  let _ = bucketWaves depths 0 n wavesMut
+  let waves = freezeWaves wavesMut 0 (@mutableArray.new ())
+  if release || noCache || hasSpecialForeign then
+    runIncFallback modName rootDir pkgs byPathMap mode wsHasMain release mainDirectMap hasSpecialForeign runBbTests fileContentsMap allImports waves maxDepth
+  else
+    runIncReuse modName rootDir pkgs byPathMap mode entryByPathMap globalV1 stdCacheDir wsHasMain mainDirectMap skipTestPkgs runBbTests fileContentsMap allImports waves maxDepth
+
+fn collectMetaLookups :
+  List @pkg.PackageInfo -> Int -> MutableMap String @cache.PkgCacheEntry -> String -> String -> Bool ->
+  MutableArray Int -> MutableArray String -> Unit with { Mut }
+fn collectMetaLookups pkgs i entryByPath globalV1 stdCacheDir skipTestPkgs idsOut pathsOut =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let e = @mutableMap.getOr entryByPath p.path (dummyCacheEntry ())
+    let eligible = (not skipTestPkgs || not (pkgIsTestHolder p)) && @str.len e.ownKey > 0
+    let _ =
+      if eligible then
+        let base = if p.isStd then stdCacheDir else globalV1
+        let path = base ++ "/meta/" ++ @pkg.sanitizeIdent p.path ++ "_" ++ e.ownKey ++ "_p" ++ @int.toString p.pkgId ++ ".meta"
+        let _ = @mutableArray.push idsOut p.pkgId
+        @mutableArray.push pathsOut path
+      else ()
+    collectMetaLookups pkgs (i + 1) entryByPath globalV1 stdCacheDir skipTestPkgs idsOut pathsOut
+
+fn splitMetaHits :
+  List @pkg.PackageInfo -> @typ.CheckMode -> MutableMap String String ->
+  MutableArray Int -> Array (Option (Int, Int)) ->
+  MutableMap Int @typ.WavePkgIds -> MutableArray @typ.PackageInput -> Unit ! [IoError] with { Fs, Mut }
+fn splitMetaHits pkgs mode fileContents metaIds metaRes counts missedInputs =
+  let _ =
+    storeMetaHitsLoop metaIds metaRes 0 counts
+  collectMetaMissedInputs pkgs 0 mode fileContents counts missedInputs
+
+fn storeMetaHitsLoop : MutableArray Int -> Array (Option (Int, Int)) -> Int -> MutableMap Int @typ.WavePkgIds -> Unit with { Mut }
+fn storeMetaHitsLoop ids res k counts =
+  if k < 0 || k >= @mutableArray.len ids || k >= @array.len res then ()
+  else
+    let _ =
+      match @array.at res k with
+        | Some (e, c) -> @mutableMap.set counts (@mutableArray.at ids k) (@typ.WavePkgIds { errors = e, caps = c })
+        | None -> ()
+    storeMetaHitsLoop ids res (k + 1) counts
+
+fn collectMetaMissedInputs :
+  List @pkg.PackageInfo -> Int -> @typ.CheckMode -> MutableMap String String ->
+  MutableMap Int @typ.WavePkgIds -> MutableArray @typ.PackageInput -> Unit ! [IoError] with { Fs, Mut }
+fn collectMetaMissedInputs pkgs i mode fileContents counts missedInputs =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ =
+      if @mutableMap.has counts p.pkgId then ()
+      else @mutableArray.push missedInputs (@typ.makePackageInput p mode fileContents)
+    collectMetaMissedInputs pkgs (i + 1) mode fileContents counts missedInputs
+
+fn indexPrepsMap : Array @typ.PackagePreparation -> Int -> MutableMap Int @typ.PackagePreparation -> MutableMap Int @typ.WavePkgIds -> Unit with { Mut }
+fn indexPrepsMap preps i prepsById counts =
+  if i < 0 || i >= @array.len preps then ()
+  else
+    let pr = @array.at preps i
+    let _ = @mutableMap.set prepsById pr.id pr
+    let _ = @mutableMap.set counts pr.id (@typ.countDeclIds pr.decls)
+    indexPrepsMap preps (i + 1) prepsById counts
+
+fn runIncReuse :
+  String -> String -> List @pkg.PackageInfo -> Map String Int ->
+  @typ.CheckMode -> Map String @cache.PkgCacheEntry ->
+  String -> String -> Bool -> Map String Int -> Bool -> Bool ->
+  Map String String -> List (Map String Int) -> Array (Array Int) -> Int ->
+  IncFrontendMirResult ! [IoError] with { Fs, Clock, @cache.CacheOs, Mut, Async }
+fn runIncReuse modName rootDir pkgs byPathMap mode entryByPathMap globalV1 stdCacheDir wsHasMain mainDirectMap skipTestPkgs runBbTests fileContentsMap allImports waves maxDepth =
+  let entryByPath = @mutableMap.fromMap entryByPathMap
+  let fileContents = @mutableMap.fromMap fileContentsMap
+  let stdPaths = @cache.collectStdPaths pkgs 0 (@mutableArray.new ())
+  let tMeta0 = @clock.nowMs ()
+  let metaIds = @mutableArray.new ()
+  let metaPaths = @mutableArray.new ()
+  let _ = collectMetaLookups pkgs 0 entryByPath globalV1 stdCacheDir skipTestPkgs metaIds metaPaths
+  let metaPathsArr = @mutableArray.toArray metaPaths
+  let metaRes = @cache.loadMetaFilesParallel metaPathsArr
+  let tMeta1 = @clock.nowMs ()
+  let counts = @mutableMap.new ()
+  let missedInputs = @mutableArray.new ()
+  let _ = splitMetaHits pkgs mode fileContents metaIds metaRes counts missedInputs
+  let tP0 = @clock.nowMs ()
+  let prepsById = @mutableMap.new ()
+  let missedList = @mutableArray.toList missedInputs
+  let initPreps = @typ.preparePackageFilesParallel missedList
+  let _ = indexPrepsMap initPreps 0 prepsById counts
+  let tP1 = @clock.nowMs ()
+  let idsArr = @mutableArray.new ()
+  let layoutsArr = @mutableArray.new ()
+  let _ = computeLayoutsFromCounts pkgs counts 0 0 0 "" idsArr layoutsArr
+  let idsImm = @mutableArray.toArray idsArr
+  let layoutsImm = @mutableArray.toArray layoutsArr
+  let errTags0 = @mutableMap.new ()
+  let _ = @typ.seedBuiltinErrorTags errTags0
+  let st0 = ReuseLoopState {
+    errTags = @mutableMap.toMap errTags0, capSlots = @map.empty (),
+    checkedById = @map.empty (), unitsById = @map.empty (), semByPath = @map.empty (),
+    accumFast = @map.empty (), allArities = @map.empty (), prepsById = @mutableMap.toMap prepsById,
+    allTests = [], allDiags = [], allSources = @map.empty (),
+    ifaceIoMs = tMeta1 - tMeta0, parseMs = tP1 - tP0, tcMs = 0, mirIoMs = 0, mirLowMs = 0,
+    cached = 0, compiled = 0, cutoff = 0, hasErr = false
+  }
+  let fcImm = @mutableMap.toMap fileContents
+  let st =
+    runReuseWaves modName pkgs mode entryByPathMap globalV1 stdCacheDir wsHasMain mainDirectMap skipTestPkgs
+      fcImm allImports stdPaths idsImm layoutsImm waves 0 maxDepth st0
+  let checkedById = @mutableMap.fromMap st.checkedById
+  let orderedPkgs = buildOrderedList pkgs checkedById 0 (@mutableArray.new ())
+  let graph = @pkg.WorkspaceGraph { moduleName = modName, rootDir = rootDir, packages = pkgs, byPath = @mutableMap.fromMap byPathMap }
+  let allSources = @mutableMap.fromMap st.allSources
+  let (ws, sortedDiags) =
+    @typ.buildCheckedWorkspaceFinal graph orderedPkgs st.allTests st.allDiags allSources runBbTests
+  IncFrontendMirResult {
+    checked = ws,
+    units = buildUnitsList pkgs (@mutableMap.fromMap st.unitsById) 0 (@mutableArray.new ()),
+    accumFastFns = @mutableMap.fromMap st.accumFast,
+    allArities = @mutableMap.fromMap st.allArities,
+    diags = sortedDiags,
+    sources = allSources,
+    packagesCached = st.cached,
+    packagesCompiled = st.compiled,
+    packagesCutoff = st.cutoff,
+    ifaceIoMs = st.ifaceIoMs,
+    parseMs = st.parseMs,
+    typecheckMs = st.tcMs,
+    mirIoMs = st.mirIoMs,
+    mirLowerMs = st.mirLowMs
+  }
+
+fn runReuseWaves :
+  String -> List @pkg.PackageInfo -> @typ.CheckMode -> Map String @cache.PkgCacheEntry ->
+  String -> String -> Bool -> Map String Int -> Bool -> Map String String ->
+  List (Map String Int) -> List String -> Array @typ.WavePkgIds -> Array String ->
+  Array (Array Int) -> Int -> Int -> ReuseLoopState ->
+  ReuseLoopState ! [IoError] with { Fs, Clock, @cache.CacheOs, Mut, Async }
+fn runReuseWaves modName pkgs mode entryByPathMap globalV1 stdCacheDir wsHasMain mainDirectMap skipTestPkgs fileContentsMap allImports stdPaths idsImm layoutsImm waves w maxDepth st =
+  if w > maxDepth || w < 0 || w >= @array.len waves then st
+  else
+    let idxs = @array.at waves w
+    let entryByPath = @mutableMap.fromMap entryByPathMap
+    let mainDirect = @mutableMap.fromMap mainDirectMap
+    let semMut = @mutableMap.fromMap st.semByPath
+    let loadItems = @mutableArray.new ()
+    let semKeys = @mutableMap.new ()
+    let bases = @mutableMap.new ()
+    let _ = buildWaveLoadItems pkgs allImports idxs 0 entryByPath globalV1 stdCacheDir wsHasMain mainDirect skipTestPkgs semMut stdPaths layoutsImm semKeys bases loadItems
+    let loadItemsArr = @mutableArray.toArray loadItems
+    let tL0 = @clock.nowMs ()
+    let loaded = loadWaveCachePairs loadItemsArr
+    let tL1 = @clock.nowMs ()
+    let checkedMut = @mutableMap.fromMap st.checkedById
+    let unitsMut = @mutableMap.fromMap st.unitsById
+    let errMut = @mutableMap.fromMap st.errTags
+    let capMut = @mutableMap.fromMap st.capSlots
+    let fastMut = @mutableMap.fromMap st.accumFast
+    let aritiesMut = @mutableMap.fromMap st.allArities
+    let hitIds = @mutableMap.new ()
+    let cachedRef = @ref.new st.cached
+    let cutoffRef = @ref.new st.cutoff
+    let _ = applyWaveHits pkgs loaded 0 entryByPath checkedMut unitsMut semMut errMut capMut fastMut aritiesMut hitIds cachedRef cutoffRef
+    let prepsMut = @mutableMap.fromMap st.prepsById
+    let fcMut = @mutableMap.fromMap fileContentsMap
+    let missedIdxs = @mutableArray.new ()
+    let needParse = @mutableArray.new ()
+    let _ = partitionWaveMisses pkgs idxs 0 mode fcMut prepsMut hitIds missedIdxs needParse
+    let ifaceIoMs = st.ifaceIoMs + (tL1 - tL0)
+    if @mutableArray.len missedIdxs == 0 then
+      let nextSt = ReuseLoopState {
+        errTags = @mutableMap.toMap errMut, capSlots = @mutableMap.toMap capMut,
+        checkedById = @mutableMap.toMap checkedMut, unitsById = @mutableMap.toMap unitsMut,
+        semByPath = @mutableMap.toMap semMut, accumFast = @mutableMap.toMap fastMut,
+        allArities = @mutableMap.toMap aritiesMut, prepsById = st.prepsById,
+        allTests = st.allTests, allDiags = st.allDiags, allSources = st.allSources,
+        ifaceIoMs = ifaceIoMs, parseMs = st.parseMs, tcMs = st.tcMs,
+        mirIoMs = st.mirIoMs, mirLowMs = st.mirLowMs,
+        cached = @ref.get cachedRef, compiled = st.compiled, cutoff = @ref.get cutoffRef, hasErr = st.hasErr
+      }
+      runReuseWaves modName pkgs mode entryByPathMap globalV1 stdCacheDir wsHasMain mainDirectMap skipTestPkgs fileContentsMap allImports stdPaths idsImm layoutsImm waves (w + 1) maxDepth nextSt
+    else
+      let parseMs =
+        if @mutableArray.len needParse > 0 then
+          let needParseList = @mutableArray.toList needParse
+          let tWp0 = @clock.nowMs ()
+          let extraPreps = @typ.preparePackageFilesParallel needParseList
+          let _ = storeExtraPreps extraPreps 0 prepsMut
+          st.parseMs + (@clock.nowMs () - tWp0)
+        else st.parseMs
+      let specsVec = @mutableArray.new ()
+      let _ = buildReuseInferSpecs pkgs allImports prepsMut idsImm missedIdxs 0 specsVec
+      let specsArr = @mutableArray.toArray specsVec
+      let published = @mutableMap.toMap checkedMut
+      let tTc0 = @clock.nowMs ()
+      let inferRs = @typ.inferWavePackages published mode specsArr
+      let tTc1 = @clock.nowMs ()
+      let testsMut = @mutableArray.fromList st.allTests
+      let diagsMut = @mutableArray.fromList st.allDiags
+      let sourcesMut = @mutableMap.fromMap st.allSources
+      let waveCompiledPkgs = @mutableArray.new ()
+      let compiledRef = @ref.new st.compiled
+      let hasErrRef = @ref.new (if st.hasErr then 1 else 0)
+      let _ = storeReuseInferRs inferRs 0 checkedMut errMut capMut testsMut diagsMut sourcesMut waveCompiledPkgs compiledRef hasErrRef
+      let (mirLowMs, mirIoMs) =
+        if @ref.get hasErrRef != 0 then (st.mirLowMs, st.mirIoMs)
+        else
+          let orderedSnap = makeOrderedPlaceholders pkgs allImports checkedMut 0 (@mutableArray.new ())
+          let fastSnap = @mutableMap.toMap fastMut
+          let errSnap = @mutableMap.toMap errMut
+          let capSnap = @mutableMap.toMap capMut
+          let wavePkgsArr = @mutableArray.toArray waveCompiledPkgs
+          let tMl0 = @clock.nowMs ()
+          let mirOuts = @mir.lowerWavePackagesParallel modName orderedSnap errSnap capSnap wavePkgsArr wsHasMain mainDirectMap fastSnap None (@map.empty ()) false true
+          let tMl1 = @clock.nowMs ()
+          let tPub0 = @clock.nowMs ()
+          let _ = publishWaveMirOuts pkgs mirOuts 0 waveCompiledPkgs entryByPath bases semKeys layoutsImm prepsMut skipTestPkgs unitsMut semMut fastMut aritiesMut
+          (st.mirLowMs + (tMl1 - tMl0), st.mirIoMs + (@clock.nowMs () - tPub0))
+      let nextSt = ReuseLoopState {
+        errTags = @mutableMap.toMap errMut, capSlots = @mutableMap.toMap capMut,
+        checkedById = @mutableMap.toMap checkedMut, unitsById = @mutableMap.toMap unitsMut,
+        semByPath = @mutableMap.toMap semMut, accumFast = @mutableMap.toMap fastMut,
+        allArities = @mutableMap.toMap aritiesMut, prepsById = @mutableMap.toMap prepsMut,
+        allTests = @mutableArray.toList testsMut, allDiags = @mutableArray.toList diagsMut,
+        allSources = @mutableMap.toMap sourcesMut,
+        ifaceIoMs = ifaceIoMs, parseMs = parseMs, tcMs = st.tcMs + (tTc1 - tTc0),
+        mirIoMs = mirIoMs, mirLowMs = mirLowMs,
+        cached = @ref.get cachedRef, compiled = @ref.get compiledRef,
+        cutoff = @ref.get cutoffRef, hasErr = @ref.get hasErrRef != 0
+      }
+      runReuseWaves modName pkgs mode entryByPathMap globalV1 stdCacheDir wsHasMain mainDirectMap skipTestPkgs fileContentsMap allImports stdPaths idsImm layoutsImm waves (w + 1) maxDepth nextSt
+
+fn buildWaveLoadItems :
+  List @pkg.PackageInfo -> List (Map String Int) -> Array Int -> Int ->
+  MutableMap String @cache.PkgCacheEntry -> String -> String -> Bool -> MutableMap String Int -> Bool ->
+  MutableMap String String -> List String -> Array String ->
+  MutableMap String String -> MutableMap String String ->
+  MutableArray (@pkg.PackageInfo, Map String Int, String, String, String) -> Unit with { Mut }
+fn buildWaveLoadItems pkgs allImports idxs k entryByPath globalV1 stdCacheDir wsHasMain mainDirect skipTestPkgs semByPath stdPaths layoutsImm semKeys bases out =
+  if k < 0 || k >= @array.len idxs then ()
+  else
+    let i = @array.at idxs k
+    let _ =
+      if i >= 0 && i < @list.len pkgs && i < @list.len allImports && i < @array.len layoutsImm then
+        let p = @list.at pkgs i
+        let e = @mutableMap.getOr entryByPath p.path (dummyCacheEntry ())
+        let base = if p.isStd then stdCacheDir else globalV1
+        let layoutKey = @array.at layoutsImm i
+        let semKey = @cache.computeSemCacheKey p e layoutKey wsHasMain mainDirect semByPath stdPaths
+        let _ = @mutableMap.set semKeys p.path semKey
+        let _ = @mutableMap.set bases p.path base
+        if (not skipTestPkgs || not (pkgIsTestHolder p)) && @str.len e.ownKey > 0 then
+          let safe = @pkg.sanitizeIdent p.path
+          let tag = safe ++ "_" ++ semKey ++ "_p" ++ @int.toString p.pkgId
+          let ifacePath = base ++ "/ifaces/" ++ tag ++ ".iface"
+          let mirPath = base ++ "/mir/" ++ tag ++ ".native.mir"
+          @mutableArray.push out (p, @list.at allImports i, layoutKey, ifacePath, mirPath)
+        else ()
+      else ()
+    buildWaveLoadItems pkgs allImports idxs (k + 1) entryByPath globalV1 stdCacheDir wsHasMain mainDirect skipTestPkgs semByPath stdPaths layoutsImm semKeys bases out
+
+fn applyWaveHits :
+  List @pkg.PackageInfo -> Array (Int, Option @typ.PkgIfaceRecord, Option @mir.PkgMirUnit) -> Int ->
+  MutableMap String @cache.PkgCacheEntry -> MutableMap Int @typ.CheckedPkg -> MutableMap Int @mir.PkgMirUnit ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap Int Bool ->
+  Ref -> Ref -> Unit with { Mut }
+fn applyWaveHits pkgs loaded k entryByPath checkedById unitsById semByPath errTags capSlots accumFast allArities hitIds cachedRef cutoffRef =
+  if k < 0 || k >= @array.len loaded then ()
+  else
+    let (pid, recOpt, unitOpt) = @array.at loaded k
+    let _ =
+      match recOpt with
+        | None -> ()
+        | Some rec ->
+          match unitOpt with
+            | None -> ()
+            | Some unit ->
+              if pid >= 0 && pid < @list.len pkgs then
+                let p = @list.at pkgs pid
+                let e = @mutableMap.getOr entryByPath p.path (dummyCacheEntry ())
+                let _ = @mutableMap.set checkedById pid rec.pkg
+                let _ = @mutableMap.set unitsById pid unit
+                let _ = @mutableMap.set semByPath p.path rec.semHash
+                let _ = @typ.registerPkgRuntimeIds rec.pkg errTags capSlots
+                let _ = registerUnitCacheMaps unit accumFast allArities
+                let _ = @mutableMap.set hitIds pid true
+                let _ = @ref.inc cachedRef
+                let _ = if not e.hit then @ref.inc cutoffRef else 0
+                ()
+              else ()
+    applyWaveHits pkgs loaded (k + 1) entryByPath checkedById unitsById semByPath errTags capSlots accumFast allArities hitIds cachedRef cutoffRef
+
+fn partitionWaveMisses :
+  List @pkg.PackageInfo -> Array Int -> Int -> @typ.CheckMode -> MutableMap String String ->
+  MutableMap Int @typ.PackagePreparation -> MutableMap Int Bool ->
+  MutableArray Int -> MutableArray @typ.PackageInput -> Unit ! [IoError] with { Fs, Mut }
+fn partitionWaveMisses pkgs idxs k mode fileContents prepsById hitIds missedIdxs needParse =
+  if k < 0 || k >= @array.len idxs then ()
+  else
+    let i = @array.at idxs k
+    let _ =
+      if @mutableMap.has hitIds i then ()
+      else
+        let _ = @mutableArray.push missedIdxs i
+        if @mutableMap.has prepsById i then ()
+        else if i >= 0 && i < @list.len pkgs then @mutableArray.push needParse (@typ.makePackageInput (@list.at pkgs i) mode fileContents)
+        else ()
+    partitionWaveMisses pkgs idxs (k + 1) mode fileContents prepsById hitIds missedIdxs needParse
+
+fn storeExtraPreps : Array @typ.PackagePreparation -> Int -> MutableMap Int @typ.PackagePreparation -> Unit with { Mut }
+fn storeExtraPreps preps k prepsById =
+  if k < 0 || k >= @array.len preps then ()
+  else
+    let pr = @array.at preps k
+    let _ = @mutableMap.set prepsById pr.id pr
+    storeExtraPreps preps (k + 1) prepsById
+
+fn buildReuseInferSpecs :
+  List @pkg.PackageInfo -> List (Map String Int) -> MutableMap Int @typ.PackagePreparation ->
+  Array @typ.WavePkgIds -> MutableArray Int -> Int ->
+  MutableArray (@pkg.PackageInfo, Map String Int, @typ.PackagePreparation, @typ.WavePkgIds) -> Unit with { Mut }
+fn buildReuseInferSpecs pkgs allImports prepsById idsImm missedIdxs k out =
+  if k < 0 || k >= @mutableArray.len missedIdxs then ()
+  else
+    let i = @mutableArray.at missedIdxs k
+    match @mutableMap.getOpt prepsById i with
+      | Some pr ->
+        let _ =
+          if i >= 0 && i < @list.len pkgs && i < @list.len allImports && i < @array.len idsImm then
+            @mutableArray.push out (@list.at pkgs i, @list.at allImports i, pr, @array.at idsImm i)
+          else ()
+        buildReuseInferSpecs pkgs allImports prepsById idsImm missedIdxs (k + 1) out
+      | None -> buildReuseInferSpecs pkgs allImports prepsById idsImm missedIdxs (k + 1) out
+
+fn storeReuseInferRs :
+  Array @typ.WaveInferResult -> Int -> MutableMap Int @typ.CheckedPkg ->
+  MutableMap String Int -> MutableMap String Int -> MutableArray @typ.CheckedTest ->
+  MutableArray @diag.Diagnostic -> MutableMap String String -> MutableArray @typ.CheckedPkg ->
+  Ref -> Ref -> Unit with { Mut }
+fn storeReuseInferRs rs k checkedById errTags capSlots allTests allDiags allSources wavePkgs compiledRef hasErrRef =
+  if k < 0 || k >= @array.len rs then ()
+  else
+    let r = @array.at rs k
+    let _ = @mutableMap.set checkedById r.pkg.pkgId r.pkg
+    let _ = @typ.registerPkgRuntimeIds r.pkg errTags capSlots
+    let _ = @list.fold (\_ t -> @mutableArray.push allTests t) () r.tests
+    let _ = @list.fold (\_ d -> @mutableArray.push allDiags d) () r.diags
+    let _ = if @diag.hasErrorDiagnostics r.diags then @ref.set hasErrRef 1 else ()
+    let _ = @list.fold (\_ pair ->
+      let (fp, src) = pair
+      @mutableMap.set allSources fp src) () r.files
+    let _ = @mutableArray.push wavePkgs r.pkg
+    let _ = @ref.inc compiledRef
+    storeReuseInferRs rs (k + 1) checkedById errTags capSlots allTests allDiags allSources wavePkgs compiledRef hasErrRef
+
+fn publishWaveMirOuts :
+  List @pkg.PackageInfo -> Array (@mir.PkgMirUnit, String) -> Int -> MutableArray @typ.CheckedPkg ->
+  MutableMap String @cache.PkgCacheEntry -> MutableMap String String -> MutableMap String String ->
+  Array String -> MutableMap Int @typ.PackagePreparation -> Bool ->
+  MutableMap Int @mir.PkgMirUnit -> MutableMap String String ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  Unit ! [IoError] with { Fs, Mut, @cache.CacheOs }
+fn publishWaveMirOuts pkgs outs k wavePkgs entryByPath bases semKeys layoutsImm prepsById skipTestPkgs unitsById semByPath accumFast allArities =
+  if k < 0 || k >= @array.len outs || k >= @mutableArray.len wavePkgs then ()
+  else
+    let (u, rawMir) = @array.at outs k
+    let cp = @mutableArray.at wavePkgs k
+    let _ =
+      if cp.pkgId >= 0 && cp.pkgId < @list.len pkgs then
+        let p = @list.at pkgs cp.pkgId
+        let pkgArities = registerUnitCacheMaps u accumFast allArities
+        let _ = @mutableMap.set unitsById u.pkgId u
+        let summaries = buildFastSigSummaries u.fastMetas 0 (@list.len u.fastMetas) (@mutableArray.new ())
+        let semHash = @typ.computePkgFullSemHash cp summaries pkgArities
+        let _ = @mutableMap.set semByPath p.path semHash
+        if @str.len rawMir > 0 && (not skipTestPkgs || not (pkgIsTestHolder p)) && @typ.isPkgInterfaceCacheable cp && cp.pkgId < @array.len layoutsImm then
+          let e = @mutableMap.getOr entryByPath p.path (dummyCacheEntry ())
+          let base = @mutableMap.getOr bases p.path ""
+          let semKey = @mutableMap.getOr semKeys p.path ""
+          let layoutKey = @array.at layoutsImm cp.pkgId
+          match @mutableMap.getOpt prepsById cp.pkgId with
+            | Some pr ->
+              let idCounts = @typ.countDeclIds pr.decls
+              publishMetaAndArtifacts base p e semKey layoutKey cp idCounts u rawMir semHash pkgArities
+            | None -> ()
+        else ()
+      else ()
+    publishWaveMirOuts pkgs outs (k + 1) wavePkgs entryByPath bases semKeys layoutsImm prepsById skipTestPkgs unitsById semByPath accumFast allArities

@@ -16,69 +16,140 @@ fn scanTrivia line lo hi quote end =
       let q = if c == 92 then quote + 256 else if c == quote then 0 else quote
       scanTrivia line next hi q next
     else if c == 34 || c == 39 then scanTrivia line next hi c next
-    else if c == 45 && @str.byteAtOr line next (-1) == 45 then (-1, end)
+    else if c == 45 && next < hi && @str.byteAtOr line next (-1) == 45 then (-1, end)
     else if c == 32 || c == 9 || c == 13 then scanTrivia line next hi 0 end
     else scanTrivia line next hi 0 next
 
-fn copySourceLines : List String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
-fn copySourceLines lines lo hi buf =
-  if lo < 0 || lo >= hi || lo >= @list.len lines then ()
-  else if hi - lo > 1 then
-    let mid = lo + (hi - lo) / 2
-    let _ = copySourceLines lines lo mid buf
-    copySourceLines lines mid hi buf
+fn findLineEnd : String -> Int -> Int -> Int
+fn findLineEnd s i n =
+  if i >= n then n
+  else if @str.byteAtOr s i (-1) == 10 then i
+  else findLineEnd s (i + 1) n
+
+fn copySourceRange : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn copySourceRange src pos n buf =
+  if pos > n then ()
   else
-    let line = @list.at lines lo
-    let (_, end) = scanTrivia line 0 (@str.len line) 0 0
-    let _ = if lo > 0 then @mutableBuffer.pushByte buf 10 else ()
-    @mutableBuffer.pushStr buf (@str.sliceClamped line 0 end)
+    let lineEnd = findLineEnd src pos n
+    let (_, trimEnd) = scanTrivia src pos lineEnd 0 pos
+    let _ = if pos > 0 then @mutableBuffer.pushByte buf 10 else ()
+    let _ = @mutableBuffer.pushStr buf (@str.sliceClamped src pos trimEnd)
+    if lineEnd >= n then () else copySourceRange src (lineEnd + 1) n buf
 
 fn cacheSource : String -> String
 fn cacheSource src =
   @mut.withLocalMut (\() ->
-    let lines = @str.split src "\n"
     let buf = @mutableBuffer.new ()
-    let _ = copySourceLines lines 0 (@list.len lines) buf
+    let _ = copySourceRange src 0 (@str.len src) buf
     @mutableBuffer.toString buf)
 
--- Discovery already needs the source bytes for implicit std references.
--- Use the runtime's device/inode/size/mtime-ns SHA-256 memo as an index,
--- never as proof of equality. A restored timestamp or concurrent rewrite
--- cannot substitute another snapshot for the one the frontend will see.
-fn memoSource : String -> String -> String -> String with { Fs, CacheOs }
-fn memoSource dir path src =
-  (
-    let sig = fileContentSig path dir
-    if sig == "" then ""
-    else
-      let file = dir ++ "/" ++ hashString sig ++ ".source"
-      let data = if @fs.exists file then @fs.readFile file else ""
-      if @str.len data == @str.len src + 64 && @str.sliceClamped data 64 (@str.len data) == src &&
-        hashString (@str.sliceClamped data 0 32 ++ sig) == @str.sliceClamped data 32 64 then
-        @str.sliceClamped data 0 32
-      else
-        let key = hashString (cacheSource src)
-        let tmp = uniqueTmpPath file
-        let _ = @fs.writeFile tmp (key ++ hashString (key ++ sig) ++ src)
-        let _ = if atomicRename tmp file then true else unlinkFile tmp
-        key
-  ) |> catch | IoError { message = _ } -> ""
+pub fn hashCacheSource : String -> String
+pub fn hashCacheSource src =
+  hashString (cacheSource src)
 
-fn memoFiles : String -> List String -> Int -> MutableMap String String -> MutableMap String String -> Unit with { Fs, Mut, CacheOs }
-fn memoFiles dir files i contents sigs =
+fn collectUniquePkgSrcs :
+  List @pkg.PackageInfo -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn collectUniquePkgSrcs pkgs i seen out =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let _ = collectUniqueFiles (@list.at pkgs i).sourceFiles 0 seen out
+    collectUniquePkgSrcs pkgs (i + 1) seen out
+
+fn collectUniqueFiles : List String -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn collectUniqueFiles files i seen out =
   if i < 0 || i >= @list.len files then ()
   else
-    let path = @list.at files i
+    let p = @list.at files i
     let _ =
-      if @mutableMap.has contents path then
-        let key = memoSource dir path (@mutableMap.getOr contents path "")
-        if key == "" then () else @mutableMap.set sigs ("source:" ++ path) key
-      else ()
-    memoFiles dir files (i + 1) contents sigs
+      if @mutableMap.has seen p then ()
+      else
+        let _ = @mutableMap.set seen p 1
+        @mutableArray.push out p
+    collectUniqueFiles files (i + 1) seen out
 
-fn memoPackages : String -> List @pkg.PackageInfo -> Int -> MutableMap String String -> MutableMap String String -> Unit with { Fs, Mut, CacheOs }
-fn memoPackages dir packages i contents sigs =
-  if i < 0 || i >= @list.len packages then ()
+fn partitionLoadedSrcs :
+  List String -> Int -> MutableMap String String -> MutableArray String -> MutableArray String -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn partitionLoadedSrcs paths i fileContents missing loadedPaths loadedSrcs =
+  if i < 0 || i >= @list.len paths then ()
   else
-    let _ = memoFiles dir (@list.at packages i).sourceFiles 0 contents sigs
-    memoPackages dir packages (i + 1) contents sigs
+    let p = @list.at paths i
+    let _ =
+      if @mutableMap.has fileContents p then
+        let _ = @mutableArray.push loadedPaths p
+        @mutableArray.push loadedSrcs (@mutableMap.getOr fileContents p "")
+      else if @fs.exists p then
+        @mutableArray.push missing p
+      else ()
+    partitionLoadedSrcs paths (i + 1) fileContents missing loadedPaths loadedSrcs
+
+fn readMissingLoop : Array String -> Int -> MutableMap String String -> MutableArray String -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn readMissingLoop missing i fileContents loadedPaths loadedSrcs =
+  if i < 0 || i >= @array.len missing then ()
+  else
+    let p = @array.at missing i
+    let s = @fs.readFile p
+    let _ = @mutableMap.set fileContents p s
+    let _ = @mutableArray.push loadedPaths p
+    let _ = @mutableArray.push loadedSrcs s
+    readMissingLoop missing (i + 1) fileContents loadedPaths loadedSrcs
+
+fn storeReadSrcs : Array String -> Array String -> Int -> MutableMap String String -> MutableArray String -> MutableArray String -> Unit with { Mut }
+fn storeReadSrcs paths srcs i fileContents loadedPaths loadedSrcs =
+  if i < 0 || i >= @array.len paths || i >= @array.len srcs then ()
+  else
+    let p = @array.at paths i
+    let s = @array.at srcs i
+    let _ = @mutableMap.set fileContents p s
+    let _ = @mutableArray.push loadedPaths p
+    let _ = @mutableArray.push loadedSrcs s
+    storeReadSrcs paths srcs (i + 1) fileContents loadedPaths loadedSrcs
+
+fn storeHashedSrcs : Array String -> Array String -> Int -> MutableMap String String -> Unit with { Mut }
+fn storeHashedSrcs paths hashes i sigs =
+  if i < 0 || i >= @array.len paths || i >= @array.len hashes then ()
+  else
+    let _ = @mutableMap.set sigs ("source:" ++ @array.at paths i) (@array.at hashes i)
+    storeHashedSrcs paths hashes (i + 1) sigs
+
+fn hashSrcsSerial : Array String -> Array String -> Int -> MutableMap String String -> Unit with { Mut }
+fn hashSrcsSerial paths srcs i sigs =
+  if i < 0 || i >= @array.len paths || i >= @array.len srcs then ()
+  else
+    let _ = @mutableMap.set sigs ("source:" ++ @array.at paths i) (hashCacheSource (@array.at srcs i))
+    hashSrcsSerial paths srcs (i + 1) sigs
+
+fn hashAllSourcesParallel :
+  List @pkg.PackageInfo -> MutableMap String String -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut, Async }
+fn hashAllSourcesParallel packages fileContents sigs =
+  let uniqueVec = @mutableArray.new ()
+  let _ = collectUniquePkgSrcs packages 0 (@mutableMap.new ()) uniqueVec
+  let missingVec = @mutableArray.new ()
+  let loadedPathsVec = @mutableArray.new ()
+  let loadedSrcsVec = @mutableArray.new ()
+  let _ = partitionLoadedSrcs (@mutableArray.toList uniqueVec) 0 fileContents missingVec loadedPathsVec loadedSrcsVec
+  let missing = @mutableArray.toArray missingVec
+  let _ =
+    if @array.len missing >= 2 && @parallelism.jobs () > 1 then
+      let read = @parallelism.mapFiles (\p -> @fs.readFile p) missing
+      storeReadSrcs missing read 0 fileContents loadedPathsVec loadedSrcsVec
+    else
+      readMissingLoop missing 0 fileContents loadedPathsVec loadedSrcsVec
+  let paths = @mutableArray.toArray loadedPathsVec
+  let srcs = @mutableArray.toArray loadedSrcsVec
+  if @array.len srcs >= 2 && @parallelism.jobs () > 1 then
+    let hashes = @parallelism.map (\s -> hashCacheSource s) srcs
+    storeHashedSrcs paths hashes 0 sigs
+  else
+    hashSrcsSerial paths srcs 0 sigs
+
+fn hashAllSourcesSerial :
+  List @pkg.PackageInfo -> MutableMap String String -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut }
+fn hashAllSourcesSerial packages fileContents sigs =
+  let uniqueVec = @mutableArray.new ()
+  let _ = collectUniquePkgSrcs packages 0 (@mutableMap.new ()) uniqueVec
+  let missingVec = @mutableArray.new ()
+  let loadedPathsVec = @mutableArray.new ()
+  let loadedSrcsVec = @mutableArray.new ()
+  let _ = partitionLoadedSrcs (@mutableArray.toList uniqueVec) 0 fileContents missingVec loadedPathsVec loadedSrcsVec
+  let _ = readMissingLoop (@mutableArray.toArray missingVec) 0 fileContents loadedPathsVec loadedSrcsVec
+  hashSrcsSerial (@mutableArray.toArray loadedPathsVec) (@mutableArray.toArray loadedSrcsVec) 0 sigs

@@ -1,0 +1,422 @@
+-- Wave-parallel MIR lowering and incremental test batch lowering (zero double-Perceus).
+
+pub fn emptyNativeBridges : String -> NativeBridges with { Mut }
+pub fn emptyNativeBridges modName =
+  NativeBridges {
+    tsIds = @mutableMap.new (),
+    swiftIds = @mutableMap.new (),
+    kotlinIds = @mutableMap.new (),
+    wasmIds = @mutableMap.new (),
+    program = MirProgram {
+      moduleName = modName,
+      functions = [],
+      closures = [],
+      exports = [],
+      foreignDecls = [],
+      tsForeignDecls = [],
+      swiftForeignDecls = [],
+      kotlinForeignDecls = [],
+      wasmForeignDecls = [],
+      cSources = [],
+      nativeLibs = [],
+      entryFn = "tky_entry_main"
+    }
+  }
+
+fn lowerOneWavePkgClean :
+  String -> List @typ.CheckedPkg -> Map String Int -> Map String Int ->
+  @typ.CheckedPkg -> Bool -> Map String Int -> Map String MirFnFastMeta ->
+  Option (Map String Int, Map String Int, Map String Int, Map String Int) ->
+  Map String Int -> Bool -> Bool -> (PkgMirUnit, String) ! [IoError] with { Fs, Mut }
+fn lowerOneWavePkgClean modName orderedPkgs errTagsMap capSlotsMap pkg wsHasMain mainDirectMap fastMap bridgesOpt elideMap release serializeCacheable =
+  let ws = @typ.CheckedWorkspace {
+    moduleName = modName,
+    packages = orderedPkgs,
+    tests = [],
+    errorTags = @mutableMap.fromMap errTagsMap,
+    capSlots = @mutableMap.fromMap capSlotsMap
+  }
+  let bridges =
+    match bridgesOpt with
+      | None -> None
+      | Some (tsM, swM, ktM, waM) ->
+        Some (NativeBridges {
+          tsIds = @mutableMap.fromMap tsM,
+          swiftIds = @mutableMap.fromMap swM,
+          kotlinIds = @mutableMap.fromMap ktM,
+          wasmIds = @mutableMap.fromMap waM,
+          program = MirProgram {
+            moduleName = modName, functions = [], closures = [], exports = [],
+            foreignDecls = [], tsForeignDecls = [], swiftForeignDecls = [],
+            kotlinForeignDecls = [], wasmForeignDecls = [],
+            cSources = [], nativeLibs = [], entryFn = ""
+          }
+        })
+  let unit = lowerPackageWithBridges ws pkg wsHasMain (@mutableMap.fromMap mainDirectMap) (@mutableMap.fromMap fastMap) bridges (@mutableMap.fromMap elideMap) release
+  let rawMir =
+    if serializeCacheable && @typ.isPkgInterfaceCacheable pkg && not unit.usesSpecialForeign then
+      serializePkgMirUnit unit
+    else ""
+  (unit, rawMir)
+
+fn lowerWaveSerial :
+  String -> List @typ.CheckedPkg -> Map String Int -> Map String Int ->
+  Array @typ.CheckedPkg -> Int -> Bool -> Map String Int -> Map String MirFnFastMeta ->
+  Option (Map String Int, Map String Int, Map String Int, Map String Int) ->
+  Map String Int -> Bool -> Bool -> MutableArray (PkgMirUnit, String) -> Array (PkgMirUnit, String) ! [IoError] with { Fs, Mut }
+fn lowerWaveSerial modName orderedPkgs errTagsMap capSlotsMap wavePkgs i wsHasMain mainDirectMap fastMap bridgesOpt elideMap release serializeCacheable out =
+  if i < 0 || i >= @array.len wavePkgs then @mutableArray.toArray out
+  else
+    let res = lowerOneWavePkgClean modName orderedPkgs errTagsMap capSlotsMap (@array.at wavePkgs i) wsHasMain mainDirectMap fastMap bridgesOpt elideMap release serializeCacheable
+    let _ = @mutableArray.push out res
+    lowerWaveSerial modName orderedPkgs errTagsMap capSlotsMap wavePkgs (i + 1) wsHasMain mainDirectMap fastMap bridgesOpt elideMap release serializeCacheable out
+
+pub fn lowerWavePackagesParallel :
+  String -> List @typ.CheckedPkg -> Map String Int -> Map String Int ->
+  Array @typ.CheckedPkg -> Bool -> Map String Int -> Map String MirFnFastMeta ->
+  Option (Map String Int, Map String Int, Map String Int, Map String Int) ->
+  Map String Int -> Bool -> Bool -> Array (PkgMirUnit, String) ! [IoError] with { Fs, Mut, Async }
+pub fn lowerWavePackagesParallel modName orderedPkgs errTagsMap capSlotsMap wavePkgs wsHasMain mainDirectMap fastMap bridgesOpt elideMap release serializeCacheable =
+  let n = @array.len wavePkgs
+  if n == 0 then @array.empty ()
+  else if n > 1 && @parallelism.jobs () > 1 then
+    @parallelism.mapFiles (\pkg ->
+      lowerOneWavePkgClean modName orderedPkgs errTagsMap capSlotsMap pkg wsHasMain mainDirectMap fastMap bridgesOpt elideMap release serializeCacheable) wavePkgs
+  else
+    lowerWaveSerial modName orderedPkgs errTagsMap capSlotsMap wavePkgs 0 wsHasMain mainDirectMap fastMap bridgesOpt elideMap release serializeCacheable (@mutableArray.new ())
+
+-- ---- Incremental test batch lowering (reuses pre-lowered PkgMirUnits) ----
+
+fn indexUnitFastMetas : List PkgMirUnit -> Int -> MutableMap String MirFnFastMeta -> Unit with { Mut }
+fn indexUnitFastMetas units i out =
+  if i < 0 || i >= @list.len units then ()
+  else
+    let _ = registerFastMetas (@list.at units i).fastMetas 0 (@list.len (@list.at units i).fastMetas) out
+    indexUnitFastMetas units (i + 1) out
+
+fn buildForeignSymPkgMap : List @typ.CheckedPkg -> Int -> MutableMap String Int -> Unit with { Mut }
+fn buildForeignSymPkgMap pkgs i out =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ = buildPkgForeignSymMap p p.foreignFnNames 0 out
+    buildForeignSymPkgMap pkgs (i + 1) out
+
+fn buildPkgForeignSymMap : @typ.CheckedPkg -> List String -> Int -> MutableMap String Int -> Unit with { Mut }
+fn buildPkgForeignSymMap p names i out =
+  if i < 0 || i >= @list.len names then ()
+  else
+    let ff = @map.getOr p.foreignFns (@list.at names i) (@mir_type.dummyForeign ())
+    let _ = @mutableMap.set out (@mir_type.nativeForeignSymbol p.path ff) p.pkgId
+    let _ = if @str.len ff.symbol > 0 then @mutableMap.set out ff.symbol p.pkgId else ()
+    buildPkgForeignSymMap p names (i + 1) out
+
+fn pushUniqueFns : List MirFn -> Int -> MutableMap String Int -> MutableArray MirFn -> Unit with { Mut }
+fn pushUniqueFns xs i seen out =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let f = @list.at xs i
+    let _ =
+      if @mutableMap.has seen f.symbol then ()
+      else
+        let _ = @mutableMap.set seen f.symbol 1
+        @mutableArray.push out f
+    pushUniqueFns xs (i + 1) seen out
+
+fn pushUniqueClosures : List MirClosureFn -> Int -> MutableMap String Int -> MutableArray MirClosureFn -> Unit with { Mut }
+fn pushUniqueClosures xs i seen out =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let c = @list.at xs i
+    let _ =
+      if @mutableMap.has seen c.symbol then ()
+      else
+        let _ = @mutableMap.set seen c.symbol 1
+        @mutableArray.push out c
+    pushUniqueClosures xs (i + 1) seen out
+
+fn pushUniqueForeigns : List MirForeignDecl -> Int -> MutableMap String Int -> MutableArray MirForeignDecl -> Unit with { Mut }
+fn pushUniqueForeigns xs i seen out =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let d = @list.at xs i
+    let _ =
+      if @mutableMap.has seen d.cSymbol then ()
+      else
+        let _ = @mutableMap.set seen d.cSymbol 1
+        @mutableArray.push out d
+    pushUniqueForeigns xs (i + 1) seen out
+
+fn mergePreLoweredUnits :
+  List @typ.CheckedPkg -> List PkgMirUnit -> Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableArray MirFn -> MutableArray MirClosureFn -> MutableArray MirForeignDecl ->
+  MutableArray String -> MutableArray String -> Unit with { Mut }
+fn mergePreLoweredUnits wsPkgs units i seenF seenC seenFd fns cls fds cSrcs nLibs =
+  if i < 0 || i >= @list.len units then ()
+  else
+    let u = @list.at units i
+    let pkgDir = findPkgDirById wsPkgs 0 (@list.len wsPkgs) u.pkgId
+    let _ = pushUniqueFns u.functions 0 seenF fns
+    let _ = pushUniqueClosures u.closures 0 seenC cls
+    let _ = pushUniqueForeigns u.foreignDecls 0 seenFd fds
+    let _ =
+      if @str.len pkgDir > 0 then
+        let _ = @mir_type.appendResolvedPaths pkgDir u.cSources 0 (@list.len u.cSources) cSrcs
+        @mir_type.appendResolvedPaths pkgDir u.nativeLibs 0 (@list.len u.nativeLibs) nLibs
+      else
+        let _ = pushAllStrs u.cSources 0 (@list.len u.cSources) cSrcs
+        pushAllStrs u.nativeLibs 0 (@list.len u.nativeLibs) nLibs
+    mergePreLoweredUnits wsPkgs units (i + 1) seenF seenC seenFd fns cls fds cSrcs nLibs
+
+fn lowerOneIncrementalTestBatch :
+  String -> List @typ.CheckedPkg -> Map String Int -> Map String Int ->
+  List PkgMirUnit -> Map String MirFnFastMeta -> Map String Int ->
+  (Map String Int, Map String Int, Map String Int, Map String Int) ->
+  List MirTsForeignDecl -> List MirSwiftForeignDecl -> List MirKotlinForeignDecl -> List MirWasmForeignDecl ->
+  (Bool, String, Int, Map String Int, Map String Int, Map String Int, Map String Int) ->
+  (Int, List @typ.CheckedTest) -> (MirProgram, Map String MirFnFastMeta) ! [IoError] with { Fs, Mut }
+fn lowerOneIncrementalTestBatch modName wsPkgs errMap capMap units unitFastMap foreignSymMap bridgeIdMaps tsDecls swDecls ktDecls waDecls covSnap spec =
+  let (batchIdx, batchTests) = spec
+  let (covEn, covDir, covN, covL, covBt, covBf, covMa) = covSnap
+  let (tsM, swM, ktM, waM) = bridgeIdMaps
+  let ws = @typ.CheckedWorkspace {
+    moduleName = modName,
+    packages = wsPkgs,
+    tests = batchTests,
+    errorTags = @mutableMap.fromMap errMap,
+    capSlots = @mutableMap.fromMap capMap
+  }
+  let covPlan = MirCoveragePlan {
+    enabled = covEn,
+    covDir = covDir,
+    numProbes = covN,
+    lineProbes = @mutableMap.fromMap covL,
+    branchTrueProbes = @mutableMap.fromMap covBt,
+    branchFalseProbes = @mutableMap.fromMap covBf,
+    matchArmProbes = @mutableMap.fromMap covMa
+  }
+  let batchCtx = LowerCtx {
+    ws = ws,
+    closures = @mutableArray.new (),
+    foreignDecls = @mutableArray.new (),
+    seenForeigns = @mutableMap.new (),
+    foreignSymPkg = @mutableMap.fromMap foreignSymMap,
+    tsForeignDecls = @mutableArray.fromList tsDecls,
+    tsForeignIds = @mutableMap.fromMap tsM,
+    swiftForeignDecls = @mutableArray.fromList swDecls,
+    swiftForeignIds = @mutableMap.fromMap swM,
+    kotlinForeignDecls = @mutableArray.fromList ktDecls,
+    kotlinForeignIds = @mutableMap.fromMap ktM,
+    wasmForeignDecls = @mutableArray.fromList waDecls,
+    wasmForeignIds = @mutableMap.fromMap waM,
+    exports = @mutableArray.new (),
+    refiDecoders = @mutableArray.new (),
+    fnProofs = @mutableMap.new (),
+    paramRetMeta = @mutableMap.new (),
+    elideRequiresSyms = @mutableMap.new (),
+    hasMain = false,
+    mainDirectImports = @mutableMap.new (),
+    covPlan = covPlan,
+    inRequiresGuard = @ref.new 0,
+    nextClosureId = @ref.new 0,
+    nextEnvId = @ref.new 0,
+    nextCpsVar = @ref.new 0,
+    monoQueue = @mutableArray.new (),
+    seenMono = @mutableMap.new (),
+    implMonoQueue = @mutableArray.new (),
+    seenImplMono = @mutableMap.new (),
+    unitPid = 1000000 + @list.len wsPkgs + batchIdx,
+    emitStates = @mutableArray.new ()
+  }
+  let batchFnsVec = @mutableArray.new ()
+  let entrySym = "tky_entry_tests"
+  let estmts = @mutableArray.new ()
+  let nextL = @ref.new 0
+  let _ = emitEntryCovInit estmts nextL covPlan
+  let _ = lowerTests batchCtx batchTests 0 (@list.len batchTests) batchFnsVec estmts nextL
+  let _ = emitEntryCovDump estmts nextL covPlan batchIdx
+  let _ = drainMonoQueue batchCtx batchFnsVec
+  let _ = clearEmitStates batchCtx.emitStates
+  let unitL = @ref.get nextL
+  let _ = @ref.set nextL (unitL + 1)
+  let _ = @mutableArray.push estmts (MConstUnit unitL)
+  let _ = @mutableArray.push batchFnsVec (MirFn {
+    symbol = entrySym,
+    paramCount = 0,
+    localsCount = @ref.get nextL,
+    body = @mutableArray.toList estmts,
+    retLocal = unitL,
+    simdLocalTys = []
+  })
+  let batchOnlyRaw = MirProgram {
+    moduleName = modName,
+    functions = @mutableArray.toList batchFnsVec,
+    closures = @mutableArray.toList batchCtx.closures,
+    foreignDecls = @mutableArray.toList batchCtx.foreignDecls,
+    tsForeignDecls = tsDecls,
+    swiftForeignDecls = swDecls,
+    kotlinForeignDecls = ktDecls,
+    wasmForeignDecls = waDecls,
+    exports = [],
+    cSources = [],
+    nativeLibs = [],
+    entryFn = entrySym
+  }
+  let inlined = inlineSmallPureMir batchOnlyRaw
+  let pgo = optimizeMirWithProofs inlined batchCtx.fnProofs (@mutableArray.toList batchCtx.refiDecoders)
+  let simd = optimizeSimdMir pgo
+  let mergedFast = @mutableMap.fromMap unitFastMap
+  let _ = analyzeFastFunctionsIncremental simd.functions entrySym batchCtx.paramRetMeta mergedFast
+  let releasedBatch = insertPerceusReleases simd
+  let seenF = @mutableMap.new ()
+  let seenC = @mutableMap.new ()
+  let seenFd = @mutableMap.new ()
+  let fns = @mutableArray.new ()
+  let cls = @mutableArray.new ()
+  let fds = @mutableArray.new ()
+  let cSrcs = @mutableArray.new ()
+  let nLibs = @mutableArray.new ()
+  let _ = mergePreLoweredUnits wsPkgs units 0 seenF seenC seenFd fns cls fds cSrcs nLibs
+  let _ = pushUniqueFns releasedBatch.functions 0 seenF fns
+  let _ = pushUniqueClosures releasedBatch.closures 0 seenC cls
+  let _ = pushUniqueForeigns releasedBatch.foreignDecls 0 seenFd fds
+  let merged = MirProgram {
+    moduleName = modName,
+    functions = @mutableArray.toList fns,
+    closures = @mutableArray.toList cls,
+    foreignDecls = @mutableArray.toList fds,
+    tsForeignDecls = tsDecls,
+    swiftForeignDecls = swDecls,
+    kotlinForeignDecls = ktDecls,
+    wasmForeignDecls = waDecls,
+    exports = [],
+    cSources = @mutableArray.toList cSrcs,
+    nativeLibs = @mutableArray.toList nLibs,
+    entryFn = entrySym
+  }
+  let dce = eliminateDeadCode merged false
+  let seenCPath = @mutableMap.new ()
+  let seenLibPath = @mutableMap.new ()
+  let _ = @mir_type.seedSeenMap dce.cSources 0 (@list.len dce.cSources) seenCPath
+  let _ = @mir_type.seedSeenMap dce.nativeLibs 0 (@list.len dce.nativeLibs) seenLibPath
+  let liveC = @mutableArray.fromList dce.cSources
+  let liveLibs = @mutableArray.fromList dce.nativeLibs
+  let liveSyms = collectForeignSyms dce.foreignDecls 0 (@list.len dce.foreignDecls) (@mutableArray.new ())
+  let _ = @mir_type.collectLiveStdDeps wsPkgs liveSyms 0 (@list.len liveSyms) batchCtx.foreignSymPkg seenCPath seenLibPath liveC liveLibs
+  let finalProg = MirProgram {
+    moduleName = dce.moduleName,
+    functions = dce.functions,
+    closures = dce.closures,
+    foreignDecls = dce.foreignDecls,
+    tsForeignDecls = readLiveTs dce.tsForeignDecls 0 (@mutableArray.new ()),
+    swiftForeignDecls = dce.swiftForeignDecls,
+    kotlinForeignDecls = dce.kotlinForeignDecls,
+    wasmForeignDecls = dce.wasmForeignDecls,
+    exports = [],
+    cSources = @mutableArray.toList liveC,
+    nativeLibs = @mutableArray.toList liveLibs,
+    entryFn = entrySym
+  }
+  (finalProg, @mutableMap.toMap mergedFast)
+
+fn buildBatchSpecs : List @typ.CheckedTest -> Int -> Int -> Int -> Int -> MutableArray (Int, List @typ.CheckedTest) -> Array (Int, List @typ.CheckedTest) with { Mut }
+fn buildBatchSpecs tests start batchSize total batchIdx out =
+  if start >= total then @mutableArray.toArray out
+  else
+    let end = if start + batchSize < total then start + batchSize else total
+    let slice = sliceCheckedTests tests start end (@mutableArray.new ())
+    let _ = @mutableArray.push out (batchIdx, slice)
+    buildBatchSpecs tests end batchSize total (batchIdx + 1) out
+
+fn wrapBatchOutputs : Array (MirProgram, Map String MirFnFastMeta) -> Int -> MutableArray (MirProgram, MirOptMeta) -> List (MirProgram, MirOptMeta) with { Mut }
+fn wrapBatchOutputs xs i out =
+  if i < 0 || i >= @array.len xs then @mutableArray.toList out
+  else
+    let (mp, fastMap) = @array.at xs i
+    let _ = @mutableArray.push out (mp, MirOptMeta { fastFns = @mutableMap.fromMap fastMap })
+    wrapBatchOutputs xs (i + 1) out
+
+fn collectUnitPkgIds : List PkgMirUnit -> Int -> MutableMap Int Bool -> Unit with { Mut }
+fn collectUnitPkgIds units i out =
+  if i < 0 || i >= @list.len units then ()
+  else
+    let _ = @mutableMap.set out (@list.at units i).pkgId true
+    collectUnitPkgIds units (i + 1) out
+
+fn lowerMissingBbUnits :
+  String -> List @typ.CheckedPkg -> Map String Int -> Map String Int ->
+  (Map String Int, Map String Int, Map String Int, Map String Int) ->
+  List @typ.CheckedPkg -> Int -> MutableMap Int Bool ->
+  MutableMap String MirFnFastMeta -> MutableArray PkgMirUnit -> Unit ! [IoError] with { Fs, Mut }
+fn lowerMissingBbUnits modName allPkgs errMap capMap bridgeIdMaps cur i haveIds fastMut out =
+  if i < 0 || i >= @list.len cur then ()
+  else
+    let p = @list.at cur i
+    let _ =
+      if @mutableMap.has haveIds p.pkgId then ()
+      else
+        let ws = @typ.CheckedWorkspace {
+          moduleName = modName, packages = allPkgs, tests = [],
+          errorTags = @mutableMap.fromMap errMap, capSlots = @mutableMap.fromMap capMap
+        }
+        let (tsM, swM, ktM, waM) = bridgeIdMaps
+        let bridges = Some (NativeBridges {
+          tsIds = @mutableMap.fromMap tsM, swiftIds = @mutableMap.fromMap swM,
+          kotlinIds = @mutableMap.fromMap ktM, wasmIds = @mutableMap.fromMap waM,
+          program = MirProgram {
+            moduleName = modName, functions = [], closures = [], exports = [],
+            foreignDecls = [], tsForeignDecls = [], swiftForeignDecls = [],
+            kotlinForeignDecls = [], wasmForeignDecls = [],
+            cSources = [], nativeLibs = [], entryFn = ""
+          }
+        })
+        let u = lowerPackageWithBridges ws p false (@mutableMap.new ()) fastMut bridges (@mutableMap.new ()) false
+        let _ = @mutableMap.set haveIds p.pkgId true
+        @mutableArray.push out u
+    lowerMissingBbUnits modName allPkgs errMap capMap bridgeIdMaps cur (i + 1) haveIds fastMut out
+
+pub fn lowerTestBatchesIncremental :
+  String -> List @typ.CheckedPkg -> List @typ.CheckedTest ->
+  Map String Int -> Map String Int -> List PkgMirUnit ->
+  (Map String Int, Map String Int, Map String Int, Map String Int) ->
+  List MirTsForeignDecl -> List MirSwiftForeignDecl -> List MirKotlinForeignDecl -> List MirWasmForeignDecl ->
+  (Bool, String, Int, Map String Int, Map String Int, Map String Int, Map String Int) ->
+  Int -> List (MirProgram, MirOptMeta) ! [IoError] with { Fs, Mut, Async }
+pub fn lowerTestBatchesIncremental modName wsPkgs wsTests errMap capMap units bridgeIdMaps tsDecls swDecls ktDecls waDecls covSnap batchSize =
+  let total = @list.len wsTests
+  let effSize = if batchSize <= 0 || total <= batchSize then (if total > 0 then total else 1) else batchSize
+  let specs = buildBatchSpecs wsTests 0 effSize total 0 (@mutableArray.new ())
+  let unitFast = @mutableMap.new ()
+  let _ = indexUnitFastMetas units 0 unitFast
+  let haveIds = @mutableMap.new ()
+  let _ = collectUnitPkgIds units 0 haveIds
+  let allUnitsVec = @mutableArray.fromList units
+  let _ = lowerMissingBbUnits modName wsPkgs errMap capMap bridgeIdMaps wsPkgs 0 haveIds unitFast allUnitsVec
+  let allUnits = @mutableArray.toList allUnitsVec
+  let unitFastMap = @mutableMap.toMap unitFast
+  let foreignSym = @mutableMap.new ()
+  let _ = buildForeignSymPkgMap wsPkgs 0 foreignSym
+  let foreignSymMap = @mutableMap.toMap foreignSym
+  let rawOuts =
+    if @array.len specs > 1 && @parallelism.jobs () > 1 then
+      @parallelism.mapFiles (\spec ->
+        lowerOneIncrementalTestBatch modName wsPkgs errMap capMap allUnits unitFastMap foreignSymMap bridgeIdMaps tsDecls swDecls ktDecls waDecls covSnap spec) specs
+    else
+      lowerTestBatchesIncSerial modName wsPkgs errMap capMap allUnits unitFastMap foreignSymMap bridgeIdMaps tsDecls swDecls ktDecls waDecls covSnap specs 0 (@mutableArray.new ())
+  wrapBatchOutputs rawOuts 0 (@mutableArray.new ())
+
+fn lowerTestBatchesIncSerial :
+  String -> List @typ.CheckedPkg -> Map String Int -> Map String Int ->
+  List PkgMirUnit -> Map String MirFnFastMeta -> Map String Int ->
+  (Map String Int, Map String Int, Map String Int, Map String Int) ->
+  List MirTsForeignDecl -> List MirSwiftForeignDecl -> List MirKotlinForeignDecl -> List MirWasmForeignDecl ->
+  (Bool, String, Int, Map String Int, Map String Int, Map String Int, Map String Int) ->
+  Array (Int, List @typ.CheckedTest) -> Int -> MutableArray (MirProgram, Map String MirFnFastMeta) ->
+  Array (MirProgram, Map String MirFnFastMeta) ! [IoError] with { Fs, Mut }
+fn lowerTestBatchesIncSerial modName wsPkgs errMap capMap units unitFastMap foreignSymMap bridgeIdMaps tsDecls swDecls ktDecls waDecls covSnap specs i out =
+  if i < 0 || i >= @array.len specs then @mutableArray.toArray out
+  else
+    let r = lowerOneIncrementalTestBatch modName wsPkgs errMap capMap units unitFastMap foreignSymMap bridgeIdMaps tsDecls swDecls ktDecls waDecls covSnap (@array.at specs i)
+    let _ = @mutableArray.push out r
+    lowerTestBatchesIncSerial modName wsPkgs errMap capMap units unitFastMap foreignSymMap bridgeIdMaps tsDecls swDecls ktDecls waDecls covSnap specs (i + 1) out

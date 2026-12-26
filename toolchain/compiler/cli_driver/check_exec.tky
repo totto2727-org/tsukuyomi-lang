@@ -947,8 +947,12 @@ fn publishBatch timings quiet idx total batch =
   if batch.rc != 0 then raise (IoError { message = "tests failed with exit code " ++ @int.toString batch.rc })
   else ()
 
-fn publishBatches : Bool -> Bool -> Array (Result BatchOutput String) -> Int -> Int -> Int -> (Int, Int) ! [IoError] with { Io }
+fn publishBatches : Bool -> Bool -> Array (Result BatchOutput String) -> Int -> Int -> Int -> (Int, Int) ! [IoError] with { Io, Mut }
 fn publishBatches timings quiet outputs i cg link =
+  publishBatchesProf timings quiet outputs i cg link (@ref.new 0) (@ref.new 0) (@ref.new 0)
+
+fn publishBatchesProf : Bool -> Bool -> Array (Result BatchOutput String) -> Int -> Int -> Int -> Ref -> Ref -> Ref -> (Int, Int) ! [IoError] with { Io, Mut }
+fn publishBatchesProf timings quiet outputs i cg link emitRef ccRef runRef =
   if i < 0 || i >= @array.len outputs then (cg, link)
   else
     let batch =
@@ -956,7 +960,10 @@ fn publishBatches timings quiet outputs i cg link =
         | Ok result -> result
         | Err msg -> raise (IoError { message = msg })
     let _ = publishBatch timings quiet i (@array.len outputs) batch
-    publishBatches timings quiet outputs (i + 1) (cg + batch.cgMs) (link + batch.linkMs)
+    let _ = @ref.set emitRef (@ref.get emitRef + batch.prepMs + batch.genMs)
+    let _ = @ref.set ccRef (@ref.get ccRef + batch.compileMs)
+    let _ = @ref.set runRef (@ref.get runRef + batch.runMs)
+    publishBatchesProf timings quiet outputs (i + 1) (cg + batch.cgMs) (link + batch.linkMs) emitRef ccRef runRef
 
 -- A private directory per failed invocation keeps nested tests separate.
 -- Write the count last so a partial export cannot look complete.
@@ -1026,16 +1033,19 @@ fn restoreTestBatches groups worker slot out =
 
 fn runNativeTestBatchesLoop :
   Bool -> Bool -> String -> String -> List @pkg.PackageInfo -> String -> ResolvedToolchain -> String -> String -> String ->
-  List (@mir.MirProgram, @mir.MirOptMeta) -> Bool -> Int -> Int -> Int -> Int ->
+  List (@mir.MirProgram, @mir.MirOptMeta) -> Bool -> Int -> Int -> Int -> Int -> Ref -> Ref -> Ref ->
   (Int, Int) ! [IoError] with { Io, Fs, Env, Proc, Clock, Mut, Async, @cache.CacheOs }
-fn runNativeTestBatchesLoop timings quiet dir buildDir pkgs incDir tc hostTriple rtLib commonSalt batches coverage idx total cgAcc linkAcc =
+fn runNativeTestBatchesLoop timings quiet dir buildDir pkgs incDir tc hostTriple rtLib commonSalt batches coverage idx total cgAcc linkAcc emitRef ccRef runRef =
   if idx < 0 || idx >= total || idx >= @list.len batches then (cgAcc, linkAcc)
   else if total == 1 || @parallelism.jobs () == 1 then
     let (mp, om) = @list.at batches idx
     let stem = if total == 1 then "tky_test_runner" else "tky_test_runner_" ++ @int.toString idx
     let batch = runNativeTestBatch dir buildDir pkgs incDir tc hostTriple coverage rtLib commonSalt stem mp om (total > 1)
     let _ = publishBatch timings quiet idx total batch
-    runNativeTestBatchesLoop timings quiet dir buildDir pkgs incDir tc hostTriple rtLib commonSalt batches coverage (idx + 1) total (cgAcc + batch.cgMs) (linkAcc + batch.linkMs)
+    let _ = @ref.set emitRef (@ref.get emitRef + batch.prepMs + batch.genMs)
+    let _ = @ref.set ccRef (@ref.get ccRef + batch.compileMs)
+    let _ = @ref.set runRef (@ref.get runRef + batch.runMs)
+    runNativeTestBatchesLoop timings quiet dir buildDir pkgs incDir tc hostTriple rtLib commonSalt batches coverage (idx + 1) total (cgAcc + batch.cgMs) (linkAcc + batch.linkMs) emitRef ccRef runRef
   else
     let pending = @mutableArray.new ()
     let _ = snapshotBatches batches 0 pending
@@ -1059,7 +1069,12 @@ fn runNativeTestBatchesLoop timings quiet dir buildDir pkgs incDir tc hostTriple
     let missing = @array.map (\_ -> Err "missing test batch") (@parallelism.indices count)
     let outputs = restoreTestBatches groups 0 0 (@mutableArray.fromList (@array.toList missing))
     let _ = if coverage then trimBatchCoverage (buildDir ++ "/coverage") outputs 0 false else ()
-    publishBatches timings quiet outputs 0 0 0
+    (
+      if @cache.isPhaseProfileEnabled () then
+        publishBatchesProf timings quiet outputs 0 0 0 emitRef ccRef runRef
+      else
+        publishBatches timings quiet outputs 0 0 0
+    )
       |> catch
         | IoError { message } ->
           let root = @env.getOr "TKY_TEST_BATCH_LOG_DIR" ""
@@ -1113,12 +1128,15 @@ fn nativeCaseBatchSize count jobs independent usesClock =
 fn runTestsCore : GlobalOpts -> TestOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
 fn runTestsCore g tOpts =
   let t0 = @clock.nowMs ()
+  let profOn = @cache.isPhaseProfileEnabled ()
   let dir = tOpts.dir
   let buildDir = resolveBuildDir g dir
   let covDir = buildDir ++ "/coverage"
   let _ = if tOpts.enableCoverage then prepareCovDir covDir else ()
   let effTarget = if @str.len (@str.trim tOpts.target) == 0 then "native" else tOpts.target
-  let graph0 = @pkg.discoverWorkspaceForTargetWithMode dir effTarget tOpts.discovery
+  let fileContents0 = @mutableMap.new ()
+  let graph0 = @pkg.discoverWorkspaceForTargetWithModeAndCache dir effTarget tOpts.discovery fileContents0
+  let tRawDisc1 = @clock.nowMs ()
   let e2eOnly =
     match tOpts.discovery with
       | @pkg.DiscoverE2E -> true
@@ -1130,8 +1148,9 @@ fn runTestsCore g tOpts =
       | Ok rs ->
         let _ = if not g.quiet then printFslTestSyncResults rs 0 (@list.len rs) else ()
         hasFslTestSyncChanges rs 0 (@list.len rs)
-  let graph = if syncChanged then @pkg.discoverWorkspaceForTargetWithMode dir effTarget tOpts.discovery else graph0
-  let (testGraph, reuse) = if e2eOnly then (graph, None) else @prove.attachSynthesizedTestsWithPreparations graph buildDir tOpts.pbtRuns dir
+  let fileContents = if syncChanged then @mutableMap.new () else fileContents0
+  let graph = if syncChanged then @pkg.discoverWorkspaceForTargetWithModeAndCache dir effTarget tOpts.discovery fileContents else graph0
+  let (testGraph, reuse) = if e2eOnly then (graph, None) else @prove.attachSynthesizedTestsWithPreparationsAndCache graph buildDir tOpts.pbtRuns dir fileContents
   let covBundleOpt =
     if tOpts.enableCoverage then
       Some (@coverage.instrumentWorkspaceAst testGraph dir "")
@@ -1151,72 +1170,192 @@ fn runTestsCore g tOpts =
         }
       | None -> @mir.emptyCoveragePlan ()
   let tDisc1 = @clock.nowMs ()
-  let (checked, _) = @typ.checkTestWorkspace testGraph @typ.ModeTest reuse
-  let _ = enforceTotality checked
-  let tFe1 = @clock.nowMs ()
   let pkgCount = @list.len testGraph.packages
-  let emitTestTimings = \mirMs cgMs linkMs ->
-    if tOpts.timings then
-      let total = @clock.nowMs () - t0
-      @io.eprintln (@cache.formatBuildTimingsHuman (@cache.BuildTimings {
-        discoverCacheMs = tDisc1 - t0,
-        frontendMs = tFe1 - tDisc1,
-        mirOptMs = mirMs,
-        codegenEmitMs = cgMs,
-        wasmOptMs = 0,
-        linkMs = linkMs,
-        totalMs = total,
-        packagesTotal = pkgCount,
-        packagesCached = 0,
-        packagesCompiled = pkgCount
-      }))
-    else ()
   let _ =
-    if isWasmCompileTarget tOpts.target then
-      let (mirProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked @mir.ModeTest
-      let tMir1 = @clock.nowMs ()
-      let _ = rejectForeignForWasm mirProg tOpts.target
-      let _ = rejectGoForeignForWasm checked mirProg tOpts.target
+    if not (isWasmCompileTarget tOpts.target) && not tOpts.enableCoverage then
+      let hostTriple = detectHostTriple ()
+      let rtLib = findRtLibPath dir
+      let tModName = testGraph.moduleName
+      let tRootDir = testGraph.rootDir
+      let tPkgs = testGraph.packages
+      let byPathSnap = @mutableMap.toMap testGraph.byPath
+      let fcSnap = @mutableMap.toMap fileContents
+      let incRes = runIncrementalTestFrontendAndMir tModName tRootDir tPkgs byPathSnap dir buildDir hostTriple rtLib fcSnap
+      let checked = incRes.checked
+      let feMs = incRes.ifaceIoMs + incRes.parseMs + incRes.typecheckMs
+      let mirMs = incRes.mirIoMs + incRes.mirLowerMs
+      let emitIncTimings = \cgMs linkMs ->
+        if tOpts.timings then
+          let total = @clock.nowMs () - t0
+          @io.eprintln (@cache.formatBuildTimingsHuman (@cache.BuildTimings {
+            discoverCacheMs = (tDisc1 - t0) + incRes.cachePlanMs,
+            frontendMs = feMs,
+            mirOptMs = mirMs,
+            codegenEmitMs = cgMs,
+            wasmOptMs = 0,
+            linkMs = linkMs,
+            totalMs = total,
+            packagesTotal = pkgCount,
+            packagesCached = incRes.packagesCached,
+            packagesCompiled = incRes.packagesCompiled
+          }))
+        else ()
       if @list.len checked.tests == 0 then
-        let _ = emitTestTimings (tMir1 - tFe1) 0 0
+        let _ = emitIncTimings 0 0
+        let _ = @cache.emitPhaseProfile "test" (@cache.PhaseProfile {
+          enabled = profOn,
+          discoverMs = tRawDisc1 - t0,
+          cachePlanMs = (tDisc1 - tRawDisc1) + incRes.cachePlanMs,
+          ifaceIoMs = incRes.ifaceIoMs,
+          parseMs = incRes.parseMs,
+          typecheckMs = incRes.typecheckMs,
+          mirIoMs = incRes.mirIoMs,
+          mirLowerMs = incRes.mirLowerMs,
+          codegenCEmitMs = 0,
+          ccCompileMs = 0,
+          linkMs = 0,
+          testRunMs = 0,
+          cacheCommitMs = 0,
+          totalMs = @clock.nowMs () - t0,
+          packagesTotal = pkgCount,
+          packagesCached = incRes.packagesCached,
+          packagesCompiled = incRes.packagesCompiled,
+          packagesCutoff = incRes.packagesCutoff
+        })
         if not g.quiet then @io.println ("No tests found in " ++ dir) else ()
       else
-        let tCg0 = @clock.nowMs ()
-        let (ok, opts, reason) = @pkg.resolveArtifactOptions (@pkg.emptyPkgLinkConfig true) tOpts.target (@pkg.emptyCliArtifactOverrides ())
-        let _ = if not ok then raise (IoError { message = reason }) else ()
-        let isComponent = tOpts.target == "wasm-cm"
-        let (wasmPath, mjsPath, _, _, _) = emitWasmFromProgram g checked mirProg optMeta buildDir opts (not isComponent) "" true false
-        let tCg1 = @clock.nowMs ()
-        let _ = emitTestTimings (tMir1 - tFe1) (tCg1 - tCg0) 0
-        if isComponent then runWasiComponent wasmPath "" (@array.empty ())
-        else
-          let nodeBin = findNodeBinTest ()
-          let args = if nodeBin == "/usr/bin/env" then ["node", mjsPath] else [mjsPath]
-          let rc = @proc.run nodeBin args
-          if rc != 0 then
-            raise (IoError { message = "wasm tests failed (" ++ wasmPath ++ ", exit " ++ @int.toString rc ++ ")" })
-          else ()
-    else if @list.len checked.tests == 0 then
-      let _ = if tOpts.enableCoverage then @fs.writeFile (covDir ++ "/batch_0.json") "{\"schema_version\":1,\"records\":[]}\n" else ()
-      let _ = emitTestTimings 0 0 0
-      if not g.quiet then @io.println ("No tests found in " ++ dir) else ()
+        let count = @list.len checked.tests
+        let jobs = @parallelism.jobs ()
+        let independent = count <= 350 && jobs > 1 && independentCases checked.tests 0
+        let usesClock = independent && count < 4 && casesUseClock checked.tests 0
+        let size = nativeCaseBatchSize count jobs independent usesClock
+        let pkgs = testGraph.packages
+        let incDir = findRtIncDir dir
+        let tc = resolveNativeToolchain hostTriple hostTriple ""
+        let commonSalt = devObjectSalt tc hostTriple incDir ""
+        let emitRef = @ref.new 0
+        let ccRef = @ref.new 0
+        let runRef = @ref.new 0
+        let (totalCgMs, totalLinkMs) =
+          runNativeTestBatchesLoop tOpts.timings (g.quiet || size < 350) dir buildDir pkgs incDir tc hostTriple rtLib commonSalt incRes.batches false 0 (@list.len incRes.batches) 0 0 emitRef ccRef runRef
+        let _ = emitIncTimings totalCgMs totalLinkMs
+        @cache.emitPhaseProfile "test" (@cache.PhaseProfile {
+          enabled = profOn,
+          discoverMs = tRawDisc1 - t0,
+          cachePlanMs = (tDisc1 - tRawDisc1) + incRes.cachePlanMs,
+          ifaceIoMs = incRes.ifaceIoMs,
+          parseMs = incRes.parseMs,
+          typecheckMs = incRes.typecheckMs,
+          mirIoMs = incRes.mirIoMs,
+          mirLowerMs = incRes.mirLowerMs,
+          codegenCEmitMs = @ref.get emitRef,
+          ccCompileMs = @ref.get ccRef,
+          linkMs = totalLinkMs,
+          testRunMs = @ref.get runRef,
+          cacheCommitMs = 0,
+          totalMs = @clock.nowMs () - t0,
+          packagesTotal = pkgCount,
+          packagesCached = incRes.packagesCached,
+          packagesCompiled = incRes.packagesCompiled,
+          packagesCutoff = incRes.packagesCutoff
+        })
     else
-      let count = @list.len checked.tests
-      let jobs = @parallelism.jobs ()
-      let independent = count <= 350 && jobs > 1 && not tOpts.enableCoverage && independentCases checked.tests 0
-      let usesClock = independent && count < 4 && casesUseClock checked.tests 0
-      let size = nativeCaseBatchSize count jobs independent usesClock
-      let batches = @mir.lowerWorkspaceTestBatchesWithCoverage checked size covPlan
-      let tMir1 = @clock.nowMs ()
-      let pkgs = testGraph.packages
-      let incDir = findRtIncDir dir
-      let rtLib = findRtLibPath dir
-      let hostTriple = detectHostTriple ()
-      let tc = resolveNativeToolchain hostTriple hostTriple ""
-      let commonSalt = devObjectSalt tc hostTriple incDir ""
-      let (totalCgMs, totalLinkMs) =
-        runNativeTestBatchesLoop tOpts.timings (g.quiet || size < 350) dir buildDir pkgs incDir tc hostTriple rtLib commonSalt batches tOpts.enableCoverage 0 (@list.len batches) 0 0
-      emitTestTimings (tMir1 - tFe1) totalCgMs totalLinkMs
+      let (checked, _, parseMs, typecheckMs) = @typ.checkTestWorkspaceTimed testGraph @typ.ModeTest reuse
+      let _ = enforceTotality checked
+      let tFe1 = @clock.nowMs ()
+      let emitTestTimings = \mirMs cgMs linkMs ->
+        if tOpts.timings then
+          let total = @clock.nowMs () - t0
+          @io.eprintln (@cache.formatBuildTimingsHuman (@cache.BuildTimings {
+            discoverCacheMs = tDisc1 - t0,
+            frontendMs = tFe1 - tDisc1,
+            mirOptMs = mirMs,
+            codegenEmitMs = cgMs,
+            wasmOptMs = 0,
+            linkMs = linkMs,
+            totalMs = total,
+            packagesTotal = pkgCount,
+            packagesCached = 0,
+            packagesCompiled = pkgCount
+          }))
+        else ()
+      if isWasmCompileTarget tOpts.target then
+        let (mirProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked @mir.ModeTest
+        let tMir1 = @clock.nowMs ()
+        let _ = rejectForeignForWasm mirProg tOpts.target
+        let _ = rejectGoForeignForWasm checked mirProg tOpts.target
+        if @list.len checked.tests == 0 then
+          let _ = emitTestTimings (tMir1 - tFe1) 0 0
+          if not g.quiet then @io.println ("No tests found in " ++ dir) else ()
+        else
+          let tCg0 = @clock.nowMs ()
+          let (ok, opts, reason) = @pkg.resolveArtifactOptions (@pkg.emptyPkgLinkConfig true) tOpts.target (@pkg.emptyCliArtifactOverrides ())
+          let _ = if not ok then raise (IoError { message = reason }) else ()
+          let isComponent = tOpts.target == "wasm-cm"
+          let (wasmPath, mjsPath, _, _, _) = emitWasmFromProgram g checked mirProg optMeta buildDir opts (not isComponent) "" true false
+          let tCg1 = @clock.nowMs ()
+          let _ = emitTestTimings (tMir1 - tFe1) (tCg1 - tCg0) 0
+          if isComponent then runWasiComponent wasmPath "" (@array.empty ())
+          else
+            let nodeBin = findNodeBinTest ()
+            let args = if nodeBin == "/usr/bin/env" then ["node", mjsPath] else [mjsPath]
+            let rc = @proc.run nodeBin args
+            if rc != 0 then
+              raise (IoError { message = "wasm tests failed (" ++ wasmPath ++ ", exit " ++ @int.toString rc ++ ")" })
+            else ()
+      else if @list.len checked.tests == 0 then
+        let _ = if tOpts.enableCoverage then @fs.writeFile (covDir ++ "/batch_0.json") "{\"schema_version\":1,\"records\":[]}\n" else ()
+        let _ = emitTestTimings 0 0 0
+        let _ = @cache.emitPhaseProfile "test" (@cache.PhaseProfile {
+          enabled = profOn,
+          discoverMs = tRawDisc1 - t0,
+          cachePlanMs = tDisc1 - tRawDisc1,
+          ifaceIoMs = 0, parseMs = parseMs, typecheckMs = typecheckMs, mirIoMs = 0, mirLowerMs = 0,
+          codegenCEmitMs = 0, ccCompileMs = 0, linkMs = 0, testRunMs = 0, cacheCommitMs = 0,
+          totalMs = @clock.nowMs () - t0,
+          packagesTotal = pkgCount, packagesCached = 0, packagesCompiled = pkgCount, packagesCutoff = 0
+        })
+        if not g.quiet then @io.println ("No tests found in " ++ dir) else ()
+      else
+        let count = @list.len checked.tests
+        let jobs = @parallelism.jobs ()
+        let independent = count <= 350 && jobs > 1 && not tOpts.enableCoverage && independentCases checked.tests 0
+        let usesClock = independent && count < 4 && casesUseClock checked.tests 0
+        let size = nativeCaseBatchSize count jobs independent usesClock
+        let batches = @mir.lowerWorkspaceTestBatchesWithCoverage checked size covPlan
+        let tMir1 = @clock.nowMs ()
+        let pkgs = testGraph.packages
+        let incDir = findRtIncDir dir
+        let rtLib = findRtLibPath dir
+        let hostTriple = detectHostTriple ()
+        let tc = resolveNativeToolchain hostTriple hostTriple ""
+        let commonSalt = devObjectSalt tc hostTriple incDir ""
+        let emitRef = @ref.new 0
+        let ccRef = @ref.new 0
+        let runRef = @ref.new 0
+        let (totalCgMs, totalLinkMs) =
+          runNativeTestBatchesLoop tOpts.timings (g.quiet || size < 350) dir buildDir pkgs incDir tc hostTriple rtLib commonSalt batches tOpts.enableCoverage 0 (@list.len batches) 0 0 emitRef ccRef runRef
+        let _ = emitTestTimings (tMir1 - tFe1) totalCgMs totalLinkMs
+        @cache.emitPhaseProfile "test" (@cache.PhaseProfile {
+          enabled = profOn,
+          discoverMs = tRawDisc1 - t0,
+          cachePlanMs = tDisc1 - tRawDisc1,
+          ifaceIoMs = 0,
+          parseMs = parseMs,
+          typecheckMs = typecheckMs,
+          mirIoMs = 0,
+          mirLowerMs = tMir1 - tFe1,
+          codegenCEmitMs = @ref.get emitRef,
+          ccCompileMs = @ref.get ccRef,
+          linkMs = totalLinkMs,
+          testRunMs = @ref.get runRef,
+          cacheCommitMs = 0,
+          totalMs = @clock.nowMs () - t0,
+          packagesTotal = pkgCount,
+          packagesCached = 0,
+          packagesCompiled = pkgCount,
+          packagesCutoff = 0
+        })
   match covBundleOpt with
     | None -> ()
     | Some bundle ->

@@ -1,0 +1,108 @@
+-- Incremental dev test frontend & MIR cache helper (disjoint `c-test-dev` backend keys).
+
+record IncTestRunResult {
+  checked : @typ.CheckedWorkspace,
+  batches : List (@mir.MirProgram, @mir.MirOptMeta),
+  packagesCached : Int,
+  packagesCompiled : Int,
+  packagesCutoff : Int,
+  cachePlanMs : Int,
+  ifaceIoMs : Int,
+  parseMs : Int,
+  typecheckMs : Int,
+  mirIoMs : Int,
+  mirLowerMs : Int
+}
+
+fn wsHasSpecialBridgeDecl : List @pkg.PackageInfo -> Int -> MutableMap String String -> Bool ! [IoError] with { Fs, Mut }
+fn wsHasSpecialBridgeDecl pkgs i fileContents =
+  if i < 0 || i >= @list.len pkgs then false
+  else
+    let p = @list.at pkgs i
+    if filesHaveSpecialBridge p.sourceFiles 0 fileContents then true
+    else wsHasSpecialBridgeDecl pkgs (i + 1) fileContents
+
+fn filesHaveSpecialBridge : List String -> Int -> MutableMap String String -> Bool ! [IoError] with { Fs, Mut }
+fn filesHaveSpecialBridge files i fileContents =
+  if i < 0 || i >= @list.len files then false
+  else
+    let f = @list.at files i
+    let src =
+      if @mutableMap.has fileContents f then @mutableMap.getOr fileContents f ""
+      else if @fs.exists f then
+        let s = @fs.readFile f
+        let _ = @mutableMap.set fileContents f s
+        s
+      else ""
+    if hasForeignBridgeDecl src then true
+    else filesHaveSpecialBridge files (i + 1) fileContents
+
+fn runIncrementalTestFrontendAndMir :
+  String -> String -> List @pkg.PackageInfo -> Map String Int ->
+  String -> String -> String -> String -> Map String String ->
+  IncTestRunResult ! [IoError] with { Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+fn runIncrementalTestFrontendAndMir modName rootDir pkgs byPathMap dir buildDir hostTriple rtLib fileContentsMap =
+  let tPlan0 = @clock.nowMs ()
+  let graph = @pkg.WorkspaceGraph { moduleName = modName, rootDir = rootDir, packages = pkgs, byPath = @mutableMap.fromMap byPathMap }
+  let fileContents = @mutableMap.fromMap fileContentsMap
+  let globalV1 = @cache.resolveGlobalCacheRoot dir ++ "/v1"
+  let stdCacheDir = resolveStdCacheDir globalV1
+  let memoDir = globalV1 ++ "/tool_sigs"
+  let pkgMarkerDir = globalV1 ++ "/pkgs"
+  let tc = resolveNativeToolchain hostTriple hostTriple ""
+  let ccId = @cache.computeCcIdWithCacheOs tc.prog tc.prefixArgs tc.isZig memoDir
+  let baseCompilerId = @cache.computeCompilerIdWithCacheOs dir "" rtLib tc.prog "native" memoDir
+  let compilerId = @cache.combineCacheKeyWithTriple baseCompilerId hostTriple (ccId ++ "|rt_stats=1|req_mode=test-dev")
+  let plan = @cache.planBuildCacheWithLinkInputsAsync dir pkgMarkerDir memoDir graph "native" hostTriple "c-test-dev" false compilerId (buildDir ++ "/tky_test_runner") "" [] false fileContents
+  let entryByPath = @mutableMap.new ()
+  let _ = indexCacheEntries plan.entries 0 (@list.len plan.entries) entryByPath
+  let hasSpecial = wsHasSpecialBridgeDecl pkgs 0 fileContents
+  let entryByPathMap = @mutableMap.toMap entryByPath
+  let fcMap2 = @mutableMap.toMap fileContents
+  let tPlan1 = @clock.nowMs ()
+  let res = runIncrementalFrontendAndMir modName rootDir pkgs byPathMap @typ.ModeTest entryByPathMap globalV1 stdCacheDir false (@map.empty ()) false false hasSpecial true true fcMap2
+  let _ =
+    if @diag.hasErrorDiagnostics res.diags then
+      raise (IoError { message = @diag.renderDiagnostics res.diags res.sources })
+    else ()
+  let _ = enforceTotality res.checked
+  let tMir0 = @clock.nowMs ()
+  let count = @list.len res.checked.tests
+  let batches =
+    if count == 0 then []
+    else
+      let jobs = @parallelism.jobs ()
+      let independent = count <= 350 && jobs > 1 && independentCases res.checked.tests 0
+      let usesClock = independent && count < 4 && casesUseClock res.checked.tests 0
+      let size = nativeCaseBatchSize count jobs independent usesClock
+      let bridges = @mir.collectNativeBridgeProgram res.checked
+      let checked = res.checked
+      let errMap = @mutableMap.toMap checked.errorTags
+      let capMap = @mutableMap.toMap checked.capSlots
+      let bridgeIdMaps = (
+        @mutableMap.toMap bridges.tsIds,
+        @mutableMap.toMap bridges.swiftIds,
+        @mutableMap.toMap bridges.kotlinIds,
+        @mutableMap.toMap bridges.wasmIds
+      )
+      let covSnap = (false, "", 0, @map.empty (), @map.empty (), @map.empty (), @map.empty ())
+      let bProg = bridges.program
+      let cMod = checked.moduleName
+      let cPkgs = checked.packages
+      let cTests = checked.tests
+      let cUnits = res.units
+      @mir.lowerTestBatchesIncremental cMod cPkgs cTests errMap capMap cUnits bridgeIdMaps bProg.tsForeignDecls bProg.swiftForeignDecls bProg.kotlinForeignDecls bProg.wasmForeignDecls covSnap size
+  let tMir1 = @clock.nowMs ()
+  IncTestRunResult {
+    checked = res.checked,
+    batches = batches,
+    packagesCached = res.packagesCached,
+    packagesCompiled = res.packagesCompiled,
+    packagesCutoff = res.packagesCutoff,
+    cachePlanMs = tPlan1 - tPlan0,
+    ifaceIoMs = res.ifaceIoMs,
+    parseMs = res.parseMs,
+    typecheckMs = res.typecheckMs,
+    mirIoMs = res.mirIoMs,
+    mirLowerMs = res.mirLowerMs + (tMir1 - tMir0)
+  }

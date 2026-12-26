@@ -1,0 +1,393 @@
+-- Targeted workspace package discovery and wave-batched parallel source/std-ref scanning.
+
+fn isFastStdKeywordStart : Int -> Bool
+fn isFastStdKeywordStart b =
+  b == 66 || b == 69 || b == 70 || b == 77 || b == 78 || b == 79 || b == 80 || b == 82 || b == 83 || b == 84
+
+fn relPathSafeSegments : String -> List String -> Int -> Bool with { Fs }
+fn relPathSafeSegments cur parts i =
+  if i < 0 || i >= @list.len parts then true
+  else
+    let seg = @list.at parts i
+    if @str.len seg == 0 || seg == "." || seg == ".." || shouldSkipDir seg then false
+    else
+      let next = cur ++ "/" ++ seg
+      if entryKind (next ++ "/tky.mod") != 0 then false
+      else relPathSafeSegments next parts (i + 1)
+
+fn relDirFromRoot : String -> String -> (Bool, String)
+fn relDirFromRoot rootDir targetDir =
+  let normRoot = normDirPath rootDir
+  let normTarget = normDirPath targetDir
+  if normTarget == normRoot then (true, "")
+  else if normRoot == "." then
+    if @str.startsWith normTarget "/" then (false, "") else (true, normTarget)
+  else
+    let prefix = normRoot ++ "/"
+    if @str.startsWith normTarget prefix then
+      (true, @str.sliceClamped normTarget (@str.len prefix) (@str.len normTarget))
+    else (false, "")
+
+fn resolveWsImportDir : String -> String -> String -> (Bool, String, String) with { Fs }
+fn resolveWsImportDir rootDir modName impPath =
+  if impPath == modName then
+    if entryKind (rootDir ++ "/tky.pkg") == 1 then (true, "", rootDir) else (false, "", "")
+  else
+    let prefix = modName ++ "/"
+    if @str.startsWith impPath prefix then
+      let rel = @str.sliceClamped impPath (@str.len prefix) (@str.len impPath)
+      let parts = @str.split rel "/"
+      if @list.len parts > 0 && validPathParts parts 0 && relPathSafeSegments rootDir parts 0 then
+        let full = rootDir ++ "/" ++ rel
+        if entryKind (full ++ "/tky.pkg") == 1 then (true, rel, full) else (false, "", "")
+      else (false, "", "")
+    else (false, "", "")
+
+fn pushMissingFile : String -> MutableMap String String -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn pushMissingFile path cache seen out =
+  if @mutableMap.has cache path || @mutableMap.has seen path then ()
+  else
+    let _ = @mutableMap.set seen path 1
+    @mutableArray.push out path
+
+fn pushMissingFilesList : List String -> Int -> MutableMap String String -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn pushMissingFilesList files i cache seen out =
+  if i < 0 || i >= @list.len files then ()
+  else
+    let _ = pushMissingFile (@list.at files i) cache seen out
+    pushMissingFilesList files (i + 1) cache seen out
+
+fn prefetchWaveFiles : Array String -> Array String ! [IoError] with { Fs, Mut, Async }
+fn prefetchWaveFiles paths =
+  let n = @array.len paths
+  if n == 0 then @array.empty ()
+  else if n >= 2 && @parallelism.jobs () > 1 then
+    @parallelism.mapFiles (\path -> @fs.readFile path) paths
+  else
+    prefetchWaveFilesSerial paths 0 n (@mutableArray.new ())
+
+fn prefetchWaveFilesSerial : Array String -> Int -> Int -> MutableArray String -> Array String ! [IoError] with { Fs, Mut }
+fn prefetchWaveFilesSerial paths i n out =
+  if i < 0 || i >= n || i >= @array.len paths then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (@fs.readFile (@array.at paths i))
+    prefetchWaveFilesSerial paths (i + 1) n out
+
+fn collectPkgRefTasks :
+  List String -> Int -> Map String Int -> Map String Int -> MutableMap String String ->
+  MutableArray (Map String Int, Map String Int, String) -> Int -> Int with { Mut }
+fn collectPkgRefTasks files i aliases available cache tasks bytes =
+  if i < 0 || i >= @list.len files then bytes
+  else
+    let src = @mutableMap.getOr cache (@list.at files i) ""
+    let _ = @mutableArray.push tasks (aliases, available, src)
+    collectPkgRefTasks files (i + 1) aliases available cache tasks (bytes + @str.len src)
+
+fn scanWaveRefsParallel :
+  Array (Map String Int, Map String Int, String) -> Int -> Array (Array String) with { Mut, Async }
+fn scanWaveRefsParallel inputs totalBytes =
+  let n = @array.len inputs
+  if n >= 2 && totalBytes >= 16384 && @parallelism.jobs () > 1 then
+    @parallelism.map (\input ->
+      let (local, avail, src) = input
+      sourceRefs local avail src) inputs
+  else
+    scanWaveRefsSerial inputs 0 n (@mutableArray.new ())
+
+fn scanWaveRefsSerial :
+  Array (Map String Int, Map String Int, String) -> Int -> Int -> MutableArray (Array String) -> Array (Array String) with { Mut }
+fn scanWaveRefsSerial inputs i n out =
+  if i < 0 || i >= n || i >= @array.len inputs then @mutableArray.toArray out
+  else
+    let (local, avail, src) = @array.at inputs i
+    let _ = @mutableArray.push out (sourceRefs local avail src)
+    scanWaveRefsSerial inputs (i + 1) n out
+
+fn publishRefRange : Array (Array String) -> Int -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn publishRefRange batches i endIdx seen queue =
+  if i < 0 || i >= endIdx || i >= @array.len batches then ()
+  else
+    let refs = @array.at batches i
+    let _ = publishSingleRefBatch refs 0 seen queue
+    publishRefRange batches (i + 1) endIdx seen queue
+
+fn publishSingleRefBatch : Array String -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn publishSingleRefBatch refs j seen queue =
+  if j < 0 || j >= @array.len refs then ()
+  else
+    let _ = enqueueStdPath (@array.at refs j) seen queue
+    publishSingleRefBatch refs (j + 1) seen queue
+
+fn collectFrontierMissingSrcs :
+  List PackageInfo -> Int -> DiscoverMode -> String -> MutableMap String String -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn collectFrontierMissingSrcs pkgs i mode stdDir cache seen out =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ =
+      if @str.len stdDir > 0 then
+        let _ = pushMissingFilesList p.sourceFiles 0 cache seen out
+        if isTestDiscoverMode mode then
+          let _ = pushMissingFilesList p.wbtestFiles 0 cache seen out
+          pushMissingFilesList p.bbtestFiles 0 cache seen out
+        else ()
+      else ()
+    collectFrontierMissingSrcs pkgs (i + 1) mode stdDir cache seen out
+
+fn buildFrontierRefTasks :
+  List PackageInfo -> Int -> DiscoverMode -> String -> Map String Int -> MutableMap String String ->
+  MutableArray (Map String Int, Map String Int, String) -> MutableArray (Int, Int) -> Int -> Int with { Mut }
+fn buildFrontierRefTasks pkgs i mode stdDir availMap cache tasks ranges bytes =
+  if i < 0 || i >= @list.len pkgs then bytes
+  else
+    let p = @list.at pkgs i
+    let start = @mutableArray.len tasks
+    let nextBytes =
+      if @str.len stdDir > 0 then
+        let local = @mutableMap.new ()
+        let _ = buildLocalAliases p.imports 0 (@list.len p.imports) local
+        let localMap = @mutableMap.toMap local
+        let b1 = collectPkgRefTasks p.sourceFiles 0 localMap availMap cache tasks bytes
+        if isTestDiscoverMode mode then
+          let b2 = collectPkgRefTasks p.wbtestFiles 0 localMap availMap cache tasks b1
+          collectPkgRefTasks p.bbtestFiles 0 localMap availMap cache tasks b2
+        else b1
+      else bytes
+    let _ = @mutableArray.push ranges (start, @mutableArray.len tasks)
+    buildFrontierRefTasks pkgs (i + 1) mode stdDir availMap cache tasks ranges nextBytes
+
+fn enqueueTargetedImports :
+  String -> String -> List ImportSpec -> Int ->
+  MutableMap String Int -> MutableArray (String, String) ->
+  MutableMap String Int -> MutableArray String ->
+  Map String Unit -> String -> TestScope -> DiscoverMode ->
+  MutableMap String String -> MutableMap String PackageInfo -> Bool ! [IoError] with { Fs, Mut }
+fn enqueueTargetedImports rootDir modName imps i seenWs wsQueue seenStd stdQueue excluded activeTarget scope mode fileContents loaded =
+  if i < 0 || i >= @list.len imps then true
+  else
+    let imp = @list.at imps i
+    if @str.startsWith imp.path "std/" then
+      let _ = enqueueStdPath imp.path seenStd stdQueue
+      enqueueTargetedImports rootDir modName imps (i + 1) seenWs wsQueue seenStd stdQueue excluded activeTarget scope mode fileContents loaded
+    else
+      let (ok, rel, pDir) = resolveWsImportDir rootDir modName imp.path
+      if not ok then false
+      else
+        let _ =
+          if not (@mutableMap.has seenWs imp.path) then
+            let _ = @mutableMap.set seenWs imp.path 1
+            let _ = @mutableArray.push wsQueue (imp.path, pDir)
+            if not (@mutableMap.has loaded imp.path) then
+              let pkgManifest = pDir ++ "/tky.pkg"
+              let content = readCachedFile pkgManifest fileContents
+              let entries = @walk.listDirectoryStats pDir
+              let fileMode = if inTestScope scope pDir then mode else DiscoverBuild
+              let _ = rel
+              @mutableMap.set loaded imp.path (buildPackageInfoForTarget excluded activeTarget fileMode imp.path pDir false content entries)
+            else ()
+          else ()
+        enqueueTargetedImports rootDir modName imps (i + 1) seenWs wsQueue seenStd stdQueue excluded activeTarget scope mode fileContents loaded
+
+fn bfsTargetedWsWave :
+  String -> String -> Map String Unit -> String -> TestScope -> DiscoverMode ->
+  String -> MutableMap String Int -> MutableMap String Int -> MutableArray (String, String) -> Int ->
+  MutableMap String PackageInfo -> MutableMap String PackageInfo ->
+  MutableMap String Int -> MutableArray String -> MutableMap String String ->
+  Bool ! [IoError] with { Fs, Mut, Async }
+fn bfsTargetedWsWave rootDir modName excluded activeTarget scope mode stdDir availStd seenWs wsQueue startIdx loaded rawMap seenStd stdQueue fileContents =
+  let endIdx = @mutableArray.len wsQueue
+  if startIdx >= endIdx then true
+  else
+    let pkgsVec = @mutableArray.new ()
+    let _ = collectQueuePkgs wsQueue startIdx endIdx activeTarget loaded pkgsVec
+    let pkgs = @mutableArray.toList pkgsVec
+    let missingVec = @mutableArray.new ()
+    let _ = collectFrontierMissingSrcs pkgs 0 mode stdDir fileContents (@mutableMap.new ()) missingVec
+    let missingArr = @mutableArray.toArray missingVec
+    let fetched = prefetchWaveFiles missingArr
+    let _ = cacheSources missingArr fetched 0 fileContents
+    let availMap = @mutableMap.toMap availStd
+    let tasks = @mutableArray.new ()
+    let ranges = @mutableArray.new ()
+    let totalBytes = buildFrontierRefTasks pkgs 0 mode stdDir availMap fileContents tasks ranges 0
+    let taskArr = @mutableArray.toArray tasks
+    let batches = scanWaveRefsParallel taskArr totalBytes
+    let ok =
+      publishTargetedWsWave rootDir modName excluded activeTarget scope mode pkgs 0 startIdx ranges batches rawMap seenWs wsQueue seenStd stdQueue fileContents loaded
+    if not ok then false
+    else bfsTargetedWsWave rootDir modName excluded activeTarget scope mode stdDir availStd seenWs wsQueue endIdx loaded rawMap seenStd stdQueue fileContents
+
+fn collectQueuePkgs : MutableArray (String, String) -> Int -> Int -> String -> MutableMap String PackageInfo -> MutableArray PackageInfo -> Unit with { Mut }
+fn collectQueuePkgs wsQueue i endIdx activeTarget loaded out =
+  if i < 0 || i >= endIdx || i >= @mutableArray.len wsQueue then ()
+  else
+    let (path, _) = @mutableArray.at wsQueue i
+    let _ = @mutableArray.push out (@mutableMap.getOr loaded path (emptyPackageInfo activeTarget))
+    collectQueuePkgs wsQueue (i + 1) endIdx activeTarget loaded out
+
+fn publishTargetedWsWave :
+  String -> String -> Map String Unit -> String -> TestScope -> DiscoverMode ->
+  List PackageInfo -> Int -> Int -> MutableArray (Int, Int) -> Array (Array String) ->
+  MutableMap String PackageInfo -> MutableMap String Int -> MutableArray (String, String) ->
+  MutableMap String Int -> MutableArray String -> MutableMap String String -> MutableMap String PackageInfo ->
+  Bool ! [IoError] with { Fs, Mut }
+fn publishTargetedWsWave rootDir modName excluded activeTarget scope mode pkgs k startIdx ranges batches rawMap seenWs wsQueue seenStd stdQueue fileContents loaded =
+  if k < 0 || k >= @list.len pkgs then true
+  else
+    let p = @list.at pkgs k
+    let _ =
+      if isBuildDiscoverMode mode && (startIdx + k) > 0 && p.isMain then
+        raise (IoError { message = "cannot build with an imported is_main package: " ++ p.path })
+      else ()
+    let _ = @mutableMap.set rawMap p.path p
+    let ok = enqueueTargetedImports rootDir modName p.imports 0 seenWs wsQueue seenStd stdQueue excluded activeTarget scope mode fileContents loaded
+    if not ok then false
+    else
+      let _ =
+        if k < @mutableArray.len ranges then
+          let (rStart, rEnd) = @mutableArray.at ranges k
+          publishRefRange batches rStart rEnd seenStd stdQueue
+        else ()
+      publishTargetedWsWave rootDir modName excluded activeTarget scope mode pkgs (k + 1) startIdx ranges batches rawMap seenWs wsQueue seenStd stdQueue fileContents loaded
+
+fn collectStdWaveManifests :
+  String -> MutableArray String -> Int -> Int -> MutableMap String PackageInfo ->
+  MutableMap String String -> MutableMap String Int ->
+  MutableArray (String, String) -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn collectStdWaveManifests stdDir stdQueue i endIdx rawMap fileContents seenMan entriesOut missingOut =
+  if i < 0 || i >= endIdx || i >= @mutableArray.len stdQueue then ()
+  else
+    let stdPath = @mutableArray.at stdQueue i
+    let _ =
+      if not (@mutableMap.has rawMap stdPath) && @str.startsWith stdPath "std/" then
+        let rel = @str.sliceClamped stdPath 4 (@str.len stdPath)
+        let _ =
+          if not (hasRegularEntry stdDir rel true) then
+            raise (IoError { message = "invalid or missing standard package: " ++ stdPath })
+          else ()
+        let pDir = stdDir ++ "/" ++ rel
+        let pkgManifest = pDir ++ "/tky.pkg"
+        if entryKind pkgManifest == 1 then
+          let _ = @mutableArray.push entriesOut (stdPath, pDir)
+          pushMissingFile pkgManifest fileContents seenMan missingOut
+        else ()
+      else ()
+    collectStdWaveManifests stdDir stdQueue (i + 1) endIdx rawMap fileContents seenMan entriesOut missingOut
+
+fn buildStdWavePkgs :
+  String -> List (String, String) -> Int -> MutableMap String String -> MutableArray PackageInfo -> Unit ! [IoError] with { Fs, Mut }
+fn buildStdWavePkgs activeTarget items i fileContents out =
+  if i < 0 || i >= @list.len items then ()
+  else
+    let (stdPath, pDir) = @list.at items i
+    let pkgManifest = pDir ++ "/tky.pkg"
+    let content = readCachedFile pkgManifest fileContents
+    let entries = @walk.listDirectoryStats pDir
+    let pInfo = buildPackageInfoForTarget (@map.empty ()) activeTarget DiscoverBuild stdPath pDir true content entries
+    let _ = @mutableArray.push out pInfo
+    buildStdWavePkgs activeTarget items (i + 1) fileContents out
+
+fn bfsStdFrontierFast :
+  String -> String -> MutableArray String -> Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String PackageInfo -> MutableMap String String ->
+  Unit ! [IoError] with { Fs, Mut, Async }
+fn bfsStdFrontierFast activeTarget stdDir stdQueue startIdx availStd seenStd rawMap fileContents =
+  let endIdx = @mutableArray.len stdQueue
+  if startIdx >= endIdx then ()
+  else
+    let itemsVec = @mutableArray.new ()
+    let missingManVec = @mutableArray.new ()
+    let _ = collectStdWaveManifests stdDir stdQueue startIdx endIdx rawMap fileContents (@mutableMap.new ()) itemsVec missingManVec
+    let missingManArr = @mutableArray.toArray missingManVec
+    let fetchedMan = prefetchWaveFiles missingManArr
+    let _ = cacheSources missingManArr fetchedMan 0 fileContents
+    let pkgsVec = @mutableArray.new ()
+    let _ = buildStdWavePkgs activeTarget (@mutableArray.toList itemsVec) 0 fileContents pkgsVec
+    let pkgs = @mutableArray.toList pkgsVec
+    let missingVec = @mutableArray.new ()
+    let _ = collectFrontierMissingSrcs pkgs 0 DiscoverBuild stdDir fileContents (@mutableMap.new ()) missingVec
+    let missingArr = @mutableArray.toArray missingVec
+    let fetched = prefetchWaveFiles missingArr
+    let _ = cacheSources missingArr fetched 0 fileContents
+    let availMap = @mutableMap.toMap availStd
+    let tasks = @mutableArray.new ()
+    let ranges = @mutableArray.new ()
+    let totalBytes = buildFrontierRefTasks pkgs 0 DiscoverBuild stdDir availMap fileContents tasks ranges 0
+    let taskArr = @mutableArray.toArray tasks
+    let batches = scanWaveRefsParallel taskArr totalBytes
+    let _ = publishStdWave pkgs 0 ranges batches rawMap seenStd stdQueue
+    bfsStdFrontierFast activeTarget stdDir stdQueue endIdx availStd seenStd rawMap fileContents
+
+fn publishStdWave :
+  List PackageInfo -> Int -> MutableArray (Int, Int) -> Array (Array String) ->
+  MutableMap String PackageInfo -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn publishStdWave pkgs k ranges batches rawMap seenStd stdQueue =
+  if k < 0 || k >= @list.len pkgs || k >= @mutableArray.len ranges then ()
+  else
+    let p = @list.at pkgs k
+    let (rStart, rEnd) = @mutableArray.at ranges k
+    let _ = @mutableMap.set rawMap p.path p
+    let _ = enqueuePkgExplicitStd p.imports 0 (@list.len p.imports) seenStd stdQueue
+    let _ = publishRefRange batches rStart rEnd seenStd stdQueue
+    publishStdWave pkgs (k + 1) ranges batches rawMap seenStd stdQueue
+
+fn tryDiscoverTargetedWorkspace :
+  String -> String -> Map String Unit -> String -> TestScope -> DiscoverMode ->
+  String -> List String -> String -> MutableMap String PackageInfo -> MutableMap String String ->
+  Bool ! [IoError] with { Fs, Mut, Async }
+fn tryDiscoverTargetedWorkspace rootDir modName excluded activeTarget scope mode singlePkgDir modLines stdDir rawMap fileContents =
+  let (candDir, requireMain) =
+    if @str.len singlePkgDir > 0 then
+      (singlePkgDir, false)
+    else if isBuildDiscoverMode mode then
+      let defaultDir = parseDefaultMain modLines 0 ""
+      if @str.len defaultDir > 0 then
+        (if defaultDir == "." then rootDir else rootDir ++ "/" ++ defaultDir, true)
+      else ("", false)
+    else ("", false)
+  if @str.len candDir == 0 || entryKind (candDir ++ "/tky.pkg") != 1 then false
+  else
+    let (inRoot, rel) = relDirFromRoot rootDir candDir
+    let parts = if rel == "" then [] else @str.split rel "/"
+    let safe = inRoot && (rel == "" || (validPathParts parts 0 && relPathSafeSegments rootDir parts 0))
+    if not safe then false
+    else
+      let rootPath = if rel == "" then modName else modName ++ "/" ++ rel
+      let content = readCachedFile (candDir ++ "/tky.pkg") fileContents
+      let entries = @walk.listDirectoryStats candDir
+      let fileMode = if inTestScope scope candDir then mode else DiscoverBuild
+      let rootInfo = buildPackageInfoForTarget excluded activeTarget fileMode rootPath candDir false content entries
+      if requireMain && not rootInfo.isMain then false
+      else
+        let availStd = @mutableMap.new ()
+        let _ =
+          if @str.len stdDir > 0 then
+            let stdEntries = @fs.listDir stdDir
+            registerAvailStdEntries stdDir stdEntries 0 (@list.len stdEntries) availStd
+          else ()
+        let loaded = @mutableMap.new ()
+        let _ = @mutableMap.set loaded rootPath rootInfo
+        let seenWs = @mutableMap.new ()
+        let _ = @mutableMap.set seenWs rootPath 1
+        let wsQueue = @mutableArray.new ()
+        let _ = @mutableArray.push wsQueue (rootPath, candDir)
+        let seenStd = @mutableMap.new ()
+        let stdQueue = @mutableArray.new ()
+        let tmpRaw = @mutableMap.new ()
+        let ok = bfsTargetedWsWave rootDir modName excluded activeTarget scope mode stdDir availStd seenWs wsQueue 0 loaded tmpRaw seenStd stdQueue fileContents
+        if not ok then false
+        else
+          let _ = copyPkgMap tmpRaw (@mutableMap.keys tmpRaw) 0 rawMap
+          let _ = if @str.len stdDir > 0 then bfsStdFrontierFast activeTarget stdDir stdQueue 0 availStd seenStd rawMap fileContents else ()
+          true
+
+fn copyPkgMap : MutableMap String PackageInfo -> List String -> Int -> MutableMap String PackageInfo -> Unit with { Mut }
+fn copyPkgMap src ks i dst =
+  if i < 0 || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let _ =
+      match @mutableMap.getOpt src k with
+        | Some p -> @mutableMap.set dst k p
+        | None -> ()
+    copyPkgMap src ks (i + 1) dst

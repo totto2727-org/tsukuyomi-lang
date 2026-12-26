@@ -1,0 +1,154 @@
+-- E2E regression tests for semantic .iface v13 early cutoff, diagnostic line numbers,
+-- discovery invalidation, and parallel determinism (TKY_JOBS=1 vs TKY_JOBS=2).
+
+fn writeThreePkgCutoffFixture : String -> Unit ! [IoError] with { Fs }
+fn writeThreePkgCutoffFixture dir =
+  let _ = @fs.mkdirAll (dir ++ "/base")
+  let _ = @fs.mkdirAll (dir ++ "/mid")
+  let _ = @fs.mkdirAll (dir ++ "/app")
+  let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"cutoff_e2e\"\nversion \"0.1.0\"\n"
+  let _ = @fs.writeFile (dir ++ "/base/tky.pkg") "is_main false\n"
+  let _ = @fs.writeFile (dir ++ "/base/base.tky") (
+    "fn privScale : Int -> Int\n" ++
+    "fn privScale x = x * 2\n" ++
+    "pub fn baseVal : Int -> Int\n" ++
+    "pub fn baseVal x = privScale x\n"
+  )
+  let _ = @fs.writeFile (dir ++ "/mid/tky.pkg") "is_main false\nimport {\n  \"cutoff_e2e/base\" as @base\n}\n"
+  let _ = @fs.writeFile (dir ++ "/mid/mid.tky") (
+    "pub fn compute : Int -> Int\n" ++
+    "pub fn compute x = @base.baseVal x + 1\n"
+  )
+  let _ = @fs.writeFile (dir ++ "/app/tky.pkg") "is_main true\nimport {\n  \"cutoff_e2e/mid\" as @mid\n}\n"
+  @fs.writeFile (dir ++ "/app/main.tky") "pub fn main () = @io.println (@int.toString (@mid.compute 20))\n"
+
+fn runTkyJobsWithCache : String -> String -> String -> List String -> (Int, String, String) ! [IoError] with { Proc, Mut }
+fn runTkyJobsWithCache tkyBin cacheDir jobs args =
+  let cmdArgs = @mutableArray.new ()
+  let _ = @mutableArray.push cmdArgs "-c"
+  let _ = @mutableArray.push cmdArgs "cdir=\"$1\"; jobs=\"$2\"; bin=\"$3\"; shift 3; TKY_CACHE_DIR=\"$cdir\" TKY_JOBS=\"$jobs\" exec \"$bin\" \"$@\""
+  let _ = @mutableArray.push cmdArgs "_"
+  let _ = @mutableArray.push cmdArgs cacheDir
+  let _ = @mutableArray.push cmdArgs jobs
+  let _ = @mutableArray.push cmdArgs tkyBin
+  let _ = appendStrings args 0 (@list.len args) cmdArgs
+  @proc.capture "/bin/sh" (@mutableArray.toList cmdArgs)
+
+test "semantic .iface cutoff skips downstream rebuilds on comments and private body edits" =
+  (
+    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+    let base = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-cutoff-e2e-XXXXXX")
+    let cache = base ++ "/cache"
+    let ws = base ++ "/ws"
+    let _ = writeThreePkgCutoffFixture ws
+    let outBin = base ++ "/app_bin"
+
+    -- 1. Cold build: base, mid, app
+    let (rc1, _, err1) = runTkyWithCacheDir bin cache ["build", "-o", outBin, "--build-stats", "--json", ws]
+    let _ = if rc1 != 0 then @io.eprintln err1 else ()
+    let _ = @test.assertEq rc1 0
+    let (r1, o1, _) = @proc.capture outBin []
+    let _ = @test.assertEq (r1, @str.trim o1) (0, "41")
+
+    -- 2. Upstream comment + blank lines in base.tky -> 0 downstream rebuilds!
+    let _ = @fs.writeFile (ws ++ "/base/base.tky") (
+      "-- added upstream comment 1\n\n-- added upstream comment 2\n\n" ++
+      "fn privScale : Int -> Int\n" ++
+      "fn privScale x = x * 2\n" ++
+      "pub fn baseVal : Int -> Int\n" ++
+      "pub fn baseVal x = privScale x   -- inline comment\n"
+    )
+    let (rc2, out2, err2) = runTkyWithCacheDir bin cache ["build", "-o", outBin, "--build-stats", "--json", ws]
+    let _ = if rc2 != 0 then @io.eprintln err2 else ()
+    let _ = @test.assertEq rc2 0
+    let _ = @test.assertTrue (@str.contains out2 "\"packagesCompiled\":1")
+    let _ = @test.assertTrue (@str.contains out2 "\"packagesCached\":2")
+    let (r2, o2, _) = @proc.capture outBin []
+    let _ = @test.assertEq (r2, @str.trim o2) (0, "41")
+
+    -- 3. Upstream private helper body edit -> 0 downstream rebuilds, updated runtime result!
+    let _ = @fs.writeFile (ws ++ "/base/base.tky") (
+      "-- added upstream comment 1\n\n-- added upstream comment 2\n\n" ++
+      "fn privScale : Int -> Int\n" ++
+      "fn privScale x = x * 3\n" ++
+      "pub fn baseVal : Int -> Int\n" ++
+      "pub fn baseVal x = privScale x\n"
+    )
+    let (rc3, out3, err3) = runTkyWithCacheDir bin cache ["build", "-o", outBin, "--build-stats", "--json", ws]
+    let _ = if rc3 != 0 then @io.eprintln err3 else ()
+    let _ = @test.assertEq rc3 0
+    let _ = @test.assertTrue (@str.contains out3 "\"packagesCompiled\":1")
+    let _ = @test.assertTrue (@str.contains out3 "\"packagesCached\":2")
+    let (r3, o3, _) = @proc.capture outBin []
+    let _ = @test.assertEq (r3, @str.trim o3) (0, "61")
+
+    -- 4. Upstream public signature change -> downstream invalidates!
+    let _ = @fs.writeFile (ws ++ "/base/base.tky") (
+      "pub fn baseVal : Int -> Int -> Int\n" ++
+      "pub fn baseVal x y = x + y\n"
+    )
+    let (rc4, _, err4) = runTkyWithCacheDir bin cache ["build", "-o", outBin, ws]
+    let _ = @test.assertTrue (rc4 != 0)
+    let _ = @test.assertTrue (@str.contains err4 "TKY-TYPE")
+
+    @fs.removeAll base
+  ) |> catch | IoError { message } -> @test.assertEq message ""
+
+test "shifted lines preserve exact diagnostic line numbers and parallel jobs match deterministically" =
+  (
+    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+    let base = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-diag-det-XXXXXX")
+    let ws = base ++ "/ws"
+    let _ = writeThreePkgCutoffFixture ws
+
+    -- 1. Diagnostic line number shift (+5 lines)
+    let _ = @fs.writeFile (ws ++ "/app/main.tky") (
+      "-- 1\n-- 2\n-- 3\n-- 4\n-- 5\n" ++
+      "pub fn main () = @io.println (@mid.compute 20)\n"
+    )
+    let (dRc, dOut, dErr) = runTkyWithCacheDir bin (base ++ "/dc") ["check", ws]
+    let _ = @test.assertTrue (dRc != 0)
+    let _ = @test.assertTrue (@str.contains (dOut ++ dErr) "main.tky:6:")
+
+    -- 2. Restore valid main and compare TKY_JOBS=1 vs TKY_JOBS=2 emitted C and .iface SHA-256
+    let _ = @fs.writeFile (ws ++ "/app/main.tky") "pub fn main () = @io.println (@int.toString (@mid.compute 20))\n"
+    let c1 = base ++ "/out1.c"
+    let c2 = base ++ "/out2.c"
+    let (e1, _, ee1) = runTkyJobsWithCache bin (base ++ "/jc1") "1" ["lang", "c", "emit", ws, c1]
+    let (e2, _, ee2) = runTkyJobsWithCache bin (base ++ "/jc2") "2" ["lang", "c", "emit", ws, c2]
+    let _ = if e1 != 0 then @io.eprintln ee1 else ()
+    let _ = if e2 != 0 then @io.eprintln ee2 else ()
+    let _ = @test.assertEq e1 0
+    let _ = @test.assertEq e2 0
+    let _ = @test.assertEq (@fs.readFile c1) (@fs.readFile c2)
+
+    let (b1, _, be1) = runTkyJobsWithCache bin (base ++ "/ic1") "1" ["build", "-o", base ++ "/bin1", ws]
+    let (b2, _, be2) = runTkyJobsWithCache bin (base ++ "/ic2") "2" ["build", "-o", base ++ "/bin2", ws]
+    let _ = if b1 != 0 then @io.eprintln be1 else ()
+    let _ = if b2 != 0 then @io.eprintln be2 else ()
+    let _ = @test.assertEq b1 0
+    let _ = @test.assertEq b2 0
+    let (_, h1, _) = @proc.capture "/bin/sh" ["-c", "find \"$1\" -name '*.iface' | sort | xargs shasum -a 256 | awk '{print $1}'", "_", base ++ "/ic1"]
+    let (_, h2, _) = @proc.capture "/bin/sh" ["-c", "find \"$1\" -name '*.iface' | sort | xargs shasum -a 256 | awk '{print $1}'", "_", base ++ "/ic2"]
+    let _ = @test.assertTrue (@str.len (@str.trim h1) > 0)
+    let _ = @test.assertEq (@str.trim h1) (@str.trim h2)
+
+    -- 3. Schema derive option change invalidates downstream
+    let _ = @fs.writeFile (ws ++ "/base/tky.pkg") "is_main false\nimport {\n  \"std/schema\" as @schema\n}\n"
+    let _ = @fs.writeFile (ws ++ "/base/base.tky") "pub(all) record Payload { jobId : String } deriving (Schema)\npub fn baseVal : Int -> Int\npub fn baseVal x = x * 2\n"
+    let (s1, _, se1) = runTkyWithCacheDir bin (base ++ "/sc") ["build", "-o", base ++ "/sbin", ws]
+    let _ = if s1 != 0 then @io.eprintln se1 else ()
+    let _ = @test.assertEq s1 0
+    let _ = @fs.writeFile (ws ++ "/base/base.tky") "pub(all) record Payload { jobId : String } deriving (Schema(alias = { jobId = [\"job_id\"] }))\npub fn baseVal : Int -> Int\npub fn baseVal x = x * 2\n"
+    let (s2, so2, se2) = runTkyWithCacheDir bin (base ++ "/sc") ["build", "-o", base ++ "/sbin", "--build-stats", "--json", ws]
+    let _ = if s2 != 0 then @io.eprintln se2 else ()
+    let _ = @test.assertEq s2 0
+    let _ = @test.assertTrue (@str.contains so2 "\"packagesCompiled\":4" && @str.contains so2 "\"packagesCached\":9")
+    let _ = @fs.writeFile (ws ++ "/base/base.tky") "-- comment after schema alias\npub(all) record Payload { jobId : String } deriving (Schema(alias = { jobId = [\"job_id\"] }))\npub fn baseVal : Int -> Int\npub fn baseVal x = x * 2\n"
+    let (s3, so3, se3) = runTkyWithCacheDir bin (base ++ "/sc") ["build", "-o", base ++ "/sbin", "--build-stats", "--json", ws]
+    let _ = if s3 != 0 then @io.eprintln se3 else ()
+    let _ = @test.assertEq s3 0
+    let _ = @test.assertTrue (@str.contains so3 "\"packagesCompiled\":3" && @str.contains so3 "\"packagesCached\":10")
+
+    @fs.removeAll base
+  ) |> catch | IoError { message } -> @test.assertEq message ""

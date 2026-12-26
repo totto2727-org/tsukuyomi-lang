@@ -1,0 +1,124 @@
+-- Tests for semantic public interface hashing (.iface v13) and SchemaDeriveOpts soundness.
+
+fn semTestPkgByPath : List CheckedPkg -> String -> Int -> CheckedPkg with { Test }
+fn semTestPkgByPath pkgs target i =
+  if i < 0 || i >= @list.len pkgs then @test.fail ("missing package `" ++ target ++ "`")
+  else
+    let p = @list.at pkgs i
+    if p.path == target then p
+    else semTestPkgByPath pkgs target (i + 1)
+
+fn semTestCheckSingle : String -> String -> String -> (CheckedPkg, @pkg.PackageInfo, String) ! [IoError] with { Fs, Env, Mut, Async, Test }
+fn semTestCheckSingle tag pkgExtra src =
+  let dir = tsMkDir ("semhash-" ++ tag)
+  let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"semhash_pkg\"\nversion \"0.1.0\"\n"
+  let _ = @fs.writeFile (dir ++ "/tky.pkg") ("is_main false\n" ++ pkgExtra)
+  let _ = @fs.writeFile (dir ++ "/lib.tky") src
+  let g = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverWorkspace
+  let inc = checkWorkspaceIncremental g ModeNormal (@mutableMap.new ()) (@mutableMap.new ()) true
+  let cp = semTestPkgByPath inc.ws.packages "semhash_pkg" 0
+  let pInfo =
+    match @list.get g.packages cp.pkgId with
+      | None -> @test.fail "pkgId out of bounds"
+      | Some p -> p
+  let layout = @mutableMap.getOr inc.layoutKeys "semhash_pkg" ""
+  let _ = tsRmDir dir
+  (cp, pInfo, layout)
+
+test "semantic hash is invariant to comments, whitespace, line shifts, and private bodies" =
+  (
+    let baseSrc =
+      "fn privHelper : Int -> Int\n" ++
+      "fn privHelper x = x + 1\n" ++
+      "pub fn addOne : Int -> Int\n" ++
+      "pub fn addOne x = privHelper x\n"
+    let shiftedSrc =
+      "-- leading comment\n\n  -- indented comment\n\n" ++
+      "fn privHelper : Int -> Int\n" ++
+      "fn privHelper x = x + 42\n" ++
+      "  -- comment between decls\n\n" ++
+      "pub fn addOne : Int -> Int\n" ++
+      "pub fn addOne x = privHelper x   -- trailing comment\n"
+    let pubChangedSrc =
+      "fn privHelper : Int -> Int\n" ++
+      "fn privHelper x = x + 1\n" ++
+      "pub fn addOne : Int -> Int -> Int\n" ++
+      "pub fn addOne x y = privHelper x + y\n"
+    let (cp1, pInfo1, layout1) = semTestCheckSingle "base" "" baseSrc
+    let (cp2, _, _) = semTestCheckSingle "shift" "" shiftedSrc
+    let (cp3, _, _) = semTestCheckSingle "pub" "" pubChangedSrc
+    let h1 = computePkgFullSemHash cp1 [] []
+    let h2 = computePkgFullSemHash cp2 [] []
+    let h3 = computePkgFullSemHash cp3 [] []
+    let _ = @test.assertEq h1 h2
+    let _ = @test.assertTrue (h1 != h3)
+
+    -- .iface v13 round-trip preserves semHash and rejects v12
+    let rawV13 = serializePkgIfaceWithSemHash cp1 layout1 h1 [] []
+    let _ =
+      match deserializePkgIface rawV13 pInfo1 cp1.imports with
+        | None -> @test.assertTrue false
+        | Some rec -> @test.assertEq rec.semHash h1
+    let hdr = "13:tky-iface-v13\n"
+    let _ = @test.assertTrue (@str.startsWith rawV13 hdr)
+    let rawV12 =
+      match @str.slice rawV13 (@str.len hdr) (@str.len rawV13) with
+        | None -> @test.fail "slice failed"
+        | Some rest -> "13:tky-iface-v12\n" ++ rest
+    let _ =
+      match deserializePkgIface rawV12 pInfo1 cp1.imports with
+        | None -> @test.assertTrue true
+        | Some _ -> @test.assertTrue false
+    ()
+  ) |> catch | IoError { message } -> @test.assertEq message ""
+
+test "semantic hash is invariant to line shifts in generic template and impl packages" =
+  (
+    let srcA =
+      "pub(all) trait Labelable a {\n  label : a -> String\n}\n" ++
+      "pub(all) record Box { n : Int }\n" ++
+      "impl Labelable for Box {\n  label = \\b -> @int.toString b.n\n}\n" ++
+      "pub fn idVal : a -> a\n" ++
+      "pub fn idVal x = x\n"
+    let srcB =
+      "-- shift 1\n-- shift 2\n-- shift 3\n\n" ++
+      "pub(all) trait Labelable a {\n  label : a -> String\n}\n\n" ++
+      "pub(all) record Box { n : Int }\n\n" ++
+      "impl Labelable for Box {\n  label = \\b -> @int.toString b.n\n}\n\n" ++
+      "pub fn idVal : a -> a\n" ++
+      "pub fn idVal x = x\n"
+    let (cpA, _, _) = semTestCheckSingle "tmpl-a" "" srcA
+    let (cpB, _, _) = semTestCheckSingle "tmpl-b" "" srcB
+    @test.assertEq (computePkgFrontendSemHash cpA) (computePkgFrontendSemHash cpB)
+  ) |> catch | IoError { message } -> @test.assertEq message ""
+
+test "semantic hash invalidates on all 5 Item 480 SchemaDeriveOpts fields" =
+  (
+    let pkgExtra = "import {\n  \"std/schema\" as @schema\n}\n"
+    let recBase = "pub(all) record Item { jobId : String } deriving (Schema)\n"
+    let recAlias = "pub(all) record Item { jobId : String } deriving (Schema(alias = { jobId = [\"job_id\"] }))\n"
+    let recIgnore = "pub(all) record Item { jobId : String } deriving (Schema(unknownFields = \"ignore\"))\n"
+    let (rb, _, _) = semTestCheckSingle "rec-base" pkgExtra recBase
+    let (ra, _, _) = semTestCheckSingle "rec-alias" pkgExtra recAlias
+    let (ri, _, _) = semTestCheckSingle "rec-ignore" pkgExtra recIgnore
+    let hrb = computePkgFrontendSemHash rb
+    let _ = @test.assertTrue (hrb != computePkgFrontendSemHash ra)
+    let _ = @test.assertTrue (hrb != computePkgFrontendSemHash ri)
+
+    let adtBase = "pub(all) type Ev = One Int | Two deriving (Schema)\n"
+    let adtAlias = "pub(all) type Ev = One Int | Two deriving (Schema(alias = { One = [\"one\"] }))\n"
+    let adtTag = "pub(all) type Ev = One Int | Two deriving (Schema(tag = \"kind\"))\n"
+    let adtContent = "pub(all) type Ev = One Int | Two deriving (Schema(tag = \"kind\", content = \"data\"))\n"
+    let adtUntagged = "pub(all) type Ev = One Int | Two deriving (Schema(untagged = true))\n"
+    let (ab, _, _) = semTestCheckSingle "adt-base" pkgExtra adtBase
+    let (aa, _, _) = semTestCheckSingle "adt-alias" pkgExtra adtAlias
+    let (at, _, _) = semTestCheckSingle "adt-tag" pkgExtra adtTag
+    let (ac, _, _) = semTestCheckSingle "adt-content" pkgExtra adtContent
+    let (au, _, _) = semTestCheckSingle "adt-untagged" pkgExtra adtUntagged
+    let hab = computePkgFrontendSemHash ab
+    let hat = computePkgFrontendSemHash at
+    let _ = @test.assertTrue (hab != computePkgFrontendSemHash aa)
+    let _ = @test.assertTrue (hab != hat)
+    let _ = @test.assertTrue (hat != computePkgFrontendSemHash ac)
+    @test.assertTrue (hab != computePkgFrontendSemHash au)
+  ) |> catch | IoError { message } -> @test.assertEq message ""

@@ -1566,7 +1566,7 @@ fn indexCacheEntries entries i n out =
 
 fn dummyCacheEntry : Unit -> @cache.PkgCacheEntry
 fn dummyCacheEntry () =
-  @cache.PkgCacheEntry { pkgPath = "", pkgHash = "", cacheFile = "", hit = false }
+  @cache.PkgCacheEntry { pkgPath = "", ownKey = "", pkgHash = "", cacheFile = "", hit = false }
 
 fn resolveStdCacheDir : String -> String with { Env }
 fn resolveStdCacheDir globalV1 =
@@ -1628,34 +1628,6 @@ fn collectImpPaths imps i n out =
     let _ = @mutableMap.set out (@list.at imps i).path 1
     collectImpPaths imps (i + 1) n out
 
--- A cached interface omits source bodies. Accept it only alongside readable
--- pre-DCE MIR so a different caller can make any function live again.
-fn populateNativeIfacePaths :
-  Bool -> List @pkg.PackageInfo -> Int -> MutableMap String @cache.PkgCacheEntry -> String -> String ->
-  MutableMap String String -> MutableMap String String -> MutableMap String (Option @mir.PkgMirUnit) ->
-  Unit ! [IoError] with { Fs, Mut }
-fn populateNativeIfacePaths reuse pkgs i entryByPath globalV1 stdCacheDir ifaceMap baseMap loaded =
-  if i < 0 || i >= @list.len pkgs then ()
-  else
-    let p = @list.at pkgs i
-    let e = @mutableMap.getOr entryByPath p.path (dummyCacheEntry ())
-    let base = if p.isStd then stdCacheDir else globalV1
-    let tag = @pkg.sanitizeIdent p.path ++ "_" ++ e.pkgHash ++ "_p" ++ @int.toString p.pkgId
-    let iface = base ++ "/ifaces/" ++ tag ++ ".iface"
-    let file = base ++ "/mir/" ++ tag ++ ".native.mir"
-    let _ = @mutableMap.set baseMap p.path base
-    let _ =
-      if reuse && @fs.exists iface && @fs.exists file then
-        match @mir.deserializePkgMirUnit (@fs.readFile file) with
-          | Some unit ->
-            if unit.pkgId == p.pkgId && unit.pkgPath == p.path then
-              let _ = @mutableMap.set loaded p.path (Some unit)
-              @mutableMap.set ifaceMap p.path iface
-            else ()
-          | None -> ()
-      else ()
-    populateNativeIfacePaths reuse pkgs (i + 1) entryByPath globalV1 stdCacheDir ifaceMap baseMap loaded
-
 fn populateWasmIfacePaths :
   Bool -> List @pkg.PackageInfo -> Int -> Int ->
   MutableMap String @cache.PkgCacheEntry -> String -> String ->
@@ -1709,44 +1681,6 @@ fn pkgElideDigest p elideReqs =
     if pkgElideDigestLoop p.pkgId p.fnNames 0 (@list.len p.fnNames) elideReqs buf false then
       @cache.hashString (@mutableBuffer.toString buf)
     else "0"
-
-fn lowerNativeUnitsLoop :
-  @mir.NativeBridges -> @typ.IncrementalCheckResult -> List @typ.CheckedPkg -> Int ->
-  MutableMap String Int -> MutableMap String @cache.PkgCacheEntry -> MutableMap String String ->
-  MutableMap String (Option @mir.PkgMirUnit) -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
-  MutableMap String Int -> Bool -> Bool ->
-  MutableArray @mir.PkgMirUnit ->
-  Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
-fn lowerNativeUnitsLoop bridges checkRes pkgs i imports entries bases loaded fast arities elideReqs release noCache units =
-  if i < 0 || i >= @list.len pkgs then ()
-  else
-    let p = @list.at pkgs i
-    let cached = if (not release) && (not noCache) && @mutableMap.getOr checkRes.pkgCached p.path false then @mutableMap.getOr loaded p.path None else None
-    let unit =
-      match cached with
-        | Some u ->
-          let _ = registerUnitFastMetasLocal u.fastMetas 0 (@list.len u.fastMetas) fast
-          u
-        | None -> @mir.lowerPackageWithBridges checkRes.ws p true imports fast (Some bridges) elideReqs release
-    let pkgArities = @mutableArray.new ()
-    let _ = collectUnitArities unit.functions 0 (@list.len unit.functions) arities pkgArities
-    let _ =
-      match cached with
-        | Some _ -> ()
-        | None ->
-          if (not release) && (not noCache) && @typ.isPkgInterfaceCacheable p then
-            let e = @mutableMap.getOr entries p.path (dummyCacheEntry ())
-            let tag = @pkg.sanitizeIdent p.path ++ "_" ++ e.pkgHash ++ "_p" ++ @int.toString p.pkgId
-            let base = @mutableMap.getOr bases p.path ""
-            let _ = @fs.mkdirAll (base ++ "/mir")
-            let _ = publishCacheFile (base ++ "/mir/" ++ tag ++ ".native.mir") (@mir.serializePkgMirUnit unit)
-            let _ = @fs.mkdirAll (base ++ "/ifaces")
-            let summaries = buildFastSigSummaries unit.fastMetas 0 (@list.len unit.fastMetas) (@mutableArray.new ())
-            let raw = @typ.serializePkgIface p (@mutableMap.getOr checkRes.layoutKeys p.path "") summaries (@mutableArray.toList pkgArities)
-            publishCacheFile (base ++ "/ifaces/" ++ tag ++ ".iface") raw
-          else ()
-    let _ = @mutableArray.push units unit
-    lowerNativeUnitsLoop bridges checkRes pkgs (i + 1) imports entries bases loaded fast arities elideReqs release noCache units
 
 fn nativeLiveKey : @mir.MirProgram -> Int -> MutableBuffer -> String with { Mut }
 fn nativeLiveKey live i buf =
@@ -1993,40 +1927,54 @@ fn compileCUnitTriples ibexInc tc normTriple triples incDir release quiet rechec
         | IoError { message } -> raise (IoError { message = cleanUnitTriples triples 0 message })
   finishUnits triples jobs results 0 prog normTriple quiet recheck ""
 
-fn tryBuildNativeIncremental : NativeInputs -> Bool ->
-  @pkg.WorkspaceGraph -> @cache.CachePlan -> String -> String -> String -> String ->
-  Bool -> Bool -> Bool -> ResolvedToolchain -> String -> Bool -> String -> MutableMap String String ->
-  (Bool, String, String, List String, @cache.BuildTimings) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
-fn tryBuildNativeIncremental inputs enableAppKit graph plan dir buildDir outBinOverride globalV1 release noCache quiet tc normTriple isCross rtLib fileContents =
-  if not (hasMainPkgInfo graph.packages 0 (@list.len graph.packages)) then
-    (false, "", "", [], @cache.emptyBuildTimings ())
+fn fillBaseMap : List @pkg.PackageInfo -> Int -> String -> String -> MutableMap String String -> Unit with { Mut }
+fn fillBaseMap pkgs i stdCacheDir globalV1 out =
+  if i < 0 || i >= @list.len pkgs then ()
   else
-    let n = @list.len graph.packages
+    let p = @list.at pkgs i
+    let _ = @mutableMap.set out p.path (if p.isStd then stdCacheDir else globalV1)
+    fillBaseMap pkgs (i + 1) stdCacheDir globalV1 out
+
+fn tryBuildNativeIncremental : NativeInputs -> Bool ->
+  String -> String -> List @pkg.PackageInfo -> Map String Int -> @cache.CachePlan -> String -> String -> String -> String ->
+  Bool -> Bool -> Bool -> ResolvedToolchain -> String -> Bool -> String -> Map String String ->
+  (Bool, String, String, List String, @cache.BuildTimings, @cache.PhaseProfile) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+fn tryBuildNativeIncremental inputs enableAppKit modName rootDir pkgs byPathMap plan dir buildDir outBinOverride globalV1 release noCache quiet tc normTriple isCross rtLib fileContentsMap =
+  let profOn = @cache.isPhaseProfileEnabled ()
+  if not (hasMainPkgInfo pkgs 0 (@list.len pkgs)) then
+    (false, "", "", [], @cache.emptyBuildTimings (), @cache.emptyPhaseProfile profOn)
+  else
+    let graph = @pkg.WorkspaceGraph { moduleName = modName, rootDir = rootDir, packages = pkgs, byPath = @mutableMap.fromMap byPathMap }
+    let n = @list.len pkgs
     let entryByPath = @mutableMap.new ()
     let _ = indexCacheEntries plan.entries 0 (@list.len plan.entries) entryByPath
+    let entryByPathMap = @mutableMap.toMap entryByPath
     let stdCacheDir = resolveStdCacheDir globalV1
-    let ifaceMap = @mutableMap.new ()
-    let loaded = @mutableMap.new ()
     let baseMap = @mutableMap.new ()
-    -- Release and --no-cache always check full source bodies before reusing any compiled object.
-    let _ = populateNativeIfacePaths (not release && not noCache) graph.packages 0 entryByPath globalV1 stdCacheDir ifaceMap baseMap loaded
-    let tFe0 = @clock.nowMs ()
-    let checkRes = @typ.checkWorkspaceIncremental graph @typ.ModeNormal fileContents ifaceMap release
-    let tFe1 = @clock.nowMs ()
-    let checked = checkRes.ws
-    let _ = enforceTotality checked
+    let _ = fillBaseMap pkgs 0 stdCacheDir globalV1 baseMap
     let mainDirectImports = @mutableMap.new ()
-    let _ = collectGraphMainDirectImports graph.packages 0 n mainDirectImports
-    let elideReqs = enforceReleaseContractsGate checked false true mainDirectImports release
-    let accumFastFns = @mutableMap.new ()
-    let allArities = @mutableMap.new ()
+    let _ = collectGraphMainDirectImports pkgs 0 n mainDirectImports
+    let mainDirectMap = @mutableMap.toMap mainDirectImports
+    let hasSpecialForeign = @str.len inputs.layout > 0 || @str.len inputs.ts > 0
+    let tFe0 = @clock.nowMs ()
+    -- Release and --no-cache always check full source bodies before reusing any compiled object.
+    let incRes =
+      runIncrementalFrontendAndMir modName rootDir pkgs byPathMap @typ.ModeNormal entryByPathMap globalV1 stdCacheDir true mainDirectMap release noCache hasSpecialForeign false false fileContentsMap
+    let _ =
+      if @diag.hasErrorDiagnostics incRes.diags then
+        raise (IoError { message = @diag.renderDiagnostics incRes.diags incRes.sources })
+      else ()
+    let checked = incRes.checked
+    let _ = enforceTotality checked
+    let tFe1 = tFe0 + incRes.ifaceIoMs + incRes.parseMs + incRes.typecheckMs
+    let accumFastFns = incRes.accumFastFns
+    let allArities = incRes.allArities
     let linkObjs = @mutableArray.new ()
     let missedUnits = @mutableArray.new ()
     let bridges = @mir.collectNativeBridgeProgram checked
-    let units = @mutableArray.new ()
-    let _ = lowerNativeUnitsLoop bridges checkRes checked.packages 0 mainDirectImports entryByPath baseMap loaded accumFastFns allArities elideReqs release noCache units
-    let unitList = @mutableArray.toList units
+    let unitList = incRes.units
     let visited = @mutableMap.new ()
+    let tLive0 = @clock.nowMs ()
     let raw = @mir.reachableNativeBridges bridges.program unitList visited
     let ibexInc = if @list.len raw.tsForeignDecls > 0 then findIbexDir dir ++ "/include" else ""
     let profile =
@@ -2041,9 +1989,10 @@ fn tryBuildNativeIncremental inputs enableAppKit graph plan dir buildDir outBinO
       else ""
     let mainObj = planLiveObjects unitList 0 raw visited entryByPath baseMap profile scratchDir missedUnits ""
     let tMir1 = @clock.nowMs ()
+    let mirLowerMs = incRes.mirLowerMs + (tMir1 - tLive0)
     if @str.len mainObj == 0 then
       let _ = if @str.len scratchDir > 0 then removeDirQuiet scratchDir else ()
-      (false, "", "", [], @cache.emptyBuildTimings ())
+      (false, "", "", [], @cache.emptyBuildTimings (), @cache.emptyPhaseProfile profOn)
     else
       let _ =
         (
@@ -2060,7 +2009,7 @@ fn tryBuildNativeIncremental inputs enableAppKit graph plan dir buildDir outBinO
         else if isCross then buildDir ++ "/" ++ normTriple ++ "/" ++ stem
         else buildDir ++ "/" ++ stem
       let missedList = @mutableArray.toList missedUnits
-      let (cgMs, linkMs) =
+      let (emitMs, ccMs, linkMs) =
         (
           let tCg0 = @clock.nowMs ()
           let linkLibs = nativeLinkLibraries inputs graph checked raw normTriple enableAppKit
@@ -2068,6 +2017,7 @@ fn tryBuildNativeIncremental inputs enableAppKit graph plan dir buildDir outBinO
           let objKind = if release then "_rel_thinlto_" else "_dev_"
           let cTriples = @mutableArray.new ()
           let _ = writeCUnitSources missedList 0 (@list.len missedList) accumFastFns allArities salt objKind linkObjs cTriples
+          let tEmit1 = @clock.nowMs ()
           let _ = compileCUnitTriples ibexInc tc normTriple (@mutableArray.toList cTriples) incDir release quiet false
           let tCg1 = @clock.nowMs ()
           let isDarwin = @cache.isDarwinTriple normTriple
@@ -2079,7 +2029,7 @@ fn tryBuildNativeIncremental inputs enableAppKit graph plan dir buildDir outBinO
               if isDarwin then @mutableArray.push linkObjs "-mno-outline" else ()
             else ()
           let _ = linkNativeObjects tc normTriple linkObjs linkLibs rtLib binPath isCross ltoDir
-          (tCg1 - tCg0, @clock.nowMs () - tCg1)
+          (tEmit1 - tCg0, tCg1 - tEmit1, @clock.nowMs () - tCg1)
         ) |> catch
           | IoError { message } ->
             let _ = if @str.len scratchDir > 0 then removeDirQuiet scratchDir else ()
@@ -2092,15 +2042,35 @@ fn tryBuildNativeIncremental inputs enableAppKit graph plan dir buildDir outBinO
         discoverCacheMs = 0,
         frontendMs = tFe1 - tFe0,
         mirOptMs = tMir1 - tFe1,
-        codegenEmitMs = cgMs,
+        codegenEmitMs = emitMs + ccMs,
         wasmOptMs = 0,
         linkMs = linkMs,
         totalMs = 0,
         packagesTotal = n,
-        packagesCached = checkRes.packagesCached,
-        packagesCompiled = checkRes.packagesCompiled
+        packagesCached = incRes.packagesCached,
+        packagesCompiled = incRes.packagesCompiled
       }
-      (true, prim, sec, outs, pt)
+      let prof = @cache.PhaseProfile {
+        enabled = profOn,
+        discoverMs = 0,
+        cachePlanMs = 0,
+        ifaceIoMs = incRes.ifaceIoMs,
+        parseMs = incRes.parseMs,
+        typecheckMs = incRes.typecheckMs,
+        mirIoMs = incRes.mirIoMs,
+        mirLowerMs = mirLowerMs,
+        codegenCEmitMs = emitMs,
+        ccCompileMs = ccMs,
+        linkMs = linkMs,
+        testRunMs = 0,
+        cacheCommitMs = 0,
+        totalMs = 0,
+        packagesTotal = n,
+        packagesCached = incRes.packagesCached,
+        packagesCompiled = incRes.packagesCompiled,
+        packagesCutoff = incRes.packagesCutoff
+      }
+      (true, prim, sec, outs, pt, prof)
 
 fn lowerWasmUnitsLoop :
   @typ.CheckedWorkspace -> @typ.IncrementalCheckResult ->
@@ -2723,6 +2693,7 @@ pub fn runBuildWithCache :
   (String, String, @cache.BuildStats, @cache.BuildTimings) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
 pub fn runBuildWithCache g bOpts forceEmitJs =
   let t0 = @clock.nowMs ()
+  let profOn = @cache.isPhaseProfileEnabled ()
   let dir = bOpts.dir
   let buildDir = resolveBuildDir g dir
   let effTarget = bOpts.target
@@ -2730,6 +2701,7 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
   let isWasm = isWasmCompileTarget effTarget
   let fileContents = @mutableMap.new ()
   let graph = @pkg.discoverWorkspaceForTargetWithModeAndCache dir effTarget @pkg.DiscoverBuild fileContents
+  let tDisc1 = @clock.nowMs ()
   let artOpts = resolveLinkArtifactOpts graph effTarget bOpts.emitHeader bOpts.emitJs bOpts.emitWit bOpts.wasmOpt bOpts.release
   let wStem = resolveWasmArtifactStem graph.moduleName
   let nStem = moduleStem graph.moduleName
@@ -2777,7 +2749,7 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
     if effTarget == "web" then "|rolldown=" ++ @env.getOr "TKY_ROLLDOWN" "rolldown" ++ "|effect=" ++ @env.getOr "TKY_EFFECT_ENTRY" "effect"
     else ""
   let artCompilerId = @cache.combineCacheKeyWithArtifacts baseCompilerId (artSalt ++ webSalt)
-  let inputs = nativeInputs isWasm dir effTarget graph fileContents
+  let inputs = nativeInputs isWasm dir effTarget memoDir graph fileContents
   -- Swift/Kotlin proxy names expose the workspace declaration ordinal.
   -- Adding or removing a declaration may renumber an otherwise unchanged caller.
   let nativeId =
@@ -2843,11 +2815,23 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
     }
     (primaryDefault, secondaryDefault, stats, timings)
   else
-    let plan = @cache.planBuildCacheWithLinkInputs dir pkgMarkerDir graph cacheTarget normTriple cacheBackend artOpts.emitHeader compilerId outKey linkSalt expectedOutputs skipCache fileContents
+    let plan = @cache.planBuildCacheWithLinkInputsAsync dir pkgMarkerDir memoDir graph cacheTarget normTriple cacheBackend artOpts.emitHeader compilerId outKey linkSalt expectedOutputs skipCache fileContents
     let _ = if skipCache then @cache.invalidateBuildOutput plan else ()
     let tCache1 = @clock.nowMs ()
     if plan.fullHit && mayReuseBuild bOpts.noCache bOpts.release && not bOpts.singleC then
       let totalMs = @clock.nowMs () - t0
+      let _ = @cache.emitPhaseProfile "build" (@cache.PhaseProfile {
+        enabled = profOn,
+        discoverMs = tDisc1 - t0,
+        cachePlanMs = tCache1 - tDisc1,
+        ifaceIoMs = 0, parseMs = 0, typecheckMs = 0, mirIoMs = 0, mirLowerMs = 0,
+        codegenCEmitMs = 0, ccCompileMs = 0, linkMs = 0, testRunMs = 0, cacheCommitMs = 0,
+        totalMs = totalMs,
+        packagesTotal = plan.packagesTotal,
+        packagesCached = plan.packagesCached,
+        packagesCompiled = 0,
+        packagesCutoff = 0
+      })
       let stats = makeBuildStats plan globalV1 false true true totalMs wantMeasure
       let timings = @cache.BuildTimings {
         discoverCacheMs = tCache1 - t0,
@@ -2898,19 +2882,46 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
         not bOpts.singleC
           && (not artOpts.emitHeader)
           && (not bOpts.emitGo)
-      let (incOk, iPrim, iSec, iOutputs, ipt) =
+      let (incOk, iPrim, iSec, iOutputs, ipt, iprof) =
         if canNativeInc then
-          tryBuildNativeIncremental inputs enableAppKit graph plan dir buildDir bOpts.outPath globalV1 bOpts.release bOpts.noCache g.quiet tc normTriple isCross rtLib fileContents
+          let gModName = graph.moduleName
+          let gRootDir = graph.rootDir
+          let gPkgs = graph.packages
+          let byPathSnap = @mutableMap.toMap graph.byPath
+          let fcSnap = @mutableMap.toMap fileContents
+          tryBuildNativeIncremental inputs enableAppKit gModName gRootDir gPkgs byPathSnap plan dir buildDir bOpts.outPath globalV1 bOpts.release bOpts.noCache g.quiet tc normTriple isCross rtLib fcSnap
         else
-          (false, "", "", [], @cache.emptyBuildTimings ())
+          (false, "", "", [], @cache.emptyBuildTimings (), @cache.emptyPhaseProfile profOn)
       if incOk then
+        let tCommit0 = @clock.nowMs ()
         let _ =
           if not bOpts.noCache then
             let _ = @cache.commitBuildCache dir plan cacheTarget cacheBackend compilerId iOutputs
             let _ = @cache.maybeAutoPruneCache globalV1 (@cache.resolveCacheMaxMb () * 1048576) 300 600
             ()
           else ()
-        let totalMs = @clock.nowMs () - t0
+        let tCommit1 = @clock.nowMs ()
+        let totalMs = tCommit1 - t0
+        let _ = @cache.emitPhaseProfile "build" (@cache.PhaseProfile {
+          enabled = profOn,
+          discoverMs = tDisc1 - t0,
+          cachePlanMs = tCache1 - tDisc1,
+          ifaceIoMs = iprof.ifaceIoMs,
+          parseMs = iprof.parseMs,
+          typecheckMs = iprof.typecheckMs,
+          mirIoMs = iprof.mirIoMs,
+          mirLowerMs = iprof.mirLowerMs,
+          codegenCEmitMs = iprof.codegenCEmitMs,
+          ccCompileMs = iprof.ccCompileMs,
+          linkMs = iprof.linkMs,
+          testRunMs = 0,
+          cacheCommitMs = tCommit1 - tCommit0,
+          totalMs = totalMs,
+          packagesTotal = iprof.packagesTotal,
+          packagesCached = iprof.packagesCached,
+          packagesCompiled = iprof.packagesCompiled,
+          packagesCutoff = iprof.packagesCutoff
+        })
         let stats = makeBuildStats plan globalV1 bOpts.noCache false false totalMs wantMeasure
         let timings = @cache.BuildTimings {
           discoverCacheMs = tCache1 - t0,
