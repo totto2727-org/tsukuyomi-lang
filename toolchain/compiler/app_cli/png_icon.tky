@@ -1,0 +1,667 @@
+-- Pure Tsukuyomi PNG codec (RFC 2083 / 8-bit non-interlaced, color types
+-- 0/2/3/4/6) backed by @compress.Deflate (RFC 1950 zlib) and separable
+-- premultiplied-alpha Lanczos3 resizer for icon generation without @ui_media.
+
+fn piMaxDim : Int
+fn piMaxDim = 8192
+
+fn piMaxPixels : Int
+fn piMaxPixels = 4194304
+
+fn piPi : F64
+fn piPi = 3.14159265358979323846
+
+fn piTwoPi : F64
+fn piTwoPi = 6.28318530717958647692
+
+fn piHalfPi : F64
+fn piHalfPi = 1.57079632679489661923
+
+fn piClampInt : Int -> Int -> Int -> Int
+fn piClampInt x lo hi =
+  if x < lo then lo
+  else if x > hi then hi
+  else x
+
+fn piValidateDims : Int -> Int -> Bool
+fn piValidateDims w h =
+  w >= 1 && w <= piMaxDim && h >= 1 && h <= piMaxDim && w * h <= piMaxPixels
+
+fn piReadU16Be : MutableBuffer -> Int -> Int with { Mut }
+fn piReadU16Be buf off =
+  let b0 = @mutableBuffer.byteAtOr buf off 0
+  let b1 = @mutableBuffer.byteAtOr buf (off + 1) 0
+  @int.bitOr (@int.shl b0 8) b1
+
+fn piReadU32Be : MutableBuffer -> Int -> Int with { Mut }
+fn piReadU32Be buf off =
+  let b0 = @mutableBuffer.byteAtOr buf off 0
+  let b1 = @mutableBuffer.byteAtOr buf (off + 1) 0
+  let b2 = @mutableBuffer.byteAtOr buf (off + 2) 0
+  let b3 = @mutableBuffer.byteAtOr buf (off + 3) 0
+  @int.bitOr (@int.bitOr (@int.shl b0 24) (@int.shl b1 16)) (@int.bitOr (@int.shl b2 8) b3)
+
+fn piCrc32Byte : Int -> Int
+fn piCrc32Byte x =
+  let b0 = @int.bitAnd (0 - @int.bitAnd (@int.ushr x 0) 1) 1996959894
+  let b1 = @int.bitAnd (0 - @int.bitAnd (@int.ushr x 1) 1) 3993919788
+  let b2 = @int.bitAnd (0 - @int.bitAnd (@int.ushr x 2) 1) 124634137
+  let b3 = @int.bitAnd (0 - @int.bitAnd (@int.ushr x 3) 1) 249268274
+  let b4 = @int.bitAnd (0 - @int.bitAnd (@int.ushr x 4) 1) 498536548
+  let b5 = @int.bitAnd (0 - @int.bitAnd (@int.ushr x 5) 1) 997073096
+  let b6 = @int.bitAnd (0 - @int.bitAnd (@int.ushr x 6) 1) 1994146192
+  let b7 = @int.bitAnd (0 - @int.bitAnd (@int.ushr x 7) 1) 3988292384
+  @int.bitXor (@int.bitXor (@int.bitXor b0 b1) (@int.bitXor b2 b3)) (@int.bitXor (@int.bitXor b4 b5) (@int.bitXor b6 b7))
+
+fn piCrc32RangeLoop : MutableBuffer -> Int -> Int -> Int -> Int with { Mut }
+fn piCrc32RangeLoop buf i stop crc =
+  if i >= stop then @int.bitXor crc 4294967295
+  else
+    let b = @mutableBuffer.byteAtOr buf i 0
+    let idx = @int.bitAnd (@int.bitXor crc b) 255
+    let next = @int.bitXor (@int.ushr crc 8) (piCrc32Byte idx)
+    piCrc32RangeLoop buf (i + 1) stop next
+
+fn piCrc32Range : MutableBuffer -> Int -> Int -> Int with { Mut }
+fn piCrc32Range buf start stop =
+  piCrc32RangeLoop buf start stop 4294967295
+
+fn piPushSignature : MutableBuffer -> Unit with { Mut }
+fn piPushSignature buf =
+  let _ = @mutableBuffer.pushByte buf 137
+  let _ = @mutableBuffer.pushByte buf 80
+  let _ = @mutableBuffer.pushByte buf 78
+  let _ = @mutableBuffer.pushByte buf 71
+  let _ = @mutableBuffer.pushByte buf 13
+  let _ = @mutableBuffer.pushByte buf 10
+  let _ = @mutableBuffer.pushByte buf 26
+  @mutableBuffer.pushByte buf 10
+
+fn piHasSignature : MutableBuffer -> Bool with { Mut }
+fn piHasSignature buf =
+  @mutableBuffer.len buf >= 8
+    && @mutableBuffer.byteAtOr buf 0 (-1) == 137
+    && @mutableBuffer.byteAtOr buf 1 (-1) == 80
+    && @mutableBuffer.byteAtOr buf 2 (-1) == 78
+    && @mutableBuffer.byteAtOr buf 3 (-1) == 71
+    && @mutableBuffer.byteAtOr buf 4 (-1) == 13
+    && @mutableBuffer.byteAtOr buf 5 (-1) == 10
+    && @mutableBuffer.byteAtOr buf 6 (-1) == 26
+    && @mutableBuffer.byteAtOr buf 7 (-1) == 10
+
+fn piColorChannels : Int -> Int
+fn piColorChannels colorType =
+  match colorType with
+    | 0 -> 1
+    | 2 -> 3
+    | 3 -> 1
+    | 4 -> 2
+    | 6 -> 4
+    | _ -> 0
+
+fn piIsChunkTag : Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Bool
+fn piIsChunkTag t0 t1 t2 t3 e0 e1 e2 e3 =
+  t0 == e0 && t1 == e1 && t2 == e2 && t3 == e3
+
+record PiPngMeta {
+  ok : Bool,
+  width : Int,
+  height : Int,
+  colorType : Int,
+  seenIhdr : Bool,
+  seenIdat : Bool,
+  afterIdat : Bool,
+  plteOff : Int,
+  plteLen : Int,
+  trnsOff : Int,
+  trnsLen : Int
+}
+
+fn piEmptyMeta : PiPngMeta
+fn piEmptyMeta =
+  PiPngMeta {
+    ok = false, width = 0, height = 0, colorType = 0,
+    seenIhdr = false, seenIdat = false, afterIdat = false,
+    plteOff = 0, plteLen = 0, trnsOff = 0, trnsLen = 0
+  }
+
+fn piParseIhdr : MutableBuffer -> Int -> Int -> PiPngMeta with { Mut }
+fn piParseIhdr src dataOff dataLen =
+  if dataLen != 13 then piEmptyMeta
+  else
+    let w = piReadU32Be src dataOff
+    let h = piReadU32Be src (dataOff + 4)
+    let bitDepth = @mutableBuffer.byteAtOr src (dataOff + 8) (-1)
+    let colorType = @mutableBuffer.byteAtOr src (dataOff + 9) (-1)
+    let comp = @mutableBuffer.byteAtOr src (dataOff + 10) (-1)
+    let filt = @mutableBuffer.byteAtOr src (dataOff + 11) (-1)
+    let interlace = @mutableBuffer.byteAtOr src (dataOff + 12) (-1)
+    if piValidateDims w h && bitDepth == 8 && comp == 0 && filt == 0 && interlace == 0 && piColorChannels colorType > 0 then
+      PiPngMeta {
+        ok = true, width = w, height = h, colorType = colorType,
+        seenIhdr = true, seenIdat = false, afterIdat = false,
+        plteOff = 0, plteLen = 0, trnsOff = 0, trnsLen = 0
+      }
+    else
+      piEmptyMeta
+
+fn piParseChunks : MutableBuffer -> Int -> Int -> PiPngMeta -> MutableBuffer -> PiPngMeta with { Mut }
+fn piParseChunks src pos total meta idatBuf =
+  if pos + 12 > total then piEmptyMeta
+  else
+    let clen = piReadU32Be src pos
+    if clen < 0 || clen > total - pos - 12 then piEmptyMeta
+    else
+      let tagOff = pos + 4
+      let dataOff = pos + 8
+      let dataEnd = dataOff + clen
+      let storedCrc = piReadU32Be src dataEnd
+      if piCrc32Range src tagOff dataEnd != storedCrc then piEmptyMeta
+      else
+        let t0 = @mutableBuffer.byteAtOr src tagOff (-1)
+        let t1 = @mutableBuffer.byteAtOr src (tagOff + 1) (-1)
+        let t2 = @mutableBuffer.byteAtOr src (tagOff + 2) (-1)
+        let t3 = @mutableBuffer.byteAtOr src (tagOff + 3) (-1)
+        let nextPos = dataEnd + 4
+        if piIsChunkTag t0 t1 t2 t3 73 72 68 82 then
+          if meta.seenIhdr then piEmptyMeta
+          else
+            let nextMeta = piParseIhdr src dataOff clen
+            if not nextMeta.ok then piEmptyMeta
+            else piParseChunks src nextPos total nextMeta idatBuf
+        else if not meta.seenIhdr then
+          piEmptyMeta
+        else if piIsChunkTag t0 t1 t2 t3 80 76 84 69 then
+          if meta.seenIdat || meta.plteLen > 0 || clen == 0 || clen > 768 || clen % 3 != 0 then
+            piEmptyMeta
+          else
+            let nextMeta = PiPngMeta {
+              ok = true, width = meta.width, height = meta.height, colorType = meta.colorType,
+              seenIhdr = true, seenIdat = meta.seenIdat, afterIdat = meta.afterIdat,
+              plteOff = dataOff, plteLen = clen, trnsOff = meta.trnsOff, trnsLen = meta.trnsLen
+            }
+            piParseChunks src nextPos total nextMeta idatBuf
+        else if piIsChunkTag t0 t1 t2 t3 116 82 78 83 then
+          if meta.seenIdat || meta.trnsLen > 0 then piEmptyMeta
+          else
+            let nextMeta = PiPngMeta {
+              ok = true, width = meta.width, height = meta.height, colorType = meta.colorType,
+              seenIhdr = true, seenIdat = meta.seenIdat, afterIdat = meta.afterIdat,
+              plteOff = meta.plteOff, plteLen = meta.plteLen, trnsOff = dataOff, trnsLen = clen
+            }
+            piParseChunks src nextPos total nextMeta idatBuf
+        else if piIsChunkTag t0 t1 t2 t3 73 68 65 84 then
+          if meta.afterIdat then piEmptyMeta
+          else
+            let _ = @mutableBuffer.pushBufSlice idatBuf src dataOff clen
+            let nextMeta = PiPngMeta {
+              ok = true, width = meta.width, height = meta.height, colorType = meta.colorType,
+              seenIhdr = true, seenIdat = true, afterIdat = false,
+              plteOff = meta.plteOff, plteLen = meta.plteLen, trnsOff = meta.trnsOff, trnsLen = meta.trnsLen
+            }
+            piParseChunks src nextPos total nextMeta idatBuf
+        else if piIsChunkTag t0 t1 t2 t3 73 69 78 68 then
+          if clen != 0 || not meta.seenIdat then piEmptyMeta
+          else if meta.colorType == 3 && meta.plteLen == 0 then piEmptyMeta
+          else meta
+        else if @int.bitAnd t0 32 == 0 then
+          piEmptyMeta
+        else
+          let nextMeta = PiPngMeta {
+            ok = true, width = meta.width, height = meta.height, colorType = meta.colorType,
+            seenIhdr = true, seenIdat = meta.seenIdat, afterIdat = meta.seenIdat,
+            plteOff = meta.plteOff, plteLen = meta.plteLen, trnsOff = meta.trnsOff, trnsLen = meta.trnsLen
+          }
+          piParseChunks src nextPos total nextMeta idatBuf
+
+fn piPaeth : Int -> Int -> Int -> Int
+fn piPaeth a b c =
+  let p = a + b - c
+  let pa = if p >= a then p - a else a - p
+  let pb = if p >= b then p - b else b - p
+  let pc = if p >= c then p - c else c - p
+  if pa <= pb && pa <= pc then a
+  else if pb <= pc then b
+  else c
+
+fn piUnfilterRow : MutableBuffer -> MutableBuffer -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn piUnfilterRow raw scan rowInStart rowOutStart prevOutStart bpp stride filterType col =
+  if col >= stride then ()
+  else
+    let x = @mutableBuffer.byteAtOr raw (rowInStart + col) 0
+    let a = if col >= bpp then @mutableBuffer.byteAtOr scan (rowOutStart + col - bpp) 0 else 0
+    let b = if prevOutStart >= 0 then @mutableBuffer.byteAtOr scan (prevOutStart + col) 0 else 0
+    let c = if prevOutStart >= 0 && col >= bpp then @mutableBuffer.byteAtOr scan (prevOutStart + col - bpp) 0 else 0
+    let v =
+      match filterType with
+        | 0 -> x
+        | 1 -> (x + a) % 256
+        | 2 -> (x + b) % 256
+        | 3 -> (x + (a + b) / 2) % 256
+        | _ -> (x + piPaeth a b c) % 256
+    let _ = @mutableBuffer.pushByte scan v
+    piUnfilterRow raw scan rowInStart rowOutStart prevOutStart bpp stride filterType (col + 1)
+
+fn piUnfilterRows : MutableBuffer -> MutableBuffer -> Int -> Int -> Int -> Int -> Bool with { Mut }
+fn piUnfilterRows raw scan y h bpp stride =
+  if y >= h then true
+  else
+    let rawOff = y * (stride + 1)
+    let filterType = @mutableBuffer.byteAtOr raw rawOff (-1)
+    if filterType < 0 || filterType > 4 then false
+    else
+      let rowOutStart = y * stride
+      let prevOutStart = if y > 0 then (y - 1) * stride else (-1)
+      let _ = piUnfilterRow raw scan (rawOff + 1) rowOutStart prevOutStart bpp stride filterType 0
+      piUnfilterRows raw scan (y + 1) h bpp stride
+
+fn piExpandPixelsLoop : MutableBuffer -> MutableBuffer -> PiPngMeta -> MutableBuffer -> Int -> Int -> Int -> Bool with { Mut }
+fn piExpandPixelsLoop src scan meta out idx total bpp =
+  if idx >= total then true
+  else
+    let p = idx * bpp
+    match meta.colorType with
+      | 0 ->
+        let v = @mutableBuffer.byteAtOr scan p 0
+        let a = if meta.trnsLen == 2 && v == piReadU16Be src meta.trnsOff then 0 else 255
+        let _ = @mutableBuffer.pushByte out v
+        let _ = @mutableBuffer.pushByte out v
+        let _ = @mutableBuffer.pushByte out v
+        let _ = @mutableBuffer.pushByte out a
+        piExpandPixelsLoop src scan meta out (idx + 1) total bpp
+      | 2 ->
+        let r = @mutableBuffer.byteAtOr scan p 0
+        let g = @mutableBuffer.byteAtOr scan (p + 1) 0
+        let b = @mutableBuffer.byteAtOr scan (p + 2) 0
+        let a =
+          if meta.trnsLen == 6
+            && r == piReadU16Be src meta.trnsOff
+            && g == piReadU16Be src (meta.trnsOff + 2)
+            && b == piReadU16Be src (meta.trnsOff + 4) then 0
+          else 255
+        let _ = @mutableBuffer.pushByte out r
+        let _ = @mutableBuffer.pushByte out g
+        let _ = @mutableBuffer.pushByte out b
+        let _ = @mutableBuffer.pushByte out a
+        piExpandPixelsLoop src scan meta out (idx + 1) total bpp
+      | 3 ->
+        let palIdx = @mutableBuffer.byteAtOr scan p 0
+        let palCount = meta.plteLen / 3
+        if palIdx >= palCount then false
+        else
+          let base = meta.plteOff + palIdx * 3
+          let r = @mutableBuffer.byteAtOr src base 0
+          let g = @mutableBuffer.byteAtOr src (base + 1) 0
+          let b = @mutableBuffer.byteAtOr src (base + 2) 0
+          let a = if palIdx < meta.trnsLen then @mutableBuffer.byteAtOr src (meta.trnsOff + palIdx) 255 else 255
+          let _ = @mutableBuffer.pushByte out r
+          let _ = @mutableBuffer.pushByte out g
+          let _ = @mutableBuffer.pushByte out b
+          let _ = @mutableBuffer.pushByte out a
+          piExpandPixelsLoop src scan meta out (idx + 1) total bpp
+      | 4 ->
+        let v = @mutableBuffer.byteAtOr scan p 0
+        let a = @mutableBuffer.byteAtOr scan (p + 1) 0
+        let _ = @mutableBuffer.pushByte out v
+        let _ = @mutableBuffer.pushByte out v
+        let _ = @mutableBuffer.pushByte out v
+        let _ = @mutableBuffer.pushByte out a
+        piExpandPixelsLoop src scan meta out (idx + 1) total bpp
+      | 6 ->
+        let _ = @mutableBuffer.pushBufSlice out scan p 4
+        piExpandPixelsLoop src scan meta out (idx + 1) total bpp
+      | _ -> false
+
+fn piDecodePng : MutableBuffer -> (Bool, Int, Int, MutableBuffer) with { Mut }
+fn piDecodePng src =
+  if not (piHasSignature src) then (false, 0, 0, @mutableBuffer.new ())
+  else
+    let idatBuf = @mutableBuffer.new ()
+    let meta = piParseChunks src 8 (@mutableBuffer.len src) piEmptyMeta idatBuf
+    if not meta.ok then (false, 0, 0, @mutableBuffer.new ())
+    else
+      let bpp = piColorChannels meta.colorType
+      let stride = meta.width * bpp
+      let expectedRaw = meta.height * (stride + 1)
+      match @compress.decompressBufWithLimit @compress.Deflate idatBuf expectedRaw with
+        | @result.Err _ -> (false, 0, 0, @mutableBuffer.new ())
+        | @result.Ok raw ->
+          if @mutableBuffer.len raw != expectedRaw then (false, 0, 0, @mutableBuffer.new ())
+          else
+            let scan = @mutableBuffer.withCapacity (meta.height * stride)
+            if not (piUnfilterRows raw scan 0 meta.height bpp stride) then (false, 0, 0, @mutableBuffer.new ())
+            else
+              let rgba = @mutableBuffer.withCapacity (meta.width * meta.height * 4)
+              if piExpandPixelsLoop src scan meta rgba 0 (meta.width * meta.height) bpp then
+                (true, meta.width, meta.height, rgba)
+              else (false, 0, 0, @mutableBuffer.new ())
+
+-- ---- Separable Premultiplied-Alpha Lanczos3 Resizer ----
+
+fn piSinPolyLoop : F64 -> Int -> F64 -> F64
+fn piSinPolyLoop r2 k acc =
+  if k <= 0 then acc
+  else
+    let denom : F64 = @numrt.cast ((2 * k) * (2 * k + 1))
+    piSinPolyLoop r2 (k - 1) (1.0 - r2 * acc / denom)
+
+fn piCosPolyLoop : F64 -> Int -> F64 -> F64
+fn piCosPolyLoop r2 k acc =
+  if k <= 0 then acc
+  else
+    let denom : F64 = @numrt.cast ((2 * k - 1) * (2 * k))
+    piCosPolyLoop r2 (k - 1) (1.0 - r2 * acc / denom)
+
+fn piSin : F64 -> F64
+fn piSin x =
+  let turns = @f64.floor ((x + piPi) / piTwoPi)
+  let w = x - turns * piTwoPi
+  let qf = @f64.round (w / piHalfPi)
+  let qi : Int = @numrt.cast qf
+  let quad = ((qi % 4) + 4) % 4
+  let r = w - qf * piHalfPi
+  let r2 = r * r
+  let s = r * piSinPolyLoop r2 8 1.0
+  let c = piCosPolyLoop r2 8 1.0
+  match quad with
+    | 0 -> s
+    | 1 -> c
+    | 2 -> 0.0 - s
+    | _ -> 0.0 - c
+
+fn piSinc : F64 -> F64
+fn piSinc x =
+  if @f64.abs x < 0.000000001 then 1.0
+  else
+    let px = piPi * x
+    piSin px / px
+
+fn piLanczos3 : F64 -> F64
+fn piLanczos3 x =
+  let ax = @f64.abs x
+  if ax >= 3.0 then 0.0
+  else piSinc x * piSinc (x / 3.0)
+
+record PiAxisFilter {
+  starts : Array Int,
+  counts : Array Int,
+  offsets : Array Int,
+  weights : Array F64
+}
+
+fn piAccumWeights : Int -> Int -> F64 -> F64 -> MutableArray F64 -> F64 -> F64 with { Mut }
+fn piAccumWeights s hi center invScale rawWeights sum =
+  if s > hi then sum
+  else
+    let sf : F64 = @numrt.cast s
+    let w = piLanczos3 ((sf - center) * invScale)
+    let _ = @mutableArray.push rawWeights w
+    piAccumWeights (s + 1) hi center invScale rawWeights (sum + w)
+
+fn piPushNormWeights : MutableArray F64 -> Int -> Int -> F64 -> MutableArray F64 -> Unit with { Mut }
+fn piPushNormWeights rawWeights i n invSum outWeights =
+  if i >= n then ()
+  else
+    let w = @mutableArray.getOr rawWeights i 0.0
+    let _ = @mutableArray.push outWeights (w * invSum)
+    piPushNormWeights rawWeights (i + 1) n invSum outWeights
+
+fn piBuildFilterLoop :
+  Int -> Int -> Int -> F64 -> F64 -> F64 ->
+  MutableArray Int -> MutableArray Int -> MutableArray Int -> MutableArray F64 ->
+  Unit with { Mut }
+fn piBuildFilterLoop d srcLen dstLen scale support invScale starts counts offsets weights =
+  if d >= dstLen then ()
+  else
+    let df : F64 = @numrt.cast d
+    let center = (df + 0.5) * scale - 0.5
+    let loRaw : Int = @numrt.cast (@f64.floor (center - support))
+    let hiRaw : Int = @numrt.cast (@f64.ceil (center + support))
+    let lo = piClampInt loRaw 0 (srcLen - 1)
+    let hi = piClampInt hiRaw 0 (srcLen - 1)
+    let off = @mutableArray.len weights
+    let rawWeights : MutableArray F64 = @mutableArray.withCapacity (hi - lo + 1)
+    let sum = piAccumWeights lo hi center invScale rawWeights 0.0
+    let n = @mutableArray.len rawWeights
+    let _ =
+      if @f64.abs sum > 0.000000000001 then
+        piPushNormWeights rawWeights 0 n (1.0 / sum) weights
+      else
+        let _ = @mutableArray.push weights 1.0
+        ()
+    let count = @mutableArray.len weights - off
+    let _ = @mutableArray.push starts lo
+    let _ = @mutableArray.push counts count
+    let _ = @mutableArray.push offsets off
+    piBuildFilterLoop (d + 1) srcLen dstLen scale support invScale starts counts offsets weights
+
+fn piBuildAxisFilter : Int -> Int -> PiAxisFilter
+fn piBuildAxisFilter srcLen dstLen =
+  let srcF : F64 = @numrt.cast srcLen
+  let dstF : F64 = @numrt.cast dstLen
+  let scale = srcF / dstF
+  let support = if scale > 1.0 then 3.0 * scale else 3.0
+  let invScale = if scale > 1.0 then 1.0 / scale else 1.0
+  @mut.withLocalMut (\() ->
+    let starts : MutableArray Int = @mutableArray.withCapacity dstLen
+    let counts : MutableArray Int = @mutableArray.withCapacity dstLen
+    let offsets : MutableArray Int = @mutableArray.withCapacity dstLen
+    let weights : MutableArray F64 = @mutableArray.new ()
+    let _ = piBuildFilterLoop 0 srcLen dstLen scale support invScale starts counts offsets weights
+    PiAxisFilter {
+      starts = @mutableArray.toArray starts,
+      counts = @mutableArray.toArray counts,
+      offsets = @mutableArray.toArray offsets,
+      weights = @mutableArray.toArray weights
+    })
+
+fn piHorizDot : MutableBuffer -> Int -> Int -> Int -> Int -> Array F64 -> F64 -> F64 -> F64 -> F64 -> (F64, F64, F64, F64) with { Mut }
+fn piHorizDot src rowStart lo wOff k weights rAcc gAcc bAcc aAcc =
+  if k <= 0 then (rAcc, gAcc, bAcc, aAcc)
+  else
+    let p = (rowStart + lo) * 4
+    let wt = @array.getOr weights wOff 0.0
+    let rf : F64 = @numrt.cast (@mutableBuffer.byteAtOr src p 0)
+    let gf : F64 = @numrt.cast (@mutableBuffer.byteAtOr src (p + 1) 0)
+    let bf : F64 = @numrt.cast (@mutableBuffer.byteAtOr src (p + 2) 0)
+    let af : F64 = @numrt.cast (@mutableBuffer.byteAtOr src (p + 3) 0)
+    let a = af / 255.0
+    let wa = wt * a / 255.0
+    piHorizDot src rowStart (lo + 1) (wOff + 1) (k - 1) weights (rAcc + rf * wa) (gAcc + gf * wa) (bAcc + bf * wa) (aAcc + wt * a)
+
+fn piHorizRow : MutableBuffer -> Int -> Int -> Int -> Int -> PiAxisFilter -> MutableArray F64 -> Unit with { Mut }
+fn piHorizRow src srcW y dx dstW xFilt tmp =
+  if dx >= dstW then ()
+  else
+    let lo = @array.getOr xFilt.starts dx 0
+    let count = @array.getOr xFilt.counts dx 0
+    let wOff = @array.getOr xFilt.offsets dx 0
+    let (r, g, b, a) = piHorizDot src (y * srcW) lo wOff count xFilt.weights 0.0 0.0 0.0 0.0
+    let _ = @mutableArray.push tmp r
+    let _ = @mutableArray.push tmp g
+    let _ = @mutableArray.push tmp b
+    let _ = @mutableArray.push tmp a
+    piHorizRow src srcW y (dx + 1) dstW xFilt tmp
+
+fn piHorizPass : MutableBuffer -> Int -> Int -> Int -> Int -> PiAxisFilter -> MutableArray F64 -> Unit with { Mut }
+fn piHorizPass src srcW srcH y dstW xFilt tmp =
+  if y >= srcH then ()
+  else
+    let _ = piHorizRow src srcW y 0 dstW xFilt tmp
+    piHorizPass src srcW srcH (y + 1) dstW xFilt tmp
+
+fn piClampByte : F64 -> Int
+fn piClampByte v =
+  let i : Int = @numrt.cast (@f64.round v)
+  piClampInt i 0 255
+
+fn piVertDot : MutableArray F64 -> Int -> Int -> Int -> Int -> Int -> Array F64 -> F64 -> F64 -> F64 -> F64 -> (F64, F64, F64, F64) with { Mut }
+fn piVertDot tmp dstW dx lo wOff k weights rAcc gAcc bAcc aAcc =
+  if k <= 0 then (rAcc, gAcc, bAcc, aAcc)
+  else
+    let idx = (lo * dstW + dx) * 4
+    let wt = @array.getOr weights wOff 0.0
+    let r = @mutableArray.getOr tmp idx 0.0
+    let g = @mutableArray.getOr tmp (idx + 1) 0.0
+    let b = @mutableArray.getOr tmp (idx + 2) 0.0
+    let a = @mutableArray.getOr tmp (idx + 3) 0.0
+    piVertDot tmp dstW dx (lo + 1) (wOff + 1) (k - 1) weights (rAcc + r * wt) (gAcc + g * wt) (bAcc + b * wt) (aAcc + a * wt)
+
+fn piVertRow : MutableArray F64 -> Int -> Int -> Int -> Int -> Int -> PiAxisFilter -> MutableBuffer -> Unit with { Mut }
+fn piVertRow tmp dstW dx lo count wOff yFilt out =
+  if dx >= dstW then ()
+  else
+    let (r, g, b, a) = piVertDot tmp dstW dx lo wOff count yFilt.weights 0.0 0.0 0.0 0.0
+    let aClamped = @f64.min 1.0 (@f64.max 0.0 a)
+    let aByte = piClampByte (aClamped * 255.0)
+    let _ =
+      if aByte <= 0 || a <= 0.000001 then
+        let _ = @mutableBuffer.pushByte out 0
+        let _ = @mutableBuffer.pushByte out 0
+        let _ = @mutableBuffer.pushByte out 0
+        @mutableBuffer.pushByte out 0
+      else
+        let invA = 255.0 / a
+        let _ = @mutableBuffer.pushByte out (piClampByte (r * invA))
+        let _ = @mutableBuffer.pushByte out (piClampByte (g * invA))
+        let _ = @mutableBuffer.pushByte out (piClampByte (b * invA))
+        @mutableBuffer.pushByte out aByte
+    piVertRow tmp dstW (dx + 1) lo count wOff yFilt out
+
+fn piVertPass : MutableArray F64 -> Int -> Int -> Int -> PiAxisFilter -> MutableBuffer -> Unit with { Mut }
+fn piVertPass tmp dstW dy dstH yFilt out =
+  if dy >= dstH then ()
+  else
+    let lo = @array.getOr yFilt.starts dy 0
+    let count = @array.getOr yFilt.counts dy 0
+    let wOff = @array.getOr yFilt.offsets dy 0
+    let _ = piVertRow tmp dstW 0 lo count wOff yFilt out
+    piVertPass tmp dstW (dy + 1) dstH yFilt out
+
+pub fn resizeRgbaPremulLanczos3 : Int -> Int -> MutableBuffer -> Int -> Int -> MutableBuffer with { Mut }
+pub fn resizeRgbaPremulLanczos3 srcW srcH src dstW dstH =
+  if not (piValidateDims srcW srcH) || not (piValidateDims dstW dstH) then @mutableBuffer.new ()
+  else if @mutableBuffer.len src != srcW * srcH * 4 then @mutableBuffer.new ()
+  else if srcW == dstW && srcH == dstH then
+    let copy = @mutableBuffer.withCapacity (@mutableBuffer.len src)
+    let _ = @mutableBuffer.pushBufSlice copy src 0 (@mutableBuffer.len src)
+    copy
+  else
+    let xFilt = piBuildAxisFilter srcW dstW
+    let yFilt = piBuildAxisFilter srcH dstH
+    let tmp : MutableArray F64 = @mutableArray.withCapacity (dstW * srcH * 4)
+    let _ = piHorizPass src srcW srcH 0 dstW xFilt tmp
+    let out = @mutableBuffer.withCapacity (dstW * dstH * 4)
+    let _ = piVertPass tmp dstW 0 dstH yFilt out
+    out
+
+-- ---- PNG Encoder ----
+
+fn piFillFilter0Rows : MutableBuffer -> MutableBuffer -> Int -> Int -> Int -> Unit with { Mut }
+fn piFillFilter0Rows rawScan rgba y h stride =
+  if y >= h then ()
+  else
+    let rowStart = y * stride
+    let _ = @mutableBuffer.pushByte rawScan 0
+    let _ = @mutableBuffer.pushBufSlice rawScan rgba rowStart stride
+    piFillFilter0Rows rawScan rgba (y + 1) h stride
+
+fn piPushChunk : MutableBuffer -> Int -> Int -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn piPushChunk out t0 t1 t2 t3 data =
+  let dataLen = @mutableBuffer.len data
+  let crcBuf = @mutableBuffer.withCapacity (4 + dataLen)
+  let _ = @mutableBuffer.pushByte crcBuf t0
+  let _ = @mutableBuffer.pushByte crcBuf t1
+  let _ = @mutableBuffer.pushByte crcBuf t2
+  let _ = @mutableBuffer.pushByte crcBuf t3
+  let _ = @mutableBuffer.pushBufSlice crcBuf data 0 dataLen
+  let crc = @binary.crc32Buffer crcBuf
+  let _ = @mutableBuffer.pushU32BE out dataLen
+  let _ = @mutableBuffer.pushBufSlice out crcBuf 0 (4 + dataLen)
+  @mutableBuffer.pushU32BE out crc
+
+fn piEncodePng : Int -> Int -> MutableBuffer -> (Bool, MutableBuffer) with { Mut }
+fn piEncodePng width height rgba =
+  if not (piValidateDims width height) || @mutableBuffer.len rgba != width * height * 4 then
+    (false, @mutableBuffer.new ())
+  else
+    let stride = width * 4
+    let rawScan = @mutableBuffer.withCapacity (height * (stride + 1))
+    let _ = piFillFilter0Rows rawScan rgba 0 height stride
+    match @compress.compressBuf @compress.Deflate rawScan with
+      | @result.Err _ -> (false, @mutableBuffer.new ())
+      | @result.Ok compressed ->
+        let out = @mutableBuffer.withCapacity (8 + 25 + 12 + @mutableBuffer.len compressed + 12)
+        let _ = piPushSignature out
+        let ihdr = @mutableBuffer.withCapacity 13
+        let _ = @mutableBuffer.pushU32BE ihdr width
+        let _ = @mutableBuffer.pushU32BE ihdr height
+        let _ = @mutableBuffer.pushByte ihdr 8
+        let _ = @mutableBuffer.pushByte ihdr 6
+        let _ = @mutableBuffer.pushByte ihdr 0
+        let _ = @mutableBuffer.pushByte ihdr 0
+        let _ = @mutableBuffer.pushByte ihdr 0
+        let _ = piPushChunk out 73 72 68 82 ihdr
+        let _ = piPushChunk out 73 68 65 84 compressed
+        let _ = piPushChunk out 73 69 78 68 (@mutableBuffer.new ())
+        (true, out)
+
+-- ---- Public Icon Entrypoints ----
+
+fn piUnpackSlabLoop : Slab Int -> Int -> Int -> MutableBuffer -> Bool with { Mut }
+fn piUnpackSlabLoop slab i n out =
+  if i >= n then true
+  else
+    let px = @slab.getOr slab i (-1)
+    if px < 0 || px > 4294967295 then false
+    else
+      let _ = @mutableBuffer.pushByte out (@int.bitAnd (@int.ushr px 24) 255)
+      let _ = @mutableBuffer.pushByte out (@int.bitAnd (@int.ushr px 16) 255)
+      let _ = @mutableBuffer.pushByte out (@int.bitAnd (@int.ushr px 8) 255)
+      let _ = @mutableBuffer.pushByte out (@int.bitAnd px 255)
+      piUnpackSlabLoop slab (i + 1) n out
+
+pub fn resizeIconRgbaSlabImpl : Int -> Int -> Slab Int -> Int -> Int -> MutableBuffer with { Mut }
+pub fn resizeIconRgbaSlabImpl srcW srcH rgbaSlab dstW dstH =
+  if not (piValidateDims srcW srcH) || not (piValidateDims dstW dstH) then @mutableBuffer.new ()
+  else
+    let expected = srcW * srcH
+    if @slab.len rgbaSlab != expected then @mutableBuffer.new ()
+    else
+      let src = @mutableBuffer.withCapacity (expected * 4)
+      if piUnpackSlabLoop rgbaSlab 0 expected src then
+        resizeRgbaPremulLanczos3 srcW srcH src dstW dstH
+      else
+        @mutableBuffer.new ()
+
+pub fn writeIconRgbaPngFileImpl : Int -> Int -> MutableBuffer -> String -> Int with { Fs, Mut }
+pub fn writeIconRgbaPngFileImpl width height rgba dstPath =
+  if @str.len dstPath == 0 then 0
+  else
+    let (ok, png) = piEncodePng width height rgba
+    if not ok then 0
+    else
+      (
+        let _ = @fs.writeBuffer dstPath png
+        @mutableBuffer.len png
+      ) |> catch
+        | IoError { message = _ } -> 0
+
+pub fn resizeIconPngFileImpl : String -> Int -> Int -> String -> Int with { Fs, Mut }
+pub fn resizeIconPngFileImpl srcPath dstW dstH dstPath =
+  if @str.len srcPath == 0 || @str.len dstPath == 0 || not (piValidateDims dstW dstH) then 0
+  else
+    let (readOk, srcBytes) =
+      (
+        let bytes = @fs.readBytes srcPath
+        (true, bytes)
+      ) |> catch
+        | IoError { message = _ } -> (false, @mutableBuffer.new ())
+    if not readOk then 0
+    else
+      let (decOk, srcW, srcH, srcRgba) = piDecodePng srcBytes
+      if not decOk then 0
+      else
+        let resized = resizeRgbaPremulLanczos3 srcW srcH srcRgba dstW dstH
+        if @mutableBuffer.len resized != dstW * dstH * 4 then 0
+        else writeIconRgbaPngFileImpl dstW dstH resized dstPath

@@ -148,6 +148,7 @@ let
       mkdir -p "$out/bin"
       install -m 0755 "$TMPDIR/tky-build/bin/tky" "$out/bin/tky"
     '';
+    # Bootstrap compiler.c build (-O0, not --release); keep unstripped.
     dontStrip = true;
   };
   nativeTools = stdenv.mkDerivation {
@@ -185,6 +186,9 @@ let
       mkdir -p "$out"
       cp -R "$TMPDIR/tky-build/bin" "$out/bin"
     '';
+    # Release builds (tky, tkyx, fsl-testgen-target-tky) perform deterministic linker-time GC/strip:
+    # - Darwin: -Wl,-dead_strip -Wl,-x -Wl,-S -Wl,-exported_symbol,_main (preserves ld64 ad-hoc LC_CODE_SIGNATURE).
+    # - Linux:  -Wl,--gc-sections [--icf=safe] -Wl,--strip-all.
     dontStrip = true;
   };
   fixedPointCheck = stdenv.mkDerivation {
@@ -226,6 +230,9 @@ let
       mkdir -p "$out"
       install -m 0644 "$TMPDIR/tky-build/fixed-point.sha256" "$out/fixed-point.sha256"
     '';
+    # stageC/stageD are --release builds with deterministic linker-time GC/strip
+    # (Darwin: -Wl,-dead_strip -Wl,-x -Wl,-S -Wl,-exported_symbol,_main; Linux: -Wl,--gc-sections [--icf=safe] -Wl,--strip-all),
+    # so this compares stripped stageC/tky == stageD/tky byte-for-byte.
     dontStrip = true;
   };
 in

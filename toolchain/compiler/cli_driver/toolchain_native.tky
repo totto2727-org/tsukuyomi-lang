@@ -230,6 +230,18 @@ pub fn resolveNativeToolchain hostTriple normTriple ccFlag =
       | None ->
         raise (IoError { message = "クロスリンクには --cc / CC の指定、または zig の導入が必要です (target triple: " ++ normTriple ++ ")" })
 
+fn hasSharedLibFlagLoop : List String -> Int -> Int -> Bool
+fn hasSharedLibFlagLoop libs i n =
+  if i < 0 || i >= n || i >= @list.len libs then false
+  else
+    let fl = @str.trim (@list.at libs i)
+    if fl == "-shared" || fl == "-dynamiclib" then true
+    else hasSharedLibFlagLoop libs (i + 1) n
+
+pub fn hasSharedLibFlag : List String -> Bool
+pub fn hasSharedLibFlag libs =
+  hasSharedLibFlagLoop libs 0 (@list.len libs)
+
 fn hasDynamicLinkOverride : List String -> Int -> Int -> Bool
 fn hasDynamicLinkOverride libs i n =
   if i < 0 || i >= n || i >= @list.len libs then false
@@ -346,13 +358,38 @@ pub fn thinLtoCacheFlag tc triple cross args ltoDir =
       else ""
     else ""
 
-fn linkNativeObjects : ResolvedToolchain -> String -> MutableArray String -> List String -> String -> String -> Bool -> String -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
-fn linkNativeObjects tc triple args libs rtLib bin cross ltoDir =
+fn linkerSupportsIcf : ResolvedToolchain -> String -> Bool -> List String -> Bool
+fn linkerSupportsIcf tc triple _cross args =
+  if not (@cache.isLinuxTriple triple) then false
+  else if tc.isZig then true
+  else
+    let ld = explicitLinkerName tc args
+    ld == "mold" || ld == "lld" || ld == "ld.lld"
+
+fn appendReleaseLinkFlags : ResolvedToolchain -> String -> Bool -> List String -> MutableArray String -> Unit with { Mut }
+fn appendReleaseLinkFlags tc triple cross libs args =
+  let isShared = hasSharedLibFlag libs
+  if @cache.isDarwinTriple triple then
+    let _ = @cd_util.appendStrings ["-Wl,-dead_strip", "-Wl,-x", "-Wl,-S"] 0 3 args
+    if not isShared then @mutableArray.push args "-Wl,-exported_symbol,_main" else ()
+  else if @cache.isLinuxTriple triple then
+    let _ = @mutableArray.push args "-Wl,--gc-sections"
+    let _ =
+      if linkerSupportsIcf tc triple cross (@mutableArray.toList args) then
+        @mutableArray.push args "-Wl,--icf=safe"
+      else ()
+    if isShared then @cd_util.appendStrings ["-Wl,--strip-debug", "-Wl,--exclude-libs,ALL"] 0 2 args
+    else @mutableArray.push args "-Wl,--strip-all"
+  else ()
+
+fn linkNativeObjects : ResolvedToolchain -> String -> MutableArray String -> List String -> String -> String -> Bool -> String -> Bool -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
+fn linkNativeObjects tc triple args libs rtLib bin cross ltoDir release =
   let _ = @cd_util.appendStrings libs 0 (@list.len libs) args
   let _ = appendTargetLinkFlags triple libs args
   let _ = @cd_util.appendStrings [rtLib, "-lpthread"] 0 2 args
   let _ = appendPostRtLinkFlags triple args
   let mold = appendDefaultLinker tc triple cross args
+  let _ = if release then appendReleaseLinkFlags tc triple cross libs args else ()
   let ltoFlag = thinLtoCacheFlag tc triple cross (@mutableArray.toList args) ltoDir
   let _ = if ltoFlag != "" then @mutableArray.push args ltoFlag else ()
   linkCcAtomic tc (@mutableArray.toList args) bin ("native link failed (check prebuilt foreign glue in TKY_NATIVE_LIBS and native_libs)" ++ moldHint mold)
@@ -435,15 +472,20 @@ fn devObjectSalt tc triple inc ibex =
   let profile = if @cache.isLinuxTriple triple then "dev-c11-O0-stats1-file2|" else "dev-c11-O0-stats1|"
   @cache.hashString (profile ++ triple ++ "|" ++ cc ++ "|" ++ header ++ "|" ++ bridge)
 
-fn relObjectSalt : ResolvedToolchain -> String -> String -> String -> String with { @cache.CacheOs }
-fn relObjectSalt tc triple inc ibex =
+fn relObjectSalt : ResolvedToolchain -> String -> String -> String -> Bool -> String with { @cache.CacheOs }
+fn relObjectSalt tc triple inc ibex isSharedLib =
   let cc = @cache.computeCcIdWithCacheOs tc.prog tc.prefixArgs tc.isZig ""
   let header = @cache.fileContentSig (@cd_util.joinPath inc "tky_rt.h") ""
   let bridge = if ibex == "" then "" else @cache.fileContentSig (@cd_util.joinPath ibex "tky_ibex_bridge.h") ""
   let profile =
-    if @cache.isLinuxTriple triple then "rel-c11-O3-thinlto-stats0-fpic-wd2|"
-    else if @cache.isDarwinTriple triple then "rel-c11-O3-thinlto-stats0-mno-outline|"
-    else "rel-c11-O3-thinlto-stats0|"
+    if @cache.isLinuxTriple triple then
+      if isSharedLib then "rel-c11-O3-thinlto-stats0-fpic-wd2-fsec-nsi-shared|"
+      else "rel-c11-O3-thinlto-stats0-fpic-wd2-fsec-vis-nsi|"
+    else if @cache.isDarwinTriple triple then
+      if isSharedLib then "rel-c11-O3-thinlto-stats0-mno-outline-fsec-shared|"
+      else "rel-c11-O3-thinlto-stats0-mno-outline-fsec-vis|"
+    else if isSharedLib then "rel-c11-O3-thinlto-stats0-fsec-shared|"
+    else "rel-c11-O3-thinlto-stats0-fsec-vis|"
   @cache.hashString (profile ++ triple ++ "|" ++ cc ++ "|" ++ header ++ "|" ++ bridge)
 
 fn measureTriplesLpt : List (String, String, String) -> Int -> MutableArray (Int, String, (String, String, String)) -> Unit with { Fs, Mut }
@@ -566,8 +608,8 @@ fn writeCUnitSourcesOrdered units i n accumFastFns allArities salt objKind objec
         @fs.writeFile cPath cCode
     writeCUnitSourcesOrdered units (i + 1) n accumFastFns allArities salt objKind objects triplesOut generated start
 
-fn prepareUnitArgs : String -> ResolvedToolchain -> String -> List (String, String, String) -> Int -> String -> Bool -> MutableMap String Int -> MutableArray (List String) -> Unit ! [IoError] with { Mut }
-fn prepareUnitArgs ibexInc tc normTriple triples i incDir release seen out =
+fn prepareUnitArgs : String -> ResolvedToolchain -> String -> List (String, String, String) -> Int -> String -> Bool -> Bool -> MutableMap String Int -> MutableArray (List String) -> Unit ! [IoError] with { Mut }
+fn prepareUnitArgs ibexInc tc normTriple triples i incDir release isSharedLib seen out =
   if i < 0 || i >= @list.len triples then ()
   else
     let (cPath, tmpObj, objPath) = @list.at triples i
@@ -579,9 +621,11 @@ fn prepareUnitArgs ibexInc tc normTriple triples i incDir release seen out =
     let _ = @mutableArray.push args "-std=c11"
     let _ =
       if release then
-        let _ = @cd_util.appendStrings ["-O3", "-flto=thin"] 0 2 args
-        let _ = @mutableArray.push args "-DTKY_RT_STATS=0"
-        if isDarwin then @mutableArray.push args "-mno-outline" else ()
+        let _ = @cd_util.appendStrings ["-O3", "-flto=thin", "-DTKY_RT_STATS=0"] 0 3 args
+        let _ = if isDarwin then @mutableArray.push args "-mno-outline" else ()
+        let _ = @cd_util.appendStrings ["-ffunction-sections", "-fdata-sections"] 0 2 args
+        let _ = if not isSharedLib then @mutableArray.push args "-fvisibility=hidden" else ()
+        if isLinux then @mutableArray.push args "-fno-semantic-interposition" else ()
       else
         let _ = @mutableArray.push args "-O0"
         @mutableArray.push args "-DTKY_RT_STATS=1"
@@ -605,4 +649,4 @@ fn prepareUnitArgs ibexInc tc normTriple triples i incDir release seen out =
     let argv = ccArgsWith tc (@mutableArray.toList args)
     let _ = @cd_util.validateUnitArgs argv 0
     let _ = @mutableArray.push out argv
-    prepareUnitArgs ibexInc tc normTriple triples (i + 1) incDir release seen out
+    prepareUnitArgs ibexInc tc normTriple triples (i + 1) incDir release isSharedLib seen out

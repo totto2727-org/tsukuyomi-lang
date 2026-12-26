@@ -1,6 +1,16 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+fn tkyBridgeAbortPanic(msg: []const u8, _: ?usize) noreturn {
+    @branchHint(.cold);
+    const prefix = "tky bridge panic: ";
+    _ = std.c.write(2, prefix.ptr, prefix.len);
+    _ = std.c.write(2, msg.ptr, msg.len);
+    _ = std.c.write(2, "\n", 1);
+    std.c.abort();
+}
+pub const panic = std.debug.FullPanic(tkyBridgeAbortPanic);
+
 pub const TKY_BUILTIN_SWIFT_BRIDGE_ERROR_TAG: u32 = 900005;
 
 pub const TKY_IBSL_HEADER_BYTES: usize = 64;

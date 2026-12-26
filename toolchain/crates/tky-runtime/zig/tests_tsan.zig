@@ -282,3 +282,152 @@ test "tsan_stress: 6-worker contention, cancellation, LIFO finalizers, RC zero l
     try std.testing.expectEqual(@as(i64, 12 * (2 + 6)), @atomicLoad(i64, &g_scope_finalizers_run, .seq_cst));
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+// ============================================================================
+// Phase O1-B TSan Stress: central slab pool overflow, TkyFiber pool reuse,
+// atomic join_state, env_mask propagation/cleanup, TLS cow_reuses.
+// ============================================================================
+const TSAN_SLAB_PER_PAIR: usize = 6000;
+
+fn tsanSlabProducer(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    captures: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    std.debug.assert(env.?.caps[5].tag == abi.TKY_TAG_OBJ);
+    std.debug.assert(env.?.caps[130].tag == abi.TKY_TAG_OBJ);
+    const q = captures.?[0];
+    for (0..TSAN_SLAB_PER_PAIR) |i| {
+        const s = string.tky_str_from_cstr("tsan-central-slab");
+        const st = fiber.tky_queue_offer(ctx.?, q, s);
+        std.debug.assert(st == abi.TKY_DONE_OK);
+        rc.release(s);
+        if ((i & 511) == 0) _ = fiber.tky_fiber_yield_now(ctx.?);
+    }
+    _ = fiber.tky_queue_offer(ctx.?, q, abi.tkyInt(-1));
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn tsanSlabConsumer(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    captures: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    std.debug.assert(env.?.caps[5].tag == abi.TKY_TAG_OBJ);
+    std.debug.assert(env.?.caps[130].tag == abi.TKY_TAG_OBJ);
+    const q = captures.?[0];
+    var got: usize = 0;
+    while (true) {
+        var item_out: abi.TkyOutcome = .{};
+        const st = fiber.tky_queue_take(ctx.?, q, &item_out);
+        std.debug.assert(st == abi.TKY_DONE_OK);
+        if (item_out.value.tag == abi.TKY_TAG_INT and item_out.value.payload.i64_val == -1) break;
+        rc.release(item_out.value);
+        got += 1;
+    }
+    std.debug.assert(got == TSAN_SLAB_PER_PAIR);
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn tsanPoolWaveWorker(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    std.debug.assert(env.?.caps[5].tag == abi.TKY_TAG_OBJ);
+    std.debug.assert(env.?.caps[130].tag == abi.TKY_TAG_OBJ);
+    var arr = collections.tky_array_empty();
+    var i: i64 = 0;
+    while (i < 25) : (i += 1) {
+        const next = collections.tky_array_push(arr, abi.tkyInt(i));
+        rc.release(arr);
+        arr = next;
+    }
+    rc.release(arr);
+    _ = fiber.tky_fiber_yield_now(ctx.?);
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn o1bPoolBody(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    // 1. 4 producer + 4 consumer fibers overflowing TKY_POOL_MAX_PER_CLASS (4096) into central pool.
+    var queues: [4]abi.TkyVal = undefined;
+    var pair_thunks: [8]abi.TkyVal = undefined;
+    for (0..4) |p| {
+        queues[p] = fiber.tky_queue_unbounded();
+        const cap = [_]abi.TkyVal{queues[p]};
+        pair_thunks[p * 2] = rc.tky_closure_new(tsanSlabProducer, 1, &cap);
+        pair_thunks[p * 2 + 1] = rc.tky_closure_new(tsanSlabConsumer, 1, &cap);
+    }
+    const pair_list = rc.tky_list_new(8, &pair_thunks);
+    for (pair_thunks) |t| rc.release(t);
+    var pair_out: abi.TkyOutcome = .{};
+    var st = fiber.tky_fiber_all(ctx.?, env, pair_list, &pair_out);
+    std.debug.assert(st == abi.TKY_DONE_OK);
+    rc.release(pair_out.value);
+    rc.release(pair_list);
+    for (queues) |q| rc.release(q);
+
+    // 2. 4 waves x 16 fibers exercising TkyFiber pool reuse, atomic join_state, env_mask, TLS cow_reuses.
+    for (0..4) |_| {
+        var wave: [16]abi.TkyVal = undefined;
+        for (&wave) |*t| t.* = rc.tky_closure_new(tsanPoolWaveWorker, 0, null);
+        const wlist = rc.tky_list_new(16, &wave);
+        for (wave) |t| rc.release(t);
+        var wout: abi.TkyOutcome = .{};
+        st = fiber.tky_fiber_all(ctx.?, env, wlist, &wout);
+        std.debug.assert(st == abi.TKY_DONE_OK);
+        rc.release(wout.value);
+        rc.release(wlist);
+    }
+
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn o1bPoolsMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    const cap5 = string.tky_str_from_cstr("cap-slot-5");
+    const cap130 = string.tky_str_from_cstr("cap-slot-130");
+    const l5 = rc.tky_layer_single(5, cap5);
+    const l130 = rc.tky_layer_single(130, cap130);
+    const merged = rc.tky_layer_merge(l5, l130);
+    const body = rc.tky_closure_new(o1bPoolBody, 0, null);
+    const st = rc.tky_layer_provide(ctx.?, env.?, merged, body, out.?);
+    rc.release(body);
+    rc.release(merged);
+    rc.release(l130);
+    rc.release(l5);
+    rc.release(cap130);
+    rc.release(cap5);
+    return st;
+}
+
+test "tsan_o1b_pools: central slab overflow, fiber pool reuse, atomic join_state, env_mask, cow_reuses" {
+    _ = c.pthread_mutex_lock(&g_tsan_mu);
+    defer _ = c.pthread_mutex_unlock(&g_tsan_mu);
+    const base = rc.tky_live_allocations();
+    const cow_before = rc.tky_cow_reuses();
+    _ = setenv("TKY_WORKERS", "6", 1);
+    const exit_rc = fiber.tky_runtime_run(o1bPoolsMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(cow_before + 4 * 16 * 25, rc.tky_cow_reuses());
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}

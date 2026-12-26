@@ -1,6 +1,16 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+fn tkyBridgeAbortPanic(msg: []const u8, _: ?usize) noreturn {
+    @branchHint(.cold);
+    const prefix = "tky bridge panic: ";
+    _ = std.c.write(2, prefix.ptr, prefix.len);
+    _ = std.c.write(2, msg.ptr, msg.len);
+    _ = std.c.write(2, "\n", 1);
+    std.c.abort();
+}
+pub const panic = std.debug.FullPanic(tkyBridgeAbortPanic);
+
 pub const TKY_BUILTIN_KOTLIN_BRIDGE_ERROR_TAG: u32 = 900006;
 
 pub const TKY_IBSL_HEADER_BYTES: usize = 64;
@@ -631,6 +641,7 @@ pub fn utf8String(env: ?*JNIEnv, data: ?[*]const u8, len: usize) jstring {
         throwException(e, "java/lang/IllegalArgumentException", "string exceeds JNI array limit");
         return null;
     }
+    if (len > std.math.maxInt(jsize)) return null;
     if (e.*.PushLocalFrame.?(e, 4) < 0) return null;
     const cls = e.*.FindClass.?(e, "java/lang/String");
     const init = if (cls != null) e.*.GetMethodID.?(e, cls, "<init>", "([BLjava/lang/String;)V") else null;

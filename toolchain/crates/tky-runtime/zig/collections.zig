@@ -77,7 +77,7 @@ inline fn promoteIfShared(hdr: *const abi.TkyObjHeader, val: abi.TkyVal) void {
 
 pub fn arrAlloc(kind: u32, cap: usize) *abi.TkyVec {
     if (cap > max_usize / @sizeOf(abi.TkyVal)) {
-        std.debug.print("tky_rt: array capacity overflow\n", .{});
+        rc.stderrWrite("tky_rt: array capacity overflow\n");
         std.c.abort();
     }
     const hdr = rc.allocObj(@sizeOf(abi.TkyVec), kind, 0, vecDrop);
@@ -86,7 +86,7 @@ pub fn arrAlloc(kind: u32, cap: usize) *abi.TkyVec {
     v.cap = cap;
     if (cap > 0) {
         const mem = std.c.calloc(cap, @sizeOf(abi.TkyVal)) orelse {
-            std.debug.print("tky_rt: out of memory allocating array ({d} elements)\n", .{cap});
+            rc.stderrPrint("tky_rt: out of memory allocating array ({d} elements)\n", .{cap});
             std.c.abort();
         };
         v.data = @ptrCast(@alignCast(mem));
@@ -313,10 +313,14 @@ fn htSetInplace(m: *abi.TkyMap, key: abi.TkyVal, val: abi.TkyVal) void {
     if (m.cap == 0) {
         htRehash(m, 16);
     } else if ((m.used + 1) * 10 >= m.cap * 7) {
-        if (m.cap > (max_usize / @sizeOf(abi.TkyMapSlot)) / 2) {
-            rc.tky_oom_abort("tky_ht_set_inplace");
+        if ((m.len + 1) * 2 >= m.cap) {
+            if (m.cap > (max_usize / @sizeOf(abi.TkyMapSlot)) / 2) {
+                rc.tky_oom_abort("tky_ht_set_inplace");
+            }
+            htRehash(m, m.cap * 2);
+        } else {
+            htRehash(m, m.cap);
         }
-        htRehash(m, m.cap * 2);
     }
     const slots = m.slots.?;
     const mask = m.cap - 1;
@@ -373,7 +377,7 @@ fn htRemoveInplace(m: *abi.TkyMap, key: abi.TkyVal) bool {
     }
 }
 
-fn htFind(m: *const abi.TkyMap, key: abi.TkyVal) ?abi.TkyVal {
+pub fn htFindPtr(m: *const abi.TkyMap, key: abi.TkyVal) ?*const abi.TkyVal {
     if (m.cap == 0) return null;
     const slots = m.slots orelse return null;
     const mask = m.cap - 1;
@@ -381,10 +385,14 @@ fn htFind(m: *const abi.TkyMap, key: abi.TkyVal) ?abi.TkyVal {
     while (true) {
         if (slots[idx].state == slot_empty) return null;
         if (slots[idx].state == slot_occupied and tky_val_eq(slots[idx].key, key)) {
-            return slots[idx].val;
+            return &slots[idx].val;
         }
         idx = (idx + 1) & mask;
     }
+}
+
+fn htFind(m: *const abi.TkyMap, key: abi.TkyVal) ?abi.TkyVal {
+    return if (htFindPtr(m, key)) |p| p.* else null;
 }
 
 fn htClone(src: *const abi.TkyMap, kind: u32) *abi.TkyMap {
@@ -434,12 +442,16 @@ fn htClear(m: *abi.TkyMap) void {
     m.cap = 0;
 }
 
-fn lessThanVal(_: void, a: abi.TkyVal, b: abi.TkyVal) bool {
-    return rc.valCmpImpl(a, b) < 0;
+fn cmpValC(a: *const anyopaque, b: *const anyopaque) callconv(.c) c_int {
+    const va: *const abi.TkyVal = @ptrCast(@alignCast(a));
+    const vb: *const abi.TkyVal = @ptrCast(@alignCast(b));
+    return rc.valCmpImpl(va.*, vb.*);
 }
 
-fn lessThanKv(_: void, a: KvPair, b: KvPair) bool {
-    return rc.valCmpImpl(a.key, b.key) < 0;
+fn cmpKvC(a: *const anyopaque, b: *const anyopaque) callconv(.c) c_int {
+    const ka: *const KvPair = @ptrCast(@alignCast(a));
+    const kb: *const KvPair = @ptrCast(@alignCast(b));
+    return rc.valCmpImpl(ka.key, kb.key);
 }
 
 fn htCollectSortedKvs(m: *const abi.TkyMap) ?[*]KvPair {
@@ -454,7 +466,9 @@ fn htCollectSortedKvs(m: *const abi.TkyMap) ?[*]KvPair {
             k += 1;
         }
     }
-    std.sort.pdq(KvPair, kvs[0..k], {}, lessThanKv);
+    if (k > 1) {
+        rc.qsort(@ptrCast(kvs), k, @sizeOf(KvPair), cmpKvC);
+    }
     return kvs;
 }
 
@@ -471,7 +485,9 @@ fn htKeysList(m: *const abi.TkyMap) abi.TkyVal {
             k += 1;
         }
     }
-    std.sort.pdq(abi.TkyVal, keys[0..k], {}, lessThanVal);
+    if (k > 1) {
+        rc.qsort(@ptrCast(keys), k, @sizeOf(abi.TkyVal), cmpValC);
+    }
     return rc.tky_list_new(@intCast(k), keys);
 }
 

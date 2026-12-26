@@ -1,10 +1,16 @@
 const std = @import("std");
 const abi = @import("abi.zig");
 const fiber = @import("fiber.zig");
+const collections = @import("collections.zig");
+
+pub extern "c" fn qsort(
+    base: *anyopaque,
+    nmemb: usize,
+    size: usize,
+    compar: *const fn (*const anyopaque, *const anyopaque) callconv(.c) c_int,
+) void;
 
 // Cross-module C ABI hooks implemented by collections.zig / fiber.zig.
-extern "c" fn tky_imap_has(map: abi.TkyVal, key: abi.TkyVal) bool;
-extern "c" fn tky_imap_get_or(map: abi.TkyVal, key: abi.TkyVal, def_val: abi.TkyVal) abi.TkyVal;
 extern "c" fn tky_set_has(set: abi.TkyVal, elem: abi.TkyVal) bool;
 extern "c" fn tky_yield_from_safepoint(ctx: ?*abi.TkyFiberCtx) c_int;
 
@@ -13,7 +19,8 @@ extern "c" fn tky_yield_from_safepoint(ctx: ?*abi.TkyFiberCtx) c_int;
 // ============================================================================
 
 const TKY_POOL_CLASSES: usize = 7; // 0 = heap, 1..6 = small object size classes
-const TKY_POOL_MAX_PER_CLASS: u32 = 131072;
+const TKY_POOL_MAX_PER_CLASS: u32 = 4096;
+const TKY_POOL_BATCH: u32 = 256;
 const TKY_SLAB_CHUNK_BYTES: usize = 65536;
 
 const k_pool_class_sizes = [TKY_POOL_CLASSES]usize{ 0, 48, 64, 80, 96, 128, 192 };
@@ -32,9 +39,15 @@ pub const TkyTlsState = struct {
     freelists: [TKY_POOL_CLASSES]?*TkyFreeNode = @splat(null),
     freelist_counts: [TKY_POOL_CLASSES]u32 = @splat(0),
     live_delta: i64 = 0,
+    cow_reuses: i64 = 0,
     prev: ?*TkyTlsState = null,
     next: ?*TkyTlsState = null,
     registered: bool = false,
+};
+
+const CentralBatch = struct {
+    head: ?*TkyFreeNode = null,
+    count: u32 = 0,
 };
 
 var g_live_allocs: i64 = 0;
@@ -47,7 +60,12 @@ var g_tls_key: std.c.pthread_key_t = undefined;
 var g_tls_key_ready: bool = false;
 threadlocal var tky_tl_state: ?*TkyTlsState = null;
 
-fn stderrWrite(msg: []const u8) void {
+// Dedicated central pool mutex — NEVER nest inside g_tls_mu.
+var g_central_pool_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_central_freelists: [TKY_POOL_CLASSES]?*TkyFreeNode = @splat(null);
+var g_central_counts: [TKY_POOL_CLASSES]u32 = @splat(0);
+
+pub fn stderrWrite(msg: []const u8) void {
     var written: usize = 0;
     while (written < msg.len) {
         const rc = std.c.write(2, msg.ptr + written, msg.len - written);
@@ -56,7 +74,7 @@ fn stderrWrite(msg: []const u8) void {
     }
 }
 
-fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
+pub fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
     var buf: [512]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, fmt, args) catch "tky_rt: fatal error\n";
     stderrWrite(msg);
@@ -86,18 +104,59 @@ pub export fn tky_tls_load_raw() callconv(.c) ?*TkyTlsState {
     return @ptrFromInt(raw);
 }
 
+fn centralPushChain(pc: u8, head: *TkyFreeNode, tail: *TkyFreeNode, count: u32) void {
+    if (count == 0) return;
+    _ = std.c.pthread_mutex_lock(&g_central_pool_mu);
+    tail.next = g_central_freelists[pc];
+    g_central_freelists[pc] = head;
+    g_central_counts[pc] += count;
+    _ = std.c.pthread_mutex_unlock(&g_central_pool_mu);
+}
+
+fn centralPopBatch(pc: u8, max_n: u32) CentralBatch {
+    if (max_n == 0) return .{};
+    _ = std.c.pthread_mutex_lock(&g_central_pool_mu);
+    const head = g_central_freelists[pc] orelse {
+        _ = std.c.pthread_mutex_unlock(&g_central_pool_mu);
+        return .{};
+    };
+    var tail = head;
+    var count: u32 = 1;
+    while (count < max_n) {
+        const next = tail.next orelse break;
+        tail = next;
+        count += 1;
+    }
+    g_central_freelists[pc] = tail.next;
+    tail.next = null;
+    g_central_counts[pc] -= count;
+    _ = std.c.pthread_mutex_unlock(&g_central_pool_mu);
+    return .{ .head = head, .count = count };
+}
+
 fn tlsDrainFreelists(tls: *TkyTlsState) void {
     for (1..TKY_POOL_CLASSES) |c| {
+        var slab_head: ?*TkyFreeNode = null;
+        var slab_tail: ?*TkyFreeNode = null;
+        var slab_count: u32 = 0;
         var node = tls.freelists[c];
         while (node) |n| {
             const next = n.next;
             if (n.from_slab == 0) {
                 std.c.free(n);
+            } else {
+                n.next = slab_head;
+                if (slab_tail == null) slab_tail = n;
+                slab_head = n;
+                slab_count += 1;
             }
             node = next;
         }
         tls.freelists[c] = null;
         tls.freelist_counts[c] = 0;
+        if (slab_head) |sh| {
+            centralPushChain(@intCast(c), sh, slab_tail.?, slab_count);
+        }
     }
 }
 
@@ -107,6 +166,10 @@ fn tlsFlushAndUnregister(tls: *TkyTlsState) void {
     const delta = @atomicRmw(i64, &tls.live_delta, .Xchg, 0, .acq_rel);
     if (delta != 0) {
         _ = @atomicRmw(i64, &g_live_allocs, .Add, delta, .acq_rel);
+    }
+    const cow = @atomicRmw(i64, &tls.cow_reuses, .Xchg, 0, .acq_rel);
+    if (cow != 0) {
+        _ = @atomicRmw(i64, &g_cow_reuses, .Add, cow, .acq_rel);
     }
     if (tls.registered) {
         if (tls.prev) |p| {
@@ -196,7 +259,8 @@ pub fn tlsAddLive(delta: i64) void {
 }
 
 pub fn incCowReuse() void {
-    _ = @atomicRmw(i64, &g_cow_reuses, .Add, 1, .monotonic);
+    const tls = tlsGet();
+    @atomicStore(i64, &tls.cow_reuses, @atomicLoad(i64, &tls.cow_reuses, .monotonic) + 1, .monotonic);
 }
 
 inline fn sizeToPoolClass(total_bytes: usize) u8 {
@@ -222,7 +286,15 @@ pub export fn tky_live_allocations() callconv(.c) i64 {
 }
 
 pub export fn tky_cow_reuses() callconv(.c) i64 {
-    return @atomicLoad(i64, &g_cow_reuses, .monotonic);
+    _ = std.c.pthread_mutex_lock(&g_tls_mu);
+    var total = @atomicLoad(i64, &g_cow_reuses, .acquire);
+    var cur = g_tls_head;
+    while (cur) |s| {
+        total += @atomicLoad(i64, &s.cow_reuses, .acquire);
+        cur = s.next;
+    }
+    _ = std.c.pthread_mutex_unlock(&g_tls_mu);
+    return total;
 }
 
 fn slabRefill(tls: *TkyTlsState, pc: u8) [*]u8 {
@@ -273,8 +345,16 @@ fn allocObjInner(size: usize, kind: u32, tag: u32, drop_fn: abi.DropFn, zero_bod
             tls.freelist_counts[pc] -= 1;
             base = @ptrCast(node);
         } else {
-            base = slabRefill(tls, pc);
-            from_slab = 1;
+            const batch = centralPopBatch(pc, TKY_POOL_BATCH);
+            if (batch.head) |bhead| {
+                tls.freelists[pc] = bhead.next;
+                tls.freelist_counts[pc] = batch.count - 1;
+                from_slab = bhead.from_slab;
+                base = @ptrCast(bhead);
+            } else {
+                base = slabRefill(tls, pc);
+                from_slab = 1;
+            }
         }
         if (zero_body and size > @sizeOf(abi.TkyObjHeader)) {
             const body_off = @sizeOf(abi.TkyObjMeta) + @sizeOf(abi.TkyObjHeader);
@@ -426,12 +506,43 @@ pub export fn tky_obj_drop_slow(obj: ?*abi.TkyObjHeader) callconv(.c) void {
         const live = @atomicLoad(i64, &t.live_delta, .monotonic);
         @atomicStore(i64, &t.live_delta, live - 1, .monotonic);
 
-        if (pc > 0 and pc < TKY_POOL_CLASSES and t.freelist_counts[pc] < TKY_POOL_MAX_PER_CLASS) {
-            const node: *TkyFreeNode = @ptrCast(@alignCast(base));
-            node.next = t.freelists[pc];
-            node.from_slab = from_slab;
-            t.freelists[pc] = node;
-            t.freelist_counts[pc] += 1;
+        if (pc > 0 and pc < TKY_POOL_CLASSES) {
+            if (from_slab == 0 and t.freelist_counts[pc] >= TKY_POOL_MAX_PER_CLASS) {
+                std.c.free(base);
+            } else {
+                const node: *TkyFreeNode = @ptrCast(@alignCast(base));
+                node.next = t.freelists[pc];
+                node.from_slab = from_slab;
+                t.freelists[pc] = node;
+                t.freelist_counts[pc] += 1;
+
+                if (t.freelist_counts[pc] > TKY_POOL_MAX_PER_CLASS) {
+                    // Leave just-freed head intact (preserves LIFO reuse) and detach older tail batch.
+                    var slab_head: ?*TkyFreeNode = null;
+                    var slab_tail: ?*TkyFreeNode = null;
+                    var slab_count: u32 = 0;
+                    var cursor = node.next;
+                    var detached: u32 = 0;
+                    while (detached < TKY_POOL_BATCH) {
+                        const n = cursor orelse break;
+                        cursor = n.next;
+                        detached += 1;
+                        if (n.from_slab == 1) {
+                            n.next = slab_head;
+                            if (slab_tail == null) slab_tail = n;
+                            slab_head = n;
+                            slab_count += 1;
+                        } else {
+                            std.c.free(n);
+                        }
+                    }
+                    node.next = cursor;
+                    t.freelist_counts[pc] -= detached;
+                    if (slab_head) |sh| {
+                        centralPushChain(pc, sh, slab_tail.?, slab_count);
+                    }
+                }
+            }
         } else if (from_slab == 0) {
             std.c.free(base);
         }
@@ -840,11 +951,8 @@ pub export fn tky_val_eq(a: abi.TkyVal, b: abi.TkyVal) callconv(.c) bool {
                     const slots = ma.slots orelse break :blk true;
                     for (0..ma.cap) |i| {
                         if (slots[i].state == 1) {
-                            if (!tky_imap_has(b, slots[i].key)) break :blk false;
-                            const vb = tky_imap_get_or(b, slots[i].key, abi.tkyUnit());
-                            const eq = tky_val_eq(slots[i].val, vb);
-                            release(vb);
-                            if (!eq) break :blk false;
+                            const vb_ptr = collections.htFindPtr(mb, slots[i].key) orelse break :blk false;
+                            if (!tky_val_eq(slots[i].val, vb_ptr.*)) break :blk false;
                         }
                     }
                     break :blk true;
@@ -972,14 +1080,26 @@ pub export fn tky_val_hash_i64(v: abi.TkyVal) callconv(.c) i64 {
     return @bitCast(@as(u64, valHashU32(v)));
 }
 
+inline fn floatCmpTotal(comptime T: type, a: T, b: T) c_int {
+    const a_nan = std.math.isNan(a);
+    const b_nan = std.math.isNan(b);
+    if (a_nan or b_nan) {
+        if (a_nan and b_nan) return 0;
+        return if (a_nan) 1 else -1;
+    }
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return 0;
+}
+
 pub fn valCmpImpl(a: abi.TkyVal, b: abi.TkyVal) c_int {
     if (a.tag != b.tag) return if (a.tag < b.tag) -1 else 1;
     return switch (a.tag) {
         abi.TKY_TAG_UNIT => 0,
         abi.TKY_TAG_INT => if (a.payload.i64_val < b.payload.i64_val) -1 else if (a.payload.i64_val > b.payload.i64_val) 1 else 0,
         abi.TKY_TAG_UINT => if (a.payload.u64_val < b.payload.u64_val) -1 else if (a.payload.u64_val > b.payload.u64_val) 1 else 0,
-        abi.TKY_TAG_F64 => if (a.payload.f64_val < b.payload.f64_val) -1 else if (a.payload.f64_val > b.payload.f64_val) 1 else 0,
-        abi.TKY_TAG_F32 => if (a.payload.f32_val < b.payload.f32_val) -1 else if (a.payload.f32_val > b.payload.f32_val) 1 else 0,
+        abi.TKY_TAG_F64 => floatCmpTotal(f64, a.payload.f64_val, b.payload.f64_val),
+        abi.TKY_TAG_F32 => floatCmpTotal(f32, a.payload.f32_val, b.payload.f32_val),
         abi.TKY_TAG_BOOL => @as(c_int, @intFromBool(a.payload.b_val)) - @as(c_int, @intFromBool(b.payload.b_val)),
         abi.TKY_TAG_OBJ => blk: {
             if (a.payload.obj == b.payload.obj) break :blk 0;
@@ -1328,29 +1448,50 @@ pub export fn tky_layer_provide(
     const l: *const abi.TkyLayer = @ptrCast(@alignCast(obj));
     const entries = l.entriesConstPtr();
     const n: usize = l.count;
+    if (n == 0) {
+        const unit_arg = abi.tkyUnit();
+        return tky_closure_call(ctx, env, body_thunk, 1, @ptrCast(&unit_arg), out);
+    }
     var cur_env = env.*;
-    const alloc_n: usize = if (n > 0) n else 1;
 
-    const prev_raw = xcalloc(alloc_n, @sizeOf(abi.TkyVal), "tky_layer_provide");
-    const built_raw = xcalloc(alloc_n, @sizeOf(abi.TkyVal), "tky_layer_provide");
-    const res_raw = xcalloc(alloc_n, @sizeOf(abi.TkyVal), "tky_layer_provide");
-    const rel_raw = xcalloc(alloc_n, @sizeOf(abi.TkyVal), "tky_layer_provide");
+    const stack_cap: usize = 8;
+    var prev_stack: [stack_cap]abi.TkyVal = @splat(.{});
+    var built_stack: [stack_cap]abi.TkyVal = @splat(.{});
+    var res_stack: [stack_cap]abi.TkyVal = @splat(.{});
+    var rel_stack: [stack_cap]abi.TkyVal = @splat(.{});
+
+    var prev_raw: ?*anyopaque = null;
+    var built_raw: ?*anyopaque = null;
+    var res_raw: ?*anyopaque = null;
+    var rel_raw: ?*anyopaque = null;
     defer {
-        std.c.free(prev_raw);
-        std.c.free(built_raw);
-        std.c.free(res_raw);
-        std.c.free(rel_raw);
+        if (n > stack_cap) {
+            std.c.free(prev_raw);
+            std.c.free(built_raw);
+            std.c.free(res_raw);
+            std.c.free(rel_raw);
+        }
     }
 
-    const prev_caps: [*]abi.TkyVal = @ptrCast(@alignCast(prev_raw.?));
-    const built_vtables: [*]abi.TkyVal = @ptrCast(@alignCast(built_raw.?));
-    const acquired_res: [*]abi.TkyVal = @ptrCast(@alignCast(res_raw.?));
-    const acquired_rel: [*]abi.TkyVal = @ptrCast(@alignCast(rel_raw.?));
-    for (0..n) |i| {
-        prev_caps[i] = abi.tkyUnit();
-        built_vtables[i] = abi.tkyUnit();
-        acquired_res[i] = abi.tkyUnit();
-        acquired_rel[i] = abi.tkyUnit();
+    var prev_caps: [*]abi.TkyVal = &prev_stack;
+    var built_vtables: [*]abi.TkyVal = &built_stack;
+    var acquired_res: [*]abi.TkyVal = &res_stack;
+    var acquired_rel: [*]abi.TkyVal = &rel_stack;
+    if (n > stack_cap) {
+        prev_raw = xcalloc(n, @sizeOf(abi.TkyVal), "tky_layer_provide");
+        built_raw = xcalloc(n, @sizeOf(abi.TkyVal), "tky_layer_provide");
+        res_raw = xcalloc(n, @sizeOf(abi.TkyVal), "tky_layer_provide");
+        rel_raw = xcalloc(n, @sizeOf(abi.TkyVal), "tky_layer_provide");
+        prev_caps = @ptrCast(@alignCast(prev_raw.?));
+        built_vtables = @ptrCast(@alignCast(built_raw.?));
+        acquired_res = @ptrCast(@alignCast(res_raw.?));
+        acquired_rel = @ptrCast(@alignCast(rel_raw.?));
+        for (0..n) |i| {
+            prev_caps[i] = abi.tkyUnit();
+            built_vtables[i] = abi.tkyUnit();
+            acquired_res[i] = abi.tkyUnit();
+            acquired_rel[i] = abi.tkyUnit();
+        }
     }
 
     var acquired: usize = 0;

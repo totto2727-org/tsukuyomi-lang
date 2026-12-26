@@ -183,7 +183,7 @@ ael.Interface("tky_rt_abi") {
 
 ael.Interface("tky_optional_bridge_abi") {
     title = "Optional Native Bridge C/JNI ABI"
-    statement = "Selectively-linked C-ABI and JNI bridges for Swift 6.3, Kotlin/JVM, SQLite, unkernel-rs Sandbox VMs, Taffy UI layout/raster/PNG, and optional optional JS/TS engine."
+    statement = "Selectively-linked C-ABI and JNI bridges for Swift 6.3, Kotlin/JVM, SQLite, unkernel-rs Sandbox VMs, Taffy UI layout, stateless offscreen raster/PNG, and optional JS/TS engine."
     mechanism = "api"
     preserves = [ref.invariant("perceus_rc_safety_and_zero_leak")]
 }
@@ -517,7 +517,8 @@ impl.Bind(ref.component("tky_optional_bridges")) {
         impl.glob("toolchain/crates/tky-treesitter-bridge/**", "Selective Tree-sitter multi-language syntax highlighting C-ABI bridge"),
         impl.glob("toolchain/crates/tky-unkernel-bridge/**", "Selective unkernel-rs 0.12.0 Sandbox C-ABI bridge"),
         impl.glob("toolchain/crates/tky-offscreen-core/**", "Shared pure-Rust stateless SVG, TCNV v1 CanvasOp, image codec, and Lanczos3 resize core"),
-        impl.glob("toolchain/crates/tky-ui-layout-bridge/**", "Selective Taffy 0.15.1 layout and thin stateless tky-offscreen-core C-ABI bridge"),
+        impl.glob("toolchain/crates/tky-ui-layout-bridge/**", "Selective Taffy 0.15.1 layout C-ABI bridge"),
+        impl.glob("toolchain/crates/tky-ui-offscreen-bridge/**", "Selective stateless tky-offscreen-core raster/SVG/PNG C-ABI bridge"),
         impl.glob("toolchain/crates/tky-ibex-bridge/**", "Optional JS/TS engine CapSec foreign ts staticlib bridge"),
     ]
     verified_by = [
@@ -532,7 +533,8 @@ impl.Bind(ref.component("tky_optional_bridges")) {
         impl.file("toolchain/std/clipboard/clipboard_wbtest.tky", "std/ external-binary regression guardrail tests"),
         impl.file("toolchain/crates/tky-unkernel-bridge/src/lib.rs", "unkernel-rs thin C-ABI snapshot/clone/exec/isolation tests"),
         impl.file("toolchain/crates/tky-offscreen-core/src/lib.rs", "Shared offscreen core unit tests for SVG, TCNV v1 CanvasOp, codecs, and Lanczos3 resize"),
-        impl.file("toolchain/crates/tky-ui-layout-bridge/src/lib.rs", "Taffy layout and stateless offscreen wrapper unit tests"),
+        impl.file("toolchain/crates/tky-ui-layout-bridge/src/lib.rs", "Taffy layout bridge unit tests"),
+        impl.file("toolchain/crates/tky-ui-offscreen-bridge/src/lib.rs", "Stateless offscreen raster/SVG/PNG bridge unit tests"),
     ]
 }
 

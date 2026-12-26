@@ -758,3 +758,455 @@ test "cache_atomic: atomic write, content sig memoization, tmp/rename/copy/stats
     try std.testing.expectEqual(@as(i64, 0), os.tky_rt_maybe_auto_prune(pdir.ptr, 0, 0, 600));
     try std.testing.expectEqualStrings("0:0", cstrSpan(os.tky_rt_dir_stats(pdir.ptr)));
 }
+
+// ============================================================================
+// Phase O1-B Runtime Regression & Performance Tests
+// ============================================================================
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+fn physicalFootprintBytes() !u64 {
+    if (comptime builtin.target.os.tag.isDarwin()) {
+        var info: c.task_vm_info_data_t = undefined;
+        var count: c.mach_msg_type_number_t = c.TASK.VM.INFO_COUNT;
+        const kr = c.task_info(c.mach_task_self(), c.TASK.VM.INFO, @ptrCast(&info), &count);
+        if (kr != 0) return error.TaskInfoFailed;
+        return @intCast(info.phys_footprint);
+    } else if (comptime builtin.target.os.tag == .linux) {
+        const fp = fopen("/proc/self/statm", "rb") orelse return error.OpenFailed;
+        defer _ = fclose(fp);
+        var buf: [128]u8 = @splat(0);
+        const nr = fread(&buf, 1, buf.len - 1, fp);
+        if (nr == 0) return error.ReadFailed;
+        var it = std.mem.tokenizeAny(u8, buf[0..nr], " \t\r\n");
+        _ = it.next() orelse return error.ParseFailed;
+        const rss_tok = it.next() orelse return error.ParseFailed;
+        const rss_pages = try std.fmt.parseInt(u64, rss_tok, 10);
+        const sc_page = c.sysconf(@intFromEnum(c._SC.PAGESIZE));
+        const page_size: u64 = if (sc_page > 0) @intCast(sc_page) else 4096;
+        return rss_pages * page_size;
+    } else {
+        return error.UnsupportedPlatform;
+    }
+}
+
+var g_madv_ready: i32 = 0;
+var g_madv_corrupted: i32 = 0;
+var g_madv_gate: abi.TkyVal = .{};
+var g_madv_base_bytes: u64 = 0;
+var g_madv_peak_bytes: u64 = 0;
+var g_madv_after_bytes: u64 = 0;
+var g_madv_drop_bytes: i64 = 0;
+var g_madv_failed: bool = false;
+
+noinline fn madvTouchDeep(
+    depth: usize,
+    seed: u8,
+    ctx: *abi.TkyFiberCtx,
+    gate: abi.TkyVal,
+    wait_at_bottom: bool,
+) u8 {
+    var frame_buf: [4096]u8 = undefined;
+    const expected: u8 = seed ^ @as(u8, @truncate(depth *% 31 +% 7));
+    @memset(&frame_buf, expected);
+    const vptr: *volatile [4096]u8 = &frame_buf;
+    var bad: u8 = 0;
+    if (depth == 0) {
+        if (wait_at_bottom) {
+            _ = @atomicRmw(i32, &g_madv_ready, .Add, 1, .acq_rel);
+            var out: abi.TkyOutcome = .{};
+            _ = fiber.tky_deferred_await(ctx, gate, &out);
+            rc.release(out.value);
+        }
+    } else {
+        bad |= madvTouchDeep(depth - 1, seed, ctx, gate, wait_at_bottom);
+    }
+    if (vptr[0] != expected or vptr[2048] != expected or vptr[4095] != expected) {
+        bad = 1;
+    }
+    return bad;
+}
+
+fn madvWorker(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    captures: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const seed: u8 = @truncate(@as(u64, @bitCast(captures.?[0].payload.i64_val)));
+    const wait_flag = captures.?[1].payload.b_val;
+    // 320 * 4096 B = ~1.3 MiB payload (~1.4 MiB with frame overhead) per 2 MiB stack.
+    const bad = madvTouchDeep(320, seed, ctx.?, g_madv_gate, wait_flag);
+    if (bad != 0) {
+        _ = @atomicRmw(i32, &g_madv_corrupted, .Add, 1, .acq_rel);
+    }
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn madvMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    const num_stacks = 8;
+    const min_drop: u64 = 4 * 1024 * 1024;
+    const base_bytes = physicalFootprintBytes() catch {
+        g_madv_failed = true;
+        out.?.value = abi.tkyUnit();
+        return abi.TKY_DONE_ERR;
+    };
+    g_madv_base_bytes = base_bytes;
+    g_madv_gate = fiber.tky_deferred_make();
+    @atomicStore(i32, &g_madv_ready, 0, .seq_cst);
+    @atomicStore(i32, &g_madv_corrupted, 0, .seq_cst);
+
+    var handles: [num_stacks]abi.TkyVal = undefined;
+    for (&handles, 0..) |*h, i| {
+        const caps = [_]abi.TkyVal{ abi.tkyInt(@intCast(i + 1)), abi.tkyBool(true) };
+        const thunk = rc.tky_closure_new(madvWorker, 2, &caps);
+        var fh: abi.TkyOutcome = .{};
+        const st = fiber.tky_fiber_fork(ctx.?, env, thunk, &fh);
+        std.debug.assert(st == abi.TKY_DONE_OK);
+        rc.release(thunk);
+        h.* = fh.value;
+    }
+
+    var spins: usize = 0;
+    while (@atomicLoad(i32, &g_madv_ready, .acquire) < num_stacks and spins < 5000) : (spins += 1) {
+        _ = fiber.tky_clock_sleep_ms(ctx.?, 1);
+    }
+    const peak_bytes = physicalFootprintBytes() catch 0;
+    g_madv_peak_bytes = peak_bytes;
+
+    _ = fiber.tky_deferred_succeed(g_madv_gate, abi.tkyUnit());
+    for (handles) |h| {
+        var join_out: abi.TkyOutcome = .{};
+        _ = fiber.tky_fiber_join(ctx.?, h, &join_out);
+        rc.release(join_out.value);
+        rc.release(h);
+    }
+    rc.release(g_madv_gate);
+    g_madv_gate = abi.tkyUnit();
+
+    // Wait briefly for scheduler threads to drop their refs and pool+reclaim the 8 stacks.
+    var after_bytes = peak_bytes;
+    var best_drop: i64 = 0;
+    var wait_i: usize = 0;
+    while (wait_i < 100) : (wait_i += 1) {
+        _ = fiber.tky_clock_sleep_ms(ctx.?, 2);
+        after_bytes = physicalFootprintBytes() catch peak_bytes;
+        const drop: i64 = @as(i64, @intCast(peak_bytes)) - @as(i64, @intCast(after_bytes));
+        if (drop > best_drop) best_drop = drop;
+        if (drop >= @as(i64, @intCast(min_drop))) break;
+    }
+    g_madv_after_bytes = after_bytes;
+    g_madv_drop_bytes = best_drop;
+
+    // Reuse pooled stacks and verify zero corruption across all frames.
+    var reuse_thunks: [num_stacks]abi.TkyVal = undefined;
+    for (&reuse_thunks, 0..) |*t, i| {
+        const caps = [_]abi.TkyVal{ abi.tkyInt(@intCast(i + 0x55)), abi.tkyBool(false) };
+        t.* = rc.tky_closure_new(madvWorker, 2, &caps);
+    }
+    const list = rc.tky_list_new(num_stacks, &reuse_thunks);
+    for (reuse_thunks) |t| rc.release(t);
+    var all_out: abi.TkyOutcome = .{};
+    const st = fiber.tky_fiber_all(ctx.?, env, list, &all_out);
+    rc.release(all_out.value);
+    rc.release(list);
+    out.?.value = abi.tkyUnit();
+    return st;
+}
+
+test "item328: fiber stack pool madvise reclaims physical pages and reuses stacks safely" {
+    _ = c.pthread_mutex_lock(&g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
+
+    const base = rc.tky_live_allocations();
+    g_madv_failed = false;
+    _ = setenv("TKY_WORKERS", "8", 1);
+    const exit_rc = fiber.tky_runtime_run(madvMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expect(!g_madv_failed);
+    try std.testing.expectEqual(@as(i32, 8), @atomicLoad(i32, &g_madv_ready, .seq_cst));
+    try std.testing.expectEqual(@as(i32, 0), @atomicLoad(i32, &g_madv_corrupted, .seq_cst));
+    std.debug.print(
+        "[item328 madvise] base={d}B peak={d}B after_pool={d}B drop={d}B\n",
+        .{ g_madv_base_bytes, g_madv_peak_bytes, g_madv_after_bytes, g_madv_drop_bytes },
+    );
+    try std.testing.expect(g_madv_drop_bytes >= 4 * 1024 * 1024);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+test "L1-C7: MutableMap tombstone compaction keeps capacity bounded and float total order" {
+    _ = c.pthread_mutex_lock(&g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
+
+    const base = rc.tky_live_allocations();
+    const m = collections.tky_mut_map_new();
+    var i: i64 = 0;
+    while (i < 20_000) : (i += 1) {
+        const k = abi.tkyInt(i);
+        collections.tky_mut_map_set(m, k, abi.tkyInt(i * 3));
+        collections.tky_mut_map_remove(m, k);
+    }
+    const mp: *const abi.TkyMap = @ptrCast(@alignCast(m.payload.obj.?));
+    try std.testing.expectEqual(@as(usize, 0), mp.len);
+    try std.testing.expect(mp.cap <= 64);
+    rc.release(m);
+
+    // Check valCmpImpl float total order (NaN after finite, -0.0 == +0.0) and IMAP eq single lookup.
+    const nan64 = abi.tkyF64(std.math.nan(f64));
+    const inf64 = abi.tkyF64(std.math.inf(f64));
+    const pos0 = abi.tkyF64(0.0);
+    const neg0 = abi.tkyF64(-0.0);
+    try std.testing.expectEqual(@as(c_int, 0), rc.valCmpImpl(neg0, pos0));
+    try std.testing.expectEqual(@as(c_int, -1), rc.valCmpImpl(inf64, nan64));
+    try std.testing.expectEqual(@as(c_int, 1), rc.valCmpImpl(nan64, inf64));
+    try std.testing.expectEqual(@as(c_int, 0), rc.valCmpImpl(nan64, nan64));
+
+    const nan32 = abi.tkyF32(std.math.nan(f32));
+    const fin32 = abi.tkyF32(1.0);
+    try std.testing.expectEqual(@as(c_int, 0), rc.valCmpImpl(abi.tkyF32(-0.0), abi.tkyF32(0.0)));
+    try std.testing.expectEqual(@as(c_int, -1), rc.valCmpImpl(fin32, nan32));
+    try std.testing.expectEqual(@as(c_int, 1), rc.valCmpImpl(nan32, fin32));
+    try std.testing.expectEqual(@as(c_int, 0), rc.valCmpImpl(nan32, nan32));
+
+    var im1 = collections.tky_imap_empty();
+    var im2 = collections.tky_imap_empty();
+    const keys = [_]abi.TkyVal{ nan64, pos0, abi.tkyF64(-1.0), inf64 };
+    for (keys, 0..) |kv, idx| {
+        const next1 = collections.tky_imap_set(im1, kv, abi.tkyInt(@intCast(idx)));
+        rc.release(im1);
+        im1 = next1;
+        const next2 = collections.tky_imap_set(im2, kv, abi.tkyInt(@intCast(idx)));
+        rc.release(im2);
+        im2 = next2;
+    }
+    const sorted_keys = collections.tky_imap_keys(im1);
+    try std.testing.expectEqual(@as(i64, 4), rc.tky_list_len(sorted_keys));
+    const last_k = rc.tky_list_get(sorted_keys, 3);
+    try std.testing.expect(std.math.isNan(last_k.payload.f64_val));
+    rc.release(last_k);
+    rc.release(sorted_keys);
+    // Maps containing NaN keys compare equal only when all non-NaN entries match; verify non-NaN equality path.
+    var ma = collections.tky_imap_empty();
+    var mb = collections.tky_imap_empty();
+    const ka = string.tky_str_from_cstr("k1");
+    const kb = string.tky_str_from_cstr("k2");
+    const na1 = collections.tky_imap_set(ma, ka, abi.tkyInt(10));
+    rc.release(ma);
+    ma = na1;
+    const na2 = collections.tky_imap_set(ma, kb, abi.tkyInt(20));
+    rc.release(ma);
+    ma = na2;
+    const nb1 = collections.tky_imap_set(mb, kb, abi.tkyInt(20));
+    rc.release(mb);
+    mb = nb1;
+    const nb2 = collections.tky_imap_set(mb, ka, abi.tkyInt(10));
+    rc.release(mb);
+    mb = nb2;
+    try std.testing.expect(rc.tky_val_eq(ma, mb));
+    const nb3 = collections.tky_imap_set(mb, kb, abi.tkyInt(99));
+    rc.release(mb);
+    mb = nb3;
+    try std.testing.expect(!rc.tky_val_eq(ma, mb));
+    rc.release(ka);
+    rc.release(kb);
+    rc.release(ma);
+    rc.release(mb);
+    rc.release(im1);
+    rc.release(im2);
+
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+const SLAB_OVERFLOW_COUNT: usize = 16_000;
+
+fn slabProducer(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    captures: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const q = captures.?[0];
+    for (0..SLAB_OVERFLOW_COUNT) |_| {
+        const s = string.tky_str_from_cstr("slab-overflow");
+        const st = fiber.tky_queue_offer(ctx.?, q, s);
+        std.debug.assert(st == abi.TKY_DONE_OK);
+        rc.release(s);
+    }
+    _ = fiber.tky_queue_offer(ctx.?, q, abi.tkyInt(-1));
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn slabConsumer(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    captures: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const q = captures.?[0];
+    var got: usize = 0;
+    while (true) {
+        var item_out: abi.TkyOutcome = .{};
+        const st = fiber.tky_queue_take(ctx.?, q, &item_out);
+        std.debug.assert(st == abi.TKY_DONE_OK);
+        if (item_out.value.tag == abi.TKY_TAG_INT and item_out.value.payload.i64_val == -1) {
+            break;
+        }
+        rc.release(item_out.value);
+        got += 1;
+    }
+    std.debug.assert(got == SLAB_OVERFLOW_COUNT);
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn slabOverflowMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    const q = fiber.tky_queue_unbounded();
+    const cap = [_]abi.TkyVal{q};
+    const prod = rc.tky_closure_new(slabProducer, 1, &cap);
+    const cons = rc.tky_closure_new(slabConsumer, 1, &cap);
+    const st = fiber.tky_fiber_zip(ctx.?, env, prod, cons, out.?);
+    rc.release(prod);
+    rc.release(cons);
+    rc.release(q);
+    return st;
+}
+
+test "L1-C5: cross-thread slab pool overflow balances live_allocations" {
+    _ = c.pthread_mutex_lock(&g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
+
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "4", 1);
+    const exit_rc = fiber.tky_runtime_run(slabOverflowMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+fn cowWorker(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    var arr = collections.tky_array_empty();
+    var i: i64 = 0;
+    while (i < 100) : (i += 1) {
+        const next = collections.tky_array_push(arr, abi.tkyInt(i));
+        rc.release(arr);
+        arr = next;
+        if (@rem(i, 10) == 0) {
+            _ = fiber.tky_fiber_yield_now(ctx.?);
+        }
+    }
+    rc.release(arr);
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn cowMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    var thunks: [8]abi.TkyVal = undefined;
+    for (&thunks) |*t| t.* = rc.tky_closure_new(cowWorker, 0, null);
+    const list = rc.tky_list_new(8, &thunks);
+    for (thunks) |t| rc.release(t);
+    const st = fiber.tky_fiber_all(ctx.?, env, list, out.?);
+    rc.release(list);
+    return st;
+}
+
+test "L1-C5: TLS cow_reuses accurate across parallel workers and worker exit" {
+    _ = c.pthread_mutex_lock(&g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
+
+    const base = rc.tky_live_allocations();
+    const cow_before = rc.tky_cow_reuses();
+    _ = setenv("TKY_WORKERS", "4", 1);
+    const exit_rc = fiber.tky_runtime_run(cowMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(cow_before + 800, rc.tky_cow_reuses());
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+fn procCaptureWorker(
+    _: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    captures: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const id = captures.?[0].payload.i64_val;
+    var msg_buf: [32]u8 = undefined;
+    var exp_buf: [32]u8 = undefined;
+    const msg = std.fmt.bufPrint(&msg_buf, "fiber-{d}", .{id}) catch unreachable;
+    const exp = std.fmt.bufPrint(&exp_buf, "fiber-{d}\n", .{id}) catch unreachable;
+    const prog = string.tky_str_from_cstr("/bin/echo");
+    const arg = string.tky_str_new(msg.ptr, msg.len);
+    const args_list = rc.tky_list_new(1, @ptrCast(&arg));
+    rc.release(arg);
+
+    for (0..4) |_| {
+        var cap_out: abi.TkyOutcome = .{};
+        const st = os.tky_proc_capture(prog, args_list, &cap_out);
+        if (st != .ok) {
+            rc.release(cap_out.value);
+            rc.release(args_list);
+            rc.release(prog);
+            out.?.value = abi.tkyUnit();
+            return abi.TKY_DONE_ERR;
+        }
+        const tup = cap_out.value;
+        const code = rc.tky_box_get(tup, 0);
+        const stdout_v = rc.tky_box_get(tup, 1);
+        const stderr_v = rc.tky_box_get(tup, 2);
+        const ok = code.payload.i64_val == 0 and
+            strEqBytes(stdout_v, exp) and
+            strEqBytes(stderr_v, "");
+        rc.release(stderr_v);
+        rc.release(stdout_v);
+        rc.release(code);
+        rc.release(tup);
+        if (!ok) {
+            rc.release(args_list);
+            rc.release(prog);
+            out.?.value = abi.tkyUnit();
+            return abi.TKY_DONE_ERR;
+        }
+    }
+    rc.release(args_list);
+    rc.release(prog);
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn procCaptureMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    var thunks: [8]abi.TkyVal = undefined;
+    for (&thunks, 0..) |*t, i| {
+        const id_v = abi.tkyInt(@intCast(i));
+        t.* = rc.tky_closure_new(procCaptureWorker, 1, @ptrCast(&id_v));
+    }
+    const list = rc.tky_list_new(8, &thunks);
+    for (thunks) |t| rc.release(t);
+    const st = fiber.tky_fiber_all(ctx.?, env, list, out.?);
+    rc.release(list);
+    return st;
+}
+
+test "L1-C10: concurrent tky_proc_capture across 8 parallel fibers" {
+    _ = c.pthread_mutex_lock(&g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
+
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "8", 1);
+    const exit_rc = fiber.tky_runtime_run(procCaptureMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}

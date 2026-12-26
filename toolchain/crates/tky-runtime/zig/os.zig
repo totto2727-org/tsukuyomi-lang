@@ -69,7 +69,6 @@ inline fn cStderr() *std.c.FILE {
     return if (comptime is_darwin) __stderrp else stderr;
 }
 
-const DarwinSpawnFileActions = *opaque {};
 const LinuxSpawnFileActions = extern struct {
     __allocated: c_int = 0,
     __used: c_int = 0,
@@ -77,7 +76,7 @@ const LinuxSpawnFileActions = extern struct {
     __pad: [16]c_int = @splat(0),
 };
 
-const SpawnFileActions = if (is_darwin) DarwinSpawnFileActions else LinuxSpawnFileActions;
+const SpawnFileActions = if (is_darwin) std.c.posix_spawn_file_actions_t else LinuxSpawnFileActions;
 
 extern "c" fn posix_spawn_file_actions_init(actions: *SpawnFileActions) c_int;
 extern "c" fn posix_spawn_file_actions_destroy(actions: *SpawnFileActions) c_int;
@@ -224,9 +223,6 @@ var g_argv: ?[*]?[*:0]u8 = null;
 
 var g_tmp_seq: u64 = 1;
 var g_tky_umask_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-// Serialize pipe creation (FD_CLOEXEC) and posix_spawnp so sibling commands
-// never inherit a capture pipe's writer and delay EOF.
-var proc_spawn_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 
 var g_tky_cov_counts: ?[*]u64 = null;
 var g_tky_cov_len: i64 = 0;
@@ -489,15 +485,30 @@ fn fillOsCsprng(buf: [*]u8, len: usize) c_int {
 }
 
 fn capturePipe(fds: *[2]std.c.fd_t) c_int {
-    if (std.c.pipe(fds) != 0) return -1;
-    if (std.c.fcntl(fds[0], std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) == 0 and
-        std.c.fcntl(fds[1], std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) == 0)
-    {
-        return 0;
+    if (comptime is_linux) {
+        return std.c.pipe2(fds, .{ .CLOEXEC = true });
+    } else {
+        if (std.c.pipe(fds) != 0) return -1;
+        if (std.c.fcntl(fds[0], std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) == 0 and
+            std.c.fcntl(fds[1], std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) == 0)
+        {
+            return 0;
+        }
+        _ = std.c.close(fds[0]);
+        _ = std.c.close(fds[1]);
+        return -1;
     }
-    _ = std.c.close(fds[0]);
-    _ = std.c.close(fds[1]);
-    return -1;
+}
+
+const f_dupfd_cloexec: c_int = if (is_darwin) 67 else 1030;
+
+fn moveFdAboveStdio(fd: *std.c.fd_t) bool {
+    if (fd.* >= 3) return true;
+    const nfd = std.c.fcntl(fd.*, f_dupfd_cloexec, @as(c_int, 3));
+    if (nfd < 0) return false;
+    _ = std.c.close(fd.*);
+    fd.* = nfd;
+    return true;
 }
 
 fn appendBytesRaw(buf: *?[*]u8, len: *usize, cap: *usize, src: [*]const u8, n: usize) bool {
@@ -589,8 +600,14 @@ fn removeAllImpl(path: [*:0]const u8, err_buf: *[512]u8) c_int {
     return 0;
 }
 
-fn cstrLessThan(_: void, a: [*:0]u8, b: [*:0]u8) bool {
-    return std.mem.order(u8, std.mem.span(a), std.mem.span(b)) == .lt;
+fn cmpCstrC(a: *const anyopaque, b: *const anyopaque) callconv(.c) c_int {
+    const pa: *const [*:0]u8 = @ptrCast(@alignCast(a));
+    const pb: *const [*:0]u8 = @ptrCast(@alignCast(b));
+    return switch (std.mem.order(u8, std.mem.span(pa.*), std.mem.span(pb.*))) {
+        .lt => -1,
+        .eq => 0,
+        .gt => 1,
+    };
 }
 
 const CacheFileEnt = struct {
@@ -633,10 +650,16 @@ const CacheFileList = struct {
     }
 };
 
-fn cacheFileEntLessThan(_: void, a: CacheFileEnt, b: CacheFileEnt) bool {
-    if (a.mtime_sec != b.mtime_sec) return a.mtime_sec < b.mtime_sec;
-    if (a.mtime_nsec != b.mtime_nsec) return a.mtime_nsec < b.mtime_nsec;
-    return std.mem.order(u8, std.mem.span(a.path), std.mem.span(b.path)) == .lt;
+fn cmpCacheFileEntC(a: *const anyopaque, b: *const anyopaque) callconv(.c) c_int {
+    const ea: *const CacheFileEnt = @ptrCast(@alignCast(a));
+    const eb: *const CacheFileEnt = @ptrCast(@alignCast(b));
+    if (ea.mtime_sec != eb.mtime_sec) return if (ea.mtime_sec < eb.mtime_sec) -1 else 1;
+    if (ea.mtime_nsec != eb.mtime_nsec) return if (ea.mtime_nsec < eb.mtime_nsec) -1 else 1;
+    return switch (std.mem.order(u8, std.mem.span(ea.path), std.mem.span(eb.path))) {
+        .lt => -1,
+        .eq => 0,
+        .gt => 1,
+    };
 }
 
 fn dirStatsWalk(dir: [*:0]const u8, files_out: *i64, bytes_out: *i64) void {
@@ -838,9 +861,36 @@ pub export fn tky_proc_run(prog: TkyVal, args_list: TkyVal, out: *TkyOutcome) ca
 
     var pid: std.c.pid_t = 0;
     const envp: [*:null]const ?[*:0]const u8 = if (getEnviron()) |ep| @ptrCast(ep) else &empty_env;
-    _ = std.c.pthread_mutex_lock(&proc_spawn_mu);
-    const spawn_rc = posix_spawnp(&pid, prog_s, null, null, argv, envp);
-    _ = std.c.pthread_mutex_unlock(&proc_spawn_mu);
+    var spawn_rc: c_int = 0;
+    if (comptime is_darwin) {
+        var attr: std.c.posix_spawnattr_t = undefined;
+        const attr_init_rc = std.c.posix_spawnattr_init(&attr);
+        defer if (attr_init_rc == 0) {
+            _ = std.c.posix_spawnattr_destroy(&attr);
+        };
+        if (attr_init_rc == 0) {
+            _ = std.c.posix_spawnattr_setflags(&attr, .{ .CLOEXEC_DEFAULT = true });
+        }
+        var actions: SpawnFileActions = undefined;
+        const act_init_rc = posix_spawn_file_actions_init(&actions);
+        defer if (act_init_rc == 0) {
+            _ = posix_spawn_file_actions_destroy(&actions);
+        };
+        if (act_init_rc == 0) {
+            inline for ([_]std.c.fd_t{ STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO }) |fd| {
+                if (std.c.fcntl(fd, std.c.F.GETFD, @as(c_int, 0)) != -1) {
+                    _ = std.c.posix_spawn_file_actions_addinherit_np(&actions, fd);
+                }
+            }
+        }
+        if (attr_init_rc == 0 and act_init_rc == 0) {
+            spawn_rc = posix_spawnp(&pid, prog_s, &actions, @ptrCast(&attr), argv, envp);
+        } else {
+            spawn_rc = if (attr_init_rc != 0) attr_init_rc else act_init_rc;
+        }
+    } else {
+        spawn_rc = posix_spawnp(&pid, prog_s, null, null, argv, envp);
+    }
     if (retained) |ret| {
         for (0..extra_n) |i| rc.release(ret[i]);
         std.c.free(ret);
@@ -867,18 +917,25 @@ pub export fn tky_proc_capture(prog: TkyVal, args_list: TkyVal, out: *TkyOutcome
 
     var stdout_pipe = [2]std.c.fd_t{ -1, -1 };
     var stderr_pipe = [2]std.c.fd_t{ -1, -1 };
-    _ = std.c.pthread_mutex_lock(&proc_spawn_mu);
     if (capturePipe(&stdout_pipe) != 0) {
-        _ = std.c.pthread_mutex_unlock(&proc_spawn_mu);
         return makeIoError("failed to create stdout pipe", out);
     }
     if (capturePipe(&stderr_pipe) != 0) {
-        _ = std.c.pthread_mutex_unlock(&proc_spawn_mu);
         _ = std.c.close(stdout_pipe[0]);
         _ = std.c.close(stdout_pipe[1]);
         return makeIoError("failed to create stderr pipe", out);
     }
-    _ = std.c.pthread_mutex_unlock(&proc_spawn_mu);
+    if (!moveFdAboveStdio(&stdout_pipe[0]) or
+        !moveFdAboveStdio(&stdout_pipe[1]) or
+        !moveFdAboveStdio(&stderr_pipe[0]) or
+        !moveFdAboveStdio(&stderr_pipe[1]))
+    {
+        _ = std.c.close(stdout_pipe[0]);
+        _ = std.c.close(stdout_pipe[1]);
+        _ = std.c.close(stderr_pipe[0]);
+        _ = std.c.close(stderr_pipe[1]);
+        return makeIoError("failed to relocate capture pipe descriptors", out);
+    }
 
     if (extra_n > std.math.maxInt(usize) - 2) rc.tky_oom_abort("tky_proc_capture");
     const total = extra_n + 2;
@@ -896,20 +953,48 @@ pub export fn tky_proc_capture(prog: TkyVal, args_list: TkyVal, out: *TkyOutcome
     argv[extra_n + 1] = null;
 
     var actions: SpawnFileActions = if (comptime is_darwin) undefined else .{};
-    _ = posix_spawn_file_actions_init(&actions);
-    _ = posix_spawn_file_actions_addclose(&actions, stdout_pipe[0]);
-    _ = posix_spawn_file_actions_addclose(&actions, stderr_pipe[0]);
-    _ = posix_spawn_file_actions_adddup2(&actions, stdout_pipe[1], STDOUT_FILENO);
-    _ = posix_spawn_file_actions_adddup2(&actions, stderr_pipe[1], STDERR_FILENO);
-    _ = posix_spawn_file_actions_addclose(&actions, stdout_pipe[1]);
-    _ = posix_spawn_file_actions_addclose(&actions, stderr_pipe[1]);
+    const act_init_rc = posix_spawn_file_actions_init(&actions);
+    defer if (act_init_rc == 0) {
+        _ = posix_spawn_file_actions_destroy(&actions);
+    };
+    if (act_init_rc == 0) {
+        _ = posix_spawn_file_actions_addclose(&actions, stdout_pipe[0]);
+        _ = posix_spawn_file_actions_addclose(&actions, stderr_pipe[0]);
+        _ = posix_spawn_file_actions_adddup2(&actions, stdout_pipe[1], STDOUT_FILENO);
+        _ = posix_spawn_file_actions_adddup2(&actions, stderr_pipe[1], STDERR_FILENO);
+        _ = posix_spawn_file_actions_addclose(&actions, stdout_pipe[1]);
+        _ = posix_spawn_file_actions_addclose(&actions, stderr_pipe[1]);
+        if (comptime is_darwin) {
+            if (std.c.fcntl(STDIN_FILENO, std.c.F.GETFD, @as(c_int, 0)) != -1) {
+                _ = std.c.posix_spawn_file_actions_addinherit_np(&actions, STDIN_FILENO);
+            }
+        }
+    }
 
     var pid: std.c.pid_t = 0;
     const envp: [*:null]const ?[*:0]const u8 = if (getEnviron()) |ep| @ptrCast(ep) else &empty_env;
-    _ = std.c.pthread_mutex_lock(&proc_spawn_mu);
-    const spawn_rc = posix_spawnp(&pid, prog_s, &actions, null, argv, envp);
-    _ = std.c.pthread_mutex_unlock(&proc_spawn_mu);
-    _ = posix_spawn_file_actions_destroy(&actions);
+    var spawn_rc: c_int = 0;
+    if (comptime is_darwin) {
+        var attr: std.c.posix_spawnattr_t = undefined;
+        const attr_init_rc = std.c.posix_spawnattr_init(&attr);
+        defer if (attr_init_rc == 0) {
+            _ = std.c.posix_spawnattr_destroy(&attr);
+        };
+        if (attr_init_rc == 0) {
+            _ = std.c.posix_spawnattr_setflags(&attr, .{ .CLOEXEC_DEFAULT = true });
+        }
+        if (attr_init_rc == 0 and act_init_rc == 0) {
+            spawn_rc = posix_spawnp(&pid, prog_s, &actions, @ptrCast(&attr), argv, envp);
+        } else {
+            spawn_rc = if (attr_init_rc != 0) attr_init_rc else act_init_rc;
+        }
+    } else {
+        if (act_init_rc == 0) {
+            spawn_rc = posix_spawnp(&pid, prog_s, &actions, null, argv, envp);
+        } else {
+            spawn_rc = act_init_rc;
+        }
+    }
     if (retained) |ret| {
         for (0..extra_n) |i| rc.release(ret[i]);
         std.c.free(ret);
@@ -1295,7 +1380,7 @@ pub export fn tky_fs_list_dir(path: TkyVal, out: *TkyOutcome) callconv(.c) TkySt
     }
     _ = std.c.closedir(d);
     if (count > 1) {
-        std.sort.pdq([*:0]u8, names[0..count], {}, cstrLessThan);
+        rc.qsort(@ptrCast(names), count, @sizeOf([*:0]u8), cmpCstrC);
     }
     const vals: ?[*]TkyVal = if (count > 0)
         @ptrCast(@alignCast(rc.xcalloc(count, @sizeOf(TkyVal), "tky_fs_list_dir")))
@@ -1862,7 +1947,9 @@ pub export fn tky_rt_prune_cache(
                 var total: i64 = 0;
                 for (items) |item| total += item.size;
                 if (total > max_bytes) {
-                    std.sort.pdq(CacheFileEnt, items, {}, cacheFileEntLessThan);
+                    if (items.len > 1) {
+                        rc.qsort(@ptrCast(items.ptr), items.len, @sizeOf(CacheFileEnt), cmpCacheFileEntC);
+                    }
                     for (items) |item| {
                         if (total <= max_bytes) break;
                         if (std.c.unlink(item.path) == 0) {

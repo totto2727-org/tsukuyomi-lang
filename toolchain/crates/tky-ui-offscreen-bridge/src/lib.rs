@@ -1,32 +1,94 @@
-//! Thin panic-guarded stateless C-ABI wrapper delegating SVG, `TCNV v1` `CanvasOp`,
-//! multi-format image codecs, and Lanczos3 icon resizing to `tky-offscreen-core`.
+//! Standalone panic-guarded stateless C-ABI staticlib bridge delegating SVG,
+//! `TCNV v1` `CanvasOp`, multi-format image codecs, and Lanczos3 icon resizing
+//! to `tky-offscreen-core`.
 //!
-//! Zero handle tables, zero duplicated rendering/codec logic, zero bitmap fonts.
+//! Zero Taffy layout symbols, zero handle tables, zero duplicated rendering or
+//! codec logic, zero bitmap fonts.
 
-use core::ffi::{CStr, c_char};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use core::ffi::{c_char, c_void, CStr};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use tky_offscreen_core::{
-    ImageFormatKind, OutputFormat, RgbaImage, codec,
+    canvas::render_canvas_ops_rgba,
+    codec,
     envelope::{
         decode_hex, format_err_envelope, format_ok_envelope, parse_fonts_hex_csv, parse_slots_csv,
         unpack_fonts_table,
     },
     fnv1a_checksum_63, format_rgba_output,
-    canvas::render_canvas_ops_rgba,
     svg::render_svg_rgba_scaled,
+    ImageFormatKind, OutputFormat, RgbaImage,
 };
 
-use crate::{TkyUiSlabHeader, read_i64_slab};
+const IBSL_MAGIC: [u8; 4] = *b"IBSL";
+const IBSL_VERSION: u32 = 1;
+const IBSL_ELEM_SIZE_I64: u64 = 8;
 
 const ERR_INVALID: i64 = -1;
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// ABI-compatible mirror of `TkyObjHeader` from `crates/tky-runtime/csrc/tky_rt.h`.
+#[repr(C)]
+pub struct TkyUiObjHeader {
+    rc: u64,
+    kind: u32,
+    tag: u32,
+    drop_fn: *const c_void,
+}
+
+/// ABI-compatible 64-byte aligned mirror of the IBSL v1 `TkySlab` header from
+/// `crates/tky-runtime/csrc/tky_rt.h`.
+#[repr(C, align(64))]
+pub struct TkyUiSlabHeader {
+    hdr: TkyUiObjHeader,
+    magic: [u8; 4],
+    version: u32,
+    len: u64,
+    elem_size: u64,
+    pad: [u8; 16],
+}
+
+const _: () = assert!(core::mem::size_of::<TkyUiObjHeader>() == 24);
+const _: () = assert!(core::mem::size_of::<TkyUiSlabHeader>() == 64);
+const _: () = assert!(core::mem::align_of::<TkyUiSlabHeader>() == 64);
+
+/// Validate an IBSL v1 `i64` slab pointer and return a borrowed slice over its payload.
+///
+/// # Safety
+/// If `ptr` is non-null, it must point to a valid, initialized [`TkyUiSlabHeader`]
+/// immediately followed by `hdr.len` initialized `i64` elements that remain alive
+/// and unmodified for lifetime `'a`.
+unsafe fn read_i64_slab<'a>(ptr: *const TkyUiSlabHeader) -> Option<&'a [i64]> {
+    if ptr.is_null() {
+        return None;
+    }
+    if !(ptr as usize).is_multiple_of(core::mem::align_of::<TkyUiSlabHeader>()) {
+        return None;
+    }
+    let header = unsafe { &*ptr };
+    if header.magic != IBSL_MAGIC
+        || header.version != IBSL_VERSION
+        || header.elem_size != IBSL_ELEM_SIZE_I64
+    {
+        return None;
+    }
+    let len = usize::try_from(header.len).ok()?;
+    let byte_len = len.checked_mul(core::mem::size_of::<i64>())?;
+    if byte_len > isize::MAX as usize {
+        return None;
+    }
+    if len == 0 {
+        return Some(&[]);
+    }
+    let data_ptr = unsafe { ptr.add(1) } as *const i64;
+    Some(unsafe { core::slice::from_raw_parts(data_ptr, len) })
+}
 
 thread_local! {
     static LAST_STR: RefCell<CString> = RefCell::new(CString::new("").unwrap_or_default());
@@ -153,7 +215,7 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Option<()> {
 
 fn wrap_envelope(f: impl FnOnce() -> Result<String, String>) -> *const c_char {
     let res = catch_unwind(AssertUnwindSafe(f))
-        .unwrap_or_else(|_| Err(String::from("internal panic in tky-ui-layout-bridge")));
+        .unwrap_or_else(|_| Err(String::from("internal panic in tky-ui-offscreen-bridge")));
     match res {
         Ok(ok) => store_str(ok),
         Err(msg) => store_str(format_err_envelope(&msg)),
@@ -306,7 +368,7 @@ pub unsafe extern "C" fn tky_ui_offscreen_resize_image_hex(
     })
 }
 
-// ---- Stateless Binary / File C-ABI for `std/ui_media` and `compiler/app_cli/icons.tky` ----
+// ---- Stateless Binary / File C-ABI for `std/ui_media` ----
 
 /// # Safety
 /// `out` and `len` must be writable and disjoint; `svg` must be valid NUL-terminated UTF-8.
@@ -552,7 +614,90 @@ pub unsafe extern "C" fn tky_ui_offscreen_render_canvas_rgba_buf(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TestSlab;
+    use std::alloc::{alloc_zeroed, dealloc, Layout};
+
+    struct TestSlab {
+        ptr: *mut u8,
+        layout: Layout,
+    }
+
+    impl TestSlab {
+        fn new_i64(values: &[i64]) -> Self {
+            Self::with_header(IBSL_MAGIC, IBSL_VERSION, IBSL_ELEM_SIZE_I64, values)
+        }
+
+        fn new_custom(magic: [u8; 4], version: u32, elem_size: u64, values: &[i64]) -> Self {
+            Self::with_header(magic, version, elem_size, values)
+        }
+
+        fn with_header(magic: [u8; 4], version: u32, elem_size: u64, values: &[i64]) -> Self {
+            let header_size = core::mem::size_of::<TkyUiSlabHeader>();
+            let payload_size = core::mem::size_of_val(values);
+            let total_size = header_size + payload_size;
+            let align = core::mem::align_of::<TkyUiSlabHeader>();
+            let Ok(layout) = Layout::from_size_align(total_size, align) else {
+                panic!("invalid test slab layout");
+            };
+            let ptr = unsafe { alloc_zeroed(layout) };
+            if ptr.is_null() {
+                panic!("test slab allocation failed");
+            }
+            let header = TkyUiSlabHeader {
+                hdr: TkyUiObjHeader {
+                    rc: 1,
+                    kind: 7,
+                    tag: 0,
+                    drop_fn: core::ptr::null(),
+                },
+                magic,
+                version,
+                len: values.len() as u64,
+                elem_size,
+                pad: [0u8; 16],
+            };
+            unsafe {
+                core::ptr::write(ptr as *mut TkyUiSlabHeader, header);
+                if !values.is_empty() {
+                    let dst = ptr.add(header_size) as *mut i64;
+                    core::ptr::copy_nonoverlapping(values.as_ptr(), dst, values.len());
+                }
+            }
+            Self { ptr, layout }
+        }
+
+        fn as_ptr(&self) -> *const TkyUiSlabHeader {
+            self.ptr as *const TkyUiSlabHeader
+        }
+    }
+
+    impl Drop for TestSlab {
+        fn drop(&mut self) {
+            unsafe {
+                dealloc(self.ptr, self.layout);
+            }
+        }
+    }
+
+    #[test]
+    fn slab_reader_rejects_null_and_invalid_headers() {
+        let valid = TestSlab::new_i64(&[10, 20, 30]);
+        let bad_magic = TestSlab::new_custom(*b"XXXX", 1, 8, &[1]);
+        let bad_version = TestSlab::new_custom(*b"IBSL", 2, 8, &[1]);
+        let bad_elem_size = TestSlab::new_custom(*b"IBSL", 1, 4, &[1]);
+        let empty = TestSlab::new_i64(&[]);
+
+        unsafe {
+            assert!(read_i64_slab(core::ptr::null()).is_none());
+            assert_eq!(read_i64_slab(valid.as_ptr()), Some(&[10, 20, 30][..]));
+            assert_eq!(read_i64_slab(empty.as_ptr()), Some(&[][..]));
+            assert!(read_i64_slab(bad_magic.as_ptr()).is_none());
+            assert!(read_i64_slab(bad_version.as_ptr()).is_none());
+            assert!(read_i64_slab(bad_elem_size.as_ptr()).is_none());
+            assert!(read_i64_slab(empty.ptr.add(1).cast()).is_none());
+            (*empty.ptr.cast::<TkyUiSlabHeader>()).len = isize::MAX as u64 / 8 + 1;
+            assert!(read_i64_slab(empty.as_ptr()).is_none());
+        }
+    }
 
     #[test]
     fn stateless_envelope_and_binary_wrappers_roundtrip() {
@@ -653,8 +798,7 @@ mod tests {
             tky_ui_offscreen_write_rgba_png(8, 8, rgba.as_ptr(), rgba.len(), c_src.as_ptr())
         };
         assert!(written2 > 33);
-        let resized_len =
-            unsafe { tky_ui_icon_resize_png(c_src.as_ptr(), 4, 4, c_dst.as_ptr()) };
+        let resized_len = unsafe { tky_ui_icon_resize_png(c_src.as_ptr(), 4, 4, c_dst.as_ptr()) };
         assert!(resized_len > 33);
         let _ = fs::remove_file(&src_path);
         let _ = fs::remove_file(&dst_path);

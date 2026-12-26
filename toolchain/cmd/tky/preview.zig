@@ -4,6 +4,16 @@ const std = @import("std");
 const c = std.c;
 const mem = std.mem;
 
+fn tkyBridgeAbortPanic(msg: []const u8, _: ?usize) noreturn {
+    @branchHint(.cold);
+    const prefix = "tky bridge panic: ";
+    _ = std.c.write(2, prefix.ptr, prefix.len);
+    _ = std.c.write(2, msg.ptr, msg.len);
+    _ = std.c.write(2, "\n", 1);
+    std.c.abort();
+}
+pub const panic = std.debug.FullPanic(tkyBridgeAbortPanic);
+
 const so_rcvtimeo: u32 = if (@hasDecl(c.SO, "RCVTIMEO")) c.SO.RCVTIMEO else c.SO.RCVTIMEO_NEW;
 const so_sndtimeo: u32 = if (@hasDecl(c.SO, "SNDTIMEO")) c.SO.SNDTIMEO else c.SO.SNDTIMEO_NEW;
 const msg_nosignal: u32 = if (@hasDecl(c.MSG, "NOSIGNAL")) c.MSG.NOSIGNAL else 0;
@@ -122,12 +132,43 @@ pub export fn tky_doc_accept(listener: i64) callconv(.c) i64 {
     return fd;
 }
 
-threadlocal var req_buf: [16385]u8 = undefined;
+const REQ_BUF_LEN: usize = 16385;
+var req_key_mu: c.pthread_mutex_t = c.PTHREAD_MUTEX_INITIALIZER;
+var req_key_ready: bool = false;
+var req_key: c.pthread_key_t = undefined;
+
+fn freeReqBuf(ptr: *anyopaque) callconv(.c) void {
+    c.free(ptr);
+}
+
+fn getReqBuf() ?*[REQ_BUF_LEN]u8 {
+    _ = c.pthread_mutex_lock(&req_key_mu);
+    if (!req_key_ready) {
+        if (c.pthread_key_create(&req_key, freeReqBuf) != .SUCCESS) {
+            _ = c.pthread_mutex_unlock(&req_key_mu);
+            return null;
+        }
+        req_key_ready = true;
+    }
+    const key = req_key;
+    _ = c.pthread_mutex_unlock(&req_key_mu);
+
+    if (c.pthread_getspecific(key)) |existing| {
+        return @ptrCast(@alignCast(existing));
+    }
+    const raw = c.malloc(REQ_BUF_LEN) orelse return null;
+    if (c.pthread_setspecific(key, raw) != 0) {
+        c.free(raw);
+        return null;
+    }
+    return @ptrCast(@alignCast(raw));
+}
 
 /// Read through `\r\n\r\n`, including when it spans TCP segments.
 /// The foreign string ABI copies the line into the calling Fiber on return.
 pub export fn tky_doc_request_line(client: i64) callconv(.c) [*:0]const u8 {
     const fd: c.fd_t = std.math.cast(c.fd_t, client) orelse return "";
+    const req_buf = getReqBuf() orelse return "";
     var len: usize = 0;
     while (len < req_buf.len - 1) {
         const n = c.recv(fd, req_buf[len..].ptr, req_buf.len - 1 - len, 0);
@@ -140,7 +181,7 @@ pub export fn tky_doc_request_line(client: i64) callconv(.c) [*:0]const u8 {
         if (mem.find(u8, req_buf[scan..len], "\r\n\r\n") != null) {
             const line = parseRequestLine(req_buf[0..len]) orelse return "";
             req_buf[line.len] = 0;
-            return @ptrCast(&req_buf);
+            return @ptrCast(req_buf);
         }
     }
     return "";

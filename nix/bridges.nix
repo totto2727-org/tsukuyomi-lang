@@ -20,7 +20,7 @@ let
     name: archive:
     let
       embedded = name == "tky-ibex-bridge";
-      uiLayout = name == "tky-ui-layout-bridge";
+      uiOffscreen = name == "tky-ui-offscreen-bridge";
       wasmtimeBridge = name == "tky-wasmtime-bridge";
       awsLc = name == "tky-tls-bridge" || name == "tky-crypto-bridge";
       dir = if name == "rust_helper" then ../examples/advanced_demo/rust_helper else crate name;
@@ -48,7 +48,7 @@ let
           substituteInPlace Cargo.toml \
             --replace-fail '../../_build/ibex' '${ibex}'
         ''
-        + lib.optionalString uiLayout ''
+        + lib.optionalString uiOffscreen ''
           cp -R ${lib.cleanSource ../toolchain/crates/tky-offscreen-core} ./tky-offscreen-core
           chmod -R u+w tky-offscreen-core
           substituteInPlace tky-offscreen-core/Cargo.toml \
@@ -93,7 +93,7 @@ let
         cp ${../toolchain/crates/tky-runtime/csrc/tky_rt.h} include/tky_rt.h
         cp ${../toolchain/crates/tky-runtime/csrc/tky_ibsl.h} include/tky_ibsl.h
         cp ${../toolchain/crates/tky-runtime/csrc/tky_foreign.h} include/tky_foreign.h
-        $CC -std=c11 -O2 -fPIC -Iinclude -c ${source} -o ${name}.o
+        $CC -std=c11 -O2 -fPIC -ffunction-sections -fdata-sections -Iinclude -c ${source} -o ${name}.o
       '';
       installPhase = ''
         mkdir -p "$out/lib" "$out/include"
@@ -145,12 +145,13 @@ let
         cat > abi_entry.zig <<'EOF'
         const impl = @import("impl");
         const c_abi = @import("c_abi");
+        pub const panic = impl.panic;
         comptime {
             _ = impl;
             impl.assertCAbi(c_abi);
         }
         EOF
-        zig build-obj -j1 -target ${zigTarget} -mcpu=baseline -OReleaseSafe -fPIC -lc -fno-stack-check \
+        zig build-obj -j1 -target ${zigTarget} -mcpu=baseline -O ReleaseSmall -fno-unwind-tables -fstrip -ffunction-sections -fdata-sections -fPIC -lc -fno-stack-check \
           --dep impl --dep c_abi \
           -Mroot=abi_entry.zig \
           -Mimpl=${source} \
@@ -184,7 +185,7 @@ let
         mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR" include
         ${lib.optionalString (header != null) "cp ${header} include/${baseNameOf header}"}
         unset NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS
-        zig build-obj -j1 -O ReleaseSafe -fPIC -lc -mcpu=baseline -fno-stack-check \
+        zig build-obj -j1 -O ReleaseSmall -fno-unwind-tables -fstrip -ffunction-sections -fdata-sections -fPIC -lc -mcpu=baseline -fno-stack-check \
           ${lib.optionalString darwin "-target ${zigTarget}"} \
           ${source} -femit-bin=${name}.o
       '';
@@ -215,7 +216,7 @@ let
       export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
       mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR"
       unset NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS
-      zig build-lib -O ReleaseFast -mcpu=baseline -lc -fPIC -fno-stack-check \
+      zig build-lib -O ReleaseFast -mcpu=baseline -lc -fPIC -fno-stack-check -fno-unwind-tables -fstrip -ffunction-sections -fdata-sections \
         ${lib.optionalString stdenv.hostPlatform.isDarwin "-target ${zigTarget}"} \
         -j"''${NIX_BUILD_CORES:-1}" \
         --name tky_rt -femit-bin=libtky_rt.a zig/root.zig
@@ -233,6 +234,7 @@ let
     runtime = runtimeLib;
     sqlite = rust "tky-sqlite-bridge" "libtky_sqlite_bridge.a";
     uiLayout = rust "tky-ui-layout-bridge" "libtky_ui_layout_bridge.a";
+    uiOffscreen = rust "tky-ui-offscreen-bridge" "libtky_ui_offscreen_bridge.a";
     wasmtime = rust "tky-wasmtime-bridge" "libtky_wasmtime_bridge.a";
     crypto = rust "tky-crypto-bridge" "libtky_crypto_bridge.a";
     compress = rust "tky-compress-bridge" "libtky_compress_bridge.a";

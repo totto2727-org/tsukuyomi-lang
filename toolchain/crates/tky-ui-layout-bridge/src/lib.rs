@@ -1,9 +1,6 @@
-//! Standalone C-ABI staticlib bridge exposing Taffy layout and thin stateless
-//! wrappers over `tky-offscreen-core` (SVG, `TCNV v1` `CanvasOp`, codecs, and resize).
+//! Standalone C-ABI staticlib bridge exposing Taffy layout.
 
 pub mod layout;
-#[cfg(feature = "image")]
-pub mod offscreen;
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI64, Ordering};
@@ -15,15 +12,6 @@ pub use layout::{
     tky_ui_layout_create, tky_ui_layout_destroy, tky_ui_layout_get_height, tky_ui_layout_get_rel_x,
     tky_ui_layout_get_rel_y, tky_ui_layout_get_width, tky_ui_layout_get_x, tky_ui_layout_get_y,
     tky_ui_layout_set_children,
-};
-#[cfg(feature = "image")]
-pub use offscreen::{
-    tky_ui_icon_resize_png, tky_ui_icon_resize_rgba_bin, tky_ui_offscreen_decode_image_hex,
-    tky_ui_offscreen_encode_image_hex, tky_ui_offscreen_encode_rgba_slab_png_bin,
-    tky_ui_offscreen_render_canvas_hex, tky_ui_offscreen_render_canvas_rgba_buf,
-    tky_ui_offscreen_render_svg_checksum, tky_ui_offscreen_render_svg_hex,
-    tky_ui_offscreen_render_svg_png_bin, tky_ui_offscreen_render_svg_rgba_buf,
-    tky_ui_offscreen_resize_image_hex, tky_ui_offscreen_write_rgba_png,
 };
 
 const IBSL_MAGIC: [u8; 4] = *b"IBSL";

@@ -131,6 +131,20 @@ const TkyZipGroup = struct {
     winner: i32 = 0,
 };
 
+const JOIN_NONE: usize = 0;
+const JOIN_DONE: usize = 1;
+
+const SC_NPROCESSORS_ONLN: c_int = if (builtin.os.tag.isDarwin())
+    58
+else if (builtin.abi.isAndroid())
+    97
+else
+    84;
+
+const FIBER_STACK_HOT_KEEP_BYTES: usize = 64 * 1024;
+const WORKER_FIBER_CACHE_CAP: usize = 16;
+const GLOBAL_FIBER_POOL_CAP: usize = 64;
+
 pub const TkyFiber = struct {
     cpu: abi.TkyCpuCtx = .{},
     ctx: abi.TkyFiberCtx = .{},
@@ -147,6 +161,7 @@ pub const TkyFiber = struct {
     native_arg: ?*anyopaque = null,
     thunk: abi.TkyVal = .{},
     env: abi.TkyEnv = .{},
+    env_mask: [abi.MAX_CAPS / 64]u64 = @splat(0),
 
     // Result
     status: c_int = abi.TKY_DONE_OK,
@@ -164,10 +179,8 @@ pub const TkyFiber = struct {
     wait_wake_fn: ?WaitWakeFn = null,
     wait_wake_obj: abi.TkyVal = .{},
 
-    // Join synchronization
-    join_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    finished: bool = false,
-    waiter: ?*TkyFiber = null,
+    // Atomic join state: JOIN_NONE (0), JOIN_DONE (1), or waiter *TkyFiber address.
+    join_state: usize = JOIN_NONE,
 
     // Structured concurrency sibling group
     zip_group: ?*TkyZipGroup = null,
@@ -190,6 +203,8 @@ const TkyWorker = struct {
     current: ?*TkyFiber = null,
     stack_cache: [WORKER_STACK_CACHE_CAP]?*anyopaque = @splat(null),
     stack_cache_len: u32 = 0,
+    fiber_cache: [WORKER_FIBER_CACHE_CAP]?*TkyFiber = @splat(null),
+    fiber_cache_len: u32 = 0,
     tsan_sched_fiber: TsanFiberHandle = if (builtin.sanitize_thread) null else {},
 };
 
@@ -225,6 +240,10 @@ var g_stack_pool_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_stack_pool: [GLOBAL_STACK_POOL_CAP]?*anyopaque = @splat(null);
 var g_stack_pool_len: u32 = 0;
 
+var g_fiber_pool_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_fiber_pool: [GLOBAL_FIBER_POOL_CAP]?*TkyFiber = @splat(null);
+var g_fiber_pool_len: u32 = 0;
+
 var g_worker_key: std.c.pthread_key_t = undefined;
 var g_worker_key_once: Once = .{};
 var g_worker_key_ready: u8 = 0;
@@ -242,6 +261,7 @@ fn initFiberStackCfg() void {
             usable = @as(usize, @intCast(kb)) * 1024;
         }
     }
+    usable = ((usable + page_size - 1) / page_size) * page_size;
     if (std.c.getenv("TKY_FIBER_STACK_POOL")) |pool_env| {
         if (std.mem.eql(u8, std.mem.span(pool_env), "0")) {
             g_fiber_stack_pool_enabled = false;
@@ -286,12 +306,51 @@ fn munmapStack(mem: *anyopaque, total_size: usize) void {
     _ = std.c.munmap(aligned, total_size);
 }
 
+const FiberStackColdRange = struct {
+    ptr: *align(std.heap.page_size_min) anyopaque,
+    len: usize,
+};
+
+fn fiberStackColdRange(mem: *anyopaque, total_size: usize) ?FiberStackColdRange {
+    const page_size = g_fiber_page_size;
+    if (page_size == 0 or total_size <= page_size) return null;
+    const usable = total_size - page_size;
+    const keep = @max(FIBER_STACK_HOT_KEEP_BYTES, page_size);
+    if (usable <= keep) return null;
+    const cold_len = ((usable - keep) / page_size) * page_size;
+    if (cold_len == 0) return null;
+    const cold_addr = @intFromPtr(mem) + page_size;
+    return .{
+        .ptr = @alignCast(@as(*anyopaque, @ptrFromInt(cold_addr))),
+        .len = cold_len,
+    };
+}
+
+fn fiberStackReclaimColdPages(mem: *anyopaque, total_size: usize) void {
+    const cold = fiberStackColdRange(mem, total_size) orelse return;
+    if (comptime builtin.target.os.tag == .linux) {
+        _ = std.c.madvise(cold.ptr, cold.len, std.c.MADV.DONTNEED);
+    } else if (comptime builtin.target.os.tag.isDarwin()) {
+        // MADV_FREE_REUSABLE = 7
+        _ = std.c.madvise(cold.ptr, cold.len, 7);
+    }
+}
+
+fn fiberStackPrepareForReuse(mem: *anyopaque, total_size: usize) void {
+    if (comptime builtin.target.os.tag.isDarwin()) {
+        const cold = fiberStackColdRange(mem, total_size) orelse return;
+        // MADV_FREE_REUSE = 8
+        _ = std.c.madvise(cold.ptr, cold.len, 8);
+    }
+}
+
 fn fiberStackFree(mem_opt: ?*anyopaque, total_size: usize) void {
     const mem = mem_opt orelse return;
     if (g_fiber_stack_pool_enabled and
         total_size == g_fiber_default_stack_total and
         @atomicLoad(u8, &g_sched.shutdown, .acquire) == 0)
     {
+        fiberStackReclaimColdPages(mem, total_size);
         if (currentWorker()) |cw| {
             if (cw.stack_cache_len < WORKER_STACK_CACHE_CAP) {
                 cw.stack_cache[cw.stack_cache_len] = mem;
@@ -316,14 +375,19 @@ fn fiberStackAlloc(total_size: usize, page_size: usize) *anyopaque {
         if (currentWorker()) |cw| {
             if (cw.stack_cache_len > 0) {
                 cw.stack_cache_len -= 1;
-                return cw.stack_cache[cw.stack_cache_len].?;
+                const pooled = cw.stack_cache[cw.stack_cache_len].?;
+                cw.stack_cache[cw.stack_cache_len] = null;
+                fiberStackPrepareForReuse(pooled, total_size);
+                return pooled;
             }
         }
         mutexLock(&g_stack_pool_mu);
         if (g_stack_pool_len > 0) {
             g_stack_pool_len -= 1;
             const pooled = g_stack_pool[g_stack_pool_len].?;
+            g_stack_pool[g_stack_pool_len] = null;
             mutexUnlock(&g_stack_pool_mu);
+            fiberStackPrepareForReuse(pooled, total_size);
             return pooled;
         }
         mutexUnlock(&g_stack_pool_mu);
@@ -346,6 +410,67 @@ fn fiberStackAlloc(total_size: usize, page_size: usize) *anyopaque {
     return mem;
 }
 
+fn fiberStructAlloc() *TkyFiber {
+    if (currentWorker()) |cw| {
+        if (cw.fiber_cache_len > 0) {
+            cw.fiber_cache_len -= 1;
+            const f = cw.fiber_cache[cw.fiber_cache_len].?;
+            cw.fiber_cache[cw.fiber_cache_len] = null;
+            return f;
+        }
+    }
+    mutexLock(&g_fiber_pool_mu);
+    if (g_fiber_pool_len > 0) {
+        g_fiber_pool_len -= 1;
+        const f = g_fiber_pool[g_fiber_pool_len].?;
+        g_fiber_pool[g_fiber_pool_len] = null;
+        mutexUnlock(&g_fiber_pool_mu);
+        return f;
+    }
+    mutexUnlock(&g_fiber_pool_mu);
+    const f: *TkyFiber = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(TkyFiber), "tky_fiber_create").?));
+    f.* = .{};
+    mutexInit(&f.wait_mu);
+    return f;
+}
+
+fn fiberStructFree(f: *TkyFiber) void {
+    if (@atomicLoad(u8, &g_sched.shutdown, .acquire) == 0) {
+        if (currentWorker()) |cw| {
+            if (cw.fiber_cache_len < WORKER_FIBER_CACHE_CAP) {
+                cw.fiber_cache[cw.fiber_cache_len] = f;
+                cw.fiber_cache_len += 1;
+                return;
+            }
+        }
+        mutexLock(&g_fiber_pool_mu);
+        if (g_fiber_pool_len < GLOBAL_FIBER_POOL_CAP) {
+            g_fiber_pool[g_fiber_pool_len] = f;
+            g_fiber_pool_len += 1;
+            mutexUnlock(&g_fiber_pool_mu);
+            return;
+        }
+        mutexUnlock(&g_fiber_pool_mu);
+    }
+    mutexDestroy(&f.wait_mu);
+    std.c.free(@ptrCast(f));
+}
+
+inline fn envCleanupMask(f: *TkyFiber) void {
+    for (0..f.env_mask.len) |w| {
+        var bits = f.env_mask[w];
+        if (bits == 0) continue;
+        while (bits != 0) {
+            const bit: u6 = @intCast(@ctz(bits));
+            const idx = (w << 6) | bit;
+            rc.release(f.env.caps[idx]);
+            f.env.caps[idx] = abi.tkyUnit();
+            bits &= bits - 1;
+        }
+        f.env_mask[w] = 0;
+    }
+}
+
 fn workerDrainStackCache(w: *TkyWorker) void {
     while (w.stack_cache_len > 0) {
         w.stack_cache_len -= 1;
@@ -354,6 +479,30 @@ fn workerDrainStackCache(w: *TkyWorker) void {
             w.stack_cache[w.stack_cache_len] = null;
         }
     }
+}
+
+fn workerDrainFiberCache(w: *TkyWorker) void {
+    while (w.fiber_cache_len > 0) {
+        w.fiber_cache_len -= 1;
+        if (w.fiber_cache[w.fiber_cache_len]) |f| {
+            mutexDestroy(&f.wait_mu);
+            std.c.free(@ptrCast(f));
+            w.fiber_cache[w.fiber_cache_len] = null;
+        }
+    }
+}
+
+fn globalDrainFiberPool() void {
+    mutexLock(&g_fiber_pool_mu);
+    while (g_fiber_pool_len > 0) {
+        g_fiber_pool_len -= 1;
+        if (g_fiber_pool[g_fiber_pool_len]) |f| {
+            mutexDestroy(&f.wait_mu);
+            std.c.free(@ptrCast(f));
+            g_fiber_pool[g_fiber_pool_len] = null;
+        }
+    }
+    mutexUnlock(&g_fiber_pool_mu);
 }
 
 fn globalDrainStackPool() void {
@@ -366,17 +515,19 @@ fn globalDrainStackPool() void {
         }
     }
     mutexUnlock(&g_stack_pool_mu);
+    globalDrainFiberPool();
 }
 
 fn fiberUnref(f_opt: ?*TkyFiber) void {
     const f = f_opt orelse return;
     if (@atomicRmw(u32, &f.refs, .Sub, 1, .acq_rel) == 1) {
+        envCleanupMask(f);
+        rc.release(f.thunk);
+        f.thunk = abi.tkyUnit();
         rc.release(f.outcome.value);
         f.outcome.value = abi.tkyUnit();
         rc.release(f.wait_wake_obj);
         f.wait_wake_obj = abi.tkyUnit();
-        mutexDestroy(&f.wait_mu);
-        mutexDestroy(&f.join_mu);
         if (builtin.sanitize_thread) {
             if (f.tsan_fiber) |tf| {
                 tsan.__tsan_destroy_fiber(tf);
@@ -384,7 +535,9 @@ fn fiberUnref(f_opt: ?*TkyFiber) void {
             }
         }
         fiberStackFree(f.stack_mmap, f.stack_total_size);
-        std.c.free(@ptrCast(f));
+        f.stack_mmap = null;
+        f.stack_total_size = 0;
+        fiberStructFree(f);
     }
 }
 
@@ -576,21 +729,47 @@ fn fiberCreate(is_main: bool, main_fn: ?abi.TkyMainFn, thunk: abi.TkyVal, env: ?
     }
 
     const mem = fiberStackAlloc(total_size, page_size);
-    const f: *TkyFiber = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(TkyFiber), "tky_fiber_create").?));
-    f.* = .{};
+    const f = fiberStructAlloc();
 
+    // Reset all fields except f.env (guaranteed all-unit) and f.wait_mu (already initialized).
+    f.cpu = .{};
+    f.ctx = .{};
     f.stack_mmap = mem;
     f.stack_total_size = total_size;
     f.child_stack_total = if (parent) |pw| (if (pw.current) |cur| cur.child_stack_total else 0) else 0;
     f.jobs = if (parent) |pw| (if (pw.current) |cur| cur.jobs else g_sched.num_workers) else g_sched.num_workers;
     f.is_main = is_main;
     f.main_fn = main_fn;
+    f.native_fn = null;
+    f.native_arg = null;
     rc.tky_promote_shared_val(thunk);
     f.thunk = rc.retain(thunk);
+    f.env_mask = @splat(0);
     if (env) |e| {
-        for (0..abi.MAX_CAPS) |i| {
-            rc.tky_promote_shared_val(e.caps[i]);
-            f.env.caps[i] = rc.retain(e.caps[i]);
+        const cur_opt: ?*TkyFiber = if (parent) |pw| pw.current else null;
+        if (cur_opt != null and @intFromPtr(e) == @intFromPtr(&cur_opt.?.env)) {
+            const cur = cur_opt.?;
+            for (0..cur.env_mask.len) |w| {
+                var bits = cur.env_mask[w];
+                if (bits == 0) continue;
+                var out_bits: u64 = 0;
+                while (bits != 0) {
+                    const bit: u6 = @intCast(@ctz(bits));
+                    const idx = (w << 6) | bit;
+                    rc.tky_promote_shared_val(e.caps[idx]);
+                    f.env.caps[idx] = rc.retain(e.caps[idx]);
+                    out_bits |= (@as(u64, 1) << bit);
+                    bits &= bits - 1;
+                }
+                f.env_mask[w] = out_bits;
+            }
+        } else {
+            for (0..abi.MAX_CAPS) |i| {
+                if (e.caps[i].tag == abi.TKY_TAG_UNIT) continue;
+                rc.tky_promote_shared_val(e.caps[i]);
+                f.env.caps[i] = rc.retain(e.caps[i]);
+                f.env_mask[i >> 6] |= (@as(u64, 1) << @intCast(i & 63));
+            }
         }
     }
     const live_after = @atomicRmw(i32, &g_sched.live_fibers, .Add, 1, .acq_rel) + 1;
@@ -609,10 +788,17 @@ fn fiberCreate(is_main: bool, main_fn: ?abi.TkyMainFn, thunk: abi.TkyVal, env: ?
     @atomicStore(u32, &f.ctx.cancel_mask_depth, 0, .monotonic);
     f.ctx.fiber = @ptrCast(f);
     f.status = abi.TKY_DONE_OK;
-    f.outcome.value = abi.tkyUnit();
+    f.outcome = .{};
+    f.park_kind = .none;
+    f.wake_ns = 0;
+    f.join_target = null;
+    f.park_commit_fn = null;
+    f.park_commit_arg = null;
+    f.wait_wake_fn = null;
     f.wait_wake_obj = abi.tkyUnit();
-    mutexInit(&f.wait_mu);
-    mutexInit(&f.join_mu);
+    @atomicStore(usize, &f.join_state, JOIN_NONE, .monotonic);
+    f.zip_group = null;
+    f.next = null;
     @atomicStore(u32, &f.refs, 2, .monotonic); // 1 for scheduler, 1 for parent/caller
     if (builtin.sanitize_thread) {
         f.tsan_fiber = tsan.__tsan_create_fiber(0);
@@ -666,10 +852,7 @@ pub export fn tky_fiber_entry(raw_f: *anyopaque) callconv(.c) void {
     // Release fiber's retained thunk and env entries BEFORE parking as DONE
     rc.release(f.thunk);
     f.thunk = abi.tkyUnit();
-    for (0..abi.MAX_CAPS) |i| {
-        rc.release(f.env.caps[i]);
-        f.env.caps[i] = abi.tkyUnit();
-    }
+    envCleanupMask(f);
 
     // Structured concurrency: zip/all cancels siblings on error; race cancels losers on first completion
     if (f.zip_group) |g| {
@@ -755,13 +938,8 @@ fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
             .join => {
                 const target = f.join_target.?;
                 f.join_target = null;
-                mutexLock(&target.join_mu);
-                if (target.finished) {
-                    mutexUnlock(&target.join_mu);
+                if (@cmpxchgStrong(usize, &target.join_state, JOIN_NONE, @intFromPtr(f), .acq_rel, .acquire) != null) {
                     schedEnqueue(f);
-                } else {
-                    target.waiter = f;
-                    mutexUnlock(&target.join_mu);
                 }
             },
             .wait => {
@@ -772,14 +950,9 @@ fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
                 commit(f, carg);
             },
             .done => {
-                mutexLock(&f.join_mu);
-                f.finished = true;
-                const waiter = f.waiter;
-                f.waiter = null;
-                mutexUnlock(&f.join_mu);
-
-                if (waiter) |wf| {
-                    schedEnqueue(wf);
+                const prev = @atomicRmw(usize, &f.join_state, .Xchg, JOIN_DONE, .acq_rel);
+                if (prev != JOIN_NONE and prev != JOIN_DONE) {
+                    schedEnqueue(@ptrFromInt(prev));
                 }
                 if (f.is_main) {
                     mutexLock(&g_sched.run_mu);
@@ -798,6 +971,7 @@ fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
         }
     }
     workerDrainStackCache(w);
+    workerDrainFiberCache(w);
     rc.tlsCleanupCurrentThread();
     return null;
 }
@@ -861,13 +1035,11 @@ pub export fn tky_clock_sleep_ms(ctx: *abi.TkyFiberCtx, ms: i64) callconv(.c) c_
 
 fn fiberJoinRaw(ctx: *abi.TkyFiberCtx, target: *TkyFiber) void {
     const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
-    mutexLock(&target.join_mu);
-    const done = target.finished;
-    mutexUnlock(&target.join_mu);
-    if (!done) {
-        self.join_target = target;
-        fiberYieldToSched(self, .join);
+    if (@atomicLoad(usize, &target.join_state, .acquire) == JOIN_DONE) {
+        return;
     }
+    self.join_target = target;
+    fiberYieldToSched(self, .join);
 }
 
 const TkyFiberHandle = struct {
@@ -1875,7 +2047,8 @@ fn detectWorkerCount() c_int {
         const n = std.c.strtol(@ptrCast(raw), null, 10);
         if (n >= 1 and n <= 128) return @intCast(n);
     }
-    const ncpu = std.Thread.getCpuCount() catch 4;
+    const ncpu = std.c.sysconf(SC_NPROCESSORS_ONLN);
+    if (ncpu <= 0) return 4;
     if (ncpu < 4) return 4;
     if (ncpu > 16) return 16;
     return @intCast(ncpu);

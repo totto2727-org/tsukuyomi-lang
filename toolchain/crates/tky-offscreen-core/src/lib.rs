@@ -2,7 +2,7 @@
 //!
 //! Zero OS/filesystem I/O, zero system font probing, zero direct `tiny-skia`
 //! dependency (uses `resvg::tiny_skia`), and full `wasm32-unknown-unknown`
-//! compatibility. All three Tsukuyomi wrapper artifacts (`libtky_ui_layout_bridge.a`,
+//! compatibility. All three Tsukuyomi wrapper artifacts (`libtky_ui_offscreen_bridge.a`,
 //! `image.component.wasm`, and `image.core.wasm`) delegate directly to this crate.
 
 pub mod canvas;
