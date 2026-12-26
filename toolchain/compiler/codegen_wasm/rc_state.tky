@@ -1,0 +1,215 @@
+-- Fail-closed 3-state RC lattice for slow-path Wasm local tracking (L3-P1).
+-- In codegen_wasm_rt (rt_mem.tky:936-991), retain/release are exact no-ops
+-- whenever tag != 3 OR (tag == 3 && i32.wrap_i64(val) <u 1600).
+-- State codes: 0 = RC_ZERO (0, 0), 1 = RC_NON_OBJ (non-heap or immortal <1600),
+-- 2 = RC_MAY_OBJ (conservative: may hold a live heap object with tag == 3).
+
+fn rcZero : Unit -> Int
+fn rcZero () = 0
+
+fn rcNonObj : Unit -> Int
+fn rcNonObj () = 1
+
+fn rcMayObj : Unit -> Int
+fn rcMayObj () = 2
+
+fn rcInitZeroLoop : MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn rcInitZeroLoop arr i n =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push arr 0
+    rcInitZeroLoop arr (i + 1) n
+
+fn rcNew : Int -> MutableArray Int with { Mut }
+fn rcNew n =
+  let arr = @mutableArray.new ()
+  let _ = rcInitZeroLoop arr 0 n
+  arr
+
+fn rcCloneLoop : MutableArray Int -> MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn rcCloneLoop src dst i n =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@wcore.emitterSlot src i)
+    rcCloneLoop src dst (i + 1) n
+
+fn rcClone : MutableArray Int -> MutableArray Int with { Mut }
+fn rcClone src =
+  let dst = @mutableArray.new ()
+  let _ = rcCloneLoop src dst 0 (@mutableArray.len src)
+  dst
+
+fn rcCopyLoop : MutableArray Int -> MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn rcCopyLoop dst src i n =
+  if i >= n then ()
+  else
+    let _ = @wcore.writeEmitterSlot dst i (@wcore.emitterSlot src i)
+    rcCopyLoop dst src (i + 1) n
+
+fn rcCopyInto : MutableArray Int -> MutableArray Int -> Unit with { Mut }
+fn rcCopyInto dst src =
+  rcCopyLoop dst src 0 (@mutableArray.len dst)
+
+fn rcGet : MutableArray Int -> Int -> Int with { Mut }
+fn rcGet st id =
+  if id < 0 || id >= @mutableArray.len st then rcMayObj ()
+  else @wcore.emitterSlot st id
+
+fn rcSet : MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn rcSet st id kind =
+  if id < 0 || id >= @mutableArray.len st then ()
+  else @wcore.writeEmitterSlot st id kind
+
+fn rcJoinSlot : MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn rcJoinSlot st id kind =
+  if id < 0 || id >= @mutableArray.len st then ()
+  else
+    let cur = @wcore.emitterSlot st id
+    if kind > cur then @wcore.writeEmitterSlot st id kind else ()
+
+fn rcJoinLoop : MutableArray Int -> MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn rcJoinLoop dst src i n =
+  if i >= n then ()
+  else
+    let s = @wcore.emitterSlot src i
+    let d = @wcore.emitterSlot dst i
+    let _ = if s > d then @wcore.writeEmitterSlot dst i s else ()
+    rcJoinLoop dst src (i + 1) n
+
+fn rcJoinInto : MutableArray Int -> MutableArray Int -> Unit with { Mut }
+fn rcJoinInto dst src =
+  rcJoinLoop dst src 0 (@mutableArray.len dst)
+
+fn rcClearLoop : MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn rcClearLoop st i n =
+  if i >= n then ()
+  else
+    let _ = @wcore.writeEmitterSlot st i 0
+    rcClearLoop st (i + 1) n
+
+fn rcClearAllZero : MutableArray Int -> Unit with { Mut }
+fn rcClearAllZero st =
+  rcClearLoop st 0 (@mutableArray.len st)
+
+fn emitBrCleanup : WasmEmit -> Unit with { Mut }
+fn emitBrCleanup e =
+  let _ = rcJoinInto e.cleanupState e.rcState
+  @wcore.brTo e.fb e.cleanupDepth
+
+fn rcWidenPatBinds : MutableArray Int -> List @mir.MirPatBind -> Int -> Int -> Unit with { Mut }
+fn rcWidenPatBinds st bs i n =
+  if i >= n then ()
+  else
+    let _ = rcJoinSlot st (@wcore.mirListItem bs i).local (rcMayObj ())
+    rcWidenPatBinds st bs (i + 1) n
+
+fn rcWidenFieldBinds : MutableArray Int -> List @mir.MirFieldBind -> Int -> Int -> Unit with { Mut }
+fn rcWidenFieldBinds st bs i n =
+  if i >= n then ()
+  else
+    let _ = rcJoinSlot st (@wcore.mirListItem bs i).local (rcMayObj ())
+    rcWidenFieldBinds st bs (i + 1) n
+
+fn rcWidenMatchArms : MutableArray Int -> List @mir.MirMatchArm -> Int -> Int -> Unit with { Mut }
+fn rcWidenMatchArms st arms i n =
+  if i >= n then ()
+  else
+    let arm = @wcore.mirListItem arms i
+    let _ = rcWidenPatBinds st arm.binds 0 (@list.len arm.binds)
+    let _ = rcWidenStmts st arm.body 0 (@list.len arm.body)
+    rcWidenMatchArms st arms (i + 1) n
+
+fn rcWidenCatchArms : MutableArray Int -> List @mir.MirCatchArm -> Int -> Int -> Unit with { Mut }
+fn rcWidenCatchArms st arms i n =
+  if i >= n then ()
+  else
+    let arm = @wcore.mirListItem arms i
+    let _ = if arm.hasErrBind then rcJoinSlot st arm.errBind (rcMayObj ()) else ()
+    let _ = rcWidenFieldBinds st arm.fieldBinds 0 (@list.len arm.fieldBinds)
+    let _ = rcWidenStmts st arm.body 0 (@list.len arm.body)
+    rcWidenCatchArms st arms (i + 1) n
+
+fn rcWidenBinOp : MutableArray Int -> Int -> @syn.BinOp -> Unit with { Mut }
+fn rcWidenBinOp st dst opKind =
+  match opKind with
+    | @syn.OpConcat -> rcJoinSlot st dst (rcMayObj ())
+    | _ -> rcJoinSlot st dst (rcNonObj ())
+
+fn rcWidenStmt : MutableArray Int -> @mir.MirStmt -> Unit with { Mut }
+fn rcWidenStmt st stmt =
+  match stmt with
+    | @mir.MConstInt dst _ -> rcJoinSlot st dst (rcNonObj ())
+    | @mir.MConstNum dst _ _ -> rcJoinSlot st dst (rcNonObj ())
+    | @mir.MNumUnary dst _ _ _ -> rcJoinSlot st dst (rcNonObj ())
+    | @mir.MNumBinary dst _ _ _ _ -> rcJoinSlot st dst (rcNonObj ())
+    | @mir.MNumCast dst _ _ _ -> rcJoinSlot st dst (rcNonObj ())
+    | @mir.MConstBool dst _ -> rcJoinSlot st dst (rcNonObj ())
+    | @mir.MConstUnit dst -> rcJoinSlot st dst (rcNonObj ())
+    | @mir.MUnary dst _ _ -> rcJoinSlot st dst (rcNonObj ())
+    | @mir.MBoxTag dst _ -> rcJoinSlot st dst (rcNonObj ())
+    | @mir.MSimdTest dst _ _ _ -> rcJoinSlot st dst (rcNonObj ())
+    | @mir.MSimdExtractLane dst _ _ _ -> rcJoinSlot st dst (rcNonObj ())
+    | @mir.MSimdExtractLaneDyn dst _ _ _ -> rcJoinSlot st dst (rcNonObj ())
+    | @mir.MSimdReduce dst _ _ _ _ -> rcJoinSlot st dst (rcNonObj ())
+    | @mir.MBinary dst opKind _ _ -> rcWidenBinOp st dst opKind
+    | @mir.MBinarySafe dst opKind _ _ -> rcWidenBinOp st dst opKind
+    | @mir.MMakeBox dst kind tag fields ->
+      if kind == 3 && @list.len fields == 0 && tag >= 0 && tag < 64 then
+        rcJoinSlot st dst (rcNonObj ())
+      else
+        rcJoinSlot st dst (rcMayObj ())
+    | @mir.MAssignCopy dst _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MConstStr dst _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MBoxGet dst _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MMakeList dst _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MMakeClosure dst _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MCallDirect dst _ _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MCallClosure dst _ _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MCallBuiltin dst _ _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MCallBuiltinUnchecked dst _ _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MCallForeign dst _ _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MCallForeignTs dst _ _ _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MCallForeignWasm dst _ _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MCapGetOp dst _ _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MMakeLayerSingle dst _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MMakeLayerEffect dst _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MMakeLayerScoped dst _ _ _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MLayerMerge dst _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MSimdBox dst _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MSimdToArray dst _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MSimdStoreSlab dst _ _ _ _ _ -> rcJoinSlot st dst (rcMayObj ())
+    | @mir.MStripMinedLoop idxL _ _ _ _ body ->
+      let _ = rcWidenStmts st body 0 (@list.len body)
+      rcJoinSlot st idxL (rcNonObj ())
+    | @mir.MWithLayerEnv _ _ _ body -> rcWidenStmts st body 0 (@list.len body)
+    | @mir.MIf _ tb eb dst _ _ ->
+      let _ = rcWidenStmts st tb 0 (@list.len tb)
+      let _ = rcWidenStmts st eb 0 (@list.len eb)
+      rcJoinSlot st dst (rcMayObj ())
+    | @mir.MMatch _ arms dst ->
+      let _ = rcWidenMatchArms st arms 0 (@list.len arms)
+      rcJoinSlot st dst (rcMayObj ())
+    | @mir.MCatch tb _ errLocal arms dst ->
+      let _ = rcWidenStmts st tb 0 (@list.len tb)
+      let _ = rcJoinSlot st errLocal (rcMayObj ())
+      let _ = rcWidenCatchArms st arms 0 (@list.len arms)
+      rcJoinSlot st dst (rcMayObj ())
+    | _ -> ()
+
+fn rcWidenStmts : MutableArray Int -> List @mir.MirStmt -> Int -> Int -> Unit with { Mut }
+fn rcWidenStmts st stmts lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    rcWidenStmt st (@wcore.mirListItem stmts lo)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = rcWidenStmts st stmts lo mid
+    rcWidenStmts st stmts mid hi
+
+fn matchArmsExhaustive : List @mir.MirMatchArm -> Int -> Int -> Bool
+fn matchArmsExhaustive arms i n =
+  if i >= n then false
+  else
+    match (@wcore.mirListItem arms i).cond with
+      | @mir.CondAlways -> true
+      | _ -> matchArmsExhaustive arms (i + 1) n
