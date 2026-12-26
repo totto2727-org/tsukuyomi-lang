@@ -1,0 +1,855 @@
+-- Pure .tky in-memory Git implementation for deterministic tests and Wasm previews.
+-- Zero foreign calls so packages using LayerMemory incur zero native link overhead.
+-- Stores immutable snapshots in a single Ref to prevent cyclic mutable RC leaks.
+
+record MemCommit {
+  info : CommitInfo,
+  tree : Map String String
+}
+
+record MemRepoState {
+  repo : Repo,
+  headRef : String,
+  headOid : String,
+  isDetached : Bool,
+  worktree : Map String String,
+  index : Map String String,
+  branches : Map String String,
+  tags : Map String String,
+  commits : Map String MemCommit,
+  config : Map String String,
+  worktrees : Array WorktreeInfo
+}
+
+pub record MemoryStore {
+  repos : MutableMap String MemRepoState,
+  seq : Ref
+}
+
+pub fn memoryStoreNew : Unit -> MemoryStore with { Mut }
+pub fn memoryStoreNew () =
+  MemoryStore { repos = @mutableMap.new (), seq = @ref.new 0 }
+
+pub fn memoryStoreClear : MemoryStore -> Unit with { Mut }
+pub fn memoryStoreClear store =
+  let _ = @mutableMap.clear store.repos
+  @ref.set store.seq 0
+
+fn padHex40 : String -> String
+fn padHex40 seed =
+  let raw = "0000000000000000000000000000000000000000" ++ seed
+  @str.sliceClamped raw (@str.len raw - 40) (@str.len raw)
+
+fn nextOid : MemoryStore -> String with { Mut }
+fn nextOid store =
+  let n = @ref.get store.seq + 1
+  let _ = @ref.set store.seq n
+  let digits = "0123456789abcdef"
+  let hex =
+    @mut.withLocalMut (\() ->
+      let out = @mutableBuffer.withCapacity 16
+      let _ = intToHexLoop n digits out
+      let s = @mutableBuffer.toString out
+      let _ = @mutableBuffer.clear out
+      s)
+  padHex40 hex
+
+fn intToHexLoop : Int -> String -> MutableBuffer -> Unit with { Mut }
+fn intToHexLoop n digits out =
+  if n <= 0 then ()
+  else
+    let _ = intToHexLoop (n / 16) digits out
+    let d = n % 16
+    @mutableBuffer.pushByte out (@str.byteAtOr digits d 48)
+
+fn normPath : String -> String
+fn normPath raw =
+  let s = @str.trim raw
+  if @str.len s > 1 && @str.endsWith s "/" then
+    @str.sliceClamped s 0 (@str.len s - 1)
+  else s
+
+fn memGitDirFor : String -> Bool -> (String, String)
+fn memGitDirFor rawPath isBare =
+  let clean = normPath rawPath
+  if isBare then (clean, "")
+  else
+    let gd =
+      @glob.join clean ".git"
+        |> catch | @glob.GlobError { message = _ } -> clean
+    (gd, clean)
+
+fn getMemRepo : MemoryStore -> String -> @result.Result MemRepoState GitError with { Mut }
+fn getMemRepo store gitDir =
+  match @mutableMap.getOpt store.repos (normPath gitDir) with
+    | @option.Some r -> @result.Ok r
+    | @option.None -> @result.Err (NotARepository ("repository not found in memory: " ++ gitDir))
+
+fn putMemRepo : MemoryStore -> MemRepoState -> Unit with { Mut }
+fn putMemRepo store state =
+  @mutableMap.set store.repos state.repo.gitDir state
+
+fn memInit : MemoryStore -> String -> Bool -> @result.Result Repo GitError with { Mut }
+fn memInit store rawPath isBare =
+  if @str.len (@str.trim rawPath) == 0 then
+    @result.Err (Io "init path must not be empty")
+  else
+    let (gitDir, workDir) = memGitDirFor rawPath isBare
+    let repo = Repo { gitDir = gitDir, workDir = workDir, isBare = isBare }
+    let mainWt = WorktreeInfo {
+      name = "main",
+      gitDir = gitDir,
+      workDir = workDir,
+      headOid = "",
+      headRef = "refs/heads/main",
+      isMain = true,
+      isBare = isBare,
+      isLocked = false,
+      lockReason = "",
+      isPrunable = false
+    }
+    let state = MemRepoState {
+      repo = repo,
+      headRef = "refs/heads/main",
+      headOid = "",
+      isDetached = false,
+      worktree = @map.empty (),
+      index = @map.empty (),
+      branches = @map.empty (),
+      tags = @map.empty (),
+      commits = @map.empty (),
+      config = @map.empty (),
+      worktrees = @array.fromList [mainWt]
+    }
+    let _ = putMemRepo store state
+    @result.Ok repo
+
+fn memFindAncestor : Map String MemRepoState -> String -> Int -> @option.Option MemRepoState
+fn memFindAncestor repos path depth =
+  if depth <= 0 || @str.len path == 0 then @option.None
+  else
+    match @map.getOpt repos path with
+      | @option.Some r -> @option.Some r
+      | @option.None ->
+        let gd =
+          @glob.join path ".git"
+            |> catch | @glob.GlobError { message = _ } -> ""
+        match @map.getOpt repos gd with
+          | @option.Some r -> @option.Some r
+          | @option.None ->
+            let parent =
+              @glob.dirname path
+                |> catch | @glob.GlobError { message = _ } -> ""
+            if parent == path || @str.len parent == 0 then @option.None
+            else memFindAncestor repos parent (depth - 1)
+
+fn memDiscover : MemoryStore -> String -> @result.Result Repo GitError with { Mut }
+fn memDiscover store path =
+  let repos = @mutableMap.toMap store.repos
+  match memFindAncestor repos (normPath path) 16 with
+    | @option.Some st -> @result.Ok st.repo
+    | @option.None -> @result.Err (NotARepository ("no repository found from: " ++ path))
+
+fn memOpen : MemoryStore -> String -> @result.Result Repo GitError with { Mut }
+fn memOpen store rawPath =
+  let clean = normPath rawPath
+  match @mutableMap.getOpt store.repos clean with
+    | @option.Some st -> @result.Ok st.repo
+    | @option.None ->
+      let gd =
+        @glob.join clean ".git"
+          |> catch | @glob.GlobError { message = _ } -> ""
+      match @mutableMap.getOpt store.repos gd with
+        | @option.Some st -> @result.Ok st.repo
+        | @option.None -> @result.Err (NotARepository ("failed to open repository: " ++ rawPath))
+
+pub fn memoryWriteFile : MemoryStore -> Repo -> String -> String -> @result.Result Unit GitError with { Mut }
+pub fn memoryWriteFile store repo relPath content =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st ->
+      if st.repo.isBare then @result.Err (Unsupported "cannot write worktree file in bare repo")
+      else
+        let next = MemRepoState {
+          repo = st.repo,
+          headRef = st.headRef,
+          headOid = st.headOid,
+          isDetached = st.isDetached,
+          worktree = @map.set st.worktree relPath content,
+          index = st.index,
+          branches = st.branches,
+          tags = st.tags,
+          commits = st.commits,
+          config = st.config,
+          worktrees = st.worktrees
+        }
+        let _ = putMemRepo store next
+        @result.Ok ()
+
+pub fn memoryRemoveFile : MemoryStore -> Repo -> String -> @result.Result Unit GitError with { Mut }
+pub fn memoryRemoveFile store repo relPath =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st ->
+      let next = MemRepoState {
+        repo = st.repo,
+        headRef = st.headRef,
+        headOid = st.headOid,
+        isDetached = st.isDetached,
+        worktree = @map.remove st.worktree relPath,
+        index = st.index,
+        branches = st.branches,
+        tags = st.tags,
+        commits = st.commits,
+        config = st.config,
+        worktrees = st.worktrees
+      }
+      let _ = putMemRepo store next
+      @result.Ok ()
+
+pub fn memorySetConfig : MemoryStore -> Repo -> String -> String -> @result.Result Unit GitError with { Mut }
+pub fn memorySetConfig store repo key value =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st ->
+      let next = MemRepoState {
+        repo = st.repo,
+        headRef = st.headRef,
+        headOid = st.headOid,
+        isDetached = st.isDetached,
+        worktree = st.worktree,
+        index = st.index,
+        branches = st.branches,
+        tags = st.tags,
+        commits = st.commits,
+        config = @map.set st.config key value,
+        worktrees = st.worktrees
+      }
+      let _ = putMemRepo store next
+      @result.Ok ()
+
+pub fn memoryCreateBranch : MemoryStore -> Repo -> String -> String -> @result.Result Unit GitError with { Mut }
+pub fn memoryCreateBranch store repo name oid =
+  if not (isValidRefName name) then @result.Err (InvalidRef ("invalid branch name: " ++ name))
+  else
+    match getMemRepo store repo.gitDir with
+      | @result.Err err -> @result.Err err
+      | @result.Ok st ->
+        let next = MemRepoState {
+          repo = st.repo,
+          headRef = st.headRef,
+          headOid = st.headOid,
+          isDetached = st.isDetached,
+          worktree = st.worktree,
+          index = st.index,
+          branches = @map.set st.branches name oid,
+          tags = st.tags,
+          commits = st.commits,
+          config = st.config,
+          worktrees = st.worktrees
+        }
+        let _ = putMemRepo store next
+        @result.Ok ()
+
+pub fn memoryCreateTag : MemoryStore -> Repo -> String -> String -> @result.Result Unit GitError with { Mut }
+pub fn memoryCreateTag store repo name oid =
+  if not (isValidRefName name) then @result.Err (InvalidRef ("invalid tag name: " ++ name))
+  else
+    match getMemRepo store repo.gitDir with
+      | @result.Err err -> @result.Err err
+      | @result.Ok st ->
+        let next = MemRepoState {
+          repo = st.repo,
+          headRef = st.headRef,
+          headOid = st.headOid,
+          isDetached = st.isDetached,
+          worktree = st.worktree,
+          index = st.index,
+          branches = st.branches,
+          tags = @map.set st.tags name oid,
+          commits = st.commits,
+          config = st.config,
+          worktrees = st.worktrees
+        }
+        let _ = putMemRepo store next
+        @result.Ok ()
+
+pub fn memoryAddWorktree : MemoryStore -> Repo -> WorktreeInfo -> @result.Result Unit GitError with { Mut }
+pub fn memoryAddWorktree store repo wt =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st ->
+      let next = MemRepoState {
+        repo = st.repo,
+        headRef = st.headRef,
+        headOid = st.headOid,
+        isDetached = st.isDetached,
+        worktree = st.worktree,
+        index = st.index,
+        branches = st.branches,
+        tags = st.tags,
+        commits = st.commits,
+        config = st.config,
+        worktrees = @array.push st.worktrees wt
+      }
+      let _ = putMemRepo store next
+      @result.Ok ()
+
+fn memHeadTree : MemRepoState -> Map String String
+fn memHeadTree st =
+  if @str.len st.headOid == 0 then @map.empty ()
+  else
+    match @map.getOpt st.commits st.headOid with
+      | @option.Some c -> c.tree
+      | @option.None -> @map.empty ()
+
+fn memIsPathIgnored : MemRepoState -> String -> Bool
+fn memIsPathIgnored st relPath =
+  match @map.getOpt st.worktree ".gitignore" with
+    | @option.None -> false
+    | @option.Some text ->
+      let rules =
+        @glob.parseGitignore text
+          |> catch | @glob.GlobError { message = _ } -> @glob.emptyGitignoreRules ()
+      @glob.isIgnored rules relPath false
+
+fn memResolveRev : MemRepoState -> String -> @result.Result String GitError
+fn memResolveRev st spec =
+  if @str.len spec == 0 then @result.Err (InvalidRef "revision spec must not be empty")
+  else if spec == "HEAD" then
+    if @str.len st.headOid == 0 then @result.Err (ObjectNotFound "HEAD is unborn")
+    else @result.Ok st.headOid
+  else if @map.has st.commits spec then
+    @result.Ok spec
+  else
+    match @map.getOpt st.branches spec with
+      | @option.Some oid -> @result.Ok oid
+      | @option.None ->
+        match @map.getOpt st.tags spec with
+          | @option.Some oid -> @result.Ok oid
+          | @option.None ->
+            if @str.startsWith spec "refs/heads/" then
+              let short = @str.sliceClamped spec 11 (@str.len spec)
+              match @map.getOpt st.branches short with
+                | @option.Some oid -> @result.Ok oid
+                | @option.None -> @result.Err (ObjectNotFound ("ref not found: " ++ spec))
+            else if @str.startsWith spec "refs/tags/" then
+              let short = @str.sliceClamped spec 10 (@str.len spec)
+              match @map.getOpt st.tags short with
+                | @option.Some oid -> @result.Ok oid
+                | @option.None -> @result.Err (ObjectNotFound ("ref not found: " ++ spec))
+            else
+              @result.Err (ObjectNotFound ("revision not found: " ++ spec))
+
+fn memHead : MemoryStore -> Repo -> @result.Result HeadInfo GitError with { Mut }
+fn memHead store repo =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st ->
+      @result.Ok (HeadInfo {
+        isDetached = st.isDetached,
+        isUnborn = @str.len st.headOid == 0,
+        refName = if st.isDetached then "" else st.headRef,
+        oid = st.headOid
+      })
+
+fn memRevParse : MemoryStore -> Repo -> String -> @result.Result String GitError with { Mut }
+fn memRevParse store repo spec =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st -> memResolveRev st spec
+
+fn appendRefMapLoop : List String -> Int -> Int -> Map String String -> String -> RefKind -> String -> MutableArray RefInfo -> Unit with { Mut }
+fn appendRefMapLoop ks i n m prefix kind headRef out =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let full = prefix ++ k
+    let oid = @map.getOr m k ""
+    let _ = @mutableArray.push out (RefInfo {
+      name = full,
+      shortName = k,
+      kind = kind,
+      oid = oid,
+      target = "",
+      isHead = full == headRef
+    })
+    appendRefMapLoop ks (i + 1) n m prefix kind headRef out
+
+fn memRefs : MemoryStore -> Repo -> @result.Result (Array RefInfo) GitError with { Mut }
+fn memRefs store repo =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st ->
+      let res =
+        @mut.withLocalMut (\() ->
+          let out = @mutableArray.new ()
+          let bks = @map.keys st.branches
+          let tks = @map.keys st.tags
+          let _ = appendRefMapLoop bks 0 (@list.len bks) st.branches "refs/heads/" LocalBranch st.headRef out
+          let _ = appendRefMapLoop tks 0 (@list.len tks) st.tags "refs/tags/" Tag st.headRef out
+          let arr = @mutableArray.toArray out
+          let _ = @mutableArray.clear out
+          arr)
+      @result.Ok res
+
+fn collectKeysLoop : List String -> Int -> Int -> MutableSet String -> Unit with { Mut }
+fn collectKeysLoop ks i n dst =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let _ = @mutableSet.add dst (@list.at ks i)
+    collectKeysLoop ks (i + 1) n dst
+
+fn memStatusLoop : List String -> Int -> Int -> MemRepoState -> Map String String -> MutableArray StatusEntry -> Unit with { Mut }
+fn memStatusLoop paths i n st headTree out =
+  if i < 0 || i >= n || i >= @list.len paths then ()
+  else
+    let p = @list.at paths i
+    let inHead = @map.getOpt headTree p
+    let inIdx = @map.getOpt st.index p
+    let inWt = @map.getOpt st.worktree p
+    let idxState =
+      match (inHead, inIdx) with
+        | (@option.None, @option.Some _) -> Added
+        | (@option.Some _, @option.None) -> Deleted
+        | (@option.Some h, @option.Some ix) -> if h == ix then Unchanged else Modified
+        | (@option.None, @option.None) -> Unchanged
+    let wtState =
+      match (inIdx, inWt) with
+        | (@option.None, @option.Some _) -> if memIsPathIgnored st p then Ignored else Untracked
+        | (@option.Some _, @option.None) -> Deleted
+        | (@option.Some ix, @option.Some wt) -> if ix == wt then Unchanged else Modified
+        | (@option.None, @option.None) -> Unchanged
+    let skip =
+      match (idxState, wtState) with
+        | (Unchanged, Unchanged) -> true
+        | (_, Ignored) -> true
+        | _ -> false
+    let _ =
+      if not skip then
+        @mutableArray.push out (StatusEntry { path = p, oldPath = "", indexState = idxState, worktreeState = wtState })
+      else ()
+    memStatusLoop paths (i + 1) n st headTree out
+
+fn memStatus : MemoryStore -> Repo -> @result.Result (Array StatusEntry) GitError with { Mut }
+fn memStatus store repo =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st ->
+      if st.repo.isBare then @result.Err (Unsupported "status requires a working tree (bare repository)")
+      else
+        let headTree = memHeadTree st
+        let res =
+          @mut.withLocalMut (\() ->
+            let allKeys : MutableSet String = @mutableSet.new ()
+            let hks = @map.keys headTree
+            let iks = @map.keys st.index
+            let wks = @map.keys st.worktree
+            let _ = collectKeysLoop hks 0 (@list.len hks) allKeys
+            let _ = collectKeysLoop iks 0 (@list.len iks) allKeys
+            let _ = collectKeysLoop wks 0 (@list.len wks) allKeys
+            let paths = @set.toList (@mutableSet.toSet allKeys)
+            let out = @mutableArray.new ()
+            let _ = memStatusLoop paths 0 (@list.len paths) st headTree out
+            let arr = @mutableArray.toArray out
+            let _ = @mutableArray.clear out
+            arr)
+        @result.Ok res
+
+fn memDiffMapsLoop : List String -> Int -> Int -> Map String String -> Map String String -> MutableArray DiffFile -> Unit with { Mut }
+fn memDiffMapsLoop paths i n oldMap newMap out =
+  if i < 0 || i >= n || i >= @list.len paths then ()
+  else
+    let p = @list.at paths i
+    let o = @map.getOpt oldMap p
+    let nv = @map.getOpt newMap p
+    let _ =
+      match (o, nv) with
+        | (@option.None, @option.Some b) ->
+          @mutableArray.push out (DiffFile { oldPath = p, newPath = p, status = DiffAdded, isBinary = false, hunks = computeLineHunks "" b })
+        | (@option.Some a, @option.None) ->
+          @mutableArray.push out (DiffFile { oldPath = p, newPath = p, status = DiffDeleted, isBinary = false, hunks = computeLineHunks a "" })
+        | (@option.Some a, @option.Some b) ->
+          if a != b then
+            @mutableArray.push out (DiffFile { oldPath = p, newPath = p, status = DiffModified, isBinary = false, hunks = computeLineHunks a b })
+          else ()
+        | (@option.None, @option.None) -> ()
+    memDiffMapsLoop paths (i + 1) n oldMap newMap out
+
+fn memDiffMaps : Map String String -> Map String String -> Array DiffFile
+fn memDiffMaps oldMap newMap =
+  @mut.withLocalMut (\() ->
+    let allKeys : MutableSet String = @mutableSet.new ()
+    let oks = @map.keys oldMap
+    let nks = @map.keys newMap
+    let _ = collectKeysLoop oks 0 (@list.len oks) allKeys
+    let _ = collectKeysLoop nks 0 (@list.len nks) allKeys
+    let paths = @set.toList (@mutableSet.toSet allKeys)
+    let out = @mutableArray.new ()
+    let _ = memDiffMapsLoop paths 0 (@list.len paths) oldMap newMap out
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    res)
+
+fn memDiff : MemoryStore -> Repo -> DiffScope -> @result.Result (Array DiffFile) GitError with { Mut }
+fn memDiff store repo scope =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st ->
+      match scope with
+        | HeadToIndex -> @result.Ok (memDiffMaps (memHeadTree st) st.index)
+        | IndexToWorktree ->
+          if st.repo.isBare then @result.Err (Unsupported "worktree diff requires a working tree")
+          else
+            let filtered =
+              @mut.withLocalMut (\() ->
+                let dst : MutableMap String String = @mutableMap.new ()
+                let iks = @map.keys st.index
+                let _ = copyMatchingWtLoop iks 0 (@list.len iks) st.worktree dst
+                @mutableMap.toMap dst)
+            @result.Ok (memDiffMaps st.index filtered)
+        | TreeToTree oldRef newRef ->
+          let oldTreeRes =
+            if @str.len oldRef == 0 then @result.Ok (@map.empty ())
+            else
+              match memResolveRev st oldRef with
+                | @result.Err e -> @result.Err e
+                | @result.Ok oid ->
+                  match @map.getOpt st.commits oid with
+                    | @option.Some c -> @result.Ok c.tree
+                    | @option.None -> @result.Err (ObjectNotFound ("commit not found: " ++ oldRef))
+          match oldTreeRes with
+            | @result.Err e -> @result.Err e
+            | @result.Ok oldTree ->
+              let newTreeRes =
+                if @str.len newRef == 0 then @result.Ok (@map.empty ())
+                else
+                  match memResolveRev st newRef with
+                    | @result.Err e -> @result.Err e
+                    | @result.Ok oid ->
+                      match @map.getOpt st.commits oid with
+                        | @option.Some c -> @result.Ok c.tree
+                        | @option.None -> @result.Err (ObjectNotFound ("commit not found: " ++ newRef))
+              match newTreeRes with
+                | @result.Err e -> @result.Err e
+                | @result.Ok newTree -> @result.Ok (memDiffMaps oldTree newTree)
+
+fn copyMatchingWtLoop : List String -> Int -> Int -> Map String String -> MutableMap String String -> Unit with { Mut }
+fn copyMatchingWtLoop ks i n wt dst =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let _ =
+      match @map.getOpt wt k with
+        | @option.Some v -> @mutableMap.set dst k v
+        | @option.None -> ()
+    copyMatchingWtLoop ks (i + 1) n wt dst
+
+fn memLogLoop : Map String MemCommit -> String -> Int -> MutableArray CommitInfo -> Unit with { Mut }
+fn memLogLoop commits oid rem out =
+  if @str.len oid == 0 || rem == 0 then ()
+  else
+    match @map.getOpt commits oid with
+      | @option.None -> ()
+      | @option.Some c ->
+        let _ = @mutableArray.push out c.info
+        let nextParent = if @array.len c.info.parents > 0 then @array.at c.info.parents 0 else ""
+        let nextRem = if rem > 0 then rem - 1 else rem
+        memLogLoop commits nextParent nextRem out
+
+fn memLog : MemoryStore -> Repo -> LogOptions -> @result.Result (Array CommitInfo) GitError with { Mut }
+fn memLog store repo opts =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st ->
+      let refSpec = if @str.len opts.startRef == 0 then "HEAD" else opts.startRef
+      if refSpec == "HEAD" && @str.len st.headOid == 0 then
+        @result.Ok (@array.empty ())
+      else
+        match memResolveRev st refSpec with
+          | @result.Err err -> @result.Err err
+          | @result.Ok startOid ->
+            let limit = if opts.maxCount <= 0 then (-1) else opts.maxCount
+            let res =
+              @mut.withLocalMut (\() ->
+                let out = @mutableArray.new ()
+                let _ = memLogLoop st.commits startOid limit out
+                let arr = @mutableArray.toArray out
+                let _ = @mutableArray.clear out
+                arr)
+            @result.Ok res
+
+fn memReadBlob : MemoryStore -> Repo -> String -> @result.Result @bytes.Bytes GitError with { Mut }
+fn memReadBlob store repo spec =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st ->
+      let colon = @bytes.indexOfByteStr spec 58
+      if colon <= 0 then @result.Err (ObjectNotFound ("blob spec must be <rev>:<path>: " ++ spec))
+      else
+        let rev = @str.sliceClamped spec 0 colon
+        let path = @str.sliceClamped spec (colon + 1) (@str.len spec)
+        match memResolveRev st rev with
+          | @result.Err err -> @result.Err err
+          | @result.Ok oid ->
+            match @map.getOpt st.commits oid with
+              | @option.None -> @result.Err (ObjectNotFound ("commit not found: " ++ rev))
+              | @option.Some c ->
+                match @map.getOpt c.tree path with
+                  | @option.None -> @result.Err (ObjectNotFound ("path not found in tree: " ++ path))
+                  | @option.Some content -> @result.Ok (@bytes.fromString content)
+
+fn memListTreeLoop : List String -> Int -> Int -> Map String String -> MutableArray TreeEntry -> Unit with { Mut }
+fn memListTreeLoop ks i n tree out =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let p = @list.at ks i
+    let _ = @mutableArray.push out (TreeEntry {
+      name = p,
+      path = p,
+      oid = padHex40 (@int.toString (i + 1)),
+      mode = 33188,
+      kind = BlobKind
+    })
+    memListTreeLoop ks (i + 1) n tree out
+
+fn memListTree : MemoryStore -> Repo -> String -> @result.Result (Array TreeEntry) GitError with { Mut }
+fn memListTree store repo spec =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st ->
+      let target = if @str.len spec == 0 then "HEAD" else spec
+      match memResolveRev st target with
+        | @result.Err err -> @result.Err err
+        | @result.Ok oid ->
+          match @map.getOpt st.commits oid with
+            | @option.None -> @result.Err (ObjectNotFound ("tree not found: " ++ target))
+            | @option.Some c ->
+              let ks = @map.keys c.tree
+              let res =
+                @mut.withLocalMut (\() ->
+                  let out = @mutableArray.withCapacity (@list.len ks)
+                  let _ = memListTreeLoop ks 0 (@list.len ks) c.tree out
+                  let arr = @mutableArray.toArray out
+                  let _ = @mutableArray.clear out
+                  arr)
+              @result.Ok res
+
+fn memReadCommit : MemoryStore -> Repo -> String -> @result.Result CommitInfo GitError with { Mut }
+fn memReadCommit store repo spec =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st ->
+      match memResolveRev st spec with
+        | @result.Err err -> @result.Err err
+        | @result.Ok oid ->
+          match @map.getOpt st.commits oid with
+            | @option.Some c -> @result.Ok c.info
+            | @option.None -> @result.Err (ObjectNotFound ("commit not found: " ++ spec))
+
+fn memStageLoop : Array String -> Int -> Int -> Map String String -> Map String String -> @result.Result (Map String String) GitError
+fn memStageLoop paths i n wt idx =
+  if i < 0 || i >= n || i >= @array.len paths then @result.Ok idx
+  else
+    let p = @array.at paths i
+    if @str.len p == 0 || @str.startsWith p "/" || @str.contains p ".." then
+      @result.Err (InvalidRef ("invalid repository-relative path: " ++ p))
+    else
+      match @map.getOpt wt p with
+        | @option.Some content -> memStageLoop paths (i + 1) n wt (@map.set idx p content)
+        | @option.None ->
+          if @map.has idx p then memStageLoop paths (i + 1) n wt (@map.remove idx p)
+          else @result.Err (ObjectNotFound ("path not found: " ++ p))
+
+fn memStage : MemoryStore -> Repo -> Array String -> @result.Result Unit GitError with { Mut }
+fn memStage store repo paths =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st ->
+      if st.repo.isBare then @result.Err (Unsupported "stage requires a working tree (bare repository)")
+      else
+        match memStageLoop paths 0 (@array.len paths) st.worktree st.index with
+          | @result.Err err -> @result.Err err
+          | @result.Ok nextIdx ->
+            let _ = putMemRepo store (MemRepoState {
+              repo = st.repo,
+              headRef = st.headRef,
+              headOid = st.headOid,
+              isDetached = st.isDetached,
+              worktree = st.worktree,
+              index = nextIdx,
+              branches = st.branches,
+              tags = st.tags,
+              commits = st.commits,
+              config = st.config,
+              worktrees = st.worktrees
+            })
+            @result.Ok ()
+
+fn memUnstageLoop : Array String -> Int -> Int -> Map String String -> Map String String -> Map String String
+fn memUnstageLoop paths i n headTree idx =
+  if i < 0 || i >= n || i >= @array.len paths then idx
+  else
+    let p = @array.at paths i
+    let next =
+      match @map.getOpt headTree p with
+        | @option.Some h -> @map.set idx p h
+        | @option.None -> @map.remove idx p
+    memUnstageLoop paths (i + 1) n headTree next
+
+fn memUnstage : MemoryStore -> Repo -> Array String -> @result.Result Unit GitError with { Mut }
+fn memUnstage store repo paths =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st ->
+      if st.repo.isBare then @result.Err (Unsupported "unstage requires a working tree (bare repository)")
+      else
+        let nextIdx = memUnstageLoop paths 0 (@array.len paths) (memHeadTree st) st.index
+        let _ = putMemRepo store (MemRepoState {
+          repo = st.repo,
+          headRef = st.headRef,
+          headOid = st.headOid,
+          isDetached = st.isDetached,
+          worktree = st.worktree,
+          index = nextIdx,
+          branches = st.branches,
+          tags = st.tags,
+          commits = st.commits,
+          config = st.config,
+          worktrees = st.worktrees
+        })
+        @result.Ok ()
+
+fn memCommit : MemoryStore -> Repo -> CommitRequest -> @result.Result String GitError with { Mut }
+fn memCommit store repo req =
+  if @str.len (@str.trim req.message) == 0 then
+    @result.Err (InvalidRef "commit message must not be empty")
+  else
+    match getMemRepo store repo.gitDir with
+      | @result.Err err -> @result.Err err
+      | @result.Ok st ->
+        let authorName =
+          if @str.len req.authorName > 0 then req.authorName
+          else @map.getOr st.config "user.name" ""
+        let authorEmail =
+          if @str.len req.authorEmail > 0 then req.authorEmail
+          else @map.getOr st.config "user.email" ""
+        if @str.len authorName == 0 || @str.len authorEmail == 0 then
+          @result.Err (InvalidRef "missing author name or email")
+        else if @map.len st.index == 0 && @str.len st.headOid == 0 then
+          @result.Err (DirtyWorktree "nothing staged to commit")
+        else
+          let oid = nextOid store
+          let treeOid = nextOid store
+          let cName = if @str.len req.committerName > 0 then req.committerName else authorName
+          let cEmail = if @str.len req.committerEmail > 0 then req.committerEmail else authorEmail
+          let parents = if @str.len st.headOid == 0 then @array.empty () else @array.fromList [st.headOid]
+          let lines = @str.split req.message "\n"
+          let summary = if @list.len lines > 0 then @list.at lines 0 else req.message
+          let author = Signature { name = authorName, email = authorEmail, timestamp = req.timestamp, tzOffsetMinutes = req.tzOffsetMinutes }
+          let committer = Signature { name = cName, email = cEmail, timestamp = req.timestamp, tzOffsetMinutes = req.tzOffsetMinutes }
+          let info = CommitInfo { oid = oid, treeOid = treeOid, parents = parents, author = author, committer = committer, message = req.message, summary = summary }
+          let branchShort =
+            if @str.startsWith st.headRef "refs/heads/" then
+              @str.sliceClamped st.headRef 11 (@str.len st.headRef)
+            else st.headRef
+          let nextBranches =
+            if st.isDetached then st.branches else @map.set st.branches branchShort oid
+          let _ = putMemRepo store (MemRepoState {
+            repo = st.repo,
+            headRef = st.headRef,
+            headOid = oid,
+            isDetached = st.isDetached,
+            worktree = st.worktree,
+            index = st.index,
+            branches = nextBranches,
+            tags = st.tags,
+            commits = @map.set st.commits oid (MemCommit { info = info, tree = st.index }),
+            config = st.config,
+            worktrees = st.worktrees
+          })
+          @result.Ok oid
+
+fn memWorktrees : MemoryStore -> Repo -> @result.Result (Array WorktreeInfo) GitError with { Mut }
+fn memWorktrees store repo =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st -> @result.Ok st.worktrees
+
+fn memIsIgnored : MemoryStore -> Repo -> String -> @result.Result Bool GitError with { Mut }
+fn memIsIgnored store repo relPath =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st ->
+      if st.repo.isBare then @result.Err (Unsupported "isIgnored requires a working tree")
+      else @result.Ok (memIsPathIgnored st relPath)
+
+fn memConfigGet : MemoryStore -> Repo -> String -> @result.Result (@option.Option String) GitError with { Mut }
+fn memConfigGet store repo key =
+  match getMemRepo store repo.gitDir with
+    | @result.Err err -> @result.Err err
+    | @result.Ok st -> @result.Ok (@map.getOpt st.config key)
+
+pub scoped layer LayerMemory : Git with { Mut } = {
+  acquire = memoryStoreNew (),
+  release = \store -> memoryStoreClear store,
+  make = \store -> {
+    init = \path isBare -> memInit store path isBare,
+    discover = \path -> memDiscover store path,
+    open = \path -> memOpen store path,
+    head = \repo -> memHead store repo,
+    revParse = \repo spec -> memRevParse store repo spec,
+    refs = \repo -> memRefs store repo,
+    status = \repo -> memStatus store repo,
+    diff = \repo scope -> memDiff store repo scope,
+    log = \repo opts -> memLog store repo opts,
+    readBlob = \repo spec -> memReadBlob store repo spec,
+    listTree = \repo spec -> memListTree store repo spec,
+    readCommit = \repo spec -> memReadCommit store repo spec,
+    stage = \repo paths -> memStage store repo paths,
+    unstage = \repo paths -> memUnstage store repo paths,
+    commit = \repo req -> memCommit store repo req,
+    worktrees = \repo -> memWorktrees store repo,
+    isIgnored = \repo relPath -> memIsIgnored store repo relPath,
+    configGet = \repo key -> memConfigGet store repo key,
+    lsRemote = \_ -> @result.Err (Unsupported "lsRemote is not supported in LayerMemory"),
+    fetch = \_ _ -> @result.Err (Unsupported "fetch is not supported in LayerMemory"),
+    clone = \_ _ -> @result.Err (Unsupported "clone is not supported in LayerMemory"),
+    push = \_ _ _ -> @result.Err (Unsupported "push is not supported in LayerMemory"),
+    rebase = \_ _ -> @result.Err (Unsupported "rebase is not supported in LayerMemory"),
+    merge = \_ _ -> @result.Err (Unsupported "merge is not supported in LayerMemory"),
+    stash = \_ _ -> @result.Err (Unsupported "stash is not supported in LayerMemory")
+  }
+}
+
+pub capability MemoryStoreConfig {
+  store : Unit -> MemoryStore ! Never
+}
+
+pub layer LayerMemoryShared : Git with { MemoryStoreConfig, Mut } = {
+  init = \path isBare -> memInit (MemoryStoreConfig.store ()) path isBare,
+  discover = \path -> memDiscover (MemoryStoreConfig.store ()) path,
+  open = \path -> memOpen (MemoryStoreConfig.store ()) path,
+  head = \repo -> memHead (MemoryStoreConfig.store ()) repo,
+  revParse = \repo spec -> memRevParse (MemoryStoreConfig.store ()) repo spec,
+  refs = \repo -> memRefs (MemoryStoreConfig.store ()) repo,
+  status = \repo -> memStatus (MemoryStoreConfig.store ()) repo,
+  diff = \repo scope -> memDiff (MemoryStoreConfig.store ()) repo scope,
+  log = \repo opts -> memLog (MemoryStoreConfig.store ()) repo opts,
+  readBlob = \repo spec -> memReadBlob (MemoryStoreConfig.store ()) repo spec,
+  listTree = \repo spec -> memListTree (MemoryStoreConfig.store ()) repo spec,
+  readCommit = \repo spec -> memReadCommit (MemoryStoreConfig.store ()) repo spec,
+  stage = \repo paths -> memStage (MemoryStoreConfig.store ()) repo paths,
+  unstage = \repo paths -> memUnstage (MemoryStoreConfig.store ()) repo paths,
+  commit = \repo req -> memCommit (MemoryStoreConfig.store ()) repo req,
+  worktrees = \repo -> memWorktrees (MemoryStoreConfig.store ()) repo,
+  isIgnored = \repo relPath -> memIsIgnored (MemoryStoreConfig.store ()) repo relPath,
+  configGet = \repo key -> memConfigGet (MemoryStoreConfig.store ()) repo key,
+  lsRemote = \_ -> @result.Err (Unsupported "lsRemote is not supported in LayerMemory"),
+  fetch = \_ _ -> @result.Err (Unsupported "fetch is not supported in LayerMemory"),
+  clone = \_ _ -> @result.Err (Unsupported "clone is not supported in LayerMemory"),
+  push = \_ _ _ -> @result.Err (Unsupported "push is not supported in LayerMemory"),
+  rebase = \_ _ -> @result.Err (Unsupported "rebase is not supported in LayerMemory"),
+  merge = \_ _ -> @result.Err (Unsupported "merge is not supported in LayerMemory"),
+  stash = \_ _ -> @result.Err (Unsupported "stash is not supported in LayerMemory")
+}

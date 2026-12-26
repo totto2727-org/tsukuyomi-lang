@@ -1,0 +1,402 @@
+-- Native-only length-delimited binary wire codec for tky-git-bridge (zero Array Int round-trips).
+
+fn binPutBool : MutableBuffer -> Bool -> Unit with { Mut }
+fn binPutBool b v =
+  @mutableBuffer.pushByte b (if v then 1 else 0)
+
+fn binPutU32 : MutableBuffer -> Int -> Unit with { Mut }
+fn binPutU32 b v =
+  let u0 = v % 256
+  let q0 = v / 256
+  let u1 = q0 % 256
+  let q1 = q0 / 256
+  let u2 = q1 % 256
+  let u3 = (q1 / 256) % 256
+  let _ = @mutableBuffer.pushByte b u0
+  let _ = @mutableBuffer.pushByte b u1
+  let _ = @mutableBuffer.pushByte b u2
+  @mutableBuffer.pushByte b u3
+
+fn binPutU64 : MutableBuffer -> Int -> Unit with { Mut }
+fn binPutU64 b v =
+  let lo = v % 4294967296
+  let hi = v / 4294967296
+  let _ = binPutU32 b lo
+  binPutU32 b hi
+
+fn binPutI64Signed : MutableBuffer -> Int -> Unit with { Mut }
+fn binPutI64Signed b v =
+  if v < 0 then
+    let _ = @mutableBuffer.pushByte b 1
+    binPutU64 b (0 - v)
+  else
+    let _ = @mutableBuffer.pushByte b 0
+    binPutU64 b v
+
+fn binPutStr : MutableBuffer -> String -> Unit with { Mut }
+fn binPutStr b s =
+  let n = @str.len s
+  let _ = binPutU32 b n
+  if n > 0 then @mutableBuffer.pushStr b s else ()
+
+fn binPutStrArrayLoop : MutableBuffer -> Array String -> Int -> Int -> Unit with { Mut }
+fn binPutStrArrayLoop b items i n =
+  if i < 0 || i >= n || i >= @array.len items then ()
+  else
+    let _ = binPutStr b (@array.at items i)
+    binPutStrArrayLoop b items (i + 1) n
+
+fn binPutStrArray : MutableBuffer -> Array String -> Unit with { Mut }
+fn binPutStrArray b items =
+  let n = @array.len items
+  let _ = binPutU32 b n
+  binPutStrArrayLoop b items 0 n
+
+fn binStartReq : Int -> Int -> MutableBuffer with { Mut }
+fn binStartReq op cap =
+  let b = @mutableBuffer.withCapacity cap
+  let _ = @mutableBuffer.pushByte b 1
+  let _ = @mutableBuffer.pushByte b op
+  b
+
+fn binReadU8 : MutableBuffer -> Int -> Int with { Mut }
+fn binReadU8 b off =
+  if off < 0 || off >= @mutableBuffer.len b then 0
+  else @mutableBuffer.at b off
+
+fn binReadBool : MutableBuffer -> Int -> (Bool, Int) with { Mut }
+fn binReadBool b off =
+  (binReadU8 b off != 0, off + 1)
+
+fn binReadU32 : MutableBuffer -> Int -> (Int, Int) with { Mut }
+fn binReadU32 b off =
+  if off < 0 || off + 4 > @mutableBuffer.len b then (0, -1)
+  else
+    let v =
+      @mutableBuffer.at b off +
+      @mutableBuffer.at b (off + 1) * 256 +
+      @mutableBuffer.at b (off + 2) * 65536 +
+      @mutableBuffer.at b (off + 3) * 16777216
+    (v, off + 4)
+
+fn binReadU64 : MutableBuffer -> Int -> (Int, Int) with { Mut }
+fn binReadU64 b off =
+  let (lo, p1) = binReadU32 b off
+  if p1 < 0 then (0, -1)
+  else
+    let (hi, p2) = binReadU32 b p1
+    if p2 < 0 then (0, -1)
+    else (lo + hi * 4294967296, p2)
+
+fn binReadI64Signed : MutableBuffer -> Int -> (Int, Int) with { Mut }
+fn binReadI64Signed b off =
+  if off < 0 || off >= @mutableBuffer.len b then (0, -1)
+  else
+    let sign = @mutableBuffer.at b off
+    let (mag, p1) = binReadU64 b (off + 1)
+    if p1 < 0 then (0, -1)
+    else if sign == 1 then (0 - mag, p1)
+    else (mag, p1)
+
+fn binReadStr : MutableBuffer -> Int -> (String, Int) with { Mut }
+fn binReadStr b off =
+  let (len, p1) = binReadU32 b off
+  if p1 < 0 || len < 0 || p1 + len > @mutableBuffer.len b then ("", -1)
+  else if len == 0 then ("", p1)
+  else (@mutableBuffer.sliceClamped b p1 (p1 + len), p1 + len)
+
+fn binReadStrArrayLoop : MutableBuffer -> Int -> Int -> MutableArray String -> (Array String, Int) with { Mut }
+fn binReadStrArrayLoop b rem pos out =
+  if rem <= 0 then
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    (res, pos)
+  else
+    let (s, p1) = binReadStr b pos
+    if p1 < 0 then
+      let _ = @mutableArray.clear out
+      (@array.empty (), -1)
+    else
+      let _ = @mutableArray.push out s
+      binReadStrArrayLoop b (rem - 1) p1 out
+
+fn binReadStrArray : MutableBuffer -> Int -> (Array String, Int) with { Mut }
+fn binReadStrArray b off =
+  let (n, p1) = binReadU32 b off
+  if p1 < 0 || n < 0 then (@array.empty (), -1)
+  else
+    let out = @mutableArray.withCapacity n
+    binReadStrArrayLoop b n p1 out
+
+fn decodeBinErrKind : Int -> String -> GitError
+fn decodeBinErrKind code msg =
+  let text = if @str.len msg > 0 then msg else "git bridge operation failed"
+  match code with
+    | 1 -> NotARepository text
+    | 2 -> InvalidRef text
+    | 3 -> ObjectNotFound text
+    | 4 -> DirtyWorktree text
+    | 5 -> Conflict text
+    | 7 -> Transport text
+    | 8 -> Unsupported text
+    | 9 -> HostUnavailable text
+    | _ -> Io text
+
+fn binCheckHeader : MutableBuffer -> @result.Result Int GitError with { Mut }
+fn binCheckHeader resp =
+  if @mutableBuffer.len resp < 1 then
+    @result.Err (Io "empty git bridge response")
+  else if @mutableBuffer.at resp 0 == 1 then
+    @result.Ok 1
+  else
+    let code = binReadU8 resp 1
+    let (msg, _) = binReadStr resp 2
+    @result.Err (decodeBinErrKind code msg)
+
+fn binReadRepo : MutableBuffer -> Int -> @result.Result Repo GitError with { Mut }
+fn binReadRepo resp off =
+  let (gitDir, p1) = binReadStr resp off
+  let (workDir, p2) = binReadStr resp p1
+  let (isBare, _) = binReadBool resp p2
+  if p2 < 0 then @result.Err (Io "truncated Repo response")
+  else @result.Ok (Repo { gitDir = gitDir, workDir = workDir, isBare = isBare })
+
+fn binReadHead : MutableBuffer -> Int -> @result.Result HeadInfo GitError with { Mut }
+fn binReadHead resp off =
+  let (isDetached, p1) = binReadBool resp off
+  let (isUnborn, p2) = binReadBool resp p1
+  let (refName, p3) = binReadStr resp p2
+  let (oid, p4) = binReadStr resp p3
+  if p4 < 0 then @result.Err (Io "truncated HeadInfo response")
+  else @result.Ok (HeadInfo { isDetached = isDetached, isUnborn = isUnborn, refName = refName, oid = oid })
+
+fn decodeRefKindCode : Int -> RefKind
+fn decodeRefKindCode c =
+  match c with
+    | 0 -> LocalBranch
+    | 1 -> RemoteBranch
+    | 2 -> Tag
+    | 3 -> Symbolic
+    | _ -> OtherRef
+
+fn binReadRefsLoop : MutableBuffer -> Int -> Int -> MutableArray RefInfo -> @result.Result (Array RefInfo) GitError with { Mut }
+fn binReadRefsLoop resp rem pos out =
+  if rem <= 0 then
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    @result.Ok res
+  else
+    let (name, p1) = binReadStr resp pos
+    let (shortName, p2) = binReadStr resp p1
+    let kind = decodeRefKindCode (binReadU8 resp p2)
+    let (oid, p3) = binReadStr resp (p2 + 1)
+    let (target, p4) = binReadStr resp p3
+    let (isHead, p5) = binReadBool resp p4
+    if p5 < 0 then
+      let _ = @mutableArray.clear out
+      @result.Err (Io "truncated RefInfo response")
+    else
+      let _ = @mutableArray.push out (RefInfo { name = name, shortName = shortName, kind = kind, oid = oid, target = target, isHead = isHead })
+      binReadRefsLoop resp (rem - 1) p5 out
+
+fn decodeStatusCode : Int -> StatusState
+fn decodeStatusCode c =
+  match c with
+    | 0 -> Untracked
+    | 1 -> Ignored
+    | 2 -> Added
+    | 3 -> Modified
+    | 4 -> Deleted
+    | 5 -> Renamed
+    | 6 -> TypeChanged
+    | 7 -> Conflicted
+    | _ -> Unchanged
+
+fn binReadStatusLoop : MutableBuffer -> Int -> Int -> MutableArray StatusEntry -> @result.Result (Array StatusEntry) GitError with { Mut }
+fn binReadStatusLoop resp rem pos out =
+  if rem <= 0 then
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    @result.Ok res
+  else
+    let (path, p1) = binReadStr resp pos
+    let (oldPath, p2) = binReadStr resp p1
+    let idx = decodeStatusCode (binReadU8 resp p2)
+    let wt = decodeStatusCode (binReadU8 resp (p2 + 1))
+    if p2 < 0 then
+      let _ = @mutableArray.clear out
+      @result.Err (Io "truncated StatusEntry response")
+    else
+      let _ = @mutableArray.push out (StatusEntry { path = path, oldPath = oldPath, indexState = idx, worktreeState = wt })
+      binReadStatusLoop resp (rem - 1) (p2 + 2) out
+
+fn decodeDiffStatusCode : Int -> DiffStatus
+fn decodeDiffStatusCode c =
+  match c with
+    | 0 -> DiffAdded
+    | 2 -> DiffDeleted
+    | 3 -> DiffRenamed
+    | 4 -> DiffTypeChanged
+    | _ -> DiffModified
+
+fn decodeDiffLineKindCode : Int -> DiffLineKind
+fn decodeDiffLineKindCode c =
+  match c with
+    | 1 -> AddedLine
+    | 2 -> RemovedLine
+    | _ -> ContextLine
+
+fn binReadDiffLinesLoop : MutableBuffer -> Int -> Int -> MutableArray DiffLine -> (Array DiffLine, Int) with { Mut }
+fn binReadDiffLinesLoop resp rem pos out =
+  if rem <= 0 then
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    (res, pos)
+  else
+    let kind = decodeDiffLineKindCode (binReadU8 resp pos)
+    let (content, p1) = binReadStr resp (pos + 1)
+    if p1 < 0 then
+      let _ = @mutableArray.clear out
+      (@array.empty (), -1)
+    else
+      let _ = @mutableArray.push out (DiffLine { kind = kind, content = content })
+      binReadDiffLinesLoop resp (rem - 1) p1 out
+
+fn binReadDiffHunksLoop : MutableBuffer -> Int -> Int -> MutableArray DiffHunk -> (Array DiffHunk, Int) with { Mut }
+fn binReadDiffHunksLoop resp rem pos out =
+  if rem <= 0 then
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    (res, pos)
+  else
+    let (oldStart, p1) = binReadU32 resp pos
+    let (oldLines, p2) = binReadU32 resp p1
+    let (newStart, p3) = binReadU32 resp p2
+    let (newLines, p4) = binReadU32 resp p3
+    let (lCount, p5) = binReadU32 resp p4
+    if p5 < 0 then
+      let _ = @mutableArray.clear out
+      (@array.empty (), -1)
+    else
+      let lOut = @mutableArray.withCapacity lCount
+      let (lines, p6) = binReadDiffLinesLoop resp lCount p5 lOut
+      if p6 < 0 then
+        let _ = @mutableArray.clear out
+        (@array.empty (), -1)
+      else
+        let _ = @mutableArray.push out (DiffHunk { oldStart = oldStart, oldLines = oldLines, newStart = newStart, newLines = newLines, lines = lines })
+        binReadDiffHunksLoop resp (rem - 1) p6 out
+
+fn binReadDiffFilesLoop : MutableBuffer -> Int -> Int -> MutableArray DiffFile -> @result.Result (Array DiffFile) GitError with { Mut }
+fn binReadDiffFilesLoop resp rem pos out =
+  if rem <= 0 then
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    @result.Ok res
+  else
+    let (oldPath, p1) = binReadStr resp pos
+    let (newPath, p2) = binReadStr resp p1
+    let st = decodeDiffStatusCode (binReadU8 resp p2)
+    let (isBin, p3) = binReadBool resp (p2 + 1)
+    let (hCount, p4) = binReadU32 resp p3
+    if p4 < 0 then
+      let _ = @mutableArray.clear out
+      @result.Err (Io "truncated DiffFile response")
+    else
+      let hOut = @mutableArray.withCapacity hCount
+      let (hunks, p5) = binReadDiffHunksLoop resp hCount p4 hOut
+      if p5 < 0 then
+        let _ = @mutableArray.clear out
+        @result.Err (Io "truncated DiffHunk response")
+      else
+        let _ = @mutableArray.push out (DiffFile { oldPath = oldPath, newPath = newPath, status = st, isBinary = isBin, hunks = hunks })
+        binReadDiffFilesLoop resp (rem - 1) p5 out
+
+fn binReadSig : MutableBuffer -> Int -> (Signature, Int) with { Mut }
+fn binReadSig resp off =
+  let (name, p1) = binReadStr resp off
+  let (email, p2) = binReadStr resp p1
+  let (ts, p3) = binReadI64Signed resp p2
+  let (tz, p4) = binReadI64Signed resp p3
+  (Signature { name = name, email = email, timestamp = ts, tzOffsetMinutes = tz }, p4)
+
+fn binReadCommit : MutableBuffer -> Int -> (CommitInfo, Int) with { Mut }
+fn binReadCommit resp off =
+  let (oid, p1) = binReadStr resp off
+  let (treeOid, p2) = binReadStr resp p1
+  let (parents, p3) = binReadStrArray resp p2
+  let (author, p4) = binReadSig resp p3
+  let (committer, p5) = binReadSig resp p4
+  let (message, p6) = binReadStr resp p5
+  let (summary, p7) = binReadStr resp p6
+  (CommitInfo { oid = oid, treeOid = treeOid, parents = parents, author = author, committer = committer, message = message, summary = summary }, p7)
+
+fn binReadCommitsLoop : MutableBuffer -> Int -> Int -> MutableArray CommitInfo -> @result.Result (Array CommitInfo) GitError with { Mut }
+fn binReadCommitsLoop resp rem pos out =
+  if rem <= 0 then
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    @result.Ok res
+  else
+    let (c, p1) = binReadCommit resp pos
+    if p1 < 0 then
+      let _ = @mutableArray.clear out
+      @result.Err (Io "truncated CommitInfo response")
+    else
+      let _ = @mutableArray.push out c
+      binReadCommitsLoop resp (rem - 1) p1 out
+
+fn decodeEntryKindCode : Int -> EntryKind
+fn decodeEntryKindCode c =
+  match c with
+    | 1 -> ExecutableKind
+    | 2 -> SymlinkKind
+    | 3 -> TreeKind
+    | 4 -> SubmoduleKind
+    | _ -> BlobKind
+
+fn binReadTreeLoop : MutableBuffer -> Int -> Int -> MutableArray TreeEntry -> @result.Result (Array TreeEntry) GitError with { Mut }
+fn binReadTreeLoop resp rem pos out =
+  if rem <= 0 then
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    @result.Ok res
+  else
+    let (name, p1) = binReadStr resp pos
+    let (path, p2) = binReadStr resp p1
+    let (oid, p3) = binReadStr resp p2
+    let (mode, p4) = binReadU32 resp p3
+    let kind = decodeEntryKindCode (binReadU8 resp p4)
+    if p4 < 0 then
+      let _ = @mutableArray.clear out
+      @result.Err (Io "truncated TreeEntry response")
+    else
+      let _ = @mutableArray.push out (TreeEntry { name = name, path = path, oid = oid, mode = mode, kind = kind })
+      binReadTreeLoop resp (rem - 1) (p4 + 1) out
+
+fn binReadWorktreesLoop : MutableBuffer -> Int -> Int -> MutableArray WorktreeInfo -> @result.Result (Array WorktreeInfo) GitError with { Mut }
+fn binReadWorktreesLoop resp rem pos out =
+  if rem <= 0 then
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    @result.Ok res
+  else
+    let (name, p1) = binReadStr resp pos
+    let (gitDir, p2) = binReadStr resp p1
+    let (workDir, p3) = binReadStr resp p2
+    let (headOid, p4) = binReadStr resp p3
+    let (headRef, p5) = binReadStr resp p4
+    let (isMain, p6) = binReadBool resp p5
+    let (isBare, p7) = binReadBool resp p6
+    let (isLocked, p8) = binReadBool resp p7
+    let (lockReason, p9) = binReadStr resp p8
+    let (isPrunable, p10) = binReadBool resp p9
+    if p10 < 0 then
+      let _ = @mutableArray.clear out
+      @result.Err (Io "truncated WorktreeInfo response")
+    else
+      let _ = @mutableArray.push out (WorktreeInfo {
+        name = name, gitDir = gitDir, workDir = workDir, headOid = headOid, headRef = headRef,
+        isMain = isMain, isBare = isBare, isLocked = isLocked, lockReason = lockReason, isPrunable = isPrunable
+      })
+      binReadWorktreesLoop resp (rem - 1) p10 out
