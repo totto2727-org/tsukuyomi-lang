@@ -167,6 +167,13 @@ ael.Invariant("std_cli_foundation_contracts") {
     scope = [ref.component("std_cli_foundation")]
 }
 
+ael.Invariant("std_concurrent_thread_safety") {
+    title = "std/concurrent atomic memory ordering, cache-line stripe padding, and deadlock-free locking"
+    statement = "AtomicIntArray backs native storage with 64-byte-aligned C11 _Atomic uint64_t slots using conservative ordering promotion, wrapping arithmetic, and custom Perceus cleanup; ConcurrentMap guards power-of-2 stripes with per-stripe semaphores, isolates counters at 128-byte stride, and acquires stripes in ascending order."
+    category = "safety"
+    scope = [ref.component("std_concurrent")]
+}
+
 # ---- Interfaces ----
 
 ael.Interface("tky_rt_abi") {
@@ -316,6 +323,12 @@ ael.Component("std_cli_foundation") {
     title = "CLI Dogfooding Standard Library Foundation (bytes, term, fs_walk, json)"
     statement = "Provides SIMD-accelerated byte scanning, Effect-native terminal color policy and formatting, hierarchical gitignore and parallel directory walking, and UTF-8 surrogate-pair plus order- and float-preserving JsonDoc/NDJSON parsing."
     preserves = [ref.invariant("std_cli_foundation_contracts")]
+}
+
+ael.Component("std_concurrent") {
+    title = "Thread-Safe Atomic Arrays and Striped Concurrent Maps (std/concurrent)"
+    statement = "Provides C11 <stdatomic.h>-backed AtomicIntArray (with sequential Wasm fallback) and cache-line-padded striped ConcurrentMap with deadlock-free ascending-order snapshots and clears."
+    preserves = [ref.invariant("std_concurrent_thread_safety")]
 }
 
 # ---- States ----
@@ -1500,5 +1513,31 @@ impl.Bind(ref.invariant("std_cli_foundation_contracts")) {
         impl.file("toolchain/std/fs_walk/derived_schema_test.tky", "fs_walk contract tests"),
         impl.file("toolchain/std/term/cli_foundation_pbt_test.tky", "term conformance tests"),
         impl.file("toolchain/std/fs_walk/cli_foundation_pbt_e2e_test.tky", "fs_walk conformance tests"),
+    ]
+}
+
+# ---- Bindings: std/concurrent ----
+
+impl.Bind(ref.component("std_concurrent")) {
+    code = [
+        impl.file("toolchain/crates/tky-runtime/csrc/tky_rt.h", "C11 raw-bytes helpers and <stdatomic.h> AtomicIntArray inline runtime helpers"),
+        impl.file("toolchain/std/concurrent/tky.pkg", "std/concurrent package manifest and target-scoped backend selection"),
+        impl.file("toolchain/std/concurrent/ordering.tky", "MemoryOrder ADT and C11 ordering code mapping"),
+        impl.file("toolchain/std/concurrent/backend_native.tky", "Native C11 <stdatomic.h> AtomicArrayHandle foreign bindings"),
+        impl.file("toolchain/std/concurrent/backend_wasm.tky", "Single-threaded Wasm Array Ref AtomicArrayHandle backend"),
+        impl.file("toolchain/std/concurrent/atomic_array.tky", "Opaque AtomicIntArray API with bounds checks and length clamping"),
+        impl.file("toolchain/std/concurrent/concurrent_map.tky", "Cache-line-padded striped ConcurrentMap with ascending-order snapshots and clears"),
+        impl.file("toolchain/std/concurrent/README.md", "Usage, memory ordering promotion table, design, and Wasm backend notes"),
+    ]
+    verified_by = [
+        impl.file("toolchain/std/concurrent/concurrent_test.tky", "AtomicIntArray and ConcurrentMap unit, 8-fiber stress, and RC balance tests"),
+        impl.file("toolchain/std/concurrent/concurrent_wbtest.tky", "Whitebox checks for orderCode, clampLength, counter stride, roundUpPow2, and stripeIndex"),
+    ]
+}
+
+impl.Bind(ref.invariant("std_concurrent_thread_safety")) {
+    verified_by = [
+        impl.file("toolchain/std/concurrent/concurrent_test.tky", "AtomicIntArray and ConcurrentMap unit, 8-fiber stress, and RC balance tests"),
+        impl.file("toolchain/std/concurrent/concurrent_wbtest.tky", "Whitebox checks for orderCode, clampLength, counter stride, roundUpPow2, and stripeIndex"),
     ]
 }

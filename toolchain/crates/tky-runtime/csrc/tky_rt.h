@@ -653,69 +653,6 @@ TkyVal tky_array_get_opt(TkyVal arr, int64_t idx);
 TkyVal tky_array_get_or(TkyVal arr, int64_t idx, TkyVal def_val);
 TkyVal tky_array_unsafe_get(TkyVal arr, int64_t idx);
 TkyVal tky_array_push(TkyVal arr, TkyVal val);
-/* Only generated callers reference the optional crypto archive. */
-size_t tky_crypto_bytes(int64_t op, const uint8_t* a, size_t al,
-    const uint8_t* b, size_t bl, const uint8_t* c, size_t cl,
-    int64_t n, uint8_t* out, size_t cap);
-
-static inline TkyVal tky_crypto_dispatch(int64_t op, TkyVal a, TkyVal b, TkyVal c, int64_t n) {
-    const TkyVal args[] = {a, b, c};
-    size_t lens[3];
-    uint8_t* data[3];
-    for (size_t i = 0; i < 3; ++i) {
-        lens[i] = (size_t)tky_array_len(args[i]);
-        data[i] = (uint8_t*)malloc(lens[i] ? lens[i] : 1);
-        if (!data[i]) abort();
-        for (size_t j = 0; j < lens[i]; ++j)
-            data[i][j] = (uint8_t)tky_array_get(args[i], (int64_t)j).i64;
-    }
-    const size_t cap = op == 9 ? 8160 : op == 13 ? 1024 : 64;
-    uint8_t* out = (uint8_t*)malloc(cap);
-    if (!out) abort();
-    size_t len = tky_crypto_bytes(op, data[0], lens[0], data[1], lens[1],
-                                 data[2], lens[2], n, out, cap);
-    for (size_t i = 0; i < 3; ++i) free(data[i]);
-    static const size_t required[] = {0, 32, 64, 32, 64, 1, 0, 64, 1, 0, 16, 20, 64};
-    if (len > cap || (op >= 1 && op <= 12 && required[op] && len != required[op])) abort();
-    TkyVal result = tky_array_empty();
-    for (size_t i = 0; i < len; ++i) {
-        TkyVal next = tky_array_push(result, tky_int(out[i]));
-        tky_release(result);
-        result = next;
-    }
-    free(out);
-    return result;
-}
-
-/* Only generated callers reference the optional compress archive. */
-int32_t tky_compress_dispatch_raw(int64_t op, const uint8_t* input, size_t input_len,
-    int64_t limit, uint8_t** out_ptr, size_t* out_len);
-void tky_compress_free(uint8_t* ptr, size_t len);
-
-static inline TkyVal tky_compress_dispatch(int64_t op, TkyVal data, int64_t limit) {
-    size_t in_len = (size_t)tky_array_len(data);
-    uint8_t* in_buf = (uint8_t*)malloc(in_len ? in_len : 1);
-    if (!in_buf) abort();
-    for (size_t i = 0; i < in_len; ++i)
-        in_buf[i] = (uint8_t)tky_array_get(data, (int64_t)i).i64;
-    uint8_t* out_ptr = NULL;
-    size_t out_len = 0;
-    int32_t status = tky_compress_dispatch_raw(op, in_buf, in_len, limit, &out_ptr, &out_len);
-    free(in_buf);
-    TkyVal result = tky_array_empty();
-    TkyVal next = tky_array_push(result, tky_int(status));
-    tky_release(result);
-    result = next;
-    if (status == 0) {
-        for (size_t i = 0; i < out_len; ++i) {
-            next = tky_array_push(result, tky_int(out_ptr[i]));
-            tky_release(result);
-            result = next;
-        }
-    }
-    tky_compress_free(out_ptr, out_len);
-    return result;
-}
 
 TkyVal tky_array_set(TkyVal arr, int64_t idx, TkyVal val);
 TkyVal tky_array_set_opt(TkyVal arr, int64_t idx, TkyVal val);
@@ -880,6 +817,203 @@ TkyVal tky_box_new(uint32_t kind, uint32_t tag, uint32_t nfields, const TkyVal* 
 uint32_t tky_box_tag(TkyVal v);
 uint32_t tky_box_len(TkyVal v);
 TkyVal tky_box_get(TkyVal v, uint32_t idx); /* returns retained value */
+
+/* ---- Optional Crypto & Compress Dispatch Helpers ---- */
+/* Only generated callers reference the optional crypto archive. */
+size_t tky_crypto_bytes(int64_t op, const uint8_t* a, size_t al,
+    const uint8_t* b, size_t bl, const uint8_t* c, size_t cl,
+    int64_t n, uint8_t* out, size_t cap);
+
+static inline void tky_raw_bytes_view(TkyVal v, const uint8_t** out_ptr, size_t* out_len) {
+    TkyVal cur = v;
+    for (int depth = 0; depth < 8; ++depth) {
+        if (cur.tag != TKY_TAG_OBJ || cur.obj == NULL) {
+            break;
+        }
+        if (cur.obj->kind == TKY_OBJ_STRING) {
+            const TkyString* s = (const TkyString*)cur.obj;
+            *out_ptr = (const uint8_t*)s->data;
+            *out_len = s->len;
+            return;
+        }
+        if (cur.obj->kind == TKY_OBJ_MUT_BUF) {
+            const TkyBuf* b = (const TkyBuf*)cur.obj;
+            if (b->data == NULL) {
+                break;
+            }
+            *out_ptr = b->data;
+            *out_len = b->len;
+            return;
+        }
+        if (cur.obj->kind == TKY_OBJ_RECORD && ((const TkyBox*)cur.obj)->len >= 1U) {
+            cur = ((const TkyBox*)cur.obj)->fields[0];
+            continue;
+        }
+        break;
+    }
+    *out_ptr = (const uint8_t*)"";
+    *out_len = 0U;
+}
+
+static inline void tky_vec_bytes_read(
+    TkyVal arr,
+    uint8_t* stack_buf,
+    size_t stack_cap,
+    uint8_t** out_buf,
+    size_t* out_len,
+    bool* out_heap
+) {
+    if (arr.tag != TKY_TAG_OBJ || arr.obj == NULL || arr.obj->kind != TKY_OBJ_ARRAY) {
+        *out_buf = stack_buf;
+        *out_len = 0U;
+        *out_heap = false;
+        return;
+    }
+    const TkyVec* v = (const TkyVec*)arr.obj;
+    const size_t len = v->len;
+    uint8_t* dst = stack_buf;
+    bool heap = false;
+    if (len > stack_cap) {
+        dst = (uint8_t*)malloc(len);
+        if (!dst) abort();
+        heap = true;
+    }
+    if (len > 0U && v->data != NULL) {
+        const TkyVal* src = v->data;
+        for (size_t j = 0U; j < len; ++j) {
+            dst[j] = (uint8_t)src[j].i64;
+        }
+    }
+    *out_buf = dst;
+    *out_len = len;
+    *out_heap = heap;
+}
+
+static inline TkyVal tky_bytes_to_array_fast(const uint8_t* src, size_t len) {
+    if (len == 0U || src == NULL) {
+        return tky_array_empty();
+    }
+    if (len > (size_t)INT64_MAX) abort();
+    TkyVal m = tky_mut_array_with_capacity((int64_t)len);
+    TkyVec* vec = (m.tag == TKY_TAG_OBJ && m.obj != NULL && m.obj->kind == TKY_OBJ_MUT_ARRAY)
+        ? (TkyVec*)m.obj : NULL;
+    if (vec != NULL && vec->cap >= len && vec->data != NULL) {
+        for (size_t i = 0U; i < len; ++i) {
+            vec->data[i] = tky_int((int64_t)src[i]);
+        }
+        vec->len = len;
+    } else {
+        for (size_t i = 0U; i < len; ++i) {
+            tky_mut_array_push(m, tky_int((int64_t)src[i]));
+        }
+    }
+    TkyVal res = tky_mut_array_to_array(m);
+    tky_release(m);
+    return res;
+}
+
+static inline TkyVal tky_crypto_dispatch(int64_t op, TkyVal a, TkyVal b, TkyVal c, int64_t n) {
+    const TkyVal args[3] = {a, b, c};
+    uint8_t stack_in[3][256];
+    size_t lens[3];
+    uint8_t* data[3];
+    bool heap[3];
+    for (size_t i = 0U; i < 3U; ++i) {
+        tky_vec_bytes_read(args[i], stack_in[i], sizeof(stack_in[i]), &data[i], &lens[i], &heap[i]);
+    }
+    const size_t cap = op == 9 ? 8160U : op == 13 ? 1024U : 64U;
+    uint8_t out_stack[1024];
+    bool out_heap = cap > sizeof(out_stack);
+    uint8_t* out = out_heap ? (uint8_t*)malloc(cap) : out_stack;
+    if (!out) abort();
+    size_t len = tky_crypto_bytes(op, data[0], lens[0], data[1], lens[1],
+                                  data[2], lens[2], n, out, cap);
+    for (size_t i = 0U; i < 3U; ++i) {
+        if (heap[i]) free(data[i]);
+    }
+    static const size_t required[] = {0, 32, 64, 32, 64, 1, 0, 64, 1, 0, 16, 20, 64};
+    if (len > cap || (op >= 1 && op <= 12 && required[op] && len != required[op])) abort();
+    TkyVal result = tky_bytes_to_array_fast(out, len);
+    if (out_heap) free(out);
+    return result;
+}
+
+static inline TkyVal tky_crypto_dispatch_raw(int64_t op, TkyVal a, TkyVal b, TkyVal c, int64_t n) {
+    const uint8_t* p[3];
+    size_t l[3];
+    tky_raw_bytes_view(a, &p[0], &l[0]);
+    tky_raw_bytes_view(b, &p[1], &l[1]);
+    tky_raw_bytes_view(c, &p[2], &l[2]);
+    const size_t cap = op == 9 ? 8160U : op == 13 ? 1024U : 64U;
+    uint8_t out_stack[1024];
+    bool out_heap = cap > sizeof(out_stack);
+    uint8_t* out = out_heap ? (uint8_t*)malloc(cap) : out_stack;
+    if (!out) abort();
+    size_t len = tky_crypto_bytes(op, p[0], l[0], p[1], l[1], p[2], l[2], n, out, cap);
+    static const size_t required[] = {0, 32, 64, 32, 64, 1, 0, 64, 1, 0, 16, 20, 64};
+    if (len > cap || (op >= 1 && op <= 12 && required[op] && len != required[op])) abort();
+    TkyVal s = tky_str_new((const char*)out, len);
+    if (out_heap) free(out);
+    TkyVal rec = tky_box_new(TKY_OBJ_RECORD, 0U, 1U, &s);
+    tky_release(s);
+    return rec;
+}
+
+/* Only generated callers reference the optional compress archive. */
+int32_t tky_compress_dispatch_raw(int64_t op, const uint8_t* input, size_t input_len,
+    int64_t limit, uint8_t** out_ptr, size_t* out_len);
+void tky_compress_free(uint8_t* ptr, size_t len);
+
+static inline TkyVal tky_compress_dispatch(int64_t op, TkyVal data, int64_t limit) {
+    uint8_t stack_in[512];
+    uint8_t* in_buf = stack_in;
+    size_t in_len = 0U;
+    bool in_heap = false;
+    tky_vec_bytes_read(data, stack_in, sizeof(stack_in), &in_buf, &in_len, &in_heap);
+    uint8_t* out_ptr = NULL;
+    size_t out_len = 0U;
+    int32_t status = tky_compress_dispatch_raw(op, in_buf, in_len, limit, &out_ptr, &out_len);
+    if (in_heap) free(in_buf);
+    const size_t payload_len = (status == 0 && out_ptr != NULL) ? out_len : 0U;
+    if (payload_len >= (size_t)INT64_MAX) abort();
+    const size_t needed = payload_len + 1U;
+    TkyVal m = tky_mut_array_with_capacity((int64_t)needed);
+    TkyVec* vec = (m.tag == TKY_TAG_OBJ && m.obj != NULL && m.obj->kind == TKY_OBJ_MUT_ARRAY)
+        ? (TkyVec*)m.obj : NULL;
+    if (vec != NULL && vec->cap >= needed && vec->data != NULL) {
+        vec->data[0] = tky_int((int64_t)status);
+        for (size_t i = 0U; i < payload_len; ++i) {
+            vec->data[i + 1U] = tky_int((int64_t)out_ptr[i]);
+        }
+        vec->len = needed;
+    } else {
+        tky_mut_array_push(m, tky_int((int64_t)status));
+        for (size_t i = 0U; i < payload_len; ++i) {
+            tky_mut_array_push(m, tky_int((int64_t)out_ptr[i]));
+        }
+    }
+    tky_compress_free(out_ptr, out_len);
+    TkyVal result = tky_mut_array_to_array(m);
+    tky_release(m);
+    return result;
+}
+
+static inline TkyVal tky_compress_dispatch_raw_bytes(int64_t op, TkyVal data, int64_t limit) {
+    const uint8_t* in_ptr = NULL;
+    size_t in_len = 0U;
+    tky_raw_bytes_view(data, &in_ptr, &in_len);
+    uint8_t* out_ptr = NULL;
+    size_t out_len = 0U;
+    int32_t status = tky_compress_dispatch_raw(op, in_ptr, in_len, limit, &out_ptr, &out_len);
+    TkyVal out_s = (status == 0 && out_ptr != NULL && out_len > 0U)
+        ? tky_str_new((const char*)out_ptr, out_len)
+        : tky_str_new("", 0U);
+    tky_compress_free(out_ptr, out_len);
+    TkyVal fields[2] = { tky_int((int64_t)status), out_s };
+    TkyVal tup = tky_box_new(TKY_OBJ_TUPLE, 0U, 2U, fields);
+    tky_release(out_s);
+    return tup;
+}
 
 /* List */
 TkyVal tky_list_new(uint32_t len, const TkyVal* elems);
@@ -1579,6 +1713,156 @@ TkyVal tky_ref_new(int64_t init);
 int64_t tky_ref_get(TkyVal r);
 void tky_ref_set(TkyVal r, int64_t v);
 int64_t tky_ref_inc(TkyVal r);
+
+/* ---- AtomicIntArray (C11 <stdatomic.h> backing for std/concurrent) ---- */
+#define TKY_ATOMIC_INT_ARRAY_MAX_LEN 16777216
+#define TKY_ATOMIC_INT_ARRAY_MAGIC INT64_C(0x544B5941544D4152)
+
+typedef struct {
+    int64_t len;
+    _Atomic uint64_t* data;
+} TkyAtomicIntArrayData;
+
+_Static_assert(sizeof(_Atomic uint64_t) == sizeof(uint64_t), "atomic uint64_t must be 8 bytes");
+_Static_assert(sizeof(void*) <= sizeof(int64_t), "pointer must fit in int64_t");
+
+static inline memory_order tky_atomic_load_order(int64_t ord) {
+    if (ord == 0) return memory_order_relaxed;
+    if (ord == 1) return memory_order_acquire;
+    return memory_order_seq_cst;
+}
+
+static inline memory_order tky_atomic_store_order(int64_t ord) {
+    if (ord == 0) return memory_order_relaxed;
+    if (ord == 2) return memory_order_release;
+    return memory_order_seq_cst;
+}
+
+static inline memory_order tky_atomic_rmw_order(int64_t ord) {
+    switch (ord) {
+        case 0: return memory_order_relaxed;
+        case 1: return memory_order_acquire;
+        case 2: return memory_order_release;
+        case 3: return memory_order_acq_rel;
+        default: return memory_order_seq_cst;
+    }
+}
+
+static inline memory_order tky_atomic_cas_fail_order(int64_t ord) {
+    switch (ord) {
+        case 0: return memory_order_relaxed;
+        case 1: return memory_order_acquire;
+        case 2: return memory_order_relaxed;
+        case 3: return memory_order_acquire;
+        default: return memory_order_seq_cst;
+    }
+}
+
+static inline void tky_atomic_int_array_drop(TkyObjHeader* obj) {
+    if (obj == NULL || obj->kind != TKY_OBJ_RECORD) return;
+    TkyBox* b = (TkyBox*)obj;
+    if (b->len != 2U ||
+        b->fields[0].tag != TKY_TAG_INT ||
+        b->fields[1].tag != TKY_TAG_INT ||
+        b->fields[1].i64 != TKY_ATOMIC_INT_ARRAY_MAGIC) {
+        return;
+    }
+    TkyAtomicIntArrayData* st = (TkyAtomicIntArrayData*)(intptr_t)b->fields[0].i64;
+    if (st != NULL) {
+        free(st->data);
+        free(st);
+    }
+}
+
+static inline TkyAtomicIntArrayData* tky_atomic_int_array_unpack(TkyVal handle) {
+    if (handle.tag != TKY_TAG_OBJ || handle.obj == NULL ||
+        handle.obj->kind != TKY_OBJ_RECORD || handle.obj->tag != 0U) {
+        return NULL;
+    }
+    const TkyBox* b = (const TkyBox*)handle.obj;
+    if (b->len != 2U ||
+        b->fields[0].tag != TKY_TAG_INT ||
+        b->fields[1].tag != TKY_TAG_INT ||
+        b->fields[1].i64 != TKY_ATOMIC_INT_ARRAY_MAGIC) {
+        return NULL;
+    }
+    return (TkyAtomicIntArrayData*)(intptr_t)b->fields[0].i64;
+}
+
+static inline TkyVal tky_atomic_int_array_new(int64_t len, int64_t init_val) {
+    if (len < 0) {
+        len = 0;
+    } else if (len > TKY_ATOMIC_INT_ARRAY_MAX_LEN) {
+        len = TKY_ATOMIC_INT_ARRAY_MAX_LEN;
+    }
+    TkyAtomicIntArrayData* st = (TkyAtomicIntArrayData*)malloc(sizeof(TkyAtomicIntArrayData));
+    if (st == NULL) abort();
+    st->len = len;
+    st->data = NULL;
+    if (len > 0) {
+        size_t raw_bytes = (size_t)len * sizeof(_Atomic uint64_t);
+        size_t padded = (raw_bytes + 63U) & ~(size_t)63U;
+        st->data = (_Atomic uint64_t*)aligned_alloc(64U, padded);
+        if (st->data == NULL) abort();
+        for (int64_t i = 0; i < len; ++i) {
+            atomic_init(&st->data[i], (uint64_t)init_val);
+        }
+    }
+    TkyVal fields[2] = { tky_int((int64_t)(intptr_t)st), tky_int(TKY_ATOMIC_INT_ARRAY_MAGIC) };
+    TkyObjHeader* obj = tky_box_new_obj(TKY_OBJ_RECORD, 0U, 2U, fields);
+    obj->drop_fn = tky_atomic_int_array_drop;
+    tky_promote_shared_obj(obj);
+    return tky_obj(obj);
+}
+
+static inline int64_t tky_atomic_int_array_len(TkyVal handle) {
+    const TkyAtomicIntArrayData* st = tky_atomic_int_array_unpack(handle);
+    return st != NULL ? st->len : 0;
+}
+
+static inline int64_t tky_atomic_int_array_load(TkyVal handle, int64_t idx, int64_t ord) {
+    TkyAtomicIntArrayData* st = tky_atomic_int_array_unpack(handle);
+    if (st == NULL || st->data == NULL || idx < 0 || idx >= st->len) return 0;
+    return (int64_t)atomic_load_explicit(&st->data[idx], tky_atomic_load_order(ord));
+}
+
+static inline bool tky_atomic_int_array_store(TkyVal handle, int64_t idx, int64_t val, int64_t ord) {
+    TkyAtomicIntArrayData* st = tky_atomic_int_array_unpack(handle);
+    if (st == NULL || st->data == NULL || idx < 0 || idx >= st->len) return false;
+    atomic_store_explicit(&st->data[idx], (uint64_t)val, tky_atomic_store_order(ord));
+    return true;
+}
+
+static inline int64_t tky_atomic_int_array_fetch_add(TkyVal handle, int64_t idx, int64_t delta, int64_t ord) {
+    TkyAtomicIntArrayData* st = tky_atomic_int_array_unpack(handle);
+    if (st == NULL || st->data == NULL || idx < 0 || idx >= st->len) return 0;
+    return (int64_t)atomic_fetch_add_explicit(&st->data[idx], (uint64_t)delta, tky_atomic_rmw_order(ord));
+}
+
+static inline int64_t tky_atomic_int_array_fetch_sub(TkyVal handle, int64_t idx, int64_t delta, int64_t ord) {
+    TkyAtomicIntArrayData* st = tky_atomic_int_array_unpack(handle);
+    if (st == NULL || st->data == NULL || idx < 0 || idx >= st->len) return 0;
+    return (int64_t)atomic_fetch_sub_explicit(&st->data[idx], (uint64_t)delta, tky_atomic_rmw_order(ord));
+}
+
+static inline bool tky_atomic_int_array_cas(
+    TkyVal handle,
+    int64_t idx,
+    int64_t expected,
+    int64_t desired,
+    int64_t ord
+) {
+    TkyAtomicIntArrayData* st = tky_atomic_int_array_unpack(handle);
+    if (st == NULL || st->data == NULL || idx < 0 || idx >= st->len) return false;
+    uint64_t exp = (uint64_t)expected;
+    return atomic_compare_exchange_strong_explicit(
+        &st->data[idx],
+        &exp,
+        (uint64_t)desired,
+        tky_atomic_rmw_order(ord),
+        tky_atomic_cas_fail_order(ord)
+    );
+}
 
 /* ---- Builtin IO, Clock, Fibers, Scope, Test ---- */
 

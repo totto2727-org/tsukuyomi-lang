@@ -1,0 +1,209 @@
+-- Cache-line-padded striped concurrent map (@concurrent).
+
+-- Default stripe count and per-stripe counter stride (16 * 8 = 128 bytes to
+-- isolate stripes on both 64-byte x86/ARM64 and 128-byte Apple Silicon lines).
+fn defaultStripeCount : Unit -> Int
+fn defaultStripeCount () = 64
+
+fn counterStride : Unit -> Int
+fn counterStride () = 16
+
+fn roundUpPow2 : Int -> Int
+fn roundUpPow2 n =
+  if n <= 1 then 1
+  else if n <= 2 then 2
+  else if n <= 4 then 4
+  else if n <= 8 then 8
+  else if n <= 16 then 16
+  else if n <= 32 then 32
+  else 64
+
+fn mixHash64 : Int -> Int
+fn mixHash64 h =
+  let h1 = @int.bitXor h (@int.ushr h 33)
+  let h2 = @int.bitXor h1 (@int.shl h1 11)
+  @int.bitXor h2 (@int.ushr h2 17)
+
+fn stripeIndex : k -> Int -> Int
+fn stripeIndex key stripes =
+  let mixed = mixHash64 (@rt.hash key)
+  @int.bitAnd mixed (stripes - 1)
+
+-- Opaque type containing per-stripe Semaphore guards so std sync validation
+-- permits cross-fiber sharing while @mut.withLocalMut still rejects escape.
+pub type ConcurrentMap k v =
+  | ConcurrentMap Int (Array (Semaphore, MutableMap k v)) AtomicIntArray
+
+fn buildStripesLoop : MutableArray (Semaphore, MutableMap k v) -> Int -> Int -> Unit with { Async, Mut }
+fn buildStripesLoop acc i n =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push acc (@semaphore.make 1, @mutableMap.new ())
+    buildStripesLoop acc (i + 1) n
+
+pub fn mapWithStripes : Int -> ConcurrentMap k v with { Async, Mut }
+pub fn mapWithStripes requested =
+  let stripes = roundUpPow2 requested
+  let acc = @mutableArray.withCapacity stripes
+  let _ = buildStripesLoop acc 0 stripes
+  let counts = atomicArrayZeroed (stripes * counterStride ())
+  ConcurrentMap stripes (@mutableArray.toArray acc) counts
+
+pub fn mapNew : Unit -> ConcurrentMap k v with { Async, Mut }
+pub fn mapNew () = mapWithStripes (defaultStripeCount ())
+
+pub fn mapStripeCount : ConcurrentMap k v -> Int
+pub fn mapStripeCount m =
+  match m with
+    | ConcurrentMap stripes _ _ -> stripes
+
+fn sumStripeCounts : AtomicIntArray -> Int -> Int -> Int -> Int with { Mut }
+fn sumStripeCounts counts i n acc =
+  if i >= n then acc
+  else
+    let c = atomicArrayLoadOr counts (i * counterStride ()) Acquire 0
+    sumStripeCounts counts (i + 1) n (acc + c)
+
+pub fn mapSize : ConcurrentMap k v -> Int with { Mut }
+pub fn mapSize m =
+  match m with
+    | ConcurrentMap stripes _ counts -> sumStripeCounts counts 0 stripes 0
+
+pub fn mapGet : ConcurrentMap k v -> k -> Option v with { Async, Mut }
+pub fn mapGet m key =
+  match m with
+    | ConcurrentMap stripes buckets _ ->
+      let idx = stripeIndex key stripes
+      if idx < 0 || idx >= @array.len buckets then None
+      else
+        let (sem, tbl) = @array.at buckets idx
+        @semaphore.withPermits sem 1 (\() -> @mutableMap.getOpt tbl key)
+
+pub fn mapGetOr : ConcurrentMap k v -> k -> v -> v with { Async, Mut }
+pub fn mapGetOr m key fallback =
+  match mapGet m key with
+    | Some v -> v
+    | None -> fallback
+
+pub fn mapHas : ConcurrentMap k v -> k -> Bool with { Async, Mut }
+pub fn mapHas m key =
+  match m with
+    | ConcurrentMap stripes buckets _ ->
+      let idx = stripeIndex key stripes
+      if idx < 0 || idx >= @array.len buckets then false
+      else
+        let (sem, tbl) = @array.at buckets idx
+        @semaphore.withPermits sem 1 (\() -> @mutableMap.has tbl key)
+
+pub fn mapSet : ConcurrentMap k v -> k -> v -> Unit with { Async, Mut }
+pub fn mapSet m key val =
+  match m with
+    | ConcurrentMap stripes buckets counts ->
+      let idx = stripeIndex key stripes
+      if idx < 0 || idx >= @array.len buckets then ()
+      else
+        let (sem, tbl) = @array.at buckets idx
+        @semaphore.withPermits sem 1 (\() ->
+          let existed = @mutableMap.has tbl key
+          let _ = @mutableMap.set tbl key val
+          if existed then ()
+          else
+            let _ = atomicArrayFetchAdd counts (idx * counterStride ()) 1 Release
+            ())
+
+pub fn mapRemove : ConcurrentMap k v -> k -> Option v with { Async, Mut }
+pub fn mapRemove m key =
+  match m with
+    | ConcurrentMap stripes buckets counts ->
+      let idx = stripeIndex key stripes
+      if idx < 0 || idx >= @array.len buckets then None
+      else
+        let (sem, tbl) = @array.at buckets idx
+        @semaphore.withPermits sem 1 (\() ->
+          if @mutableMap.has tbl key then
+            let prev = @mutableMap.getOpt tbl key
+            let _ = @mutableMap.remove tbl key
+            let _ = atomicArrayFetchSub counts (idx * counterStride ()) 1 Release
+            prev
+          else
+            None)
+
+pub fn mapUpdate : ConcurrentMap k v -> k -> (Option v -> Option v) -> Option v with { Async, Mut }
+pub fn mapUpdate m key updater =
+  match m with
+    | ConcurrentMap stripes buckets counts ->
+      let idx = stripeIndex key stripes
+      if idx < 0 || idx >= @array.len buckets then None
+      else
+        let (sem, tbl) = @array.at buckets idx
+        @semaphore.withPermits sem 1 (\() ->
+          let cur = @mutableMap.getOpt tbl key
+          let next = updater cur
+          let _ =
+            match (cur, next) with
+              | (None, Some v) ->
+                let _ = @mutableMap.set tbl key v
+                let _ = atomicArrayFetchAdd counts (idx * counterStride ()) 1 Release
+                ()
+              | (Some _, Some v) ->
+                let _ = @mutableMap.set tbl key v
+                ()
+              | (Some _, None) ->
+                let _ = @mutableMap.remove tbl key
+                let _ = atomicArrayFetchSub counts (idx * counterStride ()) 1 Release
+                ()
+              | (None, None) -> ()
+          next)
+
+fn collectStripeEntries : MutableMap k v -> List k -> Int -> Int -> MutableArray (k, v) -> Unit with { Mut }
+fn collectStripeEntries tbl ks i n acc =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let _ =
+      match @mutableMap.getOpt tbl k with
+        | Some v -> @mutableArray.push acc (k, v)
+        | None -> ()
+    collectStripeEntries tbl ks (i + 1) n acc
+
+fn lockAllAndCollect : Array (Semaphore, MutableMap k v) -> Int -> Int -> MutableArray (k, v) -> Unit with { Async, Mut }
+fn lockAllAndCollect buckets idx n acc =
+  if idx < 0 || idx >= n || idx >= @array.len buckets then ()
+  else
+    let (sem, tbl) = @array.at buckets idx
+    @semaphore.withPermits sem 1 (\() ->
+      let ks = @mutableMap.keys tbl
+      let _ = collectStripeEntries tbl ks 0 (@list.len ks) acc
+      lockAllAndCollect buckets (idx + 1) n acc)
+
+pub fn mapToArray : ConcurrentMap k v -> Array (k, v) with { Async, Mut }
+pub fn mapToArray m =
+  match m with
+    | ConcurrentMap stripes buckets _ ->
+      let acc = @mutableArray.new ()
+      let _ = lockAllAndCollect buckets 0 stripes acc
+      @mutableArray.toArray acc
+
+pub fn mapToArraySorted : (k -> k -> Int) -> ConcurrentMap k v -> Array (k, v) with { Async, Mut }
+pub fn mapToArraySorted cmp m =
+  let snap = mapToArray m
+  @array.sortBy (\left right ->
+    let (lk, _) = left
+    let (rk, _) = right
+    cmp lk rk) snap
+
+fn lockAllAndClear : Array (Semaphore, MutableMap k v) -> AtomicIntArray -> Int -> Int -> Unit with { Async, Mut }
+fn lockAllAndClear buckets counts idx n =
+  if idx < 0 || idx >= n || idx >= @array.len buckets then ()
+  else
+    let (sem, tbl) = @array.at buckets idx
+    @semaphore.withPermits sem 1 (\() ->
+      let _ = @mutableMap.clear tbl
+      let _ = atomicArrayStore counts (idx * counterStride ()) 0 Release
+      lockAllAndClear buckets counts (idx + 1) n)
+
+pub fn mapClear : ConcurrentMap k v -> Unit with { Async, Mut }
+pub fn mapClear m =
+  match m with
+    | ConcurrentMap stripes buckets counts ->
+      lockAllAndClear buckets counts 0 stripes

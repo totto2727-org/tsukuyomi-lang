@@ -12,22 +12,126 @@ pub fn chunkFor : Int -> Int -> Int
 pub fn chunkFor count workers =
   if workers <= 1 || count <= 0 then count else (count - 1) / workers + 1
 
--- At most one contiguous slice per job. The Wasm backend evaluates
--- parallelMapChunked in order on its single worker.
+pub fn defaultThreshold : Unit -> Int
+pub fn defaultThreshold () = 256
+
+-- At most one contiguous slice per job, falling back to sequential mapping
+-- below the grain threshold. The Wasm backend evaluates parallelMap in order
+-- on its single worker.
 pub fn map : (a -> b) -> Array a -> Array b with { Async }
 pub fn map f xs =
-  if @array.len xs < 2 then @array.map f xs
+  if @array.len xs < 256 || jobs () <= 1 then @array.map f xs
+  else @array.parallelMap f xs
+
+pub fn mapWithThreshold : Int -> (a -> b) -> Array a -> Array b with { Async }
+pub fn mapWithThreshold threshold f xs =
+  let thresh = if threshold < 1 then 1 else threshold
+  if @array.len xs < thresh || jobs () <= 1 then @array.map f xs
   else @array.parallelMapChunked 1 f xs
+
+fn drainCoarsePure : Ref -> (a -> b) -> Array a -> Int -> MutableArray (Int, b) -> Array (Int, b) with { Mut }
+fn drainCoarsePure cursor f xs n acc =
+  let idx = @ref.inc cursor - 1
+  if idx < 0 || idx >= n || idx >= @array.len xs then @mutableArray.toArray acc
+  else
+    let _ = @mutableArray.push acc (idx, f (@array.at xs idx))
+    drainCoarsePure cursor f xs n acc
+
+fn drainCoarseFiles : Ref -> (a -> b ! [IoError] with { Fs, Mut }) -> Array a -> Int -> MutableArray (Int, b) -> Array (Int, b) ! [IoError] with { Fs, Mut }
+fn drainCoarseFiles cursor f xs n acc =
+  let idx = @ref.inc cursor - 1
+  if idx < 0 || idx >= n || idx >= @array.len xs then @mutableArray.toArray acc
+  else
+    let val = f (@array.at xs idx)
+    let _ = @mutableArray.push acc (idx, val)
+    drainCoarseFiles cursor f xs n acc
+
+fn drainCoarseProcs : Ref -> (a -> b ! [IoError] with { Proc, Mut }) -> Array a -> Int -> MutableArray (Int, b) -> Array (Int, b) ! [IoError] with { Proc, Mut }
+fn drainCoarseProcs cursor f xs n acc =
+  let idx = @ref.inc cursor - 1
+  if idx < 0 || idx >= n || idx >= @array.len xs then @mutableArray.toArray acc
+  else
+    let val = f (@array.at xs idx)
+    let _ = @mutableArray.push acc (idx, val)
+    drainCoarseProcs cursor f xs n acc
+
+fn initZeroPos : Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn initZeroPos i count out =
+  if i < 0 || i >= count then ()
+  else
+    let _ = @mutableArray.push out 0
+    initZeroPos (i + 1) count out
+
+fn pushMatchingTarget : Array (Array (Int, b)) -> MutableArray Int -> Int -> Int -> Int -> MutableArray b -> Int with { Mut }
+fn pushMatchingTarget buckets pos k numBuckets target out =
+  if k < 0 || k >= numBuckets || k >= @array.len buckets || k >= @mutableArray.len pos then 0
+  else
+    let bucket = @array.at buckets k
+    let p = @mutableArray.at pos k
+    if p >= 0 && p < @array.len bucket then
+      let (idx, val) = @array.at bucket p
+      if idx == target then
+        let _ = @mutableArray.push out val
+        let _ = if 0 <= k && k < @mutableArray.len pos then @mutableArray.setAt pos k (p + 1) else ()
+        1
+      else
+        pushMatchingTarget buckets pos (k + 1) numBuckets target out
+    else
+      pushMatchingTarget buckets pos (k + 1) numBuckets target out
+
+fn mergeCoarseLoop : Array (Array (Int, b)) -> MutableArray Int -> Int -> Int -> Int -> MutableArray b -> Array b with { Mut }
+fn mergeCoarseLoop buckets pos target n numBuckets out =
+  if target < 0 || target >= n then @mutableArray.toArray out
+  else
+    let _ = pushMatchingTarget buckets pos 0 numBuckets target out
+    mergeCoarseLoop buckets pos (target + 1) n numBuckets out
+
+fn mergeCoarseBuckets : Array (Array (Int, b)) -> Int -> Int -> Array b with { Mut }
+fn mergeCoarseBuckets buckets n workers =
+  let pos = @mutableArray.withCapacity workers
+  let _ = initZeroPos 0 workers pos
+  let out = @mutableArray.withCapacity n
+  mergeCoarseLoop buckets pos 0 n (@array.len buckets) out
+
+-- Dynamic atomic work-index stealing for coarse or uneven workloads.
+-- Each worker collects strictly ascending (index, value) pairs that are merged
+-- back into exact input index order.
+pub fn mapCoarse : (a -> b) -> Array a -> Array b with { Async }
+pub fn mapCoarse f xs =
+  let n = @array.len xs
+  let w = jobs ()
+  if n <= 1 || w <= 1 then @array.map f xs
+  else if n <= w then @array.parallelMapChunked 1 f xs
+  else
+    @mut.withLocalMut (\() ->
+      let workers = if w > 64 then 64 else w
+      let cursor = @ref.new 0
+      let buckets = @array.parallelFillChunked 1 workers (\_ -> drainCoarsePure cursor f xs n (@mutableArray.new ()))
+      mergeCoarseBuckets buckets n workers)
 
 pub fn mapFiles : (a -> b ! [IoError] with { Fs, Mut }) -> Array a -> Array b ! [IoError] with { Fs, Mut, Async }
 pub fn mapFiles f xs =
-  if @array.len xs < 2 then @array.map f xs
-  else @array.parallelMapChunked 1 f xs
+  let n = @array.len xs
+  let w = jobs ()
+  if n <= 1 || w <= 1 then @array.map f xs
+  else if n <= w then @array.parallelMapChunked 1 f xs
+  else
+    let workers = if w > 64 then 64 else w
+    let cursor = @ref.new 0
+    let buckets = @array.parallelFillChunked 1 workers (\_ -> drainCoarseFiles cursor f xs n (@mutableArray.new ()))
+    mergeCoarseBuckets buckets n workers
 
 pub fn mapProcesses : (a -> b ! [IoError] with { Proc, Mut }) -> Array a -> Array b ! [IoError] with { Proc, Mut, Async }
 pub fn mapProcesses f xs =
-  if @array.len xs < 2 then @array.map f xs
-  else @array.parallelMapChunked 1 f xs
+  let n = @array.len xs
+  let w = jobs ()
+  if n <= 1 || w <= 1 then @array.map f xs
+  else if n <= w then @array.parallelMapChunked 1 f xs
+  else
+    let workers = if w > 64 then 64 else w
+    let cursor = @ref.new 0
+    let buckets = @array.parallelFillChunked 1 workers (\_ -> drainCoarseProcs cursor f xs n (@mutableArray.new ()))
+    mergeCoarseBuckets buckets n workers
 
 fn indicesLoop : Int -> Int -> MutableArray Int -> Array Int with { Mut }
 fn indicesLoop n i out =
