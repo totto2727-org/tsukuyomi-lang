@@ -1,0 +1,250 @@
+-- Database migration loader and SQL schema diff/plan helpers (@cli_driver_tools).
+
+pub(all) record DbRequest {
+  outputJson : Bool,
+  dryRun : Bool,
+  group : String,
+  sub : String,
+  dir : String,
+  dialect : String,
+  migrationsDir : String,
+  dbName : String,
+  stateDir : String,
+  name : String,
+  allowDestructive : Bool,
+  targetPlan : String,
+  baselineSql : String,
+  targetSql : String
+}
+
+fn collectSqlFilesLoop : List String -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn collectSqlFilesLoop entries i n out =
+  if i < 0 || i >= n || i >= @list.len entries then ()
+  else
+    let nm = @list.at entries i
+    let _ = if @str.endsWith nm ".sql" then @mutableArray.push out nm else ()
+    collectSqlFilesLoop entries (i + 1) n out
+
+fn parseMigFileName : String -> (String, String)
+fn parseMigFileName fname =
+  let base =
+    if @str.endsWith fname ".sql" then @str.sliceClamped fname 0 (@str.len fname - 4)
+    else fname
+  let parts = @str.split base "_"
+  if @list.len parts >= 2 then
+    let ver = @list.at parts 0
+    let namePart = @str.sliceClamped base (@str.len ver + 1) (@str.len base)
+    (ver, namePart)
+  else
+    (base, "migration")
+
+fn loadMigrationsChainLoop : String -> Array String -> Int -> Int -> String -> MutableArray @db_cli.MigrationFile -> Unit ! [IoError] with { Fs, Mut }
+fn loadMigrationsChainLoop migDir files i n prevHash out =
+  if i < 0 || i >= n || i >= @array.len files then ()
+  else
+    let fname = @array.at files i
+    let sqlText = @fs.readFile (@cd_util.joinPath migDir fname)
+    let (ver, nm) = parseMigFileName fname
+    let mf = @db_cli.makeMigrationFile prevHash ver nm sqlText
+    let _ = @mutableArray.push out mf
+    loadMigrationsChainLoop migDir files (i + 1) n mf.checksumHex out
+
+pub fn loadMigrationsDir : String -> (List @db_cli.MigrationFile, String) ! [IoError] with { Fs, Mut }
+pub fn loadMigrationsDir migDir =
+  if @str.len migDir == 0 || not (@fs.exists migDir) || not (@fs.isDir migDir) then
+    ([], "")
+  else
+    let entries = @fs.listDir migDir
+    let sqlVec = @mutableArray.new ()
+    let _ = collectSqlFilesLoop entries 0 (@list.len entries) sqlVec
+    let sorted = @cd_util.sortStringsAsc (@mutableArray.toArray sqlVec)
+    let out = @mutableArray.new ()
+    let _ = loadMigrationsChainLoop migDir sorted 0 (@array.len sorted) (@db_cli.genesisHash ()) out
+    let sumPath = @cd_util.joinPath migDir "tky_migrations.sum"
+    let sumText = if @fs.exists sumPath then @fs.readFile sumPath else @db_cli.computeSumFile (@mutableArray.toList out)
+    (@mutableArray.toList out, sumText)
+
+pub fn parseSqlDialect : String -> Result @sql.SqlDialect String
+pub fn parseSqlDialect raw =
+  let s = @str.trim raw
+  if @str.len s == 0 || s == "sqlite" then Ok @sql.Sqlite
+  else if s == "d1" then Ok @sql.D1
+  else if s == "postgres" || s == "pg" then Ok @sql.Postgres
+  else Err ("unknown SQL dialect '" ++ s ++ "'; expected sqlite, d1, or postgres")
+
+pub fn parseSimpleTablesFromSql : String -> @sql.DbSchema with { Mut }
+pub fn parseSimpleTablesFromSql rawSql =
+  let stmts = @db_cli.splitSqlStatements rawSql
+  let tblVec = @mutableArray.new ()
+  let _ = collectCreateTablesLoop stmts 0 (@list.len stmts) tblVec
+  @sql.dbSchema (@mutableArray.toList tblVec) []
+
+fn collectCreateTablesLoop : List String -> Int -> Int -> MutableArray @sql.TableDef -> Unit with { Mut }
+fn collectCreateTablesLoop stmts i n out =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let st = @str.trim (@list.at stmts i)
+    let _ =
+      if @str.startsWith st "CREATE TABLE " || @str.startsWith st "create table " then
+        let rest = @str.trim (@str.sliceClamped st 13 (@str.len st))
+        let parts = @str.split rest "("
+        if @list.len parts >= 1 then
+          let rawName = @str.trim (@list.at parts 0)
+          let nm =
+            if @str.startsWith rawName "IF NOT EXISTS " then @str.trim (@str.sliceClamped rawName 14 (@str.len rawName))
+            else rawName
+          let cols =
+            if @list.len parts >= 2 then
+              let bodyParts = @str.split (@list.at parts 1) ")"
+              let body = if @list.len bodyParts > 0 then @list.at bodyParts 0 else ""
+              parseSimpleCols (@str.split body ",") 0 (@list.len (@str.split body ",")) (@mutableArray.new ())
+            else []
+          if @str.len nm > 0 then @mutableArray.push out (@sql.table nm cols) else ()
+        else ()
+      else ()
+    collectCreateTablesLoop stmts (i + 1) n out
+
+fn parseSimpleCols : List String -> Int -> Int -> MutableArray @sql.ColumnDef -> List @sql.ColumnDef with { Mut }
+fn parseSimpleCols parts i n out =
+  if i < 0 || i >= n || i >= @list.len parts then @mutableArray.toList out
+  else
+    let entry = @str.trim (@list.at parts i)
+    let _ =
+      if @str.len entry > 0 then
+        let toks = @str.split entry " "
+        if @list.len toks >= 2 then
+          let cName = @str.trim (@list.at toks 0)
+          let cTypeRaw = @str.trim (@list.at toks 1)
+          let cTy = @db_cli.parseSqliteColumnType cTypeRaw
+          let col0 = @sql.column cName cTy
+          let col1 = if @str.contains entry "PRIMARY KEY" then @sql.colPrimaryKey col0 else col0
+          let col2 = if @str.contains entry "NOT NULL" then col1 else @sql.colNullable col1
+          @mutableArray.push out col2
+        else ()
+      else ()
+    parseSimpleCols parts (i + 1) n out
+
+pub fn nextMigrationVersion : List @db_cli.MigrationFile -> String
+pub fn nextMigrationVersion migs =
+  let nextNum = @list.len migs + 1
+  if nextNum < 10 then "000" ++ @int.toString nextNum
+  else if nextNum < 100 then "00" ++ @int.toString nextNum
+  else if nextNum < 1000 then "0" ++ @int.toString nextNum
+  else @int.toString nextNum
+
+pub fn runDb : DbRequest -> Unit ! [IoError] with { Io, Fs, Mut }
+pub fn runDb opts =
+  match parseSqlDialect opts.dialect with
+    | Err msg -> raise (IoError { message = msg })
+    | Ok dialect ->
+      match opts.group with
+        | "schema" ->
+          let baseSql = if @str.len opts.baselineSql > 0 && @fs.exists opts.baselineSql then @fs.readFile opts.baselineSql else ""
+          let tgtSql = if @str.len opts.targetSql > 0 && @fs.exists opts.targetSql then @fs.readFile opts.targetSql else ""
+          let curSchema = parseSimpleTablesFromSql baseSql
+          let tgtSchema = parseSimpleTablesFromSql tgtSql
+          match opts.sub with
+            | "inspect" ->
+              let tblCount = @list.len curSchema.tables
+              if opts.outputJson then
+                @io.println (@json.stringify (@json.JObj [("dialect", @json.JStr opts.dialect), ("tables", @json.JInt tblCount)]))
+              else
+                @io.println ("db schema inspect (" ++ opts.dialect ++ "): " ++ @int.toString tblCount ++ " table(s)")
+            | "diff" ->
+              let ops = @db_cli.diffSchemas dialect curSchema tgtSchema
+              let stmts =
+                @db_cli.renderDiffSql dialect ops
+                  |> catch | @sql.SqlError { message } -> raise (IoError { message = message })
+              if opts.outputJson then
+                @io.println (@json.stringify (@json.JObj [("dialect", @json.JStr opts.dialect), ("statements", @json.JInt (@list.len stmts))]))
+              else
+                @cd_util.printStrList stmts 0 (@list.len stmts)
+            | "apply" ->
+              let plan =
+                @db_cli.planSchemaApply dialect curSchema tgtSchema
+                  |> catch | @sql.SqlError { message } -> raise (IoError { message = message })
+              if opts.outputJson then
+                @io.println (@json.stringify (@json.JObj [
+                  ("dialect", @json.JStr opts.dialect),
+                  ("dry_run", @json.JBool opts.dryRun),
+                  ("statements", @json.JInt (@list.len plan.statements))
+                ]))
+              else (
+                let _ = @io.println ("db schema apply (" ++ (if opts.dryRun then "dry-run" else "plan") ++ "): " ++ @int.toString (@list.len plan.statements) ++ " statement(s)")
+                @cd_util.printStrList plan.statements 0 (@list.len plan.statements)
+              )
+            | _ ->
+              raise (IoError { message = "unknown db schema subcommand '" ++ opts.sub ++ "'; expected inspect, diff, or apply" })
+        | "migrate" ->
+          let (migs, sumText) = loadMigrationsDir opts.migrationsDir
+          match opts.sub with
+            | "diff" ->
+              let baseSql = if @str.len opts.baselineSql > 0 && @fs.exists opts.baselineSql then @fs.readFile opts.baselineSql else ""
+              let tgtSql = if @str.len opts.targetSql > 0 && @fs.exists opts.targetSql then @fs.readFile opts.targetSql else ""
+              let curSchema = parseSimpleTablesFromSql baseSql
+              let tgtSchema = parseSimpleTablesFromSql tgtSql
+              let ver = nextMigrationVersion migs
+              let migName = if @str.len opts.name > 0 then opts.name else "change"
+              let genRes =
+                @db_cli.generateMigrationDiffFromSchema dialect curSchema tgtSchema migs ver migName
+                  |> catch | @sql.SqlError { message } -> raise (IoError { message = message })
+              let _ =
+                if not opts.dryRun then (
+                  let _ = @fs.mkdirAll opts.migrationsDir
+                  let _ = @fs.writeFile (@cd_util.joinPath opts.migrationsDir (@db_cli.migrationFilename genRes.migration)) genRes.migration.sql
+                  @fs.writeFile (@cd_util.joinPath opts.migrationsDir "tky_migrations.sum") genRes.sumFileText
+                ) else ()
+              if opts.outputJson then
+                @io.println (@json.stringify (@json.JObj [
+                  ("file", @json.JStr (@db_cli.migrationFilename genRes.migration)),
+                  ("checksum", @json.JStr genRes.migration.checksumHex),
+                  ("dry_run", @json.JBool opts.dryRun)
+                ]))
+              else
+                @io.println ("Generated migration: " ++ @db_cli.migrationFilename genRes.migration)
+            | "lint" ->
+              let rep = @db_cli.lintMigrations dialect migs sumText opts.allowDestructive
+              if opts.outputJson then
+                @io.println (@json.stringify (@json.JObj [
+                  ("ok", @json.JBool rep.ok),
+                  ("has_destructive", @json.JBool rep.hasDestructive),
+                  ("has_tampering", @json.JBool rep.hasTampering),
+                  ("diagnostics", @json.JInt (@list.len rep.diagnostics))
+                ]))
+              else
+                @io.println ("db migrate lint: ok=" ++ (if rep.ok then "true" else "false") ++ " migrations=" ++ @int.toString (@list.len migs))
+              if not rep.ok then
+                raise (IoError { message = "migration lint failed (destructive=" ++ (if rep.hasDestructive then "true" else "false") ++ ", tampering=" ++ (if rep.hasTampering then "true" else "false") ++ ")" })
+              else ()
+            | "apply" ->
+              let rep = @db_cli.lintMigrations dialect migs sumText opts.allowDestructive
+              if not rep.ok then
+                raise (IoError { message = "migration apply blocked by lint/checksum gate" })
+              else if opts.targetPlan == "d1" then
+                let plan =
+                  @db_cli.buildD1MigrationPlan opts.dbName opts.migrationsDir migs sumText
+                    |> catch | @sql.SqlError { message } -> raise (IoError { message = message })
+                @io.println plan.jsonPayload
+              else if opts.targetPlan == "workerd" then
+                let plan =
+                  @db_cli.buildWorkerdSqlitePlan opts.stateDir (opts.dbName ++ ".sqlite") migs sumText
+                    |> catch | @sql.SqlError { message } -> raise (IoError { message = message })
+                @io.println plan.jsonPayload
+              else
+                @io.println ("db migrate apply: verified " ++ @int.toString (@list.len migs) ++ " migration(s)")
+            | "status" ->
+              let sumOk =
+                match @db_cli.verifySumFile migs sumText with
+                  | Ok _ -> true
+                  | Err _ -> false
+              if opts.outputJson then
+                @io.println (@json.stringify (@json.JObj [
+                  ("migrations", @json.JInt (@list.len migs)),
+                  ("checksum_valid", @json.JBool sumOk)
+                ]))
+              else
+                @io.println ("db migrate status: " ++ @int.toString (@list.len migs) ++ " migration(s), checksum_valid=" ++ (if sumOk then "true" else "false"))
+            | _ ->
+              raise (IoError { message = "unknown db migrate subcommand '" ++ opts.sub ++ "'; expected diff, lint, apply, or status" })
+        | _ ->
+          raise (IoError { message = "unknown db group '" ++ opts.group ++ "'; expected schema or migrate" })

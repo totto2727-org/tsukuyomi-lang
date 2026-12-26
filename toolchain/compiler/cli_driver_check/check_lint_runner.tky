@@ -1,0 +1,465 @@
+-- Parallel check/lint execution, Wasm plugin sessions, and test lint checks (@cli_driver_check).
+
+-- Unified `tky check [--fix]` (fmt + typecheck + check_lint + Core Wasm plugins via WasmRunner),
+-- `tky fmt [--check]`, and `tky test [--mutate] [--enable-coverage]` (@cli_driver).
+
+pub fn collectNonStdSources : List @pkg.PackageInfo -> Int -> Int -> MutableArray (String, Array (String, String)) -> Unit with { Mut }
+pub fn collectNonStdSources pkgs i n out =
+  if i < 0 || i >= n || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ =
+      if not p.isStd then
+        let aliasArr = buildImportAliasPairs p.imports 0 (@list.len p.imports) (@mutableArray.new ())
+        pushFilesForPkg p.sourceFiles 0 (@list.len p.sourceFiles) aliasArr out
+      else ()
+    collectNonStdSources pkgs (i + 1) n out
+
+fn buildImportAliasPairs : List @pkg.ImportSpec -> Int -> Int -> MutableArray (String, String) -> Array (String, String) with { Mut }
+fn buildImportAliasPairs imps i n out =
+  if i < 0 || i >= n || i >= @list.len imps then @mutableArray.toArray out
+  else
+    let imp = @list.at imps i
+    let _ = @mutableArray.push out (imp.path, imp.alias)
+    buildImportAliasPairs imps (i + 1) n out
+
+fn pushFilesForPkg : List String -> Int -> Int -> Array (String, String) -> MutableArray (String, Array (String, String)) -> Unit with { Mut }
+fn pushFilesForPkg files i n aliases out =
+  if i < 0 || i >= n || i >= @list.len files then ()
+  else
+    let _ = @mutableArray.push out (@list.at files i, aliases)
+    pushFilesForPkg files (i + 1) n aliases out
+
+fn extractImportPaths : Array (String, String) -> Int -> Int -> MutableArray String -> Array String with { Mut }
+fn extractImportPaths aliases i n out =
+  if i < 0 || i >= n || i >= @array.len aliases then @mutableArray.toArray out
+  else
+    let (path, _) = @array.at aliases i
+    let _ = @mutableArray.push out path
+    extractImportPaths aliases (i + 1) n out
+
+fn appendDiags : Array @check_lint.CheckDiag -> Int -> Int -> MutableArray @check_lint.CheckDiag -> Unit with { Mut }
+fn appendDiags ds i n out =
+  if i < 0 || i >= n || i >= @array.len ds then ()
+  else
+    let _ = @mutableArray.push out (@array.at ds i)
+    appendDiags ds (i + 1) n out
+
+fn withinPluginLimit : Int -> Bool
+fn withinPluginLimit count = count <= 16
+
+pub fn prepareAllPlugins : String -> Array @check_plugin.PluginDecl -> Int -> Int -> MutableArray @check_plugin.PreparedPlugin -> Result (Array @check_plugin.PreparedPlugin) String ! [IoError] with { Fs, Env, Clock, Mut, Async }
+pub fn prepareAllPlugins workspaceRoot decls i n out =
+  if not (withinPluginLimit (@array.len decls)) then Err "too many check plugins (maximum 16)"
+  else if i < 0 || i >= n || i >= @array.len decls then Ok (@mutableArray.toArray out)
+  else
+    match @check_plugin.preparePlugin workspaceRoot (@array.at decls i) "0.3.0" with
+      | Err msg -> Err msg
+      | Ok prep ->
+        let _ = @mutableArray.push out prep
+        prepareAllPlugins workspaceRoot decls (i + 1) n out
+
+fn pluginSeverityToCheck : @wasm_runner.PluginSeverity -> @check_lint.Severity
+fn pluginSeverityToCheck sev =
+  match sev with
+    | @wasm_runner.PluginSeverityError -> @check_lint.DiagError
+    | @wasm_runner.PluginSeverityWarning -> @check_lint.DiagWarning
+    | @wasm_runner.PluginSeverityInfo -> @check_lint.DiagInfo
+
+fn pluginDiagToCheckDiag : String -> @wasm_runner.PluginDiag -> @check_lint.CheckDiag
+fn pluginDiagToCheckDiag file d =
+  let fixOpt =
+    match d.fix with
+      | Some edit ->
+        Some (@check_lint.makeLineColEdit edit.startLine edit.startCol edit.endLine edit.endCol edit.replacement)
+      | None -> None
+  @check_lint.CheckDiag {
+    file = file,
+    line = d.line,
+    col = d.col,
+    endLine = d.endLine,
+    endCol = d.endCol,
+    code = d.code,
+    severity = pluginSeverityToCheck d.severity,
+    message = d.message,
+    fix = fixOpt
+  }
+
+fn appendPluginDiags : String -> Array @wasm_runner.PluginDiag -> Int -> Int -> MutableArray @check_lint.CheckDiag -> Unit with { Mut }
+fn appendPluginDiags file ds i n out =
+  if i < 0 || i >= n || i >= @array.len ds then ()
+  else
+    let _ = @mutableArray.push out (pluginDiagToCheckDiag file (@array.at ds i))
+    appendPluginDiags file ds (i + 1) n out
+
+fn closePluginSessions : Array Int -> Int -> Int -> Unit with { @wasm_runner.WasmRunner }
+fn closePluginSessions sessions i n =
+  if i < 0 || i >= n || i >= @array.len sessions then ()
+  else
+    let _ =
+      (
+        @wasm_runner.closeCheckPlugin (@array.at sessions i)
+      ) |> catch
+        | @wasm_runner.WasmRunnerError { kind = _, message = _ } -> ()
+    closePluginSessions sessions (i + 1) n
+
+fn openPluginSessionsLoop :
+  Array @check_plugin.PreparedPlugin -> Int -> Int -> MutableArray Int ->
+  Result (Array Int) String with { @wasm_runner.WasmRunner, Mut }
+fn openPluginSessionsLoop preps i n out =
+  if i < 0 || i >= n || i >= @array.len preps then Ok (@mutableArray.toArray out)
+  else
+    let prep = @array.at preps i
+    let openRes =
+      (
+        Ok (@wasm_runner.openCheckPlugin prep.wasmPath 100000000)
+      ) |> catch
+        | @wasm_runner.WasmRunnerError { kind, message } ->
+          Err (@wasm_runner.formatRunnerError kind message)
+    match openRes with
+      | Err msg ->
+        let opened = @mutableArray.toArray out
+        let _ = closePluginSessions opened 0 (@array.len opened)
+        Err msg
+      | Ok info ->
+        let _ = @mutableArray.push out info.sessionId
+        openPluginSessionsLoop preps (i + 1) n out
+
+fn openPluginSessions : Array @check_plugin.PreparedPlugin -> Result (Array Int) String with { @wasm_runner.WasmRunner, Mut }
+fn openPluginSessions preps =
+  openPluginSessionsLoop preps 0 (@array.len preps) (@mutableArray.new ())
+
+fn evalPluginsForFile :
+  Array Int -> Int -> Int -> @wasm_runner.CheckPluginInput ->
+  MutableArray @check_lint.CheckDiag -> Result (Array @check_lint.CheckDiag) String with { @wasm_runner.WasmRunner, Mut }
+fn evalPluginsForFile sessions i n input out =
+  if i < 0 || i >= n || i >= @array.len sessions then Ok (@mutableArray.toArray out)
+  else
+    let sessionId = @array.at sessions i
+    let runRes =
+      (
+        Ok (@wasm_runner.evalCheckPluginSession sessionId input)
+      ) |> catch
+        | @wasm_runner.WasmRunnerError { kind, message } ->
+          Err (@wasm_runner.formatRunnerError kind message)
+    match runRes with
+      | Err msg -> Err msg
+      | Ok res ->
+        if res.liveAllocations != 0 then
+          Err ("check plugin leaked Perceus RC allocations: " ++ @int.toString res.liveAllocations)
+        else
+          let _ = appendPluginDiags input.file res.diagnostics 0 (@array.len res.diagnostics) out
+          evalPluginsForFile sessions (i + 1) n input out
+
+fn buildPluginInputForFile : String -> String -> Array String -> @wasm_runner.CheckPluginInput with { Mut }
+fn buildPluginInputForFile file src imports =
+  let snap = @check_plugin.buildPluginInputSnapshot file src imports
+  let s = snap.astSummary
+  let arena = @check_plugin_sdk.encodeAstArena s.parseOk s.declCount s.fnNames s.typeNames s.recordNames s.errorNames s.capNames snap.imports snap.exports
+  @wasm_runner.CheckPluginInput {
+    file = file,
+    source = src,
+    astArena = arena.raw
+  }
+
+fn readSrcsList : List String -> Int -> Int -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn readSrcsList files i n out =
+  if i < 0 || i >= n || i >= @list.len files then ()
+  else
+    let _ = @mutableArray.push out (@fs.readFile (@list.at files i))
+    readSrcsList files (i + 1) n out
+
+fn readFilePairsList : List String -> Int -> Int -> MutableArray (String, String) -> Unit ! [IoError] with { Fs, Mut }
+fn readFilePairsList files i n out =
+  if i < 0 || i >= n || i >= @list.len files then ()
+  else
+    let fp = @list.at files i
+    let _ = @mutableArray.push out (fp, @fs.readFile fp)
+    readFilePairsList files (i + 1) n out
+
+pub fn checkPkgUnusedInternalLoop :
+  List @pkg.PackageInfo -> Int -> Int -> MutableArray @check_lint.CheckDiag -> Unit ! [IoError] with { Fs, Mut }
+pub fn checkPkgUnusedInternalLoop pkgs i n out =
+  if i < 0 || i >= n || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ =
+      if not p.isStd then
+        let pairs = @mutableArray.new ()
+        let _ = readFilePairsList p.sourceFiles 0 (@list.len p.sourceFiles) pairs
+        let _ = readFilePairsList p.wbtestFiles 0 (@list.len p.wbtestFiles) pairs
+        let _ = readFilePairsList p.bbtestFiles 0 (@list.len p.bbtestFiles) pairs
+        let iDiags = @check_lint.lintUnusedInternalPackage (@mutableArray.toArray pairs)
+        appendDiags iDiags 0 (@array.len iDiags) out
+      else ()
+    checkPkgUnusedInternalLoop pkgs (i + 1) n out
+
+pub fn checkPkgRedundantAliasesLoop :
+  List @pkg.PackageInfo -> Int -> Int -> MutableMap String String -> MutableArray @check_lint.CheckDiag -> Unit ! [IoError] with { Fs, Mut }
+pub fn checkPkgRedundantAliasesLoop pkgs i n sources out =
+  if i < 0 || i >= n || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ =
+      if not p.isStd then
+        let pkgFile = @cd_util.joinPath p.dir "tky.pkg"
+        if @fs.exists pkgFile then
+          let content = @fs.readFile pkgFile
+          let _ = @mutableMap.set sources pkgFile content
+          let aDiags = @check_lint.lintRedundantAliases pkgFile content
+          appendDiags aDiags 0 (@array.len aDiags) out
+        else ()
+      else ()
+    checkPkgRedundantAliasesLoop pkgs (i + 1) n sources out
+
+pub fn checkPkgUnusedImportsLoop :
+  List @pkg.PackageInfo -> Int -> Int -> MutableArray @check_lint.CheckDiag -> Unit ! [IoError] with { Fs, Mut }
+pub fn checkPkgUnusedImportsLoop pkgs i n out =
+  if i < 0 || i >= n || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ =
+      if not p.isStd && @list.len p.imports > 0 then
+        let aliasArr = buildImportAliasPairs p.imports 0 (@list.len p.imports) (@mutableArray.new ())
+        let srcs = @mutableArray.new ()
+        let _ = readSrcsList p.sourceFiles 0 (@list.len p.sourceFiles) srcs
+        let _ = readSrcsList p.wbtestFiles 0 (@list.len p.wbtestFiles) srcs
+        let _ = readSrcsList p.bbtestFiles 0 (@list.len p.bbtestFiles) srcs
+        let pDiags = @check_lint.lintUnusedImportsPackage (@cd_util.joinPath p.dir "tky.pkg") aliasArr (@mutableArray.toArray srcs)
+        appendDiags pDiags 0 (@array.len pDiags) out
+      else ()
+    checkPkgUnusedImportsLoop pkgs (i + 1) n out
+
+fn checkPkgFloatLintFiles :
+  List String -> Int -> Int -> Map String @typ.Ty -> MutableArray @check_lint.CheckDiag -> Unit ! [IoError] with { Fs, Mut }
+fn checkPkgFloatLintFiles files i n exprTys out =
+  if i < 0 || i >= n || i >= @list.len files then ()
+  else
+    let fp = @list.at files i
+    let _ =
+      if @fs.exists fp then
+        let src = @fs.readFile fp
+        let lines = @str.split src "\n"
+        let ds = @check_lint.lintFloatComparisonsTyped fp src lines exprTys
+        appendDiags ds 0 (@array.len ds) out
+      else ()
+    checkPkgFloatLintFiles files (i + 1) n exprTys out
+
+fn checkPkgFloatLintMatch :
+  List @pkg.PackageInfo -> String -> Int -> Int -> Map String @typ.Ty -> MutableArray @check_lint.CheckDiag -> Unit ! [IoError] with { Fs, Mut }
+fn checkPkgFloatLintMatch gPkgs path i n exprTys out =
+  if i < 0 || i >= n || i >= @list.len gPkgs then ()
+  else
+    let gp = @list.at gPkgs i
+    if gp.path == path then
+      let _ = checkPkgFloatLintFiles gp.sourceFiles 0 (@list.len gp.sourceFiles) exprTys out
+      let _ = checkPkgFloatLintFiles gp.wbtestFiles 0 (@list.len gp.wbtestFiles) exprTys out
+      checkPkgFloatLintFiles gp.bbtestFiles 0 (@list.len gp.bbtestFiles) exprTys out
+    else
+      checkPkgFloatLintMatch gPkgs path (i + 1) n exprTys out
+
+pub fn checkPkgFloatLintLoop :
+  List @pkg.PackageInfo -> List @typ.CheckedPkg -> Int -> Int -> MutableArray @check_lint.CheckDiag -> Unit ! [IoError] with { Fs, Mut }
+pub fn checkPkgFloatLintLoop gPkgs pkgs i n out =
+  if i < 0 || i >= n || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ =
+      if not p.isStd then
+        checkPkgFloatLintMatch gPkgs p.path 0 (@list.len gPkgs) p.exprTys out
+      else ()
+    checkPkgFloatLintLoop gPkgs pkgs (i + 1) n out
+
+fn checkFilesLoop :
+  Array (String, Array (String, String)) -> Int -> Int ->
+  Array Int -> Bool -> Bool -> Bool ->
+  MutableArray @check_lint.CheckDiag -> Int ->
+  Result (Array @check_lint.CheckDiag, Int) String ! [IoError] with { Fs, @wasm_runner.WasmRunner, Mut }
+fn checkFilesLoop files i n sessions noFmt noLint doFix allDiags fixedCount =
+  if i < 0 || i >= n || i >= @array.len files then Ok (@mutableArray.toArray allDiags, fixedCount)
+  else
+    let (file, aliases) = @array.at files i
+    let _ = if doFix && not (@cd_util.linkFree file) then raise (IoError { message = "unsafe fix path " ++ file }) else ()
+    let src = @fs.readFile file
+    let pluginRes =
+      if @array.len sessions == 0 then
+        Ok (@array.empty ())
+      else
+        let impPaths = extractImportPaths aliases 0 (@array.len aliases) (@mutableArray.new ())
+        let input = buildPluginInputForFile file src impPaths
+        evalPluginsForFile sessions 0 (@array.len sessions) input (@mutableArray.new ())
+    match pluginRes with
+      | Err msg -> Err msg
+      | Ok pluginDiags ->
+        let opts = @check_lint.UnifiedCheckOptions {
+          checkFmt = not noFmt,
+          checkLint = not noLint,
+          importedAliases = @array.empty ()
+        }
+        let diags0 = @check_lint.runUnifiedCheckWithFlags file src opts false false pluginDiags
+        let (finalDiags, nextFixed) =
+          if doFix then
+            let (afterLint, cntLint) =
+              match @check_lint.applyAutoFixes src diags0 with
+                | Ok pair -> pair
+                | Err _ -> (src, 0)
+            let afterFmt =
+              if not noFmt then
+                match @fmt.formatSource afterLint with
+                  | Ok formatted -> formatted
+                  | Err _ -> afterLint
+              else afterLint
+            let changed = afterFmt != src
+            let _ = if changed && not (@cd_util.linkFree file) then raise (IoError { message = "unsafe fix path " ++ file }) else if changed then @fs.writeFile file afterFmt else ()
+            let remaining = if changed then @check_lint.runUnifiedCheckWithFlags file afterFmt opts false false pluginDiags else diags0
+            let delta = if changed then (if cntLint > 0 then cntLint else 1) else 0
+            (remaining, fixedCount + delta)
+          else
+            (diags0, fixedCount)
+        let _ = appendDiags finalDiags 0 (@array.len finalDiags) allDiags
+        checkFilesLoop files (i + 1) n sessions noFmt noLint doFix allDiags nextFixed
+
+fn checkFilesWithSessions :
+  Array (String, Array (String, String)) -> Int -> Int ->
+  Array @check_plugin.PreparedPlugin -> Bool -> Bool -> Bool ->
+  MutableArray @check_lint.CheckDiag ->
+  Result (Array @check_lint.CheckDiag, Int) String ! [IoError] with { Fs, @wasm_runner.WasmRunner, Mut }
+fn checkFilesWithSessions files start stop preps noFmt noLint fix out =
+  if @array.len preps == 0 then
+    checkFilesLoop files start stop (@array.empty ()) noFmt noLint fix out 0
+  else
+    match openPluginSessions preps with
+      | Err msg -> Err msg
+      | Ok sessions ->
+        let res =
+          (
+            checkFilesLoop files start stop sessions noFmt noLint fix out 0
+          ) |> catch
+            | IoError { message } ->
+              let _ = closePluginSessions sessions 0 (@array.len sessions)
+              raise (IoError { message = message })
+        let _ = closePluginSessions sessions 0 (@array.len sessions)
+        res
+
+fn buildFileChunksLoop : Int -> Int -> Int -> MutableArray (Int, Int) -> Array (Int, Int) with { Mut }
+fn buildFileChunksLoop pos n chunkSize out =
+  if pos >= n then @mutableArray.toArray out
+  else
+    let next = if pos + chunkSize < n then pos + chunkSize else n
+    let _ = @mutableArray.push out (pos, next)
+    buildFileChunksLoop next n chunkSize out
+
+fn mergeChecks : Array (Result (Array @check_lint.CheckDiag, Int) String) -> Int -> MutableArray @check_lint.CheckDiag -> Int -> Result (Array @check_lint.CheckDiag, Int) String with { Mut }
+fn mergeChecks parts i out fixed =
+  if i < 0 || i >= @array.len parts then Ok (@mutableArray.toArray out, fixed)
+  else
+    match @array.at parts i with
+      | Err msg -> Err msg
+      | Ok pair ->
+        let (ds, count) = pair
+        let _ = appendDiags ds 0 (@array.len ds) out
+        mergeChecks parts (i + 1) out (fixed + count)
+
+pub fn checkFiles :
+  Array (String, Array (String, String)) -> Array @check_plugin.PreparedPlugin -> Bool -> Bool -> Bool ->
+  MutableArray @check_lint.CheckDiag -> Result (Array @check_lint.CheckDiag, Int) String ! [IoError] with { Fs, @wasm_runner.WasmRunner, Async, Mut }
+pub fn checkFiles files preps noFmt noLint fix out =
+  let n = @array.len files
+  let jobs = @parallelism.jobs ()
+  if fix || n < 8 || jobs <= 1 then
+    checkFilesWithSessions files 0 n preps noFmt noLint fix out
+  else
+    let chunkCount =
+      if jobs < n then (if jobs > 0 then jobs else 1)
+      else if n > 0 then n
+      else 1
+    let chunkSize = if chunkCount > 0 then (n + chunkCount - 1) / chunkCount else n
+    let chunks = buildFileChunksLoop 0 n chunkSize (@mutableArray.new ())
+    let checkChunk = \pair ->
+      let (start, stop) = pair
+      checkFilesWithSessions files start stop preps noFmt noLint false (@mutableArray.new ())
+    let parts = @array.parallelMapChunked 1 checkChunk chunks
+    mergeChecks parts 0 out 0
+
+pub fn convertCheckDiagsToUnified : Array @check_lint.CheckDiag -> Int -> Int -> MutableArray @diag.Diagnostic -> Unit with { Mut }
+pub fn convertCheckDiagsToUnified ds i n out =
+  if i < 0 || i >= n || i >= @array.len ds then ()
+  else
+    let _ = @mutableArray.push out (@check_lint.checkDiagToDiagnostic (@array.at ds i))
+    convertCheckDiagsToUnified ds (i + 1) n out
+
+pub fn appendDiagList : List @diag.Diagnostic -> Int -> Int -> MutableArray @diag.Diagnostic -> Unit with { Mut }
+pub fn appendDiagList ds i n out =
+  if i < 0 || i >= n || i >= @list.len ds then ()
+  else
+    let _ = @mutableArray.push out (@list.at ds i)
+    appendDiagList ds (i + 1) n out
+
+pub fn copySourcesMap : MutableMap String String -> MutableMap String String -> Unit with { Mut }
+pub fn copySourcesMap src dst =
+  let ks = @mutableMap.keys src
+  copySourcesKeys src ks 0 (@list.len ks) dst
+
+fn copySourcesKeys : MutableMap String String -> List String -> Int -> Int -> MutableMap String String -> Unit with { Mut }
+fn copySourcesKeys src ks i n dst =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let _ = @mutableMap.set dst k (@mutableMap.getOr src k "")
+    copySourcesKeys src ks (i + 1) n dst
+
+pub fn loadSourcesForFiles : Array (String, Array (String, String)) -> Int -> Int -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut }
+pub fn loadSourcesForFiles files i n out =
+  if i < 0 || i >= n || i >= @array.len files then ()
+  else
+    let (file, _) = @array.at files i
+    let _ =
+      if not (@mutableMap.has out file) && @fs.exists file then
+        @mutableMap.set out file (@fs.readFile file)
+      else ()
+    loadSourcesForFiles files (i + 1) n out
+
+fn collectE2eForeignPrefixes : List @typ.CheckedPkg -> Int -> MutableArray String -> Unit with { Mut }
+fn collectE2eForeignPrefixes pkgs i out =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ = appendStrList p.e2eForeign 0 (@list.len p.e2eForeign) out
+    collectE2eForeignPrefixes pkgs (i + 1) out
+
+fn collectGoShimSymsMap : List @foreign_go.GoForeignDecl -> Int -> MutableMap String Int -> Unit with { Mut }
+fn collectGoShimSymsMap decls i out =
+  if i < 0 || i >= @list.len decls then ()
+  else
+    let d = @list.at decls i
+    let _ = @mutableMap.set out (@mir.goCShimSymbol d.pkgPath d.tkyFnName) 1
+    collectGoShimSymsMap decls (i + 1) out
+
+pub fn checkOrdinaryTests : String -> String -> MutableArray @check_lint.CheckDiag -> Unit ! [IoError] with { Fs, Env, Mut, Async }
+pub fn checkOrdinaryTests dir target out =
+  let graph = @pkg.discoverWorkspaceForTargetWithMode dir target @pkg.DiscoverTest
+  let result = @typ.checkWorkspaceWithDiagnostics graph @typ.ModeTest
+  let ws = result.inc.ws
+  if @diag.hasErrorDiagnostics result.diags || @list.len ws.tests == 0 then ()
+  else
+    let (program, _) = @mir.lowerWorkspaceWithModeAndMeta ws @mir.ModeTest
+    let _ = @check_lint.lintIsolatedTests ws out
+    let prefixes = @mutableArray.new ()
+    let _ = collectE2eForeignPrefixes ws.packages 0 prefixes
+    let goSyms = @mutableMap.new ()
+    let _ = collectGoShimSymsMap (@mir.collectWorkspaceGoDecls ws) 0 goSyms
+    @check_lint.lintExternalTestsWithPolicy ws.tests program.functions (@mutableArray.toList prefixes) goSyms out
+
+-- Keep E2E failures separate from ordinary test diagnostics. These tests
+-- only need the checked syntax tree, never lowering or execution.
+fn hasTestSources : @pkg.PackageInfo -> Bool
+fn hasTestSources p = @list.len p.wbtestFiles > 0 || @list.len p.bbtestFiles > 0
+
+pub fn checkE2ETests : String -> String -> MutableArray @check_lint.CheckDiag -> Unit ! [IoError] with { Fs, Env, Mut, Async }
+pub fn checkE2ETests dir target out =
+  let graph = @pkg.discoverWorkspaceForTargetWithMode dir target @pkg.DiscoverE2E
+  if not (@list.fold (\found p -> found || hasTestSources p) false graph.packages) then ()
+  else
+    let result = @typ.checkWorkspaceWithDiagnostics graph @typ.ModeTest
+    if @diag.hasErrorDiagnostics result.diags then ()
+    else @check_lint.lintIsolatedTests result.inc.ws out

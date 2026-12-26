@@ -1,0 +1,734 @@
+-- Raw argv pre-parsing, 4-stage resolution, and command interpretation (@cli_driver).
+
+fn findFirstCommandTokenLoop : Array String -> Int -> Int -> Option (Int, String)
+fn findFirstCommandTokenLoop argv i n =
+  if i < 0 || i >= n || i >= @array.len argv then None
+  else
+    let tok = @array.at argv i
+    if tok == "--" then None
+    else if tok == "-C" || tok == "--directory" || tok == "--target-dir" || tok == "-j" || tok == "--jobs" then
+      findFirstCommandTokenLoop argv (i + 2) n
+    else if @str.startsWith tok "-" then
+      findFirstCommandTokenLoop argv (i + 1) n
+    else
+      Some (i, tok)
+
+fn sliceAfterIndex : Array String -> Int -> Array String
+fn sliceAfterIndex argv idx =
+  let n = @array.len argv
+  if idx >= n then @array.empty ()
+  else @array.sliceClamped argv idx n
+
+fn arrayContains : Array String -> String -> Int -> Int -> Bool
+fn arrayContains arr needle i n =
+  if i < 0 || i >= n || i >= @array.len arr then false
+  else if @array.at arr i == needle then true
+  else arrayContains arr needle (i + 1) n
+
+fn findStrOptValLoop : Array String -> String -> String -> Int -> Int -> String
+fn findStrOptValLoop argv longFlag shortFlag i n =
+  if i < 0 || i >= n || n > @array.len argv then ""
+  else
+    let tok = @array.at argv i
+    if tok == "--" then ""
+    else if (tok == longFlag || (@str.len shortFlag > 0 && tok == shortFlag)) && i + 1 < n then
+      @array.at argv (i + 1)
+    else if @str.startsWith tok (longFlag ++ "=") then
+      @str.sliceClamped tok (@str.len longFlag + 1) (@str.len tok)
+    else
+      findStrOptValLoop argv longFlag shortFlag (i + 1) n
+
+-- bench keeps its own parser. Consume the global job option on
+-- either side of the subcommand, stopping at the argument separator.
+fn rawJobArgs : DriverEnv -> Int -> Int -> Option String -> MutableArray String -> Result (Int, Array String) String with { Mut }
+fn rawJobArgs env cmdIdx i value rest =
+  let argv = env.argv
+  if i < 0 || i >= @array.len argv then
+    let raw =
+      match value with
+        | Some s -> Ok s
+        | None ->
+          match @map.getOpt env.env "TKY_JOBS" with
+            | Some s -> Ok s
+            | None ->
+              match @map.getOpt env.config "jobs" with
+                | None -> Ok "0"
+                | Some (@sjson.JInt n) -> Ok (@int.toString n)
+                | Some (@sjson.JString s) -> Ok s
+                | Some _ -> Err "expected integer"
+    match raw with
+      | Err msg -> Err msg
+      | Ok s ->
+        match @cli.parseStrictInt s with
+          | Err msg -> Err msg
+          | Ok n -> Ok ((if n < 0 then 0 else n), @mutableArray.toArray rest)
+  else
+    let arg = @array.at argv i
+    if arg == "--" then
+      let _ = @cd_util.appendStrings (@array.toList argv) i (@array.len argv) rest
+      rawJobArgs env cmdIdx (@array.len argv) value rest
+    else if arg == "-j" || arg == "--jobs" then
+      if i + 1 >= @array.len argv then Err "missing job count"
+      else rawJobArgs env cmdIdx (i + 2) (Some (@array.at argv (i + 1))) rest
+    else if @str.startsWith arg "--jobs=" then
+      rawJobArgs env cmdIdx (i + 1) (Some (@str.sliceClamped arg 7 (@str.len arg))) rest
+    else
+      let _ = if i > cmdIdx then @mutableArray.push rest arg else ()
+      rawJobArgs env cmdIdx (i + 1) value rest
+
+fn extractPreGlobalOpts : DriverEnv -> Int -> GlobalOpts
+fn extractPreGlobalOpts env jobs =
+  let argv = env.argv
+  let n = @array.len argv
+  let d0 = findStrOptValLoop argv "--directory" "-C" 0 n
+  let dir =
+    if @str.len d0 > 0 then d0
+    else @map.getOr env.env "TKY_DIR" "."
+  let td0 = findStrOptValLoop argv "--target-dir" "" 0 n
+  let targetDir =
+    if @str.len td0 > 0 then td0
+    else @map.getOr env.env "TKY_TARGET_DIR" "_build"
+  let outJson =
+    arrayContains argv "--output-json" 0 n || arrayContains argv "--json" 0 n
+      || @map.getOr env.env "TKY_OUTPUT_JSON" "" == "true"
+      || @map.getOr env.env "TKY_JSON" "" == "true"
+  let quiet = arrayContains argv "--quiet" 0 n || arrayContains argv "-q" 0 n
+  let verbose = arrayContains argv "--verbose" 0 n || arrayContains argv "-v" 0 n
+  let dryRun = arrayContains argv "--dry-run" 0 n
+  let denyWarn = arrayContains argv "--deny-warn" 0 n
+  let frozen = arrayContains argv "--frozen" 0 n
+  let showSchema = arrayContains argv "--schema" 0 n
+  GlobalOpts {
+    dir = dir,
+    targetDir = targetDir,
+    outputJson = outJson,
+    quiet = quiet,
+    verbose = verbose,
+    dryRun = dryRun,
+    jobs = jobs,
+    denyWarn = denyWarn,
+    frozen = frozen,
+    showSchema = showSchema
+  }
+
+fn optStrVal : @cli.Context -> @cli.OptionDef String -> String -> String ! [@cli.CliError]
+fn optStrVal ctx opt defVal =
+  match @cli.getString ctx opt with
+    | Some s -> s
+    | None -> defVal
+
+fn optIntVal : @cli.Context -> @cli.OptionDef Int -> Int -> Int ! [@cli.CliError]
+fn optIntVal ctx opt defVal =
+  match @cli.getInt ctx opt with
+    | Some v -> v
+    | None -> defVal
+
+fn posStrVal : @cli.Context -> @cli.PosDef String -> String -> String ! [@cli.CliError]
+fn posStrVal ctx pos defVal =
+  match @cli.getPosString ctx pos with
+    | Some s -> s
+    | None -> defVal
+
+fn parseSignOptsFromCtx : String -> @cli.Context -> SignOpts ! [@cli.CliError]
+fn parseSignOptsFromCtx sub ctx =
+  SignOpts {
+    sub = sub,
+    name = "",
+    rootSecret = optStrVal ctx (@cli.stringOpt "root-secret") "",
+    releasePub = optStrVal ctx (@cli.stringOpt "release-pub") "",
+    releaseSecret = optStrVal ctx (@cli.stringOpt "release-secret") "",
+    certPath = optStrVal ctx (@cli.stringOpt "cert") "",
+    apps = @cli.getStrings ctx (@cli.stringsOpt "app"),
+    days = optIntVal ctx (@cli.intOpt "days" |> @cli.optDefault 90) 90,
+    appId = optStrVal ctx (@cli.stringOpt "app-id") "",
+    appName = optStrVal ctx (@cli.stringOpt "app-name") "",
+    version = optStrVal ctx (@cli.stringOpt "pkg-version" |> @cli.optDefault "0.1.0") "0.1.0",
+    buildNum = optIntVal ctx (@cli.intOpt "build" |> @cli.optDefault 1) 1,
+    payload = optStrVal ctx (@cli.stringOpt "payload") "",
+    artifactPath = posStrVal ctx (@cli.optionalPos "path") "",
+    embed = @cli.getBool ctx (@cli.boolOpt "embed"),
+    pkgPath = optStrVal ctx (@cli.stringOpt "package") "",
+    trustRoots = @cli.getStrings ctx (@cli.stringsOpt "trust-root"),
+    revocationList = optStrVal ctx (@cli.stringOpt "revocation-list") "",
+    sequence = optIntVal ctx (@cli.intOpt "sequence" |> @cli.optDefault 1) 1,
+    keyIds = @cli.getStrings ctx (@cli.stringsOpt "key-id"),
+    pkgHashes = @cli.getStrings ctx (@cli.stringsOpt "package-hash"),
+    outPath = optStrVal ctx (makeOutOpt ()) "",
+    outSigPath = optStrVal ctx (@cli.stringOpt "out-sig") "",
+    pkgUrl = optStrVal ctx (@cli.stringOpt "package-url") "",
+    pkgSha256 = optStrVal ctx (@cli.stringOpt "package-sha256") "",
+    pkgSize = optIntVal ctx (@cli.intOpt "package-size" |> @cli.optDefault 0) 0,
+    notes = optStrVal ctx (@cli.stringOpt "notes") "",
+    pubDate = optStrVal ctx (@cli.stringOpt "pub-date") "",
+    manifestPath = optStrVal ctx (@cli.stringOpt "manifest") "",
+    sigPath = optStrVal ctx (@cli.stringOpt "sig") "",
+    pubKey = optStrVal ctx (@cli.stringOpt "pub-key") ""
+  }
+
+fn resolveTemplateFromCtx : @cli.Context -> String ! [@cli.CliError]
+fn resolveTemplateFromCtx ctx =
+  let isApp = @cli.getBool ctx (@cli.boolOpt "app")
+  let isUi = @cli.getBool ctx (@cli.boolOpt "ui")
+  if @cli.getBool ctx (@cli.boolOpt "webext") then "webext"
+  else if isUi then "ui"
+  else if isApp then "app"
+  else "lib"
+
+fn interpretCommand : GlobalOpts -> Array String -> @cli.Context -> Array String -> ParseOutcome ! [@cli.CliError]
+fn interpretCommand g path ctx passArgs =
+  let plen = @array.len path
+  if plen < 2 then
+    ParsePrint (@cli.renderHelp (buildCliApp ()))
+  else
+    let top = @array.at path 1
+    let sub1 = if plen >= 3 then @array.at path 2 else ""
+    let sub2 = if plen >= 4 then @array.at path 3 else ""
+    match top with
+      | "build" ->
+        let rawTarget = optStrVal ctx (makeTargetOpt ()) "native"
+        let backend = optStrVal ctx (makeBackendOpt ()) ""
+        let triple = optStrVal ctx (makeTripleOpt ()) ""
+        let cc = optStrVal ctx (makeCcOpt ()) ""
+        let outPath = optStrVal ctx (makeOutOpt ()) ""
+        let bindingsDir = optStrVal ctx (makeEmitBindingsOpt ()) ""
+        let emitHeaderExp = @cli.getBoolExplicit ctx (makeEmitHeaderOpt ())
+        let emitJsExp = @cli.getBoolExplicit ctx (makeEmitJsOpt ())
+        let emitWitExp = @cli.getBoolExplicit ctx (makeEmitWitOpt ())
+        let wasmOptExp = @cli.getBoolExplicit ctx (makeWasmOptOpt ())
+        let hasWasmOptFlag =
+          match wasmOptExp with
+            | Some _ -> true
+            | None -> false
+        let emitGo = @cli.getBool ctx (makeEmitGoOpt ())
+        let release = @cli.getBool ctx (makeReleaseOpt ())
+        let noCache = @cli.getBool ctx (makeNoCacheOpt ())
+        let singleC = @cli.getBool ctx (singleCOpt ())
+        let buildStats = @cli.getBool ctx (makeBuildStatsOpt ())
+        let timings = @cli.getBool ctx (makeTimingsOpt ())
+        let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+        match validateWasmTargetFlags @wasm_cm.CmdBuild rawTarget (optBoolToPlain emitJsExp) (optBoolToPlain emitWitExp) with
+          | Err pair ->
+            let (code, msg) = pair
+            ParseErr code msg
+          | Ok plan ->
+            if bindingsDir != "" then
+              if plan.targetName != "native" && plan.targetName != "macos" && plan.targetName != "android" then
+                ParseErr "TKY-CLI-001" "--emit-bindings requires a native target"
+              else if outPath != "" || optBoolToPlain emitHeaderExp || emitGo || hasWasmOptFlag then
+                ParseErr "TKY-CLI-001" "--emit-bindings cannot be combined with -o, --emit-header, --emit-go, or --wasm-opt"
+              else ParseOk g (CmdEmitBindings (resolveEffectiveDir g posDir) bindingsDir plan.targetName)
+            else
+              ParseOk g (CmdBuild (BuildOpts {
+                dir = resolveEffectiveDir g posDir,
+                target = plan.targetName,
+                backend = backend,
+                triple = triple,
+                cc = cc,
+                outPath = outPath,
+                emitHeader = emitHeaderExp,
+                emitJs = emitJsExp,
+                emitWit = emitWitExp,
+                wasmOpt = wasmOptExp,
+                emitGo = emitGo,
+                release = release,
+                noCache = noCache,
+                singleC = singleC,
+                buildStats = buildStats,
+                timings = timings
+              }))
+      | "run" ->
+        let rawTarget = optStrVal ctx (makeTargetOpt ()) "native"
+        let backend = optStrVal ctx (makeBackendOpt ()) ""
+        let invoke = optStrVal ctx (@cli.stringOpt "invoke") ""
+        let emitJsExp = @cli.getBoolExplicit ctx (makeEmitJsOpt ())
+        let release = @cli.getBool ctx (makeReleaseOpt ())
+        let noCache = @cli.getBool ctx (makeNoCacheOpt ())
+        let buildStats = @cli.getBool ctx (makeBuildStatsOpt ())
+        let timings = @cli.getBool ctx (makeTimingsOpt ())
+        let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+        match validateWasmTargetFlags @wasm_cm.CmdRun rawTarget (optBoolToPlain emitJsExp) false with
+          | Err pair ->
+            let (code, msg) = pair
+            ParseErr code msg
+          | Ok plan ->
+            if invoke != "" && not plan.isComponentModel then ParseErr "TKY-CLI-001" "--invoke requires --target wasm-cm"
+            else ParseOk g (CmdRun (RunOpts {
+              dir = resolveEffectiveDir g posDir,
+              target = plan.targetName,
+              backend = backend,
+              invoke = invoke,
+              emitJs = emitJsExp,
+              release = release,
+              noCache = noCache,
+              buildStats = buildStats,
+              timings = timings,
+              passArgs = passArgs
+            }))
+      | "check" ->
+        let rawTarget = optStrVal ctx (makeTargetOpt ()) "native"
+        let fix = @cli.getBool ctx (@cli.boolOpt "fix")
+        let noPlugins = @cli.getBool ctx (@cli.boolOpt "no-plugins")
+        let noFmt = @cli.getBool ctx (@cli.boolOpt "no-fmt")
+        let noLint = @cli.getBool ctx (@cli.boolOpt "no-lint")
+        let timings = @cli.getBool ctx (makeTimingsOpt ())
+        let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+        match validateWasmTargetFlags @wasm_cm.CmdCheck rawTarget false false with
+          | Err pair ->
+            let (code, msg) = pair
+            ParseErr code msg
+          | Ok plan ->
+            ParseOk g (CmdCheck (CheckOpts {
+              dir = resolveEffectiveDir g posDir,
+              target = plan.targetName,
+              fix = fix,
+              noPlugins = noPlugins,
+              noFmt = noFmt,
+              noLint = noLint,
+              timings = timings
+            }))
+      | "fmt" ->
+        let checkOnly = @cli.getBool ctx (@cli.boolOpt "check")
+        let paths = @cli.getPosStrings ctx (@cli.variadicPos "paths")
+        ParseOk g (CmdFmt (FmtOpts { paths = paths, checkOnly = checkOnly }))
+      | "test" ->
+        let rawTarget = optStrVal ctx (makeTargetOpt ()) "native"
+        let backend = optStrVal ctx (makeBackendOpt ()) ""
+        let mutate = @cli.getBool ctx (@cli.boolOpt "mutate")
+        let enableCov = @cli.getBool ctx (@cli.boolOpt "enable-coverage")
+        let maxMut = optIntVal ctx (@cli.intOpt "max-mutants" |> @cli.optDefault 200) 200
+        let failFast = @cli.getBool ctx (@cli.boolOpt "fail-fast")
+        let gen = @cli.getBool ctx (@cli.boolOpt "gen")
+        let noSync = @cli.getBool ctx (@cli.boolOpt "no-sync") || @cli.getBool ctx (@cli.boolOpt "check-sync")
+        let pbtRunsRaw = optIntVal ctx (@cli.intOpt "pbt-runs" |> @cli.optDefault 32) 32
+        let pbtRuns = if pbtRunsRaw < 0 then 0 else pbtRunsRaw
+        let outA = optStrVal ctx (makeOutOpt ()) ""
+        let outB = optStrVal ctx (@cli.stringOpt "out") ""
+        let genOut = if @str.len outB > 0 then outB else outA
+        let timings = @cli.getBool ctx (makeTimingsOpt ())
+        let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+        let e2e = @cli.getBool ctx (@cli.boolOpt "e2e")
+        let allTests = @cli.getBool ctx (@cli.boolOpt "all")
+        if e2e && allTests then ParseErr "TKY-CLI-001" "--e2e and --all are mutually exclusive"
+        else if (e2e || allTests) && (gen || mutate) then
+          ParseErr "TKY-CLI-001" "--e2e and --all cannot be combined with --gen or --mutate"
+        else
+          match validateWasmTargetFlags @wasm_cm.CmdTest rawTarget false false with
+            | Err pair ->
+              let (code, msg) = pair
+              ParseErr code msg
+            | Ok plan ->
+              ParseOk g (CmdTest (TestOpts {
+                discovery = if e2e then @pkg.DiscoverE2E else if allTests then @pkg.DiscoverAllTests else @pkg.DiscoverTest,
+                dir = resolveEffectiveDir g posDir,
+                target = plan.targetName,
+                backend = backend,
+                mutate = mutate,
+                enableCoverage = enableCov,
+                maxMutants = maxMut,
+                failFast = failFast,
+                timings = timings,
+                gen = gen,
+                genOut = genOut,
+                noSync = noSync,
+                pbtRuns = pbtRuns
+              }))
+      | "fsl" ->
+        let noSync = @cli.getBool ctx (@cli.boolOpt "no-sync") || @cli.getBool ctx (@cli.boolOpt "check-sync")
+        let initFsl = @cli.getBool ctx (@cli.boolOpt "init-fsl")
+        let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+        ParseOk g (CmdFsl (FslOpts {
+          group = sub1,
+          sub = sub2,
+          dir = resolveEffectiveDir g posDir,
+          noSync = noSync,
+          initFsl = initFsl
+        }))
+      | "prove" ->
+        let noSync = @cli.getBool ctx (@cli.boolOpt "no-sync") || @cli.getBool ctx (@cli.boolOpt "check-sync")
+        let initFsl = @cli.getBool ctx (@cli.boolOpt "init-fsl")
+        let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+        ParseOk g (CmdProve (ProveOpts {
+          dir = resolveEffectiveDir g posDir,
+          noSync = noSync,
+          initFsl = initFsl
+        }))
+      | "lsp" ->
+        ParseOk g CmdLsp
+      | "ide" ->
+        let loc = optStrVal ctx (@cli.stringOpt "loc") ""
+        let sym = optStrVal ctx (@cli.stringOpt "symbol") ""
+        let newName = optStrVal ctx (@cli.stringOpt "new-name") ""
+        let fpath = optStrVal ctx (@cli.stringOpt "path") ""
+        let query = optStrVal ctx (@cli.stringOpt "query") ""
+        let outPath = optStrVal ctx (makeOutOpt ()) ""
+        let radius = optIntVal ctx (@cli.intOpt "radius" |> @cli.optDefault 3) 3
+        let apply = @cli.getBool ctx (@cli.boolOpt "apply")
+        let includeStd = @cli.getBool ctx (@cli.boolOpt "include-std")
+        let arg = posStrVal ctx (@cli.optionalPos "arg") ""
+        let effSym = if @str.len sym > 0 then sym else arg
+        let effPath = if @str.len fpath > 0 then fpath else arg
+        let effQuery = if @str.len query > 0 then query else arg
+        ParseOk g (CmdIde (IdeOpts {
+          hintFn = optStrVal ctx (@cli.stringOpt "fn" |> @cli.optDefault "") "",
+          hintLines = optStrVal ctx (@cli.stringOpt "lines" |> @cli.optDefault "") "",
+          sub = sub1,
+          dir = resolveEffectiveDir g "",
+          symbol = effSym,
+          newName = newName,
+          loc = loc,
+          path = effPath,
+          query = effQuery,
+          outPath = outPath,
+          radius = radius,
+          apply = apply,
+          includeStd = includeStd
+        }))
+      | "info" ->
+        let target = optStrVal ctx (@cli.stringOpt "target" |> @cli.optDefault "all") "all"
+        let diffTarget = optStrVal ctx (@cli.stringOpt "diff-target") ""
+        let includeStd = @cli.getBool ctx (@cli.boolOpt "include-std")
+        let writeFiles = @cli.getBool ctx (@cli.boolOpt "write")
+        let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+        ParseOk g (CmdInfo (InfoOpts {
+          dir = resolveEffectiveDir g posDir,
+          target = target,
+          diffTarget = diffTarget,
+          includeStd = includeStd,
+          writeFiles = writeFiles
+        }))
+      | "explain" ->
+        let diagStr = optStrVal ctx (@cli.stringOpt "diagnostic") ""
+        let attrStr = optStrVal ctx (@cli.stringOpt "attribute") ""
+        let codePos = posStrVal ctx (@cli.optionalPos "code") ""
+        let dOpt =
+          if @str.len diagStr > 0 then Some diagStr
+          else if @str.len codePos > 0 then Some codePos
+          else None
+        let aOpt = if @str.len attrStr > 0 then Some attrStr else None
+        ParseOk g (CmdExplain (ExplainOpts { diagnostic = dOpt, attribute = aOpt }))
+      | "doc" ->
+        if sub1 != "build" && sub1 != "dev" then
+          ParsePrint (@cli.renderCommandHelp (buildCliApp ()) (@array.fromList ["tky", "doc"]) (makeDocCmd (makeGlobalOptDefs ())))
+        else
+          let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+          let rawPort = optIntVal ctx (@cli.intOpt "port" |> @cli.optDefault 3000) 3000
+          let rawInterval = optIntVal ctx (@cli.intOpt "interval-ms" |> @cli.optDefault 250) 250
+          let rawWatch =
+            match @cli.getBoolExplicit ctx (@cli.boolOpt "watch" |> @cli.optDefault true) with
+              | Some b -> b
+              | None -> true
+          ParseOk g (CmdDoc (DocOpts {
+            sub = sub1,
+            dir = resolveEffectiveDir g posDir,
+            outDir = optStrVal ctx (@cli.stringOpt "out") "",
+            html = @cli.getBool ctx (@cli.boolOpt "html" |> @cli.optDefault true),
+            includeStd = @cli.getBool ctx (@cli.boolOpt "include-std"),
+            packageFilter = optStrVal ctx (@cli.stringOpt "package") "",
+            urlFormat = optStrVal ctx (@cli.stringOpt "url-format" |> @cli.optDefault "clean") "clean",
+            mountPrefix = optStrVal ctx (@cli.stringOpt "mount-prefix" |> @cli.optDefault "/") "/",
+            searchIsland = @cli.getBool ctx (@cli.boolOpt "search-island"),
+            port = rawPort,
+            bindHost = optStrVal ctx (@cli.stringOpt "bind" |> @cli.optDefault "127.0.0.1") "127.0.0.1",
+            watch = rawWatch,
+            intervalMs = if rawInterval > 0 then rawInterval else 250,
+            once = @cli.getBool ctx (@cli.boolOpt "once")
+          }))
+      | "work" ->
+        if sub1 == "" then
+          ParsePrint (@cli.renderCommandHelp (buildCliApp ()) (@array.fromList ["tky", "work"]) (makeWorkCmd (makeGlobalOptDefs ())))
+        else if sub1 == "tree" then
+          let dup = @cli.getBool ctx (@cli.boolOpt "duplicates")
+          let noStd = @cli.getBool ctx (@cli.boolOpt "no-std")
+          let depth = optIntVal ctx (@cli.intOpt "depth" |> @cli.optDefault 0) 0
+          let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+          ParseOk g (CmdTree (TreeOpts {
+            dir = resolveEffectiveDir g posDir,
+            duplicates = dup,
+            includeStd = not noStd,
+            maxDepth = depth
+          }))
+        else if sub1 == "metadata" then
+          let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+          ParseOk g (CmdMetadata (resolveEffectiveDir g posDir))
+        else
+          let members = @cli.getPosStrings ctx (@cli.variadicPos "members")
+          ParseOk g (CmdWork (WorkOpts { sub = sub1, dir = resolveEffectiveDir g "", members = members }))
+      | "clean" ->
+        let incGlobal = @cli.getBool ctx (@cli.boolOpt "global-cache")
+        let incPlugin = @cli.getBool ctx (@cli.boolOpt "plugin-cache")
+        let cleanAll = @cli.getBool ctx (@cli.boolOpt "all")
+        let prune = @cli.getBool ctx (@cli.boolOpt "prune")
+        let maxSizeMb = optIntVal ctx (@cli.intOpt "max-size-mb" |> @cli.optDefault (-1)) (-1)
+        let maxAgeDays = optIntVal ctx (@cli.intOpt "max-age-days" |> @cli.optDefault (-1)) (-1)
+        let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+        ParseOk g (CmdClean (CleanOpts {
+          dir = resolveEffectiveDir g posDir,
+          includeGlobal = incGlobal,
+          includePlugins = incPlugin,
+          cleanAll = cleanAll,
+          prune = prune,
+          maxSizeMb = maxSizeMb,
+          maxAgeDays = maxAgeDays
+        }))
+      | "new" ->
+        let name = posStrVal ctx (@cli.requiredPos "name") ""
+        let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+        let tmpl = resolveTemplateFromCtx ctx
+        let force = @cli.getBool ctx (@cli.boolOpt "force")
+        ParseOk g (CmdNew (ScaffoldCmdOpts {
+          name = name,
+          targetDir = resolveEffectiveDir g posDir,
+          template = tmpl,
+          isInit = false,
+          force = force
+        }))
+      | "init" ->
+        let name = posStrVal ctx (@cli.optionalPos "name") ""
+        let tmpl = resolveTemplateFromCtx ctx
+        let force = @cli.getBool ctx (@cli.boolOpt "force")
+        ParseOk g (CmdInit (ScaffoldCmdOpts {
+          name = name,
+          targetDir = resolveEffectiveDir g "",
+          template = tmpl,
+          isInit = true,
+          force = force
+        }))
+      | "shell-completion" ->
+        let sh = posStrVal ctx (@cli.requiredPos "shell") ""
+        ParseOk g (CmdShellCompletion sh)
+      | "platform" ->
+        if sub1 != "cf" then
+          ParsePrint (@cli.renderCommandHelp (buildCliApp ()) (@array.fromList ["tky", "platform"]) (makePlatformCmd (makeGlobalOptDefs ())))
+        else if sub2 == "" then
+          ParsePrint (@cli.renderCommandHelp (buildCliApp ()) (@array.fromList ["tky", "platform", "cf"]) (makeCfCmd (makeGlobalOptDefs ())))
+        else
+          let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+          let mode = optStrVal ctx (@cli.stringOpt "wasm-mode" |> @cli.optDefault "wasm-jspi") "wasm-jspi"
+          if mode != "wasm-jspi" then ParseErr "TKY-CLI-001" "Worker --wasm-mode must be wasm-jspi"
+          else ParseOk g (CmdCf (CfOpts {
+            sub = sub2,
+            dir = resolveEffectiveDir g posDir,
+            workerName = optStrVal ctx (@cli.stringOpt "worker") "",
+            sourceFile = optStrVal ctx (@cli.stringOpt "file") "",
+            migrationsDir = optStrVal ctx (@cli.stringOpt "migrations-dir") "",
+            dbName = optStrVal ctx (@cli.stringOpt "db-name" |> @cli.optDefault "app-db") "app-db",
+            wasmMode = mode,
+            stateDir = optStrVal ctx (@cli.stringOpt "state-dir" |> @cli.optDefault ".cloudflare/state") ".cloudflare/state",
+            host = optStrVal ctx (@cli.stringOpt "host" |> @cli.optDefault "127.0.0.1") "127.0.0.1",
+            port = optIntVal ctx (@cli.intOpt "port" |> @cli.optDefault 0) 0,
+            watch =
+              match @cli.getBoolExplicit ctx (@cli.boolOpt "watch" |> @cli.optDefault true) with
+                | Some b -> b
+                | None -> true,
+            secrets = @cli.getStrings ctx (@cli.stringsOpt "secret"),
+            outputRoot = optStrVal ctx (@cli.stringOpt "output-root") "",
+            wasmPath = optStrVal ctx (@cli.stringOpt "wasm") "",
+            assetsDir = optStrVal ctx (@cli.stringOpt "assets-dir") "",
+            compatDate = optStrVal ctx (@cli.stringOpt "compat-date" |> @cli.optDefault "2026-12-01") "2026-12-01",
+            isPreview = @cli.getBool ctx (@cli.boolOpt "preview"),
+            buildMode = optStrVal ctx (@cli.stringOpt "mode") "",
+            domains = @cli.getStrings ctx (@cli.stringsOpt "domain"),
+            workersDev = @cli.getBool ctx (@cli.boolOpt "workers-dev"),
+            notFoundHandling = optStrVal ctx (@cli.stringOpt "not-found-handling") "",
+            accountId = optStrVal ctx (@cli.stringOpt "account-id") "",
+            complianceRegion = optStrVal ctx (@cli.stringOpt "compliance-region") "",
+            release = @cli.getBool ctx (makeReleaseOpt ()),
+            noCache = @cli.getBool ctx (makeNoCacheOpt ())
+          }))
+      | "db" ->
+        let migName = posStrVal ctx (@cli.optionalPos "name") ""
+        ParseOk g (CmdDb (DbOpts {
+          group = sub1,
+          sub = sub2,
+          dir = resolveEffectiveDir g "",
+          dialect = optStrVal ctx (@cli.stringOpt "dialect" |> @cli.optDefault "sqlite") "sqlite",
+          migrationsDir = optStrVal ctx (@cli.stringOpt "migrations-dir" |> @cli.optDefault "migrations") "migrations",
+          dbName = optStrVal ctx (@cli.stringOpt "db-name" |> @cli.optDefault "app-db") "app-db",
+          stateDir = optStrVal ctx (@cli.stringOpt "state-dir" |> @cli.optDefault ".cloudflare/state") ".cloudflare/state",
+          name = migName,
+          allowDestructive = @cli.getBool ctx (@cli.boolOpt "allow-destructive"),
+          targetPlan = optStrVal ctx (@cli.stringOpt "target-plan") "",
+          baselineSql = optStrVal ctx (@cli.stringOpt "baseline") "",
+          targetSql = optStrVal ctx (@cli.stringOpt "to") ""
+        }))
+      | "lang" ->
+        if sub1 == "c" && sub2 == "emit" then
+          let dir = posStrVal ctx (@cli.requiredPos "dir") "."
+          let out = posStrVal ctx (@cli.requiredPos "out") ""
+          ParseOk g (CmdEmitC (resolveEffectiveDir g dir) out (optStrVal ctx (makeTripleOpt ()) "") (optStrVal ctx (emitArgsOpt ()) ""))
+        else if sub1 == "go" && sub2 == "archive" then
+          let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+          ParseOk g (CmdGoArchive (GoArchiveOpts {
+            dir = resolveEffectiveDir g posDir,
+            outDir = optStrVal ctx (@cli.stringOpt "out-dir" |> @cli.optDefault "_build/go") "_build/go",
+            targetOs = optStrVal ctx (@cli.stringOpt "os" |> @cli.optDefault "darwin") "darwin",
+            emitGo = @cli.getBool ctx (makeEmitGoOpt ()),
+            emitWit = @cli.getBool ctx (makeEmitWitOpt ()),
+            goPackage = optStrVal ctx (@cli.stringOpt "go-package" |> @cli.optDefault "tkyclient") "tkyclient",
+            goModule = optStrVal ctx (@cli.stringOpt "go-module" |> @cli.optDefault "example.com/tkyclient") "example.com/tkyclient"
+          }))
+        else
+          ParsePrint (@cli.renderCommandHelp (buildCliApp ()) (@array.fromList ["tky", "lang"]) (makeLangCmd (makeGlobalOptDefs ())))
+      | "app" ->
+        if sub1 == "" then
+          ParsePrint (@cli.renderCommandHelp (buildCliApp ()) (@array.fromList ["tky", "app"]) (makeAppCmd (makeGlobalOptDefs ())))
+        else if sub1 == "build" then
+          let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+          let rawTarget = optStrVal ctx (makeTargetOpt ()) "headless"
+          match validateWasmTargetFlags @wasm_cm.CmdPackage rawTarget false false with
+            | Err pair ->
+              let (code, msg) = pair
+              ParseErr code msg
+            | Ok plan ->
+              ParseOk g (CmdAppBuild (AppBuildOpts {
+                dir = resolveEffectiveDir g posDir,
+                target = plan.targetName,
+                backend = optStrVal ctx (makeBackendOpt ()) "",
+                triple = optStrVal ctx (makeTripleOpt ()) "",
+                cc = optStrVal ctx (makeCcOpt ()) "",
+                outRoot = optStrVal ctx (makeOutOpt ()) "",
+                format = optStrVal ctx (@cli.stringOpt "format" |> @cli.optDefault "default") "default",
+                release = @cli.getBool ctx (makeReleaseOpt ()),
+                noCache = @cli.getBool ctx (makeNoCacheOpt ()),
+                signIdentity = optStrVal ctx (@cli.stringOpt "sign-identity" |> @cli.optDefault "-") "-",
+                entitlements = optStrVal ctx (@cli.stringOpt "entitlements") "",
+                provisioningProfile = optStrVal ctx (@cli.stringOpt "provisioning-profile") "",
+                iconPath = optStrVal ctx (@cli.stringOpt "icon") "",
+                keystorePath = optStrVal ctx (@cli.stringOpt "keystore") "",
+                keystoreAlias = optStrVal ctx (@cli.stringOpt "keystore-alias" |> @cli.optDefault "androiddebugkey") "androiddebugkey",
+                storePass = optStrVal ctx (@cli.stringOpt "store-pass" |> @cli.optDefault "android") "android",
+                keyPass = optStrVal ctx (@cli.stringOpt "key-pass" |> @cli.optDefault "android") "android",
+                releaseDate = optStrVal ctx (@cli.stringOpt "release-date" |> @cli.optDefault "2026-12-26") "2026-12-26"
+              }))
+        else if sub1 == "dev" then
+          let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+          let rawTarget = optStrVal ctx (makeTargetOpt ()) "headless"
+          match validateWasmTargetFlags @wasm_cm.CmdDev rawTarget false false with
+            | Err pair ->
+              let (code, msg) = pair
+              ParseErr code msg
+            | Ok plan ->
+              ParseOk g (CmdAppDev (AppDevOpts {
+                dir = resolveEffectiveDir g posDir,
+                target = plan.targetName,
+                backend = optStrVal ctx (makeBackendOpt ()) "",
+                once = @cli.getBool ctx (@cli.boolOpt "once"),
+                intervalMs = optIntVal ctx (@cli.intOpt "interval-ms" |> @cli.optDefault 250) 250
+              }))
+        else if sub1 == "manifest" then
+          let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+          ParseOk g (CmdAppManifest (resolveEffectiveDir g posDir))
+        else if sub1 == "targets" then
+          let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+          ParseOk g (CmdAppTargets (resolveEffectiveDir g posDir))
+        else if sub1 == "icons" then
+          let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+          ParseOk g (CmdAppIcons (IconsOpts {
+            target = optStrVal ctx (@cli.stringOpt "target" |> @cli.optDefault "macos") "macos",
+            bundleId = optStrVal ctx (@cli.stringOpt "bundle-id" |> @cli.optDefault "dev.tsukuyomi.app") "dev.tsukuyomi.app",
+            dir = resolveEffectiveDir g posDir,
+            sourcePath = optStrVal ctx (@cli.stringOpt "source") "",
+            outDir = optStrVal ctx (makeOutOpt ()) ""
+          }))
+        else if sub1 == "ota" then
+          if sub2 == "" then
+            ParsePrint (@cli.renderCommandHelp (buildCliApp ()) (@array.fromList ["tky", "app", "ota"]) (makeAppOtaCmd (makeGlobalOptDefs ())))
+          else
+            ParseOk g (CmdAppOta (parseSignOptsFromCtx sub2 ctx))
+        else
+          ParseErr "TKY-CLI-UNKNOWN" ("unknown app subcommand '" ++ sub1 ++ "'")
+      | "sign" ->
+        if sub1 == "" then
+          ParsePrint (@cli.renderCommandHelp (buildCliApp ()) (@array.fromList ["tky", "sign"]) (makeSignCmd (makeGlobalOptDefs ())))
+        else if sub1 == "keygen" then
+          let nm = posStrVal ctx (@cli.requiredPos "name") ""
+          ParseOk g (CmdSignKeygen nm)
+        else if sub1 == "certify" then
+          ParseOk g (CmdSignCertify (parseSignOptsFromCtx "certify" ctx))
+        else if sub1 == "artifact" then
+          ParseOk g (CmdSignArtifact (parseSignOptsFromCtx "artifact" ctx))
+        else if sub1 == "verify" then
+          ParseOk g (CmdSignVerify (parseSignOptsFromCtx "verify" ctx))
+        else if sub1 == "revoke" then
+          ParseOk g (CmdSignRevoke (parseSignOptsFromCtx "revoke" ctx))
+        else
+          ParseErr "TKY-CLI-UNKNOWN" ("unknown sign subcommand '" ++ sub1 ++ "'")
+      | _ ->
+        ParseErr "TKY-CLI-UNKNOWN" ("unknown command '" ++ top ++ "'")
+
+fn lintRejectionOutcome : Unit -> ParseOutcome
+fn lintRejectionOutcome () =
+  ParseErr
+    "TKY-CLI-LINT-UNIFIED"
+    "subcommand 'lint' does not exist; linting and formatting are unified into 'tky check'. Run 'tky check' or 'tky check --fix' instead."
+
+pub fn parseDriverArgs : DriverEnv -> ParseOutcome
+pub fn parseDriverArgs env =
+  let argv = env.argv
+  let n = @array.len argv
+  if n == 0 then
+    ParsePrint (@cli.renderHelp (buildCliApp ()))
+  else if arrayContains argv "--schema" 0 n then
+    ParsePrint (renderCliSchema ())
+  else
+    match findFirstCommandTokenLoop argv 0 n with
+      | Some pair ->
+        let (cmdIdx, cmdName) = pair
+        if cmdName == "lint" then
+          lintRejectionOutcome ()
+        else if cmdName == "bench" then
+          match @mut.withLocalMut (\() -> rawJobArgs env cmdIdx 0 None (@mutableArray.new ())) with
+            | Err msg -> ParseErr "TKY-CLI-INVALID-VALUE" ("invalid --jobs: " ++ msg)
+            | Ok pair ->
+              let (jobs, rest) = pair
+              let g = extractPreGlobalOpts env jobs
+              ParseOk g (CmdBench (BenchOpts { rawArgs = rest }))
+        else if cmdName == "coverage" then
+          let g = extractPreGlobalOpts env 0
+          let sub = @array.getOr argv (cmdIdx + 1) "analyze"
+          let rest = sliceAfterIndex argv (cmdIdx + 2)
+          ParseOk g (CmdCoverage (CoverageOpts { sub = sub, rawArgs = rest }))
+        else
+          let app = buildCliApp ()
+          let gDefs = makeGlobalOptDefs ()
+          let cfg = @cli.runConfigFull argv env.env (\() -> Ok env.config) false
+          (
+            let res = @cli.dispatch app cfg
+            let g = readGlobalOpts gDefs res.context
+            let top = if @array.len res.commandPath >= 2 then @array.at res.commandPath 1 else ""
+            let nativeCommand = top == "build" || top == "test" || top == "run" || top == "app"
+            let selected = if nativeCommand then @str.trim (optStrVal res.context (makeBackendOpt ()) "") else ""
+            if selected != "" && selected != "c" && selected != "c11" then
+              ParseErr "TKY-CLI-INVALID-VALUE" ("unknown backend " ++ selected ++ " (expected c or c11)")
+            else if g.showSchema then
+              ParsePrint (renderCliSchema ())
+            else
+              interpretCommand g res.commandPath res.context res.passthrough
+          )
+            |> catch
+              | @cli.CliError { kind, message } ->
+                match kind with
+                  | @cli.HelpRequested text -> ParsePrint text
+                  | @cli.VersionRequested text -> ParsePrint text
+                  | @cli.CompletionRequested _ text -> ParsePrint text
+                  | @cli.UnknownCommand name _ ->
+                    if name == "lint" then lintRejectionOutcome ()
+                    else ParseErr "TKY-CLI-UNKNOWN-CMD" message
+                  | @cli.UnknownFlag _ _ -> ParseErr "TKY-CLI-UNKNOWN-FLAG" message
+                  | @cli.MissingRequired _ -> ParseErr "TKY-CLI-MISSING-REQUIRED" message
+                  | @cli.InvalidValue _ _ _ -> ParseErr "TKY-CLI-INVALID-VALUE" message
+                  | _ -> ParseErr "TKY-CLI-ERROR" message
+      | None ->
+        let app = buildCliApp ()
+        let cfg = @cli.runConfigFull argv env.env (\() -> Ok env.config) false
+        (
+          let _ = @cli.dispatch app cfg
+          ParsePrint (@cli.renderHelp app)
+        )
+          |> catch
+            | @cli.CliError { kind, message } ->
+              match kind with
+                | @cli.HelpRequested text -> ParsePrint text
+                | @cli.VersionRequested text -> ParsePrint text
+                | @cli.CompletionRequested _ text -> ParsePrint text
+                | _ -> ParseErr "TKY-CLI-ERROR" message

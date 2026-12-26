@@ -1,0 +1,271 @@
+-- Native test batch grouping, coverage trim, and deterministic publication (@cli_driver_check).
+
+pub(all) record BatchOutput {
+  prepMs : Int,
+  genMs : Int,
+  compileMs : Int,
+  runMs : Int,
+  cgMs : Int,
+  linkMs : Int,
+  rc : Int,
+  stdout : String,
+  stderr : String
+}
+
+fn collectTestClosuresStmts :
+  List @mir.MirStmt -> Int -> Int -> MutableMap String (Option @mir.MirClosureFn) -> TestGroup -> Unit with { Mut }
+fn collectTestClosuresStmts stmts i n closures out =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let _ =
+      match @list.at stmts i with
+        | @mir.MMakeClosure _ sym _ ->
+          match @mutableMap.getOr closures sym None with
+            | Some c ->
+              if @mutableMap.has out.seen sym then ()
+              else
+                let _ = @mutableMap.set out.seen sym 1
+                let _ = collectTestClosuresStmts c.body 0 (@list.len c.body) closures out
+                @mutableArray.push out.cs c
+            | None -> ()
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = collectTestClosuresStmts tb 0 (@list.len tb) closures out
+          collectTestClosuresStmts eb 0 (@list.len eb) closures out
+        | @mir.MCatch tb _ _ arms _ ->
+          let _ = collectTestClosuresStmts tb 0 (@list.len tb) closures out
+          collectTestClosuresCatch arms 0 (@list.len arms) closures out
+        | @mir.MMatch _ arms _ ->
+          collectTestClosuresMatch arms 0 (@list.len arms) closures out
+        | @mir.MWithLayerEnv _ _ _ body ->
+          collectTestClosuresStmts body 0 (@list.len body) closures out
+        | @mir.MStripMinedLoop _ _ _ _ _ body ->
+          collectTestClosuresStmts body 0 (@list.len body) closures out
+        | _ -> ()
+    collectTestClosuresStmts stmts (i + 1) n closures out
+
+fn collectTestClosuresCatch :
+  List @mir.MirCatchArm -> Int -> Int -> MutableMap String (Option @mir.MirClosureFn) -> TestGroup -> Unit with { Mut }
+fn collectTestClosuresCatch arms i n closures out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let b = (@list.at arms i).body
+    let _ = collectTestClosuresStmts b 0 (@list.len b) closures out
+    collectTestClosuresCatch arms (i + 1) n closures out
+
+fn collectTestClosuresMatch :
+  List @mir.MirMatchArm -> Int -> Int -> MutableMap String (Option @mir.MirClosureFn) -> TestGroup -> Unit with { Mut }
+fn collectTestClosuresMatch arms i n closures out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let b = (@list.at arms i).body
+    let _ = collectTestClosuresStmts b 0 (@list.len b) closures out
+    collectTestClosuresMatch arms (i + 1) n closures out
+
+pub fn indexTestClosures : List @mir.MirClosureFn -> Int -> MutableMap String (Option @mir.MirClosureFn) -> Unit with { Mut }
+pub fn indexTestClosures cs i out =
+  if i < 0 || i >= @list.len cs then ()
+  else
+    let c = @list.at cs i
+    let _ = @mutableMap.set out c.symbol (Some c)
+    indexTestClosures cs (i + 1) out
+
+-- Keep local closures beside the function that constructs them, including
+-- generic specializations whose defining package differs from the caller.
+pub(all) record TestGroup {
+  fs : MutableArray @mir.MirFn,
+  cs : MutableArray @mir.MirClosureFn,
+  seen : MutableMap String Int
+}
+
+pub fn emptyTestGroup : Unit -> TestGroup with { Mut }
+pub fn emptyTestGroup () =
+  TestGroup { fs = @mutableArray.new (), cs = @mutableArray.new (), seen = @mutableMap.new () }
+
+pub fn indexTestPackages : List @pkg.PackageInfo -> Int -> MutableMap String TestGroup -> Unit with { Mut }
+pub fn indexTestPackages pkgs i groups =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let _ = @mutableMap.set groups ("p" ++ @int.toString (@list.at pkgs i).pkgId) (emptyTestGroup ())
+    indexTestPackages pkgs (i + 1) groups
+
+pub fn groupTestFunctions : List @mir.MirFn -> Int -> MutableMap String TestGroup -> MutableMap String (Option @mir.MirClosureFn) -> TestGroup -> Unit with { Mut }
+pub fn groupTestFunctions fs i groups closures harness =
+  if i < 0 || i >= @list.len fs then ()
+  else
+    let f = @list.at fs i
+    let sym = f.symbol
+    let tag =
+      if @str.startsWith sym "tky_fn_p" || @str.startsWith sym "tky_layer_p" || @str.startsWith sym "tky_decode_p" || @str.startsWith sym "tky_schema_p" then
+        let parts = @str.split sym "_"
+        if @list.len parts > 2 then @list.at parts 2 else ""
+      else ""
+    -- The checker gives black-box helpers synthetic package IDs outside the
+    -- workspace graph. Keep those definitions with the batch entry point.
+    let group = @mutableMap.getOr groups tag harness
+    let _ = @mutableArray.push group.fs f
+    let _ = @mutableMap.set group.seen sym 1
+    let _ = collectTestClosuresStmts f.body 0 (@list.len f.body) closures group
+    groupTestFunctions fs (i + 1) groups closures harness
+
+pub fn pkgUsesAnyLiveLib : List String -> Int -> List String -> Bool
+pub fn pkgUsesAnyLiveLib pkgLibs i liveLibs =
+  if i < 0 || i >= @list.len pkgLibs then false
+  else
+    let lib = @list.at pkgLibs i
+    let matched = @list.fold (\acc live -> acc || live == lib || @str.endsWith live ("/" ++ lib)) false liveLibs
+    matched || pkgUsesAnyLiveLib pkgLibs (i + 1) liveLibs
+
+pub fn collectTestLinkFlags : List @pkg.PackageInfo -> Int -> List String -> Bool -> MutableMap String Bool -> MutableArray String -> Unit with { Mut }
+pub fn collectTestLinkFlags pkgs i liveLibs darwin seen out =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ =
+      if pkgUsesAnyLiveLib p.nativeLibs 0 liveLibs || (p.isMain && @cd_foreign.hasLivePkgLinkFlags p darwin) then
+        let _ = @cd_foreign.pushUniqueFlags p.linkFlags 0 seen out
+        @cd_foreign.pushUniqueFlags (if darwin then p.darwinLinkFlags else p.linuxLinkFlags) 0 seen out
+      else ()
+    collectTestLinkFlags pkgs (i + 1) liveLibs darwin seen out
+
+pub fn publishBatch : Bool -> Bool -> Int -> Int -> BatchOutput -> Unit ! [IoError] with { Io }
+pub fn publishBatch timings quiet idx total batch =
+  let _ =
+    if timings then
+      @io.eprintln ("test batch " ++ @int.toString (idx + 1) ++ "/" ++ @int.toString total ++
+        " prep_ms=" ++ @int.toString batch.prepMs ++ " generate_ms=" ++ @int.toString batch.genMs ++
+        " compile_ms=" ++ @int.toString batch.compileMs ++ " link_ms=" ++ @int.toString batch.linkMs ++
+        " run_ms=" ++ @int.toString batch.runMs)
+    else ()
+  let _ =
+    if total > 1 && not quiet then
+      @io.println ("Running test batch " ++ @int.toString (idx + 1) ++ "/" ++ @int.toString total)
+    else ()
+  let _ = if @str.len batch.stdout > 0 then @io.print batch.stdout else ()
+  let _ =
+    if @str.endsWith batch.stderr "\n" then @io.eprintln (@str.sliceClamped batch.stderr 0 (@str.len batch.stderr - 1))
+    else if @str.len batch.stderr > 0 then @io.eprintln batch.stderr
+    else ()
+  if batch.rc != 0 then raise (IoError { message = "tests failed with exit code " ++ @int.toString batch.rc })
+  else ()
+
+pub fn publishBatches : Bool -> Bool -> Array (Result BatchOutput String) -> Int -> Int -> Int -> (Int, Int) ! [IoError] with { Io, Mut }
+pub fn publishBatches timings quiet outputs i cg link =
+  publishBatchesProf timings quiet outputs i cg link (@ref.new 0) (@ref.new 0) (@ref.new 0)
+
+pub fn publishBatchesProf : Bool -> Bool -> Array (Result BatchOutput String) -> Int -> Int -> Int -> Ref -> Ref -> Ref -> (Int, Int) ! [IoError] with { Io, Mut }
+pub fn publishBatchesProf timings quiet outputs i cg link emitRef ccRef runRef =
+  if i < 0 || i >= @array.len outputs then (cg, link)
+  else
+    let batch =
+      match @array.at outputs i with
+        | Ok result -> result
+        | Err msg -> raise (IoError { message = msg })
+    let _ = publishBatch timings quiet i (@array.len outputs) batch
+    let _ = @ref.set emitRef (@ref.get emitRef + batch.prepMs + batch.genMs)
+    let _ = @ref.set ccRef (@ref.get ccRef + batch.compileMs)
+    let _ = @ref.set runRef (@ref.get runRef + batch.runMs)
+    publishBatchesProf timings quiet outputs (i + 1) (cg + batch.cgMs) (link + batch.linkMs) emitRef ccRef runRef
+
+-- A private directory per failed invocation keeps nested tests separate.
+-- Write the count last so a partial export cannot look complete.
+pub fn saveBatchEvidence : String -> Array (Result BatchOutput String) -> Int -> Unit ! [IoError] with { Fs }
+pub fn saveBatchEvidence dir outputs i =
+  if i < 0 then ()
+  else if i >= @array.len outputs then @fs.writeFile (@cd_util.joinPath dir "count") (@int.toString i)
+  else
+    let stem = @cd_util.joinPath dir (@int.toString i)
+    let _ =
+      match @array.at outputs i with
+        | Err msg -> @fs.writeFile (stem ++ ".error") msg
+        | Ok batch ->
+          let _ = @fs.writeFile (stem ++ ".stdout") batch.stdout
+          let _ = @fs.writeFile (stem ++ ".stderr") batch.stderr
+          @fs.writeFile (stem ++ ".exit") (@int.toString batch.rc)
+    saveBatchEvidence dir outputs (i + 1)
+
+-- Parallel runners may already have written results after the first failed
+-- batch. Keep exactly the coverage a serial run could have published.
+pub fn trimBatchCoverage : String -> Array (Result BatchOutput String) -> Int -> Bool -> Unit ! [IoError] with { @cache.CacheOs }
+pub fn trimBatchCoverage dir outputs i stopped =
+  if i < 0 || i >= @array.len outputs then ()
+  else if stopped then
+    let path = @cd_util.joinPath dir ("batch_" ++ @int.toString i ++ ".json")
+    let _ =
+      if not (@cache.unlinkFile path) then
+        raise (IoError { message = "failed to remove unpublished coverage " ++ path })
+      else ()
+    trimBatchCoverage dir outputs (i + 1) true
+  else
+    let failed =
+      match @array.at outputs i with
+        | Ok result -> result.rc != 0
+        | Err _ -> true
+    trimBatchCoverage dir outputs (i + 1) failed
+
+pub fn snapshotBatches : List (@mir.MirProgram, @mir.MirOptMeta) -> Int -> MutableArray (@mir.MirProgram, Map String @mir.MirFnFastMeta) -> Unit with { Mut }
+pub fn snapshotBatches batches i out =
+  if i < 0 || i >= @list.len batches then ()
+  else
+    let (mp, om) = @list.at batches i
+    let _ = @mutableArray.push out (mp, @mutableMap.toMap om.fastFns)
+    snapshotBatches batches (i + 1) out
+
+-- Only the atomic cursor crosses workers. Keep mutable results local until join.
+pub fn drainTestBatches :
+  Ref -> Int -> (Int -> a with { Io, Fs, Env, Proc, Clock, Mut, Async, @cache.CacheOs }) ->
+  MutableArray (Int, a) -> Array (Int, a) with { Io, Fs, Env, Proc, Clock, Mut, Async, @cache.CacheOs }
+pub fn drainTestBatches cursor count run local =
+  let i = @ref.inc cursor - 1
+  if i >= count then @mutableArray.toArray local
+  else
+    let _ = @mutableArray.push local (i, run i)
+    drainTestBatches cursor count run local
+
+pub fn restoreTestBatches : Array (Array (Int, a)) -> Int -> Int -> MutableArray a -> Array a with { Mut }
+pub fn restoreTestBatches groups worker slot out =
+  if worker < 0 || worker >= @array.len groups then @mutableArray.toArray out
+  else
+    let group = @array.at groups worker
+    if slot < 0 || slot >= @array.len group then restoreTestBatches groups (worker + 1) 0 out
+    else
+      let (i, result) = @array.at group slot
+      let _ = @mutableArray.set out i result
+      restoreTestBatches groups worker (slot + 1) out
+
+pub fn cleanCovBatchFiles : String -> List String -> Int -> Int -> Unit ! [IoError] with { @cache.CacheOs }
+pub fn cleanCovBatchFiles covDir entries i n =
+  if i < 0 || i >= n || i >= @list.len entries then ()
+  else
+    let name = @list.at entries i
+    let _ =
+      if @str.startsWith name "batch_" && @str.endsWith name ".json" then
+        let path = @cd_util.joinPath covDir name
+        if @cache.unlinkFile path then ()
+        else raise (IoError { message = "failed to remove stale coverage " ++ path })
+      else ()
+    cleanCovBatchFiles covDir entries (i + 1) n
+
+pub fn prepareCovDir : String -> Unit ! [IoError] with { Fs, @cache.CacheOs }
+pub fn prepareCovDir covDir =
+  let _ = @fs.mkdirAll covDir
+  let entries = @fs.listDir covDir
+  cleanCovBatchFiles covDir entries 0 (@list.len entries)
+
+pub fn independentCases : List @typ.CheckedTest -> Int -> Bool
+pub fn independentCases tests i =
+  if i < 0 || i >= @list.len tests then true
+  else (@list.at tests i).independent && independentCases tests (i + 1)
+
+pub fn casesUseClock : List @typ.CheckedTest -> Int -> Bool
+pub fn casesUseClock tests i =
+  if i < 0 || i >= @list.len tests then false
+  else (@list.at tests i).usesClock || casesUseClock tests (i + 1)
+
+-- Preserve the established 350-case partition for large suites and coverage.
+-- Smaller independent suites share the existing ordered process scheduler.
+pub fn nativeCaseBatchSize : Int -> Int -> Bool -> Bool -> Int
+pub fn nativeCaseBatchSize count jobs independent usesClock =
+  if count < 2 || count > 350 || jobs <= 1 || not independent then 350
+  -- Avoid extra compile/link work for tiny suites unless cases can sleep.
+  else if count < 4 && not usesClock then 350
+  else @parallelism.chunkFor count jobs

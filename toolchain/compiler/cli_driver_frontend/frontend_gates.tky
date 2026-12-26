@@ -1,0 +1,347 @@
+-- Frontend compilation, totality/todo/contract gates, and incremental cache metadata (@cli_driver_frontend).
+
+pub fn enforceExportInputs : @typ.CheckedWorkspace -> String -> Bool -> MutableMap String Int -> Unit ! [IoError] with { Mut }
+pub fn enforceExportInputs ws abi hasMain imports =
+  let problem = @typ.exportInputFailure ws abi hasMain imports
+  if problem == "" then () else raise (IoError { message = problem })
+
+pub fn compileWorkspaceWithMeta : String -> @typ.CheckMode -> @mir.LowerMode -> (@typ.CheckedWorkspace, @mir.MirProgram, @mir.MirOptMeta) ! [IoError] with { Fs, Env, Mut, Async }
+pub fn compileWorkspaceWithMeta dir checkMode lowerMode =
+  let dmode =
+    match lowerMode with
+      | @mir.ModeTest -> @pkg.DiscoverTest
+      | @mir.ModeMain -> @pkg.DiscoverBuild
+      | @mir.ModeMainAndExports -> @pkg.DiscoverBuild
+      | _ -> @pkg.DiscoverWorkspace
+  let graph = @pkg.discoverWorkspaceWithMode dir dmode
+  let checked = @typ.checkWorkspaceWithMode graph checkMode
+  let _ = enforceTotality checked
+  let imports = @mutableMap.new ()
+  let _ = collectGraphMainDirectImports graph.packages 0 (@list.len graph.packages) imports
+  let _ =
+    match lowerMode with
+      | @mir.ModeMainAndExports -> enforceExportInputs checked "wasm" (hasMainFn checked.packages 0 (@list.len checked.packages)) imports
+      | @mir.ModeLibrary -> enforceExportInputs checked "c" false imports
+      | _ -> ()
+  let (mirProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked lowerMode
+  (checked, mirProg, optMeta)
+
+pub fn compileWorkspace : String -> @typ.CheckMode -> @mir.LowerMode -> (@typ.CheckedWorkspace, @mir.MirProgram) ! [IoError] with { Fs, Env, Mut, Async }
+pub fn compileWorkspace dir checkMode lowerMode =
+  let (checked, mirProg, _) = compileWorkspaceWithMeta dir checkMode lowerMode
+  (checked, mirProg)
+
+pub fn hasMainFn : List @typ.CheckedPkg -> Int -> Int -> Bool with { Mut }
+pub fn hasMainFn pkgs i n =
+  if i < 0 || i >= n || i >= @list.len pkgs then false
+  else
+    let p = @list.at pkgs i
+    if p.isMain && @map.has p.fns "main" then true
+    else hasMainFn pkgs (i + 1) n
+
+pub fn findMainPkg : List @pkg.PackageInfo -> Int -> Int -> Option @pkg.PackageInfo ! [IoError]
+pub fn findMainPkg pkgs i n =
+  if i < 0 || i >= n || i >= @list.len pkgs then None
+  else
+    let p = @list.at pkgs i
+    if not p.isMain then findMainPkg pkgs (i + 1) n
+    else if hasMainPkgInfo pkgs (i + 1) n then
+      raise (IoError { message = "link options require a single is_main package" })
+    else Some p
+
+fn collectMirTodoMsgsStmts :
+  List @mir.MirStmt -> Int -> Int -> MutableMap Int String -> MutableArray String -> Unit with { Mut }
+fn collectMirTodoMsgsStmts stmts i n strMap out =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let _ =
+      match @list.at stmts i with
+        | @mir.MConstStr dst val -> @mutableMap.set strMap dst val
+        | @mir.MCallBuiltin _ name args _ ->
+          if name == "rt.todoPanic" then
+            let msg =
+              if @list.len args > 0 then
+                @mutableMap.getOr strMap (@list.at args 0) "unimplemented (todo)"
+              else
+                "unimplemented (todo)"
+            @mutableArray.push out msg
+          else ()
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = collectMirTodoMsgsStmts tb 0 (@list.len tb) strMap out
+          collectMirTodoMsgsStmts eb 0 (@list.len eb) strMap out
+        | @mir.MCatch tb _ _ arms _ ->
+          let _ = collectMirTodoMsgsStmts tb 0 (@list.len tb) strMap out
+          collectMirTodoMsgsCatch arms 0 (@list.len arms) strMap out
+        | @mir.MMatch _ arms _ ->
+          collectMirTodoMsgsMatch arms 0 (@list.len arms) strMap out
+        | @mir.MWithLayerEnv _ _ _ body ->
+          collectMirTodoMsgsStmts body 0 (@list.len body) strMap out
+        | @mir.MStripMinedLoop _ _ _ _ _ body ->
+          collectMirTodoMsgsStmts body 0 (@list.len body) strMap out
+        | _ -> ()
+    collectMirTodoMsgsStmts stmts (i + 1) n strMap out
+
+fn collectMirTodoMsgsCatch :
+  List @mir.MirCatchArm -> Int -> Int -> MutableMap Int String -> MutableArray String -> Unit with { Mut }
+fn collectMirTodoMsgsCatch arms i n strMap out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let b = (@list.at arms i).body
+    let _ = collectMirTodoMsgsStmts b 0 (@list.len b) strMap out
+    collectMirTodoMsgsCatch arms (i + 1) n strMap out
+
+fn collectMirTodoMsgsMatch :
+  List @mir.MirMatchArm -> Int -> Int -> MutableMap Int String -> MutableArray String -> Unit with { Mut }
+fn collectMirTodoMsgsMatch arms i n strMap out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let b = (@list.at arms i).body
+    let _ = collectMirTodoMsgsStmts b 0 (@list.len b) strMap out
+    collectMirTodoMsgsMatch arms (i + 1) n strMap out
+
+pub fn collectMirTodoMsgsFns : List @mir.MirFn -> Int -> Int -> MutableArray String -> Unit with { Mut }
+pub fn collectMirTodoMsgsFns fns i n out =
+  if i < 0 || i >= n || i >= @list.len fns then ()
+  else
+    let b = (@list.at fns i).body
+    let _ = collectMirTodoMsgsStmts b 0 (@list.len b) (@mutableMap.new ()) out
+    collectMirTodoMsgsFns fns (i + 1) n out
+
+pub fn collectMirTodoMsgsClosures : List @mir.MirClosureFn -> Int -> Int -> MutableArray String -> Unit with { Mut }
+pub fn collectMirTodoMsgsClosures cs i n out =
+  if i < 0 || i >= n || i >= @list.len cs then ()
+  else
+    let b = (@list.at cs i).body
+    let _ = collectMirTodoMsgsStmts b 0 (@list.len b) (@mutableMap.new ()) out
+    collectMirTodoMsgsClosures cs (i + 1) n out
+
+pub fn pushUniqueTodoEntry : String -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+pub fn pushUniqueTodoEntry entry seen out =
+  if @mutableMap.has seen entry then ()
+  else
+    let _ = @mutableMap.set seen entry 1
+    @mutableArray.push out entry
+
+pub fn appendAstTodoEntries :
+  List (String, String, Int, String) -> Int -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+pub fn appendAstTodoEntries todos i n seen out =
+  if i < 0 || i >= n || i >= @list.len todos then ()
+  else
+    let (pkgPath, file, line, reason) = @list.at todos i
+    let loc = if @str.len file > 0 then file ++ ":" ++ @int.toString line else pkgPath
+    let entry = if @str.len reason > 0 then loc ++ ": " ++ reason else loc
+    let _ = pushUniqueTodoEntry entry seen out
+    appendAstTodoEntries todos (i + 1) n seen out
+
+pub fn appendMirTodoEntries :
+  List String -> Int -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+pub fn appendMirTodoEntries msgs i n seen out =
+  if i < 0 || i >= n || i >= @list.len msgs then ()
+  else
+    let raw = @list.at msgs i
+    let prefix = "unimplemented (todo) at "
+    let clean =
+      if @str.startsWith raw prefix then
+        @str.sliceClamped raw (@str.len prefix) (@str.len raw)
+      else raw
+    let _ = pushUniqueTodoEntry clean seen out
+    appendMirTodoEntries msgs (i + 1) n seen out
+
+fn emitTodoWarningsLoop : List String -> Int -> Int -> Unit with { Io }
+fn emitTodoWarningsLoop entries i n =
+  if i < 0 || i >= n || i >= @list.len entries then ()
+  else
+    let _ = @io.eprintln ("warning [TKY-TODO-001]: unimplemented 'todo' at " ++ @list.at entries i)
+    emitTodoWarningsLoop entries (i + 1) n
+
+pub fn enforceTodoEntries : List String -> Bool -> Bool -> Unit ! [IoError] with { Io }
+pub fn enforceTodoEntries entries release quiet =
+  let n = @list.len entries
+  if n == 0 then ()
+  else if release then
+    let first = @list.at entries 0
+    let suffix = if n > 1 then " (+" ++ @int.toString (n - 1) ++ " more)" else ""
+    raise (IoError { message = "error [TKY-TODO-001]: release build rejected; unimplemented 'todo' remains at " ++ first ++ suffix })
+  else if not quiet then
+    emitTodoWarningsLoop entries 0 n
+  else ()
+
+pub fn enforceTodoGate : @typ.CheckedWorkspace -> @mir.MirProgram -> Bool -> Bool -> Unit ! [IoError] with { Io, Mut }
+pub fn enforceTodoGate checked mirProg release quiet =
+  let seen = @mutableMap.new ()
+  let out = @mutableArray.new ()
+  let astTodos = @typ.collectWorkspaceTodos checked
+  let _ = appendAstTodoEntries astTodos 0 (@list.len astTodos) seen out
+  let mirRaw = @mutableArray.new ()
+  let _ = collectMirTodoMsgsFns mirProg.functions 0 (@list.len mirProg.functions) mirRaw
+  let _ = collectMirTodoMsgsClosures mirProg.closures 0 (@list.len mirProg.closures) mirRaw
+  let _ = appendMirTodoEntries (@mutableArray.toList mirRaw) 0 (@mutableArray.len mirRaw) seen out
+  enforceTodoEntries (@mutableArray.toList out) release quiet
+
+fn collectTotalityFailures : List @prove.ContractProofResult -> Int -> Int -> MutableArray @prove.ContractProofResult -> Unit with { Mut }
+fn collectTotalityFailures proofs i n out =
+  if i < 0 || i >= n || i >= @list.len proofs then ()
+  else
+    let proof = @list.at proofs i
+    let _ = if proof.passed then () else @mutableArray.push out proof
+    collectTotalityFailures proofs (i + 1) n out
+
+pub fn enforceTotality : @typ.CheckedWorkspace -> Unit ! [IoError] with { Fs, Mut, Async }
+pub fn enforceTotality checked =
+  let proofs = @prove.verifyTotalityContracts checked
+  let failures = @mutableArray.new ()
+  let _ = collectTotalityFailures proofs 0 (@list.len proofs) failures
+  let n = @mutableArray.len failures
+  if n == 0 then ()
+  else
+    let failed = @mutableArray.toList failures
+    let sources = @mutableMap.new ()
+    let _ = loadContractSources failed 0 n sources
+    let diags = @mutableArray.new ()
+    let _ = pushFailedContractDiags failed 0 n diags
+    raise (IoError { message = @diag.renderDiagnostics (@diag.sortDiagnostics (@mutableArray.toList diags)) sources })
+
+pub fn enforceReleaseContractsGate : @typ.CheckedWorkspace -> Bool -> Bool -> MutableMap String Int -> Bool -> MutableMap String Int ! [IoError] with { Fs, Mut, Async }
+pub fn enforceReleaseContractsGate checked exportsPublicBoundary hasMain mainDirectImports release =
+  if not release then @mutableMap.new ()
+  else
+    let analysis = @prove.analyzeReleaseContracts checked exportsPublicBoundary hasMain mainDirectImports
+    if analysis.ok then analysis.elideRequiresSyms
+    else
+      let sources = @mutableMap.new ()
+      let _ = loadContractSources analysis.failures 0 (@list.len analysis.failures) sources
+      let diags = @mutableArray.new ()
+      let _ = pushFailedContractDiags analysis.failures 0 (@list.len analysis.failures) diags
+      raise (IoError { message = @diag.renderDiagnostics (@diag.sortDiagnostics (@mutableArray.toList diags)) sources })
+
+fn pushFailedContractDiags : List @prove.ContractProofResult -> Int -> Int -> MutableArray @diag.Diagnostic -> Unit with { Mut }
+fn pushFailedContractDiags cs i n out =
+  if i < 0 || i >= n || i >= @list.len cs then ()
+  else
+    let _ = @mutableArray.push out (@prove.contractFailureToDiagnostic (@list.at cs i))
+    pushFailedContractDiags cs (i + 1) n out
+
+pub fn hasMainPkgInfo : List @pkg.PackageInfo -> Int -> Int -> Bool
+pub fn hasMainPkgInfo pkgs i n =
+  if i < 0 || i >= n || i >= @list.len pkgs then false
+  else if (@list.at pkgs i).isMain then true
+  else hasMainPkgInfo pkgs (i + 1) n
+
+pub fn indexCacheEntries : List @cache.PkgCacheEntry -> Int -> Int -> MutableMap String @cache.PkgCacheEntry -> Unit with { Mut }
+pub fn indexCacheEntries entries i n out =
+  if i < 0 || i >= n || i >= @list.len entries then ()
+  else
+    let e = @list.at entries i
+    let _ = @mutableMap.set out e.pkgPath e
+    indexCacheEntries entries (i + 1) n out
+
+pub fn dummyCacheEntry : Unit -> @cache.PkgCacheEntry
+pub fn dummyCacheEntry () =
+  @cache.PkgCacheEntry { pkgPath = "", ownKey = "", pkgHash = "", cacheFile = "", hit = false }
+
+pub fn mapValTysToCodes : List @mir.MirValTy -> Int -> Int -> MutableArray Int -> List Int with { Mut }
+pub fn mapValTysToCodes ts i n out =
+  if i < 0 || i >= n || i >= @list.len ts then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@mir.mirValTyToCode (@list.at ts i))
+    mapValTysToCodes ts (i + 1) n out
+
+pub fn collectUnitArities : List @mir.MirFn -> Int -> Int -> MutableMap String Int -> MutableArray (String, Int) -> Unit with { Mut }
+pub fn collectUnitArities fns i n allOut pkgOut =
+  if i < 0 || i >= n || i >= @list.len fns then ()
+  else
+    let f = @list.at fns i
+    let _ = @mutableMap.set allOut f.symbol f.paramCount
+    let _ = @mutableArray.push pkgOut (f.symbol, f.paramCount)
+    collectUnitArities fns (i + 1) n allOut pkgOut
+
+pub fn buildFastSigSummaries : List @mir.MirFnFastMeta -> Int -> Int -> MutableArray @typ.PkgFastSigSummary -> List @typ.PkgFastSigSummary with { Mut }
+pub fn buildFastSigSummaries fms i n out =
+  if i < 0 || i >= n || i >= @list.len fms then @mutableArray.toList out
+  else
+    let fm = @list.at fms i
+    let _ = @mutableArray.push out (@typ.PkgFastSigSummary {
+      symbol = fm.symbol,
+      paramTyCodes = mapValTysToCodes fm.paramTys 0 (@list.len fm.paramTys) (@mutableArray.new ()),
+      retTyCode = @mir.mirValTyToCode fm.retTy
+    })
+    buildFastSigSummaries fms (i + 1) n out
+
+pub fn registerUnitFastMetasLocal : List @mir.MirFnFastMeta -> Int -> Int -> MutableMap String @mir.MirFnFastMeta -> Unit with { Mut }
+pub fn registerUnitFastMetasLocal fms i n out =
+  if i < 0 || i >= n || i >= @list.len fms then ()
+  else
+    let fm = @list.at fms i
+    let _ = @mutableMap.set out fm.symbol fm
+    registerUnitFastMetasLocal fms (i + 1) n out
+
+pub fn collectGraphMainDirectImports : List @pkg.PackageInfo -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+pub fn collectGraphMainDirectImports pkgs i n out =
+  if i < 0 || i >= n || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ =
+      if p.isMain then
+        collectImpPaths p.imports 0 (@list.len p.imports) out
+      else ()
+    collectGraphMainDirectImports pkgs (i + 1) n out
+
+fn collectImpPaths : List @pkg.ImportSpec -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn collectImpPaths imps i n out =
+  if i < 0 || i >= n || i >= @list.len imps then ()
+  else
+    let _ = @mutableMap.set out (@list.at imps i).path 1
+    collectImpPaths imps (i + 1) n out
+
+fn pkgElideDigestLoop : Int -> List String -> Int -> Int -> MutableMap String Int -> MutableBuffer -> Bool -> Bool with { Mut }
+fn pkgElideDigestLoop pid names i n elideReqs buf any =
+  if i < 0 || i >= n || i >= @list.len names then any
+  else
+    let fname = @list.at names i
+    let sym = "tky_fn_p" ++ @int.toString pid ++ "_" ++ @pkg.sanitizeIdent fname
+    let nextAny =
+      if @mutableMap.has elideReqs sym then
+        let _ = @mutableBuffer.pushStr buf (sym ++ "\n")
+        true
+      else any
+    pkgElideDigestLoop pid names (i + 1) n elideReqs buf nextAny
+
+pub fn pkgElideDigest : @typ.CheckedPkg -> MutableMap String Int -> String with { Mut }
+pub fn pkgElideDigest p elideReqs =
+  if @mutableMap.len elideReqs == 0 then "0"
+  else
+    let buf = @mutableBuffer.new ()
+    if pkgElideDigestLoop p.pkgId p.fnNames 0 (@list.len p.fnNames) elideReqs buf false then
+      @cache.hashString (@mutableBuffer.toString buf)
+    else "0"
+
+pub fn nativeLiveKey : @mir.MirProgram -> Int -> MutableBuffer -> String with { Mut }
+pub fn nativeLiveKey live i buf =
+  let j = i - @list.len live.functions
+  let k = j - @list.len live.closures
+  if i < 0 || k >= @list.len live.tsForeignDecls then @cache.hashString (@mutableBuffer.toString buf)
+  else
+    let part =
+      if i < @list.len live.functions then "f" ++ (@list.at live.functions i).symbol
+      else if j >= 0 && j < @list.len live.closures then "c" ++ (@list.at live.closures j).symbol
+      else if k >= 0 && k < @list.len live.tsForeignDecls then "t" ++ @cache.hashString (@list.at live.tsForeignDecls k).tsSource
+      else ""
+    let _ = @mutableBuffer.pushStr buf (part ++ "\n")
+    nativeLiveKey live (i + 1) buf
+
+fn loadContractSources : List @prove.ContractProofResult -> Int -> Int -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut }
+fn loadContractSources cs i n out =
+  if i < 0 || i >= n || i >= @list.len cs then ()
+  else
+    let c = @list.at cs i
+    let _ =
+      if not c.passed then
+        let _ =
+          if @str.len c.file > 0 && not (@mutableMap.has out c.file) && @fs.exists c.file then
+            @mutableMap.set out c.file (@fs.readFile c.file)
+          else ()
+        if @str.len c.calleeFile > 0 && not (@mutableMap.has out c.calleeFile) && @fs.exists c.calleeFile then
+          @mutableMap.set out c.calleeFile (@fs.readFile c.calleeFile)
+        else ()
+      else ()
+    loadContractSources cs (i + 1) n out

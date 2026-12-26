@@ -1,0 +1,329 @@
+-- Wasm JSPI and Component Model incremental/full compilation builders (@cli_driver_wasm).
+
+pub fn populateWasmIfacePaths :
+  Bool -> List @pkg.PackageInfo -> Int -> Int ->
+  MutableMap String @cache.PkgCacheEntry -> String -> String ->
+  Bool -> MutableMap String Int -> Bool ->
+  MutableMap String String -> MutableMap String String -> MutableMap String String -> Unit with { Fs, Mut }
+pub fn populateWasmIfacePaths reuse pkgs i n entryByPath globalV1 stdCacheDir wsHasMain mainDirectImports release ifaceMap mirMap baseMap =
+  if i < 0 || i >= n || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let e = @mutableMap.getOr entryByPath p.path (@cd_fe.dummyCacheEntry ())
+    let unitTag = e.pkgHash ++ "_p" ++ @int.toString p.pkgId
+    let mTag = if wsHasMain then "1" else "0"
+    let eTag = if @mutableMap.has mainDirectImports p.path then "1" else "0"
+    let profTag = if release then "_rel" else "_dev"
+    let pkgCacheBase = if p.isStd then stdCacheDir else globalV1
+    let safePath = @pkg.sanitizeIdent p.path
+    let ifaceFile = @cd_util.joinPath3 pkgCacheBase "ifaces" (safePath ++ "_" ++ unitTag ++ ".iface")
+    let mirFile = @cd_util.joinPath3 pkgCacheBase "mirs" (safePath ++ "_" ++ unitTag ++ "_m" ++ mTag ++ "_e" ++ eTag ++ profTag ++ ".mir")
+    let _ = @mutableMap.set baseMap p.path pkgCacheBase
+    let _ = @mutableMap.set mirMap p.path mirFile
+    let _ = if reuse && @fs.exists mirFile then @mutableMap.set ifaceMap p.path ifaceFile else ()
+    populateWasmIfacePaths reuse pkgs (i + 1) n entryByPath globalV1 stdCacheDir wsHasMain mainDirectImports release ifaceMap mirMap baseMap
+
+fn lowerWasmUnitsLoop :
+  @typ.CheckedWorkspace -> @typ.IncrementalCheckResult ->
+  List @typ.CheckedPkg -> Int -> Int ->
+  Bool -> MutableMap String Int ->
+  MutableMap String @cache.PkgCacheEntry -> MutableMap String String -> MutableMap String String ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> Bool -> Bool ->
+  MutableArray @mir.PkgMirUnit ->
+  Bool ! [IoError] with { Fs, @cache.CacheOs, Mut }
+fn lowerWasmUnitsLoop ws checkRes pkgs i n wsHasMain mainDirectImports entryByPath baseMap mirMap accumFastFns elideReqs release noCache unitsOut =
+  if i < 0 || i >= n || i >= @list.len pkgs then true
+  else
+    let p = @list.at pkgs i
+    let e = @mutableMap.getOr entryByPath p.path (@cd_fe.dummyCacheEntry ())
+    let unitTag = e.pkgHash ++ "_p" ++ @int.toString p.pkgId
+    let mTag = if wsHasMain then "1" else "0"
+    let eTag = if @mutableMap.has mainDirectImports p.path then "1" else "0"
+    let pkgCacheBase = @mutableMap.getOr baseMap p.path ""
+    let safePath = @pkg.sanitizeIdent p.path
+    let mirFile =
+      if release then
+        @cd_util.joinPath3 pkgCacheBase "mirs" (safePath ++ "_" ++ unitTag ++ "_m" ++ mTag ++ "_e" ++ eTag ++ "_rel_" ++ @cd_fe.pkgElideDigest p elideReqs ++ ".mir")
+      else @mutableMap.getOr mirMap p.path ""
+    let isCached = @mutableMap.getOr checkRes.pkgCached p.path false
+    let loadedOpt =
+      if noCache then None
+      else if release then
+        if @fs.exists mirFile then
+          match @mir.deserializePkgMirUnit (@fs.readFile mirFile) with
+            | Some u -> if u.pkgId == p.pkgId && u.pkgPath == p.path then Some u else None
+            | None -> None
+        else None
+      else if isCached && @fs.exists mirFile then
+        @mir.deserializePkgMirUnit (@fs.readFile mirFile)
+      else None
+    match loadedOpt with
+      | Some u ->
+        if u.usesSpecialForeign then false
+        else
+          let _ = @cd_fe.registerUnitFastMetasLocal u.fastMetas 0 (@list.len u.fastMetas) accumFastFns
+          let _ = @mutableArray.push unitsOut u
+          lowerWasmUnitsLoop ws checkRes pkgs (i + 1) n wsHasMain mainDirectImports entryByPath baseMap mirMap accumFastFns elideReqs release noCache unitsOut
+      | None ->
+        let unit = @mir.lowerSinglePackage ws p wsHasMain mainDirectImports accumFastFns elideReqs release
+        if unit.usesSpecialForeign then false
+        else
+          let _ =
+            if noCache then ()
+            else
+              let mirDir = @cd_util.joinPath pkgCacheBase "mirs"
+              let _ = @fs.mkdirAll mirDir
+              let _ = @cd_util.publishCacheFile mirFile (@mir.serializePkgMirUnit unit)
+              if (not release) && @typ.isPkgInterfaceCacheable p then
+                let ifaceDir = @cd_util.joinPath pkgCacheBase "ifaces"
+                let _ = @fs.mkdirAll ifaceDir
+                let ifaceFile = @cd_util.joinPath ifaceDir (safePath ++ "_" ++ unitTag ++ ".iface")
+                let summaries = @cd_fe.buildFastSigSummaries unit.fastMetas 0 (@list.len unit.fastMetas) (@mutableArray.new ())
+                let pkgArities = @mutableArray.new ()
+                let _ = @cd_fe.collectUnitArities unit.functions 0 (@list.len unit.functions) (@mutableMap.new ()) pkgArities
+                let raw = @typ.serializePkgIface p (@mutableMap.getOr checkRes.layoutKeys p.path "") summaries (@mutableArray.toList pkgArities)
+                @cd_util.publishCacheFile ifaceFile raw
+              else ()
+          let _ = @mutableArray.push unitsOut unit
+          lowerWasmUnitsLoop ws checkRes pkgs (i + 1) n wsHasMain mainDirectImports entryByPath baseMap mirMap accumFastFns elideReqs release noCache unitsOut
+
+-- Keep native branch distances small on AArch64 and keep the adapter
+-- independent of Binaryen. Only the program Core passes through wasm-opt.
+
+pub fn emitWasmFromProgram :
+  Bool -> @typ.CheckedWorkspace -> @mir.MirProgram -> @mir.MirOptMeta ->
+  String -> @pkg.ResolvedArtifactOpts -> Bool -> String -> Bool -> Bool ->
+  (String, String, List String, Int, Int) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+pub fn emitWasmFromProgram g checked mirProg optMeta buildDir artOpts forceEmitJs outOverride rtStats release =
+  emitWasmFromProgramWithCache g checked mirProg optMeta buildDir artOpts forceEmitJs outOverride rtStats release false [] (@mutableMap.new ())
+
+pub fn emitWasmFromProgramWithCache :
+  Bool -> @typ.CheckedWorkspace -> @mir.MirProgram -> @mir.MirOptMeta ->
+  String -> @pkg.ResolvedArtifactOpts -> Bool -> String -> Bool -> Bool ->
+  Bool -> List @wgen.WasmPkgCacheMeta -> MutableMap String Int ->
+  (String, String, List String, Int, Int) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+pub fn emitWasmFromProgramWithCache quiet checked mirProg optMeta buildDir artOpts forceEmitJs outOverride rtStats release useWbody pkgMetas symToPkg =
+  let _ = @cd_fe.enforceTodoGate checked mirProg release quiet
+  let _ = @cd_foreign.rejectForeignForWasm mirProg artOpts.target
+  let _ = @cd_foreign.rejectGoForeignForWasm checked mirProg artOpts.target
+  let _ = @cd_foreign.emitUiPlansIfAny checked buildDir
+  let wStem = @cd_util.resolveWasmArtifactStem mirProg.moduleName
+  let wasmDir = @cd_util.joinPath buildDir "wasm"
+  let _ = @fs.mkdirAll wasmDir
+  let finalWasm = if @str.len outOverride > 0 then outOverride else @cd_util.joinPath wasmDir (wStem ++ ".wasm")
+  let wasmFilename = @cd_util.pathBaseName finalWasm
+  let outputStem = wasmOutputStem finalWasm
+  let wantJs = artOpts.emitJs || forceEmitJs
+  let mjsPath = if wantJs then outputStem ++ ".mjs" else ""
+  let dtsPath = if wantJs then outputStem ++ ".d.ts" else ""
+  let witPath = outputStem ++ ".wit"
+  if artOpts.target == "wasm-cm" then
+    let tCg0 = @clock.nowMs ()
+    let stageDir = @fs.mkdtemp (@cd_util.joinPath buildDir "wasm_stage_XXXXXX")
+    let _ = @fs.mkdirAll (@cd_util.joinPath stageDir "wasm")
+    let stagedWasm = @cd_util.joinPath3 stageDir "wasm" wasmFilename
+    let command = @str.len mirProg.entryFn > 0
+    let witPlugsVec = @mutableArray.new ()
+    let _ = collectWsWitPlugs checked.packages 0 (@mutableMap.new ()) witPlugsVec
+    let witEntries = @mutableArray.toList witPlugsVec
+    let witPkgsVec = @mutableArray.new ()
+    let witIfaceMap = @mutableMap.new ()
+    let _ = if command then loadParsedWitPackages witEntries 0 (@mutableMap.new ()) witPkgsVec witIfaceMap else ()
+    let witPkgs = @mutableArray.toArray witPkgsVec
+    let (prelude, coreBufInitial) =
+      if command then
+        let (pre, program) = @wgen.encodeCommandCoresWithWit mirProg optMeta rtStats (commandCachePackage checked.packages 0) witPkgs
+        let _ = @fs.writeBuffer stagedWasm program
+        (pre, program)
+      else
+        let coreBuf0 = @wgen.encodeCmLibraryCore mirProg optMeta checked rtStats
+        let _ = if artOpts.wasmOpt then @fs.writeBuffer stagedWasm coreBuf0 else ()
+        (@mutableBuffer.new (), coreBuf0)
+    let tCg1 = @clock.nowMs ()
+    let tOpt0 = @clock.nowMs ()
+    let coreBuf =
+      if command && artOpts.wasmOpt then
+        let optimized = stagedWasm ++ ".opt.wasm"
+        let _ = optimizeCommandCore stagedWasm optimized
+        @cd_util.readBytesAsBuffer optimized
+      else if (not command) && artOpts.wasmOpt then
+        let _ = runWasmReleaseOpt stagedWasm
+        @cd_util.readBytesAsBuffer stagedWasm
+      else if command then
+        @cd_util.readBytesAsBuffer stagedWasm
+      else
+        coreBufInitial
+    let tOpt1 = @clock.nowMs ()
+    let plugIfaces = buildCmPlugInterfaces mirProg.wasmForeignDecls
+    let compBuf =
+      if command then
+        @wasm_cm.encodeWasiCommandWithWitPlugs prelude (@wasm_cm.commandAdapterBytes ()) coreBuf plugIfaces witPkgs
+      else @wgen.wrapCmLibraryComponent mirProg checked rtStats coreBuf
+    let _ = plugAndPublishComponent compBuf witEntries witIfaceMap stageDir finalWasm (command && artOpts.wasmOpt)
+    let outputs =
+      if artOpts.emitWit then (
+        let witSrc =
+          if command then "package tsukuyomi:guest;\nworld command { include wasi:cli/command@0.2.0; }\n"
+          else @wasm_cm.emitWitFromWorkspace checked wStem "0.1.0"
+        let _ = @fs.writeFile witPath witSrc
+        [finalWasm, witPath]
+      ) else [finalWasm]
+    let _ = @cd_util.removeDirQuiet stageDir
+    (finalWasm, if artOpts.emitWit then witPath else "", outputs, tCg1 - tCg0, tOpt1 - tOpt0)
+  else
+    let tCg0 = @clock.nowMs ()
+    let _ =
+      if useWbody then @wgen.emitWasmDirectIncrementalWithWsAndMeta mirProg optMeta checked finalWasm wasmFilename wantJs mjsPath dtsPath rtStats pkgMetas symToPkg (not release)
+      else @wgen.emitWasmDirectWithWsAndMeta mirProg optMeta checked finalWasm wasmFilename wantJs mjsPath dtsPath rtStats
+    let tCg1 = @clock.nowMs ()
+    let tOpt0 = @clock.nowMs ()
+    let _ = if artOpts.wasmOpt then runWasmReleaseOpt finalWasm else ()
+    let tOpt1 = @clock.nowMs ()
+    let outputs =
+      if wantJs then
+        let _ = if artOpts.target == "web" then bundleWebModule mjsPath else ()
+        [finalWasm, mjsPath, dtsPath, outputStem ++ ".d.mts"]
+      else [finalWasm]
+    (finalWasm, mjsPath, outputs, tCg1 - tCg0, tOpt1 - tOpt0)
+
+fn indexUnitFnSyms : List @mir.MirFn -> Int -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn indexUnitFnSyms fns i n pkgId out =
+  if i < 0 || i >= n || i >= @list.len fns then ()
+  else
+    let _ = @mutableMap.set out (@list.at fns i).symbol pkgId
+    indexUnitFnSyms fns (i + 1) n pkgId out
+
+fn indexUnitClosSyms : List @mir.MirClosureFn -> Int -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn indexUnitClosSyms cs i n pkgId out =
+  if i < 0 || i >= n || i >= @list.len cs then ()
+  else
+    let _ = @mutableMap.set out (@list.at cs i).symbol pkgId
+    indexUnitClosSyms cs (i + 1) n pkgId out
+
+fn buildWasmPkgCacheMetas :
+  List @typ.CheckedPkg -> List @mir.PkgMirUnit -> Int -> Int ->
+  MutableMap String @cache.PkgCacheEntry -> MutableMap String String -> Bool ->
+  MutableMap String Int -> Bool -> Bool ->
+  MutableArray @wgen.WasmPkgCacheMeta -> MutableMap String Int -> Unit with { Mut }
+fn buildWasmPkgCacheMetas pkgs units i n entryByPath baseMap rtStats elideReqs release noCache metasOut symToPkg =
+  if i < 0 || i >= n || i >= @list.len pkgs || i >= @list.len units then ()
+  else
+    let p = @list.at pkgs i
+    let u = @list.at units i
+    let e = @mutableMap.getOr entryByPath p.path (@cd_fe.dummyCacheEntry ())
+    let pkgCacheBase = @mutableMap.getOr baseMap p.path ""
+    let safePath = @pkg.sanitizeIdent p.path
+    let elideTag = if release then "_rel_" ++ @cd_fe.pkgElideDigest p elideReqs else "_dev"
+    let cacheDir = if noCache then "" else @cd_util.joinPath pkgCacheBase "wbody"
+    let sTag = if rtStats then "_s1" else "_s0"
+    let cacheFile =
+      if (not noCache) && @str.len pkgCacheBase > 0 then
+        @cd_util.joinPath cacheDir (safePath ++ "_" ++ e.pkgHash ++ "_p" ++ @int.toString p.pkgId ++ sTag ++ elideTag ++ ".wbody")
+      else ""
+    let pkgHash = if noCache then e.pkgHash else e.pkgHash ++ elideTag
+    let _ = indexUnitFnSyms u.functions 0 (@list.len u.functions) p.pkgId symToPkg
+    let _ = indexUnitClosSyms u.closures 0 (@list.len u.closures) p.pkgId symToPkg
+    let _ = @mutableArray.push metasOut (@wgen.WasmPkgCacheMeta {
+      pkgId = p.pkgId,
+      pkgHash = pkgHash,
+      cacheDir = cacheDir,
+      cacheFile = cacheFile
+    })
+    buildWasmPkgCacheMetas pkgs units (i + 1) n entryByPath baseMap rtStats elideReqs release noCache metasOut symToPkg
+
+pub fn tryBuildWasmIncremental :
+  Bool -> @pkg.WorkspaceGraph -> @cache.CachePlan -> String -> String ->
+  @pkg.ResolvedArtifactOpts -> Bool -> String -> Bool -> Bool -> Bool -> MutableMap String String ->
+  (Bool, String, String, List String, @cache.BuildTimings) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+pub fn tryBuildWasmIncremental g graph plan buildDir globalV1 artOpts forceEmitJs outOverride rtStats release noCache fileContents =
+  let n = @list.len graph.packages
+  let entryByPath = @mutableMap.new ()
+  let _ = @cd_fe.indexCacheEntries plan.entries 0 (@list.len plan.entries) entryByPath
+  let stdCacheDir = @cd_util.resolveStdCacheDir globalV1
+  let wsHasMain = @cd_fe.hasMainPkgInfo graph.packages 0 n
+  let mainDirectImports = @mutableMap.new ()
+  let _ = if wsHasMain then @cd_fe.collectGraphMainDirectImports graph.packages 0 n mainDirectImports else ()
+  let ifaceMap = @mutableMap.new ()
+  let mirMap = @mutableMap.new ()
+  let baseMap = @mutableMap.new ()
+  let reuse = not release && not noCache
+  let _ = populateWasmIfacePaths reuse graph.packages 0 n entryByPath globalV1 stdCacheDir wsHasMain mainDirectImports release ifaceMap mirMap baseMap
+  let tFe0 = @clock.nowMs ()
+  let checkRes = @typ.checkWorkspaceIncremental graph @typ.ModeNormal fileContents ifaceMap release
+  let tFe1 = @clock.nowMs ()
+  let checked = checkRes.ws
+  let _ = @cd_fe.enforceTotality checked
+  let _ = @cd_fe.enforceExportInputs checked "wasm" wsHasMain mainDirectImports
+  let elideReqs = @cd_fe.enforceReleaseContractsGate checked true wsHasMain mainDirectImports release
+  let accumFastFns = @mutableMap.new ()
+  let unitsVec = @mutableArray.new ()
+  let ok = lowerWasmUnitsLoop checked checkRes checked.packages 0 (@list.len checked.packages) wsHasMain mainDirectImports entryByPath baseMap mirMap accumFastFns elideReqs release noCache unitsVec
+  if not ok then
+    (false, "", "", [], @cache.emptyBuildTimings ())
+  else
+    let unitsList = @mutableArray.toList unitsVec
+    let pkgMetas = @mutableArray.new ()
+    let symToPkg = @mutableMap.new ()
+    let _ = buildWasmPkgCacheMetas checked.packages unitsList 0 (@list.len checked.packages) entryByPath baseMap rtStats elideReqs release noCache pkgMetas symToPkg
+    let (mirProg, optMeta) = @mir.assembleMirProgram checked unitsList @mir.ModeMainAndExports
+    let tMir1 = @clock.nowMs ()
+    let (resW, resS, resOuts, cgMs, optMs) = emitWasmFromProgramWithCache g checked mirProg optMeta buildDir artOpts forceEmitJs outOverride rtStats release true (@mutableArray.toList pkgMetas) symToPkg
+    let pt = @cache.BuildTimings {
+      discoverCacheMs = 0,
+      frontendMs = tFe1 - tFe0,
+      mirOptMs = tMir1 - tFe1,
+      codegenEmitMs = cgMs,
+      wasmOptMs = optMs,
+      linkMs = 0,
+      totalMs = 0,
+      packagesTotal = n,
+      packagesCached = checkRes.packagesCached,
+      packagesCompiled = checkRes.packagesCompiled
+    }
+    (true, resW, resS, resOuts, pt)
+
+-- ---- Wasm Builder (`wasm-jspi`, `wasm-cm`) ----
+
+pub fn buildWasmTarget :
+  Bool -> @pkg.WorkspaceGraph -> String -> @pkg.ResolvedArtifactOpts -> Bool -> String -> Bool -> Bool ->
+  (String, String, List String, @cache.BuildTimings) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+pub fn buildWasmTarget g graph buildDir artOpts forceEmitJs outOverride rtStats release =
+  let tFe0 = @clock.nowMs ()
+  let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
+  let _ = @cd_fe.enforceTotality checked
+  let tFe1 = @clock.nowMs ()
+  let hasMain = @cd_fe.hasMainFn checked.packages 0 (@list.len checked.packages)
+  let mainDirectImports = @mutableMap.new ()
+  let _ = if hasMain then @cd_fe.collectGraphMainDirectImports graph.packages 0 (@list.len graph.packages) mainDirectImports else ()
+  let _ = @cd_fe.enforceExportInputs checked "wasm" hasMain mainDirectImports
+  let elideReqs = @cd_fe.enforceReleaseContractsGate checked true hasMain mainDirectImports release
+  let (mirProg, optMeta) = @mir.lowerWorkspaceForBuild checked @mir.ModeMainAndExports elideReqs release
+  let tMir1 = @clock.nowMs ()
+  let (resW, resS, resOuts, cgMs, optMs) = emitWasmFromProgram g checked mirProg optMeta buildDir artOpts forceEmitJs outOverride rtStats release
+  let pt = @cache.BuildTimings {
+    discoverCacheMs = 0,
+    frontendMs = tFe1 - tFe0,
+    mirOptMs = tMir1 - tFe1,
+    codegenEmitMs = cgMs,
+    wasmOptMs = optMs,
+    linkMs = 0,
+    totalMs = 0,
+    packagesTotal = @list.len graph.packages,
+    packagesCached = 0,
+    packagesCompiled = @list.len graph.packages
+  }
+  (resW, resS, resOuts, pt)
+
+pub fn runWasiComponent : String -> String -> Array String -> Unit ! [IoError] with { Env, Proc, Mut }
+pub fn runWasiComponent path invoke argv =
+  let args = @mutableArray.fromList ["run", "-W", "component-model=y,tail-call=y,simd=y,max-memory-size=4294967296,max-wasm-stack=16777216,async-stack-size=33554432"]
+  let _ =
+    if invoke == "" then ()
+    else
+      let _ = @mutableArray.push args "--invoke"
+      @mutableArray.push args invoke
+  let _ = @mutableArray.push args path
+  let _ = @cd_util.appendStrings (@array.toList argv) 0 (@array.len argv) args
+  let rc = @proc.run (@env.getOr "TKY_WASMTIME" "wasmtime") (@mutableArray.toList args)
+  if rc == 0 then ()
+  else raise (IoError { message = "wasm-cm exited with code " ++ @int.toString rc })

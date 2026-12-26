@@ -1,0 +1,553 @@
+-- App packaging (macOS/Linux/iOS/Android/Web) and DevWatch loop (@cli_driver).
+
+-- ---- App Packaging & Dev Watch Loop ----
+
+fn synthDefaultManifest : String -> @app_cli.AppManifest
+fn synthDefaultManifest modName =
+  let stem = @cd_util.moduleStem modName
+  @app_cli.AppManifest {
+    name = stem,
+    bundleId = "dev.tsukuyomi." ++ stem,
+    version = "0.1.0",
+    entry = "main.tky",
+    targets = @app_cli.allTargetNames (),
+    window = @app_cli.defaultWindowConfig stem,
+    assets = @array.empty ()
+  }
+
+pub fn loadOrSynthManifest : String -> String -> @app_cli.ExtendedAppManifest ! [IoError] with { Fs }
+pub fn loadOrSynthManifest dir modName =
+  match @app_cli.loadExtendedAppManifest dir with
+    | @app_cli.ExtendedManifestOk m -> m
+    | @app_cli.ExtendedManifestErr msg ->
+      if @str.startsWith msg "missing [app]" || @str.startsWith msg "no tky.app.json" then
+        @app_cli.defaultExtendedManifest (synthDefaultManifest modName)
+      else
+        raise (IoError { message = msg })
+
+fn readManifestAssets : String -> Array String -> Int -> Int -> Map String String -> Map String String ! [IoError] with { Fs }
+fn readManifestAssets dir assets i n acc =
+  if i < 0 || i >= n || i >= @array.len assets then acc
+  else
+    let rel = @array.at assets i
+    let full = @cd_util.joinPath dir rel
+    let next =
+      if not (@cd_util.safeRelativePath rel && @cd_util.linkFree full) then raise (IoError { message = "invalid asset path" })
+      else if @fs.exists full && not (@fs.isDir full) then @map.set acc rel (@fs.readFile full)
+      else acc
+    readManifestAssets dir assets (i + 1) n next
+
+fn executableMode : Int -> Int -> Int
+fn executableMode mask rawMode =
+  -- Drop the file type, retaining all 07777 permission and special bits.
+  let mode = rawMode % 4096
+  let owner = if mode / 64 % 2 == 0 && mask / 64 % 2 == 0 then 64 else 0
+  let group = if mode / 8 % 2 == 0 && mask / 8 % 2 == 0 then 8 else 0
+  let other = if mode % 2 == 0 && mask % 2 == 0 then 1 else 0
+  if rawMode < 0 then rawMode else mode + owner + group + other
+
+fn chmodExecArtifacts : Int -> String -> Array @app_cli.BundleArtifact -> Int -> Int -> Unit ! [IoError] with { Fs }
+fn chmodExecArtifacts mask bundleRoot arts i n =
+  if i < 0 || i >= n || i >= @array.len arts then ()
+  else
+    let art = @array.at arts i
+    let _ =
+      if art.isExecutable then
+        let file = @cd_util.joinPath bundleRoot art.relPath
+        let meta = @fs.stat file
+        if @array.len meta < 8 || @array.at meta 0 == 0 then raise (IoError { message = "cannot stat " ++ file })
+        else
+          let rawMode = @array.at meta 7
+          @fs.chmod file (executableMode mask rawMode)
+      else ()
+    chmodExecArtifacts mask bundleRoot arts (i + 1) n
+
+fn rasterizeIconSpecsLoop : String -> Array @app_cli.IconSpec -> Int -> String -> Unit ! [IoError] with { IconRasterizer, Fs }
+fn rasterizeIconSpecsLoop srcPath specs i outDir =
+  if i < 0 || i >= @array.len specs then ()
+  else
+    let sp = @array.at specs i
+    let dst = @cd_util.joinPath outDir sp.relPath
+    let _ = @fs.mkdirAll (@cd_util.dirNamePath dst)
+    let rc = IconRasterizer.resizePng srcPath sp.width sp.height dst
+    let _ = if rc <= 0 then raise (IoError { message = "failed to rasterize icon: " ++ dst }) else ()
+    rasterizeIconSpecsLoop srcPath specs (i + 1) outDir
+
+fn resolveAppIconSource : String -> @app_cli.ExtendedAppManifest -> String -> String -> String ! [IoError] with { IconRasterizer, Fs }
+fn resolveAppIconSource dir manifest explicitIcon stageDir =
+  let candidate =
+    if @str.len (@str.trim explicitIcon) > 0 then explicitIcon
+    else if @str.len (@str.trim manifest.icon) > 0 then
+      if @str.startsWith manifest.icon "/" then manifest.icon else @cd_util.joinPath dir manifest.icon
+    else ""
+  if @str.len candidate > 0 && @fs.exists candidate then candidate
+  else
+    let fallback = @cd_util.joinPath stageDir "default-icon-1024.png"
+    let _ = @fs.mkdirAll stageDir
+    let rc = IconRasterizer.writeDefaultPng 1024 fallback
+    if rc > 0 then fallback else ""
+
+fn appleSanitizedEnvPrefix : Unit -> List String
+fn appleSanitizedEnvPrefix () =
+  ["-u", "SDKROOT", "-u", "DEVELOPER_DIR", "-u", "NIX_CFLAGS_COMPILE", "-u", "NIX_LDFLAGS"]
+
+fn macOsHostArgs : List String -> List String with { Mut }
+fn macOsHostArgs rest =
+  let out = @mutableArray.fromList (appleSanitizedEnvPrefix ())
+  let _ = @cd_util.appendStrings rest 0 (@list.len rest) out
+  @mutableArray.toList out
+
+fn tryCompileMacOsIconIcns : String -> String -> String -> Bool ! [IoError] with { IconRasterizer, Fs, Proc }
+fn tryCompileMacOsIconIcns iconSrc stageDir icnsOut =
+  if @str.len iconSrc == 0 || not (@fs.exists "/usr/bin/iconutil") then false
+  else
+    let iconsetDir = @cd_util.joinPath stageDir "AppIcon.iconset"
+    let _ = @cd_util.removeDirQuiet iconsetDir
+    let _ = @fs.mkdirAll iconsetDir
+    let specs = @app_cli.planMacOsIconset ""
+    let _ = rasterizeIconSpecsLoop iconSrc specs 0 stageDir
+    let _ = @fs.mkdirAll (@cd_util.dirNamePath icnsOut)
+    let (rc, _, _) = @proc.capture "/usr/bin/iconutil" ["-c", "icns", iconsetDir, "-o", icnsOut]
+    rc == 0 && @fs.exists icnsOut
+
+fn tryCompileMacOsAppKitHost : String -> String -> String -> String -> String -> Bool ! [IoError] with { Fs, Env, Proc, Mut }
+fn tryCompileMacOsAppKitHost dir incDir wrapperSwift stageDir outBin =
+  let bridgesRoot = @cd_util.findBridgesRoot dir incDir
+  let swiftBridgeInc = @cd_util.joinPath bridgesRoot "bridges/swift/include"
+  let swiftBridgeZig = @cd_util.joinPath bridgesRoot "bridges/swift/csrc/tky_swift_bridge.zig"
+  let swiftBridgeSrc = @cd_util.joinPath bridgesRoot "bridges/swift/src/TkySwiftBridge.swift"
+  let appkitHostSrc = @cd_util.joinPath bridgesRoot "bridges/swift/src/TkyAppKitHost.swift"
+  let nativeLibDir = @env.getOr "TKY_NATIVE_LIB_DIR" ""
+  let prebuiltBridgeObj = @cd_util.joinPath nativeLibDir "tky_swift_bridge.o"
+  let hasPrebuilt = @str.len nativeLibDir > 0 && @fs.exists prebuiltBridgeObj
+  if not (@fs.exists "/usr/bin/swiftc")
+    || not (@fs.exists swiftBridgeInc)
+    || not (@fs.exists swiftBridgeSrc)
+    || not (@fs.exists appkitHostSrc)
+    || (not hasPrebuilt && not (@fs.exists swiftBridgeZig)) then
+    false
+  else
+    let _ = @fs.mkdirAll stageDir
+    let (archRc, archOut, _) = @proc.capture "/usr/bin/uname" ["-m"]
+    let arch = if archRc == 0 && @str.len (@str.trim archOut) > 0 then @str.trim archOut else "arm64"
+    let bridgeObj =
+      if hasPrebuilt then prebuiltBridgeObj
+      else
+        let outObj = @cd_util.joinPath stageDir "tky_swift_bridge.o"
+        let zigArch = if arch == "arm64" then "aarch64" else arch
+        let envZig = @str.trim (@env.getOr "TKY_ZIG" "")
+        let envZig2 = @str.trim (@env.getOr "TKY_ZIG_BIN" "")
+        let zigBin =
+          if @str.len envZig > 0 then envZig
+          else if @str.len envZig2 > 0 then envZig2
+          else "zig"
+        let gCache = @cd_util.joinPath stageDir "zig-global-cache"
+        let lCache = @cd_util.joinPath stageDir "zig-local-cache"
+        let _ = @fs.mkdirAll gCache
+        let _ = @fs.mkdirAll lCache
+        let (zrc, _, zerr) = @proc.capture "/usr/bin/env" (macOsHostArgs [
+          "ZIG_GLOBAL_CACHE_DIR=" ++ gCache,
+          "ZIG_LOCAL_CACHE_DIR=" ++ lCache,
+          zigBin, "build-obj", "-j1", "-O", "ReleaseSafe", "-fPIC", "-lc",
+          "-target", zigArch ++ "-macos.14.0",
+          swiftBridgeZig, "-femit-bin=" ++ outObj
+        ])
+        if zrc != 0 then raise (IoError { message = "failed compiling tky_swift_bridge.zig: " ++ zerr })
+        else outObj
+    let rtLib = @cd_util.findRtLibPath dir
+    let (sdkRc, sdkOut, _) = @proc.capture "/usr/bin/env" (macOsHostArgs ["/usr/bin/xcrun", "--show-sdk-version"])
+    let macosMin = if sdkRc == 0 && @str.len (@str.trim sdkOut) > 0 then @str.trim sdkOut else "14.0"
+    let (srcRc, _, srcErr) = @proc.capture "/usr/bin/env" (macOsHostArgs [
+      "/usr/bin/swiftc", "-swift-version", "6", "-O",
+      "-target", arch ++ "-apple-macosx" ++ macosMin,
+      "-Xcc", "-I" ++ incDir,
+      "-import-objc-header", @cd_util.joinPath swiftBridgeInc "tky_swift_bridge.h",
+      swiftBridgeSrc, appkitHostSrc, wrapperSwift, bridgeObj, rtLib,
+      "-framework", "AppKit", "-framework", "Foundation", "-lpthread",
+      "-o", outBin
+    ])
+    if srcRc != 0 then raise (IoError { message = "failed compiling TkyAppKitHost wrapper: " ++ srcErr })
+    else @fs.exists outBin
+
+fn loadWebCssIfPresent : String -> String ! [IoError] with { Fs }
+fn loadWebCssIfPresent dir =
+  if @fs.exists (@cd_util.joinPath dir "styles.css") then @fs.readFile (@cd_util.joinPath dir "styles.css")
+  else if @fs.exists (@cd_util.joinPath dir "web/styles.css") then @fs.readFile (@cd_util.joinPath dir "web/styles.css")
+  else ""
+
+fn collectRasterizedWebIcons : String -> Array @app_cli.IconSpec -> Int -> String -> Map String String -> Map String String ! [IoError] with { IconRasterizer, Fs }
+fn collectRasterizedWebIcons srcPath specs i stageDir acc =
+  if i < 0 || i >= @array.len specs then acc
+  else
+    let sp = @array.at specs i
+    let dst = @cd_util.joinPath stageDir sp.relPath
+    let _ = @fs.mkdirAll (@cd_util.dirNamePath dst)
+    let rc = IconRasterizer.resizePng srcPath sp.width sp.height dst
+    let next = if rc > 0 && @fs.exists dst then @map.set acc sp.relPath (@fs.readFile dst) else acc
+    collectRasterizedWebIcons srcPath specs (i + 1) stageDir next
+
+fn finalizeMacOsAppBundle : GlobalOpts -> AppBuildOpts -> @app_cli.ExtendedAppManifest -> String -> String -> String -> String -> Int -> String ! [IoError] with { IconRasterizer, Io, Fs, Env, Proc, Mut }
+fn finalizeMacOsAppBundle g opts manifest stem primaryOut outRoot buildDir mask =
+  let assets = readManifestAssets opts.dir manifest.base.assets 0 (@array.len manifest.base.assets) (@map.empty ())
+  let resolvedMac =
+    match @app_cli.parseTarget "macos" with
+      | @app_cli.TargetOk r -> r
+      | @app_cli.TargetErr msg -> raise (IoError { message = msg })
+  let req = @app_cli.PackageRequest {
+    manifest = manifest, target = resolvedMac,
+    outputRoot = outRoot, binaryBytes = "", wasmBytes = "", mjsWrapper = "", nativeLibBytes = "", assetContents = assets
+  }
+  let plan = @app_cli.planBundle req
+  let _ = @app_cli.writeBundle plan
+  let stageDir = @cd_util.joinPath buildDir "app_stage/macos"
+  let _ = @fs.mkdirAll stageDir
+  let wrapperSwift = @cd_util.joinPath plan.bundleRoot "Contents/Resources/TkyAppMain.swift"
+  let iconSrc = resolveAppIconSource opts.dir manifest opts.iconPath stageDir
+  let hasIcon = tryCompileMacOsIconIcns iconSrc stageDir (@cd_util.joinPath plan.bundleRoot "Contents/Resources/AppIcon.icns")
+  let (okPlist, plistXml, plistErr) = @app_cli.buildAppleInfoPlistWithIcon manifest "macos" stem hasIcon
+  let _ =
+    if okPlist then @fs.writeFile (@cd_util.joinPath plan.bundleRoot "Contents/Info.plist") plistXml
+    else raise (IoError { message = plistErr })
+  let incDir = @cd_util.findRtIncDir opts.dir
+  let hostBuilt =
+    if @fs.exists "/System/Library/CoreServices/SystemVersion.plist" then
+      tryCompileMacOsAppKitHost opts.dir incDir wrapperSwift stageDir (@cd_util.joinPath3 plan.bundleRoot "Contents/MacOS" stem)
+    else false
+  let _ =
+    if hostBuilt then
+      if @fs.exists primaryOut then copyExecBinary mask primaryOut (@cd_util.joinPath3 plan.bundleRoot "Contents/MacOS" (stem ++ "-core")) else ()
+    else if @fs.exists primaryOut then
+      copyExecBinary mask primaryOut (@cd_util.joinPath3 plan.bundleRoot "Contents/MacOS" stem)
+    else ()
+  let entPath =
+    if @str.len opts.entitlements > 0 then opts.entitlements
+    else if @map.len manifest.macos.entitlements > 0 then
+      let (okEnt, entXml, entErr) = @app_cli.buildEntitlementsPlist manifest.macos.entitlements
+      if not okEnt then raise (IoError { message = entErr })
+      else
+        let ep = @cd_util.joinPath stageDir "entitlements.plist"
+        let _ = @fs.writeFile ep entXml
+        ep
+    else ""
+  let _ =
+    if opts.signIdentity != "none" && @fs.exists "/usr/bin/codesign" then
+      let cs = @app_cli.codesignBundle (@app_cli.CodesignOptions {
+        bundlePath = plan.bundleRoot,
+        identity = opts.signIdentity,
+        entitlementsPath = entPath,
+        hardenedRuntime = opts.signIdentity != "-" && @str.len (@str.trim opts.signIdentity) > 0
+      })
+      let _ = if not cs.ok then raise (IoError { message = cs.message }) else ()
+      let cv = @app_cli.codesignVerify plan.bundleRoot
+      if not cv.ok then raise (IoError { message = cv.message }) else ()
+    else ()
+  let fmt = opts.format
+  let _ =
+    if (fmt == "dmg" || fmt == "all") && @fs.exists "/usr/bin/hdiutil" then
+      let dmgPath = @cd_util.joinPath outRoot (stem ++ ".dmg")
+      let r = @app_cli.packageMacOsDmg plan.bundleRoot dmgPath manifest.base.window.title
+      if not r.ok then raise (IoError { message = r.message }) else ()
+    else ()
+  let _ =
+    if fmt == "tar.gz" || fmt == "all" then
+      let tarPath = @cd_util.joinPath outRoot (stem ++ ".tar.gz")
+      let r = @app_cli.packageMacOsTarGz plan.bundleRoot tarPath stem
+      if not r.ok then raise (IoError { message = r.message }) else ()
+    else ()
+  let _ = if not g.quiet then @io.println ("Built macos app bundle: " ++ plan.bundleRoot) else ()
+  plan.bundleRoot
+
+pub fn execAppBuild : GlobalOpts -> AppBuildOpts -> String ! [IoError] with { WebExtWriter, IconRasterizer, Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+pub fn execAppBuild g opts =
+  if opts.target == "webext" then
+    buildWebExtensionMode g opts.dir opts.outRoot opts.backend opts.noCache opts.release true
+  else
+    execSingleAppBuild g opts
+
+fn execSingleAppBuild : GlobalOpts -> AppBuildOpts -> String ! [IoError] with { IconRasterizer, Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+fn execSingleAppBuild g opts =
+  let mask = @sys.umask ()
+  let appTargetName = if opts.target == "native" then "headless" else if opts.target == "wasm-jspi" then "web" else opts.target
+  let resolved =
+    match @app_cli.parseTarget appTargetName with
+      | @app_cli.TargetOk r -> r
+      | @app_cli.TargetErr msg -> raise (IoError { message = msg })
+  let graph = @pkg.discoverWorkspace opts.dir
+  let manifest = loadOrSynthManifest opts.dir graph.moduleName
+  let base = manifest.base
+  let _ =
+    match @app_cli.resolveTargetForManifest base resolved.canonicalName with
+      | @app_cli.TargetOk _ -> ()
+      | @app_cli.TargetErr msg -> raise (IoError { message = msg })
+  let buildDir = resolveBuildDir g opts.dir
+  let outRoot =
+    if @str.len opts.outRoot > 0 then opts.outRoot
+    else if resolved.canonicalName == "web" then @cd_util.joinPath buildDir "dist"
+    else @cd_util.joinPath buildDir "packages"
+  if g.dryRun then
+    let _ = @io.println ("[dry-run] app build --target " ++ resolved.canonicalName ++ " -> " ++ outRoot)
+    outRoot
+  else
+    let _ = resolveNativeBackend opts.backend
+    let stem = @pkg.sanitizeIdent base.name
+    let bOpts = BuildOpts {
+      dir = opts.dir,
+      target = resolved.canonicalName,
+      backend = opts.backend,
+      triple = opts.triple,
+      cc = opts.cc,
+      outPath = "",
+      emitHeader = None,
+      emitJs = if resolved.canonicalName == "web" then Some true else None,
+      emitWit = None,
+      wasmOpt = None,
+      emitGo = false,
+      release = opts.release,
+      noCache = opts.noCache,
+      singleC = false,
+      buildStats = false,
+      timings = false
+    }
+    let (primaryOut, secondaryOut, _, _) = runBuildWithCache g bOpts (resolved.canonicalName == "web")
+    if resolved.canonicalName == "macos" then
+      finalizeMacOsAppBundle g opts manifest stem primaryOut outRoot buildDir mask
+    else if resolved.canonicalName == "web" then
+      let wasmBytes = if @fs.exists primaryOut then @fs.readFile primaryOut else ""
+      let mjsWrapper = if @fs.exists secondaryOut then @fs.readFile secondaryOut else ""
+      let assets = readManifestAssets opts.dir base.assets 0 (@array.len base.assets) (@map.empty ())
+      let cssContent = loadWebCssIfPresent opts.dir
+      let stageDir = @cd_util.joinPath buildDir "app_stage/web"
+      let iconCand = if @str.len opts.iconPath > 0 then opts.iconPath else if @str.len manifest.icon > 0 then @cd_util.joinPath opts.dir manifest.icon else ""
+      let iconsMap =
+        if @str.len iconCand > 0 && @fs.exists iconCand then
+          collectRasterizedWebIcons iconCand (@app_cli.planWebIcons "") 0 stageDir (@map.empty ())
+        else @map.empty ()
+      let webPlan = @app_cli.planWebDistBundle (@app_cli.WebBundleRequest {
+        manifest = manifest, outputRoot = outRoot,
+        wasmBytes = wasmBytes, mjsWrapper = mjsWrapper,
+        cssContent = cssContent, assets = assets, icons = iconsMap
+      })
+      let bundlePlan = @app_cli.BundlePlan {
+        targetName = "web",
+        bundleRoot = webPlan.bundleRoot,
+        entryArtifact = @cd_util.joinPath webPlan.bundleRoot "index.html",
+        artifacts = webPlan.artifacts
+      }
+      let written = @app_cli.writeBundle bundlePlan
+      let _ = if not g.quiet then @io.println ("Built web dist: " ++ webPlan.bundleRoot ++ " (" ++ @int.toString (@array.len written) ++ " files)") else ()
+      webPlan.bundleRoot
+    else
+      let binBytes =
+        if resolved.canonicalName == "linux" || resolved.canonicalName == "tui" || resolved.canonicalName == "headless" then
+          if @fs.exists primaryOut then @fs.readFile primaryOut else ""
+        else ""
+      let rawSafeStem = @pkg.sanitizeIdent (@cd_util.moduleStem graph.moduleName)
+      let safeStem = if @str.len rawSafeStem == 0 then "generated" else rawSafeStem
+      let nativeLibPath = @cd_util.joinPath3 buildDir "kotlin" ("libtky_" ++ safeStem ++ ".dylib")
+      let nativeLibBytes = if resolved.canonicalName == "android" && @fs.exists nativeLibPath then @fs.readFile nativeLibPath else ""
+      let assets = readManifestAssets opts.dir base.assets 0 (@array.len base.assets) (@map.empty ())
+      let req = @app_cli.PackageRequest {
+        manifest = manifest, target = resolved, outputRoot = outRoot,
+        binaryBytes = binBytes, wasmBytes = "", mjsWrapper = "",
+        nativeLibBytes = nativeLibBytes, assetContents = assets
+      }
+      let plan = @app_cli.planBundle req
+      let written = @app_cli.writeBundle plan
+      let _ = chmodExecArtifacts mask plan.bundleRoot plan.artifacts 0 (@array.len plan.artifacts)
+      let _ =
+        if resolved.canonicalName == "linux" then
+          let _ = if @fs.exists primaryOut then copyExecBinary mask primaryOut (@cd_util.joinPath3 plan.bundleRoot "bin" stem) else ()
+          let _ =
+            if opts.format == "tar.gz" || opts.format == "all" then
+              let _ = @app_cli.writeLinuxTarGz manifest (@cd_util.joinPath outRoot (stem ++ "-linux.tar.gz")) binBytes assets opts.releaseDate 0
+              ()
+            else ()
+          let _ =
+            if opts.format == "deb" || opts.format == "all" then
+              let _ = @app_cli.writeLinuxDeb manifest "amd64" (@cd_util.joinPath outRoot (stem ++ ".deb")) binBytes assets opts.releaseDate 0
+              ()
+            else ()
+          if opts.format == "flatpak" || opts.format == "all" then
+            let flatpakUrl =
+              match @url.parse "https://example.invalid/" with
+                | @result.Ok baseUrl ->
+                  match @url.resolveRelative baseUrl (stem ++ "-linux.tar.gz") with
+                    | @result.Ok u -> @url.format u
+                    | @result.Err _ -> @url.format baseUrl
+                | @result.Err _ -> ""
+            let _ = @fs.writeFile (@cd_util.joinPath outRoot (base.bundleId ++ ".yml")) (@app_cli.buildFlatpakManifestYaml manifest flatpakUrl "" "x86_64" false)
+            ()
+          else ()
+        else if resolved.canonicalName == "ios" then
+          if opts.format == "ipa" then
+            let simPlan = @app_cli.planIosSimulatorApp manifest outRoot binBytes assets
+            let _ = @app_cli.writeBundle simPlan
+            let r = @app_cli.packageIosIpa simPlan.bundleRoot (@cd_util.joinPath outRoot (stem ++ ".ipa"))
+            if not r.ok then raise (IoError { message = r.message }) else ()
+          else ()
+        else if resolved.canonicalName == "android" then
+          if opts.format == "apk" then
+            let apkPath = @cd_util.joinPath outRoot (stem ++ ".apk")
+            let r = @app_cli.buildMinimalAndroidApkZip manifest nativeLibBytes apkPath assets
+            let _ = if not r.ok then raise (IoError { message = r.message }) else ()
+            if @str.len opts.keystorePath > 0 then
+              let ks = @app_cli.AndroidKeystoreConfig {
+                keystorePath = opts.keystorePath,
+                alias = opts.keystoreAlias,
+                storePass = opts.storePass,
+                keyPass = opts.keyPass,
+                dname = "CN=Tsukuyomi,O=Tsukuyomi,C=US",
+                validityDays = 10000
+              }
+              let _ = @app_cli.ensureAndroidKeystore ks
+              let sr = @app_cli.signAndroidArchive ks apkPath
+              if not sr.ok then raise (IoError { message = sr.message }) else ()
+            else ()
+          else ()
+        else if (resolved.canonicalName == "tui" || resolved.canonicalName == "headless") && @fs.exists primaryOut then
+          copyExecBinary mask primaryOut (@cd_util.joinPath3 plan.bundleRoot "bin" stem)
+        else ()
+      let _ = if not g.quiet then @io.println ("Built " ++ resolved.canonicalName ++ ": " ++ plan.bundleRoot ++ " (" ++ @int.toString (@array.len written) ++ " files)") else ()
+      plan.bundleRoot
+
+-- Synchronous Wasm cannot suspend on a native timer.
+pub capability DevWatch {
+  waitMs : Int -> Unit ! [IoError]
+}
+
+pub layer UnavailableDevWatch : DevWatch = {
+  waitMs = \_ms -> raise (IoError { message = "dev watch requires the native compiler" })
+}
+
+fn defaultAppBuildOptsForDev : AppDevOpts -> String -> AppBuildOpts
+fn defaultAppBuildOptsForDev dOpts outRoot =
+  AppBuildOpts {
+    dir = dOpts.dir,
+    target = dOpts.target,
+    backend = dOpts.backend,
+    triple = "",
+    cc = "",
+    outRoot = outRoot,
+    format = "default",
+    release = false,
+    noCache = false,
+    signIdentity = "-",
+    entitlements = "",
+    provisioningProfile = "",
+    iconPath = "",
+    keystorePath = "",
+    keystoreAlias = "androiddebugkey",
+    storePass = "android",
+    keyPass = "android",
+    releaseDate = "2026-12-26"
+  }
+
+fn writeAppDevWrappers : GlobalOpts -> AppDevOpts -> String -> Int -> String -> Unit ! [IoError] with { Fs, Env, Mut, Async }
+fn writeAppDevWrappers g dOpts devDir generation lastAction =
+  if g.dryRun then ()
+  else
+    let _ = @fs.mkdirAll devDir
+    let _ = @fs.writeFile (@cd_util.joinPath devDir "dev_state.json") (@app_cli.renderDevStateJson dOpts.target generation lastAction)
+    let graph = @pkg.discoverWorkspace dOpts.dir
+    let manifest = loadOrSynthManifest dOpts.dir graph.moduleName
+    let stem = @pkg.sanitizeIdent manifest.base.name
+    if dOpts.target == "macos" then
+      @fs.writeFile (@cd_util.joinPath devDir "TkyAppMain.swift") (@app_cli.renderMacOsAppKitWrapperSwift manifest stem)
+    else if dOpts.target == "web" || dOpts.target == "wasm-jspi" then
+      let webDir = @cd_util.joinPath devDir "web"
+      let _ = @fs.mkdirAll webDir
+      let _ = @fs.writeFile (@cd_util.joinPath webDir "__tky_dev_state.json") (@app_cli.renderDevStateJson "web" generation lastAction)
+      let _ = @fs.writeFile (@cd_util.joinPath webDir "index.html") (@app_cli.renderWebDevIndexHtml manifest "./app.wasm" "./app.mjs")
+      let _ = @fs.writeFile (@cd_util.joinPath webDir "hydrate.mjs") (@app_cli.renderWebDevHydrateJs manifest.base.window.title)
+      let css = loadWebCssIfPresent dOpts.dir
+      @fs.writeFile (@cd_util.joinPath webDir "app.css") css
+    else ()
+
+fn refreshDevAssetsOnly : GlobalOpts -> AppDevOpts -> String -> Int -> Unit ! [IoError] with { Fs, Env, Mut, Async }
+fn refreshDevAssetsOnly g dOpts devDir generation =
+  if g.dryRun then ()
+  else
+    let _ = writeAppDevWrappers g dOpts devDir generation "assets_only"
+    if dOpts.target == "web" || dOpts.target == "wasm-jspi" then
+      let graph = @pkg.discoverWorkspace dOpts.dir
+      let manifest = loadOrSynthManifest dOpts.dir graph.moduleName
+      let assets = readManifestAssets dOpts.dir manifest.base.assets 0 (@array.len manifest.base.assets) (@map.empty ())
+      let keys = @map.keys assets
+      copyDevAssetsLoop (@cd_util.joinPath devDir "web") assets keys 0
+    else ()
+
+fn copyDevAssetsLoop : String -> Map String String -> List String -> Int -> Unit ! [IoError] with { Fs }
+fn copyDevAssetsLoop webDir assets keys i =
+  if i < 0 || i >= @list.len keys then ()
+  else
+    let k = @list.at keys i
+    let dst = @cd_util.joinPath webDir k
+    let _ = @fs.mkdirAll (@cd_util.dirNamePath dst)
+    let _ = @fs.writeFile dst (@map.getOr assets k "")
+    copyDevAssetsLoop webDir assets keys (i + 1)
+
+fn devWatchLoop : GlobalOpts -> AppDevOpts -> String -> @app_cli.DirSnapshot -> Int -> Unit ! [IoError] with { WebExtWriter, IconRasterizer, DevWatch, Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+fn devWatchLoop g dOpts devDir prevSnap generation =
+  let effMs = if dOpts.intervalMs > 0 then dOpts.intervalMs else 250
+  let _ = DevWatch.waitMs effMs
+  let currSnap = @app_cli.captureSnapshot dOpts.dir
+  let diff = @app_cli.diffSnapshots prevSnap currSnap
+  let nextGen =
+    if @app_cli.hasChanges diff then
+      match diff.action with
+        | @app_cli.ReloadNone -> generation
+        | @app_cli.ReloadAssetsOnly ->
+          (
+            let gNum = generation + 1
+            let _ = refreshDevAssetsOnly g dOpts devDir gNum
+            let _ = @io.println ("app dev: assets refreshed (gen=" ++ @int.toString gNum ++ ")")
+            gNum
+          ) |> catch | IoError { message } -> (
+            let _ = @io.eprintln ("app dev error: " ++ message)
+            generation
+          )
+        | @app_cli.ReloadFullRebuild ->
+          (
+            let gNum = generation + 1
+            let bOpts = defaultAppBuildOptsForDev dOpts (if dOpts.target == "webext" then @cd_util.joinPath devDir "webext" else devDir)
+            let _ = execAppBuild g bOpts
+            let _ = writeAppDevWrappers g dOpts devDir gNum "full_rebuild"
+            let _ = @io.println ("app dev: rebuilt (gen=" ++ @int.toString gNum ++ ")")
+            gNum
+          ) |> catch | IoError { message } -> (
+            let _ = @io.eprintln ("app dev error: " ++ message)
+            generation
+          )
+    else generation
+  devWatchLoop g dOpts devDir currSnap nextGen
+
+pub fn execAppDev : GlobalOpts -> AppDevOpts -> Unit ! [IoError] with { WebExtWriter, IconRasterizer, DevWatch, Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+pub fn execAppDev g dOpts =
+  let snap0 = @app_cli.captureSnapshot dOpts.dir
+  let devDir = @cd_util.joinPath3 (resolveBuildDir g dOpts.dir) "dev" dOpts.target
+  let outRoot = if dOpts.target == "webext" then @cd_util.joinPath devDir "webext" else devDir
+  let bOpts = defaultAppBuildOptsForDev dOpts outRoot
+  let _ = execAppBuild g bOpts
+  let _ = writeAppDevWrappers g dOpts devDir 1 "initial_build"
+  if dOpts.once || g.dryRun then
+    let snap1 = @app_cli.captureSnapshot dOpts.dir
+    let diff = @app_cli.diffSnapshots snap0 snap1
+    let actionStr =
+      match diff.action with
+        | @app_cli.ReloadNone -> "none"
+        | @app_cli.ReloadAssetsOnly -> "assets_only"
+        | @app_cli.ReloadFullRebuild -> "full_rebuild"
+    if g.outputJson then
+      @io.println (@json.stringify (@json.JObj [
+        ("target", @json.JStr dOpts.target),
+        ("dev_dir", @json.JStr devDir),
+        ("action", @json.JStr actionStr),
+        ("files", @json.JInt (@map.len snap1.entries)),
+        ("once", @json.JBool true)
+      ]))
+    else
+      @io.println ("app dev --once: ok target=" ++ dOpts.target ++ " dev_dir=" ++ devDir ++ " action=" ++ actionStr ++ " files=" ++ @int.toString (@map.len snap1.entries))
+  else
+    let effMs = if dOpts.intervalMs > 0 then dOpts.intervalMs else 250
+    let _ = @io.println ("app dev: watching " ++ dOpts.dir ++ " target=" ++ dOpts.target ++ " dev_dir=" ++ devDir ++ " (interval " ++ @int.toString effMs ++ "ms)")
+    devWatchLoop g dOpts devDir snap0 1

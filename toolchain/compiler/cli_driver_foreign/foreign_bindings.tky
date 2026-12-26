@@ -1,0 +1,183 @@
+-- UI plan output, error metadata, and Swift/Kotlin/Go foreign binding emission (@cli_driver_foreign).
+
+fn emitOnePkgUiPlans : List @ui_plan.TemplatePlan -> Int -> Int -> String -> Unit ! [IoError] with { Fs }
+fn emitOnePkgUiPlans plans i n uiDir =
+  if i < 0 || i >= n || i >= @list.len plans then ()
+  else
+    let p = @list.at plans i
+    let outPath = @cd_util.joinPath uiDir (@pkg.sanitizeIdent p.viewName ++ ".plan.json")
+    let _ = @fs.writeFile outPath (@json.stringify (@ui_plan.planToJson p))
+    emitOnePkgUiPlans plans (i + 1) n uiDir
+
+fn emitUiPlansLoop : List @typ.CheckedPkg -> Int -> Int -> String -> Bool -> Unit ! [IoError] with { Fs }
+fn emitUiPlansLoop pkgs i n uiDir madeDir =
+  if i < 0 || i >= n || i >= @list.len pkgs then ()
+  else
+    let pkg = @list.at pkgs i
+    if @list.len pkg.uiPlans > 0 then
+      let _ = if not madeDir then @fs.mkdirAll uiDir else ()
+      let _ = emitOnePkgUiPlans pkg.uiPlans 0 (@list.len pkg.uiPlans) uiDir
+      emitUiPlansLoop pkgs (i + 1) n uiDir true
+    else
+      emitUiPlansLoop pkgs (i + 1) n uiDir madeDir
+
+pub fn emitUiPlansIfAny : @typ.CheckedWorkspace -> String -> Unit ! [IoError] with { Fs }
+pub fn emitUiPlansIfAny checked buildDir =
+  emitUiPlansLoop checked.packages 0 (@list.len checked.packages) (@cd_util.joinPath buildDir "ui_plan") false
+
+-- ---- Foreign Swift / Kotlin Helpers ----
+
+fn collectPkgErrorMeta : @typ.CheckedPkg -> List String -> Int -> Int -> MutableArray @foreign_emit.ErrorMetaEntry -> Unit with { Mut }
+fn collectPkgErrorMeta pkg names i n out =
+  if i < 0 || i >= n || i >= @list.len names then ()
+  else
+    let en = @list.at names i
+    let dummyE = @typ.ErrorInfo {
+      id = @typ.DefId { pkg = -1, name = "" }, name = "", vis = @syn.VisPrivate, tag = 0,
+      fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), span = @syn.Span { file = "", line = 0, col = 0 }
+    }
+    let ei = @map.getOr pkg.errors en dummyE
+    let _ =
+      if ei.tag > 0 then
+        @mutableArray.push out (@foreign_emit.ErrorMetaEntry { tag = ei.tag, name = ei.name })
+      else ()
+    collectPkgErrorMeta pkg names (i + 1) n out
+
+fn collectErrorMetaLoop : List @typ.CheckedPkg -> Int -> Int -> MutableArray @foreign_emit.ErrorMetaEntry -> Unit with { Mut }
+fn collectErrorMetaLoop pkgs i n out =
+  if i < 0 || i >= n || i >= @list.len pkgs then ()
+  else
+    let pkg = @list.at pkgs i
+    let _ = collectPkgErrorMeta pkg pkg.errorNames 0 (@list.len pkg.errorNames) out
+    collectErrorMetaLoop pkgs (i + 1) n out
+
+fn collectErrorMeta : @typ.CheckedWorkspace -> Array @foreign_emit.ErrorMetaEntry with { Mut }
+fn collectErrorMeta checked =
+  let out = @mutableArray.new ()
+  let _ = collectErrorMetaLoop checked.packages 0 (@list.len checked.packages) out
+  @mutableArray.toArray out
+
+fn convertSwiftDeclsLoop :
+  List @mir.MirSwiftForeignDecl -> Int -> Int ->
+  MutableArray @foreign_emit.ForeignDeclDesc -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn convertSwiftDeclsLoop ds i n out seenFiles filesOut =
+  if i < 0 || i >= n || i >= @list.len ds then ()
+  else
+    let d = @list.at ds i
+    let _ = @cd_util.pushUniqueStr seenFiles filesOut d.modulePath
+    let _ = @mutableArray.push out (@foreign_emit.ForeignDeclDesc {
+      id = d.id,
+      modulePath = d.modulePath,
+      exportName = d.exportName,
+      isAsync = d.isAsync,
+      params = @array.fromList d.params,
+      ret = d.ret,
+      allowedCaps = @array.fromList d.allowedCaps,
+      bridgeErrorTag = d.bridgeErrorTag
+    })
+    convertSwiftDeclsLoop ds (i + 1) n out seenFiles filesOut
+
+fn convertKotlinDeclsLoop :
+  List @mir.MirKotlinForeignDecl -> Int -> Int ->
+  MutableArray @foreign_emit.ForeignDeclDesc -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn convertKotlinDeclsLoop ds i n out seenFiles filesOut =
+  if i < 0 || i >= n || i >= @list.len ds then ()
+  else
+    let d = @list.at ds i
+    let _ = @cd_util.pushUniqueStr seenFiles filesOut d.modulePath
+    let _ = @mutableArray.push out (@foreign_emit.ForeignDeclDesc {
+      id = d.id,
+      modulePath = d.modulePath,
+      exportName = d.exportName,
+      isAsync = d.isAsync,
+      params = @array.fromList d.params,
+      ret = d.ret,
+      allowedCaps = @array.fromList d.allowedCaps,
+      bridgeErrorTag = d.bridgeErrorTag
+    })
+    convertKotlinDeclsLoop ds (i + 1) n out seenFiles filesOut
+
+fn validateBridgeSources : List @typ.CheckedPkg -> Unit ! [IoError] with { Fs }
+fn validateBridgeSources packages =
+  @list.fold (\_ item ->
+    let pkg : @typ.CheckedPkg = item
+    @list.fold (\_ key ->
+      match @map.getOpt pkg.foreignFns key with
+        | None -> ()
+        | Some info ->
+          let ff : @typ.ForeignFnInfo = info
+          let bridge =
+            match ff.abi with
+              | @syn.AbiSwift -> true
+              | @syn.AbiKotlin -> true
+              | _ -> false
+          if bridge && not (@cd_util.safeRelativePath ff.modulePath && @cd_util.linkFree (@cd_util.joinPath pkg.dir ff.modulePath)) then
+            raise (IoError { message = "invalid bridge module path" })
+          else ()) () (@map.keys pkg.foreignFns)) () packages
+
+fn emitSwiftBridgeText : @mir.MirProgram -> @typ.CheckedWorkspace -> String -> String -> String -> String -> Bool -> Unit ! [IoError] with { Fs, Mut }
+fn emitSwiftBridgeText mirProg checked repoRoot buildDir incDir stem enableAppKitHost =
+  let swiftDir = @cd_util.joinPath buildDir "swift"
+  let _ = @fs.mkdirAll swiftDir
+  let declsVec = @mutableArray.new ()
+  let seenFiles = @mutableMap.new ()
+  let _ = validateBridgeSources checked.packages
+  let filesVec = @mutableArray.new ()
+  let _ = convertSwiftDeclsLoop mirProg.swiftForeignDecls 0 (@list.len mirProg.swiftForeignDecls) declsVec seenFiles filesVec
+  let errMeta = collectErrorMeta checked
+  let cfg = @foreign_emit.SwiftBuildConfig {
+    rtIncDir = incDir,
+    repoRoot = repoRoot,
+    buildDir = buildDir,
+    rtLibPath = "",
+    stem = stem,
+    enableAppKitHost = enableAppKitHost,
+    swiftOwnsMain = false,
+    userSwiftFiles = @mutableArray.toArray filesVec,
+    outputBin = ""
+  }
+  let sOut = @foreign_emit.emitSwiftBridge cfg (@mutableArray.toArray declsVec) errMeta
+  let hdrPath = @cd_util.joinPath swiftDir "tky_swift_combined.h"
+  let gluePath = @cd_util.joinPath swiftDir "tky_swift_glue.c"
+  let genSwiftPath = @cd_util.joinPath buildDir sOut.generatedSwiftRelPath
+  let _ = @fs.writeFile hdrPath sOut.cHeaderDecls
+  let _ = @fs.writeFile gluePath sOut.cCallerGlue
+  @fs.writeFile genSwiftPath sOut.swiftWrapper
+
+fn emitKotlinBridgeText : @mir.MirProgram -> @typ.CheckedWorkspace -> String -> String -> String -> String -> String -> Unit ! [IoError] with { Fs, Mut }
+fn emitKotlinBridgeText mirProg checked repoRoot buildDir incDir stem targetOs =
+  let _ = validateBridgeSources checked.packages
+  let ktDir = @cd_util.joinPath buildDir "kotlin"
+  let _ = @fs.mkdirAll ktDir
+  let entryFn = mirProg.entryFn
+  let declsVec = @mutableArray.new ()
+  let seenFiles = @mutableMap.new ()
+  let filesVec = @mutableArray.new ()
+  let _ = convertKotlinDeclsLoop mirProg.kotlinForeignDecls 0 (@list.len mirProg.kotlinForeignDecls) declsVec seenFiles filesVec
+  let errMeta = collectErrorMeta checked
+  let cfg = @foreign_emit.KotlinBuildConfig {
+    rtIncDir = incDir, repoRoot = repoRoot, buildDir = buildDir, rtLibPath = "",
+    jdkHome = "", kotlinLibDir = "", targetOs = targetOs,
+    stem = stem, enableAndroidHost = targetOs == "android", userKtFiles = @mutableArray.toArray filesVec
+  }
+  let kOut = @foreign_emit.emitKotlinBridge cfg (@mutableArray.toArray declsVec) errMeta
+  let gluePath = @cd_util.joinPath ktDir "tky_kotlin_glue.c"
+  let genKtPath = @cd_util.joinPath buildDir kOut.generatedKtRelPath
+  let mainGlue = if @str.len entryFn > 0 then @foreign_emit.emitKotlinMainGlue stem entryFn else ""
+  let _ = @fs.writeFile gluePath (kOut.cCallerGlue ++ mainGlue)
+  @fs.writeFile genKtPath kOut.kotlinWrapper
+
+pub fn emitNativeBindings : String -> String -> String -> Unit ! [IoError] with { Fs, Env, Mut, Async }
+pub fn emitNativeBindings dir outDir target =
+  let (checked, prog) = @cd_fe.compileWorkspace dir @typ.ModeNormal @mir.ModeMain
+  let inc = @cd_util.findRtIncDir dir
+  let repo = @cd_util.findBridgesRoot dir inc
+  let stem = @cd_util.moduleStem prog.moduleName
+  let targetOs =
+    if target == "android" then "android"
+    else if target == "macos" || (target == "native" && @fs.exists "/System/Library/CoreServices") then "darwin"
+    else "linux"
+  let _ = @fs.mkdirAll outDir
+  let _ = if @list.len prog.swiftForeignDecls > 0 then emitSwiftBridgeText prog checked repo outDir inc stem (target == "macos") else ()
+  let _ = if @list.len prog.kotlinForeignDecls > 0 then emitKotlinBridgeText prog checked repo outDir inc stem targetOs else ()
+  if @list.len (collectLiveGoDecls checked prog) > 0 then emitGoBridgeText checked prog dir repo outDir targetOs else ()
