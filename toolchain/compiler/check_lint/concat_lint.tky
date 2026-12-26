@@ -1,0 +1,538 @@
+-- AST-based lint rules for unsafe string concatenation:
+--   no-manual-url-assembly   (TKY-LINT-013 / TKY-CHECK-014)
+--   no-template-path-concat  (TKY-LINT-014 / TKY-CHECK-015)
+
+type ConcatSegment =
+  | SegStatic String
+  | SegDynamic @syn.Expr
+
+fn urlRuleTargets : Unit -> Array String
+fn urlRuleTargets () =
+  @array.fromList ["no-manual-url-assembly", "TKY-LINT-013", "TKY-CHECK-014"]
+
+fn pathRuleTargets : Unit -> Array String
+fn pathRuleTargets () =
+  @array.fromList ["no-template-path-concat", "TKY-LINT-014", "TKY-CHECK-015"]
+
+fn lowerAsciiLoop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn lowerAsciiLoop s i n buf =
+  if i < 0 || i >= n || i >= @str.len s then ()
+  else
+    let b = @str.byteAtOr s i (-1)
+    let lb = if b >= 65 && b <= 90 then b + 32 else b
+    let _ = @mutableBuffer.pushByte buf lb
+    lowerAsciiLoop s (i + 1) n buf
+
+fn lowerAscii : String -> String
+fn lowerAscii s =
+  let n = @str.len s
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity n
+    let _ = lowerAsciiLoop s 0 n buf
+    @mutableBuffer.toString buf)
+
+fn isWsByte : Int -> Bool
+fn isWsByte b =
+  b == 32 || b == 9 || b == 10 || b == 13
+
+fn hasWsByte : String -> Int -> Int -> Bool
+fn hasWsByte s i n =
+  if i < 0 || i >= n || i >= @str.len s then false
+  else if isWsByte (@str.byteAtOr s i (-1)) then true
+  else hasWsByte s (i + 1) n
+
+fn isQueryKeyByte : Int -> Bool
+fn isQueryKeyByte b =
+  (b >= 97 && b <= 122)
+    || (b >= 65 && b <= 90)
+    || (b >= 48 && b <= 57)
+    || b == 95 || b == 45 || b == 46 || b == 91 || b == 93 || b == 37
+
+fn isAsciiAlpha : Int -> Bool
+fn isAsciiAlpha b =
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+fn isNonPathPunctByte : Int -> Bool
+fn isNonPathPunctByte b =
+  b == 60 || b == 62 || b == 34 || b == 39 || b == 123 || b == 125
+    || b == 91 || b == 93 || b == 40 || b == 41 || b == 59 || b == 61
+    || b == 63 || b == 38 || b == 44 || b == 124 || b == 96 || b == 33
+
+fn hasNonPathPunct : String -> Int -> Int -> Bool
+fn hasNonPathPunct s i n =
+  if i < 0 || i >= n || i >= @str.len s then false
+  else if isNonPathPunctByte (@str.byteAtOr s i (-1)) then true
+  else hasNonPathPunct s (i + 1) n
+
+fn unwrapConcatAnn : @syn.Expr -> @syn.Expr
+fn unwrapConcatAnn e =
+  match e with
+    | @syn.EAnn inner _ _ -> unwrapConcatAnn inner
+    | _ -> e
+
+fn flattenConcatInto : @syn.Expr -> MutableArray ConcatSegment -> Unit with { Mut }
+fn flattenConcatInto e out =
+  match unwrapConcatAnn e with
+    | @syn.EBinary op lhs rhs _ ->
+      match op with
+        | @syn.OpConcat ->
+          let _ = flattenConcatInto lhs out
+          flattenConcatInto rhs out
+        | _ -> @mutableArray.push out (SegDynamic e)
+    | @syn.EStr s _ -> @mutableArray.push out (SegStatic s)
+    | _ -> @mutableArray.push out (SegDynamic e)
+
+fn mergeStaticSegsLoop : Array ConcatSegment -> Int -> Int -> MutableArray ConcatSegment -> Unit with { Mut }
+fn mergeStaticSegsLoop segs i n out =
+  if i < 0 || i >= n || i >= @array.len segs then ()
+  else
+    let cur = @array.at segs i
+    let _ =
+      match cur with
+        | SegStatic s ->
+          let ol = @mutableArray.len out
+          if ol > 0 then
+            match @mutableArray.at out (ol - 1) with
+              | SegStatic prev ->
+                let _ = @mutableArray.set out (ol - 1) (SegStatic (prev ++ s))
+                ()
+              | SegDynamic _ -> @mutableArray.push out cur
+          else @mutableArray.push out cur
+        | SegDynamic _ -> @mutableArray.push out cur
+    mergeStaticSegsLoop segs (i + 1) n out
+
+fn mergeConcatSegs : @syn.Expr -> Array ConcatSegment with { Mut }
+fn mergeConcatSegs root =
+  let raw = @mutableArray.new ()
+  let _ = flattenConcatInto root raw
+  let rawArr = @mutableArray.toArray raw
+  let merged = @mutableArray.new ()
+  let _ = mergeStaticSegsLoop rawArr 0 (@array.len rawArr) merged
+  @mutableArray.toArray merged
+
+fn hasAnyDynamicSeg : Array ConcatSegment -> Int -> Int -> Bool
+fn hasAnyDynamicSeg segs i n =
+  if i < 0 || i >= n || i >= @array.len segs then false
+  else
+    match @array.at segs i with
+      | SegDynamic _ -> true
+      | SegStatic _ -> hasAnyDynamicSeg segs (i + 1) n
+
+-- ---- Rule 2: no-manual-url-assembly (TKY-LINT-013) ----
+
+fn scanQueryKeyLeft : String -> Int -> Int
+fn scanQueryKeyLeft s i =
+  if i < 0 then -1
+  else if isQueryKeyByte (@str.byteAtOr s i (-1)) then scanQueryKeyLeft s (i - 1)
+  else i
+
+fn endsWithQueryParam : String -> Bool
+fn endsWithQueryParam s =
+  let n = @str.len s
+  if n < 3 || @str.byteAtOr s (n - 1) (-1) != 61 then false
+  else
+    let delimPos = scanQueryKeyLeft s (n - 2)
+    if delimPos >= n - 2 || delimPos < 0 then false
+    else
+      let db = @str.byteAtOr s delimPos (-1)
+      if db != 63 && db != 38 then false
+      else if delimPos == 0 then true
+      else
+        let pb = @str.byteAtOr s (delimPos - 1) (-1)
+        not (isWsByte pb) && pb != 34 && pb != 39
+
+fn hasQueryParamAssembly : Array ConcatSegment -> Int -> Int -> Bool
+fn hasQueryParamAssembly segs i n =
+  if i < 0 || i + 1 >= n || i + 1 >= @array.len segs then false
+  else
+    let matched =
+      match @array.at segs i with
+        | SegStatic s ->
+          match @array.at segs (i + 1) with
+            | SegDynamic _ -> endsWithQueryParam s
+            | SegStatic _ -> false
+        | SegDynamic _ -> false
+    if matched then true else hasQueryParamAssembly segs (i + 1) n
+
+fn hasManualUrlAssembly : Array ConcatSegment -> Bool
+fn hasManualUrlAssembly segs =
+  let n = @array.len segs
+  if n == 0 || not (hasAnyDynamicSeg segs 0 n) then false
+  else
+    let schemeHit =
+      match @array.at segs 0 with
+        | SegStatic s0 ->
+          let low0 = lowerAscii s0
+          (@str.startsWith low0 "http://" || @str.startsWith low0 "https://")
+            && not (hasWsByte s0 0 (@str.len s0))
+        | SegDynamic _ -> false
+    if schemeHit then true
+    else hasQueryParamAssembly segs 0 n
+
+-- ---- Rule 3: no-template-path-concat (TKY-LINT-014) ----
+
+fn isMimePrefix : String -> Bool
+fn isMimePrefix s =
+  let low = lowerAscii s
+  @str.startsWith low "text/"
+    || @str.startsWith low "application/"
+    || @str.startsWith low "image/"
+    || @str.startsWith low "audio/"
+    || @str.startsWith low "video/"
+    || @str.startsWith low "font/"
+    || @str.startsWith low "multipart/"
+    || @str.startsWith low "model/"
+    || @str.startsWith low "message/"
+    || @str.startsWith low "example/"
+    || @str.startsWith low "chemical/"
+    || @str.startsWith low "x-"
+
+fn exprLowerHint : @syn.Expr -> String
+fn exprLowerHint e =
+  match unwrapConcatAnn e with
+    | @syn.EVar q -> lowerAscii q.name
+    | @syn.EField _ field _ -> lowerAscii field
+    | @syn.EApp callee _ _ -> exprLowerHint callee
+    | _ -> ""
+
+fn exprLooksJsonPointer : @syn.Expr -> Bool
+fn exprLooksJsonPointer e =
+  let h = exprLowerHint e
+  h == "ptr" || h == "baseptr" || h == "subptr" || h == "jptr" || h == "jsonptr"
+    || @str.contains h "pointer"
+    || @str.contains h "jsonptr"
+    || @str.contains h "rfc6901"
+
+fn exprLooksMime : @syn.Expr -> Bool
+fn exprLooksMime e =
+  let h = exprLowerHint e
+  h == "subtype"
+    || @str.contains h "mime"
+    || @str.contains h "mediatype"
+    || @str.contains h "contenttype"
+
+fn exprLooksUrlBase : @syn.Expr -> Bool
+fn exprLooksUrlBase e =
+  let h = exprLowerHint e
+  h == "url" || h == "baseurl" || h == "endpoint" || h == "origin" || h == "host" || h == "href" || h == "uri"
+    || @str.endsWith h "url" || @str.endsWith h "endpoint" || @str.endsWith h "origin" || @str.endsWith h "href"
+
+fn exprLooksNumericCall : @syn.Expr -> Bool
+fn exprLooksNumericCall e =
+  match unwrapConcatAnn e with
+    | @syn.EApp callee _ _ ->
+      match unwrapConcatAnn callee with
+        | @syn.EVar q ->
+          let isNumMod =
+            q.alias == "int" || q.alias == "float" || q.alias == "i64"
+              || q.alias == "u64" || q.alias == "i32" || q.alias == "u32"
+          (isNumMod && q.name == "toString")
+            || q.name == "intToString" || q.name == "floatToString"
+        | _ -> false
+    | _ -> false
+
+fn exprLooksRatioIdent : @syn.Expr -> Bool
+fn exprLooksRatioIdent e =
+  let h = exprLowerHint e
+  h == "passed" || h == "failed" || h == "total" || h == "count" || h == "done"
+    || h == "completed" || h == "remaining" || h == "idx" || h == "index"
+    || h == "num" || h == "den" || h == "numer" || h == "denom"
+    || h == "numerator" || h == "denominator" || h == "page" || h == "pages"
+    || h == "step" || h == "steps" || h == "current" || h == "max" || h == "min"
+    || h == "limit" || h == "width" || h == "height" || h == "year" || h == "month"
+    || h == "day" || h == "ok" || h == "err" || h == "hits" || h == "misses"
+    || h == "major" || h == "minor" || h == "patch"
+
+fn exprLooksNumericOrRatio : @syn.Expr -> Bool
+fn exprLooksNumericOrRatio e =
+  match unwrapConcatAnn e with
+    | @syn.EInt _ _ -> true
+    | @syn.EIntBig _ _ -> true
+    | @syn.EFloat _ _ -> true
+    | _ -> exprLooksNumericCall e || exprLooksRatioIdent e
+
+fn exprLooksNonPathLabel : @syn.Expr -> Bool
+fn exprLooksNonPathLabel e =
+  let h = exprLowerHint e
+  h == "target" || h == "backend" || h == "arch" || h == "os" || h == "owner"
+    || h == "repo" || h == "org" || h == "scope" || h == "namespace"
+    || h == "modname" || h == "modulename" || h == "pkg" || h == "pkgpath"
+    || h == "pkgname" || h == "layout"
+
+fn exprLooksPathBase : @syn.Expr -> Bool
+fn exprLooksPathBase e =
+  let h = exprLowerHint e
+  @str.len h > 0 && (
+    @str.contains h "dir" || @str.contains h "path" || @str.contains h "root"
+      || @str.contains h "cwd" || @str.contains h "folder" || @str.contains h "tmp"
+      || @str.contains h "temp" || @str.contains h "out" || @str.contains h "cache"
+      || @str.contains h "home" || @str.contains h "workspace" || @str.contains h "workdir"
+      || @str.contains h "base" || @str.contains h "dist" || @str.contains h "build"
+      || h == "std" || @str.contains h "mig" || @str.contains h "cov"
+      || @str.contains h "log" || h == "bin" || h == "lib" || h == "inc"
+      || h == "src" || @str.contains h "dest" || h == "dst" || @str.contains h "file"
+      || @str.contains h "fname" || @str.contains h "name" || @str.contains h "entry"
+      || @str.contains h "stem" || @str.contains h "child" || h == "sub" || h == "rel"
+  )
+
+fn hasPathDisqualifier : Array ConcatSegment -> Int -> Int -> Bool
+fn hasPathDisqualifier segs i n =
+  if i < 0 || i >= n || i >= @array.len segs then false
+  else
+    let bad =
+      match @array.at segs i with
+        | SegStatic s ->
+          let sn = @str.len s
+          hasWsByte s 0 sn
+            || hasNonPathPunct s 0 sn
+            || @str.contains s "://"
+            || @str.startsWith s "//"
+            || @str.startsWith s "/*"
+            || @str.endsWith s "*/"
+            || @str.contains s "~0"
+            || @str.contains s "~1"
+            || (i == 0 && isMimePrefix s)
+            || (i == 0 && sn >= 2 && @str.byteAtOr s 0 (-1) == 45 && isAsciiAlpha (@str.byteAtOr s 1 (-1)))
+        | SegDynamic e ->
+          exprLooksJsonPointer e || exprLooksMime e
+    if bad then true else hasPathDisqualifier segs (i + 1) n
+
+fn isPairAllowedForSlash : @syn.Expr -> @syn.Expr -> Bool
+fn isPairAllowedForSlash lhs rhs =
+  let hasPathBase = exprLooksPathBase lhs || exprLooksPathBase rhs
+  let hasLabelOrRatio =
+    exprLooksRatioIdent lhs || exprLooksRatioIdent rhs
+      || exprLooksNonPathLabel lhs || exprLooksNonPathLabel rhs
+  let badNumCall =
+    (exprLooksNumericCall lhs && not (exprLooksPathBase rhs))
+      || (exprLooksNumericCall rhs && not (exprLooksPathBase lhs))
+  if exprLooksNumericOrRatio lhs && exprLooksNumericOrRatio rhs then false
+  else if badNumCall then false
+  else if hasLabelOrRatio && not hasPathBase then false
+  else if exprLooksUrlBase lhs then false
+  else true
+
+fn hasPositivePathPattern : Array ConcatSegment -> Int -> Int -> Bool
+fn hasPositivePathPattern segs i n =
+  if i < 0 || i >= n || i >= @array.len segs then false
+  else
+    let hit =
+      match @array.at segs i with
+        | SegDynamic _ -> false
+        | SegStatic s ->
+          if not (@str.contains s "/") then false
+          else
+            let patA =
+              if i > 0 && @str.startsWith s "/" && @str.len s > 1 then
+                match @array.at segs (i - 1) with
+                  | SegDynamic prev -> not (exprLooksUrlBase prev)
+                  | SegStatic _ -> false
+              else false
+            let patB =
+              if i + 1 < n && i + 1 < @array.len segs && @str.endsWith s "/" && @str.len s > 1 then
+                match @array.at segs (i + 1) with
+                  | SegDynamic _ -> true
+                  | SegStatic _ -> false
+              else false
+            let patC =
+              if s == "/" && i > 0 && i + 1 < n && i + 1 < @array.len segs then
+                match @array.at segs (i - 1) with
+                  | SegDynamic lhs ->
+                    match @array.at segs (i + 1) with
+                      | SegDynamic rhs -> isPairAllowedForSlash lhs rhs
+                      | SegStatic _ -> false
+                  | SegStatic _ -> false
+              else false
+            patA || patB || patC
+    if hit then true else hasPositivePathPattern segs (i + 1) n
+
+fn hasTemplatePathConcat : Array ConcatSegment -> Bool
+fn hasTemplatePathConcat segs =
+  let n = @array.len segs
+  if n == 0 || not (hasAnyDynamicSeg segs 0 n) then false
+  else if hasPathDisqualifier segs 0 n then false
+  else hasPositivePathPattern segs 0 n
+
+-- ---- Emission & AST Traversal ----
+
+fn emitConcatDiag : String -> List String -> @syn.Span -> String -> String -> Array String -> MutableArray CheckDiag -> Unit with { Mut }
+fn emitConcatDiag file lines sp code msg targets out =
+  let lineNo = if sp.line > 0 then sp.line else 1
+  if isRuleSuppressedAtLine lines lineNo targets then ()
+  else
+    let colNo = if sp.col > 0 then sp.col else 1
+    let _ = @mutableArray.push out (CheckDiag {
+      file = file,
+      line = lineNo,
+      col = colNo,
+      endLine = lineNo,
+      endCol = colNo + 2,
+      code = code,
+      severity = DiagWarning,
+      message = msg,
+      fix = None
+    })
+    ()
+
+fn scanConcatDynamics : String -> List String -> Array ConcatSegment -> Int -> Int -> MutableArray CheckDiag -> Unit with { Mut }
+fn scanConcatDynamics file lines segs i n out =
+  if i < 0 || i >= n || i >= @array.len segs then ()
+  else
+    let _ =
+      match @array.at segs i with
+        | SegDynamic inner -> scanExprConcatLint file lines inner out
+        | SegStatic _ -> ()
+    scanConcatDynamics file lines segs (i + 1) n out
+
+fn scanExprConcatLint : String -> List String -> @syn.Expr -> MutableArray CheckDiag -> Unit with { Mut }
+fn scanExprConcatLint file lines e out =
+  match e with
+    | @syn.EBinary op lhs rhs sp ->
+      match op with
+        | @syn.OpConcat ->
+          let segs = mergeConcatSegs e
+          let _ =
+            if hasManualUrlAssembly segs then
+              emitConcatDiag file lines sp "TKY-LINT-013"
+                "manual URL or query-string assembly via '++' (no-manual-url-assembly); prefer @url builders"
+                (urlRuleTargets ()) out
+            else if hasTemplatePathConcat segs then
+              emitConcatDiag file lines sp "TKY-LINT-014"
+                "manual filesystem path concatenation via '++' (no-template-path-concat); prefer @glob.join or a path helper"
+                (pathRuleTargets ()) out
+            else ()
+          scanConcatDynamics file lines segs 0 (@array.len segs) out
+        | _ ->
+          let _ = scanExprConcatLint file lines lhs out
+          scanExprConcatLint file lines rhs out
+    | @syn.EApp callee args _ ->
+      let _ = scanExprConcatLint file lines callee out
+      scanExprsConcatLint file lines args 0 (@list.len args) out
+    | @syn.EField target _ _ -> scanExprConcatLint file lines target out
+    | @syn.EAnn inner _ _ -> scanExprConcatLint file lines inner out
+    | @syn.EUnary _ inner _ -> scanExprConcatLint file lines inner out
+    | @syn.ETuple xs _ -> scanExprsConcatLint file lines xs 0 (@list.len xs) out
+    | @syn.EList xs _ -> scanExprsConcatLint file lines xs 0 (@list.len xs) out
+    | @syn.ERecordLit _ fs _ -> scanFieldsConcatLint file lines fs 0 (@list.len fs) out
+    | @syn.EAnonRecord fs _ -> scanFieldsConcatLint file lines fs 0 (@list.len fs) out
+    | @syn.EIf c t f _ ->
+      let _ = scanExprConcatLint file lines c out
+      let _ = scanExprConcatLint file lines t out
+      scanExprConcatLint file lines f out
+    | @syn.EMatch scrut arms _ ->
+      let _ = scanExprConcatLint file lines scrut out
+      scanArmsConcatLint file lines arms 0 (@list.len arms) out
+    | @syn.EBlock stmts _ -> scanStmtsConcatLint file lines stmts 0 (@list.len stmts) out
+    | @syn.ELam _ body _ -> scanExprConcatLint file lines body out
+    | @syn.ERaise inner _ -> scanExprConcatLint file lines inner out
+    | @syn.ECatch inner arms _ ->
+      let _ = scanExprConcatLint file lines inner out
+      scanArmsConcatLint file lines arms 0 (@list.len arms) out
+    | @syn.EProvide lay body _ ->
+      let _ = scanExprConcatLint file lines lay out
+      scanExprConcatLint file lines body out
+    | @syn.EProvideMerge base other _ ->
+      let _ = scanExprConcatLint file lines base out
+      scanExprConcatLint file lines other out
+    | @syn.EOpTable ops _ -> scanLayerOpsConcatLint file lines ops 0 (@list.len ops) out
+    | @syn.EHandle body opArms hasRet _ retBody _ ->
+      let _ = scanExprConcatLint file lines body out
+      let _ = scanHandleArmsConcatLint file lines opArms 0 (@list.len opArms) out
+      if hasRet then scanExprConcatLint file lines retBody out else ()
+    | _ -> ()
+
+fn scanExprsConcatLint : String -> List String -> List @syn.Expr -> Int -> Int -> MutableArray CheckDiag -> Unit with { Mut }
+fn scanExprsConcatLint file lines es i n out =
+  if i < 0 || i >= n || i >= @list.len es then ()
+  else
+    let _ = scanExprConcatLint file lines (@list.at es i) out
+    scanExprsConcatLint file lines es (i + 1) n out
+
+fn scanFieldsConcatLint : String -> List String -> List @syn.FieldInit -> Int -> Int -> MutableArray CheckDiag -> Unit with { Mut }
+fn scanFieldsConcatLint file lines fs i n out =
+  if i < 0 || i >= n || i >= @list.len fs then ()
+  else
+    let _ = scanExprConcatLint file lines (@list.at fs i).value out
+    scanFieldsConcatLint file lines fs (i + 1) n out
+
+fn scanLayerOpsConcatLint : String -> List String -> List @syn.LayerOpDef -> Int -> Int -> MutableArray CheckDiag -> Unit with { Mut }
+fn scanLayerOpsConcatLint file lines ops i n out =
+  if i < 0 || i >= n || i >= @list.len ops then ()
+  else
+    let _ = scanExprConcatLint file lines (@list.at ops i).body out
+    scanLayerOpsConcatLint file lines ops (i + 1) n out
+
+fn scanArmsConcatLint : String -> List String -> List @syn.MatchArm -> Int -> Int -> MutableArray CheckDiag -> Unit with { Mut }
+fn scanArmsConcatLint file lines arms i n out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let arm = @list.at arms i
+    let _ = if arm.hasGuard then scanExprConcatLint file lines arm.guard out else ()
+    let _ = scanExprConcatLint file lines arm.body out
+    scanArmsConcatLint file lines arms (i + 1) n out
+
+fn scanHandleArmsConcatLint : String -> List String -> List @syn.HandleOpArm -> Int -> Int -> MutableArray CheckDiag -> Unit with { Mut }
+fn scanHandleArmsConcatLint file lines arms i n out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let _ = scanExprConcatLint file lines (@list.at arms i).body out
+    scanHandleArmsConcatLint file lines arms (i + 1) n out
+
+fn scanStmtsConcatLint : String -> List String -> List @syn.Stmt -> Int -> Int -> MutableArray CheckDiag -> Unit with { Mut }
+fn scanStmtsConcatLint file lines stmts i n out =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let _ =
+      match @list.at stmts i with
+        | @syn.StmtLet _ val -> scanExprConcatLint file lines val out
+        | @syn.StmtExpr e -> scanExprConcatLint file lines e out
+    scanStmtsConcatLint file lines stmts (i + 1) n out
+
+fn scanDeclConcatLint : String -> List String -> @syn.Decl -> MutableArray CheckDiag -> Unit with { Mut }
+fn scanDeclConcatLint file lines d out =
+  match d with
+    | @syn.DeclTypeRefinement _ _ _ pred _ _ _ -> scanExprConcatLint file lines pred out
+    | @syn.DeclRecord _ _ _ _ clause _ _ _ ->
+      match clause with
+        | Some w -> scanExprConcatLint file lines w.predicate out
+        | None -> ()
+    | @syn.DeclFnDef _ _ _ body reqs ens _ ->
+      let _ = scanExprsConcatLint file lines reqs 0 (@list.len reqs) out
+      let _ = scanExprsConcatLint file lines ens 0 (@list.len ens) out
+      scanExprConcatLint file lines body out
+    | @syn.DeclFnSig _ _ _ _ reqs ens _ ->
+      let _ = scanExprsConcatLint file lines reqs 0 (@list.len reqs) out
+      scanExprsConcatLint file lines ens 0 (@list.len ens) out
+    | @syn.DeclLayer _ _ _ _ _ kind _ ->
+      match kind with
+        | @syn.LayerPure ops -> scanLayerOpsConcatLint file lines ops 0 (@list.len ops) out
+        | @syn.LayerEffect body -> scanExprConcatLint file lines body out
+        | @syn.LayerScoped acq rel mk ->
+          let _ = scanExprConcatLint file lines acq out
+          let _ = scanExprConcatLint file lines rel out
+          scanExprConcatLint file lines mk out
+    | @syn.DeclImpl _ _ _ _ methods _ ->
+      scanLayerOpsConcatLint file lines methods 0 (@list.len methods) out
+    | @syn.DeclTest _ body _ ->
+      scanExprConcatLint file lines body out
+    | _ -> ()
+
+fn scanDeclsConcatLint : String -> List String -> List @syn.Decl -> Int -> Int -> MutableArray CheckDiag -> Unit with { Mut }
+fn scanDeclsConcatLint file lines decls i n out =
+  if i < 0 || i >= n || i >= @list.len decls then ()
+  else
+    let _ = scanDeclConcatLint file lines (@list.at decls i) out
+    scanDeclsConcatLint file lines decls (i + 1) n out
+
+pub fn lintConcatPatterns : String -> String -> List String -> Array CheckDiag with { Mut }
+pub fn lintConcatPatterns file src lines =
+  if not (@str.contains src "++") then @array.empty ()
+  else
+    let pr = @syn.parseSourceRecoverWithFile file src
+    let decls = pr.moduleFile.decls
+    if @list.len decls == 0 then @array.empty ()
+    else
+      @mut.withLocalMut (\() ->
+        let out = @mutableArray.new ()
+        let _ = scanDeclsConcatLint file lines decls 0 (@list.len decls) out
+        @mutableArray.toArray out)
