@@ -437,25 +437,29 @@ ael.Decision("selective_optional_bridge_linking") {
 
 impl.Bind(ref.component("tky_runtime")) {
     owns = [
-        impl.glob("toolchain/crates/tky-runtime/src/**", "Rust crate wrapper and archive path helpers"),
-        impl.glob("toolchain/crates/tky-runtime/csrc/**", "C11 runtime header, M:N scheduler, Perceus RC, and assembly context switch"),
-        impl.glob("toolchain/crates/tky-runtime/build.rs", "Compiles tky_rt.c and tky_ctx_switch.S into libtky_rt.a"),
+        impl.glob("toolchain/crates/tky-runtime/zig/**", "Zig 0.17.1 modular runtime (M:N scheduler, Perceus RC, collections, buffers, strings, OS, and naked context switch)"),
+        impl.glob("toolchain/crates/tky-runtime/csrc/**", "Public C11 runtime ABI headers (tky_rt.h, tky_ibsl.h, tky_foreign.h)"),
         impl.glob("toolchain/specs/*.fsl", "Formal FSL 5 runtime fiber and Perceus RC specifications"),
     ]
     code = [
         impl.file("toolchain/crates/tky-runtime/csrc/tky_rt.h", "Public C11 runtime ABI"),
-        impl.file("toolchain/crates/tky-runtime/csrc/tky_rt.c", "M:N fiber scheduler, Scope finalizers, and Perceus RC"),
-        impl.file("toolchain/crates/tky-runtime/csrc/tky_ctx_switch.S", "aarch64/x86_64 callee-saved register context switch"),
+        impl.file("toolchain/crates/tky-runtime/zig/root.zig", "Zig runtime root module exporting C11 ABI"),
+        impl.file("toolchain/crates/tky-runtime/zig/abi.zig", "C11 ABI struct mirror and comptime layout assertions"),
+        impl.file("toolchain/crates/tky-runtime/zig/rc.zig", "Perceus RC, pools, anti-CSE TLS barrier, boxes, closures, and layers"),
+        impl.file("toolchain/crates/tky-runtime/zig/fiber.zig", "M:N fiber scheduler, timers, Scope finalizers, and sync primitives"),
+        impl.file("toolchain/crates/tky-runtime/zig/ctx_switch.zig", "aarch64/x86_64 naked asm callee-saved register context switch"),
+        impl.file("toolchain/crates/tky-runtime/zig/buffer.zig", "64-byte aligned MutableBuffer, IBSL v1 Slab, and SIMD helpers"),
+        impl.file("toolchain/crates/tky-runtime/zig/collections.zig", "Perceus COW Array, Map, Set, and Mutable collections"),
+        impl.file("toolchain/crates/tky-runtime/zig/string.zig", "UTF-8 String, integer/float math, formatting, and parsing"),
+        impl.file("toolchain/crates/tky-runtime/zig/os.zig", "OS, stdio, filesystem, process spawn, and atomic cache primitives"),
     ]
     verified_by = [
         impl.file("toolchain/specs/runtime_fiber_lifecycle.fsl", "FSL 5 fiber lifecycle, structured zip, and LIFO finalizer proof"),
         impl.file("toolchain/specs/runtime_perceus_rc.fsl", "FSL 5 bounded Perceus RC and zero-leak proof"),
         impl.file("toolchain/specs/mn_scheduler_wakeup.tla", "TLA+ multi-worker stack safety, no-lost-wakeup, and termination proof"),
-        impl.file("toolchain/crates/tky-runtime/tests/formal_conformance.rs", "FSL testplan replay and real M:N runtime conformance tests"),
-        impl.file("toolchain/crates/tky-runtime/tests/tsan_stress.c", "6-worker ThreadSanitizer stress suite"),
-        impl.file("toolchain/crates/tky-runtime/tests/collections_cow.rs", "Perceus COW collection isolation runtime tests"),
-        impl.file("toolchain/crates/tky-runtime/tests/simd_helpers.rs", "Portable SIMD runtime helper parity tests"),
-        impl.file("toolchain/crates/tky-runtime/tests/cli_foundation_rt.rs", "CLI foundation C11 runtime string search, lstat, readdir, binary I/O, and TTY tests"),
+        impl.file("toolchain/crates/tky-runtime/zig/tests_conformance.zig", "FSL testplan replay and real M:N runtime conformance tests"),
+        impl.file("toolchain/crates/tky-runtime/zig/tests_tsan.zig", "6-worker ThreadSanitizer stress and frozen-array sharing suites"),
+        impl.file("toolchain/crates/tky-runtime/zig/tests_runtime.zig", "Runtime boundaries, COW, SIMD, CLI foundation FS/OS, and atomic cache tests"),
     ]
 }
 
@@ -463,15 +467,15 @@ impl.Bind(ref.invariant("exclusive_stack_ownership")) {
     verified_by = [
         impl.file("toolchain/specs/runtime_fiber_lifecycle.fsl", "ExclusiveStackOwnership and NoDirectRescheduleFromYieldingStack"),
         impl.file("toolchain/specs/mn_scheduler_wakeup.tla", "NoStackRace invariant checked exhaustively by TLC"),
-        impl.file("toolchain/crates/tky-runtime/tests/tsan_stress.c", "TSan fiber-annotated multi-worker context-switch stress"),
+        impl.file("toolchain/crates/tky-runtime/zig/tests_tsan.zig", "TSan fiber-annotated multi-worker context-switch stress"),
     ]
 }
 
 impl.Bind(ref.invariant("scope_lifo_finalizers")) {
     verified_by = [
         impl.file("toolchain/specs/runtime_fiber_lifecycle.fsl", "ScopeFinalizerLifoConservation invariant"),
-        impl.file("toolchain/crates/tky-runtime/tests/formal_conformance.rs", "Real runtime LIFO finalizer witnesses across Ok/Err/Cancelled"),
-        impl.file("toolchain/crates/tky-runtime/tests/tsan_stress.c", "Concurrent nested Scope finalizer stress under sibling cancellation"),
+        impl.file("toolchain/crates/tky-runtime/zig/tests_conformance.zig", "Real runtime LIFO finalizer witnesses across Ok/Err/Cancelled"),
+        impl.file("toolchain/crates/tky-runtime/zig/tests_tsan.zig", "Concurrent nested Scope finalizer stress under sibling cancellation"),
     ]
 }
 
@@ -479,22 +483,22 @@ impl.Bind(ref.invariant("structured_join_completion")) {
     verified_by = [
         impl.file("toolchain/specs/runtime_fiber_lifecycle.fsl", "StructuredJoinCompletion and ParentJoinsOnlyAfterBothChildrenComplete"),
         impl.file("toolchain/specs/mn_scheduler_wakeup.tla", "StructuredMainCompletion invariant"),
-        impl.file("toolchain/crates/tky-runtime/tests/formal_conformance.rs", "Structured join and fiber_all error-priority witnesses"),
+        impl.file("toolchain/crates/tky-runtime/zig/tests_conformance.zig", "Structured join and fiber_all error-priority witnesses"),
     ]
 }
 
 impl.Bind(ref.invariant("no_lost_wakeup")) {
     verified_by = [
         impl.file("toolchain/specs/mn_scheduler_wakeup.tla", "NoLostWakeup invariant and Termination liveness property"),
-        impl.file("toolchain/crates/tky-runtime/tests/tsan_stress.c", "Multi-worker timer/join/cancel stress under TSan"),
+        impl.file("toolchain/crates/tky-runtime/zig/tests_tsan.zig", "Multi-worker timer/join/cancel stress under TSan"),
     ]
 }
 
 impl.Bind(ref.invariant("perceus_rc_safety_and_zero_leak")) {
     verified_by = [
         impl.file("toolchain/specs/runtime_perceus_rc.fsl", "NoUseAfterFree, ExactRcConservation, UniqueReuseNeverAliases, ZeroLeakWhenAllRootsReleased"),
-        impl.file("toolchain/crates/tky-runtime/tests/formal_conformance.rs", "FSL Perceus RC conformance replay against libtky_rt.a"),
-        impl.file("toolchain/crates/tky-runtime/tests/tsan_stress.c", "24-fiber concurrent Perceus retain/release/is_unique stress with live_allocations == 0"),
+        impl.file("toolchain/crates/tky-runtime/zig/tests_conformance.zig", "FSL Perceus RC conformance replay against Zig runtime"),
+        impl.file("toolchain/crates/tky-runtime/zig/tests_tsan.zig", "24-fiber concurrent Perceus retain/release/is_unique stress with live_allocations == 0"),
     ]
 }
 
@@ -537,7 +541,7 @@ impl.Bind(ref.invariant("mir_pgo_fail_closed")) {
         impl.file("toolchain/compiler/prove/compiler_lia_solver_contracts.fsl", "FSL 5 3-state LIA solver and depth-4 contract inlining proof"),
         impl.file("toolchain/compiler/simd_opt/compiler_simd_autovec_safety.fsl", "FSL 5 SIMD autovectorization and strip-mining safety proof"),
         impl.file("toolchain/compiler/mir/backend_differential_e2e_test.tky", "E2E coverage for C11 and Wasm dev/release differential, PBT, and trap parity suite"),
-        impl.file("toolchain/crates/tky-runtime/tests/simd_helpers.rs", "SIMD runtime parity checks"),
+        impl.file("toolchain/crates/tky-runtime/zig/tests_runtime.zig", "SIMD runtime parity checks"),
         impl.file("toolchain/std/simd/simd_test.tky", "SIMD unit tests"),
     ]
 }
@@ -583,7 +587,8 @@ impl.Bind(ref.component("tky_compiler_core")) {
     owns = [
         impl.glob("toolchain/compiler/ide/hints.tky", "Scoped inferred type and effect hints"),
         impl.glob("toolchain/compiler/app_cli/webext_bundler.mjs", "Manifest V3 extension packaging and scoped browser services"),
-        impl.glob("toolchain/cmd/tky/preview.c", "Native socket boundary for the documentation preview server"),
+        impl.glob("toolchain/cmd/tky/preview.zig", "Native Zig socket boundary for the documentation preview server"),
+        impl.glob("toolchain/cmd/tky/preview.h", "Logic-free C ABI header for the documentation preview server"),
         impl.glob("toolchain/wasm-components/**", "Zero-import pure-Rust WebAssembly Component providers for compress and image"),
         impl.glob("toolchain/wit/**", "Canonical WIT contracts for Tsukuyomi WebAssembly Components"),
         impl.glob("toolchain/compiler/cache/compiler_build_cache.fsl", "Formal FSL 5 incremental build cache spec"),
@@ -696,7 +701,7 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("toolchain/compiler/simd_opt/compiler_simd_autovec_safety.fsl", "FSL 5 SIMD autovectorization and strip-mining safety proof"),
         impl.file("toolchain/compiler/simd_opt/compiler_simd_autovec_safety_fsl_oracle_test.tky", "FSL oracle conformance suite for CompilerSimdAutovecSafety"),
         impl.file("toolchain/compiler/mir/backend_differential_e2e_test.tky", "E2E coverage for C11 and Wasm dev/release differential, PBT, and trap parity suite"),
-        impl.file("toolchain/crates/tky-runtime/tests/simd_helpers.rs", "SIMD runtime helper parity tests"),
+        impl.file("toolchain/crates/tky-runtime/zig/tests_runtime.zig", "SIMD runtime helper parity tests"),
         impl.file("toolchain/std/simd/simd_test.tky", "Portable @simd stdlib unit tests"),
         impl.file("toolchain/compiler/types/types_soundness_wbtest.tky", "Type checker soundness, Maranget exhaustiveness, value restriction, and effect row whitebox tests"),
         impl.file("toolchain/compiler/types/types_soundness_e2e_wbtest.tky", "E2E coverage for Type checker soundness, Maranget exhaustiveness, value restriction, and effect row whitebox tests"),
@@ -716,7 +721,7 @@ impl.Bind(ref.invariant("compiler_build_cache_soundness")) {
         impl.file("toolchain/compiler/cache/cache_conformance_wbtest.tky", "Build cache invalidation conformance tests"),
         impl.file("toolchain/compiler/cache/cache_test.tky", "Build cache hashing, BuildTimings, and stats JSON unit tests"),
         impl.file("toolchain/compiler/cache_native/cache_native_e2e_test.tky", "NativeCacheOs atomic file, content-digest, and prune E2E tests"),
-        impl.file("toolchain/crates/tky-runtime/tests/cache_atomic.rs", "C11 runtime atomic write, content-digest, and cache prune integration tests"),
+        impl.file("toolchain/crates/tky-runtime/zig/tests_runtime.zig", "Zig runtime atomic write, content-digest, and cache prune integration tests"),
     ]
 }
 
@@ -768,7 +773,7 @@ impl.Bind(ref.component("tky_foreign_go")) {
     ]
     code = [
         impl.file("toolchain/bridges/go/include/tky_go_bridge.h", "Go C-ABI bridge header"),
-        impl.file("toolchain/bridges/go/csrc/tky_go_bridge.c", "Go C-ABI bridge implementation"),
+        impl.file("toolchain/bridges/go/csrc/tky_go_bridge.zig", "Go C-ABI bridge implementation"),
         impl.file("toolchain/bridges/go/tkygo/tkygo.go", "Go helper runtime package"),
         impl.file("toolchain/compiler/foreign_go/planner.tky", "Unified Go c-archive build planner"),
         impl.file("toolchain/compiler/foreign_go/reverse_emit.tky", "Reverse --emit-go wrapper emitter"),
@@ -793,7 +798,7 @@ impl.Bind(ref.component("std_domain_runtime")) {
     owns = [
         impl.glob("toolchain/std/webext/**", "Manifest V3 extension packaging and scoped browser services"),
         impl.glob("toolchain/std/sandbox_vm/**", "Formal FSL 5 domain specs for Sandbox, Resilience, SQL tx, Stream, and UI Signal"),
-        impl.glob("toolchain/std/sandbox_guest_driver/**", "Sandbox Linux guest syscall C driver"),
+        impl.glob("toolchain/std/sandbox_guest_driver/**", "Sandbox Linux guest syscall Zig driver"),
         impl.glob("toolchain/std/resilience/std_resilience.fsl", "Formal FSL 5 Resilience permit conservation spec"),
         impl.glob("toolchain/std/sql_sqlite/std_sql_tx.fsl", "Formal FSL 5 SQL nested SAVEPOINT atomicity spec"),
         impl.glob("toolchain/std/stream/std_stream_backpressure.fsl", "Formal FSL 5 Stream backpressure spec"),
@@ -814,7 +819,8 @@ impl.Bind(ref.component("std_domain_runtime")) {
         impl.glob("toolchain/std/ui/focus_overlay.fsl", "Formal FSL 5 @ui focus trap and dismissible overlay stack spec"),
     ]
     code = [
-        impl.file("toolchain/std/sandbox_guest_driver/guest_sys.c", "Sandbox Linux guest syscall C implementation"),
+        impl.file("toolchain/std/sandbox_guest_driver/guest_sys.zig", "Sandbox Linux guest syscall Zig implementation"),
+        impl.file("toolchain/std/sandbox_guest_driver/guest_sys.h", "Logic-free C ABI header for the sandbox guest driver"),
         impl.file("toolchain/std/sandbox/sandbox.tky", "@sandbox VM capability API"),
         impl.file("toolchain/std/resilience/resilience.tky", "@resilience circuit breaker and rate limiter"),
         impl.file("toolchain/std/sql/sql.tky", "@sql transaction and query interface"),

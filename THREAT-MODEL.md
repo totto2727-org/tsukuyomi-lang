@@ -87,10 +87,10 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - reached by: P1, P3, P5
 - input: lowered MIR with proof metadata, program arguments, foreign call data, runtime counters, and bytes passed to compiled programs.
 - invariants:
-  - I1 Immutable `Array`, `Map`, and `Set` values reuse storage only when Perceus RC is exactly one. Enforced: `toolchain/crates/tky-runtime/csrc/tky_rt.c` `tky_array_push`, `tky_imap_set`, `tky_set_add`.
-  - I2 Out-of-bounds, overflow, zero-divisor, and SIMD byte-range failures trap instead of writing unsafe memory. Enforced: `toolchain/crates/tky-runtime/csrc/tky_rt.c` `tky_bounds_trap`, `toolchain/crates/tky-runtime/csrc/tky_rt.h` `tky_simd_check_bounds`.
-  - I3 Fiber stacks have a `PROT_NONE` guard page and a fuel budget. Enforced: `toolchain/crates/tky-runtime/csrc/tky_rt.c` `tky_fiber_stack_alloc`.
-  - I4 C11 and Wasm backends agree on trap, COW, and SIMD semantics. Enforced: `toolchain/compiler/mir/backend_differential_e2e_test.tky`, `toolchain/crates/tky-runtime/tests/collections_cow.rs`.
+  - I1 Immutable `Array`, `Map`, and `Set` values reuse storage only when Perceus RC is exactly one. Enforced: `toolchain/crates/tky-runtime/zig/collections.zig` `tky_array_push`, `tky_imap_set`, `tky_set_add`.
+  - I2 Out-of-bounds, overflow, zero-divisor, and SIMD byte-range failures trap instead of writing unsafe memory. Enforced: `toolchain/crates/tky-runtime/zig/rc.zig` `tky_bounds_trap`, `toolchain/crates/tky-runtime/csrc/tky_rt.h` `tky_simd_check_bounds`.
+  - I3 Fiber stacks have a `PROT_NONE` guard page and a fuel budget. Enforced: `toolchain/crates/tky-runtime/zig/fiber.zig` `tky_fiber_stack_alloc`.
+  - I4 C11 and Wasm backends agree on trap, COW, and SIMD semantics. Enforced: `toolchain/compiler/mir/backend_differential_e2e_test.tky`, `toolchain/crates/tky-runtime/zig/tests_runtime.zig`.
 - sinks: raw pointer and SIMD memory operations, heap allocation, `mmap`/`mprotect`, pthreads/fiber context switches, `abort`/`exit`, and syscalls emitted by generated code.
 
 ### S4 WebAssembly code generation, plugins, and isolated runners
@@ -147,7 +147,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - invariants:
   - I1 Guest command, file, snapshot, and terminal operations require the `GuestEnv` capability and are provided by scoped layers. Enforced: `toolchain/std/sandbox/sandbox.tky` `GuestEnv`, `toolchain/std/sandbox_local/sandbox_local.tky` `LocalSandboxLayer`, `toolchain/std/sandbox_vm/sandbox_vm.tky` `SandboxVmLayer`.
   - I2 MicroVM execution uses registered VM handles and a bounded timeout. Enforced: `toolchain/crates/tky-unkernel-bridge/src/lib.rs` `vm_exec_impl`, `get_vm`.
-  - I3 The guest driver caps JSON depth at 32 and a protocol line at 64 MiB. Enforced: `toolchain/std/sandbox_guest_driver/guest_sys.c` `GUEST_MAX_JSON_DEPTH`, `GUEST_MAX_LINE_BYTES`.
+  - I3 The guest driver caps JSON depth at 32 and a protocol line at 64 MiB. Enforced: `toolchain/std/sandbox_guest_driver/guest_sys.zig` / `guest_sys.h` `GUEST_MAX_JSON_DEPTH`, `GUEST_MAX_LINE_BYTES`.
 - sinks: process spawn, VM boot and snapshot, filesystem read/write, symlink resolution, PTY/socket IO, and host syscalls.
 
 ### S9 UI, rendering, and editor host integration
@@ -198,4 +198,4 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - G5 TLS clients validate roots and schemes, strip sensitive headers on cross-origin redirects, and OS entropy requires `PlatformRandom`. Enforced: `toolchain/crates/tky-tls-bridge/src/tls_roots.rs` `build_root_store`, `toolchain/std/http_native/security.tky` `validateHttpClientConfig`, `toolchain/std/crypto/csprng.tky` `osRandomBytes`.
 - G6 Wasm check plugins enforce import allowlists, memory/table limits, and fuel; microVM guests require `GuestEnv` and bounded timeouts. Enforced: `toolchain/crates/tky-wasmtime-bridge/src/plugin_sandbox.rs` `validate_plugin_imports`, `run_plugin_instance`, `toolchain/crates/tky-unkernel-bridge/src/lib.rs` `vm_exec_impl`.
 - G7 Untrusted input is bounded: regex has compile/search budgets, HTTP/2 has hardening limits, decompression has output limits, and runtime arithmetic/length checks trap before overflow. Enforced: `toolchain/std/regex/regex.tky` `compileWithLimits`, `toolchain/std/http/http2_guard.tky` `defaultHttp2HardeningConfig`, `toolchain/std/compress/compress.tky` `decompressWithLimit`, `toolchain/crates/tky-compress-bridge/src/lib.rs` `read_bounded`.
-- G8 Immutable collections use Perceus `rc == 1` copy-on-write and unchecked APIs require a reasoned suppression. Enforced: `toolchain/crates/tky-runtime/csrc/tky_rt.c` `tky_array_push`, `toolchain/compiler/check_lint/check_lint.tky` `checkLint002Line`.
+- G8 Immutable collections use Perceus `rc == 1` copy-on-write and unchecked APIs require a reasoned suppression. Enforced: `toolchain/crates/tky-runtime/zig/collections.zig` `tky_array_push`, `toolchain/compiler/check_lint/check_lint.tky` `checkLint002Line`.

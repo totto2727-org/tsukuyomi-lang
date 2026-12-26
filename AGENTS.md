@@ -6,7 +6,7 @@
 - `toolchain/compiler/`: Self-hosted `.tky` compiler packages (`pkg`, `syntax`, `types`, `mir`, `prove`, `docgen`, `codegen_c`, `codegen_wasm`, `wasm_cm`, `wasm_release`, `cache`, `check_lint`, `check_plugin`, `fmt`, `ide`, `tkyi`, `explain`, `lsp`, `tkyx`, `cli_driver`, `cf_deploy`, `db_cli`, `foreign_go`, `ui_plan`, `simd_opt`, `wasm_runner*`, `fsl_target`, `app_cli`).
 - `toolchain/crates/`: Native runtime and selective Rust/C bridges (`tky-runtime`, `tky-wasmtime-bridge`, `tky-compress-bridge`, `tky-sqlite-bridge`, `tky-tls-bridge`, `tky-clipboard-bridge`, `tky-ui-layout-bridge`, `tky-unkernel-bridge`, optional `tky-ibex-bridge`).
 - `toolchain/bridges/`: Foreign C-ABI/host bridges (`swift`, `kotlin`, `go`) and `WRAPPER_CODEGEN_SPEC.md`.
-- `toolchain/std/`: Pure-`.tky` standard library packages with co-located `*.fsl`, tests, and `README.md` (plus `toolchain/std/sandbox_guest_driver/guest_sys.c`, `toolchain/std/vscode/host_bridge.mjs`).
+- `toolchain/std/`: Pure-`.tky` standard library packages with co-located `*.fsl`, tests, and `README.md` (plus `toolchain/std/sandbox_guest_driver/guest_sys.zig`, `toolchain/std/vscode/host_bridge.mjs`).
 - `toolchain/specs/`: Whole-repository runtime specs (`runtime_fiber_lifecycle.fsl`, `runtime_perceus_rc.fsl`, `mn_scheduler_wakeup.{tla,cfg}`), `testplans/`, and `VERIFICATION_REPORT.md`.
 - `.ael/`, `projects/cli/`, `toolchain/scripts/`, `toolchain/tests/`, `toolchain/qa/`, `projects/vscode/`, `docs/`, `examples/`: Architecture lock model, `toolchain/cmd/fsl_testgen_target_tky`, executable `.tkyx` scripts, opt-in QA packages, ADRs/compatibility/references, and runnable demos.
 - `toolchain/package.nix`, `flake.nix`, `flake.lock`: Nix packaging pinned to `nixpkgs` rev `2786a2a72088ecf32aea5b3ec52099e6a7cff78f`.

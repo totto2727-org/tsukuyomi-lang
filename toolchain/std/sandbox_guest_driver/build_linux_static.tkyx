@@ -6,15 +6,16 @@ fn appendList : List String -> List String -> List String
 fn appendList xs ys =
   @array.toList (@array.concat (@array.fromList xs) (@array.fromList ys))
 
-fn parseArgs : List String -> Int -> (Bool, Bool)
+fn parseArgs : List String -> Int -> (Bool, Bool, Bool)
 fn parseArgs args i =
-  if i < 0 || i >= @list.len args then (false, false)
+  if i < 0 || i >= @list.len args then (false, false, false)
   else
     let a = @list.at args i
-    let (h, d) = parseArgs args (i + 1)
-    if a == "--help" || a == "-h" then (true, d)
-    else if a == "--dry-run" then (h, true)
-    else (h, d)
+    let (h, d, o) = parseArgs args (i + 1)
+    if a == "--help" || a == "-h" then (true, d, o)
+    else if a == "--dry-run" then (h, true, o)
+    else if a == "--obj-only" then (h, d, true)
+    else (h, d, o)
 
 fn joinPrefix : List String -> Int -> Int -> String -> String
 fn joinPrefix parts i endIdx acc =
@@ -72,6 +73,15 @@ fn hasZig () =
         | IoError { message = _ } -> (1, "", "")
   rc == 0
 
+fn zigTargetForTriple : String -> String ! [IoError]
+fn zigTargetForTriple triple =
+  if triple == "x86_64-unknown-linux-musl" || triple == "x86_64-linux-musl" then
+    "x86_64-linux-musl"
+  else if triple == "aarch64-unknown-linux-musl" || triple == "aarch64-linux-musl" then
+    "aarch64-linux-musl"
+  else
+    raise (IoError { message = "unsupported Linux musl triple: " ++ triple })
+
 fn runChecked : String -> List String -> String -> Unit ! [IoError] with { Proc }
 fn runChecked prog args label =
   let rc = @proc.run prog args
@@ -79,8 +89,8 @@ fn runChecked prog args label =
     raise (IoError { message = label ++ " failed (exit " ++ @int.toString rc ++ ")" })
   else ()
 
-fn buildStatic : Bool -> Unit ! [IoError] with { Io, Fs, Env, Proc }
-fn buildStatic dryRun =
+fn buildStatic : Bool -> Bool -> Unit ! [IoError] with { Io, Fs, Env, Proc }
+fn buildStatic dryRun objOnly =
   let repoRoot = findToolchainRoot ()
   let driverDir = repoRoot ++ "/std/sandbox_guest_driver"
   let envOutDir = @str.trim (@env.getOr "OUT_DIR" "")
@@ -89,9 +99,19 @@ fn buildStatic dryRun =
   let outBin = if @str.len envOutBin > 0 then envOutBin else outDir ++ "/sandbox-guest-driver-linux-aarch64"
   let envTriple = @str.trim (@env.getOr "TRIPLE" "")
   let triple = if @str.len envTriple > 0 then envTriple else "aarch64-unknown-linux-musl"
+  let zigTarget = zigTargetForTriple triple
   let envBackend = @str.trim (@env.getOr "TKY_BACKEND" "")
   let backend = if @str.len envBackend > 0 then envBackend else "c"
   let envCc = @str.trim (@env.getOr "CC" "")
+  let envZigBin = @str.trim (@env.getOr "ZIG_BIN" "")
+  let useNixZig = @str.len envZigBin == 0 && not (hasZig ())
+  let zigBin = if @str.len envZigBin > 0 then envZigBin else "zig"
+  let envZigGlobal = @str.trim (@env.getOr "ZIG_GLOBAL_CACHE_DIR" "")
+  let zigGlobalCache = if @str.len envZigGlobal > 0 then envZigGlobal else outDir ++ "/.zig-global-cache"
+  let envZigLocal = @str.trim (@env.getOr "ZIG_LOCAL_CACHE_DIR" "")
+  let zigLocalCache = if @str.len envZigLocal > 0 then envZigLocal else outDir ++ "/.zig-local-cache"
+  let guestSysSrc = driverDir ++ "/guest_sys.zig"
+  let guestSysObj = outDir ++ "/guest_sys.o"
   let envTky = @str.trim (@env.getOr "TKY_BIN" "")
   let tkyBin =
     if @str.len envTky > 0 && @fs.exists envTky then envTky
@@ -104,37 +124,59 @@ fn buildStatic dryRun =
   let tkyArgs = if @str.len envCc > 0 then appendList baseArgs ["--cc", envCc] else baseArgs
   let envPrefix = [
     "TKY_STD_DIR=" ++ repoRoot ++ "/std",
+    "TKY_NATIVE_LIB_DIR=" ++ outDir,
     "TKY_RT_INCLUDE_DIR=" ++ rtInc,
     "TKY_RT_LIB_PATH=" ++ rtLib
   ]
   if dryRun then
     let _ = @io.println ("DRY_RUN=build_linux_static triple=" ++ triple ++ " backend=" ++ backend)
+    let _ = @io.println ("ZIG_TARGET=" ++ zigTarget)
+    let _ = @io.println ("ZIG_BIN=" ++ zigBin)
+    let _ = @io.println ("GUEST_SYS_OBJ=" ++ guestSysObj)
+    let _ = @io.println ("OBJ_ONLY=" ++ (if objOnly then "1" else "0"))
     let _ = @io.println ("TKY_BIN=" ++ tkyBin)
     let _ = @io.println ("DRIVER_DIR=" ++ driverDir)
     let _ = @io.println ("OUT_BIN=" ++ outBin)
     let _ = @io.println ("TKY_RT_INCLUDE_DIR=" ++ rtInc)
     let _ = @io.println ("TKY_RT_LIB_PATH=" ++ rtLib)
-    @io.println ("USE_NIX_ZIG=" ++ (if @str.len envCc > 0 || hasZig () then "0" else "1"))
+    @io.println ("USE_NIX_ZIG=" ++ (if useNixZig then "1" else "0"))
   else
     let _ = @fs.mkdirAll outDir
-    let _ = @fs.mkdirAll (dirnamePath outBin)
-    let cmdArgs =
-      if @str.len envCc > 0 || hasZig () then
-        appendList envPrefix (appendList [tkyBin] tkyArgs)
+    let _ = @fs.mkdirAll zigGlobalCache
+    let _ = @fs.mkdirAll zigLocalCache
+    let zigEnv = [
+      "ZIG_GLOBAL_CACHE_DIR=" ++ zigGlobalCache,
+      "ZIG_LOCAL_CACHE_DIR=" ++ zigLocalCache
+    ]
+    let zigBuildArgs = ["build-obj", "-j1", "-target", zigTarget, "-OReleaseSafe", "-fPIC", "-lc", "-fno-stack-check", guestSysSrc, "-femit-bin=" ++ guestSysObj]
+    let zigCmdArgs =
+      if useNixZig then
+        appendList zigEnv (appendList ["/nix/var/nix/profiles/default/bin/nix", "shell", "nixpkgs#zig", "--command", "zig"] zigBuildArgs)
       else
-        appendList envPrefix (appendList ["/nix/var/nix/profiles/default/bin/nix", "shell", "nixpkgs#zig", "--command", tkyBin] tkyArgs)
-    let _ = runChecked "/usr/bin/env" cmdArgs "build sandbox-guest-driver"
-    let _ = runChecked "file" [outBin] "file sandbox-guest-driver"
-    runChecked "wc" ["-c", outBin] "wc -c sandbox-guest-driver"
+        appendList zigEnv (appendList [zigBin] zigBuildArgs)
+    let _ = runChecked "/usr/bin/env" zigCmdArgs "zig build-obj guest_sys.zig"
+    if objOnly then
+      let _ = runChecked "file" [guestSysObj] "file guest_sys.o"
+      runChecked "wc" ["-c", guestSysObj] "wc -c guest_sys.o"
+    else
+      let _ = @fs.mkdirAll (dirnamePath outBin)
+      let cmdArgs =
+        if @str.len envCc > 0 || not useNixZig then
+          appendList envPrefix (appendList [tkyBin] tkyArgs)
+        else
+          appendList envPrefix (appendList ["/nix/var/nix/profiles/default/bin/nix", "shell", "nixpkgs#zig", "--command", tkyBin] tkyArgs)
+      let _ = runChecked "/usr/bin/env" cmdArgs "build sandbox-guest-driver"
+      let _ = runChecked "file" [outBin] "file sandbox-guest-driver"
+      runChecked "wc" ["-c", outBin] "wc -c sandbox-guest-driver"
 
 pub fn main () =
-  let (showHelp, dryRun) = parseArgs (@env.args ()) 0
+  let (showHelp, dryRun, objOnly) = parseArgs (@env.args ()) 0
   if showHelp then
-    @io.println "Usage: tkyx toolchain/std/sandbox_guest_driver/build_linux_static.tkyx [--dry-run] (env: OUT_DIR, OUT_BIN, TRIPLE, TKY_BACKEND, CC, TKY_BIN, TKY_RT_INCLUDE_DIR, TKY_RT_LIB_PATH)"
+    @io.println "Usage: tkyx toolchain/std/sandbox_guest_driver/build_linux_static.tkyx [--dry-run] [--obj-only] (env: OUT_DIR, OUT_BIN, TRIPLE, TKY_BACKEND, CC, ZIG_BIN, ZIG_GLOBAL_CACHE_DIR, ZIG_LOCAL_CACHE_DIR, TKY_BIN, TKY_RT_INCLUDE_DIR, TKY_RT_LIB_PATH)"
   else
     let ok =
       (
-        let _ = buildStatic dryRun
+        let _ = buildStatic dryRun objOnly
         true
       ) |> catch
         | IoError { message } ->

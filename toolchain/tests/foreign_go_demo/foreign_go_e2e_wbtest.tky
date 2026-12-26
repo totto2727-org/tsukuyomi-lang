@@ -2,7 +2,7 @@
 --   1. Runs `bridges/go/tkygo` unit tests under GOEXPERIMENT=cgocheck2 + GODEBUG=cgocheck=1.
 --   2. Runs `tests/foreign_go_demo` to generate ONE unified Go main + C11 shim + reverse `--emit-go` client.
 --   3. Builds EXACTLY ONE `libtky_go_bridge.a` via `go build -buildmode=c-archive -trimpath`.
---   4. Links `tky_go_bridge.o` + `tky_go_unified.c` + `forward_e2e_driver.c` + `libtky_go_bridge.a` and runs it.
+--   4. Links `tky_go_bridge.o` + `tky_go_unified.c` + `forward_e2e_driver.o` + `libtky_go_bridge.a` and runs it.
 --   5. Builds `libmock_tky_server.a` and runs `go test` on the reverse `--emit-go` `tkyclient` package.
 
 fn fgoAppendList : List String -> List String -> List String
@@ -85,6 +85,48 @@ fn fgoResolveGoBin () =
           | IoError { message = _ } -> (1, "", "")
     if rc == 0 && @str.len (@str.trim out) > 0 then @str.trim out else "go"
 
+fn fgoResolveZigBin : Unit -> String with { Env, Proc }
+fn fgoResolveZigBin () =
+  let envZig = @str.trim (@env.getOr "TKY_ZIG_BIN" "")
+  if @str.len envZig > 0 then envZig
+  else
+    let (rc, out, _) =
+      (@proc.capture "/bin/sh" ["-c", "command -v zig"])
+        |> catch
+          | IoError { message = _ } -> (1, "", "")
+    if rc == 0 && @str.len (@str.trim out) > 0 then @str.trim out else "zig"
+
+fn fgoZigBuildObj : String -> String -> String -> String -> String -> String -> Unit ! [IoError] with { Fs, Proc, Env }
+fn fgoZigBuildObj zigBin cacheRoot targetOs src outObj label =
+  let gCache = @str.trim (@env.getOr "ZIG_GLOBAL_CACHE_DIR" "")
+  let lCache = @str.trim (@env.getOr "ZIG_LOCAL_CACHE_DIR" "")
+  let effG = if @str.len gCache > 0 then gCache else cacheRoot ++ "/zig-global-cache"
+  let effL = if @str.len lCache > 0 then lCache else cacheRoot ++ "/zig-local-cache"
+  let _ = @fs.mkdirAll effG
+  let _ = @fs.mkdirAll effL
+  let targetArgs =
+    if targetOs == "darwin" then
+      let rawArch = @str.trim (fgoRunChecked "/usr/bin/uname" ["-m"] "uname -m")
+      let zigArch = if rawArch == "arm64" then "aarch64" else rawArch
+      ["-target", zigArch ++ "-macos.14.0"]
+    else
+      ["-mcpu=baseline"]
+  let envVars = [
+    "-u", "SDKROOT", "-u", "DEVELOPER_DIR", "-u", "NIX_CFLAGS_COMPILE", "-u", "NIX_CFLAGS_LINK", "-u", "NIX_LDFLAGS",
+    "ZIG_GLOBAL_CACHE_DIR=" ++ effG,
+    "ZIG_LOCAL_CACHE_DIR=" ++ effL,
+    zigBin,
+    "build-obj",
+    "-j1",
+    "-O", "ReleaseSafe",
+    "-fPIC",
+    "-lc",
+    "-fno-stack-check"
+  ]
+  let args = fgoAppendList envVars (fgoAppendList targetArgs [src, "-femit-bin=" ++ outObj])
+  let _ = fgoRunChecked "/usr/bin/env" args label
+  ()
+
 fn fgoRunAll : String -> Unit ! [IoError] with { Fs, Proc, Env }
 fn fgoRunAll tmpDir =
   let repoRoot = fgoResolveToolchainRoot ()
@@ -95,6 +137,7 @@ fn fgoRunAll tmpDir =
     else if @fs.exists (repoRoot ++ "/_build/bin/tky") then repoRoot ++ "/_build/bin/tky"
     else "tky"
   let goBin = fgoResolveGoBin ()
+  let zigBin = fgoResolveZigBin ()
   let envCc = @str.trim (@env.getOr "CC" "")
   let clangBin = if @str.len envCc == 0 then "clang" else envCc
   let unameOut = @str.trim (fgoRunChecked "/usr/bin/uname" ["-s"] "uname -s")
@@ -156,7 +199,16 @@ fn fgoRunAll tmpDir =
       raise (IoError { message = "expected exactly 1 archive named libtky_go_bridge.a" })
     else ()
 
-  -- 4. Compile & link C11 forward E2E driver against the single unified archive
+  -- 4. Compile & link forward E2E driver against the single unified archive
+  let forwardDriverObj = tmpDir ++ "/forward_e2e_driver.o"
+  let _ =
+    fgoZigBuildObj
+      zigBin
+      tmpDir
+      targetOs
+      (demoDir ++ "/c_drivers/forward_e2e_driver.zig")
+      forwardDriverObj
+      "compile forward_e2e_driver.o"
   let forwardBin = tmpDir ++ "/forward_e2e.out"
   let baseClangArgs = [
     "-std=c11",
@@ -169,7 +221,7 @@ fn fgoRunAll tmpDir =
     "-I" ++ outArchiveDir,
     bridgeObj,
     tmpDir ++ "/c_shim/tky_go_unified.c",
-    demoDir ++ "/c_drivers/forward_e2e_driver.c",
+    forwardDriverObj,
     archivePath
   ]
   let linkArgs = fgoAppendList baseClangArgs (fgoAppendList (fgoPlatformLinkFlags targetOs) ["-o", forwardBin])
@@ -192,21 +244,12 @@ fn fgoRunAll tmpDir =
   let mockObj = mockLibDir ++ "/mock_tky_server.o"
   let mockArchive = mockLibDir ++ "/libmock_tky_server.a"
   let _ =
-    fgoRunChecked
-      clangBin
-      [
-        "-std=c11",
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-I" ++ bridgeIncDir,
-        "-I" ++ demoDir ++ "/c_drivers",
-        "-c",
-        demoDir ++ "/c_drivers/mock_tky_server.c",
-        "-o",
-        mockObj
-      ]
+    fgoZigBuildObj
+      zigBin
+      tmpDir
+      targetOs
+      (demoDir ++ "/c_drivers/mock_tky_server.zig")
+      mockObj
       "compile mock_tky_server.o"
   let _ = fgoRunChecked (@env.getOr "AR" "ar") ["rcs", mockArchive, mockObj, bridgeObj] "archive libmock_tky_server.a"
 

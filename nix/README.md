@@ -66,7 +66,7 @@ For an isolated VM snapshot test, set `CASEYARD_UNKERNEL_EROFS` to the guest ima
 Run the following commands from `toolchain/` in the dependency shell. Use an empty log for each invocation. The library records events only in processes named `tky_test_runner*`. Compiler, linker and runner startup are separate from calls inside a test. The audit is an observation tool. It does not block a call.
 
 ```bash
-"$CC" -Wall -Werror -dynamiclib ../scripts/runner_audit.c -o _build/runner-audit.dylib
+zig build-lib -dynamic -O ReleaseSafe -lc ../scripts/runner_audit.zig -femit-bin=_build/runner-audit.dylib
 export TKY_RUNNER_AUDIT="$PWD/_build/runner.audit"
 : > "$TKY_RUNNER_AUDIT"
 DYLD_INSERT_LIBRARIES="$PWD/_build/runner-audit.dylib" _build/bin/tky test --timings --no-sync .

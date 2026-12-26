@@ -122,6 +122,92 @@ fn resolveToolPath name =
         | IoError { message = _ } -> (1, "", "")
   if rc == 0 then @str.trim out else ""
 
+fn resolveZigBin : Unit -> String with { Env, Proc }
+fn resolveZigBin () =
+  let envZig = @str.trim (@env.getOr "TKY_ZIG_BIN" "")
+  if @str.len envZig > 0 then envZig
+  else
+    let (rc, out, _) =
+      (@proc.capture "/bin/sh" ["-c", "command -v zig"])
+        |> catch
+          | IoError { message = _ } -> (1, "", "")
+    if rc == 0 && @str.len (@str.trim out) > 0 then @str.trim out else "zig"
+
+fn zigBuildObj : String -> String -> String -> String -> String -> String -> String -> Unit ! [IoError] with { Fs, Env, Proc }
+fn zigBuildObj zigBin outDir osName arch src outObj label =
+  let zigArch = if arch == "arm64" then "aarch64" else arch
+  let envG = @str.trim (@env.getOr "ZIG_GLOBAL_CACHE_DIR" "")
+  let envL = @str.trim (@env.getOr "ZIG_LOCAL_CACHE_DIR" "")
+  let gCache = if @str.len envG > 0 then envG else outDir ++ "/zig-global-cache"
+  let lCache = if @str.len envL > 0 then envL else outDir ++ "/zig-local-cache"
+  let _ = @fs.mkdirAll gCache
+  let _ = @fs.mkdirAll lCache
+  let targetFlags =
+    if osName == "Darwin" then ["-target", zigArch ++ "-macos.14.0"]
+    else ["-mcpu=baseline"]
+  let head = [
+    "-u", "SDKROOT", "-u", "DEVELOPER_DIR", "-u", "NIX_CFLAGS_COMPILE", "-u", "NIX_CFLAGS_LINK", "-u", "NIX_LDFLAGS",
+    "ZIG_GLOBAL_CACHE_DIR=" ++ gCache,
+    "ZIG_LOCAL_CACHE_DIR=" ++ lCache,
+    zigBin,
+    "build-obj",
+    "-j1",
+    "-O", "ReleaseSafe",
+    "-fPIC",
+    "-lc"
+  ]
+  let args = appendList head (appendList targetFlags [src, "-femit-bin=" ++ outObj])
+  runChecked "/usr/bin/env" args label
+
+fn buildArgDecls : Int -> Int -> String -> String
+fn buildArgDecls i n acc =
+  if i >= n then acc
+  else buildArgDecls (i + 1) n (acc ++ ", a" ++ @int.toString i ++ ": TkyVal")
+
+fn buildArgNames : Int -> Int -> String -> String
+fn buildArgNames i n acc =
+  if i >= n then acc
+  else buildArgNames (i + 1) n (acc ++ ", a" ++ @int.toString i)
+
+fn buildAbiShimLines : List String -> Int -> String -> String
+fn buildAbiShimLines lines i acc =
+  if i < 0 || i + 1 >= @list.len lines then acc
+  else
+    let line = @str.trim (@list.at lines i)
+    let prefix = "static inline TkyStatus tky_export_"
+    let nextAcc =
+      if @str.startsWith line prefix then
+        let expParts = @str.split line prefix
+        let expTail = if @list.len expParts >= 2 then @list.at expParts 1 else ""
+        let expNameParts = @str.split expTail "("
+        let exportName = if @list.len expNameParts >= 1 then @list.at expNameParts 0 else ""
+        let nextLine = @str.trim (@list.at lines (i + 1))
+        if @str.len exportName > 0 && @str.startsWith nextLine "return tky_fn_" then
+          let retParts = @str.split nextLine "return "
+          let retTail = if @list.len retParts >= 2 then @list.at retParts 1 else ""
+          let targetParts = @str.split retTail "("
+          let targetFn = if @list.len targetParts >= 1 then @list.at targetParts 0 else ""
+          if @str.len targetFn > 0 then
+            let nArgs = @list.len (@str.split line "TkyVal ") - 1
+            let argDecls = buildArgDecls 0 nArgs ""
+            let argNames = buildArgNames 0 nArgs ""
+            acc
+              ++ "extern \"c\" fn " ++ targetFn ++ "(ctx: ?*anyopaque, env: ?*const anyopaque" ++ argDecls ++ ", out: *anyopaque) c_uint;\n"
+              ++ "pub export fn tky_export_" ++ exportName ++ "(ctx: ?*anyopaque, env: ?*const anyopaque" ++ argDecls ++ ", out: *anyopaque) callconv(.c) c_uint {\n"
+              ++ "    return " ++ targetFn ++ "(ctx, env" ++ argNames ++ ", out);\n"
+              ++ "}\n"
+          else acc
+        else acc
+      else acc
+    buildAbiShimLines lines (i + 1) nextAcc
+
+fn emitAbiShimsZig : String -> String -> Unit ! [IoError] with { Fs }
+fn emitAbiShimsZig headerPath outZigPath =
+  let header = @fs.readFile headerPath
+  let lines = @str.split header "\n"
+  let prelude = "const TkyVal = extern struct {\n    tag: u32,\n    _pad: u32,\n    payload: extern union { i64: i64, obj: ?*anyopaque },\n};\n"
+  @fs.writeFile outZigPath (buildAbiShimLines lines 0 prelude)
+
 fn resolveJavaHome : Unit -> String ! [IoError] with { Env, Proc }
 fn resolveJavaHome () =
   let envVal = @str.trim (@env.getOr "JAVA_HOME" "")
@@ -174,9 +260,7 @@ fn runMobile dryRun buildOnly passthru =
       if @str.len libTkyRt == 0 || @str.len libLayout == 0 then
         raise (IoError { message = "prebuilt runtime or layout bridge missing (set TKY_RT_LIB_PATH / TKY_UI_LAYOUT_LIB_PATH / TKY_NATIVE_LIB_DIR)" })
       else ()
-    let rtInc = rootDir ++ "/crates/tky-runtime/csrc"
-    let jniBridgeInc = rootDir ++ "/bridges/kotlin/csrc"
-    let jniBridgeC = rootDir ++ "/bridges/kotlin/csrc/tky_jni_bridge.c"
+    let jniBridgeZig = rootDir ++ "/bridges/kotlin/csrc/tky_jni_bridge.zig"
     let bridgeKtDir = rootDir ++ "/bridges/kotlin/src"
     let _ = if @fs.exists androidWs then @fs.removeAll androidWs else ()
     let _ = if @fs.exists androidOut then @fs.removeAll androidOut else ()
@@ -195,10 +279,10 @@ fn runMobile dryRun buildOnly passthru =
     let _ = @fs.writeFile (androidWs ++ "/main.tky") (@fs.readFile (scriptDir ++ "/mobile/android_main.tky"))
     let _ = runChecked "/usr/bin/env" ["TKY_STD_DIR=" ++ rootDir ++ "/std", tkyBin, "build", "--emit-header", androidWs] "tky build --emit-header android"
     let androidCBuild = androidWs ++ "/_build/c"
-    let jdkHome = resolveJavaHome ()
+    let _ = resolveJavaHome ()
     let kotlinLib = resolveKotlinLib ()
     let osName = @str.trim (runCaptureChecked "/usr/bin/uname" ["-s"] "uname -s")
-    let jniOsInc = if osName == "Darwin" then jdkHome ++ "/include/darwin" else jdkHome ++ "/include/linux"
+    let arch = @str.trim (runCaptureChecked "/usr/bin/uname" ["-m"] "uname -m")
     let sharedExt = if osName == "Darwin" then "dylib" else "so"
     let sharedFlags =
       if osName == "Darwin" then ["-dynamiclib", "-Wl,-install_name,@rpath/libtky_pokedex_android.dylib"]
@@ -208,30 +292,28 @@ fn runMobile dryRun buildOnly passthru =
       if @str.len envCc > 0 then envCc
       else if osName == "Darwin" then "/usr/bin/clang"
       else "clang"
+    let zigBin = resolveZigBin ()
+    let jniBridgeObj = androidOut ++ "/tky_jni_bridge.o"
+    let appJniObj = androidOut ++ "/pokedex_android_jni.o"
+    let abiShimsZig = androidOut ++ "/abi_shims.zig"
+    let abiShimsObj = androidOut ++ "/abi_shims.o"
+    let _ = emitAbiShimsZig (androidCBuild ++ "/pokedex_app_abi.h") abiShimsZig
+    let _ = zigBuildObj zigBin androidOut osName arch abiShimsZig abiShimsObj "compile android abi_shims.o"
+    let _ = zigBuildObj zigBin androidOut osName arch jniBridgeZig jniBridgeObj "compile tky_jni_bridge.o"
+    let _ = zigBuildObj zigBin androidOut osName arch (scriptDir ++ "/mobile/pokedex_android_jni.zig") appJniObj "compile pokedex_android_jni.o"
     let outLib = androidOut ++ "/libtky_pokedex_android." ++ sharedExt
-    let ccBase = [
-      "-std=c11",
-      "-O2",
-      "-Wall",
-      "-Wextra",
-      "-Werror",
-      "-I" ++ rtInc,
-      "-I" ++ jniBridgeInc,
-      "-I" ++ androidCBuild,
-      "-I" ++ jdkHome ++ "/include",
-      "-I" ++ jniOsInc
-    ]
     let ccTail = [
       "-o",
       outLib,
-      jniBridgeC,
-      scriptDir ++ "/mobile/pokedex_android_jni.c",
+      jniBridgeObj,
+      appJniObj,
+      abiShimsObj,
       androidCBuild ++ "/libpokedex_app.a",
       libLayout,
       libTkyRt,
       "-lpthread"
     ]
-    let _ = runChecked cc (appendList ccBase (appendList sharedFlags ccTail)) "compile libtky_pokedex_android"
+    let _ = runChecked cc (appendList sharedFlags ccTail) "link libtky_pokedex_android"
     let _ = runChecked "kotlinc" [
       bridgeKtDir ++ "/TkyKotlinBridge.kt",
       bridgeKtDir ++ "/TkyAndroidViewHost.kt",

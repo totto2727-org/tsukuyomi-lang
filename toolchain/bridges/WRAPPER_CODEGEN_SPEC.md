@@ -105,7 +105,7 @@ Neither bridge ever reads `magic` from offset `0`; `TkyObjHeader` occupies bytes
 ### 2.1 Bridge Runtime Files (reused verbatim)
 
 - Header: `bridges/swift/include/tky_swift_bridge.h` (includes `tky_rt.h`; hides `_Atomic` and `pthread_*` behind opaque `TkySwiftCancelToken` and `TkySwiftAwaiter` so Swift 6's Clang importer succeeds cleanly)
-- C implementation: `bridges/swift/csrc/tky_swift_bridge.c`
+- Zig implementation: `bridges/swift/csrc/tky_swift_bridge.zig` (compiled with `zig build-obj`)
 - Swift runtime: `bridges/swift/src/TkySwiftBridge.swift`
 - AppKit host: `bridges/swift/src/TkyAppKitHost.swift` (zero WebView, headless-safe `@MainActor` `NSView` tree host)
 
@@ -242,16 +242,15 @@ let owned = TkyOwnedVal(takingOwnershipOf: rawVal)
 
 ### 2.4 Conditional Build & Link Rules (`foreign swift`)
 
-**Gate**: Emit `#include "tky_swift_bridge.h"`, compile `bridges/swift/csrc/tky_swift_bridge.c` + Swift sources, and link Swift/AppKit frameworks **ONLY** when `prog.swiftForeignDecls.len > 0` (or when `--target macos-app` enables `TkyAppKitHost`). Non-Swift binaries MUST contain zero `tky_swift_` symbols (matching the existing `tky_ibex_` gate in `scripts/test.sh`).
+**Gate**: Emit `#include "tky_swift_bridge.h"`, compile `bridges/swift/csrc/tky_swift_bridge.zig` + Swift sources, and link Swift/AppKit frameworks **ONLY** when `prog.swiftForeignDecls.len > 0` (or when `--target macos-app` enables `TkyAppKitHost`). Non-Swift binaries MUST contain zero `tky_swift_` symbols (matching the existing `tky_ibex_` gate in `scripts/test.sh`).
 
-Exact commands (verified on Apple Swift 6.3.3 + Apple Clang 21.0.0, `arm64-apple-macosx28.0`):
+Exact commands (verified on Apple Swift 6.3.3 + Apple Clang 21.0.0 + Zig 0.17.1, `arm64-apple-macosx28.0`):
 
-1. Compile C bridge object:
+1. Compile Zig bridge object:
    ```sh
-   /usr/bin/clang -std=c11 -O2 -Wall -Wextra -Werror \
-     -I<rtIncDir> -I<repoRoot>/bridges/swift/include \
-     -c <repoRoot>/bridges/swift/csrc/tky_swift_bridge.c \
-     -o <buildDir>/swift/tky_swift_bridge.o
+   zig build-obj -j1 -O ReleaseSafe -fPIC -lc \
+     <repoRoot>/bridges/swift/csrc/tky_swift_bridge.zig \
+     -femit-bin=<buildDir>/swift/tky_swift_bridge.o
    ```
 2. Compile generated C11 program object (`-DTKY_BUILD_LIB` only if Swift owns `@main`; otherwise C owns `main`):
    ```sh
@@ -296,7 +295,7 @@ Note: When Swift owns `@main` (e.g., native AppKit GUI executable), compile C wi
 ### 3.1 Bridge Runtime Files (reused verbatim)
 
 - Header: `bridges/kotlin/csrc/tky_jni_bridge.h`
-- C JNI implementation: `bridges/kotlin/csrc/tky_jni_bridge.c` (`#ifdef __ANDROID__` guards the `AttachCurrentThread` `JNIEnv**` vs `void**` signature mismatch between Android NDK and OpenJDK 21)
+- Zig JNI implementation: `bridges/kotlin/csrc/tky_jni_bridge.zig` (uses `?*anyopaque` for `AttachCurrentThread` matching OpenJDK 21 and Android NDK ABI; compiled with `zig build-obj`)
 - Kotlin core runtime: `bridges/kotlin/src/TkyKotlinBridge.kt` (`package dev.tsukuyomi.bridge`, pure `kotlin-stdlib` + `java.lang.ref.Cleaner`, zero external Maven dependencies)
 - Android View host: `bridges/kotlin/src/TkyAndroidViewHost.kt` (`package dev.tsukuyomi.bridge`, pure-JVM testable headless via `HeadlessAndroidViewFactory` and Android `View`/`ViewGroup` compatible via `TkyPlatformViewFactory`)
 
@@ -423,7 +422,7 @@ Ownership contract:
 
 ### 3.5 Conditional Build & Link Rules (`foreign kotlin`)
 
-**Gate**: Emit JNI glue, compile `bridges/kotlin/csrc/tky_jni_bridge.c` + Kotlin sources, and link `-shared` / `-dynamiclib` **ONLY** when `prog.kotlinForeignDecls.len > 0` (or when `--target android` enables `TkyAndroidViewHost`). Non-Kotlin binaries MUST contain zero `tky_jni_` and zero `Java_dev_tsukuyomi_` symbols.
+**Gate**: Emit JNI glue, compile `bridges/kotlin/csrc/tky_jni_bridge.zig` + Kotlin sources, and link `-shared` / `-dynamiclib` **ONLY** when `prog.kotlinForeignDecls.len > 0` (or when `--target android` enables `TkyAndroidViewHost`). Non-Kotlin binaries MUST contain zero `tky_jni_` and zero `Java_dev_tsukuyomi_` symbols.
 
 Exact desktop JVM commands (verified with Determinate Nix `nixpkgs#jdk` Zulu `21.0.13.1` + `nixpkgs#kotlin` `2.5.0`):
 
@@ -434,7 +433,7 @@ Exact desktop JVM commands (verified with Determinate Nix `nixpkgs#jdk` Zulu `21
    JNI_OS_DIR="darwin" # "linux" on Linux
    SHARED_EXT="dylib"  # "so" on Linux
    ```
-2. Compile C JNI bridge + generated C11 module (`-DTKY_BUILD_LIB -fPIC`) and link shared library:
+2. Compile Zig JNI bridge object (`zig build-obj -j1 -O ReleaseSafe -fPIC -lc <repoRoot>/bridges/kotlin/csrc/tky_jni_bridge.zig -femit-bin=<buildDir>/kotlin/tky_jni_bridge.o`), then compile generated C11 module (`-DTKY_BUILD_LIB -fPIC`) and link shared library:
    ```sh
    /usr/bin/clang -std=c11 -O2 -Wall -Wextra -Werror -fPIC -dynamiclib \
      -I<rtIncDir> \
@@ -442,7 +441,7 @@ Exact desktop JVM commands (verified with Determinate Nix `nixpkgs#jdk` Zulu `21
      -I"$JDK_HOME/include" \
      -I"$JDK_HOME/include/$JNI_OS_DIR" \
      -DTKY_BUILD_LIB \
-     <repoRoot>/bridges/kotlin/csrc/tky_jni_bridge.c \
+     <buildDir>/kotlin/tky_jni_bridge.o \
      <buildDir>/c/<stem>.c \
      <buildDir>/kotlin/tky_kotlin_glue.c \
      <rtLibPath> \
@@ -468,7 +467,7 @@ Exact desktop JVM commands (verified with Determinate Nix `nixpkgs#jdk` Zulu `21
    ```
 5. Android NDK cross-compile deltas:
    - Use NDK `clang` (`aarch64-linux-android28-clang` / `x86_64-linux-android28-clang`) with `-shared -fPIC -llog`.
-   - `tky_jni_bridge.c` already handles `#ifdef __ANDROID__` for `AttachCurrentThread(vm, &env, NULL)`.
+   - `tky_jni_bridge.zig` passes `&env_raw` (`*?*anyopaque`) to `AttachCurrentThread(vm, &env_raw, null)` for both OpenJDK 21 and Android NDK compatibility.
    - Package `libtky_<stem>.so` under `jniLibs/<abi>/` and load via `TkyNative.loadLibrary("tky_<stem>")`.
    - Implement `TkyPlatformView` / `TkyPlatformViewFactory` over `android.view.View` / `android.view.ViewGroup` / `android.widget.*` (no WebView).
 

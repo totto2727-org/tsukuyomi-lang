@@ -833,7 +833,9 @@ pub unsafe extern "C" fn tky_ibex_call(
 mod tests {
     use super::*;
     use std::ptr::{null, null_mut};
-    use tky_runtime::tky_live_allocations;
+    unsafe extern "C" {
+        fn tky_live_allocations() -> i64;
+    }
 
     #[test]
     fn nested_calls_restore_the_outer_capabilities_on_error() {

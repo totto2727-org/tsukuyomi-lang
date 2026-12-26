@@ -28,7 +28,6 @@ export default {
       'projects/cli/**',
       'AGENTS.md',
       'toolchain/BOOTSTRAP.md',
-      'toolchain/Cargo.toml',
       'README.md',
     ],
   },

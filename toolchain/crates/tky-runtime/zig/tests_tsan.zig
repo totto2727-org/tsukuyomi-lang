@@ -1,0 +1,284 @@
+const std = @import("std");
+const abi = @import("abi.zig");
+const rc = @import("rc.zig");
+const fiber = @import("fiber.zig");
+const collections = @import("collections.zig");
+const string = @import("string.zig");
+
+const c = std.c;
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+var g_tsan_mu: c.pthread_mutex_t = c.PTHREAD_MUTEX_INITIALIZER;
+
+// ============================================================================
+// Migrated from tests/tsan_freeze.c
+// ============================================================================
+fn readFrozen(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    captures: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    std.debug.assert(abi.objMeta(captures.?[0].payload.obj.?).shared == abi.SHARED_ATOMIC);
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        const array = rc.retain(captures.?[0]);
+        const element = collections.tky_array_get(array, 0);
+        std.debug.assert(abi.objMeta(element.payload.obj.?).shared == abi.SHARED_ATOMIC);
+        std.debug.assert(string.tky_str_len(element) == 4);
+        rc.release(element);
+        rc.release(array);
+        if (i % 8 == 0) {
+            const st = fiber.tky_fiber_yield_now(ctx.?);
+            std.debug.assert(st == abi.TKY_DONE_OK);
+        }
+    }
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn freezeMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    const local = collections.tky_mut_array_new();
+    const leaf = string.tky_str_from_cstr("leaf");
+    collections.tky_mut_array_push(local, leaf);
+    rc.release(leaf);
+    const frozen = collections.tky_mut_array_to_array(local);
+    std.debug.assert(frozen.payload.obj == local.payload.obj);
+    rc.release(local);
+
+    var readers: [24]abi.TkyVal = undefined;
+    for (&readers) |*r| {
+        const cap = [_]abi.TkyVal{frozen};
+        r.* = rc.tky_closure_new(readFrozen, 1, &cap);
+    }
+    rc.release(frozen);
+    const list = rc.tky_list_new(24, &readers);
+    for (readers) |r| rc.release(r);
+    const status = fiber.tky_fiber_all(ctx.?, env, list, out.?);
+    rc.release(list);
+    return status;
+}
+
+test "tsan_freeze: 24 fibers reading frozen array across 6 workers" {
+    _ = c.pthread_mutex_lock(&g_tsan_mu);
+    defer _ = c.pthread_mutex_unlock(&g_tsan_mu);
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "6", 1);
+    const exit_rc = fiber.tky_runtime_run(freezeMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+// ============================================================================
+// Migrated from tests/tsan_stress.c
+// ============================================================================
+var g_scope_finalizers_run: i64 = 0;
+var g_concurrent_rc_ops: i64 = 0;
+var g_detached_completed: i64 = 0;
+
+fn rcStressWorker(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    captures: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const shared_box = captures.?[0];
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        if (abi.isCancelled(ctx.?)) {
+            out.?.value = abi.tkyUnit();
+            return abi.TKY_DONE_CANCELLED;
+        }
+        var st = fiber.tky_rt_safepoint(ctx.?);
+        if (st != abi.TKY_DONE_OK) {
+            out.?.value = abi.tkyUnit();
+            return st;
+        }
+        if ((i & 7) == 0) {
+            st = fiber.tky_fiber_yield_now(ctx.?);
+            if (st != abi.TKY_DONE_OK) {
+                out.?.value = abi.tkyUnit();
+                return st;
+            }
+        }
+
+        const r1 = rc.retain(shared_box);
+        const child = rc.tky_box_get(r1, 0);
+        std.debug.assert(!rc.isUnique(r1));
+        rc.release(child);
+        rc.release(r1);
+
+        const leaf = string.tky_str_from_cstr("perceus-tsan-leaf");
+        std.debug.assert(rc.isUnique(leaf));
+        const fields = [_]abi.TkyVal{leaf};
+        const parent = rc.tky_box_new(abi.TKY_OBJ_RECORD, 1, 1, &fields);
+        std.debug.assert(rc.isUnique(parent));
+        std.debug.assert(!rc.isUnique(leaf));
+        rc.release(leaf);
+        rc.release(parent);
+
+        _ = @atomicRmw(i64, &g_concurrent_rc_ops, .Add, 1, .monotonic);
+    }
+    out.?.value = abi.tkyInt(1);
+    return abi.TKY_DONE_OK;
+}
+
+fn acqId(_: ?*abi.TkyFiberCtx, _: ?*const abi.TkyEnv, captures: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    out.?.value = rc.retain(captures.?[0]);
+    return abi.TKY_DONE_OK;
+}
+
+fn relLifoCheck(ctx: ?*abi.TkyFiberCtx, _: ?*const abi.TkyEnv, captures: ?[*]const abi.TkyVal, _: u32, argv: ?[*]const abi.TkyVal, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    const expected_ref = captures.?[0];
+    const my_id = argv.?[0].payload.i64_val;
+    const st = fiber.tky_fiber_yield_now(ctx.?);
+    std.debug.assert(st == abi.TKY_DONE_OK);
+    const prev = rc.tky_ref_get(expected_ref);
+    std.debug.assert(prev == my_id);
+    rc.tky_ref_set(expected_ref, my_id - 1);
+    _ = @atomicRmw(i64, &g_scope_finalizers_run, .Add, 1, .monotonic);
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn useSleepCancel(ctx: ?*abi.TkyFiberCtx, _: ?*const abi.TkyEnv, captures: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    const st = fiber.tky_clock_sleep_ms(ctx.?, captures.?[0].payload.i64_val);
+    out.?.value = abi.tkyUnit();
+    return st;
+}
+
+fn useInnerScope(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, captures: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    const expected_ref = captures.?[0];
+    const sleep_ms = captures.?[1];
+    const cap2 = [_]abi.TkyVal{abi.tkyInt(2)};
+    const acq2 = rc.tky_closure_new(acqId, 1, &cap2);
+    const rel_cap = [_]abi.TkyVal{expected_ref};
+    const rel2 = rc.tky_closure_new(relLifoCheck, 1, &rel_cap);
+    const use_cap = [_]abi.TkyVal{sleep_ms};
+    const use2 = rc.tky_closure_new(useSleepCancel, 1, &use_cap);
+    const st = fiber.tky_scope_acquire_release(ctx.?, env, acq2, rel2, use2, out.?);
+    rc.release(acq2);
+    rc.release(rel2);
+    rc.release(use2);
+    return st;
+}
+
+fn sleepingScopedFiber(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, captures: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    const expected_ref = rc.tky_ref_new(2);
+    const sleep_ms = captures.?[0];
+    const cap1 = [_]abi.TkyVal{abi.tkyInt(1)};
+    const acq1 = rc.tky_closure_new(acqId, 1, &cap1);
+    const rel_cap = [_]abi.TkyVal{expected_ref};
+    const rel1 = rc.tky_closure_new(relLifoCheck, 1, &rel_cap);
+    const inner_caps = [_]abi.TkyVal{ expected_ref, sleep_ms };
+    const use1 = rc.tky_closure_new(useInnerScope, 2, &inner_caps);
+    const st = fiber.tky_scope_acquire_release(ctx.?, env, acq1, rel1, use1, out.?);
+    std.debug.assert(rc.tky_ref_get(expected_ref) == 0);
+    rc.release(acq1);
+    rc.release(rel1);
+    rc.release(use1);
+    rc.release(expected_ref);
+    return st;
+}
+
+fn failingSiblingFiber(ctx: ?*abi.TkyFiberCtx, _: ?*const abi.TkyEnv, _: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    _ = fiber.tky_clock_sleep_ms(ctx.?, 2);
+    const msg = string.tky_str_from_cstr("sibling-err");
+    const fields = [_]abi.TkyVal{msg};
+    out.?.value = rc.tky_box_new(abi.TKY_OBJ_ERROR, 1, 1, &fields);
+    rc.release(msg);
+    return abi.TKY_DONE_ERR;
+}
+
+fn detachedFiberFn(ctx: ?*abi.TkyFiberCtx, _: ?*const abi.TkyEnv, _: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    _ = fiber.tky_fiber_yield_now(ctx.?);
+    out.?.value = string.tky_str_from_cstr("detached-outcome");
+    _ = @atomicRmw(i64, &g_detached_completed, .Add, 1, .release);
+    return abi.TKY_DONE_OK;
+}
+
+fn stressMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    // 1. 24-fiber Perceus RC + yield stress
+    const shared_leaf = string.tky_str_from_cstr("shared-across-workers");
+    const sf = [_]abi.TkyVal{shared_leaf};
+    const shared_box = rc.tky_box_new(abi.TKY_OBJ_RECORD, 0, 1, &sf);
+    rc.release(shared_leaf);
+
+    var rc_thunks: [24]abi.TkyVal = undefined;
+    for (&rc_thunks) |*t| {
+        const cap = [_]abi.TkyVal{shared_box};
+        t.* = rc.tky_closure_new(rcStressWorker, 1, &cap);
+    }
+    const rc_list = rc.tky_list_new(24, &rc_thunks);
+    var rc_out: abi.TkyOutcome = .{};
+    var st = fiber.tky_fiber_all(ctx.?, env, rc_list, &rc_out);
+    std.debug.assert(st == abi.TKY_DONE_OK);
+    rc.release(rc_out.value);
+    rc.release(rc_list);
+    for (rc_thunks) |t| rc.release(t);
+    rc.release(shared_box);
+
+    // 2. Repeated zip & all sibling-error cancellation + LIFO Scope finalizers
+    var round: usize = 0;
+    while (round < 12) : (round += 1) {
+        const sleep_cap = [_]abi.TkyVal{abi.tkyInt(500)};
+        const left = rc.tky_closure_new(sleepingScopedFiber, 1, &sleep_cap);
+        const right = rc.tky_closure_new(failingSiblingFiber, 0, null);
+        var zip_out: abi.TkyOutcome = .{};
+        st = fiber.tky_fiber_zip(ctx.?, env, left, right, &zip_out);
+        std.debug.assert(st == abi.TKY_DONE_ERR);
+        rc.release(zip_out.value);
+        rc.release(left);
+        rc.release(right);
+
+        const all_thunks = [_]abi.TkyVal{
+            rc.tky_closure_new(sleepingScopedFiber, 1, &sleep_cap),
+            rc.tky_closure_new(sleepingScopedFiber, 1, &sleep_cap),
+            rc.tky_closure_new(failingSiblingFiber, 0, null),
+            rc.tky_closure_new(sleepingScopedFiber, 1, &sleep_cap),
+        };
+        const list = rc.tky_list_new(4, &all_thunks);
+        var all_out: abi.TkyOutcome = .{};
+        st = fiber.tky_fiber_all(ctx.?, env, list, &all_out);
+        std.debug.assert(st == abi.TKY_DONE_ERR);
+        rc.release(all_out.value);
+        rc.release(list);
+        for (all_thunks) |t| rc.release(t);
+    }
+
+    // 3. Detached unjoined fork handle drop while child runs
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        const fn_val = rc.tky_closure_new(detachedFiberFn, 0, null);
+        var fh: abi.TkyOutcome = .{};
+        st = fiber.tky_fiber_fork(ctx.?, env, fn_val, &fh);
+        std.debug.assert(st == abi.TKY_DONE_OK);
+        rc.release(fh.value);
+        rc.release(fn_val);
+    }
+    while (@atomicLoad(i64, &g_detached_completed, .acquire) < 8) {
+        _ = fiber.tky_clock_sleep_ms(ctx.?, 2);
+    }
+
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+test "tsan_stress: 6-worker contention, cancellation, LIFO finalizers, RC zero leak" {
+    _ = c.pthread_mutex_lock(&g_tsan_mu);
+    defer _ = c.pthread_mutex_unlock(&g_tsan_mu);
+    @atomicStore(i64, &g_scope_finalizers_run, 0, .seq_cst);
+    @atomicStore(i64, &g_concurrent_rc_ops, 0, .seq_cst);
+    @atomicStore(i64, &g_detached_completed, 0, .seq_cst);
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "6", 1);
+    const exit_rc = fiber.tky_runtime_run(stressMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(@as(i64, 24 * 64), @atomicLoad(i64, &g_concurrent_rc_ops, .seq_cst));
+    try std.testing.expectEqual(@as(i64, 12 * (2 + 6)), @atomicLoad(i64, &g_scope_finalizers_run, .seq_cst));
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}

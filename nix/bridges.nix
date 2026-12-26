@@ -6,7 +6,7 @@
   clang,
   cmake,
   pkg-config,
-  jdk_headless,
+  zig,
   symlinkJoin,
 }:
 let
@@ -19,30 +19,17 @@ let
   rust =
     name: archive:
     let
-      runtime = name == "tky-runtime";
       embedded = name == "tky-ibex-bridge";
       uiLayout = name == "tky-ui-layout-bridge";
       wasmtimeBridge = name == "tky-wasmtime-bridge";
       awsLc = name == "tky-tls-bridge" || name == "tky-crypto-bridge";
       dir = if name == "rust_helper" then ../examples/advanced_demo/rust_helper else crate name;
-      prefix = lib.optionalString runtime "crates/${name}/";
     in
     rustPlatform.buildRustPackage {
       pname = name;
       version = "0.3.0";
-      src =
-        if runtime then
-          lib.fileset.toSource {
-            root = ../toolchain;
-            fileset = lib.fileset.unions [
-              ../toolchain/Cargo.toml
-              ../toolchain/Cargo.lock
-              (lib.fileset.fromSource (lib.cleanSource dir))
-            ];
-          }
-        else
-          lib.cleanSource dir;
-      cargoLock.lockFile = if runtime then ../toolchain/Cargo.lock else dir + "/Cargo.lock";
+      src = lib.cleanSource dir;
+      cargoLock.lockFile = dir + "/Cargo.lock";
       nativeBuildInputs = [
         clang
       ]
@@ -58,14 +45,8 @@ let
         + lib.optionalString (name == "tky-compress-bridge") "unset ZSTD_SYS_USE_PKG_CONFIG\n";
       postPatch =
         lib.optionalString embedded ''
-          cp -R ${lib.cleanSource ../toolchain/crates/tky-runtime} ./runtime
-          chmod -R u+w runtime
-          substituteInPlace runtime/Cargo.toml \
-            --replace-fail 'version.workspace = true' 'version = "0.3.0"' \
-            --replace-fail 'edition.workspace = true' 'edition = "2021"'
           substituteInPlace Cargo.toml \
-            --replace-fail '../../_build/ibex' '${ibex}' \
-            --replace-fail '../tky-runtime' './runtime'
+            --replace-fail '../../_build/ibex' '${ibex}'
         ''
         + lib.optionalString uiLayout ''
           cp -R ${lib.cleanSource ../toolchain/crates/tky-offscreen-core} ./tky-offscreen-core
@@ -89,11 +70,10 @@ let
       installPhase = ''
         runHook preInstall
         mkdir -p "$out/lib" "$out/include"
-        install -m644 "$(find target -path '*/release/${lib.optionalString runtime "build/tky-runtime-*/out/"}${archive}' -print -quit)" "$out/lib/${archive}"
-        ${lib.optionalString runtime ''cp ${prefix}csrc/* "$out/include/"''}
+        install -m644 "$(find target -path '*/release/${archive}' -print -quit)" "$out/lib/${archive}"
         ${lib.optionalString (
-          !runtime && name != "rust_helper" && name != "tky-crypto-bridge"
-        ) ''cp ${prefix}include/*.h "$out/include/"''}
+          name != "rust_helper" && name != "tky-crypto-bridge"
+        ) ''cp include/*.h "$out/include/"''}
         runHook postInstall
       '';
     };
@@ -101,7 +81,6 @@ let
     source: header:
     let
       name = lib.removeSuffix ".c" (baseNameOf source);
-      jni = name == "tky_jni_bridge";
     in
     stdenv.mkDerivation {
       pname = name;
@@ -114,9 +93,7 @@ let
         cp ${../toolchain/crates/tky-runtime/csrc/tky_rt.h} include/tky_rt.h
         cp ${../toolchain/crates/tky-runtime/csrc/tky_ibsl.h} include/tky_ibsl.h
         cp ${../toolchain/crates/tky-runtime/csrc/tky_foreign.h} include/tky_foreign.h
-        $CC -std=c11 -O2 -fPIC -Iinclude \
-          ${lib.optionalString jni "-I${jdk_headless}/include -I${jdk_headless}/include/${if stdenv.hostPlatform.isDarwin then "darwin" else "linux"}"} \
-          -c ${source} -o ${name}.o
+        $CC -std=c11 -O2 -fPIC -Iinclude -c ${source} -o ${name}.o
       '';
       installPhase = ''
         mkdir -p "$out/lib" "$out/include"
@@ -124,8 +101,136 @@ let
         ${lib.optionalString (header != null) ''cp include/${baseNameOf header} "$out/include/"''}
       '';
     };
+  zigArch = if stdenv.hostPlatform.isAarch64 then "aarch64" else "x86_64";
+  zigTarget =
+    if stdenv.hostPlatform.isDarwin then
+      "${zigArch}-macos.${stdenv.hostPlatform.darwinMinVersion or "14.0"}"
+    else
+      "${zigArch}-linux-${if stdenv.hostPlatform.isMusl then "musl" else "gnu"}";
+  zigAbiObject =
+    source: header: includeTkyRt:
+    let
+      name = lib.removeSuffix ".zig" (baseNameOf source);
+    in
+    stdenv.mkDerivation {
+      pname = name;
+      version = "0.3.0";
+      dontUnpack = true;
+      dontConfigure = true;
+      dontUseZigBuild = true;
+      dontUseZigCheck = true;
+      nativeBuildInputs = [ zig ];
+      buildPhase = ''
+        export HOME="$TMPDIR"
+        export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global-cache"
+        export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
+        mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR" include
+        cp ${header} include/${baseNameOf header}
+        ${lib.optionalString includeTkyRt ''
+          cp ${../toolchain/crates/tky-runtime/csrc/tky_rt.h} include/tky_rt.h
+          cp ${../toolchain/crates/tky-runtime/csrc/tky_ibsl.h} include/tky_ibsl.h
+          cp ${../toolchain/crates/tky-runtime/csrc/tky_foreign.h} include/tky_foreign.h
+          cat > abi_check.h <<'EOF'
+          #include <stdatomic.h>
+          #define _Atomic
+          #include "tky_rt.h"
+          #include "${baseNameOf header}"
+          EOF
+        ''}
+        ${lib.optionalString (!includeTkyRt) ''
+          printf '#include "%s"\n' '${baseNameOf header}' > abi_check.h
+        ''}
+        unset NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS
+        zig translate-c -j1 -target ${zigTarget} -lc -Iinclude abi_check.h > c_abi.zig
+        cat > abi_entry.zig <<'EOF'
+        const impl = @import("impl");
+        const c_abi = @import("c_abi");
+        comptime {
+            _ = impl;
+            impl.assertCAbi(c_abi);
+        }
+        EOF
+        zig build-obj -j1 -target ${zigTarget} -mcpu=baseline -OReleaseSafe -fPIC -lc -fno-stack-check \
+          --dep impl --dep c_abi \
+          -Mroot=abi_entry.zig \
+          -Mimpl=${source} \
+          -Mc_abi=c_abi.zig \
+          -femit-bin=${name}.o
+      '';
+      installPhase = ''
+        mkdir -p "$out/lib" "$out/include"
+        cp ${name}.o "$out/lib/"
+        cp include/${baseNameOf header} "$out/include/"
+      '';
+    };
+  zigObject =
+    source: header:
+    let
+      name = lib.removeSuffix ".zig" (baseNameOf source);
+      darwin = stdenv.hostPlatform.isDarwin;
+    in
+    stdenv.mkDerivation {
+      pname = name;
+      version = "0.3.0";
+      dontUnpack = true;
+      dontConfigure = true;
+      dontUseZigBuild = true;
+      dontUseZigCheck = true;
+      nativeBuildInputs = [ zig ];
+      buildPhase = ''
+        export HOME="$TMPDIR"
+        export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global-cache"
+        export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
+        mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR" include
+        ${lib.optionalString (header != null) "cp ${header} include/${baseNameOf header}"}
+        unset NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS
+        zig build-obj -j1 -O ReleaseSafe -fPIC -lc -mcpu=baseline -fno-stack-check \
+          ${lib.optionalString darwin "-target ${zigTarget}"} \
+          ${source} -femit-bin=${name}.o
+      '';
+      installPhase = ''
+        mkdir -p "$out/lib" "$out/include"
+        cp ${name}.o "$out/lib/"
+        ${lib.optionalString (header != null) ''cp include/${baseNameOf header} "$out/include/"''}
+      '';
+    };
+  runtimeLib = stdenv.mkDerivation {
+    pname = "tky-runtime";
+    version = "0.3.0";
+    src = lib.fileset.toSource {
+      root = ../toolchain/crates/tky-runtime;
+      fileset = lib.fileset.unions [
+        ../toolchain/crates/tky-runtime/zig
+        ../toolchain/crates/tky-runtime/csrc
+      ];
+    };
+    nativeBuildInputs = [ zig ];
+    dontConfigure = true;
+    dontUseZigBuild = true;
+    dontUseZigCheck = true;
+    buildPhase = ''
+      runHook preBuild
+      export HOME="$TMPDIR"
+      export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global-cache"
+      export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
+      mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR"
+      unset NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS
+      zig build-lib -O ReleaseFast -mcpu=baseline -lc -fPIC -fno-stack-check \
+        ${lib.optionalString stdenv.hostPlatform.isDarwin "-target ${zigTarget}"} \
+        -j"''${NIX_BUILD_CORES:-1}" \
+        --name tky_rt -femit-bin=libtky_rt.a zig/root.zig
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/lib" "$out/include"
+      install -m644 libtky_rt.a "$out/lib/libtky_rt.a"
+      cp csrc/*.h "$out/include/"
+      runHook postInstall
+    '';
+  };
   parts = {
-    runtime = rust "tky-runtime" "libtky_rt.a";
+    runtime = runtimeLib;
     sqlite = rust "tky-sqlite-bridge" "libtky_sqlite_bridge.a";
     uiLayout = rust "tky-ui-layout-bridge" "libtky_ui_layout_bridge.a";
     wasmtime = rust "tky-wasmtime-bridge" "libtky_wasmtime_bridge.a";
@@ -136,12 +241,12 @@ let
     unkernel = rust "tky-unkernel-bridge" "libtky_unkernel_bridge.a";
     ibex = rust "tky-ibex-bridge" "libtky_ibex.a";
     rustHelper = rust "rust_helper" "librust_helper.a";
-    preview = object ../toolchain/cmd/tky/preview.c null;
-    guestSys = object ../toolchain/std/sandbox_guest_driver/guest_sys.c null;
+    preview = zigAbiObject ../toolchain/cmd/tky/preview.zig ../toolchain/cmd/tky/preview.h false;
+    guestSys = zigAbiObject ../toolchain/std/sandbox_guest_driver/guest_sys.zig ../toolchain/std/sandbox_guest_driver/guest_sys.h true;
     nativeHelper = object ../examples/advanced_demo/native_helper.c null;
-    go = object ../toolchain/bridges/go/csrc/tky_go_bridge.c ../toolchain/bridges/go/include/tky_go_bridge.h;
-    kotlin = object ../toolchain/bridges/kotlin/csrc/tky_jni_bridge.c ../toolchain/bridges/kotlin/csrc/tky_jni_bridge.h;
-    swift = object ../toolchain/bridges/swift/csrc/tky_swift_bridge.c ../toolchain/bridges/swift/include/tky_swift_bridge.h;
+    go = zigObject ../toolchain/bridges/go/csrc/tky_go_bridge.zig ../toolchain/bridges/go/include/tky_go_bridge.h;
+    kotlin = zigObject ../toolchain/bridges/kotlin/csrc/tky_jni_bridge.zig ../toolchain/bridges/kotlin/csrc/tky_jni_bridge.h;
+    swift = zigObject ../toolchain/bridges/swift/csrc/tky_swift_bridge.zig ../toolchain/bridges/swift/include/tky_swift_bridge.h;
   };
 in
 symlinkJoin {

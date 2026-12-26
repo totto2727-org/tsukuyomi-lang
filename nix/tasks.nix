@@ -37,7 +37,7 @@ let
       export TKY_BIN="$PWD/toolchain/_build/bin/tky"
     '';
     packages = common.packages ++ (with pkgs; [
-      bridges clang libiconv rustc cargo lld clippy rustfmt cmake pkg-config
+      bridges clang libiconv rustc cargo lld clippy rustfmt cmake pkg-config zig
       wasmtime wasm-opt wasm-tools wac-cli fsl fsl-testgen go coreutils gzip zstd.bin
     ]) ++ lib.optional (!darwin) pkgs.mold;
   };
@@ -63,7 +63,7 @@ in
     default = native;
     inherit ci;
     tools = common;
-    vm = native // { packages = native.packages ++ [ pkgs.zig ]; };
+    vm = native;
     deploy = native // { packages = native.packages ++ [ js.cf ]; };
   };
   apps = lib.genAttrs ([

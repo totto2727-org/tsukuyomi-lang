@@ -2,7 +2,7 @@
 
 [ネイティブ CLI](../../toolchain/cmd/tky/preview.tky) は J 個の Fiber でリスナーを共有する。J = 1 では呼び出し元で直列処理する。各 Fiber は 1 接続に応答した後、次の接続を受け付ける。接続待ち行列は 64、送受信のタイムアウトは各 30 秒、ヘッダー上限は 16 KiB。
 
-[POSIX ソケット](../../toolchain/cmd/tky/preview.c) はネイティブ CLI のみがリンクする。ホストとポートを指定して IPv4 と IPv6 を利用できる。[静的ファイル応答](../../toolchain/compiler/docgen/serve.tky) は GET と HEAD を処理し、拡張子なしの URL、MIME 型、CSP、パス検査を共有する。Wasm ではサイト生成と dry-run を利用できる。ライブ配信にはネイティブ版が必要。
+[POSIX ソケット](../../toolchain/cmd/tky/preview.zig) はネイティブ CLI のみがリンクする。ホストとポートを指定して IPv4 と IPv6 を利用できる。[静的ファイル応答](../../toolchain/compiler/docgen/serve.tky) は GET と HEAD を処理し、拡張子なしの URL、MIME 型、CSP、パス検査を共有する。Wasm ではサイト生成と dry-run を利用できる。ライブ配信にはネイティブ版が必要。
 
 ## CLI 全体を起動した計測
 

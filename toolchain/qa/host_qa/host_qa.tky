@@ -23,7 +23,7 @@ fn isToolchainRoot : String -> Bool with { Fs }
 fn isToolchainRoot dir =
   @str.len dir > 0
     && @fs.exists (dir ++ "/tky.mod")
-    && @fs.exists (dir ++ "/crates/tky-runtime/csrc/tky_rt.c")
+    && @fs.exists (dir ++ "/crates/tky-runtime/zig/root.zig")
 
 fn parentDirWalk : String -> Int -> String with { Fs }
 fn parentDirWalk dir depth =
@@ -47,7 +47,7 @@ pub fn findToolchainRoot () =
     if gitRc == 0 && @str.len gitRoot > 0 && isToolchainRoot (gitRoot ++ "/toolchain") then
       gitRoot ++ "/toolchain"
     else
-      let (pwdRc, pwdOut, pwdErr) = @proc.capture "/bin/pwd" ["-P"]
+      let (pwdRc, pwdOut, pwdErr) = @proc.capture "/bin/sh" ["-c", "pwd -P"]
       if pwdRc != 0 then
         raise (IoError { message = "failed to resolve working directory: " ++ pwdErr })
       else
@@ -107,6 +107,45 @@ pub fn resolveCargoBin () =
       else
         "cargo"
 
+pub fn resolveZigBin : Unit -> String with { Fs, Env, Proc }
+pub fn resolveZigBin () =
+  let envZig = @str.trim (@env.getOr "TKY_ZIG" "")
+  if @str.len envZig > 0 && @fs.exists envZig then envZig
+  else
+    let envZig2 = @str.trim (@env.getOr "ZIG_BIN" "")
+    if @str.len envZig2 > 0 && @fs.exists envZig2 then envZig2
+    else
+      let p = resolveFromPath "zig"
+      if @str.len p > 0 then p else "zig"
+
+pub fn runZigChecked : String -> String -> List String -> List String -> String -> (String, String) ! [IoError] with { Fs, Env, Proc }
+pub fn runZigChecked zigBin cacheRoot extraEnv args label =
+  let envG = @str.trim (@env.getOr "ZIG_GLOBAL_CACHE_DIR" "")
+  let envL = @str.trim (@env.getOr "ZIG_LOCAL_CACHE_DIR" "")
+  let gCache = if @str.len envG > 0 then envG else cacheRoot ++ "/zig-global-cache"
+  let lCache = if @str.len envL > 0 then envL else cacheRoot ++ "/zig-local-cache"
+  let _ = @fs.mkdirAll gCache
+  let _ = @fs.mkdirAll lCache
+  let isDarwin = isDarwinHost ()
+  let unsetArgs =
+    if isDarwin then
+      ["-u", "NIX_CFLAGS_COMPILE", "-u", "NIX_CFLAGS_LINK", "-u", "NIX_LDFLAGS"]
+    else []
+  let cacheEnv = ["ZIG_GLOBAL_CACHE_DIR=" ++ gCache, "ZIG_LOCAL_CACHE_DIR=" ++ lCache]
+  let envArgs = appendList unsetArgs (appendList cacheEnv (appendList extraEnv (appendList [zigBin] args)))
+  runChecked "/usr/bin/env" envArgs label
+
+pub fn zigHostTargetArgs : Unit -> List String ! [IoError] with { Proc }
+pub fn zigHostTargetArgs () =
+  let isDarwin = isDarwinHost ()
+  if isDarwin then
+    let (archOut, _) = runChecked "uname" ["-m"] "uname -m"
+    let rawArch = @str.trim archOut
+    let zigArch = if rawArch == "arm64" then "aarch64" else rawArch
+    ["-target", zigArch ++ "-macos.14.0"]
+  else
+    ["-mcpu=baseline"]
+
 pub fn resolveClangBin : Unit -> String with { Fs, Env, Proc }
 pub fn resolveClangBin () =
   let envClang = @str.trim (@env.getOr "TKY_HOST_CLANG" "")
@@ -114,7 +153,7 @@ pub fn resolveClangBin () =
   else
     let isDarwin =
       (
-        let (rc, out, _) = @proc.capture "/usr/bin/uname" ["-s"]
+        let (rc, out, _) = @proc.capture "uname" ["-s"]
         rc == 0 && @str.trim out == "Darwin"
       ) |> catch
         | IoError { message = _ } -> false
@@ -134,7 +173,7 @@ pub fn resolveObjdumpBin () =
 
 pub fn isDarwinHost : Unit -> Bool ! [IoError] with { Proc }
 pub fn isDarwinHost () =
-  let (unameOut, _) = runChecked "/usr/bin/uname" ["-s"] "uname -s"
+  let (unameOut, _) = runChecked "uname" ["-s"] "uname -s"
   @str.trim unameOut == "Darwin"
 
 pub fn runChecked : String -> List String -> String -> (String, String) ! [IoError] with { Proc }
@@ -215,7 +254,7 @@ pub fn removeWorkRoot : String -> Unit with { Proc }
 pub fn removeWorkRoot dir =
   let _ =
     (
-      @proc.run "/bin/rm" ["-rf", dir]
+      @proc.run "rm" ["-rf", dir]
     ) |> catch
       | IoError { message = _ } -> 0
   ()
@@ -229,8 +268,26 @@ pub fn writePkg dir modName pkgExtra mainSrc =
 
 pub fn compileHostC :
   String -> String -> String -> String -> String -> Bool -> Bool -> String -> String ->
-  Unit ! [IoError] with { Proc, Mut }
+  Unit ! [IoError] with { Fs, Env, Proc, Mut }
 pub fn compileHostC clangBin rtDir optFlag emC outBin withAsanUbsan withTsan extraInclude label =
+  let zigBin = resolveZigBin ()
+  let zigRoot = dirnamePath rtDir ++ "/zig/root.zig"
+  let outDir = dirnamePath outBin
+  let zigOpt =
+    if optFlag == "-O0" then "Debug"
+    else if optFlag == "-O3" && not withAsanUbsan && not withTsan then "ReleaseFast"
+    else "ReleaseSafe"
+  let rtSuffix = if withTsan then "_tsan" else ""
+  let rtLib = outDir ++ "/libtky_rt_" ++ zigOpt ++ rtSuffix ++ ".a"
+  let _ =
+    if not (@fs.exists rtLib) then
+      let targetArgs = zigHostTargetArgs ()
+      let tsanArgs = if withTsan then ["-fsanitize-thread"] else []
+      let baseZig = appendList ["build-lib", "-j1", "-O", zigOpt, "-fllvm", "-lc", "-fPIC", "-fno-stack-check"] (appendList targetArgs tsanArgs)
+      let fullZig = appendList baseZig ["--name", "tky_rt", "-femit-bin=" ++ rtLib, zigRoot]
+      let _ = runZigChecked zigBin outDir [] fullZig ("zig build-lib tky_rt (" ++ zigOpt ++ rtSuffix ++ ")")
+      ()
+    else ()
   let flags : MutableArray String = @mutableArray.new ()
   let _ = @mutableArray.push flags "-std=c11"
   let _ = @mutableArray.push flags optFlag
@@ -255,8 +312,7 @@ pub fn compileHostC clangBin rtDir optFlag emC outBin withAsanUbsan withTsan ext
   let _ = @mutableArray.push flags "-I"
   let _ = @mutableArray.push flags rtDir
   let _ = @mutableArray.push flags emC
-  let _ = @mutableArray.push flags (rtDir ++ "/tky_rt.c")
-  let _ = @mutableArray.push flags (rtDir ++ "/tky_ctx_switch.S")
+  let _ = @mutableArray.push flags rtLib
   let _ = @mutableArray.push flags "-lpthread"
   let _ = @mutableArray.push flags "-lm"
   let _ = @mutableArray.push flags "-o"
@@ -299,14 +355,14 @@ pub fn linkEffectNodeModules : String -> String -> Unit ! [IoError] with { Fs, E
 pub fn linkEffectNodeModules toolchainRoot jspiDir =
   let localNodeModules = toolchainRoot ++ "/../node_modules"
   if @fs.exists (localNodeModules ++ "/effect") then
-    let _ = runChecked "/bin/ln" ["-s", localNodeModules, jspiDir ++ "/node_modules"] "link node_modules"
+    let _ = runChecked "ln" ["-s", localNodeModules, jspiDir ++ "/node_modules"] "link node_modules"
     ()
   else
     let effectEntry = @str.trim (@env.getOr "TKY_EFFECT_ENTRY" "")
     if @str.len effectEntry > 0 && @fs.exists effectEntry then
       let entryNodeModules = dirnamePath (dirnamePath (dirnamePath effectEntry))
       if @fs.exists (entryNodeModules ++ "/effect") then
-        let _ = runChecked "/bin/ln" ["-s", entryNodeModules, jspiDir ++ "/node_modules"] "link node_modules from TKY_EFFECT_ENTRY"
+        let _ = runChecked "ln" ["-s", entryNodeModules, jspiDir ++ "/node_modules"] "link node_modules from TKY_EFFECT_ENTRY"
         ()
       else
         raise (IoError {

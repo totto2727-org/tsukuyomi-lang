@@ -25,13 +25,17 @@ the JVM E2E and host replay data for the same 27 classes. The table uses
 the JaCoCo XML package counter so lines shared by nested classes count once.
 Go 1.26.4 used a fresh race-enabled run. No exclusions or adjusted rates.
 
-| Source | Lines or Go statements | Branches |
+The table below preserves the historical pre-Zig C line-coverage baseline; the
+bridge implementations now live in `tky_swift_bridge.zig`, `tky_jni_bridge.zig`,
+and `tky_go_bridge.zig`.
+
+| Source (historical C baseline / current `.zig` target) | Lines or Go statements | Branches |
 | --- | ---: | ---: |
 | tky_ibsl.h | 16/17 (94.12%) | 17/20 |
 | tky_foreign.h | 217/221 (98.19%) | 74/86 |
-| tky_swift_bridge.c | 138/138 (100%) | 34/42 |
-| tky_jni_bridge.c | 675/715 (94.41%) | 239/314 |
-| tky_go_bridge.c | 426/428 (99.53%) | 186/198 |
+| tky_swift_bridge.zig (pre-migration C) | 138/138 (100%) | 34/42 |
+| tky_jni_bridge.zig (pre-migration C) | 675/715 (94.41%) | 239/314 |
+| tky_go_bridge.zig (pre-migration C) | 426/428 (99.53%) | 186/198 |
 | TkySwiftBridge.swift | 505/551 (91.65%) | unavailable |
 | TkyAppKitHost.swift | 161/164 (98.17%) | unavailable |
 | Kotlin bridge package | 356/364 (97.80%) | 115/140 |
@@ -52,12 +56,12 @@ Go 1.26.4 used a fresh race-enabled run. No exclusions or adjusted rates.
   mutex/condition failures. Lines 216–246 were exercised with real fibers,
   cancellation, missing output and repeated consumption. The asynchronous
   test ran 128 iterations plus already-cancelled context handling under TSan.
-- `tky_jni_bridge.c` lines 63–88, 161–190, 225–227, 540–550, 592–603
+- `tky_jni_bridge.zig` (pre-migration C lines 63–88, 161–190, 225–227, 540–550, 592–603
   and 742–745 were exercised using missing classes or controlled JNI and
   allocator failures. The real JVM covered UTF-8, callback exceptions and
   reference disposal. Actual VM exhaustion was not induced. The range at
   592 cannot overflow the IBSL bound with a valid nonnegative jsize.
-- `tky_go_bridge.c` lines 38–46, 74–96, 113–114 and 434–504 have
+- `tky_go_bridge.zig` (pre-migration C lines 38–46, 74–96, 113–114 and 434–504) have
   allocation or copy failures covered by the failure harness. The tests
   do not force real system allocation exhaustion.
 - `TkySwiftBridge.swift` lines 55, 319–322, 340–353, 369–382, 398–400,
