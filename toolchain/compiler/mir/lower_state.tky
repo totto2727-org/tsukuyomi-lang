@@ -1,0 +1,420 @@
+-- Lowering context, per-function state, coverage probes, type/foreign conversions,
+-- and SIMD local boxing/unboxing helpers.
+-- Extracted from compiler/mir/{lower,lower_simd,lower_numeric}.tky.
+
+record LowerCtx {
+  ws : @typ.CheckedWorkspace,
+  closures : MutableArray MirClosureFn,
+  foreignDecls : MutableArray MirForeignDecl,
+  seenForeigns : MutableMap String Int,
+  foreignSymPkg : MutableMap String Int,
+  tsForeignDecls : MutableArray MirTsForeignDecl,
+  tsForeignIds : MutableMap String Int,
+  swiftForeignDecls : MutableArray MirSwiftForeignDecl,
+  swiftForeignIds : MutableMap String Int,
+  kotlinForeignDecls : MutableArray MirKotlinForeignDecl,
+  kotlinForeignIds : MutableMap String Int,
+  wasmForeignDecls : MutableArray MirWasmForeignDecl,
+  wasmForeignIds : MutableMap String Int,
+  exports : MutableArray MirExport,
+  refiDecoders : MutableArray @mir_facts.MirRefiDecoderInfo,
+  fnProofs : MutableMap String @mir_facts.MirFnProofMeta,
+  paramRetMeta : MutableMap String MirFnParamRetMeta,
+  elideRequiresSyms : MutableMap String Int,
+  hasMain : Bool,
+  mainDirectImports : MutableMap String Int,
+  covPlan : MirCoveragePlan,
+  inRequiresGuard : Ref,
+  nextClosureId : Ref,
+  nextEnvId : Ref,
+  nextCpsVar : Ref,
+  monoQueue : MutableArray @mir_type.MonoWorkItem,
+  seenMono : MutableMap String Int,
+  implMonoQueue : MutableArray @mir_type.ImplMonoWorkItem,
+  seenImplMono : MutableMap String Int,
+  unitPid : Int,
+  emitStates : MutableArray FnState
+}
+
+record FnState {
+  ctx : LowerCtx,
+  pkgId : Int,
+  imports : Map String Int,
+  isClosure : Bool,
+  nextLocal : Ref,
+  stmts : MutableArray MirStmt,
+  vars : MutableMap String MirPlace,
+  varTys : MutableMap String @mir_type.MirType,
+  typeEnv : MutableMap String @typ.Ty,
+  simdLocals : MutableMap String @simd_opt.SimdTy,
+  paramSimdTys : List (Bool, @simd_opt.SimdTy)
+}
+
+fn inferEnvOf : FnState -> @mir_type.InferEnv
+fn inferEnvOf st =
+  @mir_type.InferEnv {
+    ws = st.ctx.ws,
+    pkgId = st.pkgId,
+    imports = st.imports,
+    varTys = st.varTys,
+    typeEnv = st.typeEnv
+  }
+
+fn emitCovProbeId : FnState -> Int -> Unit with { Mut }
+fn emitCovProbeId st pid =
+  let idL = allocLocal st
+  let _ = emit st (MConstInt idL pid)
+  let d = allocLocal st
+  emit st (MCallBuiltin d "cov.hit" [idL] "")
+
+fn emitLineCov : FnState -> @syn.Span -> Unit with { Mut }
+fn emitLineCov st sp =
+  if not st.ctx.covPlan.enabled || @ref.get st.ctx.inRequiresGuard > 0 || sp.line <= 0 || @str.len sp.file == 0 then ()
+  else
+    let key = @mir_type.covLineKeyMir sp
+    if @mutableMap.has st.ctx.covPlan.lineProbes key then
+      emitCovProbeId st (@mutableMap.getOr st.ctx.covPlan.lineProbes key (-1))
+    else ()
+
+fn emitBranchCov : FnState -> @syn.Span -> Bool -> Unit with { Mut }
+fn emitBranchCov st sp isTrue =
+  if not st.ctx.covPlan.enabled || @ref.get st.ctx.inRequiresGuard > 0 || sp.line <= 0 || @str.len sp.file == 0 then ()
+  else
+    let key = @mir_type.covBranchKeyMir sp
+    let tbl = if isTrue then st.ctx.covPlan.branchTrueProbes else st.ctx.covPlan.branchFalseProbes
+    if @mutableMap.has tbl key then
+      emitCovProbeId st (@mutableMap.getOr tbl key (-1))
+    else ()
+
+fn emitMatchArmCov : FnState -> @syn.Span -> Int -> Unit with { Mut }
+fn emitMatchArmCov st sp idx =
+  if not st.ctx.covPlan.enabled || @ref.get st.ctx.inRequiresGuard > 0 || sp.line <= 0 || @str.len sp.file == 0 then ()
+  else
+    let key = @mir_type.covArmKeyMir sp idx
+    if @mutableMap.has st.ctx.covPlan.matchArmProbes key then
+      emitCovProbeId st (@mutableMap.getOr st.ctx.covPlan.matchArmProbes key (-1))
+    else ()
+
+fn emitEntryCovInit : MutableArray MirStmt -> Ref -> MirCoveragePlan -> Unit with { Mut }
+fn emitEntryCovInit estmts nextL covPlan =
+  if not covPlan.enabled then ()
+  else
+    let nL = @ref.get nextL
+    let _ = @ref.set nextL (nL + 1)
+    let dL = @ref.get nextL
+    let _ = @ref.set nextL (dL + 1)
+    let _ = @mutableArray.push estmts (MConstInt nL covPlan.numProbes)
+    let _ = @mutableArray.push estmts (MCallBuiltin dL "cov.init" [nL] "")
+    let _ = @mutableArray.push estmts (MRelease dL)
+    ()
+
+fn emitEntryCovDump : MutableArray MirStmt -> Ref -> MirCoveragePlan -> Int -> Unit with { Mut }
+fn emitEntryCovDump estmts nextL covPlan batchIdx =
+  if not covPlan.enabled then ()
+  else
+    let pL = @ref.get nextL
+    let _ = @ref.set nextL (pL + 1)
+    let dL = @ref.get nextL
+    let _ = @ref.set nextL (dL + 1)
+    let _ = @mutableArray.push estmts (MConstStr pL (covPlan.covDir ++ "/batch_" ++ @int.toString batchIdx ++ ".json"))
+    let _ = @mutableArray.push estmts (MCallBuiltin dL "cov.dump" [pL] "")
+    let _ = @mutableArray.push estmts (MRelease pL)
+    let _ = @mutableArray.push estmts (MRelease dL)
+    ()
+
+fn clonePlaceMap : MutableMap String MirPlace -> MutableMap String MirPlace with { Mut }
+fn clonePlaceMap m =
+  let out = @mutableMap.new ()
+  let ks = @mutableMap.keys m
+  let _ = copyPlaceKeys m ks 0 (@list.len ks) out
+  out
+
+fn copyPlaceKeys : MutableMap String MirPlace -> List String -> Int -> Int -> MutableMap String MirPlace -> Unit with { Mut }
+fn copyPlaceKeys src ks i n dst =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let _ = @mutableMap.set dst k (@mutableMap.getOr src k (PLocal 0))
+    copyPlaceKeys src ks (i + 1) n dst
+
+fn placeMapKeysSet : MutableMap String MirPlace -> MutableMap String Int with { Mut }
+fn placeMapKeysSet m =
+  let out = @mutableMap.new ()
+  let ks = @mutableMap.keys m
+  let _ = markPlaceKeys ks 0 (@list.len ks) out
+  out
+
+fn markPlaceKeys : List String -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn markPlaceKeys ks i n out =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let _ = @mutableMap.set out (@list.at ks i) 1
+    markPlaceKeys ks (i + 1) n out
+
+fn allocLocal : FnState -> Int with { Mut }
+fn allocLocal st =
+  let id = @ref.get st.nextLocal
+  let _ = @ref.set st.nextLocal (id + 1)
+  id
+
+fn emit : FnState -> MirStmt -> Unit with { Mut }
+fn emit st stmt = @mutableArray.push st.stmts stmt
+
+fn resolvePkg : FnState -> String -> Int with { Mut }
+fn resolvePkg st alias = @mir_type.resolvePkgId st.pkgId st.imports alias
+
+fn subState : FnState -> MutableArray MirStmt -> MutableMap String MirPlace -> MutableMap String @mir_type.MirType -> FnState
+fn subState st stmts vars varTys =
+  FnState {
+    ctx = st.ctx,
+    pkgId = st.pkgId,
+    imports = st.imports,
+    isClosure = st.isClosure,
+    nextLocal = st.nextLocal,
+    stmts = stmts,
+    vars = vars,
+    varTys = varTys,
+    typeEnv = st.typeEnv,
+    simdLocals = st.simdLocals,
+    paramSimdTys = st.paramSimdTys
+  }
+
+fn newFnState : LowerCtx -> Int -> Map String Int -> Bool -> FnState with { Mut }
+fn newFnState ctx pkgId imports isClosure =
+  FnState {
+    ctx = ctx,
+    pkgId = pkgId,
+    imports = imports,
+    isClosure = isClosure,
+    nextLocal = @ref.new 0,
+    stmts = @mutableArray.new (),
+    vars = @mutableMap.new (),
+    varTys = @mutableMap.new (),
+    typeEnv = @mutableMap.new (),
+    simdLocals = @mutableMap.new (),
+    paramSimdTys = []
+  }
+
+fn elemToMirNumTy : @simd_opt.SimdElemTy -> MirNumTy
+fn elemToMirNumTy elem =
+  match elem with
+    | @simd_opt.SeI8 -> MnI8
+    | @simd_opt.SeU8 -> MnU8
+    | @simd_opt.SeI16 -> MnI16
+    | @simd_opt.SeU16 -> MnU16
+    | @simd_opt.SeI32 -> MnI32
+    | @simd_opt.SeU32 -> MnU32
+    | @simd_opt.SeI64 -> MnI64
+    | @simd_opt.SeU64 -> MnU64
+    | @simd_opt.SeF32 -> MnF32
+    | @simd_opt.SeF64 -> MnF64
+
+fn simdElemToMirValTy : @simd_opt.SimdElemTy -> MirValTy
+fn simdElemToMirValTy elem =
+  match elem with
+    | @simd_opt.SeI8 -> MvI8
+    | @simd_opt.SeU8 -> MvU8
+    | @simd_opt.SeI16 -> MvI16
+    | @simd_opt.SeU16 -> MvU16
+    | @simd_opt.SeI32 -> MvI32
+    | @simd_opt.SeU32 -> MvU32
+    | @simd_opt.SeI64 -> MvInt
+    | @simd_opt.SeU64 -> MvU64
+    | @simd_opt.SeF32 -> MvF32
+    | @simd_opt.SeF64 -> MvF64
+
+fn mirNumToMirValTy : MirNumTy -> MirValTy
+fn mirNumToMirValTy nt =
+  match nt with
+    | MnI8 -> MvI8
+    | MnI16 -> MvI16
+    | MnI32 -> MvI32
+    | MnI64 -> MvInt
+    | MnU8 -> MvU8
+    | MnU16 -> MvU16
+    | MnU32 -> MvU32
+    | MnU64 -> MvU64
+    | MnF32 -> MvF32
+    | MnF64 -> MvF64
+
+pub fn tyToMirSimdTy : @typ.CheckedWorkspace -> @typ.Ty -> (Bool, @simd_opt.SimdTy)
+pub fn tyToMirSimdTy ws t = @mir_type.tyToMirSimdTy ws t
+
+fn tyToForeign : @typ.Ty -> ForeignTy
+fn tyToForeign t =
+  match t with
+    | @typ.TInt -> FInt
+    | @typ.TBool -> FBool
+    | @typ.TString -> FString
+    | @typ.TUnit -> FUnit
+    | @typ.TSlab _ -> FSlabInt
+    | @typ.TMutableBuffer -> FMutBuf
+    | @typ.TF64 -> FF64
+    | @typ.TRefined _ inner -> tyToForeign inner
+    | _ -> FVal
+
+fn tyToMirValTy : @typ.CheckedWorkspace -> @typ.Ty -> MirValTy
+fn tyToMirValTy ws t =
+  let (isS, sty) = @mir_type.tyToMirSimdTy ws t
+  if isS then
+    if @simd_opt.simdChunkCount sty <= 4 then MvSimd sty else MvObj
+  else
+    match t with
+      | @typ.TInt -> MvInt
+      | @typ.TI8 -> MvI8
+      | @typ.TI16 -> MvI16
+      | @typ.TI32 -> MvI32
+      | @typ.TU8 -> MvU8
+      | @typ.TU16 -> MvU16
+      | @typ.TU32 -> MvU32
+      | @typ.TU64 -> MvU64
+      | @typ.TF32 -> MvF32
+      | @typ.TF64 -> MvF64
+      | @typ.TBool -> MvBool
+      | @typ.TUnit -> MvUnit
+      | @typ.TString -> MvObj
+      | @typ.TMutableBuffer -> MvObj
+      | @typ.TTuple _ -> MvObj
+      | @typ.TAnonRecord _ -> MvObj
+      | @typ.TComptime inner -> tyToMirValTy ws inner
+      | @typ.TList _ -> MvObj
+      | @typ.TArray _ -> MvObj
+      | @typ.TMap _ _ -> MvObj
+      | @typ.TSet _ -> MvObj
+      | @typ.TMutableArray _ -> MvObj
+      | @typ.TMutableMap _ _ -> MvObj
+      | @typ.TMutableSet _ -> MvObj
+      | @typ.TSlab _ -> MvObj
+      | @typ.TNamed _ -> MvObj
+      | @typ.TApplied _ _ -> MvObj
+      | @typ.TRefined _ inner -> tyToMirValTy ws inner
+      | _ -> MvVal
+
+fn tyListToMirValTy : @typ.CheckedWorkspace -> List @typ.Ty -> Int -> Int -> MutableArray MirValTy -> List MirValTy with { Mut }
+fn tyListToMirValTy ws xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (tyToMirValTy ws (@list.at xs i))
+    tyListToMirValTy ws xs (i + 1) n out
+
+fn tyListToForeign : List @typ.Ty -> Int -> Int -> MutableArray ForeignTy -> List ForeignTy with { Mut }
+fn tyListToForeign xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (tyToForeign (@list.at xs i))
+    tyListToForeign xs (i + 1) n out
+
+fn tyListToNonUnitForeign : List @typ.Ty -> Int -> Int -> MutableArray ForeignTy -> List ForeignTy with { Mut }
+fn tyListToNonUnitForeign xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then @mutableArray.toList out
+  else
+    let ft = tyToForeign (@list.at xs i)
+    let _ =
+      match ft with
+        | FUnit -> ()
+        | _ -> @mutableArray.push out ft
+    tyListToNonUnitForeign xs (i + 1) n out
+
+fn recordSimdLocal : FnState -> Int -> @simd_opt.SimdTy -> Unit with { Mut }
+fn recordSimdLocal st localId ty =
+  @mutableMap.set st.simdLocals (@int.toString localId) ty
+
+fn lookupSimdLocal : FnState -> Int -> (Bool, @simd_opt.SimdTy) with { Mut }
+fn lookupSimdLocal st localId =
+  let k = @int.toString localId
+  if @mutableMap.has st.simdLocals k then
+    (true, @mutableMap.getOr st.simdLocals k (@simd_opt.mkSimdTy @simd_opt.SeF32 4))
+  else
+    (false, @simd_opt.mkSimdTy @simd_opt.SeF32 4)
+
+fn collectSimdLocalTys : FnState -> List (Int, @simd_opt.SimdTy) with { Mut }
+fn collectSimdLocalTys st =
+  let ks = @mutableMap.keys st.simdLocals
+  collectSimdLocalTysLoop st.simdLocals ks 0 (@list.len ks) (@mutableArray.new ())
+
+fn collectSimdLocalTysLoop : MutableMap String @simd_opt.SimdTy -> List String -> Int -> Int -> MutableArray (Int, @simd_opt.SimdTy) -> List (Int, @simd_opt.SimdTy) with { Mut }
+fn collectSimdLocalTysLoop m ks i n out =
+  if i < 0 || i >= n || i >= @list.len ks then @mutableArray.toList out
+  else
+    let k = @list.at ks i
+    let _ = @mutableArray.push out (@str.unsafeParseInt k, @mutableMap.getOr m k (@simd_opt.mkSimdTy @simd_opt.SeF32 4))
+    collectSimdLocalTysLoop m ks (i + 1) n out
+
+fn ensureBoxedSimd : FnState -> Int -> Int with { Mut }
+fn ensureBoxedSimd st localId =
+  let (isS, ty) = lookupSimdLocal st localId
+  if not isS then localId
+  else
+    let b = allocLocal st
+    let _ = emit st (MSimdBox b ty localId)
+    b
+
+fn ensureBoxedSimdList : FnState -> List Int -> Int -> Int -> MutableArray Int -> List Int with { Mut }
+fn ensureBoxedSimdList st xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (ensureBoxedSimd st (@list.at xs i))
+    ensureBoxedSimdList st xs (i + 1) n out
+
+fn ensureUnboxedSimd : FnState -> Int -> @simd_opt.SimdTy -> Int with { Mut }
+fn ensureUnboxedSimd st localId ty =
+  let (isS, _) = lookupSimdLocal st localId
+  if isS then localId
+  else
+    let u = allocLocal st
+    let _ = recordSimdLocal st u ty
+    let _ = emit st (MSimdUnbox u ty localId)
+    u
+
+fn prepareDirectSimdArgs : FnState -> List Int -> List @typ.Ty -> Int -> Int -> MutableArray Int -> List Int with { Mut }
+fn prepareDirectSimdArgs st argLocals paramTys i n out =
+  if i < 0 || i >= n || i >= @list.len argLocals then @mutableArray.toList out
+  else
+    let rawL = @list.at argLocals i
+    let adjL =
+      if i < @list.len paramTys then
+        let (isS, sty) = @mir_type.tyToMirSimdTy st.ctx.ws (@list.at paramTys i)
+        if isS then ensureUnboxedSimd st rawL sty else ensureBoxedSimd st rawL
+      else ensureBoxedSimd st rawL
+    let _ = @mutableArray.push out adjL
+    prepareDirectSimdArgs st argLocals paramTys (i + 1) n out
+
+fn enqueueMonoImpl : LowerCtx -> Int -> String -> Int -> String -> List (String, @typ.Ty) -> String with { Mut }
+fn enqueueMonoImpl ctx defPkg implKey methodIdx mname typeArgs =
+  let sym = @mir_type.monoImplSymbol ctx.unitPid defPkg implKey mname typeArgs
+  let _ =
+    if not (@mutableMap.has ctx.seenImplMono sym) then
+      let _ = @mutableMap.set ctx.seenImplMono sym 1
+      @mutableArray.push ctx.implMonoQueue (@mir_type.ImplMonoWorkItem {
+        symbol = sym,
+        defPkg = defPkg,
+        implKey = implKey,
+        methodIdx = methodIdx,
+        typeArgs = typeArgs
+      })
+    else ()
+  sym
+
+fn enqueueMonoCall : LowerCtx -> Int -> String -> List (String, @typ.Ty) -> String with { Mut }
+fn enqueueMonoCall ctx defPkg fnName typeArgs =
+  let sym = @mir_type.monoFnSymbol ctx.unitPid defPkg fnName typeArgs
+  let _ =
+    if not (@mutableMap.has ctx.seenMono sym) then
+      let _ = @mutableMap.set ctx.seenMono sym 1
+      @mutableArray.push ctx.monoQueue (@mir_type.MonoWorkItem {
+        symbol = sym,
+        defPkg = defPkg,
+        fnName = fnName,
+        typeArgs = typeArgs
+      })
+    else ()
+  sym
+
+fn registerEmitState : FnState -> Int with { Mut }
+fn registerEmitState st =
+  let h = @mutableArray.len st.ctx.emitStates
+  let _ = @mutableArray.push st.ctx.emitStates st
+  h
+
+fn clearEmitStates : MutableArray FnState -> Unit with { Mut }
+fn clearEmitStates states = @mutableArray.clear states

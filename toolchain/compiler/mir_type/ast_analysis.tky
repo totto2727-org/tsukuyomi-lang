@@ -1,0 +1,638 @@
+-- Pure AST analysis, coverage key formatting, foreign metadata helpers,
+-- totality builtin naming, workspace std-dependency discovery, and Go bridge planning.
+-- Extracted from compiler/mir/{lower,lower_totality,go_bridge}.tky.
+
+pub fn copyStrs : List String -> Int -> Int -> MutableArray String -> Unit with { Mut }
+pub fn copyStrs xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    copyStrs xs (i + 1) n out
+
+pub fn covLineKeyMir : @syn.Span -> String
+pub fn covLineKeyMir sp = sp.file ++ ":" ++ @int.toString sp.line
+
+pub fn covBranchKeyMir : @syn.Span -> String
+pub fn covBranchKeyMir sp = sp.file ++ ":" ++ @int.toString sp.line ++ ":" ++ @int.toString sp.col
+
+pub fn covArmKeyMir : @syn.Span -> Int -> String
+pub fn covArmKeyMir sp idx =
+  sp.file ++ ":" ++ @int.toString sp.line ++ ":" ++ @int.toString sp.col ++ ":" ++ @int.toString idx
+
+pub fn isHandledCapOp : Int -> Map String Int -> MutableMap String Int -> @syn.QName -> Bool with { Mut }
+pub fn isHandledCapOp pid imports handledCaps q =
+  let pid = resolvePkgId pid imports q.alias
+  if pid >= 0 then
+    let capKey = @int.toString pid ++ ":" ++ q.name
+    @mutableMap.has handledCaps capKey
+  else
+    false
+
+pub fn exprUsesHandledCap : Int -> Map String Int -> MutableMap String Int -> @syn.Expr -> Bool with { Mut }
+pub fn exprUsesHandledCap pid imports handledCaps expr =
+  match expr with
+    | @syn.EApp callee args _ ->
+      let calleeHandled =
+        match callee with
+          | @syn.ECapOp cap _ _ -> isHandledCapOp pid imports handledCaps cap
+          | _ -> exprUsesHandledCap pid imports handledCaps callee
+      if calleeHandled then true else exprListUsesHandledCap pid imports handledCaps args 0 (@list.len args)
+    | @syn.EBlock stmts _ -> stmtsUsesHandledCap pid imports handledCaps stmts 0 (@list.len stmts)
+    | @syn.EIf c t e _ ->
+      exprUsesHandledCap pid imports handledCaps c || exprUsesHandledCap pid imports handledCaps t || exprUsesHandledCap pid imports handledCaps e
+    | @syn.EMatch s arms _ ->
+      exprUsesHandledCap pid imports handledCaps s || armsUsesHandledCap pid imports handledCaps arms 0 (@list.len arms)
+    | @syn.EBinary _ l r _ -> exprUsesHandledCap pid imports handledCaps l || exprUsesHandledCap pid imports handledCaps r
+    | @syn.EUnary _ inner _ -> exprUsesHandledCap pid imports handledCaps inner
+    | @syn.ETuple xs _ -> exprListUsesHandledCap pid imports handledCaps xs 0 (@list.len xs)
+    | @syn.EList xs _ -> exprListUsesHandledCap pid imports handledCaps xs 0 (@list.len xs)
+    | @syn.EField t _ _ -> exprUsesHandledCap pid imports handledCaps t
+    | @syn.EAnonRecord fs _ -> fieldInitsUsesHandledCap pid imports handledCaps fs 0 (@list.len fs)
+    | @syn.EAnn inner _ _ -> exprUsesHandledCap pid imports handledCaps inner
+    | @syn.ERaise inner _ -> exprUsesHandledCap pid imports handledCaps inner
+    | @syn.ECatch inner arms _ -> exprUsesHandledCap pid imports handledCaps inner || armsUsesHandledCap pid imports handledCaps arms 0 (@list.len arms)
+    | @syn.EProvide l b _ -> exprUsesHandledCap pid imports handledCaps l || exprUsesHandledCap pid imports handledCaps b
+    | _ -> false
+
+pub fn exprListUsesHandledCap : Int -> Map String Int -> MutableMap String Int -> List @syn.Expr -> Int -> Int -> Bool with { Mut }
+pub fn exprListUsesHandledCap pid imports handledCaps xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then false
+  else if exprUsesHandledCap pid imports handledCaps (@list.at xs i) then true
+  else exprListUsesHandledCap pid imports handledCaps xs (i + 1) n
+
+pub fn fieldInitsUsesHandledCap : Int -> Map String Int -> MutableMap String Int -> List @syn.FieldInit -> Int -> Int -> Bool with { Mut }
+pub fn fieldInitsUsesHandledCap pid imports handledCaps fs i n =
+  if i < 0 || i >= n || i >= @list.len fs then false
+  else if exprUsesHandledCap pid imports handledCaps (@list.at fs i).value then true
+  else fieldInitsUsesHandledCap pid imports handledCaps fs (i + 1) n
+
+pub fn stmtsUsesHandledCap : Int -> Map String Int -> MutableMap String Int -> List @syn.Stmt -> Int -> Int -> Bool with { Mut }
+pub fn stmtsUsesHandledCap pid imports handledCaps ss i n =
+  if i < 0 || i >= n || i >= @list.len ss then
+    false
+  else
+    let used =
+      match @list.at ss i with
+        | @syn.StmtLet _ rhs -> exprUsesHandledCap pid imports handledCaps rhs
+        | @syn.StmtExpr e -> exprUsesHandledCap pid imports handledCaps e
+    if used then true else stmtsUsesHandledCap pid imports handledCaps ss (i + 1) n
+
+pub fn armsUsesHandledCap : Int -> Map String Int -> MutableMap String Int -> List @syn.MatchArm -> Int -> Int -> Bool with { Mut }
+pub fn armsUsesHandledCap pid imports handledCaps arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then false
+  else
+    let arm = @list.at arms i
+    if (arm.hasGuard && exprUsesHandledCap pid imports handledCaps arm.guard) || exprUsesHandledCap pid imports handledCaps arm.body then true
+    else armsUsesHandledCap pid imports handledCaps arms (i + 1) n
+
+-- ---- Free Variable Collection ----
+
+pub fn collectFreeExpr : @syn.Expr -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+pub fn collectFreeExpr expr bound outer seen out =
+  match expr with
+    | @syn.EVar q ->
+      if @str.len q.alias == 0 then
+        if not (@mutableMap.has bound q.name) && @mutableMap.has outer q.name && not (@mutableMap.has seen q.name) then
+          let _ = @mutableMap.set seen q.name 1
+          @mutableArray.push out q.name
+        else
+          ()
+      else
+        ()
+    | @syn.EOpTable ops _ -> collectFreeLayerOps ops 0 (@list.len ops) bound outer seen out
+    | @syn.ETuple xs _ -> collectFreeList xs 0 (@list.len xs) bound outer seen out
+    | @syn.EList xs _ -> collectFreeList xs 0 (@list.len xs) bound outer seen out
+    | @syn.ERecordLit _ fields _ -> collectFreeFields fields 0 (@list.len fields) bound outer seen out
+    | @syn.EAnonRecord fields _ -> collectFreeFields fields 0 (@list.len fields) bound outer seen out
+    | @syn.EAnn inner _ _ -> collectFreeExpr inner bound outer seen out
+    | @syn.EField t _ _ -> collectFreeExpr t bound outer seen out
+    | @syn.EApp callee args _ ->
+      let _ = collectFreeExpr callee bound outer seen out
+      collectFreeList args 0 (@list.len args) bound outer seen out
+    | @syn.EUnary _ op _ -> collectFreeExpr op bound outer seen out
+    | @syn.EBinary _ l r _ ->
+      let _ = collectFreeExpr l bound outer seen out
+      collectFreeExpr r bound outer seen out
+    | @syn.EIf c t e _ ->
+      let _ = collectFreeExpr c bound outer seen out
+      let _ = collectFreeExpr t bound outer seen out
+      collectFreeExpr e bound outer seen out
+    | @syn.EMatch s arms _ ->
+      let _ = collectFreeExpr s bound outer seen out
+      collectFreeArms arms 0 (@list.len arms) bound outer seen out
+    | @syn.EBlock stmts _ ->
+      let b2 = cloneIntMap bound
+      collectFreeStmts stmts 0 (@list.len stmts) b2 outer seen out
+    | @syn.ELam params body _ ->
+      let b2 = cloneIntMap bound
+      let _ = addBoundNames params 0 (@list.len params) b2
+      collectFreeExpr body b2 outer seen out
+    | @syn.ERaise e _ -> collectFreeExpr e bound outer seen out
+    | @syn.ECatch e arms _ ->
+      let _ = collectFreeExpr e bound outer seen out
+      collectFreeArms arms 0 (@list.len arms) bound outer seen out
+    | @syn.EProvide lay body _ ->
+      let _ = collectFreeExpr lay bound outer seen out
+      collectFreeExpr body bound outer seen out
+    | @syn.EProvideMerge a b _ ->
+      let _ = collectFreeExpr a bound outer seen out
+      collectFreeExpr b bound outer seen out
+    | @syn.EHandle body opArms hasRet retVar retBody _ ->
+      let _ = collectFreeExpr body bound outer seen out
+      let _ = collectFreeHandleArms opArms 0 (@list.len opArms) bound outer seen out
+      if hasRet then
+        let b2 = cloneIntMap bound
+        let _ = @mutableMap.set b2 retVar 1
+        collectFreeExpr retBody b2 outer seen out
+      else
+        ()
+    | _ -> ()
+
+pub fn collectFreeLayerOps : List @syn.LayerOpDef -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+pub fn collectFreeLayerOps ops i n bound outer seen out =
+  if i < 0 || i >= n || i >= @list.len ops then
+    ()
+  else
+    let _ = collectFreeExpr (@list.at ops i).body bound outer seen out
+    collectFreeLayerOps ops (i + 1) n bound outer seen out
+
+pub fn collectFreeHandleArms : List @syn.HandleOpArm -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+pub fn collectFreeHandleArms arms i n bound outer seen out =
+  if i < 0 || i >= n || i >= @list.len arms then
+    ()
+  else
+    let a = @list.at arms i
+    let b2 = cloneIntMap bound
+    let _ = addBoundNames a.params 0 (@list.len a.params) b2
+    let _ = @mutableMap.set b2 a.kParam 1
+    let _ = collectFreeExpr a.body b2 outer seen out
+    collectFreeHandleArms arms (i + 1) n bound outer seen out
+
+pub fn addBoundNames : List String -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+pub fn addBoundNames xs i n b =
+  if i < 0 || i >= n || i >= @list.len xs then
+    ()
+  else
+    let _ = @mutableMap.set b (@list.at xs i) 1
+    addBoundNames xs (i + 1) n b
+
+pub fn addBoundPat : @syn.Pattern -> MutableMap String Int -> Unit with { Mut }
+pub fn addBoundPat pat b =
+  match pat with
+    | @syn.PatVar name _ -> @mutableMap.set b name 1
+    | @syn.PatTuple pats _ -> addBoundPats pats 0 (@list.len pats) b
+    | @syn.PatCtor _ args _ -> addBoundPats args 0 (@list.len args) b
+    | @syn.PatRecord _ fps _ -> addBoundFieldPats fps 0 (@list.len fps) b
+    | @syn.PatAnonRecord fps _ -> addBoundFieldPats fps 0 (@list.len fps) b
+    | _ -> ()
+
+pub fn addBoundPats : List @syn.Pattern -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+pub fn addBoundPats pats i n b =
+  if i < 0 || i >= n || i >= @list.len pats then
+    ()
+  else
+    let _ = addBoundPat (@list.at pats i) b
+    addBoundPats pats (i + 1) n b
+
+pub fn addBoundFieldPats : List @syn.FieldPat -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+pub fn addBoundFieldPats fps i n b =
+  if i < 0 || i >= n || i >= @list.len fps then
+    ()
+  else
+    let fp = @list.at fps i
+    let _ = if fp.hasSub then addBoundPat fp.sub b else @mutableMap.set b fp.name 1
+    addBoundFieldPats fps (i + 1) n b
+
+pub fn collectFreeList : List @syn.Expr -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+pub fn collectFreeList xs i n bound outer seen out =
+  if i < 0 || i >= n || i >= @list.len xs then
+    ()
+  else
+    let _ = collectFreeExpr (@list.at xs i) bound outer seen out
+    collectFreeList xs (i + 1) n bound outer seen out
+
+pub fn collectFreeFields : List @syn.FieldInit -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+pub fn collectFreeFields fs i n bound outer seen out =
+  if i < 0 || i >= n || i >= @list.len fs then
+    ()
+  else
+    let _ = collectFreeExpr (@list.at fs i).value bound outer seen out
+    collectFreeFields fs (i + 1) n bound outer seen out
+
+pub fn collectFreeStmts : List @syn.Stmt -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+pub fn collectFreeStmts stmts i n bound outer seen out =
+  if i < 0 || i >= n || i >= @list.len stmts then
+    ()
+  else
+    let _ =
+      match @list.at stmts i with
+        | @syn.StmtLet pat rhs ->
+          let _ = collectFreeExpr rhs bound outer seen out
+          addBoundPat pat bound
+        | @syn.StmtExpr e -> collectFreeExpr e bound outer seen out
+    collectFreeStmts stmts (i + 1) n bound outer seen out
+
+pub fn collectFreeArms : List @syn.MatchArm -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+pub fn collectFreeArms arms i n bound outer seen out =
+  if i < 0 || i >= n || i >= @list.len arms then
+    ()
+  else
+    let arm = @list.at arms i
+    let b2 = cloneIntMap bound
+    let _ = addBoundPat arm.pat b2
+    let _ = if arm.hasGuard then collectFreeExpr arm.guard b2 outer seen out else ()
+    let _ = collectFreeExpr arm.body b2 outer seen out
+    collectFreeArms arms (i + 1) n bound outer seen out
+
+-- ---- Expression Lowering ----
+
+pub fn extractOpNames : List @syn.LayerOpDef -> Int -> Int -> MutableArray String -> List String with { Mut }
+pub fn extractOpNames ops i n out =
+  if i < 0 || i >= n || i >= @list.len ops then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@list.at ops i).name
+    extractOpNames ops (i + 1) n out
+
+pub fn unwrapMirAnn : @syn.Expr -> @syn.Expr
+pub fn unwrapMirAnn e =
+  match e with
+    | @syn.EAnn inner _ _ -> unwrapMirAnn inner
+    | _ -> e
+
+pub fn catchArmNeedsCascade : @syn.MatchArm -> Bool with { Mut }
+pub fn catchArmNeedsCascade arm =
+  if arm.hasGuard then true
+  else
+    match arm.pat with
+      | @syn.PatRecord _ fps _ -> anyFieldPatHasNestedCond fps 0 (@list.len fps)
+      | _ -> false
+
+pub fn catchNeedsCascade : List @syn.MatchArm -> Int -> Int -> Bool with { Mut }
+pub fn catchNeedsCascade arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then false
+  else if catchArmNeedsCascade (@list.at arms i) then true
+  else catchNeedsCascade arms (i + 1) n
+
+pub fn patHasNestedCond : @syn.Pattern -> Bool
+pub fn patHasNestedCond pat =
+  match pat with
+    | @syn.PatInt _ _ -> true
+    | @syn.PatBool _ _ -> true
+    | @syn.PatStr _ _ -> true
+    | @syn.PatCtor _ _ _ -> true
+    | @syn.PatTuple ps _ -> anyPatHasNestedCond ps 0 (@list.len ps)
+    | @syn.PatRecord _ fps _ -> anyFieldPatHasNestedCond fps 0 (@list.len fps)
+    | @syn.PatAnonRecord fps _ -> anyFieldPatHasNestedCond fps 0 (@list.len fps)
+    | _ -> false
+
+pub fn anyPatHasNestedCond : List @syn.Pattern -> Int -> Int -> Bool
+pub fn anyPatHasNestedCond ps i n =
+  if i < 0 || i >= n || i >= @list.len ps then false
+  else if patHasNestedCond (@list.at ps i) then true
+  else anyPatHasNestedCond ps (i + 1) n
+
+pub fn anyFieldPatHasNestedCond : List @syn.FieldPat -> Int -> Int -> Bool
+pub fn anyFieldPatHasNestedCond fps i n =
+  if i < 0 || i >= n || i >= @list.len fps then false
+  else
+    let fp = @list.at fps i
+    if fp.hasSub && patHasNestedCond fp.sub then true
+    else anyFieldPatHasNestedCond fps (i + 1) n
+
+pub fn armNeedsCascade : @syn.MatchArm -> Bool
+pub fn armNeedsCascade arm =
+  if arm.hasGuard then true
+  else
+    match arm.pat with
+      | @syn.PatTuple ps _ -> anyPatHasNestedCond ps 0 (@list.len ps)
+      | @syn.PatRecord _ fps _ -> anyFieldPatHasNestedCond fps 0 (@list.len fps)
+      | @syn.PatAnonRecord fps _ -> anyFieldPatHasNestedCond fps 0 (@list.len fps)
+      | @syn.PatCtor _ args _ -> anyPatHasNestedCond args 0 (@list.len args)
+      | _ -> false
+
+pub fn matchNeedsCascade : List @syn.MatchArm -> Int -> Int -> Bool
+pub fn matchNeedsCascade arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then false
+  else
+    let arm = @list.at arms i
+    if armNeedsCascade arm then true
+    else matchNeedsCascade arms (i + 1) n
+
+pub fn isAlwaysTruePat : @syn.Pattern -> Bool
+pub fn isAlwaysTruePat pat =
+  match pat with
+    | @syn.PatWild _ -> true
+    | @syn.PatUnit _ -> true
+    | @syn.PatVar _ _ -> true
+    | _ -> false
+
+pub fn nativeForeignSymbol : String -> @typ.ForeignFnInfo -> String
+pub fn nativeForeignSymbol pkgPath ff =
+  match ff.abi with
+    | @syn.AbiGo -> goCShimSymbol pkgPath ff.name
+    | _ -> ff.symbol
+
+pub fn wasmForeignResultTags : @typ.CheckedWorkspace -> @typ.Ty -> (Int, Int) with { Mut }
+pub fn wasmForeignResultTags ws retTy =
+  match retTy with
+    | @typ.TApplied d _ ->
+      if d.pkg >= 0 && d.pkg < @list.len ws.packages then
+        let p = @list.at ws.packages d.pkg
+        if @map.has p.adts d.name then
+          let adt = @map.getOr p.adts d.name (dummyAdt ())
+          let okT = findVariantTagByName adt.variants "Ok" 0 0
+          let errT = findVariantTagByName adt.variants "Err" 0 1
+          (okT, errT)
+        else (0, 1)
+      else (0, 1)
+    | _ -> (0, 1)
+
+pub fn findVariantTagByName : List @typ.VariantInfo -> String -> Int -> Int -> Int
+pub fn findVariantTagByName vs name i fallback =
+  if i < 0 || i >= @list.len vs then fallback
+  else
+    let v = @list.at vs i
+    if v.name == name then v.tag else findVariantTagByName vs name (i + 1) fallback
+
+pub fn isVisPrivate : @syn.Vis -> Bool
+pub fn isVisPrivate v =
+  match v with
+    | @syn.VisPrivate -> true
+    | _ -> false
+
+pub fn wsHasMainPkg : List @typ.CheckedPkg -> Int -> Int -> Bool
+pub fn wsHasMainPkg pkgs i n =
+  if i < 0 || i >= n || i >= @list.len pkgs then false
+  else
+    let p = @list.at pkgs i
+    if p.isMain then true
+    else wsHasMainPkg pkgs (i + 1) n
+
+pub fn reqExprSpan : @syn.Expr -> @syn.Span
+pub fn reqExprSpan e =
+  match e with
+    | @syn.EInt _ sp -> sp
+    | @syn.EIntBig _ sp -> sp
+    | @syn.EFloat _ sp -> sp
+    | @syn.EBool _ sp -> sp
+    | @syn.EStr _ sp -> sp
+    | @syn.EUnit sp -> sp
+    | @syn.EVar q -> q.span
+    | @syn.ECapOp _ _ sp -> sp
+    | @syn.EOpTable _ sp -> sp
+    | @syn.ETuple _ sp -> sp
+    | @syn.EList _ sp -> sp
+    | @syn.ERecordLit _ _ sp -> sp
+    | @syn.EAnonRecord _ sp -> sp
+    | @syn.EAnn _ _ sp -> sp
+    | @syn.EField _ _ sp -> sp
+    | @syn.EApp _ _ sp -> sp
+    | @syn.EUnary _ _ sp -> sp
+    | @syn.EBinary _ _ _ sp -> sp
+    | @syn.EIf _ _ _ sp -> sp
+    | @syn.EMatch _ _ sp -> sp
+    | @syn.EBlock _ sp -> sp
+    | @syn.ELam _ _ sp -> sp
+    | @syn.ERaise _ sp -> sp
+    | @syn.ECatch _ _ sp -> sp
+    | @syn.EProvide _ _ sp -> sp
+    | @syn.EProvideMerge _ _ sp -> sp
+    | @syn.EHandle _ _ _ _ _ sp -> sp
+    | @syn.ETodo _ sp -> sp
+    | @syn.EError sp -> sp
+
+pub fn formatBinOpSym : @syn.BinOp -> String
+pub fn formatBinOpSym op =
+  match op with
+    | @syn.OpAdd -> "+"
+    | @syn.OpSub -> "-"
+    | @syn.OpMul -> "*"
+    | @syn.OpDiv -> "/"
+    | @syn.OpMod -> "%"
+    | @syn.OpEq -> "=="
+    | @syn.OpNeq -> "!="
+    | @syn.OpLt -> "<"
+    | @syn.OpLe -> "<="
+    | @syn.OpGt -> ">"
+    | @syn.OpGe -> ">="
+    | @syn.OpAnd -> "&&"
+    | @syn.OpOr -> "||"
+    | @syn.OpConcat -> "++"
+
+pub fn formatReqQName : @syn.QName -> String
+pub fn formatReqQName q =
+  if @str.len q.alias > 0 then "@" ++ q.alias ++ "." ++ q.name else q.name
+
+pub fn formatReqArgs : List @syn.Expr -> Int -> Int -> String
+pub fn formatReqArgs args i n =
+  if i < 0 || i >= n || i >= @list.len args then ""
+  else
+    let part = formatReqCondition (@list.at args i)
+    if i + 1 >= n then part else part ++ " " ++ formatReqArgs args (i + 1) n
+
+pub fn formatReqCondition : @syn.Expr -> String
+pub fn formatReqCondition e =
+  match e with
+    | @syn.EInt n _ -> @int.toString n
+    | @syn.EIntBig dec _ -> dec
+    | @syn.EFloat raw _ -> raw
+    | @syn.EBool b _ -> if b then "true" else "false"
+    | @syn.EStr s _ -> "\"" ++ s ++ "\""
+    | @syn.EUnit _ -> "()"
+    | @syn.EVar q -> formatReqQName q
+    | @syn.EField target fname _ -> formatReqCondition target ++ "." ++ fname
+    | @syn.EUnary op inner _ ->
+      match op with
+        | @syn.OpNeg -> "-" ++ formatReqCondition inner
+        | @syn.OpNot -> "not (" ++ formatReqCondition inner ++ ")"
+    | @syn.EBinary op lhs rhs _ ->
+      "(" ++ formatReqCondition lhs ++ " " ++ formatBinOpSym op ++ " " ++ formatReqCondition rhs ++ ")"
+    | @syn.EApp callee args _ ->
+      if @list.len args == 0 then formatReqCondition callee ++ " ()"
+      else formatReqCondition callee ++ " " ++ formatReqArgs args 0 (@list.len args)
+    | _ -> "<requires predicate>"
+
+pub fn appendResolvedPaths : String -> List String -> Int -> Int -> MutableArray String -> Unit with { Mut }
+pub fn appendResolvedPaths dir rels i n out =
+  if i < 0 || i >= n || i >= @list.len rels then
+    ()
+  else
+    let r = @list.at rels i
+    let full = if @str.startsWith r "/" then r else dir ++ "/" ++ r
+    let _ = @mutableArray.push out full
+    appendResolvedPaths dir rels (i + 1) n out
+
+pub fn appendUniquePaths : String -> List String -> Int -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+pub fn appendUniquePaths dir rels i n seen out =
+  if i < 0 || i >= n || i >= @list.len rels then ()
+  else
+    let r = @list.at rels i
+    let full = if @str.startsWith r "/" then r else dir ++ "/" ++ r
+    let _ =
+      if not (@mutableMap.has seen full) then
+        let _ = @mutableMap.set seen full 1
+        @mutableArray.push out full
+      else ()
+    appendUniquePaths dir rels (i + 1) n seen out
+
+pub fn collectLiveStdDeps :
+  List @typ.CheckedPkg -> List String -> Int -> Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableArray String -> MutableArray String -> Unit with { Mut }
+pub fn collectLiveStdDeps pkgs liveForeignSyms i n foreignSymPkg seenC seenLib outC outLib =
+  if i < 0 || i >= n || i >= @list.len liveForeignSyms then ()
+  else
+    let sym = @list.at liveForeignSyms i
+    let pid = @mutableMap.getOr foreignSymPkg sym (-1)
+    let _ =
+      if pid >= 0 && pid < @list.len pkgs then
+        let pkg = @list.at pkgs pid
+        if pkg.isStd then
+          let _ = appendUniquePaths pkg.dir pkg.cSources 0 (@list.len pkg.cSources) seenC outC
+          appendUniquePaths pkg.dir pkg.nativeLibs 0 (@list.len pkg.nativeLibs) seenLib outLib
+        else ()
+      else ()
+    collectLiveStdDeps pkgs liveForeignSyms (i + 1) n foreignSymPkg seenC seenLib outC outLib
+
+pub fn seedSeenMap : List String -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+pub fn seedSeenMap xs i n seen =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = @mutableMap.set seen (@list.at xs i) 1
+    seedSeenMap xs (i + 1) n seen
+
+pub fn collectImportsFromKeys : List @typ.CheckedPkg -> Map String Int -> List String -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+pub fn collectImportsFromKeys pkgs impMap ks i n out =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let pid = @map.getOr impMap (@list.at ks i) (-1)
+    let _ =
+      if pid >= 0 && pid < @list.len pkgs then
+        let impPkg = @list.at pkgs pid
+        @mutableMap.set out impPkg.path 1
+      else ()
+    collectImportsFromKeys pkgs impMap ks (i + 1) n out
+
+pub fn collectMainDirectImports : List @typ.CheckedPkg -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+pub fn collectMainDirectImports pkgs i n out =
+  if i < 0 || i >= n || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ =
+      if p.isMain then
+        let ks = @map.keys p.imports
+        collectImportsFromKeys pkgs p.imports ks 0 (@list.len ks) out
+      else ()
+    collectMainDirectImports pkgs (i + 1) n out
+
+pub fn mirBuiltinName : String -> String -> String
+pub fn mirBuiltinName alias member =
+  let op =
+    if alias == "sys" && member == "platformRandomBytes" then "randomBytes"
+    else if member == "at" && (alias == "str" || alias == "mutableBuffer") then "unsafeByteAt"
+    else if member == "at" && (alias == "array" || alias == "list" || alias == "mutableArray" || alias == "slab") then "unsafeGet"
+    else if member == "setAt" && (alias == "array" || alias == "mutableArray") then "unsafeSet"
+    else if member == "setByteAt" && alias == "mutableBuffer" then "unsafeSetByte"
+    else if member == "sliceAt" && (alias == "array" || alias == "str" || alias == "mutableBuffer") then "unsafeSlice"
+    else member
+  (if alias == "map" then "imap" else alias) ++ "." ++ op
+
+pub fn isModeBuiltin : String -> Bool
+pub fn isModeBuiltin name =
+  name == "checkedDiv" || name == "checkedMod" || name == "checkedShl" || name == "checkedShr" ||
+  name == "unsafeDiv" || name == "unsafeMod" || name == "wrappingShl" || name == "wrappingShr"
+
+-- Equality must use the operand's width and signedness. A boxed U64 zero
+
+pub fn integerModeFromElem : @simd_opt.SimdElemTy -> Int
+pub fn integerModeFromElem elem =
+  match elem with
+    | @simd_opt.SeI8 -> -8
+    | @simd_opt.SeI16 -> -16
+    | @simd_opt.SeI32 -> -32
+    | @simd_opt.SeU8 -> 8
+    | @simd_opt.SeU16 -> 16
+    | @simd_opt.SeU32 -> 32
+    | @simd_opt.SeU64 -> 64
+    | _ -> -64
+
+-- ---- Go Foreign Bridge Planning (from compiler/mir/go_bridge.tky) ----
+
+-- MIR `AbiGo` Foreign Bridge Hook (Item 316)
+-- Reuses `compiler/foreign_go/planner.tky`; returns `NoGoLinkRequired` when 0 decls exist.
+
+pub fn goCShimSymbol : String -> String -> String
+pub fn goCShimSymbol pkgPath fnName =
+  let pkgPrefix = @foreign_go.fgSanitizeIdent pkgPath
+  let fnPart = @foreign_go.fgSanitizeIdent fnName
+  if @str.len pkgPrefix > 0 then
+    "tky_go_call_" ++ pkgPrefix ++ "_" ++ fnPart
+  else
+    "tky_go_call_" ++ fnPart
+
+fn typToGoAbiType : @typ.Ty -> @foreign_go.GoAbiType
+fn typToGoAbiType t =
+  match t with
+    | @typ.TBool -> @foreign_go.GoBool
+    | @typ.TInt -> @foreign_go.GoInt64
+    | @typ.TString -> @foreign_go.GoString
+    | @typ.TUnit -> @foreign_go.GoUnit
+    | @typ.TSlab _ -> @foreign_go.GoSlab
+    | @typ.TRefined _ inner -> typToGoAbiType inner
+    | _ -> @foreign_go.GoInt64
+
+fn typListToGoAbi : List @typ.Ty -> Int -> Int -> MutableArray @foreign_go.GoAbiType -> List @foreign_go.GoAbiType with { Mut }
+fn typListToGoAbi xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (typToGoAbiType (@list.at xs i))
+    typListToGoAbi xs (i + 1) n out
+
+fn collectCapNames : @typ.EffectRow -> List String with { Mut }
+fn collectCapNames eff =
+  @map.keys eff.caps
+
+fn collectPkgGoDecls : @typ.CheckedPkg -> List String -> Int -> Int -> MutableArray @foreign_go.GoForeignDecl -> Unit with { Mut }
+fn collectPkgGoDecls pkg names i n out =
+  if i < 0 || i >= n || i >= @list.len names then ()
+  else
+    let fname = @list.at names i
+    let ff = @map.getOr pkg.foreignFns fname (dummyForeign ())
+    let _ =
+      match ff.abi with
+        | @syn.AbiGo ->
+          let capRow = collectCapNames ff.effects
+          let hasIo = @map.has ff.effects.caps "Io"
+          let hasGoErr = @map.has ff.effects.errors "GoError"
+          @mutableArray.push out (@foreign_go.GoForeignDecl {
+            pkgPath = pkg.path,
+            tkyPkg = pkg.path,
+            tkyFnName = ff.name,
+            goPkgImport = ff.modulePath,
+            goPkgAlias = "",
+            goSymbol = ff.symbol,
+            params = typListToGoAbi ff.paramTys 0 (@list.len ff.paramTys) (@mutableArray.new ()),
+            retTy = typToGoAbiType ff.retTy,
+            returnsError = hasGoErr,
+            isEffectfulIo = hasIo,
+            capRow = capRow
+          })
+        | _ -> ()
+    collectPkgGoDecls pkg names (i + 1) n out
+
+fn collectAllGoDecls : List @typ.CheckedPkg -> Int -> Int -> MutableArray @foreign_go.GoForeignDecl -> List @foreign_go.GoForeignDecl with { Mut }
+fn collectAllGoDecls pkgs i n out =
+  if i < 0 || i >= n || i >= @list.len pkgs then @mutableArray.toList out
+  else
+    let pkg = @list.at pkgs i
+    let _ = collectPkgGoDecls pkg pkg.foreignFnNames 0 (@list.len pkg.foreignFnNames) out
+    collectAllGoDecls pkgs (i + 1) n out
+
+pub fn collectWorkspaceGoDecls : @typ.CheckedWorkspace -> List @foreign_go.GoForeignDecl with { Mut }
+pub fn collectWorkspaceGoDecls ws =
+  collectAllGoDecls ws.packages 0 (@list.len ws.packages) (@mutableArray.new ())
+
+pub fn planWorkspaceGoArchive : @typ.CheckedWorkspace -> @foreign_go.GoArchiveBuildConfig -> @result.Result @foreign_go.GoArchivePlan @foreign_go.ForeignGoError with { Mut }
+pub fn planWorkspaceGoArchive ws cfg =
+  let decls = collectWorkspaceGoDecls ws
+  @foreign_go.planUnifiedGoArchive cfg decls

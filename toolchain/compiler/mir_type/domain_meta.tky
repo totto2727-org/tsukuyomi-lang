@@ -1,0 +1,559 @@
+-- Domain metadata helpers for monomorphization, @quote/@comptime, SIMD, and Schema derivation.
+-- Extracted from compiler/mir/{lower_numeric,quote_lower,lower_simd,simd_pass,schema_lower,schema_projection}.tky.
+
+pub(all) record MonoWorkItem {
+  symbol : String,
+  defPkg : Int,
+  fnName : String,
+  typeArgs : List (String, @typ.Ty)
+}
+
+pub(all) record ImplMonoWorkItem {
+  symbol : String,
+  defPkg : Int,
+  implKey : String,
+  methodIdx : Int,
+  typeArgs : List (String, @typ.Ty)
+}
+
+pub fn substTypeEnv : MutableMap String @typ.Ty -> @typ.Ty -> @typ.Ty with { Mut }
+pub fn substTypeEnv env t =
+  if @list.len (@mutableMap.keys env) == 0 then t
+  else substTypeEnvRec env t
+
+pub fn substTypeEnvRec : MutableMap String @typ.Ty -> @typ.Ty -> @typ.Ty with { Mut }
+pub fn substTypeEnvRec env t =
+  match t with
+    | @typ.TParam name ->
+      if @mutableMap.has env name then @mutableMap.getOr env name t else t
+    | @typ.TIntPoly inner ->
+      match inner with
+        | @typ.TParam name ->
+          if @mutableMap.has env name then @mutableMap.getOr env name t else t
+        | _ -> substTypeEnvRec env inner
+    | @typ.TFracPoly inner ->
+      match inner with
+        | @typ.TParam name ->
+          if @mutableMap.has env name then @mutableMap.getOr env name t else t
+        | _ -> substTypeEnvRec env inner
+    | @typ.TTuple xs -> @typ.TTuple (substTypeEnvList env xs 0 (@list.len xs) (@mutableArray.new ()))
+    | @typ.TList inner -> @typ.TList (substTypeEnvRec env inner)
+    | @typ.TArray inner -> @typ.TArray (substTypeEnvRec env inner)
+    | @typ.TMap k v -> @typ.TMap (substTypeEnvRec env k) (substTypeEnvRec env v)
+    | @typ.TSet inner -> @typ.TSet (substTypeEnvRec env inner)
+    | @typ.TMutableArray inner -> @typ.TMutableArray (substTypeEnvRec env inner)
+    | @typ.TMutableMap k v -> @typ.TMutableMap (substTypeEnvRec env k) (substTypeEnvRec env v)
+    | @typ.TMutableSet inner -> @typ.TMutableSet (substTypeEnvRec env inner)
+    | @typ.TApplied d args -> @typ.TApplied d (substTypeEnvList env args 0 (@list.len args) (@mutableArray.new ()))
+    | @typ.TSimd elem lane -> @typ.TSimd (substTypeEnvRec env elem) (substTypeEnvRec env lane)
+    | @typ.TFn ps r eff -> @typ.TFn (substTypeEnvList env ps 0 (@list.len ps) (@mutableArray.new ())) (substTypeEnvRec env r) eff
+    | _ -> t
+
+pub fn substTypeEnvList : MutableMap String @typ.Ty -> List @typ.Ty -> Int -> Int -> MutableArray @typ.Ty -> List @typ.Ty with { Mut }
+pub fn substTypeEnvList env xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (substTypeEnvRec env (@list.at xs i))
+    substTypeEnvList env xs (i + 1) n out
+
+pub fn monoImplSymbol : Int -> Int -> String -> String -> List (String, @typ.Ty) -> String with { Mut }
+pub fn monoImplSymbol unitPid defPkg implKey mname typeArgs =
+  let key = monoArgsKey typeArgs 0 (@list.len typeArgs) (@mutableBuffer.new ())
+  let cleanKey = @pkg.sanitizeIdent implKey
+  if unitPid >= 0 then
+    "tky_imono_u" ++ @int.toString unitPid ++ "_p" ++ @int.toString defPkg ++ "_" ++ cleanKey ++ "_" ++ @pkg.sanitizeIdent mname ++ "__" ++ key
+  else
+    "tky_impl_p" ++ @int.toString defPkg ++ "_" ++ cleanKey ++ "_" ++ @pkg.sanitizeIdent mname ++ "__mono_" ++ key
+
+pub fn findMethodIdxLoop : List String -> String -> Int -> Int -> Int
+pub fn findMethodIdxLoop names target i n =
+  if i < 0 || i >= n || i >= @list.len names then (-1)
+  else if @list.at names i == target then i
+  else findMethodIdxLoop names target (i + 1) n
+
+-- Keep specialized and generic lowering in the same scope as inference.
+
+pub fn pmapToListLower : MutableMap String @typ.Ty -> List String -> Int -> Int -> MutableArray (String, @typ.Ty) -> List (String, @typ.Ty) with { Mut }
+pub fn pmapToListLower m ks i n out =
+  if i < 0 || i >= n || i >= @list.len ks then @mutableArray.toList out
+  else
+    let k = @list.at ks i
+    let _ = @mutableArray.push out (k, @mutableMap.getOr m k @typ.TUnit)
+    pmapToListLower m ks (i + 1) n out
+
+pub fn findMethodSymLoop : List String -> List String -> String -> Int -> Int -> (Bool, String)
+pub fn findMethodSymLoop names syms target i n =
+  if i < 0 || i >= n || i >= @list.len names || i >= @list.len syms then (false, "")
+  else if @list.at names i == target then (true, @list.at syms i)
+  else findMethodSymLoop names syms target (i + 1) n
+
+pub fn monoArgsKey : List (String, @typ.Ty) -> Int -> Int -> MutableBuffer -> String with { Mut }
+pub fn monoArgsKey xs i n buf =
+  if i < 0 || i >= n || i >= @list.len xs then @mutableBuffer.toString buf
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf "__" else ()
+    let (nm, t) = @list.at xs i
+    let key = @typ.tyMangleKey t
+    let _ = @mutableBuffer.pushStr buf (@int.toString (@str.len nm) ++ "_" ++ nm ++ "_" ++ @int.toString (@str.len key) ++ "_" ++ key)
+    monoArgsKey xs (i + 1) n buf
+
+pub fn monoFnSymbol : Int -> Int -> String -> List (String, @typ.Ty) -> String with { Mut }
+pub fn monoFnSymbol unitPid defPkg fnName typeArgs =
+  let key = monoArgsKey typeArgs 0 (@list.len typeArgs) (@mutableBuffer.new ())
+  if unitPid >= 0 then
+    "tky_mono_u" ++ @int.toString unitPid ++ "_p" ++ @int.toString defPkg ++ "_" ++ @pkg.sanitizeIdent fnName ++ "__" ++ key
+  else
+    "tky_fn_p" ++ @int.toString defPkg ++ "_" ++ @pkg.sanitizeIdent fnName ++ "__mono_" ++ key
+
+pub fn substCallInstArgs : MutableMap String @typ.Ty -> List (String, @typ.Ty) -> Int -> Int -> MutableArray (String, @typ.Ty) -> List (String, @typ.Ty) with { Mut }
+pub fn substCallInstArgs env xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then @mutableArray.toList out
+  else
+    let (nm, t) = @list.at xs i
+    let _ = @mutableArray.push out (nm, substTypeEnv env t)
+    substCallInstArgs env xs (i + 1) n out
+
+pub fn numCoreSym : @typ.CheckedWorkspace -> String -> String ! [IoError]
+pub fn numCoreSym ws name =
+  let pid = findStdPkgId ws "std/num_core"
+  if pid < 0 then raise (IoError { message = "std/num_core package is required for " ++ name })
+  else fnSymbol pid name
+
+pub fn unwrapOrdTy : @typ.Ty -> @typ.Ty
+pub fn unwrapOrdTy t =
+  match t with
+    | @typ.TRefined _ inner -> unwrapOrdTy inner
+    | @typ.TComptime inner -> unwrapOrdTy inner
+    | _ -> t
+
+pub fn isOrdBinOp : @syn.BinOp -> Bool
+pub fn isOrdBinOp op =
+  match op with
+    | @syn.OpLt -> true
+    | @syn.OpLe -> true
+    | @syn.OpGt -> true
+    | @syn.OpGe -> true
+    | _ -> false
+
+pub fn buildParamSimdTys : @typ.CheckedWorkspace -> List @typ.Ty -> Int -> Int -> MutableArray (Bool, @simd_opt.SimdTy) -> List (Bool, @simd_opt.SimdTy) with { Mut }
+pub fn buildParamSimdTys ws ptys i n out =
+  if i < 0 || i >= n || i >= @list.len ptys then @mutableArray.toList out
+  else
+    let (isS, sty) = tyToMirSimdTy ws (@list.at ptys i)
+    let _ = @mutableArray.push out (isS, sty)
+    buildParamSimdTys ws ptys (i + 1) n out
+
+pub fn fillTypeEnv : List (String, @typ.Ty) -> Int -> Int -> MutableMap String @typ.Ty -> Unit with { Mut }
+pub fn fillTypeEnv xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let (nm, t) = @list.at xs i
+    let _ = @mutableMap.set out nm t
+    fillTypeEnv xs (i + 1) n out
+
+pub fn isQuoteExprMirType : @typ.CheckedWorkspace -> MirType -> Bool
+pub fn isQuoteExprMirType ctx mt =
+  let qpid = findStdPkgId ctx "std/quote"
+  if qpid < 0 then false
+  else
+    match mt with
+      | MtApplied pid name _ -> pid == qpid && name == "Expr"
+      | MtNamed pid name -> pid == qpid && name == "Expr"
+      | _ -> false
+
+pub fn mirTypeListToTyp : @typ.CheckedWorkspace -> List MirType -> Int -> Int -> MutableArray @typ.Ty -> List @typ.Ty with { Mut }
+pub fn mirTypeListToTyp ctx xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (mirTypeToTyp ctx (@list.at xs i))
+    mirTypeListToTyp ctx xs (i + 1) n out
+
+pub fn mirNamedTypeListToTyp : @typ.CheckedWorkspace -> List (String, MirType) -> Int -> Int -> MutableArray (String, @typ.Ty) -> List (String, @typ.Ty) with { Mut }
+pub fn mirNamedTypeListToTyp ctx xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then @mutableArray.toList out
+  else
+    let (k, mt) = @list.at xs i
+    let _ = @mutableArray.push out (k, mirTypeToTyp ctx mt)
+    mirNamedTypeListToTyp ctx xs (i + 1) n out
+
+pub fn mirTypeToTyp : @typ.CheckedWorkspace -> MirType -> @typ.Ty with { Mut }
+pub fn mirTypeToTyp ctx mt =
+  match mt with
+    | MtUnknown -> @typ.TUnit
+    | MtUnit -> @typ.TUnit
+    | MtBool -> @typ.TBool
+    | MtInt -> @typ.TInt
+    | MtString -> @typ.TString
+    | MtParam name -> @typ.TParam name
+    | MtNamed pid name -> @typ.TNamed (@typ.DefId { pkg = pid, name = name })
+    | MtApplied pid name args ->
+      @typ.TApplied (@typ.DefId { pkg = pid, name = name }) (mirTypeListToTyp ctx args 0 (@list.len args) (@mutableArray.new ()))
+    | MtFn ret -> @typ.TFn [] (mirTypeToTyp ctx ret) (@typ.pureRow ())
+    | MtList inner -> @typ.TList (mirTypeToTyp ctx inner)
+    | MtArray inner -> @typ.TArray (mirTypeToTyp ctx inner)
+    | MtImap k v -> @typ.TMap (mirTypeToTyp ctx k) (mirTypeToTyp ctx v)
+    | MtMutArray inner -> @typ.TMutableArray (mirTypeToTyp ctx inner)
+    | MtMutMap k v -> @typ.TMutableMap (mirTypeToTyp ctx k) (mirTypeToTyp ctx v)
+    | MtTuple elems -> @typ.TTuple (mirTypeListToTyp ctx elems 0 (@list.len elems) (@mutableArray.new ()))
+    | MtAnonRecord fields -> @typ.TAnonRecord (mirNamedTypeListToTyp ctx fields 0 (@list.len fields) (@mutableArray.new ()))
+
+pub fn ctListIsMaterializable : List @typ.CtVal -> Int -> Int -> Bool
+pub fn ctListIsMaterializable xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then true
+  else if ctValIsMaterializable (@list.at xs i) then ctListIsMaterializable xs (i + 1) n
+  else false
+
+pub fn ctArrayIsMaterializable : Array @typ.CtVal -> Int -> Int -> Bool
+pub fn ctArrayIsMaterializable xs i n =
+  if i < 0 || i >= n || i >= @array.len xs then true
+  else if ctValIsMaterializable (@array.at xs i) then ctArrayIsMaterializable xs (i + 1) n
+  else false
+
+pub fn ctNamedListIsMaterializable : List (String, @typ.CtVal) -> Int -> Int -> Bool
+pub fn ctNamedListIsMaterializable xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then true
+  else
+    let (_, v) = @list.at xs i
+    if ctValIsMaterializable v then ctNamedListIsMaterializable xs (i + 1) n
+    else false
+
+pub fn ctMapEntriesMaterializable : Map String @typ.CtVal -> List String -> Int -> Int -> Bool
+pub fn ctMapEntriesMaterializable m ks i n =
+  if i < 0 || i >= n || i >= @list.len ks then true
+  else
+    let k = @list.at ks i
+    let v = @map.getOr m k @typ.CtUnit
+    if ctValIsMaterializable v then ctMapEntriesMaterializable m ks (i + 1) n
+    else false
+
+pub fn ctValIsMaterializable : @typ.CtVal -> Bool
+pub fn ctValIsMaterializable v =
+  match v with
+    | @typ.CtUnit -> true
+    | @typ.CtBool _ -> true
+    | @typ.CtInt _ -> true
+    | @typ.CtString _ -> true
+    | @typ.CtTuple xs -> ctListIsMaterializable xs 0 (@list.len xs)
+    | @typ.CtList xs -> ctListIsMaterializable xs 0 (@list.len xs)
+    | @typ.CtArray arr -> ctArrayIsMaterializable arr 0 (@array.len arr)
+    | @typ.CtCtor _ _ _ args -> ctListIsMaterializable args 0 (@list.len args)
+    | @typ.CtRecord _ _ fs -> ctNamedListIsMaterializable fs 0 (@list.len fs)
+    | @typ.CtMap m ->
+      let ks = @map.keys m
+      ctMapEntriesMaterializable m ks 0 (@list.len ks)
+    | @typ.CtSet _ -> true
+    | _ -> false
+
+pub fn findCtField : List (String, @typ.CtVal) -> String -> Int -> Int -> @typ.CtVal
+pub fn findCtField fs target i n =
+  if i < 0 || i >= n || i >= @list.len fs then @typ.CtUnit
+  else
+    let (k, v) = @list.at fs i
+    if k == target then v else findCtField fs target (i + 1) n
+
+pub fn sortCtNamedPairs : List (String, @typ.CtVal) -> List (String, @typ.CtVal) with { Mut }
+pub fn sortCtNamedPairs xs =
+  let n = @list.len xs
+  if n <= 1 then xs
+  else
+    let arr = @mutableArray.withCapacity n
+    let _ = copyCtNamedPairs xs 0 n arr
+    let _ = sortCtNamedLoop arr 1 n
+    @mutableArray.toList arr
+
+pub fn copyCtNamedPairs : List (String, @typ.CtVal) -> Int -> Int -> MutableArray (String, @typ.CtVal) -> Unit with { Mut }
+pub fn copyCtNamedPairs xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    copyCtNamedPairs xs (i + 1) n out
+
+pub fn sortCtNamedLoop : MutableArray (String, @typ.CtVal) -> Int -> Int -> Unit with { Mut }
+pub fn sortCtNamedLoop arr i n =
+  if i < 0 || i >= n || i >= @mutableArray.len arr then ()
+  else
+    let item = @mutableArray.at arr i
+    let _ = insertCtNamed arr i item
+    sortCtNamedLoop arr (i + 1) n
+
+pub fn insertCtNamed : MutableArray (String, @typ.CtVal) -> Int -> (String, @typ.CtVal) -> Unit with { Mut }
+pub fn insertCtNamed arr j item =
+  if j < 0 || j >= @mutableArray.len arr then ()
+  else if j == 0 then @mutableArray.setAt arr 0 item
+  else
+    let prev = @mutableArray.at arr (j - 1)
+    let (pk, _) = prev
+    let (ik, _) = item
+    if @typ.cmpAnonFieldName pk ik > 0 then
+      let _ = @mutableArray.setAt arr j prev
+      insertCtNamed arr (j - 1) item
+    else
+      @mutableArray.setAt arr j item
+
+pub fn fnHasComptimeParam : List @typ.Ty -> Int -> Int -> Bool
+pub fn fnHasComptimeParam ps i n =
+  if i < 0 || i >= n || i >= @list.len ps then false
+  else
+    match @list.at ps i with
+      | @typ.TComptime _ -> true
+      | _ -> fnHasComptimeParam ps (i + 1) n
+
+pub fn fnHasQuoteExprParam : @typ.CheckedWorkspace -> List @typ.Ty -> Int -> Int -> Bool with { Mut }
+pub fn fnHasQuoteExprParam ctx ps i n =
+  if i < 0 || i >= n || i >= @list.len ps then false
+  else
+    let inner = @typ.unwrapComptime (@list.at ps i)
+    if isQuoteExprMirType ctx (tyToMirType inner) then true
+    else fnHasQuoteExprParam ctx ps (i + 1) n
+
+pub fn unwrapQuoteInnerTy : @typ.CheckedWorkspace -> @typ.Ty -> (Bool, @typ.Ty)
+pub fn unwrapQuoteInnerTy ctx rawTy =
+  let t = @typ.unwrapComptime rawTy
+  let qpid = findStdPkgId ctx "std/quote"
+  if qpid < 0 then (false, t)
+  else
+    match t with
+      | @typ.TApplied d args ->
+        if d.pkg == qpid && d.name == "Expr" && @list.len args == 1 then (true, @list.at args 0)
+        else (false, t)
+      | @typ.TNamed d ->
+        if d.pkg == qpid && d.name == "Expr" then (true, @typ.TUnit)
+        else (false, t)
+      | _ -> (false, t)
+
+pub fn typToSimdElem : @typ.Ty -> (Bool, @simd_opt.SimdElemTy)
+pub fn typToSimdElem t =
+  match t with
+    | @typ.TI8 -> (true, @simd_opt.SeI8)
+    | @typ.TU8 -> (true, @simd_opt.SeU8)
+    | @typ.TI16 -> (true, @simd_opt.SeI16)
+    | @typ.TU16 -> (true, @simd_opt.SeU16)
+    | @typ.TI32 -> (true, @simd_opt.SeI32)
+    | @typ.TU32 -> (true, @simd_opt.SeU32)
+    | @typ.TInt -> (true, @simd_opt.SeI64)
+    | @typ.TU64 -> (true, @simd_opt.SeU64)
+    | @typ.TF32 -> (true, @simd_opt.SeF32)
+    | @typ.TF64 -> (true, @simd_opt.SeF64)
+    | _ -> (false, @simd_opt.SeI64)
+
+pub fn isStdMathVecPkg : @typ.CheckedWorkspace -> Int -> String -> (Bool, Int)
+pub fn isStdMathVecPkg ws pkgId name =
+  if pkgId < 0 || pkgId >= @list.len ws.packages then (false, 0)
+  else
+    let p = @list.at ws.packages pkgId
+    if p.path == "std/math" then
+      if name == "Vec2" then (true, 2)
+      else if name == "Vec3" then (true, 3)
+      else if name == "Vec4" then (true, 4)
+      else (false, 0)
+    else (false, 0)
+
+pub fn tyToMirSimdTy : @typ.CheckedWorkspace -> @typ.Ty -> (Bool, @simd_opt.SimdTy)
+pub fn tyToMirSimdTy ws t =
+  match t with
+    | @typ.TSimd elemTy laneTy ->
+      match laneTy with
+        | @typ.TConstNat n ->
+          let (okE, elem) = typToSimdElem elemTy
+          if okE && @typ.isValidSimdLanes n then
+            (true, @simd_opt.mkSimdTy elem n)
+          else (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+        | _ -> (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+    | @typ.TApplied d args ->
+      let (isVec, arity) = isStdMathVecPkg ws d.pkg d.name
+      if isVec && @list.len args == 1 then
+        let (okE, elem) = typToSimdElem (@list.at args 0)
+        if okE then
+          let lanes = if arity == 3 then 4 else arity
+          (true, @simd_opt.mkSimdTy elem lanes)
+        else (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+      else (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+    | @typ.TComptime inner -> tyToMirSimdTy ws inner
+    | _ -> (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+
+pub fn isVec3SimdTy : @typ.CheckedWorkspace -> @typ.Ty -> Bool
+pub fn isVec3SimdTy ws t =
+  match t with
+    | @typ.TApplied d args ->
+      let (isVec, arity) = isStdMathVecPkg ws d.pkg d.name
+      isVec && arity == 3 && @list.len args == 1
+    | _ -> false
+
+pub fn tryConstIntExpr : @syn.Expr -> (Bool, Int)
+pub fn tryConstIntExpr e =
+  match e with
+    | @syn.EInt n _ -> (true, n)
+    | @syn.EUnary op inner _ ->
+      match op with
+        | @syn.OpNeg ->
+          match inner with
+            | @syn.EInt n _ -> (true, 0 - n)
+            | _ -> (false, 0)
+        | _ -> (false, 0)
+    | @syn.EAnn inner _ _ -> tryConstIntExpr inner
+    | _ -> (false, 0)
+
+pub fn requireLowerArg : List @syn.Expr -> Int -> @syn.Expr ! [IoError]
+pub fn requireLowerArg args idx =
+  if idx < 0 || idx >= @list.len args then
+    raise (IoError { message = "missing builtin argument during MIR lowering at index " ++ @int.toString idx })
+  else @list.at args idx
+
+pub fn vecFieldLaneIdx : String -> Int
+pub fn vecFieldLaneIdx name =
+  if name == "x" then 0
+  else if name == "y" then 1
+  else if name == "z" then 2
+  else if name == "w" then 3
+  else (-1)
+
+pub fn stdMathVecFnInfo : String -> (Bool, Int, String)
+pub fn stdMathVecFnInfo fnName =
+  match fnName with
+    | "vec2Add" -> (true, 2, "add")
+    | "vec2Sub" -> (true, 2, "sub")
+    | "vec2Mul" -> (true, 2, "mul")
+    | "vec2Scale" -> (true, 2, "scale")
+    | "vec2Neg" -> (true, 2, "neg")
+    | "vec2Dot" -> (true, 2, "dot")
+    | "vec2Splat" -> (true, 2, "splat")
+    | "vec3Add" -> (true, 3, "add")
+    | "vec3Sub" -> (true, 3, "sub")
+    | "vec3Mul" -> (true, 3, "mul")
+    | "vec3Scale" -> (true, 3, "scale")
+    | "vec3Neg" -> (true, 3, "neg")
+    | "vec3Dot" -> (true, 3, "dot")
+    | "vec3Splat" -> (true, 3, "splat")
+    | "vec4Add" -> (true, 4, "add")
+    | "vec4Sub" -> (true, 4, "sub")
+    | "vec4Mul" -> (true, 4, "mul")
+    | "vec4Scale" -> (true, 4, "scale")
+    | "vec4Neg" -> (true, 4, "neg")
+    | "vec4Dot" -> (true, 4, "dot")
+    | "vec4Splat" -> (true, 4, "splat")
+    | _ -> (false, 0, "")
+
+pub fn analyzeLoopForSimd : @simd_opt.CountedLoop -> Int -> @simd_opt.AutoVecResult
+pub fn analyzeLoopForSimd loop requestedChunk =
+  let sm = @simd_opt.stripMineLoop loop requestedChunk
+  @simd_opt.autoVectorize sm
+
+pub fn dummyAdt : Unit -> @typ.AdtInfo
+pub fn dummyAdt () =
+  @typ.AdtInfo {
+    id = dummyDef (),
+    vis = @syn.VisPrivate,
+    typeParams = [],
+    variants = [],
+    derivesSchema = false,
+    schemaOpts = @typ.emptySchemaDeriveOpts (),
+    isFiberLocal = false,
+    span = dummySpan ()
+  }
+
+pub fn classifyFieldKind : @typ.CheckedWorkspace -> @typ.Ty -> (Int, @typ.Ty)
+pub fn classifyFieldKind ws ty =
+  match ty with
+    | @typ.TApplied d args ->
+      if @list.len args == 1 && d.pkg >= 0 && d.pkg < @list.len ws.packages then
+        let p = @list.at ws.packages d.pkg
+        if p.path == "std/option" && d.name == "Option" then
+          (1, @list.at args 0)
+        else if p.path == "std/nullish" && d.name == "Nullish" then
+          (2, @list.at args 0)
+        else
+          (0, ty)
+      else
+        (0, ty)
+    | _ -> (0, ty)
+
+pub fn isRecordTy : @typ.CheckedWorkspace -> @typ.Ty -> (Bool, Int, @typ.RecordInfo) with { Mut }
+pub fn isRecordTy ws ty =
+  match ty with
+    | @typ.TNamed d ->
+      if d.pkg >= 0 && d.pkg < @list.len ws.packages then
+        let p = @list.at ws.packages d.pkg
+        if @map.has p.records d.name && not (@map.has p.impls (@typ.schemaImplKey d.name)) then
+          (true, d.pkg, @map.getOr p.records d.name (dummyRec ()))
+        else
+          (false, -1, dummyRec ())
+      else
+        (false, -1, dummyRec ())
+    | _ -> (false, -1, dummyRec ())
+
+pub fn prependNamedTagStr : String -> List String -> List String with { Mut }
+pub fn prependNamedTagStr tagKey xs =
+  let out = @mutableArray.new ()
+  let _ = @mutableArray.push out tagKey
+  let _ = copyStrs xs 0 (@list.len xs) out
+  @mutableArray.toList out
+
+pub fn isPureEnumVariants : List @typ.VariantInfo -> Int -> Int -> Bool
+pub fn isPureEnumVariants vs i n =
+  if i < 0 || i >= n || i >= @list.len vs then true
+  else if (@list.at vs i).arity != 0 then false
+  else isPureEnumVariants vs (i + 1) n
+
+pub fn schemaSelf : @syn.Expr -> Bool
+pub fn schemaSelf e =
+  match e with
+    | @syn.EVar q -> q.alias == "" && q.name == "self"
+    | _ -> false
+
+pub fn validationCall : @typ.CheckedWorkspace -> @typ.CheckedPkg -> @syn.Expr -> String -> Bool
+pub fn validationCall ws owner callee name =
+  match callee with
+    | @syn.EVar q ->
+      let pid = if q.alias == "" then owner.pkgId else @map.getOr owner.imports q.alias (-1)
+      q.name == name && pid >= 0 && pid == findStdPkgId ws "std/validation"
+    | _ -> false
+
+pub fn schemaIntLiteral : @syn.Expr -> Option Int
+pub fn schemaIntLiteral e =
+  match e with
+    | @syn.EInt n _ -> Some n
+    | @syn.EUnary @syn.OpNeg inner _ ->
+      match inner with
+        | @syn.EInt n _ -> if n >= 0 then Some (-n) else None
+        | _ -> None
+    | _ -> None
+
+pub fn schemaIntBase : @typ.Ty -> Bool
+pub fn schemaIntBase ty =
+  match ty with
+    | @typ.TInt -> true
+    | @typ.TI8 -> true
+    | @typ.TI16 -> true
+    | @typ.TI32 -> true
+    | @typ.TU8 -> true
+    | @typ.TU16 -> true
+    | @typ.TU32 -> true
+    | _ -> false
+
+pub fn patternLiteral : Int -> Bool
+pub fn patternLiteral c =
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 32 || c == 95
+
+-- Only positive ASCII classes/ranges, literals, anchors and simple quantifiers.
+pub fn portablePattern : String -> Int -> Bool -> Bool
+pub fn portablePattern s i canRepeat =
+  let n = @str.len s
+  if i >= n then true
+  else
+    let c = @str.byteAtOr s i (-1)
+    if c == 94 && i == 0 then portablePattern s (i + 1) false
+    else if c == 36 then i == n - 1
+    else if patternLiteral c || c == 45 then portablePattern s (i + 1) true
+    else if (c == 43 || c == 42 || c == 63) && canRepeat then portablePattern s (i + 1) false
+    else if c == 91 then portableClass s (i + 1) false
+    else false
+
+pub fn portableClass : String -> Int -> Bool -> Bool
+pub fn portableClass s i seen =
+  let c = @str.byteAtOr s i (-1)
+  if c == 93 && seen then portablePattern s (i + 1) true
+  else if not (patternLiteral c) then false
+  else if @str.byteAtOr s (i + 1) (-1) == 45 then
+    let hi = @str.byteAtOr s (i + 2) (-1)
+    if patternLiteral hi && hi >= c then portableClass s (i + 3) true else false
+  else portableClass s (i + 1) true

@@ -1,0 +1,1206 @@
+-- Core expression, variable, record, field-access, application, lambda, and UI view MIR lowering.
+-- Extracted from compiler/mir/{lower,ui_lower}.tky.
+
+fn emitCapVtableFields : FnState -> Int -> List String -> List String -> Int -> Int -> MutableArray Int -> List Int ! [IoError] with { Mut }
+fn emitCapVtableFields st recLocal srcOrder capOpOrder i n out =
+  if i < 0 || i >= n || i >= @list.len capOpOrder then @mutableArray.toList out
+  else
+    let opName = @list.at capOpOrder i
+    let srcIdx = @mir_type.findStrIndex srcOrder opName 0 (@list.len srcOrder)
+    if srcIdx < 0 then
+      raise (IoError { message = "missing capability op in layer record: " ++ opName })
+    else
+      let slotL = allocLocal st
+      let _ = emit st (MBoxGet slotL recLocal srcIdx)
+      let _ = @mutableArray.push out slotL
+      emitCapVtableFields st recLocal srcOrder capOpOrder (i + 1) n out
+
+-- Reorder a canonical lexicographically ordered record box into the
+-- capability declaration's slot order.
+fn emitCapVtableFromAnonRecord : FnState -> Int -> List String -> List String -> Int ! [IoError] with { Mut }
+fn emitCapVtableFromAnonRecord st recLocal srcOrder capOpOrder =
+  if @mir_type.strListEq srcOrder capOpOrder then recLocal
+  else
+    let opLocals = emitCapVtableFields st recLocal srcOrder capOpOrder 0 (@list.len capOpOrder) (@mutableArray.new ())
+    let vt = allocLocal st
+    let _ = emit st (MMakeBox vt 2 0 opLocals)
+    vt
+
+fn lowerExprList : FnState -> List @syn.Expr -> Int -> Int -> String -> MutableArray Int -> List Int ! [IoError] with { Mut }
+fn lowerExprList st xs i n envVar acc =
+  if i < 0 || i >= n || i >= @list.len xs then
+    @mutableArray.toList acc
+  else
+    let l = lowerExpr st (@list.at xs i) envVar
+    let _ = @mutableArray.push acc l
+    lowerExprList st xs (i + 1) n envVar acc
+
+fn bindLetPattern : FnState -> @syn.Pattern -> Int -> @mir_type.MirType -> Unit ! [IoError] with { Mut }
+fn bindLetPattern st pat valLocal valTy =
+  match pat with
+    | @syn.PatWild _ -> ()
+    | @syn.PatUnit _ -> ()
+    | @syn.PatVar name _ ->
+      let _ = @mutableMap.set st.vars name (PLocal valLocal)
+      @mutableMap.set st.varTys name valTy
+    | @syn.PatTuple pats _ ->
+      bindLetTuplePats st pats 0 (@list.len pats) valLocal valTy
+    | @syn.PatRecord q fps _ ->
+      let rec = @mir_type.lookupPatternRecord (inferEnvOf st) q
+      bindLetFieldPats st fps 0 (@list.len fps) valLocal rec
+    | @syn.PatAnonRecord fps _ ->
+      let sorted = @mir_type.sortAnonFieldPats fps
+      let fs =
+        match valTy with
+          | @mir_type.MtAnonRecord afs -> afs
+          | _ -> []
+      bindLetAnonFieldPats st sorted fs 0 (@list.len sorted) valLocal
+    | _ -> ()
+
+fn bindLetTuplePats : FnState -> List @syn.Pattern -> Int -> Int -> Int -> @mir_type.MirType -> Unit ! [IoError] with { Mut }
+fn bindLetTuplePats st pats i n valLocal valTy =
+  if i < 0 || i >= n || i >= @list.len pats then
+    ()
+  else
+    let fl = allocLocal st
+    let _ = emit st (MBoxGet fl valLocal i)
+    let elemTy =
+      match valTy with
+        | @mir_type.MtTuple ts -> if i < @list.len ts then @list.at ts i else @mir_type.MtUnknown
+        | _ -> @mir_type.MtUnknown
+    let _ = bindLetPattern st (@list.at pats i) fl elemTy
+    bindLetTuplePats st pats (i + 1) n valLocal valTy
+
+fn bindLetFieldPats : FnState -> List @syn.FieldPat -> Int -> Int -> Int -> @typ.RecordInfo -> Unit ! [IoError] with { Mut }
+fn bindLetFieldPats st fps i n valLocal rec =
+  if i < 0 || i >= n || i >= @list.len fps then
+    ()
+  else
+    let fp = @list.at fps i
+    let (isSimd, sty) = lookupSimdLocal st valLocal
+    let lane = @mir_type.vecFieldLaneIdx fp.name
+    let fl = allocLocal st
+    let _ =
+      if isSimd && lane >= 0 && lane < sty.lanes then
+        emit st (MSimdExtractLane fl sty valLocal lane)
+      else
+        let fidx = @map.getOr rec.fieldIndex fp.name 0
+        emit st (MBoxGet fl valLocal fidx)
+    let fidx = @map.getOr rec.fieldIndex fp.name 0
+    let fty =
+      if fidx >= 0 && fidx < @list.len rec.fieldTys then @mir_type.tyToMirType (@list.at rec.fieldTys fidx)
+      else @mir_type.MtUnknown
+    let _ =
+      if fp.hasSub then bindLetPattern st fp.sub fl fty
+      else
+        let _ = @mutableMap.set st.vars fp.name (PLocal fl)
+        @mutableMap.set st.varTys fp.name fty
+    bindLetFieldPats st fps (i + 1) n valLocal rec
+
+fn bindLetAnonFieldPats : FnState -> List @syn.FieldPat -> List (String, @mir_type.MirType) -> Int -> Int -> Int -> Unit ! [IoError] with { Mut }
+fn bindLetAnonFieldPats st fps fs i n valLocal =
+  if i < 0 || i >= n || i >= @list.len fps then ()
+  else
+    let fp = @list.at fps i
+    let (foundIdx, fty) = @mir_type.findMirAnonField fs fp.name 0 (@list.len fs)
+    let fidx = if foundIdx >= 0 then foundIdx else i
+    let fl = allocLocal st
+    let _ = emit st (MBoxGet fl valLocal fidx)
+    let _ =
+      if fp.hasSub then bindLetPattern st fp.sub fl fty
+      else
+        let _ = @mutableMap.set st.vars fp.name (PLocal fl)
+        @mutableMap.set st.varTys fp.name fty
+    bindLetAnonFieldPats st fps fs (i + 1) n valLocal
+
+fn lowerStmts : FnState -> List @syn.Stmt -> Int -> Int -> String -> Int -> Int ! [IoError] with { Mut }
+fn lowerStmts st stmts lo hi envVar lastVal =
+  if lo < 0 || lo >= hi || lo >= @list.len stmts then
+    lastVal
+  else
+    if hi - lo == 1 then
+      match @list.at stmts lo with
+        | @syn.StmtLet pat rhs ->
+          let rhsTy = @mir_type.inferExprType (inferEnvOf st) rhs
+          let r = lowerExpr st rhs envVar
+          let _ = bindLetPattern st pat r rhsTy
+          r
+        | @syn.StmtExpr e -> lowerExpr st e envVar
+    else
+      let mid = lo + (hi - lo) / 2
+      let midVal = lowerStmts st stmts lo mid envVar lastVal
+      lowerStmts st stmts mid hi envVar midVal
+
+fn findFieldInit : List @syn.FieldInit -> Int -> Int -> String -> @syn.Expr ! [IoError]
+fn findFieldInit fs i n target =
+  if i < 0 || i >= n || i >= @list.len fs then
+    raise (IoError { message = "missing record/error field: " ++ target })
+  else
+    let f = @list.at fs i
+    if f.name == target then f.value
+    else findFieldInit fs (i + 1) n target
+
+fn lowerOrderedFields : FnState -> List String -> Int -> Int -> List @syn.FieldInit -> String -> MutableArray Int -> List Int ! [IoError] with { Mut }
+fn lowerOrderedFields st names i n inits envVar acc =
+  if i < 0 || i >= n || i >= @list.len names then
+    @mutableArray.toList acc
+  else
+    let fexpr = findFieldInit inits 0 (@list.len inits) (@list.at names i)
+    let l = lowerExpr st fexpr envVar
+    let _ = @mutableArray.push acc l
+    lowerOrderedFields st names (i + 1) n inits envVar acc
+
+fn lowerFieldInitValues : FnState -> List @syn.FieldInit -> Int -> Int -> String -> MutableArray Int -> List Int ! [IoError] with { Mut }
+fn lowerFieldInitValues st fs i n envVar acc =
+  if i < 0 || i >= n || i >= @list.len fs then @mutableArray.toList acc
+  else
+    let l = lowerExpr st (@list.at fs i).value envVar
+    let _ = @mutableArray.push acc l
+    lowerFieldInitValues st fs (i + 1) n envVar acc
+
+fn freshClosureSym : FnState -> String -> String with { Mut }
+fn freshClosureSym st prefix =
+  let cid = @ref.inc st.ctx.nextClosureId
+  let ptag =
+    if st.ctx.unitPid >= 0 && st.pkgId != st.ctx.unitPid then
+      let defTag = if st.pkgId < 0 then "t" else "p" ++ @int.toString st.pkgId
+      "u" ++ @int.toString st.ctx.unitPid ++ "_" ++ defTag
+    else if st.pkgId < 0 then "t"
+    else "p" ++ @int.toString st.pkgId
+  prefix ++ ptag ++ "_" ++ @int.toString cid
+
+fn makeFnWrapperClosure : FnState -> String -> Int -> Int with { Mut }
+fn makeFnWrapperClosure st sym arity =
+  let csym = freshClosureSym st "tky_lam_"
+  let nextL = @ref.new 0
+  let cstmts = @mutableArray.new ()
+  let _ = @mutableArray.push cstmts MSafepoint
+  let argLocals = @mutableArray.new ()
+  let _ = copyWrapperParams 0 arity nextL cstmts argLocals
+  let dst = @ref.get nextL
+  let _ = @ref.set nextL (dst + 1)
+  let _ = @mutableArray.push cstmts (MCallDirect dst sym (@mutableArray.toList argLocals) "")
+  let _ = @mutableArray.push st.ctx.closures (MirClosureFn {
+    symbol = csym,
+    captureCount = 0,
+    paramCount = arity,
+    localsCount = @ref.get nextL,
+    body = @mutableArray.toList cstmts,
+    retLocal = dst,
+    simdLocalTys = []
+  })
+  let out = allocLocal st
+  let _ = emit st (MMakeClosure out csym [])
+  out
+
+fn copyWrapperParams : Int -> Int -> Ref -> MutableArray MirStmt -> MutableArray Int -> Unit with { Mut }
+fn copyWrapperParams i n nextL stmts args =
+  if i >= n then
+    ()
+  else
+    let l = @ref.get nextL
+    let _ = @ref.set nextL (l + 1)
+    let _ = @mutableArray.push stmts (MAssignCopy l (PParam i))
+    let _ = @mutableArray.push args l
+    copyWrapperParams (i + 1) n nextL stmts args
+
+fn copyWrapperCaptures : Int -> Int -> Ref -> MutableArray MirStmt -> MutableArray Int -> Unit with { Mut }
+fn copyWrapperCaptures i n nextL stmts args =
+  if i >= n then
+    ()
+  else
+    let l = @ref.get nextL
+    let _ = @ref.set nextL (l + 1)
+    let _ = @mutableArray.push stmts (MAssignCopy l (PCapture i))
+    let _ = @mutableArray.push args l
+    copyWrapperCaptures (i + 1) n nextL stmts args
+
+fn makePartialFnClosure : FnState -> String -> List Int -> Int -> Int with { Mut }
+fn makePartialFnClosure st sym capArgLocals fullArity =
+  let nCap = @list.len capArgLocals
+  let remArity = fullArity - nCap
+  let csym = freshClosureSym st "tky_lam_"
+  let nextL = @ref.new 0
+  let cstmts = @mutableArray.new ()
+  let _ = @mutableArray.push cstmts MSafepoint
+  let allArgs = @mutableArray.new ()
+  let _ = copyWrapperCaptures 0 nCap nextL cstmts allArgs
+  let _ = copyWrapperParams 0 remArity nextL cstmts allArgs
+  let dst = @ref.get nextL
+  let _ = @ref.set nextL (dst + 1)
+  let _ = @mutableArray.push cstmts (MCallDirect dst sym (@mutableArray.toList allArgs) "")
+  let _ = @mutableArray.push st.ctx.closures (MirClosureFn {
+    symbol = csym,
+    captureCount = nCap,
+    paramCount = remArity,
+    localsCount = @ref.get nextL,
+    body = @mutableArray.toList cstmts,
+    retLocal = dst,
+    simdLocalTys = []
+  })
+  let out = allocLocal st
+  let boxedCaps = ensureBoxedSimdList st capArgLocals 0 (@list.len capArgLocals) (@mutableArray.new ())
+  let _ = emit st (MMakeClosure out csym boxedCaps)
+  out
+
+fn lowerLayerOp : FnState -> List @syn.LayerOpDef -> Int -> Int -> String -> String -> Int ! [IoError] with { Mut }
+fn lowerLayerOp st ops i n target envVar =
+  if i < 0 || i >= n || i >= @list.len ops then
+    raise (IoError { message = "missing layer op: " ++ target })
+  else
+    let op = @list.at ops i
+    if op.name == target then
+      let _ = emitLineCov st op.span
+      lowerExpr st op.body envVar
+    else lowerLayerOp st ops (i + 1) n target envVar
+
+fn lowerLayerOps : FnState -> List String -> Int -> Int -> List @syn.LayerOpDef -> String -> MutableArray Int -> List Int ! [IoError] with { Mut }
+fn lowerLayerOps st opNames i n ops envVar acc =
+  if i < 0 || i >= n || i >= @list.len opNames then
+    @mutableArray.toList acc
+  else
+    let l = lowerLayerOp st ops 0 (@list.len ops) (@list.at opNames i) envVar
+    let _ = @mutableArray.push acc l
+    lowerLayerOps st opNames (i + 1) n ops envVar acc
+
+fn lowerExpr : FnState -> @syn.Expr -> String -> Int ! [IoError] with { Mut }
+fn lowerExpr st expr envVar =
+  let _ = emitLineCov st (@mir_type.reqExprSpan expr)
+  match expr with
+    | @syn.EInt v sp ->
+      let (hasT, ty) = @mir_type.resolveLowerExprTyEnv (inferEnvOf st) sp
+      if hasT then @mir_lower_ext.lowerIntLitWithTy (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (registerEmitState st) false (@int.toString v) ty envVar
+      else
+        let d = allocLocal st
+        let _ = emit st (MConstInt d v)
+        d
+    | @syn.EIntBig dec sp ->
+      let (hasT, ty) = @mir_type.resolveLowerExprTyEnv (inferEnvOf st) sp
+      @mir_lower_ext.lowerIntLitWithTy (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (registerEmitState st) false dec (if hasT then ty else @typ.TBigInt) envVar
+    | @syn.EFloat raw sp ->
+      let (hasT, ty) = @mir_type.resolveLowerExprTyEnv (inferEnvOf st) sp
+      @mir_lower_ext.lowerFloatLitWithTy (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (registerEmitState st) false raw raw (if hasT then ty else @typ.TF64) envVar
+    | @syn.EBool b _ ->
+      let d = allocLocal st
+      let _ = emit st (MConstBool d b)
+      d
+    | @syn.EStr s _ ->
+      let d = allocLocal st
+      let _ = emit st (MConstStr d s)
+      d
+    | @syn.EUnit _ ->
+      let d = allocLocal st
+      let _ = emit st (MConstUnit d)
+      d
+    | @syn.EVar q -> lowerVar st q envVar
+    | @syn.ECapOp q op _ ->
+      let pid = resolvePkg st q.alias
+      let pkg = @mir_type.requireLowerPkg st.ctx.ws pid
+      if op == "decode" && (@map.has pkg.refinements q.name || @typ.hasRecordWhere (@map.getOr pkg.records q.name (@mir_type.dummyRec ()))) then
+        makeFnWrapperClosure st (@mir_type.decodeSymbol pid q.name) 1
+      else if op == "schema" && (@map.has pkg.records q.name || @map.has pkg.adts q.name || @map.has pkg.refinements q.name) then
+        let d = allocLocal st
+        let _ = emit st (MCallDirect d (@mir_type.schemaSymbol pid q.name) [] envVar)
+        d
+      else
+        let cap = @map.getOr pkg.caps q.name (@mir_type.dummyCap ())
+        let opIdx = @map.getOr cap.opIndex op 0
+        let d = allocLocal st
+        let _ = emit st (MCapGetOp d cap.capSlot opIdx envVar)
+        d
+    | @syn.EOpTable ops _ ->
+      let order = @mir_type.sortAnonNames (@mir_type.extractOpNames ops 0 (@list.len ops) (@mutableArray.new ()))
+      let opLocals = lowerLayerOps st order 0 (@list.len order) ops envVar (@mutableArray.new ())
+      let d = allocLocal st
+      let _ = emit st (MMakeBox d 2 0 opLocals)
+      d
+    | @syn.ETuple elems _ ->
+      let ls = lowerExprList st elems 0 (@list.len elems) envVar (@mutableArray.new ())
+      let bls = ensureBoxedSimdList st ls 0 (@list.len ls) (@mutableArray.new ())
+      let d = allocLocal st
+      let _ = emit st (MMakeBox d 4 0 bls)
+      d
+    | @syn.EList elems _ ->
+      let ls = lowerExprList st elems 0 (@list.len elems) envVar (@mutableArray.new ())
+      let bls = ensureBoxedSimdList st ls 0 (@list.len ls) (@mutableArray.new ())
+      let d = allocLocal st
+      let _ = emit st (MMakeList d bls)
+      d
+    | @syn.ERecordLit q fields sp -> lowerRecordOrErrorLit st q fields sp envVar
+    | @syn.EAnonRecord fields _ ->
+      let sorted = @mir_type.sortAnonFieldInits fields
+      let fls = lowerFieldInitValues st sorted 0 (@list.len sorted) envVar (@mutableArray.new ())
+      let bfls = ensureBoxedSimdList st fls 0 (@list.len fls) (@mutableArray.new ())
+      let d = allocLocal st
+      let _ = emit st (MMakeBox d 2 0 bfls)
+      d
+    | @syn.EAnn inner tyExpr _ ->
+      let emQ = makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())
+      let stH = registerEmitState st
+      if @mir_lower_ext.isQuoteExprTypeExpr emQ stH tyExpr then
+        let expectedTy = @mir_type.mirTypeToTyp st.ctx.ws (@mir_type.inferExprType (inferEnvOf st) inner)
+        @mir_lower_ext.lowerAutoQuoteExpr emQ stH inner expectedTy envVar
+      else
+        lowerExpr st inner envVar
+    | @syn.EField target fname _ -> lowerFieldAccess st target fname envVar
+    | @syn.EApp callee args _ -> lowerApp st callee args envVar
+    | @syn.EUnary op inner sp ->
+      @mir_lower_ext.lowerNumericUnary (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (makeSimdEmit st.ctx.emitStates) (registerEmitState st) op inner sp envVar
+    | @syn.EBinary op lhs rhs sp ->
+      match op with
+        | @syn.OpAnd ->
+          let l = lowerExpr st lhs envVar
+          let savedVars = clonePlaceMap st.vars
+          let savedTys = @mir_type.cloneTypeMap st.varTys
+          let thenSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (@mir_type.cloneTypeMap savedTys)
+          let _ = emitBranchCov thenSub sp true
+          let tv = lowerExpr thenSub rhs envVar
+          let elseSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (@mir_type.cloneTypeMap savedTys)
+          let _ = emitBranchCov elseSub sp false
+          let ev = allocLocal elseSub
+          let _ = emit elseSub (MConstBool ev false)
+          let d = allocLocal st
+          let _ = emit st (MIf l (@mutableArray.toList thenSub.stmts) (@mutableArray.toList elseSub.stmts) d tv ev)
+          d
+        | @syn.OpOr ->
+          let l = lowerExpr st lhs envVar
+          let savedVars = clonePlaceMap st.vars
+          let savedTys = @mir_type.cloneTypeMap st.varTys
+          let thenSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (@mir_type.cloneTypeMap savedTys)
+          let _ = emitBranchCov thenSub sp true
+          let tv = allocLocal thenSub
+          let _ = emit thenSub (MConstBool tv true)
+          let elseSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (@mir_type.cloneTypeMap savedTys)
+          let _ = emitBranchCov elseSub sp false
+          let ev = lowerExpr elseSub rhs envVar
+          let d = allocLocal st
+          let _ = emit st (MIf l (@mutableArray.toList thenSub.stmts) (@mutableArray.toList elseSub.stmts) d tv ev)
+          d
+        | _ ->
+          @mir_lower_ext.lowerNumericBinary (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (makeSimdEmit st.ctx.emitStates) (registerEmitState st) op lhs rhs sp envVar
+    | @syn.EIf cond thenE elseE sp ->
+      let c = lowerExpr st cond envVar
+      let savedVars = clonePlaceMap st.vars
+      let savedTys = @mir_type.cloneTypeMap st.varTys
+      let thenSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (@mir_type.cloneTypeMap savedTys)
+      let _ = emitBranchCov thenSub sp true
+      let tvRaw = lowerExpr thenSub thenE envVar
+      let elseSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (@mir_type.cloneTypeMap savedTys)
+      let _ = emitBranchCov elseSub sp false
+      let evRaw = lowerExpr elseSub elseE envVar
+      let d = allocLocal st
+      let (hasResTy, resTy) = @mir_type.resolveLowerExprTyEnv (inferEnvOf st) sp
+      let (isResSimd, resSty) = if hasResTy then tyToMirSimdTy st.ctx.ws resTy else (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+      let (tvS, tvSty) = lookupSimdLocal st tvRaw
+      let (evS, _) = lookupSimdLocal st evRaw
+      let (tv, ev) =
+        if isResSimd then
+          let _ = recordSimdLocal st d resSty
+          (ensureUnboxedSimd thenSub tvRaw resSty, ensureUnboxedSimd elseSub evRaw resSty)
+        else if tvS && evS then
+          let _ = recordSimdLocal st d tvSty
+          (tvRaw, evRaw)
+        else
+          (ensureBoxedSimd thenSub tvRaw, ensureBoxedSimd elseSub evRaw)
+      let _ = emit st (MIf c (@mutableArray.toList thenSub.stmts) (@mutableArray.toList elseSub.stmts) d tv ev)
+      d
+    | @syn.EBlock stmts _ ->
+      let sub = subState st st.stmts (clonePlaceMap st.vars) (@mir_type.cloneTypeMap st.varTys)
+      let unitL = allocLocal st
+      let _ = emit st (MConstUnit unitL)
+      lowerStmts sub stmts 0 (@list.len stmts) envVar unitL
+    | @syn.ELam params body _ -> lowerLambda st params body
+    | @syn.ERaise inner _ ->
+      let ev = lowerExpr st inner envVar
+      let _ = emit st (MRaise ev)
+      let d = allocLocal st
+      let _ = emit st (MConstUnit d)
+      d
+    | @syn.ECatch inner arms sp -> lowerCatch st inner arms sp envVar
+    | @syn.EMatch scrut arms sp -> lowerMatch st scrut arms sp envVar
+    | @syn.EProvide layExpr bodyExpr _ ->
+      let layLocal = lowerExpr st layExpr envVar
+      let bodyThunk = lowerLambda st ["_"] bodyExpr
+      let d = allocLocal st
+      let _ = emit st (MCallBuiltin d "layer.provide" [layLocal, bodyThunk] envVar)
+      d
+    | @syn.EProvideMerge baseExpr otherExpr _ ->
+      let b = lowerExpr st baseExpr envVar
+      let o = lowerExpr st otherExpr envVar
+      let d = allocLocal st
+      let _ = emit st (MLayerMerge d b o)
+      d
+    | @syn.EHandle body opArms hasRet retVar retBody _ ->
+      lowerHandle st body opArms hasRet retVar retBody envVar
+    | @syn.ETodo reason sp ->
+      let locMsg =
+        if @str.len reason > 0 then
+          "unimplemented (todo) at " ++ sp.file ++ ":" ++ @int.toString sp.line ++ ": " ++ reason
+        else
+          "unimplemented (todo) at " ++ sp.file ++ ":" ++ @int.toString sp.line
+      let msgL = allocLocal st
+      let _ = emit st (MConstStr msgL locMsg)
+      let d = allocLocal st
+      let _ = emit st (MCallBuiltin d "rt.todoPanic" [msgL] "")
+      d
+    | @syn.EError sp ->
+      let msgL = allocLocal st
+      let _ = emit st (MConstStr msgL ("syntax error at " ++ sp.file ++ ":" ++ @int.toString sp.line))
+      let d = allocLocal st
+      let _ = emit st (MCallBuiltin d "rt.todoPanic" [msgL] "")
+      d
+
+fn lowerVar : FnState -> @syn.QName -> String -> Int ! [IoError] with { Mut }
+fn lowerVar st q envVar =
+  if q.alias == "sys" && (q.name == "randomBytes" || q.name == "platformRandomBytes") then
+    -- Resolve a byte provider at invocation time, just as for a direct call.
+    let count = @syn.EVar (@syn.QName { alias = "", name = "#count", span = q.span })
+    lowerLambda st ["#count"] (@syn.EApp (@syn.EVar q) [count] q.span)
+  else if @str.len q.alias == 0 && @mutableMap.has st.vars q.name then
+    let place = @mutableMap.getOr st.vars q.name (PLocal 0)
+    let d = allocLocal st
+    let _ =
+      match place with
+        | PParam idx ->
+          if idx >= 0 && idx < @list.len st.paramSimdTys then
+            let (isS, sty) = @list.at st.paramSimdTys idx
+            if isS then recordSimdLocal st d sty else ()
+          else ()
+        | PLocal sl ->
+          let (isS, sty) = lookupSimdLocal st sl
+          if isS then recordSimdLocal st d sty else ()
+        | _ -> ()
+    let _ = emit st (MAssignCopy d place)
+    d
+  else
+    let pid = resolvePkg st q.alias
+    if pid >= 0 && pid < @list.len st.ctx.ws.packages then
+      let pkg = @list.at st.ctx.ws.packages pid
+      if @map.has pkg.layers q.name then
+        let d = allocLocal st
+        let _ = emit st (MCallDirect d (@mir_type.layerSymbol pid q.name) [] envVar)
+        d
+      else
+        if @map.has pkg.ctors q.name then
+          let cinfo = @map.getOr pkg.ctors q.name (@mir_type.dummyCtor ())
+          let d = allocLocal st
+          let _ = emit st (MMakeBox d 3 cinfo.tag [])
+          d
+        else
+          if @map.has pkg.errors q.name then
+            let einfo = @map.getOr pkg.errors q.name (@mir_type.dummyErr ())
+            let d = allocLocal st
+            let _ = emit st (MMakeBox d 8 einfo.tag [])
+            d
+          else
+            if @map.has pkg.fns q.name then
+              let finfo = @map.getOr pkg.fns q.name (@mir_type.dummyFn ())
+              if @list.len finfo.params == 0 && @list.len finfo.paramTys == 0 then
+                let d = allocLocal st
+                let _ = emit st (MCallDirect d (@mir_type.fnSymbol pid q.name) [] envVar)
+                d
+              else
+                makeFnWrapperClosure st (@mir_type.fnSymbol pid q.name) (@list.len finfo.params)
+            else
+              lowerVarPreludeCtor st q
+    else
+      lowerVarPreludeCtor st q
+
+fn lowerVarPreludeCtor : FnState -> @syn.QName -> Int ! [IoError] with { Mut }
+fn lowerVarPreludeCtor st q =
+  let (ok, _, cinfo) = @mir_type.lookupCtorWithPrelude (inferEnvOf st) q
+  if ok then
+    let d = allocLocal st
+    let _ = emit st (MMakeBox d 3 cinfo.tag [])
+    d
+  else
+    raise (IoError { message = "undefined identifier in MIR lower: " ++ q.name })
+
+fn lowerRecordOrErrorLit : FnState -> @syn.QName -> List @syn.FieldInit -> @syn.Span -> String -> Int ! [IoError] with { Mut }
+fn lowerRecordOrErrorLit st q fields sp envVar =
+  let (isSimdRec, simdRecL) = @mir_lower_ext.tryLowerSimdRecordLit (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (makeSimdEmit st.ctx.emitStates) (registerEmitState st) q fields sp envVar
+  if isSimdRec then simdRecL
+  else
+    let pid = resolvePkg st q.alias
+    if pid >= 0 then
+      let pkg = @mir_type.requireLowerPkg st.ctx.ws pid
+      if @map.has pkg.records q.name then
+        let rec = @map.getOr pkg.records q.name (@mir_type.dummyRec ())
+        let _ = if @typ.hasRecordWhere rec then raise (IoError { message = "unchecked record literal: " ++ q.name }) else ()
+        let fls = lowerOrderedFields st rec.fieldNames 0 (@list.len rec.fieldNames) fields envVar (@mutableArray.new ())
+        let bfls = ensureBoxedSimdList st fls 0 (@list.len fls) (@mutableArray.new ())
+        let d = allocLocal st
+        let _ = emit st (MMakeBox d 2 0 bfls)
+        d
+      else
+        if @map.has pkg.errors q.name then
+          let err = @map.getOr pkg.errors q.name (@mir_type.dummyErr ())
+          let fls = lowerOrderedFields st err.fieldNames 0 (@list.len err.fieldNames) fields envVar (@mutableArray.new ())
+          let bfls = ensureBoxedSimdList st fls 0 (@list.len fls) (@mutableArray.new ())
+          let d = allocLocal st
+          let _ = emit st (MMakeBox d 8 err.tag bfls)
+          d
+        else
+          if @str.len q.alias == 0 && @typ.builtinErrTag q.name > 0 then
+            let msgExpr = findFieldInit fields 0 (@list.len fields) "message"
+            let ml = lowerExpr st msgExpr envVar
+            let d = allocLocal st
+            let _ = emit st (MMakeBox d 8 (@typ.builtinErrTag q.name) [ml])
+            d
+          else
+            raise (IoError { message = "unknown record/error: " ++ q.name })
+    else
+      if @str.len q.alias == 0 && @typ.builtinErrTag q.name > 0 then
+        let msgExpr = findFieldInit fields 0 (@list.len fields) "message"
+        let ml = lowerExpr st msgExpr envVar
+        let d = allocLocal st
+        let _ = emit st (MMakeBox d 8 (@typ.builtinErrTag q.name) [ml])
+        d
+      else
+        raise (IoError { message = "unknown record/error: " ++ q.name })
+
+fn exactRecordFieldIndex : LowerCtx -> Int -> String -> String -> Int with { Mut }
+fn exactRecordFieldIndex ctx rpid rname fname =
+  if rpid >= 0 && rpid < @list.len ctx.ws.packages then
+    let pkg = @list.at ctx.ws.packages rpid
+    if @map.has pkg.records rname then
+      @map.getOr (@map.getOr pkg.records rname (@mir_type.dummyRec ())).fieldIndex fname (-1)
+    else -1
+  else -1
+
+fn exactFieldIndex : LowerCtx -> @typ.Ty -> String -> Int with { Mut }
+fn exactFieldIndex ctx ty fname =
+  match ty with
+    | @typ.TComptime inner -> exactFieldIndex ctx inner fname
+    | @typ.TRefined _ inner -> exactFieldIndex ctx inner fname
+    | @typ.TBigInt ->
+      if fname == "negative" then 0 else if fname == "limbs" then 1 else -1
+    | @typ.TBigDecimal ->
+      if fname == "value" then 0 else if fname == "scale" then 1 else -1
+    | @typ.TNamed d -> exactRecordFieldIndex ctx d.pkg d.name fname
+    | @typ.TApplied d _ -> exactRecordFieldIndex ctx d.pkg d.name fname
+    | @typ.TAnonRecord fields ->
+      let sorted = @typ.sortAnonTyFields fields
+      let mirFields = @mir_type.namedTyListToMir sorted 0 (@list.len sorted) (@mutableArray.new ())
+      let (fidx, _) = @mir_type.findMirAnonField mirFields fname 0 (@list.len mirFields)
+      fidx
+    | _ -> -1
+
+fn resolveExactExprFieldIndex : FnState -> @syn.Expr -> String -> Int with { Mut }
+fn resolveExactExprFieldIndex st expr fname =
+  let (hasExact, exactTy) = @mir_type.resolveLowerExprTyEnv (inferEnvOf st) (@mir_type.reqExprSpan expr)
+  let exactIdx = if hasExact then exactFieldIndex st.ctx exactTy fname else -1
+  if exactIdx >= 0 then exactIdx
+  else
+    match expr with
+      | @syn.EAnn inner _ _ -> resolveExactExprFieldIndex st inner fname
+      | _ -> -1
+
+fn resolveExactMirFieldIndex : LowerCtx -> @mir_type.MirType -> String -> Int with { Mut }
+fn resolveExactMirFieldIndex ctx ty fname =
+  match ty with
+    | @mir_type.MtNamed rpid rname -> exactRecordFieldIndex ctx rpid rname fname
+    | @mir_type.MtApplied rpid rname _ -> exactRecordFieldIndex ctx rpid rname fname
+    | @mir_type.MtAnonRecord fields ->
+      let (fidx, _) = @mir_type.findMirAnonField fields fname 0 (@list.len fields)
+      fidx
+    | _ -> -1
+
+fn lowerFieldAccess : FnState -> @syn.Expr -> String -> String -> Int ! [IoError] with { Mut }
+fn lowerFieldAccess st target fname envVar =
+  let (isSimdField, simdFieldL) = @mir_lower_ext.tryLowerSimdFieldAccess (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (makeSimdEmit st.ctx.emitStates) (registerEmitState st) target fname envVar
+  if isSimdField then simdFieldL
+  else if @typ.isDecDigitsStr fname then
+    let tl = lowerExpr st target envVar
+    let d = allocLocal st
+    let _ = emit st (MBoxGet d tl (@str.parseIntOr fname 0))
+    d
+  else
+    let exactIdx = resolveExactExprFieldIndex st target fname
+    let idx =
+      if exactIdx >= 0 then exactIdx
+      else resolveExactMirFieldIndex st.ctx (@mir_type.inferExprType (inferEnvOf st) target) fname
+    if idx < 0 then
+      let sp = @mir_type.reqExprSpan target
+      raise (IoError {
+        message = "unresolved record field `" ++ fname ++ "` in MIR lower at "
+          ++ sp.file ++ ":" ++ @int.toString sp.line ++ ":" ++ @int.toString sp.col
+      })
+    else
+      let tl = lowerExpr st target envVar
+      let d = allocLocal st
+      let _ = emit st (MBoxGet d tl idx)
+      d
+
+fn zipForeignArgs : List Int -> List @typ.Ty -> Int -> Int -> MutableArray MirForeignArg -> List MirForeignArg with { Mut }
+fn zipForeignArgs locals tys i n out =
+  if i < 0 || i >= n || i >= @list.len locals then
+    @mutableArray.toList out
+  else
+    let ft = if i < @list.len tys then tyToForeign (@list.at tys i) else FVal
+    let _ = @mutableArray.push out (MirForeignArg { local = @list.at locals i, ty = ft })
+    zipForeignArgs locals tys (i + 1) n out
+
+fn lowerWithLocalMut : FnState -> @syn.Expr -> String -> Int ! [IoError] with { Mut }
+fn lowerWithLocalMut st arg0 envVar =
+  match @mir_type.unwrapMirAnn arg0 with
+    | @syn.ELam params body _ ->
+      let sub = subState st st.stmts (clonePlaceMap st.vars) (@mir_type.cloneTypeMap st.varTys)
+      let _ =
+        if @list.len params == 1 then
+          let p = @list.at params 0
+          if p != "_" && p != "()" then
+            let u = allocLocal sub
+            let _ = emit sub (MConstUnit u)
+            @mutableMap.set sub.vars p (PLocal u)
+          else ()
+        else ()
+      lowerExpr sub body envVar
+    | other ->
+      let cl = lowerExpr st other envVar
+      let u = allocLocal st
+      let _ = emit st (MConstUnit u)
+      let d = allocLocal st
+      let _ = emit st (MCallClosure d cl [u] envVar)
+      d
+
+-- Reserved by tky_env_get_cap_op. This query never indexes the vtable.
+pub fn capIsProvidedOp : Unit -> Int
+pub fn capIsProvidedOp () = 2147483647
+
+-- Resolve the standard capability by package identity, independent of the
+-- caller's import aliases. A provided layer lives in the active environment
+-- so ordinary calls and nested providers observe exactly the same binding.
+fn lowerRandomBytes : FnState -> Int -> String -> Int with { Mut }
+fn lowerRandomBytes st count envVar =
+  let packages = st.ctx.ws.packages
+  let pid = @mir_type.findStdPkgId st.ctx.ws "std/random"
+  let cap =
+    if pid < 0 || pid >= @list.len packages then @mir_type.dummyCap ()
+    else
+      let provider = @list.at packages pid
+      if provider.isStd then @map.getOr provider.caps "Random" (@mir_type.dummyCap ())
+      else @mir_type.dummyCap ()
+  let dst = allocLocal st
+  let operation = @map.getOr cap.opIndex "randomBytes" (-1)
+  let _ =
+    if operation < 0 then emit st (MCallBuiltin dst "sys.randomBytes" [count] envVar)
+    else
+      let provided = allocLocal st
+      let _ = emit st (MCapGetOp provided cap.capSlot (capIsProvidedOp ()) envVar)
+      let callback = allocLocal st
+      let fromLayer = allocLocal st
+      let fromOs = allocLocal st
+      let layerBody = [
+        MCapGetOp callback cap.capSlot operation envVar,
+        MCallClosure fromLayer callback [count] envVar
+      ]
+      let fallback = [MCallBuiltin fromOs "sys.randomBytes" [count] envVar]
+      emit st (MIf provided layerBody fallback dst fromLayer fromOs)
+  dst
+
+fn requireCastType : Bool -> @typ.Ty -> MirNumTy ! [IoError]
+fn requireCastType resolved ty =
+  let (numeric, elem) = @mir_type.typToSimdElem ty
+  if resolved && numeric then elemToMirNumTy elem
+  else raise (IoError { message = "numeric cast requires concrete numeric source and destination types" })
+
+fn lowerApp : FnState -> @syn.Expr -> List @syn.Expr -> String -> Int ! [IoError] with { Mut }
+fn lowerApp st callee args envVar =
+  match callee with
+    | @syn.ECapOp cap op sp ->
+      if @str.len cap.alias == 0 && (cap.name == "Array" || cap.name == "List") && (op == "sort" || op == "sortBy") then
+        @mir_lower_ext.lowerSortCall (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (registerEmitState st) (cap.name == "Array") (op == "sortBy") args sp envVar
+      else
+        let pid = resolvePkg st cap.alias
+        let pkg = @mir_type.requireLowerPkg st.ctx.ws pid
+        if op == "decode" && (@map.has pkg.refinements cap.name || @typ.hasRecordWhere (@map.getOr pkg.records cap.name (@mir_type.dummyRec ()))) then
+          let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+          let d = allocLocal st
+          let _ = emit st (MCallDirect d (@mir_type.decodeSymbol pid cap.name) argLocals envVar)
+          d
+        else
+          let cl = lowerExpr st callee envVar
+          let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+          let d = allocLocal st
+          let _ = emit st (MCallClosure d cl argLocals envVar)
+          d
+    | @syn.EVar q ->
+      if @str.len q.alias > 0 && @mir_type.isBuiltinAlias q.alias then
+        if (q.alias == "array" || q.alias == "list") && (q.name == "sort" || q.name == "sortBy") then
+          @mir_lower_ext.lowerSortCall (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (registerEmitState st) (q.alias == "array") (q.name == "sortBy") args q.span envVar
+        else if q.alias == "mut" && q.name == "withLocalMut" && @list.len args == 1 then
+          lowerWithLocalMut st (@list.at args 0) envVar
+        else if q.alias == "test" && q.name == "fail" && @list.len args == 1 then
+          let msgL = lowerExpr st (@list.at args 0) envVar
+          let tmp = allocLocal st
+          let _ = emit st (MCallBuiltin tmp "io.eprintln" [msgL] envVar)
+          let fL = allocLocal st
+          let _ = emit st (MConstBool fL false)
+          let d = allocLocal st
+          let _ = emit st (MCallBuiltin d "test.assertTrue" [fL] envVar)
+          d
+        else if q.alias == "sys" && q.name == "randomBytes" && @list.len args == 1 then
+          let count = lowerExpr st (@list.at args 0) envVar
+          lowerRandomBytes st count envVar
+        else if q.alias == "int" && @mir_type.isModeBuiltin q.name && @list.len args == 2 then
+          @mir_lower_ext.lowerModeBuiltin (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (registerEmitState st) q.name (@list.at args 0) (@list.at args 1) envVar
+        else if q.name == "withCapacity" &&
+          (q.alias == "mutableArray" || q.alias == "mutableMap" || q.alias == "mutableSet" || q.alias == "mutableBuffer") && @list.len args == 1 then
+          let hint = lowerExpr st (@list.at args 0) envVar
+          @mir_lower_ext.lowerCapacity (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (registerEmitState st) (@mir_type.mirBuiltinName q.alias q.name) hint envVar
+
+        else if q.alias == "simdrt" then
+          @mir_lower_ext.lowerSimdBuiltinCall (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (makeSimdEmit st.ctx.emitStates) (registerEmitState st) q.name args q.span envVar
+        else if q.alias == "numrt" && (q.name == "sqrt" || q.name == "isFinite") && @list.len args == 1 then
+          @mir_lower_ext.lowerNumRtUnary (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (registerEmitState st) q.name args q.span envVar
+        else if q.alias == "numrt" && q.name == "cast" && @list.len args == 1 then
+          let arg0 = @list.at args 0
+          let srcL = ensureBoxedSimd st (lowerExpr st arg0 envVar)
+          let (hasSrc, srcTyp) = @mir_type.resolveLowerExprTyEnv (inferEnvOf st) (@mir_type.reqExprSpan arg0)
+          let (hasDst, rawDstTyp) = @mir_type.resolveLowerExprTyEnv (inferEnvOf st) q.span
+          let dstTyp =
+            match rawDstTyp with
+              | @typ.TFn _ r _ -> r
+              | _ -> rawDstTyp
+          let srcNt = requireCastType hasSrc srcTyp
+          let dstNt = requireCastType hasDst dstTyp
+          let d = allocLocal st
+          let _ = emit st (MNumCast d srcNt dstNt srcL)
+          d
+        else
+          let bName = @mir_type.mirBuiltinName q.alias q.name
+          let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+          let bargLocals = ensureBoxedSimdList st argLocals 0 (@list.len argLocals) (@mutableArray.new ())
+          let d = allocLocal st
+          let _ = emit st (MCallBuiltin d bName bargLocals envVar)
+          d
+      else
+        if @str.len q.alias == 0 && @mutableMap.has st.vars q.name then
+          let cl = lowerVar st q envVar
+          let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+          let bargLocals = ensureBoxedSimdList st argLocals 0 (@list.len argLocals) (@mutableArray.new ())
+          let d = allocLocal st
+          let _ = emit st (MCallClosure d cl bargLocals envVar)
+          d
+        else
+          let pid = resolvePkg st q.alias
+          if pid >= 0 && pid < @list.len st.ctx.ws.packages then
+            let pkg = @list.at st.ctx.ws.packages pid
+            if @map.has pkg.ctors q.name then
+              let cinfo = @map.getOr pkg.ctors q.name (@mir_type.dummyCtor ())
+              let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+              let bargLocals = ensureBoxedSimdList st argLocals 0 (@list.len argLocals) (@mutableArray.new ())
+              let d = allocLocal st
+              let _ = emit st (MMakeBox d 3 cinfo.tag bargLocals)
+              d
+            else
+              if @map.has pkg.foreignFns q.name then
+                let ff = @map.getOr pkg.foreignFns q.name (@mir_type.dummyForeign ())
+                let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+                let fargs = zipForeignArgs argLocals ff.paramTys 0 (@list.len argLocals) (@mutableArray.new ())
+                let retFty = tyToForeign ff.retTy
+                let d = allocLocal st
+                let _ =
+                  match ff.abi with
+                    | @syn.AbiTs ->
+                      let key = @int.toString pid ++ ":" ++ q.name
+                      let declId = @mutableMap.getOr st.ctx.tsForeignIds key 0
+                      emit st (MCallForeignTs d declId fargs retFty envVar)
+                    | @syn.AbiSwift ->
+                      let key = @int.toString pid ++ ":" ++ q.name
+                      let declId = @mutableMap.getOr st.ctx.swiftForeignIds key 0
+                      emit st (MCallForeignSwift d declId fargs retFty envVar)
+                    | @syn.AbiKotlin ->
+                      let key = @int.toString pid ++ ":" ++ q.name
+                      let declId = @mutableMap.getOr st.ctx.kotlinForeignIds key 0
+                      emit st (MCallForeignKotlin d declId fargs retFty envVar)
+                    | @syn.AbiWasm ->
+                      let key = @int.toString pid ++ ":" ++ q.name
+                      let declId = @mutableMap.getOr st.ctx.wasmForeignIds key 0
+                      emit st (MCallForeignWasm d declId fargs retFty)
+                    | _ ->
+                      let symbol = @mir_type.nativeForeignSymbol pkg.path ff
+                      -- Each incremental unit must declare imported native calls itself.
+                      let _ = if st.ctx.unitPid >= 0 && st.ctx.unitPid != pid then registerNativeForeign st.ctx symbol ff else ()
+                      emit st (MCallForeign d symbol fargs retFty)
+                d
+              else
+                if pkg.path == "std/quote" && q.name == "quote" && @list.len args == 1 then
+                  let innerArg = @list.at args 0
+                  let expectedTy = @mir_type.mirTypeToTyp st.ctx.ws (@mir_type.inferExprType (inferEnvOf st) innerArg)
+                  @mir_lower_ext.lowerAutoQuoteExpr (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (registerEmitState st) innerArg expectedTy envVar
+                else if pkg.path == "std/mut" && q.name == "withLocalMut" && @list.len args == 1 then
+                  lowerWithLocalMut st (@list.at args 0) envVar
+                else if pkg.path == "std/ui" && (q.name == "view" || q.name == "compileView") && @list.len args >= 1 then
+                  uiLowerComptimeViewCall st pid args envVar
+                else if @map.has pkg.fns q.name then
+                  let finfo = @map.getOr pkg.fns q.name (@mir_type.dummyFn ())
+                  let np = @list.len finfo.paramTys
+                  let fnArity = @list.len finfo.params
+                  let (targetSym, subParamTys, subRetTy) =
+                    if finfo.isMonoTemplate || @list.len finfo.traitBounds > 0 then
+                      let callPkg = if st.pkgId >= 0 && st.pkgId < @list.len st.ctx.ws.packages then @list.at st.ctx.ws.packages st.pkgId else pkg
+                      let cKey = @typ.exprLocKey q.span
+                      let dummyCi = @typ.CallInstInfo { key = "", calleePkg = -1, calleeName = "", typeArgs = [], span = @mir_type.dummySpan () }
+                      if @map.has callPkg.callInsts cKey then
+                        let ci = @map.getOr callPkg.callInsts cKey dummyCi
+                        let subArgs = @mir_type.substCallInstArgs st.typeEnv ci.typeArgs 0 (@list.len ci.typeArgs) (@mutableArray.new ())
+                        let cEnv = @mutableMap.new ()
+                        let _ = @mir_type.fillTypeEnv subArgs 0 (@list.len subArgs) cEnv
+                        let spt = @mir_type.substTypeEnvList cEnv finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ())
+                        let srt = @mir_type.substTypeEnv cEnv finfo.retTy
+                        (enqueueMonoCall st.ctx pid q.name subArgs, spt, srt)
+                      else
+                        (@mir_type.fnSymbol pid q.name, finfo.paramTys, finfo.retTy)
+                    else
+                      (@mir_type.fnSymbol pid q.name, finfo.paramTys, finfo.retTy)
+                  if @mir_type.fnHasComptimeParam finfo.paramTys 0 np then
+                    let (folded, foldedL) = @mir_lower_ext.tryLowerComptimeCall (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (registerEmitState st) pid q.name finfo args
+                    if folded then foldedL
+                    else
+                      let argLocals = @mir_lower_ext.lowerQuotedCallArgs (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (registerEmitState st) finfo.paramTys args 0 (@list.len args) envVar (@mutableArray.new ())
+                      if @list.len argLocals < fnArity then
+                        makePartialFnClosure st targetSym argLocals fnArity
+                      else
+                        let pargs = prepareDirectSimdArgs st argLocals subParamTys 0 (@list.len argLocals) (@mutableArray.new ())
+                        let d = allocLocal st
+                        let (isRetS, retSty) = tyToMirSimdTy st.ctx.ws subRetTy
+                        let _ = if isRetS then recordSimdLocal st d retSty else ()
+                        let _ = emit st (MCallDirect d targetSym pargs envVar)
+                        d
+                  else if @mir_type.fnHasQuoteExprParam st.ctx.ws finfo.paramTys 0 np then
+                    let argLocals = @mir_lower_ext.lowerQuotedCallArgs (makeMirLowerEmit st.ctx st.ctx.emitStates (@mutableArray.new ())) (registerEmitState st) finfo.paramTys args 0 (@list.len args) envVar (@mutableArray.new ())
+                    if @list.len argLocals < fnArity then
+                      makePartialFnClosure st targetSym argLocals fnArity
+                    else
+                      let pargs = prepareDirectSimdArgs st argLocals subParamTys 0 (@list.len argLocals) (@mutableArray.new ())
+                      let d = allocLocal st
+                      let (isRetS, retSty) = tyToMirSimdTy st.ctx.ws subRetTy
+                      let _ = if isRetS then recordSimdLocal st d retSty else ()
+                      let _ = emit st (MCallDirect d targetSym pargs envVar)
+                      d
+                  else
+                    let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+                    if @list.len argLocals < fnArity then
+                      makePartialFnClosure st targetSym argLocals fnArity
+                    else
+                      let pargs = prepareDirectSimdArgs st argLocals subParamTys 0 (@list.len argLocals) (@mutableArray.new ())
+                      let d = allocLocal st
+                      let (isRetS, retSty) = tyToMirSimdTy st.ctx.ws subRetTy
+                      let _ = if isRetS then recordSimdLocal st d retSty else ()
+                      let _ = emit st (MCallDirect d targetSym pargs envVar)
+                      d
+                else
+                  lowerAppPreludeOrClosure st callee q args envVar
+          else
+            lowerAppPreludeOrClosure st callee q args envVar
+    | _ ->
+      let cl = lowerExpr st callee envVar
+      let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+      let d = allocLocal st
+      let _ = emit st (MCallClosure d cl argLocals envVar)
+      d
+
+fn lowerAppPreludeOrClosure : FnState -> @syn.Expr -> @syn.QName -> List @syn.Expr -> String -> Int ! [IoError] with { Mut }
+fn lowerAppPreludeOrClosure st callee q args envVar =
+  let (ok, _, cinfo) = @mir_type.lookupCtorWithPrelude (inferEnvOf st) q
+  if ok then
+    let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+    let d = allocLocal st
+    let _ = emit st (MMakeBox d 3 cinfo.tag argLocals)
+    d
+  else
+    let cl = lowerExpr st callee envVar
+    let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+    let d = allocLocal st
+    let _ = emit st (MCallClosure d cl argLocals envVar)
+    d
+
+fn lowerLambda : FnState -> List String -> @syn.Expr -> Int ! [IoError] with { Mut }
+fn lowerLambda st params body =
+  let bound = @mutableMap.new ()
+  let _ = @mir_type.addBoundNames params 0 (@list.len params) bound
+  let seen = @mutableMap.new ()
+  let freeVec = @mutableArray.new ()
+  let _ = @mir_type.collectFreeExpr body bound (placeMapKeysSet st.vars) seen freeVec
+  let freeNames = @mutableArray.toList freeVec
+  let capLocals = @mutableArray.new ()
+  let clVars = @mutableMap.new ()
+  let clTys = @mutableMap.new ()
+  let _ = buildCaptures st freeNames 0 (@list.len freeNames) capLocals clVars clTys
+  let _ = bindLamParams params 0 (@list.len params) clVars
+  let csym = freshClosureSym st "tky_lam_"
+  let cSt = FnState {
+    ctx = st.ctx,
+    pkgId = st.pkgId,
+    imports = st.imports,
+    isClosure = true,
+    nextLocal = @ref.new 0,
+    stmts = @mutableArray.new (),
+    vars = clVars,
+    varTys = clTys,
+    typeEnv = st.typeEnv,
+    simdLocals = @mutableMap.new (),
+    paramSimdTys = []
+  }
+  let _ = emit cSt MSafepoint
+  let ret = ensureBoxedSimd cSt (lowerExpr cSt body "")
+  let _ = @mutableArray.push st.ctx.closures (MirClosureFn {
+    symbol = csym,
+    captureCount = @list.len freeNames,
+    paramCount = @list.len params,
+    localsCount = @ref.get cSt.nextLocal,
+    body = @mutableArray.toList cSt.stmts,
+    retLocal = ret,
+    simdLocalTys = collectSimdLocalTys cSt
+  })
+  let d = allocLocal st
+  let _ = emit st (MMakeClosure d csym (@mutableArray.toList capLocals))
+  d
+
+fn buildCaptures : FnState -> List String -> Int -> Int -> MutableArray Int -> MutableMap String MirPlace -> MutableMap String @mir_type.MirType -> Unit with { Mut }
+fn buildCaptures st names i n capLocals clVars clTys =
+  if i < 0 || i >= n || i >= @list.len names then
+    ()
+  else
+    let name = @list.at names i
+    let place = @mutableMap.getOr st.vars name (PLocal 0)
+    let lRaw = allocLocal st
+    let _ = emit st (MAssignCopy lRaw place)
+    let l =
+      match place with
+        | PLocal sl ->
+          let (isS, sty) = lookupSimdLocal st sl
+          if isS then
+            let _ = recordSimdLocal st lRaw sty
+            ensureBoxedSimd st lRaw
+          else lRaw
+        | PParam idx ->
+          if idx >= 0 && idx < @list.len st.paramSimdTys then
+            let (isS, sty) = @list.at st.paramSimdTys idx
+            if isS then
+              let _ = recordSimdLocal st lRaw sty
+              ensureBoxedSimd st lRaw
+            else lRaw
+          else lRaw
+        | _ -> lRaw
+    let _ = @mutableArray.push capLocals l
+    let _ = @mutableMap.set clVars name (PCapture i)
+    let _ = @mutableMap.set clTys name (@mutableMap.getOr st.varTys name @mir_type.MtUnknown)
+    buildCaptures st names (i + 1) n capLocals clVars clTys
+
+fn bindLamParams : List String -> Int -> Int -> MutableMap String MirPlace -> Unit with { Mut }
+fn bindLamParams params i n clVars =
+  if i < 0 || i >= n || i >= @list.len params then
+    ()
+  else
+    let name = @list.at params i
+    let _ = if name != "_" then @mutableMap.set clVars name (PParam i) else ()
+    bindLamParams params (i + 1) n clVars
+
+-- ---- Local One-Shot Continuation Lowering ----
+
+-- ---- Static TemplatePlan UI View MIR Emission (from ui_lower.tky) ----
+
+fn uiEmitFieldChainMir : LowerCtx -> FnState -> Int -> @typ.Ty -> Array String -> Int -> Int -> Int ! [IoError] with { Mut }
+fn uiEmitFieldChainMir ctx st baseLocal curTy segs i n =
+  if i >= n then baseLocal
+  else
+    let (fidx, nextTy) = @mir_ui.uiResolveFieldChainType ctx.ws curTy segs i (i + 1)
+    let _ = if fidx < 0 then raise (IoError { message = "unresolved view model field" }) else ()
+    let nextL = allocLocal st
+    let _ = emit st (MBoxGet nextL baseLocal fidx)
+    uiEmitFieldChainMir ctx st nextL nextTy segs (i + 1) n
+
+fn uiEmitPathComputed :
+  FnState -> Int -> Int -> String -> @typ.Ty -> String -> Int ! [IoError] with { Mut }
+fn uiEmitPathComputed outerSt scopeLocal sigLocal modelParam modelTy pathKey =
+  let parts = @str.split pathKey "."
+  let partsArr = @array.fromList parts
+  let nParts = @array.len partsArr
+  let cSt = FnState {
+    ctx = outerSt.ctx,
+    pkgId = outerSt.pkgId,
+    imports = outerSt.imports,
+    isClosure = true,
+    nextLocal = @ref.new 0,
+    stmts = @mutableArray.new (),
+    vars = @mutableMap.new (),
+    varTys = @mutableMap.new (),
+    typeEnv = @mutableMap.new (),
+    simdLocals = @mutableMap.new (),
+    paramSimdTys = []
+  }
+  let _ = emit cSt MSafepoint
+  let sigCap = allocLocal cSt
+  let _ = emit cSt (MAssignCopy sigCap (PCapture 0))
+  let modelL = allocLocal cSt
+  let _ = emit cSt (MCallDirect modelL (@mir_type.fnSymbol (@map.getOr outerSt.imports "__tky_ui" (-1)) "readGet") [sigCap] "")
+  let retL =
+    if nParts >= 2 && @array.at partsArr 0 == modelParam then
+      uiEmitFieldChainMir outerSt.ctx cSt modelL modelTy partsArr 1 nParts
+    else
+      modelL
+  let csym = freshClosureSym outerSt "tky_uicmp_"
+  let _ = @mutableArray.push outerSt.ctx.closures (MirClosureFn {
+    symbol = csym,
+    captureCount = 1,
+    paramCount = 0,
+    localsCount = @ref.get cSt.nextLocal,
+    body = @mutableArray.toList cSt.stmts,
+    retLocal = retL,
+    simdLocalTys = []
+  })
+  let closL = allocLocal outerSt
+  let _ = emit outerSt (MMakeClosure closL csym [sigLocal])
+  let compL = allocLocal outerSt
+  let _ = emit outerSt (MCallDirect compL (@mir_type.fnSymbol (@map.getOr outerSt.imports "__tky_ui" (-1)) "createComputed") [scopeLocal, closL] "")
+  compL
+
+fn uiEmitAllPathComputeds :
+  FnState -> Int -> Int -> String -> @typ.Ty -> Array String -> Int -> Int ->
+  MutableMap String String -> MutableMap String Int -> Unit ! [IoError] with { Mut }
+fn uiEmitAllPathComputeds st scopeLocal sigLocal modelParam modelTy paths i n compVarNames pathLocals =
+  if i < 0 || i >= n || i >= @array.len paths then ()
+  else
+    let pathKey = @array.at paths i
+    let compLocal = uiEmitPathComputed st scopeLocal sigLocal modelParam modelTy pathKey
+    let varName = "__tky_ui_cp_" ++ @int.toString i
+    let _ = @mutableMap.set st.vars varName (PLocal compLocal)
+    let _ = @mutableMap.set compVarNames pathKey varName
+    let _ = @mutableMap.set pathLocals pathKey compLocal
+    uiEmitAllPathComputeds st scopeLocal sigLocal modelParam modelTy paths (i + 1) n compVarNames pathLocals
+
+-- ---- AST Rewriting for Tracked Paths & Lexical Shadowing ----
+
+fn uiUnwrapViewArg : FnState -> @syn.Expr -> @syn.Expr with { Mut }
+fn uiUnwrapViewArg st expr =
+  match expr with
+    | @syn.EAnn inner _ _ -> uiUnwrapViewArg st inner
+    | @syn.EApp callee args _ ->
+      if @list.len args == 1 then
+        match callee with
+          | @syn.EVar q ->
+            let pid = resolvePkg st q.alias
+            if pid >= 0 && pid < @list.len st.ctx.ws.packages && (@list.at st.ctx.ws.packages pid).path == "std/quote" && q.name == "quote" then
+              uiUnwrapViewArg st (@list.at args 0)
+            else expr
+          | _ -> expr
+      else expr
+    | _ -> expr
+
+fn uiLowerComptimeViewCall : FnState -> Int -> List @syn.Expr -> String -> Int ! [IoError] with { Mut }
+fn uiLowerComptimeViewCall st uiPkgId args envVar =
+  if @list.len args < 1 then
+    raise (IoError { message = "`@ui.view` / `@ui.compileView` requires a static view lambda" })
+  else
+    let rawViewArg = uiUnwrapViewArg st (@list.at args 0)
+    let (modelParam, viewBody) =
+      match rawViewArg with
+        | @syn.ELam ps b _ ->
+          if @list.len ps == 1 then (@list.at ps 0, b)
+          else raise (IoError { message = "`@ui.view` lambda must take exactly 1 model parameter" })
+        | _ -> raise (IoError { message = "`@ui.view` requires a static view lambda `\\model -> ...`" })
+    let _ =
+      match @ui_plan.validateStaticViewExpr "view" rawViewArg with
+        | @ui_plan.PlanErr msg ->
+          raise (IoError { message = "non-static view expression rejected (zero silent fallback): " ++ msg })
+        | @ui_plan.PlanOk _ -> ()
+    let modelTy =
+      if @list.len args >= 3 then
+        match @mir_type.inferExprType (inferEnvOf st) (@list.at args 2) with
+          | @mir_type.MtApplied pid name targs ->
+            if pid == uiPkgId && name == "ReadSignal" && @list.len targs == 1 then
+              @mir_type.mirTypeToTyp st.ctx.ws (@list.at targs 0)
+            else @typ.TUnit
+          | _ -> @typ.TUnit
+      else @typ.TUnit
+    let lp = @ui_plan.buildLoweredViewPlan "view" modelParam viewBody
+    let bound = @mutableMap.new ()
+    let _ = @mutableMap.set bound modelParam 1
+    let seen = @mutableMap.new ()
+    let freeVec = @mutableArray.new ()
+    let _ = @mir_type.collectFreeExpr viewBody bound (placeMapKeysSet st.vars) seen freeVec
+    let freeNames = @mutableArray.toList freeVec
+    let capLocals = @mutableArray.new ()
+    let cVars = @mutableMap.new ()
+    let cTys = @mutableMap.new ()
+    let _ = buildCaptures st freeNames 0 (@list.len freeNames) capLocals cVars cTys
+    let _ = @mutableMap.set cVars "__tky_ui_scope" (PParam 0)
+    let _ = @mutableMap.set cVars "__tky_ui_sig" (PParam 1)
+    let imports = @map.set st.imports "__tky_ui" uiPkgId
+    let cSt = FnState {
+      ctx = st.ctx,
+      pkgId = st.pkgId,
+      imports = imports,
+      isClosure = true,
+      nextLocal = @ref.new 0,
+      stmts = @mutableArray.new (),
+      vars = cVars,
+      varTys = cTys,
+      typeEnv = @mutableMap.new (),
+      simdLocals = @mutableMap.new (),
+      paramSimdTys = []
+    }
+    let _ = emit cSt MSafepoint
+    let scopeL = allocLocal cSt
+    let _ = emit cSt (MAssignCopy scopeL (PParam 0))
+    let sigL = allocLocal cSt
+    let _ = emit cSt (MAssignCopy sigL (PParam 1))
+    let compVarNames = @mutableMap.new ()
+    let pathLocals = @mutableMap.new ()
+    let _ = uiEmitAllPathComputeds cSt scopeL sigL modelParam modelTy lp.trackedPaths 0 (@array.len lp.trackedPaths) compVarNames pathLocals
+    let nextId = @ref.new 0
+    let planExpr = @mir_ui.uiBuildPlanExpr lp modelParam compVarNames [] nextId
+    let retL = lowerExpr cSt planExpr ""
+    let csym = freshClosureSym st "tky_uiview_"
+    let _ = @mutableArray.push st.ctx.closures (MirClosureFn {
+      symbol = csym,
+      captureCount = @list.len freeNames,
+      paramCount = 2,
+      localsCount = @ref.get cSt.nextLocal,
+      body = @mutableArray.toList cSt.stmts,
+      retLocal = retL,
+      simdLocalTys = []
+    })
+    let clL = allocLocal st
+    let _ = emit st (MMakeClosure clL csym (@mutableArray.toList capLocals))
+    if @list.len args >= 3 then
+      let scopeArgL = lowerExpr st (@list.at args 1) envVar
+      let sigArgL = lowerExpr st (@list.at args 2) envVar
+      let d = allocLocal st
+      let _ = emit st (MCallClosure d clL [scopeArgL, sigArgL] envVar)
+      d
+    else if @list.len args == 2 then
+      let scopeArgL = lowerExpr st (@list.at args 1) envVar
+      let wSym = freshClosureSym st "tky_uiview_part_"
+      let wNext = @ref.new 0
+      let wStmts = @mutableArray.new ()
+      let _ = @mutableArray.push wStmts MSafepoint
+      let capCl = @ref.get wNext
+      let _ = @ref.set wNext (capCl + 1)
+      let _ = @mutableArray.push wStmts (MAssignCopy capCl (PCapture 0))
+      let capSc = @ref.get wNext
+      let _ = @ref.set wNext (capSc + 1)
+      let _ = @mutableArray.push wStmts (MAssignCopy capSc (PCapture 1))
+      let pSig = @ref.get wNext
+      let _ = @ref.set wNext (pSig + 1)
+      let _ = @mutableArray.push wStmts (MAssignCopy pSig (PParam 0))
+      let wDst = @ref.get wNext
+      let _ = @ref.set wNext (wDst + 1)
+      let _ = @mutableArray.push wStmts (MCallClosure wDst capCl [capSc, pSig] "")
+      let _ = @mutableArray.push st.ctx.closures (MirClosureFn {
+        symbol = wSym,
+        captureCount = 2,
+        paramCount = 1,
+        localsCount = @ref.get wNext,
+        body = @mutableArray.toList wStmts,
+        retLocal = wDst,
+        simdLocalTys = []
+      })
+      let d = allocLocal st
+      let _ = emit st (MMakeClosure d wSym [clL, scopeArgL])
+      d
+    else
+      clL
