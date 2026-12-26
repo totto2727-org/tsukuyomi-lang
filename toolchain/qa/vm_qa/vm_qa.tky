@@ -1,0 +1,945 @@
+-- Shared helpers and guest source generators for opt-in isolated Linux microVM QA.
+-- Migrated from scripts/e2e_vm_qa.tkyx. Never falls back to executing adversarial
+-- probes on the host OS.
+--
+-- Environment overrides:
+--   TKY_DEV_ENV                 Set to "vm" on Linux to fail closed on missing VM prereqs
+--   TKY_REQUIRE_VM_QA           Set to "1" on any OS to fail closed on missing VM prereqs
+--   TKY_REPO_ROOT               Explicit path to toolchain/ root
+--   TKY_BIN                     Explicit path to tky compiler binary
+--   TKY_VM_EROFS_PATH           Explicit path to guest nixos.erofs image
+--   SANDBOX_VM_EROFS            Secondary EROFS image path override
+--   TKY_ZIG                     Explicit path to zig binary for aarch64-linux-musl cross-builds
+--   TKY_OBJDUMP                 Explicit path to objdump / llvm-objdump binary
+--   TKY_VM_CPUS                 Guest vCPU count (default: 4)
+--   TKY_VM_MEM_MIB              Guest RAM in MiB (default: 512)
+--   TKY_VM_COMPRESS_BRIDGE_LIB  Optional aarch64-linux-musl libtky_compress_bridge.a
+
+pub(all) record VmPrereqs {
+  ready : Bool,
+  failClosed : Bool,
+  reason : String,
+  repoRoot : String,
+  tkyBin : String,
+  erofsPath : String,
+  bridgeLib : String,
+  zigBin : String,
+  objdumpBin : String,
+  cpus : Int,
+  mem : Int
+}
+
+-- ---- Fail-Closed Policy & Host Detection ----
+
+pub fn shouldFailClosedOnMissingVm : String -> String -> String -> Bool
+pub fn shouldFailClosedOnMissingVm osName devEnv requireEnv =
+  @str.trim requireEnv == "1" || (@str.trim osName == "Linux" && @str.trim devEnv == "vm")
+
+pub fn hostOsName : Unit -> String ! [IoError] with { Proc }
+pub fn hostOsName () =
+  let (rc, out, err) = @proc.capture "uname" ["-s"]
+  if rc != 0 then
+    raise (IoError { message = "uname -s failed (exit " ++ @int.toString rc ++ "): " ++ err })
+  else
+    @str.trim out
+
+pub fn hostShouldFailClosed : Unit -> Bool ! [IoError] with { Env, Proc }
+pub fn hostShouldFailClosed () =
+  let osName = hostOsName ()
+  let devEnv = @env.getOr "TKY_DEV_ENV" ""
+  let requireEnv = @env.getOr "TKY_REQUIRE_VM_QA" ""
+  shouldFailClosedOnMissingVm osName devEnv requireEnv
+
+-- ---- Path & Toolchain Resolution ----
+
+fn joinPrefix : List String -> Int -> Int -> String -> String
+fn joinPrefix parts i endIdx acc =
+  if i < 0 || i >= endIdx || i >= @list.len parts then acc
+  else
+    let part = @list.at parts i
+    let next = if i == 0 then part else acc ++ "/" ++ part
+    joinPrefix parts (i + 1) endIdx next
+
+pub fn dirnamePath : String -> String
+pub fn dirnamePath path =
+  let parts = @str.split path "/"
+  let n = @list.len parts
+  if n <= 1 then "."
+  else
+    let joined = joinPrefix parts 0 (n - 1) ""
+    if @str.len joined == 0 then
+      if @str.startsWith path "/" then "/" else "."
+    else joined
+
+fn isToolchainRoot : String -> Bool with { Fs }
+fn isToolchainRoot dir =
+  @str.len dir > 0 &&
+    @fs.exists (dir ++ "/tky.mod") &&
+    @fs.exists (dir ++ "/crates/tky-runtime/csrc/tky_rt.c")
+
+fn walkToolchainRoot : String -> Int -> String with { Fs }
+fn walkToolchainRoot dir depth =
+  if depth <= 0 || @str.len dir == 0 then ""
+  else if isToolchainRoot dir then dir
+  else if @fs.exists (dir ++ "/toolchain/tky.mod") && @fs.exists (dir ++ "/toolchain/crates/tky-runtime/csrc/tky_rt.c") then
+    dir ++ "/toolchain"
+  else
+    let next = dirnamePath dir
+    if next == dir then "" else walkToolchainRoot next (depth - 1)
+
+pub fn findToolchainRoot : Unit -> String ! [IoError] with { Fs, Env, Proc }
+pub fn findToolchainRoot () =
+  let envRoot = @str.trim (@env.getOr "TKY_REPO_ROOT" "")
+  if isToolchainRoot envRoot then envRoot
+  else
+    let (gitRc, gitOut, _) =
+      (@proc.capture "git" ["rev-parse", "--show-toplevel"])
+        |> catch
+          | IoError { message = _ } -> (1, "", "")
+    let gitTop = @str.trim gitOut
+    let gitTc = gitTop ++ "/toolchain"
+    if gitRc == 0 && @str.len gitTop > 0 && isToolchainRoot gitTc then gitTc
+    else
+      let (pwdRc, pwdOut, pwdErr) = @proc.capture "/bin/pwd" ["-P"]
+      if pwdRc != 0 then
+        raise (IoError { message = "failed to resolve working directory: " ++ pwdErr })
+      else
+        let found = walkToolchainRoot (@str.trim pwdOut) 12
+        if @str.len found == 0 then
+          raise (IoError { message = "could not locate toolchain root (set TKY_REPO_ROOT)" })
+        else found
+
+pub fn resolveFromPath : String -> String with { Proc }
+pub fn resolveFromPath toolName =
+  let (rc, out, _) =
+    (
+      @proc.capture "/bin/sh" ["-c", "command -v \"$1\"", "_", toolName]
+    ) |> catch
+      | IoError { message = _ } -> (1, "", "")
+  if rc == 0 then @str.trim out else ""
+
+pub fn resolveTkyBin : String -> String with { Fs, Env, Proc }
+pub fn resolveTkyBin repoRoot =
+  let envBin = @str.trim (@env.getOr "TKY_BIN" "")
+  if @str.len envBin > 0 && @fs.exists envBin then envBin
+  else if @fs.exists (repoRoot ++ "/_build/bin/tky") then repoRoot ++ "/_build/bin/tky"
+  else
+    let fromPath = resolveFromPath "tky"
+    if @str.len fromPath > 0 then fromPath else "tky"
+
+pub fn resolveZigBin : Unit -> String with { Fs, Env, Proc }
+pub fn resolveZigBin () =
+  let envZig = @str.trim (@env.getOr "TKY_ZIG" "")
+  if @str.len envZig > 0 then
+    if @fs.exists envZig then envZig else ""
+  else
+    resolveFromPath "zig"
+
+pub fn resolveObjdumpBin : Unit -> String with { Fs, Env, Proc }
+pub fn resolveObjdumpBin () =
+  let envBin = @str.trim (@env.getOr "TKY_OBJDUMP" "")
+  if @str.len envBin > 0 && @fs.exists envBin then
+    envBin
+  else
+    let pLlvm = resolveFromPath "llvm-objdump"
+    if @str.len pLlvm > 0 then
+      pLlvm
+    else
+      let pObj = resolveFromPath "objdump"
+      if @str.len pObj > 0 then pObj else "/usr/bin/objdump"
+
+-- Returns (found, erofsPath, skipReason). Never falls through when explicit env var is missing.
+pub fn resolveErofsPath : Unit -> (Bool, String, String) with { Fs, Env }
+pub fn resolveErofsPath () =
+  let explicitPath = @str.trim (@env.getOr "TKY_VM_EROFS_PATH" "")
+  if @str.len explicitPath > 0 then
+    if @fs.exists explicitPath then
+      (true, explicitPath, "")
+    else
+      (false, "", "TKY_VM_EROFS_PATH does not exist: " ++ explicitPath)
+  else
+    let secondaryPath = @str.trim (@env.getOr "SANDBOX_VM_EROFS" "")
+    if @str.len secondaryPath > 0 then
+      if @fs.exists secondaryPath then
+        (true, secondaryPath, "")
+      else
+        (false, "", "SANDBOX_VM_EROFS does not exist: " ++ secondaryPath)
+    else
+      match @sandbox_vm.detectHostErofs () with
+        | Some detected -> (true, detected, "")
+        | None ->
+          let homeDir = @str.trim (@env.getOr "HOME" "")
+          let cacheErofs = if @str.len homeDir > 0 then homeDir ++ "/.cache/unkernel/nixos.erofs" else ""
+          if @str.len cacheErofs > 0 && @fs.exists cacheErofs then
+            (true, cacheErofs, "")
+          else
+            (false, "", "no guest nixos.erofs image found (set TKY_VM_EROFS_PATH or SANDBOX_VM_EROFS)")
+
+pub fn resolveBridgeLib : String -> String with { Env }
+pub fn resolveBridgeLib repoRoot =
+  (@env.getOr "TKY_NATIVE_LIB_DIR" (repoRoot ++ "/_build/bridges/lib")) ++ "/libtky_unkernel_bridge.a"
+
+pub fn resolveCompressBridgeLib : Unit -> (Bool, String) with { Fs, Env }
+pub fn resolveCompressBridgeLib () =
+  let compressBridgeLib = @str.trim (@env.getOr "TKY_VM_COMPRESS_BRIDGE_LIB" "")
+  let hasCompressBridge = @str.len compressBridgeLib > 0 && @fs.exists compressBridgeLib
+  (hasCompressBridge, compressBridgeLib)
+
+-- ---- Parsing & Formatting Helpers ----
+
+fn parsePosIntLoop : String -> Int -> Int -> Int -> Int -> Int
+fn parsePosIntLoop s i n acc fallback =
+  if i >= n then
+    if acc > 0 then acc else fallback
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b >= 48 && b <= 57 then
+      parsePosIntLoop s (i + 1) n (acc * 10 + (b - 48)) fallback
+    else
+      fallback
+
+pub fn parsePosIntOr : String -> Int -> Int
+pub fn parsePosIntOr s fallback =
+  let trimmed = @str.trim s
+  let n = @str.len trimmed
+  if n == 0 then
+    fallback
+  else
+    parsePosIntLoop trimmed 0 n 0 fallback
+
+fn parseNonNegLoop : String -> Int -> Int -> Int -> Int -> Bool -> Int
+fn parseNonNegLoop s i n acc fallback seen =
+  if i >= n then
+    if seen then acc else fallback
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b >= 48 && b <= 57 then
+      parseNonNegLoop s (i + 1) n (acc * 10 + (b - 48)) fallback true
+    else fallback
+
+fn parseSignedOr : String -> Int -> Int
+fn parseSignedOr s fallback =
+  let n = @str.len s
+  if n == 0 then fallback
+  else if @str.at s 0 == 45 && n > 1 then
+    let v = parseNonNegLoop (@str.sliceAt s 1 n) 0 (n - 1) 0 (-1) false
+    if v < 0 then fallback else 0 - v
+  else
+    parseNonNegLoop s 0 n 0 fallback false
+
+fn parseVmExitLoop : List String -> Int -> Int -> Int -> Int
+fn parseVmExitLoop lines i n acc =
+  if i >= n then acc
+  else
+    let line = @str.trim (@list.getOr lines i "")
+    let next =
+      if @str.startsWith line "__VM_EXIT_CODE__=" then
+        parseSignedOr (@str.sliceClamped line 17 (@str.len line)) acc
+      else acc
+    parseVmExitLoop lines (i + 1) n next
+
+pub fn parseVmExitCode : String -> Int
+pub fn parseVmExitCode stdout =
+  let lines = @str.split stdout "\n"
+  parseVmExitLoop lines 0 (@list.len lines) (-999)
+
+fn stripVmExitLoop : List String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn stripVmExitLoop lines i n buf =
+  if i >= n then ()
+  else
+    let line = @list.getOr lines i ""
+    let _ =
+      if @str.startsWith (@str.trim line) "__VM_EXIT_CODE__=" then ()
+      else
+        let _ = @mutableBuffer.pushStr buf line
+        if i + 1 < n then @mutableBuffer.pushByte buf 10 else ()
+    stripVmExitLoop lines (i + 1) n buf
+
+pub fn stripVmExitMarker : String -> String
+pub fn stripVmExitMarker stdout =
+  @mut.withLocalMut (\() ->
+    let lines = @str.split stdout "\n"
+    let buf = @mutableBuffer.new ()
+    let _ = stripVmExitLoop lines 0 (@list.len lines) buf
+    @mutableBuffer.toString buf)
+
+-- ---- Process, Package & Cross-Build Helpers ----
+
+pub fn runChecked : String -> List String -> String -> (String, String) ! [IoError] with { Proc }
+pub fn runChecked prog args label =
+  let (rc, out, err) = @proc.capture prog args
+  if rc != 0 then
+    raise (IoError {
+      message = label ++ " failed (exit " ++ @int.toString rc ++ "):\nstdout:\n" ++ out ++ "\nstderr:\n" ++ err
+    })
+  else if @str.contains err "PERCEUS RC LEAK" then
+    raise (IoError {
+      message = label ++ " reported Perceus RC leak:\n" ++ err
+    })
+  else
+    (out, err)
+
+pub fn runTkyChecked : String -> String -> List String -> String -> (String, String) ! [IoError] with { Fs, Env, Proc }
+pub fn runTkyChecked repoRoot tkyBin args label =
+  let envStd = @str.trim (@env.getOr "TKY_STD_DIR" "")
+  let bridges = @env.getOr "TKY_IBEX_BRIDGE_DIR" (repoRoot ++ "/_build/bridges")
+  let eStd = if @str.len envStd == 0 then ["TKY_STD_DIR=" ++ repoRoot ++ "/std"] else []
+  let rtInc = bridges ++ "/include"
+  let rtLib = bridges ++ "/lib/libtky_rt.a"
+  let natLib = bridges ++ "/lib"
+  let eInc =
+    if @str.len (@str.trim (@env.getOr "TKY_RT_INCLUDE_DIR" "")) == 0 && @fs.exists rtInc then
+      ["TKY_RT_INCLUDE_DIR=" ++ rtInc]
+    else []
+  let eLib =
+    if @str.len (@str.trim (@env.getOr "TKY_RT_LIB_PATH" "")) == 0 && @fs.exists rtLib then
+      ["TKY_RT_LIB_PATH=" ++ rtLib]
+    else []
+  let eNat =
+    if @str.len (@str.trim (@env.getOr "TKY_NATIVE_LIB_DIR" "")) == 0 && @fs.exists natLib then
+      ["TKY_NATIVE_LIB_DIR=" ++ natLib]
+    else []
+  let envPrefix =
+    @array.concat
+      (@array.concat (@array.fromList eStd) (@array.fromList eInc))
+      (@array.concat (@array.fromList eLib) (@array.fromList eNat))
+  if @array.len envPrefix == 0 then
+    runChecked tkyBin args label
+  else
+    let fullArgs =
+      @array.toList (
+        @array.concat
+          envPrefix
+          (@array.concat (@array.fromList [tkyBin]) (@array.fromList args))
+      )
+    runChecked "/usr/bin/env" fullArgs label
+
+pub fn writePkg : String -> String -> String -> Unit ! [IoError] with { Fs }
+pub fn writePkg dir modName mainSrc =
+  let _ = @fs.mkdirAll dir
+  let _ = @fs.writeFile (dir ++ "/tky.mod") ("module \"" ++ modName ++ "\"\nversion \"0.1.0\"\n")
+  let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+  @fs.writeFile (dir ++ "/main.tky") mainSrc
+
+fn pushUploads : List String -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn pushUploads xs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out "--upload"
+    let _ = @mutableArray.push out (@list.getOr xs i "")
+    pushUploads xs (i + 1) n out
+
+pub fn compileArm64C :
+  String -> String -> String -> String -> String -> String -> Bool -> String ->
+  Unit ! [IoError] with { Proc, Mut }
+pub fn compileArm64C zigBin rtDir optFlag extraFlags emC outBin withUbsan label =
+  let flags : MutableArray String = @mutableArray.new ()
+  let _ = @mutableArray.push flags "cc"
+  let _ = @mutableArray.push flags "-target"
+  let _ = @mutableArray.push flags "aarch64-linux-musl"
+  let _ = @mutableArray.push flags "-std=c11"
+  let _ = @mutableArray.push flags "-static"
+  let _ = @mutableArray.push flags optFlag
+  let _ =
+    if withUbsan then
+      let _ = @mutableArray.push flags "-fsanitize=undefined"
+      let _ = @mutableArray.push flags "-fno-sanitize-recover=all"
+      @mutableArray.push flags "-DTKY_RT_STATS=1"
+    else
+      @mutableArray.push flags "-DTKY_RT_STATS=1"
+  let _ = @mutableArray.push flags "-I"
+  let _ = @mutableArray.push flags rtDir
+  let _ = @mutableArray.push flags emC
+  let _ = @mutableArray.push flags (rtDir ++ "/tky_rt.c")
+  let _ = @mutableArray.push flags (rtDir ++ "/tky_ctx_switch.S")
+  let _ = if @str.len extraFlags > 0 then @mutableArray.push flags extraFlags else ()
+  let _ = @mutableArray.push flags "-lpthread"
+  let _ = @mutableArray.push flags "-lm"
+  let _ = @mutableArray.push flags "-o"
+  let _ = @mutableArray.push flags outBin
+  let _ = runChecked zigBin (@mutableArray.toList flags) label
+  ()
+
+-- Runs a compiled guest binary inside the isolated VM.
+-- Returns (skipped, vmExitCode, cleanStdout, stderr).
+pub fn execInVm :
+  String -> String -> Int -> Int -> List String -> String ->
+  (Bool, Int, String, String) ! [IoError] with { Proc, Mut }
+pub fn execInVm vmRunnerBin erofs cpus mem uploads guestCmd =
+  let args : MutableArray String = @mutableArray.new ()
+  let _ = @mutableArray.push args "--erofs"
+  let _ = @mutableArray.push args erofs
+  let _ = @mutableArray.push args "--cpus"
+  let _ = @mutableArray.push args (@int.toString cpus)
+  let _ = @mutableArray.push args "--mem"
+  let _ = @mutableArray.push args (@int.toString mem)
+  let _ = @mutableArray.push args "--timeout-ms"
+  let _ = @mutableArray.push args "60000"
+  let _ = pushUploads uploads 0 (@list.len uploads) args
+  let _ = @mutableArray.push args "--"
+  let _ = @mutableArray.push args "/bin/sh"
+  let _ = @mutableArray.push args "-c"
+  let _ = @mutableArray.push args ("ulimit -c 0; " ++ guestCmd)
+  let (rc, out, err) = @proc.capture vmRunnerBin (@mutableArray.toList args)
+  if @str.contains out "__VM_PREPARE_SKIP__=" then
+    (true, 42, out, err)
+  else if rc != 0 then
+    raise (IoError {
+      message = "vm_runner invocation failed (exit " ++ @int.toString rc ++ "):\nstdout:\n" ++ out ++ "\nstderr:\n" ++ err
+    })
+  else
+    let vmCode = parseVmExitCode out
+    (false, vmCode, stripVmExitMarker out, err)
+
+pub fn checkOverflowMode :
+  String -> String -> Int -> Int -> String -> String -> Bool -> String ->
+  Unit ! [IoError] with { Proc, Mut }
+pub fn checkOverflowMode runnerBin erofsPath cpus mem ovBin mode expectZero marker =
+  let (_, code, out, err) =
+    execInVm runnerBin erofsPath cpus mem [ovBin ++ ":/tmp/ov:493"] ("UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 /tmp/ov " ++ mode)
+  if expectZero then
+    if code != 0 || not (@str.contains out marker) then
+      raise (IoError { message = "probe 6 mode " ++ mode ++ " failed (exit " ++ @int.toString code ++ "): " ++ out ++ "\n" ++ err })
+    else ()
+  else
+    if code == 0 || @str.contains out marker then
+      raise (IoError { message = "probe 6 mode " ++ mode ++ " did not fail closed (exit " ++ @int.toString code ++ "): " ++ out ++ "\n" ++ err })
+    else ()
+
+-- ---- Verbatim Guest Probe & Runner Source Generators (from scripts/e2e_vm_qa.tkyx) ----
+
+pub fn buildVmRunnerSource : String -> String -> String
+pub fn buildVmRunnerSource erofsPath cacheDir =
+  "-- Ephemeral isolated-VM runner generated by scripts/e2e_vm_qa.tkyx.\n"
+    ++ "fn parseIntLoop : String -> Int -> Int -> Int -> Int\n"
+    ++ "fn parseIntLoop s i n acc =\n"
+    ++ "  if i >= n then acc\n"
+    ++ "  else\n"
+    ++ "    let b = @str.byteAtOr s i (-1)\n"
+    ++ "    if b >= 48 && b <= 57 then\n"
+    ++ "      parseIntLoop s (i + 1) n (acc * 10 + (b - 48))\n"
+    ++ "    else acc\n\n"
+    ++ "fn parseIntOr : String -> Int -> Int\n"
+    ++ "fn parseIntOr s def =\n"
+    ++ "  if @str.len s == 0 then def else parseIntLoop s 0 (@str.len s) 0\n\n"
+    ++ "fn collectCmd : Array String -> Int -> Int -> MutableArray String -> Unit with { Mut }\n"
+    ++ "fn collectCmd arr i n out =\n"
+    ++ "  if i < 0 || i >= n || i >= @array.len arr then ()\n"
+    ++ "  else\n"
+    ++ "    let _ = @mutableArray.push out (@array.at arr i)\n"
+    ++ "    collectCmd arr (i + 1) n out\n\n"
+    ++ "fn parseArgs :\n"
+    ++ "  Array String -> Int -> Int -> String -> Int -> Int -> Int ->\n"
+    ++ "  MutableArray String -> MutableArray String -> MutableArray Int ->\n"
+    ++ "  (String, Int, Int, Int, List String) with { Mut }\n"
+    ++ "fn parseArgs arr i n erofs cpus mem timeoutMs upHosts upGuests upModes =\n"
+    ++ "  if i < 0 || i >= n || i >= @array.len arr then (erofs, cpus, mem, timeoutMs, [])\n"
+    ++ "  else\n"
+    ++ "    let a = @array.at arr i\n"
+    ++ "    if a == \"--\" then\n"
+    ++ "      let out = @mutableArray.new ()\n"
+    ++ "      let _ = collectCmd arr (i + 1) n out\n"
+    ++ "      (erofs, cpus, mem, timeoutMs, @mutableArray.toList out)\n"
+    ++ "    else if a == \"--erofs\" && i + 1 < @array.len arr then\n"
+    ++ "      parseArgs arr (i + 2) n (@array.at arr (i + 1)) cpus mem timeoutMs upHosts upGuests upModes\n"
+    ++ "    else if a == \"--cpus\" && i + 1 < @array.len arr then\n"
+    ++ "      parseArgs arr (i + 2) n erofs (parseIntOr (@array.at arr (i + 1)) cpus) mem timeoutMs upHosts upGuests upModes\n"
+    ++ "    else if a == \"--mem\" && i + 1 < @array.len arr then\n"
+    ++ "      parseArgs arr (i + 2) n erofs cpus (parseIntOr (@array.at arr (i + 1)) mem) timeoutMs upHosts upGuests upModes\n"
+    ++ "    else if a == \"--timeout-ms\" && i + 1 < @array.len arr then\n"
+    ++ "      parseArgs arr (i + 2) n erofs cpus mem (parseIntOr (@array.at arr (i + 1)) timeoutMs) upHosts upGuests upModes\n"
+    ++ "    else if a == \"--upload\" && i + 1 < @array.len arr then\n"
+    ++ "      let parts = @array.fromList (@str.split (@array.at arr (i + 1)) \":\")\n"
+    ++ "      let plen = @array.len parts\n"
+    ++ "      let _ =\n"
+    ++ "        if plen >= 2 then\n"
+    ++ "          let m = if plen >= 3 then parseIntOr (@array.at parts 2) 493 else 493\n"
+    ++ "          let _ = @mutableArray.push upHosts (@array.at parts 0)\n"
+    ++ "          let _ = @mutableArray.push upGuests (@array.at parts 1)\n"
+    ++ "          @mutableArray.push upModes m\n"
+    ++ "        else ()\n"
+    ++ "      parseArgs arr (i + 2) n erofs cpus mem timeoutMs upHosts upGuests upModes\n"
+    ++ "    else\n"
+    ++ "      let out = @mutableArray.new ()\n"
+    ++ "      let _ = collectCmd arr i n out\n"
+    ++ "      (erofs, cpus, mem, timeoutMs, @mutableArray.toList out)\n\n"
+    ++ "fn uploadLoop : Int -> Array String -> Array String -> Array Int -> Int -> Int -> Unit ! [@sandbox.SandboxError] with { Ffi, Fs }\n"
+    ++ "fn uploadLoop vmId hosts guests modes i n =\n"
+    ++ "  if i >= n then ()\n"
+    ++ "  else if i < 0 || i >= @array.len hosts || i >= @array.len guests || i >= @array.len modes then\n"
+    ++ "    raise (@sandbox.SandboxError { code = \"bad_upload\", message = \"missing upload argument\" })\n"
+    ++ "  else\n"
+    ++ "    let h = @array.at hosts i\n"
+    ++ "    let g = @array.at guests i\n"
+    ++ "    let m = @array.at modes i\n"
+    ++ "    let _ =\n"
+    ++ "      @sandbox_vm.vmWriteHostFile vmId g h m\n"
+    ++ "        |> catch\n"
+    ++ "          | @sandbox.SandboxError { code = _, message } ->\n"
+    ++ "            raise (@sandbox.SandboxError { code = \"upload_failed\", message = h ++ \" -> \" ++ g ++ \": \" ++ message })\n"
+    ++ "    uploadLoop vmId hosts guests modes (i + 1) n\n\n"
+    ++ "fn runInVm : Unit -> Int ! [@sandbox.SandboxError] with { Env, Io, Ffi, Fs, Proc, Mut }\n"
+    ++ "fn runInVm () =\n"
+    ++ "  let argv = @array.fromList (@env.args ())\n"
+    ++ "  let upHosts = @mutableArray.new ()\n"
+    ++ "  let upGuests = @mutableArray.new ()\n"
+    ++ "  let upModes = @mutableArray.new ()\n"
+    ++ "  let (erofs, cpus, mem, timeoutMs, cmdArgs) =\n"
+    ++ "    parseArgs argv 0 (@array.len argv) \"" ++ erofsPath ++ "\" 4 512 60000 upHosts upGuests upModes\n"
+    ++ "  let opts = @sandbox_vm.SandboxVmOptions {\n"
+    ++ "    ukDistroFile = Some erofs,\n"
+    ++ "    ukFlakeRef = @sandbox_vm.defaultFlakeRef (),\n"
+    ++ "    ukFlakeAttr = @sandbox_vm.defaultFlakeAttr (),\n"
+    ++ "    ukCacheDir = Some \"" ++ cacheDir ++ "\",\n"
+    ++ "    ukMemoryMib = mem,\n"
+    ++ "    ukCpus = cpus,\n"
+    ++ "    ukDefaultUser = \"root\",\n"
+    ++ "    ukDefaultHome = \"/root\",\n"
+    ++ "    ukOffline = true\n"
+    ++ "  }\n"
+    ++ "  let snapOpt =\n"
+    ++ "    (\n"
+    ++ "      Some (@sandbox_vm.prepareSnapshot opts)\n"
+    ++ "    ) |> catch\n"
+    ++ "      | @sandbox.SandboxError { code, message } ->\n"
+    ++ "        let _ = @io.println (\"__VM_PREPARE_SKIP__=\" ++ code ++ \": \" ++ message)\n"
+    ++ "        None\n"
+    ++ "  match snapOpt with\n"
+    ++ "    | None -> 42\n"
+    ++ "    | Some snap ->\n"
+    ++ "      let vm = @sandbox_vm.cloneVm snap.snapId\n"
+    ++ "      let hostsArr = @mutableArray.toArray upHosts\n"
+    ++ "      let guestsArr = @mutableArray.toArray upGuests\n"
+    ++ "      let modesArr = @mutableArray.toArray upModes\n"
+    ++ "      let _ =\n"
+    ++ "        (\n"
+    ++ "          let _ = uploadLoop vm.clonedVmId hostsArr guestsArr modesArr 0 (@array.len hostsArr)\n"
+    ++ "          let cmd =\n"
+    ++ "            @sandbox.command cmdArgs\n"
+    ++ "              |> @sandbox.withUser \"root\"\n"
+    ++ "              |> @sandbox.withTimeoutMs timeoutMs\n"
+    ++ "          let res = @sandbox_vm.vmExec vm.clonedVmId cmd\n"
+    ++ "          let _ = if @str.len res.stdout > 0 then @io.print res.stdout else ()\n"
+    ++ "          let _ = if @str.len res.stderr > 0 then @io.eprintln res.stderr else ()\n"
+    ++ "          let _ = @io.println (\"__VM_EXIT_CODE__=\" ++ @int.toString res.exitCode)\n"
+    ++ "          let _ = @sandbox_vm.destroyVm vm.clonedVmId\n"
+    ++ "          @sandbox_vm.freeSnapshot snap.snapId\n"
+    ++ "        ) |> catch\n"
+    ++ "          | @sandbox.SandboxError { code, message } ->\n"
+    ++ "            let _ = @sandbox_vm.destroyVm vm.clonedVmId\n"
+    ++ "            let _ = @sandbox_vm.freeSnapshot snap.snapId\n"
+    ++ "            raise (@sandbox.SandboxError { code = code, message = message })\n"
+    ++ "      0\n\n"
+    ++ "pub fn main () =\n"
+    ++ "  let code =\n"
+    ++ "    runInVm ()\n"
+    ++ "      |> catch\n"
+    ++ "        | @sandbox.SandboxError { code, message } ->\n"
+    ++ "          let _ = @io.eprintln (\"vm_runner error [\" ++ code ++ \"]: \" ++ message)\n"
+    ++ "          1\n"
+    ++ "  if code == 42 then\n"
+    ++ "    @io.println \"__VM_PREPARE_EXIT_42__\"\n"
+    ++ "  else if code != 0 then\n"
+    ++ "    @sys.exit 1\n"
+    ++ "  else ()\n"
+
+pub fn differentialProbeSource : Unit -> String
+pub fn differentialProbeSource () =
+  "-- Differential soundness probe: C11 -O0 vs C11 -O3 vs C11 -O3+UBSan.\n"
+    ++ "fn tailSum : Int -> Int -> Int\n"
+    ++ "fn tailSum n acc =\n"
+    ++ "  if n <= 0 then acc\n"
+    ++ "  else tailSum (n - 1) (acc + n)\n\n"
+    ++ "fn wrapArith : Int -> Int -> Int\n"
+    ++ "fn wrapArith a b =\n"
+    ++ "  let s1 = a + b\n"
+    ++ "  let s2 = s1 - 1\n"
+    ++ "  let s3 = a * 2\n"
+    ++ "  let s4 = -s1\n"
+    ++ "  s1 + s2 + s3 + s4\n\n"
+    ++ "pub fn main () =\n"
+    ++ "  let maxI64 = 9223372036854775807\n"
+    ++ "  let minI64 = -9223372036854775807 - 1\n"
+    ++ "  let _ = @io.println (\"ADD_WRAP=\" ++ @int.toString (maxI64 + 1))\n"
+    ++ "  let _ = @io.println (\"SUB_WRAP=\" ++ @int.toString (minI64 - 1))\n"
+    ++ "  let _ = @io.println (\"NEG_MIN=\" ++ @int.toString (-minI64))\n"
+    ++ "  let _ = @io.println (\"MUL_WRAP=\" ++ @int.toString (maxI64 * 2))\n"
+    ++ "  let _ = @io.println (if @option.isNone (@int.checkedMod minI64 (-1)) then \"MOD_MIN_NEG1=None\" else \"unexpected remainder\")\n"
+    ++ "  let _ = @io.println (\"WRAP_FN=\" ++ @int.toString (wrapArith maxI64 1))\n"
+    ++ "  let _ = @io.println (\"TAIL_SUM=\" ++ @int.toString (tailSum 10000 0))\n"
+    ++ "  let arr = @array.fromList [10, 20, 30]\n"
+    ++ "  let _ = @io.println (\"ARR_OOB_NEG=\" ++ @int.toString (@array.len (@array.sliceClamped arr minI64 2)))\n"
+    ++ "  let _ = @io.println (\"ARR_OOB_POS=\" ++ @int.toString (@array.len (@array.sliceClamped arr 1 maxI64)))\n"
+    ++ "  @io.println \"DIFF_OK\"\n"
+
+pub fn runtimeStressSource : Unit -> String
+pub fn runtimeStressSource () =
+  "-- 48-Fiber migration stress, COW aliasing, parallel cancellation, and boundary extremes.\n"
+    ++ "type Tree =\n"
+    ++ "  | Leaf Int\n"
+    ++ "  | Node Tree Tree\n\n"
+    ++ "error Boom { msg : String }\n\n"
+    ++ "fn makeTree : Int -> Int -> Tree\n"
+    ++ "fn makeTree depth seed =\n"
+    ++ "  if depth <= 0 then Leaf seed\n"
+    ++ "  else Node (makeTree (depth - 1) (seed * 2 + 1)) (makeTree (depth - 1) (seed * 2 + 2))\n\n"
+    ++ "fn sumTree : Tree -> Int\n"
+    ++ "fn sumTree t =\n"
+    ++ "  match t with\n"
+    ++ "    | Leaf n -> n\n"
+    ++ "    | Node l r -> sumTree l + sumTree r\n\n"
+    ++ "fn churnLoop : Int -> Int -> Int -> Int with { Clock }\n"
+    ++ "fn churnLoop id iter acc =\n"
+    ++ "  if iter <= 0 then acc\n"
+    ++ "  else\n"
+    ++ "    let t = makeTree 4 (id + iter)\n"
+    ++ "    let s = \"fiber-\" ++ @int.toString id ++ \"-\" ++ @int.toString iter\n"
+    ++ "    let _ = @clock.sleepMs 0\n"
+    ++ "    let v = sumTree t + @str.len s\n"
+    ++ "    churnLoop id (iter - 1) (acc + v)\n\n"
+    ++ "fn spawnChurnFibers : Int -> Int -> MutableArray (Fiber Int) -> Unit with { Clock, Async, Mut }\n"
+    ++ "fn spawnChurnFibers i n out =\n"
+    ++ "  if i >= n then ()\n"
+    ++ "  else\n"
+    ++ "    let f = @fiber.fork (\\() -> churnLoop i 120 0)\n"
+    ++ "    let _ = @mutableArray.push out f\n"
+    ++ "    spawnChurnFibers (i + 1) n out\n\n"
+    ++ "fn joinAllSum : Array (Fiber Int) -> Int -> Int -> Int -> Int with { Async }\n"
+    ++ "fn joinAllSum arr i n acc =\n"
+    ++ "  if i < 0 || i >= n || i >= @array.len arr then acc\n"
+    ++ "  else\n"
+    ++ "    let v = @fiber.join (@array.at arr i)\n"
+    ++ "    joinAllSum arr (i + 1) n (acc + v)\n\n"
+    ++ "fn testCowAliasing : Unit -> Unit with { Io, Mut }\n"
+    ++ "fn testCowAliasing () =\n"
+    ++ "  let m = @mutableArray.new ()\n"
+    ++ "  let _ = @mutableArray.push m 10\n"
+    ++ "  let _ = @mutableArray.push m 20\n"
+    ++ "  let a = @mutableArray.toArray m\n"
+    ++ "  let _ = @mutableArray.push m 30\n"
+    ++ "  let _ = @mutableArray.set m 0 999\n"
+    ++ "  let _ = @io.println (\"COW_MUT_ARR_LEN=\" ++ @int.toString (@mutableArray.len m) ++ \" ARR_LEN=\" ++ @int.toString (@array.len a) ++ \" ARR0=\" ++ @int.toString (@array.getOr a 0 (-1)) ++ \" MUT0=\" ++ @int.toString (@mutableArray.getOr m 0 (-1)))\n"
+    ++ "  let mm = @mutableMap.new ()\n"
+    ++ "  let _ = @mutableMap.set mm \"k1\" 1\n"
+    ++ "  let mp = @mutableMap.toMap mm\n"
+    ++ "  let _ = @mutableMap.set mm \"k1\" 2\n"
+    ++ "  let _ = @mutableMap.set mm \"k2\" 3\n"
+    ++ "  let _ = @io.println (\"COW_MUT_MAP_LEN=\" ++ @int.toString (@mutableMap.len mm) ++ \" MAP_LEN=\" ++ @int.toString (@map.len mp) ++ \" MAP_K1=\" ++ @int.toString (@map.getOr mp \"k1\" (-1)) ++ \" MUT_K1=\" ++ @int.toString (@mutableMap.getOr mm \"k1\" (-1)))\n"
+    ++ "  let ms = @mutableSet.new ()\n"
+    ++ "  let _ = @mutableSet.add ms \"x\"\n"
+    ++ "  let st = @mutableSet.toSet ms\n"
+    ++ "  let _ = @mutableSet.add ms \"y\"\n"
+    ++ "  @io.println (\"COW_MUT_SET_LEN=\" ++ @int.toString (@mutableSet.len ms) ++ \" SET_LEN=\" ++ @int.toString (@set.len st))\n\n"
+    ++ "fn testParallelArrays : Unit -> Unit with { Io, Async }\n"
+    ++ "fn testParallelArrays () =\n"
+    ++ "  let arr = @array.parallelFill 2048 (\\i -> makeTree 3 i)\n"
+    ++ "  let mapped = @array.parallelMap (\\t -> sumTree t) arr\n"
+    ++ "  let withIdx = @array.parallelMapWithIndex (\\i v -> i + v) mapped\n"
+    ++ "  let _ = @io.println (\"PAR_OK_LEN=\" ++ @int.toString (@array.len withIdx) ++ \" LAST=\" ++ @int.toString (@array.getOr withIdx 2047 (-1)))\n"
+    ++ "  let caught =\n"
+    ++ "    (\n"
+    ++ "      let _ = @array.parallelFillChunked 64 2048 (\\i ->\n"
+    ++ "        if i == 777 then raise (Boom { msg = \"mid-chunk-boom\" })\n"
+    ++ "        else makeTree 2 i\n"
+    ++ "      )\n"
+    ++ "      \"no-error\"\n"
+    ++ "    ) |> catch\n"
+    ++ "      | Boom { msg } -> msg\n"
+    ++ "  @io.println (\"PAR_CANCEL_CAUGHT=\" ++ caught)\n\n"
+    ++ "fn testBoundaryExtremes : Unit -> Unit with { Io, Mut }\n"
+    ++ "fn testBoundaryExtremes () =\n"
+    ++ "  let empty = @array.empty ()\n"
+    ++ "  let _ = @io.println (\"ARR_EMPTY_SLICE=\" ++ @int.toString (@array.len (@array.sliceClamped empty (-100) 100)))\n"
+    ++ "  let _ = @io.println (\"STR_NEG_SLICE=\" ++ @int.toString (@str.len (@str.sliceClamped \"abc\" (-9223372036854775807) 9223372036854775807)))\n"
+    ++ "  let mb = @mutableBuffer.new ()\n"
+    ++ "  let _ = @io.println (\"BUF_EMPTY_TO_STR=\" ++ @int.toString (@str.len (@mutableBuffer.toString mb)))\n"
+    ++ "  @io.println \"BOUNDARY_OK\"\n\n"
+    ++ "pub fn main () =\n"
+    ++ "  let _ = testCowAliasing ()\n"
+    ++ "  let _ = testParallelArrays ()\n"
+    ++ "  let _ = testBoundaryExtremes ()\n"
+    ++ "  let fibers = @mutableArray.new ()\n"
+    ++ "  let _ = spawnChurnFibers 0 48 fibers\n"
+    ++ "  let total = joinAllSum (@mutableArray.toArray fibers) 0 48 0\n"
+    ++ "  @io.println (\"CHURN_TOTAL=\" ++ @int.toString total)\n"
+
+pub fn stackOverflowSource : Unit -> String
+pub fn stackOverflowSource () =
+  "-- Non-tail recursion on a 2 MiB Fiber stack with PROT_NONE guard page (must SIGSEGV / exit 139).\n"
+    ++ "fn blowStack : Int -> Int\n"
+    ++ "fn blowStack n =\n"
+    ++ "  if n <= 0 then 1\n"
+    ++ "  else\n"
+    ++ "    let a = blowStack (n - 1)\n"
+    ++ "    let b = n * 3 + 1\n"
+    ++ "    a + b\n\n"
+    ++ "pub fn main () =\n"
+    ++ "  let f = @fiber.fork (\\() -> blowStack 500000)\n"
+    ++ "  let r = @fiber.join f\n"
+    ++ "  @io.println (\"UNEXPECTED_SURVIVED:\" ++ @int.toString r)\n"
+
+pub fn stdlibAdversarialSource : Bool -> String
+pub fn stdlibAdversarialSource includeCompress =
+  let compressChecks =
+    if includeCompress then
+      "  let bigZeros = @mutableBuffer.new ()\n"
+        ++ "  let chunk64 = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n"
+        ++ "  let _ = repeatStr chunk64 4096 bigZeros\n"
+        ++ "  let gz =\n"
+        ++ "    match @compress.compressBuf @compress.Gzip bigZeros with\n"
+        ++ "      | Ok b -> b\n"
+        ++ "      | Err _ -> @mutableBuffer.new ()\n"
+        ++ "  let _ = @io.println (\"GZIP_BOMB_COMPRESSED_BYTES=\" ++ @int.toString (@mutableBuffer.len gz))\n"
+        ++ "  let _ =\n"
+        ++ "    match @compress.decompressBufWithLimit @compress.Gzip gz 65536 with\n"
+        ++ "      | Ok out -> @io.println (\"GZIP_BOMB_CAP=VULN_ACCEPTED:\" ++ @int.toString (@mutableBuffer.len out))\n"
+        ++ "      | Err _ -> @io.println \"GZIP_BOMB_CAP=REJECTED\"\n"
+        ++ "  let zst =\n"
+        ++ "    match @compress.compressBuf @compress.Zstd bigZeros with\n"
+        ++ "      | Ok b -> b\n"
+        ++ "      | Err _ -> @mutableBuffer.new ()\n"
+        ++ "  let _ =\n"
+        ++ "    match @compress.decompressBufWithLimit @compress.Zstd zst 65536 with\n"
+        ++ "      | Ok out -> @io.println (\"ZSTD_BOMB_CAP=VULN_ACCEPTED:\" ++ @int.toString (@mutableBuffer.len out))\n"
+        ++ "      | Err _ -> @io.println \"ZSTD_BOMB_CAP=REJECTED\"\n"
+        ++ "  let br =\n"
+        ++ "    match @compress.compressBuf @compress.Brotli bigZeros with\n"
+        ++ "      | Ok b -> b\n"
+        ++ "      | Err _ -> @mutableBuffer.new ()\n"
+        ++ "  let _ =\n"
+        ++ "    match @compress.decompressBufWithLimit @compress.Brotli br 65536 with\n"
+        ++ "      | Ok out -> @io.println (\"BROTLI_BOMB_CAP=VULN_ACCEPTED:\" ++ @int.toString (@mutableBuffer.len out))\n"
+        ++ "      | Err _ -> @io.println \"BROTLI_BOMB_CAP=REJECTED\"\n"
+    else
+      ""
+  "-- Adversarial inputs against std/yaml, std/xml, std/json, std/toml, std/compress, std/http_native.\n"
+    ++ "fn repeatStr : String -> Int -> MutableBuffer -> Unit with { Mut }\n"
+    ++ "fn repeatStr s n buf =\n"
+    ++ "  if n <= 0 then ()\n"
+    ++ "  else\n"
+    ++ "    let _ = @mutableBuffer.pushStr buf s\n"
+    ++ "    repeatStr s (n - 1) buf\n\n"
+    ++ "fn makeDeepJson : Int -> String with { Mut }\n"
+    ++ "fn makeDeepJson d =\n"
+    ++ "  let buf = @mutableBuffer.new ()\n"
+    ++ "  let _ = repeatStr \"[\" d buf\n"
+    ++ "  let _ = @mutableBuffer.pushStr buf \"1\"\n"
+    ++ "  let _ = repeatStr \"]\" d buf\n"
+    ++ "  @mutableBuffer.toString buf\n\n"
+    ++ "fn makeDeepToml : Int -> String with { Mut }\n"
+    ++ "fn makeDeepToml d =\n"
+    ++ "  let buf = @mutableBuffer.new ()\n"
+    ++ "  let _ = @mutableBuffer.pushStr buf \"a = \"\n"
+    ++ "  let _ = repeatStr \"[\" d buf\n"
+    ++ "  let _ = @mutableBuffer.pushStr buf \"1\"\n"
+    ++ "  let _ = repeatStr \"]\" d buf\n"
+    ++ "  @mutableBuffer.toString buf\n\n"
+    ++ "fn makeDeepXml : Int -> String with { Mut }\n"
+    ++ "fn makeDeepXml d =\n"
+    ++ "  let buf = @mutableBuffer.new ()\n"
+    ++ "  let _ = repeatStr \"<a>\" d buf\n"
+    ++ "  let _ = @mutableBuffer.pushStr buf \"x\"\n"
+    ++ "  let _ = repeatStr \"</a>\" d buf\n"
+    ++ "  @mutableBuffer.toString buf\n\n"
+    ++ "pub fn main () =\n"
+    ++ "  let yamlBomb =\n"
+    ++ "    \"a: &a [1, 1, 1, 1, 1, 1, 1, 1, 1, 1]\\n\"\n"
+    ++ "      ++ \"b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\\n\"\n"
+    ++ "      ++ \"c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\\n\"\n"
+    ++ "      ++ \"d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\\n\"\n"
+    ++ "      ++ \"e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]\\n\"\n"
+    ++ "      ++ \"f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e, *e]\\n\"\n"
+    ++ "      ++ \"g: &g [*f, *f, *f, *f, *f, *f, *f, *f, *f, *f]\\n\"\n"
+    ++ "      ++ \"h: &h [*g, *g, *g, *g, *g, *g, *g, *g, *g, *g]\\n\"\n"
+    ++ "  let yamlRes =\n"
+    ++ "    (\n"
+    ++ "      let _ = @yaml.parse yamlBomb\n"
+    ++ "      \"VULN_ACCEPTED\"\n"
+    ++ "    ) |> catch\n"
+    ++ "      | @yaml.YamlError { kind = _, line = _, col = _, message } -> \"REJECTED:\" ++ message\n"
+    ++ "  let _ = @io.println (\"YAML_BOMB=\" ++ yamlRes)\n"
+    ++ "  let xmlRes =\n"
+    ++ "    (\n"
+    ++ "      let _ = @xml.parse (makeDeepXml 200)\n"
+    ++ "      \"VULN_ACCEPTED\"\n"
+    ++ "    ) |> catch\n"
+    ++ "      | @xml.XmlError { kind = _, offset = _, message } -> \"REJECTED:\" ++ message\n"
+    ++ "  let _ = @io.println (\"XML_DEEP=\" ++ xmlRes)\n"
+    ++ "  let jsonRes =\n"
+    ++ "    match @json.parse (makeDeepJson 500) with\n"
+    ++ "      | Ok _ -> \"VULN_ACCEPTED\"\n"
+    ++ "      | Err msg -> \"REJECTED:\" ++ msg\n"
+    ++ "  let _ = @io.println (\"JSON_DEEP_500=\" ++ jsonRes)\n"
+    ++ "  let tomlRes =\n"
+    ++ "    match @toml.parse (makeDeepToml 500) with\n"
+    ++ "      | Ok _ -> \"VULN_ACCEPTED\"\n"
+    ++ "      | Err _ -> \"REJECTED\"\n"
+    ++ "  let _ = @io.println (\"TOML_DEEP_500=\" ++ tomlRes)\n"
+    ++ compressChecks
+    ++ "  let _ = @io.println (\"HTTP_CRLF_UNSAFE=\" ++ (if @http_native.hasUnsafeHeaderByte \"ok\\r\\nX-Evil: 1\" then \"true\" else \"false\"))\n"
+    ++ "  let _ = @io.println (\"HTTP_NUL_UNSAFE=\" ++ (if @http_native.hasUnsafeHeaderByte (\"ok\" ++ @str.fromByte 0 ++ \"x\") then \"true\" else \"false\"))\n"
+    ++ "  @io.println \"STDLIB_ADVERSARIAL_DONE\"\n"
+
+pub fn rtOverflowCSource : Unit -> String
+pub fn rtOverflowCSource () =
+  "#include \"tky_rt.h\"\n"
+    ++ "#include <limits.h>\n"
+    ++ "#include <stdio.h>\n"
+    ++ "#include <string.h>\n\n"
+    ++ "int main(int argc, char** argv) {\n"
+    ++ "  if (argc < 2) return 2;\n"
+    ++ "  const char* mode = argv[1];\n"
+    ++ "  if (strcmp(mode, \"slab_overflow\") == 0) {\n"
+    ++ "    TkyVal s = tky_slab_alloc_i64((int64_t)(1ULL << 61));\n"
+    ++ "    printf(\"VULN_SLAB_ALLOC_SUCCEEDED len=%lld\\n\", (long long)tky_slab_len(s));\n"
+    ++ "    return 1;\n"
+    ++ "  } else if (strcmp(mode, \"slab_byte_oob\") == 0) {\n"
+    ++ "    TkyVal s = tky_slab_alloc_bytes(4);\n"
+    ++ "    int64_t v = tky_slab_get(s, 0);\n"
+    ++ "    tky_release(s);\n"
+    ++ "    printf(\"SLAB_BYTE_GET=%lld LIVE=%lld\\n\", (long long)v, (long long)tky_live_allocations());\n"
+    ++ "    return (v == 0 && tky_live_allocations() == 0) ? 0 : 1;\n"
+    ++ "  } else if (strcmp(mode, \"buf_overflow\") == 0) {\n"
+    ++ "    TkyVal b = tky_mut_buf_new();\n"
+    ++ "    tky_mut_buf_resize_zero(b, INT64_MAX);\n"
+    ++ "    printf(\"VULN_BUF_RESIZE_SUCCEEDED\\n\");\n"
+    ++ "    return 1;\n"
+    ++ "  } else if (strcmp(mode, \"div_min_neg1\") == 0) {\n"
+    ++ "    volatile int64_t a = INT64_MIN;\n"
+    ++ "    volatile int64_t b = -1;\n"
+    ++ "    int64_t r = tky_div_i64_checked(a, b);\n"
+    ++ "    printf(\"VULN_DIV_SURVIVED=%lld\\n\", (long long)r);\n"
+    ++ "    return 1;\n"
+    ++ "  } else if (strcmp(mode, \"div_zero\") == 0) {\n"
+    ++ "    volatile int64_t a = 42;\n"
+    ++ "    volatile int64_t b = 0;\n"
+    ++ "    int64_t r = tky_div_i64_checked(a, b);\n"
+    ++ "    printf(\"VULN_DIV0_SURVIVED=%lld\\n\", (long long)r);\n"
+    ++ "    return 1;\n"
+    ++ "  }\n"
+    ++ "  return 2;\n"
+    ++ "}\n"
+
+-- ---- Request Validation, Prerequisite Checking & VM Runner Lifecycle ----
+
+pub fn validatePrepareRequest : String -> Unit ! [IoError]
+pub fn validatePrepareRequest erofsPath =
+  (
+    let reqJson = @sandbox_vm.encodeSnapshotCreateRequestJson erofsPath (@sandbox_vm.optionsWithDistroFile erofsPath)
+    let _ = @sandbox.jsonParse reqJson
+    ()
+  ) |> catch
+    | @sandbox.SandboxError { code, message } ->
+      raise (IoError { message = "invalid VM prepare request [" ++ code ++ "]: " ++ message })
+
+pub fn checkVmPrereqs : Unit -> VmPrereqs ! [IoError] with { Fs, Env, Proc }
+pub fn checkVmPrereqs () =
+  let osName = hostOsName ()
+  let devEnv = @env.getOr "TKY_DEV_ENV" ""
+  let requireEnv = @env.getOr "TKY_REQUIRE_VM_QA" ""
+  let failClosed = shouldFailClosedOnMissingVm osName devEnv requireEnv
+  let repoRoot = findToolchainRoot ()
+  let tkyBin = resolveTkyBin repoRoot
+  let bridgeLib = resolveBridgeLib repoRoot
+  let (hasErofs, erofsPath, erofsSkipReason) = resolveErofsPath ()
+  let zigBin = resolveZigBin ()
+  let objdumpBin = resolveObjdumpBin ()
+  let cpus = parsePosIntOr (@env.getOr "TKY_VM_CPUS" "4") 4
+  let mem = parsePosIntOr (@env.getOr "TKY_VM_MEM_MIB" "512") 512
+  let (ready, reason) =
+    if osName != "Linux" then
+      (false, "non-Linux host (" ++ osName ++ ") lacks KVM microVM runtime")
+    else if not (@fs.exists "/dev/kvm") then
+      (false, "missing /dev/kvm hypervisor device")
+    else if not hasErofs then
+      (false, erofsSkipReason)
+    else if not (@fs.exists bridgeLib) then
+      (false, "missing native bridge archive: " ++ bridgeLib)
+    else if @str.len zigBin == 0 then
+      (false, "zig cross-compiler not found for aarch64-unknown-linux-musl (set TKY_ZIG)")
+    else if @str.len objdumpBin == 0 || not (@fs.exists objdumpBin) then
+      (false, "objdump/llvm-objdump not found (set TKY_OBJDUMP)")
+    else
+      (true, "")
+  VmPrereqs {
+    ready = ready,
+    failClosed = failClosed,
+    reason = reason,
+    repoRoot = repoRoot,
+    tkyBin = tkyBin,
+    erofsPath = erofsPath,
+    bridgeLib = bridgeLib,
+    zigBin = zigBin,
+    objdumpBin = objdumpBin,
+    cpus = cpus,
+    mem = mem
+  }
+
+pub fn handleUnavailableReason : Bool -> String -> String -> Unit ! [IoError] with { Io }
+pub fn handleUnavailableReason failClosed label reason =
+  if failClosed then
+    raise (IoError { message = "VM QA fail-closed (" ++ label ++ "): " ++ reason })
+  else
+    @io.println ("SKIP: isolated Linux microVM unavailable for " ++ label ++ " (" ++ reason ++ ") — adversarial probes were NOT executed on host OS.")
+
+pub fn handleUnavailableVm : VmPrereqs -> String -> Unit ! [IoError] with { Io }
+pub fn handleUnavailableVm prereqs label =
+  handleUnavailableReason prereqs.failClosed label prereqs.reason
+
+pub fn createWorkRoot : Unit -> String ! [IoError] with { Fs }
+pub fn createWorkRoot () =
+  let root = @fs.mkdtemp "/tmp/tsukuyomi-vm-qa.XXXXXX"
+  let _ =
+    (
+      let _ = @fs.writeFile (root ++ "/.metadata_never_index") ""
+      @fs.mkdirAll (root ++ "/uk-cache")
+    ) |> catch
+      | IoError { message } ->
+        let _ =
+          (@fs.removeAll root)
+            |> catch
+              | IoError { message = _ } -> ()
+        raise (IoError { message = message })
+  root
+
+pub fn removeWorkRoot : String -> Unit with { Proc }
+pub fn removeWorkRoot dir =
+  let _ =
+    (
+      @proc.run "/bin/rm" ["-rf", dir]
+    ) |> catch
+      | IoError { message = _ } -> 0
+  ()
+
+pub fn buildVmRunner : VmPrereqs -> String -> String ! [IoError] with { Fs, Env, Proc }
+pub fn buildVmRunner prereqs root =
+  let _ = validatePrepareRequest prereqs.erofsPath
+  let cacheDir = root ++ "/uk-cache"
+  let runnerDir = root ++ "/vm_runner"
+  let runnerBin = root ++ "/vm_runner_bin"
+  let _ = @fs.mkdirAll runnerDir
+  let _ = @fs.writeFile (runnerDir ++ "/tky.mod") "module \"tky_vm_qa_runner\"\nversion \"0.1.0\"\n"
+  let _ = @fs.writeFile (runnerDir ++ "/tky.pkg") (
+    "is_main true\n"
+      ++ "import {\n"
+      ++ "  \"std/sandbox\" as @sandbox\n"
+      ++ "  \"std/sandbox_vm\" as @sandbox_vm\n"
+      ++ "}\n"
+      ++ "native_libs [\"" ++ prereqs.bridgeLib ++ "\"]\n"
+  )
+  let _ = @fs.writeFile (runnerDir ++ "/main.tky") (buildVmRunnerSource prereqs.erofsPath cacheDir)
+  let _ = runTkyChecked prereqs.repoRoot prereqs.tkyBin ["build", "--backend", "c", runnerDir, "-o", runnerBin] "build vm_runner"
+  runnerBin
+
+pub fn probeVmReady : VmPrereqs -> String -> (Bool, String) ! [IoError] with { Proc, Mut }
+pub fn probeVmReady prereqs runnerBin =
+  let (skip0, probeCode, probeOut, probeErr) =
+    execInVm runnerBin prereqs.erofsPath prereqs.cpus prereqs.mem [] "echo VM_READY"
+  if skip0 then
+    (false, @str.trim probeOut)
+  else if probeCode != 0 || not (@str.contains probeOut "VM_READY") then
+    raise (IoError {
+      message = "VM readiness probe failed (exit " ++ @int.toString probeCode ++ "): " ++ probeOut ++ "\n" ++ probeErr
+    })
+  else
+    (true, "")

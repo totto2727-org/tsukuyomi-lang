@@ -175,8 +175,6 @@ fn resp_ok(
 struct TestProxy {
     url: String,
     connects: Arc<AtomicU64>,
-    #[allow(dead_code)]
-    forwards: Arc<AtomicU64>,
     auth_rejects: Arc<AtomicU64>,
     shutdown: Arc<Notify>,
 }
@@ -191,12 +189,10 @@ impl TestProxy {
             .block_on(async move { AsyncTcpListener::from_std(std_listener) })
             .unwrap();
         let connects = Arc::new(AtomicU64::new(0));
-        let forwards = Arc::new(AtomicU64::new(0));
         let auth_rejects = Arc::new(AtomicU64::new(0));
         let shutdown = Arc::new(Notify::new());
         let expected = required_auth.map(str::to_owned);
         let c = Arc::clone(&connects);
-        let f = Arc::clone(&forwards);
         let a = Arc::clone(&auth_rejects);
         let s = Arc::clone(&shutdown);
         rt.spawn(async move {
@@ -205,9 +201,9 @@ impl TestProxy {
                     () = s.notified() => break,
                     acc = listener.accept() => {
                         let Ok((stream, _)) = acc else { break };
-                        let (c, f, a, e) = (Arc::clone(&c), Arc::clone(&f), Arc::clone(&a), expected.clone());
+                        let (c, a, e) = (Arc::clone(&c), Arc::clone(&a), expected.clone());
                         tokio::spawn(async move {
-                            let _ = serve_proxy_conn(stream, c, f, a, e).await;
+                            let _ = serve_proxy_conn(stream, c, a, e).await;
                         });
                     }
                 }
@@ -216,7 +212,6 @@ impl TestProxy {
         Self {
             url: format!("http://127.0.0.1:{port}"),
             connects,
-            forwards,
             auth_rejects,
             shutdown,
         }
@@ -232,7 +227,6 @@ impl Drop for TestProxy {
 async fn serve_proxy_conn(
     stream: TcpStream,
     connects: Arc<AtomicU64>,
-    forwards: Arc<AtomicU64>,
     auth_rejects: Arc<AtomicU64>,
     expected_auth: Option<String>,
 ) -> std::io::Result<()> {
@@ -287,7 +281,6 @@ async fn serve_proxy_conn(
         uri.port_u16().unwrap_or(80),
     ))
     .await?;
-    forwards.fetch_add(1, Ordering::Relaxed);
     let pq = uri
         .path_and_query()
         .map(http::uri::PathAndQuery::as_str)
