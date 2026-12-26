@@ -725,6 +725,7 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("toolchain/compiler/check_lint/lint_rules_test.tky", "Tests for TKY-LINT-012..016 curated lint rules"),
         impl.file("toolchain/compiler/check_lint/size_lint_test.tky", "Tests for TKY-LINT-017..018 max-file-lines and max-package-lines rules"),
         impl.file("toolchain/compiler/check_lint/size_lint_wbtest.tky", "Whitebox workspace-mode tests for TKY-LINT-017..018 size limits"),
+        impl.file("toolchain/compiler/cli_driver/size_lint_e2e_test.tky", "E2E enforcement tests for TKY-LINT-017..018 DiagError promotion"),
         impl.file("toolchain/compiler/types/todo_wbtest.tky", "Polymorphic todo placeholder diagnostic and release-gate tests"),
         impl.file("toolchain/compiler/types/comptime_depth_wbtest.tky", "Compile-time call depth guard whitebox tests"),
         impl.file("examples/advanced_demo/order_lifecycle.fsl", "Co-located FSL 5 OrderLifecycle spec auto-synced from .tky types via tky prove"),
