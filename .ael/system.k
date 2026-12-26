@@ -514,6 +514,7 @@ impl.Bind(ref.component("tky_optional_bridges")) {
         impl.glob("toolchain/crates/tky-crypto-bridge/**", "Native AWS-LC cryptography bridge and its E2E tests"),
         impl.glob("toolchain/crates/tky-compress-bridge/**", "Selective audited flate2/zlib-rs + zstd + brotli C-ABI bridge"),
         impl.glob("toolchain/crates/tky-clipboard-bridge/**", "Selective arboard cross-platform clipboard C-ABI bridge"),
+        impl.glob("toolchain/crates/tky-treesitter-bridge/**", "Selective Tree-sitter multi-language syntax highlighting C-ABI bridge"),
         impl.glob("toolchain/crates/tky-unkernel-bridge/**", "Selective unkernel-rs 0.12.0 Sandbox C-ABI bridge"),
         impl.glob("toolchain/crates/tky-offscreen-core/**", "Shared pure-Rust stateless SVG, TCNV v1 CanvasOp, image codec, and Lanczos3 resize core"),
         impl.glob("toolchain/crates/tky-ui-layout-bridge/**", "Selective Taffy 0.15.1 layout and thin stateless tky-offscreen-core C-ABI bridge"),
@@ -526,6 +527,7 @@ impl.Bind(ref.component("tky_optional_bridges")) {
         impl.file("toolchain/crates/tky-compress-bridge/src/lib.rs", "flate2/zlib-rs, zstd, and brotli bridge unit, bomb-cap, and C-ABI tests"),
         impl.file("toolchain/crates/tky-tls-bridge/src/lib.rs", "rustls + HTTP/2 + loopback transport bridge unit and integration tests"),
         impl.file("toolchain/crates/tky-clipboard-bridge/src/lib.rs", "arboard cross-platform clipboard C-ABI bridge unit tests"),
+        impl.file("toolchain/crates/tky-treesitter-bridge/src/lib.rs", "Tree-sitter multi-language highlighting C-ABI bridge unit tests"),
         impl.file("toolchain/std/clipboard/clipboard_e2e_test.tky", "@clipboard selective-link tests"),
         impl.file("toolchain/std/clipboard/clipboard_wbtest.tky", "std/ external-binary regression guardrail tests"),
         impl.file("toolchain/crates/tky-unkernel-bridge/src/lib.rs", "unkernel-rs thin C-ABI snapshot/clone/exec/isolation tests"),
@@ -817,6 +819,7 @@ impl.Bind(ref.component("std_domain_runtime")) {
         impl.glob("toolchain/std/ui_web/web_host.d.ts", "TypeScript declarations for std/ui_web wasm-jspi wrapper host"),
         impl.glob("toolchain/std/ui_web/offscreen_host.mjs", "Wasm JSPI 0-import image.core.wasm host bridge for std/ui_web"),
         impl.glob("toolchain/std/ui_media/image.wit", "Canonical WIT contract for tsukuyomi:image@0.1.0 component plug"),
+        impl.glob("toolchain/std/highlight/**", "Multi-language @highlight package, JSPI web-tree-sitter host, and highlight.wit contract"),
         impl.glob("toolchain/std/ui/std_ui_markdown.fsl", "Formal FSL 5 @ui Markdown URL sanitization and HTML escaping spec"),
         impl.glob("toolchain/std/ui/std_ui_signal_scope.fsl", "Formal FSL 5 UI Signal Scope spec"),
         impl.glob("toolchain/std/ui/svg_sanitize.fsl", "Formal FSL 5 @ui inline SVG fail-closed sanitization spec"),
@@ -879,6 +882,9 @@ impl.Bind(ref.component("std_domain_runtime")) {
         impl.file("toolchain/std/ui_base/wave_b_test.tky", "@ui_base Wave B unstyled headless component tests"),
         impl.file("toolchain/std/ui_plot/ui_plot_test.tky", "@ui_plot scales, marks, SVG, TCNV v1, and CanvasMediaHost tests"),
         impl.file("toolchain/std/ui_editor/ui_editor_test.tky", "@ui_editor buffer, diff, and rich editor tests"),
+        impl.file("toolchain/std/ui_editor/ui_editor_highlight_live_test.tky", "@ui_editor Tree-sitter LayerLive integration test"),
+        impl.file("toolchain/std/highlight/highlight_test.tky", "@highlight pure LayerMemory/LayerPlain, XSS escape, UTF-8, and line-span tests"),
+        impl.file("toolchain/std/highlight/highlight_live_test.tky", "@highlight native Tree-sitter LayerLive multi-language tests"),
         impl.file("toolchain/std/ui_term/ui_term_test.tky", "@ui_term VT parser, input encoding, and PtyHost tests"),
     ]
 }

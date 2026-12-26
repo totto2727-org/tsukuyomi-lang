@@ -238,6 +238,7 @@ let
     compress = rust "tky-compress-bridge" "libtky_compress_bridge.a";
     tls = rust "tky-tls-bridge" "libtky_tls_bridge.a";
     clipboard = rust "tky-clipboard-bridge" "libtky_clipboard_bridge.a";
+    treesitter = rust "tky-treesitter-bridge" "libtky_treesitter_bridge.a";
     unkernel = rust "tky-unkernel-bridge" "libtky_unkernel_bridge.a";
     ibex = rust "tky-ibex-bridge" "libtky_ibex.a";
     rustHelper = rust "rust_helper" "librust_helper.a";
