@@ -1,0 +1,574 @@
+-- Remote decision-kit compatible wire layer for OpenAI Decisions, Cloudflare Workers AI Jev,
+-- and TypeSafe System One over @platform.HttpClient (@ai_openai).
+
+-- ---- Types & Security Validation ----
+
+pub(all) type RemoteCachePolicy =
+  | RemoteCacheDefault
+  | RemoteCacheNone
+  | RemoteCacheCloudflare
+
+pub record RemoteDecisionSettings {
+  token : String,
+  endpointPin : Option String,
+  gatewayToken : Option String,
+  remoteCache : RemoteCachePolicy,
+  timeoutMs : Int
+}
+
+pub record DecisionWireRequest {
+  method : String,
+  url : String,
+  headers : Map String String,
+  body : String,
+  followRedirects : Bool,
+  timeoutMs : Int
+}
+
+type EndpointRoute =
+  | RouteOpenAiGateway
+  | RouteWorkersAi
+  | RouteOpenAiDirect
+  | RouteSystemOne
+  | RouteCustom
+
+fn hasAnyControlOrSpaceLoop : String -> Int -> Int -> Bool -> Bool
+fn hasAnyControlOrSpaceLoop s i n rejectSpace =
+  if i >= n then false
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b < 32 || b == 127 || (rejectSpace && b == 32) then true
+    else hasAnyControlOrSpaceLoop s (i + 1) n rejectSpace
+
+pub fn isSafeHeaderValue : String -> Bool
+pub fn isSafeHeaderValue s =
+  @unicode.isValidUtf8 s
+    && not (@http.hasCrLfOrNull s)
+    && not (@http.hasControlBytes s)
+    && not (hasAnyControlOrSpaceLoop s 0 (@str.len s) false)
+
+fn parseTrustedHttpsUrl : String -> Result (@url.Url, Option Int) @ai.DecisionError
+fn parseTrustedHttpsUrl rawUrl =
+  if @str.len rawUrl == 0 then
+    Err (@ai.decisionError @ai.InvalidEndpoint "decision endpoint URL must not be empty")
+  else if not (@unicode.isValidUtf8 rawUrl) || @http.hasCrLfOrNull rawUrl || @http.hasControlBytes rawUrl
+    || hasAnyControlOrSpaceLoop rawUrl 0 (@str.len rawUrl) true
+  then
+    Err (@ai.decisionError @ai.InvalidEndpoint "decision endpoint URL contains invalid or control characters")
+  else
+    match @url.parse rawUrl with
+      | Err _ ->
+        Err (@ai.decisionError @ai.InvalidEndpoint "decision endpoint is not a valid URL")
+      | Ok u ->
+        if u.scheme != "https" || not u.hasAuthority || @str.len u.host == 0 then
+          Err (@ai.decisionError @ai.InvalidEndpoint "decision endpoint must be an absolute https:// URL")
+        else
+          match u.userinfo with
+            | Some _ ->
+              Err (@ai.decisionError @ai.InvalidEndpoint "decision endpoint URL must not contain userinfo")
+            | None ->
+              let effPort =
+                match u.port with
+                  | Some 443 -> None
+                  | p -> p
+              Ok (u, effPort)
+
+fn isGatewayAuthority : @url.Url -> Option Int -> Bool
+fn isGatewayAuthority u effPort =
+  match effPort with
+    | None -> u.host == "gateway.ai.cloudflare.com"
+    | Some _ -> false
+
+fn classifyEndpointRoute : @url.Url -> Option Int -> EndpointRoute
+fn classifyEndpointRoute u effPort =
+  match effPort with
+    | Some _ -> RouteCustom
+    | None ->
+      let segs = @str.split u.path "/"
+      let n = @list.len segs
+      if u.host == "gateway.ai.cloudflare.com" && n == 6 then
+        let s0 = @list.at segs 0
+        let s1 = @list.at segs 1
+        let account = @list.at segs 2
+        let gateway = @list.at segs 3
+        let s4 = @list.at segs 4
+        let s5 = @list.at segs 5
+        if s0 == "" && s1 == "v1" && @str.len account > 0 && @str.len gateway > 0 && s4 == "openai" && s5 == "decisions" then
+          RouteOpenAiGateway
+        else
+          RouteCustom
+      else if u.host == "api.cloudflare.com" && n == 7 then
+        let s0 = @list.at segs 0
+        let s1 = @list.at segs 1
+        let s2 = @list.at segs 2
+        let s3 = @list.at segs 3
+        let account = @list.at segs 4
+        let s5 = @list.at segs 5
+        let s6 = @list.at segs 6
+        if s0 == "" && s1 == "client" && s2 == "v4" && s3 == "accounts" && @str.len account > 0 && s5 == "ai" && s6 == "run" then
+          RouteWorkersAi
+        else
+          RouteCustom
+      else if u.host == "api.openai.com" && n == 3 then
+        let s0 = @list.at segs 0
+        let s1 = @list.at segs 1
+        let s2 = @list.at segs 2
+        if s0 == "" && s1 == "v1" && s2 == "decisions" then RouteOpenAiDirect else RouteCustom
+      else if u.host == "api.typesafe.ai" && n == 3 then
+        let s0 = @list.at segs 0
+        let s1 = @list.at segs 1
+        let s2 = @list.at segs 2
+        if s0 == "" && s1 == "v1" && s2 == "systemone" then RouteSystemOne else RouteCustom
+      else
+        RouteCustom
+
+fn isCanonicalRoute : @ai.DecisionFormat -> EndpointRoute -> Bool
+fn isCanonicalRoute fmt route =
+  match (fmt, route) with
+    | (@ai.OpenAiDecisions, RouteOpenAiGateway) -> true
+    | (@ai.JevWorkersAi _, RouteWorkersAi) -> true
+    | _ -> false
+
+fn isDirectRoute : @ai.DecisionFormat -> EndpointRoute -> Bool
+fn isDirectRoute fmt route =
+  match (fmt, route) with
+    | (@ai.OpenAiDecisions, RouteOpenAiDirect) -> true
+    | (@ai.JevSystemOne, RouteSystemOne) -> true
+    | _ -> false
+
+-- ---- Validated RemoteDecisionSettings Constructors & Accessors ----
+
+fn validateGatewayToken : Option String -> Result Unit @ai.DecisionError
+fn validateGatewayToken gtOpt =
+  match gtOpt with
+    | None -> Ok ()
+    | Some gt ->
+      if @str.len (@str.trim gt) == 0 || not (isSafeHeaderValue gt) then
+        Err (@ai.decisionError @ai.InvalidHeaderValue "gatewayToken must be non-blank and free of HTTP header control characters")
+      else
+        Ok ()
+
+fn validateEndpointPin : Option String -> Option String -> Result Unit @ai.DecisionError
+fn validateEndpointPin pinOpt gtOpt =
+  match pinOpt with
+    | None -> Ok ()
+    | Some pin ->
+      match parseTrustedHttpsUrl pin with
+        | Err err -> Err err
+        | Ok (u, effPort) ->
+          match gtOpt with
+            | Some _ ->
+              if isGatewayAuthority u effPort then
+                Ok ()
+              else
+                Err (@ai.decisionError @ai.InvalidEndpoint "gatewayToken is allowed only on https://gateway.ai.cloudflare.com")
+            | None -> Ok ()
+
+pub fn remoteDecisionSettings :
+  String -> Option String -> Option String -> RemoteCachePolicy ->
+  Result RemoteDecisionSettings @ai.DecisionError
+pub fn remoteDecisionSettings token endpointPin gatewayToken remoteCache =
+  if @str.len (@str.trim token) == 0 || not (isSafeHeaderValue token) then
+    Err (@ai.decisionError @ai.InvalidHeaderValue "token must be non-blank and free of HTTP header control characters")
+  else
+    match validateGatewayToken gatewayToken with
+      | Err err -> Err err
+      | Ok () ->
+        match validateEndpointPin endpointPin gatewayToken with
+          | Err err -> Err err
+          | Ok () ->
+            Ok (RemoteDecisionSettings {
+              token = token,
+              endpointPin = endpointPin,
+              gatewayToken = gatewayToken,
+              remoteCache = remoteCache,
+              timeoutMs = 90000
+            })
+
+pub fn remoteDecisionSettingsOrRaise :
+  String -> Option String -> Option String -> RemoteCachePolicy ->
+  RemoteDecisionSettings ! [@ai.DecisionError]
+pub fn remoteDecisionSettingsOrRaise token endpointPin gatewayToken remoteCache =
+  match remoteDecisionSettings token endpointPin gatewayToken remoteCache with
+    | Ok s -> s
+    | Err err -> raise err
+
+pub fn remoteDecisionSettingsSimple : String -> Result RemoteDecisionSettings @ai.DecisionError
+pub fn remoteDecisionSettingsSimple token =
+  remoteDecisionSettings token None None RemoteCacheDefault
+
+pub fn settingsEndpointPin : RemoteDecisionSettings -> Option String
+pub fn settingsEndpointPin s = s.endpointPin
+
+pub fn settingsRemoteCache : RemoteDecisionSettings -> RemoteCachePolicy
+pub fn settingsRemoteCache s = s.remoteCache
+
+pub fn settingsTimeoutMs : RemoteDecisionSettings -> Int
+pub fn settingsTimeoutMs s = s.timeoutMs
+
+-- ---- DecisionWireRequest Accessors ----
+
+pub fn wireRequestMethod : DecisionWireRequest -> String
+pub fn wireRequestMethod req = req.method
+
+pub fn wireRequestUrl : DecisionWireRequest -> String
+pub fn wireRequestUrl req = req.url
+
+pub fn wireRequestHeaders : DecisionWireRequest -> Map String String
+pub fn wireRequestHeaders req = req.headers
+
+pub fn wireRequestBody : DecisionWireRequest -> String
+pub fn wireRequestBody req = req.body
+
+pub fn wireRequestFollowRedirects : DecisionWireRequest -> Bool
+pub fn wireRequestFollowRedirects req = req.followRedirects
+
+pub fn wireRequestTimeoutMs : DecisionWireRequest -> Int
+pub fn wireRequestTimeoutMs req = req.timeoutMs
+
+pub fn wireRequestToPlatformHttp : DecisionWireRequest -> @platform.HttpRequest
+pub fn wireRequestToPlatformHttp req =
+  @platform.httpRequest req.method req.url req.headers req.body
+
+-- ---- Request Body & Wire Builder ----
+
+fn buildJevQuestionObj : @ai.DecisionRequest -> @json.Doc
+fn buildJevQuestionObj req =
+  let qFields = @array.fromList [
+    ("type", @json.JdString "noul"),
+    ("instructions", @json.JdString (@ai.requestInstructions req))
+  ]
+  @json.JdObject (@array.fromList [(@ai.requestName req, @json.JdObject qFields)])
+
+pub fn buildDecisionRequestBody : @ai.DecisionRequest -> String
+pub fn buildDecisionRequestBody req =
+  match @ai.requestFormat req with
+    | @ai.OpenAiDecisions ->
+      let q = @json.JdObject (@array.fromList [
+        ("type", @json.JdString "predicate"),
+        ("name", @json.JdString (@ai.requestName req)),
+        ("instructions", @json.JdString (@ai.requestInstructions req))
+      ])
+      let body = @json.JdObject (@array.fromList [
+        ("model", @json.JdString (@ai.requestModel req)),
+        ("input", @json.JdString (@ai.requestInput req)),
+        ("questions", @json.JdArray (@array.fromList [q]))
+      ])
+      @json.stringifyDoc body
+    | @ai.JevWorkersAi _ ->
+      let inner = @json.JdObject (@array.fromList [
+        ("state", @json.JdString (@ai.requestInput req)),
+        ("questions", buildJevQuestionObj req)
+      ])
+      let body = @json.JdObject (@array.fromList [
+        ("model", @json.JdString (@ai.requestModel req)),
+        ("input", inner)
+      ])
+      @json.stringifyDoc body
+    | @ai.JevSystemOne ->
+      let body = @json.JdObject (@array.fromList [
+        ("model", @json.JdString (@ai.requestModel req)),
+        ("state", @json.JdString (@ai.requestInput req)),
+        ("questions", buildJevQuestionObj req)
+      ])
+      @json.stringifyDoc body
+
+fn formatWireUrl : @url.Url -> Option Int -> String
+fn formatWireUrl u effPort =
+  @url.format (@url.Url {
+    scheme = u.scheme,
+    userinfo = None,
+    host = u.host,
+    port = effPort,
+    path = u.path,
+    query = u.query,
+    fragment = None,
+    hasAuthority = u.hasAuthority
+  })
+
+fn buildAuthHeaders :
+  @ai.DecisionFormat -> RemoteDecisionSettings -> Bool ->
+  Result (Map String String) @ai.DecisionError
+fn buildAuthHeaders fmt settings gateway =
+  let base = @map.set (@map.empty ()) "content-type" "application/json"
+  let bearer = "Bearer " ++ settings.token
+  match fmt with
+    | @ai.JevWorkersAi gatewayId ->
+      if not (isSafeHeaderValue gatewayId) then
+        Err (@ai.decisionError @ai.InvalidHeaderValue "gatewayId contains invalid HTTP header characters")
+      else
+        let h1 = @map.set base "authorization" bearer
+        let h2 = @map.set h1 "cf-aig-gateway-id" gatewayId
+        match settings.gatewayToken with
+          | None -> Ok h2
+          | Some gt -> Ok (@map.set h2 "cf-aig-authorization" ("Bearer " ++ gt))
+    | _ ->
+      match settings.gatewayToken with
+        | Some gt ->
+          let h1 = @map.set base "authorization" bearer
+          Ok (@map.set h1 "cf-aig-authorization" ("Bearer " ++ gt))
+        | None ->
+          if gateway then
+            Ok (@map.set base "cf-aig-authorization" bearer)
+          else
+            Ok (@map.set base "authorization" bearer)
+
+pub fn buildDecisionWireRequest :
+  @ai.DecisionRequest -> RemoteDecisionSettings -> Int ->
+  Result DecisionWireRequest @ai.DecisionError
+pub fn buildDecisionWireRequest req settings ttlSecs =
+  let endpoint = @ai.requestEndpoint req
+  match parseTrustedHttpsUrl endpoint with
+    | Err err -> Err err
+    | Ok (u, effPort) ->
+      let fmt = @ai.requestFormat req
+      let route = classifyEndpointRoute u effPort
+      let canonical = isCanonicalRoute fmt route
+      let direct = isDirectRoute fmt route
+      let trusted =
+        match settings.endpointPin with
+          | Some pin -> pin == endpoint
+          | None -> canonical || direct
+      if not trusted then
+        Err (@ai.decisionError @ai.InvalidEndpoint "decision endpoint does not match a trusted route")
+      else
+        let gateway = isGatewayAuthority u effPort
+        let gwTokenAllowed =
+          match settings.gatewayToken with
+            | None -> true
+            | Some _ -> gateway
+        if not gwTokenAllowed then
+          Err (@ai.decisionError @ai.InvalidEndpoint "gatewayToken is allowed only on https://gateway.ai.cloudflare.com")
+        else
+          match buildAuthHeaders fmt settings gateway with
+            | Err err -> Err err
+            | Ok authHdrs ->
+              let sendCache =
+                match settings.remoteCache with
+                  | RemoteCacheCloudflare -> true
+                  | RemoteCacheNone -> false
+                  | RemoteCacheDefault -> canonical
+              let headers =
+                if sendCache then
+                  let h1 = @map.set authHdrs "cf-aig-cache-key" ("decision-v1-" ++ @ai.requestKey req)
+                  let h2 = @map.set h1 "cf-aig-cache-ttl" (@int.toString ttlSecs)
+                  @map.set h2 "cf-aig-skip-cache" "false"
+                else
+                  authHdrs
+              Ok (DecisionWireRequest {
+                method = "POST",
+                url = formatWireUrl u effPort,
+                headers = headers,
+                body = buildDecisionRequestBody req,
+                followRedirects = false,
+                timeoutMs = settings.timeoutMs
+              })
+
+-- ---- Strict Response Decoding ----
+
+fn invalidResponseErr : String -> Result a @ai.DecisionError
+fn invalidResponseErr msg =
+  Err (@ai.decisionError @ai.InvalidResponse msg)
+
+fn collectUniqueFieldsLoop : Array (String, @json.Doc) -> Int -> Int -> MutableMap String @json.Doc -> Result (Map String @json.Doc) @ai.DecisionError with { Mut }
+fn collectUniqueFieldsLoop fields i n acc =
+  if i < 0 || i >= n || i >= @array.len fields then
+    Ok (@mutableMap.toMap acc)
+  else
+    let (k, v) = @array.at fields i
+    if @mutableMap.has acc k then
+      invalidResponseErr ("duplicate key in decision response: " ++ k)
+    else
+      let _ = @mutableMap.set acc k v
+      collectUniqueFieldsLoop fields (i + 1) n acc
+
+fn docToUniqueObj : @json.Doc -> Result (Map String @json.Doc) @ai.DecisionError
+fn docToUniqueObj doc =
+  match doc with
+    | @json.JdObject fields ->
+      @mut.withLocalMut (\() -> collectUniqueFieldsLoop fields 0 (@array.len fields) (@mutableMap.new ()))
+    | _ ->
+      invalidResponseErr "expected JSON object in decision response"
+
+fn hasNoErrorField : Map String @json.Doc -> Bool
+fn hasNoErrorField obj =
+  match @map.getOpt obj "error" with
+    | None -> true
+    | Some @json.JdNull -> true
+    | Some _ -> false
+
+fn decodeResponseProbability : @json.Doc -> Result @ai.Probability @ai.DecisionError
+fn decodeResponseProbability doc =
+  let rawRes =
+    match doc with
+      | @json.JdInt 0 -> @ai.probability 0.0
+      | @json.JdInt 1 -> @ai.probability 1.0
+      | @json.JdFloat raw ->
+        match @float.parse raw with
+          | Some f -> @ai.probability f
+          | None -> invalidResponseErr "decision probability is not a finite number"
+      | _ -> invalidResponseErr "decision probability must be a finite number in [0, 1]"
+  match rawRes with
+    | Ok p -> Ok p
+    | Err _ -> invalidResponseErr "decision probability must be a finite number in [0, 1]"
+
+fn parseOpenAiDecisionBody : @ai.DecisionRequest -> @json.Doc -> Result @ai.Probability @ai.DecisionError
+fn parseOpenAiDecisionBody req doc =
+  match docToUniqueObj doc with
+    | Err err -> Err err
+    | Ok obj ->
+      if not (hasNoErrorField obj) then
+        invalidResponseErr "OpenAI Decisions response reported an error"
+      else
+        match (@map.getOpt obj "model", @map.getOpt obj "answers") with
+          | (Some (@json.JdString model), Some (@json.JdArray answers)) ->
+            if model != @ai.requestModel req || @array.len answers != 1 then
+              invalidResponseErr "OpenAI Decisions response model or answer count mismatch"
+            else
+              match docToUniqueObj (@array.at answers 0) with
+                | Err err -> Err err
+                | Ok answer ->
+                  match (@map.getOpt answer "type", @map.getOpt answer "name", @map.getOpt answer "probability") with
+                    | (Some (@json.JdString "predicate"), Some (@json.JdString name), Some probDoc) ->
+                      if name != @ai.requestName req then
+                        invalidResponseErr "OpenAI Decisions answer name mismatch"
+                      else
+                        decodeResponseProbability probDoc
+                    | _ ->
+                      invalidResponseErr "OpenAI Decisions answer shape is invalid"
+          | _ ->
+            invalidResponseErr "OpenAI Decisions response is missing model or answers"
+
+fn parseJevAnswers : @ai.DecisionRequest -> Map String @json.Doc -> Result @ai.Probability @ai.DecisionError
+fn parseJevAnswers req resultObj =
+  match @map.getOpt resultObj "answers" with
+    | Some answersDoc ->
+      match docToUniqueObj answersDoc with
+        | Err err -> Err err
+        | Ok answers ->
+          if @map.len answers != 1 then
+            invalidResponseErr "Jev response must contain exactly one answer"
+          else
+            match @map.getOpt answers (@ai.requestName req) with
+              | Some ansDoc ->
+                match docToUniqueObj ansDoc with
+                  | Err err -> Err err
+                  | Ok ans ->
+                    match (@map.getOpt ans "type", @map.getOpt ans "noul") with
+                      | (Some (@json.JdString "noul"), Some probDoc) ->
+                        decodeResponseProbability probDoc
+                      | _ ->
+                        invalidResponseErr "Jev answer shape is invalid"
+              | None ->
+                invalidResponseErr "Jev answer name mismatch"
+    | None ->
+      invalidResponseErr "Jev response is missing answers"
+
+fn parseJevWorkersBody : @ai.DecisionRequest -> @json.Doc -> Result @ai.Probability @ai.DecisionError
+fn parseJevWorkersBody req doc =
+  match docToUniqueObj doc with
+    | Err err -> Err err
+    | Ok envelope ->
+      match (@map.getOpt envelope "success", @map.getOpt envelope "result") with
+        | (Some (@json.JdBool true), Some jobDoc) ->
+          match docToUniqueObj jobDoc with
+            | Err err -> Err err
+            | Ok job ->
+              match (@map.getOpt job "state", @map.getOpt job "result") with
+                | (Some (@json.JdString "Completed"), Some resDoc) ->
+                  match docToUniqueObj resDoc with
+                    | Err err -> Err err
+                    | Ok resObj -> parseJevAnswers req resObj
+                | _ ->
+                  invalidResponseErr "Workers AI Jev job is not Completed"
+        | _ ->
+          invalidResponseErr "Workers AI Jev envelope did not succeed"
+
+fn parseJevSystemOneBody : @ai.DecisionRequest -> @json.Doc -> Result @ai.Probability @ai.DecisionError
+fn parseJevSystemOneBody req doc =
+  match docToUniqueObj doc with
+    | Err err -> Err err
+    | Ok resultObj ->
+      if not (hasNoErrorField resultObj) then
+        invalidResponseErr "System One response reported an error"
+      else
+        parseJevAnswers req resultObj
+
+fn checkNoDupKeysArr : Array @json.Doc -> Int -> Int -> Result Unit @ai.DecisionError
+fn checkNoDupKeysArr xs i n =
+  if i < 0 || i >= n || i >= @array.len xs then Ok ()
+  else
+    match checkNoDupKeysDoc (@array.at xs i) with
+      | Err err -> Err err
+      | Ok () -> checkNoDupKeysArr xs (i + 1) n
+
+fn checkNoDupKeysFields : Array (String, @json.Doc) -> Int -> Int -> MutableMap String Bool -> Result Unit @ai.DecisionError with { Mut }
+fn checkNoDupKeysFields fields i n seen =
+  if i < 0 || i >= n || i >= @array.len fields then Ok ()
+  else
+    let (k, v) = @array.at fields i
+    if @mutableMap.has seen k then
+      invalidResponseErr ("duplicate key in decision response: " ++ k)
+    else
+      let _ = @mutableMap.set seen k true
+      match checkNoDupKeysDoc v with
+        | Err err -> Err err
+        | Ok () -> checkNoDupKeysFields fields (i + 1) n seen
+
+fn checkNoDupKeysDoc : @json.Doc -> Result Unit @ai.DecisionError
+fn checkNoDupKeysDoc doc =
+  match doc with
+    | @json.JdArray xs -> checkNoDupKeysArr xs 0 (@array.len xs)
+    | @json.JdObject fields ->
+      @mut.withLocalMut (\() -> checkNoDupKeysFields fields 0 (@array.len fields) (@mutableMap.new ()))
+    | _ -> Ok ()
+
+pub fn parseDecisionResponse : @ai.DecisionRequest -> Int -> String -> Result @ai.Probability @ai.DecisionError
+pub fn parseDecisionResponse req status body =
+  if status >= 300 && status < 400 then
+    Err (@ai.decisionError @ai.RedirectNotAllowed ("HTTP redirect " ++ @int.toString status ++ " is not allowed"))
+  else if status < 200 || status >= 300 then
+    Err (@ai.decisionError (@ai.HttpStatus status) ("decision endpoint returned HTTP " ++ @int.toString status))
+  else if not (@unicode.isValidUtf8 body) then
+    invalidResponseErr "decision response body is not valid UTF-8"
+  else
+    match @json.parseDoc body with
+      | Err _ -> invalidResponseErr "decision response body is not valid JSON"
+      | Ok doc ->
+        match checkNoDupKeysDoc doc with
+          | Err err -> Err err
+          | Ok () ->
+            match @ai.requestFormat req with
+              | @ai.OpenAiDecisions -> parseOpenAiDecisionBody req doc
+              | @ai.JevWorkersAi _ -> parseJevWorkersBody req doc
+              | @ai.JevSystemOne -> parseJevSystemOneBody req doc
+
+-- ---- Remote Execution & Effect Layer ----
+
+pub fn executeDecisionWire :
+  @ai.DecisionRequest -> RemoteDecisionSettings -> Int ->
+  @ai.Probability ! [@ai.DecisionError] with { @platform.HttpClient }
+pub fn executeDecisionWire req settings ttlSecs =
+  let wire =
+    match buildDecisionWireRequest req settings ttlSecs with
+      | Ok w -> w
+      | Err err -> raise err
+  if wireRequestFollowRedirects wire then
+    raise (@ai.decisionError @ai.RedirectNotAllowed "HTTP redirects are disabled for decision requests")
+  else
+    let resp =
+      @platform.HttpClient.send (wireRequestToPlatformHttp wire)
+        |> catch
+          | @platform.HttpError { kind = _, status = _, message } ->
+            raise (@ai.decisionError @ai.TransportFailed message)
+    match parseDecisionResponse req resp.status resp.body with
+      | Ok prob -> prob
+      | Err err -> raise err
+
+pub capability RemoteDecisionConfig {
+  settings : Unit -> RemoteDecisionSettings ! [@ai.DecisionError]
+}
+
+pub layer RemoteDecisionModelLayer : @ai.DecisionModel with { RemoteDecisionConfig, @platform.HttpClient } = {
+  decide = \req ttlSecs -> executeDecisionWire req (RemoteDecisionConfig.settings ()) ttlSecs
+}

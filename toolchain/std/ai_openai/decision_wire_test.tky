@@ -1,0 +1,520 @@
+-- Blackbox tests for std/ai_openai decision-kit remote wire layer over mock @platform.HttpClient.
+
+fn probEq : @ai.Probability -> F64 -> Bool
+fn probEq p expected =
+  match @ai.probability expected with
+    | Ok ep -> p == ep
+    | Err _ -> false
+
+fn kindStr : @ai.DecisionErrorKind -> String
+fn kindStr kind =
+  match kind with
+    | @ai.InvalidRequest -> "InvalidRequest"
+    | @ai.InvalidConfig -> "InvalidConfig"
+    | @ai.InvalidProbability -> "InvalidProbability"
+    | @ai.InvalidDigest -> "InvalidDigest"
+    | @ai.CacheMiss -> "CacheMiss"
+    | @ai.InvalidCache -> "InvalidCache"
+    | @ai.CacheReadFailed -> "CacheReadFailed"
+    | @ai.CacheWriteFailed -> "CacheWriteFailed"
+    | @ai.InvalidEndpoint -> "InvalidEndpoint"
+    | @ai.InvalidHeaderValue -> "InvalidHeaderValue"
+    | @ai.RedirectNotAllowed -> "RedirectNotAllowed"
+    | @ai.TransportFailed -> "TransportFailed"
+    | @ai.HttpStatus s -> "HttpStatus:" ++ @int.toString s
+    | @ai.InvalidResponse -> "InvalidResponse"
+
+fn resultErrKind : Result a @ai.DecisionError -> String
+fn resultErrKind res =
+  match res with
+    | Ok _ -> "OK"
+    | Err err -> kindStr (@ai.decisionErrorInfo err).kind
+
+fn strWithByte : String -> Int -> String -> String
+fn strWithByte prefix b suffix =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf prefix
+    let _ = @mutableBuffer.pushByte buf b
+    let _ = @mutableBuffer.pushStr buf suffix
+    @mutableBuffer.toString buf)
+
+fn openAiReq : String -> @ai.DecisionRequest ! [@ai.DecisionError]
+fn openAiReq endpoint =
+  match @ai.openAiDecisionRequest "local-demo" endpoint "gpt-6-luna" "accurate" "Does the test title describe its assertion?" "🌙\n東京:test" with
+    | Ok r -> r
+    | Err err -> raise err
+
+fn workersReq : String -> String -> String -> @ai.DecisionRequest ! [@ai.DecisionError]
+fn workersReq endpoint gatewayId model =
+  match @ai.jevWorkersDecisionRequest "local-demo" endpoint gatewayId model "accurate" "Does the test title describe its assertion?" "🌙\n東京:test" with
+    | Ok r -> r
+    | Err err -> raise err
+
+fn systemOneReq : String -> String -> @ai.DecisionRequest ! [@ai.DecisionError]
+fn systemOneReq endpoint model =
+  match @ai.jevSystemOneDecisionRequest "local-demo" endpoint model "accurate" "Does the test title describe its assertion?" "🌙\n東京:test" with
+    | Ok r -> r
+    | Err err -> raise err
+
+-- ---- Mock HTTP & Test Harness (static scoped layer, zero dynamic Layer.provide) ----
+
+record WireHarnessState {
+  mu : Semaphore,
+  calls : MutableArray @platform.HttpRequest,
+  nextStatusRef : Ref,
+  nextBodyArr : MutableArray String,
+  nextTransportErrArr : MutableArray String,
+  settingsArr : MutableArray @ai_openai.RemoteDecisionSettings,
+  nowRef : Ref
+}
+
+capability WireHarness {
+  setSettings : @ai_openai.RemoteDecisionSettings -> Unit ! Never,
+  getSettings : Unit -> @ai_openai.RemoteDecisionSettings ! [@ai.DecisionError],
+  setResponse : Int -> String -> Unit ! Never,
+  setTransportError : Option String -> Unit ! Never,
+  resetCalls : Unit -> Unit ! Never,
+  callCount : Unit -> Int ! Never,
+  lastCall : Unit -> Option @platform.HttpRequest ! Never,
+  recordCall : @platform.HttpRequest -> @platform.HttpResponse ! [@platform.HttpError],
+  setNow : Int -> Unit ! Never,
+  nowSecs : Unit -> Int ! Never
+}
+
+fn acquireWireHarness : Unit -> WireHarnessState with { Async, Mut }
+fn acquireWireHarness () =
+  let bodyArr = @mutableArray.new ()
+  let _ = @mutableArray.push bodyArr "{}"
+  let settingsArr = @mutableArray.new ()
+  let _ =
+    match @ai_openai.remoteDecisionSettingsSimple "tok-default" with
+      | Ok s -> @mutableArray.push settingsArr s
+      | Err _ -> ()
+  WireHarnessState {
+    mu = @semaphore.make 1,
+    calls = @mutableArray.new (),
+    nextStatusRef = @ref.new 200,
+    nextBodyArr = bodyArr,
+    nextTransportErrArr = @mutableArray.new (),
+    settingsArr = settingsArr,
+    nowRef = @ref.new 1000
+  }
+
+fn releaseWireHarness : WireHarnessState -> Unit with { Async, Mut }
+fn releaseWireHarness st =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let _ = @mutableArray.clear st.calls
+    let _ = @mutableArray.clear st.nextBodyArr
+    let _ = @mutableArray.clear st.nextTransportErrArr
+    @mutableArray.clear st.settingsArr)
+
+scoped layer WireHarnessLayer : WireHarness with { Async, Mut } = {
+  acquire = acquireWireHarness (),
+  release = \st -> releaseWireHarness st,
+  make = \st -> {
+    setSettings = \s ->
+      @semaphore.withPermits st.mu 1 (\() ->
+        let _ = @mutableArray.clear st.settingsArr
+        @mutableArray.push st.settingsArr s),
+    getSettings = \_ ->
+      let found =
+        @semaphore.withPermits st.mu 1 (\() ->
+          if @mutableArray.len st.settingsArr > 0 then Some (@mutableArray.at st.settingsArr 0) else None)
+      match found with
+        | Some s -> s
+        | None -> raise (@ai.decisionError @ai.InvalidConfig "missing test remote settings"),
+    setResponse = \status body ->
+      @semaphore.withPermits st.mu 1 (\() ->
+        let _ = @ref.set st.nextStatusRef status
+        let _ = @mutableArray.clear st.nextBodyArr
+        let _ = @mutableArray.push st.nextBodyArr body
+        @mutableArray.clear st.nextTransportErrArr),
+    setTransportError = \msgOpt ->
+      @semaphore.withPermits st.mu 1 (\() ->
+        let _ = @mutableArray.clear st.nextTransportErrArr
+        match msgOpt with
+          | None -> ()
+          | Some m -> @mutableArray.push st.nextTransportErrArr m),
+    resetCalls = \_ ->
+      @semaphore.withPermits st.mu 1 (\() -> @mutableArray.clear st.calls),
+    callCount = \_ ->
+      @semaphore.withPermits st.mu 1 (\() -> @mutableArray.len st.calls),
+    lastCall = \_ ->
+      @semaphore.withPermits st.mu 1 (\() ->
+        let n = @mutableArray.len st.calls
+        if n > 0 then Some (@mutableArray.at st.calls (n - 1)) else None),
+    recordCall = \req ->
+      let (errOpt, status, body) =
+        @semaphore.withPermits st.mu 1 (\() ->
+          let _ = @mutableArray.push st.calls req
+          let e = if @mutableArray.len st.nextTransportErrArr > 0 then Some (@mutableArray.getOr st.nextTransportErrArr 0 "net error") else None
+          (e, @ref.get st.nextStatusRef, @mutableArray.getOr st.nextBodyArr 0 "{}"))
+      match errOpt with
+        | Some msg -> raise (@platform.HttpError { kind = @platform.ConnectionFailed, status = 0, message = msg })
+        | None -> @platform.HttpResponse { headers = @map.empty (), body = body, status = status },
+    setNow = \v -> @ref.set st.nowRef v,
+    nowSecs = \_ -> @ref.get st.nowRef
+  }
+}
+
+layer MockHttpClientLayer : @platform.HttpClient with { WireHarness } = {
+  send = \req -> WireHarness.recordCall req
+}
+
+layer TestRemoteConfigLayer : @ai_openai.RemoteDecisionConfig with { WireHarness } = {
+  settings = \_ -> WireHarness.getSettings ()
+}
+
+layer TestClockLayer : @ai.DecisionClock with { WireHarness } = {
+  nowEpochSecs = \_ -> WireHarness.nowSecs ()
+}
+
+-- ---- 3-Provider Roundtrip & Cache Integration ----
+
+test "OpenAI Decisions Gateway roundtrip sends cf-aig headers, caches result, and skips HTTP on cache hit" =
+  let appLayer =
+    WireHarnessLayer
+      |> Layer.provideMerge MockHttpClientLayer
+      |> Layer.provideMerge TestRemoteConfigLayer
+      |> Layer.provideMerge @ai_openai.RemoteDecisionModelLayer
+      |> Layer.provideMerge @ai.MemoryDecisionCacheLayer
+      |> Layer.provideMerge TestClockLayer
+      |> Layer.provideMerge @ai.CachedDecisionResolverLayer
+  (
+    let endpoint = "https://gateway.ai.cloudflare.com/v1/example/team/openai/decisions"
+    let req = openAiReq endpoint
+    let s = @ai_openai.remoteDecisionSettingsOrRaise "test.token_123" None None @ai_openai.RemoteCacheDefault
+    let _ = WireHarness.setSettings s
+    let _ = WireHarness.setNow 1000
+    let _ = WireHarness.setResponse 200 "{\"error\":null,\"model\":\"gpt-6-luna\",\"answers\":[{\"name\":\"accurate\",\"type\":\"predicate\",\"probability\":0.75}]}"
+    let p1 = @ai.DecisionResolver.resolve req 59
+    let _ = @test.assertTrue (probEq p1 0.75)
+    let _ = @test.assertEq (WireHarness.callCount ()) 1
+    let sent =
+      match WireHarness.lastCall () with
+        | Some r -> r
+        | None -> @platform.httpGet ""
+    let _ = @test.assertEq sent.method "POST"
+    let _ = @test.assertEq sent.url endpoint
+    let _ = @test.assertEq (@map.getOr sent.headers "content-type" "") "application/json"
+    let _ = @test.assertEq (@map.getOr sent.headers "cf-aig-authorization" "") "Bearer test.token_123"
+    let _ = @test.assertEq (@map.getOr sent.headers "cf-aig-cache-key" "") ("decision-v1-" ++ @ai.requestKey req)
+    let _ = @test.assertEq (@map.getOr sent.headers "cf-aig-cache-ttl" "") "59"
+    let _ = @test.assertEq (@map.getOr sent.headers "cf-aig-skip-cache" "") "false"
+    let _ = @test.assertTrue (not (@map.has sent.headers "authorization"))
+    let _ = @test.assertEq sent.body "{\"model\":\"gpt-6-luna\",\"input\":\"🌙\\n東京:test\",\"questions\":[{\"type\":\"predicate\",\"name\":\"accurate\",\"instructions\":\"Does the test title describe its assertion?\"}]}"
+    -- Cache hit at 1058 does not call HTTP again
+    let _ = WireHarness.setNow 1058
+    let p2 = @ai.DecisionResolver.resolve req 120
+    let _ = @test.assertTrue (probEq p2 0.75)
+    @test.assertEq (WireHarness.callCount ()) 1
+  )
+    |> Effect.provide appLayer
+    |> catch
+      | @ai.DecisionError { kind = _, message = _ } -> @test.assertTrue false
+
+test "OpenAI direct, dual-token Gateway, pinned proxy, and remoteCache overrides build exact wire requests" =
+  (
+    let directUrl = "https://api.openai.com/v1/decisions"
+    let directReq = openAiReq directUrl
+    let sDirect = @ai_openai.remoteDecisionSettingsOrRaise "openai-tok" None None @ai_openai.RemoteCacheDefault
+    let _ =
+      match @ai_openai.buildDecisionWireRequest directReq sDirect 60 with
+        | Ok w ->
+          let _ = @test.assertEq (@ai_openai.wireRequestMethod w) "POST"
+          let _ = @test.assertEq (@ai_openai.wireRequestUrl w) directUrl
+          let _ = @test.assertTrue (not (@ai_openai.wireRequestFollowRedirects w))
+          let _ = @test.assertEq (@ai_openai.wireRequestTimeoutMs w) 90000
+          let h = @ai_openai.wireRequestHeaders w
+          let _ = @test.assertEq (@map.getOr h "authorization" "") "Bearer openai-tok"
+          let _ = @test.assertTrue (not (@map.has h "cf-aig-authorization"))
+          @test.assertTrue (not (@map.has h "cf-aig-cache-key"))
+        | Err _ -> @test.assertTrue false
+    let gwUrl = "https://gateway.ai.cloudflare.com/v1/example/team/openai/decisions"
+    let gwReq = openAiReq gwUrl
+    let sDualNoCache = @ai_openai.remoteDecisionSettingsOrRaise "prov-tok" None (Some "gw-tok") @ai_openai.RemoteCacheNone
+    let _ =
+      match @ai_openai.buildDecisionWireRequest gwReq sDualNoCache 60 with
+        | Ok w ->
+          let h = @ai_openai.wireRequestHeaders w
+          let _ = @test.assertEq (@map.getOr h "authorization" "") "Bearer prov-tok"
+          let _ = @test.assertEq (@map.getOr h "cf-aig-authorization" "") "Bearer gw-tok"
+          @test.assertTrue (not (@map.has h "cf-aig-cache-key"))
+        | Err _ -> @test.assertTrue false
+    let pin = "https://Decision.proxy.test:8443/placeholder/../custom%20predicates/v2/?region=test#local"
+    let pinReq = openAiReq pin
+    let sPinCache = @ai_openai.remoteDecisionSettingsOrRaise "proxy-tok" (Some pin) None @ai_openai.RemoteCacheCloudflare
+    match @ai_openai.buildDecisionWireRequest pinReq sPinCache 60 with
+      | Ok w ->
+        let _ = @test.assertEq (@ai_openai.wireRequestUrl w) "https://decision.proxy.test:8443/custom%20predicates/v2/?region=test"
+        let h = @ai_openai.wireRequestHeaders w
+        let _ = @test.assertEq (@map.getOr h "authorization" "") "Bearer proxy-tok"
+        let _ = @test.assertEq (@map.getOr h "cf-aig-cache-key" "") ("decision-v1-" ++ @ai.requestKey pinReq)
+        let _ = @test.assertEq (@map.getOr h "cf-aig-cache-ttl" "") "60"
+        @test.assertEq (@map.getOr h "cf-aig-skip-cache" "") "false"
+      | Err _ -> @test.assertTrue false
+  )
+    |> catch
+      | @ai.DecisionError { kind = _, message = _ } -> @test.assertTrue false
+
+test "Jev Workers AI and Jev System One roundtrips encode bodies, headers, and parse responses" =
+  let appLayer =
+    WireHarnessLayer
+      |> Layer.provideMerge MockHttpClientLayer
+      |> Layer.provideMerge TestRemoteConfigLayer
+      |> Layer.provideMerge @ai_openai.RemoteDecisionModelLayer
+      |> Layer.provideMerge @ai.MemoryDecisionCacheLayer
+      |> Layer.provideMerge TestClockLayer
+      |> Layer.provideMerge @ai.CachedDecisionResolverLayer
+  (
+    let wEndpoint = "https://api.cloudflare.com/client/v4/accounts/example/ai/run"
+    let wReq = workersReq wEndpoint "custom/team.name" "typesafe/jev"
+    let _ = WireHarness.setSettings (@ai_openai.remoteDecisionSettingsOrRaise "workers-tok" None None @ai_openai.RemoteCacheDefault)
+    let _ = WireHarness.setNow 1000
+    let _ = WireHarness.setResponse 200 "{\"success\":true,\"result\":{\"state\":\"Completed\",\"result\":{\"model\":\"jev-1.13.0\",\"answers\":{\"accurate\":{\"type\":\"noul\",\"noul\":0}}}}}"
+    let wp = @ai.DecisionResolver.resolve wReq 60
+    let _ = @test.assertTrue (probEq wp 0.0)
+    let wSent =
+      match WireHarness.lastCall () with
+        | Some r -> r
+        | None -> @platform.httpGet ""
+    let _ = @test.assertEq wSent.url wEndpoint
+    let _ = @test.assertEq (@map.getOr wSent.headers "authorization" "") "Bearer workers-tok"
+    let _ = @test.assertEq (@map.getOr wSent.headers "cf-aig-gateway-id" "") "custom/team.name"
+    let _ = @test.assertEq (@map.getOr wSent.headers "cf-aig-cache-key" "") ("decision-v1-" ++ @ai.requestKey wReq)
+    let _ = @test.assertEq wSent.body "{\"model\":\"typesafe/jev\",\"input\":{\"state\":\"🌙\\n東京:test\",\"questions\":{\"accurate\":{\"type\":\"noul\",\"instructions\":\"Does the test title describe its assertion?\"}}}}"
+    -- System One
+    let sEndpoint = "https://api.typesafe.ai/v1/systemone"
+    let sReq = systemOneReq sEndpoint "jev-latest"
+    let _ = WireHarness.setSettings (@ai_openai.remoteDecisionSettingsOrRaise "sys-tok" None None @ai_openai.RemoteCacheDefault)
+    let _ = WireHarness.setResponse 200 "{\"model\":\"jev-1.14.0\",\"answers\":{\"accurate\":{\"type\":\"noul\",\"noul\":0.625}}}"
+    let sp = @ai.DecisionResolver.resolve sReq 60
+    let _ = @test.assertTrue (probEq sp 0.625)
+    let sSent =
+      match WireHarness.lastCall () with
+        | Some r -> r
+        | None -> @platform.httpGet ""
+    let _ = @test.assertEq sSent.url sEndpoint
+    let _ = @test.assertEq (@map.getOr sSent.headers "authorization" "") "Bearer sys-tok"
+    let _ = @test.assertTrue (not (@map.has sSent.headers "cf-aig-gateway-id"))
+    let _ = @test.assertTrue (not (@map.has sSent.headers "cf-aig-cache-key"))
+    @test.assertEq sSent.body "{\"model\":\"jev-latest\",\"state\":\"🌙\\n東京:test\",\"questions\":{\"accurate\":{\"type\":\"noul\",\"instructions\":\"Does the test title describe its assertion?\"}}}"
+  )
+    |> Effect.provide appLayer
+    |> catch
+      | @ai.DecisionError { kind = _, message = _ } -> @test.assertTrue false
+
+-- ---- Security Rejections Before Transport ----
+
+test "rejects CRLF/control header injection, userinfo URLs, non-HTTPS schemes, and mismatched routes with zero HTTP calls" =
+  let appLayer =
+    WireHarnessLayer
+      |> Layer.provideMerge MockHttpClientLayer
+      |> Layer.provideMerge TestRemoteConfigLayer
+      |> Layer.provideMerge @ai_openai.RemoteDecisionModelLayer
+      |> Layer.provideMerge @ai.MemoryDecisionCacheLayer
+      |> Layer.provideMerge TestClockLayer
+      |> Layer.provideMerge @ai.CachedDecisionResolverLayer
+  (
+    let _ = @test.assertEq (resultErrKind (@ai_openai.remoteDecisionSettingsSimple "tok\r\nX-Evil: 1")) "InvalidHeaderValue"
+    let _ = @test.assertEq (resultErrKind (@ai_openai.remoteDecisionSettingsSimple "tok\nnext")) "InvalidHeaderValue"
+    let _ = @test.assertEq (resultErrKind (@ai_openai.remoteDecisionSettingsSimple (strWithByte "tok" 0 "null"))) "InvalidHeaderValue"
+    let _ = @test.assertEq (resultErrKind (@ai_openai.remoteDecisionSettingsSimple (strWithByte "tok" 7 "bell"))) "InvalidHeaderValue"
+    let _ = @test.assertEq (resultErrKind (@ai_openai.remoteDecisionSettingsSimple (strWithByte "tok" 127 "del"))) "InvalidHeaderValue"
+    let _ = @test.assertEq (resultErrKind (@ai_openai.remoteDecisionSettingsSimple (strWithByte "tok" 9 "tab"))) "InvalidHeaderValue"
+    let _ = @test.assertEq (resultErrKind (@ai_openai.remoteDecisionSettings "tok" None (Some "gw\r\nbad") @ai_openai.RemoteCacheDefault)) "InvalidHeaderValue"
+    let _ = @test.assertEq (resultErrKind (@ai_openai.remoteDecisionSettings "tok" (Some "https://api.openai.com/v1/decisions") (Some "gw-tok") @ai_openai.RemoteCacheDefault)) "InvalidEndpoint"
+    let _ = @test.assertEq (resultErrKind (@ai_openai.remoteDecisionSettings "tok" (Some "http://proxy.test/v1/decisions") None @ai_openai.RemoteCacheDefault)) "InvalidEndpoint"
+    let _ = @test.assertEq (resultErrKind (@ai_openai.remoteDecisionSettings "tok" (Some "https://user:pass@proxy.test/v1/decisions") None @ai_openai.RemoteCacheDefault)) "InvalidEndpoint"
+    let _ = @test.assertEq (resultErrKind (@ai_openai.remoteDecisionSettings "tok" (Some "https://gateway.ai.cloudflare.com:8443/v1/a/g/openai/decisions") (Some "gw") @ai_openai.RemoteCacheDefault)) "InvalidEndpoint"
+    let _ = WireHarness.setSettings (@ai_openai.remoteDecisionSettingsOrRaise "tok" None None @ai_openai.RemoteCacheDefault)
+    let _ = WireHarness.resetCalls ()
+    let checkRejectedReq = (\req expected ->
+      let got =
+        (
+          let _ = @ai.DecisionResolver.resolve req 60
+          "OK"
+        )
+          |> catch
+            | @ai.DecisionError { kind, message = _ } -> kindStr kind
+      let _ = @test.assertEq got expected
+      @test.assertEq (WireHarness.callCount ()) 0)
+    let _ = checkRejectedReq (openAiReq "https://user:pass@api.openai.com/v1/decisions") "InvalidEndpoint"
+    let _ = checkRejectedReq (openAiReq "https://gateway.ai.cloudflare.com@evil.test/v1/example/team/openai/decisions") "InvalidEndpoint"
+    let _ = checkRejectedReq (openAiReq "http://api.openai.com/v1/decisions") "InvalidEndpoint"
+    let _ = checkRejectedReq (openAiReq "file:///etc/passwd") "InvalidEndpoint"
+    let _ = checkRejectedReq (openAiReq "/v1/decisions") "InvalidEndpoint"
+    let _ = checkRejectedReq (openAiReq "https://gateway.ai.cloudflare.com:8443/v1/example/team/openai/decisions") "InvalidEndpoint"
+    let _ = checkRejectedReq (openAiReq "https://api.openai.com/v1/decisions/") "InvalidEndpoint"
+    let _ = checkRejectedReq (openAiReq "https://gateway.ai.cloudflare.com/v1//team/openai/decisions") "InvalidEndpoint"
+    let _ = checkRejectedReq (openAiReq "https://api.typesafe.ai/v1/systemone") "InvalidEndpoint"
+    let _ = checkRejectedReq (workersReq "https://api.cloudflare.com/client/v4/accounts/example/ai/run" "team\r\nX-Evil: 1" "typesafe/jev") "InvalidHeaderValue"
+    let _ = checkRejectedReq (workersReq "https://api.cloudflare.com/client/v4/accounts/example/ai/run" (strWithByte "team" 7 "x") "typesafe/jev") "InvalidHeaderValue"
+    let _ = checkRejectedReq (workersReq "https://api.typesafe.ai/v1/systemone" "team" "typesafe/jev") "InvalidEndpoint"
+    checkRejectedReq (systemOneReq "https://api.cloudflare.com/client/v4/accounts/example/ai/run" "jev-latest") "InvalidEndpoint"
+  )
+    |> Effect.provide appLayer
+    |> catch
+      | @ai.DecisionError { kind = _, message = _ } -> @test.assertTrue false
+
+-- ---- Redirect Disablement, Non-2xx, Transport Error, and Malformed Responses ----
+
+test "rejects redirects, non-2xx HTTP statuses, transport failures, and malformed/cross-protocol responses without caching" =
+  let appLayer =
+    WireHarnessLayer
+      |> Layer.provideMerge MockHttpClientLayer
+      |> Layer.provideMerge TestRemoteConfigLayer
+      |> Layer.provideMerge @ai_openai.RemoteDecisionModelLayer
+      |> Layer.provideMerge @ai.MemoryDecisionCacheLayer
+      |> Layer.provideMerge TestClockLayer
+      |> Layer.provideMerge @ai.CachedDecisionResolverLayer
+  (
+    let _ = WireHarness.setSettings (@ai_openai.remoteDecisionSettingsOrRaise "tok" None None @ai_openai.RemoteCacheDefault)
+    let _ = WireHarness.setNow 1000
+    let oReq = openAiReq "https://api.openai.com/v1/decisions"
+    let wReq = workersReq "https://api.cloudflare.com/client/v4/accounts/example/ai/run" "team" "typesafe/jev"
+    let sReq = systemOneReq "https://api.typesafe.ai/v1/systemone" "jev-latest"
+    -- Redirects (301, 302, 307, 308) rejected and never cached
+    let _ = WireHarness.setResponse 301 ""
+    let r301 =
+      (
+        let _ = @ai.DecisionResolver.resolve oReq 60
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    let _ = @test.assertEq r301 "RedirectNotAllowed"
+    let _ = WireHarness.setResponse 302 ""
+    let r302 =
+      (
+        let _ = @ai.DecisionResolver.resolve oReq 60
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    let _ = @test.assertEq r302 "RedirectNotAllowed"
+    let _ = WireHarness.setResponse 307 ""
+    let r307 =
+      (
+        let _ = @ai.DecisionResolver.resolve oReq 60
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    let _ = @test.assertEq r307 "RedirectNotAllowed"
+    let _ = WireHarness.setResponse 308 ""
+    let r308 =
+      (
+        let _ = @ai.DecisionResolver.resolve oReq 60
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    let _ = @test.assertEq r308 "RedirectNotAllowed"
+    -- Non-2xx status codes
+    let _ = WireHarness.setResponse 429 "{}"
+    let r429 =
+      (
+        let _ = @ai.DecisionResolver.resolve oReq 60
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    let _ = @test.assertEq r429 "HttpStatus:429"
+    let _ = WireHarness.setResponse 500 "err"
+    let r500 =
+      (
+        let _ = @ai.DecisionResolver.resolve oReq 60
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    let _ = @test.assertEq r500 "HttpStatus:500"
+    -- Transport error
+    let _ = WireHarness.setTransportError (Some "connection reset")
+    let rNet =
+      (
+        let _ = @ai.DecisionResolver.resolve oReq 60
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    let _ = @test.assertEq rNet "TransportFailed"
+    -- Malformed & cross-protocol responses
+    let badOpenAi = [
+      "{bad",
+      "{\"error\":false,\"model\":\"gpt-6-luna\",\"answers\":[{\"name\":\"accurate\",\"type\":\"predicate\",\"probability\":0}]}",
+      "{\"model\":\"other\",\"answers\":[{\"name\":\"accurate\",\"type\":\"predicate\",\"probability\":0}]}",
+      "{\"model\":\"gpt-6-luna\",\"answers\":[]}",
+      "{\"model\":\"gpt-6-luna\",\"answers\":[{\"name\":\"accurate\",\"type\":\"predicate\",\"probability\":1},{}]}",
+      "{\"model\":\"gpt-6-luna\",\"answers\":[{\"name\":\"wrong\",\"type\":\"predicate\",\"probability\":0}]}",
+      "{\"model\":\"gpt-6-luna\",\"answers\":[{\"name\":\"accurate\",\"type\":\"score\",\"probability\":0}]}",
+      "{\"model\":\"gpt-6-luna\",\"answers\":[{\"name\":\"accurate\",\"type\":\"predicate\",\"probability\":-0.1}]}",
+      "{\"model\":\"gpt-6-luna\",\"answers\":[{\"name\":\"accurate\",\"type\":\"predicate\",\"probability\":1e999}]}",
+      "{\"model\":\"gpt-6-luna\",\"answers\":[{\"name\":\"accurate\",\"type\":\"predicate\",\"probability\":\"1\"}]}",
+      "{\"model\":\"gpt-6-luna\",\"model\":\"gpt-6-luna\",\"answers\":[{\"name\":\"accurate\",\"type\":\"predicate\",\"probability\":0.5}]}",
+      "{\"model\":\"jev-1.14.0\",\"answers\":{\"accurate\":{\"type\":\"noul\",\"noul\":0.625}}}"
+    ]
+    let _ = @list.fold (\_ body ->
+      let _ = WireHarness.setResponse 200 body
+      let got =
+        (
+          let _ = @ai.DecisionResolver.resolve oReq 60
+          "OK"
+        )
+          |> catch
+            | @ai.DecisionError { kind, message = _ } -> kindStr kind
+      @test.assertEq got "InvalidResponse") () badOpenAi
+    let _ = WireHarness.setResponse 200 "{\"success\":true,\"result\":{\"state\":\"Running\",\"result\":{\"answers\":{\"accurate\":{\"type\":\"noul\",\"noul\":0}}}}}"
+    let rw1 =
+      (
+        let _ = @ai.DecisionResolver.resolve wReq 60
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    let _ = @test.assertEq rw1 "InvalidResponse"
+    let _ = WireHarness.setResponse 200 "{\"success\":true,\"result\":{\"state\":\"Completed\",\"result\":{\"answers\":{\"accurate\":{\"type\":\"noul\",\"noul\":0.5},\"extra\":{\"type\":\"noul\",\"noul\":0.5}}}}}"
+    let rw2 =
+      (
+        let _ = @ai.DecisionResolver.resolve wReq 60
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    let _ = @test.assertEq rw2 "InvalidResponse"
+    let _ = WireHarness.setResponse 200 "{\"error\":\"failed\",\"model\":\"jev-latest\",\"answers\":{\"accurate\":{\"type\":\"noul\",\"noul\":0.5}}}"
+    let rs1 =
+      (
+        let _ = @ai.DecisionResolver.resolve sReq 60
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    let _ = @test.assertEq rs1 "InvalidResponse"
+    let _ = WireHarness.setResponse 200 "{\"success\":true,\"result\":{\"state\":\"Completed\",\"result\":{\"answers\":{\"accurate\":{\"type\":\"noul\",\"noul\":0.5}}}}}"
+    let rs2 =
+      (
+        let _ = @ai.DecisionResolver.resolve sReq 60
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    let _ = @test.assertEq rs2 "InvalidResponse"
+    -- None of the rejected responses were written to cache
+    let _ =
+      match @ai.lookupCachedDecision oReq 60 1000 with
+        | None -> ()
+        | Some _ -> @test.assertTrue false
+    let _ =
+      match @ai.lookupCachedDecision wReq 60 1000 with
+        | None -> ()
+        | Some _ -> @test.assertTrue false
+    match @ai.lookupCachedDecision sReq 60 1000 with
+      | None -> ()
+      | Some _ -> @test.assertTrue false
+  )
+    |> Effect.provide appLayer
+    |> catch
+      | @ai.DecisionError { kind = _, message = _ } -> @test.assertTrue false

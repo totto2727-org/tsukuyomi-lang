@@ -829,6 +829,9 @@ impl.Bind(ref.component("std_domain_runtime")) {
         impl.file("toolchain/std/content/collection.tky", "Schema validation for selected Markdown files"),
         impl.file("toolchain/std/content/router.tky", "Collection index and detail routes"),
         impl.file("toolchain/std/ui/markdown.tky", "@ui XSS-safe Markdown parser and renderer"),
+        impl.file("toolchain/std/ai/decision.tky", "@ai typed probability DecisionModel, v1 SHA-256 cache keys, and strict 5-field cache record codec"),
+        impl.file("toolchain/std/ai/decision_cache.tky", "@ai pluggable in-memory and directory DecisionCache layers"),
+        impl.file("toolchain/std/ai_openai/decision_wire.tky", "@ai_openai decision-kit compatible remote @platform.HttpClient wire layer"),
         impl.file("toolchain/compiler/ui_plan/ui_plan.tky", "Static Signal TemplatePlan analyzer"),
     ]
     verified_by = [
@@ -846,6 +849,8 @@ impl.Bind(ref.component("std_domain_runtime")) {
         impl.file("toolchain/std/ui/signal_bounds_test.tky", "ui contract tests"),
         impl.file("toolchain/std/ui/ui_signal_conformance_test.tky", "ui conformance tests"),
         impl.file("toolchain/std/ai_openai/sql_ai_conformance_test.tky", "ai_openai conformance tests"),
+        impl.file("toolchain/std/ai/decision_test.tky", "@ai DecisionModel, Unicode v1 vectors, TTL boundaries, and fail-closed cache tests"),
+        impl.file("toolchain/std/ai_openai/decision_wire_test.tky", "@ai_openai remote decision wire, header/URL security, and redirect rejection tests"),
         impl.file("toolchain/std/sql_sqlite/transaction_conformance_e2e_test.tky", "sql_sqlite conformance tests"),
         impl.file("toolchain/std/resilience/stream_resilience_conformance_test.tky", "resilience contract tests"),
         impl.file("toolchain/std/pool/bulkhead_test.tky", "pool contract tests"),
@@ -889,6 +894,8 @@ impl.Bind(ref.invariant("std_domain_safety_contracts")) {
         impl.file("toolchain/std/ui/signal_bounds_test.tky", "ui contract tests"),
         impl.file("toolchain/std/ui/ui_signal_conformance_test.tky", "ui conformance tests"),
         impl.file("toolchain/std/ai_openai/sql_ai_conformance_test.tky", "ai_openai conformance tests"),
+        impl.file("toolchain/std/ai/decision_test.tky", "@ai DecisionModel, Unicode v1 vectors, TTL boundaries, and fail-closed cache tests"),
+        impl.file("toolchain/std/ai_openai/decision_wire_test.tky", "@ai_openai remote decision wire, header/URL security, and redirect rejection tests"),
         impl.file("toolchain/std/sql_sqlite/transaction_conformance_e2e_test.tky", "sql_sqlite conformance tests"),
         impl.file("toolchain/std/resilience/stream_resilience_conformance_test.tky", "resilience contract tests"),
         impl.file("toolchain/std/pool/bulkhead_test.tky", "pool contract tests"),

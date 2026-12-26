@@ -1,0 +1,596 @@
+-- Blackbox tests for std/ai DecisionModel, v1 SHA-256 Unicode vectors, strict 5-field
+-- <digest>.json cache records, TTL/timestamp boundaries, cache-only lookup, and fail-closed safety.
+
+-- ---- Helpers ----
+
+fn probEq : @ai.Probability -> F64 -> Bool
+fn probEq p expected =
+  match @ai.probability expected with
+    | Ok ep -> p == ep
+    | Err _ -> false
+
+fn kindStr : @ai.DecisionErrorKind -> String
+fn kindStr kind =
+  match kind with
+    | @ai.InvalidRequest -> "InvalidRequest"
+    | @ai.InvalidConfig -> "InvalidConfig"
+    | @ai.InvalidProbability -> "InvalidProbability"
+    | @ai.InvalidDigest -> "InvalidDigest"
+    | @ai.CacheMiss -> "CacheMiss"
+    | @ai.InvalidCache -> "InvalidCache"
+    | @ai.CacheReadFailed -> "CacheReadFailed"
+    | @ai.CacheWriteFailed -> "CacheWriteFailed"
+    | @ai.InvalidEndpoint -> "InvalidEndpoint"
+    | @ai.InvalidHeaderValue -> "InvalidHeaderValue"
+    | @ai.RedirectNotAllowed -> "RedirectNotAllowed"
+    | @ai.TransportFailed -> "TransportFailed"
+    | @ai.HttpStatus s -> "HttpStatus:" ++ @int.toString s
+    | @ai.InvalidResponse -> "InvalidResponse"
+
+fn unwrapErrKind : Result a @ai.DecisionError -> String
+fn unwrapErrKind res =
+  match res with
+    | Ok _ -> "OK"
+    | Err err -> kindStr (@ai.decisionErrorInfo err).kind
+
+fn sampleOpenAiReq : Unit -> @ai.DecisionRequest ! [@ai.DecisionError]
+fn sampleOpenAiReq () =
+  match @ai.openAiDecisionRequest "local-demo" "https://gateway.ai.cloudflare.com/v1/example/team/openai/decisions" "gpt-6-luna" "accurate" "Does the test title describe its assertion?" "🌙\n東京:test" with
+    | Ok r -> r
+    | Err err -> raise err
+
+fn invalidUtf8ByteStr : Unit -> String
+fn invalidUtf8ByteStr () =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushByte buf 255
+    @mutableBuffer.toString buf)
+
+-- ---- Shared Static Test Harness (zero dynamic Layer.provide) ----
+
+record HarnessState {
+  mu : Semaphore,
+  memStore : @ai.MemoryDecisionCacheStore,
+  cacheDir : String,
+  nowRef : Ref,
+  remoteCallsRef : Ref,
+  remoteProbBitsRef : Ref,
+  ioFailReadRef : Ref
+}
+
+capability TestHarness {
+  memStore : Unit -> @ai.MemoryDecisionCacheStore ! Never,
+  cacheDir : Unit -> String ! Never,
+  setNow : Int -> Unit ! Never,
+  nowSecs : Unit -> Int ! Never,
+  remoteCalls : Unit -> Int ! Never,
+  resetRemoteCalls : Unit -> Unit ! Never,
+  bumpRemote : Unit -> Int ! Never,
+  setRemoteProb : F64 -> Unit ! Never,
+  getRemoteProb : Unit -> F64 ! Never,
+  setIoFailRead : Bool -> Unit ! Never,
+  isIoFailRead : Unit -> Bool ! Never
+}
+
+fn acquireHarness : Unit -> HarnessState with { Async, Mut, Fs }
+fn acquireHarness () =
+  let dir =
+    @fs.mkdtemp "/tmp/tky-ai-decision-test-"
+      |> catch
+        | IoError { message = _ } -> ""
+  let bits075 = @float.toBits 0.75
+  HarnessState {
+    mu = @semaphore.make 1,
+    memStore = @ai.memoryDecisionCacheNew (),
+    cacheDir = dir,
+    nowRef = @ref.new 1000,
+    remoteCallsRef = @ref.new 0,
+    remoteProbBitsRef = @ref.new bits075,
+    ioFailReadRef = @ref.new 0
+  }
+
+fn releaseHarness : HarnessState -> Unit with { Async, Mut, Fs }
+fn releaseHarness st =
+  let _ = @ai.memoryDecisionCacheClear st.memStore
+  let _ = @semaphore.withPermits st.mu 1 (\() ->
+    let _ = @ref.set st.nowRef 0
+    let _ = @ref.set st.remoteCallsRef 0
+    @ref.set st.ioFailReadRef 0)
+  if @str.len st.cacheDir > 0 then
+    (@fs.removeAll st.cacheDir)
+      |> catch
+        | IoError { message = _ } -> ()
+  else
+    ()
+
+scoped layer TestHarnessLayer : TestHarness with { Async, Mut, Fs } = {
+  acquire = acquireHarness (),
+  release = \st -> releaseHarness st,
+  make = \st -> {
+    memStore = \_ -> st.memStore,
+    cacheDir = \_ -> st.cacheDir,
+    setNow = \v -> @ref.set st.nowRef v,
+    nowSecs = \_ -> @ref.get st.nowRef,
+    remoteCalls = \_ -> @ref.get st.remoteCallsRef,
+    resetRemoteCalls = \_ -> @ref.set st.remoteCallsRef 0,
+    bumpRemote = \_ ->
+      @semaphore.withPermits st.mu 1 (\() ->
+        let next = @ref.get st.remoteCallsRef + 1
+        let _ = @ref.set st.remoteCallsRef next
+        next),
+    setRemoteProb = \f -> @ref.set st.remoteProbBitsRef (@float.toBits f),
+    getRemoteProb = \_ -> @float.fromBits (@ref.get st.remoteProbBitsRef),
+    setIoFailRead = \flag -> @ref.set st.ioFailReadRef (if flag then 1 else 0),
+    isIoFailRead = \_ -> @ref.get st.ioFailReadRef != 0
+  }
+}
+
+layer HarnessMemConfigLayer : @ai.MemoryDecisionCacheConfig with { TestHarness } = {
+  store = \_ -> TestHarness.memStore ()
+}
+
+layer HarnessDirConfigLayer : @ai.DecisionCacheDirConfig with { TestHarness } = {
+  cacheDir = \_ -> TestHarness.cacheDir ()
+}
+
+layer HarnessClockLayer : @ai.DecisionClock with { TestHarness } = {
+  nowEpochSecs = \_ -> TestHarness.nowSecs ()
+}
+
+layer CountingRemoteModelLayer : @ai.DecisionModel with { TestHarness } = {
+  decide = \_req _ttl ->
+    let _ = TestHarness.bumpRemote ()
+    @ai.probabilityOrRaise (TestHarness.getRemoteProb ())
+}
+
+fn classifyIoKind : String -> @platform.PlatformErrorKind
+fn classifyIoKind msg =
+  if @str.contains msg "No such file" || @str.contains msg "not found" || @str.contains msg "ENOENT" then
+    @platform.NotFound
+  else if @str.contains msg "Permission denied" || @str.contains msg "EACCES" then
+    @platform.PermissionDenied
+  else
+    @platform.Other
+
+fn testFsRead : String -> String ! [@platform.PlatformError] with { Fs, TestHarness }
+fn testFsRead path =
+  if TestHarness.isIoFailRead () then
+    raise (@platform.PlatformError { kind = @platform.PermissionDenied, message = "simulated read EACCES" })
+  else
+    @fs.readFile path
+      |> catch
+        | IoError { message } ->
+          raise (@platform.PlatformError { kind = classifyIoKind message, message = message })
+
+fn testFsWrite : String -> String -> Unit ! [@platform.PlatformError] with { Fs }
+fn testFsWrite path content =
+  @fs.writeFile path content
+    |> catch
+      | IoError { message } ->
+        raise (@platform.PlatformError { kind = classifyIoKind message, message = message })
+
+fn testFsIsDir : String -> Bool with { Fs }
+fn testFsIsDir path =
+  let meta = @fs.lstat path
+  @array.len meta >= 9 && @array.getOr meta 0 0 != 0 && @array.getOr meta 1 0 == 2
+
+layer TestRealFsLayer : @platform.FileSystem with { Fs, TestHarness } = {
+  readFile = \path -> testFsRead path,
+  writeFile = \path content -> testFsWrite path content,
+  exists = \path -> @fs.exists path,
+  isDir = \path -> testFsIsDir path,
+  listDir = \path ->
+    let xs =
+      @fs.listDir path
+        |> catch
+          | IoError { message } ->
+            raise (@platform.PlatformError { kind = classifyIoKind message, message = message })
+    @array.fromList xs,
+  mkdirAll = \path ->
+    @fs.mkdirAll path
+      |> catch
+        | IoError { message } ->
+          raise (@platform.PlatformError { kind = classifyIoKind message, message = message }),
+  remove = \path ->
+    @fs.removeAll path
+      |> catch
+        | IoError { message } ->
+          raise (@platform.PlatformError { kind = classifyIoKind message, message = message })
+}
+
+-- ---- Official 3 Unicode Vectors & Request Validation ----
+
+test "official decision-kit 3 Unicode SHA-256 cache key vectors match exactly" =
+  let openaiRes = @ai.openAiDecisionRequest "local-demo" "https://gateway.ai.cloudflare.com/v1/example/team/openai/decisions" "gpt-6-luna" "accurate" "Does the test title describe its assertion?" "🌙\n東京:test"
+  let workersRes = @ai.jevWorkersDecisionRequest "local-demo" "https://api.cloudflare.com/client/v4/accounts/example/ai/run" "team" "typesafe/jev" "accurate" "Does the test title describe its assertion?" "🌙\n東京:test"
+  let systemOneRes = @ai.jevSystemOneDecisionRequest "local-demo" "https://api.typesafe.ai/v1/systemone" "jev-latest" "accurate" "Does the test title describe its assertion?" "🌙\n東京:test"
+  let _ =
+    match openaiRes with
+      | Ok r ->
+        @test.assertEq (@ai.requestKey r) "4f4d091afff8db044b271f7905042f7f03a292ee6afc1d99824d1cef1c265c9e"
+      | Err _ -> @test.assertTrue false
+  let _ =
+    match workersRes with
+      | Ok r ->
+        @test.assertEq (@ai.requestKey r) "70bbed2975c17cbe3b22d6c2bb37b7db931df6f161f1da9e2c57848675bad2ca"
+      | Err _ -> @test.assertTrue false
+  match systemOneRes with
+    | Ok r ->
+      @test.assertEq (@ai.requestKey r) "fbd8820ef042e1eb4e27269a3dfc855899208e8061272e06d2dbc1d32ef42264"
+    | Err _ -> @test.assertTrue false
+
+test "cache key framing separates field boundaries, Unicode forms, blank scope, and invalid UTF-8" =
+  let k1 =
+    match @ai.openAiDecisionRequest "s" "https://e" "m" "n" "ab" "c" with
+      | Ok r -> @ai.requestKey r
+      | Err _ -> ""
+  let k2 =
+    match @ai.openAiDecisionRequest "s" "https://e" "m" "n" "a" "bc" with
+      | Ok r -> @ai.requestKey r
+      | Err _ -> ""
+  let eNfd =
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.new ()
+      let _ = @mutableBuffer.pushByte buf 101
+      let _ = @mutableBuffer.pushByte buf 204
+      let _ = @mutableBuffer.pushByte buf 129
+      @mutableBuffer.toString buf)
+  let kNfd =
+    match @ai.openAiDecisionRequest "s" "https://e" "m" "n" "i" eNfd with
+      | Ok r -> @ai.requestKey r
+      | Err _ -> ""
+  let kNfc =
+    match @ai.openAiDecisionRequest "s" "https://e" "m" "n" "i" "é" with
+      | Ok r -> @ai.requestKey r
+      | Err _ -> ""
+  let _ = @test.assertTrue (k1 != k2 && @str.len k1 == 64 && @str.len k2 == 64)
+  let _ = @test.assertTrue (kNfd != kNfc && @str.len kNfd == 64 && @str.len kNfc == 64)
+  let _ = @test.assertEq (unwrapErrKind (@ai.openAiDecisionRequest "" "https://e" "m" "n" "i" "x")) "InvalidRequest"
+  let _ = @test.assertEq (unwrapErrKind (@ai.openAiDecisionRequest " \t\n " "https://e" "m" "n" "i" "x")) "InvalidRequest"
+  let bad = invalidUtf8ByteStr ()
+  let _ = @test.assertEq (unwrapErrKind (@ai.openAiDecisionRequest "s" "https://e" "m" "n" "i" bad)) "InvalidRequest"
+  @test.assertEq (unwrapErrKind (@ai.jevWorkersDecisionRequest "s" "https://e" bad "m" "n" "i" "x")) "InvalidRequest"
+
+-- ---- Probability & Digest Validation ----
+
+test "Probability accepts [0.0, 1.0], normalizes -0.0, and rejects NaN, Inf, and out-of-range" =
+  let _ =
+    match @ai.probability 0.0 with
+      | Ok p -> @test.assertEq (@ai.probabilityToJson p) "0"
+      | Err _ -> @test.assertTrue false
+  let _ =
+    match @ai.probability @float.negZero with
+      | Ok p ->
+        let _ = @test.assertEq (@ai.probabilityToJson p) "0"
+        @test.assertEq (@float.toBits (@ai.probabilityValue p)) (@float.toBits 0.0)
+      | Err _ -> @test.assertTrue false
+  let _ =
+    match @ai.probability 1.0 with
+      | Ok p -> @test.assertEq (@ai.probabilityToJson p) "1"
+      | Err _ -> @test.assertTrue false
+  let _ =
+    match @ai.probability 0.75 with
+      | Ok p -> @test.assertEq (@ai.probabilityToJson p) "0.75"
+      | Err _ -> @test.assertTrue false
+  let _ = @test.assertEq (unwrapErrKind (@ai.probability @float.nan)) "InvalidProbability"
+  let _ = @test.assertEq (unwrapErrKind (@ai.probability @float.infinity)) "InvalidProbability"
+  let _ = @test.assertEq (unwrapErrKind (@ai.probability @float.negInfinity)) "InvalidProbability"
+  let _ = @test.assertEq (unwrapErrKind (@ai.probability (-0.0001))) "InvalidProbability"
+  @test.assertEq (unwrapErrKind (@ai.probability 1.0001)) "InvalidProbability"
+
+test "DecisionDigest enforces exact 64-character lowercase hexadecimal format" =
+  let valid = "4f4d091afff8db044b271f7905042f7f03a292ee6afc1d99824d1cef1c265c9e"
+  let _ =
+    match @ai.decisionDigest valid with
+      | Ok d -> @test.assertEq (@ai.digestFileName d) (valid ++ ".json")
+      | Err _ -> @test.assertTrue false
+  let _ = @test.assertEq (unwrapErrKind (@ai.decisionDigest "4F4D091afff8db044b271f7905042f7f03a292ee6afc1d99824d1cef1c265c9e")) "InvalidDigest"
+  let _ = @test.assertEq (unwrapErrKind (@ai.decisionDigest "4f4d091afff8db044b271f7905042f7f03a292ee6afc1d99824d1cef1c265c9")) "InvalidDigest"
+  let _ = @test.assertEq (unwrapErrKind (@ai.decisionDigest (valid ++ "0"))) "InvalidDigest"
+  let _ = @test.assertEq (unwrapErrKind (@ai.decisionDigest "../4f4d091afff8db044b271f7905042f7f03a292ee6afc1d99824d1cef1c265")) "InvalidDigest"
+  @test.assertEq (unwrapErrKind (@ai.decisionDigest "4f4d091afff8db044b271f7905042f7f03a292ee6afc1d99824d1cef1c265c9z")) "InvalidDigest"
+
+-- ---- Strict 5-Field <digest>.json Codec & Non-Secret Storage ----
+
+test "encodeCacheRecord stores strictly 5 fields and excludes request text and secrets" =
+  (
+    let req = sampleOpenAiReq ()
+    let prob = @ai.probabilityOrRaise 0.75
+    let rec =
+      match @ai.decisionCacheRecordForTtl (@ai.requestDigest req) 1000 59 prob with
+        | Ok r -> r
+        | Err err -> raise err
+    let encoded = @ai.encodeCacheRecord rec
+    let expected = "{\"version\":1,\"key\":\"" ++ @ai.requestKey req ++ "\",\"createdAt\":1000,\"expiresAt\":1059,\"probability\":0.75}"
+    let _ = @test.assertEq encoded expected
+    let _ = @test.assertTrue (not (@str.contains encoded "🌙"))
+    let _ = @test.assertTrue (not (@str.contains encoded "東京"))
+    let _ = @test.assertTrue (not (@str.contains encoded "accurate"))
+    let _ = @test.assertTrue (not (@str.contains encoded "Does the test"))
+    let _ = @test.assertTrue (not (@str.contains encoded "local-demo"))
+    let _ = @test.assertTrue (not (@str.contains encoded "gpt-6-luna"))
+    let decoded = @ai.decodeCacheRecord (@ai.requestDigest req) encoded
+    match decoded with
+      | Ok d ->
+        let _ = @test.assertEq (@ai.recordVersion d) 1
+        let _ = @test.assertEq (@ai.digestHex (@ai.recordKey d)) (@ai.requestKey req)
+        let _ = @test.assertEq (@ai.recordCreatedAt d) 1000
+        let _ = @test.assertEq (@ai.recordExpiresAt d) 1059
+        @test.assertTrue (probEq (@ai.recordProbability d) 0.75)
+      | Err _ -> @test.assertTrue false
+  )
+    |> catch
+      | @ai.DecisionError { kind = _, message = _ } -> @test.assertTrue false
+
+test "decodeCacheRecord rejects malformed JSON, extra/missing/duplicate keys, wrong version/key, non-int timestamps, and bad probability" =
+  (
+    let key = "4f4d091afff8db044b271f7905042f7f03a292ee6afc1d99824d1cef1c265c9e"
+    let otherKey = "70bbed2975c17cbe3b22d6c2bb37b7db931df6f161f1da9e2c57848675bad2ca"
+    let digest = @ai.decisionDigestOrRaise key
+    let assertInvalid = (\raw ->
+      @test.assertEq (unwrapErrKind (@ai.decodeCacheRecord digest raw)) "InvalidCache")
+    let _ = assertInvalid "not json"
+    let _ = assertInvalid "[]"
+    let _ = assertInvalid (invalidUtf8ByteStr ())
+    let _ = assertInvalid ("{\"version\":1,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000}")
+    let _ = assertInvalid ("{\"version\":1,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":0.5,\"extra\":1}")
+    let _ = assertInvalid ("{\"version\":1,\"version\":1,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":0.5}")
+    let _ = assertInvalid ("{\"version\":2,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":0.5}")
+    let _ = assertInvalid ("{\"version\":1.0,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":0.5}")
+    let _ = assertInvalid ("{\"version\":1,\"key\":\"" ++ otherKey ++ "\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":0.5}")
+    let _ = assertInvalid ("{\"version\":1,\"key\":\"" ++ key ++ "\",\"createdAt\":999.5,\"expiresAt\":2000,\"probability\":0.5}")
+    let _ = assertInvalid ("{\"version\":1,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000.5,\"probability\":0.5}")
+    let _ = assertInvalid ("{\"version\":1,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":-0.1}")
+    let _ = assertInvalid ("{\"version\":1,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":1.01}")
+    let _ = assertInvalid ("{\"version\":1,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":1e999}")
+    let _ = assertInvalid ("{\"version\":1,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":\"0.5\"}")
+    assertInvalid ("{\"version\":1,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":2}")
+  )
+    |> catch
+      | @ai.DecisionError { kind = _, message = _ } -> @test.assertTrue false
+
+-- ---- TTL & Timestamp Boundaries + Pure Cache-Only Lookup ----
+
+test "lookupCachedDecisionFromRaw enforces TTL <= 0, inclusive createdAt, exclusive expiresAt/createdAt+ttl, and future-dated miss" =
+  (
+    let req = sampleOpenAiReq ()
+    let key = @ai.requestKey req
+    let raw = "{\"version\":1,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":0}"
+    let isMiss = (\rawOpt ttl now ->
+      match @ai.lookupCachedDecisionFromRaw req rawOpt ttl now with
+        | None -> true
+        | Some _ -> false)
+    let _ = @test.assertTrue (isMiss None 60 1000)
+    let _ = @test.assertTrue (isMiss (Some raw) 0 1000)
+    let _ = @test.assertTrue (isMiss (Some raw) (-1) 1000)
+    let _ = @test.assertTrue (isMiss (Some raw) (-100) 1000)
+    let _ = @test.assertTrue (isMiss (Some raw) 60 999)
+    let _ = @test.assertTrue (isMiss (Some raw) 60 1060)
+    let _ = @test.assertTrue (isMiss (Some raw) 5000 2000)
+    let _ =
+      match @ai.lookupCachedDecisionFromRaw req (Some raw) 1 1000 with
+        | Some p -> @test.assertTrue (probEq p 0.0)
+        | None -> @test.assertTrue false
+    let _ =
+      match @ai.lookupCachedDecisionFromRaw req (Some raw) 60 1059 with
+        | Some p -> @test.assertTrue (probEq p 0.0)
+        | None -> @test.assertTrue false
+    let _ =
+      match @ai.lookupCachedDecisionFromRaw req (Some raw) 5000 1999 with
+        | Some p -> @test.assertTrue (probEq p 0.0)
+        | None -> @test.assertTrue false
+    let badErr =
+      (
+        let _ = @ai.lookupCachedDecisionFromRaw req (Some "{bad") 60 1000
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    @test.assertEq badErr "InvalidCache"
+  )
+    |> catch
+      | @ai.DecisionError { kind = _, message = _ } -> @test.assertTrue false
+
+-- ---- In-Memory Layer: Hit/Miss, Cache-Only, and Fail-Closed (remoteCalls == 0) ----
+
+test "MemoryDecisionCache layer serves hits, misses cleanly, supports cache-only mode, and fails closed without remote calls" =
+  let appLayer =
+    TestHarnessLayer
+      |> Layer.provideMerge HarnessMemConfigLayer
+      |> Layer.provideMerge @ai.SharedMemoryDecisionCacheLayer
+      |> Layer.provideMerge HarnessClockLayer
+      |> Layer.provideMerge CountingRemoteModelLayer
+      |> Layer.provideMerge @ai.CachedDecisionResolverLayer
+  (
+    let req = sampleOpenAiReq ()
+    let key = @ai.requestKey req
+    let digest = @ai.requestDigest req
+    let store = TestHarness.memStore ()
+    let _ = TestHarness.setNow 1000
+    -- Clean miss in cache-only lookup does NOT touch remote
+    let opt0 = @ai.lookupCachedDecision req 60 1000
+    let _ =
+      match opt0 with
+        | None -> ()
+        | Some _ -> @test.assertTrue false
+    let _ = @test.assertEq (TestHarness.remoteCalls ()) 0
+    -- Resolve on clean miss calls remote once and writes 5-field JSON
+    let p1 = @ai.DecisionResolver.resolve req 60
+    let _ = @test.assertTrue (probEq p1 0.75)
+    let _ = @test.assertEq (TestHarness.remoteCalls ()) 1
+    let _ = @test.assertEq (@array.len (@ai.memoryDecisionCacheKeys store)) 1
+    let rawWritten =
+      match @ai.memoryDecisionCacheGetRaw store digest with
+        | Some s -> s
+        | None -> ""
+    let _ = @test.assertEq rawWritten ("{\"version\":1,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":1060,\"probability\":0.75}")
+    -- Valid entry with ttl <= 0 yields clean None miss (not probability 0.0)
+    let _ =
+      match @ai.lookupCachedDecision req 0 1000 with
+        | None -> ()
+        | Some _ -> @test.assertTrue false
+    let _ =
+      match @ai.lookupCachedDecision req (-5) 1000 with
+        | None -> ()
+        | Some _ -> @test.assertTrue false
+    -- Valid hit at 1059 never calls remote
+    let _ = TestHarness.setNow 1059
+    let p2 = @ai.DecisionResolver.resolve req 60
+    let _ = @test.assertTrue (probEq p2 0.75)
+    let _ = @test.assertEq (TestHarness.remoteCalls ()) 1
+    -- Expired at 1060 misses cleanly and calls remote
+    let _ = TestHarness.setNow 1060
+    let _ = TestHarness.setRemoteProb 0.25
+    let p3 = @ai.DecisionResolver.resolve req 60
+    let _ = @test.assertTrue (probEq p3 0.25)
+    let _ = @test.assertEq (TestHarness.remoteCalls ()) 2
+    -- Fail-closed on corrupt JSON, wrong version, key mismatch, extra field, bad probability, and I/O error
+    let _ = TestHarness.resetRemoteCalls ()
+    let checkFailClosed = (\raw expectedKind ->
+      let _ = @ai.memoryDecisionCacheSetRaw store digest raw
+      let got =
+        (
+          let _ = @ai.DecisionResolver.resolve req 60
+          "OK"
+        )
+          |> catch
+            | @ai.DecisionError { kind, message = _ } -> kindStr kind
+      let _ = @test.assertEq got expectedKind
+      @test.assertEq (TestHarness.remoteCalls ()) 0)
+    let _ = checkFailClosed "{corrupt" "InvalidCache"
+    let corruptZeroTtl =
+      (
+        let _ = @ai.resolveDecision req 0 1000
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    let _ = @test.assertEq corruptZeroTtl "InvalidCache"
+    let _ = @test.assertEq (TestHarness.remoteCalls ()) 0
+    let _ = checkFailClosed ("{\"version\":2,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":0.5}") "InvalidCache"
+    let _ = checkFailClosed "{\"version\":1,\"key\":\"70bbed2975c17cbe3b22d6c2bb37b7db931df6f161f1da9e2c57848675bad2ca\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":0.5}" "InvalidCache"
+    let _ = checkFailClosed ("{\"version\":1,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":0.5,\"extra\":true}") "InvalidCache"
+    let _ = checkFailClosed ("{\"version\":1,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":1.5}") "InvalidCache"
+    -- Simulated read I/O failure fails closed with remoteCalls == 0
+    let _ = @ai.memoryDecisionCacheSetReadError store (Some "disk failure")
+    let ioErr =
+      (
+        let _ = @ai.DecisionResolver.resolve req 60
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    let _ = @test.assertEq ioErr "CacheReadFailed"
+    let _ = @ai.memoryDecisionCacheSetReadError store None
+    @test.assertEq (TestHarness.remoteCalls ()) 0
+  )
+    |> Effect.provide appLayer
+    |> catch
+      | @ai.DecisionError { kind = _, message = _ } -> @test.assertTrue false
+
+-- ---- CacheOnlyDecisionResolverLayer (zero DecisionModel required) ----
+
+test "CacheOnlyDecisionResolverLayer reads cached hits and raises CacheMiss without any DecisionModel" =
+  let cacheOnlyLayer =
+    TestHarnessLayer
+      |> Layer.provideMerge HarnessMemConfigLayer
+      |> Layer.provideMerge @ai.SharedMemoryDecisionCacheLayer
+      |> Layer.provideMerge HarnessClockLayer
+      |> Layer.provideMerge @ai.CacheOnlyDecisionResolverLayer
+  (
+    let req = sampleOpenAiReq ()
+    let _ = TestHarness.setNow 1000
+    let missErr =
+      (
+        let _ = @ai.DecisionResolver.resolve req 60
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    let _ = @test.assertEq missErr "CacheMiss"
+    let rec =
+      match @ai.decisionCacheRecordForTtl (@ai.requestDigest req) 1000 60 (@ai.probabilityOrRaise 0.5) with
+        | Ok r -> r
+        | Err err -> raise err
+    let _ = @ai.DecisionCache.write rec
+    let hit = @ai.DecisionResolver.resolve req 60
+    @test.assertTrue (probEq hit 0.5)
+  )
+    |> Effect.provide cacheOnlyLayer
+    |> catch
+      | @ai.DecisionError { kind = _, message = _ } -> @test.assertTrue false
+
+-- ---- Real Temp Directory FileSystem Layer: Roundtrip & Fail-Closed (remoteCalls == 0) ----
+
+test "DirectoryDecisionCacheLayer persists <digest>.json, rejects directories/corrupt files/IO errors with remoteCalls == 0" =
+  let fsAppLayer =
+    TestHarnessLayer
+      |> Layer.provideMerge HarnessDirConfigLayer
+      |> Layer.provideMerge TestRealFsLayer
+      |> Layer.provideMerge @ai.DirectoryDecisionCacheLayer
+      |> Layer.provideMerge HarnessClockLayer
+      |> Layer.provideMerge CountingRemoteModelLayer
+      |> Layer.provideMerge @ai.CachedDecisionResolverLayer
+  (
+    let req = sampleOpenAiReq ()
+    let key = @ai.requestKey req
+    let dir = TestHarness.cacheDir ()
+    let _ = @test.assertTrue (@str.len dir > 0)
+    let entryPath = @platform.pathJoin dir (key ++ ".json")
+    let _ = TestHarness.setNow 1000
+    -- Clean ENOENT miss calls remote once and creates <dir>/<digest>.json
+    let p1 = @ai.DecisionResolver.resolve req 60
+    let _ = @test.assertTrue (probEq p1 0.75)
+    let _ = @test.assertEq (TestHarness.remoteCalls ()) 1
+    let diskRaw = @platform.FileSystem.readFile entryPath
+    let _ = @test.assertEq diskRaw ("{\"version\":1,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":1060,\"probability\":0.75}")
+    -- Valid hit on disk skips remote
+    let p2 = @ai.DecisionResolver.resolve req 60
+    let _ = @test.assertTrue (probEq p2 0.75)
+    let _ = @test.assertEq (TestHarness.remoteCalls ()) 1
+    -- Corrupt JSON / wrong version / key mismatch / bad probability / non-ENOENT I/O failure all fail closed with remoteCalls == 0
+    let _ = TestHarness.resetRemoteCalls ()
+    let assertDiskFailClosed = (\content expectedKind ->
+      let _ = @platform.FileSystem.writeFile entryPath content
+      let got =
+        (
+          let _ = @ai.DecisionResolver.resolve req 60
+          "OK"
+        )
+          |> catch
+            | @ai.DecisionError { kind, message = _ } -> kindStr kind
+      let _ = @test.assertEq got expectedKind
+      @test.assertEq (TestHarness.remoteCalls ()) 0)
+    let _ = assertDiskFailClosed "not-json" "InvalidCache"
+    let _ = assertDiskFailClosed ("{\"version\":9,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":0.5}") "InvalidCache"
+    let _ = assertDiskFailClosed "{\"version\":1,\"key\":\"70bbed2975c17cbe3b22d6c2bb37b7db931df6f161f1da9e2c57848675bad2ca\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":0.5}" "InvalidCache"
+    let _ = assertDiskFailClosed ("{\"version\":1,\"key\":\"" ++ key ++ "\",\"createdAt\":1000,\"expiresAt\":2000,\"probability\":1e999}") "InvalidCache"
+    -- Simulated non-ENOENT FileSystem I/O error fails closed with remoteCalls == 0
+    let _ = TestHarness.setIoFailRead true
+    let ioErr =
+      (
+        let _ = @ai.DecisionResolver.resolve req 60
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    let _ = @test.assertEq ioErr "CacheReadFailed"
+    let _ = TestHarness.setIoFailRead false
+    let _ = @test.assertEq (TestHarness.remoteCalls ()) 0
+    -- Directory at <digest>.json fails closed as InvalidCache with remoteCalls == 0
+    let _ = @platform.FileSystem.remove entryPath
+    let _ = @platform.FileSystem.mkdirAll entryPath
+    let dirErr =
+      (
+        let _ = @ai.DecisionResolver.resolve req 60
+        "OK"
+      )
+        |> catch
+          | @ai.DecisionError { kind, message = _ } -> kindStr kind
+    let _ = @test.assertEq dirErr "InvalidCache"
+    @test.assertEq (TestHarness.remoteCalls ()) 0
+  )
+    |> Effect.provide fsAppLayer
+    |> catch
+      | @ai.DecisionError { kind = _, message = _ } -> @test.assertTrue false
+      | @platform.PlatformError { kind = _, message = _ } -> @test.assertTrue false

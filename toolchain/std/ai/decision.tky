@@ -1,0 +1,558 @@
+-- Typed probability decisions, v1 SHA-256 cache keys, strict 5-field <digest>.json codec,
+-- DecisionCache / DecisionModel / DecisionResolver capabilities, and cache-only/fail-closed helpers (@ai).
+
+-- ---- Errors ----
+
+pub(all) type DecisionErrorKind =
+  | InvalidRequest
+  | InvalidConfig
+  | InvalidProbability
+  | InvalidDigest
+  | CacheMiss
+  | InvalidCache
+  | CacheReadFailed
+  | CacheWriteFailed
+  | InvalidEndpoint
+  | InvalidHeaderValue
+  | RedirectNotAllowed
+  | TransportFailed
+  | HttpStatus Int
+  | InvalidResponse
+
+pub error DecisionError {
+  kind : DecisionErrorKind,
+  message : String
+}
+
+pub(all) record DecisionErrorInfo {
+  kind : DecisionErrorKind,
+  message : String
+}
+
+pub fn decisionError : DecisionErrorKind -> String -> DecisionError
+pub fn decisionError kind message =
+  DecisionError { kind = kind, message = message }
+
+pub fn decisionErrorInfo : DecisionError -> DecisionErrorInfo
+pub fn decisionErrorInfo err =
+  (
+    let _ = raise err
+    DecisionErrorInfo { kind = InvalidRequest, message = "" }
+  )
+    |> catch
+      | DecisionError { kind, message } ->
+        DecisionErrorInfo { kind = kind, message = message }
+
+pub fn isCacheMissKind : DecisionErrorKind -> Bool
+pub fn isCacheMissKind kind =
+  match kind with
+    | CacheMiss -> true
+    | _ -> false
+
+pub fn isCacheMiss : DecisionError -> Bool
+pub fn isCacheMiss err =
+  isCacheMissKind (decisionErrorInfo err).kind
+
+-- ---- Validated Probability [0.0, 1.0] (opaque) ----
+
+pub type Probability =
+  | Probability F64
+
+pub fn probability : F64 -> Result Probability DecisionError
+pub fn probability x =
+  if @float.isFinite x && x >= 0.0 && x <= 1.0 then
+    let norm = if x == 0.0 then 0.0 else x
+    Ok (Probability norm)
+  else
+    Err (decisionError InvalidProbability "probability must be a finite number in [0.0, 1.0]")
+
+pub fn probabilityOrRaise : F64 -> Probability ! [DecisionError]
+pub fn probabilityOrRaise x =
+  match probability x with
+    | Ok p -> p
+    | Err err -> raise err
+
+pub fn probabilityValue : Probability -> F64
+pub fn probabilityValue p =
+  match p with
+    | Probability v -> v
+
+pub fn probabilityToJson : Probability -> String
+pub fn probabilityToJson p =
+  @float.toJsonString (probabilityValue p)
+
+impl PartialEq for Probability {
+  eq = \a b -> @float.totalOrderCmp (probabilityValue a) (probabilityValue b) == 0,
+  neq = \a b -> @float.totalOrderCmp (probabilityValue a) (probabilityValue b) != 0
+}
+
+impl Eq for Probability {
+  eq = \a b -> @float.totalOrderCmp (probabilityValue a) (probabilityValue b) == 0
+}
+
+impl PartialOrd for Probability {
+  lt = \a b -> @float.totalOrderCmp (probabilityValue a) (probabilityValue b) < 0,
+  le = \a b -> @float.totalOrderCmp (probabilityValue a) (probabilityValue b) <= 0,
+  gt = \a b -> @float.totalOrderCmp (probabilityValue a) (probabilityValue b) > 0,
+  ge = \a b -> @float.totalOrderCmp (probabilityValue a) (probabilityValue b) >= 0
+}
+
+impl Ord for Probability {
+  cmp = \a b -> @float.totalOrderCmp (probabilityValue a) (probabilityValue b)
+}
+
+-- ---- Validated 64-char Lowercase Hex SHA-256 Digest (opaque) ----
+
+pub type DecisionDigest =
+  | DecisionDigest String
+
+fn isLowerHexByte : Int -> Bool
+fn isLowerHexByte b =
+  (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+
+fn checkLowerHexLoop : String -> Int -> Int -> Bool
+fn checkLowerHexLoop s i n =
+  if i >= n then true
+  else if isLowerHexByte (@str.byteAtOr s i (-1)) then
+    checkLowerHexLoop s (i + 1) n
+  else
+    false
+
+pub fn isValidDigest : String -> Bool
+pub fn isValidDigest s =
+  @str.len s == 64 && checkLowerHexLoop s 0 64
+
+pub fn decisionDigest : String -> Result DecisionDigest DecisionError
+pub fn decisionDigest s =
+  if isValidDigest s then
+    Ok (DecisionDigest s)
+  else
+    Err (decisionError InvalidDigest "decision cache digest must be 64 lowercase hexadecimal characters")
+
+pub fn decisionDigestOrRaise : String -> DecisionDigest ! [DecisionError]
+pub fn decisionDigestOrRaise s =
+  match decisionDigest s with
+    | Ok d -> d
+    | Err err -> raise err
+
+pub fn digestHex : DecisionDigest -> String
+pub fn digestHex d =
+  match d with
+    | DecisionDigest s -> s
+
+pub fn digestFileName : DecisionDigest -> String
+pub fn digestFileName d =
+  digestHex d ++ ".json"
+
+impl PartialEq for DecisionDigest {
+  eq = \a b -> digestHex a == digestHex b,
+  neq = \a b -> digestHex a != digestHex b
+}
+
+impl Eq for DecisionDigest {
+  eq = \a b -> digestHex a == digestHex b
+}
+
+-- ---- Decision Format & Validated Request (opaque) ----
+
+pub(all) type DecisionFormat =
+  | OpenAiDecisions
+  | JevWorkersAi String
+  | JevSystemOne
+
+pub fn formatTag : DecisionFormat -> String
+pub fn formatTag fmt =
+  match fmt with
+    | OpenAiDecisions -> "decision-kit/predicate/v1"
+    | JevWorkersAi _ -> "decision-kit/predicate/jev/v1"
+    | JevSystemOne -> "decision-kit/predicate/jev-systemone/v1"
+
+pub record DecisionRequest {
+  format : DecisionFormat,
+  scope : String,
+  endpoint : String,
+  model : String,
+  name : String,
+  instructions : String,
+  input : String,
+  digest : DecisionDigest
+}
+
+fn pushFramedField : MutableBuffer -> String -> Unit with { Mut }
+fn pushFramedField buf value =
+  let _ = @mutableBuffer.pushStr buf (@int.toString (@str.len value))
+  let _ = @mutableBuffer.pushByte buf 58
+  @mutableBuffer.pushStr buf value
+
+fn computeRequestDigest : DecisionFormat -> String -> String -> String -> String -> String -> String -> Result DecisionDigest DecisionError
+fn computeRequestDigest fmt scope endpoint model name instructions input =
+  let framed =
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.new ()
+      let _ = pushFramedField buf (formatTag fmt)
+      let _ = pushFramedField buf scope
+      let _ = pushFramedField buf endpoint
+      let _ =
+        match fmt with
+          | JevWorkersAi gatewayId -> pushFramedField buf gatewayId
+          | _ -> ()
+      let _ = pushFramedField buf model
+      let _ = pushFramedField buf name
+      let _ = pushFramedField buf instructions
+      let _ = pushFramedField buf input
+      @mutableBuffer.toString buf)
+  decisionDigest (@crypto.sha256StringHex framed)
+
+fn validRequestField : String -> Bool
+fn validRequestField value =
+  @unicode.isValidUtf8 value
+
+pub fn decisionRequest :
+  DecisionFormat -> String -> String -> String -> String -> String -> String ->
+  Result DecisionRequest DecisionError
+pub fn decisionRequest fmt scope endpoint model name instructions input =
+  let gatewayOk =
+    match fmt with
+      | JevWorkersAi gatewayId -> validRequestField gatewayId
+      | _ -> true
+  if not gatewayOk then
+    Err (decisionError InvalidRequest "gatewayId must be valid UTF-8")
+  else if not (validRequestField scope) || not (validRequestField endpoint) || not (validRequestField model)
+    || not (validRequestField name) || not (validRequestField instructions) || not (validRequestField input)
+  then
+    Err (decisionError InvalidRequest "decision request fields must be valid UTF-8")
+  else if @str.len (@str.trim scope) == 0 then
+    Err (decisionError InvalidRequest "decision scope must not be blank")
+  else
+    match computeRequestDigest fmt scope endpoint model name instructions input with
+      | Err err -> Err err
+      | Ok digest ->
+        Ok (DecisionRequest {
+          format = fmt,
+          scope = scope,
+          endpoint = endpoint,
+          model = model,
+          name = name,
+          instructions = instructions,
+          input = input,
+          digest = digest
+        })
+
+pub fn decisionRequestOrRaise :
+  DecisionFormat -> String -> String -> String -> String -> String -> String ->
+  DecisionRequest ! [DecisionError]
+pub fn decisionRequestOrRaise fmt scope endpoint model name instructions input =
+  match decisionRequest fmt scope endpoint model name instructions input with
+    | Ok req -> req
+    | Err err -> raise err
+
+pub fn openAiDecisionRequest :
+  String -> String -> String -> String -> String -> String ->
+  Result DecisionRequest DecisionError
+pub fn openAiDecisionRequest scope endpoint model name instructions input =
+  decisionRequest OpenAiDecisions scope endpoint model name instructions input
+
+pub fn jevWorkersDecisionRequest :
+  String -> String -> String -> String -> String -> String -> String ->
+  Result DecisionRequest DecisionError
+pub fn jevWorkersDecisionRequest scope endpoint gatewayId model name instructions input =
+  decisionRequest (JevWorkersAi gatewayId) scope endpoint model name instructions input
+
+pub fn jevSystemOneDecisionRequest :
+  String -> String -> String -> String -> String -> String ->
+  Result DecisionRequest DecisionError
+pub fn jevSystemOneDecisionRequest scope endpoint model name instructions input =
+  decisionRequest JevSystemOne scope endpoint model name instructions input
+
+pub fn requestFormat : DecisionRequest -> DecisionFormat
+pub fn requestFormat req = req.format
+
+pub fn requestScope : DecisionRequest -> String
+pub fn requestScope req = req.scope
+
+pub fn requestEndpoint : DecisionRequest -> String
+pub fn requestEndpoint req = req.endpoint
+
+pub fn requestModel : DecisionRequest -> String
+pub fn requestModel req = req.model
+
+pub fn requestName : DecisionRequest -> String
+pub fn requestName req = req.name
+
+pub fn requestInstructions : DecisionRequest -> String
+pub fn requestInstructions req = req.instructions
+
+pub fn requestInput : DecisionRequest -> String
+pub fn requestInput req = req.input
+
+pub fn requestDigest : DecisionRequest -> DecisionDigest
+pub fn requestDigest req = req.digest
+
+pub fn requestKey : DecisionRequest -> String
+pub fn requestKey req = digestHex req.digest
+
+-- ---- Validated 5-Field <digest>.json Cache Record (opaque) ----
+
+pub record DecisionCacheRecord {
+  version : Int,
+  key : DecisionDigest,
+  createdAt : Int,
+  expiresAt : Int,
+  probability : Probability
+}
+
+fn saturatingAddInt : Int -> Int -> Int
+fn saturatingAddInt base delta =
+  let maxInt = 9223372036854775807
+  let minInt = (-9223372036854775807) - 1
+  if delta >= 0 then
+    if base > maxInt - delta then maxInt else base + delta
+  else if base < minInt - delta then
+    minInt
+  else
+    base + delta
+
+pub fn decisionCacheRecord : DecisionDigest -> Int -> Int -> Probability -> Result DecisionCacheRecord DecisionError
+pub fn decisionCacheRecord key createdAt expiresAt prob =
+  if not (isValidDigest (digestHex key)) then
+    Err (decisionError InvalidDigest "cache record key must be 64 lowercase hexadecimal characters")
+  else
+    Ok (DecisionCacheRecord {
+      version = 1,
+      key = key,
+      createdAt = createdAt,
+      expiresAt = expiresAt,
+      probability = prob
+    })
+
+pub fn decisionCacheRecordForTtl : DecisionDigest -> Int -> Int -> Probability -> Result DecisionCacheRecord DecisionError
+pub fn decisionCacheRecordForTtl key createdAt ttlSecs prob =
+  decisionCacheRecord key createdAt (saturatingAddInt createdAt ttlSecs) prob
+
+pub fn recordVersion : DecisionCacheRecord -> Int
+pub fn recordVersion rec = rec.version
+
+pub fn recordKey : DecisionCacheRecord -> DecisionDigest
+pub fn recordKey rec = rec.key
+
+pub fn recordCreatedAt : DecisionCacheRecord -> Int
+pub fn recordCreatedAt rec = rec.createdAt
+
+pub fn recordExpiresAt : DecisionCacheRecord -> Int
+pub fn recordExpiresAt rec = rec.expiresAt
+
+pub fn recordProbability : DecisionCacheRecord -> Probability
+pub fn recordProbability rec = rec.probability
+
+pub fn encodeCacheRecord : DecisionCacheRecord -> String
+pub fn encodeCacheRecord rec =
+  let fields = @array.fromList [
+    ("version", @json.JdInt rec.version),
+    ("key", @json.JdString (digestHex rec.key)),
+    ("createdAt", @json.JdInt rec.createdAt),
+    ("expiresAt", @json.JdInt rec.expiresAt),
+    ("probability", @json.JdFloat (probabilityToJson rec.probability))
+  ]
+  @json.stringifyDoc (@json.JdObject fields)
+
+fn decodeProbabilityDoc : @json.Doc -> Result Probability DecisionError
+fn decodeProbabilityDoc doc =
+  match doc with
+    | @json.JdInt 0 -> probability 0.0
+    | @json.JdInt 1 -> probability 1.0
+    | @json.JdFloat raw ->
+      match @float.parse raw with
+        | Some f -> probability f
+        | None -> Err (decisionError InvalidCache "cache probability is not a valid finite number")
+    | _ -> Err (decisionError InvalidCache "cache probability must be a finite JSON number in [0, 1]")
+
+fn scanCacheRecordFields :
+  Array (String, @json.Doc) -> Int -> Int ->
+  Bool -> Bool -> Bool -> Bool -> Bool ->
+  String -> Int -> Int -> @json.Doc ->
+  Result (String, Int, Int, @json.Doc) DecisionError
+fn scanCacheRecordFields fields i n seenVer seenKey seenCreated seenExpires seenProb keyVal createdVal expiresVal probDoc =
+  if i < 0 || i >= n || i >= @array.len fields then
+    if seenVer && seenKey && seenCreated && seenExpires && seenProb then
+      Ok (keyVal, createdVal, expiresVal, probDoc)
+    else
+      Err (decisionError InvalidCache "cache record is missing one or more required fields")
+  else
+    let (k, v) = @array.at fields i
+    if k == "version" then
+      if seenVer then
+        Err (decisionError InvalidCache "duplicate 'version' field in cache record")
+      else
+        match v with
+          | @json.JdInt 1 ->
+            scanCacheRecordFields fields (i + 1) n true seenKey seenCreated seenExpires seenProb keyVal createdVal expiresVal probDoc
+          | _ ->
+            Err (decisionError InvalidCache "cache record 'version' must be integer 1")
+    else if k == "key" then
+      if seenKey then
+        Err (decisionError InvalidCache "duplicate 'key' field in cache record")
+      else
+        match v with
+          | @json.JdString s ->
+            scanCacheRecordFields fields (i + 1) n seenVer true seenCreated seenExpires seenProb s createdVal expiresVal probDoc
+          | _ ->
+            Err (decisionError InvalidCache "cache record 'key' must be a string")
+    else if k == "createdAt" then
+      if seenCreated then
+        Err (decisionError InvalidCache "duplicate 'createdAt' field in cache record")
+      else
+        match v with
+          | @json.JdInt ts ->
+            scanCacheRecordFields fields (i + 1) n seenVer seenKey true seenExpires seenProb keyVal ts expiresVal probDoc
+          | _ ->
+            Err (decisionError InvalidCache "cache record 'createdAt' must be an integer Unix timestamp")
+    else if k == "expiresAt" then
+      if seenExpires then
+        Err (decisionError InvalidCache "duplicate 'expiresAt' field in cache record")
+      else
+        match v with
+          | @json.JdInt ts ->
+            scanCacheRecordFields fields (i + 1) n seenVer seenKey seenCreated true seenProb keyVal createdVal ts probDoc
+          | _ ->
+            Err (decisionError InvalidCache "cache record 'expiresAt' must be an integer Unix timestamp")
+    else if k == "probability" then
+      if seenProb then
+        Err (decisionError InvalidCache "duplicate 'probability' field in cache record")
+      else
+        scanCacheRecordFields fields (i + 1) n seenVer seenKey seenCreated seenExpires true keyVal createdVal expiresVal v
+    else
+      Err (decisionError InvalidCache ("unexpected field in cache record: " ++ k))
+
+pub fn decodeCacheRecord : DecisionDigest -> String -> Result DecisionCacheRecord DecisionError
+pub fn decodeCacheRecord expected raw =
+  if not (isValidDigest (digestHex expected)) then
+    Err (decisionError InvalidDigest "expected cache digest must be 64 lowercase hexadecimal characters")
+  else if not (@unicode.isValidUtf8 raw) then
+    Err (decisionError InvalidCache "cache record is not valid UTF-8")
+  else
+    match @json.parseDoc raw with
+      | Err _ ->
+        Err (decisionError InvalidCache "cache record is not valid JSON")
+      | Ok (@json.JdObject fields) ->
+        if @array.len fields != 5 then
+          Err (decisionError InvalidCache "cache record must contain exactly 5 fields")
+        else
+          match scanCacheRecordFields fields 0 5 false false false false false "" 0 0 @json.JdNull with
+            | Err err -> Err err
+            | Ok (keyStr, createdAt, expiresAt, probDoc) ->
+              if not (isValidDigest keyStr) || keyStr != digestHex expected then
+                Err (decisionError InvalidCache "cache record key does not match expected digest")
+              else
+                match decodeProbabilityDoc probDoc with
+                  | Err _ ->
+                    Err (decisionError InvalidCache "cache record probability must be a finite number in [0, 1]")
+                  | Ok prob ->
+                    decisionCacheRecord expected createdAt expiresAt prob
+      | Ok _ ->
+        Err (decisionError InvalidCache "cache record root must be a JSON object")
+
+pub fn isRecordFresh : DecisionCacheRecord -> Int -> Int -> Bool
+pub fn isRecordFresh rec requestedTtlSecs nowEpochSecs =
+  if requestedTtlSecs <= 0 then
+    false
+  else if nowEpochSecs < rec.createdAt || nowEpochSecs >= rec.expiresAt then
+    false
+  else if rec.createdAt < 0 && nowEpochSecs > 9223372036854775807 + rec.createdAt then
+    false
+  else
+    (nowEpochSecs - rec.createdAt) < requestedTtlSecs
+
+-- ---- Capabilities ----
+
+pub capability DecisionCache {
+  read : DecisionDigest -> Option DecisionCacheRecord ! [DecisionError],
+  write : DecisionCacheRecord -> Unit ! [DecisionError]
+}
+
+pub capability DecisionModel {
+  decide : DecisionRequest -> Int -> Probability ! [DecisionError]
+}
+
+pub capability DecisionClock {
+  nowEpochSecs : Unit -> Int ! Never
+}
+
+pub layer SystemDecisionClockLayer : DecisionClock with { Clock } = {
+  nowEpochSecs = \_ -> @clock.nowMs () / 1000
+}
+
+pub capability DecisionResolver {
+  lookup : DecisionRequest -> Int -> Option Probability ! [DecisionError],
+  resolve : DecisionRequest -> Int -> Probability ! [DecisionError]
+}
+
+-- ---- Cache-Only & Fail-Closed Resolution Combinators ----
+
+pub fn lookupCachedDecisionFromRaw : DecisionRequest -> Option String -> Int -> Int -> Option Probability ! [DecisionError]
+pub fn lookupCachedDecisionFromRaw req rawOpt ttlSecs nowEpochSecs =
+  match rawOpt with
+    | None -> None
+    | Some raw ->
+      match decodeCacheRecord (requestDigest req) raw with
+        | Err err -> raise err
+        | Ok rec ->
+          if isRecordFresh rec ttlSecs nowEpochSecs then
+            Some (recordProbability rec)
+          else
+            None
+
+pub fn lookupCachedDecision : DecisionRequest -> Int -> Int -> Option Probability ! [DecisionError] with { DecisionCache }
+pub fn lookupCachedDecision req ttlSecs nowEpochSecs =
+  match DecisionCache.read (requestDigest req) with
+    | None -> None
+    | Some rec ->
+      if recordVersion rec != 1 || digestHex (recordKey rec) != requestKey req then
+        raise (decisionError InvalidCache "cached decision record failed identity validation")
+      else if isRecordFresh rec ttlSecs nowEpochSecs then
+        Some (recordProbability rec)
+      else
+        None
+
+pub fn lookupCachedDecisionOrMiss : DecisionRequest -> Int -> Int -> Probability ! [DecisionError] with { DecisionCache }
+pub fn lookupCachedDecisionOrMiss req ttlSecs nowEpochSecs =
+  match lookupCachedDecision req ttlSecs nowEpochSecs with
+    | Some prob -> prob
+    | None -> raise (decisionError CacheMiss "no valid unexpired decision in cache")
+
+pub fn resolveDecision : DecisionRequest -> Int -> Int -> Probability ! [DecisionError] with { DecisionCache, DecisionModel }
+pub fn resolveDecision req ttlSecs nowEpochSecs =
+  match lookupCachedDecision req ttlSecs nowEpochSecs with
+    | Some prob -> prob
+    | None ->
+      let prob = DecisionModel.decide req ttlSecs
+      let rec =
+        match decisionCacheRecordForTtl (requestDigest req) nowEpochSecs ttlSecs prob with
+          | Ok r -> r
+          | Err err -> raise err
+      let _ = DecisionCache.write rec
+      prob
+
+pub fn resolveDecisionNow : DecisionRequest -> Int -> Probability ! [DecisionError] with { DecisionCache, DecisionModel, DecisionClock }
+pub fn resolveDecisionNow req ttlSecs =
+  let lookupNow = DecisionClock.nowEpochSecs ()
+  match lookupCachedDecision req ttlSecs lookupNow with
+    | Some prob -> prob
+    | None ->
+      let prob = DecisionModel.decide req ttlSecs
+      let writeNow = DecisionClock.nowEpochSecs ()
+      let rec =
+        match decisionCacheRecordForTtl (requestDigest req) writeNow ttlSecs prob with
+          | Ok r -> r
+          | Err err -> raise err
+      let _ = DecisionCache.write rec
+      prob
+
+pub layer CacheOnlyDecisionResolverLayer : DecisionResolver with { DecisionCache, DecisionClock } = {
+  lookup = \req ttlSecs -> lookupCachedDecision req ttlSecs (DecisionClock.nowEpochSecs ()),
+  resolve = \req ttlSecs -> lookupCachedDecisionOrMiss req ttlSecs (DecisionClock.nowEpochSecs ())
+}
+
+pub layer CachedDecisionResolverLayer : DecisionResolver with { DecisionCache, DecisionModel, DecisionClock } = {
+  lookup = \req ttlSecs -> lookupCachedDecision req ttlSecs (DecisionClock.nowEpochSecs ()),
+  resolve = \req ttlSecs -> resolveDecisionNow req ttlSecs
+}

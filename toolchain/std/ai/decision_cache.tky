@@ -1,0 +1,197 @@
+-- Pluggable DecisionCache layers: in-memory store (test/Wasm) and <dir>/<digest>.json filesystem layer (@ai).
+
+-- ---- In-Memory DecisionCache Store (opaque) ----
+
+pub record MemoryDecisionCacheStore {
+  mu : Semaphore,
+  entries : MutableMap String String,
+  readErr : MutableArray String,
+  writeErr : MutableArray String
+}
+
+pub fn memoryDecisionCacheNew : Unit -> MemoryDecisionCacheStore with { Async, Mut }
+pub fn memoryDecisionCacheNew () =
+  MemoryDecisionCacheStore {
+    mu = @semaphore.make 1,
+    entries = @mutableMap.new (),
+    readErr = @mutableArray.new (),
+    writeErr = @mutableArray.new ()
+  }
+
+pub fn memoryDecisionCacheClear : MemoryDecisionCacheStore -> Unit with { Async, Mut }
+pub fn memoryDecisionCacheClear store =
+  @semaphore.withPermits store.mu 1 (\() ->
+    let _ = @mutableMap.clear store.entries
+    let _ = @mutableArray.clear store.readErr
+    @mutableArray.clear store.writeErr)
+
+pub fn memoryDecisionCacheGetRaw : MemoryDecisionCacheStore -> DecisionDigest -> Option String with { Async, Mut }
+pub fn memoryDecisionCacheGetRaw store digest =
+  @semaphore.withPermits store.mu 1 (\() -> @mutableMap.getOpt store.entries (digestHex digest))
+
+pub fn memoryDecisionCacheSetRaw : MemoryDecisionCacheStore -> DecisionDigest -> String -> Unit with { Async, Mut }
+pub fn memoryDecisionCacheSetRaw store digest raw =
+  @semaphore.withPermits store.mu 1 (\() -> @mutableMap.set store.entries (digestHex digest) raw)
+
+pub fn memoryDecisionCacheSetReadError : MemoryDecisionCacheStore -> Option String -> Unit with { Async, Mut }
+pub fn memoryDecisionCacheSetReadError store msgOpt =
+  @semaphore.withPermits store.mu 1 (\() ->
+    let _ = @mutableArray.clear store.readErr
+    match msgOpt with
+      | None -> ()
+      | Some msg -> @mutableArray.push store.readErr msg)
+
+pub fn memoryDecisionCacheSetWriteError : MemoryDecisionCacheStore -> Option String -> Unit with { Async, Mut }
+pub fn memoryDecisionCacheSetWriteError store msgOpt =
+  @semaphore.withPermits store.mu 1 (\() ->
+    let _ = @mutableArray.clear store.writeErr
+    match msgOpt with
+      | None -> ()
+      | Some msg -> @mutableArray.push store.writeErr msg)
+
+pub fn memoryDecisionCacheKeys : MemoryDecisionCacheStore -> Array String with { Async, Mut }
+pub fn memoryDecisionCacheKeys store =
+  let ks = @semaphore.withPermits store.mu 1 (\() -> @mutableMap.keys store.entries)
+  @array.fromList ks
+
+fn memoryReadRecord : MemoryDecisionCacheStore -> DecisionDigest -> Option DecisionCacheRecord ! [DecisionError] with { Async, Mut }
+fn memoryReadRecord store digest =
+  if not (isValidDigest (digestHex digest)) then
+    raise (decisionError InvalidDigest "decision cache digest must be 64 lowercase hexadecimal characters")
+  else
+    let res =
+      @semaphore.withPermits store.mu 1 (\() ->
+        if @mutableArray.len store.readErr > 0 then
+          Err (@mutableArray.getOr store.readErr 0 "simulated cache read error")
+        else
+          Ok (@mutableMap.getOpt store.entries (digestHex digest)))
+    match res with
+      | Err msg -> raise (decisionError CacheReadFailed msg)
+      | Ok None -> None
+      | Ok (Some raw) ->
+        match decodeCacheRecord digest raw with
+          | Ok rec -> Some rec
+          | Err err -> raise err
+
+fn memoryWriteRecord : MemoryDecisionCacheStore -> DecisionCacheRecord -> Unit ! [DecisionError] with { Async, Mut }
+fn memoryWriteRecord store rec =
+  let digest = recordKey rec
+  if not (isValidDigest (digestHex digest)) then
+    raise (decisionError InvalidDigest "decision cache digest must be 64 lowercase hexadecimal characters")
+  else
+    let encoded = encodeCacheRecord rec
+    let errOpt =
+      @semaphore.withPermits store.mu 1 (\() ->
+        if @mutableArray.len store.writeErr > 0 then
+          Some (@mutableArray.getOr store.writeErr 0 "simulated cache write error")
+        else
+          let _ = @mutableMap.set store.entries (digestHex digest) encoded
+          None)
+    match errOpt with
+      | None -> ()
+      | Some msg -> raise (decisionError CacheWriteFailed msg)
+
+pub scoped layer MemoryDecisionCacheLayer : DecisionCache with { Async, Mut } = {
+  acquire = memoryDecisionCacheNew (),
+  release = \store -> memoryDecisionCacheClear store,
+  make = \store -> {
+    read = \digest -> memoryReadRecord store digest,
+    write = \rec -> memoryWriteRecord store rec
+  }
+}
+
+pub capability MemoryDecisionCacheConfig {
+  store : Unit -> MemoryDecisionCacheStore ! Never
+}
+
+pub layer SharedMemoryDecisionCacheLayer : DecisionCache with { MemoryDecisionCacheConfig, Async, Mut } = {
+  read = \digest -> memoryReadRecord (MemoryDecisionCacheConfig.store ()) digest,
+  write = \rec -> memoryWriteRecord (MemoryDecisionCacheConfig.store ()) rec
+}
+
+-- ---- Directory FileSystem Cache Layer (<dir>/<digest>.json) ----
+
+pub capability DecisionCacheDirConfig {
+  cacheDir : Unit -> String ! Never
+}
+
+fn containsNulLoop : String -> Int -> Int -> Bool
+fn containsNulLoop s i n =
+  if i >= n then false
+  else if @str.byteAtOr s i (-1) == 0 then true
+  else containsNulLoop s (i + 1) n
+
+fn containsNulByte : String -> Bool
+fn containsNulByte s =
+  containsNulLoop s 0 (@str.len s)
+
+pub fn decisionCachePath : String -> DecisionDigest -> Result String DecisionError
+pub fn decisionCachePath dir digest =
+  if @str.len dir == 0 || containsNulByte dir then
+    Err (decisionError InvalidConfig "decision cache directory must be non-empty and contain no NUL byte")
+  else if not (isValidDigest (digestHex digest)) then
+    Err (decisionError InvalidDigest "decision cache digest must be 64 lowercase hexadecimal characters")
+  else
+    Ok (@platform.pathJoin dir (digestFileName digest))
+
+pub fn readDirectoryCacheRecord : String -> DecisionDigest -> Option DecisionCacheRecord ! [DecisionError] with { @platform.FileSystem }
+pub fn readDirectoryCacheRecord dir digest =
+  if @str.len dir == 0 || containsNulByte dir then
+    raise (decisionError CacheReadFailed "decision cache directory must be non-empty and contain no NUL byte")
+  else if not (isValidDigest (digestHex digest)) then
+    raise (decisionError InvalidDigest "decision cache digest must be 64 lowercase hexadecimal characters")
+  else
+    let path = @platform.pathJoin dir (digestFileName digest)
+    if @platform.FileSystem.isDir path then
+      raise (decisionError InvalidCache "decision cache entry path is a directory")
+    else
+      let readRes =
+        (Ok (@platform.FileSystem.readFile path))
+          |> catch
+            | @platform.PlatformError { kind, message } ->
+              match kind with
+                | @platform.NotFound -> Err (true, message)
+                | _ -> Err (false, message)
+      match readRes with
+        | Err (true, _) -> None
+        | Err (false, message) -> raise (decisionError CacheReadFailed message)
+        | Ok raw ->
+          match decodeCacheRecord digest raw with
+            | Ok rec -> Some rec
+            | Err err -> raise err
+
+pub fn writeDirectoryCacheRecord : String -> DecisionCacheRecord -> Unit ! [DecisionError] with { @platform.FileSystem }
+pub fn writeDirectoryCacheRecord dir rec =
+  let digest = recordKey rec
+  if @str.len dir == 0 || containsNulByte dir then
+    raise (decisionError CacheWriteFailed "decision cache directory must be non-empty and contain no NUL byte")
+  else if not (isValidDigest (digestHex digest)) then
+    raise (decisionError InvalidDigest "decision cache digest must be 64 lowercase hexadecimal characters")
+  else
+    let path = @platform.pathJoin dir (digestFileName digest)
+    let encoded = encodeCacheRecord rec
+    let mkdirErr =
+      (
+        let _ = @platform.FileSystem.mkdirAll dir
+        None
+      )
+        |> catch
+          | @platform.PlatformError { kind = _, message } -> Some message
+    match mkdirErr with
+      | Some message -> raise (decisionError CacheWriteFailed message)
+      | None ->
+        let writeErr =
+          (
+            let _ = @platform.FileSystem.writeFile path encoded
+            None
+          )
+            |> catch
+              | @platform.PlatformError { kind = _, message } -> Some message
+        match writeErr with
+          | Some message -> raise (decisionError CacheWriteFailed message)
+          | None -> ()
+
+pub layer DirectoryDecisionCacheLayer : DecisionCache with { DecisionCacheDirConfig, @platform.FileSystem } = {
+  read = \digest -> readDirectoryCacheRecord (DecisionCacheDirConfig.cacheDir ()) digest,
+  write = \rec -> writeDirectoryCacheRecord (DecisionCacheDirConfig.cacheDir ()) rec
+}
