@@ -828,6 +828,9 @@ impl.Bind(ref.component("std_domain_runtime")) {
         impl.glob("toolchain/std/ui/svg_sanitize.fsl", "Formal FSL 5 @ui inline SVG fail-closed sanitization spec"),
         impl.glob("toolchain/std/ui/html_doc_sanitize.fsl", "Formal FSL 5 @ui HTML document sanitization and depth bound spec"),
         impl.glob("toolchain/std/ui/focus_overlay.fsl", "Formal FSL 5 @ui focus trap and dismissible overlay stack spec"),
+        impl.glob("toolchain/std/ui_canvas/**", "Pure internal TCNV v1 wire codec, geometry, PNG codec, and software raster helpers for @ui"),
+        impl.glob("toolchain/std/ui_markup/**", "Pure internal XML/SVG sanitizer, HTML policy, and Markdown lexer helpers for @ui"),
+        impl.glob("toolchain/std/ui_base_core/**", "Pure internal color math, collection navigation, calendar math, and data-grid helpers for @ui_base"),
     ]
     code = [
         impl.file("toolchain/std/sandbox_guest_driver/guest_sys.zig", "Sandbox Linux guest syscall Zig implementation"),
@@ -881,6 +884,9 @@ impl.Bind(ref.component("std_domain_runtime")) {
         impl.file("toolchain/std/ui/html_doc_test.tky", "@ui HTML document XSS sanitization tests"),
         impl.file("toolchain/std/ui/headless_test.tky", "@ui headless keys, focus, positioning, and selection tests"),
         impl.file("toolchain/std/ui/primitives_test.tky", "@ui nsh primitives tests"),
+        impl.file("toolchain/std/ui_canvas/ui_canvas_test.tky", "@ui_canvas wire codec, geometry, PNG, and raster tests"),
+        impl.file("toolchain/std/ui_markup/ui_markup_test.tky", "@ui_markup XML/SVG sanitizer, HTML policy, and Markdown lexer tests"),
+        impl.file("toolchain/std/ui_base_core/ui_base_core_test.tky", "@ui_base_core color math, collection nav, calendar math, and data-grid tests"),
         impl.file("toolchain/std/ui_base/wave_a_test.tky", "@ui_base Wave A unstyled headless component tests"),
         impl.file("toolchain/std/ui_base/wave_b_test.tky", "@ui_base Wave B unstyled headless component tests"),
         impl.file("toolchain/std/ui_plot/ui_plot_test.tky", "@ui_plot scales, marks, SVG, TCNV v1, and CanvasMediaHost tests"),

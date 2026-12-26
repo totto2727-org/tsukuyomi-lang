@@ -1,0 +1,626 @@
+-- Pure XML entity decoding, SVG safe tag/attribute allowlist, and fail-closed SVG sanitizer (@ui_markup).
+
+pub(all) type SvgErrKind =
+  | SvgErrEmptyInput
+  | SvgErrMalformedXml
+  | SvgErrForbiddenElement
+  | SvgErrForbiddenAttribute
+  | SvgErrDangerousUri
+  | SvgErrExternalRef
+  | SvgErrRootNotSvg
+  | SvgErrDepthExceeded
+
+pub(all) record SvgErr {
+  kind : SvgErrKind,
+  detail : String
+}
+
+fn svErr : SvgErrKind -> String -> SvgErr
+fn svErr kind detail =
+  SvgErr { kind = kind, detail = detail }
+
+fn svIsIdChar : Int -> Bool
+fn svIsIdChar b =
+  isAsciiLetter b || isAsciiDigit b || b == 95 || b == 46 || b == 58 || b == 45
+
+fn svIsNameStartChar : Int -> Bool
+fn svIsNameStartChar b = isAsciiLetter b || b == 95
+
+fn svIsNameChar : Int -> Bool
+fn svIsNameChar b =
+  isAsciiLetter b || isAsciiDigit b || b == 95 || b == 45 || b == 58 || b == 46
+
+-- ---- XML Character / Entity Decoding ----
+
+fn svPushUtf8CodePoint : MutableBuffer -> Int -> Bool with { Mut }
+fn svPushUtf8CodePoint buf cp =
+  if cp <= 0 || cp > 1114111 then false
+  else if cp >= 55296 && cp <= 57343 then false
+  else if cp < 128 then
+    let _ = @mutableBuffer.pushByte buf cp
+    true
+  else if cp < 2048 then
+    let _ = @mutableBuffer.pushByte buf (192 + cp / 64)
+    let _ = @mutableBuffer.pushByte buf (128 + cp % 64)
+    true
+  else if cp < 65536 then
+    let _ = @mutableBuffer.pushByte buf (224 + cp / 4096)
+    let _ = @mutableBuffer.pushByte buf (128 + (cp / 64) % 64)
+    let _ = @mutableBuffer.pushByte buf (128 + cp % 64)
+    true
+  else
+    let _ = @mutableBuffer.pushByte buf (240 + cp / 262144)
+    let _ = @mutableBuffer.pushByte buf (128 + (cp / 4096) % 64)
+    let _ = @mutableBuffer.pushByte buf (128 + (cp / 64) % 64)
+    let _ = @mutableBuffer.pushByte buf (128 + cp % 64)
+    true
+
+fn svDecodeXmlEntityAt : String -> Int -> Int -> MutableBuffer -> Result Int String with { Mut }
+fn svDecodeXmlEntityAt s i n buf =
+  let semi = findByteFrom s 59 (i + 1) n
+  if semi < 0 || semi - i > 16 then
+    Err "unterminated or overlong XML entity reference"
+  else
+    let ent = @str.sliceClamped s (i + 1) semi
+    if ent == "amp" then
+      let _ = @mutableBuffer.pushByte buf 38
+      Ok (semi + 1)
+    else if ent == "lt" then
+      let _ = @mutableBuffer.pushByte buf 60
+      Ok (semi + 1)
+    else if ent == "gt" then
+      let _ = @mutableBuffer.pushByte buf 62
+      Ok (semi + 1)
+    else if ent == "quot" then
+      let _ = @mutableBuffer.pushByte buf 34
+      Ok (semi + 1)
+    else if ent == "apos" then
+      let _ = @mutableBuffer.pushByte buf 39
+      Ok (semi + 1)
+    else if @str.startsWith ent "#x" || @str.startsWith ent "#X" then
+      if @str.len ent <= 2 then Err "empty hex character reference"
+      else
+        let cp = parseHexCode ent 2 (@str.len ent) 0
+        if cp < 0 then Err "invalid hex character reference"
+        else if svPushUtf8CodePoint buf cp then Ok (semi + 1)
+        else Err "disallowed code point in hex character reference"
+    else if @str.startsWith ent "#" then
+      if @str.len ent <= 1 then Err "empty decimal character reference"
+      else
+        let cp = parseDecimalCode ent 1 (@str.len ent) 0
+        if cp < 0 then Err "invalid decimal character reference"
+        else if svPushUtf8CodePoint buf cp then Ok (semi + 1)
+        else Err "disallowed code point in decimal character reference"
+    else
+      Err ("unknown XML entity: " ++ ent)
+
+fn svDecodeXmlTextStrictLoop : String -> Int -> Int -> MutableBuffer -> Result String String with { Mut }
+fn svDecodeXmlTextStrictLoop s i n buf =
+  if i >= n then Ok (@mutableBuffer.toString buf)
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 38 then
+      match svDecodeXmlEntityAt s i n buf with
+        | Ok nextI -> svDecodeXmlTextStrictLoop s nextI n buf
+        | Err msg -> Err msg
+    else if isDisallowedCtrl b then
+      Err "disallowed control character"
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      svDecodeXmlTextStrictLoop s (i + 1) n buf
+
+fn svDecodeXmlTextStrict : String -> Result String String
+fn svDecodeXmlTextStrict s =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity (@str.len s)
+    let res = svDecodeXmlTextStrictLoop s 0 (@str.len s) buf
+    let _ = @mutableBuffer.clear buf
+    res)
+
+fn svDecodeForCheckLoop : String -> Int -> Int -> MutableBuffer -> Bool with { Mut }
+fn svDecodeForCheckLoop s i n buf =
+  if i >= n then true
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 38 then
+      match svDecodeXmlEntityAt s i n buf with
+        | Ok nextI -> svDecodeForCheckLoop s nextI n buf
+        | Err _ -> false
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      svDecodeForCheckLoop s (i + 1) n buf
+
+fn svDecodeForCheck : String -> Option String
+fn svDecodeForCheck s =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity (@str.len s)
+    let ok = svDecodeForCheckLoop s 0 (@str.len s) buf
+    let out = @mutableBuffer.toString buf
+    let _ = @mutableBuffer.clear buf
+    if ok then Some out else None)
+
+-- ---- Single Source of Truth: Safe SVG Tag & Attribute Allowlist ----
+
+fn svBareChildTag : String -> Option String
+fn svBareChildTag tag =
+  if tag == "path" then Some "path"
+  else if tag == "circle" then Some "circle"
+  else if tag == "ellipse" then Some "ellipse"
+  else if tag == "rect" then Some "rect"
+  else if tag == "line" then Some "line"
+  else if tag == "polyline" then Some "polyline"
+  else if tag == "polygon" then Some "polygon"
+  else if tag == "g" then Some "g"
+  else if tag == "defs" then Some "defs"
+  else if tag == "linearGradient" then Some "linearGradient"
+  else if tag == "radialGradient" then Some "radialGradient"
+  else if tag == "stop" then Some "stop"
+  else if tag == "tspan" then Some "tspan"
+  else if tag == "clipPath" then Some "clipPath"
+  else if tag == "use" then Some "use"
+  else None
+
+-- Resolves an internal UiNode tag to its canonical SVG local tag name.
+-- Bare "text" is intentionally NOT mapped here so text stays HTML <span>; svgText uses "svg:text".
+pub fn svgLocalTagName : String -> Option String
+pub fn svgLocalTagName tag =
+  if tag == "svg" then Some "svg"
+  else if @str.startsWith tag "svg:" then
+    let local = @str.sliceClamped tag 4 (@str.len tag)
+    if local == "text" then Some "text"
+    else svBareChildTag local
+  else svBareChildTag tag
+
+fn svXmlTagName : String -> Option String
+fn svXmlTagName tag =
+  if tag == "svg" then Some "svg"
+  else if tag == "text" then Some "text"
+  else svBareChildTag tag
+
+pub fn isSvgElementTag : String -> Bool
+pub fn isSvgElementTag tag =
+  match svgLocalTagName tag with
+    | Some _ -> true
+    | None -> false
+
+fn svCheckIdBody : String -> Int -> Int -> Bool
+fn svCheckIdBody s i n =
+  if i >= n then true
+  else if svIsIdChar (@str.byteAtOr s i (-1)) then svCheckIdBody s (i + 1) n
+  else false
+
+pub fn isSafeSvgLocalRef : String -> Bool
+pub fn isSafeSvgLocalRef raw =
+  let n = @str.len raw
+  if n < 2 then false
+  else if @str.byteAtOr raw 0 (-1) != 35 then false
+  else if not (svIsNameStartChar (@str.byteAtOr raw 1 (-1))) then false
+  else svCheckIdBody raw 2 n
+
+fn svSafeDataSuffix : String -> Int -> Int -> Bool
+fn svSafeDataSuffix key lo hi =
+  if lo >= hi then false
+  else if hi - lo == 1 then
+    let b = @str.byteAtOr key lo (-1)
+    isAsciiLetter b || isAsciiDigit b || b == 45 || b == 95 || b == 46
+  else
+    let mid = lo + (hi - lo) / 2
+    svSafeDataSuffix key lo mid && svSafeDataSuffix key mid hi
+
+fn svIsEventHandlerName : String -> Bool
+fn svIsEventHandlerName k =
+  let n = @str.len k
+  if n < 2 then false
+  else
+    let a = @str.byteAtOr k 0 (-1)
+    let b = @str.byteAtOr k 1 (-1)
+    (a == 79 || a == 111) && (b == 78 || b == 110)
+
+pub fn isSafeSvgAttrName : String -> Bool
+pub fn isSafeSvgAttrName k =
+  if svIsEventHandlerName k then false
+  else if toLowerAscii k == "style" then false
+  else if @str.startsWith k "data-" then svSafeDataSuffix k 5 (@str.len k)
+  else if k == "viewBox" then true
+  else if k == "width" then true
+  else if k == "height" then true
+  else if k == "preserveAspectRatio" then true
+  else if k == "xmlns" then true
+  else if k == "d" then true
+  else if k == "cx" then true
+  else if k == "cy" then true
+  else if k == "r" then true
+  else if k == "rx" then true
+  else if k == "ry" then true
+  else if k == "x" then true
+  else if k == "y" then true
+  else if k == "x1" then true
+  else if k == "y1" then true
+  else if k == "x2" then true
+  else if k == "y2" then true
+  else if k == "dx" then true
+  else if k == "dy" then true
+  else if k == "points" then true
+  else if k == "fill" then true
+  else if k == "fill-opacity" then true
+  else if k == "fill-rule" then true
+  else if k == "stroke" then true
+  else if k == "stroke-width" then true
+  else if k == "stroke-opacity" then true
+  else if k == "stroke-linecap" then true
+  else if k == "stroke-linejoin" then true
+  else if k == "stroke-miterlimit" then true
+  else if k == "stroke-dasharray" then true
+  else if k == "stroke-dashoffset" then true
+  else if k == "opacity" then true
+  else if k == "transform" then true
+  else if k == "id" then true
+  else if k == "class" then true
+  else if k == "offset" then true
+  else if k == "stop-color" then true
+  else if k == "stop-opacity" then true
+  else if k == "gradientUnits" then true
+  else if k == "gradientTransform" then true
+  else if k == "spreadMethod" then true
+  else if k == "clip-path" then true
+  else if k == "clip-rule" then true
+  else if k == "clipPathUnits" then true
+  else if k == "href" then true
+  else if k == "font-family" then true
+  else if k == "font-size" then true
+  else if k == "font-weight" then true
+  else if k == "text-anchor" then true
+  else if k == "dominant-baseline" then true
+  else if k == "letter-spacing" then true
+  else if k == "role" then true
+  else if k == "aria-label" then true
+  else if k == "aria-hidden" then true
+  else if k == "focusable" then true
+  else false
+
+fn svStripMatchingQuotes : String -> String
+fn svStripMatchingQuotes s =
+  let t = trimXmlWs s
+  let n = @str.len t
+  if n >= 2 then
+    let first = @str.byteAtOr t 0 (-1)
+    let last = @str.byteAtOr t (n - 1) (-1)
+    if (first == 34 && last == 34) || (first == 39 && last == 39) then
+      trimXmlWs (@str.sliceClamped t 1 (n - 1))
+    else t
+  else t
+
+fn svCheckUrlCalls : String -> Int -> Int -> Result Unit String
+fn svCheckUrlCalls decoded start n =
+  let lower = toLowerAscii decoded
+  let pos = findSubstrFrom lower "url(" start n 4
+  if pos < 0 then Ok ()
+  else
+    let close = findByteFrom decoded 41 (pos + 4) n
+    if close < 0 then Err "unclosed url(...) reference"
+    else
+      let inner = svStripMatchingQuotes (@str.sliceClamped decoded (pos + 4) close)
+      let compact = compactLower inner
+      if hasDangerousToken compact then Err "dangerous URI inside url(...)"
+      else if not (isSafeSvgLocalRef inner) then Err ("external url(...) reference rejected: " ++ inner)
+      else svCheckUrlCalls decoded (close + 1) n
+
+fn svCheckAttrValueDetailed : String -> String -> Result String SvgErr
+fn svCheckAttrValueDetailed key rawVal =
+  match svDecodeForCheck rawVal with
+    | None -> Err (svErr SvgErrMalformedXml ("invalid XML entity in attribute " ++ key))
+    | Some decoded ->
+      if hasDisallowedCtrl decoded 0 (@str.len decoded) then
+        Err (svErr SvgErrDangerousUri ("control character in attribute " ++ key))
+      else
+        let compact = compactLower decoded
+        let lowerKey = toLowerAscii key
+        if lowerKey == "href" || lowerKey == "xlink:href" then
+          let trimmed = trimXmlWs decoded
+          if hasControlByte decoded 0 (@str.len decoded) then
+            Err (svErr SvgErrDangerousUri ("control character in " ++ key))
+          else if hasDangerousToken compact then
+            Err (svErr SvgErrDangerousUri ("dangerous URI in " ++ key))
+          else if not (isSafeSvgLocalRef trimmed) then
+            Err (svErr SvgErrExternalRef ("external or non-fragment reference in " ++ key))
+          else
+            Ok trimmed
+        else if lowerKey == "xmlns" then
+          if decoded == "http://www.w3.org/2000/svg" then Ok decoded
+          else Err (svErr SvgErrForbiddenAttribute "invalid svg xmlns URI")
+        else if hasDangerousToken compact then
+          Err (svErr SvgErrDangerousUri ("dangerous URI or script token in attribute " ++ key))
+        else if lowerKey == "fill" || lowerKey == "stroke" || lowerKey == "clip-path" then
+          match svCheckUrlCalls decoded 0 (@str.len decoded) with
+            | Ok _ -> Ok decoded
+            | Err msg ->
+              if @str.contains msg "dangerous" then Err (svErr SvgErrDangerousUri msg)
+              else Err (svErr SvgErrExternalRef msg)
+        else if @str.contains compact "url(" then
+          match svCheckUrlCalls decoded 0 (@str.len decoded) with
+            | Ok _ -> Ok decoded
+            | Err msg ->
+              if @str.contains msg "dangerous" then Err (svErr SvgErrDangerousUri msg)
+              else Err (svErr SvgErrExternalRef msg)
+        else
+          Ok decoded
+
+pub fn isSafeSvgAttrValue : String -> String -> Bool
+pub fn isSafeSvgAttrValue key val =
+  match svCheckAttrValueDetailed key val with
+    | Ok _ -> true
+    | Err _ -> false
+
+-- ---- Fail-Closed Strict XML SVG Sanitizer ----
+
+fn svScanNameEnd : String -> Int -> Int -> Int
+fn svScanNameEnd s i n =
+  if i >= n then i
+  else if svIsNameChar (@str.byteAtOr s i (-1)) then svScanNameEnd s (i + 1) n
+  else i
+
+fn svSkipComment : String -> Int -> Int -> Result Int SvgErr
+fn svSkipComment s i n =
+  let close = findSubstrFrom s "-->" (i + 4) n 3
+  if close < 0 then Err (svErr SvgErrMalformedXml "unclosed XML comment")
+  else
+    let body = @str.sliceClamped s (i + 4) close
+    if @str.contains body "--" then
+      Err (svErr SvgErrMalformedXml "double hyphen inside XML comment")
+    else
+      Ok (close + 3)
+
+fn svSkipLeadingTrivia : String -> Int -> Int -> Result Int SvgErr
+fn svSkipLeadingTrivia s i n =
+  let p = skipXmlWs s i n
+  if p >= n then Ok p
+  else if @str.sliceClamped s p (p + 4) == "<!--" then
+    match svSkipComment s p n with
+      | Ok nextP -> svSkipLeadingTrivia s nextP n
+      | Err e -> Err e
+  else if @str.sliceClamped s p (p + 2) == "<!" then
+    Err (svErr SvgErrMalformedXml "DOCTYPE, ENTITY, and CDATA declarations are forbidden")
+  else if @str.sliceClamped s p (p + 2) == "<?" then
+    Err (svErr SvgErrMalformedXml "XML processing instructions are forbidden")
+  else
+    Ok p
+
+fn svParseAttrsLoop :
+  String -> Int -> Int -> Bool -> MutableMap String String -> MutableBuffer ->
+  Result (Int, Bool) SvgErr with { Mut }
+fn svParseAttrsLoop s i n isRoot seen outBuf =
+  let p = skipXmlWs s i n
+  if p >= n then Err (svErr SvgErrMalformedXml "unterminated start tag")
+  else
+    let ch = @str.byteAtOr s p (-1)
+    if ch == 62 then Ok (p + 1, false)
+    else if ch == 47 then
+      if p + 1 < n && @str.byteAtOr s (p + 1) (-1) == 62 then Ok (p + 2, true)
+      else Err (svErr SvgErrMalformedXml "malformed self-closing tag")
+    else if not (svIsNameStartChar ch) then
+      Err (svErr SvgErrMalformedXml "invalid attribute name start")
+    else
+      let nameEnd = svScanNameEnd s (p + 1) n
+      let rawName = @str.sliceClamped s p nameEnd
+      let eqPos = skipXmlWs s nameEnd n
+      if eqPos >= n || @str.byteAtOr s eqPos (-1) != 61 then
+        Err (svErr SvgErrMalformedXml ("missing '=' for attribute " ++ rawName))
+      else
+        let valStart0 = skipXmlWs s (eqPos + 1) n
+        if valStart0 >= n then
+          Err (svErr SvgErrMalformedXml ("missing value for attribute " ++ rawName))
+        else
+          let quote = @str.byteAtOr s valStart0 (-1)
+          if quote != 34 && quote != 39 then
+            Err (svErr SvgErrMalformedXml ("unquoted attribute value for " ++ rawName))
+          else
+            let valEnd = findByteFrom s quote (valStart0 + 1) n
+            if valEnd < 0 then
+              Err (svErr SvgErrMalformedXml ("unclosed quoted value for " ++ rawName))
+            else
+              let rawVal = @str.sliceClamped s (valStart0 + 1) valEnd
+              let lowerName = toLowerAscii rawName
+              if svIsEventHandlerName rawName then
+                Err (svErr SvgErrForbiddenAttribute ("event handler attribute rejected: " ++ rawName))
+              else if lowerName == "style" then
+                Err (svErr SvgErrForbiddenAttribute "style attribute is rejected in SVG markup")
+              else if lowerName == "xmlns:xlink" then
+                match svDecodeForCheck rawVal with
+                  | Some decoded ->
+                    if decoded == "http://www.w3.org/1999/xlink" then
+                      svParseAttrsLoop s (valEnd + 1) n isRoot seen outBuf
+                    else Err (svErr SvgErrForbiddenAttribute "invalid xmlns:xlink URI")
+                  | None -> Err (svErr SvgErrMalformedXml "invalid entity in xmlns:xlink")
+              else if lowerName == "xlink:href" then
+                match svCheckAttrValueDetailed "xlink:href" rawVal with
+                  | Err e -> Err e
+                  | Ok cleanVal ->
+                    if @mutableMap.has seen "href" then
+                      Err (svErr SvgErrForbiddenAttribute "duplicate href/xlink:href attribute")
+                    else
+                      let _ = @mutableMap.set seen "href" cleanVal
+                      let _ = @mutableBuffer.pushStr outBuf " href=\""
+                      let _ = @mutableBuffer.pushStr outBuf (escapeXml cleanVal)
+                      let _ = @mutableBuffer.pushStr outBuf "\""
+                      svParseAttrsLoop s (valEnd + 1) n isRoot seen outBuf
+              else if not (isSafeSvgAttrName rawName) then
+                Err (svErr SvgErrForbiddenAttribute ("disallowed SVG attribute: " ++ rawName))
+              else if rawName == "xmlns" && not isRoot then
+                Err (svErr SvgErrForbiddenAttribute "xmlns only allowed on root <svg>")
+              else if @mutableMap.has seen rawName then
+                Err (svErr SvgErrForbiddenAttribute ("duplicate attribute: " ++ rawName))
+              else
+                match svCheckAttrValueDetailed rawName rawVal with
+                  | Err e -> Err e
+                  | Ok cleanVal ->
+                    let _ = @mutableMap.set seen rawName cleanVal
+                    let _ = @mutableBuffer.pushStr outBuf (" " ++ rawName ++ "=\"")
+                    let _ = @mutableBuffer.pushStr outBuf (escapeXml cleanVal)
+                    let _ = @mutableBuffer.pushStr outBuf "\""
+                    svParseAttrsLoop s (valEnd + 1) n isRoot seen outBuf
+
+fn svParseChildrenLoop :
+  String -> Int -> Int -> String -> Int -> MutableBuffer ->
+  Result Int SvgErr with { Mut }
+fn svParseChildrenLoop s i n expectedClose depth outBuf =
+  if i >= n then Err (svErr SvgErrMalformedXml ("unclosed element <" ++ expectedClose ++ ">"))
+  else
+    let lt = findByteFrom s 60 i n
+    if lt < 0 then Err (svErr SvgErrMalformedXml ("missing closing tag for <" ++ expectedClose ++ ">"))
+    else
+      let textRes =
+        if lt > i then
+          match svDecodeXmlTextStrict (@str.sliceClamped s i lt) with
+            | Err msg -> Err (svErr SvgErrMalformedXml msg)
+            | Ok decoded ->
+              let _ = @mutableBuffer.pushStr outBuf (escapeXml decoded)
+              Ok ()
+        else Ok ()
+      match textRes with
+        | Err e -> Err e
+        | Ok _ ->
+          if lt + 1 >= n then Err (svErr SvgErrMalformedXml "trailing '<'")
+          else if @str.sliceClamped s lt (lt + 4) == "<!--" then
+            match svSkipComment s lt n with
+              | Ok nextI -> svParseChildrenLoop s nextI n expectedClose depth outBuf
+              | Err e -> Err e
+          else if @str.sliceClamped s lt (lt + 2) == "<!" then
+            Err (svErr SvgErrMalformedXml "DOCTYPE, ENTITY, and CDATA declarations are forbidden")
+          else if @str.sliceClamped s lt (lt + 2) == "<?" then
+            Err (svErr SvgErrMalformedXml "XML processing instructions are forbidden")
+          else if @str.byteAtOr s (lt + 1) (-1) == 47 then
+            let nameStart = lt + 2
+            let nameEnd = svScanNameEnd s nameStart n
+            let closeName = @str.sliceClamped s nameStart nameEnd
+            let gtPos = skipXmlWs s nameEnd n
+            if gtPos >= n || @str.byteAtOr s gtPos (-1) != 62 then
+              Err (svErr SvgErrMalformedXml "malformed closing tag")
+            else if closeName != expectedClose then
+              Err (svErr SvgErrMalformedXml ("mismatched closing tag </" ++ closeName ++ ">, expected </" ++ expectedClose ++ ">"))
+            else
+              Ok (gtPos + 1)
+          else
+            match svParseElement s lt n depth false outBuf with
+              | Err e -> Err e
+              | Ok (_, nextI) -> svParseChildrenLoop s nextI n expectedClose depth outBuf
+
+fn svParseElement :
+  String -> Int -> Int -> Int -> Bool -> MutableBuffer ->
+  Result (Map String String, Int) SvgErr with { Mut }
+fn svParseElement s i n depth isRoot outBuf =
+  if depth > 32 then Err (svErr SvgErrDepthExceeded "SVG nesting depth exceeded limit of 32")
+  else if i >= n || @str.byteAtOr s i (-1) != 60 then
+    Err (svErr SvgErrMalformedXml "expected '<'")
+  else if i + 1 >= n || not (svIsNameStartChar (@str.byteAtOr s (i + 1) (-1))) then
+    Err (svErr SvgErrMalformedXml "invalid element tag name")
+  else
+    let nameEnd = svScanNameEnd s (i + 2) n
+    let rawTag = @str.sliceClamped s (i + 1) nameEnd
+    match svXmlTagName rawTag with
+      | None ->
+        if isRoot then Err (svErr SvgErrRootNotSvg ("root element must be <svg>, got <" ++ rawTag ++ ">"))
+        else Err (svErr SvgErrForbiddenElement ("forbidden SVG element <" ++ rawTag ++ ">"))
+      | Some canonTag ->
+        if isRoot && canonTag != "svg" then
+          Err (svErr SvgErrRootNotSvg ("root element must be <svg>, got <" ++ rawTag ++ ">"))
+        else if (not isRoot) && canonTag == "svg" then
+          Err (svErr SvgErrForbiddenElement "nested <svg> element is rejected")
+        else
+          let seen : MutableMap String String = @mutableMap.new ()
+          let attrBuf = @mutableBuffer.new ()
+          let attrsRes = svParseAttrsLoop s nameEnd n isRoot seen attrBuf
+          match attrsRes with
+            | Err e ->
+              let _ = @mutableMap.clear seen
+              let _ = @mutableBuffer.clear attrBuf
+              Err e
+            | Ok (afterStart, selfClose) ->
+              let rootMap = if isRoot then @mutableMap.toMap seen else @map.empty ()
+              let attrStr = @mutableBuffer.toString attrBuf
+              let _ = @mutableMap.clear seen
+              let _ = @mutableBuffer.clear attrBuf
+              if isRoot then
+                if selfClose then Ok (rootMap, afterStart)
+                else
+                  match svParseChildrenLoop s afterStart n canonTag (depth + 1) outBuf with
+                    | Err e -> Err e
+                    | Ok nextI -> Ok (rootMap, nextI)
+              else
+                let _ = @mutableBuffer.pushStr outBuf ("<" ++ canonTag ++ attrStr)
+                if selfClose then
+                  let _ = @mutableBuffer.pushStr outBuf "/>"
+                  Ok (rootMap, afterStart)
+                else
+                  let _ = @mutableBuffer.pushStr outBuf ">"
+                  match svParseChildrenLoop s afterStart n canonTag (depth + 1) outBuf with
+                    | Err e -> Err e
+                    | Ok nextI ->
+                      let _ = @mutableBuffer.pushStr outBuf ("</" ++ canonTag ++ ">")
+                      Ok (rootMap, nextI)
+
+fn svSerializeRootAttrsRange : MutableBuffer -> Map String String -> List String -> Int -> Int -> Unit with { Mut }
+fn svSerializeRootAttrsRange buf attrs ks lo hi =
+  if lo < 0 || lo >= hi || lo >= @list.len ks then ()
+  else if hi - lo == 1 then
+    let k = @list.at ks lo
+    let v = @map.getOr attrs k ""
+    let _ = @mutableBuffer.pushStr buf (" " ++ k ++ "=\"")
+    let _ = @mutableBuffer.pushStr buf (escapeXml v)
+    @mutableBuffer.pushStr buf "\""
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = svSerializeRootAttrsRange buf attrs ks lo mid
+    svSerializeRootAttrsRange buf attrs ks mid hi
+
+pub fn extractSanitizedSvgParts : String -> Result (Map String String, String) SvgErr
+pub fn extractSanitizedSvgParts raw =
+  let n = @str.len raw
+  if hasDisallowedCtrl raw 0 n then
+    Err (svErr SvgErrMalformedXml "disallowed control character in SVG input")
+  else
+    @mut.withLocalMut (\() ->
+      match svSkipLeadingTrivia raw 0 n with
+        | Err e -> Err e
+        | Ok start ->
+          if start >= n then Err (svErr SvgErrEmptyInput "SVG markup is empty")
+          else
+            let innerBuf = @mutableBuffer.new ()
+            let elemRes = svParseElement raw start n 0 true innerBuf
+            let inner = @mutableBuffer.toString innerBuf
+            let _ = @mutableBuffer.clear innerBuf
+            match elemRes with
+              | Err e -> Err e
+              | Ok (rootAttrs, afterEnd) ->
+                match svSkipLeadingTrivia raw afterEnd n with
+                  | Err e -> Err e
+                  | Ok trail ->
+                    if trail < n then
+                      Err (svErr SvgErrMalformedXml "trailing content after root </svg>")
+                    else
+                      Ok (rootAttrs, inner))
+
+pub fn sanitizeSvg : String -> Result String SvgErr
+pub fn sanitizeSvg raw =
+  match extractSanitizedSvgParts raw with
+    | Err e -> Err e
+    | Ok (rootAttrs, inner) ->
+      Ok (@mut.withLocalMut (\() ->
+        let buf = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushStr buf "<svg"
+        let cleanAttrs =
+          if @map.has rootAttrs "xmlns" then rootAttrs
+          else @map.set rootAttrs "xmlns" "http://www.w3.org/2000/svg"
+        let ks = @map.keys cleanAttrs
+        let _ = svSerializeRootAttrsRange buf cleanAttrs ks 0 (@list.len ks)
+        if @str.len inner == 0 then
+          let _ = @mutableBuffer.pushStr buf "/>"
+          let out = @mutableBuffer.toString buf
+          let _ = @mutableBuffer.clear buf
+          out
+        else
+          let _ = @mutableBuffer.pushStr buf ">"
+          let _ = @mutableBuffer.pushStr buf inner
+          let _ = @mutableBuffer.pushStr buf "</svg>"
+          let out = @mutableBuffer.toString buf
+          let _ = @mutableBuffer.clear buf
+          out))

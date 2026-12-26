@@ -1,0 +1,212 @@
+-- Pure RFC-compliant uncompressed PNG encoder, validator, and deterministic software raster helpers (@ui_canvas).
+
+fn prU32XorLoop : Int -> Int -> Int -> Int -> Int -> Int
+fn prU32XorLoop a b bit place acc =
+  if bit >= 32 then acc
+  else
+    let ba = a % 2
+    let bb = b % 2
+    let xr = if ba != bb then place else 0
+    prU32XorLoop (a / 2) (b / 2) (bit + 1) (place * 2) (acc + xr)
+
+fn prU32Xor : Int -> Int -> Int
+fn prU32Xor a b =
+  prU32XorLoop a b 0 1 0
+
+fn prCrcBitStep : Int -> Int -> Int
+fn prCrcBitStep crc bit =
+  if bit >= 8 then crc
+  else
+    let next =
+      if crc % 2 == 1 then prU32Xor (crc / 2) 3988292384
+      else crc / 2
+    prCrcBitStep next (bit + 1)
+
+fn prCrc32MutLoop : MutableArray Int -> Int -> Int -> Int -> Int with { Mut }
+fn prCrc32MutLoop bs i n crc =
+  if i < 0 || i >= n || i >= @mutableArray.len bs then prU32Xor crc 4294967295
+  else
+    let b = ((@mutableArray.at bs i % 256) + 256) % 256
+    let next = prCrcBitStep (prU32Xor crc b) 0
+    prCrc32MutLoop bs (i + 1) n next
+
+fn prAdler32Mod : Array Int -> Int -> Int -> Int -> Int -> Int
+fn prAdler32Mod bs i n s1 s2 =
+  if i < 0 || i >= n || i >= @array.len bs then s2 * 65536 + s1
+  else
+    let b = ((@array.at bs i % 256) + 256) % 256
+    let ns1 = (s1 + b) % 65521
+    let ns2 = (s2 + ns1) % 65521
+    prAdler32Mod bs (i + 1) n ns1 ns2
+
+fn prPushChunk : MutableArray Int -> Int -> Int -> Int -> Int -> Array Int -> Unit with { Mut }
+fn prPushChunk out t0 t1 t2 t3 data =
+  let dataLen = @array.len data
+  let _ = pushU32BE out dataLen
+  let body : MutableArray Int = @mutableArray.withCapacity (4 + dataLen)
+  let _ = pushU8 body t0
+  let _ = pushU8 body t1
+  let _ = pushU8 body t2
+  let _ = pushU8 body t3
+  let _ = copyRange data 0 dataLen body
+  let crc = prCrc32MutLoop body 0 (4 + dataLen) 4294967295
+  let _ = copyRange (@mutableArray.toArray body) 0 (4 + dataLen) out
+  let _ = @mutableArray.clear body
+  pushU32BE out crc
+
+fn prBuildScanlinesRowLoop : Array Int -> Int -> Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn prBuildScanlinesRowLoop rgba width height row stride out =
+  if row >= height then ()
+  else
+    -- PNG filter byte 0 (None)
+    let _ = pushU8 out 0
+    let start = row * stride
+    let _ = copyRange rgba start (start + stride) out
+    prBuildScanlinesRowLoop rgba width height (row + 1) stride out
+
+fn prBuildZlibStoredLoop : Array Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn prBuildZlibStoredLoop raw pos n out =
+  let rem = n - pos
+  let chunkLen = @core.minInt 65535 (@core.maxInt 0 rem)
+  let isFinal = if pos + chunkLen >= n then 1 else 0
+  let _ = pushU8 out isFinal
+  let _ = pushU16LE out chunkLen
+  let _ = pushU16LE out (65535 - chunkLen)
+  let _ = copyRange raw pos (pos + chunkLen) out
+  if isFinal == 1 then ()
+  else prBuildZlibStoredLoop raw (pos + chunkLen) n out
+
+pub fn encodeRgbaToPngPure : Int -> Int -> Array Int -> Array Int
+pub fn encodeRgbaToPngPure width height rgba =
+  let w = @core.clampInt 1 4096 width
+  let h = @core.clampInt 1 4096 height
+  let stride = w * 4
+  let expected = h * stride
+  @mut.withLocalMut (\() ->
+    let padded : MutableArray Int = @mutableArray.withCapacity expected
+    let copyLen = @core.minInt expected (@array.len rgba)
+    let _ = copyRange rgba 0 copyLen padded
+    let _ = fillZero padded copyLen expected
+    let px = @mutableArray.toArray padded
+    let _ = @mutableArray.clear padded
+
+    let scanBuf : MutableArray Int = @mutableArray.withCapacity (h * (stride + 1))
+    let _ = prBuildScanlinesRowLoop px w h 0 stride scanBuf
+    let scanArr = @mutableArray.toArray scanBuf
+    let _ = @mutableArray.clear scanBuf
+
+    let zlibBuf : MutableArray Int = @mutableArray.withCapacity (@array.len scanArr + 32)
+    -- zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (check bits ok)
+    let _ = pushU8 zlibBuf 120
+    let _ = pushU8 zlibBuf 1
+    let _ = prBuildZlibStoredLoop scanArr 0 (@array.len scanArr) zlibBuf
+    let adler = prAdler32Mod scanArr 0 (@array.len scanArr) 1 0
+    let _ = pushU32BE zlibBuf adler
+    let zlibArr = @mutableArray.toArray zlibBuf
+    let _ = @mutableArray.clear zlibBuf
+
+    let ihdrBuf : MutableArray Int = @mutableArray.withCapacity 13
+    let _ = pushU32BE ihdrBuf w
+    let _ = pushU32BE ihdrBuf h
+    let _ = pushU8 ihdrBuf 8 -- bit depth
+    let _ = pushU8 ihdrBuf 6 -- color type RGBA
+    let _ = pushU8 ihdrBuf 0 -- compression
+    let _ = pushU8 ihdrBuf 0 -- filter
+    let _ = pushU8 ihdrBuf 0 -- interlace
+    let ihdrArr = @mutableArray.toArray ihdrBuf
+    let _ = @mutableArray.clear ihdrBuf
+
+    let out : MutableArray Int = @mutableArray.withCapacity (@array.len zlibArr + 64)
+    -- PNG signature: 137 80 78 71 13 10 26 10
+    let _ = pushU8 out 137
+    let _ = pushU8 out 80
+    let _ = pushU8 out 78
+    let _ = pushU8 out 71
+    let _ = pushU8 out 13
+    let _ = pushU8 out 10
+    let _ = pushU8 out 26
+    let _ = pushU8 out 10
+    let _ = prPushChunk out 73 72 68 82 ihdrArr -- IHDR
+    let _ = prPushChunk out 73 68 65 84 zlibArr -- IDAT
+    let _ = prPushChunk out 73 69 78 68 (@array.empty ()) -- IEND
+    let result = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    result)
+
+fn prScanIdat : Array Int -> Int -> Int -> Bool
+fn prScanIdat bs pos limit =
+  if pos + 8 > limit then false
+  else
+    let len = readU32BE bs pos
+    if hasTagAt bs (pos + 4) 73 68 65 84 then true
+    else
+      let next = pos + 12 + len
+      if next <= pos then false
+      else prScanIdat bs next limit
+
+pub fn isValidPngBytes : Array Int -> Bool
+pub fn isValidPngBytes bs =
+  let n = @array.len bs
+  if n < 57 then false
+  else
+    let sigOk =
+      @array.at bs 0 == 137 && @array.at bs 1 == 80 && @array.at bs 2 == 78 && @array.at bs 3 == 71
+        && @array.at bs 4 == 13 && @array.at bs 5 == 10 && @array.at bs 6 == 26 && @array.at bs 7 == 10
+    let ihdrOk = hasTagAt bs 12 73 72 68 82
+    let iendOk = hasTagAt bs (n - 8) 73 69 78 68
+    let hasIdat = prScanIdat bs 8 (n - 12)
+    sigOk && ihdrOk && iendOk && hasIdat
+
+pub fn decodePngDimensionsPure : Array Int -> Option (Int, Int)
+pub fn decodePngDimensionsPure bs =
+  if not (isValidPngBytes bs) then None
+  else
+    let w = readU32BE bs 16
+    let h = readU32BE bs 20
+    if w > 0 && h > 0 then Some (w, h) else None
+
+-- ---- Pure Deterministic Software Pixel Rasterizer Helpers ----
+
+fn prFillSolidRgbaLoop : MutableArray Int -> Int -> Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn prFillSolidRgbaLoop out i total r g b a =
+  if i >= total then ()
+  else
+    let _ = pushU8 out r
+    let _ = pushU8 out g
+    let _ = pushU8 out b
+    let _ = pushU8 out a
+    prFillSolidRgbaLoop out (i + 1) total r g b a
+
+pub fn makeSolidRgbaBuffer : Int -> Int -> Int -> Int -> Int -> Int -> Array Int
+pub fn makeSolidRgbaBuffer w h r g b a =
+  let pixels = @core.maxInt 1 w * @core.maxInt 1 h
+  @mut.withLocalMut (\() ->
+    let out : MutableArray Int = @mutableArray.withCapacity (pixels * 4)
+    let _ = prFillSolidRgbaLoop out 0 pixels r g b a
+    let arr = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    arr)
+
+fn prNearestResizeLoop : Array Int -> Int -> Int -> Int -> Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn prNearestResizeLoop src sw sh dw dh x y out =
+  if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || x < 0 || y < 0 || y >= dh then ()
+  else if x >= dw then
+    prNearestResizeLoop src sw sh dw dh 0 (y + 1) out
+  else
+    let sx = @core.minInt (sw - 1) (x * sw / dw)
+    let sy = @core.minInt (sh - 1) (y * sh / dh)
+    let sIdx = (sy * sw + sx) * 4
+    let _ = pushU8 out (if sIdx >= 0 && sIdx < @array.len src then @array.at src sIdx else 0)
+    let _ = pushU8 out (if sIdx + 1 >= 0 && sIdx + 1 < @array.len src then @array.at src (sIdx + 1) else 0)
+    let _ = pushU8 out (if sIdx + 2 >= 0 && sIdx + 2 < @array.len src then @array.at src (sIdx + 2) else 0)
+    let _ = pushU8 out (if sIdx + 3 >= 0 && sIdx + 3 < @array.len src then @array.at src (sIdx + 3) else 255)
+    prNearestResizeLoop src sw sh dw dh (x + 1) y out
+
+pub fn resizeRgbaNearest : Array Int -> Int -> Int -> Int -> Int -> Array Int
+pub fn resizeRgbaNearest src sw sh dw dh =
+  @mut.withLocalMut (\() ->
+    let out : MutableArray Int = @mutableArray.withCapacity (dw * dh * 4)
+    let _ = prNearestResizeLoop src (@core.maxInt 1 sw) (@core.maxInt 1 sh) dw dh 0 0 out
+    let arr = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    arr)

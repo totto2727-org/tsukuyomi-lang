@@ -1,0 +1,737 @@
+-- TCNV v1 compact binary wire encoder/decoder and hex wire codec for CanvasOp display lists (@ui).
+-- Low-level LE/IEEE-754/hex primitives live in std/ui_canvas.
+--
+-- Format: TCNV v1 (little-endian, strictly bounds-checked, fail-closed)
+-- Header (12 bytes):
+--   offset 0..3 : magic ASCII "TCNV" = [0x54, 0x43, 0x4E, 0x56]
+--   offset 4..5 : version u16 LE = 1
+--   offset 6..7 : flags   u16 LE = 0 (reserved; non-zero MUST be rejected)
+--   offset 8..11: op_count u32 LE (max 1_000_000)
+-- Opcodes 0x01..0x23 (35 total); trailing bytes after op_count ops MUST be rejected.
+
+pub(all) type CanvasWireErrorKind =
+  | CwInvalidMagic
+  | CwUnsupportedVersion
+  | CwInvalidFlags
+  | CwTruncated
+  | CwUnknownOpcode
+  | CwInvalidTag
+  | CwTrailingBytes
+  | CwLimitExceeded
+  | CwInvalidHex
+
+pub(all) record CanvasWireError {
+  kind : CanvasWireErrorKind,
+  offset : Int,
+  detail : String
+}
+
+fn cwErr : CanvasWireErrorKind -> Int -> String -> CanvasWireError
+fn cwErr kind offset detail =
+  CanvasWireError { kind = kind, offset = offset, detail = detail }
+
+fn cwMapWireErr : @ui_canvas.WireDecodeErr -> CanvasWireError
+fn cwMapWireErr e =
+  let kind =
+    match e.kind with
+      | @ui_canvas.WireTruncated -> CwTruncated
+      | @ui_canvas.WireInvalidHex -> CwInvalidHex
+      | @ui_canvas.WireInvalidTag ->
+        if @str.contains e.detail "exceeds" then CwLimitExceeded else CwInvalidTag
+  cwErr kind e.offset e.detail
+
+-- ---- Encoder ----
+
+fn cwPushRgba : MutableArray Int -> ColorRgba -> Unit with { Mut }
+fn cwPushRgba out c =
+  let ColorRgba { r, g, b, a } = c
+  let _ = @ui_canvas.pushU8 out (@core.clampInt 0 255 r)
+  let _ = @ui_canvas.pushU8 out (@core.clampInt 0 255 g)
+  let _ = @ui_canvas.pushU8 out (@core.clampInt 0 255 b)
+  @ui_canvas.pushU8 out (@core.clampInt 0 255 a)
+
+fn cwPushNum : MutableArray Int -> CanvasNum -> Unit with { Mut }
+fn cwPushNum out n =
+  match n with
+    | NumLit v ->
+      let _ = @ui_canvas.pushU8 out 0
+      @ui_canvas.pushF64LE out v
+    | NumSlot idx ->
+      let _ = @ui_canvas.pushU8 out 1
+      @ui_canvas.pushU32LE out (@core.maxInt 0 idx)
+
+fn cwPushStopsLoop : MutableArray Int -> Array GradientStop -> Int -> Int -> Unit with { Mut }
+fn cwPushStopsLoop out stops i n =
+  if i < 0 || i >= n || i >= @array.len stops then ()
+  else
+    let stop = @array.at stops i
+    let _ = cwPushNum out stop.offset
+    let _ = cwPushRgba out stop.color
+    cwPushStopsLoop out stops (i + 1) n
+
+fn cwPushPaint : MutableArray Int -> PaintStyle -> Unit with { Mut }
+fn cwPushPaint out paint =
+  match paint with
+    | PaintColor c ->
+      let _ = @ui_canvas.pushU8 out 0
+      cwPushRgba out c
+    | PaintLinearGradient x0 y0 x1 y1 stops ->
+      let count = @core.minInt 256 (@array.len stops)
+      let _ = @ui_canvas.pushU8 out 1
+      let _ = cwPushNum out x0
+      let _ = cwPushNum out y0
+      let _ = cwPushNum out x1
+      let _ = cwPushNum out y1
+      let _ = @ui_canvas.pushU16LE out count
+      cwPushStopsLoop out stops 0 count
+    | PaintRadialGradient x0 y0 r0 x1 y1 r1 stops ->
+      let count = @core.minInt 256 (@array.len stops)
+      let _ = @ui_canvas.pushU8 out 2
+      let _ = cwPushNum out x0
+      let _ = cwPushNum out y0
+      let _ = cwPushNum out r0
+      let _ = cwPushNum out x1
+      let _ = cwPushNum out y1
+      let _ = cwPushNum out r1
+      let _ = @ui_canvas.pushU16LE out count
+      cwPushStopsLoop out stops 0 count
+
+fn cwPushNumsLoop : MutableArray Int -> Array CanvasNum -> Int -> Int -> Unit with { Mut }
+fn cwPushNumsLoop out nums i n =
+  if i < 0 || i >= n || i >= @array.len nums then ()
+  else
+    let _ = cwPushNum out (@array.at nums i)
+    cwPushNumsLoop out nums (i + 1) n
+
+fn cwFillRuleCode : FillRule -> Int
+fn cwFillRuleCode r =
+  match r with
+    | FillNonZero -> 0
+    | FillEvenOdd -> 1
+
+fn cwLineCapCode : LineCap -> Int
+fn cwLineCapCode c =
+  match c with
+    | CapButt -> 0
+    | CapRound -> 1
+    | CapSquare -> 2
+
+fn cwLineJoinCode : LineJoin -> Int
+fn cwLineJoinCode j =
+  match j with
+    | JoinMiter -> 0
+    | JoinRound -> 1
+    | JoinBevel -> 2
+
+fn cwTextAlignCode : TextAlign -> Int
+fn cwTextAlignCode a =
+  match a with
+    | TextAlignLeft -> 0
+    | TextAlignCenter -> 1
+    | TextAlignRight -> 2
+
+fn cwTextBaselineCode : TextBaseline -> Int
+fn cwTextBaselineCode b =
+  match b with
+    | BaselineAlphabetic -> 0
+    | BaselineTop -> 1
+    | BaselineMiddle -> 2
+    | BaselineBottom -> 3
+
+fn cwPushTwoNums : MutableArray Int -> CanvasNum -> CanvasNum -> Unit with { Mut }
+fn cwPushTwoNums out a b =
+  let _ = cwPushNum out a
+  cwPushNum out b
+
+fn cwPushFourNums : MutableArray Int -> CanvasNum -> CanvasNum -> CanvasNum -> CanvasNum -> Unit with { Mut }
+fn cwPushFourNums out a b c d =
+  let _ = cwPushTwoNums out a b
+  cwPushTwoNums out c d
+
+fn cwPushSixNums : MutableArray Int -> CanvasNum -> CanvasNum -> CanvasNum -> CanvasNum -> CanvasNum -> CanvasNum -> Unit with { Mut }
+fn cwPushSixNums out a b c d e f =
+  let _ = cwPushFourNums out a b c d
+  cwPushTwoNums out e f
+
+fn cwPushOneOp : MutableArray Int -> CanvasOp -> Unit with { Mut }
+fn cwPushOneOp out op =
+  match op with
+    | OpSave -> @ui_canvas.pushU8 out 1
+    | OpRestore -> @ui_canvas.pushU8 out 2
+    | OpTransform a b c d e f ->
+      let _ = @ui_canvas.pushU8 out 3
+      cwPushSixNums out a b c d e f
+    | OpSetTransform a b c d e f ->
+      let _ = @ui_canvas.pushU8 out 4
+      cwPushSixNums out a b c d e f
+    | OpResetTransform -> @ui_canvas.pushU8 out 5
+    | OpSetGlobalAlpha a ->
+      let _ = @ui_canvas.pushU8 out 6
+      cwPushNum out a
+    | OpSetShadow sh ->
+      let _ = @ui_canvas.pushU8 out 7
+      let _ = cwPushRgba out sh.color
+      let _ = cwPushTwoNums out sh.blur sh.offsetX
+      cwPushNum out sh.offsetY
+    | OpClearShadow -> @ui_canvas.pushU8 out 8
+    | OpSetFillStyle paint ->
+      let _ = @ui_canvas.pushU8 out 9
+      cwPushPaint out paint
+    | OpSetStrokeStyle paint ->
+      let _ = @ui_canvas.pushU8 out 10
+      cwPushPaint out paint
+    | OpSetLineWidth w ->
+      let _ = @ui_canvas.pushU8 out 11
+      cwPushNum out w
+    | OpSetLineCap cap ->
+      let _ = @ui_canvas.pushU8 out 12
+      @ui_canvas.pushU8 out (cwLineCapCode cap)
+    | OpSetLineJoin join ->
+      let _ = @ui_canvas.pushU8 out 13
+      @ui_canvas.pushU8 out (cwLineJoinCode join)
+    | OpSetMiterLimit lim ->
+      let _ = @ui_canvas.pushU8 out 14
+      cwPushNum out lim
+    | OpSetLineDash segs offset ->
+      let count = @core.minInt 256 (@array.len segs)
+      let _ = @ui_canvas.pushU8 out 15
+      let _ = @ui_canvas.pushU16LE out count
+      let _ = cwPushNumsLoop out segs 0 count
+      cwPushNum out offset
+    | OpBeginPath -> @ui_canvas.pushU8 out 16
+    | OpPath p ->
+      match p with
+        | PathMoveTo x y ->
+          let _ = @ui_canvas.pushU8 out 17
+          cwPushTwoNums out x y
+        | PathLineTo x y ->
+          let _ = @ui_canvas.pushU8 out 18
+          cwPushTwoNums out x y
+        | PathQuadraticCurveTo cpx cpy x y ->
+          let _ = @ui_canvas.pushU8 out 19
+          cwPushFourNums out cpx cpy x y
+        | PathBezierCurveTo cp1x cp1y cp2x cp2y x y ->
+          let _ = @ui_canvas.pushU8 out 20
+          cwPushSixNums out cp1x cp1y cp2x cp2y x y
+        | PathArc x y r sa ea ccw ->
+          let _ = @ui_canvas.pushU8 out 21
+          let _ = cwPushFourNums out x y r sa
+          let _ = cwPushNum out ea
+          @ui_canvas.pushU8 out (if ccw then 1 else 0)
+        | PathRect x y w h ->
+          let _ = @ui_canvas.pushU8 out 22
+          cwPushFourNums out x y w h
+        | PathRoundRect x y w h r ->
+          let _ = @ui_canvas.pushU8 out 23
+          let _ = cwPushFourNums out x y w h
+          cwPushNum out r
+        | PathClose -> @ui_canvas.pushU8 out 24
+    | OpFill rule ->
+      let _ = @ui_canvas.pushU8 out 25
+      @ui_canvas.pushU8 out (cwFillRuleCode rule)
+    | OpStroke -> @ui_canvas.pushU8 out 26
+    | OpClip rule ->
+      let _ = @ui_canvas.pushU8 out 27
+      @ui_canvas.pushU8 out (cwFillRuleCode rule)
+    | OpFillRect x y w h ->
+      let _ = @ui_canvas.pushU8 out 28
+      cwPushFourNums out x y w h
+    | OpStrokeRect x y w h ->
+      let _ = @ui_canvas.pushU8 out 29
+      cwPushFourNums out x y w h
+    | OpClearRect x y w h ->
+      let _ = @ui_canvas.pushU8 out 30
+      cwPushFourNums out x y w h
+    | OpSetFont family size weight ->
+      let _ = @ui_canvas.pushU8 out 31
+      let _ = @ui_canvas.pushStr out family
+      let _ = cwPushNum out size
+      @ui_canvas.pushU16LE out (@core.clampInt 100 900 weight)
+    | OpSetTextAlign align ->
+      let _ = @ui_canvas.pushU8 out 32
+      @ui_canvas.pushU8 out (cwTextAlignCode align)
+    | OpSetTextBaseline baseline ->
+      let _ = @ui_canvas.pushU8 out 33
+      @ui_canvas.pushU8 out (cwTextBaselineCode baseline)
+    | OpFillText text x y ->
+      let _ = @ui_canvas.pushU8 out 34
+      let _ = @ui_canvas.pushStr out text
+      cwPushTwoNums out x y
+    | OpStrokeText text x y ->
+      let _ = @ui_canvas.pushU8 out 35
+      let _ = @ui_canvas.pushStr out text
+      cwPushTwoNums out x y
+
+fn cwPushOpsLoop : MutableArray Int -> Array CanvasOp -> Int -> Int -> Unit with { Mut }
+fn cwPushOpsLoop out ops i n =
+  if i < 0 || i >= n || i >= @array.len ops then ()
+  else
+    let _ = cwPushOneOp out (@array.at ops i)
+    cwPushOpsLoop out ops (i + 1) n
+
+pub fn encodeCanvasOps : Array CanvasOp -> Array Int
+pub fn encodeCanvasOps ops =
+  let n = @array.len ops
+  @mut.withLocalMut (\() ->
+    let out : MutableArray Int = @mutableArray.withCapacity (12 + n * 16)
+    let _ = @ui_canvas.pushU8 out 84
+    let _ = @ui_canvas.pushU8 out 67
+    let _ = @ui_canvas.pushU8 out 78
+    let _ = @ui_canvas.pushU8 out 86
+    let _ = @ui_canvas.pushU16LE out 1
+    let _ = @ui_canvas.pushU16LE out 0
+    let _ = @ui_canvas.pushU32LE out n
+    let _ = cwPushOpsLoop out ops 0 n
+    let arr = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    arr)
+
+-- ---- Decoder ----
+
+fn cwReadU8 : Array Int -> Int -> Result (Int, Int) CanvasWireError
+fn cwReadU8 bs pos =
+  match @ui_canvas.readU8 bs pos with
+    | Ok v -> Ok v
+    | Err e -> Err (cwMapWireErr e)
+
+fn cwReadU16LE : Array Int -> Int -> Result (Int, Int) CanvasWireError
+fn cwReadU16LE bs pos =
+  match @ui_canvas.readU16LE bs pos with
+    | Ok v -> Ok v
+    | Err e -> Err (cwMapWireErr e)
+
+fn cwReadU32LE : Array Int -> Int -> Result (Int, Int) CanvasWireError
+fn cwReadU32LE bs pos =
+  match @ui_canvas.readU32LE bs pos with
+    | Ok v -> Ok v
+    | Err e -> Err (cwMapWireErr e)
+
+fn cwReadF64LE : Array Int -> Int -> Result (F64, Int) CanvasWireError
+fn cwReadF64LE bs pos =
+  match @ui_canvas.readF64LE bs pos with
+    | Ok v -> Ok v
+    | Err e -> Err (cwMapWireErr e)
+
+fn cwReadStr : Array Int -> Int -> Result (String, Int) CanvasWireError with { Mut }
+fn cwReadStr bs pos =
+  match @ui_canvas.readStr bs pos with
+    | Ok v -> Ok v
+    | Err e -> Err (cwMapWireErr e)
+
+fn cwReadRgba : Array Int -> Int -> Result (ColorRgba, Int) CanvasWireError
+fn cwReadRgba bs pos =
+  if pos < 0 || pos + 4 > @array.len bs then Err (cwErr CwTruncated pos "unexpected EOF reading rgba")
+  else
+    Ok (ColorRgba {
+      r = @core.clampInt 0 255 (@array.at bs pos),
+      g = @core.clampInt 0 255 (@array.at bs (pos + 1)),
+      b = @core.clampInt 0 255 (@array.at bs (pos + 2)),
+      a = @core.clampInt 0 255 (@array.at bs (pos + 3))
+    }, pos + 4)
+
+fn cwReadNum : Array Int -> Int -> Result (CanvasNum, Int) CanvasWireError
+fn cwReadNum bs pos =
+  match cwReadU8 bs pos with
+    | Err e -> Err e
+    | Ok (tag, p1) ->
+      if tag == 0 then
+        match cwReadF64LE bs p1 with
+          | Err e -> Err e
+          | Ok (v, p2) -> Ok (NumLit v, p2)
+      else if tag == 1 then
+        match cwReadU32LE bs p1 with
+          | Err e -> Err e
+          | Ok (idx, p2) -> Ok (NumSlot idx, p2)
+      else
+        Err (cwErr CwInvalidTag pos ("invalid CanvasNum tag: " ++ @int.toString tag))
+
+fn cwReadStopsLoop : Array Int -> Int -> Int -> MutableArray GradientStop -> Result Int CanvasWireError with { Mut }
+fn cwReadStopsLoop bs pos remaining out =
+  if remaining <= 0 then Ok pos
+  else
+    match cwReadNum bs pos with
+      | Err e -> Err e
+      | Ok (off, p1) ->
+        match cwReadRgba bs p1 with
+          | Err e -> Err e
+          | Ok (col, p2) ->
+            let _ = @mutableArray.push out (GradientStop { offset = off, color = col })
+            cwReadStopsLoop bs p2 (remaining - 1) out
+
+fn cwReadStops : Array Int -> Int -> Result (Array GradientStop, Int) CanvasWireError with { Mut }
+fn cwReadStops bs pos =
+  match cwReadU16LE bs pos with
+    | Err e -> Err e
+    | Ok (cnt, p1) ->
+      if cnt > 256 then Err (cwErr CwLimitExceeded pos "gradient stop count > 256")
+      else
+        let out : MutableArray GradientStop = @mutableArray.withCapacity cnt
+        match cwReadStopsLoop bs p1 cnt out with
+          | Err e ->
+            let _ = @mutableArray.clear out
+            Err e
+          | Ok p2 ->
+            let arr = @mutableArray.toArray out
+            let _ = @mutableArray.clear out
+            Ok (arr, p2)
+
+fn cwReadFourNums : Array Int -> Int -> Result ((CanvasNum, CanvasNum, CanvasNum, CanvasNum), Int) CanvasWireError
+fn cwReadFourNums bs pos =
+  match cwReadNum bs pos with
+    | Err e -> Err e
+    | Ok (a, p1) ->
+      match cwReadNum bs p1 with
+        | Err e -> Err e
+        | Ok (b, p2) ->
+          match cwReadNum bs p2 with
+            | Err e -> Err e
+            | Ok (c, p3) ->
+              match cwReadNum bs p3 with
+                | Err e -> Err e
+                | Ok (d, p4) -> Ok ((a, b, c, d), p4)
+
+fn cwReadSixNums : Array Int -> Int -> Result ((CanvasNum, CanvasNum, CanvasNum, CanvasNum, CanvasNum, CanvasNum), Int) CanvasWireError
+fn cwReadSixNums bs pos =
+  match cwReadFourNums bs pos with
+    | Err e -> Err e
+    | Ok ((a, b, c, d), p4) ->
+      match cwReadNum bs p4 with
+        | Err e -> Err e
+        | Ok (e, p5) ->
+          match cwReadNum bs p5 with
+            | Err err -> Err err
+            | Ok (f, p6) -> Ok ((a, b, c, d, e, f), p6)
+
+fn cwReadPaint : Array Int -> Int -> Result (PaintStyle, Int) CanvasWireError with { Mut }
+fn cwReadPaint bs pos =
+  match cwReadU8 bs pos with
+    | Err e -> Err e
+    | Ok (tag, p1) ->
+      if tag == 0 then
+        match cwReadRgba bs p1 with
+          | Err e -> Err e
+          | Ok (col, p2) -> Ok (PaintColor col, p2)
+      else if tag == 1 then
+        match cwReadFourNums bs p1 with
+          | Err e -> Err e
+          | Ok ((x0, y0, x1, y1), p5) ->
+            match cwReadStops bs p5 with
+              | Err e -> Err e
+              | Ok (stops, p7) -> Ok (PaintLinearGradient x0 y0 x1 y1 stops, p7)
+      else if tag == 2 then
+        match cwReadSixNums bs p1 with
+          | Err e -> Err e
+          | Ok ((x0, y0, r0, x1, y1, r1), p7) ->
+            match cwReadStops bs p7 with
+              | Err e -> Err e
+              | Ok (stops, p9) -> Ok (PaintRadialGradient x0 y0 r0 x1 y1 r1 stops, p9)
+      else
+        Err (cwErr CwInvalidTag pos ("invalid PaintStyle tag: " ++ @int.toString tag))
+
+fn cwReadNumsLoop : Array Int -> Int -> Int -> MutableArray CanvasNum -> Result Int CanvasWireError with { Mut }
+fn cwReadNumsLoop bs pos remaining out =
+  if remaining <= 0 then Ok pos
+  else
+    match cwReadNum bs pos with
+      | Err e -> Err e
+      | Ok (n, p1) ->
+        let _ = @mutableArray.push out n
+        cwReadNumsLoop bs p1 (remaining - 1) out
+
+fn cwReadFillRule : Array Int -> Int -> Result (FillRule, Int) CanvasWireError
+fn cwReadFillRule bs pos =
+  match cwReadU8 bs pos with
+    | Err e -> Err e
+    | Ok (b, p1) ->
+      if b == 0 then Ok (FillNonZero, p1)
+      else if b == 1 then Ok (FillEvenOdd, p1)
+      else Err (cwErr CwInvalidTag pos ("invalid FillRule: " ++ @int.toString b))
+
+fn cwReadLineCap : Array Int -> Int -> Result (LineCap, Int) CanvasWireError
+fn cwReadLineCap bs pos =
+  match cwReadU8 bs pos with
+    | Err e -> Err e
+    | Ok (b, p1) ->
+      if b == 0 then Ok (CapButt, p1)
+      else if b == 1 then Ok (CapRound, p1)
+      else if b == 2 then Ok (CapSquare, p1)
+      else Err (cwErr CwInvalidTag pos ("invalid LineCap: " ++ @int.toString b))
+
+fn cwReadLineJoin : Array Int -> Int -> Result (LineJoin, Int) CanvasWireError
+fn cwReadLineJoin bs pos =
+  match cwReadU8 bs pos with
+    | Err e -> Err e
+    | Ok (b, p1) ->
+      if b == 0 then Ok (JoinMiter, p1)
+      else if b == 1 then Ok (JoinRound, p1)
+      else if b == 2 then Ok (JoinBevel, p1)
+      else Err (cwErr CwInvalidTag pos ("invalid LineJoin: " ++ @int.toString b))
+
+fn cwReadTextAlign : Array Int -> Int -> Result (TextAlign, Int) CanvasWireError
+fn cwReadTextAlign bs pos =
+  match cwReadU8 bs pos with
+    | Err e -> Err e
+    | Ok (b, p1) ->
+      if b == 0 then Ok (TextAlignLeft, p1)
+      else if b == 1 then Ok (TextAlignCenter, p1)
+      else if b == 2 then Ok (TextAlignRight, p1)
+      else Err (cwErr CwInvalidTag pos ("invalid TextAlign: " ++ @int.toString b))
+
+fn cwReadTextBaseline : Array Int -> Int -> Result (TextBaseline, Int) CanvasWireError
+fn cwReadTextBaseline bs pos =
+  match cwReadU8 bs pos with
+    | Err e -> Err e
+    | Ok (b, p1) ->
+      if b == 0 then Ok (BaselineAlphabetic, p1)
+      else if b == 1 then Ok (BaselineTop, p1)
+      else if b == 2 then Ok (BaselineMiddle, p1)
+      else if b == 3 then Ok (BaselineBottom, p1)
+      else Err (cwErr CwInvalidTag pos ("invalid TextBaseline: " ++ @int.toString b))
+
+fn cwReadOneOp : Array Int -> Int -> Result (CanvasOp, Int) CanvasWireError with { Mut }
+fn cwReadOneOp bs pos =
+  match cwReadU8 bs pos with
+    | Err e -> Err e
+    | Ok (op, p1) ->
+      if op == 1 then Ok (OpSave, p1)
+      else if op == 2 then Ok (OpRestore, p1)
+      else if op == 3 then
+        match cwReadSixNums bs p1 with
+          | Err e -> Err e
+          | Ok ((a, b, c, d, e, f), p2) -> Ok (OpTransform a b c d e f, p2)
+      else if op == 4 then
+        match cwReadSixNums bs p1 with
+          | Err e -> Err e
+          | Ok ((a, b, c, d, e, f), p2) -> Ok (OpSetTransform a b c d e f, p2)
+      else if op == 5 then Ok (OpResetTransform, p1)
+      else if op == 6 then
+        match cwReadNum bs p1 with
+          | Err e -> Err e
+          | Ok (a, p2) -> Ok (OpSetGlobalAlpha a, p2)
+      else if op == 7 then
+        match cwReadRgba bs p1 with
+          | Err e -> Err e
+          | Ok (col, p2) ->
+            match cwReadNum bs p2 with
+              | Err e -> Err e
+              | Ok (blur, p3) ->
+                match cwReadNum bs p3 with
+                  | Err e -> Err e
+                  | Ok (ox, p4) ->
+                    match cwReadNum bs p4 with
+                      | Err e -> Err e
+                      | Ok (oy, p5) ->
+                        Ok (OpSetShadow (ShadowStyle { color = col, blur = blur, offsetX = ox, offsetY = oy }), p5)
+      else if op == 8 then Ok (OpClearShadow, p1)
+      else if op == 9 then
+        match cwReadPaint bs p1 with
+          | Err e -> Err e
+          | Ok (paint, p2) -> Ok (OpSetFillStyle paint, p2)
+      else if op == 10 then
+        match cwReadPaint bs p1 with
+          | Err e -> Err e
+          | Ok (paint, p2) -> Ok (OpSetStrokeStyle paint, p2)
+      else if op == 11 then
+        match cwReadNum bs p1 with
+          | Err e -> Err e
+          | Ok (w, p2) -> Ok (OpSetLineWidth w, p2)
+      else if op == 12 then
+        match cwReadLineCap bs p1 with
+          | Err e -> Err e
+          | Ok (cap, p2) -> Ok (OpSetLineCap cap, p2)
+      else if op == 13 then
+        match cwReadLineJoin bs p1 with
+          | Err e -> Err e
+          | Ok (join, p2) -> Ok (OpSetLineJoin join, p2)
+      else if op == 14 then
+        match cwReadNum bs p1 with
+          | Err e -> Err e
+          | Ok (lim, p2) -> Ok (OpSetMiterLimit lim, p2)
+      else if op == 15 then
+        match cwReadU16LE bs p1 with
+          | Err e -> Err e
+          | Ok (cnt, p2) ->
+            if cnt > 256 then Err (cwErr CwLimitExceeded p1 "line dash count > 256")
+            else
+              let segs : MutableArray CanvasNum = @mutableArray.withCapacity cnt
+              match cwReadNumsLoop bs p2 cnt segs with
+                | Err e ->
+                  let _ = @mutableArray.clear segs
+                  Err e
+                | Ok p3 ->
+                  let arr = @mutableArray.toArray segs
+                  let _ = @mutableArray.clear segs
+                  match cwReadNum bs p3 with
+                    | Err e -> Err e
+                    | Ok (off, p4) -> Ok (OpSetLineDash arr off, p4)
+      else if op == 16 then Ok (OpBeginPath, p1)
+      else if op == 17 then
+        match cwReadNum bs p1 with
+          | Err e -> Err e
+          | Ok (x, p2) ->
+            match cwReadNum bs p2 with
+              | Err e -> Err e
+              | Ok (y, p3) -> Ok (OpPath (PathMoveTo x y), p3)
+      else if op == 18 then
+        match cwReadNum bs p1 with
+          | Err e -> Err e
+          | Ok (x, p2) ->
+            match cwReadNum bs p2 with
+              | Err e -> Err e
+              | Ok (y, p3) -> Ok (OpPath (PathLineTo x y), p3)
+      else if op == 19 then
+        match cwReadFourNums bs p1 with
+          | Err e -> Err e
+          | Ok ((cpx, cpy, x, y), p2) -> Ok (OpPath (PathQuadraticCurveTo cpx cpy x y), p2)
+      else if op == 20 then
+        match cwReadSixNums bs p1 with
+          | Err e -> Err e
+          | Ok ((cp1x, cp1y, cp2x, cp2y, x, y), p2) -> Ok (OpPath (PathBezierCurveTo cp1x cp1y cp2x cp2y x y), p2)
+      else if op == 21 then
+        match cwReadFourNums bs p1 with
+          | Err e -> Err e
+          | Ok ((x, y, r, sa), p5) ->
+            match cwReadNum bs p5 with
+              | Err e -> Err e
+              | Ok (ea, p6) ->
+                match cwReadU8 bs p6 with
+                  | Err e -> Err e
+                  | Ok (ccw, p7) ->
+                    if ccw != 0 && ccw != 1 then
+                      Err (cwErr CwInvalidTag p6 "arc ccw flag must be 0 or 1")
+                    else
+                      Ok (OpPath (PathArc x y r sa ea (ccw == 1)), p7)
+      else if op == 22 then
+        match cwReadFourNums bs p1 with
+          | Err e -> Err e
+          | Ok ((x, y, w, h), p2) -> Ok (OpPath (PathRect x y w h), p2)
+      else if op == 23 then
+        match cwReadFourNums bs p1 with
+          | Err e -> Err e
+          | Ok ((x, y, w, h), p2) ->
+            match cwReadNum bs p2 with
+              | Err e -> Err e
+              | Ok (r, p3) -> Ok (OpPath (PathRoundRect x y w h r), p3)
+      else if op == 24 then Ok (OpPath PathClose, p1)
+      else if op == 25 then
+        match cwReadFillRule bs p1 with
+          | Err e -> Err e
+          | Ok (rule, p2) -> Ok (OpFill rule, p2)
+      else if op == 26 then Ok (OpStroke, p1)
+      else if op == 27 then
+        match cwReadFillRule bs p1 with
+          | Err e -> Err e
+          | Ok (rule, p2) -> Ok (OpClip rule, p2)
+      else if op == 28 then
+        match cwReadFourNums bs p1 with
+          | Err e -> Err e
+          | Ok ((x, y, w, h), p2) -> Ok (OpFillRect x y w h, p2)
+      else if op == 29 then
+        match cwReadFourNums bs p1 with
+          | Err e -> Err e
+          | Ok ((x, y, w, h), p2) -> Ok (OpStrokeRect x y w h, p2)
+      else if op == 30 then
+        match cwReadFourNums bs p1 with
+          | Err e -> Err e
+          | Ok ((x, y, w, h), p2) -> Ok (OpClearRect x y w h, p2)
+      else if op == 31 then
+        match cwReadStr bs p1 with
+          | Err e -> Err e
+          | Ok (family, p2) ->
+            match cwReadNum bs p2 with
+              | Err e -> Err e
+              | Ok (sz, p3) ->
+                match cwReadU16LE bs p3 with
+                  | Err e -> Err e
+                  | Ok (wt, p4) -> Ok (OpSetFont family sz wt, p4)
+      else if op == 32 then
+        match cwReadTextAlign bs p1 with
+          | Err e -> Err e
+          | Ok (al, p2) -> Ok (OpSetTextAlign al, p2)
+      else if op == 33 then
+        match cwReadTextBaseline bs p1 with
+          | Err e -> Err e
+          | Ok (bl, p2) -> Ok (OpSetTextBaseline bl, p2)
+      else if op == 34 then
+        match cwReadStr bs p1 with
+          | Err e -> Err e
+          | Ok (txt, p2) ->
+            match cwReadNum bs p2 with
+              | Err e -> Err e
+              | Ok (x, p3) ->
+                match cwReadNum bs p3 with
+                  | Err e -> Err e
+                  | Ok (y, p4) -> Ok (OpFillText txt x y, p4)
+      else if op == 35 then
+        match cwReadStr bs p1 with
+          | Err e -> Err e
+          | Ok (txt, p2) ->
+            match cwReadNum bs p2 with
+              | Err e -> Err e
+              | Ok (x, p3) ->
+                match cwReadNum bs p3 with
+                  | Err e -> Err e
+                  | Ok (y, p4) -> Ok (OpStrokeText txt x y, p4)
+      else
+        Err (cwErr CwUnknownOpcode pos ("unknown CanvasOp opcode: " ++ @int.toString op))
+
+fn cwReadOpsLoop : Array Int -> Int -> Int -> MutableArray CanvasOp -> Result Int CanvasWireError with { Mut }
+fn cwReadOpsLoop bs pos remaining out =
+  if remaining <= 0 then Ok pos
+  else
+    match cwReadOneOp bs pos with
+      | Err e -> Err e
+      | Ok (op, nextPos) ->
+        let _ = @mutableArray.push out op
+        cwReadOpsLoop bs nextPos (remaining - 1) out
+
+pub fn decodeCanvasOps : Array Int -> Result (Array CanvasOp) CanvasWireError
+pub fn decodeCanvasOps bs =
+  let n = @array.len bs
+  if n < 12 then Err (cwErr CwTruncated 0 "TCNV header shorter than 12 bytes")
+  else if @array.at bs 0 != 84 || @array.at bs 1 != 67 || @array.at bs 2 != 78 || @array.at bs 3 != 86 then
+    Err (cwErr CwInvalidMagic 0 "expected TCNV magic bytes")
+  else
+    match cwReadU16LE bs 4 with
+      | Err e -> Err e
+      | Ok (ver, _) ->
+        if ver != 1 then Err (cwErr CwUnsupportedVersion 4 ("unsupported TCNV version: " ++ @int.toString ver))
+        else
+          match cwReadU16LE bs 6 with
+            | Err e -> Err e
+            | Ok (flags, _) ->
+              if flags != 0 then Err (cwErr CwInvalidFlags 6 ("non-zero TCNV flags: " ++ @int.toString flags))
+              else
+                match cwReadU32LE bs 8 with
+                  | Err e -> Err e
+                  | Ok (opCount, _) ->
+                    if opCount > 1000000 then Err (cwErr CwLimitExceeded 8 "op_count exceeds 1_000_000")
+                    else
+                      @mut.withLocalMut (\() ->
+                        let out : MutableArray CanvasOp = @mutableArray.withCapacity opCount
+                        let res = cwReadOpsLoop bs 12 opCount out
+                        let arr = @mutableArray.toArray out
+                        let _ = @mutableArray.clear out
+                        match res with
+                          | Err e -> Err e
+                          | Ok endPos ->
+                            if endPos != n then Err (cwErr CwTrailingBytes endPos "trailing bytes after TCNV op stream")
+                            else Ok arr)
+
+-- ---- Hex Wire Helpers ----
+
+pub fn encodeCanvasOpsHex : Array CanvasOp -> String
+pub fn encodeCanvasOpsHex ops =
+  @ui_canvas.bytesToHex (encodeCanvasOps ops)
+
+pub fn decodeCanvasOpsHex : String -> Result (Array CanvasOp) CanvasWireError
+pub fn decodeCanvasOpsHex hex =
+  match @ui_canvas.hexToBytes hex with
+    | Err e -> Err (cwMapWireErr e)
+    | Ok bs -> decodeCanvasOps bs
+
+pub fn isValidCanvasOpsHex : String -> Bool
+pub fn isValidCanvasOpsHex hex =
+  match decodeCanvasOpsHex hex with
+    | Ok _ -> true
+    | Err _ -> false

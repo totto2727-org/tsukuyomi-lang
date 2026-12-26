@@ -1,15 +1,6 @@
 -- Unified Canvas/Media rendering capability, pure-.tky PNG codec, and deterministic
 -- headless/recording layers (@ui).
---
--- Application code depends strictly on `CanvasMediaHost` via `Effect.provide` (DI)
--- with zero `if isBrowser` environment branches:
---   - Generic (target-independent): `LayerOffscreen` (unified across native
---     `tky-ui-layout-bridge`, `wasm-cm` `image.component.wasm` via `wac plug`, and
---     `wasm-jspi` 0-import `image.core.wasm` -- 0 bytes bundled when unused) and
---     `LayerMemory` (`LayerMemoryRecorded`).
---   - Runtime-specific: `std/ui_web.LayerWebCanvas` (0 bytes Rust/Skia/image.core.wasm),
---     `std/ui_desktop.LayerMacosCanvas` (macOS AppKit CGContext), and optional
---     `std/ui_web.layerJsHostOffscreen` helper for explicit JS host adapter injection.
+-- Low-level hex/wire/PNG/raster helpers live in std/ui_canvas.
 
 pub(all) type MediaOutputFormat =
   | MediaRgba8
@@ -227,306 +218,36 @@ pub fn resizeImageMedia : MediaImageData -> Int -> Int -> Result MediaImageData 
 pub fn resizeImageMedia img newW newH =
   CanvasMediaHost.resizeImage img newW newH
 
--- ---- Pure-.tky Hex Helpers (reused by std/ui_web JSPI bridge) ----
-
-fn cmHexNibble : Int -> Int
-fn cmHexNibble d =
-  if d < 10 then 48 + d else 97 + (d - 10)
-
-fn cmHexDigit : Int -> Int
-fn cmHexDigit b =
-  if b >= 48 && b <= 57 then b - 48
-  else if b >= 65 && b <= 70 then b - 55
-  else if b >= 97 && b <= 102 then b - 87
-  else -1
-
-fn cmBytesToHexLoop : Array Int -> Int -> Int -> MutableBuffer -> Unit with { Mut }
-fn cmBytesToHexLoop bs i n buf =
-  if i < 0 || i >= n || i >= @array.len bs then ()
-  else
-    let b = ((@array.at bs i % 256) + 256) % 256
-    let _ = @mutableBuffer.pushByte buf (cmHexNibble (b / 16))
-    let _ = @mutableBuffer.pushByte buf (cmHexNibble (b % 16))
-    cmBytesToHexLoop bs (i + 1) n buf
+-- ---- Pure-.tky Hex, PNG, and Buffer Helpers (delegated to std/ui_canvas) ----
 
 pub fn mediaBytesToHex : Array Int -> String
 pub fn mediaBytesToHex bs =
-  let n = @array.len bs
-  @mut.withLocalMut (\() ->
-    let buf = @mutableBuffer.withCapacity (n * 2)
-    let _ = cmBytesToHexLoop bs 0 n buf
-    let out = @mutableBuffer.toString buf
-    let _ = @mutableBuffer.clear buf
-    out)
-
-fn cmHexToBytesLoop : String -> Int -> Int -> MutableArray Int -> Bool with { Mut }
-fn cmHexToBytesLoop s i n out =
-  if i >= n then true
-  else
-    let hi = cmHexDigit (@str.byteAtOr s i (-1))
-    let lo = cmHexDigit (@str.byteAtOr s (i + 1) (-1))
-    if hi < 0 || lo < 0 then false
-    else
-      let _ = @mutableArray.push out (hi * 16 + lo)
-      cmHexToBytesLoop s (i + 2) n out
+  @ui_canvas.bytesToHex bs
 
 pub fn mediaHexToBytes : String -> Option (Array Int)
 pub fn mediaHexToBytes hex =
-  let n = @str.len hex
-  if n % 2 != 0 then None
-  else
-    @mut.withLocalMut (\() ->
-      let out : MutableArray Int = @mutableArray.withCapacity (n / 2)
-      let ok = cmHexToBytesLoop hex 0 n out
-      let arr = @mutableArray.toArray out
-      let _ = @mutableArray.clear out
-      if ok then Some arr else None)
-
--- ---- Pure-.tky RFC-Compliant Uncompressed PNG Encoder & Header Validator ----
-
-fn cmU32XorLoop : Int -> Int -> Int -> Int -> Int -> Int
-fn cmU32XorLoop a b bit place acc =
-  if bit >= 32 then acc
-  else
-    let ba = a % 2
-    let bb = b % 2
-    let xr = if ba != bb then place else 0
-    cmU32XorLoop (a / 2) (b / 2) (bit + 1) (place * 2) (acc + xr)
-
-fn cmU32Xor : Int -> Int -> Int
-fn cmU32Xor a b =
-  cmU32XorLoop a b 0 1 0
-
-fn cmCrcBitStep : Int -> Int -> Int
-fn cmCrcBitStep crc bit =
-  if bit >= 8 then crc
-  else
-    let next =
-      if crc % 2 == 1 then cmU32Xor (crc / 2) 3988292384
-      else crc / 2
-    cmCrcBitStep next (bit + 1)
-
-fn cmCrc32MutLoop : MutableArray Int -> Int -> Int -> Int -> Int with { Mut }
-fn cmCrc32MutLoop bs i n crc =
-  if i < 0 || i >= n || i >= @mutableArray.len bs then cmU32Xor crc 4294967295
-  else
-    let b = ((@mutableArray.at bs i % 256) + 256) % 256
-    let next = cmCrcBitStep (cmU32Xor crc b) 0
-    cmCrc32MutLoop bs (i + 1) n next
-
-fn cmAdler32Mod : Array Int -> Int -> Int -> Int -> Int -> Int
-fn cmAdler32Mod bs i n s1 s2 =
-  if i < 0 || i >= n || i >= @array.len bs then s2 * 65536 + s1
-  else
-    let b = ((@array.at bs i % 256) + 256) % 256
-    let ns1 = (s1 + b) % 65521
-    let ns2 = (s2 + ns1) % 65521
-    cmAdler32Mod bs (i + 1) n ns1 ns2
-
-fn cmPushU8 : MutableArray Int -> Int -> Unit with { Mut }
-fn cmPushU8 out b =
-  @mutableArray.push out (((b % 256) + 256) % 256)
-
-fn cmPushU16LE : MutableArray Int -> Int -> Unit with { Mut }
-fn cmPushU16LE out v =
-  let safe = @core.clampInt 0 65535 v
-  let _ = cmPushU8 out (safe % 256)
-  cmPushU8 out ((safe / 256) % 256)
-
-fn cmPushU32BE : MutableArray Int -> Int -> Unit with { Mut }
-fn cmPushU32BE out v =
-  let safe = @core.clampInt 0 4294967295 v
-  let _ = cmPushU8 out ((safe / 16777216) % 256)
-  let _ = cmPushU8 out ((safe / 65536) % 256)
-  let _ = cmPushU8 out ((safe / 256) % 256)
-  cmPushU8 out (safe % 256)
-
-fn cmCopyRange : Array Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
-fn cmCopyRange src i endPos dst =
-  if i < 0 || i >= endPos || i >= @array.len src then ()
-  else
-    let _ = cmPushU8 dst (@array.at src i)
-    cmCopyRange src (i + 1) endPos dst
-
-fn cmPushChunk : MutableArray Int -> Int -> Int -> Int -> Int -> Array Int -> Unit with { Mut }
-fn cmPushChunk out t0 t1 t2 t3 data =
-  let dataLen = @array.len data
-  let _ = cmPushU32BE out dataLen
-  let body : MutableArray Int = @mutableArray.withCapacity (4 + dataLen)
-  let _ = cmPushU8 body t0
-  let _ = cmPushU8 body t1
-  let _ = cmPushU8 body t2
-  let _ = cmPushU8 body t3
-  let _ = cmCopyRange data 0 dataLen body
-  let crc = cmCrc32MutLoop body 0 (4 + dataLen) 4294967295
-  let _ = cmCopyRange (@mutableArray.toArray body) 0 (4 + dataLen) out
-  let _ = @mutableArray.clear body
-  cmPushU32BE out crc
-
-fn cmBuildScanlinesRowLoop : Array Int -> Int -> Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
-fn cmBuildScanlinesRowLoop rgba width height row stride out =
-  if row >= height then ()
-  else
-    -- PNG filter byte 0 (None)
-    let _ = cmPushU8 out 0
-    let start = row * stride
-    let _ = cmCopyRange rgba start (start + stride) out
-    cmBuildScanlinesRowLoop rgba width height (row + 1) stride out
-
-fn cmBuildZlibStoredLoop : Array Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
-fn cmBuildZlibStoredLoop raw pos n out =
-  let rem = n - pos
-  let chunkLen = @core.minInt 65535 (@core.maxInt 0 rem)
-  let isFinal = if pos + chunkLen >= n then 1 else 0
-  let _ = cmPushU8 out isFinal
-  let _ = cmPushU16LE out chunkLen
-  let _ = cmPushU16LE out (65535 - chunkLen)
-  let _ = cmCopyRange raw pos (pos + chunkLen) out
-  if isFinal == 1 then ()
-  else cmBuildZlibStoredLoop raw (pos + chunkLen) n out
+  match @ui_canvas.hexToBytes hex with
+    | Ok bs -> Some bs
+    | Err _ -> None
 
 pub fn encodeRgbaToPngPure : Int -> Int -> Array Int -> Array Int
 pub fn encodeRgbaToPngPure width height rgba =
-  let w = @core.clampInt 1 4096 width
-  let h = @core.clampInt 1 4096 height
-  let stride = w * 4
-  let expected = h * stride
-  @mut.withLocalMut (\() ->
-    let padded : MutableArray Int = @mutableArray.withCapacity expected
-    let copyLen = @core.minInt expected (@array.len rgba)
-    let _ = cmCopyRange rgba 0 copyLen padded
-    let _ = cmFillZeroLoop padded copyLen expected
-    let px = @mutableArray.toArray padded
-    let _ = @mutableArray.clear padded
-
-    let scanBuf : MutableArray Int = @mutableArray.withCapacity (h * (stride + 1))
-    let _ = cmBuildScanlinesRowLoop px w h 0 stride scanBuf
-    let scanArr = @mutableArray.toArray scanBuf
-    let _ = @mutableArray.clear scanBuf
-
-    let zlibBuf : MutableArray Int = @mutableArray.withCapacity (@array.len scanArr + 32)
-    -- zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (check bits ok)
-    let _ = cmPushU8 zlibBuf 120
-    let _ = cmPushU8 zlibBuf 1
-    let _ = cmBuildZlibStoredLoop scanArr 0 (@array.len scanArr) zlibBuf
-    let adler = cmAdler32Mod scanArr 0 (@array.len scanArr) 1 0
-    let _ = cmPushU32BE zlibBuf adler
-    let zlibArr = @mutableArray.toArray zlibBuf
-    let _ = @mutableArray.clear zlibBuf
-
-    let ihdrBuf : MutableArray Int = @mutableArray.withCapacity 13
-    let _ = cmPushU32BE ihdrBuf w
-    let _ = cmPushU32BE ihdrBuf h
-    let _ = cmPushU8 ihdrBuf 8 -- bit depth
-    let _ = cmPushU8 ihdrBuf 6 -- color type RGBA
-    let _ = cmPushU8 ihdrBuf 0 -- compression
-    let _ = cmPushU8 ihdrBuf 0 -- filter
-    let _ = cmPushU8 ihdrBuf 0 -- interlace
-    let ihdrArr = @mutableArray.toArray ihdrBuf
-    let _ = @mutableArray.clear ihdrBuf
-
-    let out : MutableArray Int = @mutableArray.withCapacity (@array.len zlibArr + 64)
-    -- PNG signature: 137 80 78 71 13 10 26 10
-    let _ = cmPushU8 out 137
-    let _ = cmPushU8 out 80
-    let _ = cmPushU8 out 78
-    let _ = cmPushU8 out 71
-    let _ = cmPushU8 out 13
-    let _ = cmPushU8 out 10
-    let _ = cmPushU8 out 26
-    let _ = cmPushU8 out 10
-    let _ = cmPushChunk out 73 72 68 82 ihdrArr -- IHDR
-    let _ = cmPushChunk out 73 68 65 84 zlibArr -- IDAT
-    let _ = cmPushChunk out 73 69 78 68 (@array.empty ()) -- IEND
-    let result = @mutableArray.toArray out
-    let _ = @mutableArray.clear out
-    result)
-
-fn cmFillZeroLoop : MutableArray Int -> Int -> Int -> Unit with { Mut }
-fn cmFillZeroLoop arr i target =
-  if i >= target then ()
-  else
-    let _ = @mutableArray.push arr 0
-    cmFillZeroLoop arr (i + 1) target
-
-fn cmReadU32BE : Array Int -> Int -> Int
-fn cmReadU32BE bs pos =
-  if pos < 0 || pos + 4 > @array.len bs then 0
-  else
-    @array.at bs pos * 16777216
-      + @array.at bs (pos + 1) * 65536
-      + @array.at bs (pos + 2) * 256
-      + @array.at bs (pos + 3)
-
-fn cmHasTagAt : Array Int -> Int -> Int -> Int -> Int -> Int -> Bool
-fn cmHasTagAt bs pos t0 t1 t2 t3 =
-  if pos < 0 || pos + 4 > @array.len bs then false
-  else
-    @array.at bs pos == t0
-      && @array.at bs (pos + 1) == t1
-      && @array.at bs (pos + 2) == t2
-      && @array.at bs (pos + 3) == t3
+  @ui_canvas.encodeRgbaToPngPure width height rgba
 
 pub fn isValidPngBytes : Array Int -> Bool
 pub fn isValidPngBytes bs =
-  let n = @array.len bs
-  if n < 57 then false
-  else
-    let sigOk =
-      @array.at bs 0 == 137 && @array.at bs 1 == 80 && @array.at bs 2 == 78 && @array.at bs 3 == 71
-        && @array.at bs 4 == 13 && @array.at bs 5 == 10 && @array.at bs 6 == 26 && @array.at bs 7 == 10
-    let ihdrOk = cmHasTagAt bs 12 73 72 68 82
-    let iendOk = cmHasTagAt bs (n - 8) 73 69 78 68
-    let hasIdat = cmScanIdat bs 8 (n - 12)
-    sigOk && ihdrOk && iendOk && hasIdat
-
-fn cmScanIdat : Array Int -> Int -> Int -> Bool
-fn cmScanIdat bs pos limit =
-  if pos + 8 > limit then false
-  else
-    let len = cmReadU32BE bs pos
-    if cmHasTagAt bs (pos + 4) 73 68 65 84 then true
-    else
-      let next = pos + 12 + len
-      if next <= pos then false
-      else cmScanIdat bs next limit
+  @ui_canvas.isValidPngBytes bs
 
 pub fn decodePngDimensionsPure : Array Int -> Option (Int, Int)
 pub fn decodePngDimensionsPure bs =
-  if not (isValidPngBytes bs) then None
-  else
-    let w = cmReadU32BE bs 16
-    let h = cmReadU32BE bs 20
-    if w > 0 && h > 0 then Some (w, h) else None
-
--- ---- Pure-.tky Deterministic Headless Raster & Recording Layers ----
-
-fn cmFillSolidRgbaLoop : MutableArray Int -> Int -> Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
-fn cmFillSolidRgbaLoop out i total r g b a =
-  if i >= total then ()
-  else
-    let _ = cmPushU8 out r
-    let _ = cmPushU8 out g
-    let _ = cmPushU8 out b
-    let _ = cmPushU8 out a
-    cmFillSolidRgbaLoop out (i + 1) total r g b a
+  @ui_canvas.decodePngDimensionsPure bs
 
 pub fn makeSolidRgbaBuffer : Int -> Int -> ColorRgba -> Array Int
 pub fn makeSolidRgbaBuffer w h color =
-  let pixels = @core.maxInt 1 w * @core.maxInt 1 h
   let ColorRgba { r, g, b, a } = color
-  @mut.withLocalMut (\() ->
-    let out : MutableArray Int = @mutableArray.withCapacity (pixels * 4)
-    let _ = cmFillSolidRgbaLoop out 0 pixels r g b a
-    let arr = @mutableArray.toArray out
-    let _ = @mutableArray.clear out
-    arr)
+  @ui_canvas.makeSolidRgbaBuffer w h r g b a
 
-fn cmScaledDim : Int -> F64 -> Int
-fn cmScaledDim logical scale =
-  let s = if @f64.isFinite scale && scale > 0.0 then scale else 1.0
-  let px : Int = @numrt.cast (@f64.ceil (@numrt.cast (@core.maxInt 1 logical) * s))
-  @core.clampInt 1 4096 px
+-- ---- Pure-.tky Deterministic Headless Raster & Recording Layers ----
 
 fn cmFormatOutput : Int -> Int -> MediaOutputFormat -> Array Int -> MediaImageData
 fn cmFormatOutput w h fmt rgba =
@@ -541,21 +262,6 @@ fn cmFormatOutput w h fmt rgba =
         bytes = encodeRgbaToPngPure w h rgba
       }
 
-fn cmNearestResizeLoop : Array Int -> Int -> Int -> Int -> Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
-fn cmNearestResizeLoop src sw sh dw dh x y out =
-  if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || x < 0 || y < 0 || y >= dh then ()
-  else if x >= dw then
-    cmNearestResizeLoop src sw sh dw dh 0 (y + 1) out
-  else
-    let sx = @core.minInt (sw - 1) (x * sw / dw)
-    let sy = @core.minInt (sh - 1) (y * sh / dh)
-    let sIdx = (sy * sw + sx) * 4
-    let _ = cmPushU8 out (if sIdx >= 0 && sIdx < @array.len src then @array.at src sIdx else 0)
-    let _ = cmPushU8 out (if sIdx + 1 >= 0 && sIdx + 1 < @array.len src then @array.at src (sIdx + 1) else 0)
-    let _ = cmPushU8 out (if sIdx + 2 >= 0 && sIdx + 2 < @array.len src then @array.at src (sIdx + 2) else 0)
-    let _ = cmPushU8 out (if sIdx + 3 >= 0 && sIdx + 3 < @array.len src then @array.at src (sIdx + 3) else 255)
-    cmNearestResizeLoop src sw sh dw dh (x + 1) y out
-
 fn cmHeadlessRenderCanvas : CanvasRenderRequest -> Result MediaImageData CanvasMediaError
 fn cmHeadlessRenderCanvas req =
   if req.width <= 0 || req.height <= 0 then
@@ -567,8 +273,8 @@ fn cmHeadlessRenderCanvas req =
     match decodeCanvasOps wire with
       | Err e -> Err (canvasMediaError CmeWireFailed e.detail)
       | Ok _ ->
-        let pxW = cmScaledDim req.width req.scale
-        let pxH = cmScaledDim req.height req.scale
+        let pxW = @ui_canvas.scaledDim req.width req.scale
+        let pxH = @ui_canvas.scaledDim req.height req.scale
         let seedByte = (@array.len wire * 17 + @array.len req.slots * 31) % 256
         let rgba = makeSolidRgbaBuffer pxW pxH (rgba seedByte 99 235 255)
         Ok (cmFormatOutput pxW pxH req.format rgba)
@@ -581,8 +287,8 @@ fn cmHeadlessRenderSvg rawSvg opts =
     match sanitizeSvg rawSvg with
       | Err e -> Err (canvasMediaError CmeSanitizeFailed e.detail)
       | Ok clean ->
-        let pxW = cmScaledDim opts.width opts.scale
-        let pxH = cmScaledDim opts.height opts.scale
+        let pxW = @ui_canvas.scaledDim opts.width opts.scale
+        let pxH = @ui_canvas.scaledDim opts.height opts.scale
         let g = (@str.len clean + @array.len opts.fontBytes * 13) % 256
         let rgba = makeSolidRgbaBuffer pxW pxH (rgba 34 g 94 255)
         Ok (cmFormatOutput pxW pxH opts.format rgba)
@@ -622,13 +328,7 @@ fn cmHeadlessResizeImage img newW newH =
           bytes = encodeRgbaToPngPure newW newH (makeSolidRgbaBuffer newW newH (rgba 64 128 192 255))
         })
       | MediaRgba8 ->
-        let resized =
-          @mut.withLocalMut (\() ->
-            let out : MutableArray Int = @mutableArray.withCapacity (newW * newH * 4)
-            let _ = cmNearestResizeLoop img.bytes (@core.maxInt 1 img.width) (@core.maxInt 1 img.height) newW newH 0 0 out
-            let arr = @mutableArray.toArray out
-            let _ = @mutableArray.clear out
-            arr)
+        let resized = @ui_canvas.resizeRgbaNearest img.bytes img.width img.height newW newH
         Ok (MediaImageData {
           width = newW,
           height = newH,
@@ -636,7 +336,6 @@ fn cmHeadlessResizeImage img newW newH =
           bytes = resized
         })
 
--- Deterministic pure-.tky test/mock layer (zero external deps, zero DOM, zero Rust).
 pub layer LayerMemory : CanvasMediaHost = {
   backendKind = \_ -> "memory",
   renderCanvas = \req -> cmHeadlessRenderCanvas req,
@@ -704,99 +403,18 @@ pub layer LayerMemoryRecorded : CanvasMediaHost with { MemoryMediaLog } = {
 }
 
 -- ---- Shared Int/String Wire Envelope & Unified Offscreen Layer ----
--- All host boundaries pass Int / String only so the exact same OffscreenMediaHost
--- contract serves native static libs (tky-ui-layout-bridge), wasm-cm (wac plug
--- image.component.wasm), and wasm-jspi (separately loaded 0-import image.core.wasm).
 
 pub fn mediaScaleToMilli : F64 -> Int
 pub fn mediaScaleToMilli scale =
-  if @f64.isFinite scale && scale > 0.0 then
-    @core.maxInt 1 (@numrt.cast (@f64.round (scale * 1000.0)))
-  else 1000
-
-fn cmInt64Min : Int
-fn cmInt64Min = -9223372036854775807 - 1
-
-fn cmPushHexByte : MutableBuffer -> Int -> Unit with { Mut }
-fn cmPushHexByte buf b =
-  let safe = ((b % 256) + 256) % 256
-  let _ = @mutableBuffer.pushByte buf (cmHexNibble (safe / 16))
-  @mutableBuffer.pushByte buf (cmHexNibble (safe % 16))
-
--- Lossless IEEE-754 binary64 LE hex encoding so slots round-trip identically on C11 and Wasm.
-fn cmPushF64LEHex : MutableBuffer -> F64 -> Unit with { Mut }
-fn cmPushF64LEHex buf x =
-  let bits = @f64.toBits x
-  let isNeg = bits < 0
-  let u = if isNeg then bits - cmInt64Min else bits
-  let b0 = u % 256
-  let u1 = u / 256
-  let b1 = u1 % 256
-  let u2 = u1 / 256
-  let b2 = u2 % 256
-  let u3 = u2 / 256
-  let b3 = u3 % 256
-  let u4 = u3 / 256
-  let b4 = u4 % 256
-  let u5 = u4 / 256
-  let b5 = u5 % 256
-  let u6 = u5 / 256
-  let b6 = u6 % 256
-  let b7 = (u6 / 256) % 128 + (if isNeg then 128 else 0)
-  let _ = cmPushHexByte buf b0
-  let _ = cmPushHexByte buf b1
-  let _ = cmPushHexByte buf b2
-  let _ = cmPushHexByte buf b3
-  let _ = cmPushHexByte buf b4
-  let _ = cmPushHexByte buf b5
-  let _ = cmPushHexByte buf b6
-  cmPushHexByte buf b7
-
-fn cmFormatSlotsCsvLoop : Array F64 -> Int -> Int -> MutableBuffer -> Unit with { Mut }
-fn cmFormatSlotsCsvLoop slots i n buf =
-  if i < 0 || i >= n || i >= @array.len slots then ()
-  else
-    let _ = cmPushF64LEHex buf (@array.at slots i)
-    cmFormatSlotsCsvLoop slots (i + 1) n buf
+  @ui_canvas.scaleToMilli scale
 
 pub fn formatCanvasSlotsCsv : Array F64 -> String
 pub fn formatCanvasSlotsCsv slots =
-  let n = @array.len slots
-  if n == 0 then ""
-  else
-    @mut.withLocalMut (\() ->
-      let buf = @mutableBuffer.withCapacity (6 + n * 16)
-      let _ = @mutableBuffer.pushStr buf "f64le:"
-      let _ = cmFormatSlotsCsvLoop slots 0 n buf
-      let out = @mutableBuffer.toString buf
-      let _ = @mutableBuffer.clear buf
-      out)
-
-fn cmFormatFontsCsvLoop : Array (Array Int) -> Int -> Int -> MutableBuffer -> Unit with { Mut }
-fn cmFormatFontsCsvLoop fonts i n buf =
-  if i < 0 || i >= n || i >= @array.len fonts then ()
-  else
-    let _ = if i > 0 then @mutableBuffer.pushStr buf "," else ()
-    let _ = @mutableBuffer.pushStr buf (mediaBytesToHex (@array.at fonts i))
-    cmFormatFontsCsvLoop fonts (i + 1) n buf
+  @ui_canvas.formatSlotsCsv slots
 
 pub fn formatFontBytesCsv : Array (Array Int) -> String
 pub fn formatFontBytesCsv fonts =
-  let n = @array.len fonts
-  if n == 0 then ""
-  else
-    @mut.withLocalMut (\() ->
-      let buf = @mutableBuffer.new ()
-      let _ = cmFormatFontsCsvLoop fonts 0 n buf
-      let out = @mutableBuffer.toString buf
-      let _ = @mutableBuffer.clear buf
-      out)
-
-fn cmFindColon : String -> Int -> Int -> Int
-fn cmFindColon s i n =
-  if i < 0 || i >= n then -1
-  else if @str.byteAtOr s i (-1) == 58 then i
-  else cmFindColon s (i + 1) n
+  @ui_canvas.formatFontBytesCsv fonts
 
 pub fn decodeMediaImageEnvelope : String -> MediaOutputFormat -> Result MediaImageData CanvasMediaError
 pub fn decodeMediaImageEnvelope raw fmt =
@@ -806,10 +424,10 @@ pub fn decodeMediaImageEnvelope raw fmt =
     Err (canvasMediaError CmeBackendError ("invalid media response envelope: " ++ raw))
   else
     let n = @str.len raw
-    let c1 = cmFindColon raw 3 n
+    let c1 = @ui_canvas.findColon raw 3 n
     if c1 < 0 then Err (canvasMediaError CmeBackendError "malformed OK response (missing width)")
     else
-      let c2 = cmFindColon raw (c1 + 1) n
+      let c2 = @ui_canvas.findColon raw (c1 + 1) n
       if c2 < 0 then Err (canvasMediaError CmeBackendError "malformed OK response (missing height)")
       else
         let wOpt = @str.parseInt (@str.sliceClamped raw 3 c1)
@@ -820,12 +438,7 @@ pub fn decodeMediaImageEnvelope raw fmt =
             if w <= 0 || h <= 0 then
               Err (canvasMediaError CmeBackendError "non-positive image dimensions from media host")
             else
-              Ok (MediaImageData {
-                width = w,
-                height = h,
-                format = fmt,
-                bytes = bs
-              })
+              Ok (MediaImageData { width = w, height = h, format = fmt, bytes = bs })
           | _ ->
             Err (canvasMediaError CmeBackendError "invalid dimensions or hex bytes in media response")
 
@@ -835,7 +448,6 @@ pub fn decodeMediaBytesEnvelope raw =
     | Err e -> Err e
     | Ok img -> Ok img.bytes
 
--- Shared deterministic pure-.tky mock responders reused by std/ui, std/ui_media, and std/ui_web tests.
 fn cmMockEncodeOk : Int -> Int -> Array Int -> String
 fn cmMockEncodeOk w h bytes =
   "OK:" ++ @int.toString w ++ ":" ++ @int.toString h ++ ":" ++ mediaBytesToHex bytes
@@ -897,10 +509,6 @@ pub fn mockMediaResizeHex _sw _sh dw dh fmtCode hex =
         let out = if fmtCode == 1 then encodeRgbaToPngPure dw dh rgba else rgba
         cmMockEncodeOk dw dh out
 
--- Single target-independent offscreen capability backed by the shared Pure Rust core:
---   - native: tky-ui-layout-bridge (static .a across all native OSes; Item 436)
---   - wasm-cm: image.component.wasm (composed via `wac plug`; Item 433 / Item 436)
---   - wasm-jspi: separately loaded 0-import image.core.wasm (0 bytes when unused)
 pub capability OffscreenMediaHost {
   offscreenMode : Unit -> String ! Never,
   renderCanvasHex : Int -> Int -> Int -> Int -> String -> String -> String ! Never,

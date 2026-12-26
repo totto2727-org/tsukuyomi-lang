@@ -1,0 +1,892 @@
+-- AWK VM state, value conversions, regex cache, lazy zero-copy fields, variables, and I/O for tawk.
+
+pub(all) type AwkVal =
+  | VUninit
+  | VInt Int
+  | VFloat Int
+  | VStr String
+  | VIntStr String Int
+  | VNumStr String Int
+  | VBufInt MutableBuffer Int Int Int
+  | VBufFloat MutableBuffer Int Int Int
+  | VBufStr MutableBuffer Int Int
+
+type Flow =
+  | FlowNone
+  | FlowBreak
+  | FlowContinue
+  | FlowNext
+  | FlowReturn AwkVal
+  | FlowExit Int
+
+record AwkFrame {
+  locals : MutableMap String AwkVal,
+  localArrays : MutableMap String (MutableMap String AwkVal),
+  arrayAliases : MutableMap String String
+}
+
+pub(all) record AwkState {
+  globals : MutableMap String AwkVal,
+  arrays : MutableMap String (MutableMap String AwkVal),
+  fns : Map String @ast.AwkFnDef,
+  frames : MutableArray AwkFrame,
+  rangeActive : MutableArray Bool,
+  regexCache : MutableMap String @regex.Regex,
+  recBuf : MutableArray MutableBuffer,
+  recStart : Ref,
+  recEnd : Ref,
+  recFromBuf : Ref,
+  recStrBox : MutableArray String,
+  fieldsValid : Ref,
+  fieldsLazy : Ref,
+  fieldStarts : MutableArray Int,
+  fieldEnds : MutableArray Int,
+  fieldGen : Ref,
+  fieldCacheGen : MutableArray Int,
+  fields : MutableArray AwkVal,
+  nfRef : Ref,
+  nrRef : Ref,
+  fnrRef : Ref,
+  rstartRef : Ref,
+  rlengthRef : Ref,
+  fsBox : MutableArray String,
+  fsByte : Ref,
+  ofsBox : MutableArray String,
+  orsBox : MutableArray String,
+  rsBox : MutableArray String,
+  subsepBox : MutableArray String,
+  ofmtBox : MutableArray String,
+  convfmtBox : MutableArray String,
+  filenameBox : MutableArray String,
+  stdoutBuf : MutableBuffer,
+  liveFlush : Bool,
+  truncated : MutableMap String Bool,
+  openFiles : MutableMap String MutableBuffer,
+  appendFiles : MutableMap String MutableBuffer,
+  rngState : Ref,
+  exitCodeRef : Ref,
+  errBox : MutableArray String
+}
+
+fn buildFnMap : Array @ast.AwkFnDef -> Int -> Int -> MutableMap String @ast.AwkFnDef -> Map String @ast.AwkFnDef with { Mut }
+fn buildFnMap fns i n out =
+  if i < 0 || i >= @array.len fns || i >= n then @mutableMap.toMap out
+  else
+    let fd = @array.at fns i
+    let _ = @mutableMap.set out fd.name fd
+    buildFnMap fns (i + 1) n out
+
+fn initBoolArr : Int -> MutableArray Bool -> Unit with { Mut }
+fn initBoolArr k out =
+  if k <= 0 then ()
+  else
+    let _ = @mutableArray.push out false
+    initBoolArr (k - 1) out
+
+pub fn newAwkState : @ast.AwkProgram -> MutableBuffer -> Bool -> AwkState with { Mut }
+pub fn newAwkState prog stdoutBuf liveFlush =
+  let rActive = @mutableArray.withCapacity (@array.len prog.mainRules)
+  let _ = initBoolArr (@array.len prog.mainRules) rActive
+  let recBuf = @mutableArray.new ()
+  let _ = @mutableArray.push recBuf (@mutableBuffer.new ())
+  let recStrBox = @mutableArray.new ()
+  let _ = @mutableArray.push recStrBox ""
+  let fsBox = @mutableArray.new ()
+  let _ = @mutableArray.push fsBox " "
+  let ofsBox = @mutableArray.new ()
+  let _ = @mutableArray.push ofsBox " "
+  let orsBox = @mutableArray.new ()
+  let _ = @mutableArray.push orsBox "\n"
+  let rsBox = @mutableArray.new ()
+  let _ = @mutableArray.push rsBox "\n"
+  let subsepBox = @mutableArray.new ()
+  let _ = @mutableArray.push subsepBox (@str.fromByte 28)
+  let ofmtBox = @mutableArray.new ()
+  let _ = @mutableArray.push ofmtBox "%.6g"
+  let convfmtBox = @mutableArray.new ()
+  let _ = @mutableArray.push convfmtBox "%.6g"
+  let filenameBox = @mutableArray.new ()
+  let _ = @mutableArray.push filenameBox ""
+  AwkState {
+    globals = @mutableMap.new (),
+    arrays = @mutableMap.new (),
+    fns = buildFnMap prog.fns 0 (@array.len prog.fns) (@mutableMap.new ()),
+    frames = @mutableArray.new (),
+    rangeActive = rActive,
+    regexCache = @mutableMap.new (),
+    recBuf = recBuf,
+    recStart = @ref.new 0,
+    recEnd = @ref.new 0,
+    recFromBuf = @ref.new 0,
+    recStrBox = recStrBox,
+    fieldsValid = @ref.new 1,
+    fieldsLazy = @ref.new 0,
+    fieldStarts = @mutableArray.new (),
+    fieldEnds = @mutableArray.new (),
+    fieldGen = @ref.new 1,
+    fieldCacheGen = @mutableArray.new (),
+    fields = @mutableArray.new (),
+    nfRef = @ref.new 0,
+    nrRef = @ref.new 0,
+    fnrRef = @ref.new 0,
+    rstartRef = @ref.new 0,
+    rlengthRef = @ref.new (-1),
+    fsBox = fsBox,
+    fsByte = @ref.new (-1),
+    ofsBox = ofsBox,
+    orsBox = orsBox,
+    rsBox = rsBox,
+    subsepBox = subsepBox,
+    ofmtBox = ofmtBox,
+    convfmtBox = convfmtBox,
+    filenameBox = filenameBox,
+    stdoutBuf = stdoutBuf,
+    liveFlush = liveFlush,
+    truncated = @mutableMap.new (),
+    openFiles = @mutableMap.new (),
+    appendFiles = @mutableMap.new (),
+    rngState = @ref.new 123456789,
+    exitCodeRef = @ref.new 0,
+    errBox = @mutableArray.new ()
+  }
+
+-- ---- Value Conversions ----
+
+pub fn valFromString : String -> AwkVal
+pub fn valFromString s =
+  let (isInt, isPure, iv, fb) = @num.awkParseNum s
+  if isPure then
+    if isInt then VIntStr s iv else VNumStr s fb
+  else
+    VStr s
+
+pub fn valToBool : AwkVal -> Bool
+pub fn valToBool v =
+  match v with
+    | VUninit -> false
+    | VInt n -> n != 0
+    | VFloat f -> not (@binary.f64IsZero f) && not (@binary.f64IsNaN f)
+    | VStr s -> @str.len s > 0
+    | VIntStr _ n -> n != 0
+    | VNumStr _ f -> not (@binary.f64IsZero f) && not (@binary.f64IsNaN f)
+    | VBufInt _ _ _ n -> n != 0
+    | VBufFloat _ _ _ f -> not (@binary.f64IsZero f) && not (@binary.f64IsNaN f)
+    | VBufStr _ s e -> e > s
+
+pub fn valToF64 : AwkVal -> Int with { Mut }
+pub fn valToF64 v =
+  match v with
+    | VUninit -> 0
+    | VInt n -> @binary.f64FromInt n
+    | VFloat f -> f
+    | VStr s -> @num.awkParseF64 s
+    | VIntStr _ n -> @binary.f64FromInt n
+    | VNumStr _ f -> f
+    | VBufInt _ _ _ n -> @binary.f64FromInt n
+    | VBufFloat _ _ _ f -> f
+    | VBufStr buf s e ->
+      let (_, _, _, fb) = @num.awkParseNumRange buf s e
+      fb
+
+pub fn valIsExactInt : AwkVal -> @option.Option Int
+pub fn valIsExactInt v =
+  match v with
+    | VUninit -> @option.Some 0
+    | VInt n -> @option.Some n
+    | VIntStr _ n -> @option.Some n
+    | VBufInt _ _ _ n -> @option.Some n
+    | _ -> @option.None
+
+pub fn valIsNumeric : AwkVal -> Bool
+pub fn valIsNumeric v =
+  match v with
+    | VInt _ -> true
+    | VFloat _ -> true
+    | VIntStr _ _ -> true
+    | VNumStr _ _ -> true
+    | VBufInt _ _ _ _ -> true
+    | VBufFloat _ _ _ _ -> true
+    | _ -> false
+
+fn formatWithFmt : Int -> String -> String
+fn formatWithFmt fb fmtStr =
+  @num.awkPrintf fmtStr (@array.fromList [@std_num.PFloat fb])
+
+pub fn valToString : AwkState -> AwkVal -> Bool -> String with { Mut }
+pub fn valToString st v isPrint =
+  match v with
+    | VUninit -> ""
+    | VInt n -> @int.toString n
+    | VFloat f ->
+      let iv = @binary.f64ToIntTrunc f
+      let absIv = if iv < 0 then 0 - iv else iv
+      if absIv < 1000000000000000 && @binary.f64Eq f (@binary.f64FromInt iv) then
+        @int.toString iv
+      else
+        let fmt = if isPrint then getTextCell st.ofmtBox else getTextCell st.convfmtBox
+        formatWithFmt f fmt
+    | VStr s -> s
+    | VIntStr s _ -> s
+    | VNumStr s _ -> s
+    | VBufInt buf s e _ -> @mutableBuffer.sliceClamped buf s e
+    | VBufFloat buf s e _ -> @mutableBuffer.sliceClamped buf s e
+    | VBufStr buf s e -> @mutableBuffer.sliceClamped buf s e
+
+fn valToPrintfArg : AwkState -> AwkVal -> @std_num.PrintfArg with { Mut }
+fn valToPrintfArg st v =
+  match v with
+    | VUninit -> @std_num.PInt 0
+    | VInt n -> @std_num.PInt n
+    | VFloat f -> @std_num.PFloat f
+    | VIntStr _ n -> @std_num.PInt n
+    | VNumStr _ f -> @std_num.PFloat f
+    | VBufInt _ _ _ n -> @std_num.PInt n
+    | VBufFloat _ _ _ f -> @std_num.PFloat f
+    | VBufStr buf s e ->
+      let _ = st
+      @std_num.PStr (@mutableBuffer.sliceClamped buf s e)
+    | VStr s ->
+      let _ = st
+      @std_num.PStr s
+
+fn pushValIntoBuf : AwkState -> AwkVal -> Bool -> MutableBuffer -> Unit with { Mut }
+fn pushValIntoBuf st v isPrint dst =
+  match v with
+    | VUninit -> ()
+    | VInt n -> @mutableBuffer.pushStr dst (@int.toString n)
+    | VStr s -> @mutableBuffer.pushStr dst s
+    | VIntStr s _ -> @mutableBuffer.pushStr dst s
+    | VNumStr s _ -> @mutableBuffer.pushStr dst s
+    | VBufInt buf s e _ -> @mutableBuffer.pushStr dst (@mutableBuffer.sliceClamped buf s e)
+    | VBufFloat buf s e _ -> @mutableBuffer.pushStr dst (@mutableBuffer.sliceClamped buf s e)
+    | VBufStr buf s e -> @mutableBuffer.pushStr dst (@mutableBuffer.sliceClamped buf s e)
+    | VFloat f -> @mutableBuffer.pushStr dst (valToString st (VFloat f) isPrint)
+
+fn cmpStrLex : String -> String -> Int -> Int -> Int -> Int
+fn cmpStrLex a b i na nb =
+  if i >= na && i >= nb then 0
+  else if i >= na then -1
+  else if i >= nb then 1
+  else
+    let ba = @str.byteAtOr a i (-1)
+    let bb = @str.byteAtOr b i (-1)
+    if ba < bb then -1
+    else if ba > bb then 1
+    else cmpStrLex a b (i + 1) na nb
+
+fn isRawStr : AwkVal -> Bool
+fn isRawStr v =
+  match v with
+    | VStr _ -> true
+    | VBufStr _ _ _ -> true
+    | _ -> false
+
+fn isPureOrUninit : AwkVal -> Bool
+fn isPureOrUninit v =
+  match v with
+    | VUninit -> true
+    | _ -> valIsNumeric v
+
+fn fsByteFromStr : String -> Int
+fn fsByteFromStr fs =
+  let n = @str.len fs
+  if n == 1 then
+    let b = @str.at fs 0
+    if b == 32 then -1 else b
+  else -2
+
+fn valToIntTrunc : AwkVal -> Int with { Mut }
+fn valToIntTrunc v =
+  match v with
+    | VUninit -> 0
+    | VInt n -> n
+    | VIntStr _ n -> n
+    | VBufInt _ _ _ n -> n
+    | _ -> @binary.f64ToIntTrunc (valToF64 v)
+
+fn evalExprToInt : AwkState -> @ast.AwkExpr -> Int with { Io, @fs_walk.FsMetadata, Mut }
+fn evalExprToInt st expr =
+  match expr with
+    | @ast.ENum isInt iv fb ->
+      if isInt then iv else @binary.f64ToIntTrunc fb
+    | _ -> valToIntTrunc (evalExpr st expr)
+
+fn cmpIntVals : Int -> Int -> Int
+fn cmpIntVals x y =
+  if x < y then -1 else if x > y then 1 else 0
+
+fn cmpAwkVals : AwkState -> AwkVal -> AwkVal -> Int with { Mut }
+fn cmpAwkVals st a b =
+  let aPure = isPureOrUninit a
+  let bPure = isPureOrUninit b
+  let bothNumeric = aPure && bPure && (not (isRawStr a)) && (not (isRawStr b))
+  if bothNumeric then
+    match a with
+      | VUninit ->
+        match b with
+          | VUninit -> 0
+          | VInt y -> cmpIntVals 0 y
+          | VIntStr _ y -> cmpIntVals 0 y
+          | VBufInt _ _ _ y -> cmpIntVals 0 y
+          | _ ->
+            let c = @binary.f64Cmp 0 (valToF64 b)
+            if c == -2 then 0 else c
+      | VInt x ->
+        match b with
+          | VUninit -> cmpIntVals x 0
+          | VInt y -> cmpIntVals x y
+          | VIntStr _ y -> cmpIntVals x y
+          | VBufInt _ _ _ y -> cmpIntVals x y
+          | _ ->
+            let c = @binary.f64Cmp (@binary.f64FromInt x) (valToF64 b)
+            if c == -2 then 0 else c
+      | VIntStr _ x ->
+        match b with
+          | VUninit -> cmpIntVals x 0
+          | VInt y -> cmpIntVals x y
+          | VIntStr _ y -> cmpIntVals x y
+          | VBufInt _ _ _ y -> cmpIntVals x y
+          | _ ->
+            let c = @binary.f64Cmp (@binary.f64FromInt x) (valToF64 b)
+            if c == -2 then 0 else c
+      | VBufInt _ _ _ x ->
+        match b with
+          | VUninit -> cmpIntVals x 0
+          | VInt y -> cmpIntVals x y
+          | VIntStr _ y -> cmpIntVals x y
+          | VBufInt _ _ _ y -> cmpIntVals x y
+          | _ ->
+            let c = @binary.f64Cmp (@binary.f64FromInt x) (valToF64 b)
+            if c == -2 then 0 else c
+      | _ ->
+        let c = @binary.f64Cmp (valToF64 a) (valToF64 b)
+        if c == -2 then 0 else c
+  else
+    let sa = valToString st a false
+    let sb = valToString st b false
+    cmpStrLex sa sb 0 (@str.len sa) (@str.len sb)
+
+-- ---- Regex Cache ----
+
+fn getRegex : AwkState -> String -> @result.Result @regex.Regex String with { Mut }
+fn getRegex st pat =
+  match @mutableMap.getOpt st.regexCache pat with
+    | @option.Some re -> @result.Ok re
+    | @option.None ->
+      match @regex.compile pat with
+        | @result.Ok re ->
+          let _ = if @mutableMap.len st.regexCache < 256 then @mutableMap.set st.regexCache pat re else ()
+          @result.Ok re
+        | @result.Err err ->
+          let info = @regex.toErrorInfo err
+          @result.Err ("regex error: " ++ info.message)
+
+-- ---- Record & Lazy Zero-Copy Field Management ----
+
+fn putCell : MutableArray a -> a -> Unit with { Mut }
+fn putCell box value =
+  if @mutableArray.len box > 0 then @mutableArray.setAt box 0 value
+  else @mutableArray.push box value
+
+fn getTextCell : MutableArray String -> String with { Mut }
+fn getTextCell box = @mutableArray.getOr box 0 ""
+
+fn recordBuffer : MutableArray MutableBuffer -> MutableBuffer with { Mut }
+fn recordBuffer box =
+  if @mutableArray.len box > 0 then @mutableArray.at box 0
+  else @mutableBuffer.new ()
+
+fn setRecordFromStr : AwkState -> String -> Unit with { Mut }
+fn setRecordFromStr st s =
+  let _ = putCell st.recStrBox s
+  let _ = @ref.set st.recFromBuf 0
+  let _ = @ref.set st.fieldsLazy 0
+  let _ = @ref.set st.fieldsValid 0
+  let _ = ensureFields st
+  ()
+
+fn getRecordStr : AwkState -> String with { Mut }
+fn getRecordStr st =
+  if @ref.get st.recFromBuf == 1 then
+    let buf = recordBuffer st.recBuf
+    let s = @mutableBuffer.sliceClamped buf (@ref.get st.recStart) (@ref.get st.recEnd)
+    let _ = putCell st.recStrBox s
+    let _ = @ref.set st.recFromBuf 0
+    s
+  else
+    getTextCell st.recStrBox
+
+fn ensureFieldSlotsCap : Int -> MutableArray AwkVal -> MutableArray Int -> Unit with { Mut }
+fn ensureFieldSlotsCap nf fields cacheGen =
+  if @mutableArray.len fields >= nf && @mutableArray.len cacheGen >= nf then ()
+  else
+    let _ = if @mutableArray.len fields < nf then @mutableArray.push fields VUninit else ()
+    let _ = if @mutableArray.len cacheGen < nf then @mutableArray.push cacheGen 0 else ()
+    ensureFieldSlotsCap nf fields cacheGen
+
+fn storeFieldRange : MutableArray Int -> MutableArray Int -> Int -> Int -> Int -> Unit with { Mut }
+fn storeFieldRange starts ends idx s e =
+  if idx >= 0 && idx < @mutableArray.len starts && idx < @mutableArray.len ends then
+    let _ = @mutableArray.setAt starts idx s
+    @mutableArray.setAt ends idx e
+  else
+    let _ = @mutableArray.push starts s
+    @mutableArray.push ends e
+
+fn isWsFieldByte : Int -> Bool
+fn isWsFieldByte b =
+  b == 32 || b == 9 || b == 10 || b == 13
+
+fn skipWsRecBuf : MutableBuffer -> Int -> Int -> Int with { Mut }
+fn skipWsRecBuf buf i endPos =
+  if i < endPos && isWsFieldByte (@mutableBuffer.byteAtOr buf i (-1)) then
+    skipWsRecBuf buf (i + 1) endPos
+  else
+    i
+
+fn scanNonWsRecBuf : MutableBuffer -> Int -> Int -> Int with { Mut }
+fn scanNonWsRecBuf buf i endPos =
+  if i < endPos && not (isWsFieldByte (@mutableBuffer.byteAtOr buf i (-1))) then
+    scanNonWsRecBuf buf (i + 1) endPos
+  else
+    i
+
+fn scanWsRangesInto : MutableBuffer -> Int -> Int -> MutableArray Int -> MutableArray Int -> Int -> Int with { Mut }
+fn scanWsRangesInto buf i endPos starts ends nf =
+  let s0 = skipWsRecBuf buf i endPos
+  if s0 >= endPos then nf
+  else
+    let e0 = scanNonWsRecBuf buf s0 endPos
+    let _ = storeFieldRange starts ends nf s0 e0
+    scanWsRangesInto buf e0 endPos starts ends (nf + 1)
+
+fn scanDelimRangesInto : MutableBuffer -> Int -> Int -> Int -> MutableArray Int -> MutableArray Int -> Int -> Int with { Mut }
+fn scanDelimRangesInto buf i endPos delim starts ends nf =
+  let hit = @mutableBuffer.indexOfByte buf delim i
+  if hit < 0 || hit >= endPos then
+    let _ = storeFieldRange starts ends nf i endPos
+    nf + 1
+  else
+    let _ = storeFieldRange starts ends nf i hit
+    scanDelimRangesInto buf (hit + 1) endPos delim starts ends (nf + 1)
+
+fn pushStrArrAsFields : Array String -> Int -> Int -> MutableArray AwkVal -> Unit with { Mut }
+fn pushStrArrAsFields parts i n out =
+  if i < 0 || i >= @array.len parts || i >= n then ()
+  else
+    let _ = @mutableArray.push out (valFromString (@array.at parts i))
+    pushStrArrAsFields parts (i + 1) n out
+
+fn pushCharFields : String -> Int -> Int -> MutableArray AwkVal -> Unit with { Mut }
+fn pushCharFields s i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (valFromString (@str.fromByte (@str.byteAtOr s i (-1))))
+    pushCharFields s (i + 1) n out
+
+fn splitIntoFields : AwkState -> String -> String -> MutableArray AwkVal -> Unit with { Mut }
+fn splitIntoFields st line fs out =
+  let _ = @mutableArray.clear out
+  if @str.len line == 0 then ()
+  else if fs == " " then
+    let ranges = @bytes.splitFieldsRangesStr line 0 (@str.len line) (-1)
+    let n = @array.len ranges
+    pushStrRangesAsFields line ranges 0 n out
+  else if @str.len fs == 1 then
+    let ranges = @bytes.splitFieldsRangesStr line 0 (@str.len line) (@str.at fs 0)
+    pushStrRangesAsFields line ranges 0 (@array.len ranges) out
+  else if @str.len fs == 0 then
+    pushCharFields line 0 (@str.len line) out
+  else
+    match getRegex st fs with
+      | @result.Ok re ->
+        let parts = @regex.split re line
+        pushStrArrAsFields parts 0 (@array.len parts) out
+      | @result.Err _ ->
+        @mutableArray.push out (valFromString line)
+
+fn pushStrRangesAsFields : String -> Array @bytes.ByteRange -> Int -> Int -> MutableArray AwkVal -> Unit with { Mut }
+fn pushStrRangesAsFields line ranges i n out =
+  if i < 0 || i >= @array.len ranges || i >= n then ()
+  else
+    let r = @array.at ranges i
+    let _ = @mutableArray.push out (valFromString (@str.sliceClamped line r.start r.end))
+    pushStrRangesAsFields line ranges (i + 1) n out
+
+fn ensureFields : AwkState -> Unit with { Mut }
+fn ensureFields st =
+  if @ref.get st.fieldsValid == 1 then ()
+  else
+    let fsB = @ref.get st.fsByte
+    let _ =
+      if @ref.get st.recFromBuf == 1 && fsB >= -1 then
+        let buf = recordBuffer st.recBuf
+        let s = @ref.get st.recStart
+        let e = @ref.get st.recEnd
+        let nf =
+          if s < e then
+            if fsB == -1 then
+              scanWsRangesInto buf s e st.fieldStarts st.fieldEnds 0
+            else
+              scanDelimRangesInto buf s e fsB st.fieldStarts st.fieldEnds 0
+          else 0
+        let gen = @ref.get st.fieldGen + 1
+        let _ = @ref.set st.fieldGen gen
+        let _ = ensureFieldSlotsCap nf st.fields st.fieldCacheGen
+        let _ = @ref.set st.nfRef nf
+        @ref.set st.fieldsLazy 1
+      else
+        let fs = getTextCell st.fsBox
+        let line = getRecordStr st
+        let _ = splitIntoFields st line fs st.fields
+        let nf = @mutableArray.len st.fields
+        let _ = ensureFieldSlotsCap nf st.fields st.fieldCacheGen
+        let _ = @ref.set st.nfRef nf
+        @ref.set st.fieldsLazy 0
+    @ref.set st.fieldsValid 1
+
+fn getField : AwkState -> Int -> AwkVal with { Mut }
+fn getField st idx =
+  if idx == 0 then
+    valFromString (getRecordStr st)
+  else if idx < 0 then
+    VUninit
+  else
+    let _ = ensureFields st
+    if idx <= @ref.get st.nfRef then
+      let fIdx = idx - 1
+      let curGen = @ref.get st.fieldGen
+      if @ref.get st.fieldsLazy == 1 && @mutableArray.getOr st.fieldCacheGen fIdx (-1) != curGen then
+        match (@mutableArray.get st.fieldStarts fIdx, @mutableArray.get st.fieldEnds fIdx) with
+          | (@option.Some rs, @option.Some re) ->
+            let buf = recordBuffer st.recBuf
+            let (isInt, isPure, iv, fb) = @num.awkParseNumRange buf rs re
+            let v =
+              if isPure then
+                if isInt then VBufInt buf rs re iv
+                else VBufFloat buf rs re fb
+              else
+                VBufStr buf rs re
+            let _ = @mutableArray.set st.fields fIdx v
+            let _ = @mutableArray.set st.fieldCacheGen fIdx curGen
+            v
+          | _ -> VUninit
+      else
+        @mutableArray.getOr st.fields fIdx VUninit
+    else
+      VUninit
+
+fn materializeLazyFields : AwkState -> Int -> Int -> Unit with { Mut }
+fn materializeLazyFields st i n =
+  if i < 0 || i >= @mutableArray.len st.fieldCacheGen || i >= n then ()
+  else
+    let _ =
+      if @mutableArray.at st.fieldCacheGen i != @ref.get st.fieldGen then
+        let _ = getField st (i + 1)
+        ()
+      else ()
+    materializeLazyFields st (i + 1) n
+
+fn copyMutAwkVals : MutableArray AwkVal -> Int -> Int -> MutableArray AwkVal -> Unit with { Mut }
+fn copyMutAwkVals src i n dst =
+  if i < 0 || i >= @mutableArray.len src || i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@mutableArray.at src i)
+    copyMutAwkVals src (i + 1) n dst
+
+fn ensureEagerFields : AwkState -> Unit with { Mut }
+fn ensureEagerFields st =
+  let _ = ensureFields st
+  let nf = @ref.get st.nfRef
+  let _ =
+    if @ref.get st.fieldsLazy == 1 then
+      let _ = materializeLazyFields st 0 nf
+      @ref.set st.fieldsLazy 0
+    else ()
+  if @mutableArray.len st.fields > nf then
+    let tmp = @mutableArray.withCapacity nf
+    let _ = copyMutAwkVals st.fields 0 nf tmp
+    let _ = @mutableArray.clear st.fields
+    copyMutAwkVals tmp 0 nf st.fields
+  else ()
+
+fn rebuildRecordFromFields : AwkState -> Unit with { Mut }
+fn rebuildRecordFromFields st =
+  let ofs = getTextCell st.ofsBox
+  let n = @mutableArray.len st.fields
+  let buf = @mutableBuffer.new ()
+  let _ = rebuildRecLoop st ofs 0 n buf
+  let _ = putCell st.recStrBox (@mutableBuffer.toString buf)
+  let _ = @ref.set st.recFromBuf 0
+  @ref.set st.nfRef n
+
+fn rebuildRecLoop : AwkState -> String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn rebuildRecLoop st ofs i n buf =
+  if i < 0 || i >= @mutableArray.len st.fields || i >= n then ()
+  else
+    let field = @mutableArray.at st.fields i
+    let _ = if i > 0 then @mutableBuffer.pushStr buf ofs else ()
+    let _ = @mutableBuffer.pushStr buf (valToString st field false)
+    rebuildRecLoop st ofs (i + 1) n buf
+
+fn padFieldsTo : MutableArray AwkVal -> Int -> Unit with { Mut }
+fn padFieldsTo arr target =
+  if @mutableArray.len arr >= target then ()
+  else
+    let _ = @mutableArray.push arr (VStr "")
+    padFieldsTo arr target
+
+fn setField : AwkState -> Int -> AwkVal -> Unit with { Mut }
+fn setField st idx val =
+  if idx > 65536 then @mutableArray.push st.errBox "field index exceeds 65536"
+  else if idx == 0 then
+    setRecordFromStr st (valToString st val false)
+  else if idx < 0 then
+    ()
+  else
+    let _ = ensureEagerFields st
+    let _ = padFieldsTo st.fields idx
+    let _ = if idx <= @mutableArray.len st.fields then @mutableArray.setAt st.fields (idx - 1) val else ()
+    rebuildRecordFromFields st
+
+fn setNF : AwkState -> Int -> Unit with { Mut }
+fn setNF st rawN =
+  if rawN > 65536 then @mutableArray.push st.errBox "NF exceeds 65536"
+  else resizeFields st rawN
+
+fn resizeFields : AwkState -> Int -> Unit with { Mut }
+fn resizeFields st rawN =
+  let target = if rawN < 0 then 0 else rawN
+  let _ = ensureEagerFields st
+  let cur = @mutableArray.len st.fields
+  let _ =
+    if target > cur then
+      padFieldsTo st.fields target
+    else if target < cur then
+      let kept = @array.sliceClamped (@mutableArray.toArray st.fields) 0 target
+      let _ = @mutableArray.clear st.fields
+      pushAwkVals kept 0 target st.fields
+    else ()
+  rebuildRecordFromFields st
+
+fn pushAwkVals : Array AwkVal -> Int -> Int -> MutableArray AwkVal -> Unit with { Mut }
+fn pushAwkVals src i n dst =
+  if i < 0 || i >= @array.len src || i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@array.at src i)
+    pushAwkVals src (i + 1) n dst
+
+-- ---- Variables & Associative Arrays ----
+
+fn topFrameOpt : AwkState -> @option.Option AwkFrame with { Mut }
+fn topFrameOpt st =
+  let n = @mutableArray.len st.frames
+  if n == 0 then @option.None
+  else @option.Some (@mutableArray.at st.frames (n - 1))
+
+fn getVarLookupLocalOrGlobal : AwkState -> String -> AwkVal with { Mut }
+fn getVarLookupLocalOrGlobal st name =
+  let nf = @mutableArray.len st.frames
+  if nf == 0 then
+    @mutableMap.getOr st.globals name VUninit
+  else
+    let fr = @mutableArray.at st.frames (nf - 1)
+    if @mutableMap.has fr.locals name then
+      @mutableMap.getOr fr.locals name VUninit
+    else
+      @mutableMap.getOr st.globals name VUninit
+
+fn getVar : AwkState -> String -> AwkVal with { Mut }
+fn getVar st name =
+  let b0 = if @str.len name > 0 then @str.at name 0 else 0
+  if b0 >= 65 && b0 <= 90 then
+    if name == "NR" then VInt (@ref.get st.nrRef)
+    else if name == "FNR" then VInt (@ref.get st.fnrRef)
+    else if name == "NF" then
+      let _ = ensureFields st
+      VInt (@ref.get st.nfRef)
+    else if name == "FS" then VStr (getTextCell st.fsBox)
+    else if name == "OFS" then VStr (getTextCell st.ofsBox)
+    else if name == "ORS" then VStr (getTextCell st.orsBox)
+    else if name == "RS" then VStr (getTextCell st.rsBox)
+    else if name == "SUBSEP" then VStr (getTextCell st.subsepBox)
+    else if name == "OFMT" then VStr (getTextCell st.ofmtBox)
+    else if name == "CONVFMT" then VStr (getTextCell st.convfmtBox)
+    else if name == "FILENAME" then VStr (getTextCell st.filenameBox)
+    else if name == "RSTART" then VInt (@ref.get st.rstartRef)
+    else if name == "RLENGTH" then VInt (@ref.get st.rlengthRef)
+    else getVarLookupLocalOrGlobal st name
+  else
+    getVarLookupLocalOrGlobal st name
+
+pub fn setGlobalVar : AwkState -> String -> AwkVal -> Unit with { Mut }
+pub fn setGlobalVar st name val =
+  if name == "NR" then @ref.set st.nrRef (valToIntTrunc val)
+  else if name == "FNR" then @ref.set st.fnrRef (valToIntTrunc val)
+  else if name == "NF" then setNF st (valToIntTrunc val)
+  else if name == "FS" then
+    let fs = valToString st val false
+    let _ = putCell st.fsBox fs
+    @ref.set st.fsByte (fsByteFromStr fs)
+  else if name == "OFS" then putCell st.ofsBox (valToString st val false)
+  else if name == "ORS" then putCell st.orsBox (valToString st val false)
+  else if name == "RS" then putCell st.rsBox (valToString st val false)
+  else if name == "SUBSEP" then putCell st.subsepBox (valToString st val false)
+  else if name == "OFMT" then putCell st.ofmtBox (valToString st val false)
+  else if name == "CONVFMT" then putCell st.convfmtBox (valToString st val false)
+  else if name == "FILENAME" then putCell st.filenameBox (valToString st val false)
+  else if name == "RSTART" then @ref.set st.rstartRef (valToIntTrunc val)
+  else if name == "RLENGTH" then @ref.set st.rlengthRef (valToIntTrunc val)
+  else @mutableMap.set st.globals name val
+
+fn isBuiltinVarName : String -> Bool
+fn isBuiltinVarName name =
+  let b0 = if @str.len name > 0 then @str.at name 0 else 0
+  if b0 >= 65 && b0 <= 90 then
+    name == "NR" || name == "FNR" || name == "NF" || name == "FS" ||
+      name == "OFS" || name == "ORS" || name == "RS" || name == "SUBSEP" ||
+      name == "OFMT" || name == "CONVFMT" || name == "FILENAME" ||
+      name == "RSTART" || name == "RLENGTH"
+  else
+    false
+
+fn setVar : AwkState -> String -> AwkVal -> Unit with { Mut }
+fn setVar st name val =
+  if isBuiltinVarName name then
+    setGlobalVar st name val
+  else
+    let nf = @mutableArray.len st.frames
+    if nf == 0 then
+      @mutableMap.set st.globals name val
+    else
+      let fr = @mutableArray.at st.frames (nf - 1)
+      if @mutableMap.has fr.locals name then
+        @mutableMap.set fr.locals name val
+      else
+        @mutableMap.set st.globals name val
+
+fn resolveArray : AwkState -> String -> MutableMap String AwkVal with { Mut }
+fn resolveArray st name =
+  let nf = @mutableArray.len st.frames
+  if nf == 0 then
+    getOrCreateGlobalArr st name
+  else
+    let fr = @mutableArray.at st.frames (nf - 1)
+    if @mutableMap.has fr.localArrays name then
+      @mutableMap.getOr fr.localArrays name (@mutableMap.new ())
+    else if @mutableMap.has fr.arrayAliases name then
+      let target = @mutableMap.getOr fr.arrayAliases name name
+      getOrCreateGlobalArr st target
+    else
+      getOrCreateGlobalArr st name
+
+fn getOrCreateGlobalArr : AwkState -> String -> MutableMap String AwkVal with { Mut }
+fn getOrCreateGlobalArr st name =
+  if @mutableMap.has st.arrays name then
+    @mutableMap.getOr st.arrays name (@mutableMap.new ())
+  else
+    let m = @mutableMap.new ()
+    let _ = @mutableMap.set st.arrays name m
+    m
+
+fn evalSubscriptKey : AwkState -> Array @ast.AwkExpr -> String with { Io, @fs_walk.FsMetadata, Mut }
+fn evalSubscriptKey st subs =
+  let n = @array.len subs
+  if n == 1 then
+    valToString st (evalExpr st (@array.at subs 0)) false
+  else
+    let subsep = getTextCell st.subsepBox
+    let buf = @mutableBuffer.new ()
+    let _ = evalSubKeyLoop st subs subsep 0 n buf
+    @mutableBuffer.toString buf
+
+fn evalSubKeyLoop : AwkState -> Array @ast.AwkExpr -> String -> Int -> Int -> MutableBuffer -> Unit with { Io, @fs_walk.FsMetadata, Mut }
+fn evalSubKeyLoop st subs subsep i n buf =
+  if i < 0 || i >= @array.len subs || i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf subsep else ()
+    let _ = @mutableBuffer.pushStr buf (valToString st (evalExpr st (@array.at subs i)) false)
+    evalSubKeyLoop st subs subsep (i + 1) n buf
+
+-- ---- Output & File Redirection ----
+
+fn maybeFlushStdout : AwkState -> Unit with { Io, Mut }
+fn maybeFlushStdout st =
+  if st.liveFlush && @mutableBuffer.len st.stdoutBuf >= 65536 then
+    let _ = @io.writeStdoutBytes st.stdoutBuf
+    @mutableBuffer.clear st.stdoutBuf
+  else ()
+
+fn flushRedirect : AwkState -> String -> MutableBuffer -> Bool -> Unit with { @fs_walk.FsMetadata, Mut }
+fn flushRedirect st path buf appendMode =
+  let _ =
+    (
+      if appendMode || @mutableMap.has st.truncated path then
+        @fs_walk.FsMetadata.appendBytes path buf
+      else
+        let _ = @fs_walk.FsMetadata.writeBytes path buf
+        @mutableMap.set st.truncated path true
+    )
+      |> catch
+        | @fs_walk.FsWalkError { kind = _, path = p, message } ->
+          @mutableArray.push st.errBox ("tawk: " ++ p ++ ": " ++ message)
+  @mutableBuffer.clear buf
+
+fn writeOutput : AwkState -> String -> @ast.AwkRedirect -> Unit with { Io, @fs_walk.FsMetadata, Mut }
+fn writeOutput st text redir =
+  match redir with
+    | @ast.RedirNone ->
+      let _ = @mutableBuffer.pushStr st.stdoutBuf text
+      maybeFlushStdout st
+    | @ast.RedirTrunc targetExpr ->
+      let path = valToString st (evalExpr st targetExpr) false
+      let buf =
+        if @mutableMap.has st.openFiles path then
+          @mutableMap.getOr st.openFiles path (@mutableBuffer.new ())
+        else
+          let nb = @mutableBuffer.new ()
+          let _ = @mutableMap.set st.openFiles path nb
+          nb
+      let _ = @mutableBuffer.pushStr buf text
+      if @mutableBuffer.len buf >= 65536 then flushRedirect st path buf false else ()
+    | @ast.RedirAppend targetExpr ->
+      let path = valToString st (evalExpr st targetExpr) false
+      let buf =
+        if @mutableMap.has st.appendFiles path then
+          @mutableMap.getOr st.appendFiles path (@mutableBuffer.new ())
+        else
+          let nb = @mutableBuffer.new ()
+          let _ = @mutableMap.set st.appendFiles path nb
+          nb
+      let _ = @mutableBuffer.pushStr buf text
+      if @mutableBuffer.len buf >= 65536 then flushRedirect st path buf true else ()
+
+pub fn flushOutputs : AwkState -> Unit with { Io, @fs_walk.FsMetadata, Mut }
+pub fn flushOutputs st =
+  let _ =
+    if st.liveFlush && @mutableBuffer.len st.stdoutBuf > 0 then
+      let _ = @io.writeStdoutBytes st.stdoutBuf
+      @mutableBuffer.clear st.stdoutBuf
+    else ()
+  let ks = @mutableMap.keys st.openFiles
+  let _ = flushFilesLoop st ks 0 (@list.len ks)
+  let aks = @mutableMap.keys st.appendFiles
+  flushAppendFilesLoop st aks 0 (@list.len aks)
+
+fn flushFilesLoop : AwkState -> List String -> Int -> Int -> Unit with { @fs_walk.FsMetadata, Mut }
+fn flushFilesLoop st ks i n =
+  if i < 0 || i >= @list.len ks || i >= n then ()
+  else
+    let path = @list.at ks i
+    let buf = @mutableMap.getOr st.openFiles path (@mutableBuffer.new ())
+    let _ = flushRedirect st path buf false
+    flushFilesLoop st ks (i + 1) n
+
+fn flushAppendFilesLoop : AwkState -> List String -> Int -> Int -> Unit with { @fs_walk.FsMetadata, Mut }
+fn flushAppendFilesLoop st ks i n =
+  if i < 0 || i >= @list.len ks || i >= n then ()
+  else
+    let path = @list.at ks i
+    let buf = @mutableMap.getOr st.appendFiles path (@mutableBuffer.new ())
+    let _ = flushRedirect st path buf true
+    flushAppendFilesLoop st ks (i + 1) n
