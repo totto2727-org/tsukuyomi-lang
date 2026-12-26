@@ -1,0 +1,697 @@
+-- ---- Export Wrapper & Post-Return Emission ----
+
+fn cmBuildParamMemOffsets : Array (Int, String, @wasm_cm.CabiTyLayout) -> Int -> Ref -> Ref -> MutableArray Int -> Unit with { Mut }
+fn cmBuildParamMemOffsets params i cursor maxAlign out =
+  if i < 0 || i >= @array.len params then ()
+  else
+    let (_, _, lay) = @array.at params i
+    let off = cmAlignTo (@ref.get cursor) lay.align
+    let _ = @mutableArray.push out off
+    let _ = @ref.set cursor (off + lay.size)
+    let _ = if lay.align > @ref.get maxAlign then @ref.set maxAlign lay.align else ()
+    cmBuildParamMemOffsets params (i + 1) cursor maxAlign out
+
+fn cmFindMirParamSlot : Array (Int, String, @wasm_cm.CabiTyLayout) -> Int -> Int -> Int
+fn cmFindMirParamSlot params mirIdx i =
+  if i < 0 || i >= @array.len params then (-1)
+  else
+    let (pIdx, _, _) = @array.at params i
+    if pIdx == mirIdx then i
+    else cmFindMirParamSlot params mirIdx (i + 1)
+
+fn cmEmitPushCallArgs : @wcore.FuncBuf -> Int -> Int -> Array (Int, String, @wasm_cm.CabiTyLayout) -> Int -> Unit with { Mut }
+fn cmEmitPushCallArgs fb mirIdx totalMir params loweredBufLocal =
+  if mirIdx >= totalMir then ()
+  else
+    let slot = cmFindMirParamSlot params mirIdx 0
+    let _ =
+      if slot < 0 then
+        let _ = @wcore.i32Const fb 0
+        @wcore.i64Const fb 0
+      else
+        let _ = @wcore.localGet fb loweredBufLocal
+        let _ = @wcore.i32Load fb 2 (slot * 16)
+        let _ = @wcore.localGet fb loweredBufLocal
+        @wcore.i64Load fb 3 (slot * 16 + 8)
+    cmEmitPushCallArgs fb (mirIdx + 1) totalMir params loweredBufLocal
+
+fn cmEmitReleaseLoweredArgs : CmRtState -> @wcore.FuncBuf -> Int -> Int -> Int -> Unit with { Mut }
+fn cmEmitReleaseLoweredArgs st fb count i loweredBufLocal =
+  if i >= count then ()
+  else
+    let _ = @wcore.localGet fb loweredBufLocal
+    let _ = @wcore.i32Load fb 2 (i * 16)
+    let _ = @wcore.localGet fb loweredBufLocal
+    let _ = @wcore.i64Load fb 3 (i * 16 + 8)
+    let _ = @wcore.callFn fb st.rt.release
+    cmEmitReleaseLoweredArgs st fb count (i + 1) loweredBufLocal
+
+fn cmIsEmptyCheckableKind : @wasm_cm.CabiTyLayout -> Bool
+fn cmIsEmptyCheckableKind lay =
+  match lay.kind with
+    | @wasm_cm.CkString -> true
+    | @wasm_cm.CkBytes -> true
+    | @wasm_cm.CkMutBuf -> true
+    | @wasm_cm.CkList _ -> true
+    | @wasm_cm.CkArray _ -> true
+    | _ -> false
+
+fn cmEmitExportWrapper : CmRtState -> CmExportSpec -> Int -> Unit ! [IoError] with { Mut }
+fn cmEmitExportWrapper st sp targetFnIdx =
+  let i32 = @wcore.vtI32 ()
+  let lift = @wasm_cm.cabiSyncLift sp.argsFlat sp.resFlat 0 0 0
+  let indirectArgs = @array.len sp.argsFlat.lanes > 16
+  let indirectRes = @array.len sp.resFlat.lanes > 1
+  let nParams = @array.len sp.cmParams
+  let totalMir = sp.mirExp.paramCount
+  let nWasmParams = @array.len lift.params
+
+  let fb = @wcore.newFuncBuf nWasmParams
+  let laneLocals = @mutableArray.new ()
+  let _ = cmPushSeqInts 0 nWasmParams laneLocals
+  let laneLocArr = @mutableArray.toArray laneLocals
+
+  let outPtrLocal = @wcore.addLocal fb i32
+  let retAreaLocal = @wcore.addLocal fb i32
+  let statusLocal = @wcore.addLocal fb i32
+  let loweredBuf = @wcore.addLocal fb i32
+
+  -- Ensure reusable execution ctx/env (no 512 KiB stack re-allocation across calls)
+  let _ = @wcore.callFn fb st.fnEnsureCtxEnv
+  let _ = @wcore.i32Const fb st.cmOutPtr
+  let _ = @wcore.localSet fb outPtrLocal
+  let _ = @wcore.i32Const fb st.cmRetArea
+  let _ = @wcore.localSet fb retAreaLocal
+
+  -- Allocate lowered args buffer when there are non-Unit parameters
+  let _ =
+    if nParams > 0 then
+      let _ = @wcore.i32Const fb (nParams * 16)
+      let _ = @wcore.i32Const fb 8
+      let _ = @wcore.callFn fb st.rt.allocRaw
+      @wcore.localSet fb loweredBuf
+    else ()
+
+  -- Lower parameters from either indirect pointer or flat Wasm parameters
+  let _ =
+    if nParams == 0 then ()
+    else if indirectArgs then
+      let cursor = @ref.new 0
+      let maxAl = @ref.new 1
+      let offs = @mutableArray.new ()
+      let _ = cmBuildParamMemOffsets sp.cmParams 0 cursor maxAl offs
+      let _ = cmEmitLowerParamsIndirect st fb sp.cmParams (@mutableArray.toArray offs) 0 0 loweredBuf
+      let _ = @wcore.localGet fb 0
+      @wcore.callFn fb st.fnCabiFreeRaw
+    else
+      cmEmitLowerParamsFlat st fb sp.cmParams laneLocArr sp.argsFlat.lanes 0 0 loweredBuf
+
+  -- Zero outPtr before calling boxed target function
+  let _ = @wcore.localGet fb outPtrLocal
+  let _ = @wcore.i32Const fb 0
+  let _ = @wcore.i32Store fb 2 0
+  let _ = @wcore.localGet fb outPtrLocal
+  let _ = @wcore.i64Const fb 0
+  let _ = @wcore.i64Store fb 3 8
+
+  -- Call boxed tky_fn_pX_name(ctx, env, arg0_t, arg0_v, ..., outPtr) -> status
+  let _ = @wcore.globalGet fb st.gCmCtx
+  let _ = @wcore.globalGet fb st.gCmEnv
+  let _ = cmEmitPushCallArgs fb 0 totalMir sp.cmParams loweredBuf
+  let _ = @wcore.localGet fb outPtrLocal
+  let _ = @wcore.callFn fb targetFnIdx
+  let _ = @wcore.localSet fb statusLocal
+
+  -- Release lowered parameters (callee retains anything it returns or stores)
+  let _ =
+    if nParams > 0 then
+      let _ = cmEmitReleaseLoweredArgs st fb nParams 0 loweredBuf
+      let _ = @wcore.localGet fb loweredBuf
+      @wcore.callFn fb st.rt.freeRaw
+    else ()
+
+  -- Lift result (handling effect-error functions cleanly via status == 0 vs 1)
+  let _ =
+    match sp.resOpt with
+      | None ->
+        -- Unit return: trap if unexpected status
+        let _ = @wcore.localGet fb statusLocal
+        let _ = @wcore.i32Const fb 0
+        let _ = @wcore.op fb 71
+        let _ = @wcore.ifEmpty fb
+        let _ = @wcore.localGet fb outPtrLocal
+        let _ = @wcore.i32Load fb 2 0
+        let _ = @wcore.localGet fb outPtrLocal
+        let _ = @wcore.i64Load fb 3 8
+        let _ = @wcore.callFn fb st.rt.release
+        let _ = @wcore.op fb 0
+        @wcore.endOp fb
+      | Some resLay ->
+        if not sp.hasEffectErrors then
+          let _ = @wcore.localGet fb statusLocal
+          let _ = @wcore.i32Const fb 0
+          let _ = @wcore.op fb 71
+          let _ = @wcore.ifEmpty fb
+          let _ = @wcore.localGet fb outPtrLocal
+          let _ = @wcore.i32Load fb 2 0
+          let _ = @wcore.localGet fb outPtrLocal
+          let _ = @wcore.i64Load fb 3 8
+          let _ = @wcore.callFn fb st.rt.release
+          let _ = @wcore.op fb 0
+          let _ = @wcore.endOp fb
+          if indirectRes then
+            let _ =
+              if lift.needsPostReturn then
+                let _ = @wcore.localGet fb outPtrLocal
+                let _ = @wcore.i32Load fb 2 0
+                let _ = @wcore.globalSet fb st.gPostRetTag
+                let _ = @wcore.localGet fb outPtrLocal
+                let _ = @wcore.i64Load fb 3 8
+                let _ = @wcore.globalSet fb st.gPostRetVal
+                let _ = @wcore.i32Const fb 0
+                let _ = @wcore.globalSet fb st.gPostRawList
+                let _ = cmEmitLiftToMem st fb resLay outPtrLocal 0 retAreaLocal 0
+                if cmIsEmptyCheckableKind resLay then
+                  let _ = @wcore.localGet fb retAreaLocal
+                  let _ = @wcore.i32Load fb 0 4
+                  let _ = @wcore.op fb 69
+                  let _ = @wcore.ifEmpty fb
+                  let _ = @wcore.globalGet fb st.gPostRetTag
+                  let _ = @wcore.globalGet fb st.gPostRetVal
+                  let _ = @wcore.callFn fb st.rt.release
+                  let _ = @wcore.i32Const fb 0
+                  let _ = @wcore.globalSet fb st.gPostRetTag
+                  let _ = @wcore.i64Const fb 0
+                  let _ = @wcore.globalSet fb st.gPostRetVal
+                  @wcore.endOp fb
+                else ()
+              else
+                let _ = cmEmitLiftToMem st fb resLay outPtrLocal 0 retAreaLocal 0
+                let _ = @wcore.localGet fb outPtrLocal
+                let _ = @wcore.i32Load fb 2 0
+                let _ = @wcore.localGet fb outPtrLocal
+                let _ = @wcore.i64Load fb 3 8
+                @wcore.callFn fb st.rt.release
+            @wcore.localGet fb retAreaLocal
+          else if @array.len lift.results == 0 then
+            let _ = @wcore.localGet fb outPtrLocal
+            let _ = @wcore.i32Load fb 2 0
+            let _ = @wcore.localGet fb outPtrLocal
+            let _ = @wcore.i64Load fb 3 8
+            @wcore.callFn fb st.rt.release
+          else
+            let vt = @array.at lift.results 0
+            let resTmp = @wcore.addLocal fb vt
+            let _ = cmEmitLiftSingleToStack fb resLay outPtrLocal 0
+            let _ = @wcore.localSet fb resTmp
+            let _ = @wcore.localGet fb outPtrLocal
+            let _ = @wcore.i32Load fb 2 0
+            let _ = @wcore.localGet fb outPtrLocal
+            let _ = @wcore.i64Load fb 3 8
+            let _ = @wcore.callFn fb st.rt.release
+            @wcore.localGet fb resTmp
+        else
+          -- Effect-error function: status == 0 -> Ok, status == 1 -> Err, else trap
+          if indirectRes then
+            let (ds, pOff) =
+              match resLay.kind with
+                | @wasm_cm.CkResult d p _ _ -> (d, p)
+                | _ -> (1, 1)
+            let _ =
+              if lift.needsPostReturn then
+                let _ = @wcore.localGet fb outPtrLocal
+                let _ = @wcore.i32Load fb 2 0
+                let _ = @wcore.globalSet fb st.gPostRetTag
+                let _ = @wcore.localGet fb outPtrLocal
+                let _ = @wcore.i64Load fb 3 8
+                let _ = @wcore.globalSet fb st.gPostRetVal
+                let _ = @wcore.i32Const fb 0
+                @wcore.globalSet fb st.gPostRawList
+              else ()
+            let _ = @wcore.localGet fb statusLocal
+            let _ = @wcore.op fb 69
+            let _ = @wcore.ifEmpty fb
+            let _ = @wcore.localGet fb retAreaLocal
+            let _ = @wcore.i32Const fb 0
+            let _ = cmEmitStoreDisc fb ds 0
+            let _ =
+              match sp.okOpt with
+                | Some okLay -> cmEmitLiftToMem st fb okLay outPtrLocal 0 retAreaLocal pOff
+                | None -> ()
+            let _ = @wcore.elseOp fb
+            let _ = @wcore.localGet fb statusLocal
+            let _ = @wcore.i32Const fb 1
+            let _ = @wcore.op fb 70
+            let _ = @wcore.ifEmpty fb
+            let _ = @wcore.localGet fb retAreaLocal
+            let _ = @wcore.i32Const fb 1
+            let _ = cmEmitStoreDisc fb ds 0
+            let _ =
+              match sp.errOpt with
+                | Some errLay -> cmEmitLiftToMem st fb errLay outPtrLocal 0 retAreaLocal pOff
+                | None -> ()
+            let _ = @wcore.elseOp fb
+            let _ = @wcore.localGet fb outPtrLocal
+            let _ = @wcore.i32Load fb 2 0
+            let _ = @wcore.localGet fb outPtrLocal
+            let _ = @wcore.i64Load fb 3 8
+            let _ = @wcore.callFn fb st.rt.release
+            let _ = @wcore.op fb 0
+            let _ = @wcore.endOp fb
+            let _ = @wcore.endOp fb
+            let _ =
+              if not lift.needsPostReturn then
+                let _ = @wcore.localGet fb outPtrLocal
+                let _ = @wcore.i32Load fb 2 0
+                let _ = @wcore.localGet fb outPtrLocal
+                let _ = @wcore.i64Load fb 3 8
+                @wcore.callFn fb st.rt.release
+              else ()
+            @wcore.localGet fb retAreaLocal
+          else
+            let _ = @wcore.localGet fb outPtrLocal
+            let _ = @wcore.i32Load fb 2 0
+            let _ = @wcore.localGet fb outPtrLocal
+            let _ = @wcore.i64Load fb 3 8
+            let _ = @wcore.callFn fb st.rt.release
+            let _ = @wcore.localGet fb statusLocal
+            let _ = @wcore.op fb 69
+            let _ = @wcore.ifI32 fb
+            let _ = @wcore.i32Const fb 0
+            let _ = @wcore.elseOp fb
+            let _ = @wcore.localGet fb statusLocal
+            let _ = @wcore.i32Const fb 1
+            let _ = @wcore.op fb 70
+            let _ = @wcore.ifI32 fb
+            let _ = @wcore.i32Const fb 1
+            let _ = @wcore.elseOp fb
+            let _ = @wcore.op fb 0
+            let _ = @wcore.i32Const fb 0
+            let _ = @wcore.endOp fb
+            @wcore.endOp fb
+
+  let wrapIdx = @wcore.declareFunc st.m (@array.toList lift.params) (@array.toList lift.results)
+  let _ = @wcore.defineFunc st.m wrapIdx fb
+  let _ = @wcore.addExport st.m ("cm_" ++ sp.kebabName) 0 wrapIdx
+
+  if lift.needsPostReturn then
+    let fbPost = @wcore.newFuncBuf 1
+    let _ = @wcore.callFn fbPost st.fnFreeRawList
+    let _ = @wcore.globalGet fbPost st.gPostRetTag
+    let _ = @wcore.i32Const fbPost 0
+    let _ = @wcore.op fbPost 71
+    let _ = @wcore.ifEmpty fbPost
+    let _ = @wcore.globalGet fbPost st.gPostRetTag
+    let _ = @wcore.globalGet fbPost st.gPostRetVal
+    let _ = @wcore.callFn fbPost st.rt.release
+    let _ = @wcore.i32Const fbPost 0
+    let _ = @wcore.globalSet fbPost st.gPostRetTag
+    let _ = @wcore.i64Const fbPost 0
+    let _ = @wcore.globalSet fbPost st.gPostRetVal
+    let _ = @wcore.endOp fbPost
+    let postIdx = @wcore.declareFunc st.m [i32] []
+    let _ = @wcore.defineFunc st.m postIdx fbPost
+    @wcore.addExport st.m ("cabi_post_" ++ sp.kebabName) 0 postIdx
+  else ()
+
+fn cmPushSeqInts : Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn cmPushSeqInts i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out i
+    cmPushSeqInts (i + 1) n out
+
+fn cmEmitLowerParamsIndirect : CmRtState -> @wcore.FuncBuf -> Array (Int, String, @wasm_cm.CabiTyLayout) -> Array Int -> Int -> Int -> Int -> Unit with { Mut }
+fn cmEmitLowerParamsIndirect st fb params offs i srcPtrLocal loweredBufLocal =
+  if i < 0 || i >= @array.len params || i >= @array.len offs then ()
+  else
+    let (_, _, lay) = @array.at params i
+    let _ = cmEmitLowerFromMem st fb lay srcPtrLocal (@array.at offs i) loweredBufLocal (i * 16)
+    cmEmitLowerParamsIndirect st fb params offs (i + 1) srcPtrLocal loweredBufLocal
+
+fn cmEmitLowerParamsFlat : CmRtState -> @wcore.FuncBuf -> Array (Int, String, @wasm_cm.CabiTyLayout) -> Array Int -> Array Int -> Int -> Int -> Int -> Unit with { Mut }
+fn cmEmitLowerParamsFlat st fb params laneLocals laneVts i cursor loweredBufLocal =
+  if i < 0 || i >= @array.len params then ()
+  else
+    let (_, _, lay) = @array.at params i
+    let next = cmEmitLowerFromFlat st fb lay laneLocals laneVts cursor loweredBufLocal (i * 16)
+    cmEmitLowerParamsFlat st fb params laneLocals laneVts (i + 1) next loweredBufLocal
+
+fn cmFormatImports : MutableArray @wcore.ImportEntry -> Int -> MutableBuffer -> String with { Mut }
+fn cmFormatImports imps i out =
+  if i >= @mutableArray.len imps then @mutableBuffer.toString out
+  else
+    let imp : @wcore.ImportEntry = @wcore.emitterSlot imps i
+    let _ = if i > 0 then @mutableBuffer.pushStr out ", " else ()
+    let _ = @mutableBuffer.pushStr out (imp.modName ++ "." ++ imp.fieldName)
+    cmFormatImports imps (i + 1) out
+
+-- ---- Public Core Encoder ----
+
+pub fn finishCmLibraryCore : @wcore.WasmMod -> Int -> @wcore.WasmRt -> MutableMap String Int -> Array CmExportSpec -> Bool -> MutableBuffer ! [IoError] with { Mut }
+pub fn finishCmLibraryCore m staticEnd rt fnIdx specs rtStats =
+  let cmOutPtr = cmAlignTo staticEnd 16
+  let cmRetArea = cmOutPtr + 16
+  let _ = @mutableArray.clear m.exports
+  let i32 = @wcore.vtI32 ()
+  let st = CmRtState {
+    m = m,
+    rt = rt,
+    cmOutPtr = cmOutPtr,
+    cmRetArea = cmRetArea,
+    gCmCtx = @wcore.addGlobalI32 m true 0,
+    gCmEnv = @wcore.addGlobalI32 m true 0,
+    gPostRetTag = @wcore.addGlobalI32 m true 0,
+    gPostRetVal = @wcore.addGlobalI64 m true 0,
+    gPostRawList = @wcore.addGlobalI32 m true 0,
+    fnIsPrefixed = @wcore.declareFunc m [i32] [i32],
+    fnCabiFreeRaw = @wcore.declareFunc m [i32] [],
+    fnCabiRealloc = @wcore.declareFunc m [i32, i32, i32, i32] [i32],
+    fnAdoptString = @wcore.declareFunc m [i32, i32] [i32],
+    fnAdoptBytes = @wcore.declareFunc m [i32, i32] [i32],
+    fnAdoptMutBuf = @wcore.declareFunc m [i32, i32] [i32],
+    fnPushRaw = @wcore.declareFunc m [i32] [],
+    fnFreeRawList = @wcore.declareFunc m [] [],
+    fnEnsureCtxEnv = @wcore.declareFunc m [] [],
+    listLowerFns = @mutableMap.new (),
+    listLiftFns = @mutableMap.new ()
+  }
+  let _ = cmEmitRuntimeHelpers st
+  let _ = @wcore.addExport m "memory" 2 0
+  let _ = @wcore.addExport m "cabi_realloc" 0 st.fnCabiRealloc
+  let _ = if rtStats then @wcore.addExport m "tky_live_allocations" 0 rt.liveAllocs else ()
+  let _ = cmEmitAllExportWrappers st specs fnIdx 0
+  let compact = @wcore.dceWasmModule m
+  if @mutableArray.len compact.imports > 0 then
+    let listStr = cmFormatImports compact.imports 0 (@mutableBuffer.new ())
+    raise (IoError { message = "wasm-cm pure library cannot import runtime host functions: " ++ listStr })
+  else
+    @wcore.encodeModuleWithLimit compact 65536
+
+fn cmEmitAllExportWrappers : CmRtState -> Array CmExportSpec -> MutableMap String Int -> Int -> Unit ! [IoError] with { Mut }
+fn cmEmitAllExportWrappers st specs fnIdx i =
+  if i < 0 || i >= @array.len specs then ()
+  else
+    let sp = @array.at specs i
+    let fidx = @mutableMap.getOr fnIdx sp.mirExp.cSymbol (-1)
+    let _ =
+      if fidx < 0 then
+        raise (IoError { message = "wasm-cm: missing lowered core function " ++ sp.mirExp.cSymbol })
+      else cmEmitExportWrapper st sp fidx
+    cmEmitAllExportWrappers st specs fnIdx (i + 1)
+
+-- ---- Public Component Wrapper ----
+
+record CmTypeCtx {
+  enc : @wasm_cm.ComponentEncoder,
+  namedIdx : MutableMap String Int,
+  anonIdx : MutableMap String Int
+}
+
+fn cmValTyKey : @wasm_cm.CmValTy -> String
+fn cmValTyKey vt =
+  match vt with
+    | @wasm_cm.CmBool -> "bool"
+    | @wasm_cm.CmS8 -> "s8"
+    | @wasm_cm.CmU8 -> "u8"
+    | @wasm_cm.CmS16 -> "s16"
+    | @wasm_cm.CmU16 -> "u16"
+    | @wasm_cm.CmS32 -> "s32"
+    | @wasm_cm.CmU32 -> "u32"
+    | @wasm_cm.CmS64 -> "s64"
+    | @wasm_cm.CmU64 -> "u64"
+    | @wasm_cm.CmF32 -> "f32"
+    | @wasm_cm.CmF64 -> "f64"
+    | @wasm_cm.CmChar -> "char"
+    | @wasm_cm.CmString -> "string"
+    | @wasm_cm.CmTypeIdx idx -> "t" ++ @int.toString idx
+
+fn cmOptValTyKey : @wasm_cm.CmOptValTy -> String
+fn cmOptValTyKey opt =
+  match opt with
+    | @wasm_cm.CmNoVal -> "_"
+    | @wasm_cm.CmSomeVal vt -> cmValTyKey vt
+
+fn cmInternListTy : CmTypeCtx -> @wasm_cm.CmValTy -> Int with { Mut }
+fn cmInternListTy ctx elem =
+  let k = "list<" ++ cmValTyKey elem ++ ">"
+  if @mutableMap.has ctx.anonIdx k then @mutableMap.getOr ctx.anonIdx k 0
+  else
+    let idx = @wasm_cm.addTypeList ctx.enc elem
+    let _ = @mutableMap.set ctx.anonIdx k idx
+    idx
+
+fn cmInternOptionTy : CmTypeCtx -> @wasm_cm.CmValTy -> Int with { Mut }
+fn cmInternOptionTy ctx inner =
+  let k = "opt<" ++ cmValTyKey inner ++ ">"
+  if @mutableMap.has ctx.anonIdx k then @mutableMap.getOr ctx.anonIdx k 0
+  else
+    let idx = @wasm_cm.addTypeOption ctx.enc inner
+    let _ = @mutableMap.set ctx.anonIdx k idx
+    idx
+
+fn cmInternResultTy : CmTypeCtx -> @wasm_cm.CmOptValTy -> @wasm_cm.CmOptValTy -> Int with { Mut }
+fn cmInternResultTy ctx okOpt errOpt =
+  let k = "res<" ++ cmOptValTyKey okOpt ++ "," ++ cmOptValTyKey errOpt ++ ">"
+  if @mutableMap.has ctx.anonIdx k then @mutableMap.getOr ctx.anonIdx k 0
+  else
+    let idx = @wasm_cm.addTypeResult ctx.enc okOpt errOpt
+    let _ = @mutableMap.set ctx.anonIdx k idx
+    idx
+
+fn cmJoinValKeys : Array @wasm_cm.CmValTy -> Int -> MutableBuffer -> String with { Mut }
+fn cmJoinValKeys xs i out =
+  if i < 0 || i >= @array.len xs then @mutableBuffer.toString out
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr out "," else ()
+    let _ = @mutableBuffer.pushStr out (cmValTyKey (@array.at xs i))
+    cmJoinValKeys xs (i + 1) out
+
+fn cmInternTupleTy : CmTypeCtx -> Array @wasm_cm.CmValTy -> Int with { Mut }
+fn cmInternTupleTy ctx items =
+  let k = "tup<" ++ cmJoinValKeys items 0 (@mutableBuffer.new ()) ++ ">"
+  if @mutableMap.has ctx.anonIdx k then @mutableMap.getOr ctx.anonIdx k 0
+  else
+    let idx = @wasm_cm.addTypeTuple ctx.enc items
+    let _ = @mutableMap.set ctx.anonIdx k idx
+    idx
+
+fn cmEmitLayoutValTy : CmTypeCtx -> @wasm_cm.CabiTyLayout -> @wasm_cm.CmValTy with { Mut }
+fn cmEmitLayoutValTy ctx lay =
+  match lay.kind with
+    | @wasm_cm.CkUnit -> @wasm_cm.CmBool
+    | @wasm_cm.CkBool -> @wasm_cm.CmBool
+    | @wasm_cm.CkS8 -> @wasm_cm.CmS8
+    | @wasm_cm.CkU8 -> @wasm_cm.CmU8
+    | @wasm_cm.CkS16 -> @wasm_cm.CmS16
+    | @wasm_cm.CkU16 -> @wasm_cm.CmU16
+    | @wasm_cm.CkS32 -> @wasm_cm.CmS32
+    | @wasm_cm.CkU32 -> @wasm_cm.CmU32
+    | @wasm_cm.CkS64 -> @wasm_cm.CmS64
+    | @wasm_cm.CkU64 -> @wasm_cm.CmU64
+    | @wasm_cm.CkF32 -> @wasm_cm.CmF32
+    | @wasm_cm.CkF64 -> @wasm_cm.CmF64
+    | @wasm_cm.CkChar -> @wasm_cm.CmChar
+    | @wasm_cm.CkString -> @wasm_cm.CmString
+    | @wasm_cm.CkBytes -> @wasm_cm.CmTypeIdx (cmInternListTy ctx @wasm_cm.CmU8)
+    | @wasm_cm.CkMutBuf -> @wasm_cm.CmTypeIdx (cmInternListTy ctx @wasm_cm.CmU8)
+    | @wasm_cm.CkList elem -> @wasm_cm.CmTypeIdx (cmInternListTy ctx (cmEmitLayoutValTy ctx elem))
+    | @wasm_cm.CkArray elem -> @wasm_cm.CmTypeIdx (cmInternListTy ctx (cmEmitLayoutValTy ctx elem))
+    | @wasm_cm.CkTuple fields ->
+      let items = @mutableArray.new ()
+      let _ = cmEmitTupleFieldTys ctx fields 0 items
+      @wasm_cm.CmTypeIdx (cmInternTupleTy ctx (@mutableArray.toArray items))
+    | @wasm_cm.CkOption _ _ inner -> @wasm_cm.CmTypeIdx (cmInternOptionTy ctx (cmEmitLayoutValTy ctx inner))
+    | @wasm_cm.CkResult _ _ okOpt errOpt ->
+      let okV =
+        match okOpt with
+          | Some l -> @wasm_cm.CmSomeVal (cmEmitLayoutValTy ctx l)
+          | None -> @wasm_cm.CmNoVal
+      let errV =
+        match errOpt with
+          | Some l -> @wasm_cm.CmSomeVal (cmEmitLayoutValTy ctx l)
+          | None -> @wasm_cm.CmNoVal
+      @wasm_cm.CmTypeIdx (cmInternResultTy ctx okV errV)
+    | @wasm_cm.CkRecord nm _ -> @wasm_cm.CmTypeIdx (@mutableMap.getOr ctx.namedIdx (@wasm_cm.toRawKebabCase nm) 0)
+    | @wasm_cm.CkEnum nm _ -> @wasm_cm.CmTypeIdx (@mutableMap.getOr ctx.namedIdx (@wasm_cm.toRawKebabCase nm) 0)
+    | @wasm_cm.CkVariant nm _ _ _ -> @wasm_cm.CmTypeIdx (@mutableMap.getOr ctx.namedIdx (@wasm_cm.toRawKebabCase nm) 0)
+    | @wasm_cm.CkError nm _ _ -> @wasm_cm.CmTypeIdx (@mutableMap.getOr ctx.namedIdx (@wasm_cm.toRawKebabCase nm) 0)
+
+fn cmEmitTupleFieldTys : CmTypeCtx -> Array @wasm_cm.CabiFieldInfo -> Int -> MutableArray @wasm_cm.CmValTy -> Unit with { Mut }
+fn cmEmitTupleFieldTys ctx fields i out =
+  if i < 0 || i >= @array.len fields then ()
+  else
+    let _ = @mutableArray.push out (cmEmitLayoutValTy ctx (@array.at fields i).layout)
+    cmEmitTupleFieldTys ctx fields (i + 1) out
+
+fn cmEmitNamedFields : CmTypeCtx -> @typ.CheckedWorkspace -> List String -> List @typ.Ty -> Int -> MutableArray @wasm_cm.CmField -> Unit with { Mut }
+fn cmEmitNamedFields ctx ws fnames ftys i out =
+  if i < 0 || i >= @list.len fnames || i >= @list.len ftys then ()
+  else
+    let lay = @wasm_cm.cabiLayoutTy ws (@list.at ftys i)
+    let _ = @mutableArray.push out (@wasm_cm.CmField {
+      name = @wasm_cm.toRawKebabCase (@list.at fnames i),
+      ty = cmEmitLayoutValTy ctx lay
+    })
+    cmEmitNamedFields ctx ws fnames ftys (i + 1) out
+
+fn cmEmitEnumNames : List @typ.VariantInfo -> Int -> MutableArray String -> Unit with { Mut }
+fn cmEmitEnumNames vs i out =
+  if i < 0 || i >= @list.len vs then ()
+  else
+    let _ = @mutableArray.push out (@wasm_cm.toRawKebabCase (@list.at vs i).name)
+    cmEmitEnumNames vs (i + 1) out
+
+fn cmEmitVariantCases : CmTypeCtx -> @typ.CheckedWorkspace -> List @typ.VariantInfo -> Int -> MutableArray @wasm_cm.CmVariantCase -> Unit with { Mut }
+fn cmEmitVariantCases ctx ws vs i out =
+  if i < 0 || i >= @list.len vs then ()
+  else
+    let v = @list.at vs i
+    let payload =
+      if v.arity == 0 then @wasm_cm.CmNoVal
+      else if v.arity == 1 && @list.len v.fieldTys == 1 then
+        @wasm_cm.CmSomeVal (cmEmitLayoutValTy ctx (@wasm_cm.cabiLayoutTy ws (@list.at v.fieldTys 0)))
+      else
+        let items = @mutableArray.new ()
+        let _ = cmEmitTyListAsCmVals ctx ws v.fieldTys 0 v.arity items
+        @wasm_cm.CmSomeVal (@wasm_cm.CmTypeIdx (cmInternTupleTy ctx (@mutableArray.toArray items)))
+    let _ = @mutableArray.push out (@wasm_cm.CmVariantCase {
+      name = @wasm_cm.toRawKebabCase v.name,
+      ty = payload
+    })
+    cmEmitVariantCases ctx ws vs (i + 1) out
+
+fn cmEmitTyListAsCmVals : CmTypeCtx -> @typ.CheckedWorkspace -> List @typ.Ty -> Int -> Int -> MutableArray @wasm_cm.CmValTy -> Unit with { Mut }
+fn cmEmitTyListAsCmVals ctx ws ts i n out =
+  if i < 0 || i >= n || i >= @list.len ts then ()
+  else
+    let _ = @mutableArray.push out (cmEmitLayoutValTy ctx (@wasm_cm.cabiLayoutTy ws (@list.at ts i)))
+    cmEmitTyListAsCmVals ctx ws ts (i + 1) n out
+
+fn cmEmitAllNamedTypes : CmTypeCtx -> @typ.CheckedWorkspace -> Array @wasm_cm.CmNamedType -> Int -> Unit with { Mut }
+fn cmEmitAllNamedTypes ctx ws items i =
+  if i < 0 || i >= @array.len items then ()
+  else
+    let item = @array.at items i
+    let kebab = @wasm_cm.toRawKebabCase item.name
+    let d = item.defId
+    let _ =
+      if @mutableMap.has ctx.namedIdx kebab || d.pkg < 0 || d.pkg >= @list.len ws.packages then ()
+      else
+        let pkg = @list.at ws.packages d.pkg
+        let defIdx =
+          match item.kind with
+            | @wasm_cm.CmNamedRecord ->
+              let rinfo = @map.getOr pkg.records item.name (cmDummyRec ())
+              if @list.len rinfo.fieldNames == 0 then
+                @wasm_cm.addTypeEnum ctx.enc (@array.fromList ["unit"])
+              else
+                let fs = @mutableArray.new ()
+                let _ = cmEmitNamedFields ctx ws rinfo.fieldNames rinfo.fieldTys 0 fs
+                @wasm_cm.addTypeRecord ctx.enc (@mutableArray.toArray fs)
+            | @wasm_cm.CmNamedEnum ->
+              let ainfo = @map.getOr pkg.adts item.name (cmDummyAdt ())
+              let names = @mutableArray.new ()
+              let _ = cmEmitEnumNames ainfo.variants 0 names
+              @wasm_cm.addTypeEnum ctx.enc (@mutableArray.toArray names)
+            | @wasm_cm.CmNamedVariant ->
+              let ainfo = @map.getOr pkg.adts item.name (cmDummyAdt ())
+              let cases = @mutableArray.new ()
+              let _ = cmEmitVariantCases ctx ws ainfo.variants 0 cases
+              @wasm_cm.addTypeVariant ctx.enc (@mutableArray.toArray cases)
+            | @wasm_cm.CmNamedError ->
+              let einfo = @map.getOr pkg.errors item.name (cmDummyErr ())
+              if @list.len einfo.fieldNames == 0 then
+                @wasm_cm.addTypeEnum ctx.enc (@array.fromList ["raised"])
+              else
+                let fs = @mutableArray.new ()
+                let _ = cmEmitNamedFields ctx ws einfo.fieldNames einfo.fieldTys 0 fs
+                @wasm_cm.addTypeRecord ctx.enc (@mutableArray.toArray fs)
+        let eqIdx = @wasm_cm.importTypeEq ctx.enc kebab defIdx
+        @mutableMap.set ctx.namedIdx kebab eqIdx
+    cmEmitAllNamedTypes ctx ws items (i + 1)
+
+fn cmEmitMultiErrCases : CmTypeCtx -> List @typ.DefId -> Int -> MutableArray @wasm_cm.CmVariantCase -> Unit with { Mut }
+fn cmEmitMultiErrCases ctx ds i out =
+  if i < 0 || i >= @list.len ds then ()
+  else
+    let d = @list.at ds i
+    let k = @wasm_cm.toRawKebabCase d.name
+    let payload =
+      if @mutableMap.has ctx.namedIdx k then
+        @wasm_cm.CmSomeVal (@wasm_cm.CmTypeIdx (@mutableMap.getOr ctx.namedIdx k 0))
+      else
+        @wasm_cm.CmSomeVal @wasm_cm.CmString
+    let _ = @mutableArray.push out (@wasm_cm.CmVariantCase { name = k, ty = payload })
+    cmEmitMultiErrCases ctx ds (i + 1) out
+
+fn cmEmitExportParams : CmTypeCtx -> Array (Int, String, @wasm_cm.CabiTyLayout) -> Int -> MutableArray @wasm_cm.CmParam -> Unit with { Mut }
+fn cmEmitExportParams ctx params i out =
+  if i < 0 || i >= @array.len params then ()
+  else
+    let (_, nm, lay) = @array.at params i
+    let _ = @mutableArray.push out (@wasm_cm.CmParam {
+      name = @wasm_cm.toRawKebabCase nm,
+      ty = cmEmitLayoutValTy ctx lay
+    })
+    cmEmitExportParams ctx params (i + 1) out
+
+fn cmWrapExportsLoop : CmTypeCtx -> Int -> Int -> Int -> Array CmExportSpec -> Int -> Unit with { Mut }
+fn cmWrapExportsLoop ctx coreInstIdx memIdx reallocIdx specs i =
+  if i < 0 || i >= @array.len specs then ()
+  else
+    let sp = @array.at specs i
+    let _ =
+      if @list.len sp.multiErrDefs > 1 then
+        let varKebab = @wasm_cm.toRawKebabCase (sp.mirExp.fnName ++ "-error")
+        if @mutableMap.has ctx.namedIdx varKebab then ()
+        else
+          let cases = @mutableArray.new ()
+          let _ = cmEmitMultiErrCases ctx sp.multiErrDefs 0 cases
+          let defIdx = @wasm_cm.addTypeVariant ctx.enc (@mutableArray.toArray cases)
+          let eqIdx = @wasm_cm.importTypeEq ctx.enc varKebab defIdx
+          @mutableMap.set ctx.namedIdx varKebab eqIdx
+      else ()
+    let pvec = @mutableArray.new ()
+    let _ = cmEmitExportParams ctx sp.cmParams 0 pvec
+    let resVal =
+      match sp.resOpt with
+        | None -> @wasm_cm.CmNoVal
+        | Some l -> @wasm_cm.CmSomeVal (cmEmitLayoutValTy ctx l)
+    let fnTypeIdx = @wasm_cm.addTypeFunc ctx.enc (@mutableArray.toArray pvec) resVal
+    let coreFnIdx = @wasm_cm.aliasCoreExportFunc ctx.enc coreInstIdx ("cm_" ++ sp.kebabName)
+    let plan = @wasm_cm.cabiSyncLift sp.argsFlat sp.resFlat memIdx reallocIdx 0
+    let postIdx =
+      if plan.needsPostReturn then
+        @wasm_cm.aliasCoreExportFunc ctx.enc coreInstIdx ("cabi_post_" ++ sp.kebabName)
+      else (-1)
+    let finalLift = @wasm_cm.cabiSyncLift sp.argsFlat sp.resFlat memIdx reallocIdx postIdx
+    let compFnIdx = @wasm_cm.addCanonLift ctx.enc coreFnIdx fnTypeIdx finalLift.options
+    let _ = @wasm_cm.exportFunc ctx.enc sp.kebabName compFnIdx
+    cmWrapExportsLoop ctx coreInstIdx memIdx reallocIdx specs (i + 1)
+
+pub fn wrapCmLibraryComponent : @mir.MirProgram -> @typ.CheckedWorkspace -> Bool -> MutableBuffer -> MutableBuffer ! [IoError] with { Mut }
+pub fn wrapCmLibraryComponent prog ws rtStats coreBuf =
+  let specs = cmCollectExportSpecs prog ws
+  let namedTypes = @wasm_cm.collectReachableNamedTypes ws
+  let enc = @wasm_cm.newComponentEncoder ()
+  let coreModIdx = @wasm_cm.addCoreModule enc coreBuf
+  let coreInstIdx = @wasm_cm.addCoreInstanceInstantiate enc coreModIdx (@array.empty ())
+  let memIdx = @wasm_cm.aliasCoreExportMemory enc coreInstIdx "memory"
+  let reallocIdx = @wasm_cm.aliasCoreExportFunc enc coreInstIdx "cabi_realloc"
+  let ctx = CmTypeCtx {
+    enc = enc,
+    namedIdx = @mutableMap.new (),
+    anonIdx = @mutableMap.new ()
+  }
+  let _ = cmEmitAllNamedTypes ctx ws namedTypes 0
+  let _ = cmWrapExportsLoop ctx coreInstIdx memIdx reallocIdx specs 0
+  let _ =
+    if rtStats then
+      let cLive = @wasm_cm.aliasCoreExportFunc enc coreInstIdx "tky_live_allocations"
+      let tLive = @wasm_cm.addTypeFunc enc (@array.empty ()) (@wasm_cm.CmSomeVal @wasm_cm.CmS64)
+      let fLive = @wasm_cm.addCanonLift enc cLive tLive (@array.empty ())
+      let _ = @wasm_cm.exportFunc enc "tky-live-allocations" fLive
+      ()
+    else ()
+  @wasm_cm.finishComponent enc

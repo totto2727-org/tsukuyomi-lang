@@ -1,0 +1,148 @@
+-- Whitebox tests for compiler/codegen_wasm_core: wasm_enc, wasm_dce, and fiber frame guard.
+
+fn cwBufBytes : MutableBuffer -> List Int with { Mut }
+fn cwBufBytes b =
+  cwBufBytesLoop b 0 (@mutableBuffer.len b) (@mutableArray.new ())
+
+fn cwBufBytesLoop : MutableBuffer -> Int -> Int -> MutableArray Int -> List Int with { Mut }
+fn cwBufBytesLoop b i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (emittedByte b i)
+    cwBufBytesLoop b (i + 1) n out
+
+fn cwHasMemoryLimits : MutableBuffer -> Int -> Int -> Bool with { Mut }
+fn cwHasMemoryLimits wasm i expected =
+  if i >= @mutableBuffer.len wasm then false
+  else
+    let pos = @ref.new (i + 1)
+    let size = dceReadUleb wasm pos
+    if emittedByte wasm i == 5 then
+      let count = dceReadUleb wasm pos
+      let flags = dceReadUleb wasm pos
+      let initial = dceReadUleb wasm pos
+      let maximum = dceReadUleb wasm pos
+      count == 1 && flags == 1 && initial == 1 && maximum == expected
+    else cwHasMemoryLimits wasm (@ref.get pos + size) expected
+
+test "wasm_enc encodes ULEB128, SLEB128 extremes, return_call, and module magic header" =
+  let b1 = @mutableBuffer.new ()
+  let _ = writeUleb b1 0
+  let _ = @test.assertEq (cwBufBytes b1) [0]
+  let b2 = @mutableBuffer.new ()
+  let _ = writeUleb b2 624485
+  let _ = @test.assertEq (cwBufBytes b2) [229, 142, 38]
+
+  let s1 = @mutableBuffer.new ()
+  let _ = writeSleb s1 63
+  let _ = @test.assertEq (cwBufBytes s1) [63]
+  let s2 = @mutableBuffer.new ()
+  let _ = writeSleb s2 64
+  let _ = @test.assertEq (cwBufBytes s2) [192, 0]
+  let s3 = @mutableBuffer.new ()
+  let _ = writeSleb s3 (-1)
+  let _ = @test.assertEq (cwBufBytes s3) [127]
+  let s4 = @mutableBuffer.new ()
+  let _ = writeSleb s4 (-64)
+  let _ = @test.assertEq (cwBufBytes s4) [64]
+  let s5 = @mutableBuffer.new ()
+  let _ = writeSleb s5 (-65)
+  let _ = @test.assertEq (cwBufBytes s5) [191, 127]
+  let sMin = @mutableBuffer.new ()
+  let _ = writeSleb sMin ((-9223372036854775807) - 1)
+  let _ = @test.assertEq (@mutableBuffer.len sMin) 10
+  let sMax = @mutableBuffer.new ()
+  let _ = writeSleb sMax 9223372036854775807
+  let _ = @test.assertEq (@mutableBuffer.len sMax) 10
+
+  let fb = newFuncBuf 0
+  let _ = returnCall fb 2
+  let _ = returnCallIndirect fb 1 0
+  let _ = @test.assertEq (emittedByte fb.code 0) 18
+  let _ = @test.assertEq (emittedByte fb.code 2) 19
+
+  let m = newMod 1
+  let f = declareFunc m [] [vtI32 ()]
+  let body = newFuncBuf 0
+  let _ = i32Const body 7
+  let _ = defineFunc m f body
+  let _ = addExport m "seven" 0 f
+  let wasm = encodeModule m
+  let _ = @test.assertTrue (cwHasMemoryLimits wasm 8 4096)
+  let _ = @test.assertTrue (cwHasMemoryLimits (encodeModuleWithLimit m (wasmMaxPages "demo.mjs")) 8 4096)
+  let _ = @test.assertTrue (cwHasMemoryLimits (encodeModuleWithLimit m (wasmMaxPages "")) 8 65536)
+  let _ = @test.assertEq (emittedByte wasm 0) 0
+  let _ = @test.assertEq (emittedByte wasm 1) 97
+  let _ = @test.assertEq (emittedByte wasm 2) 115
+  @test.assertEq (emittedByte wasm 3) 109
+
+test "wasm_dce prunes dead functions, globals, and imports while retaining table targets on call_indirect" =
+  let m = newMod 1
+  let _deadImp = addImportFunc m "env" "unused" [] []
+  let liveGlob = addGlobalI32 m false 11
+  let _deadGlob = addGlobalI32 m false 99
+  let helperB = declareFunc m [] [vtI32 ()]
+  let helperA = declareFunc m [] [vtI32 ()]
+  let _deadFn = declareFunc m [] [vtI32 ()]
+  let rootFn = declareFunc m [] [vtI32 ()]
+
+  let fbB = newFuncBuf 0
+  let _ = globalGet fbB liveGlob
+  let _ = defineFunc m helperB fbB
+
+  let fbA = newFuncBuf 0
+  let _ = callFn fbA helperB
+  let _ = defineFunc m helperA fbA
+
+  let fbD = newFuncBuf 0
+  let _ = i32Const fbD 123
+  let _ = defineFunc m _deadFn fbD
+
+  let fbR = newFuncBuf 0
+  let _ = callFn fbR helperA
+  let _ = defineFunc m rootFn fbR
+
+  let _ = addExport m "root" 0 rootFn
+  let compact = dceWasmModule m
+  let _ = @test.assertEq (@mutableArray.len compact.imports) 0
+  let _ = @test.assertEq (@mutableArray.len compact.globals) 1
+  let _ = @test.assertEq (@mutableArray.len compact.funcTypes) 3
+
+  -- Second module with call_indirect keeps tableFuncs intact
+  let m2 = newMod 1
+  let cb = declareFunc m2 [] [vtI32 ()]
+  let fbCb = newFuncBuf 0
+  let _ = i32Const fbCb 42
+  let _ = defineFunc m2 cb fbCb
+  let _ = addTableFunc m2 cb
+  let tidx = internType m2 [] [vtI32 ()]
+  let caller = declareFunc m2 [] [vtI32 ()]
+  let fbCall = newFuncBuf 0
+  let _ = i32Const fbCall 0
+  let _ = callIndirect fbCall tidx
+  let _ = defineFunc m2 caller fbCall
+  let _ = addExport m2 "run" 0 caller
+  let compact2 = dceWasmModule m2
+  let _ = @test.assertEq (@mutableArray.len compact2.tableFuncs) 1
+  @test.assertEq (@mutableArray.len compact2.funcTypes) 2
+
+test "DCE stops at truncated immediates and blocks" =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushByte buf 128
+  let pos = @ref.new 0
+  let _ = dceReadUleb buf pos
+  let _ = @test.assertTrue (@ref.get pos > @mutableBuffer.len buf)
+  let _ = @ref.set pos 0
+  let _ = dceSkipLeb buf pos
+  let _ = @test.assertTrue (@ref.get pos > @mutableBuffer.len buf)
+  let body = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushByte body 0
+  let _ = @mutableBuffer.pushByte body 2
+  let state = @ref.new 0
+  let _ = dceScanBody body (@mutableArray.new ()) (@mutableArray.new ()) (@mutableArray.new ()) state
+  @test.assertEq (@ref.get state) (-1)
+
+test "fiber reservations compare widened offsets before trapping" =
+  let fb = newFuncBuf 2
+  let _ = guardFiberFrame fb 1 64
+  @test.assertEq (cwBufBytes fb.code) [32, 1, 32, 0, 40, 2, 20, 107, 173, 66, 192, 0, 124, 32, 0, 40, 2, 24, 173, 86, 4, 64, 0, 11]

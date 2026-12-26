@@ -1,0 +1,1064 @@
+fn wfCanTailCall e sym args =
+  if not (@mutableMap.has e.fastFns sym) || e.hasFrame then false
+  else
+    let callee = @mutableMap.getOr e.fastFns sym (fastDummyMeta ())
+    if e.fm.fallible != callee.fallible || not (fastValTyEq e.fm.retTy callee.retTy) || fastIsObjOrVal e.fm.retTy then false
+    else
+      not e.needsCleanup && wfAllScalarArgs e args 0 (@list.len args)
+
+fn wfAllScalarArgs : WasmFastEmit -> List Int -> Int -> Int -> Bool
+fn wfAllScalarArgs e args i n =
+  if i >= n then true
+  else if fastIsObjOrVal (wfTy e (@wcore.mirListItem args i)) then false
+  else wfAllScalarArgs e args (i + 1) n
+
+fn wfIsDivOrMod : @syn.BinOp -> Bool
+fn wfIsDivOrMod opKind =
+  match opKind with
+    | @syn.OpDiv -> true
+    | @syn.OpMod -> true
+    | _ -> false
+
+fn wfStmtNoCallOrTrap : @mir.MirStmt -> Bool
+fn wfStmtNoCallOrTrap s =
+  match s with
+    | @mir.MAssignCopy _ _ -> true
+    | @mir.MRelease _ -> true
+    | @mir.MConstInt _ _ -> true
+    | @mir.MConstNum _ _ _ -> true
+    | @mir.MConstBool _ _ -> true
+    | @mir.MConstUnit _ -> true
+    | @mir.MUnary _ _ _ -> true
+    | @mir.MBinary _ opKind _ _ -> not (wfIsDivOrMod opKind)
+    | @mir.MBinarySafe _ opKind _ _ -> not (wfIsDivOrMod opKind)
+    | _ -> false
+
+fn wfStmtsNoLaterCallOrTrap : List @mir.MirStmt -> Int -> Int -> Bool
+fn wfStmtsNoLaterCallOrTrap stmts i n =
+  if i >= n then true
+  else if wfStmtNoCallOrTrap (@wcore.mirListItem stmts i) then wfStmtsNoLaterCallOrTrap stmts (i + 1) n
+  else false
+
+fn wfFindTailCallIdx : List @mir.MirStmt -> Int -> Int -> (Int, Int)
+fn wfFindTailCallIdx stmts i target =
+  if i < 0 then (-1, target)
+  else
+    match @wcore.mirListItem stmts i with
+      | @mir.MRelease _ -> wfFindTailCallIdx stmts (i - 1) target
+      | @mir.MAssignCopy dst place ->
+        match place with
+          | @mir.PLocal src ->
+            if dst == target then wfFindTailCallIdx stmts (i - 1) src
+            else (i, target)
+          | _ -> (i, target)
+      | _ -> (i, target)
+
+fn wfFindTrailingCallIdx : List @mir.MirStmt -> Int -> Int -> Int
+fn wfFindTrailingCallIdx stmts i n =
+  if i < 0 then (-1)
+  else
+    match @wcore.mirListItem stmts i with
+      | @mir.MCallDirect _ _ _ _ ->
+        if wfStmtsNoLaterCallOrTrap stmts (i + 1) n then i else (-1)
+      | _ ->
+        if wfStmtNoCallOrTrap (@wcore.mirListItem stmts i) then wfFindTrailingCallIdx stmts (i - 1) n
+        else (-1)
+
+fn wfArmsHaveSelfTailCall : String -> List @mir.MirMatchArm -> Int -> Int -> Bool
+fn wfArmsHaveSelfTailCall fnSym arms i n =
+  if i >= n then false
+  else
+    let arm = @wcore.mirListItem arms i
+    if wfHasSelfTailCall fnSym arm.body arm.resultVal then true
+    else wfArmsHaveSelfTailCall fnSym arms (i + 1) n
+
+fn wfHasSelfTailCall : String -> List @mir.MirStmt -> Int -> Bool
+fn wfHasSelfTailCall fnSym stmts targetLocal =
+  let (tailIdx, effTarget) = wfFindTailCallIdx stmts (@list.len stmts - 1) targetLocal
+  if tailIdx < 0 then false
+  else
+    match @wcore.mirListItem stmts tailIdx with
+      | @mir.MCallDirect dst sym _ _ -> dst == effTarget && sym == fnSym
+      | @mir.MIf _ tb eb dst tv ev ->
+        dst == effTarget && (wfHasSelfTailCall fnSym tb tv || wfHasSelfTailCall fnSym eb ev)
+      | @mir.MMatch _ arms dst ->
+        dst == effTarget && wfArmsHaveSelfTailCall fnSym arms 0 (@list.len arms)
+      | _ -> false
+
+fn wfSetParamsRev : @wcore.FuncBuf -> List Int -> List @mir.MirValTy -> Int -> Unit with { Mut }
+fn wfSetParamsRev fb paramLocs ptys i =
+  if i < 0 then ()
+  else
+    let pbase = @wcore.mirListItem paramLocs i
+    let k = fastValSlotCount (@wcore.mirListItem ptys i)
+    let _ = @wcore.popSimdChunksRev fb pbase (k - 1)
+    wfSetParamsRev fb paramLocs ptys (i - 1)
+
+fn wfEmitCallDirect : WasmFastEmit -> Int -> String -> List Int -> Bool -> Unit with { Mut }
+fn wfEmitCallDirect e dst sym args skipCancel =
+  let callee = @mutableMap.getOr e.fastFns sym (fastDummyMeta ())
+  if e.noSafepoint then
+    let fidx = @mutableMap.getOr e.fastPureFnIdx sym 0
+    let _ = if @mutableMap.has e.fastPureNeedsCtx sym then @wcore.localGet e.fb 0 else ()
+    let _ = wfPushCallArgs e args callee.paramTys 0 (@list.len args)
+    let _ = @wcore.callFn e.fb fidx
+    match callee.retTy with
+      | @mir.MvUnit -> wfAssignUnit e dst
+      | @mir.MvSimd rsty ->
+        let rk = @simd_opt.simdChunkCount rsty
+        if fastIsSimd (wfTy e dst) then
+          @wcore.popSimdChunksRev e.fb (wfLoc e dst) (rk - 1)
+        else
+          let tmpBase = @wcore.allocConsecV128 e.fb rk
+          let _ = @wcore.popSimdChunksRev e.fb tmpBase (rk - 1)
+          let _ = @wcore.simdEmitStoreChunks e.fb rsty e.simdScratch tmpBase false
+          let _ = @wcore.i32Const e.fb (@simd_opt.simdElemCode rsty.elem)
+          let _ = @wcore.i32Const e.fb rsty.lanes
+          let _ = @wcore.localGet e.fb e.simdScratch
+          let _ = @wcore.i32Const e.fb (@simd_opt.simdTotalBytes rsty)
+          let _ = @wcore.callFn e.fb e.rt.simdBoxAlloc
+          wfAssignValTop e dst @mir.MvObj
+      | _ -> wfAssignValTop e dst callee.retTy
+  else
+    let fidx = @mutableMap.getOr e.fastFnIdx sym 0
+    let _ = @wcore.localGet e.fb 0
+    let _ = wfPushCallArgs e args callee.paramTys 0 (@list.len args)
+    let _ = @wcore.callFn e.fb fidx
+    let _ =
+      if callee.fallible then
+        let _ = wfBeginError e.fb e.errTag e.errPayload
+        let _ = @wcore.brTo e.fb e.cleanupDepth
+        @wcore.endOp e.fb
+      else ()
+    match callee.retTy with
+      | @mir.MvSimd rsty ->
+        let rk = @simd_opt.simdChunkCount rsty
+        let dSimd = fastIsSimd (wfTy e dst)
+        let dstBase = if dSimd then wfLoc e dst else @wcore.allocConsecV128 e.fb rk
+        let _ = @wcore.popSimdChunksRev e.fb dstBase (rk - 1)
+        let _ =
+          if not skipCancel then
+            let _ = @wcore.globalGet e.fb e.rt.gFuel
+            let _ = @wcore.i32Const e.fb 0
+            let _ = @wcore.op e.fb 76
+            let _ = @wcore.ifEmpty e.fb
+            let _ = @wcore.localGet e.fb 0
+            let _ = @wcore.i32Load e.fb 2 4
+            let _ = @wcore.ifEmpty e.fb
+            let _ = @wcore.brTo e.fb e.cleanupDepth
+            let _ = @wcore.endOp e.fb
+            @wcore.endOp e.fb
+          else ()
+        if dSimd then ()
+        else
+          let _ = @wcore.simdEmitStoreChunks e.fb rsty e.simdScratch dstBase false
+          let _ = @wcore.i32Const e.fb (@simd_opt.simdElemCode rsty.elem)
+          let _ = @wcore.i32Const e.fb rsty.lanes
+          let _ = @wcore.localGet e.fb e.simdScratch
+          let _ = @wcore.i32Const e.fb (@simd_opt.simdTotalBytes rsty)
+          let _ = @wcore.callFn e.fb e.rt.simdBoxAlloc
+          wfAssignValTop e dst @mir.MvObj
+      | _ ->
+        if skipCancel then
+          match callee.retTy with
+            | @mir.MvUnit -> wfAssignUnit e dst
+            | _ -> wfAssignValTop e dst callee.retTy
+        else
+          match callee.retTy with
+            | @mir.MvUnit ->
+              let _ = @wcore.globalGet e.fb e.rt.gFuel
+              let _ = @wcore.i32Const e.fb 0
+              let _ = @wcore.op e.fb 76
+              let _ = @wcore.ifEmpty e.fb
+              let _ = @wcore.localGet e.fb 0
+              let _ = @wcore.i32Load e.fb 2 4
+              let _ = @wcore.ifEmpty e.fb
+              let _ = @wcore.brTo e.fb e.cleanupDepth
+              let _ = @wcore.endOp e.fb
+              let _ = @wcore.endOp e.fb
+              wfAssignUnit e dst
+            | @mir.MvObj ->
+              let _ = @wcore.localSet e.fb e.tmpI32
+              let _ = @wcore.globalGet e.fb e.rt.gFuel
+              let _ = @wcore.i32Const e.fb 0
+              let _ = @wcore.op e.fb 76
+              let _ = @wcore.ifEmpty e.fb
+              let _ = @wcore.localGet e.fb 0
+              let _ = @wcore.i32Load e.fb 2 4
+              let _ = @wcore.ifEmpty e.fb
+              let _ = emitFastReleaseObj e.fb e.rt e.tmpI32 e.tmpI64
+              let _ = @wcore.brTo e.fb e.cleanupDepth
+              let _ = @wcore.endOp e.fb
+              let _ = @wcore.endOp e.fb
+              let _ = @wcore.localGet e.fb e.tmpI32
+              wfAssignValTop e dst @mir.MvObj
+            | @mir.MvInt ->
+              let _ = @wcore.localSet e.fb e.tmpI64
+              let _ = @wcore.globalGet e.fb e.rt.gFuel
+              let _ = @wcore.i32Const e.fb 0
+              let _ = @wcore.op e.fb 76
+              let _ = @wcore.ifEmpty e.fb
+              let _ = @wcore.localGet e.fb 0
+              let _ = @wcore.i32Load e.fb 2 4
+              let _ = @wcore.ifEmpty e.fb
+              let _ = @wcore.brTo e.fb e.cleanupDepth
+              let _ = @wcore.endOp e.fb
+              let _ = @wcore.endOp e.fb
+              let _ = @wcore.localGet e.fb e.tmpI64
+              wfAssignValTop e dst @mir.MvInt
+            | @mir.MvU64 ->
+              let _ = @wcore.localSet e.fb e.tmpI64
+              let _ = @wcore.globalGet e.fb e.rt.gFuel
+              let _ = @wcore.i32Const e.fb 0
+              let _ = @wcore.op e.fb 76
+              let _ = @wcore.ifEmpty e.fb
+              let _ = @wcore.localGet e.fb 0
+              let _ = @wcore.i32Load e.fb 2 4
+              let _ = @wcore.ifEmpty e.fb
+              let _ = @wcore.brTo e.fb e.cleanupDepth
+              let _ = @wcore.endOp e.fb
+              let _ = @wcore.endOp e.fb
+              let _ = @wcore.localGet e.fb e.tmpI64
+              wfAssignValTop e dst @mir.MvU64
+            | @mir.MvF32 ->
+              let ftmp = @wcore.addLocal e.fb (@wcore.vtF32 ())
+              let _ = @wcore.localSet e.fb ftmp
+              let _ = @wcore.globalGet e.fb e.rt.gFuel
+              let _ = @wcore.i32Const e.fb 0
+              let _ = @wcore.op e.fb 76
+              let _ = @wcore.ifEmpty e.fb
+              let _ = @wcore.localGet e.fb 0
+              let _ = @wcore.i32Load e.fb 2 4
+              let _ = @wcore.ifEmpty e.fb
+              let _ = @wcore.brTo e.fb e.cleanupDepth
+              let _ = @wcore.endOp e.fb
+              let _ = @wcore.endOp e.fb
+              let _ = @wcore.localGet e.fb ftmp
+              wfAssignValTop e dst @mir.MvF32
+            | @mir.MvF64 ->
+              let ftmp = @wcore.addLocal e.fb (@wcore.vtF64 ())
+              let _ = @wcore.localSet e.fb ftmp
+              let _ = @wcore.globalGet e.fb e.rt.gFuel
+              let _ = @wcore.i32Const e.fb 0
+              let _ = @wcore.op e.fb 76
+              let _ = @wcore.ifEmpty e.fb
+              let _ = @wcore.localGet e.fb 0
+              let _ = @wcore.i32Load e.fb 2 4
+              let _ = @wcore.ifEmpty e.fb
+              let _ = @wcore.brTo e.fb e.cleanupDepth
+              let _ = @wcore.endOp e.fb
+              let _ = @wcore.endOp e.fb
+              let _ = @wcore.localGet e.fb ftmp
+              wfAssignValTop e dst @mir.MvF64
+            | _ ->
+              let _ = @wcore.localSet e.fb e.tmpI32
+              let _ = @wcore.globalGet e.fb e.rt.gFuel
+              let _ = @wcore.i32Const e.fb 0
+              let _ = @wcore.op e.fb 76
+              let _ = @wcore.ifEmpty e.fb
+              let _ = @wcore.localGet e.fb 0
+              let _ = @wcore.i32Load e.fb 2 4
+              let _ = @wcore.ifEmpty e.fb
+              let _ = @wcore.brTo e.fb e.cleanupDepth
+              let _ = @wcore.endOp e.fb
+              let _ = @wcore.endOp e.fb
+              let _ = @wcore.localGet e.fb e.tmpI32
+              wfAssignValTop e dst callee.retTy
+
+fn wfEvalTailArgs : WasmFastEmit -> List Int -> List @mir.MirValTy -> Int -> Int -> Unit with { Mut }
+fn wfEvalTailArgs e args ptys i n =
+  if i >= n then ()
+  else
+    let _ =
+      if fastBoolAt e.invariantObjParams i then ()
+      else
+        let aid = @wcore.mirListItem args i
+        let tl = @wcore.emitterSlot e.tailArgLocs i
+        let pt = @wcore.mirListItem ptys i
+        match pt with
+          | @mir.MvSimd sty ->
+            let k = @simd_opt.simdChunkCount sty
+            if fastIsSimd (wfTy e aid) then
+              @wcore.simdEmitCopyChunks e.fb tl (wfLoc e aid) k
+            else
+              let _ = wfPushAsTagVal e aid
+              let _ = @wcore.i32Const e.fb (@simd_opt.simdElemCode sty.elem)
+              let _ = @wcore.i32Const e.fb sty.lanes
+              let _ = @wcore.i32Const e.fb (@simd_opt.simdTotalBytes sty)
+              let _ = @wcore.callFn e.fb e.rt.simdUnboxPtr
+              let _ = @wcore.localSet e.fb e.tmpI32
+              @wcore.simdEmitLoadChunks e.fb sty e.tmpI32 tl false
+          | _ ->
+            let _ =
+              match pt with
+                | @mir.MvInt -> wfPushAsI64 e aid
+                | @mir.MvU64 -> wfPushAsI64 e aid
+                | @mir.MvF32 -> wfPushAsF32 e aid
+                | @mir.MvF64 -> wfPushAsF64 e aid
+                | @mir.MvVal -> @wcore.localGet e.fb (wfLoc e aid)
+                | _ -> wfPushAsI32 e aid
+            let _ = @wcore.localSet e.fb tl
+            if fastBoolAt e.variantObjParams i then
+              emitFastRetainObj e.fb e.rt tl
+            else ()
+    wfEvalTailArgs e args ptys (i + 1) n
+
+fn wfResetOwnedLocals : WasmFastEmit -> Int -> Int -> Unit with { Mut }
+fn wfResetOwnedLocals e i n =
+  if i >= n then ()
+  else
+    let _ =
+      if wfIsBorrowed e i then ()
+      else
+        match @wcore.mirListItem e.fm.localTys i with
+          | @mir.MvObj ->
+            let l = @wcore.emitterSlot e.vLoc i
+            let _ = emitFastReleaseObj e.fb e.rt l e.tmpI64
+            let _ = @wcore.i32Const e.fb 0
+            @wcore.localSet e.fb l
+          | @mir.MvVal ->
+            let l = @wcore.emitterSlot e.vLoc i
+            let _ = @wcore.localGet e.fb l
+            let _ = @wcore.i32Load e.fb 2 0
+            let _ = @wcore.localGet e.fb l
+            let _ = @wcore.i64Load e.fb 3 8
+            let _ = @wcore.callFn e.fb e.rt.release
+            let _ = @wcore.localGet e.fb l
+            let _ = @wcore.i32Const e.fb 0
+            let _ = @wcore.i32Store e.fb 2 0
+            let _ = @wcore.localGet e.fb l
+            let _ = @wcore.i64Const e.fb 0
+            @wcore.i64Store e.fb 3 8
+          | _ -> ()
+    wfResetOwnedLocals e (i + 1) n
+
+fn wfReleaseVariantParams : @wcore.FuncBuf -> @wcore.WasmRt -> List Bool -> List Int -> Int -> Int -> Int -> Unit with { Mut }
+fn wfReleaseVariantParams fb rt varObj paramLocs tmpI64 i n =
+  if i >= n then ()
+  else
+    let _ =
+      if @wcore.mirListItem varObj i then
+        emitFastReleaseObj fb rt (@wcore.mirListItem paramLocs i) tmpI64
+      else ()
+    wfReleaseVariantParams fb rt varObj paramLocs tmpI64 (i + 1) n
+
+fn wfRetainVariantParams : @wcore.FuncBuf -> @wcore.WasmRt -> List Bool -> List Int -> Int -> Int -> Unit with { Mut }
+fn wfRetainVariantParams fb rt varObj paramLocs i n =
+  if i >= n then ()
+  else
+    let _ =
+      if @wcore.mirListItem varObj i then
+        emitFastRetainObj fb rt (@wcore.mirListItem paramLocs i)
+      else ()
+    wfRetainVariantParams fb rt varObj paramLocs (i + 1) n
+
+fn wfCopyTailArgsToParams : WasmFastEmit -> Int -> Int -> Unit with { Mut }
+fn wfCopyTailArgsToParams e i n =
+  if i >= n then ()
+  else
+    let _ =
+      if fastBoolAt e.invariantObjParams i then ()
+      else
+        let k = fastValSlotCount (@wcore.mirListItem e.fm.paramTys i)
+        @wcore.simdEmitCopyChunks e.fb (@wcore.mirListItem e.paramLocs i) (@wcore.emitterSlot e.tailArgLocs i) k
+    wfCopyTailArgsToParams e (i + 1) n
+
+fn wfEmitStmtsTail : WasmFastEmit -> List @mir.MirStmt -> Int -> Bool with { Mut }
+fn wfEmitStmtsTail e stmts targetLocal =
+  let n = @list.len stmts
+  let (tailIdx, effTarget) = wfFindTailCallIdx stmts (n - 1) targetLocal
+  if tailIdx < 0 then
+    let _ = wfEmitStmts e stmts 0 n
+    false
+  else
+    let trailingCall =
+      if not e.needsCleanup && not e.hasFrame && not (fastIsObjOrVal e.fm.retTy) then
+        wfFindTrailingCallIdx stmts (tailIdx - 1) n
+      else (-1)
+    let _ =
+      if trailingCall >= 0 then
+        let _ = if trailingCall > 0 then wfEmitStmts e stmts 0 trailingCall else ()
+        match @wcore.mirListItem stmts trailingCall with
+          | @mir.MCallDirect dst sym args _ ->
+            let _ = wfEmitCallDirect e dst sym args true
+            if trailingCall + 1 < tailIdx then wfEmitStmts e stmts (trailingCall + 1) tailIdx else ()
+          | _ -> wfEmitStmts e stmts trailingCall tailIdx
+      else
+        if tailIdx > 0 then wfEmitStmts e stmts 0 tailIdx else ()
+    let tailStmt = @wcore.mirListItem stmts tailIdx
+    match tailStmt with
+      | @mir.MIf cond tb eb dst tv ev ->
+        if dst == effTarget then
+          let _ = wfPushAsI32 e cond
+          let _ = @mutableMap.clear e.constInts
+          let _ = @wcore.ifEmpty e.fb
+          let tRet = wfEmitStmtsTail e tb tv
+          let _ = if not tRet then wfCopyRetained e dst tv else ()
+          let _ = @mutableMap.clear e.constInts
+          let _ = @wcore.elseOp e.fb
+          let eRet = wfEmitStmtsTail e eb ev
+          let _ = if not eRet then wfCopyRetained e dst ev else ()
+          let _ = @mutableMap.clear e.constInts
+          let _ = @wcore.endOp e.fb
+          let bothRet = tRet && eRet
+          let _ = if not bothRet && tailIdx + 1 < n then wfEmitStmts e stmts (tailIdx + 1) n else ()
+          bothRet
+        else
+          let _ = wfEmitStmt e tailStmt
+          let _ = if tailIdx + 1 < n then wfEmitStmts e stmts (tailIdx + 1) n else ()
+          false
+      | @mir.MMatch scrut arms dst ->
+        if dst == effTarget then
+          let _ = @mutableMap.clear e.constInts
+          let doneD = @wcore.blockEmpty e.fb
+          let _ = wfEmitMatchArmsTail e arms 0 (@list.len arms) scrut dst doneD
+          let _ = @mutableMap.clear e.constInts
+          let _ = @wcore.endOp e.fb
+          let _ = if tailIdx + 1 < n then wfEmitStmts e stmts (tailIdx + 1) n else ()
+          false
+        else
+          let _ = wfEmitStmt e tailStmt
+          let _ = if tailIdx + 1 < n then wfEmitStmts e stmts (tailIdx + 1) n else ()
+          false
+      | @mir.MCallDirect dst sym args _ ->
+        if dst == effTarget && sym == e.fnSym && e.tailLoopDepth >= 0 then
+          let callee = @mutableMap.getOr e.fastFns sym (fastDummyMeta ())
+          let _ =
+            if e.needsCleanup then
+              let _ = wfEvalTailArgs e args callee.paramTys 0 (@list.len args)
+              @wcore.brTo e.fb e.tailBackedgeDepth
+            else
+              let _ = wfPushCallArgs e args callee.paramTys 0 (@list.len args)
+              let _ = wfSetParamsRev e.fb e.paramLocs callee.paramTys (@list.len args - 1)
+              @wcore.brTo e.fb e.tailLoopDepth
+          true
+        else if dst == effTarget && wfCanTailCall e sym args then
+          let callee = @mutableMap.getOr e.fastFns sym (fastDummyMeta ())
+          let fidx =
+            if e.noSafepoint then @mutableMap.getOr e.fastPureFnIdx sym 0
+            else @mutableMap.getOr e.fastFnIdx sym 0
+          let _ =
+            if e.noSafepoint then
+              if @mutableMap.has e.fastPureNeedsCtx sym then @wcore.localGet e.fb 0 else ()
+            else
+              @wcore.localGet e.fb 0
+          let _ = wfPushCallArgs e args callee.paramTys 0 (@list.len args)
+          let _ = @wcore.returnCall e.fb fidx
+          true
+        else
+          let _ = wfEmitStmt e tailStmt
+          let _ = if tailIdx + 1 < n then wfEmitStmts e stmts (tailIdx + 1) n else ()
+          false
+      | _ ->
+        let _ = wfEmitStmt e tailStmt
+        let _ = if tailIdx + 1 < n then wfEmitStmts e stmts (tailIdx + 1) n else ()
+        false
+
+fn wfEmitMatchArmsTail : WasmFastEmit -> List @mir.MirMatchArm -> Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn wfEmitMatchArmsTail e arms i n scrut dst doneD =
+  if i >= n then ()
+  else
+    let arm = @wcore.mirListItem arms i
+    let _ = wfEmitMatchCond e arm.cond scrut
+    let _ = @wcore.ifEmpty e.fb
+    let _ = wfEmitMatchBinds e arm.binds 0 (@list.len arm.binds) scrut
+    let _ = @mutableMap.clear e.constInts
+    let didRet = wfEmitStmtsTail e arm.body arm.resultVal
+    let _ =
+      if not didRet then
+        let _ = wfCopyRetained e dst arm.resultVal
+        @wcore.brTo e.fb doneD
+      else ()
+    let _ = @wcore.endOp e.fb
+    wfEmitMatchArmsTail e arms (i + 1) n scrut dst doneD
+
+fn wfAllocLocals : @wcore.FuncBuf -> List @mir.MirValTy -> List Int -> List Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn wfAllocLocals fb ltys bp paramLocs i n out =
+  if i >= n then ()
+  else
+    let b = fastBorrowedAt bp i
+    let _ =
+      if b >= 0 then
+        @mutableArray.push out (@wcore.mirListItem paramLocs b)
+      else
+        let lt = @wcore.mirListItem ltys i
+        match lt with
+          | @mir.MvSimd sty -> @mutableArray.push out (@wcore.allocConsecV128 fb (@simd_opt.simdChunkCount sty))
+          | _ -> @mutableArray.push out (@wcore.addLocal fb (fastValWasmTy lt))
+    wfAllocLocals fb ltys bp paramLocs (i + 1) n out
+
+fn wfAllocTailArgs : @wcore.FuncBuf -> List @mir.MirValTy -> List Bool -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn wfAllocTailArgs fb ptys inv i n out =
+  if i >= n then ()
+  else
+    let _ =
+      if fastBoolAt inv i then
+        @mutableArray.push out (-1)
+      else
+        let pt = @wcore.mirListItem ptys i
+        match pt with
+          | @mir.MvSimd sty -> @mutableArray.push out (@wcore.allocConsecV128 fb (@simd_opt.simdChunkCount sty))
+          | _ -> @mutableArray.push out (@wcore.addLocal fb (fastValWasmTy pt))
+    wfAllocTailArgs fb ptys inv (i + 1) n out
+
+fn wfReleaseObjLocals : @wcore.FuncBuf -> @wcore.WasmRt -> List @mir.MirValTy -> List Int -> MutableArray Int -> Int -> Int -> Int -> Unit with { Mut }
+fn wfReleaseObjLocals fb rt ltys bp vLoc tmpI64 i n =
+  if i >= n then ()
+  else
+    let _ =
+      if fastBorrowedAt bp i >= 0 then ()
+      else
+        match @wcore.mirListItem ltys i with
+          | @mir.MvObj -> emitFastReleaseObj fb rt (@wcore.emitterSlot vLoc i) tmpI64
+          | @mir.MvVal ->
+            let l = @wcore.emitterSlot vLoc i
+            let _ = @wcore.localGet fb l
+            let _ = @wcore.i32Load fb 2 0
+            let _ = @wcore.localGet fb l
+            let _ = @wcore.i64Load fb 3 8
+            @wcore.callFn fb rt.release
+          | _ -> ()
+    wfReleaseObjLocals fb rt ltys bp vLoc tmpI64 (i + 1) n
+
+fn wfCountValLocals : List @mir.MirValTy -> Int -> Int -> Int -> Int
+fn wfCountValLocals ltys i n acc =
+  if i >= n then acc
+  else
+    let next = if isMvVal (@wcore.mirListItem ltys i) then acc + 1 else acc
+    wfCountValLocals ltys (i + 1) n next
+
+fn wfMaxScratchArgs : List @mir.MirStmt -> Int -> Int -> Int -> Int
+fn wfMaxScratchArgs stmts lo hi cur =
+  if lo >= hi then cur
+  else if hi - lo == 1 then
+    match @wcore.mirListItem stmts lo with
+      | @mir.MMakeBox _ _ _ fs -> if @list.len fs > cur then @list.len fs else cur
+      | @mir.MMakeList _ es -> if @list.len es > cur then @list.len es else cur
+      | @mir.MIf _ tb eb _ _ _ ->
+        let c1 = wfMaxScratchArgs tb 0 (@list.len tb) cur
+        wfMaxScratchArgs eb 0 (@list.len eb) c1
+      | @mir.MMatch _ arms _ -> wfMaxScratchArms arms 0 (@list.len arms) cur
+      | _ -> cur
+  else
+    let mid = lo + (hi - lo) / 2
+    let c1 = wfMaxScratchArgs stmts lo mid cur
+    wfMaxScratchArgs stmts mid hi c1
+
+fn wfMaxScratchArms : List @mir.MirMatchArm -> Int -> Int -> Int -> Int
+fn wfMaxScratchArms arms i n cur =
+  if i >= n then cur
+  else
+    let c1 = wfMaxScratchArgs (@wcore.mirListItem arms i).body 0 (@list.len (@wcore.mirListItem arms i).body) cur
+    wfMaxScratchArms arms (i + 1) n c1
+
+pub fn fastFnDirectNeedsFrame : @mir.MirFn -> @mir.MirFnFastMeta -> Bool
+pub fn fastFnDirectNeedsFrame f fm =
+  let valCount = wfCountValLocals fm.localTys 0 (@list.len fm.localTys) 0
+  valCount > 0 || scanNeedsFrameStmts f.body fm.localTys 0 (@list.len f.body)
+
+pub fn emitFastWasmFnMode : @wcore.WasmRt -> @wcore.StrInterner -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Bool -> @mir.MirFn -> @mir.MirFnFastMeta -> @wcore.FuncBuf with { Mut }
+pub fn emitFastWasmFnMode rt si fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx noSafepoint f fm =
+  let hasCtx = not noSafepoint || @mutableMap.has fastPureNeedsCtx f.symbol
+  let paramBase = if hasCtx then 1 else 0
+  let paramLocs = wfBuildParamLocs fm.paramTys paramBase 0 (@list.len fm.paramTys) (@mutableArray.new ())
+  let totalParamSlots = wfCountParamSlots fm.paramTys 0 (@list.len fm.paramTys) 0
+  let totalParams = paramBase + totalParamSlots
+  let fb = @wcore.newFuncBuf totalParams
+  let i32 = @wcore.vtI32 ()
+  let i64 = @wcore.vtI64 ()
+  let framePtr = @wcore.addLocal fb i32
+  let simdScratch = @wcore.addLocal fb i32
+  let tmpI32 = @wcore.addLocal fb i32
+  let tmpI32b = @wcore.addLocal fb i32
+  let tmpI64 = @wcore.addLocal fb i64
+  let tmpI64b = @wcore.addLocal fb i64
+  let retTmp =
+    match fm.retTy with
+      | @mir.MvSimd rsty -> @wcore.allocConsecV128 fb (@simd_opt.simdChunkCount rsty)
+      | _ -> @wcore.addLocal fb (fastValWasmTy fm.retTy)
+  let vLoc = @mutableArray.new ()
+  let _ = wfAllocLocals fb fm.localTys fm.borrowedParam paramLocs 0 (@list.len fm.localTys) vLoc
+  let valCount = wfCountValLocals fm.localTys 0 (@list.len fm.localTys) 0
+  let hasFrame = valCount > 0 || scanNeedsFrameStmts f.body fm.localTys 0 (@list.len f.body)
+  let hasOwnedObjLocals = fastAnyOwnedObjOrVal fm.localTys fm.borrowedParam 0 (@list.len fm.localTys)
+  let useSelfLoop = wfHasSelfTailCall f.symbol f.body f.retLocal
+  let varObjParams = wfBuildVariantObjParams fm.paramTys fm.invariantObjParams useSelfLoop 0 (@list.len fm.paramTys) (@mutableArray.new ())
+  let hasVarObj = fastAnyBool varObjParams 0 (@list.len varObjParams)
+  let needsCleanup = hasOwnedObjLocals || hasVarObj
+  let tailArgLocs = @mutableArray.new ()
+  let _ = if useSelfLoop && needsCleanup then wfAllocTailArgs fb fm.paramTys fm.invariantObjParams 0 (@list.len fm.paramTys) tailArgLocs else ()
+  let maxScratch = if hasFrame then wfMaxScratchArgs f.body 0 (@list.len f.body) 0 else 0
+  let simdScratchOff = if hasFrame then ((16 + maxScratch * 16 + valCount * 16 + 15) / 16) * 16 else 0
+  let frameSize = if hasFrame then simdScratchOff + 256 else 0
+  let _ =
+    if hasFrame then
+      let _ = @wcore.localGet fb 0
+      let _ = @wcore.i32Load fb 2 16
+      let _ = @wcore.localSet fb framePtr
+      let _ = @wcore.guardFiberFrame fb framePtr frameSize
+      let _ = @wcore.localGet fb 0
+      let _ = @wcore.localGet fb framePtr
+      let _ = @wcore.i32Const fb frameSize
+      let _ = @wcore.op fb 106
+      let _ = @wcore.i32Store fb 2 16
+      let _ = @wcore.localGet fb framePtr
+      let _ = @wcore.i32Const fb simdScratchOff
+      let _ = @wcore.op fb 106
+      let _ = @wcore.localSet fb simdScratch
+      let offRef = @ref.new (16 + maxScratch * 16)
+      let _ = wfInitFramePtrs fb fm.localTys vLoc framePtr 0 (@list.len fm.localTys) offRef
+      ()
+    else ()
+  let _ = if hasVarObj then wfRetainVariantParams fb rt varObjParams paramLocs 0 (@list.len varObjParams) else ()
+  let errTag = if fm.fallible then @wcore.addLocal fb i32 else (-1)
+  let errPayload = if fm.fallible then @wcore.addLocal fb i64 else (-1)
+  let _ =
+    if fm.fallible then
+      let _ = @wcore.i32Const fb (-1)
+      @wcore.localSet fb errTag
+    else ()
+  let cleanupDepth = @wcore.blockEmpty fb
+  let tailLoopDepth = if useSelfLoop then @wcore.loopEmpty fb else (-1)
+  let tailBackedgeDepth = if useSelfLoop && needsCleanup then @wcore.blockEmpty fb else (-1)
+  let em = WasmFastEmit {
+    fb = fb, rt = rt, si = si, fm = fm, fastFns = fastFns, fastFnIdx = fastFnIdx,
+    fastPureFnIdx = fastPureFnIdx, fastPureNeedsCtx = fastPureNeedsCtx,
+    noSafepoint = noSafepoint, paramBase = paramBase, paramLocs = paramLocs,
+    hasFrame = hasFrame, needsCleanup = needsCleanup,
+    invariantObjParams = fm.invariantObjParams, variantObjParams = varObjParams,
+    tailArgLocs = tailArgLocs, framePtr = framePtr, simdScratch = simdScratch,
+    tmpI32 = tmpI32, tmpI32b = tmpI32b, tmpI64 = tmpI64, tmpI64b = tmpI64b,
+    errTag = errTag, errPayload = errPayload,
+    retTmp = retTmp, vLoc = vLoc, cleanupDepth = cleanupDepth,
+    fnSym = f.symbol, tailLoopDepth = tailLoopDepth, tailBackedgeDepth = tailBackedgeDepth,
+    constInts = @mutableMap.new ()
+  }
+  let alreadyRet =
+    if useSelfLoop || (not hasFrame && not needsCleanup) then
+      wfEmitStmtsTail em f.body f.retLocal
+    else
+      let _ = wfEmitStmts em f.body 0 (@list.len f.body)
+      false
+  let _ =
+    if not alreadyRet then
+      let _ =
+        match fm.retTy with
+          | @mir.MvUnit -> ()
+          | @mir.MvSimd rsty ->
+            @wcore.simdEmitCopyChunks fb retTmp (wfLoc em f.retLocal) (@simd_opt.simdChunkCount rsty)
+          | @mir.MvObj ->
+            let _ = wfPushAsI32 em f.retLocal
+            let _ = @wcore.localSet fb retTmp
+            if wfIsBorrowed em f.retLocal then ()
+            else
+              match wfTy em f.retLocal with
+                | @mir.MvObj ->
+                  let _ = @wcore.i32Const fb 0
+                  @wcore.localSet fb (wfLoc em f.retLocal)
+                | @mir.MvVal ->
+                  let rl = wfLoc em f.retLocal
+                  let _ = @wcore.localGet fb rl
+                  let _ = @wcore.i32Const fb 0
+                  let _ = @wcore.i32Store fb 2 0
+                  let _ = @wcore.localGet fb rl
+                  let _ = @wcore.i64Const fb 0
+                  @wcore.i64Store fb 3 8
+                | _ -> ()
+          | @mir.MvInt ->
+            let _ = wfPushAsI64 em f.retLocal
+            @wcore.localSet fb retTmp
+          | @mir.MvU64 ->
+            let _ = wfPushAsI64 em f.retLocal
+            @wcore.localSet fb retTmp
+          | @mir.MvF32 ->
+            let _ = wfPushAsF32 em f.retLocal
+            @wcore.localSet fb retTmp
+          | @mir.MvF64 ->
+            let _ = wfPushAsF64 em f.retLocal
+            @wcore.localSet fb retTmp
+          | _ ->
+            let _ = wfPushAsI32 em f.retLocal
+            @wcore.localSet fb retTmp
+      if useSelfLoop && needsCleanup then @wcore.brTo fb cleanupDepth else ()
+    else ()
+  let _ =
+    if useSelfLoop && needsCleanup then
+      let _ = @wcore.endOp fb
+      let _ = wfResetOwnedLocals em 0 (@list.len fm.localTys)
+      let _ = wfReleaseVariantParams fb rt varObjParams paramLocs tmpI64 0 (@list.len fm.paramTys)
+      let _ = wfCopyTailArgsToParams em 0 (@list.len fm.paramTys)
+      @wcore.brTo fb tailLoopDepth
+    else ()
+  let _ = if useSelfLoop then @wcore.endOp fb else ()
+  let _ = @wcore.endOp fb
+  let _ = if hasOwnedObjLocals then wfReleaseObjLocals fb rt fm.localTys fm.borrowedParam vLoc tmpI64 0 (@list.len fm.localTys) else ()
+  let _ = if hasVarObj then wfReleaseVariantParams fb rt varObjParams paramLocs tmpI64 0 (@list.len varObjParams) else ()
+  let _ =
+    if hasFrame then
+      let _ = @wcore.localGet fb 0
+      let _ = @wcore.localGet fb framePtr
+      @wcore.i32Store fb 2 16
+    else ()
+  let _ =
+    match fm.retTy with
+      | @mir.MvUnit -> ()
+      | @mir.MvSimd rsty -> @wcore.pushSimdChunks fb retTmp 0 (@simd_opt.simdChunkCount rsty)
+      | _ -> @wcore.localGet fb retTmp
+  let _ =
+    if fm.fallible then
+      let _ = @wcore.localGet fb errTag
+      @wcore.localGet fb errPayload
+    else ()
+  fb
+
+fn wfCountParamSlots : List @mir.MirValTy -> Int -> Int -> Int -> Int with { Mut }
+fn wfCountParamSlots ptys i n acc =
+  if i >= n then acc
+  else wfCountParamSlots ptys (i + 1) n (acc + fastValSlotCount (@wcore.mirListItem ptys i))
+
+pub fn emitFastWasmFn : @wcore.WasmRt -> @wcore.StrInterner -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> @mir.MirFn -> @mir.MirFnFastMeta -> @wcore.FuncBuf with { Mut }
+pub fn emitFastWasmFn rt si fastFns fastFnIdx f fm =
+  emitFastWasmFnMode rt si fastFns fastFnIdx fastFnIdx (@mutableMap.new ()) false f fm
+
+fn wfInitFramePtrs : @wcore.FuncBuf -> List @mir.MirValTy -> MutableArray Int -> Int -> Int -> Int -> Ref -> Unit with { Mut }
+fn wfInitFramePtrs fb ltys vLoc framePtr i n offRef =
+  if i >= n then ()
+  else
+    let _ =
+      match @wcore.mirListItem ltys i with
+        | @mir.MvVal ->
+          let off = @ref.get offRef
+          let _ = @ref.set offRef (off + 16)
+          let l = @wcore.emitterSlot vLoc i
+          let _ = @wcore.localGet fb framePtr
+          let _ = @wcore.i32Const fb off
+          let _ = @wcore.op fb 106
+          let _ = @wcore.localTee fb l
+          let _ = @wcore.i32Const fb 0
+          let _ = @wcore.i32Store fb 2 0
+          let _ = @wcore.localGet fb l
+          let _ = @wcore.i64Const fb 0
+          @wcore.i64Store fb 3 8
+        | _ -> ()
+    wfInitFramePtrs fb ltys vLoc framePtr (i + 1) n offRef
+
+pub fn emitFastWasmWrapper : @wcore.WasmRt -> Int -> Int -> @mir.MirFn -> @mir.MirFnFastMeta -> @wcore.FuncBuf with { Mut }
+pub fn emitFastWasmWrapper rt fastIdx pureIdx f fm =
+  let totalParams = 2 + f.paramCount * 2 + 1
+  let outParam = totalParams - 1
+  let fb = @wcore.newFuncBuf totalParams
+  let tmpI32 = @wcore.addLocal fb (@wcore.vtI32 ())
+  let tmpI64 = @wcore.addLocal fb (@wcore.vtI64 ())
+  match fm.retTy with
+    | @mir.MvSimd rsty ->
+      let rk = @simd_opt.simdChunkCount rsty
+      let retBase = @wcore.allocConsecV128 fb rk
+      let fp = @wcore.addLocal fb (@wcore.vtI32 ())
+      let _ =
+        if pureIdx >= 0 then
+          let _ = @wcore.globalGet fb rt.gNeedSafepoint
+          let _ = @wcore.op fb 69
+          let _ = @wcore.ifEmpty fb
+          let _ = pushWrapperUnboxedArgs fb rt fm.paramTys tmpI32 0 (@list.len fm.paramTys)
+          let _ = @wcore.callFn fb pureIdx
+          let _ = @wcore.popSimdChunksRev fb retBase (rk - 1)
+          let _ = @wcore.elseOp fb
+          let _ = @wcore.localGet fb 0
+          let _ = pushWrapperUnboxedArgs fb rt fm.paramTys tmpI32 0 (@list.len fm.paramTys)
+          let _ = @wcore.callFn fb fastIdx
+          let _ = @wcore.popSimdChunksRev fb retBase (rk - 1)
+          @wcore.endOp fb
+        else
+          let _ = @wcore.localGet fb 0
+          let _ = pushWrapperUnboxedArgs fb rt fm.paramTys tmpI32 0 (@list.len fm.paramTys)
+          let _ = @wcore.callFn fb fastIdx
+          let _ = if fm.fallible then wfWrapperError fb outParam tmpI32 tmpI64 else ()
+          @wcore.popSimdChunksRev fb retBase (rk - 1)
+      let _ = @wcore.localGet fb 0
+      let _ = @wcore.i32Load fb 2 4
+      let _ = @wcore.ifEmpty fb
+      let _ = @wcore.i32Const fb 2
+      let _ = @wcore.retOp fb
+      let _ = @wcore.endOp fb
+      let _ = @wcore.localGet fb 0
+      let _ = @wcore.i32Load fb 2 16
+      let _ = @wcore.localSet fb fp
+      let _ = @wcore.guardFiberFrame fb fp 64
+      let _ = @wcore.localGet fb 0
+      let _ = @wcore.localGet fb fp
+      let _ = @wcore.i32Const fb 64
+      let _ = @wcore.op fb 106
+      let _ = @wcore.i32Store fb 2 16
+      let _ = @wcore.simdEmitStoreChunks fb rsty fp retBase false
+      let _ = @wcore.i32Const fb (@simd_opt.simdElemCode rsty.elem)
+      let _ = @wcore.i32Const fb rsty.lanes
+      let _ = @wcore.localGet fb fp
+      let _ = @wcore.i32Const fb (@simd_opt.simdTotalBytes rsty)
+      let _ = @wcore.callFn fb rt.simdBoxAlloc
+      let _ = @wcore.localSet fb tmpI32
+      let _ = @wcore.localGet fb 0
+      let _ = @wcore.localGet fb fp
+      let _ = @wcore.i32Store fb 2 16
+      let _ = @wcore.localGet fb outParam
+      let _ = @wcore.i32Const fb 3
+      let _ = @wcore.i32Store fb 2 0
+      let _ = @wcore.localGet fb outParam
+      let _ = @wcore.localGet fb tmpI32
+      let _ = @wcore.op fb 173
+      let _ = @wcore.i64Store fb 3 8
+      let _ = @wcore.i32Const fb 0
+      fb
+    | _ ->
+      let _ =
+        if pureIdx >= 0 then
+          let _ = @wcore.globalGet fb rt.gNeedSafepoint
+          let _ = @wcore.op fb 69
+          let _ =
+            match fm.retTy with
+              | @mir.MvUnit -> @wcore.ifEmpty fb
+              | @mir.MvInt -> @wcore.ifI64 fb
+              | @mir.MvU64 -> @wcore.ifI64 fb
+              | @mir.MvF32 -> @wcore.ifValType fb (@wcore.vtF32 ())
+              | @mir.MvF64 -> @wcore.ifValType fb (@wcore.vtF64 ())
+              | _ -> @wcore.ifI32 fb
+          let _ = pushWrapperUnboxedArgs fb rt fm.paramTys tmpI32 0 (@list.len fm.paramTys)
+          let _ = @wcore.callFn fb pureIdx
+          let _ = @wcore.elseOp fb
+          let _ = @wcore.localGet fb 0
+          let _ = pushWrapperUnboxedArgs fb rt fm.paramTys tmpI32 0 (@list.len fm.paramTys)
+          let _ = @wcore.callFn fb fastIdx
+          @wcore.endOp fb
+        else
+          let _ = @wcore.localGet fb 0
+          let _ = pushWrapperUnboxedArgs fb rt fm.paramTys tmpI32 0 (@list.len fm.paramTys)
+          let _ = @wcore.callFn fb fastIdx
+          if fm.fallible then wfWrapperError fb outParam tmpI32 tmpI64 else ()
+      let _ =
+        match fm.retTy with
+          | @mir.MvUnit ->
+            let _ = @wcore.localGet fb 0
+            let _ = @wcore.i32Load fb 2 4
+            let _ = @wcore.ifEmpty fb
+            let _ = @wcore.i32Const fb 2
+            let _ = @wcore.retOp fb
+            let _ = @wcore.endOp fb
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.i32Const fb 0
+            let _ = @wcore.i32Store fb 2 0
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.i64Const fb 0
+            @wcore.i64Store fb 3 8
+          | @mir.MvObj ->
+            let _ = @wcore.localSet fb tmpI32
+            let _ = @wcore.localGet fb 0
+            let _ = @wcore.i32Load fb 2 4
+            let _ = @wcore.ifEmpty fb
+            let _ = emitFastReleaseObj fb rt tmpI32 tmpI64
+            let _ = @wcore.i32Const fb 2
+            let _ = @wcore.retOp fb
+            let _ = @wcore.endOp fb
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.i32Const fb 3
+            let _ = @wcore.i32Store fb 2 0
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.localGet fb tmpI32
+            let _ = @wcore.op fb 173
+            @wcore.i64Store fb 3 8
+          | @mir.MvInt ->
+            let _ = @wcore.localSet fb tmpI64
+            let _ = @wcore.localGet fb 0
+            let _ = @wcore.i32Load fb 2 4
+            let _ = @wcore.ifEmpty fb
+            let _ = @wcore.i32Const fb 2
+            let _ = @wcore.retOp fb
+            let _ = @wcore.endOp fb
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.i32Const fb 1
+            let _ = @wcore.i32Store fb 2 0
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.localGet fb tmpI64
+            @wcore.i64Store fb 3 8
+          | @mir.MvU64 ->
+            let _ = @wcore.localSet fb tmpI64
+            let _ = @wcore.localGet fb 0
+            let _ = @wcore.i32Load fb 2 4
+            let _ = @wcore.ifEmpty fb
+            let _ = @wcore.i32Const fb 2
+            let _ = @wcore.retOp fb
+            let _ = @wcore.endOp fb
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.i32Const fb 6
+            let _ = @wcore.i32Store fb 2 0
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.localGet fb tmpI64
+            @wcore.i64Store fb 3 8
+          | @mir.MvF32 ->
+            let _ = @wcore.op fb 188
+            let _ = @wcore.op fb 173
+            let _ = @wcore.localSet fb tmpI64
+            let _ = @wcore.localGet fb 0
+            let _ = @wcore.i32Load fb 2 4
+            let _ = @wcore.ifEmpty fb
+            let _ = @wcore.i32Const fb 2
+            let _ = @wcore.retOp fb
+            let _ = @wcore.endOp fb
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.i32Const fb 5
+            let _ = @wcore.i32Store fb 2 0
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.localGet fb tmpI64
+            @wcore.i64Store fb 3 8
+          | @mir.MvF64 ->
+            let _ = @wcore.op fb 189
+            let _ = @wcore.localSet fb tmpI64
+            let _ = @wcore.localGet fb 0
+            let _ = @wcore.i32Load fb 2 4
+            let _ = @wcore.ifEmpty fb
+            let _ = @wcore.i32Const fb 2
+            let _ = @wcore.retOp fb
+            let _ = @wcore.endOp fb
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.i32Const fb 4
+            let _ = @wcore.i32Store fb 2 0
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.localGet fb tmpI64
+            @wcore.i64Store fb 3 8
+          | @mir.MvI8 ->
+            let _ = @wcore.localSet fb tmpI32
+            let _ = @wcore.localGet fb 0
+            let _ = @wcore.i32Load fb 2 4
+            let _ = @wcore.ifEmpty fb
+            let _ = @wcore.i32Const fb 2
+            let _ = @wcore.retOp fb
+            let _ = @wcore.endOp fb
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.i32Const fb 1
+            let _ = @wcore.i32Store fb 2 0
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.localGet fb tmpI32
+            let _ = @wcore.op fb 172
+            @wcore.i64Store fb 3 8
+          | @mir.MvI16 ->
+            let _ = @wcore.localSet fb tmpI32
+            let _ = @wcore.localGet fb 0
+            let _ = @wcore.i32Load fb 2 4
+            let _ = @wcore.ifEmpty fb
+            let _ = @wcore.i32Const fb 2
+            let _ = @wcore.retOp fb
+            let _ = @wcore.endOp fb
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.i32Const fb 1
+            let _ = @wcore.i32Store fb 2 0
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.localGet fb tmpI32
+            let _ = @wcore.op fb 172
+            @wcore.i64Store fb 3 8
+          | @mir.MvI32 ->
+            let _ = @wcore.localSet fb tmpI32
+            let _ = @wcore.localGet fb 0
+            let _ = @wcore.i32Load fb 2 4
+            let _ = @wcore.ifEmpty fb
+            let _ = @wcore.i32Const fb 2
+            let _ = @wcore.retOp fb
+            let _ = @wcore.endOp fb
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.i32Const fb 1
+            let _ = @wcore.i32Store fb 2 0
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.localGet fb tmpI32
+            let _ = @wcore.op fb 172
+            @wcore.i64Store fb 3 8
+          | @mir.MvU8 ->
+            let _ = @wcore.localSet fb tmpI32
+            let _ = @wcore.localGet fb 0
+            let _ = @wcore.i32Load fb 2 4
+            let _ = @wcore.ifEmpty fb
+            let _ = @wcore.i32Const fb 2
+            let _ = @wcore.retOp fb
+            let _ = @wcore.endOp fb
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.i32Const fb 6
+            let _ = @wcore.i32Store fb 2 0
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.localGet fb tmpI32
+            let _ = @wcore.op fb 173
+            @wcore.i64Store fb 3 8
+          | @mir.MvU16 ->
+            let _ = @wcore.localSet fb tmpI32
+            let _ = @wcore.localGet fb 0
+            let _ = @wcore.i32Load fb 2 4
+            let _ = @wcore.ifEmpty fb
+            let _ = @wcore.i32Const fb 2
+            let _ = @wcore.retOp fb
+            let _ = @wcore.endOp fb
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.i32Const fb 6
+            let _ = @wcore.i32Store fb 2 0
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.localGet fb tmpI32
+            let _ = @wcore.op fb 173
+            @wcore.i64Store fb 3 8
+          | @mir.MvU32 ->
+            let _ = @wcore.localSet fb tmpI32
+            let _ = @wcore.localGet fb 0
+            let _ = @wcore.i32Load fb 2 4
+            let _ = @wcore.ifEmpty fb
+            let _ = @wcore.i32Const fb 2
+            let _ = @wcore.retOp fb
+            let _ = @wcore.endOp fb
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.i32Const fb 6
+            let _ = @wcore.i32Store fb 2 0
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.localGet fb tmpI32
+            let _ = @wcore.op fb 173
+            @wcore.i64Store fb 3 8
+          | _ ->
+            let _ = @wcore.localSet fb tmpI32
+            let _ = @wcore.localGet fb 0
+            let _ = @wcore.i32Load fb 2 4
+            let _ = @wcore.ifEmpty fb
+            let _ = @wcore.i32Const fb 2
+            let _ = @wcore.retOp fb
+            let _ = @wcore.endOp fb
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.i32Const fb 2
+            let _ = @wcore.i32Store fb 2 0
+            let _ = @wcore.localGet fb outParam
+            let _ = @wcore.localGet fb tmpI32
+            let _ = @wcore.op fb 173
+            @wcore.i64Store fb 3 8
+      let _ = @wcore.i32Const fb 0
+      fb
+
+fn pushWrapperUnboxedArgs : @wcore.FuncBuf -> @wcore.WasmRt -> List @mir.MirValTy -> Int -> Int -> Int -> Unit with { Mut }
+fn pushWrapperUnboxedArgs fb rt ptys tmpI32 i n =
+  if i >= n then ()
+  else
+    let _ =
+      match @wcore.mirListItem ptys i with
+        | @mir.MvInt -> @wcore.localGet fb (2 + i * 2 + 1)
+        | @mir.MvU64 -> @wcore.localGet fb (2 + i * 2 + 1)
+        | @mir.MvF32 ->
+          let _ = @wcore.localGet fb (2 + i * 2 + 1)
+          let _ = @wcore.op fb 167
+          @wcore.op fb 190
+        | @mir.MvF64 ->
+          let _ = @wcore.localGet fb (2 + i * 2 + 1)
+          @wcore.op fb 191
+        | @mir.MvSimd sty ->
+          let k = @simd_opt.simdChunkCount sty
+          let tmpBase = @wcore.allocConsecV128 fb k
+          let _ = @wcore.localGet fb (2 + i * 2)
+          let _ = @wcore.localGet fb (2 + i * 2 + 1)
+          let _ = @wcore.i32Const fb (@simd_opt.simdElemCode sty.elem)
+          let _ = @wcore.i32Const fb sty.lanes
+          let _ = @wcore.i32Const fb (@simd_opt.simdTotalBytes sty)
+          let _ = @wcore.callFn fb rt.simdUnboxPtr
+          let _ = @wcore.localSet fb tmpI32
+          let _ = @wcore.simdEmitLoadChunks fb sty tmpI32 tmpBase false
+          @wcore.pushSimdChunks fb tmpBase 0 k
+        | _ ->
+          let _ = @wcore.localGet fb (2 + i * 2 + 1)
+          @wcore.op fb 167
+    pushWrapperUnboxedArgs fb rt ptys tmpI32 (i + 1) n

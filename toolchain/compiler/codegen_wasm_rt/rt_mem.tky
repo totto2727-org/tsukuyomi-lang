@@ -1,0 +1,1700 @@
+-- In-Wasm linear memory runtime: allocator, Perceus RC, IBSL v1 Slab,
+-- Box/List/String/Closure/Layer/Ref, Scope, Schedule, Sync, and safepoints.
+
+pub fn declareRt : @wcore.WasmMod -> Int -> @wcore.WasmStdlibFeatures -> Bool -> @wcore.WasmRt with { Mut }
+pub fn declareRt m heapBase feat rtStats =
+  declareRuntime m heapBase feat rtStats false false
+
+pub fn declareRuntime : @wcore.WasmMod -> Int -> @wcore.WasmStdlibFeatures -> Bool -> Bool -> Bool -> @wcore.WasmRt with { Mut }
+pub fn declareRuntime m heapBase feat rtStats shared cmLibrary =
+  let host = if shared then "adapter" else "tky_host"
+  let i32 = @wcore.vtI32 ()
+  let i64 = @wcore.vtI64 ()
+  let gHeap = @wcore.addGlobalI32 m true heapBase
+  let gFree = @wcore.addGlobalI32 m true 0
+  let gFuel = @wcore.addGlobalI32 m true 1048576
+  let gActiveFibers = @wcore.addGlobalI32 m true 0
+  let gNeedSafepoint = @wcore.addGlobalI32 m true 0
+  let gFree24 = @wcore.addGlobalI32 m true 0
+  let gFree40 = @wcore.addGlobalI32 m true 0
+  let gFree56 = @wcore.addGlobalI32 m true 0
+  let gFree72 = @wcore.addGlobalI32 m true 0
+  let gFree96 = @wcore.addGlobalI32 m true 0
+  let gFree128 = @wcore.addGlobalI32 m true 0
+  let gLive = @wcore.addGlobalI64 m true 0
+  let gCowReuses = @wcore.addGlobalI64 m true 0
+  let closTypeIdx = @wcore.internType m [i32, i32, i32, i32, i32, i32] [i32]
+
+  -- Always-present host imports (omitted in pure wasm-cm library mode)
+  let hostPrintln = if cmLibrary then (-1) else @wcore.addImportFunc m host "io_println" [i32, i32] []
+  let hostNowMs = if cmLibrary then (-1) else @wcore.addImportFunc m host "clock_now_ms" [] [i64]
+  let hostSleepMs = if cmLibrary then (-1) else @wcore.addImportFunc m host "clock_sleep_ms" [i32, i64] []
+  let hostSafepointYield = if cmLibrary then (-1) else @wcore.addImportFunc m host "safepoint_yield" [i32] []
+  let hostFiberFork = if cmLibrary then (-1) else @wcore.addImportFunc m host "fiber_fork" [i32, i32, i32, i64, i32] [i32]
+  let hostFiberJoin = if cmLibrary then (-1) else @wcore.addImportFunc m host "fiber_join" [i32, i32, i64, i32] [i32]
+  let hostFiberZip = if cmLibrary then (-1) else @wcore.addImportFunc m host "fiber_zip" [i32, i32, i32, i64, i32, i64, i32] [i32]
+  let hostFiberAll = if cmLibrary then (-1) else @wcore.addImportFunc m host "fiber_all" [i32, i32, i32, i64, i32] [i32]
+  let hostFiberHandleDrop = if cmLibrary || not feat.usesFiber then (-1) else @wcore.addImportFunc m host "fiber_handle_drop" [i32] []
+  let hostCallJsClosure = if cmLibrary then (-1) else @wcore.addImportFunc m host "call_js_closure" [i32, i32, i32, i32, i32, i32] [i32]
+  let hostAssertFail = if cmLibrary then (-1) else @wcore.addImportFunc m host "assert_fail" [i32, i32, i64, i32, i64] []
+
+  -- Conditional host imports
+  let hostIoPrint = if feat.usesStdio then @wcore.addImportFunc m host "io_print" [i32, i32] [] else (-1)
+  let hostIoEprintln = if feat.usesStdio then @wcore.addImportFunc m host "io_eprintln" [i32, i32] [] else (-1)
+  let hostIoReadLine = if feat.usesStdio then @wcore.addImportFunc m host "io_read_line" [i32] [i32] else (-1)
+  let hostIoReadBytes = if feat.usesStdio then @wcore.addImportFunc m host "io_read_bytes" [i64, i32] [i32] else (-1)
+  let hostIoReadStdinBytes = if feat.usesStdio then @wcore.addImportFunc m host "io_read_stdin_bytes" [i32] [i32] else (-1)
+  let hostIoIsTty = if feat.usesStdio then @wcore.addImportFunc m host "io_is_tty" [i64] [i32] else (-1)
+  let hostIoWriteStdoutBytes = if feat.usesStdio then @wcore.addImportFunc m host "io_write_stdout_bytes" [i32] [] else (-1)
+
+  let hostFsReadFile = if feat.usesFs then @wcore.addImportFunc m host "fs_read_file" [i32, i32, i32] [i32] else (-1)
+  let hostFsWriteFile = if feat.usesFs then @wcore.addImportFunc m host "fs_write_file" [i32, i32, i32, i32, i32] [i32] else (-1)
+  let hostFsWriteBuffer = if feat.usesFs then @wcore.addImportFunc m host "fs_write_buffer" [i32, i32, i32, i32] [i32] else (-1)
+  let hostFsLstat = if feat.usesFs then @wcore.addImportFunc m host "fs_lstat" [i32, i32] [i32] else (-1)
+  let hostFsStat = if feat.usesFs then @wcore.addImportFunc m host "fs_stat" [i32, i32] [i32] else (-1)
+  let hostFsListDirTypes = if feat.usesFs then @wcore.addImportFunc m host "fs_list_dir_types" [i32, i32, i32] [i32] else (-1)
+  let hostFsReadBytes = if feat.usesFs then @wcore.addImportFunc m host "fs_read_bytes" [i32, i32, i32] [i32] else (-1)
+  let hostFsWriteBytes = if feat.usesFs then @wcore.addImportFunc m host "fs_write_bytes" [i32, i32, i32] [i32] else (-1)
+  let hostFsAppendBytes = if feat.usesFs then @wcore.addImportFunc m host "fs_append_bytes" [i32, i32, i32] [i32] else (-1)
+  let hostFsListDir = if feat.usesFs then @wcore.addImportFunc m host "fs_list_dir" [i32, i32, i32] [i32] else (-1)
+  let hostFsIsDir = if feat.usesFs then @wcore.addImportFunc m host "fs_is_dir" [i32, i32] [i32] else (-1)
+  let hostFsExists = if feat.usesFs then @wcore.addImportFunc m host "fs_exists" [i32, i32] [i32] else (-1)
+  let hostFsMkdirAll = if feat.usesFs then @wcore.addImportFunc m host "fs_mkdir_all" [i32, i32, i32] [i32] else (-1)
+  let hostFsRemoveAll = if feat.usesFs then @wcore.addImportFunc m host "fs_remove_all" [i32, i32, i32] [i32] else (-1)
+  let hostFsReadlink = if feat.usesFs then @wcore.addImportFunc m host "fs_readlink" [i32, i32, i32] [i32] else (-1)
+  let hostFsChmod = if feat.usesFs then @wcore.addImportFunc m host "fs_chmod" [i32, i32, i64, i32] [i32] else (-1)
+  let hostFsMkdtemp = if feat.usesFs then @wcore.addImportFunc m host "fs_mkdtemp" [i32, i32, i32] [i32] else (-1)
+
+  let hostEnvArgs = if feat.usesEnv then @wcore.addImportFunc m host "env_args" [] [i32] else (-1)
+  let hostEnvGetOr = if feat.usesEnv then @wcore.addImportFunc m host "env_get_or" [i32, i32, i32, i64, i32] [] else (-1)
+  let hostEnvEntries = if feat.usesEnv then @wcore.addImportFunc m host "env_entries" [] [i32] else (-1)
+
+  let hostSysRandomBytes = if feat.usesSys then @wcore.addImportFunc m host "sys_random_bytes" [i64, i32] [i32] else (-1)
+  let hostSysUmask = if feat.usesSys then @wcore.addImportFunc m host "sys_umask" [] [i64] else (-1)
+  let hostSysUid = if feat.usesSys then @wcore.addImportFunc m host "sys_uid" [] [i64] else (-1)
+  let hostSysExit = if feat.usesSys then @wcore.addImportFunc m host "sys_exit" [i64] [i32] else (-1)
+
+  let hostProcRun = if feat.usesProc then @wcore.addImportFunc m host "proc_run" [i32, i32, i32, i32] [i32] else (-1)
+  let hostProcCapture = if feat.usesProc then @wcore.addImportFunc m host "proc_capture" [i32, i32, i32, i32] [i32] else (-1)
+  let hostProcSetExitCode = if feat.usesProc then @wcore.addImportFunc m host "proc_set_exit_code" [i64] [] else (-1)
+
+  let hostFiberRace = if feat.usesFiberRace then @wcore.addImportFunc m host "fiber_race" [i32, i32, i32, i64, i32, i64, i32] [i32] else (-1)
+
+  let hostClockTimeout = if feat.usesClockTimeout then @wcore.addImportFunc m host "clock_timeout" [i32, i32, i64, i32, i64, i32] [i32] else (-1)
+
+  let hostSyncHandleDrop = if feat.usesSync then @wcore.addImportFunc m host "sync_handle_drop" [i32, i32] [] else (-1)
+  let hostDeferredMake = if feat.usesSync then @wcore.addImportFunc m host "deferred_make" [] [i32] else (-1)
+  let hostDeferredSucceed = if feat.usesSync then @wcore.addImportFunc m host "deferred_succeed" [i32, i32, i64] [i32] else (-1)
+  let hostDeferredAwait = if feat.usesSync then @wcore.addImportFunc m host "deferred_await" [i32, i32, i32] [i32] else (-1)
+  let hostQueueBounded = if feat.usesSync then @wcore.addImportFunc m host "queue_bounded" [i64] [i32] else (-1)
+  let hostQueueUnbounded = if feat.usesSync then @wcore.addImportFunc m host "queue_unbounded" [] [i32] else (-1)
+  let hostQueueOffer = if feat.usesSync then @wcore.addImportFunc m host "queue_offer" [i32, i32, i32, i64] [i32] else (-1)
+  let hostQueueTake = if feat.usesSync then @wcore.addImportFunc m host "queue_take" [i32, i32, i32] [i32] else (-1)
+  let hostQueueSize = if feat.usesSync then @wcore.addImportFunc m host "queue_size" [i32] [i64] else (-1)
+  let hostSemaphoreMake = if feat.usesSync then @wcore.addImportFunc m host "semaphore_make" [i64] [i32] else (-1)
+  let hostSemaphoreAcquire = if feat.usesSync then @wcore.addImportFunc m host "semaphore_acquire" [i32, i32, i64] [i32] else (-1)
+  let hostSemaphoreRelease = if feat.usesSync then @wcore.addImportFunc m host "semaphore_release" [i32, i64] [] else (-1)
+
+  -- Core runtime defined functions
+  let allocRaw = if shared then @wcore.addImportFunc m "prelude" "allocRaw" [i32, i32] [i32] else @wcore.declareFunc m [i32, i32] [i32]
+  let freeRaw = if shared then @wcore.addImportFunc m "prelude" "freeRaw" [i32] [] else @wcore.declareFunc m [i32] []
+  let memzero = @wcore.declareFunc m [i32, i32] []
+  let memcopy = @wcore.declareFunc m [i32, i32, i32] []
+  let allocObj = @wcore.declareFunc m [i32, i32, i32, i32] [i32]
+  let retain = @wcore.declareFunc m [i32, i64] []
+  let release = @wcore.declareFunc m [i32, i64] []
+  let isUnique = @wcore.declareFunc m [i32, i64] [i32]
+  let objDropSlow = @wcore.declareFunc m [i32] []
+  let liveAllocs = @wcore.declareFunc m [] [i64]
+  let cowReuses = @wcore.declareFunc m [] [i64]
+  let safepoint = @wcore.declareFunc m [i32] [i32]
+  let clampFuel = @wcore.declareFunc m [i32] []
+  let ctxNew = @wcore.declareFunc m [] [i32]
+  let ctxFree = @wcore.declareFunc m [i32] []
+  let envNew = @wcore.declareFunc m [] [i32]
+  let envClone = @wcore.declareFunc m [i32] [i32]
+  let envFree = @wcore.declareFunc m [i32] []
+  let strNew = @wcore.declareFunc m [i32, i32] [i32]
+  let strConcat = @wcore.declareFunc m [i32, i64, i32, i64] [i32]
+  let intToStr = @wcore.declareFunc m [i64] [i32]
+  let u64ToStr = @wcore.declareFunc m [i64] [i32]
+  let valEq = @wcore.declareFunc m [i32, i64, i32, i64] [i32]
+  let boxNew = @wcore.declareFunc m [i32, i32, i32, i32] [i32]
+  let boxTag = @wcore.declareFunc m [i32, i64] [i32]
+  let boxLen = @wcore.declareFunc m [i32, i64] [i32]
+  let boxGet = @wcore.declareFunc m [i32, i64, i32, i32] []
+  let optNone = @wcore.declareFunc m [] [i32]
+  let optSome = @wcore.declareFunc m [i32, i64] [i32]
+  let listGetOpt = @wcore.declareFunc m [i32, i64, i64] [i32]
+  let listGetOr = @wcore.declareFunc m [i32, i64, i64, i32, i64, i32] []
+  let listUnsafeGet = @wcore.declareFunc m [i32, i64, i64, i32] []
+  let closNew = @wcore.declareFunc m [i32, i32, i32] [i32]
+  let closCall = @wcore.declareFunc m [i32, i32, i32, i64, i32, i32, i32] [i32]
+  let layerSingle = @wcore.declareFunc m [i32, i32, i64] [i32]
+  let layerEffect = @wcore.declareFunc m [i32, i32, i64] [i32]
+  let layerScoped = @wcore.declareFunc m [i32, i32, i64, i32, i64, i32, i64] [i32]
+  let layerMerge = @wcore.declareFunc m [i32, i64, i32, i64] [i32]
+  let layerProvide = @wcore.declareFunc m [i32, i32, i32, i64, i32, i64, i32] [i32]
+  let envApplyLayer = @wcore.declareFunc m [i32, i32, i32, i64] []
+  let envGetCapOp = @wcore.declareFunc m [i32, i32, i32, i32] []
+  let slabAlloc = @wcore.declareFunc m [i64] [i32]
+  let slabFromList = @wcore.declareFunc m [i32, i64] [i32]
+  let slabLen = @wcore.declareFunc m [i32, i64] [i64]
+  let slabGet = @wcore.declareFunc m [i32, i64, i64] [i64]
+  let slabGetOpt = @wcore.declareFunc m [i32, i64] [i32]
+  let slabGetOr = @wcore.declareFunc m [i32, i64, i64] [i64]
+  let refNew = @wcore.declareFunc m [i64] [i32]
+  let refGet = @wcore.declareFunc m [i32, i64] [i64]
+  let refSet = @wcore.declareFunc m [i32, i64, i64] []
+  let refInc = @wcore.declareFunc m [i32, i64] [i64]
+  let listMap = @wcore.declareFunc m [i32, i32, i32, i64, i32, i64, i32] [i32]
+  let listFold = @wcore.declareFunc m [i32, i32, i32, i64, i32, i64, i32, i64, i32] [i32]
+  let scopeAcquireRelease = @wcore.declareFunc m [i32, i32, i32, i64, i32, i64, i32, i64, i32] [i32]
+  let scopeEnsuring = @wcore.declareFunc m [i32, i32, i32, i64, i32, i64, i32] [i32]
+  let scopeOnInterrupt = @wcore.declareFunc m [i32, i32, i32, i64, i32, i64, i32] [i32]
+  let scheduleRecurs = @wcore.declareFunc m [i64] [i32]
+  let scheduleSpaced = @wcore.declareFunc m [i64] [i32]
+  let scheduleExponential = @wcore.declareFunc m [i64] [i32]
+  let scheduleMaxRetries = @wcore.declareFunc m [i64, i32, i64] [i32]
+  let scheduleRetry = @wcore.declareFunc m [i32, i32, i32, i64, i32, i64, i32] [i32]
+  let makeSyncHandle = if feat.usesSync then @wcore.declareFunc m [i32, i32] [i32] else (-1)
+  let semaphoreWithPermits = if feat.usesSync then @wcore.declareFunc m [i32, i32, i32, i64, i64, i32, i64, i32] [i32] else (-1)
+  let runThunk = @wcore.declareFunc m [i32, i32, i32, i64, i32] [i32]
+  let makeFiberHandle = @wcore.declareFunc m [i32] [i32]
+  let makeJsClosure = @wcore.declareFunc m [i32] [i32]
+  let testAssertEq = @wcore.declareFunc m [i32, i64, i32, i64] []
+  let testAssertTrue = @wcore.declareFunc m [i32] []
+
+  -- Self-hosting stdlib functions
+  let strLen = @wcore.declareFunc m [i32, i64] [i64]
+  let strByteAt = @wcore.declareFunc m [i32, i64, i64] [i64]
+  let strByteAtOpt = @wcore.declareFunc m [i32, i64, i64] [i32]
+  let strByteAtOr = @wcore.declareFunc m [i32, i64, i64, i64] [i64]
+  let strUnsafeByteAt = @wcore.declareFunc m [i32, i64, i64] [i64]
+  let strSlice = @wcore.declareFunc m [i32, i64, i64, i64] [i32]
+  let strSliceOpt = @wcore.declareFunc m [i32, i64, i64, i64] [i32]
+  let strUnsafeSlice = @wcore.declareFunc m [i32, i64, i64, i64] [i32]
+  let strFromByte = @wcore.declareFunc m [i64] [i32]
+  let strParseInt = @wcore.declareFunc m [i32, i64] [i64]
+  let strParseIntOpt = @wcore.declareFunc m [i32, i64] [i32]
+  let strParseIntOr = @wcore.declareFunc m [i32, i64, i64] [i64]
+  let strUnsafeParseInt = @wcore.declareFunc m [i32, i64] [i64]
+  let f64ParseOpt = @wcore.declareFunc m [i32, i64] [i32]
+  let f64UnsafeParse = @wcore.declareFunc m [i32, i64] [i64]
+  let f32ParseOpt = @wcore.declareFunc m [i32, i64] [i32]
+  let f32UnsafeParse = @wcore.declareFunc m [i32, i64] [i64]
+  let intWrappingShl = @wcore.declareFunc m [i64, i64, i64] [i64]
+  let intWrappingShr = @wcore.declareFunc m [i64, i64, i64] [i64]
+  let intUnsafeDiv = @wcore.declareFunc m [i64, i64, i64] [i64]
+  let intUnsafeMod = @wcore.declareFunc m [i64, i64, i64] [i64]
+  let strContains = @wcore.declareFunc m [i32, i64, i32, i64] [i32]
+  let strStartsWith = @wcore.declareFunc m [i32, i64, i32, i64] [i32]
+  let strEndsWith = @wcore.declareFunc m [i32, i64, i32, i64] [i32]
+  let strTrim = @wcore.declareFunc m [i32, i64] [i32]
+  let strSplit = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i32, i64] [i32] else (-1)
+  let strHash = @wcore.declareFunc m [i32] [i32]
+  let strCmp = @wcore.declareFunc m [i32, i32] [i32]
+
+  -- Unified collections runtime (declared only when feat.usesCollections is true)
+  let valHash = if feat.usesCollections then @wcore.declareFunc m [i32, i64] [i32] else (-1)
+  let valCmp = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i32, i64] [i32] else (-1)
+  let arrAlloc = if feat.usesCollections then @wcore.declareFunc m [i32, i32] [i32] else (-1)
+  let arrAllocCap = if feat.usesCollections then @wcore.declareFunc m [i32, i64] [i32] else (-1)
+  let arrClone = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i32] [i32] else (-1)
+  let arrConvert = if feat.usesCollections then @wcore.declareFunc m [i32, i32] [i32] else (-1)
+  let arrPushInPlace = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i64] [] else (-1)
+  let arrSetInPlace = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i32, i64] [] else (-1)
+  let arrSetInPlaceOpt = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i32, i64] [i32] else (-1)
+  let arrUnsafeSetInPlace = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i32, i64] [] else (-1)
+  let arrGet = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i32] [] else (-1)
+  let arrGetOpt = if feat.usesCollections then @wcore.declareFunc m [i32, i64] [i32] else (-1)
+  let arrGetOr = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i32, i64, i32] [] else (-1)
+  let arrPushCow = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i64] [i32] else (-1)
+  let arrSetCow = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i32, i64] [i32] else (-1)
+  let arrSetCowOpt = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i32, i64] [i32] else (-1)
+  let arrUnsafeSetCow = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i32, i64] [i32] else (-1)
+  let arrSlice = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i64] [i32] else (-1)
+  let arrSliceOpt = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i64] [i32] else (-1)
+  let arrUnsafeSlice = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i64] [i32] else (-1)
+  let arrConcat = if feat.usesCollections then @wcore.declareFunc m [i32, i32] [i32] else (-1)
+  let arrConcatChunks = if feat.usesCollections then @wcore.declareFunc m [i32] [i32] else (-1)
+  let arrFromList = if feat.usesCollections then @wcore.declareFunc m [i32, i32] [i32] else (-1)
+  let arrToList = if feat.usesCollections then @wcore.declareFunc m [i32] [i32] else (-1)
+  let arrMap = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i32, i64, i32, i32] [i32] else (-1)
+  let arrFold = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i32, i64, i32, i64, i32, i32] [i32] else (-1)
+  let arrFilter = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i32, i64, i32, i32] [i32] else (-1)
+  let arrTabulate = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i64, i32, i64, i32] [i32] else (-1)
+  let arrMapWithIndex = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i32, i64, i32, i32] [i32] else (-1)
+  let mutArrPop = if feat.usesCollections then @wcore.declareFunc m [i32] [i32] else (-1)
+  let mutArrClear = if feat.usesCollections then @wcore.declareFunc m [i32] [] else (-1)
+  let htAlloc = if feat.usesCollections then @wcore.declareFunc m [i32] [i32] else (-1)
+  let htAllocCap = if feat.usesCollections then @wcore.declareFunc m [i32, i64] [i32] else (-1)
+  let htRehash = if feat.usesCollections then @wcore.declareFunc m [i32, i32] [] else (-1)
+  let htClone = if feat.usesCollections then @wcore.declareFunc m [i32, i32] [i32] else (-1)
+  let htConvert = if feat.usesCollections then @wcore.declareFunc m [i32, i32] [i32] else (-1)
+  let htSetInPlace = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i64, i32, i64] [] else (-1)
+  let htRemoveInPlace = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i64] [i32] else (-1)
+  let htHas = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i64] [i32] else (-1)
+  let htGetOr = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i64, i32, i64, i32] [] else (-1)
+  let htGetOpt = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i64] [i32] else (-1)
+  let htClear = if feat.usesCollections then @wcore.declareFunc m [i32] [] else (-1)
+  let htSetCow = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i32, i64, i32, i64] [i32] else (-1)
+  let htRemoveCow = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i32, i64] [i32] else (-1)
+  let htKeys = if feat.usesCollections then @wcore.declareFunc m [i32] [i32] else (-1)
+  let htValues = if feat.usesCollections then @wcore.declareFunc m [i32] [i32] else (-1)
+  let htEntries = if feat.usesCollections then @wcore.declareFunc m [i32] [i32] else (-1)
+  let htFromList = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i32] [i32] else (-1)
+  let setUnion = if feat.usesCollections then @wcore.declareFunc m [i32, i32] [i32] else (-1)
+  let setDiff = if feat.usesCollections then @wcore.declareFunc m [i32, i32] [i32] else (-1)
+  let mutBufNew = if feat.usesCollections then @wcore.declareFunc m [i32] [i32] else (-1)
+  let mutBufNewCap = if feat.usesCollections then @wcore.declareFunc m [i64] [i32] else (-1)
+  let mutBufReserve = if feat.usesCollections then @wcore.declareFunc m [i32, i32] [] else (-1)
+  let mutBufByteAt = if feat.usesCollections then @wcore.declareFunc m [i32, i64] [i64] else (-1)
+  let mutBufByteAtOpt = if feat.usesCollections then @wcore.declareFunc m [i32, i64] [i32] else (-1)
+  let mutBufSetByteOpt = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i64] [i32] else (-1)
+  let mutBufIndexOfByte = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i64] [i64] else (-1)
+  let mutBufPushByte = if feat.usesCollections then @wcore.declareFunc m [i32, i64] [] else (-1)
+  let mutBufPushStr = if feat.usesCollections then @wcore.declareFunc m [i32, i32] [] else (-1)
+  let mutBufPushStrSlice = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i64, i64] [] else (-1)
+  let mutBufPushBufSlice = if feat.usesCollections then @wcore.declareFunc m [i32, i32, i64, i64] [] else (-1)
+  let mutBufPushInt = if feat.usesCollections then @wcore.declareFunc m [i32, i64] [] else (-1)
+  let mutBufPushU32BE = if feat.usesCollections then @wcore.declareFunc m [i32, i64] [] else (-1)
+  let mutBufSlice = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i64] [i32] else (-1)
+  let mutBufSliceOpt = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i64] [i32] else (-1)
+  let mutBufUnsafeSlice = if feat.usesCollections then @wcore.declareFunc m [i32, i64, i64] [i32] else (-1)
+  let mutBufClear = if feat.usesCollections then @wcore.declareFunc m [i32] [] else (-1)
+  let mutBufToString = if feat.usesCollections then @wcore.declareFunc m [i32] [i32] else (-1)
+  let mutBufFromString = if feat.usesCollections then @wcore.declareFunc m [i32] [i32] else (-1)
+
+  -- Portable SIMD runtime (declared only when feat.usesSimd is true)
+  let simdBoxAlloc = if feat.usesSimd then @wcore.declareFunc m [i32, i32, i32, i32] [i32] else (-1)
+  let simdUnboxPtr = if feat.usesSimd then @wcore.declareFunc m [i32, i64, i32, i32, i32] [i32] else (-1)
+  let simdCheckBounds = if feat.usesSimd then @wcore.declareFunc m [i64, i64, i64, i32] [] else (-1)
+  let simdStoreSlab = if feat.usesSimd then @wcore.declareFunc m [i32, i64, i32, i32, i32] [i32] else (-1)
+  let simdFromArray = if feat.usesSimd then @wcore.declareFunc m [i32, i32, i32, i32] [] else (-1)
+  let simdFromList = if feat.usesSimd then @wcore.declareFunc m [i32, i32, i32, i32] [] else (-1)
+  let simdToArray = if feat.usesSimd then @wcore.declareFunc m [i32, i32, i32] [i32] else (-1)
+
+  -- Export memory and JS runtime helpers
+  let _ = @wcore.addExport m "memory" 2 0
+  let _ = @wcore.addExport m "tky_live_allocations" 0 liveAllocs
+  let _ = @wcore.addExport m "tky_wasm_alloc_raw" 0 allocRaw
+  let _ = @wcore.addExport m "tky_wasm_free_raw" 0 freeRaw
+  let _ = @wcore.addExport m "tky_wasm_retain" 0 retain
+  let _ = @wcore.addExport m "tky_wasm_release" 0 release
+  let _ = @wcore.addExport m "tky_wasm_fiber_ctx_new" 0 ctxNew
+  let _ = @wcore.addExport m "tky_wasm_fiber_ctx_free" 0 ctxFree
+  let _ = @wcore.addExport m "tky_wasm_clamp_fuel" 0 clampFuel
+  let _ = @wcore.addExport m "tky_wasm_env_new" 0 envNew
+  let _ = if feat.usesFiber || feat.usesLayers || feat.usesClockTimeout then @wcore.addExport m "tky_wasm_env_clone" 0 envClone else ()
+  let _ = @wcore.addExport m "tky_wasm_env_free" 0 envFree
+  let _ = if feat.usesLayers then @wcore.addExport m "tky_wasm_env_apply_layer" 0 envApplyLayer else ()
+  let _ = if feat.usesFiber || feat.usesLayers || feat.usesClockTimeout then @wcore.addExport m "tky_wasm_run_thunk" 0 runThunk else ()
+  let _ = if feat.usesSlab then @wcore.addExport m "tky_wasm_slab_alloc" 0 slabAlloc else ()
+  let _ = @wcore.addExport m "tky_wasm_str_new" 0 strNew
+  let _ = @wcore.addExport m "tky_wasm_box_new" 0 boxNew
+  let _ = @wcore.addExport m "tky_wasm_box_get" 0 boxGet
+  let _ = if feat.usesLayers then @wcore.addExport m "tky_wasm_layer_single" 0 layerSingle else ()
+  let _ = if feat.usesLayers then @wcore.addExport m "tky_wasm_layer_merge" 0 layerMerge else ()
+  let _ = if feat.usesFiber then @wcore.addExport m "tky_wasm_make_fiber_handle" 0 makeFiberHandle else ()
+  let _ = if feat.usesLayers then @wcore.addExport m "tky_wasm_make_js_closure" 0 makeJsClosure else ()
+  let _ = if feat.usesCollections then @wcore.addExport m "tky_wasm_arr_alloc" 0 arrAlloc else ()
+  let _ = if feat.usesCollections then @wcore.addExport m "tky_wasm_mut_buf_new" 0 mutBufNew else ()
+
+  @wcore.WasmRt {
+    gHeap = gHeap, gFree = gFree, gFuel = gFuel,
+    gActiveFibers = gActiveFibers, gNeedSafepoint = gNeedSafepoint,
+    gFree24 = gFree24, gFree40 = gFree40, gFree56 = gFree56,
+    gFree72 = gFree72, gFree96 = gFree96, gFree128 = gFree128,
+    gLive = gLive, gCowReuses = gCowReuses, rtStats = rtStats, closTypeIdx = closTypeIdx,
+    hostPrintln = hostPrintln, hostNowMs = hostNowMs, hostSleepMs = hostSleepMs,
+    hostSafepointYield = hostSafepointYield, hostFiberFork = hostFiberFork,
+    hostFiberJoin = hostFiberJoin, hostFiberZip = hostFiberZip, hostFiberAll = hostFiberAll,
+    hostFiberHandleDrop = hostFiberHandleDrop, hostCallJsClosure = hostCallJsClosure,
+    hostAssertFail = hostAssertFail,
+    hostIoPrint = hostIoPrint, hostIoEprintln = hostIoEprintln,
+    hostIoReadLine = hostIoReadLine, hostIoReadBytes = hostIoReadBytes,
+    hostIoReadStdinBytes = hostIoReadStdinBytes, hostIoIsTty = hostIoIsTty, hostIoWriteStdoutBytes = hostIoWriteStdoutBytes,
+    hostFsReadFile = hostFsReadFile, hostFsWriteFile = hostFsWriteFile,
+    hostFsWriteBuffer = hostFsWriteBuffer, hostFsLstat = hostFsLstat, hostFsStat = hostFsStat,
+    hostFsListDirTypes = hostFsListDirTypes, hostFsReadBytes = hostFsReadBytes,
+    hostFsWriteBytes = hostFsWriteBytes, hostFsAppendBytes = hostFsAppendBytes, hostFsListDir = hostFsListDir,
+    hostFsIsDir = hostFsIsDir, hostFsExists = hostFsExists, hostFsMkdirAll = hostFsMkdirAll,
+    hostFsRemoveAll = hostFsRemoveAll, hostFsReadlink = hostFsReadlink, hostFsChmod = hostFsChmod, hostFsMkdtemp = hostFsMkdtemp,
+    hostEnvArgs = hostEnvArgs, hostEnvGetOr = hostEnvGetOr, hostEnvEntries = hostEnvEntries,
+    hostSysRandomBytes = hostSysRandomBytes, hostSysUmask = hostSysUmask, hostSysUid = hostSysUid, hostSysExit = hostSysExit,
+    hostProcRun = hostProcRun, hostProcCapture = hostProcCapture, hostProcSetExitCode = hostProcSetExitCode, hostFiberRace = hostFiberRace,
+    hostClockTimeout = hostClockTimeout,
+    hostSyncHandleDrop = hostSyncHandleDrop,
+    hostDeferredMake = hostDeferredMake, hostDeferredSucceed = hostDeferredSucceed,
+    hostDeferredAwait = hostDeferredAwait,
+    hostQueueBounded = hostQueueBounded, hostQueueUnbounded = hostQueueUnbounded,
+    hostQueueOffer = hostQueueOffer, hostQueueTake = hostQueueTake, hostQueueSize = hostQueueSize,
+    hostSemaphoreMake = hostSemaphoreMake, hostSemaphoreAcquire = hostSemaphoreAcquire,
+    hostSemaphoreRelease = hostSemaphoreRelease,
+    allocRaw = allocRaw, freeRaw = freeRaw, memzero = memzero, memcopy = memcopy,
+    allocObj = allocObj, isUnique = isUnique, retain = retain, release = release,
+    objDropSlow = objDropSlow, liveAllocs = liveAllocs, cowReuses = cowReuses, safepoint = safepoint,
+    clampFuel = clampFuel,
+    ctxNew = ctxNew, ctxFree = ctxFree, envNew = envNew, envClone = envClone,
+    envFree = envFree, envApplyLayer = envApplyLayer, envGetCapOp = envGetCapOp,
+    runThunk = runThunk, makeFiberHandle = makeFiberHandle, makeJsClosure = makeJsClosure,
+    strNew = strNew, strConcat = strConcat, strLen = strLen, intToStr = intToStr, u64ToStr = u64ToStr,
+    valEq = valEq, boxNew = boxNew, boxTag = boxTag, boxLen = boxLen, boxGet = boxGet,
+    optNone = optNone, optSome = optSome,
+    listGetOpt = listGetOpt, listGetOr = listGetOr, listUnsafeGet = listUnsafeGet,
+    closNew = closNew, closCall = closCall,
+    slabAlloc = slabAlloc, slabFromList = slabFromList, slabLen = slabLen, slabGet = slabGet,
+    slabGetOpt = slabGetOpt, slabGetOr = slabGetOr,
+    refNew = refNew, refGet = refGet, refSet = refSet, refInc = refInc,
+    layerSingle = layerSingle, layerEffect = layerEffect, layerScoped = layerScoped,
+    layerMerge = layerMerge, layerProvide = layerProvide,
+    scopeAcquireRelease = scopeAcquireRelease, scopeEnsuring = scopeEnsuring,
+    scopeOnInterrupt = scopeOnInterrupt,
+    scheduleRecurs = scheduleRecurs, scheduleSpaced = scheduleSpaced,
+    scheduleExponential = scheduleExponential, scheduleMaxRetries = scheduleMaxRetries,
+    scheduleRetry = scheduleRetry,
+    makeSyncHandle = makeSyncHandle, semaphoreWithPermits = semaphoreWithPermits,
+    listMap = listMap, listFold = listFold,
+    testAssertEq = testAssertEq, testAssertTrue = testAssertTrue,
+    strByteAt = strByteAt, strByteAtOpt = strByteAtOpt, strByteAtOr = strByteAtOr, strUnsafeByteAt = strUnsafeByteAt,
+    strSlice = strSlice, strSliceOpt = strSliceOpt, strUnsafeSlice = strUnsafeSlice,
+    strFromByte = strFromByte,
+    strParseInt = strParseInt, strParseIntOpt = strParseIntOpt, strParseIntOr = strParseIntOr, strUnsafeParseInt = strUnsafeParseInt,
+    f64ParseOpt = f64ParseOpt, f64UnsafeParse = f64UnsafeParse,
+    f32ParseOpt = f32ParseOpt, f32UnsafeParse = f32UnsafeParse,
+    intWrappingShl = intWrappingShl, intWrappingShr = intWrappingShr,
+    intUnsafeDiv = intUnsafeDiv, intUnsafeMod = intUnsafeMod,
+    strContains = strContains, strStartsWith = strStartsWith,
+    strEndsWith = strEndsWith, strTrim = strTrim, strSplit = strSplit,
+    strHash = strHash, strCmp = strCmp,
+    valHash = valHash, valCmp = valCmp,
+    arrAlloc = arrAlloc, arrAllocCap = arrAllocCap, arrClone = arrClone, arrConvert = arrConvert,
+    arrPushInPlace = arrPushInPlace, arrSetInPlace = arrSetInPlace,
+    arrSetInPlaceOpt = arrSetInPlaceOpt, arrUnsafeSetInPlace = arrUnsafeSetInPlace,
+    arrGet = arrGet, arrGetOpt = arrGetOpt, arrGetOr = arrGetOr,
+    arrPushCow = arrPushCow, arrSetCow = arrSetCow, arrSetCowOpt = arrSetCowOpt, arrUnsafeSetCow = arrUnsafeSetCow,
+    arrSlice = arrSlice, arrSliceOpt = arrSliceOpt, arrUnsafeSlice = arrUnsafeSlice,
+    arrConcat = arrConcat, arrConcatChunks = arrConcatChunks, arrFromList = arrFromList, arrToList = arrToList,
+    arrMap = arrMap, arrFold = arrFold, arrFilter = arrFilter,
+    arrTabulate = arrTabulate, arrMapWithIndex = arrMapWithIndex,
+    mutArrPop = mutArrPop, mutArrClear = mutArrClear,
+    htAlloc = htAlloc, htAllocCap = htAllocCap, htRehash = htRehash, htClone = htClone, htConvert = htConvert,
+    htSetInPlace = htSetInPlace, htRemoveInPlace = htRemoveInPlace,
+    htHas = htHas, htGetOr = htGetOr, htGetOpt = htGetOpt, htClear = htClear,
+    htSetCow = htSetCow, htRemoveCow = htRemoveCow,
+    htKeys = htKeys, htValues = htValues, htEntries = htEntries, htFromList = htFromList,
+    setUnion = setUnion, setDiff = setDiff,
+    mutBufNew = mutBufNew, mutBufNewCap = mutBufNewCap, mutBufReserve = mutBufReserve,
+    mutBufByteAt = mutBufByteAt, mutBufByteAtOpt = mutBufByteAtOpt, mutBufSetByteOpt = mutBufSetByteOpt,
+    mutBufIndexOfByte = mutBufIndexOfByte,
+    mutBufPushByte = mutBufPushByte, mutBufPushStr = mutBufPushStr,
+    mutBufSlice = mutBufSlice, mutBufSliceOpt = mutBufSliceOpt, mutBufUnsafeSlice = mutBufUnsafeSlice,
+    mutBufClear = mutBufClear, mutBufToString = mutBufToString, mutBufFromString = mutBufFromString,
+    mutBufPushBufSlice = mutBufPushBufSlice, mutBufPushU32BE = mutBufPushU32BE,
+    mutBufPushStrSlice = mutBufPushStrSlice, mutBufPushInt = mutBufPushInt,
+    simdBoxAlloc = simdBoxAlloc, simdUnboxPtr = simdUnboxPtr, simdCheckBounds = simdCheckBounds,
+    simdStoreSlab = simdStoreSlab, simdFromArray = simdFromArray, simdFromList = simdFromList,
+    simdToArray = simdToArray
+  }
+
+pub fn emitRtBodies : @wcore.WasmMod -> @wcore.WasmRt -> @wcore.WasmStdlibFeatures -> Unit with { Mut }
+pub fn emitRtBodies m rt feat =
+  let _ =
+    if rt.allocRaw < @mutableArray.len m.imports then ()
+    else
+      let _ = emitAllocRaw m rt
+      emitFreeRaw m rt
+  let _ = emitMemzero m rt
+  let _ = emitMemcopy m rt
+  let _ = emitAllocObj m rt
+  let _ = emitRetain m rt
+  let _ = emitRelease m rt
+  let _ = emitIsUnique m rt
+  let _ = emitObjDropSlow m rt
+  let _ = emitLiveAllocs m rt
+  let _ = emitCowReuses m rt
+  let _ = emitSafepoint m rt
+  let _ = emitClampFuel m rt
+  let _ = emitCtxNew m rt
+  let _ = emitCtxFree m rt
+  let _ = emitEnvNew m rt
+  let _ = emitEnvClone m rt
+  let _ = emitEnvFree m rt
+  let _ = emitStrNew m rt
+  let _ = emitStrConcat m rt
+  let _ = emitStrLen m rt
+  let _ = emitIntToStr m rt
+  let _ = emitU64ToStr m rt
+  let _ = emitValEq m rt
+  let _ = emitBoxNew m rt
+  let _ = emitBoxTag m rt
+  let _ = emitBoxLen m rt
+  let _ = emitBoxGet m rt
+  let _ = emitOptNone m rt
+  let _ = emitOptSome m rt
+  let _ = emitListGetOpt m rt
+  let _ = emitListGetOr m rt
+  let _ = emitListUnsafeGet m rt
+  let _ = emitClosNew m rt
+  let _ = emitClosCall m rt
+  let _ = emitLayerSingle m rt
+  let _ = emitLayerEffect m rt
+  let _ = emitLayerScoped m rt
+  let _ = emitLayerMerge m rt
+  let _ = emitLayerProvide m rt
+  let _ = emitEnvApplyLayer m rt
+  let _ = emitEnvGetCapOp m rt
+  let _ = emitSlabAlloc m rt
+  let _ = emitSlabFromList m rt
+  let _ = emitSlabLen m rt
+  let _ = emitSlabGet m rt
+  let _ = emitSlabGetOpt m rt
+  let _ = emitSlabGetOr m rt
+  let _ = emitRefNew m rt
+  let _ = emitRefGet m rt
+  let _ = emitRefSet m rt
+  let _ = emitRefInc m rt
+  let _ = emitListMap m rt
+  let _ = emitListFold m rt
+  let _ = emitScopeAcquireRelease m rt
+  let _ = emitScopeEnsuring m rt
+  let _ = emitScopeOnInterrupt m rt
+  let _ = emitScheduleRecurs m rt
+  let _ = emitScheduleSpaced m rt
+  let _ = emitScheduleExponential m rt
+  let _ = emitScheduleMaxRetries m rt
+  let _ = emitScheduleRetry m rt
+  let _ =
+    if feat.usesSync then
+      let _ = emitMakeSyncHandle m rt
+      emitSemaphoreWithPermits m rt
+    else
+      ()
+  let _ = emitRunThunk m rt
+  let _ = emitMakeFiberHandle m rt
+  let _ = emitMakeJsClosure m rt
+  let _ = emitTestAssertEq m rt
+  let _ = emitTestAssertTrue m rt
+  let _ = @wrt_ext.emitRtStdlibBodies m rt
+  let _ = if feat.usesCollections then @wrt_ext.emitRtCollectionsBodies m rt else ()
+  if feat.usesSimd then @wrt_ext.emitRtSimdBodies m rt else ()
+
+-- ---- Allocator: alloc_raw(size: i32, align: i32) -> i32 ----
+fn emitAllocRaw : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitAllocRaw m rt =
+  let i32 = @wcore.vtI32 ()
+  let b = @wcore.newFuncBuf 2
+  let effSize = @wcore.addLocal b i32
+  let prev = @wcore.addLocal b i32
+  let cur = @wcore.addLocal b i32
+  let steps = @wcore.addLocal b i32
+  let blkSize = @wcore.addLocal b i32
+  let ptr = @wcore.addLocal b i32
+  let endPtr = @wcore.addLocal b i32
+  let memBytes = @wcore.addLocal b (@wcore.vtI64 ())
+  let pagesNeeded = @wcore.addLocal b i32
+
+  -- Round-up must fit in the address space before converting to i32.
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Const b (-8)
+  let _ = @wcore.op b 75
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.op b 0
+  let _ = @wcore.endOp b
+
+  -- effSize = max(16, (size + 7) & ~7)
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Const b 7
+  let _ = @wcore.op b 106
+  let _ = @wcore.i32Const b (-8)
+  let _ = @wcore.op b 113
+  let _ = @wcore.localTee b effSize
+  let _ = @wcore.i32Const b 16
+  let _ = @wcore.op b 73
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.i32Const b 16
+  let _ = @wcore.localSet b effSize
+  let _ = @wcore.endOp b
+
+  -- Round small align <= 8 requests into fixed size-class buckets for O(1) free-list pop/push
+  let _ = @wcore.localGet b 1
+  let _ = @wcore.i32Const b 8
+  let _ = @wcore.op b 77
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b effSize
+  let _ = @wcore.i32Const b 24
+  let _ = @wcore.op b 77
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.i32Const b 24
+  let _ = @wcore.localSet b effSize
+  let _ = @wcore.globalGet b rt.gFree24
+  let _ = @wcore.localTee b cur
+  let _ = @wcore.op b 69
+  let _ = @wcore.op b 69
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.globalSet b rt.gFree24
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.elseOp b
+  let _ = @wcore.localGet b effSize
+  let _ = @wcore.i32Const b 40
+  let _ = @wcore.op b 77
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.i32Const b 40
+  let _ = @wcore.localSet b effSize
+  let _ = @wcore.globalGet b rt.gFree40
+  let _ = @wcore.localTee b cur
+  let _ = @wcore.op b 69
+  let _ = @wcore.op b 69
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.globalSet b rt.gFree40
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.elseOp b
+  let _ = @wcore.localGet b effSize
+  let _ = @wcore.i32Const b 56
+  let _ = @wcore.op b 77
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.i32Const b 56
+  let _ = @wcore.localSet b effSize
+  let _ = @wcore.globalGet b rt.gFree56
+  let _ = @wcore.localTee b cur
+  let _ = @wcore.op b 69
+  let _ = @wcore.op b 69
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.globalSet b rt.gFree56
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.elseOp b
+  let _ = @wcore.localGet b effSize
+  let _ = @wcore.i32Const b 72
+  let _ = @wcore.op b 77
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.i32Const b 72
+  let _ = @wcore.localSet b effSize
+  let _ = @wcore.globalGet b rt.gFree72
+  let _ = @wcore.localTee b cur
+  let _ = @wcore.op b 69
+  let _ = @wcore.op b 69
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.globalSet b rt.gFree72
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.elseOp b
+  let _ = @wcore.localGet b effSize
+  let _ = @wcore.i32Const b 96
+  let _ = @wcore.op b 77
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.i32Const b 96
+  let _ = @wcore.localSet b effSize
+  let _ = @wcore.globalGet b rt.gFree96
+  let _ = @wcore.localTee b cur
+  let _ = @wcore.op b 69
+  let _ = @wcore.op b 69
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.globalSet b rt.gFree96
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.elseOp b
+  let _ = @wcore.localGet b effSize
+  let _ = @wcore.i32Const b 128
+  let _ = @wcore.op b 77
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.i32Const b 128
+  let _ = @wcore.localSet b effSize
+  let _ = @wcore.globalGet b rt.gFree128
+  let _ = @wcore.localTee b cur
+  let _ = @wcore.op b 69
+  let _ = @wcore.op b 69
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.globalSet b rt.gFree128
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+
+  -- Free-list scan (bounded to 64 steps)
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.localSet b prev
+  let _ = @wcore.globalGet b rt.gFree
+  let _ = @wcore.localSet b cur
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.localSet b steps
+
+  let scanDone = @wcore.blockEmpty b
+  let scanLoop = @wcore.loopEmpty b
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.op b 69
+  let _ = @wcore.brIfTo b scanDone
+  let _ = @wcore.localGet b steps
+  let _ = @wcore.i32Const b 64
+  let _ = @wcore.op b 79
+  let _ = @wcore.brIfTo b scanDone
+
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.i32Const b 8
+  let _ = @wcore.op b 107
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.localSet b blkSize
+
+  let _ = @wcore.localGet b blkSize
+  let _ = @wcore.localGet b effSize
+  let _ = @wcore.op b 79
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b blkSize
+  let _ = @wcore.localGet b effSize
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.op b 116
+  let _ = @wcore.i32Const b 64
+  let _ = @wcore.op b 106
+  let _ = @wcore.op b 77
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.localGet b 1
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.op b 107
+  let _ = @wcore.op b 113
+  let _ = @wcore.op b 69
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b prev
+  let _ = @wcore.op b 69
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.globalSet b rt.gFree
+  let _ = @wcore.elseOp b
+  let _ = @wcore.localGet b prev
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.i32Store b 2 0
+  let _ = @wcore.endOp b
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.localSet b prev
+  let _ = @wcore.localGet b cur
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.localSet b cur
+  let _ = @wcore.localGet b steps
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.op b 106
+  let _ = @wcore.localSet b steps
+  let _ = @wcore.brTo b scanLoop
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+
+  -- Align and check the exclusive end before narrowing either address.
+  let _ = @wcore.globalGet b rt.gHeap
+  let _ = @wcore.op b 173
+  let _ = @wcore.i64Const b 7
+  let _ = @wcore.op b 124
+  let _ = @wcore.localGet b 1
+  let _ = @wcore.op b 173
+  let _ = @wcore.op b 124
+  let _ = @wcore.i64Const b 0
+  let _ = @wcore.localGet b 1
+  let _ = @wcore.op b 173
+  let _ = @wcore.op b 125
+  let _ = @wcore.op b 131
+  let _ = @wcore.localGet b effSize
+  let _ = @wcore.op b 173
+  let _ = @wcore.op b 124
+  let _ = @wcore.localTee b memBytes
+  let _ = @wcore.i64Const b 4294967295
+  let _ = @wcore.op b 86
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.op b 0
+  let _ = @wcore.endOp b
+  let _ = @wcore.localGet b memBytes
+  let _ = @wcore.op b 167
+  let _ = @wcore.localTee b endPtr
+  let _ = @wcore.localGet b effSize
+  let _ = @wcore.op b 107
+  let _ = @wcore.localSet b ptr
+
+  -- 65536 pages represent 2^32 bytes, which wrap to zero in i32.
+  let _ = @wcore.memSize b
+  let _ = @wcore.op b 173
+  let _ = @wcore.i64Const b 16
+  let _ = @wcore.op b 134
+  let _ = @wcore.localSet b memBytes
+  let _ = @wcore.localGet b endPtr
+  let _ = @wcore.op b 173
+  let _ = @wcore.localGet b memBytes
+  let _ = @wcore.op b 86
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b endPtr
+  let _ = @wcore.op b 173
+  let _ = @wcore.localGet b memBytes
+  let _ = @wcore.op b 125
+  let _ = @wcore.i64Const b 65535
+  let _ = @wcore.op b 124
+  let _ = @wcore.i64Const b 16
+  let _ = @wcore.op b 136
+  let _ = @wcore.op b 167
+  let _ = @wcore.localTee b pagesNeeded
+  let _ = @wcore.memGrow b
+  let _ = @wcore.i32Const b (-1)
+  let _ = @wcore.op b 70
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.op b 0
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+
+  let _ = @wcore.localGet b endPtr
+  let _ = @wcore.globalSet b rt.gHeap
+
+  let _ = @wcore.localGet b ptr
+  let _ = @wcore.i32Const b 8
+  let _ = @wcore.op b 107
+  let _ = @wcore.localGet b effSize
+  let _ = @wcore.i32Store b 2 0
+
+  let _ = @wcore.localGet b ptr
+  let _ = @wcore.i32Const b 4
+  let _ = @wcore.op b 107
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.i32Store b 2 0
+
+  let _ = @wcore.localGet b ptr
+  @wcore.defineFunc m rt.allocRaw b
+
+-- ---- free_raw(ptr: i32) ----
+fn emitFreeRaw : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitFreeRaw m rt =
+  let b = @wcore.newFuncBuf 1
+  let sz = @wcore.addLocal b (@wcore.vtI32 ())
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.op b 69
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Const b 8
+  let _ = @wcore.op b 107
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.localTee b sz
+  let _ = @wcore.i32Const b 24
+  let _ = @wcore.op b 70
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.globalGet b rt.gFree24
+  let _ = @wcore.i32Store b 2 0
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.globalSet b rt.gFree24
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+
+  let _ = @wcore.localGet b sz
+  let _ = @wcore.i32Const b 40
+  let _ = @wcore.op b 70
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.globalGet b rt.gFree40
+  let _ = @wcore.i32Store b 2 0
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.globalSet b rt.gFree40
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+
+  let _ = @wcore.localGet b sz
+  let _ = @wcore.i32Const b 56
+  let _ = @wcore.op b 70
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.globalGet b rt.gFree56
+  let _ = @wcore.i32Store b 2 0
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.globalSet b rt.gFree56
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+
+  let _ = @wcore.localGet b sz
+  let _ = @wcore.i32Const b 72
+  let _ = @wcore.op b 70
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.globalGet b rt.gFree72
+  let _ = @wcore.i32Store b 2 0
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.globalSet b rt.gFree72
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+
+  let _ = @wcore.localGet b sz
+  let _ = @wcore.i32Const b 96
+  let _ = @wcore.op b 70
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.globalGet b rt.gFree96
+  let _ = @wcore.i32Store b 2 0
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.globalSet b rt.gFree96
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+
+  let _ = @wcore.localGet b sz
+  let _ = @wcore.i32Const b 128
+  let _ = @wcore.op b 70
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.globalGet b rt.gFree128
+  let _ = @wcore.i32Store b 2 0
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.globalSet b rt.gFree128
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.globalGet b rt.gFree
+  let _ = @wcore.i32Store b 2 0
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.globalSet b rt.gFree
+  @wcore.defineFunc m rt.freeRaw b
+
+-- ---- memzero(ptr: i32, len: i32) ----
+fn emitMemzero : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitMemzero m rt =
+  let b = @wcore.newFuncBuf 2
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.localGet b 1
+  let _ = @wcore.memoryFill b
+  @wcore.defineFunc m rt.memzero b
+
+-- ---- memcpy(dst: i32, src: i32, len: i32) ----
+fn emitMemcopy : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitMemcopy m rt =
+  let b = @wcore.newFuncBuf 3
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.localGet b 1
+  let _ = @wcore.localGet b 2
+  let _ = @wcore.memoryCopy b
+  @wcore.defineFunc m rt.memcopy b
+
+-- ---- alloc_obj(size: i32, align: i32, kind: i32, tag: i32) -> i32 ----
+fn emitAllocObj : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitAllocObj m rt =
+  let b = @wcore.newFuncBuf 4
+  let ptr = @wcore.addLocal b (@wcore.vtI32 ())
+
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.localGet b 1
+  let _ = @wcore.callFn b rt.allocRaw
+  let _ = @wcore.localSet b ptr
+
+  let _ = @wcore.localGet b ptr
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.callFn b rt.memzero
+
+  -- rc = 1
+  let _ = @wcore.localGet b ptr
+  let _ = @wcore.i64Const b 1
+  let _ = @wcore.i64Store b 3 0
+  -- kind
+  let _ = @wcore.localGet b ptr
+  let _ = @wcore.localGet b 2
+  let _ = @wcore.i32Store b 2 8
+  -- tag
+  let _ = @wcore.localGet b ptr
+  let _ = @wcore.localGet b 3
+  let _ = @wcore.i32Store b 2 12
+
+  -- gLive += 1
+  let _ =
+    if rt.rtStats then
+      let _ = @wcore.globalGet b rt.gLive
+      let _ = @wcore.i64Const b 1
+      let _ = @wcore.op b 124
+      @wcore.globalSet b rt.gLive
+    else ()
+
+  let _ = @wcore.localGet b ptr
+  @wcore.defineFunc m rt.allocObj b
+
+-- ---- retain(tag: i32, val: i64) ----
+fn emitRetain : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitRetain m rt =
+  let b = @wcore.newFuncBuf 2
+  let ptr = @wcore.addLocal b (@wcore.vtI32 ())
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Const b 3
+  let _ = @wcore.op b 70
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b 1
+  let _ = @wcore.op b 167
+  let _ = @wcore.localTee b ptr
+  let _ = @wcore.i32Const b 1600
+  let _ = @wcore.op b 79
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b ptr
+  let _ = @wcore.localGet b ptr
+  let _ = @wcore.i64Load b 3 0
+  let _ = @wcore.i64Const b 1
+  let _ = @wcore.op b 124
+  let _ = @wcore.i64Store b 3 0
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  @wcore.defineFunc m rt.retain b
+
+-- ---- release(tag: i32, val: i64) ----
+fn emitRelease : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitRelease m rt =
+  let b = @wcore.newFuncBuf 2
+  let ptr = @wcore.addLocal b (@wcore.vtI32 ())
+  let newRc = @wcore.addLocal b (@wcore.vtI64 ())
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Const b 3
+  let _ = @wcore.op b 70
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b 1
+  let _ = @wcore.op b 167
+  let _ = @wcore.localTee b ptr
+  let _ = @wcore.i32Const b 1600
+  let _ = @wcore.op b 79
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b ptr
+  let _ = @wcore.i64Load b 3 0
+  let _ = @wcore.i64Const b 1
+  let _ = @wcore.op b 125
+  let _ = @wcore.localSet b newRc
+  let _ = @wcore.localGet b ptr
+  let _ = @wcore.localGet b newRc
+  let _ = @wcore.i64Store b 3 0
+  let _ = @wcore.localGet b newRc
+  let _ = @wcore.op b 80
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b ptr
+  let _ = @wcore.callFn b rt.objDropSlow
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  @wcore.defineFunc m rt.release b
+
+-- ---- is_unique(tag: i32, val: i64) -> i32 ----
+fn emitIsUnique : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitIsUnique m rt =
+  let b = @wcore.newFuncBuf 2
+  let ptr = @wcore.addLocal b (@wcore.vtI32 ())
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Const b 3
+  let _ = @wcore.op b 70
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b 1
+  let _ = @wcore.op b 167
+  let _ = @wcore.localTee b ptr
+  let _ = @wcore.i32Const b 1600
+  let _ = @wcore.op b 79
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b ptr
+  let _ = @wcore.i64Load b 3 0
+  let _ = @wcore.i64Const b 1
+  let _ = @wcore.op b 81
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.i32Const b 0
+  @wcore.defineFunc m rt.isUnique b
+
+-- ---- obj_drop_slow(ptr: i32) ----
+fn emitObjDropSlow : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitObjDropSlow m rt =
+  let i32 = @wcore.vtI32 ()
+  let b = @wcore.newFuncBuf 1
+  let kind = @wcore.addLocal b i32
+  let len = @wcore.addLocal b i32
+  let i = @wcore.addLocal b i32
+  let elemPtr = @wcore.addLocal b i32
+
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Load b 2 8
+  let _ = @wcore.localSet b kind
+
+  -- Box kinds: RECORD(2), ADT(3), TUPLE(4), LIST(5), ERROR(8)
+  let _ = @wcore.localGet b kind
+  let _ = @wcore.i32Const b 2
+  let _ = @wcore.op b 70
+  let _ = @wcore.localGet b kind
+  let _ = @wcore.i32Const b 3
+  let _ = @wcore.op b 70
+  let _ = @wcore.op b 114
+  let _ = @wcore.localGet b kind
+  let _ = @wcore.i32Const b 4
+  let _ = @wcore.op b 70
+  let _ = @wcore.op b 114
+  let _ = @wcore.localGet b kind
+  let _ = @wcore.i32Const b 5
+  let _ = @wcore.op b 70
+  let _ = @wcore.op b 114
+  let _ = @wcore.localGet b kind
+  let _ = @wcore.i32Const b 8
+  let _ = @wcore.op b 70
+  let _ = @wcore.op b 114
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Load b 2 16
+  let _ = @wcore.localSet b len
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.localSet b i
+  let bDone = @wcore.blockEmpty b
+  let bLp = @wcore.loopEmpty b
+  let _ = @wcore.localGet b i
+  let _ = @wcore.localGet b len
+  let _ = @wcore.op b 79
+  let _ = @wcore.brIfTo b bDone
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Const b 24
+  let _ = @wcore.op b 106
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 16
+  let _ = @wcore.op b 108
+  let _ = @wcore.op b 106
+  let _ = @wcore.localTee b elemPtr
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.i64Load b 3 8
+  let _ = @wcore.callFn b rt.release
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.op b 106
+  let _ = @wcore.localSet b i
+  let _ = @wcore.brTo b bLp
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+
+  -- Closure(6): ncaptures@20, captures[]@24
+  let _ = @wcore.localGet b kind
+  let _ = @wcore.i32Const b 6
+  let _ = @wcore.op b 70
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Load b 2 20
+  let _ = @wcore.localSet b len
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.localSet b i
+  let cDone = @wcore.blockEmpty b
+  let cLp = @wcore.loopEmpty b
+  let _ = @wcore.localGet b i
+  let _ = @wcore.localGet b len
+  let _ = @wcore.op b 79
+  let _ = @wcore.brIfTo b cDone
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Const b 24
+  let _ = @wcore.op b 106
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 16
+  let _ = @wcore.op b 108
+  let _ = @wcore.op b 106
+  let _ = @wcore.localTee b elemPtr
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.i64Load b 3 8
+  let _ = @wcore.callFn b rt.release
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.op b 106
+  let _ = @wcore.localSet b i
+  let _ = @wcore.brTo b cLp
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+
+  -- Layer(10): count@16, entries[]@24 (each 72B: vtable@8, build@24, release@40, make@56)
+  let _ = @wcore.localGet b kind
+  let _ = @wcore.i32Const b 10
+  let _ = @wcore.op b 70
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Load b 2 16
+  let _ = @wcore.localSet b len
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.localSet b i
+  let lDone = @wcore.blockEmpty b
+  let lLp = @wcore.loopEmpty b
+  let _ = @wcore.localGet b i
+  let _ = @wcore.localGet b len
+  let _ = @wcore.op b 79
+  let _ = @wcore.brIfTo b lDone
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Const b 24
+  let _ = @wcore.op b 106
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 72
+  let _ = @wcore.op b 108
+  let _ = @wcore.op b 106
+  let _ = @wcore.localSet b elemPtr
+  -- Release vtable@8, build_fn@24, release_fn@40, make_fn@56
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.i32Load b 2 8
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.i64Load b 3 16
+  let _ = @wcore.callFn b rt.release
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.i32Load b 2 24
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.i64Load b 3 32
+  let _ = @wcore.callFn b rt.release
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.i32Load b 2 40
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.i64Load b 3 48
+  let _ = @wcore.callFn b rt.release
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.i32Load b 2 56
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.i64Load b 3 64
+  let _ = @wcore.callFn b rt.release
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.op b 106
+  let _ = @wcore.localSet b i
+  let _ = @wcore.brTo b lLp
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+
+  -- Fiber(9): js_fiber_id@16
+  let _ =
+    if rt.hostFiberHandleDrop >= 0 then
+      let _ = @wcore.localGet b kind
+      let _ = @wcore.i32Const b 9
+      let _ = @wcore.op b 70
+      let _ = @wcore.ifEmpty b
+      let _ = @wcore.localGet b 0
+      let _ = @wcore.i32Load b 2 16
+      let _ = @wcore.callFn b rt.hostFiberHandleDrop
+      @wcore.endOp b
+    else
+      ()
+
+  -- Deferred(15) / Queue(16) / Semaphore(17): handle_id@16
+  let _ =
+    if rt.hostSyncHandleDrop >= 0 then
+      let _ = @wcore.localGet b kind
+      let _ = @wcore.i32Const b 15
+      let _ = @wcore.op b 70
+      let _ = @wcore.localGet b kind
+      let _ = @wcore.i32Const b 16
+      let _ = @wcore.op b 70
+      let _ = @wcore.op b 114
+      let _ = @wcore.localGet b kind
+      let _ = @wcore.i32Const b 17
+      let _ = @wcore.op b 70
+      let _ = @wcore.op b 114
+      let _ = @wcore.ifEmpty b
+      let _ = @wcore.localGet b kind
+      let _ = @wcore.localGet b 0
+      let _ = @wcore.i32Load b 2 16
+      let _ = @wcore.callFn b rt.hostSyncHandleDrop
+      @wcore.endOp b
+    else
+      ()
+
+  -- MutableBuffer(25): data_ptr@24
+  let _ = @wcore.localGet b kind
+  let _ = @wcore.i32Const b 25
+  let _ = @wcore.op b 70
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Load b 2 24
+  let _ = @wcore.localTee b elemPtr
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.op b 71
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.callFn b rt.freeRaw
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+
+  -- Array(19) / MutableArray(22): len@16, data_ptr@24
+  let _ = @wcore.localGet b kind
+  let _ = @wcore.i32Const b 19
+  let _ = @wcore.op b 70
+  let _ = @wcore.localGet b kind
+  let _ = @wcore.i32Const b 22
+  let _ = @wcore.op b 70
+  let _ = @wcore.op b 114
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Load b 2 16
+  let _ = @wcore.localSet b len
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Load b 2 24
+  let _ = @wcore.localSet b elemPtr
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.op b 71
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.localSet b i
+  let vDone = @wcore.blockEmpty b
+  let vLp = @wcore.loopEmpty b
+  let _ = @wcore.localGet b i
+  let _ = @wcore.localGet b len
+  let _ = @wcore.op b 79
+  let _ = @wcore.brIfTo b vDone
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 16
+  let _ = @wcore.op b 108
+  let _ = @wcore.op b 106
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 16
+  let _ = @wcore.op b 108
+  let _ = @wcore.op b 106
+  let _ = @wcore.i64Load b 3 8
+  let _ = @wcore.callFn b rt.release
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.op b 106
+  let _ = @wcore.localSet b i
+  let _ = @wcore.brTo b vLp
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.callFn b rt.freeRaw
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+
+  -- IMap(20) / Set(21) / MutableMap(23) / MutableSet(24): cap@24, slots_ptr@28 (each 40B)
+  let _ = @wcore.localGet b kind
+  let _ = @wcore.i32Const b 20
+  let _ = @wcore.op b 70
+  let _ = @wcore.localGet b kind
+  let _ = @wcore.i32Const b 21
+  let _ = @wcore.op b 70
+  let _ = @wcore.op b 114
+  let _ = @wcore.localGet b kind
+  let _ = @wcore.i32Const b 23
+  let _ = @wcore.op b 70
+  let _ = @wcore.op b 114
+  let _ = @wcore.localGet b kind
+  let _ = @wcore.i32Const b 24
+  let _ = @wcore.op b 70
+  let _ = @wcore.op b 114
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Load b 2 24
+  let _ = @wcore.localSet b len
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Load b 2 28
+  let _ = @wcore.localSet b elemPtr
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.op b 71
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.localSet b i
+  let mDone = @wcore.blockEmpty b
+  let mLp = @wcore.loopEmpty b
+  let _ = @wcore.localGet b i
+  let _ = @wcore.localGet b len
+  let _ = @wcore.op b 79
+  let _ = @wcore.brIfTo b mDone
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 40
+  let _ = @wcore.op b 108
+  let _ = @wcore.op b 106
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.op b 70
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 40
+  let _ = @wcore.op b 108
+  let _ = @wcore.op b 106
+  let _ = @wcore.i32Load b 2 8
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 40
+  let _ = @wcore.op b 108
+  let _ = @wcore.op b 106
+  let _ = @wcore.i64Load b 3 16
+  let _ = @wcore.callFn b rt.release
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 40
+  let _ = @wcore.op b 108
+  let _ = @wcore.op b 106
+  let _ = @wcore.i32Load b 2 24
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 40
+  let _ = @wcore.op b 108
+  let _ = @wcore.op b 106
+  let _ = @wcore.i64Load b 3 32
+  let _ = @wcore.callFn b rt.release
+  let _ = @wcore.endOp b
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.op b 106
+  let _ = @wcore.localSet b i
+  let _ = @wcore.brTo b mLp
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.localGet b elemPtr
+  let _ = @wcore.callFn b rt.freeRaw
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+
+  -- Free memory & decrement gLive
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.callFn b rt.freeRaw
+  let _ =
+    if rt.rtStats then
+      let _ = @wcore.globalGet b rt.gLive
+      let _ = @wcore.i64Const b 1
+      let _ = @wcore.op b 125
+      @wcore.globalSet b rt.gLive
+    else ()
+
+  @wcore.defineFunc m rt.objDropSlow b
+
+-- ---- live_allocations() -> i64 ----
+fn emitLiveAllocs : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitLiveAllocs m rt =
+  let b = @wcore.newFuncBuf 0
+  let _ = if rt.rtStats then @wcore.globalGet b rt.gLive else @wcore.i64Const b 0
+  @wcore.defineFunc m rt.liveAllocs b
+
+-- ---- cow_reuses() -> i64 ----
+fn emitCowReuses : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitCowReuses m rt =
+  let b = @wcore.newFuncBuf 0
+  let _ = if rt.rtStats then @wcore.globalGet b rt.gCowReuses else @wcore.i64Const b 0
+  @wcore.defineFunc m rt.cowReuses b
+
+-- ---- clamp_fuel(limit: i32) ----
+fn emitClampFuel : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitClampFuel m rt =
+  let b = @wcore.newFuncBuf 1
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.globalSet b rt.gNeedSafepoint
+  let _ = @wcore.globalGet b rt.gFuel
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.op b 74
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.globalSet b rt.gFuel
+  let _ = @wcore.endOp b
+  @wcore.defineFunc m rt.clampFuel b
+
+-- ---- safepoint(ctx: i32) -> i32 ----
+fn emitSafepoint : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitSafepoint m rt =
+  let b = @wcore.newFuncBuf 1
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Load b 2 4
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.op b 71
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.globalSet b rt.gFuel
+  let _ = @wcore.i32Const b 2
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+
+  let _ = @wcore.globalGet b rt.gActiveFibers
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.op b 76
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Load b 2 28
+  let _ = @wcore.op b 69
+  let _ = @wcore.op b 113
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.i32Const b 1048576
+  let _ = @wcore.globalSet b rt.gFuel
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+
+  let _ = @wcore.globalGet b rt.gActiveFibers
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.op b 74
+  let _ = @wcore.ifI32 b
+  let _ = @wcore.i32Const b 4096
+  let _ = @wcore.elseOp b
+  let _ = @wcore.i32Const b 32768
+  let _ = @wcore.endOp b
+  let _ = @wcore.globalSet b rt.gFuel
+  -- ctx+28 selects automatic (0), abortable (1), or synchronous (-1) yielding.
+  -- A direct JS call cannot enter a Suspending import, even if another fiber
+  -- is active. Refill shared fuel above so the other fiber can still yield.
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Load b 2 28
+  let _ = @wcore.i32Const b (-1)
+  let _ = @wcore.op b 70
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+  let _ =
+    if rt.hostSafepointYield >= 0 then
+      let _ = @wcore.localGet b 0
+      let _ = @wcore.callFn b rt.hostSafepointYield
+      let _ = @wcore.localGet b 0
+      let _ = @wcore.i32Load b 2 4
+      let _ = @wcore.i32Const b 0
+      let _ = @wcore.op b 71
+      let _ = @wcore.ifEmpty b
+      let _ = @wcore.i32Const b 0
+      let _ = @wcore.globalSet b rt.gFuel
+      let _ = @wcore.i32Const b 2
+      let _ = @wcore.retOp b
+      @wcore.endOp b
+    else
+      let _ = @wcore.i32Const b 1048576
+      let _ = @wcore.globalSet b rt.gFuel
+      let _ = @wcore.i32Const b 0
+      @wcore.retOp b
+
+  let _ = @wcore.i32Const b 0
+  @wcore.defineFunc m rt.safepoint b
+
+-- ---- fiber_ctx_new() -> i32 ----
+fn emitCtxNew : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitCtxNew m rt =
+  let i32 = @wcore.vtI32 ()
+  let b = @wcore.newFuncBuf 0
+  let ctx = @wcore.addLocal b i32
+  let stack = @wcore.addLocal b i32
+  let stackSize = @wcore.addLocal b i32
+
+  let _ = @wcore.i32Const b 32
+  let _ = @wcore.i32Const b 8
+  let _ = @wcore.callFn b rt.allocRaw
+  let _ = @wcore.localSet b ctx
+  let _ = @wcore.localGet b ctx
+  let _ = @wcore.i32Const b 32
+  let _ = @wcore.callFn b rt.memzero
+
+  let _ = @wcore.globalGet b rt.gActiveFibers
+  let _ = @wcore.op b 69
+  let _ = @wcore.ifI32 b
+  let _ = @wcore.i32Const b 524288
+  let _ = @wcore.elseOp b
+  let _ = @wcore.i32Const b 65536
+  let _ = @wcore.endOp b
+  let _ = @wcore.localTee b stackSize
+  let _ = @wcore.i32Const b 8
+  let _ = @wcore.callFn b rt.allocRaw
+  let _ = @wcore.localSet b stack
+
+  let _ = @wcore.localGet b ctx
+  let _ = @wcore.i32Const b 2048
+  let _ = @wcore.i32Store b 2 0
+  let _ = @wcore.localGet b ctx
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.i32Store b 2 4
+  let _ = @wcore.localGet b ctx
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.i32Store b 2 8
+  let _ = @wcore.localGet b ctx
+  let _ = @wcore.localGet b stack
+  let _ = @wcore.i32Store b 2 16
+  let _ = @wcore.localGet b ctx
+  let _ = @wcore.localGet b stack
+  let _ = @wcore.i32Store b 2 20
+  let _ = @wcore.localGet b ctx
+  let _ = @wcore.localGet b stackSize
+  let _ = @wcore.i32Store b 2 24
+  let _ = @wcore.localGet b ctx
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.i32Store b 2 28
+
+  let _ = @wcore.globalGet b rt.gActiveFibers
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.op b 106
+  let _ = @wcore.globalSet b rt.gActiveFibers
+  let _ = @wcore.globalGet b rt.gActiveFibers
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.op b 74
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.globalSet b rt.gNeedSafepoint
+  let _ = @wcore.globalGet b rt.gFuel
+  let _ = @wcore.i32Const b 4096
+  let _ = @wcore.op b 74
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.i32Const b 4096
+  let _ = @wcore.globalSet b rt.gFuel
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+
+  let _ = @wcore.localGet b ctx
+  @wcore.defineFunc m rt.ctxNew b
+
+-- ---- fiber_ctx_free(ctx: i32) ----
+fn emitCtxFree : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitCtxFree m rt =
+  let b = @wcore.newFuncBuf 1
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.op b 69
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.globalGet b rt.gActiveFibers
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.op b 74
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.globalGet b rt.gActiveFibers
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.op b 107
+  let _ = @wcore.globalSet b rt.gActiveFibers
+  let _ = @wcore.endOp b
+  let _ = @wcore.globalGet b rt.gActiveFibers
+  let _ = @wcore.op b 69
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.globalSet b rt.gNeedSafepoint
+  let _ = @wcore.endOp b
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Load b 2 20
+  let _ = @wcore.callFn b rt.freeRaw
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.callFn b rt.freeRaw
+  @wcore.defineFunc m rt.ctxFree b
+
+-- ---- env_new() -> i32 ----
+fn emitEnvNew : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitEnvNew m rt =
+  let b = @wcore.newFuncBuf 0
+  let env = @wcore.addLocal b (@wcore.vtI32 ())
+  let _ = @wcore.i32Const b 4096
+  let _ = @wcore.i32Const b 8
+  let _ = @wcore.callFn b rt.allocRaw
+  let _ = @wcore.localSet b env
+  let _ = @wcore.localGet b env
+  let _ = @wcore.i32Const b 4096
+  let _ = @wcore.callFn b rt.memzero
+  let _ = @wcore.localGet b env
+  @wcore.defineFunc m rt.envNew b
+
+-- ---- env_clone(src: i32) -> i32 ----
+fn emitEnvClone : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitEnvClone m rt =
+  let i32 = @wcore.vtI32 ()
+  let b = @wcore.newFuncBuf 1
+  let dst = @wcore.addLocal b i32
+  let i = @wcore.addLocal b i32
+  let slotPtr = @wcore.addLocal b i32
+
+  let _ = @wcore.callFn b rt.envNew
+  let _ = @wcore.localSet b dst
+
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.op b 71
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.localGet b dst
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.i32Const b 4096
+  let _ = @wcore.callFn b rt.memcopy
+
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.localSet b i
+  let done = @wcore.blockEmpty b
+  let lp = @wcore.loopEmpty b
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 256
+  let _ = @wcore.op b 79
+  let _ = @wcore.brIfTo b done
+  let _ = @wcore.localGet b dst
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 16
+  let _ = @wcore.op b 108
+  let _ = @wcore.op b 106
+  let _ = @wcore.localTee b slotPtr
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.localGet b slotPtr
+  let _ = @wcore.i64Load b 3 8
+  let _ = @wcore.callFn b rt.retain
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.op b 106
+  let _ = @wcore.localSet b i
+  let _ = @wcore.brTo b lp
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+
+  let _ = @wcore.localGet b dst
+  @wcore.defineFunc m rt.envClone b
+
+-- ---- env_free(env: i32) ----
+fn emitEnvFree : @wcore.WasmMod -> @wcore.WasmRt -> Unit with { Mut }
+fn emitEnvFree m rt =
+  let i32 = @wcore.vtI32 ()
+  let b = @wcore.newFuncBuf 1
+  let i = @wcore.addLocal b i32
+  let slotPtr = @wcore.addLocal b i32
+
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.op b 69
+  let _ = @wcore.ifEmpty b
+  let _ = @wcore.retOp b
+  let _ = @wcore.endOp b
+
+  let _ = @wcore.i32Const b 0
+  let _ = @wcore.localSet b i
+  let done = @wcore.blockEmpty b
+  let lp = @wcore.loopEmpty b
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 256
+  let _ = @wcore.op b 79
+  let _ = @wcore.brIfTo b done
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 16
+  let _ = @wcore.op b 108
+  let _ = @wcore.op b 106
+  let _ = @wcore.localTee b slotPtr
+  let _ = @wcore.i32Load b 2 0
+  let _ = @wcore.localGet b slotPtr
+  let _ = @wcore.i64Load b 3 8
+  let _ = @wcore.callFn b rt.release
+  let _ = @wcore.localGet b i
+  let _ = @wcore.i32Const b 1
+  let _ = @wcore.op b 106
+  let _ = @wcore.localSet b i
+  let _ = @wcore.brTo b lp
+  let _ = @wcore.endOp b
+  let _ = @wcore.endOp b
+
+  let _ = @wcore.localGet b 0
+  let _ = @wcore.callFn b rt.freeRaw
+  @wcore.defineFunc m rt.envFree b

@@ -1,0 +1,1294 @@
+-- Pure Wasm Component Model library emitter for `--target wasm-cm`.
+-- Emits zero-import Core Wasm modules with zero-copy TkyString/Bytes cabi_realloc
+-- header prefixing, lazy reusable execution ctx/env, recursive Canonical ABI
+-- lower/lift helpers, Perceus-RC tracked post-return cleanup, and Component wrapping.
+
+-- Magic prefix placed at obj = ptr - 20 for align == 1 cabi_realloc blocks:
+--   obj +  0: i64 CABI_MAGIC_LO  (0x544B595F43414249 = "TKY_CABI")
+--   obj +  8: i32 CABI_MAGIC_TAG (0x544B5942 = "TKYB")
+--   obj + 12: i32 0
+--   obj + 16: i32 new_size
+--   obj + 20: payload bytes (ptr returned to host)
+fn cmMagicLo : Unit -> Int
+fn cmMagicLo () = 6074046421985313353
+
+fn cmMagicTag : Unit -> Int
+fn cmMagicTag () = 1414224194
+
+fn cmMaxAlign1Size : Unit -> Int
+fn cmMaxAlign1Size () = 2147483584
+
+fn cmAlignTo : Int -> Int -> Int
+fn cmAlignTo off al = @wasm_cm.cabiAlignTo off al
+
+fn cmMax : Int -> Int -> Int
+fn cmMax a b = if a > b then a else b
+
+fn cmDummySpan : Unit -> @syn.Span
+fn cmDummySpan () = @syn.Span { file = "", line = 0, col = 0 }
+
+fn cmDummyDef : Unit -> @typ.DefId
+fn cmDummyDef () = @typ.DefId { pkg = (-1), name = "" }
+
+fn cmDummyRec : Unit -> @typ.RecordInfo with { Mut }
+fn cmDummyRec () =
+  @typ.RecordInfo {
+    id = cmDummyDef (), name = "", vis = @syn.VisPrivate, typeParams = [],
+    fieldNames = [], fieldTys = [], fieldIndex = @map.empty (),
+    whereClause = None, derivesSchema = false, schemaOpts = @typ.emptySchemaDeriveOpts (), isFiberLocal = false, span = cmDummySpan ()
+  }
+
+fn cmDummyAdt : Unit -> @typ.AdtInfo
+fn cmDummyAdt () =
+  @typ.AdtInfo {
+    id = cmDummyDef (), vis = @syn.VisPrivate, typeParams = [],
+    variants = [], derivesSchema = false, schemaOpts = @typ.emptySchemaDeriveOpts (), isFiberLocal = false, span = cmDummySpan ()
+  }
+
+fn cmDummyErr : Unit -> @typ.ErrorInfo with { Mut }
+fn cmDummyErr () =
+  @typ.ErrorInfo {
+    id = cmDummyDef (), name = "", vis = @syn.VisPrivate, tag = 0,
+    fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), span = cmDummySpan ()
+  }
+
+fn cmDummyFn : Unit -> @typ.FnInfo with { Mut }
+fn cmDummyFn () =
+  @typ.FnInfo {
+    name = "", vis = @syn.VisPrivate, params = [], paramTys = [], retTy = @typ.TUnit,
+    effects = @typ.pureRow (), hasExplicitSig = false, reqExprs = [], ensExprs = [],
+    body = @syn.EUnit (cmDummySpan ()), span = cmDummySpan (),
+    traitBounds = [], polyLitObls = [], isMonoTemplate = false
+  }
+
+pub(all) record CmExportSpec {
+  mirExp : @mir.MirExport,
+  kebabName : String,
+  cmParams : Array (Int, String, @wasm_cm.CabiTyLayout),
+  resOpt : Option @wasm_cm.CabiTyLayout,
+  argsFlat : @wasm_cm.CabiFlat,
+  resFlat : @wasm_cm.CabiFlat,
+  hasEffectErrors : Bool,
+  multiErrDefs : List @typ.DefId,
+  okOpt : Option @wasm_cm.CabiTyLayout,
+  errOpt : Option @wasm_cm.CabiTyLayout
+}
+
+record CmRtState {
+  m : @wcore.WasmMod,
+  rt : @wcore.WasmRt,
+  cmOutPtr : Int,
+  cmRetArea : Int,
+  gCmCtx : Int,
+  gCmEnv : Int,
+  gPostRetTag : Int,
+  gPostRetVal : Int,
+  gPostRawList : Int,
+  fnIsPrefixed : Int,
+  fnCabiFreeRaw : Int,
+  fnCabiRealloc : Int,
+  fnAdoptString : Int,
+  fnAdoptBytes : Int,
+  fnAdoptMutBuf : Int,
+  fnPushRaw : Int,
+  fnFreeRawList : Int,
+  fnEnsureCtxEnv : Int,
+  listLowerFns : MutableMap String Int,
+  listLiftFns : MutableMap String Int
+}
+
+fn cmFindPkgByPath : List @typ.CheckedPkg -> String -> Int -> Option @typ.CheckedPkg
+fn cmFindPkgByPath pkgs target i =
+  if i < 0 || i >= @list.len pkgs then None
+  else
+    let p = @list.at pkgs i
+    if p.path == target then Some p
+    else cmFindPkgByPath pkgs target (i + 1)
+
+fn cmCollectParamFlats : Array (Int, String, @wasm_cm.CabiTyLayout) -> Int -> @wasm_cm.CabiFlat -> @wasm_cm.CabiFlat
+fn cmCollectParamFlats ps i acc =
+  if i < 0 || i >= @array.len ps then acc
+  else
+    let (_, _, lay) = @array.at ps i
+    cmCollectParamFlats ps (i + 1) (@wasm_cm.cabiFlatPair acc lay.flat)
+
+fn cmCollectErrDefs : List String -> Map String @typ.DefId -> Int -> MutableArray @typ.DefId -> Unit with { Mut }
+fn cmCollectErrDefs ks errMap i out =
+  if i < 0 || i >= @list.len ks then ()
+  else
+    let _ = @mutableArray.push out (@map.getOr errMap (@list.at ks i) (cmDummyDef ()))
+    cmCollectErrDefs ks errMap (i + 1) out
+
+fn cmCollectExportSpecs : @mir.MirProgram -> @typ.CheckedWorkspace -> Array CmExportSpec ! [IoError] with { Mut }
+fn cmCollectExportSpecs prog ws =
+  let out = @mutableArray.new ()
+  let _ = cmCollectExportSpecsLoop prog.exports ws 0 out
+  @mutableArray.toArray out
+
+fn cmCollectExportSpecsLoop : List @mir.MirExport -> @typ.CheckedWorkspace -> Int -> MutableArray CmExportSpec -> Unit ! [IoError] with { Mut }
+fn cmCollectExportSpecsLoop exps ws i out =
+  if i < 0 || i >= @list.len exps then ()
+  else
+    let exp = @list.at exps i
+    let pkg =
+      match cmFindPkgByPath ws.packages exp.pkgPath 0 with
+        | Some p -> p
+        | None -> raise (IoError { message = "wasm-cm: cannot find package for export " ++ exp.pkgPath ++ "." ++ exp.fnName })
+    let finfo =
+      if @map.has pkg.fns exp.fnName then @map.getOr pkg.fns exp.fnName (cmDummyFn ())
+      else raise (IoError { message = "wasm-cm: cannot find function info for export " ++ exp.pkgPath ++ "." ++ exp.fnName })
+    let (params, resOpt) = @wasm_cm.cabiLayoutFnSignature ws exp.fnName finfo
+    let argsFlat = cmCollectParamFlats params 0 (@wasm_cm.cabiFlatUnit ())
+    let resFlat =
+      match resOpt with
+        | Some l -> l.flat
+        | None -> @wasm_cm.cabiFlatUnit ()
+    let errKs = @map.keys finfo.effects.errors
+    let errLen = @list.len errKs
+    let hasErr = errLen > 0
+    let okOpt = if @wasm_cm.cmIsUnitTy finfo.retTy then None else Some (@wasm_cm.cabiLayoutTy ws finfo.retTy)
+    let (multiErrDefs, errOpt) =
+      if errLen == 0 then ([], None)
+      else if errLen == 1 then
+        let d = @map.getOr finfo.effects.errors (@list.at errKs 0) (cmDummyDef ())
+        ([], Some (@wasm_cm.cabiLayoutErrorDef ws d))
+      else
+        let ds = @mutableArray.new ()
+        let _ = cmCollectErrDefs errKs finfo.effects.errors 0 ds
+        let dlist = @mutableArray.toList ds
+        (dlist, Some (@wasm_cm.cabiLayoutMultiError ws exp.fnName dlist))
+    let _ = @mutableArray.push out (CmExportSpec {
+      mirExp = exp,
+      kebabName = @wasm_cm.toRawKebabCase exp.fnName,
+      cmParams = params,
+      resOpt = resOpt,
+      argsFlat = argsFlat,
+      resFlat = resFlat,
+      hasEffectErrors = hasErr,
+      multiErrDefs = multiErrDefs,
+      okOpt = okOpt,
+      errOpt = errOpt
+    })
+    cmCollectExportSpecsLoop exps ws (i + 1) out
+
+fn cmComputeMaxRetArea : Array CmExportSpec -> Int -> Int -> Int
+fn cmComputeMaxRetArea specs i best =
+  if i < 0 || i >= @array.len specs then best
+  else
+    let sp = @array.at specs i
+    let next =
+      if @array.len sp.resFlat.lanes > 1 then
+        match sp.resOpt with
+          | Some l -> cmMax best (cmAlignTo l.size 16)
+          | None -> best
+      else best
+    cmComputeMaxRetArea specs (i + 1) next
+
+-- ---- Structural Layout Key (for list/array helper memoization) ----
+
+fn cmFieldsKey : Array @wasm_cm.CabiFieldInfo -> Int -> MutableBuffer -> Unit with { Mut }
+fn cmFieldsKey fs i out =
+  if i < 0 || i >= @array.len fs then ()
+  else
+    let f = @array.at fs i
+    let _ = @mutableBuffer.pushStr out (f.name ++ "@" ++ @int.toString f.offset ++ ":" ++ cmLayoutKey f.layout ++ ",")
+    cmFieldsKey fs (i + 1) out
+
+fn cmCasesKey : Array @wasm_cm.CabiCaseInfo -> Int -> MutableBuffer -> Unit with { Mut }
+fn cmCasesKey cs i out =
+  if i < 0 || i >= @array.len cs then ()
+  else
+    let c = @array.at cs i
+    let _ = @mutableBuffer.pushStr out (c.name ++ "#" ++ @int.toString c.tag ++ ":")
+    let _ =
+      if c.arity == 0 then @mutableBuffer.pushStr out "0,"
+      else if c.arity == 1 then
+        match c.payload with
+          | Some p -> @mutableBuffer.pushStr out (cmLayoutKey p ++ ",")
+          | None -> @mutableBuffer.pushStr out "0,"
+      else
+        let _ = @mutableBuffer.pushStr out "("
+        let _ = cmFieldsKey c.tupleFields 0 out
+        @mutableBuffer.pushStr out "),"
+    cmCasesKey cs (i + 1) out
+
+fn cmLayoutKey : @wasm_cm.CabiTyLayout -> String with { Mut }
+fn cmLayoutKey lay =
+  match lay.kind with
+    | @wasm_cm.CkUnit -> "u"
+    | @wasm_cm.CkBool -> "b"
+    | @wasm_cm.CkS8 -> "s8"
+    | @wasm_cm.CkU8 -> "u8"
+    | @wasm_cm.CkS16 -> "s16"
+    | @wasm_cm.CkU16 -> "u16"
+    | @wasm_cm.CkS32 -> "s32"
+    | @wasm_cm.CkU32 -> "u32"
+    | @wasm_cm.CkS64 -> "s64"
+    | @wasm_cm.CkU64 -> "u64"
+    | @wasm_cm.CkF32 -> "f32"
+    | @wasm_cm.CkF64 -> "f64"
+    | @wasm_cm.CkChar -> "ch"
+    | @wasm_cm.CkString -> "str"
+    | @wasm_cm.CkBytes -> "bytes"
+    | @wasm_cm.CkMutBuf -> "mbuf"
+    | @wasm_cm.CkList inner -> "list<" ++ cmLayoutKey inner ++ ">"
+    | @wasm_cm.CkArray inner -> "arr<" ++ cmLayoutKey inner ++ ">"
+    | @wasm_cm.CkTuple fs ->
+      let b = @mutableBuffer.new ()
+      let _ = @mutableBuffer.pushStr b "tup<"
+      let _ = cmFieldsKey fs 0 b
+      let _ = @mutableBuffer.pushStr b ">"
+      @mutableBuffer.toString b
+    | @wasm_cm.CkRecord nm fs ->
+      let b = @mutableBuffer.new ()
+      let _ = @mutableBuffer.pushStr b ("rec:" ++ nm ++ "{")
+      let _ = cmFieldsKey fs 0 b
+      let _ = @mutableBuffer.pushStr b "}"
+      @mutableBuffer.toString b
+    | @wasm_cm.CkEnum nm cnt -> "enum:" ++ nm ++ ":" ++ @int.toString cnt
+    | @wasm_cm.CkVariant nm ds po cs ->
+      let b = @mutableBuffer.new ()
+      let _ = @mutableBuffer.pushStr b ("var:" ++ nm ++ ":" ++ @int.toString ds ++ ":" ++ @int.toString po ++ "{")
+      let _ = cmCasesKey cs 0 b
+      let _ = @mutableBuffer.pushStr b "}"
+      @mutableBuffer.toString b
+    | @wasm_cm.CkOption _ _ inner -> "opt<" ++ cmLayoutKey inner ++ ">"
+    | @wasm_cm.CkResult _ _ okOpt errOpt ->
+      let okK =
+        match okOpt with
+          | Some l -> cmLayoutKey l
+          | None -> "_"
+      let errK =
+        match errOpt with
+          | Some l -> cmLayoutKey l
+          | None -> "_"
+      "res<" ++ okK ++ "," ++ errK ++ ">"
+    | @wasm_cm.CkError nm tag fs ->
+      let b = @mutableBuffer.new ()
+      let _ = @mutableBuffer.pushStr b ("err:" ++ nm ++ "#" ++ @int.toString tag ++ "{")
+      let _ = cmFieldsKey fs 0 b
+      let _ = @mutableBuffer.pushStr b "}"
+      @mutableBuffer.toString b
+
+-- ---- Zero-Copy cabi_realloc & Runtime Support Helpers ----
+
+fn cmEmitRuntimeHelpers : CmRtState -> Unit with { Mut }
+fn cmEmitRuntimeHelpers st =
+  let m = st.m
+  let rt = st.rt
+  let i32 = @wcore.vtI32 ()
+
+  -- cm_is_prefixed(ptr: i32) -> i32 (1 if ptr carries valid CABI magic prefix)
+  let fbPre = @wcore.newFuncBuf 1
+  let _ = @wcore.localGet fbPre 0
+  let _ = @wcore.i32Const fbPre 1620
+  let _ = @wcore.op fbPre 79 -- i32.ge_u
+  let _ = @wcore.ifI32 fbPre
+  let _ = @wcore.localGet fbPre 0
+  let _ = @wcore.i32Const fbPre 20
+  let _ = @wcore.op fbPre 107
+  let _ = @wcore.i64Load fbPre 0 0
+  let _ = @wcore.i64Const fbPre (cmMagicLo ())
+  let _ = @wcore.op fbPre 81 -- i64.eq
+  let _ = @wcore.localGet fbPre 0
+  let _ = @wcore.i32Const fbPre 12
+  let _ = @wcore.op fbPre 107
+  let _ = @wcore.i32Load fbPre 0 0
+  let _ = @wcore.i32Const fbPre (cmMagicTag ())
+  let _ = @wcore.op fbPre 70 -- i32.eq
+  let _ = @wcore.op fbPre 113 -- i32.and
+  let _ = @wcore.elseOp fbPre
+  let _ = @wcore.i32Const fbPre 0
+  let _ = @wcore.endOp fbPre
+  let _ = @wcore.defineFunc m st.fnIsPrefixed fbPre
+
+  -- cm_free_raw(ptr: i32)
+  let fbFree = @wcore.newFuncBuf 1
+  let _ = @wcore.localGet fbFree 0
+  let _ = @wcore.op fbFree 69 -- i32.eqz
+  let _ = @wcore.ifEmpty fbFree
+  let _ = @wcore.retOp fbFree
+  let _ = @wcore.endOp fbFree
+  let _ = @wcore.localGet fbFree 0
+  let _ = @wcore.callFn fbFree st.fnIsPrefixed
+  let _ = @wcore.ifEmpty fbFree
+  let _ = @wcore.localGet fbFree 0
+  let _ = @wcore.i32Const fbFree 20
+  let _ = @wcore.op fbFree 107
+  let _ = @wcore.i64Const fbFree 0
+  let _ = @wcore.i64Store fbFree 0 0
+  let _ = @wcore.localGet fbFree 0
+  let _ = @wcore.i32Const fbFree 12
+  let _ = @wcore.op fbFree 107
+  let _ = @wcore.i32Const fbFree 0
+  let _ = @wcore.i32Store fbFree 0 0
+  let _ = @wcore.localGet fbFree 0
+  let _ = @wcore.i32Const fbFree 20
+  let _ = @wcore.op fbFree 107
+  let _ = @wcore.callFn fbFree rt.freeRaw
+  let _ = @wcore.elseOp fbFree
+  let _ = @wcore.localGet fbFree 0
+  let _ = @wcore.callFn fbFree rt.freeRaw
+  let _ = @wcore.endOp fbFree
+  let _ = @wcore.defineFunc m st.fnCabiFreeRaw fbFree
+
+  -- cabi_realloc(old_ptr: i32, old_size: i32, align: i32, new_size: i32) -> i32
+  let fbRe = @wcore.newFuncBuf 4
+  let newPtr = @wcore.addLocal fbRe i32
+  let baseObj = @wcore.addLocal fbRe i32
+  let effAlign = @wcore.addLocal fbRe i32
+  let copyLen = @wcore.addLocal fbRe i32
+  -- new_size == 0 -> free old_ptr if non-null and return 0
+  let _ = @wcore.localGet fbRe 3
+  let _ = @wcore.op fbRe 69
+  let _ = @wcore.ifEmpty fbRe
+  let _ = @wcore.localGet fbRe 0
+  let _ = @wcore.callFn fbRe st.fnCabiFreeRaw
+  let _ = @wcore.i32Const fbRe 0
+  let _ = @wcore.retOp fbRe
+  let _ = @wcore.endOp fbRe
+  -- allocate new block: prefixed when align <= 1, else allocRaw(new_size, max(align, 8))
+  let _ = @wcore.localGet fbRe 2
+  let _ = @wcore.i32Const fbRe 1
+  let _ = @wcore.op fbRe 77 -- i32.le_u
+  let _ = @wcore.ifEmpty fbRe
+  let _ = @wcore.localGet fbRe 3
+  let _ = @wcore.i32Const fbRe (cmMaxAlign1Size ())
+  let _ = @wcore.op fbRe 75 -- i32.gt_u
+  let _ = @wcore.ifEmpty fbRe
+  let _ = @wcore.op fbRe 0
+  let _ = @wcore.endOp fbRe
+  let _ = @wcore.localGet fbRe 3
+  let _ = @wcore.i32Const fbRe 24
+  let _ = @wcore.op fbRe 106
+  let _ = @wcore.i32Const fbRe 8
+  let _ = @wcore.callFn fbRe rt.allocRaw
+  let _ = @wcore.localTee fbRe baseObj
+  let _ = @wcore.i64Const fbRe (cmMagicLo ())
+  let _ = @wcore.i64Store fbRe 3 0
+  let _ = @wcore.localGet fbRe baseObj
+  let _ = @wcore.i32Const fbRe (cmMagicTag ())
+  let _ = @wcore.i32Store fbRe 2 8
+  let _ = @wcore.localGet fbRe baseObj
+  let _ = @wcore.i32Const fbRe 0
+  let _ = @wcore.i32Store fbRe 2 12
+  let _ = @wcore.localGet fbRe baseObj
+  let _ = @wcore.localGet fbRe 3
+  let _ = @wcore.i32Store fbRe 2 16
+  let _ = @wcore.localGet fbRe baseObj
+  let _ = @wcore.i32Const fbRe 20
+  let _ = @wcore.op fbRe 106
+  let _ = @wcore.localSet fbRe newPtr
+  let _ = @wcore.elseOp fbRe
+  let _ = @wcore.localGet fbRe 2
+  let _ = @wcore.i32Const fbRe 8
+  let _ = @wcore.op fbRe 73 -- i32.lt_u
+  let _ = @wcore.ifI32 fbRe
+  let _ = @wcore.i32Const fbRe 8
+  let _ = @wcore.elseOp fbRe
+  let _ = @wcore.localGet fbRe 2
+  let _ = @wcore.endOp fbRe
+  let _ = @wcore.localSet fbRe effAlign
+  let _ = @wcore.localGet fbRe 3
+  let _ = @wcore.localGet fbRe effAlign
+  let _ = @wcore.callFn fbRe rt.allocRaw
+  let _ = @wcore.localSet fbRe newPtr
+  let _ = @wcore.endOp fbRe
+  -- if old_ptr != 0: copy min_u(old_size, new_size) bytes and free old_ptr
+  let _ = @wcore.localGet fbRe 0
+  let _ = @wcore.i32Const fbRe 0
+  let _ = @wcore.op fbRe 71
+  let _ = @wcore.ifEmpty fbRe
+  let _ = @wcore.localGet fbRe 1
+  let _ = @wcore.localGet fbRe 3
+  let _ = @wcore.op fbRe 73
+  let _ = @wcore.ifI32 fbRe
+  let _ = @wcore.localGet fbRe 1
+  let _ = @wcore.elseOp fbRe
+  let _ = @wcore.localGet fbRe 3
+  let _ = @wcore.endOp fbRe
+  let _ = @wcore.localTee fbRe copyLen
+  let _ = @wcore.i32Const fbRe 0
+  let _ = @wcore.op fbRe 75
+  let _ = @wcore.ifEmpty fbRe
+  let _ = @wcore.localGet fbRe newPtr
+  let _ = @wcore.localGet fbRe 0
+  let _ = @wcore.localGet fbRe copyLen
+  let _ = @wcore.callFn fbRe rt.memcopy
+  let _ = @wcore.endOp fbRe
+  let _ = @wcore.localGet fbRe 0
+  let _ = @wcore.callFn fbRe st.fnCabiFreeRaw
+  let _ = @wcore.endOp fbRe
+  let _ = @wcore.localGet fbRe newPtr
+  let _ = @wcore.defineFunc m st.fnCabiRealloc fbRe
+
+  -- cm_adopt_string(ptr: i32, len: i32) -> i32 (in-place zero-copy for prefixed align==1 blocks)
+  let fbStr = @wcore.newFuncBuf 2
+  let strObj = @wcore.addLocal fbStr i32
+  let _ = @wcore.localGet fbStr 1
+  let _ = @wcore.op fbStr 69
+  let _ = @wcore.ifEmpty fbStr
+  let _ = @wcore.localGet fbStr 0
+  let _ = @wcore.callFn fbStr st.fnCabiFreeRaw
+  let _ = @wcore.i32Const fbStr 0
+  let _ = @wcore.i32Const fbStr 0
+  let _ = @wcore.callFn fbStr rt.strNew
+  let _ = @wcore.retOp fbStr
+  let _ = @wcore.endOp fbStr
+  let _ = @wcore.localGet fbStr 0
+  let _ = @wcore.callFn fbStr st.fnIsPrefixed
+  let _ = @wcore.ifEmpty fbStr
+  let _ = @wcore.localGet fbStr 0
+  let _ = @wcore.i32Const fbStr 4
+  let _ = @wcore.op fbStr 107
+  let _ = @wcore.i32Load fbStr 0 0
+  let _ = @wcore.localGet fbStr 1
+  let _ = @wcore.op fbStr 70
+  let _ = @wcore.ifEmpty fbStr
+  -- Convert header in-place to TkyString (rc=1, kind=1, tag=0, len=len, NUL byte)
+  let _ = @wcore.localGet fbStr 0
+  let _ = @wcore.i32Const fbStr 20
+  let _ = @wcore.op fbStr 107
+  let _ = @wcore.localTee fbStr strObj
+  let _ = @wcore.i64Const fbStr 1
+  let _ = @wcore.i64Store fbStr 3 0
+  let _ = @wcore.localGet fbStr strObj
+  let _ = @wcore.i32Const fbStr 1
+  let _ = @wcore.i32Store fbStr 2 8
+  let _ = @wcore.localGet fbStr strObj
+  let _ = @wcore.i32Const fbStr 0
+  let _ = @wcore.i32Store fbStr 2 12
+  let _ = @wcore.localGet fbStr strObj
+  let _ = @wcore.localGet fbStr 1
+  let _ = @wcore.i32Store fbStr 2 16
+  let _ = @wcore.localGet fbStr strObj
+  let _ = @wcore.localGet fbStr 1
+  let _ = @wcore.op fbStr 106
+  let _ = @wcore.i32Const fbStr 0
+  let _ = @wcore.i32Store8 fbStr 20
+  let _ =
+    if rt.rtStats then
+      let _ = @wcore.globalGet fbStr rt.gLive
+      let _ = @wcore.i64Const fbStr 1
+      let _ = @wcore.op fbStr 124
+      @wcore.globalSet fbStr rt.gLive
+    else ()
+  let _ = @wcore.localGet fbStr strObj
+  let _ = @wcore.retOp fbStr
+  let _ = @wcore.endOp fbStr
+  let _ = @wcore.endOp fbStr
+  -- Fallback copy when buffer was not prefixed or length differs
+  let _ = @wcore.localGet fbStr 0
+  let _ = @wcore.localGet fbStr 1
+  let _ = @wcore.callFn fbStr rt.strNew
+  let _ = @wcore.localSet fbStr strObj
+  let _ = @wcore.localGet fbStr 0
+  let _ = @wcore.callFn fbStr st.fnCabiFreeRaw
+  let _ = @wcore.localGet fbStr strObj
+  let _ = @wcore.defineFunc m st.fnAdoptString fbStr
+
+  -- cm_adopt_bytes(ptr: i32, len: i32) -> i32 (std/bytes.Bytes = Record { raw : String })
+  let fbBy = @wcore.newFuncBuf 2
+  let rawStr = @wcore.addLocal fbBy i32
+  let recObj = @wcore.addLocal fbBy i32
+  let _ = @wcore.localGet fbBy 0
+  let _ = @wcore.localGet fbBy 1
+  let _ = @wcore.callFn fbBy st.fnAdoptString
+  let _ = @wcore.localSet fbBy rawStr
+  let _ = @wcore.i32Const fbBy 40
+  let _ = @wcore.i32Const fbBy 8
+  let _ = @wcore.i32Const fbBy 2
+  let _ = @wcore.i32Const fbBy 0
+  let _ = @wcore.callFn fbBy rt.allocObj
+  let _ = @wcore.localTee fbBy recObj
+  let _ = @wcore.i32Const fbBy 1
+  let _ = @wcore.i32Store fbBy 2 16
+  let _ = @wcore.localGet fbBy recObj
+  let _ = @wcore.i32Const fbBy 3
+  let _ = @wcore.i32Store fbBy 2 24
+  let _ = @wcore.localGet fbBy recObj
+  let _ = @wcore.localGet fbBy rawStr
+  let _ = @wcore.op fbBy 173
+  let _ = @wcore.i64Store fbBy 3 32
+  let _ = @wcore.localGet fbBy recObj
+  let _ = @wcore.defineFunc m st.fnAdoptBytes fbBy
+
+  -- cm_adopt_mutbuf(ptr: i32, len: i32) -> i32 (MutableBuffer kind=25)
+  let fbMb = @wcore.newFuncBuf 2
+  let mbObj = @wcore.addLocal fbMb i32
+  let mbData = @wcore.addLocal fbMb i32
+  let _ = @wcore.i32Const fbMb 32
+  let _ = @wcore.i32Const fbMb 8
+  let _ = @wcore.i32Const fbMb 25
+  let _ = @wcore.i32Const fbMb 0
+  let _ = @wcore.callFn fbMb rt.allocObj
+  let _ = @wcore.localSet fbMb mbObj
+  let _ = @wcore.localGet fbMb 1
+  let _ = @wcore.op fbMb 69
+  let _ = @wcore.ifEmpty fbMb
+  let _ = @wcore.localGet fbMb 0
+  let _ = @wcore.callFn fbMb st.fnCabiFreeRaw
+  let _ = @wcore.localGet fbMb mbObj
+  let _ = @wcore.retOp fbMb
+  let _ = @wcore.endOp fbMb
+  let _ = @wcore.localGet fbMb 0
+  let _ = @wcore.callFn fbMb st.fnIsPrefixed
+  let _ = @wcore.ifEmpty fbMb
+  let _ = @wcore.localGet fbMb 1
+  let _ = @wcore.i32Const fbMb 8
+  let _ = @wcore.callFn fbMb rt.allocRaw
+  let _ = @wcore.localTee fbMb mbData
+  let _ = @wcore.localGet fbMb 0
+  let _ = @wcore.localGet fbMb 1
+  let _ = @wcore.callFn fbMb rt.memcopy
+  let _ = @wcore.localGet fbMb 0
+  let _ = @wcore.callFn fbMb st.fnCabiFreeRaw
+  let _ = @wcore.elseOp fbMb
+  let _ = @wcore.localGet fbMb 0
+  let _ = @wcore.localSet fbMb mbData
+  let _ = @wcore.endOp fbMb
+  let _ = @wcore.localGet fbMb mbObj
+  let _ = @wcore.localGet fbMb 1
+  let _ = @wcore.i32Store fbMb 2 16
+  let _ = @wcore.localGet fbMb mbObj
+  let _ = @wcore.localGet fbMb 1
+  let _ = @wcore.i32Store fbMb 2 20
+  let _ = @wcore.localGet fbMb mbObj
+  let _ = @wcore.localGet fbMb mbData
+  let _ = @wcore.i32Store fbMb 2 24
+  let _ = @wcore.localGet fbMb mbObj
+  let _ = @wcore.defineFunc m st.fnAdoptMutBuf fbMb
+
+  -- cm_push_raw(rawPtr: i32)
+  let fbPush = @wcore.newFuncBuf 1
+  let node = @wcore.addLocal fbPush i32
+  let _ = @wcore.i32Const fbPush 16
+  let _ = @wcore.i32Const fbPush 8
+  let _ = @wcore.callFn fbPush rt.allocRaw
+  let _ = @wcore.localTee fbPush node
+  let _ = @wcore.globalGet fbPush st.gPostRawList
+  let _ = @wcore.i32Store fbPush 2 0
+  let _ = @wcore.localGet fbPush node
+  let _ = @wcore.localGet fbPush 0
+  let _ = @wcore.i32Store fbPush 2 4
+  let _ = @wcore.localGet fbPush node
+  let _ = @wcore.globalSet fbPush st.gPostRawList
+  let _ = @wcore.defineFunc m st.fnPushRaw fbPush
+
+  -- cm_free_raw_list()
+  let fbFr = @wcore.newFuncBuf 0
+  let cur = @wcore.addLocal fbFr i32
+  let nxt = @wcore.addLocal fbFr i32
+  let rp = @wcore.addLocal fbFr i32
+  let _ = @wcore.globalGet fbFr st.gPostRawList
+  let _ = @wcore.localSet fbFr cur
+  let done = @wcore.blockEmpty fbFr
+  let lp = @wcore.loopEmpty fbFr
+  let _ = @wcore.localGet fbFr cur
+  let _ = @wcore.op fbFr 69
+  let _ = @wcore.brIfTo fbFr done
+  let _ = @wcore.localGet fbFr cur
+  let _ = @wcore.i32Load fbFr 2 0
+  let _ = @wcore.localSet fbFr nxt
+  let _ = @wcore.localGet fbFr cur
+  let _ = @wcore.i32Load fbFr 2 4
+  let _ = @wcore.localTee fbFr rp
+  let _ = @wcore.i32Const fbFr 0
+  let _ = @wcore.op fbFr 71
+  let _ = @wcore.ifEmpty fbFr
+  let _ = @wcore.localGet fbFr rp
+  let _ = @wcore.callFn fbFr rt.freeRaw
+  let _ = @wcore.endOp fbFr
+  let _ = @wcore.localGet fbFr cur
+  let _ = @wcore.callFn fbFr rt.freeRaw
+  let _ = @wcore.localGet fbFr nxt
+  let _ = @wcore.localSet fbFr cur
+  let _ = @wcore.brTo fbFr lp
+  let _ = @wcore.endOp fbFr
+  let _ = @wcore.endOp fbFr
+  let _ = @wcore.i32Const fbFr 0
+  let _ = @wcore.globalSet fbFr st.gPostRawList
+  let _ = @wcore.defineFunc m st.fnFreeRawList fbFr
+
+  -- cm_ensure_ctx_env()
+  let fbCe = @wcore.newFuncBuf 0
+  let ctx = @wcore.addLocal fbCe i32
+  let _ = @wcore.globalGet fbCe st.gCmCtx
+  let _ = @wcore.op fbCe 69
+  let _ = @wcore.ifEmpty fbCe
+  let _ = @wcore.callFn fbCe rt.ctxNew
+  let _ = @wcore.globalSet fbCe st.gCmCtx
+  let _ = @wcore.endOp fbCe
+  let _ = @wcore.globalGet fbCe st.gCmCtx
+  let _ = @wcore.localTee fbCe ctx
+  let _ = @wcore.i32Const fbCe 0
+  let _ = @wcore.i32Store fbCe 2 4
+  let _ = @wcore.localGet fbCe ctx
+  let _ = @wcore.localGet fbCe ctx
+  let _ = @wcore.i32Load fbCe 2 16
+  let _ = @wcore.i32Store fbCe 2 20
+  let _ = @wcore.localGet fbCe ctx
+  let _ = @wcore.i32Const fbCe (-1)
+  let _ = @wcore.i32Store fbCe 2 28
+  let _ = @wcore.globalGet fbCe st.gCmEnv
+  let _ = @wcore.op fbCe 69
+  let _ = @wcore.ifEmpty fbCe
+  let _ = @wcore.callFn fbCe rt.envNew
+  let _ = @wcore.globalSet fbCe st.gCmEnv
+  let _ = @wcore.endOp fbCe
+  let _ = @wcore.i32Const fbCe 1048576
+  let _ = @wcore.globalSet fbCe rt.gFuel
+  @wcore.defineFunc m st.fnEnsureCtxEnv fbCe
+
+-- ---- Canonical ABI Discriminant & Lane Helpers ----
+
+fn cmEmitLoadDisc : @wcore.FuncBuf -> Int -> Int -> Unit with { Mut }
+fn cmEmitLoadDisc fb discSize off =
+  if discSize == 1 then @wcore.i32Load8U fb off
+  else if discSize == 2 then @wcore.i32Load16U fb off
+  else @wcore.i32Load fb 0 off
+
+fn cmEmitStoreDisc : @wcore.FuncBuf -> Int -> Int -> Unit with { Mut }
+fn cmEmitStoreDisc fb discSize off =
+  if discSize == 1 then @wcore.i32Store8 fb off
+  else if discSize == 2 then @wcore.i32Store16 fb off
+  else @wcore.i32Store fb 0 off
+
+fn cmEmitCoerceLane : @wcore.FuncBuf -> Int -> Int -> Unit with { Mut }
+fn cmEmitCoerceLane fb fromVt toVt =
+  if fromVt == toVt then ()
+  else if fromVt == 126 && toVt == 127 then @wcore.op fb 167
+  else if fromVt == 127 && toVt == 126 then @wcore.op fb 173
+  else if fromVt == 127 && toVt == 125 then @wcore.op fb 190
+  else if fromVt == 126 && toVt == 125 then
+    let _ = @wcore.op fb 167
+    @wcore.op fb 190
+  else if fromVt == 126 && toVt == 124 then @wcore.op fb 191
+  else if fromVt == 125 && toVt == 127 then @wcore.op fb 188
+  else if fromVt == 125 && toVt == 126 then
+    let _ = @wcore.op fb 188
+    @wcore.op fb 173
+  else if fromVt == 124 && toVt == 126 then @wcore.op fb 189
+  else if fromVt == 127 && toVt == 124 then
+    let _ = @wcore.op fb 173
+    @wcore.op fb 191
+  else ()
+
+fn cmEmitMakeEnumObj : CmRtState -> @wcore.FuncBuf -> Int -> Unit with { Mut }
+fn cmEmitMakeEnumObj st fb discLocal =
+  let _ = @wcore.localGet fb discLocal
+  let _ = @wcore.i32Const fb 64
+  let _ = @wcore.op fb 73 -- i32.lt_u
+  let _ = @wcore.ifI32 fb
+  let _ = @wcore.i32Const fb 64
+  let _ = @wcore.localGet fb discLocal
+  let _ = @wcore.i32Const fb 24
+  let _ = @wcore.op fb 108
+  let _ = @wcore.op fb 106
+  let _ = @wcore.elseOp fb
+  let _ = @wcore.i32Const fb 3
+  let _ = @wcore.localGet fb discLocal
+  let _ = @wcore.i32Const fb 0
+  let _ = @wcore.i32Const fb 0
+  let _ = @wcore.callFn fb st.rt.boxNew
+  @wcore.endOp fb
+
+-- ---- Memoized Recursive List / Array Lower & Lift Functions ----
+
+fn cmGetOrEmitListLower : CmRtState -> Bool -> @wasm_cm.CabiTyLayout -> Int with { Mut }
+fn cmGetOrEmitListLower st isArray elemLay =
+  let key = (if isArray then "A:" else "L:") ++ cmLayoutKey elemLay
+  if @mutableMap.has st.listLowerFns key then
+    @mutableMap.getOr st.listLowerFns key 0
+  else
+    let i32 = @wcore.vtI32 ()
+    let fidx = @wcore.declareFunc st.m [i32, i32] [i32]
+    let _ = @mutableMap.set st.listLowerFns key fidx
+    let fb = @wcore.newFuncBuf 2
+    let obj = @wcore.addLocal fb i32
+    let dataPtr = @wcore.addLocal fb i32
+    let idx = @wcore.addLocal fb i32
+    let srcAddr = @wcore.addLocal fb i32
+    let dstSlot = @wcore.addLocal fb i32
+    -- empty fast path
+    let _ = @wcore.localGet fb 1
+    let _ = @wcore.op fb 69
+    let _ = @wcore.ifEmpty fb
+    let _ = @wcore.localGet fb 0
+    let _ = @wcore.callFn fb st.fnCabiFreeRaw
+    let _ = @wcore.i32Const fb (if isArray then 32 else 24)
+    let _ = @wcore.i32Const fb 8
+    let _ = @wcore.i32Const fb (if isArray then 19 else 5)
+    let _ = @wcore.i32Const fb 0
+    let _ = @wcore.callFn fb st.rt.allocObj
+    let _ = @wcore.retOp fb
+    let _ = @wcore.endOp fb
+    -- overflow guards
+    let _ = @wcore.localGet fb 1
+    let _ = @wcore.i32Const fb 134217727
+    let _ = @wcore.op fb 75
+    let _ = @wcore.ifEmpty fb
+    let _ = @wcore.op fb 0
+    let _ = @wcore.endOp fb
+    let _ =
+      if elemLay.size > 0 then
+        let _ = @wcore.localGet fb 1
+        let _ = @wcore.i32Const fb (2147483647 / elemLay.size)
+        let _ = @wcore.op fb 75
+        let _ = @wcore.ifEmpty fb
+        let _ = @wcore.op fb 0
+        @wcore.endOp fb
+      else ()
+    let _ =
+      if isArray then
+        let _ = @wcore.i32Const fb 32
+        let _ = @wcore.i32Const fb 8
+        let _ = @wcore.i32Const fb 19
+        let _ = @wcore.i32Const fb 0
+        let _ = @wcore.callFn fb st.rt.allocObj
+        let _ = @wcore.localTee fb obj
+        let _ = @wcore.localGet fb 1
+        let _ = @wcore.i32Store fb 2 16
+        let _ = @wcore.localGet fb obj
+        let _ = @wcore.localGet fb 1
+        let _ = @wcore.i32Store fb 2 20
+        let _ = @wcore.localGet fb 1
+        let _ = @wcore.i32Const fb 16
+        let _ = @wcore.op fb 108
+        let _ = @wcore.i32Const fb 8
+        let _ = @wcore.callFn fb st.rt.allocRaw
+        let _ = @wcore.localTee fb dataPtr
+        let _ = @wcore.localGet fb 1
+        let _ = @wcore.i32Const fb 16
+        let _ = @wcore.op fb 108
+        let _ = @wcore.callFn fb st.rt.memzero
+        let _ = @wcore.localGet fb obj
+        let _ = @wcore.localGet fb dataPtr
+        @wcore.i32Store fb 2 24
+      else
+        let _ = @wcore.i32Const fb 24
+        let _ = @wcore.localGet fb 1
+        let _ = @wcore.i32Const fb 16
+        let _ = @wcore.op fb 108
+        let _ = @wcore.op fb 106
+        let _ = @wcore.i32Const fb 8
+        let _ = @wcore.i32Const fb 5
+        let _ = @wcore.i32Const fb 0
+        let _ = @wcore.callFn fb st.rt.allocObj
+        let _ = @wcore.localTee fb obj
+        let _ = @wcore.localGet fb 1
+        let _ = @wcore.i32Store fb 2 16
+        let _ = @wcore.localGet fb obj
+        let _ = @wcore.i32Const fb 24
+        let _ = @wcore.op fb 106
+        @wcore.localSet fb dataPtr
+    let _ = @wcore.i32Const fb 0
+    let _ = @wcore.localSet fb idx
+    let done = @wcore.blockEmpty fb
+    let lp = @wcore.loopEmpty fb
+    let _ = @wcore.localGet fb idx
+    let _ = @wcore.localGet fb 1
+    let _ = @wcore.op fb 79
+    let _ = @wcore.brIfTo fb done
+    let _ = @wcore.localGet fb 0
+    let _ =
+      if elemLay.size > 0 then
+        let _ = @wcore.localGet fb idx
+        let _ = @wcore.i32Const fb elemLay.size
+        let _ = @wcore.op fb 108
+        @wcore.op fb 106
+      else ()
+    let _ = @wcore.localSet fb srcAddr
+    let _ = @wcore.localGet fb dataPtr
+    let _ = @wcore.localGet fb idx
+    let _ = @wcore.i32Const fb 16
+    let _ = @wcore.op fb 108
+    let _ = @wcore.op fb 106
+    let _ = @wcore.localSet fb dstSlot
+    let _ = cmEmitLowerFromMem st fb elemLay srcAddr 0 dstSlot 0
+    let _ = @wcore.localGet fb idx
+    let _ = @wcore.i32Const fb 1
+    let _ = @wcore.op fb 106
+    let _ = @wcore.localSet fb idx
+    let _ = @wcore.brTo fb lp
+    let _ = @wcore.endOp fb
+    let _ = @wcore.endOp fb
+    let _ = @wcore.localGet fb 0
+    let _ = @wcore.callFn fb st.fnCabiFreeRaw
+    let _ = @wcore.localGet fb obj
+    let _ = @wcore.defineFunc st.m fidx fb
+    fidx
+
+fn cmGetOrEmitListLift : CmRtState -> Bool -> @wasm_cm.CabiTyLayout -> Int with { Mut }
+fn cmGetOrEmitListLift st isArray elemLay =
+  let key = (if isArray then "A:" else "L:") ++ cmLayoutKey elemLay
+  if @mutableMap.has st.listLiftFns key then
+    @mutableMap.getOr st.listLiftFns key 0
+  else
+    let i32 = @wcore.vtI32 ()
+    let fidx = @wcore.declareFunc st.m [i32, i32] []
+    let _ = @mutableMap.set st.listLiftFns key fidx
+    let fb = @wcore.newFuncBuf 2
+    let len = @wcore.addLocal fb i32
+    let dataPtr = @wcore.addLocal fb i32
+    let buf = @wcore.addLocal fb i32
+    let idx = @wcore.addLocal fb i32
+    let srcSlot = @wcore.addLocal fb i32
+    let dstAddr = @wcore.addLocal fb i32
+    let _ = @wcore.localGet fb 0
+    let _ = @wcore.i32Load fb 2 16
+    let _ = @wcore.localTee fb len
+    let _ = @wcore.op fb 69
+    let _ = @wcore.ifEmpty fb
+    let _ = @wcore.localGet fb 1
+    let _ = @wcore.i32Const fb 0
+    let _ = @wcore.i32Store fb 0 0
+    let _ = @wcore.localGet fb 1
+    let _ = @wcore.i32Const fb 0
+    let _ = @wcore.i32Store fb 0 4
+    let _ = @wcore.retOp fb
+    let _ = @wcore.endOp fb
+    let _ =
+      if isArray then
+        let _ = @wcore.localGet fb 0
+        let _ = @wcore.i32Load fb 2 24
+        @wcore.localSet fb dataPtr
+      else
+        let _ = @wcore.localGet fb 0
+        let _ = @wcore.i32Const fb 24
+        let _ = @wcore.op fb 106
+        @wcore.localSet fb dataPtr
+    let _ =
+      if elemLay.size > 0 then
+        let _ = @wcore.localGet fb len
+        let _ = @wcore.i32Const fb (2147483647 / elemLay.size)
+        let _ = @wcore.op fb 75
+        let _ = @wcore.ifEmpty fb
+        let _ = @wcore.op fb 0
+        let _ = @wcore.endOp fb
+        let _ = @wcore.localGet fb len
+        let _ = @wcore.i32Const fb elemLay.size
+        let _ = @wcore.op fb 108
+        let _ = @wcore.i32Const fb (cmMax elemLay.align 8)
+        let _ = @wcore.callFn fb st.rt.allocRaw
+        let _ = @wcore.localTee fb buf
+        @wcore.callFn fb st.fnPushRaw
+      else
+        let _ = @wcore.i32Const fb 0
+        @wcore.localSet fb buf
+    let _ = @wcore.i32Const fb 0
+    let _ = @wcore.localSet fb idx
+    let done = @wcore.blockEmpty fb
+    let lp = @wcore.loopEmpty fb
+    let _ = @wcore.localGet fb idx
+    let _ = @wcore.localGet fb len
+    let _ = @wcore.op fb 79
+    let _ = @wcore.brIfTo fb done
+    let _ = @wcore.localGet fb dataPtr
+    let _ = @wcore.localGet fb idx
+    let _ = @wcore.i32Const fb 16
+    let _ = @wcore.op fb 108
+    let _ = @wcore.op fb 106
+    let _ = @wcore.localSet fb srcSlot
+    let _ = @wcore.localGet fb buf
+    let _ =
+      if elemLay.size > 0 then
+        let _ = @wcore.localGet fb idx
+        let _ = @wcore.i32Const fb elemLay.size
+        let _ = @wcore.op fb 108
+        @wcore.op fb 106
+      else ()
+    let _ = @wcore.localSet fb dstAddr
+    let _ = cmEmitLiftToMem st fb elemLay srcSlot 0 dstAddr 0
+    let _ = @wcore.localGet fb idx
+    let _ = @wcore.i32Const fb 1
+    let _ = @wcore.op fb 106
+    let _ = @wcore.localSet fb idx
+    let _ = @wcore.brTo fb lp
+    let _ = @wcore.endOp fb
+    let _ = @wcore.endOp fb
+    let _ = @wcore.localGet fb 1
+    let _ = @wcore.localGet fb buf
+    let _ = @wcore.i32Store fb 0 0
+    let _ = @wcore.localGet fb 1
+    let _ = @wcore.localGet fb len
+    let _ = @wcore.i32Store fb 0 4
+    let _ = @wcore.defineFunc st.m fidx fb
+    fidx
+
+-- ---- Lowering: Canonical ABI Memory -> TkyVal slot (dstPtr + dstOff) ----
+
+fn cmEmitLowerFieldsFromMem : CmRtState -> @wcore.FuncBuf -> Array @wasm_cm.CabiFieldInfo -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn cmEmitLowerFieldsFromMem st fb fields i srcPtrLocal srcOff boxObjLocal =
+  if i < 0 || i >= @array.len fields then ()
+  else
+    let f = @array.at fields i
+    let _ = cmEmitLowerFromMem st fb f.layout srcPtrLocal (srcOff + f.offset) boxObjLocal (24 + i * 16)
+    cmEmitLowerFieldsFromMem st fb fields (i + 1) srcPtrLocal srcOff boxObjLocal
+
+fn cmEmitLowerCasesFromMem : CmRtState -> @wcore.FuncBuf -> Array @wasm_cm.CabiCaseInfo -> Int -> Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn cmEmitLowerCasesFromMem st fb cases i discLocal srcPtrLocal payloadOff dstPtrLocal dstOff =
+  if i < 0 || i >= @array.len cases then @wcore.op fb 0
+  else
+    let c = @array.at cases i
+    let _ = @wcore.localGet fb discLocal
+    let _ = @wcore.i32Const fb i
+    let _ = @wcore.op fb 70
+    let _ = @wcore.ifEmpty fb
+    let _ =
+      if c.arity == 0 then
+        let tmp = @wcore.addLocal fb (@wcore.vtI32 ())
+        let _ = @wcore.i32Const fb c.tag
+        let _ = @wcore.localSet fb tmp
+        let _ = @wcore.localGet fb dstPtrLocal
+        let _ = @wcore.i32Const fb 3
+        let _ = @wcore.i32Store fb 2 dstOff
+        let _ = @wcore.localGet fb dstPtrLocal
+        let _ = cmEmitMakeEnumObj st fb tmp
+        let _ = @wcore.op fb 173
+        @wcore.i64Store fb 3 (dstOff + 8)
+      else
+        let obj = @wcore.addLocal fb (@wcore.vtI32 ())
+        let _ = @wcore.i32Const fb (24 + c.arity * 16)
+        let _ = @wcore.i32Const fb 8
+        let _ = @wcore.i32Const fb 3
+        let _ = @wcore.i32Const fb c.tag
+        let _ = @wcore.callFn fb st.rt.allocObj
+        let _ = @wcore.localTee fb obj
+        let _ = @wcore.i32Const fb c.arity
+        let _ = @wcore.i32Store fb 2 16
+        let _ =
+          if c.arity == 1 then
+            match c.payload with
+              | Some p -> cmEmitLowerFromMem st fb p srcPtrLocal payloadOff obj 24
+              | None -> ()
+          else
+            cmEmitLowerFieldsFromMem st fb c.tupleFields 0 srcPtrLocal payloadOff obj
+        let _ = @wcore.localGet fb dstPtrLocal
+        let _ = @wcore.i32Const fb 3
+        let _ = @wcore.i32Store fb 2 dstOff
+        let _ = @wcore.localGet fb dstPtrLocal
+        let _ = @wcore.localGet fb obj
+        let _ = @wcore.op fb 173
+        @wcore.i64Store fb 3 (dstOff + 8)
+    let _ = @wcore.elseOp fb
+    let _ = cmEmitLowerCasesFromMem st fb cases (i + 1) discLocal srcPtrLocal payloadOff dstPtrLocal dstOff
+    @wcore.endOp fb
+
+fn cmEmitLowerBoxFromMem : CmRtState -> @wcore.FuncBuf -> Int -> Int -> Array @wasm_cm.CabiFieldInfo -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn cmEmitLowerBoxFromMem st fb kind tag fields srcPtrLocal srcOff dstPtrLocal dstOff =
+  let n = @array.len fields
+  let obj = @wcore.addLocal fb (@wcore.vtI32 ())
+  let _ = @wcore.i32Const fb (24 + n * 16)
+  let _ = @wcore.i32Const fb 8
+  let _ = @wcore.i32Const fb kind
+  let _ = @wcore.i32Const fb tag
+  let _ = @wcore.callFn fb st.rt.allocObj
+  let _ = @wcore.localTee fb obj
+  let _ = @wcore.i32Const fb n
+  let _ = @wcore.i32Store fb 2 16
+  let _ = cmEmitLowerFieldsFromMem st fb fields 0 srcPtrLocal srcOff obj
+  let _ = @wcore.localGet fb dstPtrLocal
+  let _ = @wcore.i32Const fb 3
+  let _ = @wcore.i32Store fb 2 dstOff
+  let _ = @wcore.localGet fb dstPtrLocal
+  let _ = @wcore.localGet fb obj
+  let _ = @wcore.op fb 173
+  @wcore.i64Store fb 3 (dstOff + 8)
+
+fn cmEmitLowerFromMem : CmRtState -> @wcore.FuncBuf -> @wasm_cm.CabiTyLayout -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn cmEmitLowerFromMem st fb lay srcPtrLocal srcOff dstPtrLocal dstOff =
+  match lay.kind with
+    | @wasm_cm.CkUnit ->
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 0
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i64Const fb 0
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkBool ->
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 2
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load8U fb srcOff
+      let _ = @wcore.i32Const fb 0
+      let _ = @wcore.op fb 71
+      let _ = @wcore.op fb 173
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkS8 ->
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 1
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load8S fb srcOff
+      let _ = @wcore.op fb 172
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkU8 ->
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 6
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load8U fb srcOff
+      let _ = @wcore.op fb 173
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkS16 ->
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 1
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load16S fb srcOff
+      let _ = @wcore.op fb 172
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkU16 ->
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 6
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load16U fb srcOff
+      let _ = @wcore.op fb 173
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkS32 ->
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 1
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load fb 0 srcOff
+      let _ = @wcore.op fb 172
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkU32 ->
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 6
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load fb 0 srcOff
+      let _ = @wcore.op fb 173
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkS64 ->
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 1
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i64Load fb 0 srcOff
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkU64 ->
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 6
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i64Load fb 0 srcOff
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkF32 ->
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 5
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load fb 0 srcOff
+      let _ = @wcore.op fb 173
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkF64 ->
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 4
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i64Load fb 0 srcOff
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkChar ->
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 1
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load fb 0 srcOff
+      let _ = @wcore.op fb 173
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkString ->
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 3
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load fb 0 srcOff
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load fb 0 (srcOff + 4)
+      let _ = @wcore.callFn fb st.fnAdoptString
+      let _ = @wcore.op fb 173
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkBytes ->
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 3
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load fb 0 srcOff
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load fb 0 (srcOff + 4)
+      let _ = @wcore.callFn fb st.fnAdoptBytes
+      let _ = @wcore.op fb 173
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkMutBuf ->
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 3
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load fb 0 srcOff
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load fb 0 (srcOff + 4)
+      let _ = @wcore.callFn fb st.fnAdoptMutBuf
+      let _ = @wcore.op fb 173
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkList elem ->
+      let lf = cmGetOrEmitListLower st false elem
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 3
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load fb 0 srcOff
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load fb 0 (srcOff + 4)
+      let _ = @wcore.callFn fb lf
+      let _ = @wcore.op fb 173
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkArray elem ->
+      let lf = cmGetOrEmitListLower st true elem
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 3
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load fb 0 srcOff
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = @wcore.i32Load fb 0 (srcOff + 4)
+      let _ = @wcore.callFn fb lf
+      let _ = @wcore.op fb 173
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkTuple fields -> cmEmitLowerBoxFromMem st fb 4 0 fields srcPtrLocal srcOff dstPtrLocal dstOff
+    | @wasm_cm.CkRecord _ fields -> cmEmitLowerBoxFromMem st fb 2 0 fields srcPtrLocal srcOff dstPtrLocal dstOff
+    | @wasm_cm.CkError _ tag fields -> cmEmitLowerBoxFromMem st fb 8 tag fields srcPtrLocal srcOff dstPtrLocal dstOff
+    | @wasm_cm.CkEnum _ cnt ->
+      let disc = @wcore.addLocal fb (@wcore.vtI32 ())
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = cmEmitLoadDisc fb (if cnt <= 256 then 1 else if cnt <= 65536 then 2 else 4) srcOff
+      let _ = @wcore.localSet fb disc
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 3
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = cmEmitMakeEnumObj st fb disc
+      let _ = @wcore.op fb 173
+      @wcore.i64Store fb 3 (dstOff + 8)
+    | @wasm_cm.CkVariant _ ds pOff cases ->
+      let disc = @wcore.addLocal fb (@wcore.vtI32 ())
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = cmEmitLoadDisc fb ds srcOff
+      let _ = @wcore.localSet fb disc
+      cmEmitLowerCasesFromMem st fb cases 0 disc srcPtrLocal (srcOff + pOff) dstPtrLocal dstOff
+    | @wasm_cm.CkOption ds pOff inner ->
+      let obj = @wcore.addLocal fb (@wcore.vtI32 ())
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = cmEmitLoadDisc fb ds srcOff
+      let _ = @wcore.op fb 69
+      let _ = @wcore.ifEmpty fb
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 3
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i64Const fb 64
+      let _ = @wcore.i64Store fb 3 (dstOff + 8)
+      let _ = @wcore.elseOp fb
+      let _ = @wcore.i32Const fb 40
+      let _ = @wcore.i32Const fb 8
+      let _ = @wcore.i32Const fb 3
+      let _ = @wcore.i32Const fb 1
+      let _ = @wcore.callFn fb st.rt.allocObj
+      let _ = @wcore.localTee fb obj
+      let _ = @wcore.i32Const fb 1
+      let _ = @wcore.i32Store fb 2 16
+      let _ = cmEmitLowerFromMem st fb inner srcPtrLocal (srcOff + pOff) obj 24
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.i32Const fb 3
+      let _ = @wcore.i32Store fb 2 dstOff
+      let _ = @wcore.localGet fb dstPtrLocal
+      let _ = @wcore.localGet fb obj
+      let _ = @wcore.op fb 173
+      let _ = @wcore.i64Store fb 3 (dstOff + 8)
+      @wcore.endOp fb
+    | @wasm_cm.CkResult ds pOff okOpt errOpt ->
+      let obj = @wcore.addLocal fb (@wcore.vtI32 ())
+      let _ = @wcore.localGet fb srcPtrLocal
+      let _ = cmEmitLoadDisc fb ds srcOff
+      let _ = @wcore.op fb 69
+      let _ = @wcore.ifEmpty fb
+      let _ =
+        match okOpt with
+          | None ->
+            let _ = @wcore.localGet fb dstPtrLocal
+            let _ = @wcore.i32Const fb 3
+            let _ = @wcore.i32Store fb 2 dstOff
+            let _ = @wcore.localGet fb dstPtrLocal
+            let _ = @wcore.i64Const fb 64
+            @wcore.i64Store fb 3 (dstOff + 8)
+          | Some okLay ->
+            let _ = @wcore.i32Const fb 40
+            let _ = @wcore.i32Const fb 8
+            let _ = @wcore.i32Const fb 3
+            let _ = @wcore.i32Const fb 0
+            let _ = @wcore.callFn fb st.rt.allocObj
+            let _ = @wcore.localTee fb obj
+            let _ = @wcore.i32Const fb 1
+            let _ = @wcore.i32Store fb 2 16
+            let _ = cmEmitLowerFromMem st fb okLay srcPtrLocal (srcOff + pOff) obj 24
+            let _ = @wcore.localGet fb dstPtrLocal
+            let _ = @wcore.i32Const fb 3
+            let _ = @wcore.i32Store fb 2 dstOff
+            let _ = @wcore.localGet fb dstPtrLocal
+            let _ = @wcore.localGet fb obj
+            let _ = @wcore.op fb 173
+            @wcore.i64Store fb 3 (dstOff + 8)
+      let _ = @wcore.elseOp fb
+      let _ =
+        match errOpt with
+          | None ->
+            let _ = @wcore.localGet fb dstPtrLocal
+            let _ = @wcore.i32Const fb 3
+            let _ = @wcore.i32Store fb 2 dstOff
+            let _ = @wcore.localGet fb dstPtrLocal
+            let _ = @wcore.i64Const fb 88 -- immortal singleton tag=1 (64 + 24)
+            @wcore.i64Store fb 3 (dstOff + 8)
+          | Some errLay ->
+            let _ = @wcore.i32Const fb 40
+            let _ = @wcore.i32Const fb 8
+            let _ = @wcore.i32Const fb 3
+            let _ = @wcore.i32Const fb 1
+            let _ = @wcore.callFn fb st.rt.allocObj
+            let _ = @wcore.localTee fb obj
+            let _ = @wcore.i32Const fb 1
+            let _ = @wcore.i32Store fb 2 16
+            let _ = cmEmitLowerFromMem st fb errLay srcPtrLocal (srcOff + pOff) obj 24
+            let _ = @wcore.localGet fb dstPtrLocal
+            let _ = @wcore.i32Const fb 3
+            let _ = @wcore.i32Store fb 2 dstOff
+            let _ = @wcore.localGet fb dstPtrLocal
+            let _ = @wcore.localGet fb obj
+            let _ = @wcore.op fb 173
+            @wcore.i64Store fb 3 (dstOff + 8)
+      @wcore.endOp fb
+
+pub fn prepareCmLibraryExports : @mir.MirProgram -> @typ.CheckedWorkspace -> (Array CmExportSpec, Int) ! [IoError] with { Mut }
+pub fn prepareCmLibraryExports prog ws =
+  let specs = cmCollectExportSpecs prog ws
+  let maxRetArea = cmMax 64 (cmComputeMaxRetArea specs 0 0)
+  (specs, 32 + maxRetArea)
