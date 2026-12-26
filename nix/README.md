@@ -98,7 +98,7 @@ Run `bash scripts/dev.sh ci` for the unit and static checks. The dispatcher ente
 | `nix run .#test-e2e-vm` | Isolated VM QA, with a skip message if VM support is unavailable |
 | `nix run .#docs-api` | Generate the API reference locally |
 | `nix run .#docs-build` | Rebuild `docs/site/_site` with local URL and mount settings |
-| `nix run .#docs-deploy -- --dry-run` | Validate the workspace build with Wrangler. Omit `--dry-run` only to publish. |
+| `nix run .#docs-deploy -- --dry-run` | Validate the generated Build Output v1 tree with `cf deploy --prebuilt --dry-run`. Omit `--dry-run` only to publish. |
 
 Use `nix develop .#ci` to include the JDK, Kotlin and the platform-specific test tools. The lighter `tools` shell covers the JS and AEL checks.
 Run `nix run .#setup-js` before you run Node demos or the VS Code test directly.

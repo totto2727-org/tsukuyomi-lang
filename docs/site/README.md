@@ -80,17 +80,17 @@ See the [island bridge](../../toolchain/std/ui_web/islands.md) for the browser h
 
 ## Deploy
 
-Configured for Cloudflare Workers Static Assets in `docs/site/wrangler.jsonc`:
+Configured for Cloudflare Workers Static Assets via Build Output Specification v1 (`docs/site/.cloudflare/output/v1/`, emitted by `toolchain/cmd/docs_site`):
 
 - Worker name: `tsukuyomi-docs`
 - Custom domain: `https://tsukuyomi.totto2727.dev`
 - Fallback `workers.dev` URL: `https://tsukuyomi-docs.totto2727.workers.dev`
-- Static assets directory: `./_site` (`not_found_handling: "404-page"`)
+- Static assets directory: `./_site` copied into `.cloudflare/output/v1/workers/default/assets/` (`notFoundHandling: "404-page"`)
 
-The deploy app uses the verified `docs-build` store output and the pinned Wrangler CLI. Authenticate with Wrangler before publishing. To validate without publishing, run `nix run .#docs-deploy -- --dry-run`.
+The deploy app builds `docs/site/.cloudflare/output/v1/` and runs the pinned `cf` CLI (`cf deploy --prebuilt`). Authenticate with `cf auth login` before publishing. To validate without publishing, run `nix run .#docs-deploy -- --dry-run`.
 
 ```sh
 nix run .#docs-deploy
 ```
 
-Generated build and deploy directories (`_site/`, `_build/`, `dist/`, `.wrangler/`) are ignored by Git and must not be committed.
+Generated build and deploy directories (`_site/`, `_build/`, `dist/`, `.cloudflare/`) are ignored by Git and must not be committed.

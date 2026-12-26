@@ -138,12 +138,12 @@ Declarative CLI (declarative option/editor/schema parity), typed ConfigProvider,
 
 #### Key APIs
 
-| Tsukuyomi API                                                           | Kind         | Source Equivalents                             | Effect Contract                      | Notes                                                                 |
-| ----------------------------------------------------------------------- | ------------ | ---------------------------------------------- | ------------------------------------ | --------------------------------------------------------------------- |
-| `capability CfD1 / CfR2 / CfKv / CfQueue`                               | `capability` | Void / Cloudflare Workers bindings             | with { Cf* }                         | D1 maps cleanly to std/sql                                            |
-| `capability CfDurableObject / CfWorkflow`                               | `capability` | DO + Workflows bindings                        | with { CfDurableObject, CfWorkflow } | Scoped state and durable replay                                       |
-| `capability CfAi / CfEmail / CfRateLimit / CfServiceBinding / CfSecret` | `capability` | Workers AI / Email / RateLimit / RPC / Secrets | with { Cf* }                         | No global env leakage; Service Binding stays passthrough              |
-| `tky cf (CLI integration)`                                              | `cli`        | edge SDK resource graph CLI                    | Static extraction                    | Extracts Wrangler/Alchemy resource graph from capability declarations |
+| Tsukuyomi API                                                           | Kind         | Source Equivalents                             | Effect Contract                      | Notes                                                                                     |
+| ----------------------------------------------------------------------- | ------------ | ---------------------------------------------- | ------------------------------------ | ----------------------------------------------------------------------------------------- |
+| `capability CfD1 / CfR2 / CfKv / CfQueue`                               | `capability` | Void / Cloudflare Workers bindings             | with { Cf* }                         | D1 maps cleanly to std/sql                                                                |
+| `capability CfDurableObject / CfWorkflow`                               | `capability` | DO + Workflows bindings                        | with { CfDurableObject, CfWorkflow } | Scoped state and durable replay                                                           |
+| `capability CfAi / CfEmail / CfRateLimit / CfServiceBinding / CfSecret` | `capability` | Workers AI / Email / RateLimit / RPC / Secrets | with { Cf* }                         | No global env leakage; Service Binding stays passthrough                                  |
+| `tky cf (CLI integration)`                                              | `cli`        | edge SDK resource graph CLI                    | Static extraction                    | Extracts Cloudflare Build Output v1 / Alchemy resource graph from capability declarations |
 
 #### Constraints and Differences
 

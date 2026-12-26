@@ -64,7 +64,7 @@ in
     inherit ci;
     tools = common;
     vm = native // { packages = native.packages ++ [ pkgs.zig ]; };
-    deploy = native // { packages = native.packages ++ [ pkgs.wrangler ]; };
+    deploy = native // { packages = native.packages ++ [ js.cf ]; };
   };
   apps = lib.genAttrs ([
     "dev" "check" "check-tky" "check-prove" "check-compat" "test-compat" "check-js" "check-ael"
