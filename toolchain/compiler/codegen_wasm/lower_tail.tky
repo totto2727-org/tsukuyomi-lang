@@ -298,10 +298,12 @@ fn absEvalStmt st stmt =
       if isPureUnitBuiltin name then absSetScalar st dst true
       else if isPureScalarBuiltin name then absSetScalar st dst false
       else absSetDirty st dst
-    | @mir.MConstStr dst _ -> absSetDirty st dst
+    | @mir.MConstStr dst _ -> absSetScalar st dst false
     | @mir.MMakeBox dst _ _ _ -> absSetDirty st dst
     | @mir.MBoxGet dst _ _ -> absSetDirty st dst
-    | @mir.MMakeList dst _ -> absSetDirty st dst
+    | @mir.MMakeList dst elems ->
+      if @list.len elems == 0 then absSetScalar st dst false
+      else absSetDirty st dst
     | @mir.MMakeClosure dst _ _ -> absSetDirty st dst
     | @mir.MCallDirect dst _ _ _ -> absSetDirty st dst
     | @mir.MCallClosure dst _ _ _ -> absSetDirty st dst
@@ -672,24 +674,13 @@ fn emitWasmMatchArmsTail e base arms i n scrut dst doneD preMatch joined hasJoin
           let _ = @wcore.i64Const e.fb (if b then 1 else 0)
           @wcore.op e.fb 81
         | @mir.CondStrEq lit ->
-          let off = @mutableMap.getOr e.si.offsets lit 1600
-          let len = @mutableMap.getOr e.si.lens lit 0
-          let _ = @wcore.i32Const e.fb off
-          let _ = @wcore.i32Const e.fb len
-          let _ = @wcore.callFn e.fb e.rt.strNew
-          let _ = @wcore.localSet e.fb e.tmpI32
+          let off = @mutableMap.getOr e.si.offsets lit 1624
           let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag scrut)
           let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal scrut)
           let _ = @wcore.i32Const e.fb 3
-          let _ = @wcore.localGet e.fb e.tmpI32
+          let _ = @wcore.i32Const e.fb off
           let _ = @wcore.op e.fb 173
-          let _ = @wcore.callFn e.fb e.rt.valEq
-          let _ = @wcore.localSet e.fb e.nvTag
-          let _ = @wcore.i32Const e.fb 3
-          let _ = @wcore.localGet e.fb e.tmpI32
-          let _ = @wcore.op e.fb 173
-          let _ = @wcore.callFn e.fb e.rt.release
-          @wcore.localGet e.fb e.nvTag
+          @wcore.callFn e.fb e.rt.valEq
         | @mir.CondTagEq t ->
           let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag scrut)
           let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal scrut)
@@ -800,3 +791,110 @@ fn emitWasmStmtsTail e abs stmts targetLocal =
         let _ = emitWasmStmt e tailStmt
         let _ = if tailIdx + 1 < n then emitWasmStmts e stmts (tailIdx + 1) n else ()
         false
+
+-- Backward liveness analysis for slow self-tail-loop PParam ownership transfer.
+fn slowNewBoolArray : Int -> MutableArray Bool with { Mut }
+fn slowNewBoolArray n =
+  let out = @mutableArray.new ()
+  let _ = slowInitBoolArrayLoop out 0 n
+  out
+
+fn slowInitBoolArrayLoop : MutableArray Bool -> Int -> Int -> Unit with { Mut }
+fn slowInitBoolArrayLoop out i n =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out false
+    slowInitBoolArrayLoop out (i + 1) n
+
+fn slowCloneBoolArray : MutableArray Bool -> MutableArray Bool with { Mut }
+fn slowCloneBoolArray src =
+  let out = @mutableArray.new ()
+  let _ = slowCloneBoolArrayLoop src out 0 (@mutableArray.len src)
+  out
+
+fn slowCloneBoolArrayLoop : MutableArray Bool -> MutableArray Bool -> Int -> Int -> Unit with { Mut }
+fn slowCloneBoolArrayLoop src out i n =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@wcore.emitterSlot src i)
+    slowCloneBoolArrayLoop src out (i + 1) n
+
+fn slowUnionBoolArray : MutableArray Bool -> MutableArray Bool -> Unit with { Mut }
+fn slowUnionBoolArray dst src =
+  slowUnionBoolArrayLoop dst src 0 (@mutableArray.len dst)
+
+fn slowUnionBoolArrayLoop : MutableArray Bool -> MutableArray Bool -> Int -> Int -> Unit with { Mut }
+fn slowUnionBoolArrayLoop dst src i n =
+  if i >= n then ()
+  else
+    let _ = if @wcore.emitterSlot src i then @wcore.writeEmitterSlot dst i true else ()
+    slowUnionBoolArrayLoop dst src (i + 1) n
+
+fn slowMarkAllBoolArray : MutableArray Bool -> Unit with { Mut }
+fn slowMarkAllBoolArray dst =
+  slowMarkAllBoolArrayLoop dst 0 (@mutableArray.len dst)
+
+fn slowMarkAllBoolArrayLoop : MutableArray Bool -> Int -> Int -> Unit with { Mut }
+fn slowMarkAllBoolArrayLoop dst i n =
+  if i >= n then ()
+  else
+    let _ = @wcore.writeEmitterSlot dst i true
+    slowMarkAllBoolArrayLoop dst (i + 1) n
+
+fn slowBackwardMatchArms : List @mir.MirMatchArm -> Int -> Int -> Int -> MutableArray Bool -> MutableArray Bool -> MutableArray Bool -> MutableMap String Bool -> MutableMap String Bool -> Unit with { Mut }
+fn slowBackwardMatchArms arms i n paramCount vSimdHas afterLive joined moveDsts blocked =
+  if i >= n then ()
+  else
+    let arm = @wcore.mirListItem arms i
+    let armLive = slowCloneBoolArray afterLive
+    let _ = slowBackwardStmts arm.body 0 (@list.len arm.body) paramCount vSimdHas armLive moveDsts blocked
+    let _ = slowUnionBoolArray joined armLive
+    slowBackwardMatchArms arms (i + 1) n paramCount vSimdHas afterLive joined moveDsts blocked
+
+fn slowBackwardStmt : @mir.MirStmt -> Int -> MutableArray Bool -> MutableArray Bool -> MutableMap String Bool -> MutableMap String Bool -> Unit with { Mut }
+fn slowBackwardStmt stmt paramCount vSimdHas liveParams moveDsts blocked =
+  match stmt with
+    | @mir.MAssignCopy dst place ->
+      match place with
+        | @mir.PParam idx ->
+          let isSimd = dst >= 0 && dst < @mutableArray.len vSimdHas && @wcore.emitterSlot vSimdHas dst
+          let _ =
+            if not isSimd && idx >= 0 && idx < paramCount then
+              let key = @int.toString dst ++ ":" ++ @int.toString idx
+              if @mutableMap.has blocked key || @wcore.emitterSlot liveParams idx then
+                let _ = if @mutableMap.has moveDsts key then @mutableMap.remove moveDsts key else ()
+                @mutableMap.set blocked key true
+              else
+                @mutableMap.set moveDsts key true
+            else ()
+          if idx >= 0 && idx < paramCount then
+            @wcore.writeEmitterSlot liveParams idx true
+          else ()
+        | _ -> ()
+    | @mir.MIf _ tb eb _ _ _ ->
+      let thenLive = slowCloneBoolArray liveParams
+      let _ = slowBackwardStmts tb 0 (@list.len tb) paramCount vSimdHas thenLive moveDsts blocked
+      let elseLive = slowCloneBoolArray liveParams
+      let _ = slowBackwardStmts eb 0 (@list.len eb) paramCount vSimdHas elseLive moveDsts blocked
+      let _ = slowUnionBoolArray thenLive elseLive
+      slowUnionBoolArray liveParams thenLive
+    | @mir.MMatch _ arms _ ->
+      let joined = slowCloneBoolArray liveParams
+      let _ = slowBackwardMatchArms arms 0 (@list.len arms) paramCount vSimdHas liveParams joined moveDsts blocked
+      slowUnionBoolArray liveParams joined
+    | @mir.MCatch _ _ _ _ _ -> slowMarkAllBoolArray liveParams
+    | @mir.MStripMinedLoop _ _ _ _ _ _ -> slowMarkAllBoolArray liveParams
+    | @mir.MWithLayerEnv _ _ _ _ -> slowMarkAllBoolArray liveParams
+    | _ -> ()
+
+fn slowBackwardStmts : List @mir.MirStmt -> Int -> Int -> Int -> MutableArray Bool -> MutableArray Bool -> MutableMap String Bool -> MutableMap String Bool -> Unit with { Mut }
+fn slowBackwardStmts stmts lo hi paramCount vSimdHas liveParams moveDsts blocked =
+  if hi <= lo then ()
+  else
+    let _ = slowBackwardStmt (@wcore.mirListItem stmts (hi - 1)) paramCount vSimdHas liveParams moveDsts blocked
+    slowBackwardStmts stmts lo (hi - 1) paramCount vSimdHas liveParams moveDsts blocked
+
+fn computeSlowMoveParamDsts : List @mir.MirStmt -> Int -> MutableArray Bool -> MutableMap String Bool -> Unit with { Mut }
+fn computeSlowMoveParamDsts stmts paramCount vSimdHas moveDsts =
+  let liveParams = slowNewBoolArray paramCount
+  slowBackwardStmts stmts 0 (@list.len stmts) paramCount vSimdHas liveParams moveDsts (@mutableMap.new ())

@@ -1,15 +1,38 @@
 -- Direct Zero-LLVM MIR-to-Wasm Statement & Body Lowering
 
+fn padBuf8 : MutableBuffer -> Unit with { Mut }
+fn padBuf8 b =
+  if @mutableBuffer.len b % 8 == 0 then ()
+  else
+    let _ = @mutableBuffer.pushByte b 0
+    padBuf8 b
+
 fn internStr : @wcore.StrInterner -> String -> Unit with { Mut }
 fn internStr si s =
   if @mutableMap.has si.offsets s then
     ()
   else
+    let _ = padBuf8 si.buf
     let off = si.base + @mutableBuffer.len si.buf
+    let len = @str.len s
+    -- rc = (1 << 60) LE
+    let _ = @mutableBuffer.pushByte si.buf 0
+    let _ = @mutableBuffer.pushByte si.buf 0
+    let _ = @mutableBuffer.pushByte si.buf 0
+    let _ = @mutableBuffer.pushByte si.buf 0
+    let _ = @mutableBuffer.pushByte si.buf 0
+    let _ = @mutableBuffer.pushByte si.buf 0
+    let _ = @mutableBuffer.pushByte si.buf 0
+    let _ = @mutableBuffer.pushByte si.buf 16
+    -- kind = TKY_OBJ_STRING (1), tag = 0, len
+    let _ = wbWriteU32Le si.buf 1
+    let _ = wbWriteU32Le si.buf 0
+    let _ = wbWriteU32Le si.buf len
     let _ = @mutableBuffer.pushStr si.buf s
     let _ = @mutableBuffer.pushByte si.buf 0
+    let _ = padBuf8 si.buf
     let _ = @mutableMap.set si.offsets s off
-    @mutableMap.set si.lens s (@str.len s)
+    @mutableMap.set si.lens s len
 
 fn scanStmtsStr : @wcore.StrInterner -> List @mir.MirStmt -> Int -> Int -> Unit with { Mut }
 fn scanStmtsStr si stmts lo hi =
@@ -281,6 +304,7 @@ record WasmEmit {
   taTag : MutableArray Int,
   taVal : MutableArray Int,
   tailLoopDepth : Int,
+  moveParamDsts : MutableMap String Bool,
   outParam : Int,
   stLocal : Int,
   framePtr : Int,
@@ -819,10 +843,25 @@ fn emitWasmAssignCopy e dst place =
         let _ = @wcore.localSet e.fb e.tmpI32
         @wcore.simdEmitLoadChunks e.fb ty e.tmpI32 (@wcore.emitterSlot e.vSimdBase dst) false
       else
-        let _ = @wcore.localGet e.fb e.nvTag
-        let _ = @wcore.localGet e.fb e.nvVal
-        let _ = @wcore.callFn e.fb e.rt.retain
-        emitCommitNv e dst
+        let key = @int.toString dst ++ ":" ++ @int.toString idx
+        if not e.isClosure && e.tailLoopDepth >= 0 && @mutableMap.has e.moveParamDsts key then
+          let _ = @wcore.localGet e.fb e.ownedParamsLocal
+          let _ = @wcore.ifEmpty e.fb
+          let _ = @wcore.i32Const e.fb 0
+          let _ = @wcore.localSet e.fb (2 + idx * 2)
+          let _ = @wcore.i64Const e.fb 0
+          let _ = @wcore.localSet e.fb (2 + idx * 2 + 1)
+          let _ = @wcore.elseOp e.fb
+          let _ = @wcore.localGet e.fb e.nvTag
+          let _ = @wcore.localGet e.fb e.nvVal
+          let _ = @wcore.callFn e.fb e.rt.retain
+          let _ = @wcore.endOp e.fb
+          emitCommitNv e dst
+        else
+          let _ = @wcore.localGet e.fb e.nvTag
+          let _ = @wcore.localGet e.fb e.nvVal
+          let _ = @wcore.callFn e.fb e.rt.retain
+          emitCommitNv e dst
     | @mir.PCapture idx ->
       let _ = @wcore.localGet e.fb 2
       let _ = @wcore.i32Load e.fb 2 (idx * 16)
@@ -946,6 +985,7 @@ fn emitWasmCatch e tryBody tryVal errLocal arms dst =
     fastPureFnIdx = e.fastPureFnIdx, fastPureNeedsCtx = e.fastPureNeedsCtx, closTabIdx = e.closTabIdx,
     frame = e.frame, isClosure = e.isClosure, fnSym = e.fnSym, paramCount = e.paramCount,
     ownedParamsLocal = e.ownedParamsLocal, taTag = e.taTag, taVal = e.taVal, tailLoopDepth = (-1),
+    moveParamDsts = e.moveParamDsts,
     outParam = e.outParam, stLocal = e.stLocal,
     framePtr = e.framePtr, nvTag = e.nvTag, nvVal = e.nvVal, tmpI32 = e.tmpI32,
     curT = e.curT, curV = e.curV, vTag = e.vTag, vVal = e.vVal,
@@ -1043,12 +1083,9 @@ fn emitWasmStmt e stmt =
       let _ = @wcore.i32Const e.fb (if b then 1 else 0)
       emitSetBool e dst
     | @mir.MConstStr dst s ->
-      let off = @mutableMap.getOr e.si.offsets s 1600
-      let len = @mutableMap.getOr e.si.lens s 0
+      let off = @mutableMap.getOr e.si.offsets s 1624
       let _ = @wcore.i32Const e.fb off
-      let _ = @wcore.i32Const e.fb len
-      let _ = @wcore.callFn e.fb e.rt.strNew
-      emitSetObj e dst
+      emitSetImmortalObj e dst
     | @mir.MConstUnit dst -> emitSetUnit e dst
     | @mir.MUnary dst opKind operand ->
       match opKind with
@@ -1092,20 +1129,29 @@ fn emitWasmStmt e stmt =
       let _ = @wcore.i64Const e.fb 0
       let _ = @wcore.endOp e.fb
       emitSetInt e dst
-    | @mir.MMakeList dst elems -> emitWasmMakeBox e dst 5 0 elems
+    | @mir.MMakeList dst elems ->
+      if @list.len elems == 0 then
+        let _ = @wcore.i32Const e.fb 1600
+        emitSetImmortalObj e dst
+      else
+        emitWasmMakeBox e dst 5 0 elems
     | @mir.MMakeClosure dst sym caps ->
       let nc = @list.len caps
-      let _ = emitWriteScratch e caps 0 nc
-      let _ = @wcore.i32Const e.fb (@mutableMap.getOr e.closTabIdx sym 0)
-      let _ = @wcore.i32Const e.fb nc
-      let _ =
-        if nc == 0 then @wcore.i32Const e.fb 0
-        else
-          let _ = @wcore.localGet e.fb e.framePtr
-          let _ = @wcore.i32Const e.fb 16
-          @wcore.op e.fb 106
-      let _ = @wcore.callFn e.fb e.rt.closNew
-      emitSetObj e dst
+      if nc == 0 && @mutableMap.has e.si.closOffsets sym then
+        let _ = @wcore.i32Const e.fb (@mutableMap.getOr e.si.closOffsets sym 0)
+        emitSetImmortalObj e dst
+      else
+        let _ = emitWriteScratch e caps 0 nc
+        let _ = @wcore.i32Const e.fb (@mutableMap.getOr e.closTabIdx sym 0)
+        let _ = @wcore.i32Const e.fb nc
+        let _ =
+          if nc == 0 then @wcore.i32Const e.fb 0
+          else
+            let _ = @wcore.localGet e.fb e.framePtr
+            let _ = @wcore.i32Const e.fb 16
+            @wcore.op e.fb 106
+        let _ = @wcore.callFn e.fb e.rt.closNew
+        emitSetObj e dst
     | @mir.MCallDirect dst sym args envVar ->
       if @str.len envVar == 0 && @mutableMap.has e.fastFnIdx sym then
         let fm = @mutableMap.getOr e.fastFns sym (@wfast.fastDummyMeta ())
@@ -1665,24 +1711,13 @@ fn emitWasmMatchArms e arms i n scrut dst doneD preMatch joined hasJoined =
           let _ = @wcore.i64Const e.fb (if b then 1 else 0)
           @wcore.op e.fb 81
         | @mir.CondStrEq lit ->
-          let off = @mutableMap.getOr e.si.offsets lit 1600
-          let len = @mutableMap.getOr e.si.lens lit 0
-          let _ = @wcore.i32Const e.fb off
-          let _ = @wcore.i32Const e.fb len
-          let _ = @wcore.callFn e.fb e.rt.strNew
-          let _ = @wcore.localSet e.fb e.tmpI32
+          let off = @mutableMap.getOr e.si.offsets lit 1624
           let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag scrut)
           let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal scrut)
           let _ = @wcore.i32Const e.fb 3
-          let _ = @wcore.localGet e.fb e.tmpI32
+          let _ = @wcore.i32Const e.fb off
           let _ = @wcore.op e.fb 173
-          let _ = @wcore.callFn e.fb e.rt.valEq
-          let _ = @wcore.localSet e.fb e.nvTag
-          let _ = @wcore.i32Const e.fb 3
-          let _ = @wcore.localGet e.fb e.tmpI32
-          let _ = @wcore.op e.fb 173
-          let _ = @wcore.callFn e.fb e.rt.release
-          @wcore.localGet e.fb e.nvTag
+          @wcore.callFn e.fb e.rt.valEq
         | @mir.CondTagEq t ->
           let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vTag scrut)
           let _ = @wcore.localGet e.fb (@wcore.emitterSlot e.vVal scrut)

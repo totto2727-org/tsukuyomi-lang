@@ -370,10 +370,11 @@ test "scalar accesses keep checked lowering distinct from Option-producing built
   let _ = @test.assertEq (@mir_type.mirBuiltinName "mutableArray" "setAt") "mutableArray.unsafeSet"
   let _ = @test.assertEq (@mir_type.mirBuiltinName "mutableBuffer" "setByteAt") "mutableBuffer.unsafeSetByte"
   let _ = @test.assertEq (@mir_type.mirBuiltinName "map" "get") "imap.get"
+  -- Option-returning builtins produce heap-boxed Option (MvObj), not MvUnit/MvInt.
   let c1 = @mir_facts.builtinRetTyCode "mutableArray.set"
-  let _ = @test.assertEq (if c1 == 0 then MvVal else codeToValTy c1) MvVal
+  let _ = @test.assertEq (if c1 == 0 then MvVal else codeToValTy c1) MvObj
   let c2 = @mir_facts.builtinRetTyCode "str.byteAt"
-  @test.assertEq (if c2 == 0 then MvVal else codeToValTy c2) MvVal
+  @test.assertEq (if c2 == 0 then MvVal else codeToValTy c2) MvObj
 
 test "checked arithmetic and capacity hints evaluate each argument once" =
   let count = @ref.new 0
@@ -1142,3 +1143,183 @@ test "non-alphabetical LayerScoped, LayerEffect, and LayerPure dispatch all slot
       (64, 64, 1)
   let _ = @test.assertEq (wbRun64Par () |> Effect.provide WbEffectHelper) (64, 64)
   @test.assertEq (wbRun64Par () |> Effect.provide WbPureTracker) (11, 22)
+
+fn mpHasReleaseOf : List MirStmt -> Int -> Int -> Bool
+fn mpHasReleaseOf stmts id i =
+  if i < 0 || i >= @list.len stmts then false
+  else
+    match @list.at stmts i with
+      | MRelease r -> if r == id then true else mpHasReleaseOf stmts id (i + 1)
+      | _ -> mpHasReleaseOf stmts id (i + 1)
+
+fn mpHasCopyOf : List MirStmt -> Int -> Int -> Bool
+fn mpHasCopyOf stmts srcId i =
+  if i < 0 || i >= @list.len stmts then false
+  else
+    match @list.at stmts i with
+      | MAssignCopy _ place ->
+        match place with
+          | PLocal s -> if s == srcId then true else mpHasCopyOf stmts srcId (i + 1)
+          | _ -> mpHasCopyOf stmts srcId (i + 1)
+      | _ -> mpHasCopyOf stmts srcId (i + 1)
+
+test "perceus MIf uses dst-tv-ev order, cross-branch releases, and post-MIf releases" =
+  let f = MirFn {
+    symbol = "tky_mif_perceus",
+    paramCount = 3,
+    localsCount = 6,
+    body = [
+      MAssignCopy 0 (PParam 0),
+      MAssignCopy 1 (PParam 1),
+      MAssignCopy 2 (PParam 2),
+      MIf 0 [MConstStr 3 "t", MCallBuiltin 4 "str.len" [1] ""] [MConstStr 4 "e"] 5 3 4
+    ],
+    retLocal = 5,
+    simdLocalTys = []
+  }
+  let outFn = @oracle.expectSome (@list.get (insertPerceusReleases (mpMkProg [f] [] [] "tky_main")).functions 0)
+  let ok =
+    match @list.get outFn.body 3 with
+      | Some (MIf _ tb eb 5 3 4) ->
+        let ebRel1 = mpHasReleaseOf eb 1 0
+        let postRel3 = mpHasReleaseOf outFn.body 3 4
+        let postRel4 = mpHasReleaseOf outFn.body 4 4
+        let noRel5 = not (mpHasReleaseOf outFn.body 5 4)
+        let tbNoRel1AtEntry =
+          match @list.get tb 0 with
+            | Some (MRelease 1) -> false
+            | _ -> true
+        ebRel1 && postRel3 && postRel4 && noRel5 && tbNoRel1AtEntry
+      | _ -> false
+  @test.assertTrue ok
+
+test "perceus MMatch emits cross-arm, scrut, unused-bind, and deduplicated post releases" =
+  let f = MirFn {
+    symbol = "tky_mmatch_perceus",
+    paramCount = 2,
+    localsCount = 7,
+    body = [
+      MAssignCopy 0 (PParam 0),
+      MAssignCopy 1 (PParam 1),
+      MMatch 0 [
+        MirMatchArm {
+          cond = CondTagEq 0,
+          binds = [MirPatBind { path = [0], local = 2 }],
+          body = [MCallBuiltin 3 "str.len" [1] ""],
+          resultVal = 3
+        },
+        MirMatchArm {
+          cond = CondAlways,
+          binds = [],
+          body = [MConstInt 4 9],
+          resultVal = 3
+        }
+      ] 5
+    ],
+    retLocal = 5,
+    simdLocalTys = []
+  }
+  let outFn = @oracle.expectSome (@list.get (insertPerceusReleases (mpMkProg [f] [] [] "tky_main")).functions 0)
+  let ok =
+    match @list.get outFn.body 2 with
+      | Some (MMatch 0 arms 5) ->
+        let a0 = @oracle.expectSome (@list.get arms 0)
+        let a1 = @oracle.expectSome (@list.get arms 1)
+        let a0DropsScrutAndBind = mpHasReleaseOf a0.body 0 0 && mpHasReleaseOf a0.body 2 0
+        let a1DropsCrossAndScrut = mpHasReleaseOf a1.body 1 0 && mpHasReleaseOf a1.body 0 0
+        let postCnt = mpCountOp outFn.body "release" - mpCountOp a0.body "release" - mpCountOp a1.body "release"
+        a0DropsScrutAndBind && a1DropsCrossAndScrut && mpHasReleaseOf outFn.body 3 3 && postCnt == 1
+      | _ -> false
+  @test.assertTrue ok
+
+test "perceus guards live or aliased COW builtins and skips dead unique COW" =
+  let fLive = MirFn {
+    symbol = "tky_cow_live",
+    paramCount = 2,
+    localsCount = 4,
+    body = [
+      MAssignCopy 0 (PParam 0),
+      MAssignCopy 1 (PParam 1),
+      MCallBuiltin 2 "array.push" [0, 1] "",
+      MMakeBox 3 4 0 [0, 2]
+    ],
+    retLocal = 3,
+    simdLocalTys = []
+  }
+  let fDead = MirFn {
+    symbol = "tky_cow_dead",
+    paramCount = 2,
+    localsCount = 3,
+    body = [
+      MAssignCopy 0 (PParam 0),
+      MAssignCopy 1 (PParam 1),
+      MCallBuiltin 2 "array.push" [0, 1] ""
+    ],
+    retLocal = 2,
+    simdLocalTys = []
+  }
+  let fSelf = MirFn {
+    symbol = "tky_cow_self",
+    paramCount = 1,
+    localsCount = 2,
+    body = [
+      MAssignCopy 0 (PParam 0),
+      MCallBuiltin 1 "array.push" [0, 0] ""
+    ],
+    retLocal = 1,
+    simdLocalTys = []
+  }
+  let prog = insertPerceusReleases (mpMkProg [fLive, fDead, fSelf] [] [] "tky_main")
+  let outLive = @oracle.expectSome (@list.get prog.functions 0)
+  let outDead = @oracle.expectSome (@list.get prog.functions 1)
+  let outSelf = @oracle.expectSome (@list.get prog.functions 2)
+  let _ = @test.assertEq outLive.localsCount 5
+  let _ = @test.assertTrue (mpHasCopyOf outLive.body 0 2 && mpHasReleaseOf outLive.body 4 2)
+  let _ = @test.assertEq outDead.localsCount 3
+  let _ = @test.assertTrue (not (mpHasCopyOf outDead.body 0 2))
+  let _ = @test.assertEq outSelf.localsCount 3
+  @test.assertTrue (mpHasCopyOf outSelf.body 0 1 && mpHasReleaseOf outSelf.body 2 1)
+
+test "perceus strip-mined loop preserves locals read across iterations" =
+  let f = MirFn {
+    symbol = "tky_loop_live",
+    paramCount = 3,
+    localsCount = 6,
+    body = [
+      MAssignCopy 0 (PParam 0),
+      MAssignCopy 1 (PParam 1),
+      MAssignCopy 2 (PParam 2),
+      MStripMinedLoop 3 1 2 1 16 [MCallBuiltin 4 "array.unsafeGet" [0, 3] ""],
+      MConstUnit 5
+    ],
+    retLocal = 5,
+    simdLocalTys = []
+  }
+  let outFn = @oracle.expectSome (@list.get (insertPerceusReleases (mpMkProg [f] [] [] "tky_main")).functions 0)
+  let ok =
+    match @list.get outFn.body 3 with
+      | Some (MStripMinedLoop _ _ _ _ _ body) -> not (mpHasReleaseOf body 0 0)
+      | _ -> false
+  @test.assertTrue ok
+
+test "fallible fast analysis borrows read-only params and owns MRaise errors" =
+  let f = MirFn {
+    symbol = "tky_fallible_borrow",
+    paramCount = 2,
+    localsCount = 5,
+    body = [
+      MAssignCopy 0 (PParam 0),
+      MAssignCopy 1 (PParam 1),
+      MBoxTag 2 0,
+      MConstBool 3 true,
+      MIf 3 [MRaise 1, MConstInt 4 0] [MConstInt 2 1] 2 4 2
+    ],
+    retLocal = 2,
+    simdLocalTys = []
+  }
+  let prm = @mutableMap.new ()
+  let _ = @mutableMap.set prm f.symbol (MirFnParamRetMeta { fallible = true, paramTys = [MvObj, MvObj], retTy = MvInt })
+  let meta = analyzeFastFunctions (mpMkProg [f] [] [] "tky_main") prm
+  let fm = @mutableMap.getOr meta.fastFns f.symbol (dummyFastFnMeta ())
+  let _ = @test.assertEq (@list.getOr fm.borrowedParam 0 (-1)) 0
+  @test.assertEq (@list.getOr fm.borrowedParam 1 0) (-1)
