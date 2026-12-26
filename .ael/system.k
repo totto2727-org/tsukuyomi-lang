@@ -611,9 +611,13 @@ impl.Bind(ref.component("tky_compiler_core")) {
     ]
     code = [
         impl.file("toolchain/compiler/pkg/pkg.tky", "Module/package manifest parser and topological discovery"),
+        impl.file("toolchain/compiler/pkg/manifest_parse.tky", "Legacy and target-aware tky.pkg manifest parser and validators"),
+        impl.file("toolchain/compiler/pkg/pkg_fast.tky", "Targeted workspace package discovery and wave-batched parallel ref scanning"),
         impl.file("toolchain/compiler/diag/diag.tky", "Unified structured diagnostic data model and JSON codec"),
         impl.file("toolchain/compiler/diag/render.tky", "Rust/Elm-style snippet renderer and bounded Damerau-Levenshtein suggester"),
-        impl.file("toolchain/compiler/syntax/parser.tky", "Offside-rule parser"),
+        impl.file("toolchain/compiler/syntax/parser.tky", "Offside-rule parser core, types, patterns, and public entrypoints"),
+        impl.file("toolchain/compiler/syntax/parser_expr.tky", "Offside-rule expression parser and desugaring"),
+        impl.file("toolchain/compiler/syntax/parser_decl.tky", "Offside-rule top-level declaration parser"),
         impl.file("toolchain/compiler/types/checker.tky", "Bidirectional Hindley-Milner and row-effect type checker"),
         impl.file("toolchain/compiler/types/iface_codec.tky", "Per-package typed interface serializer and deserializer (.iface)"),
         impl.file("toolchain/compiler/types/comptime.tky", "Compile-time folding and @quote/@ui static plan evaluator"),
@@ -635,6 +639,9 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("toolchain/compiler/simd_opt/autovec.tky", "Portable 128-bit SIMD auto-vectorizer"),
         impl.file("toolchain/compiler/mir/mir_codec.tky", "Per-package lowered MIR unit serializer and deserializer (.mir)"),
         impl.file("toolchain/compiler/prove/solver.tky", "Fourier-Motzkin linear arithmetic solver for tky prove"),
+        impl.file("toolchain/compiler/prove/contracts_prop.tky", "Contract proof data types, LIA translation, and witness formatting"),
+        impl.file("toolchain/compiler/prove/contracts_check.tky", "Contract obligation collection and call-site verification"),
+        impl.file("toolchain/compiler/prove/contracts.tky", "Public contract verification, release escape analysis, and proof reporting"),
         impl.file("toolchain/compiler/prove/testgen.tky", "Automated @oracle and constraint test generator for tky test --gen"),
         impl.file("toolchain/compiler/codegen_c/codegen_c.tky", "Warning-clean C11 TKY-ABI code generator"),
         impl.file("toolchain/compiler/codegen_wasm_core/wasm_enc.tky", "Zero-LLVM Wasm binary encoder, DCE, features, runtime types, numeric/SIMD helpers"),
@@ -872,7 +879,9 @@ impl.Bind(ref.component("std_domain_runtime")) {
         impl.file("toolchain/std/ai/decision.tky", "@ai typed probability DecisionModel, v1 SHA-256 cache keys, and strict 5-field cache record codec"),
         impl.file("toolchain/std/ai/decision_cache.tky", "@ai pluggable in-memory and directory DecisionCache layers"),
         impl.file("toolchain/std/ai_openai/decision_wire.tky", "@ai_openai decision-kit compatible remote @platform.HttpClient wire layer"),
-        impl.file("toolchain/compiler/ui_plan/ui_plan.tky", "Static Signal TemplatePlan analyzer"),
+        impl.file("toolchain/compiler/ui_plan/ui_plan.tky", "Static Signal TemplatePlan model, scope, dependency extraction, and UI form recognition"),
+        impl.file("toolchain/compiler/ui_plan/plan_lower.tky", "Static Signal TemplatePlan lowering, metrics, op emission, and JSON serialization"),
+        impl.file("toolchain/compiler/ui_plan/lowered_view.tky", "AST-preserving LoweredViewPlan and fail-closed static view validator"),
     ]
     verified_by = [
         impl.file("toolchain/std/sandbox_vm/std_sandbox_vm.fsl", "FSL 5 Sandbox VM lifecycle proof"),

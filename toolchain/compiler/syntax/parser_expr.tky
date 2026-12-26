@@ -1,0 +1,919 @@
+-- ---- Expressions & Desugaring ----
+
+fn isCapOpNamed : Expr -> String -> String -> Bool
+fn isCapOpNamed e capName opName =
+  match e with
+    | ECapOp cap op _ -> @str.len cap.alias == 0 && cap.name == capName && op == opName
+    | _ -> false
+
+fn wrapUnitThunk : Expr -> Span -> Expr
+fn wrapUnitThunk body sp = ELam ["_"] body sp
+
+fn builtinVar : String -> String -> Span -> Expr
+fn builtinVar alias name sp = EVar (QName { alias = alias, name = name, span = sp })
+
+fn desugarApp : Expr -> List Expr -> Span -> Expr
+fn desugarApp callee args sp =
+  let n = @list.len args
+  if isCapOpNamed callee "Effect" "provide" && n == 2 then
+    EProvide (@list.at args 0) (@list.at args 1) sp
+  else if isCapOpNamed callee "Layer" "provideMerge" && n == 2 then
+    EProvideMerge (@list.at args 0) (@list.at args 1) sp
+  else if isCapOpNamed callee "Effect" "timeout" && n == 2 then
+    EApp (builtinVar "clock" "timeout" sp) [@list.at args 0, wrapUnitThunk (@list.at args 1) sp] sp
+  else if isCapOpNamed callee "Effect" "ensuring" && n == 2 then
+    EApp (builtinVar "scope" "ensuring" sp) [wrapUnitThunk (@list.at args 1) sp, @list.at args 0] sp
+  else if isCapOpNamed callee "Effect" "onInterrupt" && n == 2 then
+    EApp (builtinVar "scope" "onInterrupt" sp) [wrapUnitThunk (@list.at args 1) sp, @list.at args 0] sp
+  else if isCapOpNamed callee "Effect" "retry" && n == 2 then
+    EApp (builtinVar "schedule" "retry" sp) [@list.at args 0, @list.at args 1] sp
+  else if isCapOpNamed callee "Effect" "withLocalMut" && n == 1 then
+    EApp (builtinVar "mut" "withLocalMut" sp) [@list.at args 0] sp
+  else
+    EApp callee args sp
+
+fn desugarPipe : Expr -> Expr -> Span -> Expr with { Mut }
+fn desugarPipe lhs rhs sp =
+  match rhs with
+    | EApp callee args _ ->
+      let n = @list.len args
+      if isCapOpNamed callee "Effect" "provide" && n == 1 then
+        EProvide (@list.at args 0) lhs sp
+      else if isCapOpNamed callee "Layer" "provideMerge" && n == 1 then
+        EProvideMerge lhs (@list.at args 0) sp
+      else if isCapOpNamed callee "Effect" "timeout" && n == 1 then
+        EApp (builtinVar "clock" "timeout" sp) [@list.at args 0, wrapUnitThunk lhs sp] sp
+      else if isCapOpNamed callee "Effect" "ensuring" && n == 1 then
+        EApp (builtinVar "scope" "ensuring" sp) [wrapUnitThunk lhs sp, @list.at args 0] sp
+      else if isCapOpNamed callee "Effect" "onInterrupt" && n == 1 then
+        EApp (builtinVar "scope" "onInterrupt" sp) [wrapUnitThunk lhs sp, @list.at args 0] sp
+      else if isCapOpNamed callee "Effect" "retry" && n == 1 then
+        EApp (builtinVar "schedule" "retry" sp) [@list.at args 0, lhs] sp
+      else
+        desugarApp callee (appendExpr args lhs) sp
+    | _ ->
+      if isCapOpNamed rhs "Effect" "withLocalMut" then
+        EApp (builtinVar "mut" "withLocalMut" sp) [lhs] sp
+      else
+        EApp rhs [lhs] sp
+
+fn isBlockStop : TokKind -> Bool
+fn isBlockStop k =
+  match k with
+    | TEof -> true
+    | TRParen -> true
+    | TRBracket -> true
+    | TRBrace -> true
+    | TComma -> true
+    | TColon -> true
+    | TPipe -> true
+    | TKwThen -> true
+    | TKwElse -> true
+    | TKwWith -> true
+    | TArrow -> true
+    | TKwDeriving -> true
+    | _ -> false
+
+fn parseBlock : Parser -> Int -> Expr ! [IoError] with { Mut }
+fn parseBlock p minCol =
+  let first = peek p
+  if isBlockStop first.kind || first.span.col < minCol then
+    EUnit first.span
+  else
+    let blockCol = first.span.col
+    let stmts = parseBlockStmts p blockCol first.span.line minCol (@mutableArray.new ())
+    let n = @list.len stmts
+    if n == 0 then
+      EUnit first.span
+    else if n == 1 then
+      match @list.at stmts 0 with
+        | StmtExpr e -> e
+        | _ -> EBlock stmts first.span
+    else
+      EBlock stmts first.span
+
+fn parseBlockRequired : Parser -> Int -> Span -> String -> Expr ! [IoError] with { Mut }
+fn parseBlockRequired p minCol anchorSpan ctxDesc =
+  let first = peek p
+  if isBlockStop first.kind || first.span.col < minCol || not (canStartStmtExpr first.kind) then
+    let _ = recordParseErrForce p anchorSpan ("expected expression after " ++ ctxDesc) []
+    EError anchorSpan
+  else
+    let blockCol = first.span.col
+    let stmts = parseBlockStmts p blockCol first.span.line minCol (@mutableArray.new ())
+    let n = @list.len stmts
+    if n == 0 then
+      let _ = recordParseErrForce p anchorSpan ("expected expression after " ++ ctxDesc) []
+      EError anchorSpan
+    else if n == 1 then
+      match @list.at stmts 0 with
+        | StmtExpr e -> e
+        | _ -> EBlock stmts first.span
+    else
+      EBlock stmts first.span
+
+fn parseOneBlockStmt : Parser -> Int -> Int -> Int -> MutableArray Stmt -> Bool ! [IoError] with { Mut }
+fn parseOneBlockStmt p blockCol startLine minCol acc =
+  let tok = peek p
+  let isFirst = @mutableArray.len acc == 0
+  let colOk =
+    if isFirst then true
+    else if tok.span.line == startLine && tok.span.col != blockCol then false
+    else if tok.span.col != blockCol then false
+    else tok.span.col >= minCol
+  if isBlockStop tok.kind || not colOk then
+    false
+  else
+    let startPos = curIdx p
+    let errSp = tok.span
+    let _ =
+      (
+        match tok.kind with
+          | TKwLet ->
+            let _ = enterParseDepth p tok.span
+            let _ = bump p
+            let pat = parsePattern p
+            let (hasAnn, annTy) =
+              match peekKind p with
+                | TColon ->
+                  let _ = bump p
+                  (true, parseTypeExpr p)
+                | _ -> (false, TyUnit)
+            let eqSp = peekSpan p
+            let _ = expectEq p
+            let rhs = parseBlockRequired p (blockCol + 1) eqSp "'='"
+            let rhsFinal = if hasAnn then EAnn rhs annTy tok.span else rhs
+            let _ = leaveParseDepth p
+            @mutableArray.push acc (StmtLet pat rhsFinal)
+          | _ ->
+            let e = parseExprAt p blockCol
+            @mutableArray.push acc (StmtExpr e)
+      ) |> catch
+        | IoError { message } ->
+          if @str.contains message "maximum nesting depth" then
+            raise (IoError { message = message })
+          else
+            let _ = recordParseErr p (peekSpan p) (stripParsePrefix message) []
+            let _ = syncToNextStmt p blockCol startPos errSp.line
+            @mutableArray.push acc (StmtExpr (EError errSp))
+    true
+
+fn parseBlockStmts : Parser -> Int -> Int -> Int -> MutableArray Stmt -> List Stmt ! [IoError] with { Mut }
+fn parseBlockStmts p blockCol startLine minCol acc =
+  let ok =
+    parseOneBlockStmt p blockCol startLine minCol acc
+      && parseOneBlockStmt p blockCol startLine minCol acc
+      && parseOneBlockStmt p blockCol startLine minCol acc
+      && parseOneBlockStmt p blockCol startLine minCol acc
+      && parseOneBlockStmt p blockCol startLine minCol acc
+      && parseOneBlockStmt p blockCol startLine minCol acc
+      && parseOneBlockStmt p blockCol startLine minCol acc
+      && parseOneBlockStmt p blockCol startLine minCol acc
+  if ok then
+    parseBlockStmts p blockCol startLine minCol acc
+  else
+    @mutableArray.toList acc
+
+fn parseExpr : Parser -> Expr ! [IoError] with { Mut }
+fn parseExpr p = parseExprAt p 0
+
+fn parseExprAt : Parser -> Int -> Expr ! [IoError] with { Mut }
+fn parseExprAt p blockCol = parsePipe p blockCol
+
+fn prevLine : Parser -> Int with { Mut }
+fn prevLine p =
+  let i = curIdx p
+  if i <= 0 || i > @list.len p.tokens then 0 else (@list.at p.tokens (i - 1)).span.line
+
+fn canContinue : Parser -> Int -> Bool with { Mut }
+fn canContinue p blockCol =
+  let tok = peek p
+  if isEof p then
+    false
+  else
+    match tok.kind with
+      | TKwDeriving -> false
+      | _ ->
+        if tok.span.line == prevLine p then
+          true
+        else
+          blockCol == 0 || tok.span.col > blockCol
+
+fn parsePipe : Parser -> Int -> Expr ! [IoError] with { Mut }
+fn parsePipe p blockCol =
+  let lhs = parseOr p blockCol
+  parsePipeRest p blockCol lhs 0
+
+fn hasRhsToken : Parser -> Bool with { Mut }
+fn hasRhsToken p =
+  if isEof p then false
+  else if (peekSpan p).line > prevLine p && (peekSpan p).col == 1 && isTopDeclStart p then false
+  else canStartRhsExpr (peekKind p)
+
+fn parsePipeRest : Parser -> Int -> Expr -> Int -> Expr ! [IoError] with { Mut }
+fn parsePipeRest p blockCol lhs chain =
+  if not (canContinue p blockCol) then
+    let _ = leaveParseDepthBy p chain
+    lhs
+  else
+    match peekKind p with
+      | TPipeRight ->
+        let sp = peekSpan p
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        match peekKind p with
+          | TKwCatch ->
+            let _ = bump p
+            let arms = parseMatchArms p sp.col (-1) (@mutableArray.new ())
+            parsePipeRest p blockCol (ECatch lhs arms sp) (chain + 1)
+          | _ ->
+            if not (hasRhsToken p) then
+              let _ = recordParseErrForce p sp "expected expression after '|>'" []
+              let _ = leaveParseDepthBy p (chain + 1)
+              EError sp
+            else
+              let rhs = parseOr p blockCol
+              parsePipeRest p blockCol (desugarPipe lhs rhs sp) (chain + 1)
+      | _ ->
+        let _ = leaveParseDepthBy p chain
+        lhs
+
+fn appendExpr : List Expr -> Expr -> List Expr with { Mut }
+fn appendExpr xs last =
+  let v = @mutableArray.new ()
+  let _ = copyExprs xs 0 (@list.len xs) v
+  let _ = @mutableArray.push v last
+  @mutableArray.toList v
+
+fn copyExprs : List Expr -> Int -> Int -> MutableArray Expr -> Unit with { Mut }
+fn copyExprs xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then
+    ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    copyExprs xs (i + 1) n out
+
+fn parseOr : Parser -> Int -> Expr ! [IoError] with { Mut }
+fn parseOr p blockCol =
+  let lhs = parseAnd p blockCol
+  parseOrRest p blockCol lhs 0
+
+fn parseBinRhsOrErr : Parser -> Int -> Span -> String -> (Int -> Expr ! [IoError] with { Mut }) -> Expr ! [IoError] with { Mut }
+fn parseBinRhsOrErr p blockCol opSp opStr parseFn =
+  if not (hasRhsToken p) then
+    let _ = recordParseErrForce p opSp ("expected expression after '" ++ opStr ++ "'") []
+    EError opSp
+  else
+    parseFn blockCol
+
+fn parseOrRest : Parser -> Int -> Expr -> Int -> Expr ! [IoError] with { Mut }
+fn parseOrRest p blockCol lhs chain =
+  if not (canContinue p blockCol) then
+    let _ = leaveParseDepthBy p chain
+    lhs
+  else
+    let sp = peekSpan p
+    match peekKind p with
+      | TPipePipe ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let rhs = parseBinRhsOrErr p blockCol sp "||" (\bc -> parseAnd p bc)
+        parseOrRest p blockCol (EBinary OpOr lhs rhs sp) (chain + 1)
+      | TKwOr ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let rhs = parseBinRhsOrErr p blockCol sp "or" (\bc -> parseAnd p bc)
+        parseOrRest p blockCol (EBinary OpOr lhs rhs sp) (chain + 1)
+      | _ ->
+        let _ = leaveParseDepthBy p chain
+        lhs
+
+fn parseAnd : Parser -> Int -> Expr ! [IoError] with { Mut }
+fn parseAnd p blockCol =
+  let lhs = parseCmp p blockCol
+  parseAndRest p blockCol lhs 0
+
+fn parseAndRest : Parser -> Int -> Expr -> Int -> Expr ! [IoError] with { Mut }
+fn parseAndRest p blockCol lhs chain =
+  if not (canContinue p blockCol) then
+    let _ = leaveParseDepthBy p chain
+    lhs
+  else
+    let sp = peekSpan p
+    match peekKind p with
+      | TAmpAmp ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let rhs = parseBinRhsOrErr p blockCol sp "&&" (\bc -> parseCmp p bc)
+        parseAndRest p blockCol (EBinary OpAnd lhs rhs sp) (chain + 1)
+      | TKwAnd ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let rhs = parseBinRhsOrErr p blockCol sp "and" (\bc -> parseCmp p bc)
+        parseAndRest p blockCol (EBinary OpAnd lhs rhs sp) (chain + 1)
+      | _ ->
+        let _ = leaveParseDepthBy p chain
+        lhs
+
+fn parseCmp : Parser -> Int -> Expr ! [IoError] with { Mut }
+fn parseCmp p blockCol =
+  let lhs = parseAdd p blockCol
+  parseCmpRest p blockCol lhs 0
+
+fn parseCmpRest : Parser -> Int -> Expr -> Int -> Expr ! [IoError] with { Mut }
+fn parseCmpRest p blockCol lhs chain =
+  if not (canContinue p blockCol) then
+    let _ = leaveParseDepthBy p chain
+    lhs
+  else
+    let sp = peekSpan p
+    match peekKind p with
+      | TEqEq ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let rhs = parseBinRhsOrErr p blockCol sp "==" (\bc -> parseAdd p bc)
+        parseCmpRest p blockCol (EBinary OpEq lhs rhs sp) (chain + 1)
+      | TBangEq ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let rhs = parseBinRhsOrErr p blockCol sp "!=" (\bc -> parseAdd p bc)
+        parseCmpRest p blockCol (EBinary OpNeq lhs rhs sp) (chain + 1)
+      | TLt ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let rhs = parseBinRhsOrErr p blockCol sp "<" (\bc -> parseAdd p bc)
+        parseCmpRest p blockCol (EBinary OpLt lhs rhs sp) (chain + 1)
+      | TLe ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let rhs = parseBinRhsOrErr p blockCol sp "<=" (\bc -> parseAdd p bc)
+        parseCmpRest p blockCol (EBinary OpLe lhs rhs sp) (chain + 1)
+      | TGt ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let rhs = parseBinRhsOrErr p blockCol sp ">" (\bc -> parseAdd p bc)
+        parseCmpRest p blockCol (EBinary OpGt lhs rhs sp) (chain + 1)
+      | TGe ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let rhs = parseBinRhsOrErr p blockCol sp ">=" (\bc -> parseAdd p bc)
+        parseCmpRest p blockCol (EBinary OpGe lhs rhs sp) (chain + 1)
+      | _ ->
+        let _ = leaveParseDepthBy p chain
+        lhs
+
+fn parseAdd : Parser -> Int -> Expr ! [IoError] with { Mut }
+fn parseAdd p blockCol =
+  let lhs = parseMul p blockCol
+  parseAddRest p blockCol lhs 0
+
+fn parseAddRest : Parser -> Int -> Expr -> Int -> Expr ! [IoError] with { Mut }
+fn parseAddRest p blockCol lhs chain =
+  if not (canContinue p blockCol) then
+    let _ = leaveParseDepthBy p chain
+    lhs
+  else
+    let sp = peekSpan p
+    match peekKind p with
+      | TPlus ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let rhs = parseBinRhsOrErr p blockCol sp "+" (\bc -> parseMul p bc)
+        parseAddRest p blockCol (EBinary OpAdd lhs rhs sp) (chain + 1)
+      | TMinus ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let rhs = parseBinRhsOrErr p blockCol sp "-" (\bc -> parseMul p bc)
+        parseAddRest p blockCol (EBinary OpSub lhs rhs sp) (chain + 1)
+      | TPlusPlus ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let rhs = parseBinRhsOrErr p blockCol sp "++" (\bc -> parseMul p bc)
+        parseAddRest p blockCol (EBinary OpConcat lhs rhs sp) (chain + 1)
+      | _ ->
+        let _ = leaveParseDepthBy p chain
+        lhs
+
+fn parseMul : Parser -> Int -> Expr ! [IoError] with { Mut }
+fn parseMul p blockCol =
+  let lhs = parseUnary p blockCol
+  parseMulRest p blockCol lhs 0
+
+fn parseMulRest : Parser -> Int -> Expr -> Int -> Expr ! [IoError] with { Mut }
+fn parseMulRest p blockCol lhs chain =
+  if not (canContinue p blockCol) then
+    let _ = leaveParseDepthBy p chain
+    lhs
+  else
+    let sp = peekSpan p
+    match peekKind p with
+      | TStar ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let rhs = parseBinRhsOrErr p blockCol sp "*" (\bc -> parseUnary p bc)
+        parseMulRest p blockCol (EBinary OpMul lhs rhs sp) (chain + 1)
+      | TSlash ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let rhs = parseBinRhsOrErr p blockCol sp "/" (\bc -> parseUnary p bc)
+        parseMulRest p blockCol (EBinary OpDiv lhs rhs sp) (chain + 1)
+      | TPercent ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let rhs = parseBinRhsOrErr p blockCol sp "%" (\bc -> parseUnary p bc)
+        parseMulRest p blockCol (EBinary OpMod lhs rhs sp) (chain + 1)
+      | _ ->
+        let _ = leaveParseDepthBy p chain
+        lhs
+
+fn parseUnary : Parser -> Int -> Expr ! [IoError] with { Mut }
+fn parseUnary p blockCol =
+  let sp = peekSpan p
+  match peekKind p with
+    | TMinus ->
+      let _ = enterParseDepth p sp
+      let _ = bump p
+      let res =
+        if not (hasRhsToken p) then
+          let _ = recordParseErrForce p sp "expected expression after '-'" []
+          EError sp
+        else
+          EUnary OpNeg (parseUnary p blockCol) sp
+      let _ = leaveParseDepth p
+      res
+    | TBang ->
+      let _ = enterParseDepth p sp
+      let _ = bump p
+      let res =
+        if not (hasRhsToken p) then
+          let _ = recordParseErrForce p sp "expected expression after '!'" []
+          EError sp
+        else
+          EUnary OpNot (parseUnary p blockCol) sp
+      let _ = leaveParseDepth p
+      res
+    | TKwNot ->
+      let _ = enterParseDepth p sp
+      let _ = bump p
+      let res =
+        if not (hasRhsToken p) then
+          let _ = recordParseErrForce p sp "expected expression after 'not'" []
+          EError sp
+        else
+          EUnary OpNot (parseUnary p blockCol) sp
+      let _ = leaveParseDepth p
+      res
+    | TKwRaise ->
+      let _ = enterParseDepth p sp
+      let _ = bump p
+      let res =
+        if not (hasRhsToken p) then
+          let _ = recordParseErrForce p sp "expected expression after 'raise'" []
+          EError sp
+        else
+          ERaise (parseApp p blockCol) sp
+      let _ = leaveParseDepth p
+      res
+    | _ -> parseApp p blockCol
+
+fn isAtomStart : TokKind -> Bool
+fn isAtomStart k =
+  match k with
+    | TInt _ -> true
+    | TFloat _ -> true
+    | TStr _ -> true
+    | TKwTrue -> true
+    | TKwFalse -> true
+    | TKwTodo -> true
+    | TLower _ -> true
+    | TKwAll -> true
+    | TUpper _ -> true
+    | TAt _ -> true
+    | TLParen -> true
+    | TLBracket -> true
+    | TLBrace -> true
+    | TBackslash -> true
+    | _ -> false
+
+fn parseAppArgs : Parser -> Int -> MutableArray Expr -> List Expr ! [IoError] with { Mut }
+fn parseAppArgs p blockCol acc =
+  if isAtomStart (peekKind p) && canContinue p blockCol then
+    let arg = parsePostfix p blockCol
+    let _ = @mutableArray.push acc arg
+    parseAppArgs p blockCol acc
+  else
+    @mutableArray.toList acc
+
+fn parseApp : Parser -> Int -> Expr ! [IoError] with { Mut }
+fn parseApp p blockCol =
+  let sp = peekSpan p
+  match peekKind p with
+    | TKwIf -> parseAtom p blockCol
+    | TKwMatch -> parseAtom p blockCol
+    | TKwHandle -> parseAtom p blockCol
+    | TBackslash -> parseAtom p blockCol
+    | _ ->
+      let head = parsePostfix p blockCol
+      let args = parseAppArgs p blockCol (@mutableArray.new ())
+      if @list.len args == 0 then
+        head
+      else
+        desugarApp head args sp
+
+fn parsePostfix : Parser -> Int -> Expr ! [IoError] with { Mut }
+fn parsePostfix p blockCol =
+  let base = parseAtom p blockCol
+  parsePostfixRest p base 0
+
+fn parsePostfixRest : Parser -> Expr -> Int -> Expr ! [IoError] with { Mut }
+fn parsePostfixRest p base chain =
+  match peekKind p with
+    | TDot ->
+      let sp = peekSpan p
+      let _ = enterParseDepth p sp
+      let _ = bump p
+      let field =
+        match peekKind p with
+          | TInt raw ->
+            let _ = bump p
+            rawIntToDecStr raw
+          | _ -> expectMemberName p
+      let next =
+        match base with
+          | EVar q ->
+            if @str.len q.name > 0 && @str.byteAtOr q.name 0 (-1) >= 65 && @str.byteAtOr q.name 0 (-1) <= 90 then
+              ECapOp q field sp
+            else
+              EField base field sp
+          | _ -> EField base field sp
+      parsePostfixRest p next (chain + 1)
+    | _ ->
+      let _ = leaveParseDepthBy p chain
+      base
+
+fn parseHandleArms :
+  Parser -> Int -> Int -> MutableArray HandleOpArm -> Bool -> String -> Expr ->
+  (List HandleOpArm, Bool, String, Expr) ! [IoError] with { Mut }
+fn parseHandleArms p blockCol armCol acc hasRet retVar retBody =
+  match peekKind p with
+    | TPipe ->
+      let sp = peekSpan p
+      if blockCol > 0 && sp.col < blockCol then
+        (@mutableArray.toList acc, hasRet, retVar, retBody)
+      else
+        if armCol >= 0 && sp.col != armCol then
+          (@mutableArray.toList acc, hasRet, retVar, retBody)
+        else
+          let nextArmCol = if armCol < 0 then sp.col else armCol
+          let _ = bump p
+          match peekKind p with
+            | TLower s ->
+              if s == "return" then
+                let _ = bump p
+                let vname = expectLower p
+                let arrowSp = peekSpan p
+                let _ = expectArrow p
+                let body = parseBlockRequired p (nextArmCol + 1) arrowSp "'->' in handle arm"
+                parseHandleArms p blockCol nextArmCol acc true vname body
+              else
+                failAt (peekSpan p) "expected capability name or `return` in handle arm"
+            | _ ->
+              let cap = parseQUpper p
+              let _ = expectDot p
+              let op = expectMemberName p
+              let idents = parseHandleParamIdents p (@mutableArray.new ())
+              let n = @list.len idents
+              if n == 0 then
+                failAt sp "handle arm must bind continuation parameter `k`"
+              else
+                let params = sliceStrList idents 0 (n - 1) (@mutableArray.new ())
+                let kParam = @list.at idents (n - 1)
+                let arrowSp = peekSpan p
+                let _ = expectArrow p
+                let body = parseBlockRequired p (nextArmCol + 1) arrowSp "'->' in handle arm"
+                let _ = @mutableArray.push acc (HandleOpArm {
+                  cap = cap,
+                  op = op,
+                  params = params,
+                  kParam = kParam,
+                  body = body,
+                  span = sp
+                })
+                parseHandleArms p blockCol nextArmCol acc hasRet retVar retBody
+    | _ -> (@mutableArray.toList acc, hasRet, retVar, retBody)
+
+fn parseHandleParamIdents : Parser -> MutableArray String -> List String ! [IoError] with { Mut }
+fn parseHandleParamIdents p acc =
+  match peekKind p with
+    | TArrow -> @mutableArray.toList acc
+    | TEof -> @mutableArray.toList acc
+    | _ ->
+      let id = expectLower p
+      let _ = @mutableArray.push acc id
+      parseHandleParamIdents p acc
+
+fn sliceStrList : List String -> Int -> Int -> MutableArray String -> List String with { Mut }
+fn sliceStrList xs i endIdx acc =
+  if i < 0 || i >= endIdx || i >= @list.len xs then
+    @mutableArray.toList acc
+  else
+    let _ = @mutableArray.push acc (@list.at xs i)
+    sliceStrList xs (i + 1) endIdx acc
+
+fn parseAtom : Parser -> Int -> Expr ! [IoError] with { Mut }
+fn parseAtom p blockCol =
+  let sp = peekSpan p
+  match peekKind p with
+    | TInt raw ->
+      let _ = bump p
+      parseIntTokenToExpr raw sp
+    | TFloat raw ->
+      let _ = bump p
+      EFloat raw sp
+    | TStr s ->
+      let _ = bump p
+      EStr s sp
+    | TKwTrue ->
+      let _ = bump p
+      EBool true sp
+    | TKwFalse ->
+      let _ = bump p
+      EBool false sp
+    | TKwTodo ->
+      let _ = bump p
+      match peekKind p with
+        | TStr msg ->
+          if (peekSpan p).line == sp.line then
+            let _ = bump p
+            ETodo msg sp
+          else
+            ETodo "" sp
+        | _ -> ETodo "" sp
+    | TKwIf ->
+      let _ = enterParseDepth p sp
+      let _ = bump p
+      let cond = parseExprAt p blockCol
+      let res =
+        match peekKind p with
+          | TKwThen ->
+            let thenSp = peekSpan p
+            let _ = bump p
+            let thenE = parseBlockRequired p (blockCol + 1) thenSp "'then'"
+            match peekKind p with
+              | TKwElse ->
+                let elseSp = peekSpan p
+                let _ = bump p
+                let elseE =
+                  match peekKind p with
+                    | TKwIf -> parseAtom p blockCol
+                    | _ -> parseBlockRequired p (blockCol + 1) elseSp "'else'"
+                EIf cond thenE elseE sp
+              | _ ->
+                let _ = recordParseErrForce p (peekSpan p) "expected 'else' branch in 'if' expression" ["Tsukuyomi 'if' is an expression and requires an 'else' branch"]
+                EError sp
+          | _ ->
+            let _ = recordParseErrForce p (peekSpan p) "expected 'then' after 'if' condition" []
+            EError sp
+      let _ = leaveParseDepth p
+      res
+    | TKwMatch ->
+      let _ = enterParseDepth p sp
+      let _ = bump p
+      let scrut = parseExprAt p blockCol
+      let _ =
+        match peekKind p with
+          | TKwWith ->
+            let _ = bump p
+            ()
+          | _ -> failAt (peekSpan p) "expected `with`"
+      let arms = parseMatchArms p blockCol (-1) (@mutableArray.new ())
+      let _ = leaveParseDepth p
+      EMatch scrut arms sp
+    | TKwHandle ->
+      let _ = enterParseDepth p sp
+      let _ = bump p
+      let body = parseBlockRequired p (blockCol + 1) sp "'handle'"
+      let _ =
+        match peekKind p with
+          | TKwWith ->
+            let _ = bump p
+            ()
+          | _ -> failAt (peekSpan p) "expected `with` after handle body"
+      let (opArms, hasRet, retVar, retBody) =
+        parseHandleArms p blockCol (-1) (@mutableArray.new ()) false "" (EUnit sp)
+      let _ = leaveParseDepth p
+      EHandle body opArms hasRet retVar retBody sp
+    | TBackslash ->
+      let _ = enterParseDepth p sp
+      let _ = bump p
+      let params = parseLamParams p (@mutableArray.new ())
+      let arrowSp = peekSpan p
+      let _ = expectArrow p
+      let body = parseBlockRequired p 0 arrowSp "'->' in lambda"
+      let _ = leaveParseDepth p
+      ELam params body sp
+    | TLParen ->
+      let _ = enterParseDepth p sp
+      let _ = bump p
+      let res =
+        match peekKind p with
+          | TRParen ->
+            let _ = bump p
+            EUnit sp
+          | _ ->
+            let first = parseBlock p 0
+            match peekKind p with
+              | TComma ->
+                let v = @mutableArray.new ()
+                let _ = @mutableArray.push v first
+                let elems = parseTupleExprRest p v
+                let _ = expectRParen p
+                ETuple elems sp
+              | TColon ->
+                let _ = bump p
+                let annTy = parseTypeExpr p
+                let _ = expectRParen p
+                EAnn first annTy sp
+              | _ ->
+                let _ = expectRParen p
+                first
+      let _ = leaveParseDepth p
+      res
+    | TLBracket ->
+      let _ = enterParseDepth p sp
+      let _ = bump p
+      let elems = parseListExprElems p (@mutableArray.new ())
+      let _ = expectRBracket p
+      let _ = leaveParseDepth p
+      EList elems sp
+    | TLBrace ->
+      let _ = enterParseDepth p sp
+      let _ = bump p
+      let fields = parseAnonRecordFields p (@mutableArray.new ())
+      let _ = expectRBrace p
+      let _ = leaveParseDepth p
+      EAnonRecord fields sp
+    | TLower _ -> EVar (parseQName p)
+    | TKwAll -> EVar (parseQName p)
+    | TUpper _ -> parseUpperOrAtAtom p
+    | TAt _ -> parseUpperOrAtAtom p
+    | _ -> failAt sp "expected expression"
+
+fn parseUpperOrAtAtom : Parser -> Expr ! [IoError] with { Mut }
+fn parseUpperOrAtAtom p =
+  let sp = peekSpan p
+  let q = parseQName p
+  let isUpper =
+    if @str.len q.name == 0 then false
+    else
+      let c = @str.byteAtOr q.name 0 (-1)
+      c >= 65 && c <= 90
+  if isUpper then
+    match peekKind p with
+      | TLBrace ->
+        let _ = enterParseDepth p sp
+        let _ = bump p
+        let fields = parseRecordInitFields p (@mutableArray.new ())
+        let _ = expectRBrace p
+        let _ = leaveParseDepth p
+        ERecordLit q fields sp
+      | _ -> EVar q
+  else
+    EVar q
+
+fn parseAnonRecordFields : Parser -> MutableArray FieldInit -> List FieldInit ! [IoError] with { Mut }
+fn parseAnonRecordFields p acc =
+  match peekKind p with
+    | TRBrace -> @mutableArray.toList acc
+    | _ ->
+      let fsp = peekSpan p
+      let fname = expectMemberName p
+      let (hasEq, val) =
+        match peekKind p with
+          | TEq ->
+            let _ = bump p
+            (true, parseExpr p)
+          | _ -> (false, EVar (QName { alias = "", name = fname, span = fsp }))
+      let _ = @mutableArray.push acc (FieldInit { name = fname, value = val })
+      match peekKind p with
+        | TComma ->
+          let _ = bump p
+          parseAnonRecordFields p acc
+        | TRBrace -> @mutableArray.toList acc
+        | _ ->
+          if hasEq then
+            parseAnonRecordFields p acc
+          else
+            failAt (peekSpan p) "expected `,` or `}` in anonymous record"
+
+fn parseRecordInitFields : Parser -> MutableArray FieldInit -> List FieldInit ! [IoError] with { Mut }
+fn parseRecordInitFields p acc =
+  match peekKind p with
+    | TRBrace -> @mutableArray.toList acc
+    | _ ->
+      let fsp = peekSpan p
+      let fname = expectMemberName p
+      let val =
+        match peekKind p with
+          | TEq ->
+            let _ = bump p
+            parseExpr p
+          | _ -> EVar (QName { alias = "", name = fname, span = fsp })
+      let _ = @mutableArray.push acc (FieldInit { name = fname, value = val })
+      match peekKind p with
+        | TComma ->
+          let _ = bump p
+          parseRecordInitFields p acc
+        | _ -> @mutableArray.toList acc
+
+fn parseLamParams : Parser -> MutableArray String -> List String ! [IoError] with { Mut }
+fn parseLamParams p acc =
+  match peekKind p with
+    | TArrow -> @mutableArray.toList acc
+    | TLower s ->
+      let _ = bump p
+      let _ = @mutableArray.push acc s
+      parseLamParams p acc
+    | TKwAll ->
+      let _ = bump p
+      let _ = @mutableArray.push acc "all"
+      parseLamParams p acc
+    | TLParen ->
+      let _ = bump p
+      match peekKind p with
+        | TRParen ->
+          let _ = bump p
+          let _ = @mutableArray.push acc "_"
+          parseLamParams p acc
+        | _ ->
+          let pname = expectLower p
+          let _ =
+            match peekKind p with
+              | TColon ->
+                let _ = bump p
+                let _ = parseTypeExpr p
+                ()
+              | _ -> ()
+          let _ = expectRParen p
+          let _ = @mutableArray.push acc pname
+          parseLamParams p acc
+    | _ -> failAt (peekSpan p) "expected lambda parameter"
+
+fn parseTupleExprRest : Parser -> MutableArray Expr -> List Expr ! [IoError] with { Mut }
+fn parseTupleExprRest p acc =
+  match peekKind p with
+    | TComma ->
+      let _ = bump p
+      let e = parseBlock p 0
+      let _ = @mutableArray.push acc e
+      parseTupleExprRest p acc
+    | _ -> @mutableArray.toList acc
+
+fn parseListExprElems : Parser -> MutableArray Expr -> List Expr ! [IoError] with { Mut }
+fn parseListExprElems p acc =
+  match peekKind p with
+    | TRBracket -> @mutableArray.toList acc
+    | _ ->
+      let e = parseExpr p
+      let _ = @mutableArray.push acc e
+      match peekKind p with
+        | TComma ->
+          let _ = bump p
+          parseListExprElems p acc
+        | _ -> @mutableArray.toList acc
+
+fn parseMatchArms : Parser -> Int -> Int -> MutableArray MatchArm -> List MatchArm ! [IoError] with { Mut }
+fn parseMatchArms p minCol armCol acc =
+  let tok = peek p
+  if minCol > 0 && tok.span.col < minCol then
+    @mutableArray.toList acc
+  else if armCol >= 0 && tok.span.col != armCol then
+    @mutableArray.toList acc
+  else
+    match tok.kind with
+      | TPipe ->
+        let sp = peekSpan p
+        let nextArmCol = if armCol < 0 then sp.col else armCol
+        let _ = bump p
+        let pat = parsePattern p
+        let (hasGuard, guardExpr) =
+          match peekKind p with
+            | TKwWhen ->
+              let whenSp = peekSpan p
+              let _ = bump p
+              let nextTok = peek p
+              let missingGuard =
+                not (canStartRhsExpr nextTok.kind)
+                  || (nextTok.span.line > whenSp.line && nextTok.span.col <= sp.col)
+              if missingGuard then
+                let _ = recordParseErrForce p whenSp "expected guard expression after 'when' in match arm" ["write a Bool condition between 'when' and '->', e.g. `| x when x > 0 -> x`"]
+                (true, EError whenSp)
+              else
+                (true, parseExprAt p (sp.col + 1))
+            | _ -> (false, EUnit sp)
+        let arrowSp = peekSpan p
+        let _ = expectArrow p
+        let body = parseBlockRequired p (sp.col + 1) arrowSp "'->' in match arm"
+        let _ = @mutableArray.push acc (MatchArm { pat = pat, hasGuard = hasGuard, guard = guardExpr, body = body, span = sp })
+        parseMatchArms p minCol nextArmCol acc
+      | _ -> @mutableArray.toList acc

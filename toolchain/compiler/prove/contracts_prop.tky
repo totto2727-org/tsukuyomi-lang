@@ -1,0 +1,762 @@
+-- Contract (`requires`/`ensures`/`where`) and co-located FSL drift/check workspace prover for Tsukuyomi
+
+pub(all) record ContractProofResult {
+  fnName : String,
+  calleeName : String,
+  code : String,
+  kind : String,
+  file : String,
+  line : Int,
+  col : Int,
+  calleeFile : String,
+  calleeLine : Int,
+  calleeCol : Int,
+  contractExpr : String,
+  passed : Bool,
+  outcome : String,
+  witness : List (String, Int)
+}
+
+pub(all) record ProofReport {
+  contracts : List ContractProofResult,
+  fslChecks : List FslCheckResult
+}
+
+fn dummySpan : Unit -> @syn.Span
+fn dummySpan () = @syn.Span { file = "", line = 1, col = 1 }
+
+fn dummyDef : Unit -> @typ.DefId
+fn dummyDef () = @typ.DefId { pkg = -1, name = "" }
+
+fn dummyFn : Unit -> @typ.FnInfo with { Mut }
+fn dummyFn () =
+  @typ.FnInfo {
+    name = "",
+    vis = @syn.VisPrivate,
+    params = [],
+    paramTys = [],
+    retTy = @typ.TUnit,
+    effects = @typ.pureRow (),
+    hasExplicitSig = false,
+    reqExprs = [],
+    ensExprs = [],
+    body = @syn.EUnit (dummySpan ()),
+    span = dummySpan (),
+    traitBounds = [],
+    polyLitObls = [],
+    isMonoTemplate = false
+  }
+
+fn dummyRefi : Unit -> @typ.RefinementInfo
+fn dummyRefi () =
+  @typ.RefinementInfo {
+    id = dummyDef (),
+    vis = @syn.VisPrivate,
+    baseTy = @typ.TInt,
+    predicate = @syn.EBool true (dummySpan ()),
+    derivesSchema = false,
+    isFiberLocal = false,
+    span = dummySpan ()
+  }
+
+fn exprSpan : @syn.Expr -> @syn.Span
+fn exprSpan e =
+  match e with
+    | @syn.EInt _ sp -> sp
+    | @syn.EIntBig _ sp -> sp
+    | @syn.EFloat _ sp -> sp
+    | @syn.EBool _ sp -> sp
+    | @syn.EStr _ sp -> sp
+    | @syn.EUnit sp -> sp
+    | @syn.EVar q -> q.span
+    | @syn.ECapOp _ _ sp -> sp
+    | @syn.EOpTable _ sp -> sp
+    | @syn.ETuple _ sp -> sp
+    | @syn.EList _ sp -> sp
+    | @syn.ERecordLit _ _ sp -> sp
+    | @syn.EAnonRecord _ sp -> sp
+    | @syn.EAnn _ _ sp -> sp
+    | @syn.EField _ _ sp -> sp
+    | @syn.EApp _ _ sp -> sp
+    | @syn.EUnary _ _ sp -> sp
+    | @syn.EBinary _ _ _ sp -> sp
+    | @syn.EIf _ _ _ sp -> sp
+    | @syn.EMatch _ _ sp -> sp
+    | @syn.EBlock _ sp -> sp
+    | @syn.ELam _ _ sp -> sp
+    | @syn.ERaise _ sp -> sp
+    | @syn.ECatch _ _ sp -> sp
+    | @syn.EProvide _ _ sp -> sp
+    | @syn.EProvideMerge _ _ sp -> sp
+    | @syn.EHandle _ _ _ _ _ sp -> sp
+    | @syn.ETodo _ sp -> sp
+    | @syn.EError sp -> sp
+
+fn cloneLinMap : MutableMap String LinExpr -> MutableMap String LinExpr with { Mut }
+fn cloneLinMap m =
+  let out = @mutableMap.new ()
+  let ks = @mutableMap.keys m
+  let _ = copyLinKeys m ks 0 (@list.len ks) out
+  out
+
+fn copyLinKeys : MutableMap String LinExpr -> List String -> Int -> Int -> MutableMap String LinExpr -> Unit with { Mut }
+fn copyLinKeys src ks i n dst =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let _ = @mutableMap.set dst k (@mutableMap.getOr src k (linConst 0))
+    copyLinKeys src ks (i + 1) n dst
+
+fn appendProps : List Prop -> Prop -> List Prop
+fn appendProps xs p =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = pushProps xs 0 (@list.len xs) out
+    let _ = @mutableArray.push out p
+    @mutableArray.toList out)
+
+fn pushProps : List Prop -> Int -> Int -> MutableArray Prop -> Unit with { Mut }
+fn pushProps xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    pushProps xs (i + 1) n out
+
+fn linSubst : LinExpr -> String -> LinExpr -> LinExpr
+fn linSubst e varName repl =
+  let c = linCoeff e varName
+  if c == 0 then e
+  else
+    let withoutVar = linSub e (linScale c (linVar varName))
+    linAdd withoutVar (linScale c repl)
+
+pub fn propSubst : Prop -> String -> LinExpr -> Prop
+pub fn propSubst p varName repl =
+  match p with
+    | PTrue -> PTrue
+    | PFalse -> PFalse
+    | PLe a b -> PLe (linSubst a varName repl) (linSubst b varName repl)
+    | PLt a b -> PLt (linSubst a varName repl) (linSubst b varName repl)
+    | PGe a b -> PGe (linSubst a varName repl) (linSubst b varName repl)
+    | PGt a b -> PGt (linSubst a varName repl) (linSubst b varName repl)
+    | PEq a b -> PEq (linSubst a varName repl) (linSubst b varName repl)
+    | PNeq a b -> PNeq (linSubst a varName repl) (linSubst b varName repl)
+    | PAnd a b -> PAnd (propSubst a varName repl) (propSubst b varName repl)
+    | POr a b -> POr (propSubst a varName repl) (propSubst b varName repl)
+    | PNot inner -> PNot (propSubst inner varName repl)
+
+fn simdLanesFromTy : @typ.Ty -> (Bool, Int)
+fn simdLanesFromTy t =
+  match t with
+    | @typ.TSimd _ laneTy ->
+      match laneTy with
+        | @typ.TConstNat n -> (true, n)
+        | _ -> (false, 0)
+    | @typ.TComptime inner -> simdLanesFromTy inner
+    | _ -> (false, 0)
+
+fn bindSimdParams : List String -> List @typ.Ty -> Int -> MutableMap String LinExpr -> Unit with { Mut }
+fn bindSimdParams names tys i env =
+  if i < 0 || i >= @list.len names || i >= @list.len tys then ()
+  else
+    let (known, lanes) = simdLanesFromTy (@list.at tys i)
+    let _ = if known then @mutableMap.set env ("#lanes_" ++ @list.at names i) (linConst lanes) else ()
+    bindSimdParams names tys (i + 1) env
+
+fn simdLaneCount : @typ.CheckedWorkspace -> Int -> @syn.Expr -> MutableMap String LinExpr -> (Bool, LinExpr) with { Mut }
+fn simdLaneCount ws pkgId arg env =
+  let (known, lanes) = simdLanesFromExprTyMap ws pkgId arg
+  if known then (true, linConst lanes)
+  else
+    match arg with
+      | @syn.EVar v ->
+        let key = "#lanes_" ++ v.name
+        if v.alias == "" && @mutableMap.has env key then (true, @mutableMap.getOr env key (linConst 0))
+        else (false, linConst 0)
+      | _ -> (false, linConst 0)
+
+fn simdLanesFromExprTyMap : @typ.CheckedWorkspace -> Int -> @syn.Expr -> (Bool, Int) with { Mut }
+fn simdLanesFromExprTyMap ws pkgId e =
+  if pkgId < 0 || pkgId >= @list.len ws.packages then (false, 0)
+  else
+    let pkg = @list.at ws.packages pkgId
+    let key = @typ.exprLocKey (exprSpan e)
+    if @map.has pkg.exprTys key then
+      simdLanesFromTy (@map.getOr pkg.exprTys key @typ.TUnit)
+    else (false, 0)
+
+fn isStdSimdPkg : @typ.CheckedPkg -> Bool
+fn isStdSimdPkg pkg =
+  pkg.isStd && (pkg.path == "std/simd" || @str.endsWith pkg.path "/std/simd")
+
+fn isContractLenAlias : String -> Bool
+fn isContractLenAlias a =
+  a == "slab" || a == "array" || a == "mutableArray" || a == "mutableBuffer" || a == "str" || a == "list"
+
+-- Calls can resize a collection through another binding. A shared epoch
+-- invalidates all mutable length facts, including facts on other aliases.
+fn resolveTrackedLenVar : @syn.Expr -> MutableMap String LinExpr -> (Bool, LinExpr) with { Mut }
+fn resolveTrackedLenVar arg env =
+  let (ok, path) = immutablePath arg env
+  if not ok then (false, linConst 0)
+  else
+    let epoch = @mutableMap.getOr env "#mutEpoch" (linConst 0)
+    let suffix = if epoch.constant == 0 then "" else "#" ++ @int.toString epoch.constant
+    (true, linVar ("#len_" ++ path ++ suffix))
+
+-- Track immutable field paths through local aliases. A length is associated
+-- with the resolved binding, never just a field name or the spelling of an
+-- expression with potential effects.
+fn immutablePath : @syn.Expr -> MutableMap String LinExpr -> (Bool, String) with { Mut }
+fn immutablePath e env =
+  match e with
+    | @syn.EAnn inner _ _ -> immutablePath inner env
+    | @syn.EVar q ->
+      if @str.len q.alias > 0 then (false, "")
+      else
+        let lin = @mutableMap.getOr env q.name (linVar q.name)
+        if @list.len lin.terms == 1 && lin.constant == 0 then
+          let (key, coeff) = @list.at lin.terms 0
+          (coeff == 1, key)
+        else (false, "")
+    | @syn.EField target field _ ->
+      let (ok, key) = immutablePath target env
+      (ok, key ++ "." ++ field)
+    | _ -> (false, "")
+
+fn immutableLength : @syn.Expr -> MutableMap String LinExpr -> (Bool, LinExpr) with { Mut }
+fn immutableLength arg env =
+  match arg with
+    | @syn.EAnn inner _ _ -> immutableLength inner env
+    | @syn.EStr s _ -> (true, linConst (@str.len s))
+    | @syn.EList elems _ -> (true, linConst (@list.len elems))
+    | @syn.EApp callee args _ ->
+      match callee with
+        | @syn.EVar q ->
+          if (q.alias == "array" || q.alias == "slab") && q.name == "fromList" && @list.len args == 1 then
+            immutableLength (@list.at args 0) env
+          else if q.alias == "array" && q.name == "toList" && @list.len args == 1 then
+            immutableLength (@list.at args 0) env
+          else if q.alias == "array" && q.name == "setAt" && @list.len args == 3 then
+            -- A successful immutable replacement preserves the receiver's
+            -- length. Its own index obligation is checked independently.
+            immutableLength (@list.at args 0) env
+          else if q.alias == "array" && q.name == "empty" then (true, linConst 0)
+          else (false, linConst 0)
+        | _ -> (false, linConst 0)
+    | _ ->
+      let (ok, path) = immutablePath arg env
+      if ok then (true, linVar ("#len_" ++ path)) else (false, linConst 0)
+
+fn resolveContainerLenLin : String -> @syn.Expr -> MutableMap String LinExpr -> (Bool, LinExpr) with { Mut }
+fn resolveContainerLenLin alias arg env =
+  if alias == "mutableArray" || alias == "mutableBuffer" then resolveTrackedLenVar arg env
+  else immutableLength arg env
+
+-- Only constructors that preserve immutable length provide let facts.
+-- No assumption follows from mutable builder capacity or a user helper.
+fn letLengthFacts : String -> @syn.Expr -> MutableMap String LinExpr -> List Prop -> List Prop with { Mut }
+fn letLengthFacts key value env hyps =
+  match value with
+    | @syn.EAnn inner _ _ -> letLengthFacts key inner env hyps
+    | @syn.EStr s _ -> appendProps hyps (PEq (linVar ("#len_" ++ key)) (linConst (@str.len s)))
+    | @syn.EList elems _ -> appendProps hyps (PEq (linVar ("#len_" ++ key)) (linConst (@list.len elems)))
+    | @syn.EApp _ _ _ ->
+      let (ok, len) = immutableLength value env
+      if ok then appendProps hyps (PEq (linVar ("#len_" ++ key)) len)
+      else hyps
+    | _ -> hyps
+
+fn isIntContractTy : @typ.Ty -> Bool
+fn isIntContractTy ty =
+  match ty with
+    | @typ.TInt -> true
+    | @typ.TI8 -> true
+    | @typ.TI16 -> true
+    | @typ.TI32 -> true
+    | @typ.TU8 -> true
+    | @typ.TU16 -> true
+    | @typ.TU32 -> true
+    | @typ.TU64 -> true
+    | @typ.TComptime inner -> isIntContractTy inner
+    | @typ.TRefined _ inner -> isIntContractTy inner
+    | _ -> false
+
+fn isUnitContractTy : @typ.Ty -> Bool
+fn isUnitContractTy ty =
+  match ty with
+    | @typ.TUnit -> true
+    | @typ.TComptime inner -> isUnitContractTy inner
+    | _ -> false
+
+fn isPureUnitExpr : @syn.Expr -> Bool
+fn isPureUnitExpr e =
+  match e with
+    | @syn.EUnit _ -> true
+    | @syn.EAnn inner _ _ -> isPureUnitExpr inner
+    | _ -> false
+
+fn isZeroArgPureIntHelper : @typ.FnInfo -> List @syn.Expr -> Bool with { Mut }
+fn isZeroArgPureIntHelper calleeFn args =
+  if not (isPureContractFn calleeFn) || not (isIntContractTy calleeFn.retTy) || @list.len calleeFn.reqExprs > 0 then
+    false
+  else if @list.len calleeFn.params == 0 && @list.len args == 0 then
+    true
+  else if @list.len calleeFn.params == 1 && @list.len calleeFn.paramTys == 1 && @list.len args == 1 then
+    isUnitContractTy (@list.at calleeFn.paramTys 0) && isPureUnitExpr (@list.at args 0)
+  else
+    false
+
+fn evalBlockToLinIn : @typ.CheckedWorkspace -> Int -> List @syn.Stmt -> Int -> Int -> MutableMap String LinExpr -> Int -> MutableMap String Int -> (Bool, LinExpr) with { Mut }
+fn evalBlockToLinIn ws pkgId stmts i n env depth visited =
+  if i < 0 || i >= n || i >= @list.len stmts then (false, linConst 0)
+  else
+    let isLast = i + 1 == n
+    match @list.at stmts i with
+      | @syn.StmtLet pat val ->
+        if isLast then (false, linConst 0)
+        else
+          match pat with
+            | @syn.PatVar vname _ ->
+              let (okL, lin) = exprToLinIn ws pkgId val env depth visited
+              if not okL then (false, linConst 0)
+              else
+                let _ = @mutableMap.set env vname lin
+                evalBlockToLinIn ws pkgId stmts (i + 1) n env depth visited
+            | _ -> (false, linConst 0)
+      | @syn.StmtExpr e ->
+        if isLast then exprToLinIn ws pkgId e env depth visited
+        else (false, linConst 0)
+
+-- A local binding masks a package function even if the two signatures
+-- agree. Its body and postconditions cannot justify facts about the call.
+fn proofCalleePkg : @typ.CheckedWorkspace -> Int -> @syn.QName -> MutableMap String LinExpr -> Int with { Mut }
+fn proofCalleePkg ws pkgId q env =
+  if q.alias == "" && @mutableMap.has env q.name then -1
+  else resolvePkgIdInWs ws pkgId q
+
+fn bindProofParams : @typ.CheckedPkg -> List String -> Int -> MutableMap String LinExpr -> Unit with { Mut }
+fn bindProofParams pkg ps i env =
+  if i < 0 || i >= @list.len ps then ()
+  else
+    let p = @list.at ps i
+    let _ = if @map.has pkg.fns p then @mutableMap.set env p (linVar p) else ()
+    bindProofParams pkg ps (i + 1) env
+
+fn exprToLinIn : @typ.CheckedWorkspace -> Int -> @syn.Expr -> MutableMap String LinExpr -> Int -> MutableMap String Int -> (Bool, LinExpr) with { Mut }
+fn exprToLinIn ws pkgId e env depth visited =
+  match e with
+    | @syn.EInt n _ -> (true, linConst n)
+    | @syn.EIntBig _ _ -> (false, linConst 0)
+    | @syn.EFloat _ _ -> (false, linConst 0)
+    | @syn.EAnn inner _ _ -> exprToLinIn ws pkgId inner env depth visited
+    | @syn.EField _ _ _ ->
+      let (ok, path) = immutablePath e env
+      if ok then (true, linVar path) else (false, linConst 0)
+    | @syn.EVar q ->
+      if @str.len q.alias == 0 then
+        if @mutableMap.has env q.name then
+          (true, @mutableMap.getOr env q.name (linVar q.name))
+        else
+          (true, linVar q.name)
+      else
+        (false, linConst 0)
+    | @syn.EUnary op inner _ ->
+      match op with
+        | @syn.OpNeg ->
+          let (ok, l) = exprToLinIn ws pkgId inner env depth visited
+          if ok then (true, linScale (-1) l) else (false, linConst 0)
+        | _ -> (false, linConst 0)
+    | @syn.EBinary op lhs rhs _ ->
+      let (okL, l) = exprToLinIn ws pkgId lhs env depth visited
+      let (okR, r) = exprToLinIn ws pkgId rhs env depth visited
+      if not okL || not okR then
+        (false, linConst 0)
+      else
+        match op with
+          | @syn.OpAdd -> (true, linAdd l r)
+          | @syn.OpSub -> (true, linSub l r)
+          | @syn.OpMul ->
+            if @list.len l.terms == 0 then
+              (true, linScale l.constant r)
+            else if @list.len r.terms == 0 then
+              (true, linScale r.constant l)
+            else
+              (false, linConst 0)
+          | @syn.OpDiv ->
+            if @list.len l.terms == 0 && @list.len r.terms == 0 then
+              match @int.checkedDiv l.constant r.constant with
+                | @option.Some v -> (true, linConst v)
+                | @option.None -> (false, linConst 0)
+            else (false, linConst 0)
+          | @syn.OpMod ->
+            if @list.len l.terms == 0 && @list.len r.terms == 0 then
+              match @int.checkedMod l.constant r.constant with
+                | @option.Some v -> (true, linConst v)
+                | @option.None -> (false, linConst 0)
+            else (false, linConst 0)
+          | _ -> (false, linConst 0)
+    | @syn.EBlock stmts _ ->
+      evalBlockToLinIn ws pkgId stmts 0 (@list.len stmts) (cloneLinMap env) depth visited
+    | @syn.EApp callee args _ ->
+      match callee with
+        | @syn.EVar q ->
+          if (q.alias == "simd" || q.alias == "simdrt") && q.name == "lanes" && @list.len args == 1 then
+            simdLaneCount ws pkgId (@list.at args 0) env
+          else if isContractLenAlias q.alias && q.name == "len" && @list.len args == 1 then
+            resolveContainerLenLin q.alias (@list.at args 0) env
+          else if depth < 4 then
+            let pid = proofCalleePkg ws pkgId q env
+            if pid < 0 || pid >= @list.len ws.packages then (false, linConst 0)
+            else
+              let tpkg = @list.at ws.packages pid
+              if not (@map.has tpkg.fns q.name) then (false, linConst 0)
+              else
+                let calleeFn = @map.getOr tpkg.fns q.name (dummyFn ())
+                if not (isZeroArgPureIntHelper calleeFn args) then (false, linConst 0)
+                else
+                  let visitKey = "l" ++ @int.toString pid ++ ":" ++ q.name
+                  if @mutableMap.has visited visitKey then (false, linConst 0)
+                  else
+                    let nextVisited = cloneVisitMap visited
+                    let _ = @mutableMap.set nextVisited visitKey 1
+                    let (okB, resLin) = exprToLinIn ws pid calleeFn.body (@mutableMap.new ()) (depth + 1) nextVisited
+                    if okB && @list.len resLin.terms == 0 then
+                      (true, linConst resLin.constant)
+                    else
+                      (false, linConst 0)
+          else
+            (false, linConst 0)
+        | _ -> (false, linConst 0)
+    | _ -> (false, linConst 0)
+
+fn exprToLinWs : @typ.CheckedWorkspace -> Int -> @syn.Expr -> MutableMap String LinExpr -> (Bool, LinExpr) with { Mut }
+fn exprToLinWs ws pkgId e env =
+  exprToLinIn ws pkgId e env 0 (@mutableMap.new ())
+
+fn copyVisitKeys : List String -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn copyVisitKeys ks i n out =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let _ = @mutableMap.set out (@list.at ks i) 1
+    copyVisitKeys ks (i + 1) n out
+
+fn cloneVisitMap : MutableMap String Int -> MutableMap String Int with { Mut }
+fn cloneVisitMap m =
+  let out = @mutableMap.new ()
+  let ks = @mutableMap.keys m
+  let _ = copyVisitKeys ks 0 (@list.len ks) out
+  out
+
+fn resolvePkgIdInWs : @typ.CheckedWorkspace -> Int -> @syn.QName -> Int with { Mut }
+fn resolvePkgIdInWs ws pkgId q =
+  if @str.len q.alias == 0 then pkgId
+  else if pkgId < 0 || pkgId >= @list.len ws.packages then (-1)
+  else
+    let curPkg = @list.at ws.packages pkgId
+    @map.getOr curPkg.imports q.alias (-1)
+
+fn isPureContractFn : @typ.FnInfo -> Bool with { Mut }
+fn isPureContractFn finfo =
+  @list.len (@map.keys finfo.effects.errors) == 0
+    && @list.len (@map.keys finfo.effects.caps) == 0
+    && not finfo.effects.hasLinear
+
+fn isBoolContractTy : @typ.Ty -> Bool
+fn isBoolContractTy ty =
+  match ty with
+    | @typ.TBool -> true
+    | _ -> false
+
+fn bindPredArgs : @typ.CheckedWorkspace -> Int -> List String -> List @syn.Expr -> Int -> Int -> MutableMap String LinExpr -> MutableMap String LinExpr -> Int -> MutableMap String Int -> Bool with { Mut }
+fn bindPredArgs ws pkgId pnames args i n callerEnv calleeEnv depth visited =
+  if i < 0 || i >= n || i >= @list.len args || i >= @list.len pnames then true
+  else
+    let (okL, lin) = exprToLinIn ws pkgId (@list.at args i) callerEnv depth visited
+    if not okL then false
+    else
+      let _ = @mutableMap.set calleeEnv (@list.at pnames i) lin
+      bindPredArgs ws pkgId pnames args (i + 1) n callerEnv calleeEnv depth visited
+
+fn evalBlockToPropIn : @typ.CheckedWorkspace -> Int -> List @syn.Stmt -> Int -> Int -> MutableMap String LinExpr -> Int -> MutableMap String Int -> (Bool, Prop) with { Mut }
+fn evalBlockToPropIn ws pkgId stmts i n env depth visited =
+  if i < 0 || i >= n || i >= @list.len stmts then (false, PTrue)
+  else
+    let isLast = i + 1 == n
+    match @list.at stmts i with
+      | @syn.StmtLet pat val ->
+        if isLast then (false, PTrue)
+        else
+          match pat with
+            | @syn.PatVar vname _ ->
+              let (okL, lin) = exprToLinIn ws pkgId val env depth visited
+              if not okL then (false, PTrue)
+              else
+                let _ = @mutableMap.set env vname lin
+                evalBlockToPropIn ws pkgId stmts (i + 1) n env depth visited
+            | _ -> (false, PTrue)
+      | @syn.StmtExpr e ->
+        if isLast then
+          exprToPropIn ws pkgId e env depth visited
+        else (false, PTrue)
+
+fn matchArmsToPropIn :
+  @typ.CheckedWorkspace -> Int -> LinExpr -> List @syn.MatchArm ->
+  Int -> Int -> MutableMap String LinExpr -> Int -> MutableMap String Int -> (Bool, Prop) with { Mut }
+fn matchArmsToPropIn ws pkgId sl arms i n env depth visited =
+  if i < 0 || i >= n || i >= @list.len arms then (false, PTrue)
+  else
+    let arm = @list.at arms i
+    let armEnv = cloneLinMap env
+    let (okPat, patP, isTotal) =
+      match arm.pat with
+        | @syn.PatWild _ -> (true, PTrue, true)
+        | @syn.PatVar v _ ->
+          let _ = if v != "_" then @mutableMap.set armEnv v sl else ()
+          (true, PTrue, true)
+        | @syn.PatInt k _ -> (true, PEq sl (linConst k), false)
+        | _ -> (false, PTrue, false)
+    if not okPat then (false, PTrue)
+    else
+      let (okCond, condP, unconditional) =
+        if arm.hasGuard then
+          let (okG, gp) = exprToPropIn ws pkgId arm.guard armEnv depth visited
+          if not okG then (false, PTrue, false)
+          else (true, if isTotal then gp else PAnd patP gp, false)
+        else
+          (true, patP, isTotal)
+      if not okCond then (false, PTrue)
+      else
+        let (okB, bodyP) = exprToPropIn ws pkgId arm.body armEnv depth visited
+        if not okB then (false, PTrue)
+        else if unconditional then (true, bodyP)
+        else
+          let (okRest, restP) = matchArmsToPropIn ws pkgId sl arms (i + 1) n env depth visited
+          if not okRest then (false, PTrue)
+          else (true, POr (PAnd condP bodyP) (PAnd (PNot condP) restP))
+
+fn exprToPropIn : @typ.CheckedWorkspace -> Int -> @syn.Expr -> MutableMap String LinExpr -> Int -> MutableMap String Int -> (Bool, Prop) with { Mut }
+fn exprToPropIn ws pkgId e env depth visited =
+  match e with
+    | @syn.EBool b _ -> (true, if b then PTrue else PFalse)
+    | @syn.EAnn inner _ _ -> exprToPropIn ws pkgId inner env depth visited
+    | @syn.EUnary op inner _ ->
+      match op with
+        | @syn.OpNot ->
+          let (ok, p) = exprToPropIn ws pkgId inner env depth visited
+          if ok then (true, PNot p) else (false, PTrue)
+        | _ -> (false, PTrue)
+    | @syn.EBinary op lhs rhs _ ->
+      match op with
+        | @syn.OpAnd ->
+          let (okL, l) = exprToPropIn ws pkgId lhs env depth visited
+          let (okR, r) = exprToPropIn ws pkgId rhs env depth visited
+          if okL && okR then (true, PAnd l r) else (false, PTrue)
+        | @syn.OpOr ->
+          let (okL, l) = exprToPropIn ws pkgId lhs env depth visited
+          let (okR, r) = exprToPropIn ws pkgId rhs env depth visited
+          if okL && okR then (true, POr l r) else (false, PTrue)
+        | _ ->
+          let (okL, l) = exprToLinIn ws pkgId lhs env depth visited
+          let (okR, r) = exprToLinIn ws pkgId rhs env depth visited
+          if not okL || not okR then
+            (false, PTrue)
+          else
+            match op with
+              | @syn.OpLt -> (true, PLt l r)
+              | @syn.OpLe -> (true, PLe l r)
+              | @syn.OpGt -> (true, PGt l r)
+              | @syn.OpGe -> (true, PGe l r)
+              | @syn.OpEq -> (true, PEq l r)
+              | @syn.OpNeq -> (true, PNeq l r)
+              | _ -> (false, PTrue)
+    | @syn.EIf cond tb eb _ ->
+      let (okC, cp) = exprToPropIn ws pkgId cond env depth visited
+      let (okT, tp) = exprToPropIn ws pkgId tb env depth visited
+      let (okE, ep) = exprToPropIn ws pkgId eb env depth visited
+      if okC && okT && okE then
+        (true, POr (PAnd cp tp) (PAnd (PNot cp) ep))
+      else (false, PTrue)
+    | @syn.EBlock stmts _ ->
+      evalBlockToPropIn ws pkgId stmts 0 (@list.len stmts) (cloneLinMap env) depth visited
+    | @syn.EMatch scrut arms _ ->
+      let (okS, sl) = exprToLinIn ws pkgId scrut env depth visited
+      if not okS then (false, PTrue)
+      else matchArmsToPropIn ws pkgId sl arms 0 (@list.len arms) env depth visited
+    | @syn.EApp callee args _ ->
+      if depth >= 4 then (false, PTrue)
+      else
+        match callee with
+          | @syn.EVar q ->
+            let pid = proofCalleePkg ws pkgId q env
+            if pid < 0 || pid >= @list.len ws.packages then (false, PTrue)
+            else
+              let tpkg = @list.at ws.packages pid
+              if not (@map.has tpkg.fns q.name) then (false, PTrue)
+              else
+                let calleeFn = @map.getOr tpkg.fns q.name (dummyFn ())
+                if not (isPureContractFn calleeFn) || not (isBoolContractTy calleeFn.retTy) || @list.len args != @list.len calleeFn.params || @list.len calleeFn.reqExprs > 0 then
+                  (false, PTrue)
+                else
+                  let visitKey = "p" ++ @int.toString pid ++ ":" ++ q.name
+                  if @mutableMap.has visited visitKey then (false, PTrue)
+                  else
+                    let calleeEnv = @mutableMap.new ()
+                    if not (bindPredArgs ws pkgId calleeFn.params args 0 (@list.len args) env calleeEnv depth visited) then
+                      (false, PTrue)
+                    else
+                      let nextVisited = cloneVisitMap visited
+                      let _ = @mutableMap.set nextVisited visitKey 1
+                      exprToPropIn ws pid calleeFn.body calleeEnv (depth + 1) nextVisited
+          | _ -> (false, PTrue)
+    | _ -> (false, PTrue)
+
+fn exprToProp : @typ.CheckedWorkspace -> Int -> @syn.Expr -> MutableMap String LinExpr -> (Bool, Prop) with { Mut }
+fn exprToProp ws pkgId e env =
+  exprToPropIn ws pkgId e env 0 (@mutableMap.new ())
+
+fn opToStr : @syn.BinOp -> String
+fn opToStr op =
+  match op with
+    | @syn.OpAdd -> "+"
+    | @syn.OpSub -> "-"
+    | @syn.OpMul -> "*"
+    | @syn.OpDiv -> "/"
+    | @syn.OpMod -> "%"
+    | @syn.OpConcat -> "++"
+    | @syn.OpAnd -> "&&"
+    | @syn.OpOr -> "||"
+    | @syn.OpEq -> "=="
+    | @syn.OpNeq -> "!="
+    | @syn.OpLt -> "<"
+    | @syn.OpLe -> "<="
+    | @syn.OpGt -> ">"
+    | @syn.OpGe -> ">="
+
+fn formatExprListJoin : List @syn.Expr -> Int -> Int -> String -> MutableBuffer -> Unit with { Mut }
+fn formatExprListJoin es i n sep buf =
+  if i < 0 || i >= n || i >= @list.len es then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf sep else ()
+    let _ = @mutableBuffer.pushStr buf (formatSurfaceExpr (@list.at es i))
+    formatExprListJoin es (i + 1) n sep buf
+
+pub fn formatSurfaceExpr : @syn.Expr -> String
+pub fn formatSurfaceExpr e =
+  match e with
+    | @syn.EInt n _ -> @int.toString n
+    | @syn.EIntBig dec _ -> dec
+    | @syn.EFloat raw _ -> raw
+    | @syn.EBool b _ -> if b then "true" else "false"
+    | @syn.EStr s _ -> "\"" ++ s ++ "\""
+    | @syn.EUnit _ -> "()"
+    | @syn.EVar q -> if @str.len q.alias > 0 then "@" ++ q.alias ++ "." ++ q.name else q.name
+    | @syn.EUnary op inner _ ->
+      let sym =
+        match op with
+          | @syn.OpNeg -> "-"
+          | @syn.OpNot -> "!"
+      sym ++ formatSurfaceExpr inner
+    | @syn.EBinary op lhs rhs _ ->
+      formatSurfaceExpr lhs ++ " " ++ opToStr op ++ " " ++ formatSurfaceExpr rhs
+    | @syn.EApp callee args _ ->
+      @mut.withLocalMut (\() ->
+        let b = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushStr b (formatSurfaceExpr callee)
+        let _ = @mutableBuffer.pushStr b " "
+        let _ = formatExprListJoin args 0 (@list.len args) " " b
+        @mutableBuffer.toString b)
+    | @syn.EField target field _ -> formatSurfaceExpr target ++ "." ++ field
+    | @syn.ETuple es _ ->
+      @mut.withLocalMut (\() ->
+        let b = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushStr b "("
+        let _ = formatExprListJoin es 0 (@list.len es) ", " b
+        let _ = @mutableBuffer.pushStr b ")"
+        @mutableBuffer.toString b)
+    | @syn.EList es _ ->
+      @mut.withLocalMut (\() ->
+        let b = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushStr b "["
+        let _ = formatExprListJoin es 0 (@list.len es) ", " b
+        let _ = @mutableBuffer.pushStr b "]"
+        @mutableBuffer.toString b)
+    | @syn.EAnn inner _ _ -> formatSurfaceExpr inner
+    | @syn.ELam ps body _ ->
+      @mut.withLocalMut (\() ->
+        let b = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushStr b "\\"
+        let _ = formatParamNames ps 0 (@list.len ps) b
+        let _ = @mutableBuffer.pushStr b " -> "
+        let _ = @mutableBuffer.pushStr b (formatSurfaceExpr body)
+        @mutableBuffer.toString b)
+    | @syn.EIf c t f _ ->
+      "if " ++ formatSurfaceExpr c ++ " then " ++ formatSurfaceExpr t ++ " else " ++ formatSurfaceExpr f
+    | _ -> "<expr>"
+
+fn formatParamNames : List String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn formatParamNames ps i n buf =
+  if i < 0 || i >= n || i >= @list.len ps then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf " " else ()
+    let _ = @mutableBuffer.pushStr buf (@list.at ps i)
+    formatParamNames ps (i + 1) n buf
+
+fn buildParamWitnessLoop :
+  List String -> Int -> Int -> MutableMap String LinExpr -> List (String, Int) ->
+  MutableMap String Int -> MutableArray (String, Int) -> Unit with { Mut }
+fn buildParamWitnessLoop names i n subEnv rawWitness seen out =
+  if i < 0 || i >= n || i >= @list.len names then ()
+  else
+    let nm = @list.at names i
+    let _ =
+      if @mutableMap.has subEnv nm && not (@mutableMap.has seen nm) then
+        let lin = @mutableMap.getOr subEnv nm (linConst 0)
+        let val = linEval lin rawWitness
+        let _ = @mutableMap.set seen nm 1
+        @mutableArray.push out (nm, val)
+      else ()
+    buildParamWitnessLoop names (i + 1) n subEnv rawWitness seen out
+
+fn appendExtraWitnessLoop :
+  List (String, Int) -> Int -> Int -> MutableMap String Int -> MutableArray (String, Int) -> Unit with { Mut }
+fn appendExtraWitnessLoop raw i n seen out =
+  if i < 0 || i >= n || i >= @list.len raw then ()
+  else
+    let (k, v) = @list.at raw i
+    let _ =
+      if not (@str.startsWith k "_") && not (@mutableMap.has seen k) then
+        let _ = @mutableMap.set seen k 1
+        @mutableArray.push out (k, v)
+      else ()
+    appendExtraWitnessLoop raw (i + 1) n seen out
+
+fn buildConcreteWitness :
+  List (String, Int) -> List String -> MutableMap String LinExpr -> List (String, Int) with { Mut }
+fn buildConcreteWitness rawWitness orderedNames subEnv =
+  let seen = @mutableMap.new ()
+  let out = @mutableArray.new ()
+  let _ = buildParamWitnessLoop orderedNames 0 (@list.len orderedNames) subEnv rawWitness seen out
+  let _ = appendExtraWitnessLoop rawWitness 0 (@list.len rawWitness) seen out
+  @mutableArray.toList out
+
+fn formatWitnessLoop : List (String, Int) -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn formatWitnessLoop ws i n buf =
+  if i < 0 || i >= n || i >= @list.len ws then ()
+  else
+    let (k, v) = @list.at ws i
+    let _ = if i > 0 then @mutableBuffer.pushStr buf ", " else ()
+    let _ = @mutableBuffer.pushStr buf (k ++ " = " ++ @int.toString v)
+    formatWitnessLoop ws (i + 1) n buf
+
+fn formatOutcomeWithWitness : SolveResult -> List String -> MutableMap String LinExpr -> (Bool, String, List (String, Int)) with { Mut }
+fn formatOutcomeWithWitness res orderedNames subEnv =
+  match res with
+    | Unsat -> (true, "PROVED", [])
+    | Sat rawWitness ->
+      let concrete = buildConcreteWitness rawWitness orderedNames subEnv
+      let b = @mutableBuffer.new ()
+      let _ = @mutableBuffer.pushStr b "COUNTEREXAMPLE { "
+      let _ = formatWitnessLoop concrete 0 (@list.len concrete) b
+      let _ = @mutableBuffer.pushStr b " }"
+      (false, @mutableBuffer.toString b, concrete)
