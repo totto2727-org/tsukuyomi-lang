@@ -15,7 +15,7 @@ The shell puts `toolchain/_build/bin` on PATH. [dev-cli.sh](../scripts/dev-cli.s
 
 1. An explicit executable at `TKY_BOOTSTRAP_CLI`.
 2. The existing `toolchain/_build/bin/tky`, then an executable `TKY_BIN` or a `tky` on PATH.
-3. A local WASI Command at `TKY_COMMAND_SEED` or the fixed-output seed at `.#seed` (from `toolchain/`, `..#seed`). Until publication, provide the [verified local Command](../toolchain/BOOTSTRAP.md#seed-input) or a native CLI. The bootstrap script validates the pinned digest before Wasmtime emits C and Clang links the initial executable in a temporary workspace directory.
+3. A local WASI Command at `TKY_COMMAND_SEED` or the pinned `seedWasm` built into `stageA` (`nix build --no-link --no-update-lock-file --print-out-paths ..#tsukuyomi.stageA` from `toolchain/`). Until publication, provide the [verified local Command](../toolchain/BOOTSTRAP.md#seed-input) or a native CLI. `toolchain/package.nix` validates the seed before Wasmtime emits C and Clang links `Stage A`.
 
 From `toolchain/`, the selected CLI runs `tky build --backend c cmd/tky`. The newly built CLI compiles `cmd/tkyx` and `cmd/fsl_testgen_target_tky`. All three use stable outputs under `toolchain/_build/dev/tools`. Only after all three succeed does the script replace the executables in `toolchain/_build/bin`. Run it again after source changes. Use one checkout per concurrent build.
 
@@ -31,7 +31,7 @@ TKY_CACHE_DIR="$fresh/compiler" TKYX_CACHE_DIR="$fresh/scripts" bash scripts/dev
 
 ## Distribution
 
-`nix build` produces the release bundle. `nix build .#tsukuyomi` and the explicit [bootstrap installer](../toolchain/scripts/bootstrap.tkyx) verify the Stage B/C fixed point and generate the distributed WASI Command. The default, `tky` and `tkyx` flake apps run the distribution. Use the local executables for development. Reserve a full Nix release build for the distribution itself or an explicit compiler benchmark.
+`nix build` produces the 2-stage release bundle (`seedWasm -> Stage A -> bin/tky` and `tky.wasm`). Run `nix build .#tsukuyomi.fixedPointCheck` explicitly to verify the opt-in Stage B/C byte-identical fixed point. The default, `tky` and `tkyx` flake apps run the distribution. Use the local executables for development. Reserve a full Nix release build for the distribution itself or an explicit compiler benchmark.
 
 ## Test selection
 

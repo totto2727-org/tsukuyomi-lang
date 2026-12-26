@@ -50,13 +50,14 @@ Set `TKY_BOOTSTRAP_CLI` to a compatible native executable or reuse `toolchain/_b
 
 ## Distribution verification
 
-Use `with-auth-proxy nix build .#tsukuyomi -L` to verify the actual distribution after publishing the pinned seed. The explicit `(cd toolchain && tkyx scripts/bootstrap.tkyx)` installer creates `_build/bridges` and `_build/toolchain` and installs the verified wrappers and Wasm module. Keep both links while using this installation. Normal checks use `bash scripts/dev.sh ci` and never call the installer.
+Use `with-auth-proxy nix build .#tsukuyomi -L` to build the default 2-stage distribution (`seedWasm -> Stage A -> bin/tky`) after publishing the pinned seed. Run `with-auth-proxy nix build .#tsukuyomi.fixedPointCheck -L` explicitly when verifying the opt-in Stage B/C byte-identical fixed point. Normal checks use `bash scripts/dev.sh ci`.
 
-## Stage A and the two-stage fixed point
+## Stage A, 2-stage default, and opt-in fixed point
 
-1. Build the runtime and bridges. `nix/bootstrap-command.sh` checks the seed digest and runs the Command with upstream Wasmtime. It mounts sources, materialized bridge files and output separately.
-2. The guest emits C and one literal Clang argument per line. Translate guest paths into host paths and pass the arguments as an array to link Stage A.
-3. Stage A builds B and B builds C. Compare both the generated C11 and the executables byte for byte. Stage C builds the next statistics-enabled Command.
+1. Build the runtime and bridges. `toolchain/package.nix` inlines the `seedWasm -> Stage A` step: it validates the seed with `wasm-tools validate` and runs the Command with upstream Wasmtime, mounting sources, materialized bridge files, and output separately.
+2. The guest emits C and one literal Clang argument per line. Translate guest paths into host paths and pass the arguments as an array to link `Stage A` (`tsukuyomi-stageA`). Cold checkouts invoke `scripts/dev-cli.sh`, which fetches `Stage A` via `nix build --no-link --no-update-lock-file --print-out-paths ..#tsukuyomi.stageA`.
+3. By default, `nativeTools` builds the final `bin/tky`, `bin/tkyx`, and `bin/fsl-testgen-target-tky` directly from `Stage A` (2 stages), and `tsukuyomi` builds the statistics-enabled Command.
+4. Opt-in `passthru.fixedPointCheck` (`nix build .#tsukuyomi.fixedPointCheck`) builds `Stage B` from `Stage A` and `Stage C` from `Stage B` with identical paths, `--no-cache`, and `--release`, then compares both the emitted C11 and the executables byte for byte.
 
 ## Reproduce the candidate
 

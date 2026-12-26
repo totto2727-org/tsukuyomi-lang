@@ -1,8 +1,38 @@
 #!/usr/bin/env bash
 # Minimal pre-bootstrap shim: run from toolchain/ inside the dependency shell.
 set -euo pipefail
-if [[ -f toolchain/tky.mod && -f flake.nix ]]; then exec bash scripts/dev.sh dev; fi
+caller_pwd="$PWD"
+if [[ ${1:-} == --version ]]; then
+  if [[ -f toolchain/tky.mod && -f flake.nix ]]; then cd toolchain; fi
+elif [[ -f toolchain/tky.mod && -f flake.nix ]]; then
+  exec bash scripts/dev.sh dev
+fi
 [[ -f tky.mod && -f ../flake.nix ]] || { echo "Run at the repository root or in toolchain/" >&2; exit 1; }
+resolve_initial() {
+  local init="${TKY_BOOTSTRAP_CLI:-}"
+  if [[ -n $init && $init != /* ]]; then init="$caller_pwd/$init"; fi
+  if [[ -z $init ]]; then
+    if [[ -x _build/bin/tky ]]; then init="$PWD/_build/bin/tky"
+    elif [[ -x ${TKY_BIN:-} ]]; then init="$TKY_BIN"
+    elif command -v tky >/dev/null; then init="$(command -v tky)"
+    else
+      local seed="${TKY_COMMAND_SEED:-}" stage_a
+      if [[ -n $seed ]]; then
+        if [[ $seed != /* ]]; then seed="$caller_pwd/$seed"; fi
+        stage_a=$(TKY_COMMAND_SEED="$seed" nix build --no-link --no-update-lock-file --print-out-paths --impure --expr 'let flake = builtins.getFlake ("path:" + toString ./..); in (flake.packages.${builtins.currentSystem}.tsukuyomi.override { seedWasm = builtins.path { path = builtins.getEnv "TKY_COMMAND_SEED"; name = "tky-command.wasm"; }; }).stageA')
+      else
+        stage_a=$(nix build --no-link --no-update-lock-file --print-out-paths ..#tsukuyomi.stageA)
+      fi
+      init="$stage_a/bin/tky"
+    fi
+  fi
+  [[ -x $init ]] || { echo "Missing bootstrap compiler: $init" >&2; exit 1; }
+  printf '%s\n' "$init"
+}
+if [[ ${1:-} == --version ]]; then
+  initial="$(resolve_initial)"
+  exec "$initial" --version
+fi
 : "${TKY_NATIVE_LIB_DIR:?}" "${TKY_RT_INCLUDE_DIR:?}" "${TKY_RT_LIB_PATH:?}"
 mkdir -p _build/bin _build/dev/tools
 tkyx="${TKYX_BIN:-}"
@@ -13,22 +43,9 @@ if [[ -n $tkyx ]]; then
   exec "$tkyx" ../scripts/dev_cli.tkyx "$@"
 fi
 stage_dir=$(mktemp -d "$PWD/_build/dev/next.XXXXXXXX")
-export stage_dir
 trap 'rm -rf "$stage_dir"' EXIT
 mkdir -p "$stage_dir/bin"
-initial="${TKY_BOOTSTRAP_CLI:-}"
-if [[ -z $initial ]]; then
-  if [[ -x _build/bin/tky ]]; then initial="$PWD/_build/bin/tky"
-  elif [[ -x ${TKY_BIN:-} ]]; then initial="$TKY_BIN"
-  elif command -v tky >/dev/null; then initial="$(command -v tky)"
-  else
-    seed="${TKY_COMMAND_SEED:-}"
-    if [[ -z $seed ]]; then seed=$(nix build --no-link --no-update-lock-file --print-out-paths ..#seed); fi
-    bash ../nix/bootstrap-command.sh "$seed" "${TKY_HOST_TRIPLE:?}"
-    initial="$stage_dir/bin/tky"
-  fi
-fi
-[[ -x $initial ]] || { echo "Missing bootstrap compiler: $initial" >&2; exit 1; }
+initial="$(resolve_initial)"
 export TKY_STD_DIR="$PWD/std" TKY_REPO_ROOT="$PWD" TKY_FIBER_STACK_KB="${TKY_FIBER_STACK_KB:-65536}"
 export TKY_BIN="$initial"
 if [[ ${1:-} == bootstrap-tkyx ]]; then

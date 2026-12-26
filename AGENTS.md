@@ -31,7 +31,7 @@ Run Nix and `scripts/dev.sh` from the repository root. Run compiler, Cargo and t
 - `nix run .#test-e2e-vm`: Isolated-VM defensive QA (`toolchain/scripts/e2e_vm_qa.tkyx`); skips cleanly with exit `0` without VM capability.
 - `nix run .#test-e2e-qa`: Extended host defensive QA (`toolchain/scripts/e2e_host_qa.tkyx`), separate from fast `nix run .#ci`.
 - `bash scripts/dev.sh check-ael test-compat` verifies AEL lock freshness and the slug validator. Run `ael lock` after `.ael/system.k` changes. Select `bash scripts/dev.sh check-compat` explicitly for generated compatibility docs.
-- `(cd toolchain && tkyx scripts/bootstrap.tkyx)` / `(cd toolchain && tkyx scripts/test.tkyx)`: [Verified Wasm seed bootstrap](toolchain/BOOTSTRAP.md) (byte-identical Stage B/C C files and executables, then `_build/wasm/tky.wasm`) and the independent workspace verification suite.
+- `nix build .#tsukuyomi` / `nix build .#tsukuyomi.fixedPointCheck` / `(cd toolchain && tkyx scripts/test.tkyx)`: [2-stage Wasm seed bootstrap](toolchain/BOOTSTRAP.md) (`seedWasm -> Stage A -> bin/tky` and `tky.wasm`), opt-in Stage B/C byte-identical fixed-point check, and the independent workspace verification suite.
 
 ## Core invariants
 

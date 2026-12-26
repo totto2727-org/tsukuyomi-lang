@@ -26,7 +26,7 @@ macOS arm64、4 ワーカー、4 ジョブで測定した。表は経過時間�
 - `tky -j 4 test --no-sync .` の出力先を分離し、先行ビルド、Stage B、ローカル CI の Stage C で各 20 バッチ、6,983 件が成功した。3 回とも成功行の内容と順序が一致した。改行を含む `PASS` 行の SHA-256 は `6a686a15b3858bc0f070344f3af94bb52f7d1019a0916ef106b5d640fd1c6a54`。
 - ローカル CI は `vp run --no-cache ci` で 11 / 11 が成功した。Node 26.15.1 と Binaryen 129 を指定し、Swift、Kotlin、Go の連携も実行した。macOS のリンカーは Cranelift のオブジェクトにプラットフォーム情報がない旨の警告を出した。
 - 負例はすべて終了コード 1 だった。可変配列を `@parallelism.map` で捕捉すると `TKY-TYPE-007`、純粋関数から `@parallelism.jobs` または `@parallelism.configure` を呼ぶとそれぞれ `Async` または `Proc` が不足して `TKY-EFF-002` になった。
-- [コールドブートストラップ](../../toolchain/scripts/bootstrap.tkyx)は 6 段すべてに成功した。AArch64 の Cranelift が分岐距離の上限を超えたため、Binaryen 129 で未使用要素を削除し、重複関数と類似関数を統合して並べ替えた。割り当て追跡を有効にしたまま Wasmtime で C11 を生成し、`live_allocations=0` を確認した。
+- 当時のコールドブートストラップ（旧 `toolchain/scripts/bootstrap.tkyx`）は 6 段すべてに成功した。AArch64 の Cranelift が分岐距離の上限を超えたため、Binaryen 129 で未使用要素を削除し、重複関数と類似関数を統合して並べ替えた。割り当て追跡を有効にしたまま Wasmtime で C11 を生成し、`live_allocations=0` を確認した。
 
 | 生成物                          |   バイト数 | SHA-256                                                            |
 | ------------------------------- | ---------: | ------------------------------------------------------------------ |
@@ -44,7 +44,7 @@ macOS arm64、4 ワーカー、4 ジョブで測定した。表は経過時間�
 - [compiler/cli_driver/spec.tky](../../toolchain/compiler/cli_driver/spec.tky) の `rawJobArgs` は doc と bench の個別パーサーにもコマンド前後の jobs を通す。明示指定、TKY_JOBS、設定ファイルの順。`driver.tky` の `runWithDriverEnv` が全コマンドに反映し、`tools_exec.tky` の `execBench` は並列無効指定も反映する。
 - [ランタイム](../../toolchain/crates/tky-runtime/csrc/tky_rt.c) の `tky_proc_set_jobs` と `tky_fiber_create` は実行予算を子に継承する。外部プロセスの waitpid は同期のまま。テストバッチ内では予算を 1 にし、同一プロセス内で外部実行の並列度が掛け算にならないようにした。子プロセス内部の独自スレッドは別枠。capture のパイプに close-on-exec を付けて、他の子が書き込み端を持ち続けるのを防いだ。設定と spawn だけを保護し、待機と読み取りを排他区間から外した。
 - 自己検査で再帰の深い AST が 2 MiB の子スタックを超えたため、予算を設定した Fiber の子は呼び出し側と同じ大きさの仮想スタックを予約する。通常の Fiber の既定値は維持。コンパイラのメインは既定 64 MiB で、同時ジョブ数に応じて仮想メモリ使用量が増える。
-- `compiler/types/builtins.tky`、`compiler/mir/wire_json.tky`、`compiler/codegen_{c,cranelift,wasm}`、`crates/tky-cranelift-bridge/src/{wire,lower}.rs` が標準パッケージの予算操作を各ターゲットへ渡す。旧世代の言語ブリッジは parallelMapChunked 未対応なので、[bootstrap.tkyx](../../toolchain/scripts/bootstrap.tkyx) の Stage A 用コピーだけ map に置換する。Stage B、C は変更なしのソースをコンパイルする。
+- `compiler/types/builtins.tky`、`compiler/mir/wire_json.tky`、`compiler/codegen_{c,cranelift,wasm}`、`crates/tky-cranelift-bridge/src/{wire,lower}.rs` が標準パッケージの予算操作を各ターゲットへ渡す。旧世代の言語ブリッジは parallelMapChunked 未対応なので、旧 `toolchain/scripts/bootstrap.tkyx` の Stage A 用コピーだけ map に置換する。Stage B、C は変更なしのソースをコンパイルする。
 
 ## コンパイラの適用箇所
 
