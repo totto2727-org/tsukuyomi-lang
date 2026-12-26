@@ -1350,6 +1350,10 @@ impl.Bind(ref.component("std_cli_foundation")) {
         impl.file("toolchain/std/fs_walk/fs_walk.tky", "Effect-native FsMetadata capability, gitignore stack, InodeSet, and parallel directory walker"),
         impl.file("toolchain/std/json/json.tky", "Backward-compatible JsonValue AST, RFC 8259 UTF-8 surrogate-pair decoder, and pretty printer"),
         impl.file("toolchain/std/json/doc.tky", "Order- and float-lexeme-preserving JsonDoc, NDJSON, multi-doc, and stream adapter"),
+        impl.file("toolchain/std/json/pointer.tky", "RFC 6901 JSON Pointer escaping, formatting, parsing, and schema-path conversion"),
+        impl.file("toolchain/std/json/lens.tky", "Typed JSON path traversal, 3-state optional/nullable/nullish presence, and cycle-free custom codec adapters"),
+        impl.file("toolchain/std/json/builder.tky", "Persistent non-destructive atomic JsonBuilder with RFC 6901 conflict reporting"),
+        impl.file("toolchain/std/json/validate.tky", "Aggregate check-only JSON validation preserving all failures in input order"),
         impl.file("toolchain/std/num/float64.tky", "Exact IEEE-754 binary64 parsing, safe i64 arithmetic, Dragon4 shortest round-trip formatting, and printf"),
     ]
     verified_by = [
@@ -1378,6 +1382,7 @@ impl.Bind(ref.component("std_cli_foundation")) {
         impl.file("toolchain/std/fs_walk/fs_walk_wbtest.tky", "@fs_walk whitebox MockFsMetadataLayer, gitignore, symlink, and parallel walk tests"),
         impl.file("toolchain/std/fs_walk/fs_walk_e2e_wbtest.tky", "E2E coverage for @fs_walk whitebox MockFsMetadataLayer, gitignore, symlink, and parallel walk tests"),
         impl.file("toolchain/std/json/json_test.tky", "@json UTF-8 surrogate, pretty-print, JsonDoc, and NDJSON unit tests"),
+        impl.file("toolchain/std/json/lens_test.tky", "@json RFC 6901 pointer, typed lens, 3-state presence, atomic JsonBuilder, and aggregate validate tests"),
     ]
 }
 
@@ -1393,6 +1398,7 @@ impl.Bind(ref.invariant("std_cli_foundation_contracts")) {
         impl.file("toolchain/std/compress/foundation_test.tky", "compress contract tests"),
         impl.file("toolchain/std/bytes/cli_foundation_pbt_test.tky", "bytes conformance tests"),
         impl.file("toolchain/std/json/cli_foundation_pbt_test.tky", "json conformance tests"),
+        impl.file("toolchain/std/json/lens_test.tky", "@json RFC 6901 pointer, typed lens, 3-state presence, atomic JsonBuilder, and aggregate validate tests"),
         impl.file("toolchain/std/num/cli_foundation_pbt_test.tky", "num conformance tests"),
         impl.file("toolchain/std/bytes/derived_schema_test.tky", "bytes contract tests"),
         impl.file("toolchain/std/term/derived_schema_test.tky", "term contract tests"),

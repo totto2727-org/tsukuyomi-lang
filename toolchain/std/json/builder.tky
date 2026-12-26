@@ -1,0 +1,306 @@
+-- Persistent, non-destructive, atomic JSON object builder (@json).
+
+pub(all) type BuildIssueCode =
+  | PathConflict
+  | DuplicatePath
+  | InvalidPath
+
+pub(all) record BuildIssue {
+  pointer : Pointer,
+  code : BuildIssueCode,
+  message : String
+}
+
+pub error BuildError {
+  issue : BuildIssue
+}
+
+type BuildNode =
+  | BuildLeaf JsonValue
+  | BuildObject (Map String BuildNode) Bool
+
+pub record JsonBuilder {
+  properties : Map String BuildNode
+}
+
+-- ---- Diagnostics ----
+
+pub fn buildIssuePointer : BuildIssue -> String
+pub fn buildIssuePointer iss =
+  formatPointer iss.pointer
+
+pub fn toBuildIssue : BuildError -> BuildIssue
+pub fn toBuildIssue err =
+  let fallback = BuildIssue {
+    pointer = rootPointer (),
+    code = PathConflict,
+    message = ""
+  }
+  (
+    let _ = raise err
+    fallback
+  )
+    |> catch | BuildError { issue } -> issue
+
+fn mkBuildIssue : Pointer -> BuildIssueCode -> String -> BuildIssue
+fn mkBuildIssue ptr code msg =
+  BuildIssue { pointer = ptr, code = code, message = msg }
+
+-- ---- Conversions ----
+
+fn fromJsonMapLoop : Map String JsonValue -> List String -> Int -> Int -> MutableMap String BuildNode -> Map String BuildNode with { Mut }
+fn fromJsonMapLoop src keys i n out =
+  if i < 0 || i >= n || i >= @list.len keys then
+    @mutableMap.toMap out
+  else
+    let k = @list.at keys i
+    let v = @map.getOr src k JNull
+    let node =
+      match v with
+        | JObject nested -> BuildObject (fromJsonMap nested) false
+        | _ -> BuildLeaf v
+    let _ = @mutableMap.set out k node
+    fromJsonMapLoop src keys (i + 1) n out
+
+fn fromJsonMap : Map String JsonValue -> Map String BuildNode
+fn fromJsonMap src =
+  let keys = @map.keys src
+  @mut.withLocalMut (\() -> fromJsonMapLoop src keys 0 (@list.len keys) (@mutableMap.new ()))
+
+fn mapToJsonLoop : Map String BuildNode -> List String -> Int -> Int -> MutableMap String JsonValue -> JsonValue with { Mut }
+fn mapToJsonLoop nodes keys i n out =
+  if i < 0 || i >= n || i >= @list.len keys then
+    JObject (@mutableMap.toMap out)
+  else
+    let k = @list.at keys i
+    let node = @map.getOr nodes k (BuildLeaf JNull)
+    let _ = @mutableMap.set out k (nodeToJson node)
+    mapToJsonLoop nodes keys (i + 1) n out
+
+fn nodeToJson : BuildNode -> JsonValue
+fn nodeToJson node =
+  match node with
+    | BuildLeaf v -> v
+    | BuildObject children _ ->
+      let keys = @map.keys children
+      @mut.withLocalMut (\() -> mapToJsonLoop children keys 0 (@list.len keys) (@mutableMap.new ()))
+
+pub fn builder : Unit -> JsonBuilder
+pub fn builder () =
+  JsonBuilder { properties = @map.empty () }
+
+pub fn builderFrom : JsonValue -> @result.Result JsonBuilder BuildIssue
+pub fn builderFrom doc =
+  match doc with
+    | JObject fields -> @result.Ok (JsonBuilder { properties = fromJsonMap fields })
+    | _ -> @result.Err (mkBuildIssue (rootPointer ()) PathConflict "expected JSON object at root")
+
+pub fn toJson : JsonBuilder -> JsonValue
+pub fn toJson b =
+  let keys = @map.keys b.properties
+  @mut.withLocalMut (\() -> mapToJsonLoop b.properties keys 0 (@list.len keys) (@mutableMap.new ()))
+
+-- ---- Persistent Tree Set & Remove ----
+
+fn setNode : Map String BuildNode -> Pointer -> Int -> JsonValue -> Bool -> @result.Result (Map String BuildNode) BuildIssue
+fn setNode props ptr idx val unique =
+  let n = @array.len ptr.segments
+  if n == 0 then
+    @result.Err (mkBuildIssue (rootPointer ()) InvalidPath "cannot write leaf value to root object")
+  else if idx < 0 || idx >= n then
+    @result.Err (mkBuildIssue (rootPointer ()) InvalidPath "invalid pointer segment index")
+  else
+    match @array.at ptr.segments idx with
+      | IndexSegment _ ->
+        @result.Err (mkBuildIssue (pointerPrefix ptr (idx + 1)) PathConflict "cannot traverse array index in object builder")
+      | KeySegment key ->
+        if idx + 1 == n then
+          if @map.has props key then
+            match @map.getOr props key (BuildLeaf JNull) with
+              | BuildObject _ _ ->
+                @result.Err (mkBuildIssue ptr PathConflict "cannot overwrite object node with leaf value")
+              | BuildLeaf _ ->
+                if unique then
+                  @result.Err (mkBuildIssue ptr DuplicatePath "duplicate value at pointer")
+                else
+                  @result.Ok (@map.set props key (BuildLeaf val))
+          else
+            @result.Ok (@map.set props key (BuildLeaf val))
+        else if @map.has props key then
+          match @map.getOr props key (BuildLeaf JNull) with
+            | BuildObject children isGen ->
+              match setNode children ptr (idx + 1) val unique with
+                | @result.Ok nextChildren ->
+                  @result.Ok (@map.set props key (BuildObject nextChildren isGen))
+                | @result.Err iss -> @result.Err iss
+            | BuildLeaf _ ->
+              @result.Err (mkBuildIssue (pointerPrefix ptr (idx + 1)) PathConflict "cannot traverse through non-object leaf")
+        else
+          match setNode (@map.empty ()) ptr (idx + 1) val unique with
+            | @result.Ok nextChildren ->
+              @result.Ok (@map.set props key (BuildObject nextChildren true))
+            | @result.Err iss -> @result.Err iss
+
+fn removeNode : Map String BuildNode -> Pointer -> Int -> @result.Result (Map String BuildNode) BuildIssue
+fn removeNode props ptr idx =
+  let n = @array.len ptr.segments
+  if n == 0 then
+    @result.Err (mkBuildIssue (rootPointer ()) InvalidPath "cannot remove root object")
+  else if idx < 0 || idx >= n then
+    @result.Err (mkBuildIssue (rootPointer ()) InvalidPath "invalid pointer segment index")
+  else
+    match @array.at ptr.segments idx with
+      | IndexSegment _ ->
+        @result.Err (mkBuildIssue (pointerPrefix ptr (idx + 1)) PathConflict "cannot traverse array index in object builder")
+      | KeySegment key ->
+        if not (@map.has props key) then
+          @result.Ok props
+        else if idx + 1 == n then
+          @result.Ok (@map.remove props key)
+        else
+          match @map.getOr props key (BuildLeaf JNull) with
+            | BuildObject children isGen ->
+              match removeNode children ptr (idx + 1) with
+                | @result.Ok nextChildren ->
+                  if isGen && @map.len nextChildren == 0 then
+                    @result.Ok (@map.remove props key)
+                  else
+                    @result.Ok (@map.set props key (BuildObject nextChildren isGen))
+                | @result.Err iss -> @result.Err iss
+            | BuildLeaf _ ->
+              @result.Err (mkBuildIssue (pointerPrefix ptr (idx + 1)) PathConflict "cannot traverse through non-object leaf")
+
+fn setRawAt : Pointer -> JsonValue -> Bool -> JsonBuilder -> @result.Result JsonBuilder BuildIssue
+fn setRawAt ptr val unique b =
+  match setNode b.properties ptr 0 val unique with
+    | @result.Ok nextProps -> @result.Ok (JsonBuilder { properties = nextProps })
+    | @result.Err iss -> @result.Err iss
+
+fn removeAt : Pointer -> JsonBuilder -> @result.Result JsonBuilder BuildIssue
+fn removeAt ptr b =
+  match removeNode b.properties ptr 0 with
+    | @result.Ok nextProps -> @result.Ok (JsonBuilder { properties = nextProps })
+    | @result.Err iss -> @result.Err iss
+
+-- ---- Public Builder Operations (data-last JsonBuilder) ----
+
+pub fn set : Lens a -> a -> JsonBuilder -> @result.Result JsonBuilder BuildIssue
+pub fn set lens val b =
+  let enc = lens.encodeValue
+  setRawAt lens.pointer (enc val) false b
+
+pub fn setUnique : Lens a -> a -> JsonBuilder -> @result.Result JsonBuilder BuildIssue
+pub fn setUnique lens val b =
+  let enc = lens.encodeValue
+  setRawAt lens.pointer (enc val) true b
+
+pub fn setObject : ObjectLens -> Map String JsonValue -> JsonBuilder -> @result.Result JsonBuilder BuildIssue
+pub fn setObject lens fields b =
+  let ptr = lens.inner.pointer
+  if pointerLen ptr == 0 then
+    if @map.len b.properties == 0 then
+      @result.Ok (JsonBuilder { properties = fromJsonMap fields })
+    else
+      @result.Err (mkBuildIssue (rootPointer ()) PathConflict "cannot overwrite non-empty root builder")
+  else
+    setRawAt ptr (JObject fields) false b
+
+pub fn setOptional : OptionalLens a -> @option.Option a -> JsonBuilder -> @result.Result JsonBuilder BuildIssue
+pub fn setOptional lens optVal b =
+  match optVal with
+    | @option.Some v -> set lens.inner v b
+    | @option.None -> removeAt lens.inner.pointer b
+
+pub fn setNullable : NullableLens a -> @nullable.Nullable a -> JsonBuilder -> @result.Result JsonBuilder BuildIssue
+pub fn setNullable lens nVal b =
+  match nVal with
+    | @nullable.Value v -> set lens.inner v b
+    | @nullable.Null -> setRawAt lens.inner.pointer JNull false b
+
+pub fn setNullish : NullishLens a -> @nullish.Nullish a -> JsonBuilder -> @result.Result JsonBuilder BuildIssue
+pub fn setNullish lens nVal b =
+  match nVal with
+    | @nullish.Present v -> set lens.inner v b
+    | @nullish.Nullish ->
+      match lens.encodeMode with
+        | Omit -> removeAt lens.inner.pointer b
+        | EmitNull -> setRawAt lens.inner.pointer JNull false b
+
+pub fn setFieldState : NullishLens a -> FieldState a -> JsonBuilder -> @result.Result JsonBuilder BuildIssue
+pub fn setFieldState lens st b =
+  match st with
+    | Absent -> removeAt lens.inner.pointer b
+    | ExplicitNull -> setRawAt lens.inner.pointer JNull false b
+    | Defined v -> set lens.inner v b
+
+pub fn remove : Lens a -> JsonBuilder -> @result.Result JsonBuilder BuildIssue
+pub fn remove lens b =
+  removeAt lens.pointer b
+
+pub fn removeObject : ObjectLens -> JsonBuilder -> @result.Result JsonBuilder BuildIssue
+pub fn removeObject lens b =
+  removeAt lens.inner.pointer b
+
+pub fn removeOptional : OptionalLens a -> JsonBuilder -> @result.Result JsonBuilder BuildIssue
+pub fn removeOptional lens b =
+  removeAt lens.inner.pointer b
+
+pub fn removeNullable : NullableLens a -> JsonBuilder -> @result.Result JsonBuilder BuildIssue
+pub fn removeNullable lens b =
+  removeAt lens.inner.pointer b
+
+pub fn removeNullish : NullishLens a -> JsonBuilder -> @result.Result JsonBuilder BuildIssue
+pub fn removeNullish lens b =
+  removeAt lens.inner.pointer b
+
+fn applyAllLoop : Array (JsonBuilder -> @result.Result JsonBuilder BuildIssue) -> Int -> Int -> JsonBuilder -> @result.Result JsonBuilder BuildIssue
+fn applyAllLoop ops i n cur =
+  if i < 0 || i >= n || i >= @array.len ops then
+    @result.Ok cur
+  else
+    let op = @array.at ops i
+    match op cur with
+      | @result.Ok next -> applyAllLoop ops (i + 1) n next
+      | @result.Err iss -> @result.Err iss
+
+pub fn applyAll : Array (JsonBuilder -> @result.Result JsonBuilder BuildIssue) -> JsonBuilder -> @result.Result JsonBuilder BuildIssue
+pub fn applyAll ops initial =
+  applyAllLoop ops 0 (@array.len ops) initial
+
+pub fn buildWith : Array (JsonBuilder -> @result.Result JsonBuilder BuildIssue) -> JsonBuilder -> @result.Result JsonValue BuildIssue
+pub fn buildWith ops initial =
+  match applyAll ops initial with
+    | @result.Ok next -> @result.Ok (toJson next)
+    | @result.Err iss -> @result.Err iss
+
+-- ---- Raising Variants ----
+
+fn unwrapBuild : @result.Result JsonBuilder BuildIssue -> JsonBuilder ! [BuildError]
+fn unwrapBuild res =
+  match res with
+    | @result.Ok next -> next
+    | @result.Err iss -> raise (BuildError { issue = iss })
+
+pub fn setOrRaise : Lens a -> a -> JsonBuilder -> JsonBuilder ! [BuildError]
+pub fn setOrRaise lens val b =
+  unwrapBuild (set lens val b)
+
+pub fn setUniqueOrRaise : Lens a -> a -> JsonBuilder -> JsonBuilder ! [BuildError]
+pub fn setUniqueOrRaise lens val b =
+  unwrapBuild (setUnique lens val b)
+
+pub fn setOptionalOrRaise : OptionalLens a -> @option.Option a -> JsonBuilder -> JsonBuilder ! [BuildError]
+pub fn setOptionalOrRaise lens optVal b =
+  unwrapBuild (setOptional lens optVal b)
+
+pub fn setNullableOrRaise : NullableLens a -> @nullable.Nullable a -> JsonBuilder -> JsonBuilder ! [BuildError]
+pub fn setNullableOrRaise lens nVal b =
+  unwrapBuild (setNullable lens nVal b)
+
+pub fn setNullishOrRaise : NullishLens a -> @nullish.Nullish a -> JsonBuilder -> JsonBuilder ! [BuildError]
+pub fn setNullishOrRaise lens nVal b =
+  unwrapBuild (setNullish lens nVal b)
+
+pub fn removeOrRaise : Lens a -> JsonBuilder -> JsonBuilder ! [BuildError]
+pub fn removeOrRaise lens b =
+  unwrapBuild (remove lens b)

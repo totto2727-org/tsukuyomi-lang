@@ -1,0 +1,597 @@
+-- Typed JSON object-property path traversal, 3-state presence combinators,
+-- and cycle-free custom codec adapters (@json).
+
+pub(all) type JsonKind =
+  | KindNull
+  | KindBool
+  | KindNumber
+  | KindString
+  | KindArray
+  | KindObject
+
+pub(all) type IssueCode =
+  | MissingProperty
+  | TypeMismatch JsonKind JsonKind
+  | IndexOutOfBounds Int Int
+  | ConstraintViolation String
+  | ExternalDecode
+
+pub(all) record Issue {
+  pointer : Pointer,
+  code : IssueCode,
+  message : @option.Option String
+}
+
+pub error LensError {
+  issue : Issue
+}
+
+pub(all) record CodecError {
+  path : Pointer,
+  message : String
+}
+
+pub(all) record Codec a {
+  decode : JsonValue -> @result.Result a CodecError,
+  encode : a -> JsonValue
+}
+
+pub(all) type NullishEncodeMode =
+  | Omit
+  | EmitNull
+
+pub(all) type FieldState a =
+  | Absent
+  | ExplicitNull
+  | Defined a
+
+pub record Lens a {
+  pointer : Pointer,
+  decodeValue : JsonValue -> @result.Result a Issue,
+  encodeValue : a -> JsonValue
+}
+
+pub record ObjectLens {
+  inner : Lens (Map String JsonValue)
+}
+
+pub record OptionalLens a {
+  inner : Lens a
+}
+
+pub record NullableLens a {
+  inner : Lens a
+}
+
+pub record NullishLens a {
+  inner : Lens a,
+  encodeMode : NullishEncodeMode
+}
+
+type LookupOutcome =
+  | LookupFound JsonValue
+  | LookupMissingLeaf
+  | LookupErr Issue
+
+-- ---- Diagnostics & Codec Adapters ----
+
+pub fn kindOf : JsonValue -> JsonKind
+pub fn kindOf val =
+  match val with
+    | JNull -> KindNull
+    | JBool _ -> KindBool
+    | JInt _ -> KindNumber
+    | JFloat _ -> KindNumber
+    | JString _ -> KindString
+    | JArray _ -> KindArray
+    | JObject _ -> KindObject
+
+pub fn issuePointer : Issue -> String
+pub fn issuePointer iss =
+  formatPointer iss.pointer
+
+pub fn toLensIssue : LensError -> Issue
+pub fn toLensIssue err =
+  let fallback = Issue {
+    pointer = rootPointer (),
+    code = ExternalDecode,
+    message = @option.None
+  }
+  (
+    let _ = raise err
+    fallback
+  )
+    |> catch | LensError { issue } -> issue
+
+fn mkIssue : Pointer -> IssueCode -> @option.Option String -> Issue
+fn mkIssue ptr code msg =
+  Issue { pointer = ptr, code = code, message = msg }
+
+fn typeMismatchIssue : JsonKind -> JsonValue -> Issue
+fn typeMismatchIssue expected actualVal =
+  mkIssue (rootPointer ()) (TypeMismatch expected (kindOf actualVal)) @option.None
+
+fn missingPropertyIssue : Pointer -> Issue
+fn missingPropertyIssue ptr =
+  mkIssue ptr MissingProperty @option.None
+
+pub fn codec : (JsonValue -> @result.Result a String) -> (a -> JsonValue) -> Codec a
+pub fn codec dec enc =
+  Codec {
+    decode = \j ->
+      match dec j with
+        | @result.Ok v -> @result.Ok v
+        | @result.Err msg -> @result.Err (CodecError { path = rootPointer (), message = msg }),
+    encode = enc
+  }
+
+pub fn codecWithPath : (JsonValue -> @result.Result a CodecError) -> (a -> JsonValue) -> Codec a
+pub fn codecWithPath dec enc =
+  Codec { decode = dec, encode = enc }
+
+-- Non-cyclic adapter for @schema.Schema (callers pass @schema.decodeErrorParts).
+pub fn codecFromSchemaPath : (JsonValue -> @result.Result a (String, String)) -> (a -> JsonValue) -> Codec a
+pub fn codecFromSchemaPath dec enc =
+  Codec {
+    decode = \j ->
+      match dec j with
+        | @result.Ok v -> @result.Ok v
+        | @result.Err pair ->
+          let (errPath, errMsg) = pair
+          @result.Err (CodecError { path = parseSchemaPath errPath, message = errMsg }),
+    encode = enc
+  }
+
+-- ---- Traversal ----
+
+fn lookupLoop : JsonValue -> Pointer -> Int -> Int -> LookupOutcome
+fn lookupLoop current ptr i n =
+  if i >= n then
+    LookupFound current
+  else if i < 0 || i >= @array.len ptr.segments then
+    LookupFound current
+  else
+    match @array.at ptr.segments i with
+      | KeySegment key ->
+        match current with
+          | JObject fields ->
+            if not (@map.has fields key) then
+              if i + 1 == n then
+                LookupMissingLeaf
+              else
+                LookupErr (missingPropertyIssue (pointerPrefix ptr (i + 1)))
+            else
+              lookupLoop (@map.getOr fields key JNull) ptr (i + 1) n
+          | _ ->
+            LookupErr (mkIssue (pointerPrefix ptr i) (TypeMismatch KindObject (kindOf current)) @option.None)
+      | IndexSegment idx ->
+        match current with
+          | JArray items ->
+            let itemLen = @array.len items
+            if idx < 0 || idx >= itemLen then
+              LookupErr (mkIssue (pointerPrefix ptr (i + 1)) (IndexOutOfBounds idx itemLen) @option.None)
+            else
+              lookupLoop (@array.at items idx) ptr (i + 1) n
+          | _ ->
+            LookupErr (mkIssue (pointerPrefix ptr i) (TypeMismatch KindArray (kindOf current)) @option.None)
+
+fn lookupValue : JsonValue -> Pointer -> LookupOutcome
+fn lookupValue doc ptr =
+  lookupLoop doc ptr 0 (@array.len ptr.segments)
+
+fn decodeSelected : Lens a -> JsonValue -> @result.Result a Issue
+fn decodeSelected lens selected =
+  let dec = lens.decodeValue
+  match dec selected with
+    | @result.Ok v -> @result.Ok v
+    | @result.Err sub ->
+      @result.Err (Issue {
+        pointer = appendPointer lens.pointer sub.pointer,
+        code = sub.code,
+        message = sub.message
+      })
+
+-- ---- Value Decoders & Encoders ----
+
+fn decodeObjectValue : JsonValue -> @result.Result (Map String JsonValue) Issue
+fn decodeObjectValue j =
+  match j with
+    | JObject fields -> @result.Ok fields
+    | _ -> @result.Err (typeMismatchIssue KindObject j)
+
+fn decodeStringValue : JsonValue -> @result.Result String Issue
+fn decodeStringValue j =
+  match j with
+    | JString s -> @result.Ok s
+    | _ -> @result.Err (typeMismatchIssue KindString j)
+
+fn decodeBoolValue : JsonValue -> @result.Result Bool Issue
+fn decodeBoolValue j =
+  match j with
+    | JBool b -> @result.Ok b
+    | _ -> @result.Err (typeMismatchIssue KindBool j)
+
+fn decodeIntValue : JsonValue -> @result.Result Int Issue
+fn decodeIntValue j =
+  match j with
+    | JInt n -> @result.Ok n
+    | JFloat s ->
+      if isZeroJsonNumber s then
+        @result.Ok 0
+      else
+        @result.Err (mkIssue (rootPointer ()) (ConstraintViolation "integer") (@option.Some ("expected integer JSON number: " ++ s)))
+    | _ -> @result.Err (typeMismatchIssue KindNumber j)
+
+fn decodeFloatValue : JsonValue -> @result.Result F64 Issue
+fn decodeFloatValue j =
+  match j with
+    | JInt n -> @result.Ok (@numrt.cast n)
+    | JFloat s ->
+      match @num_core.parseF64Bits s with
+        | @option.Some bits -> @result.Ok (@f64.fromBits bits)
+        | @option.None -> @result.Err (mkIssue (rootPointer ()) (ConstraintViolation "float") (@option.Some ("invalid F64 JSON number: " ++ s)))
+    | _ -> @result.Err (typeMismatchIssue KindNumber j)
+
+-- ---- Lens Constructors (data-last for |> pipelines) ----
+
+pub fn root : Unit -> ObjectLens
+pub fn root () =
+  ObjectLens {
+    inner = Lens {
+      pointer = rootPointer (),
+      decodeValue = decodeObjectValue,
+      encodeValue = \m -> JObject m
+    }
+  }
+
+pub fn atObject : String -> ObjectLens -> ObjectLens
+pub fn atObject key parent =
+  ObjectLens {
+    inner = Lens {
+      pointer = pointerKey parent.inner.pointer key,
+      decodeValue = decodeObjectValue,
+      encodeValue = \m -> JObject m
+    }
+  }
+
+pub fn object : String -> ObjectLens
+pub fn object key =
+  atObject key (root ())
+
+pub fn string : String -> ObjectLens -> Lens String
+pub fn string key parent =
+  Lens {
+    pointer = pointerKey parent.inner.pointer key,
+    decodeValue = decodeStringValue,
+    encodeValue = \s -> JString s
+  }
+
+pub fn bool : String -> ObjectLens -> Lens Bool
+pub fn bool key parent =
+  Lens {
+    pointer = pointerKey parent.inner.pointer key,
+    decodeValue = decodeBoolValue,
+    encodeValue = \b -> JBool b
+  }
+
+pub fn int : String -> ObjectLens -> Lens Int
+pub fn int key parent =
+  Lens {
+    pointer = pointerKey parent.inner.pointer key,
+    decodeValue = decodeIntValue,
+    encodeValue = \n -> JInt n
+  }
+
+pub fn float : String -> ObjectLens -> Lens F64
+pub fn float key parent =
+  Lens {
+    pointer = pointerKey parent.inner.pointer key,
+    decodeValue = decodeFloatValue,
+    encodeValue = encodeF64
+  }
+
+pub fn value : String -> ObjectLens -> Lens JsonValue
+pub fn value key parent =
+  Lens {
+    pointer = pointerKey parent.inner.pointer key,
+    decodeValue = \j -> @result.Ok j,
+    encodeValue = \j -> j
+  }
+
+pub fn custom : String -> Codec a -> ObjectLens -> Lens a
+pub fn custom key c parent =
+  let dec = c.decode
+  let enc = c.encode
+  Lens {
+    pointer = pointerKey parent.inner.pointer key,
+    decodeValue = \j ->
+      match dec j with
+        | @result.Ok v -> @result.Ok v
+        | @result.Err err ->
+          @result.Err (mkIssue err.path ExternalDecode (@option.Some err.message)),
+    encodeValue = enc
+  }
+
+pub fn customFn : String -> (JsonValue -> @result.Result a String) -> (a -> JsonValue) -> ObjectLens -> Lens a
+pub fn customFn key dec enc parent =
+  custom key (codec dec enc) parent
+
+fn decodeArrayLoop : (JsonValue -> @result.Result a Issue) -> Array JsonValue -> Int -> Int -> MutableArray a -> @result.Result (Array a) Issue with { Mut }
+fn decodeArrayLoop dec items i n out =
+  if i < 0 || i >= n || i >= @array.len items then
+    @result.Ok (@mutableArray.toArray out)
+  else
+    match dec (@array.at items i) with
+      | @result.Ok v ->
+        let _ = @mutableArray.push out v
+        decodeArrayLoop dec items (i + 1) n out
+      | @result.Err sub ->
+        @result.Err (Issue {
+          pointer = prependIndex i sub.pointer,
+          code = sub.code,
+          message = sub.message
+        })
+
+fn encodeArrayLoop : (a -> JsonValue) -> Array a -> Int -> Int -> MutableArray JsonValue -> JsonValue with { Mut }
+fn encodeArrayLoop enc items i n out =
+  if i < 0 || i >= n || i >= @array.len items then
+    JArray (@mutableArray.toArray out)
+  else
+    let _ = @mutableArray.push out (enc (@array.at items i))
+    encodeArrayLoop enc items (i + 1) n out
+
+pub fn array : Lens a -> Lens (Array a)
+pub fn array item =
+  let dec = item.decodeValue
+  let enc = item.encodeValue
+  Lens {
+    pointer = item.pointer,
+    decodeValue = \j ->
+      match j with
+        | JArray items ->
+          @mut.withLocalMut (\() -> decodeArrayLoop dec items 0 (@array.len items) (@mutableArray.withCapacity (@array.len items)))
+        | _ -> @result.Err (typeMismatchIssue KindArray j),
+    encodeValue = \items ->
+      @mut.withLocalMut (\() -> encodeArrayLoop enc items 0 (@array.len items) (@mutableArray.withCapacity (@array.len items)))
+  }
+
+fn decodeNullableArrayLoop : (JsonValue -> @result.Result a Issue) -> Array JsonValue -> Int -> Int -> MutableArray (@nullable.Nullable a) -> @result.Result (Array (@nullable.Nullable a)) Issue with { Mut }
+fn decodeNullableArrayLoop dec items i n out =
+  if i < 0 || i >= n || i >= @array.len items then
+    @result.Ok (@mutableArray.toArray out)
+  else
+    let el = @array.at items i
+    match el with
+      | JNull ->
+        let _ = @mutableArray.push out @nullable.Null
+        decodeNullableArrayLoop dec items (i + 1) n out
+      | _ ->
+        match dec el with
+          | @result.Ok v ->
+            let _ = @mutableArray.push out (@nullable.Value v)
+            decodeNullableArrayLoop dec items (i + 1) n out
+          | @result.Err sub ->
+            @result.Err (Issue {
+              pointer = prependIndex i sub.pointer,
+              code = sub.code,
+              message = sub.message
+            })
+
+fn encodeNullableArrayLoop : (a -> JsonValue) -> Array (@nullable.Nullable a) -> Int -> Int -> MutableArray JsonValue -> JsonValue with { Mut }
+fn encodeNullableArrayLoop enc items i n out =
+  if i < 0 || i >= n || i >= @array.len items then
+    JArray (@mutableArray.toArray out)
+  else
+    let encoded =
+      match @array.at items i with
+        | @nullable.Null -> JNull
+        | @nullable.Value v -> enc v
+    let _ = @mutableArray.push out encoded
+    encodeNullableArrayLoop enc items (i + 1) n out
+
+pub fn nullableArray : Lens a -> Lens (Array (@nullable.Nullable a))
+pub fn nullableArray item =
+  let dec = item.decodeValue
+  let enc = item.encodeValue
+  Lens {
+    pointer = item.pointer,
+    decodeValue = \j ->
+      match j with
+        | JArray items ->
+          @mut.withLocalMut (\() -> decodeNullableArrayLoop dec items 0 (@array.len items) (@mutableArray.withCapacity (@array.len items)))
+        | _ -> @result.Err (typeMismatchIssue KindArray j),
+    encodeValue = \items ->
+      @mut.withLocalMut (\() -> encodeNullableArrayLoop enc items 0 (@array.len items) (@mutableArray.withCapacity (@array.len items)))
+  }
+
+-- ---- 3-State Presence Combinators & Policy Replacements ----
+
+pub fn optional : Lens a -> OptionalLens a
+pub fn optional lens =
+  OptionalLens { inner = lens }
+
+pub fn nullable : Lens a -> NullableLens a
+pub fn nullable lens =
+  NullableLens { inner = lens }
+
+pub fn nullishWith : NullishEncodeMode -> Lens a -> NullishLens a
+pub fn nullishWith mode lens =
+  NullishLens { inner = lens, encodeMode = mode }
+
+pub fn nullish : Lens a -> NullishLens a
+pub fn nullish lens =
+  nullishWith Omit lens
+
+pub fn optionalToRequired : OptionalLens a -> Lens a
+pub fn optionalToRequired lens =
+  lens.inner
+
+pub fn nullableToRequired : NullableLens a -> Lens a
+pub fn nullableToRequired lens =
+  lens.inner
+
+pub fn nullishToRequired : NullishLens a -> Lens a
+pub fn nullishToRequired lens =
+  lens.inner
+
+pub fn optionalToNullable : OptionalLens a -> NullableLens a
+pub fn optionalToNullable lens =
+  nullable lens.inner
+
+pub fn optionalToNullish : NullishEncodeMode -> OptionalLens a -> NullishLens a
+pub fn optionalToNullish mode lens =
+  nullishWith mode lens.inner
+
+pub fn nullableToOptional : NullableLens a -> OptionalLens a
+pub fn nullableToOptional lens =
+  optional lens.inner
+
+pub fn nullableToNullish : NullishEncodeMode -> NullableLens a -> NullishLens a
+pub fn nullableToNullish mode lens =
+  nullishWith mode lens.inner
+
+pub fn nullishToOptional : NullishLens a -> OptionalLens a
+pub fn nullishToOptional lens =
+  optional lens.inner
+
+pub fn nullishToNullable : NullishLens a -> NullableLens a
+pub fn nullishToNullable lens =
+  nullable lens.inner
+
+pub fn optionalArray : OptionalLens a -> Lens (Array (@nullable.Nullable a))
+pub fn optionalArray lens =
+  nullableArray lens.inner
+
+pub fn nullableItems : NullableLens a -> Lens (Array (@nullable.Nullable a))
+pub fn nullableItems lens =
+  nullableArray lens.inner
+
+pub fn nullishArray : NullishLens a -> Lens (Array (@nullable.Nullable a))
+pub fn nullishArray lens =
+  nullableArray lens.inner
+
+-- ---- Pointer & Policy Accessors ----
+
+pub fn lensPointer : Lens a -> Pointer
+pub fn lensPointer lens =
+  lens.pointer
+
+pub fn objectPointer : ObjectLens -> Pointer
+pub fn objectPointer lens =
+  lens.inner.pointer
+
+pub fn optionalPointer : OptionalLens a -> Pointer
+pub fn optionalPointer lens =
+  lens.inner.pointer
+
+pub fn nullablePointer : NullableLens a -> Pointer
+pub fn nullablePointer lens =
+  lens.inner.pointer
+
+pub fn nullishPointer : NullishLens a -> Pointer
+pub fn nullishPointer lens =
+  lens.inner.pointer
+
+pub fn nullishMode : NullishLens a -> NullishEncodeMode
+pub fn nullishMode lens =
+  lens.encodeMode
+
+-- ---- Reads ----
+
+pub fn get : Lens a -> JsonValue -> @result.Result a Issue
+pub fn get lens doc =
+  match lookupValue doc lens.pointer with
+    | LookupFound selected -> decodeSelected lens selected
+    | LookupMissingLeaf -> @result.Err (missingPropertyIssue lens.pointer)
+    | LookupErr iss -> @result.Err iss
+
+pub fn getOrRaise : Lens a -> JsonValue -> a ! [LensError]
+pub fn getOrRaise lens doc =
+  match get lens doc with
+    | @result.Ok v -> v
+    | @result.Err iss -> raise (LensError { issue = iss })
+
+pub fn getObject : ObjectLens -> JsonValue -> @result.Result (Map String JsonValue) Issue
+pub fn getObject lens doc =
+  get lens.inner doc
+
+pub fn getObjectOrRaise : ObjectLens -> JsonValue -> Map String JsonValue ! [LensError]
+pub fn getObjectOrRaise lens doc =
+  getOrRaise lens.inner doc
+
+pub fn getOptional : OptionalLens a -> JsonValue -> @result.Result (@option.Option a) Issue
+pub fn getOptional lens doc =
+  match lookupValue doc lens.inner.pointer with
+    | LookupMissingLeaf -> @result.Ok @option.None
+    | LookupErr iss -> @result.Err iss
+    | LookupFound selected ->
+      match decodeSelected lens.inner selected with
+        | @result.Ok v -> @result.Ok (@option.Some v)
+        | @result.Err iss -> @result.Err iss
+
+pub fn getOptionalOrRaise : OptionalLens a -> JsonValue -> @option.Option a ! [LensError]
+pub fn getOptionalOrRaise lens doc =
+  match getOptional lens doc with
+    | @result.Ok v -> v
+    | @result.Err iss -> raise (LensError { issue = iss })
+
+pub fn getNullable : NullableLens a -> JsonValue -> @result.Result (@nullable.Nullable a) Issue
+pub fn getNullable lens doc =
+  match lookupValue doc lens.inner.pointer with
+    | LookupMissingLeaf -> @result.Err (missingPropertyIssue lens.inner.pointer)
+    | LookupErr iss -> @result.Err iss
+    | LookupFound selected ->
+      match selected with
+        | JNull -> @result.Ok @nullable.Null
+        | _ ->
+          match decodeSelected lens.inner selected with
+            | @result.Ok v -> @result.Ok (@nullable.Value v)
+            | @result.Err iss -> @result.Err iss
+
+pub fn getNullableOrRaise : NullableLens a -> JsonValue -> @nullable.Nullable a ! [LensError]
+pub fn getNullableOrRaise lens doc =
+  match getNullable lens doc with
+    | @result.Ok v -> v
+    | @result.Err iss -> raise (LensError { issue = iss })
+
+pub fn getNullish : NullishLens a -> JsonValue -> @result.Result (@nullish.Nullish a) Issue
+pub fn getNullish lens doc =
+  match lookupValue doc lens.inner.pointer with
+    | LookupMissingLeaf -> @result.Ok @nullish.Nullish
+    | LookupErr iss -> @result.Err iss
+    | LookupFound selected ->
+      match selected with
+        | JNull -> @result.Ok @nullish.Nullish
+        | _ ->
+          match decodeSelected lens.inner selected with
+            | @result.Ok v -> @result.Ok (@nullish.Present v)
+            | @result.Err iss -> @result.Err iss
+
+pub fn getNullishOrRaise : NullishLens a -> JsonValue -> @nullish.Nullish a ! [LensError]
+pub fn getNullishOrRaise lens doc =
+  match getNullish lens doc with
+    | @result.Ok v -> v
+    | @result.Err iss -> raise (LensError { issue = iss })
+
+pub fn getFieldState : NullishLens a -> JsonValue -> @result.Result (FieldState a) Issue
+pub fn getFieldState lens doc =
+  match lookupValue doc lens.inner.pointer with
+    | LookupMissingLeaf -> @result.Ok Absent
+    | LookupErr iss -> @result.Err iss
+    | LookupFound selected ->
+      match selected with
+        | JNull -> @result.Ok ExplicitNull
+        | _ ->
+          match decodeSelected lens.inner selected with
+            | @result.Ok v -> @result.Ok (Defined v)
+            | @result.Err iss -> @result.Err iss
+
+pub fn decodeAt : Lens JsonValue -> (JsonValue -> @result.Result a CodecError) -> JsonValue -> @result.Result a Issue
+pub fn decodeAt lens dec doc =
+  match get lens doc with
+    | @result.Err iss -> @result.Err iss
+    | @result.Ok selected ->
+      match dec selected with
+        | @result.Ok v -> @result.Ok v
+        | @result.Err err ->
+          @result.Err (mkIssue (appendPointer lens.pointer err.path) ExternalDecode (@option.Some err.message))
