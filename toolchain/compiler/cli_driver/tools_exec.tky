@@ -562,7 +562,7 @@ fn parseCfCommand sub =
     | "rollback" -> Ok @cf_deploy.CfRollback
     | "tail" -> Ok @cf_deploy.CfTail
     | "resources" -> Ok @cf_deploy.CfResources
-    | _ -> Err ("unknown cf subcommand '" ++ sub ++ "'; expected dev, deploy, preview, rollback, tail, resources, or workerd")
+    | _ -> Err ("unknown cf subcommand '" ++ sub ++ "'; expected dev, deploy, preview, rollback, tail, resources, workerd, or build-output")
 
 fn resolveCfSourceFile : CfOpts -> String
 fn resolveCfSourceFile opts =
@@ -584,80 +584,189 @@ fn buildOptionalDbPlanJson opts =
       dp.jsonPayload
     ) |> catch | @sql.SqlError { message } -> raise (IoError { message = message })
 
-pub fn execCf : GlobalOpts -> CfOpts -> Unit ! [IoError] with { Io, Fs, Mut }
-pub fn execCf g opts =
-  let srcPath = resolveCfSourceFile opts
-  if not (@fs.exists srcPath) then
-    raise (IoError { message = "worker source file not found: " ++ srcPath })
+fn buildCfOutputSpec : CfOpts -> String -> Option @cf_deploy.ExtractedResourceGraph -> @cf_deploy.BuildOutputSpec ! [IoError]
+fn buildCfOutputSpec opts workerName graphOpt =
+  let hasWasm = @str.len opts.wasmPath > 0
+  let hasAssets = @str.len opts.assetsDir > 0
+  let mode =
+    if hasWasm then
+      let wasmBase = pathBaseName opts.wasmPath
+      let entryJs =
+        match graphOpt with
+          | Some graph ->
+            @cloudflare.emitWorkerEntryJs (@cf_deploy.resourceGraphToWorkerEntryConfig graph ("./" ++ wasmBase) @cloudflare.CfWasmJspi opts.compatDate)
+          | None ->
+            "export default { fetch() { return new Response(\"ok\", { status: 200 }); } };\n"
+      if hasAssets then @cf_deploy.WorkersWithAssetsMode "index.mjs" entryJs wasmBase opts.wasmPath
+      else @cf_deploy.WorkersBundleMode "index.mjs" entryJs wasmBase opts.wasmPath
+    else if hasAssets then
+      @cf_deploy.AssetsOnlyMode
+    else
+      raise (IoError { message = "cf build-output requires --wasm <path> and/or --assets-dir <dir>" })
+  let settingsOpt =
+    if @str.len opts.accountId > 0 || @str.len opts.complianceRegion > 0 then
+      Some (@cf_deploy.BuildOutputSettings {
+        accountId = nonEmptyOpt opts.accountId,
+        complianceRegion = nonEmptyOpt opts.complianceRegion
+      })
+    else None
+  let assetsCfgOpt =
+    if @str.len opts.notFoundHandling > 0 then
+      Some (@cf_deploy.BuildOutputAssetsConfig {
+        htmlHandling = None,
+        notFoundHandling = Some opts.notFoundHandling,
+        basePath = None,
+        runWorkerFirst = None
+      })
+    else None
+  @cf_deploy.BuildOutputSpec {
+    producer = Some (@cf_deploy.BuildOutputProducer { name = "tsukuyomi", version = "0.3.0" }),
+    settings = settingsOpt,
+    buildContext = @cf_deploy.BuildOutputContext {
+      isPreview = opts.isPreview || opts.sub == "preview",
+      mode = nonEmptyOpt opts.buildMode
+    },
+    workerName = workerName,
+    compatibilityDate = opts.compatDate,
+    compatibilityFlags = @array.empty (),
+    workersDev = if opts.workersDev then Some true else None,
+    previewUrls = None,
+    domains = opts.domains,
+    assets = assetsCfgOpt,
+    assetsSourceDir = nonEmptyOpt opts.assetsDir,
+    graph = graphOpt,
+    mode = mode
+  }
+
+fn emitCfBuildOutputForOpts : GlobalOpts -> CfOpts -> String -> Option @cf_deploy.ExtractedResourceGraph -> Unit ! [IoError] with { Io, Fs, Mut }
+fn emitCfBuildOutputForOpts g opts workerName graphOpt =
+  let outRoot = if @str.len opts.outputRoot > 0 then opts.outputRoot else opts.dir
+  let spec = buildCfOutputSpec opts workerName graphOpt
+  let _ =
+    (@cf_deploy.renderRootConfigJson spec, @cf_deploy.renderWorkerConfigJson spec)
+      |> catch
+        | @cf_deploy.CfDeployError { kind, target = _, message } ->
+          raise (IoError { message = @cf_deploy.cfDeployErrorKindName kind ++ ": " ++ message })
+  if g.dryRun then
+    if g.outputJson then
+      @io.println (@json.stringify (@json.JObj [
+        ("version", @json.JStr (@cf_deploy.buildOutputVersion ())),
+        ("output_root", @json.JStr outRoot),
+        ("worker", @json.JStr workerName),
+        ("dry_run", @json.JBool true)
+      ]))
+    else
+      @io.println ("[dry-run] Would emit Build Output " ++ @cf_deploy.buildOutputVersion () ++ " for '" ++ workerName ++ "' under " ++ outRoot ++ "/.cloudflare/output/" ++ @cf_deploy.buildOutputVersion ())
   else
-    let src = @fs.readFile srcPath
-    let wName = if @str.len opts.workerName > 0 then opts.workerName else moduleStem opts.dir
-    let graph =
-      @cf_deploy.extractResourceGraphFromSource wName srcPath src
+    let res =
+      @cf_deploy.emitBuildOutput outRoot spec
         |> catch
           | @cf_deploy.CfDeployError { kind, target = _, message } ->
             raise (IoError { message = @cf_deploy.cfDeployErrorKindName kind ++ ": " ++ message })
-    let dbPlanJson = buildOptionalDbPlanJson opts
-    if opts.sub == "resources" then
-      let _ = @io.println (@cf_deploy.formatResourceGraphJson graph)
-      if @str.len dbPlanJson > 0 then @io.println dbPlanJson else ()
-    else if opts.sub == "workerd" then
-      let entryPath = opts.capnpPath ++ ".entry.mjs"
-      let wasmMode = @cloudflare.CfWasmJspi
-      let assign = @cf_deploy.WorkerSocketAssignment {
-        workerName = graph.workerName,
-        modulePath = "./" ++ pathBaseName entryPath,
-        wasmPath = "./" ++ graph.workerName ++ ".wasm",
-        compatibilityDate = "2026-12-01",
-        socket = @cloudflare.SocketHttp "127.0.0.1" 8787,
-        healthProbe = @cloudflare.HealthProbeSpec { path = "/health", intervalMs = 5000, timeoutMs = 1000 }
-      }
-      let endpoints = @cloudflare.defaultLocalEndpoints opts.stateDir 9000
-      let plan =
-        @cf_deploy.planMultiCluster opts.clusterName (@array.fromList [graph]) (@array.fromList [assign]) (@map.empty ()) endpoints wasmMode opts.capnpPath
+    if g.outputJson then
+      @io.println (@json.stringify (@json.JObj [
+        ("version", @json.JStr res.version),
+        ("root_config", @json.JStr res.rootConfigPath),
+        ("worker_config", @json.JStr res.workerConfigPath),
+        ("file_count", @json.JInt (@array.len res.emittedFiles)),
+        ("dry_run", @json.JBool false)
+      ]))
+    else
+      @io.println ("Emitted Build Output " ++ res.version ++ " (" ++ @int.toString (@array.len res.emittedFiles) ++ " file(s)) -> " ++ res.rootConfigPath)
+
+pub fn execCf : GlobalOpts -> CfOpts -> Unit ! [IoError] with { Io, Fs, Mut }
+pub fn execCf g opts =
+  if opts.sub == "build-output" then
+    let wName = if @str.len opts.workerName > 0 then opts.workerName else moduleStem opts.dir
+    let srcPath = resolveCfSourceFile opts
+    let graphOpt =
+      if (@str.len opts.sourceFile > 0 || @str.len opts.wasmPath > 0) && @fs.exists srcPath then
+        let src = @fs.readFile srcPath
+        let graph =
+          @cf_deploy.extractResourceGraphFromSource wName srcPath src
+            |> catch
+              | @cf_deploy.CfDeployError { kind, target = _, message } ->
+                raise (IoError { message = @cf_deploy.cfDeployErrorKindName kind ++ ": " ++ message })
+        Some graph
+      else None
+    emitCfBuildOutputForOpts g opts wName graphOpt
+  else
+    let srcPath = resolveCfSourceFile opts
+    if not (@fs.exists srcPath) then
+      raise (IoError { message = "worker source file not found: " ++ srcPath })
+    else
+      let src = @fs.readFile srcPath
+      let wName = if @str.len opts.workerName > 0 then opts.workerName else moduleStem opts.dir
+      let graph =
+        @cf_deploy.extractResourceGraphFromSource wName srcPath src
           |> catch
             | @cf_deploy.CfDeployError { kind, target = _, message } ->
               raise (IoError { message = @cf_deploy.cfDeployErrorKindName kind ++ ": " ++ message })
-      let _ =
-        if not g.dryRun then
-          let _ = @fs.mkdirAll (dirNamePath opts.capnpPath)
-          let entry = @map.getOr plan.workerJsEntries graph.workerName ""
-          let _ = if entry == "" then raise (IoError { message = "missing generated Worker entry" }) else ()
-          let _ = @fs.writeFile entryPath entry
-          @fs.writeFile opts.capnpPath plan.capnpConfig
-        else ()
-      if g.outputJson then
-        let fields = [
-          ("cluster", @json.JStr opts.clusterName),
-          ("capnp_path", @json.JStr opts.capnpPath),
-          ("entry_path", @json.JStr entryPath),
-          ("dry_run", @json.JBool g.dryRun),
-          ("has_db_plan", @json.JBool (@str.len dbPlanJson > 0))
-        ]
-        let _ = @io.println (@json.stringify (@json.JObj fields))
+      let dbPlanJson = buildOptionalDbPlanJson opts
+      if opts.sub == "resources" then
+        let _ = @io.println (@cf_deploy.formatResourceGraphJson graph)
         if @str.len dbPlanJson > 0 then @io.println dbPlanJson else ()
-      else
-        let _ = @io.println ("Planned workerd cluster '" ++ opts.clusterName ++ "' -> " ++ opts.capnpPath)
-        if @str.len dbPlanJson > 0 then @io.println dbPlanJson else ()
-    else
-      match parseCfCommand opts.sub with
-        | Err msg -> raise (IoError { message = msg })
-        | Ok cmd ->
-          let remote = @cf_deploy.RemoteDeploymentState {
-            workerName = graph.workerName,
-            currentVersion = nonEmptyOpt opts.currentVersion,
-            previousVersion = nonEmptyOpt opts.previousVersion,
-            existingBindings = @array.empty (),
-            provisionedSecrets = opts.secrets,
-            appliedMigrations = @array.empty ()
-          }
-          let plan =
-            @cf_deploy.buildCfDeployPlan cmd graph remote
-              |> catch
-                | @cf_deploy.CfDeployError { kind, target = _, message } ->
-                  raise (IoError { message = @cf_deploy.cfDeployErrorKindName kind ++ ": " ++ message })
-          let _ = @io.println (@cf_deploy.formatDeployPlanJson plan)
+      else if opts.sub == "workerd" then
+        let entryPath = opts.capnpPath ++ ".entry.mjs"
+        let wasmMode = @cloudflare.CfWasmJspi
+        let assign = @cf_deploy.WorkerSocketAssignment {
+          workerName = graph.workerName,
+          modulePath = "./" ++ pathBaseName entryPath,
+          wasmPath = "./" ++ graph.workerName ++ ".wasm",
+          compatibilityDate = opts.compatDate,
+          socket = @cloudflare.SocketHttp "127.0.0.1" 8787,
+          healthProbe = @cloudflare.HealthProbeSpec { path = "/health", intervalMs = 5000, timeoutMs = 1000 }
+        }
+        let endpoints = @cloudflare.defaultLocalEndpoints opts.stateDir 9000
+        let plan =
+          @cf_deploy.planMultiCluster opts.clusterName (@array.fromList [graph]) (@array.fromList [assign]) (@map.empty ()) endpoints wasmMode opts.capnpPath
+            |> catch
+              | @cf_deploy.CfDeployError { kind, target = _, message } ->
+                raise (IoError { message = @cf_deploy.cfDeployErrorKindName kind ++ ": " ++ message })
+        let _ =
+          if not g.dryRun then
+            let _ = @fs.mkdirAll (dirNamePath opts.capnpPath)
+            let entry = @map.getOr plan.workerJsEntries graph.workerName ""
+            let _ = if entry == "" then raise (IoError { message = "missing generated Worker entry" }) else ()
+            let _ = @fs.writeFile entryPath entry
+            @fs.writeFile opts.capnpPath plan.capnpConfig
+          else ()
+        if g.outputJson then
+          let fields = [
+            ("cluster", @json.JStr opts.clusterName),
+            ("capnp_path", @json.JStr opts.capnpPath),
+            ("entry_path", @json.JStr entryPath),
+            ("dry_run", @json.JBool g.dryRun),
+            ("has_db_plan", @json.JBool (@str.len dbPlanJson > 0))
+          ]
+          let _ = @io.println (@json.stringify (@json.JObj fields))
           if @str.len dbPlanJson > 0 then @io.println dbPlanJson else ()
+        else
+          let _ = @io.println ("Planned workerd cluster '" ++ opts.clusterName ++ "' -> " ++ opts.capnpPath)
+          if @str.len dbPlanJson > 0 then @io.println dbPlanJson else ()
+      else
+        match parseCfCommand opts.sub with
+          | Err msg -> raise (IoError { message = msg })
+          | Ok cmd ->
+            let remote = @cf_deploy.RemoteDeploymentState {
+              workerName = graph.workerName,
+              currentVersion = nonEmptyOpt opts.currentVersion,
+              previousVersion = nonEmptyOpt opts.previousVersion,
+              existingBindings = @array.empty (),
+              provisionedSecrets = opts.secrets,
+              appliedMigrations = @array.empty ()
+            }
+            let plan =
+              @cf_deploy.buildCfDeployPlan cmd graph remote
+                |> catch
+                  | @cf_deploy.CfDeployError { kind, target = _, message } ->
+                    raise (IoError { message = @cf_deploy.cfDeployErrorKindName kind ++ ": " ++ message })
+            let _ = @io.println (@cf_deploy.formatDeployPlanJson plan)
+            let _ =
+              if (opts.sub == "deploy" || opts.sub == "preview") && @str.len opts.outputRoot > 0 && not g.dryRun then
+                emitCfBuildOutputForOpts g opts graph.workerName (Some graph)
+              else ()
+            if @str.len dbPlanJson > 0 then @io.println dbPlanJson else ()
 
 -- ---- Database CLI (`tky db schema|migrate`, pure & Wasm-safe) ----
 

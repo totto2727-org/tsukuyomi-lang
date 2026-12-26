@@ -1,0 +1,160 @@
+-- End-to-end validation for Cloudflare Build Output Specification v1 trees (@cf_deploy).
+-- Validates both Workers+Wasm mode and Assets-only mode against cf deploy --prebuilt --dry-run
+-- and @cloudflare/build-output-utils readBuildOutput when `cf` is available on PATH.
+
+fn makeMinimalWasmBytes : Unit -> MutableBuffer with { Mut }
+fn makeMinimalWasmBytes () =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushByte buf 0
+  let _ = @mutableBuffer.pushByte buf 97
+  let _ = @mutableBuffer.pushByte buf 115
+  let _ = @mutableBuffer.pushByte buf 109
+  let _ = @mutableBuffer.pushByte buf 1
+  let _ = @mutableBuffer.pushByte buf 0
+  let _ = @mutableBuffer.pushByte buf 0
+  let _ = @mutableBuffer.pushByte buf 0
+  buf
+
+fn findCfBinary : Unit -> @option.Option String with { Proc }
+fn findCfBinary () =
+  let res =
+    (@proc.capture "/bin/sh" ["-c", "command -v cf"])
+      |> catch | IoError { message = _ } -> (1, "", "")
+  let (rc, out, _err) = res
+  let trimmed = @str.trim out
+  if rc == 0 && @str.len trimmed > 0 then @option.Some trimmed
+  else @option.None
+
+fn validateWithCfAndUtils : String -> String -> String -> String -> String ! [IoError] with { Io, Proc }
+fn validateWithCfAndUtils cfBin rootDir expectedWorker expectedMode =
+  let (rcDeploy, outDeploy, errDeploy) =
+    @proc.capture "/bin/sh" ["-c", "cd \"$1\" && \"$2\" deploy --prebuilt --dry-run", "_", rootDir, cfBin]
+  if rcDeploy != 0 then
+    "cf deploy --prebuilt --dry-run failed (" ++ expectedMode ++ ", exit " ++ @int.toString rcDeploy ++ "): " ++ outDeploy ++ "\n" ++ errDeploy
+  else
+    let jsCheck =
+      "import fs from 'node:fs'; import path from 'node:path'; "
+        ++ "const cfReal = fs.realpathSync(process.argv[1]); "
+        ++ "const utilsPath = path.resolve(path.dirname(cfReal), '..', '..', 'node_modules', '@cloudflare', 'build-output-utils', 'dist', 'index.mjs'); "
+        ++ "if (!fs.existsSync(utilsPath)) { console.log('SKIP_UTILS'); process.exit(0); } "
+        ++ "const { readBuildOutput } = await import(utilsPath); "
+        ++ "const out = await readBuildOutput(process.argv[2]); "
+        ++ "const mode = process.argv[4]; "
+        ++ "if (out.version !== 'v1') throw new Error('expected v1, got ' + out.version); "
+        ++ "if (out.workers.default.config.name !== process.argv[3]) throw new Error('worker mismatch: ' + out.workers.default.config.name); "
+        ++ "if (mode === 'workers' && (!out.workers.default.bundleDir || out.workers.default.config.manifest?.type !== 'complete')) throw new Error('workers bundle/manifest missing'); "
+        ++ "if (mode === 'assets' && (out.workers.default.bundleDir !== undefined || !out.workers.default.assetsDir || out.workers.default.config.manifest !== undefined)) throw new Error('assets-only invariants violated'); "
+        ++ "console.log('READ_BUILD_OUTPUT_OK:' + out.version + ':' + mode);"
+    let (rcNode, outNode, errNode) = @proc.capture "node" ["--input-type=module", "-e", jsCheck, cfBin, rootDir, expectedWorker, expectedMode]
+    if rcNode != 0 then
+      "readBuildOutput failed (" ++ expectedMode ++ ", exit " ++ @int.toString rcNode ++ "): " ++ outNode ++ "\n" ++ errNode
+    else if @str.contains outNode "READ_BUILD_OUTPUT_OK:" || @str.contains outNode "SKIP_UTILS" then
+      ""
+    else
+      "unexpected readBuildOutput output (" ++ expectedMode ++ "): " ++ outNode ++ errNode
+
+test "emitBuildOutput produces valid v1 Workers+Wasm and Assets-only trees verified by cf CLI" =
+  let diag =
+    (
+      let tmpWorkers = @fs.mkdtemp "/tmp/tky-cf-bo-workers-XXXXXX"
+      let tmpAssets = @fs.mkdtemp "/tmp/tky-cf-bo-assets-XXXXXX"
+      let wasmSrc = tmpWorkers ++ "/src-demo.wasm"
+      let _ = @fs.writeBuffer wasmSrc (makeMinimalWasmBytes ())
+      let bD1 = @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindD1, bindingName = "DB", resourceName = "app-db", targetService = "", className = "", required = true }
+      let bR2 = @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindR2, bindingName = "BUCKET", resourceName = "app-bucket", targetService = "", className = "", required = true }
+      let bKv = @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindKv, bindingName = "KV", resourceName = "should-not-emit", targetService = "", className = "", required = true }
+      let bSec = @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindSecret, bindingName = "API_TOKEN", resourceName = "", targetService = "", className = "", required = true }
+      let bSvc = @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindService, bindingName = "BACKEND", resourceName = "", targetService = "backend-worker", className = "", required = true }
+      let bDo = @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindDurableObject, bindingName = "ROOM", resourceName = "ChatRoom", targetService = "", className = "ChatRoom", required = true }
+      let graph = @cf_deploy.ExtractedResourceGraph {
+        workerName = "demo-worker",
+        sourceFile = "main.tky",
+        bindings = @array.fromList [bD1, bR2, bKv, bSec, bSvc, bDo],
+        requiredSecrets = @array.fromList ["API_TOKEN"],
+        serviceTargets = @array.fromList ["backend-worker"],
+        routes = @array.empty (),
+        crons = @array.fromList ["*/15 * * * *"],
+        durableObjectClasses = @array.fromList ["ChatRoom"],
+        workflows = @array.empty (),
+        d1Migrations = @array.empty (),
+        hasFetch = true,
+        hasScheduled = true,
+        hasQueue = false
+      }
+      let entryCfg = @cf_deploy.resourceGraphToWorkerEntryConfig graph "./demo.wasm" @cloudflare.CfWasmJspi "2026-12-01"
+      let entryJs = @cloudflare.emitWorkerEntryJs entryCfg
+      let wSpec = @cf_deploy.BuildOutputSpec {
+        producer = @option.Some (@cf_deploy.BuildOutputProducer { name = "tsukuyomi", version = "0.3.0" }),
+        settings = @option.None,
+        buildContext = @cf_deploy.BuildOutputContext { isPreview = false, mode = @option.None },
+        workerName = "demo-worker",
+        compatibilityDate = "2026-12-01",
+        compatibilityFlags = @array.empty (),
+        workersDev = @option.Some true,
+        previewUrls = @option.None,
+        domains = @array.empty (),
+        assets = @option.None,
+        assetsSourceDir = @option.None,
+        graph = @option.Some graph,
+        mode = @cf_deploy.WorkersBundleMode "index.mjs" entryJs "demo.wasm" wasmSrc
+      }
+      let wRes =
+        (@cf_deploy.emitBuildOutput tmpWorkers wSpec)
+          |> catch
+            | @cf_deploy.CfDeployError { kind, target = _, message } ->
+              raise (IoError { message = @cf_deploy.cfDeployErrorKindName kind ++ ": " ++ message })
+      let wRootExists = @fs.exists (tmpWorkers ++ "/.cloudflare/output/v1/config.json")
+      let wCfgExists = @fs.exists (tmpWorkers ++ "/.cloudflare/output/v1/workers/default/worker.config.json")
+      let wEntryExists = @fs.exists (tmpWorkers ++ "/.cloudflare/output/v1/workers/default/bundle/index.mjs")
+      let wWasmExists = @fs.exists (tmpWorkers ++ "/.cloudflare/output/v1/workers/default/bundle/demo.wasm")
+      -- Static Assets-only tree
+      let siteSrc = tmpAssets ++ "/_site"
+      let _ = @fs.mkdirAll (siteSrc ++ "/assets")
+      let _ = @fs.writeFile (siteSrc ++ "/index.html") "<!DOCTYPE html><html><body>ok</body></html>"
+      let _ = @fs.writeFile (siteSrc ++ "/404.html") "<!DOCTYPE html><html><body>404</body></html>"
+      let _ = @fs.writeFile (siteSrc ++ "/_headers") "/*\n  X-Test: 1\n"
+      let _ = @fs.writeFile (siteSrc ++ "/assets/app.js") "console.log('ok');\n"
+      let aRes =
+        (@cf_deploy.emitDocsSiteBuildOutput tmpAssets siteSrc)
+          |> catch
+            | @cf_deploy.CfDeployError { kind, target = _, message } ->
+              raise (IoError { message = @cf_deploy.cfDeployErrorKindName kind ++ ": " ++ message })
+      let aNoBundle = not (@fs.exists (tmpAssets ++ "/.cloudflare/output/v1/workers/default/bundle"))
+      let aIndexExists = @fs.exists (tmpAssets ++ "/.cloudflare/output/v1/workers/default/assets/index.html")
+      let aNestedExists = @fs.exists (tmpAssets ++ "/.cloudflare/output/v1/workers/default/assets/assets/app.js")
+      let structErr =
+        if wRes.version != "v1" || not wRootExists || not wCfgExists || not wEntryExists || not wWasmExists then
+          "missing workers Build Output v1 files"
+        else if aRes.version != "v1" || not aNoBundle || not aIndexExists || not aNestedExists then
+          "invalid assets-only Build Output v1 layout"
+        else ""
+      let symlinkRejected =
+        let badLink = tmpAssets ++ "/.cloudflare/output/v1/workers/default/assets/evil-link"
+        let rcLn = @proc.run "ln" ["-s", "index.html", badLink]
+        if rcLn != 0 then false
+        else
+          let caught =
+            (
+              let _ = @cf_deploy.assertNoSymlinksInTree (tmpAssets ++ "/.cloudflare/output/v1")
+              false
+            )
+              |> catch | @cf_deploy.CfDeployError { kind = _, target = _, message = _ } -> true
+          let _ = @fs.removeAll badLink
+          caught
+      let liveErr =
+        if @str.len structErr > 0 then structErr
+        else if not symlinkRejected then "assertNoSymlinksInTree failed to reject planted symlink"
+        else
+          match findCfBinary () with
+            | @option.None ->
+              let _ = @io.println "skipping live cf CLI validation: cf not found in PATH"
+              ""
+            | @option.Some cfBin ->
+              let e1 = validateWithCfAndUtils cfBin tmpWorkers "demo-worker" "workers"
+              if @str.len e1 > 0 then e1
+              else validateWithCfAndUtils cfBin tmpAssets "tsukuyomi-docs" "assets"
+      let _ = @fs.removeAll tmpWorkers
+      let _ = @fs.removeAll tmpAssets
+      liveErr
+    ) |> catch | IoError { message } -> message
+  @test.assertEq diag ""
