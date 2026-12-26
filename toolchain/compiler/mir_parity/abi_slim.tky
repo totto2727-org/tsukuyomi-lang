@@ -1,0 +1,778 @@
+-- Whole-unit ABI slimming analysis for internal slow MirFns and provably
+-- non-escaping closures. Strictly fail-closed when isExtern == true, for entry/
+-- exported/FFI/address-taken functions, for boxed self-tail-call ctx safepoints,
+-- and for escaping, multi-site, wrong-arity, loop-crossing, or SIMD closures.
+
+pub(all) record MirFnAbi {
+  symbol : String,
+  isInternal : Bool,
+  needsCtx : Bool,
+  needsEnv : Bool
+}
+
+pub(all) record MirClosureAbi {
+  symbol : String,
+  isDirect : Bool,
+  needsCtx : Bool,
+  needsEnv : Bool,
+  captureCount : Int,
+  paramCount : Int
+}
+
+pub(all) record MirAbiAnalysis {
+  fnAbis : MutableMap String MirFnAbi,
+  closureAbis : MutableMap String MirClosureAbi,
+  fnCtxElided : Int,
+  fnEnvElided : Int,
+  closuresDirect : Int,
+  closuresCtxElided : Int,
+  closuresEnvElided : Int
+}
+
+pub fn defaultFnAbi : String -> MirFnAbi
+pub fn defaultFnAbi sym =
+  MirFnAbi { symbol = sym, isInternal = false, needsCtx = true, needsEnv = true }
+
+pub fn defaultClosureAbi : String -> MirClosureAbi
+pub fn defaultClosureAbi sym =
+  MirClosureAbi { symbol = sym, isDirect = false, needsCtx = true, needsEnv = true, captureCount = 0, paramCount = 0 }
+
+fn abDummyFast : Unit -> @mir.MirFnFastMeta
+fn abDummyFast () =
+  @mir.MirFnFastMeta {
+    fallible = false, needsCtx = true, symbol = "",
+    paramTys = [], retTy = @mir.MvVal, localTys = [],
+    invariantObjParams = [], borrowedParam = []
+  }
+
+fn abFindTailIdx : List @mir.MirStmt -> Int -> Int -> (Int, Int)
+fn abFindTailIdx stmts i target =
+  if i < 0 || i >= @list.len stmts then (-1, target)
+  else
+    match @list.at stmts i with
+      | @mir.MRelease _ -> abFindTailIdx stmts (i - 1) target
+      | @mir.MAssignCopy dst place ->
+        match place with
+          | @mir.PLocal src ->
+            if dst == target then abFindTailIdx stmts (i - 1) src
+            else (i, target)
+          | _ -> (i, target)
+      | _ -> (i, target)
+
+fn abArmsHaveSelfTail : String -> List @mir.MirMatchArm -> Int -> Bool
+fn abArmsHaveSelfTail fnSym arms i =
+  if i < 0 || i >= @list.len arms then false
+  else
+    let a = @list.at arms i
+    if abHasBoxedSelfTail fnSym a.body a.resultVal then true
+    else abArmsHaveSelfTail fnSym arms (i + 1)
+
+fn abHasBoxedSelfTail : String -> List @mir.MirStmt -> Int -> Bool
+fn abHasBoxedSelfTail fnSym stmts targetLocal =
+  let (tailIdx, effTarget) = abFindTailIdx stmts (@list.len stmts - 1) targetLocal
+  if tailIdx < 0 || tailIdx >= @list.len stmts then false
+  else
+    match @list.at stmts tailIdx with
+      | @mir.MCallDirect dst sym _ envVar -> dst == effTarget && sym == fnSym && @str.len envVar == 0
+      | @mir.MIf _ tb eb dst tv ev ->
+        dst == effTarget && (abHasBoxedSelfTail fnSym tb tv || abHasBoxedSelfTail fnSym eb ev)
+      | @mir.MMatch _ arms dst ->
+        dst == effTarget && abArmsHaveSelfTail fnSym arms 0
+      | _ -> false
+
+fn abMarkExports : List @mir.MirExport -> Int -> MutableMap String Bool -> Unit with { Mut }
+fn abMarkExports exps i out =
+  if i < 0 || i >= @list.len exps then ()
+  else
+    let _ = @mutableMap.set out (@list.at exps i).cSymbol true
+    abMarkExports exps (i + 1) out
+
+fn abCollectAddrTaken : List @mir.MirStmt -> Int -> MutableMap String Bool -> Unit with { Mut }
+fn abCollectAddrTaken stmts i out =
+  if i < 0 || i >= @list.len stmts then ()
+  else
+    let _ =
+      match @list.at stmts i with
+        | @mir.MMakeClosure _ sym _ -> @mutableMap.set out sym true
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = abCollectAddrTaken tb 0 out
+          abCollectAddrTaken eb 0 out
+        | @mir.MMatch _ arms _ -> abCollectAddrMatch arms 0 out
+        | @mir.MCatch tb _ _ arms _ ->
+          let _ = abCollectAddrTaken tb 0 out
+          abCollectAddrCatch arms 0 out
+        | @mir.MWithLayerEnv _ _ _ body -> abCollectAddrTaken body 0 out
+        | @mir.MStripMinedLoop _ _ _ _ _ body -> abCollectAddrTaken body 0 out
+        | _ -> ()
+    abCollectAddrTaken stmts (i + 1) out
+
+fn abCollectAddrMatch : List @mir.MirMatchArm -> Int -> MutableMap String Bool -> Unit with { Mut }
+fn abCollectAddrMatch arms i out =
+  if i < 0 || i >= @list.len arms then ()
+  else
+    let _ = abCollectAddrTaken (@list.at arms i).body 0 out
+    abCollectAddrMatch arms (i + 1) out
+
+fn abCollectAddrCatch : List @mir.MirCatchArm -> Int -> MutableMap String Bool -> Unit with { Mut }
+fn abCollectAddrCatch arms i out =
+  if i < 0 || i >= @list.len arms then ()
+  else
+    let _ = abCollectAddrTaken (@list.at arms i).body 0 out
+    abCollectAddrCatch arms (i + 1) out
+
+fn abCollectAddrAllFns : List @mir.MirFn -> Int -> MutableMap String Bool -> Unit with { Mut }
+fn abCollectAddrAllFns fns i out =
+  if i < 0 || i >= @list.len fns then ()
+  else
+    let _ = abCollectAddrTaken (@list.at fns i).body 0 out
+    abCollectAddrAllFns fns (i + 1) out
+
+fn abCollectAddrAllClos : List @mir.MirClosureFn -> Int -> MutableMap String Bool -> Unit with { Mut }
+fn abCollectAddrAllClos cs i out =
+  if i < 0 || i >= @list.len cs then ()
+  else
+    let _ = abCollectAddrTaken (@list.at cs i).body 0 out
+    abCollectAddrAllClos cs (i + 1) out
+
+-- ---- Non-escaping closure detection (unit-wide, fail-closed) ----
+
+fn abIncMap : MutableMap String Int -> String -> Unit with { Mut }
+fn abIncMap m k = @mutableMap.set m k (@mutableMap.getOr m k 0 + 1)
+
+fn abMarkSimd : List (Int, @simd_opt.SimdTy) -> Int -> MutableArray Bool -> Unit with { Mut }
+fn abMarkSimd slt i out =
+  if i < 0 || i >= @list.len slt then ()
+  else
+    let (lid, _) = @list.at slt i
+    let _ = @mir_facts.arrSetBool out lid true
+    abMarkSimd slt (i + 1) out
+
+fn abAnySimd : MutableArray Bool -> List Int -> Int -> Bool with { Mut }
+fn abAnySimd isSimd xs i =
+  if i < 0 || i >= @list.len xs then false
+  else if @mir_facts.arrGetBool isSimd (@list.at xs i) then true
+  else abAnySimd isSimd xs (i + 1)
+
+fn abMarkBadList : MutableArray Bool -> List Int -> Int -> Unit with { Mut }
+fn abMarkBadList bad xs i =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let _ = @mir_facts.arrSetBool bad (@list.at xs i) true
+    abMarkBadList bad xs (i + 1)
+
+fn abCountDefsBody : List @mir.MirStmt -> Int -> Bool -> MutableArray Int -> MutableArray Bool -> Unit with { Mut }
+fn abCountDefsBody stmts i inLoop defCount loopTouched =
+  if i < 0 || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MIf _ tb eb d _ _ ->
+          let _ = @mir_facts.arrInc defCount d
+          let _ = if inLoop then @mir_facts.arrSetBool loopTouched d true else ()
+          let _ = abCountDefsBody tb 0 inLoop defCount loopTouched
+          abCountDefsBody eb 0 inLoop defCount loopTouched
+        | @mir.MMatch _ arms d ->
+          let _ = @mir_facts.arrInc defCount d
+          let _ = if inLoop then @mir_facts.arrSetBool loopTouched d true else ()
+          abCountDefsMatch arms 0 inLoop defCount loopTouched
+        | @mir.MCatch tb _ el arms d ->
+          let _ = @mir_facts.arrInc defCount el
+          let _ = @mir_facts.arrInc defCount d
+          let _ =
+            if inLoop then
+              let _ = @mir_facts.arrSetBool loopTouched el true
+              @mir_facts.arrSetBool loopTouched d true
+            else ()
+          let _ = abCountDefsBody tb 0 inLoop defCount loopTouched
+          abCountDefsCatch arms 0 inLoop defCount loopTouched
+        | @mir.MWithLayerEnv _ _ _ body -> abCountDefsBody body 0 inLoop defCount loopTouched
+        | @mir.MStripMinedLoop il _ _ _ _ body ->
+          let _ = @mir_facts.arrInc defCount il
+          let _ = @mir_facts.arrSetBool loopTouched il true
+          abCountDefsBody body 0 true defCount loopTouched
+        | _ ->
+          let d = abDefLocal s
+          if d >= 0 then
+            let _ = @mir_facts.arrInc defCount d
+            if inLoop then @mir_facts.arrSetBool loopTouched d true else ()
+          else ()
+    abCountDefsBody stmts (i + 1) inLoop defCount loopTouched
+
+fn abCountDefsMatch : List @mir.MirMatchArm -> Int -> Bool -> MutableArray Int -> MutableArray Bool -> Unit with { Mut }
+fn abCountDefsMatch arms i inLoop defCount loopTouched =
+  if i < 0 || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = abCountPatBinds a.binds 0 inLoop defCount loopTouched
+    let _ = abCountDefsBody a.body 0 inLoop defCount loopTouched
+    abCountDefsMatch arms (i + 1) inLoop defCount loopTouched
+
+fn abCountPatBinds : List @mir.MirPatBind -> Int -> Bool -> MutableArray Int -> MutableArray Bool -> Unit with { Mut }
+fn abCountPatBinds bs i inLoop defCount loopTouched =
+  if i < 0 || i >= @list.len bs then ()
+  else
+    let lid = (@list.at bs i).local
+    let _ = @mir_facts.arrInc defCount lid
+    let _ = if inLoop then @mir_facts.arrSetBool loopTouched lid true else ()
+    abCountPatBinds bs (i + 1) inLoop defCount loopTouched
+
+fn abCountDefsCatch : List @mir.MirCatchArm -> Int -> Bool -> MutableArray Int -> MutableArray Bool -> Unit with { Mut }
+fn abCountDefsCatch arms i inLoop defCount loopTouched =
+  if i < 0 || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ =
+      if a.hasErrBind then
+        let _ = @mir_facts.arrInc defCount a.errBind
+        if inLoop then @mir_facts.arrSetBool loopTouched a.errBind true else ()
+      else ()
+    let _ = abCountFieldBinds a.fieldBinds 0 inLoop defCount loopTouched
+    let _ = abCountDefsBody a.body 0 inLoop defCount loopTouched
+    abCountDefsCatch arms (i + 1) inLoop defCount loopTouched
+
+fn abCountFieldBinds : List @mir.MirFieldBind -> Int -> Bool -> MutableArray Int -> MutableArray Bool -> Unit with { Mut }
+fn abCountFieldBinds bs i inLoop defCount loopTouched =
+  if i < 0 || i >= @list.len bs then ()
+  else
+    let lid = (@list.at bs i).local
+    let _ = @mir_facts.arrInc defCount lid
+    let _ = if inLoop then @mir_facts.arrSetBool loopTouched lid true else ()
+    abCountFieldBinds bs (i + 1) inLoop defCount loopTouched
+
+fn abDefLocal : @mir.MirStmt -> Int
+fn abDefLocal s =
+  match s with
+    | @mir.MAssignCopy d _ -> d
+    | @mir.MConstInt d _ -> d
+    | @mir.MConstNum d _ _ -> d
+    | @mir.MNumUnary d _ _ _ -> d
+    | @mir.MNumBinary d _ _ _ _ -> d
+    | @mir.MNumCast d _ _ _ -> d
+    | @mir.MConstBool d _ -> d
+    | @mir.MConstStr d _ -> d
+    | @mir.MConstUnit d -> d
+    | @mir.MUnary d _ _ -> d
+    | @mir.MBinary d _ _ _ -> d
+    | @mir.MBinarySafe d _ _ _ -> d
+    | @mir.MMakeBox d _ _ _ -> d
+    | @mir.MBoxGet d _ _ -> d
+    | @mir.MBoxTag d _ -> d
+    | @mir.MMakeList d _ -> d
+    | @mir.MMakeClosure d _ _ -> d
+    | @mir.MCallDirect d _ _ _ -> d
+    | @mir.MCallClosure d _ _ _ -> d
+    | @mir.MCallBuiltin d _ _ _ -> d
+    | @mir.MCallBuiltinUnchecked d _ _ _ -> d
+    | @mir.MCallForeign d _ _ _ -> d
+    | @mir.MCallForeignTs d _ _ _ _ -> d
+    | @mir.MCallForeignSwift d _ _ _ _ -> d
+    | @mir.MCallForeignKotlin d _ _ _ _ -> d
+    | @mir.MCallForeignWasm d _ _ _ -> d
+    | @mir.MCapGetOp d _ _ _ -> d
+    | @mir.MMakeLayerSingle d _ _ -> d
+    | @mir.MMakeLayerEffect d _ _ -> d
+    | @mir.MMakeLayerScoped d _ _ _ _ -> d
+    | @mir.MLayerMerge d _ _ -> d
+    | @mir.MSimdSplat d _ _ -> d
+    | @mir.MSimdZero d _ -> d
+    | @mir.MSimdFromLanes d _ _ -> d
+    | @mir.MSimdFromArray d _ _ -> d
+    | @mir.MSimdFromList d _ _ -> d
+    | @mir.MSimdToArray d _ _ -> d
+    | @mir.MSimdUnary d _ _ _ -> d
+    | @mir.MSimdBinary d _ _ _ _ -> d
+    | @mir.MSimdFma d _ _ _ _ -> d
+    | @mir.MSimdShift d _ _ _ _ -> d
+    | @mir.MSimdBitselect d _ _ _ _ -> d
+    | @mir.MSimdCmp d _ _ _ _ -> d
+    | @mir.MSimdTest d _ _ _ -> d
+    | @mir.MSimdShuffle d _ _ _ _ -> d
+    | @mir.MSimdLoad d _ _ _ _ _ -> d
+    | @mir.MSimdStoreSlab d _ _ _ _ _ -> d
+    | @mir.MSimdExtractLane d _ _ _ -> d
+    | @mir.MSimdExtractLaneDyn d _ _ _ -> d
+    | @mir.MSimdInsertLane d _ _ _ _ -> d
+    | @mir.MSimdInsertLaneDyn d _ _ _ _ -> d
+    | @mir.MSimdReduce d _ _ _ _ -> d
+    | @mir.MSimdConvert d _ _ _ _ _ -> d
+    | @mir.MSimdBox d _ _ -> d
+    | @mir.MSimdUnbox d _ _ -> d
+    | _ -> -1
+
+fn abUsesOfLeaf : @mir.MirStmt -> List Int with { Mut }
+fn abUsesOfLeaf s =
+  match s with
+    | @mir.MAssignCopy _ p ->
+      match p with
+        | @mir.PLocal id -> @mir_facts.singleUse id
+        | _ -> []
+    | @mir.MRelease id -> @mir_facts.singleUse id
+    | @mir.MRaise e -> @mir_facts.singleUse e
+    | @mir.MNumUnary _ _ _ x -> @mir_facts.singleUse x
+    | @mir.MNumBinary _ _ _ l r -> @mir_facts.pairUses l r
+    | @mir.MNumCast _ _ _ x -> @mir_facts.singleUse x
+    | @mir.MUnary _ _ x -> @mir_facts.singleUse x
+    | @mir.MBinary _ _ l r -> @mir_facts.pairUses l r
+    | @mir.MBinarySafe _ _ l r -> @mir_facts.pairUses l r
+    | @mir.MMakeBox _ _ _ fs -> fs
+    | @mir.MBoxGet _ t _ -> @mir_facts.singleUse t
+    | @mir.MBoxTag _ t -> @mir_facts.singleUse t
+    | @mir.MMakeList _ es -> es
+    | @mir.MMakeClosure _ _ cs -> cs
+    | @mir.MCallDirect _ _ args _ -> args
+    | @mir.MCallClosure _ cl args _ -> @mir_facts.prependValid cl args
+    | @mir.MCallBuiltin _ _ args _ -> args
+    | @mir.MCallBuiltinUnchecked _ _ args _ -> args
+    | @mir.MCallForeign _ _ args _ -> abForeignLocals args
+    | @mir.MCallForeignTs _ _ args _ _ -> abForeignLocals args
+    | @mir.MCallForeignSwift _ _ args _ _ -> abForeignLocals args
+    | @mir.MCallForeignKotlin _ _ args _ _ -> abForeignLocals args
+    | @mir.MCallForeignWasm _ _ args _ -> abForeignLocals args
+    | @mir.MMakeLayerSingle _ _ vt -> @mir_facts.singleUse vt
+    | @mir.MMakeLayerEffect _ _ bf -> @mir_facts.singleUse bf
+    | @mir.MMakeLayerScoped _ _ a r mk -> @mir_facts.tripleUses a r mk
+    | @mir.MLayerMerge _ b o -> @mir_facts.pairUses b o
+    | @mir.MSimdSplat _ _ sc -> @mir_facts.singleUse sc
+    | @mir.MSimdFromLanes _ _ ls -> ls
+    | @mir.MSimdFromArray _ _ a -> @mir_facts.singleUse a
+    | @mir.MSimdFromList _ _ l -> @mir_facts.singleUse l
+    | @mir.MSimdToArray _ _ v -> @mir_facts.singleUse v
+    | @mir.MSimdUnary _ _ _ x -> @mir_facts.singleUse x
+    | @mir.MSimdBinary _ _ _ l r -> @mir_facts.pairUses l r
+    | @mir.MSimdFma _ _ a b c -> @mir_facts.tripleUses a b c
+    | @mir.MSimdShift _ _ _ v sh -> @mir_facts.pairUses v sh
+    | @mir.MSimdBitselect _ _ m a b -> @mir_facts.tripleUses m a b
+    | @mir.MSimdCmp _ _ _ l r -> @mir_facts.pairUses l r
+    | @mir.MSimdTest _ _ _ x -> @mir_facts.singleUse x
+    | @mir.MSimdShuffle _ _ a b iv -> @mir_facts.tripleUses a b iv
+    | @mir.MSimdLoad _ _ _ buf off _ -> @mir_facts.pairUses buf off
+    | @mir.MSimdStore _ _ buf off src _ -> @mir_facts.tripleUses buf off src
+    | @mir.MSimdStoreSlab _ _ sl off src _ -> @mir_facts.tripleUses sl off src
+    | @mir.MSimdExtractLane _ _ v _ -> @mir_facts.singleUse v
+    | @mir.MSimdExtractLaneDyn _ _ v ln -> @mir_facts.pairUses v ln
+    | @mir.MSimdInsertLane _ _ v _ val -> @mir_facts.pairUses v val
+    | @mir.MSimdInsertLaneDyn _ _ v ln val -> @mir_facts.tripleUses v ln val
+    | @mir.MSimdReduce _ _ _ l r -> @mir_facts.pairUses l r
+    | @mir.MSimdConvert _ _ _ _ l r -> @mir_facts.pairUses l r
+    | @mir.MSimdBox _ _ s -> @mir_facts.singleUse s
+    | @mir.MSimdUnbox _ _ s -> @mir_facts.singleUse s
+    | _ -> []
+
+fn abForeignLocalsLoop : List @mir.MirForeignArg -> Int -> MutableArray Int -> List Int with { Mut }
+fn abForeignLocalsLoop xs i out =
+  if i < 0 || i >= @list.len xs then @mutableArray.toList out
+  else
+    let v = (@list.at xs i).local
+    let _ = if v >= 0 then @mutableArray.push out v else ()
+    abForeignLocalsLoop xs (i + 1) out
+
+fn abForeignLocals : List @mir.MirForeignArg -> List Int with { Mut }
+fn abForeignLocals xs = abForeignLocalsLoop xs 0 (@mutableArray.new ())
+
+fn abScanClosBody :
+  List @mir.MirStmt -> Int -> Int -> Ref ->
+  MutableMap String Int -> MutableMap String Bool -> MutableMap String @mir.MirClosureFn ->
+  MutableArray Bool -> MutableArray Int -> MutableArray Int -> MutableArray Int ->
+  MutableArray Bool -> MutableMap Int String -> MutableMap Int (List Int) -> Unit with { Mut }
+fn abScanClosBody stmts i loopId nextLoopId symMakeCount symBad closMap isSimd makeCount makeLoop callCount badUse symByLocal capsByLocal =
+  if i < 0 || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MMakeClosure d sym caps ->
+          let _ = abIncMap symMakeCount sym
+          let _ = @mir_facts.arrInc makeCount d
+          let _ = if d >= 0 && d < @mutableArray.len makeLoop then @mutableArray.setAt makeLoop d loopId else ()
+          let _ =
+            if d >= 0 then
+              let _ = @mutableMap.set symByLocal d sym
+              @mutableMap.set capsByLocal d caps
+            else ()
+          let _ = if abAnySimd isSimd caps 0 then @mutableMap.set symBad sym true else ()
+          abMarkBadList badUse caps 0
+        | @mir.MCallClosure _ cl args _ ->
+          let _ = @mir_facts.arrInc callCount cl
+          let _ = if cl >= 0 && cl < @mutableArray.len makeLoop && @mutableArray.at makeLoop cl != loopId then @mir_facts.arrSetBool badUse cl true else ()
+          let _ =
+            if cl >= 0 && @mutableMap.has symByLocal cl then
+              let sym = @mutableMap.getOr symByLocal cl ""
+              if @mutableMap.has closMap sym then
+                let cdef = @mutableMap.getOr closMap sym (@mir.MirClosureFn { symbol = "", captureCount = 0, paramCount = 0, localsCount = 0, body = [], retLocal = 0, simdLocalTys = [] })
+                if @list.len args != cdef.paramCount || abAnySimd isSimd args 0 then @mutableMap.set symBad sym true else ()
+              else @mutableMap.set symBad sym true
+            else ()
+          abMarkBadList badUse args 0
+        | @mir.MRelease _ -> ()
+        | @mir.MIf c tb eb _ tv ev ->
+          let _ = @mir_facts.arrSetBool badUse c true
+          let _ = @mir_facts.arrSetBool badUse tv true
+          let _ = @mir_facts.arrSetBool badUse ev true
+          let _ = abScanClosBody tb 0 loopId nextLoopId symMakeCount symBad closMap isSimd makeCount makeLoop callCount badUse symByLocal capsByLocal
+          abScanClosBody eb 0 loopId nextLoopId symMakeCount symBad closMap isSimd makeCount makeLoop callCount badUse symByLocal capsByLocal
+        | @mir.MMatch scr arms _ ->
+          let _ = @mir_facts.arrSetBool badUse scr true
+          abScanClosMatch arms 0 loopId nextLoopId symMakeCount symBad closMap isSimd makeCount makeLoop callCount badUse symByLocal capsByLocal
+        | @mir.MCatch tb tv _ arms _ ->
+          let _ = @mir_facts.arrSetBool badUse tv true
+          let _ = abScanClosBody tb 0 loopId nextLoopId symMakeCount symBad closMap isSimd makeCount makeLoop callCount badUse symByLocal capsByLocal
+          abScanClosCatch arms 0 loopId nextLoopId symMakeCount symBad closMap isSimd makeCount makeLoop callCount badUse symByLocal capsByLocal
+        | @mir.MWithLayerEnv _ _ ll body ->
+          let _ = @mir_facts.arrSetBool badUse ll true
+          abScanClosBody body 0 loopId nextLoopId symMakeCount symBad closMap isSimd makeCount makeLoop callCount badUse symByLocal capsByLocal
+        | @mir.MStripMinedLoop _ sl el _ _ body ->
+          let _ = @mir_facts.arrSetBool badUse sl true
+          let _ = @mir_facts.arrSetBool badUse el true
+          let nl = @ref.get nextLoopId
+          let _ = @ref.set nextLoopId (nl + 1)
+          abScanClosBody body 0 nl nextLoopId symMakeCount symBad closMap isSimd makeCount makeLoop callCount badUse symByLocal capsByLocal
+        | _ -> abMarkBadList badUse (abUsesOfLeaf s) 0
+    abScanClosBody stmts (i + 1) loopId nextLoopId symMakeCount symBad closMap isSimd makeCount makeLoop callCount badUse symByLocal capsByLocal
+
+fn abScanClosMatch :
+  List @mir.MirMatchArm -> Int -> Int -> Ref ->
+  MutableMap String Int -> MutableMap String Bool -> MutableMap String @mir.MirClosureFn ->
+  MutableArray Bool -> MutableArray Int -> MutableArray Int -> MutableArray Int ->
+  MutableArray Bool -> MutableMap Int String -> MutableMap Int (List Int) -> Unit with { Mut }
+fn abScanClosMatch arms i loopId nextLoopId symMakeCount symBad closMap isSimd makeCount makeLoop callCount badUse symByLocal capsByLocal =
+  if i < 0 || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = @mir_facts.arrSetBool badUse a.resultVal true
+    let _ = abScanClosBody a.body 0 loopId nextLoopId symMakeCount symBad closMap isSimd makeCount makeLoop callCount badUse symByLocal capsByLocal
+    abScanClosMatch arms (i + 1) loopId nextLoopId symMakeCount symBad closMap isSimd makeCount makeLoop callCount badUse symByLocal capsByLocal
+
+fn abScanClosCatch :
+  List @mir.MirCatchArm -> Int -> Int -> Ref ->
+  MutableMap String Int -> MutableMap String Bool -> MutableMap String @mir.MirClosureFn ->
+  MutableArray Bool -> MutableArray Int -> MutableArray Int -> MutableArray Int ->
+  MutableArray Bool -> MutableMap Int String -> MutableMap Int (List Int) -> Unit with { Mut }
+fn abScanClosCatch arms i loopId nextLoopId symMakeCount symBad closMap isSimd makeCount makeLoop callCount badUse symByLocal capsByLocal =
+  if i < 0 || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = @mir_facts.arrSetBool badUse a.resultVal true
+    let _ = abScanClosBody a.body 0 loopId nextLoopId symMakeCount symBad closMap isSimd makeCount makeLoop callCount badUse symByLocal capsByLocal
+    abScanClosCatch arms (i + 1) loopId nextLoopId symMakeCount symBad closMap isSimd makeCount makeLoop callCount badUse symByLocal capsByLocal
+
+fn abCapsOk : List Int -> Int -> MutableArray Int -> MutableArray Bool -> Bool with { Mut }
+fn abCapsOk caps i defCount loopTouched =
+  if i < 0 || i >= @list.len caps then true
+  else
+    let c = @list.at caps i
+    if c >= 0 && c < @mutableArray.len defCount && @mutableArray.at defCount c <= 1 && not (@mir_facts.arrGetBool loopTouched c) then
+      abCapsOk caps (i + 1) defCount loopTouched
+    else false
+
+fn abFinalizeHostClos :
+  List Int -> Int -> MutableArray Int -> MutableArray Int -> MutableArray Int ->
+  MutableArray Bool -> MutableArray Bool -> MutableMap Int String -> MutableMap Int (List Int) ->
+  MutableMap String Bool -> MutableMap String Bool -> Unit with { Mut }
+fn abFinalizeHostClos ds i defCount makeCount callCount badUse loopTouched symByLocal capsByLocal symBad symDirectCand =
+  if i < 0 || i >= @list.len ds then ()
+  else
+    let d = @list.at ds i
+    let sym = @mutableMap.getOr symByLocal d ""
+    let _ =
+      if @str.len sym > 0 then
+        let caps = @mutableMap.getOr capsByLocal d []
+        if d >= 0 && d < @mutableArray.len defCount &&
+          @mir_facts.arrGetInt defCount d 0 == 1 &&
+          @mir_facts.arrGetInt makeCount d 0 == 1 &&
+          @mir_facts.arrGetInt callCount d 0 > 0 &&
+          not (@mir_facts.arrGetBool badUse d) &&
+          abCapsOk caps 0 defCount loopTouched then
+          @mutableMap.set symDirectCand sym true
+        else
+          @mutableMap.set symBad sym true
+      else ()
+    abFinalizeHostClos ds (i + 1) defCount makeCount callCount badUse loopTouched symByLocal capsByLocal symBad symDirectCand
+
+fn abAnalyzeHostBody :
+  List @mir.MirStmt -> Int -> Int -> List (Int, @simd_opt.SimdTy) ->
+  MutableMap String Int -> MutableMap String Bool -> MutableMap String @mir.MirClosureFn ->
+  MutableMap String Bool -> Unit with { Mut }
+fn abAnalyzeHostBody body localsCount retLocal simdLocalTys symMakeCount symBad closMap symDirectCand =
+  let n = if localsCount > 0 then localsCount else 1
+  let defCount = @mir_facts.arrInitInt n 0
+  let loopTouched = @mir_facts.arrInitBool n false
+  let _ = abCountDefsBody body 0 false defCount loopTouched
+  let isSimd = @mir_facts.arrInitBool n false
+  let _ = abMarkSimd simdLocalTys 0 isSimd
+  let makeCount = @mir_facts.arrInitInt n 0
+  let makeLoop = @mir_facts.arrInitInt n (-1)
+  let callCount = @mir_facts.arrInitInt n 0
+  let badUse = @mir_facts.arrInitBool n false
+  let _ = @mir_facts.arrSetBool badUse retLocal true
+  let symByLocal = @mutableMap.new ()
+  let capsByLocal = @mutableMap.new ()
+  let _ = abScanClosBody body 0 0 (@ref.new 1) symMakeCount symBad closMap isSimd makeCount makeLoop callCount badUse symByLocal capsByLocal
+  abFinalizeHostClos (@mutableMap.keys symByLocal) 0 defCount makeCount callCount badUse loopTouched symByLocal capsByLocal symBad symDirectCand
+
+fn abScanAllHostsFns :
+  List @mir.MirFn -> Int -> MutableMap String Int -> MutableMap String Bool ->
+  MutableMap String @mir.MirClosureFn -> MutableMap String Bool -> Unit with { Mut }
+fn abScanAllHostsFns fns i symMakeCount symBad closMap symDirectCand =
+  if i < 0 || i >= @list.len fns then ()
+  else
+    let f = @list.at fns i
+    let _ = abAnalyzeHostBody f.body f.localsCount f.retLocal f.simdLocalTys symMakeCount symBad closMap symDirectCand
+    abScanAllHostsFns fns (i + 1) symMakeCount symBad closMap symDirectCand
+
+fn abScanAllHostsClos :
+  List @mir.MirClosureFn -> Int -> MutableMap String Int -> MutableMap String Bool ->
+  MutableMap String @mir.MirClosureFn -> MutableMap String Bool -> Unit with { Mut }
+fn abScanAllHostsClos cs i symMakeCount symBad closMap symDirectCand =
+  if i < 0 || i >= @list.len cs then ()
+  else
+    let c = @list.at cs i
+    let _ = abAnalyzeHostBody c.body c.localsCount c.retLocal c.simdLocalTys symMakeCount symBad closMap symDirectCand
+    abScanAllHostsClos cs (i + 1) symMakeCount symBad closMap symDirectCand
+
+-- ---- NeedsCtx / NeedsEnv monotone fixpoint ----
+
+fn abStmtsNeedCtxEnv :
+  List @mir.MirStmt -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String MirFnAbi -> MutableMap String MirClosureAbi ->
+  (Bool, Bool) with { Mut }
+fn abStmtsNeedCtxEnv stmts i fastFns fnAbis closAbis =
+  abStmtsNeedCtxEnvAcc stmts i fastFns fnAbis closAbis false false
+
+fn abStmtsNeedCtxEnvAcc :
+  List @mir.MirStmt -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String MirFnAbi -> MutableMap String MirClosureAbi ->
+  Bool -> Bool -> (Bool, Bool) with { Mut }
+fn abStmtsNeedCtxEnvAcc stmts i fastFns fnAbis closAbis nCtx nEnv =
+  if (nCtx && nEnv) || i < 0 || i >= @list.len stmts then (nCtx, nEnv)
+  else
+    let (sc, se) =
+      match @list.at stmts i with
+        | @mir.MSafepoint -> (true, false)
+        | @mir.MStripMinedLoop _ _ _ _ _ body ->
+          let (bc, be) = abStmtsNeedCtxEnv body 0 fastFns fnAbis closAbis
+          (true || bc, be)
+        | @mir.MCallForeignTs _ _ _ _ envVar -> (true, @str.len envVar == 0)
+        | @mir.MCallForeignSwift _ _ _ _ envVar -> (true, @str.len envVar == 0)
+        | @mir.MCallForeignKotlin _ _ _ _ envVar -> (true, @str.len envVar == 0)
+        | @mir.MCallClosure _ _ _ envVar -> (true, @str.len envVar == 0)
+        | @mir.MCapGetOp _ _ _ envVar -> (false, @str.len envVar == 0)
+        | @mir.MWithLayerEnv _ parentEnv _ body ->
+          let (bc, be) = abStmtsNeedCtxEnv body 0 fastFns fnAbis closAbis
+          (bc, be || @str.len parentEnv == 0)
+        | @mir.MCallDirect _ sym _ envVar ->
+          if @str.len envVar == 0 && @mutableMap.has fastFns sym then
+            let fm = @mutableMap.getOr fastFns sym (abDummyFast ())
+            (fm.needsCtx, false)
+          else
+            let fa = @mutableMap.getOr fnAbis sym (defaultFnAbi sym)
+            (fa.needsCtx, fa.needsEnv && @str.len envVar == 0)
+        | @mir.MCallBuiltin _ name _ envVar ->
+          (@mir_facts.builtinNeedsCtx name, @mir_facts.builtinNeedsEnv name && @str.len envVar == 0)
+        | @mir.MCallBuiltinUnchecked _ name _ envVar ->
+          (@mir_facts.builtinNeedsCtx name, @mir_facts.builtinNeedsEnv name && @str.len envVar == 0)
+        | @mir.MIf _ tb eb _ _ _ ->
+          let (tc, te) = abStmtsNeedCtxEnv tb 0 fastFns fnAbis closAbis
+          let (ec, ee) = abStmtsNeedCtxEnv eb 0 fastFns fnAbis closAbis
+          (tc || ec, te || ee)
+        | @mir.MMatch _ arms _ -> abMatchNeedCtxEnv arms 0 fastFns fnAbis closAbis false false
+        | @mir.MCatch tb _ _ arms _ ->
+          let (tc, te) = abStmtsNeedCtxEnv tb 0 fastFns fnAbis closAbis
+          let (ac, ae) = abCatchNeedCtxEnv arms 0 fastFns fnAbis closAbis false false
+          (tc || ac, te || ae)
+        | _ -> (false, false)
+    abStmtsNeedCtxEnvAcc stmts (i + 1) fastFns fnAbis closAbis (nCtx || sc) (nEnv || se)
+
+fn abMatchNeedCtxEnv :
+  List @mir.MirMatchArm -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String MirFnAbi -> MutableMap String MirClosureAbi ->
+  Bool -> Bool -> (Bool, Bool) with { Mut }
+fn abMatchNeedCtxEnv arms i fastFns fnAbis closAbis nCtx nEnv =
+  if (nCtx && nEnv) || i < 0 || i >= @list.len arms then (nCtx, nEnv)
+  else
+    let (bc, be) = abStmtsNeedCtxEnv (@list.at arms i).body 0 fastFns fnAbis closAbis
+    abMatchNeedCtxEnv arms (i + 1) fastFns fnAbis closAbis (nCtx || bc) (nEnv || be)
+
+fn abCatchNeedCtxEnv :
+  List @mir.MirCatchArm -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String MirFnAbi -> MutableMap String MirClosureAbi ->
+  Bool -> Bool -> (Bool, Bool) with { Mut }
+fn abCatchNeedCtxEnv arms i fastFns fnAbis closAbis nCtx nEnv =
+  if (nCtx && nEnv) || i < 0 || i >= @list.len arms then (nCtx, nEnv)
+  else
+    let (bc, be) = abStmtsNeedCtxEnv (@list.at arms i).body 0 fastFns fnAbis closAbis
+    abCatchNeedCtxEnv arms (i + 1) fastFns fnAbis closAbis (nCtx || bc) (nEnv || be)
+
+fn abSeedFns :
+  List @mir.MirFn -> Int -> Bool -> String -> MutableMap String Bool ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Bool -> MutableMap String MirFnAbi -> Unit with { Mut }
+fn abSeedFns fns i isExtern entryFn exportSet fastFns addrTaken out =
+  if i < 0 || i >= @list.len fns then ()
+  else
+    let f = @list.at fns i
+    let internal =
+      not isExtern &&
+      f.symbol != entryFn &&
+      not (@mutableMap.has exportSet f.symbol) &&
+      not (@mutableMap.has fastFns f.symbol) &&
+      not (@mutableMap.has addrTaken f.symbol)
+    let _ = @mutableMap.set out f.symbol (MirFnAbi {
+      symbol = f.symbol,
+      isInternal = internal,
+      needsCtx = if internal then abHasBoxedSelfTail f.symbol f.body f.retLocal else true,
+      needsEnv = if internal then false else true
+    })
+    abSeedFns fns (i + 1) isExtern entryFn exportSet fastFns addrTaken out
+
+fn abSeedClos :
+  List @mir.MirClosureFn -> Int -> Bool ->
+  MutableMap String Int -> MutableMap String Bool -> MutableMap String Bool -> MutableMap String MirClosureAbi -> Unit with { Mut }
+fn abSeedClos cs i isExtern symMakeCount symBad symDirectCand out =
+  if i < 0 || i >= @list.len cs then ()
+  else
+    let c = @list.at cs i
+    let direct =
+      not isExtern &&
+      @mutableMap.getOr symMakeCount c.symbol 0 == 1 &&
+      @mutableMap.getOr symDirectCand c.symbol false &&
+      not (@mutableMap.getOr symBad c.symbol false)
+    let _ = @mutableMap.set out c.symbol (MirClosureAbi {
+      symbol = c.symbol,
+      isDirect = direct,
+      needsCtx = not direct,
+      needsEnv = not direct,
+      captureCount = c.captureCount,
+      paramCount = c.paramCount
+    })
+    abSeedClos cs (i + 1) isExtern symMakeCount symBad symDirectCand out
+
+fn abFixFnsPass :
+  List @mir.MirFn -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String MirFnAbi -> MutableMap String MirClosureAbi -> Bool with { Mut }
+fn abFixFnsPass fns i fastFns fnAbis closAbis =
+  if i < 0 || i >= @list.len fns then false
+  else
+    let f = @list.at fns i
+    let fa = @mutableMap.getOr fnAbis f.symbol (defaultFnAbi f.symbol)
+    let changed =
+      if fa.isInternal && (not fa.needsCtx || not fa.needsEnv) then
+        let (sc, se) = abStmtsNeedCtxEnv f.body 0 fastFns fnAbis closAbis
+        let nc = fa.needsCtx || sc
+        let ne = fa.needsEnv || se
+        if nc != fa.needsCtx || ne != fa.needsEnv then
+          let _ = @mutableMap.set fnAbis f.symbol (MirFnAbi { symbol = fa.symbol, isInternal = true, needsCtx = nc, needsEnv = ne })
+          true
+        else false
+      else false
+    let rest = abFixFnsPass fns (i + 1) fastFns fnAbis closAbis
+    changed || rest
+
+fn abFixClosPass :
+  List @mir.MirClosureFn -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String MirFnAbi -> MutableMap String MirClosureAbi -> Bool with { Mut }
+fn abFixClosPass cs i fastFns fnAbis closAbis =
+  if i < 0 || i >= @list.len cs then false
+  else
+    let c = @list.at cs i
+    let ca = @mutableMap.getOr closAbis c.symbol (defaultClosureAbi c.symbol)
+    let changed =
+      if ca.isDirect && (not ca.needsCtx || not ca.needsEnv) then
+        let (sc, se) = abStmtsNeedCtxEnv c.body 0 fastFns fnAbis closAbis
+        let nc = ca.needsCtx || sc
+        let ne = ca.needsEnv || se
+        if nc != ca.needsCtx || ne != ca.needsEnv then
+          let _ = @mutableMap.set closAbis c.symbol (MirClosureAbi {
+            symbol = ca.symbol, isDirect = true, needsCtx = nc, needsEnv = ne,
+            captureCount = ca.captureCount, paramCount = ca.paramCount
+          })
+          true
+        else false
+      else false
+    let rest = abFixClosPass cs (i + 1) fastFns fnAbis closAbis
+    changed || rest
+
+fn abFixLoop :
+  List @mir.MirFn -> List @mir.MirClosureFn ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String MirFnAbi -> MutableMap String MirClosureAbi -> Int -> Unit with { Mut }
+fn abFixLoop fns cs fastFns fnAbis closAbis iter =
+  if iter >= 64 then ()
+  else
+    let c1 = abFixFnsPass fns 0 fastFns fnAbis closAbis
+    let c2 = abFixClosPass cs 0 fastFns fnAbis closAbis
+    if c1 || c2 then abFixLoop fns cs fastFns fnAbis closAbis (iter + 1) else ()
+
+fn abIndexClos : List @mir.MirClosureFn -> Int -> MutableMap String @mir.MirClosureFn -> Unit with { Mut }
+fn abIndexClos cs i out =
+  if i < 0 || i >= @list.len cs then ()
+  else
+    let c = @list.at cs i
+    let _ = @mutableMap.set out c.symbol c
+    abIndexClos cs (i + 1) out
+
+fn abCountFnStats : List @mir.MirFn -> Int -> MutableMap String MirFnAbi -> Int -> Int -> (Int, Int) with { Mut }
+fn abCountFnStats fns i fnAbis fc fe =
+  if i < 0 || i >= @list.len fns then (fc, fe)
+  else
+    let fa = @mutableMap.getOr fnAbis (@list.at fns i).symbol (defaultFnAbi "")
+    let nfc = if fa.isInternal && not fa.needsCtx then fc + 1 else fc
+    let nfe = if fa.isInternal && not fa.needsEnv then fe + 1 else fe
+    abCountFnStats fns (i + 1) fnAbis nfc nfe
+
+fn abCountClosStats : List @mir.MirClosureFn -> Int -> MutableMap String MirClosureAbi -> Int -> Int -> Int -> (Int, Int, Int) with { Mut }
+fn abCountClosStats cs i closAbis cd cc ce =
+  if i < 0 || i >= @list.len cs then (cd, cc, ce)
+  else
+    let ca = @mutableMap.getOr closAbis (@list.at cs i).symbol (defaultClosureAbi "")
+    let ncd = if ca.isDirect then cd + 1 else cd
+    let ncc = if ca.isDirect && not ca.needsCtx then cc + 1 else cc
+    let nce = if ca.isDirect && not ca.needsEnv then ce + 1 else ce
+    abCountClosStats cs (i + 1) closAbis ncd ncc nce
+
+pub fn analyzeMirUnitAbi :
+  List @mir.MirFn -> List @mir.MirClosureFn -> List @mir.MirExport -> String ->
+  MutableMap String @mir.MirFnFastMeta -> Bool -> MirAbiAnalysis with { Mut }
+pub fn analyzeMirUnitAbi fns closures exports entryFn fastFns isExtern =
+  let fnAbis = @mutableMap.new ()
+  let closAbis = @mutableMap.new ()
+  let exportSet = @mutableMap.new ()
+  let _ = abMarkExports exports 0 exportSet
+  let addrTaken = @mutableMap.new ()
+  let _ = abCollectAddrAllFns fns 0 addrTaken
+  let _ = abCollectAddrAllClos closures 0 addrTaken
+  let closMap = @mutableMap.new ()
+  let _ = abIndexClos closures 0 closMap
+  let symMakeCount = @mutableMap.new ()
+  let symBad = @mutableMap.new ()
+  let symDirectCand = @mutableMap.new ()
+  let _ =
+    if isExtern then ()
+    else
+      let _ = abScanAllHostsFns fns 0 symMakeCount symBad closMap symDirectCand
+      abScanAllHostsClos closures 0 symMakeCount symBad closMap symDirectCand
+  let _ = abSeedFns fns 0 isExtern entryFn exportSet fastFns addrTaken fnAbis
+  let _ = abSeedClos closures 0 isExtern symMakeCount symBad symDirectCand closAbis
+  let _ = if isExtern then () else abFixLoop fns closures fastFns fnAbis closAbis 0
+  let (fc, fe) = abCountFnStats fns 0 fnAbis 0 0
+  let (cd, cc, ce) = abCountClosStats closures 0 closAbis 0 0 0
+  MirAbiAnalysis {
+    fnAbis = fnAbis,
+    closureAbis = closAbis,
+    fnCtxElided = fc,
+    fnEnvElided = fe,
+    closuresDirect = cd,
+    closuresCtxElided = cc,
+    closuresEnvElided = ce
+  }
+
+pub fn abiStatsFromAnalysis : MirAbiAnalysis -> @mir_facts.MirParityStats
+pub fn abiStatsFromAnalysis a =
+  @mir_facts.MirParityStats {
+    droppedLocals = 0, droppedPureStmts = 0, droppedDeadControl = 0, droppedDeadBinds = 0,
+    droppedDeadReleases = 0, droppedDupReleases = 0, propagatedCopies = 0,
+    fastCtxElided = 0,
+    fnCtxElided = a.fnCtxElided,
+    fnEnvElided = a.fnEnvElided,
+    closuresDirect = a.closuresDirect,
+    closuresCtxElided = a.closuresCtxElided,
+    closuresEnvElided = a.closuresEnvElided
+  }

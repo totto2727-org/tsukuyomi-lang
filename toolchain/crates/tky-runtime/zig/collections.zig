@@ -240,7 +240,7 @@ fn vecConvertKind(
 ) abi.TkyVal {
     const v = vecAs(arr, from_kind) orelse return abi.tkyObj(&arrAlloc(to_kind, 0).hdr);
     if (rc.isUniqueObj(&v.hdr)) {
-        _ = rc.retainObj(&v.hdr);
+        rc.retainObjVoid(&v.hdr);
         v.hdr.kind = to_kind;
         rc.incCowReuse();
         return arr;

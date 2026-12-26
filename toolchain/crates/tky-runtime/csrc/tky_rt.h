@@ -310,15 +310,21 @@ static inline void tky_local_release_obj(TkyObjHeader* obj) {
     }
 }
 
-static inline TkyObjHeader* tky_retain_obj(TkyObjHeader* obj) {
+#define TKY_HAS_RETAIN_OBJ_VOID 1
+
+static inline void tky_retain_obj_void(TkyObjHeader* obj) {
     if (obj != NULL) {
         uint8_t sh = tky_obj_meta(obj)->shared;
         if (__builtin_expect(sh == TKY_SHARED_LOCAL, 1)) {
-            return tky_local_retain_obj(obj);
+            obj->rc_local++;
         } else if (__builtin_expect(sh == TKY_SHARED_ATOMIC, 1)) {
             atomic_fetch_add_explicit(&obj->rc, 1U, memory_order_relaxed);
         }
     }
+}
+
+static inline TkyObjHeader* tky_retain_obj(TkyObjHeader* obj) {
+    tky_retain_obj_void(obj);
     return obj;
 }
 
@@ -349,7 +355,7 @@ static inline bool tky_is_unique_obj(const TkyObjHeader* obj) {
 
 static inline TkyVal tky_retain(TkyVal v) {
     if (v.tag == TKY_TAG_OBJ && v.obj != NULL) {
-        (void)tky_retain_obj(v.obj);
+        tky_retain_obj_void(v.obj);
     }
     return v;
 }

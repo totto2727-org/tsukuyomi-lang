@@ -1,0 +1,536 @@
+-- Pass B: Post-Perceus dead/duplicate MRelease elimination and single-def
+-- non-escaping closure capture release protection (keeps mir/perceus.tky untouched).
+
+fn rpMarkSimd : List (Int, @simd_opt.SimdTy) -> Int -> MutableArray Bool -> Unit with { Mut }
+fn rpMarkSimd slt i out =
+  if i < 0 || i >= @list.len slt then ()
+  else
+    let (lid, _) = @list.at slt i
+    let _ = @mir_facts.arrSetBool out lid true
+    rpMarkSimd slt (i + 1) out
+
+fn rpMarkBadList : MutableArray Bool -> List Int -> Int -> Unit with { Mut }
+fn rpMarkBadList bad xs i =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let _ = @mir_facts.arrSetBool bad (@list.at xs i) true
+    rpMarkBadList bad xs (i + 1)
+
+fn rpCountDefs : List @mir.MirStmt -> Int -> Bool -> MutableArray Int -> MutableArray Bool -> Unit with { Mut }
+fn rpCountDefs stmts i inLoop defCount loopTouched =
+  if i < 0 || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MIf _ tb eb d _ _ ->
+          let _ = @mir_facts.arrInc defCount d
+          let _ = if inLoop then @mir_facts.arrSetBool loopTouched d true else ()
+          let _ = rpCountDefs tb 0 inLoop defCount loopTouched
+          rpCountDefs eb 0 inLoop defCount loopTouched
+        | @mir.MMatch _ arms d ->
+          let _ = @mir_facts.arrInc defCount d
+          let _ = if inLoop then @mir_facts.arrSetBool loopTouched d true else ()
+          rpCountDefsMatch arms 0 inLoop defCount loopTouched
+        | @mir.MCatch tb _ el arms d ->
+          let _ = @mir_facts.arrInc defCount el
+          let _ = @mir_facts.arrInc defCount d
+          let _ =
+            if inLoop then
+              let _ = @mir_facts.arrSetBool loopTouched el true
+              @mir_facts.arrSetBool loopTouched d true
+            else ()
+          let _ = rpCountDefs tb 0 inLoop defCount loopTouched
+          rpCountDefsCatch arms 0 inLoop defCount loopTouched
+        | @mir.MWithLayerEnv _ _ _ body -> rpCountDefs body 0 inLoop defCount loopTouched
+        | @mir.MStripMinedLoop il _ _ _ _ body ->
+          let _ = @mir_facts.arrInc defCount il
+          let _ = @mir_facts.arrSetBool loopTouched il true
+          rpCountDefs body 0 true defCount loopTouched
+        | _ ->
+          let d = abDefLocal s
+          if d >= 0 then
+            let _ = @mir_facts.arrInc defCount d
+            if inLoop then @mir_facts.arrSetBool loopTouched d true else ()
+          else ()
+    rpCountDefs stmts (i + 1) inLoop defCount loopTouched
+
+fn rpCountDefsMatch : List @mir.MirMatchArm -> Int -> Bool -> MutableArray Int -> MutableArray Bool -> Unit with { Mut }
+fn rpCountDefsMatch arms i inLoop defCount loopTouched =
+  if i < 0 || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = rpIncPatBinds a.binds 0 inLoop defCount loopTouched
+    let _ = rpCountDefs a.body 0 inLoop defCount loopTouched
+    rpCountDefsMatch arms (i + 1) inLoop defCount loopTouched
+
+fn rpIncPatBinds : List @mir.MirPatBind -> Int -> Bool -> MutableArray Int -> MutableArray Bool -> Unit with { Mut }
+fn rpIncPatBinds bs i inLoop defCount loopTouched =
+  if i < 0 || i >= @list.len bs then ()
+  else
+    let lid = (@list.at bs i).local
+    let _ = @mir_facts.arrInc defCount lid
+    let _ = if inLoop then @mir_facts.arrSetBool loopTouched lid true else ()
+    rpIncPatBinds bs (i + 1) inLoop defCount loopTouched
+
+fn rpCountDefsCatch : List @mir.MirCatchArm -> Int -> Bool -> MutableArray Int -> MutableArray Bool -> Unit with { Mut }
+fn rpCountDefsCatch arms i inLoop defCount loopTouched =
+  if i < 0 || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ =
+      if a.hasErrBind then
+        let _ = @mir_facts.arrInc defCount a.errBind
+        if inLoop then @mir_facts.arrSetBool loopTouched a.errBind true else ()
+      else ()
+    let _ = rpIncFieldBinds a.fieldBinds 0 inLoop defCount loopTouched
+    let _ = rpCountDefs a.body 0 inLoop defCount loopTouched
+    rpCountDefsCatch arms (i + 1) inLoop defCount loopTouched
+
+fn rpIncFieldBinds : List @mir.MirFieldBind -> Int -> Bool -> MutableArray Int -> MutableArray Bool -> Unit with { Mut }
+fn rpIncFieldBinds bs i inLoop defCount loopTouched =
+  if i < 0 || i >= @list.len bs then ()
+  else
+    let lid = (@list.at bs i).local
+    let _ = @mir_facts.arrInc defCount lid
+    let _ = if inLoop then @mir_facts.arrSetBool loopTouched lid true else ()
+    rpIncFieldBinds bs (i + 1) inLoop defCount loopTouched
+
+fn rpScanClosProtect :
+  List @mir.MirStmt -> Int -> Int -> Ref ->
+  MutableArray Int -> MutableArray Int -> MutableArray Int -> MutableArray Bool ->
+  MutableMap Int (List Int) -> Unit with { Mut }
+fn rpScanClosProtect stmts i loopId nextLoopId makeCount makeLoop callCount badUse capsByLocal =
+  if i < 0 || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MMakeClosure d _ caps ->
+          let _ = @mir_facts.arrInc makeCount d
+          let _ = if d >= 0 && d < @mutableArray.len makeLoop then @mutableArray.setAt makeLoop d loopId else ()
+          let _ = if d >= 0 then @mutableMap.set capsByLocal d caps else ()
+          rpMarkBadList badUse caps 0
+        | @mir.MCallClosure _ cl args _ ->
+          let _ = @mir_facts.arrInc callCount cl
+          let _ = if cl >= 0 && cl < @mutableArray.len makeLoop && @mutableArray.at makeLoop cl != loopId then @mir_facts.arrSetBool badUse cl true else ()
+          rpMarkBadList badUse args 0
+        | @mir.MRelease _ -> ()
+        | @mir.MIf c tb eb _ tv ev ->
+          let _ = @mir_facts.arrSetBool badUse c true
+          let _ = @mir_facts.arrSetBool badUse tv true
+          let _ = @mir_facts.arrSetBool badUse ev true
+          let _ = rpScanClosProtect tb 0 loopId nextLoopId makeCount makeLoop callCount badUse capsByLocal
+          rpScanClosProtect eb 0 loopId nextLoopId makeCount makeLoop callCount badUse capsByLocal
+        | @mir.MMatch scr arms _ ->
+          let _ = @mir_facts.arrSetBool badUse scr true
+          rpScanClosMatch arms 0 loopId nextLoopId makeCount makeLoop callCount badUse capsByLocal
+        | @mir.MCatch tb tv _ arms _ ->
+          let _ = @mir_facts.arrSetBool badUse tv true
+          let _ = rpScanClosProtect tb 0 loopId nextLoopId makeCount makeLoop callCount badUse capsByLocal
+          rpScanClosCatch arms 0 loopId nextLoopId makeCount makeLoop callCount badUse capsByLocal
+        | @mir.MWithLayerEnv _ _ ll body ->
+          let _ = @mir_facts.arrSetBool badUse ll true
+          rpScanClosProtect body 0 loopId nextLoopId makeCount makeLoop callCount badUse capsByLocal
+        | @mir.MStripMinedLoop _ sl el _ _ body ->
+          let _ = @mir_facts.arrSetBool badUse sl true
+          let _ = @mir_facts.arrSetBool badUse el true
+          let nl = @ref.get nextLoopId
+          let _ = @ref.set nextLoopId (nl + 1)
+          rpScanClosProtect body 0 nl nextLoopId makeCount makeLoop callCount badUse capsByLocal
+        | _ -> rpMarkBadList badUse (abUsesOfLeaf s) 0
+    rpScanClosProtect stmts (i + 1) loopId nextLoopId makeCount makeLoop callCount badUse capsByLocal
+
+fn rpScanClosMatch :
+  List @mir.MirMatchArm -> Int -> Int -> Ref ->
+  MutableArray Int -> MutableArray Int -> MutableArray Int -> MutableArray Bool ->
+  MutableMap Int (List Int) -> Unit with { Mut }
+fn rpScanClosMatch arms i loopId nextLoopId makeCount makeLoop callCount badUse capsByLocal =
+  if i < 0 || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = @mir_facts.arrSetBool badUse a.resultVal true
+    let _ = rpScanClosProtect a.body 0 loopId nextLoopId makeCount makeLoop callCount badUse capsByLocal
+    rpScanClosMatch arms (i + 1) loopId nextLoopId makeCount makeLoop callCount badUse capsByLocal
+
+fn rpScanClosCatch :
+  List @mir.MirCatchArm -> Int -> Int -> Ref ->
+  MutableArray Int -> MutableArray Int -> MutableArray Int -> MutableArray Bool ->
+  MutableMap Int (List Int) -> Unit with { Mut }
+fn rpScanClosCatch arms i loopId nextLoopId makeCount makeLoop callCount badUse capsByLocal =
+  if i < 0 || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = @mir_facts.arrSetBool badUse a.resultVal true
+    let _ = rpScanClosProtect a.body 0 loopId nextLoopId makeCount makeLoop callCount badUse capsByLocal
+    rpScanClosCatch arms (i + 1) loopId nextLoopId makeCount makeLoop callCount badUse capsByLocal
+
+fn rpMarkProtectedCaps :
+  List Int -> Int -> MutableArray Int -> MutableArray Int -> MutableArray Int ->
+  MutableArray Bool -> MutableArray Bool -> MutableMap Int (List Int) -> MutableArray Bool -> Unit with { Mut }
+fn rpMarkProtectedCaps ds i defCount makeCount callCount badUse loopTouched capsByLocal protectCap =
+  if i < 0 || i >= @list.len ds then ()
+  else
+    let d = @list.at ds i
+    let _ =
+      if d >= 0 && d < @mutableArray.len defCount &&
+        @mir_facts.arrGetInt defCount d 0 == 1 &&
+        @mir_facts.arrGetInt makeCount d 0 == 1 &&
+        @mir_facts.arrGetInt callCount d 0 > 0 &&
+        not (@mir_facts.arrGetBool badUse d) then
+        let caps = @mutableMap.getOr capsByLocal d []
+        if abCapsOk caps 0 defCount loopTouched then
+          rpMarkBadList protectCap caps 0
+        else ()
+      else ()
+    rpMarkProtectedCaps ds (i + 1) defCount makeCount callCount badUse loopTouched capsByLocal protectCap
+
+fn rpBuildProtectedCaps : List @mir.MirStmt -> Int -> Int -> MutableArray Bool with { Mut }
+fn rpBuildProtectedCaps body localsCount retLocal =
+  let n = if localsCount > 0 then localsCount else 1
+  let defCount = @mir_facts.arrInitInt n 0
+  let loopTouched = @mir_facts.arrInitBool n false
+  let _ = rpCountDefs body 0 false defCount loopTouched
+  let makeCount = @mir_facts.arrInitInt n 0
+  let makeLoop = @mir_facts.arrInitInt n (-1)
+  let callCount = @mir_facts.arrInitInt n 0
+  let badUse = @mir_facts.arrInitBool n false
+  let _ = @mir_facts.arrSetBool badUse retLocal true
+  let capsByLocal = @mutableMap.new ()
+  let _ = rpScanClosProtect body 0 0 (@ref.new 1) makeCount makeLoop callCount badUse capsByLocal
+  let protectCap = @mir_facts.arrInitBool n false
+  let _ = rpMarkProtectedCaps (@mutableMap.keys capsByLocal) 0 defCount makeCount callCount badUse loopTouched capsByLocal protectCap
+  protectCap
+
+fn rpIsNonHeapValTy : @mir.MirValTy -> Bool
+fn rpIsNonHeapValTy vt =
+  match vt with
+    | @mir.MvInt -> true
+    | @mir.MvBool -> true
+    | @mir.MvUnit -> true
+    | @mir.MvI8 -> true
+    | @mir.MvI16 -> true
+    | @mir.MvI32 -> true
+    | @mir.MvU8 -> true
+    | @mir.MvU16 -> true
+    | @mir.MvU32 -> true
+    | @mir.MvU64 -> true
+    | @mir.MvF32 -> true
+    | @mir.MvF64 -> true
+    | _ -> false
+
+fn rpIsNonHeapForeignTy : @mir.ForeignTy -> Bool
+fn rpIsNonHeapForeignTy ft =
+  match ft with
+    | @mir.FInt -> true
+    | @mir.FBool -> true
+    | @mir.FUnit -> true
+    | @mir.FF64 -> true
+    | _ -> false
+
+fn rpSetHeap : MutableArray Bool -> MutableArray Bool -> Int -> Bool -> Bool with { Mut }
+fn rpSetHeap everDef mayHeap id h =
+  if id < 0 || id >= @mutableArray.len everDef || id >= @mutableArray.len mayHeap then false
+  else
+    let g1 =
+      if @mutableArray.at everDef id then false
+      else
+        let _ = @mutableArray.setAt everDef id true
+        true
+    let g2 =
+      if h && not (@mutableArray.at mayHeap id) then
+        let _ = @mutableArray.setAt mayHeap id true
+        true
+      else false
+    g1 || g2
+
+fn rpFastRetNonHeap : MutableMap String @mir.MirFnFastMeta -> String -> Bool with { Mut }
+fn rpFastRetNonHeap fastFns sym =
+  if not (@mutableMap.has fastFns sym) then false
+  else
+    let fm = @mutableMap.getOr fastFns sym (abDummyFast ())
+    if fm.fallible then false else rpIsNonHeapValTy fm.retTy
+
+fn rpHeapStepStmts : List @mir.MirStmt -> Int -> MutableArray Bool -> MutableArray Bool -> MutableMap String @mir.MirFnFastMeta -> Bool with { Mut }
+fn rpHeapStepStmts stmts i everDef mayHeap fastFns =
+  if i < 0 || i >= @list.len stmts then false
+  else
+    let s = @list.at stmts i
+    let c =
+      match s with
+        | @mir.MSafepoint -> false
+        | @mir.MRelease _ -> false
+        | @mir.MRaise _ -> false
+        | @mir.MAssignCopy d p ->
+          match p with
+            | @mir.PLocal sid -> rpSetHeap everDef mayHeap d (@mir_facts.arrGetBool mayHeap sid)
+            | _ -> rpSetHeap everDef mayHeap d true
+        | @mir.MConstInt d _ -> rpSetHeap everDef mayHeap d false
+        | @mir.MConstNum d _ _ -> rpSetHeap everDef mayHeap d false
+        | @mir.MNumUnary d _ _ _ -> rpSetHeap everDef mayHeap d false
+        | @mir.MNumBinary d _ _ _ _ -> rpSetHeap everDef mayHeap d false
+        | @mir.MNumCast d _ _ _ -> rpSetHeap everDef mayHeap d false
+        | @mir.MConstBool d _ -> rpSetHeap everDef mayHeap d false
+        | @mir.MConstUnit d -> rpSetHeap everDef mayHeap d false
+        | @mir.MUnary d _ _ -> rpSetHeap everDef mayHeap d false
+        | @mir.MBinary d op _ _ ->
+          let isConcat =
+            match op with
+              | @syn.OpConcat -> true
+              | _ -> false
+          rpSetHeap everDef mayHeap d isConcat
+        | @mir.MBinarySafe d op _ _ ->
+          let isConcat =
+            match op with
+              | @syn.OpConcat -> true
+              | _ -> false
+          rpSetHeap everDef mayHeap d isConcat
+        | @mir.MBoxTag d _ -> rpSetHeap everDef mayHeap d false
+        | @mir.MCallBuiltin d nm _ _ -> rpSetHeap everDef mayHeap d (not (@mir_facts.builtinReturnsNonHeap nm))
+        | @mir.MCallBuiltinUnchecked d nm _ _ -> rpSetHeap everDef mayHeap d (not (@mir_facts.builtinReturnsNonHeap nm))
+        | @mir.MCallDirect d sym _ ev ->
+          rpSetHeap everDef mayHeap d (not (@str.len ev == 0 && rpFastRetNonHeap fastFns sym))
+        | @mir.MCallForeign d _ _ rt -> rpSetHeap everDef mayHeap d (not (rpIsNonHeapForeignTy rt))
+        | @mir.MCallForeignTs d _ _ rt _ -> rpSetHeap everDef mayHeap d (not (rpIsNonHeapForeignTy rt))
+        | @mir.MCallForeignSwift d _ _ rt _ -> rpSetHeap everDef mayHeap d (not (rpIsNonHeapForeignTy rt))
+        | @mir.MCallForeignKotlin d _ _ rt _ -> rpSetHeap everDef mayHeap d (not (rpIsNonHeapForeignTy rt))
+        | @mir.MCallForeignWasm d _ _ rt -> rpSetHeap everDef mayHeap d (not (rpIsNonHeapForeignTy rt))
+        | @mir.MSimdTest d _ _ _ -> rpSetHeap everDef mayHeap d false
+        | @mir.MSimdExtractLane d _ _ _ -> rpSetHeap everDef mayHeap d false
+        | @mir.MSimdExtractLaneDyn d _ _ _ -> rpSetHeap everDef mayHeap d false
+        | @mir.MSimdReduce d _ _ _ _ -> rpSetHeap everDef mayHeap d false
+        | @mir.MSimdStoreSlab d _ _ _ _ _ -> rpSetHeap everDef mayHeap d false
+        | @mir.MSimdStore _ _ _ _ _ _ -> false
+        | @mir.MIf _ tb eb d tv ev ->
+          let c1 = rpHeapStepStmts tb 0 everDef mayHeap fastFns
+          let c2 = rpHeapStepStmts eb 0 everDef mayHeap fastFns
+          let c3 = rpSetHeap everDef mayHeap d (@mir_facts.arrGetBool mayHeap tv || @mir_facts.arrGetBool mayHeap ev)
+          c1 || c2 || c3
+        | @mir.MMatch _ arms d -> rpHeapStepMatch arms 0 d everDef mayHeap fastFns
+        | @mir.MCatch tb tv el arms d ->
+          let c1 = rpHeapStepStmts tb 0 everDef mayHeap fastFns
+          let c2 = rpSetHeap everDef mayHeap el true
+          let c3 = rpHeapStepCatch arms 0 d everDef mayHeap fastFns
+          let c4 = rpSetHeap everDef mayHeap d (@mir_facts.arrGetBool mayHeap tv)
+          c1 || c2 || c3 || c4
+        | @mir.MWithLayerEnv _ _ _ body -> rpHeapStepStmts body 0 everDef mayHeap fastFns
+        | @mir.MStripMinedLoop il _ _ _ _ body ->
+          let c1 = rpSetHeap everDef mayHeap il false
+          let c2 = rpHeapStepStmts body 0 everDef mayHeap fastFns
+          c1 || c2
+        | _ ->
+          let defId = abDefLocal s
+          if defId >= 0 then rpSetHeap everDef mayHeap defId true else false
+    let rest = rpHeapStepStmts stmts (i + 1) everDef mayHeap fastFns
+    c || rest
+
+fn rpHeapStepMatch : List @mir.MirMatchArm -> Int -> Int -> MutableArray Bool -> MutableArray Bool -> MutableMap String @mir.MirFnFastMeta -> Bool with { Mut }
+fn rpHeapStepMatch arms i dst everDef mayHeap fastFns =
+  if i < 0 || i >= @list.len arms then false
+  else
+    let a = @list.at arms i
+    let c1 = rpHeapMarkPatBinds a.binds 0 everDef mayHeap
+    let c2 = rpHeapStepStmts a.body 0 everDef mayHeap fastFns
+    let c3 = rpSetHeap everDef mayHeap dst (@mir_facts.arrGetBool mayHeap a.resultVal)
+    let rest = rpHeapStepMatch arms (i + 1) dst everDef mayHeap fastFns
+    c1 || c2 || c3 || rest
+
+fn rpHeapMarkPatBinds : List @mir.MirPatBind -> Int -> MutableArray Bool -> MutableArray Bool -> Bool with { Mut }
+fn rpHeapMarkPatBinds bs i everDef mayHeap =
+  if i < 0 || i >= @list.len bs then false
+  else
+    let c1 = rpSetHeap everDef mayHeap (@list.at bs i).local true
+    let rest = rpHeapMarkPatBinds bs (i + 1) everDef mayHeap
+    c1 || rest
+
+fn rpHeapStepCatch : List @mir.MirCatchArm -> Int -> Int -> MutableArray Bool -> MutableArray Bool -> MutableMap String @mir.MirFnFastMeta -> Bool with { Mut }
+fn rpHeapStepCatch arms i dst everDef mayHeap fastFns =
+  if i < 0 || i >= @list.len arms then false
+  else
+    let a = @list.at arms i
+    let c0 = if a.hasErrBind then rpSetHeap everDef mayHeap a.errBind true else false
+    let c1 = rpHeapMarkFieldBinds a.fieldBinds 0 everDef mayHeap
+    let c2 = rpHeapStepStmts a.body 0 everDef mayHeap fastFns
+    let c3 = rpSetHeap everDef mayHeap dst (@mir_facts.arrGetBool mayHeap a.resultVal)
+    let rest = rpHeapStepCatch arms (i + 1) dst everDef mayHeap fastFns
+    c0 || c1 || c2 || c3 || rest
+
+fn rpHeapMarkFieldBinds : List @mir.MirFieldBind -> Int -> MutableArray Bool -> MutableArray Bool -> Bool with { Mut }
+fn rpHeapMarkFieldBinds bs i everDef mayHeap =
+  if i < 0 || i >= @list.len bs then false
+  else
+    let c1 = rpSetHeap everDef mayHeap (@list.at bs i).local true
+    let rest = rpHeapMarkFieldBinds bs (i + 1) everDef mayHeap
+    c1 || rest
+
+fn rpHeapFix : List @mir.MirStmt -> MutableArray Bool -> MutableArray Bool -> MutableMap String @mir.MirFnFastMeta -> Int -> Unit with { Mut }
+fn rpHeapFix body everDef mayHeap fastFns iter =
+  if iter >= 64 then ()
+  else if rpHeapStepStmts body 0 everDef mayHeap fastFns then rpHeapFix body everDef mayHeap fastFns (iter + 1)
+  else ()
+
+fn rpPruneRelStmts :
+  List @mir.MirStmt -> Int -> MutableArray Bool -> MutableArray Bool -> MutableArray Bool -> MutableArray Bool ->
+  MutableMap Int Bool -> MutableArray @mir.MirStmt -> Ref -> Ref -> List @mir.MirStmt with { Mut }
+fn rpPruneRelStmts stmts i everDef mayHeap isSimd protectCap released out droppedDead droppedDup =
+  if i < 0 || i >= @list.len stmts then @mutableArray.toList out
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MRelease id ->
+          if id < 0 || id >= @mutableArray.len everDef ||
+            @mir_facts.arrGetBool isSimd id ||
+            not (@mir_facts.arrGetBool everDef id) ||
+            not (@mir_facts.arrGetBool mayHeap id) then
+            @ref.set droppedDead (@ref.get droppedDead + 1)
+          else if @mir_facts.arrGetBool protectCap id then ()
+          else if @mir_facts.intLiveHas released id then
+            @ref.set droppedDup (@ref.get droppedDup + 1)
+          else
+            let _ = @mir_facts.intLiveAdd released id
+            @mutableArray.push out s
+        | @mir.MIf c tb eb d tv ev ->
+          let tb2 = rpPruneRelStmts tb 0 everDef mayHeap isSimd protectCap (@mutableMap.new ()) (@mutableArray.new ()) droppedDead droppedDup
+          let eb2 = rpPruneRelStmts eb 0 everDef mayHeap isSimd protectCap (@mutableMap.new ()) (@mutableArray.new ()) droppedDead droppedDup
+          let _ = @mutableArray.push out (@mir.MIf c tb2 eb2 d tv ev)
+          @mir_facts.intLiveClear released
+        | @mir.MMatch scr arms d ->
+          let arms2 = rpPruneRelMatch arms 0 everDef mayHeap isSimd protectCap (@mutableArray.new ()) droppedDead droppedDup
+          let _ = @mutableArray.push out (@mir.MMatch scr arms2 d)
+          @mir_facts.intLiveClear released
+        | @mir.MCatch tb tv el arms d ->
+          let tb2 = rpPruneRelStmts tb 0 everDef mayHeap isSimd protectCap (@mutableMap.new ()) (@mutableArray.new ()) droppedDead droppedDup
+          let arms2 = rpPruneRelCatch arms 0 everDef mayHeap isSimd protectCap (@mutableArray.new ()) droppedDead droppedDup
+          let _ = @mutableArray.push out (@mir.MCatch tb2 tv el arms2 d)
+          @mir_facts.intLiveClear released
+        | @mir.MWithLayerEnv en pe ll body ->
+          let b2 = rpPruneRelStmts body 0 everDef mayHeap isSimd protectCap (@mutableMap.new ()) (@mutableArray.new ()) droppedDead droppedDup
+          let _ = @mutableArray.push out (@mir.MWithLayerEnv en pe ll b2)
+          @mir_facts.intLiveClear released
+        | @mir.MStripMinedLoop il sl el st ch body ->
+          let b2 = rpPruneRelStmts body 0 everDef mayHeap isSimd protectCap (@mutableMap.new ()) (@mutableArray.new ()) droppedDead droppedDup
+          let _ = @mutableArray.push out (@mir.MStripMinedLoop il sl el st ch b2)
+          @mir_facts.intLiveClear released
+        | _ ->
+          let defId = abDefLocal s
+          let _ = if defId >= 0 then @mir_facts.intLiveRemove released defId else ()
+          @mutableArray.push out s
+    rpPruneRelStmts stmts (i + 1) everDef mayHeap isSimd protectCap released out droppedDead droppedDup
+
+fn rpPruneRelMatch :
+  List @mir.MirMatchArm -> Int -> MutableArray Bool -> MutableArray Bool -> MutableArray Bool -> MutableArray Bool ->
+  MutableArray @mir.MirMatchArm -> Ref -> Ref -> List @mir.MirMatchArm with { Mut }
+fn rpPruneRelMatch arms i everDef mayHeap isSimd protectCap out droppedDead droppedDup =
+  if i < 0 || i >= @list.len arms then @mutableArray.toList out
+  else
+    let a = @list.at arms i
+    let b2 = rpPruneRelStmts a.body 0 everDef mayHeap isSimd protectCap (@mutableMap.new ()) (@mutableArray.new ()) droppedDead droppedDup
+    let _ = @mutableArray.push out (@mir.MirMatchArm { cond = a.cond, binds = a.binds, body = b2, resultVal = a.resultVal })
+    rpPruneRelMatch arms (i + 1) everDef mayHeap isSimd protectCap out droppedDead droppedDup
+
+fn rpPruneRelCatch :
+  List @mir.MirCatchArm -> Int -> MutableArray Bool -> MutableArray Bool -> MutableArray Bool -> MutableArray Bool ->
+  MutableArray @mir.MirCatchArm -> Ref -> Ref -> List @mir.MirCatchArm with { Mut }
+fn rpPruneRelCatch arms i everDef mayHeap isSimd protectCap out droppedDead droppedDup =
+  if i < 0 || i >= @list.len arms then @mutableArray.toList out
+  else
+    let a = @list.at arms i
+    let b2 = rpPruneRelStmts a.body 0 everDef mayHeap isSimd protectCap (@mutableMap.new ()) (@mutableArray.new ()) droppedDead droppedDup
+    let _ = @mutableArray.push out (@mir.MirCatchArm {
+      hasTag = a.hasTag, errorTag = a.errorTag, hasErrBind = a.hasErrBind, errBind = a.errBind,
+      fieldBinds = a.fieldBinds, body = b2, resultVal = a.resultVal
+    })
+    rpPruneRelCatch arms (i + 1) everDef mayHeap isSimd protectCap out droppedDead droppedDup
+
+fn rpPruneOneBody :
+  List @mir.MirStmt -> Int -> Int -> List (Int, @simd_opt.SimdTy) -> MutableMap String @mir.MirFnFastMeta ->
+  (List @mir.MirStmt, Int, Int) with { Mut }
+fn rpPruneOneBody body localsCount retLocal simdLocalTys fastFns =
+  let n = if localsCount > 0 then localsCount else 1
+  let everDef = @mir_facts.arrInitBool n false
+  let mayHeap = @mir_facts.arrInitBool n false
+  let isSimd = @mir_facts.arrInitBool n false
+  let _ = rpMarkSimd simdLocalTys 0 isSimd
+  let _ = rpHeapFix body everDef mayHeap fastFns 0
+  let protectCap = rpBuildProtectedCaps body n retLocal
+  let droppedDead = @ref.new 0
+  let droppedDup = @ref.new 0
+  let b2 = rpPruneRelStmts body 0 everDef mayHeap isSimd protectCap (@mutableMap.new ()) (@mutableArray.new ()) droppedDead droppedDup
+  (b2, @ref.get droppedDead, @ref.get droppedDup)
+
+fn rpPruneFns : List @mir.MirFn -> Int -> MutableMap String @mir.MirFnFastMeta -> MutableArray @mir.MirFn -> Ref -> Ref -> Unit with { Mut }
+fn rpPruneFns fns i fastFns out deadRef dupRef =
+  if i < 0 || i >= @list.len fns then ()
+  else
+    let f = @list.at fns i
+    let (b2, dd, dp) = rpPruneOneBody f.body f.localsCount f.retLocal f.simdLocalTys fastFns
+    let _ = @ref.set deadRef (@ref.get deadRef + dd)
+    let _ = @ref.set dupRef (@ref.get dupRef + dp)
+    let _ = @mutableArray.push out (@mir.MirFn {
+      symbol = f.symbol, paramCount = f.paramCount, localsCount = f.localsCount,
+      body = b2, retLocal = f.retLocal, simdLocalTys = f.simdLocalTys
+    })
+    rpPruneFns fns (i + 1) fastFns out deadRef dupRef
+
+fn rpPruneClosures : List @mir.MirClosureFn -> Int -> MutableMap String @mir.MirFnFastMeta -> MutableArray @mir.MirClosureFn -> Ref -> Ref -> Unit with { Mut }
+fn rpPruneClosures cs i fastFns out deadRef dupRef =
+  if i < 0 || i >= @list.len cs then ()
+  else
+    let c = @list.at cs i
+    let (b2, dd, dp) = rpPruneOneBody c.body c.localsCount c.retLocal c.simdLocalTys fastFns
+    let _ = @ref.set deadRef (@ref.get deadRef + dd)
+    let _ = @ref.set dupRef (@ref.get dupRef + dp)
+    let _ = @mutableArray.push out (@mir.MirClosureFn {
+      symbol = c.symbol, captureCount = c.captureCount, paramCount = c.paramCount,
+      localsCount = c.localsCount, body = b2, retLocal = c.retLocal, simdLocalTys = c.simdLocalTys
+    })
+    rpPruneClosures cs (i + 1) fastFns out deadRef dupRef
+
+pub fn pruneDeadReleasesProgWithStats : @mir.MirProgram -> MutableMap String @mir.MirFnFastMeta -> (@mir.MirProgram, @mir_facts.MirParityStats) with { Mut }
+pub fn pruneDeadReleasesProgWithStats prog fastFns =
+  let deadRef = @ref.new 0
+  let dupRef = @ref.new 0
+  let fnOut = @mutableArray.new ()
+  let _ = rpPruneFns prog.functions 0 fastFns fnOut deadRef dupRef
+  let clOut = @mutableArray.new ()
+  let _ = rpPruneClosures prog.closures 0 fastFns clOut deadRef dupRef
+  let outProg = @mir.MirProgram {
+    moduleName = prog.moduleName,
+    functions = @mutableArray.toList fnOut,
+    closures = @mutableArray.toList clOut,
+    foreignDecls = prog.foreignDecls,
+    tsForeignDecls = prog.tsForeignDecls,
+    swiftForeignDecls = prog.swiftForeignDecls,
+    kotlinForeignDecls = prog.kotlinForeignDecls,
+    wasmForeignDecls = prog.wasmForeignDecls,
+    exports = prog.exports,
+    cSources = prog.cSources,
+    nativeLibs = prog.nativeLibs,
+    entryFn = prog.entryFn
+  }
+  let st = @mir_facts.MirParityStats {
+    droppedLocals = 0, droppedPureStmts = 0, droppedDeadControl = 0, droppedDeadBinds = 0,
+    droppedDeadReleases = @ref.get deadRef, droppedDupReleases = @ref.get dupRef,
+    propagatedCopies = 0, fastCtxElided = 0, fnCtxElided = 0, fnEnvElided = 0,
+    closuresDirect = 0, closuresCtxElided = 0, closuresEnvElided = 0
+  }
+  (outProg, st)
+
+pub fn pruneDeadReleasesUnitLists :
+  List @mir.MirFn -> List @mir.MirClosureFn -> MutableMap String @mir.MirFnFastMeta ->
+  (List @mir.MirFn, List @mir.MirClosureFn, @mir_facts.MirParityStats) with { Mut }
+pub fn pruneDeadReleasesUnitLists fns closures fastFns =
+  let deadRef = @ref.new 0
+  let dupRef = @ref.new 0
+  let fnOut = @mutableArray.new ()
+  let _ = rpPruneFns fns 0 fastFns fnOut deadRef dupRef
+  let clOut = @mutableArray.new ()
+  let _ = rpPruneClosures closures 0 fastFns clOut deadRef dupRef
+  let st = @mir_facts.MirParityStats {
+    droppedLocals = 0, droppedPureStmts = 0, droppedDeadControl = 0, droppedDeadBinds = 0,
+    droppedDeadReleases = @ref.get deadRef, droppedDupReleases = @ref.get dupRef,
+    propagatedCopies = 0, fastCtxElided = 0, fnCtxElided = 0, fnEnvElided = 0,
+    closuresDirect = 0, closuresCtxElided = 0, closuresEnvElided = 0
+  }
+  (@mutableArray.toList fnOut, @mutableArray.toList clOut, st)

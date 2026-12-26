@@ -1,0 +1,941 @@
+-- Shared MIR backward liveness analysis, single-def copy propagation, dead
+-- binding / pure stmt / control pruning, dense local compaction, and post-Perceus
+-- dead/duplicate MRelease elimination (plus non-escaping closure capture protection).
+-- Strictly fail-closed: preserves side effects, Mut/fiber/effect ops, traps/panics,
+-- integer div/mod traps, unchecked builtins, FFI, and refinements.
+
+fn lvReverseStmtVec : MutableArray MirStmt -> Int -> MutableArray MirStmt -> List MirStmt with { Mut }
+fn lvReverseStmtVec src i out =
+  if i < 0 || i >= @mutableArray.len src then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@mutableArray.at src i)
+    lvReverseStmtVec src (i - 1) out
+
+fn lvAppendStmts : MutableArray MirStmt -> List MirStmt -> Int -> Unit with { Mut }
+fn lvAppendStmts out xs i =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    lvAppendStmts out xs (i + 1)
+
+fn lvMarkSimd : List (Int, @simd_opt.SimdTy) -> Int -> MutableArray Bool -> Unit with { Mut }
+fn lvMarkSimd slt i out =
+  if i < 0 || i >= @list.len slt then ()
+  else
+    let (lid, _) = @list.at slt i
+    let _ = @mir_facts.arrSetBool out lid true
+    lvMarkSimd slt (i + 1) out
+
+fn lvForeignLocalsLoop : List MirForeignArg -> Int -> MutableArray Int -> List Int with { Mut }
+fn lvForeignLocalsLoop xs i out =
+  if i < 0 || i >= @list.len xs then @mutableArray.toList out
+  else
+    let v = (@list.at xs i).local
+    let _ = if v >= 0 then @mutableArray.push out v else ()
+    lvForeignLocalsLoop xs (i + 1) out
+
+fn lvForeignLocals : List MirForeignArg -> List Int with { Mut }
+fn lvForeignLocals xs = lvForeignLocalsLoop xs 0 (@mutableArray.new ())
+
+-- Returns (isPureDroppable, defLocal, uses).
+fn lvSimpleInfo : MirStmt -> (Bool, Int, List Int) with { Mut }
+fn lvSimpleInfo s =
+  match s with
+    | MSafepoint -> (false, -1, [])
+    | MRelease id -> (false, -1, @mir_facts.singleUse id)
+    | MRaise err -> (false, -1, @mir_facts.singleUse err)
+    | MAssignCopy dst src ->
+      match src with
+        | PLocal id -> (true, dst, @mir_facts.singleUse id)
+        | _ -> (true, dst, [])
+    | MConstInt dst _ -> (true, dst, [])
+    | MConstNum dst _ _ -> (true, dst, [])
+    | MConstBool dst _ -> (true, dst, [])
+    | MConstStr dst _ -> (true, dst, [])
+    | MConstUnit dst -> (true, dst, [])
+    | MNumUnary dst _ _ x -> (true, dst, @mir_facts.singleUse x)
+    | MNumCast dst _ _ x -> (true, dst, @mir_facts.singleUse x)
+    | MNumBinary dst _ op l r -> (not (@mir_facts.isDivOrModOp op), dst, @mir_facts.pairUses l r)
+    | MUnary dst _ x -> (true, dst, @mir_facts.singleUse x)
+    | MBinary dst op l r -> (not (@mir_facts.isDivOrModOp op), dst, @mir_facts.pairUses l r)
+    | MBinarySafe dst op l r -> (not (@mir_facts.isDivOrModOp op), dst, @mir_facts.pairUses l r)
+    | MMakeBox dst _ _ fs -> (true, dst, fs)
+    | MBoxGet dst t _ -> (true, dst, @mir_facts.singleUse t)
+    | MBoxTag dst t -> (true, dst, @mir_facts.singleUse t)
+    | MMakeList dst es -> (true, dst, es)
+    | MMakeClosure dst _ cs -> (true, dst, cs)
+    | MCallDirect dst _ args _ -> (false, dst, args)
+    | MCallClosure dst cl args _ -> (false, dst, @mir_facts.prependValid cl args)
+    | MCallBuiltin dst name args _ -> (@mir_facts.isPureTotalBuiltin name, dst, args)
+    | MCallBuiltinUnchecked dst _ args _ -> (false, dst, args)
+    | MCallForeign dst _ args _ -> (false, dst, lvForeignLocals args)
+    | MCallForeignTs dst _ args _ _ -> (false, dst, lvForeignLocals args)
+    | MCallForeignSwift dst _ args _ _ -> (false, dst, lvForeignLocals args)
+    | MCallForeignKotlin dst _ args _ _ -> (false, dst, lvForeignLocals args)
+    | MCallForeignWasm dst _ args _ -> (false, dst, lvForeignLocals args)
+    | MCapGetOp dst _ _ _ -> (true, dst, [])
+    | MMakeLayerSingle dst _ vt -> (true, dst, @mir_facts.singleUse vt)
+    | MMakeLayerEffect dst _ bf -> (true, dst, @mir_facts.singleUse bf)
+    | MMakeLayerScoped dst _ a r mk -> (true, dst, @mir_facts.tripleUses a r mk)
+    | MLayerMerge dst b o -> (true, dst, @mir_facts.pairUses b o)
+    | MSimdSplat dst _ sc -> (true, dst, @mir_facts.singleUse sc)
+    | MSimdZero dst _ -> (true, dst, [])
+    | MSimdFromLanes dst _ lanes -> (true, dst, lanes)
+    | MSimdFromArray dst _ arr -> (false, dst, @mir_facts.singleUse arr)
+    | MSimdFromList dst _ lst -> (false, dst, @mir_facts.singleUse lst)
+    | MSimdToArray dst _ vec -> (true, dst, @mir_facts.singleUse vec)
+    | MSimdUnary dst _ _ x -> (true, dst, @mir_facts.singleUse x)
+    | MSimdBinary dst _ _ l r -> (true, dst, @mir_facts.pairUses l r)
+    | MSimdFma dst _ a b c -> (true, dst, @mir_facts.tripleUses a b c)
+    | MSimdShift dst _ _ vec sh -> (true, dst, @mir_facts.pairUses vec sh)
+    | MSimdBitselect dst _ m a b -> (true, dst, @mir_facts.tripleUses m a b)
+    | MSimdCmp dst _ _ l r -> (true, dst, @mir_facts.pairUses l r)
+    | MSimdTest dst _ _ x -> (true, dst, @mir_facts.singleUse x)
+    | MSimdShuffle dst _ a b iv -> (true, dst, @mir_facts.tripleUses a b iv)
+    | MSimdLoad dst _ _ buf off _ -> (false, dst, @mir_facts.pairUses buf off)
+    | MSimdStore _ _ buf off src _ -> (false, -1, @mir_facts.tripleUses buf off src)
+    | MSimdStoreSlab dst _ sl off src _ -> (false, dst, @mir_facts.tripleUses sl off src)
+    | MSimdExtractLane dst _ vec _ -> (true, dst, @mir_facts.singleUse vec)
+    | MSimdExtractLaneDyn dst _ vec lane -> (false, dst, @mir_facts.pairUses vec lane)
+    | MSimdInsertLane dst _ vec _ val -> (true, dst, @mir_facts.pairUses vec val)
+    | MSimdInsertLaneDyn dst _ vec lane val -> (false, dst, @mir_facts.tripleUses vec lane val)
+    | MSimdReduce dst _ _ l r -> (true, dst, @mir_facts.pairUses l r)
+    | MSimdConvert dst _ _ _ l r -> (true, dst, @mir_facts.pairUses l r)
+    | MSimdBox dst _ src -> (true, dst, @mir_facts.singleUse src)
+    | MSimdUnbox dst _ src -> (false, dst, @mir_facts.singleUse src)
+    | _ -> (false, -1, [])
+
+-- ---- Unified local mapper (shared by copy propagation and dense local compaction) ----
+
+fn lvMapId : MutableArray Int -> Int -> Bool -> Ref -> Int with { Mut }
+fn lvMapId table id isUse count =
+  if id < 0 || id >= @mutableArray.len table then id
+  else
+    let mapped = @mutableArray.at table id
+    if mapped < 0 || mapped == id then id
+    else
+      let _ = if isUse then @ref.set count (@ref.get count + 1) else ()
+      mapped
+
+fn lvMapIdList : MutableArray Int -> List Int -> Int -> Bool -> Ref -> MutableArray Int -> List Int with { Mut }
+fn lvMapIdList table xs i isUse count out =
+  if i < 0 || i >= @list.len xs then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (lvMapId table (@list.at xs i) isUse count)
+    lvMapIdList table xs (i + 1) isUse count out
+
+fn lvMapForeignList : MutableArray Int -> List MirForeignArg -> Int -> Ref -> MutableArray MirForeignArg -> List MirForeignArg with { Mut }
+fn lvMapForeignList table xs i count out =
+  if i < 0 || i >= @list.len xs then @mutableArray.toList out
+  else
+    let a = @list.at xs i
+    let _ = @mutableArray.push out (MirForeignArg { local = lvMapId table a.local true count, ty = a.ty })
+    lvMapForeignList table xs (i + 1) count out
+
+fn lvMapStmtLocals :
+  MutableArray Int -> Bool -> List MirStmt -> Int -> Ref -> MutableArray MirStmt -> List MirStmt with { Mut }
+fn lvMapStmtLocals table mapDefs stmts i count out =
+  if i < 0 || i >= @list.len stmts then @mutableArray.toList out
+  else
+    let s = @list.at stmts i
+    let md = \id -> if mapDefs then lvMapId table id false count else id
+    let mu = \id -> lvMapId table id true count
+    let ml = \xs -> lvMapIdList table xs 0 true count (@mutableArray.new ())
+    let mf = \xs -> lvMapForeignList table xs 0 count (@mutableArray.new ())
+    let _ =
+      match s with
+        | MSafepoint -> @mutableArray.push out s
+        | MAssignCopy d p ->
+          match p with
+            | PLocal sid ->
+              let nd = md d
+              let ns = mu sid
+              if not mapDefs && nd == ns then @ref.set count (@ref.get count + 1)
+              else @mutableArray.push out (MAssignCopy nd (PLocal ns))
+            | other -> @mutableArray.push out (MAssignCopy (md d) other)
+        | MRelease id -> @mutableArray.push out (MRelease (mu id))
+        | MConstInt d v -> @mutableArray.push out (MConstInt (md d) v)
+        | MConstNum d nt bits -> @mutableArray.push out (MConstNum (md d) nt bits)
+        | MNumUnary d nt op x -> @mutableArray.push out (MNumUnary (md d) nt op (mu x))
+        | MNumBinary d nt op l r -> @mutableArray.push out (MNumBinary (md d) nt op (mu l) (mu r))
+        | MNumCast d st dt x -> @mutableArray.push out (MNumCast (md d) st dt (mu x))
+        | MConstBool d b -> @mutableArray.push out (MConstBool (md d) b)
+        | MConstStr d str -> @mutableArray.push out (MConstStr (md d) str)
+        | MConstUnit d -> @mutableArray.push out (MConstUnit (md d))
+        | MUnary d op x -> @mutableArray.push out (MUnary (md d) op (mu x))
+        | MBinary d op l r -> @mutableArray.push out (MBinary (md d) op (mu l) (mu r))
+        | MBinarySafe d op l r -> @mutableArray.push out (MBinarySafe (md d) op (mu l) (mu r))
+        | MMakeBox d k t fs -> @mutableArray.push out (MMakeBox (md d) k t (ml fs))
+        | MBoxGet d t idx -> @mutableArray.push out (MBoxGet (md d) (mu t) idx)
+        | MBoxTag d t -> @mutableArray.push out (MBoxTag (md d) (mu t))
+        | MMakeList d es -> @mutableArray.push out (MMakeList (md d) (ml es))
+        | MMakeClosure d sym cs -> @mutableArray.push out (MMakeClosure (md d) sym (ml cs))
+        | MCallDirect d sym args ev -> @mutableArray.push out (MCallDirect (md d) sym (ml args) ev)
+        | MCallClosure d cl args ev -> @mutableArray.push out (MCallClosure (md d) (mu cl) (ml args) ev)
+        | MCallBuiltin d nm args ev -> @mutableArray.push out (MCallBuiltin (md d) nm (ml args) ev)
+        | MCallBuiltinUnchecked d nm args ev -> @mutableArray.push out (MCallBuiltinUnchecked (md d) nm (ml args) ev)
+        | MCallForeign d cs args rt -> @mutableArray.push out (MCallForeign (md d) cs (mf args) rt)
+        | MCallForeignTs d id args rt ev -> @mutableArray.push out (MCallForeignTs (md d) id (mf args) rt ev)
+        | MCallForeignSwift d id args rt ev -> @mutableArray.push out (MCallForeignSwift (md d) id (mf args) rt ev)
+        | MCallForeignKotlin d id args rt ev -> @mutableArray.push out (MCallForeignKotlin (md d) id (mf args) rt ev)
+        | MCallForeignWasm d id args rt -> @mutableArray.push out (MCallForeignWasm (md d) id (mf args) rt)
+        | MCapGetOp d sl oi ev -> @mutableArray.push out (MCapGetOp (md d) sl oi ev)
+        | MMakeLayerSingle d sl vt -> @mutableArray.push out (MMakeLayerSingle (md d) sl (mu vt))
+        | MMakeLayerEffect d sl bf -> @mutableArray.push out (MMakeLayerEffect (md d) sl (mu bf))
+        | MMakeLayerScoped d sl a r mk -> @mutableArray.push out (MMakeLayerScoped (md d) sl (mu a) (mu r) (mu mk))
+        | MLayerMerge d b o -> @mutableArray.push out (MLayerMerge (md d) (mu b) (mu o))
+        | MWithLayerEnv en pe ll body ->
+          @mutableArray.push out (MWithLayerEnv en pe (mu ll) (lvMapStmtLocals table mapDefs body 0 count (@mutableArray.new ())))
+        | MRaise err -> @mutableArray.push out (MRaise (mu err))
+        | MIf c tb eb d tv ev ->
+          let tb2 = lvMapStmtLocals table mapDefs tb 0 count (@mutableArray.new ())
+          let eb2 = lvMapStmtLocals table mapDefs eb 0 count (@mutableArray.new ())
+          @mutableArray.push out (MIf (mu c) tb2 eb2 (md d) (mu tv) (mu ev))
+        | MMatch scr arms d ->
+          @mutableArray.push out (MMatch (mu scr) (lvMapMatchLocals table mapDefs arms 0 count (@mutableArray.new ())) (md d))
+        | MCatch tb tv el arms d ->
+          let tb2 = lvMapStmtLocals table mapDefs tb 0 count (@mutableArray.new ())
+          let arms2 = lvMapCatchLocals table mapDefs arms 0 count (@mutableArray.new ())
+          @mutableArray.push out (MCatch tb2 (mu tv) (md el) arms2 (md d))
+        | MSimdSplat d ty sc -> @mutableArray.push out (MSimdSplat (md d) ty (mu sc))
+        | MSimdZero d ty -> @mutableArray.push out (MSimdZero (md d) ty)
+        | MSimdFromLanes d ty ls -> @mutableArray.push out (MSimdFromLanes (md d) ty (ml ls))
+        | MSimdFromArray d ty a -> @mutableArray.push out (MSimdFromArray (md d) ty (mu a))
+        | MSimdFromList d ty l -> @mutableArray.push out (MSimdFromList (md d) ty (mu l))
+        | MSimdToArray d ty v -> @mutableArray.push out (MSimdToArray (md d) ty (mu v))
+        | MSimdUnary d ty op x -> @mutableArray.push out (MSimdUnary (md d) ty op (mu x))
+        | MSimdBinary d ty op l r -> @mutableArray.push out (MSimdBinary (md d) ty op (mu l) (mu r))
+        | MSimdFma d ty a b c -> @mutableArray.push out (MSimdFma (md d) ty (mu a) (mu b) (mu c))
+        | MSimdShift d ty op v sh -> @mutableArray.push out (MSimdShift (md d) ty op (mu v) (mu sh))
+        | MSimdBitselect d ty m a b -> @mutableArray.push out (MSimdBitselect (md d) ty (mu m) (mu a) (mu b))
+        | MSimdCmp d ty op l r -> @mutableArray.push out (MSimdCmp (md d) ty op (mu l) (mu r))
+        | MSimdTest d ty op x -> @mutableArray.push out (MSimdTest (md d) ty op (mu x))
+        | MSimdShuffle d ty a b iv -> @mutableArray.push out (MSimdShuffle (md d) ty (mu a) (mu b) (mu iv))
+        | MSimdLoad d ty bk buf off ch -> @mutableArray.push out (MSimdLoad (md d) ty bk (mu buf) (mu off) ch)
+        | MSimdStore ty bk buf off src ch -> @mutableArray.push out (MSimdStore ty bk (mu buf) (mu off) (mu src) ch)
+        | MSimdStoreSlab d ty sl off src ch -> @mutableArray.push out (MSimdStoreSlab (md d) ty (mu sl) (mu off) (mu src) ch)
+        | MSimdExtractLane d ty v ln -> @mutableArray.push out (MSimdExtractLane (md d) ty (mu v) ln)
+        | MSimdExtractLaneDyn d ty v ln -> @mutableArray.push out (MSimdExtractLaneDyn (md d) ty (mu v) (mu ln))
+        | MSimdInsertLane d ty v ln val -> @mutableArray.push out (MSimdInsertLane (md d) ty (mu v) ln (mu val))
+        | MSimdInsertLaneDyn d ty v ln val -> @mutableArray.push out (MSimdInsertLaneDyn (md d) ty (mu v) (mu ln) (mu val))
+        | MSimdReduce d ty op l r -> @mutableArray.push out (MSimdReduce (md d) ty op (mu l) (mu r))
+        | MSimdConvert d st dt op l r -> @mutableArray.push out (MSimdConvert (md d) st dt op (mu l) (mu r))
+        | MSimdBox d ty src -> @mutableArray.push out (MSimdBox (md d) ty (mu src))
+        | MSimdUnbox d ty src -> @mutableArray.push out (MSimdUnbox (md d) ty (mu src))
+        | MStripMinedLoop il sl el st ch body ->
+          @mutableArray.push out (MStripMinedLoop (md il) (mu sl) (mu el) st ch (lvMapStmtLocals table mapDefs body 0 count (@mutableArray.new ())))
+    lvMapStmtLocals table mapDefs stmts (i + 1) count out
+
+fn lvMapMatchLocals :
+  MutableArray Int -> Bool -> List MirMatchArm -> Int -> Ref -> MutableArray MirMatchArm -> List MirMatchArm with { Mut }
+fn lvMapMatchLocals table mapDefs arms i count out =
+  if i < 0 || i >= @list.len arms then @mutableArray.toList out
+  else
+    let a = @list.at arms i
+    let binds = if mapDefs then lvMapPatBinds table a.binds 0 (@mutableArray.new ()) else a.binds
+    let _ = @mutableArray.push out (MirMatchArm {
+      cond = a.cond,
+      binds = binds,
+      body = lvMapStmtLocals table mapDefs a.body 0 count (@mutableArray.new ()),
+      resultVal = lvMapId table a.resultVal true count
+    })
+    lvMapMatchLocals table mapDefs arms (i + 1) count out
+
+fn lvMapPatBinds : MutableArray Int -> List MirPatBind -> Int -> MutableArray MirPatBind -> List MirPatBind with { Mut }
+fn lvMapPatBinds table bs i out =
+  if i < 0 || i >= @list.len bs then @mutableArray.toList out
+  else
+    let b = @list.at bs i
+    let nv = @mir_facts.arrGetInt table b.local (-1)
+    let _ = @mutableArray.push out (MirPatBind { path = b.path, local = if nv >= 0 then nv else b.local })
+    lvMapPatBinds table bs (i + 1) out
+
+fn lvMapCatchLocals :
+  MutableArray Int -> Bool -> List MirCatchArm -> Int -> Ref -> MutableArray MirCatchArm -> List MirCatchArm with { Mut }
+fn lvMapCatchLocals table mapDefs arms i count out =
+  if i < 0 || i >= @list.len arms then @mutableArray.toList out
+  else
+    let a = @list.at arms i
+    let ebCand = if mapDefs && a.hasErrBind then @mir_facts.arrGetInt table a.errBind (-1) else -1
+    let eb = if ebCand >= 0 then ebCand else a.errBind
+    let fbs = if mapDefs then lvMapFieldBinds table a.fieldBinds 0 (@mutableArray.new ()) else a.fieldBinds
+    let _ = @mutableArray.push out (MirCatchArm {
+      hasTag = a.hasTag,
+      errorTag = a.errorTag,
+      hasErrBind = a.hasErrBind,
+      errBind = eb,
+      fieldBinds = fbs,
+      body = lvMapStmtLocals table mapDefs a.body 0 count (@mutableArray.new ()),
+      resultVal = lvMapId table a.resultVal true count
+    })
+    lvMapCatchLocals table mapDefs arms (i + 1) count out
+
+fn lvMapFieldBinds : MutableArray Int -> List MirFieldBind -> Int -> MutableArray MirFieldBind -> List MirFieldBind with { Mut }
+fn lvMapFieldBinds table bs i out =
+  if i < 0 || i >= @list.len bs then @mutableArray.toList out
+  else
+    let b = @list.at bs i
+    let nv = @mir_facts.arrGetInt table b.local (-1)
+    let _ = @mutableArray.push out (MirFieldBind { fieldIdx = b.fieldIdx, local = if nv >= 0 then nv else b.local })
+    lvMapFieldBinds table bs (i + 1) out
+
+-- ---- Def/use/copy collection ----
+
+record LvCollect {
+  n : Int,
+  defCount : MutableArray Int,
+  useCount : MutableArray Int,
+  nonHeap : MutableArray Bool,
+  cowOrCallUse : MutableArray Bool,
+  copiedToOther : MutableArray Bool,
+  loopTouched : MutableArray Bool,
+  isLoopIdx : MutableArray Bool,
+  isSimd : MutableArray Bool,
+  copySrc : MutableArray Int
+}
+
+fn lvIsNonHeapDef : MirStmt -> Bool
+fn lvIsNonHeapDef s =
+  match s with
+    | MConstInt _ _ -> true
+    | MConstNum _ _ _ -> true
+    | MConstBool _ _ -> true
+    | MConstUnit _ -> true
+    | MNumUnary _ _ _ _ -> true
+    | MNumBinary _ _ _ _ _ -> true
+    | MNumCast _ _ _ _ -> true
+    | MUnary _ _ _ -> true
+    | MBinary _ op _ _ -> op != @syn.OpConcat
+    | MBinarySafe _ op _ _ -> op != @syn.OpConcat
+    | MBoxTag _ _ -> true
+    | MSimdTest _ _ _ _ -> true
+    | MSimdExtractLane _ _ _ _ -> true
+    | MSimdExtractLaneDyn _ _ _ _ -> true
+    | MSimdReduce _ _ _ _ _ -> true
+    | MCallBuiltin _ nm _ _ -> @mir_facts.builtinReturnsNonHeap nm
+    | MCallBuiltinUnchecked _ nm _ _ -> @mir_facts.builtinReturnsNonHeap nm
+    | _ -> false
+
+fn lvIncUsesList : MutableArray Int -> List Int -> Int -> Unit with { Mut }
+fn lvIncUsesList arr xs i =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let _ = @mir_facts.arrInc arr (@list.at xs i)
+    lvIncUsesList arr xs (i + 1)
+
+fn lvMarkBoolList : MutableArray Bool -> List Int -> Int -> Unit with { Mut }
+fn lvMarkBoolList arr xs i =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let _ = @mir_facts.arrSetBool arr (@list.at xs i) true
+    lvMarkBoolList arr xs (i + 1)
+
+fn lvMarkCowOrCallUses : LvCollect -> MirStmt -> Unit with { Mut }
+fn lvMarkCowOrCallUses c s =
+  match s with
+    | MCallDirect _ _ args _ -> lvMarkBoolList c.cowOrCallUse args 0
+    | MCallClosure _ cl args _ ->
+      let _ = @mir_facts.arrSetBool c.cowOrCallUse cl true
+      lvMarkBoolList c.cowOrCallUse args 0
+    | MCallForeign _ _ args _ -> lvMarkBoolList c.cowOrCallUse (lvForeignLocals args) 0
+    | MCallForeignTs _ _ args _ _ -> lvMarkBoolList c.cowOrCallUse (lvForeignLocals args) 0
+    | MCallForeignSwift _ _ args _ _ -> lvMarkBoolList c.cowOrCallUse (lvForeignLocals args) 0
+    | MCallForeignKotlin _ _ args _ _ -> lvMarkBoolList c.cowOrCallUse (lvForeignLocals args) 0
+    | MCallForeignWasm _ _ args _ -> lvMarkBoolList c.cowOrCallUse (lvForeignLocals args) 0
+    | MRaise err -> @mir_facts.arrSetBool c.cowOrCallUse err true
+    | MCallBuiltin _ nm args _ ->
+      if @mir_facts.isCowBuiltin nm || @mir_facts.builtinNeedsCtx nm then lvMarkBoolList c.cowOrCallUse args 0 else ()
+    | MCallBuiltinUnchecked _ nm args _ ->
+      if @mir_facts.isCowBuiltin nm || @mir_facts.builtinNeedsCtx nm then lvMarkBoolList c.cowOrCallUse args 0 else ()
+    | MSimdStoreSlab _ _ sl _ _ _ -> @mir_facts.arrSetBool c.cowOrCallUse sl true
+    | _ -> ()
+
+fn lvCollectDefs : LvCollect -> List MirStmt -> Int -> Bool -> Unit with { Mut }
+fn lvCollectDefs c stmts i inLoop =
+  if i < 0 || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | MIf cond tb eb dst tv ev ->
+          let _ = @mir_facts.arrInc c.defCount dst
+          let _ = @mir_facts.arrInc c.useCount cond
+          let _ = @mir_facts.arrInc c.useCount tv
+          let _ = @mir_facts.arrInc c.useCount ev
+          let _ = if inLoop then @mir_facts.arrSetBool c.loopTouched dst true else ()
+          let _ = lvCollectDefs c tb 0 inLoop
+          lvCollectDefs c eb 0 inLoop
+        | MMatch scrut arms dst ->
+          let _ = @mir_facts.arrInc c.defCount dst
+          let _ = @mir_facts.arrInc c.useCount scrut
+          let _ = if inLoop then @mir_facts.arrSetBool c.loopTouched dst true else ()
+          lvCollectDefsMatch c arms 0 inLoop
+        | MCatch tb tv errLocal arms dst ->
+          let _ = @mir_facts.arrInc c.defCount errLocal
+          let _ = @mir_facts.arrInc c.defCount dst
+          let _ = @mir_facts.arrInc c.useCount tv
+          let _ =
+            if inLoop then
+              let _ = @mir_facts.arrSetBool c.loopTouched errLocal true
+              @mir_facts.arrSetBool c.loopTouched dst true
+            else ()
+          let _ = lvCollectDefs c tb 0 inLoop
+          lvCollectDefsCatch c arms 0 inLoop
+        | MWithLayerEnv _ _ ll body ->
+          let _ = @mir_facts.arrInc c.useCount ll
+          lvCollectDefs c body 0 inLoop
+        | MStripMinedLoop idxL sl el _ _ body ->
+          let _ = @mir_facts.arrInc c.defCount idxL
+          let _ = @mir_facts.arrInc c.useCount sl
+          let _ = @mir_facts.arrInc c.useCount el
+          let _ = @mir_facts.arrSetBool c.isLoopIdx idxL true
+          let _ = @mir_facts.arrSetBool c.loopTouched idxL true
+          lvCollectDefs c body 0 true
+        | MAssignCopy dst src ->
+          let _ = @mir_facts.arrInc c.defCount dst
+          let _ = if inLoop then @mir_facts.arrSetBool c.loopTouched dst true else ()
+          match src with
+            | PLocal sid ->
+              let _ = @mir_facts.arrInc c.useCount sid
+              let _ = @mir_facts.arrSetBool c.copiedToOther sid true
+              let _ = if inLoop then @mir_facts.arrSetBool c.loopTouched sid true else ()
+              if dst >= 0 && dst < @mutableArray.len c.copySrc then @mutableArray.setAt c.copySrc dst sid else ()
+            | _ -> ()
+        | _ ->
+          let (_, defId, uses) = lvSimpleInfo s
+          let _ = lvIncUsesList c.useCount uses 0
+          let _ = lvMarkCowOrCallUses c s
+          if defId >= 0 then
+            let _ = @mir_facts.arrInc c.defCount defId
+            let _ = if lvIsNonHeapDef s then @mir_facts.arrSetBool c.nonHeap defId true else ()
+            if inLoop then @mir_facts.arrSetBool c.loopTouched defId true else ()
+          else ()
+    lvCollectDefs c stmts (i + 1) inLoop
+
+fn lvCollectDefsMatch : LvCollect -> List MirMatchArm -> Int -> Bool -> Unit with { Mut }
+fn lvCollectDefsMatch c arms i inLoop =
+  if i < 0 || i >= @list.len arms then ()
+  else
+    let arm = @list.at arms i
+    let _ = lvIncPatBinds c.defCount c.loopTouched inLoop arm.binds 0
+    let _ = @mir_facts.arrInc c.useCount arm.resultVal
+    let _ = lvCollectDefs c arm.body 0 inLoop
+    lvCollectDefsMatch c arms (i + 1) inLoop
+
+fn lvIncPatBinds : MutableArray Int -> MutableArray Bool -> Bool -> List MirPatBind -> Int -> Unit with { Mut }
+fn lvIncPatBinds defCount loopTouched inLoop bs i =
+  if i < 0 || i >= @list.len bs then ()
+  else
+    let lid = (@list.at bs i).local
+    let _ = @mir_facts.arrInc defCount lid
+    let _ = if inLoop then @mir_facts.arrSetBool loopTouched lid true else ()
+    lvIncPatBinds defCount loopTouched inLoop bs (i + 1)
+
+fn lvCollectDefsCatch : LvCollect -> List MirCatchArm -> Int -> Bool -> Unit with { Mut }
+fn lvCollectDefsCatch c arms i inLoop =
+  if i < 0 || i >= @list.len arms then ()
+  else
+    let arm = @list.at arms i
+    let _ =
+      if arm.hasErrBind then
+        let _ = @mir_facts.arrInc c.defCount arm.errBind
+        if inLoop then @mir_facts.arrSetBool c.loopTouched arm.errBind true else ()
+      else ()
+    let _ = lvIncFieldBinds c.defCount c.loopTouched inLoop arm.fieldBinds 0
+    let _ = @mir_facts.arrInc c.useCount arm.resultVal
+    let _ = lvCollectDefs c arm.body 0 inLoop
+    lvCollectDefsCatch c arms (i + 1) inLoop
+
+fn lvIncFieldBinds : MutableArray Int -> MutableArray Bool -> Bool -> List MirFieldBind -> Int -> Unit with { Mut }
+fn lvIncFieldBinds defCount loopTouched inLoop bs i =
+  if i < 0 || i >= @list.len bs then ()
+  else
+    let lid = (@list.at bs i).local
+    let _ = @mir_facts.arrInc defCount lid
+    let _ = if inLoop then @mir_facts.arrSetBool loopTouched lid true else ()
+    lvIncFieldBinds defCount loopTouched inLoop bs (i + 1)
+
+fn lvStepBaseOk : LvCollect -> Int -> Int -> Bool with { Mut }
+fn lvStepBaseOk c i sid =
+  sid >= 0 && sid != i && sid < c.n &&
+  @mir_facts.arrGetInt c.defCount i 0 == 1 &&
+  @mir_facts.arrGetInt c.defCount sid 0 == 1 &&
+  not (@mir_facts.arrGetBool c.loopTouched i) &&
+  not (@mir_facts.arrGetBool c.loopTouched sid) &&
+  not (@mir_facts.arrGetBool c.isLoopIdx i) &&
+  not (@mir_facts.arrGetBool c.isLoopIdx sid) &&
+  @mir_facts.arrGetBool c.isSimd i == @mir_facts.arrGetBool c.isSimd sid
+
+fn lvChainRootNonHeap : LvCollect -> Int -> Int -> Bool with { Mut }
+fn lvChainRootNonHeap c id hops =
+  let sid = @mir_facts.arrGetInt c.copySrc id (-1)
+  if hops < 32 && lvStepBaseOk c id sid then
+    lvChainRootNonHeap c sid (hops + 1)
+  else
+    @mir_facts.arrGetInt c.defCount id 0 == 1 && @mir_facts.arrGetBool c.nonHeap id
+
+fn lvCanElimCopy : LvCollect -> Int -> Bool with { Mut }
+fn lvCanElimCopy c i =
+  let sid = @mir_facts.arrGetInt c.copySrc i (-1)
+  if not (lvStepBaseOk c i sid) then false
+  else
+    @mir_facts.arrGetInt c.useCount sid 0 == 1 ||
+    lvChainRootNonHeap c i 0 ||
+    (not (@mir_facts.arrGetBool c.cowOrCallUse i) && not (@mir_facts.arrGetBool c.copiedToOther i))
+
+fn lvResolveSafeAlias : LvCollect -> Int -> Int -> Int -> Int with { Mut }
+fn lvResolveSafeAlias c cur orig hops =
+  if hops >= 32 || not (lvCanElimCopy c cur) then cur
+  else
+    let nxt = @mir_facts.arrGetInt c.copySrc cur (-1)
+    if nxt == orig then cur
+    else lvResolveSafeAlias c nxt orig (hops + 1)
+
+fn lvBuildAliases : LvCollect -> Int -> MutableArray Int -> Unit with { Mut }
+fn lvBuildAliases c i alias =
+  if i < 0 || i >= c.n then ()
+  else
+    let _ =
+      if lvCanElimCopy c i then
+        let root = lvResolveSafeAlias c i i 0
+        if root != i then @mir_facts.arrSetInt alias i root else ()
+      else ()
+    lvBuildAliases c (i + 1) alias
+
+-- ---- Backward liveness DCE (integer-keyed MutableMap Int Bool) ----
+
+record LvDceCtx {
+  unitLocal : Int,
+  sinkDst : Int,
+  needsUnitSink : Ref,
+  droppedPure : Ref,
+  droppedControl : Ref,
+  droppedBinds : Ref
+}
+
+fn lvRemovePatBinds : MutableMap Int Bool -> List MirPatBind -> Int -> Unit with { Mut }
+fn lvRemovePatBinds m bs i =
+  if i < 0 || i >= @list.len bs then ()
+  else
+    let _ = @mir_facts.intLiveRemove m (@list.at bs i).local
+    lvRemovePatBinds m bs (i + 1)
+
+fn lvRemoveFieldBinds : MutableMap Int Bool -> List MirFieldBind -> Int -> Unit with { Mut }
+fn lvRemoveFieldBinds m bs i =
+  if i < 0 || i >= @list.len bs then ()
+  else
+    let _ = @mir_facts.intLiveRemove m (@list.at bs i).local
+    lvRemoveFieldBinds m bs (i + 1)
+
+fn lvFilterPatBinds : List MirPatBind -> Int -> MutableMap Int Bool -> MutableArray MirPatBind -> Ref -> List MirPatBind with { Mut }
+fn lvFilterPatBinds bs i liveBefore out droppedBinds =
+  if i < 0 || i >= @list.len bs then @mutableArray.toList out
+  else
+    let b = @list.at bs i
+    let _ =
+      if @mir_facts.intLiveHas liveBefore b.local then @mutableArray.push out b
+      else @ref.set droppedBinds (@ref.get droppedBinds + 1)
+    lvFilterPatBinds bs (i + 1) liveBefore out droppedBinds
+
+fn lvFilterFieldBinds : List MirFieldBind -> Int -> MutableMap Int Bool -> MutableArray MirFieldBind -> Ref -> List MirFieldBind with { Mut }
+fn lvFilterFieldBinds bs i liveBefore out droppedBinds =
+  if i < 0 || i >= @list.len bs then @mutableArray.toList out
+  else
+    let b = @list.at bs i
+    let _ =
+      if @mir_facts.intLiveHas liveBefore b.local then @mutableArray.push out b
+      else @ref.set droppedBinds (@ref.get droppedBinds + 1)
+    lvFilterFieldBinds bs (i + 1) liveBefore out droppedBinds
+
+fn lvAllMatchArmsEmpty : List MirMatchArm -> Int -> Bool
+fn lvAllMatchArmsEmpty arms i =
+  if i < 0 || i >= @list.len arms then true
+  else
+    let a = @list.at arms i
+    if @list.len a.body == 0 && @list.len a.binds == 0 then lvAllMatchArmsEmpty arms (i + 1)
+    else false
+
+fn lvLoopLivenessFix : List MirStmt -> Int -> MutableMap Int Bool -> Int -> MutableMap Int Bool with { Mut }
+fn lvLoopLivenessFix body idxL loopLive iter =
+  let passCtx = LvDceCtx {
+    unitLocal = 0, sinkDst = 0,
+    needsUnitSink = @ref.new 0, droppedPure = @ref.new 0,
+    droppedControl = @ref.new 0, droppedBinds = @ref.new 0
+  }
+  let (_, before) = lvDceStmts passCtx body (@mir_facts.intLiveClone loopLive) false
+  let _ = @mir_facts.intLiveRemove before idxL
+  if iter >= 63 || not (@mir_facts.intLiveGrew loopLive before) then loopLive
+  else lvLoopLivenessFix body idxL loopLive (iter + 1)
+
+fn lvDceMatchArms :
+  LvDceCtx -> List MirMatchArm -> Int -> MutableMap Int Bool -> Int -> Bool -> Bool ->
+  MutableArray MirMatchArm -> MutableMap Int Bool -> (List MirMatchArm, MutableMap Int Bool) with { Mut }
+fn lvDceMatchArms ctx arms i liveAfter dst dstLive emitStats outArms accLive =
+  if i < 0 || i >= @list.len arms then (@mutableArray.toList outArms, accLive)
+  else
+    let arm = @list.at arms i
+    let armOut = @mir_facts.intLiveClone liveAfter
+    let _ = @mir_facts.intLiveRemove armOut dst
+    let _ = if dstLive then @mir_facts.intLiveAdd armOut arm.resultVal else ()
+    let (body2, armBefore) = lvDceStmts ctx arm.body armOut emitStats
+    let binds2 =
+      if emitStats then lvFilterPatBinds arm.binds 0 armBefore (@mutableArray.new ()) ctx.droppedBinds
+      else arm.binds
+    let _ = lvRemovePatBinds armBefore binds2 0
+    let _ = @mir_facts.intLiveUnionInto accLive armBefore
+    let resVal2 = if dstLive || not emitStats then arm.resultVal else ctx.unitLocal
+    let _ = @mutableArray.push outArms (MirMatchArm { cond = arm.cond, binds = binds2, body = body2, resultVal = resVal2 })
+    lvDceMatchArms ctx arms (i + 1) liveAfter dst dstLive emitStats outArms accLive
+
+fn lvDceCatchArms :
+  LvDceCtx -> List MirCatchArm -> Int -> MutableMap Int Bool -> Int -> Bool -> Bool ->
+  MutableArray MirCatchArm -> MutableMap Int Bool -> (List MirCatchArm, MutableMap Int Bool) with { Mut }
+fn lvDceCatchArms ctx arms i liveAfter dst dstLive emitStats outArms accLive =
+  if i < 0 || i >= @list.len arms then (@mutableArray.toList outArms, accLive)
+  else
+    let arm = @list.at arms i
+    let armOut = @mir_facts.intLiveClone liveAfter
+    let _ = @mir_facts.intLiveRemove armOut dst
+    let _ = if dstLive then @mir_facts.intLiveAdd armOut arm.resultVal else ()
+    let (body2, armBefore) = lvDceStmts ctx arm.body armOut emitStats
+    let hasEb2 = if emitStats then arm.hasErrBind && @mir_facts.intLiveHas armBefore arm.errBind else arm.hasErrBind
+    let _ = if emitStats && arm.hasErrBind && not hasEb2 then @ref.set ctx.droppedBinds (@ref.get ctx.droppedBinds + 1) else ()
+    let fbs2 =
+      if emitStats then lvFilterFieldBinds arm.fieldBinds 0 armBefore (@mutableArray.new ()) ctx.droppedBinds
+      else arm.fieldBinds
+    let _ = if hasEb2 then @mir_facts.intLiveRemove armBefore arm.errBind else ()
+    let _ = lvRemoveFieldBinds armBefore fbs2 0
+    let _ = @mir_facts.intLiveUnionInto accLive armBefore
+    let resVal2 = if dstLive || not emitStats then arm.resultVal else ctx.unitLocal
+    let _ = @mutableArray.push outArms (MirCatchArm {
+      hasTag = arm.hasTag, errorTag = arm.errorTag, hasErrBind = hasEb2,
+      errBind = arm.errBind, fieldBinds = fbs2, body = body2, resultVal = resVal2
+    })
+    lvDceCatchArms ctx arms (i + 1) liveAfter dst dstLive emitStats outArms accLive
+
+fn lvDceStmts : LvDceCtx -> List MirStmt -> MutableMap Int Bool -> Bool -> (List MirStmt, MutableMap Int Bool) with { Mut }
+fn lvDceStmts ctx stmts live emitStats =
+  let revOut = @mutableArray.new ()
+  let _ = lvDceStmtsRev ctx stmts (@list.len stmts - 1) live revOut emitStats
+  (lvReverseStmtVec revOut (@mutableArray.len revOut - 1) (@mutableArray.new ()), live)
+
+fn lvDceStmtsRev : LvDceCtx -> List MirStmt -> Int -> MutableMap Int Bool -> MutableArray MirStmt -> Bool -> Unit with { Mut }
+fn lvDceStmtsRev ctx stmts i live revOut emitStats =
+  if i < 0 || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | MWithLayerEnv en pe ll body ->
+          let (body2, before) = lvDceStmts ctx body (@mir_facts.intLiveClone live) emitStats
+          if emitStats && @list.len body2 == 0 then
+            @ref.set ctx.droppedControl (@ref.get ctx.droppedControl + 1)
+          else
+            let _ = @mir_facts.intLiveAdd before ll
+            let _ = @mutableArray.push revOut (MWithLayerEnv en pe ll body2)
+            @mir_facts.intLiveUnionInto live before
+        | MStripMinedLoop idxL startL endL step ch body ->
+          let fixLive = lvLoopLivenessFix body idxL (@mir_facts.intLiveClone live) 0
+          let (body2, _) = lvDceStmts ctx body (@mir_facts.intLiveClone fixLive) emitStats
+          let _ = @mutableArray.push revOut (MStripMinedLoop idxL startL endL step ch body2)
+          let _ = @mir_facts.intLiveUnionInto live fixLive
+          let _ = @mir_facts.intLiveAdd live startL
+          @mir_facts.intLiveAdd live endL
+        | MIf cond tb eb dst tv ev ->
+          let dstLive = @mir_facts.intLiveHas live dst
+          let tOut = @mir_facts.intLiveClone live
+          let _ = @mir_facts.intLiveRemove tOut dst
+          let _ = if dstLive then @mir_facts.intLiveAdd tOut tv else ()
+          let (tb2, tBefore) = lvDceStmts ctx tb tOut emitStats
+          let eOut = @mir_facts.intLiveClone live
+          let _ = @mir_facts.intLiveRemove eOut dst
+          let _ = if dstLive then @mir_facts.intLiveAdd eOut ev else ()
+          let (eb2, eBefore) = lvDceStmts ctx eb eOut emitStats
+          if emitStats && not dstLive && @list.len tb2 == 0 && @list.len eb2 == 0 then
+            @ref.set ctx.droppedControl (@ref.get ctx.droppedControl + 1)
+          else
+            let _ =
+              if dstLive || not emitStats then
+                @mutableArray.push revOut (MIf cond tb2 eb2 dst tv ev)
+              else
+                let _ = @ref.set ctx.needsUnitSink 1
+                @mutableArray.push revOut (MIf cond tb2 eb2 ctx.sinkDst ctx.unitLocal ctx.unitLocal)
+            let _ = @mir_facts.intLiveRemove live dst
+            let _ = @mir_facts.intLiveUnionInto live tBefore
+            let _ = @mir_facts.intLiveUnionInto live eBefore
+            @mir_facts.intLiveAdd live cond
+        | MMatch scrut arms dst ->
+          let dstLive = @mir_facts.intLiveHas live dst
+          let (arms2, armsBefore) = lvDceMatchArms ctx arms 0 live dst dstLive emitStats (@mutableArray.new ()) (@mutableMap.new ())
+          if emitStats && not dstLive && lvAllMatchArmsEmpty arms2 0 then
+            @ref.set ctx.droppedControl (@ref.get ctx.droppedControl + 1)
+          else
+            let _ =
+              if dstLive || not emitStats then
+                @mutableArray.push revOut (MMatch scrut arms2 dst)
+              else
+                let _ = @ref.set ctx.needsUnitSink 1
+                @mutableArray.push revOut (MMatch scrut arms2 ctx.sinkDst)
+            let _ = @mir_facts.intLiveRemove live dst
+            let _ = @mir_facts.intLiveUnionInto live armsBefore
+            @mir_facts.intLiveAdd live scrut
+        | MCatch tryBody tryVal errLocal arms dst ->
+          let dstLive = @mir_facts.intLiveHas live dst
+          let (arms2, catchLive) = lvDceCatchArms ctx arms 0 live dst dstLive emitStats (@mutableArray.new ()) (@mutableMap.new ())
+          let tryOut = @mir_facts.intLiveClone live
+          let _ = @mir_facts.intLiveRemove tryOut dst
+          let _ = if dstLive then @mir_facts.intLiveAdd tryOut tryVal else ()
+          let _ = @mir_facts.intLiveUnionInto tryOut catchLive
+          let (try2, tryBefore) = lvDceStmts ctx tryBody tryOut emitStats
+          if emitStats && not dstLive && @list.len try2 == 0 then
+            @ref.set ctx.droppedControl (@ref.get ctx.droppedControl + 1)
+          else
+            let _ =
+              if dstLive || not emitStats then
+                @mutableArray.push revOut (MCatch try2 tryVal errLocal arms2 dst)
+              else
+                let _ = @ref.set ctx.needsUnitSink 1
+                @mutableArray.push revOut (MCatch try2 ctx.unitLocal errLocal arms2 ctx.sinkDst)
+            let _ = @mir_facts.intLiveRemove live dst
+            let _ = @mir_facts.intLiveUnionInto live tryBefore
+            let _ = @mir_facts.intLiveUnionInto live catchLive
+            @mir_facts.intLiveRemove live errLocal
+        | _ ->
+          let (isPure, defId, uses) = lvSimpleInfo s
+          if emitStats && isPure && defId >= 0 && not (@mir_facts.intLiveHas live defId) then
+            @ref.set ctx.droppedPure (@ref.get ctx.droppedPure + 1)
+          else
+            let _ = @mutableArray.push revOut s
+            let _ = if defId >= 0 then @mir_facts.intLiveRemove live defId else ()
+            @mir_facts.intLiveAddList live uses 0 (@list.len uses)
+    lvDceStmtsRev ctx stmts (i - 1) live revOut emitStats
+
+-- ---- Dense local compaction ----
+
+fn lvMarkUsed : MutableArray Int -> Ref -> Int -> Unit with { Mut }
+fn lvMarkUsed remap nextId id =
+  if id >= 0 && id < @mutableArray.len remap then
+    if @mutableArray.at remap id < 0 then
+      let ni = @ref.get nextId
+      let _ = @ref.set nextId (ni + 1)
+      @mir_facts.arrSetInt remap id ni
+    else ()
+  else ()
+
+fn lvMarkUsedList : MutableArray Int -> Ref -> List Int -> Int -> Unit with { Mut }
+fn lvMarkUsedList remap nextId xs i =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let _ = lvMarkUsed remap nextId (@list.at xs i)
+    lvMarkUsedList remap nextId xs (i + 1)
+
+fn lvMarkStmts : MutableArray Int -> Ref -> List MirStmt -> Int -> Unit with { Mut }
+fn lvMarkStmts remap nextId stmts i =
+  if i < 0 || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | MWithLayerEnv _ _ ll body ->
+          let _ = lvMarkUsed remap nextId ll
+          lvMarkStmts remap nextId body 0
+        | MStripMinedLoop il sl el _ _ body ->
+          let _ = lvMarkUsed remap nextId il
+          let _ = lvMarkUsed remap nextId sl
+          let _ = lvMarkUsed remap nextId el
+          lvMarkStmts remap nextId body 0
+        | MIf c tb eb d tv ev ->
+          let _ = lvMarkUsed remap nextId c
+          let _ = lvMarkUsed remap nextId d
+          let _ = lvMarkUsed remap nextId tv
+          let _ = lvMarkUsed remap nextId ev
+          let _ = lvMarkStmts remap nextId tb 0
+          lvMarkStmts remap nextId eb 0
+        | MMatch scr arms d ->
+          let _ = lvMarkUsed remap nextId scr
+          let _ = lvMarkUsed remap nextId d
+          lvMarkMatch remap nextId arms 0
+        | MCatch tb tv el arms d ->
+          let _ = lvMarkUsed remap nextId tv
+          let _ = lvMarkUsed remap nextId el
+          let _ = lvMarkUsed remap nextId d
+          let _ = lvMarkStmts remap nextId tb 0
+          lvMarkCatch remap nextId arms 0
+        | _ ->
+          let (_, defId, uses) = lvSimpleInfo s
+          let _ = lvMarkUsed remap nextId defId
+          lvMarkUsedList remap nextId uses 0
+    lvMarkStmts remap nextId stmts (i + 1)
+
+fn lvMarkMatch : MutableArray Int -> Ref -> List MirMatchArm -> Int -> Unit with { Mut }
+fn lvMarkMatch remap nextId arms i =
+  if i < 0 || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = lvMarkPatBinds remap nextId a.binds 0
+    let _ = lvMarkStmts remap nextId a.body 0
+    let _ = lvMarkUsed remap nextId a.resultVal
+    lvMarkMatch remap nextId arms (i + 1)
+
+fn lvMarkPatBinds : MutableArray Int -> Ref -> List MirPatBind -> Int -> Unit with { Mut }
+fn lvMarkPatBinds remap nextId bs i =
+  if i < 0 || i >= @list.len bs then ()
+  else
+    let _ = lvMarkUsed remap nextId (@list.at bs i).local
+    lvMarkPatBinds remap nextId bs (i + 1)
+
+fn lvMarkCatch : MutableArray Int -> Ref -> List MirCatchArm -> Int -> Unit with { Mut }
+fn lvMarkCatch remap nextId arms i =
+  if i < 0 || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = if a.hasErrBind then lvMarkUsed remap nextId a.errBind else ()
+    let _ = lvMarkFieldBinds remap nextId a.fieldBinds 0
+    let _ = lvMarkStmts remap nextId a.body 0
+    let _ = lvMarkUsed remap nextId a.resultVal
+    lvMarkCatch remap nextId arms (i + 1)
+
+fn lvMarkFieldBinds : MutableArray Int -> Ref -> List MirFieldBind -> Int -> Unit with { Mut }
+fn lvMarkFieldBinds remap nextId bs i =
+  if i < 0 || i >= @list.len bs then ()
+  else
+    let _ = lvMarkUsed remap nextId (@list.at bs i).local
+    lvMarkFieldBinds remap nextId bs (i + 1)
+
+fn lvRemapSimdTys : MutableArray Int -> List (Int, @simd_opt.SimdTy) -> Int -> MutableArray (Int, @simd_opt.SimdTy) -> List (Int, @simd_opt.SimdTy) with { Mut }
+fn lvRemapSimdTys remap slt i out =
+  if i < 0 || i >= @list.len slt then @mutableArray.toList out
+  else
+    let (lid, ty) = @list.at slt i
+    let _ =
+      if lid >= 0 && lid < @mutableArray.len remap then
+        let nv = @mutableArray.at remap lid
+        if nv >= 0 then @mutableArray.push out (nv, ty) else ()
+      else ()
+    lvRemapSimdTys remap slt (i + 1) out
+
+fn optimizeOneBodyLiveness :
+  List MirStmt -> Int -> Int -> List (Int, @simd_opt.SimdTy) ->
+  (List MirStmt, Int, Int, List (Int, @simd_opt.SimdTy), @mir_facts.MirParityStats) with { Mut }
+fn optimizeOneBodyLiveness body localsCount retLocal simdLocalTys =
+  let oldCount = if localsCount > 0 then localsCount else 1
+  let c = LvCollect {
+    n = oldCount,
+    defCount = @mir_facts.arrInitInt oldCount 0,
+    useCount = @mir_facts.arrInitInt oldCount 0,
+    nonHeap = @mir_facts.arrInitBool oldCount false,
+    cowOrCallUse = @mir_facts.arrInitBool oldCount false,
+    copiedToOther = @mir_facts.arrInitBool oldCount false,
+    loopTouched = @mir_facts.arrInitBool oldCount false,
+    isLoopIdx = @mir_facts.arrInitBool oldCount false,
+    isSimd = @mir_facts.arrInitBool oldCount false,
+    copySrc = @mir_facts.arrInitInt oldCount (-1)
+  }
+  let _ = lvMarkSimd simdLocalTys 0 c.isSimd
+  let _ = @mir_facts.arrInc c.useCount retLocal
+  let _ = @mir_facts.arrSetBool c.cowOrCallUse retLocal true
+  let _ = lvCollectDefs c body 0 false
+  let alias = @mir_facts.arrInitInt oldCount (-1)
+  let _ = lvBuildAliases c 0 alias
+  let propCount = @ref.new 0
+  let propBody = lvMapStmtLocals alias false body 0 propCount (@mutableArray.new ())
+  let ret1 = lvMapId alias retLocal true propCount
+  let ctx = LvDceCtx {
+    unitLocal = oldCount, sinkDst = oldCount + 1,
+    needsUnitSink = @ref.new 0, droppedPure = @ref.new 0,
+    droppedControl = @ref.new 0, droppedBinds = @ref.new 0
+  }
+  let initLive = @mutableMap.new ()
+  let _ = @mir_facts.intLiveAdd initLive ret1
+  let (dceBody1, _) = lvDceStmts ctx propBody initLive true
+  let (dceBody2, _) =
+    if @ref.get ctx.droppedPure > 0 || @ref.get ctx.droppedControl > 0 then
+      let _ = @ref.set ctx.needsUnitSink 0
+      let initLive2 = @mutableMap.new ()
+      let _ = @mir_facts.intLiveAdd initLive2 ret1
+      lvDceStmts ctx dceBody1 initLive2 true
+    else (dceBody1, @mutableMap.new ())
+  let withSink =
+    if @ref.get ctx.needsUnitSink != 0 then
+      let out = @mutableArray.new ()
+      let _ = @mutableArray.push out (MConstUnit ctx.unitLocal)
+      let _ = lvAppendStmts out dceBody2 0
+      @mutableArray.toList out
+    else dceBody2
+  let capCount = if @ref.get ctx.needsUnitSink != 0 then oldCount + 2 else oldCount
+  let remap = @mir_facts.arrInitInt capCount (-1)
+  let nextId = @ref.new 0
+  let _ = lvMarkUsed remap nextId ret1
+  let _ = lvMarkStmts remap nextId withSink 0
+  let rawNewCount = @ref.get nextId
+  let newCount = if rawNewCount > 0 then rawNewCount else 1
+  let dummyCount = @ref.new 0
+  let finalBody = lvMapStmtLocals remap true withSink 0 dummyCount (@mutableArray.new ())
+  let finalRet = lvMapId remap ret1 false dummyCount
+  let finalSimd = lvRemapSimdTys remap simdLocalTys 0 (@mutableArray.new ())
+  let droppedLocals = if localsCount > newCount then localsCount - newCount else 0
+  let st = @mir_facts.MirParityStats {
+    droppedLocals = droppedLocals,
+    droppedPureStmts = @ref.get ctx.droppedPure,
+    droppedDeadControl = @ref.get ctx.droppedControl,
+    droppedDeadBinds = @ref.get ctx.droppedBinds,
+    droppedDeadReleases = 0,
+    droppedDupReleases = 0,
+    propagatedCopies = @ref.get propCount,
+    fastCtxElided = 0,
+    fnCtxElided = 0,
+    fnEnvElided = 0,
+    closuresDirect = 0,
+    closuresCtxElided = 0,
+    closuresEnvElided = 0
+  }
+  (finalBody, newCount, finalRet, finalSimd, st)
+
+pub fn optimizeMirLivenessProgWithStats : MirProgram -> (MirProgram, @mir_facts.MirParityStats) with { Mut }
+pub fn optimizeMirLivenessProgWithStats prog =
+  let statsAcc = @mir_facts.statsAccNew ()
+  let fnOut = @mutableArray.new ()
+  let _ = lvOptFns prog.functions 0 fnOut statsAcc
+  let clOut = @mutableArray.new ()
+  let _ = lvOptClosures prog.closures 0 clOut statsAcc
+  let outProg = MirProgram {
+    moduleName = prog.moduleName,
+    functions = @mutableArray.toList fnOut,
+    closures = @mutableArray.toList clOut,
+    foreignDecls = prog.foreignDecls,
+    tsForeignDecls = prog.tsForeignDecls,
+    swiftForeignDecls = prog.swiftForeignDecls,
+    kotlinForeignDecls = prog.kotlinForeignDecls,
+    wasmForeignDecls = prog.wasmForeignDecls,
+    exports = prog.exports,
+    cSources = prog.cSources,
+    nativeLibs = prog.nativeLibs,
+    entryFn = prog.entryFn
+  }
+  (outProg, @mir_facts.statsAccRead statsAcc)
+
+fn lvOptFns : List MirFn -> Int -> MutableArray MirFn -> MutableArray Int -> Unit with { Mut }
+fn lvOptFns fns i out stats =
+  if i < 0 || i >= @list.len fns then ()
+  else
+    let f = @list.at fns i
+    let (b2, lc2, rl2, slt2, st) = optimizeOneBodyLiveness f.body f.localsCount f.retLocal f.simdLocalTys
+    let _ = @mir_facts.statsAccAdd stats st
+    let _ = @mutableArray.push out (MirFn {
+      symbol = f.symbol, paramCount = f.paramCount, localsCount = lc2,
+      body = b2, retLocal = rl2, simdLocalTys = slt2
+    })
+    lvOptFns fns (i + 1) out stats
+
+fn lvOptClosures : List MirClosureFn -> Int -> MutableArray MirClosureFn -> MutableArray Int -> Unit with { Mut }
+fn lvOptClosures cs i out stats =
+  if i < 0 || i >= @list.len cs then ()
+  else
+    let c = @list.at cs i
+    let (b2, lc2, rl2, slt2, st) = optimizeOneBodyLiveness c.body c.localsCount c.retLocal c.simdLocalTys
+    let _ = @mir_facts.statsAccAdd stats st
+    let _ = @mutableArray.push out (MirClosureFn {
+      symbol = c.symbol, captureCount = c.captureCount, paramCount = c.paramCount,
+      localsCount = lc2, body = b2, retLocal = rl2, simdLocalTys = slt2
+    })
+    lvOptClosures cs (i + 1) out stats

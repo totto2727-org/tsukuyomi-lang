@@ -398,15 +398,20 @@ pub fn allocObjUninit(size: usize, kind: u32, tag: u32, drop_fn: abi.DropFn) *ab
     return allocObjInner(size, kind, tag, drop_fn, false);
 }
 
-pub fn retainObj(obj: ?*abi.TkyObjHeader) ?*abi.TkyObjHeader {
-    const o = obj orelse return null;
+pub fn retainObjVoid(obj: ?*abi.TkyObjHeader) void {
+    const o = obj orelse return;
     const sh = abi.objMeta(o).shared;
+    if (sh == abi.SHARED_IMMORTAL) return;
     if (sh == abi.SHARED_LOCAL) {
         o.rc += 1;
     } else if (sh == abi.SHARED_ATOMIC) {
         _ = @atomicRmw(u64, &o.rc, .Add, 1, .monotonic);
     }
-    return o;
+}
+
+pub fn retainObj(obj: ?*abi.TkyObjHeader) ?*abi.TkyObjHeader {
+    retainObjVoid(obj);
+    return obj;
 }
 
 pub fn releaseObj(obj: ?*abi.TkyObjHeader) void {
@@ -438,7 +443,7 @@ pub fn isUniqueObj(obj: ?*const abi.TkyObjHeader) bool {
 
 pub fn retain(v: abi.TkyVal) abi.TkyVal {
     if (v.tag == abi.TKY_TAG_OBJ) {
-        _ = retainObj(v.payload.obj);
+        retainObjVoid(v.payload.obj);
     }
     return v;
 }

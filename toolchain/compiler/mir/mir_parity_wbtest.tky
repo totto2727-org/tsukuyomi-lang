@@ -1,0 +1,249 @@
+-- Unit tests for Pass A (backward liveness, copy propagation, dead pure/control/bind
+-- pruning, unit-sink rewrite, SIMD operand liveness, fail-closed preservation, compaction).
+
+fn mpCountOpLvAt : List MirStmt -> Int -> String -> Int
+fn mpCountOpLvAt stmts i target =
+  if i < 0 || i >= @list.len stmts then 0
+  else
+    let s = @list.at stmts i
+    let here =
+      match s with
+        | MConstInt _ _ -> if target == "constInt" then 1 else 0
+        | MConstUnit _ -> if target == "constUnit" then 1 else 0
+        | MAssignCopy _ _ -> if target == "copy" then 1 else 0
+        | MBinary _ _ _ _ -> if target == "binary" then 1 else 0
+        | MCallBuiltin _ _ _ _ -> if target == "builtin" then 1 else 0
+        | MCallBuiltinUnchecked _ _ _ _ -> if target == "unchecked" then 1 else 0
+        | MCallDirect _ _ _ _ -> if target == "callDirect" then 1 else 0
+        | MIf _ _ _ _ _ _ -> if target == "if" then 1 else 0
+        | MSimdShuffle _ _ _ _ _ -> if target == "shuffle" then 1 else 0
+        | MSimdInsertLane _ _ _ _ _ -> if target == "insertLane" then 1 else 0
+        | MSimdReduce _ _ _ _ _ -> if target == "reduce" then 1 else 0
+        | MSimdConvert _ _ _ _ _ _ -> if target == "convert" then 1 else 0
+        | _ -> 0
+    here + mpCountOpLvAt stmts (i + 1) target
+
+fn mpCountOpLv : List MirStmt -> String -> Int
+fn mpCountOpLv stmts target = mpCountOpLvAt stmts 0 target
+
+fn mpWrapOneFn : MirFn -> MirProgram
+fn mpWrapOneFn f =
+  MirProgram {
+    moduleName = "parity_test", functions = [f], closures = [],
+    foreignDecls = [], tsForeignDecls = [], swiftForeignDecls = [],
+    kotlinForeignDecls = [], wasmForeignDecls = [], exports = [],
+    cSources = [], nativeLibs = [], entryFn = f.symbol
+  }
+
+test "liveness_dce propagates copies, drops dead pure stmts and dead if, and compacts locals" =
+  let f = MirFn {
+    symbol = "tky_f", paramCount = 1, localsCount = 10,
+    body = [
+      MConstInt 0 10,
+      MAssignCopy 1 (PLocal 0),
+      MConstInt 2 99,
+      MBinary 3 @syn.OpAdd 2 2,
+      MConstBool 4 true,
+      MIf 4 [MConstInt 5 1] [MConstInt 6 2] 7 5 6,
+      MConstInt 8 42,
+      MAssignCopy 9 (PLocal 1)
+    ],
+    retLocal = 9, simdLocalTys = []
+  }
+  let (out, st) = optimizeMirLivenessProgWithStats (mpWrapOneFn f)
+  let fo = @oracle.expectSome (@list.get out.functions 0)
+  let _ = @test.assertTrue (st.propagatedCopies > 0)
+  let _ = @test.assertTrue (st.droppedPureStmts >= 2)
+  let _ = @test.assertEq st.droppedDeadControl 1
+  let _ = @test.assertTrue (st.droppedLocals >= 6)
+  let _ = @test.assertEq (mpCountOpLv fo.body "if") 0
+  let _ = @test.assertEq (mpCountOpLv fo.body "binary") 0
+  let _ = @test.assertEq (mpCountOpLv fo.body "copy") 0
+  let _ = @test.assertEq (mpCountOpLv fo.body "constInt") 1
+  @test.assertEq fo.localsCount 1
+
+test "liveness_dce keeps side-effecting MIf with unit-sink when dst is dead" =
+  let f = MirFn {
+    symbol = "tky_if_eff", paramCount = 0, localsCount = 6,
+    body = [
+      MConstBool 0 true,
+      MIf 0 [MCallDirect 1 "tky_side_eff" [] ""] [] 2 1 3,
+      MConstInt 4 7
+    ],
+    retLocal = 4, simdLocalTys = []
+  }
+  let (out, _) = optimizeMirLivenessProgWithStats (mpWrapOneFn f)
+  let fo = @oracle.expectSome (@list.get out.functions 0)
+  let _ = @test.assertEq (mpCountOpLv fo.body "if") 1
+  let _ = @test.assertEq (mpCountOpLv fo.body "constUnit") 1
+  @test.assertEq (mpCountOpLv fo.body "constInt") 1
+
+test "liveness_dce preserves div/mod, unchecked builtins, and mutable calls" =
+  let f = MirFn {
+    symbol = "tky_keep_fx", paramCount = 2, localsCount = 8,
+    body = [
+      MConstInt 0 10,
+      MConstInt 1 0,
+      MBinary 2 @syn.OpDiv 0 1,
+      MBinarySafe 3 @syn.OpMod 0 1,
+      MCallBuiltinUnchecked 4 "array.unsafeGet" [0, 1] "",
+      MCallBuiltin 5 "mutableArray.push" [0, 1] "",
+      MCallBuiltin 6 "str.len" [0] "",
+      MConstInt 7 1
+    ],
+    retLocal = 7, simdLocalTys = []
+  }
+  let (out, st) = optimizeMirLivenessProgWithStats (mpWrapOneFn f)
+  let fo = @oracle.expectSome (@list.get out.functions 0)
+  let _ = @test.assertEq (mpCountOpLv fo.body "binary") 1
+  let _ = @test.assertEq (mpCountOpLv fo.body "unchecked") 1
+  let _ = @test.assertEq (mpCountOpLv fo.body "builtin") 1
+  @test.assertEq st.droppedPureStmts 1
+
+test "liveness_dce preserves SIMD operands for shuffle, insertLane, reduce, and convert" =
+  let ty = @simd_opt.mkSimdTy @simd_opt.SeI32 4
+  let f = MirFn {
+    symbol = "tky_simd_lv", paramCount = 0, localsCount = 9,
+    body = [
+      MSimdZero 0 ty,
+      MSimdZero 1 ty,
+      MSimdZero 2 ty,
+      MConstInt 3 5,
+      MSimdShuffle 4 ty 0 1 2,
+      MSimdInsertLane 5 ty 4 1 3,
+      MSimdConvert 6 ty ty @simd_opt.SCvtCast 5 0,
+      MSimdReduce 7 ty @simd_opt.SRedAdd 6 (-1),
+      MConstInt 8 0
+    ],
+    retLocal = 7, simdLocalTys = [(0, ty), (1, ty), (2, ty), (4, ty), (5, ty), (6, ty)]
+  }
+  let (out, st) = optimizeMirLivenessProgWithStats (mpWrapOneFn f)
+  let fo = @oracle.expectSome (@list.get out.functions 0)
+  let _ = @test.assertEq (mpCountOpLv fo.body "shuffle") 1
+  let _ = @test.assertEq (mpCountOpLv fo.body "insertLane") 1
+  let _ = @test.assertEq (mpCountOpLv fo.body "convert") 1
+  let _ = @test.assertEq (mpCountOpLv fo.body "reduce") 1
+  let _ = @test.assertEq st.droppedDeadControl 0
+  @test.assertEq st.droppedLocals 1
+
+fn mpFindIfEvAt : List MirStmt -> Int -> Int
+fn mpFindIfEvAt stmts i =
+  if i < 0 || i >= @list.len stmts then -1
+  else
+    let s = @list.at stmts i
+    match s with
+      | MIf _ _ _ _ _ ev -> ev
+      | _ -> mpFindIfEvAt stmts (i + 1)
+
+fn mpCountRelOfBeforeIfAt : List MirStmt -> Int -> Int -> Int
+fn mpCountRelOfBeforeIfAt stmts i target =
+  if i < 0 || i >= @list.len stmts then 0
+  else
+    let s = @list.at stmts i
+    match s with
+      | MIf _ _ _ _ _ _ -> 0
+      | MRelease id -> (if id == target then 1 else 0) + mpCountRelOfBeforeIfAt stmts (i + 1) target
+      | _ -> mpCountRelOfBeforeIfAt stmts (i + 1) target
+
+test "liveness_dce plus perceus keeps MIf ev alive when else branch is empty" =
+  let f = MirFn {
+    symbol = "tky_if_ev_live", paramCount = 0, localsCount = 6,
+    body = [
+      MConstStr 0 "parent",
+      MConstStr 1 "",
+      MBinary 2 @syn.OpEq 0 1,
+      MAssignCopy 3 (PLocal 0),
+      MIf 2 [MConstStr 4 "."] [] 5 4 3
+    ],
+    retLocal = 5, simdLocalTys = []
+  }
+  let (liveProg, _) = optimizeMirLivenessProgWithStats (mpWrapOneFn f)
+  let relProg = insertPerceusReleases liveProg
+  let fo = @oracle.expectSome (@list.get relProg.functions 0)
+  let evId = mpFindIfEvAt fo.body 0
+  let _ = @test.assertTrue (evId >= 0)
+  @test.assertEq (mpCountRelOfBeforeIfAt fo.body 0 evId) 0
+
+test "liveness_dce preserves MAssignCopy for multi-use COW builtins while propagating single-use and non-heap copies" =
+  let fMultiCow = MirFn {
+    symbol = "tky_cow_multi", paramCount = 0, localsCount = 7,
+    body = [
+      MCallBuiltin 0 "mutableMap.new" [] "",
+      MAssignCopy 1 (PLocal 0),
+      MCallBuiltin 2 "mutableMap.toMap" [1] "",
+      MCallBuiltin 3 "imap.len" [2] "",
+      MAssignCopy 4 (PLocal 0),
+      MCallBuiltin 5 "mutableMap.toMap" [4] "",
+      MMakeBox 6 0 0 [3, 5]
+    ],
+    retLocal = 6, simdLocalTys = []
+  }
+  let (outMulti, _) = optimizeMirLivenessProgWithStats (mpWrapOneFn fMultiCow)
+  let foMulti = @oracle.expectSome (@list.get outMulti.functions 0)
+  let _ = @test.assertEq (mpCountOpLv foMulti.body "copy") 2
+  let fSingleCow = MirFn {
+    symbol = "tky_cow_single", paramCount = 0, localsCount = 3,
+    body = [
+      MCallBuiltin 0 "mutableMap.new" [] "",
+      MAssignCopy 1 (PLocal 0),
+      MCallBuiltin 2 "mutableMap.toMap" [1] ""
+    ],
+    retLocal = 2, simdLocalTys = []
+  }
+  let (outSingle, _) = optimizeMirLivenessProgWithStats (mpWrapOneFn fSingleCow)
+  let foSingle = @oracle.expectSome (@list.get outSingle.functions 0)
+  let _ = @test.assertEq (mpCountOpLv foSingle.body "copy") 0
+  let fLeafBox = MirFn {
+    symbol = "tky_leaf_box", paramCount = 0, localsCount = 6,
+    body = [
+      MConstStr 0 "abc",
+      MAssignCopy 1 (PLocal 0),
+      MBoxGet 2 1 0,
+      MAssignCopy 3 (PLocal 0),
+      MBoxGet 4 3 1,
+      MMakeBox 5 0 0 [2, 4]
+    ],
+    retLocal = 5, simdLocalTys = []
+  }
+  let (outLeaf, _) = optimizeMirLivenessProgWithStats (mpWrapOneFn fLeafBox)
+  let foLeaf = @oracle.expectSome (@list.get outLeaf.functions 0)
+  @test.assertEq (mpCountOpLv foLeaf.body "copy") 0
+
+test "pgo per-package mode does not fold private branch from partial callers (O1-C matchesPrefix)" =
+  let caller = MirFn {
+    symbol = "tky_pub_caller", paramCount = 1, localsCount = 4,
+    body = [
+      MAssignCopy 0 (PParam 0),
+      MCallBuiltin 1 "str.len" [0] "",
+      MCallDirect 2 "tky_priv_matches_prefix" [0, 1] "",
+      MAssignCopy 3 (PLocal 2)
+    ],
+    retLocal = 3, simdLocalTys = []
+  }
+  let callee = MirFn {
+    symbol = "tky_priv_matches_prefix", paramCount = 2, localsCount = 8,
+    body = [
+      MAssignCopy 0 (PParam 0),
+      MAssignCopy 1 (PParam 1),
+      MConstInt 2 0,
+      MBinary 3 @syn.OpLt 1 2,
+      MIf 3 [MConstInt 4 0] [MAssignCopy 5 (PLocal 1)] 6 4 5,
+      MAssignCopy 7 (PLocal 6)
+    ],
+    retLocal = 7, simdLocalTys = []
+  }
+  let prog = MirProgram {
+    moduleName = "o1c_pgo", functions = [caller, callee], closures = [],
+    foreignDecls = [], tsForeignDecls = [], swiftForeignDecls = [],
+    kotlinForeignDecls = [], wasmForeignDecls = [],
+    exports = [MirExport { pkgPath = "m", fnName = "caller", cSymbol = "tky_pub_caller", paramCount = 1 }],
+    cSources = [], nativeLibs = [], entryFn = "tky_pub_caller"
+  }
+  let proofs = @mutableMap.new ()
+  let _ = @mutableMap.set proofs "tky_priv_matches_prefix" (@mir_facts.emptyFnProofMeta ())
+  let pkgOpt = optimizeMirWithProofsMode prog proofs [] false
+  let pkgCallee = @oracle.expectSome (@list.get pkgOpt.functions 1)
+  let _ = @test.assertEq (mpCountOpLv pkgCallee.body "if") 1
+  let wholeOpt = optimizeMirWithProofsMode prog proofs [] true
+  let wholeCallee = @oracle.expectSome (@list.get wholeOpt.functions 1)
+  @test.assertEq (mpCountOpLv wholeCallee.body "if") 0

@@ -116,6 +116,9 @@ fn emitCodegenOptMacrosC out =
   let _ = wl out "#define TKY_F32_IS_NAN(x) tky_f32_is_nan(x)"
   let _ = wl out "#define TKY_F32_IS_INF(x) tky_f32_is_inf(x)"
   let _ = wl out "#define TKY_F32_IS_FINITE(x) tky_f32_is_finite(x)"
+  let _ = wl out "#endif"
+  let _ = wl out "#ifndef TKY_HAS_RETAIN_OBJ_VOID"
+  let _ = wl out "static inline __attribute__((unused)) void tky_retain_obj_void(TkyObjHeader* obj) { (void)tky_retain_obj(obj); }"
   wl out "#endif\n"
 
 fn fastRoObjArg : FastCEmitter -> List Int -> Int -> String
@@ -362,6 +365,7 @@ fn canMusttailFastC e callee =
   not e.needsCleanup &&
   not e.fm.fallible &&
   not callee.fallible &&
+  e.fm.needsCtx == callee.needsCtx &&
   valTyEqC callee.retTy e.fm.retTy &&
   paramTysExactMatchC callee.paramTys e.fm.paramTys
 
@@ -436,12 +440,17 @@ fn formatFastValArray e xs i n b =
     let _ = w b (fastArgAs e xs i @mir.MvVal)
     formatFastValArray e xs (i + 1) n b
 
-fn formatFastTypedArgs : FastCEmitter -> List Int -> List @mir.MirValTy -> Int -> Int -> MutableBuffer -> String with { Mut }
-fn formatFastTypedArgs e args ptys i n b =
+fn formatFastTypedArgs : FastCEmitter -> List Int -> List @mir.MirValTy -> Int -> Int -> Bool -> MutableBuffer -> String with { Mut }
+fn formatFastTypedArgs e args ptys i n hadAny b =
   if i >= n then @mutableBuffer.toString b
   else
-    let _ = w b (", " ++ fastArgAs e args i (mirListItem ptys i))
-    formatFastTypedArgs e args ptys (i + 1) n b
+    let sep = if hadAny then ", " else ""
+    let _ = w b (sep ++ fastArgAs e args i (mirListItem ptys i))
+    formatFastTypedArgs e args ptys (i + 1) n true b
+
+fn formatFastCallArgListC : Bool -> String -> String
+fn formatFastCallArgListC needsCtx args =
+  if needsCtx then "ctx" ++ args else args
 
 fn emitFastBinary : FastCEmitter -> String -> Int -> @syn.BinOp -> Int -> Int -> Bool -> Unit with { Mut }
 fn emitFastBinary e ind dst op lhs rhs isSafe =
@@ -841,8 +850,9 @@ fn findTrailingCallIdx stmts i n =
 fn emitFastCallDirect : FastCEmitter -> String -> Int -> String -> List Int -> Bool -> Unit with { Mut }
 fn emitFastCallDirect e ind dst sym args skipCancel =
   let callee = @mutableMap.getOr e.fastFns sym (dummyFastMetaC ())
-  let argStr = formatFastTypedArgs e args callee.paramTys 0 (@list.len args) (@mutableBuffer.new ())
-  let callExpr = sym ++ "_fast(ctx" ++ argStr ++ ")"
+  let argStr = formatFastTypedArgs e args callee.paramTys 0 (@list.len args) callee.needsCtx (@mutableBuffer.new ())
+  let callExpr = sym ++ "_fast(" ++ formatFastCallArgListC callee.needsCtx argStr ++ ")"
+  let doCancel = callee.needsCtx && not skipCancel
   if callee.fallible then
     let result = "_result_" ++ @int.toString (freshFastId e)
     let _ = wl e.out (ind ++ "TkyFastResult " ++ result ++ " = " ++ callExpr ++ ";")
@@ -853,7 +863,7 @@ fn emitFastCallDirect e ind dst sym args skipCancel =
       | @mir.MvUnit ->
         let _ = wl e.out (ind ++ callExpr ++ ";")
         let _ =
-          if not skipCancel then
+          if doCancel then
             wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { " ++ fastCancelReturnStmt e ++ " }")
           else ()
         emitFastAssign e ind dst "0" @mir.MvUnit
@@ -861,7 +871,7 @@ fn emitFastCallDirect e ind dst sym args skipCancel =
         let id = @int.toString (freshFastId e)
         let _ = wl e.out (ind ++ valTyC callee.retTy ++ " _fr_" ++ id ++ " = " ++ callExpr ++ ";")
         let _ =
-          if not skipCancel then
+          if doCancel then
             match callee.retTy with
               | @mir.MvObj -> wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release_obj(_fr_" ++ id ++ "); " ++ fastCancelReturnStmt e ++ " }")
               | @mir.MvVal -> wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release(_fr_" ++ id ++ "); " ++ fastCancelReturnStmt e ++ " }")
@@ -1040,8 +1050,8 @@ fn emitFastStmtsTail e stmts targetLocal ind =
               let _ = wl e.out (ind ++ "}")
               true
             else if not e.needsCleanup && valTyEqC callee.retTy e.fm.retTy then
-              let argStr = formatFastTypedArgs e args callee.paramTys 0 (@list.len args) (@mutableBuffer.new ())
-              let callExpr = sym ++ "_fast(ctx" ++ argStr ++ ")"
+              let argStr = formatFastTypedArgs e args callee.paramTys 0 (@list.len args) callee.needsCtx (@mutableBuffer.new ())
+              let callExpr = sym ++ "_fast(" ++ formatFastCallArgListC callee.needsCtx argStr ++ ")"
               let useMusttail = canMusttailFastC e callee
               match callee.retTy with
                 | @mir.MvUnit ->
@@ -1234,15 +1244,25 @@ fn emitFastStmt e stmt ind =
       let _ = emitFastNumOrSimdC e ind stmt
       ()
 
-fn emitFastFnParams : MutableBuffer -> List @mir.MirValTy -> Int -> Int -> Unit with { Mut }
-fn emitFastFnParams b ptys i n =
+fn emitFastFnParams : MutableBuffer -> List @mir.MirValTy -> Int -> Int -> Bool -> Unit with { Mut }
+fn emitFastFnParams b ptys i n hadAny =
   if i >= n then ()
   else
-    let _ = w b (", " ++ valTyC (mirListItem ptys i) ++ " arg_" ++ @int.toString i)
-    emitFastFnParams b ptys (i + 1) n
+    let sep = if hadAny then ", " else ""
+    let _ = w b (sep ++ valTyC (mirListItem ptys i) ++ " arg_" ++ @int.toString i)
+    emitFastFnParams b ptys (i + 1) n true
 
-fn emitFastFnParamsDef : MutableBuffer -> List @mir.MirValTy -> List Bool -> Bool -> Int -> Int -> Unit with { Mut }
-fn emitFastFnParamsDef b ptys inv allowObjRestrict i n =
+fn emitFastFnParamListC : MutableBuffer -> Bool -> List @mir.MirValTy -> Unit with { Mut }
+fn emitFastFnParamListC b needsCtx ptys =
+  let n = @list.len ptys
+  if needsCtx then
+    let _ = w b "TkyFiberCtx* ctx"
+    emitFastFnParams b ptys 0 n true
+  else if n == 0 then w b "void"
+  else emitFastFnParams b ptys 0 n false
+
+fn emitFastFnParamsDef : MutableBuffer -> List @mir.MirValTy -> List Bool -> Bool -> Int -> Int -> Bool -> Unit with { Mut }
+fn emitFastFnParamsDef b ptys inv allowObjRestrict i n hadAny =
   if i >= n then ()
   else
     let pty = mirListItem ptys i
@@ -1251,8 +1271,18 @@ fn emitFastFnParamsDef b ptys inv allowObjRestrict i n =
         | @mir.MvObj -> true
         | _ -> false
     let r = if allowObjRestrict && isObj && boolAtFalse inv i then " restrict" else ""
-    let _ = w b (", " ++ valTyC pty ++ r ++ " arg_" ++ @int.toString i)
-    emitFastFnParamsDef b ptys inv allowObjRestrict (i + 1) n
+    let sep = if hadAny then ", " else ""
+    let _ = w b (sep ++ valTyC pty ++ r ++ " arg_" ++ @int.toString i)
+    emitFastFnParamsDef b ptys inv allowObjRestrict (i + 1) n true
+
+fn emitFastFnParamListDefC : MutableBuffer -> Bool -> List @mir.MirValTy -> List Bool -> Bool -> Unit with { Mut }
+fn emitFastFnParamListDefC b needsCtx ptys inv allowObjRestrict =
+  let n = @list.len ptys
+  if needsCtx then
+    let _ = w b "TkyFiberCtx* restrict ctx"
+    emitFastFnParamsDef b ptys inv allowObjRestrict 0 n true
+  else if n == 0 then w b "void"
+  else emitFastFnParamsDef b ptys inv allowObjRestrict 0 n false
 
 fn emitFastLocalDecls : MutableBuffer -> List @mir.MirValTy -> List Int -> Int -> Int -> Unit with { Mut }
 fn emitFastLocalDecls b ltys bp i n =
@@ -1278,7 +1308,7 @@ fn emitFastEntryRetains b varObj i n =
   else
     let _ =
       if mirListItem varObj i then
-        wl b ("    tky_retain_obj(arg_" ++ @int.toString i ++ ");")
+        wl b ("    tky_retain_obj_void(arg_" ++ @int.toString i ++ ");")
       else ()
     emitFastEntryRetains b varObj (i + 1) n
 
@@ -1313,8 +1343,8 @@ fn emitFastFwdDeclsWithScope b fastFns fns lo hi isExtern =
     if @mutableMap.has fastFns f.symbol then
       let fm = @mutableMap.getOr fastFns f.symbol (dummyFastMetaC ())
       let qual = if isExtern then "" else "static "
-      let _ = w b (qual ++ fastReturnTypeC fm ++ " " ++ f.symbol ++ "_fast(TkyFiberCtx* ctx")
-      let _ = emitFastFnParams b fm.paramTys 0 (@list.len fm.paramTys)
+      let _ = w b (qual ++ fastReturnTypeC fm ++ " " ++ f.symbol ++ "_fast(")
+      let _ = emitFastFnParamListC b fm.needsCtx fm.paramTys
       wl b ");"
     else ()
   else
@@ -1333,8 +1363,8 @@ fn emitFastWrapper out f fm =
   let _ = wl out ", TkyOutcome* restrict out) {"
   let _ = wl out "    (void)env;"
   let argsBuf = @mutableBuffer.new ()
-  let _ = emitWrapperUnboxedArgs argsBuf fm.paramTys 0 (@list.len fm.paramTys)
-  let callExpr = f.symbol ++ "_fast(ctx" ++ @mutableBuffer.toString argsBuf ++ ")"
+  let _ = emitWrapperUnboxedArgs argsBuf fm.paramTys 0 (@list.len fm.paramTys) fm.needsCtx
+  let callExpr = f.symbol ++ "_fast(" ++ formatFastCallArgListC fm.needsCtx (@mutableBuffer.toString argsBuf) ++ ")"
   let _ =
     if fm.fallible then
       wl out ("    TkyStatus status = tky_fast_unpack(" ++ callExpr ++ ", out);")
@@ -1342,25 +1372,28 @@ fn emitFastWrapper out f fm =
       match fm.retTy with
         | @mir.MvUnit ->
           let _ = wl out ("    " ++ callExpr ++ ";")
-          let _ = wl out "    if (__builtin_expect(ctx->fuel < 0, 0)) { return TKY_DONE_CANCELLED; }"
+          let _ = if fm.needsCtx then wl out "    if (__builtin_expect(ctx->fuel < 0, 0)) { return TKY_DONE_CANCELLED; }" else ()
           wl out "    out->value = tky_unit();"
         | _ ->
           let _ = wl out ("    " ++ valTyC fm.retTy ++ " _r = " ++ callExpr ++ ";")
           let _ =
-            match fm.retTy with
-              | @mir.MvObj -> wl out "    if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release_obj(_r); return TKY_DONE_CANCELLED; }"
-              | @mir.MvVal -> wl out "    if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release(_r); return TKY_DONE_CANCELLED; }"
-              | _ -> wl out "    if (__builtin_expect(ctx->fuel < 0, 0)) { return TKY_DONE_CANCELLED; }"
+            if fm.needsCtx then
+              match fm.retTy with
+                | @mir.MvObj -> wl out "    if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release_obj(_r); return TKY_DONE_CANCELLED; }"
+                | @mir.MvVal -> wl out "    if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release(_r); return TKY_DONE_CANCELLED; }"
+                | _ -> wl out "    if (__builtin_expect(ctx->fuel < 0, 0)) { return TKY_DONE_CANCELLED; }"
+            else ()
           wl out ("    out->value = " ++ convertExprC "_r" fm.retTy @mir.MvVal ++ ";")
   let _ = if fm.fallible then wl out "    return status;" else wl out "    return TKY_DONE_OK;"
   wl out "}\n"
 
-fn emitWrapperUnboxedArgs : MutableBuffer -> List @mir.MirValTy -> Int -> Int -> Unit with { Mut }
-fn emitWrapperUnboxedArgs b ptys i n =
+fn emitWrapperUnboxedArgs : MutableBuffer -> List @mir.MirValTy -> Int -> Int -> Bool -> Unit with { Mut }
+fn emitWrapperUnboxedArgs b ptys i n hadAny =
   if i >= n then ()
   else
-    let _ = w b (", " ++ convertExprC ("arg_" ++ @int.toString i) @mir.MvVal (mirListItem ptys i))
-    emitWrapperUnboxedArgs b ptys (i + 1) n
+    let sep = if hadAny then ", " else ""
+    let _ = w b (sep ++ convertExprC ("arg_" ++ @int.toString i) @mir.MvVal (mirListItem ptys i))
+    emitWrapperUnboxedArgs b ptys (i + 1) n true
 
 fn emitOneFastFn : MutableBuffer -> Ref -> MutableMap String @mir.MirFnFastMeta -> CLitPool -> @mir.MirFn -> @mir.MirFnFastMeta -> Bool -> Unit with { Mut }
 fn emitOneFastFn out nextLabel fastFns lits f fm isExtern =
@@ -1391,8 +1424,8 @@ fn emitOneFastFn out nextLabel fastFns lits f fm isExtern =
   let hasCleanupJump = @str.contains bodyStr "goto cleanup;"
   let hasTailResetJump = @str.contains bodyStr "goto tky_tail_reset;"
   let qual = (if isCold then "TKY_COLD " else "") ++ (if isExtern then "" else "static ")
-  let _ = w out (qual ++ fastReturnTypeC fm ++ " " ++ f.symbol ++ "_fast(TkyFiberCtx* restrict ctx")
-  let _ = emitFastFnParamsDef out fm.paramTys fm.invariantObjParams allowObjRestrict 0 (@list.len fm.paramTys)
+  let _ = w out (qual ++ fastReturnTypeC fm ++ " " ++ f.symbol ++ "_fast(")
+  let _ = emitFastFnParamListDefC out fm.needsCtx fm.paramTys fm.invariantObjParams allowObjRestrict
   let _ = wl out ") {"
   let _ = emitFastParamVoids out 0 (@list.len fm.paramTys)
   let _ = emitRoObjAliases out roParams bodyStr 0 (@list.len fm.paramTys)

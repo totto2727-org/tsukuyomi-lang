@@ -1,0 +1,105 @@
+-- Unit tests for mir_parity: Pass B dead/dup MRelease pruning, capture protection,
+-- computeFastNeedsCtx, and analyzeMirUnitAbi (internal slow & non-escaping closures).
+
+fn mpCountReleases : List @mir.MirStmt -> Int -> Int -> Int
+fn mpCountReleases stmts i acc =
+  if i < 0 || i >= @list.len stmts then acc
+  else
+    let next =
+      match @list.at stmts i with
+        | @mir.MRelease _ -> acc + 1
+        | _ -> acc
+    mpCountReleases stmts (i + 1) next
+
+fn mpMkFast : String -> Bool -> @mir.MirFnFastMeta
+fn mpMkFast sym needsCtx =
+  @mir.MirFnFastMeta {
+    fallible = false, needsCtx = needsCtx, symbol = sym,
+    paramTys = [@mir.MvInt], retTy = @mir.MvInt, localTys = [@mir.MvInt],
+    invariantObjParams = [false], borrowedParam = [-1]
+  }
+
+test "release_prune drops scalar, undef, SIMD, and duplicate MRelease while protecting live closure caps" =
+  let ty = @simd_opt.mkSimdTy @simd_opt.SeI32 4
+  let f = @mir.MirFn {
+    symbol = "tky_rp", paramCount = 0, localsCount = 6,
+    body = [
+      @mir.MConstInt 0 42,
+      @mir.MRelease 0,
+      @mir.MRelease 1,
+      @mir.MSimdZero 2 ty,
+      @mir.MRelease 2,
+      @mir.MConstStr 3 "hello",
+      @mir.MMakeClosure 4 "tky_clos_0" [3],
+      @mir.MRelease 3,
+      @mir.MCallClosure 5 4 [] "",
+      @mir.MRelease 5,
+      @mir.MRelease 5
+    ],
+    retLocal = 0, simdLocalTys = [(2, ty)]
+  }
+  let prog = @mir.MirProgram {
+    moduleName = "rp", functions = [f], closures = [],
+    foreignDecls = [], tsForeignDecls = [], swiftForeignDecls = [],
+    kotlinForeignDecls = [], wasmForeignDecls = [], exports = [],
+    cSources = [], nativeLibs = [], entryFn = "tky_rp"
+  }
+  let (out, st) = pruneDeadReleasesProgWithStats prog (@mutableMap.new ())
+  let fo = @oracle.expectSome (@list.get out.functions 0)
+  let _ = @test.assertEq st.droppedDeadReleases 3
+  let _ = @test.assertEq st.droppedDupReleases 1
+  @test.assertEq (mpCountReleases fo.body 0 0) 1
+
+test "computeFastNeedsCtx elides ctx for internal pure fast fns and keeps ctx for safepoint/export/ctx-callee" =
+  let pure = @mir.MirFn { symbol = "tky_pure", paramCount = 1, localsCount = 1, body = [@mir.MConstInt 0 1], retLocal = 0, simdLocalTys = [] }
+  let safe = @mir.MirFn { symbol = "tky_safe", paramCount = 1, localsCount = 1, body = [@mir.MSafepoint, @mir.MConstInt 0 2], retLocal = 0, simdLocalTys = [] }
+  let caller = @mir.MirFn { symbol = "tky_caller", paramCount = 1, localsCount = 1, body = [@mir.MCallDirect 0 "tky_safe" [0] ""], retLocal = 0, simdLocalTys = [] }
+  let exp = @mir.MirFn { symbol = "tky_exp", paramCount = 1, localsCount = 1, body = [@mir.MConstInt 0 3], retLocal = 0, simdLocalTys = [] }
+  let fastFns = @mutableMap.new ()
+  let _ = @mutableMap.set fastFns "tky_pure" (mpMkFast "tky_pure" true)
+  let _ = @mutableMap.set fastFns "tky_safe" (mpMkFast "tky_safe" true)
+  let _ = @mutableMap.set fastFns "tky_caller" (mpMkFast "tky_caller" true)
+  let _ = @mutableMap.set fastFns "tky_exp" (mpMkFast "tky_exp" true)
+  let internal = @mutableMap.new ()
+  let _ = @mutableMap.set internal "tky_pure" 1
+  let _ = @mutableMap.set internal "tky_safe" 1
+  let _ = @mutableMap.set internal "tky_caller" 1
+  let elided = computeFastNeedsCtx [pure, safe, caller, exp] internal fastFns
+  let _ = @test.assertEq elided 1
+  let _ = @test.assertEq (@mutableMap.getOr fastFns "tky_pure" (mpMkFast "" true)).needsCtx false
+  let _ = @test.assertEq (@mutableMap.getOr fastFns "tky_safe" (mpMkFast "" true)).needsCtx true
+  let _ = @test.assertEq (@mutableMap.getOr fastFns "tky_caller" (mpMkFast "" true)).needsCtx true
+  @test.assertEq (@mutableMap.getOr fastFns "tky_exp" (mpMkFast "" true)).needsCtx true
+
+test "analyzeMirUnitAbi slims internal slow fns, keeps boxed self-tail ctx, and handles direct vs escaping closures" =
+  let leaf = @mir.MirFn { symbol = "tky_leaf", paramCount = 0, localsCount = 1, body = [@mir.MConstInt 0 1], retLocal = 0, simdLocalTys = [] }
+  let selfTail = @mir.MirFn { symbol = "tky_tail", paramCount = 1, localsCount = 2, body = [@mir.MAssignCopy 0 (@mir.PParam 0), @mir.MCallDirect 1 "tky_tail" [0] ""], retLocal = 1, simdLocalTys = [] }
+  let cDirect = @mir.MirClosureFn { symbol = "tky_c_direct", captureCount = 0, paramCount = 1, localsCount = 1, body = [@mir.MConstInt 0 9], retLocal = 0, simdLocalTys = [] }
+  let cEsc = @mir.MirClosureFn { symbol = "tky_c_esc", captureCount = 0, paramCount = 1, localsCount = 1, body = [@mir.MConstInt 0 8], retLocal = 0, simdLocalTys = [] }
+  let entry = @mir.MirFn {
+    symbol = "tky_entry", paramCount = 0, localsCount = 5,
+    body = [
+      @mir.MCallDirect 0 "tky_leaf" [] "",
+      @mir.MCallDirect 1 "tky_tail" [0] "",
+      @mir.MMakeClosure 2 "tky_c_direct" [],
+      @mir.MCallClosure 3 2 [0] "",
+      @mir.MMakeClosure 4 "tky_c_esc" []
+    ],
+    retLocal = 4, simdLocalTys = []
+  }
+  let an = analyzeMirUnitAbi [entry, leaf, selfTail] [cDirect, cEsc] [] "tky_entry" (@mutableMap.new ()) false
+  let aLeaf = @mutableMap.getOr an.fnAbis "tky_leaf" (defaultFnAbi "tky_leaf")
+  let aTail = @mutableMap.getOr an.fnAbis "tky_tail" (defaultFnAbi "tky_tail")
+  let aEntry = @mutableMap.getOr an.fnAbis "tky_entry" (defaultFnAbi "tky_entry")
+  let aDir = @mutableMap.getOr an.closureAbis "tky_c_direct" (defaultClosureAbi "tky_c_direct")
+  let aEsc = @mutableMap.getOr an.closureAbis "tky_c_esc" (defaultClosureAbi "tky_c_esc")
+  let _ = @test.assertTrue (aLeaf.isInternal && not aLeaf.needsCtx && not aLeaf.needsEnv)
+  let _ = @test.assertTrue (aTail.isInternal && aTail.needsCtx && not aTail.needsEnv)
+  let _ = @test.assertTrue (not aEntry.isInternal && aEntry.needsCtx && aEntry.needsEnv)
+  let _ = @test.assertTrue (aDir.isDirect && not aDir.needsCtx && not aDir.needsEnv)
+  let _ = @test.assertTrue (not aEsc.isDirect && aEsc.needsCtx && aEsc.needsEnv)
+  -- isExtern == true must be strictly fail-closed.
+  let anExt = analyzeMirUnitAbi [entry, leaf, selfTail] [cDirect, cEsc] [] "tky_entry" (@mutableMap.new ()) true
+  let _ = @test.assertEq anExt.fnCtxElided 0
+  let _ = @test.assertEq anExt.fnEnvElided 0
+  @test.assertEq anExt.closuresDirect 0
