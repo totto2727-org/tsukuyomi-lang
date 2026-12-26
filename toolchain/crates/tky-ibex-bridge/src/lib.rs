@@ -23,6 +23,8 @@ const TKY_TAG_UNIT: u32 = 0;
 const TKY_TAG_INT: u32 = 1;
 const TKY_TAG_BOOL: u32 = 2;
 const TKY_TAG_OBJ: u32 = 3;
+const TKY_OBJ_META_BYTES: usize = 16;
+const TKY_SHARED_IMMORTAL: u8 = 2;
 
 const TKY_OBJ_SLAB: u32 = 7;
 const TKY_OBJ_ERROR: u32 = 8;
@@ -153,10 +155,17 @@ fn tky_bool(b: bool) -> TkyVal {
     }
 }
 
+unsafe fn tky_obj_is_immortal(obj: *const TkyObjHeader) -> bool {
+    unsafe { *obj.cast::<u8>().sub(TKY_OBJ_META_BYTES) == TKY_SHARED_IMMORTAL }
+}
+
 unsafe fn tky_retain(v: TkyVal) -> TkyVal {
     if v.tag == TKY_TAG_OBJ {
         let obj = unsafe { v.payload.obj };
         if !obj.is_null() {
+            if unsafe { tky_obj_is_immortal(obj) } {
+                return v;
+            }
             let rc_ptr =
                 unsafe { core::ptr::addr_of!((*obj).rc) } as *const core::sync::atomic::AtomicU64;
             unsafe { (*rc_ptr).fetch_add(1, core::sync::atomic::Ordering::Relaxed) };
@@ -169,6 +178,9 @@ unsafe fn tky_release(v: TkyVal) {
     if v.tag == TKY_TAG_OBJ {
         let obj = unsafe { v.payload.obj };
         if !obj.is_null() {
+            if unsafe { tky_obj_is_immortal(obj) } {
+                return;
+            }
             let rc_ptr =
                 unsafe { core::ptr::addr_of!((*obj).rc) } as *const core::sync::atomic::AtomicU64;
             if unsafe { (*rc_ptr).fetch_sub(1, core::sync::atomic::Ordering::AcqRel) } == 1 {
@@ -1066,6 +1078,42 @@ mod tests {
             assert_eq!(tky_live_allocations(), before + 1);
             tky_release(out.value);
             assert_eq!(tky_live_allocations(), before);
+        }
+    }
+
+    #[test]
+    fn retain_and_release_skip_immortal_objects() {
+        #[repr(C)]
+        struct ImmortalFixture {
+            meta: [u8; TKY_OBJ_META_BYTES],
+            hdr: TkyObjHeader,
+        }
+        assert_eq!(
+            core::mem::offset_of!(ImmortalFixture, hdr),
+            TKY_OBJ_META_BYTES
+        );
+        let mut fixture = ImmortalFixture {
+            meta: [TKY_SHARED_IMMORTAL, 0, TKY_OBJ_META_BYTES as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            hdr: TkyObjHeader {
+                rc: 1,
+                kind: 0,
+                tag: 0,
+                drop_fn: core::ptr::null(),
+            },
+        };
+        let val = TkyVal {
+            tag: TKY_TAG_OBJ,
+            pad: 0,
+            payload: TkyValPayload {
+                obj: core::ptr::addr_of_mut!(fixture.hdr),
+            },
+        };
+        unsafe {
+            let retained = tky_retain(val);
+            assert_eq!(retained.payload.obj, core::ptr::addr_of_mut!(fixture.hdr));
+            assert_eq!(fixture.hdr.rc, 1);
+            tky_release(val);
+            assert_eq!(fixture.hdr.rc, 1);
         }
     }
 }
