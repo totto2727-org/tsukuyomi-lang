@@ -267,6 +267,8 @@ stdenv.mkDerivation {
 
     install -Dm0644 ${./scripts/rolldown.config.mjs} "$share/scripts/rolldown.config.mjs"
     install -Dm0644 compiler/app_cli/webext_bundler.mjs "$share/compiler/app_cli/webext_bundler.mjs"
+    install -Dm0644 ${../LICENSE} "$out/share/licenses/tsukuyomi/LICENSE"
+    install -Dm0644 ${../THIRD_PARTY_NOTICES} "$out/share/licenses/tsukuyomi/THIRD_PARTY_NOTICES"
     cp -r std/. "$share/std/"
     cp -r bridges/. "$share/bridges/"
     if [ -f "$stage_dir/wasm/tky.wasm" ]; then

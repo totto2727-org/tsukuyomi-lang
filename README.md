@@ -214,6 +214,8 @@ For repository layout, contributor workflows, `bash scripts/dev.sh ci`, and arch
 
 ## License
 
-MIT
+Tsukuyomi is licensed under the [MIT License](LICENSE) (`Copyright (c) 2026 totto2727`).
+
+Third-party licenses and attribution notices for statically linked runtime bridges, WebAssembly components, embedded sources, and bundled toolchain binaries are listed in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
 
 _This README was generated from the [write-readme skill](https://github.com/totto2727-org/agent/blob/main/plugins/totto2727-documentation/skills/write-readme/SKILL.md) and [README template](https://github.com/totto2727-org/agent/blob/main/plugins/totto2727-documentation/skills/write-readme/assets/template.md.jinja)._
