@@ -1260,7 +1260,6 @@ impl.Bind(ref.component("std_p2_services")) {
         impl.file("toolchain/std/random/p2c_pbt_oracle_test.tky", "random conformance tests"),
         impl.file("toolchain/std/http/ssg_test.tky", "HTTP route enumeration and deterministic export"),
         impl.file("toolchain/std/http/ssg_e2e_test.tky", "E2E coverage for HTTP route enumeration and deterministic export"),
-        impl.file("toolchain/std/http_native/transport_test.tky", "Native TLS loopback and proxy behavior"),
         impl.file("toolchain/std/http_native/transport_e2e_test.tky", "E2E coverage for Native TLS loopback and proxy behavior"),
         impl.file("toolchain/std/http/http_server_test.tky", "@http unit tests"),
         impl.file("toolchain/std/http/typed_api_test.tky", "@http typed endpoint and OpenAPI tests"),
