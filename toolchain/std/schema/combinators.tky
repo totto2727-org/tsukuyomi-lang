@@ -1,0 +1,1617 @@
+-- Bidirectional value-level Schema combinators (@schema).
+-- Exposes exactly 9 combinators:
+--   fieldAliases, variantAliases, renameTag, adjacentTag, untagged,
+--   allowUnknownFields, rejectUnknownFields, overrideField, overrideVariant.
+
+-- ---- Shared JSON Schema & Path Helpers ----
+
+fn mapHasBool : Map String @json.JsonValue -> String -> Bool -> Bool
+fn mapHasBool m key expected =
+  match @map.getOpt m key with
+    | @option.Some (@json.JBool b) -> b == expected
+    | _ -> false
+
+fn jsonSchemaObjProps : @json.JsonValue -> @option.Option (Map String @json.JsonValue)
+fn jsonSchemaObjProps js =
+  match js with
+    | @json.JObject m ->
+      match @map.getOpt m "properties" with
+        | @option.Some (@json.JObject props) -> @option.Some props
+        | _ -> @option.None
+    | _ -> @option.None
+
+fn jsonSchemaAllowsUnknown : @json.JsonValue -> Bool
+fn jsonSchemaAllowsUnknown js =
+  match js with
+    | @json.JObject m -> mapHasBool m "additionalProperties" true
+    | _ -> false
+
+fn jsonSchemaRejectsUnknown : @json.JsonValue -> Bool
+fn jsonSchemaRejectsUnknown js =
+  match js with
+    | @json.JObject m -> mapHasBool m "additionalProperties" false
+    | _ -> false
+
+fn jsonSchemaUnionBranches : @json.JsonValue -> (String, @option.Option (Array @json.JsonValue))
+fn jsonSchemaUnionBranches js =
+  match js with
+    | @json.JObject m ->
+      match @map.getOpt m "anyOf" with
+        | @option.Some (@json.JArray arr) -> ("anyOf", @option.Some arr)
+        | _ ->
+          match @map.getOpt m "oneOf" with
+            | @option.Some (@json.JArray arr) -> ("oneOf", @option.Some arr)
+            | _ -> ("", @option.None)
+    | _ -> ("", @option.None)
+
+fn jsonSchemaEnumStrings : @json.JsonValue -> @option.Option (Array String)
+fn jsonSchemaEnumStrings js =
+  match js with
+    | @json.JObject m ->
+      match @map.getOpt m "enum" with
+        | @option.Some (@json.JArray arr) ->
+          let res = @mut.withLocalMut (\() ->
+            let out = @mutableArray.new ()
+            let ok = collectEnumStrsLoop arr 0 (@array.len arr) out
+            if ok then @option.Some (@mutableArray.toArray out) else @option.None)
+          res
+        | _ -> @option.None
+    | _ -> @option.None
+
+fn collectEnumStrsLoop : Array @json.JsonValue -> Int -> Int -> MutableArray String -> Bool with { Mut }
+fn collectEnumStrsLoop arr i n out =
+  if i < 0 || i >= n || i >= @array.len arr then true
+  else
+    match @array.at arr i with
+      | @json.JString s ->
+        let _ = @mutableArray.push out s
+        collectEnumStrsLoop arr (i + 1) n out
+      | _ -> false
+
+fn findConstPropLoop : Map String @json.JsonValue -> List String -> Int -> Int -> (String, String)
+fn findConstPropLoop props ks i n =
+  if i < 0 || i >= n || i >= @list.len ks then ("", "")
+  else
+    let k = @list.at ks i
+    match @map.getOpt props k with
+      | @option.Some (@json.JObject km) ->
+        match @map.getOpt km "const" with
+          | @option.Some (@json.JString v) -> (k, v)
+          | _ -> findConstPropLoop props ks (i + 1) n
+      | _ -> findConstPropLoop props ks (i + 1) n
+
+fn branchConstTag : @json.JsonValue -> (String, String)
+fn branchConstTag branchJs =
+  match jsonSchemaObjProps branchJs with
+    | @option.Some props ->
+      if @map.has props "_tag" then
+        match @map.getOpt props "_tag" with
+          | @option.Some (@json.JObject km) ->
+            match @map.getOpt km "const" with
+              | @option.Some (@json.JString v) -> ("_tag", v)
+              | _ -> findConstPropLoop props (@map.keys props) 0 (@list.len (@map.keys props))
+          | _ -> findConstPropLoop props (@map.keys props) 0 (@list.len (@map.keys props))
+      else
+        let ks = @map.keys props
+        findConstPropLoop props ks 0 (@list.len ks)
+    | @option.None -> ("", "")
+
+fn detectTagKeyFromBranches : Array @json.JsonValue -> Int -> Int -> String
+fn detectTagKeyFromBranches arr i n =
+  if i < 0 || i >= n || i >= @array.len arr then ""
+  else
+    let (k, _) = branchConstTag (@array.at arr i)
+    if k != "" then k else detectTagKeyFromBranches arr (i + 1) n
+
+fn detectTagKey : @json.JsonValue -> String
+fn detectTagKey js =
+  let (_, branchesOpt) = jsonSchemaUnionBranches js
+  match branchesOpt with
+    | @option.Some arr ->
+      let k = detectTagKeyFromBranches arr 0 (@array.len arr)
+      if k != "" then k else "_tag"
+    | @option.None ->
+      let (k, _) = branchConstTag js
+      if k != "" then k else "_tag"
+
+fn isBoundaryChar : String -> Int -> Bool
+fn isBoundaryChar s idx =
+  if idx >= @str.len s then true
+  else
+    let b = @str.byteAtOr s idx (-1)
+    b == 46 || b == 91
+
+-- Extract leading field name from "$.foo", "$.foo.bar", or "$.foo[0]".
+fn splitFirstFieldPath : String -> (String, String)
+fn splitFirstFieldPath path =
+  if not (@str.startsWith path "$.") then ("", "")
+  else
+    let n = @str.len path
+    let endIdx = findFieldEnd path 2 n
+    if endIdx <= 2 then ("", "")
+    else (@str.sliceClamped path 2 endIdx, @str.sliceClamped path endIdx n)
+
+fn findFieldEnd : String -> Int -> Int -> Int
+fn findFieldEnd s i n =
+  if i >= n then n
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 46 || b == 91 then i
+    else findFieldEnd s (i + 1) n
+
+fn rewriteFieldPath : String -> Map String String -> Map String String -> String
+fn rewriteFieldPath path seenOrig origToCanon =
+  let (fld, rest) = splitFirstFieldPath path
+  if fld == "" then path
+  else
+    let wire =
+      match @map.getOpt seenOrig fld with
+        | @option.Some w -> w
+        | @option.None -> @map.getOr origToCanon fld fld
+    "$." ++ wire ++ rest
+
+fn rewriteFieldErrors : List DecodeError -> Map String String -> Map String String -> List DecodeError
+fn rewriteFieldErrors errs seenOrig origToCanon =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = rewriteFieldErrorsLoop errs seenOrig origToCanon 0 (@list.len errs) out
+    @mutableArray.toList out)
+
+fn rewriteFieldErrorsLoop : List DecodeError -> Map String String -> Map String String -> Int -> Int -> MutableArray DecodeError -> Unit with { Mut }
+fn rewriteFieldErrorsLoop errs seenOrig origToCanon i n out =
+  if i < 0 || i >= n || i >= @list.len errs then ()
+  else
+    let (p, m) = decodeErrorParts (@list.at errs i)
+    let _ = @mutableArray.push out (DecodeError { path = rewriteFieldPath p seenOrig origToCanon, message = m })
+    rewriteFieldErrorsLoop errs seenOrig origToCanon (i + 1) n out
+
+fn clampTakeErrors : List DecodeError -> Int -> List DecodeError
+fn clampTakeErrors errs limit =
+  let lim = errorLimit limit
+  if @list.len errs <= lim then errs
+  else @mut.withLocalMut (\() -> takeErrors errs lim 0 (@mutableArray.new ()))
+
+fn concatErrorLists : List DecodeError -> List DecodeError -> Int -> List DecodeError
+fn concatErrorLists a b limit =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = pushErrorListLoop a 0 (@list.len a) out
+    let _ = pushErrorListLoop b 0 (@list.len b) out
+    clampTakeErrors (@mutableArray.toList out) limit)
+
+fn pushErrorListLoop : List DecodeError -> Int -> Int -> MutableArray DecodeError -> Unit with { Mut }
+fn pushErrorListLoop xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    pushErrorListLoop xs (i + 1) n out
+
+fn prefixErrorList : String -> List DecodeError -> List DecodeError
+fn prefixErrorList segment errs =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = prefixErrorListLoop segment errs 0 (@list.len errs) out
+    @mutableArray.toList out)
+
+fn prefixErrorListLoop : String -> List DecodeError -> Int -> Int -> MutableArray DecodeError -> Unit with { Mut }
+fn prefixErrorListLoop segment errs i n out =
+  if i < 0 || i >= n || i >= @list.len errs then ()
+  else
+    let (p, m) = decodeErrorParts (@list.at errs i)
+    let _ = @mutableArray.push out (DecodeError { path = prependPath segment p, message = m })
+    prefixErrorListLoop segment errs (i + 1) n out
+
+fn pathStartsWithSegment : String -> String -> Bool
+fn pathStartsWithSegment path prefix =
+  if path == prefix then true
+  else if @str.startsWith path prefix then isBoundaryChar path (@str.len prefix)
+  else false
+
+fn filterErrorsNotUnder : List DecodeError -> String -> List DecodeError
+fn filterErrorsNotUnder errs prefix =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = filterErrorsNotUnderLoop errs prefix 0 (@list.len errs) out
+    @mutableArray.toList out)
+
+fn filterErrorsNotUnderLoop : List DecodeError -> String -> Int -> Int -> MutableArray DecodeError -> Unit with { Mut }
+fn filterErrorsNotUnderLoop errs prefix i n out =
+  if i < 0 || i >= n || i >= @list.len errs then ()
+  else
+    let err = @list.at errs i
+    let (p, _) = decodeErrorParts err
+    let _ = if pathStartsWithSegment p prefix then () else @mutableArray.push out err
+    filterErrorsNotUnderLoop errs prefix (i + 1) n out
+
+fn replacePathPrefix : String -> String -> String -> String
+fn replacePathPrefix path oldPrefix newPrefix =
+  if path == oldPrefix then newPrefix
+  else if @str.startsWith path oldPrefix && isBoundaryChar path (@str.len oldPrefix) then
+    newPrefix ++ @str.sliceClamped path (@str.len oldPrefix) (@str.len path)
+  else path
+
+fn rewriteJsonObjectKeys : Map String @json.JsonValue -> Map String String -> Map String @json.JsonValue
+fn rewriteJsonObjectKeys m keyMap =
+  @mut.withLocalMut (\() ->
+    let ks = @map.keys m
+    let out = @mutableMap.new ()
+    let _ = rewriteJsonObjectKeysLoop m keyMap ks 0 (@list.len ks) out
+    @mutableMap.toMap out)
+
+fn rewriteJsonObjectKeysLoop : Map String @json.JsonValue -> Map String String -> List String -> Int -> Int -> MutableMap String @json.JsonValue -> Unit with { Mut }
+fn rewriteJsonObjectKeysLoop m keyMap ks i n out =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let nk = @map.getOr keyMap k k
+    let _ = @mutableMap.set out nk (@map.getOr m k @json.JNull)
+    rewriteJsonObjectKeysLoop m keyMap ks (i + 1) n out
+
+fn rewriteRequiredArray : Array @json.JsonValue -> Map String String -> Array @json.JsonValue
+fn rewriteRequiredArray arr keyMap =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = rewriteRequiredArrayLoop arr keyMap 0 (@array.len arr) out
+    @mutableArray.toArray out)
+
+fn rewriteRequiredArrayLoop : Array @json.JsonValue -> Map String String -> Int -> Int -> MutableArray @json.JsonValue -> Unit with { Mut }
+fn rewriteRequiredArrayLoop arr keyMap i n out =
+  if i < 0 || i >= n || i >= @array.len arr then ()
+  else
+    let el = @array.at arr i
+    let next =
+      match el with
+        | @json.JString s -> @json.JString (@map.getOr keyMap s s)
+        | _ -> el
+    let _ = @mutableArray.push out next
+    rewriteRequiredArrayLoop arr keyMap (i + 1) n out
+
+-- ---- Alias Config Validation ----
+
+record AliasTable {
+  valid : Bool,
+  errMsg : String,
+  origToCanon : Map String String,
+  wireToOrig : Map String String
+}
+
+fn buildAliasTable : List (String, List String) -> List String -> String -> AliasTable
+fn buildAliasTable specs knownOrigs kindLabel =
+  @mut.withLocalMut (\() ->
+    let seenLhs = @mutableMap.new ()
+    let origToCanon = @mutableMap.new ()
+    let wireToOrig = @mutableMap.new ()
+    let _ = seedKnownOrigs knownOrigs 0 (@list.len knownOrigs) origToCanon
+    let err1 = registerAliasSpecs specs kindLabel 0 (@list.len specs) seenLhs origToCanon wireToOrig
+    if err1 != "" then
+      AliasTable {
+        valid = false,
+        errMsg = err1,
+        origToCanon = @map.empty (),
+        wireToOrig = @map.empty ()
+      }
+    else
+      let err2 = registerUnmappedOrigs knownOrigs 0 (@list.len knownOrigs) seenLhs wireToOrig kindLabel
+      if err2 != "" then
+        AliasTable {
+          valid = false,
+          errMsg = err2,
+          origToCanon = @map.empty (),
+          wireToOrig = @map.empty ()
+        }
+      else
+        AliasTable {
+          valid = true,
+          errMsg = "",
+          origToCanon = @mutableMap.toMap origToCanon,
+          wireToOrig = @mutableMap.toMap wireToOrig
+        })
+
+fn seedKnownOrigs : List String -> Int -> Int -> MutableMap String String -> Unit with { Mut }
+fn seedKnownOrigs xs i n origToCanon =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let k = @list.at xs i
+    let _ = @mutableMap.set origToCanon k k
+    seedKnownOrigs xs (i + 1) n origToCanon
+
+fn registerAliasNames :
+  String -> List String -> Int -> Int -> MutableMap String Int ->
+  MutableMap String String -> String -> String with { Mut }
+fn registerAliasNames orig names i n localSeen wireToOrig kindLabel =
+  if i < 0 || i >= n || i >= @list.len names then ""
+  else
+    let w = @list.at names i
+    if @mutableMap.has localSeen w then
+      "duplicate alias `" ++ w ++ "` for " ++ kindLabel ++ " `" ++ orig ++ "`"
+    else if @mutableMap.has wireToOrig w then
+      let prev = @mutableMap.getOr wireToOrig w ""
+      "conflicting alias `" ++ w ++ "` between " ++ kindLabel ++ " `" ++ prev ++ "` and `" ++ orig ++ "`"
+    else
+      let _ = @mutableMap.set localSeen w 1
+      let _ = @mutableMap.set wireToOrig w orig
+      registerAliasNames orig names (i + 1) n localSeen wireToOrig kindLabel
+
+fn registerAliasSpecs :
+  List (String, List String) -> String -> Int -> Int ->
+  MutableMap String Int -> MutableMap String String -> MutableMap String String -> String with { Mut }
+fn registerAliasSpecs specs kindLabel i n seenLhs origToCanon wireToOrig =
+  if i < 0 || i >= n || i >= @list.len specs then ""
+  else
+    let (orig, names) = @list.at specs i
+    if @mutableMap.has seenLhs orig then
+      "duplicate alias entry for " ++ kindLabel ++ " `" ++ orig ++ "`"
+    else if @list.len names == 0 then
+      "empty alias list for " ++ kindLabel ++ " `" ++ orig ++ "`"
+    else
+      let _ = @mutableMap.set seenLhs orig 1
+      let _ = @mutableMap.set origToCanon orig (@list.at names 0)
+      let localSeen = @mutableMap.new ()
+      let err = registerAliasNames orig names 0 (@list.len names) localSeen wireToOrig kindLabel
+      if err != "" then err
+      else registerAliasSpecs specs kindLabel (i + 1) n seenLhs origToCanon wireToOrig
+
+fn registerUnmappedOrigs :
+  List String -> Int -> Int -> MutableMap String Int -> MutableMap String String -> String -> String with { Mut }
+fn registerUnmappedOrigs xs i n seenLhs wireToOrig kindLabel =
+  if i < 0 || i >= n || i >= @list.len xs then ""
+  else
+    let k = @list.at xs i
+    if @mutableMap.has seenLhs k then
+      registerUnmappedOrigs xs (i + 1) n seenLhs wireToOrig kindLabel
+    else if @mutableMap.has wireToOrig k then
+      let prev = @mutableMap.getOr wireToOrig k ""
+      "conflicting alias `" ++ k ++ "` between " ++ kindLabel ++ " `" ++ prev ++ "` and `" ++ k ++ "`"
+    else
+      let _ = @mutableMap.set wireToOrig k k
+      registerUnmappedOrigs xs (i + 1) n seenLhs wireToOrig kindLabel
+
+-- ---- 1. fieldAliases ----
+
+fn rewriteObjJsonSchemaAliases : @json.JsonValue -> Map String String -> @json.JsonValue
+fn rewriteObjJsonSchemaAliases js origToCanon =
+  match js with
+    | @json.JObject m ->
+      @mut.withLocalMut (\() ->
+        let out = @mutableMap.fromMap m
+        let _ =
+          match @map.getOpt m "properties" with
+            | @option.Some (@json.JObject props) ->
+              @mutableMap.set out "properties" (@json.JObject (rewriteJsonObjectKeys props origToCanon))
+            | _ -> ()
+        let _ =
+          match @map.getOpt m "required" with
+            | @option.Some (@json.JArray reqArr) ->
+              @mutableMap.set out "required" (@json.JArray (rewriteRequiredArray reqArr origToCanon))
+            | _ -> ()
+        @json.JObject (@mutableMap.toMap out))
+    | _ -> js
+
+fn remapFieldsLoop :
+  Map String @json.JsonValue -> List String -> Int -> Int ->
+  AliasTable -> Bool -> Bool -> MutableMap String @json.JsonValue ->
+  MutableMap String String -> MutableArray DecodeError -> Unit ! [DecodeError] with { Mut }
+fn remapFieldsLoop m ks i n tbl allowUnknown failFast innerMap seenOrig preErrs =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let _ =
+      if @map.has tbl.wireToOrig k then
+        let orig = @map.getOr tbl.wireToOrig k k
+        if @mutableMap.has seenOrig orig then
+          let canon = @map.getOr tbl.origToCanon orig orig
+          let err = DecodeError { path = "$." ++ k, message = "conflicting alias `" ++ k ++ "` for field `" ++ canon ++ "`" }
+          if failFast then raise err else @mutableArray.push preErrs err
+        else
+          let _ = @mutableMap.set seenOrig orig k
+          @mutableMap.set innerMap orig (@map.getOr m k @json.JNull)
+      else if @map.has tbl.origToCanon k then
+        if allowUnknown then ()
+        else
+          let err = DecodeError { path = "$." ++ k, message = "unknown field `" ++ k ++ "`" }
+          if failFast then raise err else @mutableArray.push preErrs err
+      else
+        @mutableMap.set innerMap k (@map.getOr m k @json.JNull)
+    remapFieldsLoop m ks (i + 1) n tbl allowUnknown failFast innerMap seenOrig preErrs
+
+pub fn fieldAliases : List (String, List String) -> Schema a -> Schema a
+pub fn fieldAliases specs inner =
+  let known =
+    match jsonSchemaObjProps inner.jsonSchema with
+      | @option.Some props -> @map.keys props
+      | @option.None -> []
+  let tbl = buildAliasTable specs known "field"
+  let allowUnknown = jsonSchemaAllowsUnknown inner.jsonSchema
+  let dec = inner.decodeJson
+  let enc = inner.encodeJson
+  Schema {
+    decodeJson = \j ->
+      if not tbl.valid then raise (DecodeError { path = "$", message = tbl.errMsg })
+      else
+        let m = expectObject j
+        let ks = @map.keys m
+        let (rewritten, seen) = @mut.withLocalMut (\() ->
+          let innerMap = @mutableMap.new ()
+          let seenOrig = @mutableMap.new ()
+          let preErrs = @mutableArray.new ()
+          let _ = remapFieldsLoop m ks 0 (@list.len ks) tbl allowUnknown true innerMap seenOrig preErrs
+          (@mutableMap.toMap innerMap, @mutableMap.toMap seenOrig))
+        dec (@json.JObject rewritten)
+          |> catch
+            | DecodeError { path, message } ->
+              raise (DecodeError { path = rewriteFieldPath path seen tbl.origToCanon, message = message }),
+    encodeJson = \v ->
+      let j = enc v
+      match j with
+        | @json.JObject m -> @json.JObject (rewriteJsonObjectKeys m tbl.origToCanon)
+        | _ -> j,
+    jsonSchema =
+      if tbl.valid then rewriteObjJsonSchemaAliases inner.jsonSchema tbl.origToCanon
+      else inner.jsonSchema,
+    collect = \j limit ->
+      if not tbl.valid then @result.Err [DecodeError { path = "$", message = tbl.errMsg }]
+      else
+        (
+          let m = expectObject j
+          let ks = @map.keys m
+          let (rewritten, seen, preErrs) = @mut.withLocalMut (\() ->
+            let innerMap = @mutableMap.new ()
+            let seenOrig = @mutableMap.new ()
+            let errs = @mutableArray.new ()
+            let _ = remapFieldsLoop m ks 0 (@list.len ks) tbl allowUnknown false innerMap seenOrig errs
+            (@mutableMap.toMap innerMap, @mutableMap.toMap seenOrig, @mutableArray.toList errs))
+          match decodeAll inner (@json.JObject rewritten) limit with
+            | @result.Ok v ->
+              if @list.len preErrs == 0 then @result.Ok v
+              else @result.Err (clampTakeErrors preErrs limit)
+            | @result.Err innerErrs ->
+              let fixed = rewriteFieldErrors innerErrs seen tbl.origToCanon
+              @result.Err (concatErrorLists preErrs fixed limit)
+        ) |> catch | DecodeError { path, message } -> @result.Err [DecodeError { path = path, message = message }]
+  }
+
+-- ---- 2. allowUnknownFields ----
+
+fn extractUnknownFieldKey : Map String @json.JsonValue -> String -> String -> String
+fn extractUnknownFieldKey m path message =
+  let (k, rest) = splitFirstFieldPath path
+  if k != "" && rest == "" && @map.has m k then
+    if message == "unknown field `" ++ k ++ "`" || message == "unknown field " ++ k then k
+    else ""
+  else ""
+
+fn decodeAllowUnknownLoop :
+  (@json.JsonValue -> a ! [DecodeError]) -> Map String @json.JsonValue -> Int -> a ! [DecodeError]
+fn decodeAllowUnknownLoop dec m remaining =
+  (dec (@json.JObject m))
+    |> catch
+      | DecodeError { path, message } ->
+        let k = extractUnknownFieldKey m path message
+        if k != "" && remaining > 0 then
+          decodeAllowUnknownLoop dec (@map.remove m k) (remaining - 1)
+        else raise (DecodeError { path = path, message = message })
+
+fn collectUnknownKeysFromErrs :
+  Map String @json.JsonValue -> List DecodeError -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn collectUnknownKeysFromErrs m errs i n out =
+  if i < 0 || i >= n || i >= @list.len errs then ()
+  else
+    let (p, msg) = decodeErrorParts (@list.at errs i)
+    let k = extractUnknownFieldKey m p msg
+    let _ = if k != "" then @mutableArray.push out k else ()
+    collectUnknownKeysFromErrs m errs (i + 1) n out
+
+fn removeKeysLoop : Map String @json.JsonValue -> List String -> Int -> Int -> Map String @json.JsonValue
+fn removeKeysLoop m ks i n =
+  if i < 0 || i >= n || i >= @list.len ks then m
+  else removeKeysLoop (@map.remove m (@list.at ks i)) ks (i + 1) n
+
+fn collectAllowUnknownLoop :
+  Schema a -> Map String @json.JsonValue -> Int -> Int -> @result.Result a (List DecodeError)
+fn collectAllowUnknownLoop inner m limit remaining =
+  match decodeAll inner (@json.JObject m) 100 with
+    | @result.Ok v -> @result.Ok v
+    | @result.Err errs ->
+      let badKeys = @mut.withLocalMut (\() ->
+        let out = @mutableArray.new ()
+        let _ = collectUnknownKeysFromErrs m errs 0 (@list.len errs) out
+        @mutableArray.toList out)
+      if @list.len badKeys > 0 && remaining > 0 then
+        let nextMap = removeKeysLoop m badKeys 0 (@list.len badKeys)
+        collectAllowUnknownLoop inner nextMap limit (remaining - 1)
+      else
+        @result.Err (clampTakeErrors errs limit)
+
+fn setAdditionalPropsSchema : @json.JsonValue -> Bool -> @json.JsonValue
+fn setAdditionalPropsSchema js allow =
+  match js with
+    | @json.JObject m ->
+      match @map.getOpt m "type" with
+        | @option.Some (@json.JString "object") -> @json.JObject (@map.set m "additionalProperties" (@json.JBool allow))
+        | _ ->
+          if @map.has m "properties" then @json.JObject (@map.set m "additionalProperties" (@json.JBool allow))
+          else js
+    | _ -> js
+
+pub fn allowUnknownFields : Schema a -> Schema a
+pub fn allowUnknownFields inner =
+  let dec = inner.decodeJson
+  Schema {
+    decodeJson = \j ->
+      let m = expectObject j
+      decodeAllowUnknownLoop dec m (@map.len m),
+    encodeJson = inner.encodeJson,
+    jsonSchema = setAdditionalPropsSchema inner.jsonSchema true,
+    collect = \j limit ->
+      (
+        let m = expectObject j
+        collectAllowUnknownLoop inner m limit (@map.len m)
+      ) |> catch | DecodeError { path, message } -> @result.Err [DecodeError { path = path, message = message }]
+  }
+
+-- ---- 3. rejectUnknownFields ----
+
+pub fn rejectUnknownFields : Schema a -> Schema a
+pub fn rejectUnknownFields inner =
+  if jsonSchemaRejectsUnknown inner.jsonSchema then inner
+  else
+    let (hasProps, allowed) =
+      match jsonSchemaObjProps inner.jsonSchema with
+        | @option.Some props -> (true, @map.keys props)
+        | @option.None -> (false, [])
+    let dec = inner.decodeJson
+    Schema {
+      decodeJson = \j ->
+        let m = expectObject j
+        let _ = if hasProps then checkNoUnknownFields m allowed else ()
+        dec j,
+      encodeJson = inner.encodeJson,
+      jsonSchema = setAdditionalPropsSchema inner.jsonSchema false,
+      collect = \j limit ->
+        (
+          let m = expectObject j
+          let unkErrs =
+            if hasProps then
+              match runCollection (\_ lim -> collectUnknown m allowed lim) j limit with
+                | @result.Ok arr -> @array.toList arr
+                | @result.Err es -> es
+            else []
+          let rem = limit - @list.len unkErrs
+          if @list.len unkErrs > 0 && rem <= 0 then @result.Err (clampTakeErrors unkErrs limit)
+          else
+            match decodeAll inner j (if rem < 1 then 1 else rem) with
+              | @result.Ok v ->
+                if @list.len unkErrs == 0 then @result.Ok v
+                else @result.Err (clampTakeErrors unkErrs limit)
+              | @result.Err innerErrs -> @result.Err (concatErrorLists unkErrs innerErrs limit)
+        ) |> catch | DecodeError { path, message } -> @result.Err [DecodeError { path = path, message = message }]
+    }
+
+-- ---- JSON Key / Enum Bridge for overrideField & overrideVariant ----
+
+type SchemaBridge =
+  | BridgeNone
+  | BridgeEnum (Map String String) (Map String String)
+  | BridgeObjKeys (Map String String) (Map String String)
+
+fn asciiNormKeyLoop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn asciiNormKeyLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr s i (-1)
+    let _ =
+      if b >= 65 && b <= 90 then @mutableBuffer.pushByte buf (b + 32)
+      else if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) then @mutableBuffer.pushByte buf b
+      else ()
+    asciiNormKeyLoop s (i + 1) n buf
+
+fn asciiNormKey : String -> String
+fn asciiNormKey s =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = asciiNormKeyLoop s 0 (@str.len s) buf
+    @mutableBuffer.toString buf)
+
+fn buildEnumBridge : Array String -> Array String -> SchemaBridge
+fn buildEnumBridge oldVals newVals =
+  if @array.len oldVals != @array.len newVals || @array.len oldVals == 0 then BridgeNone
+  else
+    let (newToOld, oldToNew) = @mut.withLocalMut (\() ->
+      let n2o = @mutableMap.new ()
+      let o2n = @mutableMap.new ()
+      let _ = buildEnumBridgeLoop oldVals newVals 0 (@array.len oldVals) n2o o2n
+      (@mutableMap.toMap n2o, @mutableMap.toMap o2n))
+    BridgeEnum newToOld oldToNew
+
+fn buildEnumBridgeLoop : Array String -> Array String -> Int -> Int -> MutableMap String String -> MutableMap String String -> Unit with { Mut }
+fn buildEnumBridgeLoop oldVals newVals i n n2o o2n =
+  if i < 0 || i >= n || i >= @array.len oldVals || i >= @array.len newVals then ()
+  else
+    let ov = @array.at oldVals i
+    let nv = @array.at newVals i
+    let _ = @mutableMap.set n2o nv ov
+    let _ = @mutableMap.set o2n ov nv
+    buildEnumBridgeLoop oldVals newVals (i + 1) n n2o o2n
+
+fn buildObjBridge : List String -> List String -> SchemaBridge
+fn buildObjBridge oldKs newKs =
+  if @list.len oldKs != @list.len newKs || @list.len oldKs == 0 then BridgeNone
+  else
+    @mut.withLocalMut (\() ->
+      let n2o = @mutableMap.new ()
+      let o2n = @mutableMap.new ()
+      let oldSet = @mutableMap.new ()
+      let newSet = @mutableMap.new ()
+      let _ = markStrList oldKs 0 (@list.len oldKs) oldSet
+      let _ = markStrList newKs 0 (@list.len newKs) newSet
+      -- Pass 1: exact matches
+      let _ = matchExactKeys oldKs 0 (@list.len oldKs) newSet n2o o2n
+      -- Collect unmatched
+      let remOld = unmatchedKeys oldKs 0 (@list.len oldKs) o2n (@mutableArray.new ())
+      let remNew = unmatchedKeys newKs 0 (@list.len newKs) n2o (@mutableArray.new ())
+      let ok =
+        if @list.len remOld == 0 && @list.len remNew == 0 then true
+        else if @list.len remOld == 1 && @list.len remNew == 1 then
+          let ov = @list.at remOld 0
+          let nv = @list.at remNew 0
+          let _ = @mutableMap.set n2o nv ov
+          let _ = @mutableMap.set o2n ov nv
+          true
+        else
+          matchNormKeys remOld remNew n2o o2n
+      if ok then BridgeObjKeys (@mutableMap.toMap n2o) (@mutableMap.toMap o2n)
+      else BridgeNone)
+
+fn markStrList : List String -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn markStrList xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = @mutableMap.set out (@list.at xs i) 1
+    markStrList xs (i + 1) n out
+
+fn matchExactKeys : List String -> Int -> Int -> MutableMap String Int -> MutableMap String String -> MutableMap String String -> Unit with { Mut }
+fn matchExactKeys oldKs i n newSet n2o o2n =
+  if i < 0 || i >= n || i >= @list.len oldKs then ()
+  else
+    let k = @list.at oldKs i
+    let _ =
+      if @mutableMap.has newSet k then
+        let _ = @mutableMap.set n2o k k
+        @mutableMap.set o2n k k
+      else ()
+    matchExactKeys oldKs (i + 1) n newSet n2o o2n
+
+fn unmatchedKeys : List String -> Int -> Int -> MutableMap String String -> MutableArray String -> List String with { Mut }
+fn unmatchedKeys xs i n matched out =
+  if i < 0 || i >= n || i >= @list.len xs then @mutableArray.toList out
+  else
+    let k = @list.at xs i
+    let _ = if @mutableMap.has matched k then () else @mutableArray.push out k
+    unmatchedKeys xs (i + 1) n matched out
+
+fn matchNormKeys : List String -> List String -> MutableMap String String -> MutableMap String String -> Bool with { Mut }
+fn matchNormKeys remOld remNew n2o o2n =
+  let oldNorm = @mutableMap.new ()
+  let newNorm = @mutableMap.new ()
+  let ok1 = indexUniqueNorm remOld 0 (@list.len remOld) oldNorm
+  let ok2 = indexUniqueNorm remNew 0 (@list.len remNew) newNorm
+  if not ok1 || not ok2 then false
+  else pairUniqueNorm remOld 0 (@list.len remOld) newNorm n2o o2n
+
+fn indexUniqueNorm : List String -> Int -> Int -> MutableMap String String -> Bool with { Mut }
+fn indexUniqueNorm xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then true
+  else
+    let k = @list.at xs i
+    let nk = asciiNormKey k
+    if @mutableMap.has out nk then false
+    else
+      let _ = @mutableMap.set out nk k
+      indexUniqueNorm xs (i + 1) n out
+
+fn pairUniqueNorm : List String -> Int -> Int -> MutableMap String String -> MutableMap String String -> MutableMap String String -> Bool with { Mut }
+fn pairUniqueNorm remOld i n newNorm n2o o2n =
+  if i < 0 || i >= n || i >= @list.len remOld then true
+  else
+    let ov = @list.at remOld i
+    let nk = asciiNormKey ov
+    match @mutableMap.getOpt newNorm nk with
+      | @option.Some nv ->
+        let _ = @mutableMap.set n2o nv ov
+        let _ = @mutableMap.set o2n ov nv
+        pairUniqueNorm remOld (i + 1) n newNorm n2o o2n
+      | @option.None -> false
+
+fn buildSchemaBridge : @json.JsonValue -> @json.JsonValue -> SchemaBridge
+fn buildSchemaBridge oldJs newJs =
+  match (jsonSchemaEnumStrings oldJs, jsonSchemaEnumStrings newJs) with
+    | (@option.Some o, @option.Some n) -> buildEnumBridge o n
+    | _ ->
+      match (jsonSchemaObjProps oldJs, jsonSchemaObjProps newJs) with
+        | (@option.Some op, @option.Some np) -> buildObjBridge (@map.keys op) (@map.keys np)
+        | _ -> BridgeNone
+
+fn applyBridge : SchemaBridge -> Bool -> @json.JsonValue -> @json.JsonValue
+fn applyBridge bridge wireToOld j =
+  match bridge with
+    | BridgeNone -> j
+    | BridgeEnum n2o o2n ->
+      let km = if wireToOld then n2o else o2n
+      match j with
+        | @json.JString s -> @json.JString (@map.getOr km s s)
+        | _ -> j
+    | BridgeObjKeys n2o o2n ->
+      let km = if wireToOld then n2o else o2n
+      match j with
+        | @json.JObject m -> @json.JObject (rewriteJsonObjectKeys m km)
+        | _ -> j
+
+-- ---- 4. overrideField ----
+
+fn replaceFieldJsonSchema : @json.JsonValue -> String -> @json.JsonValue -> @json.JsonValue
+fn replaceFieldJsonSchema parentJs fieldName subJs =
+  match parentJs with
+    | @json.JObject m ->
+      match @map.getOpt m "properties" with
+        | @option.Some (@json.JObject props) ->
+          if @map.has props fieldName then
+            @json.JObject (@map.set m "properties" (@json.JObject (@map.set props fieldName subJs)))
+          else parentJs
+        | _ -> parentJs
+    | _ -> parentJs
+
+pub fn overrideField : String -> Schema b -> Schema a -> Schema a
+pub fn overrideField fieldName sub parent =
+  let oldFieldJs =
+    match jsonSchemaObjProps parent.jsonSchema with
+      | @option.Some props -> @map.getOr props fieldName @json.JNull
+      | @option.None -> @json.JNull
+  let bridge = buildSchemaBridge oldFieldJs sub.jsonSchema
+  let pDec = parent.decodeJson
+  let pEnc = parent.encodeJson
+  let sDec = sub.decodeJson
+  let sEnc = sub.encodeJson
+  Schema {
+    decodeJson = \j ->
+      let m = expectObject j
+      if @map.has m fieldName then
+        let raw = @map.getOr m fieldName @json.JNull
+        let val = decodeWithPrefix ("." ++ fieldName) sDec raw
+        let bridged = applyBridge bridge true (sEnc val)
+        pDec (@json.JObject (@map.set m fieldName bridged))
+      else pDec j,
+    encodeJson = \v ->
+      let j = pEnc v
+      match j with
+        | @json.JObject m ->
+          if @map.has m fieldName then
+            let bridged = applyBridge bridge false (@map.getOr m fieldName @json.JNull)
+            let outVal = (sEnc (sDec bridged)) |> catch | DecodeError { path = _, message = _ } -> bridged
+            @json.JObject (@map.set m fieldName outVal)
+          else j
+        | _ -> j,
+    jsonSchema = replaceFieldJsonSchema parent.jsonSchema fieldName sub.jsonSchema,
+    collect = \j limit ->
+      (
+        let m = expectObject j
+        if @map.has m fieldName then
+          let raw = @map.getOr m fieldName @json.JNull
+          match decodeAll sub raw limit with
+            | @result.Ok val ->
+              let bridged = applyBridge bridge true (sEnc val)
+              decodeAll parent (@json.JObject (@map.set m fieldName bridged)) limit
+            | @result.Err subErrs ->
+              let prefixed = prefixErrorList ("." ++ fieldName) subErrs
+              let siblings =
+                match decodeAll parent (@json.JObject m) limit with
+                  | @result.Ok _ -> []
+                  | @result.Err pErrs -> filterErrorsNotUnder pErrs ("$." ++ fieldName)
+              @result.Err (concatErrorLists prefixed siblings limit)
+        else decodeAll parent j limit
+      ) |> catch | DecodeError { path, message } -> @result.Err [DecodeError { path = path, message = message }]
+  }
+
+-- ---- 5. variantAliases ----
+
+fn collectBranchVariantNames : Array @json.JsonValue -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn collectBranchVariantNames arr i n out =
+  if i < 0 || i >= n || i >= @array.len arr then ()
+  else
+    let (_, v) = branchConstTag (@array.at arr i)
+    let _ = if v != "" then @mutableArray.push out v else ()
+    collectBranchVariantNames arr (i + 1) n out
+
+fn rewriteEnumJsonSchema : @json.JsonValue -> Map String String -> @json.JsonValue
+fn rewriteEnumJsonSchema js origToCanon =
+  match js with
+    | @json.JObject m ->
+      match @map.getOpt m "enum" with
+        | @option.Some (@json.JArray arr) ->
+          @json.JObject (@map.set m "enum" (@json.JArray (rewriteRequiredArray arr origToCanon)))
+        | _ -> js
+    | _ -> js
+
+fn rewriteBranchTagConst : @json.JsonValue -> String -> Map String String -> @json.JsonValue
+fn rewriteBranchTagConst branchJs tagKey origToCanon =
+  match branchJs with
+    | @json.JObject m ->
+      match @map.getOpt m "properties" with
+        | @option.Some (@json.JObject props) ->
+          match @map.getOpt props tagKey with
+            | @option.Some (@json.JObject km) ->
+              match @map.getOpt km "const" with
+                | @option.Some (@json.JString v) ->
+                  let nv = @map.getOr origToCanon v v
+                  let nkm = @json.JObject (@map.set km "const" (@json.JString nv))
+                  @json.JObject (@map.set m "properties" (@json.JObject (@map.set props tagKey nkm)))
+                | _ -> branchJs
+            | _ -> branchJs
+        | _ -> branchJs
+    | _ -> branchJs
+
+fn rewriteUnionTagConsts : @json.JsonValue -> String -> Map String String -> @json.JsonValue
+fn rewriteUnionTagConsts js tagKey origToCanon =
+  let (ukey, branchesOpt) = jsonSchemaUnionBranches js
+  match (js, branchesOpt) with
+    | (@json.JObject m, @option.Some arr) ->
+      let next = @mut.withLocalMut (\() ->
+        let out = @mutableArray.new ()
+        let _ = rewriteUnionTagConstsLoop arr tagKey origToCanon 0 (@array.len arr) out
+        @mutableArray.toArray out)
+      @json.JObject (@map.set m ukey (@json.JArray next))
+    | _ -> js
+
+fn rewriteUnionTagConstsLoop : Array @json.JsonValue -> String -> Map String String -> Int -> Int -> MutableArray @json.JsonValue -> Unit with { Mut }
+fn rewriteUnionTagConstsLoop arr tagKey origToCanon i n out =
+  if i < 0 || i >= n || i >= @array.len arr then ()
+  else
+    let _ = @mutableArray.push out (rewriteBranchTagConst (@array.at arr i) tagKey origToCanon)
+    rewriteUnionTagConstsLoop arr tagKey origToCanon (i + 1) n out
+
+pub fn variantAliases : List (String, List String) -> Schema a -> Schema a
+pub fn variantAliases specs inner =
+  let enumOpt = jsonSchemaEnumStrings inner.jsonSchema
+  let (_, branchesOpt) = jsonSchemaUnionBranches inner.jsonSchema
+  match enumOpt with
+    | @option.Some enumArr ->
+      let tbl = buildAliasTable specs (@array.toList enumArr) "variant"
+      let dec = inner.decodeJson
+      let enc = inner.encodeJson
+      Schema {
+        decodeJson = \j ->
+          if not tbl.valid then raise (DecodeError { path = "$", message = tbl.errMsg })
+          else
+            match j with
+              | @json.JString s ->
+                match @map.getOpt tbl.wireToOrig s with
+                  | @option.Some orig -> dec (@json.JString orig)
+                  | @option.None -> raise (DecodeError { path = "$", message = "unknown enum value `" ++ s ++ "`" })
+              | _ -> raise (DecodeError { path = "$", message = "expected string" }),
+        encodeJson = \v ->
+          let j = enc v
+          match j with
+            | @json.JString orig -> @json.JString (@map.getOr tbl.origToCanon orig orig)
+            | _ -> j,
+        jsonSchema =
+          if tbl.valid then rewriteEnumJsonSchema inner.jsonSchema tbl.origToCanon
+          else inner.jsonSchema,
+        collect = \j limit ->
+          if not tbl.valid then @result.Err [DecodeError { path = "$", message = tbl.errMsg }]
+          else
+            match j with
+              | @json.JString s ->
+                match @map.getOpt tbl.wireToOrig s with
+                  | @option.Some orig -> decodeAll inner (@json.JString orig) limit
+                  | @option.None -> @result.Err [DecodeError { path = "$", message = "unknown enum value `" ++ s ++ "`" }]
+              | _ -> @result.Err [DecodeError { path = "$", message = "expected string" }]
+      }
+    | @option.None ->
+      let tagKey = detectTagKey inner.jsonSchema
+      let known =
+        match branchesOpt with
+          | @option.Some arr ->
+            @mut.withLocalMut (\() ->
+              let out = @mutableArray.new ()
+              let _ = collectBranchVariantNames arr 0 (@array.len arr) out
+              @mutableArray.toList out)
+          | @option.None -> []
+      let tbl = buildAliasTable specs known "variant"
+      let dec = inner.decodeJson
+      let enc = inner.encodeJson
+      Schema {
+        decodeJson = \j ->
+          if not tbl.valid then raise (DecodeError { path = "$", message = tbl.errMsg })
+          else
+            let m = expectObject j
+            let tag = expectTagKey m tagKey
+            match @map.getOpt tbl.wireToOrig tag with
+              | @option.Some orig -> dec (@json.JObject (@map.set m tagKey (@json.JString orig)))
+              | @option.None -> raise (DecodeError { path = "$." ++ tagKey, message = "unknown variant `" ++ tag ++ "`" }),
+        encodeJson = \v ->
+          let j = enc v
+          match j with
+            | @json.JObject m ->
+              match @map.getOpt m tagKey with
+                | @option.Some (@json.JString orig) ->
+                  @json.JObject (@map.set m tagKey (@json.JString (@map.getOr tbl.origToCanon orig orig)))
+                | _ -> j
+            | _ -> j,
+        jsonSchema =
+          if tbl.valid then rewriteUnionTagConsts inner.jsonSchema tagKey tbl.origToCanon
+          else inner.jsonSchema,
+        collect = \j limit ->
+          if not tbl.valid then @result.Err [DecodeError { path = "$", message = tbl.errMsg }]
+          else
+            (
+              let m = expectObject j
+              let tag = expectTagKey m tagKey
+              match @map.getOpt tbl.wireToOrig tag with
+                | @option.Some orig -> decodeAll inner (@json.JObject (@map.set m tagKey (@json.JString orig))) limit
+                | @option.None -> @result.Err [DecodeError { path = "$." ++ tagKey, message = "unknown variant `" ++ tag ++ "`" }]
+            ) |> catch | DecodeError { path, message } -> @result.Err [DecodeError { path = path, message = message }]
+      }
+
+-- ---- 6. renameTag ----
+
+fn checkTagKeyCollisionBranches : Array @json.JsonValue -> String -> String -> Int -> Int -> String
+fn checkTagKeyCollisionBranches arr oldTagKey newTagKey i n =
+  if i < 0 || i >= n || i >= @array.len arr then ""
+  else
+    match jsonSchemaObjProps (@array.at arr i) with
+      | @option.Some props ->
+        if @map.has props newTagKey && newTagKey != oldTagKey then
+          "tag key `" ++ newTagKey ++ "` conflicts with existing field"
+        else checkTagKeyCollisionBranches arr oldTagKey newTagKey (i + 1) n
+      | @option.None -> checkTagKeyCollisionBranches arr oldTagKey newTagKey (i + 1) n
+
+fn rewriteRenamedTagSchema : @json.JsonValue -> String -> String -> @json.JsonValue
+fn rewriteRenamedTagSchema js oldTagKey newTagKey =
+  let keyMap = @map.set (@map.empty ()) oldTagKey newTagKey
+  let (ukey, branchesOpt) = jsonSchemaUnionBranches js
+  match (js, branchesOpt) with
+    | (@json.JObject m, @option.Some arr) ->
+      let next = @mut.withLocalMut (\() ->
+        let out = @mutableArray.new ()
+        let _ = rewriteRenamedTagBranchesLoop arr keyMap 0 (@array.len arr) out
+        @mutableArray.toArray out)
+      @json.JObject (@map.set m ukey (@json.JArray next))
+    | _ -> rewriteObjJsonSchemaAliases js keyMap
+
+fn rewriteRenamedTagBranchesLoop : Array @json.JsonValue -> Map String String -> Int -> Int -> MutableArray @json.JsonValue -> Unit with { Mut }
+fn rewriteRenamedTagBranchesLoop arr keyMap i n out =
+  if i < 0 || i >= n || i >= @array.len arr then ()
+  else
+    let _ = @mutableArray.push out (rewriteObjJsonSchemaAliases (@array.at arr i) keyMap)
+    rewriteRenamedTagBranchesLoop arr keyMap (i + 1) n out
+
+pub fn renameTag : String -> Schema a -> Schema a
+pub fn renameTag newTagKey inner =
+  let oldTagKey = detectTagKey inner.jsonSchema
+  let (_, branchesOpt) = jsonSchemaUnionBranches inner.jsonSchema
+  let errMsg =
+    if newTagKey == "" then "tag key cannot be empty"
+    else if newTagKey == oldTagKey then ""
+    else
+      match branchesOpt with
+        | @option.Some arr -> checkTagKeyCollisionBranches arr oldTagKey newTagKey 0 (@array.len arr)
+        | @option.None -> ""
+  if newTagKey == oldTagKey && errMsg == "" then inner
+  else
+    let dec = inner.decodeJson
+    let enc = inner.encodeJson
+    let oldPath = "$." ++ oldTagKey
+    let newPath = "$." ++ newTagKey
+    Schema {
+      decodeJson = \j ->
+        if errMsg != "" then raise (DecodeError { path = "$", message = errMsg })
+        else
+          let m = expectObject j
+          if not (@map.has m newTagKey) then
+            raise (DecodeError { path = newPath, message = "missing tag field" })
+          else if @map.has m oldTagKey then
+            raise (DecodeError { path = oldPath, message = "unexpected field `" ++ oldTagKey ++ "`" })
+          else
+            let tv = @map.getOr m newTagKey @json.JNull
+            let rewritten = @map.set (@map.remove m newTagKey) oldTagKey tv
+            dec (@json.JObject rewritten)
+              |> catch
+                | DecodeError { path, message } ->
+                  raise (DecodeError { path = replacePathPrefix path oldPath newPath, message = message }),
+      encodeJson = \v ->
+        let j = enc v
+        match j with
+          | @json.JObject m ->
+            if @map.has m oldTagKey then
+              let tv = @map.getOr m oldTagKey @json.JNull
+              @json.JObject (@map.set (@map.remove m oldTagKey) newTagKey tv)
+            else j
+          | _ -> j,
+      jsonSchema =
+        if errMsg == "" then rewriteRenamedTagSchema inner.jsonSchema oldTagKey newTagKey
+        else inner.jsonSchema,
+      collect = \j limit ->
+        if errMsg != "" then @result.Err [DecodeError { path = "$", message = errMsg }]
+        else
+          (
+            let m = expectObject j
+            if not (@map.has m newTagKey) then
+              @result.Err [DecodeError { path = newPath, message = "missing tag field" }]
+            else if @map.has m oldTagKey then
+              @result.Err [DecodeError { path = oldPath, message = "unexpected field `" ++ oldTagKey ++ "`" }]
+            else
+              let tv = @map.getOr m newTagKey @json.JNull
+              let rewritten = @map.set (@map.remove m newTagKey) oldTagKey tv
+              match decodeAll inner (@json.JObject rewritten) limit with
+                | @result.Ok v -> @result.Ok v
+                | @result.Err es ->
+                  @result.Err (@mut.withLocalMut (\() ->
+                    let out = @mutableArray.new ()
+                    let _ = replaceErrorsPrefixLoop es oldPath newPath 0 (@list.len es) out
+                    @mutableArray.toList out))
+          ) |> catch | DecodeError { path, message } -> @result.Err [DecodeError { path = path, message = message }]
+    }
+
+fn replaceErrorsPrefixLoop : List DecodeError -> String -> String -> Int -> Int -> MutableArray DecodeError -> Unit with { Mut }
+fn replaceErrorsPrefixLoop es oldPrefix newPrefix i n out =
+  if i < 0 || i >= n || i >= @list.len es then ()
+  else
+    let (p, m) = decodeErrorParts (@list.at es i)
+    let _ = @mutableArray.push out (DecodeError { path = replacePathPrefix p oldPrefix newPrefix, message = m })
+    replaceErrorsPrefixLoop es oldPrefix newPrefix (i + 1) n out
+
+-- ---- Branch Classification for adjacentTag & untagged ----
+
+type BranchKind =
+  | BranchUnit
+  | BranchSingleValue
+  | BranchMultiTuple
+  | BranchFlattenedRecord
+
+record BranchMeta {
+  tagVal : String,
+  kind : BranchKind,
+  js : @json.JsonValue
+}
+
+fn isTupleJsonSchema : @json.JsonValue -> Bool
+fn isTupleJsonSchema js =
+  match js with
+    | @json.JObject m -> @map.has m "prefixItems"
+    | _ -> false
+
+fn classifyBranchJs : @json.JsonValue -> String -> BranchMeta
+fn classifyBranchJs branchJs tagKey =
+  let (_, tagVal) = branchConstTag branchJs
+  let kind =
+    match jsonSchemaObjProps branchJs with
+      | @option.Some props ->
+        let rest = @map.remove props tagKey
+        let ks = @map.keys rest
+        if @list.len ks == 0 then BranchUnit
+        else if @list.len ks == 1 && @list.at ks 0 == "value" then BranchSingleValue
+        else if @list.len ks == 1 && @list.at ks 0 == "values" && isTupleJsonSchema (@map.getOr rest "values" @json.JNull) then BranchMultiTuple
+        else BranchFlattenedRecord
+      | @option.None -> BranchUnit
+  BranchMeta { tagVal = tagVal, kind = kind, js = branchJs }
+
+fn collectBranchMetas : Array @json.JsonValue -> String -> List BranchMeta
+fn collectBranchMetas arr tagKey =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = collectBranchMetasLoop arr tagKey 0 (@array.len arr) out
+    @mutableArray.toList out)
+
+fn collectBranchMetasLoop : Array @json.JsonValue -> String -> Int -> Int -> MutableArray BranchMeta -> Unit with { Mut }
+fn collectBranchMetasLoop arr tagKey i n out =
+  if i < 0 || i >= n || i >= @array.len arr then ()
+  else
+    let _ = @mutableArray.push out (classifyBranchJs (@array.at arr i) tagKey)
+    collectBranchMetasLoop arr tagKey (i + 1) n out
+
+fn indexBranchKinds : List BranchMeta -> Map String BranchKind
+fn indexBranchKinds metas =
+  @mut.withLocalMut (\() ->
+    let out = @mutableMap.new ()
+    let _ = indexBranchKindsLoop metas 0 (@list.len metas) out
+    @mutableMap.toMap out)
+
+fn indexBranchKindsLoop : List BranchMeta -> Int -> Int -> MutableMap String BranchKind -> Unit with { Mut }
+fn indexBranchKindsLoop metas i n out =
+  if i < 0 || i >= n || i >= @list.len metas then ()
+  else
+    let bm = @list.at metas i
+    let _ = @mutableMap.set out bm.tagVal bm.kind
+    indexBranchKindsLoop metas (i + 1) n out
+
+fn stripTagFromObjectSchema : @json.JsonValue -> String -> @json.JsonValue
+fn stripTagFromObjectSchema js tagKey =
+  match js with
+    | @json.JObject m ->
+      @mut.withLocalMut (\() ->
+        let out = @mutableMap.fromMap m
+        let _ =
+          match @map.getOpt m "properties" with
+            | @option.Some (@json.JObject props) ->
+              @mutableMap.set out "properties" (@json.JObject (@map.remove props tagKey))
+            | _ -> ()
+        let _ =
+          match @map.getOpt m "required" with
+            | @option.Some (@json.JArray reqArr) ->
+              let buf = @mutableArray.new ()
+              let _ = copyReqExcluding reqArr tagKey 0 (@array.len reqArr) buf
+              @mutableMap.set out "required" (@json.JArray (@mutableArray.toArray buf))
+            | _ -> ()
+        @json.JObject (@mutableMap.toMap out))
+    | _ -> js
+
+fn copyReqExcluding : Array @json.JsonValue -> String -> Int -> Int -> MutableArray @json.JsonValue -> Unit with { Mut }
+fn copyReqExcluding arr excl i n out =
+  if i < 0 || i >= n || i >= @array.len arr then ()
+  else
+    let el = @array.at arr i
+    let _ =
+      match el with
+        | @json.JString s -> if s == excl then () else @mutableArray.push out el
+        | _ -> @mutableArray.push out el
+    copyReqExcluding arr excl (i + 1) n out
+
+-- ---- 7. adjacentTag ----
+
+fn buildAdjacentErrorPath : String -> String -> String -> String -> BranchKind -> String
+fn buildAdjacentErrorPath path oldTagKey tagKey contentKey kind =
+  let oldTagPath = "$." ++ oldTagKey
+  let newTagPath = "$." ++ tagKey
+  let contentPath = "$." ++ contentKey
+  if pathStartsWithSegment path oldTagPath then
+    replacePathPrefix path oldTagPath newTagPath
+  else
+    match kind with
+      | BranchUnit -> path
+      | BranchSingleValue -> replacePathPrefix path "$.value" contentPath
+      | BranchMultiTuple -> replacePathPrefix path "$.values" contentPath
+      | BranchFlattenedRecord -> prependPath ("." ++ contentKey) path
+
+fn rewriteAdjacentErrors : List DecodeError -> String -> String -> String -> BranchKind -> List DecodeError
+fn rewriteAdjacentErrors es oldTagKey tagKey contentKey kind =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = rewriteAdjacentErrorsLoop es oldTagKey tagKey contentKey kind 0 (@list.len es) out
+    @mutableArray.toList out)
+
+fn rewriteAdjacentErrorsLoop : List DecodeError -> String -> String -> String -> BranchKind -> Int -> Int -> MutableArray DecodeError -> Unit with { Mut }
+fn rewriteAdjacentErrorsLoop es oldTagKey tagKey contentKey kind i n out =
+  if i < 0 || i >= n || i >= @list.len es then ()
+  else
+    let (p, m) = decodeErrorParts (@list.at es i)
+    let _ = @mutableArray.push out (DecodeError { path = buildAdjacentErrorPath p oldTagKey tagKey contentKey kind, message = m })
+    rewriteAdjacentErrorsLoop es oldTagKey tagKey contentKey kind (i + 1) n out
+
+fn buildInnerFromAdjacent :
+  Map String @json.JsonValue -> String -> String -> String -> String -> BranchKind ->
+  @json.JsonValue ! [DecodeError]
+fn buildInnerFromAdjacent m oldTagKey tagKey contentKey tagVal kind =
+  let allowed =
+    match kind with
+      | BranchUnit -> [tagKey]
+      | _ -> [tagKey, contentKey]
+  let _ = checkNoUnknownFields m allowed
+  match kind with
+    | BranchUnit ->
+      @json.JObject (@map.set (@map.empty ()) oldTagKey (@json.JString tagVal))
+    | BranchSingleValue ->
+      if not (@map.has m contentKey) then
+        raise (DecodeError { path = "$." ++ contentKey, message = "missing `" ++ contentKey ++ "` field" })
+      else
+        let out = @map.set (@map.set (@map.empty ()) oldTagKey (@json.JString tagVal)) "value" (@map.getOr m contentKey @json.JNull)
+        @json.JObject out
+    | BranchMultiTuple ->
+      if not (@map.has m contentKey) then
+        raise (DecodeError { path = "$." ++ contentKey, message = "missing `" ++ contentKey ++ "` field" })
+      else
+        let out = @map.set (@map.set (@map.empty ()) oldTagKey (@json.JString tagVal)) "values" (@map.getOr m contentKey @json.JNull)
+        @json.JObject out
+    | BranchFlattenedRecord ->
+      if not (@map.has m contentKey) then
+        raise (DecodeError { path = "$." ++ contentKey, message = "missing `" ++ contentKey ++ "` field" })
+      else
+        match @map.getOr m contentKey @json.JNull with
+          | @json.JObject payloadMap ->
+            if @map.has payloadMap oldTagKey then
+              raise (DecodeError { path = "$." ++ contentKey ++ "." ++ oldTagKey, message = "unexpected field `" ++ oldTagKey ++ "`" })
+            else
+              @json.JObject (@map.set payloadMap oldTagKey (@json.JString tagVal))
+          | _ -> raise (DecodeError { path = "$." ++ contentKey, message = "expected object" })
+
+fn makeAdjacentSchemaForBranch : BranchMeta -> String -> String -> String -> @json.JsonValue
+fn makeAdjacentSchemaForBranch bm oldTagKey tagKey contentKey =
+  match bm.kind with
+    | BranchUnit -> makeTagBranchSchemaNamed tagKey bm.tagVal []
+    | BranchSingleValue ->
+      let payload =
+        match jsonSchemaObjProps bm.js with
+          | @option.Some props -> @map.getOr props "value" @json.JNull
+          | @option.None -> @json.JNull
+      makeAdjacentBranchSchema tagKey bm.tagVal contentKey payload
+    | BranchMultiTuple ->
+      let payload =
+        match jsonSchemaObjProps bm.js with
+          | @option.Some props -> @map.getOr props "values" @json.JNull
+          | @option.None -> @json.JNull
+      makeAdjacentBranchSchema tagKey bm.tagVal contentKey payload
+    | BranchFlattenedRecord ->
+      makeAdjacentBranchSchema tagKey bm.tagVal contentKey (stripTagFromObjectSchema bm.js oldTagKey)
+
+fn makeAdjacentUnionSchema : List BranchMeta -> String -> String -> String -> @json.JsonValue
+fn makeAdjacentUnionSchema metas oldTagKey tagKey contentKey =
+  let branches = @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = makeAdjacentUnionLoop metas oldTagKey tagKey contentKey 0 (@list.len metas) out
+    @mutableArray.toList out)
+  makeAnyOfSchema branches
+
+fn makeAdjacentUnionLoop : List BranchMeta -> String -> String -> String -> Int -> Int -> MutableArray @json.JsonValue -> Unit with { Mut }
+fn makeAdjacentUnionLoop metas oldTagKey tagKey contentKey i n out =
+  if i < 0 || i >= n || i >= @list.len metas then ()
+  else
+    let _ = @mutableArray.push out (makeAdjacentSchemaForBranch (@list.at metas i) oldTagKey tagKey contentKey)
+    makeAdjacentUnionLoop metas oldTagKey tagKey contentKey (i + 1) n out
+
+pub fn adjacentTag : String -> String -> Schema a -> Schema a
+pub fn adjacentTag tagKey contentKey inner =
+  let cfgErr =
+    if tagKey == "" then "tag key cannot be empty"
+    else if contentKey == "" then "content key cannot be empty"
+    else if tagKey == contentKey then "tag key and content key must be distinct"
+    else ""
+  let oldTagKey = detectTagKey inner.jsonSchema
+  let (_, branchesOpt) = jsonSchemaUnionBranches inner.jsonSchema
+  let metas =
+    match branchesOpt with
+      | @option.Some arr -> collectBranchMetas arr oldTagKey
+      | @option.None -> []
+  let kindMap = indexBranchKinds metas
+  let dec = inner.decodeJson
+  let enc = inner.encodeJson
+  Schema {
+    decodeJson = \j ->
+      if cfgErr != "" then raise (DecodeError { path = "$", message = cfgErr })
+      else
+        let m = expectObject j
+        let tagVal = expectTagKey m tagKey
+        match @map.getOpt kindMap tagVal with
+          | @option.None -> raise (DecodeError { path = "$." ++ tagKey, message = "unknown variant `" ++ tagVal ++ "`" })
+          | @option.Some kind ->
+            let innerJson = buildInnerFromAdjacent m oldTagKey tagKey contentKey tagVal kind
+            dec innerJson
+              |> catch
+                | DecodeError { path, message } ->
+                  raise (DecodeError { path = buildAdjacentErrorPath path oldTagKey tagKey contentKey kind, message = message }),
+    encodeJson = \v ->
+      let j = enc v
+      match j with
+        | @json.JObject m ->
+          match @map.getOpt m oldTagKey with
+            | @option.Some (@json.JString tagVal) ->
+              match @map.getOpt kindMap tagVal with
+                | @option.Some BranchUnit ->
+                  @json.JObject (@map.set (@map.empty ()) tagKey (@json.JString tagVal))
+                | @option.Some BranchSingleValue ->
+                  @json.JObject (@map.set (@map.set (@map.empty ()) tagKey (@json.JString tagVal)) contentKey (@map.getOr m "value" @json.JNull))
+                | @option.Some BranchMultiTuple ->
+                  @json.JObject (@map.set (@map.set (@map.empty ()) tagKey (@json.JString tagVal)) contentKey (@map.getOr m "values" @json.JNull))
+                | @option.Some BranchFlattenedRecord ->
+                  @json.JObject (@map.set (@map.set (@map.empty ()) tagKey (@json.JString tagVal)) contentKey (@json.JObject (@map.remove m oldTagKey)))
+                | @option.None -> j
+            | _ -> j
+        | _ -> j,
+    jsonSchema =
+      if cfgErr == "" && @list.len metas > 0 then makeAdjacentUnionSchema metas oldTagKey tagKey contentKey
+      else inner.jsonSchema,
+    collect = \j limit ->
+      if cfgErr != "" then @result.Err [DecodeError { path = "$", message = cfgErr }]
+      else
+        (
+          let m = expectObject j
+          let tagVal = expectTagKey m tagKey
+          match @map.getOpt kindMap tagVal with
+            | @option.None -> @result.Err [DecodeError { path = "$." ++ tagKey, message = "unknown variant `" ++ tagVal ++ "`" }]
+            | @option.Some kind ->
+              let innerJson = buildInnerFromAdjacent m oldTagKey tagKey contentKey tagVal kind
+              match decodeAll inner innerJson limit with
+                | @result.Ok v -> @result.Ok v
+                | @result.Err es -> @result.Err (rewriteAdjacentErrors es oldTagKey tagKey contentKey kind)
+        ) |> catch | DecodeError { path, message } -> @result.Err [DecodeError { path = path, message = message }]
+  }
+
+-- ---- 8. untagged ----
+
+fn candidateJsonForUntagged : BranchMeta -> String -> @json.JsonValue -> @option.Option @json.JsonValue
+fn candidateJsonForUntagged bm oldTagKey j =
+  match bm.kind with
+    | BranchUnit ->
+      match j with
+        | @json.JNull -> @option.Some (@json.JObject (@map.set (@map.empty ()) oldTagKey (@json.JString bm.tagVal)))
+        | _ -> @option.None
+    | BranchSingleValue ->
+      let m = @map.set (@map.set (@map.empty ()) oldTagKey (@json.JString bm.tagVal)) "value" j
+      @option.Some (@json.JObject m)
+    | BranchMultiTuple ->
+      match j with
+        | @json.JArray _ ->
+          let m = @map.set (@map.set (@map.empty ()) oldTagKey (@json.JString bm.tagVal)) "values" j
+          @option.Some (@json.JObject m)
+        | _ -> @option.None
+    | BranchFlattenedRecord ->
+      match j with
+        | @json.JObject rm ->
+          if @map.has rm oldTagKey then @option.None
+          else @option.Some (@json.JObject (@map.set rm oldTagKey (@json.JString bm.tagVal)))
+        | _ -> @option.None
+
+fn tryUntaggedLoop :
+  (@json.JsonValue -> a ! [DecodeError]) -> List BranchMeta -> String -> @json.JsonValue -> Int -> Int -> a ! [DecodeError]
+fn tryUntaggedLoop dec metas oldTagKey j i n =
+  if i < 0 || i >= n || i >= @list.len metas then
+    raise (DecodeError { path = "$", message = "value did not match any untagged variant" })
+  else
+    let bm = @list.at metas i
+    match candidateJsonForUntagged bm oldTagKey j with
+      | @option.None -> tryUntaggedLoop dec metas oldTagKey j (i + 1) n
+      | @option.Some cand ->
+        (dec cand)
+          |> catch
+            | DecodeError { path = _, message = _ } ->
+              tryUntaggedLoop dec metas oldTagKey j (i + 1) n
+
+fn makeUntaggedSchemaForBranch : BranchMeta -> String -> @json.JsonValue
+fn makeUntaggedSchemaForBranch bm oldTagKey =
+  match bm.kind with
+    | BranchUnit -> makeTypeJsonSchema "null"
+    | BranchSingleValue ->
+      match jsonSchemaObjProps bm.js with
+        | @option.Some props -> @map.getOr props "value" @json.JNull
+        | @option.None -> @json.JNull
+    | BranchMultiTuple ->
+      match jsonSchemaObjProps bm.js with
+        | @option.Some props -> @map.getOr props "values" @json.JNull
+        | @option.None -> @json.JNull
+    | BranchFlattenedRecord ->
+      stripTagFromObjectSchema bm.js oldTagKey
+
+fn makeUntaggedUnionSchema : List BranchMeta -> String -> @json.JsonValue
+fn makeUntaggedUnionSchema metas oldTagKey =
+  let branches = @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = makeUntaggedUnionLoop metas oldTagKey 0 (@list.len metas) out
+    @mutableArray.toList out)
+  makeAnyOfSchema branches
+
+fn makeUntaggedUnionLoop : List BranchMeta -> String -> Int -> Int -> MutableArray @json.JsonValue -> Unit with { Mut }
+fn makeUntaggedUnionLoop metas oldTagKey i n out =
+  if i < 0 || i >= n || i >= @list.len metas then ()
+  else
+    let _ = @mutableArray.push out (makeUntaggedSchemaForBranch (@list.at metas i) oldTagKey)
+    makeUntaggedUnionLoop metas oldTagKey (i + 1) n out
+
+pub fn untagged : Schema a -> Schema a
+pub fn untagged inner =
+  match jsonSchemaEnumStrings inner.jsonSchema with
+    | @option.Some _ -> inner
+    | @option.None ->
+      let oldTagKey = detectTagKey inner.jsonSchema
+      let (_, branchesOpt) = jsonSchemaUnionBranches inner.jsonSchema
+      let metas =
+        match branchesOpt with
+          | @option.Some arr -> collectBranchMetas arr oldTagKey
+          | @option.None -> []
+      if @list.len metas == 0 then inner
+      else
+        let kindMap = indexBranchKinds metas
+        let dec = inner.decodeJson
+        let enc = inner.encodeJson
+        let untaggedDec = \j -> tryUntaggedLoop dec metas oldTagKey j 0 (@list.len metas)
+        Schema {
+          decodeJson = untaggedDec,
+          encodeJson = \v ->
+            let j = enc v
+            match j with
+              | @json.JObject m ->
+                match @map.getOpt m oldTagKey with
+                  | @option.Some (@json.JString tagVal) ->
+                    match @map.getOpt kindMap tagVal with
+                      | @option.Some BranchUnit -> @json.JNull
+                      | @option.Some BranchSingleValue -> @map.getOr m "value" @json.JNull
+                      | @option.Some BranchMultiTuple -> @map.getOr m "values" @json.JNull
+                      | @option.Some BranchFlattenedRecord -> @json.JObject (@map.remove m oldTagKey)
+                      | @option.None -> j
+                  | _ -> j
+              | _ -> j,
+          jsonSchema = makeUntaggedUnionSchema metas oldTagKey,
+          collect = \j _ ->
+            (@result.Ok (untaggedDec j))
+              |> catch | DecodeError { path, message } -> @result.Err [DecodeError { path = path, message = message }]
+        }
+
+-- ---- 9. overrideVariant ----
+
+type VariantPayloadMode =
+  | VPayloadNone
+  | VPayloadFlattened
+  | VPayloadProp String
+
+fn findVariantBranch : Array @json.JsonValue -> String -> String -> Int -> Int -> @option.Option @json.JsonValue
+fn findVariantBranch arr tagKey target i n =
+  if i < 0 || i >= n || i >= @array.len arr then @option.None
+  else
+    let br = @array.at arr i
+    let (_, tv) = branchConstTag br
+    if tv == target then @option.Some br
+    else findVariantBranch arr tagKey target (i + 1) n
+
+fn isObjectJsonSchema : @json.JsonValue -> Bool
+fn isObjectJsonSchema js =
+  match js with
+    | @json.JObject m ->
+      match @map.getOpt m "type" with
+        | @option.Some (@json.JString "object") -> true
+        | _ -> @map.has m "properties"
+    | _ -> false
+
+fn detectVariantPayloadMode : @json.JsonValue -> String -> @json.JsonValue -> (VariantPayloadMode, @json.JsonValue)
+fn detectVariantPayloadMode branchJs tagKey subJs =
+  match jsonSchemaObjProps branchJs with
+    | @option.Some props ->
+      let rest = @map.remove props tagKey
+      let ks = @map.keys rest
+      if @list.len ks == 0 then (VPayloadNone, @json.JNull)
+      else if @list.len ks == 1 then
+        let pk = @list.at ks 0
+        let pjs = @map.getOr rest pk @json.JNull
+        if pk == "values" && isTupleJsonSchema pjs then
+          (VPayloadProp "values", pjs)
+        else if pk == "value" && not (isObjectJsonSchema pjs && not (isObjectJsonSchema subJs)) then
+          (VPayloadProp "value", pjs)
+        else if isObjectJsonSchema pjs && isObjectJsonSchema subJs then
+          (VPayloadProp pk, pjs)
+        else if isObjectJsonSchema subJs then
+          (VPayloadFlattened, stripTagFromObjectSchema branchJs tagKey)
+        else
+          (VPayloadProp pk, pjs)
+      else
+        (VPayloadFlattened, stripTagFromObjectSchema branchJs tagKey)
+    | @option.None -> (VPayloadNone, @json.JNull)
+
+fn replaceVariantBranchSchema :
+  @json.JsonValue -> String -> String -> VariantPayloadMode -> @json.JsonValue -> @json.JsonValue
+fn replaceVariantBranchSchema parentJs tagKey variantName mode subJs =
+  let (ukey, branchesOpt) = jsonSchemaUnionBranches parentJs
+  match (parentJs, branchesOpt) with
+    | (@json.JObject m, @option.Some arr) ->
+      let next = @mut.withLocalMut (\() ->
+        let out = @mutableArray.new ()
+        let _ = replaceVariantBranchLoop arr tagKey variantName mode subJs 0 (@array.len arr) out
+        @mutableArray.toArray out)
+      @json.JObject (@map.set m ukey (@json.JArray next))
+    | _ -> parentJs
+
+fn replaceVariantBranchLoop :
+  Array @json.JsonValue -> String -> String -> VariantPayloadMode -> @json.JsonValue -> Int -> Int -> MutableArray @json.JsonValue -> Unit with { Mut }
+fn replaceVariantBranchLoop arr tagKey variantName mode subJs i n out =
+  if i < 0 || i >= n || i >= @array.len arr then ()
+  else
+    let br = @array.at arr i
+    let (_, tv) = branchConstTag br
+    let updated =
+      if tv == variantName then
+        match mode with
+          | VPayloadNone -> br
+          | VPayloadProp pk -> replaceFieldJsonSchema br pk subJs
+          | VPayloadFlattened -> makeFlattenedTagBranchSchema tagKey variantName subJs
+      else br
+    let _ = @mutableArray.push out updated
+    replaceVariantBranchLoop arr tagKey variantName mode subJs (i + 1) n out
+
+pub fn overrideVariant : String -> Schema b -> Schema a -> Schema a
+pub fn overrideVariant variantName sub parent =
+  let tagKey = detectTagKey parent.jsonSchema
+  let (_, branchesOpt) = jsonSchemaUnionBranches parent.jsonSchema
+  let branchOpt =
+    match branchesOpt with
+      | @option.Some arr -> findVariantBranch arr tagKey variantName 0 (@array.len arr)
+      | @option.None -> @option.None
+  match branchOpt with
+    | @option.None -> parent
+    | @option.Some branchJs ->
+      let (mode, oldPayloadJs) = detectVariantPayloadMode branchJs tagKey sub.jsonSchema
+      let bridge = buildSchemaBridge oldPayloadJs sub.jsonSchema
+      let pDec = parent.decodeJson
+      let pEnc = parent.encodeJson
+      let sDec = sub.decodeJson
+      let sEnc = sub.encodeJson
+      Schema {
+        decodeJson = \j ->
+          match j with
+            | @json.JObject m ->
+              match @map.getOpt m tagKey with
+                | @option.Some (@json.JString tv) ->
+                  if tv != variantName then pDec j
+                  else
+                    match mode with
+                      | VPayloadNone -> pDec j
+                      | VPayloadProp pk ->
+                        if not (@map.has m pk) then pDec j
+                        else
+                          let raw = @map.getOr m pk @json.JNull
+                          let val = decodeWithPrefix ("." ++ pk) sDec raw
+                          let bridged = applyBridge bridge true (sEnc val)
+                          pDec (@json.JObject (@map.set m pk bridged))
+                      | VPayloadFlattened ->
+                        let rawObj = @json.JObject (@map.remove m tagKey)
+                        let val = sDec rawObj
+                        let bridged = applyBridge bridge true (sEnc val)
+                        match bridged with
+                          | @json.JObject bm -> pDec (@json.JObject (@map.set bm tagKey (@json.JString tv)))
+                          | _ -> pDec j
+                | _ -> pDec j
+            | _ -> pDec j,
+        encodeJson = \v ->
+          let j = pEnc v
+          match j with
+            | @json.JObject m ->
+              match @map.getOpt m tagKey with
+                | @option.Some (@json.JString tv) ->
+                  if tv != variantName then j
+                  else
+                    match mode with
+                      | VPayloadNone -> j
+                      | VPayloadProp pk ->
+                        if not (@map.has m pk) then j
+                        else
+                          let bridged = applyBridge bridge false (@map.getOr m pk @json.JNull)
+                          let outVal = (sEnc (sDec bridged)) |> catch | DecodeError { path = _, message = _ } -> bridged
+                          @json.JObject (@map.set m pk outVal)
+                      | VPayloadFlattened ->
+                        let bridged = applyBridge bridge false (@json.JObject (@map.remove m tagKey))
+                        let outVal = (sEnc (sDec bridged)) |> catch | DecodeError { path = _, message = _ } -> bridged
+                        match outVal with
+                          | @json.JObject om -> @json.JObject (@map.set om tagKey (@json.JString tv))
+                          | _ -> j
+                | _ -> j
+            | _ -> j,
+        jsonSchema = replaceVariantBranchSchema parent.jsonSchema tagKey variantName mode sub.jsonSchema,
+        collect = \j limit ->
+          match j with
+            | @json.JObject m ->
+              match @map.getOpt m tagKey with
+                | @option.Some (@json.JString tv) ->
+                  if tv != variantName then decodeAll parent j limit
+                  else
+                    match mode with
+                      | VPayloadNone -> decodeAll parent j limit
+                      | VPayloadProp pk ->
+                        if not (@map.has m pk) then decodeAll parent j limit
+                        else
+                          let raw = @map.getOr m pk @json.JNull
+                          match decodeAll sub raw limit with
+                            | @result.Ok val ->
+                              let bridged = applyBridge bridge true (sEnc val)
+                              decodeAll parent (@json.JObject (@map.set m pk bridged)) limit
+                            | @result.Err subErrs ->
+                              let prefixed = prefixErrorList ("." ++ pk) subErrs
+                              let siblings =
+                                match decodeAll parent (@json.JObject m) limit with
+                                  | @result.Ok _ -> []
+                                  | @result.Err pErrs -> filterErrorsNotUnder pErrs ("$." ++ pk)
+                              @result.Err (concatErrorLists prefixed siblings limit)
+                      | VPayloadFlattened ->
+                        let rawObj = @json.JObject (@map.remove m tagKey)
+                        match decodeAll sub rawObj limit with
+                          | @result.Ok val ->
+                            let bridged = applyBridge bridge true (sEnc val)
+                            match bridged with
+                              | @json.JObject bm -> decodeAll parent (@json.JObject (@map.set bm tagKey (@json.JString tv))) limit
+                              | _ -> decodeAll parent j limit
+                          | @result.Err subErrs -> @result.Err (clampTakeErrors subErrs limit)
+                | _ -> decodeAll parent j limit
+            | _ -> decodeAll parent j limit
+      }

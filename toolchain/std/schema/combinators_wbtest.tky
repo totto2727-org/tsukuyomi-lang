@@ -1,0 +1,331 @@
+-- Comprehensive tests for Part 1 value combinators (9 combinators)
+-- and Part 2 deriving (Schema(...)) end-to-end semantics.
+
+-- ---- Part 1 fixtures (plain deriving (Schema)) ----
+
+record BaseJob {
+  jobId : String,
+  kind : String,
+  retries : Int
+} deriving (Schema)
+
+type BaseStatus =
+  | BaseQueued
+  | BaseRunning
+  | BaseDone
+  deriving (Schema)
+
+type BaseEvent =
+  | Updated BaseJob
+  | RawInt Int
+  | Pair Int String
+  | Ping
+  deriving (Schema)
+
+-- ---- Part 2 fixtures (deriving (Schema(...)) fixed options) ----
+
+pub(all) type JobStatus =
+  | Queued
+  | Running
+  | Done
+  deriving (Schema(alias = { Queued = ["queued", "q"], Running = ["running"], Done = ["done", "completed"] }))
+
+pub(all) record JobUpdated {
+  jobId : String,
+  kind : String,
+  status : JobStatus
+} deriving (Schema(
+  alias = { jobId = ["job_id", "jobID", "id"], kind = ["type"] },
+  unknownFields = "reject"
+))
+
+pub(all) type WebhookEvent =
+  | JobUpdatedEvent JobUpdated
+  | Ping
+  deriving (Schema(
+  tag = "event",
+  alias = { JobUpdatedEvent = ["job.updated", "updated"], Ping = ["ping"] }
+))
+
+pub(all) type AdjacentWebhook =
+  | JobUpdatedAdj JobUpdated
+  | PairAdj Int String
+  | PingAdj
+  deriving (Schema(
+  tag = "event",
+  content = "data",
+  alias = { JobUpdatedAdj = ["job.updated"], PairAdj = ["pair"], PingAdj = ["ping"] }
+))
+
+pub(all) type UntaggedValue =
+  | Flag Bool
+  | Count Int
+  | Label String
+  | Empty
+  | Coord Int Int
+  deriving (Schema(untagged = true))
+
+pub(all) record LooseProfile {
+  userId : Int,
+  note : Option String
+} deriving (Schema(alias = { userId = ["user_id", "id"] }, unknownFields = "ignore"))
+
+fn errPathOf : Schema a -> String -> String
+fn errPathOf sc input =
+  (
+    let _ = decodeString sc input
+    "OK"
+  ) |> catch | DecodeError { path, message = _ } -> path
+
+fn errMsgOf : Schema a -> String -> String
+fn errMsgOf sc input =
+  (
+    let _ = decodeString sc input
+    "OK"
+  ) |> catch | DecodeError { path = _, message } -> message
+
+fn allPathsOf : Schema a -> String -> Int -> String
+fn allPathsOf sc input limit =
+  match decodeStringAll sc input limit with
+    | @result.Ok _ -> "OK"
+    | @result.Err es -> collectPathsLoop es 0 ""
+
+fn collectPathsLoop : List DecodeError -> Int -> String -> String
+fn collectPathsLoop es i acc =
+  if i < 0 || i >= @list.len es then acc
+  else
+    let (p, _) = decodeErrorParts (@list.at es i)
+    collectPathsLoop es (i + 1) (acc ++ p ++ ";")
+
+fn jsonObjHasKey : @json.JsonValue -> String -> Bool
+fn jsonObjHasKey j key =
+  match j with
+    | @json.JObject m -> @map.has m key
+    | _ -> false
+
+fn jsonHasAnyOf : @json.JsonValue -> Bool
+fn jsonHasAnyOf j = jsonObjHasKey j "anyOf"
+
+test "fieldAliases: pure rename, multi-alias decode, canonical encode & schema, fail-closed conflicts" =
+  (
+    let s = fieldAliases [("jobId", ["job_id", "id"]), ("kind", ["type"])] BaseJob.schema
+    -- Pure rename rejects old key
+    let _ = @test.assertEq (errPathOf s "{\"job_id\":\"1\",\"kind\":\"sync\",\"retries\":0}") "$.kind"
+    -- Multi-alias decode succeeds for canonical and decode-only alias
+    let j1 = decodeString s "{\"job_id\":\"abc\",\"type\":\"sync\",\"retries\":2}"
+    let _ = @test.assertEq j1.jobId "abc"
+    let j2 = decodeString s "{\"id\":\"xyz\",\"type\":\"sync\",\"retries\":3}"
+    let _ = @test.assertEq j2.jobId "xyz"
+    -- Encode uses canonical head only
+    let enc = encodeString s j2
+    let _ = @test.assertTrue (@str.contains enc "\"job_id\":\"xyz\"")
+    let _ = @test.assertTrue (@str.contains enc "\"type\":\"sync\"")
+    let _ = @test.assertTrue (not (@str.contains enc "\"jobId\""))
+    let _ = @test.assertTrue (not (@str.contains enc "\"id\":"))
+    -- JSON Schema uses canonical head only, NO anyOf bloat
+    let _ = @test.assertTrue (not (jsonHasAnyOf s.jsonSchema))
+    let propsOk =
+      match s.jsonSchema with
+        | @json.JObject m ->
+          match @map.getOpt m "properties" with
+            | @option.Some (@json.JObject ps) ->
+              @map.has ps "job_id" && @map.has ps "type" && not (@map.has ps "jobId") && not (@map.has ps "id")
+            | _ -> false
+        | _ -> false
+    let _ = @test.assertTrue propsOk
+    -- Wire diagnostic path reflects actual key on type mismatch and canonical key on missing
+    let _ = @test.assertEq (errPathOf s "{\"id\":123,\"type\":\"sync\",\"retries\":0}") "$.id"
+    let _ = @test.assertEq (errPathOf s "{\"type\":\"sync\",\"retries\":0}") "$.job_id"
+    let _ = @test.assertEq (allPathsOf s "{\"id\":123,\"retries\":\"bad\"}" 10) "$.id;$.type;$.retries;"
+    -- Fail-closed on simultaneous occurrence (canonical + alias)
+    let _ = @test.assertTrue (@str.contains (errMsgOf s "{\"job_id\":\"1\",\"id\":\"2\",\"type\":\"sync\",\"retries\":0}") "conflicting alias")
+    let _ = @test.assertTrue (@str.contains (allPathsOf s "{\"job_id\":\"1\",\"id\":\"2\",\"type\":\"sync\",\"retries\":0}" 10) "$.")
+    -- Empty alias list fails closed at runtime
+    let bad = fieldAliases [("jobId", [])] BaseJob.schema
+    let _ = @test.assertTrue (@str.contains (errMsgOf bad "{}") "empty alias list")
+    @test.assertTrue (allPathsOf bad "{}" 5 != "OK")
+  ) |> catch | DecodeError { path, message } -> @test.assertEq ("unexpected DecodeError at " ++ path ++ ": " ++ message) ""
+
+test "allowUnknownFields and rejectUnknownFields respect fieldAliases and fail closed on conflicts" =
+  (
+    let sStrict = fieldAliases [("jobId", ["job_id", "id"])] BaseJob.schema
+    let sLoose = allowUnknownFields sStrict
+    let v = decodeString sLoose "{\"id\":\"ok\",\"kind\":\"k\",\"retries\":1,\"extra\":99}"
+    let _ = @test.assertEq v.jobId "ok"
+    let _ = @test.assertEq (allPathsOf sLoose "{\"id\":\"ok\",\"kind\":\"k\",\"retries\":1,\"extra\":99}" 10) "OK"
+    -- Conflict still fails closed even with allowUnknownFields!
+    let _ = @test.assertTrue (@str.contains (errMsgOf sLoose "{\"job_id\":\"1\",\"id\":\"2\",\"kind\":\"k\",\"retries\":1,\"extra\":99}") "conflicting alias")
+    let _ = @test.assertTrue (allPathsOf sLoose "{\"job_id\":\"1\",\"id\":\"2\",\"kind\":\"k\",\"retries\":1,\"extra\":99}" 10 != "OK")
+    -- rejectUnknownFields on an allow-unknown schema rejects extras
+    let sRej = rejectUnknownFields LooseProfile.schema
+    let _ = @test.assertEq (errPathOf sRej "{\"user_id\":1,\"extra\":2}") "$.extra"
+    let _ = @test.assertEq (allPathsOf sRej "{\"user_id\":1,\"extra\":2}" 10) "$.extra;"
+    -- Existing alias still works inside allowUnknownFields(LooseProfile.schema)
+    let lp = decodeString LooseProfile.schema "{\"id\":7,\"extra\":true}"
+    let _ = @test.assertEq lp.userId 7
+    -- Conflict in LooseProfile (unknownFields = "ignore") still fails closed!
+    let _ = @test.assertTrue (@str.contains (errMsgOf LooseProfile.schema "{\"user_id\":7,\"id\":8}") "conflicting alias")
+    @test.assertTrue (allPathsOf LooseProfile.schema "{\"user_id\":7,\"id\":8}" 10 != "OK")
+  ) |> catch | DecodeError { path, message } -> @test.assertEq ("unexpected DecodeError at " ++ path ++ ": " ++ message) ""
+
+test "variantAliases, renameTag, adjacentTag, untagged combinators" =
+  (
+    -- Pure enum variantAliases
+    let sEnum = variantAliases [("BaseQueued", ["queued", "q"]), ("BaseDone", ["done"])] BaseStatus.schema
+    let _ = @test.assertEq (decodeString sEnum "\"q\"") BaseQueued
+    let _ = @test.assertEq (encodeString sEnum BaseQueued) "\"queued\""
+    let _ = @test.assertTrue (not (jsonHasAnyOf sEnum.jsonSchema))
+    let _ = @test.assertTrue (errPathOf sEnum "\"BaseQueued\"" == "$")
+    -- Tagged ADT renameTag + variantAliases
+    let sTag = variantAliases [("Updated", ["job.updated"]), ("Ping", ["ping"])] (renameTag "event" BaseEvent.schema)
+    let ev = decodeString sTag "{\"event\":\"job.updated\",\"jobId\":\"j1\",\"kind\":\"k\",\"retries\":0}"
+    let _ = @test.assertTrue (@str.contains (encodeString sTag ev) "\"event\":\"job.updated\"")
+    let _ = @test.assertEq (errPathOf sTag "{\"event\":\"unknown\"}") "$.event"
+    let _ = @test.assertEq (allPathsOf sTag "{\"event\":\"missing_payload\"}" 5) "$.event;"
+    -- adjacentTag
+    let sAdj = adjacentTag "type" "payload" BaseEvent.schema
+    let a1 = decodeString sAdj "{\"type\":\"Updated\",\"payload\":{\"jobId\":\"j2\",\"kind\":\"k\",\"retries\":1}}"
+    let encA1 = encodeString sAdj a1
+    let _ = @test.assertTrue (@str.contains encA1 "\"type\":\"Updated\"")
+    let _ = @test.assertTrue (@str.contains encA1 "\"payload\":{")
+    let _ = @test.assertEq (errPathOf sAdj "{\"type\":\"Updated\",\"payload\":{\"jobId\":1,\"kind\":\"k\",\"retries\":1}}") "$.payload.jobId"
+    let _ = @test.assertEq (allPathsOf sAdj "{\"type\":\"Updated\",\"payload\":{\"jobId\":1,\"retries\":\"bad\"}}" 10) "$.payload.jobId;$.payload.kind;$.payload.retries;"
+    let a2 = decodeString sAdj "{\"type\":\"Pair\",\"payload\":[1,\"hi\"]}"
+    let _ = @test.assertTrue (@str.contains (encodeString sAdj a2) "\"payload\":[1,\"hi\"]")
+    let a3 = decodeString sAdj "{\"type\":\"Ping\"}"
+    let _ = @test.assertEq (encodeString sAdj a3) "{\"type\":\"Ping\"}"
+    -- untagged
+    let sUn = untagged BaseEvent.schema
+    let u1 = decodeString sUn "null"
+    let _ = @test.assertEq (encodeString sUn u1) "null"
+    let u2 = decodeString sUn "[7,\"ok\"]"
+    let _ = @test.assertEq (encodeString sUn u2) "[7,\"ok\"]"
+    let u3 = decodeString sUn "{\"jobId\":\"u3\",\"kind\":\"k\",\"retries\":4}"
+    let _ = @test.assertTrue (@str.contains (encodeString sUn u3) "\"jobId\":\"u3\"")
+    @test.assertTrue (not (@str.contains (encodeString sUn u3) "_tag"))
+  ) |> catch | DecodeError { path, message } -> @test.assertEq ("unexpected DecodeError at " ++ path ++ ": " ++ message) ""
+
+test "overrideField and overrideVariant replace nested codecs consistently" =
+  (
+    let sJob = overrideField "retries" (refine "retries must be >= 0" (\n -> n >= 0) (int ())) BaseJob.schema
+    let _ = @test.assertEq (errPathOf sJob "{\"jobId\":\"1\",\"kind\":\"k\",\"retries\":-1}") "$.retries"
+    let _ = @test.assertEq (allPathsOf sJob "{\"jobId\":1,\"kind\":\"k\",\"retries\":-1}" 10) "$.retries;$.jobId;"
+    let okJob = decodeString sJob "{\"jobId\":\"1\",\"kind\":\"k\",\"retries\":2}"
+    let _ = @test.assertEq okJob.retries 2
+    -- overrideVariant on single-value variant
+    let sEv = overrideVariant "RawInt" (refine "positive" (\n -> n > 0) (int ())) BaseEvent.schema
+    let _ = @test.assertEq (errPathOf sEv "{\"_tag\":\"RawInt\",\"value\":-5}") "$.value"
+    let _ = @test.assertEq (encodeString sEv (decodeString sEv "{\"_tag\":\"RawInt\",\"value\":9}")) "{\"_tag\":\"RawInt\",\"value\":9}"
+    -- overrideVariant on flattened record variant
+    let sCustomJob = fieldAliases [("jobId", ["job_id"])] BaseJob.schema
+    let sEv2 = overrideVariant "Updated" sCustomJob BaseEvent.schema
+    let d = decodeString sEv2 "{\"_tag\":\"Updated\",\"job_id\":\"j9\",\"kind\":\"sync\",\"retries\":1}"
+    let encD = encodeString sEv2 d
+    let _ = @test.assertTrue (@str.contains encD "\"job_id\":\"j9\"")
+    @test.assertTrue (not (@str.contains encD "\"jobId\""))
+  ) |> catch | DecodeError { path, message } -> @test.assertEq ("unexpected DecodeError at " ++ path ++ ": " ++ message) ""
+
+test "deriving (Schema(...)) auto-composes WebhookEvent -> JobUpdated -> JobStatus" =
+  (
+    -- 1. Decode via aliases (job.updated, jobID, q) in ONE WebhookEvent.schema call
+    let ev = decodeString WebhookEvent.schema "{\"event\":\"job.updated\",\"jobID\":\"j-42\",\"type\":\"deploy\",\"status\":\"q\"}"
+    let _ =
+      match ev with
+        | JobUpdatedEvent ju ->
+          let _ = @test.assertEq ju.jobId "j-42"
+          let _ = @test.assertEq ju.kind "deploy"
+          @test.assertEq ju.status Queued
+        | Ping -> @test.assertTrue false
+    -- 2. Encode emits canonical names ONLY
+    let enc = encodeString WebhookEvent.schema ev
+    let _ = @test.assertTrue (@str.contains enc "\"event\":\"job.updated\"")
+    let _ = @test.assertTrue (@str.contains enc "\"job_id\":\"j-42\"")
+    let _ = @test.assertTrue (@str.contains enc "\"type\":\"deploy\"")
+    let _ = @test.assertTrue (@str.contains enc "\"status\":\"queued\"")
+    let _ = @test.assertTrue (not (@str.contains enc "\"jobID\""))
+    let _ = @test.assertTrue (not (@str.contains enc "\"jobId\""))
+    -- 3. Simultaneous alias conflict fails closed in BOTH decodeString and decodeStringAll (canonical+alias AND alias+alias)
+    let conflictInput = "{\"event\":\"job.updated\",\"job_id\":\"a\",\"id\":\"b\",\"type\":\"deploy\",\"status\":\"queued\"}"
+    let _ = @test.assertTrue (@str.contains (errMsgOf WebhookEvent.schema conflictInput) "conflicting alias")
+    let _ = @test.assertTrue (allPathsOf WebhookEvent.schema conflictInput 10 != "OK")
+    let aliasAliasConflict = "{\"event\":\"job.updated\",\"jobID\":\"a\",\"id\":\"b\",\"type\":\"deploy\",\"status\":\"queued\"}"
+    let _ = @test.assertTrue (@str.contains (errMsgOf WebhookEvent.schema aliasAliasConflict) "conflicting alias")
+    let _ = @test.assertTrue (allPathsOf WebhookEvent.schema aliasAliasConflict 10 != "OK")
+    -- 3b. JSON Schema assertions: canonical keys only, NO anyOf bloat on JobStatus/JobUpdated,
+    --     exact tag/content structure on AdjacentWebhook, raw schemas on UntaggedValue
+    let _ = @test.assertTrue (not (jsonHasAnyOf JobStatus.schema.jsonSchema))
+    let _ = @test.assertTrue (not (jsonHasAnyOf JobUpdated.schema.jsonSchema))
+    let statusEnumOk =
+      match JobStatus.schema.jsonSchema with
+        | @json.JObject m ->
+          match @map.getOpt m "enum" with
+            | @option.Some (@json.JArray arr) -> @array.len arr == 3
+            | _ -> false
+        | _ -> false
+    let _ = @test.assertTrue statusEnumOk
+    let juPropsOk =
+      match JobUpdated.schema.jsonSchema with
+        | @json.JObject m ->
+          match @map.getOpt m "properties" with
+            | @option.Some (@json.JObject ps) ->
+              @map.has ps "job_id" && @map.has ps "type" && @map.has ps "status"
+                && not (@map.has ps "jobId") && not (@map.has ps "jobID") && not (@map.has ps "id") && not (@map.has ps "kind")
+            | _ -> false
+        | _ -> false
+    let _ = @test.assertTrue juPropsOk
+    let adjJsOk =
+      match AdjacentWebhook.schema.jsonSchema with
+        | @json.JObject m ->
+          match @map.getOpt m "anyOf" with
+            | @option.Some (@json.JArray branches) ->
+              @array.len branches == 3 &&
+                match @array.at branches 0 with
+                  | @json.JObject b0 ->
+                    match @map.getOpt b0 "properties" with
+                      | @option.Some (@json.JObject ps) -> @map.has ps "event" && @map.has ps "data"
+                      | _ -> false
+                  | _ -> false
+            | _ -> false
+        | _ -> false
+    let _ = @test.assertTrue adjJsOk
+    let unJsOk =
+      match UntaggedValue.schema.jsonSchema with
+        | @json.JObject m ->
+          match @map.getOpt m "anyOf" with
+            | @option.Some (@json.JArray branches) ->
+              @array.len branches == 5 &&
+                not (@str.contains (@json.stringify UntaggedValue.schema.jsonSchema) "_tag")
+            | _ -> false
+        | _ -> false
+    let _ = @test.assertTrue unJsOk
+    -- 4. Wire diagnostic paths in decodeAll
+    let badInput = "{\"event\":\"updated\",\"id\":999,\"status\":\"bad\"}"
+    let _ = @test.assertEq (allPathsOf WebhookEvent.schema badInput 10) "$.id;$.type;$.status;"
+    -- 5. Adjacent-tagged WebhookEvent
+    let adjEv = decodeString AdjacentWebhook.schema "{\"event\":\"job.updated\",\"data\":{\"id\":\"a-1\",\"type\":\"run\",\"status\":\"completed\"}}"
+    let adjEnc = encodeString AdjacentWebhook.schema adjEv
+    let _ = @test.assertTrue (@str.contains adjEnc "\"event\":\"job.updated\"")
+    let _ = @test.assertTrue (@str.contains adjEnc "\"data\":{")
+    let _ = @test.assertTrue (@str.contains adjEnc "\"job_id\":\"a-1\"")
+    let _ = @test.assertTrue (@str.contains adjEnc "\"status\":\"done\"")
+    let _ = @test.assertEq (errPathOf AdjacentWebhook.schema "{\"event\":\"job.updated\",\"data\":{\"id\":1,\"type\":\"run\",\"status\":\"done\"}}") "$.data.id"
+    -- 6. Untagged ADT (declaration order, raw JSON encode)
+    let _ = @test.assertEq (encodeString UntaggedValue.schema (decodeString UntaggedValue.schema "true")) "true"
+    let _ = @test.assertEq (encodeString UntaggedValue.schema (decodeString UntaggedValue.schema "42")) "42"
+    let _ = @test.assertEq (encodeString UntaggedValue.schema (decodeString UntaggedValue.schema "\"hi\"")) "\"hi\""
+    let _ = @test.assertEq (encodeString UntaggedValue.schema (decodeString UntaggedValue.schema "null")) "null"
+    let _ = @test.assertEq (encodeString UntaggedValue.schema (decodeString UntaggedValue.schema "[1,2]")) "[1,2]"
+    -- 7. Value combinator override on top of derived WebhookEvent.schema
+    -- 7a. Pure rename: head "ju" is canonical for both decode and encode
+    let pureRenamed = renameTag "kind" (variantAliases [("job.updated", ["ju"])] WebhookEvent.schema)
+    let prEv = decodeString pureRenamed "{\"kind\":\"ju\",\"id\":\"pr-1\",\"type\":\"t\",\"status\":\"running\"}"
+    let prEnc = encodeString pureRenamed prEv
+    let _ = @test.assertTrue (@str.contains prEnc "\"kind\":\"ju\"")
+    let _ = @test.assertTrue (@str.contains prEnc "\"job_id\":\"pr-1\"")
+    -- 7b. Multi-alias: decode "ju", encode canonical head "job.updated"
+    let overridden = renameTag "kind" (variantAliases [("job.updated", ["job.updated", "ju"])] WebhookEvent.schema)
+    let ovEv = decodeString overridden "{\"kind\":\"ju\",\"id\":\"ov-1\",\"type\":\"t\",\"status\":\"running\"}"
+    let ovEnc = encodeString overridden ovEv
+    let _ = @test.assertTrue (@str.contains ovEnc "\"kind\":\"job.updated\"")
+    @test.assertTrue (@str.contains ovEnc "\"job_id\":\"ov-1\"")
+  ) |> catch | DecodeError { path, message } -> @test.assertEq ("unexpected DecodeError at " ++ path ++ ": " ++ message) ""

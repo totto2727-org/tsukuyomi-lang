@@ -1,0 +1,280 @@
+-- Fixed deriving (Schema(...)) option model, helpers, and compile-time validator.
+-- Supported options (exactly 5): alias, tag, content, untagged, unknownFields.
+-- Deprecated/abolished names (rename, renameAll, etc.) are rejected as unknown options.
+
+pub(all) record SchemaAliasEntry {
+  source : String,
+  names : List String
+}
+
+pub(all) record SchemaDeriveOpts {
+  aliases : List SchemaAliasEntry,
+  tagKey : String,
+  contentKey : String,
+  isUntagged : Bool,
+  ignoreUnknownFields : Bool
+}
+
+pub fn emptySchemaDeriveOpts : Unit -> SchemaDeriveOpts
+pub fn emptySchemaDeriveOpts () =
+  SchemaDeriveOpts {
+    aliases = [],
+    tagKey = "",
+    contentKey = "",
+    isUntagged = false,
+    ignoreUnknownFields = false
+  }
+
+fn findAliasEntryLoop : List SchemaAliasEntry -> String -> Int -> Int -> Option (List String)
+fn findAliasEntryLoop entries source i n =
+  if i < 0 || i >= n || i >= @list.len entries then None
+  else
+    let e = @list.at entries i
+    if e.source == source then Some e.names
+    else findAliasEntryLoop entries source (i + 1) n
+
+pub fn schemaAliasNamesFor : SchemaDeriveOpts -> String -> List String
+pub fn schemaAliasNamesFor opts source =
+  match findAliasEntryLoop opts.aliases source 0 (@list.len opts.aliases) with
+    | Some names -> if @list.len names > 0 then names else [source]
+    | None -> [source]
+
+pub fn schemaCanonicalName : SchemaDeriveOpts -> String -> String
+pub fn schemaCanonicalName opts source =
+  let names = schemaAliasNamesFor opts source
+  if @list.len names > 0 then @list.at names 0 else source
+
+pub fn schemaEffectiveTagKey : SchemaDeriveOpts -> String
+pub fn schemaEffectiveTagKey opts =
+  if opts.tagKey == "" then "_tag" else opts.tagKey
+
+fn memberNameListContains : List String -> String -> Int -> Int -> Bool
+fn memberNameListContains xs target i n =
+  if i < 0 || i >= n || i >= @list.len xs then false
+  else if @list.at xs i == target then true
+  else memberNameListContains xs target (i + 1) n
+
+fn checkDuplicateAliasStrings :
+  CheckerCtx -> String -> List String -> Int -> Int -> MutableMap String Int -> @syn.Span -> Unit with { Mut }
+fn checkDuplicateAliasStrings ctx lhs names i n seen sp =
+  if i < 0 || i >= n || i >= @list.len names then ()
+  else
+    let w = @list.at names i
+    let _ =
+      if @mutableMap.has seen w then
+        recordTypeErr ctx "TKY-TYPE-001" sp ("duplicate alias `" ++ w ++ "` in `alias` entry `" ++ lhs ++ "`")
+      else
+        @mutableMap.set seen w 1
+    checkDuplicateAliasStrings ctx lhs names (i + 1) n seen sp
+
+fn parseAliasEntriesLoop :
+  CheckerCtx -> List @syn.DeriveOpt -> Int -> Int -> List String ->
+  MutableMap String Int -> MutableArray SchemaAliasEntry -> Unit with { Mut }
+fn parseAliasEntriesLoop ctx entries i n memberNames seenLhs out =
+  if i < 0 || i >= n || i >= @list.len entries then ()
+  else
+    let e = @list.at entries i
+    let _ =
+      if not (memberNameListContains memberNames e.name 0 (@list.len memberNames)) then
+        recordTypeErr ctx "TKY-TYPE-001" e.span ("unknown field/variant `" ++ e.name ++ "` in `alias` option")
+      else if @mutableMap.has seenLhs e.name then
+        recordTypeErr ctx "TKY-TYPE-001" e.span ("duplicate `alias` entry for `" ++ e.name ++ "`")
+      else
+        let _ = @mutableMap.set seenLhs e.name 1
+        match e.value with
+          | @syn.DOptStrList names vsp ->
+            if @list.len names == 0 then
+              recordTypeErr ctx "TKY-TYPE-001" vsp ("option `alias` entry `" ++ e.name ++ "` cannot be an empty list []")
+            else
+              let seenLocal = @mutableMap.new ()
+              let _ = checkDuplicateAliasStrings ctx e.name names 0 (@list.len names) seenLocal vsp
+              @mutableArray.push out (SchemaAliasEntry { source = e.name, names = names })
+          | _ ->
+            recordTypeErr ctx "TKY-TYPE-001" e.span ("option `alias` entry `" ++ e.name ++ "` expects a non-empty list of strings [\"...\"]")
+    parseAliasEntriesLoop ctx entries (i + 1) n memberNames seenLhs out
+
+fn checkWireCollisionsForNames :
+  CheckerCtx -> String -> List String -> Int -> Int -> MutableMap String String -> @syn.Span -> Unit with { Mut }
+fn checkWireCollisionsForNames ctx member names i n wireOwner sp =
+  if i < 0 || i >= n || i >= @list.len names then ()
+  else
+    let w = @list.at names i
+    let _ =
+      if @mutableMap.has wireOwner w then
+        let prev = @mutableMap.getOr wireOwner w ""
+        recordTypeErr ctx "TKY-TYPE-001" sp ("conflicting Schema wire name `" ++ w ++ "` between `" ++ prev ++ "` and `" ++ member ++ "`")
+      else
+        @mutableMap.set wireOwner w member
+    checkWireCollisionsForNames ctx member names (i + 1) n wireOwner sp
+
+fn checkMemberWireCollisions :
+  CheckerCtx -> SchemaDeriveOpts -> List String -> Int -> Int -> MutableMap String String -> @syn.Span -> Unit with { Mut }
+fn checkMemberWireCollisions ctx opts members i n wireOwner sp =
+  if i < 0 || i >= n || i >= @list.len members then ()
+  else
+    let m = @list.at members i
+    let cands = schemaAliasNamesFor opts m
+    let _ = checkWireCollisionsForNames ctx m cands 0 (@list.len cands) wireOwner sp
+    checkMemberWireCollisions ctx opts members (i + 1) n wireOwner sp
+
+-- declKind: 0 = Record, 1 = ADT, 2 = Refinement
+fn parseSchemaDeriveOpts :
+  CheckerCtx -> List @syn.DeriveOpt -> @syn.Span -> Int -> List String -> SchemaDeriveOpts with { Mut }
+fn parseSchemaDeriveOpts ctx optList sp declKind memberNames =
+  if @list.len optList == 0 then emptySchemaDeriveOpts ()
+  else if declKind == 2 then
+    let _ = recordTypeErr ctx "TKY-TYPE-001" sp "deriving (Schema(...)) options are only valid on records and ADTs"
+    emptySchemaDeriveOpts ()
+  else
+    let seenKeys = @mutableMap.new ()
+    let aliasesBuf = @mutableArray.new ()
+    let tagRef = @mutableArray.fromList [""]
+    let contentRef = @mutableArray.fromList [""]
+    let untaggedRef = @mutableArray.fromList [false]
+    let ignoreUnknownRef = @mutableArray.fromList [false]
+    let _ = parseSchemaDeriveOptsLoop ctx optList 0 (@list.len optList) declKind memberNames seenKeys aliasesBuf tagRef contentRef untaggedRef ignoreUnknownRef
+    let tagKey = @mutableArray.getOr tagRef 0 ""
+    let contentKey = @mutableArray.getOr contentRef 0 ""
+    let isUntagged = @mutableArray.getOr untaggedRef 0 false
+    let ignoreUnknown = @mutableArray.getOr ignoreUnknownRef 0 false
+    let _ =
+      if contentKey != "" && tagKey == "" then
+        recordTypeErr ctx "TKY-TYPE-001" sp "option `content` requires `tag` to also be specified"
+      else ()
+    let _ =
+      if tagKey != "" && contentKey != "" && tagKey == contentKey then
+        recordTypeErr ctx "TKY-TYPE-001" sp "options `tag` and `content` must be distinct"
+      else ()
+    let _ =
+      if isUntagged && (tagKey != "" || contentKey != "") then
+        recordTypeErr ctx "TKY-TYPE-001" sp "option `untagged = true` cannot be combined with `tag` or `content`"
+      else ()
+    let opts = SchemaDeriveOpts {
+      aliases = @mutableArray.toList aliasesBuf,
+      tagKey = tagKey,
+      contentKey = contentKey,
+      isUntagged = isUntagged,
+      ignoreUnknownFields = ignoreUnknown
+    }
+    let wireOwner = @mutableMap.new ()
+    let _ = checkMemberWireCollisions ctx opts memberNames 0 (@list.len memberNames) wireOwner sp
+    opts
+
+fn parseSchemaDeriveOptsLoop :
+  CheckerCtx -> List @syn.DeriveOpt -> Int -> Int -> Int -> List String ->
+  MutableMap String Int -> MutableArray SchemaAliasEntry ->
+  MutableArray String -> MutableArray String -> MutableArray Bool -> MutableArray Bool -> Unit with { Mut }
+fn parseSchemaDeriveOptsLoop ctx optList i n declKind memberNames seenKeys aliasesBuf tagRef contentRef untaggedRef ignoreUnknownRef =
+  if i < 0 || i >= n || i >= @list.len optList then ()
+  else
+    let opt = @list.at optList i
+    let _ =
+      if @mutableMap.has seenKeys opt.name then
+        recordTypeErr ctx "TKY-TYPE-001" opt.span ("duplicate deriving (Schema) option `" ++ opt.name ++ "`")
+      else
+        let _ = @mutableMap.set seenKeys opt.name 1
+        if opt.name == "alias" then
+          match opt.value with
+            | @syn.DOptMap entries _ ->
+              let seenLhs = @mutableMap.new ()
+              parseAliasEntriesLoop ctx entries 0 (@list.len entries) memberNames seenLhs aliasesBuf
+            | _ ->
+              recordTypeErr ctx "TKY-TYPE-001" opt.span "option `alias` expects a map { name = [\"...\"] }"
+        else if opt.name == "tag" then
+          if declKind == 0 then
+            recordTypeErr ctx "TKY-TYPE-001" opt.span "option `tag` is only valid on ADTs, not records"
+          else
+            match opt.value with
+              | @syn.DOptStr s vsp ->
+                if @str.len s == 0 then
+                  recordTypeErr ctx "TKY-TYPE-001" vsp "option `tag` requires a non-empty string"
+                else
+                  let _ = @mutableArray.set tagRef 0 s
+                  ()
+              | _ ->
+                recordTypeErr ctx "TKY-TYPE-001" opt.span "option `tag` requires a non-empty string"
+        else if opt.name == "content" then
+          if declKind == 0 then
+            recordTypeErr ctx "TKY-TYPE-001" opt.span "option `content` is only valid on ADTs, not records"
+          else
+            match opt.value with
+              | @syn.DOptStr s vsp ->
+                if @str.len s == 0 then
+                  recordTypeErr ctx "TKY-TYPE-001" vsp "option `content` requires a non-empty string"
+                else
+                  let _ = @mutableArray.set contentRef 0 s
+                  ()
+              | _ ->
+                recordTypeErr ctx "TKY-TYPE-001" opt.span "option `content` requires a non-empty string"
+        else if opt.name == "untagged" then
+          if declKind == 0 then
+            recordTypeErr ctx "TKY-TYPE-001" opt.span "option `untagged` is only valid on ADTs, not records"
+          else
+            match opt.value with
+              | @syn.DOptBool b _ ->
+                let _ = @mutableArray.set untaggedRef 0 b
+                ()
+              | _ ->
+                recordTypeErr ctx "TKY-TYPE-001" opt.span "option `untagged` requires a boolean (true or false)"
+        else if opt.name == "unknownFields" then
+          if declKind == 1 then
+            recordTypeErr ctx "TKY-TYPE-001" opt.span "option `unknownFields` is only valid on records, not ADTs"
+          else
+            match opt.value with
+              | @syn.DOptStr s vsp ->
+                if s == "ignore" then
+                  let _ = @mutableArray.set ignoreUnknownRef 0 true
+                  ()
+                else if s == "reject" then
+                  let _ = @mutableArray.set ignoreUnknownRef 0 false
+                  ()
+                else
+                  recordTypeErr ctx "TKY-TYPE-001" vsp "option `unknownFields` must be \"reject\" or \"ignore\""
+              | _ ->
+                recordTypeErr ctx "TKY-TYPE-001" opt.span "option `unknownFields` must be \"reject\" or \"ignore\""
+        else
+          recordTypeErr ctx "TKY-TYPE-001" opt.span ("unknown deriving (Schema) option `" ++ opt.name ++ "` (supported: alias, tag, content, untagged, unknownFields)")
+    parseSchemaDeriveOptsLoop ctx optList (i + 1) n declKind memberNames seenKeys aliasesBuf tagRef contentRef untaggedRef ignoreUnknownRef
+
+fn validateDeriveItemsLoop :
+  CheckerCtx -> List @syn.DeriveItem -> Int -> Int -> Int -> List String ->
+  Bool -> SchemaDeriveOpts -> (Bool, SchemaDeriveOpts) with { Mut }
+fn validateDeriveItemsLoop ctx ds i n declKind memberNames hasSchema opts =
+  if i < 0 || i >= n || i >= @list.len ds then (hasSchema, opts)
+  else
+    let item = @list.at ds i
+    if item.name == "Schema" then
+      if hasSchema then
+        let _ = recordTypeErr ctx "TKY-TYPE-001" item.span "duplicate deriving trait `Schema`"
+        validateDeriveItemsLoop ctx ds (i + 1) n declKind memberNames true opts
+      else
+        let nextOpts = parseSchemaDeriveOpts ctx item.opts item.span declKind memberNames
+        validateDeriveItemsLoop ctx ds (i + 1) n declKind memberNames true nextOpts
+    else
+      let _ = recordTypeErr ctx "TKY-TYPE-001" item.span ("unknown deriving trait `" ++ item.name ++ "` (supported: Schema)")
+      validateDeriveItemsLoop ctx ds (i + 1) n declKind memberNames hasSchema opts
+
+fn validateDeriveItems :
+  CheckerCtx -> List @syn.DeriveItem -> @syn.Span -> Int -> List String -> (Bool, SchemaDeriveOpts) with { Mut }
+fn validateDeriveItems ctx ds _sp declKind memberNames =
+  validateDeriveItemsLoop ctx ds 0 (@list.len ds) declKind memberNames false (emptySchemaDeriveOpts ())
+
+fn variantNamesOf : List VariantInfo -> Int -> Int -> MutableArray String -> List String with { Mut }
+fn variantNamesOf vs i n out =
+  if i < 0 || i >= n || i >= @list.len vs then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@list.at vs i).name
+    variantNamesOf vs (i + 1) n out
+
+fn checkFlattenedRecordTagConflict :
+  CheckerCtx -> AdtInfo -> VariantInfo -> RecordInfo -> String -> Int -> Int -> Bool with { Mut }
+fn checkFlattenedRecordTagConflict ctx adt v rec effTagKey i n =
+  if i < 0 || i >= n || i >= @list.len rec.fieldNames then false
+  else
+    let fname = @list.at rec.fieldNames i
+    let cands = schemaAliasNamesFor rec.schemaOpts fname
+    if memberNameListContains cands effTagKey 0 (@list.len cands) then
+      let _ = recordTypeErr ctx "TKY-TYPE-001" adt.span ("cannot derive Schema for ADT `" ++ adt.id.name ++ "`: variant `" ++ v.name ++ "` flattens record `" ++ rec.name ++ "` whose wire name `" ++ effTagKey ++ "` conflicts with tag key")
+      true
+    else
+      checkFlattenedRecordTagConflict ctx adt v rec effTagKey (i + 1) n
