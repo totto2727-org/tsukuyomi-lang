@@ -1,0 +1,259 @@
+-- Fast zero-copy buffer-direct JSON parser for tjq.
+-- Uses cursor : MutableArray Int ([0] = nextPos, [1] = errFlag) instead of Ref so every
+-- function stays eligible for the compiler's unboxed _fast ABI (zero bzero, zero tky_val_eq).
+-- Also inlines string/int/ws scanning inside the object/array loops to avoid per-token calls.
+-- Sets cursor[1] = 1 on any edge case (escapes, control chars, floats, exponents, 19+ digits,
+-- deep nesting, or syntax errors) so the caller falls back cleanly to @json.parseNextDoc.
+
+fn skipJsonBufWs : MutableBuffer -> Int -> Int -> Int with { Mut }
+fn skipJsonBufWs buf pos n =
+  if pos < n then
+    let b = @mutableBuffer.byteAtOr buf pos (-1)
+    if b == 32 || b == 9 || b == 10 || b == 13 then
+      skipJsonBufWs buf (pos + 1) n
+    else pos
+  else pos
+
+fn scanJsonBufStrEnd : MutableBuffer -> Int -> Int -> Int with { Mut }
+fn scanJsonBufStrEnd buf pos n =
+  if pos >= n then -1
+  else
+    let b = @mutableBuffer.byteAtOr buf pos (-1)
+    if b == 34 then pos
+    else if b == 92 || b < 32 then -1
+    else scanJsonBufStrEnd buf (pos + 1) n
+
+fn scanJsonBufIntEnd : MutableBuffer -> Int -> Int -> Int -> Int -> Int with { Mut }
+fn scanJsonBufIntEnd buf pos n cnt lim =
+  if pos >= n then pos
+  else
+    let b = @mutableBuffer.byteAtOr buf pos (-1)
+    if b >= 48 && b <= 57 then
+      if cnt < lim then scanJsonBufIntEnd buf (pos + 1) n (cnt + 1) lim else -1
+    else if b == 46 || b == 101 || b == 69 then -1
+    else pos
+
+fn scanJsonBufIntAcc : MutableBuffer -> Int -> Int -> Int -> Int with { Mut }
+fn scanJsonBufIntAcc buf pos endPos acc =
+  if pos >= endPos then acc
+  else
+    let b = @mutableBuffer.byteAtOr buf pos (-1)
+    scanJsonBufIntAcc buf (pos + 1) endPos (acc * 10 + (b - 48))
+
+fn setJsonCursorErr : MutableArray Int -> @json.Doc with { Mut }
+fn setJsonCursorErr cursor =
+  let _ =
+    if @mutableArray.len cursor >= 2 then
+      @mutableArray.setAt cursor 1 1
+    else ()
+  @json.JdNull
+
+fn setJsonCursorPos : MutableArray Int -> Int -> Unit with { Mut }
+fn setJsonCursorPos cursor pos =
+  if @mutableArray.len cursor >= 2 then
+    @mutableArray.setAt cursor 0 pos
+  else ()
+
+fn getJsonCursorPos : MutableArray Int -> Int with { Mut }
+fn getJsonCursorPos cursor =
+  if @mutableArray.len cursor >= 2 then @mutableArray.at cursor 0 else 0
+
+fn getJsonCursorErr : MutableArray Int -> Int with { Mut }
+fn getJsonCursorErr cursor =
+  if @mutableArray.len cursor >= 2 then @mutableArray.at cursor 1 else 1
+
+fn parseJsonBufArrLoop : Int -> MutableBuffer -> Int -> Int -> MutableArray Int -> MutableArray @json.Doc -> @json.Doc with { Mut }
+fn parseJsonBufArrLoop depth buf pos n cursor acc =
+  if pos >= n then setJsonCursorErr cursor
+  else
+    let b0 = @mutableBuffer.byteAtOr buf pos (-1)
+    let val =
+      if b0 == 123 then
+        let p1 = skipJsonBufWs buf (pos + 1) n
+        if p1 < n && @mutableBuffer.byteAtOr buf p1 (-1) == 125 then
+          let _ = setJsonCursorPos cursor (p1 + 1)
+          @json.JdObject (@array.empty ())
+        else
+          parseJsonBufObjLoop (depth + 1) buf p1 n cursor (@mutableArray.withCapacity 4)
+      else if b0 == 34 then
+        let sp = scanJsonBufStrEnd buf (pos + 1) n
+        if sp < 0 then setJsonCursorErr cursor
+        else
+          let _ = setJsonCursorPos cursor (sp + 1)
+          @json.JdString (@mutableBuffer.sliceClamped buf (pos + 1) sp)
+      else if b0 >= 48 && b0 <= 57 then
+        if b0 == 48 then
+          let nxt = pos + 1
+          let nb = if nxt < n then @mutableBuffer.byteAtOr buf nxt (-1) else -1
+          if (nb >= 48 && nb <= 57) || nb == 46 || nb == 101 || nb == 69 then setJsonCursorErr cursor
+          else
+            let _ = setJsonCursorPos cursor nxt
+            @json.JdInt 0
+        else
+          let pe = scanJsonBufIntEnd buf (pos + 1) n 1 18
+          if pe < 0 then setJsonCursorErr cursor
+          else
+            let _ = setJsonCursorPos cursor pe
+            @json.JdInt (scanJsonBufIntAcc buf (pos + 1) pe (b0 - 48))
+      else
+        parseJsonBufValue depth buf pos n cursor
+    if getJsonCursorErr cursor != 0 then @json.JdNull
+    else
+      let _ = @mutableArray.push acc val
+      let p2 = skipJsonBufWs buf (getJsonCursorPos cursor) n
+      if p2 >= n then setJsonCursorErr cursor
+      else
+        let bc = @mutableBuffer.byteAtOr buf p2 (-1)
+        if bc == 44 then
+          let p3 = skipJsonBufWs buf (p2 + 1) n
+          parseJsonBufArrLoop depth buf p3 n cursor acc
+        else if bc == 93 then
+          let _ = setJsonCursorPos cursor (p2 + 1)
+          @json.JdArray (@mutableArray.toArray acc)
+        else
+          setJsonCursorErr cursor
+
+fn parseJsonBufObjLoop : Int -> MutableBuffer -> Int -> Int -> MutableArray Int -> MutableArray (String, @json.Doc) -> @json.Doc with { Mut }
+fn parseJsonBufObjLoop depth buf pos n cursor acc =
+  if depth >= 64 || pos >= n || @mutableBuffer.byteAtOr buf pos (-1) != 34 then
+    setJsonCursorErr cursor
+  else
+    let kEnd = scanJsonBufStrEnd buf (pos + 1) n
+    if kEnd < 0 then setJsonCursorErr cursor
+    else
+      let key = @mutableBuffer.sliceClamped buf (pos + 1) kEnd
+      let pCol = skipJsonBufWs buf (kEnd + 1) n
+      if pCol >= n || @mutableBuffer.byteAtOr buf pCol (-1) != 58 then
+        setJsonCursorErr cursor
+      else
+        let pv = skipJsonBufWs buf (pCol + 1) n
+        if pv >= n then setJsonCursorErr cursor
+        else
+          let bv = @mutableBuffer.byteAtOr buf pv (-1)
+          let val =
+            if bv == 34 then
+              let sEnd = scanJsonBufStrEnd buf (pv + 1) n
+              if sEnd < 0 then setJsonCursorErr cursor
+              else
+                let _ = setJsonCursorPos cursor (sEnd + 1)
+                @json.JdString (@mutableBuffer.sliceClamped buf (pv + 1) sEnd)
+            else if bv >= 48 && bv <= 57 then
+              if bv == 48 then
+                let nxt = pv + 1
+                let nb = if nxt < n then @mutableBuffer.byteAtOr buf nxt (-1) else -1
+                if (nb >= 48 && nb <= 57) || nb == 46 || nb == 101 || nb == 69 then setJsonCursorErr cursor
+                else
+                  let _ = setJsonCursorPos cursor nxt
+                  @json.JdInt 0
+              else
+                let pe = scanJsonBufIntEnd buf (pv + 1) n 1 18
+                if pe < 0 then setJsonCursorErr cursor
+                else
+                  let _ = setJsonCursorPos cursor pe
+                  @json.JdInt (scanJsonBufIntAcc buf (pv + 1) pe (bv - 48))
+            else
+              parseJsonBufValue depth buf pv n cursor
+          if getJsonCursorErr cursor != 0 then @json.JdNull
+          else
+            let _ = @mutableArray.push acc (key, val)
+            let p4 = skipJsonBufWs buf (getJsonCursorPos cursor) n
+            if p4 >= n then setJsonCursorErr cursor
+            else
+              let bc = @mutableBuffer.byteAtOr buf p4 (-1)
+              if bc == 44 then
+                let p5 = skipJsonBufWs buf (p4 + 1) n
+                parseJsonBufObjLoop depth buf p5 n cursor acc
+              else if bc == 125 then
+                let _ = setJsonCursorPos cursor (p4 + 1)
+                @json.JdObject (@mutableArray.toArray acc)
+              else
+                setJsonCursorErr cursor
+
+fn parseJsonBufValue : Int -> MutableBuffer -> Int -> Int -> MutableArray Int -> @json.Doc with { Mut }
+fn parseJsonBufValue depth buf p n cursor =
+  if depth >= 64 || p >= n then
+    setJsonCursorErr cursor
+  else
+    let b = @mutableBuffer.byteAtOr buf p (-1)
+    if b == 34 then
+      let sp = scanJsonBufStrEnd buf (p + 1) n
+      if sp < 0 then setJsonCursorErr cursor
+      else
+        let _ = setJsonCursorPos cursor (sp + 1)
+        @json.JdString (@mutableBuffer.sliceClamped buf (p + 1) sp)
+    else if b == 123 then
+      let p1 = skipJsonBufWs buf (p + 1) n
+      if p1 < n && @mutableBuffer.byteAtOr buf p1 (-1) == 125 then
+        let _ = setJsonCursorPos cursor (p1 + 1)
+        @json.JdObject (@array.empty ())
+      else
+        parseJsonBufObjLoop (depth + 1) buf p1 n cursor (@mutableArray.withCapacity 4)
+    else if b == 91 then
+      let p1 = skipJsonBufWs buf (p + 1) n
+      if p1 < n && @mutableBuffer.byteAtOr buf p1 (-1) == 93 then
+        let _ = setJsonCursorPos cursor (p1 + 1)
+        @json.JdArray (@array.empty ())
+      else
+        parseJsonBufArrLoop (depth + 1) buf p1 n cursor (@mutableArray.withCapacity 8)
+    else if b == 45 then
+      let i0 = p + 1
+      if i0 >= n then setJsonCursorErr cursor
+      else
+        let b0 = @mutableBuffer.byteAtOr buf i0 (-1)
+        if b0 < 48 || b0 > 57 then setJsonCursorErr cursor
+        else if b0 == 48 then
+          let nxt = i0 + 1
+          let nb = if nxt < n then @mutableBuffer.byteAtOr buf nxt (-1) else -1
+          if (nb >= 48 && nb <= 57) || nb == 46 || nb == 101 || nb == 69 then setJsonCursorErr cursor
+          else
+            let _ = setJsonCursorPos cursor nxt
+            @json.JdInt 0
+        else
+          let pe = scanJsonBufIntEnd buf (i0 + 1) n 1 18
+          if pe < 0 then setJsonCursorErr cursor
+          else
+            let _ = setJsonCursorPos cursor pe
+            @json.JdInt (0 - scanJsonBufIntAcc buf (i0 + 1) pe (b0 - 48))
+    else if b >= 48 && b <= 57 then
+      if b == 48 then
+        let nxt = p + 1
+        let nb = if nxt < n then @mutableBuffer.byteAtOr buf nxt (-1) else -1
+        if (nb >= 48 && nb <= 57) || nb == 46 || nb == 101 || nb == 69 then setJsonCursorErr cursor
+        else
+          let _ = setJsonCursorPos cursor nxt
+          @json.JdInt 0
+      else
+        let pe = scanJsonBufIntEnd buf (p + 1) n 1 18
+        if pe < 0 then setJsonCursorErr cursor
+        else
+          let _ = setJsonCursorPos cursor pe
+          @json.JdInt (scanJsonBufIntAcc buf (p + 1) pe (b - 48))
+    else if b == 116 then
+      if p + 4 <= n && @mutableBuffer.byteAtOr buf (p + 1) (-1) == 114 && @mutableBuffer.byteAtOr buf (p + 2) (-1) == 117 && @mutableBuffer.byteAtOr buf (p + 3) (-1) == 101 then
+        let _ = setJsonCursorPos cursor (p + 4)
+        @json.JdBool true
+      else setJsonCursorErr cursor
+    else if b == 102 then
+      if p + 5 <= n && @mutableBuffer.byteAtOr buf (p + 1) (-1) == 97 && @mutableBuffer.byteAtOr buf (p + 2) (-1) == 108 && @mutableBuffer.byteAtOr buf (p + 3) (-1) == 115 && @mutableBuffer.byteAtOr buf (p + 4) (-1) == 101 then
+        let _ = setJsonCursorPos cursor (p + 5)
+        @json.JdBool false
+      else setJsonCursorErr cursor
+    else if b == 110 then
+      if p + 4 <= n && @mutableBuffer.byteAtOr buf (p + 1) (-1) == 117 && @mutableBuffer.byteAtOr buf (p + 2) (-1) == 108 && @mutableBuffer.byteAtOr buf (p + 3) (-1) == 108 then
+        let _ = setJsonCursorPos cursor (p + 4)
+        @json.JdNull
+      else setJsonCursorErr cursor
+    else
+      setJsonCursorErr cursor
+
+-- Attempts to parse a single JSON document starting after whitespace at startPos directly from buf.
+-- On success: cursor[1] == 0, cursor[0] holds nextPos, returns parsed Doc.
+-- On edge case/error: cursor[1] == 1, caller falls back to @json.parseNextDoc.
+fn parseNextDocBufFast : MutableBuffer -> Int -> Int -> MutableArray Int -> @json.Doc with { Mut }
+fn parseNextDocBufFast buf startPos n cursor =
+  if @mutableArray.len cursor >= 2 then
+    let _ = @mutableArray.setAt cursor 0 startPos
+    let _ = @mutableArray.setAt cursor 1 0
+    parseJsonBufValue 0 buf startPos n cursor
+  else
+    @json.JdNull

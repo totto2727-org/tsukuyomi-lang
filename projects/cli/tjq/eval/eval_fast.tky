@@ -1,0 +1,468 @@
+-- Filter normalization, zero-allocation predicate fast path, and streaming iterators for tjq.
+
+-- ---- Filter Normalization (Right-Associate FPipe Chains) ----
+
+fn mkPipeNorm : @ast.Filter -> @ast.Filter -> @ast.Filter
+fn mkPipeNorm lhs rhs =
+  match lhs with
+    | @ast.FPipe a b -> mkPipeNorm a (mkPipeNorm b rhs)
+    | @ast.FIdentity -> rhs
+    | _ ->
+      match rhs with
+        | @ast.FIdentity -> lhs
+        | _ -> @ast.FPipe lhs rhs
+
+fn normFilterArr : Array @ast.Filter -> Int -> Int -> MutableArray @ast.Filter -> Array @ast.Filter with { Mut }
+fn normFilterArr arr i n out =
+  if i < 0 || i >= @array.len arr || i >= n then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (normalizeFilter (@array.at arr i))
+    normFilterArr arr (i + 1) n out
+
+fn normInterpArr : Array @ast.InterpPart -> Int -> Int -> MutableArray @ast.InterpPart -> Array @ast.InterpPart with { Mut }
+fn normInterpArr arr i n out =
+  if i < 0 || i >= @array.len arr || i >= n then @mutableArray.toArray out
+  else
+    let part =
+      match @array.at arr i with
+        | @ast.ILit s -> @ast.ILit s
+        | @ast.IExpr f -> @ast.IExpr (normalizeFilter f)
+    let _ = @mutableArray.push out part
+    normInterpArr arr (i + 1) n out
+
+fn normObjFields : Array @ast.ObjField -> Int -> Int -> MutableArray @ast.ObjField -> Array @ast.ObjField with { Mut }
+fn normObjFields arr i n out =
+  if i < 0 || i >= @array.len arr || i >= n then @mutableArray.toArray out
+  else
+    let entry = @array.at arr i
+    let k =
+      match entry.key with
+        | @ast.KeyLit s -> @ast.KeyLit s
+        | @ast.KeyExpr kf -> @ast.KeyExpr (normalizeFilter kf)
+    let _ = @mutableArray.push out (@ast.ObjField { key = k, val = normalizeFilter entry.val })
+    normObjFields arr (i + 1) n out
+
+fn normIfBranches : Array (@ast.Filter, @ast.Filter) -> Int -> Int -> MutableArray (@ast.Filter, @ast.Filter) -> Array (@ast.Filter, @ast.Filter) with { Mut }
+fn normIfBranches arr i n out =
+  if i < 0 || i >= @array.len arr || i >= n then @mutableArray.toArray out
+  else
+    let (c, t) = @array.at arr i
+    let _ = @mutableArray.push out (normalizeFilter c, normalizeFilter t)
+    normIfBranches arr (i + 1) n out
+
+fn normOptFilter : @option.Option @ast.Filter -> @option.Option @ast.Filter with { Mut }
+fn normOptFilter opt =
+  match opt with
+    | @option.None -> @option.None
+    | @option.Some f -> @option.Some (normalizeFilter f)
+
+pub fn normalizeFilter : @ast.Filter -> @ast.Filter with { Mut }
+pub fn normalizeFilter flt =
+  match flt with
+    | @ast.FPipe lhs rhs ->
+      mkPipeNorm (normalizeFilter lhs) (normalizeFilter rhs)
+    | @ast.FComma lhs rhs ->
+      @ast.FComma (normalizeFilter lhs) (normalizeFilter rhs)
+    | @ast.FArray inner ->
+      @ast.FArray (normalizeFilter inner)
+    | @ast.FObject entries ->
+      let n = @array.len entries
+      @ast.FObject (normObjFields entries 0 n (@mutableArray.withCapacity n))
+    | @ast.FIndex idxExpr opt ->
+      @ast.FIndex (normalizeFilter idxExpr) opt
+    | @ast.FSlice sOpt eOpt opt ->
+      @ast.FSlice (normOptFilter sOpt) (normOptFilter eOpt) opt
+    | @ast.FStrInterp parts ->
+      let n = @array.len parts
+      @ast.FStrInterp (normInterpArr parts 0 n (@mutableArray.withCapacity n))
+    | @ast.FAs src v body ->
+      @ast.FAs (normalizeFilter src) v (normalizeFilter body)
+    | @ast.FReduce src v initE updE ->
+      @ast.FReduce (normalizeFilter src) v (normalizeFilter initE) (normalizeFilter updE)
+    | @ast.FIf branches elseBr ->
+      let n = @array.len branches
+      @ast.FIf (normIfBranches branches 0 n (@mutableArray.withCapacity n)) (normalizeFilter elseBr)
+    | @ast.FTry body hOpt ->
+      @ast.FTry (normalizeFilter body) (normOptFilter hOpt)
+    | @ast.FAlt lhs rhs ->
+      @ast.FAlt (normalizeFilter lhs) (normalizeFilter rhs)
+    | @ast.FNot inner ->
+      @ast.FNot (normalizeFilter inner)
+    | @ast.FNeg inner ->
+      @ast.FNeg (normalizeFilter inner)
+    | @ast.FAnd lhs rhs ->
+      @ast.FAnd (normalizeFilter lhs) (normalizeFilter rhs)
+    | @ast.FOr lhs rhs ->
+      @ast.FOr (normalizeFilter lhs) (normalizeFilter rhs)
+    | @ast.FBin op lhs rhs ->
+      @ast.FBin op (normalizeFilter lhs) (normalizeFilter rhs)
+    | @ast.FCall name args ->
+      let n = @array.len args
+      @ast.FCall name (normFilterArr args 0 n (@mutableArray.withCapacity n))
+    | _ -> flt
+
+-- ---- Streaming FIter Pipe Helpers (specialized _fast inner loops) ----
+
+fn evalPipeIterArrFieldFast : Array @json.Doc -> Int -> Int -> String -> MutableArray @json.Doc -> Int with { Mut }
+fn evalPipeIterArrFieldFast items i n fieldName out =
+  if i < 0 || i >= n || i >= @array.len items then n
+  else
+    match @array.at items i with
+      | @json.JdObject fields ->
+        let _ = @mutableArray.push out (objGetOrNullLoop fields fieldName (@array.len fields - 1))
+        evalPipeIterArrFieldFast items (i + 1) n fieldName out
+      | @json.JdNull ->
+        let _ = @mutableArray.push out @json.JdNull
+        evalPipeIterArrFieldFast items (i + 1) n fieldName out
+      | _ -> i
+
+fn evalPipeIterArrSelStrFieldFast :
+  Array @json.Doc -> Int -> Int -> String -> Bool -> String -> String -> MutableArray @json.Doc -> Int with { Mut }
+fn evalPipeIterArrSelStrFieldFast items i n predField isEq predLit outField out =
+  if i < 0 || i >= n || i >= @array.len items then n
+  else
+    match @array.at items i with
+      | @json.JdObject fields ->
+        let pv = objGetOrNullLoop fields predField (@array.len fields - 1)
+        let hit =
+          match pv with
+            | @json.JdString sa -> if isEq then sa == predLit else sa != predLit
+            | _ -> not isEq
+        let _ =
+          if hit then
+            @mutableArray.push out (objGetOrNullLoop fields outField (@array.len fields - 1))
+          else ()
+        evalPipeIterArrSelStrFieldFast items (i + 1) n predField isEq predLit outField out
+      | @json.JdNull ->
+        let _ =
+          if not isEq then @mutableArray.push out @json.JdNull else ()
+        evalPipeIterArrSelStrFieldFast items (i + 1) n predField isEq predLit outField out
+      | _ -> i
+
+fn evalPipeIterArrSelIntFieldFast :
+  Array @json.Doc -> Int -> Int -> String -> Int -> Int -> String -> MutableArray @json.Doc -> Int with { Mut }
+fn evalPipeIterArrSelIntFieldFast items i n predField opCode predLit outField out =
+  if i < 0 || i >= n || i >= @array.len items then n
+  else
+    match @array.at items i with
+      | @json.JdObject fields ->
+        let pv = objGetOrNullLoop fields predField (@array.len fields - 1)
+        let status =
+          match pv with
+            | @json.JdInt ia ->
+              if opCode == 0 then (if ia == predLit then 1 else 0)
+              else if opCode == 1 then (if ia != predLit then 1 else 0)
+              else if opCode == 2 then (if ia < predLit then 1 else 0)
+              else if opCode == 3 then (if ia <= predLit then 1 else 0)
+              else if opCode == 4 then (if ia > predLit then 1 else 0)
+              else (if ia >= predLit then 1 else 0)
+            | @json.JdFloat _ -> 2
+            | _ ->
+              if opCode == 0 then 0
+              else if opCode == 1 then 1
+              else 2
+        if status == 2 then i
+        else
+          let _ =
+            if status == 1 then
+              @mutableArray.push out (objGetOrNullLoop fields outField (@array.len fields - 1))
+            else ()
+          evalPipeIterArrSelIntFieldFast items (i + 1) n predField opCode predLit outField out
+      | _ -> i
+
+fn cmpOpToFastCode : @ast.BinOp -> Int
+fn cmpOpToFastCode op =
+  match op with
+    | @ast.OpEq -> 0
+    | @ast.OpNe -> 1
+    | @ast.OpLt -> 2
+    | @ast.OpLe -> 3
+    | @ast.OpGt -> 4
+    | @ast.OpGe -> 5
+    | _ -> -1
+
+fn evalPipeIterArrDispatch : EvalCtx -> @ast.Filter -> Array @json.Doc -> Int -> MutableArray @json.Doc -> @result.Result Unit String with { Mut }
+fn evalPipeIterArrDispatch ctx rhs items n out =
+  match rhs with
+    | @ast.FField outField false ->
+      let stopped = evalPipeIterArrFieldFast items 0 n outField out
+      if stopped >= n then @result.Ok ()
+      else evalPipeIterArr ctx rhs items stopped n out
+    | @ast.FPipe lhs next ->
+      match lhs with
+        | @ast.FCall cname args ->
+          if cname == "select" && @array.len args == 1 then
+            match next with
+              | @ast.FField outField false ->
+                match @array.at args 0 with
+                  | @ast.FBin op l r ->
+                    let code = cmpOpToFastCode op
+                    if code == 0 || code == 1 then
+                      match l with
+                        | @ast.FField pField false ->
+                          match r with
+                            | @ast.FLitStr pLit ->
+                              let stopped = evalPipeIterArrSelStrFieldFast items 0 n pField (code == 0) pLit outField out
+                              if stopped >= n then @result.Ok ()
+                              else evalPipeIterArr ctx rhs items stopped n out
+                            | @ast.FLitInt pLit ->
+                              let stopped = evalPipeIterArrSelIntFieldFast items 0 n pField code pLit outField out
+                              if stopped >= n then @result.Ok ()
+                              else evalPipeIterArr ctx rhs items stopped n out
+                            | _ -> evalPipeIterArr ctx rhs items 0 n out
+                        | _ -> evalPipeIterArr ctx rhs items 0 n out
+                    else if code >= 2 then
+                      match l with
+                        | @ast.FField pField false ->
+                          match r with
+                            | @ast.FLitInt pLit ->
+                              let stopped = evalPipeIterArrSelIntFieldFast items 0 n pField code pLit outField out
+                              if stopped >= n then @result.Ok ()
+                              else evalPipeIterArr ctx rhs items stopped n out
+                            | _ -> evalPipeIterArr ctx rhs items 0 n out
+                        | _ -> evalPipeIterArr ctx rhs items 0 n out
+                    else evalPipeIterArr ctx rhs items 0 n out
+                  | _ -> evalPipeIterArr ctx rhs items 0 n out
+              | _ -> evalPipeIterArr ctx rhs items 0 n out
+          else evalPipeIterArr ctx rhs items 0 n out
+        | _ -> evalPipeIterArr ctx rhs items 0 n out
+    | _ -> evalPipeIterArr ctx rhs items 0 n out
+
+fn evalPipeIterArr : EvalCtx -> @ast.Filter -> Array @json.Doc -> Int -> Int -> MutableArray @json.Doc -> @result.Result Unit String with { Mut }
+fn evalPipeIterArr ctx rhs items i n out =
+  if i < 0 || i >= @array.len items || i >= n then @result.Ok ()
+  else
+    match evalFilter ctx rhs (@array.at items i) out with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> evalPipeIterArr ctx rhs items (i + 1) n out
+
+fn evalPipeIterObj : EvalCtx -> @ast.Filter -> Array (String, @json.Doc) -> Int -> Int -> MutableArray @json.Doc -> @result.Result Unit String with { Mut }
+fn evalPipeIterObj ctx rhs fields i n out =
+  if i < 0 || i >= @array.len fields || i >= n then @result.Ok ()
+  else
+    let (_, v) = @array.at fields i
+    match evalFilter ctx rhs v out with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> evalPipeIterObj ctx rhs fields (i + 1) n out
+
+fn evalPipeIter : EvalCtx -> @ast.Filter -> @json.Doc -> Bool -> MutableArray @json.Doc -> @result.Result Unit String with { Mut }
+fn evalPipeIter ctx rhs input optional out =
+  match input with
+    | @json.JdArray items -> evalPipeIterArrDispatch ctx rhs items (@array.len items) out
+    | @json.JdObject fields -> evalPipeIterObj ctx rhs fields 0 (@array.len fields) out
+    | _ ->
+      if optional then @result.Ok ()
+      else @result.Err ("Cannot iterate over " ++ jqTypeName input ++ " (" ++ @json.stringifyDoc input ++ ")")
+
+-- ---- Zero-Allocation Predicate Fast Path ----
+-- Returns 0 = false, 1 = true, 2 = fallback (caller uses general evaluator).
+
+fn cmpPredCode : @ast.BinOp -> Int -> Int
+fn cmpPredCode op c =
+  match op with
+    | @ast.OpEq -> if c == 0 then 1 else 0
+    | @ast.OpNe -> if c != 0 then 1 else 0
+    | @ast.OpLt -> if c < 0 then 1 else 0
+    | @ast.OpLe -> if c <= 0 then 1 else 0
+    | @ast.OpGt -> if c > 0 then 1 else 0
+    | @ast.OpGe -> if c >= 0 then 1 else 0
+    | _ -> 2
+
+fn flipCmpOp : @ast.BinOp -> @ast.BinOp
+fn flipCmpOp op =
+  match op with
+    | @ast.OpLt -> @ast.OpGt
+    | @ast.OpLe -> @ast.OpGe
+    | @ast.OpGt -> @ast.OpLt
+    | @ast.OpGe -> @ast.OpLe
+    | _ -> op
+
+fn isCmpBinOp : @ast.BinOp -> Bool
+fn isCmpBinOp op =
+  match op with
+    | @ast.OpEq -> true
+    | @ast.OpNe -> true
+    | @ast.OpLt -> true
+    | @ast.OpLe -> true
+    | @ast.OpGt -> true
+    | @ast.OpGe -> true
+    | _ -> false
+
+fn cmpDocWithStrFast : @ast.BinOp -> @json.Doc -> String -> Int with { Mut }
+fn cmpDocWithStrFast op lv sb =
+  match lv with
+    | @json.JdString sa ->
+      match op with
+        | @ast.OpEq -> if sa == sb then 1 else 0
+        | @ast.OpNe -> if sa != sb then 1 else 0
+        | _ -> cmpPredCode op (cmpStr sa sb)
+    | _ ->
+      match op with
+        | @ast.OpEq -> 0
+        | @ast.OpNe -> 1
+        | _ -> cmpPredCode op (jqCompare lv (@json.JdString sb))
+
+fn cmpDocWithIntFast : @ast.BinOp -> @json.Doc -> Int -> Int with { Mut }
+fn cmpDocWithIntFast op lv ib =
+  match lv with
+    | @json.JdInt ia ->
+      let c = if ia < ib then -1 else if ia > ib then 1 else 0
+      cmpPredCode op c
+    | @json.JdFloat _ -> 2
+    | _ ->
+      match op with
+        | @ast.OpEq -> 0
+        | @ast.OpNe -> 1
+        | _ -> cmpPredCode op (jqCompare lv (@json.JdInt ib))
+
+fn cmpDocWithBoolFast : @ast.BinOp -> @json.Doc -> Bool -> Int
+fn cmpDocWithBoolFast op lv bb =
+  match lv with
+    | @json.JdBool ba ->
+      match op with
+        | @ast.OpEq -> if ba == bb then 1 else 0
+        | @ast.OpNe -> if ba != bb then 1 else 0
+        | _ ->
+          let ra = if ba then 2 else 1
+          let rb = if bb then 2 else 1
+          cmpPredCode op (if ra < rb then -1 else if ra > rb then 1 else 0)
+    | _ ->
+      match op with
+        | @ast.OpEq -> 0
+        | @ast.OpNe -> 1
+        | _ -> 2
+
+fn cmpDocWithNullFast : @ast.BinOp -> @json.Doc -> Int
+fn cmpDocWithNullFast op lv =
+  match lv with
+    | @json.JdNull -> cmpPredCode op 0
+    | _ ->
+      match op with
+        | @ast.OpEq -> 0
+        | @ast.OpNe -> 1
+        | _ -> cmpPredCode op 1
+
+fn evalPredCmpDocRhs : EvalCtx -> @ast.BinOp -> @json.Doc -> @ast.Filter -> @json.Doc -> Int with { Mut }
+fn evalPredCmpDocRhs ctx op lv rhs input =
+  match rhs with
+    | @ast.FLitStr sb -> cmpDocWithStrFast op lv sb
+    | @ast.FLitInt ib -> cmpDocWithIntFast op lv ib
+    | @ast.FLitBool bb -> cmpDocWithBoolFast op lv bb
+    | @ast.FLitNull -> cmpDocWithNullFast op lv
+    | @ast.FField rname ropt ->
+      if ropt then 2
+      else
+        match input with
+          | @json.JdNull -> cmpPredCode op (jqCompare lv @json.JdNull)
+          | @json.JdObject fields -> cmpPredCode op (jqCompare lv (objGetOrNull fields rname))
+          | _ -> 2
+    | @ast.FVar vname ->
+      match @map.getOpt ctx.vars vname with
+        | @option.None -> 2
+        | @option.Some rv ->
+          match op with
+            | @ast.OpEq -> if jqEqual lv rv then 1 else 0
+            | @ast.OpNe -> if jqEqual lv rv then 0 else 1
+            | _ -> cmpPredCode op (jqCompare lv rv)
+    | _ -> 2
+
+fn evalPredBinFast : EvalCtx -> @ast.BinOp -> @ast.Filter -> @ast.Filter -> @json.Doc -> Int with { Mut }
+fn evalPredBinFast ctx op lhs rhs input =
+  if not (isCmpBinOp op) then 2
+  else
+    match lhs with
+      | @ast.FField lname lopt ->
+        if lopt then 2
+        else
+          match input with
+            | @json.JdNull -> evalPredCmpDocRhs ctx op @json.JdNull rhs input
+            | @json.JdObject fields -> evalPredCmpDocRhs ctx op (objGetOrNull fields lname) rhs input
+            | _ -> 2
+      | @ast.FIdentity ->
+        evalPredCmpDocRhs ctx op input rhs input
+      | @ast.FVar vname ->
+        match @map.getOpt ctx.vars vname with
+          | @option.None -> 2
+          | @option.Some lv -> evalPredCmpDocRhs ctx op lv rhs input
+      | @ast.FLitStr sl ->
+        match rhs with
+          | @ast.FField rname ropt ->
+            if ropt then 2
+            else
+              match input with
+                | @json.JdNull -> cmpDocWithStrFast (flipCmpOp op) @json.JdNull sl
+                | @json.JdObject fields -> cmpDocWithStrFast (flipCmpOp op) (objGetOrNull fields rname) sl
+                | _ -> 2
+          | @ast.FIdentity -> cmpDocWithStrFast (flipCmpOp op) input sl
+          | _ -> 2
+      | @ast.FLitInt il ->
+        match rhs with
+          | @ast.FField rname ropt ->
+            if ropt then 2
+            else
+              match input with
+                | @json.JdNull -> cmpDocWithIntFast (flipCmpOp op) @json.JdNull il
+                | @json.JdObject fields -> cmpDocWithIntFast (flipCmpOp op) (objGetOrNull fields rname) il
+                | _ -> 2
+          | @ast.FIdentity -> cmpDocWithIntFast (flipCmpOp op) input il
+          | _ -> 2
+      | @ast.FLitBool bl ->
+        match rhs with
+          | @ast.FField rname ropt ->
+            if ropt then 2
+            else
+              match input with
+                | @json.JdNull -> cmpDocWithBoolFast (flipCmpOp op) @json.JdNull bl
+                | @json.JdObject fields -> cmpDocWithBoolFast (flipCmpOp op) (objGetOrNull fields rname) bl
+                | _ -> 2
+          | @ast.FIdentity -> cmpDocWithBoolFast (flipCmpOp op) input bl
+          | _ -> 2
+      | @ast.FLitNull ->
+        match rhs with
+          | @ast.FField rname ropt ->
+            if ropt then 2
+            else
+              match input with
+                | @json.JdNull -> cmpDocWithNullFast (flipCmpOp op) @json.JdNull
+                | @json.JdObject fields -> cmpDocWithNullFast (flipCmpOp op) (objGetOrNull fields rname)
+                | _ -> 2
+          | @ast.FIdentity -> cmpDocWithNullFast (flipCmpOp op) input
+          | _ -> 2
+      | _ -> 2
+
+fn evalPredFast : EvalCtx -> @ast.Filter -> @json.Doc -> Int with { Mut }
+fn evalPredFast ctx pred input =
+  match pred with
+    | @ast.FLitBool b -> if b then 1 else 0
+    | @ast.FLitNull -> 0
+    | @ast.FLitInt _ -> 1
+    | @ast.FLitFloat _ -> 1
+    | @ast.FLitStr _ -> 1
+    | @ast.FIdentity -> if jqIsTruthy input then 1 else 0
+    | @ast.FField name opt ->
+      if opt then 2
+      else
+        match input with
+          | @json.JdNull -> 0
+          | @json.JdObject fields -> if jqIsTruthy (objGetOrNull fields name) then 1 else 0
+          | _ -> 2
+    | @ast.FNot inner ->
+      let r = evalPredFast ctx inner input
+      if r == 2 then 2 else 1 - r
+    | @ast.FCall name args ->
+      if name == "not" && @array.len args == 0 then
+        if jqIsTruthy input then 0 else 1
+      else 2
+    | @ast.FAnd lhs rhs ->
+      let l = evalPredFast ctx lhs input
+      if l == 0 then 0
+      else if l == 1 then evalPredFast ctx rhs input
+      else 2
+    | @ast.FOr lhs rhs ->
+      let l = evalPredFast ctx lhs input
+      if l == 1 then 1
+      else if l == 0 then evalPredFast ctx rhs input
+      else 2
+    | @ast.FBin op lhs rhs ->
+      evalPredBinFast ctx op lhs rhs input
+    | _ -> 2

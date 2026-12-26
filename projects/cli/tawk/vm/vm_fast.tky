@@ -1,0 +1,803 @@
+-- Fast zero-allocation integer parsing, global variable slots, incremental field scanning,
+-- and pre-resolved rule plans for tawk.
+
+pub(all) type FastAction =
+  | FActGeneral @ast.AwkStmt
+  | FActAddField Int Int
+  | FActSubField Int Int
+  | FActAddExpr Int @ast.AwkExpr
+  | FActSubExpr Int @ast.AwkExpr
+  | FActIncDec Int Bool
+
+pub(all) record FastRule {
+  isAlways : Bool,
+  pat : @ast.AwkPattern,
+  fastAction : FastAction,
+  action : @ast.AwkStmt
+}
+
+-- ---- Zero-Allocation ASCII Integer Range Parser ----
+
+fn isFastWs : Int -> Bool
+fn isFastWs b =
+  b == 32 || b == 9 || b == 10 || b == 13
+
+fn skipFastWsBuf : MutableBuffer -> Int -> Int -> Int with { Mut }
+fn skipFastWsBuf buf i endPos =
+  if i < endPos && isFastWs (@mutableBuffer.byteAtOr buf i (-1)) then
+    skipFastWsBuf buf (i + 1) endPos
+  else
+    i
+
+fn trimFastWsRightBuf : MutableBuffer -> Int -> Int -> Int with { Mut }
+fn trimFastWsRightBuf buf start endPos =
+  if endPos > start && isFastWs (@mutableBuffer.byteAtOr buf (endPos - 1) (-1)) then
+    trimFastWsRightBuf buf start (endPos - 1)
+  else
+    endPos
+
+-- Fast pure-Int scanner helpers (no Ref, eligible for unboxed _fast ABI).
+
+fn scanFastIntDigitsVal : MutableBuffer -> Int -> Int -> Int -> Int -> Int with { Mut }
+fn scanFastIntDigitsVal buf i endPos acc cnt =
+  if i >= endPos then
+    if cnt > 0 && cnt <= 18 then acc else -1
+  else
+    let b = @mutableBuffer.byteAtOr buf i (-1)
+    if b >= 48 && b <= 57 then
+      if cnt < 18 then
+        scanFastIntDigitsVal buf (i + 1) endPos (acc * 10 + (b - 48)) (cnt + 1)
+      else
+        -1
+    else
+      -1
+
+-- Parses a pure signed decimal integer (<= 18 digits) in buf[rs..re) with optional
+-- leading/trailing ASCII whitespace (matching @num.parseAwkNumRange).
+-- Stores result into outRef and returns true; returns false on empty, float, exponent,
+-- 19+ digits, or any non-digit character so callers fall back to @num.awkParseNumRange.
+pub fn parseFastIntRange : MutableBuffer -> Int -> Int -> Ref -> Bool with { Mut }
+pub fn parseFastIntRange buf rs re outRef =
+  if rs >= re then false
+  else
+    let bFirst = @mutableBuffer.byteAtOr buf rs (-1)
+    if bFirst >= 48 && bFirst <= 57 then
+      let v = scanFastIntDigitsVal buf (rs + 1) re (bFirst - 48) 1
+      if v >= 0 then
+        let _ = @ref.set outRef v
+        true
+      else false
+    else
+      let nTrim = trimFastWsRightBuf buf rs re
+      let p0 = skipFastWsBuf buf rs nTrim
+      if p0 >= nTrim then false
+      else
+        let b0 = @mutableBuffer.byteAtOr buf p0 (-1)
+        if b0 == 45 then
+          if p0 + 1 >= nTrim then false
+          else
+            let v = scanFastIntDigitsVal buf (p0 + 1) nTrim 0 0
+            if v >= 0 then
+              let _ = @ref.set outRef (0 - v)
+              true
+            else false
+        else if b0 == 43 then
+          if p0 + 1 >= nTrim then false
+          else
+            let v = scanFastIntDigitsVal buf (p0 + 1) nTrim 0 0
+            if v >= 0 then
+              let _ = @ref.set outRef v
+              true
+            else false
+        else
+          let v = scanFastIntDigitsVal buf p0 nTrim 0 0
+          if v >= 0 then
+            let _ = @ref.set outRef v
+            true
+          else false
+
+-- ---- Dense Global Scalar Variable Slots ----
+-- slotKind: 0 = Uninit, 1 = Int (in slotInt), 2 = Boxed (in slotVal).
+
+fn allocSlotIn :
+  MutableMap String Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray AwkVal ->
+  String ->
+  Int with { Mut }
+fn allocSlotIn varSlots slotKind slotInt slotVal name =
+  match @mutableMap.getOpt varSlots name with
+    | @option.Some idx -> idx
+    | @option.None ->
+      let idx = @mutableArray.len slotKind
+      let _ = @mutableArray.push slotKind 0
+      let _ = @mutableArray.push slotInt 0
+      let _ = @mutableArray.push slotVal VUninit
+      let _ = @mutableMap.set varSlots name idx
+      idx
+
+fn allocVarSlot : AwkState -> String -> Int with { Mut }
+fn allocVarSlot st name =
+  allocSlotIn st.varSlots st.slotKind st.slotInt st.slotVal name
+
+fn getGlobalSlotVal : AwkState -> Int -> AwkVal with { Mut }
+fn getGlobalSlotVal st slot =
+  if slot < 0 || slot >= @mutableArray.len st.slotKind || slot >= @mutableArray.len st.slotInt || slot >= @mutableArray.len st.slotVal then
+    VUninit
+  else
+    let k = @mutableArray.at st.slotKind slot
+    if k == 0 then VUninit
+    else if k == 1 then VInt (@mutableArray.at st.slotInt slot)
+    else @mutableArray.at st.slotVal slot
+
+fn setGlobalSlotVal : AwkState -> Int -> AwkVal -> Unit with { Mut }
+fn setGlobalSlotVal st slot val =
+  if slot < 0 || slot >= @mutableArray.len st.slotKind || slot >= @mutableArray.len st.slotInt || slot >= @mutableArray.len st.slotVal then ()
+  else
+    match val with
+      | VUninit ->
+        let _ = @mutableArray.setAt st.slotKind slot 0
+        @mutableArray.setAt st.slotVal slot VUninit
+      | VInt iv ->
+        let _ = @mutableArray.setAt st.slotKind slot 1
+        let _ = @mutableArray.setAt st.slotInt slot iv
+        @mutableArray.setAt st.slotVal slot VUninit
+      | _ ->
+        let _ = @mutableArray.setAt st.slotKind slot 2
+        @mutableArray.setAt st.slotVal slot val
+
+fn hasAssignedGlobal : AwkState -> String -> Bool with { Mut }
+fn hasAssignedGlobal st name =
+  match @mutableMap.getOpt st.varSlots name with
+    | @option.None -> false
+    | @option.Some slot ->
+      slot >= 0 && slot < @mutableArray.len st.slotKind && @mutableArray.at st.slotKind slot != 0
+
+fn addExactIntToSlot : AwkState -> Int -> Int -> Int -> AwkVal with { Mut }
+fn addExactIntToSlot st slot cur y =
+  let maxI = 9223372036854775807
+  let minI = (-9223372036854775807) - 1
+  if (y > 0 && cur > maxI - y) || (y < 0 && cur < minI - y) then
+    let fv = VFloat (@binary.f64Add (@binary.f64FromInt cur) (@binary.f64FromInt y))
+    let _ = setGlobalSlotVal st slot fv
+    fv
+  else
+    let next = cur + y
+    let _ =
+      if slot >= 0 && slot < @mutableArray.len st.slotKind && slot < @mutableArray.len st.slotInt then
+        let _ = @mutableArray.setAt st.slotKind slot 1
+        @mutableArray.setAt st.slotInt slot next
+      else ()
+    VInt next
+
+fn subExactIntToSlot : AwkState -> Int -> Int -> Int -> AwkVal with { Mut }
+fn subExactIntToSlot st slot cur y =
+  let maxI = 9223372036854775807
+  let minI = (-9223372036854775807) - 1
+  if (y < 0 && cur > maxI + y) || (y > 0 && cur < minI + y) then
+    let fv = VFloat (@binary.f64Sub (@binary.f64FromInt cur) (@binary.f64FromInt y))
+    let _ = setGlobalSlotVal st slot fv
+    fv
+  else
+    let next = cur - y
+    let _ =
+      if slot >= 0 && slot < @mutableArray.len st.slotKind && slot < @mutableArray.len st.slotInt then
+        let _ = @mutableArray.setAt st.slotKind slot 1
+        @mutableArray.setAt st.slotInt slot next
+      else ()
+    VInt next
+
+fn applyAddSubValToSlot : AwkState -> Int -> AwkVal -> Bool -> Unit with { Mut }
+fn applyAddSubValToSlot st slot rv isSub =
+  if slot >= 0 && slot < @mutableArray.len st.slotKind && slot < @mutableArray.len st.slotInt then
+    let k = @mutableArray.at st.slotKind slot
+    let cur = if k == 1 then @mutableArray.at st.slotInt slot else 0
+    if k == 0 || k == 1 then
+      match rv with
+        | VInt y ->
+          let _ = if isSub then subExactIntToSlot st slot cur y else addExactIntToSlot st slot cur y
+          ()
+        | VBufInt _ _ _ y ->
+          let _ = if isSub then subExactIntToSlot st slot cur y else addExactIntToSlot st slot cur y
+          ()
+        | _ ->
+          let curVal = if k == 0 then VUninit else VInt cur
+          setGlobalSlotVal st slot (if isSub then evalBinSub curVal rv else evalBinAdd curVal rv)
+    else
+      let curVal = getGlobalSlotVal st slot
+      setGlobalSlotVal st slot (if isSub then evalBinSub curVal rv else evalBinAdd curVal rv)
+  else ()
+
+-- ---- Pre-resolve Variable Names & Compile Fast Rule Plans ----
+
+fn collectExprVars :
+  MutableMap String Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray AwkVal ->
+  @ast.AwkExpr ->
+  Unit with { Mut }
+fn collectExprVars varSlots slotKind slotInt slotVal e =
+  match e with
+    | @ast.EVar name ->
+      if name == "length" || isBuiltinVarName name then ()
+      else
+        let _ = allocSlotIn varSlots slotKind slotInt slotVal name
+        ()
+    | @ast.EField idx -> collectExprVars varSlots slotKind slotInt slotVal idx
+    | @ast.EIndex _ subs -> collectExprArrVars varSlots slotKind slotInt slotVal subs 0 (@array.len subs)
+    | @ast.EAssign _ l r ->
+      let _ = collectExprVars varSlots slotKind slotInt slotVal l
+      collectExprVars varSlots slotKind slotInt slotVal r
+    | @ast.ETernary c t f ->
+      let _ = collectExprVars varSlots slotKind slotInt slotVal c
+      let _ = collectExprVars varSlots slotKind slotInt slotVal t
+      collectExprVars varSlots slotKind slotInt slotVal f
+    | @ast.EOr l r ->
+      let _ = collectExprVars varSlots slotKind slotInt slotVal l
+      collectExprVars varSlots slotKind slotInt slotVal r
+    | @ast.EAnd l r ->
+      let _ = collectExprVars varSlots slotKind slotInt slotVal l
+      collectExprVars varSlots slotKind slotInt slotVal r
+    | @ast.EIn subs _ -> collectExprArrVars varSlots slotKind slotInt slotVal subs 0 (@array.len subs)
+    | @ast.EMatch _ l r ->
+      let _ = collectExprVars varSlots slotKind slotInt slotVal l
+      collectExprVars varSlots slotKind slotInt slotVal r
+    | @ast.EBin _ l r ->
+      let _ = collectExprVars varSlots slotKind slotInt slotVal l
+      collectExprVars varSlots slotKind slotInt slotVal r
+    | @ast.EConcat l r ->
+      let _ = collectExprVars varSlots slotKind slotInt slotVal l
+      collectExprVars varSlots slotKind slotInt slotVal r
+    | @ast.EUnary _ inner -> collectExprVars varSlots slotKind slotInt slotVal inner
+    | @ast.EIncDec _ _ target -> collectExprVars varSlots slotKind slotInt slotVal target
+    | @ast.ECall _ args -> collectExprArrVars varSlots slotKind slotInt slotVal args 0 (@array.len args)
+    | _ -> ()
+
+fn collectExprArrVars :
+  MutableMap String Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray AwkVal ->
+  Array @ast.AwkExpr ->
+  Int ->
+  Int ->
+  Unit with { Mut }
+fn collectExprArrVars varSlots slotKind slotInt slotVal arr i n =
+  if i < 0 || i >= @array.len arr || i >= n then ()
+  else
+    let _ = collectExprVars varSlots slotKind slotInt slotVal (@array.at arr i)
+    collectExprArrVars varSlots slotKind slotInt slotVal arr (i + 1) n
+
+fn collectRedirVars :
+  MutableMap String Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray AwkVal ->
+  @ast.AwkRedirect ->
+  Unit with { Mut }
+fn collectRedirVars varSlots slotKind slotInt slotVal r =
+  match r with
+    | @ast.RedirNone -> ()
+    | @ast.RedirTrunc e -> collectExprVars varSlots slotKind slotInt slotVal e
+    | @ast.RedirAppend e -> collectExprVars varSlots slotKind slotInt slotVal e
+
+fn collectStmtVars :
+  MutableMap String Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray AwkVal ->
+  @ast.AwkStmt ->
+  Unit with { Mut }
+fn collectStmtVars varSlots slotKind slotInt slotVal s =
+  match s with
+    | @ast.SEmpty -> ()
+    | @ast.SBlock stmts -> collectStmtArrVars varSlots slotKind slotInt slotVal stmts 0 (@array.len stmts)
+    | @ast.SExpr e -> collectExprVars varSlots slotKind slotInt slotVal e
+    | @ast.SIf c t f ->
+      let _ = collectExprVars varSlots slotKind slotInt slotVal c
+      let _ = collectStmtVars varSlots slotKind slotInt slotVal t
+      collectStmtVars varSlots slotKind slotInt slotVal f
+    | @ast.SWhile c b ->
+      let _ = collectExprVars varSlots slotKind slotInt slotVal c
+      collectStmtVars varSlots slotKind slotInt slotVal b
+    | @ast.SDoWhile b c ->
+      let _ = collectStmtVars varSlots slotKind slotInt slotVal b
+      collectExprVars varSlots slotKind slotInt slotVal c
+    | @ast.SFor initS condOpt stepS b ->
+      let _ = collectStmtVars varSlots slotKind slotInt slotVal initS
+      let _ =
+        match condOpt with
+          | @option.None -> ()
+          | @option.Some c -> collectExprVars varSlots slotKind slotInt slotVal c
+      let _ = collectStmtVars varSlots slotKind slotInt slotVal stepS
+      collectStmtVars varSlots slotKind slotInt slotVal b
+    | @ast.SForIn varName _ b ->
+      let _ =
+        if isBuiltinVarName varName then ()
+        else
+          let _ = allocSlotIn varSlots slotKind slotInt slotVal varName
+          ()
+      collectStmtVars varSlots slotKind slotInt slotVal b
+    | @ast.SDeleteElem _ subs -> collectExprArrVars varSlots slotKind slotInt slotVal subs 0 (@array.len subs)
+    | @ast.SPrint args redir ->
+      let _ = collectExprArrVars varSlots slotKind slotInt slotVal args 0 (@array.len args)
+      collectRedirVars varSlots slotKind slotInt slotVal redir
+    | @ast.SPrintf args redir ->
+      let _ = collectExprArrVars varSlots slotKind slotInt slotVal args 0 (@array.len args)
+      collectRedirVars varSlots slotKind slotInt slotVal redir
+    | @ast.SExit optE ->
+      match optE with
+        | @option.None -> ()
+        | @option.Some e -> collectExprVars varSlots slotKind slotInt slotVal e
+    | @ast.SReturn optE ->
+      match optE with
+        | @option.None -> ()
+        | @option.Some e -> collectExprVars varSlots slotKind slotInt slotVal e
+    | _ -> ()
+
+fn collectStmtArrVars :
+  MutableMap String Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray AwkVal ->
+  Array @ast.AwkStmt ->
+  Int ->
+  Int ->
+  Unit with { Mut }
+fn collectStmtArrVars varSlots slotKind slotInt slotVal arr i n =
+  if i < 0 || i >= @array.len arr || i >= n then ()
+  else
+    let _ = collectStmtVars varSlots slotKind slotInt slotVal (@array.at arr i)
+    collectStmtArrVars varSlots slotKind slotInt slotVal arr (i + 1) n
+
+fn collectRuleVars :
+  MutableMap String Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray AwkVal ->
+  Array @ast.AwkRule ->
+  Int ->
+  Int ->
+  Unit with { Mut }
+fn collectRuleVars varSlots slotKind slotInt slotVal rules i n =
+  if i < 0 || i >= @array.len rules || i >= n then ()
+  else
+    let r = @array.at rules i
+    let _ =
+      match r.pat with
+        | @ast.PatAlways -> ()
+        | @ast.PatExpr p -> collectExprVars varSlots slotKind slotInt slotVal p
+        | @ast.PatRange p1 p2 ->
+          let _ = collectExprVars varSlots slotKind slotInt slotVal p1
+          collectExprVars varSlots slotKind slotInt slotVal p2
+    let _ = collectStmtVars varSlots slotKind slotInt slotVal r.action
+    collectRuleVars varSlots slotKind slotInt slotVal rules (i + 1) n
+
+fn collectFnVars :
+  MutableMap String Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray AwkVal ->
+  Array @ast.AwkFnDef ->
+  Int ->
+  Int ->
+  Unit with { Mut }
+fn collectFnVars varSlots slotKind slotInt slotVal fns i n =
+  if i < 0 || i >= @array.len fns || i >= n then ()
+  else
+    let fd = @array.at fns i
+    let _ = collectStmtVars varSlots slotKind slotInt slotVal fd.body
+    collectFnVars varSlots slotKind slotInt slotVal fns (i + 1) n
+
+fn unwrapSingleExprStmt : @ast.AwkStmt -> @option.Option @ast.AwkExpr
+fn unwrapSingleExprStmt s =
+  match s with
+    | @ast.SExpr e -> @option.Some e
+    | @ast.SBlock stmts ->
+      if @array.len stmts == 1 then
+        match @array.at stmts 0 with
+          | @ast.SExpr e -> @option.Some e
+          | _ -> @option.None
+      else
+        @option.None
+    | _ -> @option.None
+
+fn compileFastAction :
+  MutableMap String Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray AwkVal ->
+  @ast.AwkStmt ->
+  FastAction with { Mut }
+fn compileFastAction varSlots slotKind slotInt slotVal stmt =
+  match unwrapSingleExprStmt stmt with
+    | @option.None -> FActGeneral stmt
+    | @option.Some expr ->
+      match expr with
+        | @ast.EAssign op lhs rhs ->
+          match lhs with
+            | @ast.EVar name ->
+              if isBuiltinVarName name || name == "length" then FActGeneral stmt
+              else
+                let slot = allocSlotIn varSlots slotKind slotInt slotVal name
+                match op with
+                  | @ast.AsgnAdd ->
+                    match rhs with
+                      | @ast.EField idxExpr ->
+                        match idxExpr with
+                          | @ast.ENum isInt k _ ->
+                            if isInt && k >= 1 then FActAddField slot k
+                            else FActAddExpr slot rhs
+                          | _ -> FActAddExpr slot rhs
+                      | _ -> FActAddExpr slot rhs
+                  | @ast.AsgnSub ->
+                    match rhs with
+                      | @ast.EField idxExpr ->
+                        match idxExpr with
+                          | @ast.ENum isInt k _ ->
+                            if isInt && k >= 1 then FActSubField slot k
+                            else FActSubExpr slot rhs
+                          | _ -> FActSubExpr slot rhs
+                      | _ -> FActSubExpr slot rhs
+                  | _ -> FActGeneral stmt
+            | _ -> FActGeneral stmt
+        | @ast.EIncDec _ isInc target ->
+          match target with
+            | @ast.EVar name ->
+              if isBuiltinVarName name || name == "length" then FActGeneral stmt
+              else
+                let slot = allocSlotIn varSlots slotKind slotInt slotVal name
+                FActIncDec slot isInc
+            | _ -> FActGeneral stmt
+        | _ -> FActGeneral stmt
+
+fn compileFastRulesLoop :
+  MutableMap String Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray AwkVal ->
+  Array @ast.AwkRule ->
+  Int ->
+  Int ->
+  MutableArray FastRule ->
+  Array FastRule with { Mut }
+fn compileFastRulesLoop varSlots slotKind slotInt slotVal rules i n out =
+  if i < 0 || i >= @array.len rules || i >= n then @mutableArray.toArray out
+  else
+    let r = @array.at rules i
+    let isAlways =
+      match r.pat with
+        | @ast.PatAlways -> true
+        | _ -> false
+    let fa = compileFastAction varSlots slotKind slotInt slotVal r.action
+    let _ = @mutableArray.push out (FastRule { isAlways = isAlways, pat = r.pat, fastAction = fa, action = r.action })
+    compileFastRulesLoop varSlots slotKind slotInt slotVal rules (i + 1) n out
+
+-- ---- Incremental / On-Demand Field Scanning ----
+
+fn scanWsUpTo : AwkState -> MutableBuffer -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn scanWsUpTo st buf i endPos count target =
+  if count >= target then
+    let _ = @ref.set st.scanPos i
+    let _ = @ref.set st.scanCount count
+    @ref.set st.fieldsDone 0
+  else
+    let s0 = skipWsRecBuf buf i endPos
+    if s0 >= endPos then
+      let _ = @ref.set st.scanPos endPos
+      let _ = @ref.set st.scanCount count
+      let _ = @ref.set st.nfRef count
+      @ref.set st.fieldsDone 1
+    else
+      let e0 = scanNonWsRecBuf buf s0 endPos
+      let _ = storeFieldRange st.fieldStarts st.fieldEnds count s0 e0
+      scanWsUpTo st buf e0 endPos (count + 1) target
+
+fn scanDelimUpTo : AwkState -> MutableBuffer -> Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn scanDelimUpTo st buf i endPos delim count target =
+  if count >= target then
+    let _ = @ref.set st.scanPos i
+    let _ = @ref.set st.scanCount count
+    @ref.set st.fieldsDone 0
+  else
+    let hit = @mutableBuffer.indexOfByte buf delim i
+    if hit < 0 || hit >= endPos then
+      let _ = storeFieldRange st.fieldStarts st.fieldEnds count i endPos
+      let nf = count + 1
+      let _ = @ref.set st.scanPos endPos
+      let _ = @ref.set st.scanCount nf
+      let _ = @ref.set st.nfRef nf
+      @ref.set st.fieldsDone 1
+    else
+      let _ = storeFieldRange st.fieldStarts st.fieldEnds count i hit
+      scanDelimUpTo st buf (hit + 1) endPos delim (count + 1) target
+
+fn ensureFieldsUpTo : AwkState -> Int -> Unit with { Mut }
+fn ensureFieldsUpTo st target =
+  if @ref.get st.fieldsValid == 1 then
+    if @ref.get st.fieldsLazy == 1 && @ref.get st.fieldsDone == 0 && target > @ref.get st.scanCount then
+      let fsB = @ref.get st.fsByte
+      let buf = recordBuffer st.recBuf
+      let e = @ref.get st.recEnd
+      let _ =
+        if fsB == -1 then
+          scanWsUpTo st buf (@ref.get st.scanPos) e (@ref.get st.scanCount) target
+        else
+          scanDelimUpTo st buf (@ref.get st.scanPos) e fsB (@ref.get st.scanCount) target
+      let sc = @ref.get st.scanCount
+      if @mutableArray.len st.fields < sc || @mutableArray.len st.fieldCacheGen < sc then
+        ensureFieldSlotsCap sc st.fields st.fieldCacheGen
+      else ()
+    else ()
+  else
+    let fsB = @ref.get st.fsByte
+    let _ =
+      if @ref.get st.recFromBuf == 1 && fsB >= -1 then
+        let buf = recordBuffer st.recBuf
+        let s = @ref.get st.recStart
+        let e = @ref.get st.recEnd
+        let _ =
+          if s < e then
+            if fsB == -1 then
+              scanWsUpTo st buf s e 0 target
+            else
+              scanDelimUpTo st buf s e fsB 0 target
+          else
+            let _ = @ref.set st.scanPos e
+            let _ = @ref.set st.scanCount 0
+            let _ = @ref.set st.nfRef 0
+            @ref.set st.fieldsDone 1
+        let gen = @ref.get st.fieldGen + 1
+        let _ = @ref.set st.fieldGen gen
+        let sc = @ref.get st.scanCount
+        let _ =
+          if @mutableArray.len st.fields < sc || @mutableArray.len st.fieldCacheGen < sc then
+            ensureFieldSlotsCap sc st.fields st.fieldCacheGen
+          else ()
+        @ref.set st.fieldsLazy 1
+      else
+        let fs = getTextCell st.fsBox
+        let line = getRecordStr st
+        let _ = splitIntoFields st line fs st.fields
+        let nf = @mutableArray.len st.fields
+        let _ = ensureFieldSlotsCap nf st.fields st.fieldCacheGen
+        let _ = @ref.set st.nfRef nf
+        let _ = @ref.set st.scanCount nf
+        let _ = @ref.set st.fieldsDone 1
+        @ref.set st.fieldsLazy 0
+    @ref.set st.fieldsValid 1
+
+-- ---- Tight Single-Rule Fast Path (PatAlways + var += $k / var -= $k) ----
+-- Inner loop uses only MutableBuffer, MutableArray Int, Int, Bool (no Ref/AwkState/AwkVal)
+-- so it compiles with the unboxed _fast ABI (zero bzero, zero tky_val_eq).
+
+fn findFieldStartWs : MutableBuffer -> Int -> Int -> Int -> Int -> Int with { Mut }
+fn findFieldStartWs buf i endPos k target =
+  let s0 = skipWsRecBuf buf i endPos
+  if s0 >= endPos then -1
+  else if k == target then s0
+  else
+    let e0 = scanNonWsRecBuf buf s0 endPos
+    findFieldStartWs buf e0 endPos (k + 1) target
+
+fn findFieldStartDelim : MutableBuffer -> Int -> Int -> Int -> Int -> Int -> Int with { Mut }
+fn findFieldStartDelim buf i endPos delim k target =
+  if k == target then i
+  else
+    let hit = @mutableBuffer.indexOfByte buf delim i
+    if hit < 0 || hit >= endPos then -1
+    else findFieldStartDelim buf (hit + 1) endPos delim (k + 1) target
+
+fn writeScanOut : MutableArray Int -> Int -> Int -> Int -> Unit with { Mut }
+fn writeScanOut outState stopPos accInt lines =
+  if @mutableArray.len outState >= 3 then
+    let _ = @mutableArray.setAt outState 0 stopPos
+    let _ = @mutableArray.setAt outState 1 accInt
+    @mutableArray.setAt outState 2 lines
+  else ()
+
+fn scanLinesFastPure :
+  MutableBuffer ->
+  Int ->
+  Int ->
+  Int ->
+  Int ->
+  Bool ->
+  Int ->
+  Int ->
+  MutableArray Int ->
+  Unit with { Mut }
+fn scanLinesFastPure buf pos n fsB fieldIdx isSub accInt lines outState =
+  if pos < 0 || pos >= n then
+    writeScanOut outState n accInt lines
+  else
+    let nl = @mutableBuffer.indexOfByte buf 10 pos
+    let lineEnd =
+      if nl < 0 then
+        if n > pos && @mutableBuffer.byteAtOr buf (n - 1) 0 == 13 then n - 1 else n
+      else
+        if nl > pos && @mutableBuffer.byteAtOr buf (nl - 1) 0 == 13 then nl - 1 else nl
+    let nextPos = if nl < 0 then n else nl + 1
+    let s0 =
+      if pos >= lineEnd then -1
+      else if fsB == -1 then findFieldStartWs buf pos lineEnd 1 fieldIdx
+      else findFieldStartDelim buf pos lineEnd fsB 1 fieldIdx
+    if s0 < 0 then
+      -- Missing field is VUninit (acts as 0 for += and -=).
+      scanLinesFastPure buf nextPos n fsB fieldIdx isSub accInt (lines + 1) outState
+    else
+      let e0 =
+        if fsB == -1 then scanNonWsRecBuf buf s0 lineEnd
+        else
+          let hit = @mutableBuffer.indexOfByte buf fsB s0
+          if hit < 0 || hit >= lineEnd then lineEnd else hit
+      if s0 >= e0 then
+        writeScanOut outState pos accInt lines
+      else
+        let b0 = @mutableBuffer.byteAtOr buf s0 (-1)
+        let okPos =
+          if b0 >= 48 && b0 <= 57 then
+            let mag = scanFastIntDigitsVal buf (s0 + 1) e0 (b0 - 48) 1
+            if mag >= 0 then
+              let maxI = 9223372036854775807
+              let minI = (-9223372036854775807) - 1
+              let ovf = if isSub then accInt < minI + mag else accInt > maxI - mag
+              if not ovf then
+                let nextAcc = if isSub then accInt - mag else accInt + mag
+                let _ = scanLinesFastPure buf nextPos n fsB fieldIdx isSub nextAcc (lines + 1) outState
+                1
+              else 0
+            else 0
+          else if b0 == 45 then
+            let mag = scanFastIntDigitsVal buf (s0 + 1) e0 0 0
+            if mag >= 0 then
+              let y = 0 - mag
+              let maxI = 9223372036854775807
+              let minI = (-9223372036854775807) - 1
+              let ovf = if isSub then accInt > maxI + y else accInt < minI - y
+              if not ovf then
+                let nextAcc = if isSub then accInt - y else accInt + y
+                let _ = scanLinesFastPure buf nextPos n fsB fieldIdx isSub nextAcc (lines + 1) outState
+                1
+              else 0
+            else 0
+          else if b0 == 43 then
+            let mag = scanFastIntDigitsVal buf (s0 + 1) e0 0 0
+            if mag >= 0 then
+              let maxI = 9223372036854775807
+              let minI = (-9223372036854775807) - 1
+              let ovf = if isSub then accInt < minI + mag else accInt > maxI - mag
+              if not ovf then
+                let nextAcc = if isSub then accInt - mag else accInt + mag
+                let _ = scanLinesFastPure buf nextPos n fsB fieldIdx isSub nextAcc (lines + 1) outState
+                1
+              else 0
+            else 0
+          else 0
+        if okPos == 1 then ()
+        else writeScanOut outState pos accInt lines
+
+fn evalAddSubFieldSlow : AwkState -> Int -> Int -> Bool -> Int -> Int -> Unit with { Mut }
+fn evalAddSubFieldSlow st slot fieldIdx isSub pos lineEnd =
+  let _ = @ref.set st.recStart pos
+  let _ = @ref.set st.recEnd lineEnd
+  let _ = @ref.set st.recFromBuf 1
+  let _ = @ref.set st.fieldsLazy 0
+  let _ = @ref.set st.fieldsValid 0
+  let _ = @ref.set st.fieldsDone 0
+  let _ = @ref.set st.scanCount 0
+  let _ = @ref.set st.scanPos pos
+  let fv = getField st fieldIdx
+  let cur = getGlobalSlotVal st slot
+  let next = if isSub then evalBinSub cur fv else evalBinAdd cur fv
+  setGlobalSlotVal st slot next
+
+fn scanLinesFastFieldOp :
+  AwkState ->
+  MutableBuffer ->
+  Int ->
+  Int ->
+  Int ->
+  Int ->
+  Int ->
+  Bool ->
+  Int ->
+  Int ->
+  Int ->
+  Bool with { Mut }
+fn scanLinesFastFieldOp st buf pos n fsB slot fieldIdx isSub accKind accInt lines =
+  if pos < 0 || pos >= n then
+    let _ =
+      if accKind == 1 && slot >= 0 && slot < @mutableArray.len st.slotKind && slot < @mutableArray.len st.slotInt && slot < @mutableArray.len st.slotVal then
+        let _ = @mutableArray.setAt st.slotKind slot 1
+        let _ = @mutableArray.setAt st.slotInt slot accInt
+        @mutableArray.setAt st.slotVal slot VUninit
+      else ()
+    let _ = @ref.set st.nrRef (@ref.get st.nrRef + lines)
+    let _ = @ref.set st.fnrRef (@ref.get st.fnrRef + lines)
+    true
+  else if accKind == 0 || accKind == 1 then
+    let outState = @mutableArray.withCapacity 3
+    let _ = @mutableArray.push outState pos
+    let _ = @mutableArray.push outState accInt
+    let _ = @mutableArray.push outState lines
+    let _ = scanLinesFastPure buf pos n fsB fieldIdx isSub accInt lines outState
+    let stopPos = if @mutableArray.len outState >= 3 then @mutableArray.at outState 0 else n
+    let stopAcc = if @mutableArray.len outState >= 3 then @mutableArray.at outState 1 else accInt
+    let stopLines = if @mutableArray.len outState >= 3 then @mutableArray.at outState 2 else lines
+    if stopPos >= n then
+      let _ =
+        if (stopLines > lines || accKind == 1) && slot >= 0 && slot < @mutableArray.len st.slotKind && slot < @mutableArray.len st.slotInt && slot < @mutableArray.len st.slotVal then
+          let _ = @mutableArray.setAt st.slotKind slot 1
+          let _ = @mutableArray.setAt st.slotInt slot stopAcc
+          @mutableArray.setAt st.slotVal slot VUninit
+        else ()
+      let _ = @ref.set st.nrRef (@ref.get st.nrRef + stopLines)
+      let _ = @ref.set st.fnrRef (@ref.get st.fnrRef + stopLines)
+      true
+    else
+      let nl = @mutableBuffer.indexOfByte buf 10 stopPos
+      let lineEnd =
+        if nl < 0 then
+          if n > stopPos && @mutableBuffer.byteAtOr buf (n - 1) 0 == 13 then n - 1 else n
+        else
+          if nl > stopPos && @mutableBuffer.byteAtOr buf (nl - 1) 0 == 13 then nl - 1 else nl
+      let nextPos = if nl < 0 then n else nl + 1
+      let _ =
+        if slot >= 0 && slot < @mutableArray.len st.slotKind && slot < @mutableArray.len st.slotInt then
+          let _ = @mutableArray.setAt st.slotKind slot 1
+          @mutableArray.setAt st.slotInt slot stopAcc
+        else ()
+      let _ = evalAddSubFieldSlow st slot fieldIdx isSub stopPos lineEnd
+      let nk = if slot >= 0 && slot < @mutableArray.len st.slotKind then @mutableArray.at st.slotKind slot else 2
+      let ni = if nk == 1 && slot >= 0 && slot < @mutableArray.len st.slotInt then @mutableArray.at st.slotInt slot else 0
+      scanLinesFastFieldOp st buf nextPos n fsB slot fieldIdx isSub nk ni (stopLines + 1)
+  else
+    let nl = @mutableBuffer.indexOfByte buf 10 pos
+    let lineEnd =
+      if nl < 0 then
+        if n > pos && @mutableBuffer.byteAtOr buf (n - 1) 0 == 13 then n - 1 else n
+      else
+        if nl > pos && @mutableBuffer.byteAtOr buf (nl - 1) 0 == 13 then nl - 1 else nl
+    let nextPos = if nl < 0 then n else nl + 1
+    let _ = evalAddSubFieldSlow st slot fieldIdx isSub pos lineEnd
+    let nk = if slot >= 0 && slot < @mutableArray.len st.slotKind then @mutableArray.at st.slotKind slot else 2
+    let ni = if nk == 1 && slot >= 0 && slot < @mutableArray.len st.slotInt then @mutableArray.at st.slotInt slot else 0
+    scanLinesFastFieldOp st buf nextPos n fsB slot fieldIdx isSub nk ni (lines + 1)
+
+fn execAddSubFieldSlot : AwkState -> Int -> Int -> Bool -> Unit with { Mut }
+fn execAddSubFieldSlot st slot fieldIdx isSub =
+  if slot < 0 || slot >= @mutableArray.len st.slotKind || slot >= @mutableArray.len st.slotInt || slot >= @mutableArray.len st.slotVal then ()
+  else
+    let k = @mutableArray.at st.slotKind slot
+    if (k == 0 || k == 1) && @ref.get st.recFromBuf == 1 && @ref.get st.fsByte >= -1 then
+      let cur = if k == 0 then 0 else @mutableArray.at st.slotInt slot
+      let _ = ensureFieldsUpTo st fieldIdx
+      if fieldIdx > @ref.get st.scanCount then
+        if slot < @mutableArray.len st.slotKind && slot < @mutableArray.len st.slotInt then
+          let _ = @mutableArray.setAt st.slotKind slot 1
+          @mutableArray.setAt st.slotInt slot cur
+        else ()
+      else
+        let fIdx = fieldIdx - 1
+        if fIdx >= 0 && fIdx < @mutableArray.len st.fieldStarts && fIdx < @mutableArray.len st.fieldEnds then
+          let rs = @mutableArray.at st.fieldStarts fIdx
+          let re = @mutableArray.at st.fieldEnds fIdx
+          let buf = recordBuffer st.recBuf
+          if parseFastIntRange buf rs re st.fastIntRef then
+            let y = @ref.get st.fastIntRef
+            let _ = if isSub then subExactIntToSlot st slot cur y else addExactIntToSlot st slot cur y
+            ()
+          else
+            let fv = getField st fieldIdx
+            let curVal = if k == 0 then VUninit else VInt cur
+            let next = if isSub then evalBinSub curVal fv else evalBinAdd curVal fv
+            setGlobalSlotVal st slot next
+        else ()
+    else
+      let fv = getField st fieldIdx
+      let curVal = getGlobalSlotVal st slot
+      let next = if isSub then evalBinSub curVal fv else evalBinAdd curVal fv
+      setGlobalSlotVal st slot next
