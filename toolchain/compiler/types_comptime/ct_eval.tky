@@ -1,0 +1,358 @@
+fn ctLookupVar : CtEvalCtx -> Int -> MutableMap String Int -> MutableMap String EvalVal -> @syn.QName -> EvalOutcome with { Mut }
+fn ctLookupVar ctx curPkg imports env q =
+  if @str.len q.alias == 0 && @mutableMap.has env q.name then
+    EvOk (@mutableMap.getOr env q.name EvUnit)
+  else if @str.len q.alias > 0 && @types_num.isBuiltinAliasName q.alias then
+    EvOk (EvBuiltin q.alias q.name)
+  else
+    let pid =
+      if @str.len q.alias == 0 then curPkg
+      else @mutableMap.getOr imports q.alias (-1)
+    if chIsValidPkg ctx.host pid then
+      if chHasFn ctx.host pid q.name then
+        EvOk (EvFn pid q.name)
+      else
+        let (hasCtor, ctag) = chLookupCtor ctx.host pid q.name
+        if hasCtor then
+          EvOk (EvCtor pid ctag q.name [])
+        else if @str.len q.alias == 0 then
+          if q.name == "Some" then EvOk (EvCtor (-1) 1 "Some" [])
+          else if q.name == "None" then EvOk (EvCtor (-1) 0 "None" [])
+          else if q.name == "Ok" then EvOk (EvCtor (-1) 0 "Ok" [])
+          else if q.name == "Err" then EvOk (EvCtor (-1) 1 "Err" [])
+          else EvErr ("unbound identifier `" ++ q.name ++ "` in comptime evaluation")
+        else
+          EvErr ("unbound identifier `@" ++ q.alias ++ "." ++ q.name ++ "` in comptime evaluation")
+    else
+      EvErr ("unbound identifier `" ++ q.name ++ "` in comptime evaluation")
+
+fn ctEvalFields : CtEvalCtx -> Int -> MutableMap String Int -> MutableMap String EvalVal -> List @syn.FieldInit -> Int -> Int -> MutableArray (String, EvalVal) -> Result (List (String, EvalVal)) EvalOutcome with { Mut }
+fn ctEvalFields ctx curPkg imports env fs i n out =
+  if i == n then Ok (@mutableArray.toList out)
+  else if i < 0 || i > n || i >= @list.len fs then Err (EvErr "invalid comptime traversal range")
+  else
+    let f = @list.at fs i
+    match ctEvalExpr ctx curPkg imports env f.value with
+      | EvOk v ->
+        let _ = @mutableArray.push out (f.name, v)
+        ctEvalFields ctx curPkg imports env fs (i + 1) n out
+      | other -> Err other
+
+fn ctEvalExprList : CtEvalCtx -> Int -> MutableMap String Int -> MutableMap String EvalVal -> List @syn.Expr -> Int -> Int -> MutableArray EvalVal -> Result (List EvalVal) EvalOutcome with { Mut }
+fn ctEvalExprList ctx curPkg imports env xs i n out =
+  if i == n then Ok (@mutableArray.toList out)
+  else if i < 0 || i > n || i >= @list.len xs then Err (EvErr "invalid comptime traversal range")
+  else
+    match ctEvalExpr ctx curPkg imports env (@list.at xs i) with
+      | EvOk v ->
+        let _ = @mutableArray.push out v
+        ctEvalExprList ctx curPkg imports env xs (i + 1) n out
+      | other -> Err other
+
+fn ctBindFnParams : List String -> List EvalVal -> Int -> Int -> MutableMap String EvalVal -> Unit with { Mut }
+fn ctBindFnParams ps vs i n env =
+  if i < 0 || i >= n || i >= @list.len ps || i >= @list.len vs then ()
+  else
+    let p = @list.at ps i
+    let _ = if p != "_" then @mutableMap.set env p (@list.at vs i) else ()
+    ctBindFnParams ps vs (i + 1) n env
+
+fn ctCallVal : CtEvalCtx -> EvalVal -> List EvalVal -> EvalOutcome with { Mut }
+fn ctCallVal ctx fnVal args =
+  match ctTick ctx with
+    | Err msg -> EvErr msg
+    | Ok _ ->
+      match fnVal with
+        | EvBuiltin alias name -> ctEvalBuiltin ctx alias name args
+        | EvCtor pid tag cname prevArgs ->
+          let all = @mutableArray.fromList prevArgs
+          let _ = ctAppendVals args 0 (@list.len args) all
+          EvOk (EvCtor pid tag cname (@mutableArray.toList all))
+        | EvLam ps body closEnv closPkg ->
+          if @list.len ps == @list.len args then
+            let callEnv = ctCloneEnv closEnv
+            let _ = ctBindFnParams ps args 0 (@list.len ps) callEnv
+            if chIsValidPkg ctx.host closPkg then
+              ctEvalCallBody ctx closPkg (@mutableMap.fromMap (chPkgImports ctx.host closPkg)) callEnv body
+            else EvErr "invalid package for comptime closure"
+          else
+            EvOk (EvRuntime "partial-lambda")
+        | EvFn pid fname ->
+          if not (chIsValidPkg ctx.host pid) then EvErr ("invalid pkg for comptime call `" ++ fname ++ "`")
+          else
+            let ppath = chPkgPath ctx.host pid
+            if ppath == "std/crypto" && fname == "sha256StringHex" && @list.len args == 1 then
+              match @list.at args 0 with
+                | EvString s -> EvOk (EvString (ctSha256Hex s))
+                | EvRuntime s -> EvOk (EvRuntime ("sha256(" ++ s ++ ")"))
+                | _ -> EvErr "sha256StringHex expects String"
+            else if ppath == "std/quote" && fname == "quote" && @list.len args == 1 then
+              EvOk (@list.at args 0)
+            else if not (chHasFn ctx.host pid fname) then
+              EvErr ("unknown comptime function `" ++ fname ++ "`")
+            else
+              let (hasCaps, params, body) = chLookupFn ctx.host pid fname
+              if hasCaps then
+                EvErr ("function `" ++ fname ++ "` requires capabilities and cannot run at comptime")
+              else if @list.len params != @list.len args then
+                EvErr ("comptime call arity mismatch for `" ++ fname ++ "`")
+              else
+                let callEnv = @mutableMap.new ()
+                let _ = ctBindFnParams params args 0 (@list.len params) callEnv
+                ctEvalCallBody ctx pid (@mutableMap.fromMap (chPkgImports ctx.host pid)) callEnv body
+        | EvRuntime s -> EvOk (EvRuntime ("call(" ++ s ++ ")"))
+        | _ -> EvErr "cannot call non-function value at comptime"
+
+fn ctAppendVals : List EvalVal -> Int -> Int -> MutableArray EvalVal -> Unit with { Mut }
+fn ctAppendVals xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    ctAppendVals xs (i + 1) n out
+
+fn ctEvalExpr : CtEvalCtx -> Int -> MutableMap String Int -> MutableMap String EvalVal -> @syn.Expr -> EvalOutcome with { Mut }
+fn ctEvalExpr ctx curPkg imports env expr =
+  match ctTick ctx with
+    | Err msg -> EvErr msg
+    | Ok _ ->
+      match expr with
+        | @syn.EUnit _ -> EvOk EvUnit
+        | @syn.EBool b _ -> EvOk (EvBool b)
+        | @syn.EInt n _ -> EvOk (EvInt n)
+        | @syn.EIntBig _ _ -> EvErr "arbitrary-precision integer literal not supported during comptime evaluation"
+        | @syn.EFloat _ _ -> EvErr "floating-point literal not supported during comptime evaluation"
+        | @syn.EStr s _ -> EvOk (EvString s)
+        | @syn.EAnn inner _ _ -> ctEvalExpr ctx curPkg imports env inner
+        | @syn.EVar q -> ctLookupVar ctx curPkg imports env q
+        | @syn.ECapOp cap op _ ->
+          EvErr ("impure capability `" ++ cap.name ++ "." ++ op ++ "` forbidden during comptime evaluation")
+        | @syn.EOpTable _ _ -> EvErr "layer op table cannot be evaluated at comptime"
+        | @syn.ETuple elems _ ->
+          match ctEvalExprList ctx curPkg imports env elems 0 (@list.len elems) (@mutableArray.new ()) with
+            | Err o -> o
+            | Ok vs -> EvOk (EvTuple vs)
+        | @syn.EList elems _ ->
+          match ctEvalExprList ctx curPkg imports env elems 0 (@list.len elems) (@mutableArray.new ()) with
+            | Err o -> o
+            | Ok vs -> EvOk (EvList vs)
+        | @syn.EAnonRecord fields _ ->
+          match ctEvalFields ctx curPkg imports env fields 0 (@list.len fields) (@mutableArray.new ()) with
+            | Err o -> o
+            | Ok fs -> EvOk (EvRecord curPkg "" (ctSortAnonNamed fs))
+        | @syn.ERecordLit q fields _ ->
+          match ctEvalFields ctx curPkg imports env fields 0 (@list.len fields) (@mutableArray.new ()) with
+            | Err o -> o
+            | Ok fs ->
+              let pid = if @str.len q.alias == 0 then curPkg else @mutableMap.getOr imports q.alias (-1)
+              let isErr = chIsValidPkg ctx.host pid && chHasError ctx.host pid q.name
+              if isErr then EvOk (EvErrorVal q.name fs)
+              else if chIsValidPkg ctx.host pid && chHasRecordWhere ctx.host pid q.name then
+                EvErr ("use " ++ q.name ++ ".decode to construct a constrained record")
+              else EvOk (EvRecord pid q.name fs)
+        | @syn.EField target fname _ ->
+          match ctEvalExpr ctx curPkg imports env target with
+            | EvOk (EvRecord _ _ fs) -> EvOk (ctFindRecField fs fname 0 (@list.len fs))
+            | EvOk (EvErrorVal _ fs) -> EvOk (ctFindRecField fs fname 0 (@list.len fs))
+            | EvOk (EvRuntime s) -> EvOk (EvRuntime (s ++ "." ++ fname))
+            | EvOk _ -> EvErr ("cannot access field `" ++ fname ++ "` on non-record value at comptime")
+            | other -> other
+        | @syn.ELam ps body _ ->
+          EvOk (EvLam ps body (ctCloneEnv env) curPkg)
+        | @syn.EApp callee args _ ->
+          match ctEvalExpr ctx curPkg imports env callee with
+            | EvOk fnVal ->
+              match ctEvalExprList ctx curPkg imports env args 0 (@list.len args) (@mutableArray.new ()) with
+                | Err o -> o
+                | Ok argVs -> ctCallVal ctx fnVal argVs
+            | other -> other
+        | @syn.EUnary op inner _ ->
+          match ctEvalExpr ctx curPkg imports env inner with
+            | EvOk (EvInt n) ->
+              match op with
+                | @syn.OpNeg -> EvOk (EvInt (-n))
+                | _ -> EvErr "invalid unary op on Int at comptime"
+            | EvOk (EvBool b) ->
+              match op with
+                | @syn.OpNot -> EvOk (EvBool (not b))
+                | _ -> EvErr "invalid unary op on Bool at comptime"
+            | EvOk (EvRuntime s) -> EvOk (EvRuntime s)
+            | EvOk _ -> EvErr "invalid unary operand at comptime"
+            | other -> other
+        | @syn.EBinary op l r _ ->
+          match op with
+            | @syn.OpAnd ->
+              match ctEvalExpr ctx curPkg imports env l with
+                | EvOk (EvBool false) -> EvOk (EvBool false)
+                | EvOk (EvBool true) -> ctEvalExpr ctx curPkg imports env r
+                | EvOk (EvRuntime s) -> EvOk (EvRuntime s)
+                | EvOk _ -> EvErr "&& expects Bool at comptime"
+                | other -> other
+            | @syn.OpOr ->
+              match ctEvalExpr ctx curPkg imports env l with
+                | EvOk (EvBool true) -> EvOk (EvBool true)
+                | EvOk (EvBool false) -> ctEvalExpr ctx curPkg imports env r
+                | EvOk (EvRuntime s) -> EvOk (EvRuntime s)
+                | EvOk _ -> EvErr "|| expects Bool at comptime"
+                | other -> other
+            | _ ->
+              match ctEvalExpr ctx curPkg imports env l with
+                | EvOk lv ->
+                  match ctEvalExpr ctx curPkg imports env r with
+                    | EvOk rv -> ctEvalBinOp ctx op lv rv
+                    | other -> other
+                | other -> other
+        | @syn.EIf c t f _ ->
+          match ctEvalExpr ctx curPkg imports env c with
+            | EvOk (EvBool b) ->
+              if b then ctEvalExpr ctx curPkg imports env t
+              else ctEvalExpr ctx curPkg imports env f
+            | EvOk (EvRuntime s) -> EvOk (EvRuntime ("if(" ++ s ++ ")"))
+            | EvOk _ -> EvErr "`if` condition must be Bool at comptime"
+            | other -> other
+        | @syn.EMatch scr arms _ ->
+          match ctEvalExpr ctx curPkg imports env scr with
+            | EvOk sv ->
+              match sv with
+                | EvRuntime s -> EvOk (EvRuntime ("match(" ++ s ++ ")"))
+                | _ -> ctEvalMatchArms ctx curPkg imports env sv arms 0 (@list.len arms) false
+            | other -> other
+        | @syn.EBlock stmts _ ->
+          ctEvalBlockStmts ctx curPkg imports (ctCloneEnv env) stmts 0 (@list.len stmts)
+        | @syn.ERaise inner _ ->
+          match ctEvalExpr ctx curPkg imports env inner with
+            | EvOk ev -> EvRaised ev
+            | other -> other
+        | @syn.ECatch inner arms _ ->
+          match ctEvalExpr ctx curPkg imports env inner with
+            | EvRaised ev -> ctEvalMatchArms ctx curPkg imports env ev arms 0 (@list.len arms) true
+            | other -> other
+        | @syn.EProvide _ _ _ -> EvErr "`Effect.provide` forbidden during comptime evaluation"
+        | @syn.EProvideMerge _ _ _ -> EvErr "`Layer.provideMerge` forbidden during comptime evaluation"
+        | @syn.EHandle _ _ _ _ _ _ -> EvErr "`handle` forbidden during comptime evaluation"
+        | @syn.ETodo reason sp ->
+          let msg =
+            if @str.len reason > 0 then
+              "unimplemented `todo` at " ++ sp.file ++ ":" ++ @int.toString sp.line ++ ": " ++ reason
+            else
+              "unimplemented `todo` at " ++ sp.file ++ ":" ++ @int.toString sp.line
+          EvErr msg
+        | @syn.EError _ -> EvErr "syntax error during comptime evaluation"
+
+fn ctStrCompareLoop : String -> String -> Int -> Int -> Int -> Int
+fn ctStrCompareLoop a b i na nb =
+  if i >= na && i >= nb then 0
+  else if i >= na then (-1)
+  else if i >= nb then 1
+  else
+    let ba = @str.byteAtOr a i (-1)
+    let bb = @str.byteAtOr b i (-1)
+    if ba < bb then (-1)
+    else if ba > bb then 1
+    else ctStrCompareLoop a b (i + 1) na nb
+
+fn ctStrCompare : String -> String -> Int
+fn ctStrCompare a b = ctStrCompareLoop a b 0 (@str.len a) (@str.len b)
+
+fn ctEvalBinOp : CtEvalCtx -> @syn.BinOp -> EvalVal -> EvalVal -> EvalOutcome with { Mut }
+fn ctEvalBinOp ctx op lv rv =
+  match lv with
+    | EvRuntime s -> EvOk (EvRuntime s)
+    | _ ->
+      match rv with
+        | EvRuntime s -> EvOk (EvRuntime s)
+        | _ ->
+          match op with
+            | @syn.OpAdd -> EvOk (EvInt (ctAsInt lv + ctAsInt rv))
+            | @syn.OpSub -> EvOk (EvInt (ctAsInt lv - ctAsInt rv))
+            | @syn.OpMul -> EvOk (EvInt (ctAsInt lv * ctAsInt rv))
+            | @syn.OpDiv ->
+              let b = ctAsInt rv
+              match @int.checkedDiv (ctAsInt lv) b with
+                | Some v -> EvOk (EvInt v)
+                | None -> if b == 0 then EvErr "division by zero at comptime" else EvErr "division overflow at comptime"
+            | @syn.OpMod ->
+              let b = ctAsInt rv
+              match @int.checkedMod (ctAsInt lv) b with
+                | Some v -> EvOk (EvInt v)
+                | None -> if b == 0 then EvErr "modulo by zero at comptime" else EvErr "modulo overflow at comptime"
+            | @syn.OpConcat -> ctConcat ctx (ctAsStr lv) (ctAsStr rv)
+            | @syn.OpEq -> EvOk (EvBool (ctValEq lv rv))
+            | @syn.OpNeq -> EvOk (EvBool (not (ctValEq lv rv)))
+            | @syn.OpLt ->
+              match (lv, rv) with
+                | (EvString a, EvString b) -> EvOk (EvBool (ctStrCompare a b < 0))
+                | _ -> EvOk (EvBool (ctAsInt lv < ctAsInt rv))
+            | @syn.OpLe ->
+              match (lv, rv) with
+                | (EvString a, EvString b) -> EvOk (EvBool (ctStrCompare a b <= 0))
+                | _ -> EvOk (EvBool (ctAsInt lv <= ctAsInt rv))
+            | @syn.OpGt ->
+              match (lv, rv) with
+                | (EvString a, EvString b) -> EvOk (EvBool (ctStrCompare a b > 0))
+                | _ -> EvOk (EvBool (ctAsInt lv > ctAsInt rv))
+            | @syn.OpGe ->
+              match (lv, rv) with
+                | (EvString a, EvString b) -> EvOk (EvBool (ctStrCompare a b >= 0))
+                | _ -> EvOk (EvBool (ctAsInt lv >= ctAsInt rv))
+            | _ -> EvErr "unsupported binary operator at comptime"
+
+fn ctEvalMatchArms : CtEvalCtx -> Int -> MutableMap String Int -> MutableMap String EvalVal -> EvalVal -> List @syn.MatchArm -> Int -> Int -> Bool -> EvalOutcome with { Mut }
+fn ctEvalMatchArms ctx curPkg imports env scr arms i n isCatch =
+  if i < 0 || i >= n || i >= @list.len arms then
+    if isCatch then EvRaised scr
+    else EvErr "non-matching pattern in comptime match"
+  else
+    let arm = @list.at arms i
+    let armEnv = ctCloneEnv env
+    if ctMatchPat arm.pat scr armEnv then
+      if arm.hasGuard then
+        match ctEvalExpr ctx curPkg imports armEnv arm.guard with
+          | EvOk (EvBool true) -> ctEvalExpr ctx curPkg imports armEnv arm.body
+          | EvOk (EvBool false) -> ctEvalMatchArms ctx curPkg imports env scr arms (i + 1) n isCatch
+          | EvOk (EvRuntime s) -> EvOk (EvRuntime ("match_guard(" ++ s ++ ")"))
+          | EvOk _ -> EvErr "`when` guard must evaluate to Bool at comptime"
+          | other -> other
+      else
+        ctEvalExpr ctx curPkg imports armEnv arm.body
+    else
+      ctEvalMatchArms ctx curPkg imports env scr arms (i + 1) n isCatch
+
+fn ctEvalBlockStmts : CtEvalCtx -> Int -> MutableMap String Int -> MutableMap String EvalVal -> List @syn.Stmt -> Int -> Int -> EvalOutcome with { Mut }
+fn ctEvalBlockStmts ctx curPkg imports env stmts i n =
+  if i == n then EvOk EvUnit
+  else if i < 0 || i > n || i >= @list.len stmts then EvErr "invalid comptime traversal range"
+  else if i == n - 1 then
+    match @list.at stmts i with
+      | @syn.StmtExpr e -> ctEvalExpr ctx curPkg imports env e
+      | @syn.StmtLet pat rhs ->
+        match ctEvalExpr ctx curPkg imports env rhs with
+          | EvOk v ->
+            let _ = ctMatchPat pat v env
+            EvOk EvUnit
+          | other -> other
+  else
+    match @list.at stmts i with
+      | @syn.StmtExpr e ->
+        match ctEvalExpr ctx curPkg imports env e with
+          | EvOk _ -> ctEvalBlockStmts ctx curPkg imports env stmts (i + 1) n
+          | other -> other
+      | @syn.StmtLet pat rhs ->
+        match ctEvalExpr ctx curPkg imports env rhs with
+          | EvOk v ->
+            let _ = ctMatchPat pat v env
+            ctEvalBlockStmts ctx curPkg imports env stmts (i + 1) n
+          | other -> other
+
+pub fn evalComptimeFnCallCore : CtHost -> Int -> String -> List EvalVal -> EvalOutcome with { Mut }
+pub fn evalComptimeFnCallCore host pkgId fnName argVals =
+  let ctx = CtEvalCtx { host = host, remaining = @ref.new 16777216, fuel = @ref.new 200000, depth = @ref.new 0 }
+  match ctCallVal ctx (EvFn pkgId fnName) argVals with
+    | EvRaised ev -> EvErr (ctFormatRaisedErr ev)
+    | other -> other
+
+pub fn evalComptimeArgExprCore : CtHost -> Int -> MutableMap String Int -> @syn.Expr -> EvalOutcome with { Mut }
+pub fn evalComptimeArgExprCore host pkgId imports expr =
+  let ctx = CtEvalCtx { host = host, remaining = @ref.new 16777216, fuel = @ref.new 200000, depth = @ref.new 0 }
+  match ctEvalExpr ctx pkgId imports (@mutableMap.new ()) expr with
+    | EvRaised ev -> EvErr (ctFormatRaisedErr ev)
+    | other -> other

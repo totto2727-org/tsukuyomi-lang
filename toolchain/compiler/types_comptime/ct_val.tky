@@ -1,0 +1,388 @@
+-- Host-abstracted compile-time evaluation values, host callback record, equality, and pattern matching.
+
+pub(all) record CtHost {
+  pkgPath : Int -> String,
+  pkgImports : Int -> Map String Int,
+  hasFn : Int -> String -> Bool,
+  lookupFn : Int -> String -> (Bool, List String, @syn.Expr) with { Mut },
+  lookupCtor : Int -> String -> (Bool, Int),
+  hasError : Int -> String -> Bool,
+  hasRecordWhere : Int -> String -> Bool with { Mut },
+  isValidPkg : Int -> Bool
+}
+
+pub fn chPkgPath : CtHost -> Int -> String
+pub fn chPkgPath h pid =
+  let f = h.pkgPath
+  f pid
+
+pub fn chPkgImports : CtHost -> Int -> Map String Int
+pub fn chPkgImports h pid =
+  let f = h.pkgImports
+  f pid
+
+pub fn chHasFn : CtHost -> Int -> String -> Bool
+pub fn chHasFn h pid name =
+  let f = h.hasFn
+  f pid name
+
+pub fn chLookupFn : CtHost -> Int -> String -> (Bool, List String, @syn.Expr) with { Mut }
+pub fn chLookupFn h pid name =
+  let f = h.lookupFn
+  f pid name
+
+pub fn chLookupCtor : CtHost -> Int -> String -> (Bool, Int)
+pub fn chLookupCtor h pid name =
+  let f = h.lookupCtor
+  f pid name
+
+pub fn chHasError : CtHost -> Int -> String -> Bool
+pub fn chHasError h pid name =
+  let f = h.hasError
+  f pid name
+
+pub fn chHasRecordWhere : CtHost -> Int -> String -> Bool with { Mut }
+pub fn chHasRecordWhere h pid name =
+  let f = h.hasRecordWhere
+  f pid name
+
+pub fn chIsValidPkg : CtHost -> Int -> Bool
+pub fn chIsValidPkg h pid =
+  let f = h.isValidPkg
+  f pid
+
+pub(all) type EvalVal =
+  | EvUnit
+  | EvBool Bool
+  | EvInt Int
+  | EvString String
+  | EvTuple (List EvalVal)
+  | EvList (List EvalVal)
+  | EvArray (Array EvalVal)
+  | EvCtor Int Int String (List EvalVal)
+  | EvRecord Int String (List (String, EvalVal))
+  | EvErrorVal String (List (String, EvalVal))
+  | EvMap (Map String EvalVal)
+  | EvSet (Set String)
+  | EvMutArray (MutableArray EvalVal)
+  | EvMutMap (MutableMap String EvalVal)
+  | EvMutBuf MutableBuffer
+  | EvRef Ref
+  | EvLam (List String) @syn.Expr (MutableMap String EvalVal) Int
+  | EvFn Int String
+  | EvBuiltin String String
+  | EvRuntime String
+
+pub(all) type EvalOutcome =
+  | EvOk EvalVal
+  | EvRaised EvalVal
+  | EvErr String
+
+pub(all) record EvalQuoteCapture {
+  slotIdx : Int,
+  name : String,
+  expr : @syn.Expr,
+  tyHandle : Int
+}
+
+pub(all) type EvalQuoteResult =
+  | EvQbOk EvalVal (Array EvalQuoteCapture)
+  | EvQbErr String
+
+pub(all) record CtEvalCtx {
+  host : CtHost,
+  remaining : Ref,
+  fuel : Ref,
+  depth : Ref
+}
+
+pub fn ctSha256Hex : String -> String with { Mut }
+pub fn ctSha256Hex msg =
+  @backend.sha256StringHex msg
+
+-- ---- Compile-Time Value Domain ----
+
+fn ctMaxCallDepth : Unit -> Int
+fn ctMaxCallDepth () = 512
+
+fn ctEvalCallBody : CtEvalCtx -> Int -> MutableMap String Int -> MutableMap String EvalVal -> @syn.Expr -> EvalOutcome with { Mut }
+fn ctEvalCallBody ctx pkgId imports env body =
+  let d = @ref.get ctx.depth + 1
+  if d > ctMaxCallDepth () then
+    EvErr ("compile-time evaluation exceeded maximum call depth (" ++ @int.toString (ctMaxCallDepth ()) ++ ")")
+  else
+    let _ = @ref.set ctx.depth d
+    let res = ctEvalExpr ctx pkgId imports env body
+    let _ = @ref.set ctx.depth (d - 1)
+    res
+
+-- ---- Static QuoteSkeleton Canonical Serialization (matches std/quote/quote.tky) ----
+
+fn ctPushTaggedStr : MutableBuffer -> String -> Unit with { Mut }
+fn ctPushTaggedStr buf s =
+  let _ = @mutableBuffer.pushStr buf (@int.toString (@str.len s))
+  let _ = @mutableBuffer.pushByte buf 58
+  @mutableBuffer.pushStr buf s
+
+pub fn ctSortAnonNamed : List (String, EvalVal) -> List (String, EvalVal) with { Mut }
+pub fn ctSortAnonNamed xs =
+  @list.sortBy ctCompareFields xs
+
+fn cmpStrBytesCt : String -> String -> Int -> Int -> Int -> Int
+fn cmpStrBytesCt a b i na nb =
+  if i >= na && i >= nb then 0
+  else if i >= na then -1
+  else if i >= nb then 1
+  else
+    let ba = @str.byteAtOr a i (-1)
+    let bb = @str.byteAtOr b i (-1)
+    if ba < bb then -1
+    else if ba > bb then 1
+    else cmpStrBytesCt a b (i + 1) na nb
+
+fn ctCompareFields : (String, EvalVal) -> (String, EvalVal) -> Int
+fn ctCompareFields a b =
+  let (ak, _) = a
+  let (bk, _) = b
+  cmpStrBytesCt ak bk 0 (@str.len ak) (@str.len bk)
+
+pub fn ctReserve : CtEvalCtx -> Int -> Bool with { Mut }
+pub fn ctReserve ctx size =
+  let left = @ref.get ctx.remaining
+  if size < 0 || size > left then false
+  else
+    let _ = @ref.set ctx.remaining (left - size)
+    true
+
+pub fn ctConcat : CtEvalCtx -> String -> String -> EvalOutcome with { Mut }
+pub fn ctConcat ctx a b =
+  if ctReserve ctx (@str.len a + @str.len b) then EvOk (EvString (a ++ b))
+  else EvErr "compile-time allocation limit exceeded"
+
+fn ctAsStr : EvalVal -> String
+fn ctAsStr v =
+  match v with
+    | EvString s -> s
+    | _ -> ""
+
+fn ctAsInt : EvalVal -> Int
+fn ctAsInt v =
+  match v with
+    | EvInt n -> n
+    | _ -> 0
+
+fn ctAsList : EvalVal -> List EvalVal
+fn ctAsList v =
+  match v with
+    | EvList xs -> xs
+    | _ -> []
+
+fn ctTick : CtEvalCtx -> Result Unit String with { Mut }
+fn ctTick ctx =
+  let f = @ref.get ctx.fuel
+  if f <= 0 then Err "compile-time evaluation exceeded fuel limit"
+  else
+    let _ = @ref.set ctx.fuel (f - 1)
+    Ok ()
+
+fn ctCloneEnv : MutableMap String EvalVal -> MutableMap String EvalVal with { Mut }
+fn ctCloneEnv m =
+  let out = @mutableMap.new ()
+  let ks = @mutableMap.keys m
+  let _ = ctCopyEnvKeys m ks 0 (@list.len ks) out
+  out
+
+fn ctCopyEnvKeys : MutableMap String EvalVal -> List String -> Int -> Int -> MutableMap String EvalVal -> Unit with { Mut }
+fn ctCopyEnvKeys src ks i n dst =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let _ = @mutableMap.set dst k (@mutableMap.getOr src k EvUnit)
+    ctCopyEnvKeys src ks (i + 1) n dst
+
+fn ctValEq : EvalVal -> EvalVal -> Bool
+fn ctValEq a b =
+  match a with
+    | EvUnit ->
+      match b with
+        | EvUnit -> true
+        | _ -> false
+    | EvBool ba ->
+      match b with
+        | EvBool bb -> ba == bb
+        | _ -> false
+    | EvInt ia ->
+      match b with
+        | EvInt ib -> ia == ib
+        | _ -> false
+    | EvString sa ->
+      match b with
+        | EvString sb -> sa == sb
+        | _ -> false
+    | EvCtor _ _ na xa ->
+      match b with
+        | EvCtor _ _ nb xb -> na == nb && ctValListEq xa xb 0 (@list.len xa)
+        | _ -> false
+    | EvTuple xa ->
+      match b with
+        | EvTuple xb -> @list.len xa == @list.len xb && ctValListEq xa xb 0 (@list.len xa)
+        | _ -> false
+    | EvList xa ->
+      match b with
+        | EvList xb -> @list.len xa == @list.len xb && ctValListEq xa xb 0 (@list.len xa)
+        | _ -> false
+    | EvArray xa ->
+      match b with
+        | EvArray xb -> @array.len xa == @array.len xb && ctValArrEq xa xb 0 (@array.len xa)
+        | _ -> false
+    | EvRecord _ na fa ->
+      match b with
+        | EvRecord _ nb fb -> na == nb && @list.len fa == @list.len fb && ctRecFieldsEq fa fb 0 (@list.len fa)
+        | _ -> false
+    | _ -> false
+
+fn ctValListEq : List EvalVal -> List EvalVal -> Int -> Int -> Bool
+fn ctValListEq a b i n =
+  if i >= n then true
+  else if i < 0 || i >= @list.len a || i >= @list.len b then false
+  else if @list.len b != n then false
+  else if ctValEq (@list.at a i) (@list.at b i) then ctValListEq a b (i + 1) n
+  else false
+
+fn ctValArrEq : Array EvalVal -> Array EvalVal -> Int -> Int -> Bool
+fn ctValArrEq a b i n =
+  if i >= n then true
+  else if i < 0 || i >= @array.len a || i >= @array.len b then false
+  else if ctValEq (@array.at a i) (@array.at b i) then ctValArrEq a b (i + 1) n
+  else false
+
+fn ctRecFieldsEq : List (String, EvalVal) -> List (String, EvalVal) -> Int -> Int -> Bool
+fn ctRecFieldsEq a b i n =
+  if i >= n then true
+  else if i < 0 || i >= @list.len a || i >= @list.len b then false
+  else
+    let (ka, va) = @list.at a i
+    let (kb, vb) = @list.at b i
+    if ka == kb && ctValEq va vb then ctRecFieldsEq a b (i + 1) n
+    else false
+
+fn ctValKey : EvalVal -> String
+fn ctValKey v =
+  match v with
+    | EvString s -> s
+    | EvInt n -> @int.toString n
+    | EvBool b -> if b then "true" else "false"
+    | _ -> ""
+
+fn ctMatchPat : @syn.Pattern -> EvalVal -> MutableMap String EvalVal -> Bool with { Mut }
+fn ctMatchPat pat val env =
+  match pat with
+    | @syn.PatWild _ -> true
+    | @syn.PatVar nm _ ->
+      let _ = if nm != "_" then @mutableMap.set env nm val else ()
+      true
+    | @syn.PatUnit _ ->
+      match val with
+        | EvUnit -> true
+        | _ -> false
+    | @syn.PatBool b _ ->
+      match val with
+        | EvBool bv -> b == bv
+        | _ -> false
+    | @syn.PatInt n _ ->
+      match val with
+        | EvInt nv -> n == nv
+        | _ -> false
+    | @syn.PatStr s _ ->
+      match val with
+        | EvString sv -> s == sv
+        | _ -> false
+    | @syn.PatTuple ps _ ->
+      match val with
+        | EvTuple vs ->
+          if @list.len ps == @list.len vs then ctMatchPatList ps vs 0 (@list.len ps) env else false
+        | _ -> false
+    | @syn.PatCtor q ps _ ->
+      match val with
+        | EvCtor _ _ cname args ->
+          if q.name == cname && @list.len ps == @list.len args then ctMatchPatList ps args 0 (@list.len ps) env else false
+        | EvErrorVal ename fs ->
+          q.name == ename && @list.len ps == 0 && @list.len fs == 0
+        | _ -> false
+    | @syn.PatRecord q fps _ ->
+      match val with
+        | EvRecord _ rname fs ->
+          if q.name == rname then ctMatchFieldPats fps fs 0 (@list.len fps) env else false
+        | EvErrorVal ename fs ->
+          if q.name == ename then ctMatchFieldPats fps fs 0 (@list.len fps) env else false
+        | _ -> false
+    | @syn.PatAnonRecord fps _ ->
+      match val with
+        | EvRecord _ "" fs ->
+          if @list.len fps == @list.len fs then ctMatchFieldPats fps fs 0 (@list.len fps) env else false
+        | _ -> false
+
+fn ctMatchPatList : List @syn.Pattern -> List EvalVal -> Int -> Int -> MutableMap String EvalVal -> Bool with { Mut }
+fn ctMatchPatList ps vs i n env =
+  if i >= n then true
+  else if i < 0 || i >= @list.len ps || i >= @list.len vs then false
+  else if ctMatchPat (@list.at ps i) (@list.at vs i) env then ctMatchPatList ps vs (i + 1) n env
+  else false
+
+fn ctMatchFieldPats : List @syn.FieldPat -> List (String, EvalVal) -> Int -> Int -> MutableMap String EvalVal -> Bool with { Mut }
+fn ctMatchFieldPats fps fs i n env =
+  if i >= n then true
+  else if i < 0 || i >= @list.len fps then false
+  else
+    let fp = @list.at fps i
+    let fv = ctFindRecField fs fp.name 0 (@list.len fs)
+    let ok =
+      if fp.hasSub then ctMatchPat fp.sub fv env
+      else
+        let _ = if fp.name != "_" then @mutableMap.set env fp.name fv else ()
+        true
+    if ok then ctMatchFieldPats fps fs (i + 1) n env else false
+
+fn ctFormatRaisedErr : EvalVal -> String
+fn ctFormatRaisedErr v =
+  match v with
+    | EvErrorVal ename fs ->
+      let msg = ctAsStr (ctFindRecField fs "message" 0 (@list.len fs))
+      if @str.len msg > 0 then ename ++ ": " ++ msg else ename
+    | _ -> "compile-time exception"
+
+fn ctAnyRuntime : List EvalVal -> Int -> Int -> Bool
+fn ctAnyRuntime xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then false
+  else
+    match @list.at xs i with
+      | EvRuntime _ -> true
+      | _ -> ctAnyRuntime xs (i + 1) n
+
+fn ctSome : EvalVal -> EvalOutcome
+fn ctSome v = EvOk (EvCtor (-1) 1 "Some" [v])
+
+fn ctNone : Unit -> EvalOutcome
+fn ctNone () = EvOk (EvCtor (-1) 0 "None" [])
+
+fn ctIndexOp : String -> String -> String
+fn ctIndexOp name readOp =
+  if name == "at" || name == "unsafeGet" || name == "getOr" || name == "getOpt" || name == "unsafeByteAt" || name == "byteAtOr" then readOp
+  else if name == "setAt" || name == "unsafeSet" then "set"
+  else if name == "setByteAt" || name == "unsafeSetByte" then "setByte"
+  else if name == "sliceAt" || name == "sliceClamped" || name == "unsafeSlice" then "slice"
+  else if name == "parseIntOr" || name == "unsafeParseInt" then "parseInt"
+  else name
+
+fn ctIndexed : String -> List EvalVal -> Option EvalVal -> EvalOutcome
+fn ctIndexed name args value =
+  let safe = name == "get" || name == "getOpt" || name == "set" || name == "byteAt" || name == "setByte" || name == "slice"
+  match value with
+    | Some v -> if safe then ctSome v else EvOk v
+    | None ->
+      if safe then ctNone ()
+      else if name == "getOr" || name == "byteAtOr" then
+        match @list.get args 2 with
+          | Some fallback -> EvOk fallback
+          | None -> EvErr "missing fallback argument"
+      else EvErr (name ++ " index out of bounds")

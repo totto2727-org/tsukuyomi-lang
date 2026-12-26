@@ -1,0 +1,749 @@
+-- Pass 1a/1b declaration resolution, layers, derived schemas, foreign ABI, UI views, and predicates.
+
+fn pass1aStubOne :
+  PackageIds -> Int -> @syn.Decl ->
+  MutableMap String AdtInfo -> MutableMap String RefinementInfo -> MutableMap String RecordInfo -> MutableMap String ErrorInfo -> MutableMap String CapInfo -> Unit with { Mut }
+fn pass1aStubOne ids pkgId d adts refis records errors caps =
+  match d with
+    | @syn.DeclType vis name tps _ _ isFl sp ->
+      @mutableMap.set adts name (AdtInfo { id = DefId { pkg = pkgId, name = name }, vis = vis, typeParams = tps, variants = [], derivesSchema = false, schemaOpts = emptySchemaDeriveOpts (), isFiberLocal = isFl, span = sp })
+    | @syn.DeclTypeRefinement vis name _ pred _ isFl sp ->
+      @mutableMap.set refis name (RefinementInfo { id = DefId { pkg = pkgId, name = name }, vis = vis, baseTy = TUnit, predicate = pred, derivesSchema = false, isFiberLocal = isFl, span = sp })
+    | @syn.DeclRecord vis name tps _ clause _ isFl sp ->
+      @mutableMap.set records name (RecordInfo { id = DefId { pkg = pkgId, name = name }, name = name, vis = vis, typeParams = tps, fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), whereClause = clause, derivesSchema = false, schemaOpts = emptySchemaDeriveOpts (), isFiberLocal = isFl, span = sp })
+    | @syn.DeclError vis name _ sp ->
+      let tag = ids.errors + @mutableMap.len errors + 1
+      let did = DefId { pkg = pkgId, name = name }
+      @mutableMap.set errors name (ErrorInfo { id = did, name = name, vis = vis, tag = tag, fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), span = sp })
+    | @syn.DeclCap vis name ops sp ->
+      -- A layer may precede its capability. It copies the operation order
+      -- during pass 1b, before the field types have necessarily been resolved.
+      let slot = ids.caps + @mutableMap.len caps + 1
+      let did = DefId { pkg = pkgId, name = name }
+      @mutableMap.set caps name (CapInfo { id = did, name = name, vis = vis, capSlot = slot, opNames = @list.map capabilityOpName ops, opTys = [], opIndex = @map.empty (), span = sp })
+    | _ -> ()
+
+fn pass1aStubs :
+  PackageIds -> Int -> List @syn.Decl -> Int -> Int ->
+  MutableMap String AdtInfo -> MutableMap String RefinementInfo -> MutableMap String RecordInfo -> MutableMap String ErrorInfo -> MutableMap String CapInfo -> Unit with { Mut }
+fn pass1aStubs ids pkgId decls lo hi adts refis records errors caps =
+  if lo < 0 || lo >= hi || lo >= @list.len decls then
+    ()
+  else
+    if hi - lo == 1 then
+      pass1aStubOne ids pkgId (@list.at decls lo) adts refis records errors caps
+    else
+      let mid = lo + (hi - lo) / 2
+      let _ = pass1aStubs ids pkgId decls lo mid adts refis records errors caps
+      pass1aStubs ids pkgId decls mid hi adts refis records errors caps
+
+fn resolveFields :
+  CheckerCtx -> Int -> MutableMap String Int -> List @syn.FieldDecl -> Int -> Int ->
+  MutableArray String -> MutableArray Ty -> MutableMap String Int -> (List String, List Ty, MutableMap String Int) with { Mut }
+fn resolveFields ctx pkgId imports fields i n names tys idx =
+  if i < 0 || i >= n || i >= @list.len fields then
+    (@mutableArray.toList names, @mutableArray.toList tys, idx)
+  else
+    let f = @list.at fields i
+    let ft = resolveTypeExpr ctx pkgId imports f.ty
+    let _ = @mutableArray.push names f.name
+    let _ = @mutableArray.push tys ft
+    let _ = @mutableMap.set idx f.name i
+    resolveFields ctx pkgId imports fields (i + 1) n names tys idx
+
+fn resolveVariantsPass1b :
+  CheckerCtx -> Int -> MutableMap String Int -> DefId -> @syn.Vis -> List String ->
+  List @syn.VariantDecl -> Int -> Int -> MutableArray VariantInfo -> MutableMap String CtorInfo -> MutableMap String String ->
+  List VariantInfo with { Mut }
+fn resolveVariantsPass1b ctx pkgId imports adtId vis tps vs i n out ctors ctorToAdt =
+  if i < 0 || i >= n || i >= @list.len vs then
+    @mutableArray.toList out
+  else
+    let v = @list.at vs i
+    let fTys = resolveTypeExprList ctx pkgId imports v.fields 0 (@list.len v.fields) (@mutableArray.new ())
+    let _ = @mutableArray.push out (VariantInfo { name = v.name, tag = i, arity = @list.len fTys, fieldTys = fTys })
+    let _ = @mutableMap.set ctors v.name (CtorInfo {
+      adtId = adtId,
+      adtName = adtId.name,
+      vis = vis,
+      tag = i,
+      arity = @list.len fTys,
+      typeParams = tps,
+      fieldTys = fTys
+    })
+    let _ = @mutableMap.set ctorToAdt v.name adtId.name
+    resolveVariantsPass1b ctx pkgId imports adtId vis tps vs (i + 1) n out ctors ctorToAdt
+
+record SigHolder {
+  vis : @syn.Vis,
+  ty : Ty,
+  traitBounds : List @syn.TraitBound,
+  reqExprs : List @syn.Expr,
+  ensExprs : List @syn.Expr
+}
+
+fn pass1bResolveOne :
+  CheckerCtx -> Int -> MutableMap String Int -> @syn.Decl ->
+  MutableMap String AdtInfo -> MutableMap String CtorInfo -> MutableMap String String -> MutableMap String RefinementInfo ->
+  MutableMap String RecordInfo -> MutableMap String ErrorInfo -> MutableMap String CapInfo -> MutableMap String LayerInfo ->
+  MutableMap String ForeignFnInfo -> MutableMap String SigHolder -> Unit with { Mut }
+fn pass1bResolveOne ctx pkgId imports d adts ctors ctorToAdt refis records errors caps layers foreignFns sigs =
+  match d with
+    | @syn.DeclType vis name tps variants derives isFl sp ->
+      let aid = DefId { pkg = pkgId, name = name }
+      let vinfos = resolveVariantsPass1b ctx pkgId imports aid vis tps variants 0 (@list.len variants) (@mutableArray.new ()) ctors ctorToAdt
+      let vnames = variantNamesOf vinfos 0 (@list.len vinfos) (@mutableArray.new ())
+      let (ds, sopts) = validateDeriveItems ctx derives sp 1 vnames
+      @mutableMap.set adts name (AdtInfo { id = aid, vis = vis, typeParams = tps, variants = vinfos, derivesSchema = ds, schemaOpts = sopts, isFiberLocal = isFl, span = sp })
+    | @syn.DeclTypeRefinement vis name baseTe pred derives isFl sp ->
+      let ds = validateAndCheckDerives ctx derives sp
+      let bt = resolveTypeExpr ctx pkgId imports baseTe
+      @mutableMap.set refis name (RefinementInfo { id = DefId { pkg = pkgId, name = name }, vis = vis, baseTy = bt, predicate = pred, derivesSchema = ds, isFiberLocal = isFl, span = sp })
+    | @syn.DeclRecord vis name tps fields clause derives isFl sp ->
+      let (fnames, ftys, fidx) = resolveFields ctx pkgId imports fields 0 (@list.len fields) (@mutableArray.new ()) (@mutableArray.new ()) (@mutableMap.new ())
+      let _ = if @map.len (@mutableMap.toMap fidx) != @list.len fnames then recordTypeErr ctx "TKY-TYPE-001" sp ("duplicate field in record `" ++ name ++ "`") else ()
+      let (ds, sopts) = validateDeriveItems ctx derives sp 0 fnames
+      @mutableMap.set records name (RecordInfo { id = DefId { pkg = pkgId, name = name }, name = name, vis = vis, typeParams = tps, fieldNames = fnames, fieldTys = ftys, fieldIndex = @mutableMap.toMap fidx, whereClause = clause, derivesSchema = ds, schemaOpts = sopts, isFiberLocal = isFl, span = sp })
+    | @syn.DeclError vis name fields sp ->
+      let prev = @mutableMap.getOr errors name (dummyErr ())
+      let (fnames, ftys, fidx) = resolveFields ctx pkgId imports fields 0 (@list.len fields) (@mutableArray.new ()) (@mutableArray.new ()) (@mutableMap.new ())
+      @mutableMap.set errors name (ErrorInfo { id = prev.id, name = name, vis = vis, tag = prev.tag, fieldNames = fnames, fieldTys = ftys, fieldIndex = @mutableMap.toMap fidx, span = sp })
+    | @syn.DeclCap vis name ops sp ->
+      let prev = @mutableMap.getOr caps name (dummyCap ())
+      let (onames, otys, oidx) = resolveFields ctx pkgId imports ops 0 (@list.len ops) (@mutableArray.new ()) (@mutableArray.new ()) (@mutableMap.new ())
+      @mutableMap.set caps name (CapInfo { id = prev.id, name = name, vis = vis, capSlot = prev.capSlot, opNames = onames, opTys = otys, opIndex = @mutableMap.toMap oidx, span = sp })
+    | @syn.DeclLayer vis name provides errs reqs kind sp ->
+      let provCap = resolveCapQName ctx pkgId imports provides
+      match provCap with
+        | CapBuiltin s ->
+          if @str.len s > 0 then
+            recordTypeErr ctx "TKY-EFF-003" sp ("cannot define layer for built-in capability `" ++ s ++ "`")
+          else ()
+        | CapUser cd ->
+          let cp = checkedPackage ctx cd.pkg
+          let cinfo = @mutableMap.getOr cp.caps cd.name (dummyCap ())
+          let errMap = @mutableMap.new ()
+          let _ = resolveErrList ctx pkgId imports errs 0 (@list.len errs) errMap
+          let reqMap = @mutableMap.new ()
+          let _ = resolveCapList ctx pkgId imports reqs 0 (@list.len reqs) reqMap
+          @mutableMap.set layers name (LayerInfo {
+            id = DefId { pkg = pkgId, name = name },
+            name = name,
+            vis = vis,
+            provides = provCap,
+            capSlot = cinfo.capSlot,
+            errors = @mutableMap.toMap errMap,
+            reqCaps = @mutableMap.toMap reqMap,
+            kind = kind,
+            opNames = cinfo.opNames,
+            span = sp
+          })
+    | @syn.DeclForeign vis abi isPure isAsync modPath sym name tyExpr sp ->
+      let resolved = resolveTypeExpr ctx pkgId imports tyExpr
+      let (pTys, rTy, eff) =
+        match resolved with
+          | TFn ps r e -> (ps, r, e)
+          | _ -> ([], resolved, pureRow ())
+      @mutableMap.set foreignFns name (ForeignFnInfo {
+        id = DefId { pkg = pkgId, name = name },
+        name = name,
+        vis = vis,
+        abi = abi,
+        isPure = isPure,
+        isAsync = isAsync,
+        modulePath = modPath,
+        symbol = sym,
+        paramTys = pTys,
+        retTy = rTy,
+        effects = eff,
+        span = sp
+      })
+    | @syn.DeclFnSig vis name tyExpr bounds reqs ens sp ->
+      let rt = resolveTypeExpr ctx pkgId imports tyExpr
+      let _ = collectFamParamsTy rt (@mutableMap.new ()) ctx sp
+      @mutableMap.set sigs name (SigHolder { vis = vis, ty = rt, traitBounds = bounds, reqExprs = reqs, ensExprs = ens })
+    | @syn.DeclTrait vis name tps ops sp ->
+      let (onames, otys, oidx) = resolveFields ctx pkgId imports ops 0 (@list.len ops) (@mutableArray.new ()) (@mutableArray.new ()) (@mutableMap.new ())
+      let p = checkedPackage ctx pkgId
+      @mutableMap.set p.traits name (TraitInfo {
+        id = DefId { pkg = pkgId, name = name },
+        vis = vis,
+        typeParams = tps,
+        opNames = onames,
+        opTys = otys,
+        opIndex = @mutableMap.toMap oidx,
+        span = sp
+      })
+    | @syn.DeclImpl vis traitQ targetTe bounds ops sp ->
+      let targetTy = resolveTypeExpr ctx pkgId imports targetTe
+      let traitName = traitQ.name
+      let traitPid = resolvePkgIdOpt pkgId imports traitQ.alias
+      if traitName == "Schema" && traitPid >= 0 && traitPid == findStdPkgId ctx "std/schema" then
+        registerSchemaImpl ctx pkgId traitPid targetTy vis bounds ops sp
+      else
+        let tyKey = tyMangleKey targetTy
+        let mNames = @mutableArray.new ()
+        let mBodies = @mutableArray.new ()
+        let mTys = @mutableArray.new ()
+        let mSyms = @mutableArray.new ()
+        let _ = collectImplMethodsPass1b ctx pkgId traitName targetTy tyKey ops 0 (@list.len ops) mNames mBodies mTys mSyms
+        let p = checkedPackage ctx pkgId
+        let ikey = implKeyFor traitName targetTy
+        @mutableMap.set p.impls ikey (ImplInfo {
+          id = DefId { pkg = pkgId, name = ikey },
+          vis = vis,
+          traitName = traitName,
+          traitPkg = traitPid,
+          targetTy = targetTy,
+          bounds = bounds,
+          methodNames = @mutableArray.toList mNames,
+          methodBodies = @mutableArray.toList mBodies,
+          methodTys = @mutableArray.toList mTys,
+          methodSyms = @mutableArray.toList mSyms,
+          span = sp
+        })
+    | _ -> ()
+
+fn collectImplMethodsPass1b :
+  CheckerCtx -> Int -> String -> Ty -> String -> List @syn.LayerOpDef -> Int -> Int ->
+  MutableArray String -> MutableArray @syn.Expr -> MutableArray Ty -> MutableArray String -> Unit with { Mut }
+fn collectImplMethodsPass1b ctx pkgId traitName targetTy tyKey ops i n mNames mBodies mTys mSyms =
+  if i < 0 || i >= n || i >= @list.len ops then ()
+  else
+    let op = @list.at ops i
+    let (ok, mty) = resolveTraitMethodTy ctx pkgId traitName targetTy op.name
+    let sym = "tky_impl_p" ++ @int.toString pkgId ++ "_" ++ @pkg.sanitizeIdent traitName ++ "_" ++ @pkg.sanitizeIdent tyKey ++ "_" ++ @pkg.sanitizeIdent op.name
+    let _ = @mutableArray.push mNames op.name
+    let _ = @mutableArray.push mBodies op.body
+    let _ = @mutableArray.push mTys (if ok then mty else TPoison)
+    let _ = @mutableArray.push mSyms sym
+    collectImplMethodsPass1b ctx pkgId traitName targetTy tyKey ops (i + 1) n mNames mBodies mTys mSyms
+
+fn pass1bResolve :
+  CheckerCtx -> Int -> MutableMap String Int -> List @syn.Decl -> Int -> Int ->
+  MutableMap String AdtInfo -> MutableMap String CtorInfo -> MutableMap String String -> MutableMap String RefinementInfo ->
+  MutableMap String RecordInfo -> MutableMap String ErrorInfo -> MutableMap String CapInfo -> MutableMap String LayerInfo ->
+  MutableMap String ForeignFnInfo -> MutableMap String SigHolder -> Unit with { Mut }
+fn pass1bResolve ctx pkgId imports decls lo hi adts ctors ctorToAdt refis records errors caps layers foreignFns sigs =
+  if lo < 0 || lo >= hi || lo >= @list.len decls then
+    ()
+  else
+    if hi - lo == 1 then
+      pass1bResolveOne ctx pkgId imports (@list.at decls lo) adts ctors ctorToAdt refis records errors caps layers foreignFns sigs
+    else
+      let mid = lo + (hi - lo) / 2
+      let _ = pass1bResolve ctx pkgId imports decls lo mid adts ctors ctorToAdt refis records errors caps layers foreignFns sigs
+      pass1bResolve ctx pkgId imports decls mid hi adts ctors ctorToAdt refis records errors caps layers foreignFns sigs
+
+fn replaceSynthParamVars : Unifier -> Ty -> Ty with { Mut }
+fn replaceSynthParamVars u t =
+  match t with
+    | TParam s ->
+      if @str.startsWith s "__p_" || @str.startsWith s "__ct_" || s == "__ret" then
+        freshVar u
+      else t
+    | TComptime inner -> TComptime (replaceSynthParamVars u inner)
+    | _ -> t
+
+fn replaceSynthList : Unifier -> List Ty -> Int -> Int -> MutableArray Ty -> List Ty with { Mut }
+fn replaceSynthList u xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (replaceSynthParamVars u (@list.at xs i))
+    replaceSynthList u xs (i + 1) n out
+
+fn pass1bRegisterFns :
+  CheckerCtx -> Unifier -> List @syn.Decl -> Int -> Int -> MutableMap String SigHolder -> MutableMap String FnInfo -> Unit with { Mut }
+fn pass1bRegisterFns ctx u decls i n sigs fns =
+  if i < 0 || i >= n || i >= @list.len decls then
+    ()
+  else
+    let d = @list.at decls i
+    let _ =
+      match d with
+        | @syn.DeclFnDef vis name params body reqs ens sp ->
+          let nParams = @list.len params
+          if @mutableMap.has sigs name then
+            let dummySig = SigHolder { vis = vis, ty = TUnit, traitBounds = [], reqExprs = [], ensExprs = [] }
+            let sh = @mutableMap.getOr sigs name dummySig
+            let mergedReqs = concatExprs sh.reqExprs reqs
+            let mergedEns = concatExprs sh.ensExprs ens
+            let isMono = tyHasNumPoly sh.ty || @list.len sh.traitBounds > 0 || (tyHasTypeParam sh.ty && (tyHasSimd sh.ty || tyHasMonoVecApp sh.ty || name == "suggestLanes"))
+            let (rawPTys, rawRTy, eff) =
+              match sh.ty with
+                | TFn ps r e ->
+                  if @list.len ps == 0 && nParams == 1 then ([TUnit], r, e)
+                  else (ps, r, e)
+                | _ -> ([], sh.ty, pureRow ())
+            let pTys = replaceSynthList u rawPTys 0 (@list.len rawPTys) (@mutableArray.new ())
+            let rTy = replaceSynthParamVars u rawRTy
+            if @list.len pTys != nParams then
+              let _ = recordTypeErr ctx "TKY-TYPE-001" sp ("function `" ++ name ++ "` parameter count does not match signature")
+              let fbPTys = makeFreshTyList u nParams 0 (@mutableArray.new ())
+              @mutableMap.set fns name (FnInfo {
+                name = name,
+                vis = vis,
+                params = params,
+                paramTys = fbPTys,
+                retTy = rTy,
+                effects = eff,
+                hasExplicitSig = true,
+                reqExprs = mergedReqs,
+                ensExprs = mergedEns,
+                body = body,
+                span = sp,
+                traitBounds = sh.traitBounds,
+                polyLitObls = [],
+                isMonoTemplate = isMono
+              })
+            else
+              @mutableMap.set fns name (FnInfo {
+                name = name,
+                vis = vis,
+                params = params,
+                paramTys = pTys,
+                retTy = rTy,
+                effects = eff,
+                hasExplicitSig = true,
+                reqExprs = mergedReqs,
+                ensExprs = mergedEns,
+                body = body,
+                span = sp,
+                traitBounds = sh.traitBounds,
+                polyLitObls = [],
+                isMonoTemplate = isMono
+              })
+          else
+            let pTys = makeFreshTyList u nParams 0 (@mutableArray.new ())
+            let rTy = freshVar u
+            @mutableMap.set fns name (FnInfo {
+              name = name,
+              vis = vis,
+              params = params,
+              paramTys = pTys,
+              retTy = rTy,
+              effects = pureRow (),
+              hasExplicitSig = false,
+              reqExprs = reqs,
+              ensExprs = ens,
+              body = body,
+              span = sp,
+              traitBounds = [],
+              polyLitObls = [],
+              isMonoTemplate = false
+            })
+        | _ -> ()
+    pass1bRegisterFns ctx u decls (i + 1) n sigs fns
+
+fn checkOpTableAgainstCap : CheckerCtx -> Unifier -> Map String Ty -> CapInfo -> Map String CapId -> @syn.Span -> String -> Unit with { Mut }
+fn checkOpTableAgainstCap ctx u table capInfo reqCaps sp layerName =
+  checkOpTableLoop ctx u table capInfo.opNames capInfo.opTys 0 (@list.len capInfo.opNames) reqCaps sp layerName
+
+fn checkOpTableLoop : CheckerCtx -> Unifier -> Map String Ty -> List String -> List Ty -> Int -> Int -> Map String CapId -> @syn.Span -> String -> Unit with { Mut }
+fn checkOpTableLoop ctx u table opNames opTys i n reqCaps sp layerName =
+  if i < 0 || i >= n || i >= @list.len opNames || i >= @list.len opTys then
+    ()
+  else
+    let oname = @list.at opNames i
+    let _ =
+      if not (@map.has table oname) then
+        recordTypeErr ctx "TKY-EFF-003" sp ("layer `" ++ layerName ++ "` is missing operation `" ++ oname ++ "`")
+      else
+        let actualTy = @map.getOr table oname TUnit
+        let expectedTy = @list.at opTys i
+        let layerExpTy =
+          match resolveTy u expectedTy with
+            | TFn eps er eeff ->
+              match resolveTy u actualTy with
+                | TFn _ _ aeff ->
+                  let mergedCapsRow = unionRow (EffectRow { errors = @map.empty (), caps = reqCaps, hasLinear = false }) (EffectRow { errors = @map.empty (), caps = aeff.caps, hasLinear = false })
+                  let effAllow = unionRow eeff (EffectRow { errors = aeff.errors, caps = mergedCapsRow.caps, hasLinear = false })
+                  TFn eps er effAllow
+                | _ -> expectedTy
+            | _ -> expectedTy
+        let _ = unifyAt ctx u layerExpTy actualTy sp
+        match resolveTy u actualTy with
+          | TFn _ _ feff ->
+            let _ =
+              match resolveTy u expectedTy with
+                | TFn _ _ expEff ->
+                  let eks = @map.keys feff.errors
+                  checkErrSubset ctx feff.errors expEff.errors eks 0 (@list.len eks) sp ("layer `" ++ layerName ++ "." ++ oname ++ "`")
+                | _ -> ()
+            let cks = @map.keys feff.caps
+            checkCapSubset ctx feff.caps reqCaps cks 0 (@list.len cks) sp ("layer `" ++ layerName ++ "." ++ oname ++ "`")
+          | _ -> ()
+    checkOpTableLoop ctx u table opNames opTys (i + 1) n reqCaps sp layerName
+
+fn checkLayerBody : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> LayerInfo -> Unit with { Mut }
+fn checkLayerBody ctx u pkgId imports linfo =
+  match linfo.provides with
+    | CapBuiltin _ -> ()
+    | CapUser cd ->
+      let cp = checkedPackage ctx cd.pkg
+      let cinfo = @mutableMap.getOr cp.caps cd.name (dummyCap ())
+      match linfo.kind with
+        | @syn.LayerPure ops ->
+          let (tabTy, tabEff) = checkOpTableWithCap ctx u pkgId imports (@mutableMap.new ()) ops 0 (@list.len ops) (@mutableMap.new ()) (pureRow ()) cinfo
+          let eks = @map.keys tabEff.errors
+          let _ = checkErrSubset ctx tabEff.errors linfo.errors eks 0 (@list.len eks) linfo.span ("layer `" ++ linfo.name ++ "`")
+          let cks = @map.keys tabEff.caps
+          let _ = checkCapSubset ctx tabEff.caps linfo.reqCaps cks 0 (@list.len cks) linfo.span ("layer `" ++ linfo.name ++ "`")
+          match resolveTy u tabTy with
+            | TOpTable tab -> checkOpTableAgainstCap ctx u tab cinfo linfo.reqCaps linfo.span linfo.name
+            | _ -> ()
+        | @syn.LayerEffect body ->
+          let (bt, beff) = checkLayerExprWithCap ctx u pkgId imports (@mutableMap.new ()) body cinfo
+          let eks = @map.keys beff.errors
+          let _ = checkErrSubset ctx beff.errors linfo.errors eks 0 (@list.len eks) linfo.span ("effect layer `" ++ linfo.name ++ "`")
+          let cks = @map.keys beff.caps
+          let _ = checkCapSubset ctx beff.caps linfo.reqCaps cks 0 (@list.len cks) linfo.span ("effect layer `" ++ linfo.name ++ "`")
+          match resolveTy u bt with
+            | TPoison -> ()
+            | TOpTable tab -> checkOpTableAgainstCap ctx u tab cinfo linfo.reqCaps linfo.span linfo.name
+            | TAnonRecord fs -> checkOpTableAgainstCap ctx u (@mutableMap.toMap (anonFieldsToOpMap fs 0 (@list.len fs) (@mutableMap.new ()))) cinfo linfo.reqCaps linfo.span linfo.name
+            | _ -> recordTypeErr ctx "TKY-EFF-003" linfo.span ("effect layer `" ++ linfo.name ++ "` must return an op table `{ ... }`")
+        | @syn.LayerScoped acq rel mk ->
+          let (resTy, acqEff) = checkExpr ctx u pkgId imports (@mutableMap.new ()) acq
+          let _ = checkErrSubset ctx acqEff.errors linfo.errors (@map.keys acqEff.errors) 0 (@list.len (@map.keys acqEff.errors)) linfo.span ("scoped layer `" ++ linfo.name ++ "` acquire")
+          let _ = checkCapSubset ctx acqEff.caps linfo.reqCaps (@map.keys acqEff.caps) 0 (@list.len (@map.keys acqEff.caps)) linfo.span ("scoped layer `" ++ linfo.name ++ "` acquire")
+          let (relTy, relEff) = checkExpr ctx u pkgId imports (@mutableMap.new ()) rel
+          let _ = checkErrSubset ctx relEff.errors linfo.errors (@map.keys relEff.errors) 0 (@list.len (@map.keys relEff.errors)) linfo.span ("scoped layer `" ++ linfo.name ++ "` release")
+          let _ = checkCapSubset ctx relEff.caps linfo.reqCaps (@map.keys relEff.caps) 0 (@list.len (@map.keys relEff.caps)) linfo.span ("scoped layer `" ++ linfo.name ++ "` release")
+          let (okRel, relPs, relRet, relFnEff) = expectFnTy ctx u relTy (exprSpanOf rel)
+          let _ = if okRel && @list.len relPs == 1 then unifyAt ctx u (@list.getOr relPs 0 TPoison) resTy (exprSpanOf rel) else ()
+          let _ = if okRel then unifyAt ctx u TUnit relRet (exprSpanOf rel) else ()
+          let _ = if okRel then checkErrSubset ctx relFnEff.errors linfo.errors (@map.keys relFnEff.errors) 0 (@list.len (@map.keys relFnEff.errors)) linfo.span ("scoped layer `" ++ linfo.name ++ "` release") else ()
+          let _ = if okRel then checkCapSubset ctx relFnEff.caps linfo.reqCaps (@map.keys relFnEff.caps) 0 (@list.len (@map.keys relFnEff.caps)) linfo.span ("scoped layer `" ++ linfo.name ++ "` release") else ()
+          let (mkTy, mkEff) =
+            match mk with
+              | @syn.ELam mkParams mkBody _ ->
+                if @list.len mkParams == 1 then
+                  let mkLocals = @mutableMap.new ()
+                  let pName = @list.at mkParams 0
+                  let _ = if pName != "_" then @mutableMap.set mkLocals pName resTy else ()
+                  let (mkRetTy, mkBodyEff) = checkLayerExprWithCap ctx u pkgId imports mkLocals mkBody cinfo
+                  (TFn [resTy] mkRetTy mkBodyEff, pureRow ())
+                else
+                  checkExpr ctx u pkgId imports (@mutableMap.new ()) mk
+              | _ ->
+                checkExpr ctx u pkgId imports (@mutableMap.new ()) mk
+          let _ = checkErrSubset ctx mkEff.errors linfo.errors (@map.keys mkEff.errors) 0 (@list.len (@map.keys mkEff.errors)) linfo.span ("scoped layer `" ++ linfo.name ++ "` make")
+          let _ = checkCapSubset ctx mkEff.caps linfo.reqCaps (@map.keys mkEff.caps) 0 (@list.len (@map.keys mkEff.caps)) linfo.span ("scoped layer `" ++ linfo.name ++ "` make")
+          let (okMk, mkPs, mkRet, mkFnEff) = expectFnTy ctx u mkTy (exprSpanOf mk)
+          let _ = if okMk && @list.len mkPs == 1 then unifyAt ctx u (@list.getOr mkPs 0 TPoison) resTy (exprSpanOf mk) else ()
+          let _ = if okMk then checkErrSubset ctx mkFnEff.errors linfo.errors (@map.keys mkFnEff.errors) 0 (@list.len (@map.keys mkFnEff.errors)) linfo.span ("scoped layer `" ++ linfo.name ++ "` make") else ()
+          let _ = if okMk then checkCapSubset ctx mkFnEff.caps linfo.reqCaps (@map.keys mkFnEff.caps) 0 (@list.len (@map.keys mkFnEff.caps)) linfo.span ("scoped layer `" ++ linfo.name ++ "` make") else ()
+          if okMk then
+            match resolveTy u mkRet with
+              | TPoison -> ()
+              | TOpTable tab -> checkOpTableAgainstCap ctx u tab cinfo linfo.reqCaps linfo.span linfo.name
+              | TAnonRecord fs -> checkOpTableAgainstCap ctx u (@mutableMap.toMap (anonFieldsToOpMap fs 0 (@list.len fs) (@mutableMap.new ()))) cinfo linfo.reqCaps linfo.span linfo.name
+              | _ -> recordTypeErr ctx "TKY-EFF-003" linfo.span ("scoped layer `" ++ linfo.name ++ "` make must return an op table `{ ... }`")
+          else ()
+
+fn anonFieldsToOpMap : List (String, Ty) -> Int -> Int -> MutableMap String Ty -> MutableMap String Ty with { Mut }
+fn anonFieldsToOpMap fs i n out =
+  if i < 0 || i >= n || i >= @list.len fs then out
+  else
+    let (k, t) = @list.at fs i
+    let _ = @mutableMap.set out k t
+    anonFieldsToOpMap fs (i + 1) n out
+
+fn isPureEnumVariants : List VariantInfo -> Int -> Int -> Bool
+fn isPureEnumVariants vs i n =
+  if i < 0 || i >= n || i >= @list.len vs then
+    true
+  else if (@list.at vs i).arity > 0 then
+    false
+  else
+    isPureEnumVariants vs (i + 1) n
+
+fn checkDerivedRecordsLoop : CheckerCtx -> Int -> MutableMap String RecordInfo -> List String -> Int -> Int -> Unit with { Mut }
+fn checkDerivedRecordsLoop ctx pkgId records ks i n =
+  if i < 0 || i >= n || i >= @list.len ks then
+    ()
+  else
+    let rec = @mutableMap.getOr records (@list.at ks i) (dummyRec ())
+    let _ = checkSchemaOverlap ctx rec.id rec.derivesSchema rec.typeParams
+    let _ =
+      if rec.derivesSchema then
+        if @list.len rec.typeParams > 0 then
+          recordTypeErr ctx "TKY-TYPE-001" rec.span ("cannot derive `Schema` for generic record `" ++ rec.name ++ "`")
+        else
+          checkDerivableTyList ctx pkgId rec.fieldTys 0 (@list.len rec.fieldTys) rec.span rec.name
+      else
+        ()
+    checkDerivedRecordsLoop ctx pkgId records ks (i + 1) n
+
+fn checkDerivedRefisLoop : CheckerCtx -> Int -> MutableMap String RefinementInfo -> List String -> Int -> Int -> Unit with { Mut }
+fn checkDerivedRefisLoop ctx pkgId refis ks i n =
+  if i < 0 || i >= n || i >= @list.len ks then
+    ()
+  else
+    let rf = @mutableMap.getOr refis (@list.at ks i) (dummyRefi ())
+    let _ =
+      if rf.derivesSchema then
+        isDerivableTy ctx pkgId rf.baseTy rf.span rf.id.name
+      else
+        ()
+    checkDerivedRefisLoop ctx pkgId refis ks (i + 1) n
+
+fn checkDerivedAdtVariants : CheckerCtx -> Int -> AdtInfo -> List VariantInfo -> Int -> Int -> Unit with { Mut }
+fn checkDerivedAdtVariants ctx pkgId adt vs i n =
+  let a = newTyArena ()
+  let h = makeValidateHost ctx (newUnifier ()) a
+  let rawVs = @list.map (\item ->
+    let v : VariantInfo = item
+    (v.name, internTyList a v.fieldTys 0 (@list.len v.fieldTys) (@mutableArray.new ()))) vs
+  @types_validate.checkDerivedAdtVariantsCore h pkgId adt.id.name adt.span adt.schemaOpts.tagKey adt.schemaOpts.contentKey adt.schemaOpts.isUntagged rawVs i n
+
+fn checkDerivedAdtsLoop : CheckerCtx -> Int -> MutableMap String AdtInfo -> List String -> Int -> Int -> Unit with { Mut }
+fn checkDerivedAdtsLoop ctx pkgId adts ks i n =
+  if i < 0 || i >= n || i >= @list.len ks then
+    ()
+  else
+    let adt = @mutableMap.getOr adts (@list.at ks i) (dummyAdt ())
+    let _ = checkSchemaOverlap ctx adt.id adt.derivesSchema adt.typeParams
+    let _ =
+      if adt.derivesSchema then
+        if @list.len adt.typeParams > 0 then
+          recordTypeErr ctx "TKY-TYPE-001" adt.span ("cannot derive `Schema` for generic type `" ++ adt.id.name ++ "`")
+        else if isPureEnumVariants adt.variants 0 (@list.len adt.variants) then
+          ()
+        else
+          checkDerivedAdtVariants ctx pkgId adt adt.variants 0 (@list.len adt.variants)
+      else
+        ()
+    checkDerivedAdtsLoop ctx pkgId adts ks (i + 1) n
+
+fn checkDerivableTyList : CheckerCtx -> Int -> List Ty -> Int -> Int -> @syn.Span -> String -> Unit with { Mut }
+fn checkDerivableTyList ctx pkgId tys i n sp owner =
+  if i < 0 || i >= n || i >= @list.len tys then ()
+  else
+    let _ = isDerivableTy ctx pkgId (@list.at tys i) sp owner
+    checkDerivableTyList ctx pkgId tys (i + 1) n sp owner
+
+fn validateForeignAbiPass2 : CheckerCtx -> Unifier -> MutableMap String ForeignFnInfo -> List String -> Int -> Int -> Unit with { Mut }
+fn validateForeignAbiPass2 ctx u foreignFns ks i n =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let ff = @mutableMap.getOr foreignFns (@list.at ks i) (dummyForeign ())
+    let a = newTyArena ()
+    let h = makeValidateHost ctx u a
+    let meta = @types_validate.ForeignMeta {
+      name = ff.name, abi = ff.abi, isPure = ff.isPure, modulePath = ff.modulePath,
+      symbol = ff.symbol, paramTys = internTyList a ff.paramTys 0 (@list.len ff.paramTys) (@mutableArray.new ()),
+      retTy = internTy a ff.retTy, effRow = internRow a ff.effects, span = ff.span
+    }
+    let _ = @types_validate.validateForeignOneCore h meta
+    validateForeignAbiPass2 ctx u foreignFns ks (i + 1) n
+
+fn findComptimeUiViewCall : CheckerCtx -> Int -> MutableMap String Int -> @syn.Expr -> (Bool, @syn.Expr) with { Mut }
+fn findComptimeUiViewCall ctx curPkg imports expr =
+  match expr with
+    | @syn.EAnn inner _ _ -> findComptimeUiViewCall ctx curPkg imports inner
+    | @syn.EApp callee args _ ->
+      if isUiViewOrCompileViewCall ctx curPkg imports callee && @list.len args >= 1 then
+        (true, @list.at args 0)
+      else (false, expr)
+    | _ -> (false, expr)
+
+fn extractReadSignalModelTy : CheckerCtx -> Unifier -> Int -> Ty -> (Bool, Ty) with { Mut }
+fn extractReadSignalModelTy _ctx u uiPkgId rawTy =
+  let rt = resolveTy u rawTy
+  match rt with
+    | TApplied d args ->
+      if d.pkg == uiPkgId && d.name == "ReadSignal" && @list.len args == 1 then
+        (true, @list.at args 0)
+      else (false, rt)
+    | _ -> (false, rt)
+
+fn registerUiViewsPass2 :
+  CheckerCtx -> Unifier -> Int -> MutableMap String Int -> Bool -> MutableMap String FnInfo -> List String -> Int -> Int ->
+  MutableMap String UiViewInfo -> MutableArray @ui_plan.TemplatePlan -> Unit with { Mut }
+fn registerUiViewsPass2 ctx u pkgId imports isStd fns ks i n uiViews uiPlans =
+  if isStd then ()
+  else if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let uiPkgId = findStdPkgId ctx "std/ui"
+    if uiPkgId < 0 then ()
+    else
+      let fname = @list.at ks i
+      let finfo = @mutableMap.getOr fns fname (dummyFn ())
+      let (isUiView, viewArg) = findComptimeUiViewCall ctx pkgId imports finfo.body
+      let _ =
+        if isUiView then
+          match @ui_plan.validateStaticViewExpr fname viewArg with
+            | @ui_plan.PlanErr msg ->
+              recordTypeErr ctx "TKY-UI-001" (exprSpanOf viewArg) ("non-static view expression in `" ++ fname ++ "` rejected (zero silent fallback): " ++ msg)
+            | @ui_plan.PlanOk plan ->
+              let unwrapped =
+                match viewArg with
+                  | @syn.EAnn inner _ _ -> inner
+                  | _ -> viewArg
+              let (modelParam, viewBody) =
+                match unwrapped with
+                  | @syn.ELam ps b _ -> (if @list.len ps > 0 then @list.at ps 0 else "model", b)
+                  | _ -> ("model", unwrapped)
+              let modelTy =
+                if @list.len finfo.paramTys >= 2 then
+                  let (_, mt) = extractReadSignalModelTy ctx u uiPkgId (@list.at finfo.paramTys 1)
+                  mt
+                else TUnit
+              let _ = @mutableMap.set uiViews fname (UiViewInfo {
+                fnName = fname,
+                planFnName = fname,
+                vis = finfo.vis,
+                modelParam = modelParam,
+                modelTy = modelTy,
+                body = viewBody,
+                uiPkgId = uiPkgId,
+                plan = plan,
+                span = finfo.span
+              })
+              @mutableArray.push uiPlans plan
+        else ()
+      registerUiViewsPass2 ctx u pkgId imports isStd fns ks (i + 1) n uiViews uiPlans
+
+fn checkDerivedSchemasPass2 : CheckerCtx -> Int -> MutableMap String RecordInfo -> MutableMap String RefinementInfo -> MutableMap String AdtInfo -> Unit with { Mut }
+fn checkDerivedSchemasPass2 ctx pkgId records refis adts =
+  let recKeys = @mutableMap.keys records
+  let _ = checkDerivedRecordsLoop ctx pkgId records recKeys 0 (@list.len recKeys)
+  let rKeys = @mutableMap.keys refis
+  let _ = checkDerivedRefisLoop ctx pkgId refis rKeys 0 (@list.len rKeys)
+  let aKeys = @mutableMap.keys adts
+  checkDerivedAdtsLoop ctx pkgId adts aKeys 0 (@list.len aKeys)
+
+fn checkRefinementsPass2 : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String RefinementInfo -> List String -> Int -> Int -> Unit with { Mut }
+fn checkRefinementsPass2 ctx u pkgId imports refis ks i n =
+  if i < 0 || i >= n || i >= @list.len ks then
+    ()
+  else
+    let rf = @mutableMap.getOr refis (@list.at ks i) (dummyRefi ())
+    let locs = @mutableMap.new ()
+    let _ = @mutableMap.set locs "self" rf.baseTy
+    let (pt, peff) = checkExpr ctx u pkgId imports locs rf.predicate
+    let _ = if not (isPoisonTy u pt) then unifyAt ctx u TBool pt (exprSpanOf rf.predicate) else ()
+    let _ =
+      if @list.len (@map.keys peff.errors) > 0 || @list.len (@map.keys peff.caps) > 0 || peff.hasLinear then
+        recordTypeErr ctx "TKY-TYPE-006" rf.span ("refinement predicate for `" ++ rf.id.name ++ "` must be pure")
+      else
+        ()
+    checkRefinementsPass2 ctx u pkgId imports refis ks (i + 1) n
+
+fn checkLayersPass2 : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String LayerInfo -> List String -> Int -> Int -> Unit with { Mut }
+fn checkLayersPass2 ctx u pkgId imports layers ks i n =
+  if i < 0 || i >= n || i >= @list.len ks then
+    ()
+  else
+    let linfo = @mutableMap.getOr layers (@list.at ks i) (dummyLayer ())
+    let _ = checkLayerBody ctx u pkgId imports linfo
+    checkLayersPass2 ctx u pkgId imports layers ks (i + 1) n
+
+fn checkRequiresExprs : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty -> List @syn.Expr -> Int -> Int -> Unit with { Mut }
+fn checkRequiresExprs ctx u pkgId imports locals reqs i n =
+  if i < 0 || i >= n || i >= @list.len reqs then
+    ()
+  else
+    let req = @list.at reqs i
+    let (t, reff) = checkExpr ctx u pkgId imports locals req
+    let _ = if not (isPoisonTy u t) then unifyAt ctx u TBool t (exprSpanOf req) else ()
+    let _ = checkPureRowEmpty ctx reff (exprSpanOf req) "`requires` contract"
+    checkRequiresExprs ctx u pkgId imports locals reqs (i + 1) n
+
+fn checkEnsuresExprs : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty -> Ty -> List @syn.Expr -> Int -> Int -> Unit with { Mut }
+fn checkEnsuresExprs ctx u pkgId imports locals retTy ens i n =
+  if i < 0 || i >= n || i >= @list.len ens then
+    ()
+  else
+    let e = @list.at ens i
+    let _ =
+      match e with
+        | @syn.ELam ps body _ ->
+          let inner = cloneLocals locals
+          let _ = if @list.len ps == 1 && @list.getOr ps 0 "_" != "_" then @mutableMap.set inner (@list.getOr ps 0 "_") retTy else ()
+          let (t, eeff) = checkExpr ctx u pkgId imports inner body
+          let _ = if not (isPoisonTy u t) then unifyAt ctx u TBool t (exprSpanOf body) else ()
+          checkPureRowEmpty ctx eeff (exprSpanOf body) "`ensures` contract"
+        | _ ->
+          let inner = cloneLocals locals
+          let _ = @mutableMap.set inner "result" retTy
+          let (t, eeff) = checkExpr ctx u pkgId imports inner e
+          let _ = if not (isPoisonTy u t) then unifyAt ctx u TBool t (exprSpanOf e) else ()
+          checkPureRowEmpty ctx eeff (exprSpanOf e) "`ensures` contract"
+    checkEnsuresExprs ctx u pkgId imports locals retTy ens (i + 1) n
+
+fn checkRecordPredicates : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String RecordInfo -> Unit with { Mut }
+fn checkRecordPredicates ctx u pid imports records =
+  @list.fold (\_ name ->
+    let rec = @mutableMap.getOr records name (dummyRec ())
+    match rec.whereClause with
+      | None -> ()
+      | Some w ->
+        let _ = clearPerFnObls ctx
+        let _ = pushCurBounds ctx []
+        let locals = @mutableMap.new ()
+        let _ = @mutableMap.set locals "self" (recordInputTy rec)
+        let (pt, eff) = checkExpr ctx u pid imports locals w.predicate
+        let _ = if isPoisonTy u pt then () else unifyAt ctx u TBool pt (exprSpanOf w.predicate)
+        let _ = finalizeNumericObligations ctx u []
+        if @map.len eff.errors > 0 || @map.len eff.caps > 0 || eff.hasLinear then
+          recordTypeErr ctx "TKY-TYPE-006" w.whereSpan ("record predicate for `" ++ name ++ "` must be pure")
+        else ()
+  ) () (@mutableMap.keys records)
+
+-- A forward reference may initially have an empty inferred effect row.
+-- Propagate additions back to earlier callers before validating predicates
+-- or exporting signatures to packages that may use them in predicates.
+fn changedEffects : EffectRow -> EffectRow -> Bool
+fn changedEffects before after =
+  @map.len before.errors != @map.len after.errors || @map.len before.caps != @map.len after.caps || before.hasLinear != after.hasLinear
+
+fn settleHelperEffects : CheckerCtx -> Unifier -> Int -> Bool -> MutableMap String Int -> MutableMap String FnInfo -> List String -> Unit with { Mut }
+fn settleHelperEffects ctx u pid isMain imports fns names =
+  let changed = @mutableMap.new ()
+  let _ = @list.fold (\_ name ->
+    let info = @mutableMap.getOr fns name (dummyFn ())
+    if info.effects.hasLinear || (not info.hasExplicitSig && changedEffects (pureRow ()) info.effects) then
+      @mutableMap.set changed name 1
+    else ()
+  ) () names
+  if @mutableMap.len changed == 0 then ()
+  else
+    let callers = @mutableMap.new ()
+    let pending = @mutableMap.new ()
+    let visited = @mutableMap.new ()
+    let _ = @list.fold (\_ name ->
+      let info = @mutableMap.getOr fns name (dummyFn ())
+      let refs = @mutableMap.new ()
+      let _ = @types_ast.collectExpr info.body name (@mutableMap.new ()) (@mutableMap.new ()) refs
+      let _ = @list.fold (\_ callee ->
+        if not (@mutableMap.has fns callee) then ()
+        else
+          let prev = @mutableMap.getOr callers callee (@mutableArray.new ())
+          let _ = @mutableArray.push prev name
+          let _ = @mutableMap.set callers callee prev
+          if @mutableMap.has changed callee && not (@mutableMap.has visited callee) then @mutableMap.set pending name 1
+          else ()
+      ) () (@mutableMap.keys refs)
+      @mutableMap.set visited name 1
+    ) () names
+    propagateHelperEffects ctx u pid isMain imports fns callers (@mutableMap.keys pending) (@list.len names)
+
+fn propagateHelperEffects : CheckerCtx -> Unifier -> Int -> Bool -> MutableMap String Int -> MutableMap String FnInfo -> MutableMap String (MutableArray String) -> List String -> Int -> Unit with { Mut }
+fn propagateHelperEffects ctx u pid isMain imports fns callers pending remaining =
+  if @list.len pending == 0 then ()
+  else if remaining <= 0 then
+    recordTypeErr ctx "TKY-TYPE-006" (@mutableMap.getOr fns (@list.getOr pending 0 "") (dummyFn ())).span "helper effects did not stabilize"
+  else
+    let next = @mutableMap.new ()
+    let _ = @list.fold (\_ name ->
+      let before = (@mutableMap.getOr fns name (dummyFn ())).effects
+      let _ = checkOneFnPass2 ctx u pid isMain imports fns name
+      let after = (@mutableMap.getOr fns name (dummyFn ())).effects
+      if changedEffects before after then
+        @list.fold (\_ caller -> @mutableMap.set next caller 1) () (@mutableArray.toList (@mutableMap.getOr callers name (@mutableArray.new ())))
+      else ()
+    ) () pending
+    propagateHelperEffects ctx u pid isMain imports fns callers (@mutableMap.keys next) (remaining - 1)

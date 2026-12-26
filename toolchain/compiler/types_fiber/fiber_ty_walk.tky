@@ -1,0 +1,271 @@
+-- Recursive TyView walkers for @fiber_local, Semaphore sync guards, mutable state, and fn containment.
+
+fn tyContainsSemaphoreCore : FiberHost -> Int -> MutableMap String Int -> Bool with { Mut }
+fn tyContainsSemaphoreCore h ty visited =
+  match fhInspect h (fhResolve h ty) with
+    | @types_num.TvSemaphore -> true
+    | @types_num.TvTuple elems -> tyListContainsSemCore h elems 0 (@list.len elems) visited
+    | @types_num.TvAnonRec fields -> anonContainsSemCore h fields 0 (@list.len fields) visited
+    | @types_num.TvList inner -> tyContainsSemaphoreCore h inner visited
+    | @types_num.TvArray inner -> tyContainsSemaphoreCore h inner visited
+    | @types_num.TvMap k v -> tyContainsSemaphoreCore h k visited || tyContainsSemaphoreCore h v visited
+    | @types_num.TvSet inner -> tyContainsSemaphoreCore h inner visited
+    | @types_num.TvSlab inner -> tyContainsSemaphoreCore h inner visited
+    | @types_num.TvQueue inner -> tyContainsSemaphoreCore h inner visited
+    | @types_num.TvDeferred inner -> tyContainsSemaphoreCore h inner visited
+    | @types_num.TvComptime inner -> tyContainsSemaphoreCore h inner visited
+    | @types_num.TvRefined _ _ inner -> tyContainsSemaphoreCore h inner visited
+    | @types_num.TvNamed pkg name -> defContainsSemCore h pkg name visited
+    | @types_num.TvApplied pkg name args -> defContainsSemCore h pkg name visited || tyListContainsSemCore h args 0 (@list.len args) visited
+    | _ -> false
+
+fn tyListContainsSemCore : FiberHost -> List Int -> Int -> Int -> MutableMap String Int -> Bool with { Mut }
+fn tyListContainsSemCore h ts i n visited =
+  if i < 0 || i >= n || i >= @list.len ts then false
+  else if tyContainsSemaphoreCore h (@list.at ts i) visited then true
+  else tyListContainsSemCore h ts (i + 1) n visited
+
+fn anonContainsSemCore : FiberHost -> List (String, Int) -> Int -> Int -> MutableMap String Int -> Bool with { Mut }
+fn anonContainsSemCore h fs i n visited =
+  if i < 0 || i >= n || i >= @list.len fs then false
+  else
+    let (_, ft) = @list.at fs i
+    if tyContainsSemaphoreCore h ft visited then true
+    else anonContainsSemCore h fs (i + 1) n visited
+
+fn variantsContainSemCore : FiberHost -> List (String, List Int) -> Int -> Int -> MutableMap String Int -> Bool with { Mut }
+fn variantsContainSemCore h vs i n visited =
+  if i < 0 || i >= n || i >= @list.len vs then false
+  else
+    let (_, ftys) = @list.at vs i
+    if tyListContainsSemCore h ftys 0 (@list.len ftys) visited then true
+    else variantsContainSemCore h vs (i + 1) n visited
+
+fn defContainsSemCore : FiberHost -> Int -> String -> MutableMap String Int -> Bool with { Mut }
+fn defContainsSemCore h pkg name visited =
+  let key = @int.toString pkg ++ ":" ++ name
+  if @mutableMap.has visited key then false
+  else
+    let _ = @mutableMap.set visited key 1
+    let meta = fhDefMeta h pkg name
+    let res =
+      if meta.kindTag == 1 then tyListContainsSemCore h meta.fieldTys 0 (@list.len meta.fieldTys) visited
+      else if meta.kindTag == 2 then variantsContainSemCore h meta.variants 0 (@list.len meta.variants) visited
+      else false
+    let _ = @mutableMap.remove visited key
+    res
+
+fn isStdSyncGuardedDefCore : FiberHost -> Int -> String -> MutableMap String Int -> Bool with { Mut }
+fn isStdSyncGuardedDefCore h pkg name visited =
+  let key = @int.toString pkg ++ ":" ++ name
+  if @mutableMap.has visited key then false
+  else
+    let meta = fhDefMeta h pkg name
+    if not meta.isStdSync then false
+    else
+      let _ = @mutableMap.set visited key 1
+      let res =
+        if meta.kindTag == 1 then
+          if meta.isFiberLocal || not meta.isOpaque then false
+          else tyListContainsSemCore h meta.fieldTys 0 (@list.len meta.fieldTys) visited
+        else if meta.kindTag == 2 then
+          if meta.isFiberLocal || not meta.isOpaque then false
+          else variantsContainSemCore h meta.variants 0 (@list.len meta.variants) visited
+        else false
+      let _ = @mutableMap.remove visited key
+      res
+
+fn findPathInList : FiberHost -> List Int -> Int -> Int -> String -> MutableMap String Int -> Bool -> Option String with { Mut }
+fn findPathInList h xs i n prefix visited includeMut =
+  if i < 0 || i >= n || i >= @list.len xs then None
+  else
+    match findRestrictedPathCore h (@list.at xs i) visited includeMut with
+      | Some p -> Some (prefix ++ @int.toString i ++ " -> " ++ p)
+      | None -> findPathInList h xs (i + 1) n prefix visited includeMut
+
+fn findPathInAnon : FiberHost -> List (String, Int) -> Int -> Int -> MutableMap String Int -> Bool -> Option String with { Mut }
+fn findPathInAnon h fs i n visited includeMut =
+  if i < 0 || i >= n || i >= @list.len fs then None
+  else
+    let (fname, fty) = @list.at fs i
+    match findRestrictedPathCore h fty visited includeMut with
+      | Some p -> Some ("{" ++ fname ++ "} -> " ++ p)
+      | None -> findPathInAnon h fs (i + 1) n visited includeMut
+
+fn findPathInRecFields : FiberHost -> String -> List String -> List Int -> MutableMap String Int -> Int -> Int -> MutableMap String Int -> Bool -> Option String with { Mut }
+fn findPathInRecFields h recName fnames ftys smap i n visited includeMut =
+  if i < 0 || i >= n || i >= @list.len fnames || i >= @list.len ftys then None
+  else
+    let fname = @list.at fnames i
+    let fty = fhSubstTyParams h smap (@list.at ftys i)
+    match findRestrictedPathCore h fty visited includeMut with
+      | Some p -> Some (recName ++ "." ++ fname ++ " -> " ++ p)
+      | None -> findPathInRecFields h recName fnames ftys smap (i + 1) n visited includeMut
+
+fn findPathInVarFields : FiberHost -> String -> String -> List Int -> MutableMap String Int -> Int -> Int -> MutableMap String Int -> Bool -> Option String with { Mut }
+fn findPathInVarFields h adtName vname ftys smap i n visited includeMut =
+  if i < 0 || i >= n || i >= @list.len ftys then None
+  else
+    let fty = fhSubstTyParams h smap (@list.at ftys i)
+    match findRestrictedPathCore h fty visited includeMut with
+      | Some p -> Some (adtName ++ "::" ++ vname ++ " -> " ++ p)
+      | None -> findPathInVarFields h adtName vname ftys smap (i + 1) n visited includeMut
+
+fn findPathInVariants : FiberHost -> String -> List (String, List Int) -> MutableMap String Int -> Int -> Int -> MutableMap String Int -> Bool -> Option String with { Mut }
+fn findPathInVariants h adtName vs smap i n visited includeMut =
+  if i < 0 || i >= n || i >= @list.len vs then None
+  else
+    let (vname, ftys) = @list.at vs i
+    match findPathInVarFields h adtName vname ftys smap 0 (@list.len ftys) visited includeMut with
+      | Some p -> Some p
+      | None -> findPathInVariants h adtName vs smap (i + 1) n visited includeMut
+
+fn findPathInTypeArgs : FiberHost -> String -> List Int -> Int -> Int -> MutableMap String Int -> Bool -> Option String with { Mut }
+fn findPathInTypeArgs h typeName args i n visited includeMut =
+  if i < 0 || i >= n || i >= @list.len args then None
+  else
+    match findRestrictedPathCore h (@list.at args i) visited includeMut with
+      | Some p -> Some (typeName ++ "<" ++ p ++ ">")
+      | None -> findPathInTypeArgs h typeName args (i + 1) n visited includeMut
+
+fn findPathNamed : FiberHost -> Int -> String -> List Int -> MutableMap String Int -> Bool -> Option String with { Mut }
+fn findPathNamed h pkg name args visited includeMut =
+  let meta = fhDefMeta h pkg name
+  if meta.kindTag == 0 then
+    findPathInTypeArgs h name args 0 (@list.len args) visited includeMut
+  else
+    let key = @int.toString pkg ++ ":" ++ name
+    if meta.kindTag == 1 then
+      if meta.isFiberLocal then Some (meta.name ++ " (@fiber_local)")
+      else if (not includeMut) && isStdSyncGuardedDefCore h pkg name (@mutableMap.new ()) then
+        findPathInTypeArgs h meta.name args 0 (@list.len args) visited includeMut
+      else if @mutableMap.has visited key then None
+      else
+        let _ = @mutableMap.set visited key 1
+        let smap = @mutableMap.new ()
+        let pn = if @list.len meta.typeParams < @list.len args then @list.len meta.typeParams else @list.len args
+        let _ = buildParamSubstMapCore meta.typeParams args 0 pn smap
+        let res = findPathInRecFields h meta.name meta.fieldNames meta.fieldTys smap 0 (@list.len meta.fieldNames) visited includeMut
+        let _ = @mutableMap.remove visited key
+        res
+    else if meta.kindTag == 2 then
+      if meta.isFiberLocal then Some (name ++ " (@fiber_local)")
+      else if (not includeMut) && isStdSyncGuardedDefCore h pkg name (@mutableMap.new ()) then
+        findPathInTypeArgs h name args 0 (@list.len args) visited includeMut
+      else if @mutableMap.has visited key then None
+      else
+        let _ = @mutableMap.set visited key 1
+        let smap = @mutableMap.new ()
+        let pn = if @list.len meta.typeParams < @list.len args then @list.len meta.typeParams else @list.len args
+        let _ = buildParamSubstMapCore meta.typeParams args 0 pn smap
+        let res = findPathInVariants h name meta.variants smap 0 (@list.len meta.variants) visited includeMut
+        let _ = @mutableMap.remove visited key
+        res
+    else if meta.kindTag == 3 then
+      if meta.isFiberLocal then Some (name ++ " (@fiber_local)")
+      else if @mutableMap.has visited key then None
+      else
+        let _ = @mutableMap.set visited key 1
+        let res = findRestrictedPathCore h meta.baseTy visited includeMut
+        let _ = @mutableMap.remove visited key
+        res
+    else if meta.kindTag == 4 then
+      if @mutableMap.has visited key then None
+      else
+        let _ = @mutableMap.set visited key 1
+        let res = findPathInRecFields h meta.name meta.fieldNames meta.fieldTys (@mutableMap.new ()) 0 (@list.len meta.fieldNames) visited includeMut
+        let _ = @mutableMap.remove visited key
+        res
+    else
+      findPathInTypeArgs h name args 0 (@list.len args) visited includeMut
+
+fn wrapOptPath : String -> Option String -> Option String
+fn wrapOptPath label opt =
+  match opt with
+    | Some p -> Some (label ++ " (" ++ p ++ ")")
+    | None -> None
+
+fn findRestrictedPathCore : FiberHost -> Int -> MutableMap String Int -> Bool -> Option String with { Mut }
+fn findRestrictedPathCore h ty visited includeMut =
+  let rt = fhResolve h ty
+  let view = fhInspect h rt
+  match view with
+    | @types_num.TvComptime inner -> findRestrictedPathCore h inner visited includeMut
+    | @types_num.TvMutBuf -> Some "MutableBuffer"
+    | @types_num.TvMutArray elem -> Some ("MutableArray " ++ fhTyToStr h (fhResolve h elem))
+    | @types_num.TvMutMap k v -> Some ("MutableMap " ++ fhTyToStr h (fhResolve h k) ++ " " ++ fhTyToStr h (fhResolve h v))
+    | @types_num.TvMutSet elem -> Some ("MutableSet " ++ fhTyToStr h (fhResolve h elem))
+    | @types_num.TvRef -> if includeMut then Some "Ref" else None
+    | @types_num.TvSemaphore -> if includeMut then Some "Semaphore" else None
+    | @types_num.TvTuple elems -> findPathInList h elems 0 (@list.len elems) "tuple." visited includeMut
+    | @types_num.TvAnonRec fields -> findPathInAnon h fields 0 (@list.len fields) visited includeMut
+    | @types_num.TvList inner -> wrapOptPath "List" (findRestrictedPathCore h inner visited includeMut)
+    | @types_num.TvArray inner -> wrapOptPath "Array" (findRestrictedPathCore h inner visited includeMut)
+    | @types_num.TvMap k v ->
+      match findRestrictedPathCore h k visited includeMut with
+        | Some p -> Some ("Map (" ++ p ++ ")")
+        | None -> wrapOptPath "Map" (findRestrictedPathCore h v visited includeMut)
+    | @types_num.TvSet inner -> wrapOptPath "Set" (findRestrictedPathCore h inner visited includeMut)
+    | @types_num.TvSlab inner -> wrapOptPath "Slab" (findRestrictedPathCore h inner visited includeMut)
+    | @types_num.TvQueue inner ->
+      if includeMut then Some ("Queue " ++ fhTyToStr h (fhResolve h inner))
+      else wrapOptPath "Queue" (findRestrictedPathCore h inner visited includeMut)
+    | @types_num.TvDeferred inner ->
+      if includeMut then Some ("Deferred " ++ fhTyToStr h (fhResolve h inner))
+      else wrapOptPath "Deferred" (findRestrictedPathCore h inner visited includeMut)
+    | @types_num.TvFiber inner _ -> wrapOptPath "Fiber" (findRestrictedPathCore h inner visited includeMut)
+    | @types_num.TvFn _ ret eff ->
+      if includeMut then
+        if fhRowHasMut h eff then Some "closure requiring Mut"
+        else findRestrictedPathCore h ret visited includeMut
+      else None
+    | @types_num.TvRefined pkg name inner ->
+      let meta = fhDefMeta h pkg name
+      if meta.kindTag == 3 && meta.isFiberLocal then Some (name ++ " (@fiber_local)")
+      else findRestrictedPathCore h inner visited includeMut
+    | @types_num.TvNamed pkg name -> findPathNamed h pkg name [] visited includeMut
+    | @types_num.TvApplied pkg name args -> findPathNamed h pkg name args visited includeMut
+    | @types_num.TvError pkg name -> findPathNamed h pkg name [] visited includeMut
+    | _ -> None
+
+pub fn findFiberLocalPathCore : FiberHost -> Int -> MutableMap String Int -> Option String with { Mut }
+pub fn findFiberLocalPathCore h ty visited = findRestrictedPathCore h ty visited false
+
+pub fn findMutablePathCore : FiberHost -> Int -> MutableMap String Int -> Option String with { Mut }
+pub fn findMutablePathCore h ty visited = findRestrictedPathCore h ty visited true
+
+pub fn tyContainsFnCore : FiberHost -> Int -> Bool with { Mut }
+pub fn tyContainsFnCore h ty =
+  match fhInspect h (fhResolve h ty) with
+    | @types_num.TvFn _ _ _ -> true
+    | @types_num.TvTuple elems -> tyListContainsFnCore h elems 0 (@list.len elems)
+    | @types_num.TvAnonRec fields -> anonContainsFnCore h fields 0 (@list.len fields)
+    | @types_num.TvList inner -> tyContainsFnCore h inner
+    | @types_num.TvArray inner -> tyContainsFnCore h inner
+    | @types_num.TvMap k v -> tyContainsFnCore h k || tyContainsFnCore h v
+    | @types_num.TvSet inner -> tyContainsFnCore h inner
+    | @types_num.TvMutArray inner -> tyContainsFnCore h inner
+    | @types_num.TvMutMap k v -> tyContainsFnCore h k || tyContainsFnCore h v
+    | @types_num.TvMutSet inner -> tyContainsFnCore h inner
+    | @types_num.TvSlab inner -> tyContainsFnCore h inner
+    | @types_num.TvDeferred inner -> tyContainsFnCore h inner
+    | @types_num.TvQueue inner -> tyContainsFnCore h inner
+    | @types_num.TvFiber inner _ -> tyContainsFnCore h inner
+    | @types_num.TvComptime inner -> tyContainsFnCore h inner
+    | @types_num.TvRefined _ _ inner -> tyContainsFnCore h inner
+    | @types_num.TvApplied _ _ args -> tyListContainsFnCore h args 0 (@list.len args)
+    | _ -> false
+
+fn tyListContainsFnCore : FiberHost -> List Int -> Int -> Int -> Bool with { Mut }
+fn tyListContainsFnCore h xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then false
+  else if tyContainsFnCore h (@list.at xs i) then true
+  else tyListContainsFnCore h xs (i + 1) n
+
+fn anonContainsFnCore : FiberHost -> List (String, Int) -> Int -> Int -> Bool with { Mut }
+fn anonContainsFnCore h fs i n =
+  if i < 0 || i >= n || i >= @list.len fs then false
+  else
+    let (_, ft) = @list.at fs i
+    if tyContainsFnCore h ft then true
+    else anonContainsFnCore h fs (i + 1) n

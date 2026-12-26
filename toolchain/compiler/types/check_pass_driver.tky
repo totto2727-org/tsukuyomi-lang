@@ -1,0 +1,663 @@
+-- Pass 2 function/test checking, single-package checking, workspace drivers, and todo collection.
+
+fn publishParsedFile : CheckerCtx -> String -> String -> @syn.ParseResult -> MutableArray @syn.Decl -> Unit with { Mut }
+fn publishParsedFile ctx path src pr out =
+  let _ = @mutableMap.set ctx.sources path src
+  let _ =
+    if @list.len pr.diagnostics > 0 then
+      let _ = @mutableMap.set ctx.hasSynErrFile path true
+      appendSynDiags pr.diagnostics 0 (@list.len pr.diagnostics) ctx.diags
+    else ()
+  pushDecls pr.moduleFile.decls 0 (@list.len pr.moduleFile.decls) out
+
+fn parseFilesInto : CheckerCtx -> List String -> Int -> Int -> MutableArray @syn.Decl -> Unit ! [IoError] with { Fs, Mut, Async }
+fn parseFilesInto ctx files i n out =
+  if i < 0 || i >= n || i >= @list.len files then ()
+  else
+    let path = @list.at files i
+    let src = @fs.readFile path
+    let _ = publishParsedFile ctx path src (@syn.parseSourceRecoverWithFile path src) out
+    parseFilesInto ctx files (i + 1) n out
+
+fn checkFnsPass2 : CheckerCtx -> Unifier -> Int -> Bool -> MutableMap String Int -> MutableMap String FnInfo -> List String -> Int -> Int -> Unit with { Mut }
+fn checkFnsPass2 ctx u pkgId isMain imports fns ks lo hi =
+  if lo < 0 || lo >= hi || lo >= @list.len ks then
+    ()
+  else
+    if hi - lo == 1 then
+      checkOneFnPass2 ctx u pkgId isMain imports fns (@list.at ks lo)
+    else
+      let mid = lo + (hi - lo) / 2
+      let _ = checkFnsPass2 ctx u pkgId isMain imports fns ks lo mid
+      checkFnsPass2 ctx u pkgId isMain imports fns ks mid hi
+
+fn checkOneFnPass2 : CheckerCtx -> Unifier -> Int -> Bool -> MutableMap String Int -> MutableMap String FnInfo -> String -> Unit with { Mut }
+fn checkOneFnPass2 ctx u pkgId isMain imports fns fname =
+  let _ = @mutableMap.clear ctx.localCaptures
+  let _ = @mutableMap.clear ctx.localMutCaptures
+  let _ = @mutableMap.clear ctx.localSpawn
+  let _ = @mutableMap.clear ctx.localIsDirectLam
+  let _ = clearPerFnObls ctx
+  let finfo = @mutableMap.getOr fns fname (dummyFn ())
+  let _ = pushCurBounds ctx finfo.traitBounds
+  let locs = @mutableMap.new ()
+  let _ = bindNamedParams finfo.params finfo.paramTys 0 (@list.len finfo.params) locs
+  let (bt, bodyEff) = checkExpr ctx u pkgId imports locs finfo.body
+  let _ =
+    if not (isPoisonTy u bt) && not (isPoisonTy u finfo.retTy) then
+      unifyAtWithOrigin ctx u finfo.retTy bt (exprSpanOf finfo.body) finfo.span "" ("return type of `" ++ fname ++ "` declared here") []
+    else ()
+  let _ = checkRequiresExprs ctx u pkgId imports locs finfo.reqExprs 0 (@list.len finfo.reqExprs)
+  let _ = checkEnsuresExprs ctx u pkgId imports locs (resolveTy u finfo.retTy) finfo.ensExprs 0 (@list.len finfo.ensExprs)
+  let polyLits = finalizeNumericObligations ctx u finfo.traitBounds
+  let updatedEff =
+    if finfo.hasExplicitSig then
+      let eks = @map.keys bodyEff.errors
+      let _ = checkErrSubset ctx bodyEff.errors finfo.effects.errors eks 0 (@list.len eks) finfo.span ("function `" ++ fname ++ "`")
+      let cks = @map.keys bodyEff.caps
+      let _ = checkCapSubsetAt ctx bodyEff.caps finfo.effects.caps cks 0 (@list.len cks) finfo.span ("function `" ++ fname ++ "`") (Some finfo.body)
+      rowWithLinear finfo.effects bodyEff.hasLinear
+    else
+      bodyEff
+  let _ =
+    if hasAnyComptimeParam u finfo.paramTys 0 (@list.len finfo.paramTys) then
+      let cks = @map.keys updatedEff.caps
+      let _ =
+        if @list.len cks > 0 then
+          let c = @map.getOr updatedEff.caps (@list.at cks 0) (CapBuiltin "")
+          if not (isPoisonCap c) then
+            let cname =
+              match c with
+                | CapBuiltin s -> s
+                | CapUser d -> d.name
+            recordTypeErr ctx "TKY-EFF-002" finfo.span ("`comptime` function `" ++ fname ++ "` must be pure (`with {}`), found capability `" ++ cname ++ "`")
+          else ()
+        else ()
+      if updatedEff.hasLinear then
+        recordTypeErr ctx "TKY-EFF-002" finfo.span ("`comptime` function `" ++ fname ++ "` must be pure (`with {}`), found linear/effectful operation")
+      else ()
+    else ()
+  let _ =
+    if @list.len finfo.params == 0 && @list.len finfo.paramTys == 0 && not (isMain && fname == "main") then
+      checkPureRowEmpty ctx updatedEff finfo.span ("top-level value binding `" ++ fname ++ "`")
+    else ()
+  let _ =
+    if isMain && fname == "main" then
+      let eks = @map.keys updatedEff.errors
+      if @list.len eks > 0 then
+        let d = @map.getOr updatedEff.errors (@list.at eks 0) (dummyDef ())
+        if not (isPoisonDef d) then
+          recordTypeErrHelps ctx "TKY-EFF-001" finfo.span ("`main` cannot have unhandled error `" ++ d.name ++ "`") ["handle `" ++ d.name ++ "` with '|> catch' inside `main`"]
+        else ()
+      else
+        let cks = @map.keys updatedEff.caps
+        checkMainCaps ctx cks updatedEff.caps 0 (@list.len cks) finfo.span
+    else
+      ()
+  let resolvedParams = resolveTyList u finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ())
+  let resolvedRet = resolveTy u finfo.retTy
+  let _ =
+    if @mutableArray.len ctx.conversions > 0 then
+      @mutableMap.set ctx.genericChecks (defKey (DefId { pkg = pkgId, name = fname })) (@mutableArray.toList ctx.conversions)
+    else ()
+  let hadSimdObls = @mutableArray.len ctx.simdObls > 0
+  let isMonoFinal = finfo.isMonoTemplate || (hadSimdObls && tyHasTypeParam (TFn resolvedParams resolvedRet updatedEff))
+  @mutableMap.set fns fname (FnInfo {
+    name = finfo.name,
+    vis = finfo.vis,
+    params = finfo.params,
+    paramTys = resolvedParams,
+    retTy = resolvedRet,
+    effects = updatedEff,
+    hasExplicitSig = finfo.hasExplicitSig,
+    reqExprs = finfo.reqExprs,
+    ensExprs = finfo.ensExprs,
+    body = finfo.body,
+    span = finfo.span,
+    traitBounds = finfo.traitBounds,
+    polyLitObls = polyLits,
+    isMonoTemplate = isMonoFinal
+  })
+
+fn resolveTyList : Unifier -> List Ty -> Int -> Int -> MutableArray Ty -> List Ty with { Mut }
+fn resolveTyList u xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then
+    @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (resolveTy u (@list.at xs i))
+    resolveTyList u xs (i + 1) n out
+
+fn checkWbTestsPass2 : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> List @syn.Decl -> Int -> Int -> Unit with { Mut }
+fn checkWbTestsPass2 ctx u pkgId imports decls i n =
+  if i < 0 || i >= n || i >= @list.len decls then
+    ()
+  else
+    let d = @list.at decls i
+    let _ =
+      match d with
+        | @syn.DeclTest tname body sp ->
+          let _ = @mutableMap.clear ctx.localCaptures
+          let _ = @mutableMap.clear ctx.localMutCaptures
+          let _ = @mutableMap.clear ctx.localSpawn
+          let _ = @mutableMap.clear ctx.localIsDirectLam
+          let _ = clearPerFnObls ctx
+          let _ = @ref.set ctx.testOutputOnly 1
+          let (_, teff) = checkExpr ctx u pkgId imports (@mutableMap.new ()) body
+          let outputOnly = @ref.get ctx.testOutputOnly == 1
+          let _ = @ref.set ctx.testOutputOnly 0
+          let _ = finalizeNumericObligations ctx u []
+          let eks = @map.keys teff.errors
+          let cks = @map.keys teff.caps
+          let _ = checkTestCaps ctx cks teff.caps 0 (@list.len cks) sp tname
+          if @list.len eks > 0 then
+            let ed = @map.getOr teff.errors (@list.at eks 0) (dummyDef ())
+            if not (isPoisonDef ed) then
+              recordTypeErrHelps ctx "TKY-EFF-001" sp ("whitebox test `" ++ tname ++ "` has unhandled error `" ++ ed.name ++ "`") ["handle `" ++ ed.name ++ "` with '|> catch'"]
+            else ()
+          else
+            @mutableArray.push ctx.tests (CheckedTest {
+              independent = outputOnly && independentTestCaps cks teff.caps 0,
+              usesClock = @map.has teff.caps (capKey (CapBuiltin "Clock")),
+              pkgId = pkgId,
+              isBlackbox = false,
+              name = tname,
+              body = body,
+              file = sp.file,
+              imports = @mutableMap.toMap imports
+            })
+        | _ -> ()
+    checkWbTestsPass2 ctx u pkgId imports decls (i + 1) n
+
+fn checkBbTestDecls : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> List @syn.Decl -> Int -> Int -> Unit with { Mut }
+fn checkBbTestDecls ctx u bbPkgId bbImports decls i n =
+  if i < 0 || i >= n || i >= @list.len decls then
+    ()
+  else
+    let d = @list.at decls i
+    let _ =
+      match d with
+        | @syn.DeclTest tname body sp ->
+          let _ = @mutableMap.clear ctx.localCaptures
+          let _ = @mutableMap.clear ctx.localMutCaptures
+          let _ = @mutableMap.clear ctx.localSpawn
+          let _ = @mutableMap.clear ctx.localIsDirectLam
+          let _ = clearPerFnObls ctx
+          let _ = @ref.set ctx.testOutputOnly 1
+          let (_, teff) = checkExpr ctx u bbPkgId bbImports (@mutableMap.new ()) body
+          let outputOnly = @ref.get ctx.testOutputOnly == 1
+          let _ = @ref.set ctx.testOutputOnly 0
+          let _ = finalizeNumericObligations ctx u []
+          let eks = @map.keys teff.errors
+          let cks = @map.keys teff.caps
+          let _ = checkTestCaps ctx cks teff.caps 0 (@list.len cks) sp tname
+          if @list.len eks > 0 then
+            let ed = @map.getOr teff.errors (@list.at eks 0) (dummyDef ())
+            if not (isPoisonDef ed) then
+              recordTypeErrHelps ctx "TKY-EFF-001" sp ("blackbox test `" ++ tname ++ "` has unhandled error `" ++ ed.name ++ "`") ["handle `" ++ ed.name ++ "` with '|> catch'"]
+            else ()
+          else
+            let _ = checkTestExprUnused ctx.diags ctx.hasSynErrFile sp.file body
+            @mutableArray.push ctx.tests (CheckedTest {
+              independent = outputOnly && independentTestCaps cks teff.caps 0,
+              usesClock = @map.has teff.caps (capKey (CapBuiltin "Clock")),
+              pkgId = bbPkgId,
+              isBlackbox = true,
+              name = tname,
+              body = body,
+              file = sp.file,
+              imports = @mutableMap.toMap bbImports
+            })
+        | _ -> ()
+    checkBbTestDecls ctx u bbPkgId bbImports decls (i + 1) n
+
+fn checkBbTestPackage : CheckerCtx -> @pkg.PackageInfo -> MutableMap String Int -> List @syn.Decl -> Unit with { Mut }
+fn checkBbTestPackage ctx p bbImports decls =
+  let bbPkgId = @mutableArray.len ctx.pkgs
+  let adts = @mutableMap.new ()
+  let ctors = @mutableMap.new ()
+  let ctorToAdt = @mutableMap.new ()
+  let refis = @mutableMap.new ()
+  let records = @mutableMap.new ()
+  let errors = @mutableMap.new ()
+  let caps = @mutableMap.new ()
+  let layers = @mutableMap.new ()
+  let foreignFns = @mutableMap.new ()
+  let uiViews = @mutableMap.new ()
+  let sigs = @mutableMap.new ()
+  let fns = @mutableMap.new ()
+  let fiberSpawnParams = @mutableMap.new ()
+  let traits = @mutableMap.new ()
+  let impls = @mutableMap.new ()
+  let exprTys = @mutableMap.new ()
+  let callInsts = @mutableMap.new ()
+  let opImpls = @mutableMap.new ()
+  let bbPath = p.path ++ "__bbtest"
+  let _ = setTraitScope ctx bbPkgId p.imports bbImports
+  let _ = @mutableArray.push ctx.traitScope p.pkgId
+  let ids = PackageIds { errors = @mutableMap.len ctx.errorTags, caps = @mutableMap.len ctx.capSlots }
+  let _ = pass1aStubs ids bbPkgId decls 0 (@list.len decls) adts refis records errors caps
+  let _ = @mutableArray.push ctx.pkgs (PackageState {
+    pkgId = bbPkgId,
+    path = bbPath,
+    dir = p.dir,
+    isMain = false,
+    isStd = p.isStd,
+    supportedTargets = p.supportedTargets,
+    activeTarget = p.activeTarget,
+    cSources = [],
+    nativeLibs = [],
+    linkFlags = [],
+    darwinLinkFlags = [],
+    linuxLinkFlags = [],
+    e2eForeign = [],
+    jsHosts = [],
+    witPlugs = [],
+    imports = bbImports,
+    adts = adts,
+    ctors = ctors,
+    refinements = refis,
+    records = records,
+    errors = errors,
+    caps = caps,
+    layers = layers,
+    foreignFns = foreignFns,
+    fns = fns,
+    fnNames = [],
+    layerNames = [],
+    refinementNames = [],
+    foreignFnNames = [],
+    errorNames = [],
+    capNames = [],
+    uiViews = uiViews,
+    uiViewNames = [],
+    uiPlans = [],
+    fiberSpawnParams = fiberSpawnParams,
+    traits = traits,
+    impls = impls,
+    traitNames = [],
+    implNames = [],
+    traitPackages = @mutableArray.toList ctx.traitScope,
+    exprTys = exprTys,
+    callInsts = callInsts,
+    opImpls = opImpls
+  })
+  let u = newUnifier ()
+  let _ = pass1bResolve ctx bbPkgId bbImports decls 0 (@list.len decls) adts ctors ctorToAdt refis records errors caps layers foreignFns sigs
+  let _ = pass1bRegisterFns ctx u decls 0 (@list.len decls) sigs fns
+  let ffKeys = @mutableMap.keys foreignFns
+  let _ = validateForeignAbiPass2 ctx u foreignFns ffKeys 0 (@list.len ffKeys)
+  let fKeys = @mutableMap.keys fns
+  let rKeys = @mutableMap.keys refis
+  let _ = checkRefinementsPass2 ctx u bbPkgId bbImports refis rKeys 0 (@list.len rKeys)
+  let _ = checkDerivedSchemasPass2 ctx bbPkgId records refis adts
+  let lKeys = @mutableMap.keys layers
+  let _ = checkLayersPass2 ctx u bbPkgId bbImports layers lKeys 0 (@list.len lKeys)
+  let _ = computePkgFiberSpawnFixedPoint ctx bbPkgId bbImports fns fKeys fiberSpawnParams
+  let _ = checkFnsPass2 ctx u bbPkgId false bbImports fns fKeys 0 (@list.len fKeys)
+  let _ = settleHelperEffects ctx u bbPkgId false bbImports fns fKeys
+  let _ = checkRecordPredicates ctx u bbPkgId bbImports records
+  let _ = checkImplsPass2 ctx u bbPkgId bbImports impls (@mutableMap.keys impls) 0 (@list.len (@mutableMap.keys impls))
+  let _ = checkPkgKeyTraitsPass2 ctx u fns records adts
+  let _ = storeCheckedPackage ctx bbPkgId (PackageState {
+    pkgId = bbPkgId,
+    path = bbPath,
+    dir = p.dir,
+    isMain = false,
+    isStd = p.isStd,
+    supportedTargets = p.supportedTargets,
+    activeTarget = p.activeTarget,
+    cSources = [],
+    nativeLibs = [],
+    linkFlags = [],
+    darwinLinkFlags = [],
+    linuxLinkFlags = [],
+    e2eForeign = [],
+    jsHosts = [],
+    witPlugs = [],
+    imports = bbImports,
+    adts = adts,
+    ctors = ctors,
+    refinements = refis,
+    records = records,
+    errors = errors,
+    caps = caps,
+    layers = layers,
+    foreignFns = foreignFns,
+    fns = fns,
+    fnNames = @mutableMap.keys fns,
+    layerNames = @mutableMap.keys layers,
+    refinementNames = @mutableMap.keys refis,
+    foreignFnNames = @mutableMap.keys foreignFns,
+    errorNames = @mutableMap.keys errors,
+    capNames = @mutableMap.keys caps,
+    uiViews = uiViews,
+    uiViewNames = [],
+    uiPlans = [],
+    fiberSpawnParams = fiberSpawnParams,
+    traits = traits,
+    impls = impls,
+    traitNames = @mutableMap.keys traits,
+    implNames = @mutableMap.keys impls,
+    traitPackages = @mutableArray.toList ctx.traitScope,
+    exprTys = exprTys,
+    callInsts = callInsts,
+    opImpls = opImpls
+  })
+  let _ = checkBbTestDecls ctx u bbPkgId bbImports decls 0 (@list.len decls)
+  let _ = resolvePkgExprTysAndInsts u (checkedPackage ctx bbPkgId)
+  let _ = drainFixedWidthObls ctx u
+  checkCallInstPolyLits ctx u (checkedPackage ctx bbPkgId)
+
+fn checkBbTestsForAll : CheckerCtx -> List @pkg.PackageInfo -> Int -> Int -> MutableArray CheckedPkg -> Unit ! [IoError] with { Fs, Mut, Async }
+fn checkBbTestsForAll ctx allPkgs i n ordered =
+  if i < 0 || i >= n || i >= @list.len allPkgs then
+    ()
+  else
+    let p = @list.at allPkgs i
+    let _ =
+      if @list.len p.bbtestFiles > 0 then
+        let cp = checkedPackage ctx p.pkgId
+        let bbImports = cloneIntMap cp.imports
+        let _ = autoImportStd allPkgs 0 n bbImports
+        let selfAlias = lastPathSeg p.path
+        let _ = @mutableMap.set bbImports selfAlias p.pkgId
+        let declVec = @mutableArray.new ()
+        let _ = parseFilesInto ctx p.bbtestFiles 0 (@list.len p.bbtestFiles) declVec
+        let decls = @mutableArray.toList declVec
+        let _ = checkBbTestPackage ctx p bbImports decls
+        let bb = snapshotPackage (checkedPackage ctx (@mutableArray.len ctx.pkgs - 1))
+        let _ = registerIds ctx bb
+        @mutableArray.push ordered bb
+      else
+        ()
+    checkBbTestsForAll ctx allPkgs (i + 1) n ordered
+
+fn checkSinglePackageFresh : CheckerCtx -> @pkg.PackageInfo -> CheckMode -> MutableMap String Int -> PackagePreparation -> PackageIds -> Unit with { Mut }
+fn checkSinglePackageFresh ctx p mode imports prep ids =
+  let _ = setTraitScope ctx p.pkgId p.imports imports
+  let _ = publishSources prep.files 0 ctx.sources
+  let _ = publishBroken prep.broken 0 ctx.hasSynErrFile
+  let _ = appendSynDiags prep.diagnostics 0 (@list.len prep.diagnostics) ctx.diags
+  let decls = prep.decls
+  let adts = @mutableMap.new ()
+  let ctors = @mutableMap.new ()
+  let ctorToAdt = @mutableMap.new ()
+  let refis = @mutableMap.new ()
+  let records = @mutableMap.new ()
+  let errors = @mutableMap.new ()
+  let caps = @mutableMap.new ()
+  let layers = @mutableMap.new ()
+  let foreignFns = @mutableMap.new ()
+  let uiViews = @mutableMap.new ()
+  let uiPlansVec = @mutableArray.new ()
+  let sigs = @mutableMap.new ()
+  let fns = @mutableMap.new ()
+  let fiberSpawnParams = @mutableMap.new ()
+  let traits = @mutableMap.new ()
+  let impls = @mutableMap.new ()
+  let exprTys = @mutableMap.new ()
+  let callInsts = @mutableMap.new ()
+  let opImpls = @mutableMap.new ()
+  let _ = pass1aStubs ids p.pkgId decls 0 (@list.len decls) adts refis records errors caps
+  let _ = @mutableArray.push ctx.pkgs (PackageState {
+    pkgId = p.pkgId,
+    path = p.path,
+    dir = p.dir,
+    isMain = p.isMain,
+    isStd = p.isStd,
+    supportedTargets = p.supportedTargets,
+    activeTarget = p.activeTarget,
+    cSources = p.cSources,
+    nativeLibs = p.nativeLibs,
+    linkFlags = p.linkFlags,
+    darwinLinkFlags = p.darwinLinkFlags,
+    linuxLinkFlags = p.linuxLinkFlags,
+    e2eForeign = p.e2eForeign,
+    jsHosts = p.jsHosts,
+    witPlugs = p.witPlugs,
+    imports = imports,
+    adts = adts,
+    ctors = ctors,
+    refinements = refis,
+    records = records,
+    errors = errors,
+    caps = caps,
+    layers = layers,
+    foreignFns = foreignFns,
+    fns = fns,
+    fnNames = [],
+    layerNames = [],
+    refinementNames = [],
+    foreignFnNames = [],
+    errorNames = [],
+    capNames = [],
+    uiViews = uiViews,
+    uiViewNames = [],
+    uiPlans = [],
+    fiberSpawnParams = fiberSpawnParams,
+    traits = traits,
+    impls = impls,
+    traitNames = [],
+    implNames = [],
+    traitPackages = @mutableArray.toList ctx.traitScope,
+    exprTys = exprTys,
+    callInsts = callInsts,
+    opImpls = opImpls
+  })
+  let u = newUnifier ()
+  let _ = pass1bResolve ctx p.pkgId imports decls 0 (@list.len decls) adts ctors ctorToAdt refis records errors caps layers foreignFns sigs
+  let _ = pass1bRegisterFns ctx u decls 0 (@list.len decls) sigs fns
+  let ffKeys = @mutableMap.keys foreignFns
+  let _ = validateForeignAbiPass2 ctx u foreignFns ffKeys 0 (@list.len ffKeys)
+  let fKeys = @mutableMap.keys fns
+  let rKeys = @mutableMap.keys refis
+  let _ = checkRefinementsPass2 ctx u p.pkgId imports refis rKeys 0 (@list.len rKeys)
+  let _ = checkDerivedSchemasPass2 ctx p.pkgId records refis adts
+  let lKeys = @mutableMap.keys layers
+  let _ = checkLayersPass2 ctx u p.pkgId imports layers lKeys 0 (@list.len lKeys)
+  let _ = computePkgFiberSpawnFixedPoint ctx p.pkgId imports fns fKeys fiberSpawnParams
+  let _ = checkFnsPass2 ctx u p.pkgId p.isMain imports fns fKeys 0 (@list.len fKeys)
+  let _ = settleHelperEffects ctx u p.pkgId p.isMain imports fns fKeys
+  let _ = checkRecordPredicates ctx u p.pkgId imports records
+  let _ = checkImplsPass2 ctx u p.pkgId imports impls (@mutableMap.keys impls) 0 (@list.len (@mutableMap.keys impls))
+  let _ = checkPkgKeyTraitsPass2 ctx u fns records adts
+  let _ = registerUiViewsPass2 ctx u p.pkgId imports p.isStd fns fKeys 0 (@list.len fKeys) uiViews uiPlansVec
+  let _ = if isTestMode mode then checkWbTestsPass2 ctx u p.pkgId imports decls 0 (@list.len decls) else ()
+  let _ = checkPkgUnusedPrepared ctx.diags ctx.hasSynErrFile p decls ctorToAdt fns (Some prep)
+  let cp = PackageState {
+    pkgId = p.pkgId,
+    path = p.path,
+    dir = p.dir,
+    isMain = p.isMain,
+    isStd = p.isStd,
+    supportedTargets = p.supportedTargets,
+    activeTarget = p.activeTarget,
+    cSources = p.cSources,
+    nativeLibs = p.nativeLibs,
+    linkFlags = p.linkFlags,
+    darwinLinkFlags = p.darwinLinkFlags,
+    linuxLinkFlags = p.linuxLinkFlags,
+    e2eForeign = p.e2eForeign,
+    jsHosts = p.jsHosts,
+    witPlugs = p.witPlugs,
+    imports = imports,
+    adts = adts,
+    ctors = ctors,
+    refinements = refis,
+    records = records,
+    errors = errors,
+    caps = caps,
+    layers = layers,
+    foreignFns = foreignFns,
+    fns = fns,
+    fnNames = @mutableMap.keys fns,
+    layerNames = @mutableMap.keys layers,
+    refinementNames = @mutableMap.keys refis,
+    foreignFnNames = @mutableMap.keys foreignFns,
+    errorNames = @mutableMap.keys errors,
+    capNames = @mutableMap.keys caps,
+    uiViews = uiViews,
+    uiViewNames = @mutableMap.keys uiViews,
+    uiPlans = @mutableArray.toList uiPlansVec,
+    fiberSpawnParams = fiberSpawnParams,
+    traits = traits,
+    impls = impls,
+    traitNames = @mutableMap.keys traits,
+    implNames = @mutableMap.keys impls,
+    traitPackages = @mutableArray.toList ctx.traitScope,
+    exprTys = exprTys,
+    callInsts = callInsts,
+    opImpls = opImpls
+  }
+  let _ = resolvePkgExprTysAndInsts u cp
+  let _ = drainFixedWidthObls ctx u
+  let _ = checkCallInstPolyLits ctx u cp
+  storeCheckedPackage ctx p.pkgId cp
+
+pub fn checkWorkspaceIncrementalWithDiagnostics :
+  @pkg.WorkspaceGraph -> CheckMode -> MutableMap String String -> MutableMap String String -> Bool ->
+  WorkspaceCheckWithDiags ! [IoError] with { Fs, Mut, Async }
+pub fn checkWorkspaceIncrementalWithDiagnostics graph mode fileContents ifacePaths noCache =
+  let (result, _) = checkWithPreparations graph mode fileContents ifacePaths noCache None
+  result
+
+pub fn checkTestWorkspace : @pkg.WorkspaceGraph -> CheckMode -> Option TestPreparations -> (CheckedWorkspace, TestPreparations) ! [IoError] with { Fs, Mut, Async }
+pub fn checkTestWorkspace graph mode reuse =
+  let (res, prepared) = checkWithPreparations graph mode (@mutableMap.new ()) (@mutableMap.new ()) true reuse
+  if @diag.hasErrorDiagnostics res.diags then
+    raise (IoError { message = @diag.renderDiagnostics res.diags res.sources })
+  else (res.inc.ws, prepared)
+
+fn checkWithPreparations :
+  @pkg.WorkspaceGraph -> CheckMode -> MutableMap String String -> MutableMap String String -> Bool -> Option TestPreparations ->
+  (WorkspaceCheckWithDiags, TestPreparations) ! [IoError] with { Fs, Mut, Async }
+fn checkWithPreparations graph mode fileContents ifacePaths noCache reuse =
+  let ctx = newCheckerCtx ()
+  let (plan, prepared) = planInference graph mode fileContents ifacePaths noCache reuse
+  let n = @list.len graph.packages
+  let _ = publishResults ctx plan 0 n
+  let _ =
+    if isTestMode mode then
+      let _ = @list.fold (\_ pkg -> @mutableArray.push ctx.pkgs (dependencyState pkg)) () (@mutableArray.toList plan.ordered)
+      checkBbTestsForAll ctx graph.packages 0 n plan.ordered
+    else ()
+  let errTags = ctx.errorTags
+  let _ = @mutableMap.set errTags (defKey (builtinErrDef "RefinementError")) 900001
+  let _ = @mutableMap.set errTags (defKey (builtinErrDef "IoError")) 900002
+  let _ = @mutableMap.set errTags (defKey (builtinErrDef "TsEvalError")) 900003
+  let _ = @mutableMap.set errTags (defKey (builtinErrDef "TimeoutError")) 900004
+  let _ = @mutableMap.set errTags (defKey (builtinErrDef "SwiftBridgeError")) 900005
+  let _ = @mutableMap.set errTags (defKey (builtinErrDef "KotlinBridgeError")) 900006
+  let _ = @mutableMap.set errTags (defKey (builtinErrDef "GoError")) 900008
+  let ws = CheckedWorkspace {
+    moduleName = graph.moduleName,
+    packages = @mutableArray.toList plan.ordered,
+    tests = @mutableArray.toList ctx.tests,
+    errorTags = ctx.errorTags,
+    capSlots = ctx.capSlots
+  }
+  let _ = checkForeignInputs ctx ws
+  let inc = IncrementalCheckResult {
+    ws = ws,
+    pkgCached = plan.cached,
+    layoutKeys = plan.layoutKeys,
+    cachedFastSigs = plan.fastSigs,
+    cachedArities = plan.arities,
+    packagesCompiled = n - @mutableMap.len plan.fastSigs,
+    packagesCached = @mutableMap.len plan.fastSigs
+  }
+  let sorted = @diag.sortDiagnostics (@mutableArray.toList ctx.diags)
+  (WorkspaceCheckWithDiags { inc = inc, diags = sorted, sources = ctx.sources }, prepared)
+
+pub fn checkWorkspaceWithDiagnostics : @pkg.WorkspaceGraph -> CheckMode -> WorkspaceCheckWithDiags ! [IoError] with { Fs, Mut, Async }
+pub fn checkWorkspaceWithDiagnostics graph mode =
+  checkWorkspaceIncrementalWithDiagnostics graph mode (@mutableMap.new ()) (@mutableMap.new ()) true
+
+pub fn checkWorkspaceIncremental :
+  @pkg.WorkspaceGraph -> CheckMode -> MutableMap String String -> MutableMap String String -> Bool ->
+  IncrementalCheckResult ! [IoError] with { Fs, Mut, Async }
+pub fn checkWorkspaceIncremental graph mode fileContents ifacePaths noCache =
+  let res = checkWorkspaceIncrementalWithDiagnostics graph mode fileContents ifacePaths noCache
+  if @diag.hasErrorDiagnostics res.diags then
+    raise (IoError { message = @diag.renderDiagnostics res.diags res.sources })
+  else
+    res.inc
+
+pub fn checkWorkspaceWithMode : @pkg.WorkspaceGraph -> CheckMode -> CheckedWorkspace ! [IoError] with { Fs, Mut, Async }
+pub fn checkWorkspaceWithMode graph mode =
+  let res = checkWorkspaceIncremental graph mode (@mutableMap.new ()) (@mutableMap.new ()) true
+  res.ws
+
+pub fn checkWorkspace : @pkg.WorkspaceGraph -> CheckedWorkspace ! [IoError] with { Fs, Mut, Async }
+pub fn checkWorkspace graph = checkWorkspaceWithMode graph ModeNormal
+
+-- ---- Unimplemented `todo` Expression Collector ----
+
+fn collectPkgTodosFns : String -> Map String FnInfo -> List String -> Int -> Int -> MutableArray (String, String, Int, String) -> Unit with { Mut }
+fn collectPkgTodosFns pkgPath fns ks i n out =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let fi = @map.getOr fns (@list.at ks i) (dummyFn ())
+    let _ = @types_ast.collectTodoExprs pkgPath fi.span.file fi.span.line fi.reqExprs 0 (@list.len fi.reqExprs) out
+    let _ = @types_ast.collectTodoExprs pkgPath fi.span.file fi.span.line fi.ensExprs 0 (@list.len fi.ensExprs) out
+    let _ = collectTodoExpr pkgPath fi.span.file fi.span.line fi.body out
+    collectPkgTodosFns pkgPath fns ks (i + 1) n out
+
+fn collectPkgTodosImpls : String -> Map String ImplInfo -> List String -> Int -> Int -> MutableArray (String, String, Int, String) -> Unit with { Mut }
+fn collectPkgTodosImpls pkgPath impls ks i n out =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let imp = @map.getOr impls (@list.at ks i) (dummyImpl ())
+    let _ = @types_ast.collectTodoExprs pkgPath imp.span.file imp.span.line imp.methodBodies 0 (@list.len imp.methodBodies) out
+    collectPkgTodosImpls pkgPath impls ks (i + 1) n out
+
+fn collectPkgTodosLayers : String -> Map String LayerInfo -> List String -> Int -> Int -> MutableArray (String, String, Int, String) -> Unit with { Mut }
+fn collectPkgTodosLayers pkgPath layers ks i n out =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let li = @map.getOr layers (@list.at ks i) (dummyLayer ())
+    let _ = @types_ast.collectTodoLayerKind pkgPath li.span.file li.span.line li.kind out
+    collectPkgTodosLayers pkgPath layers ks (i + 1) n out
+
+fn collectPkgTodosRefis : String -> Map String RefinementInfo -> List String -> Int -> Int -> MutableArray (String, String, Int, String) -> Unit with { Mut }
+fn collectPkgTodosRefis pkgPath refis ks i n out =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let ri = @map.getOr refis (@list.at ks i) (dummyRefi ())
+    let _ = collectTodoExpr pkgPath ri.span.file ri.span.line ri.predicate out
+    collectPkgTodosRefis pkgPath refis ks (i + 1) n out
+
+fn collectWorkspacePkgTodos : List CheckedPkg -> Int -> Int -> MutableArray (String, String, Int, String) -> Unit with { Mut }
+fn collectWorkspacePkgTodos pkgs i n out =
+  if i < 0 || i >= n || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ = collectPkgTodosFns p.path p.fns p.fnNames 0 (@list.len p.fnNames) out
+    let _ = collectPkgTodosImpls p.path p.impls p.implNames 0 (@list.len p.implNames) out
+    let _ = collectPkgTodosLayers p.path p.layers p.layerNames 0 (@list.len p.layerNames) out
+    let _ = @list.fold (\_ name ->
+      let rec = @map.getOr p.records name (dummyRec ())
+      match rec.whereClause with
+        | Some w -> collectTodoExpr p.path rec.span.file rec.span.line w.predicate out
+        | None -> ()
+    ) () (@map.keys p.records)
+    let _ = collectPkgTodosRefis p.path p.refinements p.refinementNames 0 (@list.len p.refinementNames) out
+    collectWorkspacePkgTodos pkgs (i + 1) n out
+
+fn collectWorkspaceTestTodos : List CheckedPkg -> List CheckedTest -> Int -> Int -> MutableArray (String, String, Int, String) -> Unit with { Mut }
+fn collectWorkspaceTestTodos pkgs tests i n out =
+  if i < 0 || i >= n || i >= @list.len tests then ()
+  else
+    let t = @list.at tests i
+    let _ =
+      match @list.get pkgs t.pkgId with
+        | Some p -> collectTodoExpr p.path t.file 1 t.body out
+        | None -> collectTodoExpr "<unknown package>" t.file 1 t.body out
+    collectWorkspaceTestTodos pkgs tests (i + 1) n out
+
+pub fn collectWorkspaceTodos : CheckedWorkspace -> List (String, String, Int, String) with { Mut }
+pub fn collectWorkspaceTodos ws =
+  let out = @mutableArray.new ()
+  let _ = collectWorkspacePkgTodos ws.packages 0 (@list.len ws.packages) out
+  let _ = collectWorkspaceTestTodos ws.packages ws.tests 0 (@list.len ws.tests) out
+  @mutableArray.toList out

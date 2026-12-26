@@ -1,0 +1,816 @@
+-- Application, match, catch, provide, handle, and capability/error row checking.
+
+fn anyTyUninhabited : CheckerCtx -> Unifier -> List Ty -> Int -> Int -> Int -> Bool with { Mut }
+fn anyTyUninhabited ctx u tys i n depth =
+  if i < 0 || i >= n || i >= @list.len tys then false
+  else if isUninhabitedExhaustTy ctx u (@list.at tys i) depth then true
+  else anyTyUninhabited ctx u tys (i + 1) n depth
+
+fn checkMainCaps : CheckerCtx -> List String -> Map String CapId -> Int -> Int -> @syn.Span -> Unit with { Mut }
+fn checkMainCaps ctx ks capMap i n sp =
+  if i < 0 || i >= n || i >= @list.len ks then
+    ()
+  else
+    let c = @map.getOr capMap (@list.at ks i) (CapBuiltin "")
+    let _ =
+      match c with
+        | CapBuiltin s ->
+          if s == "Test" then
+            recordTypeErrHelps ctx "TKY-EFF-002" sp
+              "`@test.assert*` / `@test.fail` require capability `Test`, which is only provided inside `test \"...\"` blocks"
+              ["move test assertions into a `test \"...\"` block (or a helper declaring `with { Test }` called only from `test \"...\"`)"]
+          else ()
+        | CapUser d ->
+          if not (isPoisonDef d) then
+            recordTypeErr ctx "TKY-EFF-002" sp ("`main` may only require built-in capabilities, found `" ++ d.name ++ "`")
+          else ()
+    checkMainCaps ctx ks capMap (i + 1) n sp
+
+-- Captured output and clocks are local to the runner. Unknown capabilities,
+-- external resources and nested schedulers retain the existing execution plan.
+fn independentTestCaps : List String -> Map String CapId -> Int -> Bool
+fn independentTestCaps keys caps i =
+  if i < 0 || i >= @list.len keys then true
+  else
+    match @map.getOr caps (@list.at keys i) (CapBuiltin "") with
+      | CapBuiltin name ->
+        (name == "Test" || name == "Clock" || name == "Io" || name == "Mut") && independentTestCaps keys caps (i + 1)
+      | CapUser _ -> false
+
+fn checkTestCaps : CheckerCtx -> List String -> Map String CapId -> Int -> Int -> @syn.Span -> String -> Unit with { Mut }
+fn checkTestCaps ctx ks capMap i n sp testName =
+  if i < 0 || i >= n || i >= @list.len ks then
+    ()
+  else
+    let c = @map.getOr capMap (@list.at ks i) (CapBuiltin "")
+    let _ =
+      match c with
+        | CapBuiltin _ -> ()
+        | CapUser d ->
+          if not (isPoisonDef d) then
+            recordTypeErrHelps ctx "TKY-EFF-002" sp
+              ("unhandled user capability `" ++ d.name ++ "` in test `" ++ testName ++ "`")
+              ["supply a Layer for `" ++ d.name ++ "` using `Effect.provide` or handle it with `handle`"]
+          else ()
+    checkTestCaps ctx ks capMap (i + 1) n sp testName
+
+fn isNeverBranch : Ty -> Bool
+fn isNeverBranch t =
+  match t with
+    | TNever -> true
+    | _ -> false
+
+fn unifyJoinTyAt : CheckerCtx -> Unifier -> Ty -> Ty -> @syn.Span -> Ty with { Mut }
+fn unifyJoinTyAt ctx u expected found sp =
+  let re = resolveTy u expected
+  let rf = resolveTy u found
+  if isNeverBranch rf then re
+  else
+    let (jOk, joined) = unifyJoinBranchTys u re rf
+    if jOk then
+      let _ =
+        match expected with
+          | TVar id -> @mutableMap.set u.subst (@int.toString id) joined
+          | _ -> ()
+      joined
+    else
+      let _ = unifyAt ctx u expected found sp
+      resolveTy u expected
+
+fn checkErrSubset : CheckerCtx -> Map String DefId -> Map String DefId -> List String -> Int -> Int -> @syn.Span -> String -> Unit with { Mut }
+fn checkErrSubset ctx actual allowed ks i n sp ctxDesc =
+  if i < 0 || i >= n || i >= @list.len ks then
+    ()
+  else
+    let k = @list.at ks i
+    let _ =
+      if not (@map.has allowed k) then
+        let d = @map.getOr actual k (dummyDef ())
+        if not (isPoisonDef d) then
+          let fnName = extractFnNameFromCtx ctxDesc
+          let helpMsg =
+            if @str.len fnName > 0 then
+              "add '! [" ++ d.name ++ "]' to the signature of '" ++ fnName ++ "', or handle it with '|> catch'"
+            else
+              "add '! [" ++ d.name ++ "]' to the signature, or handle it with '|> catch'"
+          let lbl = @diag.primaryLabel (spanToDiagSpan sp) ("error `" ++ d.name ++ "` is not declared in signature")
+          recordTypeErrFull ctx "TKY-EFF-001" sp ("unhandled error `" ++ d.name ++ "` in " ++ ctxDesc) [lbl] [] [helpMsg]
+        else ()
+      else ()
+    checkErrSubset ctx actual allowed ks (i + 1) n sp ctxDesc
+
+fn checkCapSubsetAt : CheckerCtx -> Map String CapId -> Map String CapId -> List String -> Int -> Int -> @syn.Span -> String -> Option @syn.Expr -> Unit with { Mut }
+fn checkCapSubsetAt ctx actual allowed ks i n sp ctxDesc bodyOpt =
+  if i < 0 || i >= n || i >= @list.len ks then
+    ()
+  else
+    let k = @list.at ks i
+    let _ =
+      if not (@map.has allowed k) then
+        let c = @map.getOr actual k (CapBuiltin "")
+        if not (isPoisonCap c) then
+          let cname =
+            match c with
+              | CapBuiltin s -> s
+              | CapUser d -> d.name
+          let fnName = extractFnNameFromCtx ctxDesc
+          let helpMsg =
+            if @str.len fnName > 0 then
+              "add 'with { " ++ cname ++ " }' to the signature of '" ++ fnName ++ "', or supply a Layer via 'Effect.provide'"
+            else
+              "add 'with { " ++ cname ++ " }' to the signature, or supply a Layer via 'Effect.provide'"
+          let callSpOpt =
+            match bodyOpt with
+              | Some body -> findCapCallSpanExpr body cname
+              | None -> None
+          let (primarySp, lbls) =
+            match callSpOpt with
+              | Some csp ->
+                if csp.line > 0 then
+                  let pLbl = @diag.primaryLabel (spanToDiagSpan csp) ("requires capability `" ++ cname ++ "`")
+                  let sLbl =
+                    if sp.line > 0 then
+                      [@diag.secondaryLabel (spanToDiagSpan sp) ("signature of `" ++ (if @str.len fnName > 0 then fnName else ctxDesc) ++ "` declared here"), pLbl]
+                    else [pLbl]
+                  (csp, sLbl)
+                else (sp, [@diag.primaryLabel (spanToDiagSpan sp) ("missing capability `" ++ cname ++ "`")])
+              | None -> (sp, [@diag.primaryLabel (spanToDiagSpan sp) ("missing capability `" ++ cname ++ "`")])
+          recordTypeErrFull ctx "TKY-EFF-002" primarySp ("missing capability `" ++ cname ++ "` in " ++ ctxDesc) lbls [] [helpMsg]
+        else ()
+      else ()
+    checkCapSubsetAt ctx actual allowed ks (i + 1) n sp ctxDesc bodyOpt
+
+fn checkCapSubset : CheckerCtx -> Map String CapId -> Map String CapId -> List String -> Int -> Int -> @syn.Span -> String -> Unit with { Mut }
+fn checkCapSubset ctx actual allowed ks i n sp ctxDesc =
+  checkCapSubsetAt ctx actual allowed ks i n sp ctxDesc None
+
+fn cloneLocals : MutableMap String Ty -> MutableMap String Ty with { Mut }
+fn cloneLocals m =
+  let out = @mutableMap.new ()
+  let ks = @mutableMap.keys m
+  let _ = copyLocalKeys m ks 0 (@list.len ks) out
+  out
+
+fn copyLocalKeys : MutableMap String Ty -> List String -> Int -> Int -> MutableMap String Ty -> Unit with { Mut }
+fn copyLocalKeys src ks i n dst =
+  if i < 0 || i >= n || i >= @list.len ks then
+    ()
+  else
+    let k = @list.at ks i
+    let _ = @mutableMap.set dst k (@mutableMap.getOr src k TUnit)
+    copyLocalKeys src ks (i + 1) n dst
+
+-- ---- Pattern Binding & Checking ----
+
+fn checkApp : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty -> @syn.Expr -> List @syn.Expr -> @syn.Span -> (Ty, EffectRow) with { Mut }
+fn checkApp ctx u curPkg imports locals callee args sp =
+  match callee with
+    | @syn.ECapOp cap op _ ->
+      if @str.len cap.alias == 0 && (cap.name == "Array" || cap.name == "List") && op == "sortBy" then
+        let alias = if cap.name == "Array" then "array" else "list"
+        checkPolyBuiltinApp ctx u curPkg imports locals alias "sortBy" args sp
+      else
+        checkNormalApp ctx u curPkg imports locals callee args sp
+    | @syn.EVar q ->
+      if @str.len q.alias > 0 && isPolyBuiltin q.alias q.name then
+        checkPolyBuiltinApp ctx u curPkg imports locals q.alias q.name args sp
+      else
+        let pid = resolvePkgIdOpt curPkg imports q.alias
+        let isQuotePkg =
+          if pid >= 0 && pid < @mutableArray.len ctx.pkgs then
+            (checkedPackage ctx pid).path == "std/quote"
+          else false
+        let isMutPkg =
+          if pid >= 0 && pid < @mutableArray.len ctx.pkgs then
+            (checkedPackage ctx pid).path == "std/mut"
+          else false
+        let isUiPkg =
+          if pid >= 0 && pid < @mutableArray.len ctx.pkgs then
+            (checkedPackage ctx pid).path == "std/ui"
+          else false
+        if isMutPkg && q.name == "withLocalMut" then
+          checkPolyBuiltinApp ctx u curPkg imports locals "mut" "withLocalMut" args sp
+        else if isQuotePkg && q.name == "quote" && @list.len args == 1 then
+          let innerTy = freshVar u
+          checkPureAutoQuoteExpr ctx u curPkg imports locals (@list.at args 0) innerTy sp
+        else if isUiPkg && (q.name == "view" || q.name == "compileView") && @list.len args >= 1 then
+          let viewArg = @list.at args 0
+          let _ =
+            match @ui_plan.validateStaticViewExpr q.name viewArg with
+              | @ui_plan.PlanErr msg -> recordTypeErr ctx "TKY-UI-001" (exprSpanOf viewArg) ("non-static view expression rejected (zero silent fallback): " ++ msg)
+              | @ui_plan.PlanOk _ -> ()
+          checkNormalApp ctx u curPkg imports locals callee args sp
+        else
+          checkNormalApp ctx u curPkg imports locals callee args sp
+    | _ -> checkNormalApp ctx u curPkg imports locals callee args sp
+
+fn hasComptimeOrQuoteParam : CheckerCtx -> Unifier -> List Ty -> Int -> Int -> Bool with { Mut }
+fn hasComptimeOrQuoteParam ctx u ps i n =
+  if i < 0 || i >= n || i >= @list.len ps then false
+  else
+    let pt = resolveTy u (@list.at ps i)
+    match pt with
+      | TComptime _ -> true
+      | _ ->
+        let (isQ, _) = unwrapQuoteExprTy ctx u pt
+        if isQ then true else hasComptimeOrQuoteParam ctx u ps (i + 1) n
+
+fn hasAnyComptimeParam : Unifier -> List Ty -> Int -> Int -> Bool with { Mut }
+fn hasAnyComptimeParam u ps i n =
+  if i < 0 || i >= n || i >= @list.len ps then false
+  else
+    match resolveTy u (@list.at ps i) with
+      | TComptime _ -> true
+      | _ -> hasAnyComptimeParam u ps (i + 1) n
+
+fn checkTypedArgsPassNonQuote :
+  CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty ->
+  List Ty -> List @syn.Expr -> Int -> Int -> MutableArray Ty -> EffectRow ->
+  EffectRow with { Mut }
+fn checkTypedArgsPassNonQuote ctx u curPkg imports locals params args i n slots accEff =
+  if i < 0 || i >= n || i >= @list.len params || i >= @list.len args then accEff
+  else
+    let rawParam = resolveTy u (@list.at params i)
+    let isCtParam =
+      match rawParam with
+        | TComptime _ -> true
+        | _ -> false
+    let paramTy = unwrapComptime rawParam
+    let (isQ, _) = unwrapQuoteExprTy ctx u paramTy
+    let nextEff =
+      if isQ then
+        let _ = @mutableArray.push slots TUnit
+        accEff
+      else
+        let arg = @list.at args i
+        let (t0, e0) = checkExpr ctx u curPkg imports locals arg
+        let _ = unifyAt ctx u paramTy t0 (exprSpanOf arg)
+        let _ = if isCtParam then checkPureRowEmpty ctx e0 (exprSpanOf arg) "`comptime` argument expression" else ()
+        let _ = @mutableArray.push slots (resolveTy u t0)
+        unionRow accEff e0
+    checkTypedArgsPassNonQuote ctx u curPkg imports locals params args (i + 1) n slots nextEff
+
+fn checkTypedArgsPassQuote :
+  CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty ->
+  List Ty -> List @syn.Expr -> Int -> Int -> @syn.Span -> MutableArray Ty -> EffectRow ->
+  EffectRow with { Mut }
+fn checkTypedArgsPassQuote ctx u curPkg imports locals params args i n sp slots accEff =
+  if i < 0 || i >= n || i >= @list.len params || i >= @list.len args then accEff
+  else
+    let paramTy = unwrapComptime (@list.at params i)
+    let (isQ, expectedInner) = unwrapQuoteExprTy ctx u paramTy
+    let nextEff =
+      if isQ then
+        let (at, aeff) = checkPureAutoQuoteExpr ctx u curPkg imports locals (@list.at args i) expectedInner sp
+        let _ =
+          if i < 0 || i >= @mutableArray.len slots then
+            recordTypeErr ctx "TKY-TYPE-001" sp "missing argument slot while resolving a quoted expression"
+          else @mutableArray.setAt slots i at
+        unionRow accEff aeff
+      else
+        accEff
+    checkTypedArgsPassQuote ctx u curPkg imports locals params args (i + 1) n sp slots nextEff
+
+fn checkTypedArgsWithAutoQuote :
+  CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty ->
+  List Ty -> List @syn.Expr -> Int -> Int -> @syn.Span -> MutableArray Ty -> EffectRow ->
+  (List Ty, EffectRow) with { Mut }
+fn checkTypedArgsWithAutoQuote ctx u curPkg imports locals params args i n sp _out accEff =
+  let slots = @mutableArray.new ()
+  let eff1 = checkTypedArgsPassNonQuote ctx u curPkg imports locals params args i n slots accEff
+  let eff2 = checkTypedArgsPassQuote ctx u curPkg imports locals params args i n sp slots eff1
+  (@mutableArray.toList slots, eff2)
+
+fn buildComptimeArgVals :
+  CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty ->
+  List Ty -> List @syn.Expr -> Int -> Int -> @syn.Span -> MutableArray CtVal -> List CtVal with { Mut }
+fn buildComptimeArgVals ctx u curPkg imports locals params args i n sp out =
+  if i < 0 || i >= n || i >= @list.len params || i >= @list.len args then @mutableArray.toList out
+  else
+    let rawParam = resolveTy u (@list.at params i)
+    let isCt =
+      match rawParam with
+        | TComptime _ -> true
+        | _ -> false
+    let argExpr = @list.at args i
+    let (isQ, expectedInner) = unwrapQuoteExprTy ctx u rawParam
+    let v =
+      if isQ then
+        let qArgUnwrapped =
+          match argExpr with
+            | @syn.EAnn inner _ _ -> inner
+            | @syn.EApp callee qargs _ ->
+              if @list.len qargs == 1 then
+                match callee with
+                  | @syn.EVar q ->
+                    let qpid = resolvePkgIdOpt curPkg imports q.alias
+                    if qpid >= 0 && qpid < @mutableArray.len ctx.pkgs && (checkedPackage ctx qpid).path == "std/quote" && q.name == "quote" then
+                      @list.at qargs 0
+                    else argExpr
+                  | _ -> argExpr
+              else argExpr
+            | _ -> argExpr
+        let isAlreadyExprLocal =
+          match qArgUnwrapped with
+            | @syn.EVar q ->
+              if @str.len q.alias == 0 && @mutableMap.has locals q.name then
+                let (eq, _) = unwrapQuoteExprTy ctx u (@mutableMap.getOr locals q.name TUnit)
+                eq
+              else false
+            | _ -> false
+        if isAlreadyExprLocal then
+          if isCt then
+            match evalComptimeArgExpr (snapshotPackages ctx) curPkg imports qArgUnwrapped with
+              | CtOk cv -> cv
+              | CtRaised _ ->
+                let _ = recordTypeErr ctx "TKY-TYPE-001" (exprSpanOf argExpr) "compile-time `@quote.Expr` argument raised an error"
+                CtRuntime "expr"
+              | CtErr msg ->
+                let _ = recordTypeErr ctx "TKY-TYPE-001" (exprSpanOf argExpr) ("invalid comptime `@quote.Expr`: " ++ msg)
+                CtRuntime "expr"
+          else CtRuntime "expr"
+        else
+          let quotePid = findStdPkgId ctx "std/quote"
+          match buildQuoteSkeletonCt (snapshotPackages ctx) quotePid locals qArgUnwrapped (resolveTy u expectedInner) with
+            | QbOk skel _ ->
+              CtRecord quotePid "Expr" [
+                ("captures", CtArray (@array.empty ())),
+                ("skeleton", skel)
+              ]
+            | QbErr msg ->
+              let _ = if isCt then recordTypeErr ctx "TKY-TYPE-001" (exprSpanOf argExpr) ("invalid comptime `@quote.Expr`: " ++ msg) else ()
+              CtRuntime "expr"
+      else if isCt then
+        match evalComptimeArgExpr (snapshotPackages ctx) curPkg imports argExpr with
+          | CtOk cv -> cv
+          | CtRaised _ ->
+            let _ = recordTypeErr ctx "TKY-TYPE-001" (exprSpanOf argExpr) "compile-time argument raised an error"
+            CtRuntime ("arg" ++ @int.toString i)
+          | CtErr msg ->
+            let _ = recordTypeErr ctx "TKY-TYPE-001" (exprSpanOf argExpr) ("invalid comptime argument: " ++ msg)
+            CtRuntime ("arg" ++ @int.toString i)
+      else
+        match evalComptimeArgExpr (snapshotPackages ctx) curPkg imports argExpr with
+          | CtOk cv -> cv
+          | _ -> CtRuntime ("arg" ++ @int.toString i)
+    let _ = @mutableArray.push out v
+    buildComptimeArgVals ctx u curPkg imports locals params args (i + 1) n sp out
+
+fn isUiViewOrCompileViewCall : CheckerCtx -> Int -> MutableMap String Int -> @syn.Expr -> Bool with { Mut }
+fn isUiViewOrCompileViewCall ctx curPkg imports callee =
+  match callee with
+    | @syn.EVar q ->
+      let pid = resolvePkgIdOpt curPkg imports q.alias
+      if pid >= 0 && pid < @mutableArray.len ctx.pkgs then
+        let p = checkedPackage ctx pid
+        p.path == "std/ui" && (q.name == "view" || q.name == "compileView")
+      else false
+    | _ -> false
+
+fn checkNormalApp : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty -> @syn.Expr -> List @syn.Expr -> @syn.Span -> (Ty, EffectRow) with { Mut }
+fn checkNormalApp ctx u curPkg imports locals callee args sp =
+  let (calleeTy, calleeEff) = checkExpr ctx u curPkg imports locals callee
+  let rc = unwrapComptime (resolveTy u calleeTy)
+  match rc with
+    | TPoison ->
+      let (_, argEff) = checkExprList ctx u curPkg imports locals args 0 (@list.len args) (@mutableArray.new ()) (pureRow ())
+      (TPoison, unionRow calleeEff argEff)
+    | TFn params ret fnEff ->
+      -- Io also includes stdin. Only direct output calls can be safely
+      -- captured independently. An opaque Io helper may consume shared input.
+      let _ =
+        if @ref.get ctx.testOutputOnly == 1 && @map.has fnEff.caps (capKey (CapBuiltin "Io")) then
+          let output =
+            match callee with
+              | @syn.EVar q -> q.alias == "io" && (q.name == "println" || q.name == "print" || q.name == "eprintln")
+              | _ -> false
+          if output then () else @ref.set ctx.testOutputOnly 0
+        else ()
+      let np = @list.len params
+      let nargs = @list.len args
+      if hasComptimeOrQuoteParam ctx u params 0 np && nargs <= np then
+        let (argTys, argEff) = checkTypedArgsWithAutoQuote ctx u curPkg imports locals params args 0 nargs sp (@mutableArray.new ()) (pureRow ())
+        let _ =
+          if nargs == np && hasAnyComptimeParam u params 0 np && not (isUiViewOrCompileViewCall ctx curPkg imports callee) then
+            match callee with
+              | @syn.EVar q ->
+                let pid = resolvePkgIdOpt curPkg imports q.alias
+                if pid >= 0 && pid < @mutableArray.len ctx.pkgs then
+                  let p = checkedPackage ctx pid
+                  if @mutableMap.has p.fns q.name then
+                    let argVals = buildComptimeArgVals ctx u curPkg imports locals params args 0 np sp (@mutableArray.new ())
+                    match evalComptimeFnCall (snapshotPackages ctx) pid q.name argVals with
+                      | CtOk _ -> ()
+                      | CtRaised _ -> recordTypeErr ctx "TKY-TYPE-001" sp ("compile-time evaluation failed in `" ++ q.name ++ "`")
+                      | CtErr msg -> recordTypeErr ctx "TKY-TYPE-001" sp ("compile-time evaluation failed in `" ++ q.name ++ "`: " ++ msg)
+                  else ()
+                else ()
+              | _ -> ()
+          else ()
+        let _ = checkCallFiberSpawnArgs ctx u curPkg imports locals callee args argTys sp
+        if np == nargs then
+          (resolveTy u ret, unionRow calleeEff (unionRow argEff fnEff))
+        else
+          let rem = sliceTys params nargs np (@mutableArray.new ())
+          (TFn rem (resolveTy u ret) fnEff, unionRow calleeEff argEff)
+      else
+        let (argTys, argEff) = checkExprList ctx u curPkg imports locals args 0 nargs (@mutableArray.new ()) (pureRow ())
+        if np == nargs then
+          let actuals =
+            match callee with
+              | @syn.EVar q ->
+                if q.alias == "test" && q.name == "assertEq" && np == 2 then
+                  [observedTy (resolveTy u (@list.getOr argTys 0 TPoison)), observedTy (resolveTy u (@list.getOr argTys 1 TPoison))]
+                else argTys
+              | _ -> argTys
+          let _ = unifyTyListsAt ctx u params actuals args 0 np sp
+          let _ = checkCallFiberSpawnArgs ctx u curPkg imports locals callee args argTys sp
+          (resolveTy u ret, unionRow calleeEff (unionRow argEff fnEff))
+        else
+          if nargs < np then
+            let _ = unifyTyListsAt ctx u params argTys args 0 nargs sp
+            let _ = checkCallFiberSpawnArgs ctx u curPkg imports locals callee args argTys sp
+            let rem = sliceTys params nargs np (@mutableArray.new ())
+            (TFn rem (resolveTy u ret) fnEff, unionRow calleeEff argEff)
+          else
+            let _ = recordTypeErr ctx "TKY-TYPE-001" sp ("expected " ++ @int.toString np ++ " arguments, got " ++ @int.toString nargs)
+            (TPoison, unionRow calleeEff argEff)
+    | TVar _ ->
+      let (argTys, argEff) = checkExprList ctx u curPkg imports locals args 0 (@list.len args) (@mutableArray.new ()) (pureRow ())
+      let ret = freshVar u
+      let _ = unifyAt ctx u (TFn argTys ret (pureRow ())) rc sp
+      (resolveTy u ret, unionRow calleeEff argEff)
+    | _ ->
+      let (_, argEff) = checkExprList ctx u curPkg imports locals args 0 (@list.len args) (@mutableArray.new ()) (pureRow ())
+      let _ = recordTypeErr ctx "TKY-TYPE-001" (exprSpanOf callee) ("cannot call non-function type `" ++ tyToStr rc ++ "`")
+      (TPoison, unionRow calleeEff argEff)
+
+fn unifyTyListsAt : CheckerCtx -> Unifier -> List Ty -> List Ty -> List @syn.Expr -> Int -> Int -> @syn.Span -> Unit with { Mut }
+fn unifyTyListsAt ctx u xs ys args i n fallbackSp =
+  if i < 0 || i >= n || i >= @list.len args || i >= @list.len xs || i >= @list.len ys then
+    ()
+  else
+    let asp = if i < @list.len args then exprSpanOf (@list.at args i) else fallbackSp
+    let _ = unifyAt ctx u (@list.at xs i) (@list.at ys i) asp
+    unifyTyListsAt ctx u xs ys args (i + 1) n fallbackSp
+
+fn sliceTys : List Ty -> Int -> Int -> MutableArray Ty -> List Ty with { Mut }
+fn sliceTys xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then
+    @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    sliceTys xs (i + 1) n out
+
+-- ---- Match & Exhaustiveness ----
+
+fn checkMatch : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty -> @syn.Expr -> List @syn.MatchArm -> @syn.Span -> (Ty, EffectRow) with { Mut }
+fn checkMatch ctx u curPkg imports locals scrut arms sp =
+  let (scrutTy, scrutEff) = checkExpr ctx u curPkg imports locals scrut
+  let resTy = freshVar u
+  let resolvedScrut = resolveTy u scrutTy
+  let armsEff =
+    checkMatchArms ctx u curPkg imports locals resolvedScrut resTy arms 0 (@list.len arms) (pureRow ())
+  let _ =
+    if not (isPoisonTy u resolvedScrut) then
+      let rows = @types_ast.armsToPatMatrix arms 0 (@list.len arms) (@mutableArray.new ())
+      match findMissingWitness ctx u rows [resolvedScrut] sp with
+        | None -> ()
+        | Some witness ->
+          let tyDesc = tyToStr (unwrapExhaustTy u resolvedScrut)
+          recordTypeErrHelps ctx "TKY-TYPE-003" sp ("non-exhaustive match on `" ++ tyDesc ++ "`: missing variant `" ++ witness ++ "`") ["add a match arm for `" ++ witness ++ "` or a wildcard `_` arm"]
+    else ()
+  (resolveTy u resTy, unionRow scrutEff armsEff)
+
+fn checkMatchArms :
+  CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty -> Ty -> Ty ->
+  List @syn.MatchArm -> Int -> Int -> EffectRow -> EffectRow with { Mut }
+fn checkMatchArms ctx u curPkg imports locals scrutTy resTy arms i n accEff =
+  if i < 0 || i >= n || i >= @list.len arms then
+    accEff
+  else
+    let arm = @list.at arms i
+    let armLocals = cloneLocals locals
+    let _ = bindPattern ctx u curPkg imports arm.pat scrutTy armLocals
+    let geff =
+      if arm.hasGuard then
+        let (gt, ge) = checkExpr ctx u curPkg imports armLocals arm.guard
+        let _ = unifyAt ctx u TBool gt (exprSpanOf arm.guard)
+        ge
+      else
+        pureRow ()
+    let (bt, beff) = checkExpr ctx u curPkg imports armLocals arm.body
+    let _ = unifyJoinTyAt ctx u resTy bt (exprSpanOf arm.body)
+    checkMatchArms ctx u curPkg imports locals scrutTy resTy arms (i + 1) n (unionRow accEff (unionRow geff beff))
+
+fn unwrapExhaustTy : Unifier -> Ty -> Ty with { Mut }
+fn unwrapExhaustTy u ty =
+  match resolveTy u ty with
+    | TComptime inner -> unwrapExhaustTy u inner
+    | TRefined _ inner -> unwrapExhaustTy u inner
+    | other -> other
+
+fn isUninhabitedExhaustTy : CheckerCtx -> Unifier -> Ty -> Int -> Bool with { Mut }
+fn isUninhabitedExhaustTy ctx u ty depth =
+  if depth >= 8 then false
+  else
+    match unwrapExhaustTy u ty with
+      | TNever -> true
+      | TTuple elems -> anyTyUninhabited ctx u elems 0 (@list.len elems) (depth + 1)
+      | TNamed d ->
+        if d.pkg >= 0 && d.pkg < @mutableArray.len ctx.pkgs then
+          let p = checkedPackage ctx d.pkg
+          if @mutableMap.has p.adts d.name then
+            let adt = @mutableMap.getOr p.adts d.name (dummyAdt ())
+            @list.len adt.variants == 0
+          else false
+        else false
+      | TApplied d _ ->
+        if d.pkg >= 0 && d.pkg < @mutableArray.len ctx.pkgs then
+          let p = checkedPackage ctx d.pkg
+          if @mutableMap.has p.adts d.name then
+            let adt = @mutableMap.getOr p.adts d.name (dummyAdt ())
+            @list.len adt.variants == 0
+          else false
+        else false
+      | _ -> false
+
+fn lookupErrorForCatch : CheckerCtx -> Int -> MutableMap String Int -> @syn.QName -> (Bool, ErrorInfo) with { Mut }
+fn lookupErrorForCatch ctx curPkg imports q =
+  let pid = resolvePkgIdOpt curPkg imports q.alias
+  if pid >= 0 then
+    let p = checkedPackage ctx pid
+    if @mutableMap.has p.errors q.name then
+      let einfo = @mutableMap.getOr p.errors q.name (dummyErr ())
+      let _ = checkNotPrivate ctx einfo.vis (pid == curPkg) "error" q.name q.span
+      (true, einfo)
+    else if @str.len q.alias == 0 && builtinErrTag q.name > 0 then
+      (true, makeBuiltinErrorInfo q.name)
+    else
+      let helps = @diag.didYouMeanHelps "" q.name (collectErrCandidates ctx curPkg imports q.alias)
+      let _ = recordTypeErrHelps ctx "TKY-TYPE-008" q.span ("unknown error type `" ++ q.name ++ "` in catch") helps
+      (false, dummyErr ())
+  else if @str.len q.alias == 0 && builtinErrTag q.name > 0 then
+    (true, makeBuiltinErrorInfo q.name)
+  else
+    let helps = @diag.didYouMeanHelps "" q.name (collectErrCandidates ctx curPkg imports q.alias)
+    let _ = recordTypeErrHelps ctx "TKY-TYPE-008" q.span ("unknown error type `" ++ q.name ++ "` in catch") helps
+    (false, dummyErr ())
+
+fn checkCatch : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty -> @syn.Expr -> List @syn.MatchArm -> @syn.Span -> (Ty, EffectRow) with { Mut }
+fn checkCatch ctx u curPkg imports locals inner arms _ =
+  let (tryTy, tryEff) = checkExpr ctx u curPkg imports locals inner
+  let resTy = freshVar u
+  let _ = unifyJoinTyAt ctx u resTy tryTy (exprSpanOf inner)
+  let handled = @mutableMap.new ()
+  let (catchAll, handlerEff) =
+    checkCatchArms ctx u curPkg imports locals resTy arms 0 (@list.len arms) false handled (pureRow ())
+  let remErrs =
+    if catchAll then
+      @map.empty ()
+    else
+      subtractDefMap tryEff.errors handled
+  let afterCatch = EffectRow { errors = remErrs, caps = tryEff.caps, hasLinear = tryEff.hasLinear }
+  (resolveTy u resTy, unionRow afterCatch handlerEff)
+
+fn subtractDefMap : Map String DefId -> MutableMap String Int -> Map String DefId with { Mut }
+fn subtractDefMap src toRemove =
+  let out = @mutableMap.new ()
+  let ks = @map.keys src
+  let _ = subtractDefKeys src toRemove ks 0 (@list.len ks) out
+  @mutableMap.toMap out
+
+fn subtractDefKeys : Map String DefId -> MutableMap String Int -> List String -> Int -> Int -> MutableMap String DefId -> Unit with { Mut }
+fn subtractDefKeys src toRemove ks i n dst =
+  if i < 0 || i >= n || i >= @list.len ks then
+    ()
+  else
+    let k = @list.at ks i
+    let _ = if not (@mutableMap.has toRemove k) then @mutableMap.set dst k (@map.getOr src k (dummyDef ())) else ()
+    subtractDefKeys src toRemove ks (i + 1) n dst
+
+fn subtractCapMap : Map String CapId -> Map String CapId -> Map String CapId with { Mut }
+fn subtractCapMap src toRemove =
+  let out = @mutableMap.new ()
+  let ks = @map.keys src
+  let _ = subtractCapKeys src toRemove ks 0 (@list.len ks) out
+  @mutableMap.toMap out
+
+fn subtractCapKeys : Map String CapId -> Map String CapId -> List String -> Int -> Int -> MutableMap String CapId -> Unit with { Mut }
+fn subtractCapKeys src toRemove ks i n dst =
+  if i < 0 || i >= n || i >= @list.len ks then
+    ()
+  else
+    let k = @list.at ks i
+    let _ = if not (@map.has toRemove k) then @mutableMap.set dst k (@map.getOr src k (CapBuiltin "")) else ()
+    subtractCapKeys src toRemove ks (i + 1) n dst
+
+fn checkCatchArms :
+  CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty -> Ty ->
+  List @syn.MatchArm -> Int -> Int -> Bool -> MutableMap String Int -> EffectRow ->
+  (Bool, EffectRow) with { Mut }
+fn checkCatchArms ctx u curPkg imports locals resTy arms i n catchAll handled accEff =
+  if i < 0 || i >= n || i >= @list.len arms then
+    (catchAll, accEff)
+  else
+    let arm = @list.at arms i
+    let armLocals = cloneLocals locals
+    let nextAll =
+      match arm.pat with
+        | @syn.PatWild _ -> if arm.hasGuard then catchAll else true
+        | @syn.PatVar name _ ->
+          let _ = if name != "_" then @mutableMap.set armLocals name TString else ()
+          if arm.hasGuard then catchAll else true
+        | @syn.PatRecord q fields sp ->
+          let (ok, einfo) = lookupErrorForCatch ctx curPkg imports q
+          let _ =
+            if ok then
+              let _ = if not arm.hasGuard then @mutableMap.set handled (defKey einfo.id) 1 else ()
+              bindRecordFieldPats ctx u curPkg imports fields 0 (@list.len fields) einfo.fieldIndex einfo.fieldTys einfo.fieldNames sp armLocals
+            else ()
+          catchAll
+        | @syn.PatCtor q _ _ ->
+          let (ok, einfo) = lookupErrorForCatch ctx curPkg imports q
+          let _ = if ok && not arm.hasGuard then @mutableMap.set handled (defKey einfo.id) 1 else ()
+          catchAll
+        | _ ->
+          let _ = recordTypeErr ctx "TKY-TYPE-001" arm.span "invalid pattern in `catch` arm"
+          catchAll
+    let geff =
+      if arm.hasGuard then
+        let (gt, ge) = checkExpr ctx u curPkg imports armLocals arm.guard
+        let _ = unifyAt ctx u TBool gt (exprSpanOf arm.guard)
+        ge
+      else
+        pureRow ()
+    let (bt, beff) = checkExpr ctx u curPkg imports armLocals arm.body
+    let _ = unifyJoinTyAt ctx u resTy bt (exprSpanOf arm.body)
+    checkCatchArms ctx u curPkg imports locals resTy arms (i + 1) n nextAll handled (unionRow accEff (unionRow geff beff))
+
+-- Only the standard byte-provider slot can override the built-in draw.
+-- A layer's own requirements (including PlatformRandom) remain visible.
+fn subtractProvidedCaps : CheckerCtx -> Map String CapId -> Map String CapId -> Map String CapId with { Mut }
+fn subtractProvidedCaps ctx required provided =
+  let rem = subtractCapMap required provided
+  let key = capKey (CapBuiltin "Random")
+  if @map.has rem key then
+    let pid = findStdPkgId ctx "std/random"
+    if pid < 0 || pid >= @mutableArray.len ctx.pkgs then rem
+    else
+      let p = checkedPackage ctx pid
+      let info = @mutableMap.getOr p.caps "Random" (dummyCap ())
+      if p.isStd && info.id.pkg == pid && @map.has info.opIndex "randomBytes" && @map.has provided (capKey (CapUser info.id)) then
+        @map.remove rem key
+      else rem
+  else rem
+
+fn checkProvide : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty -> @syn.Expr -> @syn.Expr -> @syn.Span -> (Ty, EffectRow) with { Mut }
+fn checkProvide ctx u curPkg imports locals lay body sp =
+  let (layTy, layEff) = checkExpr ctx u curPkg imports locals lay
+  let (bodyTy, bodyEff) = checkExpr ctx u curPkg imports locals body
+  match resolveTy u layTy with
+    | TPoison -> (bodyTy, unionRow layEff bodyEff)
+    | TLayer prov lErrs lReqs ->
+      let remCaps = subtractProvidedCaps ctx bodyEff.caps prov
+      let reqRow = EffectRow { errors = lErrs, caps = lReqs, hasLinear = false }
+      let bodyAfter = EffectRow { errors = bodyEff.errors, caps = remCaps, hasLinear = bodyEff.hasLinear }
+      (bodyTy, unionRow layEff (unionRow bodyAfter reqRow))
+    | _ ->
+      let _ = recordTypeErr ctx "TKY-TYPE-001" (exprSpanOf lay) ("Effect.provide expects a Layer, found `" ++ tyToStr (resolveTy u layTy) ++ "`")
+      let _ = sp
+      (bodyTy, unionRow layEff bodyEff)
+
+fn checkProvideMerge : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty -> @syn.Expr -> @syn.Expr -> @syn.Span -> (Ty, EffectRow) with { Mut }
+fn checkProvideMerge ctx u curPkg imports locals base other sp =
+  let (t1, e1) = checkExpr ctx u curPkg imports locals base
+  let (t2, e2) = checkExpr ctx u curPkg imports locals other
+  let rt1 = resolveTy u t1
+  let rt2 = resolveTy u t2
+  if isPoisonTy u rt1 || isPoisonTy u rt2 then
+    (TPoison, unionRow e1 e2)
+  else
+    match rt1 with
+      | TLayer p1 er1 r1 ->
+        match rt2 with
+          | TLayer p2 er2 r2 ->
+            let p = (unionRow (EffectRow { errors = @map.empty (), caps = p1, hasLinear = false }) (EffectRow { errors = @map.empty (), caps = p2, hasLinear = false })).caps
+            let er = (unionRow (EffectRow { errors = er1, caps = @map.empty (), hasLinear = false }) (EffectRow { errors = er2, caps = @map.empty (), hasLinear = false })).errors
+            let r2Rem = subtractProvidedCaps ctx r2 p1
+            let r = (unionRow (EffectRow { errors = @map.empty (), caps = r1, hasLinear = false }) (EffectRow { errors = @map.empty (), caps = r2Rem, hasLinear = false })).caps
+            (TLayer p er r, unionRow e1 e2)
+          | _ ->
+            let _ = recordTypeErr ctx "TKY-TYPE-001" (exprSpanOf other) ("Layer.provideMerge expects Layer as second argument, found `" ++ tyToStr rt2 ++ "`")
+            let _ = sp
+            (TPoison, unionRow e1 e2)
+      | _ ->
+        let _ = recordTypeErr ctx "TKY-TYPE-001" (exprSpanOf base) ("Layer.provideMerge expects Layer as first argument, found `" ++ tyToStr rt1 ++ "`")
+        let _ = sp
+        (TPoison, unionRow e1 e2)
+
+fn checkHandle :
+  CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty ->
+  @syn.Expr -> List @syn.HandleOpArm -> Bool -> String -> @syn.Expr -> @syn.Span ->
+  (Ty, EffectRow) with { Mut }
+fn checkHandle ctx u curPkg imports locals body opArms hasRet retVar retBody sp =
+  let (bodyTy, bodyEff) = checkExpr ctx u curPkg imports locals body
+  let (resTy, retEff) =
+    if hasRet then
+      let rl = cloneLocals locals
+      let _ = if retVar != "_" then @mutableMap.set rl retVar bodyTy else ()
+      checkExpr ctx u curPkg imports rl retBody
+    else
+      (bodyTy, pureRow ())
+  let handledCaps = @mutableMap.new ()
+  let handledOps = @mutableMap.new ()
+  let handledCapInfos = @mutableMap.new ()
+  let armsEff =
+    checkHandleArms ctx u curPkg imports locals resTy opArms 0 (@list.len opArms) handledOps handledCapInfos (pureRow ())
+  let _ = finalizeHandledCaps ctx handledOps handledCapInfos (@mutableMap.keys handledOps) 0 (@list.len (@mutableMap.keys handledOps)) sp handledCaps
+  let remCaps = subtractCapMap bodyEff.caps (@mutableMap.toMap handledCaps)
+  let bodyAfter = EffectRow { errors = bodyEff.errors, caps = remCaps, hasLinear = bodyEff.hasLinear }
+  (resolveTy u resTy, unionRow bodyAfter (unionRow retEff armsEff))
+
+fn findMissingCapOp : List String -> MutableMap String Int -> Int -> Int -> String with { Mut }
+fn findMissingCapOp opNames seen i n =
+  if i < 0 || i >= n || i >= @list.len opNames then ""
+  else
+    let op = @list.at opNames i
+    if @mutableMap.has seen op then findMissingCapOp opNames seen (i + 1) n
+    else op
+
+fn finalizeHandledCaps :
+  CheckerCtx -> MutableMap String (MutableMap String Int) -> MutableMap String CapInfo ->
+  List String -> Int -> Int -> @syn.Span -> MutableMap String CapId -> Unit with { Mut }
+fn finalizeHandledCaps ctx handledOps handledCapInfos ks i n sp out =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let cinfo = @mutableMap.getOr handledCapInfos k (dummyCap ())
+    let seenOps = @mutableMap.getOr handledOps k (@mutableMap.new ())
+    let missing = findMissingCapOp cinfo.opNames seenOps 0 (@list.len cinfo.opNames)
+    let _ =
+      if @str.len missing == 0 then
+        @mutableMap.set out k (CapUser cinfo.id)
+      else
+        recordTypeErrHelps ctx "TKY-EFF-003" sp
+          ("incomplete `handle` for capability `" ++ cinfo.name ++ "`: missing operation arm `" ++ cinfo.name ++ "." ++ missing ++ "`")
+          ["add a `| " ++ cinfo.name ++ "." ++ missing ++ " ... k -> ...` arm to handle all operations of `" ++ cinfo.name ++ "`"]
+    finalizeHandledCaps ctx handledOps handledCapInfos ks (i + 1) n sp out
+
+fn checkHandleArms :
+  CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty -> Ty ->
+  List @syn.HandleOpArm -> Int -> Int -> MutableMap String (MutableMap String Int) -> MutableMap String CapInfo -> EffectRow ->
+  EffectRow with { Mut }
+fn checkHandleArms ctx u curPkg imports locals resTy arms i n handledOps handledCapInfos accEff =
+  if i < 0 || i >= n || i >= @list.len arms then
+    accEff
+  else
+    let arm = @list.at arms i
+    let pid = resolvePkgId ctx curPkg imports arm.cap.alias arm.span
+    let nextEff =
+      if pid < 0 then accEff
+      else
+        let p = checkedPackage ctx pid
+        if not (@mutableMap.has p.caps arm.cap.name) then
+          let helps = @diag.didYouMeanHelps "" arm.cap.name (collectCapCandidates ctx curPkg imports arm.cap.alias)
+          let _ = recordTypeErrHelps ctx "TKY-TYPE-008" arm.span ("unknown capability `" ++ arm.cap.name ++ "` in handle") helps
+          accEff
+        else
+          let cinfo = @mutableMap.getOr p.caps arm.cap.name (dummyCap ())
+          let _ = checkNotPrivate ctx cinfo.vis (pid == curPkg) "capability" cinfo.name arm.span
+          let oidx = @map.getOr cinfo.opIndex arm.op (-1)
+          if oidx < 0 || oidx >= @list.len cinfo.opTys then
+            let helps = @diag.didYouMeanHelps "" arm.op cinfo.opNames
+            let _ = recordTypeErrHelps ctx "TKY-TYPE-008" arm.span ("unknown operation `" ++ arm.op ++ "` on capability `" ++ cinfo.name ++ "`") helps
+            accEff
+          else
+            let ck = capKey (CapUser cinfo.id)
+            let seenOps =
+              if @mutableMap.has handledOps ck then
+                @mutableMap.getOr handledOps ck (@mutableMap.new ())
+              else
+                let m = @mutableMap.new ()
+                let _ = @mutableMap.set handledOps ck m
+                m
+            let _ = @mutableMap.set seenOps arm.op 1
+            let _ = @mutableMap.set handledCapInfos ck cinfo
+            let opTy = instantiateParams u (@list.at cinfo.opTys oidx) (@mutableMap.new ())
+            let (okOp, opParams, opRet, _) = expectFnTy ctx u opTy arm.span
+            if not okOp then accEff
+            else if @list.len arm.params != @list.len opParams then
+              let _ = recordTypeErr ctx "TKY-TYPE-001" arm.span ("handle arm `" ++ cinfo.name ++ "." ++ arm.op ++ "` parameter count mismatch")
+              accEff
+            else
+              let _ =
+                if arm.kParam != "_" && countContUses arm.body arm.kParam > 1 then
+                  recordTypeErr ctx "TKY-EFF-004" arm.span ("one-shot continuation `" ++ arm.kParam ++ "` cannot be resumed more than once")
+                else
+                  ()
+              let armLocals = cloneLocals locals
+              let _ = bindNamedParams arm.params opParams 0 (@list.len arm.params) armLocals
+              let kTy = TFn [opRet] resTy (pureRow ())
+              let _ = if arm.kParam != "_" then @mutableMap.set armLocals arm.kParam kTy else ()
+              let (bt, beff) = checkExpr ctx u curPkg imports armLocals arm.body
+              let _ = unifyAt ctx u resTy bt (exprSpanOf arm.body)
+              unionRow accEff beff
+    checkHandleArms ctx u curPkg imports locals resTy arms (i + 1) n handledOps handledCapInfos nextEff

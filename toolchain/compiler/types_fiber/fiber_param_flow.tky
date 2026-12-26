@@ -1,0 +1,346 @@
+-- Interprocedural Fiber-spawn parameter flow analysis (compiler/types_fiber).
+
+fn intListHas : List Int -> Int -> Int -> Int -> Bool
+fn intListHas xs i n target =
+  if i < 0 || i >= n || i >= @list.len xs then false
+  else if @list.at xs i == target then true
+  else intListHas xs (i + 1) n target
+
+fn addUniqueInt : MutableArray Int -> Int -> Unit with { Mut }
+fn addUniqueInt arr v =
+  if intListHas (@mutableArray.toList arr) 0 (@mutableArray.len arr) v then ()
+  else @mutableArray.push arr v
+
+fn mergeIntLists : List Int -> List Int -> List Int with { Mut }
+fn mergeIntLists a b =
+  let out = @mutableArray.new ()
+  let _ = copyIntsUnique a 0 (@list.len a) out
+  let _ = copyIntsUnique b 0 (@list.len b) out
+  @mutableArray.toList out
+
+fn copyIntsUnique : List Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn copyIntsUnique xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = addUniqueInt out (@list.at xs i)
+    copyIntsUnique xs (i + 1) n out
+
+fn exprDependsOnParams : @syn.Expr -> MutableMap String (List Int) -> MutableMap String Int -> MutableArray Int -> Unit with { Mut }
+fn exprDependsOnParams e paramDeps bound out =
+  let fvs = @mutableArray.new ()
+  let _ = @types_ast.collectFreeVarsExpr e bound fvs
+  collectParamDepsFromFvs (@mutableArray.toList fvs) 0 (@mutableArray.len fvs) paramDeps out
+
+fn collectParamDepsFromFvs : List (String, @syn.Span) -> Int -> Int -> MutableMap String (List Int) -> MutableArray Int -> Unit with { Mut }
+fn collectParamDepsFromFvs fvs i n paramDeps out =
+  if i < 0 || i >= n || i >= @list.len fvs then ()
+  else
+    let (vname, _) = @list.at fvs i
+    let _ =
+      if @mutableMap.has paramDeps vname then
+        let ps = @mutableMap.getOr paramDeps vname []
+        copyIntsUnique ps 0 (@list.len ps) out
+      else ()
+    collectParamDepsFromFvs fvs (i + 1) n paramDeps out
+
+fn bindPatParamDeps : @syn.Pattern -> List Int -> MutableMap String (List Int) -> Unit with { Mut }
+fn bindPatParamDeps pat deps paramDeps =
+  if @list.len deps == 0 then ()
+  else
+    match pat with
+      | @syn.PatVar name _ ->
+        if name != "_" then @mutableMap.set paramDeps name deps else ()
+      | @syn.PatTuple elems _ -> bindPatListParamDeps elems 0 (@list.len elems) deps paramDeps
+      | @syn.PatCtor _ args _ -> bindPatListParamDeps args 0 (@list.len args) deps paramDeps
+      | @syn.PatRecord _ fields _ -> bindFieldPatParamDeps fields 0 (@list.len fields) deps paramDeps
+      | @syn.PatAnonRecord fields _ -> bindFieldPatParamDeps fields 0 (@list.len fields) deps paramDeps
+      | _ -> ()
+
+fn bindPatListParamDeps : List @syn.Pattern -> Int -> Int -> List Int -> MutableMap String (List Int) -> Unit with { Mut }
+fn bindPatListParamDeps ps i n deps paramDeps =
+  if i < 0 || i >= n || i >= @list.len ps then ()
+  else
+    let _ = bindPatParamDeps (@list.at ps i) deps paramDeps
+    bindPatListParamDeps ps (i + 1) n deps paramDeps
+
+fn bindFieldPatParamDeps : List @syn.FieldPat -> Int -> Int -> List Int -> MutableMap String (List Int) -> Unit with { Mut }
+fn bindFieldPatParamDeps fps i n deps paramDeps =
+  if i < 0 || i >= n || i >= @list.len fps then ()
+  else
+    let fp = @list.at fps i
+    let _ =
+      if fp.hasSub then bindPatParamDeps fp.sub deps paramDeps
+      else if fp.name != "_" then @mutableMap.set paramDeps fp.name deps
+      else ()
+    bindFieldPatParamDeps fps (i + 1) n deps paramDeps
+
+fn cloneParamDeps : MutableMap String (List Int) -> MutableMap String (List Int) with { Mut }
+fn cloneParamDeps m =
+  let out = @mutableMap.new ()
+  let ks = @mutableMap.keys m
+  let _ = copyParamDepsLoop m ks 0 (@list.len ks) out
+  out
+
+fn copyParamDepsLoop : MutableMap String (List Int) -> List String -> Int -> Int -> MutableMap String (List Int) -> Unit with { Mut }
+fn copyParamDepsLoop src ks i n dst =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let _ = @mutableMap.set dst k (@mutableMap.getOr src k [])
+    copyParamDepsLoop src ks (i + 1) n dst
+
+fn lookupCalleeFiberSpawnParamsCore : FiberHost -> Int -> MutableMap String Int -> MutableMap String (List Int) -> @syn.Expr -> List Int with { Mut }
+fn lookupCalleeFiberSpawnParamsCore h curPkg imports curPkgFsp callee =
+  match @types_ast.unwrapExprAnnOnly callee with
+    | @syn.EVar q ->
+      if @str.len q.alias > 0 && @types_num.isBuiltinAliasName q.alias then
+        @types_num.builtinFiberSpawnArgIndices q.alias q.name
+      else
+        let pid = fhResolvePkgOpt h curPkg imports q.alias
+        if pid == curPkg then
+          @mutableMap.getOr curPkgFsp q.name []
+        else
+          let (found, xs) = fhPkgFsp h pid q.name
+          if found then xs else []
+    | _ -> []
+
+fn markSpawnArgsLoop :
+  List @syn.Expr -> List Int -> Int -> Int -> MutableMap String (List Int) -> MutableArray Int -> Unit with { Mut }
+fn markSpawnArgsLoop args idxs i n paramDeps out =
+  if i < 0 || i >= n || i >= @list.len idxs then ()
+  else
+    let idx = @list.at idxs i
+    let _ =
+      if idx >= 0 && idx < @list.len args then
+        exprDependsOnParams (@list.at args idx) paramDeps (@mutableMap.new ()) out
+      else ()
+    markSpawnArgsLoop args idxs (i + 1) n paramDeps out
+
+fn scanExprFiberParamFlow :
+  FiberHost -> Int -> MutableMap String Int -> MutableMap String (List Int) ->
+  @syn.Expr -> MutableMap String (List Int) -> MutableArray Int -> Unit with { Mut }
+fn scanExprFiberParamFlow h curPkg imports curPkgFsp e paramDeps out =
+  match e with
+    | @syn.EApp callee args _ ->
+      let spawnIdxs = localSpawnIndicesCore h curPkg imports curPkgFsp paramDeps callee
+      let _ =
+        if @list.len spawnIdxs > 0 then
+          markSpawnArgsLoop args spawnIdxs 0 (@list.len spawnIdxs) paramDeps out
+        else ()
+      let _ = scanExprFiberParamFlow h curPkg imports curPkgFsp callee paramDeps out
+      scanExprsFiberParamFlow h curPkg imports curPkgFsp args 0 (@list.len args) paramDeps out
+    | @syn.EBlock stmts _ ->
+      let innerDeps = cloneParamDeps paramDeps
+      scanStmtsFiberParamFlow h curPkg imports curPkgFsp stmts 0 (@list.len stmts) innerDeps out
+    | @syn.ELam params body _ ->
+      let innerDeps = cloneParamDeps paramDeps
+      let _ = removeStrListDeps params 0 (@list.len params) innerDeps
+      scanExprFiberParamFlow h curPkg imports curPkgFsp body innerDeps out
+    | @syn.EIf c t f _ ->
+      let _ = scanExprFiberParamFlow h curPkg imports curPkgFsp c paramDeps out
+      let _ = scanExprFiberParamFlow h curPkg imports curPkgFsp t paramDeps out
+      scanExprFiberParamFlow h curPkg imports curPkgFsp f paramDeps out
+    | @syn.EMatch scrut arms _ ->
+      let _ = scanExprFiberParamFlow h curPkg imports curPkgFsp scrut paramDeps out
+      let scrutDepsVec = @mutableArray.new ()
+      let _ = exprDependsOnParams scrut paramDeps (@mutableMap.new ()) scrutDepsVec
+      let scrutDeps = @mutableArray.toList scrutDepsVec
+      scanArmsFiberParamFlow h curPkg imports curPkgFsp arms 0 (@list.len arms) scrutDeps paramDeps out
+    | @syn.ECatch inner arms _ ->
+      let _ = scanExprFiberParamFlow h curPkg imports curPkgFsp inner paramDeps out
+      scanArmsFiberParamFlow h curPkg imports curPkgFsp arms 0 (@list.len arms) [] paramDeps out
+    | @syn.ETuple elems _ -> scanExprsFiberParamFlow h curPkg imports curPkgFsp elems 0 (@list.len elems) paramDeps out
+    | @syn.EList elems _ -> scanExprsFiberParamFlow h curPkg imports curPkgFsp elems 0 (@list.len elems) paramDeps out
+    | @syn.ERecordLit _ fields _ -> scanFieldInitsFiberParamFlow h curPkg imports curPkgFsp fields 0 (@list.len fields) paramDeps out
+    | @syn.EAnonRecord fields _ -> scanFieldInitsFiberParamFlow h curPkg imports curPkgFsp fields 0 (@list.len fields) paramDeps out
+    | @syn.EAnn inner _ _ -> scanExprFiberParamFlow h curPkg imports curPkgFsp inner paramDeps out
+    | @syn.EField target _ _ -> scanExprFiberParamFlow h curPkg imports curPkgFsp target paramDeps out
+    | @syn.EUnary _ inner _ -> scanExprFiberParamFlow h curPkg imports curPkgFsp inner paramDeps out
+    | @syn.EBinary _ lhs rhs _ ->
+      let _ = scanExprFiberParamFlow h curPkg imports curPkgFsp lhs paramDeps out
+      scanExprFiberParamFlow h curPkg imports curPkgFsp rhs paramDeps out
+    | @syn.ERaise inner _ -> scanExprFiberParamFlow h curPkg imports curPkgFsp inner paramDeps out
+    | @syn.EProvide lay body _ ->
+      let _ = scanExprFiberParamFlow h curPkg imports curPkgFsp lay paramDeps out
+      scanExprFiberParamFlow h curPkg imports curPkgFsp body paramDeps out
+    | @syn.EProvideMerge base other _ ->
+      let _ = scanExprFiberParamFlow h curPkg imports curPkgFsp base paramDeps out
+      scanExprFiberParamFlow h curPkg imports curPkgFsp other paramDeps out
+    | @syn.EOpTable ops _ -> scanLayerOpsFiberParamFlow h curPkg imports curPkgFsp ops 0 (@list.len ops) paramDeps out
+    | @syn.EHandle body opArms hasRet _ retBody _ ->
+      let _ = scanExprFiberParamFlow h curPkg imports curPkgFsp body paramDeps out
+      let _ = scanHandleArmsFiberParamFlow h curPkg imports curPkgFsp opArms 0 (@list.len opArms) paramDeps out
+      if hasRet then scanExprFiberParamFlow h curPkg imports curPkgFsp retBody paramDeps out else ()
+    | _ -> ()
+
+fn removeStrListDeps : List String -> Int -> Int -> MutableMap String (List Int) -> Unit with { Mut }
+fn removeStrListDeps xs i n m =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = @mutableMap.remove m (@list.at xs i)
+    removeStrListDeps xs (i + 1) n m
+
+fn scanExprsFiberParamFlow :
+  FiberHost -> Int -> MutableMap String Int -> MutableMap String (List Int) ->
+  List @syn.Expr -> Int -> Int -> MutableMap String (List Int) -> MutableArray Int -> Unit with { Mut }
+fn scanExprsFiberParamFlow h curPkg imports curPkgFsp es i n paramDeps out =
+  if i < 0 || i >= n || i >= @list.len es then ()
+  else
+    let _ = scanExprFiberParamFlow h curPkg imports curPkgFsp (@list.at es i) paramDeps out
+    scanExprsFiberParamFlow h curPkg imports curPkgFsp es (i + 1) n paramDeps out
+
+fn scanFieldInitsFiberParamFlow :
+  FiberHost -> Int -> MutableMap String Int -> MutableMap String (List Int) ->
+  List @syn.FieldInit -> Int -> Int -> MutableMap String (List Int) -> MutableArray Int -> Unit with { Mut }
+fn scanFieldInitsFiberParamFlow h curPkg imports curPkgFsp fs i n paramDeps out =
+  if i < 0 || i >= n || i >= @list.len fs then ()
+  else
+    let _ = scanExprFiberParamFlow h curPkg imports curPkgFsp (@list.at fs i).value paramDeps out
+    scanFieldInitsFiberParamFlow h curPkg imports curPkgFsp fs (i + 1) n paramDeps out
+
+fn scanLayerOpsFiberParamFlow :
+  FiberHost -> Int -> MutableMap String Int -> MutableMap String (List Int) ->
+  List @syn.LayerOpDef -> Int -> Int -> MutableMap String (List Int) -> MutableArray Int -> Unit with { Mut }
+fn scanLayerOpsFiberParamFlow h curPkg imports curPkgFsp ops i n paramDeps out =
+  if i < 0 || i >= n || i >= @list.len ops then ()
+  else
+    let _ = scanExprFiberParamFlow h curPkg imports curPkgFsp (@list.at ops i).body paramDeps out
+    scanLayerOpsFiberParamFlow h curPkg imports curPkgFsp ops (i + 1) n paramDeps out
+
+fn scanStmtsFiberParamFlow :
+  FiberHost -> Int -> MutableMap String Int -> MutableMap String (List Int) ->
+  List @syn.Stmt -> Int -> Int -> MutableMap String (List Int) -> MutableArray Int -> Unit with { Mut }
+fn scanStmtsFiberParamFlow h curPkg imports curPkgFsp stmts i n paramDeps out =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let _ =
+      match @list.at stmts i with
+        | @syn.StmtLet pat val ->
+          let _ = scanExprFiberParamFlow h curPkg imports curPkgFsp val paramDeps out
+          let valDeps = @mutableArray.new ()
+          let _ = exprDependsOnParams val paramDeps (@mutableMap.new ()) valDeps
+          let _ = bindLocalSpawnCore h curPkg imports curPkgFsp paramDeps pat val
+          bindPatParamDeps pat (@mutableArray.toList valDeps) paramDeps
+        | @syn.StmtExpr e ->
+          scanExprFiberParamFlow h curPkg imports curPkgFsp e paramDeps out
+    scanStmtsFiberParamFlow h curPkg imports curPkgFsp stmts (i + 1) n paramDeps out
+
+fn scanArmsFiberParamFlow :
+  FiberHost -> Int -> MutableMap String Int -> MutableMap String (List Int) ->
+  List @syn.MatchArm -> Int -> Int -> List Int -> MutableMap String (List Int) -> MutableArray Int -> Unit with { Mut }
+fn scanArmsFiberParamFlow h curPkg imports curPkgFsp arms i n scrutDeps paramDeps out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let arm = @list.at arms i
+    let ad = cloneParamDeps paramDeps
+    let _ = bindPatParamDeps arm.pat scrutDeps ad
+    let _ = if arm.hasGuard then scanExprFiberParamFlow h curPkg imports curPkgFsp arm.guard ad out else ()
+    let _ = scanExprFiberParamFlow h curPkg imports curPkgFsp arm.body ad out
+    scanArmsFiberParamFlow h curPkg imports curPkgFsp arms (i + 1) n scrutDeps paramDeps out
+
+fn scanHandleArmsFiberParamFlow :
+  FiberHost -> Int -> MutableMap String Int -> MutableMap String (List Int) ->
+  List @syn.HandleOpArm -> Int -> Int -> MutableMap String (List Int) -> MutableArray Int -> Unit with { Mut }
+fn scanHandleArmsFiberParamFlow h curPkg imports curPkgFsp arms i n paramDeps out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let arm = @list.at arms i
+    let ad = cloneParamDeps paramDeps
+    let _ = removeStrListDeps arm.params 0 (@list.len arm.params) ad
+    let _ = @mutableMap.remove ad arm.kParam
+    let _ = scanExprFiberParamFlow h curPkg imports curPkgFsp arm.body ad out
+    scanHandleArmsFiberParamFlow h curPkg imports curPkgFsp arms (i + 1) n paramDeps out
+
+fn initFnParamDeps : List String -> Int -> Int -> MutableMap String (List Int) -> Unit with { Mut }
+fn initFnParamDeps params i n out =
+  if i < 0 || i >= n || i >= @list.len params then ()
+  else
+    let p = @list.at params i
+    let _ = if p != "_" then @mutableMap.set out p [i] else ()
+    initFnParamDeps params (i + 1) n out
+
+fn computePkgFiberSpawnPass :
+  FiberHost -> Int -> MutableMap String Int -> MutableMap String (List String, @syn.Expr) -> List String -> Int -> Int ->
+  MutableMap String (List Int) -> Bool -> Bool with { Mut }
+fn computePkgFiberSpawnPass h curPkg imports fns fKeys i n fsp changed =
+  if i < 0 || i >= n || i >= @list.len fKeys then changed
+  else
+    let fname = @list.at fKeys i
+    let (params, body) = @mutableMap.getOr fns fname ([], @syn.EUnit (@syn.Span { file = "", line = 0, col = 0 }))
+    let paramDeps = @mutableMap.new ()
+    let _ = initFnParamDeps params 0 (@list.len params) paramDeps
+    let found = @mutableArray.new ()
+    let _ = scanExprFiberParamFlow h curPkg imports fsp body paramDeps found
+    let prev = @mutableMap.getOr fsp fname []
+    let merged = mergeIntLists prev (@mutableArray.toList found)
+    let nextChanged =
+      if @list.len merged > @list.len prev then
+        let _ = @mutableMap.set fsp fname merged
+        true
+      else changed
+    computePkgFiberSpawnPass h curPkg imports fns fKeys (i + 1) n fsp nextChanged
+
+pub fn computePkgFiberSpawnFixedPointCore :
+  FiberHost -> Int -> MutableMap String Int -> MutableMap String (List String, @syn.Expr) -> List String ->
+  MutableMap String (List Int) -> Unit with { Mut }
+pub fn computePkgFiberSpawnFixedPointCore h curPkg imports fns fKeys fsp =
+  let changed = computePkgFiberSpawnPass h curPkg imports fns fKeys 0 (@list.len fKeys) fsp false
+  if changed then computePkgFiberSpawnFixedPointCore h curPkg imports fns fKeys fsp
+  else ()
+
+pub fn checkCallFiberSpawnArgsCore :
+  FiberHost -> Int -> MutableMap String Int -> MutableMap String (List Int) -> MutableMap String (List Int) ->
+  @syn.Expr -> List @syn.Expr -> List Int -> @syn.Span -> Unit with { Mut }
+pub fn checkCallFiberSpawnArgsCore h curPkg imports fsp localSpawn callee args argTys sp =
+  let idxs = localSpawnIndicesCore h curPkg imports fsp localSpawn callee
+  let label =
+    match @types_ast.unwrapExprAnnOnly callee with
+      | @syn.EVar q -> if @str.len q.alias > 0 then "@" ++ q.alias ++ "." ++ q.name else q.name
+      | _ -> "local function"
+  checkSpawnArgIndices h args argTys idxs 0 (@list.len idxs) sp label
+
+pub fn localSpawnIndicesCore : FiberHost -> Int -> MutableMap String Int -> MutableMap String (List Int) -> MutableMap String (List Int) -> @syn.Expr -> List Int with { Mut }
+pub fn localSpawnIndicesCore h pid imports fsp deps expr =
+  let e = @types_ast.unwrapExprAnnOnly expr
+  match e with
+    | @syn.EVar q ->
+      if q.alias == "" && @mutableMap.has deps ("#spawn:" ++ q.name) then @mutableMap.getOr deps ("#spawn:" ++ q.name) []
+      else lookupCalleeFiberSpawnParamsCore h pid imports fsp e
+    | @syn.ELam params body _ ->
+      let inner = @mutableMap.new ()
+      let _ = copySpawnAliases deps (@mutableMap.keys deps) 0 inner
+      let _ = initFnParamDeps params 0 (@list.len params) inner
+      let found = @mutableArray.new ()
+      let _ = scanExprFiberParamFlow h pid imports fsp body inner found
+      @mutableArray.toList found
+    | _ -> []
+
+pub fn bindLocalSpawnCore : FiberHost -> Int -> MutableMap String Int -> MutableMap String (List Int) -> MutableMap String (List Int) -> @syn.Pattern -> @syn.Expr -> Unit with { Mut }
+pub fn bindLocalSpawnCore h pid imports fsp deps pat value =
+  match pat with
+    | @syn.PatVar name _ ->
+      let indices = localSpawnIndicesCore h pid imports fsp deps value
+      if @list.len indices > 0 then @mutableMap.set deps ("#spawn:" ++ name) indices
+      else @mutableMap.remove deps ("#spawn:" ++ name)
+    | _ -> ()
+
+fn checkSpawnArgIndices :
+  FiberHost -> List @syn.Expr -> List Int ->
+  List Int -> Int -> Int -> @syn.Span -> String -> Unit with { Mut }
+fn checkSpawnArgIndices h args argTys idxs i n sp boundaryName =
+  if i < 0 || i >= n || i >= @list.len idxs then ()
+  else
+    let idx = @list.at idxs i
+    let _ =
+      if idx >= 0 && idx < @list.len args && idx < @list.len argTys then
+        checkFiberSpawnArgCore h (@list.at args idx) (@list.at argTys idx) sp boundaryName
+      else ()
+    checkSpawnArgIndices h args argTys idxs (i + 1) n sp boundaryName
+
+fn copySpawnAliases : MutableMap String (List Int) -> List String -> Int -> MutableMap String (List Int) -> Unit with { Mut }
+fn copySpawnAliases deps keys i out =
+  if i < 0 || i >= @list.len keys then ()
+  else
+    let key = @list.at keys i
+    let _ = if @str.startsWith key "#spawn:" then @mutableMap.set out key (@mutableMap.getOr deps key []) else ()
+    copySpawnAliases deps keys (i + 1) out

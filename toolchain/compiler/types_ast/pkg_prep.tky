@@ -1,0 +1,204 @@
+-- Pure package file preparation, parallel parsing, and DAG depth calculation.
+
+pub(all) record PrepInput {
+  id : Int,
+  files : List (String, String)
+}
+
+pub(all) record PrepOutput {
+  id : Int,
+  files : List (String, String),
+  decls : List @syn.Decl,
+  diagnostics : List @diag.Diagnostic,
+  broken : List String,
+  aliases : List String,
+  locals : List String
+}
+
+fn parseSnapshot : List (String, String) -> Int -> MutableArray @syn.Decl -> MutableArray @diag.Diagnostic -> MutableArray String -> Unit with { Mut }
+fn parseSnapshot files i decls diags broken =
+  if i < 0 || i >= @list.len files then ()
+  else
+    let (path, src) = @list.at files i
+    let pr = @syn.parseSourceRecoverWithFile path src
+    let _ = if @list.len pr.diagnostics > 0 then @mutableArray.push broken path else ()
+    let _ = appendSynDiags pr.diagnostics 0 (@list.len pr.diagnostics) diags
+    let _ = pushDecls pr.moduleFile.decls 0 (@list.len pr.moduleFile.decls) decls
+    parseSnapshot files (i + 1) decls diags broken
+
+fn indexVariants : List @syn.VariantDecl -> Int -> String -> MutableMap String String -> Unit with { Mut }
+fn indexVariants variants i name out =
+  if i < 0 || i >= @list.len variants then ()
+  else
+    let v = @list.at variants i
+    let _ = @mutableMap.set out v.name name
+    indexVariants variants (i + 1) name out
+
+pub fn indexConstructors : List @syn.Decl -> Int -> MutableMap String String -> Unit with { Mut }
+pub fn indexConstructors decls i out =
+  if i < 0 || i >= @list.len decls then ()
+  else
+    let _ =
+      match @list.at decls i with
+        | @syn.DeclType _ name _ variants _ _ _ -> indexVariants variants 0 name out
+        | _ -> ()
+    indexConstructors decls (i + 1) out
+
+pub fn preparePackageCore : PrepInput -> PrepOutput
+pub fn preparePackageCore input = prepareFromPrefixCore input None
+
+pub fn prepareFromPrefixCore : PrepInput -> Option PrepOutput -> PrepOutput
+pub fn prepareFromPrefixCore input prefix =
+  @mut.withLocalMut (\() ->
+    let (start, ds, diags, broken) =
+      match prefix with
+        | None -> (0, @mutableArray.new (), @mutableArray.new (), @mutableArray.new ())
+        | Some base ->
+          (@list.len base.files, @mutableArray.fromList base.decls, @mutableArray.fromList base.diagnostics, @mutableArray.fromList base.broken)
+    let _ = parseSnapshot input.files start ds diags broken
+    let decls = @mutableArray.toList ds
+    let ctors = @mutableMap.new ()
+    let aliases = @mutableMap.new ()
+    let locals = @mutableMap.new ()
+    let _ = indexConstructors decls 0 ctors
+    let _ = collectAllDeclRefs decls 0 (@list.len decls) ctors aliases locals
+    PrepOutput {
+      id = input.id, files = input.files, decls = decls, diagnostics = @mutableArray.toList diags,
+      broken = @mutableArray.toList broken, aliases = @mutableMap.keys aliases, locals = @mutableMap.keys locals
+    })
+
+pub fn sameFilePrefix : List (String, String) -> List (String, String) -> Int -> Bool
+pub fn sameFilePrefix a b i =
+  if @list.len a > @list.len b then false
+  else if i < 0 || i >= @list.len a || i >= @list.len b then true
+  else
+    let (path, src) = @list.at a i
+    let (otherPath, otherSrc) = @list.at b i
+    path == otherPath && src == otherSrc && sameFilePrefix a b (i + 1)
+
+pub fn prepareTestInputCore : Array PrepOutput -> PrepInput -> PrepOutput
+pub fn prepareTestInputCore previous input =
+  match @array.get previous input.id with
+    | Some prep ->
+      if prep.id != input.id || not (sameFilePrefix prep.files input.files 0) then preparePackageCore input
+      else if @list.len prep.files == @list.len input.files then prep
+      else prepareFromPrefixCore input (Some prep)
+    | None -> preparePackageCore input
+
+pub fn parseOneSnapshot : (String, String) -> @syn.ParseResult
+pub fn parseOneSnapshot pair =
+  @mut.withLocalMut (\() ->
+    let (path, src) = pair
+    @syn.parseSourceRecoverWithFile path src)
+
+fn flattenPkgFiles : List PrepInput -> Int -> MutableArray (String, String) -> MutableArray (Int, Int) -> Unit with { Mut }
+fn flattenPkgFiles inputs pIdx flat ranges =
+  if pIdx < 0 || pIdx >= @list.len inputs then ()
+  else
+    let inp = @list.at inputs pIdx
+    let start = @mutableArray.len flat
+    let _ = pushInputFiles inp.files 0 flat
+    let _ = @mutableArray.push ranges (start, @mutableArray.len flat)
+    flattenPkgFiles inputs (pIdx + 1) flat ranges
+
+fn pushInputFiles : List (String, String) -> Int -> MutableArray (String, String) -> Unit with { Mut }
+fn pushInputFiles files i flat =
+  if i < 0 || i >= @list.len files then ()
+  else
+    let _ = @mutableArray.push flat (@list.at files i)
+    pushInputFiles files (i + 1) flat
+
+fn parseFlatFilesSerial : Array (String, String) -> Int -> MutableArray @syn.ParseResult -> Array @syn.ParseResult with { Mut }
+fn parseFlatFilesSerial flat i out =
+  if i < 0 || i >= @array.len flat then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (parseOneSnapshot (@array.at flat i))
+    parseFlatFilesSerial flat (i + 1) out
+
+fn assemblePrepSlice :
+  Array (String, String) -> Array @syn.ParseResult -> Int -> Int ->
+  MutableArray @syn.Decl -> MutableArray @diag.Diagnostic -> MutableArray String -> Unit with { Mut }
+fn assemblePrepSlice flat parsed i endIdx decls diags broken =
+  if i < 0 || i >= endIdx || i >= @array.len flat || i >= @array.len parsed then ()
+  else
+    let (path, _) = @array.at flat i
+    let pr = @array.at parsed i
+    let _ = if @list.len pr.diagnostics > 0 then @mutableArray.push broken path else ()
+    let _ = appendSynDiags pr.diagnostics 0 (@list.len pr.diagnostics) diags
+    let _ = pushDecls pr.moduleFile.decls 0 (@list.len pr.moduleFile.decls) decls
+    assemblePrepSlice flat parsed (i + 1) endIdx decls diags broken
+
+fn assemblePkgPreps :
+  Array PrepInput -> Array (String, String) -> Array @syn.ParseResult -> Array (Int, Int) -> Int ->
+  MutableArray PrepOutput -> Array PrepOutput with { Mut }
+fn assemblePkgPreps inputs flat parsed ranges i out =
+  if i < 0 || i >= @array.len inputs || i >= @array.len ranges then @mutableArray.toArray out
+  else
+    let inp = @array.at inputs i
+    let (start, endIdx) = @array.at ranges i
+    let prep = @mut.withLocalMut (\() ->
+      let ds = @mutableArray.new ()
+      let diags = @mutableArray.new ()
+      let broken = @mutableArray.new ()
+      let _ = assemblePrepSlice flat parsed start endIdx ds diags broken
+      let decls = @mutableArray.toList ds
+      let ctors = @mutableMap.new ()
+      let aliases = @mutableMap.new ()
+      let locals = @mutableMap.new ()
+      let _ = indexConstructors decls 0 ctors
+      let _ = collectAllDeclRefs decls 0 (@list.len decls) ctors aliases locals
+      PrepOutput {
+        id = inp.id,
+        files = inp.files,
+        decls = decls,
+        diagnostics = @mutableArray.toList diags,
+        broken = @mutableArray.toList broken,
+        aliases = @mutableMap.keys aliases,
+        locals = @mutableMap.keys locals
+      })
+    let _ = @mutableArray.push out prep
+    assemblePkgPreps inputs flat parsed ranges (i + 1) out
+
+pub fn preparePackageFilesParallelCore : List PrepInput -> Array PrepOutput with { Mut, Async }
+pub fn preparePackageFilesParallelCore inputs =
+  let flatVec = @mutableArray.new ()
+  let rangesVec = @mutableArray.new ()
+  let _ = flattenPkgFiles inputs 0 flatVec rangesVec
+  let flat = @mutableArray.toArray flatVec
+  let parsed =
+    if @array.len flat >= 2 && @parallelism.jobs () > 1 then
+      @parallelism.map (\pair -> parseOneSnapshot pair) flat
+    else
+      parseFlatFilesSerial flat 0 (@mutableArray.new ())
+  assemblePkgPreps (@array.fromList inputs) flat parsed (@mutableArray.toArray rangesVec) 0 (@mutableArray.new ())
+
+pub fn countDeclIdsCore : List @syn.Decl -> (Int, Int)
+pub fn countDeclIdsCore decls =
+  countDeclIdsLoop decls 0 0 0
+
+fn countDeclIdsLoop : List @syn.Decl -> Int -> Int -> Int -> (Int, Int)
+fn countDeclIdsLoop decls i errs caps =
+  if i < 0 || i >= @list.len decls then (errs, caps)
+  else
+    match @list.at decls i with
+      | @syn.DeclError _ _ _ _ -> countDeclIdsLoop decls (i + 1) (errs + 1) caps
+      | @syn.DeclCap _ _ _ _ -> countDeclIdsLoop decls (i + 1) errs (caps + 1)
+      | _ -> countDeclIdsLoop decls (i + 1) errs caps
+
+pub fn computePkgDepDepths : List @pkg.PackageInfo -> List (Map String Int) -> (Array Int, Int) with { Mut }
+pub fn computePkgDepDepths pkgs allImports =
+  let n = @list.len pkgs
+  let depths = @mutableMap.new ()
+  let out = @mutableArray.new ()
+  let maxD = computeDepDepthsLoop allImports 0 n depths out 0
+  (@mutableArray.toArray out, maxD)
+
+fn computeDepDepthsLoop : List (Map String Int) -> Int -> Int -> MutableMap Int Int -> MutableArray Int -> Int -> Int with { Mut }
+fn computeDepDepthsLoop allImports i n depths out maxD =
+  if i < 0 || i >= n || i >= @list.len allImports then maxD
+  else
+    let imps = @list.at allImports i
+    let d = @list.fold (\acc k -> maxIntVal acc (@mutableMap.getOr depths (@map.getOr imps k (-1)) (-1) + 1)) 0 (@map.keys imps)
+    let _ = @mutableMap.set depths i d
+    let _ = @mutableArray.push out d
+    computeDepDepthsLoop allImports (i + 1) n depths out (maxIntVal maxD d)
