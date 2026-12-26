@@ -623,3 +623,88 @@ test "tsan_hybrid: 1024+ stackless fibers, work-stealing, timer/deferred/queue, 
     try std.testing.expectEqual(@as(c_int, 0), exit_rc);
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+// Track A: Flat unboxed Array Int / Float shared promotion + concurrent COW
+// ============================================================================
+fn readAndCowFlat(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    captures: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const arr_i = captures.?[0];
+    const arr_f = captures.?[1];
+    std.debug.assert(abi.objMeta(arr_i.payload.obj.?).shared == abi.SHARED_ATOMIC);
+    std.debug.assert(abi.objMeta(arr_f.payload.obj.?).shared == abi.SHARED_ATOMIC);
+    std.debug.assert(arr_i.payload.obj.?.tag == abi.TKY_ARRAY_LAYOUT_I64);
+    std.debug.assert(arr_f.payload.obj.?.tag == abi.TKY_ARRAY_LAYOUT_F64);
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        const ei = collections.tky_array_get(arr_i, 1);
+        std.debug.assert(ei.payload.i64_val == 20);
+        const ef = collections.tky_array_unsafe_get(arr_f, 2);
+        std.debug.assert(ef.payload.f64_val == 3.5);
+        const ci = collections.tky_array_push_i64(arr_i, @intCast(i));
+        std.debug.assert(ci.payload.obj != arr_i.payload.obj);
+        std.debug.assert(ci.payload.obj.?.tag == abi.TKY_ARRAY_LAYOUT_I64);
+        std.debug.assert(collections.tky_array_len(ci) == 4);
+        rc.release(ci);
+        const cf_opt = collections.tky_array_set_f64(arr_f, 0, 9.25);
+        const cf = rc.tky_box_get(cf_opt, 0);
+        std.debug.assert(cf.payload.obj != arr_f.payload.obj);
+        std.debug.assert(cf.payload.obj.?.tag == abi.TKY_ARRAY_LAYOUT_F64);
+        rc.release(cf);
+        rc.release(cf_opt);
+        if (i % 8 == 0) {
+            const st = fiber.tky_fiber_yield_now(ctx.?);
+            std.debug.assert(st == abi.TKY_DONE_OK);
+        }
+    }
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn flatTsanMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    const mi = collections.tky_mut_array_new_i64();
+    const mi_v: *abi.TkyVec = @ptrCast(@alignCast(mi.payload.obj.?));
+    collections.tky_mut_array_push_i64_slow(mi_v, 10);
+    collections.tky_mut_array_push_i64_slow(mi_v, 20);
+    collections.tky_mut_array_push_i64_slow(mi_v, 30);
+    const fi = collections.tky_mut_array_to_array(mi);
+    std.debug.assert(fi.payload.obj == mi.payload.obj);
+    rc.release(mi);
+
+    const mf = collections.tky_mut_array_new_f64();
+    const mf_v: *abi.TkyVec = @ptrCast(@alignCast(mf.payload.obj.?));
+    collections.tky_mut_array_push_f64_slow(mf_v, 1.5);
+    collections.tky_mut_array_push_f64_slow(mf_v, 2.5);
+    collections.tky_mut_array_push_f64_slow(mf_v, 3.5);
+    const ff = collections.tky_mut_array_to_array(mf);
+    std.debug.assert(ff.payload.obj == mf.payload.obj);
+    rc.release(mf);
+
+    var workers: [24]abi.TkyVal = undefined;
+    for (&workers) |*w| {
+        const caps = [_]abi.TkyVal{ fi, ff };
+        w.* = rc.tky_closure_new(readAndCowFlat, 2, &caps);
+    }
+    rc.release(fi);
+    rc.release(ff);
+    const list = rc.tky_list_new(24, &workers);
+    for (workers) |w| rc.release(w);
+    const status = fiber.tky_fiber_all(ctx.?, env, list, out.?);
+    rc.release(list);
+    return status;
+}
+
+test "tsan_flat_array: 24 fibers reading and COW-cloning frozen flat i64/f64 arrays across 6 workers" {
+    _ = c.pthread_mutex_lock(&g_tsan_mu);
+    defer _ = c.pthread_mutex_unlock(&g_tsan_mu);
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "6", 1);
+    const exit_rc = fiber.tky_runtime_run(flatTsanMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}

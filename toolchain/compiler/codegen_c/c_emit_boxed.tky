@@ -69,6 +69,7 @@ fn emitCatchStmt e ind tryBody tryVal errLocal arms dst =
     tsDecls = e.tsDecls, swiftDecls = e.swiftDecls, kotlinDecls = e.kotlinDecls,
     fastFns = e.fastFns, fnAbis = e.fnAbis, closureAbis = e.closureAbis,
     directClosSym = e.directClosSym, directClosCaps = e.directClosCaps,
+    escMeta = e.escMeta,
     fnSym = e.fnSym, paramCount = e.paramCount, usedTailLoop = e.usedTailLoop,
     simdMap = e.simdMap, rcState = e.rcState, cleanupState = e.cleanupState,
     tailResetState = e.tailResetState, lits = e.lits, hasTailReset = e.hasTailReset,
@@ -290,12 +291,16 @@ fn emitStmt e stmt ind =
               else "captures[" ++ @int.toString idx ++ "]"
             wl e.out (ind ++ "sv_" ++ dk ++ " = " ++ convertSimdFromValC cn sty ++ ";")
       else
+        let elided = (not e.isCoro) && @mir_facts.isElidedRcLocal e.escMeta dst
         match place with
           | @mir.PLocal id ->
             let sk = @int.toString id
             if @mutableMap.has e.simdMap sk then
               let sty = @mutableMap.getOr e.simdMap sk (@simd_opt.mkSimdTy @simd_opt.SeI64 2)
               emitSetLocal e ind dst (convertSimdToValC ("sv_" ++ sk) sty)
+            else if elided then
+              let _ = wl e.out (ind ++ cLocName e.scalarLocals dst ++ " = " ++ cLocName e.scalarLocals id ++ ";")
+              cRcSet e.rcState dst (cRcNonObj ())
             else
               emitCopySlowLocal e ind dst id
           | @mir.PParam idx ->
@@ -306,20 +311,24 @@ fn emitStmt e stmt ind =
                   if sl >= 0 then "tky_retain(f->slots[" ++ @int.toString sl ++ "])" else "tky_unit()"
                 else "tky_unit()"
               emitSetLocal e ind dst expr
-            else if e.isClosure then
-              emitSetLocal e ind dst ("tky_retain(argv[" ++ @int.toString idx ++ "])")
-            else if e.hasTailReset && @mutableMap.has e.moveParamDsts dk then
-              let pn = "arg_" ++ @int.toString idx
-              let dn = cLocName e.scalarLocals dst
-              let rel = if cRcGet e.rcState dst == 2 then "tky_release(" ++ dn ++ "); " else ""
-              let _ = wl e.out (ind ++ "if (_tky_tail_owned) {")
-              let _ = wl e.out (ind ++ "    TkyVal _nv = " ++ pn ++ "; " ++ pn ++ " = tky_unit(); " ++ rel ++ dn ++ " = _nv;")
-              let _ = wl e.out (ind ++ "} else {")
-              let _ = wl e.out (ind ++ "    TkyVal _nv = tky_retain(" ++ pn ++ "); " ++ rel ++ dn ++ " = _nv;")
-              let _ = wl e.out (ind ++ "}")
-              cRcSet e.rcState dst (cRcMayObj ())
             else
-              emitSetLocal e ind dst ("tky_retain(arg_" ++ @int.toString idx ++ ")")
+              let pn = if e.isClosure then "argv[" ++ @int.toString idx ++ "]" else "arg_" ++ @int.toString idx
+              if elided then
+                let _ = wl e.out (ind ++ cLocName e.scalarLocals dst ++ " = " ++ pn ++ ";")
+                cRcSet e.rcState dst (cRcNonObj ())
+              else if e.isClosure then
+                emitSetLocal e ind dst ("tky_retain(" ++ pn ++ ")")
+              else if e.hasTailReset && @mutableMap.has e.moveParamDsts dk then
+                let dn = cLocName e.scalarLocals dst
+                let rel = if cRcGet e.rcState dst == 2 then "tky_release(" ++ dn ++ "); " else ""
+                let _ = wl e.out (ind ++ "if (_tky_tail_owned) {")
+                let _ = wl e.out (ind ++ "    TkyVal _nv = " ++ pn ++ "; " ++ pn ++ " = tky_unit(); " ++ rel ++ dn ++ " = _nv;")
+                let _ = wl e.out (ind ++ "} else {")
+                let _ = wl e.out (ind ++ "    TkyVal _nv = tky_retain(" ++ pn ++ "); " ++ rel ++ dn ++ " = _nv;")
+                let _ = wl e.out (ind ++ "}")
+                cRcSet e.rcState dst (cRcMayObj ())
+              else
+                emitSetLocal e ind dst ("tky_retain(" ++ pn ++ ")")
           | @mir.PCapture idx ->
             if e.isCoro then
               let expr =
@@ -329,9 +338,11 @@ fn emitStmt e stmt ind =
                 else "tky_unit()"
               emitSetLocal e ind dst expr
             else
-              emitSetLocal e ind dst ("tky_retain(captures[" ++ @int.toString idx ++ "])")
+              let cn = "captures[" ++ @int.toString idx ++ "]"
+              emitSetLocal e ind dst (if elided then cn else "tky_retain(" ++ cn ++ ")")
     | @mir.MRelease id ->
       if @mutableMap.has e.directClosSym id then ()
+      else if (not e.isCoro) && (@mir_facts.hasStackBox e.escMeta id || @mir_facts.isElidedRcLocal e.escMeta id) then ()
       else
         let s = @int.toString id
         if @mutableMap.has e.simdMap s then ()
@@ -443,11 +454,21 @@ fn emitStripMinedLoopC e ind idxL startL endL step chunk body =
 
 fn emitMakeBoxStmt : CEmitter -> String -> Int -> Int -> Int -> List Int -> Unit with { Mut }
 fn emitMakeBoxStmt e ind dst kind tag fields =
-  let kindC =
-    if kind == 2 then "TKY_OBJ_RECORD"
-    else if kind == 3 then "TKY_OBJ_ADT"
-    else if kind == 4 then "TKY_OBJ_TUPLE"
-    else "TKY_OBJ_ERROR"
+  if e.isCoro then
+    emitHeapMakeBoxStmt e ind dst kind tag fields
+  else
+    match @mir_facts.findStackBox e.escMeta dst with
+      | Some spec ->
+        if spec.kind == kind && spec.tag == tag && spec.fieldCount == @list.len fields then
+          emitStackBoxInitBoxedC e ind spec dst kind tag fields
+        else
+          emitHeapMakeBoxStmt e ind dst kind tag fields
+      | None ->
+        emitHeapMakeBoxStmt e ind dst kind tag fields
+
+fn emitHeapMakeBoxStmt : CEmitter -> String -> Int -> Int -> Int -> List Int -> Unit with { Mut }
+fn emitHeapMakeBoxStmt e ind dst kind tag fields =
+  let kindC = flatBoxKindC kind
   let nf = @list.len fields
   if nf == 0 then
     if kind == 3 && tag >= 0 && tag < 64 then
@@ -592,12 +613,14 @@ fn cValTyRcKind vt =
   match vt with
     | @mir.MvObj -> cRcMayObj ()
     | @mir.MvVal -> cRcMayObj ()
+    | @mir.MvOptInt -> cRcMayObj ()
+    | @mir.MvFlatBox _ _ -> cRcMayObj ()
     | @mir.MvSimd _ -> cRcMayObj ()
     | _ -> cRcNonObj ()
 
 fn emitCallDirectStmt : CEmitter -> String -> Int -> String -> List Int -> String -> Unit with { Mut }
 fn emitCallDirectStmt e ind dst sym args envVar =
-  if @str.len envVar == 0 && @mutableMap.has e.fastFns sym then
+  if @str.len envVar == 0 && @mutableMap.has e.fastFns sym && not (e.coroEnabled && @mutableMap.has e.coroPlan.coroFns sym) then
     let fm = @mutableMap.getOr e.fastFns sym (dummyFastMetaC ())
     let argStr = formatFastCallArgsFromVals e.scalarLocals e.simdMap args fm.paramTys 0 (@list.len args) fm.needsCtx (@mutableBuffer.new ())
     let callExpr = sym ++ "_fast(" ++ formatFastCallArgListC fm.needsCtx argStr ++ ")"
@@ -823,21 +846,23 @@ fn emitPathSteps e path i n ind =
 
 fn emitBuiltinUnchecked : CEmitter -> String -> Int -> String -> List Int -> String -> Unit with { Mut }
 fn emitBuiltinUnchecked e ind dst name args ep =
-  let k = cBuiltinRetRcState name
-  match name with
-    | "slab.unsafeGet" -> emitSetLocalKind e ind dst ("tky_int(tky_slab_get_unchecked(" ++ argV e args 0 ++ ", " ++ argV e args 1 ++ ".i64))") k
-    | "mutableBuffer.unsafeByteAt" -> emitSetLocalKind e ind dst ("tky_int(tky_mut_buf_byte_at_unchecked(" ++ argV e args 0 ++ ", " ++ argV e args 1 ++ ".i64))") k
-    | "mutableBuffer.unsafeSetByte" ->
-      let _ = wl e.out (ind ++ "tky_mut_buf_set_byte_unchecked(" ++ argV e args 0 ++ ", " ++ argV e args 1 ++ ".i64, " ++ argV e args 2 ++ ".i64);")
-      emitSetLocalUnit e ind dst
-    | "str.unsafeByteAt" -> emitSetLocalKind e ind dst ("tky_int(tky_str_byte_at_unchecked(" ++ argV e args 0 ++ ", " ++ argV e args 1 ++ ".i64))") k
-    | "array.unsafeGet" -> emitSetLocalKind e ind dst ("tky_array_get_unchecked(" ++ argV e args 0 ++ ", " ++ argV e args 1 ++ ".i64)") k
-    | "list.unsafeGet" -> emitSetLocalKind e ind dst ("tky_list_get_unchecked(" ++ argV e args 0 ++ ", " ++ argV e args 1 ++ ".i64)") k
-    | "mutableArray.unsafeGet" -> emitSetLocalKind e ind dst ("tky_mut_array_get_unchecked(" ++ argV e args 0 ++ ", " ++ argV e args 1 ++ ".i64)") k
-    | "mutableArray.unsafeSet" ->
-      let _ = wl e.out (ind ++ "tky_mut_array_set_unchecked(" ++ argV e args 0 ++ ", " ++ argV e args 1 ++ ".i64, " ++ argV e args 2 ++ ");")
-      emitSetLocalUnit e ind dst
-    | _ -> emitBuiltin e ind dst name args ep
+  if emitBoxedFlatArrayBuiltinC e ind dst name args true then ()
+  else
+    let k = cBuiltinRetRcState name
+    match name with
+      | "slab.unsafeGet" -> emitSetLocalKind e ind dst ("tky_int(tky_slab_get_unchecked(" ++ argV e args 0 ++ ", " ++ argV e args 1 ++ ".i64))") k
+      | "mutableBuffer.unsafeByteAt" -> emitSetLocalKind e ind dst ("tky_int(tky_mut_buf_byte_at_unchecked(" ++ argV e args 0 ++ ", " ++ argV e args 1 ++ ".i64))") k
+      | "mutableBuffer.unsafeSetByte" ->
+        let _ = wl e.out (ind ++ "tky_mut_buf_set_byte_unchecked(" ++ argV e args 0 ++ ", " ++ argV e args 1 ++ ".i64, " ++ argV e args 2 ++ ".i64);")
+        emitSetLocalUnit e ind dst
+      | "str.unsafeByteAt" -> emitSetLocalKind e ind dst ("tky_int(tky_str_byte_at_unchecked(" ++ argV e args 0 ++ ", " ++ argV e args 1 ++ ".i64))") k
+      | "array.unsafeGet" -> emitSetLocalKind e ind dst ("tky_array_get_unchecked(" ++ argV e args 0 ++ ", " ++ argV e args 1 ++ ".i64)") k
+      | "list.unsafeGet" -> emitSetLocalKind e ind dst ("tky_list_get_unchecked(" ++ argV e args 0 ++ ", " ++ argV e args 1 ++ ".i64)") k
+      | "mutableArray.unsafeGet" -> emitSetLocalKind e ind dst ("tky_mut_array_get_unchecked(" ++ argV e args 0 ++ ", " ++ argV e args 1 ++ ".i64)") k
+      | "mutableArray.unsafeSet" ->
+        let _ = wl e.out (ind ++ "tky_mut_array_set_unchecked(" ++ argV e args 0 ++ ", " ++ argV e args 1 ++ ".i64, " ++ argV e args 2 ++ ");")
+        emitSetLocalUnit e ind dst
+      | _ -> emitBuiltin e ind dst name args ep
 
 fn argV : CEmitter -> List Int -> Int -> String
 fn argV e args i = cLocName e.scalarLocals (mirListItem args i)
@@ -845,6 +870,7 @@ fn argV e args i = cLocName e.scalarLocals (mirListItem args i)
 fn emitBuiltin : CEmitter -> String -> Int -> String -> List Int -> String -> Unit with { Mut }
 fn emitBuiltin e ind dst name args ep =
   if emitBuiltinNumC e ind dst name args then ()
+  else if emitBoxedFlatArrayBuiltinC e ind dst name args false then ()
   else if @str.startsWith name "str." then
     emitBuiltinStr e ind dst name args
   else if @str.startsWith name "array." || @str.startsWith name "imap." || @str.startsWith name "set." then

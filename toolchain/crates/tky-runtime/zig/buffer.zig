@@ -675,9 +675,9 @@ pub export fn tky_simd_from_array(arr: abi.TkyVal, elem: u8, lanes: u16, out_byt
         rc.stderrPrint("tky_rt: simd.fromArray expected at least {d} elements, got {d}\n", .{ lanes, v.len });
         std.c.abort();
     }
-    const data = v.data orelse return;
+    if (v.data == null) return;
     for (0..lanes) |i| {
-        simdWriteLane(out, elem, @intCast(i), data[i]);
+        simdWriteLane(out, elem, @intCast(i), collections.vecBorrowVal(v, i));
     }
 }
 

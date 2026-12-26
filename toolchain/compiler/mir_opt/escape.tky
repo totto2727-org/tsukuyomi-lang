@@ -1,0 +1,979 @@
+-- Fail-closed intraprocedural and interprocedural escape analysis for MIR.
+
+record BoxDef {
+  localId : Int,
+  kind : Int,
+  tag : Int,
+  fields : List Int,
+  topLevel : Bool
+}
+
+record DirectCallSite {
+  sym : String,
+  args : List Int,
+  envVar : String
+}
+
+record FnEscState {
+  symbol : String,
+  isClosure : Bool,
+  paramCount : Int,
+  localsCount : Int,
+  defCount : MutableArray Int,
+  boxDefs : MutableMap String BoxDef,
+  flowEdges : MutableArray (Int, Int),
+  paramLinks : MutableArray (Int, Int),
+  escaped : MutableArray Bool,
+  hasCatch : Ref,
+  hasRaise : Ref,
+  hasStripLoop : Ref,
+  hasSelfCall : Ref,
+  hasForeignOrClosCall : Ref,
+  hasSuspendingBuiltin : Ref,
+  callSites : MutableArray DirectCallSite,
+  nonEscapingParams : MutableArray Bool
+}
+
+fn emptyBoxDef : Unit -> BoxDef
+fn emptyBoxDef () = BoxDef { localId = -1, kind = 0, tag = 0, fields = [], topLevel = false }
+
+fn emptyFastMeta : String -> @mir.MirFnFastMeta
+fn emptyFastMeta sym =
+  @mir.MirFnFastMeta {
+    fallible = false,
+    needsCtx = true,
+    symbol = sym,
+    paramTys = [],
+    retTy = @mir.MvVal,
+    localTys = [],
+    invariantObjParams = [],
+    borrowedParam = []
+  }
+
+fn emptyEscState : Unit -> FnEscState with { Mut }
+fn emptyEscState () =
+  FnEscState {
+    symbol = "",
+    isClosure = false,
+    paramCount = 0,
+    localsCount = 0,
+    defCount = @mutableArray.new (),
+    boxDefs = @mutableMap.new (),
+    flowEdges = @mutableArray.new (),
+    paramLinks = @mutableArray.new (),
+    escaped = @mutableArray.new (),
+    hasCatch = @ref.new 0,
+    hasRaise = @ref.new 0,
+    hasStripLoop = @ref.new 0,
+    hasSelfCall = @ref.new 0,
+    hasForeignOrClosCall = @ref.new 0,
+    hasSuspendingBuiltin = @ref.new 0,
+    callSites = @mutableArray.new (),
+    nonEscapingParams = @mutableArray.new ()
+  }
+
+fn valTyCode : @mir.MirValTy -> Int
+fn valTyCode vt =
+  match vt with
+    | @mir.MvInt -> 1
+    | @mir.MvBool -> 2
+    | @mir.MvUnit -> 3
+    | @mir.MvObj -> 4
+    | @mir.MvVal -> 5
+    | @mir.MvI8 -> 6
+    | @mir.MvI16 -> 7
+    | @mir.MvI32 -> 8
+    | @mir.MvU8 -> 9
+    | @mir.MvU16 -> 10
+    | @mir.MvU32 -> 11
+    | @mir.MvU64 -> 12
+    | @mir.MvF32 -> 13
+    | @mir.MvF64 -> 14
+    | @mir.MvOptInt -> 15
+    | @mir.MvFlatBox _ _ -> 100000
+    | @mir.MvSimd _ -> 1000
+
+fn isAlreadyUnboxedValTy : @mir.MirValTy -> Bool
+fn isAlreadyUnboxedValTy vt =
+  match vt with
+    | @mir.MvOptInt -> true
+    | @mir.MvFlatBox _ _ -> true
+    | _ -> false
+
+fn bumpDefArr : MutableArray Int -> Int -> Unit with { Mut }
+fn bumpDefArr defs id =
+  if id >= 0 && id < @mutableArray.len defs then
+    @mutableArray.setAt defs id (@mutableArray.at defs id + 1)
+  else ()
+
+fn bumpDef : FnEscState -> Int -> Unit with { Mut }
+fn bumpDef st id = bumpDefArr st.defCount id
+
+fn markBad : MutableArray Bool -> Int -> Unit with { Mut }
+fn markBad bad id =
+  if id >= 0 && id < @mutableArray.len bad then
+    @mutableArray.setAt bad id true
+  else ()
+
+fn markBadList : MutableArray Bool -> List Int -> Int -> Int -> Unit with { Mut }
+fn markBadList bad xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = markBad bad (@list.at xs i)
+    markBadList bad xs (i + 1) n
+
+fn markBadForeign : MutableArray Bool -> List @mir.MirForeignArg -> Int -> Int -> Unit with { Mut }
+fn markBadForeign bad xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = markBad bad (@list.at xs i).local
+    markBadForeign bad xs (i + 1) n
+
+fn simpleStmtDst : @mir.MirStmt -> Int
+fn simpleStmtDst s =
+  match s with
+    | @mir.MAssignCopy dst _ -> dst
+    | @mir.MConstInt dst _ -> dst
+    | @mir.MConstNum dst _ _ -> dst
+    | @mir.MNumUnary dst _ _ _ -> dst
+    | @mir.MNumBinary dst _ _ _ _ -> dst
+    | @mir.MNumCast dst _ _ _ -> dst
+    | @mir.MConstBool dst _ -> dst
+    | @mir.MConstStr dst _ -> dst
+    | @mir.MConstUnit dst -> dst
+    | @mir.MUnary dst _ _ -> dst
+    | @mir.MBinary dst _ _ _ -> dst
+    | @mir.MBinarySafe dst _ _ _ -> dst
+    | @mir.MMakeBox dst _ _ _ -> dst
+    | @mir.MBoxGet dst _ _ -> dst
+    | @mir.MBoxTag dst _ -> dst
+    | @mir.MMakeList dst _ -> dst
+    | @mir.MMakeClosure dst _ _ -> dst
+    | @mir.MCallDirect dst _ _ _ -> dst
+    | @mir.MCallClosure dst _ _ _ -> dst
+    | @mir.MCallBuiltin dst _ _ _ -> dst
+    | @mir.MCallBuiltinUnchecked dst _ _ _ -> dst
+    | @mir.MCallForeign dst _ _ _ -> dst
+    | @mir.MCallForeignTs dst _ _ _ _ -> dst
+    | @mir.MCallForeignSwift dst _ _ _ _ -> dst
+    | @mir.MCallForeignKotlin dst _ _ _ _ -> dst
+    | @mir.MCallForeignWasm dst _ _ _ -> dst
+    | @mir.MCapGetOp dst _ _ _ -> dst
+    | @mir.MMakeLayerSingle dst _ _ -> dst
+    | @mir.MMakeLayerEffect dst _ _ -> dst
+    | @mir.MMakeLayerScoped dst _ _ _ _ -> dst
+    | @mir.MLayerMerge dst _ _ -> dst
+    | @mir.MSimdSplat dst _ _ -> dst
+    | @mir.MSimdZero dst _ -> dst
+    | @mir.MSimdFromLanes dst _ _ -> dst
+    | @mir.MSimdFromArray dst _ _ -> dst
+    | @mir.MSimdFromList dst _ _ -> dst
+    | @mir.MSimdToArray dst _ _ -> dst
+    | @mir.MSimdUnary dst _ _ _ -> dst
+    | @mir.MSimdBinary dst _ _ _ _ -> dst
+    | @mir.MSimdFma dst _ _ _ _ -> dst
+    | @mir.MSimdShift dst _ _ _ _ -> dst
+    | @mir.MSimdBitselect dst _ _ _ _ -> dst
+    | @mir.MSimdCmp dst _ _ _ _ -> dst
+    | @mir.MSimdTest dst _ _ _ -> dst
+    | @mir.MSimdShuffle dst _ _ _ _ -> dst
+    | @mir.MSimdLoad dst _ _ _ _ _ -> dst
+    | @mir.MSimdStoreSlab dst _ _ _ _ _ -> dst
+    | @mir.MSimdExtractLane dst _ _ _ -> dst
+    | @mir.MSimdExtractLaneDyn dst _ _ _ -> dst
+    | @mir.MSimdInsertLane dst _ _ _ _ -> dst
+    | @mir.MSimdInsertLaneDyn dst _ _ _ _ -> dst
+    | @mir.MSimdReduce dst _ _ _ _ -> dst
+    | @mir.MSimdConvert dst _ _ _ _ _ -> dst
+    | @mir.MSimdBox dst _ _ -> dst
+    | @mir.MSimdUnbox dst _ _ -> dst
+    | _ -> -1
+
+fn markBadSimpleStmt : MutableArray Bool -> @mir.MirStmt -> Unit with { Mut }
+fn markBadSimpleStmt bad s =
+  match s with
+    | @mir.MAssignCopy _ place ->
+      match place with
+        | @mir.PLocal src -> markBad bad src
+        | _ -> ()
+    | @mir.MNumUnary _ _ _ x -> markBad bad x
+    | @mir.MNumBinary _ _ _ l r ->
+      let _ = markBad bad l
+      markBad bad r
+    | @mir.MNumCast _ _ _ x -> markBad bad x
+    | @mir.MUnary _ _ x -> markBad bad x
+    | @mir.MBinary _ _ l r ->
+      let _ = markBad bad l
+      markBad bad r
+    | @mir.MBinarySafe _ _ l r ->
+      let _ = markBad bad l
+      markBad bad r
+    | @mir.MMakeBox _ _ _ fs -> markBadList bad fs 0 (@list.len fs)
+    | @mir.MMakeList _ es -> markBadList bad es 0 (@list.len es)
+    | @mir.MMakeClosure _ _ cs -> markBadList bad cs 0 (@list.len cs)
+    | @mir.MCallDirect _ _ args _ -> markBadList bad args 0 (@list.len args)
+    | @mir.MCallBuiltin _ _ args _ -> markBadList bad args 0 (@list.len args)
+    | @mir.MCallBuiltinUnchecked _ _ args _ -> markBadList bad args 0 (@list.len args)
+    | @mir.MCallForeign _ _ args _ -> markBadForeign bad args 0 (@list.len args)
+    | @mir.MCallForeignTs _ _ args _ _ -> markBadForeign bad args 0 (@list.len args)
+    | @mir.MCallForeignSwift _ _ args _ _ -> markBadForeign bad args 0 (@list.len args)
+    | @mir.MCallForeignKotlin _ _ args _ _ -> markBadForeign bad args 0 (@list.len args)
+    | @mir.MCallForeignWasm _ _ args _ -> markBadForeign bad args 0 (@list.len args)
+    | @mir.MMakeLayerSingle _ _ vt -> markBad bad vt
+    | @mir.MMakeLayerEffect _ _ bf -> markBad bad bf
+    | @mir.MMakeLayerScoped _ _ a r mk ->
+      let _ = markBad bad a
+      let _ = markBad bad r
+      markBad bad mk
+    | @mir.MLayerMerge _ b o ->
+      let _ = markBad bad b
+      markBad bad o
+    | @mir.MRaise err -> markBad bad err
+    | @mir.MSimdSplat _ _ sc -> markBad bad sc
+    | @mir.MSimdFromLanes _ _ ls -> markBadList bad ls 0 (@list.len ls)
+    | @mir.MSimdFromArray _ _ arr -> markBad bad arr
+    | @mir.MSimdFromList _ _ lst -> markBad bad lst
+    | @mir.MSimdToArray _ _ v -> markBad bad v
+    | @mir.MSimdUnary _ _ _ x -> markBad bad x
+    | @mir.MSimdBinary _ _ _ l r ->
+      let _ = markBad bad l
+      markBad bad r
+    | @mir.MSimdFma _ _ a b c ->
+      let _ = markBad bad a
+      let _ = markBad bad b
+      markBad bad c
+    | @mir.MSimdShift _ _ _ v sh ->
+      let _ = markBad bad v
+      markBad bad sh
+    | @mir.MSimdBitselect _ _ m t f ->
+      let _ = markBad bad m
+      let _ = markBad bad t
+      markBad bad f
+    | @mir.MSimdCmp _ _ _ l r ->
+      let _ = markBad bad l
+      markBad bad r
+    | @mir.MSimdTest _ _ _ v -> markBad bad v
+    | @mir.MSimdShuffle _ _ a b idx ->
+      let _ = markBad bad a
+      let _ = markBad bad b
+      markBad bad idx
+    | @mir.MSimdLoad _ _ _ buf off _ ->
+      let _ = markBad bad buf
+      markBad bad off
+    | @mir.MSimdStore _ _ buf off src _ ->
+      let _ = markBad bad buf
+      let _ = markBad bad off
+      markBad bad src
+    | @mir.MSimdStoreSlab _ _ sl off src _ ->
+      let _ = markBad bad sl
+      let _ = markBad bad off
+      markBad bad src
+    | @mir.MSimdExtractLane _ _ v _ -> markBad bad v
+    | @mir.MSimdExtractLaneDyn _ _ v l ->
+      let _ = markBad bad v
+      markBad bad l
+    | @mir.MSimdInsertLane _ _ v _ valL ->
+      let _ = markBad bad v
+      markBad bad valL
+    | @mir.MSimdInsertLaneDyn _ _ v l valL ->
+      let _ = markBad bad v
+      let _ = markBad bad l
+      markBad bad valL
+    | @mir.MSimdReduce _ _ _ l r ->
+      let _ = markBad bad l
+      markBad bad r
+    | @mir.MSimdConvert _ _ _ _ l r ->
+      let _ = markBad bad l
+      markBad bad r
+    | @mir.MSimdBox _ _ src -> markBad bad src
+    | @mir.MSimdUnbox _ _ src -> markBad bad src
+    | _ -> ()
+
+fn markEsc : FnEscState -> Int -> Bool with { Mut }
+fn markEsc st id =
+  if id >= 0 && id < @mutableArray.len st.escaped then
+    if not (@mutableArray.at st.escaped id) then
+      let _ = @mutableArray.setAt st.escaped id true
+      true
+    else false
+  else false
+
+fn markEscUnit : FnEscState -> Int -> Unit with { Mut }
+fn markEscUnit st id =
+  let _ = markEsc st id
+  ()
+
+fn markEscList : FnEscState -> List Int -> Int -> Int -> Unit with { Mut }
+fn markEscList st xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = markEsc st (@list.at xs i)
+    markEscList st xs (i + 1) n
+
+fn markEscForeignArgs : FnEscState -> List @mir.MirForeignArg -> Int -> Int -> Unit with { Mut }
+fn markEscForeignArgs st xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = markEsc st (@list.at xs i).local
+    markEscForeignArgs st xs (i + 1) n
+
+fn addFlow : FnEscState -> Int -> Int -> Unit with { Mut }
+fn addFlow st src dst =
+  if src >= 0 && src < st.localsCount && dst >= 0 && dst < st.localsCount then
+    @mutableArray.push st.flowEdges (src, dst)
+  else ()
+
+fn addFlowListTo : FnEscState -> List Int -> Int -> Int -> Int -> Unit with { Mut }
+fn addFlowListTo st xs i n dst =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = addFlow st (@list.at xs i) dst
+    addFlowListTo st xs (i + 1) n dst
+
+-- Read-only builtins that inspect operands and return pure scalars or fresh strings.
+fn isNonEscapingScalarBuiltin : String -> Bool
+fn isNonEscapingScalarBuiltin name =
+  if @str.startsWith name "int." || @str.startsWith name "u64." ||
+    @str.startsWith name "f32." || @str.startsWith name "f64." then true
+  else
+    match name with
+      | "rt.hash" -> true
+      | "str.len" -> true
+      | "str.unsafeByteAt" -> true
+      | "str.byteAtOr" -> true
+      | "str.unsafeParseInt" -> true
+      | "str.parseIntOr" -> true
+      | "str.contains" -> true
+      | "str.compare" -> true
+      | "str.startsWith" -> true
+      | "str.endsWith" -> true
+      | "array.len" -> true
+      | "array.unsafeGetI64" -> true
+      | "array.unsafeGetF64" -> true
+      | "array.getOrI64" -> true
+      | "array.getOrF64" -> true
+      | "array.getI64" -> true
+      | "array.getF64" -> true
+      | "mutableArray.len" -> true
+      | "mutableArray.unsafeGetI64" -> true
+      | "mutableArray.unsafeGetF64" -> true
+      | "mutableArray.getOrI64" -> true
+      | "mutableArray.getOrF64" -> true
+      | "mutableArray.getI64" -> true
+      | "mutableArray.getF64" -> true
+      | "mutableBuffer.len" -> true
+      | "mutableBuffer.unsafeByteAt" -> true
+      | "mutableBuffer.byteAtOr" -> true
+      | "mutableBuffer.indexOfByte" -> true
+      | "slab.len" -> true
+      | "list.len" -> true
+      | "imap.len" -> true
+      | "imap.has" -> true
+      | "set.len" -> true
+      | "set.has" -> true
+      | _ -> false
+
+-- Read-only builtins whose return value may alias an operand or default argument.
+fn isAliasingReadBuiltin : String -> Bool
+fn isAliasingReadBuiltin name =
+  match name with
+    | "array.unsafeGet" -> true
+    | "array.getOr" -> true
+    | "array.getOpt" -> true
+    | "mutableArray.unsafeGet" -> true
+    | "mutableArray.getOr" -> true
+    | "slab.unsafeGet" -> true
+    | "slab.getOr" -> true
+    | "list.unsafeGet" -> true
+    | "list.getOr" -> true
+    | "imap.getOpt" -> true
+    | "imap.getOr" -> true
+    | _ -> false
+
+fn scanBuiltin : FnEscState -> Int -> String -> List Int -> String -> Unit with { Mut }
+fn scanBuiltin st dst name args envVar =
+  let _ = bumpDef st dst
+  let _ =
+    if isSuspendingOrBlockingBuiltin name then
+      let _ = @ref.set st.hasForeignOrClosCall 1
+      @ref.set st.hasSuspendingBuiltin 1
+    else ()
+  if @str.len envVar > 0 || isSuspendingOrBlockingBuiltin name then
+    markEscList st args 0 (@list.len args)
+  else if isNonEscapingScalarBuiltin name then ()
+  else if isAliasingReadBuiltin name then
+    addFlowListTo st args 0 (@list.len args) dst
+  else
+    markEscList st args 0 (@list.len args)
+
+fn markStripBodyEsc : FnEscState -> List @mir.MirStmt -> Int -> Int -> Unit with { Mut }
+fn markStripBodyEsc st stmts i n =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ = scanStmt st s false true
+    markStripBodyEsc st stmts (i + 1) n
+
+fn markCatchBoxEsc : FnEscState -> List @mir.MirStmt -> Int -> Int -> Unit with { Mut }
+fn markCatchBoxEsc st stmts i n =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let _ =
+      match @list.at stmts i with
+        | @mir.MMakeBox d _ _ fs ->
+          let _ = markEsc st d
+          markEscList st fs 0 (@list.len fs)
+        | @mir.MIf _ tb eb dst tv ev ->
+          let _ = markEsc st dst
+          let _ = markEsc st tv
+          let _ = markEsc st ev
+          let _ = markCatchBoxEsc st tb 0 (@list.len tb)
+          markCatchBoxEsc st eb 0 (@list.len eb)
+        | @mir.MMatch _ arms dst ->
+          let _ = markEsc st dst
+          markCatchArmsBoxEsc st arms 0 (@list.len arms)
+        | @mir.MCatch tb tv el arms dst ->
+          let _ = markEsc st dst
+          let _ = markEsc st tv
+          let _ = markEsc st el
+          let _ = markCatchBoxEsc st tb 0 (@list.len tb)
+          markCatchHandlersBoxEsc st arms 0 (@list.len arms)
+        | @mir.MWithLayerEnv _ _ _ body ->
+          markCatchBoxEsc st body 0 (@list.len body)
+        | @mir.MStripMinedLoop _ _ _ _ _ body ->
+          markCatchBoxEsc st body 0 (@list.len body)
+        | _ -> ()
+    markCatchBoxEsc st stmts (i + 1) n
+
+fn markCatchArmsBoxEsc : FnEscState -> List @mir.MirMatchArm -> Int -> Int -> Unit with { Mut }
+fn markCatchArmsBoxEsc st arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = markEsc st a.resultVal
+    let _ = markCatchBoxEsc st a.body 0 (@list.len a.body)
+    markCatchArmsBoxEsc st arms (i + 1) n
+
+fn markCatchHandlersBoxEsc : FnEscState -> List @mir.MirCatchArm -> Int -> Int -> Unit with { Mut }
+fn markCatchHandlersBoxEsc st arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = markEsc st a.resultVal
+    let _ = markCatchBoxEsc st a.body 0 (@list.len a.body)
+    markCatchHandlersBoxEsc st arms (i + 1) n
+
+fn scanPatBinds : FnEscState -> Int -> List @mir.MirPatBind -> Int -> Int -> Bool -> Unit with { Mut }
+fn scanPatBinds st scrut bs i n inStrip =
+  if i < 0 || i >= n || i >= @list.len bs then ()
+  else
+    let pb = @list.at bs i
+    let _ = bumpDef st pb.local
+    let _ = if @list.len pb.path == 0 then addFlow st scrut pb.local else ()
+    let _ =
+      if inStrip then
+        let _ = markEsc st scrut
+        markEsc st pb.local
+      else false
+    scanPatBinds st scrut bs (i + 1) n inStrip
+
+fn scanFieldBinds : FnEscState -> List @mir.MirFieldBind -> Int -> Int -> Unit with { Mut }
+fn scanFieldBinds st bs i n =
+  if i < 0 || i >= n || i >= @list.len bs then ()
+  else
+    let fb = @list.at bs i
+    let _ = bumpDef st fb.local
+    let _ = markEsc st fb.local
+    scanFieldBinds st bs (i + 1) n
+
+fn scanMatchArms : FnEscState -> Int -> List @mir.MirMatchArm -> Int -> Int -> Int -> Bool -> Unit with { Mut }
+fn scanMatchArms st scrut arms dst i n inStrip =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = scanPatBinds st scrut a.binds 0 (@list.len a.binds) inStrip
+    let _ = addFlow st a.resultVal dst
+    let _ = if inStrip then markEscUnit st a.resultVal else ()
+    let _ = scanStmts st a.body 0 (@list.len a.body) false inStrip
+    scanMatchArms st scrut arms dst (i + 1) n inStrip
+
+fn scanCatchArms : FnEscState -> List @mir.MirCatchArm -> Int -> Int -> Int -> Bool -> Unit with { Mut }
+fn scanCatchArms st arms dst i n inStrip =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ =
+      if a.hasErrBind then
+        let _ = bumpDef st a.errBind
+        markEsc st a.errBind
+      else false
+    let _ = scanFieldBinds st a.fieldBinds 0 (@list.len a.fieldBinds)
+    let _ = markEsc st a.resultVal
+    let _ = addFlow st a.resultVal dst
+    let _ = scanStmts st a.body 0 (@list.len a.body) false inStrip
+    let _ = markCatchBoxEsc st a.body 0 (@list.len a.body)
+    scanCatchArms st arms dst (i + 1) n inStrip
+
+fn scanStmts : FnEscState -> List @mir.MirStmt -> Int -> Int -> Bool -> Bool -> Unit with { Mut }
+fn scanStmts st stmts i n topLevel inStrip =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let _ = scanStmt st (@list.at stmts i) topLevel inStrip
+    scanStmts st stmts (i + 1) n topLevel inStrip
+
+fn scanStmt : FnEscState -> @mir.MirStmt -> Bool -> Bool -> Unit with { Mut }
+fn scanStmt st stmt topLevel inStrip =
+  match stmt with
+    | @mir.MSafepoint -> ()
+    | @mir.MRelease _ -> ()
+    | @mir.MAssignCopy dst place ->
+      let _ = bumpDef st dst
+      let _ = if inStrip then markEscUnit st dst else ()
+      match place with
+        | @mir.PLocal src ->
+          let _ = if inStrip then markEscUnit st src else ()
+          addFlow st src dst
+        | @mir.PParam p ->
+          @mutableArray.push st.paramLinks (p, dst)
+        | @mir.PCapture _ -> ()
+    | @mir.MMakeBox dst kind tag fields ->
+      let _ = bumpDef st dst
+      -- Fail-closed: unconditionally taint fields so no heap box or callee box can retain a stack slot.
+      let _ = markEscList st fields 0 (@list.len fields)
+      if inStrip then
+        markEscUnit st dst
+      else
+        let _ = @mutableMap.set st.boxDefs (@int.toString dst) (BoxDef {
+          localId = dst, kind = kind, tag = tag, fields = fields, topLevel = topLevel
+        })
+        ()
+    | @mir.MBoxGet dst target _ ->
+      let _ = bumpDef st dst
+      if inStrip then
+        let _ = markEsc st dst
+        let _ = markEsc st target
+        ()
+      else ()
+    | @mir.MBoxTag dst target ->
+      let _ = bumpDef st dst
+      if inStrip then markEscUnit st target else ()
+    | @mir.MMakeList dst elems ->
+      let _ = bumpDef st dst
+      let _ = if inStrip then markEscUnit st dst else ()
+      markEscList st elems 0 (@list.len elems)
+    | @mir.MMakeClosure dst _ caps ->
+      let _ = bumpDef st dst
+      let _ = if inStrip then markEscUnit st dst else ()
+      markEscList st caps 0 (@list.len caps)
+    | @mir.MCallDirect dst sym args envVar ->
+      let _ = bumpDef st dst
+      let _ =
+        if inStrip then
+          let _ = markEsc st dst
+          markEscList st args 0 (@list.len args)
+        else ()
+      let _ = if sym == st.symbol then @ref.set st.hasSelfCall 1 else ()
+      @mutableArray.push st.callSites (DirectCallSite { sym = sym, args = args, envVar = envVar })
+    | @mir.MCallClosure dst cl args _ ->
+      let _ = bumpDef st dst
+      let _ = @ref.set st.hasForeignOrClosCall 1
+      let _ = markEsc st cl
+      markEscList st args 0 (@list.len args)
+    | @mir.MCallBuiltin dst name args envVar ->
+      let _ =
+        if inStrip then
+          let _ = markEsc st dst
+          markEscList st args 0 (@list.len args)
+        else ()
+      scanBuiltin st dst name args envVar
+    | @mir.MCallBuiltinUnchecked dst name args envVar ->
+      let _ =
+        if inStrip then
+          let _ = markEsc st dst
+          markEscList st args 0 (@list.len args)
+        else ()
+      scanBuiltin st dst name args envVar
+    | @mir.MCallForeign dst _ args _ ->
+      let _ = bumpDef st dst
+      let _ = @ref.set st.hasForeignOrClosCall 1
+      markEscForeignArgs st args 0 (@list.len args)
+    | @mir.MCallForeignTs dst _ args _ _ ->
+      let _ = bumpDef st dst
+      let _ = @ref.set st.hasForeignOrClosCall 1
+      markEscForeignArgs st args 0 (@list.len args)
+    | @mir.MCallForeignSwift dst _ args _ _ ->
+      let _ = bumpDef st dst
+      let _ = @ref.set st.hasForeignOrClosCall 1
+      markEscForeignArgs st args 0 (@list.len args)
+    | @mir.MCallForeignKotlin dst _ args _ _ ->
+      let _ = bumpDef st dst
+      let _ = @ref.set st.hasForeignOrClosCall 1
+      markEscForeignArgs st args 0 (@list.len args)
+    | @mir.MCallForeignWasm dst _ args _ ->
+      let _ = bumpDef st dst
+      let _ = @ref.set st.hasForeignOrClosCall 1
+      markEscForeignArgs st args 0 (@list.len args)
+    | @mir.MCapGetOp dst _ _ _ ->
+      let _ = bumpDef st dst
+      @ref.set st.hasForeignOrClosCall 1
+    | @mir.MMakeLayerSingle dst _ vt ->
+      let _ = bumpDef st dst
+      markEscUnit st vt
+    | @mir.MMakeLayerEffect dst _ bf ->
+      let _ = bumpDef st dst
+      markEscUnit st bf
+    | @mir.MMakeLayerScoped dst _ a rl mk ->
+      let _ = bumpDef st dst
+      let _ = markEsc st a
+      let _ = markEsc st rl
+      markEscUnit st mk
+    | @mir.MLayerMerge dst bs oth ->
+      let _ = bumpDef st dst
+      let _ = markEsc st bs
+      markEscUnit st oth
+    | @mir.MWithLayerEnv _ _ ll body ->
+      let _ = @ref.set st.hasForeignOrClosCall 1
+      let _ = markEsc st ll
+      scanStmts st body 0 (@list.len body) false inStrip
+    | @mir.MRaise err ->
+      let _ = @ref.set st.hasRaise 1
+      markEscUnit st err
+    | @mir.MIf cond tb eb dst tv ev ->
+      let _ = bumpDef st dst
+      let _ =
+        if inStrip then
+          let _ = markEsc st cond
+          let _ = markEsc st dst
+          let _ = markEsc st tv
+          markEsc st ev
+        else false
+      let _ = addFlow st tv dst
+      let _ = addFlow st ev dst
+      let _ = scanStmts st tb 0 (@list.len tb) false inStrip
+      scanStmts st eb 0 (@list.len eb) false inStrip
+    | @mir.MCatch tryBody tryVal errLocal arms dst ->
+      let _ = bumpDef st dst
+      let _ = bumpDef st errLocal
+      let _ = @ref.set st.hasCatch 1
+      let _ = markEsc st dst
+      let _ = markEsc st tryVal
+      let _ = markEsc st errLocal
+      let _ = addFlow st tryVal dst
+      let _ = scanStmts st tryBody 0 (@list.len tryBody) false inStrip
+      let _ = markCatchBoxEsc st tryBody 0 (@list.len tryBody)
+      scanCatchArms st arms dst 0 (@list.len arms) inStrip
+    | @mir.MMatch scrut arms dst ->
+      let _ = bumpDef st dst
+      let _ =
+        if inStrip then
+          let _ = markEsc st scrut
+          markEsc st dst
+        else false
+      let _ = scanMatchArms st scrut arms dst 0 (@list.len arms) inStrip
+      ()
+    | @mir.MSimdFromLanes dst _ lanes ->
+      let _ = bumpDef st dst
+      markEscList st lanes 0 (@list.len lanes)
+    | @mir.MSimdFromArray dst _ arr ->
+      let _ = bumpDef st dst
+      markEscUnit st arr
+    | @mir.MSimdFromList dst _ lst ->
+      let _ = bumpDef st dst
+      markEscUnit st lst
+    | @mir.MSimdToArray dst _ vec ->
+      let _ = bumpDef st dst
+      markEscUnit st vec
+    | @mir.MSimdLoad dst _ _ buf _ _ ->
+      let _ = bumpDef st dst
+      markEscUnit st buf
+    | @mir.MSimdStore _ _ buf _ src _ ->
+      let _ = markEsc st buf
+      markEscUnit st src
+    | @mir.MSimdStoreSlab dst _ sl _ src _ ->
+      let _ = bumpDef st dst
+      let _ = markEsc st sl
+      markEscUnit st src
+    | @mir.MSimdBox dst _ src ->
+      let _ = bumpDef st dst
+      markEscUnit st src
+    | @mir.MSimdUnbox dst _ src ->
+      let _ = bumpDef st dst
+      markEscUnit st src
+    | @mir.MStripMinedLoop idxL startL endL _ _ body ->
+      let _ = bumpDef st idxL
+      let _ = @ref.set st.hasStripLoop 1
+      let _ = markEsc st idxL
+      let _ = markEsc st startL
+      let _ = markEsc st endL
+      markStripBodyEsc st body 0 (@list.len body)
+    | _ -> bumpDef st (simpleStmtDst stmt)
+
+fn initEscState : String -> Bool -> Int -> Int -> List @mir.MirStmt -> Int -> FnEscState with { Mut }
+fn initEscState sym isClosure paramCount localsCount body retLocal =
+  let st = emptyEscState ()
+  let defArr = @mir_facts.initZeroArray localsCount (@mutableArray.new ())
+  let escArr = @mir_facts.initFalseArr localsCount (@mutableArray.new ())
+  let neArr = @mutableArray.new ()
+  let _ = initBoolArr paramCount (not isClosure) neArr
+  let st2 = FnEscState {
+    symbol = sym,
+    isClosure = isClosure,
+    paramCount = paramCount,
+    localsCount = localsCount,
+    defCount = defArr,
+    boxDefs = st.boxDefs,
+    flowEdges = st.flowEdges,
+    paramLinks = st.paramLinks,
+    escaped = escArr,
+    hasCatch = st.hasCatch,
+    hasRaise = st.hasRaise,
+    hasStripLoop = st.hasStripLoop,
+    hasSelfCall = st.hasSelfCall,
+    hasForeignOrClosCall = st.hasForeignOrClosCall,
+    hasSuspendingBuiltin = st.hasSuspendingBuiltin,
+    callSites = st.callSites,
+    nonEscapingParams = neArr
+  }
+  let _ = markEsc st2 retLocal
+  let _ = scanStmts st2 body 0 (@list.len body) true false
+  st2
+
+fn initBoolArr : Int -> Bool -> MutableArray Bool -> Unit with { Mut }
+fn initBoolArr rem v out =
+  if rem <= 0 then ()
+  else
+    let _ = @mutableArray.push out v
+    initBoolArr (rem - 1) v out
+
+fn propagateBackwardStep : FnEscState -> Int -> Int -> Bool -> Bool with { Mut }
+fn propagateBackwardStep st i n changed =
+  if i < 0 || i >= n || i >= @mutableArray.len st.flowEdges then changed
+  else
+    let (src, dst) = @mutableArray.at st.flowEdges i
+    let c =
+      if dst >= 0 && dst < @mutableArray.len st.escaped && @mutableArray.at st.escaped dst then
+        markEsc st src
+      else false
+    propagateBackwardStep st (i + 1) n (changed || c)
+
+fn propagateBackwardFixed : FnEscState -> Int -> Unit with { Mut }
+fn propagateBackwardFixed st iter =
+  if iter >= 64 then ()
+  else if propagateBackwardStep st 0 (@mutableArray.len st.flowEdges) false then
+    propagateBackwardFixed st (iter + 1)
+  else ()
+
+fn updateNonEscapingParams : FnEscState -> Int -> Int -> Bool -> Bool with { Mut }
+fn updateNonEscapingParams st i n changed =
+  if i < 0 || i >= n || i >= @mutableArray.len st.paramLinks then changed
+  else
+    let (p, dst) = @mutableArray.at st.paramLinks i
+    let c =
+      if @mutableArray.getOr st.escaped dst false then
+        if @mutableArray.getOr st.nonEscapingParams p false then
+          if p >= 0 && p < @mutableArray.len st.nonEscapingParams then
+            let _ = @mutableArray.setAt st.nonEscapingParams p false
+            true
+          else false
+        else false
+      else false
+    updateNonEscapingParams st (i + 1) n (changed || c)
+
+fn applyCallSiteEscapes : FnEscState -> DirectCallSite -> MutableMap String FnEscState -> Bool with { Mut }
+fn applyCallSiteEscapes st cs stateMap =
+  let n = @list.len cs.args
+  if @str.len cs.envVar > 0 || not (@mutableMap.has stateMap cs.sym) then
+    applyEscListChanged st cs.args 0 n false
+  else
+    let callee = @mutableMap.getOr stateMap cs.sym (emptyEscState ())
+    applyCalleeArgEscapes st cs.args callee 0 n false
+
+fn applyEscListChanged : FnEscState -> List Int -> Int -> Int -> Bool -> Bool with { Mut }
+fn applyEscListChanged st args i n changed =
+  if i < 0 || i >= n || i >= @list.len args then changed
+  else
+    let c = markEsc st (@list.at args i)
+    applyEscListChanged st args (i + 1) n (changed || c)
+
+fn applyCalleeArgEscapes : FnEscState -> List Int -> FnEscState -> Int -> Int -> Bool -> Bool with { Mut }
+fn applyCalleeArgEscapes st args callee i n changed =
+  if i < 0 || i >= n || i >= @list.len args then changed
+  else
+    let escSlot = i >= @mutableArray.len callee.nonEscapingParams || not (@mutableArray.at callee.nonEscapingParams i)
+    let c = if escSlot then markEsc st (@list.at args i) else false
+    applyCalleeArgEscapes st args callee (i + 1) n (changed || c)
+
+fn applyFnCalls : FnEscState -> MutableMap String FnEscState -> Int -> Int -> Bool -> Bool with { Mut }
+fn applyFnCalls st stateMap i n changed =
+  if i < 0 || i >= n || i >= @mutableArray.len st.callSites then changed
+  else
+    let c = applyCallSiteEscapes st (@mutableArray.at st.callSites i) stateMap
+    applyFnCalls st stateMap (i + 1) n (changed || c)
+
+fn runInterprocIter : List FnEscState -> MutableMap String FnEscState -> Int -> Int -> Bool -> Bool with { Mut }
+fn runInterprocIter states stateMap i n changed =
+  if i < 0 || i >= n || i >= @list.len states then changed
+  else
+    let st = @list.at states i
+    let c1 = applyFnCalls st stateMap 0 (@mutableArray.len st.callSites) false
+    let _ = if c1 then propagateBackwardFixed st 0 else ()
+    let c2 = updateNonEscapingParams st 0 (@mutableArray.len st.paramLinks) false
+    runInterprocIter states stateMap (i + 1) n (changed || c1 || c2)
+
+fn runInterprocFixed : List FnEscState -> MutableMap String FnEscState -> Int -> Bool with { Mut }
+fn runInterprocFixed states stateMap iter =
+  if iter >= 64 then false
+  else if runInterprocIter states stateMap 0 (@list.len states) false then
+    runInterprocFixed states stateMap (iter + 1)
+  else true
+
+fn poisonAllNonEscaping : List FnEscState -> Int -> Int -> Unit with { Mut }
+fn poisonAllNonEscaping states i n =
+  if i < 0 || i >= n || i >= @list.len states then ()
+  else
+    let st = @list.at states i
+    let _ = setAllFalse st.nonEscapingParams 0 (@mutableArray.len st.nonEscapingParams)
+    poisonAllNonEscaping states (i + 1) n
+
+fn setAllFalse : MutableArray Bool -> Int -> Int -> Unit with { Mut }
+fn setAllFalse arr i n =
+  if i < 0 || i >= n || i >= @mutableArray.len arr then ()
+  else
+    let _ = @mutableArray.setAt arr i false
+    setAllFalse arr (i + 1) n
+
+fn hasFallibleDirectCall : FnEscState -> MutableMap String FnEscState -> MutableMap String @mir.MirFnFastMeta -> Int -> Int -> Bool with { Mut }
+fn hasFallibleDirectCall st stateMap fastFns i n =
+  if i < 0 || i >= n || i >= @mutableArray.len st.callSites then false
+  else
+    let cs = @mutableArray.at st.callSites i
+    let unknownCallee = @str.len cs.envVar > 0 || not (@mutableMap.has stateMap cs.sym)
+    let fastFallible =
+      if @mutableMap.has fastFns cs.sym then
+        (@mutableMap.getOr fastFns cs.sym (emptyFastMeta cs.sym)).fallible
+      else false
+    let raiseCallee =
+      if @mutableMap.has stateMap cs.sym then
+        @ref.get (@mutableMap.getOr stateMap cs.sym (emptyEscState ())).hasRaise != 0
+      else false
+    if unknownCallee || fastFallible || raiseCallee then true
+    else hasFallibleDirectCall st stateMap fastFns (i + 1) n
+
+fn allFieldsPureScalar : List Int -> List @mir.MirValTy -> Int -> Int -> Bool
+fn allFieldsPureScalar fields localTys i n =
+  if i < 0 || i >= n || i >= @list.len fields then true
+  else
+    let fid = @list.at fields i
+    if fid < 0 || fid >= @list.len localTys then false
+    else if @mir_facts.isPureScalarValCode (valTyCode (@list.at localTys fid)) then
+      allFieldsPureScalar fields localTys (i + 1) n
+    else false
+
+fn allFieldsValidLocal : List Int -> Int -> Int -> Int -> Bool
+fn allFieldsValidLocal fields localsCount i n =
+  if i < 0 || i >= n || i >= @list.len fields then true
+  else
+    let fid = @list.at fields i
+    if fid >= 0 && fid < localsCount then allFieldsValidLocal fields localsCount (i + 1) n
+    else false
+
+fn buildStackBoxes : FnEscState -> MutableMap String FnEscState -> MutableMap String @mir.MirFnFastMeta -> Int -> MutableArray @mir_facts.MirStackBoxSpec -> MutableArray Int -> Unit with { Mut }
+fn buildStackBoxes st stateMap fastFns id outSpecs outElide =
+  if id >= st.localsCount || @ref.get st.hasSuspendingBuiltin != 0 then ()
+  else
+    let k = @int.toString id
+    let _ =
+      if not st.isClosure && @mutableMap.has st.boxDefs k then
+        let bd = @mutableMap.getOr st.boxDefs k (emptyBoxDef ())
+        let nf = @list.len bd.fields
+        let validKind = bd.kind == 2 || bd.kind == 3 || bd.kind == 4
+        let validCount = nf >= 1 && nf <= 8
+        let singleDef = id >= 0 && id < @mutableArray.len st.defCount && @mutableArray.at st.defCount id == 1
+        let notEsc = id >= 0 && id < @mutableArray.len st.escaped && not (@mutableArray.at st.escaped id)
+        let hasFast = @mutableMap.has fastFns st.symbol
+        let fm = if hasFast then @mutableMap.getOr fastFns st.symbol (emptyFastMeta st.symbol) else emptyFastMeta st.symbol
+        let alreadyUnboxed = hasFast && id >= 0 && id < @list.len fm.localTys && isAlreadyUnboxedValTy (@list.at fm.localTys id)
+        if validKind && validCount && singleDef && notEsc && not alreadyUnboxed && allFieldsValidLocal bd.fields st.localsCount 0 nf then
+          let scalarOnly = hasFast && @ref.get st.hasSelfCall == 0 && allFieldsPureScalar bd.fields fm.localTys 0 nf
+          let ruleS2 =
+            bd.topLevel &&
+            @ref.get st.hasCatch == 0 &&
+            @ref.get st.hasRaise == 0 &&
+            @ref.get st.hasStripLoop == 0 &&
+            @ref.get st.hasSelfCall == 0 &&
+            @ref.get st.hasForeignOrClosCall == 0 &&
+            not (hasFallibleDirectCall st stateMap fastFns 0 (@mutableArray.len st.callSites))
+          if scalarOnly || ruleS2 then
+            let _ = @mutableArray.push outSpecs (@mir_facts.MirStackBoxSpec {
+              localId = id,
+              kind = bd.kind,
+              tag = bd.tag,
+              fieldCount = nf,
+              scalarOnly = scalarOnly
+            })
+            @mutableArray.push outElide id
+          else ()
+        else ()
+      else ()
+    buildStackBoxes st stateMap fastFns (id + 1) outSpecs outElide
+
+fn buildStatesForFns : List @mir.MirFn -> Int -> Int -> MutableArray FnEscState -> MutableMap String FnEscState -> Unit with { Mut }
+fn buildStatesForFns fns i n outStates stateMap =
+  if i < 0 || i >= n || i >= @list.len fns then ()
+  else
+    let f = @list.at fns i
+    let st = initEscState f.symbol false f.paramCount f.localsCount f.body f.retLocal
+    let _ = propagateBackwardFixed st 0
+    let _ = updateNonEscapingParams st 0 (@mutableArray.len st.paramLinks) false
+    let _ = @mutableArray.push outStates st
+    let _ = @mutableMap.set stateMap f.symbol st
+    buildStatesForFns fns (i + 1) n outStates stateMap
+
+fn buildStatesForClosures : List @mir.MirClosureFn -> Int -> Int -> MutableArray FnEscState -> Unit with { Mut }
+fn buildStatesForClosures cls i n outStates =
+  if i < 0 || i >= n || i >= @list.len cls then ()
+  else
+    let c = @list.at cls i
+    let st = initEscState c.symbol true c.paramCount c.localsCount c.body c.retLocal
+    let _ = propagateBackwardFixed st 0
+    let _ = @mutableArray.push outStates st
+    buildStatesForClosures cls (i + 1) n outStates
+
+fn finalizeEscapeMap : List FnEscState -> MutableMap String FnEscState -> MutableMap String @mir.MirFnFastMeta -> Int -> Int -> MutableMap String @mir_facts.MirFnEscapeMeta -> Unit with { Mut }
+fn finalizeEscapeMap states stateMap fastFns i n out =
+  if i < 0 || i >= n || i >= @list.len states then ()
+  else
+    let st = @list.at states i
+    let outSpecs = @mutableArray.new ()
+    let outElide = @mutableArray.new ()
+    let _ = buildStackBoxes st stateMap fastFns 0 outSpecs outElide
+    let _ = @mutableMap.set out st.symbol (@mir_facts.MirFnEscapeMeta {
+      symbol = st.symbol,
+      nonEscapingParams = @mutableArray.toList st.nonEscapingParams,
+      stackBoxes = @mutableArray.toList outSpecs,
+      elideRcLocals = @mutableArray.toList outElide,
+      devirtClosureCount = 0,
+      sroaBoxCount = 0
+    })
+    finalizeEscapeMap states stateMap fastFns (i + 1) n out
+
+fn analyzeFnsAndClosures : List @mir.MirFn -> List @mir.MirClosureFn -> MutableMap String @mir.MirFnFastMeta -> MutableMap String @mir_facts.MirFnEscapeMeta with { Mut }
+fn analyzeFnsAndClosures fns cls fastFns =
+  let statesArr = @mutableArray.new ()
+  let stateMap = @mutableMap.new ()
+  let _ = buildStatesForFns fns 0 (@list.len fns) statesArr stateMap
+  let _ = buildStatesForClosures cls 0 (@list.len cls) statesArr
+  let states = @mutableArray.toList statesArr
+  let converged = runInterprocFixed states stateMap 0
+  let _ = if not converged then poisonAllNonEscaping states 0 (@list.len states) else ()
+  let out = @mutableMap.new ()
+  let _ = finalizeEscapeMap states stateMap fastFns 0 (@list.len states) out
+  out
+
+pub fn analyzeProgramEscape : @mir.MirProgram -> MutableMap String @mir.MirFnFastMeta -> MutableMap String @mir_facts.MirFnEscapeMeta with { Mut }
+pub fn analyzeProgramEscape prog fastFns =
+  analyzeFnsAndClosures prog.functions prog.closures fastFns
+
+pub fn analyzeUnitEscape : @mir.PkgMirUnit -> MutableMap String @mir.MirFnFastMeta -> MutableMap String @mir_facts.MirFnEscapeMeta with { Mut }
+pub fn analyzeUnitEscape unit fastFns =
+  analyzeFnsAndClosures unit.functions unit.closures fastFns

@@ -18,9 +18,11 @@ fn fastValWasmTy vt =
 
 fn fastValSlotCount : @mir.MirValTy -> Int
 fn fastValSlotCount vt =
-  match vt with
-    | @mir.MvSimd ty -> @simd_opt.simdChunkCount ty
-    | _ -> 1
+  if isUnboxMultiTy vt then unboxValSlotCount vt
+  else
+    match vt with
+      | @mir.MvSimd ty -> @simd_opt.simdChunkCount ty
+      | _ -> 1
 
 fn fastPushV128NTys : MutableArray Int -> Int -> Unit with { Mut }
 fn fastPushV128NTys out k =
@@ -31,19 +33,23 @@ fn fastPushV128NTys out k =
 
 pub fn fastValWasmTys : @mir.MirValTy -> List Int with { Mut }
 pub fn fastValWasmTys vt =
-  match vt with
-    | @mir.MvSimd ty ->
-      let out = @mutableArray.new ()
-      let _ = fastPushV128NTys out (@simd_opt.simdChunkCount ty)
-      @mutableArray.toList out
-    | _ -> [fastValWasmTy vt]
+  if isUnboxMultiTy vt then unboxValWasmTys vt
+  else
+    match vt with
+      | @mir.MvSimd ty ->
+        let out = @mutableArray.new ()
+        let _ = fastPushV128NTys out (@simd_opt.simdChunkCount ty)
+        @mutableArray.toList out
+      | _ -> [fastValWasmTy vt]
 
 fn fastRetWasmTys : @mir.MirValTy -> List Int with { Mut }
-fn fastRetWasmTys vt =
-  match vt with
-    | @mir.MvUnit -> []
-    | @mir.MvSimd ty -> fastValWasmTys (@mir.MvSimd ty)
-    | _ -> [fastValWasmTy vt]
+pub fn fastRetWasmTys vt =
+  if isUnboxMultiTy vt then unboxValWasmTys vt
+  else
+    match vt with
+      | @mir.MvUnit -> []
+      | @mir.MvSimd ty -> fastValWasmTys (@mir.MvSimd ty)
+      | _ -> [fastValWasmTy vt]
 
 -- Fallible workers append an owned error to the normal result. A negative
 -- tag means success, leaving all runtime tags (including Unit) available.
@@ -123,6 +129,8 @@ fn fastValTyCode vt =
     | @mir.MvU64 -> 11
     | @mir.MvF32 -> 12
     | @mir.MvF64 -> 13
+    | @mir.MvOptInt -> 15
+    | @mir.MvFlatBox kind fs -> unboxFlatBoxCode kind fs
     | @mir.MvSimd ty -> 1000 + @simd_opt.simdElemCode ty.elem * 100 + ty.lanes
 
 fn fastValTyEq : @mir.MirValTy -> @mir.MirValTy -> Bool
@@ -258,15 +266,26 @@ fn simdConvertNeedsScratch sTy dTy cop =
       not (@simd_opt.simdTotalBytes sTy == 16 && @simd_opt.simdTotalBytes dTy == 16 && not (@simd_opt.simdIsFloat sTy) && not (@simd_opt.simdIsFloat dTy) && @simd_opt.simdElemBytes sTy.elem * 2 == @simd_opt.simdElemBytes dTy.elem && @simd_opt.simdIsSigned sTy == @simd_opt.simdIsSigned dTy)
     | _ -> true
 
-fn scanNeedsFrameStmts : List @mir.MirStmt -> List @mir.MirValTy -> Int -> Int -> Bool
-fn scanNeedsFrameStmts stmts ltys lo hi =
+fn scanNeedsFrameStmts : List @mir.MirStmt -> List @mir.MirValTy -> MutableMap String @mir.MirFnFastMeta -> Int -> Int -> Bool with { Mut }
+fn scanNeedsFrameStmts stmts ltys fastFns lo hi =
   if lo >= hi then false
   else if hi - lo == 1 then
     match @wcore.mirListItem stmts lo with
-      | @mir.MRaise err -> fastIsSimd (fastLocalTyAt ltys err)
-      | @mir.MMakeBox _ _ _ fs -> @list.len fs > 0
+      | @mir.MRaise err ->
+        let et = fastLocalTyAt ltys err
+        fastIsSimd et || isFlatBoxTy et
+      | @mir.MAssignCopy dst place ->
+        match place with
+          | @mir.PLocal src -> isFlatBoxTy (fastLocalTyAt ltys src) && fastIsObjOrVal (fastLocalTyAt ltys dst)
+          | _ -> false
+      | @mir.MMakeBox dst _ _ fs ->
+        (not (isUnboxMultiTy (fastLocalTyAt ltys dst)) && @list.len fs > 0) || wfUnboxListHasFlatBox fs ltys 0 (@list.len fs)
       | @mir.MMakeList _ es -> @list.len es > 0
-      | @mir.MBinary _ _ l r -> fastIsSimd (fastLocalTyAt ltys l) || fastIsSimd (fastLocalTyAt ltys r)
+      | @mir.MBinary _ _ l r ->
+        let lt = fastLocalTyAt ltys l
+        let rt = fastLocalTyAt ltys r
+        fastIsSimd lt || fastIsSimd rt || ((isFlatBoxTy lt || isFlatBoxTy rt) && not (fastValTyEq lt rt))
+      | @mir.MCallDirect dst sym args _ -> wfUnboxCallNeedsFrame fastFns dst sym args ltys
       | @mir.MSimdFromLanes _ _ _ -> true
       | @mir.MSimdFromArray _ _ _ -> true
       | @mir.MSimdFromList _ _ _ -> true
@@ -282,31 +301,33 @@ fn scanNeedsFrameStmts stmts ltys lo hi =
         (name == "rt.hash" && listAnySimdLocal args ltys 0 (@list.len args)) ||
         (name == "array.unsafeGet" && isMvValOrSimd (fastLocalTyAt ltys dst)) ||
         (name == "mutableArray.unsafeGet" && isMvValOrSimd (fastLocalTyAt ltys dst)) ||
-        ((name == "mutableArray.unsafeSet" || name == "mutableArray.set" || name == "mutableArray.push" || name == "array.push" || name == "array.set" || name == "array.unsafeSet" || name == "mutableMap.has" || name == "mutableMap.get" || name == "mutableMap.getOpt" || name == "mutableMap.set" || name == "mutableMap.remove" || name == "mutableSet.has" || name == "mutableSet.add" || name == "mutableSet.remove" || name == "imap.has" || name == "imap.get" || name == "imap.getOpt" || name == "imap.set" || name == "imap.remove" || name == "set.has" || name == "set.add" || name == "set.remove") && listAnySimdLocal args ltys 0 (@list.len args))
+        ((name == "mutableArray.unsafeSet" || name == "mutableArray.set" || name == "mutableArray.push" || name == "array.push" || name == "array.set" || name == "array.unsafeSet" || name == "mutableMap.has" || name == "mutableMap.get" || name == "mutableMap.getOpt" || name == "mutableMap.set" || name == "mutableMap.remove" || name == "mutableSet.has" || name == "mutableSet.add" || name == "mutableSet.remove" || name == "imap.has" || name == "imap.get" || name == "imap.getOpt" || name == "imap.set" || name == "imap.remove" || name == "set.has" || name == "set.add" || name == "set.remove") && listAnySimdLocal args ltys 0 (@list.len args)) ||
+        wfUnboxListHasFlatBox args ltys 0 (@list.len args)
       | @mir.MCallBuiltinUnchecked dst name args _ ->
         (name == "list.unsafeGet" && isMvValOrSimd (fastLocalTyAt ltys dst)) ||
         (name == "array.unsafeGet" && isMvValOrSimd (fastLocalTyAt ltys dst)) ||
         (name == "mutableArray.unsafeGet" && isMvValOrSimd (fastLocalTyAt ltys dst)) ||
-        ((name == "mutableArray.unsafeSet" || name == "mutableArray.push") && listAnySimdLocal args ltys 0 (@list.len args))
-      | @mir.MBoxGet dst _ _ ->
-        isMvValOrSimd (fastLocalTyAt ltys dst)
+        ((name == "mutableArray.unsafeSet" || name == "mutableArray.push") && listAnySimdLocal args ltys 0 (@list.len args)) ||
+        wfUnboxListHasFlatBox args ltys 0 (@list.len args)
+      | @mir.MBoxGet dst target _ ->
+        not (isUnboxMultiTy (fastLocalTyAt ltys target)) && isMvValOrSimd (fastLocalTyAt ltys dst)
       | @mir.MIf _ tb eb _ _ _ ->
-        scanNeedsFrameStmts tb ltys 0 (@list.len tb) || scanNeedsFrameStmts eb ltys 0 (@list.len eb)
+        scanNeedsFrameStmts tb ltys fastFns 0 (@list.len tb) || scanNeedsFrameStmts eb ltys fastFns 0 (@list.len eb)
       | @mir.MMatch _ arms _ ->
-        scanNeedsFrameArms arms ltys 0 (@list.len arms)
+        scanNeedsFrameArms arms ltys fastFns 0 (@list.len arms)
       | _ -> false
   else
     let mid = lo + (hi - lo) / 2
-    scanNeedsFrameStmts stmts ltys lo mid || scanNeedsFrameStmts stmts ltys mid hi
+    scanNeedsFrameStmts stmts ltys fastFns lo mid || scanNeedsFrameStmts stmts ltys fastFns mid hi
 
-fn scanNeedsFrameArms : List @mir.MirMatchArm -> List @mir.MirValTy -> Int -> Int -> Bool
-fn scanNeedsFrameArms arms ltys i n =
+fn scanNeedsFrameArms : List @mir.MirMatchArm -> List @mir.MirValTy -> MutableMap String @mir.MirFnFastMeta -> Int -> Int -> Bool with { Mut }
+fn scanNeedsFrameArms arms ltys fastFns i n =
   if i >= n then false
   else
     let arm = @wcore.mirListItem arms i
     let hasDeep = anyDeepPath arm.binds 0 (@list.len arm.binds)
-    if hasDeep || scanNeedsFrameStmts arm.body ltys 0 (@list.len arm.body) then true
-    else scanNeedsFrameArms arms ltys (i + 1) n
+    if hasDeep || scanNeedsFrameStmts arm.body ltys fastFns 0 (@list.len arm.body) then true
+    else scanNeedsFrameArms arms ltys fastFns (i + 1) n
 
 fn anyDeepPath : List @mir.MirPatBind -> Int -> Int -> Bool
 fn anyDeepPath bs i n =
@@ -320,6 +341,8 @@ record WasmFastEmit {
   si : @wcore.StrInterner,
   fm : @mir.MirFnFastMeta,
   fastFns : MutableMap String @mir.MirFnFastMeta,
+  escMeta : @mir_facts.MirFnEscapeMeta,
+  stackBoxOffs : MutableMap Int Int,
   fastFnIdx : MutableMap String Int,
   fastPureFnIdx : MutableMap String Int,
   fastPureNeedsCtx : MutableMap String Int,
@@ -600,6 +623,22 @@ fn wfPushAsTagValTrack e id temps =
       let _ = @wcore.i32Const e.fb 3
       let _ = @wcore.localGet e.fb t
       @wcore.op e.fb 173
+    | @mir.MvOptInt ->
+      let t = @wcore.addLocal e.fb (@wcore.vtI32 ())
+      let _ = unboxBoxSlotsToObj e.fb e.rt ty (wfLoc e id) e.simdScratch
+      let _ = @wcore.localSet e.fb t
+      let _ = @mutableArray.push temps t
+      let _ = @wcore.i32Const e.fb 3
+      let _ = @wcore.localGet e.fb t
+      @wcore.op e.fb 173
+    | @mir.MvFlatBox _ _ ->
+      let t = @wcore.addLocal e.fb (@wcore.vtI32 ())
+      let _ = unboxBoxSlotsToObj e.fb e.rt ty (wfLoc e id) e.simdScratch
+      let _ = @wcore.localSet e.fb t
+      let _ = @mutableArray.push temps t
+      let _ = @wcore.i32Const e.fb 3
+      let _ = @wcore.localGet e.fb t
+      @wcore.op e.fb 173
     | _ ->
       let _ = @wcore.i32Const e.fb 0
       @wcore.i64Const e.fb 0
@@ -706,10 +745,16 @@ fn wfAssignValTop e dst srcTy =
           let _ = @wcore.i32Const e.fb 0
           @wcore.localSet e.fb dl
     | @mir.MvObj ->
-      let _ = @wcore.localSet e.fb e.tmpI32
-      let _ = emitFastReleaseObj e.fb e.rt dl e.tmpI64
-      let _ = @wcore.localGet e.fb e.tmpI32
-      @wcore.localSet e.fb dl
+      let _ =
+        if wfIsElided e dst then @wcore.localSet e.fb dl
+        else
+          let _ = @wcore.localSet e.fb e.tmpI32
+          let _ = emitFastReleaseObj e.fb e.rt dl e.tmpI64
+          let _ = @wcore.localGet e.fb e.tmpI32
+          @wcore.localSet e.fb dl
+      ()
+    | @mir.MvOptInt -> wfUnboxAssignTop e dst srcTy
+    | @mir.MvFlatBox _ _ -> wfUnboxAssignTop e dst srcTy
     | @mir.MvVal ->
       match srcTy with
         | @mir.MvInt ->
@@ -900,9 +945,11 @@ fn wfAssignUnit e dst =
   let dl = wfLoc e dst
   match dty with
     | @mir.MvObj ->
-      let _ = emitFastReleaseObj e.fb e.rt dl e.tmpI64
+      let _ = if wfIsElided e dst then () else emitFastReleaseObj e.fb e.rt dl e.tmpI64
       let _ = @wcore.i32Const e.fb 0
       @wcore.localSet e.fb dl
+    | @mir.MvOptInt -> unboxZeroSlots e.fb dty dl
+    | @mir.MvFlatBox _ _ -> unboxZeroSlots e.fb dty dl
     | @mir.MvVal ->
       let _ = @wcore.localGet e.fb dl
       let _ = @wcore.i32Load e.fb 2 0
@@ -941,6 +988,8 @@ fn wfCopyRetained e dst src =
   let sl = wfLoc e src
   let dl = wfLoc e dst
   match sty with
+    | @mir.MvOptInt -> wfUnboxCopyToDst e dst src
+    | @mir.MvFlatBox _ _ -> wfUnboxCopyToDst e dst src
     | @mir.MvSimd rsty ->
       match dty with
         | @mir.MvSimd _ -> @wcore.simdEmitCopyChunks e.fb dl sl (@simd_opt.simdChunkCount rsty)
@@ -996,117 +1045,121 @@ fn wfCopyRetained e dst src =
       wfAssignValTop e dst @mir.MvBool
     | @mir.MvUnit -> wfAssignUnit e dst
     | @mir.MvObj ->
-      match dty with
-        | @mir.MvSimd dsty ->
-          let _ = @wcore.i32Const e.fb 3
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.op e.fb 173
-          let _ = @wcore.i32Const e.fb (@simd_opt.simdElemCode dsty.elem)
-          let _ = @wcore.i32Const e.fb dsty.lanes
-          let _ = @wcore.i32Const e.fb (@simd_opt.simdTotalBytes dsty)
-          let _ = @wcore.callFn e.fb e.rt.simdUnboxPtr
-          let _ = @wcore.localSet e.fb e.tmpI32
-          @wcore.simdEmitLoadChunks e.fb dsty e.tmpI32 dl false
-        | _ ->
-          let _ = emitFastRetainObj e.fb e.rt sl
-          let _ = @wcore.localGet e.fb sl
-          wfAssignValTop e dst @mir.MvObj
+      if isUnboxMultiTy dty then unboxSlotsFromPtr e.fb dty sl dl
+      else
+        match dty with
+          | @mir.MvSimd dsty ->
+            let _ = @wcore.i32Const e.fb 3
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.op e.fb 173
+            let _ = @wcore.i32Const e.fb (@simd_opt.simdElemCode dsty.elem)
+            let _ = @wcore.i32Const e.fb dsty.lanes
+            let _ = @wcore.i32Const e.fb (@simd_opt.simdTotalBytes dsty)
+            let _ = @wcore.callFn e.fb e.rt.simdUnboxPtr
+            let _ = @wcore.localSet e.fb e.tmpI32
+            @wcore.simdEmitLoadChunks e.fb dsty e.tmpI32 dl false
+          | _ ->
+            let _ = if wfIsElided e dst then () else emitFastRetainObj e.fb e.rt sl
+            let _ = @wcore.localGet e.fb sl
+            wfAssignValTop e dst @mir.MvObj
     | @mir.MvVal ->
-      match dty with
-        | @mir.MvSimd dsty ->
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.i32Load e.fb 2 0
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.i64Load e.fb 3 8
-          let _ = @wcore.i32Const e.fb (@simd_opt.simdElemCode dsty.elem)
-          let _ = @wcore.i32Const e.fb dsty.lanes
-          let _ = @wcore.i32Const e.fb (@simd_opt.simdTotalBytes dsty)
-          let _ = @wcore.callFn e.fb e.rt.simdUnboxPtr
-          let _ = @wcore.localSet e.fb e.tmpI32
-          @wcore.simdEmitLoadChunks e.fb dsty e.tmpI32 dl false
-        | @mir.MvVal ->
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.i32Load e.fb 2 0
-          let _ = @wcore.localSet e.fb e.tmpI32
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.i64Load e.fb 3 8
-          let _ = @wcore.localSet e.fb e.tmpI64
-          let _ = @wcore.localGet e.fb e.tmpI32
-          let _ = @wcore.localGet e.fb e.tmpI64
-          let _ = @wcore.callFn e.fb e.rt.retain
-          let _ = @wcore.localGet e.fb dl
-          let _ = @wcore.i32Load e.fb 2 0
-          let _ = @wcore.localGet e.fb dl
-          let _ = @wcore.i64Load e.fb 3 8
-          let _ = @wcore.callFn e.fb e.rt.release
-          let _ = @wcore.localGet e.fb dl
-          let _ = @wcore.localGet e.fb e.tmpI32
-          let _ = @wcore.i32Store e.fb 2 0
-          let _ = @wcore.localGet e.fb dl
-          let _ = @wcore.localGet e.fb e.tmpI64
-          @wcore.i64Store e.fb 3 8
-        | @mir.MvObj ->
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.i64Load e.fb 3 8
-          let _ = @wcore.op e.fb 167
-          let _ = @wcore.localTee e.fb e.tmpI32
-          let _ = emitFastRetainObj e.fb e.rt e.tmpI32
-          wfAssignValTop e dst @mir.MvObj
-        | @mir.MvInt ->
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.i64Load e.fb 3 8
-          wfAssignValTop e dst @mir.MvInt
-        | @mir.MvU64 ->
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.i64Load e.fb 3 8
-          wfAssignValTop e dst @mir.MvU64
-        | @mir.MvF32 ->
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.i64Load e.fb 3 8
-          let _ = @wcore.op e.fb 167
-          let _ = @wcore.op e.fb 190
-          wfAssignValTop e dst @mir.MvF32
-        | @mir.MvF64 ->
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.i64Load e.fb 3 8
-          let _ = @wcore.op e.fb 191
-          wfAssignValTop e dst @mir.MvF64
-        | @mir.MvBool ->
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.i64Load e.fb 3 8
-          let _ = @wcore.op e.fb 167
-          wfAssignValTop e dst @mir.MvBool
-        | @mir.MvI8 ->
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.i64Load e.fb 3 8
-          let _ = @wcore.op e.fb 167
-          wfAssignValTop e dst @mir.MvI8
-        | @mir.MvI16 ->
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.i64Load e.fb 3 8
-          let _ = @wcore.op e.fb 167
-          wfAssignValTop e dst @mir.MvI16
-        | @mir.MvI32 ->
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.i64Load e.fb 3 8
-          let _ = @wcore.op e.fb 167
-          wfAssignValTop e dst @mir.MvI32
-        | @mir.MvU8 ->
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.i64Load e.fb 3 8
-          let _ = @wcore.op e.fb 167
-          wfAssignValTop e dst @mir.MvU8
-        | @mir.MvU16 ->
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.i64Load e.fb 3 8
-          let _ = @wcore.op e.fb 167
-          wfAssignValTop e dst @mir.MvU16
-        | @mir.MvU32 ->
-          let _ = @wcore.localGet e.fb sl
-          let _ = @wcore.i64Load e.fb 3 8
-          let _ = @wcore.op e.fb 167
-          wfAssignValTop e dst @mir.MvU32
-        | _ -> wfAssignUnit e dst
+      if isUnboxMultiTy dty then unboxSlotsFromMemVal e.fb dty sl dl e.tmpI32
+      else
+        match dty with
+          | @mir.MvSimd dsty ->
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.i32Load e.fb 2 0
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.i64Load e.fb 3 8
+            let _ = @wcore.i32Const e.fb (@simd_opt.simdElemCode dsty.elem)
+            let _ = @wcore.i32Const e.fb dsty.lanes
+            let _ = @wcore.i32Const e.fb (@simd_opt.simdTotalBytes dsty)
+            let _ = @wcore.callFn e.fb e.rt.simdUnboxPtr
+            let _ = @wcore.localSet e.fb e.tmpI32
+            @wcore.simdEmitLoadChunks e.fb dsty e.tmpI32 dl false
+          | @mir.MvVal ->
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.i32Load e.fb 2 0
+            let _ = @wcore.localSet e.fb e.tmpI32
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.i64Load e.fb 3 8
+            let _ = @wcore.localSet e.fb e.tmpI64
+            let _ = @wcore.localGet e.fb e.tmpI32
+            let _ = @wcore.localGet e.fb e.tmpI64
+            let _ = @wcore.callFn e.fb e.rt.retain
+            let _ = @wcore.localGet e.fb dl
+            let _ = @wcore.i32Load e.fb 2 0
+            let _ = @wcore.localGet e.fb dl
+            let _ = @wcore.i64Load e.fb 3 8
+            let _ = @wcore.callFn e.fb e.rt.release
+            let _ = @wcore.localGet e.fb dl
+            let _ = @wcore.localGet e.fb e.tmpI32
+            let _ = @wcore.i32Store e.fb 2 0
+            let _ = @wcore.localGet e.fb dl
+            let _ = @wcore.localGet e.fb e.tmpI64
+            @wcore.i64Store e.fb 3 8
+          | @mir.MvObj ->
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.i64Load e.fb 3 8
+            let _ = @wcore.op e.fb 167
+            let _ = @wcore.localTee e.fb e.tmpI32
+            let _ = emitFastRetainObj e.fb e.rt e.tmpI32
+            wfAssignValTop e dst @mir.MvObj
+          | @mir.MvInt ->
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.i64Load e.fb 3 8
+            wfAssignValTop e dst @mir.MvInt
+          | @mir.MvU64 ->
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.i64Load e.fb 3 8
+            wfAssignValTop e dst @mir.MvU64
+          | @mir.MvF32 ->
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.i64Load e.fb 3 8
+            let _ = @wcore.op e.fb 167
+            let _ = @wcore.op e.fb 190
+            wfAssignValTop e dst @mir.MvF32
+          | @mir.MvF64 ->
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.i64Load e.fb 3 8
+            let _ = @wcore.op e.fb 191
+            wfAssignValTop e dst @mir.MvF64
+          | @mir.MvBool ->
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.i64Load e.fb 3 8
+            let _ = @wcore.op e.fb 167
+            wfAssignValTop e dst @mir.MvBool
+          | @mir.MvI8 ->
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.i64Load e.fb 3 8
+            let _ = @wcore.op e.fb 167
+            wfAssignValTop e dst @mir.MvI8
+          | @mir.MvI16 ->
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.i64Load e.fb 3 8
+            let _ = @wcore.op e.fb 167
+            wfAssignValTop e dst @mir.MvI16
+          | @mir.MvI32 ->
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.i64Load e.fb 3 8
+            let _ = @wcore.op e.fb 167
+            wfAssignValTop e dst @mir.MvI32
+          | @mir.MvU8 ->
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.i64Load e.fb 3 8
+            let _ = @wcore.op e.fb 167
+            wfAssignValTop e dst @mir.MvU8
+          | @mir.MvU16 ->
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.i64Load e.fb 3 8
+            let _ = @wcore.op e.fb 167
+            wfAssignValTop e dst @mir.MvU16
+          | @mir.MvU32 ->
+            let _ = @wcore.localGet e.fb sl
+            let _ = @wcore.i64Load e.fb 3 8
+            let _ = @wcore.op e.fb 167
+            wfAssignValTop e dst @mir.MvU32
+          | _ -> wfAssignUnit e dst
     | _ -> wfAssignUnit e dst
 
 fn wfMoveTmpOut : WasmFastEmit -> Int -> Unit with { Mut }
@@ -1116,6 +1169,20 @@ fn wfMoveTmpOut e dst =
   let dl = wfLoc e dst
   let _ =
     match dty with
+      | @mir.MvOptInt ->
+        let _ = unboxSlotsFromMemVal e.fb dty e.framePtr dl e.tmpI32
+        let _ = @wcore.localGet e.fb e.framePtr
+        let _ = @wcore.i32Load e.fb 2 0
+        let _ = @wcore.localGet e.fb e.framePtr
+        let _ = @wcore.i64Load e.fb 3 8
+        @wcore.callFn e.fb e.rt.release
+      | @mir.MvFlatBox _ _ ->
+        let _ = unboxSlotsFromMemVal e.fb dty e.framePtr dl e.tmpI32
+        let _ = @wcore.localGet e.fb e.framePtr
+        let _ = @wcore.i32Load e.fb 2 0
+        let _ = @wcore.localGet e.fb e.framePtr
+        let _ = @wcore.i64Load e.fb 3 8
+        @wcore.callFn e.fb e.rt.release
       | @mir.MvSimd dsty ->
         let _ = @wcore.localGet e.fb e.framePtr
         let _ = @wcore.i32Load e.fb 2 0
@@ -1237,6 +1304,30 @@ fn wfWriteScratchTrack e locals i n temps =
     let ty = wfTy e id
     let _ =
       match ty with
+        | @mir.MvOptInt ->
+          let t = @wcore.addLocal e.fb (@wcore.vtI32 ())
+          let _ = unboxBoxSlotsToObj e.fb e.rt ty (wfLoc e id) e.simdScratch
+          let _ = @wcore.localSet e.fb t
+          let _ = @mutableArray.push temps t
+          let _ = @wcore.localGet e.fb e.framePtr
+          let _ = @wcore.i32Const e.fb 3
+          let _ = @wcore.i32Store e.fb 2 off
+          let _ = @wcore.localGet e.fb e.framePtr
+          let _ = @wcore.localGet e.fb t
+          let _ = @wcore.op e.fb 173
+          @wcore.i64Store e.fb 3 (off + 8)
+        | @mir.MvFlatBox _ _ ->
+          let t = @wcore.addLocal e.fb (@wcore.vtI32 ())
+          let _ = unboxBoxSlotsToObj e.fb e.rt ty (wfLoc e id) e.simdScratch
+          let _ = @wcore.localSet e.fb t
+          let _ = @mutableArray.push temps t
+          let _ = @wcore.localGet e.fb e.framePtr
+          let _ = @wcore.i32Const e.fb 3
+          let _ = @wcore.i32Store e.fb 2 off
+          let _ = @wcore.localGet e.fb e.framePtr
+          let _ = @wcore.localGet e.fb t
+          let _ = @wcore.op e.fb 173
+          @wcore.i64Store e.fb 3 (off + 8)
         | @mir.MvSimd sty ->
           let t = wfBoxSimdToTemp e id sty temps
           let _ = @wcore.localGet e.fb e.framePtr
@@ -1288,32 +1379,56 @@ fn wfWriteScratchTrack e locals i n temps =
 
 fn wfPushCallArgs : WasmFastEmit -> List Int -> List @mir.MirValTy -> Int -> Int -> Unit with { Mut }
 fn wfPushCallArgs e args ptys i n =
+  wfPushCallArgsTrack e args ptys i n (@mutableArray.new ())
+
+fn wfPushCallArgsTrack : WasmFastEmit -> List Int -> List @mir.MirValTy -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn wfPushCallArgsTrack e args ptys i n temps =
   if i >= n then ()
   else
     let aid = @wcore.mirListItem args i
+    let aty = wfTy e aid
+    let pty = @wcore.mirListItem ptys i
     let _ =
-      match @wcore.mirListItem ptys i with
-        | @mir.MvInt -> wfPushAsI64 e aid
-        | @mir.MvU64 -> wfPushAsI64 e aid
-        | @mir.MvF32 -> wfPushAsF32 e aid
-        | @mir.MvF64 -> wfPushAsF64 e aid
-        | @mir.MvSimd sty ->
-          let k = @simd_opt.simdChunkCount sty
-          if fastIsSimd (wfTy e aid) then
-            @wcore.pushSimdChunks e.fb (wfLoc e aid) 0 k
-          else
-            let tmpBase = @wcore.allocConsecV128 e.fb k
-            let _ = wfPushAsTagVal e aid
-            let _ = @wcore.i32Const e.fb (@simd_opt.simdElemCode sty.elem)
-            let _ = @wcore.i32Const e.fb sty.lanes
-            let _ = @wcore.i32Const e.fb (@simd_opt.simdTotalBytes sty)
-            let _ = @wcore.callFn e.fb e.rt.simdUnboxPtr
-            let _ = @wcore.localSet e.fb e.tmpI32
-            let _ = @wcore.simdEmitLoadChunks e.fb sty e.tmpI32 tmpBase false
-            @wcore.pushSimdChunks e.fb tmpBase 0 k
-        | @mir.MvVal -> @wcore.localGet e.fb (wfLoc e aid)
-        | _ -> wfPushAsI32 e aid
-    wfPushCallArgs e args ptys (i + 1) n
+      if isUnboxMultiTy pty then
+        let k = unboxValSlotCount pty
+        if fastValTyEq aty pty then unboxPushSlots e.fb (wfLoc e aid) 0 k
+        else
+          let tmpBase = unboxAllocSlots e.fb pty
+          let _ =
+            match aty with
+              | @mir.MvObj -> unboxSlotsFromPtr e.fb pty (wfLoc e aid) tmpBase
+              | @mir.MvVal -> unboxSlotsFromMemVal e.fb pty (wfLoc e aid) tmpBase e.tmpI32
+              | _ -> unboxZeroSlots e.fb pty tmpBase
+          unboxPushSlots e.fb tmpBase 0 k
+      else if isUnboxMultiTy aty then
+        let t = @wcore.addLocal e.fb (@wcore.vtI32 ())
+        let _ = unboxBoxSlotsToObj e.fb e.rt aty (wfLoc e aid) e.simdScratch
+        let _ = @wcore.localSet e.fb t
+        let _ = @mutableArray.push temps t
+        @wcore.localGet e.fb t
+      else
+        match pty with
+          | @mir.MvInt -> wfPushAsI64 e aid
+          | @mir.MvU64 -> wfPushAsI64 e aid
+          | @mir.MvF32 -> wfPushAsF32 e aid
+          | @mir.MvF64 -> wfPushAsF64 e aid
+          | @mir.MvSimd sty ->
+            let k = @simd_opt.simdChunkCount sty
+            if fastIsSimd aty then
+              @wcore.pushSimdChunks e.fb (wfLoc e aid) 0 k
+            else
+              let tmpBase = @wcore.allocConsecV128 e.fb k
+              let _ = wfPushAsTagVal e aid
+              let _ = @wcore.i32Const e.fb (@simd_opt.simdElemCode sty.elem)
+              let _ = @wcore.i32Const e.fb sty.lanes
+              let _ = @wcore.i32Const e.fb (@simd_opt.simdTotalBytes sty)
+              let _ = @wcore.callFn e.fb e.rt.simdUnboxPtr
+              let _ = @wcore.localSet e.fb e.tmpI32
+              let _ = @wcore.simdEmitLoadChunks e.fb sty e.tmpI32 tmpBase false
+              @wcore.pushSimdChunks e.fb tmpBase 0 k
+          | @mir.MvVal -> @wcore.localGet e.fb (wfLoc e aid)
+          | _ -> wfPushAsI32 e aid
+    wfPushCallArgsTrack e args ptys (i + 1) n temps
 
 fn wfEmitBinary : WasmFastEmit -> Int -> @syn.BinOp -> Int -> Int -> Unit with { Mut }
 fn wfEmitBinary e dst opKind lhs rhs =
@@ -1405,170 +1520,183 @@ fn wfEmitBinary e dst opKind lhs rhs =
       let _ = @wcore.callFn e.fb e.rt.strConcat
       wfAssignValTop e dst @mir.MvObj
     | @syn.OpEq ->
-      let lt = wfTy e lhs
-      let rt = wfTy e rhs
-      let temps = @mutableArray.new ()
-      let _ =
-        match lt with
-          | @mir.MvInt ->
-            match rt with
-              | @mir.MvInt ->
-                let _ = @wcore.localGet e.fb (wfLoc e lhs)
-                let _ = @wcore.localGet e.fb (wfLoc e rhs)
-                @wcore.op e.fb 81
-              | _ ->
-                let _ = wfPushAsTagValTrack e lhs temps
-                let _ = wfPushAsTagValTrack e rhs temps
-                @wcore.callFn e.fb e.rt.valEq
-          | @mir.MvBool ->
-            match rt with
-              | @mir.MvBool ->
-                let _ = @wcore.localGet e.fb (wfLoc e lhs)
-                let _ = @wcore.localGet e.fb (wfLoc e rhs)
-                @wcore.op e.fb 70
-              | _ ->
-                let _ = wfPushAsTagValTrack e lhs temps
-                let _ = wfPushAsTagValTrack e rhs temps
-                @wcore.callFn e.fb e.rt.valEq
-          | _ ->
-            let _ = wfPushAsTagValTrack e lhs temps
-            let _ = wfPushAsTagValTrack e rhs temps
-            @wcore.callFn e.fb e.rt.valEq
-      let _ = wfReleaseTemps e temps 0 (@mutableArray.len temps)
-      wfAssignValTop e dst @mir.MvBool
+      if wfUnboxTryBinaryEq e dst false lhs rhs then ()
+      else
+        let lt = wfTy e lhs
+        let rt = wfTy e rhs
+        let temps = @mutableArray.new ()
+        let _ =
+          match lt with
+            | @mir.MvInt ->
+              match rt with
+                | @mir.MvInt ->
+                  let _ = @wcore.localGet e.fb (wfLoc e lhs)
+                  let _ = @wcore.localGet e.fb (wfLoc e rhs)
+                  @wcore.op e.fb 81
+                | _ ->
+                  let _ = wfPushAsTagValTrack e lhs temps
+                  let _ = wfPushAsTagValTrack e rhs temps
+                  @wcore.callFn e.fb e.rt.valEq
+            | @mir.MvBool ->
+              match rt with
+                | @mir.MvBool ->
+                  let _ = @wcore.localGet e.fb (wfLoc e lhs)
+                  let _ = @wcore.localGet e.fb (wfLoc e rhs)
+                  @wcore.op e.fb 70
+                | _ ->
+                  let _ = wfPushAsTagValTrack e lhs temps
+                  let _ = wfPushAsTagValTrack e rhs temps
+                  @wcore.callFn e.fb e.rt.valEq
+            | _ ->
+              let _ = wfPushAsTagValTrack e lhs temps
+              let _ = wfPushAsTagValTrack e rhs temps
+              @wcore.callFn e.fb e.rt.valEq
+        let _ = wfReleaseTemps e temps 0 (@mutableArray.len temps)
+        wfAssignValTop e dst @mir.MvBool
     | @syn.OpNeq ->
-      let lt = wfTy e lhs
-      let rt = wfTy e rhs
-      let temps = @mutableArray.new ()
-      let _ =
-        match lt with
-          | @mir.MvInt ->
-            match rt with
-              | @mir.MvInt ->
-                let _ = @wcore.localGet e.fb (wfLoc e lhs)
-                let _ = @wcore.localGet e.fb (wfLoc e rhs)
-                @wcore.op e.fb 82
-              | _ ->
-                let _ = wfPushAsTagValTrack e lhs temps
-                let _ = wfPushAsTagValTrack e rhs temps
-                let _ = @wcore.callFn e.fb e.rt.valEq
-                @wcore.op e.fb 69
-          | @mir.MvBool ->
-            match rt with
-              | @mir.MvBool ->
-                let _ = @wcore.localGet e.fb (wfLoc e lhs)
-                let _ = @wcore.localGet e.fb (wfLoc e rhs)
-                @wcore.op e.fb 71
-              | _ ->
-                let _ = wfPushAsTagValTrack e lhs temps
-                let _ = wfPushAsTagValTrack e rhs temps
-                let _ = @wcore.callFn e.fb e.rt.valEq
-                @wcore.op e.fb 69
-          | _ ->
-            let _ = wfPushAsTagValTrack e lhs temps
-            let _ = wfPushAsTagValTrack e rhs temps
-            let _ = @wcore.callFn e.fb e.rt.valEq
-            @wcore.op e.fb 69
-      let _ = wfReleaseTemps e temps 0 (@mutableArray.len temps)
-      wfAssignValTop e dst @mir.MvBool
+      if wfUnboxTryBinaryEq e dst true lhs rhs then ()
+      else
+        let lt = wfTy e lhs
+        let rt = wfTy e rhs
+        let temps = @mutableArray.new ()
+        let _ =
+          match lt with
+            | @mir.MvInt ->
+              match rt with
+                | @mir.MvInt ->
+                  let _ = @wcore.localGet e.fb (wfLoc e lhs)
+                  let _ = @wcore.localGet e.fb (wfLoc e rhs)
+                  @wcore.op e.fb 82
+                | _ ->
+                  let _ = wfPushAsTagValTrack e lhs temps
+                  let _ = wfPushAsTagValTrack e rhs temps
+                  let _ = @wcore.callFn e.fb e.rt.valEq
+                  @wcore.op e.fb 69
+            | @mir.MvBool ->
+              match rt with
+                | @mir.MvBool ->
+                  let _ = @wcore.localGet e.fb (wfLoc e lhs)
+                  let _ = @wcore.localGet e.fb (wfLoc e rhs)
+                  @wcore.op e.fb 71
+                | _ ->
+                  let _ = wfPushAsTagValTrack e lhs temps
+                  let _ = wfPushAsTagValTrack e rhs temps
+                  let _ = @wcore.callFn e.fb e.rt.valEq
+                  @wcore.op e.fb 69
+            | _ ->
+              let _ = wfPushAsTagValTrack e lhs temps
+              let _ = wfPushAsTagValTrack e rhs temps
+              let _ = @wcore.callFn e.fb e.rt.valEq
+              @wcore.op e.fb 69
+        let _ = wfReleaseTemps e temps 0 (@mutableArray.len temps)
+        wfAssignValTop e dst @mir.MvBool
 
 fn wfEmitBoxGet : WasmFastEmit -> Int -> Int -> Int -> Unit with { Mut }
 fn wfEmitBoxGet e dst target idx =
-  let dty = wfTy e dst
-  let _ = wfPushAsI32 e target
-  let _ = @wcore.localTee e.fb e.tmpI32
-  let _ = @wcore.i32Const e.fb 0
-  let _ = @wcore.op e.fb 71
-  let _ = @wcore.ifEmpty e.fb
-  let _ = @wcore.i32Const e.fb idx
-  let _ = @wcore.localGet e.fb e.tmpI32
-  let _ = @wcore.i32Load e.fb 2 16
-  let _ = @wcore.op e.fb 73
-  let _ = @wcore.ifEmpty e.fb
-  let off = 24 + idx * 16
-  let _ =
-    match dty with
-      | @mir.MvInt ->
+  if wfUnboxTryBoxGet e dst target idx then ()
+  else
+    let dty = wfTy e dst
+    let _ = wfPushAsI32 e target
+    let _ = @wcore.localTee e.fb e.tmpI32
+    let _ = @wcore.i32Const e.fb 0
+    let _ = @wcore.op e.fb 71
+    let _ = @wcore.ifEmpty e.fb
+    let _ = @wcore.i32Const e.fb idx
+    let _ = @wcore.localGet e.fb e.tmpI32
+    let _ = @wcore.i32Load e.fb 2 16
+    let _ = @wcore.op e.fb 73
+    let _ = @wcore.ifEmpty e.fb
+    let off = 24 + idx * 16
+    let _ =
+      if isUnboxMultiTy dty then
         let _ = @wcore.localGet e.fb e.tmpI32
-        let _ = @wcore.i64Load e.fb 3 (off + 8)
-        wfAssignValTop e dst @mir.MvInt
-      | @mir.MvBool ->
-        let _ = @wcore.localGet e.fb e.tmpI32
-        let _ = @wcore.i64Load e.fb 3 (off + 8)
-        let _ = @wcore.op e.fb 167
-        wfAssignValTop e dst @mir.MvBool
-      | @mir.MvObj ->
-        let _ = @wcore.localGet e.fb e.tmpI32
-        let _ = @wcore.i64Load e.fb 3 (off + 8)
-        let _ = @wcore.op e.fb 167
+        let _ = @wcore.i32Const e.fb off
+        let _ = @wcore.op e.fb 106
         let _ = @wcore.localSet e.fb e.tmpI32b
-        let _ = emitFastRetainObj e.fb e.rt e.tmpI32b
-        let _ = @wcore.localGet e.fb e.tmpI32b
-        wfAssignValTop e dst @mir.MvObj
-      | @mir.MvVal ->
-        let _ = wfPushAsTagVal e target
-        let _ = @wcore.i32Const e.fb idx
-        let _ = @wcore.localGet e.fb e.framePtr
-        let _ = @wcore.callFn e.fb e.rt.boxGet
-        wfMoveTmpOut e dst
-      | @mir.MvSimd _ ->
-        let _ = wfPushAsTagVal e target
-        let _ = @wcore.i32Const e.fb idx
-        let _ = @wcore.localGet e.fb e.framePtr
-        let _ = @wcore.callFn e.fb e.rt.boxGet
-        wfMoveTmpOut e dst
-      | @mir.MvU64 ->
-        let _ = @wcore.localGet e.fb e.tmpI32
-        let _ = @wcore.i64Load e.fb 3 (off + 8)
-        wfAssignValTop e dst @mir.MvU64
-      | @mir.MvF32 ->
-        let _ = @wcore.localGet e.fb e.tmpI32
-        let _ = @wcore.i64Load e.fb 3 (off + 8)
-        let _ = @wcore.op e.fb 167
-        let _ = @wcore.op e.fb 190
-        wfAssignValTop e dst @mir.MvF32
-      | @mir.MvF64 ->
-        let _ = @wcore.localGet e.fb e.tmpI32
-        let _ = @wcore.i64Load e.fb 3 (off + 8)
-        let _ = @wcore.op e.fb 191
-        wfAssignValTop e dst @mir.MvF64
-      | @mir.MvI8 ->
-        let _ = @wcore.localGet e.fb e.tmpI32
-        let _ = @wcore.i64Load e.fb 3 (off + 8)
-        let _ = @wcore.op e.fb 167
-        wfAssignValTop e dst @mir.MvI8
-      | @mir.MvI16 ->
-        let _ = @wcore.localGet e.fb e.tmpI32
-        let _ = @wcore.i64Load e.fb 3 (off + 8)
-        let _ = @wcore.op e.fb 167
-        wfAssignValTop e dst @mir.MvI16
-      | @mir.MvI32 ->
-        let _ = @wcore.localGet e.fb e.tmpI32
-        let _ = @wcore.i64Load e.fb 3 (off + 8)
-        let _ = @wcore.op e.fb 167
-        wfAssignValTop e dst @mir.MvI32
-      | @mir.MvU8 ->
-        let _ = @wcore.localGet e.fb e.tmpI32
-        let _ = @wcore.i64Load e.fb 3 (off + 8)
-        let _ = @wcore.op e.fb 167
-        wfAssignValTop e dst @mir.MvU8
-      | @mir.MvU16 ->
-        let _ = @wcore.localGet e.fb e.tmpI32
-        let _ = @wcore.i64Load e.fb 3 (off + 8)
-        let _ = @wcore.op e.fb 167
-        wfAssignValTop e dst @mir.MvU16
-      | @mir.MvU32 ->
-        let _ = @wcore.localGet e.fb e.tmpI32
-        let _ = @wcore.i64Load e.fb 3 (off + 8)
-        let _ = @wcore.op e.fb 167
-        wfAssignValTop e dst @mir.MvU32
-      | @mir.MvUnit -> wfAssignUnit e dst
-      | _ -> wfAssignUnit e dst
-  let _ = @wcore.elseOp e.fb
-  let _ = wfAssignUnit e dst
-  let _ = @wcore.endOp e.fb
-  let _ = @wcore.elseOp e.fb
-  let _ = wfAssignUnit e dst
-  @wcore.endOp e.fb
+        unboxSlotsFromMemVal e.fb dty e.tmpI32b (wfLoc e dst) e.tmpI32
+      else
+        match dty with
+          | @mir.MvInt ->
+            let _ = @wcore.localGet e.fb e.tmpI32
+            let _ = @wcore.i64Load e.fb 3 (off + 8)
+            wfAssignValTop e dst @mir.MvInt
+          | @mir.MvBool ->
+            let _ = @wcore.localGet e.fb e.tmpI32
+            let _ = @wcore.i64Load e.fb 3 (off + 8)
+            let _ = @wcore.op e.fb 167
+            wfAssignValTop e dst @mir.MvBool
+          | @mir.MvObj ->
+            let _ = @wcore.localGet e.fb e.tmpI32
+            let _ = @wcore.i64Load e.fb 3 (off + 8)
+            let _ = @wcore.op e.fb 167
+            let _ = @wcore.localSet e.fb e.tmpI32b
+            let _ = if wfIsElided e dst then () else emitFastRetainObj e.fb e.rt e.tmpI32b
+            let _ = @wcore.localGet e.fb e.tmpI32b
+            wfAssignValTop e dst @mir.MvObj
+          | @mir.MvVal ->
+            let _ = wfPushAsTagVal e target
+            let _ = @wcore.i32Const e.fb idx
+            let _ = @wcore.localGet e.fb e.framePtr
+            let _ = @wcore.callFn e.fb e.rt.boxGet
+            wfMoveTmpOut e dst
+          | @mir.MvSimd _ ->
+            let _ = wfPushAsTagVal e target
+            let _ = @wcore.i32Const e.fb idx
+            let _ = @wcore.localGet e.fb e.framePtr
+            let _ = @wcore.callFn e.fb e.rt.boxGet
+            wfMoveTmpOut e dst
+          | @mir.MvU64 ->
+            let _ = @wcore.localGet e.fb e.tmpI32
+            let _ = @wcore.i64Load e.fb 3 (off + 8)
+            wfAssignValTop e dst @mir.MvU64
+          | @mir.MvF32 ->
+            let _ = @wcore.localGet e.fb e.tmpI32
+            let _ = @wcore.i64Load e.fb 3 (off + 8)
+            let _ = @wcore.op e.fb 167
+            let _ = @wcore.op e.fb 190
+            wfAssignValTop e dst @mir.MvF32
+          | @mir.MvF64 ->
+            let _ = @wcore.localGet e.fb e.tmpI32
+            let _ = @wcore.i64Load e.fb 3 (off + 8)
+            let _ = @wcore.op e.fb 191
+            wfAssignValTop e dst @mir.MvF64
+          | @mir.MvI8 ->
+            let _ = @wcore.localGet e.fb e.tmpI32
+            let _ = @wcore.i64Load e.fb 3 (off + 8)
+            let _ = @wcore.op e.fb 167
+            wfAssignValTop e dst @mir.MvI8
+          | @mir.MvI16 ->
+            let _ = @wcore.localGet e.fb e.tmpI32
+            let _ = @wcore.i64Load e.fb 3 (off + 8)
+            let _ = @wcore.op e.fb 167
+            wfAssignValTop e dst @mir.MvI16
+          | @mir.MvI32 ->
+            let _ = @wcore.localGet e.fb e.tmpI32
+            let _ = @wcore.i64Load e.fb 3 (off + 8)
+            let _ = @wcore.op e.fb 167
+            wfAssignValTop e dst @mir.MvI32
+          | @mir.MvU8 ->
+            let _ = @wcore.localGet e.fb e.tmpI32
+            let _ = @wcore.i64Load e.fb 3 (off + 8)
+            let _ = @wcore.op e.fb 167
+            wfAssignValTop e dst @mir.MvU8
+          | @mir.MvU16 ->
+            let _ = @wcore.localGet e.fb e.tmpI32
+            let _ = @wcore.i64Load e.fb 3 (off + 8)
+            let _ = @wcore.op e.fb 167
+            wfAssignValTop e dst @mir.MvU16
+          | @mir.MvU32 ->
+            let _ = @wcore.localGet e.fb e.tmpI32
+            let _ = @wcore.i64Load e.fb 3 (off + 8)
+            let _ = @wcore.op e.fb 167
+            wfAssignValTop e dst @mir.MvU32
+          | @mir.MvUnit -> wfAssignUnit e dst
+          | _ -> wfAssignUnit e dst
+    let _ = @wcore.elseOp e.fb
+    let _ = wfAssignUnit e dst
+    let _ = @wcore.endOp e.fb
+    let _ = @wcore.elseOp e.fb
+    let _ = wfAssignUnit e dst
+    @wcore.endOp e.fb
 
 fn wfEmitBuiltin : WasmFastEmit -> Int -> String -> List Int -> Bool -> Unit with { Mut }

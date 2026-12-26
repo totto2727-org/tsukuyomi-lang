@@ -634,6 +634,7 @@ pub export fn tky_promote_shared_obj(obj: ?*abi.TkyObjHeader) callconv(.c) void 
         },
         abi.TKY_OBJ_ARRAY, abi.TKY_OBJ_MUT_ARRAY => {
             const v: *abi.TkyVec = @ptrCast(@alignCast(o));
+            if (v.hdr.tag != abi.TKY_ARRAY_LAYOUT_VAL) return;
             if (v.data) |data| {
                 for (0..v.len) |i| {
                     tky_promote_shared_val(data[i]);
@@ -877,10 +878,11 @@ pub export fn tky_val_eq(a: abi.TkyVal, b: abi.TkyVal) callconv(.c) bool {
         abi.TKY_TAG_OBJ => blk: {
             const ao = a.payload.obj;
             const bo = b.payload.obj;
-            if (ao == bo and (ao == null or ao.?.kind != abi.TKY_OBJ_SIMD)) break :blk true;
+            if (ao == bo and (ao == null or (ao.?.kind != abi.TKY_OBJ_SIMD and ao.?.kind != abi.TKY_OBJ_ARRAY))) break :blk true;
             const oa = ao orelse break :blk false;
             const ob = bo orelse break :blk false;
-            if (oa.kind != ob.kind or oa.tag != ob.tag) break :blk false;
+            if (oa.kind != ob.kind) break :blk false;
+            if (oa.kind != abi.TKY_OBJ_ARRAY and oa.tag != ob.tag) break :blk false;
             switch (oa.kind) {
                 abi.TKY_OBJ_STRING => {
                     const sa: *const abi.TkyString = @ptrCast(@alignCast(oa));
@@ -908,10 +910,33 @@ pub export fn tky_val_eq(a: abi.TkyVal, b: abi.TkyVal) callconv(.c) bool {
                     const vb: *const abi.TkyVec = @ptrCast(@alignCast(ob));
                     if (va.len != vb.len) break :blk false;
                     if (va.len == 0) break :blk true;
-                    const da = va.data orelse break :blk false;
-                    const db = vb.data orelse break :blk false;
+                    if (oa.tag == ob.tag) {
+                        if (oa.tag == abi.TKY_ARRAY_LAYOUT_I64) {
+                            if (oa == ob) break :blk true;
+                            const da: [*]const i64 = @ptrCast(@alignCast(va.data orelse break :blk false));
+                            const db: [*]const i64 = @ptrCast(@alignCast(vb.data orelse break :blk false));
+                            break :blk std.mem.eql(i64, da[0..va.len], db[0..va.len]);
+                        }
+                        if (oa.tag == abi.TKY_ARRAY_LAYOUT_F64) {
+                            const da: [*]const f64 = @ptrCast(@alignCast(va.data orelse break :blk false));
+                            const db: [*]const f64 = @ptrCast(@alignCast(vb.data orelse break :blk false));
+                            for (0..va.len) |i| {
+                                if (!(da[i] == db[i])) break :blk false;
+                            }
+                            break :blk true;
+                        }
+                        const da = va.data orelse break :blk false;
+                        const db = vb.data orelse break :blk false;
+                        for (0..va.len) |i| {
+                            if (!tky_val_eq(da[i], db[i])) break :blk false;
+                        }
+                        break :blk true;
+                    }
+                    if (va.data == null or vb.data == null) break :blk false;
                     for (0..va.len) |i| {
-                        if (!tky_val_eq(da[i], db[i])) break :blk false;
+                        if (!tky_val_eq(collections.vecBorrowVal(va, i), collections.vecBorrowVal(vb, i))) {
+                            break :blk false;
+                        }
                     }
                     break :blk true;
                 },
@@ -1033,9 +1058,9 @@ pub fn valHashU32(v: abi.TkyVal) u32 {
                     const a: *const abi.TkyVec = @ptrCast(@alignCast(o));
                     var h: u32 = 2166136261 ^ abi.TKY_OBJ_ARRAY;
                     h = (h *% 16777619) ^ @as(u32, @truncate(a.len));
-                    if (a.data) |data| {
+                    if (a.data != null) {
                         for (0..a.len) |i| {
-                            h = (h *% 16777619) ^ valHashU32(data[i]);
+                            h = (h *% 16777619) ^ valHashU32(collections.vecBorrowVal(a, i));
                         }
                     }
                     break :blk h;

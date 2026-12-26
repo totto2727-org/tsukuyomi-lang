@@ -1,0 +1,530 @@
+-- Whitebox unit tests for mir_opt (escape_codec, escape, sroa, clos_elim, opt_driver).
+
+fn mkEmptyProg : List @mir.MirFn -> List @mir.MirClosureFn -> @mir.MirProgram
+fn mkEmptyProg fns cls =
+  @mir.MirProgram {
+    moduleName = "test_mod",
+    functions = fns,
+    closures = cls,
+    foreignDecls = [],
+    tsForeignDecls = [],
+    swiftForeignDecls = [],
+    kotlinForeignDecls = [],
+    wasmForeignDecls = [],
+    exports = [],
+    cSources = [],
+    nativeLibs = [],
+    entryFn = ""
+  }
+
+fn mkEmptyUnit : List @mir.MirFn -> List @mir.MirClosureFn -> @mir.PkgMirUnit
+fn mkEmptyUnit fns cls =
+  @mir.PkgMirUnit {
+    pkgId = 1,
+    pkgPath = "test/pkg",
+    functions = fns,
+    closures = cls,
+    foreignDecls = [],
+    exports = [],
+    cSources = [],
+    nativeLibs = [],
+    fastMetas = [],
+    escapeBlob = "",
+    escapeBlob = "",
+    hasMain = false,
+    mainSymbol = "",
+    mainParamCount = 0,
+    usesSpecialForeign = false
+  }
+
+fn mkScalarFastMeta : String -> List @mir.MirValTy -> @mir.MirFnFastMeta
+fn mkScalarFastMeta sym ltys =
+  @mir.MirFnFastMeta {
+    fallible = false,
+    needsCtx = true,
+    symbol = sym,
+    paramTys = [],
+    retTy = @mir.MvInt,
+    localTys = ltys,
+    invariantObjParams = [],
+    borrowedParam = []
+  }
+
+fn hasMakeBox : List @mir.MirStmt -> Int -> Int -> Bool
+fn hasMakeBox stmts i n =
+  if i < 0 || i >= n || i >= @list.len stmts then false
+  else
+    let hit =
+      match @list.at stmts i with
+        | @mir.MMakeBox _ _ _ _ -> true
+        | @mir.MIf _ tb eb _ _ _ -> hasMakeBox tb 0 (@list.len tb) || hasMakeBox eb 0 (@list.len eb)
+        | _ -> false
+    if hit then true else hasMakeBox stmts (i + 1) n
+
+fn hasBoxGet : List @mir.MirStmt -> Int -> Int -> Bool
+fn hasBoxGet stmts i n =
+  if i < 0 || i >= n || i >= @list.len stmts then false
+  else
+    let hit =
+      match @list.at stmts i with
+        | @mir.MBoxGet _ _ _ -> true
+        | @mir.MIf _ tb eb _ _ _ -> hasBoxGet tb 0 (@list.len tb) || hasBoxGet eb 0 (@list.len eb)
+        | _ -> false
+    if hit then true else hasBoxGet stmts (i + 1) n
+
+fn hasCallDirectSym : List @mir.MirStmt -> String -> Int -> Int -> Bool
+fn hasCallDirectSym stmts sym i n =
+  if i < 0 || i >= n || i >= @list.len stmts then false
+  else
+    match @list.at stmts i with
+      | @mir.MCallDirect _ s _ _ ->
+        if s == sym then true else hasCallDirectSym stmts sym (i + 1) n
+      | _ -> hasCallDirectSym stmts sym (i + 1) n
+
+fn hasCallClosure : List @mir.MirStmt -> Int -> Int -> Bool
+fn hasCallClosure stmts i n =
+  if i < 0 || i >= n || i >= @list.len stmts then false
+  else
+    match @list.at stmts i with
+      | @mir.MCallClosure _ _ _ _ -> true
+      | _ -> hasCallClosure stmts (i + 1) n
+
+test "escape_codec round-trips metadata and fails closed on corrupt input" =
+  let spec = @mir_facts.MirStackBoxSpec { localId = 2, kind = 2, tag = 0, fieldCount = 2, scalarOnly = true }
+  let meta = @mir_facts.MirFnEscapeMeta {
+    symbol = "fn_a",
+    nonEscapingParams = [true, false],
+    stackBoxes = [spec],
+    elideRcLocals = [2],
+    devirtClosureCount = 1,
+    sroaBoxCount = 3
+  }
+  let encoded = encodeEscapeMetas [meta]
+  let decoded = decodeEscapeMetas encoded
+  let _ = @test.assertEq (@list.len decoded) 1
+  if @list.len decoded > 0 then
+    let d0 = @list.at decoded 0
+    let _ = @test.assertEq d0.symbol "fn_a"
+    let _ = @test.assertTrue (@mir_facts.hasStackBox d0 2)
+    let _ = @test.assertTrue (@mir_facts.isElidedRcLocal d0 2)
+    let _ = @test.assertTrue (@mir_facts.isParamNonEscaping d0 0)
+    let _ = @test.assertTrue (not (@mir_facts.isParamNonEscaping d0 1))
+    let _ = @test.assertEq d0.devirtClosureCount 1
+    let _ = @test.assertEq d0.sroaBoxCount 3
+    let _ = @test.assertEq (@list.len (decodeEscapeMetas "")) 0
+    let _ = @test.assertEq (@list.len (decodeEscapeMetas "bad-header")) 0
+    @test.assertEq (@list.len (decodeEscapeMetas (encoded ++ "junk"))) 0
+  else
+    @test.assertTrue false
+
+test "escape marks non-escaping scalar record stack-allocated and elides rc" =
+  let f = @mir.MirFn {
+    symbol = "scalar_box",
+    paramCount = 0,
+    localsCount = 4,
+    body = [
+      @mir.MConstInt 0 10,
+      @mir.MConstInt 1 20,
+      @mir.MMakeBox 2 2 0 [0, 1],
+      @mir.MBoxGet 3 2 0
+    ],
+    retLocal = 3,
+    simdLocalTys = []
+  }
+  let fast = @mutableMap.new ()
+  let _ = @mutableMap.set fast "scalar_box" (mkScalarFastMeta "scalar_box" [@mir.MvInt, @mir.MvInt, @mir.MvObj, @mir.MvInt])
+  let escMap = analyzeProgramEscape (mkEmptyProg [f] []) fast
+  let m = @mutableMap.getOr escMap "scalar_box" (@mir_facts.emptyFnEscapeMeta "scalar_box")
+  let _ = @test.assertTrue (@mir_facts.hasStackBox m 2)
+  let _ = @test.assertTrue (@mir_facts.isElidedRcLocal m 2)
+  match @mir_facts.findStackBox m 2 with
+    | Some sb -> @test.assertTrue sb.scalarOnly
+    | None -> @test.assertTrue false
+
+fn mkSinkFn : String -> @mir.MirStmt -> @mir.MirFn
+fn mkSinkFn sym sinkStmt =
+  @mir.MirFn {
+    symbol = sym,
+    paramCount = 0,
+    localsCount = 5,
+    body = [
+      @mir.MConstInt 0 1,
+      @mir.MMakeBox 1 2 0 [0],
+      sinkStmt,
+      @mir.MConstInt 4 0
+    ],
+    retLocal = 4,
+    simdLocalTys = []
+  }
+
+test "escape rejects all fail-closed escape sinks" =
+  let fRet = @mir.MirFn {
+    symbol = "esc_ret",
+    paramCount = 0,
+    localsCount = 2,
+    body = [@mir.MConstInt 0 1, @mir.MMakeBox 1 2 0 [0]],
+    retLocal = 1,
+    simdLocalTys = []
+  }
+  let fRaise = mkSinkFn "esc_raise" (@mir.MRaise 1)
+  let fCatch = mkSinkFn "esc_catch" (@mir.MCatch [@mir.MMakeBox 2 2 0 [0]] 2 3 [] 2)
+  let fForeign = mkSinkFn "esc_foreign" (@mir.MCallForeign 2 "c_sink" [@mir.MirForeignArg { local = 1, ty = @mir.FVal }] @mir.FUnit)
+  let fList = mkSinkFn "esc_list" (@mir.MMakeList 2 [1])
+  let fClos = mkSinkFn "esc_clos" (@mir.MCallClosure 2 3 [1] "")
+  let fScope = mkSinkFn "esc_scope" (@mir.MCallBuiltin 2 "scope.acquireRelease" [1] "")
+  let fFiber = mkSinkFn "esc_fiber" (@mir.MCallBuiltin 2 "fiber.fork" [1] "")
+  let fMutArr = mkSinkFn "esc_mutarr" (@mir.MCallBuiltin 2 "mutableArray.push" [3, 1] "")
+  let fUnk = mkSinkFn "esc_unknown" (@mir.MCallBuiltin 2 "custom.unknown" [1] "")
+  let fns = [fRet, fRaise, fCatch, fForeign, fList, fClos, fScope, fFiber, fMutArr, fUnk]
+  let escMap = analyzeProgramEscape (mkEmptyProg fns []) (@mutableMap.new ())
+  let _ = @test.assertTrue (not (@mir_facts.hasStackBox (@mutableMap.getOr escMap "esc_ret" (@mir_facts.emptyFnEscapeMeta "")) 1))
+  let _ = @test.assertTrue (not (@mir_facts.hasStackBox (@mutableMap.getOr escMap "esc_raise" (@mir_facts.emptyFnEscapeMeta "")) 1))
+  let _ = @test.assertTrue (not (@mir_facts.hasStackBox (@mutableMap.getOr escMap "esc_catch" (@mir_facts.emptyFnEscapeMeta "")) 2))
+  let _ = @test.assertTrue (not (@mir_facts.hasStackBox (@mutableMap.getOr escMap "esc_foreign" (@mir_facts.emptyFnEscapeMeta "")) 1))
+  let _ = @test.assertTrue (not (@mir_facts.hasStackBox (@mutableMap.getOr escMap "esc_list" (@mir_facts.emptyFnEscapeMeta "")) 1))
+  let _ = @test.assertTrue (not (@mir_facts.hasStackBox (@mutableMap.getOr escMap "esc_clos" (@mir_facts.emptyFnEscapeMeta "")) 1))
+  let _ = @test.assertTrue (not (@mir_facts.hasStackBox (@mutableMap.getOr escMap "esc_scope" (@mir_facts.emptyFnEscapeMeta "")) 1))
+  let _ = @test.assertTrue (not (@mir_facts.hasStackBox (@mutableMap.getOr escMap "esc_fiber" (@mir_facts.emptyFnEscapeMeta "")) 1))
+  let _ = @test.assertTrue (not (@mir_facts.hasStackBox (@mutableMap.getOr escMap "esc_mutarr" (@mir_facts.emptyFnEscapeMeta "")) 1))
+  @test.assertTrue (not (@mir_facts.hasStackBox (@mutableMap.getOr escMap "esc_unknown" (@mir_facts.emptyFnEscapeMeta "")) 1))
+
+test "escape interprocedural cycle stays non-escaping while sink poisons caller" =
+  let cycA = @mir.MirFn {
+    symbol = "cyc_a",
+    paramCount = 1,
+    localsCount = 3,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MCallDirect 1 "cyc_b" [0] "",
+      @mir.MConstInt 2 0
+    ],
+    retLocal = 2,
+    simdLocalTys = []
+  }
+  let cycB = @mir.MirFn {
+    symbol = "cyc_b",
+    paramCount = 1,
+    localsCount = 3,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MCallDirect 1 "cyc_a" [0] "",
+      @mir.MConstInt 2 0
+    ],
+    retLocal = 2,
+    simdLocalTys = []
+  }
+  let leakLeaf = @mir.MirFn {
+    symbol = "leak_leaf",
+    paramCount = 1,
+    localsCount = 3,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MCallBuiltin 1 "mutableArray.push" [2, 0] "",
+      @mir.MConstInt 2 0
+    ],
+    retLocal = 2,
+    simdLocalTys = []
+  }
+  let leakCaller = @mir.MirFn {
+    symbol = "leak_caller",
+    paramCount = 1,
+    localsCount = 3,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MCallDirect 1 "leak_leaf" [0] "",
+      @mir.MConstInt 2 0
+    ],
+    retLocal = 2,
+    simdLocalTys = []
+  }
+  let escMap = analyzeProgramEscape (mkEmptyProg [cycA, cycB, leakLeaf, leakCaller] []) (@mutableMap.new ())
+  let _ = @test.assertTrue (@mir_facts.isParamNonEscaping (@mutableMap.getOr escMap "cyc_a" (@mir_facts.emptyFnEscapeMeta "")) 0)
+  let _ = @test.assertTrue (@mir_facts.isParamNonEscaping (@mutableMap.getOr escMap "cyc_b" (@mir_facts.emptyFnEscapeMeta "")) 0)
+  let _ = @test.assertTrue (not (@mir_facts.isParamNonEscaping (@mutableMap.getOr escMap "leak_leaf" (@mir_facts.emptyFnEscapeMeta "")) 0))
+  @test.assertTrue (not (@mir_facts.isParamNonEscaping (@mutableMap.getOr escMap "leak_caller" (@mir_facts.emptyFnEscapeMeta "")) 0))
+
+test "sroa eliminates single-def record and 2-branch Option while keeping escaping box" =
+  let fRec = @mir.MirFn {
+    symbol = "sroa_rec",
+    paramCount = 0,
+    localsCount = 6,
+    body = [
+      @mir.MConstInt 0 7,
+      @mir.MConstInt 1 9,
+      @mir.MMakeBox 2 2 0 [0, 1],
+      @mir.MBoxTag 3 2,
+      @mir.MBoxGet 4 2 1,
+      @mir.MMatch 2 [
+        @mir.MirMatchArm {
+          cond = @mir.CondTagEq 0,
+          binds = [@mir.MirPatBind { path = [0], local = 5 }],
+          body = [],
+          resultVal = 5
+        }
+      ] 4
+    ],
+    retLocal = 4,
+    simdLocalTys = []
+  }
+  let fOpt = @mir.MirFn {
+    symbol = "sroa_opt",
+    paramCount = 0,
+    localsCount = 9,
+    body = [
+      @mir.MConstBool 0 true,
+      @mir.MConstInt 1 42,
+      @mir.MIf 0 [@mir.MMakeBox 2 3 1 [1]] [@mir.MMakeBox 3 3 0 []] 4 2 3,
+      @mir.MMatch 4 [
+        @mir.MirMatchArm {
+          cond = @mir.CondTagEq 1,
+          binds = [@mir.MirPatBind { path = [0], local = 5 }],
+          body = [],
+          resultVal = 5
+        },
+        @mir.MirMatchArm {
+          cond = @mir.CondTagEq 0,
+          binds = [],
+          body = [@mir.MConstInt 6 0],
+          resultVal = 6
+        }
+      ] 7
+    ],
+    retLocal = 7,
+    simdLocalTys = []
+  }
+  let fEsc = @mir.MirFn {
+    symbol = "sroa_esc",
+    paramCount = 0,
+    localsCount = 2,
+    body = [@mir.MConstInt 0 5, @mir.MMakeBox 1 2 0 [0]],
+    retLocal = 1,
+    simdLocalTys = []
+  }
+  let (r1, c1) = sroaFn fRec (@mutableMap.new ())
+  let _ = @test.assertEq c1 1
+  let _ = @test.assertTrue (not (hasMakeBox r1.body 0 (@list.len r1.body)))
+  let _ = @test.assertTrue (not (hasBoxGet r1.body 0 (@list.len r1.body)))
+  let (r2, c2) = sroaFn fOpt (@mutableMap.new ())
+  let _ = @test.assertEq c2 1
+  let _ = @test.assertTrue (not (hasMakeBox r2.body 0 (@list.len r2.body)))
+  let (r3, c3) = sroaFn fEsc (@mutableMap.new ())
+  let _ = @test.assertEq c3 0
+  @test.assertTrue (hasMakeBox r3.body 0 (@list.len r3.body))
+
+test "clos_elim devirtualizes non-escaping closures and leaves escaping closures alone" =
+  let cfn = @mir.MirClosureFn {
+    symbol = "clos_add",
+    captureCount = 1,
+    paramCount = 1,
+    localsCount = 3,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PCapture 0),
+      @mir.MAssignCopy 1 (@mir.PParam 0),
+      @mir.MBinary 2 @syn.OpAdd 0 1
+    ],
+    retLocal = 2,
+    simdLocalTys = []
+  }
+  let cmap = @mutableMap.new ()
+  let _ = @mutableMap.set cmap "clos_add" cfn
+  let fOk = @mir.MirFn {
+    symbol = "caller_ok",
+    paramCount = 0,
+    localsCount = 4,
+    body = [
+      @mir.MConstInt 0 10,
+      @mir.MConstInt 1 5,
+      @mir.MMakeClosure 2 "clos_add" [0],
+      @mir.MCallClosure 3 2 [1] "",
+      @mir.MRelease 2
+    ],
+    retLocal = 3,
+    simdLocalTys = []
+  }
+  let fEscRet = @mir.MirFn {
+    symbol = "caller_esc_ret",
+    paramCount = 0,
+    localsCount = 2,
+    body = [@mir.MConstInt 0 10, @mir.MMakeClosure 1 "clos_add" [0]],
+    retLocal = 1,
+    simdLocalTys = []
+  }
+  let fEscScope = @mir.MirFn {
+    symbol = "caller_esc_scope",
+    paramCount = 0,
+    localsCount = 3,
+    body = [
+      @mir.MConstInt 0 10,
+      @mir.MMakeClosure 1 "clos_add" [0],
+      @mir.MCallBuiltin 2 "scope.ensuring" [1] ""
+    ],
+    retLocal = 2,
+    simdLocalTys = []
+  }
+  let seen = @mutableMap.new ()
+  let directs = @mutableArray.new ()
+  let (d1, n1) = devirtClosuresFn fOk cmap seen directs
+  let _ = @test.assertEq n1 1
+  let _ = @test.assertEq (@mutableArray.len directs) 1
+  let _ = @test.assertTrue (hasCallDirectSym d1.body "clos_add_direct" 0 (@list.len d1.body))
+  let _ = @test.assertTrue (not (hasCallClosure d1.body 0 (@list.len d1.body)))
+  let (_, n2) = devirtClosuresFn fEscRet cmap seen directs
+  let _ = @test.assertEq n2 0
+  let (_, n3) = devirtClosuresFn fEscScope cmap seen directs
+  @test.assertEq n3 0
+
+test "opt_driver runs optimizeProgramO2a and unit escapeBlob round-trip" =
+  let cfn = @mir.MirClosureFn {
+    symbol = "cl_inc",
+    captureCount = 1,
+    paramCount = 1,
+    localsCount = 3,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PCapture 0),
+      @mir.MAssignCopy 1 (@mir.PParam 0),
+      @mir.MBinary 2 @syn.OpAdd 0 1
+    ],
+    retLocal = 2,
+    simdLocalTys = []
+  }
+  let fMain = @mir.MirFn {
+    symbol = "o2a_main",
+    paramCount = 0,
+    localsCount = 7,
+    body = [
+      @mir.MConstInt 0 1,
+      @mir.MConstInt 1 2,
+      @mir.MMakeBox 2 2 0 [0, 1],
+      @mir.MBoxGet 3 2 0,
+      @mir.MMakeClosure 4 "cl_inc" [0],
+      @mir.MCallClosure 5 4 [3] "",
+      @mir.MRelease 4,
+      @mir.MRelease 2
+    ],
+    retLocal = 5,
+    simdLocalTys = []
+  }
+  let prog = mkEmptyProg [fMain] [cfn]
+  let meta0 = @mir.MirOptMeta { fastFns = @mutableMap.new (), escapeFns = @mutableMap.new () }
+  let (prog2, meta2) = optimizeProgramO2a prog meta0
+  let _ = @test.assertEq (@list.len prog2.functions) 2
+  let mProg = @mutableMap.getOr meta2.escapeFns "o2a_main" (@mir_facts.emptyFnEscapeMeta "")
+  let _ = @test.assertEq mProg.devirtClosureCount 1
+  let _ = @test.assertEq mProg.sroaBoxCount 1
+  let unit = mkEmptyUnit [fMain] [cfn]
+  let (unit2, _) = optimizePkgUnitO2a unit (@mutableMap.new ())
+  let _ = @test.assertTrue (@str.len unit2.escapeBlob > 0)
+  let decoded = decodeUnitEscapeMetas [unit2]
+  let mUnit = @mutableMap.getOr decoded "o2a_main" (@mir_facts.emptyFnEscapeMeta "")
+  let _ = @test.assertEq mUnit.devirtClosureCount 1
+  @test.assertEq mUnit.sroaBoxCount 1
+
+test "escape rejects scalar stack box in self-recursive function" =
+  let fSelf = @mir.MirFn {
+    symbol = "esc_self_rec",
+    paramCount = 1,
+    localsCount = 5,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MConstInt 1 1,
+      @mir.MMakeBox 2 2 0 [1],
+      @mir.MCallDirect 3 "esc_self_rec" [2] "",
+      @mir.MConstInt 4 0
+    ],
+    retLocal = 4,
+    simdLocalTys = []
+  }
+  let fastMap = @mutableMap.new ()
+  let _ = @mutableMap.set fastMap "esc_self_rec" (@mir.MirFnFastMeta {
+    symbol = "esc_self_rec", fallible = false, needsCtx = true,
+    paramTys = [@mir.MvObj], retTy = @mir.MvInt,
+    localTys = [@mir.MvObj, @mir.MvInt, @mir.MvObj, @mir.MvInt, @mir.MvInt],
+    invariantObjParams = [false], borrowedParam = [0, -1, -1, -1, -1]
+  })
+  let escMap = analyzeProgramEscape (mkEmptyProg [fSelf] []) fastMap
+  let m = @mutableMap.getOr escMap "esc_self_rec" (@mir_facts.emptyFnEscapeMeta "")
+  @test.assertTrue (not (@mir_facts.hasStackBox m 2))
+
+test "devirtClosuresFn refuses to devirtualize suspending closure while devirtualizing sync closure" =
+  let cSusp = @mir.MirClosureFn {
+    symbol = "cl_susp_yield",
+    captureCount = 0,
+    paramCount = 1,
+    localsCount = 2,
+    body = [
+      @mir.MConstUnit 0,
+      @mir.MCallBuiltin 1 "fiber.yieldNow" [0] ""
+    ],
+    retLocal = 1,
+    simdLocalTys = []
+  }
+  let cSync = @mir.MirClosureFn {
+    symbol = "cl_pure_sync",
+    captureCount = 0,
+    paramCount = 1,
+    localsCount = 2,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MBinary 1 @syn.OpAdd 0 0
+    ],
+    retLocal = 1,
+    simdLocalTys = []
+  }
+  let fHost = @mir.MirFn {
+    symbol = "host_susp_clos",
+    paramCount = 0,
+    localsCount = 6,
+    body = [
+      @mir.MConstInt 0 5,
+      @mir.MMakeClosure 1 "cl_susp_yield" [],
+      @mir.MCallClosure 2 1 [0] "",
+      @mir.MMakeClosure 3 "cl_pure_sync" [],
+      @mir.MCallClosure 4 3 [0] "",
+      @mir.MConstInt 5 0
+    ],
+    retLocal = 5,
+    simdLocalTys = []
+  }
+  let cmap = @mutableMap.new ()
+  let _ = @mutableMap.set cmap cSusp.symbol cSusp
+  let _ = @mutableMap.set cmap cSync.symbol cSync
+  let (fOut, cnt) = devirtClosuresFn fHost cmap (@mutableMap.new ()) (@mutableArray.new ())
+  let _ = @test.assertEq cnt 1
+  @test.assertTrue (hasCallClosure fOut.body 0 (@list.len fOut.body))
+
+test "escape produces zero stackBoxes and elideRcLocals for suspending function" =
+  let fSusp = @mir.MirFn {
+    symbol = "esc_susp_fn",
+    paramCount = 0,
+    localsCount = 5,
+    body = [
+      @mir.MConstInt 0 7,
+      @mir.MMakeBox 1 2 0 [0],
+      @mir.MConstUnit 2,
+      @mir.MCallBuiltin 3 "fiber.yieldNow" [2] "",
+      @mir.MBoxGet 4 1 0
+    ],
+    retLocal = 4,
+    simdLocalTys = []
+  }
+  let fSleep = @mir.MirFn {
+    symbol = "esc_sleep_fn",
+    paramCount = 0,
+    localsCount = 5,
+    body = [
+      @mir.MConstInt 0 1,
+      @mir.MMakeBox 1 2 0 [0],
+      @mir.MCallBuiltin 2 "clock.sleepMs" [0] "",
+      @mir.MBoxGet 3 1 0,
+      @mir.MConstInt 4 0
+    ],
+    retLocal = 4,
+    simdLocalTys = []
+  }
+  let escMap = analyzeProgramEscape (mkEmptyProg [fSusp, fSleep] []) (@mutableMap.new ())
+  let mSusp = @mutableMap.getOr escMap "esc_susp_fn" (@mir_facts.emptyFnEscapeMeta "")
+  let mSleep = @mutableMap.getOr escMap "esc_sleep_fn" (@mir_facts.emptyFnEscapeMeta "")
+  let _ = @test.assertEq (@list.len mSusp.stackBoxes) 0
+  let _ = @test.assertEq (@list.len mSusp.elideRcLocals) 0
+  let _ = @test.assertEq (@list.len mSleep.stackBoxes) 0
+  @test.assertEq (@list.len mSleep.elideRcLocals) 0

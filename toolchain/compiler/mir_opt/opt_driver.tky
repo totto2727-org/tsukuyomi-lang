@@ -1,0 +1,293 @@
+-- Orchestrator for O2a MIR optimizations: closure devirtualization, SROA,
+-- Perceus release refresh on modified functions, escape analysis, and unit metadata codec.
+
+fn stripReleasesMatchArms : List @mir.MirMatchArm -> Int -> Int -> MutableArray @mir.MirMatchArm -> List @mir.MirMatchArm with { Mut }
+fn stripReleasesMatchArms arms i n out =
+  if i < 0 || i >= n || i >= @list.len arms then @mutableArray.toList out
+  else
+    let a = @list.at arms i
+    let body2 = stripReleasesStmts a.body 0 (@list.len a.body) (@mutableArray.new ())
+    let _ = @mutableArray.push out (@mir.MirMatchArm { cond = a.cond, binds = a.binds, body = body2, resultVal = a.resultVal })
+    stripReleasesMatchArms arms (i + 1) n out
+
+fn stripReleasesCatchArms : List @mir.MirCatchArm -> Int -> Int -> MutableArray @mir.MirCatchArm -> List @mir.MirCatchArm with { Mut }
+fn stripReleasesCatchArms arms i n out =
+  if i < 0 || i >= n || i >= @list.len arms then @mutableArray.toList out
+  else
+    let a = @list.at arms i
+    let body2 = stripReleasesStmts a.body 0 (@list.len a.body) (@mutableArray.new ())
+    let _ = @mutableArray.push out (@mir.MirCatchArm {
+      hasTag = a.hasTag, errorTag = a.errorTag, hasErrBind = a.hasErrBind,
+      errBind = a.errBind, fieldBinds = a.fieldBinds, body = body2, resultVal = a.resultVal
+    })
+    stripReleasesCatchArms arms (i + 1) n out
+
+fn stripReleasesStmts : List @mir.MirStmt -> Int -> Int -> MutableArray @mir.MirStmt -> List @mir.MirStmt with { Mut }
+fn stripReleasesStmts stmts i n out =
+  if i < 0 || i >= n || i >= @list.len stmts then @mutableArray.toList out
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MRelease _ -> ()
+        | @mir.MIf cond tb eb dst tv ev ->
+          let tb2 = stripReleasesStmts tb 0 (@list.len tb) (@mutableArray.new ())
+          let eb2 = stripReleasesStmts eb 0 (@list.len eb) (@mutableArray.new ())
+          @mutableArray.push out (@mir.MIf cond tb2 eb2 dst tv ev)
+        | @mir.MMatch scrut arms dst ->
+          let arms2 = stripReleasesMatchArms arms 0 (@list.len arms) (@mutableArray.new ())
+          @mutableArray.push out (@mir.MMatch scrut arms2 dst)
+        | @mir.MCatch tb tv el arms dst ->
+          let tb2 = stripReleasesStmts tb 0 (@list.len tb) (@mutableArray.new ())
+          let arms2 = stripReleasesCatchArms arms 0 (@list.len arms) (@mutableArray.new ())
+          @mutableArray.push out (@mir.MCatch tb2 tv el arms2 dst)
+        | @mir.MWithLayerEnv en pe ll body ->
+          let body2 = stripReleasesStmts body 0 (@list.len body) (@mutableArray.new ())
+          @mutableArray.push out (@mir.MWithLayerEnv en pe ll body2)
+        | @mir.MStripMinedLoop il sl el st ch body ->
+          let body2 = stripReleasesStmts body 0 (@list.len body) (@mutableArray.new ())
+          @mutableArray.push out (@mir.MStripMinedLoop il sl el st ch body2)
+        | _ -> @mutableArray.push out s
+    stripReleasesStmts stmts (i + 1) n out
+
+fn stripReleasesFn : @mir.MirFn -> @mir.MirFn with { Mut }
+fn stripReleasesFn f =
+  @mir.MirFn {
+    symbol = f.symbol,
+    paramCount = f.paramCount,
+    localsCount = f.localsCount,
+    body = stripReleasesStmts f.body 0 (@list.len f.body) (@mutableArray.new ()),
+    retLocal = f.retLocal,
+    simdLocalTys = f.simdLocalTys
+  }
+
+fn indexClosures : List @mir.MirClosureFn -> Int -> Int -> MutableMap String @mir.MirClosureFn -> Unit with { Mut }
+fn indexClosures cls i n out =
+  if i < 0 || i >= n || i >= @list.len cls then ()
+  else
+    let c = @list.at cls i
+    let _ = @mutableMap.set out c.symbol c
+    indexClosures cls (i + 1) n out
+
+fn appendFns : MutableArray @mir.MirFn -> List @mir.MirFn -> Int -> Int -> Unit with { Mut }
+fn appendFns out xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    appendFns out xs (i + 1) n
+
+fn runPerceusSubset : List @mir.MirFn -> String -> List @mir.MirFn with { Mut }
+fn runPerceusSubset modFns moduleName =
+  let mini = @mir.MirProgram {
+    moduleName = moduleName,
+    functions = modFns,
+    closures = [],
+    foreignDecls = [],
+    tsForeignDecls = [],
+    swiftForeignDecls = [],
+    kotlinForeignDecls = [],
+    wasmForeignDecls = [],
+    exports = [],
+    cSources = [],
+    nativeLibs = [],
+    entryFn = ""
+  }
+  (@mir.insertPerceusReleases mini).functions
+
+fn writeBackPerceus : MutableArray @mir.MirFn -> List Int -> List @mir.MirFn -> Int -> Int -> Unit with { Mut }
+fn writeBackPerceus outFns modIdx refreshed i n =
+  if i < 0 || i >= n || i >= @list.len modIdx || i >= @list.len refreshed then ()
+  else
+    let dstIdx = @list.at modIdx i
+    let _ =
+      if dstIdx >= 0 && dstIdx < @mutableArray.len outFns then
+        @mutableArray.setAt outFns dstIdx (@list.at refreshed i)
+      else ()
+    writeBackPerceus outFns modIdx refreshed (i + 1) n
+
+fn padValTys : MutableArray @mir.MirValTy -> Int -> Unit with { Mut }
+fn padValTys xs targetLen =
+  if @mutableArray.len xs >= targetLen then ()
+  else
+    let _ = @mutableArray.push xs @mir.MvVal
+    padValTys xs targetLen
+
+fn padBorrowed : MutableArray Int -> Int -> Unit with { Mut }
+fn padBorrowed xs targetLen =
+  if @mutableArray.len xs >= targetLen then ()
+  else
+    let _ = @mutableArray.push xs (-1)
+    padBorrowed xs targetLen
+
+fn syncFastMetaLocals : MutableMap String @mir.MirFnFastMeta -> @mir.MirFn -> Unit with { Mut }
+fn syncFastMetaLocals fastFns f =
+  if not (@mutableMap.has fastFns f.symbol) then ()
+  else
+    let fm = @mutableMap.getOr fastFns f.symbol (@mir.MirFnFastMeta {
+      fallible = false, needsCtx = true, symbol = f.symbol, paramTys = [], retTy = @mir.MvVal,
+      localTys = [], invariantObjParams = [], borrowedParam = []
+    })
+    if @list.len fm.localTys >= f.localsCount && @list.len fm.borrowedParam >= f.localsCount then ()
+    else
+      let ltys = @mutableArray.fromList fm.localTys
+      let _ = padValTys ltys f.localsCount
+      let bp = @mutableArray.fromList fm.borrowedParam
+      let _ = padBorrowed bp f.localsCount
+      @mutableMap.set fastFns f.symbol (@mir.MirFnFastMeta {
+        fallible = fm.fallible,
+        needsCtx = fm.needsCtx,
+        symbol = fm.symbol,
+        paramTys = fm.paramTys,
+        retTy = fm.retTy,
+        localTys = @mutableArray.toList ltys,
+        invariantObjParams = fm.invariantObjParams,
+        borrowedParam = @mutableArray.toList bp
+      })
+
+fn optimizeFnsLoop : List @mir.MirFn -> Int -> Int -> MutableMap String @mir.MirClosureFn -> MutableMap String Int -> MutableArray @mir.MirFn -> MutableMap String @mir.MirFnFastMeta -> MutableArray @mir.MirFn -> MutableArray Int -> MutableArray @mir.MirFn -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn optimizeFnsLoop fns i n closureMap seenDirect outDirectFns fastFns outFns modIdx modFns devirtCounts sroaCounts =
+  if i < 0 || i >= n || i >= @list.len fns then ()
+  else
+    let f0 = @list.at fns i
+    let (f1, dc) = devirtClosuresFn f0 closureMap seenDirect outDirectFns
+    let _ = if dc > 0 then syncFastMetaLocals fastFns f1 else ()
+    let (f2, sc) = sroaFn f1 fastFns
+    let _ = if sc > 0 then syncFastMetaLocals fastFns f2 else ()
+    let _ = if dc > 0 then @mutableMap.set devirtCounts f0.symbol dc else ()
+    let _ = if sc > 0 then @mutableMap.set sroaCounts f0.symbol sc else ()
+    let _ = @mutableArray.push outFns f2
+    let _ =
+      if dc > 0 || sc > 0 then
+        let _ = @mutableArray.push modIdx i
+        @mutableArray.push modFns (stripReleasesFn f2)
+      else ()
+    optimizeFnsLoop fns (i + 1) n closureMap seenDirect outDirectFns fastFns outFns modIdx modFns devirtCounts sroaCounts
+
+fn mergeCountsIntoEscape : MutableMap String @mir_facts.MirFnEscapeMeta -> List String -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn mergeCountsIntoEscape escMap ks i n devirtCounts sroaCounts =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let dc = @mutableMap.getOr devirtCounts k 0
+    let sc = @mutableMap.getOr sroaCounts k 0
+    let _ =
+      if dc > 0 || sc > 0 then
+        let m = @mutableMap.getOr escMap k (@mir_facts.emptyFnEscapeMeta k)
+        @mutableMap.set escMap k (@mir_facts.MirFnEscapeMeta {
+          symbol = m.symbol,
+          nonEscapingParams = m.nonEscapingParams,
+          stackBoxes = m.stackBoxes,
+          elideRcLocals = m.elideRcLocals,
+          devirtClosureCount = m.devirtClosureCount + dc,
+          sroaBoxCount = m.sroaBoxCount + sc
+        })
+      else ()
+    mergeCountsIntoEscape escMap ks (i + 1) n devirtCounts sroaCounts
+
+fn syncFastMetas : List @mir.MirFnFastMeta -> Int -> Int -> MutableMap String @mir.MirFnFastMeta -> MutableArray @mir.MirFnFastMeta -> List @mir.MirFnFastMeta with { Mut }
+fn syncFastMetas xs i n fastFns out =
+  if i < 0 || i >= n || i >= @list.len xs then @mutableArray.toList out
+  else
+    let fm = @list.at xs i
+    let _ = @mutableArray.push out (@mutableMap.getOr fastFns fm.symbol fm)
+    syncFastMetas xs (i + 1) n fastFns out
+
+pub fn optimizeProgramO2a : @mir.MirProgram -> @mir.MirOptMeta -> (@mir.MirProgram, @mir.MirOptMeta) with { Mut }
+pub fn optimizeProgramO2a prog meta =
+  let closureMap = @mutableMap.new ()
+  let _ = indexClosures prog.closures 0 (@list.len prog.closures) closureMap
+  let seenDirect = @mutableMap.new ()
+  let outDirectFns = @mutableArray.new ()
+  let outFns = @mutableArray.new ()
+  let modIdx = @mutableArray.new ()
+  let modFns = @mutableArray.new ()
+  let devirtCounts = @mutableMap.new ()
+  let sroaCounts = @mutableMap.new ()
+  let _ = optimizeFnsLoop prog.functions 0 (@list.len prog.functions) closureMap seenDirect outDirectFns meta.fastFns outFns modIdx modFns devirtCounts sroaCounts
+  let _ =
+    if @mutableArray.len modFns > 0 then
+      let refreshed = runPerceusSubset (@mutableArray.toList modFns) prog.moduleName
+      writeBackPerceus outFns (@mutableArray.toList modIdx) refreshed 0 (@list.len refreshed)
+    else ()
+  let directList = @mutableArray.toList outDirectFns
+  let _ = appendFns outFns directList 0 (@list.len directList)
+  let prog2 = @mir.MirProgram {
+    moduleName = prog.moduleName,
+    functions = @mutableArray.toList outFns,
+    closures = prog.closures,
+    foreignDecls = prog.foreignDecls,
+    tsForeignDecls = prog.tsForeignDecls,
+    swiftForeignDecls = prog.swiftForeignDecls,
+    kotlinForeignDecls = prog.kotlinForeignDecls,
+    wasmForeignDecls = prog.wasmForeignDecls,
+    exports = prog.exports,
+    cSources = prog.cSources,
+    nativeLibs = prog.nativeLibs,
+    entryFn = prog.entryFn
+  }
+  let escMap = analyzeProgramEscape prog2 meta.fastFns
+  let escKeys = @mutableMap.keys escMap
+  let _ = mergeCountsIntoEscape escMap escKeys 0 (@list.len escKeys) devirtCounts sroaCounts
+  let meta2 = @mir.MirOptMeta { fastFns = meta.fastFns, escapeFns = escMap }
+  (prog2, meta2)
+
+fn seedUnitFastMetas : List @mir.MirFnFastMeta -> Int -> Int -> MutableMap String @mir.MirFnFastMeta -> Unit with { Mut }
+fn seedUnitFastMetas xs i n fastFns =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let fm = @list.at xs i
+    let _ = @mutableMap.set fastFns fm.symbol fm
+    seedUnitFastMetas xs (i + 1) n fastFns
+
+pub fn optimizePkgUnitO2a : @mir.PkgMirUnit -> MutableMap String @mir.MirFnFastMeta -> (@mir.PkgMirUnit, MutableMap String @mir_facts.MirFnEscapeMeta) with { Mut }
+pub fn optimizePkgUnitO2a unit fastFns =
+  let _ = seedUnitFastMetas unit.fastMetas 0 (@list.len unit.fastMetas) fastFns
+  let prog = @mir.MirProgram {
+    moduleName = unit.pkgPath,
+    functions = unit.functions,
+    closures = unit.closures,
+    foreignDecls = unit.foreignDecls,
+    tsForeignDecls = [],
+    swiftForeignDecls = [],
+    kotlinForeignDecls = [],
+    wasmForeignDecls = [],
+    exports = unit.exports,
+    cSources = unit.cSources,
+    nativeLibs = unit.nativeLibs,
+    entryFn = ""
+  }
+  let meta0 = @mir.MirOptMeta { fastFns = fastFns, escapeFns = @mutableMap.new () }
+  let (prog2, meta2) = optimizeProgramO2a prog meta0
+  let fastMetas2 = syncFastMetas unit.fastMetas 0 (@list.len unit.fastMetas) meta2.fastFns (@mutableArray.new ())
+  let blob = encodeEscapeMap meta2.escapeFns
+  let unit2 = @mir.PkgMirUnit {
+    pkgId = unit.pkgId,
+    pkgPath = unit.pkgPath,
+    functions = prog2.functions,
+    closures = prog2.closures,
+    foreignDecls = prog2.foreignDecls,
+    exports = prog2.exports,
+    cSources = prog2.cSources,
+    nativeLibs = prog2.nativeLibs,
+    fastMetas = fastMetas2,
+    escapeBlob = blob,
+    hasMain = unit.hasMain,
+    mainSymbol = unit.mainSymbol,
+    mainParamCount = unit.mainParamCount,
+    usesSpecialForeign = unit.usesSpecialForeign
+  }
+  (unit2, meta2.escapeFns)
+
+fn decodeUnitsLoop : List @mir.PkgMirUnit -> Int -> Int -> MutableMap String @mir_facts.MirFnEscapeMeta -> Unit with { Mut }
+fn decodeUnitsLoop units i n out =
+  if i < 0 || i >= n || i >= @list.len units then ()
+  else
+    let u = @list.at units i
+    let _ = decodeEscapeMetasInto u.escapeBlob out
+    decodeUnitsLoop units (i + 1) n out
+
+pub fn decodeUnitEscapeMetas : List @mir.PkgMirUnit -> MutableMap String @mir_facts.MirFnEscapeMeta with { Mut }
+pub fn decodeUnitEscapeMetas units =
+  let out = @mutableMap.new ()
+  let _ = decodeUnitsLoop units 0 (@list.len units) out
+  out

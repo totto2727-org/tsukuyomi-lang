@@ -1,0 +1,438 @@
+-- Fail-closed devirtualization of non-escaping single-def closures to direct calls.
+
+record ClosCand {
+  clLocal : Int,
+  closSym : String,
+  directSym : String,
+  caps : List Int,
+  snapCaps : List Int,
+  paramCount : Int
+}
+
+fn emptyClosFn : Unit -> @mir.MirClosureFn
+fn emptyClosFn () =
+  @mir.MirClosureFn {
+    symbol = "", captureCount = 0, paramCount = 0, localsCount = 0,
+    body = [], retLocal = 0, simdLocalTys = []
+  }
+
+fn emptyClosCand : Unit -> ClosCand
+fn emptyClosCand () =
+  ClosCand { clLocal = -1, closSym = "", directSym = "", caps = [], snapCaps = [], paramCount = 0 }
+
+fn collectPatBinds : MutableArray Int -> List @mir.MirPatBind -> Int -> Int -> Unit with { Mut }
+fn collectPatBinds defs bs i n =
+  if i < 0 || i >= n || i >= @list.len bs then ()
+  else
+    let _ = bumpDefArr defs (@list.at bs i).local
+    collectPatBinds defs bs (i + 1) n
+
+fn collectFieldBinds : MutableArray Int -> List @mir.MirFieldBind -> Int -> Int -> Unit with { Mut }
+fn collectFieldBinds defs bs i n =
+  if i < 0 || i >= n || i >= @list.len bs then ()
+  else
+    let _ = bumpDefArr defs (@list.at bs i).local
+    collectFieldBinds defs bs (i + 1) n
+
+fn collectMatchArms : MutableArray Int -> List @mir.MirMatchArm -> Int -> Int -> MutableMap String ClosCand -> MutableMap String @mir.MirClosureFn -> Unit with { Mut }
+fn collectMatchArms defs arms i n cands closureMap =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = collectPatBinds defs a.binds 0 (@list.len a.binds)
+    let _ = collectClosStmts defs a.body 0 (@list.len a.body) false cands closureMap
+    collectMatchArms defs arms (i + 1) n cands closureMap
+
+fn collectCatchArms : MutableArray Int -> List @mir.MirCatchArm -> Int -> Int -> MutableMap String ClosCand -> MutableMap String @mir.MirClosureFn -> Unit with { Mut }
+fn collectCatchArms defs arms i n cands closureMap =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = if a.hasErrBind then bumpDefArr defs a.errBind else ()
+    let _ = collectFieldBinds defs a.fieldBinds 0 (@list.len a.fieldBinds)
+    let _ = collectClosStmts defs a.body 0 (@list.len a.body) false cands closureMap
+    collectCatchArms defs arms (i + 1) n cands closureMap
+
+fn isSuspendingOrBlockingBuiltin : String -> Bool
+fn isSuspendingOrBlockingBuiltin name =
+  if @str.startsWith name "fiber." || @str.startsWith name "deferred." ||
+    @str.startsWith name "queue." || @str.startsWith name "semaphore." ||
+    @str.startsWith name "scope." || @str.startsWith name "layer." ||
+    @str.startsWith name "array.parallel" then true
+  else
+    match name with
+      | "clock.sleepMs" -> true
+      | "clock.timeout" -> true
+      | "schedule.retry" -> true
+      | "proc.run" -> true
+      | "proc.capture" -> true
+      | "io.readLine" -> true
+      | "io.readBytes" -> true
+      | "io.readStdinBytes" -> true
+      | _ -> false
+
+fn stmtsMaySuspendArms : List @mir.MirMatchArm -> Int -> Int -> Bool
+fn stmtsMaySuspendArms arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then false
+  else
+    let b = (@list.at arms i).body
+    if stmtsMaySuspend b 0 (@list.len b) then true
+    else stmtsMaySuspendArms arms (i + 1) n
+
+fn stmtsMaySuspendCatch : List @mir.MirCatchArm -> Int -> Int -> Bool
+fn stmtsMaySuspendCatch arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then false
+  else
+    let b = (@list.at arms i).body
+    if stmtsMaySuspend b 0 (@list.len b) then true
+    else stmtsMaySuspendCatch arms (i + 1) n
+
+fn stmtsMaySuspend : List @mir.MirStmt -> Int -> Int -> Bool
+fn stmtsMaySuspend stmts i n =
+  if i < 0 || i >= n || i >= @list.len stmts then false
+  else
+    let hit =
+      match @list.at stmts i with
+        | @mir.MCallBuiltin _ name _ _ -> isSuspendingOrBlockingBuiltin name
+        | @mir.MCallBuiltinUnchecked _ name _ _ -> isSuspendingOrBlockingBuiltin name
+        | @mir.MCallClosure _ _ _ _ -> true
+        | @mir.MCapGetOp _ _ _ _ -> true
+        | @mir.MCallForeign _ _ _ _ -> true
+        | @mir.MCallForeignTs _ _ _ _ _ -> true
+        | @mir.MCallForeignSwift _ _ _ _ _ -> true
+        | @mir.MCallForeignKotlin _ _ _ _ _ -> true
+        | @mir.MCallForeignWasm _ _ _ _ -> true
+        | @mir.MWithLayerEnv _ _ _ _ -> true
+        | @mir.MIf _ tb eb _ _ _ ->
+          stmtsMaySuspend tb 0 (@list.len tb) || stmtsMaySuspend eb 0 (@list.len eb)
+        | @mir.MMatch _ arms _ -> stmtsMaySuspendArms arms 0 (@list.len arms)
+        | @mir.MCatch tb _ _ arms _ ->
+          stmtsMaySuspend tb 0 (@list.len tb) || stmtsMaySuspendCatch arms 0 (@list.len arms)
+        | @mir.MStripMinedLoop _ _ _ _ _ body -> stmtsMaySuspend body 0 (@list.len body)
+        | _ -> false
+    if hit then true else stmtsMaySuspend stmts (i + 1) n
+
+fn collectClosStmts : MutableArray Int -> List @mir.MirStmt -> Int -> Int -> Bool -> MutableMap String ClosCand -> MutableMap String @mir.MirClosureFn -> Unit with { Mut }
+fn collectClosStmts defs stmts i n topLevel cands closureMap =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MMakeClosure dst csym caps ->
+          let _ = bumpDefArr defs dst
+          if topLevel && @mutableMap.has closureMap csym then
+            let cfn = @mutableMap.getOr closureMap csym (emptyClosFn ())
+            if @list.len caps == cfn.captureCount && not (stmtsMaySuspend cfn.body 0 (@list.len cfn.body)) then
+              @mutableMap.set cands (@int.toString dst) (ClosCand {
+                clLocal = dst,
+                closSym = csym,
+                directSym = csym ++ "_direct",
+                caps = caps,
+                snapCaps = [],
+                paramCount = cfn.paramCount
+              })
+            else ()
+          else ()
+        | @mir.MWithLayerEnv _ _ _ body -> collectClosStmts defs body 0 (@list.len body) false cands closureMap
+        | @mir.MIf _ tb eb dst _ _ ->
+          let _ = bumpDefArr defs dst
+          let _ = collectClosStmts defs tb 0 (@list.len tb) false cands closureMap
+          collectClosStmts defs eb 0 (@list.len eb) false cands closureMap
+        | @mir.MCatch tb _ el arms dst ->
+          let _ = bumpDefArr defs dst
+          let _ = bumpDefArr defs el
+          let _ = collectClosStmts defs tb 0 (@list.len tb) false cands closureMap
+          collectCatchArms defs arms 0 (@list.len arms) cands closureMap
+        | @mir.MMatch _ arms dst ->
+          let _ = bumpDefArr defs dst
+          collectMatchArms defs arms 0 (@list.len arms) cands closureMap
+        | @mir.MStripMinedLoop idxL _ _ _ _ body ->
+          let _ = bumpDefArr defs idxL
+          collectClosStmts defs body 0 (@list.len body) false cands closureMap
+        | _ -> bumpDefArr defs (simpleStmtDst s)
+    collectClosStmts defs stmts (i + 1) n topLevel cands closureMap
+
+fn checkClosMatchArms : MutableArray Bool -> MutableMap String ClosCand -> List @mir.MirMatchArm -> Int -> Int -> Unit with { Mut }
+fn checkClosMatchArms bad cands arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = markBad bad a.resultVal
+    let _ = checkClosUses bad cands a.body 0 (@list.len a.body)
+    checkClosMatchArms bad cands arms (i + 1) n
+
+fn checkClosCatchArms : MutableArray Bool -> MutableMap String ClosCand -> List @mir.MirCatchArm -> Int -> Int -> Unit with { Mut }
+fn checkClosCatchArms bad cands arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = markBad bad a.resultVal
+    let _ = if a.hasErrBind then markBad bad a.errBind else ()
+    let _ = checkClosUses bad cands a.body 0 (@list.len a.body)
+    checkClosCatchArms bad cands arms (i + 1) n
+
+fn checkClosUses : MutableArray Bool -> MutableMap String ClosCand -> List @mir.MirStmt -> Int -> Int -> Unit with { Mut }
+fn checkClosUses bad cands stmts i n =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MBoxGet _ target _ -> markBad bad target
+        | @mir.MBoxTag _ target -> markBad bad target
+        | @mir.MCallClosure _ cl args envVar ->
+          let _ = markBadList bad args 0 (@list.len args)
+          let k = @int.toString cl
+          if @mutableMap.has cands k then
+            let c = @mutableMap.getOr cands k (emptyClosCand ())
+            if @str.len envVar > 0 || @list.len args != c.paramCount then
+              markBad bad cl
+            else ()
+          else ()
+        | @mir.MWithLayerEnv _ _ ll body ->
+          let _ = markBad bad ll
+          checkClosUses bad cands body 0 (@list.len body)
+        | @mir.MIf cond tb eb _ tv ev ->
+          let _ = markBad bad cond
+          let _ = markBad bad tv
+          let _ = markBad bad ev
+          let _ = checkClosUses bad cands tb 0 (@list.len tb)
+          checkClosUses bad cands eb 0 (@list.len eb)
+        | @mir.MCatch tb tv el arms dst ->
+          let _ = markBad bad tv
+          let _ = markBad bad el
+          let _ = markBad bad dst
+          let _ = checkClosUses bad cands tb 0 (@list.len tb)
+          checkClosCatchArms bad cands arms 0 (@list.len arms)
+        | @mir.MMatch scrut arms _ ->
+          let _ = markBad bad scrut
+          checkClosMatchArms bad cands arms 0 (@list.len arms)
+        | @mir.MStripMinedLoop idxL st en _ _ body ->
+          let _ = markBad bad idxL
+          let _ = markBad bad st
+          let _ = markBad bad en
+          checkClosUses bad cands body 0 (@list.len body)
+        | _ -> markBadSimpleStmt bad s
+    checkClosUses bad cands stmts (i + 1) n
+
+fn remapPlace : @mir.MirPlace -> Int -> @mir.MirPlace
+fn remapPlace place capCount =
+  match place with
+    | @mir.PCapture idx -> @mir.PParam idx
+    | @mir.PParam idx -> @mir.PParam (capCount + idx)
+    | @mir.PLocal id -> @mir.PLocal id
+
+fn remapMatchArms : List @mir.MirMatchArm -> Int -> Int -> Int -> MutableArray @mir.MirMatchArm -> List @mir.MirMatchArm with { Mut }
+fn remapMatchArms arms i n capCount out =
+  if i < 0 || i >= n || i >= @list.len arms then @mutableArray.toList out
+  else
+    let a = @list.at arms i
+    let body2 = remapStmts a.body 0 (@list.len a.body) capCount (@mutableArray.new ())
+    let _ = @mutableArray.push out (@mir.MirMatchArm { cond = a.cond, binds = a.binds, body = body2, resultVal = a.resultVal })
+    remapMatchArms arms (i + 1) n capCount out
+
+fn remapCatchArms : List @mir.MirCatchArm -> Int -> Int -> Int -> MutableArray @mir.MirCatchArm -> List @mir.MirCatchArm with { Mut }
+fn remapCatchArms arms i n capCount out =
+  if i < 0 || i >= n || i >= @list.len arms then @mutableArray.toList out
+  else
+    let a = @list.at arms i
+    let body2 = remapStmts a.body 0 (@list.len a.body) capCount (@mutableArray.new ())
+    let _ = @mutableArray.push out (@mir.MirCatchArm {
+      hasTag = a.hasTag, errorTag = a.errorTag, hasErrBind = a.hasErrBind,
+      errBind = a.errBind, fieldBinds = a.fieldBinds, body = body2, resultVal = a.resultVal
+    })
+    remapCatchArms arms (i + 1) n capCount out
+
+fn remapStmts : List @mir.MirStmt -> Int -> Int -> Int -> MutableArray @mir.MirStmt -> List @mir.MirStmt with { Mut }
+fn remapStmts stmts i n capCount out =
+  if i < 0 || i >= n || i >= @list.len stmts then @mutableArray.toList out
+  else
+    let s = @list.at stmts i
+    let s2 =
+      match s with
+        | @mir.MAssignCopy dst place -> @mir.MAssignCopy dst (remapPlace place capCount)
+        | @mir.MIf cond tb eb dst tv ev ->
+          let tb2 = remapStmts tb 0 (@list.len tb) capCount (@mutableArray.new ())
+          let eb2 = remapStmts eb 0 (@list.len eb) capCount (@mutableArray.new ())
+          @mir.MIf cond tb2 eb2 dst tv ev
+        | @mir.MMatch scrut arms dst ->
+          let arms2 = remapMatchArms arms 0 (@list.len arms) capCount (@mutableArray.new ())
+          @mir.MMatch scrut arms2 dst
+        | @mir.MCatch tb tv el arms dst ->
+          let tb2 = remapStmts tb 0 (@list.len tb) capCount (@mutableArray.new ())
+          let arms2 = remapCatchArms arms 0 (@list.len arms) capCount (@mutableArray.new ())
+          @mir.MCatch tb2 tv el arms2 dst
+        | @mir.MWithLayerEnv en pe ll body ->
+          let body2 = remapStmts body 0 (@list.len body) capCount (@mutableArray.new ())
+          @mir.MWithLayerEnv en pe ll body2
+        | @mir.MStripMinedLoop il sl el st ch body ->
+          let body2 = remapStmts body 0 (@list.len body) capCount (@mutableArray.new ())
+          @mir.MStripMinedLoop il sl el st ch body2
+        | _ -> s
+    let _ = @mutableArray.push out s2
+    remapStmts stmts (i + 1) n capCount out
+
+fn synthesizeDirectFn : @mir.MirClosureFn -> String -> MutableMap String Int -> MutableArray @mir.MirFn -> Unit with { Mut }
+fn synthesizeDirectFn cfn directSym seenDirect outDirectFns =
+  if @mutableMap.has seenDirect directSym then ()
+  else
+    let _ = @mutableMap.set seenDirect directSym 1
+    let body2 = remapStmts cfn.body 0 (@list.len cfn.body) cfn.captureCount (@mutableArray.new ())
+    @mutableArray.push outDirectFns (@mir.MirFn {
+      symbol = directSym,
+      paramCount = cfn.captureCount + cfn.paramCount,
+      localsCount = cfn.localsCount,
+      body = body2,
+      retLocal = cfn.retLocal,
+      simdLocalTys = cfn.simdLocalTys
+    })
+
+fn allocSnapCaps : Int -> Int -> Ref -> MutableArray Int -> List Int with { Mut }
+fn allocSnapCaps i n nextLocal out =
+  if i < 0 || i >= n then @mutableArray.toList out
+  else
+    let id = @ref.get nextLocal
+    let _ = @ref.set nextLocal (id + 1)
+    let _ = @mutableArray.push out id
+    allocSnapCaps (i + 1) n nextLocal out
+
+fn finalizeClosCands : MutableMap String ClosCand -> List String -> Int -> Int -> MutableArray Int -> MutableArray Bool -> Int -> Ref -> MutableMap String @mir.MirClosureFn -> MutableMap String Int -> MutableArray @mir.MirFn -> MutableMap String ClosCand -> Unit with { Mut }
+fn finalizeClosCands rawCands ks i n defs bad retLocal nextLocal closureMap seenDirect outDirectFns active =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let c = @mutableMap.getOr rawCands k (emptyClosCand ())
+    let ok =
+      c.clLocal >= 0 && c.clLocal < @mutableArray.len defs &&
+      c.clLocal != retLocal &&
+      @mutableArray.getOr defs c.clLocal 0 == 1 &&
+      not (@mutableArray.getOr bad c.clLocal true)
+    let _ =
+      if ok then
+        let cfn = @mutableMap.getOr closureMap c.closSym (emptyClosFn ())
+        let _ = synthesizeDirectFn cfn c.directSym seenDirect outDirectFns
+        let snaps = allocSnapCaps 0 (@list.len c.caps) nextLocal (@mutableArray.new ())
+        @mutableMap.set active k (ClosCand {
+          clLocal = c.clLocal, closSym = c.closSym, directSym = c.directSym,
+          caps = c.caps, snapCaps = snaps, paramCount = c.paramCount
+        })
+      else ()
+    finalizeClosCands rawCands ks (i + 1) n defs bad retLocal nextLocal closureMap seenDirect outDirectFns active
+
+fn appendInts : MutableArray Int -> List Int -> Int -> Int -> Unit with { Mut }
+fn appendInts out xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    appendInts out xs (i + 1) n
+
+fn emitCapCopies : MutableArray @mir.MirStmt -> List Int -> List Int -> Int -> Int -> Unit with { Mut }
+fn emitCapCopies out snaps caps i n =
+  if i < 0 || i >= n || i >= @list.len snaps || i >= @list.len caps then ()
+  else
+    let _ = @mutableArray.push out (@mir.MAssignCopy (@list.at snaps i) (@mir.PLocal (@list.at caps i)))
+    emitCapCopies out snaps caps (i + 1) n
+
+fn rewriteClosMatchArms : List @mir.MirMatchArm -> Int -> Int -> MutableMap String ClosCand -> MutableArray @mir.MirMatchArm -> List @mir.MirMatchArm with { Mut }
+fn rewriteClosMatchArms arms i n active out =
+  if i < 0 || i >= n || i >= @list.len arms then @mutableArray.toList out
+  else
+    let a = @list.at arms i
+    let bodyOut = @mutableArray.new ()
+    let _ = rewriteClosStmts a.body 0 (@list.len a.body) active bodyOut
+    let _ = @mutableArray.push out (@mir.MirMatchArm { cond = a.cond, binds = a.binds, body = @mutableArray.toList bodyOut, resultVal = a.resultVal })
+    rewriteClosMatchArms arms (i + 1) n active out
+
+fn rewriteClosCatchArms : List @mir.MirCatchArm -> Int -> Int -> MutableMap String ClosCand -> MutableArray @mir.MirCatchArm -> List @mir.MirCatchArm with { Mut }
+fn rewriteClosCatchArms arms i n active out =
+  if i < 0 || i >= n || i >= @list.len arms then @mutableArray.toList out
+  else
+    let a = @list.at arms i
+    let bodyOut = @mutableArray.new ()
+    let _ = rewriteClosStmts a.body 0 (@list.len a.body) active bodyOut
+    let _ = @mutableArray.push out (@mir.MirCatchArm {
+      hasTag = a.hasTag, errorTag = a.errorTag, hasErrBind = a.hasErrBind,
+      errBind = a.errBind, fieldBinds = a.fieldBinds, body = @mutableArray.toList bodyOut, resultVal = a.resultVal
+    })
+    rewriteClosCatchArms arms (i + 1) n active out
+
+fn rewriteClosStmts : List @mir.MirStmt -> Int -> Int -> MutableMap String ClosCand -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn rewriteClosStmts stmts i n active out =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MRelease id ->
+          if @mutableMap.has active (@int.toString id) then ()
+          else @mutableArray.push out s
+        | @mir.MMakeClosure dst _ _ ->
+          let dk = @int.toString dst
+          if @mutableMap.has active dk then
+            let c = @mutableMap.getOr active dk (emptyClosCand ())
+            let _ = emitCapCopies out c.snapCaps c.caps 0 (@list.len c.caps)
+            @mutableArray.push out (@mir.MConstUnit dst)
+          else @mutableArray.push out s
+        | @mir.MCallClosure dst cl args _ ->
+          let ck = @int.toString cl
+          if @mutableMap.has active ck then
+            let c = @mutableMap.getOr active ck (emptyClosCand ())
+            let callArgs = @mutableArray.new ()
+            let _ = appendInts callArgs c.snapCaps 0 (@list.len c.snapCaps)
+            let _ = appendInts callArgs args 0 (@list.len args)
+            @mutableArray.push out (@mir.MCallDirect dst c.directSym (@mutableArray.toList callArgs) "")
+          else @mutableArray.push out s
+        | @mir.MIf cond tb eb dst tv ev ->
+          let tbOut = @mutableArray.new ()
+          let _ = rewriteClosStmts tb 0 (@list.len tb) active tbOut
+          let ebOut = @mutableArray.new ()
+          let _ = rewriteClosStmts eb 0 (@list.len eb) active ebOut
+          @mutableArray.push out (@mir.MIf cond (@mutableArray.toList tbOut) (@mutableArray.toList ebOut) dst tv ev)
+        | @mir.MMatch scrut arms dst ->
+          let arms2 = rewriteClosMatchArms arms 0 (@list.len arms) active (@mutableArray.new ())
+          @mutableArray.push out (@mir.MMatch scrut arms2 dst)
+        | @mir.MCatch tb tv el arms dst ->
+          let tbOut = @mutableArray.new ()
+          let _ = rewriteClosStmts tb 0 (@list.len tb) active tbOut
+          let arms2 = rewriteClosCatchArms arms 0 (@list.len arms) active (@mutableArray.new ())
+          @mutableArray.push out (@mir.MCatch (@mutableArray.toList tbOut) tv el arms2 dst)
+        | @mir.MWithLayerEnv en pe ll body ->
+          let bodyOut = @mutableArray.new ()
+          let _ = rewriteClosStmts body 0 (@list.len body) active bodyOut
+          @mutableArray.push out (@mir.MWithLayerEnv en pe ll (@mutableArray.toList bodyOut))
+        | @mir.MStripMinedLoop il sl el st ch body ->
+          let bodyOut = @mutableArray.new ()
+          let _ = rewriteClosStmts body 0 (@list.len body) active bodyOut
+          @mutableArray.push out (@mir.MStripMinedLoop il sl el st ch (@mutableArray.toList bodyOut))
+        | _ -> @mutableArray.push out s
+    rewriteClosStmts stmts (i + 1) n active out
+
+pub fn devirtClosuresFn : @mir.MirFn -> MutableMap String @mir.MirClosureFn -> MutableMap String Int -> MutableArray @mir.MirFn -> (@mir.MirFn, Int) with { Mut }
+pub fn devirtClosuresFn f closureMap seenDirect outDirectFns =
+  let defs = @mir_facts.initZeroArray f.localsCount (@mutableArray.new ())
+  let rawCands = @mutableMap.new ()
+  let _ = collectClosStmts defs f.body 0 (@list.len f.body) true rawCands closureMap
+  let ks = @mutableMap.keys rawCands
+  if @list.len ks == 0 then (f, 0)
+  else
+    let bad = @mir_facts.initFalseArr f.localsCount (@mutableArray.new ())
+    let _ = markBad bad f.retLocal
+    let _ = checkClosUses bad rawCands f.body 0 (@list.len f.body)
+    let nextLocal = @ref.new f.localsCount
+    let active = @mutableMap.new ()
+    let _ = finalizeClosCands rawCands ks 0 (@list.len ks) defs bad f.retLocal nextLocal closureMap seenDirect outDirectFns active
+    let count = @mutableMap.len active
+    if count == 0 then (f, 0)
+    else
+      let out = @mutableArray.new ()
+      let _ = rewriteClosStmts f.body 0 (@list.len f.body) active out
+      let f2 = @mir.MirFn {
+        symbol = f.symbol,
+        paramCount = f.paramCount,
+        localsCount = @ref.get nextLocal,
+        body = @mutableArray.toList out,
+        retLocal = f.retLocal,
+        simdLocalTys = f.simdLocalTys
+      }
+      (f2, count)

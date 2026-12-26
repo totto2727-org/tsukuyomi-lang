@@ -1,0 +1,708 @@
+-- Fail-closed MIR scalar replacement of aggregates (SROA) for non-escaping boxes
+-- and 2-branch Option / small-record MIf expressions.
+
+record TopBox {
+  dst : Int,
+  kind : Int,
+  tag : Int,
+  fields : List Int
+}
+
+record TopIf {
+  dst : Int,
+  tv : Int,
+  ev : Int,
+  tvBox : TopBox,
+  evBox : TopBox,
+  isOption : Bool
+}
+
+record SroaCand {
+  mode : Int,
+  target : Int,
+  tag : Int,
+  fieldCount : Int,
+  snapFields : List Int,
+  tagLocal : Int,
+  tv : Int,
+  ev : Int,
+  tvTag : Int,
+  tvFields : List Int,
+  evTag : Int,
+  evFields : List Int
+}
+
+fn emptyTopBox : Unit -> TopBox
+fn emptyTopBox () = TopBox { dst = -1, kind = 0, tag = 0, fields = [] }
+
+fn emptyTopIf : Unit -> TopIf
+fn emptyTopIf () =
+  TopIf { dst = -1, tv = -1, ev = -1, tvBox = emptyTopBox (), evBox = emptyTopBox (), isOption = false }
+
+fn emptyCand : Unit -> SroaCand
+fn emptyCand () =
+  SroaCand {
+    mode = 0, target = -1, tag = -1, fieldCount = 0, snapFields = [],
+    tagLocal = -1, tv = -1, ev = -1, tvTag = 0, tvFields = [], evTag = 0, evFields = []
+  }
+
+fn valTyEq : @mir.MirValTy -> @mir.MirValTy -> Bool
+fn valTyEq a b =
+  let ca = valTyCode a
+  let pure = @mir_facts.isPureScalarValCode ca
+  pure && ca == valTyCode b
+
+fn defaultInitForTy : Int -> @mir.MirValTy -> (Bool, @mir.MirStmt)
+fn defaultInitForTy id vt =
+  match vt with
+    | @mir.MvInt -> (true, @mir.MConstInt id 0)
+    | @mir.MvBool -> (true, @mir.MConstBool id false)
+    | @mir.MvUnit -> (true, @mir.MConstUnit id)
+    | @mir.MvI8 -> (true, @mir.MConstNum id @mir.MnI8 0)
+    | @mir.MvI16 -> (true, @mir.MConstNum id @mir.MnI16 0)
+    | @mir.MvI32 -> (true, @mir.MConstNum id @mir.MnI32 0)
+    | @mir.MvU8 -> (true, @mir.MConstNum id @mir.MnU8 0)
+    | @mir.MvU16 -> (true, @mir.MConstNum id @mir.MnU16 0)
+    | @mir.MvU32 -> (true, @mir.MConstNum id @mir.MnU32 0)
+    | @mir.MvU64 -> (true, @mir.MConstNum id @mir.MnU64 0)
+    | @mir.MvF32 -> (true, @mir.MConstNum id @mir.MnF32 0)
+    | @mir.MvF64 -> (true, @mir.MConstNum id @mir.MnF64 0)
+    | _ -> (false, @mir.MConstUnit id)
+
+fn isSimpleInitTy : @mir.MirValTy -> Bool
+fn isSimpleInitTy vt =
+  match vt with
+    | @mir.MvInt -> true
+    | @mir.MvBool -> true
+    | @mir.MvUnit -> true
+    | _ -> false
+
+fn findDirectBoxInStmts : List @mir.MirStmt -> Int -> Int -> Int -> Option TopBox
+fn findDirectBoxInStmts stmts target i n =
+  if i < 0 || i >= n || i >= @list.len stmts then None
+  else
+    match @list.at stmts i with
+      | @mir.MMakeBox dst kind tag fs ->
+        if dst == target then Some (TopBox { dst = dst, kind = kind, tag = tag, fields = fs })
+        else findDirectBoxInStmts stmts target (i + 1) n
+      | _ -> findDirectBoxInStmts stmts target (i + 1) n
+
+fn collectDefsPatBinds : MutableArray Int -> List @mir.MirPatBind -> Int -> Int -> Unit with { Mut }
+fn collectDefsPatBinds defs bs i n =
+  if i < 0 || i >= n || i >= @list.len bs then ()
+  else
+    let _ = bumpDefArr defs (@list.at bs i).local
+    collectDefsPatBinds defs bs (i + 1) n
+
+fn collectDefsFieldBinds : MutableArray Int -> List @mir.MirFieldBind -> Int -> Int -> Unit with { Mut }
+fn collectDefsFieldBinds defs bs i n =
+  if i < 0 || i >= n || i >= @list.len bs then ()
+  else
+    let _ = bumpDefArr defs (@list.at bs i).local
+    collectDefsFieldBinds defs bs (i + 1) n
+
+fn collectDefsMatchArms : MutableArray Int -> List @mir.MirMatchArm -> Int -> Int -> MutableMap String TopBox -> MutableMap String TopIf -> Unit with { Mut }
+fn collectDefsMatchArms defs arms i n topBoxes topIfs =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = collectDefsPatBinds defs a.binds 0 (@list.len a.binds)
+    let _ = collectDefsStmts defs a.body 0 (@list.len a.body) false topBoxes topIfs
+    collectDefsMatchArms defs arms (i + 1) n topBoxes topIfs
+
+fn collectDefsCatchArms : MutableArray Int -> List @mir.MirCatchArm -> Int -> Int -> MutableMap String TopBox -> MutableMap String TopIf -> Unit with { Mut }
+fn collectDefsCatchArms defs arms i n topBoxes topIfs =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = if a.hasErrBind then bumpDefArr defs a.errBind else ()
+    let _ = collectDefsFieldBinds defs a.fieldBinds 0 (@list.len a.fieldBinds)
+    let _ = collectDefsStmts defs a.body 0 (@list.len a.body) false topBoxes topIfs
+    collectDefsCatchArms defs arms (i + 1) n topBoxes topIfs
+
+fn tryRecordTopIf : Int -> List @mir.MirStmt -> List @mir.MirStmt -> Int -> Int -> MutableMap String TopIf -> Unit with { Mut }
+fn tryRecordTopIf dst tb eb tv ev topIfs =
+  if tv == ev || tv == dst || ev == dst then ()
+  else
+    match findDirectBoxInStmts tb tv 0 (@list.len tb) with
+      | Some tbBox ->
+        match findDirectBoxInStmts eb ev 0 (@list.len eb) with
+          | Some evBox ->
+            let nt = @list.len tbBox.fields
+            let ne = @list.len evBox.fields
+            let isOpt =
+              tbBox.kind == 3 && evBox.kind == 3 &&
+              (tbBox.tag == 0 || tbBox.tag == 1) && (evBox.tag == 0 || evBox.tag == 1) &&
+              tbBox.tag != evBox.tag && nt == tbBox.tag && ne == evBox.tag
+            let isRec =
+              (tbBox.kind == 2 || tbBox.kind == 4) && tbBox.kind == evBox.kind &&
+              tbBox.tag == evBox.tag && nt == ne && nt <= 4
+            if isOpt || isRec then
+              @mutableMap.set topIfs (@int.toString dst) (TopIf {
+                dst = dst, tv = tv, ev = ev, tvBox = tbBox, evBox = evBox, isOption = isOpt
+              })
+            else ()
+          | None -> ()
+      | None -> ()
+
+fn collectDefsStmts : MutableArray Int -> List @mir.MirStmt -> Int -> Int -> Bool -> MutableMap String TopBox -> MutableMap String TopIf -> Unit with { Mut }
+fn collectDefsStmts defs stmts i n topLevel topBoxes topIfs =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MMakeBox dst kind tag fs ->
+          let _ = bumpDefArr defs dst
+          let nf = @list.len fs
+          if topLevel && (kind == 2 || kind == 3 || kind == 4) && nf <= 8 then
+            @mutableMap.set topBoxes (@int.toString dst) (TopBox { dst = dst, kind = kind, tag = tag, fields = fs })
+          else ()
+        | @mir.MWithLayerEnv _ _ _ body -> collectDefsStmts defs body 0 (@list.len body) false topBoxes topIfs
+        | @mir.MIf _ tb eb dst tv ev ->
+          let _ = bumpDefArr defs dst
+          let _ = if topLevel then tryRecordTopIf dst tb eb tv ev topIfs else ()
+          let _ = collectDefsStmts defs tb 0 (@list.len tb) false topBoxes topIfs
+          collectDefsStmts defs eb 0 (@list.len eb) false topBoxes topIfs
+        | @mir.MCatch tb _ el arms dst ->
+          let _ = bumpDefArr defs dst
+          let _ = bumpDefArr defs el
+          let _ = collectDefsStmts defs tb 0 (@list.len tb) false topBoxes topIfs
+          collectDefsCatchArms defs arms 0 (@list.len arms) topBoxes topIfs
+        | @mir.MMatch _ arms dst ->
+          let _ = bumpDefArr defs dst
+          collectDefsMatchArms defs arms 0 (@list.len arms) topBoxes topIfs
+        | @mir.MStripMinedLoop idxL _ _ _ _ body ->
+          let _ = bumpDefArr defs idxL
+          collectDefsStmts defs body 0 (@list.len body) false topBoxes topIfs
+        | _ -> bumpDefArr defs (simpleStmtDst s)
+    collectDefsStmts defs stmts (i + 1) n topLevel topBoxes topIfs
+
+fn validateBindsLen1 : List @mir.MirPatBind -> Int -> Int -> Int -> Bool
+fn validateBindsLen1 bs i n maxFields =
+  if i < 0 || i >= n || i >= @list.len bs then true
+  else
+    let pb = @list.at bs i
+    if @list.len pb.path == 1 then
+      let idx = @list.at pb.path 0
+      if idx >= 0 && idx < maxFields then validateBindsLen1 bs (i + 1) n maxFields else false
+    else false
+
+fn validateMatchForTarget : List @mir.MirMatchArm -> Int -> Int -> Bool -> Int -> Int -> Bool -> Bool -> Bool -> Bool
+fn validateMatchForTarget arms i n isOpt knownTag maxFields seen0 seen1 seenAny =
+  if i < 0 || i >= n || i >= @list.len arms then
+    if isOpt then seenAny || (seen0 && seen1) else seenAny
+  else
+    let arm = @list.at arms i
+    let bindsOk = validateBindsLen1 arm.binds 0 (@list.len arm.binds) maxFields
+    if not bindsOk then false
+    else
+      match arm.cond with
+        | @mir.CondAlways ->
+          let optOk = not isOpt || @list.len arm.binds == 0
+          if optOk then validateMatchForTarget arms (i + 1) n isOpt knownTag maxFields seen0 seen1 true
+          else false
+        | @mir.CondTagEq t ->
+          if isOpt then
+            if t == 0 && @list.len arm.binds == 0 then
+              validateMatchForTarget arms (i + 1) n isOpt knownTag maxFields true seen1 seenAny
+            else if t == 1 then
+              validateMatchForTarget arms (i + 1) n isOpt knownTag maxFields seen0 true seenAny
+            else false
+          else
+            let matched = seenAny || t == knownTag
+            validateMatchForTarget arms (i + 1) n isOpt knownTag maxFields seen0 seen1 matched
+        | _ -> false
+
+fn checkMatchArmBodies : MutableArray Bool -> MutableMap String SroaCand -> List @mir.MirMatchArm -> Int -> Int -> Unit with { Mut }
+fn checkMatchArmBodies bad cands arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = checkUsesStmts bad cands a.body 0 (@list.len a.body)
+    let _ = markBad bad a.resultVal
+    checkMatchArmBodies bad cands arms (i + 1) n
+
+fn checkCatchArmBodies : MutableArray Bool -> MutableMap String SroaCand -> List @mir.MirCatchArm -> Int -> Int -> Unit with { Mut }
+fn checkCatchArmBodies bad cands arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = checkUsesStmts bad cands a.body 0 (@list.len a.body)
+    let _ = markBad bad a.resultVal
+    checkCatchArmBodies bad cands arms (i + 1) n
+
+fn checkUsesStmts : MutableArray Bool -> MutableMap String SroaCand -> List @mir.MirStmt -> Int -> Int -> Unit with { Mut }
+fn checkUsesStmts bad cands stmts i n =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MBoxGet _ target idx ->
+          let k = @int.toString target
+          if @mutableMap.has cands k then
+            let c = @mutableMap.getOr cands k (emptyCand ())
+            if idx < 0 || idx >= c.fieldCount then markBad bad target else ()
+          else markBad bad target
+        | @mir.MBoxTag _ target ->
+          let k = @int.toString target
+          if @mutableMap.has cands k then () else markBad bad target
+        | @mir.MCallClosure _ cl args _ ->
+          let _ = markBad bad cl
+          markBadList bad args 0 (@list.len args)
+        | @mir.MWithLayerEnv _ _ ll body ->
+          let _ = markBad bad ll
+          checkUsesStmts bad cands body 0 (@list.len body)
+        | @mir.MIf cond tb eb dst tv ev ->
+          let _ = markBad bad cond
+          let k = @int.toString dst
+          let isIfCand =
+            if @mutableMap.has cands k then
+              let c = @mutableMap.getOr cands k (emptyCand ())
+              c.mode == 2 || c.mode == 3
+            else false
+          let _ =
+            if not isIfCand then
+              let _ = markBad bad tv
+              markBad bad ev
+            else ()
+          let _ = checkUsesStmts bad cands tb 0 (@list.len tb)
+          checkUsesStmts bad cands eb 0 (@list.len eb)
+        | @mir.MCatch tb tv _ arms _ ->
+          let _ = markBad bad tv
+          let _ = checkUsesStmts bad cands tb 0 (@list.len tb)
+          checkCatchArmBodies bad cands arms 0 (@list.len arms)
+        | @mir.MMatch scrut arms _ ->
+          let k = @int.toString scrut
+          let _ =
+            if @mutableMap.has cands k then
+              let c = @mutableMap.getOr cands k (emptyCand ())
+              if not (validateMatchForTarget arms 0 (@list.len arms) (c.mode == 2) c.tag c.fieldCount false false false) then
+                markBad bad scrut
+              else ()
+            else markBad bad scrut
+          checkMatchArmBodies bad cands arms 0 (@list.len arms)
+        | @mir.MStripMinedLoop _ st en _ _ body ->
+          let _ = markBad bad st
+          let _ = markBad bad en
+          checkUsesStmts bad cands body 0 (@list.len body)
+        | _ -> markBadSimpleStmt bad s
+    checkUsesStmts bad cands stmts (i + 1) n
+
+fn allocLocalWithTy : Ref -> MutableArray @mir.MirValTy -> Bool -> @mir.MirValTy -> Int with { Mut }
+fn allocLocalWithTy nextLocal tyOverrides hasFast ty =
+  let id = @ref.get nextLocal
+  let _ = @ref.set nextLocal (id + 1)
+  let _ = if hasFast then @mutableArray.push tyOverrides ty else ()
+  id
+
+fn tyAtOrVal : List @mir.MirValTy -> Int -> @mir.MirValTy
+fn tyAtOrVal tys idx =
+  if idx >= 0 && idx < @list.len tys then @list.at tys idx else @mir.MvVal
+
+fn allFieldsValid : List Int -> Int -> Int -> Int -> Bool
+fn allFieldsValid fs localsCount i n =
+  if i < 0 || i >= n || i >= @list.len fs then true
+  else
+    let fid = @list.at fs i
+    if fid >= 0 && fid < localsCount then allFieldsValid fs localsCount (i + 1) n else false
+
+fn allRecFieldTysMatch : List Int -> List Int -> List @mir.MirValTy -> Int -> Int -> Bool
+fn allRecFieldTysMatch tfs efs localTys i n =
+  if i < 0 || i >= n || i >= @list.len tfs || i >= @list.len efs then true
+  else
+    let tt = tyAtOrVal localTys (@list.at tfs i)
+    let et = tyAtOrVal localTys (@list.at efs i)
+    let (ok, _) = defaultInitForTy 0 tt
+    if ok && valTyEq tt et then allRecFieldTysMatch tfs efs localTys (i + 1) n else false
+
+fn seedSingleBoxCands : MutableMap String TopBox -> List String -> Int -> Int -> MutableArray Int -> Int -> Int -> Bool -> List @mir.MirValTy -> MutableMap String SroaCand -> Unit with { Mut }
+fn seedSingleBoxCands topBoxes ks i n defs localsCount retLocal hasFast localTys out =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let tb = @mutableMap.getOr topBoxes k (emptyTopBox ())
+    let unboxed = hasFast && tb.dst >= 0 && tb.dst < @list.len localTys && isAlreadyUnboxedValTy (@list.at localTys tb.dst)
+    let ok =
+      tb.dst >= 0 && tb.dst < localsCount && tb.dst < @mutableArray.len defs && tb.dst != retLocal &&
+      @mutableArray.at defs tb.dst == 1 && not unboxed &&
+      allFieldsValid tb.fields localsCount 0 (@list.len tb.fields)
+    let _ =
+      if ok then
+        @mutableMap.set out k (SroaCand {
+          mode = 1, target = tb.dst, tag = tb.tag, fieldCount = @list.len tb.fields,
+          snapFields = [], tagLocal = -1, tv = -1, ev = -1,
+          tvTag = tb.tag, tvFields = tb.fields, evTag = -1, evFields = []
+        })
+      else ()
+    seedSingleBoxCands topBoxes ks (i + 1) n defs localsCount retLocal hasFast localTys out
+
+fn seedIfCands : MutableMap String TopIf -> List String -> Int -> Int -> MutableArray Int -> Int -> Int -> Bool -> List @mir.MirValTy -> MutableMap String SroaCand -> Unit with { Mut }
+fn seedIfCands topIfs ks i n defs localsCount retLocal hasFast localTys out =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let ti = @mutableMap.getOr topIfs k (emptyTopIf ())
+    let unboxed = hasFast && ti.dst >= 0 && ti.dst < @list.len localTys && isAlreadyUnboxedValTy (@list.at localTys ti.dst)
+    let baseOk =
+      ti.dst >= 0 && ti.dst < localsCount && ti.dst != retLocal &&
+      ti.tv >= 0 && ti.tv < localsCount && ti.tv != retLocal &&
+      ti.ev >= 0 && ti.ev < localsCount && ti.ev != retLocal &&
+      @mutableArray.getOr defs ti.dst 0 == 1 &&
+      @mutableArray.getOr defs ti.tv 0 == 1 &&
+      @mutableArray.getOr defs ti.ev 0 == 1 &&
+      not unboxed &&
+      allFieldsValid ti.tvBox.fields localsCount 0 (@list.len ti.tvBox.fields) &&
+      allFieldsValid ti.evBox.fields localsCount 0 (@list.len ti.evBox.fields)
+    let tyOk =
+      if not baseOk then false
+      else if not hasFast then true
+      else if ti.isOption then
+        let someFs = if ti.tvBox.tag == 1 then ti.tvBox.fields else ti.evBox.fields
+        @list.len someFs == 1 && isSimpleInitTy (tyAtOrVal localTys (@list.at someFs 0))
+      else
+        allRecFieldTysMatch ti.tvBox.fields ti.evBox.fields localTys 0 (@list.len ti.tvBox.fields)
+    let _ =
+      if tyOk then
+        let fc = if ti.isOption then 1 else @list.len ti.tvBox.fields
+        let mode = if ti.isOption then 2 else 3
+        let tag = if ti.isOption then -1 else ti.tvBox.tag
+        @mutableMap.set out k (SroaCand {
+          mode = mode, target = ti.dst, tag = tag, fieldCount = fc,
+          snapFields = [], tagLocal = -1, tv = ti.tv, ev = ti.ev,
+          tvTag = ti.tvBox.tag, tvFields = ti.tvBox.fields,
+          evTag = ti.evBox.tag, evFields = ti.evBox.fields
+        })
+      else ()
+    seedIfCands topIfs ks (i + 1) n defs localsCount retLocal hasFast localTys out
+
+fn allocSnapFields : List Int -> List Int -> Int -> Int -> Int -> Ref -> MutableArray @mir.MirValTy -> Bool -> List @mir.MirValTy -> MutableArray Int -> List Int with { Mut }
+fn allocSnapFields tfs efs i n mode nextLocal tyOverrides hasFast localTys out =
+  if i < 0 || i >= n then @mutableArray.toList out
+  else
+    let ty =
+      if not hasFast then @mir.MvVal
+      else if mode == 2 then
+        let someFs = if @list.len tfs == 1 then tfs else efs
+        if @list.len someFs > 0 then tyAtOrVal localTys (@list.at someFs 0) else @mir.MvVal
+      else
+        if i >= 0 && i < @list.len tfs then tyAtOrVal localTys (@list.at tfs i) else @mir.MvVal
+    let _ = @mutableArray.push out (allocLocalWithTy nextLocal tyOverrides hasFast ty)
+    allocSnapFields tfs efs (i + 1) n mode nextLocal tyOverrides hasFast localTys out
+
+fn finalizeActiveCands : MutableMap String SroaCand -> List String -> Int -> Int -> MutableArray Bool -> Ref -> MutableArray @mir.MirValTy -> Bool -> List @mir.MirValTy -> MutableMap String SroaCand -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn finalizeActiveCands rawCands ks i n bad nextLocal tyOverrides hasFast localTys active dropRel branchOwner =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let c = @mutableMap.getOr rawCands k (emptyCand ())
+    let branchOk =
+      if c.mode == 1 then true
+      else not (@mutableArray.getOr bad c.tv true) && not (@mutableArray.getOr bad c.ev true)
+    let _ =
+      if c.target >= 0 && c.target < @mutableArray.len bad && not (@mutableArray.at bad c.target) && branchOk then
+        let snaps = allocSnapFields c.tvFields c.evFields 0 c.fieldCount c.mode nextLocal tyOverrides hasFast localTys (@mutableArray.new ())
+        let tagL = if c.mode == 1 then -1 else allocLocalWithTy nextLocal tyOverrides hasFast @mir.MvInt
+        let _ = @mutableMap.set active k (SroaCand {
+          mode = c.mode, target = c.target, tag = c.tag, fieldCount = c.fieldCount,
+          snapFields = snaps, tagLocal = tagL, tv = c.tv, ev = c.ev,
+          tvTag = c.tvTag, tvFields = c.tvFields, evTag = c.evTag, evFields = c.evFields
+        })
+        let _ = @mutableMap.set dropRel k 1
+        let _ = if hasFast && c.target < @mutableArray.len tyOverrides then @mutableArray.setAt tyOverrides c.target @mir.MvUnit else ()
+        if c.mode != 1 then
+          let _ = @mutableMap.set dropRel (@int.toString c.tv) 1
+          let _ = @mutableMap.set dropRel (@int.toString c.ev) 1
+          let _ = @mutableMap.set branchOwner (@int.toString c.tv) c.target
+          let _ = @mutableMap.set branchOwner (@int.toString c.ev) c.target
+          if hasFast then
+            let _ = if c.tv >= 0 && c.tv < @mutableArray.len tyOverrides then @mutableArray.setAt tyOverrides c.tv @mir.MvUnit else ()
+            if c.ev >= 0 && c.ev < @mutableArray.len tyOverrides then @mutableArray.setAt tyOverrides c.ev @mir.MvUnit else ()
+          else ()
+        else ()
+      else ()
+    finalizeActiveCands rawCands ks (i + 1) n bad nextLocal tyOverrides hasFast localTys active dropRel branchOwner
+
+fn emitSnapCopies : MutableArray @mir.MirStmt -> List Int -> List Int -> Int -> Int -> Unit with { Mut }
+fn emitSnapCopies out snaps fields i n =
+  if i < 0 || i >= n || i >= @list.len snaps || i >= @list.len fields then ()
+  else
+    let _ = @mutableArray.push out (@mir.MAssignCopy (@list.at snaps i) (@mir.PLocal (@list.at fields i)))
+    emitSnapCopies out snaps fields (i + 1) n
+
+fn emitDefaultInits : MutableArray @mir.MirStmt -> List Int -> Int -> Int -> MutableArray @mir.MirValTy -> Bool -> Unit with { Mut }
+fn emitDefaultInits out snaps i n tyOverrides hasFast =
+  if i < 0 || i >= n || i >= @list.len snaps then ()
+  else
+    let sid = @list.at snaps i
+    let _ =
+      if hasFast && sid >= 0 && sid < @mutableArray.len tyOverrides then
+        let (_, initStmt) = defaultInitForTy sid (@mutableArray.at tyOverrides sid)
+        @mutableArray.push out initStmt
+      else
+        @mutableArray.push out (@mir.MConstUnit sid)
+    emitDefaultInits out snaps (i + 1) n tyOverrides hasFast
+
+fn emitPatBindsFromSnaps : MutableArray @mir.MirStmt -> List @mir.MirPatBind -> List Int -> Int -> Int -> Unit with { Mut }
+fn emitPatBindsFromSnaps out bs snaps i n =
+  if i < 0 || i >= n || i >= @list.len bs then ()
+  else
+    let pb = @list.at bs i
+    let _ =
+      if @list.len pb.path > 0 then
+        let idx = @list.at pb.path 0
+        if idx >= 0 && idx < @list.len snaps then
+          @mutableArray.push out (@mir.MAssignCopy pb.local (@mir.PLocal (@list.at snaps idx)))
+        else ()
+      else ()
+    emitPatBindsFromSnaps out bs snaps (i + 1) n
+
+fn findMatchingArm : List @mir.MirMatchArm -> Int -> Int -> Int -> Option @mir.MirMatchArm
+fn findMatchingArm arms tag i n =
+  if i < 0 || i >= n || i >= @list.len arms then None
+  else
+    let a = @list.at arms i
+    match a.cond with
+      | @mir.CondAlways -> Some a
+      | @mir.CondTagEq t -> if t == tag then Some a else findMatchingArm arms tag (i + 1) n
+      | _ -> findMatchingArm arms tag (i + 1) n
+
+fn buildOptionMatchStmts : List @mir.MirMatchArm -> Int -> Int -> SroaCand -> Int -> MutableMap String SroaCand -> MutableMap String Int -> MutableMap String Int -> Ref -> MutableArray @mir.MirValTy -> Bool -> MutableArray @mir.MirStmt -> Int with { Mut }
+fn buildOptionMatchStmts arms i n c dst2 active dropRel branchOwner nextLocal tyOverrides hasFast out =
+  if i < 0 || i >= n || i >= @list.len arms then 0
+  else
+    let arm = @list.at arms i
+    let isLast =
+      i == n - 1 ||
+      match arm.cond with
+        | @mir.CondAlways -> true
+        | _ -> false
+    if isLast then
+      let _ = emitPatBindsFromSnaps out arm.binds c.snapFields 0 (@list.len arm.binds)
+      let _ = rewriteStmts arm.body 0 (@list.len arm.body) active dropRel branchOwner nextLocal tyOverrides hasFast out
+      arm.resultVal
+    else
+      let matchTag =
+        match arm.cond with
+          | @mir.CondTagEq t -> t
+          | _ -> 0
+      let tConstL = allocLocalWithTy nextLocal tyOverrides hasFast @mir.MvInt
+      let cL = allocLocalWithTy nextLocal tyOverrides hasFast @mir.MvBool
+      let thenOut = @mutableArray.new ()
+      let _ = emitPatBindsFromSnaps thenOut arm.binds c.snapFields 0 (@list.len arm.binds)
+      let _ = rewriteStmts arm.body 0 (@list.len arm.body) active dropRel branchOwner nextLocal tyOverrides hasFast thenOut
+      let elseOut = @mutableArray.new ()
+      let elseVal = buildOptionMatchStmts arms (i + 1) n c dst2 active dropRel branchOwner nextLocal tyOverrides hasFast elseOut
+      let _ = @mutableArray.push out (@mir.MConstInt tConstL matchTag)
+      let _ = @mutableArray.push out (@mir.MBinary cL @syn.OpEq c.tagLocal tConstL)
+      let resTy = if hasFast && dst2 >= 0 && dst2 < @mutableArray.len tyOverrides then @mutableArray.at tyOverrides dst2 else @mir.MvVal
+      let resL = allocLocalWithTy nextLocal tyOverrides hasFast resTy
+      let _ = @mutableArray.push out (@mir.MIf cL (@mutableArray.toList thenOut) (@mutableArray.toList elseOut) resL arm.resultVal elseVal)
+      resL
+
+fn rewriteMatchArms : List @mir.MirMatchArm -> Int -> Int -> MutableMap String SroaCand -> MutableMap String Int -> MutableMap String Int -> Ref -> MutableArray @mir.MirValTy -> Bool -> MutableArray @mir.MirMatchArm -> List @mir.MirMatchArm with { Mut }
+fn rewriteMatchArms arms i n active dropRel branchOwner nextLocal tyOverrides hasFast out =
+  if i < 0 || i >= n || i >= @list.len arms then @mutableArray.toList out
+  else
+    let a = @list.at arms i
+    let bodyOut = @mutableArray.new ()
+    let _ = rewriteStmts a.body 0 (@list.len a.body) active dropRel branchOwner nextLocal tyOverrides hasFast bodyOut
+    let _ = @mutableArray.push out (@mir.MirMatchArm { cond = a.cond, binds = a.binds, body = @mutableArray.toList bodyOut, resultVal = a.resultVal })
+    rewriteMatchArms arms (i + 1) n active dropRel branchOwner nextLocal tyOverrides hasFast out
+
+fn rewriteCatchArms : List @mir.MirCatchArm -> Int -> Int -> MutableMap String SroaCand -> MutableMap String Int -> MutableMap String Int -> Ref -> MutableArray @mir.MirValTy -> Bool -> MutableArray @mir.MirCatchArm -> List @mir.MirCatchArm with { Mut }
+fn rewriteCatchArms arms i n active dropRel branchOwner nextLocal tyOverrides hasFast out =
+  if i < 0 || i >= n || i >= @list.len arms then @mutableArray.toList out
+  else
+    let a = @list.at arms i
+    let bodyOut = @mutableArray.new ()
+    let _ = rewriteStmts a.body 0 (@list.len a.body) active dropRel branchOwner nextLocal tyOverrides hasFast bodyOut
+    let _ = @mutableArray.push out (@mir.MirCatchArm {
+      hasTag = a.hasTag, errorTag = a.errorTag, hasErrBind = a.hasErrBind,
+      errBind = a.errBind, fieldBinds = a.fieldBinds, body = @mutableArray.toList bodyOut, resultVal = a.resultVal
+    })
+    rewriteCatchArms arms (i + 1) n active dropRel branchOwner nextLocal tyOverrides hasFast out
+
+fn rewriteBranchBox : MutableArray @mir.MirStmt -> Int -> SroaCand -> Bool -> MutableArray @mir.MirValTy -> Bool -> Unit with { Mut }
+fn rewriteBranchBox out boxId c isThen tyOverrides hasFast =
+  let bTag = if isThen then c.tvTag else c.evTag
+  let bFields = if isThen then c.tvFields else c.evFields
+  let _ = @mutableArray.push out (@mir.MConstInt c.tagLocal bTag)
+  let _ =
+    if c.mode == 2 && @list.len bFields == 0 && @list.len c.snapFields > 0 then
+      let sid = @list.at c.snapFields 0
+      if hasFast && sid >= 0 && sid < @mutableArray.len tyOverrides then
+        let (_, initStmt) = defaultInitForTy sid (@mutableArray.at tyOverrides sid)
+        @mutableArray.push out initStmt
+      else @mutableArray.push out (@mir.MConstUnit sid)
+    else
+      emitSnapCopies out c.snapFields bFields 0 (@list.len bFields)
+  @mutableArray.push out (@mir.MConstUnit boxId)
+
+fn rewriteStmts : List @mir.MirStmt -> Int -> Int -> MutableMap String SroaCand -> MutableMap String Int -> MutableMap String Int -> Ref -> MutableArray @mir.MirValTy -> Bool -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn rewriteStmts stmts i n active dropRel branchOwner nextLocal tyOverrides hasFast out =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MRelease id ->
+          if @mutableMap.has dropRel (@int.toString id) then ()
+          else @mutableArray.push out s
+        | @mir.MMakeBox dst _ _ fs ->
+          let dk = @int.toString dst
+          if @mutableMap.has active dk then
+            let c = @mutableMap.getOr active dk (emptyCand ())
+            let _ = emitSnapCopies out c.snapFields fs 0 (@list.len fs)
+            @mutableArray.push out (@mir.MConstUnit dst)
+          else if @mutableMap.has branchOwner dk then
+            let owner = @mutableMap.getOr branchOwner dk (-1)
+            let c = @mutableMap.getOr active (@int.toString owner) (emptyCand ())
+            rewriteBranchBox out dst c (dst == c.tv) tyOverrides hasFast
+          else @mutableArray.push out s
+        | @mir.MBoxGet dst target idx ->
+          let tk = @int.toString target
+          if @mutableMap.has active tk then
+            let c = @mutableMap.getOr active tk (emptyCand ())
+            if idx >= 0 && idx < @list.len c.snapFields then
+              @mutableArray.push out (@mir.MAssignCopy dst (@mir.PLocal (@list.at c.snapFields idx)))
+            else @mutableArray.push out s
+          else @mutableArray.push out s
+        | @mir.MBoxTag dst target ->
+          let tk = @int.toString target
+          if @mutableMap.has active tk then
+            let c = @mutableMap.getOr active tk (emptyCand ())
+            if c.mode == 1 || c.mode == 3 then
+              @mutableArray.push out (@mir.MConstInt dst c.tag)
+            else
+              @mutableArray.push out (@mir.MAssignCopy dst (@mir.PLocal c.tagLocal))
+          else @mutableArray.push out s
+        | @mir.MMatch scrut arms dst ->
+          let sk = @int.toString scrut
+          if @mutableMap.has active sk then
+            let c = @mutableMap.getOr active sk (emptyCand ())
+            if c.mode == 2 then
+              let resL = buildOptionMatchStmts arms 0 (@list.len arms) c dst active dropRel branchOwner nextLocal tyOverrides hasFast out
+              @mutableArray.push out (@mir.MAssignCopy dst (@mir.PLocal resL))
+            else
+              match findMatchingArm arms c.tag 0 (@list.len arms) with
+                | Some arm ->
+                  let _ = emitPatBindsFromSnaps out arm.binds c.snapFields 0 (@list.len arm.binds)
+                  let _ = rewriteStmts arm.body 0 (@list.len arm.body) active dropRel branchOwner nextLocal tyOverrides hasFast out
+                  @mutableArray.push out (@mir.MAssignCopy dst (@mir.PLocal arm.resultVal))
+                | None -> @mutableArray.push out s
+          else
+            let arms2 = rewriteMatchArms arms 0 (@list.len arms) active dropRel branchOwner nextLocal tyOverrides hasFast (@mutableArray.new ())
+            @mutableArray.push out (@mir.MMatch scrut arms2 dst)
+        | @mir.MIf cond tb eb dst tv ev ->
+          let dk = @int.toString dst
+          if @mutableMap.has active dk then
+            let c = @mutableMap.getOr active dk (emptyCand ())
+            let _ = @mutableArray.push out (@mir.MConstInt c.tagLocal 0)
+            let _ = emitDefaultInits out c.snapFields 0 (@list.len c.snapFields) tyOverrides hasFast
+            let tbOut = @mutableArray.new ()
+            let _ = rewriteStmts tb 0 (@list.len tb) active dropRel branchOwner nextLocal tyOverrides hasFast tbOut
+            let ebOut = @mutableArray.new ()
+            let _ = rewriteStmts eb 0 (@list.len eb) active dropRel branchOwner nextLocal tyOverrides hasFast ebOut
+            @mutableArray.push out (@mir.MIf cond (@mutableArray.toList tbOut) (@mutableArray.toList ebOut) dst tv ev)
+          else
+            let tbOut = @mutableArray.new ()
+            let _ = rewriteStmts tb 0 (@list.len tb) active dropRel branchOwner nextLocal tyOverrides hasFast tbOut
+            let ebOut = @mutableArray.new ()
+            let _ = rewriteStmts eb 0 (@list.len eb) active dropRel branchOwner nextLocal tyOverrides hasFast ebOut
+            @mutableArray.push out (@mir.MIf cond (@mutableArray.toList tbOut) (@mutableArray.toList ebOut) dst tv ev)
+        | @mir.MCatch tb tv el arms dst ->
+          let tbOut = @mutableArray.new ()
+          let _ = rewriteStmts tb 0 (@list.len tb) active dropRel branchOwner nextLocal tyOverrides hasFast tbOut
+          let arms2 = rewriteCatchArms arms 0 (@list.len arms) active dropRel branchOwner nextLocal tyOverrides hasFast (@mutableArray.new ())
+          @mutableArray.push out (@mir.MCatch (@mutableArray.toList tbOut) tv el arms2 dst)
+        | @mir.MWithLayerEnv en pe ll body ->
+          let bodyOut = @mutableArray.new ()
+          let _ = rewriteStmts body 0 (@list.len body) active dropRel branchOwner nextLocal tyOverrides hasFast bodyOut
+          @mutableArray.push out (@mir.MWithLayerEnv en pe ll (@mutableArray.toList bodyOut))
+        | @mir.MStripMinedLoop il sl el st ch body ->
+          let bodyOut = @mutableArray.new ()
+          let _ = rewriteStmts body 0 (@list.len body) active dropRel branchOwner nextLocal tyOverrides hasFast bodyOut
+          @mutableArray.push out (@mir.MStripMinedLoop il sl el st ch (@mutableArray.toList bodyOut))
+        | _ -> @mutableArray.push out s
+    rewriteStmts stmts (i + 1) n active dropRel branchOwner nextLocal tyOverrides hasFast out
+
+fn extendBorrowed : MutableArray Int -> Int -> Unit with { Mut }
+fn extendBorrowed bp targetLen =
+  if @mutableArray.len bp >= targetLen then ()
+  else
+    let _ = @mutableArray.push bp (-1)
+    extendBorrowed bp targetLen
+
+fn extendValTys : MutableArray @mir.MirValTy -> Int -> Unit with { Mut }
+fn extendValTys vt targetLen =
+  if @mutableArray.len vt >= targetLen then ()
+  else
+    let _ = @mutableArray.push vt @mir.MvVal
+    extendValTys vt targetLen
+
+fn sroaPass : @mir.MirFn -> MutableMap String @mir.MirFnFastMeta -> (@mir.MirFn, Int) with { Mut }
+fn sroaPass f fastFns =
+  let hasFast = @mutableMap.has fastFns f.symbol
+  let fm = if hasFast then @mutableMap.getOr fastFns f.symbol (emptyFastMeta f.symbol) else emptyFastMeta f.symbol
+  let defs = @mir_facts.initZeroArray f.localsCount (@mutableArray.new ())
+  let topBoxes = @mutableMap.new ()
+  let topIfs = @mutableMap.new ()
+  let _ = collectDefsStmts defs f.body 0 (@list.len f.body) true topBoxes topIfs
+  let rawCands = @mutableMap.new ()
+  let boxKeys = @mutableMap.keys topBoxes
+  let _ = seedSingleBoxCands topBoxes boxKeys 0 (@list.len boxKeys) defs f.localsCount f.retLocal hasFast fm.localTys rawCands
+  let ifKeys = @mutableMap.keys topIfs
+  let _ = seedIfCands topIfs ifKeys 0 (@list.len ifKeys) defs f.localsCount f.retLocal hasFast fm.localTys rawCands
+  let candKeys = @mutableMap.keys rawCands
+  if @list.len candKeys == 0 then (f, 0)
+  else
+    let bad = @mir_facts.initFalseArr f.localsCount (@mutableArray.new ())
+    let _ = markBad bad f.retLocal
+    let _ = checkUsesStmts bad rawCands f.body 0 (@list.len f.body)
+    let nextLocal = @ref.new f.localsCount
+    let tyOverrides = if hasFast then @mutableArray.fromList fm.localTys else @mutableArray.new ()
+    let _ = if hasFast then extendValTys tyOverrides f.localsCount else ()
+    let active = @mutableMap.new ()
+    let dropRel = @mutableMap.new ()
+    let branchOwner = @mutableMap.new ()
+    let _ = finalizeActiveCands rawCands candKeys 0 (@list.len candKeys) bad nextLocal tyOverrides hasFast fm.localTys active dropRel branchOwner
+    let count = @mutableMap.len active
+    if count == 0 then (f, 0)
+    else
+      let out = @mutableArray.new ()
+      let _ = rewriteStmts f.body 0 (@list.len f.body) active dropRel branchOwner nextLocal tyOverrides hasFast out
+      let newLocals = @ref.get nextLocal
+      let _ =
+        if hasFast then
+          let bp = @mutableArray.fromList fm.borrowedParam
+          let _ = extendBorrowed bp newLocals
+          @mutableMap.set fastFns f.symbol (@mir.MirFnFastMeta {
+            fallible = fm.fallible,
+            needsCtx = fm.needsCtx,
+            symbol = fm.symbol,
+            paramTys = fm.paramTys,
+            retTy = fm.retTy,
+            localTys = @mutableArray.toList tyOverrides,
+            invariantObjParams = fm.invariantObjParams,
+            borrowedParam = @mutableArray.toList bp
+          })
+        else ()
+      let f2 = @mir.MirFn {
+        symbol = f.symbol,
+        paramCount = f.paramCount,
+        localsCount = newLocals,
+        body = @mutableArray.toList out,
+        retLocal = f.retLocal,
+        simdLocalTys = f.simdLocalTys
+      }
+      (f2, count)
+
+pub fn sroaFn : @mir.MirFn -> MutableMap String @mir.MirFnFastMeta -> (@mir.MirFn, Int) with { Mut }
+pub fn sroaFn f fastFns =
+  let (f1, c1) = sroaPass f fastFns
+  if c1 == 0 then (f1, 0)
+  else
+    let (f2, c2) = sroaPass f1 fastFns
+    (f2, c1 + c2)

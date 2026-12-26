@@ -22,6 +22,7 @@ fn isUnboxableSigTy t =
   match t with
     | MvVal -> false
     | MvSimd ty -> @simd_opt.simdChunkCount ty <= 4
+    | MvFlatBox _ _ -> @mir_facts.isFlatBoxCode (valTyToCode t)
     | _ -> true
 
 fn allUnboxableSigTys : List MirValTy -> Int -> Int -> Bool
@@ -114,17 +115,24 @@ fn seedInitialCandidates fns i n entryFn paramRetMeta fastSet =
     let _ =
       if not (isExcludedFastSym entryFn f.symbol) && @mutableMap.has paramRetMeta f.symbol then
         let pr = @mutableMap.getOr paramRetMeta f.symbol (dummyParamRetMeta ())
+        let effRetTy =
+          if pr.fallible then
+            match pr.retTy with
+              | MvOptInt -> MvObj
+              | MvFlatBox _ _ -> MvObj
+              | _ -> pr.retTy
+          else pr.retTy
         let validReturn =
-          match pr.retTy with
+          match effRetTy with
             | MvSimd _ -> not pr.fallible
             | _ -> true
-        if validReturn && @list.len pr.paramTys == f.paramCount && isUnboxableSigTy pr.retTy && allUnboxableSigTys pr.paramTys 0 f.paramCount then
+        if validReturn && @list.len pr.paramTys == f.paramCount && isUnboxableSigTy effRetTy && allUnboxableSigTys pr.paramTys 0 f.paramCount then
           @mutableMap.set fastSet f.symbol (MirFnFastMeta {
             fallible = pr.fallible,
             needsCtx = true,
             symbol = f.symbol,
             paramTys = pr.paramTys,
-            retTy = pr.retTy,
+            retTy = effRetTy,
             localTys = [],
             invariantObjParams = [],
             borrowedParam = []
@@ -156,6 +164,15 @@ fn pruneToFixedPoint fns fastSet iter =
 
 -- ---- Local Type Inference (0 = unknown, 1 = Int, 2 = Bool, 3 = Unit, 4 = Obj, 5 = Val) ----
 
+fn valTyListToCodes : List MirValTy -> List Int
+fn valTyListToCodes xs =
+  let n = @list.len xs
+  if n == 1 then [valTyToCode (@list.at xs 0)]
+  else if n == 2 then [valTyToCode (@list.at xs 0), valTyToCode (@list.at xs 1)]
+  else if n == 3 then [valTyToCode (@list.at xs 0), valTyToCode (@list.at xs 1), valTyToCode (@list.at xs 2)]
+  else if n == 4 then [valTyToCode (@list.at xs 0), valTyToCode (@list.at xs 1), valTyToCode (@list.at xs 2), valTyToCode (@list.at xs 3)]
+  else []
+
 fn valTyToCode : MirValTy -> Int
 fn valTyToCode vt =
   match vt with
@@ -173,15 +190,17 @@ fn valTyToCode vt =
     | MvU64 -> 12
     | MvF32 -> 13
     | MvF64 -> 14
+    | MvOptInt -> 15
+    | MvFlatBox k fs -> @mir_facts.encodeFlatBoxCode k (valTyListToCodes fs)
     | MvSimd ty -> 1000 + @simd_opt.simdElemCode ty.elem * 100 + ty.lanes
 
 fn codeToValTy : Int -> MirValTy
 fn codeToValTy c =
-  if c >= 1000 then
+  if @mir_facts.isFlatBoxCode c then MvFlatBox (@mir_facts.flatBoxKindFromCode c) (codesToMirValTys (@mir_facts.flatBoxFieldCodes c))
+  else if c >= 1000 && c < 100000 then
     let rem = c - 1000
-    let elem = @simd_opt.simdElemFromCode (rem / 100)
-    let lanes = rem % 100
-    MvSimd (@simd_opt.mkSimdTy elem lanes)
+    MvSimd (@simd_opt.mkSimdTy (@simd_opt.simdElemFromCode (rem / 100)) (rem % 100))
+  else if c == 15 then MvOptInt
   else if c == 1 then MvInt
   else if c == 2 then MvBool
   else if c == 3 then MvUnit
@@ -219,8 +238,8 @@ fn inferDeadUnitOnly stmts i n tys =
     let rest = inferDeadUnitOnly stmts (i + 1) n tys
     changed || rest
 
-fn inferLeafStmtStep : MirStmt -> MutableArray Int -> List MirValTy -> MutableMap String MirFnFastMeta -> Bool with { Mut }
-fn inferLeafStmtStep stmt tys paramTys fastSet =
+fn inferLeafStmtStep : MirStmt -> MutableArray Int -> List MirValTy -> MutableMap String MirFnFastMeta -> Bool -> Bool with { Mut }
+fn inferLeafStmtStep stmt tys paramTys fastSet defaultBox =
   match stmt with
     | MAssignCopy dst src ->
       match src with
@@ -228,11 +247,9 @@ fn inferLeafStmtStep stmt tys paramTys fastSet =
           if p >= 0 && p < @list.len paramTys then @mir_facts.updateTy tys dst (valTyToCode (@list.at paramTys p))
           else @mir_facts.updateTy tys dst 5
         | PLocal sl ->
-          let sc = if sl >= 0 && sl < @mutableArray.len tys then @mutableArray.at tys sl else 0
-          let dc = if dst >= 0 && dst < @mutableArray.len tys then @mutableArray.at tys dst else 0
-          let c1 = @mir_facts.updateTy tys dst sc
-          let c2 = if dc != 0 && dc != 5 then @mir_facts.updateTy tys sl dc else false
-          c1 || c2
+          let sc = @mir_facts.tyCodeAt tys sl
+          let dc = @mir_facts.tyCodeAt tys dst
+          @mir_facts.updateTy tys dst sc || (dc != 0 && dc != 5 && @mir_facts.updateTy tys sl dc)
         | _ -> @mir_facts.updateTy tys dst 5
     | MConstInt dst _ -> @mir_facts.updateTy tys dst 1
     | MConstNum dst nt _ -> @mir_facts.updateTy tys dst (valTyToCode (mirNumToMirValTy nt))
@@ -241,9 +258,7 @@ fn inferLeafStmtStep stmt tys paramTys fastSet =
         match op with
           | @syn.OpNot -> 2
           | _ -> valTyToCode (mirNumToMirValTy nt)
-      let c1 = @mir_facts.updateTy tys dst rc
-      let c2 = @mir_facts.updateTy tys x rc
-      c1 || c2
+      @mir_facts.updateTy tys dst rc || @mir_facts.updateTy tys x rc
     | MNumBinary dst nt op l r ->
       let ec = valTyToCode (mirNumToMirValTy nt)
       let rc =
@@ -255,14 +270,9 @@ fn inferLeafStmtStep stmt tys paramTys fastSet =
           | @syn.OpGt -> 2
           | @syn.OpGe -> 2
           | _ -> ec
-      let c1 = @mir_facts.updateTy tys dst rc
-      let c2 = @mir_facts.updateTy tys l ec
-      let c3 = @mir_facts.updateTy tys r ec
-      c1 || c2 || c3
+      @mir_facts.updateTy tys dst rc || @mir_facts.updateTy tys l ec || @mir_facts.updateTy tys r ec
     | MNumCast dst srcNt dstNt x ->
-      let c1 = @mir_facts.updateTy tys dst (valTyToCode (mirNumToMirValTy dstNt))
-      let c2 = @mir_facts.updateTy tys x (valTyToCode (mirNumToMirValTy srcNt))
-      c1 || c2
+      @mir_facts.updateTy tys dst (valTyToCode (mirNumToMirValTy dstNt)) || @mir_facts.updateTy tys x (valTyToCode (mirNumToMirValTy srcNt))
     | MSimdSplat dst ty s -> @mir_facts.updateTy tys dst (valTyToCode (MvSimd ty)) || @mir_facts.updateTy tys s (valTyToCode (simdElemToMirValTy ty.elem))
     | MSimdZero dst ty -> @mir_facts.updateTy tys dst (valTyToCode (MvSimd ty))
     | MSimdFromLanes dst ty _ -> @mir_facts.updateTy tys dst (valTyToCode (MvSimd ty))
@@ -295,30 +305,20 @@ fn inferLeafStmtStep stmt tys paramTys fastSet =
           | @simd_opt.SRedAddI64 -> 1
           | @simd_opt.SRedDotI64 -> 1
           | _ -> valTyToCode (simdElemToMirValTy ty.elem)
-      let c1 = @mir_facts.updateTy tys dst rc
-      let c2 = @mir_facts.updateTy tys l (valTyToCode (MvSimd ty))
-      let c3 = if r >= 0 then @mir_facts.updateTy tys r (valTyToCode (MvSimd ty)) else false
-      c1 || c2 || c3
+      @mir_facts.updateTy tys dst rc || @mir_facts.updateTy tys l (valTyToCode (MvSimd ty)) || (r >= 0 && @mir_facts.updateTy tys r (valTyToCode (MvSimd ty)))
     | MSimdConvert dst sTy dTy _ l r ->
-      let c1 = @mir_facts.updateTy tys dst (valTyToCode (MvSimd dTy))
-      let c2 = @mir_facts.updateTy tys l (valTyToCode (MvSimd sTy))
-      let c3 = if r >= 0 then @mir_facts.updateTy tys r (valTyToCode (MvSimd sTy)) else false
-      c1 || c2 || c3
+      @mir_facts.updateTy tys dst (valTyToCode (MvSimd dTy)) || @mir_facts.updateTy tys l (valTyToCode (MvSimd sTy)) || (r >= 0 && @mir_facts.updateTy tys r (valTyToCode (MvSimd sTy)))
     | MSimdBox dst ty src -> @mir_facts.updateTy tys dst 4 || @mir_facts.updateTy tys src (valTyToCode (MvSimd ty))
     | MSimdUnbox dst ty src -> @mir_facts.updateTy tys dst (valTyToCode (MvSimd ty)) || @mir_facts.updateTy tys src 4
     | MConstBool dst _ -> @mir_facts.updateTy tys dst 2
     | MConstStr dst _ -> @mir_facts.updateTy tys dst 4
     | MConstUnit dst -> @mir_facts.updateTy tys dst 3
     | MUnary dst op x ->
-      match op with
-        | @syn.OpNeg ->
-          let c1 = @mir_facts.updateTy tys dst 1
-          let c2 = @mir_facts.updateTy tys x 1
-          c1 || c2
-        | @syn.OpNot ->
-          let c1 = @mir_facts.updateTy tys dst 2
-          let c2 = @mir_facts.updateTy tys x 2
-          c1 || c2
+      let c =
+        match op with
+          | @syn.OpNeg -> 1
+          | @syn.OpNot -> 2
+      @mir_facts.updateTy tys dst c || @mir_facts.updateTy tys x c
     | MBinary dst op l r ->
       let c1 = @mir_facts.updateTy tys dst (@mir_facts.binOpRetCode op)
       let c2 =
@@ -336,37 +336,42 @@ fn inferLeafStmtStep stmt tys paramTys fastSet =
           | @syn.OpOr -> @mir_facts.updateTy tys l 2 || @mir_facts.updateTy tys r 2
           | @syn.OpConcat -> @mir_facts.updateTy tys l 4 || @mir_facts.updateTy tys r 4
           | _ ->
-            let lc = if l >= 0 && l < @mutableArray.len tys then @mutableArray.at tys l else 0
-            let rc = if r >= 0 && r < @mutableArray.len tys then @mutableArray.at tys r else 0
-            let u1 = if rc != 0 && rc != 5 then @mir_facts.updateTy tys l rc else false
-            let u2 = if lc != 0 && lc != 5 then @mir_facts.updateTy tys r lc else false
-            u1 || u2
+            let lc = @mir_facts.tyCodeAt tys l
+            let rc = @mir_facts.tyCodeAt tys r
+            if (@mir_facts.isUnboxCode lc || @mir_facts.isUnboxCode rc) && lc != 0 && rc != 0 && lc != rc then false
+            else
+              let u1 = if rc != 0 && rc != 5 then @mir_facts.updateTy tys l rc else false
+              let u2 = if lc != 0 && lc != 5 then @mir_facts.updateTy tys r lc else false
+              u1 || u2
       c1 || c2
     | MBinarySafe dst op l r ->
-      let c1 = @mir_facts.updateTy tys dst (@mir_facts.binOpRetCode op)
-      let c2 = @mir_facts.updateTy tys l 1
-      let c3 = @mir_facts.updateTy tys r 1
-      c1 || c2 || c3
-    | MMakeBox dst _ _ _ -> @mir_facts.updateTy tys dst 4
-    | MBoxGet _ target _ -> @mir_facts.updateTy tys target 4
+      @mir_facts.updateTy tys dst (@mir_facts.binOpRetCode op) || @mir_facts.updateTy tys l 1 || @mir_facts.updateTy tys r 1
+    | MMakeBox dst kind tag fields ->
+      let dc = @mir_facts.tyCodeAt tys dst
+      if @mir_facts.isOptIntCode dc && kind == 3 && ((tag == 0 && @list.len fields == 0) || (tag == 1 && @list.len fields == 1)) then
+        if tag == 1 then @mir_facts.updateTy tys (@list.at fields 0) 1 else false
+      else if @mir_facts.isFlatBoxCode dc && kind == @mir_facts.flatBoxKindFromCode dc && @list.len fields == @mir_facts.flatBoxLenFromCode dc then
+        @mir_facts.updateFlatBoxFields tys dc fields 0 (@list.len fields)
+      else if defaultBox then @mir_facts.updateTy tys dst 4 else false
+    | MBoxGet dst target idx ->
+      let tc = @mir_facts.tyCodeAt tys target
+      if @mir_facts.isOptIntCode tc then (if idx == 0 then @mir_facts.updateTy tys dst 1 else false)
+      else if @mir_facts.isFlatBoxCode tc then @mir_facts.updateTy tys dst (@mir_facts.flatBoxFieldCodeAt tc idx)
+      else if defaultBox then @mir_facts.updateTy tys target 4 else false
     | MBoxTag dst target ->
-      let c1 = @mir_facts.updateTy tys dst 1
-      let c2 = @mir_facts.updateTy tys target 4
-      c1 || c2
+      @mir_facts.updateTy tys dst 1 || (defaultBox && not (@mir_facts.isUnboxCode (@mir_facts.tyCodeAt tys target)) && @mir_facts.updateTy tys target 4)
     | MMakeList dst _ -> @mir_facts.updateTy tys dst 4
     | MCallDirect dst sym args _ ->
       if @mutableMap.has fastSet sym then
         let callee = @mutableMap.getOr fastSet sym (dummyFastFnMeta ())
-        let c1 = @mir_facts.updateTy tys dst (valTyToCode callee.retTy)
-        let c2 = updateTyList tys args callee.paramTys 0 (@list.len args)
-        c1 || c2
+        @mir_facts.updateTy tys dst (valTyToCode callee.retTy) || updateTyList tys args callee.paramTys 0 (@list.len args)
       else @mir_facts.updateTy tys dst 5
     | MCallBuiltin dst name args _ -> @mir_facts.inferBuiltinStep tys dst name args
     | MCallBuiltinUnchecked dst name args _ -> @mir_facts.inferBuiltinStep tys dst name args
     | _ -> false
 
-fn inferStmtsStep : List MirStmt -> Int -> Int -> MutableArray Int -> List MirValTy -> MutableMap String MirFnFastMeta -> (Bool, Bool) with { Mut }
-fn inferStmtsStep stmts i n tys paramTys fastSet =
+fn inferStmtsStep : List MirStmt -> Int -> Int -> MutableArray Int -> List MirValTy -> MutableMap String MirFnFastMeta -> Bool -> (Bool, Bool) with { Mut }
+fn inferStmtsStep stmts i n tys paramTys fastSet defaultBox =
   if i < 0 || i >= n || i >= @list.len stmts then (false, false)
   else
     let (changed, stmtRaises) =
@@ -374,32 +379,32 @@ fn inferStmtsStep stmts i n tys paramTys fastSet =
         | MRaise _ -> (false, true)
         | MIf cond tb eb dst tv ev ->
           let c0 = @mir_facts.updateTy tys cond 2
-          let (c1, tRaises) = inferStmtsStep tb 0 (@list.len tb) tys paramTys fastSet
-          let (c2, eRaises) = inferStmtsStep eb 0 (@list.len eb) tys paramTys fastSet
-          let tvc = if tv >= 0 && tv < @mutableArray.len tys then @mutableArray.at tys tv else 0
-          let evc = if ev >= 0 && ev < @mutableArray.len tys then @mutableArray.at tys ev else 0
-          let dc = if dst >= 0 && dst < @mutableArray.len tys then @mutableArray.at tys dst else 0
-          let c3 = if not tRaises then @mir_facts.updateTy tys dst tvc else false
-          let c4 = if not eRaises then @mir_facts.updateTy tys dst evc else false
-          let c5 = if not tRaises && dc != 0 && dc != 5 then @mir_facts.updateTy tys tv dc else false
-          let c6 = if not eRaises && dc != 0 && dc != 5 then @mir_facts.updateTy tys ev dc else false
-          (c0 || c1 || c2 || c3 || c4 || c5 || c6, tRaises && eRaises)
+          let dc0 = @mir_facts.tyCodeAt tys dst
+          let cb = (if @mir_facts.isUnboxCode dc0 && @mir_facts.tyCodeAt tys tv == 0 then @mir_facts.updateTy tys tv dc0 else false) || (if @mir_facts.isUnboxCode dc0 && @mir_facts.tyCodeAt tys ev == 0 then @mir_facts.updateTy tys ev dc0 else false)
+          let (c1, tRaises) = inferStmtsStep tb 0 (@list.len tb) tys paramTys fastSet defaultBox
+          let (c2, eRaises) = inferStmtsStep eb 0 (@list.len eb) tys paramTys fastSet defaultBox
+          let tvc = @mir_facts.tyCodeAt tys tv
+          let evc = @mir_facts.tyCodeAt tys ev
+          let dc = @mir_facts.tyCodeAt tys dst
+          let c3 = if not tRaises then @mir_facts.updateTy tys dst tvc || (dc != 0 && dc != 5 && @mir_facts.updateTy tys tv dc) else false
+          let c4 = if not eRaises then @mir_facts.updateTy tys dst evc || (dc != 0 && dc != 5 && @mir_facts.updateTy tys ev dc) else false
+          (c0 || cb || c1 || c2 || c3 || c4, tRaises && eRaises)
         | MMatch scrut arms dst ->
-          let (mc, allArmsRaise) = inferMatchStep scrut arms 0 (@list.len arms) dst tys paramTys fastSet
+          let (mc, allArmsRaise) = inferMatchStep scrut arms 0 (@list.len arms) dst tys paramTys fastSet defaultBox
           (mc, @list.len arms > 0 && allArmsRaise)
-        | other -> (inferLeafStmtStep other tys paramTys fastSet, false)
+        | other -> (inferLeafStmtStep other tys paramTys fastSet defaultBox, false)
     if stmtRaises then
       let deadChanged = inferDeadUnitOnly stmts (i + 1) n tys
       (changed || deadChanged, true)
     else
-      let (restChanged, restRaises) = inferStmtsStep stmts (i + 1) n tys paramTys fastSet
+      let (restChanged, restRaises) = inferStmtsStep stmts (i + 1) n tys paramTys fastSet defaultBox
       (changed || restChanged, restRaises)
 
-fn inferPatBindsStep : Int -> List MirPatBind -> Int -> Int -> MirPatCond -> MutableArray Int -> Bool with { Mut }
-fn inferPatBindsStep scrut binds i n cond tys =
+fn inferPatBindsStep : Int -> List MirPatBind -> Int -> Int -> MirPatCond -> MutableArray Int -> Bool -> Bool with { Mut }
+fn inferPatBindsStep scrut binds i n cond tys defaultBox =
   let c0 =
     match cond with
-      | CondTagEq _ -> @mir_facts.updateTy tys scrut 4
+      | CondTagEq _ -> if @mir_facts.isUnboxCode (@mir_facts.tyCodeAt tys scrut) || not defaultBox then false else @mir_facts.updateTy tys scrut 4
       | CondIntEq _ -> @mir_facts.updateTy tys scrut 1
       | CondBoolEq _ -> @mir_facts.updateTy tys scrut 2
       | CondStrEq _ -> @mir_facts.updateTy tys scrut 4
@@ -407,27 +412,29 @@ fn inferPatBindsStep scrut binds i n cond tys =
   if i < 0 || i >= n || i >= @list.len binds then c0
   else
     let pb = @list.at binds i
+    let sc = @mir_facts.tyCodeAt tys scrut
+    let plen = @list.len pb.path
     let c1 =
-      if @list.len pb.path == 0 then
-        let sc = if scrut >= 0 && scrut < @mutableArray.len tys then @mutableArray.at tys scrut else 0
-        @mir_facts.updateTy tys pb.local sc
-      else
-        @mir_facts.updateTy tys scrut 4
-    c0 || c1 || inferPatBindsStep scrut binds (i + 1) n cond tys
+      if plen == 0 then @mir_facts.updateTy tys pb.local sc
+      else if plen == 1 && @mir_facts.isOptIntCode sc && @list.at pb.path 0 == 0 then @mir_facts.updateTy tys pb.local 1
+      else if plen == 1 && @mir_facts.isFlatBoxCode sc then @mir_facts.updateTy tys pb.local (@mir_facts.flatBoxFieldCodeAt sc (@list.at pb.path 0))
+      else if defaultBox then @mir_facts.updateTy tys scrut 4 else false
+    c0 || c1 || inferPatBindsStep scrut binds (i + 1) n cond tys defaultBox
 
-fn inferMatchStep : Int -> List MirMatchArm -> Int -> Int -> Int -> MutableArray Int -> List MirValTy -> MutableMap String MirFnFastMeta -> (Bool, Bool) with { Mut }
-fn inferMatchStep scrut arms i n dst tys paramTys fastSet =
+fn inferMatchStep : Int -> List MirMatchArm -> Int -> Int -> Int -> MutableArray Int -> List MirValTy -> MutableMap String MirFnFastMeta -> Bool -> (Bool, Bool) with { Mut }
+fn inferMatchStep scrut arms i n dst tys paramTys fastSet defaultBox =
   if i < 0 || i >= n || i >= @list.len arms then (false, true)
   else
     let arm = @list.at arms i
-    let c0 = inferPatBindsStep scrut arm.binds 0 (@list.len arm.binds) arm.cond tys
-    let (c1, armRaises) = inferStmtsStep arm.body 0 (@list.len arm.body) tys paramTys fastSet
-    let rvc = if arm.resultVal >= 0 && arm.resultVal < @mutableArray.len tys then @mutableArray.at tys arm.resultVal else 0
-    let dc = if dst >= 0 && dst < @mutableArray.len tys then @mutableArray.at tys dst else 0
-    let c2 = if not armRaises then @mir_facts.updateTy tys dst rvc else false
-    let c3 = if not armRaises && dc != 0 && dc != 5 then @mir_facts.updateTy tys arm.resultVal dc else false
-    let (restChanged, restAllRaise) = inferMatchStep scrut arms (i + 1) n dst tys paramTys fastSet
-    (c0 || c1 || c2 || c3 || restChanged, armRaises && restAllRaise)
+    let c0 = inferPatBindsStep scrut arm.binds 0 (@list.len arm.binds) arm.cond tys defaultBox
+    let dc0 = @mir_facts.tyCodeAt tys dst
+    let cb = if @mir_facts.isUnboxCode dc0 && @mir_facts.tyCodeAt tys arm.resultVal == 0 then @mir_facts.updateTy tys arm.resultVal dc0 else false
+    let (c1, armRaises) = inferStmtsStep arm.body 0 (@list.len arm.body) tys paramTys fastSet defaultBox
+    let rvc = @mir_facts.tyCodeAt tys arm.resultVal
+    let dc = @mir_facts.tyCodeAt tys dst
+    let c2 = if not armRaises then @mir_facts.updateTy tys dst rvc || (dc != 0 && dc != 5 && @mir_facts.updateTy tys arm.resultVal dc) else false
+    let (restChanged, restAllRaise) = inferMatchStep scrut arms (i + 1) n dst tys paramTys fastSet defaultBox
+    (c0 || cb || c1 || c2 || restChanged, armRaises && restAllRaise)
 
 fn codesToValTyList : MutableArray Int -> Int -> Int -> MutableArray MirValTy -> List MirValTy with { Mut }
 fn codesToValTyList arr i n out =
@@ -446,20 +453,154 @@ fn seedSimdLocalTys tys slt i n =
     let _ = @mir_facts.updateTy tys lid (valTyToCode (MvSimd sty))
     seedSimdLocalTys tys slt (i + 1) n
 
+fn widenCallArgs : MutableArray Int -> List Int -> List MirValTy -> Int -> Int -> Bool with { Mut }
+fn widenCallArgs tys args ptys i n =
+  if i < 0 || i >= n || i >= @list.len args then false
+  else
+    let a = @list.at args i
+    let ac = @mir_facts.tyCodeAt tys a
+    let pc = if i < @list.len ptys then valTyToCode (@list.at ptys i) else 5
+    let c1 = if pc == 4 || pc == 5 || (@mir_facts.isUnboxCode ac && ac != pc) then @mir_facts.widenToObj tys a else false
+    c1 || widenCallArgs tys args ptys (i + 1) n
+
+fn widenPatBinds : Int -> List MirPatBind -> Int -> Int -> MutableArray Int -> Bool with { Mut }
+fn widenPatBinds scrut binds i n tys =
+  if i < 0 || i >= n || i >= @list.len binds then false
+  else
+    let pb = @list.at binds i
+    let plen = @list.len pb.path
+    let sc = @mir_facts.tyCodeAt tys scrut
+    let c1 =
+      if plen == 0 then @mir_facts.propObj tys scrut pb.local
+      else if plen > 1 then @mir_facts.widenToObj tys scrut
+      else
+        let idx = @list.at pb.path 0
+        if (@mir_facts.isOptIntCode sc && idx != 0) || (@mir_facts.isFlatBoxCode sc && (idx < 0 || idx >= @mir_facts.flatBoxLenFromCode sc)) then @mir_facts.widenToObj tys scrut
+        else false
+    c1 || widenPatBinds scrut binds (i + 1) n tys
+
+fn widenLeafStmt : MirStmt -> MutableArray Int -> MutableMap String MirFnFastMeta -> Bool with { Mut }
+fn widenLeafStmt stmt tys fastSet =
+  match stmt with
+    | MAssignCopy dst src ->
+      match src with
+        | PLocal sl -> @mir_facts.propObj tys dst sl
+        | PCapture _ -> @mir_facts.widenToObj tys dst
+        | _ -> false
+    | MMakeBox dst kind tag fields ->
+      let c1 = @mir_facts.widenList tys fields 0 (@list.len fields)
+      let dc = @mir_facts.tyCodeAt tys dst
+      let okOpt = @mir_facts.isOptIntCode dc && kind == 3 && ((tag == 0 && @list.len fields == 0) || (tag == 1 && @list.len fields == 1 && @mir_facts.tyCodeAt tys (@list.at fields 0) == 1))
+      let okFlat = @mir_facts.isFlatBoxCode dc && kind == @mir_facts.flatBoxKindFromCode dc && @list.len fields == @mir_facts.flatBoxLenFromCode dc && @mir_facts.flatBoxFieldsMatch tys dc fields 0 (@list.len fields)
+      c1 || (@mir_facts.isUnboxCode dc && not okOpt && not okFlat && @mir_facts.widenToObj tys dst)
+    | MMakeList _ elems -> @mir_facts.widenList tys elems 0 (@list.len elems)
+    | MCallBuiltin _ _ args _ -> @mir_facts.widenList tys args 0 (@list.len args)
+    | MCallBuiltinUnchecked _ _ args _ -> @mir_facts.widenList tys args 0 (@list.len args)
+    | MCallDirect _ sym args _ ->
+      if @mutableMap.has fastSet sym then widenCallArgs tys args (@mutableMap.getOr fastSet sym (dummyFastFnMeta ())).paramTys 0 (@list.len args)
+      else @mir_facts.widenList tys args 0 (@list.len args)
+    | MBoxGet _ target idx ->
+      let tc = @mir_facts.tyCodeAt tys target
+      if (@mir_facts.isOptIntCode tc && idx != 0) || (@mir_facts.isFlatBoxCode tc && (idx < 0 || idx >= @mir_facts.flatBoxLenFromCode tc)) then @mir_facts.widenToObj tys target else false
+    | MUnary _ _ x -> @mir_facts.widenToObj tys x
+    | MBinary _ op l r ->
+      let isEq =
+        match op with
+          | @syn.OpEq -> true
+          | @syn.OpNeq -> true
+          | _ -> false
+      if not isEq || @mir_facts.tyCodeAt tys l != @mir_facts.tyCodeAt tys r then @mir_facts.widenToObj tys l || @mir_facts.widenToObj tys r else false
+    | MBinarySafe _ _ l r -> @mir_facts.widenToObj tys l || @mir_facts.widenToObj tys r
+    | MNumUnary _ _ _ x -> @mir_facts.widenToObj tys x
+    | MNumBinary _ _ _ l r -> @mir_facts.widenToObj tys l || @mir_facts.widenToObj tys r
+    | MNumCast _ _ _ x -> @mir_facts.widenToObj tys x
+    | MSimdSplat d _ s -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys s
+    | MSimdZero d _ -> @mir_facts.widenToObj tys d
+    | MSimdFromLanes d _ ls -> @mir_facts.widenToObj tys d || @mir_facts.widenList tys ls 0 (@list.len ls)
+    | MSimdFromArray d _ a -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys a
+    | MSimdFromList d _ l -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys l
+    | MSimdToArray d _ v -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys v
+    | MSimdUnary d _ _ s -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys s
+    | MSimdBinary d _ _ l r -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys l || @mir_facts.widenToObj tys r
+    | MSimdFma d _ a b c -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys a || @mir_facts.widenToObj tys b || @mir_facts.widenToObj tys c
+    | MSimdShift d _ _ v sh -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys v || @mir_facts.widenToObj tys sh
+    | MSimdBitselect d _ m t f -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys m || @mir_facts.widenToObj tys t || @mir_facts.widenToObj tys f
+    | MSimdCmp d _ _ l r -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys l || @mir_facts.widenToObj tys r
+    | MSimdTest d _ _ v -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys v
+    | MSimdShuffle d _ a b _ -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys a || @mir_facts.widenToObj tys b
+    | MSimdLoad d _ _ b o _ -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys b || @mir_facts.widenToObj tys o
+    | MSimdStore _ _ b o s _ -> @mir_facts.widenToObj tys b || @mir_facts.widenToObj tys o || @mir_facts.widenToObj tys s
+    | MSimdStoreSlab d _ sl o s _ -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys sl || @mir_facts.widenToObj tys o || @mir_facts.widenToObj tys s
+    | MSimdExtractLane d _ v _ -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys v
+    | MSimdExtractLaneDyn d _ v l -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys v || @mir_facts.widenToObj tys l
+    | MSimdInsertLane d _ v _ val -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys v || @mir_facts.widenToObj tys val
+    | MSimdInsertLaneDyn d _ v l val -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys v || @mir_facts.widenToObj tys l || @mir_facts.widenToObj tys val
+    | MSimdReduce d _ _ l r -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys l || @mir_facts.widenToObj tys r
+    | MSimdConvert d _ _ _ l r -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys l || @mir_facts.widenToObj tys r
+    | MSimdBox d _ s -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys s
+    | MSimdUnbox d _ s -> @mir_facts.widenToObj tys d || @mir_facts.widenToObj tys s
+    | _ -> false
+
+fn widenMatchArms : Int -> List MirMatchArm -> Int -> Int -> Int -> MutableArray Int -> MutableMap String MirFnFastMeta -> (Bool, Bool) with { Mut }
+fn widenMatchArms scrut arms i n dst tys fastSet =
+  if i < 0 || i >= n || i >= @list.len arms then (false, true)
+  else
+    let arm = @list.at arms i
+    let c0 =
+      match arm.cond with
+        | CondStrEq _ -> @mir_facts.widenToObj tys scrut
+        | _ -> false
+    let c1 = widenPatBinds scrut arm.binds 0 (@list.len arm.binds) tys
+    let (c2, armRaises) = widenStmts arm.body 0 (@list.len arm.body) tys fastSet
+    let c3 = if not armRaises then @mir_facts.propObj tys dst arm.resultVal else false
+    let (rc, rAllRaise) = widenMatchArms scrut arms (i + 1) n dst tys fastSet
+    (c0 || c1 || c2 || c3 || rc, armRaises && rAllRaise)
+
+fn widenStmts : List MirStmt -> Int -> Int -> MutableArray Int -> MutableMap String MirFnFastMeta -> (Bool, Bool) with { Mut }
+fn widenStmts stmts i n tys fastSet =
+  if i < 0 || i >= n || i >= @list.len stmts then (false, false)
+  else
+    let (ch, raises) =
+      match @list.at stmts i with
+        | MRaise err -> (@mir_facts.widenToObj tys err, true)
+        | MIf cond tb eb dst tv ev ->
+          let c0 = @mir_facts.widenToObj tys cond
+          let (c1, tr) = widenStmts tb 0 (@list.len tb) tys fastSet
+          let (c2, er) = widenStmts eb 0 (@list.len eb) tys fastSet
+          let c3 = if not tr then @mir_facts.propObj tys dst tv else false
+          let c4 = if not er then @mir_facts.propObj tys dst ev else false
+          (c0 || c1 || c2 || c3 || c4, tr && er)
+        | MMatch scrut arms dst ->
+          let (mc, ar) = widenMatchArms scrut arms 0 (@list.len arms) dst tys fastSet
+          (mc, @list.len arms > 0 && ar)
+        | other -> (widenLeafStmt other tys fastSet, false)
+    if raises then (ch, true)
+    else
+      let (rc, rr) = widenStmts stmts (i + 1) n tys fastSet
+      (ch || rc, rr)
+
+fn widenLeakedUnboxLoop : MirFn -> MutableMap String MirFnFastMeta -> MutableArray Int -> Int -> Unit with { Mut }
+fn widenLeakedUnboxLoop f fastSet tys iter =
+  if iter > f.localsCount then ()
+  else
+    let (ch, _) = widenStmts f.body 0 (@list.len f.body) tys fastSet
+    if ch then widenLeakedUnboxLoop f fastSet tys (iter + 1) else ()
+
 fn inferFnLocals : MirFn -> MirFnFastMeta -> MutableMap String MirFnFastMeta -> List MirValTy with { Mut }
 fn inferFnLocals f fm fastSet =
   let tys = @mir_facts.initZeroArray f.localsCount (@mutableArray.new ())
   let _ = seedSimdLocalTys tys f.simdLocalTys 0 (@list.len f.simdLocalTys)
   let _ = @mir_facts.updateTy tys f.retLocal (valTyToCode fm.retTy)
   let _ = inferFnLocalsLoop f fm fastSet tys 0
+  let _ = widenLeakedUnboxLoop f fastSet tys 0
   codesToValTyList tys 0 f.localsCount (@mutableArray.new ())
 
 fn inferFnLocalsLoop : MirFn -> MirFnFastMeta -> MutableMap String MirFnFastMeta -> MutableArray Int -> Int -> Unit with { Mut }
 fn inferFnLocalsLoop f fm fastSet tys iter =
   if iter >= 16 then ()
   else
-    let (changed, _) = inferStmtsStep f.body 0 (@list.len f.body) tys fm.paramTys fastSet
-    if changed then inferFnLocalsLoop f fm fastSet tys (iter + 1)
+    let (changed, _) = inferStmtsStep f.body 0 (@list.len f.body) tys fm.paramTys fastSet (iter >= 2)
+    if changed || iter < 2 then inferFnLocalsLoop f fm fastSet tys (iter + 1)
     else ()
 
 fn initInvariantArr : List MirValTy -> Int -> Int -> MutableArray Bool -> MutableArray Bool with { Mut }
@@ -763,4 +904,4 @@ pub fn analyzeFastFunctions prog paramRetMeta =
   let _ = seedInitialCandidates prog.functions 0 (@list.len prog.functions) prog.entryFn paramRetMeta fastSet
   let _ = pruneToFixedPoint prog.functions fastSet 0
   let _ = populateLocalTys prog.functions 0 (@list.len prog.functions) fastSet
-  MirOptMeta { fastFns = fastSet }
+  MirOptMeta { fastFns = fastSet, escapeFns = @mutableMap.new () }

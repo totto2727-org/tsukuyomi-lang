@@ -143,6 +143,10 @@ typedef struct {
 _Static_assert(offsetof(TkyString, len) == 24, "TkyString.len offset must be 24");
 _Static_assert(offsetof(TkyString, data) == 32, "TkyString.data offset must be 32");
 
+#define TKY_ARRAY_LAYOUT_VAL 0U
+#define TKY_ARRAY_LAYOUT_I64 1U
+#define TKY_ARRAY_LAYOUT_F64 2U
+
 typedef struct {
     TkyObjHeader hdr;
     size_t len;
@@ -473,11 +477,68 @@ _Noreturn void tky_div_zero_trap(void);
 _Noreturn void tky_oom_abort(const char* context);
 _Noreturn void tky_parse_trap(const char* kind, const char* raw, size_t len);
 void tky_mut_array_push_slow(TkyVec* v, TkyVal val);
+void tky_mut_array_push_i64_slow(TkyVec* v, int64_t val);
+void tky_mut_array_push_f64_slow(TkyVec* v, double val);
 void tky_mut_buf_push_byte_slow(TkyBuf* b, int64_t byte);
 TkyObjHeader* tky_box_new_obj(uint32_t kind, uint32_t tag, uint32_t nfields, const TkyVal* fields);
 TkyObjHeader* tky_adt_unit_obj(uint32_t tag);
 TkyVal tky_option_none(void);
 TkyVal tky_option_some(TkyVal val);
+
+/* ---- Unboxed Option Int (16 B, zero heap allocation when None/Some stays unboxed) ---- */
+typedef struct {
+    int64_t val;
+    uint8_t is_some;
+    uint8_t _pad[7];
+} TkyOptI64;
+
+_Static_assert(sizeof(TkyOptI64) == 16, "TkyOptI64 must be 16 bytes");
+
+static inline TkyOptI64 tky_opt_i64_none(void) {
+    TkyOptI64 o = {0, 0, {0, 0, 0, 0, 0, 0, 0}};
+    return o;
+}
+
+static inline TkyOptI64 tky_opt_i64_some(int64_t x) {
+    TkyOptI64 o = {x, 1, {0, 0, 0, 0, 0, 0, 0}};
+    return o;
+}
+
+static inline TkyObjHeader* tky_opt_i64_to_obj(TkyOptI64 o) {
+    if (!o.is_some) {
+        return tky_adt_unit_obj(0U);
+    }
+    TkyVal field = tky_int(o.val);
+    return tky_box_new_obj(TKY_OBJ_ADT, 1U, 1U, &field);
+}
+
+static inline TkyVal tky_opt_i64_to_val(TkyOptI64 o) {
+    return tky_obj(tky_opt_i64_to_obj(o));
+}
+
+static inline TkyOptI64 tky_opt_i64_from_obj(const TkyObjHeader* obj) {
+    if (obj != NULL && obj->kind == TKY_OBJ_ADT && obj->tag == 1U) {
+        const TkyBox* b = (const TkyBox*)obj;
+        if (b->len >= 1U && b->fields[0].tag == TKY_TAG_INT) {
+            return tky_opt_i64_some(b->fields[0].i64);
+        }
+    }
+    return tky_opt_i64_none();
+}
+
+static inline TkyOptI64 tky_opt_i64_from_val(TkyVal v) {
+    if (v.tag == TKY_TAG_OBJ) {
+        return tky_opt_i64_from_obj(v.obj);
+    }
+    return tky_opt_i64_none();
+}
+
+static inline bool tky_opt_i64_eq(TkyOptI64 a, TkyOptI64 b) {
+    if (a.is_some != b.is_some) {
+        return false;
+    }
+    return !a.is_some || a.val == b.val;
+}
 
 static inline int64_t tky_div_i64_checked(int64_t a, int64_t b) {
     if (__builtin_expect(b == 0, 0)) {
@@ -710,7 +771,11 @@ TkyVal tky_str_split(TkyVal s, TkyVal sep);
 
 /* Immutable Array (Perceus rc == 1 COW in-place reuse) */
 TkyVal tky_array_empty(void);
+TkyVal tky_array_empty_i64(void);
+TkyVal tky_array_empty_f64(void);
 TkyVal tky_array_from_list(TkyVal list);
+TkyVal tky_array_from_list_i64(TkyVal list);
+TkyVal tky_array_from_list_f64(TkyVal list);
 TkyVal tky_array_to_list(TkyVal arr);
 int64_t tky_array_len(TkyVal arr);
 TkyVal tky_array_get(TkyVal arr, int64_t idx);
@@ -718,10 +783,22 @@ TkyVal tky_array_get_opt(TkyVal arr, int64_t idx);
 TkyVal tky_array_get_or(TkyVal arr, int64_t idx, TkyVal def_val);
 TkyVal tky_array_unsafe_get(TkyVal arr, int64_t idx);
 TkyVal tky_array_push(TkyVal arr, TkyVal val);
+TkyObjHeader* tky_array_push_i64_obj(TkyObjHeader* obj, int64_t val);
+TkyObjHeader* tky_array_push_f64_obj(TkyObjHeader* obj, double val);
+TkyVal tky_array_push_i64(TkyVal arr, int64_t val);
+TkyVal tky_array_push_f64(TkyVal arr, double val);
 
 TkyVal tky_array_set(TkyVal arr, int64_t idx, TkyVal val);
 TkyVal tky_array_set_opt(TkyVal arr, int64_t idx, TkyVal val);
 TkyVal tky_array_unsafe_set(TkyVal arr, int64_t idx, TkyVal val);
+TkyObjHeader* tky_array_unsafe_set_i64_obj(TkyObjHeader* obj, int64_t idx, int64_t val);
+TkyObjHeader* tky_array_unsafe_set_f64_obj(TkyObjHeader* obj, int64_t idx, double val);
+TkyVal tky_array_unsafe_set_i64(TkyVal arr, int64_t idx, int64_t val);
+TkyVal tky_array_unsafe_set_f64(TkyVal arr, int64_t idx, double val);
+TkyVal tky_array_set_i64_obj(TkyObjHeader* obj, int64_t idx, int64_t val);
+TkyVal tky_array_set_f64_obj(TkyObjHeader* obj, int64_t idx, double val);
+TkyVal tky_array_set_i64(TkyVal arr, int64_t idx, int64_t val);
+TkyVal tky_array_set_f64(TkyVal arr, int64_t idx, double val);
 TkyVal tky_array_slice(TkyVal arr, int64_t start, int64_t end);
 TkyVal tky_array_slice_opt(TkyVal arr, int64_t start, int64_t end);
 TkyVal tky_array_slice_clamped(TkyVal arr, int64_t start, int64_t end);
@@ -768,7 +845,11 @@ TkyVal tky_set_to_array(TkyVal set);
 
 /* MutableArray a */
 TkyVal tky_mut_array_new(void);
+TkyVal tky_mut_array_new_i64(void);
+TkyVal tky_mut_array_new_f64(void);
 TkyVal tky_mut_array_with_capacity(int64_t cap);
+TkyVal tky_mut_array_with_capacity_i64(int64_t cap);
+TkyVal tky_mut_array_with_capacity_f64(int64_t cap);
 int64_t tky_mut_array_len(TkyVal arr);
 TkyVal tky_mut_array_get(TkyVal arr, int64_t idx);
 TkyVal tky_mut_array_get_opt(TkyVal arr, int64_t idx);
@@ -1443,7 +1524,16 @@ static inline int64_t tky_array_len_obj_inline(const TkyObjHeader* obj) {
 }
 
 static inline TkyVal tky_array_get_obj_unchecked(const TkyObjHeader* obj, int64_t idx) {
-    const TkyVal* restrict data = ((const TkyVec*)obj)->data;
+    const TkyVec* v = (const TkyVec*)obj;
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_I64, 0)) {
+        const int64_t* restrict data = (const int64_t*)v->data;
+        return tky_int(data[idx]);
+    }
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_F64, 0)) {
+        const double* restrict data = (const double*)v->data;
+        return tky_f64(data[idx]);
+    }
+    const TkyVal* restrict data = v->data;
     return tky_retain(data[idx]);
 }
 
@@ -1456,8 +1546,16 @@ static inline TkyVal tky_array_get_obj_inline(const TkyObjHeader* obj, int64_t i
 }
 
 static inline int64_t tky_array_get_i64_obj_unchecked(const TkyObjHeader* obj, int64_t idx) {
-    const TkyVal* restrict data = ((const TkyVec*)obj)->data;
-    return data[idx].i64;
+    const TkyVec* v = (const TkyVec*)obj;
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_I64, 1)) {
+        const int64_t* restrict data = (const int64_t*)v->data;
+        return data[idx];
+    }
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_VAL, 1)) {
+        const TkyVal* restrict data = v->data;
+        return data[idx].i64;
+    }
+    return 0;
 }
 
 static inline int64_t tky_array_get_i64_obj_inline(const TkyObjHeader* obj, int64_t idx) {
@@ -1466,6 +1564,49 @@ static inline int64_t tky_array_get_i64_obj_inline(const TkyObjHeader* obj, int6
         return 0;
     }
     return tky_array_get_i64_obj_unchecked(obj, idx);
+}
+
+static inline double tky_array_get_f64_obj_unchecked(const TkyObjHeader* obj, int64_t idx) {
+    const TkyVec* v = (const TkyVec*)obj;
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_F64, 1)) {
+        const double* restrict data = (const double*)v->data;
+        return data[idx];
+    }
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_VAL, 1)) {
+        const TkyVal* restrict data = v->data;
+        return data[idx].f64;
+    }
+    return 0.0;
+}
+
+static inline double tky_array_get_f64_obj_inline(const TkyObjHeader* obj, int64_t idx) {
+    const TkyVec* v = (const TkyVec*)obj;
+    if (__builtin_expect((uint64_t)idx >= (uint64_t)v->len, 0)) {
+        return 0.0;
+    }
+    return tky_array_get_f64_obj_unchecked(obj, idx);
+}
+
+static inline TkyOptI64 tky_array_get_i64_opt_obj_inline(const TkyObjHeader* obj, int64_t idx) {
+    if (__builtin_expect(obj == NULL || obj->kind != TKY_OBJ_ARRAY, 0)) {
+        return tky_opt_i64_none();
+    }
+    const TkyVec* v = (const TkyVec*)obj;
+    if (__builtin_expect(idx < 0 || (uint64_t)idx >= (uint64_t)v->len, 0)) {
+        return tky_opt_i64_none();
+    }
+    return tky_opt_i64_some(tky_array_get_i64_obj_unchecked(obj, idx));
+}
+
+static inline TkyVal tky_array_get_f64_opt_obj_inline(const TkyObjHeader* obj, int64_t idx) {
+    if (__builtin_expect(obj == NULL || obj->kind != TKY_OBJ_ARRAY, 0)) {
+        return tky_option_none();
+    }
+    const TkyVec* v = (const TkyVec*)obj;
+    if (__builtin_expect(idx < 0 || (uint64_t)idx >= (uint64_t)v->len, 0)) {
+        return tky_option_none();
+    }
+    return tky_option_some(tky_f64(tky_array_get_f64_obj_unchecked(obj, idx)));
 }
 
 static inline int64_t tky_array_len_inline(TkyVal arr) {
@@ -1509,6 +1650,17 @@ static inline int64_t tky_array_get_or_i64_obj_inline(const TkyObjHeader* obj, i
     return tky_array_get_i64_obj_unchecked(obj, idx);
 }
 
+static inline double tky_array_get_or_f64_obj_inline(const TkyObjHeader* obj, int64_t idx, double def_val) {
+    if (__builtin_expect(obj == NULL || obj->kind != TKY_OBJ_ARRAY, 0)) {
+        return def_val;
+    }
+    const TkyVec* v = (const TkyVec*)obj;
+    if (__builtin_expect(idx < 0 || (uint64_t)idx >= (uint64_t)v->len, 0)) {
+        return def_val;
+    }
+    return tky_array_get_f64_obj_unchecked(obj, idx);
+}
+
 static inline TkyVal tky_array_unsafe_get_obj_inline(const TkyObjHeader* obj, int64_t idx) {
     if (__builtin_expect(obj == NULL || obj->kind != TKY_OBJ_ARRAY, 0)) {
         tky_bounds_trap("Array", idx, 0);
@@ -1531,6 +1683,17 @@ static inline int64_t tky_array_unsafe_get_i64_obj_inline(const TkyObjHeader* ob
     return tky_array_get_i64_obj_unchecked(obj, idx);
 }
 
+static inline double tky_array_unsafe_get_f64_obj_inline(const TkyObjHeader* obj, int64_t idx) {
+    if (__builtin_expect(obj == NULL || obj->kind != TKY_OBJ_ARRAY, 0)) {
+        tky_bounds_trap("Array", idx, 0);
+    }
+    const TkyVec* v = (const TkyVec*)obj;
+    if (__builtin_expect(idx < 0 || (uint64_t)idx >= (uint64_t)v->len, 0)) {
+        tky_bounds_trap("Array", idx, (int64_t)v->len);
+    }
+    return tky_array_get_f64_obj_unchecked(obj, idx);
+}
+
 static inline TkyVal tky_array_unsafe_get_inline(TkyVal arr, int64_t idx) {
     if (__builtin_expect(arr.tag != TKY_TAG_OBJ || arr.obj == NULL, 0)) {
         tky_bounds_trap("Array", idx, 0);
@@ -1543,7 +1706,16 @@ static inline int64_t tky_mut_array_len_obj_inline(const TkyObjHeader* obj) {
 }
 
 static inline TkyVal tky_mut_array_get_obj_unchecked(const TkyObjHeader* obj, int64_t idx) {
-    const TkyVal* restrict data = ((const TkyVec*)obj)->data;
+    const TkyVec* v = (const TkyVec*)obj;
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_I64, 0)) {
+        const int64_t* restrict data = (const int64_t*)v->data;
+        return tky_int(data[idx]);
+    }
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_F64, 0)) {
+        const double* restrict data = (const double*)v->data;
+        return tky_f64(data[idx]);
+    }
+    const TkyVal* restrict data = v->data;
     return tky_retain(data[idx]);
 }
 
@@ -1556,8 +1728,16 @@ static inline TkyVal tky_mut_array_get_obj_inline(const TkyObjHeader* obj, int64
 }
 
 static inline int64_t tky_mut_array_get_i64_obj_unchecked(const TkyObjHeader* obj, int64_t idx) {
-    const TkyVal* restrict data = ((const TkyVec*)obj)->data;
-    return data[idx].i64;
+    const TkyVec* v = (const TkyVec*)obj;
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_I64, 1)) {
+        const int64_t* restrict data = (const int64_t*)v->data;
+        return data[idx];
+    }
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_VAL, 1)) {
+        const TkyVal* restrict data = v->data;
+        return data[idx].i64;
+    }
+    return 0;
 }
 
 static inline int64_t tky_mut_array_get_i64_obj_inline(const TkyObjHeader* obj, int64_t idx) {
@@ -1568,8 +1748,63 @@ static inline int64_t tky_mut_array_get_i64_obj_inline(const TkyObjHeader* obj, 
     return tky_mut_array_get_i64_obj_unchecked(obj, idx);
 }
 
+static inline double tky_mut_array_get_f64_obj_unchecked(const TkyObjHeader* obj, int64_t idx) {
+    const TkyVec* v = (const TkyVec*)obj;
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_F64, 1)) {
+        const double* restrict data = (const double*)v->data;
+        return data[idx];
+    }
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_VAL, 1)) {
+        const TkyVal* restrict data = v->data;
+        return data[idx].f64;
+    }
+    return 0.0;
+}
+
+static inline double tky_mut_array_get_f64_obj_inline(const TkyObjHeader* obj, int64_t idx) {
+    const TkyVec* v = (const TkyVec*)obj;
+    if (__builtin_expect((uint64_t)idx >= (uint64_t)v->len, 0)) {
+        return 0.0;
+    }
+    return tky_mut_array_get_f64_obj_unchecked(obj, idx);
+}
+
+static inline TkyOptI64 tky_mut_array_get_i64_opt_obj_inline(const TkyObjHeader* obj, int64_t idx) {
+    if (__builtin_expect(obj == NULL || obj->kind != TKY_OBJ_MUT_ARRAY, 0)) {
+        return tky_opt_i64_none();
+    }
+    const TkyVec* v = (const TkyVec*)obj;
+    if (__builtin_expect(idx < 0 || (uint64_t)idx >= (uint64_t)v->len, 0)) {
+        return tky_opt_i64_none();
+    }
+    return tky_opt_i64_some(tky_mut_array_get_i64_obj_unchecked(obj, idx));
+}
+
+static inline TkyVal tky_mut_array_get_f64_opt_obj_inline(const TkyObjHeader* obj, int64_t idx) {
+    if (__builtin_expect(obj == NULL || obj->kind != TKY_OBJ_MUT_ARRAY, 0)) {
+        return tky_option_none();
+    }
+    const TkyVec* v = (const TkyVec*)obj;
+    if (__builtin_expect(idx < 0 || (uint64_t)idx >= (uint64_t)v->len, 0)) {
+        return tky_option_none();
+    }
+    return tky_option_some(tky_f64(tky_mut_array_get_f64_obj_unchecked(obj, idx)));
+}
+
 static inline void tky_mut_array_set_obj_unchecked(TkyObjHeader* obj, int64_t idx, TkyVal val) {
     TkyVec* v = (TkyVec*)obj;
+    if (__builtin_expect(obj->tag != TKY_ARRAY_LAYOUT_VAL, 0)) {
+        if (obj->tag == TKY_ARRAY_LAYOUT_I64 && val.tag == TKY_TAG_INT) {
+            ((int64_t*)v->data)[idx] = val.i64;
+            return;
+        }
+        if (obj->tag == TKY_ARRAY_LAYOUT_F64 && val.tag == TKY_TAG_F64) {
+            ((double*)v->data)[idx] = val.f64;
+            return;
+        }
+        tky_mut_array_set(tky_obj(obj), idx, val);
+        return;
+    }
     if (val.tag == TKY_TAG_OBJ && __builtin_expect(tky_obj_meta(obj)->shared != TKY_SHARED_LOCAL, 0)) {
         tky_promote_shared_val(val);
     }
@@ -1588,11 +1823,20 @@ static inline void tky_mut_array_set_obj_inline(TkyObjHeader* obj, int64_t idx, 
 
 static inline void tky_mut_array_set_i64_obj_unchecked(TkyObjHeader* obj, int64_t idx, int64_t val) {
     TkyVec* v = (TkyVec*)obj;
-    TkyVal old = v->data[idx];
-    v->data[idx] = tky_int(val);
-    if (__builtin_expect(old.tag == TKY_TAG_OBJ, 0)) {
-        tky_release_obj(old.obj);
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_I64, 1)) {
+        int64_t* restrict data = (int64_t*)v->data;
+        data[idx] = val;
+        return;
     }
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_VAL, 1)) {
+        TkyVal old = v->data[idx];
+        v->data[idx] = tky_int(val);
+        if (__builtin_expect(old.tag == TKY_TAG_OBJ, 0)) {
+            tky_release_obj(old.obj);
+        }
+        return;
+    }
+    tky_mut_array_set(tky_obj(obj), idx, tky_int(val));
 }
 
 static inline void tky_mut_array_set_i64_obj_inline(TkyObjHeader* obj, int64_t idx, int64_t val) {
@@ -1603,10 +1847,36 @@ static inline void tky_mut_array_set_i64_obj_inline(TkyObjHeader* obj, int64_t i
     tky_mut_array_set_i64_obj_unchecked(obj, idx, val);
 }
 
+static inline void tky_mut_array_set_f64_obj_unchecked(TkyObjHeader* obj, int64_t idx, double val) {
+    TkyVec* v = (TkyVec*)obj;
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_F64, 1)) {
+        double* restrict data = (double*)v->data;
+        data[idx] = val;
+        return;
+    }
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_VAL, 1)) {
+        TkyVal old = v->data[idx];
+        v->data[idx] = tky_f64(val);
+        if (__builtin_expect(old.tag == TKY_TAG_OBJ, 0)) {
+            tky_release_obj(old.obj);
+        }
+        return;
+    }
+    tky_mut_array_set(tky_obj(obj), idx, tky_f64(val));
+}
+
+static inline void tky_mut_array_set_f64_obj_inline(TkyObjHeader* obj, int64_t idx, double val) {
+    TkyVec* v = (TkyVec*)obj;
+    if (__builtin_expect((uint64_t)idx >= (uint64_t)v->len, 0)) {
+        return;
+    }
+    tky_mut_array_set_f64_obj_unchecked(obj, idx, val);
+}
+
 static inline void tky_mut_array_push_obj_inline(TkyObjHeader* obj, TkyVal val) {
     TkyVec* v = (TkyVec*)obj;
     const size_t len = v->len;
-    if (__builtin_expect(len < v->cap &&
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_VAL && len < v->cap &&
                          (val.tag != TKY_TAG_OBJ || tky_obj_meta(obj)->shared == TKY_SHARED_LOCAL), 1)) {
         v->data[len] = tky_retain(val);
         v->len = len + 1;
@@ -1617,11 +1887,30 @@ static inline void tky_mut_array_push_obj_inline(TkyObjHeader* obj, TkyVal val) 
 
 static inline void tky_mut_array_push_i64_obj_inline(TkyObjHeader* obj, int64_t val) {
     TkyVec* v = (TkyVec*)obj;
-    if (__builtin_expect(v->len < v->cap, 1)) {
-        v->data[v->len++] = tky_int(val);
-    } else {
-        tky_mut_array_push_slow(v, tky_int(val));
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_I64 && v->len < v->cap, 1)) {
+        int64_t* restrict data = (int64_t*)v->data;
+        data[v->len++] = val;
+        return;
     }
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_VAL && v->len < v->cap, 0)) {
+        v->data[v->len++] = tky_int(val);
+        return;
+    }
+    tky_mut_array_push_i64_slow(v, val);
+}
+
+static inline void tky_mut_array_push_f64_obj_inline(TkyObjHeader* obj, double val) {
+    TkyVec* v = (TkyVec*)obj;
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_F64 && v->len < v->cap, 1)) {
+        double* restrict data = (double*)v->data;
+        data[v->len++] = val;
+        return;
+    }
+    if (__builtin_expect(obj->tag == TKY_ARRAY_LAYOUT_VAL && v->len < v->cap, 0)) {
+        v->data[v->len++] = tky_f64(val);
+        return;
+    }
+    tky_mut_array_push_f64_slow(v, val);
 }
 
 static inline int64_t tky_mut_array_len_inline(TkyVal arr) {
@@ -1677,6 +1966,17 @@ static inline int64_t tky_mut_array_get_or_i64_obj_inline(const TkyObjHeader* ob
     return tky_mut_array_get_i64_obj_unchecked(obj, idx);
 }
 
+static inline double tky_mut_array_get_or_f64_obj_inline(const TkyObjHeader* obj, int64_t idx, double def_val) {
+    if (__builtin_expect(obj == NULL || obj->kind != TKY_OBJ_MUT_ARRAY, 0)) {
+        return def_val;
+    }
+    const TkyVec* v = (const TkyVec*)obj;
+    if (__builtin_expect(idx < 0 || (uint64_t)idx >= (uint64_t)v->len, 0)) {
+        return def_val;
+    }
+    return tky_mut_array_get_f64_obj_unchecked(obj, idx);
+}
+
 static inline TkyVal tky_mut_array_unsafe_get_obj_inline(const TkyObjHeader* obj, int64_t idx) {
     if (__builtin_expect(obj == NULL || obj->kind != TKY_OBJ_MUT_ARRAY, 0)) {
         tky_bounds_trap("MutableArray", idx, 0);
@@ -1697,6 +1997,17 @@ static inline int64_t tky_mut_array_unsafe_get_i64_obj_inline(const TkyObjHeader
         tky_bounds_trap("MutableArray", idx, (int64_t)v->len);
     }
     return tky_mut_array_get_i64_obj_unchecked(obj, idx);
+}
+
+static inline double tky_mut_array_unsafe_get_f64_obj_inline(const TkyObjHeader* obj, int64_t idx) {
+    if (__builtin_expect(obj == NULL || obj->kind != TKY_OBJ_MUT_ARRAY, 0)) {
+        tky_bounds_trap("MutableArray", idx, 0);
+    }
+    const TkyVec* v = (const TkyVec*)obj;
+    if (__builtin_expect(idx < 0 || (uint64_t)idx >= (uint64_t)v->len, 0)) {
+        tky_bounds_trap("MutableArray", idx, (int64_t)v->len);
+    }
+    return tky_mut_array_get_f64_obj_unchecked(obj, idx);
 }
 
 static inline TkyVal tky_mut_array_unsafe_get_inline(TkyVal arr, int64_t idx) {
@@ -1726,6 +2037,17 @@ static inline void tky_mut_array_unsafe_set_i64_obj_inline(TkyObjHeader* obj, in
         tky_bounds_trap("MutableArray", idx, (int64_t)v->len);
     }
     tky_mut_array_set_i64_obj_unchecked(obj, idx, val);
+}
+
+static inline void tky_mut_array_unsafe_set_f64_obj_inline(TkyObjHeader* obj, int64_t idx, double val) {
+    if (__builtin_expect(obj == NULL || obj->kind != TKY_OBJ_MUT_ARRAY, 0)) {
+        tky_bounds_trap("MutableArray", idx, 0);
+    }
+    TkyVec* v = (TkyVec*)obj;
+    if (__builtin_expect(idx < 0 || (uint64_t)idx >= (uint64_t)v->len, 0)) {
+        tky_bounds_trap("MutableArray", idx, (int64_t)v->len);
+    }
+    tky_mut_array_set_f64_obj_unchecked(obj, idx, val);
 }
 
 static inline void tky_mut_array_unsafe_set_inline(TkyVal arr, int64_t idx, TkyVal val) {

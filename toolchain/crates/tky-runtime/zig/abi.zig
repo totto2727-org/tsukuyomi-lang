@@ -117,6 +117,10 @@ pub const TKY_OBJ_MUT_SET: u32 = @intFromEnum(TkyObjKind.mut_set);
 pub const TKY_OBJ_MUT_BUF: u32 = @intFromEnum(TkyObjKind.mut_buf);
 pub const TKY_OBJ_SIMD: u32 = @intFromEnum(TkyObjKind.simd);
 
+pub const TKY_ARRAY_LAYOUT_VAL: u32 = 0;
+pub const TKY_ARRAY_LAYOUT_I64: u32 = 1;
+pub const TKY_ARRAY_LAYOUT_F64: u32 = 2;
+
 pub const DropFn = ?*const fn (?*TkyObjHeader) callconv(.c) void;
 
 pub const TkyObjMeta = extern struct {

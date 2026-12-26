@@ -1,0 +1,542 @@
+-- Phase O2-A differential E2E parity suite:
+-- Matrix: {c, wasm-cm} x {dev, --release} (plus wasm-jspi for async/fiber),
+-- plus C11 FFI boundary tests with precompiled native_libs .o shim.
+-- Verifies identical stdout, exit 0, liveAllocations == 0, and 0 Perceus RC leaks.
+
+fn o2aFindTkyBin : Unit -> String with { Env, Fs }
+fn o2aFindTkyBin () =
+  let fromEnv = @env.getOr "TKY_BIN" ""
+  if @str.len fromEnv > 0 then fromEnv
+  else if @fs.exists "./_build/bin/tky" then "./_build/bin/tky"
+  else "../../_build/bin/tky"
+
+fn o2aFindRtIncDir : Unit -> String with { Env, Fs }
+fn o2aFindRtIncDir () =
+  let fromEnv = @env.getOr "TKY_RT_INCLUDE_DIR" ""
+  if @str.len fromEnv > 0 then fromEnv
+  else if @fs.exists "./crates/tky-runtime/csrc/tky_rt.h" then "./crates/tky-runtime/csrc"
+  else "../../crates/tky-runtime/csrc"
+
+fn o2aMkDir : String -> String ! [IoError] with { Env, Fs }
+fn o2aMkDir tag =
+  let base = @env.getOr "TMPDIR" "/tmp"
+  @fs.mkdtemp (base ++ "/tky-o2a-e2e-" ++ tag ++ "-XXXXXX")
+
+fn o2aRmDir : String -> Unit with { Fs }
+fn o2aRmDir dir =
+  (
+    @fs.removeAll dir
+  ) |> catch | IoError { message = _ } -> ()
+
+fn o2aCellPlan : String -> String -> String -> Bool -> (String, String, List String) with { Mut }
+fn o2aCellPlan dir tag backend isRelease =
+  let stem = dir ++ "/out_" ++ tag ++ "_" ++ backend ++ (if isRelease then "_rel" else "_dev")
+  let outPath = if backend == "c" then stem else stem ++ ".wasm"
+  let args = @mutableArray.new ()
+  let _ = @mutableArray.push args "build"
+  let _ = @mutableArray.push args "--no-cache"
+  let _ = if isRelease then @mutableArray.push args "--release" else ()
+  let _ =
+    if backend == "wasm-cm" || backend == "wasm-jspi" then
+      let _ = @mutableArray.push args "--target"
+      let _ = @mutableArray.push args backend
+      if backend == "wasm-jspi" then @mutableArray.push args "--emit-js" else ()
+    else
+      let _ = @mutableArray.push args "--backend"
+      @mutableArray.push args backend
+  let _ = @mutableArray.push args dir
+  let _ = @mutableArray.push args "-o"
+  let _ = @mutableArray.push args outPath
+  (stem, outPath, @mutableArray.toList args)
+
+fn o2aRunCell : String -> String -> String -> Bool -> (Bool, Int, String, String) with { Env, Fs, Proc, Mut }
+fn o2aRunCell dir tag backend isRelease =
+  let tkyBin = o2aFindTkyBin ()
+  let (stem, outPath, args) = o2aCellPlan dir tag backend isRelease
+  let (brc, bout, berr) =
+    (
+      @proc.capture tkyBin args
+    ) |> catch | IoError { message } -> (-1, "", message)
+  if brc != 0 then
+    (false, brc, bout, "BUILD FAIL [" ++ tag ++ "/" ++ backend ++ "/" ++ (if isRelease then "rel" else "dev") ++ "]: " ++ berr)
+  else
+    let (rrc, rout, rerr) =
+      (
+        if backend == "wasm-cm" then
+          @proc.capture "wasmtime" ["run", "-W", "component-model=y,tail-call=y,simd=y,max-memory-size=4294967296,max-wasm-stack=16777216,async-stack-size=33554432", outPath]
+        else if backend == "wasm-jspi" then
+          @proc.capture (@env.getOr "TKY_NODE" "node") [stem ++ ".mjs"]
+        else
+          @proc.capture outPath []
+      ) |> catch | IoError { message } -> (-1, "", message)
+    (true, rrc, rout, rerr)
+
+fn o2aCheckCells : String -> String -> List (String, Bool) -> Int -> Int -> String -> String -> String with { Env, Fs, Proc, Mut }
+fn o2aCheckCells dir tag cells i n expectedOut refOut =
+  if i < 0 || i >= n || i >= @list.len cells then ""
+  else
+    let (backend, isRel) = @list.at cells i
+    let label = tag ++ "/" ++ backend ++ "/" ++ (if isRel then "rel" else "dev")
+    let (built, rc, outS, errS) = o2aRunCell dir tag backend isRel
+    if not built then errS
+    else if rc != 0 then label ++ " exit=" ++ @int.toString rc ++ " err=" ++ errS
+    else if @str.contains errS "PERCEUS RC LEAK" then label ++ " LEAK: " ++ errS
+    else if @str.len expectedOut > 0 && outS != expectedOut then
+      label ++ " stdout mismatch got=[" ++ outS ++ "] expected=[" ++ expectedOut ++ "]"
+    else if @str.len refOut > 0 && outS != refOut then
+      label ++ " divergence got=[" ++ outS ++ "] ref=[" ++ refOut ++ "]"
+    else
+      let nextRef = if @str.len refOut == 0 then outS else refOut
+      o2aCheckCells dir tag cells (i + 1) n expectedOut nextRef
+
+fn o2aAssertMatrix : String -> String -> String -> List (String, Bool) -> Unit with { Env, Fs, Proc, Mut, Test }
+fn o2aAssertMatrix tag mainSrc expectedOut cells =
+  let diag =
+    (
+      let dir = o2aMkDir tag
+      let _ = @fs.writeFile (dir ++ "/tky.mod") ("module \"o2a_" ++ tag ++ "\"\nversion \"0.1.0\"\n")
+      let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+      let _ = @fs.writeFile (dir ++ "/main.tky") mainSrc
+      let errMsg = o2aCheckCells dir tag cells 0 (@list.len cells) expectedOut ""
+      let _ = o2aRmDir dir
+      errMsg
+    ) |> catch | IoError { message } -> "io=" ++ message
+  @test.assertEq diag ""
+
+test "O2-A differential: flat Array Int and Array Float COW, poly, HOF, equality, hash, NaN, and -0.0" =
+  let src =
+    "fn buildI : Int -> Int -> Array Int -> Array Int\n"
+      ++ "fn buildI i n acc =\n"
+      ++ "  if i >= n then acc else buildI (i + 1) n (@array.push acc (i * 3))\n"
+      ++ "fn buildF : Int -> Int -> Array Float -> Array Float\n"
+      ++ "fn buildF i n acc =\n"
+      ++ "  if i >= n then acc\n"
+      ++ "  else\n"
+      ++ "    let v : Float = @numrt.cast i\n"
+      ++ "    buildF (i + 1) n (@array.push acc (v * 0.5))\n"
+      ++ "fn sumF : Array Float -> Int -> Int -> Float -> Float\n"
+      ++ "fn sumF a i n acc =\n"
+      ++ "  if i >= n then acc else sumF a (i + 1) n (acc + @array.unsafeGet a i)\n"
+      ++ "fn polyLen : Array a -> Int\n"
+      ++ "fn polyLen xs = @array.len xs\n"
+      ++ "fn polyFirst : Array a -> a -> a\n"
+      ++ "fn polyFirst xs d = @array.getOr xs 0 d\n"
+      ++ "fn polyId : Array a -> Array a\n"
+      ++ "fn polyId xs = xs\n"
+      ++ "fn run : Unit -> Unit with { Io, Mut }\n"
+      ++ "fn run () =\n"
+      ++ "  let a0 = buildI 0 8 (@array.empty ())\n"
+      ++ "  -- Unique COW in-place update\n"
+      ++ "  let a1 = @array.unsafeSet a0 2 99\n"
+      ++ "  -- Aliased COW must preserve snapshot\n"
+      ++ "  let aKeep = a1\n"
+      ++ "  let a2 = @array.unsafeSet a1 2 77\n"
+      ++ "  let sl = @array.sliceClamped a2 1 5\n"
+      ++ "  let cat = @array.concat sl (@array.fromList [100, 200])\n"
+      ++ "  let lstSum = @list.fold (\\acc x -> acc + x) 0 (@array.toList cat)\n"
+      ++ "  let mapped = @array.map (\\x -> x + 1) aKeep\n"
+      ++ "  let filtered = @array.filter (\\x -> (x % 2) == 0) mapped\n"
+      ++ "  let folded = @array.fold (\\acc x -> acc + x) 0 filtered\n"
+      ++ "  let eqList = @array.fromList [0, 3, 99, 9, 12, 15, 18, 21]\n"
+      ++ "  let eqCross = (aKeep == eqList) && (@rt.hash aKeep == @rt.hash eqList) && (aKeep != a2)\n"
+      ++ "  let polyI = polyLen a2 + polyFirst (polyId a2) (-1)\n"
+      ++ "  -- Flat Float array COW, slice/concat/list, NaN != NaN, -0.0 == +0.0\n"
+      ++ "  let f0 = buildF 0 6 (@array.empty ())\n"
+      ++ "  let fKeep = f0\n"
+      ++ "  let f1 = @array.unsafeSet f0 1 9.5\n"
+      ++ "  let fCat = @array.concat (@array.sliceClamped f1 0 3) (@array.fromList [1.0, 2.0])\n"
+      ++ "  let fSum = (sumF fCat 0 (@array.len fCat) 0.0 + @array.unsafeGet fKeep 1) == 14.0\n"
+      ++ "  let nanA = @array.fromList [0.0 / 0.0]\n"
+      ++ "  let nanB = @array.fromList [0.0 / 0.0]\n"
+      ++ "  let posZ = @array.fromList [0.0]\n"
+      ++ "  let negZ = @array.fromList [(-1.0) * 0.0]\n"
+      ++ "  let fEq = (nanA != nanB) && (posZ == negZ) && (@rt.hash posZ == @rt.hash negZ)\n"
+      ++ "  let polyF = polyFirst (polyId f1) (-1.0) == 0.0\n"
+      ++ "  -- MutableArray Int/Float push/get/COW snapshot\n"
+      ++ "  let mi = @mutableArray.withCapacity 4\n"
+      ++ "  let _ = @mutableArray.push mi 11\n"
+      ++ "  let _ = @mutableArray.push mi 22\n"
+      ++ "  let _ = @mutableArray.unsafeSet mi 0 33\n"
+      ++ "  let mf = @mutableArray.withCapacity 4\n"
+      ++ "  let _ = @mutableArray.push mf 1.5\n"
+      ++ "  let _ = @mutableArray.push mf 2.5\n"
+      ++ "  let mfS = (@mutableArray.unsafeGet mf 0 + @mutableArray.unsafeGet mf 1) == 4.0\n"
+      ++ "  let outS =\n"
+      ++ "    @int.toString (@array.unsafeGet aKeep 2) ++ \":\" ++ @int.toString (@array.unsafeGet a2 2)\n"
+      ++ "      ++ \":\" ++ @int.toString lstSum ++ \":\" ++ @int.toString folded\n"
+      ++ "      ++ \":\" ++ (if eqCross then \"1\" else \"0\") ++ \":\" ++ @int.toString polyI\n"
+      ++ "      ++ \":\" ++ (if fSum then \"14\" else \"BAD\") ++ \":\" ++ (if fEq then \"1\" else \"0\")\n"
+      ++ "      ++ \":\" ++ (if polyF then \"0\" else \"BAD\") ++ \":\" ++ @int.toString (@mutableArray.unsafeGet mi 0 + @mutableArray.unsafeGet mi 1 + (if mfS then 4 else 0))\n"
+      ++ "  let _ = @io.println outS\n"
+      ++ "  ()\n"
+      ++ "pub fn main () =\n"
+      ++ "  let _ = run ()\n"
+      ++ "  @io.println (@int.toString (@rt.liveAllocations ()))\n"
+  -- aKeep=[0,3,99,9,12,15,18,21], a2=[0,3,77,9,12,15,18,21]
+  -- sl=[3,77,9,12], cat=[3,77,9,12,100,200] -> sum=401
+  -- mapped=[1,4,100,10,13,16,19,22], even=[4,100,10,16,22] -> sum=152
+  -- polyI=8+0=8
+  -- f0=[0,0.5,1,1.5,2,2.5], f1=[0,9.5,1,1.5,2,2.5], fCat=[0,9.5,1,1,2] -> 13.5+0.5=14
+  -- mi=[33,22], mf=[1.5,2.5] -> 33+22+4=59
+  let expected = "99:77:401:152:1:8:14:1:0:59\n0\n"
+  o2aAssertMatrix "flatarr" src expected [("c", false), ("c", true), ("wasm-cm", false), ("wasm-cm", true)]
+
+test "O2-A differential: unboxed Option Int and small pure records across fast loops and boxed boundaries" =
+  let src =
+    "record Point2 { x : Int, y : Int }\n"
+      ++ "fn maybeEven : Int -> Option Int\n"
+      ++ "fn maybeEven n = if (n % 2) == 0 then Some n else None\n"
+      ++ "fn optLoop : Int -> Int -> Int -> Int\n"
+      ++ "fn optLoop i n acc =\n"
+      ++ "  if i >= n then acc\n"
+      ++ "  else\n"
+      ++ "    let d =\n"
+      ++ "      match maybeEven i with\n"
+      ++ "        | Some v -> v\n"
+      ++ "        | None -> 1\n"
+      ++ "    optLoop (i + 1) n (acc + d)\n"
+      ++ "fn stepPt : Point2 -> Int -> Point2\n"
+      ++ "fn stepPt p k = Point2 { x = p.x + k, y = p.y + (k % 3) }\n"
+      ++ "fn ptLoop : Int -> Int -> Point2 -> Point2\n"
+      ++ "fn ptLoop i n p =\n"
+      ++ "  if i >= n then p else ptLoop (i + 1) n (stepPt p (i % 5))\n"
+      ++ "fn polyBox : a -> a\n"
+      ++ "fn polyBox x = x\n"
+      ++ "fn mkPair : Int -> (Int, Int)\n"
+      ++ "fn mkPair n = (n + 1, n * 2)\n"
+      ++ "fn run : Unit -> Unit with { Io }\n"
+      ++ "fn run () =\n"
+      ++ "  let sO = optLoop 0 200 0\n"
+      ++ "  let oEq = (maybeEven 4 == Some 4) && (maybeEven 5 == None) && (maybeEven 4 != maybeEven 6)\n"
+      ++ "  let oBox =\n"
+      ++ "    match polyBox (maybeEven 42) with\n"
+      ++ "      | Some v -> v\n"
+      ++ "      | None -> -1\n"
+      ++ "  let pFinal = ptLoop 0 100 (Point2 { x = 0, y = 0 })\n"
+      ++ "  let pBox = polyBox pFinal\n"
+      ++ "  let pEq = (pFinal == pBox) && (pFinal != Point2 { x = 0, y = 0 })\n"
+      ++ "  let f = \\() ->\n"
+      ++ "    match maybeEven 10 with\n"
+      ++ "      | Some v -> v + pBox.x\n"
+      ++ "      | None -> 0\n"
+      ++ "  let (ta, tb) = mkPair 7\n"
+      ++ "  let _ = @io.println (@int.toString sO ++ \":\" ++ (if oEq && pEq then \"1\" else \"0\") ++ \":\" ++ @int.toString oBox ++ \":\" ++ @int.toString (pBox.x + pBox.y) ++ \":\" ++ @int.toString (f () + ta + tb))\n"
+      ++ "  ()\n"
+      ++ "pub fn main () =\n"
+      ++ "  let _ = run ()\n"
+      ++ "  @io.println (@int.toString (@rt.liveAllocations ()))\n"
+  -- optLoop 0..199: evens sum=100*99=9900, odds=100 -> 10000
+  -- ptLoop 0..99: k = 0,1,2,3,4 repeated 20 times -> x = 20*10=200, y = 20*(0+1+2+0+1)=80 -> 280
+  -- f() = 10 + 200 = 210, ta=8, tb=14 -> 232
+  let expected = "10000:1:42:280:232\n0\n"
+  o2aAssertMatrix "optrec" src expected [("c", false), ("c", true), ("wasm-cm", false), ("wasm-cm", true)]
+
+test "O2-A differential: fail-closed escape (raise/catch, aliased stack box, self-rec, devirt/escaping closure, Scope)" =
+  let src =
+    "error Boom { code : Int, tag : String }\n"
+      ++ "record Node { label : String, n : Int }\n"
+      ++ "fn readNode : Node -> Int\n"
+      ++ "fn readNode nd = @str.len nd.label + nd.n\n"
+      ++ "fn aliasStkTest : String -> Int\n"
+      ++ "fn aliasStkTest s =\n"
+      ++ "  let nd = Node { label = s ++ \"!\", n = 5 }\n"
+      ++ "  let ndAlias = nd\n"
+      ++ "  readNode nd + readNode ndAlias\n"
+      ++ "fn selfRecBox : Int -> Node -> Int\n"
+      ++ "fn selfRecBox k prev =\n"
+      ++ "  if k <= 0 then readNode prev\n"
+      ++ "  else\n"
+      ++ "    let next = Node { label = prev.label, n = prev.n + k }\n"
+      ++ "    selfRecBox (k - 1) next\n"
+      ++ "fn maybeBoom : Int -> Int ! [Boom]\n"
+      ++ "fn maybeBoom x =\n"
+      ++ "  let tmp = Node { label = \"live_tmp\", n = x }\n"
+      ++ "  let opt : Option Int = if x > 0 then Some x else None\n"
+      ++ "  if x == 3 then raise (Boom { code = tmp.n + 100, tag = tmp.label })\n"
+      ++ "  else\n"
+      ++ "    match opt with\n"
+      ++ "      | Some v -> v + @str.len tmp.label\n"
+      ++ "      | None -> 0\n"
+      ++ "fn nodeNum : Node -> Int\n"
+      ++ "fn nodeNum nd = nd.n\n"
+      ++ "fn runScope : MutableArray Int -> Int ! [Boom] with { Mut }\n"
+      ++ "fn runScope log =\n"
+      ++ "  @scope.acquireRelease\n"
+      ++ "    (\\() -> Node { label = \"res\", n = 9 })\n"
+      ++ "    (\\nd ->\n"
+      ++ "      let _ = @mutableArray.push log (nodeNum nd)\n"
+      ++ "      ())\n"
+      ++ "    (\\nd ->\n"
+      ++ "      @scope.ensuring\n"
+      ++ "        (\\() ->\n"
+      ++ "          @scope.onInterrupt\n"
+      ++ "            (\\() -> if nodeNum nd > 0 then raise (Boom { code = 55, tag = \"s\" }) else 0)\n"
+      ++ "            (\\() ->\n"
+      ++ "              let _ = @mutableArray.push log 3\n"
+      ++ "              ()))\n"
+      ++ "        (\\() ->\n"
+      ++ "          let _ = @mutableArray.push log 2\n"
+      ++ "          ()))\n"
+      ++ "fn run : Unit -> Unit with { Io, Mut }\n"
+      ++ "fn run () =\n"
+      ++ "  let a = aliasStkTest \"hello\"\n"
+      ++ "  let r = selfRecBox 5 (Node { label = \"ab\", n = 1 })\n"
+      ++ "  let e1 = maybeBoom 3 |> catch | Boom { code, tag } -> code + @str.len tag\n"
+      ++ "  let e2 = maybeBoom 4 |> catch | Boom { code, tag = _ } -> code\n"
+      ++ "  -- Devirtualized non-escaping closure vs escaping closure stored in MutableArray\n"
+      ++ "  let base = Node { label = \"cap\", n = 10 }\n"
+      ++ "  let nonEsc = \\x -> x + base.n\n"
+      ++ "  let neVal = nonEsc 7\n"
+      ++ "  let sink = @mutableArray.new ()\n"
+      ++ "  let _ = @mutableArray.push sink (\\x -> x + base.n + @str.len base.label)\n"
+      ++ "  let escFn = @mutableArray.unsafeGet sink 0\n"
+      ++ "  let esVal = escFn 7\n"
+      ++ "  -- Scope finalizers (acquireRelease, ensuring, onInterrupt)\n"
+      ++ "  let log = @mutableArray.new ()\n"
+      ++ "  let s1 = runScope log |> catch | Boom { code, tag = _ } -> code\n"
+      ++ "  let logSum = @mutableArray.unsafeGet log 0 + @mutableArray.unsafeGet log 1\n"
+      ++ "  let _ = @io.println (@int.toString a ++ \":\" ++ @int.toString r ++ \":\" ++ @int.toString e1 ++ \":\" ++ @int.toString e2 ++ \":\" ++ @int.toString neVal ++ \":\" ++ @int.toString esVal ++ \":\" ++ @int.toString s1 ++ \":\" ++ @int.toString (@mutableArray.len log) ++ \":\" ++ @int.toString logSum)\n"
+      ++ "  ()\n"
+      ++ "pub fn main () =\n"
+      ++ "  let _ = run ()\n"
+      ++ "  @io.println (@int.toString (@rt.liveAllocations ()))\n"
+  -- a = (6+5)*2 = 22, r = 2 + (1+15) = 18, e1 = 103+8 = 111, e2 = 4+8 = 12
+  -- neVal = 17, esVal = 20, s1 = 55, log = [2, 9] (onInterrupt does not fire on Boom raise, ensuring+acquireRelease do) -> len=2, sum=11
+  let expected = "22:18:111:12:17:20:55:2:11\n0\n"
+  o2aAssertMatrix "escape" src expected [("c", false), ("c", true), ("wasm-cm", false), ("wasm-cm", true)]
+
+test "O2-A differential: fiber.fork and array.parallelMap on C11 and wasm-jspi" =
+  let src =
+    "record Box2 { x : Int, y : Int }\n"
+      ++ "fn buildI : Int -> Int -> Array Int -> Array Int\n"
+      ++ "fn buildI i n acc =\n"
+      ++ "  if i >= n then acc else buildI (i + 1) n (@array.push acc i)\n"
+      ++ "fn sumI : Array Int -> Int -> Int -> Int -> Int\n"
+      ++ "fn sumI a i n acc =\n"
+      ++ "  if i >= n then acc else sumI a (i + 1) n (acc + @array.unsafeGet a i)\n"
+      ++ "fn buildF : Int -> Int -> Array Float -> Array Float\n"
+      ++ "fn buildF i n acc =\n"
+      ++ "  if i >= n then acc\n"
+      ++ "  else\n"
+      ++ "    let v : Float = @numrt.cast i\n"
+      ++ "    buildF (i + 1) n (@array.push acc v)\n"
+      ++ "fn sumF : Array Float -> Int -> Int -> Float -> Float\n"
+      ++ "fn sumF a i n acc =\n"
+      ++ "  if i >= n then acc else sumF a (i + 1) n (acc + @array.unsafeGet a i)\n"
+      ++ "fn run : Unit -> Unit with { Async, Io }\n"
+      ++ "fn run () =\n"
+      ++ "  let ints = buildI 0 64 (@array.empty ())\n"
+      ++ "  let flts = buildF 0 32 (@array.empty ())\n"
+      ++ "  let f1 = @fiber.fork (\\() ->\n"
+      ++ "    let b = Box2 { x = 10, y = 20 }\n"
+      ++ "    sumI ints 0 (@array.len ints) 0 + b.x + b.y)\n"
+      ++ "  let f2 = @fiber.fork (\\() ->\n"
+      ++ "    if sumF flts 0 (@array.len flts) 0.0 == 496.0 then 496 else -1)\n"
+      ++ "  let pmI = @array.parallelMap (\\x -> x + 1) ints\n"
+      ++ "  let pmF = @array.parallelMap (\\x -> x * 2.0) flts\n"
+      ++ "  let v1 = @fiber.join f1\n"
+      ++ "  let v2 = @fiber.join f2\n"
+      ++ "  let sPmI = sumI pmI 0 (@array.len pmI) 0\n"
+      ++ "  let sPmF = if sumF pmF 0 (@array.len pmF) 0.0 == 992.0 then 992 else -1\n"
+      ++ "  let _ = @io.println (@int.toString v1 ++ \":\" ++ @int.toString v2 ++ \":\" ++ @int.toString sPmI ++ \":\" ++ @int.toString sPmF)\n"
+      ++ "  ()\n"
+      ++ "pub fn main () =\n"
+      ++ "  let base = @rt.liveAllocations ()\n"
+      ++ "  let _ = run ()\n"
+      ++ "  @io.println (@int.toString (@rt.liveAllocations () - base))\n"
+  -- sum(0..63)=2016, v1=2046, sum(0..31)=496, sPmI=2080, sPmF=992
+  let expected = "2046:496:2080:992\n0\n"
+  o2aAssertMatrix "fiber" src expected [("c", false), ("c", true), ("wasm-jspi", false), ("wasm-jspi", true)]
+
+test "O2-A differential: C FFI boundary passes and receives flat arrays, Option Int, and pure records" =
+  let cShim =
+    "#include \"tky_rt.h\"\n"
+      ++ "int64_t o2a_ffi_sum_i64_arr(TkyVal arr) {\n"
+      ++ "    int64_t n = tky_array_len(arr);\n"
+      ++ "    int64_t s = 0;\n"
+      ++ "    for (int64_t i = 0; i < n; i++) s += tky_array_get(arr, i).i64;\n"
+      ++ "    return s;\n"
+      ++ "}\n"
+      ++ "TkyVal o2a_ffi_sum_f64_arr(TkyVal arr) {\n"
+      ++ "    int64_t n = tky_array_len(arr);\n"
+      ++ "    double s = 0.0;\n"
+      ++ "    for (int64_t i = 0; i < n; i++) s += tky_array_get(arr, i).f64;\n"
+      ++ "    return tky_f64(s);\n"
+      ++ "}\n"
+      ++ "int64_t o2a_ffi_unwrap_opt_i64(TkyVal opt) {\n"
+      ++ "    if (tky_box_tag(opt) == 1U) {\n"
+      ++ "        TkyVal inner = tky_box_get(opt, 0U);\n"
+      ++ "        int64_t r = inner.i64;\n"
+      ++ "        tky_release(inner);\n"
+      ++ "        return r;\n"
+      ++ "    }\n"
+      ++ "    return -1;\n"
+      ++ "}\n"
+      ++ "int64_t o2a_ffi_sum_pair(TkyVal p) {\n"
+      ++ "    TkyVal a = tky_box_get(p, 0U);\n"
+      ++ "    TkyVal b = tky_box_get(p, 1U);\n"
+      ++ "    int64_t r = a.i64 + b.i64;\n"
+      ++ "    tky_release(a); tky_release(b);\n"
+      ++ "    return r;\n"
+      ++ "}\n"
+      ++ "TkyVal o2a_ffi_make_i64_arr(int64_t n) {\n"
+      ++ "    TkyVal a = tky_array_empty();\n"
+      ++ "    for (int64_t i = 0; i < n; i++) {\n"
+      ++ "        TkyVal next = tky_array_push(a, tky_int(i + 10));\n"
+      ++ "        tky_release(a);\n"
+      ++ "        a = next;\n"
+      ++ "    }\n"
+      ++ "    return a;\n"
+      ++ "}\n"
+      ++ "TkyVal o2a_ffi_make_opt_i64(int64_t x) {\n"
+      ++ "    return x >= 0 ? tky_opt_i64_to_val(tky_opt_i64_some(x)) : tky_opt_i64_to_val(tky_opt_i64_none());\n"
+      ++ "}\n"
+  let tkySrc =
+    "record Pair2 { a : Int, b : Int }\n"
+      ++ "foreign c \"o2a_ffi_sum_i64_arr\" fn ffiSumI : Array Int -> Int with { Ffi }\n"
+      ++ "foreign c \"o2a_ffi_sum_f64_arr\" fn ffiSumF : Array Float -> Float with { Ffi }\n"
+      ++ "foreign c \"o2a_ffi_unwrap_opt_i64\" fn ffiOptI : Option Int -> Int with { Ffi }\n"
+      ++ "foreign c \"o2a_ffi_sum_pair\" fn ffiPair : Pair2 -> Int with { Ffi }\n"
+      ++ "foreign c \"o2a_ffi_make_i64_arr\" fn ffiMakeI : Int -> Array Int with { Ffi }\n"
+      ++ "foreign c \"o2a_ffi_make_opt_i64\" fn ffiMakeOpt : Int -> Option Int with { Ffi }\n"
+      ++ "fn sumI : Array Int -> Int -> Int -> Int -> Int\n"
+      ++ "fn sumI a i n acc = if i >= n then acc else sumI a (i + 1) n (acc + @array.unsafeGet a i)\n"
+      ++ "fn run : Unit -> Unit with { Ffi, Io }\n"
+      ++ "fn run () =\n"
+      ++ "  let ai = @array.fromList [10, 20, 30]\n"
+      ++ "  let af = @array.fromList [1.5, 2.5, 4.0]\n"
+      ++ "  let si = ffiSumI ai\n"
+      ++ "  let sf : Int = @numrt.cast (ffiSumF af)\n"
+      ++ "  let oi1 = ffiOptI (Some 42)\n"
+      ++ "  let oi2 = ffiOptI None\n"
+      ++ "  let sp = ffiPair (Pair2 { a = 13, b = 29 })\n"
+      ++ "  let made = ffiMakeI 4\n"
+      ++ "  let sm = sumI made 0 (@array.len made) 0\n"
+      ++ "  let mo =\n"
+      ++ "    match ffiMakeOpt 77 with\n"
+      ++ "      | Some v -> v\n"
+      ++ "      | None -> -1\n"
+      ++ "  let moN =\n"
+      ++ "    match ffiMakeOpt (-1) with\n"
+      ++ "      | Some v -> v\n"
+      ++ "      | None -> 9\n"
+      ++ "  let _ = @io.println (@int.toString si ++ \":\" ++ @int.toString sf ++ \":\" ++ @int.toString oi1 ++ \":\" ++ @int.toString oi2 ++ \":\" ++ @int.toString sp ++ \":\" ++ @int.toString sm ++ \":\" ++ @int.toString mo ++ \":\" ++ @int.toString moN)\n"
+      ++ "  ()\n"
+      ++ "pub fn main () =\n"
+      ++ "  let _ = run ()\n"
+      ++ "  @io.println (@int.toString (@rt.liveAllocations ()))\n"
+  let diag =
+    (
+      let dir = o2aMkDir "cffi"
+      let rtInc = o2aFindRtIncDir ()
+      let _ = @fs.writeFile (dir ++ "/o2a_ffi_shim.c") cShim
+      let (crc, _, cerr) = @proc.capture "clang" ["-std=c11", "-c", "-I" ++ rtInc, dir ++ "/o2a_ffi_shim.c", "-o", dir ++ "/o2a_ffi_shim.o"]
+      if crc != 0 then
+        let _ = o2aRmDir dir
+        "clang failed: " ++ cerr
+      else
+        let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"o2a_cffi\"\nversion \"0.1.0\"\n"
+        let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\nnative_libs [\"o2a_ffi_shim.o\"]\n"
+        let _ = @fs.writeFile (dir ++ "/main.tky") tkySrc
+        let cells = [("c", false), ("c", true)]
+        let errMsg = o2aCheckCells dir "cffi" cells 0 (@list.len cells) "60:8:42:-1:42:46:77:9\n0\n" ""
+        let _ = o2aRmDir dir
+        errMsg
+    ) |> catch | IoError { message } -> "io=" ++ message
+  @test.assertEq diag ""
+
+test "O2-BA differential: 1024+ yielding stackless fibers with flat arrays, Option Int, value records, sync closures, cancel, Scope, and MRaise" =
+  let src =
+    "record Pt { x : Int, y : Float }\n"
+      ++ "type DeepList = DNil | DCons Int DeepList\n"
+      ++ "error FiberBoom { code : Int }\n"
+      ++ "fn mkDeep : Int -> DeepList -> DeepList\n"
+      ++ "fn mkDeep n acc = if n <= 0 then acc else mkDeep (n - 1) (DCons n acc)\n"
+      ++ "fn sumDeep : DeepList -> Int -> Int\n"
+      ++ "fn sumDeep xs acc =\n"
+      ++ "  match xs with\n"
+      ++ "    | DNil -> acc\n"
+      ++ "    | DCons v rest -> sumDeep rest (acc + v)\n"
+      ++ "fn maybePos : Int -> Option Int\n"
+      ++ "fn maybePos n = if n >= 0 then Some (n + 1) else None\n"
+      ++ "fn mkPt : Int -> Float -> Pt\n"
+      ++ "fn mkPt x y = Pt { x = x, y = y }\n"
+      ++ "fn buildAddrArr : Int -> Int -> Array Int -> Array Int\n"
+      ++ "fn buildAddrArr i n acc =\n"
+      ++ "  if i >= n then acc else buildAddrArr (i + 1) n (@array.push acc (2000 + i * 32))\n"
+      ++ "fn buildFloatArr : Int -> Int -> Array Float -> Array Float\n"
+      ++ "fn buildFloatArr i n acc =\n"
+      ++ "  if i >= n then acc\n"
+      ++ "  else\n"
+      ++ "    let v : Float = @numrt.cast (2048 + i * 16)\n"
+      ++ "    buildFloatArr (i + 1) n (@array.push acc v)\n"
+      ++ "fn workerStep : Int -> Int ! Never with { Async }\n"
+      ++ "fn workerStep id =\n"
+      ++ "  let _ = @fiber.yieldNow ()\n"
+      ++ "  let ai0 = buildAddrArr 0 8 (@array.empty ())\n"
+      ++ "  let ai = @array.unsafeSet ai0 0 (2000 + id)\n"
+      ++ "  let af = buildFloatArr 0 4 (@array.empty ())\n"
+      ++ "  let pt = mkPt (@array.unsafeGet ai 0) (@array.unsafeGet af 1)\n"
+      ++ "  let syncAdd : Int -> Int = \\x -> x + pt.x\n"
+      ++ "  let ov =\n"
+      ++ "    match maybePos id with\n"
+      ++ "      | Some v -> syncAdd v\n"
+      ++ "      | None -> 0\n"
+      ++ "  let _ = @fiber.yieldNow ()\n"
+      ++ "  let fi : Int = @numrt.cast pt.y\n"
+      ++ "  ov + fi\n"
+      ++ "fn mkWorkers : Int -> Int -> MutableArray (Unit -> Int ! Never with { Async }) -> List (Unit -> Int ! Never with { Async }) with { Mut }\n"
+      ++ "fn mkWorkers i n acc =\n"
+      ++ "  if i >= n then @mutableArray.toList acc\n"
+      ++ "  else\n"
+      ++ "    let th : Unit -> Int ! Never with { Async } = \\() -> workerStep i\n"
+      ++ "    let _ = @mutableArray.push acc th\n"
+      ++ "    mkWorkers (i + 1) n acc\n"
+      ++ "fn boomInScope : Ref -> Int ! [FiberBoom] with { Async, Mut }\n"
+      ++ "fn boomInScope finLog =\n"
+      ++ "  @scope.acquireRelease\n"
+      ++ "    (\\() -> buildAddrArr 0 8 (@array.empty ()))\n"
+      ++ "    (\\a -> @ref.set finLog (@ref.get finLog + @array.len a))\n"
+      ++ "    (\\_ ->\n"
+      ++ "      let _ = @fiber.yieldNow ()\n"
+      ++ "      raise (FiberBoom { code = 77 }))\n"
+      ++ "fn runOne : Unit -> Unit with { Async, Clock, Io, Mut }\n"
+      ++ "fn runOne () =\n"
+      ++ "  let thunks = mkWorkers 0 1024 (@mutableArray.new ())\n"
+      ++ "  let results = @fiber.all thunks\n"
+      ++ "  let total = @list.fold (\\acc x -> acc + x) 0 results\n"
+      ++ "  let zLeft : Unit -> Int ! Never with { Async } = \\() -> workerStep 10\n"
+      ++ "  let zRight : Unit -> Int ! Never with { Async } = \\() -> workerStep 20\n"
+      ++ "  let (z1, z2) = @fiber.zip zLeft zRight\n"
+      ++ "  let finLog = @ref.new 0\n"
+      ++ "  let rLeft : Unit -> Int ! Never with { Async, Clock, Mut } = \\() ->\n"
+      ++ "    @scope.ensuring (\\() ->\n"
+      ++ "      let _ = @clock.sleepMs 500\n"
+      ++ "      workerStep 1) (\\() ->\n"
+      ++ "        let tmp = buildAddrArr 0 16 (@array.empty ())\n"
+      ++ "        @ref.set finLog (@array.len tmp))\n"
+      ++ "  let rRight : Unit -> Int ! Never with { Async, Clock } = \\() ->\n"
+      ++ "    let _ = @clock.sleepMs 5\n"
+      ++ "    workerStep 2\n"
+      ++ "  let rw = @fiber.race rLeft rRight\n"
+      ++ "  let caught =\n"
+      ++ "    boomInScope finLog\n"
+      ++ "      |> catch\n"
+      ++ "        | FiberBoom { code } -> code\n"
+      ++ "  let dl = mkDeep 30000 DNil\n"
+      ++ "  let ds = sumDeep dl 0\n"
+      ++ "  let _ = @io.println (@int.toString total ++ \":\" ++ @int.toString (z1 + z2) ++ \":\" ++ @int.toString rw ++ \":\" ++ @int.toString (@ref.get finLog) ++ \":\" ++ @int.toString caught ++ \":\" ++ @int.toString ds)\n"
+      ++ "  ()\n"
+      ++ "pub fn main () =\n"
+      ++ "  let base = @rt.liveAllocations ()\n"
+      ++ "  let _ = runOne ()\n"
+      ++ "  @io.println (@int.toString (@rt.liveAllocations () - base))\n"
+  -- Expected:
+  --   workerStep(id) = (id + 1) + (2000 + id) + 2064 = 4065 + 2*id
+  --   sum_{id=0..1023} (4065 + 2*id) = 1024*4065 + 1023*1024 = 1024*5088 = 5210112
+  --   z1 + z2 = (4065 + 20) + (4065 + 40) = 8190
+  --   rw = workerStep(2) = 4069
+  --   finLog = 16 + 8 = 24
+  --   caught = 77
+  --   sumDeep(30000) = 30000 * 30001 / 2 = 450015000
+  o2aAssertMatrix "o2ba_coro_unbox" src "5210112:8190:4069:24:77:450015000\n0\n" [("c", false), ("c", true), ("wasm-jspi", false), ("wasm-cm", false)]
