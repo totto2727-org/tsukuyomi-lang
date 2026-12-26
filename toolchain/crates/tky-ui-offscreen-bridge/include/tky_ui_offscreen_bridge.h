@@ -8,6 +8,9 @@
 extern "C" {
 #endif
 
+#ifndef TKY_UI_SLAB_HEADER_DEFINED
+#define TKY_UI_SLAB_HEADER_DEFINED
+
 /**
  * ABI-compatible mirror of TkyObjHeader from crates/tky-runtime/csrc/tky_rt.h.
  */
@@ -45,6 +48,8 @@ _Static_assert(sizeof(TkyUiObjHeader) == 24, "TkyUiObjHeader must be 24 bytes");
 _Static_assert(sizeof(TkyUiSlabHeader) == 64, "IBSL v1 header must be 64 bytes");
 _Static_assert(_Alignof(TkyUiSlabHeader) == 64, "IBSL v1 header must be 64-byte aligned");
 #endif
+
+#endif /* TKY_UI_SLAB_HEADER_DEFINED */
 
 /* ---- Stateless Offscreen Core C-ABI (tky-offscreen-core) ---- */
 /* Copy returned string or buffer before the next offscreen call on this thread. */
