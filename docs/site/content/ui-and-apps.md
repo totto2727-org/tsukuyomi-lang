@@ -1,6 +1,6 @@
 ---
 title: "UI フレームワーク (std/ui) & アプリ"
-description: "必須 comptime @ui.view、@ui.markdown、細粒度 Signal、Tailwind トークン、マルチプラットフォーム std/ui_*、tky dev / package / app。"
+description: "必須 comptime @ui.view、@ui.markdown、細粒度 Signal、Tailwind トークン、マルチプラットフォーム std/ui_*、tky app / tky sign。"
 section: "ターゲット & 実行環境"
 order: 10
 slug: "ui-and-apps"
@@ -78,9 +78,9 @@ let _ = classes
 tky run examples/ui_showcase_demo
 ```
 
-## `tky dev` / `tky package` / `tky app` {#app-cli}
+## `tky app` と `tky sign` {#app-cli}
 
-ターゲット一覧の確認、開発時ウォッチビルド、配布バンドルの作成・署名・OTA マニフェスト生成まで同じ CLI から実行できます。
+ターゲット一覧の確認、開発時ウォッチビルド、配布バンドル・アイコン・OTA マニフェストの作成（`tky app build|dev|manifest|targets|icons|ota`）と署名・検証・失効（`tky sign keygen|certify|artifact|verify|revoke`）まで同じ CLI から実行できます。
 
 ```sh
 # 対応ターゲットと解決済みマニフェストを確認
@@ -88,16 +88,16 @@ tky app targets
 tky app manifest examples/pokedex_app
 
 # 変更監視ループ（1 回だけ実行する場合は --once）
-tky dev --target web --once examples/pokedex_app
+tky app dev --target web --once examples/pokedex_app
 
 # 配布バンドルの生成
-tky package --target web examples/pokedex_app
-tky package --target macos examples/pokedex_app
+tky app build --target web examples/pokedex_app
+tky app build --target macos examples/pokedex_app
 
 # 署名・検証・OTA マニフェスト
-tky keygen release
-tky sign --app-id dev.example.app --pkg-version 0.1.0 --release-secret release.sec
-tky ota generate --app-id dev.example.app --manifest ota.json --out-sig ota.sig
+tky sign keygen release
+tky sign artifact --app-id dev.example.app --pkg-version 0.1.0 --release-secret release.sec
+tky app ota generate --app-id dev.example.app --manifest ota.json --out-sig ota.sig
 ```
 
 > [!TIP]

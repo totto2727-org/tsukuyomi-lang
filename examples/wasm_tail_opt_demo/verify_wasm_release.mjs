@@ -502,11 +502,13 @@ function runSelfhostCheck(compilerWasmPath, tmpDir, buildEnv) {
       '--env',
       `TKY_TRIPLE=${triple}`,
       compilerWasmPath,
-      'emit-c',
+      'lang',
+      'c',
+      'emit',
       '/project',
       '/out/selfhost_opt.c',
     ],
-    'WASI Command emit-c',
+    'WASI Command lang c emit',
   )
   assert.ok(fs.statSync(outC).size > 0, 'tky.wasm did not emit C source')
 

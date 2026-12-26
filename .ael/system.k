@@ -105,8 +105,8 @@ ael.Invariant("quote_sql_db_integrity") {
 }
 
 ael.Invariant("cloudflare_per_request_env_isolation") {
-    title = "Per-request Cloudflare env isolation and workerd lifecycle safety"
-    statement = "Shared static routers receive env and bindings per request with strict missing-secret failure, deterministic scope disposal, and validated Service Binding topologies."
+    title = "Per-request Cloudflare env isolation and Build Output / dev server safety"
+    statement = "Shared static routers receive env and bindings per request with strict missing-secret failure, deterministic scope disposal, and wrangler-free Build Output v1 / Vite+ dev server execution."
     category = "security"
     scope = [ref.component("std_cloudflare_workerd")]
 }
@@ -276,8 +276,8 @@ ael.Component("std_quote_sql_db") {
 }
 
 ael.Component("std_cloudflare_workerd") {
-    title = "Cloudflare Workers & Multi-Cluster workerd"
-    statement = "Implements strict per-request Cloudflare env injection, hybrid resource resolution with local rustfs/SQLite fallback, and declarative workerd deployment planning."
+    title = "Cloudflare Workers SDK, Build Output v1 & Vite+ dev server"
+    statement = "Implements strict per-request Cloudflare env injection, Build Output Specification v1 emission, and local Vite+/@cloudflare/vite-plugin dev server orchestration."
     preserves = [ref.invariant("cloudflare_per_request_env_isolation")]
 }
 
@@ -635,7 +635,7 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("toolchain/compiler/tkyi/tkyi.tky", "Package interface inspector (tky info)"),
         impl.file("toolchain/compiler/explain/explain.tky", "Diagnostic and attribute explainer"),
         impl.file("toolchain/compiler/docgen/write.tky", "HTTP subrouter and static documentation export"),
-        impl.file("toolchain/compiler/docgen/fsl_svg.tky", "Inline SVG state-transition diagram generator from co-located *.fsl specs for tky doc --html"),
+        impl.file("toolchain/compiler/docgen/fsl_svg.tky", "Inline SVG state-transition diagram generator from co-located *.fsl specs for tky doc build --html"),
         impl.file("toolchain/compiler/prove/fsl_test_sync.tky", "Hash-cached two-file FSL @oracle conformance suite synchronization for tky fsl test sync and tky test"),
         impl.file("toolchain/compiler/prove/synth_constraints.tky", "Option A in-cache .tky constraint test synthesis (boundary-first + seeded PRNG) excluded from coverage denominator"),
         impl.file("toolchain/compiler/lsp/server.tky", "Pure-.tky LSP stdio server"),
@@ -941,36 +941,32 @@ impl.Bind(ref.invariant("quote_sql_db_integrity")) {
     ]
 }
 
-# ---- Bindings: Cloudflare & workerd ----
+# ---- Bindings: Cloudflare Workers, Build Output v1 & Vite+ dev server ----
 
 impl.Bind(ref.component("std_cloudflare_workerd")) {
     owns = [
         impl.glob("toolchain/std/cloudflare/per_request_env_isolation.fsl", "Formal FSL 5 per-request env isolation spec"),
-        impl.glob("toolchain/std/cloudflare/hybrid_resource_resolution.fsl", "Formal FSL 5 hybrid resource resolution spec"),
-        impl.glob("toolchain/std/cloudflare/workerd_multicluster_lifecycle.fsl", "Formal FSL 5 workerd lifecycle spec"),
     ]
     code = [
         impl.file("toolchain/std/cloudflare/env.tky", "Per-request Cloudflare env injection"),
         impl.file("toolchain/std/cloudflare/bindings.tky", "Cloudflare binding descriptors"),
-        impl.file("toolchain/std/cloudflare/workerd_runtime.tky", "Multi-cluster workerd runtime coordinator"),
-        impl.file("toolchain/compiler/cf_deploy/deploy_plan.tky", "Declarative Cloudflare deploy planner"),
-        impl.file("toolchain/compiler/cf_deploy/workerd_orchestrator.tky", "Local workerd cluster orchestrator"),
+        impl.file("toolchain/compiler/cf_deploy/build_output.tky", "Cloudflare Build Output Specification v1 emitter"),
+        impl.file("toolchain/compiler/cf_deploy/dev_server.tky", "Vite+ and @cloudflare/vite-plugin local dev server"),
     ]
     verified_by = [
-        impl.file("toolchain/std/cloudflare/hybrid_resource_resolution.fsl", "FSL 5 hybrid resource resolution proof"),
         impl.file("toolchain/std/cloudflare/per_request_env_isolation.fsl", "FSL 5 per-request env isolation proof"),
-        impl.file("toolchain/std/cloudflare/workerd_multicluster_lifecycle.fsl", "FSL 5 workerd multi-cluster lifecycle proof"),
         impl.file("toolchain/std/cloudflare/cloudflare_e2e_pbt_oracle_test.tky", "Cloudflare E2E PBT/oracle tests"),
         impl.file("toolchain/std/cloudflare/cloudflare_test.tky", "@cloudflare unit tests"),
+        impl.file("toolchain/compiler/cf_deploy/build_output_e2e_test.tky", "Build Output v1 cf CLI E2E test"),
+        impl.file("toolchain/compiler/cf_deploy/dev_server_e2e_test.tky", "Vite+ @cloudflare/vite-plugin dev server HTTP E2E test"),
     ]
 }
 
 impl.Bind(ref.invariant("cloudflare_per_request_env_isolation")) {
     verified_by = [
-        impl.file("toolchain/std/cloudflare/hybrid_resource_resolution.fsl", "FSL 5 hybrid resource resolution proof"),
         impl.file("toolchain/std/cloudflare/per_request_env_isolation.fsl", "FSL 5 per-request env isolation proof"),
-        impl.file("toolchain/std/cloudflare/workerd_multicluster_lifecycle.fsl", "FSL 5 workerd multi-cluster lifecycle proof"),
         impl.file("toolchain/std/cloudflare/cloudflare_e2e_pbt_oracle_test.tky", "Cloudflare E2E PBT/oracle tests"),
+        impl.file("toolchain/compiler/cf_deploy/dev_server_e2e_test.tky", "Vite+ @cloudflare/vite-plugin dev server HTTP E2E test"),
     ]
 }
 

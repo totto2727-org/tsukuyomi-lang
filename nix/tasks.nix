@@ -64,7 +64,10 @@ in
     inherit ci;
     tools = common;
     vm = native;
-    deploy = native // { packages = native.packages ++ [ js.cf ]; };
+    deploy = native // {
+      TKY_CF_VITE_NODE_MODULES = "${js.cfViteNodeModules}/node_modules";
+      packages = native.packages ++ [ js.cf ];
+    };
   };
   apps = lib.genAttrs ([
     "dev" "check" "check-tky" "check-prove" "check-compat" "test-compat" "check-js" "check-ael"

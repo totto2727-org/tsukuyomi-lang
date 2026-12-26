@@ -95,14 +95,14 @@ pub foreign go "example.com/math" "Add"
 
 ```sh
 # 複数 Go パッケージの統合アーカイブ計画 + Go 向けクライアント生成
-tky go-archive --emit-go --go-package tkyclient --go-module example.com/tkyclient .
+tky lang go archive --emit-go --go-package tkyclient --go-module example.com/tkyclient .
 ```
 
 | 項目 | `foreign go` |
 | --- | --- |
 | エラー型 | `GoError` |
 | 未使用宣言 | 自動除去（Go ランタイム非リンク） |
-| 逆バインディング出力 | `tky build --emit-go` / `tky go-archive --emit-go` |
+| 逆バインディング出力 | `tky build --emit-go` / `tky lang go archive --emit-go` |
 
 > [!WARNING]
 > `foreign swift` / `foreign kotlin` をライブに使用するコードは Wasm ターゲットへビルドできません。

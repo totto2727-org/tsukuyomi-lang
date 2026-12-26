@@ -16,4 +16,4 @@ Use the same mount prefix for the router and the guide links. Place the site mid
 
 The subrouter registers the module page, package pages, interfaces, indexes, and versioned assets as GET routes. Each handler renders its response on demand. Use `docRoutePaths` on the result of `docRoutes` to inspect the local URLs without rendering the pages.
 
-`tky doc --html` exports the subrouter to the directory specified by `--out`. Include the mount directory in that path when you publish a standalone reference under a prefix.
+`tky doc build --html` exports the subrouter to the directory specified by `--out`. Include the mount directory in that path when you publish a standalone reference under a prefix.

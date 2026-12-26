@@ -1,0 +1,1112 @@
+-- Local Cloudflare Vite+ dev server orchestrator (@cf_deploy)
+-- Compiles a .tky Worker package to wasm-jspi, emits _build/cf/dev/ artifacts,
+-- and runs `vp dev` with @cloudflare/vite-plugin@^2 (no wrangler) and .cloudflare/state.
+
+pub(all) record CfDevOptions {
+  targetDir : String,
+  port : @option.Option Int,
+  host : String,
+  stateDir : String,
+  assetsDir : @option.Option String,
+  watch : Bool
+} deriving (Schema)
+
+pub(all) record CfDevPreparedArtifact {
+  devDir : String,
+  workerName : String,
+  sourceFile : String,
+  wasmPath : String,
+  wasmJsPath : String,
+  entryPath : String,
+  viteConfigPath : String,
+  packageJsonPath : String,
+  stateDir : String,
+  fetchExportName : String,
+  fetchExportArity : Int,
+  graph : ExtractedResourceGraph
+}
+
+pub(all) record CfDevServerHandle {
+  artifact : CfDevPreparedArtifact,
+  host : String,
+  port : Int,
+  baseUrl : String,
+  pid : Int,
+  pidFile : String,
+  logFile : String
+}
+
+pub(all) record CfDevHttpResponse {
+  status : Int,
+  body : String,
+  headersJson : String
+}
+
+pub(all) record CfDevRunSummary {
+  workerName : String,
+  baseUrl : String,
+  devDir : String,
+  stateDir : String,
+  rebuildCount : Int,
+  exitCode : Int
+} deriving (Schema)
+
+pub fn defaultCfDevOptions : String -> CfDevOptions
+pub fn defaultCfDevOptions targetDir =
+  CfDevOptions {
+    targetDir = targetDir,
+    port = @option.None,
+    host = "127.0.0.1",
+    stateDir = ".cloudflare/state",
+    assetsDir = @option.None,
+    watch = true
+  }
+
+fn devStripTrailingSlash : String -> String
+fn devStripTrailingSlash s =
+  let n = @str.len s
+  if n > 1 && @str.endsWith s "/" then devStripTrailingSlash (@str.sliceClamped s 0 (n - 1))
+  else s
+
+fn devJoinPath : String -> String -> String
+fn devJoinPath dir child =
+  let d = devStripTrailingSlash dir
+  if @str.len d == 0 then child
+  else if @str.endsWith d "/" then d ++ child
+  else d ++ "/" ++ child
+
+fn devFindLastSlash : String -> Int -> Int
+fn devFindLastSlash s i =
+  if i < 0 then -1
+  else if @str.byteAtOr s i (-1) == 47 then i
+  else devFindLastSlash s (i - 1)
+
+fn devBaseName : String -> String
+fn devBaseName p =
+  let norm = devStripTrailingSlash p
+  let idx = devFindLastSlash norm (@str.len norm - 1)
+  if idx < 0 then norm else @str.sliceClamped norm (idx + 1) (@str.len norm)
+
+fn devParentDir : String -> String
+fn devParentDir p =
+  let norm = devStripTrailingSlash p
+  let idx = devFindLastSlash norm (@str.len norm - 1)
+  if idx <= 0 then "." else @str.sliceClamped norm 0 idx
+
+fn devIsAsciiDigits : String -> Int -> Bool
+fn devIsAsciiDigits s i =
+  if i >= @str.len s then i > 0
+  else
+    let b = @str.byteAtOr s i (-1)
+    b >= 48 && b <= 57 && devIsAsciiDigits s (i + 1)
+
+fn devSanitizeWorkerNameLoop : String -> Int -> Int -> Bool -> MutableBuffer -> Unit with { Mut }
+fn devSanitizeWorkerNameLoop s i n lastDash buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr s i (-1)
+    let isLower = b >= 97 && b <= 122
+    let isUpper = b >= 65 && b <= 90
+    let isDigit = b >= 48 && b <= 57
+    if isLower || isDigit then
+      let _ = @mutableBuffer.pushByte buf b
+      devSanitizeWorkerNameLoop s (i + 1) n false buf
+    else if isUpper then
+      let _ = @mutableBuffer.pushByte buf (b + 32)
+      devSanitizeWorkerNameLoop s (i + 1) n false buf
+    else if lastDash || @mutableBuffer.len buf == 0 then
+      devSanitizeWorkerNameLoop s (i + 1) n lastDash buf
+    else
+      let _ = @mutableBuffer.pushByte buf 45
+      devSanitizeWorkerNameLoop s (i + 1) n true buf
+
+fn devTrimTrailingDash : String -> String
+fn devTrimTrailingDash s =
+  let n = @str.len s
+  if n > 0 && @str.byteAtOr s (n - 1) (-1) == 45 then
+    devTrimTrailingDash (@str.sliceClamped s 0 (n - 1))
+  else s
+
+fn sanitizeWorkerName : String -> String
+fn sanitizeWorkerName raw =
+  let cleaned =
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.withCapacity (@str.len raw)
+      let _ = devSanitizeWorkerNameLoop raw 0 (@str.len raw) false buf
+      devTrimTrailingDash (@mutableBuffer.toString buf))
+  if @str.len cleaned == 0 then "tky-worker" else cleaned
+
+fn parseModuleNameFromTkyMod : String -> @option.Option String
+fn parseModuleNameFromTkyMod content =
+  let lines = @str.split content "\n"
+  parseModuleNameLines lines 0 (@list.len lines)
+
+fn parseModuleNameLines : List String -> Int -> Int -> @option.Option String
+fn parseModuleNameLines lines i n =
+  if i < 0 || i >= n || i >= @list.len lines then @option.None
+  else
+    let line = @str.trim (@list.at lines i)
+    if @str.startsWith line "module " then
+      let rest = @str.trim (@str.sliceClamped line 7 (@str.len line))
+      let unq =
+        if @str.len rest >= 2 && @str.startsWith rest "\"" && @str.endsWith rest "\"" then
+          @str.sliceClamped rest 1 (@str.len rest - 1)
+        else rest
+      if @str.len unq > 0 then @option.Some unq else parseModuleNameLines lines (i + 1) n
+    else
+      parseModuleNameLines lines (i + 1) n
+
+fn devWl : MutableBuffer -> String -> Unit with { Mut }
+fn devWl buf line =
+  let _ = @mutableBuffer.pushStr buf line
+  @mutableBuffer.pushByte buf 10
+
+fn devEmitQuotedArrayLoop : MutableBuffer -> Array String -> Int -> Int -> Unit with { Mut }
+fn devEmitQuotedArrayLoop buf items i n =
+  if i < 0 || i >= n || i >= @array.len items then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf ", " else ()
+    let _ = @mutableBuffer.pushStr buf (@json.escapeString (@array.at items i))
+    devEmitQuotedArrayLoop buf items (i + 1) n
+
+fn devEmitQuotedArray : MutableBuffer -> Array String -> Unit with { Mut }
+fn devEmitQuotedArray buf items =
+  let _ = @mutableBuffer.pushStr buf "["
+  let _ = devEmitQuotedArrayLoop buf items 0 (@array.len items)
+  @mutableBuffer.pushStr buf "]"
+
+fn devEmitBindingNamesLoop : MutableBuffer -> Array @cloudflare.WorkerBindingEntry -> Int -> Int -> Unit with { Mut }
+fn devEmitBindingNamesLoop buf entries i n =
+  if i < 0 || i >= n || i >= @array.len entries then ()
+  else
+    let e = @array.at entries i
+    let _ = if i > 0 then @mutableBuffer.pushStr buf ", " else ()
+    let _ = @mutableBuffer.pushStr buf (@json.escapeString e.bindingName)
+    devEmitBindingNamesLoop buf entries (i + 1) n
+
+fn devValidClassName : String -> Int -> Bool
+fn devValidClassName name i =
+  if i >= @str.len name then i > 0
+  else
+    let c = @str.byteAtOr name i (-1)
+    let valid = c == 95 || c == 36 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (i > 0 && c >= 48 && c <= 57)
+    valid && devValidClassName name (i + 1)
+
+fn devFetchPriority : String -> Int
+fn devFetchPriority name =
+  if name == "fetch" then 3
+  else if name == "handleFetch" then 2
+  else if name == "handleRequest" then 1
+  else 0
+
+fn arityFromTypeExpr : @syn.TypeExpr -> Int
+fn arityFromTypeExpr ty =
+  match ty with
+    | @syn.TyFn params _ _ _ ->
+      let n = @list.len params
+      if n == 1 then
+        match @list.at params 0 with
+          | @syn.TyUnit -> 0
+          | _ -> 1
+      else n
+    | _ -> 0
+
+fn findFetchExportLoop : List @syn.Decl -> Int -> Int -> String -> Int -> Int -> (String, Int)
+fn findFetchExportLoop decls i n bestName bestArity bestPrio =
+  if i < 0 || i >= n || i >= @list.len decls then
+    if bestPrio > 0 then (bestName, bestArity) else ("main", 0)
+  else
+    let d = @list.at decls i
+    match d with
+      | @syn.DeclFnSig _ name ty _ _ _ _ ->
+        let prio = devFetchPriority name
+        if prio > bestPrio then
+          findFetchExportLoop decls (i + 1) n name (arityFromTypeExpr ty) prio
+        else
+          findFetchExportLoop decls (i + 1) n bestName bestArity bestPrio
+      | @syn.DeclFnDef _ name _ _ _ _ _ ->
+        let prio = devFetchPriority name
+        if prio > bestPrio then
+          findFetchExportLoop decls (i + 1) n name 1 prio
+        else
+          findFetchExportLoop decls (i + 1) n bestName bestArity bestPrio
+      | _ ->
+        findFetchExportLoop decls (i + 1) n bestName bestArity bestPrio
+
+pub fn detectWorkerFetchExport : String -> String -> (String, Int) ! [CfDeployError] with { Mut }
+pub fn detectWorkerFetchExport sourceFile src =
+  let modFile =
+    (@syn.parseSourceWithFile sourceFile src)
+      |> catch
+        | IoError { message } ->
+          raise (cfDeployErrorMake ParseFailed sourceFile message)
+  findFetchExportLoop modFile.decls 0 (@list.len modFile.decls) "" 0 0
+
+fn emitDevDoClassGlue : MutableBuffer -> Array String -> Int -> Int -> Unit with { Mut }
+fn emitDevDoClassGlue buf classes i n =
+  if i < 0 || i >= n || i >= @array.len classes then ()
+  else if not (devValidClassName (@array.at classes i) 0) then
+    devWl buf "throw new Error(\"Invalid durable object class name\");"
+  else
+    let cls = @array.at classes i
+    let _ = devWl buf ""
+    let _ = devWl buf ("export class " ++ cls ++ " extends DurableObject {")
+    let _ = devWl buf "  constructor(ctx, rawEnv) {"
+    let _ = devWl buf "    super(ctx, rawEnv);"
+    let _ = devWl buf "    this.ctx = ctx;"
+    let _ = devWl buf "  }"
+    let _ = devWl buf "  async fetch(request) {"
+    let _ = devWl buf "    const reqEnv = createRequestEnv(this.env, request.headers.get(\"x-request-id\") || crypto.randomUUID());"
+    let _ = devWl buf "    try {"
+    let _ = devWl buf ("      return await invokeWorkerRequest(reqEnv, \"durable_object:" ++ cls ++ "\", request);")
+    let _ = devWl buf "    } finally {"
+    let _ = devWl buf "      reqEnv.dispose();"
+    let _ = devWl buf "    }"
+    let _ = devWl buf "  }"
+    let _ = devWl buf "}"
+    emitDevDoClassGlue buf classes (i + 1) n
+
+fn emitDispatchCallArgs : Int -> String
+fn emitDispatchCallArgs arity =
+  if arity <= 0 then ""
+  else if arity == 1 then "new URL(request.url).pathname"
+  else if arity == 2 then "request.method, new URL(request.url).pathname"
+  else "request.method, new URL(request.url).pathname, await request.text()"
+
+pub fn renderDevWorkerEntryJs : ExtractedResourceGraph -> String -> Int -> String -> String
+pub fn renderDevWorkerEntryJs graph exportName exportArity compatDate =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = devWl buf ("// Auto-generated Tsukuyomi Cloudflare Vite+ dev entry: " ++ graph.workerName)
+    let _ = devWl buf ("// Target mode: wasm-jspi | Compatibility date: " ++ compatDate)
+    let _ = devWl buf "// Invariant: strict per-request env injection with zero isolate-level env caching."
+    let _ =
+      if @array.len graph.durableObjectClasses > 0 then
+        devWl buf "import { DurableObject } from \"cloudflare:workers\";"
+      else ()
+    let _ = devWl buf "import wasmModule from \"./worker.wasm\";"
+    let _ = devWl buf "import { Effect, loadModule } from \"./worker.mjs\";"
+    let _ = devWl buf ""
+    let _ = @mutableBuffer.pushStr buf "const REQUIRED_SECRETS = "
+    let _ = devEmitQuotedArray buf graph.requiredSecrets
+    let _ = devWl buf ";"
+    let _ = @mutableBuffer.pushStr buf "const BINDING_NAMES = ["
+    let _ = devEmitBindingNamesLoop buf graph.bindings 0 (@array.len graph.bindings)
+    let _ = devWl buf "];"
+    let _ = devWl buf ("const EXPORT_NAME = " ++ @json.escapeString exportName ++ ";")
+    let _ = devWl buf ""
+    let _ = devWl buf "function requireSecretStrict(rawEnv, key) {"
+    let _ = devWl buf "  const val = rawEnv[key];"
+    let _ = devWl buf "  if (typeof val !== \"string\" || val.trim().length === 0) {"
+    let _ = devWl buf "    const err = new Error(\"ConfigError: missing required Cloudflare secret: \" + key);"
+    let _ = devWl buf "    err.name = \"ConfigError\";"
+    let _ = devWl buf "    throw err;"
+    let _ = devWl buf "  }"
+    let _ = devWl buf "  return val;"
+    let _ = devWl buf "}"
+    let _ = devWl buf ""
+    let _ = devWl buf "function createRequestEnv(rawEnv, requestId) {"
+    let _ = devWl buf "  const secrets = Object.create(null);"
+    let _ = devWl buf "  for (const key of REQUIRED_SECRETS) {"
+    let _ = devWl buf "    secrets[key] = requireSecretStrict(rawEnv, key);"
+    let _ = devWl buf "  }"
+    let _ = devWl buf "  const bindings = Object.create(null);"
+    let _ = devWl buf "  for (const name of BINDING_NAMES) {"
+    let _ = devWl buf "    if (name in rawEnv) {"
+    let _ = devWl buf "      bindings[name] = rawEnv[name];"
+    let _ = devWl buf "    }"
+    let _ = devWl buf "  }"
+    let _ = devWl buf "  let disposed = false;"
+    let _ = devWl buf "  return {"
+    let _ = devWl buf "    requestId,"
+    let _ = devWl buf "    secrets,"
+    let _ = devWl buf "    bindings,"
+    let _ = devWl buf "    isDisposed() { return disposed; },"
+    let _ = devWl buf "    dispose() {"
+    let _ = devWl buf "      for (const k of Object.keys(secrets)) { delete secrets[k]; }"
+    let _ = devWl buf "      for (const k of Object.keys(bindings)) { delete bindings[k]; }"
+    let _ = devWl buf "      disposed = true;"
+    let _ = devWl buf "    }"
+    let _ = devWl buf "  };"
+    let _ = devWl buf "}"
+    let _ = devWl buf ""
+    let _ = devWl buf "function toHttpResponse(out) {"
+    let _ = devWl buf "  if (out instanceof Response) return out;"
+    let _ = devWl buf "  if (typeof out === \"string\") return new Response(out, { status: 200, headers: { \"content-type\": \"text/plain; charset=utf-8\" } });"
+    let _ = devWl buf "  if (out && typeof out === \"object\" && typeof out.status === \"number\" && typeof out.body === \"string\") {"
+    let _ = devWl buf "    return new Response(out.body, { status: out.status, headers: out.headers || undefined });"
+    let _ = devWl buf "  }"
+    let _ = devWl buf "  if (out === undefined || out === null) return new Response(\"ok\", { status: 200 });"
+    let _ = devWl buf "  return new Response(String(out), { status: 200 });"
+    let _ = devWl buf "}"
+    let _ = devWl buf ""
+    let _ = devWl buf "async function invokeWorkerRequest(reqEnv, _routeKind, request) {"
+    let _ = devWl buf "  const guest = await Effect.runPromise(loadModule(wasmModule));"
+    let _ = devWl buf "  try {"
+    let _ = devWl buf "    if (EXPORT_NAME === \"main\") {"
+    let _ = devWl buf "      const out = await Effect.runPromise(guest.runMain());"
+    let _ = devWl buf "      return toHttpResponse(out);"
+    let _ = devWl buf "    }"
+    let _ = devWl buf ("    const callArgs = [" ++ emitDispatchCallArgs exportArity ++ "];")
+    let _ = devWl buf "    if (typeof guest.fn[EXPORT_NAME] === \"function\") {"
+    let _ = devWl buf "      const out = guest.fn[EXPORT_NAME](...callArgs);"
+    let _ = devWl buf "      return toHttpResponse(Effect.isEffect(out) ? await Effect.runPromise(out) : out);"
+    let _ = devWl buf "    }"
+    let _ = devWl buf "    if (typeof guest.effects[EXPORT_NAME] === \"function\") {"
+    let _ = devWl buf "      const out = await Effect.runPromise(guest.effects[EXPORT_NAME](...callArgs));"
+    let _ = devWl buf "      return toHttpResponse(out);"
+    let _ = devWl buf "    }"
+    let _ = devWl buf "    return new Response(\"Missing Tsukuyomi export: \" + EXPORT_NAME, { status: 500 });"
+    let _ = devWl buf "  } finally {"
+    let _ = devWl buf "    const leaks = guest.liveAllocations();"
+    let _ = devWl buf "    if (leaks !== 0n) {"
+    let _ = devWl buf "      throw new Error(\"Perceus RC leak in Wasm Worker: \" + String(leaks));"
+    let _ = devWl buf "    }"
+    let _ = devWl buf "  }"
+    let _ = devWl buf "}"
+    let _ = devWl buf ""
+    let _ = devWl buf "export default {"
+    let _ = devWl buf "  async fetch(request, rawEnv, _ctx) {"
+    let _ = devWl buf "    if (request.method === \"GET\" || request.method === \"HEAD\") {"
+    let _ = devWl buf "      const path = new URL(request.url).pathname;"
+    let _ = devWl buf "      const asset = (type, body) => new Response(request.method === \"HEAD\" ? null : body, {"
+    let _ = devWl buf "        headers: { \"content-type\": type + \"; charset=utf-8\", \"cache-control\": \"no-cache\" }"
+    let _ = devWl buf "      });"
+    let _ = devWl buf ("      if (path === " ++ @json.escapeString (@cloudflare.themeScriptPath ()) ++ ") return asset(\"text/javascript\", " ++ @json.escapeString (@ui_web.documentThemeScript ()) ++ ");")
+    let _ = devWl buf ("      if (path === " ++ @json.escapeString (@cloudflare.themeStylePath ()) ++ ") return asset(\"text/css\", " ++ @json.escapeString (@ui_web.documentThemeCss ()) ++ ");")
+    let _ = devWl buf "    }"
+    let _ = devWl buf "    const reqEnv = createRequestEnv(rawEnv, request.headers.get(\"x-request-id\") || crypto.randomUUID());"
+    let _ = devWl buf "    try {"
+    let _ = devWl buf "      return await invokeWorkerRequest(reqEnv, \"fetch\", request);"
+    let _ = devWl buf "    } finally {"
+    let _ = devWl buf "      reqEnv.dispose();"
+    let _ = devWl buf "    }"
+    let _ = devWl buf "  }"
+    let _ = devWl buf "};"
+    let _ = emitDevDoClassGlue buf graph.durableObjectClasses 0 (@array.len graph.durableObjectClasses)
+    @mutableBuffer.toString buf)
+
+fn devEncodeBindingEntry :
+  String ->
+  @cloudflare.WorkerBindingEntry ->
+  MutableSet String ->
+  Map String @json.JsonValue ->
+  Map String @json.JsonValue ->
+  (Map String @json.JsonValue, Map String @json.JsonValue) with { Mut }
+fn devEncodeBindingEntry workerName b seenSingletons envAcc exportsAcc =
+  let bName = b.bindingName
+  match b.kind with
+    | @cloudflare.BindD1 ->
+      let o0 = @map.set (@map.empty ()) "type" (@json.JString "d1")
+      let o1 = if @str.len b.resourceName > 0 then @map.set o0 "name" (@json.JString b.resourceName) else o0
+      (@map.set envAcc bName (@json.JObject o1), exportsAcc)
+    | @cloudflare.BindR2 ->
+      let o0 = @map.set (@map.empty ()) "type" (@json.JString "r2")
+      let o1 = if @str.len b.resourceName > 0 then @map.set o0 "name" (@json.JString b.resourceName) else o0
+      (@map.set envAcc bName (@json.JObject o1), exportsAcc)
+    | @cloudflare.BindKv ->
+      -- @cloudflare/config KvBindingSchema is strict and forbids a "name" property.
+      let o0 = @map.set (@map.empty ()) "type" (@json.JString "kv")
+      (@map.set envAcc bName (@json.JObject o0), exportsAcc)
+    | @cloudflare.BindQueue ->
+      let o0 = @map.set (@map.empty ()) "type" (@json.JString "queue")
+      let o1 = if @str.len b.resourceName > 0 then @map.set o0 "name" (@json.JString b.resourceName) else o0
+      (@map.set envAcc bName (@json.JObject o1), exportsAcc)
+    | @cloudflare.BindDurableObject ->
+      let exportCls = if @str.len b.className > 0 then b.className else "DefaultDurableObject"
+      let o0 =
+        @map.empty ()
+          |> (\m -> @map.set m "type" (@json.JString "durable-object"))
+          |> (\m -> @map.set m "worker" (@json.JString workerName))
+          |> (\m -> @map.set m "exportName" (@json.JString exportCls))
+      let ex0 =
+        @map.empty ()
+          |> (\m -> @map.set m "type" (@json.JString "durable-object"))
+          |> (\m -> @map.set m "storage" (@json.JString "sqlite"))
+      (@map.set envAcc bName (@json.JObject o0), @map.set exportsAcc exportCls (@json.JObject ex0))
+    | @cloudflare.BindWorkflow ->
+      let wfName = if @str.len b.resourceName > 0 then b.resourceName else bName
+      let wfExport = if @str.len b.className > 0 then b.className else wfName
+      let o0 =
+        @map.empty ()
+          |> (\m -> @map.set m "type" (@json.JString "workflow"))
+          |> (\m -> @map.set m "name" (@json.JString wfName))
+          |> (\m -> @map.set m "worker" (@json.JString workerName))
+          |> (\m -> @map.set m "exportName" (@json.JString wfExport))
+      let ex0 =
+        @map.empty ()
+          |> (\m -> @map.set m "type" (@json.JString "workflow"))
+          |> (\m -> @map.set m "name" (@json.JString wfName))
+      (@map.set envAcc bName (@json.JObject o0), @map.set exportsAcc wfExport (@json.JObject ex0))
+    | @cloudflare.BindAi ->
+      if @mutableSet.has seenSingletons "ai" then (envAcc, exportsAcc)
+      else
+        let _ = @mutableSet.add seenSingletons "ai"
+        let o0 = @map.set (@map.empty ()) "type" (@json.JString "ai")
+        (@map.set envAcc bName (@json.JObject o0), exportsAcc)
+    | @cloudflare.BindEmail ->
+      let o0 = @map.set (@map.empty ()) "type" (@json.JString "send-email")
+      (@map.set envAcc bName (@json.JObject o0), exportsAcc)
+    | @cloudflare.BindRateLimit ->
+      let ns = if devIsAsciiDigits b.resourceName 0 then b.resourceName else "1001"
+      let simple =
+        @map.empty ()
+          |> (\m -> @map.set m "limit" (@json.JInt 100))
+          |> (\m -> @map.set m "period" (@json.JInt 60))
+      let o0 =
+        @map.empty ()
+          |> (\m -> @map.set m "type" (@json.JString "rate-limit"))
+          |> (\m -> @map.set m "namespace" (@json.JString ns))
+          |> (\m -> @map.set m "simple" (@json.JObject simple))
+      (@map.set envAcc bName (@json.JObject o0), exportsAcc)
+    | @cloudflare.BindService ->
+      let target =
+        if @str.len b.targetService > 0 then b.targetService
+        else if @str.len b.resourceName > 0 then b.resourceName
+        else bName
+      let o0 =
+        @map.empty ()
+          |> (\m -> @map.set m "type" (@json.JString "worker"))
+          |> (\m -> @map.set m "worker" (@json.JString target))
+      (@map.set envAcc bName (@json.JObject o0), exportsAcc)
+    | @cloudflare.BindSecret ->
+      let o0 = @map.set (@map.empty ()) "type" (@json.JString "secret")
+      (@map.set envAcc bName (@json.JObject o0), exportsAcc)
+
+fn devEncodeBindingsLoop :
+  String ->
+  Array @cloudflare.WorkerBindingEntry ->
+  Int ->
+  Int ->
+  MutableSet String ->
+  Map String @json.JsonValue ->
+  Map String @json.JsonValue ->
+  (Map String @json.JsonValue, Map String @json.JsonValue, Int) with { Mut }
+fn devEncodeBindingsLoop workerName bs i n seenSingletons envAcc exportsAcc =
+  if i < 0 || i >= n || i >= @array.len bs then
+    (envAcc, exportsAcc, n)
+  else
+    let (nextEnv, nextExp) = devEncodeBindingEntry workerName (@array.at bs i) seenSingletons envAcc exportsAcc
+    devEncodeBindingsLoop workerName bs (i + 1) n seenSingletons nextEnv nextExp
+
+fn devEncodeDoExportsLoop : Array String -> Int -> Int -> Map String @json.JsonValue -> Map String @json.JsonValue
+fn devEncodeDoExportsLoop classes i n exportsAcc =
+  if i < 0 || i >= n || i >= @array.len classes then exportsAcc
+  else
+    let cls = @array.at classes i
+    let nextExp =
+      if @str.len cls == 0 || @map.has exportsAcc cls then exportsAcc
+      else
+        let ex0 =
+          @map.empty ()
+            |> (\m -> @map.set m "type" (@json.JString "durable-object"))
+            |> (\m -> @map.set m "storage" (@json.JString "sqlite"))
+        @map.set exportsAcc cls (@json.JObject ex0)
+    devEncodeDoExportsLoop classes (i + 1) n nextExp
+
+fn devEncodeCronTriggersLoop : Array String -> Int -> Int -> MutableArray @json.JsonValue -> Unit with { Mut }
+fn devEncodeCronTriggersLoop crons i n out =
+  if i < 0 || i >= n || i >= @array.len crons then ()
+  else
+    let c = @array.at crons i
+    let _ =
+      if @str.len c > 0 then
+        let tObj =
+          @map.empty ()
+            |> (\m -> @map.set m "type" (@json.JString "scheduled"))
+            |> (\m -> @map.set m "schedule" (@json.JString c))
+        @mutableArray.push out (@json.JObject tObj)
+      else ()
+    devEncodeCronTriggersLoop crons (i + 1) n out
+
+fn devHasExportBinding : Array @cloudflare.WorkerBindingEntry -> Int -> Int -> Bool
+fn devHasExportBinding bs i n =
+  if i < 0 || i >= n || i >= @array.len bs then false
+  else
+    match (@array.at bs i).kind with
+      | @cloudflare.BindDurableObject -> true
+      | @cloudflare.BindWorkflow -> true
+      | _ -> devHasExportBinding bs (i + 1) n
+
+fn renderDevWorkerConfigJson : ExtractedResourceGraph -> String -> String
+fn renderDevWorkerConfigJson graph compatDate =
+  let wName = sanitizeWorkerName graph.workerName
+  let f0 =
+    @map.empty ()
+      |> (\m -> @map.set m "name" (@json.JString wName))
+      |> (\m -> @map.set m "compatibilityDate" (@json.JString compatDate))
+      |> (\m -> @map.set m "entrypoint" (@json.JString "./entry.mjs"))
+  let triggersArr =
+    @mut.withLocalMut (\() ->
+      let out = @mutableArray.new ()
+      let _ = devEncodeCronTriggersLoop graph.crons 0 (@array.len graph.crons) out
+      @mutableArray.toArray out)
+  let f1 =
+    if @array.len triggersArr > 0 then @map.set f0 "triggers" (@json.JArray triggersArr)
+    else f0
+  let (envMap, expMap0, bCount) =
+    @mut.withLocalMut (\() ->
+      devEncodeBindingsLoop wName graph.bindings 0 (@array.len graph.bindings) (@mutableSet.new ()) (@map.empty ()) (@map.empty ()))
+  let expMap1 = devEncodeDoExportsLoop graph.durableObjectClasses 0 (@array.len graph.durableObjectClasses) expMap0
+  let f2 = if bCount > 0 then @map.set f1 "env" (@json.JObject envMap) else f1
+  let hasExports = @array.len graph.durableObjectClasses > 0 || devHasExportBinding graph.bindings 0 (@array.len graph.bindings)
+  let f3 = if hasExports then @map.set f2 "exports" (@json.JObject expMap1) else f2
+  @json.stringify (@json.JObject f3)
+
+pub fn renderDevPackageJson : String -> String
+pub fn renderDevPackageJson workerName =
+  let pkg =
+    @map.empty ()
+      |> (\m -> @map.set m "name" (@json.JString (sanitizeWorkerName workerName ++ "-cf-dev")))
+      |> (\m -> @map.set m "private" (@json.JBool true))
+      |> (\m -> @map.set m "type" (@json.JString "module"))
+  @json.stringify (@json.JObject pkg) ++ "\n"
+
+pub fn renderDevViteConfigJs :
+  ExtractedResourceGraph ->
+  String ->
+  String ->
+  Int ->
+  Bool ->
+  String ->
+  @option.Option String ->
+  String
+pub fn renderDevViteConfigJs graph compatDate host port strictPort stateDir assetsDirOpt =
+  let workerCfgJson = renderDevWorkerConfigJson graph compatDate
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = devWl buf "// Auto-generated by Tsukuyomi tky cf dev (Vite+ & @cloudflare/vite-plugin@^2)"
+    let _ = devWl buf "import { cloudflare } from '@cloudflare/vite-plugin';"
+    let _ = devWl buf ""
+    let _ = devWl buf "export default {"
+    let _ = devWl buf "  cacheDir: '.vite',"
+    let _ = devWl buf "  clearScreen: false,"
+    let _ =
+      match assetsDirOpt with
+        | @option.Some dir ->
+          if @str.len dir > 0 then
+            devWl buf ("  publicDir: " ++ @json.escapeString dir ++ ",")
+          else ()
+        | @option.None -> ()
+    let _ = devWl buf "  server: {"
+    let _ = devWl buf ("    host: " ++ @json.escapeString host ++ ",")
+    let _ = devWl buf ("    port: " ++ @int.toString port ++ ",")
+    let _ = devWl buf ("    strictPort: " ++ (if strictPort then "true" else "false") ++ ",")
+    let _ = devWl buf "    watch: {"
+    let _ = devWl buf "      ignored: ['**/.cloudflare/**', '**/.vite/**'],"
+    let _ = devWl buf "    },"
+    let _ = devWl buf "  },"
+    let _ = devWl buf "  plugins: ["
+    let _ = devWl buf "    cloudflare({"
+    let _ = devWl buf ("      config: (loaded) => ({ ...loaded, worker: " ++ workerCfgJson ++ " }),")
+    let _ = devWl buf ("      persistState: { path: " ++ @json.escapeString stateDir ++ " },")
+    let _ = devWl buf "      inspectorPort: false,"
+    let _ = devWl buf "      containers: false,"
+    let _ = devWl buf "      remoteBindings: false,"
+    let _ = devWl buf "      types: { generate: false },"
+    let _ = devWl buf "    }),"
+    let _ = devWl buf "  ],"
+    let _ = devWl buf "};"
+    @mutableBuffer.toString buf)
+
+fn strLessThanLoop : String -> String -> Int -> Int -> Int -> Bool
+fn strLessThanLoop a b i na nb =
+  if i >= na || i >= nb then na < nb
+  else
+    let ba = @str.byteAtOr a i (-1)
+    let bb = @str.byteAtOr b i (-1)
+    if ba != bb then ba < bb
+    else strLessThanLoop a b (i + 1) na nb
+
+fn strLessThan : String -> String -> Bool
+fn strLessThan a b = strLessThanLoop a b 0 (@str.len a) (@str.len b)
+
+fn insertSortedStrLoop : List String -> String -> Int -> Int -> Bool -> MutableArray String -> Unit with { Mut }
+fn insertSortedStrLoop xs val i n inserted out =
+  if i < 0 || i >= n || i >= @list.len xs then
+    if inserted then () else @mutableArray.push out val
+  else
+    let h = @list.at xs i
+    if not inserted && strLessThan val h then
+      let _ = @mutableArray.push out val
+      let _ = @mutableArray.push out h
+      insertSortedStrLoop xs val (i + 1) n true out
+    else
+      let _ = @mutableArray.push out h
+      insertSortedStrLoop xs val (i + 1) n inserted out
+
+fn insertSortedStr : List String -> String -> List String
+fn insertSortedStr xs val =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = insertSortedStrLoop xs val 0 (@list.len xs) false out
+    @mutableArray.toList out)
+
+fn sortStringsLoop : List String -> Int -> Int -> List String -> List String
+fn sortStringsLoop xs i n acc =
+  if i < 0 || i >= n || i >= @list.len xs then acc
+  else sortStringsLoop xs (i + 1) n (insertSortedStr acc (@list.at xs i))
+
+fn shouldSkipWatchDir : String -> Bool
+fn shouldSkipWatchDir name =
+  name == "_build" || name == ".cloudflare" || name == ".vite" || name == "node_modules" || name == ".git"
+
+fn isWatchedSourceName : String -> Bool
+fn isWatchedSourceName name =
+  @str.endsWith name ".tky" || name == "tky.mod" || name == "tky.pkg"
+
+fn collectSnapshotEntriesLoop :
+  String ->
+  String ->
+  List String ->
+  Int ->
+  Int ->
+  MutableArray String ->
+  Unit ! [CfDeployError] with { Fs, Mut }
+fn collectSnapshotEntriesLoop absDir relPrefix names i n out =
+  if i < 0 || i >= n || i >= @list.len names then ()
+  else
+    let name = @list.at names i
+    let childAbs = devJoinPath absDir name
+    let childRel = if @str.len relPrefix == 0 then name else relPrefix ++ "/" ++ name
+    let st = @fs.lstat childAbs
+    let _ =
+      if @array.getOr st 0 0 == 1 then
+        let kind = @array.getOr st 1 0
+        if kind == 2 then
+          if shouldSkipWatchDir name then ()
+          else
+            let subNames =
+              (@fs.listDir childAbs)
+                |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed childAbs message)
+            collectSnapshotEntriesLoop childAbs childRel subNames 0 (@list.len subNames) out
+        else if kind == 1 && isWatchedSourceName name then
+          let sizeBytes = @array.getOr st 2 0
+          let mtimeMs = @array.getOr st 8 0
+          @mutableArray.push out (childRel ++ ":" ++ @int.toString sizeBytes ++ ":" ++ @int.toString mtimeMs)
+        else ()
+      else ()
+    collectSnapshotEntriesLoop absDir relPrefix names (i + 1) n out
+
+fn joinWithNewlines : List String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn joinWithNewlines xs i n buf =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = devWl buf (@list.at xs i)
+    joinWithNewlines xs (i + 1) n buf
+
+pub fn snapshotTkyTree : String -> String ! [CfDeployError] with { Fs, Mut }
+pub fn snapshotTkyTree targetDir =
+  @mut.withLocalMut (\() ->
+    let entries = @mutableArray.new ()
+    let names =
+      (@fs.listDir targetDir)
+        |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed targetDir message)
+    let _ = collectSnapshotEntriesLoop targetDir "" names 0 (@list.len names) entries
+    let rawList = @mutableArray.toList entries
+    let sorted = sortStringsLoop rawList 0 (@list.len rawList) []
+    let buf = @mutableBuffer.new ()
+    let _ = joinWithNewlines sorted 0 (@list.len sorted) buf
+    @mutableBuffer.toString buf)
+
+fn resolveAbsPath : String -> String ! [CfDeployError] with { Proc }
+fn resolveAbsPath p =
+  let (rc, out, err) =
+    (@proc.capture "/bin/sh" ["-c", "cd \"$1\" 2>/dev/null && pwd -P", "_", p])
+      |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed p message)
+  let trimmed = @str.trim out
+  if rc == 0 && @str.len trimmed > 0 then trimmed
+  else raise (cfDeployErrorMake DeployFailed p ("failed to resolve directory path '" ++ p ++ "': " ++ err))
+
+fn resolveStateDirAbs : String -> String -> String
+fn resolveStateDirAbs absTargetDir rawStateDir =
+  let s = @str.trim rawStateDir
+  if @str.len s == 0 then devJoinPath absTargetDir ".cloudflare/state"
+  else if @str.startsWith s "/" then devStripTrailingSlash s
+  else devJoinPath absTargetDir s
+
+fn findFirstNonTestTkyLoop : List String -> Int -> Int -> @option.Option String
+fn findFirstNonTestTkyLoop names i n =
+  if i < 0 || i >= n || i >= @list.len names then @option.None
+  else
+    let name = @list.at names i
+    if @str.endsWith name ".tky" && not (@str.endsWith name "_test.tky") && not (@str.endsWith name "_wbtest.tky") then
+      @option.Some name
+    else
+      findFirstNonTestTkyLoop names (i + 1) n
+
+fn locateWorkerSourceFile : String -> String ! [CfDeployError] with { Fs }
+fn locateWorkerSourceFile absTargetDir =
+  let mainPath = devJoinPath absTargetDir "main.tky"
+  if @fs.exists mainPath then mainPath
+  else
+    let names =
+      (@fs.listDir absTargetDir)
+        |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed absTargetDir message)
+    match findFirstNonTestTkyLoop names 0 (@list.len names) with
+      | @option.Some name -> devJoinPath absTargetDir name
+      | @option.None ->
+        raise (cfDeployErrorMake ParseFailed absTargetDir ("no Worker .tky source file found in " ++ absTargetDir))
+
+fn resolveWorkerName : String -> String with { Fs }
+fn resolveWorkerName absTargetDir =
+  let modPath = devJoinPath absTargetDir "tky.mod"
+  let fromMod =
+    if @fs.exists modPath then
+      let txt = (@fs.readFile modPath) |> catch | IoError { message = _ } -> ""
+      parseModuleNameFromTkyMod txt
+    else @option.None
+  match fromMod with
+    | @option.Some nm -> sanitizeWorkerName nm
+    | @option.None -> sanitizeWorkerName (devBaseName absTargetDir)
+
+fn resolveViteNodeModulesDir : Unit -> String ! [CfDeployError] with { Env, Fs }
+fn resolveViteNodeModulesDir () =
+  let nmDir = @str.trim (@env.getOr "TKY_CF_VITE_NODE_MODULES" "")
+  if @str.len nmDir == 0 then
+    raise (cfDeployErrorMake InvalidCommand "TKY_CF_VITE_NODE_MODULES" "TKY_CF_VITE_NODE_MODULES is not set; enter `nix develop .#deploy` so Vite+ and @cloudflare/vite-plugin are available offline")
+  else if not (@fs.exists (devJoinPath nmDir "@cloudflare/vite-plugin/package.json")) then
+    raise (cfDeployErrorMake InvalidCommand "TKY_CF_VITE_NODE_MODULES" ("@cloudflare/vite-plugin not found under TKY_CF_VITE_NODE_MODULES=" ++ nmDir))
+  else
+    devStripTrailingSlash nmDir
+
+fn resolveTkyBinary : Unit -> String with { Env }
+fn resolveTkyBinary () =
+  let b = @str.trim (@env.getOr "TKY_BIN" "")
+  if @str.len b > 0 then b else "tky"
+
+fn resolveVpBinary : String -> String ! [CfDeployError] with { Env, Fs, Proc }
+fn resolveVpBinary nmDir =
+  let fromEnv = @str.trim (@env.getOr "TKY_VP" "")
+  if @str.len fromEnv > 0 && @fs.exists fromEnv then fromEnv
+  else
+    let bundled = devJoinPath nmDir ".bin/vp"
+    let (rc, out, _err) =
+      (@proc.capture "/bin/sh" ["-c", "command -v vp"])
+        |> catch | IoError { message = _ } -> (1, "", "")
+    let found = @str.trim out
+    if rc == 0 && @str.len found > 0 then found
+    else if @fs.exists bundled then bundled
+    else raise (cfDeployErrorMake InvalidCommand "vp" "vp binary not found in PATH, TKY_VP, or TKY_CF_VITE_NODE_MODULES/.bin/vp")
+
+fn allocateFreePort : String -> Int ! [CfDeployError] with { Proc }
+fn allocateFreePort host =
+  let script =
+    "import net from 'node:net';"
+      ++ "const s = net.createServer();"
+      ++ "s.listen(0, process.argv[1], () => { const addr = s.address(); console.log(String(addr.port)); s.close(); });"
+      ++ "s.on('error', (err) => { console.error(String(err)); process.exit(1); });"
+  let (rc, out, err) =
+    (@proc.capture "node" ["--input-type=module", "-e", script, host])
+      |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed host message)
+  let port = @str.parseIntOr (@str.trim out) 0
+  if rc != 0 || port <= 0 || port > 65535 then
+    raise (cfDeployErrorMake DeployFailed host ("failed to allocate ephemeral TCP port on " ++ host ++ ": " ++ err))
+  else port
+
+fn writeDevFile : String -> String -> Unit ! [CfDeployError] with { Fs }
+fn writeDevFile path content =
+  let _ =
+    (@fs.mkdirAll (devParentDir path))
+      |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed path message)
+  (@fs.writeFile path content)
+    |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed path message)
+
+fn prepareCfDevArtifactsInternal : CfDevOptions -> Int -> CfDevPreparedArtifact ! [CfDeployError] with { Fs, Proc, Env, Mut }
+fn prepareCfDevArtifactsInternal opts resolvedPort =
+  let rawDir = @str.trim opts.targetDir
+  if @str.len rawDir == 0 || not (@fs.exists rawDir) || not (@fs.isDir rawDir) then
+    raise (cfDeployErrorMake InvalidCommand rawDir ("target Worker directory not found: " ++ rawDir))
+  else
+    let absTargetDir = resolveAbsPath rawDir
+    let nmDir = resolveViteNodeModulesDir ()
+    let devDir = devJoinPath absTargetDir "_build/cf/dev"
+    let stateDir = resolveStateDirAbs absTargetDir opts.stateDir
+    let srcFile = locateWorkerSourceFile absTargetDir
+    let workerName = resolveWorkerName absTargetDir
+    let src =
+      (@fs.readFile srcFile)
+        |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed srcFile message)
+    let graph = extractResourceGraphFromSource workerName srcFile src
+    let (exportName, exportArity) = detectWorkerFetchExport srcFile src
+    let _ =
+      (@fs.mkdirAll devDir)
+        |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed devDir message)
+    let _ =
+      (@fs.mkdirAll stateDir)
+        |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed stateDir message)
+    let wasmPath = devJoinPath devDir "worker.wasm"
+    let wasmJsPath = devJoinPath devDir "worker.mjs"
+    let tkyBin = resolveTkyBinary ()
+    let (brc, bout, berr) =
+      (@proc.capture tkyBin ["build", "--no-cache", "--target", "wasm-jspi", "--emit-js", "--jobs", "1", "-o", wasmPath, absTargetDir])
+        |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed absTargetDir message)
+    let _ =
+      if brc != 0 then
+        raise (cfDeployErrorMake DeployFailed absTargetDir ("tky build --target wasm-jspi failed (exit " ++ @int.toString brc ++ "): " ++ bout ++ "\n" ++ berr))
+      else ()
+    let nmLink = devJoinPath devDir "node_modules"
+    let lnRc =
+      (@proc.run "ln" ["-sfn", nmDir, nmLink])
+        |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed nmLink message)
+    let _ =
+      if lnRc != 0 then
+        raise (cfDeployErrorMake DeployFailed nmLink ("failed to symlink node_modules -> " ++ nmDir))
+      else ()
+    let host = if @str.len (@str.trim opts.host) > 0 then @str.trim opts.host else "127.0.0.1"
+    let compatDate = "2026-12-01"
+    let entryJs = renderDevWorkerEntryJs graph exportName exportArity compatDate
+    let _ =
+      match @cloudflare.validateWorkerEntryJs entryJs with
+        | @result.Ok _ -> ()
+        | @result.Err issues ->
+          let first = if @array.len issues > 0 then @array.at issues 0 else "invalid generated dev entry"
+          raise (cfDeployErrorMake TopologyInvalid workerName first)
+    let entryPath = devJoinPath devDir "entry.mjs"
+    let pkgJsonPath = devJoinPath devDir "package.json"
+    let viteCfgPath = devJoinPath devDir "vite.config.mjs"
+    let absAssetsOpt =
+      match opts.assetsDir with
+        | @option.None -> @option.None
+        | @option.Some d ->
+          if @str.len (@str.trim d) == 0 then @option.None
+          else if @str.startsWith d "/" then @option.Some (devStripTrailingSlash d)
+          else @option.Some (devJoinPath absTargetDir d)
+    let _ = writeDevFile pkgJsonPath (renderDevPackageJson workerName)
+    let _ = writeDevFile entryPath entryJs
+    let _ = writeDevFile viteCfgPath (renderDevViteConfigJs graph compatDate host resolvedPort true stateDir absAssetsOpt)
+    CfDevPreparedArtifact {
+      devDir = devDir,
+      workerName = workerName,
+      sourceFile = srcFile,
+      wasmPath = wasmPath,
+      wasmJsPath = wasmJsPath,
+      entryPath = entryPath,
+      viteConfigPath = viteCfgPath,
+      packageJsonPath = pkgJsonPath,
+      stateDir = stateDir,
+      fetchExportName = exportName,
+      fetchExportArity = exportArity,
+      graph = graph
+    }
+
+pub fn prepareCfDevArtifacts : CfDevOptions -> CfDevPreparedArtifact ! [CfDeployError] with { Fs, Proc, Env, Mut }
+pub fn prepareCfDevArtifacts opts =
+  let port =
+    match opts.port with
+      | @option.Some p -> if p > 0 && p <= 65535 then p else 8787
+      | @option.None -> 8787
+  prepareCfDevArtifactsInternal opts port
+
+pub fn countProcessGroupAlive : Int -> Int with { Proc }
+pub fn countProcessGroupAlive pgid =
+  if pgid <= 0 then 0
+  else
+    let res =
+      (@proc.capture "/bin/sh" ["-c", "ps -axo pid=,pgid= | awk -v g=\"$1\" '$2 == g { c++ } END { print c+0 }'", "_", @int.toString pgid])
+        |> catch | IoError { message = _ } -> (1, "0", "")
+    let (rc, out, _err) = res
+    if rc != 0 then 0 else @str.parseIntOr (@str.trim out) 0
+
+fn readLogTail : String -> String with { Fs }
+fn readLogTail logFile =
+  if not (@fs.exists logFile) then ""
+  else (@fs.readFile logFile) |> catch | IoError { message = _ } -> ""
+
+fn waitForGroupZero : Int -> Int -> Int -> Int with { Proc, Clock }
+fn waitForGroupZero pgid remaining intervalMs =
+  let alive = countProcessGroupAlive pgid
+  if alive == 0 || remaining <= 0 then alive
+  else
+    let _ = @clock.sleepMs intervalMs
+    waitForGroupZero pgid (remaining - 1) intervalMs
+
+pub fn stopCfDevServer : CfDevServerHandle -> Int ! [CfDeployError] with { Fs, Proc, Clock }
+pub fn stopCfDevServer srv =
+  let pid = srv.pid
+  let _ =
+    if pid > 0 then
+      let _ = (@proc.run "/bin/kill" ["-TERM", @int.toString pid]) |> catch | IoError { message = _ } -> 0
+      let rem1 = waitForGroupZero pid 30 100
+      let _ =
+        if rem1 > 0 then
+          let _ = (@proc.run "/bin/kill" ["-TERM", "--", "-" ++ @int.toString pid]) |> catch | IoError { message = _ } -> 0
+          let rem2 = waitForGroupZero pid 10 100
+          if rem2 > 0 then
+            let _ = (@proc.run "/bin/kill" ["-KILL", "--", "-" ++ @int.toString pid]) |> catch | IoError { message = _ } -> 0
+            let _ = waitForGroupZero pid 10 100
+            ()
+          else ()
+        else ()
+      ()
+    else ()
+  let _ =
+    if @fs.exists srv.pidFile then
+      (@fs.removeAll srv.pidFile) |> catch | IoError { message = _ } -> ()
+    else ()
+  countProcessGroupAlive pid
+
+pub fn probeCfDevHttp : CfDevServerHandle -> String -> CfDevHttpResponse ! [CfDeployError] with { Proc }
+pub fn probeCfDevHttp srv path =
+  let reqPath = if @str.startsWith path "/" then path else "/" ++ path
+  let url = srv.baseUrl ++ reqPath
+  let script =
+    "const res = await fetch(process.argv[1], { signal: AbortSignal.timeout(10000) });"
+      ++ "const body = await res.text();"
+      ++ "const headers = Object.fromEntries(res.headers.entries());"
+      ++ "console.log(JSON.stringify({ status: res.status, body, headersJson: JSON.stringify(headers) }));"
+  let (rc, out, err) =
+    (@proc.capture "node" ["--input-type=module", "-e", script, url])
+      |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed url message)
+  if rc != 0 then
+    raise (cfDeployErrorMake DeployFailed url ("HTTP probe failed for " ++ url ++ ": " ++ err))
+  else
+    let parsed =
+      match @json.parse (@str.trim out) with
+        | @result.Ok v -> v
+        | @result.Err message ->
+          raise (cfDeployErrorMake DeployFailed url ("invalid probe JSON for " ++ url ++ ": " ++ message))
+    let status =
+      match @json.getField parsed "status" with
+        | @option.Some (@json.JInt n) -> n
+        | _ -> 0
+    let body =
+      match @json.getField parsed "body" with
+        | @option.Some (@json.JString s) -> s
+        | _ -> ""
+    let headersJson =
+      match @json.getField parsed "headersJson" with
+        | @option.Some (@json.JString s) -> s
+        | _ -> "{}"
+    CfDevHttpResponse {
+      status = status,
+      body = body,
+      headersJson = headersJson
+    }
+
+fn waitForServerReady : CfDevServerHandle -> Int -> Unit ! [CfDeployError] with { Fs, Proc, Clock }
+fn waitForServerReady srv attemptsLeft =
+  if countProcessGroupAlive srv.pid == 0 then
+    let logs = readLogTail srv.logFile
+    raise (cfDeployErrorMake DeployFailed srv.baseUrl ("vp dev exited before becoming ready:\n" ++ logs))
+  else if attemptsLeft <= 0 then
+    let logs = readLogTail srv.logFile
+    let _ = (stopCfDevServer srv) |> catch | CfDeployError { kind = _, target = _, message = _ } -> 0
+    raise (cfDeployErrorMake DeployFailed srv.baseUrl ("timed out waiting for vp dev at " ++ srv.baseUrl ++ ":\n" ++ logs))
+  else
+    let ready =
+      (
+        let resp = probeCfDevHttp srv (@cloudflare.themeScriptPath ())
+        resp.status > 0
+      )
+        |> catch | CfDeployError { kind = _, target = _, message = _ } -> false
+    if ready then ()
+    else
+      let _ = @clock.sleepMs 200
+      waitForServerReady srv (attemptsLeft - 1)
+
+pub fn startCfDevServer : CfDevOptions -> CfDevServerHandle ! [CfDeployError] with { Fs, Proc, Env, Clock, Mut }
+pub fn startCfDevServer opts =
+  let host = if @str.len (@str.trim opts.host) > 0 then @str.trim opts.host else "127.0.0.1"
+  let port =
+    match opts.port with
+      | @option.Some p ->
+        if p <= 0 || p > 65535 then
+          raise (cfDeployErrorMake InvalidCommand "port" ("invalid port: " ++ @int.toString p))
+        else p
+      | @option.None -> allocateFreePort host
+  let nmDir = resolveViteNodeModulesDir ()
+  let vpBin = resolveVpBinary nmDir
+  let artifact = prepareCfDevArtifactsInternal opts port
+  let pidFile = devJoinPath artifact.devDir "server.pid"
+  let logFile = devJoinPath artifact.devDir "server.log"
+  let launcher =
+    "import { spawn } from 'node:child_process';"
+      ++ "import fs from 'node:fs';"
+      ++ "const [vpBin, devDir, host, port, logFile, pidFile] = process.argv.slice(1);"
+      ++ "const fd = fs.openSync(logFile, 'w');"
+      ++ "const child = spawn(vpBin, ['dev', '--host', host, '--port', port, '--strictPort'], {"
+      ++ "  cwd: devDir,"
+      ++ "  detached: true,"
+      ++ "  stdio: ['ignore', fd, fd],"
+      ++ "  env: { ...process.env }"
+      ++ "});"
+      ++ "fs.closeSync(fd);"
+      ++ "if (!child.pid) throw new Error('failed to spawn vp dev');"
+      ++ "fs.writeFileSync(pidFile, String(child.pid) + '\\n');"
+      ++ "child.unref();"
+      ++ "console.log(String(child.pid));"
+  let (rc, out, err) =
+    (@proc.capture "node" ["--input-type=module", "-e", launcher, vpBin, artifact.devDir, host, @int.toString port, logFile, pidFile])
+      |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed artifact.devDir message)
+  let pid = @str.parseIntOr (@str.trim out) 0
+  if rc != 0 || pid <= 0 then
+    raise (cfDeployErrorMake DeployFailed artifact.devDir ("failed to launch vp dev: " ++ err))
+  else
+    let baseUrl = "http://" ++ host ++ ":" ++ @int.toString port
+    let srv = CfDevServerHandle {
+      artifact = artifact,
+      host = host,
+      port = port,
+      baseUrl = baseUrl,
+      pid = pid,
+      pidFile = pidFile,
+      logFile = logFile
+    }
+    let _ = waitForServerReady srv 150
+    srv
+
+fn watchLoopInner :
+  CfDevOptions ->
+  CfDevServerHandle ->
+  String ->
+  Int ->
+  Int ->
+  Int ! [CfDeployError] with { Fs, Proc, Env, Clock, Mut }
+fn watchLoopInner opts srv lastSnap ticksLeft rebuilds =
+  if countProcessGroupAlive srv.pid == 0 then rebuilds
+  else if ticksLeft == 0 then rebuilds
+  else
+    let _ = @clock.sleepMs 300
+    let curSnap = snapshotTkyTree opts.targetDir
+    let nextTicks = if ticksLeft < 0 then -1 else ticksLeft - 1
+    if curSnap != lastSnap then
+      let _ = prepareCfDevArtifactsInternal opts srv.port
+      watchLoopInner opts srv curSnap nextTicks (rebuilds + 1)
+    else
+      watchLoopInner opts srv lastSnap nextTicks rebuilds
+
+pub fn watchAndRebuildLoop :
+  CfDevOptions ->
+  CfDevServerHandle ->
+  Int ->
+  Int ! [CfDeployError] with { Fs, Proc, Env, Clock, Mut }
+pub fn watchAndRebuildLoop opts srv maxTicks =
+  let initSnap = snapshotTkyTree opts.targetDir
+  watchLoopInner opts srv initSnap maxTicks 0
+
+pub fn runCfDev : CfDevOptions -> @result.Result CfDevRunSummary CfDeployError with { Fs, Proc, Env, Clock, Mut }
+pub fn runCfDev opts =
+  (
+    let srv = startCfDevServer opts
+    let rebuildCount =
+      (
+        if opts.watch then watchAndRebuildLoop opts srv (-1) else 0
+      )
+        |> catch
+          | CfDeployError { kind, target, message } ->
+            let _ = (stopCfDevServer srv) |> catch | CfDeployError { kind = _, target = _, message = _ } -> 0
+            raise (CfDeployError { kind = kind, target = target, message = message })
+    let _ = stopCfDevServer srv
+    @result.Ok (CfDevRunSummary {
+      workerName = srv.artifact.workerName,
+      baseUrl = srv.baseUrl,
+      devDir = srv.artifact.devDir,
+      stateDir = srv.artifact.stateDir,
+      rebuildCount = rebuildCount,
+      exitCode = 0
+    })
+  )
+    |> catch
+      | CfDeployError { kind, target, message } ->
+        @result.Err (CfDeployError { kind = kind, target = target, message = message })

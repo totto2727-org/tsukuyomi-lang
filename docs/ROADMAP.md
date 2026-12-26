@@ -129,7 +129,7 @@ Comparison baseline on the same 65-package DAG (recorded in `tsukuyomi-benchmark
 
 ## 8. Chrome Extension (`Manifest V3` / `std/webext`)
 
-The experimental [extension example](../examples/webext_demo/) uses five Wasm JSPI programs. Run `tky new --webext demo`, install the npm dependencies inside the project, then run `tky package --target webext`. The alias `chrome-ext` and the build command use the same packager. Load `_build/packages/webext` in Chrome developer mode. The sibling ZIP contains the same files.
+The experimental [extension example](../examples/webext_demo/) uses five Wasm JSPI programs. Run `tky new --webext demo`, install the npm dependencies inside the project, then run `tky app build --target webext`. The alias `chrome-ext` and the build command use the same packager. Load `_build/packages/webext` in Chrome developer mode. The sibling ZIP contains the same files.
 
 The initial profile targets Chrome 137 or later and limits content injection to `https://example.com/*`. It exposes only the content Wasm to that origin. The native compiler reads the host bridge and packaging module from the toolchain tree. Set `TKY_STD_DIR` to its absolute `toolchain/std` path when working outside that tree.
 

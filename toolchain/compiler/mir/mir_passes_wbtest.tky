@@ -200,8 +200,8 @@ test "incremental native callers declare imported foreign symbols once per unit 
       let imports = @mutableMap.new ()
       let _ = @mutableMap.set imports "ffipkg/lib" 1
       let fast = @mutableMap.new ()
-      let lib = lowerSinglePackage ws (@oracle.expectSome (@list.get ws.packages (@mutableMap.getOr g.byPath "ffipkg/lib" (-1)))) true imports fast
-      let app = lowerSinglePackage ws (@oracle.expectSome (@list.get ws.packages (@mutableMap.getOr g.byPath "ffipkg" (-1)))) true imports fast
+      let lib = lowerSinglePackage ws (@oracle.expectSome (@list.get ws.packages (@mutableMap.getOr g.byPath "ffipkg/lib" (-1)))) true imports fast (@mutableMap.new ()) false
+      let app = lowerSinglePackage ws (@oracle.expectSome (@list.get ws.packages (@mutableMap.getOr g.byPath "ffipkg" (-1)))) true imports fast (@mutableMap.new ()) false
       let (prog, _) = assembleMirProgram ws [lib, app] ModeMain
       let _ = @fs.removeAll dir
       @list.len app.foreignDecls == 1 && (@list.at app.foreignDecls 0).cSymbol == "ffi_text" && @list.len prog.foreignDecls == 1
@@ -1027,6 +1027,85 @@ fn wbRun64Par () =
   let tasks = wbBuildFiberTasks 64 (@mutableArray.new ())
   let _ = @fiber.all tasks
   (WbResourceTracker.getAcquired (), WbResourceTracker.getReleased ())
+
+fn mpCountContractPanic : List MirStmt -> Int
+fn mpCountContractPanic stmts =
+  mpCountContractPanicLoop stmts 0 (@list.len stmts)
+
+fn mpCountContractPanicLoop : List MirStmt -> Int -> Int -> Int
+fn mpCountContractPanicLoop stmts i n =
+  if i < 0 || i >= n || i >= @list.len stmts then 0
+  else
+    let here =
+      match @list.at stmts i with
+        | MCallBuiltin _ name _ _ -> if name == "rt.contractPanic" then 1 else 0
+        | MIf _ tb eb _ _ _ -> mpCountContractPanic tb + mpCountContractPanic eb
+        | MMatch _ arms _ -> mpCountContractPanicMatch arms 0 (@list.len arms)
+        | MCatch tb _ _ arms _ -> mpCountContractPanic tb + mpCountContractPanicCatch arms 0 (@list.len arms)
+        | MWithLayerEnv _ _ _ body -> mpCountContractPanic body
+        | MStripMinedLoop _ _ _ _ _ body -> mpCountContractPanic body
+        | _ -> 0
+    here + mpCountContractPanicLoop stmts (i + 1) n
+
+fn mpCountContractPanicMatch : List MirMatchArm -> Int -> Int -> Int
+fn mpCountContractPanicMatch arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then 0
+  else mpCountContractPanic (@list.at arms i).body + mpCountContractPanicMatch arms (i + 1) n
+
+fn mpCountContractPanicCatch : List MirCatchArm -> Int -> Int -> Int
+fn mpCountContractPanicCatch arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then 0
+  else mpCountContractPanic (@list.at arms i).body + mpCountContractPanicCatch arms (i + 1) n
+
+fn mpFindFnBySym : List MirFn -> String -> Int -> Option MirFn
+fn mpFindFnBySym fns sym i =
+  if i < 0 || i >= @list.len fns then None
+  else
+    let f = @list.at fns i
+    if f.symbol == sym then Some f
+    else mpFindFnBySym fns sym (i + 1)
+
+test "lowerSinglePackage propagates elideRequiresSyms and release proof optimization" =
+  let ok =
+    (
+      let dir = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-mir-elide-XXXXXX")
+      let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"req_mir_wb\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+      let src =
+        "fn guarded : Int -> Int -> Int\n"
+          ++ "  requires y > 0\n"
+          ++ "fn guarded x y = x / y\n"
+          ++ "pub fn main () =\n"
+          ++ "  @io.println (@int.toString (guarded 42 2))\n"
+      let _ = @fs.writeFile (dir ++ "/main.tky") src
+      let g = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverBuild
+      let ws = @typ.checkWorkspaceWithMode g @typ.ModeNormal
+      let imports = @mutableMap.new ()
+      let analysis = @prove.analyzeReleaseContracts ws false true imports
+      let pkg = @oracle.expectSome (@list.get ws.packages (@mutableMap.getOr g.byPath "req_mir_wb" (-1)))
+      let sym = "tky_fn_p" ++ @int.toString pkg.pkgId ++ "_guarded"
+      let relUnit = lowerSinglePackage ws pkg true imports (@mutableMap.new ()) analysis.elideRequiresSyms true
+      let devUnit = lowerSinglePackage ws pkg true imports (@mutableMap.new ()) (@mutableMap.new ()) false
+      let (wsRel, _) = lowerWorkspaceForBuild ws ModeMain analysis.elideRequiresSyms true
+      let _ = @fs.removeAll dir
+      let relFn = mpFindFnBySym relUnit.functions sym 0
+      let devFn = mpFindFnBySym devUnit.functions sym 0
+      let wsRelFn = mpFindFnBySym wsRel.functions sym 0
+      let relOk =
+        match relFn with
+          | Some f -> mpCountContractPanic f.body == 0 && mpCountOp f.body "binary_safe" >= 1
+          | None -> false
+      let devOk =
+        match devFn with
+          | Some f -> mpCountContractPanic f.body >= 1
+          | None -> false
+      let wsOk =
+        match wsRelFn with
+          | Some f -> mpCountContractPanic f.body == 0
+          | None -> true
+      analysis.ok && @mutableMap.has analysis.elideRequiresSyms sym && relOk && devOk && wsOk
+    ) |> catch | IoError { message = _ } -> false
+  @test.assertTrue ok
 
 test "non-alphabetical LayerScoped, LayerEffect, and LayerPure dispatch all slots across 64 fibers" =
   let _ =

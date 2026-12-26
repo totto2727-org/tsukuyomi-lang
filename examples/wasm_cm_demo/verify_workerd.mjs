@@ -63,7 +63,18 @@ try {
       local.get 0 ref.null extern call $suspend drop i32.const 42))`,
   )
   run(process.env.TKY_WASM_TOOLS || 'wasm-tools', 'parse', 'worker.wat', '-o', 'demo.wasm')
-  run(tky, 'cf', 'workerd', '--worker', 'demo', '--wasm-mode', 'wasm-jspi', '--capnp', 'worker.capnp')
+  run(tky, 'platform', 'cf', 'build', '--worker', 'demo', '--wasm', 'demo.wasm', '--file', 'main.tky')
+  write(
+    'worker.capnp',
+    `using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = (
+  services = [(name = "demo", worker = (compatibilityDate = "2026-12-01", modules = [
+    (name = "index.mjs", esModule = embed ".cloudflare/output/v1/workers/default/bundle/index.mjs"),
+    (name = "demo.wasm", wasm = embed ".cloudflare/output/v1/workers/default/bundle/demo.wasm")
+  ]))],
+  sockets = [(name = "sock-demo", address = "127.0.0.1:0", http = (), service = "demo")]
+);`,
+  )
   await checkWorker('worker.capnp', 'sock-demo')
 
   // workerd supplies a compiled Wasm module and does not allow runtime compilation.

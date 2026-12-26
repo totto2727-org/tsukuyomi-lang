@@ -1,0 +1,127 @@
+-- End-to-end test for dev_server.tky (@cf_deploy).
+-- Compiles a real Tsukuyomi .tky Worker to wasm-jspi, boots `vp dev` with @cloudflare/vite-plugin@^2
+-- (no wrangler) using TKY_CF_VITE_NODE_MODULES, sends real loopback HTTP requests, verifies
+-- watch/rebuild reload, and confirms zero lingering processes in the server process group.
+
+fn waitForHttpBody : @cf_deploy.CfDevServerHandle -> String -> String -> Int -> String ! [IoError] with { Proc, Clock }
+fn waitForHttpBody srv path expectedBody attemptsLeft =
+  if attemptsLeft <= 0 then
+    "timed out waiting for HTTP body `" ++ expectedBody ++ "` at " ++ srv.baseUrl ++ path
+  else
+    let respOpt =
+      (@option.Some (@cf_deploy.probeCfDevHttp srv path))
+        |> catch | @cf_deploy.CfDeployError { kind = _, target = _, message = _ } -> @option.None
+    match respOpt with
+      | @option.Some resp ->
+        if resp.status == 200 && resp.body == expectedBody then ""
+        else
+          let _ = @clock.sleepMs 250
+          waitForHttpBody srv path expectedBody (attemptsLeft - 1)
+      | @option.None ->
+        let _ = @clock.sleepMs 250
+        waitForHttpBody srv path expectedBody (attemptsLeft - 1)
+
+test "dev_server.tky boots vp dev + @cloudflare/vite-plugin, serves live HTTP from .tky Worker, reloads, and stops cleanly" =
+  let diag =
+    (
+      let nmEnv = @str.trim (@env.getOr "TKY_CF_VITE_NODE_MODULES" "")
+      if @str.len nmEnv == 0 then
+        "TKY_CF_VITE_NODE_MODULES is required for dev_server E2E test (run inside nix develop .#deploy)"
+      else
+        let tmpDir = @fs.mkdtemp "/tmp/tky-cf-dev-e2e-XXXXXX"
+        let errMsg =
+          (
+            let _ = @fs.writeFile (tmpDir ++ "/tky.mod") "module \"hello_cf_worker\"\nversion \"0.1.0\"\n"
+            let _ = @fs.writeFile (tmpDir ++ "/tky.pkg") "is_main true\nimport {}\n"
+            let _ = @fs.writeFile (tmpDir ++ "/main.tky") "pub fn handleFetch : String -> String\npub fn handleFetch path = \"tky-cf-dev-ok:\" ++ path\n\npub fn main : Unit -> Int\npub fn main () = 0\n"
+            let opts = @cf_deploy.CfDevOptions {
+              targetDir = tmpDir,
+              port = @option.None,
+              host = "127.0.0.1",
+              stateDir = ".cloudflare/state",
+              assetsDir = @option.None,
+              watch = true
+            }
+            let srv =
+              (@cf_deploy.startCfDevServer opts)
+                |> catch
+                  | @cf_deploy.CfDeployError { kind, target = _, message } ->
+                    raise (IoError { message = @cf_deploy.cfDeployErrorKindName kind ++ ": " ++ message })
+            let bodyErr =
+              (
+                let devDir = tmpDir ++ "/_build/cf/dev"
+                let hasFiles =
+                  @fs.exists (devDir ++ "/worker.wasm")
+                    && @fs.exists (devDir ++ "/worker.mjs")
+                    && @fs.exists (devDir ++ "/entry.mjs")
+                    && @fs.exists (devDir ++ "/vite.config.mjs")
+                    && @fs.exists (tmpDir ++ "/.cloudflare/state")
+                    && not (@fs.exists (tmpDir ++ "/.wrangler"))
+                    && not (@fs.exists (tmpDir ++ "/wrangler.jsonc"))
+                    && not (@fs.exists (devDir ++ "/wrangler.jsonc"))
+                if not hasFiles then "missing generated dev artifacts or unexpected wrangler files"
+                else
+                  let r1 =
+                    (@cf_deploy.probeCfDevHttp srv "/ping")
+                      |> catch
+                        | @cf_deploy.CfDeployError { kind, target = _, message } ->
+                          raise (IoError { message = @cf_deploy.cfDeployErrorKindName kind ++ ": " ++ message })
+                  let r2 =
+                    (@cf_deploy.probeCfDevHttp srv "/second")
+                      |> catch
+                        | @cf_deploy.CfDeployError { kind, target = _, message } ->
+                          raise (IoError { message = @cf_deploy.cfDeployErrorKindName kind ++ ": " ++ message })
+                  let rTheme =
+                    (@cf_deploy.probeCfDevHttp srv (@cloudflare.themeScriptPath ()))
+                      |> catch
+                        | @cf_deploy.CfDeployError { kind, target = _, message } ->
+                          raise (IoError { message = @cf_deploy.cfDeployErrorKindName kind ++ ": " ++ message })
+                  if r1.status != 200 || r1.body != "tky-cf-dev-ok:/ping" then
+                    "unexpected /ping response: status=" ++ @int.toString r1.status ++ " body=" ++ r1.body
+                  else if r2.status != 200 || r2.body != "tky-cf-dev-ok:/second" then
+                    "unexpected /second response: status=" ++ @int.toString r2.status ++ " body=" ++ r2.body
+                  else if rTheme.status != 200 then
+                    "unexpected theme.js response: status=" ++ @int.toString rTheme.status
+                  else
+                    let snapBefore =
+                      (@cf_deploy.snapshotTkyTree tmpDir)
+                        |> catch | @cf_deploy.CfDeployError { kind = _, target = _, message } -> raise (IoError { message = message })
+                    let _ = @clock.sleepMs 20
+                    let _ = @fs.writeFile (tmpDir ++ "/main.tky") "pub fn handleFetch : String -> String\npub fn handleFetch path = \"tky-cf-dev-v2:\" ++ path\n\npub fn main : Unit -> Int\npub fn main () = 0\n"
+                    let snapAfter =
+                      (@cf_deploy.snapshotTkyTree tmpDir)
+                        |> catch | @cf_deploy.CfDeployError { kind = _, target = _, message } -> raise (IoError { message = message })
+                    if snapBefore == snapAfter then
+                      "snapshotTkyTree did not detect main.tky update"
+                    else
+                      let _ =
+                        (@cf_deploy.prepareCfDevArtifacts (@cf_deploy.CfDevOptions {
+                          targetDir = tmpDir,
+                          port = @option.Some srv.port,
+                          host = srv.host,
+                          stateDir = ".cloudflare/state",
+                          assetsDir = @option.None,
+                          watch = true
+                        }))
+                          |> catch
+                            | @cf_deploy.CfDeployError { kind, target = _, message } ->
+                              raise (IoError { message = @cf_deploy.cfDeployErrorKindName kind ++ ": " ++ message })
+                      waitForHttpBody srv "/reloaded" "tky-cf-dev-v2:/reloaded" 40
+              )
+                |> catch | IoError { message } -> message
+            let remaining =
+              (@cf_deploy.stopCfDevServer srv)
+                |> catch
+                  | @cf_deploy.CfDeployError { kind = _, target = _, message = _ } -> -1
+            let aliveAfter = @cf_deploy.countProcessGroupAlive srv.pid
+            if @str.len bodyErr > 0 then bodyErr
+            else if remaining != 0 || aliveAfter != 0 then
+              "residual processes after stopCfDevServer: remaining=" ++ @int.toString remaining ++ " aliveAfter=" ++ @int.toString aliveAfter
+            else ""
+          )
+            |> catch | IoError { message } -> message
+        let _ = @fs.removeAll tmpDir
+        errMsg
+    )
+      |> catch | IoError { message } -> message
+  @test.assertEq diag ""

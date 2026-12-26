@@ -84,7 +84,7 @@ version "0.1.0"
 
 1 つのモジュールに複数の `is_main true` パッケージを置けます。たとえば、`cmd/server` と `cmd/client` がある場合、`tky run cmd/client` はクライアントとその依存先だけをビルドして実行します。
 
-`tky build .`、`tky run .`、`tky emit-c . out.c` で使うパッケージは、`tky.mod` にモジュールルートからの相対パスで指定します。
+`tky build .`、`tky run .`、`tky lang c emit . out.c` で使うパッケージは、`tky.mod` にモジュールルートからの相対パスで指定します。
 
 ```tky
 default_main "cmd/server"
@@ -188,4 +188,4 @@ tky build --target wasm-cm --emit-wit .
 Linux でホスト向けにビルド・テストするときは、最終リンクに mold を使います。Nix 以外では `ld.mold` を PATH に追加するか、`CC="clang -fuse-ld=lld"` などでリンカーを指定してください。macOS では Apple の既定リンカーを使います。
 
 > [!TIP]
-> 全 CLI サブコマンド（`ide`、`bench`、`info`、`explain`、`coverage`、`doc`、`work`、`db`、`cf`、`tkyx`）は [`.tkyx` スクリプトと CLI リファレンス](tkyx-scripts.md) にまとめています。
+> 全 CLI サブコマンド（`ide`、`bench`、`info`、`explain`、`coverage`、`doc`、`work`、`db`、`platform cf`、`app`、`lang`、`sign`、`tkyx`）は [`.tkyx` スクリプトと CLI リファレンス](tkyx-scripts.md) にまとめています。

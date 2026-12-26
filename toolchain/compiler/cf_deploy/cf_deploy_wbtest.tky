@@ -1,58 +1,68 @@
--- Whitebox tests for withManagedWorkerdCluster via Effect Layer DI (@platform.CommandExecutor)
+-- Whitebox tests for dev_server.tky internal helpers (@cf_deploy)
 
-layer MockWorkerdOkExecutor : @platform.CommandExecutor = {
-  run = \_cmd _args -> 0,
-  capture = \_cmd _args -> @platform.CommandOutput { exitCode = 0, stdout = "", stderr = "" }
-}
+test "sanitizeWorkerName normalizes uppercase, underscores, and leading/trailing dashes" =
+  let _ = @test.assertEq (sanitizeWorkerName "My_Worker_App") "my-worker-app"
+  let _ = @test.assertEq (sanitizeWorkerName "--Demo__1--") "demo-1"
+  @test.assertEq (sanitizeWorkerName "___") "tky-worker"
 
-layer MockWorkerdFailExecutor : @platform.CommandExecutor = {
-  run = \cmd _args -> if cmd == "workerd" then 1 else 0,
-  capture = \_cmd _args -> @platform.CommandOutput { exitCode = 0, stdout = "", stderr = "" }
-}
+test "defaultCfDevOptions uses loopback host and .cloudflare/state" =
+  let opts = defaultCfDevOptions "/tmp/app"
+  let _ = @test.assertEq opts.host "127.0.0.1"
+  let _ = @test.assertEq opts.stateDir ".cloudflare/state"
+  let _ = @test.assertTrue opts.watch
+  match opts.port with
+    | @option.None -> ()
+    | @option.Some _ -> @test.assertTrue false
 
-test "withManagedWorkerdCluster manages lifecycle via @platform.CommandExecutor Layer and cleans up on failure" =
-  let bR2 = @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindR2, bindingName = "ASSETS", resourceName = "assets", targetService = "", className = "", required = true }
-  let w = ExtractedResourceGraph {
-    workerName = "app", sourceFile = "app.tky",
-    bindings = @array.fromList [bR2],
+test "snapshotTkyTree detects .tky modifications and ignores _build and .cloudflare" =
+  let diag =
+    (
+      let dir = @fs.mkdtemp "/tmp/tky-cf-snap-XXXXXX"
+      let _ = @fs.mkdirAll (dir ++ "/_build/cf/dev")
+      let _ = @fs.mkdirAll (dir ++ "/.cloudflare/state")
+      let _ = @fs.writeFile (dir ++ "/main.tky") "pub fn main () = 0\n"
+      let s1 =
+        (snapshotTkyTree dir)
+          |> catch | CfDeployError { kind = _, target = _, message } -> raise (IoError { message = message })
+      let _ = @fs.writeFile (dir ++ "/_build/cf/dev/ignored.tky") "ignored"
+      let _ = @fs.writeFile (dir ++ "/.cloudflare/state/ignored.tky") "ignored"
+      let s2 =
+        (snapshotTkyTree dir)
+          |> catch | CfDeployError { kind = _, target = _, message } -> raise (IoError { message = message })
+      let _ = @fs.writeFile (dir ++ "/main.tky") "pub fn main () = 12345\n"
+      let s3 =
+        (snapshotTkyTree dir)
+          |> catch | CfDeployError { kind = _, target = _, message } -> raise (IoError { message = message })
+      let _ = @fs.removeAll dir
+      if s1 != s2 then "snapshot changed on ignored directory writes"
+      else if s1 == s3 then "snapshot failed to detect main.tky update"
+      else ""
+    )
+      |> catch | IoError { message } -> message
+  @test.assertEq diag ""
+
+test "renderDevWorkerConfigJson handles kv, ai singleton, rate-limit, and exports" =
+  let g = ExtractedResourceGraph {
+    workerName = "Api_Svc",
+    sourceFile = "main.tky",
+    bindings = @array.fromList [
+      @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindKv, bindingName = "KV", resourceName = "drop-me", targetService = "", className = "", required = true },
+      @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindRateLimit, bindingName = "RL", resourceName = "not-digits", targetService = "", className = "", required = true },
+      @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindWorkflow, bindingName = "WF", resourceName = "job-wf", targetService = "", className = "JobWf", required = true }
+    ],
     requiredSecrets = @array.empty (),
     serviceTargets = @array.empty (),
-    routes = @array.empty (), crons = @array.empty (),
-    durableObjectClasses = @array.empty (), workflows = @array.empty (),
+    routes = @array.empty (),
+    crons = @array.empty (),
+    durableObjectClasses = @array.empty (),
+    workflows = @array.fromList ["job-wf"],
     d1Migrations = @array.empty (),
     hasFetch = true, hasScheduled = false, hasQueue = false
   }
-  let assigns = @array.fromList [
-    WorkerSocketAssignment {
-      workerName = "app", modulePath = "./app.mjs", wasmPath = "./app.wasm",
-      compatibilityDate = "2026-12-01",
-      socket = @cloudflare.SocketHttp "127.0.0.1" 8790,
-      healthProbe = @cloudflare.HealthProbeSpec { path = "/health", intervalMs = 1000, timeoutMs = 500 }
-    }
-  ]
-  let planOpt =
-    (@option.Some (planMultiCluster "managed" (@array.fromList [w]) assigns (@map.empty ()) (@cloudflare.defaultLocalEndpoints "/tmp/cf" 9001) @cloudflare.CfWasmJspi "/tmp/workerd.capnp"))
-      |> catch | CfDeployError { kind = _, target = _, message = _ } -> @option.None
-  match planOpt with
-    | @option.None -> @test.assertTrue false
-    | @option.Some plan ->
-      let okVal =
-        (withManagedWorkerdCluster plan (\st ->
-          let @cloudflare.WorkerdClusterStatus { clusterName = _, state = _, rustfsRunning = _, workerdRunning = _, activeProcessCount, logs = _ } = st
-          @str.contains (clusterStatusJson st) "Healthy"
-            && activeProcessCount == 2
-            && @array.len (clusterLogs st) >= 3
-        ))
-          |> Effect.provide MockWorkerdOkExecutor
-          |> catch | CfDeployError { kind = _, target = _, message = _ } -> false
-      let _ = @test.assertTrue okVal
-      let failClean =
-        (
-          let _ = withManagedWorkerdCluster plan (\_st -> true)
-          false
-        )
-          |> Effect.provide MockWorkerdFailExecutor
-          |> catch
-            | CfDeployError { kind, target = _, message = _ } ->
-              cfDeployErrorKindName kind == "workerd_lifecycle_error"
-      @test.assertTrue failClean
+  let cfg = renderDevWorkerConfigJson g "2026-12-01"
+  let _ = @test.assertTrue (@str.contains cfg "\"name\":\"api-svc\"")
+  let _ = @test.assertTrue (@str.contains cfg "\"entrypoint\":\"./entry.mjs\"")
+  let _ = @test.assertTrue (@str.contains cfg "\"KV\":{\"type\":\"kv\"}")
+  let _ = @test.assertTrue (not (@str.contains cfg "drop-me"))
+  let _ = @test.assertTrue (@str.contains cfg "\"namespace\":\"1001\"")
+  @test.assertTrue (@str.contains cfg "\"JobWf\":{\"name\":\"job-wf\",\"type\":\"workflow\"}")

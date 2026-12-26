@@ -106,7 +106,7 @@ PASS: tky.wasm compiled & executed multi-package project via Wasmtime with guest
 - **Closed anonymous records, `@quote`, and `comptime`**: Structural closed anonymous records (`{ id = u.id, name = u.name }`), expected-type pure `@quote.Expr` auto-quoting with static-skeleton and capture-slot separation, and mandatory `comptime` folding for typed `@sql` queries and VDOM-free Signal `TemplatePlan` views in `@ui`.
 - **Native C11 and two Wasm targets**. Use `wasm-jspi` for synchronous functions and JSPI effects on Node.js 26, or `wasm-cm` for components on upstream Wasmtime. The `web` profile bundles Effect 4.1.5 with Rolldown. The compiler emits Core Wasm internally for check plugins.
 - **Multi-language foreign ABIs**: Supports `foreign c`, `rust`, `ts` (embedded capability-sandboxed TypeScript runtime), `swift`, `kotlin`, and `go` (single unified `c-archive` plus `--emit-go`) with zero-copy `IBSL v1` `Slab` buffers. Optional native bridges link selectively only when imported.
-- **Unified tooling and compatibility**: Ships `tky check [--fix]` (no separate `lint` subcommand), single-file `tkyx` scripts, `tky prove`, `tky cf` with local multi-cluster `workerd`, declarative `tky db` migrations, `tky ide` / `tky info` / `tky explain` / `tky lsp`, and the [compatibility matrix](docs/COMPATIBILITY.md).
+- **Unified tooling and compatibility**: Ships `tky check [--fix]` (no separate `lint` subcommand), single-file `tkyx` scripts, `tky prove`, `tky platform cf` with local `workerd` planning, declarative `tky db` migrations, `tky ide` / `tky info` / `tky explain` / `tky lsp`, and the [compatibility matrix](docs/COMPATIBILITY.md).
 
 ## Prerequisites
 
@@ -158,7 +158,7 @@ Run `nix build .#bridges --out-link toolchain/_build/bridges` to prepare the hos
 
 ### `tky`
 
-Core compiler, verifier, formatter, and build CLI. Run `tky build`, `tky run`, `tky check [--fix]`, `tky fmt`, `tky test`, `tky prove`, `tky lsp`, `tky emit-c`, `tky package`, `tky dev`, `tky go-archive --emit-go`, or `tky --schema` for the JSON CLI schema.
+Core compiler, verifier, formatter, and build CLI. Run `tky build`, `tky run`, `tky check [--fix]`, `tky fmt`, `tky test`, `tky prove`, `tky lsp`, `tky lang c emit`, `tky lang go archive --emit-go`, `tky app build|dev`, `tky doc build|dev`, `tky sign keygen|certify|artifact|verify|revoke`, or `tky --schema` for the JSON CLI schema.
 
 ```bash
 tky build --backend c .
@@ -181,12 +181,12 @@ Single-file script and tool runner using `#!/usr/bin/env tkyx` and `---` frontma
 tkyx --help
 ```
 
-### `tky cf`
+### `tky platform cf`
 
-Declarative Cloudflare Workers deployment and local multi-cluster `workerd` orchestration (`dev`, `deploy`, `preview`, `rollback`, `tail`, `resources`).
+Declarative Cloudflare Workers Build Output v1 bundling, local `workerd` planning, and static resource-graph extraction (`build`, `dev`, `resources`). Deploy or verify prebuilt bundles externally with `cf deploy --prebuilt`, `cf previews deploy --prebuilt`, or `cf workers check --prebuilt`.
 
 ```bash
-tky cf dev --cluster local
+tky platform cf dev --cluster local
 ```
 
 ### `tky db`
@@ -199,7 +199,7 @@ tky db migrate lint --dialect sqlite --migrations-dir migrations
 
 ### `tky ide`
 
-Semantic code intelligence commands (`tky ide`, `tky info`, `tky explain`, `tky doc`, `tky coverage`, `tky bench`, `tky work`, `tky tree`, `tky metadata`).
+Semantic code intelligence and workspace commands (`tky ide`, `tky info`, `tky explain`, `tky doc build|dev`, `tky coverage`, `tky bench`, `tky work init|use|sync|tree|metadata`, `tky app build|dev|manifest|targets|icons|ota`, `tky lang c emit|go archive`, `tky sign keygen|certify|artifact|verify|revoke`).
 
 ```bash
 tky ide --help

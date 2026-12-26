@@ -21,7 +21,7 @@ The serializer escapes attributes and metadata, emits policies before resources,
 
 All three modes use `std/ui_web` for the HTML document, theme assets, CSP and cache policy. The host chooses the body and the delivery method.
 
-- **SPA**. `tky package --target web` uses [the app bundler](../../compiler/app_cli/web_bundler.tky) to write one HTML page and a web manifest. The external scripts load the Wasm application into `#tky-app`. The default policy permits Wasm compilation. The theme script runs before the theme and application stylesheets. The default application stylesheet uses `--bg` and `--fg`.
+- **SPA**. `tky app build --target web` uses [the app bundler](../../compiler/app_cli/web_bundler.tky) to write one HTML page and a web manifest. The external scripts load the Wasm application into `#tky-app`. The default policy permits Wasm compilation. The theme script runs before the theme and application stylesheets. The default application stylesheet uses `--bg` and `--fg`.
 - **SSR and SSG**. [Cloudflare handlers](../cloudflare/http.tky) render a page for a request or return a static response. [Docgen](../../compiler/docgen/routes.md) exports one page per route and can activate islands on those pages. A future static exporter could use `std/http` route definitions with the same document API.
 
 Deploy the SPA bundle with its `_headers` file. On other hosts, apply the same rules to the response headers. Revalidate the entry page and manifest on each request. Cache the fingerprinted scripts, stylesheets, Wasm files, icons and other assets for one year.

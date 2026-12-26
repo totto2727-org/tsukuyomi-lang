@@ -25,7 +25,7 @@ Use `docRoutePaths` to list the module index, package documents, interfaces, JSO
 ## Write a static reference
 
 ```sh
-tky doc --html --include-std --package std/ --url-format clean --mount-prefix /reference/v1 --out ../docs/site/_site/reference/v1 .
+tky doc build --html --include-std --package std/ --url-format clean --mount-prefix /reference/v1 --out ../docs/site/_site/reference/v1 .
 ```
 
 The mount prefix sets the public URL. The output directory sets the destination on disk. For a host that serves the guide at the site root, the package `std/ui` has these paths.
@@ -42,7 +42,7 @@ For integrated guide builds, add `--search-island` to enable the guide link and 
 ## Preview a generated site
 
 ```sh
-tky -j 4 doc --serve --bind 127.0.0.1 --port 3000 --out _build/doc .
+tky -j 4 doc dev --bind 127.0.0.1 --port 3000 --out _build/doc .
 ```
 
 The native compiler prints the URL after it binds the listener. Press Ctrl+C to stop the server.

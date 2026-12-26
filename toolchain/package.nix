@@ -171,7 +171,9 @@ let
       ${buildEnv}
       mkdir -p "$stage_dir/bin"
 
-      "${stageA}/bin/tky" build --no-cache --backend c --release "$PWD/cmd/tky" -o "$stage_dir/bin/tky.tmp"
+      "${stageA}/bin/tky" build --no-cache --backend c "$PWD/cmd/tky" -o "$stage_dir/bin/tky-boot"
+      "$stage_dir/bin/tky-boot" build --no-cache --backend c --release "$PWD/cmd/tky" -o "$stage_dir/bin/tky.tmp"
+      rm "$stage_dir/bin/tky-boot"
       mv "$stage_dir/bin/tky.tmp" "$stage_dir/bin/tky"
 
       "$stage_dir/bin/tky" build --no-cache --backend c --release "$PWD/cmd/tkyx" -o "$stage_dir/bin/tkyx"
@@ -202,19 +204,20 @@ let
       runHook preBuild
 
       ${buildEnv}
-      mkdir -p "$stage_dir/stageB" "$stage_dir/stageC"
+      mkdir -p "$stage_dir/stageB" "$stage_dir/stageC" "$stage_dir/stageD"
 
-      "${stageA}/bin/tky" build --no-cache --backend c --release "$PWD/cmd/tky" -o "$stage_dir/stageB/tky"
+      "${stageA}/bin/tky" build --no-cache --backend c "$PWD/cmd/tky" -o "$stage_dir/stageB/tky"
       "$stage_dir/stageB/tky" build --no-cache --backend c --release "$PWD/cmd/tky" -o "$stage_dir/stageC/tky"
-      "$stage_dir/stageB/tky" emit-c "$PWD/cmd/tky" "$stage_dir/stageB.c"
+      "$stage_dir/stageC/tky" build --no-cache --backend c --release "$PWD/cmd/tky" -o "$stage_dir/stageD/tky"
       "$stage_dir/stageC/tky" emit-c "$PWD/cmd/tky" "$stage_dir/stageC.c"
+      "$stage_dir/stageD/tky" emit-c "$PWD/cmd/tky" "$stage_dir/stageD.c"
       for suffix in .c /tky; do
-        b="$stage_dir/stageB$suffix"
         c="$stage_dir/stageC$suffix"
-        test -s "$b"
-        test "$(sha256sum < "$b")" = "$(sha256sum < "$c")"
-        cmp "$b" "$c"
-        sha256sum "$b" "$c" | tee -a "$stage_dir/fixed-point.sha256"
+        d="$stage_dir/stageD$suffix"
+        test -s "$c"
+        test "$(sha256sum < "$c")" = "$(sha256sum < "$d")"
+        cmp "$c" "$d"
+        sha256sum "$c" "$d" | tee -a "$stage_dir/fixed-point.sha256"
       done
 
       runHook postBuild

@@ -1,6 +1,6 @@
 ---
 title: ".tkyx スクリプトと CLI リファレンス"
-description: "単一ファイルスクリプト .tkyx の書き方と、tky の全サブコマンド (check --fix, --timings, ide, bench, info, explain, coverage, doc, work, db, cf, tkyx)。"
+description: "単一ファイルスクリプト .tkyx の書き方と、tky の全 24 サブコマンド (check --fix, doc, work, db, platform cf, app, lang, sign, tkyx)。"
 section: "ターゲット & 実行環境"
 order: 11
 slug: "tkyx-scripts"
@@ -88,22 +88,29 @@ tky prove --no-sync .             # CI 向け読み取り専用チェック（--
 
 ## 全サブコマンド一覧 {#all-commands}
 
+`tky` CLI は次の 24 トップレベルコマンドに整理されています（コア開発コマンド `new`・`init`・`build`・`run`・`check`・`fmt`・`test`・`prove`・`fsl` を含む）。
+
 | コマンド | 主な用途・よく使うフラグ |
 | --- | --- |
+| `new` / `init` | 新規プロジェクト作成・既存ディレクトリ初期化（`--app`, `--lib`, `--ui`, `--webext`） |
+| `build` / `run` / `fmt` | ビルド（C11 / `wasm-jspi` / `wasm-cm`）・実行・整形（`--check`） |
 | `check` | 型・Effect・整形・lint・プラグイン一括検査（`--fix`, `--no-fmt`, `--no-lint`, `--no-plugins`, `--timings`） |
-| `ide` | 定義参照・リネーム・検索（`peek-def`, `find-references`, `hover`, `rename --apply`, `outline`, `doc`, `workspace-symbols`, `analyze`, `codelens`, `gen-symbols`） |
+| `test` / `prove` / `fsl` | 単体 / E2E / 制約テスト、契約・`*.fsl` 検証、`fsl init|sync|test sync` |
+| `doc` | 静的 HTML / `.tkyi` / JSON API ドキュメント生成と配信（`build`, `dev`; `--html`, `-o <dir>`, `-p <pkg>`, `--port`） |
 | `bench` | ベンチマーク実行と比較（`--release`, `--save-baseline`, `--baseline`, `--build-only`） |
+| `coverage` | カバレッジ集計と出力（`analyze`, `report --format text|html|lcov|json`, `clean`） |
+| `ide` | 定義参照・リネーム・検索（`peek-def`, `find-references`, `hover`, `rename --apply`, `outline`, `doc`, `workspace-symbols`, `analyze`, `codelens`, `gen-symbols`） |
 | `info` | `.tkyi` パッケージインタフェース出力とターゲット差分（`--target`, `--diff-target`, `--include-std`, `--write`） |
 | `explain` | 診断コードや属性の解説（`explain list`, `explain TKY-TYPE-007`, `explain --attribute @fiber_local`） |
-| `coverage` | カバレッジ集計と出力（`analyze`, `report --format text|html|lcov|json`, `clean`） |
-| `doc` | 静的 HTML / `.tkyi` / JSON API ドキュメント生成（`--html`, `-o <dir>`, `-p <pkg>`, `--serve`, `--port`） |
-| `work` | マルチメンバーワークスペース `tky.work` 管理（`init`, `use`, `sync`） |
+| `lsp` | Language Server Protocol stdio サーバー起動 |
+| `work` | マルチメンバーワークスペース `tky.work`・依存管理（`init`, `use`, `sync`, `tree`, `metadata`） |
+| `clean` | ビルド＆グローバルキャッシュ整理（`--prune`） |
 | `db` | 宣言的 SQL スキーマ・チェックサム付きマイグレーション（`schema inspect|diff|apply`, `migrate diff|lint|apply|status`） |
-| `cf` | Cloudflare Workers / ローカル `workerd` 計画（`dev`, `deploy`, `preview`, `rollback`, `tail`, `resources`, `workerd`） |
-| `tree` / `metadata` / `clean` | 依存ツリー・メタデータ JSON・ビルド＆グローバルキャッシュ整理（`--prune`） |
-| `app` / `dev` / `package` | マルチターゲットアプリ開発・配布・`keygen`/`certify`/`sign`/`verify`/`revoke`/`ota`/`icons` |
-| `go-archive` | Go 統合アーカイブおよび `--emit-go` 逆バインディング計画 |
-| `shell-completion` / `lsp` | シェル補完生成（`bash`/`zsh`/`fish`/`pwsh`/`elvish`）と Language Server 起動 |
+| `platform` | Cloudflare Workers Build Output v1・ローカル `workerd`・リソースグラフ（`cf build`, `cf dev`, `cf resources`）。配備・検証は外部 `cf deploy --prebuilt` / `cf previews deploy --prebuilt` / `cf workers check --prebuilt` を使用 |
+| `app` | マルチターゲットアプリ開発・配布・アイコン・OTA（`build`, `dev`, `manifest`, `targets`, `icons`, `ota`） |
+| `lang` | 言語別出力・Go 統合アーカイブ（`c emit`, `go archive`） |
+| `sign` | 署名鍵・証明書・アーティファクト署名・検証・失効（`keygen`, `certify`, `artifact`, `verify`, `revoke`） |
+| `shell-completion` | シェル補完生成（`bash`/`zsh`/`fish`/`pwsh`/`elvish`） |
 
 ## よく使う応用コマンド例 {#cli-examples}
 
@@ -116,7 +123,8 @@ tky explain --attribute @fiber_local
 tky ide rename --symbol oldName --new-name newName --apply .
 
 # API ドキュメント HTML 生成とローカルプレビュー
-tky doc --html -o _build/doc --serve .
+tky doc build --html -o _build/doc .
+tky doc dev -o _build/doc .
 
 # SQL スキーマ差分とマイグレーション整合性検査
 tky db schema diff --baseline v1.sql --to v2.sql

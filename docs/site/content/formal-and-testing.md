@@ -1,6 +1,6 @@
 ---
 title: "形式検証 (tky prove)・テスト"
-description: "5 ステップ開発ワークフロー、todo プレースホルダ、.tky→*.fsl 同期 (TKY-FSL-001)、fslc 検証、tky test --gen、最小スコープ co-location、tky doc --html のインライン SVG 状態図。"
+description: "5 ステップ開発ワークフロー、todo プレースホルダ、.tky→*.fsl 同期 (TKY-FSL-001)、fslc 検証、tky test --gen、最小スコープ co-location、tky doc build --html のインライン SVG 状態図。"
 section: "検証 & エコシステム"
 order: 12
 slug: "formal-and-testing"
@@ -154,12 +154,13 @@ my_pkg/
 └── order_test.tky                   # 単体・tky test --gen・PBT・oracle テスト
 ```
 
-## `tky doc --html` とインライン SVG 状態図 {#doc-diagrams}
+## `tky doc build` / `tky doc dev` とインライン SVG 状態図 {#doc-diagrams}
 
-`*.fsl` を含むパッケージに対して `tky doc --html` を実行すると、3 カラム HTML API リファレンス内に状態遷移図がインライン `<svg>` として埋め込まれ、Mermaid および元 FSL ソースを `<details>` で展開できます。
+`*.fsl` を含むパッケージに対して `tky doc build --html` を実行すると、3 カラム HTML API リファレンス内に状態遷移図がインライン `<svg>` として埋め込まれ、Mermaid および元 FSL ソースを `<details>` で展開できます。
 
 ```sh
-tky doc --html -o _build/doc --serve .
+tky doc build --html -o _build/doc .
+tky doc dev -o _build/doc .
 ```
 
 生成済み `std/` の API と `*.fsl` 図面は [`std/` API & `*.fsl` リファレンス](./api/index.html) から閲覧できます。

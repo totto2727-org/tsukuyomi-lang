@@ -50,6 +50,30 @@ pub(all) record SignedPackageResult {
   message : String
 }
 
+pub(all) record SignArtifactRequest {
+  artifactId : String,
+  artifactName : String,
+  artifactKind : String,
+  version : String,
+  build : Int,
+  payloadSha256 : String,
+  payloadSize : Int,
+  releaseSecretPath : String,
+  certPath : String,
+  signedAtUnix : Int,
+  outSigPath : String
+}
+
+pub(all) record SignedArtifactResult {
+  ok : Bool,
+  sigPath : String,
+  sigJson : String,
+  sigSha256 : String,
+  payloadSha256 : String,
+  keyId : String,
+  message : String
+}
+
 pub(all) record RevokeRequest {
   rootSecretPath : String,
   previousListPath : String,
@@ -130,6 +154,9 @@ fn sgCtxRevocations () = "tky-revocations-v1"
 
 fn sgCtxPackage : Unit -> String
 fn sgCtxPackage () = "tky-package-v1"
+
+fn sgCtxArtifact : Unit -> String
+fn sgCtxArtifact () = "tky-artifact-v1"
 
 fn sgCtxUpdateManifest : Unit -> String
 fn sgCtxUpdateManifest () = "tky-updater-manifest"
@@ -897,6 +924,208 @@ pub fn verifySignedPackage store rawPkgJson expectedAppId nowUnix =
         )
   )
 
+pub fn signArtifact : SignArtifactRequest -> SignedArtifactResult ! [IoError] with { Fs, Env, Proc, Clock }
+pub fn signArtifact req =
+  let normPayloadSha = toLowerAscii (@str.trim req.payloadSha256)
+  if not (isHexStringOfLen normPayloadSha 64) then
+    SignedArtifactResult { ok = false, sigPath = req.outSigPath, sigJson = "", sigSha256 = "", payloadSha256 = "", keyId = "", message = "payload SHA-256 must be exactly 64 hex characters" }
+  else if req.payloadSize < 0 then
+    SignedArtifactResult { ok = false, sigPath = req.outSigPath, sigJson = "", sigSha256 = "", payloadSha256 = "", keyId = "", message = "payload size must be non-negative" }
+  else (
+    let (okR, relSeed, errR) = sgReadKeyBytes32 req.releaseSecretPath "release secret key"
+    if not okR then
+      SignedArtifactResult { ok = false, sigPath = req.outSigPath, sigJson = "", sigSha256 = "", payloadSha256 = "", keyId = "", message = errR }
+    else if not (@fs.exists req.certPath) then
+      SignedArtifactResult { ok = false, sigPath = req.outSigPath, sigJson = "", sigSha256 = "", payloadSha256 = "", keyId = "", message = "certificate not found: " ++ req.certPath }
+    else (
+      let certStr = @fs.readFile req.certPath
+      let certEnv = sgParseEnvelope certStr
+      if not certEnv.ok then
+        SignedArtifactResult { ok = false, sigPath = req.outSigPath, sigJson = "", sigSha256 = "", payloadSha256 = "", keyId = "", message = certEnv.message }
+      else (
+        let certBody = sgParseCertBody certEnv.bodyJson
+        if not certBody.ok then
+          SignedArtifactResult { ok = false, sigPath = req.outSigPath, sigJson = "", sigSha256 = "", payloadSha256 = "", keyId = "", message = certBody.message }
+        else (
+          let (okO, opensslBin, errO) = findEd25519OpenSsl ()
+          if not okO then
+            SignedArtifactResult { ok = false, sigPath = req.outSigPath, sigJson = "", sigSha256 = "", payloadSha256 = "", keyId = "", message = errO }
+          else (
+            let (okP, relPubRaw, errP) = sgDerivePubFromSeed opensslBin relSeed
+            if not okP then
+              SignedArtifactResult { ok = false, sigPath = req.outSigPath, sigJson = "", sigSha256 = "", payloadSha256 = "", keyId = "", message = errP }
+            else (
+              let relKeyId = sha256ShortHex relPubRaw 16
+              if relKeyId != certBody.keyId then
+                SignedArtifactResult { ok = false, sigPath = req.outSigPath, sigJson = "", sigSha256 = "", payloadSha256 = "", keyId = "", message = "release key does not match certificate key" }
+              else if not (sgAnyAppMatches certBody.apps 0 (@array.len certBody.apps) req.artifactId) then
+                SignedArtifactResult { ok = false, sigPath = req.outSigPath, sigJson = "", sigSha256 = "", payloadSha256 = "", keyId = "", message = "certificate does not cover artifactId '" ++ req.artifactId ++ "'" }
+              else if req.signedAtUnix < certBody.notBefore || req.signedAtUnix > certBody.notAfter then
+                SignedArtifactResult { ok = false, sigPath = req.outSigPath, sigJson = "", sigSha256 = "", payloadSha256 = "", keyId = "", message = "certificate is not valid at signedAt timestamp" }
+              else (
+                let headerObj = @json.JObj [
+                  ("format", @json.JInt 1),
+                  ("kind", @json.JStr "artifact"),
+                  ("appId", @json.JStr req.artifactId),
+                  ("appName", @json.JStr req.artifactName),
+                  ("artifactKind", @json.JStr req.artifactKind),
+                  ("version", @json.JStr req.version),
+                  ("build", @json.JInt req.build),
+                  ("signedAt", @json.JInt req.signedAtUnix),
+                  ("payloadSha256", @json.JStr normPayloadSha),
+                  ("payloadSize", @json.JInt req.payloadSize)
+                ]
+                let headerJson = @json.stringify headerObj
+                let (okSig, sigB64, errSig) = sgSignRaw relSeed (sgCtxArtifact ()) headerJson
+                if not okSig then
+                  SignedArtifactResult { ok = false, sigPath = req.outSigPath, sigJson = "", sigSha256 = "", payloadSha256 = "", keyId = "", message = errSig }
+                else (
+                  let certParsed =
+                    match @json.parse certStr with
+                      | @json.JOk cv -> cv
+                      | @json.JErr _ -> @json.JNull
+                  let sigObj = @json.JObj [
+                    ("format", @json.JInt 1),
+                    ("kind", @json.JStr "artifact"),
+                    ("certificate", certParsed),
+                    ("header", @json.JStr (base64Encode headerJson)),
+                    ("keyId", @json.JStr relKeyId),
+                    ("signature", @json.JStr sigB64),
+                    ("payloadSha256", @json.JStr normPayloadSha),
+                    ("payloadSize", @json.JInt req.payloadSize)
+                  ]
+                  let sigJson = @json.stringify sigObj
+                  let sigSha = sha256Hex sigJson
+                  let _ = if @str.len req.outSigPath > 0 then sgWriteFileWithParent req.outSigPath sigJson else ()
+                  SignedArtifactResult {
+                    ok = true,
+                    sigPath = req.outSigPath,
+                    sigJson = sigJson,
+                    sigSha256 = sigSha,
+                    payloadSha256 = normPayloadSha,
+                    keyId = relKeyId,
+                    message = ""
+                  }
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+
+pub fn verifySignedArtifact : TrustStore -> String -> String -> String -> Int -> VerifyResult ! [IoError] with { Fs, Env, Proc, Clock }
+pub fn verifySignedArtifact store rawSigJson expectedAppId actualPayloadSha256 nowUnix =
+  let normActualSha = toLowerAscii (@str.trim actualPayloadSha256)
+  if not (isHexStringOfLen normActualSha 64) then
+    sgVerifyFail "actual payload SHA-256 must be exactly 64 hex characters"
+  else (
+    let trimmed = @str.trim rawSigJson
+    let canonicalSigSha =
+      match @json.parse trimmed with
+        | @json.JErr _ -> sha256Hex trimmed
+        | @json.JOk obj ->
+          let cert = @json.objGet obj "certificate"
+          let envelope = @json.JObj [
+            ("body", @json.objGet cert "body"),
+            ("signer", @json.JStr (toLowerAscii (@json.objGetStr cert "signer" ""))),
+            ("signature", @json.objGet cert "signature")
+          ]
+          sha256Hex (@json.stringify (@json.JObj [
+            ("format", @json.objGet obj "format"),
+            ("kind", @json.objGet obj "kind"),
+            ("certificate", envelope),
+            ("header", @json.objGet obj "header"),
+            ("keyId", @json.JStr (toLowerAscii (@json.objGetStr obj "keyId" ""))),
+            ("signature", @json.objGet obj "signature"),
+            ("payloadSha256", @json.JStr (toLowerAscii (@json.objGetStr obj "payloadSha256" ""))),
+            ("payloadSize", @json.objGet obj "payloadSize")
+          ]))
+    if @set.has store.revokedPackages canonicalSigSha then
+      sgVerifyFail ("artifact signature is revoked: " ++ canonicalSigSha)
+    else if @set.has store.revokedPackages normActualSha then
+      sgVerifyFail ("artifact payload is revoked: " ++ normActualSha)
+    else (
+      match @json.parse trimmed with
+        | @json.JErr eMsg -> sgVerifyFail ("invalid artifact signature JSON: " ++ eMsg)
+        | @json.JOk sigRoot ->
+          let fmt = @json.objGetInt sigRoot "format" 0
+          let envKind = @json.objGetStr sigRoot "kind" ""
+          if fmt != 1 then sgVerifyFail "unsupported artifact signature format"
+          else if envKind != "artifact" then sgVerifyFail "unsupported signature kind (expected artifact)"
+          else (
+            let certJsonStr = @json.stringify (@json.objGet sigRoot "certificate")
+            let (okCert, certBodyJson, rootSigner, errCert) = sgVerifyEnvelopeWithRoots certJsonStr (sgCtxCertificate ()) store.roots
+            if not okCert then sgVerifyFail ("certificate rejected: " ++ errCert)
+            else if @set.has store.revokedKeys rootSigner then sgVerifyFail "root key is revoked"
+            else (
+              let cert = sgParseCertBody certBodyJson
+              if not cert.ok then sgVerifyFail cert.message
+              else if @set.has store.revokedKeys cert.keyId then
+                sgVerifyFail ("release key is revoked: " ++ cert.keyId)
+              else if nowUnix < cert.notBefore || nowUnix > cert.notAfter then
+                sgVerifyFail "certificate has expired or is not yet valid"
+              else (
+                let claimedKeyId = toLowerAscii (@json.objGetStr sigRoot "keyId" "")
+                if claimedKeyId != cert.keyId then
+                  sgVerifyFail "artifact keyId does not match certified key"
+                else (
+                  let headerB64 = @json.objGetStr sigRoot "header" ""
+                  let sigB64 = @json.objGetStr sigRoot "signature" ""
+                  let (okH, headerJson, errH) = base64Decode headerB64
+                  if not okH then sgVerifyFail ("invalid artifact header base64: " ++ errH)
+                  else (
+                    let (okSig, errSig) = sgVerifyRaw cert.keyRaw (sgCtxArtifact ()) headerJson sigB64
+                    if not okSig then sgVerifyFail ("artifact signature rejected: " ++ errSig)
+                    else (
+                      match @json.parse headerJson with
+                        | @json.JErr eMsg -> sgVerifyFail ("invalid artifact header JSON: " ++ eMsg)
+                        | @json.JOk hdr ->
+                          let hdrFmt = @json.objGetInt hdr "format" 0
+                          let hdrKind = @json.objGetStr hdr "kind" ""
+                          let appId = @json.objGetStr hdr "appId" ""
+                          let appName = @json.objGetStr hdr "appName" ""
+                          let version = @json.objGetStr hdr "version" ""
+                          let build = @json.objGetInt hdr "build" 0
+                          let signedAt = @json.objGetInt hdr "signedAt" (-1)
+                          let hdrPayloadSha = toLowerAscii (@json.objGetStr hdr "payloadSha256" "")
+                          let outerPayloadSha = toLowerAscii (@json.objGetStr sigRoot "payloadSha256" "")
+                          if hdrFmt != 1 then
+                            sgVerifyFail "unsupported artifact header format"
+                          else if hdrKind != "artifact" then
+                            sgVerifyFail "unsupported artifact header kind"
+                          else if signedAt < cert.notBefore || signedAt > cert.notAfter then
+                            sgVerifyFail "artifact signedAt is outside certificate validity window"
+                          else if @str.len expectedAppId > 0 && appId != expectedAppId then
+                            sgVerifyFail ("artifact appId '" ++ appId ++ "' does not match expected '" ++ expectedAppId ++ "'")
+                          else if not (sgAnyAppMatches cert.apps 0 (@array.len cert.apps) appId) then
+                            sgVerifyFail ("certificate does not allow appId '" ++ appId ++ "'")
+                          else if hdrPayloadSha != normActualSha then
+                            sgVerifyFail "artifact payload SHA-256 mismatch (tampered payload)"
+                          else if @str.len outerPayloadSha > 0 && outerPayloadSha != normActualSha then
+                            sgVerifyFail "artifact envelope payload SHA-256 mismatch"
+                          else
+                            VerifyResult {
+                              ok = true,
+                              appId = appId,
+                              appName = appName,
+                              version = version,
+                              build = build,
+                              keyId = cert.keyId,
+                              packageSha256 = canonicalSigSha,
+                              payload = "",
+                              message = ""
+                            }
+                    )
+                  )
+                )
+              )
+            )
+          )
+    )
+  )
+
 fn sgAssetsToJsonObj : Array UpdateAsset -> Int -> Int -> MutableArray (String, @json.Json) -> @json.Json with { Mut }
 fn sgAssetsToJsonObj assets i n acc =
   if i < 0 || i >= n || i >= @array.len assets then @json.JObj (@mutableArray.toList acc)
@@ -933,7 +1162,7 @@ pub fn generateUpdateManifest req =
             ])
           else ()
         @json.stringify (@json.JObj (@mutableArray.toList fields)))
-    let _ = if @str.len req.outManifestPath > 0 then sgWriteFileWithParent req.outManifestPath (manifestJson ++ "\n") else ()
+    let _ = if @str.len req.outManifestPath > 0 then sgWriteFileWithParent req.outManifestPath manifestJson else ()
     if @str.len req.signingSecretPath == 0 then
       UpdateManifestResult { ok = true, manifestPath = req.outManifestPath, sigPath = "", manifestJson = manifestJson, signatureB64 = "", message = "" }
     else (
@@ -945,7 +1174,7 @@ pub fn generateUpdateManifest req =
         if not okS then
           UpdateManifestResult { ok = false, manifestPath = req.outManifestPath, sigPath = "", manifestJson = manifestJson, signatureB64 = "", message = errS }
         else (
-          let _ = if @str.len req.outSigPath > 0 then sgWriteFileWithParent req.outSigPath (sigB64 ++ "\n") else ()
+          let _ = if @str.len req.outSigPath > 0 then sgWriteFileWithParent req.outSigPath sigB64 else ()
           UpdateManifestResult {
             ok = true,
             manifestPath = req.outManifestPath,
