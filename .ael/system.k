@@ -1537,6 +1537,12 @@ impl.Bind(ref.component("std_cli_foundation")) {
         impl.file("toolchain/std/json/builder.tky", "Persistent non-destructive atomic JsonBuilder with RFC 6901 conflict reporting"),
         impl.file("toolchain/std/json/validate.tky", "Aggregate check-only JSON validation preserving all failures in input order"),
         impl.file("toolchain/std/num/float64.tky", "Exact IEEE-754 binary64 parsing, safe i64 arithmetic, Dragon4 shortest round-trip formatting, and printf"),
+        impl.file("toolchain/std/str/tky.pkg", "std/str package manifest"),
+        impl.file("toolchain/std/str/str.tky", "Pure .tky Bucket P1a string algorithms built on Zig microkernel byte primitives"),
+        impl.file("toolchain/std/str/README.md", "std/str API summary and Bucket P1b hold notes"),
+        impl.file("toolchain/std/mutable_buffer/tky.pkg", "std/mutable_buffer package manifest"),
+        impl.file("toolchain/std/mutable_buffer/mutable_buffer.tky", "Pure .tky Bucket P1a MutableBuffer algorithms built on Zig microkernel byte primitives"),
+        impl.file("toolchain/std/mutable_buffer/README.md", "std/mutable_buffer API summary and Bucket P1b hold notes"),
     ]
     verified_by = [
         impl.file("toolchain/std/bytes/std_bytes_simd_search.fsl", "FSL 5 SIMD byte search and 8192-byte NUL prefix cap proof"),
@@ -1565,6 +1571,9 @@ impl.Bind(ref.component("std_cli_foundation")) {
         impl.file("toolchain/std/fs_walk/fs_walk_e2e_wbtest.tky", "E2E coverage for @fs_walk whitebox MockFsMetadataLayer, gitignore, symlink, and parallel walk tests"),
         impl.file("toolchain/std/json/json_test.tky", "@json UTF-8 surrogate, pretty-print, JsonDoc, and NDJSON unit tests"),
         impl.file("toolchain/std/json/lens_test.tky", "@json RFC 6901 pointer, typed lens, 3-state presence, atomic JsonBuilder, and aggregate validate tests"),
+        impl.file("toolchain/std/str/str_wbtest.tky", "Whitebox differential parity and 0-leak tests for pure .tky std/str"),
+        impl.file("toolchain/std/mutable_buffer/mutable_buffer_test.tky", "Blackbox differential parity and 0-leak tests for pure .tky std/mutable_buffer"),
+        impl.file("toolchain/std/mutable_buffer/mutable_buffer_wbtest.tky", "Whitebox boundary checks for pure .tky std/mutable_buffer"),
     ]
 }
 
@@ -1581,6 +1590,9 @@ impl.Bind(ref.invariant("std_cli_foundation_contracts")) {
         impl.file("toolchain/std/bytes/cli_foundation_pbt_test.tky", "bytes conformance tests"),
         impl.file("toolchain/std/json/cli_foundation_pbt_test.tky", "json conformance tests"),
         impl.file("toolchain/std/json/lens_test.tky", "@json RFC 6901 pointer, typed lens, 3-state presence, atomic JsonBuilder, and aggregate validate tests"),
+        impl.file("toolchain/std/str/str_wbtest.tky", "Whitebox differential parity and 0-leak tests for pure .tky std/str"),
+        impl.file("toolchain/std/mutable_buffer/mutable_buffer_test.tky", "Blackbox differential parity and 0-leak tests for pure .tky std/mutable_buffer"),
+        impl.file("toolchain/std/mutable_buffer/mutable_buffer_wbtest.tky", "Whitebox boundary checks for pure .tky std/mutable_buffer"),
         impl.file("toolchain/std/num/cli_foundation_pbt_test.tky", "num conformance tests"),
         impl.file("toolchain/std/bytes/derived_schema_test.tky", "bytes contract tests"),
         impl.file("toolchain/std/term/derived_schema_test.tky", "term contract tests"),
@@ -1601,11 +1613,13 @@ impl.Bind(ref.component("std_concurrent")) {
         impl.file("toolchain/std/concurrent/backend_wasm.tky", "Single-threaded Wasm Array Ref AtomicArrayHandle backend"),
         impl.file("toolchain/std/concurrent/atomic_array.tky", "Opaque AtomicIntArray API with bounds checks and length clamping"),
         impl.file("toolchain/std/concurrent/concurrent_map.tky", "Cache-line-padded striped ConcurrentMap with ascending-order snapshots and clears"),
+        impl.file("toolchain/std/concurrent/fiber_combinators.tky", "Pure .tky Bucket P1a RetryPolicy and non-cancelling Fiber combinators"),
         impl.file("toolchain/std/concurrent/README.md", "Usage, memory ordering promotion table, design, and Wasm backend notes"),
     ]
     verified_by = [
         impl.file("toolchain/std/concurrent/concurrent_test.tky", "AtomicIntArray and ConcurrentMap unit, 8-fiber stress, and RC balance tests"),
         impl.file("toolchain/std/concurrent/concurrent_wbtest.tky", "Whitebox checks for orderCode, clampLength, counter stride, roundUpPow2, and stripeIndex"),
+        impl.file("toolchain/std/concurrent/fiber_combinators_test.tky", "Blackbox tests for pure .tky RetryPolicy, forkJoinPair, and mapBounded with 0 RC leaks"),
     ]
 }
 
@@ -1613,5 +1627,6 @@ impl.Bind(ref.invariant("std_concurrent_thread_safety")) {
     verified_by = [
         impl.file("toolchain/std/concurrent/concurrent_test.tky", "AtomicIntArray and ConcurrentMap unit, 8-fiber stress, and RC balance tests"),
         impl.file("toolchain/std/concurrent/concurrent_wbtest.tky", "Whitebox checks for orderCode, clampLength, counter stride, roundUpPow2, and stripeIndex"),
+        impl.file("toolchain/std/concurrent/fiber_combinators_test.tky", "Blackbox tests for pure .tky RetryPolicy, forkJoinPair, and mapBounded with 0 RC leaks"),
     ]
 }

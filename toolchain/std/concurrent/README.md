@@ -36,6 +36,15 @@ Incompatible orderings are promoted conservatively to preserve C11 `<stdatomic.h
 
 On `wasm-jspi` and `wasm-cm`, `backend_wasm.tky` implements `AtomicArrayHandle` over `Array Ref` with zero foreign imports. Both targets currently run single-threaded without shared linear memory threads; when Wasm threads and shared memory are enabled in the runtime, `backend_wasm.tky` can swap in Wasm atomic instructions without changing the public API.
 
+## Pure `.tky` Schedule & Fiber Combinators
+
+`fiber_combinators.tky` adds portable Bucket P1a pure `.tky` combinators built strictly on microkernel primitives (`@fiber.{fork,join}`, `@semaphore.{make,withPermits}`):
+
+- `RetryPolicy` (`scheduleRecurs`, `scheduleSpaced`, `scheduleExponential`, `scheduleMaxRetries`, `scheduleMaxAttempts`, `scheduleDelayMs`)
+- Non-cancelling structured combinators (`forkJoinPair`, `mapBounded`)
+
+Held in Bucket P1b after release spot benchmarking (`> 1.25x` regression vs Zig): `retryResult` (1.47x; Stage 2/3) and `forkJoinAll` (1.40x; Stage 2). Cancelling `zip`, `all`, `race`, and `timeout` remain in the runtime until a Bucket K `fiber.cancel` primitive is exposed to `.tky`.
+
 ## Verification
 
 ```sh
