@@ -1,18 +1,21 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const abi = @import("abi.zig");
-const fiber = @import("fiber.zig");
+const is_wasm = builtin.target.cpu.arch.isWasm();
+const sys = if (is_wasm) @import("libc_wasm32.zig") else std.c;
+const fiber = if (is_wasm) @import("fiber_wasm32.zig") else @import("fiber.zig");
+const wasi = if (is_wasm) @import("wasi.zig") else struct {};
 const collections = @import("collections.zig");
 
-pub extern "c" fn qsort(
-    base: *anyopaque,
-    nmemb: usize,
-    size: usize,
-    compar: *const fn (*const anyopaque, *const anyopaque) callconv(.c) c_int,
-) void;
-
-// Cross-module C ABI hooks implemented by collections.zig / fiber.zig.
-extern "c" fn tky_set_has(set: abi.TkyVal, elem: abi.TkyVal) bool;
-extern "c" fn tky_yield_from_safepoint(ctx: ?*abi.TkyFiberCtx) c_int;
+pub const qsort = if (is_wasm) sys.qsort else native_qsort.qsort;
+const native_qsort = if (is_wasm) struct {} else struct {
+    pub extern "c" fn qsort(
+        base: *anyopaque,
+        nmemb: usize,
+        size: usize,
+        compar: *const fn (*const anyopaque, *const anyopaque) callconv(.c) c_int,
+    ) void;
+};
 
 // ============================================================================
 // 1. Fiber-Local / Thread-Safe Perceus RC, Per-Worker Free-Lists & Live Delta
@@ -53,24 +56,32 @@ const CentralBatch = struct {
 var g_live_allocs: i64 = 0;
 var g_cow_reuses: i64 = 0;
 
-var g_tls_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-var g_tls_head: ?*TkyTlsState = null;
 var g_slab_chunks: ?*TkySlabChunk = null;
-var g_tls_key: std.c.pthread_key_t = undefined;
-var g_tls_key_ready: bool = false;
-threadlocal var tky_tl_state: ?*TkyTlsState = null;
+var g_tls_single: TkyTlsState = .{};
 
-// Dedicated central pool mutex — NEVER nest inside g_tls_mu.
-var g_central_pool_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-var g_central_freelists: [TKY_POOL_CLASSES]?*TkyFreeNode = @splat(null);
-var g_central_counts: [TKY_POOL_CLASSES]u32 = @splat(0);
+const native_tls = if (is_wasm) struct {} else struct {
+    var g_tls_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+    var g_tls_head: ?*TkyTlsState = null;
+    var g_tls_key: std.c.pthread_key_t = undefined;
+    var g_tls_key_ready: bool = false;
+    threadlocal var tky_tl_state: ?*TkyTlsState = null;
+
+    // Dedicated central pool mutex — NEVER nest inside g_tls_mu.
+    var g_central_pool_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+    var g_central_freelists: [TKY_POOL_CLASSES]?*TkyFreeNode = @splat(null);
+    var g_central_counts: [TKY_POOL_CLASSES]u32 = @splat(0);
+};
 
 pub fn stderrWrite(msg: []const u8) void {
-    var written: usize = 0;
-    while (written < msg.len) {
-        const rc = std.c.write(2, msg.ptr + written, msg.len - written);
-        if (rc <= 0) break;
-        written += @intCast(rc);
+    if (comptime is_wasm) {
+        _ = wasi.writeAll(2, msg);
+    } else {
+        var written: usize = 0;
+        while (written < msg.len) {
+            const rc = std.c.write(2, msg.ptr + written, msg.len - written);
+            if (rc <= 0) break;
+            written += @intCast(rc);
+        }
     }
 }
 
@@ -83,67 +94,83 @@ pub fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
 // Anti-CSE TLS barrier: prevents LLVM from hoisting/caching thread-local loads
 // across cooperative fiber switches onto a different OS worker thread.
 noinline fn tky_tls_store_raw(tls: ?*TkyTlsState) void {
-    var raw: usize = @intFromPtr(tls);
-    asm volatile (""
-        : [v] "+r" (raw),
-        :
-        : .{ .memory = true });
-    tky_tl_state = @ptrFromInt(raw);
-    asm volatile (""
-        :
-        :
-        : .{ .memory = true });
+    if (comptime is_wasm) {
+        return;
+    } else {
+        var raw: usize = @intFromPtr(tls);
+        asm volatile (""
+            : [v] "+r" (raw),
+            :
+            : .{ .memory = true });
+        native_tls.tky_tl_state = @ptrFromInt(raw);
+        asm volatile (""
+            :
+            :
+            : .{ .memory = true });
+    }
 }
 
 pub export fn tky_tls_load_raw() callconv(.c) ?*TkyTlsState {
-    var raw: usize = @intFromPtr(tky_tl_state);
-    asm volatile (""
-        : [v] "+r" (raw),
-        :
-        : .{ .memory = true });
-    return @ptrFromInt(raw);
+    if (comptime is_wasm) {
+        return &g_tls_single;
+    } else {
+        var raw: usize = @intFromPtr(native_tls.tky_tl_state);
+        asm volatile (""
+            : [v] "+r" (raw),
+            :
+            : .{ .memory = true });
+        return @ptrFromInt(raw);
+    }
 }
 
 fn centralPushChain(pc: u8, head: *TkyFreeNode, tail: *TkyFreeNode, count: u32) void {
-    if (count == 0) return;
-    _ = std.c.pthread_mutex_lock(&g_central_pool_mu);
-    tail.next = g_central_freelists[pc];
-    g_central_freelists[pc] = head;
-    g_central_counts[pc] += count;
-    _ = std.c.pthread_mutex_unlock(&g_central_pool_mu);
+    if (comptime is_wasm) {
+        return;
+    } else {
+        if (count == 0) return;
+        _ = std.c.pthread_mutex_lock(&native_tls.g_central_pool_mu);
+        tail.next = native_tls.g_central_freelists[pc];
+        native_tls.g_central_freelists[pc] = head;
+        native_tls.g_central_counts[pc] += count;
+        _ = std.c.pthread_mutex_unlock(&native_tls.g_central_pool_mu);
+    }
 }
 
 fn centralPopBatch(pc: u8, max_n: u32) CentralBatch {
-    if (max_n == 0) return .{};
-    _ = std.c.pthread_mutex_lock(&g_central_pool_mu);
-    const head = g_central_freelists[pc] orelse {
-        _ = std.c.pthread_mutex_unlock(&g_central_pool_mu);
+    if (comptime is_wasm) {
         return .{};
-    };
-    var tail = head;
-    var count: u32 = 1;
-    while (count < max_n) {
-        const next = tail.next orelse break;
-        tail = next;
-        count += 1;
+    } else {
+        if (max_n == 0) return .{};
+        _ = std.c.pthread_mutex_lock(&native_tls.g_central_pool_mu);
+        const head = native_tls.g_central_freelists[pc] orelse {
+            _ = std.c.pthread_mutex_unlock(&native_tls.g_central_pool_mu);
+            return .{};
+        };
+        var tail = head;
+        var count: u32 = 1;
+        while (count < max_n) {
+            const next = tail.next orelse break;
+            tail = next;
+            count += 1;
+        }
+        native_tls.g_central_freelists[pc] = tail.next;
+        tail.next = null;
+        native_tls.g_central_counts[pc] -= count;
+        _ = std.c.pthread_mutex_unlock(&native_tls.g_central_pool_mu);
+        return .{ .head = head, .count = count };
     }
-    g_central_freelists[pc] = tail.next;
-    tail.next = null;
-    g_central_counts[pc] -= count;
-    _ = std.c.pthread_mutex_unlock(&g_central_pool_mu);
-    return .{ .head = head, .count = count };
 }
 
 fn tlsDrainFreelists(tls: *TkyTlsState) void {
-    for (1..TKY_POOL_CLASSES) |c| {
+    for (1..TKY_POOL_CLASSES) |cls| {
         var slab_head: ?*TkyFreeNode = null;
         var slab_tail: ?*TkyFreeNode = null;
         var slab_count: u32 = 0;
-        var node = tls.freelists[c];
+        var node = tls.freelists[cls];
         while (node) |n| {
             const next = n.next;
             if (n.from_slab == 0) {
-                std.c.free(n);
+                sys.free(n);
             } else {
                 n.next = slab_head;
                 if (slab_tail == null) slab_tail = n;
@@ -152,64 +179,74 @@ fn tlsDrainFreelists(tls: *TkyTlsState) void {
             }
             node = next;
         }
-        tls.freelists[c] = null;
-        tls.freelist_counts[c] = 0;
+        tls.freelists[cls] = null;
+        tls.freelist_counts[cls] = 0;
         if (slab_head) |sh| {
-            centralPushChain(@intCast(c), sh, slab_tail.?, slab_count);
+            centralPushChain(@intCast(cls), sh, slab_tail.?, slab_count);
         }
     }
 }
 
 fn tlsFlushAndUnregister(tls: *TkyTlsState) void {
-    tlsDrainFreelists(tls);
-    _ = std.c.pthread_mutex_lock(&g_tls_mu);
-    const delta = @atomicRmw(i64, &tls.live_delta, .Xchg, 0, .acq_rel);
-    if (delta != 0) {
-        _ = @atomicRmw(i64, &g_live_allocs, .Add, delta, .acq_rel);
-    }
-    const cow = @atomicRmw(i64, &tls.cow_reuses, .Xchg, 0, .acq_rel);
-    if (cow != 0) {
-        _ = @atomicRmw(i64, &g_cow_reuses, .Add, cow, .acq_rel);
-    }
-    if (tls.registered) {
-        if (tls.prev) |p| {
-            p.next = tls.next;
-        } else {
-            g_tls_head = tls.next;
+    if (comptime is_wasm) {
+        return;
+    } else {
+        tlsDrainFreelists(tls);
+        _ = std.c.pthread_mutex_lock(&native_tls.g_tls_mu);
+        const delta = @atomicRmw(i64, &tls.live_delta, .Xchg, 0, .acq_rel);
+        if (delta != 0) {
+            _ = @atomicRmw(i64, &g_live_allocs, .Add, delta, .acq_rel);
         }
-        if (tls.next) |n| {
-            n.prev = tls.prev;
+        const cow = @atomicRmw(i64, &tls.cow_reuses, .Xchg, 0, .acq_rel);
+        if (cow != 0) {
+            _ = @atomicRmw(i64, &g_cow_reuses, .Add, cow, .acq_rel);
         }
-        tls.prev = null;
-        tls.next = null;
-        tls.registered = false;
+        if (tls.registered) {
+            if (tls.prev) |p| {
+                p.next = tls.next;
+            } else {
+                native_tls.g_tls_head = tls.next;
+            }
+            if (tls.next) |n| {
+                n.prev = tls.prev;
+            }
+            tls.prev = null;
+            tls.next = null;
+            tls.registered = false;
+        }
+        _ = std.c.pthread_mutex_unlock(&native_tls.g_tls_mu);
     }
-    _ = std.c.pthread_mutex_unlock(&g_tls_mu);
 }
 
 fn tky_tls_destroy(ptr: *anyopaque) callconv(.c) void {
-    const tls: *TkyTlsState = @ptrCast(@alignCast(ptr));
-    tky_tls_store_raw(null);
-    tlsFlushAndUnregister(tls);
-    std.c.free(tls);
+    if (comptime is_wasm) {
+        return;
+    } else {
+        const tls: *TkyTlsState = @ptrCast(@alignCast(ptr));
+        tky_tls_store_raw(null);
+        tlsFlushAndUnregister(tls);
+        std.c.free(tls);
+    }
 }
 
 fn ensureTlsKey() void {
-    _ = std.c.pthread_mutex_lock(&g_tls_mu);
-    if (!g_tls_key_ready) {
-        if (std.c.pthread_key_create(&g_tls_key, tky_tls_destroy) != .SUCCESS) {
-            _ = std.c.pthread_mutex_unlock(&g_tls_mu);
+    if (comptime is_wasm) return;
+    _ = std.c.pthread_mutex_lock(&native_tls.g_tls_mu);
+    if (!native_tls.g_tls_key_ready) {
+        if (std.c.pthread_key_create(&native_tls.g_tls_key, tky_tls_destroy) != .SUCCESS) {
+            _ = std.c.pthread_mutex_unlock(&native_tls.g_tls_mu);
             stderrWrite("tky_rt: pthread_key_create failed\n");
             std.c.abort();
         }
-        g_tls_key_ready = true;
+        native_tls.g_tls_key_ready = true;
     }
-    _ = std.c.pthread_mutex_unlock(&g_tls_mu);
+    _ = std.c.pthread_mutex_unlock(&native_tls.g_tls_mu);
 }
 
 noinline fn tlsInitSlow() *TkyTlsState {
+    if (comptime is_wasm) return &g_tls_single;
     ensureTlsKey();
-    if (std.c.pthread_getspecific(g_tls_key)) |existing| {
+    if (std.c.pthread_getspecific(native_tls.g_tls_key)) |existing| {
         const tls: *TkyTlsState = @ptrCast(@alignCast(existing));
         tky_tls_store_raw(tls);
         return tls;
@@ -222,45 +259,58 @@ noinline fn tlsInitSlow() *TkyTlsState {
     tls.* = .{};
     @atomicStore(i64, &tls.live_delta, 0, .monotonic);
 
-    _ = std.c.pthread_mutex_lock(&g_tls_mu);
-    tls.next = g_tls_head;
-    if (g_tls_head) |head| {
+    _ = std.c.pthread_mutex_lock(&native_tls.g_tls_mu);
+    tls.next = native_tls.g_tls_head;
+    if (native_tls.g_tls_head) |head| {
         head.prev = tls;
     }
-    g_tls_head = tls;
+    native_tls.g_tls_head = tls;
     tls.registered = true;
-    _ = std.c.pthread_mutex_unlock(&g_tls_mu);
+    _ = std.c.pthread_mutex_unlock(&native_tls.g_tls_mu);
 
-    _ = std.c.pthread_setspecific(g_tls_key, tls);
+    _ = std.c.pthread_setspecific(native_tls.g_tls_key, tls);
     tky_tls_store_raw(tls);
     return tls;
 }
 
 inline fn tlsGet() *TkyTlsState {
-    if (@call(.never_inline, tky_tls_load_raw, .{})) |tls| {
-        return tls;
+    if (comptime is_wasm) {
+        return &g_tls_single;
+    } else {
+        if (@call(.never_inline, tky_tls_load_raw, .{})) |tls| {
+            return tls;
+        }
+        return tlsInitSlow();
     }
-    return tlsInitSlow();
 }
 
 pub fn tlsCleanupCurrentThread() void {
+    if (comptime is_wasm) return;
     const tls = @call(.never_inline, tky_tls_load_raw, .{}) orelse return;
     tky_tls_store_raw(null);
     ensureTlsKey();
-    _ = std.c.pthread_setspecific(g_tls_key, null);
+    _ = std.c.pthread_setspecific(native_tls.g_tls_key, null);
     tlsFlushAndUnregister(tls);
     std.c.free(tls);
 }
 
 pub fn tlsAddLive(delta: i64) void {
     const tls = tlsGet();
-    const cur = @atomicLoad(i64, &tls.live_delta, .monotonic);
-    @atomicStore(i64, &tls.live_delta, cur + delta, .monotonic);
+    if (comptime is_wasm) {
+        tls.live_delta += delta;
+    } else {
+        const cur = @atomicLoad(i64, &tls.live_delta, .monotonic);
+        @atomicStore(i64, &tls.live_delta, cur + delta, .monotonic);
+    }
 }
 
 pub fn incCowReuse() void {
     const tls = tlsGet();
-    @atomicStore(i64, &tls.cow_reuses, @atomicLoad(i64, &tls.cow_reuses, .monotonic) + 1, .monotonic);
+    if (comptime is_wasm) {
+        tls.cow_reuses += 1;
+    } else {
+        @atomicStore(i64, &tls.cow_reuses, @atomicLoad(i64, &tls.cow_reuses, .monotonic) + 1, .monotonic);
+    }
 }
 
 inline fn sizeToPoolClass(total_bytes: usize) u8 {
@@ -274,43 +324,56 @@ inline fn sizeToPoolClass(total_bytes: usize) u8 {
 }
 
 pub export fn tky_live_allocations() callconv(.c) i64 {
-    _ = std.c.pthread_mutex_lock(&g_tls_mu);
-    var total = @atomicLoad(i64, &g_live_allocs, .acquire);
-    var cur = g_tls_head;
-    while (cur) |s| {
-        total += @atomicLoad(i64, &s.live_delta, .acquire);
-        cur = s.next;
+    if (comptime is_wasm) {
+        return g_live_allocs + g_tls_single.live_delta;
+    } else {
+        _ = std.c.pthread_mutex_lock(&native_tls.g_tls_mu);
+        var total = @atomicLoad(i64, &g_live_allocs, .acquire);
+        var cur = native_tls.g_tls_head;
+        while (cur) |s| {
+            total += @atomicLoad(i64, &s.live_delta, .acquire);
+            cur = s.next;
+        }
+        _ = std.c.pthread_mutex_unlock(&native_tls.g_tls_mu);
+        return total;
     }
-    _ = std.c.pthread_mutex_unlock(&g_tls_mu);
-    return total;
 }
 
 pub export fn tky_cow_reuses() callconv(.c) i64 {
-    _ = std.c.pthread_mutex_lock(&g_tls_mu);
-    var total = @atomicLoad(i64, &g_cow_reuses, .acquire);
-    var cur = g_tls_head;
-    while (cur) |s| {
-        total += @atomicLoad(i64, &s.cow_reuses, .acquire);
-        cur = s.next;
+    if (comptime is_wasm) {
+        return g_cow_reuses + g_tls_single.cow_reuses;
+    } else {
+        _ = std.c.pthread_mutex_lock(&native_tls.g_tls_mu);
+        var total = @atomicLoad(i64, &g_cow_reuses, .acquire);
+        var cur = native_tls.g_tls_head;
+        while (cur) |s| {
+            total += @atomicLoad(i64, &s.cow_reuses, .acquire);
+            cur = s.next;
+        }
+        _ = std.c.pthread_mutex_unlock(&native_tls.g_tls_mu);
+        return total;
     }
-    _ = std.c.pthread_mutex_unlock(&g_tls_mu);
-    return total;
 }
 
 fn slabRefill(tls: *TkyTlsState, pc: u8) [*]u8 {
     const stride = k_pool_class_sizes[pc];
     const count = TKY_SLAB_CHUNK_BYTES / stride;
-    const raw = std.c.malloc(@sizeOf(TkySlabChunk) + TKY_SLAB_CHUNK_BYTES) orelse {
+    const raw = sys.malloc(@sizeOf(TkySlabChunk) + TKY_SLAB_CHUNK_BYTES) orelse {
         stderrPrint("tky_rt: out of memory allocating {d}-byte slab chunk\n", .{TKY_SLAB_CHUNK_BYTES});
-        std.c.abort();
+        sys.abort();
     };
     const chunk: *TkySlabChunk = @ptrCast(@alignCast(raw));
     chunk._pad = @splat(0);
 
-    _ = std.c.pthread_mutex_lock(&g_tls_mu);
-    chunk.next = g_slab_chunks;
-    g_slab_chunks = chunk;
-    _ = std.c.pthread_mutex_unlock(&g_tls_mu);
+    if (comptime is_wasm) {
+        chunk.next = g_slab_chunks;
+        g_slab_chunks = chunk;
+    } else {
+        _ = std.c.pthread_mutex_lock(&native_tls.g_tls_mu);
+        chunk.next = g_slab_chunks;
+        g_slab_chunks = chunk;
+        _ = std.c.pthread_mutex_unlock(&native_tls.g_tls_mu);
+    }
 
     const start: [*]u8 = @as([*]u8, @ptrCast(chunk)) + @sizeOf(TkySlabChunk);
     var head = tls.freelists[pc];
@@ -330,7 +393,7 @@ fn slabRefill(tls: *TkyTlsState, pc: u8) [*]u8 {
 fn allocObjInner(size: usize, kind: u32, tag: u32, drop_fn: abi.DropFn, zero_body: bool) *abi.TkyObjHeader {
     if (size > std.math.maxInt(usize) - @sizeOf(abi.TkyObjMeta)) {
         stderrWrite("tky_rt: object allocation size overflow\n");
-        std.c.abort();
+        sys.abort();
     }
     const total = @sizeOf(abi.TkyObjMeta) + size;
     const pc = sizeToPoolClass(total);
@@ -361,9 +424,9 @@ fn allocObjInner(size: usize, kind: u32, tag: u32, drop_fn: abi.DropFn, zero_bod
             @memset(base[body_off .. body_off + (size - @sizeOf(abi.TkyObjHeader))], 0);
         }
     } else {
-        const raw = (if (zero_body) std.c.calloc(1, total) else std.c.malloc(total)) orelse {
+        const raw = (if (zero_body) sys.calloc(1, total) else sys.malloc(total)) orelse {
             stderrPrint("tky_rt: out of memory allocating {d} bytes\n", .{total});
-            std.c.abort();
+            sys.abort();
         };
         base = @ptrCast(raw);
     }
@@ -385,8 +448,12 @@ fn allocObjInner(size: usize, kind: u32, tag: u32, drop_fn: abi.DropFn, zero_bod
         .drop_fn = drop_fn,
     };
 
-    const cur = @atomicLoad(i64, &tls.live_delta, .monotonic);
-    @atomicStore(i64, &tls.live_delta, cur + 1, .monotonic);
+    const cur = if (comptime is_wasm) tls.live_delta else @atomicLoad(i64, &tls.live_delta, .monotonic);
+    if (comptime is_wasm) {
+        tls.live_delta = cur + 1;
+    } else {
+        @atomicStore(i64, &tls.live_delta, cur + 1, .monotonic);
+    }
     return obj;
 }
 
@@ -404,8 +471,10 @@ pub fn retainObjVoid(obj: ?*abi.TkyObjHeader) void {
     if (sh == abi.SHARED_IMMORTAL) return;
     if (sh == abi.SHARED_LOCAL) {
         o.rc += 1;
-    } else if (sh == abi.SHARED_ATOMIC) {
-        _ = @atomicRmw(u64, &o.rc, .Add, 1, .monotonic);
+    } else if (comptime !is_wasm) {
+        if (sh == abi.SHARED_ATOMIC) {
+            _ = @atomicRmw(u64, &o.rc, .Add, 1, .monotonic);
+        }
     }
 }
 
@@ -422,9 +491,11 @@ pub fn releaseObj(obj: ?*abi.TkyObjHeader) void {
         if (o.rc == 0) {
             tky_obj_drop_slow(o);
         }
-    } else if (sh == abi.SHARED_ATOMIC) {
-        if (@atomicRmw(u64, &o.rc, .Sub, 1, .acq_rel) == 1) {
-            tky_obj_drop_slow(o);
+    } else if (comptime !is_wasm) {
+        if (sh == abi.SHARED_ATOMIC) {
+            if (@atomicRmw(u64, &o.rc, .Sub, 1, .acq_rel) == 1) {
+                tky_obj_drop_slow(o);
+            }
         }
     }
 }
@@ -435,8 +506,10 @@ pub fn isUniqueObj(obj: ?*const abi.TkyObjHeader) bool {
     if (sh == abi.SHARED_LOCAL) {
         return o.rc == 1;
     }
-    if (sh == abi.SHARED_ATOMIC) {
-        return @atomicLoad(u64, @constCast(&o.rc), .acquire) == 1;
+    if (comptime !is_wasm) {
+        if (sh == abi.SHARED_ATOMIC) {
+            return @atomicLoad(u64, @constCast(&o.rc), .acquire) == 1;
+        }
     }
     return false;
 }
@@ -483,12 +556,14 @@ pub export fn tky_obj_drop_slow(obj: ?*abi.TkyObjHeader) callconv(.c) void {
                             }
                             tail_next = child;
                         }
-                    } else if (csh == abi.SHARED_ATOMIC) {
-                        if (@atomicRmw(u64, &child.rc, .Sub, 1, .acq_rel) == 1) {
-                            if (tail_next) |tn| {
-                                tky_obj_drop_slow(tn);
+                    } else if (comptime !is_wasm) {
+                        if (csh == abi.SHARED_ATOMIC) {
+                            if (@atomicRmw(u64, &child.rc, .Sub, 1, .acq_rel) == 1) {
+                                if (tail_next) |tn| {
+                                    tky_obj_drop_slow(tn);
+                                }
+                                tail_next = child;
                             }
-                            tail_next = child;
                         }
                     }
                 }
@@ -508,8 +583,12 @@ pub export fn tky_obj_drop_slow(obj: ?*abi.TkyObjHeader) callconv(.c) void {
             tls = loaded;
             break :blk loaded;
         };
-        const live = @atomicLoad(i64, &t.live_delta, .monotonic);
-        @atomicStore(i64, &t.live_delta, live - 1, .monotonic);
+        if (comptime is_wasm) {
+            t.live_delta -= 1;
+        } else {
+            const live = @atomicLoad(i64, &t.live_delta, .monotonic);
+            @atomicStore(i64, &t.live_delta, live - 1, .monotonic);
+        }
 
         poolFreeBase(t, base, pc, from_slab);
         cur_opt = tail_next;
@@ -518,48 +597,61 @@ pub export fn tky_obj_drop_slow(obj: ?*abi.TkyObjHeader) callconv(.c) void {
 
 fn poolFreeBase(tls: *TkyTlsState, base: [*]u8, pc: u8, from_slab: u8) void {
     if (pc > 0 and pc < TKY_POOL_CLASSES) {
-        if (from_slab == 0 and tls.freelist_counts[pc] >= TKY_POOL_MAX_PER_CLASS) {
-            std.c.free(base);
+        if (comptime is_wasm) {
+            if (from_slab == 0) {
+                sys.free(base);
+            } else {
+                const node: *TkyFreeNode = @ptrCast(@alignCast(base));
+                node.next = tls.freelists[pc];
+                node.from_slab = from_slab;
+                tls.freelists[pc] = node;
+                tls.freelist_counts[pc] += 1;
+            }
         } else {
-            const node: *TkyFreeNode = @ptrCast(@alignCast(base));
-            node.next = tls.freelists[pc];
-            node.from_slab = from_slab;
-            tls.freelists[pc] = node;
-            tls.freelist_counts[pc] += 1;
+            if (from_slab == 0 and tls.freelist_counts[pc] >= TKY_POOL_MAX_PER_CLASS) {
+                sys.free(base);
+            } else {
+                const node: *TkyFreeNode = @ptrCast(@alignCast(base));
+                node.next = tls.freelists[pc];
+                node.from_slab = from_slab;
+                tls.freelists[pc] = node;
+                tls.freelist_counts[pc] += 1;
 
-            if (tls.freelist_counts[pc] > TKY_POOL_MAX_PER_CLASS) {
-                // Leave just-freed head intact (preserves LIFO reuse) and detach older tail batch.
-                var slab_head: ?*TkyFreeNode = null;
-                var slab_tail: ?*TkyFreeNode = null;
-                var slab_count: u32 = 0;
-                var cursor = node.next;
-                var detached: u32 = 0;
-                while (detached < TKY_POOL_BATCH) {
-                    const n = cursor orelse break;
-                    cursor = n.next;
-                    detached += 1;
-                    if (n.from_slab == 1) {
-                        n.next = slab_head;
-                        if (slab_tail == null) slab_tail = n;
-                        slab_head = n;
-                        slab_count += 1;
-                    } else {
-                        std.c.free(n);
+                if (tls.freelist_counts[pc] > TKY_POOL_MAX_PER_CLASS) {
+                    // Leave just-freed head intact (preserves LIFO reuse) and detach older tail batch.
+                    var slab_head: ?*TkyFreeNode = null;
+                    var slab_tail: ?*TkyFreeNode = null;
+                    var slab_count: u32 = 0;
+                    var cursor = node.next;
+                    var detached: u32 = 0;
+                    while (detached < TKY_POOL_BATCH) {
+                        const n = cursor orelse break;
+                        cursor = n.next;
+                        detached += 1;
+                        if (n.from_slab == 1) {
+                            n.next = slab_head;
+                            if (slab_tail == null) slab_tail = n;
+                            slab_head = n;
+                            slab_count += 1;
+                        } else {
+                            sys.free(n);
+                        }
                     }
-                }
-                node.next = cursor;
-                tls.freelist_counts[pc] -= detached;
-                if (slab_head) |sh| {
-                    centralPushChain(pc, sh, slab_tail.?, slab_count);
+                    node.next = cursor;
+                    tls.freelist_counts[pc] -= detached;
+                    if (slab_head) |sh| {
+                        centralPushChain(pc, sh, slab_tail.?, slab_count);
+                    }
                 }
             }
         }
     } else if (from_slab == 0) {
-        std.c.free(base);
+        sys.free(base);
     }
 }
 
 pub export fn tky_rt_retain_obj_shared(obj: ?*abi.TkyObjHeader) callconv(.c) void {
+    if (comptime is_wasm) return;
     const o = obj orelse return;
     if (abi.objMeta(o).shared == abi.SHARED_ATOMIC) {
         _ = @atomicRmw(u64, &o.rc, .Add, 1, .monotonic);
@@ -567,6 +659,7 @@ pub export fn tky_rt_retain_obj_shared(obj: ?*abi.TkyObjHeader) callconv(.c) voi
 }
 
 pub export fn tky_rt_release_obj_shared(obj: ?*abi.TkyObjHeader) callconv(.c) void {
+    if (comptime is_wasm) return;
     const o = obj orelse return;
     if (abi.objMeta(o).shared == abi.SHARED_ATOMIC) {
         if (@atomicRmw(u64, &o.rc, .Sub, 1, .acq_rel) == 1) {
@@ -594,6 +687,7 @@ pub export fn tky_promote_shared_val(v: abi.TkyVal) callconv(.c) void {
 }
 
 pub export fn tky_promote_shared_obj(obj: ?*abi.TkyObjHeader) callconv(.c) void {
+    if (comptime is_wasm) return;
     const o = obj orelse return;
     const meta = abi.objMeta(o);
     if (meta.shared != abi.SHARED_LOCAL) return;
@@ -669,18 +763,18 @@ pub export fn tky_promote_shared_obj(obj: ?*abi.TkyObjHeader) callconv(.c) void 
 pub export fn tky_bounds_trap(kind: ?[*:0]const u8, idx: i64, len: i64) callconv(.c) noreturn {
     const k: []const u8 = if (kind) |p| std.mem.span(p) else "index";
     stderrPrint("tky_rt: {s} index out of bounds (idx={d}, len={d})\n", .{ k, idx, len });
-    std.c.abort();
+    sys.abort();
 }
 
 pub export fn tky_div_zero_trap() callconv(.c) noreturn {
     stderrWrite("tky_rt: integer division or modulo overflow/by zero\n");
-    std.c.abort();
+    sys.abort();
 }
 
 pub export fn tky_oom_abort(context: ?[*:0]const u8) callconv(.c) noreturn {
     const ctx: []const u8 = if (context) |p| std.mem.span(p) else "allocation";
     stderrPrint("tky_rt: out of memory in {s}\n", .{ctx});
-    std.c.abort();
+    sys.abort();
 }
 
 pub export fn tky_parse_trap(kind: ?[*:0]const u8, raw: ?[*]const u8, len: usize) callconv(.c) noreturn {
@@ -689,11 +783,11 @@ pub export fn tky_parse_trap(kind: ?[*:0]const u8, raw: ?[*]const u8, len: usize
     const slice: []const u8 = if (raw) |p| p[0..shown] else "";
     const ellipsis: []const u8 = if (len > 64) "..." else "";
     stderrPrint("tky_rt: failed to parse {s} from \"{s}\"{s}\n", .{ k, slice, ellipsis });
-    std.c.abort();
+    sys.abort();
 }
 
 pub fn xmalloc(size: usize, context: [*:0]const u8) *anyopaque {
-    return std.c.malloc(if (size == 0) 1 else size) orelse tky_oom_abort(context);
+    return sys.malloc(if (size == 0) 1 else size) orelse tky_oom_abort(context);
 }
 
 pub fn xcalloc(count: usize, elem_size: usize, context: [*:0]const u8) ?*anyopaque {
@@ -701,7 +795,7 @@ pub fn xcalloc(count: usize, elem_size: usize, context: [*:0]const u8) ?*anyopaq
     if (count > std.math.maxInt(usize) / elem_size) {
         tky_oom_abort(context);
     }
-    return std.c.calloc(count, elem_size) orelse tky_oom_abort(context);
+    return sys.calloc(count, elem_size) orelse tky_oom_abort(context);
 }
 
 pub fn xreallocArray(ptr: ?*anyopaque, count: usize, elem_size: usize, context: [*:0]const u8) *anyopaque {
@@ -709,7 +803,7 @@ pub fn xreallocArray(ptr: ?*anyopaque, count: usize, elem_size: usize, context: 
         tky_oom_abort(context);
     }
     const bytes = count * elem_size;
-    return std.c.realloc(ptr, if (bytes == 0) 1 else bytes) orelse tky_oom_abort(context);
+    return sys.realloc(ptr, if (bytes == 0) 1 else bytes) orelse tky_oom_abort(context);
 }
 
 // ============================================================================
@@ -998,7 +1092,7 @@ pub export fn tky_val_eq(a: abi.TkyVal, b: abi.TkyVal) callconv(.c) bool {
                     const slots = sa.slots orelse break :blk true;
                     for (0..sa.cap) |i| {
                         if (slots[i].state == 1) {
-                            if (!tky_set_has(b, slots[i].key)) break :blk false;
+                            if (!collections.tky_set_has(b, slots[i].key)) break :blk false;
                         }
                     }
                     break :blk true;
@@ -1184,7 +1278,7 @@ inline fn safepoint(ctx: ?*abi.TkyFiberCtx) c_int {
     if (abi.isCancelled(c)) return abi.TKY_DONE_CANCELLED;
     c.reductions -= 1;
     if (c.reductions <= 0) {
-        return tky_yield_from_safepoint(c);
+        return fiber.tky_yield_from_safepoint(c);
     }
     return abi.TKY_DONE_OK;
 }
@@ -1239,7 +1333,7 @@ pub export fn tky_list_map(
     const n = tky_box_len(list);
     const raw = xcalloc(n, @sizeOf(abi.TkyVal), "tky_list_map");
     const results: ?[*]abi.TkyVal = if (raw) |p| @ptrCast(@alignCast(p)) else null;
-    defer std.c.free(raw);
+    defer sys.free(raw);
 
     for (0..n) |i| {
         const st_sp = safepoint(ctx);
@@ -1333,7 +1427,7 @@ pub export fn tky_coro_alloc(size: usize) callconv(.c) ?*anyopaque {
     const req = if (size == 0) @as(usize, 1) else size;
     if (req > std.math.maxInt(usize) - @sizeOf(RawAllocMeta)) {
         stderrWrite("tky_rt: coroutine allocation size overflow\n");
-        std.c.abort();
+        sys.abort();
     }
     const total = @sizeOf(RawAllocMeta) + req;
     const pc = sizeToPoolClass(total);
@@ -1361,9 +1455,9 @@ pub export fn tky_coro_alloc(size: usize) callconv(.c) ?*anyopaque {
         }
         @memset(base[@sizeOf(RawAllocMeta) .. @sizeOf(RawAllocMeta) + req], 0);
     } else {
-        const raw = std.c.calloc(1, total) orelse {
+        const raw = sys.calloc(1, total) orelse {
             stderrPrint("tky_rt: out of memory allocating {d} coro bytes\n", .{total});
-            std.c.abort();
+            sys.abort();
         };
         base = @ptrCast(raw);
     }
@@ -1373,8 +1467,12 @@ pub export fn tky_coro_alloc(size: usize) callconv(.c) ?*anyopaque {
         .pool_class = pc,
         .from_slab = from_slab,
     };
-    const cur = @atomicLoad(i64, &tls.live_delta, .monotonic);
-    @atomicStore(i64, &tls.live_delta, cur + 1, .monotonic);
+    if (comptime is_wasm) {
+        tls.live_delta += 1;
+    } else {
+        const cur = @atomicLoad(i64, &tls.live_delta, .monotonic);
+        @atomicStore(i64, &tls.live_delta, cur + 1, .monotonic);
+    }
     return @ptrCast(base + @sizeOf(RawAllocMeta));
 }
 
@@ -1387,8 +1485,12 @@ pub export fn tky_coro_free(ptr: ?*anyopaque, size: usize) callconv(.c) void {
     const from_slab = meta.from_slab;
 
     const tls = tlsGet();
-    const cur = @atomicLoad(i64, &tls.live_delta, .monotonic);
-    @atomicStore(i64, &tls.live_delta, cur - 1, .monotonic);
+    if (comptime is_wasm) {
+        tls.live_delta -= 1;
+    } else {
+        const cur = @atomicLoad(i64, &tls.live_delta, .monotonic);
+        @atomicStore(i64, &tls.live_delta, cur - 1, .monotonic);
+    }
 
     poolFreeBase(tls, base, pc, from_slab);
 }
@@ -1409,7 +1511,11 @@ pub fn sharedEnvFromRaw(env_opt: ?*const abi.TkyEnv) ?*abi.TkySharedEnv {
     const e = env_opt orelse return null;
     if (e == &k_empty_env or !envHasAnyCap(e)) return null;
     const se: *SharedEnvImpl = @ptrCast(@alignCast(tky_coro_alloc(@sizeOf(SharedEnvImpl)).?));
-    @atomicStore(u32, &se.refs, 1, .monotonic);
+    if (comptime is_wasm) {
+        se.refs = 1;
+    } else {
+        @atomicStore(u32, &se.refs, 1, .monotonic);
+    }
     for (0..abi.MAX_CAPS) |i| {
         if (e.caps[i].tag != abi.TKY_TAG_UNIT) {
             tky_promote_shared_val(e.caps[i]);
@@ -1423,7 +1529,11 @@ pub fn sharedEnvFromRaw(env_opt: ?*const abi.TkyEnv) ?*abi.TkySharedEnv {
 
 pub fn sharedEnvClone(env_opt: ?*const abi.TkyEnv) *abi.TkySharedEnv {
     const se: *SharedEnvImpl = @ptrCast(@alignCast(tky_coro_alloc(@sizeOf(SharedEnvImpl)).?));
-    @atomicStore(u32, &se.refs, 1, .monotonic);
+    if (comptime is_wasm) {
+        se.refs = 1;
+    } else {
+        @atomicStore(u32, &se.refs, 1, .monotonic);
+    }
     if (env_opt) |e| {
         if (e != &k_empty_env) {
             for (0..abi.MAX_CAPS) |i| {
@@ -1446,7 +1556,8 @@ pub fn sharedEnvSetCapCow(cur_opt: ?*abi.TkySharedEnv, slot: u32, val: abi.TkyVa
     tky_promote_shared_val(val);
     if (cur_opt) |cur_opaque| {
         const cur: *SharedEnvImpl = @ptrCast(@alignCast(cur_opaque));
-        if (@atomicLoad(u32, &cur.refs, .acquire) == 1) {
+        const is_uniq = if (comptime is_wasm) cur.refs == 1 else @atomicLoad(u32, &cur.refs, .acquire) == 1;
+        if (is_uniq) {
             const old = cur.env.caps[slot];
             cur.env.caps[slot] = retain(val);
             release(old);
@@ -1488,12 +1599,21 @@ pub export fn tky_shared_env_apply(base_env: ?*const abi.TkyEnv, layer: abi.TkyV
 
 pub export fn tky_shared_env_retain(env_opt: ?*abi.TkySharedEnv) callconv(.c) void {
     const se: *SharedEnvImpl = @ptrCast(@alignCast(env_opt orelse return));
-    _ = @atomicRmw(u32, &se.refs, .Add, 1, .monotonic);
+    if (comptime is_wasm) {
+        se.refs += 1;
+    } else {
+        _ = @atomicRmw(u32, &se.refs, .Add, 1, .monotonic);
+    }
 }
 
 pub export fn tky_shared_env_unref(env_opt: ?*abi.TkySharedEnv) callconv(.c) void {
     const se: *SharedEnvImpl = @ptrCast(@alignCast(env_opt orelse return));
-    if (@atomicRmw(u32, &se.refs, .Sub, 1, .acq_rel) == 1) {
+    const was_one = if (comptime is_wasm) blk: {
+        const prev = se.refs;
+        se.refs = prev - 1;
+        break :blk prev == 1;
+    } else @atomicRmw(u32, &se.refs, .Sub, 1, .acq_rel) == 1;
+    if (was_one) {
         for (0..abi.MAX_CAPS) |i| {
             if (se.env.caps[i].tag == abi.TKY_TAG_OBJ) {
                 releaseObj(se.env.caps[i].payload.obj);
@@ -1554,7 +1674,7 @@ pub export fn tky_closure_call(
 ) callconv(.c) c_int {
     const obj = abi.tkyValAsObj(closure, abi.TKY_OBJ_CLOSURE) orelse {
         stderrWrite("tky_rt: attempted to call non-closure value\n");
-        std.c.abort();
+        sys.abort();
     };
     const c: *const abi.TkyClosure = @ptrCast(@alignCast(obj));
     return c.fn_ptr(ctx, env, c.capturesConstPtr(), argc, argv, out);
@@ -1704,10 +1824,10 @@ pub export fn tky_layer_provide(
     var rel_raw: ?*anyopaque = null;
     defer {
         if (n > stack_cap) {
-            std.c.free(prev_raw);
-            std.c.free(built_raw);
-            std.c.free(res_raw);
-            std.c.free(rel_raw);
+            sys.free(prev_raw);
+            sys.free(built_raw);
+            sys.free(res_raw);
+            sys.free(rel_raw);
         }
     }
 
@@ -1816,7 +1936,7 @@ pub export fn tky_layer_provide(
 pub export fn tky_env_get_cap_op(env: *const abi.TkyEnv, cap_slot: u32, op_idx: u32) callconv(.c) abi.TkyVal {
     if (cap_slot >= abi.MAX_CAPS) {
         stderrPrint("tky_rt: invalid capability slot {d}\n", .{cap_slot});
-        std.c.abort();
+        sys.abort();
     }
     if (op_idx == abi.CAP_OP_IS_PROVIDED) {
         return abi.tkyBool(env.caps[cap_slot].tag != abi.TKY_TAG_UNIT);
@@ -1831,22 +1951,35 @@ pub export fn tky_env_get_cap_op(env: *const abi.TkyEnv, cap_slot: u32, op_idx: 
 pub export fn tky_ref_new(init: i64) callconv(.c) abi.TkyVal {
     const obj = allocObj(@sizeOf(abi.TkyRef), abi.TKY_OBJ_REF, 0, null);
     const r: *abi.TkyRef = @ptrCast(@alignCast(obj));
-    @atomicStore(i64, &r.val, init, .monotonic);
+    if (comptime is_wasm) {
+        r.val = init;
+    } else {
+        @atomicStore(i64, &r.val, init, .monotonic);
+    }
     return abi.tkyObj(&r.hdr);
 }
 
 pub export fn tky_ref_get(r: abi.TkyVal) callconv(.c) i64 {
     const ref: *const abi.TkyRef = @ptrCast(@alignCast(r.payload.obj.?));
+    if (comptime is_wasm) return ref.val;
     return @atomicLoad(i64, @constCast(&ref.val), .acquire);
 }
 
 pub export fn tky_ref_set(r: abi.TkyVal, v: i64) callconv(.c) void {
     const ref: *abi.TkyRef = @ptrCast(@alignCast(r.payload.obj.?));
-    @atomicStore(i64, &ref.val, v, .release);
+    if (comptime is_wasm) {
+        ref.val = v;
+    } else {
+        @atomicStore(i64, &ref.val, v, .release);
+    }
 }
 
 pub export fn tky_ref_inc(r: abi.TkyVal) callconv(.c) i64 {
     const ref: *abi.TkyRef = @ptrCast(@alignCast(r.payload.obj.?));
+    if (comptime is_wasm) {
+        ref.val += 1;
+        return ref.val;
+    }
     return @atomicRmw(i64, &ref.val, .Add, 1, .acq_rel) + 1;
 }
 

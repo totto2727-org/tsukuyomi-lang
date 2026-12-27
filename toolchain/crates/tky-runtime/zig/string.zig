@@ -1,15 +1,20 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const abi = @import("abi.zig");
 const rc = @import("rc.zig");
+const is_wasm = builtin.target.cpu.arch.isWasm();
+const sys = if (is_wasm) @import("libc_wasm32.zig") else std.c;
 
 const TkyVal = abi.TkyVal;
 const TkyString = abi.TkyString;
 
-extern "c" fn snprintf(buf: [*]u8, size: usize, fmt: [*:0]const u8, ...) c_int;
-extern "c" fn strtod(noalias nptr: [*:0]const u8, noalias endptr: ?*[*:0]const u8) f64;
-extern "c" fn strtof(noalias nptr: [*:0]const u8, noalias endptr: ?*[*:0]const u8) f32;
+const native_c = if (is_wasm) struct {} else struct {
+    extern "c" fn snprintf(buf: [*]u8, size: usize, fmt: [*:0]const u8, ...) c_int;
+    extern "c" fn strtod(noalias nptr: [*:0]const u8, noalias endptr: ?*[*:0]const u8) f64;
+    extern "c" fn strtof(noalias nptr: [*:0]const u8, noalias endptr: ?*[*:0]const u8) f32;
+};
 
-const ERANGE: c_int = @intFromEnum(std.c.E.RANGE);
+const ERANGE: c_int = if (is_wasm) 0 else @intFromEnum(std.c.E.RANGE);
 
 // ============================================================================
 // Internal Helpers
@@ -341,7 +346,7 @@ pub export fn tky_str_from_byte(b: i64) callconv(.c) TkyVal {
 pub export fn tky_str_parse_int(s: TkyVal) callconv(.c) i64 {
     const data = tky_str_cstr(s);
     if (data[0] == 0) return 0;
-    return @intCast(std.c.strtoll(@ptrCast(data), null, 10));
+    return @intCast(sys.strtoll(@ptrCast(data), null, 10));
 }
 
 pub export fn tky_str_index_of(hay: TkyVal, needle: TkyVal) callconv(.c) i64 {
@@ -413,7 +418,7 @@ pub export fn tky_str_split(s: TkyVal, sep: TkyVal) callconv(.c) TkyVal {
         const list = rc.tky_list_new(@intCast(data.len), elems);
         if (elems) |arr| {
             for (0..data.len) |i| rc.release(arr[i]);
-            std.c.free(arr);
+            sys.free(arr);
         }
         return list;
     }
@@ -445,7 +450,7 @@ pub export fn tky_str_split(s: TkyVal, sep: TkyVal) callconv(.c) TkyVal {
     const list = rc.tky_list_new(@intCast(count), elems);
     if (elems) |arr| {
         for (0..count) |j| rc.release(arr[j]);
-        std.c.free(arr);
+        sys.free(arr);
     }
     return list;
 }
@@ -503,20 +508,30 @@ fn floatToString(comptime T: type, x: T) TkyVal {
     if (std.math.isInf(x)) return tky_str_from_cstr(if (x < 0.0) "-Infinity" else "Infinity");
     if (x == 0.0) return tky_str_from_cstr(if (isNegZero(T, x)) "-0.0" else "0.0");
     var buf: [64]u8 = undefined;
-    const fmt: [*:0]const u8 = if (T == f64) "%.17g" else "%.9g";
-    const n = snprintf(&buf, buf.len, fmt, @as(f64, x));
-    const len: usize = if (n > 0) @min(@as(usize, @intCast(n)), buf.len - 1) else 0;
-    return tky_str_new(&buf, len);
+    if (comptime is_wasm) {
+        const out = std.fmt.bufPrint(&buf, "{d}", .{x}) catch return tky_str_new("", 0);
+        return tky_str_new(out.ptr, out.len);
+    } else {
+        const fmt: [*:0]const u8 = if (T == f64) "%.17g" else "%.9g";
+        const n = native_c.snprintf(&buf, buf.len, fmt, @as(f64, x));
+        const len: usize = if (n > 0) @min(@as(usize, @intCast(n)), buf.len - 1) else 0;
+        return tky_str_new(&buf, len);
+    }
 }
 
 fn floatToJsonString(comptime T: type, x: T) TkyVal {
     if (std.math.isNan(x) or std.math.isInf(x)) return tky_str_from_cstr("null");
     if (x == 0.0) return tky_str_from_cstr("0");
     var buf: [64]u8 = undefined;
-    const fmt: [*:0]const u8 = if (T == f64) "%.17g" else "%.9g";
-    const n = snprintf(&buf, buf.len, fmt, @as(f64, x));
-    const len: usize = if (n > 0) @min(@as(usize, @intCast(n)), buf.len - 1) else 0;
-    return tky_str_new(&buf, len);
+    if (comptime is_wasm) {
+        const out = std.fmt.bufPrint(&buf, "{d}", .{x}) catch return tky_str_new("", 0);
+        return tky_str_new(out.ptr, out.len);
+    } else {
+        const fmt: [*:0]const u8 = if (T == f64) "%.17g" else "%.9g";
+        const n = native_c.snprintf(&buf, buf.len, fmt, @as(f64, x));
+        const len: usize = if (n > 0) @min(@as(usize, @intCast(n)), buf.len - 1) else 0;
+        return tky_str_new(&buf, len);
+    }
 }
 
 fn floatParseChecked(comptime T: type, data: [*]const u8, len: usize) ?T {
@@ -529,22 +544,31 @@ fn floatParseChecked(comptime T: type, data: [*]const u8, len: usize) ?T {
     if (start == end) return null;
     if (bytes[start] == 0x0b or bytes[start] == 0x0c) return null;
 
-    const start_ptr: [*:0]const u8 = @ptrCast(data + start);
-    const expected_end: [*:0]const u8 = @ptrCast(data + end);
-    std.c._errno().* = 0;
-    var endptr: [*:0]const u8 = undefined;
-    const v: T = if (T == f64) strtod(start_ptr, &endptr) else strtof(start_ptr, &endptr);
-    if (endptr == start_ptr or endptr != expected_end) return null;
-    if (std.c._errno().* == ERANGE and std.math.isInf(v)) return null;
-    return v;
+    if (comptime is_wasm) {
+        return std.fmt.parseFloat(T, bytes[start..end]) catch null;
+    } else {
+        const start_ptr: [*:0]const u8 = @ptrCast(data + start);
+        const expected_end: [*:0]const u8 = @ptrCast(data + end);
+        std.c._errno().* = 0;
+        var endptr: [*:0]const u8 = undefined;
+        const v: T = if (T == f64) native_c.strtod(start_ptr, &endptr) else native_c.strtof(start_ptr, &endptr);
+        if (endptr == start_ptr or endptr != expected_end) return null;
+        if (std.c._errno().* == ERANGE and std.math.isInf(v)) return null;
+        return v;
+    }
 }
 
 fn floatParseSimple(comptime T: type, s: TkyVal) T {
-    const c = tky_str_cstr(s);
-    var end: [*:0]const u8 = undefined;
-    const v: T = if (T == f64) strtod(c, &end) else strtof(c, &end);
-    if (end == c or end[0] != 0) return std.math.nan(T);
-    return v;
+    if (comptime is_wasm) {
+        const str = abi.tkyValAsString(s) orelse return std.math.nan(T);
+        return floatParseChecked(T, str.dataConstPtr(), str.len) orelse std.math.nan(T);
+    } else {
+        const c_s = tky_str_cstr(s);
+        var end: [*:0]const u8 = undefined;
+        const v: T = if (T == f64) native_c.strtod(c_s, &end) else native_c.strtof(c_s, &end);
+        if (end == c_s or end[0] != 0) return std.math.nan(T);
+        return v;
+    }
 }
 
 // ============================================================================

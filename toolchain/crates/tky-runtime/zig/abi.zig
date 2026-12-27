@@ -173,14 +173,16 @@ pub const TkyString = extern struct {
     hdr: TkyObjHeader = .{},
     len: usize = 0,
 
+    pub const data_offset: usize = @offsetOf(TkyString, "len") + @sizeOf(usize);
+
     pub inline fn dataPtr(self: *TkyString) [*]u8 {
         const base: [*]u8 = @ptrCast(self);
-        return base + 32;
+        return base + data_offset;
     }
 
     pub inline fn dataConstPtr(self: *const TkyString) [*]const u8 {
         const base: [*]const u8 = @ptrCast(self);
-        return base + 32;
+        return base + data_offset;
     }
 
     pub inline fn slice(self: *const TkyString) []const u8 {
@@ -371,6 +373,8 @@ pub const TkyCpuCtx = extern struct {
     regs: [22]u64 = @splat(0),
 };
 
+const is_wasm32 = @sizeOf(usize) == 4;
+
 comptime {
     // TkyObjMeta
     std.debug.assert(@sizeOf(TkyObjMeta) == 16);
@@ -396,19 +400,20 @@ comptime {
 
     // TkyString
     std.debug.assert(@offsetOf(TkyString, "len") == 24);
+    std.debug.assert(TkyString.data_offset == (if (is_wasm32) 28 else 32));
     std.debug.assert(@sizeOf(TkyString) == 32);
 
     // TkyVec
     std.debug.assert(@offsetOf(TkyVec, "len") == 24);
-    std.debug.assert(@offsetOf(TkyVec, "cap") == 32);
-    std.debug.assert(@offsetOf(TkyVec, "data") == 40);
-    std.debug.assert(@sizeOf(TkyVec) == 48);
+    std.debug.assert(@offsetOf(TkyVec, "cap") == (if (is_wasm32) 28 else 32));
+    std.debug.assert(@offsetOf(TkyVec, "data") == (if (is_wasm32) 32 else 40));
+    std.debug.assert(@sizeOf(TkyVec) == (if (is_wasm32) 40 else 48));
 
     // TkyBuf
     std.debug.assert(@offsetOf(TkyBuf, "len") == 24);
-    std.debug.assert(@offsetOf(TkyBuf, "cap") == 32);
-    std.debug.assert(@offsetOf(TkyBuf, "data") == 40);
-    std.debug.assert(@sizeOf(TkyBuf) == 48);
+    std.debug.assert(@offsetOf(TkyBuf, "cap") == (if (is_wasm32) 28 else 32));
+    std.debug.assert(@offsetOf(TkyBuf, "data") == (if (is_wasm32) 32 else 40));
+    std.debug.assert(@sizeOf(TkyBuf) == (if (is_wasm32) 40 else 48));
 
     // TkySlab (IBSL v1)
     std.debug.assert(@sizeOf(TkySlab) == 64);
@@ -427,25 +432,25 @@ comptime {
     std.debug.assert(@offsetOf(TkyFiberCtx, "worker_id") == 8);
     std.debug.assert(@offsetOf(TkyFiberCtx, "cancel_mask_depth") == 12);
     std.debug.assert(@offsetOf(TkyFiberCtx, "fiber") == 16);
-    std.debug.assert(@offsetOf(TkyFiberCtx, "fuel") == 24);
-    std.debug.assert(@offsetOf(TkyFiberCtx, "_fuel_pad") == 28);
-    std.debug.assert(@sizeOf(TkyFiberCtx) == 32);
+    std.debug.assert(@offsetOf(TkyFiberCtx, "fuel") == (if (is_wasm32) 20 else 24));
+    std.debug.assert(@offsetOf(TkyFiberCtx, "_fuel_pad") == (if (is_wasm32) 24 else 28));
+    std.debug.assert(@sizeOf(TkyFiberCtx) == (if (is_wasm32) 28 else 32));
 
     // TkyCoroFrame
-    std.debug.assert(@sizeOf(TkyCoroFrame) == 40);
+    std.debug.assert(@sizeOf(TkyCoroFrame) == (if (is_wasm32) 24 else 40));
     std.debug.assert(@offsetOf(TkyCoroFrame, "resume_fn") == 0);
-    std.debug.assert(@offsetOf(TkyCoroFrame, "drop_fn") == 8);
-    std.debug.assert(@offsetOf(TkyCoroFrame, "parent") == 16);
-    std.debug.assert(@offsetOf(TkyCoroFrame, "owned_env") == 24);
-    std.debug.assert(@offsetOf(TkyCoroFrame, "state") == 32);
-    std.debug.assert(@offsetOf(TkyCoroFrame, "flags") == 36);
+    std.debug.assert(@offsetOf(TkyCoroFrame, "drop_fn") == (if (is_wasm32) 4 else 8));
+    std.debug.assert(@offsetOf(TkyCoroFrame, "parent") == (if (is_wasm32) 8 else 16));
+    std.debug.assert(@offsetOf(TkyCoroFrame, "owned_env") == (if (is_wasm32) 12 else 24));
+    std.debug.assert(@offsetOf(TkyCoroFrame, "state") == (if (is_wasm32) 16 else 32));
+    std.debug.assert(@offsetOf(TkyCoroFrame, "flags") == (if (is_wasm32) 20 else 36));
 
     // TkyClosure / TkyLayer / TkyRef / TkyCpuCtx
     std.debug.assert(@offsetOf(TkyClosure, "fn_ptr") == 24);
-    std.debug.assert(@offsetOf(TkyClosure, "ncaptures") == 32);
-    std.debug.assert(@offsetOf(TkyClosure, "flags") == 36);
-    std.debug.assert(@offsetOf(TkyClosure, "coro_create_fn") == 40);
-    std.debug.assert(@sizeOf(TkyClosure) == 48);
+    std.debug.assert(@offsetOf(TkyClosure, "ncaptures") == (if (is_wasm32) 28 else 32));
+    std.debug.assert(@offsetOf(TkyClosure, "flags") == (if (is_wasm32) 32 else 36));
+    std.debug.assert(@offsetOf(TkyClosure, "coro_create_fn") == (if (is_wasm32) 36 else 40));
+    std.debug.assert(@sizeOf(TkyClosure) == (if (is_wasm32) 40 else 48));
     std.debug.assert(@offsetOf(TkyLayer, "count") == 24);
     std.debug.assert(@sizeOf(TkyLayer) == 32);
     std.debug.assert(@sizeOf(TkyRef) == 32);

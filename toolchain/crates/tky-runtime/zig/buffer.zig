@@ -1,7 +1,10 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const abi = @import("abi.zig");
 const rc = @import("rc.zig");
 const collections = @import("collections.zig");
+const is_wasm = builtin.target.cpu.arch.isWasm();
+const sys = if (is_wasm) @import("libc_wasm32.zig") else std.c;
 
 const max_usize: usize = std.math.maxInt(usize);
 const slab_overhead: usize = abi.SIMD_ALIGN + @sizeOf(abi.TkySlab);
@@ -28,7 +31,7 @@ inline fn truncateU8(val: i64) u8 {
 inline fn allocAligned64(size: usize, ctx: [*:0]const u8) ?[*]u8 {
     if (size == 0) return null;
     var raw: ?*anyopaque = null;
-    if (std.c.posix_memalign(&raw, abi.SIMD_ALIGN, size) != 0) {
+    if (sys.posix_memalign(&raw, abi.SIMD_ALIGN, size) != 0) {
         rc.tky_oom_abort(ctx);
     }
     const ptr = raw orelse rc.tky_oom_abort(ctx);
@@ -74,7 +77,7 @@ fn checkSlabI64Len(len: u64, ctx: [*:0]const u8) void {
     const max_len: u64 = @intCast((max_usize - slab_overhead) / @sizeOf(i64));
     if (len > max_len) {
         rc.stderrPrint("tky_rt: {s}\n", .{ctx});
-        std.c.abort();
+        sys.abort();
     }
 }
 
@@ -104,7 +107,7 @@ pub fn bufReserve(b: *abi.TkyBuf, extra: usize) void {
     const ndata = allocAligned64(ncap, "tky_buf_reserve") orelse rc.tky_oom_abort("tky_buf_reserve");
     if (b.data) |old| {
         if (b.len > 0) @memcpy(ndata[0..b.len], old[0..b.len]);
-        std.c.free(@ptrCast(old));
+        sys.free(@ptrCast(old));
     }
     b.data = ndata;
     b.cap = ncap;
@@ -113,7 +116,7 @@ pub fn bufReserve(b: *abi.TkyBuf, extra: usize) void {
 pub fn bufDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     const hdr = obj orelse return;
     const b: *abi.TkyBuf = @ptrCast(@alignCast(hdr));
-    if (b.data) |data| std.c.free(@ptrCast(data));
+    if (b.data) |data| sys.free(@ptrCast(data));
     b.data = null;
     b.len = 0;
     b.cap = 0;
@@ -142,7 +145,7 @@ pub fn bufAppendBytes(b: *abi.TkyBuf, bytes: []const u8) void {
 pub fn slabAllocRaw(len: u64, elem_size: u64, payload_bytes: usize) *abi.TkySlab {
     if (payload_bytes > max_usize - slab_overhead) {
         rc.stderrWrite("tky_rt: IBSL Slab allocation size overflow\n");
-        std.c.abort();
+        sys.abort();
     }
     const total = slab_overhead + payload_bytes;
     const raw = allocAligned64PreHeader(total, "tky_slab_alloc_raw");
@@ -310,7 +313,7 @@ pub export fn tky_mut_buf_push_int(buf: abi.TkyVal, n: i64) callconv(.c) void {
 }
 
 pub export fn tky_mut_buf_from_raw(ptr: ?[*]const u8, len: usize) callconv(.c) abi.TkyVal {
-    const hint: i64 = if (len <= @as(usize, @intCast(std.math.maxInt(i64)))) @intCast(len) else -1;
+    const hint: i64 = if (@sizeOf(usize) < 8 or len <= std.math.maxInt(i64)) @intCast(len) else -1;
     const bval = tky_mut_buf_with_capacity(hint);
     if (len > 0) {
         if (ptr) |src| {
@@ -377,7 +380,7 @@ pub export fn tky_mut_buf_to_string(buf: abi.TkyVal) callconv(.c) abi.TkyVal {
 
 pub export fn tky_mut_buf_from_string(s: abi.TkyVal) callconv(.c) abi.TkyVal {
     const len: usize = if (abi.tkyValAsString(s)) |str| str.len else 0;
-    const hint: i64 = if (len <= @as(usize, @intCast(std.math.maxInt(i64)))) @intCast(len) else -1;
+    const hint: i64 = if (@sizeOf(usize) < 8 or len <= std.math.maxInt(i64)) @intCast(len) else -1;
     const bval = tky_mut_buf_with_capacity(hint);
     tky_mut_buf_push_str(bval, s);
     return bval;
@@ -640,7 +643,7 @@ pub export fn tky_simd_box(elem: u8, lanes: u16, data: ?*const anyopaque, byte_l
 pub export fn tky_simd_unbox_ptr(v: abi.TkyVal, elem: u8, lanes: u16, byte_len: u16) callconv(.c) ?[*]const u8 {
     const obj = abi.tkyValAsObj(v, abi.TKY_OBJ_SIMD) orelse {
         rc.stderrPrint("tky_rt: expected boxed Simd object (tag={d})\n", .{v.tag});
-        std.c.abort();
+        sys.abort();
     };
     const base: [*]const u8 = @ptrCast(obj);
     const meta_bytes = base + 24;
@@ -653,7 +656,7 @@ pub export fn tky_simd_unbox_ptr(v: abi.TkyVal, elem: u8, lanes: u16, byte_len: 
             "tky_rt: Simd shape mismatch (expected {d}/{d}/{d}, got {d}/{d}/{d})\n",
             .{ elem, lanes, byte_len, meta_bytes[0], got_lanes, got_len },
         );
-        std.c.abort();
+        sys.abort();
     }
     return base + simd_header_bytes;
 }
@@ -663,17 +666,17 @@ pub export fn tky_simd_from_array(arr: abi.TkyVal, elem: u8, lanes: u16, out_byt
     const out: [*]u8 = @ptrCast(out_bytes orelse {
         if (byte_len == 0) return;
         rc.stderrWrite("tky_rt: simd.fromArray expects non-null output buffer\n");
-        std.c.abort();
+        sys.abort();
     });
     @memset(out[0..byte_len], 0);
     const obj = abi.tkyValAsObj(arr, abi.TKY_OBJ_ARRAY) orelse {
         rc.stderrWrite("tky_rt: simd.fromArray expects Array\n");
-        std.c.abort();
+        sys.abort();
     };
     const v: *const abi.TkyVec = @ptrCast(@alignCast(obj));
     if (v.len < lanes) {
         rc.stderrPrint("tky_rt: simd.fromArray expected at least {d} elements, got {d}\n", .{ lanes, v.len });
-        std.c.abort();
+        sys.abort();
     }
     if (v.data == null) return;
     for (0..lanes) |i| {
@@ -686,13 +689,13 @@ pub export fn tky_simd_from_list(list: abi.TkyVal, elem: u8, lanes: u16, out_byt
     const out: [*]u8 = @ptrCast(out_bytes orelse {
         if (byte_len == 0) return;
         rc.stderrWrite("tky_rt: simd.fromList expects non-null output buffer\n");
-        std.c.abort();
+        sys.abort();
     });
     @memset(out[0..byte_len], 0);
     const n = rc.tky_box_len(list);
     if (n < lanes) {
         rc.stderrPrint("tky_rt: simd.fromList expected at least {d} elements, got {d}\n", .{ lanes, n });
-        std.c.abort();
+        sys.abort();
     }
     for (0..lanes) |i| {
         const ev = rc.tky_box_get(list, @intCast(i));
@@ -707,7 +710,7 @@ pub export fn tky_simd_to_array(in_bytes: ?*const anyopaque, elem: u8, lanes: u1
     if (lanes > 0) {
         const src: [*]const u8 = @ptrCast(in_bytes orelse {
             rc.stderrWrite("tky_rt: simd.toArray expects non-null input buffer\n");
-            std.c.abort();
+            sys.abort();
         });
         const dst = v.data.?;
         for (0..lanes) |i| {
@@ -724,14 +727,14 @@ pub export fn tky_simd_check_bounds(byte_off: i64, width: i64, total_bytes: i64,
             "tky_rt: simd access out of bounds (off={d}, width={d}, len={d})\n",
             .{ byte_off, width, total_bytes },
         );
-        std.c.abort();
+        sys.abort();
     }
     if (aligned and align_req > 0 and @rem(byte_off, align_req) != 0) {
         rc.stderrPrint(
             "tky_rt: simd aligned access requires {d}-byte alignment, got {d}\n",
             .{ align_req, byte_off },
         );
-        std.c.abort();
+        sys.abort();
     }
 }
 
@@ -744,7 +747,7 @@ pub export fn tky_simd_store_slab(
 ) callconv(.c) abi.TkyVal {
     const src = slabAs(slab) orelse {
         rc.stderrWrite("tky_rt: simd.storeSlab expects Slab\n");
-        std.c.abort();
+        sys.abort();
     };
     const total_bytes: usize = @intCast(src.len * src.elem_size);
     tky_simd_check_bounds(byte_off, byte_len, @intCast(total_bytes), aligned);

@@ -3973,7 +3973,18 @@ pub export fn tky_proc_set_jobs(requested: i64) callconv(.c) void {
     }
 }
 
+// Keep asm-referenced fiber entry and context-switch symbols alive under ThinLTO.
+noinline fn retainFiberAsmSymbolsForThinLto() void {
+    const keep_switch: *const anyopaque = @ptrCast(&tky_ctx_switch);
+    const keep_tramp: *const anyopaque = @ptrCast(&tky_fiber_trampoline);
+    const keep_entry: *const anyopaque = @ptrCast(&tky_fiber_entry);
+    std.mem.doNotOptimizeAway(keep_switch);
+    std.mem.doNotOptimizeAway(keep_tramp);
+    std.mem.doNotOptimizeAway(keep_entry);
+}
+
 pub export fn tky_runtime_run(entry: abi.TkyMainFn) callconv(.c) c_int {
+    retainFiberAsmSymbolsForThinLto();
     if (builtin.target.os.tag != .windows) {
         _ = signal(@intFromEnum(std.c.SIG.PIPE), SIG_IGN);
     }

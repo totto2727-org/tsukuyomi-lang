@@ -1,9 +1,10 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const abi = @import("abi.zig");
 const rc = @import("rc.zig");
-const fiber = @import("fiber.zig");
-
-extern fn tky_val_eq(a: abi.TkyVal, b: abi.TkyVal) callconv(.c) bool;
+const is_wasm = builtin.target.cpu.arch.isWasm();
+const sys = if (is_wasm) @import("libc_wasm32.zig") else std.c;
+const fiber = if (is_wasm) @import("fiber_wasm32.zig") else @import("fiber.zig");
 
 const max_usize: usize = std.math.maxInt(usize);
 const max_capacity_hint: i64 = 16_777_216;
@@ -151,7 +152,7 @@ fn vecPromoteToBoxed(v: *abi.TkyVec) void {
     }
     const max_elems = max_usize / @sizeOf(abi.TkyVal);
     if (v.cap > max_elems) rc.tky_oom_abort("vecPromoteToBoxed");
-    const raw = std.c.calloc(v.cap, @sizeOf(abi.TkyVal)) orelse rc.tky_oom_abort("vecPromoteToBoxed");
+    const raw = sys.calloc(v.cap, @sizeOf(abi.TkyVal)) orelse rc.tky_oom_abort("vecPromoteToBoxed");
     const dst: [*]abi.TkyVal = @ptrCast(@alignCast(raw));
     if (v.len > 0) {
         if (layout == abi.TKY_ARRAY_LAYOUT_I64) {
@@ -162,7 +163,7 @@ fn vecPromoteToBoxed(v: *abi.TkyVec) void {
             for (0..v.len) |i| dst[i] = abi.tkyF64(src[i]);
         }
     }
-    if (v.data) |old| std.c.free(@ptrCast(old));
+    if (v.data) |old| sys.free(@ptrCast(old));
     v.data = dst;
     v.hdr.tag = abi.TKY_ARRAY_LAYOUT_VAL;
 }
@@ -171,16 +172,16 @@ pub fn arrAllocLayout(kind: u32, layout: u32, cap: usize) *abi.TkyVec {
     const elem_size = vecElemSize(layout);
     if (cap > max_usize / elem_size) {
         rc.stderrWrite("tky_rt: array capacity overflow\n");
-        std.c.abort();
+        sys.abort();
     }
     const hdr = rc.allocObj(@sizeOf(abi.TkyVec), kind, layout, vecDrop);
     const v: *abi.TkyVec = @ptrCast(@alignCast(hdr));
     v.len = 0;
     v.cap = cap;
     if (cap > 0) {
-        const mem = std.c.calloc(cap, elem_size) orelse {
+        const mem = sys.calloc(cap, elem_size) orelse {
             rc.stderrPrint("tky_rt: out of memory allocating array ({d} elements)\n", .{cap});
-            std.c.abort();
+            sys.abort();
         };
         v.data = @ptrCast(@alignCast(mem));
     } else {
@@ -207,7 +208,7 @@ fn vecGrowTo(v: *abi.TkyVec, needed: usize) bool {
         ncap *= 2;
     }
     const old: ?*anyopaque = if (v.data) |d| @ptrCast(d) else null;
-    const raw = std.c.realloc(old, ncap * elem_size) orelse return false;
+    const raw = sys.realloc(old, ncap * elem_size) orelse return false;
     v.data = @ptrCast(@alignCast(raw));
     v.cap = ncap;
     return true;
@@ -226,10 +227,10 @@ pub fn arrPushUncheckedGrow(v: *abi.TkyVec, val: abi.TkyVal) bool {
         const needed = v.len + 1;
         if (needed > max_elems) return false;
         const ncap = @max(v.cap, needed);
-        const raw = std.c.calloc(ncap, @sizeOf(abi.TkyVal)) orelse return false;
+        const raw = sys.calloc(ncap, @sizeOf(abi.TkyVal)) orelse return false;
         const dst: [*]abi.TkyVal = @ptrCast(@alignCast(raw));
         for (0..v.len) |i| dst[i] = vecBorrowVal(v, i);
-        if (v.data) |old| std.c.free(@ptrCast(old));
+        if (v.data) |old| sys.free(@ptrCast(old));
         v.data = dst;
         v.cap = ncap;
         v.hdr.tag = abi.TKY_ARRAY_LAYOUT_VAL;
@@ -250,7 +251,7 @@ pub fn vecDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
         if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL) {
             for (0..v.len) |i| rc.release(data[i]);
         }
-        std.c.free(@ptrCast(data));
+        sys.free(@ptrCast(data));
     }
     v.data = null;
     v.len = 0;
@@ -461,7 +462,7 @@ fn htRehash(m: *abi.TkyMap, new_cap: usize) void {
                 nslots[idx] = old[i];
             }
         }
-        std.c.free(@ptrCast(old));
+        sys.free(@ptrCast(old));
     }
     m.slots = nslots;
     m.cap = new_cap;
@@ -502,7 +503,7 @@ fn htSetInplace(m: *abi.TkyMap, key: abi.TkyVal, val: abi.TkyVal) void {
                 if (first_tomb == null) first_tomb = idx;
             },
             else => {
-                if (tky_val_eq(slots[idx].key, key)) {
+                if (rc.tky_val_eq(slots[idx].key, key)) {
                     const nv = rc.retain(val);
                     rc.release(slots[idx].val);
                     slots[idx].val = nv;
@@ -521,7 +522,7 @@ fn htRemoveInplace(m: *abi.TkyMap, key: abi.TkyVal) bool {
     var idx: usize = @as(usize, rc.valHashU32(key)) & mask;
     while (true) {
         if (slots[idx].state == slot_empty) return false;
-        if (slots[idx].state == slot_occupied and tky_val_eq(slots[idx].key, key)) {
+        if (slots[idx].state == slot_occupied and rc.tky_val_eq(slots[idx].key, key)) {
             rc.release(slots[idx].key);
             rc.release(slots[idx].val);
             slots[idx] = .{
@@ -543,7 +544,7 @@ pub fn htFindPtr(m: *const abi.TkyMap, key: abi.TkyVal) ?*const abi.TkyVal {
     var idx: usize = @as(usize, rc.valHashU32(key)) & mask;
     while (true) {
         if (slots[idx].state == slot_empty) return null;
-        if (slots[idx].state == slot_occupied and tky_val_eq(slots[idx].key, key)) {
+        if (slots[idx].state == slot_occupied and rc.tky_val_eq(slots[idx].key, key)) {
             return &slots[idx].val;
         }
         idx = (idx + 1) & mask;
@@ -593,7 +594,7 @@ fn htClear(m: *abi.TkyMap) void {
                 rc.release(slots[i].val);
             }
         }
-        std.c.free(@ptrCast(slots));
+        sys.free(@ptrCast(slots));
     }
     m.slots = null;
     m.len = 0;
@@ -635,7 +636,7 @@ fn htKeysList(m: *const abi.TkyMap) abi.TkyVal {
     if (m.len == 0) return rc.tky_list_new(0, null);
     const raw = rc.xcalloc(m.len, @sizeOf(abi.TkyVal), "tky_ht_keys_list");
     const keys: [*]abi.TkyVal = @ptrCast(@alignCast(raw));
-    defer std.c.free(@ptrCast(keys));
+    defer sys.free(@ptrCast(keys));
     const slots = m.slots.?;
     var k: usize = 0;
     for (0..m.cap) |i| {
@@ -652,22 +653,22 @@ fn htKeysList(m: *const abi.TkyMap) abi.TkyVal {
 
 fn htValuesList(m: *const abi.TkyMap) abi.TkyVal {
     const kvs = htCollectSortedKvs(m) orelse return rc.tky_list_new(0, null);
-    defer std.c.free(@ptrCast(kvs));
+    defer sys.free(@ptrCast(kvs));
     const n = m.len;
     const raw = rc.xcalloc(n, @sizeOf(abi.TkyVal), "tky_ht_values_list");
     const vals: [*]abi.TkyVal = @ptrCast(@alignCast(raw));
-    defer std.c.free(@ptrCast(vals));
+    defer sys.free(@ptrCast(vals));
     for (0..n) |i| vals[i] = kvs[i].val;
     return rc.tky_list_new(@intCast(n), vals);
 }
 
 fn htEntriesList(m: *const abi.TkyMap) abi.TkyVal {
     const kvs = htCollectSortedKvs(m) orelse return rc.tky_list_new(0, null);
-    defer std.c.free(@ptrCast(kvs));
+    defer sys.free(@ptrCast(kvs));
     const n = m.len;
     const raw = rc.xcalloc(n, @sizeOf(abi.TkyVal), "tky_ht_entries_list");
     const pairs: [*]abi.TkyVal = @ptrCast(@alignCast(raw));
-    defer std.c.free(@ptrCast(pairs));
+    defer sys.free(@ptrCast(pairs));
     for (0..n) |i| {
         const fs = [_]abi.TkyVal{ kvs[i].key, kvs[i].val };
         pairs[i] = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &fs);
@@ -1296,7 +1297,7 @@ fn arrayParallelExec(
 
     const tasks_raw = rc.xcalloc(num_chunks, @sizeOf(ParChunkTask), "tky_array_parallel_exec");
     const tasks: [*]ParChunkTask = @ptrCast(@alignCast(tasks_raw));
-    defer std.c.free(@ptrCast(tasks));
+    defer sys.free(@ptrCast(tasks));
 
     for (0..num_chunks) |c| {
         const start = c * chunk_sz;
@@ -1312,7 +1313,7 @@ fn arrayParallelExec(
 
     const chunks_raw = rc.xcalloc(num_chunks, @sizeOf(abi.TkyVal), "tky_array_parallel_exec");
     const out_chunks: [*]abi.TkyVal = @ptrCast(@alignCast(chunks_raw));
-    defer std.c.free(@ptrCast(out_chunks));
+    defer sys.free(@ptrCast(out_chunks));
     for (0..num_chunks) |c| out_chunks[c] = abi.tkyUnit();
 
     var err_val = abi.tkyUnit();
