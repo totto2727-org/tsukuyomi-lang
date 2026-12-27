@@ -97,6 +97,7 @@ pub const fiber = struct {
     pub extern fn tky_fiber_blocking(ctx: *TkyFiberCtx, env: ?*const TkyEnv, thunk: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
     pub extern fn tky_coro_new_fiber_blocking(env: ?*const TkyEnv, thunk: TkyVal) callconv(.c) *TkyCoroFrame;
     pub extern fn tky_coro_new_array_parallel(env: ?*const TkyEnv, mode: i32, chunk_size: i64, count_arg: i64, fn_val: TkyVal, src_arr: TkyVal) callconv(.c) *TkyCoroFrame;
+    pub extern fn tky_coro_new_hof(env: ?*const TkyEnv, op: i32, argc: u32, argv: ?[*]const TkyVal) callconv(.c) *TkyCoroFrame;
     pub extern fn tky_scope_acquire_release(ctx: *TkyFiberCtx, env: ?*const TkyEnv, acquire_thunk: TkyVal, release_fn: TkyVal, use_fn: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
     pub extern fn tky_scope_ensuring(ctx: *TkyFiberCtx, env: ?*const TkyEnv, body_thunk: TkyVal, finalizer_thunk: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
     pub extern fn tky_scope_on_interrupt(ctx: *TkyFiberCtx, env: ?*const TkyEnv, body_thunk: TkyVal, interrupt_thunk: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
@@ -121,6 +122,7 @@ pub const fiber = struct {
     pub extern fn tky_sys_jobs() callconv(.c) i64;
     pub extern fn tky_proc_set_jobs(requested: i64) callconv(.c) void;
     pub extern fn tky_runtime_run(entry: TkyMainFn) callconv(.c) c_int;
+    pub extern fn tky_runtime_run_coro(entry_create: abi.TkyMainCoroCreateFn) callconv(.c) c_int;
     pub extern fn tky_rt_stackless_fibers_spawned() callconv(.c) i64;
     pub extern fn tky_rt_stackful_fibers_spawned() callconv(.c) i64;
     pub extern fn tky_rt_stackful_promotions() callconv(.c) i64;

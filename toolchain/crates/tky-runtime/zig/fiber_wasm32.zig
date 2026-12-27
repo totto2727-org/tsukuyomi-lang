@@ -2067,6 +2067,34 @@ pub export fn tky_runtime_run(entry: abi.TkyMainFn) callconv(.c) c_int {
     return exit_code;
 }
 
+pub export fn tky_runtime_run_coro(entry_create: abi.TkyMainCoroCreateFn) callconv(.c) c_int {
+    os.initWasiArgsOnce();
+    g_stackless_spawned = 0;
+    g_stackful_spawned = 0;
+    g_stackful_promotions = 0;
+    g_ready_head = null;
+    g_ready_tail = null;
+    var root_fib: WasmFiber = .{ .is_root = true, .top_frame = entry_create() };
+    stepFiber(&root_fib);
+    while (!root_fib.finished) {
+        if (readyPop()) |rf| {
+            stepFiber(rf);
+        } else if (sleepWakeEarliest()) {
+            continue;
+        } else {
+            stepFiber(&root_fib);
+        }
+    }
+    const st = root_fib.status;
+    rc.release(root_fib.outcome.value);
+    root_fib.outcome.value = abi.tkyUnit();
+    const exit_code = os.tky_proc_get_exit_code();
+    g_main_ok = (st == abi.TKY_DONE_OK and exit_code == 0);
+    if (st == abi.TKY_DONE_EXIT) return exit_code;
+    if (st != abi.TKY_DONE_OK) return if (exit_code != 0) exit_code else 1;
+    return exit_code;
+}
+
 const TkyFiberBlockingFrameWasm = extern struct {
     hdr: abi.TkyCoroFrame = undefined,
     thunk: abi.TkyVal = .{},
@@ -2182,5 +2210,74 @@ pub export fn tky_coro_new_array_parallel(
     frame.count_arg = count_arg;
     frame.fn_val = rc.retain(fn_val);
     frame.src_arr = rc.retain(src_arr);
+    return &frame.hdr;
+}
+
+const TkyHofFrameWasm = extern struct {
+    hdr: abi.TkyCoroFrame = undefined,
+    op: i32 = 0,
+    _pad: i32 = 0,
+    fn_val: abi.TkyVal = .{},
+    acc: abi.TkyVal = .{},
+    col_val: abi.TkyVal = .{},
+};
+
+fn hofResumeWasm(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    raw: ?*abi.TkyCoroFrame,
+    _: c_int,
+    _: abi.TkyVal,
+    out_status: ?*c_int,
+    out_val: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const f: *TkyHofFrameWasm = @ptrCast(@alignCast(raw.?));
+    out_status.?.* = switch (f.op) {
+        0 => rc.tky_list_map(ctx, env, f.fn_val, f.col_val, out_val.?),
+        1 => rc.tky_list_fold(ctx, env, f.fn_val, f.acc, f.col_val, out_val.?),
+        2 => collections_wasm.tky_array_map(ctx, env, f.fn_val, f.col_val, out_val),
+        3 => collections_wasm.tky_array_fold(ctx, env, f.fn_val, f.acc, f.col_val, out_val),
+        4 => collections_wasm.tky_array_filter(ctx, env, f.fn_val, f.col_val, out_val),
+        5 => collections_wasm.tky_array_tabulate(ctx, env, f.col_val.payload.i64_val, f.fn_val, out_val),
+        else => collections_wasm.tky_array_map_with_index(ctx, env, f.fn_val, f.col_val, out_val),
+    };
+    return abi.TKY_CORO_READY;
+}
+
+fn hofDropWasm(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+    const f: *TkyHofFrameWasm = @ptrCast(@alignCast(raw.?));
+    rc.release(f.fn_val);
+    rc.release(f.acc);
+    rc.release(f.col_val);
+    rc.tky_shared_env_unref(f.hdr.owned_env);
+    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyHofFrameWasm));
+}
+
+pub export fn tky_coro_new_hof(
+    env: ?*const abi.TkyEnv,
+    op: i32,
+    argc: u32,
+    argv: ?[*]const abi.TkyVal,
+) callconv(.c) *abi.TkyCoroFrame {
+    const frame = allocCoroFrame(TkyHofFrameWasm, hofResumeWasm, hofDropWasm);
+    frame.hdr.owned_env = rc.sharedEnvFromRaw(env);
+    frame.op = op;
+    if (argv) |av| {
+        switch (op) {
+            1, 3 => if (argc >= 3) {
+                frame.fn_val = rc.retain(av[0]);
+                frame.acc = rc.retain(av[1]);
+                frame.col_val = rc.retain(av[2]);
+            },
+            5 => if (argc >= 2) {
+                frame.col_val = rc.retain(av[0]);
+                frame.fn_val = rc.retain(av[1]);
+            },
+            else => if (argc >= 2) {
+                frame.fn_val = rc.retain(av[0]);
+                frame.col_val = rc.retain(av[1]);
+            },
+        }
+    }
     return &frame.hdr;
 }

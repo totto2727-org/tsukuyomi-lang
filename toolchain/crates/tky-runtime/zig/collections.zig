@@ -26,7 +26,7 @@ const ParMode = enum(c_int) {
     map_with_index = 2,
 };
 
-const ParChunkTask = extern struct {
+pub const ParChunkTask = extern struct {
     mode: c_int,
     _pad: c_int = 0,
     fn_val: abi.TkyVal,
@@ -45,7 +45,7 @@ pub fn capacityHint(cap: i64) usize {
     return if (cap > 0 and cap <= max_capacity_hint) @intCast(cap) else 0;
 }
 
-inline fn vecAs(val: abi.TkyVal, comptime kind: u32) ?*abi.TkyVec {
+pub inline fn vecAs(val: abi.TkyVal, comptime kind: u32) ?*abi.TkyVec {
     const obj = abi.tkyValAsObj(val, kind) orelse return null;
     return @ptrCast(@alignCast(obj));
 }
@@ -1209,7 +1209,7 @@ pub export fn tky_array_map_with_index(
     return abi.TKY_DONE_OK;
 }
 
-fn parChunkWorker(
+pub fn parChunkWorker(
     ctx: ?*abi.TkyFiberCtx,
     env: ?*const abi.TkyEnv,
     arg: ?*anyopaque,

@@ -315,6 +315,8 @@ pub const TkyCoroClosureCreateFn = *const fn (
     ?[*]const TkyVal,
 ) callconv(.c) ?*TkyCoroFrame;
 
+pub const TkyMainCoroCreateFn = *const fn () callconv(.c) ?*TkyCoroFrame;
+
 pub const TkyCoroFrame = extern struct {
     resume_fn: TkyCoroPollFn,
     drop_fn: TkyCoroDropFn,

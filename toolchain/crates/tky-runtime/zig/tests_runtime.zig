@@ -2913,3 +2913,117 @@ test "sysmon hands off queued fibers to spare worker when FFI stalls beyond TKY_
     try std.testing.expectEqual(@as(c_int, 0), exit_rc);
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+const TestYieldMapFrame = struct {
+    hdr: abi.TkyCoroFrame,
+    val: i64 = 0,
+};
+
+fn testYieldMapResume(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    raw: ?*abi.TkyCoroFrame,
+    _: c_int,
+    _: abi.TkyVal,
+    out_status: ?*c_int,
+    out_val: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const f: *TestYieldMapFrame = @ptrCast(@alignCast(raw.?));
+    if (f.hdr.state == 0) {
+        return fiber.tky_coro_park_yield(ctx.?, 1, raw.?);
+    }
+    out_status.?.* = abi.TKY_DONE_OK;
+    out_val.?.value = abi.tkyInt(f.val * 3);
+    return abi.TKY_CORO_READY;
+}
+
+fn testYieldMapDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+    rc.tky_coro_free(raw, @sizeOf(TestYieldMapFrame));
+}
+
+fn testYieldMapCreate(_: ?[*]const abi.TkyVal, argc: u32, argv: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
+    const f: *TestYieldMapFrame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(TestYieldMapFrame)).?));
+    f.* = .{
+        .hdr = .{ .resume_fn = testYieldMapResume, .drop_fn = testYieldMapDrop },
+        .val = if (argc >= 1) argv.?[0].payload.i64_val else 0,
+    };
+    return &f.hdr;
+}
+
+fn testYieldMapSync(
+    _: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    argc: u32,
+    argv: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    out.?.value = abi.tkyInt((if (argc >= 1) argv.?[0].payload.i64_val else 0) * 3);
+    return abi.TKY_DONE_OK;
+}
+
+const TestMainCoroFrame = struct {
+    hdr: abi.TkyCoroFrame,
+};
+
+fn testMainCoroResume(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    raw: ?*abi.TkyCoroFrame,
+    resume_status: c_int,
+    resume_val: abi.TkyVal,
+    out_status: ?*c_int,
+    out_val: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const f: *TestMainCoroFrame = @ptrCast(@alignCast(raw.?));
+    if (f.hdr.state == 0) {
+        const elems = [_]abi.TkyVal{ abi.tkyInt(1), abi.tkyInt(2), abi.tkyInt(3) };
+        const list = rc.tky_list_new(3, &elems);
+        const fn_v = rc.tky_closure_new_coro(testYieldMapSync, testYieldMapCreate, 0, 0, null);
+        const args = [_]abi.TkyVal{ fn_v, list };
+        const child = fiber.tky_coro_new_hof(env, 0, 2, &args);
+        rc.release(fn_v);
+        rc.release(list);
+        return fiber.tky_coro_push_frame(ctx.?, child, 1, raw.?);
+    }
+    if (f.hdr.state == 1) {
+        std.debug.assert(resume_status == abi.TKY_DONE_OK);
+        std.debug.assert(rc.tky_list_len(resume_val) == 3);
+        const v0 = rc.tky_list_get(resume_val, 0);
+        const v2 = rc.tky_list_get(resume_val, 2);
+        std.debug.assert(v0.payload.i64_val == 3 and v2.payload.i64_val == 9);
+        rc.release(resume_val);
+
+        const fn_v = rc.tky_closure_new_coro(testYieldMapSync, testYieldMapCreate, 0, 0, null);
+        const child = fiber.tky_coro_new_array_parallel(env, 0, 64, 300, fn_v, abi.tkyUnit());
+        rc.release(fn_v);
+        return fiber.tky_coro_push_frame(ctx.?, child, 2, raw.?);
+    }
+    std.debug.assert(resume_status == abi.TKY_DONE_OK);
+    std.debug.assert(collections.tky_array_len(resume_val) == 300);
+    std.debug.assert(collections.tky_array_get(resume_val, 100).payload.i64_val == 300);
+    rc.release(resume_val);
+    out_status.?.* = abi.TKY_DONE_OK;
+    out_val.?.value = abi.tkyUnit();
+    return abi.TKY_CORO_READY;
+}
+
+fn testMainCoroDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+    rc.tky_coro_free(raw, @sizeOf(TestMainCoroFrame));
+}
+
+fn testMainCoroCreate() callconv(.c) ?*abi.TkyCoroFrame {
+    const f: *TestMainCoroFrame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(TestMainCoroFrame)).?));
+    f.* = .{ .hdr = .{ .resume_fn = testMainCoroResume, .drop_fn = testMainCoroDrop } };
+    return &f.hdr;
+}
+
+test "tky_runtime_run_coro runs main, list.map HOF, and parallel array 100% stacklessly" {
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "2", 1);
+    const sf0 = fiber.tky_rt_stackful_fibers_spawned();
+    const exit_rc = fiber.tky_runtime_run_coro(testMainCoroCreate);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(sf0, fiber.tky_rt_stackful_fibers_spawned());
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}

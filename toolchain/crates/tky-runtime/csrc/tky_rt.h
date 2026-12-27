@@ -2437,6 +2437,7 @@ TkyCoroFrame* tky_coro_new_fiber_all(const TkyEnv* env, TkyVal thunk_list);
 TkyCoroFrame* tky_coro_new_fiber_race(const TkyEnv* env, TkyVal left_thunk, TkyVal right_thunk);
 TkyCoroFrame* tky_coro_new_fiber_blocking(const TkyEnv* env, TkyVal thunk);
 TkyCoroFrame* tky_coro_new_array_parallel(const TkyEnv* env, int32_t mode, int64_t chunk_size, int64_t count_arg, TkyVal fn_val, TkyVal src_arr);
+TkyCoroFrame* tky_coro_new_hof(const TkyEnv* env, int32_t op, uint32_t argc, const TkyVal* argv);
 TkyCoroFrame* tky_coro_new_clock_timeout(const TkyEnv* env, int64_t ms, TkyVal thunk);
 TkyCoroFrame* tky_coro_new_schedule_retry(const TkyEnv* env, TkyVal sched, TkyVal thunk);
 TkyCoroFrame* tky_coro_new_sem_with_permits(const TkyEnv* env, TkyVal sem, int64_t permits, TkyVal thunk);
@@ -2453,7 +2454,9 @@ int64_t tky_rt_stackful_promotions(void);
 
 /* ---- Runtime Entry Point ---- */
 typedef TkyStatus (*TkyMainFn)(TkyFiberCtx* ctx, const TkyEnv* env, TkyOutcome* out);
+typedef TkyCoroFrame* (*TkyMainCoroCreateFn)(void);
 int tky_runtime_run(TkyMainFn entry);
+int tky_runtime_run_coro(TkyMainCoroCreateFn entry_create);
 
 TkyVal tky_simd_box(uint8_t elem, uint16_t lanes, const void* data, uint16_t byte_len);
 const uint8_t* tky_simd_unbox_ptr(TkyVal v, uint8_t elem, uint16_t lanes, uint16_t byte_len);

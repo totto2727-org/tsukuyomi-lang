@@ -1215,6 +1215,39 @@ fn fiberCreateStackful(
     return f;
 }
 
+fn fiberCreateStacklessFromFrame(
+    is_main: bool,
+    frame: *abi.TkyCoroFrame,
+    env: ?*const abi.TkyEnv,
+    parent_shared_env: ?*abi.TkySharedEnv,
+) *TkyFiber {
+    const parent_w = currentWorker();
+    const inherited_child_stack = currentInheritedChildStack();
+    const jobs: u16 = if (parent_w) |pw|
+        (if (pw.current) |cur| cur.jobs else @intCast(@max(1, g_sched.num_workers)))
+    else
+        @intCast(@max(1, g_sched.num_workers));
+
+    const f: *TkyFiber = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(TkyFiber), "fiber_create_stackless").?));
+    f.* = .{};
+    f.jobs = jobs;
+    f.child_stack_kb = @intCast(@min(inherited_child_stack / 1024, std.math.maxInt(u32)));
+    f.is_main = is_main;
+    f.is_stackless = true;
+    f.top_frame = frame;
+    f.shared_env = retainSharedEnvForChild(env, parent_shared_env);
+    noteNewLiveFiber(f);
+    @atomicStore(u32, &f.ctx.cancelled, 0, .monotonic);
+    @atomicStore(u32, &f.ctx.cancel_mask_depth, 0, .monotonic);
+    f.ctx.fiber = @ptrCast(f);
+    f.ctx._fuel_pad = abi.TKY_CTX_FLAG_STACKLESS;
+    f.status = abi.TKY_DONE_OK;
+    f.outcome.value = abi.tkyUnit();
+    @atomicStore(u32, &f.refs, 2, .monotonic);
+    _ = @atomicRmw(i64, &g_stackless_spawned, .Add, 1, .monotonic);
+    return f;
+}
+
 fn fiberCreateFromThunk(
     thunk: abi.TkyVal,
     env: ?*const abi.TkyEnv,
@@ -1227,31 +1260,7 @@ fn fiberCreateFromThunk(
     if (!g_force_stackful) {
         const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
         if (tky_coro_from_closure(thunk, 1, &unit_arg)) |frame| {
-            const parent_w = currentWorker();
-            const inherited_child_stack = currentInheritedChildStack();
-            const jobs: u16 = if (parent_w) |pw|
-                (if (pw.current) |cur| cur.jobs else @intCast(@max(1, g_sched.num_workers)))
-            else
-                @intCast(@max(1, g_sched.num_workers));
-
-            const f: *TkyFiber = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(TkyFiber), "fiber_create_stackless").?));
-            f.* = .{};
-            f.jobs = jobs;
-            f.child_stack_kb = @intCast(@min(inherited_child_stack / 1024, std.math.maxInt(u32)));
-            f.is_main = false;
-            f.is_stackless = true;
-            f.top_frame = frame;
-            f.shared_env = retainSharedEnvForChild(env, parent_shared_env);
-            noteNewLiveFiber(f);
-            @atomicStore(u32, &f.ctx.cancelled, 0, .monotonic);
-            @atomicStore(u32, &f.ctx.cancel_mask_depth, 0, .monotonic);
-            f.ctx.fiber = @ptrCast(f);
-            f.ctx._fuel_pad = abi.TKY_CTX_FLAG_STACKLESS;
-            f.status = abi.TKY_DONE_OK;
-            f.outcome.value = abi.tkyUnit();
-            @atomicStore(u32, &f.refs, 2, .monotonic);
-            _ = @atomicRmw(i64, &g_stackless_spawned, .Add, 1, .monotonic);
-            return f;
+            return fiberCreateStacklessFromFrame(false, frame, env, parent_shared_env);
         }
     }
     return fiberCreateStackful(false, null, thunk, env, parent_shared_env);
@@ -4233,6 +4242,14 @@ noinline fn retainFiberAsmSymbolsForThinLto() void {
 }
 
 pub export fn tky_runtime_run(entry: abi.TkyMainFn) callconv(.c) c_int {
+    return runtimeRunImpl(entry, null);
+}
+
+pub export fn tky_runtime_run_coro(entry_create: abi.TkyMainCoroCreateFn) callconv(.c) c_int {
+    return runtimeRunImpl(null, entry_create);
+}
+
+fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn) c_int {
     retainFiberAsmSymbolsForThinLto();
     if (builtin.target.os.tag != .windows) {
         _ = signal(@intFromEnum(std.c.SIG.PIPE), SIG_IGN);
@@ -4286,7 +4303,10 @@ pub export fn tky_runtime_run(entry: abi.TkyMainFn) callconv(.c) c_int {
     }
     @atomicStore(usize, &g_sched.active_worker_slots, nw, .release);
 
-    const main_fiber = fiberCreateStackful(true, entry, abi.tkyUnit(), null, null);
+    const main_fiber = if (entry_create) |create_fn| blk: {
+        const mf = create_fn().?;
+        break :blk fiberCreateStacklessFromFrame(true, mf, null, null);
+    } else fiberCreateStackful(true, entry, abi.tkyUnit(), null, null);
     schedEnqueue(main_fiber);
 
     const WORKER_MIN_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -4295,7 +4315,12 @@ pub export fn tky_runtime_run(entry: abi.TkyMainFn) callconv(.c) c_int {
         g_fiber_default_stack_total - g_fiber_page_size
     else
         2 * 1024 * 1024;
-    const raw_worker_stack: usize = @max(WORKER_MIN_STACK_BYTES, fiber_usable);
+    const raw_worker_stack: usize = blk: {
+        if (parseEnvLong("TKY_MAIN_STACK_MB")) |mb| {
+            if (mb > 0) break :blk @max(WORKER_MIN_STACK_BYTES, @as(usize, @intCast(mb)) * 1024 * 1024);
+        }
+        break :blk @max(WORKER_MIN_STACK_BYTES, fiber_usable);
+    };
     const worker_stack_size: usize =
         ((raw_worker_stack + g_fiber_page_size - 1) / g_fiber_page_size) * g_fiber_page_size;
     g_sched.worker_stack_size = worker_stack_size;
@@ -4305,8 +4330,19 @@ pub export fn tky_runtime_run(entry: abi.TkyMainFn) callconv(.c) c_int {
 
     var worker_attr: std.c.pthread_attr_t = undefined;
     const attr_inited = std.c.pthread_attr_init(&worker_attr) == .SUCCESS;
-    const have_worker_attr = attr_inited and
-        std.c.pthread_attr_setstacksize(&worker_attr, worker_stack_size) == .SUCCESS;
+    var chosen_stack = worker_stack_size;
+    var have_worker_attr = false;
+    if (attr_inited) {
+        const fallbacks = [_]usize{ worker_stack_size, 64 * 1024 * 1024, 32 * 1024 * 1024, 16 * 1024 * 1024, 8 * 1024 * 1024 };
+        for (fallbacks) |cand| {
+            if (cand <= worker_stack_size and std.c.pthread_attr_setstacksize(&worker_attr, cand) == .SUCCESS) {
+                chosen_stack = cand;
+                have_worker_attr = true;
+                break;
+            }
+        }
+    }
+    g_sched.worker_stack_size = chosen_stack;
     for (0..nw) |i| {
         _ = std.c.pthread_create(
             &tids[i],
@@ -4813,6 +4849,127 @@ const TkyArrayParallelFrame = struct {
 
 const collections_mod = @import("collections.zig");
 
+const TkyParChunkFrame = struct {
+    hdr: abi.TkyCoroFrame,
+    task: collections_mod.ParChunkTask = .{
+        .mode = 0,
+        .fn_val = .{},
+        .src_arr = .{},
+        .start = 0,
+        .end = 0,
+    },
+    idx: usize = 0,
+    chunk_vec: ?*abi.TkyVec = null,
+    waiting_child: bool = false,
+};
+
+fn closureHasCoro(fn_val: abi.TkyVal) bool {
+    const obj = abi.tkyValAsObj(fn_val, abi.TKY_OBJ_CLOSURE) orelse return false;
+    const c: *const abi.TkyClosure = @ptrCast(@alignCast(obj));
+    return c.coro_create_fn != null;
+}
+
+fn parChunkResume(
+    ctx_opt: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    raw_frame: ?*abi.TkyCoroFrame,
+    resume_status_in: c_int,
+    resume_val_in: abi.TkyVal,
+    out_status: ?*c_int,
+    out_val: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const ctx = ctx_opt.?;
+    const f: *TkyParChunkFrame = @ptrCast(@alignCast(raw_frame.?));
+    var rs = resume_status_in;
+    var rv = resume_val_in;
+    if (f.hdr.state == 0) {
+        if (!closureHasCoro(f.task.fn_val)) {
+            out_status.?.* = collections_mod.parChunkWorker(ctx, env, @ptrCast(&f.task), out_val);
+            return abi.TKY_CORO_READY;
+        }
+        f.chunk_vec = collections_mod.arrAlloc(abi.TKY_OBJ_ARRAY, f.task.end - f.task.start);
+        f.idx = f.task.start;
+        f.waiting_child = false;
+        f.hdr.state = 1;
+    }
+
+    const chunk = f.chunk_vec.?;
+    const src: ?*abi.TkyVec = if (f.task.mode != 0) collections_mod.vecAs(f.task.src_arr, abi.TKY_OBJ_ARRAY) else null;
+    while (true) {
+        if (f.waiting_child) {
+            f.waiting_child = false;
+            if (rs != abi.TKY_DONE_OK) {
+                rc.release(abi.tkyObj(&chunk.hdr));
+                f.chunk_vec = null;
+                out_status.?.* = rs;
+                out_val.?.value = rv;
+                return abi.TKY_CORO_READY;
+            }
+            chunk.data.?[chunk.len] = rv;
+            chunk.len += 1;
+            f.idx += 1;
+            rs = abi.TKY_DONE_OK;
+            rv = abi.tkyUnit();
+        }
+        if (f.idx >= f.task.end) {
+            out_val.?.value = abi.tkyObj(&chunk.hdr);
+            f.chunk_vec = null;
+            out_status.?.* = abi.TKY_DONE_OK;
+            return abi.TKY_CORO_READY;
+        }
+        if (abi.isCancelled(ctx)) {
+            rc.release(abi.tkyObj(&chunk.hdr));
+            f.chunk_vec = null;
+            out_status.?.* = abi.TKY_DONE_CANCELLED;
+            out_val.?.value = abi.tkyUnit();
+            return abi.TKY_CORO_READY;
+        }
+        const i = f.idx;
+        var args: [2]abi.TkyVal = undefined;
+        var argc: u32 = 1;
+        var elem = abi.tkyUnit();
+        if (f.task.mode == 0) {
+            args[0] = abi.tkyInt(@intCast(i));
+        } else if (f.task.mode == 1) {
+            elem = collections_mod.vecReadVal(src.?, i);
+            args[0] = elem;
+        } else {
+            elem = collections_mod.vecReadVal(src.?, i);
+            args[0] = abi.tkyInt(@intCast(i));
+            args[1] = elem;
+            argc = 2;
+        }
+        if (tky_coro_from_closure(f.task.fn_val, argc, &args)) |child| {
+            rc.release(elem);
+            f.waiting_child = true;
+            return tky_coro_push_frame(ctx, child, 1, raw_frame.?);
+        }
+        var item_out: abi.TkyOutcome = .{ .value = abi.tkyUnit() };
+        const st = rc.tky_closure_call(ctx, env, f.task.fn_val, argc, &args, &item_out);
+        rc.release(elem);
+        if (st != abi.TKY_DONE_OK) {
+            rc.release(abi.tkyObj(&chunk.hdr));
+            f.chunk_vec = null;
+            out_status.?.* = st;
+            out_val.?.* = item_out;
+            return abi.TKY_CORO_READY;
+        }
+        chunk.data.?[chunk.len] = item_out.value;
+        chunk.len += 1;
+        f.idx += 1;
+    }
+}
+
+fn parChunkDrop(raw_frame: ?*abi.TkyCoroFrame) callconv(.c) void {
+    const f: *TkyParChunkFrame = @ptrCast(@alignCast(raw_frame.?));
+    if (f.chunk_vec) |cv| {
+        rc.release(abi.tkyObj(&cv.hdr));
+        f.chunk_vec = null;
+    }
+    rc.tky_shared_env_unref(f.hdr.owned_env);
+    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyParChunkFrame));
+}
+
 fn arrayParallelResume(
     ctx_opt: ?*abi.TkyFiberCtx,
     env: ?*const abi.TkyEnv,
@@ -4841,14 +4998,14 @@ fn arrayParallelResume(
         group.fibers = g_fibers;
 
         const children: [*]*TkyFiber = @ptrCast(@alignCast(rc.xcalloc(n_chunks, @sizeOf(*TkyFiber), "tky_coro_array_parallel").?));
+        const tasks_typed: [*]const collections_mod.ParChunkTask = @ptrCast(@alignCast(prep.tasks_raw));
         var batch_head: ?*TkyFiber = null;
         var batch_tail: ?*TkyFiber = null;
         var batch_count: u32 = 0;
         for (0..n_chunks) |c| {
-            const child = fiberCreateStackful(false, null, abi.tkyUnit(), env, null);
-            const ext = child.ext.?;
-            ext.native_fn = prep.worker_fn;
-            ext.native_arg = @ptrCast(prep.tasks_raw + c * prep.task_stride);
+            const pcf = allocCoroFrame(TkyParChunkFrame, parChunkResume, parChunkDrop);
+            pcf.task = tasks_typed[c];
+            const child = fiberCreateStacklessFromFrame(false, &pcf.hdr, env, null);
             child.zip_group = group;
             children[c] = child;
             g_fibers[c] = child;
@@ -4947,5 +5104,237 @@ pub export fn tky_coro_new_array_parallel(
     frame.count_arg = count_arg;
     frame.fn_val = rc.retain(fn_val);
     frame.src_arr = rc.retain(src_arr);
+    return &frame.hdr;
+}
+
+// Unified stackless HOF frame: 0=list.map, 1=list.fold, 2=array.map,
+// 3=array.fold, 4=array.filter, 5=array.tabulate, 6=array.mapWithIndex
+const TkyHofFrame = struct {
+    hdr: abi.TkyCoroFrame,
+    op: i32 = 0,
+    waiting_child: bool = false,
+    _pad: [3]u8 = @splat(0),
+    fn_val: abi.TkyVal = .{},
+    col_val: abi.TkyVal = .{},
+    acc: abi.TkyVal = .{},
+    pending_elem: abi.TkyVal = .{},
+    out_vec: ?*abi.TkyVec = null,
+    idx: usize = 0,
+    len: usize = 0,
+};
+
+fn hofRunSync(ctx: *abi.TkyFiberCtx, env: ?*const abi.TkyEnv, f: *TkyHofFrame, out_val: *abi.TkyOutcome) c_int {
+    return switch (f.op) {
+        0 => rc.tky_list_map(ctx, env, f.fn_val, f.col_val, out_val),
+        1 => rc.tky_list_fold(ctx, env, f.fn_val, f.acc, f.col_val, out_val),
+        2 => collections_mod.tky_array_map(ctx, env, f.fn_val, f.col_val, out_val),
+        3 => collections_mod.tky_array_fold(ctx, env, f.fn_val, f.acc, f.col_val, out_val),
+        4 => collections_mod.tky_array_filter(ctx, env, f.fn_val, f.col_val, out_val),
+        5 => collections_mod.tky_array_tabulate(ctx, env, f.col_val.payload.i64_val, f.fn_val, out_val),
+        else => collections_mod.tky_array_map_with_index(ctx, env, f.fn_val, f.col_val, out_val),
+    };
+}
+
+fn hofResume(
+    ctx_opt: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    raw_frame: ?*abi.TkyCoroFrame,
+    resume_status_in: c_int,
+    resume_val_in: abi.TkyVal,
+    out_status: ?*c_int,
+    out_val: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const ctx = ctx_opt.?;
+    const f: *TkyHofFrame = @ptrCast(@alignCast(raw_frame.?));
+    var rs = resume_status_in;
+    var rv = resume_val_in;
+
+    if (f.hdr.state == 0) {
+        if (!closureHasCoro(f.fn_val)) {
+            out_status.?.* = hofRunSync(ctx, env, f, out_val.?);
+            return abi.TKY_CORO_READY;
+        }
+        const total: usize = switch (f.op) {
+            0, 1 => blk: {
+                const l = rc.tky_list_len(f.col_val);
+                break :blk if (l > 0) @intCast(l) else 0;
+            },
+            5 => blk: {
+                const n = f.col_val.payload.i64_val;
+                break :blk if (n > 0) @intCast(n) else 0;
+            },
+            else => blk: {
+                const v = collections_mod.vecAs(f.col_val, abi.TKY_OBJ_ARRAY) orelse break :blk 0;
+                break :blk v.len;
+            },
+        };
+        f.len = total;
+        f.idx = 0;
+        f.waiting_child = false;
+        if (f.op == 0 or f.op == 2 or f.op == 4 or f.op == 5 or f.op == 6) {
+            f.out_vec = collections_mod.arrAlloc(abi.TKY_OBJ_ARRAY, total);
+        }
+        f.hdr.state = 1;
+    }
+
+    while (true) {
+        if (f.waiting_child) {
+            f.waiting_child = false;
+            if (rs != abi.TKY_DONE_OK) {
+                rc.release(f.pending_elem);
+                f.pending_elem = abi.tkyUnit();
+                out_status.?.* = rs;
+                out_val.?.value = rv;
+                return abi.TKY_CORO_READY;
+            }
+            if (f.op == 1 or f.op == 3) {
+                rc.release(f.acc);
+                f.acc = rv;
+            } else if (f.op == 4) {
+                const keep = (rv.tag == abi.TKY_TAG_BOOL and rv.payload.b_val);
+                rc.release(rv);
+                const pe = f.pending_elem;
+                f.pending_elem = abi.tkyUnit();
+                if (keep) {
+                    const ov = f.out_vec.?;
+                    ov.data.?[ov.len] = pe;
+                    ov.len += 1;
+                } else {
+                    rc.release(pe);
+                }
+            } else {
+                const ov = f.out_vec.?;
+                ov.data.?[ov.len] = rv;
+                ov.len += 1;
+            }
+            f.idx += 1;
+            rs = abi.TKY_DONE_OK;
+            rv = abi.tkyUnit();
+        }
+
+        if (f.idx >= f.len) {
+            if (f.op == 1 or f.op == 3) {
+                out_val.?.value = f.acc;
+                f.acc = abi.tkyUnit();
+            } else if (f.op == 0) {
+                const ov = f.out_vec.?;
+                out_val.?.value = rc.tky_list_new(@intCast(ov.len), ov.data);
+                rc.release(abi.tkyObj(&ov.hdr));
+                f.out_vec = null;
+            } else {
+                const ov = f.out_vec.?;
+                out_val.?.value = abi.tkyObj(&ov.hdr);
+                f.out_vec = null;
+            }
+            out_status.?.* = abi.TKY_DONE_OK;
+            return abi.TKY_CORO_READY;
+        }
+        if (abi.isCancelled(ctx)) {
+            out_status.?.* = abi.TKY_DONE_CANCELLED;
+            out_val.?.value = abi.tkyUnit();
+            return abi.TKY_CORO_READY;
+        }
+
+        const i = f.idx;
+        var args: [2]abi.TkyVal = undefined;
+        var argc: u32 = 1;
+        var elem = abi.tkyUnit();
+        switch (f.op) {
+            0 => {
+                elem = rc.tky_list_get(f.col_val, @intCast(i));
+                args[0] = elem;
+            },
+            1 => {
+                elem = rc.tky_list_get(f.col_val, @intCast(i));
+                args[0] = f.acc;
+                args[1] = elem;
+                argc = 2;
+            },
+            2 => {
+                elem = collections_mod.vecReadVal(collections_mod.vecAs(f.col_val, abi.TKY_OBJ_ARRAY).?, i);
+                args[0] = elem;
+            },
+            3 => {
+                elem = collections_mod.vecReadVal(collections_mod.vecAs(f.col_val, abi.TKY_OBJ_ARRAY).?, i);
+                args[0] = f.acc;
+                args[1] = elem;
+                argc = 2;
+            },
+            4 => {
+                elem = collections_mod.vecReadVal(collections_mod.vecAs(f.col_val, abi.TKY_OBJ_ARRAY).?, i);
+                args[0] = elem;
+            },
+            5 => {
+                args[0] = abi.tkyInt(@intCast(i));
+            },
+            else => {
+                elem = collections_mod.vecReadVal(collections_mod.vecAs(f.col_val, abi.TKY_OBJ_ARRAY).?, i);
+                args[0] = abi.tkyInt(@intCast(i));
+                args[1] = elem;
+                argc = 2;
+            },
+        }
+        if (tky_coro_from_closure(f.fn_val, argc, &args)) |child| {
+            if (f.op == 4) {
+                f.pending_elem = elem;
+            } else {
+                rc.release(elem);
+            }
+            f.waiting_child = true;
+            return tky_coro_push_frame(ctx, child, 1, raw_frame.?);
+        }
+        var item_out: abi.TkyOutcome = .{ .value = abi.tkyUnit() };
+        const st = rc.tky_closure_call(ctx, env, f.fn_val, argc, &args, &item_out);
+        if (f.op == 4) {
+            f.pending_elem = elem;
+        } else {
+            rc.release(elem);
+        }
+        f.waiting_child = true;
+        rs = st;
+        rv = item_out.value;
+    }
+}
+
+fn hofDrop(raw_frame: ?*abi.TkyCoroFrame) callconv(.c) void {
+    const f: *TkyHofFrame = @ptrCast(@alignCast(raw_frame.?));
+    if (f.out_vec) |ov| {
+        rc.release(abi.tkyObj(&ov.hdr));
+        f.out_vec = null;
+    }
+    rc.release(f.fn_val);
+    rc.release(f.col_val);
+    rc.release(f.acc);
+    rc.release(f.pending_elem);
+    rc.tky_shared_env_unref(f.hdr.owned_env);
+    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyHofFrame));
+}
+
+pub export fn tky_coro_new_hof(
+    env: ?*const abi.TkyEnv,
+    op: i32,
+    argc: u32,
+    argv: ?[*]const abi.TkyVal,
+) callconv(.c) *abi.TkyCoroFrame {
+    const frame = allocCoroFrame(TkyHofFrame, hofResume, hofDrop);
+    frame.hdr.owned_env = rc.sharedEnvFromRaw(env);
+    frame.op = op;
+    if (argv) |av| {
+        switch (op) {
+            1, 3 => if (argc >= 3) {
+                frame.fn_val = rc.retain(av[0]);
+                frame.acc = rc.retain(av[1]);
+                frame.col_val = rc.retain(av[2]);
+            },
+            5 => if (argc >= 2) {
+                frame.col_val = rc.retain(av[0]);
+                frame.fn_val = rc.retain(av[1]);
+            },
+            else => if (argc >= 2) {
+                frame.fn_val = rc.retain(av[0]);
+                frame.col_val = rc.retain(av[1]);
+            },
+        }
+    }
     return &frame.hdr;
 }
