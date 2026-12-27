@@ -1,0 +1,1252 @@
+-- Critical-path ready-queue DAG pipeline for incremental frontend & MIR lowering.
+-- Sequential fast path avoids @fiber.fork/@queue/@semaphore/@deferred for cmd/tky_wasm safety.
+
+type DagReuseEvent =
+  | DagReuseHit Int @typ.PkgIfaceRecord @mir.PkgMirUnit Int
+  | DagReuseErr Int @typ.WaveInferResult Int Int
+  | DagReuseCompiled Int @typ.WaveInferResult @typ.PackagePreparation @mir.PkgMirUnit String Int Int Int Int (Option PendingIfacePublish)
+  | DagReuseIoErr Int String
+
+fn withArbiterPure : @cache.JobArbiter -> @cache.ArbiterStage -> Bool -> (Unit -> a with { Mut }) -> a with { Clock, Mut, Async }
+fn withArbiterPure a stage heavyMode thunk =
+  match a.sem with
+    | None ->
+      let _ = @cache.arbiterEnter a
+      @scope.ensuring
+        (\() -> thunk ())
+        (\() -> @cache.arbiterDecInFlight a)
+    | Some s ->
+      let permits = @cache.arbiterStageWeight a stage heavyMode
+      @semaphore.withPermits s permits (\() ->
+        let t0 = @clock.nowMs ()
+        let _ = @cache.arbiterEnter a
+        @scope.ensuring
+          (\() -> thunk ())
+          (\() -> @cache.arbiterLeave a stage (@clock.nowMs () - t0)))
+
+fn withArbiterFs : @cache.JobArbiter -> @cache.ArbiterStage -> Bool -> (Unit -> a ! [IoError] with { Fs, Mut, Async }) -> a ! [IoError] with { Fs, Clock, Mut, Async }
+fn withArbiterFs a stage heavyMode thunk =
+  match a.sem with
+    | None ->
+      let _ = @cache.arbiterEnter a
+      @scope.ensuring
+        (\() -> thunk ())
+        (\() -> @cache.arbiterDecInFlight a)
+    | Some s ->
+      let permits = @cache.arbiterStageWeight a stage heavyMode
+      @semaphore.withPermits s permits (\() ->
+        let t0 = @clock.nowMs ()
+        let _ = @cache.arbiterEnter a
+        @scope.ensuring
+          (\() -> thunk ())
+          (\() -> @cache.arbiterLeave a stage (@clock.nowMs () - t0)))
+
+type FallbackEvent =
+  | FbTcDone Int @typ.WaveInferResult Int
+  | FbMirDone Int @mir.PkgMirUnit Int
+  | FbIoErr Int String
+
+fn cmpReadyIdx : Array Int -> Int -> Int -> Int
+fn cmpReadyIdx prios a b =
+  let pa = if a >= 0 && a < @array.len prios then @array.at prios a else 0
+  let pb = if b >= 0 && b < @array.len prios then @array.at prios b else 0
+  if pa > pb then -1
+  else if pa < pb then 1
+  else if a < b then -1
+  else if a > b then 1
+  else 0
+
+fn mergeReady : List Int -> List Int -> Int -> Int -> Array Int -> MutableArray Int -> List Int with { Mut }
+fn mergeReady xs ys i j prios out =
+  if i < 0 || i >= @list.len xs then
+    if j < 0 || j >= @list.len ys then @mutableArray.toList out
+    else
+      let _ = @mutableArray.push out (@list.at ys j)
+      mergeReady xs ys i (j + 1) prios out
+  else if j < 0 || j >= @list.len ys then
+    let _ = @mutableArray.push out (@list.at xs i)
+    mergeReady xs ys (i + 1) j prios out
+  else
+    let x = @list.at xs i
+    let y = @list.at ys j
+    if cmpReadyIdx prios x y <= 0 then
+      let _ = @mutableArray.push out x
+      mergeReady xs ys (i + 1) j prios out
+    else
+      let _ = @mutableArray.push out y
+      mergeReady xs ys i (j + 1) prios out
+
+fn sliceReadyAt : List Int -> Int -> Int -> MutableArray Int -> List Int with { Mut }
+fn sliceReadyAt xs i endIdx out =
+  if i < 0 || i >= endIdx || i >= @list.len xs then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    sliceReadyAt xs (i + 1) endIdx out
+
+fn sortReadyList : List Int -> Array Int -> List Int with { Mut }
+fn sortReadyList xs prios =
+  let n = @list.len xs
+  if n <= 1 then xs
+  else
+    let mid = n / 2
+    let l = sliceReadyAt xs 0 mid (@mutableArray.new ())
+    let r = sliceReadyAt xs mid n (@mutableArray.new ())
+    mergeReady (sortReadyList l prios) (sortReadyList r prios) 0 0 prios (@mutableArray.new ())
+
+pub fn orderReadyQueueIndices : Array Int -> Array Int -> Array Int
+pub fn orderReadyQueueIndices ready prios =
+  @mut.withLocalMut (\() -> @array.fromList (sortReadyList (@array.toList ready) prios))
+
+fn takeBestReadyList : List Int -> Array Int -> (Int, List Int)
+fn takeBestReadyList ready prios =
+  let ordered = orderReadyQueueIndices (@array.fromList ready) prios
+  let best = if 0 < @array.len ordered then @array.at ordered 0 else 0
+  let rest =
+    @mut.withLocalMut (\() ->
+      let out = @mutableArray.new ()
+      let _ = copyArrFrom ordered 1 out
+      @mutableArray.toList out)
+  (best, rest)
+
+fn copyArrFrom : Array Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn copyArrFrom arr i out =
+  if i < 0 || i >= @array.len arr then ()
+  else
+    let _ = @mutableArray.push out (@array.at arr i)
+    copyArrFrom arr (i + 1) out
+
+fn collectStdIds : List @pkg.PackageInfo -> Int -> MutableArray Int -> List Int with { Mut }
+fn collectStdIds pkgs i out =
+  if i < 0 || i >= @list.len pkgs then @mutableArray.toList out
+  else
+    let _ = if (@list.at pkgs i).isStd then @mutableArray.push out i else ()
+    collectStdIds pkgs (i + 1) out
+
+fn initMutIntArr : Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn initMutIntArr rem val out =
+  if rem <= 0 then ()
+  else
+    let _ = @mutableArray.push out val
+    initMutIntArr (rem - 1) val out
+
+fn initMutBoolArr : Int -> Bool -> MutableArray Bool -> Unit with { Mut }
+fn initMutBoolArr rem val out =
+  if rem <= 0 then ()
+  else
+    let _ = @mutableArray.push out val
+    initMutBoolArr (rem - 1) val out
+
+fn initMutAdjArr : Int -> MutableArray (MutableArray Int) -> Unit with { Mut }
+fn initMutAdjArr rem out =
+  if rem <= 0 then ()
+  else
+    let _ = @mutableArray.push out (@mutableArray.new ())
+    initMutAdjArr (rem - 1) out
+
+fn addUniqueDeps : List Int -> Int -> Int -> MutableMap Int Bool -> MutableArray Int -> MutableArray (MutableArray Int) -> Unit with { Mut }
+fn addUniqueDeps ds k selfId seen out dependents =
+  if k < 0 || k >= @list.len ds then ()
+  else
+    let d = @list.at ds k
+    let _ =
+      if d >= 0 && d < selfId && not (@mutableMap.has seen d) then
+        let _ = @mutableMap.set seen d true
+        let _ = @mutableArray.push out d
+        if 0 <= d && d < @mutableArray.len dependents then
+          @mutableArray.push (@mutableArray.at dependents d) selfId
+        else ()
+      else ()
+    addUniqueDeps ds (k + 1) selfId seen out dependents
+
+fn buildDagEdges :
+  List @pkg.PackageInfo -> List (Map String Int) -> List Int -> Bool -> Int ->
+  MutableArray (MutableArray Int) -> MutableArray Int -> Unit with { Mut }
+fn buildDagEdges pkgs allImports stdIds includeStd i dependents inDegree =
+  if i < 0 || i >= @list.len pkgs || i >= @list.len allImports then ()
+  else
+    let p = @list.at pkgs i
+    let seen = @mutableMap.new ()
+    let deps = @mutableArray.new ()
+    let _ = addUniqueDeps (@map.values (@list.at allImports i)) 0 i seen deps dependents
+    let _ = if includeStd && not p.isStd then addUniqueDeps stdIds 0 i seen deps dependents else ()
+    let _ = @mutableArray.set inDegree i (@mutableArray.len deps)
+    buildDagEdges pkgs allImports stdIds includeStd (i + 1) dependents inDegree
+
+fn freezeAdj : MutableArray (MutableArray Int) -> Int -> MutableArray (Array Int) -> Array (Array Int) with { Mut }
+fn freezeAdj adj i out =
+  if i < 0 || i >= @mutableArray.len adj then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (@mutableArray.toArray (@mutableArray.at adj i))
+    freezeAdj adj (i + 1) out
+
+fn buildDagGraph :
+  List @pkg.PackageInfo -> List (Map String Int) -> Bool ->
+  (Array (Array Int), Array Int) with { Mut }
+fn buildDagGraph pkgs allImports includeStd =
+  let n = @list.len pkgs
+  let stdIds = if includeStd then collectStdIds pkgs 0 (@mutableArray.new ()) else []
+  let dependents = @mutableArray.new ()
+  let _ = initMutAdjArr n dependents
+  let inDegree = @mutableArray.new ()
+  let _ = initMutIntArr n 0 inDegree
+  let _ = buildDagEdges pkgs allImports stdIds includeStd 0 dependents inDegree
+  (freezeAdj dependents 0 (@mutableArray.new ()), @mutableArray.toArray inDegree)
+
+fn maxDepPrio : Array Int -> MutableArray Int -> Int -> Int -> Int with { Mut }
+fn maxDepPrio qs prio k best =
+  if k < 0 || k >= @array.len qs then best
+  else
+    let q = @array.at qs k
+    let p = if q >= 0 && q < @mutableArray.len prio then @mutableArray.at prio q else 0
+    maxDepPrio qs prio (k + 1) (if p > best then p else best)
+
+fn fillPriosLoop : Array (Array Int) -> Int -> MutableArray Int -> Unit with { Mut }
+fn fillPriosLoop dependents i prio =
+  if i < 0 || i >= @array.len dependents then ()
+  else
+    let best = maxDepPrio (@array.at dependents i) prio 0 0
+    let _ = @mutableArray.set prio i (1 + best)
+    fillPriosLoop dependents (i - 1) prio
+
+fn computeCriticalPathPriorities : Array (Array Int) -> Array Int with { Mut }
+fn computeCriticalPathPriorities dependents =
+  let n = @array.len dependents
+  let prio = @mutableArray.new ()
+  let _ = initMutIntArr n 0 prio
+  let _ = fillPriosLoop dependents (n - 1) prio
+  @mutableArray.toArray prio
+
+fn seedReadyFromDegree : MutableArray Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn seedReadyFromDegree deg i out =
+  if i < 0 || i >= @mutableArray.len deg then ()
+  else
+    let _ = if @mutableArray.at deg i == 0 then @mutableArray.push out i else ()
+    seedReadyFromDegree deg (i + 1) out
+
+fn unlockDependents : Array Int -> Int -> MutableArray Int -> MutableArray Int -> Unit with { Mut }
+fn unlockDependents qs k deg ready =
+  if k < 0 || k >= @array.len qs then ()
+  else
+    let q = @array.at qs k
+    let _ =
+      if 0 <= q && q < @mutableArray.len deg then
+        let next = @mutableArray.at deg q - 1
+        let _ = @mutableArray.set deg q next
+        if next == 0 then @mutableArray.push ready q else ()
+      else ()
+    unlockDependents qs (k + 1) deg ready
+
+fn unlockMirDependents : Array Int -> Int -> MutableArray Int -> MutableArray Bool -> MutableArray Bool -> MutableArray Int -> Unit with { Mut }
+fn unlockMirDependents qs k mirDeg tcDone mirStarted readyMir =
+  if k < 0 || k >= @array.len qs then ()
+  else
+    let q = @array.at qs k
+    let _ =
+      if 0 <= q && q < @mutableArray.len mirDeg then
+        let next = @mutableArray.at mirDeg q - 1
+        let _ = @mutableArray.set mirDeg q next
+        if next == 0 && 0 <= q && q < @mutableArray.len tcDone && q < @mutableArray.len mirStarted then
+          if @mutableArray.at tcDone q && not (@mutableArray.at mirStarted q) then
+            let _ = @mutableArray.set mirStarted q true
+            @mutableArray.push readyMir q
+          else ()
+        else ()
+      else ()
+    unlockMirDependents qs (k + 1) mirDeg tcDone mirStarted readyMir
+
+fn prependIntImm : Int -> List Int -> List Int
+fn prependIntImm x xs =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.fromList [x]
+    let _ = @list.fold (\_ v -> @mutableArray.push out v) () xs
+    @mutableArray.toList out)
+
+fn prependFiberImm : Fiber Unit -> List (Fiber Unit) -> List (Fiber Unit)
+fn prependFiberImm x xs =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.fromList [x]
+    let _ = @list.fold (\_ v -> @mutableArray.push out v) () xs
+    @mutableArray.toList out)
+
+fn appendListTests : List @typ.CheckedTest -> MutableArray @typ.CheckedTest -> Unit with { Mut }
+fn appendListTests xs out =
+  let _ = @list.fold (\_ t -> @mutableArray.push out t) () xs
+  ()
+
+fn appendListDiags : List @diag.Diagnostic -> MutableArray @diag.Diagnostic -> Unit with { Mut }
+fn appendListDiags xs out =
+  let _ = @list.fold (\_ d -> @mutableArray.push out d) () xs
+  ()
+
+fn appendSourcePairs : List (String, String) -> MutableMap String String -> Unit with { Mut }
+fn appendSourcePairs xs out =
+  let _ = @list.fold (\_ pair ->
+    let (fp, src) = pair
+    @mutableMap.set out fp src) () xs
+  ()
+
+fn registerPkgIdsImm : @typ.CheckedPkg -> Map String Int -> Map String Int -> (Map String Int, Map String Int)
+fn registerPkgIdsImm pkg errTags capSlots =
+  @mut.withLocalMut (\() ->
+    let eMut = @mutableMap.fromMap errTags
+    let cMut = @mutableMap.fromMap capSlots
+    let _ = @typ.registerPkgRuntimeIds pkg eMut cMut
+    (@mutableMap.toMap eMut, @mutableMap.toMap cMut))
+
+fn registerUnitMapsImm : @mir.PkgMirUnit -> Map String @mir.MirFnFastMeta -> Map String Int -> (Map String @mir.MirFnFastMeta, Map String Int)
+fn registerUnitMapsImm unit accumFast allArities =
+  @mut.withLocalMut (\() ->
+    let fMut = @mutableMap.fromMap accumFast
+    let aMut = @mutableMap.fromMap allArities
+    let _ = registerUnitCacheMaps unit fMut aMut
+    (@mutableMap.toMap fMut, @mutableMap.toMap aMut))
+
+fn makeOrderedPlaceholdersImm : List @pkg.PackageInfo -> List (Map String Int) -> Map Int @typ.CheckedPkg -> List @typ.CheckedPkg
+fn makeOrderedPlaceholdersImm pkgs allImps checkedMap =
+  @mut.withLocalMut (\() ->
+    let byId = @mutableMap.fromMap checkedMap
+    makeOrderedPlaceholders pkgs allImps byId 0 (@mutableArray.new ()))
+
+fn decDegreeAndUnlockList : Array Int -> Int -> Array Int -> List Int -> (Array Int, List Int)
+fn decDegreeAndUnlockList qs k deg ready =
+  @mut.withLocalMut (\() ->
+    let dMut = @mutableArray.fromList (@array.toList deg)
+    let rMut = @mutableArray.fromList ready
+    let _ = unlockDependents qs k dMut rMut
+    (@mutableArray.toArray dMut, @mutableArray.toList rMut))
+
+fn decMirDegreeAndUnlockList : Array Int -> Array Bool -> Array Bool -> Array Int -> List Int -> (Array Int, Array Bool, List Int)
+fn decMirDegreeAndUnlockList qs tcDone mirStarted mirDeg readyMir =
+  @mut.withLocalMut (\() ->
+    let dMut = @mutableArray.fromList (@array.toList mirDeg)
+    let tMut = @mutableArray.fromList (@array.toList tcDone)
+    let sMut = @mutableArray.fromList (@array.toList mirStarted)
+    let rMut = @mutableArray.fromList readyMir
+    let _ = unlockMirDependents qs 0 dMut tMut sMut rMut
+    (@mutableArray.toArray dMut, @mutableArray.toArray sMut, @mutableArray.toList rMut))
+
+fn setBoolAtImm : Array Bool -> Int -> Bool -> Array Bool
+fn setBoolAtImm arr idx val =
+  @mut.withLocalMut (\() ->
+    let m = @mutableArray.fromList (@array.toList arr)
+    let _ = @mutableArray.set m idx val
+    @mutableArray.toArray m)
+
+fn computeSemKeyImm : @pkg.PackageInfo -> @cache.PkgCacheEntry -> String -> Bool -> Map String Int -> Map String String -> List String -> String
+fn computeSemKeyImm p e layoutKey wsHasMain mainDirectMap semByPath stdPaths =
+  @mut.withLocalMut (\() ->
+    let mainDirect = @mutableMap.fromMap mainDirectMap
+    let semMut = @mutableMap.fromMap semByPath
+    @cache.computeSemCacheKey p e layoutKey wsHasMain mainDirect semMut stdPaths)
+
+fn appendListTestsImm : List @typ.CheckedTest -> List @typ.CheckedTest -> List @typ.CheckedTest
+fn appendListTestsImm xs acc =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.fromList acc
+    let _ = appendListTests xs out
+    @mutableArray.toList out)
+
+fn appendListDiagsImm : List @diag.Diagnostic -> List @diag.Diagnostic -> List @diag.Diagnostic
+fn appendListDiagsImm xs acc =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.fromList acc
+    let _ = appendListDiags xs out
+    @mutableArray.toList out)
+
+fn appendSourcePairsImm : List (String, String) -> Map String String -> Map String String
+fn appendSourcePairsImm xs acc =
+  @mut.withLocalMut (\() ->
+    let out = @mutableMap.fromMap acc
+    let _ = appendSourcePairs xs out
+    @mutableMap.toMap out)
+
+fn joinAllFibersList : List (Fiber Unit) -> Int -> Unit with { Async }
+fn joinAllFibersList fibers i =
+  if i < 0 || i >= @list.len fibers then ()
+  else
+    let _ = @fiber.join (@list.at fibers i)
+    joinAllFibersList fibers (i + 1)
+
+fn runReuseWorker :
+  String -> List @pkg.PackageInfo -> List (Map String Int) ->
+  @pkg.PackageInfo -> Map String Int -> @typ.CheckMode -> @cache.PkgCacheEntry ->
+  String -> String -> String -> String -> String -> Bool ->
+  Option @typ.PackagePreparation -> @typ.WavePkgIds -> Map String String ->
+  Map Int @typ.CheckedPkg -> Map String Int -> Map String Int -> Map String @mir.MirFnFastMeta ->
+  Bool -> Map String Int -> @cache.JobArbiter ->
+  DagReuseEvent ! [IoError] with { Fs, Clock, Mut, Async }
+fn runReuseWorker modName pkgs allImports p imps mode e base semKey layoutKey ifacePath mirPath cacheEligible prepOpt ids fcMap depChecked depErrTags depCapSlots depFast wsHasMain mainDirectMap arbiter =
+  let (hitOpt, ioMs) =
+    if not cacheEligible then (None, 0)
+    else
+      let tL0 = @clock.nowMs ()
+      let loaded =
+        withArbiterFs arbiter @cache.StageFrontend false (\() ->
+          loadWaveCachePair (p, imps, layoutKey, ifacePath, mirPath))
+      let tL1 = @clock.nowMs ()
+      let (_, recOpt, unitOpt) = loaded
+      match recOpt with
+        | None -> (None, tL1 - tL0)
+        | Some rec ->
+          match unitOpt with
+            | None -> (None, tL1 - tL0)
+            | Some unit -> (Some (rec, unit), tL1 - tL0)
+  match hitOpt with
+    | Some (rec, unit) -> DagReuseHit p.pkgId rec unit ioMs
+    | None ->
+      let (prepOpt2, parseMs) =
+        match prepOpt with
+          | Some pr -> (Some pr, 0)
+          | None ->
+            let inp = @typ.makePackageInput p mode (@mutableMap.fromMap fcMap)
+            let tP0 = @clock.nowMs ()
+            let preps = @typ.preparePackageFilesParallel [inp]
+            let tP1 = @clock.nowMs ()
+            if 0 < @array.len preps then (Some (@array.at preps 0), tP1 - tP0)
+            else (None, tP1 - tP0)
+      match prepOpt2 with
+        | None -> DagReuseIoErr p.pkgId "internal error: missing package preparation"
+        | Some prep ->
+          let tTc0 = @clock.nowMs ()
+          let inferRes =
+            withArbiterPure arbiter @cache.StageFrontend false (\() ->
+              @typ.inferSinglePackage depChecked mode p imps prep ids)
+          let tTc1 = @clock.nowMs ()
+          let tcMs = tTc1 - tTc0
+          if @diag.hasErrorDiagnostics inferRes.diags then
+            DagReuseErr p.pkgId inferRes parseMs tcMs
+          else
+            let checkedMut = @mutableMap.fromMap depChecked
+            let _ = @mutableMap.set checkedMut p.pkgId inferRes.pkg
+            let errMut = @mutableMap.fromMap depErrTags
+            let capMut = @mutableMap.fromMap depCapSlots
+            let _ = @typ.registerPkgRuntimeIds inferRes.pkg errMut capMut
+            let orderedSnap = makeOrderedPlaceholders pkgs allImports checkedMut 0 (@mutableArray.new ())
+            let errSnap = @mutableMap.toMap errMut
+            let capSnap = @mutableMap.toMap capMut
+            let tMl0 = @clock.nowMs ()
+            let outs =
+              withArbiterFs arbiter @cache.StageMir false (\() ->
+                @mir.lowerWavePackagesParallel modName orderedSnap errSnap capSnap (@array.fromList [inferRes.pkg]) wsHasMain mainDirectMap depFast None (@map.empty ()) false true (\u canSer -> postProcessUnitO2bac depFast u canSer))
+            let tMl1 = @clock.nowMs ()
+            if 0 < @array.len outs then
+              let (unit, rawMir) = @array.at outs 0
+              let pkgAritiesVec = @mutableArray.new ()
+              let _ = collectUnitArities unit.functions 0 (@list.len unit.functions) (@mutableMap.new ()) pkgAritiesVec
+              let pkgArities = @mutableArray.toList pkgAritiesVec
+              let summaries = buildFastSigSummaries unit.fastMetas 0 (@list.len unit.fastMetas) (@mutableArray.new ())
+              let semHash = computeStrictCutoffSemHashWithUnit inferRes.pkg unit summaries pkgArities
+              let pendingOpt =
+                if @str.len rawMir > 0 && cacheEligible && @typ.isPkgInterfaceCacheable inferRes.pkg && not unit.usesSpecialForeign then
+                  Some (PendingIfacePublish {
+                    base = base, pkg = p, entry = e, semKey = semKey, layoutKey = layoutKey,
+                    checkedPkg = inferRes.pkg, idCounts = @typ.countDeclIds prep.decls,
+                    unit = unit, rawMir = rawMir, semHash = semHash, pkgArities = pkgArities
+                  })
+                else None
+              DagReuseCompiled p.pkgId inferRes prep unit semHash ioMs parseMs tcMs (tMl1 - tMl0) pendingOpt
+            else
+              DagReuseIoErr p.pkgId "internal error: missing MIR lowering output"
+
+record DagReuseCfg {
+  modName : String,
+  pkgs : List @pkg.PackageInfo,
+  allImports : List (Map String Int),
+  mode : @typ.CheckMode,
+  entryByPath : Map String @cache.PkgCacheEntry,
+  globalV1 : String,
+  stdCacheDir : String,
+  wsHasMain : Bool,
+  mainDirectMap : Map String Int,
+  skipTestPkgs : Bool,
+  fcImm : Map String String,
+  stdPaths : List String,
+  idsImm : Array @typ.WavePkgIds,
+  layoutsImm : Array String,
+  dependents : Array (Array Int),
+  prios : Array Int,
+  arbiter : @cache.JobArbiter,
+  doneQ : Queue DagReuseEvent
+}
+
+record DagReuseState {
+  inDegree : Array Int,
+  checkedById : Map Int @typ.CheckedPkg,
+  unitsById : Map Int @mir.PkgMirUnit,
+  semByPath : Map String String,
+  semKeys : Map String String,
+  errTags : Map String Int,
+  capSlots : Map String Int,
+  accumFast : Map String @mir.MirFnFastMeta,
+  allArities : Map String Int,
+  prepsById : Map Int @typ.PackagePreparation,
+  pendingPublishes : List PendingIfacePublish,
+  allTests : List @typ.CheckedTest,
+  allDiags : List @diag.Diagnostic,
+  allSources : Map String String,
+  fibers : List (Fiber Unit),
+  ifaceIoMs : Ref,
+  parseMs : Ref,
+  tcMs : Ref,
+  mirIoMs : Ref,
+  mirLowMs : Ref,
+  cached : Ref,
+  compiled : Ref,
+  cutoff : Ref,
+  hasErr : Ref,
+  ioErrMsg : String
+}
+
+fn forkReuseWorker :
+  String -> List @pkg.PackageInfo -> List (Map String Int) ->
+  @pkg.PackageInfo -> Map String Int -> @typ.CheckMode -> @cache.PkgCacheEntry ->
+  String -> String -> String -> String -> String -> Bool ->
+  Option @typ.PackagePreparation -> @typ.WavePkgIds -> Map String String ->
+  Map Int @typ.CheckedPkg -> Map String Int -> Map String Int -> Map String @mir.MirFnFastMeta ->
+  Bool -> Map String Int -> @cache.JobArbiter -> Queue DagReuseEvent ->
+  Fiber Unit with { Fs, Clock, Mut, Async }
+fn forkReuseWorker modName pkgs allImports p imps mode e base semKey layoutKey ifacePath mirPath cacheEligible prepOpt ids fcSnap depChecked depErr depCap depFast wsHasMain mainDirectMap arbiter doneQ =
+  let pid = p.pkgId
+  @fiber.fork (\() ->
+    let ev =
+      (runReuseWorker modName pkgs allImports p imps mode e base semKey layoutKey ifacePath mirPath cacheEligible prepOpt ids fcSnap depChecked depErr depCap depFast wsHasMain mainDirectMap arbiter)
+        |> catch
+          | IoError { message } -> DagReuseIoErr pid message
+    @queue.offer doneQ ev)
+
+fn prependPendingImm : PendingIfacePublish -> List PendingIfacePublish -> List PendingIfacePublish
+fn prependPendingImm item xs =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = @mutableArray.push out item
+    let _ = appendListItemsPending xs 0 out
+    @mutableArray.toList out)
+
+fn appendListItemsPending : List PendingIfacePublish -> Int -> MutableArray PendingIfacePublish -> Unit with { Mut }
+fn appendListItemsPending xs i out =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    appendListItemsPending xs (i + 1) out
+
+fn spawnReadyReuse : DagReuseCfg -> DagReuseState -> List Int -> Int -> Int -> (DagReuseState, List Int, Int) with { Fs, Clock, Mut, Async }
+fn spawnReadyReuse cfg st ready inFlight cap =
+  if @ref.get st.hasErr != 0 || inFlight >= cap || @list.len ready == 0 then (st, ready, inFlight)
+  else
+    let (pid, nextReady) = takeBestReadyList ready cfg.prios
+    if pid < 0 || pid >= @list.len cfg.pkgs || pid >= @list.len cfg.allImports || pid >= @array.len cfg.layoutsImm || pid >= @array.len cfg.idsImm then
+      spawnReadyReuse cfg st nextReady inFlight cap
+    else
+      let p = @list.at cfg.pkgs pid
+      let imps = @list.at cfg.allImports pid
+      let e = @map.getOr cfg.entryByPath p.path (dummyCacheEntry ())
+      let base = if p.isStd then cfg.stdCacheDir else cfg.globalV1
+      let layoutKey = @array.at cfg.layoutsImm pid
+      let semKey = computeSemKeyImm p e layoutKey cfg.wsHasMain cfg.mainDirectMap st.semByPath cfg.stdPaths
+      let nextSemKeys = @map.set st.semKeys p.path semKey
+      let cacheEligible = (not cfg.skipTestPkgs || not (pkgIsTestHolder p)) && @str.len e.ownKey > 0
+      let safe = @pkg.sanitizeIdent p.path
+      let tag = safe ++ "_" ++ semKey ++ "_p" ++ @int.toString p.pkgId
+      let ifacePath = @cd_util.joinPath3 base "ifaces" (tag ++ ".iface")
+      let mirPath = @cd_util.joinPath3 base "mir" (tag ++ ".native.mir")
+      let prepOpt = @map.getOpt st.prepsById pid
+      let fcSnap =
+        match prepOpt with
+          | Some _ -> @map.empty ()
+          | None -> cfg.fcImm
+      let ids = @array.at cfg.idsImm pid
+      let f = forkReuseWorker cfg.modName cfg.pkgs cfg.allImports p imps cfg.mode e base semKey layoutKey ifacePath mirPath cacheEligible prepOpt ids fcSnap st.checkedById st.errTags st.capSlots st.accumFast cfg.wsHasMain cfg.mainDirectMap cfg.arbiter cfg.doneQ
+      let nextSt = DagReuseState {
+        inDegree = st.inDegree, checkedById = st.checkedById, unitsById = st.unitsById,
+        semByPath = st.semByPath, semKeys = nextSemKeys,
+        errTags = st.errTags, capSlots = st.capSlots,
+        accumFast = st.accumFast, allArities = st.allArities, prepsById = st.prepsById,
+        pendingPublishes = st.pendingPublishes,
+        allTests = st.allTests, allDiags = st.allDiags, allSources = st.allSources,
+        fibers = prependFiberImm f st.fibers,
+        ifaceIoMs = st.ifaceIoMs, parseMs = st.parseMs, tcMs = st.tcMs,
+        mirIoMs = st.mirIoMs, mirLowMs = st.mirLowMs,
+        cached = st.cached, compiled = st.compiled, cutoff = st.cutoff,
+        hasErr = st.hasErr, ioErrMsg = st.ioErrMsg
+      }
+      spawnReadyReuse cfg nextSt nextReady (inFlight + 1) cap
+
+fn handleReuseEvent : DagReuseCfg -> DagReuseState -> DagReuseEvent -> List Int -> (DagReuseState, List Int) with { Mut }
+fn handleReuseEvent cfg st ev ready =
+  match ev with
+    | DagReuseIoErr _ msg ->
+      let _ = @ref.set st.hasErr 1
+      let nextMsg = if @str.len st.ioErrMsg == 0 then msg else st.ioErrMsg
+      let nextSt = DagReuseState {
+        inDegree = st.inDegree, checkedById = st.checkedById, unitsById = st.unitsById,
+        semByPath = st.semByPath, semKeys = st.semKeys,
+        errTags = st.errTags, capSlots = st.capSlots,
+        accumFast = st.accumFast, allArities = st.allArities, prepsById = st.prepsById,
+        pendingPublishes = st.pendingPublishes,
+        allTests = st.allTests, allDiags = st.allDiags, allSources = st.allSources,
+        fibers = st.fibers,
+        ifaceIoMs = st.ifaceIoMs, parseMs = st.parseMs, tcMs = st.tcMs,
+        mirIoMs = st.mirIoMs, mirLowMs = st.mirLowMs,
+        cached = st.cached, compiled = st.compiled, cutoff = st.cutoff,
+        hasErr = st.hasErr, ioErrMsg = nextMsg
+      }
+      (nextSt, ready)
+    | DagReuseHit pid rec unit ioMs ->
+      if pid < 0 || pid >= @list.len cfg.pkgs || pid >= @array.len cfg.dependents then (st, ready)
+      else
+        let p = @list.at cfg.pkgs pid
+        let e = @map.getOr cfg.entryByPath p.path (dummyCacheEntry ())
+        let (nextErr, nextCap) = registerPkgIdsImm rec.pkg st.errTags st.capSlots
+        let (nextFast, nextArities) = registerUnitMapsImm unit st.accumFast st.allArities
+        let _ = @ref.inc st.cached
+        let _ = if not e.hit then @ref.inc st.cutoff else 0
+        let _ = @ref.set st.ifaceIoMs (@ref.get st.ifaceIoMs + ioMs)
+        let (nextDeg, nextReady) = decDegreeAndUnlockList (@array.at cfg.dependents pid) 0 st.inDegree ready
+        let nextSt = DagReuseState {
+          inDegree = nextDeg,
+          checkedById = @map.set st.checkedById pid rec.pkg,
+          unitsById = @map.set st.unitsById pid unit,
+          semByPath = @map.set st.semByPath p.path rec.semHash,
+          semKeys = st.semKeys,
+          errTags = nextErr, capSlots = nextCap,
+          accumFast = nextFast, allArities = nextArities, prepsById = st.prepsById,
+          pendingPublishes = st.pendingPublishes,
+          allTests = st.allTests, allDiags = st.allDiags, allSources = st.allSources,
+          fibers = st.fibers,
+          ifaceIoMs = st.ifaceIoMs, parseMs = st.parseMs, tcMs = st.tcMs,
+          mirIoMs = st.mirIoMs, mirLowMs = st.mirLowMs,
+          cached = st.cached, compiled = st.compiled, cutoff = st.cutoff,
+          hasErr = st.hasErr, ioErrMsg = st.ioErrMsg
+        }
+        (nextSt, nextReady)
+    | DagReuseErr pid inferRes parseMs tcMs ->
+      let (nextErr, nextCap) = registerPkgIdsImm inferRes.pkg st.errTags st.capSlots
+      let _ = @ref.inc st.compiled
+      let _ = @ref.set st.parseMs (@ref.get st.parseMs + parseMs)
+      let _ = @ref.set st.tcMs (@ref.get st.tcMs + tcMs)
+      let _ = @ref.set st.hasErr 1
+      let nextSt = DagReuseState {
+        inDegree = st.inDegree,
+        checkedById = @map.set st.checkedById pid inferRes.pkg,
+        unitsById = st.unitsById,
+        semByPath = st.semByPath, semKeys = st.semKeys,
+        errTags = nextErr, capSlots = nextCap,
+        accumFast = st.accumFast, allArities = st.allArities, prepsById = st.prepsById,
+        pendingPublishes = st.pendingPublishes,
+        allTests = appendListTestsImm inferRes.tests st.allTests,
+        allDiags = appendListDiagsImm inferRes.diags st.allDiags,
+        allSources = appendSourcePairsImm inferRes.files st.allSources,
+        fibers = st.fibers,
+        ifaceIoMs = st.ifaceIoMs, parseMs = st.parseMs, tcMs = st.tcMs,
+        mirIoMs = st.mirIoMs, mirLowMs = st.mirLowMs,
+        cached = st.cached, compiled = st.compiled, cutoff = st.cutoff,
+        hasErr = st.hasErr, ioErrMsg = st.ioErrMsg
+      }
+      (nextSt, ready)
+    | DagReuseCompiled pid inferRes prep unit semHash ioMs parseMs tcMs mirLowMs pendingOpt ->
+      if pid < 0 || pid >= @list.len cfg.pkgs || pid >= @array.len cfg.dependents then (st, ready)
+      else
+        let p = @list.at cfg.pkgs pid
+        let (nextErr, nextCap) = registerPkgIdsImm inferRes.pkg st.errTags st.capSlots
+        let (nextFast, nextArities) = registerUnitMapsImm unit st.accumFast st.allArities
+        let _ = @ref.inc st.compiled
+        let _ = @ref.set st.ifaceIoMs (@ref.get st.ifaceIoMs + ioMs)
+        let _ = @ref.set st.parseMs (@ref.get st.parseMs + parseMs)
+        let _ = @ref.set st.tcMs (@ref.get st.tcMs + tcMs)
+        let _ = @ref.set st.mirLowMs (@ref.get st.mirLowMs + mirLowMs)
+        let nextPending =
+          match pendingOpt with
+            | Some item -> prependPendingImm item st.pendingPublishes
+            | None -> st.pendingPublishes
+        let (nextDeg, nextReady) = decDegreeAndUnlockList (@array.at cfg.dependents pid) 0 st.inDegree ready
+        let nextSt = DagReuseState {
+          inDegree = nextDeg,
+          checkedById = @map.set st.checkedById pid inferRes.pkg,
+          unitsById = @map.set st.unitsById pid unit,
+          semByPath = @map.set st.semByPath p.path semHash,
+          semKeys = st.semKeys,
+          errTags = nextErr, capSlots = nextCap,
+          accumFast = nextFast, allArities = nextArities,
+          prepsById = @map.set st.prepsById pid prep,
+          pendingPublishes = nextPending,
+          allTests = appendListTestsImm inferRes.tests st.allTests,
+          allDiags = appendListDiagsImm inferRes.diags st.allDiags,
+          allSources = appendSourcePairsImm inferRes.files st.allSources,
+          fibers = st.fibers,
+          ifaceIoMs = st.ifaceIoMs, parseMs = st.parseMs, tcMs = st.tcMs,
+          mirIoMs = st.mirIoMs, mirLowMs = st.mirLowMs,
+          cached = st.cached, compiled = st.compiled, cutoff = st.cutoff,
+          hasErr = st.hasErr, ioErrMsg = st.ioErrMsg
+        }
+        (nextSt, nextReady)
+
+fn driveDagReuse : DagReuseCfg -> DagReuseState -> List Int -> Int -> DagReuseState with { Fs, Clock, Mut, Async }
+fn driveDagReuse cfg st ready inFlight =
+  let cap = @cache.arbiterEffectiveCap cfg.arbiter
+  let effCap = if cap > 0 then cap else 1
+  let (st1, ready1, inFlight1) = spawnReadyReuse cfg st ready inFlight effCap
+  if inFlight1 == 0 then st1
+  else
+    let ev = @queue.take cfg.doneQ
+    let (st2, ready2) = handleReuseEvent cfg st1 ev ready1
+    driveDagReuse cfg st2 ready2 (inFlight1 - 1)
+
+fn runDagReuse :
+  String -> String -> List @pkg.PackageInfo -> Map String Int ->
+  @typ.CheckMode -> Map String @cache.PkgCacheEntry ->
+  String -> String -> Bool -> Map String Int -> Bool -> Bool ->
+  Map String String -> List (Map String Int) -> @cache.JobArbiter ->
+  IncFrontendMirResult ! [IoError] with { Fs, Clock, @cache.CacheOs, Mut, Async }
+fn runDagReuse modName rootDir pkgs byPathMap mode entryByPathMap globalV1 stdCacheDir wsHasMain mainDirectMap skipTestPkgs runBbTests fileContentsMap allImports arbiter =
+  let entryByPath = @mutableMap.fromMap entryByPathMap
+  let fileContents = @mutableMap.fromMap fileContentsMap
+  let stdPaths = @cache.collectStdPaths pkgs 0 (@mutableArray.new ())
+  let tMeta0 = @clock.nowMs ()
+  let metaIds = @mutableArray.new ()
+  let metaPaths = @mutableArray.new ()
+  let _ = collectMetaLookups pkgs 0 entryByPath globalV1 stdCacheDir skipTestPkgs metaIds metaPaths
+  let metaPathsArr = @mutableArray.toArray metaPaths
+  let metaRes =
+    withArbiterFs arbiter @cache.StageFrontend false (\() ->
+      @cache.loadMetaFilesParallel metaPathsArr)
+  let tMeta1 = @clock.nowMs ()
+  let counts = @mutableMap.new ()
+  let missedInputs = @mutableArray.new ()
+  let _ = splitMetaHits pkgs mode fileContents metaIds metaRes counts missedInputs
+  let tP0 = @clock.nowMs ()
+  let prepsById = @mutableMap.new ()
+  let initPreps = @typ.preparePackageFilesParallel (@mutableArray.toList missedInputs)
+  let _ = indexPrepsMap initPreps 0 prepsById counts
+  let tP1 = @clock.nowMs ()
+  let idsArr = @mutableArray.new ()
+  let layoutsArr = @mutableArray.new ()
+  let _ = computeLayoutsFromCounts pkgs counts 0 0 0 "" idsArr layoutsArr
+  let errTags0 = @mutableMap.new ()
+  let _ = @typ.seedBuiltinErrorTags errTags0
+  let (dependents, inDegArr) = buildDagGraph pkgs allImports true
+  let prios = computeCriticalPathPriorities dependents
+  let inDegMut = @mutableArray.fromList (@array.toList inDegArr)
+  let readyMut = @mutableArray.new ()
+  let _ = seedReadyFromDegree inDegMut 0 readyMut
+  let cfg = DagReuseCfg {
+    modName = modName, pkgs = pkgs, allImports = allImports, mode = mode,
+    entryByPath = entryByPathMap, globalV1 = globalV1, stdCacheDir = stdCacheDir,
+    wsHasMain = wsHasMain, mainDirectMap = mainDirectMap, skipTestPkgs = skipTestPkgs,
+    fcImm = @mutableMap.toMap fileContents, stdPaths = stdPaths,
+    idsImm = @mutableArray.toArray idsArr, layoutsImm = @mutableArray.toArray layoutsArr,
+    dependents = dependents, prios = prios, arbiter = arbiter,
+    doneQ = @queue.unbounded ()
+  }
+  let st0 = DagReuseState {
+    inDegree = inDegArr,
+    checkedById = @map.empty (), unitsById = @map.empty (),
+    semByPath = @map.empty (), semKeys = @map.empty (),
+    errTags = @mutableMap.toMap errTags0, capSlots = @map.empty (),
+    accumFast = @map.empty (), allArities = @map.empty (),
+    prepsById = @mutableMap.toMap prepsById,
+    pendingPublishes = [],
+    allTests = [],
+    allDiags = [], allSources = @map.empty (),
+    fibers = [],
+    ifaceIoMs = @ref.new (tMeta1 - tMeta0), parseMs = @ref.new (tP1 - tP0),
+    tcMs = @ref.new 0, mirIoMs = @ref.new 0, mirLowMs = @ref.new 0,
+    cached = @ref.new 0, compiled = @ref.new 0, cutoff = @ref.new 0,
+    hasErr = @ref.new 0, ioErrMsg = ""
+  }
+  let readyInit = @mutableArray.toList readyMut
+  let st = driveDagReuse cfg st0 readyInit 0
+  let _ = joinAllFibersList st.fibers 0
+  let _ =
+    if @str.len st.ioErrMsg > 0 then
+      raise (IoError { message = st.ioErrMsg })
+    else ()
+  let orderedPkgs = buildOrderedList pkgs (@mutableMap.fromMap st.checkedById) 0 (@mutableArray.new ())
+  let graph = @pkg.WorkspaceGraph { moduleName = modName, rootDir = rootDir, packages = pkgs, byPath = @mutableMap.fromMap byPathMap }
+  let allSourcesMut = @mutableMap.fromMap st.allSources
+  let (ws, sortedDiags) =
+    @typ.buildCheckedWorkspaceFinal graph orderedPkgs st.allTests st.allDiags allSourcesMut runBbTests
+  let (totalityErr, pubMs) =
+    if not (@diag.hasErrorDiagnostics sortedDiags) then
+      let msg = totalityErrorMessage ws
+      if @str.len msg == 0 then
+        let tPub0 = @clock.nowMs ()
+        let _ = flushPendingPublishes st.pendingPublishes 0
+        ("", @clock.nowMs () - tPub0)
+      else (msg, 0)
+    else ("", 0)
+  IncFrontendMirResult {
+    checked = ws,
+    units = buildUnitsList pkgs (@mutableMap.fromMap st.unitsById) 0 (@mutableArray.new ()),
+    accumFastFns = @mutableMap.fromMap st.accumFast,
+    allArities = @mutableMap.fromMap st.allArities,
+    diags = sortedDiags,
+    totalityErr = totalityErr,
+    sources = allSourcesMut,
+    semKeysByPath = @mutableMap.fromMap st.semKeys,
+    packagesCached = @ref.get st.cached,
+    packagesCompiled = @ref.get st.compiled,
+    packagesCutoff = @ref.get st.cutoff,
+    ifaceIoMs = @ref.get st.ifaceIoMs,
+    parseMs = @ref.get st.parseMs,
+    typecheckMs = @ref.get st.tcMs,
+    mirIoMs = @ref.get st.mirIoMs + pubMs,
+    mirLowerMs = @ref.get st.mirLowMs
+  }
+
+record DagFallbackCfg {
+  modName : String,
+  pkgs : List @pkg.PackageInfo,
+  allImports : List (Map String Int),
+  mode : @typ.CheckMode,
+  preps : Array @typ.PackagePreparation,
+  idsImm : Array @typ.WavePkgIds,
+  wsHasMain : Bool,
+  mainDirectMap : Map String Int,
+  overlapMir : Bool,
+  tcDependents : Array (Array Int),
+  mirDependents : Array (Array Int),
+  prios : Array Int,
+  arbiter : @cache.JobArbiter,
+  doneQ : Queue FallbackEvent
+}
+
+record DagFallbackState {
+  tcInDegree : Array Int,
+  mirInDegree : Array Int,
+  tcDone : Array Bool,
+  mirStarted : Array Bool,
+  checkedById : Map Int @typ.CheckedPkg,
+  unitsById : Map Int @mir.PkgMirUnit,
+  errTags : Map String Int,
+  capSlots : Map String Int,
+  accumFast : Map String @mir.MirFnFastMeta,
+  allArities : Map String Int,
+  allTests : List @typ.CheckedTest,
+  allDiags : List @diag.Diagnostic,
+  allSources : Map String String,
+  fibers : List (Fiber Unit),
+  tcMs : Ref,
+  mirLowMs : Ref,
+  hasErr : Ref,
+  ioErrMsg : String
+}
+
+fn forkFbTcWorker :
+  Int -> Map Int @typ.CheckedPkg -> @typ.CheckMode -> @pkg.PackageInfo ->
+  Map String Int -> @typ.PackagePreparation -> @typ.WavePkgIds ->
+  @cache.JobArbiter -> Queue FallbackEvent -> Fiber Unit with { Clock, Mut, Async }
+fn forkFbTcWorker pid depChecked mode p imps prep ids arbiter doneQ =
+  @fiber.fork (\() ->
+    let t0 = @clock.nowMs ()
+    let r =
+      withArbiterPure arbiter @cache.StageFrontend false (\() ->
+        @typ.inferSinglePackage depChecked mode p imps prep ids)
+    let t1 = @clock.nowMs ()
+    @queue.offer doneQ (FbTcDone pid r (t1 - t0)))
+
+fn forkFbMirWorker :
+  Int -> String -> List @typ.CheckedPkg -> Map String Int -> Map String Int ->
+  @typ.CheckedPkg -> Bool -> Map String Int -> Map String @mir.MirFnFastMeta ->
+  @cache.JobArbiter -> Queue FallbackEvent -> Fiber Unit with { Fs, Clock, Mut, Async }
+fn forkFbMirWorker pid modName orderedSnap errSnap capSnap cp wsHasMain mainDirectMap fastSnap arbiter doneQ =
+  @fiber.fork (\() ->
+    let ev =
+      (
+        let t0 = @clock.nowMs ()
+        let outs =
+          withArbiterFs arbiter @cache.StageMir false (\() ->
+            @mir.lowerWavePackagesParallel modName orderedSnap errSnap capSnap (@array.fromList [cp]) wsHasMain mainDirectMap fastSnap None (@map.empty ()) false false (\u canSer -> postProcessUnitO2bac fastSnap u canSer))
+        let t1 = @clock.nowMs ()
+        if 0 < @array.len outs then
+          let (u, _) = @array.at outs 0
+          FbMirDone pid u (t1 - t0)
+        else
+          FbIoErr pid "internal error: missing MIR lowering output"
+      ) |> catch
+        | IoError { message } -> FbIoErr pid message
+    @queue.offer doneQ ev)
+
+fn spawnReadyFallback : DagFallbackCfg -> DagFallbackState -> List Int -> List Int -> Int -> Int -> (DagFallbackState, List Int, List Int, Int) with { Fs, Clock, Mut, Async }
+fn spawnReadyFallback cfg st readyTc readyMir inFlight cap =
+  if @ref.get st.hasErr != 0 || inFlight >= cap then (st, readyTc, readyMir, inFlight)
+  else if @list.len readyTc > 0 then
+    let (pid, nextTc) = takeBestReadyList readyTc cfg.prios
+    if pid < 0 || pid >= @list.len cfg.pkgs || pid >= @list.len cfg.allImports || pid >= @array.len cfg.preps || pid >= @array.len cfg.idsImm then
+      spawnReadyFallback cfg st nextTc readyMir inFlight cap
+    else
+      let p = @list.at cfg.pkgs pid
+      let imps = @list.at cfg.allImports pid
+      let prep = @array.at cfg.preps pid
+      let ids = @array.at cfg.idsImm pid
+      let f = forkFbTcWorker pid st.checkedById cfg.mode p imps prep ids cfg.arbiter cfg.doneQ
+      let nextSt = DagFallbackState {
+        tcInDegree = st.tcInDegree, mirInDegree = st.mirInDegree,
+        tcDone = st.tcDone, mirStarted = st.mirStarted,
+        checkedById = st.checkedById, unitsById = st.unitsById,
+        errTags = st.errTags, capSlots = st.capSlots,
+        accumFast = st.accumFast, allArities = st.allArities,
+        allTests = st.allTests, allDiags = st.allDiags, allSources = st.allSources,
+        fibers = prependFiberImm f st.fibers,
+        tcMs = st.tcMs, mirLowMs = st.mirLowMs, hasErr = st.hasErr, ioErrMsg = st.ioErrMsg
+      }
+      spawnReadyFallback cfg nextSt nextTc readyMir (inFlight + 1) cap
+  else if cfg.overlapMir && @list.len readyMir > 0 then
+    let (pid, nextMir) = takeBestReadyList readyMir cfg.prios
+    if pid < 0 || pid >= @list.len cfg.pkgs || pid >= @list.len cfg.allImports then
+      spawnReadyFallback cfg st readyTc nextMir inFlight cap
+    else
+      let cp = @map.getOr st.checkedById pid (@typ.emptyCheckedPkgPlaceholder (@list.at cfg.pkgs pid) (@list.at cfg.allImports pid))
+      let orderedSnap = makeOrderedPlaceholdersImm cfg.pkgs cfg.allImports st.checkedById
+      let f = forkFbMirWorker pid cfg.modName orderedSnap st.errTags st.capSlots cp cfg.wsHasMain cfg.mainDirectMap st.accumFast cfg.arbiter cfg.doneQ
+      let nextSt = DagFallbackState {
+        tcInDegree = st.tcInDegree, mirInDegree = st.mirInDegree,
+        tcDone = st.tcDone, mirStarted = st.mirStarted,
+        checkedById = st.checkedById, unitsById = st.unitsById,
+        errTags = st.errTags, capSlots = st.capSlots,
+        accumFast = st.accumFast, allArities = st.allArities,
+        allTests = st.allTests, allDiags = st.allDiags, allSources = st.allSources,
+        fibers = prependFiberImm f st.fibers,
+        tcMs = st.tcMs, mirLowMs = st.mirLowMs, hasErr = st.hasErr, ioErrMsg = st.ioErrMsg
+      }
+      spawnReadyFallback cfg nextSt readyTc nextMir (inFlight + 1) cap
+  else (st, readyTc, readyMir, inFlight)
+
+fn handleFallbackEvent : DagFallbackCfg -> DagFallbackState -> FallbackEvent -> List Int -> List Int -> (DagFallbackState, List Int, List Int) with { Mut }
+fn handleFallbackEvent cfg st ev readyTc readyMir =
+  match ev with
+    | FbIoErr _ msg ->
+      let _ = @ref.set st.hasErr 1
+      let nextMsg = if @str.len st.ioErrMsg == 0 then msg else st.ioErrMsg
+      let nextSt = DagFallbackState {
+        tcInDegree = st.tcInDegree, mirInDegree = st.mirInDegree,
+        tcDone = st.tcDone, mirStarted = st.mirStarted,
+        checkedById = st.checkedById, unitsById = st.unitsById,
+        errTags = st.errTags, capSlots = st.capSlots,
+        accumFast = st.accumFast, allArities = st.allArities,
+        allTests = st.allTests, allDiags = st.allDiags, allSources = st.allSources,
+        fibers = st.fibers,
+        tcMs = st.tcMs, mirLowMs = st.mirLowMs, hasErr = st.hasErr, ioErrMsg = nextMsg
+      }
+      (nextSt, readyTc, readyMir)
+    | FbTcDone pid inferRes dt ->
+      let (nextErr, nextCap) = registerPkgIdsImm inferRes.pkg st.errTags st.capSlots
+      let _ = @ref.set st.tcMs (@ref.get st.tcMs + dt)
+      let nextTcDone = setBoolAtImm st.tcDone pid true
+      let (nextTcDeg, nextReadyTc, nextMirStarted, nextReadyMir) =
+        if @diag.hasErrorDiagnostics inferRes.diags then
+          let _ = @ref.set st.hasErr 1
+          (st.tcInDegree, readyTc, st.mirStarted, readyMir)
+        else
+          let (d1, r1) =
+            if 0 <= pid && pid < @array.len cfg.tcDependents then
+              decDegreeAndUnlockList (@array.at cfg.tcDependents pid) 0 st.tcInDegree readyTc
+            else (st.tcInDegree, readyTc)
+          if cfg.overlapMir && 0 <= pid && pid < @array.len st.mirInDegree && pid < @array.len st.mirStarted then
+            if @array.at st.mirInDegree pid == 0 && not (@array.at st.mirStarted pid) then
+              (d1, r1, setBoolAtImm st.mirStarted pid true, prependIntImm pid readyMir)
+            else (d1, r1, st.mirStarted, readyMir)
+          else (d1, r1, st.mirStarted, readyMir)
+      let nextSt = DagFallbackState {
+        tcInDegree = nextTcDeg, mirInDegree = st.mirInDegree,
+        tcDone = nextTcDone, mirStarted = nextMirStarted,
+        checkedById = @map.set st.checkedById pid inferRes.pkg,
+        unitsById = st.unitsById,
+        errTags = nextErr, capSlots = nextCap,
+        accumFast = st.accumFast, allArities = st.allArities,
+        allTests = appendListTestsImm inferRes.tests st.allTests,
+        allDiags = appendListDiagsImm inferRes.diags st.allDiags,
+        allSources = appendSourcePairsImm inferRes.files st.allSources,
+        fibers = st.fibers,
+        tcMs = st.tcMs, mirLowMs = st.mirLowMs, hasErr = st.hasErr, ioErrMsg = st.ioErrMsg
+      }
+      (nextSt, nextReadyTc, nextReadyMir)
+    | FbMirDone pid unit dt ->
+      let (nextFast, nextArities) = registerUnitMapsImm unit st.accumFast st.allArities
+      let _ = @ref.set st.mirLowMs (@ref.get st.mirLowMs + dt)
+      let (nextMirDeg, nextMirStarted, nextReadyMir) =
+        if 0 <= pid && pid < @array.len cfg.mirDependents then
+          decMirDegreeAndUnlockList (@array.at cfg.mirDependents pid) st.tcDone st.mirStarted st.mirInDegree readyMir
+        else (st.mirInDegree, st.mirStarted, readyMir)
+      let nextSt = DagFallbackState {
+        tcInDegree = st.tcInDegree, mirInDegree = nextMirDeg,
+        tcDone = st.tcDone, mirStarted = nextMirStarted,
+        checkedById = st.checkedById,
+        unitsById = @map.set st.unitsById pid unit,
+        errTags = st.errTags, capSlots = st.capSlots,
+        accumFast = nextFast, allArities = nextArities,
+        allTests = st.allTests, allDiags = st.allDiags, allSources = st.allSources,
+        fibers = st.fibers,
+        tcMs = st.tcMs, mirLowMs = st.mirLowMs, hasErr = st.hasErr, ioErrMsg = st.ioErrMsg
+      }
+      (nextSt, readyTc, nextReadyMir)
+
+fn driveDagFallback : DagFallbackCfg -> DagFallbackState -> List Int -> List Int -> Int -> DagFallbackState with { Fs, Clock, Mut, Async }
+fn driveDagFallback cfg st readyTc readyMir inFlight =
+  let cap = @cache.arbiterEffectiveCap cfg.arbiter
+  let effCap = if cap > 0 then cap else 1
+  let (st1, tc1, mir1, inFlight1) = spawnReadyFallback cfg st readyTc readyMir inFlight effCap
+  if inFlight1 == 0 then st1
+  else
+    let ev = @queue.take cfg.doneQ
+    let (st2, tc2, mir2) = handleFallbackEvent cfg st1 ev tc1 mir1
+    driveDagFallback cfg st2 tc2 mir2 (inFlight1 - 1)
+
+record DagMirOnlyCfg {
+  modName : String,
+  orderedPkgs : List @typ.CheckedPkg,
+  errMap : Map String Int,
+  capMap : Map String Int,
+  wsHasMain : Bool,
+  mainDirectMap : Map String Int,
+  bridgesOpt : Option (Map String Int, Map String Int, Map String Int, Map String Int),
+  elideMap : Map String Int,
+  release : Bool,
+  dependents : Array (Array Int),
+  prios : Array Int,
+  arbiter : @cache.JobArbiter,
+  doneQ : Queue FallbackEvent
+}
+
+record DagMirOnlyState {
+  inDegree : Array Int,
+  unitsById : Map Int @mir.PkgMirUnit,
+  accumFast : Map String @mir.MirFnFastMeta,
+  allArities : Map String Int,
+  fibers : List (Fiber Unit),
+  mirLowMs : Ref,
+  hasErr : Ref,
+  ioErrMsg : String
+}
+
+fn forkMirOnlyWorker :
+  Int -> String -> List @typ.CheckedPkg -> Map String Int -> Map String Int ->
+  @typ.CheckedPkg -> Bool -> Map String Int -> Map String @mir.MirFnFastMeta ->
+  Option (Map String Int, Map String Int, Map String Int, Map String Int) ->
+  Map String Int -> Bool -> @cache.JobArbiter -> Queue FallbackEvent ->
+  Fiber Unit with { Fs, Clock, Mut, Async }
+fn forkMirOnlyWorker pid modName orderedPkgs errMap capMap cp wsHasMain mainDirectMap fastSnap bridgesOpt elideMap release arbiter doneQ =
+  @fiber.fork (\() ->
+    let ev =
+      (
+        let t0 = @clock.nowMs ()
+        let outs =
+          withArbiterFs arbiter @cache.StageMir false (\() ->
+            @mir.lowerWavePackagesParallel modName orderedPkgs errMap capMap (@array.fromList [cp]) wsHasMain mainDirectMap fastSnap bridgesOpt elideMap release false (\u canSer -> postProcessUnitO2bac fastSnap u canSer))
+        let t1 = @clock.nowMs ()
+        if 0 < @array.len outs then
+          let (u, _) = @array.at outs 0
+          FbMirDone pid u (t1 - t0)
+        else
+          FbIoErr pid "internal error: missing MIR lowering output"
+      ) |> catch
+        | IoError { message } -> FbIoErr pid message
+    @queue.offer doneQ ev)
+
+fn spawnReadyMirOnly : DagMirOnlyCfg -> DagMirOnlyState -> List Int -> Int -> Int -> (DagMirOnlyState, List Int, Int) with { Fs, Clock, Mut, Async }
+fn spawnReadyMirOnly cfg st ready inFlight cap =
+  if @ref.get st.hasErr != 0 || inFlight >= cap || @list.len ready == 0 then (st, ready, inFlight)
+  else
+    let (pid, nextReady) = takeBestReadyList ready cfg.prios
+    if pid < 0 || pid >= @list.len cfg.orderedPkgs then
+      spawnReadyMirOnly cfg st nextReady inFlight cap
+    else
+      let cp = @list.at cfg.orderedPkgs pid
+      let f = forkMirOnlyWorker pid cfg.modName cfg.orderedPkgs cfg.errMap cfg.capMap cp cfg.wsHasMain cfg.mainDirectMap st.accumFast cfg.bridgesOpt cfg.elideMap cfg.release cfg.arbiter cfg.doneQ
+      let nextSt = DagMirOnlyState {
+        inDegree = st.inDegree, unitsById = st.unitsById,
+        accumFast = st.accumFast, allArities = st.allArities,
+        fibers = prependFiberImm f st.fibers,
+        mirLowMs = st.mirLowMs, hasErr = st.hasErr, ioErrMsg = st.ioErrMsg
+      }
+      spawnReadyMirOnly cfg nextSt nextReady (inFlight + 1) cap
+
+fn handleMirOnlyEvent : DagMirOnlyCfg -> DagMirOnlyState -> FallbackEvent -> List Int -> (DagMirOnlyState, List Int) with { Mut }
+fn handleMirOnlyEvent cfg st ev ready =
+  match ev with
+    | FbIoErr _ msg ->
+      let _ = @ref.set st.hasErr 1
+      let nextMsg = if @str.len st.ioErrMsg == 0 then msg else st.ioErrMsg
+      let nextSt = DagMirOnlyState {
+        inDegree = st.inDegree, unitsById = st.unitsById,
+        accumFast = st.accumFast, allArities = st.allArities,
+        fibers = st.fibers,
+        mirLowMs = st.mirLowMs, hasErr = st.hasErr, ioErrMsg = nextMsg
+      }
+      (nextSt, ready)
+    | FbMirDone pid unit dt ->
+      let (nextFast, nextArities) = registerUnitMapsImm unit st.accumFast st.allArities
+      let _ = @ref.set st.mirLowMs (@ref.get st.mirLowMs + dt)
+      let (nextDeg, nextReady) =
+        if 0 <= pid && pid < @array.len cfg.dependents then
+          decDegreeAndUnlockList (@array.at cfg.dependents pid) 0 st.inDegree ready
+        else (st.inDegree, ready)
+      let nextSt = DagMirOnlyState {
+        inDegree = nextDeg,
+        unitsById = @map.set st.unitsById pid unit,
+        accumFast = nextFast, allArities = nextArities,
+        fibers = st.fibers,
+        mirLowMs = st.mirLowMs, hasErr = st.hasErr, ioErrMsg = st.ioErrMsg
+      }
+      (nextSt, nextReady)
+    | FbTcDone _ _ _ -> (st, ready)
+
+fn driveDagMirOnly : DagMirOnlyCfg -> DagMirOnlyState -> List Int -> Int -> DagMirOnlyState with { Fs, Clock, Mut, Async }
+fn driveDagMirOnly cfg st ready inFlight =
+  let cap = @cache.arbiterEffectiveCap cfg.arbiter
+  let effCap = if cap > 0 then cap else 1
+  let (st1, ready1, inFlight1) = spawnReadyMirOnly cfg st ready inFlight effCap
+  if inFlight1 == 0 then st1
+  else
+    let ev = @queue.take cfg.doneQ
+    let (st2, ready2) = handleMirOnlyEvent cfg st1 ev ready1
+    driveDagMirOnly cfg st2 ready2 (inFlight1 - 1)
+
+fn runDagFallback :
+  String -> String -> List @pkg.PackageInfo -> Map String Int ->
+  @typ.CheckMode -> Bool -> Bool -> Map String Int ->
+  Bool -> Bool -> Bool -> Map String String -> List (Map String Int) -> @cache.JobArbiter ->
+  IncFrontendMirResult ! [IoError] with { Fs, Clock, @cache.CacheOs, Mut, Async }
+fn runDagFallback modName rootDir pkgs byPathMap mode wsHasMain release mainDirectMap hasSpecialForeign runBbTests isWasmLibGate fileContentsMap allImports arbiter =
+  let n = @list.len pkgs
+  let fileContents = @mutableMap.fromMap fileContentsMap
+  let tP0 = @clock.nowMs ()
+  let inputsVec = @mutableArray.new ()
+  let _ = buildAllInputs pkgs 0 mode fileContents inputsVec
+  let preps = @typ.preparePackageFilesParallel (@mutableArray.toList inputsVec)
+  let tP1 = @clock.nowMs ()
+  let counts = @mutableMap.new ()
+  let _ = recordPrepCounts preps 0 counts
+  let idsArr = @mutableArray.new ()
+  let layoutsArr = @mutableArray.new ()
+  let _ = computeLayoutsFromCounts pkgs counts 0 0 0 "" idsArr layoutsArr
+  let overlapMir = not release && not hasSpecialForeign
+  let (tcDependents, tcInDegArr) = buildDagGraph pkgs allImports false
+  let (mirDependents, mirInDegArr) = buildDagGraph pkgs allImports true
+  let prios = computeCriticalPathPriorities (if overlapMir then mirDependents else tcDependents)
+  let tcInDegMut = @mutableArray.fromList (@array.toList tcInDegArr)
+  let tcDoneMut = @mutableArray.new ()
+  let _ = initMutBoolArr n false tcDoneMut
+  let mirStartedMut = @mutableArray.new ()
+  let _ = initMutBoolArr n false mirStartedMut
+  let errTags0 = @mutableMap.new ()
+  let _ = @typ.seedBuiltinErrorTags errTags0
+  let readyTcMut = @mutableArray.new ()
+  let _ = seedReadyFromDegree tcInDegMut 0 readyTcMut
+  let cfg = DagFallbackCfg {
+    modName = modName, pkgs = pkgs, allImports = allImports, mode = mode,
+    preps = preps, idsImm = @mutableArray.toArray idsArr,
+    wsHasMain = wsHasMain, mainDirectMap = mainDirectMap, overlapMir = overlapMir,
+    tcDependents = tcDependents, mirDependents = mirDependents, prios = prios, arbiter = arbiter,
+    doneQ = @queue.unbounded ()
+  }
+  let st0 = DagFallbackState {
+    tcInDegree = tcInDegArr, mirInDegree = mirInDegArr,
+    tcDone = @mutableArray.toArray tcDoneMut, mirStarted = @mutableArray.toArray mirStartedMut,
+    checkedById = @map.empty (), unitsById = @map.empty (),
+    errTags = @mutableMap.toMap errTags0, capSlots = @map.empty (),
+    accumFast = @map.empty (), allArities = @map.empty (),
+    allTests = [], allDiags = [], allSources = @map.empty (),
+    fibers = [],
+    tcMs = @ref.new 0, mirLowMs = @ref.new 0, hasErr = @ref.new 0, ioErrMsg = ""
+  }
+  let readyTcInit = @mutableArray.toList readyTcMut
+  let st = driveDagFallback cfg st0 readyTcInit [] 0
+  let _ = joinAllFibersList st.fibers 0
+  let _ =
+    if @str.len st.ioErrMsg > 0 then
+      raise (IoError { message = st.ioErrMsg })
+    else ()
+  let orderedPkgs = buildOrderedList pkgs (@mutableMap.fromMap st.checkedById) 0 (@mutableArray.new ())
+  let graph = @pkg.WorkspaceGraph { moduleName = modName, rootDir = rootDir, packages = pkgs, byPath = @mutableMap.fromMap byPathMap }
+  let allSourcesMut = @mutableMap.fromMap st.allSources
+  let (ws, sortedDiags) =
+    @typ.buildCheckedWorkspaceFinal graph orderedPkgs st.allTests st.allDiags allSourcesMut runBbTests
+  if @diag.hasErrorDiagnostics sortedDiags then
+    IncFrontendMirResult {
+      checked = ws, units = [], accumFastFns = @mutableMap.new (), allArities = @mutableMap.new (),
+      diags = sortedDiags, totalityErr = "", sources = allSourcesMut, semKeysByPath = @mutableMap.new (),
+      packagesCached = 0, packagesCompiled = n, packagesCutoff = 0,
+      ifaceIoMs = 0, parseMs = tP1 - tP0, typecheckMs = @ref.get st.tcMs, mirIoMs = 0, mirLowerMs = 0
+    }
+  else
+    let tErr = totalityErrorMessage ws
+    if @str.len tErr > 0 then
+      IncFrontendMirResult {
+        checked = ws, units = [], accumFastFns = @mutableMap.new (), allArities = @mutableMap.new (),
+        diags = sortedDiags, totalityErr = tErr, sources = allSourcesMut, semKeysByPath = @mutableMap.new (),
+        packagesCached = 0, packagesCompiled = n, packagesCutoff = 0,
+        ifaceIoMs = 0, parseMs = tP1 - tP0, typecheckMs = @ref.get st.tcMs, mirIoMs = 0, mirLowerMs = 0
+      }
+    else if overlapMir then
+      IncFrontendMirResult {
+        checked = ws, units = buildUnitsList pkgs (@mutableMap.fromMap st.unitsById) 0 (@mutableArray.new ()),
+        accumFastFns = @mutableMap.fromMap st.accumFast, allArities = @mutableMap.fromMap st.allArities,
+        diags = sortedDiags, totalityErr = "", sources = allSourcesMut, semKeysByPath = @mutableMap.new (),
+        packagesCached = 0, packagesCompiled = n, packagesCutoff = 0,
+        ifaceIoMs = 0, parseMs = tP1 - tP0, typecheckMs = @ref.get st.tcMs, mirIoMs = 0, mirLowerMs = @ref.get st.mirLowMs
+      }
+    else
+      let mainDirect = @mutableMap.fromMap mainDirectMap
+      let elideReqs = enforceReleaseContractsGate ws isWasmLibGate wsHasMain mainDirect release
+      let bridgesOpt =
+        if hasSpecialForeign then
+          let bs = @mir.collectNativeBridgeProgram ws
+          Some (@mutableMap.toMap bs.tsIds, @mutableMap.toMap bs.swiftIds, @mutableMap.toMap bs.kotlinIds, @mutableMap.toMap bs.wasmIds)
+        else None
+      let mirDegOnly = @mutableArray.fromList (@array.toList mirInDegArr)
+      let readyMirOnlyMut = @mutableArray.new ()
+      let _ = seedReadyFromDegree mirDegOnly 0 readyMirOnlyMut
+      let mcfg = DagMirOnlyCfg {
+        modName = ws.moduleName, orderedPkgs = orderedPkgs,
+        errMap = @mutableMap.toMap ws.errorTags, capMap = @mutableMap.toMap ws.capSlots,
+        wsHasMain = wsHasMain, mainDirectMap = mainDirectMap,
+        bridgesOpt = bridgesOpt, elideMap = @mutableMap.toMap elideReqs, release = release,
+        dependents = mirDependents, prios = prios, arbiter = arbiter,
+        doneQ = @queue.unbounded ()
+      }
+      let mst0 = DagMirOnlyState {
+        inDegree = mirInDegArr,
+        unitsById = @map.empty (), accumFast = @map.empty (), allArities = @map.empty (),
+        fibers = [], mirLowMs = @ref.new 0, hasErr = @ref.new 0, ioErrMsg = ""
+      }
+      let readyMirOnlyInit = @mutableArray.toList readyMirOnlyMut
+      let mst = driveDagMirOnly mcfg mst0 readyMirOnlyInit 0
+      let _ = joinAllFibersList mst.fibers 0
+      let _ =
+        if @str.len mst.ioErrMsg > 0 then
+          raise (IoError { message = mst.ioErrMsg })
+        else ()
+      IncFrontendMirResult {
+        checked = ws, units = buildUnitsList pkgs (@mutableMap.fromMap mst.unitsById) 0 (@mutableArray.new ()),
+        accumFastFns = @mutableMap.fromMap mst.accumFast, allArities = @mutableMap.fromMap mst.allArities,
+        diags = sortedDiags, totalityErr = "", sources = allSourcesMut, semKeysByPath = @mutableMap.new (),
+        packagesCached = 0, packagesCompiled = n, packagesCutoff = 0,
+        ifaceIoMs = 0, parseMs = tP1 - tP0, typecheckMs = @ref.get st.tcMs, mirIoMs = 0, mirLowerMs = @ref.get mst.mirLowMs
+      }
+
+pub fn runDagPipeline :
+  String -> String -> List @pkg.PackageInfo -> Map String Int ->
+  @typ.CheckMode -> Map String @cache.PkgCacheEntry ->
+  String -> String -> Bool -> Map String Int -> Bool -> Bool ->
+  Bool -> Bool -> Bool -> Bool -> Map String String -> @cache.JobArbiter ->
+  IncFrontendMirResult ! [IoError] with { Fs, Clock, @cache.CacheOs, Mut, Async }
+pub fn runDagPipeline modName rootDir pkgs byPathMap mode entryByPathMap globalV1 stdCacheDir wsHasMain mainDirectMap release noCache hasSpecialForeign skipTestPkgs runBbTests isWasmLibGate fileContentsMap arbiter =
+  let _ = @cache.arbiterAdaptHostLoad arbiter
+  let n = @list.len pkgs
+  let graph = @pkg.WorkspaceGraph { moduleName = modName, rootDir = rootDir, packages = pkgs, byPath = @mutableMap.fromMap byPathMap }
+  let allImports = buildAllImportsList graph pkgs 0 (@mutableArray.new ())
+  let useSeq = @cache.arbiterEffectiveCap arbiter <= 1 || n <= 1
+  if useSeq then
+    let (depths, maxDepth) = @typ.computePkgDepDepths pkgs allImports
+    let wavesMut = @mutableArray.new ()
+    let _ = makeEmptyWaves maxDepth wavesMut
+    let _ = bucketWaves depths 0 n wavesMut
+    let waves = freezeWaves wavesMut 0 (@mutableArray.new ())
+    if release || noCache || hasSpecialForeign then
+      runIncFallback modName rootDir pkgs byPathMap mode wsHasMain release mainDirectMap hasSpecialForeign runBbTests isWasmLibGate fileContentsMap allImports waves maxDepth
+    else
+      runIncReuse modName rootDir pkgs byPathMap mode entryByPathMap globalV1 stdCacheDir wsHasMain mainDirectMap skipTestPkgs runBbTests fileContentsMap allImports waves maxDepth true
+  else if release || noCache || hasSpecialForeign then
+    runDagFallback modName rootDir pkgs byPathMap mode wsHasMain release mainDirectMap hasSpecialForeign runBbTests isWasmLibGate fileContentsMap allImports arbiter
+  else
+    runDagReuse modName rootDir pkgs byPathMap mode entryByPathMap globalV1 stdCacheDir wsHasMain mainDirectMap skipTestPkgs runBbTests fileContentsMap allImports arbiter

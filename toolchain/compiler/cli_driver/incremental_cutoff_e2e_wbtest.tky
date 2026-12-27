@@ -152,3 +152,97 @@ test "shifted lines preserve exact diagnostic line numbers and parallel jobs mat
 
     @fs.removeAll base
   ) |> catch | IoError { message } -> @test.assertEq message ""
+
+fn writeDiamondDagFixture : String -> Unit ! [IoError] with { Fs }
+fn writeDiamondDagFixture dir =
+  let _ = @fs.mkdirAll (dir ++ "/base")
+  let _ = @fs.mkdirAll (dir ++ "/left")
+  let _ = @fs.mkdirAll (dir ++ "/right")
+  let _ = @fs.mkdirAll (dir ++ "/app")
+  let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"o2c_diam\"\nversion \"0.1.0\"\n"
+  let _ = @fs.writeFile (dir ++ "/base/tky.pkg") "is_main false\n"
+  let _ = @fs.writeFile (dir ++ "/base/base.tky") (
+    "pub(all) record Box { v : Int }\n" ++
+    "impl PartialEq for Box {\n  eq = \\a b -> a.v == b.v,\n  neq = \\a b -> a.v != b.v\n}\n" ++
+    "pub fn genericWrap : a -> a\n" ++
+    "pub fn genericWrap x = x\n" ++
+    "fn privUnrelated : Int -> Int\n" ++
+    "fn privUnrelated x = x * 2\n" ++
+    "pub fn baseVal : Int -> Int\n" ++
+    "pub fn baseVal x = privUnrelated x + 1\n"
+  )
+  let _ = @fs.writeFile (dir ++ "/left/tky.pkg") "is_main false\nimport {\n  \"o2c_diam/base\" as @base\n}\n"
+  let _ = @fs.writeFile (dir ++ "/left/left.tky") "pub fn leftFn : Int -> Int\npub fn leftFn x = @base.baseVal x + 10\n"
+  let _ = @fs.writeFile (dir ++ "/right/tky.pkg") "is_main false\nimport {\n  \"o2c_diam/base\" as @base\n}\n"
+  let _ = @fs.writeFile (dir ++ "/right/right.tky") "pub fn rightFn : Int -> Int\npub fn rightFn x = @base.baseVal x + 20\n"
+  let _ = @fs.writeFile (dir ++ "/app/tky.pkg") "is_main true\nimport {\n  \"o2c_diam/left\" as @left\n  \"o2c_diam/right\" as @right\n}\n"
+  @fs.writeFile (dir ++ "/app/main.tky") "pub fn main () = @io.println (@int.toString (@left.leftFn 3 + @right.rightFn 3))\n"
+
+test "O2-C wasm-jspi private-body cutoff, template-pkg cutoff, and jobs 1 vs 4 determinism" =
+  (
+    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+    let base = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-o2c-e2e-XXXXXX")
+    let ws = base ++ "/ws"
+    let _ = writeDiamondDagFixture ws
+
+    -- 1. Diamond DAG determinism: --jobs 1 vs --jobs 4 produce identical C and sorted .iface SHA-256
+    let c1 = base ++ "/d1.c"
+    let c4 = base ++ "/d4.c"
+    let (e1, _, ee1) = runTkyJobsWithCache bin (base ++ "/cj1") "1" ["lang", "c", "emit", ws ++ "/app", c1]
+    let (e4, _, ee4) = runTkyJobsWithCache bin (base ++ "/cj4") "4" ["lang", "c", "emit", ws ++ "/app", c4]
+    let _ = if e1 != 0 then @io.eprintln ee1 else ()
+    let _ = if e4 != 0 then @io.eprintln ee4 else ()
+    let _ = @test.assertEq (e1, e4) (0, 0)
+    let _ = @test.assertEq (@fs.readFile c1) (@fs.readFile c4)
+
+    let (b1, _, be1) = runTkyJobsWithCache bin (base ++ "/dj1") "1" ["build", "--jobs", "1", "-o", base ++ "/bin1", ws ++ "/app"]
+    let (b4, _, be4) = runTkyJobsWithCache bin (base ++ "/dj4") "4" ["build", "--jobs", "4", "-o", base ++ "/bin4", ws ++ "/app"]
+    let _ = if b1 != 0 then @io.eprintln be1 else ()
+    let _ = if b4 != 0 then @io.eprintln be4 else ()
+    let _ = @test.assertEq (b1, b4) (0, 0)
+    let (_, h1, _) = @proc.capture "/bin/sh" ["-c", "find \"$1\" -name '*.iface' | sort | xargs shasum -a 256 | awk '{print $1}'", "_", base ++ "/dj1"]
+    let (_, h4, _) = @proc.capture "/bin/sh" ["-c", "find \"$1\" -name '*.iface' | sort | xargs shasum -a 256 | awk '{print $1}'", "_", base ++ "/dj4"]
+    let _ = @test.assertTrue (@str.len (@str.trim h1) > 0)
+    let _ = @test.assertEq (@str.trim h1) (@str.trim h4)
+
+    -- 2. Template/impl package private helper edit cuts off all 3 downstream pkgs on native
+    let _ = @fs.writeFile (ws ++ "/base/base.tky") (
+      "pub(all) record Box { v : Int }\n" ++
+      "impl PartialEq for Box {\n  eq = \\a b -> a.v == b.v,\n  neq = \\a b -> a.v != b.v\n}\n" ++
+      "pub fn genericWrap : a -> a\n" ++
+      "pub fn genericWrap x = x\n" ++
+      "fn privUnrelated : Int -> Int\n" ++
+      "fn privUnrelated x = x * 5\n" ++
+      "pub fn baseVal : Int -> Int\n" ++
+      "pub fn baseVal x = privUnrelated x + 1\n"
+    )
+    let (n2, no2, ne2) = runTkyJobsWithCache bin (base ++ "/dj4") "4" ["build", "--jobs", "4", "-o", base ++ "/bin4", "--build-stats", "--json", ws ++ "/app"]
+    let _ = if n2 != 0 then @io.eprintln ne2 else ()
+    let _ = @test.assertEq n2 0
+    let _ = @test.assertTrue (@str.contains no2 "\"packagesCompiled\":1")
+    let (r2, ro2, _) = @proc.capture (base ++ "/bin4") []
+    let _ = @test.assertEq (r2, @str.trim ro2) (0, "62")
+
+    -- 3. Wasm-jspi private-body early cutoff cuts off downstream pkgs
+    let wCache = base ++ "/wc"
+    let wOut = base ++ "/app.wasm"
+    let (w1, _, we1) = runTkyJobsWithCache bin wCache "4" ["build", "--target", "wasm-jspi", "--jobs", "4", "-o", wOut, ws ++ "/app"]
+    let _ = if w1 != 0 then @io.eprintln we1 else ()
+    let _ = @test.assertEq w1 0
+    let _ = @fs.writeFile (ws ++ "/base/base.tky") (
+      "pub(all) record Box { v : Int }\n" ++
+      "impl PartialEq for Box {\n  eq = \\a b -> a.v == b.v,\n  neq = \\a b -> a.v != b.v\n}\n" ++
+      "pub fn genericWrap : a -> a\n" ++
+      "pub fn genericWrap x = x\n" ++
+      "fn privUnrelated : Int -> Int\n" ++
+      "fn privUnrelated x = x * 7\n" ++
+      "pub fn baseVal : Int -> Int\n" ++
+      "pub fn baseVal x = privUnrelated x + 1\n"
+    )
+    let (w2, wo2, we2) = runTkyJobsWithCache bin wCache "4" ["build", "--target", "wasm-jspi", "--jobs", "4", "-o", wOut, "--build-stats", "--json", ws ++ "/app"]
+    let _ = if w2 != 0 then @io.eprintln we2 else ()
+    let _ = @test.assertEq w2 0
+    let _ = @test.assertTrue (@str.contains wo2 "\"packagesCompiled\":1")
+
+    @fs.removeAll base
+  ) |> catch | IoError { message } -> @test.assertEq message ""

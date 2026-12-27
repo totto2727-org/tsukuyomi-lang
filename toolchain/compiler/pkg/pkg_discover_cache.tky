@@ -1,0 +1,756 @@
+-- Lazy per-package discovery cache (`tky-dcache-v1`) storing raw per-file
+-- alias references, std-keyword bitmask, and foreign-bridge presence.
+-- Self-contained inside `compiler/pkg` (no dependency on `compiler/cache`).
+
+pub(all) record RawFileRefs {
+  aliases : List String,
+  flagsMask : Int,
+  hasBridge : Bool
+}
+
+pub(all) record DcacheEntry {
+  fileName : String,
+  sizeBytes : Int,
+  dev : Int,
+  ino : Int,
+  mode : Int,
+  mtimeMs : Int,
+  refs : RawFileRefs
+}
+
+pub(all) record PkgDcacheState {
+  cacheFile : String,
+  cacheMtimeMs : Int,
+  entries : MutableMap String DcacheEntry
+}
+
+fn dcacheHeader : Unit -> String
+fn dcacheHeader () = "tky-dcache-v1"
+
+fn dcacheRacyWindowMs : Unit -> Int
+fn dcacheRacyWindowMs () = 1500
+
+fn hasFlag : Int -> Int -> Bool
+fn hasFlag mask bit = if bit > 0 then (mask / bit) % 2 == 1 else false
+
+fn setFlag : Int -> Int -> Int
+fn setFlag mask bit = if hasFlag mask bit then mask else mask + bit
+
+-- Overflow-safe 2x32-bit-prime polynomial hash (16 lowercase hex chars).
+-- Primes 4294967291 and 4294967279 are < 2^32; max intermediate < 2^41 << INT64_MAX.
+fn pkgHashRange2 : String -> Int -> Int -> Int -> Int -> (Int, Int)
+fn pkgHashRange2 s lo hi h0 h1 =
+  if lo >= hi then (h0, h1)
+  else if hi - lo > 64 then
+    let mid = lo + (hi - lo) / 2
+    let (a, b) = pkgHashRange2 s lo mid h0 h1
+    pkgHashRange2 s mid hi a b
+  else
+    let v = @str.byteAtOr s lo (-1) + 1
+    let nh0 = (h0 * 131 + v) % 4294967291
+    let nh1 = (h1 * 257 + v) % 4294967279
+    pkgHashRange2 s (lo + 1) hi nh0 nh1
+
+fn pushHexDigits : MutableBuffer -> Int -> Int -> Unit with { Mut }
+fn pushHexDigits buf v digits =
+  if digits <= 0 then ()
+  else
+    let _ = pushHexDigits buf (v / 16) (digits - 1)
+    let d = v % 16
+    @mutableBuffer.pushByte buf (if d < 10 then 48 + d else 97 + (d - 10))
+
+fn pkgHashHex64 : String -> String
+fn pkgHashHex64 s =
+  @mut.withLocalMut (\() ->
+    let n = @str.len s
+    let (v0, v1) = pkgHashRange2 s 0 n 0 0
+    let h0 = (v0 * 131 + (n % 4294967291)) % 4294967291
+    let h1 = (v1 * 257 + (n % 4294967279)) % 4294967279
+    let buf = @mutableBuffer.new ()
+    let _ = pushHexDigits buf h0 8
+    let _ = pushHexDigits buf h1 8
+    @mutableBuffer.toString buf)
+
+fn dcacheFilePath : String -> String -> String
+fn dcacheFilePath discoverCacheDir pDir =
+  pkgJoinPath discoverCacheDir (pkgHashHex64 pDir ++ ".dcache")
+
+fn baseNameOf : String -> String
+fn baseNameOf fullPath =
+  let idx = findLastByte fullPath 47 (@str.len fullPath - 1)
+  if idx < 0 then fullPath
+  else @str.sliceClamped fullPath (idx + 1) (@str.len fullPath)
+
+fn isWsRaw : Int -> Bool
+fn isWsRaw b = b == 32 || b == 9 || b == 10 || b == 13
+
+fn skipWsRaw : String -> Int -> Int -> Int
+fn skipWsRaw s i n =
+  if i >= n then n
+  else if isWsRaw (@str.byteAtOr s i (-1)) then skipWsRaw s (i + 1) n
+  else i
+
+fn matchWordRaw : String -> Int -> Int -> String -> Int -> Bool
+fn matchWordRaw s i n w j =
+  let wn = @str.len w
+  if j >= wn then i >= n || not (isIdentCont (@str.byteAtOr s i (-1)))
+  else if i >= n then false
+  else if @str.byteAtOr s i (-1) != @str.byteAtOr w j (-1) then false
+  else matchWordRaw s (i + 1) n w (j + 1)
+
+fn recordRawAlias : String -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn recordRawAlias alias seen out =
+  if @mutableMap.has seen alias then ()
+  else
+    let _ = @mutableMap.set seen alias 1
+    @mutableArray.push out alias
+
+fn extractRawRefsChunk :
+  String -> Int -> Int -> Int -> MutableMap String Int -> MutableArray String -> Int -> Bool -> (Int, Int, Bool) with { Mut }
+fn extractRawRefsChunk s i n rem seenAliases aliasesOut flagsMask hasBridge =
+  if i >= n || rem <= 0 then (i, flagsMask, hasBridge)
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 45 && i + 1 < n && @str.byteAtOr s (i + 1) (-1) == 45 then
+      extractRawRefsChunk s (skipToNewlineByte s (i + 2) n) n (rem - 1) seenAliases aliasesOut flagsMask hasBridge
+    else if b == 34 then
+      extractRawRefsChunk s (skipStrLitByte s (i + 1) n) n (rem - 1) seenAliases aliasesOut flagsMask hasBridge
+    else if b == 64 && i + 1 < n && isIdentStart (@str.byteAtOr s (i + 1) (-1)) then
+      let endIdx = scanIdentEnd s (i + 1) n
+      let alias = @str.sliceClamped s (i + 1) endIdx
+      let nextFlags =
+        if endIdx < n && @str.byteAtOr s endIdx (-1) == 46 then
+          let _ = recordRawAlias alias seenAliases aliasesOut
+          let mEnd = scanIdentEnd s (endIdx + 1) n
+          let mName = @str.sliceClamped s (endIdx + 1) mEnd
+          if isOptionReturningBuiltinRef alias mName then setFlag flagsMask 1 else flagsMask
+        else flagsMask
+      extractRawRefsChunk s endIdx n (rem - 1) seenAliases aliasesOut nextFlags hasBridge
+    else if isIdentStart b then
+      let endIdx = scanIdentEnd s i n
+      let prevB = if i > 0 then @str.byteAtOr s (i - 1) (-1) else 0
+      let nextBridge =
+        if not hasBridge && b == 102 && (endIdx - i == 7) && (i == 0 || not (isIdentCont prevB)) then
+          if @str.sliceClamped s i endIdx == "foreign" then
+            let j = skipWsRaw s endIdx n
+            j > endIdx && (
+              matchWordRaw s j n "ts" 0
+                || matchWordRaw s j n "swift" 0
+                || matchWordRaw s j n "kotlin" 0
+                || matchWordRaw s j n "go" 0
+            )
+          else false
+        else hasBridge
+      let nextFlags =
+        if prevB != 46 && prevB != 64 then
+          if isFastStdKeywordStart b then
+            let word = @str.sliceClamped s i endIdx
+            if word == "Option" || word == "Some" || word == "None" then
+              setFlag flagsMask 1
+            else if word == "Result" || word == "Ok" || word == "Err" then
+              setFlag flagsMask 2
+            else if word == "Nullable" || word == "Null" || word == "NotNull" then
+              setFlag flagsMask 4
+            else if word == "Nullish" || word == "Missing" || word == "NullishNull" || word == "Present" then
+              setFlag flagsMask 8
+            else if word == "BigInt" || word == "BigDecimal" || word == "Frac" || word == "Float" || word == "F32" || word == "F64" then
+              setFlag (setFlag flagsMask 16) 1
+            else if word == "TotalOrderFloat" || word == "FiniteFloat" then
+              setFlag (setFlag (setFlag flagsMask 16) 32) 1
+            else if word == "Schema" then
+              setFlag flagsMask 64
+            else flagsMask
+          else flagsMask
+        else if b == 115 && (endIdx - i == 4 || endIdx - i == 6) then
+          let word = @str.sliceClamped s i endIdx
+          if word == "sort" || word == "sortBy" then setFlag flagsMask 16 else flagsMask
+        else flagsMask
+      extractRawRefsChunk s endIdx n (rem - 1) seenAliases aliasesOut nextFlags nextBridge
+    else if b >= 48 && b <= 57 && i + 2 < n && @str.byteAtOr s (i + 1) (-1) == 46 && @str.byteAtOr s (i + 2) (-1) >= 48 && @str.byteAtOr s (i + 2) (-1) <= 57 then
+      extractRawRefsChunk s (i + 1) n (rem - 1) seenAliases aliasesOut (setFlag flagsMask 16) hasBridge
+    else
+      extractRawRefsChunk s (i + 1) n (rem - 1) seenAliases aliasesOut flagsMask hasBridge
+
+fn extractRawRefsDriver :
+  String -> Int -> Int -> MutableMap String Int -> MutableArray String -> Int -> Bool -> (Int, Bool) with { Mut }
+fn extractRawRefsDriver s i n seenAliases aliasesOut flagsMask hasBridge =
+  if i >= n then (flagsMask, hasBridge)
+  else
+    let (i1, f1, b1) = extractRawRefsChunk s i n 64 seenAliases aliasesOut flagsMask hasBridge
+    let (i2, f2, b2) = if i1 < n then extractRawRefsChunk s i1 n 64 seenAliases aliasesOut f1 b1 else (i1, f1, b1)
+    let (i3, f3, b3) = if i2 < n then extractRawRefsChunk s i2 n 64 seenAliases aliasesOut f2 b2 else (i2, f2, b2)
+    let (i4, f4, b4) = if i3 < n then extractRawRefsChunk s i3 n 64 seenAliases aliasesOut f3 b3 else (i3, f3, b3)
+    let (i5, f5, b5) = if i4 < n then extractRawRefsChunk s i4 n 64 seenAliases aliasesOut f4 b4 else (i4, f4, b4)
+    let (i6, f6, b6) = if i5 < n then extractRawRefsChunk s i5 n 64 seenAliases aliasesOut f5 b5 else (i5, f5, b5)
+    let (i7, f7, b7) = if i6 < n then extractRawRefsChunk s i6 n 64 seenAliases aliasesOut f6 b6 else (i6, f6, b6)
+    let (i8, f8, b8) = if i7 < n then extractRawRefsChunk s i7 n 64 seenAliases aliasesOut f7 b7 else (i7, f7, b7)
+    if i8 < n then
+      extractRawRefsDriver s i8 n seenAliases aliasesOut f8 b8
+    else (f8, b8)
+
+pub fn extractRawFileRefs : String -> RawFileRefs
+pub fn extractRawFileRefs src =
+  @mut.withLocalMut (\() ->
+    let seenAliases = @mutableMap.new ()
+    let aliasesOut = @mutableArray.new ()
+    let (flagsMask, hasBridge) = extractRawRefsDriver src 0 (@str.len src) seenAliases aliasesOut 0 false
+    RawFileRefs {
+      aliases = @mutableArray.toList aliasesOut,
+      flagsMask = flagsMask,
+      hasBridge = hasBridge
+    })
+
+fn evalRawAliasList :
+  List String -> Int -> Map String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn evalRawAliasList aliases i localAliases availStd seenStd out =
+  if i < 0 || i >= @list.len aliases then ()
+  else
+    let alias = @list.at aliases i
+    let _ =
+      if not (@map.has localAliases alias) then
+        enqueueStdIfAvail alias seenStd availStd out
+      else ()
+    evalRawAliasList aliases (i + 1) localAliases availStd seenStd out
+
+pub fn evalRawFileRefs : RawFileRefs -> Map String Int -> Map String Int -> Array String
+pub fn evalRawFileRefs refs localAliases availStd =
+  @mut.withLocalMut (\() ->
+    let availMut = @mutableMap.fromMap availStd
+    let seenStd = @mutableMap.new ()
+    let out = @mutableArray.new ()
+    let _ = evalRawAliasList refs.aliases 0 localAliases availMut seenStd out
+    let mask = refs.flagsMask
+    let _ = if hasFlag mask 1 then enqueueStdIfAvail "option" seenStd availMut out else ()
+    let _ = if hasFlag mask 2 then enqueueStdIfAvail "result" seenStd availMut out else ()
+    let _ = if hasFlag mask 4 then enqueueStdIfAvail "nullable" seenStd availMut out else ()
+    let _ = if hasFlag mask 8 then enqueueStdIfAvail "nullish" seenStd availMut out else ()
+    let _ = if hasFlag mask 16 then enqueueStdIfAvail "num_core" seenStd availMut out else ()
+    let _ = if hasFlag mask 32 then enqueueStdIfAvail "float" seenStd availMut out else ()
+    let _ =
+      if hasFlag mask 64 then
+        let _ = enqueueStdIfAvail "schema" seenStd availMut out
+        let _ = enqueueStdIfAvail "json" seenStd availMut out
+        let _ = enqueueStdIfAvail "option" seenStd availMut out
+        let _ = enqueueStdIfAvail "result" seenStd availMut out
+        let _ = enqueueStdIfAvail "nullable" seenStd availMut out
+        enqueueStdIfAvail "nullish" seenStd availMut out
+      else ()
+    @mutableArray.toArray out)
+
+fn isValidCacheFileNameLoop : String -> Int -> Int -> Bool
+fn isValidCacheFileNameLoop s i n =
+  if i >= n then true
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 47 || b == 9 || b == 10 || b == 13 then false
+    else isValidCacheFileNameLoop s (i + 1) n
+
+fn isValidCacheFileName : String -> Bool
+fn isValidCacheFileName s =
+  let n = @str.len s
+  n > 0 && s != "." && s != ".." && isValidCacheFileNameLoop s 0 n
+
+fn isValidCacheAliasLoop : String -> Int -> Int -> Bool
+fn isValidCacheAliasLoop s i n =
+  if i >= n then true
+  else if isIdentCont (@str.byteAtOr s i (-1)) then isValidCacheAliasLoop s (i + 1) n
+  else false
+
+fn isValidCacheAlias : String -> Bool
+fn isValidCacheAlias s =
+  let n = @str.len s
+  n > 0 && isIdentStart (@str.byteAtOr s 0 (-1)) && isValidCacheAliasLoop s 1 n
+
+fn parseStrictIntDigits : String -> Int -> Int -> Int -> (Bool, Int)
+fn parseStrictIntDigits s i n acc =
+  if i >= n then (true, acc)
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b < 48 || b > 57 then (false, 0)
+    else
+      let d = b - 48
+      if acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) then (false, 0)
+      else parseStrictIntDigits s (i + 1) n (acc * 10 + d)
+
+fn parseStrictInt : String -> (Bool, Int)
+fn parseStrictInt s =
+  let n = @str.len s
+  if n == 0 then (false, 0)
+  else if @str.byteAtOr s 0 (-1) == 45 then
+    if n < 2 then (false, 0)
+    else
+      let (ok, v) = parseStrictIntDigits s 1 n 0
+      if ok then (true, 0 - v) else (false, 0)
+  else
+    parseStrictIntDigits s 0 n 0
+
+fn parseAliasListLoop : List String -> Int -> MutableArray String -> (Bool, List String) with { Mut }
+fn parseAliasListLoop parts i out =
+  if i < 0 || i >= @list.len parts then (true, @mutableArray.toList out)
+  else
+    let a = @list.at parts i
+    if not (isValidCacheAlias a) then (false, [])
+    else
+      let _ = @mutableArray.push out a
+      parseAliasListLoop parts (i + 1) out
+
+fn parseAliasField : String -> (Bool, List String) with { Mut }
+fn parseAliasField field =
+  if @str.len field == 0 then (true, [])
+  else parseAliasListLoop (@str.split field ",") 0 (@mutableArray.new ())
+
+fn parseDcacheLine : String -> (Bool, DcacheEntry) with { Mut }
+fn parseDcacheLine line =
+  let empty = DcacheEntry {
+    fileName = "", sizeBytes = 0, dev = 0, ino = 0, mode = 0, mtimeMs = 0,
+    refs = RawFileRefs { aliases = [], flagsMask = 0, hasBridge = false }
+  }
+  let fields = @str.split line "\t"
+  if @list.len fields != 9 then (false, empty)
+  else
+    let name = @list.at fields 0
+    if not (isValidCacheFileName name) then (false, empty)
+    else
+      let (okSz, sz) = parseStrictInt (@list.at fields 1)
+      let (okDev, dev) = parseStrictInt (@list.at fields 2)
+      let (okIno, ino) = parseStrictInt (@list.at fields 3)
+      let (okMode, mode) = parseStrictInt (@list.at fields 4)
+      let (okMtime, mtime) = parseStrictInt (@list.at fields 5)
+      let (okMask, mask) = parseStrictInt (@list.at fields 6)
+      let bridgeStr = @list.at fields 7
+      let okBridge = bridgeStr == "0" || bridgeStr == "1"
+      let (okAliases, aliases) = parseAliasField (@list.at fields 8)
+      if okSz && sz >= 0 && okDev && okIno && okMode && okMtime && okMask && mask >= 0 && mask <= 127 && okBridge && okAliases then
+        (true, DcacheEntry {
+          fileName = name,
+          sizeBytes = sz,
+          dev = dev,
+          ino = ino,
+          mode = mode,
+          mtimeMs = mtime,
+          refs = RawFileRefs {
+            aliases = aliases,
+            flagsMask = mask,
+            hasBridge = bridgeStr == "1"
+          }
+        })
+      else (false, empty)
+
+fn parseDcacheLinesLoop : List String -> Int -> MutableMap String DcacheEntry -> Bool with { Mut }
+fn parseDcacheLinesLoop lines i out =
+  if i < 0 || i >= @list.len lines then true
+  else
+    let line = @list.at lines i
+    if @str.len line == 0 then parseDcacheLinesLoop lines (i + 1) out
+    else
+      let (ok, entry) = parseDcacheLine line
+      if not ok then false
+      else
+        let _ = @mutableMap.set out entry.fileName entry
+        parseDcacheLinesLoop lines (i + 1) out
+
+fn parseDcacheContent : String -> (Bool, MutableMap String DcacheEntry) with { Mut }
+fn parseDcacheContent content =
+  let out = @mutableMap.new ()
+  if @str.len content == 0 then (false, out)
+  else
+    let lines = @str.split content "\n"
+    if @list.len lines == 0 || @list.at lines 0 != dcacheHeader () then (false, out)
+    else
+      let ok = parseDcacheLinesLoop lines 1 out
+      if ok then (true, out) else (false, @mutableMap.new ())
+
+fn pushAliasesCsv : MutableBuffer -> List String -> Int -> Unit with { Mut }
+fn pushAliasesCsv buf aliases i =
+  if i < 0 || i >= @list.len aliases then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let _ = @mutableBuffer.pushStr buf (@list.at aliases i)
+    pushAliasesCsv buf aliases (i + 1)
+
+fn formatDcacheEntriesLoop : MutableBuffer -> MutableMap String DcacheEntry -> List String -> Int -> Unit with { Mut }
+fn formatDcacheEntriesLoop buf entries keys i =
+  if i < 0 || i >= @list.len keys then ()
+  else
+    let k = @list.at keys i
+    let _ =
+      match @mutableMap.getOpt entries k with
+        | Some e ->
+          if isValidCacheFileName e.fileName then
+            let _ = @mutableBuffer.pushStr buf e.fileName
+            let _ = @mutableBuffer.pushByte buf 9
+            let _ = @mutableBuffer.pushStr buf (@int.toString e.sizeBytes)
+            let _ = @mutableBuffer.pushByte buf 9
+            let _ = @mutableBuffer.pushStr buf (@int.toString e.dev)
+            let _ = @mutableBuffer.pushByte buf 9
+            let _ = @mutableBuffer.pushStr buf (@int.toString e.ino)
+            let _ = @mutableBuffer.pushByte buf 9
+            let _ = @mutableBuffer.pushStr buf (@int.toString e.mode)
+            let _ = @mutableBuffer.pushByte buf 9
+            let _ = @mutableBuffer.pushStr buf (@int.toString e.mtimeMs)
+            let _ = @mutableBuffer.pushByte buf 9
+            let _ = @mutableBuffer.pushStr buf (@int.toString e.refs.flagsMask)
+            let _ = @mutableBuffer.pushByte buf 9
+            let _ = @mutableBuffer.pushByte buf (if e.refs.hasBridge then 49 else 48)
+            let _ = @mutableBuffer.pushByte buf 9
+            let _ = pushAliasesCsv buf e.refs.aliases 0
+            @mutableBuffer.pushByte buf 10
+          else ()
+        | None -> ()
+    formatDcacheEntriesLoop buf entries keys (i + 1)
+
+fn formatDcachePayload : MutableMap String DcacheEntry -> String with { Mut }
+fn formatDcachePayload entries =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf (dcacheHeader ())
+  let _ = @mutableBuffer.pushByte buf 10
+  let _ = formatDcacheEntriesLoop buf entries (@mutableMap.keys entries) 0
+  @mutableBuffer.toString buf
+
+fn readDcacheMtimeMs : String -> Int with { Fs }
+fn readDcacheMtimeMs cacheFile =
+  let st = @fs.stat cacheFile
+  if @array.len st >= 9 && @array.getOr st 0 0 == 1 && @array.getOr st 1 0 == 1 then
+    @array.getOr st 8 0
+  else 0
+
+fn loadPkgDcache : String -> String -> PkgDcacheState with { Fs, Mut }
+fn loadPkgDcache discoverCacheDir pDir =
+  if @str.len discoverCacheDir == 0 then
+    PkgDcacheState { cacheFile = "", cacheMtimeMs = 0, entries = @mutableMap.new () }
+  else
+    let cacheFile = dcacheFilePath discoverCacheDir pDir
+    let mtimeMs = readDcacheMtimeMs cacheFile
+    if mtimeMs <= dcacheRacyWindowMs () then
+      PkgDcacheState { cacheFile = cacheFile, cacheMtimeMs = 0, entries = @mutableMap.new () }
+    else
+      let content = (@fs.readFile cacheFile) |> catch | IoError { message = _ } -> ""
+      let (ok, entries) = parseDcacheContent content
+      if ok then
+        PkgDcacheState { cacheFile = cacheFile, cacheMtimeMs = mtimeMs, entries = entries }
+      else
+        PkgDcacheState { cacheFile = cacheFile, cacheMtimeMs = 0, entries = @mutableMap.new () }
+
+fn savePkgDcache : String -> String -> MutableMap String DcacheEntry -> Unit with { Fs, Mut }
+fn savePkgDcache discoverCacheDir cacheFile entries =
+  if @str.len discoverCacheDir == 0 || @str.len cacheFile == 0 then ()
+  else
+    let payload = formatDcachePayload entries
+    (
+      let _ = @fs.mkdirAll discoverCacheDir
+      @fs.writeFile cacheFile payload
+    ) |> catch | IoError { message = _ } -> ()
+
+fn recordDirStatsLoop :
+  String -> Array (String, @walk.FileStat) -> Int -> MutableMap String @walk.FileStat -> Unit with { Mut }
+fn recordDirStatsLoop pDir entries i statByPath =
+  if i < 0 || i >= @array.len entries then ()
+  else
+    let (name, st) = @array.at entries i
+    let _ =
+      if st.exists && @walk.isRegularEntry st then
+        @mutableMap.set statByPath (pkgJoinPath pDir name) st
+      else ()
+    recordDirStatsLoop pDir entries (i + 1) statByPath
+
+fn recordDirStats :
+  String -> String -> Array (String, @walk.FileStat) -> MutableMap String @walk.FileStat -> Unit with { Mut }
+fn recordDirStats discoverCacheDir pDir entries statByPath =
+  if @str.len discoverCacheDir == 0 then ()
+  else recordDirStatsLoop pDir entries 0 statByPath
+
+fn dcacheEntryMatches : @walk.FileStat -> DcacheEntry -> Int -> Bool
+fn dcacheEntryMatches st entry cacheMtimeMs =
+  st.exists
+    && @walk.isRegularEntry st
+    && cacheMtimeMs > dcacheRacyWindowMs ()
+    && st.mtimeMs < cacheMtimeMs - dcacheRacyWindowMs ()
+    && st.sizeBytes == entry.sizeBytes
+    && st.dev == entry.dev
+    && st.ino == entry.ino
+    && st.mode == entry.mode
+    && st.mtimeMs == entry.mtimeMs
+
+fn lookupDcacheHit :
+  PkgDcacheState -> MutableMap String @walk.FileStat -> String -> Option RawFileRefs with { Mut }
+fn lookupDcacheHit dc statByPath fullPath =
+  if dc.cacheMtimeMs <= dcacheRacyWindowMs () then None
+  else
+    match @mutableMap.getOpt dc.entries (baseNameOf fullPath) with
+      | None -> None
+      | Some entry ->
+        match @mutableMap.getOpt statByPath fullPath with
+          | None -> None
+          | Some st ->
+            if dcacheEntryMatches st entry dc.cacheMtimeMs then Some entry.refs
+            else None
+
+fn classifyCachedFileList :
+  List String -> Int -> PkgDcacheState -> MutableMap String @walk.FileStat ->
+  MutableMap String String -> MutableMap String RawFileRefs ->
+  MutableMap String Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn classifyCachedFileList files i dc statByPath fileContents cachedOrFresh missedInWave seenMissing missingOut =
+  if i < 0 || i >= @list.len files then ()
+  else
+    let fullPath = @list.at files i
+    let _ =
+      if @mutableMap.has fileContents fullPath || @mutableMap.has cachedOrFresh fullPath then ()
+      else
+        match lookupDcacheHit dc statByPath fullPath with
+          | Some refs -> @mutableMap.set cachedOrFresh fullPath refs
+          | None ->
+            let _ = @mutableMap.set missedInWave fullPath 1
+            pushMissingFile fullPath fileContents seenMissing missingOut
+    classifyCachedFileList files (i + 1) dc statByPath fileContents cachedOrFresh missedInWave seenMissing missingOut
+
+fn classifyCachedWavePkgs :
+  List PackageInfo -> Int -> Bool -> String -> MutableMap String @walk.FileStat ->
+  MutableMap String String -> MutableArray PkgDcacheState -> MutableMap String RawFileRefs ->
+  MutableMap String Int -> MutableMap String Int -> MutableArray String -> Unit with { Fs, Mut }
+fn classifyCachedWavePkgs pkgs i scanTests discoverCacheDir statByPath fileContents dcaches cachedOrFresh missedInWave seenMissing missingOut =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let dc = loadPkgDcache discoverCacheDir p.dir
+    let _ = @mutableArray.push dcaches dc
+    let _ = classifyCachedFileList p.sourceFiles 0 dc statByPath fileContents cachedOrFresh missedInWave seenMissing missingOut
+    let _ =
+      if scanTests then
+        let _ = classifyCachedFileList p.wbtestFiles 0 dc statByPath fileContents cachedOrFresh missedInWave seenMissing missingOut
+        classifyCachedFileList p.bbtestFiles 0 dc statByPath fileContents cachedOrFresh missedInWave seenMissing missingOut
+      else ()
+    classifyCachedWavePkgs pkgs (i + 1) scanTests discoverCacheDir statByPath fileContents dcaches cachedOrFresh missedInWave seenMissing missingOut
+
+fn collectRawExtractFileList :
+  List String -> Int -> MutableMap String String -> MutableMap String RawFileRefs ->
+  MutableMap String Int -> MutableArray (String, String) -> Int -> Int with { Mut }
+fn collectRawExtractFileList files i fileContents cachedOrFresh seenTask tasks bytes =
+  if i < 0 || i >= @list.len files then bytes
+  else
+    let fullPath = @list.at files i
+    let nextBytes =
+      if @mutableMap.has cachedOrFresh fullPath || @mutableMap.has seenTask fullPath then bytes
+      else
+        let _ = @mutableMap.set seenTask fullPath 1
+        let src = @mutableMap.getOr fileContents fullPath ""
+        let _ = @mutableArray.push tasks (fullPath, src)
+        bytes + @str.len src
+    collectRawExtractFileList files (i + 1) fileContents cachedOrFresh seenTask tasks nextBytes
+
+fn collectRawExtractTasks :
+  List PackageInfo -> Int -> Bool -> MutableMap String String -> MutableMap String RawFileRefs ->
+  MutableMap String Int -> MutableArray (String, String) -> Int -> Int with { Mut }
+fn collectRawExtractTasks pkgs i scanTests fileContents cachedOrFresh seenTask tasks bytes =
+  if i < 0 || i >= @list.len pkgs then bytes
+  else
+    let p = @list.at pkgs i
+    let b1 = collectRawExtractFileList p.sourceFiles 0 fileContents cachedOrFresh seenTask tasks bytes
+    let b2 =
+      if scanTests then
+        let b1a = collectRawExtractFileList p.wbtestFiles 0 fileContents cachedOrFresh seenTask tasks b1
+        collectRawExtractFileList p.bbtestFiles 0 fileContents cachedOrFresh seenTask tasks b1a
+      else b1
+    collectRawExtractTasks pkgs (i + 1) scanTests fileContents cachedOrFresh seenTask tasks b2
+
+fn extractRawTasksSerial :
+  Array (String, String) -> Int -> MutableArray (String, RawFileRefs) -> Array (String, RawFileRefs) with { Mut }
+fn extractRawTasksSerial tasks i out =
+  if i < 0 || i >= @array.len tasks then @mutableArray.toArray out
+  else
+    let (fp, src) = @array.at tasks i
+    let _ = @mutableArray.push out (fp, extractRawFileRefs src)
+    extractRawTasksSerial tasks (i + 1) out
+
+fn runRawExtractTasks :
+  Array (String, String) -> Int -> Array (String, RawFileRefs) with { Mut, Async }
+fn runRawExtractTasks tasks totalBytes =
+  let n = @array.len tasks
+  if n >= 2 && totalBytes >= 16384 && @parallelism.jobs () > 1 then
+    @parallelism.map (\item ->
+      let (fp, src) = item
+      (fp, extractRawFileRefs src)) tasks
+  else
+    extractRawTasksSerial tasks 0 (@mutableArray.new ())
+
+fn storeExtractedRawRefs :
+  Array (String, RawFileRefs) -> Int -> MutableMap String RawFileRefs -> Unit with { Mut }
+fn storeExtractedRawRefs results i out =
+  if i < 0 || i >= @array.len results then ()
+  else
+    let (fp, refs) = @array.at results i
+    let _ = @mutableMap.set out fp refs
+    storeExtractedRawRefs results (i + 1) out
+
+fn evalFileListBatches :
+  List String -> Int -> Map String Int -> Map String Int ->
+  MutableMap String RawFileRefs -> MutableArray (Array String) -> Unit with { Mut }
+fn evalFileListBatches files i localMap availMap cachedOrFresh outBatches =
+  if i < 0 || i >= @list.len files then ()
+  else
+    let fullPath = @list.at files i
+    let refs = @mutableMap.getOr cachedOrFresh fullPath (RawFileRefs { aliases = [], flagsMask = 0, hasBridge = false })
+    let _ = @mutableArray.push outBatches (evalRawFileRefs refs localMap availMap)
+    evalFileListBatches files (i + 1) localMap availMap cachedOrFresh outBatches
+
+fn updateDcacheEntriesFromList :
+  List String -> Int -> MutableMap String @walk.FileStat -> MutableMap String RawFileRefs ->
+  MutableMap String Int -> MutableMap String DcacheEntry -> Bool -> Bool with { Mut }
+fn updateDcacheEntriesFromList files i statByPath cachedOrFresh missedInWave entries dirty =
+  if i < 0 || i >= @list.len files then dirty
+  else
+    let fullPath = @list.at files i
+    let nextDirty =
+      if @mutableMap.has missedInWave fullPath then
+        let fileName = baseNameOf fullPath
+        if isValidCacheFileName fileName then
+          match @mutableMap.getOpt statByPath fullPath with
+            | None -> dirty
+            | Some st ->
+              if st.exists && @walk.isRegularEntry st then
+                match @mutableMap.getOpt cachedOrFresh fullPath with
+                  | None -> dirty
+                  | Some refs ->
+                    let _ = @mutableMap.set entries fileName (DcacheEntry {
+                      fileName = fileName,
+                      sizeBytes = st.sizeBytes,
+                      dev = st.dev,
+                      ino = st.ino,
+                      mode = st.mode,
+                      mtimeMs = st.mtimeMs,
+                      refs = refs
+                    })
+                    true
+              else dirty
+        else dirty
+      else dirty
+    updateDcacheEntriesFromList files (i + 1) statByPath cachedOrFresh missedInWave entries nextDirty
+
+fn pruneMissingDcacheEntries :
+  String -> MutableMap String @walk.FileStat -> MutableMap String DcacheEntry -> List String -> Int -> Unit with { Mut }
+fn pruneMissingDcacheEntries pDir statByPath entries keys i =
+  if i < 0 || i >= @list.len keys then ()
+  else
+    let k = @list.at keys i
+    let _ =
+      if not (@mutableMap.has statByPath (pkgJoinPath pDir k)) then
+        @mutableMap.remove entries k
+      else ()
+    pruneMissingDcacheEntries pDir statByPath entries keys (i + 1)
+
+fn finalizeCachedWavePkgs :
+  List PackageInfo -> Int -> Bool -> String -> Map String Int ->
+  MutableMap String @walk.FileStat -> MutableArray PkgDcacheState ->
+  MutableMap String RawFileRefs -> MutableMap String Int ->
+  MutableArray (Int, Int) -> MutableArray (Array String) -> Unit with { Fs, Mut }
+fn finalizeCachedWavePkgs pkgs i scanTests discoverCacheDir availMap statByPath dcaches cachedOrFresh missedInWave ranges outBatches =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let local = @mutableMap.new ()
+    let _ = buildLocalAliases p.imports 0 (@list.len p.imports) local
+    let localMap = @mutableMap.toMap local
+    let start = @mutableArray.len outBatches
+    let _ = evalFileListBatches p.sourceFiles 0 localMap availMap cachedOrFresh outBatches
+    let _ =
+      if scanTests then
+        let _ = evalFileListBatches p.wbtestFiles 0 localMap availMap cachedOrFresh outBatches
+        evalFileListBatches p.bbtestFiles 0 localMap availMap cachedOrFresh outBatches
+      else ()
+    let _ = @mutableArray.push ranges (start, @mutableArray.len outBatches)
+    let _ =
+      if i < @mutableArray.len dcaches then
+        let dc = @mutableArray.at dcaches i
+        let d1 = updateDcacheEntriesFromList p.sourceFiles 0 statByPath cachedOrFresh missedInWave dc.entries false
+        let d2 =
+          if scanTests then
+            let d1a = updateDcacheEntriesFromList p.wbtestFiles 0 statByPath cachedOrFresh missedInWave dc.entries d1
+            updateDcacheEntriesFromList p.bbtestFiles 0 statByPath cachedOrFresh missedInWave dc.entries d1a
+          else d1
+        if d2 then
+          let _ = pruneMissingDcacheEntries p.dir statByPath dc.entries (@mutableMap.keys dc.entries) 0
+          savePkgDcache discoverCacheDir dc.cacheFile dc.entries
+        else ()
+      else ()
+    finalizeCachedWavePkgs pkgs (i + 1) scanTests discoverCacheDir availMap statByPath dcaches cachedOrFresh missedInWave ranges outBatches
+
+fn pushEmptyRanges : Int -> MutableArray (Int, Int) -> Unit with { Mut }
+fn pushEmptyRanges remaining out =
+  if remaining <= 0 then ()
+  else
+    let _ = @mutableArray.push out (0, 0)
+    pushEmptyRanges (remaining - 1) out
+
+fn scanWaveWithDiscoverCache :
+  List PackageInfo -> Bool -> String -> String -> MutableMap String @walk.FileStat ->
+  Map String Int -> MutableMap String String ->
+  (MutableArray (Int, Int), Array (Array String)) ! [IoError] with { Fs, Mut, Async }
+fn scanWaveWithDiscoverCache pkgs scanTests stdDir discoverCacheDir statByPath availMap fileContents =
+  let ranges = @mutableArray.new ()
+  if @str.len stdDir == 0 then
+    let _ = pushEmptyRanges (@list.len pkgs) ranges
+    (ranges, @array.empty ())
+  else
+    let dcaches = @mutableArray.new ()
+    let cachedOrFresh = @mutableMap.new ()
+    let missedInWave = @mutableMap.new ()
+    let missingVec = @mutableArray.new ()
+    let _ = classifyCachedWavePkgs pkgs 0 scanTests discoverCacheDir statByPath fileContents dcaches cachedOrFresh missedInWave (@mutableMap.new ()) missingVec
+    let missingArr = @mutableArray.toArray missingVec
+    let fetched = prefetchWaveFiles missingArr
+    let _ = cacheSources missingArr fetched 0 fileContents
+    let tasks = @mutableArray.new ()
+    let totalBytes = collectRawExtractTasks pkgs 0 scanTests fileContents cachedOrFresh (@mutableMap.new ()) tasks 0
+    let tasksArr = @mutableArray.toArray tasks
+    let extracted = runRawExtractTasks tasksArr totalBytes
+    let _ = storeExtractedRawRefs extracted 0 cachedOrFresh
+    let outBatches = @mutableArray.new ()
+    let _ = finalizeCachedWavePkgs pkgs 0 scanTests discoverCacheDir availMap statByPath dcaches cachedOrFresh missedInWave ranges outBatches
+    (ranges, @mutableArray.toArray outBatches)
+
+fn scanSinglePkgWithDiscoverCache :
+  PackageInfo -> Bool -> String -> String -> MutableMap String @walk.FileStat ->
+  Map String Int -> MutableMap String Int -> MutableArray String -> MutableMap String String ->
+  Unit ! [IoError] with { Fs, Mut, Async }
+fn scanSinglePkgWithDiscoverCache p scanTests stdDir discoverCacheDir statByPath availMap seenStd stdQueue fileContents =
+  let (ranges, batches) = scanWaveWithDiscoverCache [p] scanTests stdDir discoverCacheDir statByPath availMap fileContents
+  if @mutableArray.len ranges > 0 then
+    let (rStart, rEnd) = @mutableArray.at ranges 0
+    publishRefRange batches rStart rEnd seenStd stdQueue
+  else ()
+
+fn checkPkgFilesBridgeFree :
+  List String -> Int -> PkgDcacheState -> MutableMap String @walk.FileStat -> Bool with { Mut }
+fn checkPkgFilesBridgeFree files i dc statByPath =
+  if i < 0 || i >= @list.len files then true
+  else
+    let fullPath = @list.at files i
+    match lookupDcacheHit dc statByPath fullPath with
+      | None -> false
+      | Some refs ->
+        if refs.hasBridge then false
+        else checkPkgFilesBridgeFree files (i + 1) dc statByPath
+
+fn checkWorkspaceBridgeFreeLoop : String -> List PackageInfo -> Int -> Bool ! [IoError] with { Fs, Mut }
+fn checkWorkspaceBridgeFreeLoop discoverCacheDir pkgs i =
+  if i < 0 || i >= @list.len pkgs then true
+  else
+    let p = @list.at pkgs i
+    if @list.len p.cSources > 0 then false
+    else if @list.len p.sourceFiles == 0 then checkWorkspaceBridgeFreeLoop discoverCacheDir pkgs (i + 1)
+    else
+      let dc = loadPkgDcache discoverCacheDir p.dir
+      if dc.cacheMtimeMs <= dcacheRacyWindowMs () || @mutableMap.len dc.entries == 0 then false
+      else
+        let statByPath = @mutableMap.new ()
+        let entries = @walk.listDirectoryStats p.dir
+        let _ = recordDirStatsLoop p.dir entries 0 statByPath
+        if checkPkgFilesBridgeFree p.sourceFiles 0 dc statByPath then
+          checkWorkspaceBridgeFreeLoop discoverCacheDir pkgs (i + 1)
+        else false
+
+-- Returns true ONLY when every package has no cSources and every source file
+-- has a valid, non-racy .dcache hit without foreign bridge declarations (fail-closed).
+pub fn checkWorkspaceBridgeFreeCached : String -> List PackageInfo -> Bool ! [IoError] with { Fs, Mut }
+pub fn checkWorkspaceBridgeFreeCached discoverCacheDir pkgs =
+  if @str.len discoverCacheDir == 0 then false
+  else checkWorkspaceBridgeFreeLoop discoverCacheDir pkgs 0

@@ -1,5 +1,39 @@
 -- Build, run, emit-c executors, public driver facade helpers, and native unit dispatch (@cli_driver).
 
+fn withArbiterPure : @cache.JobArbiter -> @cache.ArbiterStage -> Bool -> (Unit -> a with { Mut }) -> a with { Clock, Mut, Async }
+fn withArbiterPure a stage heavyMode thunk =
+  match a.sem with
+    | None ->
+      let _ = @cache.arbiterEnter a
+      @scope.ensuring
+        (\() -> thunk ())
+        (\() -> @cache.arbiterDecInFlight a)
+    | Some s ->
+      let permits = @cache.arbiterStageWeight a stage heavyMode
+      @semaphore.withPermits s permits (\() ->
+        let t0 = @clock.nowMs ()
+        let _ = @cache.arbiterEnter a
+        @scope.ensuring
+          (\() -> thunk ())
+          (\() -> @cache.arbiterLeave a stage (@clock.nowMs () - t0)))
+
+fn withArbiterProc : @cache.JobArbiter -> @cache.ArbiterStage -> Bool -> (Unit -> a ! [IoError] with { Proc, Mut }) -> a ! [IoError] with { Clock, Proc, Mut, Async }
+fn withArbiterProc a stage heavyMode thunk =
+  match a.sem with
+    | None ->
+      let _ = @cache.arbiterEnter a
+      @scope.ensuring
+        (\() -> thunk ())
+        (\() -> @cache.arbiterDecInFlight a)
+    | Some s ->
+      let permits = @cache.arbiterStageWeight a stage heavyMode
+      @semaphore.withPermits s permits (\() ->
+        let t0 = @clock.nowMs ()
+        let _ = @cache.arbiterEnter a
+        @scope.ensuring
+          (\() -> thunk ())
+          (\() -> @cache.arbiterLeave a stage (@clock.nowMs () - t0)))
+
 pub fn moduleStem : String -> String
 pub fn moduleStem modName = @cd_util.moduleStem modName
 
@@ -232,8 +266,38 @@ fn finishUnits triples jobs results i prog target quiet recheck errors =
     let srcError = @cd_util.cleanUnitSource src
     finishUnits triples jobs results (i + 1) prog target quiet recheck (errors ++ failure ++ tmpError ++ srcError)
 
-fn compileCUnitTriplesWithMode : String -> ResolvedToolchain -> String -> List (String, String, String) -> String -> Bool -> Bool -> Bool -> Bool -> Unit ! [IoError] with { Fs, Io, Proc, @cache.CacheOs, Mut, Async }
-fn compileCUnitTriplesWithMode ibexInc tc normTriple rawTriples incDir release isSharedLib quiet recheck =
+fn drainCompileIndices :
+  Ref -> Int -> String -> Array (List String) -> @cache.JobArbiter -> Bool ->
+  MutableArray (Int, (Bool, String, String)) -> Array (Int, (Bool, String, String)) with { Clock, Proc, Mut, Async }
+fn drainCompileIndices cursor count prog frozen arbiter release out =
+  let idx = @ref.inc cursor - 1
+  if idx < 0 || idx >= count || idx >= @array.len frozen then @mutableArray.toArray out
+  else
+    let argv = @array.at frozen idx
+    let res =
+      (
+        withArbiterProc arbiter @cache.StageClang release (\() -> captureUnit prog argv)
+      ) |> catch | IoError { message } -> (false, "IoError", message)
+    let _ = @mutableArray.push out (idx, res)
+    drainCompileIndices cursor count prog frozen arbiter release out
+
+fn scatterCompileResults : Array (Array (Int, (Bool, String, String))) -> Int -> Int -> MutableArray (Bool, String, String) -> Unit with { Mut }
+fn scatterCompileResults groups gIdx rIdx out =
+  if gIdx < 0 || gIdx >= @array.len groups then ()
+  else
+    let grp = @array.at groups gIdx
+    if rIdx < 0 || rIdx >= @array.len grp then scatterCompileResults groups (gIdx + 1) 0 out
+    else
+      let (idx, res) = @array.at grp rIdx
+      let _ =
+        if idx >= 0 && idx < @mutableArray.len out then
+          let _ = @mutableArray.set out idx res
+          ()
+        else ()
+      scatterCompileResults groups gIdx (rIdx + 1) out
+
+fn compileCUnitTriplesWithModeAndArbiter : String -> ResolvedToolchain -> String -> List (String, String, String) -> String -> Bool -> Bool -> Bool -> Bool -> @cache.JobArbiter -> Unit ! [IoError] with { Fs, Io, Proc, Clock, @cache.CacheOs, Mut, Async }
+fn compileCUnitTriplesWithModeAndArbiter ibexInc tc normTriple rawTriples incDir release isSharedLib quiet recheck arbiter =
   let triples = sortTriplesBySizeDescNameAsc rawTriples
   let n = @list.len triples
   let prog = tc.prog
@@ -243,17 +307,215 @@ fn compileCUnitTriplesWithMode ibexInc tc normTriple rawTriples incDir release i
       let _ = @cd_util.validateUnitArgs [prog] 0
       let _ = prepareUnitArgs ibexInc tc normTriple triples 0 incDir release isSharedLib (@mutableMap.new ()) args
       let frozen = @array.fromList (@mutableArray.toList args)
-      if n <= 1 || @str.len ibexInc > 0 || @parallelism.jobs () == 1 || (not tc.isZig && @list.len tc.prefixArgs > 0) then
+      let cap = @cache.arbiterEffectiveCap arbiter
+      if n <= 1 || @str.len ibexInc > 0 || cap <= 1 || (not tc.isZig && @list.len tc.prefixArgs > 0) then
         (frozen, @array.empty ())
-      else (frozen, @parallelism.mapProcesses (\argv -> captureUnit prog argv) frozen)
+      else
+        let workers = if cap < n then cap else n
+        let cursor = @ref.new 0
+        let work = \_ ->
+          let _ = @parallelism.configure 1
+          drainCompileIndices cursor n prog frozen arbiter release (@mutableArray.new ())
+        let groups = @array.parallelMapChunked 1 work (@parallelism.indices workers)
+        let out = @mutableArray.fromList (@array.toList (@array.map (\_ -> (false, "missing", "missing parallel compile result")) (@parallelism.indices n)))
+        let _ = scatterCompileResults groups 0 0 out
+        (frozen, @mutableArray.toArray out)
     )
       |> catch
         | IoError { message } -> raise (IoError { message = @cd_util.cleanUnitTriples triples 0 message })
   finishUnits triples jobs results 0 prog normTriple quiet recheck ""
 
-fn compileCUnitTriples : String -> ResolvedToolchain -> String -> List (String, String, String) -> String -> Bool -> Bool -> Bool -> Unit ! [IoError] with { Fs, Io, Proc, @cache.CacheOs, Mut, Async }
+fn compileCUnitTriplesWithMode : String -> ResolvedToolchain -> String -> List (String, String, String) -> String -> Bool -> Bool -> Bool -> Bool -> Unit ! [IoError] with { Fs, Io, Proc, Clock, @cache.CacheOs, Mut, Async }
+fn compileCUnitTriplesWithMode ibexInc tc normTriple rawTriples incDir release isSharedLib quiet recheck =
+  compileCUnitTriplesWithModeAndArbiter ibexInc tc normTriple rawTriples incDir release isSharedLib quiet recheck (@cache.createArbiter (@parallelism.jobs ()))
+
+fn compileCUnitTriples : String -> ResolvedToolchain -> String -> List (String, String, String) -> String -> Bool -> Bool -> Bool -> Unit ! [IoError] with { Fs, Io, Proc, Clock, @cache.CacheOs, Mut, Async }
 fn compileCUnitTriples ibexInc tc normTriple rawTriples incDir release quiet recheck =
   compileCUnitTriplesWithMode ibexInc tc normTriple rawTriples incDir release false quiet recheck
+
+record CoroPlanSnap {
+  canSuspendFns : Map String Int,
+  canSuspendClosures : Map String Int,
+  needsStackfulFns : Map String Int,
+  needsStackfulClosures : Map String Int,
+  pureForeignSyms : Map String Int,
+  coroFns : Map String @mir_coro.CoroFn,
+  coroClosures : Map String @mir_coro.CoroFn
+}
+
+fn snapshotCoroPlan : @mir_coro.CoroProgramPlan -> CoroPlanSnap with { Mut }
+fn snapshotCoroPlan plan =
+  CoroPlanSnap {
+    canSuspendFns = @mutableMap.toMap plan.analysis.canSuspendFns,
+    canSuspendClosures = @mutableMap.toMap plan.analysis.canSuspendClosures,
+    needsStackfulFns = @mutableMap.toMap plan.analysis.needsStackfulFns,
+    needsStackfulClosures = @mutableMap.toMap plan.analysis.needsStackfulClosures,
+    pureForeignSyms = @mutableMap.toMap plan.analysis.pureForeignSyms,
+    coroFns = @mutableMap.toMap plan.coroFns,
+    coroClosures = @mutableMap.toMap plan.coroClosures
+  }
+
+fn restoreCoroPlan : CoroPlanSnap -> @mir_coro.CoroProgramPlan with { Mut }
+fn restoreCoroPlan snap =
+  @mir_coro.CoroProgramPlan {
+    analysis = @mir_coro.CoroAnalysis {
+      canSuspendFns = @mutableMap.fromMap snap.canSuspendFns,
+      canSuspendClosures = @mutableMap.fromMap snap.canSuspendClosures,
+      needsStackfulFns = @mutableMap.fromMap snap.needsStackfulFns,
+      needsStackfulClosures = @mutableMap.fromMap snap.needsStackfulClosures,
+      pureForeignSyms = @mutableMap.fromMap snap.pureForeignSyms
+    },
+    coroFns = @mutableMap.fromMap snap.coroFns,
+    coroClosures = @mutableMap.fromMap snap.coroClosures
+  }
+
+record StreamUnitOutcome {
+  idx : Int,
+  cSize : Int,
+  baseName : String,
+  src : String,
+  tmp : String,
+  obj : String,
+  ok : Bool,
+  reason : String,
+  detail : String,
+  published : Bool
+}
+
+fn streamEmitCompileOne :
+  Int -> MissedNativeUnit -> Map String @mir.MirFnFastMeta -> Map String Int ->
+  Map String @mir_facts.MirFnEscapeMeta -> CoroPlanSnap ->
+  String -> String -> ResolvedToolchain -> String -> String -> Bool -> Bool -> @cache.JobArbiter ->
+  StreamUnitOutcome with { Fs, Proc, Clock, @cache.CacheOs, Mut, Async }
+fn streamEmitCompileOne idx u fastMap aritiesMap escapeMap coroSnap salt objKind tc normTriple incDir release isSharedLib arbiter =
+  let cCode =
+    withArbiterPure arbiter @cache.StageCodegenC false (\() ->
+      @mut.withLocalMut (\() ->
+        @cgen.generatePkgUnitCWithEscapeAndCoro u.fns u.closures u.foreignDecls u.entrySym (@mutableMap.fromMap fastMap) (@mutableMap.fromMap aritiesMap) u.ts u.swift u.kotlin (@mutableMap.fromMap escapeMap) (restoreCoroPlan coroSnap)))
+  let objDir = @cd_util.joinPath u.pkgCacheBase "objs"
+  let obj =
+    if salt == "" then u.objFile
+    else @cd_util.joinPath objDir (u.safePath ++ objKind ++ @cache.hashString (salt ++ cCode) ++ ".o")
+  if @fs.exists obj then
+    StreamUnitOutcome { idx = idx, cSize = @str.len cCode, baseName = "", src = "", tmp = "", obj = obj, ok = true, reason = "", detail = "", published = true }
+  else
+    let tmp = @cache.uniqueTmpPath obj
+    let template = @cd_util.joinPath objDir ".tky-cc-XXXXXX"
+    let baseName = @cd_util.cUnitSourceBasename u.safePath cCode
+    (
+      let _ = @fs.mkdirAll objDir
+      let _ = if @str.len tmp >= 4095 || @str.len template + 1 + @str.len baseName >= 4095 || tmp == obj || @cd_util.hasUnitNul obj 0 || @cd_util.hasUnitNul baseName 0 then raise (IoError { message = "invalid C unit temporary path" }) else ()
+      let stage = @fs.mkdtemp template
+      let cPath = @cd_util.joinPath stage baseName
+      let _ = @fs.writeFile cPath cCode
+      let prog = tc.prog
+      let _ = @cd_util.validateUnitArgs [prog] 0
+      let argv = prepareOneUnitArg "" tc normTriple cPath tmp incDir release isSharedLib
+      let (ok, reason, detail) =
+        (
+          withArbiterProc arbiter @cache.StageClang release (\() -> captureUnit prog argv)
+        ) |> catch | IoError { message } -> (false, "IoError", message)
+      let published = if ok then @cache.atomicRename tmp obj else false
+      let _ = if not published then @cd_util.cleanUnitFile tmp else ""
+      let _ = @cd_util.cleanUnitSource cPath
+      StreamUnitOutcome { idx = idx, cSize = @str.len cCode, baseName = baseName, src = cPath, tmp = tmp, obj = obj, ok = ok, reason = reason, detail = detail, published = published }
+    ) |> catch
+      | IoError { message } ->
+        let _ = @cd_util.cleanUnitFile tmp
+        StreamUnitOutcome { idx = idx, cSize = @str.len cCode, baseName = baseName, src = "", tmp = tmp, obj = obj, ok = false, reason = "IoError", detail = message, published = false }
+
+fn drainStreamUnits :
+  Ref -> Array MissedNativeUnit -> Map String @mir.MirFnFastMeta -> Map String Int ->
+  Map String @mir_facts.MirFnEscapeMeta -> CoroPlanSnap ->
+  String -> String -> ResolvedToolchain -> String -> String -> Bool -> Bool -> @cache.JobArbiter ->
+  MutableArray StreamUnitOutcome -> Array StreamUnitOutcome with { Fs, Proc, Clock, @cache.CacheOs, Mut, Async }
+fn drainStreamUnits cursor expanded fastMap aritiesMap escapeMap coroSnap salt objKind tc normTriple incDir release isSharedLib arbiter out =
+  let idx = @ref.inc cursor - 1
+  if idx < 0 || idx >= @array.len expanded then @mutableArray.toArray out
+  else
+    let res = streamEmitCompileOne idx (@array.at expanded idx) fastMap aritiesMap escapeMap coroSnap salt objKind tc normTriple incDir release isSharedLib arbiter
+    let _ = @mutableArray.push out res
+    drainStreamUnits cursor expanded fastMap aritiesMap escapeMap coroSnap salt objKind tc normTriple incDir release isSharedLib arbiter out
+
+fn scatterStreamOutcomes : Array (Array StreamUnitOutcome) -> Int -> Int -> MutableArray StreamUnitOutcome -> Unit with { Mut }
+fn scatterStreamOutcomes groups gIdx rIdx out =
+  if gIdx < 0 || gIdx >= @array.len groups then ()
+  else
+    let grp = @array.at groups gIdx
+    if rIdx < 0 || rIdx >= @array.len grp then scatterStreamOutcomes groups (gIdx + 1) 0 out
+    else
+      let o = @array.at grp rIdx
+      let _ =
+        if o.idx >= 0 && o.idx < @mutableArray.len out then
+          let _ = @mutableArray.set out o.idx o
+          ()
+        else ()
+      scatterStreamOutcomes groups gIdx (rIdx + 1) out
+
+fn collectStreamObjectsAndSized :
+  MutableArray StreamUnitOutcome -> Int -> MutableArray String ->
+  MutableArray (Int, String, StreamUnitOutcome) -> Bool -> Bool with { Mut }
+fn collectStreamObjectsAndSized outcomes i linkObjs sized hasFail =
+  if i < 0 || i >= @mutableArray.len outcomes then hasFail
+  else
+    let o = @mutableArray.at outcomes i
+    let _ = @mutableArray.push linkObjs o.obj
+    let _ = @mutableArray.push sized (o.cSize, o.baseName, o)
+    collectStreamObjectsAndSized outcomes (i + 1) linkObjs sized (hasFail || not o.ok || not o.published)
+
+fn formatStreamErrorsLpt : List (Int, String, StreamUnitOutcome) -> Int -> String -> String -> Bool -> String -> String with { Io }
+fn formatStreamErrorsLpt sorted i target prog quiet errors =
+  if i < 0 || i >= @list.len sorted then errors
+  else
+    let (_, _, o) = @list.at sorted i
+    let _ = if not quiet && o.ok && o.detail != "" then @io.eprintln o.detail else ()
+    let failure =
+      if o.published then ""
+      else
+        let stage = if o.ok then "atomic rename failed" else o.reason
+        "\nC compiler failed compiling unit " ++ @int.toString i ++ " " ++ o.src ++ " -> " ++ o.obj ++ " (" ++ target ++ ", " ++ prog ++ ", " ++ stage ++ "): " ++ @str.trim o.detail
+    formatStreamErrorsLpt sorted (i + 1) target prog quiet (errors ++ failure)
+
+fn streamEmitAndCompileCUnits :
+  List MissedNativeUnit -> Map String @mir.MirFnFastMeta -> Map String Int ->
+  Map String @mir_facts.MirFnEscapeMeta -> CoroPlanSnap ->
+  String -> String -> ResolvedToolchain -> String -> String -> Bool -> Bool -> Bool ->
+  @cache.JobArbiter -> MutableArray String -> Unit ! [IoError] with { Fs, Io, Proc, Clock, @cache.CacheOs, Mut, Async }
+fn streamEmitAndCompileCUnits units fastMap aritiesMap escapeMap coroSnap salt objKind tc normTriple incDir release isSharedLib quiet arbiter linkObjs =
+  let expandedBuf = @mutableArray.new ()
+  let _ = expandChunkedNativeUnits units 0 (@list.len units) expandedBuf
+  let expanded = @mutableArray.toArray expandedBuf
+  let count = @array.len expanded
+  let cap = @cache.arbiterEffectiveCap arbiter
+  let workers = if cap < count then cap else count
+  let cursor = @ref.new 0
+  let work = \_ ->
+    let _ = @parallelism.configure 1
+    drainStreamUnits cursor expanded fastMap aritiesMap escapeMap coroSnap salt objKind tc normTriple incDir release isSharedLib arbiter (@mutableArray.new ())
+  let groups = @array.parallelMapChunked 1 work (@parallelism.indices workers)
+  let dummy = StreamUnitOutcome { idx = -1, cSize = 0, baseName = "", src = "", tmp = "", obj = "", ok = false, reason = "missing", detail = "missing streamed compile outcome", published = false }
+  let out = @mutableArray.fromList (@array.toList (@array.map (\_ -> dummy) (@parallelism.indices count)))
+  let _ = scatterStreamOutcomes groups 0 0 out
+  let sized = @mutableArray.new ()
+  let hasFail = collectStreamObjectsAndSized out 0 linkObjs sized false
+  if hasFail then
+    let sorted = @cd_util.sortSizedUnitsLpt (@mutableArray.toList sized)
+    raise (IoError { message = formatStreamErrorsLpt sorted 0 normTriple tc.prog quiet "" })
+  else
+    let _ =
+      if not quiet then
+        let _ = formatStreamErrorsLpt (@mutableArray.toList sized) 0 normTriple tc.prog false ""
+        ()
+      else ()
+    ()
+
+fn anyPkgHasLinkFlags : List @pkg.PackageInfo -> Int -> Bool
+fn anyPkgHasLinkFlags pkgs i =
+  if i < 0 || i >= @list.len pkgs then false
+  else
+    let p = @list.at pkgs i
+    if @list.len p.linkFlags > 0 || @list.len p.darwinLinkFlags > 0 || @list.len p.linuxLinkFlags > 0 then true
+    else anyPkgHasLinkFlags pkgs (i + 1)
 
 fn fillBaseMap : List @pkg.PackageInfo -> Int -> String -> String -> MutableMap String String -> Unit with { Mut }
 fn fillBaseMap pkgs i stdCacheDir globalV1 out =
@@ -284,16 +546,17 @@ fn tryBuildNativeIncremental inputs enableAppKit modName rootDir pkgs byPathMap 
     let _ = @cd_fe.collectGraphMainDirectImports pkgs 0 n mainDirectImports
     let mainDirectMap = @mutableMap.toMap mainDirectImports
     let hasSpecialForeign = @str.len inputs.layout > 0 || @str.len inputs.ts > 0
+    let arbiter = @cache.createArbiter (@parallelism.jobs ())
     let tFe0 = @clock.nowMs ()
     -- Release and --no-cache always check full source bodies before reusing any compiled object.
     let incRes =
-      @cd_fe.runIncrementalFrontendAndMir modName rootDir pkgs byPathMap @typ.ModeNormal entryByPathMap globalV1 stdCacheDir true mainDirectMap release noCache hasSpecialForeign false false fileContentsMap
+      @cd_fe.runIncrementalFrontendAndMirWithArbiter modName rootDir pkgs byPathMap @typ.ModeNormal entryByPathMap globalV1 stdCacheDir true mainDirectMap release noCache hasSpecialForeign false false false fileContentsMap arbiter
     let _ =
       if @diag.hasErrorDiagnostics incRes.diags then
         raise (IoError { message = @diag.renderDiagnostics incRes.diags incRes.sources })
       else ()
     let checked = incRes.checked
-    let _ = @cd_fe.enforceTotality checked
+    let _ = if @str.len incRes.totalityErr > 0 then raise (IoError { message = incRes.totalityErr }) else ()
     let tFe1 = tFe0 + incRes.ifaceIoMs + incRes.parseMs + incRes.typecheckMs
     let accumFastFns = incRes.accumFastFns
     let allArities = incRes.allArities
@@ -344,13 +607,25 @@ fn tryBuildNativeIncremental inputs enableAppKit modName rootDir pkgs byPathMap 
           let isSharedLib = hasSharedLibFlag linkLibs
           let salt = if release then relObjectSalt tc normTriple incDir ibexInc isSharedLib else devObjectSalt tc normTriple incDir ibexInc
           let objKind = if release then "_rel_thinlto_" else "_dev_"
-          let cTriples = @mutableArray.new ()
           let escapeFns = @mir_opt.decodeUnitEscapeMetas unitList
           let coroPlan = @mir_coro.lowerUnitsCoroPlan unitList (Some checked)
-          let _ = writeCUnitSourcesWithEscapeAndCoro missedList 0 (@list.len missedList) accumFastFns allArities escapeFns coroPlan salt objKind linkObjs cTriples
-          let tEmit1 = @clock.nowMs ()
-          let _ = compileCUnitTriplesWithMode ibexInc tc normTriple (@mutableArray.toList cTriples) incDir release isSharedLib quiet false
-          let tCg1 = @clock.nowMs ()
+          let canStream = @cache.arbiterEffectiveCap arbiter > 1 && @list.len missedList >= 2 && @str.len ibexInc == 0 && (tc.isZig || @list.len tc.prefixArgs == 0)
+          let (tEmit1, tCg1) =
+            if canStream then
+              let fastSnap = @mutableMap.toMap accumFastFns
+              let aritySnap = @mutableMap.toMap allArities
+              let escapeSnap = @mutableMap.toMap escapeFns
+              let coroSnap = snapshotCoroPlan coroPlan
+              let _ = streamEmitAndCompileCUnits missedList fastSnap aritySnap escapeSnap coroSnap salt objKind tc normTriple incDir release isSharedLib quiet arbiter linkObjs
+              let done = @clock.nowMs ()
+              (tCg0, done)
+            else
+              let cTriples = @mutableArray.new ()
+              let _ = writeCUnitSourcesWithEscapeAndCoro missedList 0 (@list.len missedList) accumFastFns allArities escapeFns coroPlan salt objKind linkObjs cTriples
+              let emitted = @clock.nowMs ()
+              let tripleList = @mutableArray.toList cTriples
+              let _ = compileCUnitTriplesWithModeAndArbiter ibexInc tc normTriple tripleList incDir release isSharedLib quiet false arbiter
+              (emitted, @clock.nowMs ())
           let isDarwin = @cache.isDarwinTriple normTriple
           let ltoDir = if release && (not noCache) then @cd_util.joinPath3 globalV1 "thinlto" normTriple else ""
           let _ =
@@ -359,7 +634,7 @@ fn tryBuildNativeIncremental inputs enableAppKit modName rootDir pkgs byPathMap 
               let _ = @cd_util.appendStrings ["-O3", "-flto=thin", "-DTKY_RT_STATS=0"] 0 3 linkObjs
               if isDarwin then @mutableArray.push linkObjs "-mno-outline" else ()
             else ()
-          let _ = linkNativeObjects tc normTriple linkObjs linkLibs rtLib binPath isCross ltoDir release
+          let _ = linkNativeObjectsWithArbiter tc normTriple linkObjs linkLibs rtLib binPath isCross ltoDir release arbiter
           (tEmit1 - tCg0, tCg1 - tEmit1, @clock.nowMs () - tCg1)
         ) |> catch
           | IoError { message } ->
@@ -430,8 +705,12 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
   let effTarget = bOpts.target
   let _ = validateManifestTargetIfPresent dir effTarget
   let isWasm = isWasmCompileTarget effTarget
+  let skipCache = bOpts.noCache || bOpts.singleC
+  let globalCacheRoot = @cache.resolveGlobalCacheRoot dir
+  let globalV1 = @cd_util.joinPath globalCacheRoot "v1"
+  let discoverCacheDir = if skipCache || g.dryRun then "" else @cd_util.joinPath globalV1 "discover"
   let fileContents = @mutableMap.new ()
-  let graph = @pkg.discoverWorkspaceForTargetWithModeAndCache dir effTarget @pkg.DiscoverBuild fileContents
+  let graph = @pkg.discoverWorkspaceForTargetWithModeAndDiscoverCache dir effTarget @pkg.DiscoverBuild discoverCacheDir fileContents
   let tDisc1 = @clock.nowMs ()
   let artOpts = resolveLinkArtifactOpts graph effTarget bOpts.emitHeader bOpts.emitJs bOpts.emitWit bOpts.wasmOpt bOpts.release
   let wStem = @cd_util.resolveWasmArtifactStem graph.moduleName
@@ -449,9 +728,6 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
       else "c-dev"
     else
       effBackend
-  let skipCache = bOpts.noCache || bOpts.singleC
-  let globalCacheRoot = @cache.resolveGlobalCacheRoot dir
-  let globalV1 = @cd_util.joinPath globalCacheRoot "v1"
   let memoDir = if skipCache || g.dryRun then "" else @cd_util.joinPath globalV1 "tool_sigs"
   let pkgMarkerDir = if skipCache || g.dryRun then "" else @cd_util.joinPath globalV1 "pkgs"
   let rawTriple =
@@ -480,7 +756,16 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
     if effTarget == "web" then "|rolldown=" ++ @env.getOr "TKY_ROLLDOWN" "rolldown" ++ "|effect=" ++ @env.getOr "TKY_EFFECT_ENTRY" "effect"
     else ""
   let artCompilerId = @cache.combineCacheKeyWithArtifacts baseCompilerId (artSalt ++ webSalt)
-  let inputs = @cd_foreign.nativeInputs isWasm dir effTarget memoDir graph fileContents
+  let nativeExtras = if isWasm then [] else @cd_foreign.requiredNativeExtras ()
+  let bridgeFree =
+    not isWasm && not skipCache && not g.dryRun
+      && @list.len nativeExtras == 0 && not (anyPkgHasLinkFlags graph.packages 0)
+      && @pkg.checkWorkspaceBridgeFreeCached discoverCacheDir graph.packages
+  let inputs =
+    if isWasm then @cd_foreign.NativeInputs { extras = [], layout = "", ts = "", linkSalt = "" }
+    else if bridgeFree then
+      @cd_foreign.NativeInputs { extras = [], layout = "", ts = "", linkSalt = @cache.hashString (effTarget ++ "|||" ++ @env.getOr "TKY_SWIFT_LIB_DIR" "") }
+    else @cd_foreign.nativeInputs isWasm dir effTarget memoDir graph fileContents
   -- Swift/Kotlin proxy names expose the workspace declaration ordinal.
   -- Adding or removing a declaration may renumber an otherwise unchanged caller.
   let nativeId =
@@ -582,14 +867,19 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
       (primaryDefault, secondaryDefault, stats, timings)
     else if isWasm then
       let canWasmInc = not bOpts.singleC
+      let gModName = graph.moduleName
+      let gRootDir = graph.rootDir
+      let gPkgs = graph.packages
+      let byPathSnap = @mutableMap.toMap graph.byPath
       let (incOk, iwOut, isOut, iOutputs, ipt) =
         if canWasmInc then
-          @cd_wasm.tryBuildWasmIncremental g.quiet graph plan buildDir globalV1 artOpts forceEmitJs bOpts.outPath (not bOpts.release) bOpts.release bOpts.noCache fileContents
+          let fcSnap = @mutableMap.toMap fileContents
+          @cd_wasm.tryBuildWasmIncremental g.quiet gModName gRootDir gPkgs byPathSnap plan buildDir globalV1 artOpts forceEmitJs bOpts.outPath (not bOpts.release) bOpts.release bOpts.noCache fcSnap
         else
           (false, "", "", [], @cache.emptyBuildTimings ())
       let (wOut, sOut, outputs, pt) =
         if incOk then (iwOut, isOut, iOutputs, ipt)
-        else @cd_wasm.buildWasmTarget g.quiet graph buildDir artOpts forceEmitJs bOpts.outPath (not bOpts.release) bOpts.release
+        else @cd_wasm.buildWasmTargetSnapWithCache g.quiet gModName gRootDir gPkgs byPathSnap buildDir globalV1 artOpts forceEmitJs bOpts.outPath (not bOpts.release) bOpts.release bOpts.noCache
       let _ =
         if not skipCache then
           let _ = @cache.commitBuildCache dir plan cacheTarget cacheBackend compilerId outputs

@@ -1,0 +1,137 @@
+-- Tests for JobArbiter budget clamping, stage weights, AIMD backoff/recovery, and wrappers.
+
+fn semIsNone : Option Semaphore -> Bool
+fn semIsNone opt =
+  match opt with
+    | None -> true
+    | Some _ -> false
+
+fn semIsSome : Option Semaphore -> Bool
+fn semIsSome opt =
+  match opt with
+    | None -> false
+    | Some _ -> true
+
+test "createArbiter keeps sem None for budget <= 1 and Some for budget > 1" =
+  let a0 = createArbiter 0
+  let a1 = createArbiter 1
+  let a4 = createArbiter 4
+  let _ = @test.assertTrue (semIsNone a0.sem)
+  let _ = @test.assertEq a0.maxBudget 1
+  let _ = @test.assertEq (arbiterEffectiveCap a0) 1
+  let _ = @test.assertTrue (semIsNone a1.sem)
+  let _ = @test.assertEq a1.maxBudget 1
+  let _ = @test.assertEq (arbiterEffectiveCap a1) 1
+  let _ = @test.assertTrue (semIsSome a4.sem)
+  let _ = @test.assertEq a4.maxBudget 4
+  @test.assertEq (arbiterEffectiveCap a4) 4
+
+test "arbiterStageWeight clamps across all stages and heavyMode" =
+  let a1 = createArbiter 1
+  let a2 = createArbiter 2
+  let a4 = createArbiter 4
+  let _ = @test.assertEq (arbiterStageWeight a1 StageLink true) 1
+  let _ = @test.assertEq (arbiterStageWeight a1 StageWasmOpt true) 1
+  let _ = @test.assertEq (arbiterStageWeight a4 StageFrontend false) 1
+  let _ = @test.assertEq (arbiterStageWeight a4 StageMir true) 1
+  let _ = @test.assertEq (arbiterStageWeight a4 StageCodegenC true) 1
+  let _ = @test.assertEq (arbiterStageWeight a4 StageLink false) 4
+  let _ = @test.assertEq (arbiterStageWeight a4 StageWasmOpt false) 1
+  let _ = @test.assertEq (arbiterStageWeight a4 StageWasmOpt true) 4
+  let _ = @test.assertEq (arbiterStageWeight a4 StageClang true) 1
+  let _ = @ref.set a4.slowStreak 2
+  let _ = @test.assertEq (arbiterStageWeight a4 StageClang false) 1
+  let _ = @test.assertEq (arbiterStageWeight a4 StageClang true) 2
+  let _ = @ref.set a2.slowStreak 3
+  @test.assertEq (arbiterStageWeight a2 StageClang true) 1
+
+test "arbiterSubprocessThreads respects activeCap and concurrentWorkers" =
+  let a = createArbiter 8
+  let _ = @test.assertEq (arbiterSubprocessThreads a 0) 8
+  let _ = @test.assertEq (arbiterSubprocessThreads a 1) 8
+  let _ = @test.assertEq (arbiterSubprocessThreads a 2) 4
+  let _ = @test.assertEq (arbiterSubprocessThreads a 16) 1
+  let _ = @ref.set a.activeCap 4
+  let _ = @test.assertEq (arbiterSubprocessThreads a 2) 2
+  let _ = @ref.set a.activeCap 99
+  @test.assertEq (arbiterEffectiveCap a) 8
+
+test "arbiterRecordDuration applies AIMD slow-streak backoff and fast-streak recovery" =
+  let a = createArbiter 4
+  let _ = arbiterRecordDuration a StageClang (-10)
+  let _ = @test.assertEq (@ref.get a.ewmaMs) 0
+  let _ = arbiterRecordDuration a StageClang 100
+  let _ = @test.assertEq (arbiterEffectiveCap a) 4
+  let _ = arbiterRecordDuration a StageClang 1000
+  let _ = @test.assertEq (arbiterEffectiveCap a) 4
+  let _ = @test.assertEq (@ref.get a.slowStreak) 1
+  let _ = arbiterRecordDuration a StageClang 1500
+  let _ = @test.assertEq (arbiterEffectiveCap a) 3
+  let _ = @test.assertEq (@ref.get a.slowStreak) 2
+  let _ = arbiterRecordDuration a StageClang 5000
+  let _ = @test.assertEq (arbiterEffectiveCap a) 2
+  let _ = arbiterRecordDuration a StageClang 9000
+  let _ = @test.assertEq (arbiterEffectiveCap a) 2
+  let _ = arbiterRecordDuration a StageFrontend 50
+  let _ = arbiterRecordDuration a StageMir 50
+  let _ = @test.assertEq (arbiterEffectiveCap a) 2
+  let _ = arbiterRecordDuration a StageWasmOpt 50
+  let _ = @test.assertEq (arbiterEffectiveCap a) 3
+  let _ = @test.assertEq (@ref.get a.fastStreak) 0
+  let _ = arbiterRecordDuration a StageClang 50
+  let _ = arbiterRecordDuration a StageClang 50
+  let _ = arbiterRecordDuration a StageClang 50
+  @test.assertEq (arbiterEffectiveCap a) 4
+
+fn withArbiterPure : JobArbiter -> ArbiterStage -> Bool -> (Unit -> a with { Mut }) -> a with { Clock, Mut, Async }
+fn withArbiterPure a stage heavyMode thunk =
+  match a.sem with
+    | None ->
+      let _ = arbiterEnter a
+      @scope.ensuring
+        (\() -> thunk ())
+        (\() -> arbiterDecInFlight a)
+    | Some s ->
+      let permits = arbiterStageWeight a stage heavyMode
+      @semaphore.withPermits s permits (\() ->
+        let t0 = @clock.nowMs ()
+        let _ = arbiterEnter a
+        @scope.ensuring
+          (\() -> thunk ())
+          (\() -> arbiterLeave a stage (@clock.nowMs () - t0)))
+
+fn withArbiterFs : JobArbiter -> ArbiterStage -> Bool -> (Unit -> a ! [IoError] with { Fs, Mut, Async }) -> a ! [IoError] with { Fs, Clock, Mut, Async }
+fn withArbiterFs a stage heavyMode thunk =
+  match a.sem with
+    | None ->
+      let _ = arbiterEnter a
+      @scope.ensuring
+        (\() -> thunk ())
+        (\() -> arbiterDecInFlight a)
+    | Some s ->
+      let permits = arbiterStageWeight a stage heavyMode
+      @semaphore.withPermits s permits (\() ->
+        let t0 = @clock.nowMs ()
+        let _ = arbiterEnter a
+        @scope.ensuring
+          (\() -> thunk ())
+          (\() -> arbiterLeave a stage (@clock.nowMs () - t0)))
+
+test "withArbiterPure and withArbiterFs run tasks and propagate IoError" =
+  let a1 = createArbiter 1
+  let a2 = createArbiter 2
+  let r1 = withArbiterPure a1 StageFrontend false (\() -> 42)
+  let r2 = withArbiterPure a2 StageMir true (\() -> 99)
+  let _ = @test.assertEq r1 42
+  let _ = @test.assertEq r2 99
+  let _ = @test.assertEq (@ref.get a1.totalTasks) 1
+  let _ = @test.assertEq (@ref.get a1.inFlight) 0
+  let _ = @test.assertEq (@ref.get a2.totalTasks) 1
+  let _ = @test.assertEq (@ref.get a2.inFlight) 0
+  let errMsg =
+    (withArbiterFs a2 StageClang false (\() -> raise (IoError { message = "boom" })))
+      |> catch
+        | IoError { message } -> message
+  let _ = @test.assertEq errMsg "boom"
+  let _ = @test.assertEq (@ref.get a2.totalTasks) 2
+  @test.assertEq (@ref.get a2.inFlight) 0

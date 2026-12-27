@@ -1,0 +1,140 @@
+-- Adaptive job arbiter for concurrent compilation stages.
+-- When maxBudget <= 1 (including cmd/tky_wasm), sem is None and @semaphore.* is never called.
+
+pub(all) type ArbiterStage =
+  | StageFrontend
+  | StageMir
+  | StageCodegenC
+  | StageClang
+  | StageWasmOpt
+  | StageLink
+
+pub(all) record JobArbiter {
+  maxBudget : Int,
+  activeCap : Ref,
+  inFlight : Ref,
+  totalTasks : Ref,
+  slowStreak : Ref,
+  fastStreak : Ref,
+  ewmaMs : Ref,
+  sem : Option Semaphore
+}
+
+fn clampInt : Int -> Int -> Int -> Int
+fn clampInt v lo hi =
+  if v < lo then lo
+  else if v > hi then hi
+  else v
+
+pub fn createArbiter : Int -> JobArbiter with { Mut, Async }
+pub fn createArbiter rawBudget =
+  let b = if rawBudget <= 1 then 1 else rawBudget
+  let sem = if b <= 1 then None else Some (@semaphore.make b)
+  JobArbiter {
+    maxBudget = b,
+    activeCap = @ref.new b,
+    inFlight = @ref.new 0,
+    totalTasks = @ref.new 0,
+    slowStreak = @ref.new 0,
+    fastStreak = @ref.new 0,
+    ewmaMs = @ref.new 0,
+    sem = sem
+  }
+
+pub fn arbiterEffectiveCap : JobArbiter -> Int with { Mut }
+pub fn arbiterEffectiveCap a =
+  clampInt (@ref.get a.activeCap) 1 a.maxBudget
+
+pub fn arbiterStageWeight : JobArbiter -> ArbiterStage -> Bool -> Int with { Mut }
+pub fn arbiterStageWeight a stage heavyMode =
+  let raw =
+    match stage with
+      | StageLink -> a.maxBudget
+      | StageWasmOpt -> if heavyMode then a.maxBudget else 1
+      | StageClang ->
+        if heavyMode && a.maxBudget >= 4 && @ref.get a.slowStreak >= 2 then 2 else 1
+      | StageFrontend -> 1
+      | StageMir -> 1
+      | StageCodegenC -> 1
+  clampInt raw 1 a.maxBudget
+
+pub fn arbiterSubprocessThreads : JobArbiter -> Int -> Int with { Mut }
+pub fn arbiterSubprocessThreads a concurrentWorkers =
+  let cap = arbiterEffectiveCap a
+  let w = if concurrentWorkers <= 1 then 1 else concurrentWorkers
+  let threads = if w > 0 then cap / w else 1
+  if threads < 1 then 1 else threads
+
+fn isHeavyStage : ArbiterStage -> Bool
+fn isHeavyStage stage =
+  match stage with
+    | StageFrontend -> true
+    | StageMir -> true
+    | StageClang -> true
+    | StageWasmOpt -> true
+    | StageCodegenC -> false
+    | StageLink -> false
+
+pub fn arbiterRecordDuration : JobArbiter -> ArbiterStage -> Int -> Unit with { Mut }
+pub fn arbiterRecordDuration a stage elapsedMs =
+  let ms = if elapsedMs < 0 then 0 else elapsedMs
+  let prev = @ref.get a.ewmaMs
+  let next = if prev <= 0 then ms else (prev * 3 + ms) / 4
+  let _ = @ref.set a.ewmaMs next
+  if isHeavyStage stage then
+    if prev > 0 && ms > prev * 2 + 250 then
+      let slow = @ref.get a.slowStreak + 1
+      let _ = @ref.set a.slowStreak slow
+      let _ = @ref.set a.fastStreak 0
+      if slow >= 2 then
+        let minCap = if a.maxBudget / 2 < 1 then 1 else a.maxBudget / 2
+        let curCap = arbiterEffectiveCap a
+        let nextCap = if curCap - 1 < minCap then minCap else curCap - 1
+        @ref.set a.activeCap nextCap
+      else ()
+    else if ms <= prev + 100 then
+      let fast = @ref.get a.fastStreak + 1
+      let _ = @ref.set a.fastStreak fast
+      let _ = @ref.set a.slowStreak 0
+      let curCap = arbiterEffectiveCap a
+      if fast >= 3 && curCap < a.maxBudget then
+        let _ = @ref.set a.activeCap (curCap + 1)
+        @ref.set a.fastStreak 0
+      else ()
+    else ()
+  else ()
+
+pub fn arbiterAdaptHostLoad : JobArbiter -> Unit with { Fs, Mut }
+pub fn arbiterAdaptHostLoad a =
+  if a.maxBudget <= 1 || not (@fs.exists "/proc/loadavg") then ()
+  else
+    (
+      let raw = @str.trim (@fs.readFile "/proc/loadavg")
+      let parts = @str.split raw " "
+      let first = @list.getOr parts 0 ""
+      let dotParts = @str.split first "."
+      let load1 = @str.parseIntOr (@list.getOr dotParts 0 "0") 0
+      if load1 >= a.maxBudget * 2 then
+        let minCap = if a.maxBudget / 2 < 1 then 1 else a.maxBudget / 2
+        let curCap = arbiterEffectiveCap a
+        if minCap < curCap then @ref.set a.activeCap minCap else ()
+      else ()
+    ) |> catch
+      | IoError { message = _ } -> ()
+
+-- Best-effort active count; arbiterEffectiveCap never depends on inFlight.
+pub fn arbiterEnter : JobArbiter -> Unit with { Mut }
+pub fn arbiterEnter a =
+  let _ = @ref.inc a.totalTasks
+  let cur = @ref.get a.inFlight
+  @ref.set a.inFlight (cur + 1)
+
+pub fn arbiterDecInFlight : JobArbiter -> Unit with { Mut }
+pub fn arbiterDecInFlight a =
+  let cur = @ref.get a.inFlight
+  @ref.set a.inFlight (if cur > 0 then cur - 1 else 0)
+
+pub fn arbiterLeave : JobArbiter -> ArbiterStage -> Int -> Unit with { Mut }
+pub fn arbiterLeave a stage elapsedMs =
+  let _ = arbiterDecInFlight a
+  arbiterRecordDuration a stage elapsedMs

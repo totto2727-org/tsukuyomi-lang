@@ -153,3 +153,264 @@ fn hashAllSourcesSerial packages fileContents sigs =
   let _ = partitionLoadedSrcs (@mutableArray.toList uniqueVec) 0 fileContents missingVec loadedPathsVec loadedSrcsVec
   let _ = readMissingLoop (@mutableArray.toArray missingVec) 0 fileContents loadedPathsVec loadedSrcsVec
   hashSrcsSerial (@mutableArray.toArray loadedPathsVec) (@mutableArray.toArray loadedSrcsVec) 0 sigs
+
+-- ---- Stat-guarded source-hash sidecar cache (racy-mtime fail-closed) ----
+
+record SrcHashEntry {
+  size : Int,
+  dev : Int,
+  ino : Int,
+  mode : Int,
+  mtimeMs : Int,
+  hash : String
+}
+
+fn isSafeShashPathBytes : String -> Int -> Int -> Bool
+fn isSafeShashPathBytes s i n =
+  if i >= n then true
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 9 || b == 10 || b == 13 then false
+    else isSafeShashPathBytes s (i + 1) n
+
+fn isSafeShashPath : String -> Bool
+fn isSafeShashPath p =
+  let n = @str.len p
+  n > 0 && isSafeShashPathBytes p 0 n
+
+fn srcHashEntryValid : SrcHashEntry -> Array Int -> Int -> Bool
+fn srcHashEntryValid entry st cacheMtimeMs =
+  let exists = @array.getOr st 0 0
+  let kind = @array.getOr st 1 0
+  let size = @array.getOr st 2 (-1)
+  let dev = @array.getOr st 4 (-1)
+  let ino = @array.getOr st 5 0
+  let mode = @array.getOr st 7 (-1)
+  let mtimeMs = @array.getOr st 8 0
+  exists == 1 &&
+  kind == 1 &&
+  cacheMtimeMs > 0 &&
+  mtimeMs > 0 &&
+  mtimeMs + 1500 < cacheMtimeMs &&
+  ino != 0 &&
+  entry.size == size &&
+  entry.dev == dev &&
+  entry.ino == ino &&
+  entry.mode == mode &&
+  entry.mtimeMs == mtimeMs
+
+fn parseShashEntry : List String -> Option (String, SrcHashEntry)
+fn parseShashEntry cols =
+  if @list.len cols != 7 then None
+  else
+    let p = @list.at cols 0
+    let h = @list.at cols 6
+    if not (isSafeShashPath p) || @str.len h != 32 then None
+    else
+      match @str.parseInt (@list.at cols 1) with
+        | None -> None
+        | Some size ->
+          if size < 0 then None
+          else
+            match @str.parseInt (@list.at cols 2) with
+              | None -> None
+              | Some dev ->
+                match @str.parseInt (@list.at cols 3) with
+                  | None -> None
+                  | Some ino ->
+                    if ino == 0 then None
+                    else
+                      match @str.parseInt (@list.at cols 4) with
+                        | None -> None
+                        | Some mode ->
+                          match @str.parseInt (@list.at cols 5) with
+                            | None -> None
+                            | Some mtimeMs ->
+                              if mtimeMs <= 0 then None
+                              else
+                                Some (p, SrcHashEntry {
+                                  size = size,
+                                  dev = dev,
+                                  ino = ino,
+                                  mode = mode,
+                                  mtimeMs = mtimeMs,
+                                  hash = h
+                                })
+
+fn parseShashLines : List String -> Int -> Int -> MutableMap String SrcHashEntry -> Unit with { Mut }
+fn parseShashLines lines i n out =
+  if i < 0 || i >= n || i >= @list.len lines then ()
+  else
+    let line = @list.at lines i
+    let _ =
+      if @str.len line == 0 then ()
+      else
+        match parseShashEntry (@str.split line "\t") with
+          | Some (p, entry) -> @mutableMap.set out p entry
+          | None -> ()
+    parseShashLines lines (i + 1) n out
+
+fn loadSrcHashSidecar : String -> (Int, MutableMap String SrcHashEntry) with { Fs, Mut }
+fn loadSrcHashSidecar sidecarPath =
+  let st = @fs.lstat sidecarPath
+  let out = @mutableMap.new ()
+  if @array.getOr st 0 0 != 1 || @array.getOr st 1 0 != 1 then (0, out)
+  else
+    let cacheMtimeMs = @array.getOr st 8 0
+    let _ =
+      (
+        let raw = @fs.readFile sidecarPath
+        let lines = @str.split raw "\n"
+        if @list.len lines > 0 && @list.at lines 0 == "tky-shash-v1" then
+          parseShashLines lines 1 (@list.len lines) out
+        else ()
+      ) |> catch
+        | IoError { message = _ } -> ()
+    (cacheMtimeMs, out)
+
+fn partitionSrcsWithMemo :
+  List String -> Int -> MutableMap String SrcHashEntry -> Int ->
+  MutableMap String String -> MutableMap String String ->
+  MutableArray String -> MutableArray String ->
+  MutableArray String -> MutableArray (Array Int) ->
+  MutableArray (String, SrcHashEntry) -> Ref ->
+  Unit with { Fs, Mut }
+fn partitionSrcsWithMemo paths i cached cacheMtimeMs fileContents sigs fcPathsVec fcSrcsVec missPathsVec missStatsVec keptEntriesVec cacheableMiss =
+  if i < 0 || i >= @list.len paths then ()
+  else
+    let p = @list.at paths i
+    let _ =
+      if @mutableMap.has fileContents p then
+        let _ = @mutableArray.push fcPathsVec p
+        @mutableArray.push fcSrcsVec (@mutableMap.getOr fileContents p "")
+      else
+        let lst = @fs.lstat p
+        if @array.getOr lst 0 0 == 1 && @array.getOr lst 1 0 == 1 then
+          match @mutableMap.getOpt cached p with
+            | Some entry ->
+              if srcHashEntryValid entry lst cacheMtimeMs then
+                let _ = @mutableMap.set sigs ("source:" ++ p) entry.hash
+                @mutableArray.push keptEntriesVec (p, entry)
+              else
+                let _ = @mutableArray.push missPathsVec p
+                let _ = @mutableArray.push missStatsVec lst
+                let _ = @ref.inc cacheableMiss
+                ()
+            | None ->
+              let _ = @mutableArray.push missPathsVec p
+              let _ = @mutableArray.push missStatsVec lst
+              let _ = @ref.inc cacheableMiss
+              ()
+        else if @fs.exists p then
+          -- Symlinks and non-regular files fail closed: re-read and never cache.
+          let _ = @mutableArray.push missPathsVec p
+          @mutableArray.push missStatsVec lst
+        else ()
+    partitionSrcsWithMemo paths (i + 1) cached cacheMtimeMs fileContents sigs fcPathsVec fcSrcsVec missPathsVec missStatsVec keptEntriesVec cacheableMiss
+
+fn hashSrcsSerialToVec : Array String -> Int -> MutableArray String -> Unit with { Mut }
+fn hashSrcsSerialToVec srcs i out =
+  if i < 0 || i >= @array.len srcs then ()
+  else
+    let _ = @mutableArray.push out (hashCacheSource (@array.at srcs i))
+    hashSrcsSerialToVec srcs (i + 1) out
+
+fn appendShashLine : MutableBuffer -> String -> Int -> Int -> Int -> Int -> Int -> String -> Ref -> Unit with { Mut }
+fn appendShashLine buf p size dev ino mode mtimeMs h written =
+  if isSafeShashPath p && size >= 0 && ino != 0 && mtimeMs > 0 && @str.len h == 32 then
+    let _ = @mutableBuffer.pushStr buf p
+    let _ = @mutableBuffer.pushByte buf 9
+    let _ = @mutableBuffer.pushStr buf (@int.toString size)
+    let _ = @mutableBuffer.pushByte buf 9
+    let _ = @mutableBuffer.pushStr buf (@int.toString dev)
+    let _ = @mutableBuffer.pushByte buf 9
+    let _ = @mutableBuffer.pushStr buf (@int.toString ino)
+    let _ = @mutableBuffer.pushByte buf 9
+    let _ = @mutableBuffer.pushStr buf (@int.toString mode)
+    let _ = @mutableBuffer.pushByte buf 9
+    let _ = @mutableBuffer.pushStr buf (@int.toString mtimeMs)
+    let _ = @mutableBuffer.pushByte buf 9
+    let _ = @mutableBuffer.pushStr buf h
+    let _ = @mutableBuffer.pushByte buf 10
+    let _ = @ref.inc written
+    ()
+  else ()
+
+fn appendKeptShashEntries : MutableBuffer -> Array (String, SrcHashEntry) -> Int -> Ref -> Unit with { Mut }
+fn appendKeptShashEntries buf entries i written =
+  if i < 0 || i >= @array.len entries then ()
+  else
+    let (p, e) = @array.at entries i
+    let _ = appendShashLine buf p e.size e.dev e.ino e.mode e.mtimeMs e.hash written
+    appendKeptShashEntries buf entries (i + 1) written
+
+fn appendMissShashEntries : MutableBuffer -> Array String -> Array (Array Int) -> Array String -> Int -> Int -> Ref -> Unit with { Mut }
+fn appendMissShashEntries buf missing missStats hashes fcCount i written =
+  if i < 0 || i >= @array.len missing || i >= @array.len missStats then ()
+  else
+    let st = @array.at missStats i
+    let hashIdx = fcCount + i
+    let _ =
+      if @array.getOr st 0 0 == 1 && @array.getOr st 1 0 == 1 && hashIdx >= 0 && hashIdx < @array.len hashes then
+        appendShashLine buf (@array.at missing i) (@array.getOr st 2 (-1)) (@array.getOr st 4 (-1)) (@array.getOr st 5 0) (@array.getOr st 7 (-1)) (@array.getOr st 8 0) (@array.at hashes hashIdx) written
+      else ()
+    appendMissShashEntries buf missing missStats hashes fcCount (i + 1) written
+
+fn writeSrcHashSidecar : String -> String -> String -> Unit with { Fs, CacheOs }
+fn writeSrcHashSidecar shashDir sidecarPath payload =
+  (
+    let _ = @fs.mkdirAll shashDir
+    let tmp = uniqueTmpPath sidecarPath
+    let _ = @fs.writeFile tmp payload
+    if atomicRename tmp sidecarPath then ()
+    else
+      let _ = unlinkFile tmp
+      ()
+  ) |> catch
+    | IoError { message = _ } -> ()
+
+pub fn hashAllSourcesParallelWithMemo :
+  List @pkg.PackageInfo -> String -> String -> MutableMap String String -> MutableMap String String ->
+  Unit ! [IoError] with { Fs, Mut, Async, CacheOs }
+pub fn hashAllSourcesParallelWithMemo packages rootDir memoDir fileContents sigs =
+  let shashDir = cacheJoinPathIo memoDir "src_hashes"
+  let sidecarPath = cacheJoinPathIo shashDir (hashString rootDir ++ ".shash")
+  let (cacheMtimeMs, cached) = loadSrcHashSidecar sidecarPath
+  let uniqueVec = @mutableArray.new ()
+  let _ = collectUniquePkgSrcs packages 0 (@mutableMap.new ()) uniqueVec
+  let missingVec = @mutableArray.new ()
+  let missingStatsVec = @mutableArray.new ()
+  let loadedPathsVec = @mutableArray.new ()
+  let loadedSrcsVec = @mutableArray.new ()
+  let keptEntriesVec = @mutableArray.new ()
+  let cacheableMiss = @ref.new 0
+  let _ = partitionSrcsWithMemo (@mutableArray.toList uniqueVec) 0 cached cacheMtimeMs fileContents sigs loadedPathsVec loadedSrcsVec missingVec missingStatsVec keptEntriesVec cacheableMiss
+  let fcCount = @mutableArray.len loadedPathsVec
+  let missing = @mutableArray.toArray missingVec
+  let missStats = @mutableArray.toArray missingStatsVec
+  let _ =
+    if @array.len missing >= 2 && @parallelism.jobs () > 1 then
+      let read = @parallelism.mapFiles (\p -> @fs.readFile p) missing
+      storeReadSrcs missing read 0 fileContents loadedPathsVec loadedSrcsVec
+    else
+      readMissingLoop missing 0 fileContents loadedPathsVec loadedSrcsVec
+  let paths = @mutableArray.toArray loadedPathsVec
+  let srcs = @mutableArray.toArray loadedSrcsVec
+  let hashes =
+    if @array.len srcs >= 2 && @parallelism.jobs () > 1 then
+      @parallelism.map (\s -> hashCacheSource s) srcs
+    else
+      let hv = @mutableArray.withCapacity (@array.len srcs)
+      let _ = hashSrcsSerialToVec srcs 0 hv
+      @mutableArray.toArray hv
+  let _ = storeHashedSrcs paths hashes 0 sigs
+  if @ref.get cacheableMiss > 0 then
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf "tky-shash-v1\n"
+    let written = @ref.new 0
+    let _ = appendKeptShashEntries buf (@mutableArray.toArray keptEntriesVec) 0 written
+    let _ = appendMissShashEntries buf missing missStats hashes fcCount 0 written
+    if @ref.get written > 0 then
+      writeSrcHashSidecar shashDir sidecarPath (@mutableBuffer.toString buf)
+    else ()
+  else ()

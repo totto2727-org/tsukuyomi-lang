@@ -174,6 +174,7 @@ pub const TkyFiber = struct {
     next: ?*TkyFiber = null,
     status: c_int = abi.TKY_DONE_OK,
     refs: u32 = 0,
+    child_stack_kb: u32 = 0,
     jobs: u16 = 0,
     park_kind: ParkKind = .none,
     is_main: bool = false,
@@ -921,6 +922,18 @@ fn noteNewLiveFiber(f: *TkyFiber) void {
     }
 }
 
+fn currentInheritedChildStack() usize {
+    const pw = currentWorker() orelse return 0;
+    const cur = pw.current orelse return 0;
+    if (cur.ext) |ce| {
+        if (ce.child_stack_total > 0) return ce.child_stack_total;
+    }
+    if (cur.child_stack_kb > 0) {
+        return @as(usize, cur.child_stack_kb) * 1024;
+    }
+    return 0;
+}
+
 fn allocStackfulExt(
     f: *TkyFiber,
     is_main: bool,
@@ -932,7 +945,7 @@ fn allocStackfulExt(
     const page_size = g_fiber_page_size;
     var total_size = g_fiber_default_stack_total;
     if (!is_main and inherited_child_stack > total_size) {
-        total_size = inherited_child_stack;
+        total_size = ((inherited_child_stack + page_size - 1) / page_size) * page_size;
     }
     if (is_main) {
         var usable_stack: usize = 64 * 1024 * 1024;
@@ -970,10 +983,7 @@ fn fiberCreateStackful(
 ) *TkyFiber {
     g_striped_locks_once.call(initStripedLocks);
     const parent_w = if (is_main) null else currentWorker();
-    const inherited_child_stack: usize = if (parent_w) |pw|
-        (if (pw.current) |cur| (if (cur.ext) |ce| ce.child_stack_total else 0) else 0)
-    else
-        0;
+    const inherited_child_stack: usize = if (is_main) 0 else currentInheritedChildStack();
     const jobs: u16 = if (parent_w) |pw|
         (if (pw.current) |cur| cur.jobs else @intCast(@max(1, g_sched.num_workers)))
     else
@@ -982,6 +992,7 @@ fn fiberCreateStackful(
     const f: *TkyFiber = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(TkyFiber), "tky_fiber_create").?));
     f.* = .{};
     f.jobs = jobs;
+    f.child_stack_kb = @intCast(@min(inherited_child_stack / 1024, std.math.maxInt(u32)));
     f.is_main = is_main;
     f.is_stackless = false;
     f.shared_env = retainSharedEnvForChild(env, parent_shared_env);
@@ -1011,6 +1022,7 @@ fn fiberCreateFromThunk(
         const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
         if (tky_coro_from_closure(thunk, 1, &unit_arg)) |frame| {
             const parent_w = currentWorker();
+            const inherited_child_stack = currentInheritedChildStack();
             const jobs: u16 = if (parent_w) |pw|
                 (if (pw.current) |cur| cur.jobs else @intCast(@max(1, g_sched.num_workers)))
             else
@@ -1019,6 +1031,7 @@ fn fiberCreateFromThunk(
             const f: *TkyFiber = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(TkyFiber), "fiber_create_stackless").?));
             f.* = .{};
             f.jobs = jobs;
+            f.child_stack_kb = @intCast(@min(inherited_child_stack / 1024, std.math.maxInt(u32)));
             f.is_main = false;
             f.is_stackless = true;
             f.top_frame = frame;
@@ -1179,10 +1192,16 @@ fn driveStackOnStackful(f: *TkyFiber, base_env: *const abi.TkyEnv, out: *abi.Tky
                     fatalWrite("tky_rt: coro frame returned SUSPENDED without park_kind\n");
                 }
                 f.park_kind = .none;
-                fiberYieldToSched(f, kind);
-                if (kind == .timer or kind == .requeue) {
+                if (f.is_stackless and (kind == .requeue or kind == .preempt)) {
                     if (abi.isCancelled(&f.ctx)) {
                         resume_status = abi.TKY_DONE_CANCELLED;
+                    }
+                } else {
+                    fiberYieldToSched(f, kind);
+                    if (kind == .timer or kind == .requeue) {
+                        if (abi.isCancelled(&f.ctx)) {
+                            resume_status = abi.TKY_DONE_CANCELLED;
+                        }
                     }
                 }
             },
@@ -1221,7 +1240,8 @@ pub export fn tky_fiber_entry(raw_f: *anyopaque) callconv(.c) void {
 
 fn promoteAndRunStackful(w: *TkyWorker, f: *TkyFiber) void {
     _ = @atomicRmw(i64, &g_stackful_promotions, .Add, 1, .monotonic);
-    const ext = allocStackfulExt(f, false, null, abi.tkyUnit(), 0);
+    const inherited: usize = @as(usize, f.child_stack_kb) * 1024;
+    const ext = allocStackfulExt(f, false, null, abi.tkyUnit(), inherited);
     f.ext = ext;
     f.is_stackless = false;
     f.ctx._fuel_pad &= ~abi.TKY_CTX_FLAG_STACKLESS;
@@ -1567,11 +1587,16 @@ pub export fn tky_coro_drive_sync(
 ) callconv(.c) c_int {
     const f: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
     const saved_top = f.top_frame;
+    const saved_fuel_pad = f.ctx._fuel_pad;
+    if (f.is_stackless) {
+        f.ctx._fuel_pad &= ~abi.TKY_CTX_FLAG_STACKLESS;
+    }
     root.parent = null;
     f.top_frame = root;
     const base_env = env orelse rc.tky_shared_env_ptr(f.shared_env);
     const st = driveStackOnStackful(f, base_env, out);
     f.top_frame = saved_top;
+    f.ctx._fuel_pad = saved_fuel_pad;
     return st;
 }
 
@@ -1745,12 +1770,21 @@ pub export fn tky_coro_park_queue_take(
 // Safepoint & Core Fiber Primitives
 // ============================================================================
 
+inline fn ctxFiberIsStackless(ctx: *const abi.TkyFiberCtx) bool {
+    if (abi.isStackless(ctx)) return true;
+    if (ctx.fiber) |fp| {
+        const f: *const TkyFiber = @ptrCast(@alignCast(fp));
+        return f.is_stackless;
+    }
+    return false;
+}
+
 pub export fn tky_safepoint_slow(ctx: *abi.TkyFiberCtx) callconv(.c) c_int {
     if (abi.isCancelled(ctx)) {
         ctx.fuel = -1;
         return abi.TKY_DONE_CANCELLED;
     }
-    if (abi.isStackless(ctx)) {
+    if (ctxFiberIsStackless(ctx)) {
         ctx.fuel = if (@atomicLoad(i32, &g_sched.live_fibers, .monotonic) <= 1)
             abi.SINGLE_FIBER_FUEL_BUDGET
         else
@@ -1771,7 +1805,7 @@ pub export fn tky_safepoint_slow(ctx: *abi.TkyFiberCtx) callconv(.c) c_int {
 
 pub export fn tky_yield_from_safepoint(ctx: *abi.TkyFiberCtx) callconv(.c) c_int {
     if (abi.isCancelled(ctx)) return abi.TKY_DONE_CANCELLED;
-    if (abi.isStackless(ctx)) return abi.TKY_DONE_OK;
+    if (ctxFiberIsStackless(ctx)) return abi.TKY_DONE_OK;
     const f: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
     fiberYieldToSched(f, .requeue);
     if (abi.isCancelled(ctx)) return abi.TKY_DONE_CANCELLED;
@@ -3932,6 +3966,7 @@ pub export fn tky_proc_set_jobs(requested: i64) callconv(.c) void {
         if (w.current) |cur| {
             if (cur.ext) |ext| {
                 ext.child_stack_total = ext.stack_total_size;
+                cur.child_stack_kb = @intCast(@min(ext.stack_total_size / 1024, std.math.maxInt(u32)));
             }
             cur.jobs = if (requested > 0 and requested < limit) @intCast(requested) else @intCast(limit);
         }
@@ -3973,11 +4008,33 @@ pub export fn tky_runtime_run(entry: abi.TkyMainFn) callconv(.c) c_int {
     const main_fiber = fiberCreateStackful(true, entry, abi.tkyUnit(), null, null);
     schedEnqueue(main_fiber);
 
+    const WORKER_MIN_STACK_BYTES: usize = 8 * 1024 * 1024;
+    g_fiber_stack_cfg_once.call(initFiberStackCfg);
+    const fiber_usable: usize = if (g_fiber_default_stack_total > g_fiber_page_size)
+        g_fiber_default_stack_total - g_fiber_page_size
+    else
+        2 * 1024 * 1024;
+    const raw_worker_stack: usize = @max(WORKER_MIN_STACK_BYTES, fiber_usable);
+    const worker_stack_size: usize =
+        ((raw_worker_stack + g_fiber_page_size - 1) / g_fiber_page_size) * g_fiber_page_size;
+
     var timer_tid: std.c.pthread_t = undefined;
     _ = std.c.pthread_create(&timer_tid, null, timerThreadMain, null);
 
+    var worker_attr: std.c.pthread_attr_t = undefined;
+    const attr_inited = std.c.pthread_attr_init(&worker_attr) == .SUCCESS;
+    const have_worker_attr = attr_inited and
+        std.c.pthread_attr_setstacksize(&worker_attr, worker_stack_size) == .SUCCESS;
     for (0..nw) |i| {
-        _ = std.c.pthread_create(&tids[i], null, workerThreadMain, @ptrCast(&workers[i]));
+        _ = std.c.pthread_create(
+            &tids[i],
+            if (have_worker_attr) &worker_attr else null,
+            workerThreadMain,
+            @ptrCast(&workers[i]),
+        );
+    }
+    if (attr_inited) {
+        _ = std.c.pthread_attr_destroy(&worker_attr);
     }
 
     for (0..nw) |i| {

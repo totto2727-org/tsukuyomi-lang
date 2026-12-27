@@ -2185,3 +2185,172 @@ test "flat_array: alloc/drop, COW, cross-layout eq/hash, NaN/-0.0, demotion, sim
 
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+noinline fn deepStackProbe(depth: usize, acc: i64) i64 {
+    var buf: [4096]u8 = @splat(@intCast(depth & 0xff));
+    std.mem.doNotOptimizeAway(&buf);
+    if (depth == 0) return acc + @as(i64, buf[0]) + @as(i64, buf[4095]);
+    return deepStackProbe(depth - 1, acc + @as(i64, buf[0]));
+}
+
+fn deepStackCoroCreate(captures: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
+    const S = struct {
+        const Frame = struct { hdr: abi.TkyCoroFrame, depth: usize };
+        fn res(_: ?*abi.TkyFiberCtx, _: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, _: c_int, _: abi.TkyVal, out_status: ?*c_int, out_val: ?*abi.TkyOutcome) callconv(.c) c_int {
+            const f: *Frame = @ptrCast(@alignCast(raw.?));
+            out_status.?.* = abi.TKY_DONE_OK;
+            out_val.?.value = abi.tkyInt(deepStackProbe(f.depth, 0));
+            return abi.TKY_CORO_READY;
+        }
+        fn drp(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+            rc.tky_coro_free(@ptrCast(raw.?), @sizeOf(Frame));
+        }
+    };
+    const f: *S.Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(S.Frame)).?));
+    f.* = .{ .hdr = .{ .resume_fn = S.res, .drop_fn = S.drp }, .depth = @intCast(captures.?[0].payload.i64_val) };
+    return &f.hdr;
+}
+
+fn deepStackMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    const depth: usize = 200;
+    const caps = [_]abi.TkyVal{abi.tkyInt(@intCast(depth))};
+    const l_thunk = rc.tky_closure_new_coro(dummyLegacy, deepStackCoroCreate, abi.TKY_CLOS_FLAG_NONE, 1, &caps);
+    const r_thunk = rc.tky_closure_new_coro(dummyLegacy, deepStackCoroCreate, abi.TKY_CLOS_FLAG_NONE, 1, &caps);
+    const zip_frame = fiber.tky_coro_new_fiber_zip(env, l_thunk, r_thunk);
+    var res: abi.TkyOutcome = .{};
+    const st = fiber.tky_coro_drive_sync(ctx.?, env, zip_frame, &res);
+    const expected = deepStackProbe(depth, 0);
+    std.debug.assert(st == abi.TKY_DONE_OK);
+    std.debug.assert(rc.tky_box_get(res.value, 0).payload.i64_val == expected);
+    std.debug.assert(rc.tky_box_get(res.value, 1).payload.i64_val == expected);
+    rc.release(res.value);
+    rc.release(l_thunk);
+    rc.release(r_thunk);
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+test "worker pthread stack supports >768 KiB stackless coroutine recursion" {
+    const base = rc.tky_live_allocations();
+    const exit_rc = fiber.tky_runtime_run(deepStackMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+fn promotedDeepStackCoroCreate(captures: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
+    const S = struct {
+        const Frame = struct { hdr: abi.TkyCoroFrame, depth: usize };
+        fn res(ctx: ?*abi.TkyFiberCtx, _: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, _: c_int, _: abi.TkyVal, out_status: ?*c_int, out_val: ?*abi.TkyOutcome) callconv(.c) c_int {
+            if ((ctx.?._fuel_pad & abi.TKY_CTX_FLAG_STACKLESS) != 0) {
+                return abi.TKY_CORO_NEED_STACK;
+            }
+            const f: *Frame = @ptrCast(@alignCast(raw.?));
+            out_status.?.* = abi.TKY_DONE_OK;
+            out_val.?.value = abi.tkyInt(deepStackProbe(f.depth, 0));
+            return abi.TKY_CORO_READY;
+        }
+        fn drp(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+            rc.tky_coro_free(@ptrCast(raw.?), @sizeOf(Frame));
+        }
+    };
+    const f: *S.Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(S.Frame)).?));
+    f.* = .{ .hdr = .{ .resume_fn = S.res, .drop_fn = S.drp }, .depth = @intCast(captures.?[0].payload.i64_val) };
+    return &f.hdr;
+}
+
+fn promotedDeepStackMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    fiber.tky_proc_set_jobs(2);
+    const pr0 = fiber.tky_rt_stackful_promotions();
+    const depth: usize = 800;
+    const caps = [_]abi.TkyVal{abi.tkyInt(@intCast(depth))};
+    const l_thunk = rc.tky_closure_new_coro(dummyLegacy, promotedDeepStackCoroCreate, abi.TKY_CLOS_FLAG_NONE, 1, &caps);
+    const r_thunk = rc.tky_closure_new_coro(dummyLegacy, promotedDeepStackCoroCreate, abi.TKY_CLOS_FLAG_NONE, 1, &caps);
+    const zip_frame = fiber.tky_coro_new_fiber_zip(env, l_thunk, r_thunk);
+    var res: abi.TkyOutcome = .{};
+    const st = fiber.tky_coro_drive_sync(ctx.?, env, zip_frame, &res);
+    const expected = deepStackProbe(depth, 0);
+    std.debug.assert(st == abi.TKY_DONE_OK);
+    std.debug.assert(fiber.tky_rt_stackful_promotions() > pr0);
+    std.debug.assert(rc.tky_box_get(res.value, 0).payload.i64_val == expected);
+    std.debug.assert(rc.tky_box_get(res.value, 1).payload.i64_val == expected);
+    rc.release(res.value);
+    rc.release(l_thunk);
+    rc.release(r_thunk);
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+test "promoted stackless fiber inherits parent child_stack_total after tky_proc_set_jobs" {
+    const base = rc.tky_live_allocations();
+    const exit_rc = fiber.tky_runtime_run(promotedDeepStackMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+fn syncDriveInnerResume(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    raw: ?*abi.TkyCoroFrame,
+    _: c_int,
+    _: abi.TkyVal,
+    out_status: ?*c_int,
+    out_val: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const f = raw.?;
+    if (f.state == 0) {
+        return fiber.tky_coro_park_yield(ctx.?, 1, f);
+    }
+    std.debug.assert(!abi.isStackless(ctx.?));
+    const st = fiber.tky_safepoint_slow(ctx.?);
+    std.debug.assert(st == abi.TKY_DONE_OK);
+    out_status.?.* = abi.TKY_DONE_OK;
+    out_val.?.value = abi.tkyInt(99);
+    return abi.TKY_CORO_READY;
+}
+
+fn syncDriveInnerDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+    rc.tky_coro_free(@ptrCast(raw.?), @sizeOf(abi.TkyCoroFrame));
+}
+
+fn syncDriveWorker(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    std.debug.assert(abi.isStackless(ctx.?));
+    const frame: *abi.TkyCoroFrame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(abi.TkyCoroFrame)).?));
+    frame.* = .{ .resume_fn = syncDriveInnerResume, .drop_fn = syncDriveInnerDrop };
+    var inner_out: abi.TkyOutcome = .{};
+    const st = fiber.tky_coro_drive_sync(ctx.?, env, frame, &inner_out);
+    std.debug.assert(st == abi.TKY_DONE_OK);
+    std.debug.assert(inner_out.value.payload.i64_val == 99);
+    std.debug.assert(abi.isStackless(ctx.?));
+    out.?.value = inner_out.value;
+    return abi.TKY_DONE_OK;
+}
+
+fn syncDriveMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    const l_thunk = rc.tky_closure_new_coro(syncDriveWorker, null, abi.TKY_CLOS_FLAG_SYNC_SAFE, 0, null);
+    const r_thunk = rc.tky_closure_new_coro(syncDriveWorker, null, abi.TKY_CLOS_FLAG_SYNC_SAFE, 0, null);
+    const zip_frame = fiber.tky_coro_new_fiber_zip(env, l_thunk, r_thunk);
+    var res: abi.TkyOutcome = .{};
+    const st = fiber.tky_coro_drive_sync(ctx.?, env, zip_frame, &res);
+    std.debug.assert(st == abi.TKY_DONE_OK);
+    std.debug.assert(rc.tky_box_get(res.value, 0).payload.i64_val == 99);
+    std.debug.assert(rc.tky_box_get(res.value, 1).payload.i64_val == 99);
+    rc.release(res.value);
+    rc.release(l_thunk);
+    rc.release(r_thunk);
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+test "tky_coro_drive_sync handles safepoint yield and NEED_STACK inside a stackless fiber" {
+    const base = rc.tky_live_allocations();
+    const exit_rc = fiber.tky_runtime_run(syncDriveMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
