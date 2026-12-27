@@ -1,0 +1,121 @@
+-- Whitebox unit tests for pure clang-free LLVM sanitizer mode parsing,
+-- target validation, opt/llc/ld arg builders, cache isolation, and runtime lookup.
+
+fn sanHasFlag : List String -> String -> Bool
+fn sanHasFlag xs needle =
+  @list.fold (\acc a -> acc || a == needle) false xs
+
+fn sanFixtureCmd : List String -> ParseOutcome
+fn sanFixtureCmd args =
+  parseDriverArgs (DriverEnv { argv = @array.fromList args, env = @map.empty (), config = @map.empty () })
+
+test "CLI parses --sanitize=address|thread and space-separated forms on build, run, and test" =
+  let checkBuild = \args expected ->
+    match sanFixtureCmd args with
+      | ParseOk _ cmd ->
+        match cmd with
+          | CmdBuild bo -> sanitizeModeName bo.sanitize == sanitizeModeName expected
+          | _ -> false
+      | _ -> false
+  let checkRun = \args expected ->
+    match sanFixtureCmd args with
+      | ParseOk _ cmd ->
+        match cmd with
+          | CmdRun ro -> sanitizeModeName ro.sanitize == sanitizeModeName expected
+          | _ -> false
+      | _ -> false
+  let checkTest = \args expected ->
+    match sanFixtureCmd args with
+      | ParseOk _ cmd ->
+        match cmd with
+          | CmdTest to -> sanitizeModeName to.sanitize == sanitizeModeName expected
+          | _ -> false
+      | _ -> false
+  let _ = @test.assertTrue (checkBuild ["build"] SanitizeNone)
+  let _ = @test.assertTrue (checkBuild ["build", "--sanitize=address"] SanitizeAddress)
+  let _ = @test.assertTrue (checkBuild ["build", "--sanitize", "thread"] SanitizeThread)
+  let _ = @test.assertTrue (checkRun ["run", "--sanitize=address"] SanitizeAddress)
+  let _ = @test.assertTrue (checkRun ["run", "--sanitize", "thread"] SanitizeThread)
+  let _ = @test.assertTrue (checkTest ["test", "--sanitize=address"] SanitizeAddress)
+  let _ = @test.assertTrue (checkTest ["test", "--sanitize", "thread"] SanitizeThread)
+  @test.assertTrue (@str.contains (renderCliSchema ()) "\"sanitize\"")
+
+test "CLI rejects mutually exclusive, invalid, and unsupported-target --sanitize flags" =
+  let expectErrContains = \args needle ->
+    match sanFixtureCmd args with
+      | ParseErr code msg ->
+        code == "TKY-CLI-001" && @str.contains msg needle
+      | _ -> false
+  let _ = @test.assertTrue (expectErrContains ["test", "--sanitize=address", "--sanitize=thread"] "mutually exclusive")
+  let _ = @test.assertTrue (expectErrContains ["build", "--sanitize", "address", "--sanitize", "thread"] "mutually exclusive")
+  let _ = @test.assertTrue (expectErrContains ["run", "--sanitize=address,thread"] "mutually exclusive")
+  let _ = @test.assertTrue (expectErrContains ["test", "--sanitize=memory"] "unsupported --sanitize value")
+  let _ = @test.assertTrue (expectErrContains ["test", "--sanitize="] "invalid --sanitize value")
+  let _ = @test.assertTrue (expectErrContains ["test", "--target", "wasm-cm", "--sanitize=address"] "not supported for target 'wasm-cm'")
+  let _ = @test.assertTrue (expectErrContains ["build", "--target", "wasm-jspi", "--sanitize=thread"] "not supported for target 'wasm-jspi'")
+  let _ = @test.assertTrue (expectErrContains ["run", "--target", "web", "--sanitize=address"] "not supported for target 'web'")
+  let _ = @test.assertTrue (expectErrContains ["build", "--triple", "wasm32-unknown-unknown", "--sanitize=address"] "not supported for target triple")
+  let _ = @test.assertTrue (expectErrContains ["build", "--triple", "x86_64-unknown-linux-musl", "--sanitize=address"] "musl")
+  @test.assertTrue (expectErrContains ["build", "--emit-bindings", "out", "--sanitize=address"] "--emit-bindings")
+
+test "sanitizer LLVM arg builders and cache keys isolate modes cleanly" =
+  let optAsan = buildLlvmOptArgsWithSanitizer "a.bc" "b.bc" "x86_64-unknown-linux-gnu" "-O0" "" true SanitizeAddress
+  let _ = @test.assertTrue (sanHasFlag optAsan "--force-attribute=sanitize_address")
+  let _ = @test.assertTrue (sanHasFlag optAsan "-passes=forceattrs,asan")
+  let _ = @test.assertTrue (not (sanHasFlag optAsan "--thinlto-bc"))
+  let optTsanRel = buildLlvmOptArgsWithSanitizer "a.bc" "b.bc" "arm64-apple-macosx14.0.0" "-O2" "" true SanitizeThread
+  let _ = @test.assertTrue (sanHasFlag optTsanRel "--force-attribute=sanitize_thread")
+  let _ = @test.assertTrue (sanHasFlag optTsanRel "-passes=default<O2>,forceattrs,tsan-module,function(tsan)")
+  let _ = @test.assertTrue (not (sanHasFlag optTsanRel "--thinlto-bc"))
+  let llcAsan = buildLlvmLlcArgsWithSanitizer "b.bc" "b.o" "x86_64-unknown-linux-gnu" "-O0" "" "" true SanitizeAddress
+  let _ = @test.assertTrue (sanHasFlag llcAsan "--frame-pointer=all")
+  let llcNone = buildLlvmLlcArgsWithSanitizer "b.bc" "b.o" "x86_64-unknown-linux-gnu" "-O0" "" "" true SanitizeNone
+  let _ = @test.assertTrue (not (sanHasFlag llcNone "--frame-pointer=all"))
+  let darRt = SanitizerRuntimeFiles { rtDir = "/san", preLibs = [], postLibs = ["/san/libclang_rt.asan_osx_dynamic.dylib"] }
+  let darLd = buildLd64LldArgsWithSanitizer "arm64-apple-macosx14.0.0" "/sdk" "14.0" ["a.o"] [] "/rt.o" true "-O2" false "/lto" "apple-m1" false SanitizeAddress darRt
+  let _ = @test.assertTrue (sanHasFlag darLd "-rpath" && sanHasFlag darLd "/san" && sanHasFlag darLd "/san/libclang_rt.asan_osx_dynamic.dylib")
+  let _ = @test.assertTrue (not (sanHasFlag darLd "--lto-O2") && not (sanHasFlag darLd "-x") && not (sanHasFlag darLd "-exported_symbol"))
+  let linRt = SanitizerRuntimeFiles {
+    rtDir = "/san",
+    preLibs = ["--whole-archive", "/san/libclang_rt.tsan-x86_64.a", "--no-whole-archive", "--dynamic-list=/san/libclang_rt.tsan-x86_64.a.syms"],
+    postLibs = []
+  }
+  let linLd = buildLdLldArgsWithSanitizer "x86_64-unknown-linux-gnu" "" "/glibc" "/crt" "/gcc" "" ["a.o"] [] "/rt.o" true "-O2" false "/lto" false SanitizeThread linRt
+  let _ = @test.assertTrue (sanHasFlag linLd "--whole-archive" && sanHasFlag linLd "--dynamic-list=/san/libclang_rt.tsan-x86_64.a.syms" && sanHasFlag linLd "-lrt" && sanHasFlag linLd "-lpthread")
+  let _ = @test.assertTrue (not (sanHasFlag linLd "--lto-O2") && not (sanHasFlag linLd "--strip-all"))
+  let policy = LlvmPipelinePolicy { rtDist = RtPolicyR2BitcodeThin, chunkMode = ChunkPolicyC2BcThinLto, directNoClang = true }
+  let (sNone, sAsan, sTsan, sLegacy) =
+    (
+      (
+        llvmObjectSaltWithPolicyAndSanitizer "x86_64-unknown-linux-gnu" false false "ll" "-O0" "/rt.bc" policy SanitizeNone,
+        llvmObjectSaltWithPolicyAndSanitizer "x86_64-unknown-linux-gnu" false false "ll" "-O0" "/rt.bc" policy SanitizeAddress,
+        llvmObjectSaltWithPolicyAndSanitizer "x86_64-unknown-linux-gnu" false false "ll" "-O0" "/rt.bc" policy SanitizeThread,
+        llvmObjectSaltWithPolicy "x86_64-unknown-linux-gnu" false false "ll" "-O0" "/rt.bc" policy
+      )
+    ) |> Effect.provide @cache.PureCacheOs
+  let _ = @test.assertEq sNone sLegacy
+  let _ = @test.assertTrue (sNone != sAsan && sNone != sTsan && sAsan != sTsan)
+  let _ = @test.assertEq (sanitizeObjDirName SanitizeNone) "objs"
+  let _ = @test.assertEq (sanitizeObjDirName SanitizeAddress) "objs_asan"
+  let _ = @test.assertEq (sanitizeObjDirName SanitizeThread) "objs_tsan"
+  let _ = @test.assertEq (sanitizerBitcodeCacheDir "/c/v1" "x86_64-unknown-linux-gnu" "-O0" SanitizeNone) "/c/v1/bridge_objs/x86_64_unknown_linux_gnu/O0"
+  let _ = @test.assertEq (sanitizerBitcodeCacheDir "/c/v1" "x86_64-unknown-linux-gnu" "-O0" SanitizeAddress) "/c/v1/sanitizer_objs_asan/x86_64_unknown_linux_gnu/O0"
+  let _ = @test.assertEq (sanitizerBitcodeCacheDir "/c/v1" "x86_64-unknown-linux-gnu" "-O0" SanitizeThread) "/c/v1/sanitizer_objs_tsan/x86_64_unknown_linux_gnu/O0"
+  let hooksIr = tsanFiberHooksLlvmIr ()
+  @test.assertTrue (@str.contains hooksIr "@__tsan_switch_to_fiber" && @str.contains hooksIr "@llvm.global_ctors")
+
+test "resolveSanitizerRuntimeFiles fails closed when runtime directory is missing" =
+  let dt = LlvmDirectToolchain {
+    llvmAs = "", opt = "", llc = "", llvmAr = "", llvmLink = "",
+    ld64Lld = "", ldLld = "", wasmLd = "", llvmStrip = "",
+    appleSdk = "", macosMinVer = "14.0",
+    linuxSysroot = "", linuxGlibcLibDir = "", linuxCrtDir = "", linuxGccLibDir = "", linuxDynLinker = "",
+    sanitizerRtDir = "/nonexistent/tky-sanitizer-rt"
+  }
+  let caughtMsg =
+    (
+      let _ = resolveSanitizerRuntimeFiles dt "x86_64-unknown-linux-gnu" SanitizeAddress
+      ""
+    ) |> catch
+      | IoError { message } -> message
+  @test.assertTrue (@str.contains caughtMsg "missing LLVM sanitizer runtime" && @str.contains caughtMsg "TKY_LLVM_SANITIZER_RT_DIR")

@@ -772,3 +772,190 @@ pub export fn tky_simd_store_slab(
     }
     return abi.tkyObj(&dst.hdr);
 }
+
+// ============================================================================
+// AtomicIntArray (C11 <stdatomic.h> parity backing for std/concurrent)
+// ============================================================================
+
+const TKY_ATOMIC_INT_ARRAY_MAX_LEN: i64 = 16777216;
+const TKY_ATOMIC_INT_ARRAY_MAGIC: i64 = 0x544B5941544D4152;
+
+const TkyAtomicIntArrayData = extern struct {
+    len: i64,
+    data: ?[*]u64,
+};
+
+fn tky_atomic_int_array_drop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
+    const o = obj orelse return;
+    if (o.kind != abi.TKY_OBJ_RECORD) return;
+    const b: *abi.TkyBox = @ptrCast(@alignCast(o));
+    const fields = b.fieldsConstPtr();
+    if (b.len != 2 or
+        fields[0].tag != abi.TKY_TAG_INT or
+        fields[1].tag != abi.TKY_TAG_INT or
+        fields[1].payload.i64_val != TKY_ATOMIC_INT_ARRAY_MAGIC)
+    {
+        return;
+    }
+    const raw_ptr = fields[0].payload.i64_val;
+    if (raw_ptr <= 0) return;
+    const st: *TkyAtomicIntArrayData = @ptrFromInt(@as(usize, @intCast(raw_ptr)));
+    if (st.data) |d| {
+        sys.free(@ptrCast(d));
+    }
+    sys.free(@ptrCast(st));
+}
+
+fn atomicIntArrayUnpack(handle: abi.TkyVal) ?*TkyAtomicIntArrayData {
+    if (handle.tag != abi.TKY_TAG_OBJ) return null;
+    const o = handle.payload.obj orelse return null;
+    if (o.kind != abi.TKY_OBJ_RECORD or o.tag != 0) return null;
+    const b: *const abi.TkyBox = @ptrCast(@alignCast(o));
+    const fields = b.fieldsConstPtr();
+    if (b.len != 2 or
+        fields[0].tag != abi.TKY_TAG_INT or
+        fields[1].tag != abi.TKY_TAG_INT or
+        fields[1].payload.i64_val != TKY_ATOMIC_INT_ARRAY_MAGIC)
+    {
+        return null;
+    }
+    const raw_ptr = fields[0].payload.i64_val;
+    if (raw_ptr <= 0) return null;
+    return @ptrFromInt(@as(usize, @intCast(raw_ptr)));
+}
+
+pub export fn tky_atomic_int_array_new(len_in: i64, init_val: i64) callconv(.c) abi.TkyVal {
+    const len: i64 = if (len_in < 0) 0 else if (len_in > TKY_ATOMIC_INT_ARRAY_MAX_LEN) TKY_ATOMIC_INT_ARRAY_MAX_LEN else len_in;
+    const raw_st = sys.malloc(@sizeOf(TkyAtomicIntArrayData)) orelse rc.tky_oom_abort("tky_atomic_int_array_new");
+    const st: *TkyAtomicIntArrayData = @ptrCast(@alignCast(raw_st));
+    st.len = len;
+    st.data = null;
+    if (len > 0) {
+        const count: usize = @intCast(len);
+        const raw_bytes = count * @sizeOf(u64);
+        const padded = (raw_bytes + 63) & ~@as(usize, 63);
+        const raw_data = allocAligned64(padded, "tky_atomic_int_array_new") orelse rc.tky_oom_abort("tky_atomic_int_array_new");
+        const data: [*]u64 = @ptrCast(@alignCast(raw_data));
+        const init_u64: u64 = @bitCast(init_val);
+        for (0..count) |i| {
+            data[i] = init_u64;
+        }
+        st.data = data;
+    }
+    const fields = [_]abi.TkyVal{
+        abi.tkyInt(@intCast(@intFromPtr(st))),
+        abi.tkyInt(TKY_ATOMIC_INT_ARRAY_MAGIC),
+    };
+    const obj = rc.tky_box_new_obj(abi.TKY_OBJ_RECORD, 0, 2, &fields);
+    obj.drop_fn = tky_atomic_int_array_drop;
+    rc.tky_promote_shared_obj(obj);
+    return abi.tkyObj(obj);
+}
+
+pub export fn tky_atomic_int_array_len(handle: abi.TkyVal) callconv(.c) i64 {
+    const st = atomicIntArrayUnpack(handle) orelse return 0;
+    return st.len;
+}
+
+pub export fn tky_atomic_int_array_load(handle: abi.TkyVal, idx: i64, ord: i64) callconv(.c) i64 {
+    const st = atomicIntArrayUnpack(handle) orelse return 0;
+    const data = st.data orelse return 0;
+    if (idx < 0 or idx >= st.len) return 0;
+    const ptr: *const u64 = &data[@intCast(idx)];
+    if (comptime is_wasm) return @bitCast(ptr.*);
+    const res: u64 = switch (ord) {
+        0 => @atomicLoad(u64, ptr, .monotonic),
+        1 => @atomicLoad(u64, ptr, .acquire),
+        else => @atomicLoad(u64, ptr, .seq_cst),
+    };
+    return @bitCast(res);
+}
+
+pub export fn tky_atomic_int_array_store(handle: abi.TkyVal, idx: i64, val: i64, ord: i64) callconv(.c) bool {
+    const st = atomicIntArrayUnpack(handle) orelse return false;
+    const data = st.data orelse return false;
+    if (idx < 0 or idx >= st.len) return false;
+    const ptr: *u64 = &data[@intCast(idx)];
+    const v: u64 = @bitCast(val);
+    if (comptime is_wasm) {
+        ptr.* = v;
+        return true;
+    }
+    switch (ord) {
+        0 => @atomicStore(u64, ptr, v, .monotonic),
+        2 => @atomicStore(u64, ptr, v, .release),
+        else => @atomicStore(u64, ptr, v, .seq_cst),
+    }
+    return true;
+}
+
+pub export fn tky_atomic_int_array_fetch_add(handle: abi.TkyVal, idx: i64, delta: i64, ord: i64) callconv(.c) i64 {
+    const st = atomicIntArrayUnpack(handle) orelse return 0;
+    const data = st.data orelse return 0;
+    if (idx < 0 or idx >= st.len) return 0;
+    const ptr: *u64 = &data[@intCast(idx)];
+    const d: u64 = @bitCast(delta);
+    if (comptime is_wasm) {
+        const prev = ptr.*;
+        ptr.* = prev +% d;
+        return @bitCast(prev);
+    }
+    const prev: u64 = switch (ord) {
+        0 => @atomicRmw(u64, ptr, .Add, d, .monotonic),
+        1 => @atomicRmw(u64, ptr, .Add, d, .acquire),
+        2 => @atomicRmw(u64, ptr, .Add, d, .release),
+        3 => @atomicRmw(u64, ptr, .Add, d, .acq_rel),
+        else => @atomicRmw(u64, ptr, .Add, d, .seq_cst),
+    };
+    return @bitCast(prev);
+}
+
+pub export fn tky_atomic_int_array_fetch_sub(handle: abi.TkyVal, idx: i64, delta: i64, ord: i64) callconv(.c) i64 {
+    const st = atomicIntArrayUnpack(handle) orelse return 0;
+    const data = st.data orelse return 0;
+    if (idx < 0 or idx >= st.len) return 0;
+    const ptr: *u64 = &data[@intCast(idx)];
+    const d: u64 = @bitCast(delta);
+    if (comptime is_wasm) {
+        const prev = ptr.*;
+        ptr.* = prev -% d;
+        return @bitCast(prev);
+    }
+    const prev: u64 = switch (ord) {
+        0 => @atomicRmw(u64, ptr, .Sub, d, .monotonic),
+        1 => @atomicRmw(u64, ptr, .Sub, d, .acquire),
+        2 => @atomicRmw(u64, ptr, .Sub, d, .release),
+        3 => @atomicRmw(u64, ptr, .Sub, d, .acq_rel),
+        else => @atomicRmw(u64, ptr, .Sub, d, .seq_cst),
+    };
+    return @bitCast(prev);
+}
+
+pub export fn tky_atomic_int_array_cas(
+    handle: abi.TkyVal,
+    idx: i64,
+    expected: i64,
+    desired: i64,
+    ord: i64,
+) callconv(.c) bool {
+    const st = atomicIntArrayUnpack(handle) orelse return false;
+    const data = st.data orelse return false;
+    if (idx < 0 or idx >= st.len) return false;
+    const ptr: *u64 = &data[@intCast(idx)];
+    const exp: u64 = @bitCast(expected);
+    const des: u64 = @bitCast(desired);
+    if (comptime is_wasm) {
+        if (ptr.* == exp) {
+            ptr.* = des;
+            return true;
+        }
+        return false;
+    }
+    return switch (ord) {
+        0 => @cmpxchgStrong(u64, ptr, exp, des, .monotonic, .monotonic) == null,
+        1 => @cmpxchgStrong(u64, ptr, exp, des, .acquire, .acquire) == null,
+        2 => @cmpxchgStrong(u64, ptr, exp, des, .release, .monotonic) == null,
+        3 => @cmpxchgStrong(u64, ptr, exp, des, .acq_rel, .acquire) == null,
+        else => @cmpxchgStrong(u64, ptr, exp, des, .seq_cst, .seq_cst) == null,
+    };
+}

@@ -144,6 +144,7 @@ let
     export TKY_LLVM_RT_BC="$TKY_NATIVE_LIB_DIR/libtky_rt.bc"
     export TKY_LLVM_WASM_RT_BC="$TKY_NATIVE_LIB_DIR/libtky_rt_wasm32.bc"
     export TKY_LLVM_BIN_DIR="${hermeticLlvm}/bin"
+    export TKY_LLVM_SANITIZER_RT_DIR="${hermeticLlvm.sanitizerRtDir}"
     export TKY_WASM_TOOLS="${wasm-tools}/bin/wasm-tools"
     export TKY_WAC="${wac-cli}/bin/wac"
     export TKY_WASMTIME="${wasmtime}/bin/wasmtime"
@@ -401,6 +402,7 @@ stdenv.mkDerivation {
         --set-default TKY_WASM_COMPONENT_MANIFEST "${wasmComponents}/manifest.sha256" \
         --set-default TKY_WASI_COMMAND_ADAPTER "${wasiCommandAdapter}" \
         --set-default TKY_LLVM_BIN_DIR "${hermeticLlvm}/bin" \
+        --set-default TKY_LLVM_SANITIZER_RT_DIR "${hermeticLlvm.sanitizerRtDir}" \
         --set-default TKY_FSLC "${fsl}/bin/fslc" \
         --prefix PATH : "$out/bin:${toolPath}" \
         --set-default TKY_STD_DIR "$share/std" \

@@ -26,6 +26,7 @@ let
       TKY_FSLC = "${pkgs.fsl}/bin/fslc";
       TKY_ROLLDOWN = "${js.rolldownCli}/bin/rolldown";
       TKY_LLVM_BIN_DIR = "${hermeticLlvm}/bin";
+      TKY_LLVM_SANITIZER_RT_DIR = hermeticLlvm.passthru.sanitizerRtDir;
       TKY_WASM_TOOLS = "${pkgs.wasm-tools}/bin/wasm-tools";
       TKY_WASMTIME = "${pkgs.wasmtime}/bin/wasmtime";
       TKY_WAC = "${pkgs.wac-cli}/bin/wac";
@@ -136,6 +137,7 @@ in
         "test"
         "test-tky"
         "test-rust"
+        "test-sanitizers"
         "ci"
         "ci-tky"
         "verify"

@@ -1,0 +1,267 @@
+-- Pure clang-free hermetic-llvm 23.1.8 sanitizer mode, validation,
+-- opt/llc pass selection, runtime library resolution, and cache isolation (@cli_driver).
+
+pub(all) type SanitizeMode =
+  | SanitizeNone
+  | SanitizeAddress
+  | SanitizeThread
+
+pub(all) record SanitizerRuntimeFiles {
+  rtDir : String,
+  preLibs : List String,
+  postLibs : List String
+}
+
+pub fn emptySanitizerRuntimeFiles : Unit -> SanitizerRuntimeFiles
+pub fn emptySanitizerRuntimeFiles () =
+  SanitizerRuntimeFiles { rtDir = "", preLibs = [], postLibs = [] }
+
+pub fn isSanitizeEnabled : SanitizeMode -> Bool
+pub fn isSanitizeEnabled mode =
+  match mode with
+    | SanitizeNone -> false
+    | _ -> true
+
+pub fn sanitizeModeName : SanitizeMode -> String
+pub fn sanitizeModeName mode =
+  match mode with
+    | SanitizeNone -> ""
+    | SanitizeAddress -> "address"
+    | SanitizeThread -> "thread"
+
+pub fn sanitizeModeTag : SanitizeMode -> String
+pub fn sanitizeModeTag mode =
+  match mode with
+    | SanitizeNone -> ""
+    | SanitizeAddress -> "asan"
+    | SanitizeThread -> "tsan"
+
+pub fn sanitizeCacheSuffix : SanitizeMode -> String
+pub fn sanitizeCacheSuffix mode =
+  match mode with
+    | SanitizeNone -> ""
+    | SanitizeAddress -> "|san=asan"
+    | SanitizeThread -> "|san=tsan"
+
+pub fn sanitizeBackendSuffix : SanitizeMode -> String
+pub fn sanitizeBackendSuffix mode =
+  match mode with
+    | SanitizeNone -> ""
+    | SanitizeAddress -> "-asan"
+    | SanitizeThread -> "-tsan"
+
+pub fn sanitizeObjDirName : SanitizeMode -> String
+pub fn sanitizeObjDirName mode =
+  match mode with
+    | SanitizeNone -> "objs"
+    | SanitizeAddress -> "objs_asan"
+    | SanitizeThread -> "objs_tsan"
+
+pub fn sanitizeBuildSubdir : SanitizeMode -> String
+pub fn sanitizeBuildSubdir mode =
+  match mode with
+    | SanitizeNone -> ""
+    | SanitizeAddress -> "san-asan"
+    | SanitizeThread -> "san-tsan"
+
+pub fn sanitizeOptForceAttrFlag : SanitizeMode -> String
+pub fn sanitizeOptForceAttrFlag mode =
+  match mode with
+    | SanitizeNone -> ""
+    | SanitizeAddress -> "--force-attribute=sanitize_address"
+    | SanitizeThread -> "--force-attribute=sanitize_thread"
+
+pub fn sanitizeOptPasses : SanitizeMode -> Bool -> String -> String
+pub fn sanitizeOptPasses mode isPreOptBitcode optLevel =
+  match mode with
+    | SanitizeNone -> optPassesSpec optLevel
+    | SanitizeAddress ->
+      if isPreOptBitcode || optLevel == "-O0" then "forceattrs,asan"
+      else optPassesSpec optLevel ++ ",forceattrs,asan"
+    | SanitizeThread ->
+      if isPreOptBitcode || optLevel == "-O0" then "forceattrs,tsan-module,function(tsan)"
+      else optPassesSpec optLevel ++ ",forceattrs,tsan-module,function(tsan)"
+
+fn parseSanitizeTokensLoop : List String -> Int -> Bool -> Bool -> Result (Bool, Bool) String
+fn parseSanitizeTokensLoop toks i hasAsan hasTsan =
+  if i < 0 || i >= @list.len toks then Ok (hasAsan, hasTsan)
+  else
+    let tok = @str.trim (@list.at toks i)
+    if @str.len tok == 0 then
+      Err "invalid --sanitize value ''; expected 'address' or 'thread'"
+    else if tok == "address" then
+      parseSanitizeTokensLoop toks (i + 1) true hasTsan
+    else if tok == "thread" then
+      parseSanitizeTokensLoop toks (i + 1) hasAsan true
+    else
+      Err ("unsupported --sanitize value '" ++ tok ++ "'; expected 'address' or 'thread'")
+
+fn parseSanitizeArrayLoop : Array String -> Int -> Int -> Bool -> Bool -> Result (Bool, Bool) String
+fn parseSanitizeArrayLoop values i n hasAsan hasTsan =
+  if i < 0 || i >= n || i >= @array.len values then Ok (hasAsan, hasTsan)
+  else
+    let raw = @array.at values i
+    let parts = @str.split raw ","
+    match parseSanitizeTokensLoop parts 0 hasAsan hasTsan with
+      | Err msg -> Err msg
+      | Ok pair ->
+        let (a, t) = pair
+        parseSanitizeArrayLoop values (i + 1) n a t
+
+pub fn parseSanitizeFlags : Array String -> Result SanitizeMode String
+pub fn parseSanitizeFlags values =
+  match parseSanitizeArrayLoop values 0 (@array.len values) false false with
+    | Err msg -> Err msg
+    | Ok pair ->
+      let (hasAsan, hasTsan) = pair
+      if hasAsan && hasTsan then
+        Err "--sanitize=address and --sanitize=thread are mutually exclusive"
+      else if hasAsan then
+        Ok SanitizeAddress
+      else if hasTsan then
+        Ok SanitizeThread
+      else
+        Ok SanitizeNone
+
+pub fn validateSanitizeForTarget : SanitizeMode -> String -> String -> Result Unit String
+pub fn validateSanitizeForTarget mode targetName triple =
+  if not (isSanitizeEnabled mode) then Ok ()
+  else
+    let name = sanitizeModeName mode
+    let t = @str.trim targetName
+    let tr = @str.trim triple
+    if t == "wasm-cm" || t == "wasm-jspi" || t == "web" || t == "webext" || t == "chrome-ext" || t == "ios" || t == "android" then
+      Err ("--sanitize=" ++ name ++ " is not supported for target '" ++ t ++ "' (native targets only)")
+    else if @str.len tr > 0 && (@str.startsWith tr "wasm32" || @str.startsWith tr "wasm64") then
+      Err ("--sanitize=" ++ name ++ " is not supported for target triple '" ++ tr ++ "' (native targets only)")
+    else if @str.len tr > 0 && @cache.isMuslTriple tr then
+      Err ("--sanitize=" ++ name ++ " is not supported for musl target triple '" ++ tr ++ "'")
+    else
+      Ok ()
+
+fn stripTrailingSlash : String -> String
+fn stripTrailingSlash path =
+  let n = @str.len path
+  if n > 1 && @str.endsWith path "/" then
+    stripTrailingSlash (@str.sliceClamped path 0 (n - 1))
+  else path
+
+pub fn resolveSanitizerRtDir : String -> String -> String with { Env }
+pub fn resolveSanitizerRtDir binDir _toolsDir =
+  let override = @str.trim (@env.getOr "TKY_LLVM_SANITIZER_RT_DIR" "")
+  let cleanBin = stripTrailingSlash (@str.trim binDir)
+  if @str.len override > 0 then override
+  else if @str.len cleanBin > 0 then
+    @cd_util.joinPath (@cd_util.dirNamePath cleanBin) "lib/sanitizers"
+  else ""
+
+fn linuxSanitizerArch : String -> Result String String
+fn linuxSanitizerArch triple =
+  if @str.startsWith triple "aarch64" || @str.startsWith triple "arm64" then Ok "aarch64"
+  else if @str.startsWith triple "x86_64" || @str.startsWith triple "amd64" then Ok "x86_64"
+  else Err ("unsupported Linux architecture for sanitizer runtime: " ++ triple)
+
+fn requireSanitizerFilesLoop : List String -> Int -> String -> Unit ! [IoError] with { Fs }
+fn requireSanitizerFilesLoop paths i modeName =
+  if i < 0 || i >= @list.len paths then ()
+  else
+    let p = @list.at paths i
+    if not (@fs.exists p) then
+      raise (IoError {
+        message = "missing LLVM sanitizer runtime for --sanitize=" ++ modeName ++ ": " ++ p ++ " (set TKY_LLVM_SANITIZER_RT_DIR)"
+      })
+    else
+      requireSanitizerFilesLoop paths (i + 1) modeName
+
+pub fn resolveSanitizerRuntimeFiles : LlvmDirectToolchain -> String -> SanitizeMode -> SanitizerRuntimeFiles ! [IoError] with { Fs }
+pub fn resolveSanitizerRuntimeFiles dt triple mode =
+  if not (isSanitizeEnabled mode) then emptySanitizerRuntimeFiles ()
+  else
+    let modeName = sanitizeModeName mode
+    let _ =
+      match validateSanitizeForTarget mode "native" triple with
+        | Ok _ -> ()
+        | Err msg -> raise (IoError { message = msg })
+    let rtDir = @str.trim dt.sanitizerRtDir
+    if @str.len rtDir == 0 then
+      raise (IoError {
+        message = "missing LLVM sanitizer runtime directory for --sanitize=" ++ modeName ++ " (set TKY_LLVM_SANITIZER_RT_DIR)"
+      })
+    else if @cache.isDarwinTriple triple then
+      let dylibName =
+        match mode with
+          | SanitizeAddress -> "libclang_rt.asan_osx_dynamic.dylib"
+          | SanitizeThread -> "libclang_rt.tsan_osx_dynamic.dylib"
+          | SanitizeNone -> ""
+      let dylibPath = @cd_util.joinPath rtDir dylibName
+      let _ = requireSanitizerFilesLoop [dylibPath] 0 modeName
+      SanitizerRuntimeFiles { rtDir = rtDir, preLibs = [], postLibs = [dylibPath] }
+    else if @cache.isLinuxTriple triple then
+      let arch =
+        match linuxSanitizerArch triple with
+          | Ok a -> a
+          | Err msg -> raise (IoError { message = msg })
+      match mode with
+        | SanitizeAddress ->
+          let asanStatic = @cd_util.joinPath rtDir ("libclang_rt.asan_static-" ++ arch ++ ".a")
+          let asanArchive = @cd_util.joinPath rtDir ("libclang_rt.asan-" ++ arch ++ ".a")
+          let asanSyms = @cd_util.joinPath rtDir ("libclang_rt.asan-" ++ arch ++ ".a.syms")
+          let asanPreinit = @cd_util.joinPath rtDir ("libclang_rt.asan-preinit-" ++ arch ++ ".a")
+          let _ = requireSanitizerFilesLoop [asanStatic, asanArchive, asanSyms, asanPreinit] 0 modeName
+          SanitizerRuntimeFiles {
+            rtDir = rtDir,
+            preLibs = [
+              "--whole-archive", asanStatic, "--no-whole-archive",
+              "--whole-archive", asanArchive, "--no-whole-archive",
+              "--dynamic-list=" ++ asanSyms,
+              asanPreinit
+            ],
+            postLibs = []
+          }
+        | SanitizeThread ->
+          let tsanArchive = @cd_util.joinPath rtDir ("libclang_rt.tsan-" ++ arch ++ ".a")
+          let tsanSyms = @cd_util.joinPath rtDir ("libclang_rt.tsan-" ++ arch ++ ".a.syms")
+          let _ = requireSanitizerFilesLoop [tsanArchive, tsanSyms] 0 modeName
+          SanitizerRuntimeFiles {
+            rtDir = rtDir,
+            preLibs = [
+              "--whole-archive", tsanArchive, "--no-whole-archive",
+              "--dynamic-list=" ++ tsanSyms
+            ],
+            postLibs = []
+          }
+        | SanitizeNone -> emptySanitizerRuntimeFiles ()
+    else
+      raise (IoError {
+        message = "--sanitize=" ++ modeName ++ " is not supported for target triple '" ++ triple ++ "'"
+      })
+
+pub fn sanitizerBitcodeCacheDir : String -> String -> String -> SanitizeMode -> String
+pub fn sanitizerBitcodeCacheDir globalV1 normTriple optLevel mode =
+  let optTag = if optLevel == "-O0" then "O0" else if optLevel == "-O1" then "O1" else if optLevel == "-O3" then "O3" else "O2"
+  let sub =
+    match mode with
+      | SanitizeAddress -> "sanitizer_objs_asan"
+      | SanitizeThread -> "sanitizer_objs_tsan"
+      | SanitizeNone -> "bridge_objs"
+  @cd_util.joinPath4 globalV1 sub (@pkg.sanitizeIdent normTriple) optTag
+
+pub fn tsanFiberHooksLlvmIr : Unit -> String
+pub fn tsanFiberHooksLlvmIr () =
+  "\n"
+    ++ "declare ptr @__tsan_create_fiber(i32)\n"
+    ++ "declare void @__tsan_destroy_fiber(ptr)\n"
+    ++ "declare ptr @__tsan_get_current_fiber()\n"
+    ++ "declare void @__tsan_switch_to_fiber(ptr, i32)\n"
+    ++ "@tky_tsan_create_fiber_hook = external global ptr\n"
+    ++ "@tky_tsan_destroy_fiber_hook = external global ptr\n"
+    ++ "@tky_tsan_get_current_fiber_hook = external global ptr\n"
+    ++ "@tky_tsan_switch_to_fiber_hook = external global ptr\n"
+    ++ "define internal void @tky_tsan_register_fiber_hooks() nounwind {\n"
+    ++ "  store ptr @__tsan_create_fiber, ptr @tky_tsan_create_fiber_hook, align 8\n"
+    ++ "  store ptr @__tsan_destroy_fiber, ptr @tky_tsan_destroy_fiber_hook, align 8\n"
+    ++ "  store ptr @__tsan_get_current_fiber, ptr @tky_tsan_get_current_fiber_hook, align 8\n"
+    ++ "  store ptr @__tsan_switch_to_fiber, ptr @tky_tsan_switch_to_fiber_hook, align 8\n"
+    ++ "  ret void\n"
+    ++ "}\n"
+    ++ "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @tky_tsan_register_fiber_hooks, ptr null }]\n"

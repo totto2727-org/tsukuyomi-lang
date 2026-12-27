@@ -26,7 +26,21 @@ const tsan = if (builtin.sanitize_thread) struct {
     extern "c" fn __tsan_switch_to_fiber(fiber: ?*anyopaque, flags: c_uint) void;
 } else struct {};
 
-const TsanFiberHandle = if (builtin.sanitize_thread) ?*anyopaque else void;
+pub const TsanCreateFiberFn = *const fn (c_uint) callconv(.c) ?*anyopaque;
+pub const TsanDestroyFiberFn = *const fn (?*anyopaque) callconv(.c) void;
+pub const TsanGetCurrentFiberFn = *const fn () callconv(.c) ?*anyopaque;
+pub const TsanSwitchToFiberFn = *const fn (?*anyopaque, c_uint) callconv(.c) void;
+
+pub export var tky_tsan_create_fiber_hook: ?TsanCreateFiberFn =
+    if (builtin.sanitize_thread) &tsan.__tsan_create_fiber else null;
+pub export var tky_tsan_destroy_fiber_hook: ?TsanDestroyFiberFn =
+    if (builtin.sanitize_thread) &tsan.__tsan_destroy_fiber else null;
+pub export var tky_tsan_get_current_fiber_hook: ?TsanGetCurrentFiberFn =
+    if (builtin.sanitize_thread) &tsan.__tsan_get_current_fiber else null;
+pub export var tky_tsan_switch_to_fiber_hook: ?TsanSwitchToFiberFn =
+    if (builtin.sanitize_thread) &tsan.__tsan_switch_to_fiber else null;
+
+const TsanFiberHandle = ?*anyopaque;
 
 const SIG_IGN: usize = 1;
 const MAX_WORKERS: usize = 128;
@@ -154,7 +168,7 @@ const TkyStackfulExt = struct {
     native_fn: ?NativeFiberFn = null,
     native_arg: ?*anyopaque = null,
     thunk: abi.TkyVal = .{},
-    tsan_fiber: TsanFiberHandle = if (builtin.sanitize_thread) null else {},
+    tsan_fiber: TsanFiberHandle = null,
 };
 
 // Compact fiber descriptor (<= 160 bytes on 64-bit).
@@ -224,7 +238,7 @@ const TkyWorker = struct {
     local_len: u32 = 0,
     stack_cache: [WORKER_STACK_CACHE_CAP]?*anyopaque = @splat(null),
     stack_cache_len: u32 = 0,
-    tsan_sched_fiber: TsanFiberHandle = if (builtin.sanitize_thread) null else {},
+    tsan_sched_fiber: TsanFiberHandle = null,
 };
 
 const TkyTimerItem = struct {
@@ -507,9 +521,9 @@ fn fiberUnref(f_opt: ?*TkyFiber) void {
             f.ext = null;
             rc.release(ext.thunk);
             ext.thunk = abi.tkyUnit();
-            if (builtin.sanitize_thread) {
+            if (tky_tsan_destroy_fiber_hook) |destroy_fn| {
                 if (ext.tsan_fiber) |tf| {
-                    tsan.__tsan_destroy_fiber(tf);
+                    destroy_fn(tf);
                     ext.tsan_fiber = null;
                 }
             }
@@ -967,8 +981,8 @@ fn allocStackfulExt(
         rc.tky_promote_shared_val(thunk);
         ext.thunk = rc.retain(thunk);
     }
-    if (builtin.sanitize_thread) {
-        ext.tsan_fiber = tsan.__tsan_create_fiber(0);
+    if (tky_tsan_create_fiber_hook) |create_fn| {
+        ext.tsan_fiber = create_fn(0);
     }
     initCpuCtx(&ext.cpu, f, mem, total_size);
     return ext;
@@ -1076,8 +1090,10 @@ noinline fn fiberYieldToSched(f: *TkyFiber, kind: ParkKind) void {
     const w = currentWorker().?;
     const ext = f.ext.?;
     f.park_kind = kind;
-    if (builtin.sanitize_thread) {
-        tsan.__tsan_switch_to_fiber(w.tsan_sched_fiber, 0);
+    if (tky_tsan_switch_to_fiber_hook) |switch_fn| {
+        if (w.tsan_sched_fiber) |sf| {
+            switch_fn(sf, 0);
+        }
     }
     tky_ctx_switch(&ext.cpu, &w.sched_ctx);
     f.ctx.worker_id = currentWorker().?.id;
@@ -1247,8 +1263,10 @@ fn promoteAndRunStackful(w: *TkyWorker, f: *TkyFiber) void {
     f.ctx._fuel_pad &= ~abi.TKY_CTX_FLAG_STACKLESS;
     f.park_kind = .none;
 
-    if (builtin.sanitize_thread) {
-        tsan.__tsan_switch_to_fiber(ext.tsan_fiber, 0);
+    if (tky_tsan_switch_to_fiber_hook) |switch_fn| {
+        if (ext.tsan_fiber) |tf| {
+            switch_fn(tf, 0);
+        }
     }
     tky_ctx_switch(&w.sched_ctx, &ext.cpu);
 }
@@ -1352,8 +1370,8 @@ fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     const w: *TkyWorker = @ptrCast(@alignCast(arg.?));
     const nw: usize = @intCast(@max(1, g_sched.num_workers));
     _ = std.c.pthread_setspecific(g_worker_key, @ptrCast(w));
-    if (builtin.sanitize_thread) {
-        w.tsan_sched_fiber = tsan.__tsan_get_current_fiber();
+    if (tky_tsan_get_current_fiber_hook) |get_fn| {
+        w.tsan_sched_fiber = get_fn();
     }
 
     while (true) {
@@ -1404,8 +1422,10 @@ fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
             f.park_kind = .none;
 
             const ext = f.ext.?;
-            if (builtin.sanitize_thread) {
-                tsan.__tsan_switch_to_fiber(ext.tsan_fiber, 0);
+            if (tky_tsan_switch_to_fiber_hook) |switch_fn| {
+                if (ext.tsan_fiber) |tf| {
+                    switch_fn(tf, 0);
+                }
             }
             tky_ctx_switch(&w.sched_ctx, &ext.cpu);
         }

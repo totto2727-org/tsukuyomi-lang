@@ -1,0 +1,260 @@
+-- E2E verification for pure hermetic-llvm --sanitize=address|thread:
+-- CLI mutual-exclusion/target rejection, missing-runtime fail-closed error,
+-- negative ASan heap-buffer-overflow detection, negative TSan data-race detection,
+-- and positive cache/output isolation with warm cache reuse.
+-- Uses llvm-as directly on inline LLVM IR fixtures (zero clang/cc/zig calls).
+
+fn sanE2eFindTkyBin : Unit -> String ! [IoError] with { Fs, Env, Proc }
+fn sanE2eFindTkyBin () =
+  let envBin = @str.trim (@env.getOr "TKY_BIN" "")
+  if @str.len envBin > 0 && @fs.exists envBin then envBin
+  else if @fs.exists "_build/bin/tky" then
+    let (_, pwdOut, _) = @proc.capture "pwd" ["-P"]
+    @str.trim pwdOut ++ "/_build/bin/tky"
+  else if @fs.exists "../../_build/bin/tky" then
+    let (_, pwdOut, _) = @proc.capture "sh" ["-c", "cd ../.. && pwd -P"]
+    @str.trim pwdOut ++ "/_build/bin/tky"
+  else
+    let (rc, out, _) = @proc.capture "sh" ["-c", "command -v tky"]
+    if rc == 0 && @str.len (@str.trim out) > 0 then @str.trim out
+    else raise (IoError { message = "cannot locate tky binary for sanitizer E2E tests" })
+
+fn sanE2eFindLlvmAs : Unit -> String ! [IoError] with { Fs, Env, Proc }
+fn sanE2eFindLlvmAs () =
+  let envAs = @str.trim (@env.getOr "TKY_LLVM_AS" "")
+  if @str.len envAs > 0 && @fs.exists envAs then envAs
+  else
+    let binDir = @str.trim (@env.getOr "TKY_LLVM_BIN_DIR" "")
+    if @str.len binDir > 0 && @fs.exists (binDir ++ "/llvm-as") then binDir ++ "/llvm-as"
+    else
+      let (rc, out, _) = @proc.capture "sh" ["-c", "command -v llvm-as"]
+      if rc == 0 && @str.len (@str.trim out) > 0 then @str.trim out
+      else raise (IoError { message = "cannot locate llvm-as for sanitizer E2E tests" })
+
+fn sanE2eHostHeader : Unit -> String ! [IoError] with { Proc }
+fn sanE2eHostHeader () =
+  let (_, osOut, _) = @proc.capture "uname" ["-s"]
+  let (_, archOut, _) = @proc.capture "uname" ["-m"]
+  let os = @str.trim osOut
+  let arch = @str.trim archOut
+  if os == "Darwin" then
+    if arch == "x86_64" then
+      "target datalayout = \"e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\ntarget triple = \"x86_64-apple-macosx14.0.0\"\n"
+    else
+      "target datalayout = \"e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32\"\ntarget triple = \"arm64-apple-macosx14.0.0\"\n"
+  else if arch == "aarch64" || arch == "arm64" then
+    "target datalayout = \"e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32\"\ntarget triple = \"aarch64-unknown-linux-gnu\"\n"
+  else
+    "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\ntarget triple = \"x86_64-unknown-linux-gnu\"\n"
+
+fn sanE2eAssembleBc : String -> String -> String -> String -> Unit ! [IoError] with { Fs, Proc }
+fn sanE2eAssembleBc llvmAs tmpDir stem irBody =
+  let llPath = tmpDir ++ "/" ++ stem ++ ".ll"
+  let bcPath = tmpDir ++ "/" ++ stem ++ ".bc"
+  let _ = @fs.writeFile llPath irBody
+  let (rc, _, err) = @proc.capture llvmAs ["-o", bcPath, llPath]
+  if rc != 0 then raise (IoError { message = "llvm-as failed on " ++ stem ++ ": " ++ err }) else ()
+
+fn sanE2ePushAll : MutableArray String -> List String -> Int -> Unit with { Mut }
+fn sanE2ePushAll dst src i =
+  if i < 0 || i >= @list.len src then ()
+  else
+    let _ = @mutableArray.push dst (@list.at src i)
+    sanE2ePushAll dst src (i + 1)
+
+fn sanE2eWithCacheEnv : String -> List String -> (Int, String, String) ! [IoError] with { Proc }
+fn sanE2eWithCacheEnv cacheDir args =
+  let full = @mut.withLocalMut (\() ->
+    let out = @mutableArray.fromList ["TKY_CACHE_DIR=" ++ cacheDir]
+    let _ = sanE2ePushAll out args 0
+    @mutableArray.toList out)
+  @proc.capture "/usr/bin/env" full
+
+fn sanE2eRunWithEnv : List String -> (Int, String, String) ! [IoError] with { Proc }
+fn sanE2eRunWithEnv envAndCmd =
+  @proc.capture "/usr/bin/env" envAndCmd
+
+fn sanE2eCleanup : String -> Unit with { Fs }
+fn sanE2eCleanup dir =
+  (@fs.removeAll dir) |> catch | IoError { message = _ } -> ()
+
+test "sanitizer E2E rejects incompatible CLI flags and missing runtime directory" =
+  let ok =
+    (
+      let tkyBin = sanE2eFindTkyBin ()
+      let tmp = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-san-cli-e2e-XXXXXX")
+      let res =
+        (
+          let _ = @fs.writeFile (tmp ++ "/tky.mod") "module \"san_cli\"\nversion \"0.1.0\"\n"
+          let _ = @fs.writeFile (tmp ++ "/tky.pkg") "is_main true\n"
+          let _ = @fs.writeFile (tmp ++ "/main.tky") "pub fn main () = ()\n"
+          let (rc1, out1, err1) = @proc.capture tkyBin ["test", "--no-sync", "--sanitize=address", "--sanitize=thread", tmp]
+          let _ = @test.assertTrue (rc1 != 0)
+          let _ = @test.assertTrue (@str.contains (out1 ++ err1) "mutually exclusive")
+          let (rc2, out2, err2) = @proc.capture tkyBin ["test", "--no-sync", "--target", "wasm-cm", "--sanitize=address", tmp]
+          let _ = @test.assertTrue (rc2 != 0)
+          let _ = @test.assertTrue (@str.contains (out2 ++ err2) "wasm-cm")
+          let (rc3, out3, err3) = sanE2eRunWithEnv [
+            "TKY_CACHE_DIR=" ++ tmp ++ "/cache",
+            "TKY_LLVM_SANITIZER_RT_DIR=/nonexistent-tky-sanitizer-rt",
+            tkyBin, "build", "--sanitize=address", tmp
+          ]
+          let _ = @test.assertTrue (rc3 != 0)
+          let _ = @test.assertTrue (@str.contains (out3 ++ err3) "missing LLVM sanitizer runtime")
+          true
+        ) |> catch
+          | IoError { message } ->
+            let _ = sanE2eCleanup tmp
+            raise (IoError { message = message })
+      let _ = sanE2eCleanup tmp
+      res
+    ) |> catch
+      | IoError { message } ->
+        let _ = @test.fail message
+        false
+  @test.assertTrue ok
+
+test "sanitizer E2E detects heap-buffer-overflow under --sanitize=address" =
+  let ok =
+    (
+      let tkyBin = sanE2eFindTkyBin ()
+      let llvmAs = sanE2eFindLlvmAs ()
+      let hdr = sanE2eHostHeader ()
+      let tmp = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-san-asan-neg-XXXXXX")
+      let res =
+        (
+          let oobIr =
+            hdr
+              ++ "declare ptr @malloc(i64)\n"
+              ++ "declare void @free(ptr)\n"
+              ++ "define i64 @tky_san_test_heap_oob() {\n"
+              ++ "  %p = call ptr @malloc(i64 16)\n"
+              ++ "  %oob = getelementptr i8, ptr %p, i64 24\n"
+              ++ "  store i8 7, ptr %oob, align 1\n"
+              ++ "  call void @free(ptr %p)\n"
+              ++ "  ret i64 0\n"
+              ++ "}\n"
+          let _ = sanE2eAssembleBc llvmAs tmp "oob" oobIr
+          let _ = @fs.writeFile (tmp ++ "/tky.mod") "module \"san_asan_neg\"\nversion \"0.1.0\"\n"
+          let _ = @fs.writeFile (tmp ++ "/tky.pkg") "is_main false\nnative_libs [\"oob.bc\"]\n"
+          let _ = @fs.writeFile (tmp ++ "/main.tky") "foreign c pure \"tky_san_test_heap_oob\" fn triggerOob : Unit -> Int\npub fn runOob : Unit -> Int\npub fn runOob () = triggerOob ()\n"
+          let _ = @fs.writeFile (tmp ++ "/main_wbtest.tky") "test \"detects heap buffer overflow\" =\n  let _ = runOob ()\n  @test.assertTrue true\n"
+          let (rc, out, err) = sanE2eWithCacheEnv (tmp ++ "/cache") [tkyBin, "test", "--no-sync", "--sanitize=address", tmp]
+          let combined = out ++ "\n" ++ err
+          let _ = @test.assertTrue (rc != 0)
+          let _ = @test.assertTrue (@str.contains combined "AddressSanitizer")
+          let _ = @test.assertTrue (@str.contains combined "heap-buffer-overflow")
+          true
+        ) |> catch
+          | IoError { message } ->
+            let _ = sanE2eCleanup tmp
+            raise (IoError { message = message })
+      let _ = sanE2eCleanup tmp
+      res
+    ) |> catch
+      | IoError { message } ->
+        let _ = @test.fail message
+        false
+  @test.assertTrue ok
+
+test "sanitizer E2E detects data race under --sanitize=thread" =
+  let ok =
+    (
+      let tkyBin = sanE2eFindTkyBin ()
+      let llvmAs = sanE2eFindLlvmAs ()
+      let hdr = sanE2eHostHeader ()
+      let tmp = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-san-tsan-neg-XXXXXX")
+      let res =
+        (
+          let raceIr =
+            hdr
+              ++ "@tky_san_race_g = global i64 0, align 8\n"
+              ++ "declare i32 @pthread_create(ptr, ptr, ptr, ptr)\n"
+              ++ "declare i32 @pthread_join(i64, ptr)\n"
+              ++ "define ptr @tky_san_race_worker(ptr %arg) {\n"
+              ++ "  %v = load i64, ptr @tky_san_race_g, align 8\n"
+              ++ "  %v1 = add i64 %v, 1\n"
+              ++ "  store i64 %v1, ptr @tky_san_race_g, align 8\n"
+              ++ "  ret ptr null\n"
+              ++ "}\n"
+              ++ "define i64 @tky_san_test_data_race() {\n"
+              ++ "  %t1 = alloca i64, align 8\n"
+              ++ "  %t2 = alloca i64, align 8\n"
+              ++ "  call i32 @pthread_create(ptr %t1, ptr null, ptr @tky_san_race_worker, ptr null)\n"
+              ++ "  call i32 @pthread_create(ptr %t2, ptr null, ptr @tky_san_race_worker, ptr null)\n"
+              ++ "  %id1 = load i64, ptr %t1, align 8\n"
+              ++ "  %id2 = load i64, ptr %t2, align 8\n"
+              ++ "  call i32 @pthread_join(i64 %id1, ptr null)\n"
+              ++ "  call i32 @pthread_join(i64 %id2, ptr null)\n"
+              ++ "  ret i64 0\n"
+              ++ "}\n"
+          let _ = sanE2eAssembleBc llvmAs tmp "race" raceIr
+          let _ = @fs.writeFile (tmp ++ "/tky.mod") "module \"san_tsan_neg\"\nversion \"0.1.0\"\n"
+          let _ = @fs.writeFile (tmp ++ "/tky.pkg") "is_main false\nnative_libs [\"race.bc\"]\n"
+          let _ = @fs.writeFile (tmp ++ "/main.tky") "foreign c pure \"tky_san_test_data_race\" fn triggerRace : Unit -> Int\npub fn runRace : Unit -> Int\npub fn runRace () = triggerRace ()\n"
+          let _ = @fs.writeFile (tmp ++ "/main_wbtest.tky") "test \"detects data race\" =\n  let _ = runRace ()\n  @test.assertTrue true\n"
+          let (rc, out, err) = sanE2eWithCacheEnv (tmp ++ "/cache") [tkyBin, "test", "--no-sync", "--sanitize=thread", tmp]
+          let combined = out ++ "\n" ++ err
+          let _ = @test.assertTrue (rc != 0)
+          let _ = @test.assertTrue (@str.contains combined "ThreadSanitizer")
+          let _ = @test.assertTrue (@str.contains combined "data race")
+          true
+        ) |> catch
+          | IoError { message } ->
+            let _ = sanE2eCleanup tmp
+            raise (IoError { message = message })
+      let _ = sanE2eCleanup tmp
+      res
+    ) |> catch
+      | IoError { message } ->
+        let _ = @test.fail message
+        false
+  @test.assertTrue ok
+
+test "sanitizer E2E keeps normal, ASan, and TSan caches and outputs strictly isolated" =
+  let ok =
+    (
+      let tkyBin = sanE2eFindTkyBin ()
+      let tmp = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-san-iso-XXXXXX")
+      let cacheDir = tmp ++ "/cache"
+      let res =
+        (
+          let _ = @fs.writeFile (tmp ++ "/tky.mod") "module \"san_iso\"\nversion \"0.1.0\"\n"
+          let _ = @fs.writeFile (tmp ++ "/tky.pkg") "is_main false\n"
+          let _ = @fs.writeFile (tmp ++ "/main.tky") "pub fn fib : Int -> Int\npub fn fib n = if n <= 1 then n else fib (n - 1) + fib (n - 2)\n"
+          let _ = @fs.writeFile (tmp ++ "/main_wbtest.tky") "test \"clean fib under sanitizers\" =\n  @test.assertEq (fib 10) 55\n"
+          let (rc0, _, err0) = sanE2eWithCacheEnv cacheDir [tkyBin, "test", "--no-sync", tmp]
+          let _ = @test.assertEq rc0 0
+          let _ = @test.assertTrue (not (@str.contains err0 "PERCEUS RC LEAK"))
+          let _ = @test.assertTrue (@fs.isDir (cacheDir ++ "/v1/objs"))
+          let _ = @test.assertTrue (@fs.isDir (cacheDir ++ "/v1/bridge_objs"))
+          let (rc1, _, err1) = sanE2eWithCacheEnv cacheDir [tkyBin, "test", "--no-sync", "--sanitize=address", tmp]
+          let _ = @test.assertEq rc1 0
+          let _ = @test.assertTrue (not (@str.contains err1 "PERCEUS RC LEAK"))
+          let _ = @test.assertTrue (@fs.isDir (cacheDir ++ "/v1/objs_asan"))
+          let _ = @test.assertTrue (@fs.isDir (cacheDir ++ "/v1/sanitizer_objs_asan"))
+          let _ = @test.assertTrue (@fs.isDir (tmp ++ "/_build/san-asan"))
+          let (rc1b, _, err1b) = sanE2eWithCacheEnv cacheDir [tkyBin, "test", "--no-sync", "--sanitize=address", tmp]
+          let _ = @test.assertEq rc1b 0
+          let _ = @test.assertTrue (not (@str.contains err1b "PERCEUS RC LEAK"))
+          let (rc2, _, err2) = sanE2eWithCacheEnv cacheDir [tkyBin, "test", "--no-sync", "--sanitize=thread", tmp]
+          let _ = @test.assertEq rc2 0
+          let _ = @test.assertTrue (not (@str.contains err2 "PERCEUS RC LEAK"))
+          let _ = @test.assertTrue (@fs.isDir (cacheDir ++ "/v1/objs_tsan"))
+          let _ = @test.assertTrue (@fs.isDir (cacheDir ++ "/v1/sanitizer_objs_tsan"))
+          let _ = @test.assertTrue (@fs.isDir (tmp ++ "/_build/san-tsan"))
+          let (rc3, _, err3) = sanE2eWithCacheEnv cacheDir [tkyBin, "test", "--no-sync", tmp]
+          let _ = @test.assertEq rc3 0
+          let _ = @test.assertTrue (not (@str.contains err3 "PERCEUS RC LEAK"))
+          true
+        ) |> catch
+          | IoError { message } ->
+            let _ = sanE2eCleanup tmp
+            raise (IoError { message = message })
+      let _ = sanE2eCleanup tmp
+      res
+    ) |> catch
+      | IoError { message } ->
+        let _ = @test.fail message
+        false
+  @test.assertTrue ok

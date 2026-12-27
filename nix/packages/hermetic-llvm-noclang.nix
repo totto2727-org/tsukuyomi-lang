@@ -207,6 +207,50 @@ let
         "${glibc}/lib/ld-linux-x86-64.so.2"
     else
       "";
+  linuxSanArch = if stdenvNoCC.hostPlatform.isAarch64 then "aarch64" else "x86_64";
+  linuxSanitizerFiles = [
+    "libclang_rt.asan-${linuxSanArch}.a"
+    "libclang_rt.asan-${linuxSanArch}.a.syms"
+    "libclang_rt.asan-preinit-${linuxSanArch}.a"
+    "libclang_rt.asan_static-${linuxSanArch}.a"
+    "libclang_rt.tsan-${linuxSanArch}.a"
+    "libclang_rt.tsan-${linuxSanArch}.a.syms"
+  ];
+  darwinSanitizerFiles = [
+    "libclang_rt.asan_osx_dynamic.dylib"
+    "libclang_rt.tsan_osx_dynamic.dylib"
+  ];
+  linuxSanitizerRtDrv =
+    if isLinux then
+      let
+        srcSanDir = "${llvmPackages_23.compiler-rt}/lib/linux";
+      in
+      stdenvNoCC.mkDerivation {
+        pname = "tsukuyomi-linux-sanitizer-rt";
+        version = llvmPackages_23.compiler-rt.version;
+        dontUnpack = true;
+        dontConfigure = true;
+        dontBuild = true;
+        dontFixup = true;
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out/lib"
+          ${lib.concatMapStringsSep "\n" (f: ''
+            test -f "${srcSanDir}/${f}" || { echo "missing sanitizer runtime: ${srcSanDir}/${f}" >&2; exit 1; }
+            cp "${srcSanDir}/${f}" "$out/lib/${f}"
+          '') linuxSanitizerFiles}
+          runHook postInstall
+        '';
+      }
+    else
+      null;
+  sanitizerRtDir =
+    if isDarwin then
+      "${llvmPackages_23.compiler-rt}/lib"
+    else if linuxSanitizerRtDrv != null then
+      "${linuxSanitizerRtDrv}/lib"
+    else
+      "";
 in
 stdenvNoCC.mkDerivation {
   pname = "hermetic-llvm-noclang";
@@ -243,6 +287,16 @@ stdenvNoCC.mkDerivation {
       ln -s "${resolvedIrTools}/bin/$tool" "$out/bin/$tool"
     done
 
+    # Link clang-free, python3-free ASan/TSan runtime libraries.
+    mkdir -p "$out/lib/sanitizers"
+    ${lib.concatMapStringsSep "\n" (f: ''
+      test -e "${sanitizerRtDir}/${f}" || {
+        echo "hermetic-llvm-noclang: missing sanitizer runtime '${sanitizerRtDir}/${f}'" >&2
+        exit 1
+      }
+      ln -s "${sanitizerRtDir}/${f}" "$out/lib/sanitizers/${f}"
+    '') (if isDarwin then darwinSanitizerFiles else linuxSanitizerFiles)}
+
     # Self-check: strictly clang-free and every required tool responds to --version.
     for forbidden in clang clang++ cc c++; do
       if [ -e "$out/bin/$forbidden" ]; then
@@ -266,6 +320,7 @@ stdenvNoCC.mkDerivation {
       gccCrtDir
       gccLibDir
       dynamicLinker
+      sanitizerRtDir
       ;
     irTools = resolvedIrTools;
     llvmVersion = sources.llvmVersion;

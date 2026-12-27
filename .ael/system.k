@@ -719,6 +719,7 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("toolchain/compiler/codegen_llvm/llvm_simd.tky", "LLVM IR native vector SIMD emission"),
         impl.file("toolchain/compiler/cli_driver/build_llvm.tky", "Native and Wasm32 LLVM IR build pipeline, .bc assembly, and ThinLTO cache"),
         impl.file("toolchain/compiler/cli_driver/llvm_tools.tky", "Policy-neutral clang-free hermetic-llvm 23.1.8 tool resolution and executors"),
+        impl.file("toolchain/compiler/cli_driver/sanitizer.tky", "Pure clang-free LLVM sanitizer mode validation, pass selection, runtime lookup, and cache isolation"),
         impl.file("toolchain/compiler/cli_driver_util/path_util.tky", "Shared CLI path joining, toolchain discovery, cleanup, and LPT ordering"),
         impl.file("toolchain/compiler/cli_driver_frontend/incremental_frontend.tky", "Incremental wave-parallel frontend and MIR cache reuse"),
         impl.file("toolchain/compiler/cli_driver_foreign/foreign_live.tky", "Live native/foreign link library and flag resolution"),
