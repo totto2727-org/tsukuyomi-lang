@@ -1,0 +1,776 @@
+-- General counted self-tail loop analysis for LLVM IR strip-mining and
+-- speculative preheader fast-path versioning (@codegen_llvm_rt).
+
+pub(all) record LoopArrGuardL {
+  paramIdx : Int,
+  suffix : String,
+  isPush : Bool,
+  minOff : Int,
+  maxOff : Int,
+  isMut : Bool
+}
+
+pub(all) type LoopInvExprL =
+  | InvConst Int
+  | InvParam Int
+  | InvParamAdd Int Int
+
+pub(all) record LoopSkipIfGuardL {
+  condLocal : Int,
+  invExprs : List LoopInvExprL
+}
+
+pub(all) record CountedLoopPlanL {
+  idxParam : Int,
+  hiParam : Int,
+  baseBody : List @mir.MirStmt,
+  baseRet : Int,
+  loopBody : List @mir.MirStmt,
+  tailArgs : List Int,
+  arrGuards : List LoopArrGuardL,
+  skipIfGuards : List LoopSkipIfGuardL
+}
+
+fn lpBorrowedParamAt : List Int -> Int -> Int
+fn lpBorrowedParamAt bp localId =
+  if localId >= 0 && localId < @list.len bp then @list.at bp localId else (-1)
+
+fn lpParamTyAt : List @mir.MirValTy -> Int -> @mir.MirValTy
+fn lpParamTyAt ptys idx =
+  if idx >= 0 && idx < @list.len ptys then @list.at ptys idx else @mir.MvVal
+
+fn lpIsIntTy : @mir.MirValTy -> Bool
+fn lpIsIntTy vt =
+  match vt with
+    | @mir.MvInt -> true
+    | _ -> false
+
+fn lpIsObjTy : @mir.MirValTy -> Bool
+fn lpIsObjTy vt =
+  match vt with
+    | @mir.MvObj -> true
+    | _ -> false
+
+fn lpParseInt : String -> Int
+fn lpParseInt s = @str.parseIntOr s 0
+
+fn lpSliceList : List @mir.MirStmt -> Int -> Int -> MutableArray @mir.MirStmt -> List @mir.MirStmt with { Mut }
+fn lpSliceList stmts i hi out =
+  if i < 0 || i >= hi || i >= @list.len stmts then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@list.at stmts i)
+    lpSliceList stmts (i + 1) hi out
+
+fn lpStmtsNoCall : List @mir.MirStmt -> Int -> Int -> Bool
+fn lpStmtsNoCall stmts i n =
+  if i < 0 || i >= n || i >= @list.len stmts then true
+  else
+    let ok =
+      match @list.at stmts i with
+        | @mir.MCallDirect _ _ _ _ -> false
+        | @mir.MCallClosure _ _ _ _ -> false
+        | @mir.MCallForeign _ _ _ _ -> false
+        | @mir.MCallForeignTs _ _ _ _ _ -> false
+        | @mir.MCallForeignSwift _ _ _ _ _ -> false
+        | @mir.MCallForeignKotlin _ _ _ _ _ -> false
+        | @mir.MCallForeignWasm _ _ _ _ -> false
+        | @mir.MRaise _ -> false
+        | @mir.MCatch _ _ _ _ _ -> false
+        | @mir.MWithLayerEnv _ _ _ _ -> false
+        | @mir.MStripMinedLoop _ _ _ _ _ _ -> false
+        | @mir.MIf _ tb eb _ _ _ ->
+          lpStmtsNoCall tb 0 (@list.len tb) && lpStmtsNoCall eb 0 (@list.len eb)
+        | @mir.MMatch _ arms _ -> lpMatchNoCall arms 0 (@list.len arms)
+        | _ -> true
+    if ok then lpStmtsNoCall stmts (i + 1) n else false
+
+fn lpMatchNoCall : List @mir.MirMatchArm -> Int -> Int -> Bool
+fn lpMatchNoCall arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then true
+  else
+    let b = (@list.at arms i).body
+    if lpStmtsNoCall b 0 (@list.len b) then lpMatchNoCall arms (i + 1) n else false
+
+fn lpIsSafeLoopBuiltin : String -> Bool
+fn lpIsSafeLoopBuiltin name =
+  let (fop, fsuf) = @mir_facts.splitFlatArrayBuiltin name
+  if @str.len fop > 0 && @str.len fsuf > 0 then
+    fop == "array.getOr" || fop == "array.unsafeGet" ||
+    fop == "mutableArray.getOr" || fop == "mutableArray.unsafeGet" ||
+    fop == "mutableArray.setVoid" || fop == "mutableArray.unsafeSet" ||
+    fop == "mutableArray.push"
+  else
+    @str.startsWith name "int." || @str.startsWith name "float." ||
+    @str.startsWith name "f32." || @str.startsWith name "f64." ||
+    @str.startsWith name "i8." || @str.startsWith name "i16." ||
+    @str.startsWith name "i32." || @str.startsWith name "i64." ||
+    @str.startsWith name "u8." || @str.startsWith name "u16." ||
+    @str.startsWith name "u32." || @str.startsWith name "u64." ||
+    @str.startsWith name "bool."
+
+fn lpStmtsLeafSafe : List @mir.MirStmt -> Int -> Int -> Bool
+fn lpStmtsLeafSafe stmts i n =
+  if i < 0 || i >= n || i >= @list.len stmts then true
+  else
+    let ok =
+      match @list.at stmts i with
+        | @mir.MCallDirect _ _ _ _ -> false
+        | @mir.MCallClosure _ _ _ _ -> false
+        | @mir.MCallForeign _ _ _ _ -> false
+        | @mir.MCallForeignTs _ _ _ _ _ -> false
+        | @mir.MCallForeignSwift _ _ _ _ _ -> false
+        | @mir.MCallForeignKotlin _ _ _ _ _ -> false
+        | @mir.MCallForeignWasm _ _ _ _ -> false
+        | @mir.MRaise _ -> false
+        | @mir.MCatch _ _ _ _ _ -> false
+        | @mir.MWithLayerEnv _ _ _ _ -> false
+        | @mir.MStripMinedLoop _ _ _ _ _ _ -> false
+        | @mir.MCallBuiltin _ nm _ _ -> lpIsSafeLoopBuiltin nm
+        | @mir.MCallBuiltinUnchecked _ nm _ _ -> lpIsSafeLoopBuiltin nm
+        | @mir.MIf _ tb eb _ _ _ ->
+          lpStmtsLeafSafe tb 0 (@list.len tb) && lpStmtsLeafSafe eb 0 (@list.len eb)
+        | @mir.MMatch _ arms _ -> lpMatchLeafSafe arms 0 (@list.len arms)
+        | _ -> true
+    if ok then lpStmtsLeafSafe stmts (i + 1) n else false
+
+fn lpMatchLeafSafe : List @mir.MirMatchArm -> Int -> Int -> Bool
+fn lpMatchLeafSafe arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then true
+  else
+    let b = (@list.at arms i).body
+    if lpStmtsLeafSafe b 0 (@list.len b) then lpMatchLeafSafe arms (i + 1) n else false
+
+fn lpEncodeInv : LoopInvExprL -> String
+fn lpEncodeInv e =
+  match e with
+    | InvConst k -> "c:" ++ @int.toString k
+    | InvParam p -> "p:" ++ @int.toString p
+    | InvParamAdd p k -> "a:" ++ @int.toString p ++ ":" ++ @int.toString k
+
+fn lpDecodeInv : String -> Option LoopInvExprL
+fn lpDecodeInv s =
+  if @str.len s >= 2 && @str.startsWith s "c:" then Some (InvConst (lpParseInt (@str.sliceAt s 2 (@str.len s))))
+  else if @str.len s >= 2 && @str.startsWith s "p:" then Some (InvParam (lpParseInt (@str.sliceAt s 2 (@str.len s))))
+  else if @str.len s >= 2 && @str.startsWith s "a:" then
+    let parts = @str.split (@str.sliceAt s 2 (@str.len s)) ":"
+    if @list.len parts == 2 then
+      Some (InvParamAdd (lpParseInt (@list.at parts 0)) (lpParseInt (@list.at parts 1)))
+    else None
+  else None
+
+fn lpAddInv : LoopInvExprL -> Int -> Option LoopInvExprL
+fn lpAddInv e k =
+  match e with
+    | InvConst v -> Some (InvConst (v + k))
+    | InvParam p -> Some (InvParamAdd p k)
+    | InvParamAdd p v -> Some (InvParamAdd p (v + k))
+
+fn lpSubInv : LoopInvExprL -> Int -> Option LoopInvExprL
+fn lpSubInv e k = lpAddInv e (0 - k)
+
+fn lpStmtDefLocal : @mir.MirStmt -> Int
+fn lpStmtDefLocal s =
+  match s with
+    | @mir.MAssignCopy d _ -> d
+    | @mir.MConstInt d _ -> d
+    | @mir.MConstBool d _ -> d
+    | @mir.MConstNum d _ _ -> d
+    | @mir.MConstUnit d -> d
+    | @mir.MConstStr d _ -> d
+    | @mir.MBinary d _ _ _ -> d
+    | @mir.MBinarySafe d _ _ _ -> d
+    | @mir.MUnary d _ _ -> d
+    | @mir.MNumUnary d _ _ _ -> d
+    | @mir.MNumBinary d _ _ _ _ -> d
+    | @mir.MNumCast d _ _ _ -> d
+    | @mir.MCallBuiltin d _ _ _ -> d
+    | @mir.MCallBuiltinUnchecked d _ _ _ -> d
+    | @mir.MIf _ _ _ d _ _ -> d
+    | @mir.MMatch _ _ d -> d
+    | _ -> (-1)
+
+fn lpKillLocal : MutableMap String Int -> MutableMap String String -> MutableMap String String -> MutableMap String Int -> Int -> Unit with { Mut }
+fn lpKillLocal affMap invMap eqIdxMap arrAlias d =
+  if d < 0 then ()
+  else
+    let k = @int.toString d
+    let _ = if @mutableMap.has affMap k then @mutableMap.set affMap k 9999 else ()
+    let _ = if @mutableMap.has invMap k then @mutableMap.set invMap k "" else ()
+    let _ = if @mutableMap.has eqIdxMap k then @mutableMap.set eqIdxMap k "" else ()
+    if @mutableMap.has arrAlias k then @mutableMap.set arrAlias k (-1) else ()
+
+fn lpTryMatchEqInv : MutableMap String Int -> MutableMap String String -> Int -> Int -> Option LoopInvExprL with { Mut }
+fn lpTryMatchEqInv affMap invMap l r =
+  let lk = @int.toString l
+  let rk = @int.toString r
+  let lOff = @mutableMap.getOr affMap lk 9999
+  let rOff = @mutableMap.getOr affMap rk 9999
+  if lOff == 0 && @mutableMap.has invMap rk then lpDecodeInv (@mutableMap.getOr invMap rk "")
+  else if rOff == 0 && @mutableMap.has invMap lk then lpDecodeInv (@mutableMap.getOr invMap lk "")
+  else None
+
+fn lpTrackFactsStmt :
+  @mir.MirStmt -> Int -> List Int -> List Int -> List @mir.MirValTy ->
+  MutableMap String Int -> MutableMap String String -> MutableMap String String -> MutableMap String Int ->
+  Unit with { Mut }
+fn lpTrackFactsStmt s idxParam tailArgs bp ptys affMap invMap eqIdxMap arrAlias =
+  let d = lpStmtDefLocal s
+  let _ = lpKillLocal affMap invMap eqIdxMap arrAlias d
+  match s with
+    | @mir.MAssignCopy dst place ->
+      let dk = @int.toString dst
+      match place with
+        | @mir.PParam p ->
+          if p == idxParam then
+            let _ = @mutableMap.set affMap dk 0
+            if lpIsIntTy (lpParamTyAt ptys p) then () else ()
+          else
+            let _ =
+              if lpIsIntTy (lpParamTyAt ptys p) then
+                @mutableMap.set invMap dk (lpEncodeInv (InvParam p))
+              else ()
+            if lpIsObjTy (lpParamTyAt ptys p) then
+              @mutableMap.set arrAlias dk p
+            else ()
+        | @mir.PLocal src ->
+          let sk = @int.toString src
+          let off = @mutableMap.getOr affMap sk 9999
+          let _ = if off >= -4 && off <= 4 then @mutableMap.set affMap dk off else ()
+          let iv = @mutableMap.getOr invMap sk ""
+          let _ = if @str.len iv > 0 then @mutableMap.set invMap dk iv else ()
+          let ev = @mutableMap.getOr eqIdxMap sk ""
+          let _ = if @str.len ev > 0 then @mutableMap.set eqIdxMap dk ev else ()
+          let ap = @mutableMap.getOr arrAlias sk (-1)
+          if ap >= 0 then @mutableMap.set arrAlias dk ap else ()
+        | _ -> ()
+    | @mir.MConstInt dst v ->
+      @mutableMap.set invMap (@int.toString dst) (lpEncodeInv (InvConst v))
+    | @mir.MBinary dst op l r ->
+      let dk = @int.toString dst
+      let lk = @int.toString l
+      let rk = @int.toString r
+      match op with
+        | @syn.OpAdd ->
+          let lo = @mutableMap.getOr affMap lk 9999
+          let ro = @mutableMap.getOr affMap rk 9999
+          let liv = lpDecodeInv (@mutableMap.getOr invMap lk "")
+          let riv = lpDecodeInv (@mutableMap.getOr invMap rk "")
+          if lo >= -4 && lo <= 4 then
+            match riv with
+              | Some (InvConst c) -> if lo + c >= -4 && lo + c <= 4 then @mutableMap.set affMap dk (lo + c) else ()
+              | _ -> ()
+          else if ro >= -4 && ro <= 4 then
+            match liv with
+              | Some (InvConst c) -> if ro + c >= -4 && ro + c <= 4 then @mutableMap.set affMap dk (ro + c) else ()
+              | _ -> ()
+          else
+            match (liv, riv) with
+              | (Some le, Some (InvConst c)) ->
+                match lpAddInv le c with
+                  | Some ne -> @mutableMap.set invMap dk (lpEncodeInv ne)
+                  | None -> ()
+              | _ -> ()
+        | @syn.OpSub ->
+          let lo = @mutableMap.getOr affMap lk 9999
+          let liv = lpDecodeInv (@mutableMap.getOr invMap lk "")
+          let riv = lpDecodeInv (@mutableMap.getOr invMap rk "")
+          if lo >= -4 && lo <= 4 then
+            match riv with
+              | Some (InvConst c) -> if lo - c >= -4 && lo - c <= 4 then @mutableMap.set affMap dk (lo - c) else ()
+              | _ -> ()
+          else
+            match (liv, riv) with
+              | (Some le, Some (InvConst c)) ->
+                match lpSubInv le c with
+                  | Some ne -> @mutableMap.set invMap dk (lpEncodeInv ne)
+                  | None -> ()
+              | _ -> ()
+        | @syn.OpEq ->
+          match lpTryMatchEqInv affMap invMap l r with
+            | Some inv -> @mutableMap.set eqIdxMap dk (lpEncodeInv inv)
+            | None -> ()
+        | _ -> ()
+    | @mir.MIf cond tb eb dst tv ev ->
+      -- Detect short-circuit OR: (idx == inv1) || (idx == inv2)
+      let c1 = @mutableMap.getOr eqIdxMap (@int.toString cond) ""
+      if @str.len c1 > 0 && @list.len tb == 1 then
+        let tbTrue =
+          match @list.at tb 0 with
+            | @mir.MConstBool td b -> td == tv && b
+            | _ -> false
+        if tbTrue then
+          let aff2 = @mutableMap.new ()
+          let inv2 = @mutableMap.new ()
+          let eq2 = @mutableMap.new ()
+          let aa2 = @mutableMap.new ()
+          let _ = lpCopyStrInt affMap aff2
+          let _ = lpCopyStrStr invMap inv2
+          let _ = lpCopyStrStr eqIdxMap eq2
+          let _ = lpCopyStrInt arrAlias aa2
+          let _ = lpTrackFactsStmts eb 0 (@list.len eb) idxParam tailArgs bp ptys aff2 inv2 eq2 aa2
+          let c2 = @mutableMap.getOr eqIdxMap (@int.toString ev) ""
+          if @str.len c2 > 0 then
+            @mutableMap.set eqIdxMap (@int.toString dst) (c1 ++ "|" ++ c2)
+          else ()
+        else ()
+      else ()
+    | _ -> ()
+
+fn lpCopyStrInt : MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn lpCopyStrInt src dst =
+  let ks = @mutableMap.keys src
+  lpCopyStrIntLoop src dst ks 0 (@list.len ks)
+
+fn lpCopyStrIntLoop : MutableMap String Int -> MutableMap String Int -> List String -> Int -> Int -> Unit with { Mut }
+fn lpCopyStrIntLoop src dst ks i n =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let _ = @mutableMap.set dst k (@mutableMap.getOr src k 0)
+    lpCopyStrIntLoop src dst ks (i + 1) n
+
+fn lpCopyStrStr : MutableMap String String -> MutableMap String String -> Unit with { Mut }
+fn lpCopyStrStr src dst =
+  let ks = @mutableMap.keys src
+  lpCopyStrStrLoop src dst ks 0 (@list.len ks)
+
+fn lpCopyStrStrLoop : MutableMap String String -> MutableMap String String -> List String -> Int -> Int -> Unit with { Mut }
+fn lpCopyStrStrLoop src dst ks i n =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let _ = @mutableMap.set dst k (@mutableMap.getOr src k "")
+    lpCopyStrStrLoop src dst ks (i + 1) n
+
+fn lpTrackFactsStmts :
+  List @mir.MirStmt -> Int -> Int -> Int -> List Int -> List Int -> List @mir.MirValTy ->
+  MutableMap String Int -> MutableMap String String -> MutableMap String String -> MutableMap String Int ->
+  Unit with { Mut }
+fn lpTrackFactsStmts stmts i n idxParam tailArgs bp ptys affMap invMap eqIdxMap arrAlias =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let _ = lpTrackFactsStmt (@list.at stmts i) idxParam tailArgs bp ptys affMap invMap eqIdxMap arrAlias
+    lpTrackFactsStmts stmts (i + 1) n idxParam tailArgs bp ptys affMap invMap eqIdxMap arrAlias
+
+fn lpDecodeInvList : List String -> Int -> MutableArray LoopInvExprL -> List LoopInvExprL with { Mut }
+fn lpDecodeInvList parts i out =
+  if i < 0 || i >= @list.len parts then @mutableArray.toList out
+  else
+    let _ =
+      match lpDecodeInv (@list.at parts i) with
+        | Some e -> @mutableArray.push out e
+        | None -> ()
+    lpDecodeInvList parts (i + 1) out
+
+fn lpMinInt : Int -> Int -> Int
+fn lpMinInt a b = if a < b then a else b
+
+fn lpMaxInt : Int -> Int -> Int
+fn lpMaxInt a b = if a > b then a else b
+
+fn lpRecordArrOp :
+  MutableMap String String -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  Int -> String -> Bool -> Bool -> Int -> Bool -> Unit with { Mut }
+fn lpRecordArrOp sfxMap badMap pushMap mutMap minMap maxMap cntMap pIdx suf isPush isMut off topLevel =
+  let pk = @int.toString pIdx
+  if @mutableMap.has badMap pk then ()
+  else if @mutableMap.has sfxMap pk && @mutableMap.getOr sfxMap pk "" != suf then
+    @mutableMap.set badMap pk 1
+  else
+    let _ = @mutableMap.set sfxMap pk suf
+    let _ = if isMut then @mutableMap.set mutMap pk 1 else ()
+    let prevCnt = @mutableMap.getOr cntMap pk 0
+    if isPush then
+      if (not topLevel) || prevCnt > 0 || @mutableMap.has minMap pk then
+        @mutableMap.set badMap pk 1
+      else
+        let _ = @mutableMap.set pushMap pk 1
+        @mutableMap.set cntMap pk 1
+    else if @mutableMap.has pushMap pk || off < -4 || off > 4 then
+      @mutableMap.set badMap pk 1
+    else
+      let _ = @mutableMap.set cntMap pk (prevCnt + 1)
+      let prevMin = @mutableMap.getOr minMap pk off
+      let prevMax = @mutableMap.getOr maxMap pk off
+      let _ = @mutableMap.set minMap pk (lpMinInt prevMin off)
+      @mutableMap.set maxMap pk (lpMaxInt prevMax off)
+
+fn lpCollectArrAndSkip :
+  List @mir.MirStmt -> Int -> Int -> Bool ->
+  Int -> List Int -> List Int -> List @mir.MirValTy ->
+  MutableMap String Int -> MutableMap String String -> MutableMap String String -> MutableMap String Int ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableArray LoopSkipIfGuardL -> Unit with { Mut }
+fn lpCollectArrAndSkip stmts i n topLevel idxParam tailArgs bp ptys affMap invMap eqIdxMap arrAlias sfxMap badMap pushMap mutMap minMap maxMap cntMap skips =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MCallBuiltin _ nm args _ ->
+          lpHandleArrCall nm args topLevel bp affMap arrAlias sfxMap badMap pushMap mutMap minMap maxMap cntMap
+        | @mir.MCallBuiltinUnchecked _ nm args _ ->
+          lpHandleArrCall nm args topLevel bp affMap arrAlias sfxMap badMap pushMap mutMap minMap maxMap cntMap
+        | @mir.MIf cond tb eb _ _ _ ->
+          let isSkip =
+            if topLevel then
+              let enc = @mutableMap.getOr eqIdxMap (@int.toString cond) ""
+              if @str.len enc > 0 then
+                let invs = lpDecodeInvList (@str.split enc "|") 0 (@mutableArray.new ())
+                if @list.len invs > 0 then
+                  let _ = @mutableArray.push skips (LoopSkipIfGuardL { condLocal = cond, invExprs = invs })
+                  true
+                else false
+              else false
+            else false
+          let _ =
+            if not isSkip then
+              let affT = @mutableMap.new ()
+              let invT = @mutableMap.new ()
+              let eqT = @mutableMap.new ()
+              let aaT = @mutableMap.new ()
+              let _ = lpCopyStrInt affMap affT
+              let _ = lpCopyStrStr invMap invT
+              let _ = lpCopyStrStr eqIdxMap eqT
+              let _ = lpCopyStrInt arrAlias aaT
+              lpCollectArrAndSkip tb 0 (@list.len tb) false idxParam tailArgs bp ptys affT invT eqT aaT sfxMap badMap pushMap mutMap minMap maxMap cntMap skips
+            else ()
+          let affE = @mutableMap.new ()
+          let invE = @mutableMap.new ()
+          let eqE = @mutableMap.new ()
+          let aaE = @mutableMap.new ()
+          let _ = lpCopyStrInt affMap affE
+          let _ = lpCopyStrStr invMap invE
+          let _ = lpCopyStrStr eqIdxMap eqE
+          let _ = lpCopyStrInt arrAlias aaE
+          lpCollectArrAndSkip eb 0 (@list.len eb) false idxParam tailArgs bp ptys affE invE eqE aaE sfxMap badMap pushMap mutMap minMap maxMap cntMap skips
+        | @mir.MMatch _ arms _ ->
+          lpCollectMatchArr arms 0 idxParam tailArgs bp ptys affMap invMap eqIdxMap arrAlias sfxMap badMap pushMap mutMap minMap maxMap cntMap skips
+        | _ -> ()
+    let _ = lpTrackFactsStmt s idxParam tailArgs bp ptys affMap invMap eqIdxMap arrAlias
+    lpCollectArrAndSkip stmts (i + 1) n topLevel idxParam tailArgs bp ptys affMap invMap eqIdxMap arrAlias sfxMap badMap pushMap mutMap minMap maxMap cntMap skips
+
+fn lpCollectMatchArr :
+  List @mir.MirMatchArm -> Int ->
+  Int -> List Int -> List Int -> List @mir.MirValTy ->
+  MutableMap String Int -> MutableMap String String -> MutableMap String String -> MutableMap String Int ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableArray LoopSkipIfGuardL -> Unit with { Mut }
+fn lpCollectMatchArr arms i idxParam tailArgs bp ptys affMap invMap eqIdxMap arrAlias sfxMap badMap pushMap mutMap minMap maxMap cntMap skips =
+  if i < 0 || i >= @list.len arms then ()
+  else
+    let b = (@list.at arms i).body
+    let affA = @mutableMap.new ()
+    let invA = @mutableMap.new ()
+    let eqA = @mutableMap.new ()
+    let aaA = @mutableMap.new ()
+    let _ = lpCopyStrInt affMap affA
+    let _ = lpCopyStrStr invMap invA
+    let _ = lpCopyStrStr eqIdxMap eqA
+    let _ = lpCopyStrInt arrAlias aaA
+    let _ = lpCollectArrAndSkip b 0 (@list.len b) false idxParam tailArgs bp ptys affA invA eqA aaA sfxMap badMap pushMap mutMap minMap maxMap cntMap skips
+    lpCollectMatchArr arms (i + 1) idxParam tailArgs bp ptys affMap invMap eqIdxMap arrAlias sfxMap badMap pushMap mutMap minMap maxMap cntMap skips
+
+fn lpHandleArrCall :
+  String -> List Int -> Bool -> List Int ->
+  MutableMap String Int -> MutableMap String Int ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn lpHandleArrCall nm args topLevel bp affMap arrAlias sfxMap badMap pushMap mutMap minMap maxMap cntMap =
+  let (fop, suf) = @mir_facts.splitFlatArrayBuiltin nm
+  if @str.len fop == 0 || @str.len suf == 0 || @list.len args < 2 then ()
+  else
+    let rLoc = @list.at args 0
+    let pIdx0 = lpBorrowedParamAt bp rLoc
+    let pIdx = if pIdx0 >= 0 then pIdx0 else @mutableMap.getOr arrAlias (@int.toString rLoc) (-1)
+    if pIdx < 0 then ()
+    else if fop == "mutableArray.push" then
+      lpRecordArrOp sfxMap badMap pushMap mutMap minMap maxMap cntMap pIdx suf true true 0 topLevel
+    else
+      let isIdxRead = fop == "array.getOr" || fop == "array.unsafeGet" || fop == "mutableArray.getOr" || fop == "mutableArray.unsafeGet"
+      let isIdxWrite = fop == "mutableArray.setVoid" || fop == "mutableArray.unsafeSet"
+      if isIdxRead || isIdxWrite then
+        let off = @mutableMap.getOr affMap (@int.toString (@list.at args 1)) 9999
+        lpRecordArrOp sfxMap badMap pushMap mutMap minMap maxMap cntMap pIdx suf false isIdxWrite off topLevel
+      else
+        @mutableMap.set badMap (@int.toString pIdx) 1
+
+fn lpSeedBorrowedParamOf : List Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn lpSeedBorrowedParamOf bp i paramOf =
+  if i < 0 || i >= @list.len bp then ()
+  else
+    let p = @list.at bp i
+    let _ = if p >= 0 then @mutableMap.set paramOf (@int.toString i) p else ()
+    lpSeedBorrowedParamOf bp (i + 1) paramOf
+
+fn lpSeedBorrowedFacts :
+  List Int -> Int -> Int -> List @mir.MirValTy ->
+  MutableMap String Int -> MutableMap String String -> MutableMap String Int -> Unit with { Mut }
+fn lpSeedBorrowedFacts bp i idxParam ptys affMap invMap arrAlias =
+  if i < 0 || i >= @list.len bp then ()
+  else
+    let p = @list.at bp i
+    let _ =
+      if p >= 0 then
+        let k = @int.toString i
+        if p == idxParam then @mutableMap.set affMap k 0
+        else
+          let pt = lpParamTyAt ptys p
+          let _ = if lpIsIntTy pt then @mutableMap.set invMap k (lpEncodeInv (InvParam p)) else ()
+          if lpIsObjTy pt then @mutableMap.set arrAlias k p else ()
+      else ()
+    lpSeedBorrowedFacts bp (i + 1) idxParam ptys affMap invMap arrAlias
+
+fn lpComputeInvParams :
+  Int -> Int -> List Int -> List Int ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn lpComputeInvParams p idxParam tailArgs bp invMap arrAlias invParams =
+  if p < 0 || p >= @list.len tailArgs then ()
+  else
+    let _ =
+      if p != idxParam then
+        let argL = @list.at tailArgs p
+        let ak = @int.toString argL
+        let isBor = lpBorrowedParamAt bp argL == p
+        let isInvI =
+          match lpDecodeInv (@mutableMap.getOr invMap ak "") with
+            | Some (InvParam ip) -> ip == p
+            | _ -> false
+        let isInvO = @mutableMap.getOr arrAlias ak (-1) == p
+        if isBor || isInvI || isInvO then @mutableMap.set invParams (@int.toString p) 1 else ()
+      else ()
+    lpComputeInvParams (p + 1) idxParam tailArgs bp invMap arrAlias invParams
+
+fn lpInvsAllInvariant : List LoopInvExprL -> Int -> MutableMap String Int -> Bool with { Mut }
+fn lpInvsAllInvariant invs i invParams =
+  if i < 0 || i >= @list.len invs then true
+  else
+    let ok =
+      match @list.at invs i with
+        | InvConst _ -> true
+        | InvParam p -> @mutableMap.has invParams (@int.toString p)
+        | InvParamAdd p _ -> @mutableMap.has invParams (@int.toString p)
+    if ok then lpInvsAllInvariant invs (i + 1) invParams else false
+
+fn lpFilterSkipGuards : List LoopSkipIfGuardL -> Int -> MutableMap String Int -> MutableArray LoopSkipIfGuardL -> List LoopSkipIfGuardL with { Mut }
+fn lpFilterSkipGuards xs i invParams out =
+  if i < 0 || i >= @list.len xs then @mutableArray.toList out
+  else
+    let sg = @list.at xs i
+    let _ = if lpInvsAllInvariant sg.invExprs 0 invParams then @mutableArray.push out sg else ()
+    lpFilterSkipGuards xs (i + 1) invParams out
+
+fn lpBuildArrGuards :
+  List String -> Int -> List Int -> MutableMap String Int ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int ->
+  MutableArray LoopArrGuardL -> List LoopArrGuardL with { Mut }
+fn lpBuildArrGuards ks i tailArgs invParams sfxMap badMap pushMap mutMap minMap maxMap out =
+  if i < 0 || i >= @list.len ks then @mutableArray.toList out
+  else
+    let pk = @list.at ks i
+    let pIdx = lpParseInt pk
+    let ok =
+      (not (@mutableMap.has badMap pk)) &&
+      @mutableMap.has invParams pk &&
+      pIdx >= 0 && pIdx < @list.len tailArgs
+    let _ =
+      if ok then
+        let isPush = @mutableMap.has pushMap pk
+        let isMut = @mutableMap.has mutMap pk
+        let mn = if isPush then 0 else @mutableMap.getOr minMap pk 0
+        let mx = if isPush then 0 else @mutableMap.getOr maxMap pk 0
+        @mutableArray.push out (LoopArrGuardL {
+          paramIdx = pIdx,
+          suffix = @mutableMap.getOr sfxMap pk "",
+          isPush = isPush,
+          minOff = mn,
+          maxOff = mx,
+          isMut = isMut
+        })
+      else ()
+    lpBuildArrGuards ks (i + 1) tailArgs invParams sfxMap badMap pushMap mutMap minMap maxMap out
+
+fn lpMatchLeading :
+  List @mir.MirStmt -> Int -> Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  Int with { Mut }
+fn lpMatchLeading stmts i n paramOf constOf cmpGe cmpLt =
+  if i < 0 || i >= n - 1 || i >= @list.len stmts then i
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MSafepoint -> ()
+        | @mir.MAssignCopy d p ->
+          match p with
+            | @mir.PParam pi -> @mutableMap.set paramOf (@int.toString d) pi
+            | @mir.PLocal sl ->
+              let sp = @mutableMap.getOr paramOf (@int.toString sl) (-1)
+              if sp >= 0 then @mutableMap.set paramOf (@int.toString d) sp else ()
+            | _ -> ()
+        | @mir.MConstInt d v -> @mutableMap.set constOf (@int.toString d) v
+        | @mir.MBinary d op l r ->
+          let lp = @mutableMap.getOr paramOf (@int.toString l) (-1)
+          let rp = @mutableMap.getOr paramOf (@int.toString r) (-1)
+          if lp >= 0 && rp >= 0 then
+            match op with
+              | @syn.OpGe ->
+                let _ = @mutableMap.set cmpGe (@int.toString d) lp
+                @mutableMap.set cmpLt (@int.toString d) (10000 + rp)
+              | @syn.OpLt ->
+                let _ = @mutableMap.set cmpLt (@int.toString d) lp
+                @mutableMap.set cmpGe (@int.toString d) (10000 + rp)
+              | _ -> ()
+          else ()
+        | _ -> ()
+    lpMatchLeading stmts (i + 1) n paramOf constOf cmpGe cmpLt
+
+fn lpCheckSelfTail : String -> List @mir.MirStmt -> Int -> Option (List @mir.MirStmt, List Int) with { Mut }
+fn lpCheckSelfTail fnSym body retLoc =
+  let n = @list.len body
+  if n == 0 then None
+  else
+    let (tailIdx, effTarget) = findTailIdxL body (n - 1) retLoc
+    if tailIdx < 0 || tailIdx >= n then None
+    else
+      match @list.at body tailIdx with
+        | @mir.MCallDirect dst sym args envVar ->
+          if @str.len envVar == 0 && dst == effTarget && sym == fnSym then
+            Some (lpSliceList body 0 tailIdx (@mutableArray.new ()), args)
+          else None
+        | _ -> None
+
+fn lpVerifyTailParams :
+  Int -> Int -> List Int -> MutableMap String Int -> MutableMap String Int -> Bool with { Mut }
+fn lpVerifyTailParams idxParam hiParam tailArgs affMap invParams =
+  if idxParam < 0 || hiParam < 0 || idxParam >= @list.len tailArgs || hiParam >= @list.len tailArgs then false
+  else
+    let idxNext = @list.at tailArgs idxParam
+    let idxOk = @mutableMap.getOr affMap (@int.toString idxNext) 9999 == 1
+    idxOk && @mutableMap.has invParams (@int.toString hiParam)
+
+pub fn flatGuardLayoutCodeL : String -> String
+pub fn flatGuardLayoutCodeL suf =
+  match suf with
+    | "I64" -> "1"
+    | "F64" -> "2"
+    | "I8" -> "3"
+    | "U8" -> "4"
+    | "Bool" -> "5"
+    | "I16" -> "6"
+    | "U16" -> "7"
+    | "I32" -> "8"
+    | "U32" -> "9"
+    | "F32" -> "10"
+    | "U64" -> "11"
+    | _ -> "0"
+
+pub fn flatElemAlignL : String -> String
+pub fn flatElemAlignL low =
+  if low == "i8" || low == "u8" || low == "bool" then "1"
+  else if low == "i16" || low == "u16" then "2"
+  else if low == "i32" || low == "u32" || low == "f32" then "4"
+  else "8"
+
+pub fn narrowIntClampBoundsL : @mir.MirNumTy -> (Bool, String, String)
+pub fn narrowIntClampBoundsL nt =
+  match nt with
+    | @mir.MnI8 -> (true, "-128", "127")
+    | @mir.MnU8 -> (true, "0", "255")
+    | @mir.MnI16 -> (true, "-32768", "32767")
+    | @mir.MnU16 -> (true, "0", "65535")
+    | @mir.MnI32 -> (true, "-2147483648", "2147483647")
+    | @mir.MnU32 -> (true, "0", "4294967295")
+    | _ -> (false, "", "")
+
+pub fn isNarrowForFloatL : @mir.MirNumTy -> Bool -> Bool
+pub fn isNarrowForFloatL nt isF64 =
+  match nt with
+    | @mir.MnI8 -> true
+    | @mir.MnU8 -> true
+    | @mir.MnI16 -> true
+    | @mir.MnU16 -> true
+    | @mir.MnI32 -> isF64
+    | @mir.MnU32 -> isF64
+    | _ -> false
+
+pub fn analyzeCountedTailLoopL : @mir.MirFn -> @mir.MirFnFastMeta -> Bool -> Option CountedLoopPlanL with { Mut }
+pub fn analyzeCountedTailLoopL f fm needsCleanup =
+  if fm.fallible || needsCleanup || f.paramCount < 2 then None
+  else
+    let n = @list.len f.body
+    if n == 0 then None
+    else
+      let paramOf = @mutableMap.new ()
+      let constOf = @mutableMap.new ()
+      let cmpGe = @mutableMap.new ()
+      let cmpLt = @mutableMap.new ()
+      let _ = lpSeedBorrowedParamOf fm.borrowedParam 0 paramOf
+      let lastIdx = lpMatchLeading f.body 0 n paramOf constOf cmpGe cmpLt
+      if lastIdx != n - 1 then None
+      else
+        match @list.at f.body lastIdx with
+          | @mir.MIf cond tb eb dst tv ev ->
+            if dst != f.retLocal then None
+            else
+              let ck = @int.toString cond
+              let isGe = @mutableMap.has cmpGe ck && @mutableMap.getOr cmpLt ck (-1) >= 10000
+              let isLt = @mutableMap.has cmpLt ck && @mutableMap.getOr cmpGe ck (-1) >= 10000
+              if not (isGe || isLt) then None
+              else
+                let idxParam = if isGe then @mutableMap.getOr cmpGe ck (-1) else @mutableMap.getOr cmpLt ck (-1)
+                let hiParam = (if isGe then @mutableMap.getOr cmpLt ck 0 else @mutableMap.getOr cmpGe ck 0) - 10000
+                if idxParam == hiParam || not (lpIsIntTy (lpParamTyAt fm.paramTys idxParam)) || not (lpIsIntTy (lpParamTyAt fm.paramTys hiParam)) then None
+                else
+                  let baseBody = if isGe then tb else eb
+                  let baseRet = if isGe then tv else ev
+                  let rawLoop = if isGe then eb else tb
+                  let loopRet = if isGe then ev else tv
+                  if not (lpStmtsNoCall baseBody 0 (@list.len baseBody)) then None
+                  else
+                    match lpCheckSelfTail f.symbol rawLoop loopRet with
+                      | None -> None
+                      | Some (loopBody, tailArgs) ->
+                        if @list.len tailArgs != f.paramCount || not (lpStmtsLeafSafe loopBody 0 (@list.len loopBody)) then None
+                        else
+                          let affMap = @mutableMap.new ()
+                          let invMap = @mutableMap.new ()
+                          let eqIdxMap = @mutableMap.new ()
+                          let arrAlias = @mutableMap.new ()
+                          let _ = lpSeedBorrowedFacts fm.borrowedParam 0 idxParam fm.paramTys affMap invMap arrAlias
+                          let _ = lpTrackFactsStmts loopBody 0 (@list.len loopBody) idxParam tailArgs fm.borrowedParam fm.paramTys affMap invMap eqIdxMap arrAlias
+                          let invParams = @mutableMap.new ()
+                          let _ = lpComputeInvParams 0 idxParam tailArgs fm.borrowedParam invMap arrAlias invParams
+                          if not (lpVerifyTailParams idxParam hiParam tailArgs affMap invParams) then None
+                          else
+                            let aff2 = @mutableMap.new ()
+                            let inv2 = @mutableMap.new ()
+                            let eq2 = @mutableMap.new ()
+                            let aa2 = @mutableMap.new ()
+                            let _ = lpSeedBorrowedFacts fm.borrowedParam 0 idxParam fm.paramTys aff2 inv2 aa2
+                            let sfxMap = @mutableMap.new ()
+                            let badMap = @mutableMap.new ()
+                            let pushMap = @mutableMap.new ()
+                            let mutMap = @mutableMap.new ()
+                            let minMap = @mutableMap.new ()
+                            let maxMap = @mutableMap.new ()
+                            let cntMap = @mutableMap.new ()
+                            let skips = @mutableArray.new ()
+                            let _ = lpCollectArrAndSkip loopBody 0 (@list.len loopBody) true idxParam tailArgs fm.borrowedParam fm.paramTys aff2 inv2 eq2 aa2 sfxMap badMap pushMap mutMap minMap maxMap cntMap skips
+                            let guards = lpBuildArrGuards (@mutableMap.keys sfxMap) 0 tailArgs invParams sfxMap badMap pushMap mutMap minMap maxMap (@mutableArray.new ())
+                            let filteredSkips = lpFilterSkipGuards (@mutableArray.toList skips) 0 invParams (@mutableArray.new ())
+                            Some (CountedLoopPlanL {
+                              idxParam = idxParam,
+                              hiParam = hiParam,
+                              baseBody = baseBody,
+                              baseRet = baseRet,
+                              loopBody = loopBody,
+                              tailArgs = tailArgs,
+                              arrGuards = guards,
+                              skipIfGuards = filteredSkips
+                            })
+          | _ -> None

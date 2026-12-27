@@ -2553,3 +2553,204 @@ test "mul128Limbs matches wrapping u128 multiplication across edge cases" {
         try std.testing.expectEqual(@as(u64, @truncate(expected >> 64)), got[1]);
     }
 }
+
+test "narrow packed arrays (1B/2B/4B/U64): constructors, sign/zero ext, COW, slice, concat, eq/cmp/hash, ensure_layout" {
+    const base = rc.tky_live_allocations();
+
+    // 1. All integer/bool layouts (1B/2B/4B/8B) via push, get, slice, concat, clone, eq, cmp, hash, pop, clear
+    const int_cases = [_]struct {
+        layout: u32,
+        elem_size: usize,
+        v0: i64,
+        v1: i64,
+        v2: i64,
+        exp_tag: u32,
+        exp0: i64,
+        exp1: i64,
+    }{
+        .{ .layout = abi.TKY_ARRAY_LAYOUT_I8, .elem_size = 1, .v0 = -128, .v1 = 127, .v2 = -1, .exp_tag = abi.TKY_TAG_INT, .exp0 = -128, .exp1 = 127 },
+        .{ .layout = abi.TKY_ARRAY_LAYOUT_U8, .elem_size = 1, .v0 = 0, .v1 = 255, .v2 = 42, .exp_tag = abi.TKY_TAG_UINT, .exp0 = 0, .exp1 = 255 },
+        .{ .layout = abi.TKY_ARRAY_LAYOUT_BOOL, .elem_size = 1, .v0 = 0, .v1 = 1, .v2 = 1, .exp_tag = abi.TKY_TAG_BOOL, .exp0 = 0, .exp1 = 1 },
+        .{ .layout = abi.TKY_ARRAY_LAYOUT_I16, .elem_size = 2, .v0 = -32768, .v1 = 32767, .v2 = -77, .exp_tag = abi.TKY_TAG_INT, .exp0 = -32768, .exp1 = 32767 },
+        .{ .layout = abi.TKY_ARRAY_LAYOUT_U16, .elem_size = 2, .v0 = 0, .v1 = 65535, .v2 = 1234, .exp_tag = abi.TKY_TAG_UINT, .exp0 = 0, .exp1 = 65535 },
+        .{ .layout = abi.TKY_ARRAY_LAYOUT_I32, .elem_size = 4, .v0 = -2147483648, .v1 = 2147483647, .v2 = -99999, .exp_tag = abi.TKY_TAG_INT, .exp0 = -2147483648, .exp1 = 2147483647 },
+        .{ .layout = abi.TKY_ARRAY_LAYOUT_U32, .elem_size = 4, .v0 = 0, .v1 = 4294967295, .v2 = 77777, .exp_tag = abi.TKY_TAG_UINT, .exp0 = 0, .exp1 = 4294967295 },
+        .{ .layout = abi.TKY_ARRAY_LAYOUT_U64, .elem_size = 8, .v0 = 0, .v1 = -1, .v2 = 999, .exp_tag = abi.TKY_TAG_UINT, .exp0 = 0, .exp1 = -1 },
+    };
+
+    for (int_cases) |tc| {
+        try std.testing.expectEqual(tc.elem_size, collections.vecElemSize(tc.layout));
+        var a = collections.tky_array_empty_layout(tc.layout);
+        try std.testing.expectEqual(tc.layout, a.payload.obj.?.tag);
+
+        const a1 = collections.tky_array_push_i64_layout(a, tc.v0, tc.layout);
+        rc.release(a);
+        a = a1;
+        const a2 = collections.tky_array_push_i64_layout(a, tc.v1, tc.layout);
+        rc.release(a);
+        a = a2;
+        const a3 = collections.tky_array_push_i64_layout(a, tc.v2, tc.layout);
+        rc.release(a);
+        a = a3;
+        try std.testing.expectEqual(tc.layout, a.payload.obj.?.tag);
+        try std.testing.expectEqual(@as(i64, 3), collections.tky_array_len(a));
+
+        const g0 = collections.tky_array_get(a, 0);
+        const g1 = collections.tky_array_get(a, 1);
+        try std.testing.expectEqual(tc.exp_tag, g0.tag);
+        try std.testing.expectEqual(tc.exp_tag, g1.tag);
+        if (tc.exp_tag == abi.TKY_TAG_BOOL) {
+            try std.testing.expectEqual(tc.exp0 != 0, g0.payload.b_val);
+            try std.testing.expectEqual(tc.exp1 != 0, g1.payload.b_val);
+        } else if (tc.exp_tag == abi.TKY_TAG_UINT) {
+            try std.testing.expectEqual(@as(u64, @bitCast(tc.exp0)), g0.payload.u64_val);
+            try std.testing.expectEqual(@as(u64, @bitCast(tc.exp1)), g1.payload.u64_val);
+        } else {
+            try std.testing.expectEqual(tc.exp0, g0.payload.i64_val);
+            try std.testing.expectEqual(tc.exp1, g1.payload.i64_val);
+        }
+
+        // Shared COW set keeps original unmodified
+        const keep = rc.retain(a);
+        const shared_set = collections.tky_array_unsafe_set_i64_layout(a, 0, tc.v2, tc.layout);
+        rc.release(keep);
+        try std.testing.expectEqual(tc.layout, shared_set.payload.obj.?.tag);
+        try std.testing.expect(!rc.tky_val_eq(a, shared_set));
+        try std.testing.expectEqual(g0.payload.u64_val, collections.tky_array_get(a, 0).payload.u64_val);
+
+        // Slice (non-empty and empty preserve layout)
+        const sl = collections.tky_array_slice(a, 1, 3);
+        try std.testing.expectEqual(tc.layout, sl.payload.obj.?.tag);
+        try std.testing.expectEqual(@as(i64, 2), collections.tky_array_len(sl));
+        const sl_empty = collections.tky_array_slice(a, 2, 2);
+        try std.testing.expectEqual(tc.layout, sl_empty.payload.obj.?.tag);
+        try std.testing.expectEqual(@as(i64, 0), collections.tky_array_len(sl_empty));
+
+        // Concat preserves layout (retain a so concat copies instead of mutating a in place)
+        const keep_cat = rc.retain(a);
+        const cat = collections.tky_array_concat(a, sl);
+        rc.release(keep_cat);
+        try std.testing.expectEqual(tc.layout, cat.payload.obj.?.tag);
+        try std.testing.expectEqual(@as(i64, 5), collections.tky_array_len(cat));
+        const chunks_in = [_]abi.TkyVal{ a, sl };
+        const clist = rc.tky_list_new(2, &chunks_in);
+        const carr = collections.tky_array_from_list(clist);
+        const cc = collections.tky_array_concat_chunks(carr);
+        try std.testing.expectEqual(tc.layout, cc.payload.obj.?.tag);
+        try std.testing.expect(rc.tky_val_eq(cat, cc));
+        try std.testing.expectEqual(@as(c_int, 0), rc.valCmpImpl(cat, cc));
+        try std.testing.expectEqual(rc.valHashU32(cat), rc.valHashU32(cc));
+
+        // Round-trip through VAL16 list -> from_list_layout -> eq/cmp/hash
+        const as_list = collections.tky_array_to_list(a);
+        const boxed_arr = collections.tky_array_from_list(as_list);
+        try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, boxed_arr.payload.obj.?.tag);
+        try std.testing.expect(rc.tky_val_eq(a, boxed_arr));
+        try std.testing.expectEqual(@as(c_int, 0), rc.valCmpImpl(a, boxed_arr));
+        try std.testing.expectEqual(rc.valHashU32(a), rc.valHashU32(boxed_arr));
+
+        const from_l = collections.tky_array_from_list_layout(as_list, tc.layout);
+        try std.testing.expectEqual(tc.layout, from_l.payload.obj.?.tag);
+        try std.testing.expect(rc.tky_val_eq(a, from_l));
+
+        // ensure_layout on shared VAL16 array returns new narrow array without corrupting source
+        const keep_b = rc.retain(boxed_arr);
+        const norm_shared = collections.tky_array_ensure_layout(boxed_arr, tc.layout);
+        rc.release(keep_b);
+        try std.testing.expectEqual(tc.layout, norm_shared.payload.obj.?.tag);
+        try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, boxed_arr.payload.obj.?.tag);
+        try std.testing.expect(norm_shared.payload.obj != boxed_arr.payload.obj);
+        try std.testing.expect(rc.tky_val_eq(a, norm_shared));
+        rc.release(norm_shared);
+
+        // ensure_layout on unique VAL16 array packs in place
+        const norm_uniq = collections.tky_array_ensure_layout(boxed_arr, tc.layout);
+        try std.testing.expectEqual(tc.layout, norm_uniq.payload.obj.?.tag);
+        try std.testing.expect(rc.tky_val_eq(a, norm_uniq));
+        rc.release(boxed_arr);
+        rc.release(norm_uniq);
+
+        // MutableArray ensure_layout_inplace preserves box pointer identity
+        const mut_box = collections.tky_mut_array_from_list(as_list);
+        const orig_ptr = mut_box.payload.obj;
+        collections.tky_mut_array_ensure_layout_inplace(mut_box, tc.layout);
+        try std.testing.expectEqual(orig_ptr, mut_box.payload.obj);
+        try std.testing.expectEqual(tc.layout, mut_box.payload.obj.?.tag);
+        const mut_v: *abi.TkyVec = @ptrCast(@alignCast(orig_ptr.?));
+        collections.tky_mut_array_push_i64_layout_slow(mut_v, tc.v0, tc.layout);
+        collections.tky_mut_array_set_i64_layout_slow(mut_v, 0, tc.v1, tc.layout);
+        try std.testing.expectEqual(@as(i64, 4), collections.tky_mut_array_len(mut_box));
+        const mut_empty = collections.tky_mut_array_with_capacity(8);
+        const empty_ptr = mut_empty.payload.obj;
+        collections.tky_mut_array_ensure_layout_inplace(mut_empty, tc.layout);
+        try std.testing.expectEqual(empty_ptr, mut_empty.payload.obj);
+        try std.testing.expectEqual(tc.layout, mut_empty.payload.obj.?.tag);
+        const mut_fl = collections.tky_mut_array_from_list_layout(as_list, tc.layout);
+        try std.testing.expectEqual(tc.layout, mut_fl.payload.obj.?.tag);
+        rc.release(mut_fl);
+        rc.release(mut_empty);
+        rc.release(mut_box);
+
+        // Demotion on mismatched element type
+        const mut_d = collections.tky_mut_array_new_layout(tc.layout);
+        const mut_dv: *abi.TkyVec = @ptrCast(@alignCast(mut_d.payload.obj.?));
+        collections.tky_mut_array_push_i64_layout_slow(mut_dv, tc.v0, tc.layout);
+        collections.tky_mut_array_push(mut_d, abi.tkyF64(1.5));
+        try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, mut_dv.hdr.tag);
+        rc.release(mut_d);
+
+        rc.release(as_list);
+        rc.release(from_l);
+        rc.release(cc);
+        rc.release(carr);
+        rc.release(clist);
+        rc.release(cat);
+        rc.release(sl_empty);
+        rc.release(sl);
+        rc.release(shared_set);
+        rc.release(a);
+    }
+
+    // 2. F32 array: IEEE-754 NaN != NaN and -0.0 == +0.0, COW, concat, ensure_layout
+    var fa = collections.tky_array_empty_layout(abi.TKY_ARRAY_LAYOUT_F32);
+    const fa1 = collections.tky_array_push_f32(fa, -0.0);
+    rc.release(fa);
+    fa = fa1;
+    const fa2 = collections.tky_array_push_f32(fa, 1.5);
+    rc.release(fa);
+    fa = fa2;
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_F32, fa.payload.obj.?.tag);
+    try std.testing.expectEqual(@as(usize, 4), collections.vecElemSize(abi.TKY_ARRAY_LAYOUT_F32));
+
+    const fb = collections.tky_array_unsafe_set_f32(fa, 0, 0.0);
+    try std.testing.expect(rc.tky_val_eq(fa, fb)); // -0.0 == +0.0
+    const fnan = collections.tky_array_unsafe_set_f32(fa, 1, std.math.nan(f32));
+    try std.testing.expect(!rc.tky_val_eq(fnan, fnan)); // NaN != NaN even with self!
+    const fcat = collections.tky_array_concat(fa, fb);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_F32, fcat.payload.obj.?.tag);
+    try std.testing.expectEqual(@as(i64, 4), collections.tky_array_len(fcat));
+
+    const flist = collections.tky_array_to_list(fa);
+    const fboxed = collections.tky_array_from_list(flist);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, fboxed.payload.obj.?.tag);
+    try std.testing.expect(rc.tky_val_eq(fa, fboxed));
+    const fnorm = collections.tky_array_ensure_layout(fboxed, abi.TKY_ARRAY_LAYOUT_F32);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_F32, fnorm.payload.obj.?.tag);
+    try std.testing.expect(rc.tky_val_eq(fa, fnorm));
+    const fmut = collections.tky_mut_array_from_list(flist);
+    const fmut_ptr = fmut.payload.obj;
+    collections.tky_mut_array_ensure_layout_inplace(fmut, abi.TKY_ARRAY_LAYOUT_F32);
+    try std.testing.expectEqual(fmut_ptr, fmut.payload.obj);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_F32, fmut.payload.obj.?.tag);
+
+    rc.release(fmut);
+    rc.release(fnorm);
+    rc.release(fboxed);
+    rc.release(flist);
+    rc.release(fcat);
+    rc.release(fnan);
+    rc.release(fb);
+    rc.release(fa);
+
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}

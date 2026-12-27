@@ -120,6 +120,15 @@ pub const TKY_OBJ_SIMD: u32 = @intFromEnum(TkyObjKind.simd);
 pub const TKY_ARRAY_LAYOUT_VAL: u32 = 0;
 pub const TKY_ARRAY_LAYOUT_I64: u32 = 1;
 pub const TKY_ARRAY_LAYOUT_F64: u32 = 2;
+pub const TKY_ARRAY_LAYOUT_I8: u32 = 3;
+pub const TKY_ARRAY_LAYOUT_U8: u32 = 4;
+pub const TKY_ARRAY_LAYOUT_BOOL: u32 = 5;
+pub const TKY_ARRAY_LAYOUT_I16: u32 = 6;
+pub const TKY_ARRAY_LAYOUT_U16: u32 = 7;
+pub const TKY_ARRAY_LAYOUT_I32: u32 = 8;
+pub const TKY_ARRAY_LAYOUT_U32: u32 = 9;
+pub const TKY_ARRAY_LAYOUT_F32: u32 = 10;
+pub const TKY_ARRAY_LAYOUT_U64: u32 = 11;
 
 pub const DropFn = ?*const fn (?*TkyObjHeader) callconv(.c) void;
 

@@ -1009,12 +1009,6 @@ pub export fn tky_val_eq(a: abi.TkyVal, b: abi.TkyVal) callconv(.c) bool {
                     if (va.len != vb.len) break :blk false;
                     if (va.len == 0) break :blk true;
                     if (oa.tag == ob.tag) {
-                        if (oa.tag == abi.TKY_ARRAY_LAYOUT_I64) {
-                            if (oa == ob) break :blk true;
-                            const da: [*]const i64 = @ptrCast(@alignCast(va.data orelse break :blk false));
-                            const db: [*]const i64 = @ptrCast(@alignCast(vb.data orelse break :blk false));
-                            break :blk std.mem.eql(i64, da[0..va.len], db[0..va.len]);
-                        }
                         if (oa.tag == abi.TKY_ARRAY_LAYOUT_F64) {
                             const da: [*]const f64 = @ptrCast(@alignCast(va.data orelse break :blk false));
                             const db: [*]const f64 = @ptrCast(@alignCast(vb.data orelse break :blk false));
@@ -1022,6 +1016,21 @@ pub export fn tky_val_eq(a: abi.TkyVal, b: abi.TkyVal) callconv(.c) bool {
                                 if (!(da[i] == db[i])) break :blk false;
                             }
                             break :blk true;
+                        }
+                        if (oa.tag == abi.TKY_ARRAY_LAYOUT_F32) {
+                            const da: [*]const f32 = @ptrCast(@alignCast(va.data orelse break :blk false));
+                            const db: [*]const f32 = @ptrCast(@alignCast(vb.data orelse break :blk false));
+                            for (0..va.len) |i| {
+                                if (!(da[i] == db[i])) break :blk false;
+                            }
+                            break :blk true;
+                        }
+                        if (oa.tag != abi.TKY_ARRAY_LAYOUT_VAL) {
+                            if (oa == ob) break :blk true;
+                            const elem_sz = collections.vecElemSize(oa.tag);
+                            const da: [*]const u8 = @ptrCast(va.data orelse break :blk false);
+                            const db: [*]const u8 = @ptrCast(vb.data orelse break :blk false);
+                            break :blk std.mem.eql(u8, da[0 .. va.len * elem_sz], db[0 .. vb.len * elem_sz]);
                         }
                         const da = va.data orelse break :blk false;
                         const db = vb.data orelse break :blk false;
@@ -1238,7 +1247,7 @@ pub fn valCmpImpl(a: abi.TkyVal, b: abi.TkyVal) c_int {
             const oa = a.payload.obj orelse break :blk -1;
             const ob = b.payload.obj orelse break :blk 1;
             if (oa.kind != ob.kind) break :blk if (oa.kind < ob.kind) -1 else 1;
-            if (oa.tag != ob.tag) break :blk if (oa.tag < ob.tag) -1 else 1;
+            if (oa.kind != abi.TKY_OBJ_ARRAY and oa.tag != ob.tag) break :blk if (oa.tag < ob.tag) -1 else 1;
             switch (oa.kind) {
                 abi.TKY_OBJ_STRING => {
                     const sa: *const abi.TkyString = @ptrCast(@alignCast(oa));
@@ -1265,6 +1274,16 @@ pub fn valCmpImpl(a: abi.TkyVal, b: abi.TkyVal) c_int {
                         if (c != 0) break :blk c;
                     }
                     break :blk if (ba.len < bb.len) -1 else if (ba.len > bb.len) 1 else 0;
+                },
+                abi.TKY_OBJ_ARRAY => {
+                    const va: *const abi.TkyVec = @ptrCast(@alignCast(oa));
+                    const vb: *const abi.TkyVec = @ptrCast(@alignCast(ob));
+                    const mlen = @min(va.len, vb.len);
+                    for (0..mlen) |i| {
+                        const c = valCmpImpl(collections.vecBorrowVal(va, i), collections.vecBorrowVal(vb, i));
+                        if (c != 0) break :blk c;
+                    }
+                    break :blk if (va.len < vb.len) -1 else if (va.len > vb.len) 1 else 0;
                 },
                 else => break :blk if (@intFromPtr(oa) < @intFromPtr(ob)) -1 else 1,
             }

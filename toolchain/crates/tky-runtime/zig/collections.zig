@@ -78,68 +78,111 @@ inline fn promoteIfShared(hdr: *const abi.TkyObjHeader, val: abi.TkyVal) void {
 
 pub inline fn vecElemSize(tag: u32) usize {
     return switch (tag) {
-        abi.TKY_ARRAY_LAYOUT_I64, abi.TKY_ARRAY_LAYOUT_F64 => 8,
+        abi.TKY_ARRAY_LAYOUT_I8, abi.TKY_ARRAY_LAYOUT_U8, abi.TKY_ARRAY_LAYOUT_BOOL => 1,
+        abi.TKY_ARRAY_LAYOUT_I16, abi.TKY_ARRAY_LAYOUT_U16 => 2,
+        abi.TKY_ARRAY_LAYOUT_I32, abi.TKY_ARRAY_LAYOUT_U32, abi.TKY_ARRAY_LAYOUT_F32 => 4,
+        abi.TKY_ARRAY_LAYOUT_I64, abi.TKY_ARRAY_LAYOUT_F64, abi.TKY_ARRAY_LAYOUT_U64 => 8,
         else => @sizeOf(abi.TkyVal),
     };
 }
 
-inline fn vecI64Data(v: *abi.TkyVec) [*]i64 {
+inline fn vecTypedData(comptime T: type, v: *abi.TkyVec) [*]T {
     return @ptrCast(@alignCast(v.data.?));
+}
+
+inline fn vecTypedDataConst(comptime T: type, v: *const abi.TkyVec) [*]const T {
+    return @ptrCast(@alignCast(v.data.?));
+}
+
+inline fn vecI64Data(v: *abi.TkyVec) [*]i64 {
+    return vecTypedData(i64, v);
 }
 
 inline fn vecI64DataConst(v: *const abi.TkyVec) [*]const i64 {
-    return @ptrCast(@alignCast(v.data.?));
+    return vecTypedDataConst(i64, v);
 }
 
 inline fn vecF64Data(v: *abi.TkyVec) [*]f64 {
-    return @ptrCast(@alignCast(v.data.?));
+    return vecTypedData(f64, v);
 }
 
 inline fn vecF64DataConst(v: *const abi.TkyVec) [*]const f64 {
-    return @ptrCast(@alignCast(v.data.?));
+    return vecTypedDataConst(f64, v);
 }
 
 pub inline fn vecBorrowVal(v: *const abi.TkyVec, idx: usize) abi.TkyVal {
     return switch (v.hdr.tag) {
         abi.TKY_ARRAY_LAYOUT_I64 => abi.tkyInt(vecI64DataConst(v)[idx]),
         abi.TKY_ARRAY_LAYOUT_F64 => abi.tkyF64(vecF64DataConst(v)[idx]),
+        abi.TKY_ARRAY_LAYOUT_I8 => abi.tkyInt(@as(i64, vecTypedDataConst(i8, v)[idx])),
+        abi.TKY_ARRAY_LAYOUT_U8 => abi.tkyUint(@as(u64, vecTypedDataConst(u8, v)[idx])),
+        abi.TKY_ARRAY_LAYOUT_BOOL => abi.tkyBool(vecTypedDataConst(u8, v)[idx] != 0),
+        abi.TKY_ARRAY_LAYOUT_I16 => abi.tkyInt(@as(i64, vecTypedDataConst(i16, v)[idx])),
+        abi.TKY_ARRAY_LAYOUT_U16 => abi.tkyUint(@as(u64, vecTypedDataConst(u16, v)[idx])),
+        abi.TKY_ARRAY_LAYOUT_I32 => abi.tkyInt(@as(i64, vecTypedDataConst(i32, v)[idx])),
+        abi.TKY_ARRAY_LAYOUT_U32 => abi.tkyUint(@as(u64, vecTypedDataConst(u32, v)[idx])),
+        abi.TKY_ARRAY_LAYOUT_F32 => abi.tkyF32(vecTypedDataConst(f32, v)[idx]),
+        abi.TKY_ARRAY_LAYOUT_U64 => abi.tkyUint(vecTypedDataConst(u64, v)[idx]),
         else => v.data.?[idx],
     };
 }
 
 pub inline fn vecReadVal(v: *const abi.TkyVec, idx: usize) abi.TkyVal {
-    return switch (v.hdr.tag) {
-        abi.TKY_ARRAY_LAYOUT_I64 => abi.tkyInt(vecI64DataConst(v)[idx]),
-        abi.TKY_ARRAY_LAYOUT_F64 => abi.tkyF64(vecF64DataConst(v)[idx]),
-        else => rc.retain(v.data.?[idx]),
-    };
+    return if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL)
+        rc.retain(v.data.?[idx])
+    else
+        vecBorrowVal(v, idx);
 }
 
 inline fn valMatchesLayout(layout: u32, val: abi.TkyVal) bool {
     return switch (layout) {
         abi.TKY_ARRAY_LAYOUT_I64 => val.tag == abi.TKY_TAG_INT,
         abi.TKY_ARRAY_LAYOUT_F64 => val.tag == abi.TKY_TAG_F64,
+        abi.TKY_ARRAY_LAYOUT_I8 => val.tag == abi.TKY_TAG_INT and val.payload.i64_val >= -128 and val.payload.i64_val <= 127,
+        abi.TKY_ARRAY_LAYOUT_U8 => val.tag == abi.TKY_TAG_UINT and val.payload.u64_val <= 255,
+        abi.TKY_ARRAY_LAYOUT_BOOL => val.tag == abi.TKY_TAG_BOOL,
+        abi.TKY_ARRAY_LAYOUT_I16 => val.tag == abi.TKY_TAG_INT and val.payload.i64_val >= -32768 and val.payload.i64_val <= 32767,
+        abi.TKY_ARRAY_LAYOUT_U16 => val.tag == abi.TKY_TAG_UINT and val.payload.u64_val <= 65535,
+        abi.TKY_ARRAY_LAYOUT_I32 => val.tag == abi.TKY_TAG_INT and val.payload.i64_val >= -2147483648 and val.payload.i64_val <= 2147483647,
+        abi.TKY_ARRAY_LAYOUT_U32 => val.tag == abi.TKY_TAG_UINT and val.payload.u64_val <= 4294967295,
+        abi.TKY_ARRAY_LAYOUT_F32 => val.tag == abi.TKY_TAG_F32,
+        abi.TKY_ARRAY_LAYOUT_U64 => val.tag == abi.TKY_TAG_UINT,
         else => true,
     };
 }
 
-inline fn vecWriteSlotAssumeMatch(v: *abi.TkyVec, idx: usize, val: abi.TkyVal) void {
+inline fn vecWriteFlatSlotAssumeMatch(v: *abi.TkyVec, idx: usize, val: abi.TkyVal) void {
     switch (v.hdr.tag) {
         abi.TKY_ARRAY_LAYOUT_I64 => vecI64Data(v)[idx] = val.payload.i64_val,
         abi.TKY_ARRAY_LAYOUT_F64 => vecF64Data(v)[idx] = val.payload.f64_val,
-        else => v.data.?[idx] = rc.retain(val),
+        abi.TKY_ARRAY_LAYOUT_I8 => vecTypedData(i8, v)[idx] = @truncate(val.payload.i64_val),
+        abi.TKY_ARRAY_LAYOUT_U8 => vecTypedData(u8, v)[idx] = @truncate(val.payload.u64_val),
+        abi.TKY_ARRAY_LAYOUT_BOOL => vecTypedData(u8, v)[idx] = @intFromBool(val.payload.b_val),
+        abi.TKY_ARRAY_LAYOUT_I16 => vecTypedData(i16, v)[idx] = @truncate(val.payload.i64_val),
+        abi.TKY_ARRAY_LAYOUT_U16 => vecTypedData(u16, v)[idx] = @truncate(val.payload.u64_val),
+        abi.TKY_ARRAY_LAYOUT_I32 => vecTypedData(i32, v)[idx] = @truncate(val.payload.i64_val),
+        abi.TKY_ARRAY_LAYOUT_U32 => vecTypedData(u32, v)[idx] = @truncate(val.payload.u64_val),
+        abi.TKY_ARRAY_LAYOUT_F32 => vecTypedData(f32, v)[idx] = val.payload.f32_val,
+        abi.TKY_ARRAY_LAYOUT_U64 => vecTypedData(u64, v)[idx] = val.payload.u64_val,
+        else => unreachable,
+    }
+}
+
+inline fn vecWriteSlotAssumeMatch(v: *abi.TkyVec, idx: usize, val: abi.TkyVal) void {
+    if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL) {
+        v.data.?[idx] = rc.retain(val);
+    } else {
+        vecWriteFlatSlotAssumeMatch(v, idx, val);
     }
 }
 
 inline fn vecReplaceSlotAssumeMatch(v: *abi.TkyVec, idx: usize, val: abi.TkyVal) void {
-    switch (v.hdr.tag) {
-        abi.TKY_ARRAY_LAYOUT_I64 => vecI64Data(v)[idx] = val.payload.i64_val,
-        abi.TKY_ARRAY_LAYOUT_F64 => vecF64Data(v)[idx] = val.payload.f64_val,
-        else => {
-            const nv = rc.retain(val);
-            rc.release(v.data.?[idx]);
-            v.data.?[idx] = nv;
-        },
+    if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL) {
+        const nv = rc.retain(val);
+        rc.release(v.data.?[idx]);
+        v.data.?[idx] = nv;
+    } else {
+        vecWriteFlatSlotAssumeMatch(v, idx, val);
     }
 }
 
@@ -154,15 +197,7 @@ fn vecPromoteToBoxed(v: *abi.TkyVec) void {
     if (v.cap > max_elems) rc.tky_oom_abort("vecPromoteToBoxed");
     const raw = sys.calloc(v.cap, @sizeOf(abi.TkyVal)) orelse rc.tky_oom_abort("vecPromoteToBoxed");
     const dst: [*]abi.TkyVal = @ptrCast(@alignCast(raw));
-    if (v.len > 0) {
-        if (layout == abi.TKY_ARRAY_LAYOUT_I64) {
-            const src = vecI64DataConst(v);
-            for (0..v.len) |i| dst[i] = abi.tkyInt(src[i]);
-        } else {
-            const src = vecF64DataConst(v);
-            for (0..v.len) |i| dst[i] = abi.tkyF64(src[i]);
-        }
-    }
+    for (0..v.len) |i| dst[i] = vecBorrowVal(v, i);
     if (v.data) |old| sys.free(@ptrCast(old));
     v.data = dst;
     v.hdr.tag = abi.TKY_ARRAY_LAYOUT_VAL;
@@ -268,9 +303,10 @@ fn arrClone(src: *const abi.TkyVec, kind: u32, min_cap: usize) *abi.TkyVec {
             const dd = dst.data.?;
             for (0..src.len) |i| dd[i] = rc.retain(sd[i]);
         } else {
+            const elem_size = vecElemSize(src.hdr.tag);
             const sd: [*]const u8 = @ptrCast(src.data.?);
             const dd: [*]u8 = @ptrCast(dst.data.?);
-            @memcpy(dd[0 .. src.len * 8], sd[0 .. src.len * 8]);
+            @memcpy(dd[0 .. src.len * elem_size], sd[0 .. src.len * elem_size]);
         }
     }
     return dst;
@@ -313,13 +349,7 @@ fn vecToList(comptime kind: u32, arr: abi.TkyVal) abi.TkyVal {
     const b: *abi.TkyBox = @ptrCast(@alignCast(obj));
     b.len = @intCast(v.len);
     const fields = b.fieldsPtr();
-    if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_I64) {
-        const src = vecI64DataConst(v);
-        for (0..v.len) |i| fields[i] = abi.tkyInt(src[i]);
-    } else {
-        const src = vecF64DataConst(v);
-        for (0..v.len) |i| fields[i] = abi.tkyF64(src[i]);
-    }
+    for (0..v.len) |i| fields[i] = vecBorrowVal(v, i);
     return abi.tkyObj(&b.hdr);
 }
 
@@ -385,9 +415,10 @@ fn arraySliceCopy(v: *const abi.TkyVec, start: usize, end: usize) abi.TkyVal {
             const dst = out.data.?;
             for (0..slen) |i| dst[i] = rc.retain(src[start + i]);
         } else {
+            const elem_size = vecElemSize(v.hdr.tag);
             const src: [*]const u8 = @ptrCast(v.data.?);
             const dst: [*]u8 = @ptrCast(out.data.?);
-            @memcpy(dst[0 .. slen * 8], src[start * 8 .. (start + slen) * 8]);
+            @memcpy(dst[0 .. slen * elem_size], src[start * elem_size .. (start + slen) * elem_size]);
         }
     }
     return abi.tkyObj(&out.hdr);
@@ -838,7 +869,7 @@ pub export fn tky_array_slice(arr: abi.TkyVal, start: i64, end: i64) callconv(.c
     const n: i64 = @intCast(v.len);
     const lo = @max(start, 0);
     const hi = @min(end, n);
-    if (lo >= hi) return tky_array_empty();
+    if (lo >= hi) return abi.tkyObj(&arrAllocLayout(abi.TKY_OBJ_ARRAY, v.hdr.tag, 0).hdr);
     return arraySliceCopy(v, @intCast(lo), @intCast(hi));
 }
 
@@ -891,9 +922,10 @@ pub export fn tky_array_concat(a: abi.TkyVal, b: abi.TkyVal) callconv(.c) abi.Tk
                     const dd = dst.data.?;
                     for (0..lb) |i| dd[la + i] = vecReadVal(src, i);
                 } else {
+                    const elem_size = vecElemSize(dst.hdr.tag);
                     const sd: [*]const u8 = @ptrCast(src.data.?);
                     const dd: [*]u8 = @ptrCast(dst.data.?);
-                    @memcpy(dd[la * 8 .. (la + lb) * 8], sd[0 .. lb * 8]);
+                    @memcpy(dd[la * elem_size .. (la + lb) * elem_size], sd[0 .. lb * elem_size]);
                 }
             }
             dst.len = la + lb;
@@ -916,9 +948,10 @@ pub export fn tky_array_concat(a: abi.TkyVal, b: abi.TkyVal) callconv(.c) abi.Tk
             const dd = out.data.?;
             for (0..la) |i| dd[i] = vecReadVal(va.?, i);
         } else {
+            const elem_size = vecElemSize(out_layout);
             const sa: [*]const u8 = @ptrCast(va.?.data.?);
             const dd: [*]u8 = @ptrCast(out.data.?);
-            @memcpy(dd[0 .. la * 8], sa[0 .. la * 8]);
+            @memcpy(dd[0 .. la * elem_size], sa[0 .. la * elem_size]);
         }
     }
     if (lb > 0) {
@@ -926,9 +959,10 @@ pub export fn tky_array_concat(a: abi.TkyVal, b: abi.TkyVal) callconv(.c) abi.Tk
             const dd = out.data.?;
             for (0..lb) |i| dd[la + i] = vecReadVal(vb.?, i);
         } else {
+            const elem_size = vecElemSize(out_layout);
             const sb: [*]const u8 = @ptrCast(vb.?.data.?);
             const dd: [*]u8 = @ptrCast(out.data.?);
-            @memcpy(dd[la * 8 .. (la + lb) * 8], sb[0 .. lb * 8]);
+            @memcpy(dd[la * elem_size .. (la + lb) * elem_size], sb[0 .. lb * elem_size]);
         }
     }
     return abi.tkyObj(&out.hdr);
@@ -1089,9 +1123,10 @@ pub export fn tky_array_concat_chunks(chunks: abi.TkyVal) callconv(.c) abi.TkyVa
                     off += 1;
                 }
             } else {
+                const elem_size = vecElemSize(out_layout);
                 const sd: [*]const u8 = @ptrCast(cv.data.?);
                 const dd: [*]u8 = @ptrCast(res.data.?);
-                @memcpy(dd[off * 8 .. (off + cv.len) * 8], sd[0 .. cv.len * 8]);
+                @memcpy(dd[off * elem_size .. (off + cv.len) * elem_size], sd[0 .. cv.len * elem_size]);
                 off += cv.len;
             }
         }
@@ -1369,9 +1404,10 @@ fn arrayParallelExec(
                             }
                         }
                     } else {
+                        const elem_size = vecElemSize(res.hdr.tag);
                         const dst: [*]u8 = @ptrCast(res.data.?);
                         const src: [*]const u8 = @ptrCast(cv.data.?);
-                        @memcpy(dst[offset * 8 .. (offset + cv.len) * 8], src[0 .. cv.len * 8]);
+                        @memcpy(dst[offset * elem_size .. (offset + cv.len) * elem_size], src[0 .. cv.len * elem_size]);
                         offset += cv.len;
                     }
                 } else {
@@ -1849,6 +1885,417 @@ pub export fn tky_mut_array_push_i64_slow(v: *abi.TkyVec, val: i64) callconv(.c)
 
 pub export fn tky_mut_array_push_f64_slow(v: *abi.TkyVec, val: f64) callconv(.c) void {
     mutArrayPushTypedSlow(abi.TKY_ARRAY_LAYOUT_F64, v, val, "tky_mut_array_push_f64_slow");
+}
+
+// ============================================================================
+// Narrow & Unified Packed Array / MutableArray C ABI Exports (1B/2B/4B/8B)
+// ============================================================================
+
+inline fn isFlatLayoutId(layout: u32) bool {
+    return layout >= abi.TKY_ARRAY_LAYOUT_I64 and layout <= abi.TKY_ARRAY_LAYOUT_U64;
+}
+
+inline fn boxedValFromI64Layout(layout: u32, val: i64) abi.TkyVal {
+    return switch (layout) {
+        abi.TKY_ARRAY_LAYOUT_I8 => abi.tkyInt(@as(i64, @as(i8, @truncate(val)))),
+        abi.TKY_ARRAY_LAYOUT_I16 => abi.tkyInt(@as(i64, @as(i16, @truncate(val)))),
+        abi.TKY_ARRAY_LAYOUT_I32 => abi.tkyInt(@as(i64, @as(i32, @truncate(val)))),
+        abi.TKY_ARRAY_LAYOUT_I64 => abi.tkyInt(val),
+        abi.TKY_ARRAY_LAYOUT_U8 => abi.tkyUint(@as(u64, @as(u8, @truncate(@as(u64, @bitCast(val)))))),
+        abi.TKY_ARRAY_LAYOUT_U16 => abi.tkyUint(@as(u64, @as(u16, @truncate(@as(u64, @bitCast(val)))))),
+        abi.TKY_ARRAY_LAYOUT_U32 => abi.tkyUint(@as(u64, @as(u32, @truncate(@as(u64, @bitCast(val)))))),
+        abi.TKY_ARRAY_LAYOUT_U64 => abi.tkyUint(@as(u64, @bitCast(val))),
+        abi.TKY_ARRAY_LAYOUT_BOOL => abi.tkyBool(val != 0),
+        else => abi.tkyInt(val),
+    };
+}
+
+inline fn writePackedI64Layout(layout: u32, v: *abi.TkyVec, idx: usize, val: i64) void {
+    switch (layout) {
+        abi.TKY_ARRAY_LAYOUT_I8 => vecTypedData(i8, v)[idx] = @truncate(val),
+        abi.TKY_ARRAY_LAYOUT_U8 => vecTypedData(u8, v)[idx] = @truncate(@as(u64, @bitCast(val))),
+        abi.TKY_ARRAY_LAYOUT_BOOL => vecTypedData(u8, v)[idx] = @intFromBool(val != 0),
+        abi.TKY_ARRAY_LAYOUT_I16 => vecTypedData(i16, v)[idx] = @truncate(val),
+        abi.TKY_ARRAY_LAYOUT_U16 => vecTypedData(u16, v)[idx] = @truncate(@as(u64, @bitCast(val))),
+        abi.TKY_ARRAY_LAYOUT_I32 => vecTypedData(i32, v)[idx] = @truncate(val),
+        abi.TKY_ARRAY_LAYOUT_U32 => vecTypedData(u32, v)[idx] = @truncate(@as(u64, @bitCast(val))),
+        abi.TKY_ARRAY_LAYOUT_I64 => vecI64Data(v)[idx] = val,
+        abi.TKY_ARRAY_LAYOUT_U64 => vecTypedData(u64, v)[idx] = @bitCast(val),
+        else => unreachable,
+    }
+}
+
+fn vecFromListLayout(comptime kind: u32, list: abi.TkyVal, layout: u32) abi.TkyVal {
+    if (!isFlatLayoutId(layout)) return vecFromList(kind, list);
+    const n: usize = rc.tky_box_len(list);
+    if (n == 0) return abi.tkyObj(&arrAllocLayout(kind, layout, 0).hdr);
+    const b: *const abi.TkyBox = @ptrCast(@alignCast(list.payload.obj.?));
+    const fields = b.fieldsConstPtr();
+    for (0..n) |i| {
+        if (!valMatchesLayout(layout, fields[i])) return vecFromList(kind, list);
+    }
+    const v = arrAllocLayout(kind, layout, n);
+    v.len = n;
+    for (0..n) |i| vecWriteFlatSlotAssumeMatch(v, i, fields[i]);
+    return abi.tkyObj(&v.hdr);
+}
+
+pub export fn tky_array_empty_layout(layout: u32) callconv(.c) abi.TkyVal {
+    const eff = if (isFlatLayoutId(layout)) layout else abi.TKY_ARRAY_LAYOUT_VAL;
+    return abi.tkyObj(&arrAllocLayout(abi.TKY_OBJ_ARRAY, eff, 0).hdr);
+}
+
+pub export fn tky_array_from_list_layout(list: abi.TkyVal, layout: u32) callconv(.c) abi.TkyVal {
+    return vecFromListLayout(abi.TKY_OBJ_ARRAY, list, layout);
+}
+
+pub export fn tky_mut_array_new_layout(layout: u32) callconv(.c) abi.TkyVal {
+    const eff = if (isFlatLayoutId(layout)) layout else abi.TKY_ARRAY_LAYOUT_VAL;
+    return abi.tkyObj(&arrAllocLayout(abi.TKY_OBJ_MUT_ARRAY, eff, 0).hdr);
+}
+
+pub export fn tky_mut_array_with_capacity_layout(cap: i64, layout: u32) callconv(.c) abi.TkyVal {
+    const eff = if (isFlatLayoutId(layout)) layout else abi.TKY_ARRAY_LAYOUT_VAL;
+    return abi.tkyObj(&arrAllocLayout(abi.TKY_OBJ_MUT_ARRAY, eff, capacityHint(cap)).hdr);
+}
+
+pub export fn tky_mut_array_from_list_layout(list: abi.TkyVal, layout: u32) callconv(.c) abi.TkyVal {
+    return vecFromListLayout(abi.TKY_OBJ_MUT_ARRAY, list, layout);
+}
+
+pub export fn tky_array_push_i64_layout_obj(obj: ?*abi.TkyObjHeader, val: i64, layout: u32) callconv(.c) *abi.TkyObjHeader {
+    const eff = if (isFlatLayoutId(layout)) layout else abi.TKY_ARRAY_LAYOUT_VAL;
+    if (eff == abi.TKY_ARRAY_LAYOUT_VAL or eff == abi.TKY_ARRAY_LAYOUT_F64 or eff == abi.TKY_ARRAY_LAYOUT_F32) {
+        return arrayPushTypedObj(abi.TKY_ARRAY_LAYOUT_I64, obj, val, "tky_array_push_layout");
+    }
+    const o = obj orelse {
+        const nv = arrAllocLayout(abi.TKY_OBJ_ARRAY, eff, 8);
+        writePackedI64Layout(eff, nv, 0, val);
+        nv.len = 1;
+        return &nv.hdr;
+    };
+    if (o.kind != abi.TKY_OBJ_ARRAY) {
+        const nv = arrAllocLayout(abi.TKY_OBJ_ARRAY, eff, 8);
+        writePackedI64Layout(eff, nv, 0, val);
+        nv.len = 1;
+        return &nv.hdr;
+    }
+    const v: *abi.TkyVec = @ptrCast(@alignCast(o));
+    const elem_sz = vecElemSize(eff);
+    if (rc.isUniqueObj(&v.hdr)) {
+        if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL and v.len == 0 and v.data == null) v.hdr.tag = eff;
+        rc.incCowReuse();
+        if (v.hdr.tag == eff) {
+            if (v.len == v.cap) {
+                if (v.cap > (max_usize / elem_sz) / 2) rc.tky_oom_abort("tky_array_push_layout");
+                vecEnsureCapOrAbort(v, if (v.cap == 0) 8 else v.cap * 2, "tky_array_push_layout");
+            }
+            writePackedI64Layout(eff, v, v.len, val);
+            v.len += 1;
+            return rc.retainObj(&v.hdr).?;
+        }
+        if (v.hdr.tag != abi.TKY_ARRAY_LAYOUT_VAL) vecPromoteToBoxed(v);
+        if (v.len == v.cap) {
+            if (v.cap > (max_usize / @sizeOf(abi.TkyVal)) / 2) rc.tky_oom_abort("tky_array_push_layout");
+            vecEnsureCapOrAbort(v, if (v.cap == 0) 8 else v.cap * 2, "tky_array_push_layout");
+        }
+        v.data.?[v.len] = boxedValFromI64Layout(eff, val);
+        v.len += 1;
+        return rc.retainObj(&v.hdr).?;
+    }
+    const ncap = @max(v.len + 1, 8);
+    if (v.hdr.tag == eff) {
+        const nv = arrClone(v, abi.TKY_OBJ_ARRAY, ncap);
+        writePackedI64Layout(eff, nv, nv.len, val);
+        nv.len += 1;
+        return &nv.hdr;
+    }
+    if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL and v.len == 0) {
+        const nv = arrAllocLayout(abi.TKY_OBJ_ARRAY, eff, ncap);
+        writePackedI64Layout(eff, nv, 0, val);
+        nv.len = 1;
+        return &nv.hdr;
+    }
+    const nv = arrCloneBoxed(v, abi.TKY_OBJ_ARRAY, ncap);
+    nv.data.?[nv.len] = boxedValFromI64Layout(eff, val);
+    nv.len += 1;
+    return &nv.hdr;
+}
+
+pub export fn tky_array_push_i64_layout(arr: abi.TkyVal, val: i64, layout: u32) callconv(.c) abi.TkyVal {
+    return abi.tkyObj(tky_array_push_i64_layout_obj(abi.tkyValAsObj(arr, abi.TKY_OBJ_ARRAY), val, layout));
+}
+
+pub export fn tky_array_push_f32_obj(obj: ?*abi.TkyObjHeader, val: f32) callconv(.c) *abi.TkyObjHeader {
+    const f32_l = abi.TKY_ARRAY_LAYOUT_F32;
+    const o = obj orelse {
+        const nv = arrAllocLayout(abi.TKY_OBJ_ARRAY, f32_l, 8);
+        vecTypedData(f32, nv)[0] = val;
+        nv.len = 1;
+        return &nv.hdr;
+    };
+    if (o.kind != abi.TKY_OBJ_ARRAY) {
+        const nv = arrAllocLayout(abi.TKY_OBJ_ARRAY, f32_l, 8);
+        vecTypedData(f32, nv)[0] = val;
+        nv.len = 1;
+        return &nv.hdr;
+    }
+    const v: *abi.TkyVec = @ptrCast(@alignCast(o));
+    if (rc.isUniqueObj(&v.hdr)) {
+        if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL and v.len == 0 and v.data == null) v.hdr.tag = f32_l;
+        rc.incCowReuse();
+        if (v.hdr.tag == f32_l) {
+            if (v.len == v.cap) {
+                if (v.cap > (max_usize / 4) / 2) rc.tky_oom_abort("tky_array_push_f32");
+                vecEnsureCapOrAbort(v, if (v.cap == 0) 8 else v.cap * 2, "tky_array_push_f32");
+            }
+            vecTypedData(f32, v)[v.len] = val;
+            v.len += 1;
+            return rc.retainObj(&v.hdr).?;
+        }
+        if (v.hdr.tag != abi.TKY_ARRAY_LAYOUT_VAL) vecPromoteToBoxed(v);
+        if (v.len == v.cap) {
+            if (v.cap > (max_usize / @sizeOf(abi.TkyVal)) / 2) rc.tky_oom_abort("tky_array_push_f32");
+            vecEnsureCapOrAbort(v, if (v.cap == 0) 8 else v.cap * 2, "tky_array_push_f32");
+        }
+        v.data.?[v.len] = abi.tkyF32(val);
+        v.len += 1;
+        return rc.retainObj(&v.hdr).?;
+    }
+    const ncap = @max(v.len + 1, 8);
+    if (v.hdr.tag == f32_l) {
+        const nv = arrClone(v, abi.TKY_OBJ_ARRAY, ncap);
+        vecTypedData(f32, nv)[nv.len] = val;
+        nv.len += 1;
+        return &nv.hdr;
+    }
+    if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL and v.len == 0) {
+        const nv = arrAllocLayout(abi.TKY_OBJ_ARRAY, f32_l, ncap);
+        vecTypedData(f32, nv)[0] = val;
+        nv.len = 1;
+        return &nv.hdr;
+    }
+    const nv = arrCloneBoxed(v, abi.TKY_OBJ_ARRAY, ncap);
+    nv.data.?[nv.len] = abi.tkyF32(val);
+    nv.len += 1;
+    return &nv.hdr;
+}
+
+pub export fn tky_array_push_f32(arr: abi.TkyVal, val: f32) callconv(.c) abi.TkyVal {
+    return abi.tkyObj(tky_array_push_f32_obj(abi.tkyValAsObj(arr, abi.TKY_OBJ_ARRAY), val));
+}
+
+fn arraySetI64LayoutInPlaceOrClone(v: *abi.TkyVec, idx: usize, val: i64, layout: u32) *abi.TkyObjHeader {
+    if (rc.isUniqueObj(&v.hdr)) {
+        rc.incCowReuse();
+        if (v.hdr.tag == layout) {
+            writePackedI64Layout(layout, v, idx, val);
+        } else {
+            if (v.hdr.tag != abi.TKY_ARRAY_LAYOUT_VAL) vecPromoteToBoxed(v);
+            rc.release(v.data.?[idx]);
+            v.data.?[idx] = boxedValFromI64Layout(layout, val);
+        }
+        return rc.retainObj(&v.hdr).?;
+    }
+    if (v.hdr.tag == layout) {
+        const copy = arrClone(v, abi.TKY_OBJ_ARRAY, v.len);
+        writePackedI64Layout(layout, copy, idx, val);
+        return &copy.hdr;
+    }
+    const copy = arrCloneBoxed(v, abi.TKY_OBJ_ARRAY, v.len);
+    rc.release(copy.data.?[idx]);
+    copy.data.?[idx] = boxedValFromI64Layout(layout, val);
+    return &copy.hdr;
+}
+
+pub export fn tky_array_unsafe_set_i64_layout_obj(obj: ?*abi.TkyObjHeader, idx: i64, val: i64, layout: u32) callconv(.c) *abi.TkyObjHeader {
+    const o = obj orelse rc.tky_bounds_trap("Array", idx, 0);
+    if (o.kind != abi.TKY_OBJ_ARRAY) rc.tky_bounds_trap("Array", idx, 0);
+    const v: *abi.TkyVec = @ptrCast(@alignCast(o));
+    if (idx < 0 or @as(u64, @bitCast(idx)) >= v.len) rc.tky_bounds_trap("Array", idx, @intCast(v.len));
+    return arraySetI64LayoutInPlaceOrClone(v, @intCast(idx), val, layout);
+}
+
+pub export fn tky_array_unsafe_set_i64_layout(arr: abi.TkyVal, idx: i64, val: i64, layout: u32) callconv(.c) abi.TkyVal {
+    return abi.tkyObj(tky_array_unsafe_set_i64_layout_obj(abi.tkyValAsObj(arr, abi.TKY_OBJ_ARRAY), idx, val, layout));
+}
+
+pub export fn tky_array_set_i64_layout_obj(obj: ?*abi.TkyObjHeader, idx: i64, val: i64, layout: u32) callconv(.c) abi.TkyVal {
+    const o = obj orelse return rc.tky_option_none();
+    if (o.kind != abi.TKY_OBJ_ARRAY) return rc.tky_option_none();
+    const v: *abi.TkyVec = @ptrCast(@alignCast(o));
+    if (idx < 0 or @as(u64, @bitCast(idx)) >= v.len) return rc.tky_option_none();
+    const updated = abi.tkyObj(arraySetI64LayoutInPlaceOrClone(v, @intCast(idx), val, layout));
+    const opt = rc.tky_option_some(updated);
+    rc.release(updated);
+    return opt;
+}
+
+pub export fn tky_array_set_i64_layout(arr: abi.TkyVal, idx: i64, val: i64, layout: u32) callconv(.c) abi.TkyVal {
+    return tky_array_set_i64_layout_obj(abi.tkyValAsObj(arr, abi.TKY_OBJ_ARRAY), idx, val, layout);
+}
+
+fn arraySetF32InPlaceOrClone(v: *abi.TkyVec, idx: usize, val: f32) *abi.TkyObjHeader {
+    const f32_l = abi.TKY_ARRAY_LAYOUT_F32;
+    if (rc.isUniqueObj(&v.hdr)) {
+        rc.incCowReuse();
+        if (v.hdr.tag == f32_l) {
+            vecTypedData(f32, v)[idx] = val;
+        } else {
+            if (v.hdr.tag != abi.TKY_ARRAY_LAYOUT_VAL) vecPromoteToBoxed(v);
+            rc.release(v.data.?[idx]);
+            v.data.?[idx] = abi.tkyF32(val);
+        }
+        return rc.retainObj(&v.hdr).?;
+    }
+    if (v.hdr.tag == f32_l) {
+        const copy = arrClone(v, abi.TKY_OBJ_ARRAY, v.len);
+        vecTypedData(f32, copy)[idx] = val;
+        return &copy.hdr;
+    }
+    const copy = arrCloneBoxed(v, abi.TKY_OBJ_ARRAY, v.len);
+    rc.release(copy.data.?[idx]);
+    copy.data.?[idx] = abi.tkyF32(val);
+    return &copy.hdr;
+}
+
+pub export fn tky_array_unsafe_set_f32_obj(obj: ?*abi.TkyObjHeader, idx: i64, val: f32) callconv(.c) *abi.TkyObjHeader {
+    const o = obj orelse rc.tky_bounds_trap("Array", idx, 0);
+    if (o.kind != abi.TKY_OBJ_ARRAY) rc.tky_bounds_trap("Array", idx, 0);
+    const v: *abi.TkyVec = @ptrCast(@alignCast(o));
+    if (idx < 0 or @as(u64, @bitCast(idx)) >= v.len) rc.tky_bounds_trap("Array", idx, @intCast(v.len));
+    return arraySetF32InPlaceOrClone(v, @intCast(idx), val);
+}
+
+pub export fn tky_array_unsafe_set_f32(arr: abi.TkyVal, idx: i64, val: f32) callconv(.c) abi.TkyVal {
+    return abi.tkyObj(tky_array_unsafe_set_f32_obj(abi.tkyValAsObj(arr, abi.TKY_OBJ_ARRAY), idx, val));
+}
+
+pub export fn tky_array_set_f32_obj(obj: ?*abi.TkyObjHeader, idx: i64, val: f32) callconv(.c) abi.TkyVal {
+    const o = obj orelse return rc.tky_option_none();
+    if (o.kind != abi.TKY_OBJ_ARRAY) return rc.tky_option_none();
+    const v: *abi.TkyVec = @ptrCast(@alignCast(o));
+    if (idx < 0 or @as(u64, @bitCast(idx)) >= v.len) return rc.tky_option_none();
+    const updated = abi.tkyObj(arraySetF32InPlaceOrClone(v, @intCast(idx), val));
+    const opt = rc.tky_option_some(updated);
+    rc.release(updated);
+    return opt;
+}
+
+pub export fn tky_array_set_f32(arr: abi.TkyVal, idx: i64, val: f32) callconv(.c) abi.TkyVal {
+    return tky_array_set_f32_obj(abi.tkyValAsObj(arr, abi.TKY_OBJ_ARRAY), idx, val);
+}
+
+pub export fn tky_mut_array_push_i64_layout_slow(v: *abi.TkyVec, val: i64, layout: u32) callconv(.c) void {
+    const elem_sz = vecElemSize(layout);
+    if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL and v.len == 0 and v.data == null and isFlatLayoutId(layout)) {
+        v.hdr.tag = layout;
+    }
+    if (v.hdr.tag == layout and isFlatLayoutId(layout)) {
+        if (v.len == v.cap) {
+            if (v.cap > (max_usize / elem_sz) / 2) rc.tky_oom_abort("tky_mut_array_push_layout_slow");
+            vecEnsureCapOrAbort(v, if (v.cap == 0) 8 else v.cap * 2, "tky_mut_array_push_layout_slow");
+        }
+        writePackedI64Layout(layout, v, v.len, val);
+        v.len += 1;
+        return;
+    }
+    tky_mut_array_push_slow(v, boxedValFromI64Layout(layout, val));
+}
+
+pub export fn tky_mut_array_push_f32_slow(v: *abi.TkyVec, val: f32) callconv(.c) void {
+    const f32_l = abi.TKY_ARRAY_LAYOUT_F32;
+    if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL and v.len == 0 and v.data == null) {
+        v.hdr.tag = f32_l;
+    }
+    if (v.hdr.tag == f32_l) {
+        if (v.len == v.cap) {
+            if (v.cap > (max_usize / 4) / 2) rc.tky_oom_abort("tky_mut_array_push_f32_slow");
+            vecEnsureCapOrAbort(v, if (v.cap == 0) 8 else v.cap * 2, "tky_mut_array_push_f32_slow");
+        }
+        vecTypedData(f32, v)[v.len] = val;
+        v.len += 1;
+        return;
+    }
+    tky_mut_array_push_slow(v, abi.tkyF32(val));
+}
+
+pub export fn tky_mut_array_set_i64_layout_slow(v: *abi.TkyVec, idx: i64, val: i64, layout: u32) callconv(.c) void {
+    if (idx < 0 or @as(u64, @bitCast(idx)) >= v.len) return;
+    mutArraySetUnchecked(v, @intCast(idx), boxedValFromI64Layout(layout, val));
+}
+
+pub export fn tky_mut_array_set_f32_slow(v: *abi.TkyVec, idx: i64, val: f32) callconv(.c) void {
+    if (idx < 0 or @as(u64, @bitCast(idx)) >= v.len) return;
+    mutArraySetUnchecked(v, @intCast(idx), abi.tkyF32(val));
+}
+
+fn repackValVecInto(v: *const abi.TkyVec, layout: u32, cap: usize) ?*anyopaque {
+    if (cap == 0) return null;
+    const elem_sz = vecElemSize(layout);
+    if (cap > max_usize / elem_sz) rc.tky_oom_abort("vec_ensure_layout");
+    const raw = sys.calloc(cap, elem_sz) orelse rc.tky_oom_abort("vec_ensure_layout");
+    const tmp_hdr: abi.TkyObjHeader = .{ .tag = layout };
+    var tmp_vec: abi.TkyVec = .{ .hdr = tmp_hdr, .len = v.len, .cap = cap, .data = @ptrCast(@alignCast(raw)) };
+    const src = v.data.?;
+    for (0..v.len) |i| vecWriteFlatSlotAssumeMatch(&tmp_vec, i, src[i]);
+    return raw;
+}
+
+fn valVecAllMatch(v: *const abi.TkyVec, layout: u32) bool {
+    if (v.len == 0) return true;
+    const src = v.data orelse return false;
+    for (0..v.len) |i| {
+        if (!valMatchesLayout(layout, src[i])) return false;
+    }
+    return true;
+}
+
+pub export fn tky_array_ensure_layout_obj(obj: ?*abi.TkyObjHeader, layout: u32) callconv(.c) ?*abi.TkyObjHeader {
+    const o = obj orelse return null;
+    if (o.kind != abi.TKY_OBJ_ARRAY or !isFlatLayoutId(layout)) return rc.retainObj(o);
+    const v: *abi.TkyVec = @ptrCast(@alignCast(o));
+    if (v.hdr.tag == layout or v.hdr.tag != abi.TKY_ARRAY_LAYOUT_VAL) return rc.retainObj(o);
+    if (!valVecAllMatch(v, layout)) return rc.retainObj(o);
+    if (rc.isUniqueObj(&v.hdr)) {
+        const raw = repackValVecInto(v, layout, v.len);
+        if (v.data) |old| sys.free(@ptrCast(old));
+        v.data = if (raw) |r| @ptrCast(@alignCast(r)) else null;
+        v.cap = v.len;
+        v.hdr.tag = layout;
+        rc.incCowReuse();
+        return rc.retainObj(o);
+    }
+    const nv = arrAllocLayout(abi.TKY_OBJ_ARRAY, layout, v.len);
+    nv.len = v.len;
+    if (v.len > 0) {
+        const src = v.data.?;
+        for (0..v.len) |i| vecWriteFlatSlotAssumeMatch(nv, i, src[i]);
+    }
+    return &nv.hdr;
+}
+
+pub export fn tky_array_ensure_layout(arr: abi.TkyVal, layout: u32) callconv(.c) abi.TkyVal {
+    if (arr.tag != abi.TKY_TAG_OBJ) return arr;
+    return abi.tkyObj(tky_array_ensure_layout_obj(arr.payload.obj, layout));
+}
+
+pub export fn tky_mut_array_ensure_layout_obj_inplace(obj: ?*abi.TkyObjHeader, layout: u32) callconv(.c) void {
+    const o = obj orelse return;
+    if (o.kind != abi.TKY_OBJ_MUT_ARRAY or !isFlatLayoutId(layout)) return;
+    const v: *abi.TkyVec = @ptrCast(@alignCast(o));
+    if (v.hdr.tag == layout or v.hdr.tag != abi.TKY_ARRAY_LAYOUT_VAL) return;
+    if (!valVecAllMatch(v, layout)) return;
+    const ncap = @max(v.cap, v.len);
+    const raw = repackValVecInto(v, layout, ncap);
+    if (v.data) |old| sys.free(@ptrCast(old));
+    v.data = if (raw) |r| @ptrCast(@alignCast(r)) else null;
+    v.cap = ncap;
+    v.hdr.tag = layout;
+}
+
+pub export fn tky_mut_array_ensure_layout_inplace(arr: abi.TkyVal, layout: u32) callconv(.c) void {
+    tky_mut_array_ensure_layout_obj_inplace(abi.tkyValAsObj(arr, abi.TKY_OBJ_MUT_ARRAY), layout);
 }
 
 // ============================================================================

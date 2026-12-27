@@ -146,6 +146,15 @@ _Static_assert(offsetof(TkyString, data) == 32, "TkyString.data offset must be 3
 #define TKY_ARRAY_LAYOUT_VAL 0U
 #define TKY_ARRAY_LAYOUT_I64 1U
 #define TKY_ARRAY_LAYOUT_F64 2U
+#define TKY_ARRAY_LAYOUT_I8 3U
+#define TKY_ARRAY_LAYOUT_U8 4U
+#define TKY_ARRAY_LAYOUT_BOOL 5U
+#define TKY_ARRAY_LAYOUT_I16 6U
+#define TKY_ARRAY_LAYOUT_U16 7U
+#define TKY_ARRAY_LAYOUT_I32 8U
+#define TKY_ARRAY_LAYOUT_U32 9U
+#define TKY_ARRAY_LAYOUT_F32 10U
+#define TKY_ARRAY_LAYOUT_U64 11U
 
 typedef struct {
     TkyObjHeader hdr;
