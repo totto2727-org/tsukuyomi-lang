@@ -38,7 +38,6 @@ typedef enum {
     TKY_OBJ_RECORD  = 2,
     TKY_OBJ_ADT     = 3,
     TKY_OBJ_TUPLE   = 4,
-    TKY_OBJ_LIST    = 5,
     TKY_OBJ_CLOSURE = 6,
     TKY_OBJ_SLAB    = 7,
     TKY_OBJ_ERROR   = 8,
@@ -788,7 +787,6 @@ int64_t tky_str_compare(TkyVal a, TkyVal b);
 bool tky_str_starts_with(TkyVal s, TkyVal prefix);
 bool tky_str_ends_with(TkyVal s, TkyVal suffix);
 TkyVal tky_str_trim(TkyVal s);
-TkyVal tky_str_split(TkyVal s, TkyVal sep);
 TkyVal tky_str_split_array(TkyVal s, TkyVal sep);
 
 /* Immutable Array (Perceus rc == 1 COW in-place reuse) */
@@ -797,10 +795,6 @@ TkyVal tky_array_new(uint32_t len, const TkyVal* elems);
 TkyVal tky_array_new_layout(uint32_t len, const TkyVal* elems, uint32_t layout);
 TkyVal tky_array_empty_i64(void);
 TkyVal tky_array_empty_f64(void);
-TkyVal tky_array_from_list(TkyVal list);
-TkyVal tky_array_from_list_i64(TkyVal list);
-TkyVal tky_array_from_list_f64(TkyVal list);
-TkyVal tky_array_to_list(TkyVal arr);
 int64_t tky_array_len(TkyVal arr);
 TkyVal tky_array_get(TkyVal arr, int64_t idx);
 TkyVal tky_array_get_opt(TkyVal arr, int64_t idx);
@@ -849,16 +843,11 @@ TkyVal tky_imap_get_opt(TkyVal map, TkyVal key);
 TkyVal tky_imap_get_or(TkyVal map, TkyVal key, TkyVal def_val);
 TkyVal tky_imap_set(TkyVal map, TkyVal key, TkyVal val);
 TkyVal tky_imap_remove(TkyVal map, TkyVal key);
-TkyVal tky_imap_keys(TkyVal map);
-TkyVal tky_imap_values(TkyVal map);
-TkyVal tky_imap_entries(TkyVal map);
 TkyVal tky_imap_keys_array(TkyVal map);
 TkyVal tky_imap_values_array(TkyVal map);
 TkyVal tky_imap_entries_array(TkyVal map);
 TkyVal tky_imap_from_array(TkyVal arr);
 TkyVal tky_imap_to_array(TkyVal map);
-TkyVal tky_imap_from_list(TkyVal list);
-TkyVal tky_imap_to_list(TkyVal map);
 
 /* Immutable Set a (Perceus rc == 1 COW in-place reuse, structural elements) */
 TkyVal tky_set_empty(void);
@@ -869,8 +858,6 @@ TkyVal tky_set_remove(TkyVal set, TkyVal elem);
 TkyVal tky_set_union(TkyVal a, TkyVal b);
 TkyVal tky_set_diff(TkyVal a, TkyVal b);
 TkyVal tky_set_from_array(TkyVal arr);
-TkyVal tky_set_from_list(TkyVal list);
-TkyVal tky_set_to_list(TkyVal set);
 TkyVal tky_set_to_array(TkyVal set);
 
 /* MutableArray a */
@@ -894,8 +881,6 @@ void tky_mut_array_clear(TkyVal arr);
 TkyVal tky_mut_array_to_array(TkyVal arr);
 TkyVal tky_mut_array_from_array(TkyVal arr);
 TkyVal tky_mut_array_from_array_layout(TkyVal arr, uint32_t layout);
-TkyVal tky_mut_array_to_list(TkyVal arr);
-TkyVal tky_mut_array_from_list(TkyVal list);
 
 /* MutableMap k v */
 TkyVal tky_mut_map_new(void);
@@ -907,8 +892,6 @@ TkyVal tky_mut_map_get_or(TkyVal map, TkyVal key, TkyVal def_val);
 void tky_mut_map_set(TkyVal map, TkyVal key, TkyVal val);
 void tky_mut_map_remove(TkyVal map, TkyVal key);
 void tky_mut_map_clear(TkyVal map);
-TkyVal tky_mut_map_keys(TkyVal map);
-TkyVal tky_mut_map_values(TkyVal map);
 TkyVal tky_mut_map_keys_array(TkyVal map);
 TkyVal tky_mut_map_values_array(TkyVal map);
 TkyVal tky_mut_map_to_map(TkyVal map);
@@ -925,7 +908,6 @@ void tky_mut_set_clear(TkyVal set);
 TkyVal tky_mut_set_to_set(TkyVal set);
 TkyVal tky_mut_set_from_set(TkyVal set);
 TkyVal tky_mut_set_to_array(TkyVal set);
-TkyVal tky_mut_set_to_list(TkyVal set);
 
 /* MutableBuffer */
 TkyVal tky_mut_buf_new(void);
@@ -967,7 +949,6 @@ TkyStatus tky_fs_read_bytes(TkyVal path, TkyOutcome* out);
 bool tky_fs_write_bytes(TkyVal path, TkyVal buf);
 bool tky_fs_append_bytes(TkyVal path, TkyVal buf);
 TkyStatus tky_fs_list_dir_array(TkyVal path, TkyOutcome* out);
-TkyStatus tky_fs_list_dir(TkyVal path, TkyOutcome* out);
 bool tky_fs_is_dir(TkyVal path);
 bool tky_fs_exists(TkyVal path);
 TkyStatus tky_fs_mkdir_all(TkyVal path, TkyOutcome* out);
@@ -976,10 +957,8 @@ TkyStatus tky_fs_readlink(TkyVal path, TkyOutcome* out);
 TkyStatus tky_fs_chmod(TkyVal path, int64_t mode, TkyOutcome* out);
 TkyStatus tky_fs_mkdtemp(TkyVal prefix, TkyOutcome* out);
 TkyVal tky_env_args_array(void);
-TkyVal tky_env_args(void);
 TkyVal tky_env_get_or(TkyVal key, TkyVal def_val);
 TkyVal tky_env_entries_array(void);
-TkyVal tky_env_entries(void);
 TkyStatus tky_sys_random_bytes(int64_t count, TkyOutcome* out);
 int64_t tky_sys_umask(void);
 int64_t tky_sys_uid(void);
@@ -1218,16 +1197,6 @@ static inline TkyVal tky_compress_dispatch_raw_bytes(int64_t op, TkyVal data, in
     return tup;
 }
 
-/* List */
-TkyVal tky_list_new(uint32_t len, const TkyVal* elems);
-int64_t tky_list_len(TkyVal list);
-TkyVal tky_list_get(TkyVal list, int64_t idx); /* returns retained value */
-TkyVal tky_list_get_opt(TkyVal list, int64_t idx);
-TkyVal tky_list_get_or(TkyVal list, int64_t idx, TkyVal def_val);
-TkyVal tky_list_unsafe_get(TkyVal list, int64_t idx);
-TkyStatus tky_list_map(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal fn_val, TkyVal list, TkyOutcome* out);
-TkyStatus tky_list_fold(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal fn_val, TkyVal init, TkyVal list, TkyOutcome* out);
-
 /* Closure */
 TkyVal tky_closure_new(TkyClosureFn fn, uint32_t ncaptures, const TkyVal* captures);
 TkyVal tky_closure_new_coro(
@@ -1273,7 +1242,6 @@ _Static_assert(offsetof(TkySlab, len) == 32, "TkySlab.len offset must be 32");
 _Static_assert(offsetof(TkySlab, data) == 64, "TkySlab.data offset must be 64");
 
 TkyVal tky_slab_from_array(TkyVal arr);
-TkyVal tky_slab_from_list(TkyVal list);
 TkyVal tky_slab_from_i64_slice(const int64_t* data, uint64_t len);
 int64_t tky_slab_len(TkyVal slab);
 int64_t tky_slab_get(TkyVal slab, int64_t idx);
@@ -1375,15 +1343,6 @@ static inline void tky_slab_set_inline(TkyVal slab, int64_t idx, int64_t val) {
 
 static inline void tky_slab_set_unchecked(TkyVal slab, int64_t idx, int64_t val) {
     tky_slab_set_obj_unchecked(slab.obj, idx, val);
-}
-
-static inline TkyVal tky_list_get_obj_unchecked(const TkyObjHeader* obj, int64_t idx) {
-    const TkyBox* b = (const TkyBox*)obj;
-    return tky_retain(b->fields[(size_t)idx]);
-}
-
-static inline TkyVal tky_list_get_unchecked(TkyVal list, int64_t idx) {
-    return tky_list_get_obj_unchecked(list.obj, idx);
 }
 
 static inline int64_t tky_str_len_obj_inline(const TkyObjHeader* obj) {
@@ -2351,7 +2310,6 @@ int64_t tky_fiber_worker_id(TkyFiberCtx* ctx);
 TkyStatus tky_fiber_fork(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal thunk, TkyOutcome* out);
 TkyStatus tky_fiber_join(TkyFiberCtx* ctx, TkyVal fiber_val, TkyOutcome* out);
 TkyStatus tky_fiber_zip(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal left_thunk, TkyVal right_thunk, TkyOutcome* out);
-TkyStatus tky_fiber_all(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal thunk_list, TkyOutcome* out);
 TkyStatus tky_fiber_all_array(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal thunk_arr, TkyOutcome* out);
 TkyStatus tky_fiber_race(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal left_thunk, TkyVal right_thunk, TkyOutcome* out);
 TkyStatus tky_clock_timeout(TkyFiberCtx* ctx, const TkyEnv* env, int64_t ms, TkyVal thunk, TkyOutcome* out);
@@ -2443,7 +2401,6 @@ TkyCoroPoll tky_coro_park_queue_take(TkyFiberCtx* ctx, TkyVal q, int32_t resume_
 
 /* Built-in stackless combinator frame constructors */
 TkyCoroFrame* tky_coro_new_fiber_zip(const TkyEnv* env, TkyVal left_thunk, TkyVal right_thunk);
-TkyCoroFrame* tky_coro_new_fiber_all(const TkyEnv* env, TkyVal thunk_list);
 TkyCoroFrame* tky_coro_new_fiber_all_array(const TkyEnv* env, TkyVal thunk_arr);
 TkyCoroFrame* tky_coro_new_fiber_race(const TkyEnv* env, TkyVal left_thunk, TkyVal right_thunk);
 TkyCoroFrame* tky_coro_new_fiber_blocking(const TkyEnv* env, TkyVal thunk);
@@ -2470,7 +2427,6 @@ int tky_runtime_run_coro(TkyMainCoroCreateFn entry_create);
 TkyVal tky_simd_box(uint8_t elem, uint16_t lanes, const void* data, uint16_t byte_len);
 const uint8_t* tky_simd_unbox_ptr(TkyVal v, uint8_t elem, uint16_t lanes, uint16_t byte_len);
 void tky_simd_from_array(TkyVal arr, uint8_t elem, uint16_t lanes, void* out_bytes);
-void tky_simd_from_list(TkyVal list, uint8_t elem, uint16_t lanes, void* out_bytes);
 TkyVal tky_simd_to_array(const void* in_bytes, uint8_t elem, uint16_t lanes);
 TkyVal tky_simd_store_slab(TkyVal slab, int64_t byte_off, const void* in_bytes, uint16_t byte_len, bool aligned);
 void tky_simd_check_bounds(int64_t byte_off, int64_t width, int64_t total_bytes, bool aligned);

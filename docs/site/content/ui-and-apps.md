@@ -18,10 +18,10 @@ slug: "ui-and-apps"
 pub fn demoView : @ui.ReactiveScope -> @ui.ReadSignal { count : Int, title : String } -> @ui.TemplatePlan
 pub fn demoView scope modelSig =
   @ui.view (\m ->
-    @ui.column (@array.fromList [
+    @ui.column [
       @ui.text m.title,
       @ui.text (@int.toString m.count)
-    ])) scope modelSig
+    ]) scope modelSig
 ```
 
 ## Signal・Computed・Scope {#reactive}
@@ -57,7 +57,7 @@ let _ = (tree, html)
 1 つの Tailwind ユーティリティ文字列から、CSP 準拠の外部 Web CSS とネイティブ Flex/Grid レイアウト値（`LayoutStyle`）の双方を同時生成します。ボタンやフォーム、オーバーレイ、フォーカス制御などの基本部品は `std/ui_base` に揃っています。
 
 ```tky
-let classes = @array.fromList [
+let classes = [
   "flex", "items-center", "justify-between", "gap-3", "text-sm", "font-medium"
 ]
 let _ = classes

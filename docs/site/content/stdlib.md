@@ -155,7 +155,7 @@ let _ = (node, html)
 仮想クロックとタスク切り替え探索で並行バグを再現し、`tky-oracle-sched:v1:` トークンで失敗スケジュールをそのまま再実行できます。
 
 ```tky
-let token = @oracle.encodeScheduleToken 777 (@array.fromList [0, 1, 0])
+let token = @oracle.encodeScheduleToken 777 [0, 1, 0]
 let decoded = @oracle.decodeScheduleToken token
 -- token == "tky-oracle-sched:v1:777:0,1,0"
 let _ = decoded

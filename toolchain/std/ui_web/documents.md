@@ -5,7 +5,7 @@ Use `document` to describe a page and `renderDocument` to serialize it into one 
 ```tky
 fn guidePage : @ui.TemplatePlan -> String
 fn guidePage plan =
-  let head = @array.fromList [
+  let head = [
     @ui_web.DocumentCsp (@ui_web.documentCsp true),
     @ui_web.DocumentDescription "Getting started",
     @ui_web.DocumentPreload @ui_web.PreloadFont "/assets/guide.woff2",

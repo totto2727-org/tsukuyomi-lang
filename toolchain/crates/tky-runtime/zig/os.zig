@@ -766,20 +766,6 @@ pub export fn tky_env_args_array() callconv(.c) TkyVal {
     return abi.tkyObj(&arr_obj.hdr);
 }
 
-pub export fn tky_env_args() callconv(.c) TkyVal {
-    const argv = g_argv orelse return rc.tky_list_new(0, null);
-    if (g_argc <= 1) return rc.tky_list_new(0, null);
-    const n: usize = @intCast(g_argc - 1);
-    const vals: [*]TkyVal = @ptrCast(@alignCast(rc.xcalloc(n, @sizeOf(TkyVal), "tky_env_args").?));
-    for (0..n) |i| {
-        vals[i] = string.tky_str_from_cstr(argv[i + 1]);
-    }
-    const list = rc.tky_list_new(@intCast(n), vals);
-    for (0..n) |i| rc.release(vals[i]);
-    std.c.free(vals);
-    return list;
-}
-
 pub export fn tky_env_get_or(key: TkyVal, def_val: TkyVal) callconv(.c) TkyVal {
     if (std.c.getenv(string.tky_str_cstr(key))) |val| {
         return string.tky_str_from_cstr(val);
@@ -798,22 +784,6 @@ pub export fn tky_env_entries_array() callconv(.c) TkyVal {
         for (0..count) |i| dst[i] = string.tky_str_from_cstr(envp[i]);
     }
     return abi.tkyObj(&arr_obj.hdr);
-}
-
-pub export fn tky_env_entries() callconv(.c) TkyVal {
-    const envp = getEnviron() orelse return rc.tky_list_new(0, null);
-    var count: usize = 0;
-    while (envp[count] != null) : (count += 1) {}
-    if (count == 0) return rc.tky_list_new(0, null);
-    const raw = std.c.calloc(count, @sizeOf(TkyVal)) orelse return rc.tky_list_new(0, null);
-    const vals: [*]TkyVal = @ptrCast(@alignCast(raw));
-    for (0..count) |i| {
-        vals[i] = string.tky_str_from_cstr(envp[i]);
-    }
-    const list = rc.tky_list_new(@intCast(count), vals);
-    for (0..count) |i| rc.release(vals[i]);
-    std.c.free(vals);
-    return list;
 }
 
 pub export fn tky_sys_random_bytes(count: i64, out: *TkyOutcome) callconv(.c) TkyStatus {
@@ -869,8 +839,7 @@ pub export fn tky_proc_run(prog: TkyVal, args_list: TkyVal, out: *TkyOutcome) ca
     fiber.enterFfiCurrent();
     defer fiber.exitFfiCurrent();
     const prog_s = string.tky_str_cstr(prog);
-    const is_arr = abi.tkyValAsObj(args_list, abi.TKY_OBJ_ARRAY) != null;
-    var argc_extra = if (is_arr) collections.tky_array_len(args_list) else rc.tky_list_len(args_list);
+    var argc_extra = collections.tky_array_len(args_list);
     if (argc_extra < 0) argc_extra = 0;
     const extra_n: usize = @intCast(argc_extra);
     if (extra_n > std.math.maxInt(usize) - 2) rc.tky_oom_abort("tky_proc_run");
@@ -882,7 +851,7 @@ pub export fn tky_proc_run(prog: TkyVal, args_list: TkyVal, out: *TkyOutcome) ca
         null;
     argv[0] = prog_s;
     for (0..extra_n) |i| {
-        const val = if (is_arr) collections.tky_array_get(args_list, @intCast(i)) else rc.tky_list_get(args_list, @intCast(i));
+        const val = collections.tky_array_get(args_list, @intCast(i));
         retained.?[i] = val;
         argv[i + 1] = string.tky_str_cstr(val);
     }
@@ -942,8 +911,7 @@ pub export fn tky_proc_capture(prog: TkyVal, args_list: TkyVal, out: *TkyOutcome
     fiber.enterFfiCurrent();
     defer fiber.exitFfiCurrent();
     const prog_s = string.tky_str_cstr(prog);
-    const is_arr = abi.tkyValAsObj(args_list, abi.TKY_OBJ_ARRAY) != null;
-    var argc_extra = if (is_arr) collections.tky_array_len(args_list) else rc.tky_list_len(args_list);
+    var argc_extra = collections.tky_array_len(args_list);
     if (argc_extra < 0) argc_extra = 0;
     const extra_n: usize = @intCast(argc_extra);
 
@@ -978,7 +946,7 @@ pub export fn tky_proc_capture(prog: TkyVal, args_list: TkyVal, out: *TkyOutcome
         null;
     argv[0] = prog_s;
     for (0..extra_n) |i| {
-        const val = if (is_arr) collections.tky_array_get(args_list, @intCast(i)) else rc.tky_list_get(args_list, @intCast(i));
+        const val = collections.tky_array_get(args_list, @intCast(i));
         retained.?[i] = val;
         argv[i + 1] = string.tky_str_cstr(val);
     }
@@ -1424,52 +1392,6 @@ pub export fn tky_fs_list_dir_array(path: TkyVal, out: *TkyOutcome) callconv(.c)
     }
     std.c.free(@ptrCast(names));
     out.value = abi.tkyObj(&arr_obj.hdr);
-    return .ok;
-}
-
-pub export fn tky_fs_list_dir(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus {
-    const p = string.tky_str_cstr(path);
-    const d = std.c.opendir(p) orelse {
-        var msg: [512]u8 = undefined;
-        _ = snprintf(&msg, msg.len, "failed to open dir '%s': %s", p, strerror(std.c._errno().*));
-        return makeIoError(@ptrCast(&msg), out);
-    };
-    var cap: usize = 16;
-    var count: usize = 0;
-    var names: [*][*:0]u8 = @ptrCast(@alignCast(rc.xcalloc(cap, @sizeOf([*:0]u8), "tky_fs_list_dir").?));
-    while (std.c.readdir(d)) |ent| {
-        const name = std.mem.sliceTo(&ent.name, 0);
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-        if (count == cap) {
-            if (cap > std.math.maxInt(usize) / 2) rc.tky_oom_abort("tky_fs_list_dir");
-            cap *= 2;
-            names = @ptrCast(@alignCast(rc.xreallocArray(@ptrCast(names), cap, @sizeOf([*:0]u8), "tky_fs_list_dir")));
-        }
-        const dup_raw = std.c.malloc(name.len + 1) orelse rc.tky_oom_abort("tky_fs_list_dir");
-        const dup: [*]u8 = @ptrCast(dup_raw);
-        @memcpy(dup[0..name.len], name);
-        dup[name.len] = 0;
-        names[count] = @ptrCast(dup);
-        count += 1;
-    }
-    _ = std.c.closedir(d);
-    if (count > 1) {
-        rc.qsort(@ptrCast(names), count, @sizeOf([*:0]u8), cmpCstrC);
-    }
-    const vals: ?[*]TkyVal = if (count > 0)
-        @ptrCast(@alignCast(rc.xcalloc(count, @sizeOf(TkyVal), "tky_fs_list_dir")))
-    else
-        null;
-    for (0..count) |i| {
-        vals.?[i] = string.tky_str_from_cstr(names[i]);
-        std.c.free(names[i]);
-    }
-    std.c.free(@ptrCast(names));
-    out.value = rc.tky_list_new(@intCast(count), vals);
-    if (vals) |arr| {
-        for (0..count) |i| rc.release(arr[i]);
-        std.c.free(arr);
-    }
     return .ok;
 }
 

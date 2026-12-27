@@ -101,10 +101,10 @@ pub(all) record PatchUser {
 
 ```tky
 let input = "[{\"start\":5,\"end\":1},{\"start\":false}]"
-let result = @schema.decodeStringAll (@schema.list DateRange.schema) input 3
+let result = @schema.decodeStringAll (@schema.array DateRange.schema) input 3
 ```
 
-この例では、結果が `@result.Err` のときの `List DecodeError` に、順に `$[0]`、`$[1].start`、`$[1].end` が入ります。1 件目は日付の前後関係、2 件目は型、3 件目は必須フィールドの欠落です。各エラーのパスと説明は `@schema.decodeErrorParts` で取り出せます。フィールドのデコードが失敗したレコードでは、全体の述語を実行しません。
+この例では、結果が `@result.Err` のときの `Array DecodeError` に、順に `$[0]`、`$[1].start`、`$[1].end` が入ります。1 件目は日付の前後関係、2 件目は型、3 件目は必須フィールドの欠落です。各エラーのパスと説明は `@schema.decodeErrorParts` で取り出せます。フィールドのデコードが失敗したレコードでは、全体の述語を実行しません。
 
 最後の引数は入力全体で共有する上限です。1〜100 に丸め、上限に達すると検査を止めます。JSON の構文エラーは `$` の 1 件です。HTTP の本文サイズ制限は別に設定します。
 

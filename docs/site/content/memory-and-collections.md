@@ -12,12 +12,12 @@ Tsukuyomi は GC の一時停止がなく、すべてのヒープ値が最後の
 
 ## 不変デフォルトの `Array` / `Map` / `Set` {#immutable}
 
-`Array`・`Map`・`Set`・`List` は不変ですが、他に参照が残っていない（単独所有の）ときは余計なコピーをせずにその場で更新されます。
+`Array`・`Map`・`Set` は不変ですが、他に参照が残っていない（単独所有の）ときは余計なコピーをせずにその場で更新されます。
 
 ```tky
 pub fn updateScores : Unit -> (Int, Int)
 pub fn updateScores () =
-  let scores = @array.fromList [10, 20, 30]
+  let scores = [10, 20, 30]
   let updated = @array.set scores 1 99
   let flags = @map.set (@map.empty ()) "ready" true
   let tags = @set.add (@set.empty ()) "v1"
@@ -28,10 +28,9 @@ pub fn updateScores () =
 
 | 型 / 名前空間 | 主な操作 |
 | --- | --- |
-| `Array a`（`@array`） | `empty`, `fromList`, `toList`, `len`, `get`, `getOpt`, `push`, `set`, `slice`, `concat`, `map`, `fold`, `filter` |
-| `Map k v`（`@map`） | `empty`, `len`, `has`, `getOr`, `getOpt`, `set`, `remove`, `keys`, `values`, `entries`, `toList`, `fromList` |
-| `Set a`（`@set`） | `empty`, `len`, `has`, `add`, `remove`, `union`, `diff`, `fromList`, `toList`, `toArray` |
-| `List a`（`@list`） | `len`, `get`, `map`, `fold` |
+| `Array a`（`@array`） | `empty`, `len`, `get`, `getOpt`, `push`, `set`, `slice`, `concat`, `map`, `fold`, `filter` |
+| `Map k v`（`@map`） | `empty`, `len`, `has`, `getOr`, `getOpt`, `set`, `remove`, `keys`, `values`, `entries`, `toArray`, `fromArray` |
+| `Set a`（`@set`） | `empty`, `len`, `has`, `add`, `remove`, `union`, `diff`, `fromArray`, `toArray` |
 | `String`（`@str`） | `concat`, `len`, `byteAt`, `slice`, `fromByte`, `parseInt`, `contains`, `startsWith`, `endsWith`, `trim`, `split` |
 
 ## リークゼロの自動検査 {#leak-check}
@@ -40,7 +39,7 @@ pub fn updateScores () =
 
 ```tky
 let before = @rt.cowReuses ()
-let arr = @array.fromList [1, 2, 3]
+let arr = [1, 2, 3]
 let arr2 = @array.set arr 1 99
 let _ = @test.assertEq (@array.get arr2 1) 99
 let _ = @test.assertTrue (@rt.cowReuses () >= before)

@@ -82,9 +82,9 @@ fn parseIntChecked(bytes: []const u8) ?i64 {
 
 fn appendSplitPart(elems: *?[*]TkyVal, count: *usize, cap: *usize, part: TkyVal) void {
     if (count.* == cap.*) {
-        if (cap.* > std.math.maxInt(usize) / 2) rc.tky_oom_abort("tky_str_split");
+        if (cap.* > std.math.maxInt(usize) / 2) rc.tky_oom_abort("tky_str_split_array");
         cap.* *= 2;
-        elems.* = @ptrCast(@alignCast(rc.xreallocArray(elems.*, cap.*, @sizeOf(TkyVal), "tky_str_split")));
+        elems.* = @ptrCast(@alignCast(rc.xreallocArray(elems.*, cap.*, @sizeOf(TkyVal), "tky_str_split_array")));
     }
     elems.*.?[count.*] = part;
     count.* += 1;
@@ -403,57 +403,6 @@ pub export fn tky_str_trim(s: TkyVal) callconv(.c) TkyVal {
     while (end > start and isAsciiWs(data[end - 1])) : (end -= 1) {}
     if (start == 0 and end == data.len) return rc.retain(s);
     return tky_str_new(data.ptr + start, end - start);
-}
-
-pub export fn tky_str_split(s: TkyVal, sep: TkyVal) callconv(.c) TkyVal {
-    const data = strSliceOf(s);
-    const sp = strSliceOf(sep);
-    if (sp.len == 0) {
-        const raw = if (data.len > 0) rc.xcalloc(data.len, @sizeOf(TkyVal), "tky_str_split") else null;
-        const elems: ?[*]TkyVal = if (raw) |p| @ptrCast(@alignCast(p)) else null;
-        if (elems) |arr| {
-            for (data, 0..) |_, i| {
-                arr[i] = tky_str_new(data.ptr + i, 1);
-            }
-        }
-        const list = rc.tky_list_new(@intCast(data.len), elems);
-        if (elems) |arr| {
-            for (0..data.len) |i| rc.release(arr[i]);
-            sys.free(arr);
-        }
-        return list;
-    }
-
-    var cap: usize = 8;
-    var count: usize = 0;
-    var elems: ?[*]TkyVal = @ptrCast(@alignCast(rc.xcalloc(cap, @sizeOf(TkyVal), "tky_str_split")));
-    var start: usize = 0;
-    var i: usize = 0;
-
-    if (sp.len == 1) {
-        const sep_ch = sp[0];
-        while (i < data.len) {
-            const pos = std.mem.indexOfScalarPos(u8, data, i, sep_ch) orelse break;
-            appendSplitPart(&elems, &count, &cap, tky_str_new(data.ptr + start, pos - start));
-            i = pos + 1;
-            start = i;
-        }
-    } else {
-        while (i + sp.len <= data.len) {
-            const pos = std.mem.indexOfPos(u8, data, i, sp) orelse break;
-            appendSplitPart(&elems, &count, &cap, tky_str_new(data.ptr + start, pos - start));
-            i = pos + sp.len;
-            start = i;
-        }
-    }
-
-    appendSplitPart(&elems, &count, &cap, tky_str_new(data.ptr + start, data.len - start));
-    const list = rc.tky_list_new(@intCast(count), elems);
-    if (elems) |arr| {
-        for (0..count) |j| rc.release(arr[j]);
-        sys.free(arr);
-    }
-    return list;
 }
 
 pub export fn tky_str_split_array(s: TkyVal, sep: TkyVal) callconv(.c) TkyVal {

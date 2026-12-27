@@ -1181,12 +1181,6 @@ pub fn Make(comptime rt: type) type {
             return out;
         }
 
-        pub fn simdFromList(comptime elem: u8, comptime lanes: u16, comptime Vec: type, list: abi.TkyVal) Vec {
-            var out: Vec = undefined;
-            rt.buffer.tky_simd_from_list(list, elem, lanes, &out);
-            return out;
-        }
-
         pub fn simdToArray(comptime elem: u8, comptime lanes: u16, comptime Vec: type, v: Vec) abi.TkyVal {
             var tmp: Vec = v;
             return rt.buffer.tky_simd_to_array(&tmp, elem, lanes);

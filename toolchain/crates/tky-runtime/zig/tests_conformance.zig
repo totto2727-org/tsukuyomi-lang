@@ -2,6 +2,7 @@ const std = @import("std");
 const abi = @import("abi.zig");
 const rc = @import("rc.zig");
 const fiber = @import("fiber.zig");
+const collections = @import("collections.zig");
 const string = @import("string.zig");
 
 const c = std.c;
@@ -591,15 +592,15 @@ fn mainCoroFiberAllErrPriorityCreate() callconv(.c) ?*abi.TkyCoroFrame {
     const c0 = rc.tky_closure_new(leftNestedScopeFiber, 1, &cap);
     const c1 = rc.tky_closure_new(rightErrAfterSleepFiber, 0, null);
     const elems = [_]abi.TkyVal{ c0, c1 };
-    const list = rc.tky_list_new(2, &elems);
+    const arr = collections.tky_array_new(2, &elems);
     rc.release(c0);
     rc.release(c1);
     const S = struct {
-        const Frame = struct { hdr: abi.TkyCoroFrame, list: abi.TkyVal };
+        const Frame = struct { hdr: abi.TkyCoroFrame, arr: abi.TkyVal };
         fn r(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, rs: c_int, rv: abi.TkyVal, os: ?*c_int, ov: ?*abi.TkyOutcome) callconv(.c) c_int {
             const f: *Frame = @ptrCast(@alignCast(raw.?));
             if (f.hdr.state == 0) {
-                return fiber.tky_coro_push_frame(ctx.?, fiber.tky_coro_new_fiber_all(env, f.list), 1, &f.hdr);
+                return fiber.tky_coro_push_frame(ctx.?, fiber.tky_coro_new_fiber_all_array(env, f.arr), 1, &f.hdr);
             }
             std.debug.assert(@atomicLoad(i64, &g_children_active, .seq_cst) == 0);
             @atomicStore(i64, &g_witness_status, rs, .seq_cst);
@@ -610,12 +611,12 @@ fn mainCoroFiberAllErrPriorityCreate() callconv(.c) ?*abi.TkyCoroFrame {
         }
         fn d(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
             const f: *Frame = @ptrCast(@alignCast(raw.?));
-            rc.release(f.list);
+            rc.release(f.arr);
             rc.tky_coro_free(@ptrCast(f), @sizeOf(Frame));
         }
     };
     const f: *S.Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(S.Frame)).?));
-    f.* = .{ .hdr = .{ .resume_fn = S.r, .drop_fn = S.d }, .list = list };
+    f.* = .{ .hdr = .{ .resume_fn = S.r, .drop_fn = S.d }, .arr = arr };
     return &f.hdr;
 }
 

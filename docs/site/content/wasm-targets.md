@@ -88,7 +88,7 @@ let entry = @cloudflare.WorkerEntryConfig {
   enableScheduled = false,
   enableQueue = false,
   durableObjectClasses = @array.empty (),
-  requiredSecrets = @array.fromList ["API_TOKEN"],
+  requiredSecrets = ["API_TOKEN"],
   bindings = @array.empty ()
 }
 let _ = (envSnap, entry)

@@ -47,7 +47,7 @@ Direct-style Effect runtime via Evidence Passing, single-chain Layer.provideMerg
 | Tsukuyomi API                                            | Kind   | Source Equivalents                 | Effect Contract   | Notes                |
 | -------------------------------------------------------- | ------ | ---------------------------------- | ----------------- | -------------------- |
 | `type StreamStep a e / type Stream a e r`                | `type` | Effect Stream / Pull / Take        | Pull-based        | Lazy step evaluation |
-| `empty / fail / fromArray / fromArrayChunked / fromList` | `fn`   | Stream.empty / fail / fromIterable | Pure constructors | Zero eager buffering |
+| `empty / fail / fromArray / fromArrayChunked` | `fn`   | Stream.empty / fail / fromIterable | Pure constructors | Zero eager buffering |
 
 #### Constraints and Differences
 

@@ -37,19 +37,19 @@ Parser message updates: accept `"c"`, `"rust"`, `"ts"`, `"swift"`, or `"kotlin"`
 
 Add separate dead-code-eliminated declaration lists and call instructions (mirroring `tsForeignDecls` / `MCallForeignTs`):
 
-- `swiftForeignDecls : List MirSwiftForeignDecl`
-- `kotlinForeignDecls : List MirKotlinForeignDecl`
-- `MCallForeignSwift Int Int (List MirForeignArg) ForeignTy String`
-- `MCallForeignKotlin Int Int (List MirForeignArg) ForeignTy String`
+- `swiftForeignDecls : Array MirSwiftForeignDecl`
+- `kotlinForeignDecls : Array MirKotlinForeignDecl`
+- `MCallForeignSwift Int Int (Array MirForeignArg) ForeignTy String`
+- `MCallForeignKotlin Int Int (Array MirForeignArg) ForeignTy String`
 
 Each foreign declaration carries:
 - `id : Int` (0-based dense index)
 - `modulePath : String` (relative `.swift` or `.kt`/package path)
 - `exportName : String` (Swift function name / Kotlin top-level or object method name)
 - `isAsync : Bool` (true when Swift `async throws` / Kotlin `suspend` thunk is generated)
-- `params : List ForeignTy`
+- `params : Array ForeignTy`
 - `ret : ForeignTy`
-- `allowedCaps : List MirCapDesc` (reuse `MirTsCapDesc` / `MirTsCapKind` or factor a shared `MirForeignCapDesc`)
+- `allowedCaps : Array MirCapDesc` (reuse `MirTsCapDesc` / `MirTsCapKind` or factor a shared `MirForeignCapDesc`)
 - `bridgeErrorTag : Int` (`900005` for Swift, `900006` for Kotlin)
 
 ### 1.3 Built-in Error Tag Reservation (`compiler/types/builtins.tky`, `checker.tky`)

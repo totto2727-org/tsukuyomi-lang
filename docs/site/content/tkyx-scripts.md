@@ -35,11 +35,11 @@ fn checkJson path =
 
 pub fn main () =
   let args = @env.args ()
-  if @list.len args == 0 then
+  if @array.len args == 0 then
     @io.eprintln "usage: validate.tkyx <file.json>"
   else
     let _ =
-      checkJson (@list.get args 0)
+      checkJson (@array.get args 0)
         |> catch
           | IoError { message } ->
             let _ = @io.eprintln message

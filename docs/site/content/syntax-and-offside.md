@@ -201,7 +201,7 @@ pub fn computeDiscount price =
 
 ## 組み込み型と予約語 {#keywords}
 
-主な組み込み型は `Int`、`Bool`、`String`、`Unit`、`(a, b)`、`List a`、`Array a`、`Map k v`、`Set a`、`Mutable*`、`Slab Int`、`Deferred a`、`Queue a`、`Semaphore`、`Schedule` です。次の識別子は予約語のため変数名やフィールド名には使えません。
+主な組み込み型は `Int`、`Bool`、`String`、`Unit`、`(a, b)`、`Array a`、`Map k v`、`Set a`、`Mutable*`、`Slab Int`、`Deferred a`、`Queue a`、`Semaphore`、`Schedule` です。次の識別子は予約語のため変数名やフィールド名には使えません。
 
 ```text
 pub   all   type   record   deriving   error   capability   layer

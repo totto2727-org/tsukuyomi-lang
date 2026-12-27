@@ -82,7 +82,7 @@ let _ = @pbt.runLoop 100 (\i ->
 仮想クロックとタスクのインターリーブ探索で、通常テストでは再現しにくい競合バグを検出します。失敗時に発行される **`tky-oracle-sched:v1:`** トークンを使うと、まったく同じ実行順序をそのまま再現できます。
 
 ```tky
-let token = @oracle.encodeScheduleToken 777 (@array.fromList [0, 1, 0])
+let token = @oracle.encodeScheduleToken 777 [0, 1, 0]
 -- "tky-oracle-sched:v1:777:0,1,0"
 
 let res = @oracle.replaySchedule token initState tasks invariantFn

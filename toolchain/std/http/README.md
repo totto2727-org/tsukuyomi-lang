@@ -15,7 +15,7 @@ array of parameter maps. Each map specifies one request. A plain dynamic GET
 remains available for live requests only.
 
 ```tky
-let params = @array.fromList [@map.fromList [("slug", "install")]]
+let params = [@map.fromArray [("slug", "install")]]
 let router = @http.routerStaticGet (@http.routerEmpty ()) "/guide/:slug" params handler
 let site = @http.routerUse router (@http.siteMiddleware true "/prerender.json")
 let files = @http.exportStatic site @ui_web.CleanUrl "_site" false
@@ -78,7 +78,7 @@ let opts = @http.CookieOptions {
 }
 let resp =
   @http.setSignedCookie (@http.responseText 200 "ok") "sid" "abc123" "secret-key" opts nowEpochSecs expiresEpochSecs
-let sidOpt = @http.getSignedCookie req "sid" (@array.fromList ["secret-key", "old-key"]) nowEpochSecs validFromEpochSecs
+let sidOpt = @http.getSignedCookie req "sid" ["secret-key", "old-key"] nowEpochSecs validFromEpochSecs
 ```
 
 Store the earliest valid issue time on the server and advance it past revoked cookies when deleting them. Signed cookie timestamps are Unix seconds.
@@ -101,7 +101,7 @@ let wsRoute =
   @http.routerGet
     (@http.routerEmpty ())
     "/ws"
-    (@http.wsUpgradeHandler (@array.fromList ["chat"]))
+    (@http.wsUpgradeHandler ["chat"])
 let encoded = @http.wsEncodeFrame (@http.wsTextFrame "hello")
 ```
 
@@ -126,7 +126,7 @@ let createHandler =
 let staticHandler =
   @http.staticFilesFromMapHandler
     (@http.defaultStaticFilesConfig "/public")
-    (@map.fromList [("/public/index.html", "<h1>Ready</h1>")])
+    (@map.fromArray [("/public/index.html", "<h1>Ready</h1>")])
 let proxy =
   @http_native.proxyHandlerWithTls
     (@http.defaultProxyConfig "https://backend.internal")
@@ -140,7 +140,7 @@ let client = @http.testClientNew router
 let resp = @http.testGet client "/health"
 let traced = @http.testRequestWithTrace client @http.GET "/health" (@map.empty ()) ""
 let (clientIp, isTrusted) =
-  @http.extractClientIp "10.0.0.1" req.headers (@http.parseTrustedCidrs (@array.fromList ["10.0.0.0/8"]))
+  @http.extractClientIp "10.0.0.1" req.headers (@http.parseTrustedCidrs ["10.0.0.0/8"])
 ```
 
 ## Module Layout

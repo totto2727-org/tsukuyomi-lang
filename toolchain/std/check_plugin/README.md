@@ -43,7 +43,7 @@ diagnostic builders (`errorDiag`, `warning`, `info`, `textEdit`, `withFix`;
 `error` is a language keyword so the error-severity helper is named `errorDiag`):
 
 ```tsukuyomi
-pub fn check : @check_plugin.CheckInput -> List @check_plugin.Diagnostic
+pub fn check : @check_plugin.CheckInput -> Array @check_plugin.Diagnostic
 pub fn check input =
   if @check_plugin.parseOk input && @check_plugin.importCount input > 0 then
     match @check_plugin.importAt input 0 with

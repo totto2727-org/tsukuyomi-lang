@@ -704,7 +704,6 @@ pub export fn tky_promote_shared_obj(obj: ?*abi.TkyObjHeader) callconv(.c) void 
         abi.TKY_OBJ_RECORD,
         abi.TKY_OBJ_ADT,
         abi.TKY_OBJ_TUPLE,
-        abi.TKY_OBJ_LIST,
         abi.TKY_OBJ_ERROR,
         => {
             const b: *abi.TkyBox = @ptrCast(@alignCast(o));
@@ -990,7 +989,6 @@ pub export fn tky_val_eq(a: abi.TkyVal, b: abi.TkyVal) callconv(.c) bool {
                 abi.TKY_OBJ_RECORD,
                 abi.TKY_OBJ_ADT,
                 abi.TKY_OBJ_TUPLE,
-                abi.TKY_OBJ_LIST,
                 abi.TKY_OBJ_ERROR,
                 => {
                     const ba: *const abi.TkyBox = @ptrCast(@alignCast(oa));
@@ -1148,7 +1146,6 @@ pub fn valHashU32(v: abi.TkyVal) u32 {
                 abi.TKY_OBJ_RECORD,
                 abi.TKY_OBJ_ADT,
                 abi.TKY_OBJ_TUPLE,
-                abi.TKY_OBJ_LIST,
                 abi.TKY_OBJ_ERROR,
                 => {
                     const b: *const abi.TkyBox = @ptrCast(@alignCast(o));
@@ -1261,7 +1258,6 @@ pub fn valCmpImpl(a: abi.TkyVal, b: abi.TkyVal) c_int {
                 abi.TKY_OBJ_RECORD,
                 abi.TKY_OBJ_ADT,
                 abi.TKY_OBJ_TUPLE,
-                abi.TKY_OBJ_LIST,
                 abi.TKY_OBJ_ERROR,
                 => {
                     const ba: *const abi.TkyBox = @ptrCast(@alignCast(oa));
@@ -1303,119 +1299,6 @@ inline fn safepoint(ctx: ?*abi.TkyFiberCtx) c_int {
     if (c.reductions <= 0) {
         return fiber.tky_yield_from_safepoint(c);
     }
-    return abi.TKY_DONE_OK;
-}
-
-pub export fn tky_list_new(len: u32, elems: ?[*]const abi.TkyVal) callconv(.c) abi.TkyVal {
-    return tky_box_new(abi.TKY_OBJ_LIST, 0, len, elems);
-}
-
-pub export fn tky_list_len(list: abi.TkyVal) callconv(.c) i64 {
-    return @intCast(tky_box_len(list));
-}
-
-pub export fn tky_list_get(list: abi.TkyVal, idx: i64) callconv(.c) abi.TkyVal {
-    if (idx < 0) return abi.tkyUnit();
-    return tky_box_get(list, @truncate(@as(u64, @bitCast(idx))));
-}
-
-pub export fn tky_list_get_opt(list: abi.TkyVal, idx: i64) callconv(.c) abi.TkyVal {
-    const obj = abi.tkyValAsObj(list, abi.TKY_OBJ_LIST) orelse return tky_option_none();
-    const box: *const abi.TkyBox = @ptrCast(@alignCast(obj));
-    if (idx < 0 or @as(u64, @bitCast(idx)) >= box.len) {
-        return tky_option_none();
-    }
-    return tky_option_some(box.fieldsConstPtr()[@intCast(idx)]);
-}
-
-pub export fn tky_list_get_or(list: abi.TkyVal, idx: i64, def_val: abi.TkyVal) callconv(.c) abi.TkyVal {
-    const obj = abi.tkyValAsObj(list, abi.TKY_OBJ_LIST) orelse return retain(def_val);
-    const box: *const abi.TkyBox = @ptrCast(@alignCast(obj));
-    if (idx < 0 or @as(u64, @bitCast(idx)) >= box.len) {
-        return retain(def_val);
-    }
-    return retain(box.fieldsConstPtr()[@intCast(idx)]);
-}
-
-pub export fn tky_list_unsafe_get(list: abi.TkyVal, idx: i64) callconv(.c) abi.TkyVal {
-    const obj = abi.tkyValAsObj(list, abi.TKY_OBJ_LIST) orelse tky_bounds_trap("List", idx, 0);
-    const box: *const abi.TkyBox = @ptrCast(@alignCast(obj));
-    if (idx < 0 or @as(u64, @bitCast(idx)) >= box.len) {
-        tky_bounds_trap("List", idx, @intCast(box.len));
-    }
-    return retain(box.fieldsConstPtr()[@intCast(idx)]);
-}
-
-pub export fn tky_list_map(
-    ctx: ?*abi.TkyFiberCtx,
-    env: ?*const abi.TkyEnv,
-    fn_val: abi.TkyVal,
-    list: abi.TkyVal,
-    out: *abi.TkyOutcome,
-) callconv(.c) c_int {
-    const n = tky_box_len(list);
-    const raw = xcalloc(n, @sizeOf(abi.TkyVal), "tky_list_map");
-    const results: ?[*]abi.TkyVal = if (raw) |p| @ptrCast(@alignCast(p)) else null;
-    defer sys.free(raw);
-
-    for (0..n) |i| {
-        const st_sp = safepoint(ctx);
-        if (st_sp != abi.TKY_DONE_OK) {
-            if (results) |r| {
-                for (0..i) |j| release(r[j]);
-            }
-            return st_sp;
-        }
-        const elem = tky_box_get(list, @intCast(i));
-        var item_out: abi.TkyOutcome = .{ .value = abi.tkyUnit() };
-        const st = tky_closure_call(ctx, env, fn_val, 1, @ptrCast(&elem), &item_out);
-        release(elem);
-        if (st != abi.TKY_DONE_OK) {
-            if (results) |r| {
-                for (0..i) |j| release(r[j]);
-            }
-            out.* = item_out;
-            return st;
-        }
-        results.?[i] = item_out.value;
-    }
-
-    out.value = tky_list_new(n, results);
-    if (results) |r| {
-        for (0..n) |i| release(r[i]);
-    }
-    return abi.TKY_DONE_OK;
-}
-
-pub export fn tky_list_fold(
-    ctx: ?*abi.TkyFiberCtx,
-    env: ?*const abi.TkyEnv,
-    fn_val: abi.TkyVal,
-    init: abi.TkyVal,
-    list: abi.TkyVal,
-    out: *abi.TkyOutcome,
-) callconv(.c) c_int {
-    const n = tky_box_len(list);
-    var acc = retain(init);
-    for (0..n) |i| {
-        const st_sp = safepoint(ctx);
-        if (st_sp != abi.TKY_DONE_OK) {
-            release(acc);
-            return st_sp;
-        }
-        const elem = tky_box_get(list, @intCast(i));
-        const args = [2]abi.TkyVal{ acc, elem };
-        var next_out: abi.TkyOutcome = .{ .value = abi.tkyUnit() };
-        const st = tky_closure_call(ctx, env, fn_val, 2, &args, &next_out);
-        release(acc);
-        release(elem);
-        if (st != abi.TKY_DONE_OK) {
-            out.* = next_out;
-            return st;
-        }
-        acc = next_out.value;
-    }
-    out.value = acc;
     return abi.TKY_DONE_OK;
 }
 
@@ -2111,20 +1994,14 @@ test "equality, hashing, ordering, list, closure, layer, ref" {
     try std.testing.expectEqual(@as(c_int, 1), valCmpImpl(s_utf8, s_ascii));
     try std.testing.expect(tky_val_eq(s_ascii, s_ascii));
 
-    // List ops
+    // Box ops (tuple)
     const elems = [3]abi.TkyVal{ abi.tkyInt(10), abi.tkyInt(20), abi.tkyInt(30) };
-    const list = tky_list_new(3, &elems);
-    defer release(list);
-    try std.testing.expectEqual(@as(i64, 3), tky_list_len(list));
-    try std.testing.expectEqual(@as(i64, 20), tky_list_get(list, 1).payload.i64_val);
-    const opt_ok = tky_list_get_opt(list, 2);
-    defer release(opt_ok);
-    try std.testing.expectEqual(@as(u32, 1), tky_box_tag(opt_ok));
-    const opt_none = tky_list_get_opt(list, 99);
-    try std.testing.expectEqual(@as(u32, 0), tky_box_tag(opt_none));
-    try std.testing.expectEqual(@as(i64, -1), tky_list_get_or(list, -1, abi.tkyInt(-1)).payload.i64_val);
+    const box = tky_box_new(abi.TKY_OBJ_TUPLE, 0, 3, &elems);
+    defer release(box);
+    try std.testing.expectEqual(@as(u32, 3), tky_box_len(box));
+    try std.testing.expectEqual(@as(i64, 20), tky_box_get(box, 1).payload.i64_val);
 
-    // Closure call + list_map / list_fold
+    // Closure call
     const addCap = struct {
         fn call(
             _: ?*abi.TkyFiberCtx,
@@ -2148,14 +2025,10 @@ test "equality, hashing, ordering, list, closure, layer, ref" {
     defer release(cls);
     var ctx: abi.TkyFiberCtx = .{ .reductions = 100 };
     const env: abi.TkyEnv = .{};
-    var mapped_out: abi.TkyOutcome = .{};
-    try std.testing.expectEqual(abi.TKY_DONE_OK, tky_list_map(&ctx, &env, cls, list, &mapped_out));
-    defer release(mapped_out.value);
-    try std.testing.expectEqual(@as(i64, 15), tky_list_get(mapped_out.value, 0).payload.i64_val);
-
-    var folded_out: abi.TkyOutcome = .{};
-    try std.testing.expectEqual(abi.TKY_DONE_OK, tky_list_fold(&ctx, &env, cls, abi.tkyInt(0), mapped_out.value, &folded_out));
-    try std.testing.expectEqual(@as(i64, 75), folded_out.value.payload.i64_val);
+    const call_arg = abi.tkyInt(10);
+    var call_out: abi.TkyOutcome = .{};
+    try std.testing.expectEqual(abi.TKY_DONE_OK, tky_closure_call(&ctx, &env, cls, 1, @ptrCast(&call_arg), &call_out));
+    try std.testing.expectEqual(@as(i64, 15), call_out.value.payload.i64_val);
 
     // Layer + env_get_cap_op
     const vt = abi.tkyInt(99);

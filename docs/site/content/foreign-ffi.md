@@ -15,7 +15,7 @@ Tsukuyomi は `c`・`rust`・`ts`・`swift`・`kotlin`・`go` の外部関数呼
 `Slab Int` はネイティブ各言語と Wasm 消費側（`SlabView`）のあいだで配列データをコピーせず受け渡すためのバッファです。
 
 ```tky
-let slab = @slab.fromList [10, 20, 30, 40]
+let slab = @slab.fromArray [10, 20, 30, 40]
 let n = @slab.len slab
 let head = @slab.get slab 0
 let _ = @test.assertEq n 4
@@ -30,9 +30,9 @@ let _ = @test.assertEq head 10
 pub foreign c "fast_slab_checksum" fn fastChecksum : Slab Int -> Int
 pub foreign rust "rust_slab_weighted_sum" fn rustWeightedSum : Slab Int -> Int
 
-pub fn compute : List Int -> (Int, Int)
+pub fn compute : Array Int -> (Int, Int)
 pub fn compute xs =
-  let slab = @slab.fromList xs
+  let slab = @slab.fromArray xs
   (fastChecksum slab, rustWeightedSum slab)
 ```
 

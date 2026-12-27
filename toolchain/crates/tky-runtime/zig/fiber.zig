@@ -2043,75 +2043,6 @@ pub export fn tky_fiber_zip(
     return st;
 }
 
-fn collectAllResults(children: [*]*TkyFiber, n: usize, out_status: *c_int, out_val: *abi.TkyOutcome) void {
-    var final_status: c_int = abi.TKY_DONE_OK;
-    var err_val = abi.tkyUnit();
-    const vals: [*]abi.TkyVal = @ptrCast(@alignCast(rc.xcalloc(n, @sizeOf(abi.TkyVal), "collectAllResults").?));
-    for (0..n) |i| vals[i] = abi.tkyUnit();
-
-    for (0..n) |i| {
-        const cs = children[i].status;
-        if (cs == abi.TKY_DONE_ERR and final_status != abi.TKY_DONE_ERR) {
-            rc.release(err_val);
-            final_status = abi.TKY_DONE_ERR;
-            err_val = children[i].outcome.value;
-            children[i].outcome.value = abi.tkyUnit();
-        } else if (final_status == abi.TKY_DONE_OK and cs != abi.TKY_DONE_OK) {
-            final_status = cs;
-            err_val = children[i].outcome.value;
-            children[i].outcome.value = abi.tkyUnit();
-        } else if (cs == abi.TKY_DONE_OK) {
-            vals[i] = children[i].outcome.value;
-            children[i].outcome.value = abi.tkyUnit();
-        } else {
-            rc.release(children[i].outcome.value);
-            children[i].outcome.value = abi.tkyUnit();
-        }
-        fiberUnref(children[i]);
-    }
-    std.c.free(@ptrCast(children));
-
-    if (final_status == abi.TKY_DONE_OK) {
-        out_val.value = rc.tky_list_new(@intCast(n), vals);
-        for (0..n) |i| rc.release(vals[i]);
-        std.c.free(@ptrCast(vals));
-        out_status.* = abi.TKY_DONE_OK;
-        return;
-    }
-    for (0..n) |i| rc.release(vals[i]);
-    std.c.free(@ptrCast(vals));
-    out_val.value = err_val;
-    out_status.* = final_status;
-}
-
-fn spawnAllGroup(self: *TkyFiber, env: ?*const abi.TkyEnv, thunk_list: abi.TkyVal, n: u32) [*]*TkyFiber {
-    const n_usize: usize = @intCast(n);
-    const hint = fiberEnvHint(self, env);
-    const group: *TkyZipGroup = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(TkyZipGroup), "tky_fiber_all").?));
-    group.* = .{};
-    mutexInit(&group.mu);
-    @atomicStore(u32, &group.refs, n, .monotonic);
-    group.count = n;
-    const g_fibers: [*]?*TkyFiber = @ptrCast(@alignCast(rc.xcalloc(n_usize, @sizeOf(?*TkyFiber), "tky_fiber_all").?));
-    group.fibers = g_fibers;
-
-    const children: [*]*TkyFiber = @ptrCast(@alignCast(rc.xcalloc(n_usize, @sizeOf(*TkyFiber), "tky_fiber_all").?));
-    var batch_head: ?*TkyFiber = null;
-    var batch_tail: ?*TkyFiber = null;
-    var batch_count: u32 = 0;
-    for (0..n_usize) |i| {
-        const thunk = rc.tky_box_get(thunk_list, @intCast(i));
-        const child = fiberCreateFromThunk(thunk, env, hint);
-        child.zip_group = group;
-        children[i] = child;
-        g_fibers[i] = child;
-        rc.release(thunk);
-        appendBatch(&batch_head, &batch_tail, &batch_count, child);
-    }
-    schedEnqueueBatch(batch_head.?, batch_tail.?, batch_count);
-    return children;
-}
-
 const TkyFiberAllFrame = struct {
     hdr: abi.TkyCoroFrame,
     thunk_list: abi.TkyVal = .{},
@@ -2119,46 +2050,6 @@ const TkyFiberAllFrame = struct {
     idx: u32 = 0,
     children: ?[*]*TkyFiber = null,
 };
-
-fn fiberAllResume(
-    ctx: ?*abi.TkyFiberCtx,
-    env: ?*const abi.TkyEnv,
-    raw_frame: ?*abi.TkyCoroFrame,
-    _: c_int,
-    _: abi.TkyVal,
-    out_status: ?*c_int,
-    out_val: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    const f: *TkyFiberAllFrame = @ptrCast(@alignCast(raw_frame.?));
-    const self: *TkyFiber = @ptrCast(@alignCast(ctx.?.fiber.?));
-    if (f.hdr.state == 0) {
-        const n: u32 = rc.tky_box_len(f.thunk_list);
-        if (n == 0) {
-            out_val.?.value = rc.tky_list_new(0, null);
-            out_status.?.* = abi.TKY_DONE_OK;
-            return abi.TKY_CORO_READY;
-        }
-        f.n = n;
-        f.idx = 0;
-        f.children = spawnAllGroup(self, env, f.thunk_list, n);
-        rc.release(f.thunk_list);
-        f.thunk_list = abi.tkyUnit();
-        f.hdr.state = 1;
-    }
-    const children = f.children.?;
-    while (f.idx < f.n) {
-        const child = children[f.idx];
-        if (!fiberFinished(child)) {
-            self.park_arg = .{ .join_target = child };
-            self.park_kind = .join;
-            return abi.TKY_CORO_SUSPENDED;
-        }
-        f.idx += 1;
-    }
-    f.children = null;
-    collectAllResults(children, @intCast(f.n), out_status.?, out_val.?);
-    return abi.TKY_CORO_READY;
-}
 
 fn fiberAllDrop(raw_frame: ?*abi.TkyCoroFrame) callconv(.c) void {
     const f: *TkyFiberAllFrame = @ptrCast(@alignCast(raw_frame.?));
@@ -2169,37 +2060,6 @@ fn fiberAllDrop(raw_frame: ?*abi.TkyCoroFrame) callconv(.c) void {
     }
     rc.tky_shared_env_unref(f.hdr.owned_env);
     rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyFiberAllFrame));
-}
-
-pub export fn tky_coro_new_fiber_all(
-    env: ?*const abi.TkyEnv,
-    thunk_list: abi.TkyVal,
-) callconv(.c) *abi.TkyCoroFrame {
-    const frame = allocCoroFrame(TkyFiberAllFrame, fiberAllResume, fiberAllDrop);
-    frame.hdr.owned_env = rc.sharedEnvFromRaw(env);
-    frame.thunk_list = rc.retain(thunk_list);
-    return &frame.hdr;
-}
-
-pub export fn tky_fiber_all(
-    ctx: *abi.TkyFiberCtx,
-    env: ?*const abi.TkyEnv,
-    thunk_list: abi.TkyVal,
-    out: *abi.TkyOutcome,
-) callconv(.c) c_int {
-    const n: u32 = rc.tky_box_len(thunk_list);
-    if (n == 0) {
-        out.value = rc.tky_list_new(0, null);
-        return abi.TKY_DONE_OK;
-    }
-    const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
-    const children = spawnAllGroup(self, env, thunk_list, n);
-    for (0..n) |i| {
-        fiberJoinRaw(ctx, children[i]);
-    }
-    var final_status: c_int = abi.TKY_DONE_OK;
-    collectAllResults(children, @intCast(n), &final_status, out);
-    return final_status;
 }
 
 fn collectAllResultsArray(children: [*]*TkyFiber, n: usize, out_status: *c_int, out_val: *abi.TkyOutcome) void {
@@ -4896,8 +4756,8 @@ pub export fn tky_coro_new_array_parallel(
     return &frame.hdr;
 }
 
-// Unified stackless HOF frame: 0=list.map, 1=list.fold, 2=array.map,
-// 3=array.fold, 4=array.filter, 5=array.tabulate, 6=array.mapWithIndex
+// Unified stackless HOF frame: 0=array.map, 1=array.fold, 2=array.filter,
+// 3=array.tabulate, 4=array.mapWithIndex
 const TkyHofFrame = struct {
     hdr: abi.TkyCoroFrame,
     op: i32 = 0,
@@ -4914,12 +4774,10 @@ const TkyHofFrame = struct {
 
 fn hofRunSync(ctx: *abi.TkyFiberCtx, env: ?*const abi.TkyEnv, f: *TkyHofFrame, out_val: *abi.TkyOutcome) c_int {
     return switch (f.op) {
-        0 => rc.tky_list_map(ctx, env, f.fn_val, f.col_val, out_val),
-        1 => rc.tky_list_fold(ctx, env, f.fn_val, f.acc, f.col_val, out_val),
-        2 => collections_mod.tky_array_map(ctx, env, f.fn_val, f.col_val, out_val),
-        3 => collections_mod.tky_array_fold(ctx, env, f.fn_val, f.acc, f.col_val, out_val),
-        4 => collections_mod.tky_array_filter(ctx, env, f.fn_val, f.col_val, out_val),
-        5 => collections_mod.tky_array_tabulate(ctx, env, f.col_val.payload.i64_val, f.fn_val, out_val),
+        0 => collections_mod.tky_array_map(ctx, env, f.fn_val, f.col_val, out_val),
+        1 => collections_mod.tky_array_fold(ctx, env, f.fn_val, f.acc, f.col_val, out_val),
+        2 => collections_mod.tky_array_filter(ctx, env, f.fn_val, f.col_val, out_val),
+        3 => collections_mod.tky_array_tabulate(ctx, env, f.col_val.payload.i64_val, f.fn_val, out_val),
         else => collections_mod.tky_array_map_with_index(ctx, env, f.fn_val, f.col_val, out_val),
     };
 }
@@ -4944,11 +4802,7 @@ fn hofResume(
             return abi.TKY_CORO_READY;
         }
         const total: usize = switch (f.op) {
-            0, 1 => blk: {
-                const l = rc.tky_list_len(f.col_val);
-                break :blk if (l > 0) @intCast(l) else 0;
-            },
-            5 => blk: {
+            3 => blk: {
                 const n = f.col_val.payload.i64_val;
                 break :blk if (n > 0) @intCast(n) else 0;
             },
@@ -4960,7 +4814,7 @@ fn hofResume(
         f.len = total;
         f.idx = 0;
         f.waiting_child = false;
-        if (f.op == 0 or f.op == 2 or f.op == 4 or f.op == 5 or f.op == 6) {
+        if (f.op != 1) {
             f.out_vec = collections_mod.arrAlloc(abi.TKY_OBJ_ARRAY, total);
         }
         f.hdr.state = 1;
@@ -4976,10 +4830,10 @@ fn hofResume(
                 out_val.?.value = rv;
                 return abi.TKY_CORO_READY;
             }
-            if (f.op == 1 or f.op == 3) {
+            if (f.op == 1) {
                 rc.release(f.acc);
                 f.acc = rv;
-            } else if (f.op == 4) {
+            } else if (f.op == 2) {
                 const keep = (rv.tag == abi.TKY_TAG_BOOL and rv.payload.b_val);
                 rc.release(rv);
                 const pe = f.pending_elem;
@@ -5002,14 +4856,9 @@ fn hofResume(
         }
 
         if (f.idx >= f.len) {
-            if (f.op == 1 or f.op == 3) {
+            if (f.op == 1) {
                 out_val.?.value = f.acc;
                 f.acc = abi.tkyUnit();
-            } else if (f.op == 0) {
-                const ov = f.out_vec.?;
-                out_val.?.value = rc.tky_list_new(@intCast(ov.len), ov.data);
-                rc.release(abi.tkyObj(&ov.hdr));
-                f.out_vec = null;
             } else {
                 const ov = f.out_vec.?;
                 out_val.?.value = abi.tkyObj(&ov.hdr);
@@ -5030,11 +4879,11 @@ fn hofResume(
         var elem = abi.tkyUnit();
         switch (f.op) {
             0 => {
-                elem = rc.tky_list_get(f.col_val, @intCast(i));
+                elem = collections_mod.vecReadVal(collections_mod.vecAs(f.col_val, abi.TKY_OBJ_ARRAY).?, i);
                 args[0] = elem;
             },
             1 => {
-                elem = rc.tky_list_get(f.col_val, @intCast(i));
+                elem = collections_mod.vecReadVal(collections_mod.vecAs(f.col_val, abi.TKY_OBJ_ARRAY).?, i);
                 args[0] = f.acc;
                 args[1] = elem;
                 argc = 2;
@@ -5044,16 +4893,6 @@ fn hofResume(
                 args[0] = elem;
             },
             3 => {
-                elem = collections_mod.vecReadVal(collections_mod.vecAs(f.col_val, abi.TKY_OBJ_ARRAY).?, i);
-                args[0] = f.acc;
-                args[1] = elem;
-                argc = 2;
-            },
-            4 => {
-                elem = collections_mod.vecReadVal(collections_mod.vecAs(f.col_val, abi.TKY_OBJ_ARRAY).?, i);
-                args[0] = elem;
-            },
-            5 => {
                 args[0] = abi.tkyInt(@intCast(i));
             },
             else => {
@@ -5064,7 +4903,7 @@ fn hofResume(
             },
         }
         if (tky_coro_from_closure(f.fn_val, argc, &args)) |child| {
-            if (f.op == 4) {
+            if (f.op == 2) {
                 f.pending_elem = elem;
             } else {
                 rc.release(elem);
@@ -5074,7 +4913,7 @@ fn hofResume(
         }
         var item_out: abi.TkyOutcome = .{ .value = abi.tkyUnit() };
         const st = rc.tky_closure_call(ctx, env, f.fn_val, argc, &args, &item_out);
-        if (f.op == 4) {
+        if (f.op == 2) {
             f.pending_elem = elem;
         } else {
             rc.release(elem);
@@ -5110,12 +4949,12 @@ pub export fn tky_coro_new_hof(
     frame.op = op;
     if (argv) |av| {
         switch (op) {
-            1, 3 => if (argc >= 3) {
+            1 => if (argc >= 3) {
                 frame.fn_val = rc.retain(av[0]);
                 frame.acc = rc.retain(av[1]);
                 frame.col_val = rc.retain(av[2]);
             },
-            5 => if (argc >= 2) {
+            3 => if (argc >= 2) {
                 frame.col_val = rc.retain(av[0]);
                 frame.fn_val = rc.retain(av[1]);
             },

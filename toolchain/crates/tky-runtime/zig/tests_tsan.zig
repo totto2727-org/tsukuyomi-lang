@@ -55,10 +55,10 @@ fn freezeMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOut
         r.* = rc.tky_closure_new(readFrozen, 1, &cap);
     }
     rc.release(frozen);
-    const list = rc.tky_list_new(24, &readers);
+    const arr = collections.tky_array_new(24, &readers);
     for (readers) |r| rc.release(r);
-    const status = fiber.tky_fiber_all(ctx.?, env, list, out.?);
-    rc.release(list);
+    const status = fiber.tky_fiber_all_array(ctx.?, env, arr, out.?);
+    rc.release(arr);
     return status;
 }
 
@@ -214,12 +214,12 @@ fn stressMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOut
         const cap = [_]abi.TkyVal{shared_box};
         t.* = rc.tky_closure_new(rcStressWorker, 1, &cap);
     }
-    const rc_list = rc.tky_list_new(24, &rc_thunks);
+    const rc_arr = collections.tky_array_new(24, &rc_thunks);
     var rc_out: abi.TkyOutcome = .{};
-    var st = fiber.tky_fiber_all(ctx.?, env, rc_list, &rc_out);
+    var st = fiber.tky_fiber_all_array(ctx.?, env, rc_arr, &rc_out);
     std.debug.assert(st == abi.TKY_DONE_OK);
     rc.release(rc_out.value);
-    rc.release(rc_list);
+    rc.release(rc_arr);
     for (rc_thunks) |t| rc.release(t);
     rc.release(shared_box);
 
@@ -242,12 +242,12 @@ fn stressMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOut
             rc.tky_closure_new(failingSiblingFiber, 0, null),
             rc.tky_closure_new(sleepingScopedFiber, 1, &sleep_cap),
         };
-        const list = rc.tky_list_new(4, &all_thunks);
+        const arr = collections.tky_array_new(4, &all_thunks);
         var all_out: abi.TkyOutcome = .{};
-        st = fiber.tky_fiber_all(ctx.?, env, list, &all_out);
+        st = fiber.tky_fiber_all_array(ctx.?, env, arr, &all_out);
         std.debug.assert(st == abi.TKY_DONE_ERR);
         rc.release(all_out.value);
-        rc.release(list);
+        rc.release(arr);
         for (all_thunks) |t| rc.release(t);
     }
 
@@ -378,26 +378,26 @@ fn o1bPoolBody(
         pair_thunks[p * 2] = rc.tky_closure_new(tsanSlabProducer, 1, &cap);
         pair_thunks[p * 2 + 1] = rc.tky_closure_new(tsanSlabConsumer, 1, &cap);
     }
-    const pair_list = rc.tky_list_new(8, &pair_thunks);
+    const pair_arr = collections.tky_array_new(8, &pair_thunks);
     for (pair_thunks) |t| rc.release(t);
     var pair_out: abi.TkyOutcome = .{};
-    var st = fiber.tky_fiber_all(ctx.?, env, pair_list, &pair_out);
+    var st = fiber.tky_fiber_all_array(ctx.?, env, pair_arr, &pair_out);
     std.debug.assert(st == abi.TKY_DONE_OK);
     rc.release(pair_out.value);
-    rc.release(pair_list);
+    rc.release(pair_arr);
     for (queues) |q| rc.release(q);
 
     // 2. 4 waves x 16 fibers exercising TkyFiber pool reuse, atomic join_state, env_mask, TLS cow_reuses.
     for (0..4) |_| {
         var wave: [16]abi.TkyVal = undefined;
         for (&wave) |*t| t.* = rc.tky_closure_new(tsanPoolWaveWorker, 0, null);
-        const wlist = rc.tky_list_new(16, &wave);
+        const warr = collections.tky_array_new(16, &wave);
         for (wave) |t| rc.release(t);
         var wout: abi.TkyOutcome = .{};
-        st = fiber.tky_fiber_all(ctx.?, env, wlist, &wout);
+        st = fiber.tky_fiber_all_array(ctx.?, env, warr, &wout);
         std.debug.assert(st == abi.TKY_DONE_OK);
         rc.release(wout.value);
-        rc.release(wlist);
+        rc.release(warr);
     }
 
     out.?.value = abi.tkyUnit();
@@ -549,7 +549,7 @@ fn hybridTsanMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.Tk
         };
         t.* = rc.tky_closure_new_coro(tsanNoopLegacy, tsanSleepCreate, abi.TKY_CLOS_FLAG_NONE, 3, &caps);
     }
-    const list = rc.tky_list_new(@intCast(n), &thunks);
+    const list = collections.tky_array_new(@intCast(n), &thunks);
     for (thunks) |t| rc.release(t);
 
     var fh: abi.TkyOutcome = .{};
@@ -557,7 +557,7 @@ fn hybridTsanMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.Tk
         const Frame = struct { hdr: abi.TkyCoroFrame, list: abi.TkyVal };
         fn r(c2: ?*abi.TkyFiberCtx, e2: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, _: c_int, _: abi.TkyVal, _: ?*c_int, _: ?*abi.TkyOutcome) callconv(.c) c_int {
             const f: *Frame = @ptrCast(@alignCast(raw.?));
-            return fiber.tky_coro_replace_frame(c2.?, fiber.tky_coro_new_fiber_all(e2, f.list), &f.hdr);
+            return fiber.tky_coro_replace_frame(c2.?, fiber.tky_coro_new_fiber_all_array(e2, f.list), &f.hdr);
         }
         fn drp(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
             const f: *Frame = @ptrCast(@alignCast(raw.?));
@@ -686,10 +686,10 @@ fn flatTsanMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyO
     }
     rc.release(fi);
     rc.release(ff);
-    const list = rc.tky_list_new(24, &workers);
+    const arr = collections.tky_array_new(24, &workers);
     for (workers) |w| rc.release(w);
-    const status = fiber.tky_fiber_all(ctx.?, env, list, out.?);
-    rc.release(list);
+    const status = fiber.tky_fiber_all_array(ctx.?, env, arr, out.?);
+    rc.release(arr);
     return status;
 }
 
@@ -737,10 +737,10 @@ fn tsanBlockingMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.
     for (&workers, 0..) |*w, i| {
         w.* = rc.tky_closure_new(tsanBlockingCaller, 1, &.{abi.tkyInt(@intCast(i))});
     }
-    const list = rc.tky_list_new(16, &workers);
+    const arr = collections.tky_array_new(16, &workers);
     for (workers) |w| rc.release(w);
-    const st = fiber.tky_fiber_all(ctx.?, env, list, out.?);
-    rc.release(list);
+    const st = fiber.tky_fiber_all_array(ctx.?, env, arr, out.?);
+    rc.release(arr);
     return st;
 }
 
@@ -775,10 +775,10 @@ fn tsanSysmonMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.Tk
     for (&workers) |*w| {
         w.* = rc.tky_closure_new(tsanFfiStallFn, 0, null);
     }
-    const list = rc.tky_list_new(8, &workers);
+    const arr = collections.tky_array_new(8, &workers);
     for (workers) |w| rc.release(w);
-    const st = fiber.tky_fiber_all(ctx.?, env, list, out.?);
-    rc.release(list);
+    const st = fiber.tky_fiber_all_array(ctx.?, env, arr, out.?);
+    rc.release(arr);
     return st;
 }
 

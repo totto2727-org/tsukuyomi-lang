@@ -16,8 +16,8 @@ fn guides : String -> @content.Collection Guide ! [IoError] with { Fs, Mut }
 fn guides root =
   @content.load Guide.schema (@content.Source {
     root = root,
-    include = @array.fromList ["**/*.md"],
-    exclude = @array.fromList ["drafts/", "**/private-*.md"]
+    include = ["**/*.md"],
+    exclude = ["drafts/", "**/private-*.md"]
   })
 ```
 

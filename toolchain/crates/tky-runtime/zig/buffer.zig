@@ -434,18 +434,6 @@ pub export fn tky_slab_from_array(arr: abi.TkyVal) callconv(.c) abi.TkyVal {
     return abi.tkyObj(&slab.hdr);
 }
 
-pub export fn tky_slab_from_list(list: abi.TkyVal) callconv(.c) abi.TkyVal {
-    const n: usize = rc.tky_box_len(list);
-    const slab = slabAllocRaw(n, @sizeOf(i64), n * @sizeOf(i64));
-    const dst = slab.dataPtr();
-    for (0..n) |i| {
-        const elem = rc.tky_box_get(list, @intCast(i));
-        dst[i] = elem.payload.i64_val;
-        rc.release(elem);
-    }
-    return abi.tkyObj(&slab.hdr);
-}
-
 pub export fn tky_slab_from_i64_slice(data: ?[*]const i64, len: u64) callconv(.c) abi.TkyVal {
     checkSlabI64Len(len, "IBSL Slab i64 slice length overflow");
     const n: usize = @intCast(len);
@@ -704,26 +692,6 @@ pub export fn tky_simd_from_array(arr: abi.TkyVal, elem: u8, lanes: u16, out_byt
     if (v.data == null) return;
     for (0..lanes) |i| {
         simdWriteLane(out, elem, @intCast(i), collections.vecBorrowVal(v, i));
-    }
-}
-
-pub export fn tky_simd_from_list(list: abi.TkyVal, elem: u8, lanes: u16, out_bytes: ?*anyopaque) callconv(.c) void {
-    const byte_len = @as(usize, simdElemSize(elem)) * @as(usize, lanes);
-    const out: [*]u8 = @ptrCast(out_bytes orelse {
-        if (byte_len == 0) return;
-        rc.stderrWrite("tky_rt: simd.fromList expects non-null output buffer\n");
-        sys.abort();
-    });
-    @memset(out[0..byte_len], 0);
-    const n = rc.tky_box_len(list);
-    if (n < lanes) {
-        rc.stderrPrint("tky_rt: simd.fromList expected at least {d} elements, got {d}\n", .{ lanes, n });
-        sys.abort();
-    }
-    for (0..lanes) |i| {
-        const ev = rc.tky_box_get(list, @intCast(i));
-        simdWriteLane(out, elem, @intCast(i), ev);
-        rc.release(ev);
     }
 }
 
