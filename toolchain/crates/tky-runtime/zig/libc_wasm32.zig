@@ -2,6 +2,7 @@
 // Single-threaded, linear-memory backed via @wasmMemoryGrow.
 
 const std = @import("std");
+const abi = @import("abi.zig");
 const wasi = @import("wasi.zig");
 
 const PAGE_BYTES: usize = 65536;
@@ -419,11 +420,7 @@ pub export fn __ashrti3(out: *[2]u64, lo: u64, hi: u64, shift: i32) callconv(.c)
 }
 
 pub export fn __multi3(out: *[2]u64, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) callconv(.c) void {
-    const a: u128 = @as(u128, a_lo) | (@as(u128, a_hi) << 64);
-    const b: u128 = @as(u128, b_lo) | (@as(u128, b_hi) << 64);
-    const prod: u128 = a *% b;
-    out[0] = @truncate(prod);
-    out[1] = @truncate(prod >> 64);
+    out.* = abi.mul128Limbs(a_lo, a_hi, b_lo, b_hi);
 }
 
 pub fn strtoll(s: [*:0]const u8, _: ?*[*:0]u8, _: c_int) c_longlong {

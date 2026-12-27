@@ -538,6 +538,22 @@ pub inline fn tkyValAsObj(v: TkyVal, kind: u32) ?*TkyObjHeader {
     return obj;
 }
 
+pub fn mul128Limbs(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) [2]u64 {
+    const a0: u64 = a_lo & 0xffff_ffff;
+    const a1: u64 = a_lo >> 32;
+    const b0: u64 = b_lo & 0xffff_ffff;
+    const b1: u64 = b_lo >> 32;
+    const p00: u64 = a0 *% b0;
+    const p01: u64 = a0 *% b1;
+    const p10: u64 = a1 *% b0;
+    const p11: u64 = a1 *% b1;
+    const mid: u64 = (p00 >> 32) +% (p01 & 0xffff_ffff) +% (p10 & 0xffff_ffff);
+    const lo: u64 = (p00 & 0xffff_ffff) | (mid << 32);
+    const hi_carry: u64 = p11 +% (p01 >> 32) +% (p10 >> 32) +% (mid >> 32);
+    const hi: u64 = hi_carry +% (a_lo *% b_hi) +% (a_hi *% b_lo);
+    return .{ lo, hi };
+}
+
 test "abi layout and value constructors" {
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(TkyObjMeta));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(TkyObjHeader));

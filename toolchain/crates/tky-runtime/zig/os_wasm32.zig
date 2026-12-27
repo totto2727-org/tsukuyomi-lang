@@ -5,6 +5,7 @@ const std = @import("std");
 const abi = @import("abi.zig");
 const rc = @import("rc.zig");
 const buffer = @import("buffer.zig");
+const collections = @import("collections.zig");
 const string = @import("string.zig");
 const fiber = @import("fiber_wasm32.zig");
 const wasi = @import("wasi.zig");
@@ -13,6 +14,7 @@ const lc = @import("libc_wasm32.zig");
 const TkyStatus = abi.TkyStatus;
 const TkyVal = abi.TkyVal;
 const TkyBuf = abi.TkyBuf;
+const TkyString = abi.TkyString;
 const TkyOutcome = abi.TkyOutcome;
 const TkyFileDigest = abi.TkyFileDigest;
 
@@ -213,9 +215,9 @@ fn statToArray(st: *const wasi.Filestat, ok: bool) TkyVal {
         };
         vals[0] = abi.tkyInt(1);
         vals[1] = abi.tkyInt(mode);
-        vals[2] = abi.tkyInt(@intCast(st.size));
-        vals[3] = abi.tkyInt(@intCast(st.mtim / 1_000_000_000));
-        vals[4] = abi.tkyInt(@intCast(st.ino));
+        vals[2] = abi.tkyInt(std.math.cast(i64, st.size) orelse std.math.maxInt(i64));
+        vals[3] = abi.tkyInt(std.math.cast(i64, st.mtim / 1_000_000_000) orelse std.math.maxInt(i64));
+        vals[4] = abi.tkyInt(@bitCast(st.ino));
     }
     return rc.tky_box_new(abi.TKY_OBJ_ARRAY, 0, 5, &vals);
 }
@@ -452,7 +454,7 @@ pub export fn tky_fs_exists(path: TkyVal) callconv(.c) bool {
     return wasi.path_filestat_get(rp.dir_fd, wasi.LOOKUPFLAGS_SYMLINK_FOLLOW, rp.rel.ptr, rp.rel.len, &st) == wasi.ERRNO_SUCCESS;
 }
 
-fn listDirCommon(path: TkyVal, with_type: bool, out: *TkyOutcome) TkyStatus {
+pub export fn tky_fs_list_dir(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus {
     var path_buf: [4096]u8 = undefined;
     const rp = resolveWasiPath(strOf(path), &path_buf) orelse return setIoErr(out, "no WASI preopen for dir");
     var fd: i32 = -1;
@@ -472,29 +474,21 @@ fn listDirCommon(path: TkyVal, with_type: bool, out: *TkyOutcome) TkyStatus {
         while (off + @sizeOf(wasi.Dirent) <= used) {
             const de: *align(1) const wasi.Dirent = @ptrCast(&rbuf[off]);
             off += @sizeOf(wasi.Dirent);
-            if (off + de.d_namlen > used) break;
+            if (de.d_namlen > used - off) break;
             const name = rbuf[off .. off + de.d_namlen];
             off += de.d_namlen;
             cookie = de.d_next;
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
             if (cnt == cap) {
+                if (cap > (std.math.maxInt(usize) / @sizeOf(TkyVal)) / 2) {
+                    for (0..cnt) |i| rc.release(vals[i]);
+                    lc.wFree(vals);
+                    return setIoErr(out, "out of memory in listDir");
+                }
                 cap *= 2;
                 vals = @ptrCast(@alignCast(rc.xreallocArray(vals, cap, @sizeOf(TkyVal), "listDir")));
             }
-            const ns = string.tky_str_new(name.ptr, name.len);
-            if (with_type) {
-                const kind: i64 = switch (de.d_type) {
-                    wasi.FILETYPE_DIRECTORY => 2,
-                    wasi.FILETYPE_SYMBOLIC_LINK => 3,
-                    wasi.FILETYPE_REGULAR_FILE => 1,
-                    else => 0,
-                };
-                var pair = [2]TkyVal{ ns, abi.tkyInt(kind) };
-                vals[cnt] = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &pair);
-                rc.release(ns);
-            } else {
-                vals[cnt] = ns;
-            }
+            vals[cnt] = string.tky_str_new(name.ptr, name.len);
             cnt += 1;
         }
         if (used < rbuf.len) break;
@@ -505,16 +499,133 @@ fn listDirCommon(path: TkyVal, with_type: bool, out: *TkyOutcome) TkyStatus {
     return .ok;
 }
 
-pub export fn tky_fs_list_dir(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus {
-    return listDirCommon(path, false, out);
-}
-
 pub export fn tky_fs_list_dir_types(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus {
-    return listDirCommon(path, true, out);
+    var path_buf: [4096]u8 = undefined;
+    const rp = resolveWasiPath(strOf(path), &path_buf) orelse return setIoErr(out, "no WASI preopen for dir");
+    var fd: i32 = -1;
+    if (wasi.path_open(rp.dir_fd, wasi.LOOKUPFLAGS_SYMLINK_FOLLOW, rp.rel.ptr, rp.rel.len, wasi.OFLAGS_DIR, wasi.RIGHTS_DIR_READ, 0, 0, &fd) != wasi.ERRNO_SUCCESS) {
+        return setIoErr(out, "failed to open dir");
+    }
+    defer _ = wasi.fd_close(fd);
+    const v = collections.arrAlloc(abi.TKY_OBJ_ARRAY, 16);
+    var rbuf: [8192]u8 = undefined;
+    var cookie: u64 = 0;
+    while (true) {
+        var used: usize = 0;
+        if (wasi.fd_readdir(fd, &rbuf, rbuf.len, cookie, &used) != wasi.ERRNO_SUCCESS or used == 0) break;
+        var off: usize = 0;
+        while (off + @sizeOf(wasi.Dirent) <= used) {
+            const de: *align(1) const wasi.Dirent = @ptrCast(&rbuf[off]);
+            off += @sizeOf(wasi.Dirent);
+            if (de.d_namlen > used - off) break;
+            const name = rbuf[off .. off + de.d_namlen];
+            off += de.d_namlen;
+            cookie = de.d_next;
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            if (name.len > std.math.maxInt(usize) - @sizeOf(TkyString) - 2) {
+                rc.releaseObj(&v.hdr);
+                return setIoErr(out, "entry name too long in listDirTypes");
+            }
+            const kch: u8 = switch (de.d_type) {
+                wasi.FILETYPE_REGULAR_FILE => '1',
+                wasi.FILETYPE_DIRECTORY => '2',
+                wasi.FILETYPE_SYMBOLIC_LINK => '3',
+                wasi.FILETYPE_BLOCK_DEVICE, wasi.FILETYPE_CHARACTER_DEVICE, wasi.FILETYPE_SOCKET_DGRAM, wasi.FILETYPE_SOCKET_STREAM => '4',
+                else => '0',
+            };
+            const hdr = rc.allocObjUninit(@sizeOf(TkyString) + 1 + name.len + 1, abi.TKY_OBJ_STRING, 0, null);
+            const s: *TkyString = @ptrCast(@alignCast(hdr));
+            s.len = 1 + name.len;
+            const dst = s.dataPtr();
+            dst[0] = kch;
+            if (name.len > 0) @memcpy(dst[1 .. 1 + name.len], name);
+            dst[1 + name.len] = 0;
+            if (!collections.arrPushUncheckedGrow(v, abi.tkyObj(&s.hdr))) {
+                rc.releaseObj(&s.hdr);
+                rc.releaseObj(&v.hdr);
+                return setIoErr(out, "out of memory in listDirTypes");
+            }
+        }
+        if (used < rbuf.len) break;
+    }
+    out.value = abi.tkyObj(&v.hdr);
+    return .ok;
 }
 
 pub export fn tky_fs_list_dir_lstat(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus {
-    return listDirCommon(path, true, out);
+    var path_buf: [4096]u8 = undefined;
+    const rp = resolveWasiPath(strOf(path), &path_buf) orelse return setIoErr(out, "no WASI preopen for dir");
+    var fd: i32 = -1;
+    if (wasi.path_open(rp.dir_fd, wasi.LOOKUPFLAGS_SYMLINK_FOLLOW, rp.rel.ptr, rp.rel.len, wasi.OFLAGS_DIR, wasi.RIGHTS_DIR_READ | wasi.RIGHT_PATH_FILESTAT_GET, 0, 0, &fd) != wasi.ERRNO_SUCCESS) {
+        return setIoErr(out, "failed to open dir");
+    }
+    defer _ = wasi.fd_close(fd);
+    const b = buffer.bufAlloc(4096);
+    buffer.bufPutU32Le(b, 0);
+    var count: u32 = 0;
+    var rbuf: [8192]u8 = undefined;
+    var cookie: u64 = 0;
+    while (true) {
+        var used: usize = 0;
+        if (wasi.fd_readdir(fd, &rbuf, rbuf.len, cookie, &used) != wasi.ERRNO_SUCCESS or used == 0) break;
+        var off: usize = 0;
+        while (off + @sizeOf(wasi.Dirent) <= used) {
+            const de: *align(1) const wasi.Dirent = @ptrCast(&rbuf[off]);
+            off += @sizeOf(wasi.Dirent);
+            if (de.d_namlen > used - off) break;
+            const name = rbuf[off .. off + de.d_namlen];
+            off += de.d_namlen;
+            cookie = de.d_next;
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            if (name.len > 65535) continue;
+            if (count == std.math.maxInt(u32)) break;
+            var st: wasi.Filestat = .{};
+            if (wasi.path_filestat_get(fd, 0, name.ptr, name.len, &st) != wasi.ERRNO_SUCCESS) continue;
+            const kind: u8 = switch (st.filetype) {
+                wasi.FILETYPE_REGULAR_FILE => 1,
+                wasi.FILETYPE_DIRECTORY => 2,
+                wasi.FILETYPE_SYMBOLIC_LINK => 3,
+                else => 4,
+            };
+            const mode: i64 = switch (st.filetype) {
+                wasi.FILETYPE_REGULAR_FILE => 0o100644,
+                wasi.FILETYPE_DIRECTORY => 0o040755,
+                wasi.FILETYPE_SYMBOLIC_LINK => 0o120777,
+                wasi.FILETYPE_BLOCK_DEVICE => 0o060644,
+                wasi.FILETYPE_CHARACTER_DEVICE => 0o020644,
+                wasi.FILETYPE_SOCKET_DGRAM, wasi.FILETYPE_SOCKET_STREAM => 0o140755,
+                else => 0,
+            };
+            const size_i64: i64 = std.math.cast(i64, st.size) orelse std.math.maxInt(i64);
+            const nlink_i64: i64 = std.math.cast(i64, st.nlink) orelse std.math.maxInt(i64);
+            const mtime_ms: i64 = std.math.cast(i64, st.mtim / 1_000_000) orelse std.math.maxInt(i64);
+            buffer.bufPutU16Le(b, @intCast(name.len));
+            if (name.len > 0) {
+                buffer.bufReserve(b, name.len);
+                @memcpy(b.data.?[b.len .. b.len + name.len], name);
+                b.len += name.len;
+            }
+            buffer.bufReserve(b, 1);
+            b.data.?[b.len] = kind;
+            b.len += 1;
+            buffer.bufPutI64Le(b, size_i64);
+            buffer.bufPutI64Le(b, size_i64);
+            buffer.bufPutI64Le(b, @bitCast(st.dev));
+            buffer.bufPutI64Le(b, @bitCast(st.ino));
+            buffer.bufPutI64Le(b, nlink_i64);
+            buffer.bufPutI64Le(b, mode);
+            buffer.bufPutI64Le(b, mtime_ms);
+            count += 1;
+        }
+        if (used < rbuf.len) break;
+    }
+    const data = b.data.?;
+    data[0] = @truncate(count);
+    data[1] = @truncate(count >> 8);
+    data[2] = @truncate(count >> 16);
+    data[3] = @truncate(count >> 24);
+    out.value = abi.tkyObj(&b.hdr);
+    return .ok;
 }
 
 pub export fn tky_fs_mkdir_all(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus {

@@ -42,8 +42,13 @@ pub const Dirent = extern struct {
     d_type: u8,
 };
 
+pub const FILETYPE_UNKNOWN: u8 = 0;
+pub const FILETYPE_BLOCK_DEVICE: u8 = 1;
+pub const FILETYPE_CHARACTER_DEVICE: u8 = 2;
 pub const FILETYPE_DIRECTORY: u8 = 3;
 pub const FILETYPE_REGULAR_FILE: u8 = 4;
+pub const FILETYPE_SOCKET_DGRAM: u8 = 5;
+pub const FILETYPE_SOCKET_STREAM: u8 = 6;
 pub const FILETYPE_SYMBOLIC_LINK: u8 = 7;
 
 pub const OFLAGS_CREAT: u16 = 1 << 0;
@@ -57,6 +62,7 @@ pub const LOOKUPFLAGS_SYMLINK_FOLLOW: u32 = 1 << 0;
 pub const RIGHTS_ALL: u64 = 0x1fff_ffff;
 pub const RIGHT_FD_WRITE: u64 = 1 << 6;
 pub const RIGHTS_FILE_READ: u64 = (1 << 1) | (1 << 2) | (1 << 5) | (1 << 21);
+pub const RIGHT_PATH_FILESTAT_GET: u64 = 1 << 18;
 pub const RIGHTS_DIR_READ: u64 = (1 << 14) | (1 << 21);
 
 pub const CLOCK_REALTIME: u32 = 0;

@@ -2534,3 +2534,22 @@ test "buffer slice and search safely handle oversized i64 bounds" {
     rc.release(src);
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+test "mul128Limbs matches wrapping u128 multiplication across edge cases" {
+    const cases = [_]struct { a: u128, b: u128 }{
+        .{ .a = 0, .b = 0 },
+        .{ .a = 1, .b = 1 },
+        .{ .a = 0xffff_ffff, .b = 0xffff_ffff },
+        .{ .a = 0x1_0000_0000, .b = 0x1_0000_0000 },
+        .{ .a = std.math.maxInt(u64), .b = std.math.maxInt(u64) },
+        .{ .a = std.math.maxInt(u128), .b = std.math.maxInt(u128) },
+        .{ .a = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, .b = 0xf0e1_d2c3_b4a5_9687_7869_5a4b_3c2d_1e0f },
+        .{ .a = (@as(u128, 0xffff_ffff_0000_0001) << 64) | 0xffff_ffff_ffff_ffff, .b = (@as(u128, 0x0000_0001_ffff_ffff) << 64) | 0x8000_0000_0000_0001 },
+    };
+    for (cases) |tc| {
+        const expected = tc.a *% tc.b;
+        const got = abi.mul128Limbs(@truncate(tc.a), @truncate(tc.a >> 64), @truncate(tc.b), @truncate(tc.b >> 64));
+        try std.testing.expectEqual(@as(u64, @truncate(expected)), got[0]);
+        try std.testing.expectEqual(@as(u64, @truncate(expected >> 64)), got[1]);
+    }
+}
