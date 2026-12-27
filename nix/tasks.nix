@@ -3,6 +3,8 @@ let
   inherit (pkgs) lib;
   bridges = pkgs.tsukuyomi.bridgeBundle;
   wasmComponents = pkgs.wasmComponents;
+  hermeticLlvm = pkgs.hermetic-llvm-noclang;
+  wasiAdapter = pkgs.wasiCommandAdapter;
   darwin = pkgs.stdenv.hostPlatform.isDarwin;
   # The shell supplies inputs only. Never interpolate tsukuyomi, a demo or
   # the release bundle into a shell hook or a workspace launcher.
@@ -16,30 +18,37 @@ let
     TKY_HOST_TRIPLE = pkgs.stdenv.hostPlatform.config;
     TKY_FSLC = "${pkgs.fsl}/bin/fslc";
     TKY_ROLLDOWN = "${js.rolldownCli}/bin/rolldown";
-    TKY_WASM_OPT = "${pkgs.wasm-opt}/bin/wasm-opt";
+    TKY_LLVM_BIN_DIR = "${hermeticLlvm}/bin";
     TKY_WASM_TOOLS = "${pkgs.wasm-tools}/bin/wasm-tools";
     TKY_WASMTIME = "${pkgs.wasmtime}/bin/wasmtime";
     TKY_WAC = "${pkgs.wac-cli}/bin/wac";
+    TKY_WASI_COMMAND_ADAPTER = "${wasiAdapter}";
     TKY_WASM_COMPONENT_DIR = "${wasmComponents}";
     TKY_WASM_COMPONENT_MANIFEST = "${wasmComponents}/manifest.sha256";
     TKY_IBEX_BRIDGE_DIR = "${bridges}";
     TKY_IBEX_SOURCE = "${bridges.ibexSource}";
     TKY_NATIVE_LIB_DIR = "${bridges}/lib";
     TKY_RT_INCLUDE_DIR = "${bridges}/include";
-    TKY_RT_LIB_PATH = "${bridges}/lib/libtky_rt.a";
+    TKY_RT_LIB_PATH = "${bridges}/lib/libtky_rt.bc";
+    TKY_LLVM_WASM_RT_BC = "${bridges}/lib/libtky_rt_wasm32.bc";
     TKY_GO_BIN = "${pkgs.go}/bin/go";
     TKY_OPENSSL = "${lib.getBin pkgs.openssl}/bin/openssl";
     shellHook = ''
-      # stdenv's compiler setup hook can reset CC to gcc on Linux.
-      export CC="${pkgs.clang}/bin/clang"
       export TKY_STD_DIR="$PWD/toolchain/std" TKY_REPO_ROOT="$PWD/toolchain"
       export PATH="$PWD/toolchain/_build/bin:$PATH"
       export TKY_BIN="$PWD/toolchain/_build/bin/tky"
     '';
     packages = common.packages ++ (with pkgs; [
-      bridges clang libiconv rustc cargo lld clippy rustfmt cmake pkg-config zig
-      wasmtime wasm-opt wasm-tools wac-cli fsl fsl-testgen go coreutils gzip zstd.bin
-    ]) ++ lib.optional (!darwin) pkgs.mold;
+      bridges hermeticLlvm libiconv rustc cargo lld clippy rustfmt cmake pkg-config zig
+      wasmtime wasm-tools wac-cli fsl fsl-testgen go coreutils gzip zstd.bin
+    ]);
+  } // lib.optionalAttrs darwin {
+    TKY_APPLE_SDK = hermeticLlvm.passthru.appleSdk;
+  } // lib.optionalAttrs (!darwin) {
+    TKY_LINUX_GLIBC_LIB_DIR = hermeticLlvm.passthru.glibcLibDir;
+    TKY_LINUX_CRT_DIR = hermeticLlvm.passthru.gccCrtDir;
+    TKY_LINUX_GCC_LIB_DIR = hermeticLlvm.passthru.gccLibDir;
+    TKY_LINUX_DYNAMIC_LINKER = hermeticLlvm.passthru.dynamicLinker;
   };
   ci = native // {
     JAVA_HOME = "${pkgs.jdk_headless}";

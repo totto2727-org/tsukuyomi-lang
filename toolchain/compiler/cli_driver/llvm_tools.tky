@@ -1,0 +1,869 @@
+-- Locked clang-free hermetic-llvm 23.1.8 tool resolution, pure arg builders,
+-- magic-guarded .bc archive expansion cache, and atomic executors (@cli_driver).
+-- Defaults to R2 (.bc-only runtime/bridges) + C2 (ThinLTO --release) with optional --no-lto (C1).
+
+pub(all) type LlvmRtDistPolicy =
+  | RtPolicyUnset
+  | RtPolicyR1Archive
+  | RtPolicyR2BitcodeThin
+  | RtPolicyR3Hybrid
+
+pub(all) type LlvmChunkPolicy =
+  | ChunkPolicyUnset
+  | ChunkPolicyC1ObjNoLto
+  | ChunkPolicyC2BcThinLto
+  | ChunkPolicyC3BcFullLto
+  | ChunkPolicyC4ObjOptOnly
+
+pub(all) record LlvmPipelinePolicy {
+  rtDist : LlvmRtDistPolicy,
+  chunkMode : LlvmChunkPolicy,
+  directNoClang : Bool
+}
+
+pub(all) record LlvmDirectToolchain {
+  llvmAs : String,
+  opt : String,
+  llc : String,
+  llvmAr : String,
+  llvmLink : String,
+  ld64Lld : String,
+  ldLld : String,
+  wasmLd : String,
+  llvmStrip : String,
+  appleSdk : String,
+  macosMinVer : String,
+  linuxSysroot : String,
+  linuxGlibcLibDir : String,
+  linuxCrtDir : String,
+  linuxGccLibDir : String,
+  linuxDynLinker : String
+}
+
+pub fn parseLlvmRtPolicy : String -> LlvmRtDistPolicy
+pub fn parseLlvmRtPolicy raw =
+  match @str.trim raw with
+    | "r1" -> RtPolicyR1Archive
+    | "R1" -> RtPolicyR1Archive
+    | "archive" -> RtPolicyR1Archive
+    | "r2" -> RtPolicyR2BitcodeThin
+    | "R2" -> RtPolicyR2BitcodeThin
+    | "bc-thinlto" -> RtPolicyR2BitcodeThin
+    | "r3" -> RtPolicyR3Hybrid
+    | "R3" -> RtPolicyR3Hybrid
+    | "hybrid" -> RtPolicyR3Hybrid
+    | _ -> RtPolicyUnset
+
+pub fn parseLlvmChunkPolicy : String -> LlvmChunkPolicy
+pub fn parseLlvmChunkPolicy raw =
+  match @str.trim raw with
+    | "c1" -> ChunkPolicyC1ObjNoLto
+    | "C1" -> ChunkPolicyC1ObjNoLto
+    | "obj-nolto" -> ChunkPolicyC1ObjNoLto
+    | "c2" -> ChunkPolicyC2BcThinLto
+    | "C2" -> ChunkPolicyC2BcThinLto
+    | "bc-thinlto" -> ChunkPolicyC2BcThinLto
+    | "c3" -> ChunkPolicyC3BcFullLto
+    | "C3" -> ChunkPolicyC3BcFullLto
+    | "bc-fulllto" -> ChunkPolicyC3BcFullLto
+    | "c4" -> ChunkPolicyC4ObjOptOnly
+    | "C4" -> ChunkPolicyC4ObjOptOnly
+    | "obj-opt" -> ChunkPolicyC4ObjOptOnly
+    | _ -> ChunkPolicyUnset
+
+pub fn resolveLlvmPipelinePolicy : Unit -> LlvmPipelinePolicy with { Env }
+pub fn resolveLlvmPipelinePolicy () =
+  let rtParsed = parseLlvmRtPolicy (@env.getOr "TKY_LLVM_RT_POLICY" "")
+  let chParsed = parseLlvmChunkPolicy (@env.getOr "TKY_LLVM_CHUNK_POLICY" "")
+  let rtEff =
+    match rtParsed with
+      | RtPolicyUnset -> RtPolicyR2BitcodeThin
+      | p -> p
+  let chEff =
+    match chParsed with
+      | ChunkPolicyUnset -> ChunkPolicyC2BcThinLto
+      | p -> p
+  LlvmPipelinePolicy {
+    rtDist = rtEff,
+    chunkMode = chEff,
+    directNoClang = true
+  }
+
+fn findToolInDirOrPath : String -> String -> String -> String -> String ! [IoError] with { Fs, Env, Proc }
+fn findToolInDirOrPath envKey toolName binDir toolsDir =
+  let override = @str.trim (@env.getOr envKey "")
+  if @str.len override > 0 then
+    match findExecutableOnPath override with
+      | Some p -> p
+      | None -> ""
+  else
+    let c1 = if @str.len binDir > 0 then @cd_util.joinPath binDir toolName else ""
+    if @str.len c1 > 0 && isExecutableFile c1 then c1
+    else
+      let c2 = if @str.len toolsDir > 0 then @cd_util.joinPath toolsDir toolName else ""
+      if @str.len c2 > 0 && isExecutableFile c2 then c2
+      else
+        match findExecutableOnPath toolName with
+          | Some p -> p
+          | None -> ""
+
+fn requireDirectTool : String -> String -> Unit ! [IoError]
+fn requireDirectTool name path =
+  if @str.len path == 0 then
+    raise (IoError { message = "missing required clang-free LLVM tool: " ++ name ++ " (set TKY_LLVM_BIN_DIR, TKY_LLVM_TOOLS_DIR, or per-tool override)" })
+  else ()
+
+-- Resolves LLVM/LLD tools only; never probes or executes clang or cc.
+pub fn resolveLlvmDirectToolchain : Unit -> LlvmDirectToolchain with { Fs, Env, Proc }
+pub fn resolveLlvmDirectToolchain () =
+  let binDir = @str.trim (@env.getOr "TKY_LLVM_BIN_DIR" "")
+  let toolsDir = @str.trim (@env.getOr "TKY_LLVM_TOOLS_DIR" "")
+  let sdkRaw = @str.trim (@env.getOr "TKY_APPLE_SDK" "")
+  let appleSdk = if @str.len sdkRaw > 0 then sdkRaw else @str.trim (@env.getOr "SDKROOT" "")
+  let minRaw = @str.trim (@env.getOr "TKY_MACOS_MIN_VER" "")
+  let envMin = if @str.len minRaw > 0 then minRaw else @str.trim (@env.getOr "MACOSX_DEPLOYMENT_TARGET" "")
+  let macosMinVer = if @str.len envMin > 0 then envMin else "14.0"
+  LlvmDirectToolchain {
+    llvmAs = (findToolInDirOrPath "TKY_LLVM_AS" "llvm-as" binDir toolsDir) |> catch | IoError { message = _ } -> "",
+    opt = (findToolInDirOrPath "TKY_LLVM_OPT" "opt" binDir toolsDir) |> catch | IoError { message = _ } -> "",
+    llc = (findToolInDirOrPath "TKY_LLVM_LLC" "llc" binDir toolsDir) |> catch | IoError { message = _ } -> "",
+    llvmAr = (findToolInDirOrPath "TKY_LLVM_AR" "llvm-ar" binDir toolsDir) |> catch | IoError { message = _ } -> "",
+    llvmLink = (findToolInDirOrPath "TKY_LLVM_LINK" "llvm-link" binDir toolsDir) |> catch | IoError { message = _ } -> "",
+    ld64Lld = (findToolInDirOrPath "TKY_LD64_LLD" "ld64.lld" binDir toolsDir) |> catch | IoError { message = _ } -> "",
+    ldLld = (findToolInDirOrPath "TKY_LD_LLD" "ld.lld" binDir toolsDir) |> catch | IoError { message = _ } -> "",
+    wasmLd = (findToolInDirOrPath "TKY_WASM_LD" "wasm-ld" binDir toolsDir) |> catch | IoError { message = _ } -> "",
+    llvmStrip = (findToolInDirOrPath "TKY_LLVM_STRIP" "llvm-strip" binDir toolsDir) |> catch | IoError { message = _ } -> "",
+    appleSdk = appleSdk,
+    macosMinVer = macosMinVer,
+    linuxSysroot = @str.trim (@env.getOr "TKY_LINUX_SYSROOT" ""),
+    linuxGlibcLibDir = @str.trim (@env.getOr "TKY_LINUX_GLIBC_LIB_DIR" ""),
+    linuxCrtDir = @str.trim (@env.getOr "TKY_LINUX_CRT_DIR" ""),
+    linuxGccLibDir = @str.trim (@env.getOr "TKY_LINUX_GCC_LIB_DIR" ""),
+    linuxDynLinker = @str.trim (@env.getOr "TKY_LINUX_DYNAMIC_LINKER" "")
+  }
+
+fn runDirectTool : String -> List String -> String -> Unit ! [IoError] with { Proc }
+fn runDirectTool prog args label =
+  let (rc, _, err) = @proc.capture prog args
+  if rc != 0 then
+    raise (IoError { message = label ++ " failed (exit " ++ @int.toString rc ++ "): " ++ @str.trim err })
+  else ()
+
+fn runDirectToolAtomic : String -> String -> List String -> String -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
+fn runDirectToolAtomic prog outPath args label =
+  let _ = @fs.mkdirAll (@cd_util.dirNamePath outPath)
+  let tmpDir = @cache.uniqueTmpPath outPath
+  let _ = @fs.mkdirAll tmpDir
+  let tmpOut = @cd_util.joinPath tmpDir (@cd_util.pathBaseName outPath)
+  let fullArgs = @mutableArray.fromList args
+  let _ = @cd_util.appendStrings ["-o", tmpOut] 0 2 fullArgs
+  let (rc, _, err) = @proc.capture prog (@mutableArray.toList fullArgs)
+  if rc != 0 then
+    let _ = @cache.unlinkFile tmpOut
+    let _ = @cd_util.removeDirQuiet tmpDir
+    raise (IoError { message = label ++ " failed (exit " ++ @int.toString rc ++ "): " ++ @str.trim err })
+  else if not (@cache.atomicRename tmpOut outPath) then
+    let _ = @cache.unlinkFile tmpOut
+    let _ = @cd_util.removeDirQuiet tmpDir
+    raise (IoError { message = "atomic rename failed for " ++ outPath })
+  else
+    @cd_util.removeDirQuiet tmpDir
+
+fn optLevelDigit : String -> String
+fn optLevelDigit optLevel =
+  match optLevel with
+    | "-O0" -> "0"
+    | "-O1" -> "1"
+    | "-O2" -> "2"
+    | "-O3" -> "3"
+    | "-Os" -> "2"
+    | "-Oz" -> "2"
+    | _ -> "0"
+
+-- LLVM 23 opt removed default<Os>/default<Oz>; use default<O2> paired with optsize/minsize IR attributes emitted by codegen_llvm.
+fn optPassesSpec : String -> String
+fn optPassesSpec optLevel =
+  match optLevel with
+    | "-O0" -> "default<O0>"
+    | "-O1" -> "default<O1>"
+    | "-O2" -> "default<O2>"
+    | "-O3" -> "default<O3>"
+    | "-Os" -> "default<O2>"
+    | "-Oz" -> "default<O2>"
+    | _ -> "default<O0>"
+
+fn ltoOptFlag : String -> String
+fn ltoOptFlag optLevel =
+  if optLevel == "-O0" then "--lto-O0"
+  else if optLevel == "-Os" || optLevel == "-Oz" || optLevel == "-O2" then "--lto-O2"
+  else "--lto-O3"
+
+fn darwinArchName : String -> String
+fn darwinArchName triple =
+  if @str.startsWith triple "x86_64" || @str.startsWith triple "amd64" then "x86_64"
+  else "arm64"
+
+fn linuxLldEmulation : String -> String
+fn linuxLldEmulation triple =
+  if @str.startsWith triple "aarch64" || @str.startsWith triple "arm64" then "aarch64linux"
+  else "elf_x86_64"
+
+fn defaultLinuxDynLinker : String -> String
+fn defaultLinuxDynLinker triple =
+  if @str.startsWith triple "aarch64" || @str.startsWith triple "arm64" then "/lib/ld-linux-aarch64.so.1"
+  else "/lib64/ld-linux-x86-64.so.2"
+
+fn defaultWasmMattr : String
+fn defaultWasmMattr = "+tail-call,+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext"
+
+-- ---- Pure Argument Builders ----
+
+pub fn buildLlvmAsArgs : String -> String -> List String
+pub fn buildLlvmAsArgs llPath bcPath =
+  ["-o", bcPath, llPath]
+
+pub fn buildLlvmOptArgs : String -> String -> String -> String -> String -> Bool -> List String with { Mut }
+pub fn buildLlvmOptArgs inPath outPath triple optLevel mattr thinLto =
+  let out = @mutableArray.fromList ["-passes=" ++ optPassesSpec optLevel]
+  let _ = if thinLto then @mutableArray.push out "--thinlto-bc" else ()
+  let _ = if @str.len triple > 0 then @mutableArray.push out ("-mtriple=" ++ triple) else ()
+  let _ = if @str.len mattr > 0 then @mutableArray.push out ("-mattr=" ++ mattr) else ()
+  let _ = @cd_util.appendStrings ["-o", outPath, inPath] 0 3 out
+  @mutableArray.toList out
+
+pub fn buildLlvmLlcArgs : String -> String -> String -> String -> String -> String -> Bool -> List String with { Mut }
+pub fn buildLlvmLlcArgs inPath outPath triple optLevel mcpu mattr pic =
+  let out = @mutableArray.fromList [
+    "-filetype=obj",
+    "-O" ++ optLevelDigit optLevel,
+    "--function-sections",
+    "--data-sections"
+  ]
+  let _ = if @str.len triple > 0 then @mutableArray.push out ("-mtriple=" ++ triple) else ()
+  let _ = if @str.len mcpu > 0 then @mutableArray.push out ("-mcpu=" ++ mcpu) else ()
+  let _ = if @str.len mattr > 0 then @mutableArray.push out ("-mattr=" ++ mattr) else ()
+  let _ = if pic then @mutableArray.push out "-relocation-model=pic" else ()
+  let _ = @cd_util.appendStrings ["-o", outPath, inPath] 0 3 out
+  @mutableArray.toList out
+
+pub fn buildLlvmArArgs : String -> List String -> List String with { Mut }
+pub fn buildLlvmArArgs archivePath members =
+  let out = @mutableArray.fromList ["rcsD", archivePath]
+  let _ = @cd_util.appendStrings members 0 (@list.len members) out
+  @mutableArray.toList out
+
+pub fn buildLlvmLinkArgs : String -> List String -> List String with { Mut }
+pub fn buildLlvmLinkArgs outPath inputs =
+  let out = @mutableArray.fromList ["-o", outPath]
+  let _ = @cd_util.appendStrings inputs 0 (@list.len inputs) out
+  @mutableArray.toList out
+
+fn appendUnwrappedWlFlags : List String -> Int -> MutableArray String -> Unit with { Mut }
+fn appendUnwrappedWlFlags xs i out =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let a = @list.at xs i
+    let _ =
+      if a == "-lpthread" then ()
+      else if @str.startsWith a "-Wl," then
+        let parts = @str.split (@str.sliceClamped a 4 (@str.len a)) ","
+        @cd_util.appendStrings parts 0 (@list.len parts) out
+      else
+        @mutableArray.push out a
+    appendUnwrappedWlFlags xs (i + 1) out
+
+pub fn buildLd64LldArgs :
+  String -> String -> String -> List String -> List String -> String -> Bool -> String -> Bool -> String -> String -> Bool -> List String with { Mut }
+pub fn buildLd64LldArgs triple sdk minVer objs libs rtInput release optLevel isSharedLib ltoDir mcpu noLto =
+  let arch = darwinArchName triple
+  let out = @mutableArray.fromList ["-arch", arch, "-platform_version", "macos", minVer, minVer]
+  let _ =
+    if isSharedLib then @mutableArray.push out "-dylib"
+    else @mutableArray.push out "-dynamic"
+  let _ =
+    if @str.len sdk > 0 then
+      @cd_util.appendStrings ["-syslibroot", sdk, "-L" ++ @cd_util.joinPath sdk "usr/lib"] 0 3 out
+    else ()
+  let _ =
+    if release then
+      let _ = if not noLto then @mutableArray.push out (ltoOptFlag optLevel) else ()
+      let _ = @cd_util.appendStrings ["-dead_strip", "-x", "-S"] 0 3 out
+      let _ = if not isSharedLib then @cd_util.appendStrings ["-exported_symbol", "_main"] 0 2 out else ()
+      let _ = if (not noLto) && arch == "arm64" then @cd_util.appendStrings ["-mllvm", "-enable-machine-outliner=never"] 0 2 out else ()
+      let _ = if (not noLto) && @str.len mcpu > 0 then @cd_util.appendStrings ["-mllvm", "-mcpu=" ++ mcpu] 0 2 out else ()
+      if (not noLto) && @str.len ltoDir > 0 then @cd_util.appendStrings ["-cache_path_lto", ltoDir] 0 2 out else ()
+    else
+      @mutableArray.push out "-dead_strip"
+  let _ = @cd_util.appendStrings objs 0 (@list.len objs) out
+  let _ = appendUnwrappedWlFlags libs 0 out
+  let _ = if @str.len rtInput > 0 then @mutableArray.push out rtInput else ()
+  let _ =
+    if @str.len sdk > 0 then @mutableArray.push out (@cd_util.joinPath sdk "usr/lib/libSystem.tbd")
+    else @mutableArray.push out "-lSystem"
+  @mutableArray.toList out
+
+pub fn buildLdLldArgs :
+  String -> String -> String -> String -> String -> String -> List String -> List String -> String -> Bool -> String -> Bool -> String -> Bool -> List String with { Mut }
+pub fn buildLdLldArgs triple sysroot glibcLibDir crtDir gccLibDir dynLinker objs libs rtInput release optLevel isSharedLib ltoDir noLto =
+  let out = @mutableArray.fromList ["-m", linuxLldEmulation triple, "-z", "noexecstack", "--eh-frame-hdr"]
+  let effLinker = if @str.len dynLinker > 0 then dynLinker else defaultLinuxDynLinker triple
+  let _ =
+    if isSharedLib then @mutableArray.push out "-shared"
+    else @cd_util.appendStrings ["-pie", "--dynamic-linker", effLinker] 0 3 out
+  let _ = if @str.len sysroot > 0 then @mutableArray.push out ("--sysroot=" ++ sysroot) else ()
+  let _ = if @str.len glibcLibDir > 0 then @mutableArray.push out ("-L" ++ glibcLibDir) else ()
+  let _ = if @str.len gccLibDir > 0 then @mutableArray.push out ("-L" ++ gccLibDir) else ()
+  let _ = if @str.len crtDir > 0 then @mutableArray.push out ("-L" ++ crtDir) else ()
+  let _ =
+    if (not isSharedLib) && @str.len gccLibDir > 0 then
+      let rpathVal = if @str.len glibcLibDir > 0 then glibcLibDir ++ ":" ++ gccLibDir else gccLibDir
+      @cd_util.appendStrings ["-rpath", rpathVal] 0 2 out
+    else ()
+  let _ =
+    if @str.len glibcLibDir > 0 then
+      let startCrt = if isSharedLib then "crti.o" else "Scrt1.o"
+      let _ = @mutableArray.push out (@cd_util.joinPath glibcLibDir startCrt)
+      if not isSharedLib then @mutableArray.push out (@cd_util.joinPath glibcLibDir "crti.o") else ()
+    else ()
+  let _ = if @str.len crtDir > 0 then @mutableArray.push out (@cd_util.joinPath crtDir "crtbeginS.o") else ()
+  let _ =
+    if release then
+      let _ = if not noLto then @mutableArray.push out (ltoOptFlag optLevel) else ()
+      let _ = @cd_util.appendStrings ["--gc-sections", "--icf=safe"] 0 2 out
+      let _ =
+        if isSharedLib then @cd_util.appendStrings ["--strip-debug", "--exclude-libs=ALL"] 0 2 out
+        else @mutableArray.push out "--strip-all"
+      if (not noLto) && @str.len ltoDir > 0 then @mutableArray.push out ("--thinlto-cache-dir=" ++ ltoDir) else ()
+    else
+      @mutableArray.push out "--gc-sections"
+  let _ = @cd_util.appendStrings objs 0 (@list.len objs) out
+  let _ = appendUnwrappedWlFlags libs 0 out
+  let _ = if @str.len rtInput > 0 then @mutableArray.push out rtInput else ()
+  let _ = @cd_util.appendStrings ["--as-needed", "-lpthread", "-lm", "-ldl", "-lgcc_s", "-lgcc", "-lc", "--no-as-needed"] 0 8 out
+  let _ = if @str.len crtDir > 0 then @mutableArray.push out (@cd_util.joinPath crtDir "crtendS.o") else ()
+  let _ = if @str.len glibcLibDir > 0 then @mutableArray.push out (@cd_util.joinPath glibcLibDir "crtn.o") else ()
+  @mutableArray.toList out
+
+pub fn buildWasmLdArgs :
+  List String -> String -> String -> Bool -> String -> Bool -> String -> Bool -> List String with { Mut }
+pub fn buildWasmLdArgs objs rtBc optLevel release ltoDir allowUndef extraExports noLto =
+  let out = @mutableArray.fromList [
+    "--no-entry",
+    "--gc-sections",
+    "--stack-first",
+    "-z",
+    "stack-size=16777216",
+    "--mllvm=-mattr=" ++ defaultWasmMattr,
+    "--export-if-defined=_start",
+    "--export-if-defined=tky_wasm_run",
+    "--export-if-defined=main",
+    "--export-if-defined=memory"
+  ]
+  let _ = if allowUndef then @mutableArray.push out "--allow-undefined" else ()
+  let _ = appendWasmExports extraExports out
+  let _ =
+    if release then
+      let _ = if not noLto then @mutableArray.push out (ltoOptFlag optLevel) else ()
+      let _ = @cd_util.appendStrings ["-O2", "--strip-debug"] 0 2 out
+      if (not noLto) && @str.len ltoDir > 0 then @mutableArray.push out ("--thinlto-cache-dir=" ++ ltoDir) else ()
+    else ()
+  let _ = @cd_util.appendStrings objs 0 (@list.len objs) out
+  let _ = if @str.len rtBc > 0 then @mutableArray.push out rtBc else ()
+  @mutableArray.toList out
+
+pub fn buildLlvmStripArgs : String -> String -> Bool -> List String with { Mut }
+pub fn buildLlvmStripArgs inPath outPath stripAll =
+  let modeFlag = if stripAll then "--strip-all" else "--strip-debug"
+  [modeFlag, "-o", outPath, inPath]
+
+-- ---- Direct Tool Executors ----
+
+pub fn runLlvmAs : LlvmDirectToolchain -> String -> String -> Unit ! [IoError] with { Proc }
+pub fn runLlvmAs dt llPath bcPath =
+  let _ = requireDirectTool "llvm-as" dt.llvmAs
+  runDirectTool dt.llvmAs (buildLlvmAsArgs llPath bcPath) "llvm-as"
+
+pub fn runLlvmOpt : LlvmDirectToolchain -> String -> String -> String -> String -> String -> Bool -> Unit ! [IoError] with { Proc, Mut }
+pub fn runLlvmOpt dt inPath outPath triple optLevel mattr thinLto =
+  let _ = requireDirectTool "opt" dt.opt
+  runDirectTool dt.opt (buildLlvmOptArgs inPath outPath triple optLevel mattr thinLto) "opt"
+
+pub fn runLlvmLlc : LlvmDirectToolchain -> String -> String -> String -> String -> String -> String -> Bool -> Unit ! [IoError] with { Proc, Mut }
+pub fn runLlvmLlc dt inPath outPath triple optLevel mcpu mattr pic =
+  let _ = requireDirectTool "llc" dt.llc
+  runDirectTool dt.llc (buildLlvmLlcArgs inPath outPath triple optLevel mcpu mattr pic) "llc"
+
+pub fn runLlvmAr : LlvmDirectToolchain -> String -> List String -> Unit ! [IoError] with { Proc, Mut }
+pub fn runLlvmAr dt archivePath members =
+  let _ = requireDirectTool "llvm-ar" dt.llvmAr
+  runDirectTool dt.llvmAr (buildLlvmArArgs archivePath members) "llvm-ar"
+
+pub fn runLlvmLink : LlvmDirectToolchain -> String -> List String -> Unit ! [IoError] with { Proc, Mut }
+pub fn runLlvmLink dt outPath inputs =
+  let _ = requireDirectTool "llvm-link" dt.llvmLink
+  runDirectTool dt.llvmLink (buildLlvmLinkArgs outPath inputs) "llvm-link"
+
+pub fn runLd64Lld :
+  LlvmDirectToolchain -> String -> List String -> List String -> String -> String -> Bool -> String -> Bool -> String -> String -> Bool -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
+pub fn runLd64Lld dt triple objs libs rtInput outBin release optLevel isSharedLib ltoDir mcpu noLto =
+  let _ = requireDirectTool "ld64.lld" dt.ld64Lld
+  let _ = if (not noLto) && @str.len ltoDir > 0 then @fs.mkdirAll ltoDir else ()
+  let args = buildLd64LldArgs triple dt.appleSdk dt.macosMinVer objs libs rtInput release optLevel isSharedLib ltoDir mcpu noLto
+  runDirectToolAtomic dt.ld64Lld outBin args "ld64.lld"
+
+pub fn runLdLld :
+  LlvmDirectToolchain -> String -> List String -> List String -> String -> String -> Bool -> String -> Bool -> String -> Bool -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
+pub fn runLdLld dt triple objs libs rtInput outBin release optLevel isSharedLib ltoDir noLto =
+  let _ = requireDirectTool "ld.lld" dt.ldLld
+  let _ = if (not noLto) && @str.len ltoDir > 0 then @fs.mkdirAll ltoDir else ()
+  let args = buildLdLldArgs triple dt.linuxSysroot dt.linuxGlibcLibDir dt.linuxCrtDir dt.linuxGccLibDir dt.linuxDynLinker objs libs rtInput release optLevel isSharedLib ltoDir noLto
+  runDirectToolAtomic dt.ldLld outBin args "ld.lld"
+
+pub fn runWasmLd :
+  LlvmDirectToolchain -> List String -> String -> String -> String -> Bool -> String -> Bool -> String -> Bool -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
+pub fn runWasmLd dt objs rtBc outWasm optLevel release ltoDir allowUndef extraExports noLto =
+  let _ = requireDirectTool "wasm-ld" dt.wasmLd
+  let _ = if (not noLto) && @str.len ltoDir > 0 then @fs.mkdirAll ltoDir else ()
+  let args = buildWasmLdArgs objs rtBc optLevel release ltoDir allowUndef extraExports noLto
+  runDirectToolAtomic dt.wasmLd outWasm args "wasm-ld"
+
+pub fn runLlvmStrip : LlvmDirectToolchain -> String -> String -> Bool -> Unit ! [IoError] with { Proc, Mut }
+pub fn runLlvmStrip dt inPath outPath stripAll =
+  let _ = requireDirectTool "llvm-strip" dt.llvmStrip
+  runDirectTool dt.llvmStrip (buildLlvmStripArgs inPath outPath stripAll) "llvm-strip"
+
+-- ---- Duplicate-Member-Safe Archive Extraction (llvm-ar xN) ----
+
+pub(all) record ArchiveExtractOp {
+  member : String,
+  occurrence : Int,
+  outName : String
+}
+
+pub fn parseArchiveMemberList : String -> List String with { Mut }
+pub fn parseArchiveMemberList raw =
+  let lines = @str.split raw "\n"
+  let out = @mutableArray.new ()
+  let _ = parseArchiveMemberLoop lines 0 (@list.len lines) out
+  @mutableArray.toList out
+
+fn parseArchiveMemberLoop : List String -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn parseArchiveMemberLoop lines i n out =
+  if i < 0 || i >= n || i >= @list.len lines then ()
+  else
+    let line = @str.trim (@list.at lines i)
+    let _ = if @str.len line > 0 then @mutableArray.push out line else ()
+    parseArchiveMemberLoop lines (i + 1) n out
+
+pub fn isSafeArchiveMemberName : String -> Bool
+pub fn isSafeArchiveMemberName name =
+  let n = @str.len name
+  if n == 0 || name == "." || name == ".." then false
+  else isSafeArchiveMemberLoop name 0 n
+
+fn isSafeArchiveMemberLoop : String -> Int -> Int -> Bool
+fn isSafeArchiveMemberLoop name i n =
+  if i >= n then true
+  else
+    let ch = @str.byteAtOr name i (-1)
+    if ch < 32 || ch == 47 || ch == 92 || ch == 127 then false
+    else isSafeArchiveMemberLoop name (i + 1) n
+
+pub fn hasDuplicateArchiveMembers : List String -> Bool with { Mut }
+pub fn hasDuplicateArchiveMembers members =
+  let seen = @mutableMap.new ()
+  hasDuplicateArchiveMembersLoop members 0 (@list.len members) seen
+
+fn hasDuplicateArchiveMembersLoop : List String -> Int -> Int -> MutableMap String Int -> Bool with { Mut }
+fn hasDuplicateArchiveMembersLoop members i n seen =
+  if i < 0 || i >= n || i >= @list.len members then false
+  else
+    let m = @list.at members i
+    if @mutableMap.has seen m then true
+    else
+      let _ = @mutableMap.set seen m 1
+      hasDuplicateArchiveMembersLoop members (i + 1) n seen
+
+-- Unique members extract with occurrence=0 and their original name; duplicated
+-- members (such as libtky_treesitter_bridge.a parser.o/scanner.o) extract via
+-- llvm-ar xN <1-based occurrence> to distinct "__dup<N>__<name>" filenames.
+pub fn planArchiveExtractions : List String -> List ArchiveExtractOp with { Mut }
+pub fn planArchiveExtractions members =
+  let totals = @mutableMap.new ()
+  let n = @list.len members
+  let _ = countArchiveMembersLoop members 0 n totals
+  let seen = @mutableMap.new ()
+  let out = @mutableArray.new ()
+  let _ = buildArchivePlanLoop members 0 n totals seen out
+  @mutableArray.toList out
+
+fn countArchiveMembersLoop : List String -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn countArchiveMembersLoop members i n totals =
+  if i < 0 || i >= n || i >= @list.len members then ()
+  else
+    let m = @list.at members i
+    let prev = @mutableMap.getOr totals m 0
+    let _ = @mutableMap.set totals m (prev + 1)
+    countArchiveMembersLoop members (i + 1) n totals
+
+fn buildArchivePlanLoop : List String -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableArray ArchiveExtractOp -> Unit with { Mut }
+fn buildArchivePlanLoop members i n totals seen out =
+  if i < 0 || i >= n || i >= @list.len members then ()
+  else
+    let m = @list.at members i
+    let tot = @mutableMap.getOr totals m 1
+    let _ =
+      if tot > 1 then
+        let occ = @mutableMap.getOr seen m 0 + 1
+        let _ = @mutableMap.set seen m occ
+        @mutableArray.push out (ArchiveExtractOp { member = m, occurrence = occ, outName = "__dup" ++ @int.toString occ ++ "__" ++ m })
+      else
+        @mutableArray.push out (ArchiveExtractOp { member = m, occurrence = 0, outName = m })
+    buildArchivePlanLoop members (i + 1) n totals seen out
+
+pub fn buildLlvmArListArgs : String -> List String
+pub fn buildLlvmArListArgs archivePath =
+  ["t", archivePath]
+
+pub fn buildLlvmArExtractArgs : String -> String -> List String -> List String with { Mut }
+pub fn buildLlvmArExtractArgs archivePath outDir members =
+  let out = @mutableArray.fromList ["x", "--output=" ++ outDir, archivePath]
+  let _ = @cd_util.appendStrings members 0 (@list.len members) out
+  @mutableArray.toList out
+
+pub fn buildLlvmArExtractOccurrenceArgs : String -> Int -> String -> String -> List String
+pub fn buildLlvmArExtractOccurrenceArgs archivePath occ outDir member =
+  ["xN", @int.toString occ, "--output=" ++ outDir, archivePath, member]
+
+pub fn runLlvmArList : LlvmDirectToolchain -> String -> List String ! [IoError] with { Proc, Mut }
+pub fn runLlvmArList dt archivePath =
+  let _ = requireDirectTool "llvm-ar" dt.llvmAr
+  let (rc, out, err) = @proc.capture dt.llvmAr (buildLlvmArListArgs archivePath)
+  if rc != 0 then
+    raise (IoError { message = "llvm-ar t failed (exit " ++ @int.toString rc ++ "): " ++ @str.trim err })
+  else
+    parseArchiveMemberList out
+
+fn validateArchiveMembersLoop : List String -> Int -> Int -> Unit ! [IoError]
+fn validateArchiveMembersLoop members i n =
+  if i < 0 || i >= n || i >= @list.len members then ()
+  else
+    let m = @list.at members i
+    if not (isSafeArchiveMemberName m) then
+      raise (IoError { message = "unsafe archive member name rejected: " ++ m })
+    else
+      validateArchiveMembersLoop members (i + 1) n
+
+fn collectUniqueMembersLoop : List ArchiveExtractOp -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn collectUniqueMembersLoop ops i n out =
+  if i < 0 || i >= n || i >= @list.len ops then ()
+  else
+    let op = @list.at ops i
+    let _ = if op.occurrence == 0 then @mutableArray.push out op.member else ()
+    collectUniqueMembersLoop ops (i + 1) n out
+
+fn sliceStrListLoop : List String -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn sliceStrListLoop xs i hi out =
+  if i < 0 || i >= hi || i >= @list.len xs then ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    sliceStrListLoop xs (i + 1) hi out
+
+fn extractUniqueChunksLoop : LlvmDirectToolchain -> String -> String -> List String -> Int -> Int -> Unit ! [IoError] with { Proc, Mut }
+fn extractUniqueChunksLoop dt archivePath outDir uniqMembers lo n =
+  if lo >= n then ()
+  else
+    let hi = if lo + 128 < n then lo + 128 else n
+    let chunk = @mutableArray.new ()
+    let _ = sliceStrListLoop uniqMembers lo hi chunk
+    let _ = runDirectTool dt.llvmAr (buildLlvmArExtractArgs archivePath outDir (@mutableArray.toList chunk)) "llvm-ar x"
+    extractUniqueChunksLoop dt archivePath outDir uniqMembers hi n
+
+fn extractDupOpsLoop : LlvmDirectToolchain -> String -> String -> String -> List ArchiveExtractOp -> Int -> Int -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
+fn extractDupOpsLoop dt archivePath outDir dupTmp ops i n =
+  if i < 0 || i >= n || i >= @list.len ops then ()
+  else
+    let op = @list.at ops i
+    let _ =
+      if op.occurrence > 0 then
+        let _ = runDirectTool dt.llvmAr (buildLlvmArExtractOccurrenceArgs archivePath op.occurrence dupTmp op.member) ("llvm-ar xN " ++ @int.toString op.occurrence)
+        let src = @cd_util.joinPath dupTmp op.member
+        let dst = @cd_util.joinPath outDir op.outName
+        if not (@cache.atomicRename src dst) then
+          raise (IoError { message = "atomic rename failed for extracted member " ++ dst })
+        else ()
+      else ()
+    extractDupOpsLoop dt archivePath outDir dupTmp ops (i + 1) n
+
+fn collectExtractedPathsLoop : String -> List ArchiveExtractOp -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn collectExtractedPathsLoop outDir ops i n out =
+  if i < 0 || i >= n || i >= @list.len ops then ()
+  else
+    let op = @list.at ops i
+    let _ = @mutableArray.push out (@cd_util.joinPath outDir op.outName)
+    collectExtractedPathsLoop outDir ops (i + 1) n out
+
+pub fn extractArchiveSafe : LlvmDirectToolchain -> String -> String -> List String ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
+pub fn extractArchiveSafe dt archivePath outDir =
+  let _ = requireDirectTool "llvm-ar" dt.llvmAr
+  let members = runLlvmArList dt archivePath
+  let _ = validateArchiveMembersLoop members 0 (@list.len members)
+  let _ = @fs.mkdirAll outDir
+  let ops = planArchiveExtractions members
+  let nOps = @list.len ops
+  if nOps == 0 then []
+  else if not (hasDuplicateArchiveMembers members) then
+    let _ = runDirectTool dt.llvmAr (buildLlvmArExtractArgs archivePath outDir []) "llvm-ar x"
+    let paths = @mutableArray.new ()
+    let _ = collectExtractedPathsLoop outDir ops 0 nOps paths
+    @mutableArray.toList paths
+  else
+    let uniq = @mutableArray.new ()
+    let _ = collectUniqueMembersLoop ops 0 nOps uniq
+    let uniqList = @mutableArray.toList uniq
+    let _ = extractUniqueChunksLoop dt archivePath outDir uniqList 0 (@list.len uniqList)
+    let dupTmp = @cache.uniqueTmpPath (@cd_util.joinPath outDir ".dup_extract")
+    let _ = @fs.mkdirAll dupTmp
+    let res =
+      (
+        let _ = extractDupOpsLoop dt archivePath outDir dupTmp ops 0 nOps
+        ""
+      ) |> catch
+        | IoError { message } -> message
+    let _ = @cd_util.removeDirQuiet dupTmp
+    if @str.len res > 0 then raise (IoError { message = res })
+    else
+      let paths = @mutableArray.new ()
+      let _ = collectExtractedPathsLoop outDir ops 0 nOps paths
+      @mutableArray.toList paths
+
+pub fn effectiveChunkPolicy : LlvmPipelinePolicy -> Bool -> String -> LlvmChunkPolicy
+pub fn effectiveChunkPolicy policy release _irFmt =
+  match policy.chunkMode with
+    | ChunkPolicyUnset ->
+      if release then ChunkPolicyC2BcThinLto else ChunkPolicyC1ObjNoLto
+    | m -> m
+
+pub fn llvmPolicyTag : LlvmPipelinePolicy -> String
+pub fn llvmPolicyTag policy =
+  let rt =
+    match policy.rtDist with
+      | RtPolicyUnset -> "rt-r2"
+      | RtPolicyR1Archive -> "rt-r1"
+      | RtPolicyR2BitcodeThin -> "rt-r2"
+      | RtPolicyR3Hybrid -> "rt-r3"
+  let ch =
+    match policy.chunkMode with
+      | ChunkPolicyUnset -> "ch-c2"
+      | ChunkPolicyC1ObjNoLto -> "ch-c1"
+      | ChunkPolicyC2BcThinLto -> "ch-c2"
+      | ChunkPolicyC3BcFullLto -> "ch-c3"
+      | ChunkPolicyC4ObjOptOnly -> "ch-c4"
+  "noclang-" ++ rt ++ "-" ++ ch
+
+pub fn selectRtInputByPolicy : LlvmPipelinePolicy -> Bool -> String -> String -> String
+pub fn selectRtInputByPolicy policy release rtLib rtBc =
+  match policy.rtDist with
+    | RtPolicyR1Archive -> if @str.len rtLib > 0 then rtLib else rtBc
+    | RtPolicyR2BitcodeThin -> if @str.len rtBc > 0 then rtBc else rtLib
+    | RtPolicyR3Hybrid -> if release && @str.len rtBc > 0 then rtBc else rtLib
+    | RtPolicyUnset -> if @str.len rtBc > 0 then rtBc else rtLib
+
+-- ---- Magic-Guarded One-Time .bc / Archive Expansion Cache (dev, test, --no-lto) ----
+
+pub fn isLlvmBitcodeBytes : MutableBuffer -> Bool with { Mut }
+pub fn isLlvmBitcodeBytes buf =
+  if @mutableBuffer.len buf < 4 then false
+  else
+    let b0 = @mutableBuffer.byteAtOr buf 0 0
+    let b1 = @mutableBuffer.byteAtOr buf 1 0
+    let b2 = @mutableBuffer.byteAtOr buf 2 0
+    let b3 = @mutableBuffer.byteAtOr buf 3 0
+    (b0 == 66 && b1 == 67 && b2 == 192 && b3 == 222)
+      || (b0 == 222 && b1 == 192 && b2 == 23 && b3 == 11)
+
+pub fn isLlvmBitcodeFile : String -> Bool ! [IoError] with { Fs, Mut }
+pub fn isLlvmBitcodeFile path =
+  if not (@fs.exists path) || @fs.isDir path then false
+  else isLlvmBitcodeBytes (@fs.readBytes path)
+
+fn bridgeObjCacheDir : String -> String -> String -> String
+fn bridgeObjCacheDir globalV1 normTriple optLevel =
+  let optTag = if optLevel == "-O0" then "O0" else if optLevel == "-O1" then "O1" else if optLevel == "-O3" then "O3" else "O2"
+  @cd_util.joinPath4 globalV1 "bridge_objs" (@pkg.sanitizeIdent normTriple) optTag
+
+fn bridgeTargetMcpu : String -> Bool -> String
+fn bridgeTargetMcpu normTriple isWasm =
+  if (not isWasm) && @cache.isDarwinTriple normTriple && not (@str.startsWith normTriple "x86_64") then "apple-m1" else ""
+
+fn bridgeTargetMattr : Bool -> String
+fn bridgeTargetMattr isWasm =
+  if isWasm then defaultWasmMattr else ""
+
+pub fn expandBitcodeInputCached :
+  LlvmDirectToolchain -> String -> String -> Bool -> String -> String -> String ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
+pub fn expandBitcodeInputCached dt globalV1 normTriple isWasm optLevel inputPath =
+  if @str.len inputPath == 0 || @str.len globalV1 == 0 then inputPath
+  else if not (isLlvmBitcodeFile inputPath) then inputPath
+  else
+    let cacheDir = bridgeObjCacheDir globalV1 normTriple optLevel
+    let _ = @fs.mkdirAll cacheDir
+    let mcpu = bridgeTargetMcpu normTriple isWasm
+    let mattr = bridgeTargetMattr isWasm
+    let pic = (not isWasm) && @cache.isLinuxTriple normTriple
+    let sig = @cache.fileContentSig inputPath ""
+    let base = @pkg.sanitizeIdent (@cd_util.pathBaseName inputPath)
+    let key = @cache.hashString (sig ++ "|" ++ normTriple ++ "|" ++ optLevel ++ "|" ++ mcpu ++ "|" ++ mattr ++ "|" ++ (if pic then "pic" else "nopic"))
+    let outObj = @cd_util.joinPath cacheDir (base ++ "_" ++ key ++ ".o")
+    if @fs.exists outObj then outObj
+    else
+      let _ = requireDirectTool "llc" dt.llc
+      let tmpDir = @cache.uniqueTmpPath outObj
+      let _ = @fs.mkdirAll tmpDir
+      let tmpObj = @cd_util.joinPath tmpDir (@cd_util.pathBaseName outObj)
+      let res =
+        (
+          let _ = runLlvmLlc dt inputPath tmpObj normTriple optLevel mcpu mattr pic
+          if not (@cache.atomicRename tmpObj outObj) then
+            "atomic rename failed for " ++ outObj
+          else ""
+        ) |> catch
+          | IoError { message } -> message
+      let _ = @cache.unlinkFile tmpObj
+      let _ = @cd_util.removeDirQuiet tmpDir
+      if @str.len res > 0 then raise (IoError { message = res })
+      else outObj
+
+fn classifyExtractedMembersLoop :
+  List String -> Int -> String -> MutableArray String -> MutableArray (String, String) -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn classifyExtractedMembersLoop paths i objDir finalMembers bcPairs bcOuts =
+  if i < 0 || i >= @list.len paths then ()
+  else
+    let p = @list.at paths i
+    let _ =
+      if isLlvmBitcodeFile p then
+        let outO = @cd_util.joinPath objDir (@cd_util.pathBaseName p ++ ".obj")
+        let _ = @mutableArray.push finalMembers outO
+        let _ = @mutableArray.push bcPairs (p, outO)
+        @mutableArray.push bcOuts outO
+      else
+        @mutableArray.push finalMembers p
+    classifyExtractedMembersLoop paths (i + 1) objDir finalMembers bcPairs bcOuts
+
+fn buildLlcJobArgsLoop :
+  List (String, String) -> Int -> String -> String -> String -> String -> Bool -> MutableArray (List String) -> Unit with { Mut }
+fn buildLlcJobArgsLoop pairs i normTriple optLevel mcpu mattr pic out =
+  if i < 0 || i >= @list.len pairs then ()
+  else
+    let (inBc, outO) = @list.at pairs i
+    let _ = @mutableArray.push out (buildLlvmLlcArgs inBc outO normTriple optLevel mcpu mattr pic)
+    buildLlcJobArgsLoop pairs (i + 1) normTriple optLevel mcpu mattr pic out
+
+fn checkParallelLlcResults : Array (Bool, String, String) -> Int -> String -> Unit ! [IoError]
+fn checkParallelLlcResults results i errs =
+  if i < 0 || i >= @array.len results then
+    if @str.len errs > 0 then raise (IoError { message = "llc failed expanding archive bitcode:" ++ errs })
+    else ()
+  else
+    let (ok, reason, detail) = @array.at results i
+    let nextErrs = if ok then errs else errs ++ "\n" ++ reason ++ ": " ++ @str.trim detail
+    checkParallelLlcResults results (i + 1) nextErrs
+
+fn compileBcPairs :
+  LlvmDirectToolchain -> List (String, String) -> String -> String -> String -> String -> Bool -> Unit ! [IoError] with { Proc, Mut, Async }
+fn compileBcPairs dt pairs normTriple optLevel mcpu mattr pic =
+  let n = @list.len pairs
+  if n == 0 then ()
+  else
+    let _ = requireDirectTool "llc" dt.llc
+    if n == 1 || @parallelism.jobs () <= 1 then
+      compileBcPairsSeq dt pairs 0 normTriple optLevel mcpu mattr pic
+    else
+      let argsVec = @mutableArray.new ()
+      let _ = buildLlcJobArgsLoop pairs 0 normTriple optLevel mcpu mattr pic argsVec
+      let jobs = @array.fromList (@mutableArray.toList argsVec)
+      let llcBin = dt.llc
+      let results = @parallelism.mapProcesses (\argv ->
+        (
+          let (rc, stdout, stderr) = @proc.capture llcBin argv
+          @cd_util.unitCompilerResult rc stdout stderr
+        ) |> catch | IoError { message } -> (false, "IoError", message)) jobs
+      checkParallelLlcResults results 0 ""
+
+fn compileBcPairsSeq :
+  LlvmDirectToolchain -> List (String, String) -> Int -> String -> String -> String -> String -> Bool -> Unit ! [IoError] with { Proc, Mut }
+fn compileBcPairsSeq dt pairs i normTriple optLevel mcpu mattr pic =
+  if i < 0 || i >= @list.len pairs then ()
+  else
+    let (inBc, outO) = @list.at pairs i
+    let _ = runLlvmLlc dt inBc outO normTriple optLevel mcpu mattr pic
+    compileBcPairsSeq dt pairs (i + 1) normTriple optLevel mcpu mattr pic
+
+pub fn expandArchiveWithMagicGuard :
+  LlvmDirectToolchain -> String -> String -> Bool -> String -> String -> String ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut, Async }
+pub fn expandArchiveWithMagicGuard dt globalV1 normTriple isWasm optLevel archivePath =
+  if @str.len archivePath == 0 || @str.len globalV1 == 0 then archivePath
+  else if not (@str.endsWith archivePath ".a") then archivePath
+  else if not (@fs.exists archivePath) || @fs.isDir archivePath then archivePath
+  else
+    let cacheDir = bridgeObjCacheDir globalV1 normTriple optLevel
+    let _ = @fs.mkdirAll cacheDir
+    let mcpu = bridgeTargetMcpu normTriple isWasm
+    let mattr = bridgeTargetMattr isWasm
+    let pic = (not isWasm) && @cache.isLinuxTriple normTriple
+    let sig = @cache.fileContentSig archivePath ""
+    let base = @pkg.sanitizeIdent (@cd_util.pathBaseName archivePath)
+    let key = @cache.hashString ("armagic-v1|" ++ sig ++ "|" ++ normTriple ++ "|" ++ optLevel ++ "|" ++ mcpu ++ "|" ++ mattr ++ "|" ++ (if pic then "pic" else "nopic"))
+    let outArchive = @cd_util.joinPath cacheDir (base ++ "_" ++ key ++ ".a")
+    let passMarker = @cd_util.joinPath cacheDir (base ++ "_" ++ key ++ ".orig")
+    if @fs.exists outArchive then outArchive
+    else if @fs.exists passMarker then archivePath
+    else
+      let stageDir = @cache.uniqueTmpPath outArchive
+      let extractDir = @cd_util.joinPath stageDir "x"
+      let objDir = @cd_util.joinPath stageDir "o"
+      let _ = @fs.mkdirAll objDir
+      let (errMsg, isPassthrough) =
+        (
+          let extracted = extractArchiveSafe dt archivePath extractDir
+          let finalMembers = @mutableArray.new ()
+          let bcPairs = @mutableArray.new ()
+          let bcOuts = @mutableArray.new ()
+          let _ = classifyExtractedMembersLoop extracted 0 objDir finalMembers bcPairs bcOuts
+          if @mutableArray.len bcPairs == 0 then
+            let _ = @fs.writeFile passMarker "passthrough\n"
+            ("", true)
+          else
+            let _ = compileBcPairs dt (@mutableArray.toList bcPairs) normTriple optLevel mcpu mattr pic
+            let tmpArchive = @cd_util.joinPath stageDir "out.a"
+            let _ = runLlvmAr dt tmpArchive (@mutableArray.toList finalMembers)
+            if not (@cache.atomicRename tmpArchive outArchive) then
+              ("atomic rename failed for " ++ outArchive, false)
+            else ("", false)
+        ) |> catch
+          | IoError { message } -> (message, false)
+      let _ = @cd_util.removeDirQuiet stageDir
+      if @str.len errMsg > 0 then raise (IoError { message = errMsg })
+      else if isPassthrough then archivePath
+      else outArchive
+
+fn expandLinkLibsLoop :
+  LlvmDirectToolchain -> String -> String -> Bool -> String -> List String -> Int -> MutableArray String -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut, Async }
+fn expandLinkLibsLoop dt globalV1 normTriple isWasm optLevel libs i out =
+  if i < 0 || i >= @list.len libs then ()
+  else
+    let item = @list.at libs i
+    let expanded =
+      if @str.startsWith item "-" then item
+      else if @str.endsWith item ".bc" then expandBitcodeInputCached dt globalV1 normTriple isWasm optLevel item
+      else if @str.endsWith item ".a" then expandArchiveWithMagicGuard dt globalV1 normTriple isWasm optLevel item
+      else item
+    let _ = @mutableArray.push out expanded
+    expandLinkLibsLoop dt globalV1 normTriple isWasm optLevel libs (i + 1) out
+
+pub fn expandLinkLibsForNonLto :
+  LlvmDirectToolchain -> String -> String -> Bool -> String -> List String -> List String ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut, Async }
+pub fn expandLinkLibsForNonLto dt globalV1 normTriple isWasm optLevel libs =
+  let out = @mutableArray.new ()
+  let _ = expandLinkLibsLoop dt globalV1 normTriple isWasm optLevel libs 0 out
+  @mutableArray.toList out

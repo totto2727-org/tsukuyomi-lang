@@ -3,15 +3,12 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
-    # The release optimization fixtures require Binaryen 129.
-    binaryenPkgs.url = "github:NixOS/nixpkgs/048a61b1bf7f1d58f3103da0f7f4b2da8e5c261c";
   };
 
   outputs =
     {
       self,
       nixpkgs,
-      binaryenPkgs,
     }:
     let
       systems = [
@@ -44,23 +41,12 @@
         fsl = final.callPackage ./nix/packages/fsl.nix { };
         fsl-testgen = final.callPackage ./nix/packages/fsl-testgen.nix { };
         ael = final.callPackage ./nix/packages/ael.nix { };
-        wasm-opt =
-          let
-            binaryen = binaryenPkgs.legacyPackages.${final.stdenv.hostPlatform.system}.binaryen;
-          in
-          final.runCommand "wasm-opt-${binaryen.version}"
-            {
-              meta.mainProgram = "wasm-opt";
-            }
-            ''
-              mkdir -p "$out/bin"
-              ln -s ${binaryen}/bin/wasm-opt "$out/bin/wasm-opt"
-            '';
         wasmComponents = final.callPackage ./nix/wasm-components.nix { };
+        hermetic-llvm-noclang = final.callPackage ./nix/packages/hermetic-llvm-noclang.nix { };
+        wasiCommandAdapter = final.callPackage ./nix/packages/wasi-preview1-adapter.nix { };
         tsukuyomi = final.callPackage ./toolchain/package.nix {
-          binaryen = final.wasm-opt;
-          commandBinaryen = final.binaryen;
-          inherit (final) wasmComponents wac-cli;
+          hermeticLlvm = final.hermetic-llvm-noclang;
+          inherit (final) wasmComponents wac-cli wasiCommandAdapter;
         };
       };
 
@@ -74,28 +60,28 @@
           bridges = pkgs.tsukuyomi.bridgeBundle;
           inherit (pkgs)
             tsukuyomi
+            hermetic-llvm-noclang
             wasmComponents
+            wasiCommandAdapter
             fsl
             fsl-testgen
-            wasm-opt
             ael
             ;
           default = pkgs.buildEnv {
             name = "tsukuyomi-toolchain";
             paths = with pkgs; [
               tsukuyomi
+              hermetic-llvm-noclang
               wasmtime
               fsl
               fsl-testgen
-              wasm-opt
               ael
             ];
             postBuild = ''
-              for tool in tky tkyx wasmtime wasm-opt fslc fslc-lsp fsl-testgen fsl-testgen-target-tky ael; do
+              for tool in tky tkyx wasmtime llvm-as opt llc llvm-ar ld.lld ld64.lld wasm-ld fslc fslc-lsp fsl-testgen fsl-testgen-target-tky ael; do
                 test -x "$out/bin/$tool"
               done
               "$out/bin/tky" --version
-              test "$("$out/bin/wasm-opt" --version)" = "wasm-opt version 129"
               "$out/bin/fslc" --version
               "$out/bin/fsl-testgen" --version
               "$out/bin/ael" --version

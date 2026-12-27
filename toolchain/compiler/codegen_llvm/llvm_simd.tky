@@ -1,0 +1,792 @@
+-- Native LLVM `<N x T>` vector IR lowering for all 26 MSimd* MIR instructions.
+
+fn simdIntrTypeSuffix : @simd_opt.SimdTy -> String
+fn simdIntrTypeSuffix ty =
+  let e =
+    match ty.elem with
+      | @simd_opt.SeF32 -> "f32"
+      | @simd_opt.SeF64 -> "f64"
+      | @simd_opt.SeI8 -> "i8"
+      | @simd_opt.SeU8 -> "i8"
+      | @simd_opt.SeI16 -> "i16"
+      | @simd_opt.SeU16 -> "i16"
+      | @simd_opt.SeI32 -> "i32"
+      | @simd_opt.SeU32 -> "i32"
+      | _ -> "i64"
+  "v" ++ @int.toString ty.lanes ++ e
+
+fn simdMinIntStr : @simd_opt.SimdElemTy -> String
+fn simdMinIntStr elem =
+  match elem with
+    | @simd_opt.SeI8 -> "-128"
+    | @simd_opt.SeI16 -> "-32768"
+    | @simd_opt.SeI32 -> "-2147483648"
+    | @simd_opt.SeI64 -> "-9223372036854775808"
+    | _ -> "0"
+
+fn simdAllocaTmp : LlvmFnCtx -> String -> String -> String with { Mut }
+fn simdAllocaTmp c irTy align =
+  let p = freshTmp c
+  let _ = emitAlloca c p ("alloca " ++ irTy ++ ", align " ++ align)
+  p
+
+fn simdAllocaBytes : LlvmFnCtx -> Int -> String with { Mut }
+fn simdAllocaBytes c nbytes =
+  let p = freshTmp c
+  let _ = emitAlloca c p ("alloca [" ++ @int.toString nbytes ++ " x i8], align 16")
+  p
+
+pub fn emitSimdBoxValL : LlvmFnCtx -> String -> @simd_opt.SimdTy -> String with { Mut }
+pub fn emitSimdBoxValL c vec sty =
+  let _ = reqRt c.mod "tky_simd_box"
+  let vty = simdTyLlvm sty
+  let ec = @int.toString (@simd_opt.simdElemCode sty.elem)
+  let ls = @int.toString sty.lanes
+  let tbs = @int.toString (@simd_opt.simdTotalBytes sty)
+  let buf = simdAllocaTmp c vty "16"
+  let _ = emitInst c ("store " ++ vty ++ " " ++ vec ++ ", ptr " ++ buf ++ ", align 16")
+  let a = c.mod.abi
+  emitCallRtValL c "tky_simd_box" (abiU8Attr a ++ " " ++ ec ++ ", " ++ abiU16Attr a ++ " " ++ ls ++ ", ptr noundef " ++ buf ++ ", " ++ abiU16Attr a ++ " " ++ tbs)
+
+pub fn emitSimdUnboxValL : LlvmFnCtx -> String -> @simd_opt.SimdTy -> String with { Mut }
+pub fn emitSimdUnboxValL c val sty =
+  let _ = reqRt c.mod "tky_simd_unbox_ptr"
+  let vty = simdTyLlvm sty
+  let ec = @int.toString (@simd_opt.simdElemCode sty.elem)
+  let ls = @int.toString sty.lanes
+  let tbs = @int.toString (@simd_opt.simdTotalBytes sty)
+  let a = c.mod.abi
+  let va = emitValToCArg c val
+  let ptr = freshTmp c
+  let _ = emitInst c (ptr ++ " = call ptr @tky_simd_unbox_ptr(" ++ va ++ ", " ++ abiU8Attr a ++ " " ++ ec ++ ", " ++ abiU16Attr a ++ " " ++ ls ++ ", " ++ abiU16Attr a ++ " " ++ tbs ++ ")")
+  let vec = freshTmp c
+  let _ = emitInst c (vec ++ " = load " ++ vty ++ ", ptr " ++ ptr ++ ", align 1")
+  vec
+
+fn emitSimdSplatVec : LlvmFnCtx -> @simd_opt.SimdTy -> String -> String with { Mut }
+fn emitSimdSplatVec c ty scalar =
+  let vty = simdTyLlvm ty
+  let ety = simdElemLlvm ty.elem
+  let ins = freshTmp c
+  let res = freshTmp c
+  let _ = emitInst c (ins ++ " = insertelement " ++ vty ++ " poison, " ++ ety ++ " " ++ scalar ++ ", i64 0")
+  let _ = emitInst c (res ++ " = shufflevector " ++ vty ++ " " ++ ins ++ ", " ++ vty ++ " poison, <" ++ @int.toString ty.lanes ++ " x i32> zeroinitializer")
+  res
+
+fn emitSimdFromLanesLoop : LlvmFnCtx -> String -> @simd_opt.SimdTy -> List Int -> Int -> String -> String with { Mut }
+fn emitSimdFromLanesLoop c vty ty locals i acc =
+  if i >= @list.len locals then acc
+  else
+    let s = loadLocalAsL c (listItemL locals i) (simdElemToValTyL ty.elem)
+    let nxt = freshTmp c
+    let _ = emitInst c (nxt ++ " = insertelement " ++ vty ++ " " ++ acc ++ ", " ++ simdElemLlvm ty.elem ++ " " ++ s ++ ", i64 " ++ @int.toString i)
+    emitSimdFromLanesLoop c vty ty locals (i + 1) nxt
+
+fn emitSimdBufPtrLen : LlvmFnCtx -> @simd_opt.SimdBufKind -> Int -> (String, String) with { Mut }
+fn emitSimdBufPtrLen c bk bufId =
+  let bv = emitValToCArg c (loadLocalAsL c bufId @mir.MvVal)
+  match bk with
+    | @simd_opt.BufSlab ->
+      let _ = reqRt c.mod "tky_slab_bytes_ptr"
+      let _ = reqRt c.mod "tky_slab_byte_len"
+      let p = freshTmp c
+      let l = freshTmp c
+      let _ = emitInst c (p ++ " = call ptr @tky_slab_bytes_ptr(" ++ bv ++ ")")
+      let _ = emitInst c (l ++ " = call i64 @tky_slab_byte_len(" ++ bv ++ ")")
+      (p, l)
+    | @simd_opt.BufMutBuf ->
+      let _ = reqRt c.mod "tky_mut_buf_bytes_ptr"
+      let _ = reqRt c.mod "tky_mut_buf_len"
+      let p = freshTmp c
+      let l = freshTmp c
+      let _ = emitInst c (p ++ " = call ptr @tky_mut_buf_bytes_ptr(" ++ bv ++ ")")
+      let _ = emitInst c (l ++ " = call i64 @tky_mut_buf_len(" ++ bv ++ ")")
+      (p, l)
+
+fn emitSimdIntDivVec : LlvmFnCtx -> @simd_opt.SimdTy -> String -> String -> String with { Mut }
+fn emitSimdIntDivVec c ty lhs rhs =
+  let vty = simdTyLlvm ty
+  let ety = simdElemLlvm ty.elem
+  let isS = @simd_opt.simdIsSigned ty
+  let zvec = emitSimdSplatVec c ty "0"
+  let isz = freshTmp c
+  let _ = emitInst c (isz ++ " = icmp eq " ++ vty ++ " " ++ rhs ++ ", " ++ zvec)
+  let safeDen = freshTmp c
+  let one = emitSimdSplatVec c ty "1"
+  let _ = emitInst c (safeDen ++ " = select <" ++ @int.toString ty.lanes ++ " x i1> " ++ isz ++ ", " ++ vty ++ " " ++ one ++ ", " ++ vty ++ " " ++ rhs)
+  if isS then
+    let minv = emitSimdSplatVec c ty (simdMinIntStr ty.elem)
+    let m1v = emitSimdSplatVec c ty "-1"
+    let am = freshTmp c
+    let bm = freshTmp c
+    let ov = freshTmp c
+    let _ = emitInst c (am ++ " = icmp eq " ++ vty ++ " " ++ lhs ++ ", " ++ minv)
+    let _ = emitInst c (bm ++ " = icmp eq " ++ vty ++ " " ++ rhs ++ ", " ++ m1v)
+    let _ = emitInst c (ov ++ " = and <" ++ @int.toString ty.lanes ++ " x i1> " ++ am ++ ", " ++ bm)
+    let safeDen2 = freshTmp c
+    let _ = emitInst c (safeDen2 ++ " = select <" ++ @int.toString ty.lanes ++ " x i1> " ++ ov ++ ", " ++ vty ++ " " ++ one ++ ", " ++ vty ++ " " ++ safeDen)
+    let q = freshTmp c
+    let _ = emitInst c (q ++ " = sdiv " ++ vty ++ " " ++ lhs ++ ", " ++ safeDen2)
+    let q1 = freshTmp c
+    let _ = emitInst c (q1 ++ " = select <" ++ @int.toString ty.lanes ++ " x i1> " ++ ov ++ ", " ++ vty ++ " " ++ minv ++ ", " ++ vty ++ " " ++ q)
+    let q2 = freshTmp c
+    let _ = emitInst c (q2 ++ " = select <" ++ @int.toString ty.lanes ++ " x i1> " ++ isz ++ ", " ++ vty ++ " " ++ zvec ++ ", " ++ vty ++ " " ++ q1)
+    let _ = ety
+    q2
+  else
+    let q = freshTmp c
+    let _ = emitInst c (q ++ " = udiv " ++ vty ++ " " ++ lhs ++ ", " ++ safeDen)
+    let q2 = freshTmp c
+    let _ = emitInst c (q2 ++ " = select <" ++ @int.toString ty.lanes ++ " x i1> " ++ isz ++ ", " ++ vty ++ " " ++ zvec ++ ", " ++ vty ++ " " ++ q)
+    q2
+
+fn emitSimdSwizzleLoop : LlvmFnCtx -> @simd_opt.SimdTy -> String -> String -> String -> Int -> Int -> String with { Mut }
+fn emitSimdSwizzleLoop c ty src idxBuf dstBuf k lanes =
+  let _ = lanes
+  if k >= ty.lanes then
+    let vty = simdTyLlvm ty
+    let r = freshTmp c
+    let _ = emitInst c (r ++ " = load " ++ vty ++ ", ptr " ++ dstBuf ++ ", align 16")
+    r
+  else
+    let ety = simdElemLlvm ty.elem
+    let vty = simdTyLlvm ty
+    let iv = freshTmp c
+    let _ = emitInst c (iv ++ " = extractelement " ++ vty ++ " " ++ idxBuf ++ ", i64 " ++ @int.toString k)
+    let i8v = freshTmp c
+    let _ =
+      if ety == "i8" then emitInst c (i8v ++ " = and i8 " ++ iv ++ ", 255")
+      else if simdElemLlvm ty.elem == "float" || simdElemLlvm ty.elem == "double" then
+        let tmp = freshTmp c
+        let _ = emitInst c (tmp ++ " = fptoui " ++ ety ++ " " ++ iv ++ " to i8")
+        emitInst c (i8v ++ " = add i8 " ++ tmp ++ ", 0")
+      else emitInst c (i8v ++ " = trunc " ++ ety ++ " " ++ iv ++ " to i8")
+    let i64v = freshTmp c
+    let _ = emitInst c (i64v ++ " = zext i8 " ++ i8v ++ " to i64")
+    let inb = freshTmp c
+    let _ = emitInst c (inb ++ " = icmp ult i64 " ++ i64v ++ ", " ++ @int.toString ty.lanes)
+    let sidx = freshTmp c
+    let _ = emitInst c (sidx ++ " = select i1 " ++ inb ++ ", i64 " ++ i64v ++ ", i64 0")
+    let sp = freshTmp c
+    let _ = emitInst c (sp ++ " = getelementptr inbounds " ++ ety ++ ", ptr " ++ src ++ ", i64 " ++ sidx)
+    let sv = freshTmp c
+    let _ = emitInst c (sv ++ " = load " ++ ety ++ ", ptr " ++ sp ++ ", align 1")
+    let zv = if @simd_opt.simdIsFloat ty then "0.0" else "0"
+    let chosen = freshTmp c
+    let _ = emitInst c (chosen ++ " = select i1 " ++ inb ++ ", " ++ ety ++ " " ++ sv ++ ", " ++ ety ++ " " ++ zv)
+    let dp = freshTmp c
+    let _ = emitInst c (dp ++ " = getelementptr inbounds " ++ ety ++ ", ptr " ++ dstBuf ++ ", i64 " ++ @int.toString k)
+    let _ = emitInst c ("store " ++ ety ++ " " ++ chosen ++ ", ptr " ++ dp ++ ", align 1")
+    emitSimdSwizzleLoop c ty src idxBuf dstBuf (k + 1) lanes
+
+fn emitSimdBitmaskLoop : LlvmFnCtx -> @simd_opt.SimdTy -> String -> Int -> String -> String with { Mut }
+fn emitSimdBitmaskLoop c ty vec k acc =
+  if k >= ty.lanes then acc
+  else
+    let vty = simdTyLlvm ty
+    let ety = simdElemLlvm ty.elem
+    let ebits = @simd_opt.simdElemBytes ty.elem * 8 - 1
+    let lane = freshTmp c
+    let _ = emitInst c (lane ++ " = extractelement " ++ vty ++ " " ++ vec ++ ", i64 " ++ @int.toString k)
+    let asInt =
+      if @simd_opt.simdIsFloat ty then
+        let bi = freshTmp c
+        let it = simdElemIntTy ty.elem
+        let _ = emitInst c (bi ++ " = bitcast " ++ ety ++ " " ++ lane ++ " to " ++ it)
+        bi
+      else lane
+    let it = simdElemIntTy ty.elem
+    let neg = freshTmp c
+    let _ = emitInst c (neg ++ " = icmp slt " ++ it ++ " " ++ asInt ++ ", 0")
+    let bit = freshTmp c
+    let _ = emitInst c (bit ++ " = zext i1 " ++ neg ++ " to i64")
+    let sh = freshTmp c
+    let _ = emitInst c (sh ++ " = shl i64 " ++ bit ++ ", " ++ @int.toString k)
+    let nxt = freshTmp c
+    let _ = emitInst c (nxt ++ " = or i64 " ++ acc ++ ", " ++ sh)
+    let _ = ebits
+    emitSimdBitmaskLoop c ty vec (k + 1) nxt
+
+fn emitSimdConvertLoop : LlvmFnCtx -> @simd_opt.SimdTy -> @simd_opt.SimdTy -> String -> String -> Int -> Int -> String -> String with { Mut }
+fn emitSimdConvertLoop c sTy dTy srcA srcB k srcOff acc =
+  if k >= dTy.lanes then acc
+  else
+    let sVty = simdTyLlvm sTy
+    let dVty = simdTyLlvm dTy
+    let sEty = simdElemLlvm sTy.elem
+    let dEty = simdElemLlvm dTy.elem
+    let useB = k >= sTy.lanes && @str.len srcB > 0
+    let srcVec = if useB then srcB else srcA
+    let sIdx = if useB then k - sTy.lanes else k + srcOff
+    let el = freshTmp c
+    let _ = emitInst c (el ++ " = extractelement " ++ sVty ++ " " ++ srcVec ++ ", i64 " ++ @int.toString sIdx)
+    let sF = @simd_opt.simdIsFloat sTy
+    let dF = @simd_opt.simdIsFloat dTy
+    let sS = @simd_opt.simdIsSigned sTy
+    let dS = @simd_opt.simdIsSigned dTy
+    let conv =
+      if sEty == dEty && sF == dF then el
+      else if sF && dF then
+        let r = freshTmp c
+        let op = if sEty == "float" then "fpext" else "fptrunc"
+        let _ = emitInst c (r ++ " = " ++ op ++ " " ++ sEty ++ " " ++ el ++ " to " ++ dEty)
+        r
+      else if dF then
+        let r = freshTmp c
+        let op = if sS then "sitofp" else "uitofp"
+        let _ = emitInst c (r ++ " = " ++ op ++ " " ++ sEty ++ " " ++ el ++ " to " ++ dEty)
+        r
+      else if sF then
+        let r = freshTmp c
+        let op = if dS then "fptosi" else "fptoui"
+        let _ = emitInst c (r ++ " = " ++ op ++ " " ++ sEty ++ " " ++ el ++ " to " ++ dEty)
+        r
+      else
+        let sb = @simd_opt.simdElemBytes sTy.elem
+        let db = @simd_opt.simdElemBytes dTy.elem
+        if sb == db then el
+        else if db < sb then
+          let r = freshTmp c
+          let _ = emitInst c (r ++ " = trunc " ++ sEty ++ " " ++ el ++ " to " ++ dEty)
+          r
+        else
+          let r = freshTmp c
+          let op = if sS then "sext" else "zext"
+          let _ = emitInst c (r ++ " = " ++ op ++ " " ++ sEty ++ " " ++ el ++ " to " ++ dEty)
+          r
+    let nxt = freshTmp c
+    let _ = emitInst c (nxt ++ " = insertelement " ++ dVty ++ " " ++ acc ++ ", " ++ dEty ++ " " ++ conv ++ ", i64 " ++ @int.toString k)
+    emitSimdConvertLoop c sTy dTy srcA srcB (k + 1) srcOff nxt
+
+fn emitSimdShuffleLoop : LlvmFnCtx -> @simd_opt.SimdTy -> String -> String -> String -> Int -> String -> String with { Mut }
+fn emitSimdShuffleLoop c ty aBuf bBuf idxVec k dstBuf =
+  if k >= ty.lanes then
+    let vty = simdTyLlvm ty
+    let r = freshTmp c
+    let _ = emitInst c (r ++ " = load " ++ vty ++ ", ptr " ++ dstBuf ++ ", align 16")
+    r
+  else
+    let ety = simdElemLlvm ty.elem
+    let lanes = ty.lanes
+    let twoLanes = lanes * 2
+    let idxT = "<" ++ @int.toString lanes ++ " x i8>"
+    let iv = freshTmp c
+    let _ = emitInst c (iv ++ " = extractelement " ++ idxT ++ " " ++ idxVec ++ ", i64 " ++ @int.toString k)
+    let i64v = freshTmp c
+    let _ = emitInst c (i64v ++ " = zext i8 " ++ iv ++ " to i64")
+    let inA = freshTmp c
+    let inB = freshTmp c
+    let _ = emitInst c (inA ++ " = icmp ult i64 " ++ i64v ++ ", " ++ @int.toString lanes)
+    let _ = emitInst c (inB ++ " = icmp ult i64 " ++ i64v ++ ", " ++ @int.toString twoLanes)
+    let sIdxA = freshTmp c
+    let _ = emitInst c (sIdxA ++ " = select i1 " ++ inA ++ ", i64 " ++ i64v ++ ", i64 0")
+    let rawB = freshTmp c
+    let _ = emitInst c (rawB ++ " = sub i64 " ++ i64v ++ ", " ++ @int.toString lanes)
+    let nb = freshTmp c
+    let _ = emitInst c (nb ++ " = xor i1 " ++ inA ++ ", true")
+    let isB = freshTmp c
+    let _ = emitInst c (isB ++ " = and i1 " ++ nb ++ ", " ++ inB)
+    let sIdxB = freshTmp c
+    let _ = emitInst c (sIdxB ++ " = select i1 " ++ isB ++ ", i64 " ++ rawB ++ ", i64 0")
+    let ap = freshTmp c
+    let bp = freshTmp c
+    let av = freshTmp c
+    let bv = freshTmp c
+    let _ = emitInst c (ap ++ " = getelementptr inbounds " ++ ety ++ ", ptr " ++ aBuf ++ ", i64 " ++ sIdxA)
+    let _ = emitInst c (bp ++ " = getelementptr inbounds " ++ ety ++ ", ptr " ++ bBuf ++ ", i64 " ++ sIdxB)
+    let _ = emitInst c (av ++ " = load " ++ ety ++ ", ptr " ++ ap ++ ", align 1")
+    let _ = emitInst c (bv ++ " = load " ++ ety ++ ", ptr " ++ bp ++ ", align 1")
+    let zv = if @simd_opt.simdIsFloat ty then "0.0" else "0"
+    let selB = freshTmp c
+    let selA = freshTmp c
+    let _ = emitInst c (selB ++ " = select i1 " ++ isB ++ ", " ++ ety ++ " " ++ bv ++ ", " ++ ety ++ " " ++ zv)
+    let _ = emitInst c (selA ++ " = select i1 " ++ inA ++ ", " ++ ety ++ " " ++ av ++ ", " ++ ety ++ " " ++ selB)
+    let dp = freshTmp c
+    let _ = emitInst c (dp ++ " = getelementptr inbounds " ++ ety ++ ", ptr " ++ dstBuf ++ ", i64 " ++ @int.toString k)
+    let _ = emitInst c ("store " ++ ety ++ " " ++ selA ++ ", ptr " ++ dp ++ ", align 1")
+    emitSimdShuffleLoop c ty aBuf bBuf idxVec (k + 1) dstBuf
+
+pub fn emitSimdStmtL : LlvmFnCtx -> @mir.MirStmt -> Bool with { Mut }
+pub fn emitSimdStmtL c stmt =
+  let a = c.mod.abi
+  match stmt with
+    | @mir.MSimdZero dst ty ->
+      let _ = storeSimdL c dst ty "zeroinitializer"
+      true
+    | @mir.MSimdSplat dst ty scalar ->
+      let s = loadLocalAsL c scalar (simdElemToValTyL ty.elem)
+      let v = emitSimdSplatVec c ty s
+      let _ = storeSimdL c dst ty v
+      true
+    | @mir.MSimdFromLanes dst ty laneLocals ->
+      let vty = simdTyLlvm ty
+      let v = emitSimdFromLanesLoop c vty ty laneLocals 0 "zeroinitializer"
+      let _ = storeSimdL c dst ty v
+      true
+    | @mir.MSimdFromArray dst ty arr ->
+      let _ = reqRt c.mod "tky_simd_from_array"
+      let vty = simdTyLlvm ty
+      let buf = simdAllocaBytes c (@simd_opt.simdTotalBytes ty)
+      let av = emitValToCArg c (loadLocalAsL c arr @mir.MvVal)
+      let _ = emitInst c ("call void @tky_simd_from_array(" ++ av ++ ", " ++ abiU8Attr a ++ " " ++ @int.toString (@simd_opt.simdElemCode ty.elem) ++ ", " ++ abiU16Attr a ++ " " ++ @int.toString ty.lanes ++ ", ptr noundef " ++ buf ++ ")")
+      let v = freshTmp c
+      let _ = emitInst c (v ++ " = load " ++ vty ++ ", ptr " ++ buf ++ ", align 16")
+      let _ = storeSimdL c dst ty v
+      true
+    | @mir.MSimdFromList dst ty lst ->
+      let _ = reqRt c.mod "tky_simd_from_list"
+      let vty = simdTyLlvm ty
+      let buf = simdAllocaBytes c (@simd_opt.simdTotalBytes ty)
+      let lv = emitValToCArg c (loadLocalAsL c lst @mir.MvVal)
+      let _ = emitInst c ("call void @tky_simd_from_list(" ++ lv ++ ", " ++ abiU8Attr a ++ " " ++ @int.toString (@simd_opt.simdElemCode ty.elem) ++ ", " ++ abiU16Attr a ++ " " ++ @int.toString ty.lanes ++ ", ptr noundef " ++ buf ++ ")")
+      let v = freshTmp c
+      let _ = emitInst c (v ++ " = load " ++ vty ++ ", ptr " ++ buf ++ ", align 16")
+      let _ = storeSimdL c dst ty v
+      true
+    | @mir.MSimdToArray dst ty vec ->
+      let _ = reqRt c.mod "tky_simd_to_array"
+      let vty = simdTyLlvm ty
+      let buf = simdAllocaTmp c vty "16"
+      let vv = loadSimdL c vec ty
+      let _ = emitInst c ("store " ++ vty ++ " " ++ vv ++ ", ptr " ++ buf ++ ", align 16")
+      let r = emitCallRtValL c "tky_simd_to_array" ("ptr noundef " ++ buf ++ ", " ++ abiU8Attr a ++ " " ++ @int.toString (@simd_opt.simdElemCode ty.elem) ++ ", " ++ abiU16Attr a ++ " " ++ @int.toString ty.lanes)
+      let _ = storeLocalTypedL c dst r @mir.MvVal
+      true
+    | @mir.MSimdUnary dst ty unop src ->
+      let vty = simdTyLlvm ty
+      let sv = loadSimdL c src ty
+      let isF = @simd_opt.simdIsFloat ty
+      let res =
+        match unop with
+          | @simd_opt.SUnNeg ->
+            let r = freshTmp c
+            let _ = if isF then emitInst c (r ++ " = fneg " ++ vty ++ " " ++ sv) else emitInst c (r ++ " = sub " ++ vty ++ " zeroinitializer, " ++ sv)
+            r
+          | @simd_opt.SUnNot ->
+            let tb = @simd_opt.simdTotalBytes ty
+            let bt = "<" ++ @int.toString tb ++ " x i8>"
+            let bc = freshTmp c
+            let nx = freshTmp c
+            let r = freshTmp c
+            let _ = if isF then emitInst c (bc ++ " = bitcast " ++ vty ++ " " ++ sv ++ " to " ++ bt) else ()
+            let srcI = if isF then bc else sv
+            let tI = if isF then bt else vty
+            let _ = emitInst c (nx ++ " = xor " ++ tI ++ " " ++ srcI ++ ", splat (i" ++ (if isF then "8" else @int.toString (@simd_opt.simdElemBytes ty.elem * 8)) ++ " -1)")
+            let _ = if isF then emitInst c (r ++ " = bitcast " ++ bt ++ " " ++ nx ++ " to " ++ vty) else ()
+            if isF then r else nx
+          | @simd_opt.SUnSqrt ->
+            let sfx = simdIntrTypeSuffix ty
+            let intr = "llvm.sqrt." ++ sfx
+            let _ = reqIntrinsic c.mod intr ("declare " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ ") nounwind")
+            let r = freshTmp c
+            let _ = emitInst c (r ++ " = call " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ " " ++ sv ++ ")")
+            r
+          | @simd_opt.SUnAbs ->
+            if isF then
+              let sfx = simdIntrTypeSuffix ty
+              let intr = "llvm.fabs." ++ sfx
+              let _ = reqIntrinsic c.mod intr ("declare " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ ") nounwind")
+              let r = freshTmp c
+              let _ = emitInst c (r ++ " = call " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ " " ++ sv ++ ")")
+              r
+            else if @simd_opt.simdIsSigned ty then
+              let neg = freshTmp c
+              let isN = freshTmp c
+              let r = freshTmp c
+              let _ = emitInst c (neg ++ " = sub " ++ vty ++ " zeroinitializer, " ++ sv)
+              let _ = emitInst c (isN ++ " = icmp slt " ++ vty ++ " " ++ sv ++ ", zeroinitializer")
+              let _ = emitInst c (r ++ " = select <" ++ @int.toString ty.lanes ++ " x i1> " ++ isN ++ ", " ++ vty ++ " " ++ neg ++ ", " ++ vty ++ " " ++ sv)
+              r
+            else sv
+      let _ = storeSimdL c dst ty res
+      true
+    | @mir.MSimdBinary dst ty binop lhs rhs ->
+      let vty = simdTyLlvm ty
+      let lv = loadSimdL c lhs ty
+      let rv = loadSimdL c rhs ty
+      let isF = @simd_opt.simdIsFloat ty
+      let isS = @simd_opt.simdIsSigned ty
+      let res =
+        match binop with
+          | @simd_opt.SBinAdd ->
+            let r = freshTmp c
+            let _ = emitInst c (r ++ " = " ++ (if isF then "fadd " else "add ") ++ vty ++ " " ++ lv ++ ", " ++ rv)
+            r
+          | @simd_opt.SBinSub ->
+            let r = freshTmp c
+            let _ = emitInst c (r ++ " = " ++ (if isF then "fsub " else "sub ") ++ vty ++ " " ++ lv ++ ", " ++ rv)
+            r
+          | @simd_opt.SBinMul ->
+            let r = freshTmp c
+            let _ = emitInst c (r ++ " = " ++ (if isF then "fmul " else "mul ") ++ vty ++ " " ++ lv ++ ", " ++ rv)
+            r
+          | @simd_opt.SBinDiv ->
+            if isF then
+              let r = freshTmp c
+              let _ = emitInst c (r ++ " = fdiv " ++ vty ++ " " ++ lv ++ ", " ++ rv)
+              r
+            else emitSimdIntDivVec c ty lv rv
+          | @simd_opt.SBinAnd ->
+            let r = freshTmp c
+            let _ = emitInst c (r ++ " = and " ++ vty ++ " " ++ lv ++ ", " ++ rv)
+            r
+          | @simd_opt.SBinOr ->
+            let r = freshTmp c
+            let _ = emitInst c (r ++ " = or " ++ vty ++ " " ++ lv ++ ", " ++ rv)
+            r
+          | @simd_opt.SBinXor ->
+            let r = freshTmp c
+            let _ = emitInst c (r ++ " = xor " ++ vty ++ " " ++ lv ++ ", " ++ rv)
+            r
+          | @simd_opt.SBinAddSat ->
+            let intr = "llvm." ++ (if isS then "sadd" else "uadd") ++ ".sat." ++ simdIntrTypeSuffix ty
+            let _ = reqIntrinsic c.mod intr ("declare " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ ", " ++ vty ++ ") nounwind")
+            let r = freshTmp c
+            let _ = emitInst c (r ++ " = call " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ " " ++ lv ++ ", " ++ vty ++ " " ++ rv ++ ")")
+            r
+          | @simd_opt.SBinSubSat ->
+            let intr = "llvm." ++ (if isS then "ssub" else "usub") ++ ".sat." ++ simdIntrTypeSuffix ty
+            let _ = reqIntrinsic c.mod intr ("declare " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ ", " ++ vty ++ ") nounwind")
+            let r = freshTmp c
+            let _ = emitInst c (r ++ " = call " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ " " ++ lv ++ ", " ++ vty ++ " " ++ rv ++ ")")
+            r
+          | @simd_opt.SBinMin ->
+            if isF then
+              let intr = "llvm.minnum." ++ simdIntrTypeSuffix ty
+              let _ = reqIntrinsic c.mod intr ("declare " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ ", " ++ vty ++ ") nounwind")
+              let r = freshTmp c
+              let _ = emitInst c (r ++ " = call " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ " " ++ lv ++ ", " ++ vty ++ " " ++ rv ++ ")")
+              r
+            else
+              let intr = "llvm." ++ (if isS then "smin" else "umin") ++ "." ++ simdIntrTypeSuffix ty
+              let _ = reqIntrinsic c.mod intr ("declare " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ ", " ++ vty ++ ") nounwind")
+              let r = freshTmp c
+              let _ = emitInst c (r ++ " = call " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ " " ++ lv ++ ", " ++ vty ++ " " ++ rv ++ ")")
+              r
+          | @simd_opt.SBinMax ->
+            if isF then
+              let intr = "llvm.maxnum." ++ simdIntrTypeSuffix ty
+              let _ = reqIntrinsic c.mod intr ("declare " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ ", " ++ vty ++ ") nounwind")
+              let r = freshTmp c
+              let _ = emitInst c (r ++ " = call " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ " " ++ lv ++ ", " ++ vty ++ " " ++ rv ++ ")")
+              r
+            else
+              let intr = "llvm." ++ (if isS then "smax" else "umax") ++ "." ++ simdIntrTypeSuffix ty
+              let _ = reqIntrinsic c.mod intr ("declare " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ ", " ++ vty ++ ") nounwind")
+              let r = freshTmp c
+              let _ = emitInst c (r ++ " = call " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ " " ++ lv ++ ", " ++ vty ++ " " ++ rv ++ ")")
+              r
+          | @simd_opt.SBinSwizzle ->
+            let sb = simdAllocaTmp c vty "16"
+            let db = simdAllocaTmp c vty "16"
+            let _ = emitInst c ("store " ++ vty ++ " " ++ lv ++ ", ptr " ++ sb ++ ", align 16")
+            emitSimdSwizzleLoop c ty sb rv db 0 ty.lanes
+      let _ = storeSimdL c dst ty res
+      true
+    | @mir.MSimdFma dst ty va vb vc ->
+      let vty = simdTyLlvm ty
+      let av = loadSimdL c va ty
+      let bv = loadSimdL c vb ty
+      let cv = loadSimdL c vc ty
+      let intr = "llvm.fma." ++ simdIntrTypeSuffix ty
+      let _ = reqIntrinsic c.mod intr ("declare " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ ", " ++ vty ++ ", " ++ vty ++ ") nounwind")
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = call " ++ vty ++ " @" ++ intr ++ "(" ++ vty ++ " " ++ av ++ ", " ++ vty ++ " " ++ bv ++ ", " ++ vty ++ " " ++ cv ++ ")")
+      let _ = storeSimdL c dst ty r
+      true
+    | @mir.MSimdShift dst ty sop vec sh ->
+      let vty = simdTyLlvm ty
+      let ety = simdElemLlvm ty.elem
+      let vv = loadSimdL c vec ty
+      let sv = loadLocalAsL c sh @mir.MvInt
+      let mask = @simd_opt.simdElemBytes ty.elem * 8 - 1
+      let sm = freshTmp c
+      let st = freshTmp c
+      let _ = emitInst c (sm ++ " = and i64 " ++ sv ++ ", " ++ @int.toString mask)
+      let _ = if ety == "i64" then emitInst c (st ++ " = add i64 " ++ sm ++ ", 0") else emitInst c (st ++ " = trunc i64 " ++ sm ++ " to " ++ ety)
+      let shVec = emitSimdSplatVec c ty st
+      let op =
+        match sop with
+          | @simd_opt.SShl -> "shl"
+          | @simd_opt.SSshr -> "ashr"
+          | @simd_opt.SUshr -> "lshr"
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = " ++ op ++ " " ++ vty ++ " " ++ vv ++ ", " ++ shVec)
+      let _ = storeSimdL c dst ty r
+      true
+    | @mir.MSimdBitselect dst ty mask tv fv ->
+      let tb = @simd_opt.simdTotalBytes ty
+      let bt = "<" ++ @int.toString tb ++ " x i8>"
+      let vty = simdTyLlvm ty
+      let mv = loadSimdL c mask (@simd_opt.simdMaskTy ty)
+      let tvv = loadSimdL c tv ty
+      let fvv = loadSimdL c fv ty
+      let mB = freshTmp c
+      let tB = freshTmp c
+      let fB = freshTmp c
+      let _ = emitInst c (mB ++ " = bitcast " ++ simdMaskTyLlvm ty ++ " " ++ mv ++ " to " ++ bt)
+      let _ = emitInst c (tB ++ " = bitcast " ++ vty ++ " " ++ tvv ++ " to " ++ bt)
+      let _ = emitInst c (fB ++ " = bitcast " ++ vty ++ " " ++ fvv ++ " to " ++ bt)
+      let p1 = freshTmp c
+      let nm = freshTmp c
+      let p2 = freshTmp c
+      let rb = freshTmp c
+      let r = freshTmp c
+      let _ = emitInst c (p1 ++ " = and " ++ bt ++ " " ++ mB ++ ", " ++ tB)
+      let _ = emitInst c (nm ++ " = xor " ++ bt ++ " " ++ mB ++ ", splat (i8 -1)")
+      let _ = emitInst c (p2 ++ " = and " ++ bt ++ " " ++ nm ++ ", " ++ fB)
+      let _ = emitInst c (rb ++ " = or " ++ bt ++ " " ++ p1 ++ ", " ++ p2)
+      let _ = emitInst c (r ++ " = bitcast " ++ bt ++ " " ++ rb ++ " to " ++ vty)
+      let _ = storeSimdL c dst ty r
+      true
+    | @mir.MSimdCmp dst ty cop lhs rhs ->
+      let vty = simdTyLlvm ty
+      let mty = @simd_opt.simdMaskTy ty
+      let mVty = simdTyLlvm mty
+      let lv = loadSimdL c lhs ty
+      let rv = loadSimdL c rhs ty
+      let isF = @simd_opt.simdIsFloat ty
+      let isS = @simd_opt.simdIsSigned ty
+      let pred =
+        if isF then
+          match cop with
+            | @simd_opt.SCmpEq -> "oeq"
+            | @simd_opt.SCmpNe -> "une"
+            | @simd_opt.SCmpLt -> "olt"
+            | @simd_opt.SCmpLe -> "ole"
+            | @simd_opt.SCmpGt -> "ogt"
+            | @simd_opt.SCmpGe -> "oge"
+        else if isS then
+          match cop with
+            | @simd_opt.SCmpEq -> "eq"
+            | @simd_opt.SCmpNe -> "ne"
+            | @simd_opt.SCmpLt -> "slt"
+            | @simd_opt.SCmpLe -> "sle"
+            | @simd_opt.SCmpGt -> "sgt"
+            | @simd_opt.SCmpGe -> "sge"
+        else
+          match cop with
+            | @simd_opt.SCmpEq -> "eq"
+            | @simd_opt.SCmpNe -> "ne"
+            | @simd_opt.SCmpLt -> "ult"
+            | @simd_opt.SCmpLe -> "ule"
+            | @simd_opt.SCmpGt -> "ugt"
+            | @simd_opt.SCmpGe -> "uge"
+      let cmp = freshTmp c
+      let r = freshTmp c
+      let _ = emitInst c (cmp ++ " = " ++ (if isF then "fcmp " else "icmp ") ++ pred ++ " " ++ vty ++ " " ++ lv ++ ", " ++ rv)
+      let _ = emitInst c (r ++ " = sext <" ++ @int.toString ty.lanes ++ " x i1> " ++ cmp ++ " to " ++ mVty)
+      let _ = storeSimdL c dst mty r
+      true
+    | @mir.MSimdTest dst ty top vec ->
+      let vv = loadSimdL c vec ty
+      let vty = simdTyLlvm ty
+      let isF = @simd_opt.simdIsFloat ty
+      match top with
+        | @simd_opt.STestBitmask ->
+          let mask = emitSimdBitmaskLoop c ty vv 0 "0"
+          let _ = storeLocalTypedL c dst mask @mir.MvInt
+          true
+        | @simd_opt.STestAnyTrue ->
+          let nz = freshTmp c
+          let _ = emitInst c (nz ++ " = " ++ (if isF then "fcmp une " else "icmp ne ") ++ vty ++ " " ++ vv ++ ", zeroinitializer")
+          let intr = "llvm.vector.reduce.or.v" ++ @int.toString ty.lanes ++ "i1"
+          let _ = reqIntrinsic c.mod intr ("declare i1 @" ++ intr ++ "(<" ++ @int.toString ty.lanes ++ " x i1>) nounwind")
+          let r = freshTmp c
+          let _ = emitInst c (r ++ " = call i1 @" ++ intr ++ "(<" ++ @int.toString ty.lanes ++ " x i1> " ++ nz ++ ")")
+          let _ = storeLocalTypedL c dst r @mir.MvBool
+          true
+        | @simd_opt.STestAllTrue ->
+          let nz = freshTmp c
+          let _ = emitInst c (nz ++ " = " ++ (if isF then "fcmp une " else "icmp ne ") ++ vty ++ " " ++ vv ++ ", zeroinitializer")
+          let intr = "llvm.vector.reduce.and.v" ++ @int.toString ty.lanes ++ "i1"
+          let _ = reqIntrinsic c.mod intr ("declare i1 @" ++ intr ++ "(<" ++ @int.toString ty.lanes ++ " x i1>) nounwind")
+          let r = freshTmp c
+          let _ = emitInst c (r ++ " = call i1 @" ++ intr ++ "(<" ++ @int.toString ty.lanes ++ " x i1> " ++ nz ++ ")")
+          let _ = storeLocalTypedL c dst r @mir.MvBool
+          true
+    | @mir.MSimdShuffle dst ty va vb idxVec ->
+      let vty = simdTyLlvm ty
+      let aBuf = simdAllocaTmp c vty "16"
+      let bBuf = simdAllocaTmp c vty "16"
+      let dBuf = simdAllocaTmp c vty "16"
+      let av = loadSimdL c va ty
+      let bv = loadSimdL c vb ty
+      let iv = loadSimdL c idxVec (@simd_opt.mkSimdTy @simd_opt.SeU8 ty.lanes)
+      let _ = emitInst c ("store " ++ vty ++ " " ++ av ++ ", ptr " ++ aBuf ++ ", align 16")
+      let _ = emitInst c ("store " ++ vty ++ " " ++ bv ++ ", ptr " ++ bBuf ++ ", align 16")
+      let res = emitSimdShuffleLoop c ty aBuf bBuf iv 0 dBuf
+      let _ = storeSimdL c dst ty res
+      true
+    | @mir.MSimdLoad dst ty bk buf off aligned ->
+      let _ = reqRt c.mod "tky_simd_check_bounds"
+      let vty = simdTyLlvm ty
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      let offV = loadLocalAsL c off @mir.MvInt
+      let (ptr, len) = emitSimdBufPtrLen c bk buf
+      let alStr = if aligned then "true" else "false"
+      let _ = emitInst c ("call void @tky_simd_check_bounds(i64 noundef " ++ offV ++ ", i64 noundef " ++ tbs ++ ", i64 noundef " ++ len ++ ", " ++ abiBoolAttr a ++ " " ++ alStr ++ ")")
+      let ep = freshTmp c
+      let v = freshTmp c
+      let _ = emitInst c (ep ++ " = getelementptr inbounds i8, ptr " ++ ptr ++ ", i64 " ++ offV)
+      let _ = emitInst c (v ++ " = load " ++ vty ++ ", ptr " ++ ep ++ ", align " ++ (if aligned then "16" else "1"))
+      let _ = storeSimdL c dst ty v
+      true
+    | @mir.MSimdStore ty bk buf off src aligned ->
+      let _ = reqRt c.mod "tky_simd_check_bounds"
+      let vty = simdTyLlvm ty
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      let offV = loadLocalAsL c off @mir.MvInt
+      let (ptr, len) = emitSimdBufPtrLen c bk buf
+      let alStr = if aligned then "true" else "false"
+      let _ = emitInst c ("call void @tky_simd_check_bounds(i64 noundef " ++ offV ++ ", i64 noundef " ++ tbs ++ ", i64 noundef " ++ len ++ ", " ++ abiBoolAttr a ++ " " ++ alStr ++ ")")
+      let sv = loadSimdL c src ty
+      let ep = freshTmp c
+      let _ = emitInst c (ep ++ " = getelementptr inbounds i8, ptr " ++ ptr ++ ", i64 " ++ offV)
+      let _ = emitInst c ("store " ++ vty ++ " " ++ sv ++ ", ptr " ++ ep ++ ", align " ++ (if aligned then "16" else "1"))
+      true
+    | @mir.MSimdStoreSlab dst ty slab off src aligned ->
+      let _ = reqRt c.mod "tky_simd_store_slab"
+      let vty = simdTyLlvm ty
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      let buf = simdAllocaTmp c vty "16"
+      let sv = loadSimdL c src ty
+      let _ = emitInst c ("store " ++ vty ++ " " ++ sv ++ ", ptr " ++ buf ++ ", align 16")
+      let slv = emitValToCArg c (loadLocalAsL c slab @mir.MvVal)
+      let offV = loadLocalAsL c off @mir.MvInt
+      let alStr = if aligned then "true" else "false"
+      let r = emitCallRtValL c "tky_simd_store_slab" (slv ++ ", i64 noundef " ++ offV ++ ", ptr noundef " ++ buf ++ ", " ++ abiU16Attr a ++ " " ++ tbs ++ ", " ++ abiBoolAttr a ++ " " ++ alStr)
+      let _ = storeLocalTypedL c dst r @mir.MvVal
+      true
+    | @mir.MSimdExtractLane dst ty vec lane ->
+      let vty = simdTyLlvm ty
+      let vv = loadSimdL c vec ty
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = extractelement " ++ vty ++ " " ++ vv ++ ", i64 " ++ @int.toString lane)
+      let _ = storeLocalTypedL c dst r (simdElemToValTyL ty.elem)
+      true
+    | @mir.MSimdExtractLaneDyn dst ty vec lane ->
+      let _ = reqRt c.mod "tky_simd_check_bounds"
+      let vty = simdTyLlvm ty
+      let vv = loadSimdL c vec ty
+      let lv = loadLocalAsL c lane @mir.MvInt
+      let _ = emitInst c ("call void @tky_simd_check_bounds(i64 noundef " ++ lv ++ ", i64 noundef 1, i64 noundef " ++ @int.toString ty.lanes ++ ", " ++ abiBoolAttr a ++ " false)")
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = extractelement " ++ vty ++ " " ++ vv ++ ", i64 " ++ lv)
+      let _ = storeLocalTypedL c dst r (simdElemToValTyL ty.elem)
+      true
+    | @mir.MSimdInsertLane dst ty vec lane val ->
+      let vty = simdTyLlvm ty
+      let vv = loadSimdL c vec ty
+      let sv = loadLocalAsL c val (simdElemToValTyL ty.elem)
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = insertelement " ++ vty ++ " " ++ vv ++ ", " ++ simdElemLlvm ty.elem ++ " " ++ sv ++ ", i64 " ++ @int.toString lane)
+      let _ = storeSimdL c dst ty r
+      true
+    | @mir.MSimdInsertLaneDyn dst ty vec lane val ->
+      let _ = reqRt c.mod "tky_simd_check_bounds"
+      let vty = simdTyLlvm ty
+      let vv = loadSimdL c vec ty
+      let lv = loadLocalAsL c lane @mir.MvInt
+      let _ = emitInst c ("call void @tky_simd_check_bounds(i64 noundef " ++ lv ++ ", i64 noundef 1, i64 noundef " ++ @int.toString ty.lanes ++ ", " ++ abiBoolAttr a ++ " false)")
+      let sv = loadLocalAsL c val (simdElemToValTyL ty.elem)
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = insertelement " ++ vty ++ " " ++ vv ++ ", " ++ simdElemLlvm ty.elem ++ " " ++ sv ++ ", i64 " ++ lv)
+      let _ = storeSimdL c dst ty r
+      true
+    | @mir.MSimdReduce dst ty redOp lhs rhs ->
+      let vty = simdTyLlvm ty
+      let ety = simdElemLlvm ty.elem
+      let isF = @simd_opt.simdIsFloat ty
+      let isS = @simd_opt.simdIsSigned ty
+      let lv = loadSimdL c lhs ty
+      match redOp with
+        | @simd_opt.SRedAdd ->
+          let r = freshTmp c
+          let _ =
+            if isF then
+              let intr = "llvm.vector.reduce.fadd." ++ simdIntrTypeSuffix ty
+              let _ = reqIntrinsic c.mod intr ("declare " ++ ety ++ " @" ++ intr ++ "(" ++ ety ++ ", " ++ vty ++ ") nounwind")
+              emitInst c (r ++ " = call " ++ ety ++ " @" ++ intr ++ "(" ++ ety ++ " 0.0, " ++ vty ++ " " ++ lv ++ ")")
+            else
+              let intr = "llvm.vector.reduce.add." ++ simdIntrTypeSuffix ty
+              let _ = reqIntrinsic c.mod intr ("declare " ++ ety ++ " @" ++ intr ++ "(" ++ vty ++ ") nounwind")
+              emitInst c (r ++ " = call " ++ ety ++ " @" ++ intr ++ "(" ++ vty ++ " " ++ lv ++ ")")
+          let _ = storeLocalTypedL c dst r (simdElemToValTyL ty.elem)
+          true
+        | @simd_opt.SRedAddI64 ->
+          let wVty = "<" ++ @int.toString ty.lanes ++ " x i64>"
+          let wide =
+            if ety == "i64" then lv
+            else
+              let w = freshTmp c
+              let _ = emitInst c (w ++ " = " ++ (if isS then "sext " else "zext ") ++ vty ++ " " ++ lv ++ " to " ++ wVty)
+              w
+          let intr = "llvm.vector.reduce.add.v" ++ @int.toString ty.lanes ++ "i64"
+          let _ = reqIntrinsic c.mod intr ("declare i64 @" ++ intr ++ "(" ++ wVty ++ ") nounwind")
+          let r = freshTmp c
+          let _ = emitInst c (r ++ " = call i64 @" ++ intr ++ "(" ++ wVty ++ " " ++ wide ++ ")")
+          let _ = storeLocalTypedL c dst r @mir.MvInt
+          true
+        | @simd_opt.SRedDot ->
+          let rv = loadSimdL c rhs ty
+          let prod = freshTmp c
+          let _ = emitInst c (prod ++ " = " ++ (if isF then "fmul " else "mul ") ++ vty ++ " " ++ lv ++ ", " ++ rv)
+          let r = freshTmp c
+          let _ =
+            if isF then
+              let intr = "llvm.vector.reduce.fadd." ++ simdIntrTypeSuffix ty
+              let _ = reqIntrinsic c.mod intr ("declare " ++ ety ++ " @" ++ intr ++ "(" ++ ety ++ ", " ++ vty ++ ") nounwind")
+              emitInst c (r ++ " = call " ++ ety ++ " @" ++ intr ++ "(" ++ ety ++ " 0.0, " ++ vty ++ " " ++ prod ++ ")")
+            else
+              let intr = "llvm.vector.reduce.add." ++ simdIntrTypeSuffix ty
+              let _ = reqIntrinsic c.mod intr ("declare " ++ ety ++ " @" ++ intr ++ "(" ++ vty ++ ") nounwind")
+              emitInst c (r ++ " = call " ++ ety ++ " @" ++ intr ++ "(" ++ vty ++ " " ++ prod ++ ")")
+          let _ = storeLocalTypedL c dst r (simdElemToValTyL ty.elem)
+          true
+        | @simd_opt.SRedDotI64 ->
+          let rv = loadSimdL c rhs ty
+          let wVty = "<" ++ @int.toString ty.lanes ++ " x i64>"
+          let extOp = if isS then "sext " else "zext "
+          let wlV =
+            if ety == "i64" then lv
+            else
+              let w = freshTmp c
+              let _ = emitInst c (w ++ " = " ++ extOp ++ vty ++ " " ++ lv ++ " to " ++ wVty)
+              w
+          let wrV =
+            if ety == "i64" then rv
+            else
+              let w = freshTmp c
+              let _ = emitInst c (w ++ " = " ++ extOp ++ vty ++ " " ++ rv ++ " to " ++ wVty)
+              w
+          let prod = freshTmp c
+          let _ = emitInst c (prod ++ " = mul " ++ wVty ++ " " ++ wlV ++ ", " ++ wrV)
+          let intr = "llvm.vector.reduce.add.v" ++ @int.toString ty.lanes ++ "i64"
+          let _ = reqIntrinsic c.mod intr ("declare i64 @" ++ intr ++ "(" ++ wVty ++ ") nounwind")
+          let r = freshTmp c
+          let _ = emitInst c (r ++ " = call i64 @" ++ intr ++ "(" ++ wVty ++ " " ++ prod ++ ")")
+          let _ = storeLocalTypedL c dst r @mir.MvInt
+          true
+    | @mir.MSimdConvert dst sTy dTy cop lhs rhs ->
+      let lv = loadSimdL c lhs sTy
+      let rv = if rhs >= 0 then loadSimdL c rhs sTy else ""
+      let res =
+        match cop with
+          | @simd_opt.SCvtCast -> emitSimdConvertLoop c sTy dTy lv "" 0 0 "zeroinitializer"
+          | @simd_opt.SCvtWidenLo -> emitSimdConvertLoop c sTy dTy lv "" 0 0 "zeroinitializer"
+          | @simd_opt.SCvtWidenHi -> emitSimdConvertLoop c sTy dTy lv "" 0 dTy.lanes "zeroinitializer"
+          | @simd_opt.SCvtNarrowPair -> emitSimdConvertLoop c sTy dTy lv rv 0 0 "zeroinitializer"
+      let _ = storeSimdL c dst dTy res
+      true
+    | @mir.MSimdBox dst ty src ->
+      let sv = loadSimdL c src ty
+      let boxed = emitSimdBoxValL c sv ty
+      let _ = storeLocalTypedL c dst boxed @mir.MvVal
+      true
+    | @mir.MSimdUnbox dst ty src ->
+      let val = loadLocalAsL c src @mir.MvVal
+      let vec = emitSimdUnboxValL c val ty
+      let _ = storeSimdL c dst ty vec
+      true
+    | _ -> false

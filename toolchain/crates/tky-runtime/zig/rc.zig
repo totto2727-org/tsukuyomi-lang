@@ -72,9 +72,13 @@ const native_tls = if (is_wasm) struct {} else struct {
     var g_central_counts: [TKY_POOL_CLASSES]u32 = @splat(0);
 };
 
+const wasm_stderr = if (is_wasm) struct {
+    pub extern fn tky_wasm_stderr_write(ptr: [*]const u8, len: usize) callconv(.c) void;
+} else struct {};
+
 pub fn stderrWrite(msg: []const u8) void {
     if (comptime is_wasm) {
-        _ = wasi.writeAll(2, msg);
+        if (msg.len > 0) wasm_stderr.tky_wasm_stderr_write(msg.ptr, msg.len);
     } else {
         var written: usize = 0;
         while (written < msg.len) {

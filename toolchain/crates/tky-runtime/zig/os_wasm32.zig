@@ -203,23 +203,36 @@ fn strOf(v: TkyVal) []const u8 {
 }
 
 fn statToArray(st: *const wasi.Filestat, ok: bool) TkyVal {
-    var vals: [5]TkyVal = undefined;
+    const v = collections.arrAlloc(abi.TKY_OBJ_ARRAY, 9);
+    v.len = 9;
+    const data = v.data.?;
     if (!ok) {
-        for (&vals) |*v| v.* = abi.tkyInt(0);
-    } else {
-        const mode: i64 = switch (st.filetype) {
-            wasi.FILETYPE_DIRECTORY => 0o040755,
-            wasi.FILETYPE_SYMBOLIC_LINK => 0o120777,
-            wasi.FILETYPE_REGULAR_FILE => 0o100644,
-            else => 0,
-        };
-        vals[0] = abi.tkyInt(1);
-        vals[1] = abi.tkyInt(mode);
-        vals[2] = abi.tkyInt(std.math.cast(i64, st.size) orelse std.math.maxInt(i64));
-        vals[3] = abi.tkyInt(std.math.cast(i64, st.mtim / 1_000_000_000) orelse std.math.maxInt(i64));
-        vals[4] = abi.tkyInt(@bitCast(st.ino));
+        for (0..9) |i| data[i] = abi.tkyInt(0);
+        return abi.tkyObj(&v.hdr);
     }
-    return rc.tky_box_new(abi.TKY_OBJ_ARRAY, 0, 5, &vals);
+    const kind: i64 = switch (st.filetype) {
+        wasi.FILETYPE_REGULAR_FILE => 1,
+        wasi.FILETYPE_DIRECTORY => 2,
+        wasi.FILETYPE_SYMBOLIC_LINK => 3,
+        else => 4,
+    };
+    const mode: i64 = switch (st.filetype) {
+        wasi.FILETYPE_DIRECTORY => 0o040755,
+        wasi.FILETYPE_SYMBOLIC_LINK => 0o120777,
+        wasi.FILETYPE_REGULAR_FILE => 0o100644,
+        else => 0,
+    };
+    const sz: i64 = std.math.cast(i64, st.size) orelse std.math.maxInt(i64);
+    data[0] = abi.tkyInt(1);
+    data[1] = abi.tkyInt(kind);
+    data[2] = abi.tkyInt(sz);
+    data[3] = abi.tkyInt(sz);
+    data[4] = abi.tkyInt(@bitCast(st.dev));
+    data[5] = abi.tkyInt(@bitCast(st.ino));
+    data[6] = abi.tkyInt(std.math.cast(i64, st.nlink) orelse std.math.maxInt(i64));
+    data[7] = abi.tkyInt(mode);
+    data[8] = abi.tkyInt(std.math.cast(i64, st.mtim / 1_000_000) orelse std.math.maxInt(i64));
+    return abi.tkyObj(&v.hdr);
 }
 
 pub export fn tky_set_args(argc: c_int, argv: ?[*]?[*:0]u8) callconv(.c) void {
@@ -831,19 +844,24 @@ pub export fn tky_rt_tmp_path(target: ?[*:0]const u8) callconv(.c) [*:0]const u8
 pub export fn tky_rt_atomic_rename(src: ?[*:0]const u8, dst: ?[*:0]const u8) callconv(.c) i64 {
     var src_buf: [4096]u8 = undefined;
     var dst_buf: [4096]u8 = undefined;
-    const s = resolveWasiPath(std.mem.span(src orelse return 0), &src_buf) orelse return 0;
-    const d = resolveWasiPath(std.mem.span(dst orelse return 0), &dst_buf) orelse return 0;
-    return if (wasi.path_rename(s.dir_fd, s.rel.ptr, s.rel.len, d.dir_fd, d.rel.ptr, d.rel.len) == wasi.ERRNO_SUCCESS) 1 else 0;
+    const s = resolveWasiPath(std.mem.span(src orelse return -1), &src_buf) orelse return -1;
+    const d = resolveWasiPath(std.mem.span(dst orelse return -1), &dst_buf) orelse return -1;
+    return if (wasi.path_rename(s.dir_fd, s.rel.ptr, s.rel.len, d.dir_fd, d.rel.ptr, d.rel.len) == wasi.ERRNO_SUCCESS) 0 else -1;
 }
 
 pub export fn tky_rt_unlink_file(path: ?[*:0]const u8) callconv(.c) i64 {
+    const p = path orelse return 0;
+    const span = std.mem.span(p);
+    if (span.len == 0) return 0;
     var path_buf: [4096]u8 = undefined;
-    const rp = resolveWasiPath(std.mem.span(path orelse return 0), &path_buf) orelse return 0;
-    return if (wasi.path_unlink_file(rp.dir_fd, rp.rel.ptr, rp.rel.len) == wasi.ERRNO_SUCCESS) 1 else 0;
+    const rp = resolveWasiPath(span, &path_buf) orelse return -1;
+    const err = wasi.path_unlink_file(rp.dir_fd, rp.rel.ptr, rp.rel.len);
+    if (err == wasi.ERRNO_SUCCESS or err == wasi.ERRNO_NOENT) return 0;
+    return -1;
 }
 
 pub export fn tky_rt_copy_atomic(_: ?[*:0]const u8, _: ?[*:0]const u8) callconv(.c) i64 {
-    return 0;
+    return -1;
 }
 
 pub export fn tky_rt_file_content_sig_with(path: ?[*:0]const u8, _: ?[*:0]const u8, _: TkyFileDigest) callconv(.c) [*:0]const u8 {
@@ -976,6 +994,111 @@ pub export fn tky_wasm_release_globals() callconv(.c) void {}
 
 pub export fn tky_wasm_write_stderr(ptr: [*]const u8, len: usize) callconv(.c) void {
     _ = wasi.writeAll(2, ptr[0..len]);
+}
+
+fn defaultWasmStderrWrite(ptr: [*]const u8, len: usize) callconv(.c) void {
+    _ = wasi.writeAll(2, ptr[0..len]);
+}
+
+comptime {
+    @export(&defaultWasmStderrWrite, .{ .name = "tky_wasm_stderr_write", .linkage = .weak });
+}
+
+pub export fn cabi_realloc(old_ptr: ?*anyopaque, old_size: usize, align_req: usize, new_size: usize) callconv(.c) ?*anyopaque {
+    const eff_align: usize = if (align_req == 0) 1 else align_req;
+    if (new_size == 0) {
+        if (old_ptr) |p| lc.wFree(p);
+        return null;
+    }
+    if (old_ptr == null or old_size == 0) {
+        return lc.wMallocAligned(new_size, eff_align);
+    }
+    if (eff_align <= 16) {
+        return lc.wRealloc(old_ptr, new_size);
+    }
+    const next = lc.wMallocAligned(new_size, eff_align) orelse return null;
+    const copy_len = @min(old_size, new_size);
+    const dst: [*]u8 = @ptrCast(next);
+    const src: [*]const u8 = @ptrCast(old_ptr.?);
+    @memcpy(dst[0..copy_len], src[0..copy_len]);
+    lc.wFree(old_ptr);
+    return next;
+}
+
+pub export fn tky_wasm_retain(tag: u32, payload: u64) callconv(.c) void {
+    const v = TkyVal{ .tag = tag, ._pad = 0, .payload = .{ .u64_val = payload } };
+    _ = rc.retain(v);
+}
+
+pub export fn tky_wasm_str_alloc_uninit(byte_len: u32) callconv(.c) ?*abi.TkyObjHeader {
+    const n: usize = byte_len;
+    if (n > std.math.maxInt(usize) - @sizeOf(TkyString) - 1) return null;
+    const hdr = rc.allocObjUninit(@sizeOf(TkyString) + n + 1, abi.TKY_OBJ_STRING, 0, null);
+    const s: *TkyString = @ptrCast(@alignCast(hdr));
+    s.len = n;
+    s.dataPtr()[n] = 0;
+    return hdr;
+}
+
+pub export fn tky_wasm_box_new(kind: u32, tag: u32, len: u32, fields_ptr: ?[*]const TkyVal) callconv(.c) ?*abi.TkyObjHeader {
+    return rc.tky_box_new_obj(kind, tag, len, fields_ptr);
+}
+
+pub export fn tky_wasm_arr_alloc(kind: u32, len: u32) callconv(.c) ?*abi.TkyObjHeader {
+    const v = collections.arrAlloc(kind, len);
+    v.len = 0;
+    return &v.hdr;
+}
+
+pub export fn tky_wasm_slab_alloc(len: i64) callconv(.c) ?*abi.TkyObjHeader {
+    const v = buffer.tky_slab_alloc_i64(len);
+    return v.payload.obj;
+}
+
+pub export fn tky_wasm_env_clone(env: ?*const abi.TkyEnv) callconv(.c) *abi.TkyEnv {
+    const out = tky_wasm_env_new();
+    if (env) |e| out.* = e.*;
+    return out;
+}
+
+pub export fn tky_wasm_layer_single(slot: i64, tag: u32, payload: u64) callconv(.c) ?*abi.TkyObjHeader {
+    if (slot < 0) return null;
+    const vt = TkyVal{ .tag = tag, ._pad = 0, .payload = .{ .u64_val = payload } };
+    const l = rc.tky_layer_single(@truncate(@as(u64, @bitCast(slot))), vt);
+    return l.payload.obj;
+}
+
+pub export fn tky_wasm_env_apply_layer(dst: *abi.TkyEnv, src: *const abi.TkyEnv, tag: u32, payload: u64) callconv(.c) void {
+    const layer = TkyVal{ .tag = tag, ._pad = 0, .payload = .{ .u64_val = payload } };
+    rc.tky_env_apply_layer(dst, src, layer);
+}
+
+extern "tky_host" fn js_closure_call(
+    cb_id: i32,
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    argc: u32,
+    argv: ?[*]const TkyVal,
+    out: ?*TkyOutcome,
+) callconv(.c) c_int;
+
+fn jsClosureTrampoline(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    captures: ?[*]const TkyVal,
+    argc: u32,
+    argv: ?[*]const TkyVal,
+    out: ?*TkyOutcome,
+) callconv(.c) c_int {
+    const caps = captures orelse return abi.TKY_DONE_ERR;
+    const cb_id: i32 = @truncate(caps[0].payload.i64_val);
+    return js_closure_call(cb_id, ctx, env, argc, argv, out);
+}
+
+pub export fn tky_wasm_make_js_closure(cb_id: i32) callconv(.c) ?*abi.TkyObjHeader {
+    const cap = [_]TkyVal{abi.tkyInt(cb_id)};
+    const cl = rc.tky_closure_new(jsClosureTrampoline, 1, &cap);
+    return cl.payload.obj;
 }
 
 pub export fn tky_wasm_fiber_ctx_new() callconv(.c) *abi.TkyFiberCtx {

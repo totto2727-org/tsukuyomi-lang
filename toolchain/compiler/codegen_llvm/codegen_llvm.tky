@@ -1,0 +1,301 @@
+-- Top-level LLVM 21/23 IR code generator entrypoints and deterministic declaration ordering.
+
+fn isInlineBridgeSymL : String -> Bool
+fn isInlineBridgeSymL sym =
+  sym == "tky_rt_file_content_sig" || sym == "tky_crypto_dispatch" || sym == "tky_compress_dispatch" || sym == "tky_crypto_dispatch_raw" || sym == "tky_compress_dispatch_raw_bytes"
+
+fn formatForeignDeclParamsL : @lrt.LlvmTargetAbi -> List @mir.ForeignTy -> Int -> Bool -> Int -> MutableBuffer -> String with { Mut }
+fn formatForeignDeclParamsL abi ps i hadAny usedGprs buf =
+  if i >= @list.len ps then @mutableBuffer.toString buf
+  else
+    let pt = listItemL ps i
+    match pt with
+      | @mir.FUnit -> formatForeignDeclParamsL abi ps (i + 1) hadAny usedGprs buf
+      | _ ->
+        let _ = if hadAny then wL buf ", " else ()
+        let szTy = abiSizeTy abi
+        let nextGprs =
+          match pt with
+            | @mir.FInt ->
+              let _ = wL buf "i64 noundef"
+              usedGprs + 1
+            | @mir.FBool ->
+              let _ = wL buf (abiBoolAttr abi)
+              usedGprs + 1
+            | @mir.FF64 ->
+              let _ = wL buf "double noundef"
+              usedGprs
+            | @mir.FString ->
+              let _ = wL buf "ptr noundef"
+              usedGprs + 1
+            | @mir.FSlabInt ->
+              let _ = wL buf "ptr noundef"
+              usedGprs + 1
+            | @mir.FMutBuf ->
+              let _ = wL buf ("ptr noundef, " ++ szTy ++ " noundef")
+              usedGprs + 2
+            | _ ->
+              if isX8664Abi abi && usedGprs + 2 > 6 then
+                let _ = wL buf (abiValParamByValCTy abi)
+                usedGprs
+              else
+                let _ = wL buf (abiValParamCTy abi)
+                usedGprs + 2
+        formatForeignDeclParamsL abi ps (i + 1) true nextGprs buf
+
+fn emitForeignDeclsL : MutableBuffer -> @lrt.LlvmTargetAbi -> List @mir.MirForeignDecl -> Int -> Unit with { Mut }
+fn emitForeignDeclsL out abi ds i =
+  if i >= @list.len ds then ()
+  else
+    let d = listItemL ds i
+    let _ =
+      if isInlineBridgeSymL d.cSymbol then ()
+      else
+        let csym = checkedLlvmSym d.cSymbol
+        let pstr = formatForeignDeclParamsL abi d.params 0 false 0 (@mutableBuffer.new ())
+        match d.ret with
+          | @mir.FUnit -> wlL out ("declare void @" ++ csym ++ "(" ++ pstr ++ ") nounwind")
+          | @mir.FInt -> wlL out ("declare i64 @" ++ csym ++ "(" ++ pstr ++ ") nounwind")
+          | @mir.FBool -> wlL out ("declare " ++ abiBoolRetAttr abi ++ " @" ++ csym ++ "(" ++ pstr ++ ") nounwind")
+          | @mir.FF64 -> wlL out ("declare double @" ++ csym ++ "(" ++ pstr ++ ") nounwind")
+          | @mir.FString -> wlL out ("declare ptr @" ++ csym ++ "(" ++ pstr ++ ") nounwind")
+          | @mir.FMutBuf ->
+            let fullP = if @str.len pstr == 0 then "ptr noundef, ptr noundef" else pstr ++ ", ptr noundef, ptr noundef"
+            wlL out ("declare i32 @" ++ csym ++ "(" ++ fullP ++ ") nounwind")
+          | _ -> wlL out (abiRtDeclValRetL abi csym pstr)
+    emitForeignDeclsL out abi ds (i + 1)
+
+fn emitWasmForeignDeclsL : MutableBuffer -> @lrt.LlvmTargetAbi -> List @mir.MirWasmForeignDecl -> Int -> MutableBuffer -> Unit with { Mut }
+fn emitWasmForeignDeclsL out abi ds i attrBuf =
+  if not (isWasm32Abi abi) || i >= @list.len ds then ()
+  else
+    let d = listItemL ds i
+    let buf = @mutableBuffer.new ()
+    let _ = if d.needsCtx then wL buf "ptr noundef" else ()
+    let pstr = formatForeignDeclParamsL abi d.params 0 d.needsCtx (if d.needsCtx then 1 else 0) buf
+    let retS =
+      match d.ret with
+        | @mir.FUnit -> "void"
+        | @mir.FInt -> "i64"
+        | @mir.FBool -> "i1"
+        | @mir.FF64 -> "double"
+        | _ -> "ptr"
+    let attrTag = "#" ++ @int.toString d.id
+    let _ = wlL out ("declare " ++ retS ++ " @__tky_wasm_import_" ++ @int.toString d.id ++ "(" ++ pstr ++ ") " ++ attrTag)
+    let _ = wlL attrBuf ("attributes " ++ attrTag ++ " = { \"wasm-import-module\"=\"" ++ d.moduleName ++ "\" \"wasm-import-name\"=\"" ++ d.symbol ++ "\" nounwind }")
+    emitWasmForeignDeclsL out abi ds (i + 1) attrBuf
+
+fn emitExtFastDeclsL : LlvmModCtx -> MutableBuffer -> List String -> Int -> MutableMap String @mir.MirFnFastMeta -> Unit with { Mut }
+fn emitExtFastDeclsL _m out syms i allFastFns =
+  if i >= @list.len syms then ()
+  else
+    let sym = listItemL syms i
+    let csym = checkedLlvmSym sym
+    let fm = @mutableMap.getOr allFastFns sym (dummyFastMetaL ())
+    let fbuf = @mutableBuffer.new ()
+    let _ = if fm.needsCtx then wL fbuf "ptr noundef" else ()
+    let _ = emitFastParamListDeclL fm.paramTys 0 fm.needsCtx fbuf
+    let retS =
+      if fm.fallible then "{ i32, [2 x i64] }"
+      else if valTyEqL fm.retTy @mir.MvUnit then "void"
+      else if isScalarNoundefTyL fm.retTy then "noundef " ++ valTyLlvm fm.retTy
+      else valTyLlvm fm.retTy
+    let _ = wlL out ("declare fastcc " ++ retS ++ " @" ++ csym ++ "_fast(" ++ @mutableBuffer.toString fbuf ++ ") nounwind")
+    emitExtFastDeclsL _m out syms (i + 1) allFastFns
+
+fn emitExtSlowDeclsL : LlvmModCtx -> MutableBuffer -> List String -> Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> Unit with { Mut }
+fn emitExtSlowDeclsL m out syms i allFastFns allArities =
+  if i >= @list.len syms then ()
+  else
+    let sym = listItemL syms i
+    let csym = checkedLlvmSym sym
+    let isCoroFn = m.coroEnabled && @mutableMap.has m.coroPlan.analysis.canSuspendFns sym
+    let fa = @mutableMap.getOr m.fnAbis sym (@mir_parity.defaultFnAbi sym)
+    let pfx = if fa.isInternal && not isCoroFn then formatSlowSigPrefixL true fa.needsCtx fa.needsEnv else "ptr noundef, ptr noundef"
+    let pc =
+      if @mutableMap.has allFastFns sym then
+        @list.len (@mutableMap.getOr allFastFns sym (dummyFastMetaL ())).paramTys
+      else
+        @mutableMap.getOr allArities sym 0
+    let pbuf = @mutableBuffer.new ()
+    let _ = if @str.len pfx > 0 then wL pbuf pfx else ()
+    let _ = emitBoxedParamListDeclL 0 pc (@str.len pfx > 0) pbuf
+    let sep = if @mutableBuffer.len pbuf > 0 then ", " else ""
+    let _ = wlL out ("declare i32 @" ++ csym ++ "(" ++ @mutableBuffer.toString pbuf ++ sep ++ "ptr noundef) nounwind")
+    let _ = if isCoroFn then emitExtCoroCreateDeclL out false sym pc else ()
+    emitExtSlowDeclsL m out syms (i + 1) allFastFns allArities
+
+fn emitBoxedParamListDeclL : Int -> Int -> Bool -> MutableBuffer -> Unit with { Mut }
+fn emitBoxedParamListDeclL i n hadAny buf =
+  if i >= n then ()
+  else
+    let sep = if hadAny then ", " else ""
+    let _ = wL buf (sep ++ "[2 x i64]")
+    emitBoxedParamListDeclL (i + 1) n true buf
+
+fn emitExtClosDeclsL : LlvmModCtx -> MutableBuffer -> List String -> Int -> Unit with { Mut }
+fn emitExtClosDeclsL m out syms i =
+  if i >= @list.len syms then ()
+  else
+    let rawSym = listItemL syms i
+    let sym = checkedLlvmSym rawSym
+    let isCoroClos = m.coroEnabled && @mutableMap.has m.coroPlan.analysis.canSuspendClosures rawSym
+    let ca = @mutableMap.getOr m.closureAbis rawSym (@mir_parity.defaultClosureAbi rawSym)
+    let pfx = if ca.isDirect && not isCoroClos then formatSlowSigPrefixL true ca.needsCtx ca.needsEnv else "ptr noundef, ptr noundef"
+    let pfxSep = if @str.len pfx > 0 then pfx ++ ", " else ""
+    let _ = wlL out ("declare i32 @" ++ sym ++ "(" ++ pfxSep ++ "ptr noundef, i32 noundef, ptr noundef, ptr noundef) nounwind")
+    let _ = if isCoroClos then emitExtCoroCreateDeclL out true rawSym 0 else ()
+    emitExtClosDeclsL m out syms (i + 1)
+
+fn emitClosuresLoopL : LlvmModCtx -> MutableMap String @mir.MirFnFastMeta -> List @mir.MirClosureFn -> Int -> Unit with { Mut }
+fn emitClosuresLoopL m fastFns cs i =
+  if i >= @list.len cs then ()
+  else
+    let cl = listItemL cs i
+    let _ =
+      if m.coroEnabled && @mutableMap.has m.coroPlan.coroClosures cl.symbol then
+        let cf = @mutableMap.getOr m.coroPlan.coroClosures cl.symbol (dummyCoroFnL ())
+        emitOneCoroFnL m fastFns cf
+      else
+        emitClosureFnL m fastFns cl
+    emitClosuresLoopL m fastFns cs (i + 1)
+
+fn emitFnsLoopL : LlvmModCtx -> MutableMap String @mir.MirFnFastMeta -> MutableMap String @mir_facts.MirFnEscapeMeta -> MutableMap String Bool -> List @mir.MirFn -> Int -> Unit with { Mut }
+fn emitFnsLoopL m fastFns escapeFns exFns fns i =
+  if i >= @list.len fns then ()
+  else
+    let f = listItemL fns i
+    let escMeta =
+      if m.coroEnabled && @mutableMap.has exFns f.symbol then
+        @mir_facts.emptyFnEscapeMeta f.symbol
+      else
+        @mutableMap.getOr escapeFns f.symbol (@mir_facts.emptyFnEscapeMeta f.symbol)
+    let _ =
+      if m.coroEnabled && @mutableMap.has m.coroPlan.coroFns f.symbol then
+        let cf = @mutableMap.getOr m.coroPlan.coroFns f.symbol (dummyCoroFnL ())
+        emitOneCoroFnL m fastFns cf
+      else if @mutableMap.has fastFns f.symbol then
+        emitFastFnAndWrapperL m fastFns escMeta f (@mutableMap.getOr fastFns f.symbol (dummyFastMetaL ()))
+      else
+        emitBoxedFnL m fastFns escMeta f
+    emitFnsLoopL m fastFns escapeFns exFns fns (i + 1)
+
+fn collectAllAritiesL : List @mir.MirFn -> Int -> MutableMap String Int -> Unit with { Mut }
+fn collectAllAritiesL fns i out =
+  if i >= @list.len fns then ()
+  else
+    let f = listItemL fns i
+    let _ = @mutableMap.set out f.symbol f.paramCount
+    collectAllAritiesL fns (i + 1) out
+
+fn assembleModuleL :
+  LlvmModCtx -> List @mir.MirFn -> List @mir.MirClosureFn -> List @mir.MirForeignDecl -> List @mir.MirWasmForeignDecl ->
+  String -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableMap String @mir_facts.MirFnEscapeMeta -> MutableMap String Bool -> @lrt.LlvmUnitRefSets -> String with { Mut }
+fn assembleModuleL m fns closures foreignDecls wasmDecls entryFn allFastFns allArities escapeFns exFns refs =
+  let _ = emitClosuresLoopL m allFastFns closures 0
+  let _ = emitFnsLoopL m allFastFns escapeFns exFns fns 0
+  let _ = if @str.len entryFn > 0 then emitMainWrapperL m entryFn else ()
+  let out = @mutableBuffer.new ()
+  let _ = wL out (targetTripleHeader m.opts.triple m.abi)
+  let _ = wlL out ""
+  let _ = emitImmLitPoolDeclsL m out
+  let _ = wL out (@mutableBuffer.toString m.strBuf)
+  let _ = if @mutableBuffer.len m.strBuf > 0 then wlL out "" else ()
+  let helpersBuf = @mutableBuffer.new ()
+  let _ = emitRequestedHelpersL helpersBuf m
+  let _ = emitReqIntrDeclsL out m
+  let _ = emitReqRtDeclsL out m
+  let _ = emitForeignDeclsL out m.abi foreignDecls 0
+  let wasmAttrBuf = @mutableBuffer.new ()
+  let _ = emitWasmForeignDeclsL out m.abi wasmDecls 0 wasmAttrBuf
+  let _ = emitExtFastDeclsL m out refs.extFast 0 allFastFns
+  let _ = emitExtSlowDeclsL m out refs.extSlow 0 allFastFns allArities
+  let _ = emitExtClosDeclsL m out refs.extClos 0
+  let _ = wL out (@mutableBuffer.toString helpersBuf)
+  let _ = wlL out ""
+  let _ = wL out (@mutableBuffer.toString m.defsBuf)
+  let _ = wL out (@mutableBuffer.toString wasmAttrBuf)
+  let _ = if @mutableBuffer.len wasmAttrBuf > 0 then wlL out "" else ()
+  let _ = wlL out "!0 = !{}"
+  let _ = wlL out "!1 = !{!\"branch_weights\", i32 1, i32 2000}"
+  let _ = wlL out "!2 = !{!\"branch_weights\", i32 2000, i32 1}"
+  @mutableBuffer.toString out
+
+pub fn generatePkgUnitLlvmWithScope :
+  List @mir.MirFn -> List @mir.MirClosureFn -> List @mir.MirForeignDecl -> List @mir.MirWasmForeignDecl -> String ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableMap String @mir_parity.MirFnAbi -> MutableMap String @mir_parity.MirClosureAbi -> Bool ->
+  MutableMap String @mir_facts.MirFnEscapeMeta -> Bool -> @mir_coro.CoroProgramPlan ->
+  @lrt.LlvmUnitLinkScope -> @lrt.LlvmEmitOpts -> String with { Mut }
+pub fn generatePkgUnitLlvmWithScope fns closures foreignDecls wasmDecls entryFn allFastFns allArities fnAbis closureAbis isChunked escapeFns coroEnabled coroPlan linkScope opts =
+  let (exFns, _) = buildCoroExcludedMapsL coroEnabled coroPlan
+  let coroRefFns = if coroEnabled then exFns else @mutableMap.new ()
+  let refs = @lrt.analyzeLlvmUnitRefsL fns closures allFastFns coroRefFns entryFn
+  let baseM = newLlvmModCtx opts
+  let m = LlvmModCtx {
+    abi = baseM.abi, opts = baseM.opts, isChunked = isChunked,
+    entryFn = entryFn, linkScope = linkScope, localSlowCalled = refs.localSlowCalled,
+    coroEnabled = coroEnabled, coroPlan = coroPlan,
+    fnAbis = fnAbis, closureAbis = closureAbis,
+    defsBuf = baseM.defsBuf, strBuf = baseM.strBuf,
+    strMap = baseM.strMap, strCount = baseM.strCount,
+    immStrMap = baseM.immStrMap, immStrList = baseM.immStrList,
+    immClosMap = baseM.immClosMap, immClosList = baseM.immClosList,
+    immClosCoroList = baseM.immClosCoroList, immClosFlagsList = baseM.immClosFlagsList,
+    immAdtUnitMap = baseM.immAdtUnitMap, immAdtUnitList = baseM.immAdtUnitList,
+    usedEmptyList = baseM.usedEmptyList,
+    reqRtMap = baseM.reqRtMap, reqRtOrder = baseM.reqRtOrder,
+    reqHelperMap = baseM.reqHelperMap, reqHelperOrder = baseM.reqHelperOrder,
+    reqIntrMap = baseM.reqIntrMap, reqIntrOrder = baseM.reqIntrOrder,
+    extDecls = baseM.extDecls, wasmDecls = wasmDecls
+  }
+  assembleModuleL m fns closures foreignDecls wasmDecls entryFn allFastFns allArities escapeFns exFns refs
+
+pub fn generatePkgUnitLlvmWithEscapeAndCoro :
+  List @mir.MirFn -> List @mir.MirClosureFn -> List @mir.MirForeignDecl -> List @mir.MirWasmForeignDecl -> String ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableMap String @mir_parity.MirFnAbi -> MutableMap String @mir_parity.MirClosureAbi -> Bool ->
+  MutableMap String @mir_facts.MirFnEscapeMeta -> Bool -> @mir_coro.CoroProgramPlan ->
+  @lrt.LlvmEmitOpts -> String with { Mut }
+pub fn generatePkgUnitLlvmWithEscapeAndCoro fns closures foreignDecls wasmDecls entryFn allFastFns allArities fnAbis closureAbis isChunked escapeFns coroEnabled coroPlan opts =
+  generatePkgUnitLlvmWithScope fns closures foreignDecls wasmDecls entryFn allFastFns allArities fnAbis closureAbis isChunked escapeFns coroEnabled coroPlan (@lrt.emptyLlvmLinkScopeL ()) opts
+
+pub fn generatePkgUnitLlvmWithAbi :
+  List @mir.MirFn -> List @mir.MirClosureFn -> List @mir.MirForeignDecl -> List @mir.MirWasmForeignDecl -> String ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableMap String @mir_parity.MirFnAbi -> MutableMap String @mir_parity.MirClosureAbi -> Bool ->
+  @lrt.LlvmEmitOpts -> String with { Mut }
+pub fn generatePkgUnitLlvmWithAbi fns closures foreignDecls wasmDecls entryFn allFastFns allArities fnAbis closureAbis isChunked opts =
+  generatePkgUnitLlvmWithEscapeAndCoro fns closures foreignDecls wasmDecls entryFn allFastFns allArities fnAbis closureAbis isChunked (@mutableMap.new ()) false (@mir_coro.emptyCoroPlan ()) opts
+
+pub fn generatePkgUnitLlvmWithBridges :
+  List @mir.MirFn -> List @mir.MirClosureFn -> List @mir.MirForeignDecl -> List @mir.MirWasmForeignDecl -> String ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> @lrt.LlvmEmitOpts -> String with { Mut }
+pub fn generatePkgUnitLlvmWithBridges fns closures foreignDecls wasmDecls entryFn allFastFns allArities opts =
+  let abiAn = @mir_parity.analyzeMirUnitAbi fns closures [] entryFn allFastFns true
+  generatePkgUnitLlvmWithAbi fns closures foreignDecls wasmDecls entryFn allFastFns allArities abiAn.fnAbis abiAn.closureAbis false opts
+
+pub fn generatePkgUnitLlvm :
+  List @mir.MirFn -> List @mir.MirClosureFn -> List @mir.MirForeignDecl -> String ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> @lrt.LlvmEmitOpts -> String with { Mut }
+pub fn generatePkgUnitLlvm fns closures foreignDecls entryFn allFastFns allArities opts =
+  generatePkgUnitLlvmWithBridges fns closures foreignDecls [] entryFn allFastFns allArities opts
+
+pub fn generateLlvmWithCoroPlan :
+  @mir.MirProgram -> @mir.MirOptMeta -> @mir_coro.CoroProgramPlan -> @lrt.LlvmEmitOpts -> String with { Mut }
+pub fn generateLlvmWithCoroPlan prog meta coroPlan opts =
+  let arities = @mutableMap.new ()
+  let _ = collectAllAritiesL prog.functions 0 arities
+  let (exFns, exClos) = buildCoroExcludedMapsL true coroPlan
+  let abiAn = @mir_parity.analyzeMirUnitAbiExcluding prog.functions prog.closures prog.exports prog.entryFn meta.fastFns false exFns exClos
+  let scope = @lrt.makeSingleLlvmLinkScopeL prog.exports prog.entryFn
+  generatePkgUnitLlvmWithScope prog.functions prog.closures prog.foreignDecls prog.wasmForeignDecls prog.entryFn meta.fastFns arities abiAn.fnAbis abiAn.closureAbis false meta.escapeFns true coroPlan scope opts
+
+pub fn generateLlvmWithMeta : @mir.MirProgram -> @mir.MirOptMeta -> @lrt.LlvmEmitOpts -> String with { Mut }
+pub fn generateLlvmWithMeta prog meta opts =
+  let arities = @mutableMap.new ()
+  let _ = collectAllAritiesL prog.functions 0 arities
+  let abiAn = @mir_parity.analyzeMirUnitAbi prog.functions prog.closures prog.exports prog.entryFn meta.fastFns false
+  let scope = @lrt.makeSingleLlvmLinkScopeL prog.exports prog.entryFn
+  generatePkgUnitLlvmWithScope prog.functions prog.closures prog.foreignDecls prog.wasmForeignDecls prog.entryFn meta.fastFns arities abiAn.fnAbis abiAn.closureAbis false meta.escapeFns false (@mir_coro.emptyCoroPlan ()) scope opts

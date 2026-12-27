@@ -6,6 +6,14 @@ fn liveWasiRunChecked prog args label =
   else
     (out, err)
 
+fn liveWasiTool : String -> String -> String with { Env }
+fn liveWasiTool envKey fallback =
+  let override = @str.trim (@env.getOr envKey "")
+  if @str.len override > 0 then override
+  else
+    let binDir = @str.trim (@env.getOr "TKY_LLVM_BIN_DIR" "")
+    if @str.len binDir > 0 then binDir ++ "/" ++ fallback else fallback
+
 fn liveWasiRunCheck : Unit -> Unit ! [IoError] with { Io, Fs, Env, Proc }
 fn liveWasiRunCheck () =
   let (pwdOut, _) = liveWasiRunChecked "pwd" ["-P"] "pwd -P"
@@ -31,29 +39,62 @@ fn liveWasiRunCheck () =
         let _ = @fs.writeFile (tmpDir ++ "/math/math.tky") "pub fn addMul : Int -> Int -> Int\npub fn addMul a b = (a + b) * 3\n"
         let _ = @fs.writeFile (tmpDir ++ "/app/tky.pkg") "is_main true\nimport {\n  \"wasm_selfhost_demo/math\" as @m\n}\n"
         let _ = @fs.writeFile (tmpDir ++ "/app/main.tky") "pub fn main () =\n  let v = @m.addMul 5 9\n  @io.println (\"WASM_SELFHOST=\" ++ @int.toString v)\n"
-        let outC = tmpDir ++ "/out.c"
-        let (_, wtErr) = liveWasiRunChecked "wasmtime" [
+        let outLl = tmpDir ++ "/out.ll"
+        let (_, wtErr) = liveWasiRunChecked (@env.getOr "TKY_WASMTIME" "wasmtime") [
           "run", "-W", "component-model=y,tail-call=y,simd=y,max-memory-size=4294967296,max-wasm-stack=16777216,async-stack-size=33554432",
           "--dir", tmpDir ++ "::/project", "--env", "TKY_STD_DIR=/project/empty_std",
-          wasmPath, "lang", "c", "emit", "/project", "/project/out.c"
-        ] "WASI lang c emit"
+          wasmPath, "lang", "llvm", "emit", "/project", "/project/out.ll"
+        ] "WASI lang llvm emit"
         let _ =
           if @str.contains wtErr "PERCEUS RC LEAK" then
             raise (IoError { message = wtErr })
-          else if not (@fs.exists outC) then
-            raise (IoError { message = "tky.wasm did not emit out.c" })
+          else if not (@fs.exists outLl) then
+            raise (IoError { message = "tky.wasm did not emit out.ll" })
           else ()
+        let (unameOut, _) = liveWasiRunChecked "uname" ["-s"] "uname -s"
+        let isDarwin = @str.trim unameOut == "Darwin"
+        let llvmAs = liveWasiTool "TKY_LLVM_AS" "llvm-as"
+        let llc = liveWasiTool "TKY_LLVM_LLC" "llc"
+        let outBc = tmpDir ++ "/out.bc"
+        let outObj = tmpDir ++ "/out.o"
+        let rtObj = tmpDir ++ "/rt.o"
         let binPath = tmpDir ++ "/wasm_selfhost_demo"
-        let configuredCc = @str.trim (@env.getOr "CC" "")
-        let ccBin = if configuredCc == "" then "clang" else configuredCc
-        let _ = liveWasiRunChecked ccBin [
-          "-std=c11", "-O2",
-          "-I", @env.getOr "TKY_RT_INCLUDE_DIR" (repoRoot ++ "/_build/bridges/include"),
-          outC,
-          @env.getOr "TKY_RT_LIB_PATH" (repoRoot ++ "/_build/bridges/lib/libtky_rt.a"),
-          "-lpthread", "-lm",
-          "-o", binPath
-        ] "clang emitted C"
+        let rtIn = @env.getOr "TKY_RT_LIB_PATH" (repoRoot ++ "/_build/bridges/lib/libtky_rt.bc")
+        let _ = liveWasiRunChecked llvmAs ["-o", outBc, outLl] "llvm-as emitted IR"
+        let _ =
+          if isDarwin then
+            let _ = liveWasiRunChecked llc ["-filetype=obj", "-O0", "-o", outObj, outBc] "llc emitted bc"
+            let _ = liveWasiRunChecked llc ["-filetype=obj", "-O0", "-o", rtObj, rtIn] "llc runtime bc"
+            let sdk = @str.trim (@env.getOr "TKY_APPLE_SDK" "")
+            let minVer = @str.trim (@env.getOr "TKY_MACOS_MIN_VER" "14.0")
+            let (archOut, _) = liveWasiRunChecked "uname" ["-m"] "uname -m"
+            let arch = if @str.trim archOut == "arm64" then "arm64" else "x86_64"
+            let ld64 = liveWasiTool "TKY_LD64_LLD" "ld64.lld"
+            let ldArgs =
+              if @str.len sdk > 0 then
+                ["-arch", arch, "-platform_version", "macos", minVer, minVer, "-dynamic", "-syslibroot", sdk, "-L" ++ sdk ++ "/usr/lib", outObj, rtObj, sdk ++ "/usr/lib/libSystem.tbd", "-o", binPath]
+              else
+                ["-arch", arch, "-platform_version", "macos", minVer, minVer, "-dynamic", outObj, rtObj, "-lSystem", "-o", binPath]
+            liveWasiRunChecked ld64 ldArgs "ld64.lld selfhost"
+          else
+            let _ = liveWasiRunChecked llc ["-filetype=obj", "-O0", "-relocation-model=pic", "-o", outObj, outBc] "llc emitted bc"
+            let _ = liveWasiRunChecked llc ["-filetype=obj", "-O0", "-relocation-model=pic", "-o", rtObj, rtIn] "llc runtime bc"
+            let ldLld = liveWasiTool "TKY_LD_LLD" "ld.lld"
+            let glibc = @str.trim (@env.getOr "TKY_LINUX_GLIBC_LIB_DIR" "")
+            let crt = @str.trim (@env.getOr "TKY_LINUX_CRT_DIR" "")
+            let gccLib = @str.trim (@env.getOr "TKY_LINUX_GCC_LIB_DIR" "")
+            let dynL = @str.trim (@env.getOr "TKY_LINUX_DYNAMIC_LINKER" "/lib64/ld-linux-x86-64.so.2")
+            let (archOut, _) = liveWasiRunChecked "uname" ["-m"] "uname -m"
+            let emul = if @str.trim archOut == "aarch64" then "aarch64linux" else "elf_x86_64"
+            liveWasiRunChecked ldLld [
+              "-m", emul, "-z", "noexecstack", "--eh-frame-hdr", "-pie", "--dynamic-linker", dynL,
+              "-L" ++ glibc, "-L" ++ gccLib, "-L" ++ crt, "-rpath", glibc ++ ":" ++ gccLib,
+              glibc ++ "/Scrt1.o", glibc ++ "/crti.o", crt ++ "/crtbeginS.o",
+              outObj, rtObj,
+              "--as-needed", "-lpthread", "-lm", "-ldl", "-lgcc_s", "-lgcc", "-lc", "--no-as-needed",
+              crt ++ "/crtendS.o", glibc ++ "/crtn.o",
+              "-o", binPath
+            ] "ld.lld selfhost"
         let (runOut, runErr) = liveWasiRunChecked binPath [] "run wasm_selfhost_demo"
         if not (@str.contains runOut "WASM_SELFHOST=42") then
           raise (IoError { message = ("unexpected run output: " ++ runOut ++ "\n" ++ runErr) })
@@ -67,7 +108,7 @@ fn liveWasiRunCheck () =
           raise (IoError { message = message })
     let _ = @fs.removeAll tmpDir
     if ok then
-      @io.println "PASS: tky.wasm compiled & executed multi-package project via Wasmtime with guest RC checks"
+      @io.println "PASS: tky.wasm compiled & executed multi-package project via Wasmtime with pure LLVM"
     else
       raise (IoError { message = "test_wasm_selfhost failed" })
 

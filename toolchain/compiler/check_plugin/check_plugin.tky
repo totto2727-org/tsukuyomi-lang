@@ -289,7 +289,7 @@ fn readCachedEntrySymbol metaPath expectedSha =
     else
       ""
 
-fn compilePluginToWasm : String -> String -> String -> String -> Result (String, Int) String ! [IoError] with { Fs, Env, Async }
+fn compilePluginToWasm : String -> String -> String -> String -> Result (String, Int) String ! [IoError] with { Fs, Env, Proc, Async }
 fn compilePluginToWasm pluginDir stageDir outWasmPath compilerVersion =
   let _ = compilerVersion
   @mut.withLocalMut (\() ->
@@ -302,20 +302,69 @@ fn compilePluginToWasm pluginDir stageDir outWasmPath compilerVersion =
         Err ("plugin sandbox rejected MIR: " ++ joinStrings mirCheck.violations "; ")
       else
         let _ = @fs.mkdirAll stageDir
-        let compBuf = @wgen.encodeCmLibraryComponent mirProg (@mir.emptyOptMeta ()) checked true
-        let stagedWasm = cpJoinPathIo stageDir "plugin.wasm"
-        let _ = @fs.writeBuffer stagedWasm compBuf
-        let wasmBytes = readPluginFile stagedWasm 33554432
-        let binCheck = validateWasmSandbox wasmBytes
-        if not binCheck.ok then
-          Err ("plugin sandbox rejected component binary: " ++ joinStrings binCheck.violations "; ")
+        let (cmIr, cmExports) = @wglue.emitCmLibraryExportsIr mirProg checked
+        let opts = @lrt.LlvmEmitOpts { release = true, optSize = true, sharedHelpers = false, triple = "wasm32-unknown-unknown" }
+        let modIr = @lgen.generateLlvmWithCoroPlan mirProg (@mir.emptyOptMeta ()) (@mir_coro.emptyCoroPlan ()) opts
+        let modLl = cpJoinPathIo stageDir "plugin.ll"
+        let cmLl = cpJoinPathIo stageDir "cm_exports.ll"
+        let modBc = cpJoinPathIo stageDir "plugin.bc"
+        let cmBc = cpJoinPathIo stageDir "cm_exports.bc"
+        let coreWasm = cpJoinPathIo stageDir "plugin_core.wasm"
+        let _ = @fs.writeFile modLl modIr
+        let _ = @fs.writeFile cmLl cmIr
+        let binDir = @str.trim (@env.getOr "TKY_LLVM_BIN_DIR" "")
+        let llvmAs = if @str.len binDir > 0 then binDir ++ "/llvm-as" else "llvm-as"
+        let optBin = if @str.len binDir > 0 then binDir ++ "/opt" else "opt"
+        let wasmLd = if @str.len binDir > 0 then binDir ++ "/wasm-ld" else "wasm-ld"
+        let (rc1, _, e1) = @proc.capture llvmAs ["-o", modBc, modLl]
+        if rc1 != 0 then Err ("llvm-as plugin failed: " ++ e1)
         else
-          let _ = @fs.writeFile outWasmPath wasmBytes
-          Ok (binCheck.entrySymbol, @str.len wasmBytes)
+          let (rc2, _, e2) = @proc.capture llvmAs ["-o", cmBc, cmLl]
+          if rc2 != 0 then Err ("llvm-as cm_exports failed: " ++ e2)
+          else
+            let modOptBc = cpJoinPathIo stageDir "plugin_opt.bc"
+            let cmOptBc = cpJoinPathIo stageDir "cm_exports_opt.bc"
+            let (rc3, _, e3) = @proc.capture optBin ["-passes=default<O2>", "--thinlto-bc", "-mtriple=wasm32-unknown-unknown", "-o", modOptBc, modBc]
+            if rc3 != 0 then Err ("opt plugin failed: " ++ e3)
+            else
+              let (rc4, _, e4) = @proc.capture optBin ["-passes=default<O2>", "--thinlto-bc", "-mtriple=wasm32-unknown-unknown", "-o", cmOptBc, cmBc]
+              if rc4 != 0 then Err ("opt cm_exports failed: " ++ e4)
+              else
+                let rtBcRaw = @str.trim (@env.getOr "TKY_LLVM_WASM_RT_BC" "")
+                let rtBc =
+                  if @str.len rtBcRaw > 0 then rtBcRaw
+                  else
+                    let nd = @str.trim (@env.getOr "TKY_NATIVE_LIB_DIR" "")
+                    let c1 = if @str.len nd > 0 then nd ++ "/libtky_rt_wasm32.bc" else ""
+                    if @str.len c1 > 0 && @fs.exists c1 then c1
+                    else ""
+                let args = @mutableArray.fromList ["--no-entry", "--gc-sections", "--lto-O2", "-O2", "--strip-debug", "--mllvm=-mattr=+tail-call,+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext"]
+                let _ = @list.fold (\_ ex ->
+                  let _ = @mutableArray.push args ("--export-if-defined=" ++ ex)
+                  ()) () cmExports
+                let _ = @mutableArray.push args modOptBc
+                let _ = @mutableArray.push args cmOptBc
+                let _ = if @str.len rtBc > 0 then @mutableArray.push args rtBc else ()
+                let _ = @mutableArray.push args "-o"
+                let _ = @mutableArray.push args coreWasm
+                let (rc5, _, e5) = @proc.capture wasmLd (@mutableArray.toList args)
+                if rc5 != 0 then Err ("wasm-ld plugin failed: " ++ e5)
+                else
+                  let coreBuf = @mutableBuffer.fromString (@fs.readFile coreWasm)
+                  let compBuf = @wglue.wrapCmLibraryComponent mirProg checked true coreBuf
+                  let stagedWasm = cpJoinPathIo stageDir "plugin.wasm"
+                  let _ = @fs.writeBuffer stagedWasm compBuf
+                  let wasmBytes = readPluginFile stagedWasm 33554432
+                  let binCheck = validateWasmSandbox wasmBytes
+                  if not binCheck.ok then
+                    Err ("plugin sandbox rejected component binary: " ++ joinStrings binCheck.violations "; ")
+                  else
+                    let _ = @fs.writeFile outWasmPath wasmBytes
+                    Ok (binCheck.entrySymbol, @str.len wasmBytes)
     ) |> catch
       | IoError { message } -> Err ("plugin compile failed: " ++ message))
 
-pub fn preparePlugin : String -> PluginDecl -> String -> Result PreparedPlugin String ! [IoError] with { Fs, Env, Clock, Async }
+pub fn preparePlugin : String -> PluginDecl -> String -> Result PreparedPlugin String ! [IoError] with { Fs, Env, Proc, Clock, Async }
 pub fn preparePlugin workspaceRoot decl compilerVersion =
   let raw = decl.rawPath
   let rel = if @str.startsWith raw "./" then @str.sliceClamped raw 2 (@str.len raw) else raw
@@ -329,7 +378,7 @@ pub fn preparePlugin workspaceRoot decl compilerVersion =
   else
     prepareLocalPlugin workspaceRoot decl compilerVersion
 
-fn prepareLocalPlugin : String -> PluginDecl -> String -> Result PreparedPlugin String ! [IoError] with { Fs, Env, Clock, Async }
+fn prepareLocalPlugin : String -> PluginDecl -> String -> Result PreparedPlugin String ! [IoError] with { Fs, Env, Proc, Clock, Async }
 fn prepareLocalPlugin workspaceRoot decl compilerVersion =
   match decl.kind with
     | PluginPrebuiltWasm ->
@@ -374,7 +423,7 @@ fn onlyStdImports imports i =
     let imp = @array.at imports i
     @str.startsWith imp.path "std/" && onlyStdImports imports (i + 1)
 
-fn buildSourcePlugin : PluginDecl -> String -> String -> String -> String -> Option (String, String) -> Result (String, Int) String ! [IoError] with { Fs, Env, Async }
+fn buildSourcePlugin : PluginDecl -> String -> String -> String -> String -> Option (String, String) -> Result (String, Int) String ! [IoError] with { Fs, Env, Proc, Async }
 fn buildSourcePlugin decl stageBase digest wasmPath compilerVersion source =
   match source with
     | None -> compilePluginToWasm decl.resolvedPath (cpJoinPathIo stageBase digest) wasmPath compilerVersion
@@ -393,7 +442,7 @@ fn buildSourcePlugin decl stageBase digest wasmPath compilerVersion source =
       let _ = @fs.removeAll dir
       result
 
-fn prepareSourcePlugin : String -> PluginDecl -> String -> String -> Option (String, String) -> Result PreparedPlugin String ! [IoError] with { Fs, Env, Clock, Async }
+fn prepareSourcePlugin : String -> PluginDecl -> String -> String -> Option (String, String) -> Result PreparedPlugin String ! [IoError] with { Fs, Env, Proc, Clock, Async }
 fn prepareSourcePlugin workspaceRoot decl compilerVersion digest source =
   let globalCacheRoot = @cache.resolveGlobalCacheRoot workspaceRoot
   let cacheDir = cpJoinPathIo globalCacheRoot "v2/plugins-cm"

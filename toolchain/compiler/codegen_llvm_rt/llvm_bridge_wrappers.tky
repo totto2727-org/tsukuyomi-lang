@@ -1,0 +1,560 @@
+-- Inline LLVM IR bridge wrappers for crypto, compression, and raw byte views
+-- (@codegen_llvm_rt). Every SSA value and basic block label uses a monotonic
+-- per-function counter so repeated calls and x86_64-linux ABI lowering never collide.
+
+record BridgeIrGen {
+  out : MutableBuffer,
+  nextId : Ref
+}
+
+fn newBridgeIrGen : MutableBuffer -> BridgeIrGen with { Mut }
+fn newBridgeIrGen out = BridgeIrGen { out = out, nextId = @ref.new 0 }
+
+fn bgReg : BridgeIrGen -> String -> String with { Mut }
+fn bgReg g pfx = "%" ++ pfx ++ "_" ++ @int.toString (@ref.inc g.nextId)
+
+fn bgBlk : BridgeIrGen -> String -> String with { Mut }
+fn bgBlk g pfx = pfx ++ "_" ++ @int.toString (@ref.inc g.nextId)
+
+fn emitBridgeAllocDeclsOnceL : MutableBuffer -> MutableMap String Int -> String -> Unit with { Mut }
+fn emitBridgeAllocDeclsOnceL defsBuf extDecls szTy =
+  if @mutableMap.has extDecls "__bridge_alloc" then ()
+  else
+    let _ = @mutableMap.set extDecls "__bridge_alloc" 1
+    let _ = wlL defsBuf ("declare ptr @malloc(" ++ szTy ++ " noundef) nounwind")
+    let _ = wlL defsBuf "declare void @free(ptr noundef) nounwind"
+    wlL defsBuf "declare void @abort() cold noreturn"
+
+fn emitBridgeCryptoBytesDeclOnceL : MutableBuffer -> MutableMap String Int -> String -> Unit with { Mut }
+fn emitBridgeCryptoBytesDeclOnceL defsBuf extDecls szTy =
+  if @mutableMap.has extDecls "__bridge_crypto_bytes_decl" then ()
+  else
+    let _ = @mutableMap.set extDecls "__bridge_crypto_bytes_decl" 1
+    wlL defsBuf ("declare " ++ szTy ++ " @tky_crypto_bytes(i64 noundef, ptr noundef, " ++ szTy ++ " noundef, ptr noundef, " ++ szTy ++ " noundef, ptr noundef, " ++ szTy ++ " noundef, i64 noundef, ptr noundef, " ++ szTy ++ " noundef) nounwind")
+
+fn emitBridgeCompressRawDeclOnceL : MutableBuffer -> MutableMap String Int -> String -> Unit with { Mut }
+fn emitBridgeCompressRawDeclOnceL defsBuf extDecls szTy =
+  if @mutableMap.has extDecls "__bridge_compress_raw_decl" then ()
+  else
+    let _ = @mutableMap.set extDecls "__bridge_compress_raw_decl" 1
+    let _ = wlL defsBuf ("declare i32 @tky_compress_dispatch_raw(i64 noundef, ptr noundef, " ++ szTy ++ " noundef, i64 noundef, ptr noundef, ptr noundef) nounwind")
+    wlL defsBuf ("declare void @tky_compress_free(ptr noundef, " ++ szTy ++ " noundef) nounwind")
+
+fn emitRawBytesViewOnceL : MutableBuffer -> MutableMap String Int -> LlvmTargetAbi -> Unit with { Mut }
+fn emitRawBytesViewOnceL defsBuf extDecls a =
+  if @mutableMap.has extDecls "__bridge_raw_bytes_view" then ()
+  else
+    let _ = @mutableMap.set extDecls "__bridge_raw_bytes_view" 1
+    let g = newBridgeIrGen defsBuf
+    let szTy = abiSizeTy a
+    let al = abiPtrAlign a
+    let sd = abiStrDataOffset a
+    let dataOff = abiVecDataOffset a
+    let bEntry = bgBlk g "entry"
+    let bLoop = bgBlk g "loop"
+    let bChkPtr = bgBlk g "chk_ptr"
+    let bChkKind = bgBlk g "chk_kind"
+    let bKStr = bgBlk g "k_str"
+    let bKBuf = bgBlk g "k_buf"
+    let bKBufOk = bgBlk g "k_buf_ok"
+    let bKRec = bgBlk g "k_rec"
+    let bRecNext = bgBlk g "rec_next"
+    let bEmpty = bgBlk g "empty"
+    let rD = bgReg g "d"
+    let rD1 = bgReg g "d1"
+    let rCur = bgReg g "cur"
+    let rNxt = bgReg g "nxt"
+    let rT64 = bgReg g "t64"
+    let rTag = bgReg g "tag"
+    let rIsObj = bgReg g "isobj"
+    let rP64 = bgReg g "p64"
+    let rObj = bgReg g "obj"
+    let rNn = bgReg g "nn"
+    let rKp = bgReg g "kp"
+    let rKind = bgReg g "kind"
+    let rSp = bgReg g "sp"
+    let rSlp = bgReg g "slp"
+    let rSl = bgReg g "sl"
+    let rBdp = bgReg g "bdp"
+    let rBd = bgReg g "bd"
+    let rBnn = bgReg g "bnn"
+    let rBlp = bgReg g "blp"
+    let rBl = bgReg g "bl"
+    let rRlp = bgReg g "rlp"
+    let rRl = bgReg g "rl"
+    let rRnz = bgReg g "rnz"
+    let rFp = bgReg g "fp"
+    let rCont = bgReg g "cont"
+    let pcast =
+      if szTy == "i64" then "  " ++ rObj ++ " = inttoptr i64 " ++ rP64 ++ " to ptr"
+      else
+        let rP32 = bgReg g "p32"
+        "  " ++ rP32 ++ " = trunc i64 " ++ rP64 ++ " to i32\n  " ++ rObj ++ " = inttoptr i32 " ++ rP32 ++ " to ptr"
+    let _ = wlL g.out "@__tky_empty_cstr = private unnamed_addr constant [1 x i8] zeroinitializer, align 1"
+    let _ = wlL g.out "define internal fastcc void @__tky_raw_bytes_view([2 x i64] %v, ptr noundef %out_ptr, ptr noundef %out_len) local_unnamed_addr nounwind {"
+    let _ = wlL g.out (bEntry ++ ":\n  br label %" ++ bLoop ++ "\n" ++ bLoop ++ ":\n  " ++ rD ++ " = phi i32 [ 0, %" ++ bEntry ++ " ], [ " ++ rD1 ++ ", %" ++ bRecNext ++ " ]\n  " ++ rCur ++ " = phi [2 x i64] [ %v, %" ++ bEntry ++ " ], [ " ++ rNxt ++ ", %" ++ bRecNext ++ " ]")
+    let _ = wlL g.out ("  " ++ rT64 ++ " = extractvalue [2 x i64] " ++ rCur ++ ", 0\n  " ++ rTag ++ " = trunc i64 " ++ rT64 ++ " to i32\n  " ++ rIsObj ++ " = icmp eq i32 " ++ rTag ++ ", 3\n  br i1 " ++ rIsObj ++ ", label %" ++ bChkPtr ++ ", label %" ++ bEmpty)
+    let _ = wlL g.out (bChkPtr ++ ":\n  " ++ rP64 ++ " = extractvalue [2 x i64] " ++ rCur ++ ", 1\n" ++ pcast ++ "\n  " ++ rNn ++ " = icmp ne ptr " ++ rObj ++ ", null\n  br i1 " ++ rNn ++ ", label %" ++ bChkKind ++ ", label %" ++ bEmpty)
+    let _ = wlL g.out (bChkKind ++ ":\n  " ++ rKp ++ " = getelementptr inbounds i8, ptr " ++ rObj ++ ", i64 8\n  " ++ rKind ++ " = load i32, ptr " ++ rKp ++ ", align 4\n  switch i32 " ++ rKind ++ ", label %" ++ bEmpty ++ " [ i32 1, label %" ++ bKStr ++ " i32 25, label %" ++ bKBuf ++ " i32 2, label %" ++ bKRec ++ " ]")
+    let _ = wlL g.out (bKStr ++ ":\n  " ++ rSp ++ " = getelementptr inbounds i8, ptr " ++ rObj ++ ", i64 " ++ sd ++ "\n  " ++ rSlp ++ " = getelementptr inbounds i8, ptr " ++ rObj ++ ", i64 24\n  " ++ rSl ++ " = load " ++ szTy ++ ", ptr " ++ rSlp ++ ", align " ++ al ++ "\n  store ptr " ++ rSp ++ ", ptr %out_ptr, align " ++ al ++ "\n  store " ++ szTy ++ " " ++ rSl ++ ", ptr %out_len, align " ++ al ++ "\n  ret void")
+    let _ = wlL g.out (bKBuf ++ ":\n  " ++ rBdp ++ " = getelementptr inbounds i8, ptr " ++ rObj ++ ", i64 " ++ dataOff ++ "\n  " ++ rBd ++ " = load ptr, ptr " ++ rBdp ++ ", align " ++ al ++ "\n  " ++ rBnn ++ " = icmp ne ptr " ++ rBd ++ ", null\n  br i1 " ++ rBnn ++ ", label %" ++ bKBufOk ++ ", label %" ++ bEmpty)
+    let _ = wlL g.out (bKBufOk ++ ":\n  " ++ rBlp ++ " = getelementptr inbounds i8, ptr " ++ rObj ++ ", i64 24\n  " ++ rBl ++ " = load " ++ szTy ++ ", ptr " ++ rBlp ++ ", align " ++ al ++ "\n  store ptr " ++ rBd ++ ", ptr %out_ptr, align " ++ al ++ "\n  store " ++ szTy ++ " " ++ rBl ++ ", ptr %out_len, align " ++ al ++ "\n  ret void")
+    let _ = wlL g.out (bKRec ++ ":\n  " ++ rRlp ++ " = getelementptr inbounds i8, ptr " ++ rObj ++ ", i64 24\n  " ++ rRl ++ " = load i32, ptr " ++ rRlp ++ ", align 4\n  " ++ rRnz ++ " = icmp uge i32 " ++ rRl ++ ", 1\n  br i1 " ++ rRnz ++ ", label %" ++ bRecNext ++ ", label %" ++ bEmpty ++ "\n" ++ bRecNext ++ ":\n  " ++ rFp ++ " = getelementptr inbounds i8, ptr " ++ rObj ++ ", i64 32\n  " ++ rNxt ++ " = load [2 x i64], ptr " ++ rFp ++ ", align 8\n  " ++ rD1 ++ " = add nuw i32 " ++ rD ++ ", 1\n  " ++ rCont ++ " = icmp ult i32 " ++ rD1 ++ ", 8\n  br i1 " ++ rCont ++ ", label %" ++ bLoop ++ ", label %" ++ bEmpty)
+    let _ = wlL g.out (bEmpty ++ ":\n  store ptr @__tky_empty_cstr, ptr %out_ptr, align " ++ al ++ "\n  store " ++ szTy ++ " 0, ptr %out_len, align " ++ al ++ "\n  ret void")
+    wlL g.out "}\n"
+
+fn emitConvertCretToValBuf : BridgeIrGen -> LlvmTargetAbi -> String -> String with { Mut }
+fn emitConvertCretToValBuf g a raw =
+  let dst = bgReg g "val"
+  let d0 = bgReg g "val0"
+  let d1 = bgReg g "val1"
+  let dp = bgReg g "valp"
+  let rawTy =
+    match a with
+      | AbiX8664Linux -> "{ i64, i64 }"
+      | _ -> "[2 x i64]"
+  let _ = wlL g.out ("  " ++ d0 ++ " = extractvalue " ++ rawTy ++ " " ++ raw ++ ", 0\n  " ++ d1 ++ " = extractvalue " ++ rawTy ++ " " ++ raw ++ ", 1\n  " ++ dp ++ " = insertvalue [2 x i64] poison, i64 " ++ d0 ++ ", 0\n  " ++ dst ++ " = insertvalue [2 x i64] " ++ dp ++ ", i64 " ++ d1 ++ ", 1")
+  dst
+
+fn emitCallStrNewBuf : BridgeIrGen -> LlvmTargetAbi -> String -> String -> String -> String with { Mut }
+fn emitCallStrNewBuf g a ptrVar lenVar sretSlot =
+  let szTy = abiSizeTy a
+  match a with
+    | AbiX8664Linux ->
+      let r = bgReg g "str_r"
+      let _ = wlL g.out ("  " ++ r ++ " = call { i64, i64 } @tky_str_new(ptr noundef " ++ ptrVar ++ ", i64 noundef " ++ lenVar ++ ")")
+      emitConvertCretToValBuf g a r
+    | AbiWasm32 ->
+      let dst = bgReg g "str"
+      let _ = wlL g.out ("  call void @tky_str_new(ptr sret([2 x i64]) align 8 " ++ sretSlot ++ ", ptr noundef " ++ ptrVar ++ ", i32 noundef " ++ lenVar ++ ")")
+      let _ = wlL g.out ("  " ++ dst ++ " = load [2 x i64], ptr " ++ sretSlot ++ ", align 8")
+      dst
+    | _ ->
+      let dst = bgReg g "str"
+      let _ = wlL g.out ("  " ++ dst ++ " = call [2 x i64] @tky_str_new(ptr noundef " ++ ptrVar ++ ", " ++ szTy ++ " noundef " ++ lenVar ++ ")")
+      dst
+
+fn emitCallBoxNewBuf : BridgeIrGen -> LlvmTargetAbi -> String -> String -> String -> String -> String with { Mut }
+fn emitCallBoxNewBuf g a kindStr lenStr fieldsPtr sretSlot =
+  match a with
+    | AbiX8664Linux ->
+      let r = bgReg g "box_r"
+      let _ = wlL g.out ("  " ++ r ++ " = call { i64, i64 } @tky_box_new(i32 noundef " ++ kindStr ++ ", i32 noundef 0, i32 noundef " ++ lenStr ++ ", ptr noundef " ++ fieldsPtr ++ ")")
+      emitConvertCretToValBuf g a r
+    | AbiWasm32 ->
+      let dst = bgReg g "box"
+      let _ = wlL g.out ("  call void @tky_box_new(ptr sret([2 x i64]) align 8 " ++ sretSlot ++ ", i32 noundef " ++ kindStr ++ ", i32 noundef 0, i32 noundef " ++ lenStr ++ ", ptr noundef " ++ fieldsPtr ++ ")")
+      let _ = wlL g.out ("  " ++ dst ++ " = load [2 x i64], ptr " ++ sretSlot ++ ", align 8")
+      dst
+    | _ ->
+      let dst = bgReg g "box"
+      let _ = wlL g.out ("  " ++ dst ++ " = call [2 x i64] @tky_box_new(i32 noundef " ++ kindStr ++ ", i32 noundef 0, i32 noundef " ++ lenStr ++ ", ptr noundef " ++ fieldsPtr ++ ")")
+      dst
+
+fn emitCallArrLenCrypto : BridgeIrGen -> LlvmTargetAbi -> String -> String -> String with { Mut }
+fn emitCallArrLenCrypto g a av bv0 =
+  let al = bgReg g "al"
+  let _ =
+    match a with
+      | AbiX8664Linux ->
+        let xe0 = bgReg g "xe0"
+        let xe1 = bgReg g "xe1"
+        wlL g.out ("  " ++ xe0 ++ " = extractvalue [2 x i64] " ++ av ++ ", 0\n  " ++ xe1 ++ " = extractvalue [2 x i64] " ++ av ++ ", 1\n  " ++ al ++ " = call i64 @tky_array_len(i64 " ++ xe0 ++ ", i64 " ++ xe1 ++ ")")
+      | AbiWasm32 ->
+        wlL g.out ("  store [2 x i64] " ++ av ++ ", ptr " ++ bv0 ++ ", align 8\n  " ++ al ++ " = call i64 @tky_array_len(ptr byval([2 x i64]) align 8 " ++ bv0 ++ ")")
+      | _ ->
+        wlL g.out ("  " ++ al ++ " = call i64 @tky_array_len([2 x i64] " ++ av ++ ")")
+  al
+
+fn emitCallArrGetCrypto : BridgeIrGen -> LlvmTargetAbi -> String -> String -> String -> String -> String with { Mut }
+fn emitCallArrGetCrypto g a av ji bv0 sretSlot =
+  let gv = bgReg g "gv"
+  let ev = bgReg g "ev"
+  let _ =
+    match a with
+      | AbiX8664Linux ->
+        let ge0 = bgReg g "ge0"
+        let ge1 = bgReg g "ge1"
+        wlL g.out ("  " ++ ge0 ++ " = extractvalue [2 x i64] " ++ av ++ ", 0\n  " ++ ge1 ++ " = extractvalue [2 x i64] " ++ av ++ ", 1\n  " ++ gv ++ " = call { i64, i64 } @tky_array_get(i64 " ++ ge0 ++ ", i64 " ++ ge1 ++ ", i64 noundef " ++ ji ++ ")\n  " ++ ev ++ " = extractvalue { i64, i64 } " ++ gv ++ ", 1")
+      | AbiWasm32 ->
+        wlL g.out ("  store [2 x i64] " ++ av ++ ", ptr " ++ bv0 ++ ", align 8\n  call void @tky_array_get(ptr sret([2 x i64]) align 8 " ++ sretSlot ++ ", ptr byval([2 x i64]) align 8 " ++ bv0 ++ ", i64 noundef " ++ ji ++ ")\n  " ++ gv ++ " = load [2 x i64], ptr " ++ sretSlot ++ ", align 8\n  " ++ ev ++ " = extractvalue [2 x i64] " ++ gv ++ ", 1")
+      | _ ->
+        wlL g.out ("  " ++ gv ++ " = call [2 x i64] @tky_array_get([2 x i64] " ++ av ++ ", i64 noundef " ++ ji ++ ")\n  " ++ ev ++ " = extractvalue [2 x i64] " ++ gv ++ ", 1")
+  ev
+
+fn emitCallArrPushBuf : BridgeIrGen -> LlvmTargetAbi -> String -> String -> String -> String -> String -> String with { Mut }
+fn emitCallArrPushBuf g a arr item bv0 bv1 sretSlot =
+  match a with
+    | AbiX8664Linux ->
+      let pa0 = bgReg g "pa0"
+      let pa1 = bgReg g "pa1"
+      let pi0 = bgReg g "pi0"
+      let pi1 = bgReg g "pi1"
+      let dstR = bgReg g "push_r"
+      let _ = wlL g.out ("  " ++ pa0 ++ " = extractvalue [2 x i64] " ++ arr ++ ", 0\n  " ++ pa1 ++ " = extractvalue [2 x i64] " ++ arr ++ ", 1\n  " ++ pi0 ++ " = extractvalue [2 x i64] " ++ item ++ ", 0\n  " ++ pi1 ++ " = extractvalue [2 x i64] " ++ item ++ ", 1\n  " ++ dstR ++ " = call { i64, i64 } @tky_array_push(i64 " ++ pa0 ++ ", i64 " ++ pa1 ++ ", i64 " ++ pi0 ++ ", i64 " ++ pi1 ++ ")")
+      emitConvertCretToValBuf g a dstR
+    | AbiWasm32 ->
+      let dst = bgReg g "push"
+      let _ = wlL g.out ("  store [2 x i64] " ++ arr ++ ", ptr " ++ bv0 ++ ", align 8\n  store [2 x i64] " ++ item ++ ", ptr " ++ bv1 ++ ", align 8\n  call void @tky_array_push(ptr sret([2 x i64]) align 8 " ++ sretSlot ++ ", ptr byval([2 x i64]) align 8 " ++ bv0 ++ ", ptr byval([2 x i64]) align 8 " ++ bv1 ++ ")\n  " ++ dst ++ " = load [2 x i64], ptr " ++ sretSlot ++ ", align 8")
+      dst
+    | _ ->
+      let dst = bgReg g "push"
+      let _ = wlL g.out ("  " ++ dst ++ " = call [2 x i64] @tky_array_push([2 x i64] " ++ arr ++ ", [2 x i64] " ++ item ++ ")")
+      dst
+
+fn emitRetValBuf : BridgeIrGen -> LlvmTargetAbi -> String -> Unit with { Mut }
+fn emitRetValBuf g a val =
+  match a with
+    | AbiX8664Linux ->
+      let r0 = bgReg g "r0"
+      let r1 = bgReg g "r1"
+      let rr0 = bgReg g "rr0"
+      let rr = bgReg g "rr"
+      wlL g.out ("  " ++ r0 ++ " = extractvalue [2 x i64] " ++ val ++ ", 0\n  " ++ r1 ++ " = extractvalue [2 x i64] " ++ val ++ ", 1\n  " ++ rr0 ++ " = insertvalue { i64, i64 } poison, i64 " ++ r0 ++ ", 0\n  " ++ rr ++ " = insertvalue { i64, i64 } " ++ rr0 ++ ", i64 " ++ r1 ++ ", 1\n  ret { i64, i64 } " ++ rr)
+    | _ -> wlL g.out ("  ret [2 x i64] " ++ val)
+
+pub fn emitCryptoDispatchRawL : MutableBuffer -> MutableMap String Int -> LlvmTargetAbi -> Unit with { Mut }
+pub fn emitCryptoDispatchRawL defsBuf extDecls a =
+  let g = newBridgeIrGen defsBuf
+  let vRet = if isWasm32Abi a then "[2 x i64]" else abiValRetCTy a
+  let szTy = abiSizeTy a
+  let al = abiPtrAlign a
+  let _ = emitBridgeCryptoBytesDeclOnceL defsBuf extDecls szTy
+  let _ = emitBridgeAllocDeclsOnceL defsBuf extDecls szTy
+  let _ = emitRawBytesViewOnceL defsBuf extDecls a
+  let bEntry = bgBlk g "entry"
+  let bRun = bgBlk g "run"
+  let bOom = bgBlk g "oom"
+  let bOk = bgBlk g "ok"
+  let rP0p = bgReg g "p0p"
+  let rP1p = bgReg g "p1p"
+  let rP2p = bgReg g "p2p"
+  let rL0p = bgReg g "l0p"
+  let rL1p = bgReg g "l1p"
+  let rL2p = bgReg g "l2p"
+  let rF0 = bgReg g "f0"
+  let rSret = bgReg g "sret"
+  let rIs9 = bgReg g "is9"
+  let rIs13 = bgReg g "is13"
+  let rC1 = bgReg g "c1"
+  let rCap = bgReg g "cap"
+  let rOut = bgReg g "out"
+  let rOkm = bgReg g "okm"
+  let rP0 = bgReg g "p0"
+  let rL0 = bgReg g "l0"
+  let rP1 = bgReg g "p1"
+  let rL1 = bgReg g "l1"
+  let rP2 = bgReg g "p2"
+  let rL2 = bgReg g "l2"
+  let rRlen = bgReg g "rlen"
+  let rBad = bgReg g "bad"
+  let _ =
+    match a with
+      | AbiX8664Linux -> wlL g.out ("define internal " ++ vRet ++ " @tky_crypto_dispatch_raw(i64 noundef %op, i64 %a0_lo, i64 %a0_hi, i64 %a1_lo, i64 %a1_hi, ptr byval([2 x i64]) align 8 %a2_ptr, i64 noundef %n) local_unnamed_addr nounwind {")
+      | _ -> wlL g.out ("define internal " ++ vRet ++ " @tky_crypto_dispatch_raw(i64 noundef %op, [2 x i64] %a0_in, [2 x i64] %a1_in, [2 x i64] %a2_in, i64 noundef %n) local_unnamed_addr nounwind {")
+  let _ = wlL g.out (bEntry ++ ":\n  " ++ rP0p ++ " = alloca ptr, align " ++ al ++ "\n  " ++ rP1p ++ " = alloca ptr, align " ++ al ++ "\n  " ++ rP2p ++ " = alloca ptr, align " ++ al ++ "\n  " ++ rL0p ++ " = alloca " ++ szTy ++ ", align " ++ al ++ "\n  " ++ rL1p ++ " = alloca " ++ szTy ++ ", align " ++ al ++ "\n  " ++ rL2p ++ " = alloca " ++ szTy ++ ", align " ++ al ++ "\n  " ++ rF0 ++ " = alloca [2 x i64], align 8")
+  let _ = if isWasm32Abi a then wlL g.out ("  " ++ rSret ++ " = alloca [2 x i64], align 8") else ()
+  let (rA0, rA1, rA2) =
+    match a with
+      | AbiX8664Linux ->
+        let t0 = bgReg g "a0_0"
+        let a0 = bgReg g "a0"
+        let t1 = bgReg g "a1_0"
+        let a1 = bgReg g "a1"
+        let a2 = bgReg g "a2"
+        let _ = wlL g.out ("  " ++ t0 ++ " = insertvalue [2 x i64] poison, i64 %a0_lo, 0\n  " ++ a0 ++ " = insertvalue [2 x i64] " ++ t0 ++ ", i64 %a0_hi, 1\n  " ++ t1 ++ " = insertvalue [2 x i64] poison, i64 %a1_lo, 0\n  " ++ a1 ++ " = insertvalue [2 x i64] " ++ t1 ++ ", i64 %a1_hi, 1\n  " ++ a2 ++ " = load [2 x i64], ptr %a2_ptr, align 8")
+        (a0, a1, a2)
+      | _ -> ("%a0_in", "%a1_in", "%a2_in")
+  let _ = wlL g.out ("  call fastcc void @__tky_raw_bytes_view([2 x i64] " ++ rA0 ++ ", ptr noundef " ++ rP0p ++ ", ptr noundef " ++ rL0p ++ ")\n  call fastcc void @__tky_raw_bytes_view([2 x i64] " ++ rA1 ++ ", ptr noundef " ++ rP1p ++ ", ptr noundef " ++ rL1p ++ ")\n  call fastcc void @__tky_raw_bytes_view([2 x i64] " ++ rA2 ++ ", ptr noundef " ++ rP2p ++ ", ptr noundef " ++ rL2p ++ ")")
+  let _ = wlL g.out ("  " ++ rIs9 ++ " = icmp eq i64 %op, 9\n  " ++ rIs13 ++ " = icmp eq i64 %op, 13\n  " ++ rC1 ++ " = select i1 " ++ rIs13 ++ ", " ++ szTy ++ " 1024, " ++ szTy ++ " 64\n  " ++ rCap ++ " = select i1 " ++ rIs9 ++ ", " ++ szTy ++ " 8160, " ++ szTy ++ " " ++ rC1)
+  let _ = wlL g.out ("  " ++ rOut ++ " = call ptr @malloc(" ++ szTy ++ " noundef " ++ rCap ++ ")\n  " ++ rOkm ++ " = icmp ne ptr " ++ rOut ++ ", null\n  br i1 " ++ rOkm ++ ", label %" ++ bRun ++ ", label %" ++ bOom ++ "\n" ++ bOom ++ ":\n  call void @abort() cold noreturn\n  unreachable\n" ++ bRun ++ ":")
+  let _ = wlL g.out ("  " ++ rP0 ++ " = load ptr, ptr " ++ rP0p ++ ", align " ++ al ++ "\n  " ++ rL0 ++ " = load " ++ szTy ++ ", ptr " ++ rL0p ++ ", align " ++ al ++ "\n  " ++ rP1 ++ " = load ptr, ptr " ++ rP1p ++ ", align " ++ al ++ "\n  " ++ rL1 ++ " = load " ++ szTy ++ ", ptr " ++ rL1p ++ ", align " ++ al ++ "\n  " ++ rP2 ++ " = load ptr, ptr " ++ rP2p ++ ", align " ++ al ++ "\n  " ++ rL2 ++ " = load " ++ szTy ++ ", ptr " ++ rL2p ++ ", align " ++ al)
+  let _ = wlL g.out ("  " ++ rRlen ++ " = call " ++ szTy ++ " @tky_crypto_bytes(i64 noundef %op, ptr noundef " ++ rP0 ++ ", " ++ szTy ++ " noundef " ++ rL0 ++ ", ptr noundef " ++ rP1 ++ ", " ++ szTy ++ " noundef " ++ rL1 ++ ", ptr noundef " ++ rP2 ++ ", " ++ szTy ++ " noundef " ++ rL2 ++ ", i64 noundef %n, ptr noundef " ++ rOut ++ ", " ++ szTy ++ " noundef " ++ rCap ++ ")")
+  let _ = wlL g.out ("  " ++ rBad ++ " = icmp ugt " ++ szTy ++ " " ++ rRlen ++ ", " ++ rCap ++ "\n  br i1 " ++ rBad ++ ", label %" ++ bOom ++ ", label %" ++ bOk ++ "\n" ++ bOk ++ ":")
+  let rSv = emitCallStrNewBuf g a rOut rRlen rSret
+  let _ = wlL g.out ("  call void @free(ptr noundef " ++ rOut ++ ")\n  store [2 x i64] " ++ rSv ++ ", ptr " ++ rF0 ++ ", align 8")
+  let rRec = emitCallBoxNewBuf g a "2" "1" rF0 rSret
+  let _ = wlL g.out ("  call fastcc void @__tky_release([2 x i64] " ++ rSv ++ ")")
+  let _ = emitRetValBuf g a rRec
+  wlL g.out "}\n"
+
+pub fn emitCompressDispatchRawBytesL : MutableBuffer -> MutableMap String Int -> LlvmTargetAbi -> Unit with { Mut }
+pub fn emitCompressDispatchRawBytesL defsBuf extDecls a =
+  let g = newBridgeIrGen defsBuf
+  let vRet = if isWasm32Abi a then "[2 x i64]" else abiValRetCTy a
+  let szTy = abiSizeTy a
+  let al = abiPtrAlign a
+  let _ = emitBridgeCompressRawDeclOnceL defsBuf extDecls szTy
+  let _ = emitRawBytesViewOnceL defsBuf extDecls a
+  let bEntry = bgBlk g "entry"
+  let rInp = bgReg g "inp"
+  let rInl = bgReg g "inl"
+  let rOutP = bgReg g "out_p"
+  let rOutL = bgReg g "out_l"
+  let rFields = bgReg g "fields"
+  let rSret = bgReg g "sret"
+  let rInP = bgReg g "in_p"
+  let rInL = bgReg g "in_l"
+  let rSt = bgReg g "st"
+  let rOptr = bgReg g "optr"
+  let rOlen = bgReg g "olen"
+  let rSt0 = bgReg g "st0"
+  let rPnn = bgReg g "pnn"
+  let rLnz = bgReg g "lnz"
+  let rOk1 = bgReg g "ok1"
+  let rOk = bgReg g "ok"
+  let rSp = bgReg g "sp"
+  let rSl = bgReg g "sl"
+  let rSt64 = bgReg g "st64"
+  let rSv0 = bgReg g "sv0"
+  let rSv = bgReg g "sv"
+  let rF1 = bgReg g "f1"
+  let _ =
+    match a with
+      | AbiX8664Linux -> wlL g.out ("define internal " ++ vRet ++ " @tky_compress_dispatch_raw_bytes(i64 noundef %op, i64 %av_lo, i64 %av_hi, i64 noundef %limit) local_unnamed_addr nounwind {")
+      | _ -> wlL g.out ("define internal " ++ vRet ++ " @tky_compress_dispatch_raw_bytes(i64 noundef %op, [2 x i64] %av_in, i64 noundef %limit) local_unnamed_addr nounwind {")
+  let _ = wlL g.out (bEntry ++ ":\n  " ++ rInp ++ " = alloca ptr, align " ++ al ++ "\n  " ++ rInl ++ " = alloca " ++ szTy ++ ", align " ++ al ++ "\n  " ++ rOutP ++ " = alloca ptr, align " ++ al ++ "\n  " ++ rOutL ++ " = alloca " ++ szTy ++ ", align " ++ al ++ "\n  " ++ rFields ++ " = alloca [2 x [2 x i64]], align 8\n  store ptr null, ptr " ++ rOutP ++ ", align " ++ al ++ "\n  store " ++ szTy ++ " 0, ptr " ++ rOutL ++ ", align " ++ al)
+  let _ = if isWasm32Abi a then wlL g.out ("  " ++ rSret ++ " = alloca [2 x i64], align 8") else ()
+  let rAvIn =
+    match a with
+      | AbiX8664Linux ->
+        let t0 = bgReg g "av0"
+        let av = bgReg g "av"
+        let _ = wlL g.out ("  " ++ t0 ++ " = insertvalue [2 x i64] poison, i64 %av_lo, 0\n  " ++ av ++ " = insertvalue [2 x i64] " ++ t0 ++ ", i64 %av_hi, 1")
+        av
+      | _ -> "%av_in"
+  let _ = wlL g.out ("  call fastcc void @__tky_raw_bytes_view([2 x i64] " ++ rAvIn ++ ", ptr noundef " ++ rInp ++ ", ptr noundef " ++ rInl ++ ")\n  " ++ rInP ++ " = load ptr, ptr " ++ rInp ++ ", align " ++ al ++ "\n  " ++ rInL ++ " = load " ++ szTy ++ ", ptr " ++ rInl ++ ", align " ++ al)
+  let _ = wlL g.out ("  " ++ rSt ++ " = call i32 @tky_compress_dispatch_raw(i64 noundef %op, ptr noundef " ++ rInP ++ ", " ++ szTy ++ " noundef " ++ rInL ++ ", i64 noundef %limit, ptr noundef " ++ rOutP ++ ", ptr noundef " ++ rOutL ++ ")")
+  let _ = wlL g.out ("  " ++ rOptr ++ " = load ptr, ptr " ++ rOutP ++ ", align " ++ al ++ "\n  " ++ rOlen ++ " = load " ++ szTy ++ ", ptr " ++ rOutL ++ ", align " ++ al)
+  let _ = wlL g.out ("  " ++ rSt0 ++ " = icmp eq i32 " ++ rSt ++ ", 0\n  " ++ rPnn ++ " = icmp ne ptr " ++ rOptr ++ ", null\n  " ++ rLnz ++ " = icmp ugt " ++ szTy ++ " " ++ rOlen ++ ", 0\n  " ++ rOk1 ++ " = and i1 " ++ rSt0 ++ ", " ++ rPnn ++ "\n  " ++ rOk ++ " = and i1 " ++ rOk1 ++ ", " ++ rLnz ++ "\n  " ++ rSp ++ " = select i1 " ++ rOk ++ ", ptr " ++ rOptr ++ ", ptr @__tky_empty_cstr\n  " ++ rSl ++ " = select i1 " ++ rOk ++ ", " ++ szTy ++ " " ++ rOlen ++ ", " ++ szTy ++ " 0")
+  let rOutS = emitCallStrNewBuf g a rSp rSl rSret
+  let _ = wlL g.out ("  call void @tky_compress_free(ptr noundef " ++ rOptr ++ ", " ++ szTy ++ " noundef " ++ rOlen ++ ")\n  " ++ rSt64 ++ " = sext i32 " ++ rSt ++ " to i64\n  " ++ rSv0 ++ " = insertvalue [2 x i64] poison, i64 1, 0\n  " ++ rSv ++ " = insertvalue [2 x i64] " ++ rSv0 ++ ", i64 " ++ rSt64 ++ ", 1\n  store [2 x i64] " ++ rSv ++ ", ptr " ++ rFields ++ ", align 8\n  " ++ rF1 ++ " = getelementptr inbounds [2 x i64], ptr " ++ rFields ++ ", i64 1\n  store [2 x i64] " ++ rOutS ++ ", ptr " ++ rF1 ++ ", align 8")
+  let rTup = emitCallBoxNewBuf g a "4" "2" rFields rSret
+  let _ = wlL g.out ("  call fastcc void @__tky_release([2 x i64] " ++ rOutS ++ ")")
+  let _ = emitRetValBuf g a rTup
+  wlL g.out "}\n"
+
+pub fn emitCryptoDispatchL : MutableBuffer -> MutableMap String Int -> LlvmTargetAbi -> Unit with { Mut }
+pub fn emitCryptoDispatchL defsBuf extDecls a =
+  let g = newBridgeIrGen defsBuf
+  let vRet = if isWasm32Abi a then "[2 x i64]" else abiValRetCTy a
+  let szTy = abiSizeTy a
+  let _ = emitBridgeCryptoBytesDeclOnceL defsBuf extDecls szTy
+  let _ = emitBridgeAllocDeclsOnceL defsBuf extDecls szTy
+  let bEntry = bgBlk g "entry"
+  let bOuter = bgBlk g "outer"
+  let bOuterNext = bgBlk g "outer_next"
+  let bOom = bgBlk g "oom"
+  let bMbOk = bgBlk g "mb_ok"
+  let bInnerChk = bgBlk g "inner_chk"
+  let bInnerBody = bgBlk g "inner_body"
+  let bRun = bgBlk g "run"
+  let bPackInit = bgBlk g "pack_init"
+  let bPackChk = bgBlk g "pack_chk"
+  let bPackBody = bgBlk g "pack_body"
+  let bPackDone = bgBlk g "pack_done"
+  let rInArr = bgReg g "in_arr"
+  let rLens = bgReg g "lens"
+  let rPtrs = bgReg g "ptrs"
+  let rSret = bgReg g "sret"
+  let rBv0 = bgReg g "bv0"
+  let rBv1 = bgReg g "bv1"
+  let rOi = bgReg g "oi"
+  let rOi1 = bgReg g "oi1"
+  let rAvp = bgReg g "avp"
+  let rAv = bgReg g "av"
+  let rLp = bgReg g "lp"
+  let rNz = bgReg g "nz"
+  let rAsz64 = bgReg g "asz64"
+  let rBuf = bgReg g "buf"
+  let rOkm = bgReg g "okm"
+  let rPp = bgReg g "pp"
+  let rJi = bgReg g "ji"
+  let rJi1 = bgReg g "ji1"
+  let rJlt = bgReg g "jlt"
+  let rBv = bgReg g "bv"
+  let rDp = bgReg g "dp"
+  let rOlt = bgReg g "olt"
+  let rIs9 = bgReg g "is9"
+  let rIs13 = bgReg g "is13"
+  let rC1 = bgReg g "c1"
+  let rCap = bgReg g "cap"
+  let rOut = bgReg g "out"
+  let rP0 = bgReg g "p0"
+  let rL064 = bgReg g "l0_64"
+  let rPp1 = bgReg g "pp1"
+  let rP1r = bgReg g "p1r"
+  let rLp1 = bgReg g "lp1"
+  let rL164 = bgReg g "l1_64"
+  let rPp2 = bgReg g "pp2"
+  let rP2r = bgReg g "p2r"
+  let rLp2 = bgReg g "lp2"
+  let rL264 = bgReg g "l2_64"
+  let rRlen = bgReg g "rlen"
+  let rBadlen = bgReg g "badlen"
+  let rPi = bgReg g "pi"
+  let rPi1 = bgReg g "pi1"
+  let rRes = bgReg g "res"
+  let rPlt = bgReg g "plt"
+  let rRbp = bgReg g "rbp"
+  let rRb = bgReg g "rb"
+  let rRbi = bgReg g "rbi"
+  let rIv0 = bgReg g "iv0"
+  let rIv = bgReg g "iv"
+  let _ =
+    match a with
+      | AbiX8664Linux -> wlL g.out ("define internal " ++ vRet ++ " @tky_crypto_dispatch(i64 noundef %op, i64 %a0_lo, i64 %a0_hi, i64 %a1_lo, i64 %a1_hi, ptr byval([2 x i64]) align 8 %a2_ptr, i64 noundef %n) local_unnamed_addr nounwind {")
+      | _ -> wlL g.out ("define internal " ++ vRet ++ " @tky_crypto_dispatch(i64 noundef %op, [2 x i64] %a0_in, [2 x i64] %a1_in, [2 x i64] %a2_in, i64 noundef %n) local_unnamed_addr nounwind {")
+  let _ = wlL g.out (bEntry ++ ":\n  " ++ rInArr ++ " = alloca [3 x [2 x i64]], align 8\n  " ++ rLens ++ " = alloca [3 x i64], align 8\n  " ++ rPtrs ++ " = alloca [3 x ptr], align 8")
+  let _ = if isWasm32Abi a then wlL g.out ("  " ++ rSret ++ " = alloca [2 x i64], align 8\n  " ++ rBv0 ++ " = alloca [2 x i64], align 8\n  " ++ rBv1 ++ " = alloca [2 x i64], align 8") else ()
+  let rSlot1 = bgReg g "slot1"
+  let rSlot2 = bgReg g "slot2"
+  let _ =
+    match a with
+      | AbiX8664Linux ->
+        let t0 = bgReg g "a0_0"
+        let a0 = bgReg g "a0"
+        let t1 = bgReg g "a1_0"
+        let a1 = bgReg g "a1"
+        let a2 = bgReg g "a2"
+        wlL g.out ("  " ++ t0 ++ " = insertvalue [2 x i64] poison, i64 %a0_lo, 0\n  " ++ a0 ++ " = insertvalue [2 x i64] " ++ t0 ++ ", i64 %a0_hi, 1\n  store [2 x i64] " ++ a0 ++ ", ptr " ++ rInArr ++ ", align 8\n  " ++ rSlot1 ++ " = getelementptr inbounds [2 x i64], ptr " ++ rInArr ++ ", i64 1\n  " ++ t1 ++ " = insertvalue [2 x i64] poison, i64 %a1_lo, 0\n  " ++ a1 ++ " = insertvalue [2 x i64] " ++ t1 ++ ", i64 %a1_hi, 1\n  store [2 x i64] " ++ a1 ++ ", ptr " ++ rSlot1 ++ ", align 8\n  " ++ rSlot2 ++ " = getelementptr inbounds [2 x i64], ptr " ++ rInArr ++ ", i64 2\n  " ++ a2 ++ " = load [2 x i64], ptr %a2_ptr, align 8\n  store [2 x i64] " ++ a2 ++ ", ptr " ++ rSlot2 ++ ", align 8")
+      | _ ->
+        wlL g.out ("  store [2 x i64] %a0_in, ptr " ++ rInArr ++ ", align 8\n  " ++ rSlot1 ++ " = getelementptr inbounds [2 x i64], ptr " ++ rInArr ++ ", i64 1\n  store [2 x i64] %a1_in, ptr " ++ rSlot1 ++ ", align 8\n  " ++ rSlot2 ++ " = getelementptr inbounds [2 x i64], ptr " ++ rInArr ++ ", i64 2\n  store [2 x i64] %a2_in, ptr " ++ rSlot2 ++ ", align 8")
+  let _ = wlL g.out ("  br label %" ++ bOuter ++ "\n" ++ bOuter ++ ":\n  " ++ rOi ++ " = phi i64 [ 0, %" ++ bEntry ++ " ], [ " ++ rOi1 ++ ", %" ++ bOuterNext ++ " ]\n  " ++ rAvp ++ " = getelementptr inbounds [2 x i64], ptr " ++ rInArr ++ ", i64 " ++ rOi ++ "\n  " ++ rAv ++ " = load [2 x i64], ptr " ++ rAvp ++ ", align 8")
+  let rAl = emitCallArrLenCrypto g a rAv rBv0
+  let _ = wlL g.out ("  " ++ rLp ++ " = getelementptr inbounds i64, ptr " ++ rLens ++ ", i64 " ++ rOi ++ "\n  store i64 " ++ rAl ++ ", ptr " ++ rLp ++ ", align 8\n  " ++ rNz ++ " = icmp sgt i64 " ++ rAl ++ ", 0\n  " ++ rAsz64 ++ " = select i1 " ++ rNz ++ ", i64 " ++ rAl ++ ", i64 1")
+  let _ =
+    if szTy == "i64" then wlL g.out ("  " ++ rBuf ++ " = call ptr @malloc(i64 noundef " ++ rAsz64 ++ ")")
+    else
+      let rAsz32 = bgReg g "asz32"
+      wlL g.out ("  " ++ rAsz32 ++ " = trunc i64 " ++ rAsz64 ++ " to i32\n  " ++ rBuf ++ " = call ptr @malloc(i32 noundef " ++ rAsz32 ++ ")")
+  let _ = wlL g.out ("  " ++ rOkm ++ " = icmp ne ptr " ++ rBuf ++ ", null\n  br i1 " ++ rOkm ++ ", label %" ++ bMbOk ++ ", label %" ++ bOom ++ "\n" ++ bOom ++ ":\n  call void @abort() cold noreturn\n  unreachable\n" ++ bMbOk ++ ":\n  " ++ rPp ++ " = getelementptr inbounds ptr, ptr " ++ rPtrs ++ ", i64 " ++ rOi ++ "\n  store ptr " ++ rBuf ++ ", ptr " ++ rPp ++ ", align 8\n  br label %" ++ bInnerChk ++ "\n" ++ bInnerChk ++ ":\n  " ++ rJi ++ " = phi i64 [ 0, %" ++ bMbOk ++ " ], [ " ++ rJi1 ++ ", %" ++ bInnerBody ++ " ]\n  " ++ rJlt ++ " = icmp slt i64 " ++ rJi ++ ", " ++ rAl ++ "\n  br i1 " ++ rJlt ++ ", label %" ++ bInnerBody ++ ", label %" ++ bOuterNext ++ "\n" ++ bInnerBody ++ ":")
+  let rEv = emitCallArrGetCrypto g a rAv rJi rBv0 rSret
+  let _ = wlL g.out ("  " ++ rBv ++ " = trunc i64 " ++ rEv ++ " to i8\n  " ++ rDp ++ " = getelementptr inbounds i8, ptr " ++ rBuf ++ ", i64 " ++ rJi ++ "\n  store i8 " ++ rBv ++ ", ptr " ++ rDp ++ ", align 1\n  " ++ rJi1 ++ " = add i64 " ++ rJi ++ ", 1\n  br label %" ++ bInnerChk ++ "\n" ++ bOuterNext ++ ":\n  " ++ rOi1 ++ " = add i64 " ++ rOi ++ ", 1\n  " ++ rOlt ++ " = icmp slt i64 " ++ rOi1 ++ ", 3\n  br i1 " ++ rOlt ++ ", label %" ++ bOuter ++ ", label %" ++ bRun ++ "\n" ++ bRun ++ ":")
+  let _ = wlL g.out ("  " ++ rIs9 ++ " = icmp eq i64 %op, 9\n  " ++ rIs13 ++ " = icmp eq i64 %op, 13\n  " ++ rC1 ++ " = select i1 " ++ rIs13 ++ ", " ++ szTy ++ " 1024, " ++ szTy ++ " 64\n  " ++ rCap ++ " = select i1 " ++ rIs9 ++ ", " ++ szTy ++ " 8160, " ++ szTy ++ " " ++ rC1 ++ "\n  " ++ rOut ++ " = call ptr @malloc(" ++ szTy ++ " noundef " ++ rCap ++ ")")
+  let _ = wlL g.out ("  " ++ rP0 ++ " = load ptr, ptr " ++ rPtrs ++ ", align 8\n  " ++ rL064 ++ " = load i64, ptr " ++ rLens ++ ", align 8\n  " ++ rPp1 ++ " = getelementptr inbounds ptr, ptr " ++ rPtrs ++ ", i64 1\n  " ++ rP1r ++ " = load ptr, ptr " ++ rPp1 ++ ", align 8\n  " ++ rLp1 ++ " = getelementptr inbounds i64, ptr " ++ rLens ++ ", i64 1\n  " ++ rL164 ++ " = load i64, ptr " ++ rLp1 ++ ", align 8\n  " ++ rPp2 ++ " = getelementptr inbounds ptr, ptr " ++ rPtrs ++ ", i64 2\n  " ++ rP2r ++ " = load ptr, ptr " ++ rPp2 ++ ", align 8\n  " ++ rLp2 ++ " = getelementptr inbounds i64, ptr " ++ rLens ++ ", i64 2\n  " ++ rL264 ++ " = load i64, ptr " ++ rLp2 ++ ", align 8")
+  let _ =
+    if szTy == "i64" then
+      wlL g.out ("  " ++ rRlen ++ " = call i64 @tky_crypto_bytes(i64 noundef %op, ptr noundef " ++ rP0 ++ ", i64 noundef " ++ rL064 ++ ", ptr noundef " ++ rP1r ++ ", i64 noundef " ++ rL164 ++ ", ptr noundef " ++ rP2r ++ ", i64 noundef " ++ rL264 ++ ", i64 noundef %n, ptr noundef " ++ rOut ++ ", i64 noundef " ++ rCap ++ ")")
+    else
+      let rL0 = bgReg g "l0"
+      let rL1 = bgReg g "l1"
+      let rL2 = bgReg g "l2"
+      wlL g.out ("  " ++ rL0 ++ " = trunc i64 " ++ rL064 ++ " to i32\n  " ++ rL1 ++ " = trunc i64 " ++ rL164 ++ " to i32\n  " ++ rL2 ++ " = trunc i64 " ++ rL264 ++ " to i32\n  " ++ rRlen ++ " = call i32 @tky_crypto_bytes(i64 noundef %op, ptr noundef " ++ rP0 ++ ", i32 noundef " ++ rL0 ++ ", ptr noundef " ++ rP1r ++ ", i32 noundef " ++ rL1 ++ ", ptr noundef " ++ rP2r ++ ", i32 noundef " ++ rL2 ++ ", i64 noundef %n, ptr noundef " ++ rOut ++ ", i32 noundef " ++ rCap ++ ")")
+  let _ = wlL g.out ("  call void @free(ptr noundef " ++ rP0 ++ ")\n  call void @free(ptr noundef " ++ rP1r ++ ")\n  call void @free(ptr noundef " ++ rP2r ++ ")\n  " ++ rBadlen ++ " = icmp ugt " ++ szTy ++ " " ++ rRlen ++ ", " ++ rCap ++ "\n  br i1 " ++ rBadlen ++ ", label %" ++ bOom ++ ", label %" ++ bPackInit ++ "\n" ++ bPackInit ++ ":")
+  let rEmp = bgReg g "emp"
+  let _ =
+    if isWasm32Abi a then wlL g.out ("  call void @tky_array_empty(ptr sret([2 x i64]) align 8 " ++ rSret ++ ")\n  " ++ rEmp ++ " = load [2 x i64], ptr " ++ rSret ++ ", align 8")
+    else wlL g.out ("  " ++ rEmp ++ " = call " ++ vRet ++ " @tky_array_empty()")
+  let rEmpv = emitConvertCretToValBuf g a rEmp
+  let pushBuf = @mutableBuffer.new ()
+  let pg = BridgeIrGen { out = pushBuf, nextId = g.nextId }
+  let rNxtv = emitCallArrPushBuf pg a rRes rIv rBv0 rBv1 rSret
+  let _ = wlL g.out ("  br label %" ++ bPackChk ++ "\n" ++ bPackChk ++ ":\n  " ++ rPi ++ " = phi " ++ szTy ++ " [ 0, %" ++ bPackInit ++ " ], [ " ++ rPi1 ++ ", %" ++ bPackBody ++ " ]\n  " ++ rRes ++ " = phi [2 x i64] [ " ++ rEmpv ++ ", %" ++ bPackInit ++ " ], [ " ++ rNxtv ++ ", %" ++ bPackBody ++ " ]\n  " ++ rPlt ++ " = icmp ult " ++ szTy ++ " " ++ rPi ++ ", " ++ rRlen ++ "\n  br i1 " ++ rPlt ++ ", label %" ++ bPackBody ++ ", label %" ++ bPackDone ++ "\n" ++ bPackBody ++ ":\n  " ++ rRbp ++ " = getelementptr inbounds i8, ptr " ++ rOut ++ ", " ++ szTy ++ " " ++ rPi ++ "\n  " ++ rRb ++ " = load i8, ptr " ++ rRbp ++ ", align 1\n  " ++ rRbi ++ " = zext i8 " ++ rRb ++ " to i64\n  " ++ rIv0 ++ " = insertvalue [2 x i64] poison, i64 1, 0\n  " ++ rIv ++ " = insertvalue [2 x i64] " ++ rIv0 ++ ", i64 " ++ rRbi ++ ", 1")
+  let _ = wL g.out (@mutableBuffer.toString pushBuf)
+  let _ = wlL g.out ("  call fastcc void @__tky_release([2 x i64] " ++ rRes ++ ")\n  " ++ rPi1 ++ " = add " ++ szTy ++ " " ++ rPi ++ ", 1\n  br label %" ++ bPackChk ++ "\n" ++ bPackDone ++ ":\n  call void @free(ptr noundef " ++ rOut ++ ")")
+  let _ = emitRetValBuf g a rRes
+  wlL g.out "}\n"
+
+pub fn emitCompressDispatchL : MutableBuffer -> MutableMap String Int -> LlvmTargetAbi -> Unit with { Mut }
+pub fn emitCompressDispatchL defsBuf extDecls a =
+  let g = newBridgeIrGen defsBuf
+  let vRet = if isWasm32Abi a then "[2 x i64]" else abiValRetCTy a
+  let szTy = abiSizeTy a
+  let al = abiPtrAlign a
+  let _ = emitBridgeCompressRawDeclOnceL defsBuf extDecls szTy
+  let _ = emitBridgeAllocDeclsOnceL defsBuf extDecls szTy
+  let bEntry = bgBlk g "entry"
+  let bCpChk = bgBlk g "cp_chk"
+  let bCpBody = bgBlk g "cp_body"
+  let bOom = bgBlk g "oom"
+  let bRun = bgBlk g "run"
+  let bPackInit = bgBlk g "pack_init"
+  let bPackChk = bgBlk g "pack_chk"
+  let bPackBody = bgBlk g "pack_body"
+  let bDone = bgBlk g "done"
+  let rOutP = bgReg g "out_p"
+  let rOutL = bgReg g "out_l"
+  let rSret = bgReg g "sret"
+  let rBv0 = bgReg g "bv0"
+  let rBv1 = bgReg g "bv1"
+  let rNz = bgReg g "nz"
+  let rAsz64 = bgReg g "asz64"
+  let rInBuf = bgReg g "in_buf"
+  let rOkm = bgReg g "okm"
+  let rJi = bgReg g "ji"
+  let rJi1 = bgReg g "ji1"
+  let rJlt = bgReg g "jlt"
+  let rBv = bgReg g "bv"
+  let rDp = bgReg g "dp"
+  let rSt = bgReg g "st"
+  let rEmp = bgReg g "emp"
+  let rSt64 = bgReg g "st64"
+  let rSv0 = bgReg g "sv0"
+  let rSv = bgReg g "sv"
+  let rIsOk = bgReg g "isok"
+  let rOptr = bgReg g "optr"
+  let rOlen = bgReg g "olen"
+  let rPi = bgReg g "pi"
+  let rPi1 = bgReg g "pi1"
+  let rPres = bgReg g "pres"
+  let rPlt = bgReg g "plt"
+  let rRbp = bgReg g "rbp"
+  let rRb = bgReg g "rb"
+  let rRbi = bgReg g "rbi"
+  let rIv0 = bgReg g "iv0"
+  let rIv = bgReg g "iv"
+  let rFres = bgReg g "fres"
+  let rFop = bgReg g "fop"
+  let rFol = bgReg g "fol"
+  let _ =
+    match a with
+      | AbiX8664Linux -> wlL g.out ("define internal " ++ vRet ++ " @tky_compress_dispatch(i64 noundef %op, i64 %av_lo, i64 %av_hi, i64 noundef %limit) local_unnamed_addr nounwind {")
+      | _ -> wlL g.out ("define internal " ++ vRet ++ " @tky_compress_dispatch(i64 noundef %op, [2 x i64] %av_in, i64 noundef %limit) local_unnamed_addr nounwind {")
+  let _ = wlL g.out (bEntry ++ ":\n  " ++ rOutP ++ " = alloca ptr, align " ++ al ++ "\n  " ++ rOutL ++ " = alloca " ++ szTy ++ ", align " ++ al ++ "\n  store ptr null, ptr " ++ rOutP ++ ", align " ++ al ++ "\n  store " ++ szTy ++ " 0, ptr " ++ rOutL ++ ", align " ++ al)
+  let _ = if isWasm32Abi a then wlL g.out ("  " ++ rSret ++ " = alloca [2 x i64], align 8\n  " ++ rBv0 ++ " = alloca [2 x i64], align 8\n  " ++ rBv1 ++ " = alloca [2 x i64], align 8") else ()
+  let rAv =
+    match a with
+      | AbiX8664Linux ->
+        let t0 = bgReg g "av0"
+        let av = bgReg g "av"
+        let _ = wlL g.out ("  " ++ t0 ++ " = insertvalue [2 x i64] poison, i64 %av_lo, 0\n  " ++ av ++ " = insertvalue [2 x i64] " ++ t0 ++ ", i64 %av_hi, 1")
+        av
+      | _ ->
+        let tT = bgReg g "av_t"
+        let tP = bgReg g "av_p"
+        let t0 = bgReg g "av_b0"
+        let av = bgReg g "av_b"
+        let _ = wlL g.out ("  " ++ tT ++ " = extractvalue [2 x i64] %av_in, 0\n  " ++ tP ++ " = extractvalue [2 x i64] %av_in, 1\n  " ++ t0 ++ " = insertvalue [2 x i64] poison, i64 " ++ tT ++ ", 0\n  " ++ av ++ " = insertvalue [2 x i64] " ++ t0 ++ ", i64 " ++ tP ++ ", 1")
+        av
+  let rAl = emitCallArrLenCrypto g a rAv rBv0
+  let _ = wlL g.out ("  " ++ rNz ++ " = icmp sgt i64 " ++ rAl ++ ", 0\n  " ++ rAsz64 ++ " = select i1 " ++ rNz ++ ", i64 " ++ rAl ++ ", i64 1")
+  let _ =
+    if szTy == "i64" then wlL g.out ("  " ++ rInBuf ++ " = call ptr @malloc(i64 noundef " ++ rAsz64 ++ ")")
+    else
+      let rAsz32 = bgReg g "asz32"
+      wlL g.out ("  " ++ rAsz32 ++ " = trunc i64 " ++ rAsz64 ++ " to i32\n  " ++ rInBuf ++ " = call ptr @malloc(i32 noundef " ++ rAsz32 ++ ")")
+  let _ = wlL g.out ("  " ++ rOkm ++ " = icmp ne ptr " ++ rInBuf ++ ", null\n  br i1 " ++ rOkm ++ ", label %" ++ bCpChk ++ ", label %" ++ bOom ++ "\n" ++ bOom ++ ":\n  call void @abort() cold noreturn\n  unreachable\n" ++ bCpChk ++ ":\n  " ++ rJi ++ " = phi i64 [ 0, %" ++ bEntry ++ " ], [ " ++ rJi1 ++ ", %" ++ bCpBody ++ " ]\n  " ++ rJlt ++ " = icmp slt i64 " ++ rJi ++ ", " ++ rAl ++ "\n  br i1 " ++ rJlt ++ ", label %" ++ bCpBody ++ ", label %" ++ bRun ++ "\n" ++ bCpBody ++ ":")
+  let rEv = emitCallArrGetCrypto g a rAv rJi rBv0 rSret
+  let _ = wlL g.out ("  " ++ rBv ++ " = trunc i64 " ++ rEv ++ " to i8\n  " ++ rDp ++ " = getelementptr inbounds i8, ptr " ++ rInBuf ++ ", i64 " ++ rJi ++ "\n  store i8 " ++ rBv ++ ", ptr " ++ rDp ++ ", align 1\n  " ++ rJi1 ++ " = add i64 " ++ rJi ++ ", 1\n  br label %" ++ bCpChk ++ "\n" ++ bRun ++ ":")
+  let _ =
+    if szTy == "i64" then
+      wlL g.out ("  " ++ rSt ++ " = call i32 @tky_compress_dispatch_raw(i64 noundef %op, ptr noundef " ++ rInBuf ++ ", i64 noundef " ++ rAl ++ ", i64 noundef %limit, ptr noundef " ++ rOutP ++ ", ptr noundef " ++ rOutL ++ ")")
+    else
+      let rAl32 = bgReg g "al32"
+      wlL g.out ("  " ++ rAl32 ++ " = trunc i64 " ++ rAl ++ " to i32\n  " ++ rSt ++ " = call i32 @tky_compress_dispatch_raw(i64 noundef %op, ptr noundef " ++ rInBuf ++ ", i32 noundef " ++ rAl32 ++ ", i64 noundef %limit, ptr noundef " ++ rOutP ++ ", ptr noundef " ++ rOutL ++ ")")
+  let _ = wlL g.out ("  call void @free(ptr noundef " ++ rInBuf ++ ")")
+  let _ =
+    if isWasm32Abi a then wlL g.out ("  call void @tky_array_empty(ptr sret([2 x i64]) align 8 " ++ rSret ++ ")\n  " ++ rEmp ++ " = load [2 x i64], ptr " ++ rSret ++ ", align 8")
+    else wlL g.out ("  " ++ rEmp ++ " = call " ++ vRet ++ " @tky_array_empty()")
+  let rEmpv = emitConvertCretToValBuf g a rEmp
+  let _ = wlL g.out ("  " ++ rSt64 ++ " = sext i32 " ++ rSt ++ " to i64\n  " ++ rSv0 ++ " = insertvalue [2 x i64] poison, i64 1, 0\n  " ++ rSv ++ " = insertvalue [2 x i64] " ++ rSv0 ++ ", i64 " ++ rSt64 ++ ", 1")
+  let rRes0 = emitCallArrPushBuf g a rEmpv rSv rBv0 rBv1 rSret
+  let pushBuf = @mutableBuffer.new ()
+  let pg = BridgeIrGen { out = pushBuf, nextId = g.nextId }
+  let rPnxt = emitCallArrPushBuf pg a rPres rIv rBv0 rBv1 rSret
+  let _ = wlL g.out ("  call fastcc void @__tky_release([2 x i64] " ++ rEmpv ++ ")\n  " ++ rIsOk ++ " = icmp eq i32 " ++ rSt ++ ", 0\n  br i1 " ++ rIsOk ++ ", label %" ++ bPackInit ++ ", label %" ++ bDone ++ "\n" ++ bPackInit ++ ":\n  " ++ rOptr ++ " = load ptr, ptr " ++ rOutP ++ ", align " ++ al ++ "\n  " ++ rOlen ++ " = load " ++ szTy ++ ", ptr " ++ rOutL ++ ", align " ++ al ++ "\n  br label %" ++ bPackChk ++ "\n" ++ bPackChk ++ ":\n  " ++ rPi ++ " = phi " ++ szTy ++ " [ 0, %" ++ bPackInit ++ " ], [ " ++ rPi1 ++ ", %" ++ bPackBody ++ " ]\n  " ++ rPres ++ " = phi [2 x i64] [ " ++ rRes0 ++ ", %" ++ bPackInit ++ " ], [ " ++ rPnxt ++ ", %" ++ bPackBody ++ " ]\n  " ++ rPlt ++ " = icmp ult " ++ szTy ++ " " ++ rPi ++ ", " ++ rOlen ++ "\n  br i1 " ++ rPlt ++ ", label %" ++ bPackBody ++ ", label %" ++ bDone ++ "\n" ++ bPackBody ++ ":\n  " ++ rRbp ++ " = getelementptr inbounds i8, ptr " ++ rOptr ++ ", " ++ szTy ++ " " ++ rPi ++ "\n  " ++ rRb ++ " = load i8, ptr " ++ rRbp ++ ", align 1\n  " ++ rRbi ++ " = zext i8 " ++ rRb ++ " to i64\n  " ++ rIv0 ++ " = insertvalue [2 x i64] poison, i64 1, 0\n  " ++ rIv ++ " = insertvalue [2 x i64] " ++ rIv0 ++ ", i64 " ++ rRbi ++ ", 1")
+  let _ = wL g.out (@mutableBuffer.toString pushBuf)
+  let _ = wlL g.out ("  call fastcc void @__tky_release([2 x i64] " ++ rPres ++ ")\n  " ++ rPi1 ++ " = add " ++ szTy ++ " " ++ rPi ++ ", 1\n  br label %" ++ bPackChk ++ "\n" ++ bDone ++ ":\n  " ++ rFres ++ " = phi [2 x i64] [ " ++ rRes0 ++ ", %" ++ bRun ++ " ], [ " ++ rPres ++ ", %" ++ bPackChk ++ " ]\n  " ++ rFop ++ " = load ptr, ptr " ++ rOutP ++ ", align " ++ al ++ "\n  " ++ rFol ++ " = load " ++ szTy ++ ", ptr " ++ rOutL ++ ", align " ++ al ++ "\n  call void @tky_compress_free(ptr noundef " ++ rFop ++ ", " ++ szTy ++ " noundef " ++ rFol ++ ")")
+  let _ = emitRetValBuf g a rFres
+  wlL g.out "}\n"

@@ -1,0 +1,356 @@
+-- Wasm Component Model wrapping, WIT plug verification, Wasmtime runner, and Web bundling (@wasm_glue).
+
+pub fn wasmOutputStem : String -> String
+pub fn wasmOutputStem path =
+  if @str.endsWith path ".wasm" then @str.sliceClamped path 0 (@str.len path - 5)
+  else path
+
+pub fn emitWasmCmNoopStderrIr : Unit -> String
+pub fn emitWasmCmNoopStderrIr () =
+  "define dso_local void @tky_wasm_stderr_write(ptr noundef %p, i32 noundef %n) nounwind {\n  ret void\n}\n"
+
+pub fn resolveWasmToolsBin : Unit -> String with { Env }
+pub fn resolveWasmToolsBin () =
+  let raw = @str.trim (@env.getOr "TKY_WASM_TOOLS" "")
+  if @str.len raw > 0 then raw else @wasm_cm.pinnedWasmToolsPath ()
+
+pub fn resolveWasiCommandAdapter : Unit -> String ! [IoError] with { Fs, Env }
+pub fn resolveWasiCommandAdapter () =
+  let envPath = @str.trim (@env.getOr "TKY_WASI_COMMAND_ADAPTER" "")
+  if @str.len envPath > 0 && @fs.exists envPath then envPath
+  else
+    raise (IoError { message = "missing TKY_WASI_COMMAND_ADAPTER pointing to wasi_snapshot_preview1.command.wasm" })
+
+pub fn checkCommandFileSize : Int -> Unit ! [IoError]
+pub fn checkCommandFileSize size =
+  if size <= 0 then
+    raise (IoError { message = "compiler Command output is empty" })
+  else if size >= 134217728 then
+    raise (IoError { message = "compiler Command exceeds raw safety limit (" ++ @int.toString size ++ " bytes >= 134217728)" })
+  else ()
+
+pub fn checkCompressedSeedBudget : Int -> Unit ! [IoError]
+pub fn checkCompressedSeedBudget size =
+  if size <= 0 then
+    raise (IoError { message = "compressed Wasm seed output is empty" })
+  else if size >= 26214400 then
+    raise (IoError { message = "compressed Wasm seed reaches the 25 MiB limit (" ++ @int.toString size ++ " bytes >= 26214400)" })
+  else ()
+
+pub fn validateOptimizedCommandFile : String -> Unit ! [IoError] with { Fs, Env, Proc }
+pub fn validateOptimizedCommandFile path =
+  let info = @fs.stat path
+  if @array.len info < 3 || @array.at info 0 == 0 || @array.at info 1 != 1 then
+    raise (IoError { message = "compiler Command output is missing or not a regular file: " ++ path })
+  else
+    let _ = checkCommandFileSize (@array.at info 2)
+    let wasmToolsBin = resolveWasmToolsBin ()
+    let (vrc, _, verr) = @proc.capture wasmToolsBin ["validate", path]
+    if vrc != 0 then
+      raise (IoError { message = "wasm-tools validate failed: " ++ @str.trim verr })
+    else ()
+
+pub fn wrapWasiCommandComponent :
+  String -> String -> String -> List String -> List String -> Unit ! [IoError] with { Fs, Env, Proc, @cache.CacheOs, Mut }
+pub fn wrapWasiCommandComponent coreWasmPath outCompPath stageDir witFiles liveIfaces =
+  let wasmToolsBin = resolveWasmToolsBin ()
+  let adapterPath = resolveWasiCommandAdapter ()
+  let _ = @fs.mkdirAll stageDir
+  let inputForNew =
+    if @list.len witFiles == 0 || @list.len liveIfaces == 0 then coreWasmPath
+    else
+      let witText = @mutableBuffer.new ()
+      let _ = appendWitFilesLoop witFiles 0 witText
+      let _ = @mutableBuffer.pushStr witText "\nworld tky-guest-plug {\n"
+      let _ = appendWitImportsLoop liveIfaces 0 witText
+      let _ = @mutableBuffer.pushStr witText "}\n"
+      let witPath = @cd_util.joinPath stageDir "plug_embed.wit"
+      let _ = @fs.writeFile witPath (@mutableBuffer.toString witText)
+      let embeddedPath = @cd_util.joinPath stageDir "embedded.wasm"
+      let (erc, _, eerr) = @proc.capture wasmToolsBin ["component", "embed", witPath, coreWasmPath, "-o", embeddedPath]
+      if erc != 0 then
+        raise (IoError { message = "wasm-tools component embed failed: " ++ @str.trim eerr })
+      else embeddedPath
+  let tmpComp = @cache.uniqueTmpPath outCompPath
+  let args = ["component", "new", inputForNew, "--adapt", "wasi_snapshot_preview1=" ++ adapterPath, "-o", tmpComp]
+  let (rc, _, err) = @proc.capture wasmToolsBin args
+  if rc != 0 then
+    let _ = @cache.unlinkFile tmpComp
+    raise (IoError { message = "wasm-tools component new failed (exit " ++ @int.toString rc ++ "): " ++ @str.trim err })
+  else
+    let (vrc, _, verr) = @proc.capture wasmToolsBin ["validate", tmpComp]
+    if vrc != 0 then
+      let _ = @cache.unlinkFile tmpComp
+      raise (IoError { message = "wasm-tools validate failed on component: " ++ @str.trim verr })
+    else if not (@cache.atomicRename tmpComp outCompPath) then
+      let _ = @cache.unlinkFile tmpComp
+      raise (IoError { message = "atomic rename failed for " ++ outCompPath })
+    else ()
+
+fn appendWitFilesLoop : List String -> Int -> MutableBuffer -> Unit ! [IoError] with { Fs, Mut }
+fn appendWitFilesLoop files i out =
+  if i < 0 || i >= @list.len files then ()
+  else
+    let p = @list.at files i
+    let _ =
+      if @fs.exists p then
+        let _ = @mutableBuffer.pushStr out (@fs.readFile p)
+        @mutableBuffer.pushByte out 10
+      else ()
+    appendWitFilesLoop files (i + 1) out
+
+pub fn wrapCoreLibraryComponent :
+  String -> String -> Unit ! [IoError] with { Fs, Env, Proc, @cache.CacheOs }
+pub fn wrapCoreLibraryComponent coreWasmPath outCompPath =
+  let wasmToolsBin = resolveWasmToolsBin ()
+  let tmpComp = @cache.uniqueTmpPath outCompPath
+  let (rc, _, err) = @proc.capture wasmToolsBin ["component", "new", coreWasmPath, "-o", tmpComp]
+  if rc != 0 then
+    let _ = @cache.unlinkFile tmpComp
+    raise (IoError { message = "wasm-tools component new (library) failed: " ++ @str.trim err })
+  else if not (@cache.atomicRename tmpComp outCompPath) then
+    let _ = @cache.unlinkFile tmpComp
+    raise (IoError { message = "atomic rename failed for " ++ outCompPath })
+  else ()
+
+pub fn bundleWebModule : String -> Unit ! [IoError] with { Fs, Env, Proc, @cache.CacheOs }
+pub fn bundleWebModule path =
+  let binary = @env.getOr "TKY_ROLLDOWN" "rolldown"
+  let root = @env.getOr "TKY_REPO_ROOT" ""
+  let tmp = @cache.uniqueTmpPath path
+  let args = ["--config=" ++ @cd_util.joinPath root "scripts/rolldown.config.mjs", "--input=" ++ path, "--file=" ++ tmp, "--platform=browser", "--format=esm", "--minify", "--no-codeSplitting"]
+  let rc = @proc.run binary args
+  if rc == 0 && @cache.atomicRename tmp path then ()
+  else
+    let _ = @cache.unlinkFile tmp
+    raise (IoError { message = "Could not bundle Effect for the browser. Check TKY_ROLLDOWN, TKY_REPO_ROOT and TKY_EFFECT_ENTRY." })
+
+pub fn runWasiComponent : String -> String -> Array String -> Unit ! [IoError] with { Env, Proc, Mut }
+pub fn runWasiComponent path invoke argv =
+  let args = @mutableArray.fromList ["run", "-W", "component-model=y,tail-call=y,simd=y,max-memory-size=4294967296,max-wasm-stack=16777216,async-stack-size=33554432"]
+  let _ =
+    if invoke == "" then ()
+    else
+      let _ = @mutableArray.push args "--invoke"
+      @mutableArray.push args invoke
+  let _ = @mutableArray.push args path
+  let _ = @cd_util.appendStrings (@array.toList argv) 0 (@array.len argv) args
+  let rc = @proc.run (@env.getOr "TKY_WASMTIME" "wasmtime") (@mutableArray.toList args)
+  if rc == 0 then ()
+  else raise (IoError { message = "wasm-cm exited with code " ++ @int.toString rc })
+
+pub(all) record ResolvedWitPlug {
+  pkgDir : String,
+  spec : @pkg.WitPlugSpec,
+  witFull : String
+}
+
+fn resolvePlugPath : String -> String -> String
+fn resolvePlugPath pkgDir rel =
+  if @str.len rel == 0 || @str.startsWith rel "/" || @str.len pkgDir == 0 then rel
+  else @cd_util.joinPath pkgDir rel
+
+pub fn collectWsWitPlugs : List @typ.CheckedPkg -> Int -> MutableMap String Int -> MutableArray ResolvedWitPlug -> Unit with { Mut }
+pub fn collectWsWitPlugs pkgs i seen out =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let pkg = @list.at pkgs i
+    let _ = collectPkgWitPlugs pkg.dir pkg.witPlugs 0 seen out
+    collectWsWitPlugs pkgs (i + 1) seen out
+
+fn collectPkgWitPlugs : String -> List @pkg.WitPlugSpec -> Int -> MutableMap String Int -> MutableArray ResolvedWitPlug -> Unit with { Mut }
+fn collectPkgWitPlugs pkgDir plugs i seen out =
+  if i < 0 || i >= @list.len plugs then ()
+  else
+    let p = @list.at plugs i
+    let witFull = resolvePlugPath pkgDir p.witPath
+    let key = pkgDir ++ "\n" ++ p.componentPath ++ "\n" ++ witFull ++ "\n" ++ p.sha256 ++ "\n" ++ p.manifestPath
+    let _ =
+      if @mutableMap.has seen key then ()
+      else
+        let _ = @mutableMap.set seen key 1
+        @mutableArray.push out (ResolvedWitPlug { pkgDir = pkgDir, spec = p, witFull = witFull })
+    collectPkgWitPlugs pkgDir plugs (i + 1) seen out
+
+fn appendWitImportsLoop : List String -> Int -> MutableBuffer -> Unit with { Mut }
+fn appendWitImportsLoop ifaces i out =
+  if i < 0 || i >= @list.len ifaces then ()
+  else
+    let _ = @mutableBuffer.pushStr out ("  import " ++ @list.at ifaces i ++ ";\n")
+    appendWitImportsLoop ifaces (i + 1) out
+
+fn hasLiveWasmDeclMod : List @mir.MirWasmForeignDecl -> Int -> String -> Bool
+fn hasLiveWasmDeclMod decls i modName =
+  if i < 0 || i >= @list.len decls then false
+  else if (@list.at decls i).moduleName == modName then true
+  else hasLiveWasmDeclMod decls (i + 1) modName
+
+fn collectMatchingIfacesLoop : Array String -> Int -> List @mir.MirWasmForeignDecl -> MutableMap String Int -> MutableArray String -> Bool with { Mut }
+fn collectMatchingIfacesLoop ifaceNames i decls seenIfaces outIfaces =
+  if i < 0 || i >= @array.len ifaceNames then false
+  else
+    let nm = @array.at ifaceNames i
+    let matched = hasLiveWasmDeclMod decls 0 nm
+    let _ =
+      if matched && not (@mutableMap.has seenIfaces nm) then
+        let _ = @mutableMap.set seenIfaces nm 1
+        @mutableArray.push outIfaces nm
+      else ()
+    let rest = collectMatchingIfacesLoop ifaceNames (i + 1) decls seenIfaces outIfaces
+    matched || rest
+
+pub fn collectNeededWitPlugs :
+  List ResolvedWitPlug -> Int -> MutableMap String (Array String) -> List @mir.MirWasmForeignDecl ->
+  MutableMap String Int -> MutableMap String Int -> MutableArray String -> MutableArray String -> Unit with { Mut }
+pub fn collectNeededWitPlugs entries i ifaceMap decls seenWits seenIfaces outWits outIfaces =
+  if i < 0 || i >= @list.len entries then ()
+  else
+    let e = @list.at entries i
+    let _ =
+      if @str.len e.witFull == 0 then ()
+      else
+        let ifaceNames = @mutableMap.getOr ifaceMap e.witFull (@array.empty ())
+        if collectMatchingIfacesLoop ifaceNames 0 decls seenIfaces outIfaces then
+          if @mutableMap.has seenWits e.witFull then ()
+          else
+            let _ = @mutableMap.set seenWits e.witFull 1
+            @mutableArray.push outWits e.witFull
+        else ()
+    collectNeededWitPlugs entries (i + 1) ifaceMap decls seenWits seenIfaces outWits outIfaces
+
+pub fn collectWitFullPaths : List ResolvedWitPlug -> Int -> MutableArray String -> List String with { Mut }
+pub fn collectWitFullPaths entries i out =
+  if i < 0 || i >= @list.len entries then @mutableArray.toList out
+  else
+    let e = @list.at entries i
+    let _ = if @str.len e.witFull > 0 then @mutableArray.push out e.witFull else ()
+    collectWitFullPaths entries (i + 1) out
+
+pub fn loadParsedWitPackages :
+  List ResolvedWitPlug -> Int -> MutableMap String Int -> MutableArray @wasm_cm.ParsedWitPkg ->
+  MutableMap String (Array String) -> Unit ! [IoError] with { Fs, Mut }
+pub fn loadParsedWitPackages entries i seenWits outPkgs ifaceMap =
+  if i < 0 || i >= @list.len entries then ()
+  else
+    let e = @list.at entries i
+    let _ =
+      if @str.len e.witFull == 0 || @mutableMap.has seenWits e.witFull then ()
+      else
+        let _ = @mutableMap.set seenWits e.witFull 1
+        if not (@fs.exists e.witFull) then
+          raise (IoError { message = "[TKY-WIT-PLUG-001] missing wit_plug .wit file: " ++ e.witFull })
+        else
+          let src = @fs.readFile e.witFull
+          match @wasm_cm.parseWitPackage src with
+            | Err msg ->
+              raise (IoError { message = "[TKY-WIT-PLUG-001] failed to parse " ++ e.witFull ++ ": " ++ msg })
+            | Ok parsed ->
+              let _ = @mutableArray.push outPkgs parsed
+              let names = @mutableArray.new ()
+              let _ = collectWitIfaceFullNames parsed.interfaces 0 names
+              @mutableMap.set ifaceMap e.witFull (@mutableArray.toArray names)
+    loadParsedWitPackages entries (i + 1) seenWits outPkgs ifaceMap
+
+fn collectWitIfaceFullNames : Array @wasm_cm.ParsedWitInterface -> Int -> MutableArray String -> Unit with { Mut }
+fn collectWitIfaceFullNames ifaces i out =
+  if i < 0 || i >= @array.len ifaces then ()
+  else
+    let inf = @array.at ifaces i
+    let _ = @mutableArray.push out inf.fullName
+    collectWitIfaceFullNames ifaces (i + 1) out
+
+fn hasAnyNonWasiImport : Array String -> Int -> Bool
+fn hasAnyNonWasiImport names i =
+  if i < 0 || i >= @array.len names then false
+  else if not (@str.startsWith (@array.at names i) "wasi:") then true
+  else hasAnyNonWasiImport names (i + 1)
+
+fn arrayContainsStr : Array String -> Int -> String -> Bool
+fn arrayContainsStr xs i target =
+  if i < 0 || i >= @array.len xs then false
+  else if @array.at xs i == target then true
+  else arrayContainsStr xs (i + 1) target
+
+fn anyIfaceImported : Array String -> Int -> Array String -> Bool
+fn anyIfaceImported ifaceNames i liveImports =
+  if i < 0 || i >= @array.len ifaceNames then false
+  else if arrayContainsStr liveImports 0 (@array.at ifaceNames i) then true
+  else anyIfaceImported ifaceNames (i + 1) liveImports
+
+fn plugNeededByImports : ResolvedWitPlug -> Array String -> MutableMap String (Array String) -> Bool with { Mut }
+fn plugNeededByImports entry liveImports ifaceMap =
+  if @str.len entry.witFull == 0 then
+    hasAnyNonWasiImport liveImports 0
+  else
+    let ifaceNames = @mutableMap.getOr ifaceMap entry.witFull (@array.empty ())
+    anyIfaceImported ifaceNames 0 liveImports
+
+fn verifyNeededWitPlugs :
+  List ResolvedWitPlug -> Int -> Array String -> MutableMap String (Array String) ->
+  MutableMap String Int -> MutableArray String -> Unit ! [IoError] with { Fs, Env, Mut }
+fn verifyNeededWitPlugs entries i liveImports ifaceMap seenPaths out =
+  if i < 0 || i >= @list.len entries then ()
+  else
+    let e = @list.at entries i
+    let _ =
+      if not (plugNeededByImports e liveImports ifaceMap) then ()
+      else
+        let resolved =
+          if @str.len e.spec.sha256 > 0 then
+            @wasm_cm.verifyDirectPlugFile e.pkgDir e.spec.componentPath e.spec.sha256
+          else if @str.len e.spec.manifestPath > 0 then
+            @wasm_cm.verifyManifestPlugFile e.pkgDir e.spec.componentPath e.spec.manifestPath
+          else
+            raise (IoError { message = "[TKY-WIT-PLUG-001] wit_plug `" ++ e.spec.componentPath ++ "` must specify sha256 or manifest" })
+        if @mutableMap.has seenPaths resolved then ()
+        else
+          let _ = @mutableMap.set seenPaths resolved 1
+          @mutableArray.push out resolved
+    verifyNeededWitPlugs entries (i + 1) liveImports ifaceMap seenPaths out
+
+fn validateOrUnlinkTmp : String -> Unit ! [IoError] with { Fs, Env, Proc, @cache.CacheOs }
+fn validateOrUnlinkTmp tmpOut =
+  (validateOptimizedCommandFile tmpOut)
+    |> catch
+      | IoError { message } ->
+        let _ = @cache.unlinkFile tmpOut
+        raise (IoError { message = message })
+
+pub fn plugAndPublishComponent :
+  MutableBuffer -> List ResolvedWitPlug -> MutableMap String (Array String) ->
+  String -> String -> Bool -> Unit ! [IoError] with { Fs, Env, Proc, @cache.CacheOs, Mut }
+pub fn plugAndPublishComponent compBuf entries ifaceMap stageDir finalWasm validateCommand =
+  let liveImports = @wasm_cm.scanComponentImports compBuf
+  let plugPathsVec = @mutableArray.new ()
+  let _ = verifyNeededWitPlugs entries 0 liveImports ifaceMap (@mutableMap.new ()) plugPathsVec
+  let plugPaths = @mutableArray.toArray plugPathsVec
+  if @array.len plugPaths == 0 then
+    let tmpOut = @cache.uniqueTmpPath finalWasm
+    let _ =
+      (
+        let _ = @fs.writeBuffer tmpOut compBuf
+        if validateCommand then validateOptimizedCommandFile tmpOut else ()
+      ) |> catch
+        | IoError { message } ->
+          let _ = @cache.unlinkFile tmpOut
+          raise (IoError { message = message })
+    if @cache.atomicRename tmpOut finalWasm then ()
+    else
+      let _ = @cache.unlinkFile tmpOut
+      raise (IoError { message = "failed to atomically write Wasm component: " ++ finalWasm })
+  else
+    let wacBin = @wasm_cm.resolveWacBinary ()
+    let socketPath = @cd_util.joinPath stageDir "socket.wasm"
+    let _ = @fs.writeBuffer socketPath compBuf
+    let tmpOut = @cache.uniqueTmpPath finalWasm
+    let args = @wasm_cm.buildWacPlugArgs plugPaths tmpOut socketPath
+    let (rc, _out, err) = @proc.capture wacBin args
+    if rc != 0 then
+      let _ = @cache.unlinkFile tmpOut
+      raise (IoError { message = "[TKY-WIT-PLUG-003] `wac plug` failed with exit code " ++ @int.toString rc ++ ": " ++ err })
+    else
+      let _ = if validateCommand then validateOrUnlinkTmp tmpOut else ()
+      if @cache.atomicRename tmpOut finalWasm then ()
+      else
+        let _ = @cache.unlinkFile tmpOut
+        raise (IoError { message = "[TKY-WIT-PLUG-003] atomic rename failed publishing plugged component to " ++ finalWasm })

@@ -1,0 +1,203 @@
+-- Runtime declaration forwarding, inline bridge wrappers, shared helper module
+-- emission, and POSIX @main / @tky_wasm_run leak-check wrappers (@codegen_llvm).
+
+pub fn reqRt : LlvmModCtx -> String -> Unit with { Mut }
+pub fn reqRt m name =
+  if @mutableMap.has m.reqRtMap name then ()
+  else
+    let _ = @mutableMap.set m.reqRtMap name 1
+    @mutableArray.push m.reqRtOrder name
+
+pub fn reqHelper : LlvmModCtx -> String -> Unit with { Mut }
+pub fn reqHelper m name =
+  if @mutableMap.has m.reqHelperMap name then ()
+  else
+    let _ = @mutableMap.set m.reqHelperMap name 1
+    @mutableArray.push m.reqHelperOrder name
+
+pub fn reqIntrinsic : LlvmModCtx -> String -> String -> Unit with { Mut }
+pub fn reqIntrinsic m name declLine =
+  if @mutableMap.has m.reqIntrMap name then ()
+  else
+    let _ = @mutableMap.set m.reqIntrMap name declLine
+    @mutableArray.push m.reqIntrOrder name
+
+fn queueStrListRtL : LlvmModCtx -> List String -> Int -> Int -> Unit with { Mut }
+fn queueStrListRtL m xs i n =
+  if i >= n then ()
+  else
+    let _ = reqRt m (listItemL xs i)
+    queueStrListRtL m xs (i + 1) n
+
+fn queueHelpersL : LlvmModCtx -> List String -> Int -> Int -> Unit with { Mut }
+fn queueHelpersL m xs i n =
+  if i >= n then ()
+  else
+    let _ = reqHelper m (listItemL xs i)
+    queueHelpersL m xs (i + 1) n
+
+fn expandHelperPrereqsLoopL : LlvmModCtx -> Int -> Unit with { Mut }
+fn expandHelperPrereqsLoopL m i =
+  if i < 0 || i >= @mutableArray.len m.reqHelperOrder then ()
+  else
+    let h = @mutableArray.at m.reqHelperOrder i
+    let (rts, hs) = @lrt.helperPrereqsL h
+    let _ = queueStrListRtL m rts 0 (@list.len rts)
+    let _ = queueHelpersL m hs 0 (@list.len hs)
+    expandHelperPrereqsLoopL m (i + 1)
+
+pub fn emitRequestedHelpersL : MutableBuffer -> LlvmModCtx -> Unit with { Mut }
+pub fn emitRequestedHelpersL out m =
+  let _ = expandHelperPrereqsLoopL m 0
+  let hs = @lrt.sortStrListL (@mutableArray.toList m.reqHelperOrder)
+  emitHelpersLoopL out m hs 0 (@list.len hs) false
+
+fn isInlineBoxHelperL : String -> Bool
+fn isInlineBoxHelperL h =
+  h == "box_get_i64_obj" || h == "box_get_hdr_obj" || h == "box_get_obj"
+
+fn emitHelpersLoopL : MutableBuffer -> LlvmModCtx -> List String -> Int -> Int -> Bool -> Unit with { Mut }
+fn emitHelpersLoopL out m hs i n forceDefs =
+  if i >= n then ()
+  else
+    let h = listItemL hs i
+    let _ =
+      if (not forceDefs) && m.opts.sharedHelpers then
+        if m.opts.release && not m.opts.optSize && isInlineBoxHelperL h then
+          let inlineOpts = @lrt.LlvmEmitOpts {
+            release = m.opts.release,
+            optSize = m.opts.optSize,
+            sharedHelpers = false,
+            triple = m.opts.triple
+          }
+          @lrt.emitOneHelperDefL out inlineOpts m.abi h
+        else @lrt.emitHelperDeclL out h
+      else @lrt.emitOneHelperDefL out m.opts m.abi h
+    emitHelpersLoopL out m hs (i + 1) n forceDefs
+
+pub fn emitReqRtDeclsL : MutableBuffer -> LlvmModCtx -> Unit with { Mut }
+pub fn emitReqRtDeclsL out m =
+  @lrt.emitReqRtListDeclsL out m.abi (@mutableArray.toList m.reqRtOrder)
+
+pub fn emitReqIntrDeclsL : MutableBuffer -> LlvmModCtx -> Unit with { Mut }
+pub fn emitReqIntrDeclsL out m =
+  let names = @lrt.sortStrListL (@mutableArray.toList m.reqIntrOrder)
+  emitReqIntrLoopL out m.reqIntrMap names 0 (@list.len names)
+
+fn emitReqIntrLoopL : MutableBuffer -> MutableMap String String -> List String -> Int -> Int -> Unit with { Mut }
+fn emitReqIntrLoopL out mp names i n =
+  if i >= n then ()
+  else
+    let k = listItemL names i
+    let _ = wlL out (@mutableMap.getOr mp k "")
+    emitReqIntrLoopL out mp names (i + 1) n
+
+pub fn emitMainWrapperL : LlvmModCtx -> String -> Unit with { Mut }
+pub fn emitMainWrapperL m entryFn =
+  let _ = reqRt m "tky_set_args"
+  let _ = reqRt m "tky_runtime_run"
+  let _ = reqRt m "tky_live_allocations"
+  let _ = reqRt m "tky_runtime_main_ok"
+  let _ = reqRt m "snprintf"
+  let _ = reqRt m "write"
+  let fmt = internLlvmStr m (if isWasm32Abi m.abi then "PERCEUS RC LEAK live_allocations=%lld\n" else "PERCEUS RC LEAK DETECTED: %lld live allocations remaining\n")
+  let szTy = abiSizeTy m.abi
+  let out = m.defsBuf
+  let _ = wlL out "define dso_local i32 @main(i32 noundef %argc, ptr noundef %argv) local_unnamed_addr nounwind {"
+  let _ = wlL out "  %buf = alloca [96 x i8], align 1"
+  let _ = wlL out "  call void @tky_set_args(i32 noundef %argc, ptr noundef %argv)"
+  let _ = wlL out ("  %rc = call i32 @tky_runtime_run(ptr noundef @" ++ checkedLlvmSym entryFn ++ ")")
+  let _ = wlL out "  %leaks = call i64 @tky_live_allocations()"
+  let _ = wlL out ("  %ok = call " ++ abiBoolRetAttr m.abi ++ " @tky_runtime_main_ok()")
+  let _ = wlL out ("  %nz = icmp ne i64 %leaks, 0\n  %bad = and i1 %ok, %nz\n  br i1 %bad, label %leak, label %done" ++ (if m.opts.optSize then "" else ", !prof !1") ++ "\nleak:")
+  let _ = wlL out ("  %n = call i32 (ptr, " ++ szTy ++ ", ptr, ...) @snprintf(ptr noundef %buf, " ++ szTy ++ " 96, ptr noundef " ++ fmt ++ ", i64 noundef %leaks)")
+  let _ = wlL out "  %npos = icmp sgt i32 %n, 0\n  %nw = select i1 %npos, i32 %n, i32 0"
+  let _ =
+    if szTy == "i64" then
+      wlL out "  %nwsz = zext i32 %nw to i64\n  %wr = call i64 @write(i32 noundef 2, ptr noundef %buf, i64 noundef %nwsz)"
+    else
+      wlL out "  %wr = call i64 @write(i32 noundef 2, ptr noundef %buf, i32 noundef %nw)"
+  let _ = wlL out "  ret i32 2\ndone:\n  ret i32 %rc\n}\n"
+  if isWasm32Abi m.abi then
+    let _ = reqRt m "tky_wasm_init_args"
+    let _ = reqRt m "tky_wasm_proc_exit"
+    let _ = wlL out "define dso_local i32 @tky_wasm_run() local_unnamed_addr noinline nounwind {"
+    let _ = wlL out "  %buf = alloca [96 x i8], align 1"
+    let _ = wlL out ("  %rc = call i32 @tky_runtime_run(ptr noundef @" ++ checkedLlvmSym entryFn ++ ")")
+    let _ = wlL out "  %leaks = call i64 @tky_live_allocations()"
+    let _ = wlL out ("  %ok = call " ++ abiBoolRetAttr m.abi ++ " @tky_runtime_main_ok()")
+    let _ = wlL out ("  %nz = icmp ne i64 %leaks, 0\n  %bad = and i1 %ok, %nz\n  br i1 %bad, label %leak, label %done" ++ (if m.opts.optSize then "" else ", !prof !1") ++ "\nleak:")
+    let _ = wlL out ("  %n = call i32 (ptr, " ++ szTy ++ ", ptr, ...) @snprintf(ptr noundef %buf, " ++ szTy ++ " 96, ptr noundef " ++ fmt ++ ", i64 noundef %leaks)")
+    let _ = wlL out "  %npos = icmp sgt i32 %n, 0\n  %nw = select i1 %npos, i32 %n, i32 0"
+    let _ = wlL out "  %wr = call i64 @write(i32 noundef 2, ptr noundef %buf, i32 noundef %nw)"
+    let _ = wlL out "  ret i32 2\ndone:\n  ret i32 %rc\n}\n"
+    let _ = wlL out "define dso_local void @_start() local_unnamed_addr nounwind {"
+    let _ = wlL out "  call void @tky_wasm_init_args()"
+    let _ = wlL out "  %rc = call i32 @tky_wasm_run()"
+    let _ = wlL out "  %nz = icmp ne i32 %rc, 0"
+    let _ = wlL out "  br i1 %nz, label %fail, label %ok\nfail:\n  call void @tky_wasm_proc_exit(i32 noundef %rc)\n  unreachable\nok:\n  ret void\n}\n"
+    ()
+  else ()
+
+pub fn generateLlvmHelpersModule : String -> Bool -> Bool -> String with { Mut }
+pub fn generateLlvmHelpersModule rawTriple release optSize =
+  let opts = @lrt.LlvmEmitOpts { release = release, optSize = optSize, sharedHelpers = true, triple = rawTriple }
+  let m = newLlvmModCtx opts
+  let allH = @lrt.allSharedHelperNamesL ()
+  let _ = queueHelpersL m allH 0 (@list.len allH)
+  let _ = expandHelperPrereqsLoopL m 0
+  let hs = @lrt.sortStrListL (@mutableArray.toList m.reqHelperOrder)
+  let _ = emitHelpersLoopL m.defsBuf m hs 0 (@list.len hs) true
+  let out = @mutableBuffer.new ()
+  let _ = wL out (targetTripleHeader rawTriple m.abi)
+  let _ = wlL out ""
+  let _ = emitReqRtDeclsL out m
+  let _ = wlL out ""
+  let _ = wL out (@mutableBuffer.toString m.defsBuf)
+  let _ = wlL out "!0 = !{}"
+  let _ = wlL out "!1 = !{!\"branch_weights\", i32 1, i32 2000}"
+  let _ = wlL out "!2 = !{!\"branch_weights\", i32 2000, i32 1}"
+  @mutableBuffer.toString out
+
+pub fn emitInlineBridgeWrapperIfNeededL : LlvmModCtx -> String -> Bool with { Mut }
+pub fn emitInlineBridgeWrapperIfNeededL m sym =
+  if sym == "tky_rt_file_content_sig" then
+    let _ = reqRt m "tky_rt_file_content_sig_with"
+    let _ = reqRt m "tky_crypto_file_digest"
+    let _ =
+      if not (@mutableMap.has m.extDecls "__bridge_file_sig") then
+        let _ = @mutableMap.set m.extDecls "__bridge_file_sig" 1
+        let _ = wlL m.defsBuf "define internal ptr @tky_rt_file_content_sig(ptr noundef %path, ptr noundef %memo_dir) local_unnamed_addr nounwind {"
+        let _ = wlL m.defsBuf "  %r = tail call ptr @tky_rt_file_content_sig_with(ptr noundef %path, ptr noundef %memo_dir, ptr noundef @tky_crypto_file_digest)"
+        let _ = wlL m.defsBuf "  ret ptr %r"
+        wlL m.defsBuf "}\n"
+      else ()
+    true
+  else if sym == "tky_crypto_dispatch" || sym == "tky_compress_dispatch" || sym == "tky_crypto_dispatch_raw" || sym == "tky_compress_dispatch_raw_bytes" then
+    let _ =
+      if not (@mutableMap.has m.extDecls ("__bridge_" ++ sym)) then
+        let _ = @mutableMap.set m.extDecls ("__bridge_" ++ sym) 1
+        let _ = reqHelper m "release"
+        if sym == "tky_crypto_dispatch" then
+          let _ = reqRt m "tky_array_len"
+          let _ = reqRt m "tky_array_get"
+          let _ = reqRt m "tky_array_empty"
+          let _ = reqRt m "tky_array_push"
+          @lrt.emitCryptoDispatchL m.defsBuf m.extDecls m.abi
+        else if sym == "tky_compress_dispatch" then
+          let _ = reqRt m "tky_array_len"
+          let _ = reqRt m "tky_array_get"
+          let _ = reqRt m "tky_array_empty"
+          let _ = reqRt m "tky_array_push"
+          @lrt.emitCompressDispatchL m.defsBuf m.extDecls m.abi
+        else if sym == "tky_crypto_dispatch_raw" then
+          let _ = reqRt m "tky_str_new"
+          let _ = reqRt m "tky_box_new"
+          @lrt.emitCryptoDispatchRawL m.defsBuf m.extDecls m.abi
+        else
+          let _ = reqRt m "tky_str_new"
+          let _ = reqRt m "tky_box_new"
+          @lrt.emitCompressDispatchRawBytesL m.defsBuf m.extDecls m.abi
+      else ()
+    true
+  else false

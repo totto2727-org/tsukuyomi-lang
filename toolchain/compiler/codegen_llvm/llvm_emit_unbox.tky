@@ -1,0 +1,945 @@
+-- LLVM IR emission for Phase O2-A unboxing specialization: Option Int ({ i64, i1 }),
+-- flat scalar records/tuples (MvFlatBox), specialized flat Array/MutableArray I64/F64
+-- builtins, and escape-driven stack-allocated boxes with RC elision.
+
+fn valTyToCodeL : @mir.MirValTy -> Int
+fn valTyToCodeL vt =
+  match vt with
+    | @mir.MvVal -> 5
+    | @mir.MvInt -> 1
+    | @mir.MvBool -> 2
+    | @mir.MvUnit -> 3
+    | @mir.MvObj -> 4
+    | @mir.MvI8 -> 6
+    | @mir.MvI16 -> 7
+    | @mir.MvI32 -> 8
+    | @mir.MvU8 -> 9
+    | @mir.MvU16 -> 10
+    | @mir.MvU32 -> 11
+    | @mir.MvU64 -> 12
+    | @mir.MvF32 -> 13
+    | @mir.MvF64 -> 14
+    | @mir.MvOptInt -> 15
+    | @mir.MvSimd ty -> 1000 + @simd_opt.simdElemCode ty.elem * 100 + ty.lanes
+    | @mir.MvFlatBox k fs -> @mir_facts.encodeFlatBoxCode k (valTyListToCodesL fs)
+
+fn valTyListToCodesL : List @mir.MirValTy -> List Int
+fn valTyListToCodesL fs =
+  let n = @list.len fs
+  if n == 0 then []
+  else
+    let c0 = valTyToCodeL (listItemL fs 0)
+    if n == 1 then [c0]
+    else
+      let c1 = valTyToCodeL (listItemL fs 1)
+      if n == 2 then [c0, c1]
+      else
+        let c2 = valTyToCodeL (listItemL fs 2)
+        if n == 3 then [c0, c1, c2]
+        else [c0, c1, c2, valTyToCodeL (listItemL fs 3)]
+
+fn flatBoxSigL : Int -> List @mir.MirValTy -> String
+fn flatBoxSigL kind fields =
+  @mir_facts.flatBoxCSigSuffix kind (valTyListToCodesL fields)
+
+fn formatFlatBoxLlvmFieldsLoopL : List @mir.MirValTy -> Int -> Int -> String
+fn formatFlatBoxLlvmFieldsLoopL fs i n =
+  if i >= n then ""
+  else
+    let cur = valTyLlvm (listItemL fs i)
+    if i + 1 >= n then cur
+    else cur ++ ", " ++ formatFlatBoxLlvmFieldsLoopL fs (i + 1) n
+
+fn formatFlatBoxLlvmFieldsL : List @mir.MirValTy -> String
+fn formatFlatBoxLlvmFieldsL fs =
+  formatFlatBoxLlvmFieldsLoopL fs 0 (@list.len fs)
+
+fn isTempBoxedValTyL : @mir.MirValTy -> Bool
+fn isTempBoxedValTyL vt =
+  match vt with
+    | @mir.MvOptInt -> true
+    | @mir.MvFlatBox _ _ -> true
+    | @mir.MvSimd _ -> true
+    | _ -> false
+
+fn isTempBoxedLocalL : LlvmFnCtx -> Int -> Bool with { Mut }
+fn isTempBoxedLocalL c id =
+  if c.isFast then isTempBoxedValTyL (fastLocalTyL c id)
+  else @mutableMap.has c.simdMap (@int.toString id)
+
+fn flatBoxKindCodeL : Int -> String
+fn flatBoxKindCodeL kind =
+  if kind == 2 then "2"
+  else if kind == 4 then "4"
+  else if kind == 3 then "3"
+  else "8"
+
+-- ---- Unboxed Option Int ({ i64, i1 }) Conversions & Ops ----
+
+fn emitOptIntToObjL : LlvmFnCtx -> String -> String with { Mut }
+fn emitOptIntToObjL c expr =
+  let isSome = freshTmp c
+  let someB = freshBlk c "oi_some"
+  let noneB = freshBlk c "oi_none"
+  let doneB = freshBlk c "oi_done"
+  let resSlot = freshTmp c
+  let fSlot = freshTmp c
+  let _ = emitAlloca c resSlot "alloca ptr, align 8"
+  let _ = emitAlloca c fSlot "alloca [2 x i64], align 8"
+  let _ = emitInst c (isSome ++ " = extractvalue { i64, i1 } " ++ expr ++ ", 1")
+  let _ = emitCondBr c isSome someB noneB
+  let _ = emitLabel c someB
+  let _ = reqRt c.mod "tky_box_new_obj"
+  let val = freshTmp c
+  let _ = emitInst c (val ++ " = extractvalue { i64, i1 } " ++ expr ++ ", 0")
+  let packed = packIntL c val
+  let _ = emitInst c ("store [2 x i64] " ++ packed ++ ", ptr " ++ fSlot ++ ", align 8")
+  let objS = freshTmp c
+  let _ = emitInst c (objS ++ " = call ptr @tky_box_new_obj(i32 noundef 3, i32 noundef 1, i32 noundef 1, ptr noundef " ++ fSlot ++ ")")
+  let _ = emitInst c ("store ptr " ++ objS ++ ", ptr " ++ resSlot ++ ", align 8")
+  let _ = emitBr c doneB
+  let _ = emitLabel c noneB
+  let _ = reqRt c.mod "tky_adt_unit_obj"
+  let objN = freshTmp c
+  let _ = emitInst c (objN ++ " = call ptr @tky_adt_unit_obj(i32 noundef 0)")
+  let _ = emitInst c ("store ptr " ++ objN ++ ", ptr " ++ resSlot ++ ", align 8")
+  let _ = emitBr c doneB
+  let _ = emitLabel c doneB
+  let r = freshTmp c
+  let _ = emitInst c (r ++ " = load ptr, ptr " ++ resSlot ++ ", align 8")
+  r
+
+fn emitOptIntToValL : LlvmFnCtx -> String -> String with { Mut }
+fn emitOptIntToValL c expr =
+  packObjL c (emitOptIntToObjL c expr)
+
+fn emitOptIntFromObjL : LlvmFnCtx -> String -> String with { Mut }
+fn emitOptIntFromObjL c objPtr =
+  let resSlot = freshTmp c
+  let _ = emitAlloca c resSlot "alloca { i64, i1 }, align 8"
+  let _ = emitInst c ("store { i64, i1 } zeroinitializer, ptr " ++ resSlot ++ ", align 8")
+  let nn = freshTmp c
+  let kB = freshBlk c "oif_k"
+  let lB = freshBlk c "oif_l"
+  let sB = freshBlk c "oif_s"
+  let dB = freshBlk c "oif_d"
+  let _ = emitInst c (nn ++ " = icmp ne ptr " ++ objPtr ++ ", null")
+  let _ = if c.mod.opts.optSize then emitCondBr c nn kB dB else emitCondBrW c nn kB dB "2"
+  let _ = emitLabel c kB
+  let kp = freshTmp c
+  let kind = freshTmp c
+  let tp = freshTmp c
+  let tag = freshTmp c
+  let kOk = freshTmp c
+  let tOk = freshTmp c
+  let ktOk = freshTmp c
+  let _ = emitInst c (kp ++ " = getelementptr inbounds i8, ptr " ++ objPtr ++ ", i64 8")
+  let _ = emitInst c (kind ++ " = load i32, ptr " ++ kp ++ ", align 4, !invariant.load !0")
+  let _ = emitInst c (tp ++ " = getelementptr inbounds i8, ptr " ++ objPtr ++ ", i64 12")
+  let _ = emitInst c (tag ++ " = load i32, ptr " ++ tp ++ ", align 4, !invariant.load !0")
+  let _ = emitInst c (kOk ++ " = icmp eq i32 " ++ kind ++ ", 3")
+  let _ = emitInst c (tOk ++ " = icmp eq i32 " ++ tag ++ ", 1")
+  let _ = emitInst c (ktOk ++ " = and i1 " ++ kOk ++ ", " ++ tOk)
+  let _ = emitCondBr c ktOk lB dB
+  let _ = emitLabel c lB
+  let lp = freshTmp c
+  let len = freshTmp c
+  let lOk = freshTmp c
+  let fp0 = freshTmp c
+  let ft64 = freshTmp c
+  let ft32 = freshTmp c
+  let ftOk = freshTmp c
+  let ok = freshTmp c
+  let _ = emitInst c (lp ++ " = getelementptr inbounds i8, ptr " ++ objPtr ++ ", i64 24")
+  let _ = emitInst c (len ++ " = load i32, ptr " ++ lp ++ ", align 4, !invariant.load !0")
+  let _ = emitInst c (lOk ++ " = icmp uge i32 " ++ len ++ ", 1")
+  let _ = emitInst c (fp0 ++ " = getelementptr inbounds i8, ptr " ++ objPtr ++ ", i64 32")
+  let _ = emitInst c (ft64 ++ " = load i64, ptr " ++ fp0 ++ ", align 8")
+  let _ = emitInst c (ft32 ++ " = trunc i64 " ++ ft64 ++ " to i32")
+  let _ = emitInst c (ftOk ++ " = icmp eq i32 " ++ ft32 ++ ", 1")
+  let _ = emitInst c (ok ++ " = and i1 " ++ lOk ++ ", " ++ ftOk)
+  let _ = emitCondBr c ok sB dB
+  let _ = emitLabel c sB
+  let vp = freshTmp c
+  let v = freshTmp c
+  let p0 = freshTmp c
+  let p1 = freshTmp c
+  let _ = emitInst c (vp ++ " = getelementptr inbounds i8, ptr " ++ objPtr ++ ", i64 40")
+  let _ = emitInst c (v ++ " = load i64, ptr " ++ vp ++ ", align 8")
+  let _ = emitInst c (p0 ++ " = insertvalue { i64, i1 } poison, i64 " ++ v ++ ", 0")
+  let _ = emitInst c (p1 ++ " = insertvalue { i64, i1 } " ++ p0 ++ ", i1 true, 1")
+  let _ = emitInst c ("store { i64, i1 } " ++ p1 ++ ", ptr " ++ resSlot ++ ", align 8")
+  let _ = emitBr c dB
+  let _ = emitLabel c dB
+  let r = freshTmp c
+  let _ = emitInst c (r ++ " = load { i64, i1 }, ptr " ++ resSlot ++ ", align 8")
+  r
+
+fn emitOptIntFromValL : LlvmFnCtx -> String -> String with { Mut }
+fn emitOptIntFromValL c val =
+  let resSlot = freshTmp c
+  let _ = emitAlloca c resSlot "alloca { i64, i1 }, align 8"
+  let _ = emitInst c ("store { i64, i1 } zeroinitializer, ptr " ++ resSlot ++ ", align 8")
+  let tag = unpackTagL c val
+  let isObj = freshTmp c
+  let oB = freshBlk c "oiv_o"
+  let dB = freshBlk c "oiv_d"
+  let _ = emitInst c (isObj ++ " = icmp eq i32 " ++ tag ++ ", 3")
+  let _ = emitCondBr c isObj oB dB
+  let _ = emitLabel c oB
+  let obj = unpackObjL c val
+  let r0 = emitOptIntFromObjL c obj
+  let _ = emitInst c ("store { i64, i1 } " ++ r0 ++ ", ptr " ++ resSlot ++ ", align 8")
+  let _ = emitBr c dB
+  let _ = emitLabel c dB
+  let r = freshTmp c
+  let _ = emitInst c (r ++ " = load { i64, i1 }, ptr " ++ resSlot ++ ", align 8")
+  r
+
+fn emitOptIntEqL : LlvmFnCtx -> String -> String -> Bool -> String with { Mut }
+fn emitOptIntEqL c ls rs negate =
+  let la = freshTmp c
+  let lb = freshTmp c
+  let ra = freshTmp c
+  let rb = freshTmp c
+  let sameTag = freshTmp c
+  let bothNone = freshTmp c
+  let sameVal = freshTmp c
+  let okInner = freshTmp c
+  let eq = freshTmp c
+  let _ = emitInst c (la ++ " = extractvalue { i64, i1 } " ++ ls ++ ", 1")
+  let _ = emitInst c (ra ++ " = extractvalue { i64, i1 } " ++ rs ++ ", 1")
+  let _ = emitInst c (lb ++ " = extractvalue { i64, i1 } " ++ ls ++ ", 0")
+  let _ = emitInst c (rb ++ " = extractvalue { i64, i1 } " ++ rs ++ ", 0")
+  let _ = emitInst c (sameTag ++ " = icmp eq i1 " ++ la ++ ", " ++ ra)
+  let _ = emitInst c (bothNone ++ " = xor i1 " ++ la ++ ", true")
+  let _ = emitInst c (sameVal ++ " = icmp eq i64 " ++ lb ++ ", " ++ rb)
+  let _ = emitInst c (okInner ++ " = or i1 " ++ bothNone ++ ", " ++ sameVal)
+  let _ = emitInst c (eq ++ " = and i1 " ++ sameTag ++ ", " ++ okInner)
+  if negate then
+    let nr = freshTmp c
+    let _ = emitInst c (nr ++ " = xor i1 " ++ eq ++ ", true")
+    nr
+  else eq
+
+-- ---- Flat Value Record / Tuple (MvFlatBox) Conversions & Ops ----
+
+fn storeFlatToValFieldsLoopL : LlvmFnCtx -> String -> String -> List @mir.MirValTy -> Int -> Int -> Unit with { Mut }
+fn storeFlatToValFieldsLoopL c expr arrPtr fs i n =
+  if i >= n then ()
+  else
+    let ft = listItemL fs i
+    let fv = freshTmp c
+    let _ = emitInst c (fv ++ " = extractvalue " ++ valTyLlvm (@mir.MvFlatBox 2 fs) ++ " " ++ expr ++ ", " ++ @int.toString i)
+    let packed = emitConvertValL c fv ft @mir.MvVal
+    let p =
+      if i == 0 then arrPtr
+      else
+        let gp = freshTmp c
+        let _ = emitInst c (gp ++ " = getelementptr inbounds [2 x i64], ptr " ++ arrPtr ++ ", i64 " ++ @int.toString i)
+        gp
+    let _ = emitInst c ("store [2 x i64] " ++ packed ++ ", ptr " ++ p ++ ", align 8")
+    storeFlatToValFieldsLoopL c expr arrPtr fs (i + 1) n
+
+fn emitFlatBoxToObjL : LlvmFnCtx -> String -> Int -> List @mir.MirValTy -> String with { Mut }
+fn emitFlatBoxToObjL c expr kind fs =
+  let _ = reqRt c.mod "tky_box_new_obj"
+  let nf = @list.len fs
+  let arr = freshTmp c
+  let _ = emitAlloca c arr ("alloca [" ++ @int.toString (if nf > 0 then nf else 1) ++ " x [2 x i64]], align 8")
+  let _ = storeFlatToValFieldsLoopL c expr arr fs 0 nf
+  let r = freshTmp c
+  let _ = emitInst c (r ++ " = call ptr @tky_box_new_obj(i32 noundef " ++ flatBoxKindCodeL kind ++ ", i32 noundef 0, i32 noundef " ++ @int.toString nf ++ ", ptr noundef " ++ arr ++ ")")
+  r
+
+fn emitFlatBoxToValL : LlvmFnCtx -> String -> Int -> List @mir.MirValTy -> String with { Mut }
+fn emitFlatBoxToValL c expr kind fs =
+  packObjL c (emitFlatBoxToObjL c expr kind fs)
+
+fn unpackFlatFromObjFieldsL : LlvmFnCtx -> String -> String -> List @mir.MirValTy -> Int -> Int -> String -> String with { Mut }
+fn unpackFlatFromObjFieldsL c objPtr tyName fs i n curAgg =
+  if i >= n then curAgg
+  else
+    let ft = listItemL fs i
+    let off = @int.toString (32 + i * 16)
+    let fp = freshTmp c
+    let raw = freshTmp c
+    let _ = emitInst c (fp ++ " = getelementptr inbounds i8, ptr " ++ objPtr ++ ", i64 " ++ off)
+    let _ = emitInst c (raw ++ " = load [2 x i64], ptr " ++ fp ++ ", align 8")
+    let fv = emitConvertValL c raw @mir.MvVal ft
+    let nxt = freshTmp c
+    let _ = emitInst c (nxt ++ " = insertvalue " ++ tyName ++ " " ++ curAgg ++ ", " ++ valTyLlvm ft ++ " " ++ fv ++ ", " ++ @int.toString i)
+    unpackFlatFromObjFieldsL c objPtr tyName fs (i + 1) n nxt
+
+fn emitFlatBoxFromObjL : LlvmFnCtx -> String -> Int -> List @mir.MirValTy -> String with { Mut }
+fn emitFlatBoxFromObjL c objPtr kind fs =
+  let tyName = valTyLlvm (@mir.MvFlatBox kind fs)
+  let nf = @list.len fs
+  let resSlot = freshTmp c
+  let _ = emitAlloca c resSlot ("alloca " ++ tyName ++ ", align 8")
+  let _ = emitInst c ("store " ++ tyName ++ " zeroinitializer, ptr " ++ resSlot ++ ", align 8")
+  let nn = freshTmp c
+  let kB = freshBlk c "fbf_k"
+  let uB = freshBlk c "fbf_u"
+  let dB = freshBlk c "fbf_d"
+  let _ = emitInst c (nn ++ " = icmp ne ptr " ++ objPtr ++ ", null")
+  let _ = if c.mod.opts.optSize then emitCondBr c nn kB dB else emitCondBrW c nn kB dB "2"
+  let _ = emitLabel c kB
+  let kp = freshTmp c
+  let k = freshTmp c
+  let lp = freshTmp c
+  let len = freshTmp c
+  let kOk = freshTmp c
+  let lOk = freshTmp c
+  let ok = freshTmp c
+  let _ = emitInst c (kp ++ " = getelementptr inbounds i8, ptr " ++ objPtr ++ ", i64 8")
+  let _ = emitInst c (k ++ " = load i32, ptr " ++ kp ++ ", align 4, !invariant.load !0")
+  let _ = emitInst c (lp ++ " = getelementptr inbounds i8, ptr " ++ objPtr ++ ", i64 24")
+  let _ = emitInst c (len ++ " = load i32, ptr " ++ lp ++ ", align 4, !invariant.load !0")
+  let _ = emitInst c (kOk ++ " = icmp eq i32 " ++ k ++ ", " ++ flatBoxKindCodeL kind)
+  let _ = emitInst c (lOk ++ " = icmp uge i32 " ++ len ++ ", " ++ @int.toString nf)
+  let _ = emitInst c (ok ++ " = and i1 " ++ kOk ++ ", " ++ lOk)
+  let _ = emitCondBr c ok uB dB
+  let _ = emitLabel c uB
+  let agg = unpackFlatFromObjFieldsL c objPtr tyName fs 0 nf "poison"
+  let _ = emitInst c ("store " ++ tyName ++ " " ++ agg ++ ", ptr " ++ resSlot ++ ", align 8")
+  let _ = emitBr c dB
+  let _ = emitLabel c dB
+  let r = freshTmp c
+  let _ = emitInst c (r ++ " = load " ++ tyName ++ ", ptr " ++ resSlot ++ ", align 8")
+  r
+
+fn emitFlatBoxFromValL : LlvmFnCtx -> String -> Int -> List @mir.MirValTy -> String with { Mut }
+fn emitFlatBoxFromValL c val kind fs =
+  let tyName = valTyLlvm (@mir.MvFlatBox kind fs)
+  let resSlot = freshTmp c
+  let _ = emitAlloca c resSlot ("alloca " ++ tyName ++ ", align 8")
+  let _ = emitInst c ("store " ++ tyName ++ " zeroinitializer, ptr " ++ resSlot ++ ", align 8")
+  let tag = unpackTagL c val
+  let isObj = freshTmp c
+  let oB = freshBlk c "fbv_o"
+  let dB = freshBlk c "fbv_d"
+  let _ = emitInst c (isObj ++ " = icmp eq i32 " ++ tag ++ ", 3")
+  let _ = emitCondBr c isObj oB dB
+  let _ = emitLabel c oB
+  let obj = unpackObjL c val
+  let r0 = emitFlatBoxFromObjL c obj kind fs
+  let _ = emitInst c ("store " ++ tyName ++ " " ++ r0 ++ ", ptr " ++ resSlot ++ ", align 8")
+  let _ = emitBr c dB
+  let _ = emitLabel c dB
+  let r = freshTmp c
+  let _ = emitInst c (r ++ " = load " ++ tyName ++ ", ptr " ++ resSlot ++ ", align 8")
+  r
+
+fn emitFlatBoxEqFieldsL : LlvmFnCtx -> String -> String -> String -> List @mir.MirValTy -> Int -> Int -> String -> String with { Mut }
+fn emitFlatBoxEqFieldsL c tyName ls rs fs i n acc =
+  if i >= n then acc
+  else
+    let ft = listItemL fs i
+    let next =
+      match ft with
+        | @mir.MvUnit -> acc
+        | @mir.MvF32 ->
+          let fa = freshTmp c
+          let fb = freshTmp c
+          let eq = freshTmp c
+          let a2 = freshTmp c
+          let _ = emitInst c (fa ++ " = extractvalue " ++ tyName ++ " " ++ ls ++ ", " ++ @int.toString i)
+          let _ = emitInst c (fb ++ " = extractvalue " ++ tyName ++ " " ++ rs ++ ", " ++ @int.toString i)
+          let _ = emitInst c (eq ++ " = fcmp oeq float " ++ fa ++ ", " ++ fb)
+          let _ = emitInst c (a2 ++ " = and i1 " ++ acc ++ ", " ++ eq)
+          a2
+        | @mir.MvF64 ->
+          let fa = freshTmp c
+          let fb = freshTmp c
+          let eq = freshTmp c
+          let a2 = freshTmp c
+          let _ = emitInst c (fa ++ " = extractvalue " ++ tyName ++ " " ++ ls ++ ", " ++ @int.toString i)
+          let _ = emitInst c (fb ++ " = extractvalue " ++ tyName ++ " " ++ rs ++ ", " ++ @int.toString i)
+          let _ = emitInst c (eq ++ " = fcmp oeq double " ++ fa ++ ", " ++ fb)
+          let _ = emitInst c (a2 ++ " = and i1 " ++ acc ++ ", " ++ eq)
+          a2
+        | @mir.MvOptInt ->
+          let fa = freshTmp c
+          let fb = freshTmp c
+          let _ = emitInst c (fa ++ " = extractvalue " ++ tyName ++ " " ++ ls ++ ", " ++ @int.toString i)
+          let _ = emitInst c (fb ++ " = extractvalue " ++ tyName ++ " " ++ rs ++ ", " ++ @int.toString i)
+          let eq = emitOptIntEqL c fa fb false
+          let a2 = freshTmp c
+          let _ = emitInst c (a2 ++ " = and i1 " ++ acc ++ ", " ++ eq)
+          a2
+        | @mir.MvFlatBox sk sfs ->
+          let fa = freshTmp c
+          let fb = freshTmp c
+          let _ = emitInst c (fa ++ " = extractvalue " ++ tyName ++ " " ++ ls ++ ", " ++ @int.toString i)
+          let _ = emitInst c (fb ++ " = extractvalue " ++ tyName ++ " " ++ rs ++ ", " ++ @int.toString i)
+          let eq = emitFlatBoxEqL c fa fb sk sfs false
+          let a2 = freshTmp c
+          let _ = emitInst c (a2 ++ " = and i1 " ++ acc ++ ", " ++ eq)
+          a2
+        | _ ->
+          let fa = freshTmp c
+          let fb = freshTmp c
+          let eq = freshTmp c
+          let a2 = freshTmp c
+          let _ = emitInst c (fa ++ " = extractvalue " ++ tyName ++ " " ++ ls ++ ", " ++ @int.toString i)
+          let _ = emitInst c (fb ++ " = extractvalue " ++ tyName ++ " " ++ rs ++ ", " ++ @int.toString i)
+          let _ = emitInst c (eq ++ " = icmp eq " ++ valTyLlvm ft ++ " " ++ fa ++ ", " ++ fb)
+          let _ = emitInst c (a2 ++ " = and i1 " ++ acc ++ ", " ++ eq)
+          a2
+    emitFlatBoxEqFieldsL c tyName ls rs fs (i + 1) n next
+
+fn emitFlatBoxEqL : LlvmFnCtx -> String -> String -> Int -> List @mir.MirValTy -> Bool -> String with { Mut }
+fn emitFlatBoxEqL c ls rs kind fs negate =
+  let tyName = valTyLlvm (@mir.MvFlatBox kind fs)
+  let eq = emitFlatBoxEqFieldsL c tyName ls rs fs 0 (@list.len fs) "true"
+  if negate then
+    let nr = freshTmp c
+    let _ = emitInst c (nr ++ " = xor i1 " ++ eq ++ ", true")
+    nr
+  else eq
+
+-- ---- MMakeBox Helpers for MvOptInt / MvFlatBox ----
+
+fn emitFastMakeFlatBoxL : LlvmFnCtx -> Int -> Int -> List @mir.MirValTy -> List Int -> Unit with { Mut }
+fn emitFastMakeFlatBoxL c dst dk dfields fields =
+  let nf = @list.len dfields
+  let tyName = valTyLlvm (@mir.MvFlatBox dk dfields)
+  if @list.len fields == nf && nf >= 1 then
+    let agg = buildFlatBoxAggL c tyName dfields fields 0 nf "poison"
+    storeLocalTypedL c dst agg (@mir.MvFlatBox dk dfields)
+  else
+    storeLocalTypedL c dst "zeroinitializer" (@mir.MvFlatBox dk dfields)
+
+fn buildFlatBoxAggL : LlvmFnCtx -> String -> List @mir.MirValTy -> List Int -> Int -> Int -> String -> String with { Mut }
+fn buildFlatBoxAggL c tyName ftys fields i n cur =
+  if i >= n then cur
+  else
+    let ft = listItemL ftys i
+    let fv = loadLocalAsL c (listItemL fields i) ft
+    let nxt = freshTmp c
+    let _ = emitInst c (nxt ++ " = insertvalue " ++ tyName ++ " " ++ cur ++ ", " ++ valTyLlvm ft ++ " " ++ fv ++ ", " ++ @int.toString i)
+    buildFlatBoxAggL c tyName ftys fields (i + 1) n nxt
+
+fn emitFastMakeOptIntL : LlvmFnCtx -> Int -> Int -> Int -> List Int -> Unit with { Mut }
+fn emitFastMakeOptIntL c dst kind tag fields =
+  if kind == 3 && tag == 0 && @list.len fields == 0 then
+    storeLocalTypedL c dst "zeroinitializer" @mir.MvOptInt
+  else if kind == 3 && tag == 1 && @list.len fields == 1 then
+    let iv = loadLocalAsL c (listItemL fields 0) @mir.MvInt
+    let p0 = freshTmp c
+    let p1 = freshTmp c
+    let _ = emitInst c (p0 ++ " = insertvalue { i64, i1 } poison, i64 " ++ iv ++ ", 0")
+    let _ = emitInst c (p1 ++ " = insertvalue { i64, i1 } " ++ p0 ++ ", i1 true, 1")
+    storeLocalTypedL c dst p1 @mir.MvOptInt
+  else
+    let _ = reqRt c.mod "tky_box_new_obj"
+    let _ = reqHelper c.mod "release_obj"
+    let nf = @list.len fields
+    let arr = if nf > 0 then ensureTmpArrL c else "null"
+    let tempBoxes = @mutableArray.new ()
+    let _ = if nf > 0 then storeTmpArrElemsTrackL c fields 0 nf arr tempBoxes else ()
+    let obj = freshTmp c
+    let _ = emitInst c (obj ++ " = call ptr @tky_box_new_obj(i32 noundef " ++ flatBoxKindCodeL kind ++ ", i32 noundef " ++ @int.toString tag ++ ", i32 noundef " ++ @int.toString nf ++ ", ptr noundef " ++ arr ++ ")")
+    let _ = releaseTempBoxesL c tempBoxes 0
+    let oi = emitOptIntFromObjL c obj
+    let _ = emitInst c ("call fastcc void @__tky_release_obj(ptr noundef " ++ obj ++ ")")
+    storeLocalTypedL c dst oi @mir.MvOptInt
+
+fn storeTmpArrElemsTrackL : LlvmFnCtx -> List Int -> Int -> Int -> String -> MutableArray String -> Unit with { Mut }
+fn storeTmpArrElemsTrackL c elems i n arrPtr tempBoxes =
+  if i >= n then ()
+  else
+    let eid = listItemL elems i
+    let isTemp = isTempBoxedLocalL c eid
+    let v = loadLocalAsL c eid @mir.MvVal
+    let _ = if isTemp then @mutableArray.push tempBoxes v else ()
+    let p =
+      if i == 0 then arrPtr
+      else
+        let gp = freshTmp c
+        let _ = emitInst c (gp ++ " = getelementptr inbounds [2 x i64], ptr " ++ arrPtr ++ ", i64 " ++ @int.toString i)
+        gp
+    let _ = emitInst c ("store [2 x i64] " ++ v ++ ", ptr " ++ p ++ ", align 8")
+    storeTmpArrElemsTrackL c elems (i + 1) n arrPtr tempBoxes
+
+-- ---- Specialized Flat Array / MutableArray Builtins (I64 / F64) ----
+
+fn isReadonlyFlatArrayBuiltinL : String -> Bool
+fn isReadonlyFlatArrayBuiltinL name =
+  match name with
+    | "array.unsafeGetI64" -> true
+    | "array.unsafeGetF64" -> true
+    | "array.getOrI64" -> true
+    | "array.getOrF64" -> true
+    | "array.getI64" -> true
+    | "array.getF64" -> true
+    | "mutableArray.unsafeGetI64" -> true
+    | "mutableArray.unsafeGetF64" -> true
+    | "mutableArray.getOrI64" -> true
+    | "mutableArray.getOrF64" -> true
+    | "mutableArray.getI64" -> true
+    | "mutableArray.getF64" -> true
+    | _ -> false
+
+fn boxedOrFastObjPtrL : LlvmFnCtx -> Int -> Bool -> String with { Mut }
+fn boxedOrFastObjPtrL c id unchecked =
+  if c.isFast then loadLocalAsL c id @mir.MvObj
+  else if unchecked then loadLocalAsL c id @mir.MvObj
+  else
+    let v = loadLocalAsL c id @mir.MvVal
+    let tag = unpackTagL c v
+    let isObj = freshTmp c
+    let raw = unpackObjL c v
+    let res = freshTmp c
+    let _ = emitInst c (isObj ++ " = icmp eq i32 " ++ tag ++ ", 3")
+    let _ = emitInst c (res ++ " = select i1 " ++ isObj ++ ", ptr " ++ raw ++ ", ptr null")
+    res
+
+fn emitFlatArrayBuiltinL : LlvmFnCtx -> Int -> String -> List Int -> Bool -> Bool with { Mut }
+fn emitFlatArrayBuiltinL c dst name args unchecked =
+  match name with
+    | "array.emptyI64" ->
+      let _ = callRtVal0 c dst "tky_array_empty_i64"
+      true
+    | "array.emptyF64" ->
+      let _ = callRtVal0 c dst "tky_array_empty_f64"
+      true
+    | "array.fromListI64" ->
+      let _ = callRtVal1 c dst "tky_array_from_list_i64" (listItemL args 0)
+      true
+    | "array.fromListF64" ->
+      let _ = callRtVal1 c dst "tky_array_from_list_f64" (listItemL args 0)
+      true
+    | "array.pushI64" ->
+      let _ =
+        if c.isFast then
+          let _ = reqRt c.mod "tky_array_push_i64_obj"
+          let obj = loadLocalAsL c (listItemL args 0) @mir.MvObj
+          let iv = loadLocalAsL c (listItemL args 1) @mir.MvInt
+          let r = freshTmp c
+          let _ = emitInst c (r ++ " = call ptr @tky_array_push_i64_obj(ptr noundef " ++ obj ++ ", i64 noundef " ++ iv ++ ")")
+          storeLocalTypedL c dst r @mir.MvObj
+        else
+          let _ = reqRt c.mod "tky_array_push_i64"
+          let v0 = emitValToCArgSlot c 0 (loadLocalAsL c (listItemL args 0) @mir.MvVal)
+          let iv = loadLocalAsL c (listItemL args 1) @mir.MvInt
+          let r = emitCallRtValL c "tky_array_push_i64" (v0 ++ ", i64 noundef " ++ iv)
+          storeLocalKindL c dst r @mir.MvVal (lRcMayObj ())
+      true
+    | "array.pushF64" ->
+      let _ =
+        if c.isFast then
+          let _ = reqRt c.mod "tky_array_push_f64_obj"
+          let obj = loadLocalAsL c (listItemL args 0) @mir.MvObj
+          let fv = loadLocalAsL c (listItemL args 1) @mir.MvF64
+          let r = freshTmp c
+          let _ = emitInst c (r ++ " = call ptr @tky_array_push_f64_obj(ptr noundef " ++ obj ++ ", double noundef " ++ fv ++ ")")
+          storeLocalTypedL c dst r @mir.MvObj
+        else
+          let _ = reqRt c.mod "tky_array_push_f64"
+          let v0 = emitValToCArgSlot c 0 (loadLocalAsL c (listItemL args 0) @mir.MvVal)
+          let fv = loadLocalAsL c (listItemL args 1) @mir.MvF64
+          let r = emitCallRtValL c "tky_array_push_f64" (v0 ++ ", double noundef " ++ fv)
+          storeLocalKindL c dst r @mir.MvVal (lRcMayObj ())
+      true
+    | "array.unsafeSetI64" ->
+      let _ =
+        if c.isFast then
+          let _ = reqRt c.mod "tky_array_unsafe_set_i64_obj"
+          let obj = loadLocalAsL c (listItemL args 0) @mir.MvObj
+          let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+          let iv = loadLocalAsL c (listItemL args 2) @mir.MvInt
+          let r = freshTmp c
+          let _ = emitInst c (r ++ " = call ptr @tky_array_unsafe_set_i64_obj(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", i64 noundef " ++ iv ++ ")")
+          storeLocalTypedL c dst r @mir.MvObj
+        else
+          let _ = reqRt c.mod "tky_array_unsafe_set_i64"
+          let v0 = emitValToCArgSlot c 0 (loadLocalAsL c (listItemL args 0) @mir.MvVal)
+          let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+          let iv = loadLocalAsL c (listItemL args 2) @mir.MvInt
+          let r = emitCallRtValL c "tky_array_unsafe_set_i64" (v0 ++ ", i64 noundef " ++ ix ++ ", i64 noundef " ++ iv)
+          storeLocalKindL c dst r @mir.MvVal (lRcMayObj ())
+      true
+    | "array.unsafeSetF64" ->
+      let _ =
+        if c.isFast then
+          let _ = reqRt c.mod "tky_array_unsafe_set_f64_obj"
+          let obj = loadLocalAsL c (listItemL args 0) @mir.MvObj
+          let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+          let fv = loadLocalAsL c (listItemL args 2) @mir.MvF64
+          let r = freshTmp c
+          let _ = emitInst c (r ++ " = call ptr @tky_array_unsafe_set_f64_obj(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", double noundef " ++ fv ++ ")")
+          storeLocalTypedL c dst r @mir.MvObj
+        else
+          let _ = reqRt c.mod "tky_array_unsafe_set_f64"
+          let v0 = emitValToCArgSlot c 0 (loadLocalAsL c (listItemL args 0) @mir.MvVal)
+          let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+          let fv = loadLocalAsL c (listItemL args 2) @mir.MvF64
+          let r = emitCallRtValL c "tky_array_unsafe_set_f64" (v0 ++ ", i64 noundef " ++ ix ++ ", double noundef " ++ fv)
+          storeLocalKindL c dst r @mir.MvVal (lRcMayObj ())
+      true
+    | "array.setI64" ->
+      let _ =
+        if c.isFast then
+          let _ = reqRt c.mod "tky_array_set_i64_obj"
+          let obj = loadLocalAsL c (listItemL args 0) @mir.MvObj
+          let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+          let iv = loadLocalAsL c (listItemL args 2) @mir.MvInt
+          let r = emitCallRtValL c "tky_array_set_i64_obj" ("ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", i64 noundef " ++ iv)
+          storeLocalTypedL c dst r @mir.MvVal
+        else
+          let _ = reqRt c.mod "tky_array_set_i64"
+          let v0 = emitValToCArgSlot c 0 (loadLocalAsL c (listItemL args 0) @mir.MvVal)
+          let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+          let iv = loadLocalAsL c (listItemL args 2) @mir.MvInt
+          let r = emitCallRtValL c "tky_array_set_i64" (v0 ++ ", i64 noundef " ++ ix ++ ", i64 noundef " ++ iv)
+          storeLocalKindL c dst r @mir.MvVal (lRcMayObj ())
+      true
+    | "array.setF64" ->
+      let _ =
+        if c.isFast then
+          let _ = reqRt c.mod "tky_array_set_f64_obj"
+          let obj = loadLocalAsL c (listItemL args 0) @mir.MvObj
+          let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+          let fv = loadLocalAsL c (listItemL args 2) @mir.MvF64
+          let r = emitCallRtValL c "tky_array_set_f64_obj" ("ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", double noundef " ++ fv)
+          storeLocalTypedL c dst r @mir.MvVal
+        else
+          let _ = reqRt c.mod "tky_array_set_f64"
+          let v0 = emitValToCArgSlot c 0 (loadLocalAsL c (listItemL args 0) @mir.MvVal)
+          let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+          let fv = loadLocalAsL c (listItemL args 2) @mir.MvF64
+          let r = emitCallRtValL c "tky_array_set_f64" (v0 ++ ", i64 noundef " ++ ix ++ ", double noundef " ++ fv)
+          storeLocalKindL c dst r @mir.MvVal (lRcMayObj ())
+      true
+    | _ -> emitFlatArrayBuiltin2L c dst name args unchecked
+
+fn emitFlatArrayBuiltin2L : LlvmFnCtx -> Int -> String -> List Int -> Bool -> Bool with { Mut }
+fn emitFlatArrayBuiltin2L c dst name args unchecked =
+  match name with
+    | "array.unsafeGetI64" ->
+      let hname = if unchecked then "vec_get_i64_obj_unchecked" else "vec_unsafe_get_i64_obj"
+      let _ = reqHelper c.mod hname
+      let obj = boxedOrFastObjPtrL c (listItemL args 0) unchecked
+      let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = call fastcc i64 @__tky_" ++ hname ++ "(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ")")
+      let _ = storeLocalTypedL c dst r @mir.MvInt
+      true
+    | "array.unsafeGetF64" ->
+      let hname = if unchecked then "vec_get_f64_obj_unchecked" else "vec_unsafe_get_f64_obj"
+      let _ = reqHelper c.mod hname
+      let obj = boxedOrFastObjPtrL c (listItemL args 0) unchecked
+      let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = call fastcc double @__tky_" ++ hname ++ "(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ")")
+      let _ = storeLocalTypedL c dst r @mir.MvF64
+      true
+    | "array.getI64" ->
+      let _ = reqHelper c.mod "vec_get_i64_opt_obj"
+      let obj = boxedOrFastObjPtrL c (listItemL args 0) false
+      let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = call fastcc { i64, i1 } @__tky_vec_get_i64_opt_obj(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", i32 noundef 19)")
+      let _ = if c.isFast then storeLocalTypedL c dst r @mir.MvOptInt else storeLocalKindL c dst (emitOptIntToValL c r) @mir.MvVal (lRcMayObj ())
+      true
+    | "array.getF64" ->
+      let _ = reqHelper c.mod "vec_get_f64_opt_obj"
+      let obj = boxedOrFastObjPtrL c (listItemL args 0) false
+      let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = call fastcc [2 x i64] @__tky_vec_get_f64_opt_obj(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", i32 noundef 19)")
+      let _ = storeLocalKindL c dst r @mir.MvVal (lRcMayObj ())
+      true
+    | "array.getOrI64" ->
+      let _ = reqHelper c.mod "vec_get_or_i64_obj"
+      let obj = boxedOrFastObjPtrL c (listItemL args 0) false
+      let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+      let dv = loadLocalAsL c (listItemL args 2) @mir.MvInt
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = call fastcc i64 @__tky_vec_get_or_i64_obj(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", i64 noundef " ++ dv ++ ")")
+      let _ = storeLocalTypedL c dst r @mir.MvInt
+      true
+    | "array.getOrF64" ->
+      let _ = reqHelper c.mod "vec_get_or_f64_obj"
+      let obj = boxedOrFastObjPtrL c (listItemL args 0) false
+      let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+      let dv = loadLocalAsL c (listItemL args 2) @mir.MvF64
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = call fastcc double @__tky_vec_get_or_f64_obj(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", double noundef " ++ dv ++ ")")
+      let _ = storeLocalTypedL c dst r @mir.MvF64
+      true
+    | "mutableArray.newI64" ->
+      let _ = callRtVal0 c dst "tky_mut_array_new_i64"
+      true
+    | "mutableArray.newF64" ->
+      let _ = callRtVal0 c dst "tky_mut_array_new_f64"
+      true
+    | "mutableArray.withCapacityI64" ->
+      let _ = callRtValFromI c dst "tky_mut_array_with_capacity_i64" (listItemL args 0)
+      true
+    | "mutableArray.withCapacityF64" ->
+      let _ = callRtValFromI c dst "tky_mut_array_with_capacity_f64" (listItemL args 0)
+      true
+    | "mutableArray.pushI64" ->
+      let _ = reqHelper c.mod "mut_array_push_i64_obj"
+      let obj = boxedOrFastObjPtrL c (listItemL args 0) false
+      let iv = loadLocalAsL c (listItemL args 1) @mir.MvInt
+      let _ = emitInst c ("call fastcc void @__tky_mut_array_push_i64_obj(ptr noundef " ++ obj ++ ", i64 noundef " ++ iv ++ ")")
+      let _ = storeLocalTypedL c dst "0" @mir.MvUnit
+      true
+    | "mutableArray.pushF64" ->
+      let _ = reqHelper c.mod "mut_array_push_f64_obj"
+      let obj = boxedOrFastObjPtrL c (listItemL args 0) false
+      let fv = loadLocalAsL c (listItemL args 1) @mir.MvF64
+      let _ = emitInst c ("call fastcc void @__tky_mut_array_push_f64_obj(ptr noundef " ++ obj ++ ", double noundef " ++ fv ++ ")")
+      let _ = storeLocalTypedL c dst "0" @mir.MvUnit
+      true
+    | "mutableArray.unsafeSetI64" ->
+      let hname = if unchecked then "mut_array_set_i64_obj_unchecked" else "mut_array_unsafe_set_i64_obj"
+      let _ = reqHelper c.mod hname
+      let obj = boxedOrFastObjPtrL c (listItemL args 0) unchecked
+      let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+      let iv = loadLocalAsL c (listItemL args 2) @mir.MvInt
+      let _ = emitInst c ("call fastcc void @__tky_" ++ hname ++ "(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", i64 noundef " ++ iv ++ ")")
+      let _ = storeLocalTypedL c dst "0" @mir.MvUnit
+      true
+    | "mutableArray.unsafeSetF64" ->
+      let hname = if unchecked then "mut_array_set_f64_obj_unchecked" else "mut_array_unsafe_set_f64_obj"
+      let _ = reqHelper c.mod hname
+      let obj = boxedOrFastObjPtrL c (listItemL args 0) unchecked
+      let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+      let fv = loadLocalAsL c (listItemL args 2) @mir.MvF64
+      let _ = emitInst c ("call fastcc void @__tky_" ++ hname ++ "(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", double noundef " ++ fv ++ ")")
+      let _ = storeLocalTypedL c dst "0" @mir.MvUnit
+      true
+    | "mutableArray.unsafeGetI64" ->
+      let hname = if unchecked then "vec_get_i64_obj_unchecked" else "vec_unsafe_get_i64_obj"
+      let _ = reqHelper c.mod hname
+      let obj = boxedOrFastObjPtrL c (listItemL args 0) unchecked
+      let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = call fastcc i64 @__tky_" ++ hname ++ "(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ")")
+      let _ = storeLocalTypedL c dst r @mir.MvInt
+      true
+    | "mutableArray.unsafeGetF64" ->
+      let hname = if unchecked then "vec_get_f64_obj_unchecked" else "vec_unsafe_get_f64_obj"
+      let _ = reqHelper c.mod hname
+      let obj = boxedOrFastObjPtrL c (listItemL args 0) unchecked
+      let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = call fastcc double @__tky_" ++ hname ++ "(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ")")
+      let _ = storeLocalTypedL c dst r @mir.MvF64
+      true
+    | "mutableArray.getI64" ->
+      let _ = reqHelper c.mod "vec_get_i64_opt_obj"
+      let obj = boxedOrFastObjPtrL c (listItemL args 0) false
+      let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = call fastcc { i64, i1 } @__tky_vec_get_i64_opt_obj(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", i32 noundef 22)")
+      let _ = if c.isFast then storeLocalTypedL c dst r @mir.MvOptInt else storeLocalKindL c dst (emitOptIntToValL c r) @mir.MvVal (lRcMayObj ())
+      true
+    | "mutableArray.getF64" ->
+      let _ = reqHelper c.mod "vec_get_f64_opt_obj"
+      let obj = boxedOrFastObjPtrL c (listItemL args 0) false
+      let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = call fastcc [2 x i64] @__tky_vec_get_f64_opt_obj(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", i32 noundef 22)")
+      let _ = storeLocalKindL c dst r @mir.MvVal (lRcMayObj ())
+      true
+    | "mutableArray.getOrI64" ->
+      let _ = reqHelper c.mod "vec_get_or_i64_obj"
+      let obj = boxedOrFastObjPtrL c (listItemL args 0) false
+      let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+      let dv = loadLocalAsL c (listItemL args 2) @mir.MvInt
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = call fastcc i64 @__tky_vec_get_or_i64_obj(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", i64 noundef " ++ dv ++ ")")
+      let _ = storeLocalTypedL c dst r @mir.MvInt
+      true
+    | "mutableArray.getOrF64" ->
+      let _ = reqHelper c.mod "vec_get_or_f64_obj"
+      let obj = boxedOrFastObjPtrL c (listItemL args 0) false
+      let ix = loadLocalAsL c (listItemL args 1) @mir.MvInt
+      let dv = loadLocalAsL c (listItemL args 2) @mir.MvF64
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = call fastcc double @__tky_vec_get_or_f64_obj(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", double noundef " ++ dv ++ ")")
+      let _ = storeLocalTypedL c dst r @mir.MvF64
+      true
+    | _ -> false
+
+-- ---- Escape-Driven Stack Allocation & RC Elision ----
+
+fn isActiveStackBoxSpecL : @mir_facts.MirStackBoxSpec -> Bool -> List @mir.MirValTy -> Bool
+fn isActiveStackBoxSpecL spec isFast localTys =
+  if not isFast then true
+  else not (isTempBoxedValTyL (@list.getOr localTys spec.localId @mir.MvVal))
+
+fn stackBoxHasInitFlagL : @mir_facts.MirStackBoxSpec -> Bool
+fn stackBoxHasInitFlagL spec =
+  not spec.scalarOnly && spec.fieldCount > 0
+
+fn anyActiveStackBoxLoopL : List @mir_facts.MirStackBoxSpec -> Bool -> List @mir.MirValTy -> Int -> Int -> Bool
+fn anyActiveStackBoxLoopL specs isFast localTys i n =
+  if i >= n then false
+  else if isActiveStackBoxSpecL (listItemL specs i) isFast localTys then true
+  else anyActiveStackBoxLoopL specs isFast localTys (i + 1) n
+
+fn anyActiveStackBoxL : @mir_facts.MirFnEscapeMeta -> Bool -> List @mir.MirValTy -> Bool
+fn anyActiveStackBoxL escMeta isFast localTys =
+  anyActiveStackBoxLoopL escMeta.stackBoxes isFast localTys 0 (@list.len escMeta.stackBoxes)
+
+fn anyActiveNonScalarStackBoxLoopL : List @mir_facts.MirStackBoxSpec -> Bool -> List @mir.MirValTy -> Int -> Int -> Bool
+fn anyActiveNonScalarStackBoxLoopL specs isFast localTys i n =
+  if i >= n then false
+  else
+    let spec = listItemL specs i
+    if isActiveStackBoxSpecL spec isFast localTys && stackBoxHasInitFlagL spec then true
+    else anyActiveNonScalarStackBoxLoopL specs isFast localTys (i + 1) n
+
+fn anyActiveNonScalarStackBoxL : @mir_facts.MirFnEscapeMeta -> Bool -> List @mir.MirValTy -> Bool
+fn anyActiveNonScalarStackBoxL escMeta isFast localTys =
+  anyActiveNonScalarStackBoxLoopL escMeta.stackBoxes isFast localTys 0 (@list.len escMeta.stackBoxes)
+
+fn emitStackBoxDeclsLoopL : LlvmFnCtx -> List @mir_facts.MirStackBoxSpec -> Bool -> List @mir.MirValTy -> Int -> Int -> Unit with { Mut }
+fn emitStackBoxDeclsLoopL c specs isFast localTys i n =
+  if i >= n then ()
+  else
+    let spec = listItemL specs i
+    let _ =
+      if isActiveStackBoxSpecL spec isFast localTys then
+        let idS = @int.toString spec.localId
+        let capS = @int.toString (if spec.fieldCount > 0 then spec.fieldCount else 1)
+        let _ = emitAlloca c ("%_stk_box_" ++ idS) ("alloca { { i8, i8, i16, i32, i64 }, { i64, i32, i32, ptr }, i32, i32, [" ++ capS ++ " x [2 x i64]] }, align 8")
+        if stackBoxHasInitFlagL spec then
+          let flag = "%_stk_init_" ++ idS
+          let _ = emitAlloca c flag "alloca i1, align 1"
+          emitInst c ("store i1 false, ptr " ++ flag ++ ", align 1")
+        else ()
+      else ()
+    emitStackBoxDeclsLoopL c specs isFast localTys (i + 1) n
+
+fn emitStackBoxDeclsL : LlvmFnCtx -> Bool -> List @mir.MirValTy -> Unit with { Mut }
+fn emitStackBoxDeclsL c isFast localTys =
+  emitStackBoxDeclsLoopL c c.escMeta.stackBoxes isFast localTys 0 (@list.len c.escMeta.stackBoxes)
+
+fn emitStackBoxRelFieldsLoopL : LlvmFnCtx -> String -> Int -> Int -> Unit with { Mut }
+fn emitStackBoxRelFieldsLoopL c boxPtr i n =
+  if i >= n then ()
+  else
+    let szTy = abiSizeTy c.mod.abi
+    let off = @int.toString (48 + i * 16)
+    let fp = freshTmp c
+    let fv = freshTmp c
+    let _ = emitInst c (fp ++ " = getelementptr inbounds i8, ptr " ++ boxPtr ++ ", " ++ szTy ++ " " ++ off)
+    let _ = emitInst c (fv ++ " = load [2 x i64], ptr " ++ fp ++ ", align 8")
+    let _ = emitInst c ("call fastcc void @__tky_release([2 x i64] " ++ fv ++ ")")
+    emitStackBoxRelFieldsLoopL c boxPtr (i + 1) n
+
+fn emitStackBoxReleaseOneL : LlvmFnCtx -> @mir_facts.MirStackBoxSpec -> Unit with { Mut }
+fn emitStackBoxReleaseOneL c spec =
+  if stackBoxHasInitFlagL spec then
+    let _ = reqHelper c.mod "release"
+    let idS = @int.toString spec.localId
+    let boxPtr = "%_stk_box_" ++ idS
+    let flagPtr = "%_stk_init_" ++ idS
+    let isInit = freshTmp c
+    let relB = freshBlk c "stk_rel"
+    let doneB = freshBlk c "stk_dn"
+    let _ = emitInst c (isInit ++ " = load i1, ptr " ++ flagPtr ++ ", align 1")
+    let _ = emitCondBr c isInit relB doneB
+    let _ = emitLabel c relB
+    let _ = emitStackBoxRelFieldsLoopL c boxPtr 0 spec.fieldCount
+    let _ = emitInst c ("store i1 false, ptr " ++ flagPtr ++ ", align 1")
+    let _ = emitBr c doneB
+    emitLabel c doneB
+  else ()
+
+fn emitStackBoxReleasesLoopL : LlvmFnCtx -> List @mir_facts.MirStackBoxSpec -> Bool -> List @mir.MirValTy -> Int -> Int -> Unit with { Mut }
+fn emitStackBoxReleasesLoopL c specs isFast localTys i n =
+  if i >= n then ()
+  else
+    let spec = listItemL specs i
+    let _ =
+      if isActiveStackBoxSpecL spec isFast localTys then emitStackBoxReleaseOneL c spec else ()
+    emitStackBoxReleasesLoopL c specs isFast localTys (i + 1) n
+
+fn emitStackBoxReleasesL : LlvmFnCtx -> Bool -> List @mir.MirValTy -> Unit with { Mut }
+fn emitStackBoxReleasesL c isFast localTys =
+  emitStackBoxReleasesLoopL c c.escMeta.stackBoxes isFast localTys 0 (@list.len c.escMeta.stackBoxes)
+
+fn emitStackBoxFieldsStoreL : LlvmFnCtx -> String -> Bool -> List Int -> Int -> Int -> Unit with { Mut }
+fn emitStackBoxFieldsStoreL c boxPtr scalarOnly fields i n =
+  if i >= n then ()
+  else
+    let szTy = abiSizeTy c.mod.abi
+    let fid = listItemL fields i
+    let fty = if c.isFast then fastLocalTyL c fid else @mir.MvVal
+    let raw = loadLocalAsL c fid @mir.MvVal
+    let stored =
+      if scalarOnly || not (isObjOrValTyL fty) then raw
+      else emitRetainExprL c raw @mir.MvVal
+    let fp = freshTmp c
+    let _ = emitInst c (fp ++ " = getelementptr inbounds i8, ptr " ++ boxPtr ++ ", " ++ szTy ++ " " ++ @int.toString (48 + i * 16))
+    let _ = emitInst c ("store [2 x i64] " ++ stored ++ ", ptr " ++ fp ++ ", align 8")
+    emitStackBoxFieldsStoreL c boxPtr scalarOnly fields (i + 1) n
+
+fn emitStackBoxInitL : LlvmFnCtx -> @mir_facts.MirStackBoxSpec -> Int -> Int -> Int -> List Int -> Unit with { Mut }
+fn emitStackBoxInitL c spec dst kind tag fields =
+  let szTy = abiSizeTy c.mod.abi
+  let idS = @int.toString spec.localId
+  let boxPtr = "%_stk_box_" ++ idS
+  let nf = @list.len fields
+  let _ = emitStackBoxReleaseOneL c spec
+  -- meta (offset 0, 16B): shared=2 (TKY_SHARED_IMMORTAL), pool_class=0, base_offset=16
+  let _ = emitInst c ("store { i8, i8, i16, i32, i64 } { i8 2, i8 0, i16 16, i32 0, i64 0 }, ptr " ++ boxPtr ++ ", align 8")
+  -- hdr (offset 16, 24B on both 64-bit and wasm32)
+  let hp = freshTmp c
+  let _ = emitInst c (hp ++ " = getelementptr inbounds i8, ptr " ++ boxPtr ++ ", " ++ szTy ++ " 16")
+  let _ = emitInst c ("store { i64, i32, i32, ptr } { i64 1152921504606846976, i32 " ++ flatBoxKindCodeL kind ++ ", i32 " ++ @int.toString tag ++ ", ptr null }, ptr " ++ hp ++ ", align 8")
+  -- len (offset 40, i32) & _pad (offset 44, i32)
+  let lp = freshTmp c
+  let pp = freshTmp c
+  let _ = emitInst c (lp ++ " = getelementptr inbounds i8, ptr " ++ boxPtr ++ ", " ++ szTy ++ " 40")
+  let _ = emitInst c ("store i32 " ++ @int.toString nf ++ ", ptr " ++ lp ++ ", align 8")
+  let _ = emitInst c (pp ++ " = getelementptr inbounds i8, ptr " ++ boxPtr ++ ", " ++ szTy ++ " 44")
+  let _ = emitInst c ("store i32 0, ptr " ++ pp ++ ", align 4")
+  let _ = emitStackBoxFieldsStoreL c boxPtr spec.scalarOnly fields 0 nf
+  let _ =
+    if stackBoxHasInitFlagL spec then
+      emitInst c ("store i1 true, ptr %_stk_init_" ++ idS ++ ", align 1")
+    else ()
+  if c.isFast then
+    let dty = fastLocalTyL c dst
+    let slot = fastLocalSlotL c dst
+    let _ =
+      if not (@mir_facts.isElidedRcLocal c.escMeta dst) && lRcGet c.rcState dst == 2 then
+        match dty with
+          | @mir.MvObj ->
+            let _ = reqHelper c.mod "release_obj"
+            let old = freshTmp c
+            let _ = emitInst c (old ++ " = load ptr, ptr " ++ slot ++ ", align 8")
+            emitInst c ("call fastcc void @__tky_release_obj(ptr noundef " ++ old ++ ")")
+          | @mir.MvVal ->
+            let _ = reqHelper c.mod "release"
+            let old = freshTmp c
+            let _ = emitInst c (old ++ " = load [2 x i64], ptr " ++ slot ++ ", align 8")
+            emitInst c ("call fastcc void @__tky_release([2 x i64] " ++ old ++ ")")
+          | _ -> ()
+      else ()
+    let _ =
+      match dty with
+        | @mir.MvVal -> emitInst c ("store [2 x i64] " ++ packObjL c hp ++ ", ptr " ++ slot ++ ", align 8")
+        | _ -> emitInst c ("store ptr " ++ hp ++ ", ptr " ++ slot ++ ", align 8")
+    lRcSet c.rcState dst (lRcNonObj ())
+  else
+    let slot = boxedSlotPtrL c dst
+    let _ =
+      if not (@mir_facts.isElidedRcLocal c.escMeta dst) && lRcGet c.rcState dst == 2 then
+        let _ = reqHelper c.mod "release"
+        let old = freshTmp c
+        let _ = emitInst c (old ++ " = load [2 x i64], ptr " ++ slot ++ ", align 8")
+        emitInst c ("call fastcc void @__tky_release([2 x i64] " ++ old ++ ")")
+      else ()
+    let _ = emitInst c ("store [2 x i64] " ++ packObjL c hp ++ ", ptr " ++ slot ++ ", align 8")
+    lRcSet c.rcState dst (lRcNonObj ())

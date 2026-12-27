@@ -128,7 +128,7 @@ fn runCheckE2ETestsDag dir effTarget globalV1 stdCacheDir discoverCacheDir pkgMa
     if @diag.hasErrorDiagnostics res.diags then ()
     else @check_lint.lintIsolatedTests res.checked pkgDiags
 
-pub fn execCheck : GlobalOpts -> CheckOpts -> Unit ! [IoError] with { Io, Fs, Env, Clock, @wasm_runner.WasmRunner, @cache.CacheOs, Mut, Async }
+pub fn execCheck : GlobalOpts -> CheckOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner, @cache.CacheOs, Mut, Async }
 pub fn execCheck g cOpts =
   let t0 = @clock.nowMs ()
   let dir = cOpts.dir
@@ -268,19 +268,6 @@ fn findNodeBinTest () =
   if @str.len envNode > 0 && @fs.exists envNode then envNode
   else "/usr/bin/env"
 
-fn linkAndRunBatch :
-  ResolvedToolchain -> List String -> String -> Int -> Int -> Int -> Int -> Bool -> String ->
-  @cd_check.BatchOutput ! [IoError] with { Proc, Clock, Mut }
-fn linkAndRunBatch tc args bin prep gen compiled start capture label =
-  let argv = ccArgsWith tc args
-  let (linkRc, linkOut, linkErr) = if capture then @proc.capture tc.prog argv else (@proc.run tc.prog argv, "", "")
-  let linked = @clock.nowMs ()
-  if linkRc != 0 then
-    raise (IoError { message = label ++ " (exit " ++ @int.toString linkRc ++ ") " ++ linkOut ++ linkErr })
-  else
-    let (rc, stdout, stderr) = if capture then @proc.capture bin [] else (@proc.run bin [], "", "")
-    @cd_check.BatchOutput { prepMs = prep, genMs = gen, compileMs = compiled, runMs = @clock.nowMs () - linked, cgMs = prep + gen + compiled, linkMs = linked - start, rc = rc, stdout = linkOut ++ stdout, stderr = linkErr ++ stderr }
-
 fn planTestUnits : List @pkg.PackageInfo -> Int -> @mir.MirProgram -> String -> String -> Bool ->
   MutableMap String @cd_check.TestGroup -> MutableArray MissedNativeUnit -> Unit with { Mut }
 fn planTestUnits pkgs i mp root stdRoot coverage groups units =
@@ -316,12 +303,11 @@ fn runNativeTestBatch :
   String -> String -> List @pkg.PackageInfo -> String -> ResolvedToolchain -> String -> Bool ->
   String -> String -> String -> @mir.MirProgram -> @mir.MirOptMeta -> Bool ->
   @cd_check.BatchOutput ! [IoError] with { Io, Fs, Env, Proc, Clock, Mut, Async, @cache.CacheOs }
-fn runNativeTestBatch dir buildDir pkgs incDir tc hostTriple coverage rtLib commonSalt stem mirProg optMeta capture =
+fn runNativeTestBatch dir buildDir pkgs _incDir _tc hostTriple coverage rtLib commonSalt stem mirProg optMeta capture =
   let started = @clock.nowMs ()
   let _ = @fs.mkdirAll buildDir
   let binPath = @cd_util.joinPath buildDir stem
   let usesIbex = @list.len mirProg.tsForeignDecls > 0
-  let ibexDir = if usesIbex then @cd_util.findIbexDir dir else ""
   let ibexLib = if usesIbex then @cd_foreign.requiredIbexLib () else ""
   let extras = @cd_foreign.requiredNativeExtras ()
   let _ =
@@ -340,28 +326,39 @@ fn runNativeTestBatch dir buildDir pkgs incDir tc hostTriple coverage rtLib comm
   let _ = planTestUnits pkgs 0 mirProg root (@cd_util.resolveStdCacheDir root) coverage groups units
   let arities = @mutableMap.new ()
   let _ = @cd_fe.collectUnitArities mirProg.functions 0 (@list.len mirProg.functions) arities (@mutableArray.new ())
-  let clangArgs = @mutableArray.new ()
+  let linkObjs = @mutableArray.new ()
   let triples = @mutableArray.new ()
-  let ibexInc = if usesIbex then @cd_util.joinPath ibexDir "include" else ""
-  let salt = if usesIbex then devObjectSalt tc hostTriple incDir ibexInc else commonSalt
+  let irBytesRef = @ref.new 0
   let generating = @clock.nowMs ()
   let coroPlan = @mir_coro.lowerCoroPlan mirProg None
-  let _ = writeCUnitSourcesWithEscapeAndCoro (@mutableArray.toList units) 0 (@mutableArray.len units) optMeta.fastFns arities optMeta.escapeFns coroPlan salt "_dev_" clangArgs triples
+  let _ = writeLlvmHelpersObj root hostTriple commonSalt false false false linkObjs triples irBytesRef
+  let _ = writeLlvmUnitSources (@mutableArray.toList units) 0 (@mutableArray.len units) optMeta.fastFns arities optMeta.escapeFns coroPlan mirProg.wasmForeignDecls hostTriple commonSalt "_llvm_dev_" false false false linkObjs triples irBytesRef
   let compiling = @clock.nowMs ()
-  let triplesList = @mutableArray.toList triples
-  let _ = compileCUnitTriples ibexInc tc hostTriple triplesList incDir false capture true
+  let dt = resolveLlvmDirectToolchain ()
+  let _ = compileLlvmDirectTriples dt ChunkPolicyC1ObjNoLto (@mutableArray.toList triples) 0 hostTriple false false "-O0"
   let tCg1 = @clock.nowMs ()
-  let _ = @cd_check.appendStrList extras 0 (@list.len extras) clangArgs
-  let _ = @cd_check.appendStrList mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
+  let libsVec = @mutableArray.new ()
+  let _ = @cd_check.appendStrList extras 0 (@list.len extras) libsVec
+  let _ = @cd_check.appendStrList mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) libsVec
   let darwin = @cache.isDarwinTriple hostTriple
-  let _ = @cd_check.collectTestLinkFlags pkgs 0 mirProg.nativeLibs darwin (@mutableMap.new ()) clangArgs
-  let _ = if usesIbex then @mutableArray.push clangArgs ibexLib else ()
-  let _ = @cd_check.appendStrList [rtLib, "-lpthread"] 0 2 clangArgs
-  let _ = appendPostRtLinkFlags hostTriple clangArgs
-  let _ = if usesIbex then @cd_check.appendStrList ["-lm", "-liconv"] 0 2 clangArgs else ()
-  let mold = appendDefaultLinker tc hostTriple false clangArgs
-  let _ = @cd_check.appendStrList ["-o", binPath] 0 2 clangArgs
-  linkAndRunBatch tc (@mutableArray.toList clangArgs) binPath (generating - started) (compiling - generating) (tCg1 - compiling) tCg1 capture ("C compiler failed linking test runner" ++ moldHint mold)
+  let _ = @cd_check.collectTestLinkFlags pkgs 0 mirProg.nativeLibs darwin (@mutableMap.new ()) libsVec
+  let _ = if usesIbex then @mutableArray.push libsVec ibexLib else ()
+  let _ = if usesIbex then @cd_check.appendStrList ["-lm", "-liconv"] 0 2 libsVec else ()
+  let policy = resolveLlvmPipelinePolicy ()
+  let _ = linkLlvmDirectNative dt policy ChunkPolicyC1ObjNoLto root hostTriple (@mutableArray.toList linkObjs) (@mutableArray.toList libsVec) rtLib "" binPath false true "-O0" false ""
+  let linked = @clock.nowMs ()
+  let (rc, stdout, stderr) = if capture then @proc.capture binPath [] else (@proc.run binPath [], "", "")
+  @cd_check.BatchOutput {
+    prepMs = generating - started,
+    genMs = compiling - generating,
+    compileMs = tCg1 - compiling,
+    runMs = @clock.nowMs () - linked,
+    cgMs = tCg1 - started,
+    linkMs = linked - tCg1,
+    rc = rc,
+    stdout = stdout,
+    stderr = stderr
+  }
 
 fn runNativeTestBatchesLoop :
   Bool -> Bool -> String -> String -> List @pkg.PackageInfo -> String -> ResolvedToolchain -> String -> String -> String ->
@@ -526,8 +523,8 @@ fn runTestsCore g tOpts =
         let size = @cd_check.nativeCaseBatchSize count jobs independent usesClock
         let pkgs = testGraph.packages
         let incDir = @cd_util.findRtIncDir dir
-        let tc = resolveNativeToolchain hostTriple hostTriple ""
-        let commonSalt = devObjectSalt tc hostTriple incDir ""
+        let tc = emptyToolchain ()
+        let commonSalt = llvmObjectSalt hostTriple false false "ll" "-O0" ""
         let emitRef = @ref.new 0
         let ccRef = @ref.new 0
         let runRef = @ref.new 0
@@ -588,10 +585,25 @@ fn runTestsCore g tOpts =
           let (ok, opts, reason) = @pkg.resolveArtifactOptions (@pkg.emptyPkgLinkConfig true) tOpts.target (@pkg.emptyCliArtifactOverrides ())
           let _ = if not ok then raise (IoError { message = reason }) else ()
           let isComponent = tOpts.target == "wasm-cm"
-          let (wasmPath, mjsPath, _, _, _) = @cd_wasm.emitWasmFromProgram g.quiet checked mirProg optMeta buildDir opts (not isComponent) "" true false
+          let dt = resolveLlvmDirectToolchain ()
+          let llvmPolicy = resolveLlvmPipelinePolicy ()
+          let effGlobal = @cd_util.joinPath (@cache.resolveGlobalCacheRoot dir) "v1"
+          let wDir = @cd_util.joinPath buildDir "wasm"
+          let _ = @fs.mkdirAll wDir
+          let wStem = @cd_util.resolveWasmArtifactStem mirProg.moduleName
+          let outWasm = @cd_util.joinPath wDir (wStem ++ "_test.wasm")
+          let llOpts = @lrt.LlvmEmitOpts { release = false, optSize = false, sharedHelpers = false, triple = "wasm32-unknown-unknown" }
+          let coroPlan = @mir_coro.lowerCoroPlan mirProg (Some checked)
+          let irCode = @lgen.generateLlvmWithCoroPlan mirProg optMeta coroPlan llOpts
+          let stageLlDir = @fs.mkdtemp (@cd_util.joinPath wDir ".tky-wtest-XXXXXX")
+          let llPath = @cd_util.joinPath stageLlDir (wStem ++ "_test.ll")
+          let objPath = @cd_util.joinPath wDir (wStem ++ "_test.o")
+          let _ = @fs.writeFile llPath irCode
+          let _ = compileLlvmDirectTriples dt ChunkPolicyC1ObjNoLto [(llPath, objPath ++ ".tmp", objPath)] 0 "wasm32-unknown-unknown" true false "-O0"
+          let (wasmPath, mjsPath, _) = finalizeWasmTargetArtifacts dt llvmPolicy ChunkPolicyC1ObjNoLto effGlobal checked mirProg buildDir outWasm [objPath] opts (not isComponent) "-O0" false true "" wDir
           let tCg1 = @clock.nowMs ()
           let _ = emitTestTimings (tMir1 - tFe1) (tCg1 - tCg0) 0
-          if isComponent then @cd_wasm.runWasiComponent wasmPath "" (@array.empty ())
+          if isComponent then @wglue.runWasiComponent wasmPath "" (@array.empty ())
           else
             let nodeBin = findNodeBinTest ()
             let args = if nodeBin == "/usr/bin/env" then ["node", mjsPath] else [mjsPath]
@@ -624,8 +636,8 @@ fn runTestsCore g tOpts =
         let incDir = @cd_util.findRtIncDir dir
         let rtLib = @cd_util.findRtLibPath dir
         let hostTriple = detectHostTriple ()
-        let tc = resolveNativeToolchain hostTriple hostTriple ""
-        let commonSalt = devObjectSalt tc hostTriple incDir ""
+        let tc = emptyToolchain ()
+        let commonSalt = llvmObjectSalt hostTriple false false "ll" "-O0" ""
         let emitRef = @ref.new 0
         let ccRef = @ref.new 0
         let runRef = @ref.new 0

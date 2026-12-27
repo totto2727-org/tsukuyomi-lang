@@ -1,0 +1,1222 @@
+-- Pure zero-import Wasm Component Model LLVM IR wrapper emitter and Component encoder (@wasm_glue).
+-- Uses Zig tky-runtime wasm32 exports directly (cabi_realloc, tky_wasm_*), overriding
+-- weak tky_wasm_stderr_write with a strong no-op so pure libraries drop all WASI imports.
+
+fn lceW : MutableBuffer -> String -> Unit with { Mut }
+fn lceW b s = @mutableBuffer.pushStr b s
+
+fn lceWl : MutableBuffer -> String -> Unit with { Mut }
+fn lceWl b s =
+  let _ = @mutableBuffer.pushStr b s
+  @mutableBuffer.pushByte b 10
+
+fn lceAlignTo : Int -> Int -> Int
+fn lceAlignTo off al = @wasm_cm.cabiAlignTo off al
+
+fn lceDummySpan : Unit -> @syn.Span
+fn lceDummySpan () = @syn.Span { file = "", line = 0, col = 0 }
+
+fn lceDummyDef : Unit -> @typ.DefId
+fn lceDummyDef () = @typ.DefId { pkg = (-1), name = "" }
+
+fn lceDummyRec : Unit -> @typ.RecordInfo with { Mut }
+fn lceDummyRec () =
+  @typ.RecordInfo {
+    id = lceDummyDef (), name = "", vis = @syn.VisPrivate, typeParams = [],
+    fieldNames = [], fieldTys = [], fieldIndex = @map.empty (),
+    whereClause = None, derivesSchema = false, schemaOpts = @typ.emptySchemaDeriveOpts (), isFiberLocal = false, span = lceDummySpan ()
+  }
+
+fn lceDummyAdt : Unit -> @typ.AdtInfo
+fn lceDummyAdt () =
+  @typ.AdtInfo {
+    id = lceDummyDef (), vis = @syn.VisPrivate, typeParams = [],
+    variants = [], derivesSchema = false, schemaOpts = @typ.emptySchemaDeriveOpts (), isFiberLocal = false, span = lceDummySpan ()
+  }
+
+fn lceDummyErr : Unit -> @typ.ErrorInfo with { Mut }
+fn lceDummyErr () =
+  @typ.ErrorInfo {
+    id = lceDummyDef (), name = "", vis = @syn.VisPrivate, tag = 0,
+    fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), span = lceDummySpan ()
+  }
+
+fn lceDummyFn : Unit -> @typ.FnInfo with { Mut }
+fn lceDummyFn () =
+  @typ.FnInfo {
+    name = "", vis = @syn.VisPrivate, params = [], paramTys = [], retTy = @typ.TUnit,
+    effects = @typ.pureRow (), hasExplicitSig = false, reqExprs = [], ensExprs = [],
+    body = @syn.EUnit (lceDummySpan ()), span = lceDummySpan (),
+    traitBounds = [], polyLitObls = [], isMonoTemplate = false
+  }
+
+pub(all) record CmExportSpec {
+  mirExp : @mir.MirExport,
+  kebabName : String,
+  cmParams : Array (Int, String, @wasm_cm.CabiTyLayout),
+  resOpt : Option @wasm_cm.CabiTyLayout,
+  argsFlat : @wasm_cm.CabiFlat,
+  resFlat : @wasm_cm.CabiFlat,
+  hasEffectErrors : Bool,
+  multiErrDefs : List @typ.DefId,
+  okOpt : Option @wasm_cm.CabiTyLayout,
+  errOpt : Option @wasm_cm.CabiTyLayout
+}
+
+fn lceFindPkgByPath : List @typ.CheckedPkg -> String -> Int -> Option @typ.CheckedPkg
+fn lceFindPkgByPath pkgs target i =
+  if i < 0 || i >= @list.len pkgs then None
+  else
+    let p = @list.at pkgs i
+    if p.path == target then Some p
+    else lceFindPkgByPath pkgs target (i + 1)
+
+fn lceCollectParamFlats : Array (Int, String, @wasm_cm.CabiTyLayout) -> Int -> @wasm_cm.CabiFlat -> @wasm_cm.CabiFlat
+fn lceCollectParamFlats ps i acc =
+  if i < 0 || i >= @array.len ps then acc
+  else
+    let (_, _, lay) = @array.at ps i
+    lceCollectParamFlats ps (i + 1) (@wasm_cm.cabiFlatPair acc lay.flat)
+
+fn lceCollectErrDefs : List String -> Map String @typ.DefId -> Int -> MutableArray @typ.DefId -> Unit with { Mut }
+fn lceCollectErrDefs ks errMap i out =
+  if i < 0 || i >= @list.len ks then ()
+  else
+    let _ = @mutableArray.push out (@map.getOr errMap (@list.at ks i) (lceDummyDef ()))
+    lceCollectErrDefs ks errMap (i + 1) out
+
+pub fn collectCmExportSpecs : @mir.MirProgram -> @typ.CheckedWorkspace -> Array CmExportSpec ! [IoError] with { Mut }
+pub fn collectCmExportSpecs prog ws =
+  let out = @mutableArray.new ()
+  let _ = collectCmExportSpecsLoop prog.exports ws 0 out
+  @mutableArray.toArray out
+
+fn collectCmExportSpecsLoop : List @mir.MirExport -> @typ.CheckedWorkspace -> Int -> MutableArray CmExportSpec -> Unit ! [IoError] with { Mut }
+fn collectCmExportSpecsLoop exps ws i out =
+  if i < 0 || i >= @list.len exps then ()
+  else
+    let exp = @list.at exps i
+    let pkg =
+      match lceFindPkgByPath ws.packages exp.pkgPath 0 with
+        | Some p -> p
+        | None -> raise (IoError { message = "wasm-cm: cannot find package for export " ++ exp.pkgPath ++ "." ++ exp.fnName })
+    let finfo =
+      if @map.has pkg.fns exp.fnName then @map.getOr pkg.fns exp.fnName (lceDummyFn ())
+      else raise (IoError { message = "wasm-cm: cannot find function info for export " ++ exp.pkgPath ++ "." ++ exp.fnName })
+    let (params, resOpt) = @wasm_cm.cabiLayoutFnSignature ws exp.fnName finfo
+    let argsFlat = lceCollectParamFlats params 0 (@wasm_cm.cabiFlatUnit ())
+    let resFlat =
+      match resOpt with
+        | Some l -> l.flat
+        | None -> @wasm_cm.cabiFlatUnit ()
+    let errKs = @map.keys finfo.effects.errors
+    let errLen = @list.len errKs
+    let hasErr = errLen > 0
+    let okOpt = if @wasm_cm.cmIsUnitTy finfo.retTy then None else Some (@wasm_cm.cabiLayoutTy ws finfo.retTy)
+    let (multiErrDefs, errOpt) =
+      if errLen == 0 then ([], None)
+      else if errLen == 1 then
+        let d = @map.getOr finfo.effects.errors (@list.at errKs 0) (lceDummyDef ())
+        ([], Some (@wasm_cm.cabiLayoutErrorDef ws d))
+      else
+        let ds = @mutableArray.new ()
+        let _ = lceCollectErrDefs errKs finfo.effects.errors 0 ds
+        let dlist = @mutableArray.toList ds
+        (dlist, Some (@wasm_cm.cabiLayoutMultiError ws exp.fnName dlist))
+    let _ = @mutableArray.push out (CmExportSpec {
+      mirExp = exp,
+      kebabName = @wasm_cm.toRawKebabCase exp.fnName,
+      cmParams = params,
+      resOpt = resOpt,
+      argsFlat = argsFlat,
+      resFlat = resFlat,
+      hasEffectErrors = hasErr,
+      multiErrDefs = multiErrDefs,
+      okOpt = okOpt,
+      errOpt = errOpt
+    })
+    collectCmExportSpecsLoop exps ws (i + 1) out
+
+-- ---- LLVM IR Emitter for Pure Wasm-CM Libraries ----
+
+record LceCtx {
+  defs : MutableBuffer,
+  helpers : MutableBuffer,
+  tmpId : Ref,
+  blkId : Ref,
+  listLowerFns : MutableMap String String,
+  listLiftFns : MutableMap String String
+}
+
+fn lceTmp : LceCtx -> String with { Mut }
+fn lceTmp c =
+  let id = @ref.get c.tmpId
+  let _ = @ref.set c.tmpId (id + 1)
+  "%t" ++ @int.toString id
+
+fn lceBlk : LceCtx -> String -> String with { Mut }
+fn lceBlk c pfx =
+  let id = @ref.get c.blkId
+  let _ = @ref.set c.blkId (id + 1)
+  pfx ++ "_" ++ @int.toString id
+
+fn lceVtLlvm : Int -> String
+fn lceVtLlvm vt =
+  if vt == 1 then "i64"
+  else if vt == 2 then "float"
+  else if vt == 3 then "double"
+  else "i32"
+
+fn lceLoadInst : LceCtx -> MutableBuffer -> String -> Int -> String -> Int -> String with { Mut }
+fn lceLoadInst c b base off ty bytes =
+  let p = lceTmp c
+  let v = lceTmp c
+  let _ = lceWl b ("  " ++ p ++ " = getelementptr i8, ptr " ++ base ++ ", i32 " ++ @int.toString off)
+  let _ = lceWl b ("  " ++ v ++ " = load " ++ ty ++ ", ptr " ++ p ++ ", align " ++ @int.toString bytes)
+  v
+
+fn lceStoreInst : LceCtx -> MutableBuffer -> String -> Int -> String -> String -> Int -> Unit with { Mut }
+fn lceStoreInst c b base off ty val bytes =
+  let p = lceTmp c
+  let _ = lceWl b ("  " ++ p ++ " = getelementptr i8, ptr " ++ base ++ ", i32 " ++ @int.toString off)
+  lceWl b ("  store " ++ ty ++ " " ++ val ++ ", ptr " ++ p ++ ", align " ++ @int.toString bytes)
+
+fn lceStoreVal : LceCtx -> MutableBuffer -> String -> Int -> String -> String -> Unit with { Mut }
+fn lceStoreVal c b dstPtr off tagI32 payloadI64 =
+  let t64 = lceTmp c
+  let _ = lceStoreInst c b dstPtr off "i32" tagI32 4
+  let _ = lceStoreInst c b dstPtr (off + 4) "i32" "0" 4
+  let _ = t64
+  lceStoreInst c b dstPtr (off + 8) "i64" payloadI64 8
+
+fn lceLoadValTag : LceCtx -> MutableBuffer -> String -> Int -> String with { Mut }
+fn lceLoadValTag c b srcPtr off = lceLoadInst c b srcPtr off "i32" 4
+
+fn lceLoadValPayload : LceCtx -> MutableBuffer -> String -> Int -> String with { Mut }
+fn lceLoadValPayload c b srcPtr off = lceLoadInst c b srcPtr (off + 8) "i64" 8
+
+fn lcePackValFromPtr : LceCtx -> MutableBuffer -> String -> Int -> String with { Mut }
+fn lcePackValFromPtr c b srcPtr off =
+  let tag = lceLoadValTag c b srcPtr off
+  let pay = lceLoadValPayload c b srcPtr off
+  let tag64 = lceTmp c
+  let p0 = lceTmp c
+  let p1 = lceTmp c
+  let _ = lceWl b ("  " ++ tag64 ++ " = zext i32 " ++ tag ++ " to i64")
+  let _ = lceWl b ("  " ++ p0 ++ " = insertvalue [2 x i64] poison, i64 " ++ tag64 ++ ", 0")
+  let _ = lceWl b ("  " ++ p1 ++ " = insertvalue [2 x i64] " ++ p0 ++ ", i64 " ++ pay ++ ", 1")
+  p1
+
+fn lceEmitPtrToI64 : LceCtx -> MutableBuffer -> String -> String with { Mut }
+fn lceEmitPtrToI64 c b ptrVal =
+  let i = lceTmp c
+  let w = lceTmp c
+  let _ = lceWl b ("  " ++ i ++ " = ptrtoint ptr " ++ ptrVal ++ " to i32")
+  let _ = lceWl b ("  " ++ w ++ " = zext i32 " ++ i ++ " to i64")
+  w
+
+fn lceEmitI64ToPtr : LceCtx -> MutableBuffer -> String -> String with { Mut }
+fn lceEmitI64ToPtr c b valI64 =
+  let i = lceTmp c
+  let p = lceTmp c
+  let _ = lceWl b ("  " ++ i ++ " = trunc i64 " ++ valI64 ++ " to i32")
+  let _ = lceWl b ("  " ++ p ++ " = inttoptr i32 " ++ i ++ " to ptr")
+  p
+
+fn lceLayoutKey : @wasm_cm.CabiTyLayout -> String with { Mut }
+fn lceLayoutKey lay =
+  match lay.kind with
+    | @wasm_cm.CkUnit -> "u"
+    | @wasm_cm.CkBool -> "b"
+    | @wasm_cm.CkS8 -> "s8"
+    | @wasm_cm.CkU8 -> "u8"
+    | @wasm_cm.CkS16 -> "s16"
+    | @wasm_cm.CkU16 -> "u16"
+    | @wasm_cm.CkS32 -> "s32"
+    | @wasm_cm.CkU32 -> "u32"
+    | @wasm_cm.CkS64 -> "s64"
+    | @wasm_cm.CkU64 -> "u64"
+    | @wasm_cm.CkF32 -> "f32"
+    | @wasm_cm.CkF64 -> "f64"
+    | @wasm_cm.CkChar -> "ch"
+    | @wasm_cm.CkString -> "str"
+    | @wasm_cm.CkBytes -> "bytes"
+    | @wasm_cm.CkMutBuf -> "mbuf"
+    | @wasm_cm.CkList inner -> "l_" ++ lceLayoutKey inner
+    | @wasm_cm.CkArray inner -> "a_" ++ lceLayoutKey inner
+    | @wasm_cm.CkTuple fs -> "tup_" ++ @int.toString (@array.len fs) ++ "_" ++ lceFieldsKey fs 0
+    | @wasm_cm.CkRecord nm fs -> "rec_" ++ @pkg.sanitizeIdent nm ++ "_" ++ lceFieldsKey fs 0
+    | @wasm_cm.CkEnum nm cnt -> "en_" ++ @pkg.sanitizeIdent nm ++ "_" ++ @int.toString cnt
+    | @wasm_cm.CkVariant nm _ _ cs -> "va_" ++ @pkg.sanitizeIdent nm ++ "_" ++ @int.toString (@array.len cs)
+    | @wasm_cm.CkOption _ _ inner -> "opt_" ++ lceLayoutKey inner
+    | @wasm_cm.CkResult _ _ okOpt errOpt ->
+      let okK =
+        match okOpt with
+          | Some l -> lceLayoutKey l
+          | None -> "u"
+      let errK =
+        match errOpt with
+          | Some l -> lceLayoutKey l
+          | None -> "u"
+      "res_" ++ okK ++ "_" ++ errK
+    | @wasm_cm.CkError nm _ _ -> "err_" ++ @pkg.sanitizeIdent nm
+
+fn lceFieldsKey : Array @wasm_cm.CabiFieldInfo -> Int -> String with { Mut }
+fn lceFieldsKey fs i =
+  if i < 0 || i >= @array.len fs then ""
+  else
+    let f = @array.at fs i
+    lceLayoutKey f.layout ++ "_" ++ lceFieldsKey fs (i + 1)
+
+fn lceEmitLowerFromMem : LceCtx -> MutableBuffer -> @wasm_cm.CabiTyLayout -> String -> Int -> String -> Int -> Unit with { Mut }
+fn lceEmitLowerFromMem c b lay srcPtr srcOff dstPtr dstOff =
+  match lay.kind with
+    | @wasm_cm.CkUnit -> lceStoreVal c b dstPtr dstOff "0" "0"
+    | @wasm_cm.CkBool ->
+      let v = lceLoadInst c b srcPtr srcOff "i8" 1
+      let z = lceTmp c
+      let _ = lceWl b ("  " ++ z ++ " = zext i8 " ++ v ++ " to i64")
+      lceStoreVal c b dstPtr dstOff "2" z
+    | @wasm_cm.CkS8 ->
+      let v = lceLoadInst c b srcPtr srcOff "i8" 1
+      let s = lceTmp c
+      let _ = lceWl b ("  " ++ s ++ " = sext i8 " ++ v ++ " to i64")
+      lceStoreVal c b dstPtr dstOff "1" s
+    | @wasm_cm.CkU8 ->
+      let v = lceLoadInst c b srcPtr srcOff "i8" 1
+      let z = lceTmp c
+      let _ = lceWl b ("  " ++ z ++ " = zext i8 " ++ v ++ " to i64")
+      lceStoreVal c b dstPtr dstOff "1" z
+    | @wasm_cm.CkS16 ->
+      let v = lceLoadInst c b srcPtr srcOff "i16" 2
+      let s = lceTmp c
+      let _ = lceWl b ("  " ++ s ++ " = sext i16 " ++ v ++ " to i64")
+      lceStoreVal c b dstPtr dstOff "1" s
+    | @wasm_cm.CkU16 ->
+      let v = lceLoadInst c b srcPtr srcOff "i16" 2
+      let z = lceTmp c
+      let _ = lceWl b ("  " ++ z ++ " = zext i16 " ++ v ++ " to i64")
+      lceStoreVal c b dstPtr dstOff "1" z
+    | @wasm_cm.CkS32 ->
+      let v = lceLoadInst c b srcPtr srcOff "i32" 4
+      let s = lceTmp c
+      let _ = lceWl b ("  " ++ s ++ " = sext i32 " ++ v ++ " to i64")
+      lceStoreVal c b dstPtr dstOff "1" s
+    | @wasm_cm.CkU32 ->
+      let v = lceLoadInst c b srcPtr srcOff "i32" 4
+      let z = lceTmp c
+      let _ = lceWl b ("  " ++ z ++ " = zext i32 " ++ v ++ " to i64")
+      lceStoreVal c b dstPtr dstOff "1" z
+    | @wasm_cm.CkChar ->
+      let v = lceLoadInst c b srcPtr srcOff "i32" 4
+      let z = lceTmp c
+      let _ = lceWl b ("  " ++ z ++ " = zext i32 " ++ v ++ " to i64")
+      lceStoreVal c b dstPtr dstOff "1" z
+    | @wasm_cm.CkS64 ->
+      let v = lceLoadInst c b srcPtr srcOff "i64" 8
+      lceStoreVal c b dstPtr dstOff "1" v
+    | @wasm_cm.CkU64 ->
+      let v = lceLoadInst c b srcPtr srcOff "i64" 8
+      lceStoreVal c b dstPtr dstOff "6" v
+    | @wasm_cm.CkF32 ->
+      let v = lceLoadInst c b srcPtr srcOff "i32" 4
+      let z = lceTmp c
+      let _ = lceWl b ("  " ++ z ++ " = zext i32 " ++ v ++ " to i64")
+      lceStoreVal c b dstPtr dstOff "5" z
+    | @wasm_cm.CkF64 ->
+      let v = lceLoadInst c b srcPtr srcOff "i64" 8
+      lceStoreVal c b dstPtr dstOff "4" v
+    | @wasm_cm.CkString ->
+      let p = lceLoadInst c b srcPtr srcOff "ptr" 4
+      let n = lceLoadInst c b srcPtr (srcOff + 4) "i32" 4
+      let sObj = lceTmp c
+      let _ = lceWl b ("  " ++ sObj ++ " = call ptr @__tky_cm_adopt_str(ptr " ++ p ++ ", i32 " ++ n ++ ")")
+      lceStoreVal c b dstPtr dstOff "3" (lceEmitPtrToI64 c b sObj)
+    | @wasm_cm.CkBytes ->
+      let p = lceLoadInst c b srcPtr srcOff "ptr" 4
+      let n = lceLoadInst c b srcPtr (srcOff + 4) "i32" 4
+      let bObj = lceTmp c
+      let _ = lceWl b ("  " ++ bObj ++ " = call ptr @__tky_cm_adopt_bytes(ptr " ++ p ++ ", i32 " ++ n ++ ")")
+      lceStoreVal c b dstPtr dstOff "3" (lceEmitPtrToI64 c b bObj)
+    | @wasm_cm.CkMutBuf ->
+      let p = lceLoadInst c b srcPtr srcOff "ptr" 4
+      let n = lceLoadInst c b srcPtr (srcOff + 4) "i32" 4
+      let bObj = lceTmp c
+      let _ = lceWl b ("  " ++ bObj ++ " = call ptr @__tky_cm_adopt_bytes(ptr " ++ p ++ ", i32 " ++ n ++ ")")
+      lceStoreVal c b dstPtr dstOff "3" (lceEmitPtrToI64 c b bObj)
+    | @wasm_cm.CkList elem ->
+      let p = lceLoadInst c b srcPtr srcOff "ptr" 4
+      let n = lceLoadInst c b srcPtr (srcOff + 4) "i32" 4
+      let helper = lceEnsureListLower c elem 5
+      let lObj = lceTmp c
+      let _ = lceWl b ("  " ++ lObj ++ " = call ptr @" ++ helper ++ "(ptr " ++ p ++ ", i32 " ++ n ++ ")")
+      lceStoreVal c b dstPtr dstOff "3" (lceEmitPtrToI64 c b lObj)
+    | @wasm_cm.CkArray elem ->
+      let p = lceLoadInst c b srcPtr srcOff "ptr" 4
+      let n = lceLoadInst c b srcPtr (srcOff + 4) "i32" 4
+      let helper = lceEnsureListLower c elem 19
+      let aObj = lceTmp c
+      let _ = lceWl b ("  " ++ aObj ++ " = call ptr @" ++ helper ++ "(ptr " ++ p ++ ", i32 " ++ n ++ ")")
+      lceStoreVal c b dstPtr dstOff "3" (lceEmitPtrToI64 c b aObj)
+    | @wasm_cm.CkTuple fields -> lceEmitLowerBoxFromMem c b 4 0 fields srcPtr srcOff dstPtr dstOff
+    | @wasm_cm.CkRecord _ fields -> lceEmitLowerBoxFromMem c b 2 0 fields srcPtr srcOff dstPtr dstOff
+    | @wasm_cm.CkError _ tag fields -> lceEmitLowerBoxFromMem c b 8 tag fields srcPtr srcOff dstPtr dstOff
+    | @wasm_cm.CkEnum _ _ ->
+      let d = lceLoadInst c b srcPtr srcOff "i32" 4
+      let boxP = lceTmp c
+      let _ = lceWl b ("  " ++ boxP ++ " = call ptr @tky_wasm_box_new(i32 3, i32 " ++ d ++ ", i32 0, ptr null)")
+      lceStoreVal c b dstPtr dstOff "3" (lceEmitPtrToI64 c b boxP)
+    | @wasm_cm.CkOption discSize pOff inner ->
+      let d = lceLoadDisc c b discSize srcPtr srcOff
+      let bSome = lceBlk c "opt_some"
+      let bNone = lceBlk c "opt_none"
+      let bEnd = lceBlk c "opt_end"
+      let cond = lceTmp c
+      let tmpF = lceTmp c
+      let _ = lceWl b ("  " ++ cond ++ " = icmp ne i32 " ++ d ++ ", 0")
+      let _ = lceWl b ("  br i1 " ++ cond ++ ", label %" ++ bSome ++ ", label %" ++ bNone)
+      let _ = lceWl b (bSome ++ ":")
+      let _ = lceWl b ("  " ++ tmpF ++ " = alloca [2 x i64], align 8")
+      let _ = lceEmitLowerFromMem c b inner srcPtr (srcOff + pOff) tmpF 0
+      let someObj = lceTmp c
+      let _ = lceWl b ("  " ++ someObj ++ " = call ptr @tky_wasm_box_new(i32 3, i32 1, i32 1, ptr " ++ tmpF ++ ")")
+      let _ = lceStoreVal c b dstPtr dstOff "3" (lceEmitPtrToI64 c b someObj)
+      let _ = lceWl b ("  call void @tky_wasm_release(i32 " ++ lceLoadValTag c b tmpF 0 ++ ", i64 " ++ lceLoadValPayload c b tmpF 0 ++ ")")
+      let _ = lceWl b ("  br label %" ++ bEnd)
+      let _ = lceWl b (bNone ++ ":")
+      let noneObj = lceTmp c
+      let _ = lceWl b ("  " ++ noneObj ++ " = call ptr @tky_wasm_box_new(i32 3, i32 0, i32 0, ptr null)")
+      let _ = lceStoreVal c b dstPtr dstOff "3" (lceEmitPtrToI64 c b noneObj)
+      let _ = lceWl b ("  br label %" ++ bEnd)
+      lceWl b (bEnd ++ ":")
+    | _ -> lceStoreVal c b dstPtr dstOff "0" "0"
+
+fn lceLoadDisc : LceCtx -> MutableBuffer -> Int -> String -> Int -> String with { Mut }
+fn lceLoadDisc c b discSize srcPtr off =
+  if discSize == 1 then
+    let v = lceLoadInst c b srcPtr off "i8" 1
+    let z = lceTmp c
+    let _ = lceWl b ("  " ++ z ++ " = zext i8 " ++ v ++ " to i32")
+    z
+  else if discSize == 2 then
+    let v = lceLoadInst c b srcPtr off "i16" 2
+    let z = lceTmp c
+    let _ = lceWl b ("  " ++ z ++ " = zext i16 " ++ v ++ " to i32")
+    z
+  else
+    lceLoadInst c b srcPtr off "i32" 4
+
+fn lceStoreDisc : LceCtx -> MutableBuffer -> Int -> String -> Int -> String -> Unit with { Mut }
+fn lceStoreDisc c b discSize dstPtr off valI32 =
+  if discSize == 1 then
+    let tr = lceTmp c
+    let _ = lceWl b ("  " ++ tr ++ " = trunc i32 " ++ valI32 ++ " to i8")
+    lceStoreInst c b dstPtr off "i8" tr 1
+  else if discSize == 2 then
+    let tr = lceTmp c
+    let _ = lceWl b ("  " ++ tr ++ " = trunc i32 " ++ valI32 ++ " to i16")
+    lceStoreInst c b dstPtr off "i16" tr 2
+  else
+    lceStoreInst c b dstPtr off "i32" valI32 4
+
+fn lceEmitLowerBoxFromMem : LceCtx -> MutableBuffer -> Int -> Int -> Array @wasm_cm.CabiFieldInfo -> String -> Int -> String -> Int -> Unit with { Mut }
+fn lceEmitLowerBoxFromMem c b kind tag fields srcPtr srcOff dstPtr dstOff =
+  let n = @array.len fields
+  if n == 0 then
+    let obj = lceTmp c
+    let _ = lceWl b ("  " ++ obj ++ " = call ptr @tky_wasm_box_new(i32 " ++ @int.toString kind ++ ", i32 " ++ @int.toString tag ++ ", i32 0, ptr null)")
+    lceStoreVal c b dstPtr dstOff "3" (lceEmitPtrToI64 c b obj)
+  else
+    let arr = lceTmp c
+    let _ = lceWl b ("  " ++ arr ++ " = call ptr @tky_wasm_alloc_raw(i32 " ++ @int.toString (n * 16) ++ ", i32 8)")
+    let _ = lceLowerFieldsLoop c b fields 0 srcPtr srcOff arr
+    let obj = lceTmp c
+    let _ = lceWl b ("  " ++ obj ++ " = call ptr @tky_wasm_box_new(i32 " ++ @int.toString kind ++ ", i32 " ++ @int.toString tag ++ ", i32 " ++ @int.toString n ++ ", ptr " ++ arr ++ ")")
+    let _ = lceReleaseBufLoop c b arr 0 n
+    let _ = lceWl b ("  call void @tky_wasm_free_raw(ptr " ++ arr ++ ")")
+    lceStoreVal c b dstPtr dstOff "3" (lceEmitPtrToI64 c b obj)
+
+fn lceLowerFieldsLoop : LceCtx -> MutableBuffer -> Array @wasm_cm.CabiFieldInfo -> Int -> String -> Int -> String -> Unit with { Mut }
+fn lceLowerFieldsLoop c b fields i srcPtr srcOff dstArr =
+  if i < 0 || i >= @array.len fields then ()
+  else
+    let f = @array.at fields i
+    let _ = lceEmitLowerFromMem c b f.layout srcPtr (srcOff + f.offset) dstArr (i * 16)
+    lceLowerFieldsLoop c b fields (i + 1) srcPtr srcOff dstArr
+
+fn lceReleaseBufLoop : LceCtx -> MutableBuffer -> String -> Int -> Int -> Unit with { Mut }
+fn lceReleaseBufLoop c b buf i n =
+  if i >= n then ()
+  else
+    let t = lceLoadValTag c b buf (i * 16)
+    let p = lceLoadValPayload c b buf (i * 16)
+    let _ = lceWl b ("  call void @tky_wasm_release(i32 " ++ t ++ ", i64 " ++ p ++ ")")
+    lceReleaseBufLoop c b buf (i + 1) n
+
+fn lceEnsureListLower : LceCtx -> @wasm_cm.CabiTyLayout -> Int -> String with { Mut }
+fn lceEnsureListLower c elem kind =
+  let key = "l_" ++ @int.toString kind ++ "_" ++ lceLayoutKey elem
+  if @mutableMap.has c.listLowerFns key then @mutableMap.getOr c.listLowerFns key ""
+  else
+    let sym = "__tky_cm_ll_" ++ @int.toString (@mutableMap.len c.listLowerFns)
+    let _ = @mutableMap.set c.listLowerFns key sym
+    let hb = @mutableBuffer.new ()
+    let _ = lceWl hb ("define internal ptr @" ++ sym ++ "(ptr %p, i32 %n) nounwind {")
+    let _ = lceWl hb "entry:"
+    let _ = lceWl hb "  %empty = icmp sle i32 %n, 0"
+    let _ = lceWl hb "  br i1 %empty, label %ret_empty, label %mk"
+    let _ = lceWl hb "ret_empty:"
+    let _ = lceWl hb "  call void @tky_wasm_free_raw(ptr %p)"
+    let _ = lceWl hb ("  %eo = call ptr @tky_wasm_box_new(i32 " ++ @int.toString kind ++ ", i32 0, i32 0, ptr null)")
+    let _ = lceWl hb "  ret ptr %eo"
+    let _ = lceWl hb "mk:"
+    let _ = lceWl hb "  %bytes = mul i32 %n, 16"
+    let _ = lceWl hb "  %arr = call ptr @tky_wasm_alloc_raw(i32 %bytes, i32 8)"
+    let _ = lceWl hb "  %i = alloca i32, align 4"
+    let _ = lceWl hb "  store i32 0, ptr %i, align 4"
+    let _ = lceWl hb "  br label %loop"
+    let _ = lceWl hb "loop:"
+    let _ = lceWl hb "  %iv = load i32, ptr %i, align 4"
+    let _ = lceWl hb "  %done = icmp sge i32 %iv, %n"
+    let _ = lceWl hb "  br i1 %done, label %fin, label %body"
+    let _ = lceWl hb "body:"
+    let _ = lceWl hb ("  %soff = mul i32 %iv, " ++ @int.toString elem.size)
+    let _ = lceWl hb "  %sp = getelementptr i8, ptr %p, i32 %soff"
+    let _ = lceWl hb "  %doff = mul i32 %iv, 16"
+    let _ = lceWl hb "  %dp = getelementptr i8, ptr %arr, i32 %doff"
+    let _ = lceEmitLowerFromMem c hb elem "%sp" 0 "%dp" 0
+    let _ = lceWl hb "  %ni = add i32 %iv, 1"
+    let _ = lceWl hb "  store i32 %ni, ptr %i, align 4"
+    let _ = lceWl hb "  br label %loop"
+    let _ = lceWl hb "fin:"
+    let _ = lceWl hb "  call void @tky_wasm_free_raw(ptr %p)"
+    let _ = lceWl hb ("  %obj = call ptr @tky_wasm_box_new(i32 " ++ @int.toString kind ++ ", i32 0, i32 %n, ptr %arr)")
+    let _ = lceWl hb "  store i32 0, ptr %i, align 4"
+    let _ = lceWl hb "  br label %rel"
+    let _ = lceWl hb "rel:"
+    let _ = lceWl hb "  %rv = load i32, ptr %i, align 4"
+    let _ = lceWl hb "  %rdone = icmp sge i32 %rv, %n"
+    let _ = lceWl hb "  br i1 %rdone, label %rdone_blk, label %rbody"
+    let _ = lceWl hb "rbody:"
+    let _ = lceWl hb "  %roff = mul i32 %rv, 16"
+    let _ = lceWl hb "  %rp = getelementptr i8, ptr %arr, i32 %roff"
+    let _ = lceWl hb ("  call void @tky_wasm_release(i32 " ++ lceLoadValTag c hb "%rp" 0 ++ ", i64 " ++ lceLoadValPayload c hb "%rp" 0 ++ ")")
+    let _ = lceWl hb "  %nr = add i32 %rv, 1"
+    let _ = lceWl hb "  store i32 %nr, ptr %i, align 4"
+    let _ = lceWl hb "  br label %rel"
+    let _ = lceWl hb "rdone_blk:"
+    let _ = lceWl hb "  call void @tky_wasm_free_raw(ptr %arr)"
+    let _ = lceWl hb "  ret ptr %obj"
+    let _ = lceWl hb "}\n"
+    let _ = lceW c.helpers (@mutableBuffer.toString hb)
+    sym
+
+fn lceEmitLiftToMem : LceCtx -> MutableBuffer -> @wasm_cm.CabiTyLayout -> String -> Int -> String -> Int -> Unit with { Mut }
+fn lceEmitLiftToMem c b lay srcValPtr srcOff dstPtr dstOff =
+  match lay.kind with
+    | @wasm_cm.CkUnit -> ()
+    | @wasm_cm.CkBool ->
+      let p = lceLoadValPayload c b srcValPtr srcOff
+      let tr = lceTmp c
+      let _ = lceWl b ("  " ++ tr ++ " = trunc i64 " ++ p ++ " to i8")
+      lceStoreInst c b dstPtr dstOff "i8" tr 1
+    | @wasm_cm.CkS8 ->
+      let p = lceLoadValPayload c b srcValPtr srcOff
+      let tr = lceTmp c
+      let _ = lceWl b ("  " ++ tr ++ " = trunc i64 " ++ p ++ " to i8")
+      lceStoreInst c b dstPtr dstOff "i8" tr 1
+    | @wasm_cm.CkU8 ->
+      let p = lceLoadValPayload c b srcValPtr srcOff
+      let tr = lceTmp c
+      let _ = lceWl b ("  " ++ tr ++ " = trunc i64 " ++ p ++ " to i8")
+      lceStoreInst c b dstPtr dstOff "i8" tr 1
+    | @wasm_cm.CkS16 ->
+      let p = lceLoadValPayload c b srcValPtr srcOff
+      let tr = lceTmp c
+      let _ = lceWl b ("  " ++ tr ++ " = trunc i64 " ++ p ++ " to i16")
+      lceStoreInst c b dstPtr dstOff "i16" tr 2
+    | @wasm_cm.CkU16 ->
+      let p = lceLoadValPayload c b srcValPtr srcOff
+      let tr = lceTmp c
+      let _ = lceWl b ("  " ++ tr ++ " = trunc i64 " ++ p ++ " to i16")
+      lceStoreInst c b dstPtr dstOff "i16" tr 2
+    | @wasm_cm.CkS32 ->
+      let p = lceLoadValPayload c b srcValPtr srcOff
+      let tr = lceTmp c
+      let _ = lceWl b ("  " ++ tr ++ " = trunc i64 " ++ p ++ " to i32")
+      lceStoreInst c b dstPtr dstOff "i32" tr 4
+    | @wasm_cm.CkU32 ->
+      let p = lceLoadValPayload c b srcValPtr srcOff
+      let tr = lceTmp c
+      let _ = lceWl b ("  " ++ tr ++ " = trunc i64 " ++ p ++ " to i32")
+      lceStoreInst c b dstPtr dstOff "i32" tr 4
+    | @wasm_cm.CkChar ->
+      let p = lceLoadValPayload c b srcValPtr srcOff
+      let tr = lceTmp c
+      let _ = lceWl b ("  " ++ tr ++ " = trunc i64 " ++ p ++ " to i32")
+      lceStoreInst c b dstPtr dstOff "i32" tr 4
+    | @wasm_cm.CkS64 ->
+      let p = lceLoadValPayload c b srcValPtr srcOff
+      lceStoreInst c b dstPtr dstOff "i64" p 8
+    | @wasm_cm.CkU64 ->
+      let p = lceLoadValPayload c b srcValPtr srcOff
+      lceStoreInst c b dstPtr dstOff "i64" p 8
+    | @wasm_cm.CkF32 ->
+      let p = lceLoadValPayload c b srcValPtr srcOff
+      let tr = lceTmp c
+      let _ = lceWl b ("  " ++ tr ++ " = trunc i64 " ++ p ++ " to i32")
+      lceStoreInst c b dstPtr dstOff "i32" tr 4
+    | @wasm_cm.CkF64 ->
+      let p = lceLoadValPayload c b srcValPtr srcOff
+      lceStoreInst c b dstPtr dstOff "i64" p 8
+    | @wasm_cm.CkString ->
+      let obj = lceEmitI64ToPtr c b (lceLoadValPayload c b srcValPtr srcOff)
+      let len = lceLoadInst c b obj 24 "i32" 4
+      let dataP = lceTmp c
+      let _ = lceWl b ("  " ++ dataP ++ " = getelementptr i8, ptr " ++ obj ++ ", i32 28")
+      let _ = lceStoreInst c b dstPtr dstOff "ptr" dataP 4
+      lceStoreInst c b dstPtr (dstOff + 4) "i32" len 4
+    | @wasm_cm.CkBytes ->
+      let obj = lceEmitI64ToPtr c b (lceLoadValPayload c b srcValPtr srcOff)
+      let len = lceLoadInst c b obj 24 "i32" 4
+      let dataP = lceLoadInst c b obj 32 "ptr" 4
+      let _ = lceStoreInst c b dstPtr dstOff "ptr" dataP 4
+      lceStoreInst c b dstPtr (dstOff + 4) "i32" len 4
+    | @wasm_cm.CkMutBuf ->
+      let obj = lceEmitI64ToPtr c b (lceLoadValPayload c b srcValPtr srcOff)
+      let len = lceLoadInst c b obj 24 "i32" 4
+      let dataP = lceLoadInst c b obj 32 "ptr" 4
+      let _ = lceStoreInst c b dstPtr dstOff "ptr" dataP 4
+      lceStoreInst c b dstPtr (dstOff + 4) "i32" len 4
+    | @wasm_cm.CkList elem ->
+      let obj = lceEmitI64ToPtr c b (lceLoadValPayload c b srcValPtr srcOff)
+      let helper = lceEnsureListLift c elem false
+      let dp = lceTmp c
+      let _ = lceWl b ("  " ++ dp ++ " = getelementptr i8, ptr " ++ dstPtr ++ ", i32 " ++ @int.toString dstOff)
+      lceWl b ("  call void @" ++ helper ++ "(ptr " ++ obj ++ ", ptr " ++ dp ++ ")")
+    | @wasm_cm.CkArray elem ->
+      let obj = lceEmitI64ToPtr c b (lceLoadValPayload c b srcValPtr srcOff)
+      let helper = lceEnsureListLift c elem true
+      let dp = lceTmp c
+      let _ = lceWl b ("  " ++ dp ++ " = getelementptr i8, ptr " ++ dstPtr ++ ", i32 " ++ @int.toString dstOff)
+      lceWl b ("  call void @" ++ helper ++ "(ptr " ++ obj ++ ", ptr " ++ dp ++ ")")
+    | @wasm_cm.CkTuple fields -> lceEmitLiftBoxToMem c b fields srcValPtr srcOff dstPtr dstOff
+    | @wasm_cm.CkRecord _ fields -> lceEmitLiftBoxToMem c b fields srcValPtr srcOff dstPtr dstOff
+    | @wasm_cm.CkError _ _ fields -> lceEmitLiftBoxToMem c b fields srcValPtr srcOff dstPtr dstOff
+    | @wasm_cm.CkEnum _ _ ->
+      let obj = lceEmitI64ToPtr c b (lceLoadValPayload c b srcValPtr srcOff)
+      let tag = lceLoadInst c b obj 12 "i32" 4
+      lceStoreInst c b dstPtr dstOff "i32" tag 4
+    | @wasm_cm.CkOption discSize pOff inner ->
+      let obj = lceEmitI64ToPtr c b (lceLoadValPayload c b srcValPtr srcOff)
+      let tag = lceLoadInst c b obj 12 "i32" 4
+      let isSome = lceTmp c
+      let bSome = lceBlk c "lo_some"
+      let bNone = lceBlk c "lo_none"
+      let bEnd = lceBlk c "lo_end"
+      let _ = lceWl b ("  " ++ isSome ++ " = icmp ne i32 " ++ tag ++ ", 0")
+      let _ = lceWl b ("  br i1 " ++ isSome ++ ", label %" ++ bSome ++ ", label %" ++ bNone)
+      let _ = lceWl b (bSome ++ ":")
+      let _ = lceStoreDisc c b discSize dstPtr dstOff "1"
+      let _ = lceEmitLiftToMem c b inner obj 32 dstPtr (dstOff + pOff)
+      let _ = lceWl b ("  br label %" ++ bEnd)
+      let _ = lceWl b (bNone ++ ":")
+      let _ = lceStoreDisc c b discSize dstPtr dstOff "0"
+      let _ = lceWl b ("  br label %" ++ bEnd)
+      lceWl b (bEnd ++ ":")
+    | _ -> ()
+
+fn lceEmitLiftBoxToMem : LceCtx -> MutableBuffer -> Array @wasm_cm.CabiFieldInfo -> String -> Int -> String -> Int -> Unit with { Mut }
+fn lceEmitLiftBoxToMem c b fields srcValPtr srcOff dstPtr dstOff =
+  let obj = lceEmitI64ToPtr c b (lceLoadValPayload c b srcValPtr srcOff)
+  lceLiftFieldsLoop c b fields 0 obj dstPtr dstOff
+
+fn lceLiftFieldsLoop : LceCtx -> MutableBuffer -> Array @wasm_cm.CabiFieldInfo -> Int -> String -> String -> Int -> Unit with { Mut }
+fn lceLiftFieldsLoop c b fields i obj dstPtr dstOff =
+  if i < 0 || i >= @array.len fields then ()
+  else
+    let f = @array.at fields i
+    let _ = lceEmitLiftToMem c b f.layout obj (32 + i * 16) dstPtr (dstOff + f.offset)
+    lceLiftFieldsLoop c b fields (i + 1) obj dstPtr dstOff
+
+fn lceEnsureListLift : LceCtx -> @wasm_cm.CabiTyLayout -> Bool -> String with { Mut }
+fn lceEnsureListLift c elem isArray =
+  let key = "u_" ++ (if isArray then "a_" else "l_") ++ lceLayoutKey elem
+  if @mutableMap.has c.listLiftFns key then @mutableMap.getOr c.listLiftFns key ""
+  else
+    let sym = "__tky_cm_ul_" ++ @int.toString (@mutableMap.len c.listLiftFns)
+    let _ = @mutableMap.set c.listLiftFns key sym
+    let hb = @mutableBuffer.new ()
+    let _ = lceWl hb ("define internal void @" ++ sym ++ "(ptr %obj, ptr %dst) nounwind {")
+    let _ = lceWl hb "entry:"
+    let _ = lceWl hb "  %np = getelementptr i8, ptr %obj, i32 24"
+    let _ = lceWl hb "  %n = load i32, ptr %np, align 4"
+    let _ = lceWl hb "  %empty = icmp sle i32 %n, 0"
+    let _ = lceWl hb "  br i1 %empty, label %ret_empty, label %mk"
+    let _ = lceWl hb "ret_empty:"
+    let _ = lceStoreInst c hb "%dst" 0 "ptr" "null" 4
+    let _ = lceStoreInst c hb "%dst" 4 "i32" "0" 4
+    let _ = lceWl hb "  ret void"
+    let _ = lceWl hb "mk:"
+    let _ = lceWl hb ("  %bytes = mul i32 %n, " ++ @int.toString elem.size)
+    let _ = lceWl hb "  %out = call ptr @tky_wasm_alloc_raw(i32 %bytes, i32 8)"
+    let _ = lceWl hb "  call void @__tky_cm_push_raw(ptr %out)"
+    let _ =
+      if isArray then
+        let _ = lceWl hb "  %dp_ptr = getelementptr i8, ptr %obj, i32 32"
+        lceWl hb "  %elems = load ptr, ptr %dp_ptr, align 4"
+      else
+        lceWl hb "  %elems = getelementptr i8, ptr %obj, i32 32"
+    let _ = lceWl hb "  %i = alloca i32, align 4"
+    let _ = lceWl hb "  store i32 0, ptr %i, align 4"
+    let _ = lceWl hb "  br label %loop"
+    let _ = lceWl hb "loop:"
+    let _ = lceWl hb "  %iv = load i32, ptr %i, align 4"
+    let _ = lceWl hb "  %done = icmp sge i32 %iv, %n"
+    let _ = lceWl hb "  br i1 %done, label %fin, label %body"
+    let _ = lceWl hb "body:"
+    let _ = lceWl hb "  %soff = mul i32 %iv, 16"
+    let _ = lceWl hb "  %sp = getelementptr i8, ptr %elems, i32 %soff"
+    let _ = lceWl hb ("  %doff = mul i32 %iv, " ++ @int.toString elem.size)
+    let _ = lceWl hb "  %dp = getelementptr i8, ptr %out, i32 %doff"
+    let _ = lceEmitLiftToMem c hb elem "%sp" 0 "%dp" 0
+    let _ = lceWl hb "  %ni = add i32 %iv, 1"
+    let _ = lceWl hb "  store i32 %ni, ptr %i, align 4"
+    let _ = lceWl hb "  br label %loop"
+    let _ = lceWl hb "fin:"
+    let _ = lceStoreInst c hb "%dst" 0 "ptr" "%out" 4
+    let _ = lceStoreInst c hb "%dst" 4 "i32" "%n" 4
+    let _ = lceWl hb "  ret void"
+    let _ = lceWl hb "}\n"
+    let _ = lceW c.helpers (@mutableBuffer.toString hb)
+    sym
+
+fn lceEmitCommonHelpers : MutableBuffer -> Unit with { Mut }
+fn lceEmitCommonHelpers b =
+  let _ = lceWl b (emitWasmCmNoopStderrIr ())
+  let _ = lceWl b "@__tky_cm_ctx = internal global ptr null, align 4"
+  let _ = lceWl b "@__tky_cm_env = internal global ptr null, align 4"
+  let _ = lceWl b "@__tky_cm_post_tag = internal global i32 0, align 4"
+  let _ = lceWl b "@__tky_cm_post_val = internal global i64 0, align 8"
+  let _ = lceWl b "@__tky_cm_raw_head = internal global ptr null, align 4"
+  let _ = lceWl b "@__tky_cm_out_val = internal global [2 x i64] zeroinitializer, align 8"
+  let _ = lceWl b "@__tky_cm_ret_area = internal global [128 x i8] zeroinitializer, align 8"
+  let _ = lceWl b "declare ptr @tky_wasm_fiber_ctx_new() nounwind"
+  let _ = lceWl b "declare ptr @tky_wasm_env_new() nounwind"
+  let _ = lceWl b "declare ptr @tky_wasm_alloc_raw(i32 noundef, i32 noundef) nounwind"
+  let _ = lceWl b "declare void @tky_wasm_free_raw(ptr noundef) nounwind"
+  let _ = lceWl b "declare ptr @tky_wasm_str_alloc_uninit(i32 noundef) nounwind"
+  let _ = lceWl b "declare ptr @tky_wasm_box_new(i32 noundef, i32 noundef, i32 noundef, ptr noundef) nounwind"
+  let _ = lceWl b "declare void @tky_wasm_release(i32 noundef, i64 noundef) nounwind"
+  let _ = lceWl b "declare ptr @memcpy(ptr noundef, ptr noundef, i32 noundef) nounwind"
+  let _ = lceWl b "declare void @tky_mut_buf_from_raw(ptr sret([2 x i64]) align 8, ptr noundef, i32 noundef) nounwind"
+  let _ = lceWl b "define internal void @__tky_cm_ensure_ctx() nounwind {"
+  let _ = lceWl b "  %c = load ptr, ptr @__tky_cm_ctx, align 4"
+  let _ = lceWl b "  %ok = icmp ne ptr %c, null"
+  let _ = lceWl b "  br i1 %ok, label %done, label %init"
+  let _ = lceWl b "init:"
+  let _ = lceWl b "  %nc = call ptr @tky_wasm_fiber_ctx_new()"
+  let _ = lceWl b "  store ptr %nc, ptr @__tky_cm_ctx, align 4"
+  let _ = lceWl b "  %ne = call ptr @tky_wasm_env_new()"
+  let _ = lceWl b "  store ptr %ne, ptr @__tky_cm_env, align 4"
+  let _ = lceWl b "  br label %done"
+  let _ = lceWl b "done:\n  ret void\n}"
+  let _ = lceWl b "define internal ptr @__tky_cm_adopt_str(ptr %p, i32 %n) nounwind {"
+  let _ = lceWl b "  %obj = call ptr @tky_wasm_str_alloc_uninit(i32 %n)"
+  let _ = lceWl b "  %nz = icmp sgt i32 %n, 0"
+  let _ = lceWl b "  br i1 %nz, label %cp, label %done"
+  let _ = lceWl b "cp:"
+  let _ = lceWl b "  %dst = getelementptr i8, ptr %obj, i32 28"
+  let _ = lceWl b "  call ptr @memcpy(ptr %dst, ptr %p, i32 %n)"
+  let _ = lceWl b "  call void @tky_wasm_free_raw(ptr %p)"
+  let _ = lceWl b "  br label %done"
+  let _ = lceWl b "done:\n  ret ptr %obj\n}"
+  let _ = lceWl b "define internal ptr @__tky_cm_adopt_bytes(ptr %p, i32 %n) nounwind {"
+  let _ = lceWl b "  %slot = alloca [2 x i64], align 8"
+  let _ = lceWl b "  call void @tky_mut_buf_from_raw(ptr sret([2 x i64]) align 8 %slot, ptr %p, i32 %n)"
+  let _ = lceWl b "  %nz = icmp ne ptr %p, null"
+  let _ = lceWl b "  br i1 %nz, label %fr, label %done"
+  let _ = lceWl b "fr:"
+  let _ = lceWl b "  call void @tky_wasm_free_raw(ptr %p)"
+  let _ = lceWl b "  br label %done"
+  let _ = lceWl b "done:"
+  let _ = lceWl b "  %p1 = getelementptr i8, ptr %slot, i32 8"
+  let _ = lceWl b "  %vi = load i64, ptr %p1, align 8"
+  let _ = lceWl b "  %ti = trunc i64 %vi to i32"
+  let _ = lceWl b "  %obj = inttoptr i32 %ti to ptr"
+  let _ = lceWl b "  ret ptr %obj\n}"
+  let _ = lceWl b "define internal void @__tky_cm_push_raw(ptr %p) nounwind {"
+  let _ = lceWl b "  %node = call ptr @tky_wasm_alloc_raw(i32 8, i32 4)"
+  let _ = lceWl b "  %prev = load ptr, ptr @__tky_cm_raw_head, align 4"
+  let _ = lceWl b "  store ptr %prev, ptr %node, align 4"
+  let _ = lceWl b "  %np = getelementptr i8, ptr %node, i32 4"
+  let _ = lceWl b "  store ptr %p, ptr %np, align 4"
+  let _ = lceWl b "  store ptr %node, ptr @__tky_cm_raw_head, align 4"
+  let _ = lceWl b "  ret void\n}"
+  let _ = lceWl b "define internal void @__tky_cm_free_raws() nounwind {"
+  let _ = lceWl b "  br label %loop"
+  let _ = lceWl b "loop:"
+  let _ = lceWl b "  %cur = load ptr, ptr @__tky_cm_raw_head, align 4"
+  let _ = lceWl b "  %ok = icmp ne ptr %cur, null"
+  let _ = lceWl b "  br i1 %ok, label %body, label %done"
+  let _ = lceWl b "body:"
+  let _ = lceWl b "  %next = load ptr, ptr %cur, align 4"
+  let _ = lceWl b "  %pp = getelementptr i8, ptr %cur, i32 4"
+  let _ = lceWl b "  %raw = load ptr, ptr %pp, align 4"
+  let _ = lceWl b "  call void @tky_wasm_free_raw(ptr %raw)"
+  let _ = lceWl b "  call void @tky_wasm_free_raw(ptr %cur)"
+  let _ = lceWl b "  store ptr %next, ptr @__tky_cm_raw_head, align 4"
+  let _ = lceWl b "  br label %loop"
+  let _ = lceWl b "done:\n  ret void\n}"
+  ()
+
+fn lceFormatFlatParams : Array Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn lceFormatFlatParams lanes i out =
+  if i < 0 || i >= @array.len lanes then ()
+  else
+    let _ = if i > 0 then lceW out ", " else ()
+    let _ = lceW out (lceVtLlvm (@array.at lanes i) ++ " %p" ++ @int.toString i)
+    lceFormatFlatParams lanes (i + 1) out
+
+fn lceEmitOneExport : LceCtx -> CmExportSpec -> Unit with { Mut }
+fn lceEmitOneExport c sp =
+  let b = c.defs
+  let lift = @wasm_cm.cabiSyncLift sp.argsFlat sp.resFlat 0 0 0
+  let indirectArgs = @array.len sp.argsFlat.lanes > 16
+  let indirectRes = @array.len sp.resFlat.lanes > 1
+  let nParams = @array.len sp.cmParams
+  let totalMir = sp.mirExp.paramCount
+  let paramSig =
+    if indirectArgs then "ptr %arg_ptr"
+    else
+      let pb = @mutableBuffer.new ()
+      let _ = lceFormatFlatParams sp.argsFlat.lanes 0 pb
+      @mutableBuffer.toString pb
+  let retSig =
+    if indirectRes then "ptr"
+    else if @array.len lift.results == 0 then "void"
+    else lceVtLlvm (@array.at lift.results 0)
+  let _ = lceWl b ("declare i32 @" ++ sp.mirExp.cSymbol ++ "(ptr, ptr" ++ lceRepeatValTy totalMir ++ ", ptr) nounwind")
+  let _ = lceWl b ("define dso_local " ++ retSig ++ " @cm_" ++ sp.kebabName ++ "(" ++ paramSig ++ ") nounwind {")
+  let _ = lceWl b "entry:"
+  let _ = lceWl b "  call void @__tky_cm_ensure_ctx()"
+  let _ = lceWl b "  %ctx = load ptr, ptr @__tky_cm_ctx, align 4"
+  let _ = lceWl b "  %env = load ptr, ptr @__tky_cm_env, align 4"
+  let _ =
+    if nParams > 0 then
+      let _ = lceWl b ("  %args = alloca [" ++ @int.toString nParams ++ " x [2 x i64]], align 8")
+      if indirectArgs then
+        let _ = lceLowerIndirectParams c b sp.cmParams 0 "%arg_ptr" "%args"
+        lceWl b "  call void @tky_wasm_free_raw(ptr %arg_ptr)"
+      else
+        lceLowerFlatParams c b sp.cmParams sp.argsFlat.lanes 0 0 "%args"
+    else ()
+  let _ = lceStoreVal c b "@__tky_cm_out_val" 0 "0" "0"
+  let callArgs = lceBuildCallArgs c b 0 totalMir sp.cmParams "%args"
+  let _ = lceWl b ("  %st = call i32 @" ++ sp.mirExp.cSymbol ++ "(ptr %ctx, ptr %env" ++ callArgs ++ ", ptr @__tky_cm_out_val)")
+  let _ = if nParams > 0 then lceReleaseBufLoop c b "%args" 0 nParams else ()
+  let _ =
+    match sp.resOpt with
+      | None ->
+        let _ = lceWl b "  %bad = icmp ne i32 %st, 0"
+        let _ = lceWl b "  br i1 %bad, label %trap, label %ok"
+        let _ = lceWl b "trap:\n  unreachable\nok:\n  ret void"
+        ()
+      | Some resLay ->
+        let _ = lceWl b "  %bad = icmp ne i32 %st, 0"
+        let _ = lceWl b "  br i1 %bad, label %trap, label %ok"
+        let _ = lceWl b "trap:\n  unreachable\nok:"
+        if indirectRes then
+          let _ =
+            if lift.needsPostReturn then
+              let _ = lceWl b ("  store i32 " ++ lceLoadValTag c b "@__tky_cm_out_val" 0 ++ ", ptr @__tky_cm_post_tag, align 4")
+              let _ = lceWl b ("  store i64 " ++ lceLoadValPayload c b "@__tky_cm_out_val" 0 ++ ", ptr @__tky_cm_post_val, align 8")
+              lceEmitLiftToMem c b resLay "@__tky_cm_out_val" 0 "@__tky_cm_ret_area" 0
+            else
+              let _ = lceEmitLiftToMem c b resLay "@__tky_cm_out_val" 0 "@__tky_cm_ret_area" 0
+              lceWl b ("  call void @tky_wasm_release(i32 " ++ lceLoadValTag c b "@__tky_cm_out_val" 0 ++ ", i64 " ++ lceLoadValPayload c b "@__tky_cm_out_val" 0 ++ ")")
+          lceWl b "  ret ptr @__tky_cm_ret_area"
+        else if @array.len lift.results == 0 then
+          let _ = lceWl b ("  call void @tky_wasm_release(i32 " ++ lceLoadValTag c b "@__tky_cm_out_val" 0 ++ ", i64 " ++ lceLoadValPayload c b "@__tky_cm_out_val" 0 ++ ")")
+          lceWl b "  ret void"
+        else
+          let tmpRet = lceTmp c
+          let _ = lceWl b ("  " ++ tmpRet ++ " = alloca [16 x i8], align 8")
+          let _ = lceEmitLiftToMem c b resLay "@__tky_cm_out_val" 0 tmpRet 0
+          let vt = lceVtLlvm (@array.at lift.results 0)
+          let rv = lceLoadInst c b tmpRet 0 vt (if vt == "i64" || vt == "double" then 8 else 4)
+          let _ = lceWl b ("  call void @tky_wasm_release(i32 " ++ lceLoadValTag c b "@__tky_cm_out_val" 0 ++ ", i64 " ++ lceLoadValPayload c b "@__tky_cm_out_val" 0 ++ ")")
+          lceWl b ("  ret " ++ vt ++ " " ++ rv)
+  let _ = lceWl b "}\n"
+  if lift.needsPostReturn then
+    let _ = lceWl b ("define dso_local void @cabi_post_" ++ sp.kebabName ++ "(ptr %ret_ptr) nounwind {")
+    let _ = lceWl b "  call void @__tky_cm_free_raws()"
+    let _ = lceWl b "  %pt = load i32, ptr @__tky_cm_post_tag, align 4"
+    let _ = lceWl b "  %pv = load i64, ptr @__tky_cm_post_val, align 8"
+    let _ = lceWl b "  %nz = icmp ne i32 %pt, 0"
+    let _ = lceWl b "  br i1 %nz, label %rel, label %done"
+    let _ = lceWl b "rel:"
+    let _ = lceWl b "  call void @tky_wasm_release(i32 %pt, i64 %pv)"
+    let _ = lceWl b "  store i32 0, ptr @__tky_cm_post_tag, align 4"
+    let _ = lceWl b "  store i64 0, ptr @__tky_cm_post_val, align 8"
+    let _ = lceWl b "  br label %done"
+    let _ = lceWl b "done:\n  ret void\n}\n"
+    ()
+  else ()
+
+fn lceRepeatValTy : Int -> String
+fn lceRepeatValTy n =
+  if n <= 0 then "" else ", [2 x i64]" ++ lceRepeatValTy (n - 1)
+
+fn lceFindMirSlot : Array (Int, String, @wasm_cm.CabiTyLayout) -> Int -> Int -> Int
+fn lceFindMirSlot params mirIdx i =
+  if i < 0 || i >= @array.len params then (-1)
+  else
+    let (pIdx, _, _) = @array.at params i
+    if pIdx == mirIdx then i else lceFindMirSlot params mirIdx (i + 1)
+
+fn lceBuildCallArgs : LceCtx -> MutableBuffer -> Int -> Int -> Array (Int, String, @wasm_cm.CabiTyLayout) -> String -> String with { Mut }
+fn lceBuildCallArgs c b mirIdx totalMir params argsBuf =
+  if mirIdx >= totalMir then ""
+  else
+    let slot = lceFindMirSlot params mirIdx 0
+    let argVal = if slot < 0 then "zeroinitializer" else lcePackValFromPtr c b argsBuf (slot * 16)
+    ", [2 x i64] " ++ argVal ++ lceBuildCallArgs c b (mirIdx + 1) totalMir params argsBuf
+
+fn lceLowerIndirectParams : LceCtx -> MutableBuffer -> Array (Int, String, @wasm_cm.CabiTyLayout) -> Int -> String -> String -> Unit with { Mut }
+fn lceLowerIndirectParams c b params i srcPtr dstBuf =
+  if i < 0 || i >= @array.len params then ()
+  else
+    let cursor = @ref.new 0
+    let _ = lceLowerIndirectLoop c b params 0 cursor srcPtr dstBuf
+    ()
+
+fn lceLowerIndirectLoop : LceCtx -> MutableBuffer -> Array (Int, String, @wasm_cm.CabiTyLayout) -> Int -> Ref -> String -> String -> Unit with { Mut }
+fn lceLowerIndirectLoop c b params i cursor srcPtr dstBuf =
+  if i < 0 || i >= @array.len params then ()
+  else
+    let (_, _, lay) = @array.at params i
+    let off = lceAlignTo (@ref.get cursor) lay.align
+    let _ = @ref.set cursor (off + lay.size)
+    let _ = lceEmitLowerFromMem c b lay srcPtr off dstBuf (i * 16)
+    lceLowerIndirectLoop c b params (i + 1) cursor srcPtr dstBuf
+
+fn lceLowerFlatParams : LceCtx -> MutableBuffer -> Array (Int, String, @wasm_cm.CabiTyLayout) -> Array Int -> Int -> Int -> String -> Unit with { Mut }
+fn lceLowerFlatParams c b params lanes i cursor dstBuf =
+  if i < 0 || i >= @array.len params then ()
+  else
+    let (_, _, lay) = @array.at params i
+    let mem = lceTmp c
+    let _ = lceWl b ("  " ++ mem ++ " = alloca [" ++ @int.toString (if lay.size > 0 then lay.size else 8) ++ " x i8], align 8")
+    let next = lceStoreFlatToMem c b lay lanes cursor mem 0
+    let _ = lceEmitLowerFromMem c b lay mem 0 dstBuf (i * 16)
+    lceLowerFlatParams c b params lanes (i + 1) next dstBuf
+
+fn lceStoreFlatToMem : LceCtx -> MutableBuffer -> @wasm_cm.CabiTyLayout -> Array Int -> Int -> String -> Int -> Int with { Mut }
+fn lceStoreFlatToMem c b lay _lanes cursor dstPtr off =
+  let n = @array.len lay.flat.lanes
+  let _ = lceStoreFlatLanesLoop c b lay.flat.lanes 0 cursor dstPtr off
+  cursor + n
+
+fn lceStoreFlatLanesLoop : LceCtx -> MutableBuffer -> Array Int -> Int -> Int -> String -> Int -> Unit with { Mut }
+fn lceStoreFlatLanesLoop c b flatLanes i cursor dstPtr curOff =
+  if i < 0 || i >= @array.len flatLanes then ()
+  else
+    let vt = lceVtLlvm (@array.at flatLanes i)
+    let al = if vt == "i64" || vt == "double" then 8 else 4
+    let alignedOff = lceAlignTo curOff al
+    let _ = lceStoreInst c b dstPtr alignedOff vt ("%p" ++ @int.toString (cursor + i)) al
+    lceStoreFlatLanesLoop c b flatLanes (i + 1) cursor dstPtr (alignedOff + al)
+
+pub fn emitCmLibraryExportsIr : @mir.MirProgram -> @typ.CheckedWorkspace -> (String, List String) ! [IoError] with { Mut }
+pub fn emitCmLibraryExportsIr prog ws =
+  let specs = collectCmExportSpecs prog ws
+  let ctx = LceCtx {
+    defs = @mutableBuffer.new (),
+    helpers = @mutableBuffer.new (),
+    tmpId = @ref.new 0,
+    blkId = @ref.new 0,
+    listLowerFns = @mutableMap.new (),
+    listLiftFns = @mutableMap.new ()
+  }
+  let exports = @mutableArray.fromList ["cabi_realloc", "memory", "tky_live_allocations"]
+  let _ = lceEmitCommonHelpers ctx.helpers
+  let _ = emitAllCmExportsLoop ctx specs 0 exports
+  let out = @mutableBuffer.new ()
+  let _ = lceWl out "target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20\""
+  let _ = lceWl out "target triple = \"wasm32-unknown-unknown\"\n"
+  let _ = lceW out (@mutableBuffer.toString ctx.helpers)
+  let _ = lceW out (@mutableBuffer.toString ctx.defs)
+  (@mutableBuffer.toString out, @mutableArray.toList exports)
+
+fn emitAllCmExportsLoop : LceCtx -> Array CmExportSpec -> Int -> MutableArray String -> Unit with { Mut }
+fn emitAllCmExportsLoop ctx specs i exports =
+  if i < 0 || i >= @array.len specs then ()
+  else
+    let sp = @array.at specs i
+    let _ = lceEmitOneExport ctx sp
+    let _ = @mutableArray.push exports ("cm_" ++ sp.kebabName)
+    let lift = @wasm_cm.cabiSyncLift sp.argsFlat sp.resFlat 0 0 0
+    let _ = if lift.needsPostReturn then @mutableArray.push exports ("cabi_post_" ++ sp.kebabName) else ()
+    emitAllCmExportsLoop ctx specs (i + 1) exports
+
+-- ---- Component Model Wrapping (ported from cm_component.tky) ----
+
+record CmTypeCtx {
+  enc : @wasm_cm.ComponentEncoder,
+  namedIdx : MutableMap String Int,
+  anonIdx : MutableMap String Int
+}
+
+fn cmValTyKey : @wasm_cm.CmValTy -> String
+fn cmValTyKey vt =
+  match vt with
+    | @wasm_cm.CmBool -> "bool"
+    | @wasm_cm.CmS8 -> "s8"
+    | @wasm_cm.CmU8 -> "u8"
+    | @wasm_cm.CmS16 -> "s16"
+    | @wasm_cm.CmU16 -> "u16"
+    | @wasm_cm.CmS32 -> "s32"
+    | @wasm_cm.CmU32 -> "u32"
+    | @wasm_cm.CmS64 -> "s64"
+    | @wasm_cm.CmU64 -> "u64"
+    | @wasm_cm.CmF32 -> "f32"
+    | @wasm_cm.CmF64 -> "f64"
+    | @wasm_cm.CmChar -> "char"
+    | @wasm_cm.CmString -> "string"
+    | @wasm_cm.CmTypeIdx idx -> "t" ++ @int.toString idx
+
+fn cmOptValTyKey : @wasm_cm.CmOptValTy -> String
+fn cmOptValTyKey opt =
+  match opt with
+    | @wasm_cm.CmNoVal -> "_"
+    | @wasm_cm.CmSomeVal vt -> cmValTyKey vt
+
+fn cmInternListTy : CmTypeCtx -> @wasm_cm.CmValTy -> Int with { Mut }
+fn cmInternListTy ctx elem =
+  let k = "list<" ++ cmValTyKey elem ++ ">"
+  if @mutableMap.has ctx.anonIdx k then @mutableMap.getOr ctx.anonIdx k 0
+  else
+    let idx = @wasm_cm.addTypeList ctx.enc elem
+    let _ = @mutableMap.set ctx.anonIdx k idx
+    idx
+
+fn cmInternOptionTy : CmTypeCtx -> @wasm_cm.CmValTy -> Int with { Mut }
+fn cmInternOptionTy ctx inner =
+  let k = "opt<" ++ cmValTyKey inner ++ ">"
+  if @mutableMap.has ctx.anonIdx k then @mutableMap.getOr ctx.anonIdx k 0
+  else
+    let idx = @wasm_cm.addTypeOption ctx.enc inner
+    let _ = @mutableMap.set ctx.anonIdx k idx
+    idx
+
+fn cmInternResultTy : CmTypeCtx -> @wasm_cm.CmOptValTy -> @wasm_cm.CmOptValTy -> Int with { Mut }
+fn cmInternResultTy ctx okOpt errOpt =
+  let k = "res<" ++ cmOptValTyKey okOpt ++ "," ++ cmOptValTyKey errOpt ++ ">"
+  if @mutableMap.has ctx.anonIdx k then @mutableMap.getOr ctx.anonIdx k 0
+  else
+    let idx = @wasm_cm.addTypeResult ctx.enc okOpt errOpt
+    let _ = @mutableMap.set ctx.anonIdx k idx
+    idx
+
+fn cmJoinValKeys : Array @wasm_cm.CmValTy -> Int -> MutableBuffer -> String with { Mut }
+fn cmJoinValKeys xs i out =
+  if i < 0 || i >= @array.len xs then @mutableBuffer.toString out
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr out "," else ()
+    let _ = @mutableBuffer.pushStr out (cmValTyKey (@array.at xs i))
+    cmJoinValKeys xs (i + 1) out
+
+fn cmInternTupleTy : CmTypeCtx -> Array @wasm_cm.CmValTy -> Int with { Mut }
+fn cmInternTupleTy ctx items =
+  let k = "tup<" ++ cmJoinValKeys items 0 (@mutableBuffer.new ()) ++ ">"
+  if @mutableMap.has ctx.anonIdx k then @mutableMap.getOr ctx.anonIdx k 0
+  else
+    let idx = @wasm_cm.addTypeTuple ctx.enc items
+    let _ = @mutableMap.set ctx.anonIdx k idx
+    idx
+
+fn cmEmitLayoutValTy : CmTypeCtx -> @wasm_cm.CabiTyLayout -> @wasm_cm.CmValTy with { Mut }
+fn cmEmitLayoutValTy ctx lay =
+  match lay.kind with
+    | @wasm_cm.CkUnit -> @wasm_cm.CmBool
+    | @wasm_cm.CkBool -> @wasm_cm.CmBool
+    | @wasm_cm.CkS8 -> @wasm_cm.CmS8
+    | @wasm_cm.CkU8 -> @wasm_cm.CmU8
+    | @wasm_cm.CkS16 -> @wasm_cm.CmS16
+    | @wasm_cm.CkU16 -> @wasm_cm.CmU16
+    | @wasm_cm.CkS32 -> @wasm_cm.CmS32
+    | @wasm_cm.CkU32 -> @wasm_cm.CmU32
+    | @wasm_cm.CkS64 -> @wasm_cm.CmS64
+    | @wasm_cm.CkU64 -> @wasm_cm.CmU64
+    | @wasm_cm.CkF32 -> @wasm_cm.CmF32
+    | @wasm_cm.CkF64 -> @wasm_cm.CmF64
+    | @wasm_cm.CkChar -> @wasm_cm.CmChar
+    | @wasm_cm.CkString -> @wasm_cm.CmString
+    | @wasm_cm.CkBytes -> @wasm_cm.CmTypeIdx (cmInternListTy ctx @wasm_cm.CmU8)
+    | @wasm_cm.CkMutBuf -> @wasm_cm.CmTypeIdx (cmInternListTy ctx @wasm_cm.CmU8)
+    | @wasm_cm.CkList elem -> @wasm_cm.CmTypeIdx (cmInternListTy ctx (cmEmitLayoutValTy ctx elem))
+    | @wasm_cm.CkArray elem -> @wasm_cm.CmTypeIdx (cmInternListTy ctx (cmEmitLayoutValTy ctx elem))
+    | @wasm_cm.CkTuple fields ->
+      let items = @mutableArray.new ()
+      let _ = cmEmitTupleFieldTys ctx fields 0 items
+      @wasm_cm.CmTypeIdx (cmInternTupleTy ctx (@mutableArray.toArray items))
+    | @wasm_cm.CkOption _ _ inner -> @wasm_cm.CmTypeIdx (cmInternOptionTy ctx (cmEmitLayoutValTy ctx inner))
+    | @wasm_cm.CkResult _ _ okOpt errOpt ->
+      let okV =
+        match okOpt with
+          | Some l -> @wasm_cm.CmSomeVal (cmEmitLayoutValTy ctx l)
+          | None -> @wasm_cm.CmNoVal
+      let errV =
+        match errOpt with
+          | Some l -> @wasm_cm.CmSomeVal (cmEmitLayoutValTy ctx l)
+          | None -> @wasm_cm.CmNoVal
+      @wasm_cm.CmTypeIdx (cmInternResultTy ctx okV errV)
+    | @wasm_cm.CkRecord nm _ -> @wasm_cm.CmTypeIdx (@mutableMap.getOr ctx.namedIdx (@wasm_cm.toRawKebabCase nm) 0)
+    | @wasm_cm.CkEnum nm _ -> @wasm_cm.CmTypeIdx (@mutableMap.getOr ctx.namedIdx (@wasm_cm.toRawKebabCase nm) 0)
+    | @wasm_cm.CkVariant nm _ _ _ -> @wasm_cm.CmTypeIdx (@mutableMap.getOr ctx.namedIdx (@wasm_cm.toRawKebabCase nm) 0)
+    | @wasm_cm.CkError nm _ _ -> @wasm_cm.CmTypeIdx (@mutableMap.getOr ctx.namedIdx (@wasm_cm.toRawKebabCase nm) 0)
+
+fn cmEmitTupleFieldTys : CmTypeCtx -> Array @wasm_cm.CabiFieldInfo -> Int -> MutableArray @wasm_cm.CmValTy -> Unit with { Mut }
+fn cmEmitTupleFieldTys ctx fields i out =
+  if i < 0 || i >= @array.len fields then ()
+  else
+    let _ = @mutableArray.push out (cmEmitLayoutValTy ctx (@array.at fields i).layout)
+    cmEmitTupleFieldTys ctx fields (i + 1) out
+
+fn cmEmitNamedFields : CmTypeCtx -> @typ.CheckedWorkspace -> List String -> List @typ.Ty -> Int -> MutableArray @wasm_cm.CmField -> Unit with { Mut }
+fn cmEmitNamedFields ctx ws fnames ftys i out =
+  if i < 0 || i >= @list.len fnames || i >= @list.len ftys then ()
+  else
+    let lay = @wasm_cm.cabiLayoutTy ws (@list.at ftys i)
+    let _ = @mutableArray.push out (@wasm_cm.CmField {
+      name = @wasm_cm.toRawKebabCase (@list.at fnames i),
+      ty = cmEmitLayoutValTy ctx lay
+    })
+    cmEmitNamedFields ctx ws fnames ftys (i + 1) out
+
+fn cmEmitEnumNames : List @typ.VariantInfo -> Int -> MutableArray String -> Unit with { Mut }
+fn cmEmitEnumNames vs i out =
+  if i < 0 || i >= @list.len vs then ()
+  else
+    let _ = @mutableArray.push out (@wasm_cm.toRawKebabCase (@list.at vs i).name)
+    cmEmitEnumNames vs (i + 1) out
+
+fn cmEmitVariantCases : CmTypeCtx -> @typ.CheckedWorkspace -> List @typ.VariantInfo -> Int -> MutableArray @wasm_cm.CmVariantCase -> Unit with { Mut }
+fn cmEmitVariantCases ctx ws vs i out =
+  if i < 0 || i >= @list.len vs then ()
+  else
+    let v = @list.at vs i
+    let payload =
+      if v.arity == 0 then @wasm_cm.CmNoVal
+      else if v.arity == 1 && @list.len v.fieldTys == 1 then
+        @wasm_cm.CmSomeVal (cmEmitLayoutValTy ctx (@wasm_cm.cabiLayoutTy ws (@list.at v.fieldTys 0)))
+      else
+        let items = @mutableArray.new ()
+        let _ = cmEmitTyListAsCmVals ctx ws v.fieldTys 0 v.arity items
+        @wasm_cm.CmSomeVal (@wasm_cm.CmTypeIdx (cmInternTupleTy ctx (@mutableArray.toArray items)))
+    let _ = @mutableArray.push out (@wasm_cm.CmVariantCase {
+      name = @wasm_cm.toRawKebabCase v.name,
+      ty = payload
+    })
+    cmEmitVariantCases ctx ws vs (i + 1) out
+
+fn cmEmitTyListAsCmVals : CmTypeCtx -> @typ.CheckedWorkspace -> List @typ.Ty -> Int -> Int -> MutableArray @wasm_cm.CmValTy -> Unit with { Mut }
+fn cmEmitTyListAsCmVals ctx ws ts i n out =
+  if i < 0 || i >= n || i >= @list.len ts then ()
+  else
+    let _ = @mutableArray.push out (cmEmitLayoutValTy ctx (@wasm_cm.cabiLayoutTy ws (@list.at ts i)))
+    cmEmitTyListAsCmVals ctx ws ts (i + 1) n out
+
+fn cmEmitAllNamedTypes : CmTypeCtx -> @typ.CheckedWorkspace -> Array @wasm_cm.CmNamedType -> Int -> Unit with { Mut }
+fn cmEmitAllNamedTypes ctx ws items i =
+  if i < 0 || i >= @array.len items then ()
+  else
+    let item = @array.at items i
+    let kebab = @wasm_cm.toRawKebabCase item.name
+    let d = item.defId
+    let _ =
+      if @mutableMap.has ctx.namedIdx kebab || d.pkg < 0 || d.pkg >= @list.len ws.packages then ()
+      else
+        let pkg = @list.at ws.packages d.pkg
+        let defIdx =
+          match item.kind with
+            | @wasm_cm.CmNamedRecord ->
+              let rinfo = @map.getOr pkg.records item.name (lceDummyRec ())
+              if @list.len rinfo.fieldNames == 0 then @wasm_cm.addTypeEnum ctx.enc (@array.fromList ["unit"])
+              else
+                let fs = @mutableArray.new ()
+                let _ = cmEmitNamedFields ctx ws rinfo.fieldNames rinfo.fieldTys 0 fs
+                @wasm_cm.addTypeRecord ctx.enc (@mutableArray.toArray fs)
+            | @wasm_cm.CmNamedEnum ->
+              let ainfo = @map.getOr pkg.adts item.name (lceDummyAdt ())
+              let names = @mutableArray.new ()
+              let _ = cmEmitEnumNames ainfo.variants 0 names
+              @wasm_cm.addTypeEnum ctx.enc (@mutableArray.toArray names)
+            | @wasm_cm.CmNamedVariant ->
+              let ainfo = @map.getOr pkg.adts item.name (lceDummyAdt ())
+              let cases = @mutableArray.new ()
+              let _ = cmEmitVariantCases ctx ws ainfo.variants 0 cases
+              @wasm_cm.addTypeVariant ctx.enc (@mutableArray.toArray cases)
+            | @wasm_cm.CmNamedError ->
+              let einfo = @map.getOr pkg.errors item.name (lceDummyErr ())
+              if @list.len einfo.fieldNames == 0 then @wasm_cm.addTypeEnum ctx.enc (@array.fromList ["raised"])
+              else
+                let fs = @mutableArray.new ()
+                let _ = cmEmitNamedFields ctx ws einfo.fieldNames einfo.fieldTys 0 fs
+                @wasm_cm.addTypeRecord ctx.enc (@mutableArray.toArray fs)
+        let eqIdx = @wasm_cm.importTypeEq ctx.enc kebab defIdx
+        @mutableMap.set ctx.namedIdx kebab eqIdx
+    cmEmitAllNamedTypes ctx ws items (i + 1)
+
+fn cmEmitExportParams : CmTypeCtx -> Array (Int, String, @wasm_cm.CabiTyLayout) -> Int -> MutableArray @wasm_cm.CmParam -> Unit with { Mut }
+fn cmEmitExportParams ctx params i out =
+  if i < 0 || i >= @array.len params then ()
+  else
+    let (_, nm, lay) = @array.at params i
+    let _ = @mutableArray.push out (@wasm_cm.CmParam { name = @wasm_cm.toRawKebabCase nm, ty = cmEmitLayoutValTy ctx lay })
+    cmEmitExportParams ctx params (i + 1) out
+
+fn cmWrapExportsLoop : CmTypeCtx -> Int -> Int -> Int -> Array CmExportSpec -> Int -> Unit with { Mut }
+fn cmWrapExportsLoop ctx coreInstIdx memIdx reallocIdx specs i =
+  if i < 0 || i >= @array.len specs then ()
+  else
+    let sp = @array.at specs i
+    let pvec = @mutableArray.new ()
+    let _ = cmEmitExportParams ctx sp.cmParams 0 pvec
+    let resVal =
+      match sp.resOpt with
+        | None -> @wasm_cm.CmNoVal
+        | Some l -> @wasm_cm.CmSomeVal (cmEmitLayoutValTy ctx l)
+    let fnTypeIdx = @wasm_cm.addTypeFunc ctx.enc (@mutableArray.toArray pvec) resVal
+    let coreFnIdx = @wasm_cm.aliasCoreExportFunc ctx.enc coreInstIdx ("cm_" ++ sp.kebabName)
+    let plan = @wasm_cm.cabiSyncLift sp.argsFlat sp.resFlat memIdx reallocIdx 0
+    let postIdx =
+      if plan.needsPostReturn then @wasm_cm.aliasCoreExportFunc ctx.enc coreInstIdx ("cabi_post_" ++ sp.kebabName)
+      else (-1)
+    let finalLift = @wasm_cm.cabiSyncLift sp.argsFlat sp.resFlat memIdx reallocIdx postIdx
+    let compFnIdx = @wasm_cm.addCanonLift ctx.enc coreFnIdx fnTypeIdx finalLift.options
+    let _ = @wasm_cm.exportFunc ctx.enc sp.kebabName compFnIdx
+    cmWrapExportsLoop ctx coreInstIdx memIdx reallocIdx specs (i + 1)
+
+pub fn wrapCmLibraryComponent : @mir.MirProgram -> @typ.CheckedWorkspace -> Bool -> MutableBuffer -> MutableBuffer ! [IoError] with { Mut }
+pub fn wrapCmLibraryComponent prog ws rtStats coreBuf =
+  let specs = collectCmExportSpecs prog ws
+  let namedTypes = @wasm_cm.collectReachableNamedTypes ws
+  let enc = @wasm_cm.newComponentEncoder ()
+  let coreModIdx = @wasm_cm.addCoreModule enc coreBuf
+  let coreInstIdx = @wasm_cm.addCoreInstanceInstantiate enc coreModIdx (@array.empty ())
+  let memIdx = @wasm_cm.aliasCoreExportMemory enc coreInstIdx "memory"
+  let reallocIdx = @wasm_cm.aliasCoreExportFunc enc coreInstIdx "cabi_realloc"
+  let ctx = CmTypeCtx { enc = enc, namedIdx = @mutableMap.new (), anonIdx = @mutableMap.new () }
+  let _ = cmEmitAllNamedTypes ctx ws namedTypes 0
+  let _ = cmWrapExportsLoop ctx coreInstIdx memIdx reallocIdx specs 0
+  let _ =
+    if rtStats then
+      let cLive = @wasm_cm.aliasCoreExportFunc enc coreInstIdx "tky_live_allocations"
+      let tLive = @wasm_cm.addTypeFunc enc (@array.empty ()) (@wasm_cm.CmSomeVal @wasm_cm.CmS64)
+      let fLive = @wasm_cm.addCanonLift enc cLive tLive (@array.empty ())
+      let _ = @wasm_cm.exportFunc enc "tky-live-allocations" fLive
+      ()
+    else ()
+  @wasm_cm.finishComponent enc

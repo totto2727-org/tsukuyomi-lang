@@ -1,0 +1,529 @@
+-- Pure LLVM IR optimization planning helpers (moved/ported from codegen_c):
+-- switch jump-table classification, closed-world/split-chunk linkage scope,
+-- fast-vs-slow external reference splitting, and pure MIR size/cold/tail scans.
+
+pub(all) record LlvmUnitLinkScope {
+  closedWorld : Bool,
+  crossChunkFast : MutableMap String Int,
+  crossChunkSlow : MutableMap String Int,
+  privateClos : MutableMap String Int,
+  exportSet : MutableMap String Int
+}
+
+pub(all) record LlvmUnitRefSets {
+  extFast : List String,
+  extSlow : List String,
+  extClos : List String,
+  localSlowCalled : MutableMap String Int
+}
+
+fn indexStrListMapL : List String -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn indexStrListMapL xs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableMap.set out (listItemL xs i) 1
+    indexStrListMapL xs (i + 1) n out
+
+fn indexExportsScopeL : List @mir.MirExport -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn indexExportsScopeL exps i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableMap.set out (listItemL exps i).cSymbol 1
+    indexExportsScopeL exps (i + 1) n out
+
+pub fn emptyLlvmLinkScopeL : Unit -> LlvmUnitLinkScope with { Mut }
+pub fn emptyLlvmLinkScopeL () =
+  LlvmUnitLinkScope {
+    closedWorld = false,
+    crossChunkFast = @mutableMap.new (),
+    crossChunkSlow = @mutableMap.new (),
+    privateClos = @mutableMap.new (),
+    exportSet = @mutableMap.new ()
+  }
+
+pub fn makeSingleLlvmLinkScopeL : List @mir.MirExport -> String -> LlvmUnitLinkScope with { Mut }
+pub fn makeSingleLlvmLinkScopeL exports entryFn =
+  let expSet = @mutableMap.new ()
+  let _ = indexExportsScopeL exports 0 (@list.len exports) expSet
+  let _ = if @str.len entryFn > 0 then @mutableMap.set expSet entryFn 1 else ()
+  LlvmUnitLinkScope {
+    closedWorld = @str.len entryFn > 0,
+    crossChunkFast = @mutableMap.new (),
+    crossChunkSlow = @mutableMap.new (),
+    privateClos = @mutableMap.new (),
+    exportSet = expSet
+  }
+
+pub fn makeSplitLlvmLinkScopeL :
+  Bool -> MutableMap String Int -> MutableMap String Int -> List String -> LlvmUnitLinkScope with { Mut }
+pub fn makeSplitLlvmLinkScopeL closedWorld crossFast crossSlow privList =
+  let privMap = @mutableMap.new ()
+  let _ = indexStrListMapL privList 0 (@list.len privList) privMap
+  LlvmUnitLinkScope {
+    closedWorld = closedWorld,
+    crossChunkFast = crossFast,
+    crossChunkSlow = crossSlow,
+    privateClos = privMap,
+    exportSet = @mutableMap.new ()
+  }
+
+-- Single-source-of-truth linkage predicates shared across defs and decls.
+
+pub fn fastFnIsInternalL : LlvmUnitLinkScope -> String -> Bool with { Mut }
+pub fn fastFnIsInternalL scope sym =
+  scope.closedWorld && not (@mutableMap.has scope.crossChunkFast sym)
+
+pub fn shouldEmitFastWrapperL : LlvmUnitLinkScope -> MutableMap String Int -> String -> String -> Bool with { Mut }
+pub fn shouldEmitFastWrapperL scope localSlowCalled entryFn sym =
+  if not scope.closedWorld then true
+  else
+    @mutableMap.has scope.exportSet sym ||
+    @mutableMap.has scope.crossChunkSlow sym ||
+    sym == entryFn ||
+    @mutableMap.has localSlowCalled sym
+
+pub fn fastWrapperIsInternalL : LlvmUnitLinkScope -> String -> String -> Bool with { Mut }
+pub fn fastWrapperIsInternalL scope sym entryFn =
+  scope.closedWorld &&
+  not (@mutableMap.has scope.exportSet sym) &&
+  not (@mutableMap.has scope.crossChunkSlow sym) &&
+  sym != entryFn
+
+pub fn slowFnIsInternalL : LlvmUnitLinkScope -> @mir_parity.MirFnAbi -> String -> String -> Bool with { Mut }
+pub fn slowFnIsInternalL scope fa sym entryFn =
+  (fa.isInternal && (not fa.needsCtx || not fa.needsEnv)) ||
+  (scope.closedWorld &&
+    not (@mutableMap.has scope.exportSet sym) &&
+    not (@mutableMap.has scope.crossChunkSlow sym) &&
+    sym != entryFn)
+
+pub fn closIsInternalL : LlvmUnitLinkScope -> @mir_parity.MirClosureAbi -> String -> Bool with { Mut }
+pub fn closIsInternalL scope ca sym =
+  ca.isDirect ||
+  @mutableMap.has scope.privateClos sym ||
+  (scope.closedWorld && not (@mutableMap.has scope.crossChunkSlow sym))
+
+-- ---- Fast vs Slow External Reference Splitting ----
+
+fn indexFnSymSetL : List @mir.MirFn -> Int -> MutableMap String Int -> Unit with { Mut }
+fn indexFnSymSetL fns i out =
+  if i >= @list.len fns then ()
+  else
+    let _ = @mutableMap.set out (listItemL fns i).symbol 1
+    indexFnSymSetL fns (i + 1) out
+
+fn indexClosSymSetL : List @mir.MirClosureFn -> Int -> MutableMap String Int -> Unit with { Mut }
+fn indexClosSymSetL cs i out =
+  if i >= @list.len cs then ()
+  else
+    let _ = @mutableMap.set out (listItemL cs i).symbol 1
+    indexClosSymSetL cs (i + 1) out
+
+fn scanUnitRefStmtsL :
+  List @mir.MirStmt -> Int ->
+  MutableMap String @mir.MirFnFastMeta ->
+  MutableMap String Bool ->
+  MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableArray String -> MutableArray String -> MutableArray String ->
+  MutableMap String Int -> Unit with { Mut }
+fn scanUnitRefStmtsL stmts i allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow =
+  if i >= @list.len stmts then ()
+  else
+    let _ =
+      match listItemL stmts i with
+        | @mir.MCallDirect _ sym _ envVar ->
+          let isCoro = @mutableMap.has coroFns sym
+          let isFastCall = @str.len envVar == 0 && @mutableMap.has allFastFns sym && not isCoro
+          if @mutableMap.has localFns sym then
+            if not isFastCall then @mutableMap.set localSlow sym 1 else ()
+          else if isFastCall then
+            if not (@mutableMap.has seenFast sym) then
+              let _ = @mutableMap.set seenFast sym 1
+              @mutableArray.push extFast sym
+            else ()
+          else if not (@mutableMap.has seenSlow sym) then
+            let _ = @mutableMap.set seenSlow sym 1
+            @mutableArray.push extSlow sym
+          else ()
+        | @mir.MMakeClosure _ sym _ ->
+          if not (@mutableMap.has localClos sym) && not (@mutableMap.has seenClos sym) then
+            let _ = @mutableMap.set seenClos sym 1
+            @mutableArray.push extClos sym
+          else ()
+        | @mir.MWithLayerEnv _ _ _ body ->
+          scanUnitRefStmtsL body 0 allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+        | @mir.MStripMinedLoop _ _ _ _ _ body ->
+          scanUnitRefStmtsL body 0 allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = scanUnitRefStmtsL tb 0 allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+          scanUnitRefStmtsL eb 0 allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+        | @mir.MCatch tb _ _ arms _ ->
+          let _ = scanUnitRefStmtsL tb 0 allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+          scanUnitRefCatchL arms 0 allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+        | @mir.MMatch _ arms _ ->
+          scanUnitRefMatchL arms 0 allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+        | _ -> ()
+    scanUnitRefStmtsL stmts (i + 1) allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+
+fn scanUnitRefMatchL :
+  List @mir.MirMatchArm -> Int ->
+  MutableMap String @mir.MirFnFastMeta ->
+  MutableMap String Bool ->
+  MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableArray String -> MutableArray String -> MutableArray String ->
+  MutableMap String Int -> Unit with { Mut }
+fn scanUnitRefMatchL arms i allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow =
+  if i >= @list.len arms then ()
+  else
+    let _ = scanUnitRefStmtsL (listItemL arms i).body 0 allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+    scanUnitRefMatchL arms (i + 1) allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+
+fn scanUnitRefCatchL :
+  List @mir.MirCatchArm -> Int ->
+  MutableMap String @mir.MirFnFastMeta ->
+  MutableMap String Bool ->
+  MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableArray String -> MutableArray String -> MutableArray String ->
+  MutableMap String Int -> Unit with { Mut }
+fn scanUnitRefCatchL arms i allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow =
+  if i >= @list.len arms then ()
+  else
+    let _ = scanUnitRefStmtsL (listItemL arms i).body 0 allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+    scanUnitRefCatchL arms (i + 1) allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+
+fn scanUnitRefFnsL :
+  List @mir.MirFn -> Int ->
+  MutableMap String @mir.MirFnFastMeta ->
+  MutableMap String Bool ->
+  MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableArray String -> MutableArray String -> MutableArray String ->
+  MutableMap String Int -> Unit with { Mut }
+fn scanUnitRefFnsL fns i allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow =
+  if i >= @list.len fns then ()
+  else
+    let _ = scanUnitRefStmtsL (listItemL fns i).body 0 allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+    scanUnitRefFnsL fns (i + 1) allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+
+fn scanUnitRefClosL :
+  List @mir.MirClosureFn -> Int ->
+  MutableMap String @mir.MirFnFastMeta ->
+  MutableMap String Bool ->
+  MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableArray String -> MutableArray String -> MutableArray String ->
+  MutableMap String Int -> Unit with { Mut }
+fn scanUnitRefClosL cs i allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow =
+  if i >= @list.len cs then ()
+  else
+    let _ = scanUnitRefStmtsL (listItemL cs i).body 0 allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+    scanUnitRefClosL cs (i + 1) allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+
+pub fn analyzeLlvmUnitRefsL :
+  List @mir.MirFn -> List @mir.MirClosureFn ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Bool -> String ->
+  LlvmUnitRefSets with { Mut }
+pub fn analyzeLlvmUnitRefsL fns closures allFastFns coroFns entryFn =
+  let localFns = @mutableMap.new ()
+  let localClos = @mutableMap.new ()
+  let _ = indexFnSymSetL fns 0 localFns
+  let _ = indexClosSymSetL closures 0 localClos
+  let seenFast = @mutableMap.new ()
+  let seenSlow = @mutableMap.new ()
+  let seenClos = @mutableMap.new ()
+  let extFast = @mutableArray.new ()
+  let extSlow = @mutableArray.new ()
+  let extClos = @mutableArray.new ()
+  let localSlow = @mutableMap.new ()
+  let _ = scanUnitRefClosL closures 0 allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+  let _ = scanUnitRefFnsL fns 0 allFastFns coroFns localFns localClos seenFast seenSlow seenClos extFast extSlow extClos localSlow
+  let _ =
+    if @str.len entryFn > 0 && not (@mutableMap.has localFns entryFn) && not (@mutableMap.has seenSlow entryFn) then
+      let _ = @mutableMap.set seenSlow entryFn 1
+      @mutableArray.push extSlow entryFn
+    else ()
+  LlvmUnitRefSets {
+    extFast = sortStrListL (@mutableArray.toList extFast),
+    extSlow = sortStrListL (@mutableArray.toList extSlow),
+    extClos = sortStrListL (@mutableArray.toList extClos),
+    localSlowCalled = localSlow
+  }
+
+-- ---- Cross-Chunk Reference Collection for Split-LLVM Release Internalization ----
+
+fn collectCrossStmtsL :
+  List @mir.MirStmt -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Bool ->
+  MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn collectCrossStmtsL stmts i allFastFns coroFns localFns localClos crossFast crossSlow =
+  if i >= @list.len stmts then ()
+  else
+    let _ =
+      match listItemL stmts i with
+        | @mir.MCallDirect _ sym _ envVar ->
+          let isCoro = @mutableMap.has coroFns sym
+          if not (@mutableMap.has localFns sym) then
+            if @str.len envVar == 0 && @mutableMap.has allFastFns sym && not isCoro then
+              @mutableMap.set crossFast sym 1
+            else
+              @mutableMap.set crossSlow sym 1
+          else ()
+        | @mir.MMakeClosure _ sym _ ->
+          if not (@mutableMap.has localClos sym) then @mutableMap.set crossSlow sym 1 else ()
+        | @mir.MWithLayerEnv _ _ _ body ->
+          collectCrossStmtsL body 0 allFastFns coroFns localFns localClos crossFast crossSlow
+        | @mir.MStripMinedLoop _ _ _ _ _ body ->
+          collectCrossStmtsL body 0 allFastFns coroFns localFns localClos crossFast crossSlow
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = collectCrossStmtsL tb 0 allFastFns coroFns localFns localClos crossFast crossSlow
+          collectCrossStmtsL eb 0 allFastFns coroFns localFns localClos crossFast crossSlow
+        | @mir.MCatch tb _ _ arms _ ->
+          let _ = collectCrossStmtsL tb 0 allFastFns coroFns localFns localClos crossFast crossSlow
+          collectCrossCatchL arms 0 allFastFns coroFns localFns localClos crossFast crossSlow
+        | @mir.MMatch _ arms _ ->
+          collectCrossMatchL arms 0 allFastFns coroFns localFns localClos crossFast crossSlow
+        | _ -> ()
+    collectCrossStmtsL stmts (i + 1) allFastFns coroFns localFns localClos crossFast crossSlow
+
+fn collectCrossMatchL :
+  List @mir.MirMatchArm -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Bool ->
+  MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn collectCrossMatchL arms i allFastFns coroFns localFns localClos crossFast crossSlow =
+  if i >= @list.len arms then ()
+  else
+    let _ = collectCrossStmtsL (listItemL arms i).body 0 allFastFns coroFns localFns localClos crossFast crossSlow
+    collectCrossMatchL arms (i + 1) allFastFns coroFns localFns localClos crossFast crossSlow
+
+fn collectCrossCatchL :
+  List @mir.MirCatchArm -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Bool ->
+  MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn collectCrossCatchL arms i allFastFns coroFns localFns localClos crossFast crossSlow =
+  if i >= @list.len arms then ()
+  else
+    let _ = collectCrossStmtsL (listItemL arms i).body 0 allFastFns coroFns localFns localClos crossFast crossSlow
+    collectCrossCatchL arms (i + 1) allFastFns coroFns localFns localClos crossFast crossSlow
+
+fn collectCrossFnsL :
+  List @mir.MirFn -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Bool ->
+  MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn collectCrossFnsL fns i allFastFns coroFns localFns localClos crossFast crossSlow =
+  if i >= @list.len fns then ()
+  else
+    let _ = collectCrossStmtsL (listItemL fns i).body 0 allFastFns coroFns localFns localClos crossFast crossSlow
+    collectCrossFnsL fns (i + 1) allFastFns coroFns localFns localClos crossFast crossSlow
+
+fn collectCrossClosL :
+  List @mir.MirClosureFn -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Bool ->
+  MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn collectCrossClosL cs i allFastFns coroFns localFns localClos crossFast crossSlow =
+  if i >= @list.len cs then ()
+  else
+    let _ = collectCrossStmtsL (listItemL cs i).body 0 allFastFns coroFns localFns localClos crossFast crossSlow
+    collectCrossClosL cs (i + 1) allFastFns coroFns localFns localClos crossFast crossSlow
+
+pub fn collectOneChunkCrossRefsL :
+  List @mir.MirFn -> List @mir.MirClosureFn -> String ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Bool ->
+  MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+pub fn collectOneChunkCrossRefsL fns closures entryFn allFastFns coroFns crossFast crossSlow =
+  let localFns = @mutableMap.new ()
+  let localClos = @mutableMap.new ()
+  let _ = indexFnSymSetL fns 0 localFns
+  let _ = indexClosSymSetL closures 0 localClos
+  let _ = if @str.len entryFn > 0 && not (@mutableMap.has localFns entryFn) then @mutableMap.set crossSlow entryFn 1 else ()
+  let _ = collectCrossFnsL fns 0 allFastFns coroFns localFns localClos crossFast crossSlow
+  collectCrossClosL closures 0 allFastFns coroFns localFns localClos crossFast crossSlow
+
+-- ---- Switch Jump-Table Classification ----
+-- Returns: 0 = linear chain, 1 = CondTagEq switch, 2 = CondIntEq switch.
+
+fn hasDuplicateIntKeyL : List Int -> Int -> Int -> Int -> Bool
+fn hasDuplicateIntKeyL xs target i n =
+  if i >= n then false
+  else if listItemL xs i == target then true
+  else hasDuplicateIntKeyL xs target (i + 1) n
+
+fn checkTagSwitchLoopL : List @mir.MirMatchArm -> Int -> Int -> MutableArray Int -> Bool with { Mut }
+fn checkTagSwitchLoopL arms i n seen =
+  if i >= n then true
+  else
+    let arm = listItemL arms i
+    match arm.cond with
+      | @mir.CondTagEq t ->
+        if t < 0 || hasDuplicateIntKeyL (@mutableArray.toList seen) t 0 (@mutableArray.len seen) then false
+        else
+          let _ = @mutableArray.push seen t
+          checkTagSwitchLoopL arms (i + 1) n seen
+      | @mir.CondAlways -> i + 1 == n
+      | _ -> false
+
+fn checkIntSwitchLoopL : List @mir.MirMatchArm -> Int -> Int -> MutableArray Int -> Bool with { Mut }
+fn checkIntSwitchLoopL arms i n seen =
+  if i >= n then true
+  else
+    let arm = listItemL arms i
+    match arm.cond with
+      | @mir.CondIntEq v ->
+        if hasDuplicateIntKeyL (@mutableArray.toList seen) v 0 (@mutableArray.len seen) then false
+        else
+          let _ = @mutableArray.push seen v
+          checkIntSwitchLoopL arms (i + 1) n seen
+      | @mir.CondAlways -> i + 1 == n
+      | _ -> false
+
+pub fn matchSwitchKindL : List @mir.MirMatchArm -> Int with { Mut }
+pub fn matchSwitchKindL arms =
+  let n = @list.len arms
+  if n >= 2 && checkTagSwitchLoopL arms 0 n (@mutableArray.new ()) then
+    match (listItemL arms 0).cond with
+      | @mir.CondTagEq _ -> 1
+      | _ -> 0
+  else if n >= 3 && checkIntSwitchLoopL arms 0 n (@mutableArray.new ()) then
+    match (listItemL arms 0).cond with
+      | @mir.CondIntEq _ -> 2
+      | _ -> 0
+  else 0
+
+pub fn matchHasDefaultArmL : List @mir.MirMatchArm -> Bool
+pub fn matchHasDefaultArmL arms =
+  let n = @list.len arms
+  if n == 0 then false
+  else
+    match (listItemL arms (n - 1)).cond with
+      | @mir.CondAlways -> true
+      | _ -> false
+
+pub fn isExhaustiveBoolMatchL : List @mir.MirMatchArm -> Bool
+pub fn isExhaustiveBoolMatchL arms =
+  if @list.len arms != 2 then false
+  else
+    match (listItemL arms 0).cond with
+      | @mir.CondBoolEq b0 ->
+        match (listItemL arms 1).cond with
+          | @mir.CondBoolEq b1 -> b0 != b1
+          | _ -> false
+      | _ -> false
+
+-- ---- Relocated Pure MIR Helpers (Cold, Max Temp Array, Tail Index) ----
+
+fn armsAlwaysColdL : List @mir.MirMatchArm -> Int -> Int -> Bool
+fn armsAlwaysColdL arms i n =
+  if n == 0 then false
+  else if i >= n then
+    match (listItemL arms (n - 1)).cond with
+      | @mir.CondAlways -> true
+      | _ -> false
+  else
+    let arm = listItemL arms i
+    if stmtsAlwaysColdL arm.body 0 (@list.len arm.body) then armsAlwaysColdL arms (i + 1) n
+    else false
+
+pub fn stmtsAlwaysColdL : List @mir.MirStmt -> Int -> Int -> Bool
+pub fn stmtsAlwaysColdL stmts i n =
+  if i >= n then false
+  else
+    match listItemL stmts i with
+      | @mir.MRaise _ -> true
+      | @mir.MCallBuiltin _ name _ _ ->
+        name == "rt.todoPanic" || name == "rt.contractPanic" || name == "sys.exit" || stmtsAlwaysColdL stmts (i + 1) n
+      | @mir.MIf _ tb eb _ _ _ ->
+        (stmtsAlwaysColdL tb 0 (@list.len tb) && stmtsAlwaysColdL eb 0 (@list.len eb)) || stmtsAlwaysColdL stmts (i + 1) n
+      | @mir.MMatch _ arms _ ->
+        armsAlwaysColdL arms 0 (@list.len arms) || stmtsAlwaysColdL stmts (i + 1) n
+      | _ -> stmtsAlwaysColdL stmts (i + 1) n
+
+fn maxIntL : Int -> Int -> Int
+fn maxIntL a b = if a > b then a else b
+
+fn maxTmpArrMatchL : List @mir.MirMatchArm -> Int -> Int -> Int -> Int
+fn maxTmpArrMatchL arms i n acc =
+  if i >= n then acc
+  else
+    let b = (listItemL arms i).body
+    maxTmpArrMatchL arms (i + 1) n (maxIntL acc (maxTmpArrStmtsL b 0 (@list.len b) 0))
+
+fn maxTmpArrCatchL : List @mir.MirCatchArm -> Int -> Int -> Int -> Int
+fn maxTmpArrCatchL arms i n acc =
+  if i >= n then acc
+  else
+    let b = (listItemL arms i).body
+    maxTmpArrCatchL arms (i + 1) n (maxIntL acc (maxTmpArrStmtsL b 0 (@list.len b) 0))
+
+pub fn maxTmpArrStmtsL : List @mir.MirStmt -> Int -> Int -> Int -> Int
+pub fn maxTmpArrStmtsL stmts i n acc =
+  if i >= n then acc
+  else
+    let cur =
+      match listItemL stmts i with
+        | @mir.MMakeBox _ _ _ fields -> @list.len fields
+        | @mir.MMakeList _ elems -> @list.len elems
+        | @mir.MMakeClosure _ _ caps -> @list.len caps
+        | @mir.MCallClosure _ _ args _ -> @list.len args
+        | @mir.MWithLayerEnv _ _ _ body -> maxTmpArrStmtsL body 0 (@list.len body) 0
+        | @mir.MStripMinedLoop _ _ _ _ _ body -> maxTmpArrStmtsL body 0 (@list.len body) 0
+        | @mir.MIf _ tb eb _ _ _ ->
+          maxIntL (maxTmpArrStmtsL tb 0 (@list.len tb) 0) (maxTmpArrStmtsL eb 0 (@list.len eb) 0)
+        | @mir.MCatch tb _ _ arms _ ->
+          maxIntL (maxTmpArrStmtsL tb 0 (@list.len tb) 0) (maxTmpArrCatchL arms 0 (@list.len arms) 0)
+        | @mir.MMatch _ arms _ -> maxTmpArrMatchL arms 0 (@list.len arms) 0
+        | _ -> 0
+    maxTmpArrStmtsL stmts (i + 1) n (maxIntL acc cur)
+
+pub fn hasBoxedSelfTailL : String -> List @mir.MirStmt -> Int -> Bool
+pub fn hasBoxedSelfTailL fnSym stmts targetLocal =
+  let (tailIdx, effTarget) = findTailIdxL stmts (@list.len stmts - 1) targetLocal
+  if tailIdx < 0 then false
+  else
+    match listItemL stmts tailIdx with
+      | @mir.MCallDirect dst sym _ envVar -> dst == effTarget && sym == fnSym && @str.len envVar == 0
+      | @mir.MIf _ tb eb dst tv ev ->
+        dst == effTarget && (hasBoxedSelfTailL fnSym tb tv || hasBoxedSelfTailL fnSym eb ev)
+      | @mir.MMatch _ arms dst ->
+        dst == effTarget && boxedArmsHaveSelfTailL fnSym arms 0
+      | _ -> false
+
+fn boxedArmsHaveSelfTailL : String -> List @mir.MirMatchArm -> Int -> Bool
+fn boxedArmsHaveSelfTailL fnSym arms i =
+  if i >= @list.len arms then false
+  else
+    let arm = listItemL arms i
+    if hasBoxedSelfTailL fnSym arm.body arm.resultVal then true
+    else boxedArmsHaveSelfTailL fnSym arms (i + 1)
+
+pub fn isForeignUnitL : @mir.ForeignTy -> Bool
+pub fn isForeignUnitL ft =
+  match ft with
+    | @mir.FUnit -> true
+    | _ -> false
+
+pub fn anyCatchHasTagL : List @mir.MirCatchArm -> Int -> Bool
+pub fn anyCatchHasTagL arms i =
+  if i >= @list.len arms then false
+  else if (listItemL arms i).hasTag then true
+  else anyCatchHasTagL arms (i + 1)
+
+pub fn findTailIdxL : List @mir.MirStmt -> Int -> Int -> (Int, Int)
+pub fn findTailIdxL stmts i target =
+  if i < 0 then (-1, target)
+  else
+    match listItemL stmts i with
+      | @mir.MRelease _ -> findTailIdxL stmts (i - 1) target
+      | @mir.MAssignCopy dst place ->
+        match place with
+          | @mir.PLocal src ->
+            if dst == target then findTailIdxL stmts (i - 1) src
+            else (i, target)
+          | _ -> (i, target)
+      | _ -> (i, target)

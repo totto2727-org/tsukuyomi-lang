@@ -8,6 +8,8 @@
   pkg-config,
   zig,
   symlinkJoin,
+  callPackage,
+  hermeticLlvm ? callPackage ./packages/hermetic-llvm-noclang.nix { },
 }:
 let
   ibex = fetchzip {
@@ -40,7 +42,11 @@ let
       dontUseCmakeConfigure = true;
       # Keep the static archives self-contained, matching Cargo's bundled features.
       preBuild =
-        lib.optionalString awsLc "unset AWS_LC_SYS_USE_SYSTEM\n"
+        ''
+          export CARGO_PROFILE_RELEASE_LTO=false
+          export RUSTFLAGS="''${RUSTFLAGS:+$RUSTFLAGS }-C linker-plugin-lto -C embed-bitcode=yes"
+        ''
+        + lib.optionalString awsLc "unset AWS_LC_SYS_USE_SYSTEM\n"
         + lib.optionalString (name == "tky-sqlite-bridge") "unset LIBSQLITE3_SYS_USE_PKG_CONFIG\n"
         + lib.optionalString (name == "tky-compress-bridge") "unset ZSTD_SYS_USE_PKG_CONFIG\n";
       postPatch =
@@ -205,7 +211,10 @@ let
         ../toolchain/crates/tky-runtime/csrc
       ];
     };
-    nativeBuildInputs = [ zig ];
+    nativeBuildInputs = [
+      zig
+      hermeticLlvm
+    ];
     dontConfigure = true;
     dontUseZigBuild = true;
     dontUseZigCheck = true;
@@ -216,16 +225,26 @@ let
       export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
       mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR"
       unset NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS
-      zig build-lib -O ReleaseFast -mcpu=baseline -lc -fPIC -fno-stack-check -fno-unwind-tables -fstrip -ffunction-sections -fdata-sections \
+      zig build-obj -O ReleaseFast -mcpu=baseline -lc -fPIC -fno-stack-check -fno-unwind-tables -fstrip -ffunction-sections -fdata-sections \
         ${lib.optionalString stdenv.hostPlatform.isDarwin "-target ${zigTarget}"} \
         -j"''${NIX_BUILD_CORES:-1}" \
-        --name tky_rt -femit-bin=libtky_rt.a zig/root.zig
+        --name tky_rt -femit-llvm-bc=libtky_rt.raw.bc -fno-emit-bin zig/root.zig
+      "${hermeticLlvm}/bin/opt" -passes="default<O2>" --thinlto-bc libtky_rt.raw.bc -o libtky_rt.bc
+      zig build-obj -target wasm32-freestanding -mcpu=generic+simd128+tail_call+bulk_memory+nontrapping_fptoint+sign_ext \
+        -O ReleaseSmall -fno-stack-check -fno-unwind-tables -fstrip -ffunction-sections -fdata-sections \
+        -j"''${NIX_BUILD_CORES:-1}" \
+        --name tky_rt_wasm32 -femit-llvm-bc=libtky_rt_wasm32.raw.bc -fno-emit-bin zig/root.zig
+      "${hermeticLlvm}/bin/opt" -passes="default<O2>" --thinlto-bc \
+        -mtriple=wasm32-unknown-unknown \
+        -mattr=+tail-call,+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext \
+        libtky_rt_wasm32.raw.bc -o libtky_rt_wasm32.bc
       runHook postBuild
     '';
     installPhase = ''
       runHook preInstall
       mkdir -p "$out/lib" "$out/include"
-      install -m644 libtky_rt.a "$out/lib/libtky_rt.a"
+      install -m644 libtky_rt.bc "$out/lib/libtky_rt.bc"
+      install -m644 libtky_rt_wasm32.bc "$out/lib/libtky_rt_wasm32.bc"
       cp csrc/*.h "$out/include/"
       runHook postInstall
     '';

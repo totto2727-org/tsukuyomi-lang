@@ -1,0 +1,893 @@
+-- Pure clang-free hermetic-llvm 23.1.8 native and Wasm32 compilation, parallel
+-- llvm-as/opt/llc unit dispatch, magic-guarded .bc archive expansion cache,
+-- R2 (.bc-only runtime/bridges) + C2 (ThinLTO --release) defaults, optional
+-- --no-lto (C4/C1), WASI Component / JSPI wrapping, and `lang llvm emit` (@cli_driver).
+
+fn isWasm32LlvmTriple : String -> Bool
+fn isWasm32LlvmTriple t =
+  @str.startsWith t "wasm32" || @str.startsWith t "wasm64"
+
+fn isWasmCompileOrLlvmTarget : String -> Bool
+fn isWasmCompileOrLlvmTarget target =
+  target == "wasm-cm" || target == "wasm-jspi" || target == "web"
+
+fn resolveLlvmIrFormat : String -> String with { Env }
+fn resolveLlvmIrFormat flagFmt =
+  let f =
+    if @str.len (@str.trim flagFmt) > 0 then @str.trim flagFmt
+    else @str.trim (@env.getOr "TKY_LLVM_IR_FORMAT" "")
+  if f == "bc" then "bc" else "ll"
+
+fn resolveLlvmOptLevel : Bool -> Bool -> String with { Env }
+fn resolveLlvmOptLevel isWasm release =
+  let raw = @str.trim (@env.getOr "TKY_LLVM_OPT_LEVEL" "")
+  if @str.len raw > 0 then raw
+  else if release then
+    if isWasm then "-Oz" else "-O2"
+  else "-O0"
+
+fn effectiveChunkPolicyForMode : LlvmPipelinePolicy -> Bool -> Bool -> String -> LlvmChunkPolicy
+fn effectiveChunkPolicyForMode policy release noLto irFmt =
+  if not release then ChunkPolicyC1ObjNoLto
+  else if noLto then ChunkPolicyC4ObjOptOnly
+  else effectiveChunkPolicy policy true irFmt
+
+fn isThinOrFullLtoChunk : Bool -> Bool -> LlvmChunkPolicy -> Bool
+fn isThinOrFullLtoChunk release noLto effChunk =
+  release && (not noLto) &&
+    match effChunk with
+      | ChunkPolicyC2BcThinLto -> true
+      | ChunkPolicyC3BcFullLto -> true
+      | _ -> false
+
+fn appendWasmExports : String -> MutableArray String -> Unit with { Mut }
+fn appendWasmExports raw out =
+  if @str.len (@str.trim raw) == 0 then ()
+  else
+    let parts = @str.split raw ","
+    appendWasmExportsLoop parts 0 out
+
+fn appendWasmExportsLoop : List String -> Int -> MutableArray String -> Unit with { Mut }
+fn appendWasmExportsLoop xs i out =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let sym = @str.trim (@list.at xs i)
+    let _ = if @str.len sym > 0 then @mutableArray.push out ("--export-if-defined=" ++ sym) else ()
+    appendWasmExportsLoop xs (i + 1) out
+
+fn joinStrListComma : List String -> Int -> MutableBuffer -> String with { Mut }
+fn joinStrListComma xs i out =
+  if i < 0 || i >= @list.len xs then @mutableBuffer.toString out
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr out "," else ()
+    let _ = @mutableBuffer.pushStr out (@list.at xs i)
+    joinStrListComma xs (i + 1) out
+
+fn collectExportSymsLoop : List @mir.MirExport -> Int -> MutableArray String -> Unit with { Mut }
+fn collectExportSymsLoop exps i out =
+  if i < 0 || i >= @list.len exps then ()
+  else
+    let _ = @mutableArray.push out (@list.at exps i).cSymbol
+    collectExportSymsLoop exps (i + 1) out
+
+fn jspiBaseExports : @mir.MirProgram -> String with { Env, Mut }
+fn jspiBaseExports prog =
+  let xs = @mutableArray.fromList [
+    "tky_wasm_make_js_closure",
+    "tky_wasm_fiber_ctx_new",
+    "tky_wasm_fiber_ctx_free",
+    "tky_wasm_env_new",
+    "tky_wasm_env_free",
+    "tky_wasm_env_clone",
+    "tky_wasm_layer_single",
+    "tky_wasm_env_apply_layer",
+    "tky_wasm_alloc_raw",
+    "tky_wasm_free_raw",
+    "tky_wasm_retain",
+    "tky_wasm_release",
+    "tky_wasm_str_alloc_uninit",
+    "tky_wasm_box_new",
+    "tky_wasm_arr_alloc",
+    "tky_wasm_slab_alloc",
+    "tky_live_allocations",
+    "tky_proc_get_exit_code"
+  ]
+  let _ = if @str.len prog.entryFn > 0 then @mutableArray.push xs prog.entryFn else ()
+  let _ = collectExportSymsLoop prog.exports 0 xs
+  let envEx = @str.trim (@env.getOr "TKY_LLVM_WASM_EXPORTS" "")
+  let _ = if @str.len envEx > 0 then @mutableArray.push xs envEx else ()
+  joinStrListComma (@mutableArray.toList xs) 0 (@mutableBuffer.new ())
+
+fn cleanLlvmStageSource : String -> Unit with { Fs, @cache.CacheOs }
+fn cleanLlvmStageSource srcPath =
+  let _ = @cd_util.cleanUnitSource srcPath
+  let dir = @cd_util.dirNamePath srcPath
+  if @str.startsWith (@cd_util.pathBaseName dir) ".tky-llvm-" then
+    @cd_util.removeDirQuiet dir
+  else ()
+
+fn cleanLlvmStageTriples : List (String, String, String) -> Int -> String -> String with { Fs, @cache.CacheOs }
+fn cleanLlvmStageTriples triples i errors =
+  if i < 0 || i >= @list.len triples then errors
+  else
+    let (src, tmp, _) = @list.at triples i
+    let _ = cleanLlvmStageSource src
+    let tmpError = @cd_util.cleanUnitFile tmp
+    cleanLlvmStageTriples triples (i + 1) (errors ++ tmpError)
+
+fn runToolStageParallel : String -> List (List String) -> String -> Unit ! [IoError] with { Proc, Mut, Async }
+fn runToolStageParallel prog argvList label =
+  let n = @list.len argvList
+  if n == 0 then ()
+  else if n == 1 || @parallelism.jobs () <= 1 then
+    runToolStageSeq prog argvList 0 label
+  else
+    let jobs = @array.fromList argvList
+    let results = @parallelism.mapProcesses (\argv ->
+      (
+        let (rc, stdout, stderr) = @proc.capture prog argv
+        @cd_util.unitCompilerResult rc stdout stderr
+      ) |> catch | IoError { message } -> (false, "IoError", message)) jobs
+    checkParallelToolResults results 0 label ""
+
+fn runToolStageSeq : String -> List (List String) -> Int -> String -> Unit ! [IoError] with { Proc }
+fn runToolStageSeq prog argvList i label =
+  if i < 0 || i >= @list.len argvList then ()
+  else
+    let (rc, stdout, stderr) = @proc.capture prog (@list.at argvList i)
+    if rc != 0 then
+      let detail = if @str.len (@str.trim stderr) > 0 then @str.trim stderr else @str.trim stdout
+      raise (IoError { message = label ++ " failed (exit " ++ @int.toString rc ++ "): " ++ detail })
+    else
+      runToolStageSeq prog argvList (i + 1) label
+
+fn checkParallelToolResults : Array (Bool, String, String) -> Int -> String -> String -> Unit ! [IoError]
+fn checkParallelToolResults results i label errs =
+  if i < 0 || i >= @array.len results then
+    if @str.len errs > 0 then raise (IoError { message = label ++ " failed:" ++ errs })
+    else ()
+  else
+    let (ok, reason, detail) = @array.at results i
+    let next = if ok then errs else errs ++ "\n" ++ reason ++ ": " ++ @str.trim detail
+    checkParallelToolResults results (i + 1) label next
+
+fn compileLlvmDirectTriples :
+  LlvmDirectToolchain -> LlvmChunkPolicy -> List (String, String, String) -> Int -> String -> Bool -> Bool -> String -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut, Async }
+fn compileLlvmDirectTriples dt effChunk triples _startIdx normTriple isWasm release optLevel =
+  let n = @list.len triples
+  if n == 0 then ()
+  else
+    let _ = requireDirectTool "llvm-as" dt.llvmAs
+    let mattr = if isWasm then defaultWasmMattr else ""
+    let mcpu = if (not isWasm) && @cache.isDarwinTriple normTriple && not (@str.startsWith normTriple "x86_64") then "apple-m1" else ""
+    let pic = (not isWasm) && @cache.isLinuxTriple normTriple
+    let needOpt =
+      match effChunk with
+        | ChunkPolicyC4ObjOptOnly -> true
+        | ChunkPolicyC2BcThinLto -> release
+        | ChunkPolicyC3BcFullLto -> release
+        | _ -> false
+    let needLlc =
+      match effChunk with
+        | ChunkPolicyC1ObjNoLto -> true
+        | ChunkPolicyC4ObjOptOnly -> true
+        | ChunkPolicyC2BcThinLto -> not release
+        | ChunkPolicyC3BcFullLto -> not release
+        | _ -> true
+    let optThinLto =
+      match effChunk with
+        | ChunkPolicyC2BcThinLto -> true
+        | _ -> false
+    let asArgs = @mutableArray.new ()
+    let optArgs = @mutableArray.new ()
+    let llcArgs = @mutableArray.new ()
+    let _ = buildDirectStageArgs triples 0 n normTriple optLevel mcpu mattr pic needOpt needLlc optThinLto asArgs optArgs llcArgs
+    let asArgList = @mutableArray.toList asArgs
+    let optArgList = @mutableArray.toList optArgs
+    let llcArgList = @mutableArray.toList llcArgs
+    let res =
+      (
+        let _ = runToolStageParallel dt.llvmAs asArgList "llvm-as"
+        let _ =
+          if needOpt then
+            let _ = requireDirectTool "opt" dt.opt
+            runToolStageParallel dt.opt optArgList "opt"
+          else ()
+        let _ =
+          if needLlc then
+            let _ = requireDirectTool "llc" dt.llc
+            runToolStageParallel dt.llc llcArgList "llc"
+          else ()
+        let _ = commitDirectTriples triples 0 n
+        ""
+      ) |> catch
+        | IoError { message } -> message
+    let _ = cleanLlvmStageTriples triples 0 ""
+    if @str.len res > 0 then raise (IoError { message = res }) else ()
+
+fn buildDirectStageArgs :
+  List (String, String, String) -> Int -> Int -> String -> String -> String -> String -> Bool -> Bool -> Bool -> Bool ->
+  MutableArray (List String) -> MutableArray (List String) -> MutableArray (List String) -> Unit with { Mut }
+fn buildDirectStageArgs triples i n normTriple optLevel mcpu mattr pic needOpt needLlc optThinLto asArgs optArgs llcArgs =
+  if i < 0 || i >= n || i >= @list.len triples then ()
+  else
+    let (llPath, tmpOut, _) = @list.at triples i
+    let stage = @cd_util.dirNamePath llPath
+    let rawBc = @cd_util.joinPath stage "unit_raw.bc"
+    let optBc = @cd_util.joinPath stage "unit_opt.bc"
+    let _ = @mutableArray.push asArgs (buildLlvmAsArgs llPath rawBc)
+    let _ =
+      if needOpt then
+        let optDst = if needLlc then optBc else tmpOut
+        @mutableArray.push optArgs (buildLlvmOptArgs rawBc optDst normTriple optLevel mattr optThinLto)
+      else ()
+    let _ =
+      if needLlc then
+        let llcSrc = if needOpt then optBc else rawBc
+        @mutableArray.push llcArgs (buildLlvmLlcArgs llcSrc tmpOut normTriple optLevel mcpu mattr pic)
+      else ()
+    buildDirectStageArgs triples (i + 1) n normTriple optLevel mcpu mattr pic needOpt needLlc optThinLto asArgs optArgs llcArgs
+
+fn commitDirectTriples : List (String, String, String) -> Int -> Int -> Unit ! [IoError] with { @cache.CacheOs }
+fn commitDirectTriples triples i n =
+  if i < 0 || i >= n || i >= @list.len triples then ()
+  else
+    let (_, tmpObj, objPath) = @list.at triples i
+    if not (@cache.atomicRename tmpObj objPath) then
+      raise (IoError { message = "atomic rename failed for " ++ objPath })
+    else
+      commitDirectTriples triples (i + 1) n
+
+fn linkLlvmDirectNative :
+  LlvmDirectToolchain -> LlvmPipelinePolicy -> LlvmChunkPolicy -> String -> String ->
+  List String -> List String -> String -> String -> String -> Bool -> Bool -> String -> Bool -> String -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut, Async }
+fn linkLlvmDirectNative dt policy effChunk globalV1 triple rawObjs libs rtLib rtBc binPath release noLto optLevel isSharedLib ltoDir =
+  let useLto = isThinOrFullLtoChunk release noLto effChunk
+  let rawRt = if useLto then selectRtInputByPolicy policy release rtLib rtBc else (if @str.len rtBc > 0 then rtBc else rtLib)
+  let effRt = if useLto then rawRt else expandBitcodeInputCached dt globalV1 triple false optLevel rawRt
+  let effLibsBase = if useLto then libs else expandLinkLibsForNonLto dt globalV1 triple false optLevel libs
+  let effObjs =
+    if useLto then
+      match effChunk with
+        | ChunkPolicyC3BcFullLto ->
+          let mergedDir = @cache.uniqueTmpPath binPath
+          let _ = @fs.mkdirAll mergedDir
+          let mergedBc = @cd_util.joinPath mergedDir "merged.bc"
+          let _ = runLlvmLink dt mergedBc rawObjs
+          [mergedBc]
+        | _ -> rawObjs
+    else rawObjs
+  let effLibs = @mutableArray.fromList effLibsBase
+  let isRtBc = @str.len rawRt > 0 && @str.endsWith effRt ".bc"
+  let _ =
+    if useLto && isRtBc then
+      if @cache.isDarwinTriple triple then @mutableArray.push effLibs "-Wl,-u,_tky_fiber_entry"
+      else if @cache.isLinuxTriple triple then @mutableArray.push effLibs "-Wl,-u,tky_fiber_entry"
+      else ()
+    else ()
+  let mcpu = if release && @cache.isDarwinTriple triple && not (@str.startsWith triple "x86_64") then "apple-m1" else ""
+  let _ =
+    if @cache.isDarwinTriple triple then
+      runLd64Lld dt triple effObjs (@mutableArray.toList effLibs) effRt binPath release optLevel isSharedLib (if useLto then ltoDir else "") mcpu (not useLto)
+    else if @cache.isLinuxTriple triple then
+      runLdLld dt triple effObjs (@mutableArray.toList effLibs) effRt binPath release optLevel isSharedLib (if useLto then ltoDir else "") (not useLto)
+    else
+      raise (IoError { message = "clang-free direct link does not support triple: " ++ triple })
+  if useLto then
+    match effChunk with
+      | ChunkPolicyC3BcFullLto ->
+        if @list.len effObjs > 0 then
+          let mbc = @list.at effObjs 0
+          let _ = @cache.unlinkFile mbc
+          @cd_util.removeDirQuiet (@cd_util.dirNamePath mbc)
+        else ()
+      | _ -> ()
+  else ()
+
+fn linkLlvmDirectWasm :
+  LlvmDirectToolchain -> LlvmPipelinePolicy -> LlvmChunkPolicy -> String ->
+  List String -> String -> String -> String -> Bool -> Bool -> String -> Bool -> String -> Unit ! [IoError] with { Fs, Env, Proc, @cache.CacheOs, Mut, Async }
+fn linkLlvmDirectWasm dt policy effChunk globalV1 rawObjs rtBc wasmPath optLevel release noLto ltoDir allowUndef extraExports =
+  let useLto = isThinOrFullLtoChunk release noLto effChunk
+  let rawRt = if useLto then selectRtInputByPolicy policy release "" rtBc else rtBc
+  let effRt = if useLto then rawRt else expandBitcodeInputCached dt globalV1 "wasm32-unknown-unknown" true optLevel rawRt
+  let effObjs =
+    if useLto then
+      match effChunk with
+        | ChunkPolicyC3BcFullLto ->
+          let mergedDir = @cache.uniqueTmpPath wasmPath
+          let _ = @fs.mkdirAll mergedDir
+          let mergedBc = @cd_util.joinPath mergedDir "merged.bc"
+          let _ = runLlvmLink dt mergedBc rawObjs
+          [mergedBc]
+        | _ -> rawObjs
+    else rawObjs
+  let _ = runWasmLd dt effObjs effRt wasmPath optLevel release (if useLto then ltoDir else "") allowUndef extraExports (not useLto)
+  if useLto then
+    match effChunk with
+      | ChunkPolicyC3BcFullLto ->
+        if @list.len effObjs > 0 then
+          let mbc = @list.at effObjs 0
+          let _ = @cache.unlinkFile mbc
+          @cd_util.removeDirQuiet (@cd_util.dirNamePath mbc)
+        else ()
+      | _ -> ()
+  else ()
+
+fn llvmObjectSalt : String -> Bool -> Bool -> String -> String -> String -> String with { @cache.CacheOs, Env }
+fn llvmObjectSalt normTriple release noLto irFmt optLevel rtBc =
+  let mode = if release then (if noLto then "rel-nolto-" ++ optLevel else "rel-thinlto-" ++ optLevel) else "dev-O0"
+  let darwin = if @cache.isDarwinTriple normTriple then "-mno-outline" else ""
+  @cache.hashString ("llvm-v4-item514|" ++ normTriple ++ "|" ++ mode ++ darwin ++ "|" ++ irFmt ++ "|llvm-noclang|" ++ rtBc)
+
+fn expandChunkedLlvmUnits :
+  List MissedNativeUnit -> Int -> Int ->
+  MutableMap String @mir.MirFnFastMeta ->
+  MutableMap String Bool -> MutableMap String Bool ->
+  MutableArray (MissedNativeUnit, Bool, Map String @mir_parity.MirFnAbi, Map String @mir_parity.MirClosureAbi, List String) -> Unit with { Mut }
+fn expandChunkedLlvmUnits units i n accumFastFns exFns exClos out =
+  if i < 0 || i >= n || i >= @list.len units then ()
+  else
+    let u = @list.at units i
+    let abiAn = @mir_parity.analyzeMirUnitAbiExcluding u.fns u.closures [] u.entrySym accumFastFns true exFns exClos
+    let fnMap = @mutableMap.toMap abiAn.fnAbis
+    let closMap = @mutableMap.toMap abiAn.closureAbis
+    let chunks = @lrt.partitionPkgUnitChunksL u.fns u.closures u.foreignDecls u.ts u.swift u.kotlin u.entrySym
+    let _ = appendLlvmChunkedUnitsForOneAbi u chunks 0 fnMap closMap out
+    expandChunkedLlvmUnits units (i + 1) n accumFastFns exFns exClos out
+
+fn appendLlvmChunkedUnitsForOneAbi :
+  MissedNativeUnit -> List @lrt.LlvmChunkUnit -> Int ->
+  Map String @mir_parity.MirFnAbi -> Map String @mir_parity.MirClosureAbi ->
+  MutableArray (MissedNativeUnit, Bool, Map String @mir_parity.MirFnAbi, Map String @mir_parity.MirClosureAbi, List String) -> Unit with { Mut }
+fn appendLlvmChunkedUnitsForOneAbi u chunks i fnMap closMap out =
+  if i < 0 || i >= @list.len chunks then ()
+  else
+    let ch = @list.at chunks i
+    let _ =
+      if ch.chunkCount <= 1 then
+        @mutableArray.push out (u, false, fnMap, closMap, ch.privateClos)
+      else
+        let sfx = "_c" ++ @int.toString ch.chunkIdx ++ "of" ++ @int.toString ch.chunkCount
+        let safe = u.safePath ++ sfx
+        let tag = u.unitTag ++ sfx
+        let obj = @cd_util.joinPath3 u.pkgCacheBase "objs" (safe ++ "_" ++ tag ++ ".o")
+        let cu = MissedNativeUnit {
+          pkgPath = u.pkgPath, unitTag = tag, pkgCacheBase = u.pkgCacheBase,
+          safePath = safe, objFile = obj,
+          fns = ch.fns, closures = ch.closures, foreignDecls = ch.foreignDecls,
+          ts = ch.ts, swift = ch.swift, kotlin = ch.kotlin, entrySym = ch.entryFn
+        }
+        @mutableArray.push out (cu, true, fnMap, closMap, ch.privateClos)
+    appendLlvmChunkedUnitsForOneAbi u chunks (i + 1) fnMap closMap out
+
+fn writeLlvmHelpersObj :
+  String -> String -> String -> Bool -> Bool -> Bool ->
+  MutableArray String -> MutableArray (String, String, String) -> Ref -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
+fn writeLlvmHelpersObj globalCacheDir normTriple salt isWasm release optSize objects triplesOut bytesRef =
+  let helpersIr = @lgen.generateLlvmHelpersModule normTriple release optSize
+  let _ = @ref.set bytesRef (@ref.get bytesRef + @str.len helpersIr)
+  let objDir = @cd_util.joinPath globalCacheDir "objs"
+  let _ = @fs.mkdirAll objDir
+  let hObj = @cd_util.joinPath objDir ("_tky_llvm_helpers_" ++ (if isWasm then "w32_" else "") ++ (if optSize then "oz_" else "") ++ @cache.hashString (salt ++ helpersIr) ++ ".o")
+  let _ = @mutableArray.push objects hObj
+  if @fs.exists hObj then ()
+  else
+    let tmp = @cache.uniqueTmpPath hObj
+    let stage = @fs.mkdtemp (@cd_util.joinPath objDir ".tky-llvm-XXXXXX")
+    let llPath = @cd_util.joinPath stage "helpers.ll"
+    let _ = @fs.writeFile llPath helpersIr
+    @mutableArray.push triplesOut (llPath, tmp, hObj)
+
+fn markCoroExcludedL : @mir_coro.CoroProgramPlan -> (MutableMap String Bool, MutableMap String Bool) with { Mut }
+fn markCoroExcludedL coroPlan =
+  let exFns = @mutableMap.new ()
+  let exClos = @mutableMap.new ()
+  let _ = markStrListTrueB (@mutableMap.keys coroPlan.coroFns) 0 exFns
+  let _ = markStrListTrueB (@mutableMap.keys coroPlan.analysis.canSuspendFns) 0 exFns
+  let _ = markStrListTrueB (@mutableMap.keys coroPlan.analysis.needsStackfulFns) 0 exFns
+  let _ = markStrListTrueB (@mutableMap.keys coroPlan.coroClosures) 0 exClos
+  let _ = markStrListTrueB (@mutableMap.keys coroPlan.analysis.canSuspendClosures) 0 exClos
+  let _ = markStrListTrueB (@mutableMap.keys coroPlan.analysis.needsStackfulClosures) 0 exClos
+  (exFns, exClos)
+
+fn markStrListTrueB : List String -> Int -> MutableMap String Bool -> Unit with { Mut }
+fn markStrListTrueB xs i out =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let _ = @mutableMap.set out (@list.at xs i) true
+    markStrListTrueB xs (i + 1) out
+
+fn collectAllCrossRefsLlvm :
+  List (MissedNativeUnit, Bool, Map String @mir_parity.MirFnAbi, Map String @mir_parity.MirClosureAbi, List String) ->
+  Int -> Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Bool ->
+  MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn collectAllCrossRefsLlvm units i n accumFastFns exFns crossFast crossSlow =
+  if i < 0 || i >= n || i >= @list.len units then ()
+  else
+    let (u, _, _, _, _) = @list.at units i
+    let _ = @lrt.collectOneChunkCrossRefsL u.fns u.closures u.entrySym accumFastFns exFns crossFast crossSlow
+    collectAllCrossRefsLlvm units (i + 1) n accumFastFns exFns crossFast crossSlow
+
+fn writeLlvmUnitSources :
+  List MissedNativeUnit -> Int -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableMap String @mir_facts.MirFnEscapeMeta -> @mir_coro.CoroProgramPlan ->
+  List @mir.MirWasmForeignDecl -> String -> String -> String -> Bool -> Bool -> Bool ->
+  MutableArray String -> MutableArray (String, String, String) -> Ref -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
+fn writeLlvmUnitSources units i n accumFastFns allArities escapeFns coroPlan wasmDecls normTriple salt objKind release optSize isSharedLib objects triplesOut bytesRef =
+  let (exFns, exClos) = markCoroExcludedL coroPlan
+  let expandedBuf = @mutableArray.new ()
+  let _ = expandChunkedLlvmUnits units i n accumFastFns exFns exClos expandedBuf
+  let expanded = @mutableArray.toList expandedBuf
+  let count = @list.len expanded
+  let closedWorld = release && not isSharedLib
+  let crossFast = @mutableMap.new ()
+  let crossSlow = @mutableMap.new ()
+  let _ = if closedWorld then collectAllCrossRefsLlvm expanded 0 count accumFastFns exFns crossFast crossSlow else ()
+  let opts = @lrt.LlvmEmitOpts { release = release, optSize = optSize, sharedHelpers = true, triple = normTriple }
+  writeLlvmUnitSourcesOrdered expanded 0 count accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow salt objKind objects triplesOut bytesRef
+    |> catch
+      | IoError { message } ->
+        raise (IoError { message = @cd_util.cleanUnitTriples (@mutableArray.toList triplesOut) 0 message })
+
+fn writeLlvmUnitSourcesOrdered :
+  List (MissedNativeUnit, Bool, Map String @mir_parity.MirFnAbi, Map String @mir_parity.MirClosureAbi, List String) -> Int -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableMap String @mir_facts.MirFnEscapeMeta -> @mir_coro.CoroProgramPlan ->
+  List @mir.MirWasmForeignDecl -> @lrt.LlvmEmitOpts -> Bool -> MutableMap String Int -> MutableMap String Int ->
+  String -> String -> MutableArray String -> MutableArray (String, String, String) -> Ref -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
+fn writeLlvmUnitSourcesOrdered units i n accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow salt objKind objects triplesOut bytesRef =
+  if i < 0 || i >= n || i >= @list.len units then ()
+  else
+    let (u, isChunked, fnMap, closMap, privClos) = @list.at units i
+    let objDir = @cd_util.joinPath u.pkgCacheBase "objs"
+    let _ = @fs.mkdirAll objDir
+    let linkScope = @lrt.makeSplitLlvmLinkScopeL closedWorld crossFast crossSlow privClos
+    let irCode = @lgen.generatePkgUnitLlvmWithScope u.fns u.closures u.foreignDecls wasmDecls u.entrySym accumFastFns allArities (@mutableMap.fromMap fnMap) (@mutableMap.fromMap closMap) isChunked escapeFns true coroPlan linkScope opts
+    let _ = @ref.set bytesRef (@ref.get bytesRef + @str.len irCode)
+    let obj = @cd_util.joinPath objDir (u.safePath ++ objKind ++ @cache.hashString (salt ++ irCode) ++ ".o")
+    let _ = @mutableArray.push objects obj
+    let _ =
+      if @fs.exists obj then ()
+      else
+        let tmp = @cache.uniqueTmpPath obj
+        let stage = @fs.mkdtemp (@cd_util.joinPath objDir ".tky-llvm-XXXXXX")
+        let llPath = @cd_util.joinPath stage (u.safePath ++ ".ll")
+        let _ = @fs.writeFile llPath irCode
+        @mutableArray.push triplesOut (llPath, tmp, obj)
+    writeLlvmUnitSourcesOrdered units (i + 1) n accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow salt objKind objects triplesOut bytesRef
+
+fn resolveWasmRuntimeBc : Unit -> String with { Fs, Env }
+fn resolveWasmRuntimeBc () =
+  let raw = @str.trim (@env.getOr "TKY_LLVM_WASM_RT_BC" "")
+  if @str.len raw > 0 then raw
+  else
+    let nativeDir = @str.trim (@env.getOr "TKY_NATIVE_LIB_DIR" "")
+    let c1 = if @str.len nativeDir > 0 then @cd_util.joinPath nativeDir "libtky_rt_wasm32.bc" else ""
+    if @str.len c1 > 0 && @fs.exists c1 then c1
+    else
+      let rtLib = @str.trim (@env.getOr "TKY_RT_LIB_PATH" "")
+      let c2 = if @str.len rtLib > 0 then @cd_util.joinPath (@cd_util.dirNamePath rtLib) "libtky_rt_wasm32.bc" else ""
+      if @str.len c2 > 0 && @fs.exists c2 then c2 else ""
+
+fn finalizeWasmTargetArtifacts :
+  LlvmDirectToolchain -> LlvmPipelinePolicy -> LlvmChunkPolicy -> String ->
+  @typ.CheckedWorkspace -> @mir.MirProgram -> String -> String -> List String ->
+  @pkg.ResolvedArtifactOpts -> Bool -> String -> Bool -> Bool -> String -> String ->
+  (String, String, List String) ! [IoError] with { Fs, Env, Proc, @cache.CacheOs, Mut, Async }
+fn finalizeWasmTargetArtifacts dt llvmPolicy effChunk globalV1 checked mirProg _buildDir finalWasm baseObjs artOpts forceEmitJs optLevel release noLto ltoDir stageBase =
+  let isCm = artOpts.target == "wasm-cm"
+  let wantJs = (not isCm) && (artOpts.emitJs || forceEmitJs)
+  let wasmFilename = @cd_util.pathBaseName finalWasm
+  let outStem = @wglue.wasmOutputStem finalWasm
+  let witPath = outStem ++ ".wit"
+  let mjsPath = outStem ++ ".mjs"
+  let dtsPath = outStem ++ ".d.ts"
+  let wRtBc = resolveWasmRuntimeBc ()
+  let stageDir = @fs.mkdtemp (@cd_util.joinPath stageBase ".tky-wasm-stage-XXXXXX")
+  let res =
+    (
+      if isCm then
+        let isCommand = @str.len mirProg.entryFn > 0
+        if isCommand then
+          let coreWasm = @cd_util.joinPath stageDir "core.wasm"
+          let compWasm = @cd_util.joinPath stageDir "component.wasm"
+          let envEx = @str.trim (@env.getOr "TKY_LLVM_WASM_EXPORTS" "")
+          let cmdBase = "cabi_realloc,tky_live_allocations,tky_wasm_str_alloc_uninit"
+          let cmdEx = if @str.len envEx > 0 then cmdBase ++ "," ++ envEx else cmdBase
+          let allowUndef = @str.len (@str.trim (@env.getOr "TKY_LLVM_WASM_ALLOW_UNDEF" "")) > 0
+          let _ = linkLlvmDirectWasm dt llvmPolicy effChunk globalV1 baseObjs wRtBc coreWasm optLevel release noLto ltoDir allowUndef cmdEx
+          let witPlugsVec = @mutableArray.new ()
+          let _ = @wglue.collectWsWitPlugs checked.packages 0 (@mutableMap.new ()) witPlugsVec
+          let witEntries = @mutableArray.toList witPlugsVec
+          let witIfaceMap = @mutableMap.new ()
+          let _ = @wglue.loadParsedWitPackages witEntries 0 (@mutableMap.new ()) (@mutableArray.new ()) witIfaceMap
+          let neededWitsVec = @mutableArray.new ()
+          let neededIfacesVec = @mutableArray.new ()
+          let _ = @wglue.collectNeededWitPlugs witEntries 0 witIfaceMap mirProg.wasmForeignDecls (@mutableMap.new ()) (@mutableMap.new ()) neededWitsVec neededIfacesVec
+          let _ = @wglue.wrapWasiCommandComponent coreWasm compWasm stageDir (@mutableArray.toList neededWitsVec) (@mutableArray.toList neededIfacesVec)
+          let _ = @wglue.plugAndPublishComponent (@cd_util.readBytesAsBuffer compWasm) witEntries witIfaceMap stageDir finalWasm true
+          if artOpts.emitWit then
+            let _ = @fs.writeFile witPath "package tsukuyomi:guest;\nworld command { include wasi:cli/command@0.2.0; }\n"
+            (finalWasm, witPath, [finalWasm, witPath])
+          else
+            (finalWasm, "", [finalWasm])
+        else
+          let (cmIr, cmExports) = @wglue.emitCmLibraryExportsIr mirProg checked
+          let cmLl = @cd_util.joinPath stageDir "cm_exports.ll"
+          let cmObj = @cd_util.joinPath stageDir "cm_exports.o"
+          let _ = @fs.writeFile cmLl cmIr
+          let _ = compileLlvmDirectTriples dt effChunk [(cmLl, cmObj ++ ".tmp", cmObj)] 0 "wasm32-unknown-unknown" true release optLevel
+          let allObjs = @mutableArray.fromList baseObjs
+          let _ = @mutableArray.push allObjs cmObj
+          let coreWasm = @cd_util.joinPath stageDir "cm_core.wasm"
+          let exStr = joinStrListComma cmExports 0 (@mutableBuffer.new ())
+          let _ = linkLlvmDirectWasm dt llvmPolicy effChunk globalV1 (@mutableArray.toList allObjs) wRtBc coreWasm optLevel release noLto ltoDir false exStr
+          let compBuf = @wglue.wrapCmLibraryComponent mirProg checked (not release) (@cd_util.readBytesAsBuffer coreWasm)
+          let tmpOut = @cache.uniqueTmpPath finalWasm
+          let _ = @fs.writeBuffer tmpOut compBuf
+          if not (@cache.atomicRename tmpOut finalWasm) then
+            let _ = @cache.unlinkFile tmpOut
+            raise (IoError { message = "atomic rename failed for " ++ finalWasm })
+          else if artOpts.emitWit then
+            let wStem = @cd_util.resolveWasmArtifactStem mirProg.moduleName
+            let _ = @fs.writeFile witPath (@wasm_cm.emitWitFromWorkspace checked wStem "0.1.0")
+            (finalWasm, witPath, [finalWasm, witPath])
+          else
+            (finalWasm, "", [finalWasm])
+      else
+        let exStr = jspiBaseExports mirProg
+        let _ = linkLlvmDirectWasm dt llvmPolicy effChunk globalV1 baseObjs wRtBc finalWasm optLevel release noLto ltoDir true exStr
+        if wantJs then
+          let (mjsSrc, dtsSrc) = @wglue.generateJsAndDtsWithHosts mirProg checked wasmFilename []
+          let _ = @fs.writeFile mjsPath mjsSrc
+          let _ = @fs.writeFile dtsPath dtsSrc
+          let _ = @fs.writeFile (outStem ++ ".d.mts") dtsSrc
+          let _ = if artOpts.target == "web" then @wglue.bundleWebModule mjsPath else ()
+          (finalWasm, mjsPath, [finalWasm, mjsPath, dtsPath, outStem ++ ".d.mts"])
+        else
+          (finalWasm, "", [finalWasm])
+    ) |> catch
+      | IoError { message } ->
+        let _ = @cd_util.removeDirQuiet stageDir
+        raise (IoError { message = message })
+  let _ = @cd_util.removeDirQuiet stageDir
+  res
+
+pub fn buildLlvmSingle :
+  @cd_foreign.NativeInputs -> @pkg.WorkspaceGraph -> String -> String -> String -> String ->
+  @pkg.ResolvedArtifactOpts -> Bool -> Bool -> Bool -> Bool -> String -> Bool -> Bool -> Bool -> String -> Bool -> String ->
+  (String, String, List String, @cache.BuildTimings) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+pub fn buildLlvmSingle inputs graph dir buildDir outBinOverride globalV1 artOpts forceEmitJs emitGo enableAppKit emitLlvm irFmtFlag release noLto quiet normTriple isCross rtLib =
+  let tFe0 = @clock.nowMs ()
+  let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
+  let _ = @cd_fe.enforceTotality checked
+  let tFe1 = @clock.nowMs ()
+  let isWasm = isWasm32LlvmTriple normTriple || isWasmCompileOrLlvmTarget artOpts.target
+  let effTriple = if isWasm then "wasm32-unknown-unknown" else normTriple
+  let hasMain = @cd_fe.hasMainFn checked.packages 0 (@list.len checked.packages)
+  let lmode = if hasMain then (if artOpts.emitHeader then @mir.ModeMainAndExports else @mir.ModeMain) else @mir.ModeLibrary
+  let mainDirectImports = @mutableMap.new ()
+  let _ = if hasMain then @cd_fe.collectGraphMainDirectImports graph.packages 0 (@list.len graph.packages) mainDirectImports else ()
+  let elideReqs = @cd_fe.enforceReleaseContractsGate checked (artOpts.emitHeader || not hasMain) hasMain mainDirectImports release
+  let (rawMirProg, rawOptMeta) = @mir.lowerWorkspaceForBuild checked lmode elideReqs release
+  let (o2aProg, optMeta) = @mir_opt.optimizeProgramO2a rawMirProg rawOptMeta
+  let (mirProg, _) = @mir_parity.applyPostPerceusParityProg o2aProg optMeta
+  let coroPlan = @mir_coro.lowerCoroPlan mirProg (Some checked)
+  let _ =
+    if isWasm then
+      let _ = @cd_foreign.rejectForeignForWasm mirProg artOpts.target
+      @cd_foreign.rejectGoForeignForWasm checked mirProg artOpts.target
+    else ()
+  let linkLibs = if isWasm then [] else @cd_foreign.nativeLinkLibraries inputs graph checked mirProg effTriple enableAppKit
+  let tMir1 = @clock.nowMs ()
+  let _ = @cd_fe.enforceTodoGate checked mirProg release quiet
+  let llvmPolicy = resolveLlvmPipelinePolicy ()
+  let irFmt = resolveLlvmIrFormat irFmtFlag
+  let optLevel = resolveLlvmOptLevel isWasm release
+  let optSize = optLevel == "-Oz" || optLevel == "-Os"
+  let opts = @lrt.LlvmEmitOpts { release = release, optSize = optSize, sharedHelpers = false, triple = effTriple }
+  let irCode = @lgen.generateLlvmWithCoroPlan mirProg optMeta coroPlan opts
+  let llvmDir = @cd_util.joinPath buildDir (if isWasm then "wasm" else "llvm")
+  let _ = @fs.mkdirAll llvmDir
+  let _ = if not isWasm then @cd_foreign.emitUiPlansIfAny checked buildDir else ()
+  let stem = if isWasm then @cd_util.resolveWasmArtifactStem mirProg.moduleName else @cd_util.moduleStem mirProg.moduleName
+  let llPath =
+    if emitLlvm && @str.len outBinOverride > 0 && irFmt == "ll" then outBinOverride
+    else @cd_util.joinPath llvmDir (stem ++ ".ll")
+  let _ = @fs.writeFile llPath irCode
+  let dt = resolveLlvmDirectToolchain ()
+  let irPath =
+    if irFmt == "bc" then
+      let bcOut =
+        if emitLlvm && @str.len outBinOverride > 0 then outBinOverride
+        else @cd_util.joinPath llvmDir (stem ++ ".bc")
+      let _ = runLlvmAs dt llPath bcOut
+      bcOut
+    else llPath
+  let _ =
+    if @str.len (@env.getOr "TKY_LLVM_STATS" "") > 0 then
+      @io.eprintln ("[llvm-stats] mode=single chunks=1 ir_bytes=" ++ @int.toString (@str.len irCode) ++ " format=" ++ irFmt)
+    else ()
+  let tCg1 = @clock.nowMs ()
+  if emitLlvm then
+    (irPath, "", [irPath], @cache.BuildTimings {
+      discoverCacheMs = 0, frontendMs = tFe1 - tFe0, mirOptMs = tMir1 - tFe1,
+      codegenEmitMs = tCg1 - tMir1, wasmOptMs = 0, linkMs = 0, totalMs = 0,
+      packagesTotal = @list.len graph.packages, packagesCached = 0, packagesCompiled = @list.len graph.packages
+    })
+  else
+    let outBin =
+      if @str.len outBinOverride > 0 then outBinOverride
+      else if isWasm then @cd_util.joinPath llvmDir (stem ++ ".wasm")
+      else if isCross then @cd_util.joinPath3 buildDir effTriple stem
+      else @cd_util.joinPath buildDir stem
+    let effGlobal = if @str.len globalV1 > 0 then globalV1 else @cd_util.joinPath (@cache.resolveGlobalCacheRoot dir) "v1"
+    let objPath = @cd_util.joinPath llvmDir (stem ++ ".o")
+    let effChunk = effectiveChunkPolicyForMode llvmPolicy release noLto irFmt
+    let stage = @fs.mkdtemp (@cd_util.joinPath llvmDir ".tky-llvm-s-XXXXXX")
+    let stageLl = @cd_util.joinPath stage (stem ++ ".ll")
+    let _ = @fs.writeFile stageLl irCode
+    let _ = compileLlvmDirectTriples dt effChunk [(stageLl, objPath ++ ".tmp", objPath)] 0 effTriple isWasm release optLevel
+    let (primOut, secOut, outs) =
+      if isWasm then
+        finalizeWasmTargetArtifacts dt llvmPolicy effChunk effGlobal checked mirProg buildDir outBin [objPath] artOpts forceEmitJs optLevel release noLto "" llvmDir
+      else
+        let hdrPath = @cd_util.joinPath llvmDir (stem ++ "_abi.h")
+        let staticLib = @cd_util.joinPath llvmDir ("lib" ++ stem ++ ".a")
+        let _ =
+          if artOpts.emitHeader then
+            let _ = @fs.writeFile hdrPath (@lrt.generateAbiHeader mirProg stem)
+            let libStage = @fs.mkdtemp (@cd_util.joinPath llvmDir ".tky-llvm-lib-XXXXXX")
+            let libLl = @cd_util.joinPath libStage (stem ++ "_lib.ll")
+            let libObj = @cd_util.joinPath llvmDir (stem ++ "_lib.o")
+            let _ = @fs.writeFile libLl irCode
+            let _ = compileLlvmDirectTriples dt ChunkPolicyC4ObjOptOnly [(libLl, libObj ++ ".tmp", libObj)] 0 effTriple false true "-O2"
+            runLlvmAr dt staticLib [libObj]
+          else ()
+        let _ =
+          if @str.len mirProg.entryFn > 0 then
+            let rtBc = @str.trim (@env.getOr "TKY_LLVM_RT_BC" "")
+            let isSharedLib = hasSharedLibFlag linkLibs || @list.len mirProg.kotlinForeignDecls > 0
+            linkLlvmDirectNative dt llvmPolicy effChunk effGlobal effTriple [objPath] linkLibs rtLib rtBc outBin release noLto optLevel isSharedLib ""
+          else ()
+        let outVec = @mutableArray.fromList [if @str.len mirProg.entryFn > 0 then outBin else irPath]
+        let _ = if artOpts.emitHeader then @cd_util.appendStrings [hdrPath, staticLib] 0 2 outVec else ()
+        let _ = if emitGo then @cd_foreign.emitGoReverseIfRequested checked buildDir mirProg.moduleName else ()
+        let goOutFiles = if emitGo then [@cd_util.joinPath3 buildDir "go" "go.mod", @cd_util.joinPath3 buildDir "go" "tkyclient.go"] else []
+        let _ = @cd_util.appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
+        (outBin, "", @mutableArray.toList outVec)
+    let tLink1 = @clock.nowMs ()
+    (primOut, secOut, outs, @cache.BuildTimings {
+      discoverCacheMs = 0, frontendMs = tFe1 - tFe0, mirOptMs = tMir1 - tFe1,
+      codegenEmitMs = tCg1 - tMir1, wasmOptMs = 0, linkMs = tLink1 - tCg1, totalMs = 0,
+      packagesTotal = @list.len graph.packages, packagesCached = 0, packagesCompiled = @list.len graph.packages
+    })
+
+pub fn tryBuildLlvmIncremental :
+  @cd_foreign.NativeInputs -> Bool ->
+  String -> String -> List @pkg.PackageInfo -> Map String Int -> @cache.CachePlan -> String -> String -> String -> String ->
+  @pkg.ResolvedArtifactOpts -> Bool -> String -> Bool -> Bool -> Bool -> Bool -> String -> Bool -> String -> Map String String ->
+  (Bool, String, String, List String, @cache.BuildTimings, @cache.PhaseProfile) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+pub fn tryBuildLlvmIncremental inputs enableAppKit modName rootDir pkgs byPathMap plan dir buildDir outBinOverride globalV1 artOpts forceEmitJs irFmtFlag release noLto noCache quiet normTriple isCross rtLib fileContentsMap =
+  let profOn = @cache.isPhaseProfileEnabled ()
+  if not (@cd_fe.hasMainPkgInfo pkgs 0 (@list.len pkgs)) then
+    (false, "", "", [], @cache.emptyBuildTimings (), @cache.emptyPhaseProfile profOn)
+  else
+    let isWasm = isWasm32LlvmTriple normTriple || isWasmCompileOrLlvmTarget artOpts.target
+    let effTriple = if isWasm then "wasm32-unknown-unknown" else normTriple
+    let irFmt = resolveLlvmIrFormat irFmtFlag
+    let optLevel = resolveLlvmOptLevel isWasm release
+    let optSize = optLevel == "-Oz" || optLevel == "-Os"
+    let rtBc = if isWasm then resolveWasmRuntimeBc () else @str.trim (@env.getOr "TKY_LLVM_RT_BC" "")
+    let graph = @pkg.WorkspaceGraph { moduleName = modName, rootDir = rootDir, packages = pkgs, byPath = @mutableMap.fromMap byPathMap }
+    let n = @list.len pkgs
+    let entryByPath = @mutableMap.new ()
+    let _ = @cd_fe.indexCacheEntries plan.entries 0 (@list.len plan.entries) entryByPath
+    let entryByPathMap = @mutableMap.toMap entryByPath
+    let stdCacheDir = @cd_util.resolveStdCacheDir globalV1
+    let baseMap = @mutableMap.new ()
+    let _ = fillBaseMap pkgs 0 stdCacheDir globalV1 baseMap
+    let mainDirectImports = @mutableMap.new ()
+    let _ = @cd_fe.collectGraphMainDirectImports pkgs 0 n mainDirectImports
+    let mainDirectMap = @mutableMap.toMap mainDirectImports
+    let hasSpecialForeign = @str.len inputs.layout > 0 || @str.len inputs.ts > 0
+    let tFe0 = @clock.nowMs ()
+    let incRes =
+      @cd_fe.runIncrementalFrontendAndMir modName rootDir pkgs byPathMap @typ.ModeNormal entryByPathMap globalV1 stdCacheDir true mainDirectMap release noCache hasSpecialForeign false false fileContentsMap
+    let _ =
+      if @diag.hasErrorDiagnostics incRes.diags then
+        raise (IoError { message = @diag.renderDiagnostics incRes.diags incRes.sources })
+      else ()
+    let checked = incRes.checked
+    let _ = if @str.len incRes.totalityErr > 0 then raise (IoError { message = incRes.totalityErr }) else ()
+    let tFe1 = tFe0 + incRes.ifaceIoMs + incRes.parseMs + incRes.typecheckMs
+    let accumFastFns = incRes.accumFastFns
+    let allArities = incRes.allArities
+    let linkObjs = @mutableArray.new ()
+    let missedUnits = @mutableArray.new ()
+    let bridges = @mir.collectNativeBridgeProgram checked
+    let unitList = incRes.units
+    let visited = @mutableMap.new ()
+    let tLive0 = @clock.nowMs ()
+    let raw = @mir.reachableNativeBridges bridges.program unitList visited
+    let _ =
+      if isWasm then
+        let _ = @cd_foreign.rejectForeignForWasm raw artOpts.target
+        @cd_foreign.rejectGoForeignForWasm checked raw artOpts.target
+      else ()
+    let profile =
+      if isWasm then (if release then (if noLto then "_llvm_w32_rel_nolto" else "_llvm_w32_rel") else "_llvm_w32_dev")
+      else if release then (if noLto then "_llvm_rel_nolto" else "_llvm_rel_thinlto")
+      else "_llvm_dev"
+    let scratchDir =
+      if noCache then
+        let parent = if @str.len outBinOverride > 0 then @cd_util.dirNamePath outBinOverride else buildDir
+        let _ = @fs.mkdirAll parent
+        @fs.mkdtemp (@cd_util.joinPath parent ".tky-llvm-nocache-XXXXXX")
+      else ""
+    let mainObj = planLiveObjects unitList 0 raw visited entryByPath baseMap profile scratchDir missedUnits ""
+    let tMir1 = @clock.nowMs ()
+    let mirLowerMs = incRes.mirLowerMs + (tMir1 - tLive0)
+    if @str.len mainObj == 0 then
+      let _ = if @str.len scratchDir > 0 then @cd_util.removeDirQuiet scratchDir else ()
+      (false, "", "", [], @cache.emptyBuildTimings (), @cache.emptyPhaseProfile profOn)
+    else
+      let _ =
+        (
+          enforceTodoGateUnits checked (@mutableArray.toList missedUnits) release quiet
+        ) |> catch
+          | IoError { message } ->
+            let _ = if @str.len scratchDir > 0 then @cd_util.removeDirQuiet scratchDir else ()
+            raise (IoError { message = message })
+      let stem = if isWasm then @cd_util.resolveWasmArtifactStem checked.moduleName else @cd_util.moduleStem checked.moduleName
+      let binPath =
+        if @str.len outBinOverride > 0 then outBinOverride
+        else if isWasm then @cd_util.joinPath3 buildDir "wasm" (stem ++ ".wasm")
+        else if isCross then @cd_util.joinPath3 buildDir effTriple stem
+        else @cd_util.joinPath buildDir stem
+      let missedList = @mutableArray.toList missedUnits
+      let effGlobal = if @str.len globalV1 > 0 then globalV1 else @cd_util.joinPath (@cache.resolveGlobalCacheRoot dir) "v1"
+      let (primOut, secOut, outs, emitMs, ccMs, linkMs) =
+        (
+          let tCg0 = @clock.nowMs ()
+          let _ = if not isWasm then @cd_foreign.emitUiPlansIfAny checked buildDir else ()
+          let llvmPolicy = resolveLlvmPipelinePolicy ()
+          let effChunk = effectiveChunkPolicyForMode llvmPolicy release noLto irFmt
+          let linkLibs = if isWasm then [] else @cd_foreign.nativeLinkLibraries inputs graph checked raw effTriple enableAppKit
+          let isSharedLib = (not isWasm) && (hasSharedLibFlag linkLibs || @list.len raw.kotlinForeignDecls > 0)
+          let keepJspiExports = artOpts.target == "wasm-jspi" || artOpts.target == "web"
+          let unitClosedWorld = isSharedLib || keepJspiExports
+          let baseSalt = llvmObjectSalt effTriple release noLto irFmt optLevel rtBc
+          let salt = @cache.hashString (baseSalt ++ "|" ++ llvmPolicyTag llvmPolicy ++ (if noLto then "|nolto" else ""))
+          let objKind = profile ++ "_"
+          let triples = @mutableArray.new ()
+          let irBytesRef = @ref.new 0
+          let helpersDir = if @str.len scratchDir > 0 then scratchDir else effGlobal
+          let _ = writeLlvmHelpersObj helpersDir effTriple salt isWasm release optSize linkObjs triples irBytesRef
+          let escapeFns = @mir_opt.decodeUnitEscapeMetas unitList
+          let coroPlan = @mir_coro.lowerUnitsCoroPlan unitList (Some checked)
+          let _ = writeLlvmUnitSources missedList 0 (@list.len missedList) accumFastFns allArities escapeFns coroPlan raw.wasmForeignDecls effTriple salt objKind release optSize unitClosedWorld linkObjs triples irBytesRef
+          let tEmit1 = @clock.nowMs ()
+          let tripleList = @mutableArray.toList triples
+          let _ =
+            if @str.len (@env.getOr "TKY_LLVM_STATS" "") > 0 then
+              @io.eprintln ("[llvm-stats] mode=inc chunks=" ++ @int.toString (@mutableArray.len linkObjs) ++ " ir_bytes=" ++ @int.toString (@ref.get irBytesRef) ++ " format=" ++ irFmt)
+            else ()
+          let ltoDir = if release && (not noLto) && (not noCache) then @cd_util.joinPath3 effGlobal "thinlto-llvm" effTriple else ""
+          let dt = resolveLlvmDirectToolchain ()
+          let _ = compileLlvmDirectTriples dt effChunk tripleList 0 effTriple isWasm release optLevel
+          let tD1 = @clock.nowMs ()
+          let (pOut, sOut, oList) =
+            if isWasm then
+              let wDir = @cd_util.joinPath buildDir "wasm"
+              let _ = @fs.mkdirAll wDir
+              finalizeWasmTargetArtifacts dt llvmPolicy effChunk effGlobal checked raw buildDir binPath (@mutableArray.toList linkObjs) artOpts forceEmitJs optLevel release noLto ltoDir wDir
+            else
+              let _ = linkLlvmDirectNative dt llvmPolicy effChunk effGlobal effTriple (@mutableArray.toList linkObjs) linkLibs rtLib rtBc binPath release noLto optLevel isSharedLib ltoDir
+              (binPath, "", [binPath])
+          (pOut, sOut, oList, tEmit1 - tCg0, tD1 - tEmit1, @clock.nowMs () - tD1)
+        ) |> catch
+          | IoError { message } ->
+            let _ = if @str.len scratchDir > 0 then @cd_util.removeDirQuiet scratchDir else ()
+            raise (IoError { message = message })
+      let _ = if @str.len scratchDir > 0 then @cd_util.removeDirQuiet scratchDir else ()
+      let pt = @cache.BuildTimings {
+        discoverCacheMs = 0, frontendMs = tFe1 - tFe0, mirOptMs = tMir1 - tFe1,
+        codegenEmitMs = emitMs + ccMs, wasmOptMs = 0, linkMs = linkMs, totalMs = 0,
+        packagesTotal = n, packagesCached = incRes.packagesCached, packagesCompiled = incRes.packagesCompiled
+      }
+      let prof = @cache.PhaseProfile {
+        enabled = profOn, discoverMs = 0, cachePlanMs = 0,
+        ifaceIoMs = incRes.ifaceIoMs, parseMs = incRes.parseMs, typecheckMs = incRes.typecheckMs,
+        mirIoMs = incRes.mirIoMs, mirLowerMs = mirLowerMs,
+        codegenCEmitMs = emitMs, ccCompileMs = ccMs, linkMs = linkMs,
+        testRunMs = 0, cacheCommitMs = 0, totalMs = 0,
+        packagesTotal = n, packagesCached = incRes.packagesCached, packagesCompiled = incRes.packagesCompiled,
+        packagesCutoff = incRes.packagesCutoff
+      }
+      (true, primOut, secOut, outs, pt, prof)
+
+fn writeSplitLlvmUnitsLoop :
+  List (MissedNativeUnit, Bool, Map String @mir_parity.MirFnAbi, Map String @mir_parity.MirClosureAbi, List String) -> Int -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableMap String @mir_facts.MirFnEscapeMeta -> @mir_coro.CoroProgramPlan ->
+  List @mir.MirWasmForeignDecl -> @lrt.LlvmEmitOpts -> Bool -> MutableMap String Int -> MutableMap String Int ->
+  String -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn writeSplitLlvmUnitsLoop units i n accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow outDir manifest =
+  if i < 0 || i >= n || i >= @list.len units then ()
+  else
+    let (u, isChunked, fnMap, closMap, privClos) = @list.at units i
+    let linkScope = @lrt.makeSplitLlvmLinkScopeL closedWorld crossFast crossSlow privClos
+    let irCode = @lgen.generatePkgUnitLlvmWithScope u.fns u.closures u.foreignDecls wasmDecls u.entrySym accumFastFns allArities (@mutableMap.fromMap fnMap) (@mutableMap.fromMap closMap) isChunked escapeFns true coroPlan linkScope opts
+    let filePath = @cd_util.joinPath outDir (u.safePath ++ ".ll")
+    let _ = @fs.writeFile filePath irCode
+    let _ = @mutableArray.push manifest filePath
+    writeSplitLlvmUnitsLoop units (i + 1) n accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow outDir manifest
+
+pub fn execEmitLlvm : GlobalOpts -> String -> String -> String -> String -> String -> Unit ! [IoError] with { Io, Fs, Env, Proc, Mut, Async }
+pub fn execEmitLlvm g dir outPath triple linkArgsPath outDir =
+  if @str.len outPath == 0 && @str.len outDir == 0 then
+    raise (IoError { message = "lang llvm emit requires <dir> <out.ll> (or --out-dir <dir>)" })
+  else if g.dryRun then
+    @io.println ("[dry-run] lang llvm emit " ++ dir ++ " -> " ++ (if @str.len outDir > 0 then outDir else outPath))
+  else
+    let rawT = @str.trim (if @str.len triple > 0 then triple else @env.getOr "TKY_TRIPLE" "")
+    let _ = if @str.contains rawT "/" || @str.contains rawT "\\" || @str.contains rawT ".." then raise (IoError { message = "invalid target triple" }) else ()
+    let nt = if @str.len rawT == 0 then detectHostTriple () else @cache.normalizeTriple rawT
+    let isWasm = isWasm32LlvmTriple nt
+    let graph = @pkg.discoverWorkspaceForTargetWithMode dir (if isWasm then "wasm-cm" else "native") @pkg.DiscoverBuild
+    let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
+    let _ = @cd_fe.enforceTotality checked
+    let (rawMirProg, rawOptMeta) = @mir.lowerWorkspaceWithModeAndMeta checked @mir.ModeMain
+    let (o2aProg, optMeta) = @mir_opt.optimizeProgramO2a rawMirProg rawOptMeta
+    let (mirProg, _) = @mir_parity.applyPostPerceusParityProg o2aProg optMeta
+    let coroPlan = @mir_coro.lowerCoroPlan mirProg (Some checked)
+    let _ =
+      if @str.len outPath > 0 then
+        let _ = @fs.mkdirAll (@cd_util.dirNamePath outPath)
+        let opts = @lrt.LlvmEmitOpts { release = false, optSize = false, sharedHelpers = false, triple = nt }
+        let ir = @lgen.generateLlvmWithCoroPlan mirProg optMeta coroPlan opts
+        @fs.writeFile outPath ir
+      else ()
+    let _ =
+      if @str.len outDir > 0 then
+        let _ = @fs.mkdirAll outDir
+        let helpersPath = @cd_util.joinPath outDir "_tky_llvm_helpers.ll"
+        let _ = @fs.writeFile helpersPath (@lgen.generateLlvmHelpersModule nt false false)
+        let arities = @mutableMap.new ()
+        let _ = @cd_fe.collectUnitArities mirProg.functions 0 (@list.len mirProg.functions) arities (@mutableArray.new ())
+        let (exFns, exClos) = markCoroExcludedL coroPlan
+        let oneUnit = MissedNativeUnit {
+          pkgPath = mirProg.moduleName, unitTag = "emit", pkgCacheBase = outDir, safePath = @cd_util.moduleStem mirProg.moduleName,
+          objFile = "", fns = mirProg.functions, closures = mirProg.closures, foreignDecls = mirProg.foreignDecls,
+          ts = mirProg.tsForeignDecls, swift = mirProg.swiftForeignDecls, kotlin = mirProg.kotlinForeignDecls,
+          entrySym = mirProg.entryFn
+        }
+        let expandedBuf = @mutableArray.new ()
+        let _ = expandChunkedLlvmUnits [oneUnit] 0 1 optMeta.fastFns exFns exClos expandedBuf
+        let expanded = @mutableArray.toList expandedBuf
+        let opts = @lrt.LlvmEmitOpts { release = false, optSize = false, sharedHelpers = true, triple = nt }
+        let manifest = @mutableArray.fromList [helpersPath]
+        let _ = writeSplitLlvmUnitsLoop expanded 0 (@list.len expanded) optMeta.fastFns arities optMeta.escapeFns coroPlan mirProg.wasmForeignDecls opts false (@mutableMap.new ()) (@mutableMap.new ()) outDir manifest
+        let mBuf = @mutableBuffer.new ()
+        let _ = @cd_util.joinListLoop (@mutableArray.toList manifest) 0 (@mutableArray.len manifest) "\n" mBuf
+        @fs.writeFile (@cd_util.joinPath outDir "units.list") (@mutableBuffer.toString mBuf ++ "\n")
+      else ()
+    let _ =
+      if @str.len linkArgsPath > 0 then
+        let inputs = @cd_foreign.NativeInputs { extras = @cd_foreign.requiredNativeExtras (), layout = "", ts = "", linkSalt = "" }
+        let libs = if isWasm then [] else @cd_foreign.nativeLinkLibraries inputs graph checked mirProg nt false
+        let rtIn = if isWasm then resolveWasmRuntimeBc () else @cd_util.findRtLibPath dir
+        let rawArgs = @mutableArray.fromList libs
+        let _ = if @str.len rtIn > 0 then @mutableArray.push rawArgs rtIn else ()
+        let _ = if not isWasm then appendTargetLinkFlags nt libs rawArgs else ()
+        let _ = if not isWasm then appendPostRtLinkFlags nt rawArgs else ()
+        let args = @mutableArray.new ()
+        let _ = appendUnwrappedWlFlags (@mutableArray.toList rawArgs) 0 args
+        let buf = @mutableBuffer.new ()
+        let _ = @cd_util.joinListLoop (@mutableArray.toList args) 0 (@mutableArray.len args) "\n" buf
+        @fs.writeFile linkArgsPath (@mutableBuffer.toString buf ++ "\n")
+      else ()
+    if not g.quiet then @io.println ("Emitted LLVM IR: " ++ (if @str.len outPath > 0 then outPath else outDir)) else ()

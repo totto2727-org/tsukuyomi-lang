@@ -19,15 +19,6 @@ pub const string = @import("string.zig");
 pub const os = if (is_wasm) @import("os_wasm32.zig") else @import("os.zig");
 pub const fast = @import("fast.zig").Make(@This());
 
-const wasm_entry = if (is_wasm) struct {
-    extern fn tky_wasm_run() callconv(.c) c_int;
-
-    pub export fn _start() callconv(.c) noreturn {
-        const code = tky_wasm_run();
-        wasi.proc_exit(@bitCast(code));
-    }
-} else struct {};
-
 fn tkyAbortPanic(msg: []const u8, _: ?usize) noreturn {
     @branchHint(.cold);
     rc.stderrWrite("tky_rt panic: ");
@@ -47,7 +38,6 @@ comptime {
     if (is_wasm) {
         _ = wasi;
         _ = lc;
-        _ = wasm_entry._start;
     } else {
         _ = ctx_switch;
     }

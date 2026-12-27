@@ -6,7 +6,6 @@
   cargo,
   lld,
   wasm-tools,
-  binaryen,
   coreutils,
 }:
 stdenv.mkDerivation {
@@ -32,7 +31,6 @@ stdenv.mkDerivation {
     cargo
     lld
     wasm-tools
-    binaryen
     coreutils
     rustPlatform.cargoSetupHook
   ];
@@ -70,19 +68,10 @@ stdenv.mkDerivation {
       crate="''${pair%%:*}"
       name="''${pair##*:}"
       core="$target_dir/$crate.wasm"
-      opt_core="$TMPDIR/$name.opt.wasm"
       comp="$out/$name.component.wasm"
 
-      wasm-opt -O3 \
-        --enable-simd \
-        --enable-bulk-memory \
-        --enable-sign-ext \
-        --enable-mutable-globals \
-        --enable-nontrapping-float-to-int \
-        "$core" -o "$opt_core"
-
-      # Pure computation components: wrap directly with no WASI preview1 adapter.
-      wasm-tools component new "$opt_core" -o "$comp"
+      # Pure computation components: wrap directly with no WASI preview1 adapter or Binaryen.
+      wasm-tools component new "$core" -o "$comp"
       wasm-tools validate "$comp"
       wasm-tools component wit "$comp" > "$TMPDIR/$name.wit"
       if grep -Eq '^[[:space:]]*import ' "$TMPDIR/$name.wit"; then
@@ -102,13 +91,7 @@ stdenv.mkDerivation {
     # Zero-import linear-memory core submodule for wasm-jspi LayerOffscreen.
     core_in="$target_dir/image_core_wasm.wasm"
     core_out="$out/image.core.wasm"
-    wasm-opt -O3 \
-      --enable-simd \
-      --enable-bulk-memory \
-      --enable-sign-ext \
-      --enable-mutable-globals \
-      --enable-nontrapping-float-to-int \
-      "$core_in" -o "$core_out"
+    cp "$core_in" "$core_out"
     wasm-tools validate "$core_out"
     wasm-tools print "$core_out" > "$TMPDIR/image.core.wat"
     if grep -Eq '\(import ' "$TMPDIR/image.core.wat"; then

@@ -180,19 +180,22 @@ pub fn wPosixMemalign(memptr: *?*anyopaque, alignment: usize, size: usize) c_int
     return 0;
 }
 
+extern fn tky_wasm_stderr_write(ptr: [*]const u8, len: usize) callconv(.c) void;
+
 pub fn wWrite(fd: i32, buf: [*]const u8, len: usize) isize {
     return wasi.writeAll(fd, buf[0..len]);
 }
 
 pub fn wAbort() noreturn {
-    _ = wasi.writeAll(2, "tky_rt_wasm32: abort\n");
+    const msg = "tky_rt_wasm32: abort\n";
+    tky_wasm_stderr_write(msg.ptr, msg.len);
     @trap();
 }
 
 pub fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
     var buf: [512]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, fmt, args) catch "tky_rt_wasm32: error\n";
-    _ = wasi.writeAll(2, msg);
+    tky_wasm_stderr_write(msg.ptr, msg.len);
 }
 
 pub fn wExit(code: i32) noreturn {

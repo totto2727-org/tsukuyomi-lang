@@ -50,15 +50,15 @@ export TKY_STD_DIR="$PWD/std" TKY_REPO_ROOT="$PWD" TKY_FIBER_STACK_KB="${TKY_FIB
 export TKY_BIN="$initial"
 if [[ ${1:-} == bootstrap-tkyx ]]; then
   if [[ ! -x _build/bin/tky ]]; then
-    "$initial" build --backend c cmd/tky -o _build/dev/tools/tky
+    "$initial" build cmd/tky -o _build/dev/tools/tky
     cp _build/dev/tools/tky "$stage_dir/tky"
     mv -f "$stage_dir/tky" _build/bin/tky
   fi
   export TKY_BIN="$PWD/_build/bin/tky"
-  "$TKY_BIN" build --backend c cmd/tkyx -o _build/dev/tools/tkyx
+  "$TKY_BIN" build cmd/tkyx -o _build/dev/tools/tkyx
   cp _build/dev/tools/tkyx "$stage_dir/tkyx"
   mv -f "$stage_dir/tkyx" _build/bin/tkyx
   exit 0
 fi
-"$initial" build --backend c cmd/tkyx -o "$stage_dir/bin/tkyx"
+"$initial" build cmd/tkyx -o "$stage_dir/bin/tkyx"
 "$stage_dir/bin/tkyx" ../scripts/dev_cli.tkyx "$@"
