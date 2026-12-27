@@ -2845,3 +2845,71 @@ test "fiber.blocking runs off-worker concurrently on TKY_WORKERS=1, propagates e
     try std.testing.expectEqual(@as(c_int, 0), exit_rc);
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+var g_handoff_peer_ms: i64 = 0;
+
+fn sysmonStalledFfi(
+    _: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    fiber.enterFfiCurrent();
+    var req: c.timespec = .{ .sec = 0, .nsec = 40 * 1_000_000 };
+    _ = c.nanosleep(&req, null);
+    fiber.exitFfiCurrent();
+    out.?.value = abi.tkyInt(11);
+    return abi.TKY_DONE_OK;
+}
+
+fn sysmonPeerFast(
+    _: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    @atomicStore(i64, &g_handoff_peer_ms, fiber.tky_clock_now_ms(), .release);
+    out.?.value = abi.tkyInt(22);
+    return abi.TKY_DONE_OK;
+}
+
+fn sysmonHandoffMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    @atomicStore(i64, &g_handoff_peer_ms, 0, .monotonic);
+    const t0 = fiber.tky_clock_now_ms();
+    const h0 = fiber.tky_rt_ffi_handoffs();
+    const a_fn = rc.tky_closure_new(sysmonStalledFfi, 0, null);
+    const b_fn = rc.tky_closure_new(sysmonPeerFast, 0, null);
+    var fa_out: abi.TkyOutcome = .{};
+    var fb_out: abi.TkyOutcome = .{};
+    std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, a_fn, &fa_out) == abi.TKY_DONE_OK);
+    std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, b_fn, &fb_out) == abi.TKY_DONE_OK);
+    rc.release(a_fn);
+    rc.release(b_fn);
+    var ja: abi.TkyOutcome = .{};
+    var jb: abi.TkyOutcome = .{};
+    std.debug.assert(fiber.tky_fiber_join(ctx.?, fa_out.value, &ja) == abi.TKY_DONE_OK);
+    std.debug.assert(fiber.tky_fiber_join(ctx.?, fb_out.value, &jb) == abi.TKY_DONE_OK);
+    rc.release(fa_out.value);
+    rc.release(fb_out.value);
+    std.debug.assert(ja.value.payload.i64_val == 11);
+    std.debug.assert(jb.value.payload.i64_val == 22);
+    const peer_dt = @atomicLoad(i64, &g_handoff_peer_ms, .acquire) - t0;
+    std.debug.assert(peer_dt < 30);
+    std.debug.assert(fiber.tky_rt_ffi_handoffs() >= h0 + 1);
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+test "sysmon hands off queued fibers to spare worker when FFI stalls beyond TKY_FFI_HANDOFF_MS" {
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "1", 1);
+    _ = setenv("TKY_FFI_HANDOFF_MS", "2", 1);
+    defer _ = unsetenv("TKY_FFI_HANDOFF_MS");
+    const exit_rc = fiber.tky_runtime_run(sysmonHandoffMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}

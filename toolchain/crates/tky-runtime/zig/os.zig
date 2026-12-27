@@ -5,6 +5,7 @@ const rc = @import("rc.zig");
 const buffer = @import("buffer.zig");
 const collections = @import("collections.zig");
 const string = @import("string.zig");
+const fiber = @import("fiber.zig");
 
 const TkyStatus = abi.TkyStatus;
 const TkyVal = abi.TkyVal;
@@ -840,6 +841,8 @@ pub export fn tky_sys_exit(code: i64) callconv(.c) TkyStatus {
 }
 
 pub export fn tky_proc_run(prog: TkyVal, args_list: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus {
+    fiber.enterFfiCurrent();
+    defer fiber.exitFfiCurrent();
     const prog_s = string.tky_str_cstr(prog);
     var argc_extra = rc.tky_list_len(args_list);
     if (argc_extra < 0) argc_extra = 0;
@@ -910,6 +913,8 @@ pub export fn tky_proc_run(prog: TkyVal, args_list: TkyVal, out: *TkyOutcome) ca
 }
 
 pub export fn tky_proc_capture(prog: TkyVal, args_list: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus {
+    fiber.enterFfiCurrent();
+    defer fiber.exitFfiCurrent();
     const prog_s = string.tky_str_cstr(prog);
     var argc_extra = rc.tky_list_len(args_list);
     if (argc_extra < 0) argc_extra = 0;
@@ -1610,6 +1615,8 @@ pub export fn tky_cov_dump(path: TkyVal) callconv(.c) void {
 }
 
 pub export fn tky_io_read_line(out: *TkyOutcome) callconv(.c) TkyStatus {
+    fiber.enterFfiCurrent();
+    defer fiber.exitFfiCurrent();
     const in = cStdin();
     var line: ?[*:0]u8 = null;
     var cap: usize = 0;
@@ -1629,6 +1636,8 @@ pub export fn tky_io_read_line(out: *TkyOutcome) callconv(.c) TkyStatus {
 }
 
 pub export fn tky_io_read_bytes(n: i64, out: *TkyOutcome) callconv(.c) TkyStatus {
+    fiber.enterFfiCurrent();
+    defer fiber.exitFfiCurrent();
     if (n <= 0) {
         out.value = string.tky_str_new("", 0);
         return .ok;
@@ -1656,6 +1665,8 @@ pub export fn tky_io_read_bytes(n: i64, out: *TkyOutcome) callconv(.c) TkyStatus
 }
 
 pub export fn tky_io_read_stdin_bytes(out: *TkyOutcome) callconv(.c) TkyStatus {
+    fiber.enterFfiCurrent();
+    defer fiber.exitFfiCurrent();
     const chunk: usize = 65536;
     const b = buffer.bufAlloc(chunk);
     while (true) {

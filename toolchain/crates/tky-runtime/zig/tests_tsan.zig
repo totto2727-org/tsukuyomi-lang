@@ -7,6 +7,7 @@ const string = @import("string.zig");
 
 const c = std.c;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 var g_tsan_mu: c.pthread_mutex_t = c.PTHREAD_MUTEX_INITIALIZER;
 
@@ -756,6 +757,46 @@ test "tsan_blocking: 16 concurrent fiber.blocking calls across blocking OS threa
     const base = rc.tky_live_allocations();
     _ = setenv("TKY_WORKERS", "4", 1);
     const exit_rc = fiber.tky_runtime_run(tsanBlockingMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+fn tsanFfiStallFn(
+    _: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    fiber.enterFfiCurrent();
+    var req: c.timespec = .{ .sec = 0, .nsec = 10 * 1_000_000 };
+    _ = c.nanosleep(&req, null);
+    fiber.exitFfiCurrent();
+    out.?.value = abi.tkyInt(1);
+    return abi.TKY_DONE_OK;
+}
+
+fn tsanSysmonMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    var workers: [8]abi.TkyVal = undefined;
+    for (&workers) |*w| {
+        w.* = rc.tky_closure_new(tsanFfiStallFn, 0, null);
+    }
+    const list = rc.tky_list_new(8, &workers);
+    for (workers) |w| rc.release(w);
+    const st = fiber.tky_fiber_all(ctx.?, env, list, out.?);
+    rc.release(list);
+    return st;
+}
+
+test "tsan_sysmon_ffi_handoff: concurrent FFI enter/exit and spare worker handoff" {
+    _ = c.pthread_mutex_lock(&g_tsan_mu);
+    defer _ = c.pthread_mutex_unlock(&g_tsan_mu);
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "1", 1);
+    _ = setenv("TKY_FFI_HANDOFF_MS", "2", 1);
+    defer _ = unsetenv("TKY_FFI_HANDOFF_MS");
+    const exit_rc = fiber.tky_runtime_run(tsanSysmonMain);
     try std.testing.expectEqual(@as(c_int, 0), exit_rc);
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }

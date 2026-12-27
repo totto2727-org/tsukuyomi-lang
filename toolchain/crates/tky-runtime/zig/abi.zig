@@ -255,6 +255,17 @@ pub const TkyFiberCtx = extern struct {
     _fuel_pad: i32 = 0,
 };
 
+pub const TkyFfiSlot = extern struct {
+    seq: u64 = 0,
+    handoff: u32 = 0,
+    depth: u32 = 0,
+    _pad: [48]u8 = @splat(0),
+};
+
+comptime {
+    std.debug.assert(@sizeOf(TkyFfiSlot) == 64);
+}
+
 pub const TkyMainFn = *const fn (?*TkyFiberCtx, ?*const TkyEnv, ?*TkyOutcome) callconv(.c) c_int;
 
 pub const TkyClosureFn = *const fn (

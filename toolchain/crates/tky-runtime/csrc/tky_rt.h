@@ -213,6 +213,26 @@ static inline bool tky_ctx_is_stackless(const TkyFiberCtx* ctx) {
     return (ctx->_fuel_pad & (int32_t)TKY_CTX_FLAG_STACKLESS) != 0;
 }
 
+extern _Atomic uint32_t g_tky_ffi_monitor;
+void tky_rt_enter_ffi_slow(TkyFiberCtx* ctx);
+void tky_rt_exit_ffi_slow(TkyFiberCtx* ctx);
+int64_t tky_rt_ffi_handoffs(void);
+
+static inline uint32_t tky_rt_enter_ffi(TkyFiberCtx* ctx) {
+    if (__builtin_expect(atomic_load_explicit(&g_tky_ffi_monitor, memory_order_relaxed) == 0U, 1)) {
+        return 0U;
+    }
+    tky_rt_enter_ffi_slow(ctx);
+    return 1U;
+}
+
+static inline void tky_rt_exit_ffi(TkyFiberCtx* ctx, uint32_t token) {
+    if (__builtin_expect(token == 0U, 1)) {
+        return;
+    }
+    tky_rt_exit_ffi_slow(ctx);
+}
+
 typedef TkyStatus (*TkyClosureFn)(
     TkyFiberCtx* ctx,
     const TkyEnv* env,

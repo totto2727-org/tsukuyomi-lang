@@ -227,6 +227,16 @@ pub export fn tky_clock_now_ms() callconv(.c) i64 {
     return @divTrunc(monotonicNowNs(), 1_000_000);
 }
 
+pub export var g_tky_ffi_monitor: u32 = 0;
+
+pub export fn tky_rt_ffi_handoffs() callconv(.c) i64 {
+    return 0;
+}
+
+pub export fn tky_rt_enter_ffi_slow(_: ?*abi.TkyFiberCtx) callconv(.c) void {}
+
+pub export fn tky_rt_exit_ffi_slow(_: ?*abi.TkyFiberCtx) callconv(.c) void {}
+
 pub export fn tky_rt_stackless_fibers_spawned() callconv(.c) i64 {
     return g_stackless_spawned;
 }
