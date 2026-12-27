@@ -1,0 +1,602 @@
+-- Pure/sink-based LLVM IR emission helpers shared by codegen_llvm:
+-- flat primitive array accessors & runtime call builders, numeric predicates/peepholes,
+-- stack-box header emission, main/wasm_run wrappers, TBAA metadata, and literal-pool decls.
+
+pub(all) record LlvmIrSink {
+  bodyBuf : MutableBuffer,
+  tmpId : Ref,
+  blkId : Ref,
+  curBlk : Ref,
+  terminated : Ref,
+  abi : LlvmTargetAbi,
+  optSize : Bool
+}
+
+pub fn sinkFreshTmp : LlvmIrSink -> String with { Mut }
+pub fn sinkFreshTmp s =
+  let id = @ref.get s.tmpId
+  let _ = @ref.set s.tmpId (id + 1)
+  "%t" ++ @int.toString id
+
+pub fn sinkFreshBlk : LlvmIrSink -> String -> String with { Mut }
+pub fn sinkFreshBlk s pfx =
+  let id = @ref.get s.blkId
+  let _ = @ref.set s.blkId (id + 1)
+  pfx ++ "_" ++ @int.toString id
+
+pub fn sinkEmitInst : LlvmIrSink -> String -> Unit with { Mut }
+pub fn sinkEmitInst s line =
+  if @ref.get s.terminated != 0 then ()
+  else wlL s.bodyBuf ("  " ++ line)
+
+pub fn sinkEmitTerm : LlvmIrSink -> String -> Unit with { Mut }
+pub fn sinkEmitTerm s line =
+  if @ref.get s.terminated != 0 then ()
+  else
+    let _ = wlL s.bodyBuf ("  " ++ line)
+    @ref.set s.terminated 1
+
+pub fn sinkEmitBr : LlvmIrSink -> String -> Unit with { Mut }
+pub fn sinkEmitBr s label = sinkEmitTerm s ("br label %" ++ label)
+
+pub fn sinkEmitCondBr : LlvmIrSink -> String -> String -> String -> Unit with { Mut }
+pub fn sinkEmitCondBr s cond tBlk fBlk =
+  sinkEmitTerm s ("br i1 " ++ cond ++ ", label %" ++ tBlk ++ ", label %" ++ fBlk)
+
+pub fn sinkEmitCondBrW : LlvmIrSink -> String -> String -> String -> String -> Unit with { Mut }
+pub fn sinkEmitCondBrW s cond tBlk fBlk profTag =
+  sinkEmitTerm s ("br i1 " ++ cond ++ ", label %" ++ tBlk ++ ", label %" ++ fBlk ++ ", !prof !" ++ profTag)
+
+pub fn sinkEmitLabel : LlvmIrSink -> String -> Unit with { Mut }
+pub fn sinkEmitLabel s label =
+  let _ = wlL s.bodyBuf (label ++ ":")
+  let _ = @ref.set s.curBlk (@ref.get s.curBlk + 1)
+  @ref.set s.terminated 0
+
+-- ---- Flat Box / Stack Box Predicates & Header Emission ----
+
+pub fn isTempBoxedValTyL : @mir.MirValTy -> Bool
+pub fn isTempBoxedValTyL vt =
+  match vt with
+    | @mir.MvOptInt -> true
+    | @mir.MvFlatBox _ _ -> true
+    | @mir.MvSimd _ -> true
+    | _ -> false
+
+pub fn flatBoxKindCodeL : Int -> String
+pub fn flatBoxKindCodeL kind =
+  if kind == 2 then "2"
+  else if kind == 4 then "4"
+  else if kind == 3 then "3"
+  else "8"
+
+pub fn isActiveStackBoxSpecL : @mir_facts.MirStackBoxSpec -> Bool -> List @mir.MirValTy -> Bool
+pub fn isActiveStackBoxSpecL spec isFast localTys =
+  if not isFast then true
+  else not (isTempBoxedValTyL (@list.getOr localTys spec.localId @mir.MvVal))
+
+pub fn stackBoxHasInitFlagL : @mir_facts.MirStackBoxSpec -> Bool
+pub fn stackBoxHasInitFlagL spec =
+  not spec.scalarOnly && spec.fieldCount > 0
+
+fn anyActiveStackBoxLoopL : List @mir_facts.MirStackBoxSpec -> Bool -> List @mir.MirValTy -> Int -> Int -> Bool
+fn anyActiveStackBoxLoopL specs isFast localTys i n =
+  if i >= n then false
+  else if isActiveStackBoxSpecL (listItemL specs i) isFast localTys then true
+  else anyActiveStackBoxLoopL specs isFast localTys (i + 1) n
+
+pub fn anyActiveStackBoxL : @mir_facts.MirFnEscapeMeta -> Bool -> List @mir.MirValTy -> Bool
+pub fn anyActiveStackBoxL escMeta isFast localTys =
+  anyActiveStackBoxLoopL escMeta.stackBoxes isFast localTys 0 (@list.len escMeta.stackBoxes)
+
+fn anyActiveNonScalarStackBoxLoopL : List @mir_facts.MirStackBoxSpec -> Bool -> List @mir.MirValTy -> Int -> Int -> Bool
+fn anyActiveNonScalarStackBoxLoopL specs isFast localTys i n =
+  if i >= n then false
+  else
+    let spec = listItemL specs i
+    if isActiveStackBoxSpecL spec isFast localTys && stackBoxHasInitFlagL spec then true
+    else anyActiveNonScalarStackBoxLoopL specs isFast localTys (i + 1) n
+
+pub fn anyActiveNonScalarStackBoxL : @mir_facts.MirFnEscapeMeta -> Bool -> List @mir.MirValTy -> Bool
+pub fn anyActiveNonScalarStackBoxL escMeta isFast localTys =
+  anyActiveNonScalarStackBoxLoopL escMeta.stackBoxes isFast localTys 0 (@list.len escMeta.stackBoxes)
+
+pub fn emitStackBoxHeaderIrL : LlvmIrSink -> String -> Int -> Int -> Int -> String with { Mut }
+pub fn emitStackBoxHeaderIrL s boxPtr kind tag nf =
+  let szTy = abiSizeTy s.abi
+  let _ = sinkEmitInst s ("store { i8, i8, i16, i32, i64 } { i8 2, i8 0, i16 16, i32 0, i64 0 }, ptr " ++ boxPtr ++ ", align 8")
+  let hp = sinkFreshTmp s
+  let _ = sinkEmitInst s (hp ++ " = getelementptr inbounds i8, ptr " ++ boxPtr ++ ", " ++ szTy ++ " 16")
+  let _ = sinkEmitInst s ("store { i64, i32, i32, ptr } { i64 1152921504606846976, i32 " ++ flatBoxKindCodeL kind ++ ", i32 " ++ @int.toString tag ++ ", ptr null }, ptr " ++ hp ++ ", align 8")
+  let lp = sinkFreshTmp s
+  let pp = sinkFreshTmp s
+  let _ = sinkEmitInst s (lp ++ " = getelementptr inbounds i8, ptr " ++ boxPtr ++ ", " ++ szTy ++ " 40")
+  let _ = sinkEmitInst s ("store i32 " ++ @int.toString nf ++ ", ptr " ++ lp ++ ", align 8")
+  let _ = sinkEmitInst s (pp ++ " = getelementptr inbounds i8, ptr " ++ boxPtr ++ ", " ++ szTy ++ " 44")
+  let _ = sinkEmitInst s ("store i32 0, ptr " ++ pp ++ ", align 4")
+  hp
+
+-- ---- Flat Primitive Array Specs & IR Emitters ----
+
+pub fn isReadonlyFlatArrayBuiltinL : String -> Bool
+pub fn isReadonlyFlatArrayBuiltinL name =
+  let (fop, _) = @mir_facts.splitFlatArrayBuiltin name
+  fop == "array.unsafeGet" || fop == "array.getOr" || fop == "array.get" ||
+  fop == "mutableArray.unsafeGet" || fop == "mutableArray.getOr" || fop == "mutableArray.get"
+
+pub fn flatUnboxSpecL : String -> (String, String, String, @mir.MirValTy, Bool, Bool)
+pub fn flatUnboxSpecL suf =
+  match suf with
+    | "I64" -> ("i64", "1", "i64", @mir.MvInt, true, false)
+    | "F64" -> ("f64", "2", "double", @mir.MvF64, false, false)
+    | "I8" -> ("i8", "3", "i8", @mir.MvI8, true, false)
+    | "U8" -> ("u8", "4", "i8", @mir.MvU8, false, false)
+    | "Bool" -> ("bool", "5", "i1", @mir.MvBool, false, true)
+    | "I16" -> ("i16", "6", "i16", @mir.MvI16, true, false)
+    | "U16" -> ("u16", "7", "i16", @mir.MvU16, false, false)
+    | "I32" -> ("i32", "8", "i32", @mir.MvI32, true, false)
+    | "U32" -> ("u32", "9", "i32", @mir.MvU32, false, false)
+    | "F32" -> ("f32", "10", "float", @mir.MvF32, false, false)
+    | "U64" -> ("u64", "11", "i64", @mir.MvU64, false, false)
+    | _ -> ("", "0", "i64", @mir.MvVal, false, false)
+
+pub fn flatExtToI64IrL : LlvmIrSink -> String -> String -> Bool -> Bool -> String with { Mut }
+pub fn flatExtToI64IrL s v argLl isSigned isBool =
+  if argLl == "i64" then v
+  else
+    let r = sinkFreshTmp s
+    let op = if isBool then "zext i1 " else if isSigned then "sext " ++ argLl ++ " " else "zext " ++ argLl ++ " "
+    let _ = sinkEmitInst s (r ++ " = " ++ op ++ v ++ " to i64")
+    r
+
+pub fn flatArrCowSymL : String -> String -> Bool -> Bool -> String
+pub fn flatArrCowSymL op low direct isFast =
+  let symBase =
+    if op == "array.push" then (if direct then "tky_array_push_" ++ low else "tky_array_push_i64_layout")
+    else if op == "array.set" then (if direct then "tky_array_set_" ++ low else "tky_array_set_i64_layout")
+    else if direct then "tky_array_unsafe_set_" ++ low else "tky_array_unsafe_set_i64_layout"
+  if isFast then symBase ++ "_obj" else symBase
+
+pub fn emitFastArrGetIrL : LlvmIrSink -> String -> String -> String -> String -> Bool -> String with { Mut }
+pub fn emitFastArrGetIrL s elemLl elemAl dataPtr ix isBool =
+  let ep = sinkFreshTmp s
+  let ev = sinkFreshTmp s
+  let _ = sinkEmitInst s (ep ++ " = getelementptr inbounds " ++ elemLl ++ ", ptr " ++ dataPtr ++ ", i64 " ++ ix)
+  let _ = sinkEmitInst s (ev ++ " = load " ++ elemLl ++ ", ptr " ++ ep ++ ", align " ++ elemAl ++ ", !tbaa !7")
+  if isBool then
+    let br = sinkFreshTmp s
+    let _ = sinkEmitInst s (br ++ " = icmp ne i8 " ++ ev ++ ", 0")
+    br
+  else ev
+
+pub fn emitFastArrSetIrL : LlvmIrSink -> String -> String -> String -> String -> String -> Bool -> Unit with { Mut }
+pub fn emitFastArrSetIrL s elemLl elemAl dataPtr ix v isBool =
+  let sv =
+    if isBool then
+      let zb = sinkFreshTmp s
+      let _ = sinkEmitInst s (zb ++ " = zext i1 " ++ v ++ " to i8")
+      zb
+    else v
+  let ep = sinkFreshTmp s
+  let _ = sinkEmitInst s (ep ++ " = getelementptr inbounds " ++ elemLl ++ ", ptr " ++ dataPtr ++ ", i64 " ++ ix)
+  sinkEmitInst s ("store " ++ elemLl ++ " " ++ sv ++ ", ptr " ++ ep ++ ", align " ++ elemAl ++ ", !tbaa !7")
+
+pub fn emitFastArrPushIdxIrL : LlvmIrSink -> String -> String -> String -> String with { Mut }
+pub fn emitFastArrPushIdxIrL s idxParamS chunkStart baseLen =
+  let curI = sinkFreshTmp s
+  let rel = sinkFreshTmp s
+  let pidx = sinkFreshTmp s
+  let _ = sinkEmitInst s (curI ++ " = load i64, ptr %tp_" ++ idxParamS ++ ", align 8")
+  let _ = sinkEmitInst s (rel ++ " = sub i64 " ++ curI ++ ", " ++ chunkStart)
+  let _ = sinkEmitInst s (pidx ++ " = add i64 " ++ baseLen ++ ", " ++ rel)
+  pidx
+
+pub fn emitFlatGetCallIrL : LlvmIrSink -> String -> String -> String -> String -> String with { Mut }
+pub fn emitFlatGetCallIrL s hname argLl obj ix =
+  let r = sinkFreshTmp s
+  let _ = sinkEmitInst s (r ++ " = call fastcc " ++ argLl ++ " @__tky_" ++ hname ++ "(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ")")
+  r
+
+pub fn emitFlatGetOrCallIrL : LlvmIrSink -> String -> String -> String -> String -> String -> String with { Mut }
+pub fn emitFlatGetOrCallIrL s hname argLl obj ix dv =
+  let r = sinkFreshTmp s
+  let _ = sinkEmitInst s (r ++ " = call fastcc " ++ argLl ++ " @__tky_" ++ hname ++ "(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", " ++ argLl ++ " noundef " ++ dv ++ ")")
+  r
+
+pub fn emitFlatGetOptCallIrL : LlvmIrSink -> String -> Bool -> String -> String -> String -> String with { Mut }
+pub fn emitFlatGetOptCallIrL s hname isI64 obj ix expKind =
+  let r = sinkFreshTmp s
+  let retTy = if isI64 then "{ i64, i1 }" else "[2 x i64]"
+  let _ = sinkEmitInst s (r ++ " = call fastcc " ++ retTy ++ " @__tky_" ++ hname ++ "(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", i32 noundef " ++ expKind ++ ")")
+  r
+
+pub fn emitFlatMutPushCallIrL : LlvmIrSink -> String -> String -> String -> String -> Unit with { Mut }
+pub fn emitFlatMutPushCallIrL s hname argLl obj v =
+  sinkEmitInst s ("call fastcc void @__tky_" ++ hname ++ "(ptr noundef " ++ obj ++ ", " ++ argLl ++ " noundef " ++ v ++ ")")
+
+pub fn emitFlatMutSetCallIrL : LlvmIrSink -> String -> String -> String -> String -> String -> Unit with { Mut }
+pub fn emitFlatMutSetCallIrL s hname argLl obj ix v =
+  sinkEmitInst s ("call fastcc void @__tky_" ++ hname ++ "(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", " ++ argLl ++ " noundef " ++ v ++ ")")
+
+pub fn emitFlatMutSetOptCallIrL : LlvmIrSink -> String -> String -> String -> String -> String -> String with { Mut }
+pub fn emitFlatMutSetOptCallIrL s hname argLl obj ix v =
+  let r = sinkFreshTmp s
+  let _ = sinkEmitInst s (r ++ " = call fastcc [2 x i64] @__tky_" ++ hname ++ "(ptr noundef " ++ obj ++ ", i64 noundef " ++ ix ++ ", " ++ argLl ++ " noundef " ++ v ++ ")")
+  r
+
+pub fn emitFlatEnsureLayoutCallIrL : LlvmIrSink -> String -> String -> Bool -> String with { Mut }
+pub fn emitFlatEnsureLayoutCallIrL s hname obj returnsObj =
+  if returnsObj then
+    let r = sinkFreshTmp s
+    let _ = sinkEmitInst s (r ++ " = call fastcc ptr @__tky_" ++ hname ++ "(ptr noundef " ++ obj ++ ")")
+    r
+  else
+    let _ = sinkEmitInst s ("call fastcc void @__tky_" ++ hname ++ "(ptr noundef " ++ obj ++ ")")
+    "0"
+
+-- ---- Numeric Classification & Scalar Cast / Peephole IR Emitters ----
+
+pub fn numTyToValTyL : @mir.MirNumTy -> @mir.MirValTy
+pub fn numTyToValTyL nt =
+  match nt with
+    | @mir.MnI8 -> @mir.MvI8
+    | @mir.MnI16 -> @mir.MvI16
+    | @mir.MnI32 -> @mir.MvI32
+    | @mir.MnI64 -> @mir.MvInt
+    | @mir.MnU8 -> @mir.MvU8
+    | @mir.MnU16 -> @mir.MvU16
+    | @mir.MnU32 -> @mir.MvU32
+    | @mir.MnU64 -> @mir.MvU64
+    | @mir.MnF32 -> @mir.MvF32
+    | @mir.MnF64 -> @mir.MvF64
+
+pub fn numValTyLlvmL : @mir.MirNumTy -> String
+pub fn numValTyLlvmL nt =
+  match nt with
+    | @mir.MnI8 -> "i8"
+    | @mir.MnU8 -> "i8"
+    | @mir.MnI16 -> "i16"
+    | @mir.MnU16 -> "i16"
+    | @mir.MnI32 -> "i32"
+    | @mir.MnU32 -> "i32"
+    | @mir.MnF32 -> "float"
+    | @mir.MnF64 -> "double"
+    | _ -> "i64"
+
+pub fn numSuffixL : @mir.MirNumTy -> String
+pub fn numSuffixL nt =
+  match nt with
+    | @mir.MnI8 -> "i8"
+    | @mir.MnI16 -> "i16"
+    | @mir.MnI32 -> "i32"
+    | @mir.MnI64 -> "i64"
+    | @mir.MnU8 -> "u8"
+    | @mir.MnU16 -> "u16"
+    | @mir.MnU32 -> "u32"
+    | @mir.MnU64 -> "u64"
+    | @mir.MnF32 -> "f32"
+    | @mir.MnF64 -> "f64"
+
+pub fn numIsFloatL : @mir.MirNumTy -> Bool
+pub fn numIsFloatL nt =
+  match nt with
+    | @mir.MnF32 -> true
+    | @mir.MnF64 -> true
+    | _ -> false
+
+pub fn numIsSignedL : @mir.MirNumTy -> Bool
+pub fn numIsSignedL nt =
+  match nt with
+    | @mir.MnI8 -> true
+    | @mir.MnI16 -> true
+    | @mir.MnI32 -> true
+    | @mir.MnI64 -> true
+    | _ -> false
+
+pub fn numBitWidthL : @mir.MirNumTy -> Int
+pub fn numBitWidthL nt =
+  match nt with
+    | @mir.MnI8 -> 8
+    | @mir.MnU8 -> 8
+    | @mir.MnI16 -> 16
+    | @mir.MnU16 -> 16
+    | @mir.MnI32 -> 32
+    | @mir.MnU32 -> 32
+    | @mir.MnF32 -> 32
+    | _ -> 64
+
+pub fn maskBitsToLlvmL : Int -> Int -> String
+pub fn maskBitsToLlvmL width bits =
+  if width == 8 then @int.toString (@int.bitAnd bits 255)
+  else if width == 16 then @int.toString (@int.bitAnd bits 65535)
+  else if width == 32 then @int.toString (@int.bitAnd bits 4294967295)
+  else @int.toString bits
+
+pub fn isCmpBinOpL : @syn.BinOp -> Bool
+pub fn isCmpBinOpL op =
+  match op with
+    | @syn.OpEq -> true
+    | @syn.OpNeq -> true
+    | @syn.OpLt -> true
+    | @syn.OpLe -> true
+    | @syn.OpGt -> true
+    | @syn.OpGe -> true
+    | _ -> false
+
+pub fn numCmpPredL : Bool -> Bool -> @syn.BinOp -> String
+pub fn numCmpPredL isF isS op =
+  if isF then
+    match op with
+      | @syn.OpEq -> "oeq"
+      | @syn.OpNeq -> "une"
+      | @syn.OpLt -> "olt"
+      | @syn.OpLe -> "ole"
+      | @syn.OpGt -> "ogt"
+      | _ -> "oge"
+  else if isS then
+    match op with
+      | @syn.OpEq -> "eq"
+      | @syn.OpNeq -> "ne"
+      | @syn.OpLt -> "slt"
+      | @syn.OpLe -> "sle"
+      | @syn.OpGt -> "sgt"
+      | _ -> "sge"
+  else
+    match op with
+      | @syn.OpEq -> "eq"
+      | @syn.OpNeq -> "ne"
+      | @syn.OpLt -> "ult"
+      | @syn.OpLe -> "ule"
+      | @syn.OpGt -> "ugt"
+      | _ -> "uge"
+
+pub fn numFloatBinMnL : @syn.BinOp -> String
+pub fn numFloatBinMnL op =
+  match op with
+    | @syn.OpAdd -> "fadd"
+    | @syn.OpSub -> "fsub"
+    | @syn.OpMul -> "fmul"
+    | _ -> "fdiv"
+
+pub fn numIntBinMnL : @syn.BinOp -> String
+pub fn numIntBinMnL op =
+  match op with
+    | @syn.OpAdd -> "add"
+    | @syn.OpSub -> "sub"
+    | _ -> "mul"
+
+pub fn emitIsInfIrL : LlvmIrSink -> String -> Bool -> String with { Mut }
+pub fn emitIsInfIrL s x isF64 =
+  let fTy = if isF64 then "double" else "float"
+  let iTy = if isF64 then "i64" else "i32"
+  let absMask = if isF64 then "9223372036854775807" else "2147483647"
+  let infBits = if isF64 then "9218868437227405312" else "2139095040"
+  let bi = sinkFreshTmp s
+  let ab = sinkFreshTmp s
+  let eq = sinkFreshTmp s
+  let _ = sinkEmitInst s (bi ++ " = bitcast " ++ fTy ++ " " ++ x ++ " to " ++ iTy)
+  let _ = sinkEmitInst s (ab ++ " = and " ++ iTy ++ " " ++ bi ++ ", " ++ absMask)
+  let _ = sinkEmitInst s (eq ++ " = icmp eq " ++ iTy ++ " " ++ ab ++ ", " ++ infBits)
+  eq
+
+pub fn emitIsFiniteIrL : LlvmIrSink -> String -> Bool -> String with { Mut }
+pub fn emitIsFiniteIrL s x isF64 =
+  let fTy = if isF64 then "double" else "float"
+  let iTy = if isF64 then "i64" else "i32"
+  let absMask = if isF64 then "9223372036854775807" else "2147483647"
+  let infBits = if isF64 then "9218868437227405312" else "2139095040"
+  let bi = sinkFreshTmp s
+  let ab = sinkFreshTmp s
+  let lt = sinkFreshTmp s
+  let _ = sinkEmitInst s (bi ++ " = bitcast " ++ fTy ++ " " ++ x ++ " to " ++ iTy)
+  let _ = sinkEmitInst s (ab ++ " = and " ++ iTy ++ " " ++ bi ++ ", " ++ absMask)
+  let _ = sinkEmitInst s (lt ++ " = icmp ult " ++ iTy ++ " " ++ ab ++ ", " ++ infBits)
+  lt
+
+pub fn tryFoldNarrowRoundTripIrL :
+  LlvmIrSink -> MutableMap String String -> MutableMap String String ->
+  @mir.MirNumTy -> @mir.MirNumTy -> Int -> (Bool, String, Bool) with { Mut }
+pub fn tryFoldNarrowRoundTripIrL s narrowToF64 i64ToF64 srcTy dstTy operand =
+  let curBlkS = @int.toString (@ref.get s.curBlk)
+  let okSrcF = numIsFloatL srcTy
+  let dstSfx = numSuffixL dstTy
+  let dstIsI64 = dstSfx == "i64"
+  let dstIsU64 = dstSfx == "u64"
+  if okSrcF && (dstIsI64 || dstIsU64) then
+    let rec = @mutableMap.getOr narrowToF64 (@int.toString operand) ""
+    let parts = if @str.len rec > 0 then @str.split rec ":" else []
+    if @list.len parts == 3 && @list.at parts 0 == curBlkS then
+      let origSfx = @list.at parts 1
+      let origVal = @list.at parts 2
+      let isOrigU = origSfx == "u8" || origSfx == "u16" || origSfx == "u32"
+      if dstIsI64 || isOrigU then
+        let origLl = if origSfx == "i8" || origSfx == "u8" then "i8" else if origSfx == "i16" || origSfx == "u16" then "i16" else "i32"
+        let extOp = if isOrigU then "zext " else "sext "
+        let r = sinkFreshTmp s
+        let _ = sinkEmitInst s (r ++ " = " ++ extOp ++ origLl ++ " " ++ origVal ++ " to i64")
+        (true, r, false)
+      else (false, "", false)
+    else (false, "", false)
+  else
+    let srcIsF64 = numSuffixL srcTy == "f64"
+    let (isClamp, loS, hiS) = narrowIntClampBoundsL dstTy
+    if srcIsF64 && isClamp then
+      let rec = @mutableMap.getOr i64ToF64 (@int.toString operand) ""
+      let parts = if @str.len rec > 0 then @str.split rec ":" else []
+      if @list.len parts == 2 && @list.at parts 0 == curBlkS then
+        let origI64 = @list.at parts 1
+        let c0 = sinkFreshTmp s
+        let c1 = sinkFreshTmp s
+        let tr = sinkFreshTmp s
+        let _ = sinkEmitInst s (c0 ++ " = call i64 @llvm.smax.i64(i64 " ++ origI64 ++ ", i64 " ++ loS ++ ")")
+        let _ = sinkEmitInst s (c1 ++ " = call i64 @llvm.smin.i64(i64 " ++ c0 ++ ", i64 " ++ hiS ++ ")")
+        let _ = sinkEmitInst s (tr ++ " = trunc i64 " ++ c1 ++ " to " ++ numValTyLlvmL dstTy)
+        (true, tr, true)
+      else (false, "", false)
+    else (false, "", false)
+
+pub fn emitNumCastScalarIrL :
+  LlvmIrSink -> MutableMap String String -> MutableMap String String ->
+  Int -> @mir.MirNumTy -> @mir.MirNumTy -> String -> (String, String, String) with { Mut }
+pub fn emitNumCastScalarIrL s narrowToF64 i64ToF64 dst srcTy dstTy a =
+  let sLl = numValTyLlvmL srcTy
+  let dLl = numValTyLlvmL dstTy
+  let sF = numIsFloatL srcTy
+  let dF = numIsFloatL dstTy
+  if sLl == dLl && sF == dF then (a, "", "")
+  else if sF && dF then
+    let op = if sLl == "float" then "fpext" else "fptrunc"
+    let r = sinkFreshTmp s
+    let _ = sinkEmitInst s (r ++ " = " ++ op ++ " " ++ sLl ++ " " ++ a ++ " to " ++ dLl)
+    (r, "", "")
+  else if dF then
+    let op = if numIsSignedL srcTy then "sitofp" else "uitofp"
+    let r = sinkFreshTmp s
+    let _ = sinkEmitInst s (r ++ " = " ++ op ++ " " ++ sLl ++ " " ++ a ++ " to " ++ dLl)
+    let blkS = @int.toString (@ref.get s.curBlk)
+    let isDstF64 = numSuffixL dstTy == "f64"
+    let isSrcI64 = numSuffixL srcTy == "i64"
+    let _ =
+      if isNarrowForFloatL srcTy isDstF64 then
+        @mutableMap.set narrowToF64 (@int.toString dst) (blkS ++ ":" ++ numSuffixL srcTy ++ ":" ++ a)
+      else if isDstF64 && isSrcI64 then
+        @mutableMap.set i64ToF64 (@int.toString dst) (blkS ++ ":" ++ a)
+      else ()
+    (r, "", "")
+  else if sF then
+    let sName = if sLl == "float" then "f32" else "f64"
+    let intr = (if numIsSignedL dstTy then "llvm.fptosi.sat." else "llvm.fptoui.sat.") ++ dLl ++ "." ++ sName
+    let decl = "declare " ++ dLl ++ " @" ++ intr ++ "(" ++ sLl ++ ") nounwind"
+    let r = sinkFreshTmp s
+    let _ = sinkEmitInst s (r ++ " = call " ++ dLl ++ " @" ++ intr ++ "(" ++ sLl ++ " " ++ a ++ ")")
+    (r, intr, decl)
+  else
+    let sb = numBitWidthL srcTy
+    let db = numBitWidthL dstTy
+    if sb == db then (a, "", "")
+    else if db < sb then
+      let r = sinkFreshTmp s
+      let _ = sinkEmitInst s (r ++ " = trunc " ++ sLl ++ " " ++ a ++ " to " ++ dLl)
+      (r, "", "")
+    else
+      let op = if numIsSignedL srcTy then "sext" else "zext"
+      let r = sinkFreshTmp s
+      let _ = sinkEmitInst s (r ++ " = " ++ op ++ " " ++ sLl ++ " " ++ a ++ " to " ++ dLl)
+      (r, "", "")
+
+-- ---- Runtime Wrappers, Helper Classification, TBAA Metadata & Literal Pool Decls ----
+
+pub fn isInlineHotHelperL : String -> Bool
+pub fn isInlineHotHelperL h =
+  if @str.endsWith h "_slow_obj" then false
+  else
+    h == "box_get_i64_obj" || h == "box_get_hdr_obj" || h == "box_get_obj" || h == "vec_len_obj" ||
+    @str.startsWith h "vec_get_" || @str.startsWith h "vec_unsafe_get_" ||
+    @str.startsWith h "mut_array_set_" || @str.startsWith h "mut_array_unsafe_set_" ||
+    @str.startsWith h "mut_array_push_" ||
+    @str.startsWith h "array_ensure_layout_" || @str.startsWith h "mut_array_ensure_layout_"
+
+pub fn emitTbaaAndBranchMetaL : MutableBuffer -> Unit with { Mut }
+pub fn emitTbaaAndBranchMetaL out =
+  let _ = wlL out "!0 = !{}"
+  let _ = wlL out "!1 = !{!\"branch_weights\", i32 1, i32 2000}"
+  let _ = wlL out "!2 = !{!\"branch_weights\", i32 2000, i32 1}"
+  let _ = wlL out "!3 = !{!\"tky_tbaa_root\"}"
+  let _ = wlL out "!4 = !{!\"tky_vec_hdr\", !3, i64 0}"
+  let _ = wlL out "!5 = !{!\"tky_vec_elem\", !3, i64 0}"
+  let _ = wlL out "!6 = !{!4, !4, i64 0}"
+  wlL out "!7 = !{!5, !5, i64 0}"
+
+pub fn emitMainWrapperIrL : MutableBuffer -> LlvmTargetAbi -> Bool -> String -> String -> Unit with { Mut }
+pub fn emitMainWrapperIrL out abi optSize entryFn fmt =
+  let szTy = abiSizeTy abi
+  let sym = checkedLlvmSym entryFn
+  let prof = if optSize then "" else ", !prof !1"
+  let _ = wlL out "define dso_local i32 @main(i32 noundef %argc, ptr noundef %argv) local_unnamed_addr nounwind {"
+  let _ = wlL out "  %buf = alloca [96 x i8], align 1"
+  let _ = wlL out "  call void @tky_set_args(i32 noundef %argc, ptr noundef %argv)"
+  let _ = wlL out ("  %rc = call i32 @tky_runtime_run(ptr noundef @" ++ sym ++ ")")
+  let _ = wlL out "  %leaks = call i64 @tky_live_allocations()"
+  let _ = wlL out ("  %ok = call " ++ abiBoolRetAttr abi ++ " @tky_runtime_main_ok()")
+  let _ = wlL out ("  %nz = icmp ne i64 %leaks, 0\n  %bad = and i1 %ok, %nz\n  br i1 %bad, label %leak, label %done" ++ prof ++ "\nleak:")
+  let _ = wlL out ("  %n = call i32 (ptr, " ++ szTy ++ ", ptr, ...) @snprintf(ptr noundef %buf, " ++ szTy ++ " 96, ptr noundef " ++ fmt ++ ", i64 noundef %leaks)")
+  let _ = wlL out "  %npos = icmp sgt i32 %n, 0\n  %nw = select i1 %npos, i32 %n, i32 0"
+  let _ =
+    if szTy == "i64" then
+      wlL out "  %nwsz = zext i32 %nw to i64\n  %wr = call i64 @write(i32 noundef 2, ptr noundef %buf, i64 noundef %nwsz)"
+    else
+      wlL out "  %wr = call i64 @write(i32 noundef 2, ptr noundef %buf, i32 noundef %nw)"
+  let _ = wlL out "  ret i32 2\ndone:\n  ret i32 %rc\n}\n"
+  if isWasm32Abi abi then
+    let _ = wlL out "define dso_local i32 @tky_wasm_run() local_unnamed_addr noinline nounwind {"
+    let _ = wlL out "  %buf = alloca [96 x i8], align 1"
+    let _ = wlL out ("  %rc = call i32 @tky_runtime_run(ptr noundef @" ++ sym ++ ")")
+    let _ = wlL out "  %leaks = call i64 @tky_live_allocations()"
+    let _ = wlL out ("  %ok = call " ++ abiBoolRetAttr abi ++ " @tky_runtime_main_ok()")
+    let _ = wlL out ("  %nz = icmp ne i64 %leaks, 0\n  %bad = and i1 %ok, %nz\n  br i1 %bad, label %leak, label %done" ++ prof ++ "\nleak:")
+    let _ = wlL out ("  %n = call i32 (ptr, " ++ szTy ++ ", ptr, ...) @snprintf(ptr noundef %buf, " ++ szTy ++ " 96, ptr noundef " ++ fmt ++ ", i64 noundef %leaks)")
+    let _ = wlL out "  %npos = icmp sgt i32 %n, 0\n  %nw = select i1 %npos, i32 %n, i32 0"
+    let _ = wlL out "  %wr = call i64 @write(i32 noundef 2, ptr noundef %buf, i32 noundef %nw)"
+    let _ = wlL out "  ret i32 2\ndone:\n  ret i32 %rc\n}\n"
+    let _ = wlL out "define dso_local void @_start() local_unnamed_addr nounwind {"
+    let _ = wlL out "  call void @tky_wasm_init_args()"
+    let _ = wlL out "  %rc = call i32 @tky_wasm_run()"
+    let _ = wlL out "  %nz = icmp ne i32 %rc, 0"
+    wlL out "  br i1 %nz, label %fail, label %ok\nfail:\n  call void @tky_wasm_proc_exit(i32 noundef %rc)\n  unreachable\nok:\n  ret void\n}\n"
+  else ()
+
+pub fn emitFileContentSigWrapperIrL : MutableBuffer -> Unit with { Mut }
+pub fn emitFileContentSigWrapperIrL out =
+  let _ = wlL out "define internal ptr @tky_rt_file_content_sig(ptr noundef %path, ptr noundef %memo_dir) local_unnamed_addr nounwind {"
+  let _ = wlL out "  %r = tail call ptr @tky_rt_file_content_sig_with(ptr noundef %path, ptr noundef %memo_dir, ptr noundef @tky_crypto_file_digest)"
+  wlL out "  ret ptr %r\n}\n"
+
+pub fn emitImmStrDeclOneL : MutableBuffer -> LlvmTargetAbi -> Int -> String -> Unit with { Mut }
+pub fn emitImmStrDeclOneL out abi id s =
+  let slen = @str.len s
+  let slenS = @int.toString slen
+  let dlenS = @int.toString (slen + 1)
+  let szTy = abiSizeTy abi
+  let esc = @mutableBuffer.new ()
+  let _ = escapeLlvmLoop s 0 slen esc
+  wlL out (
+    "@_tky_str_" ++ @int.toString id ++
+    " = private unnamed_addr constant { { i8, i8, i16, i32, i64 }, { i64, i32, i32, ptr }, " ++
+    szTy ++ ", [" ++ dlenS ++ " x i8] } { " ++
+    "{ i8, i8, i16, i32, i64 } { i8 2, i8 0, i16 16, i32 0, i64 0 }, " ++
+    "{ i64, i32, i32, ptr } { i64 1152921504606846976, i32 1, i32 0, ptr null }, " ++
+    szTy ++ " " ++ slenS ++ ", " ++
+    "[" ++ dlenS ++ " x i8] c\"" ++ @mutableBuffer.toString esc ++ "\\00\" }, align 8"
+  )
+
+pub fn emitImmClos0DeclOneL : MutableBuffer -> Int -> String -> String -> Int -> Unit with { Mut }
+pub fn emitImmClos0DeclOneL out id rawSym coroCreate flags =
+  let sym = checkedLlvmSym rawSym
+  let coroPtr = if @str.len coroCreate > 0 then "@" ++ checkedLlvmSym coroCreate else "null"
+  wlL out (
+    "@_tky_clos_" ++ @int.toString id ++
+    " = private unnamed_addr constant { { i8, i8, i16, i32, i64 }, { i64, i32, i32, ptr }, ptr, i32, i32, ptr } { " ++
+    "{ i8, i8, i16, i32, i64 } { i8 2, i8 0, i16 16, i32 0, i64 0 }, " ++
+    "{ i64, i32, i32, ptr } { i64 1152921504606846976, i32 6, i32 0, ptr null }, " ++
+    "ptr @" ++ sym ++ ", i32 0, i32 " ++ @int.toString flags ++ ", ptr " ++ coroPtr ++ " }, align 8"
+  )
+
+pub fn emitImmAdtUnitDeclOneL : MutableBuffer -> Int -> Unit with { Mut }
+pub fn emitImmAdtUnitDeclOneL out tag =
+  let tagS = @int.toString tag
+  wlL out (
+    "@_tky_adt_u_" ++ tagS ++
+    " = private unnamed_addr constant { { i8, i8, i16, i32, i64 }, { i64, i32, i32, ptr }, i32, i32 } { " ++
+    "{ i8, i8, i16, i32, i64 } { i8 2, i8 0, i16 16, i32 0, i64 0 }, " ++
+    "{ i64, i32, i32, ptr } { i64 1152921504606846976, i32 3, i32 " ++ tagS ++ ", ptr null }, " ++
+    "i32 0, i32 0 }, align 8"
+  )
+
+pub fn emitImmEmptyListDeclL : MutableBuffer -> Unit with { Mut }
+pub fn emitImmEmptyListDeclL out =
+  wlL out (
+    "@_tky_empty_list = private unnamed_addr constant { { i8, i8, i16, i32, i64 }, { i64, i32, i32, ptr }, i32, i32 } { " ++
+    "{ i8, i8, i16, i32, i64 } { i8 2, i8 0, i16 16, i32 0, i64 0 }, " ++
+    "{ i64, i32, i32, ptr } { i64 1152921504606846976, i32 5, i32 0, ptr null }, " ++
+    "i32 0, i32 0 }, align 8"
+  )
