@@ -1,0 +1,1416 @@
+-- LLVM IR emission for Stage 3 flat AoS descriptors (TkyAosDesc), callbacks
+-- (drop/retain/promote/box/unbox/eq), fastcc value retain/release helpers,
+-- and fastcc AoS Array/MutableArray helpers. All callbacks use pointer/void/i32 ABI.
+
+pub fn flatLayoutPtrSize : LlvmTargetAbi -> Int
+pub fn flatLayoutPtrSize abi = abiPtrSize abi
+
+pub fn flatLayoutPhys : LlvmTargetAbi -> String -> (Bool, @mir_facts.PhysLayout)
+pub fn flatLayoutPhys abi key =
+  let (ok, desc) = @mir_facts.parseFlatLayoutKey key
+  if not ok then
+    let dummy = @mir_facts.PhysLayout {
+      key = "", kind = @mir_facts.FlRecord, ptrSize = 8, elemSize = 8, elemAlign = 8,
+      tagOffset = 0, hasTag = false, rcFieldCount = 0,
+      recFields = @array.empty (), variants = @array.empty (), hash64 = 0
+    }
+    (false, dummy)
+  else (true, @mir_facts.computePhysicalLayout desc (abiPtrSize abi))
+
+pub fn isRcFlatLayoutKeyL : String -> Bool
+pub fn isRcFlatLayoutKeyL key = not (@mir_facts.isFlatLayoutPodKey key)
+
+pub fn flatFieldLlvmTy : LlvmTargetAbi -> @mir_facts.FlatFieldKind -> String
+pub fn flatFieldLlvmTy abi fk =
+  match fk with
+    | @mir_facts.FfI64 -> "i64"
+    | @mir_facts.FfU64 -> "i64"
+    | @mir_facts.FfF64 -> "double"
+    | @mir_facts.FfI32 -> "i32"
+    | @mir_facts.FfU32 -> "i32"
+    | @mir_facts.FfF32 -> "float"
+    | @mir_facts.FfI16 -> "i16"
+    | @mir_facts.FfU16 -> "i16"
+    | @mir_facts.FfI8 -> "i8"
+    | @mir_facts.FfU8 -> "i8"
+    | @mir_facts.FfBool -> "i8"
+    | @mir_facts.FfUnit -> "i8"
+    | @mir_facts.FfObj -> "ptr"
+    | @mir_facts.FfNested sub -> flatLayoutLlvmTy abi sub
+
+fn flatStructFieldsLlvm : LlvmTargetAbi -> Array @mir_facts.PhysField -> Int -> Bool -> String
+fn flatStructFieldsLlvm abi pfs i hadAny =
+  if i < 0 || i >= @array.len pfs then (if hadAny then "" else "i8")
+  else
+    let f = @array.at pfs i
+    match f.kind with
+      | @mir_facts.FfUnit -> flatStructFieldsLlvm abi pfs (i + 1) hadAny
+      | _ ->
+        let cur = flatFieldLlvmTy abi f.kind
+        let sep = if hadAny then ", " else ""
+        sep ++ cur ++ flatStructFieldsLlvm abi pfs (i + 1) true
+
+pub fn flatPhysStructSlotOfSrc : Array @mir_facts.PhysField -> Int -> Int -> Int -> (Bool, Int, @mir_facts.PhysField)
+pub fn flatPhysStructSlotOfSrc pfs srcIdx i slot =
+  let dummy = @mir_facts.PhysField { srcIdx = -1, offset = 0, size = 0, align = 1, kind = @mir_facts.FfUnit }
+  if i < 0 || i >= @array.len pfs then (false, -1, dummy)
+  else
+    let f = @array.at pfs i
+    if f.srcIdx == srcIdx then
+      match f.kind with
+        | @mir_facts.FfUnit -> (true, -1, f)
+        | _ -> (true, slot, f)
+    else
+      let nextSlot =
+        match f.kind with
+          | @mir_facts.FfUnit -> slot
+          | _ -> slot + 1
+      flatPhysStructSlotOfSrc pfs srcIdx (i + 1) nextSlot
+
+fn alignedEnumArrTy : Int -> Int -> String
+fn alignedEnumArrTy elemSize elemAlign =
+  if elemAlign >= 8 && elemSize % 8 == 0 then "[" ++ @int.toString (elemSize / 8) ++ " x i64]"
+  else if elemAlign >= 4 && elemSize % 4 == 0 then "[" ++ @int.toString (elemSize / 4) ++ " x i32]"
+  else if elemAlign >= 2 && elemSize % 2 == 0 then "[" ++ @int.toString (elemSize / 2) ++ " x i16]"
+  else "[" ++ @int.toString elemSize ++ " x i8]"
+
+pub fn flatLayoutLlvmTy : LlvmTargetAbi -> String -> String
+pub fn flatLayoutLlvmTy abi key =
+  let (ok, phys) = flatLayoutPhys abi key
+  if not ok then "ptr"
+  else
+    match phys.kind with
+      | @mir_facts.FlOptObj _ _ -> "ptr"
+      | @mir_facts.FlOptBool _ _ -> "i8"
+      | @mir_facts.FlOptUnitEnum _ _ _ -> "i8"
+      | @mir_facts.FlRecord -> "{ " ++ flatStructFieldsLlvm abi phys.recFields 0 false ++ " }"
+      | @mir_facts.FlTuple -> "{ " ++ flatStructFieldsLlvm abi phys.recFields 0 false ++ " }"
+      | @mir_facts.FlEnum _ ->
+        if @array.len phys.variants == 1 then
+          let v0 = @array.at phys.variants 0
+          "{ " ++ flatStructFieldsLlvm abi v0.fields 0 false ++ " }"
+        else alignedEnumArrTy phys.elemSize phys.elemAlign
+
+pub fn flatLayoutAlign : LlvmTargetAbi -> String -> String
+pub fn flatLayoutAlign abi key =
+  let (ok, phys) = flatLayoutPhys abi key
+  if not ok then abiPtrAlign abi
+  else @int.toString phys.elemAlign
+
+pub fn flatLayoutZero : String -> String
+pub fn flatLayoutZero key =
+  let (ok, desc) = @mir_facts.parseFlatLayoutKey key
+  if not ok then "zeroinitializer"
+  else
+    match desc.kind with
+      | @mir_facts.FlOptObj _ _ -> "null"
+      | @mir_facts.FlOptBool _ _ -> "0"
+      | @mir_facts.FlOptUnitEnum _ _ _ -> "0"
+      | _ -> "zeroinitializer"
+
+pub fn flatLayoutUsesStructAgg : LlvmTargetAbi -> String -> Bool
+pub fn flatLayoutUsesStructAgg abi key =
+  let (ok, phys) = flatLayoutPhys abi key
+  if not ok then false
+  else
+    match phys.kind with
+      | @mir_facts.FlRecord -> true
+      | @mir_facts.FlTuple -> true
+      | @mir_facts.FlEnum _ -> @array.len phys.variants == 1
+      | _ -> false
+
+pub fn collectNestedLayoutKeys : String -> MutableArray String -> Unit with { Mut }
+pub fn collectNestedLayoutKeys key out =
+  let (ok, desc) = @mir_facts.parseFlatLayoutKey key
+  if not ok then ()
+  else
+    match desc.kind with
+      | @mir_facts.FlRecord -> collectNestedFields desc.fields 0 out
+      | @mir_facts.FlTuple -> collectNestedFields desc.fields 0 out
+      | @mir_facts.FlEnum vs -> collectNestedVariants vs 0 out
+      | _ -> ()
+
+fn collectNestedFields : Array @mir_facts.FlatFieldKind -> Int -> MutableArray String -> Unit with { Mut }
+fn collectNestedFields fs i out =
+  if i < 0 || i >= @array.len fs then ()
+  else
+    let _ =
+      match @array.at fs i with
+        | @mir_facts.FfNested sub ->
+          let _ = collectNestedLayoutKeys sub out
+          @mutableArray.push out sub
+        | _ -> ()
+    collectNestedFields fs (i + 1) out
+
+fn collectNestedVariants : Array @mir_facts.FlatVariantDesc -> Int -> MutableArray String -> Unit with { Mut }
+fn collectNestedVariants vs i out =
+  if i < 0 || i >= @array.len vs then ()
+  else
+    let v = @array.at vs i
+    let _ = if not v.boxed then collectNestedFields v.fields 0 out else ()
+    collectNestedVariants vs (i + 1) out
+
+pub fn aosRequiredRtSyms : Unit -> Array String
+pub fn aosRequiredRtSyms () = [
+  "tky_box_new",
+  "tky_box_new_obj",
+  "tky_val_eq",
+  "tky_option_none",
+  "tky_option_some",
+  "tky_adt_unit_obj",
+  "tky_bounds_trap",
+  "tky_promote_shared_obj",
+  "tky_array_empty_aos",
+  "tky_mut_array_new_aos",
+  "tky_mut_array_with_capacity_aos",
+  "tky_mut_array_from_array_aos",
+  "tky_mut_array_push_aos_slow",
+  "tky_mut_array_set_aos_slow",
+  "tky_array_push_aos_obj",
+  "tky_array_push_aos",
+  "tky_array_unsafe_set_aos_obj",
+  "tky_array_unsafe_set_aos",
+  "tky_array_set_aos_obj",
+  "tky_array_set_aos",
+  "tky_array_ensure_layout_aos_obj",
+  "tky_array_ensure_layout_aos",
+  "tky_mut_array_ensure_layout_aos_obj_inplace",
+  "tky_mut_array_ensure_layout_aos_inplace",
+  "tky_vec_get_aos_slow_obj"
+]
+
+pub fn aosRequiredHelpers : Unit -> Array String
+pub fn aosRequiredHelpers () = ["retain_obj", "release_obj", "retain", "release", "box_get_obj"]
+
+fn gepByteOff : MutableBuffer -> Ref -> String -> Int -> String with { Mut }
+fn gepByteOff buf tid base off =
+  if off == 0 then base
+  else
+    let id = @ref.get tid
+    let _ = @ref.set tid (id + 1)
+    let p = "%p" ++ @int.toString id
+    let _ = wlL buf ("  " ++ p ++ " = getelementptr inbounds i8, ptr " ++ base ++ ", i64 " ++ @int.toString off)
+    p
+
+fn tmpName : Ref -> String with { Mut }
+fn tmpName tid =
+  let id = @ref.get tid
+  let _ = @ref.set tid (id + 1)
+  "%t" ++ @int.toString id
+
+fn emitPackObjInto : MutableBuffer -> Ref -> String -> String with { Mut }
+fn emitPackObjInto buf tid obj =
+  let pi = tmpName tid
+  let a0 = tmpName tid
+  let _ = wlL buf ("  " ++ pi ++ " = ptrtoint ptr " ++ obj ++ " to i64")
+  let _ = wlL buf ("  " ++ a0 ++ " = insertvalue [2 x i64] [ i64 3, i64 0 ], i64 " ++ pi ++ ", 1")
+  a0
+
+fn emitValToCArgInBuf : MutableBuffer -> MutableBuffer -> Ref -> LlvmTargetAbi -> String -> String with { Mut }
+fn emitValToCArgInBuf allocaBuf buf tid abi val =
+  match abi with
+    | AbiX8664Linux ->
+      let e0 = tmpName tid
+      let e1 = tmpName tid
+      let _ = wlL buf ("  " ++ e0 ++ " = extractvalue [2 x i64] " ++ val ++ ", 0")
+      let _ = wlL buf ("  " ++ e1 ++ " = extractvalue [2 x i64] " ++ val ++ ", 1")
+      "i64 " ++ e0 ++ ", i64 " ++ e1
+    | AbiWasm32 ->
+      let slot = "%_bv_eq_" ++ @int.toString (@ref.get tid)
+      let _ = @ref.set tid (@ref.get tid + 1)
+      let _ = wlL allocaBuf ("  " ++ slot ++ " = alloca [2 x i64], align 8")
+      let _ = wlL buf ("  store [2 x i64] " ++ val ++ ", ptr " ++ slot ++ ", align 8")
+      "ptr byval([2 x i64]) align 8 " ++ slot
+    | _ -> "[2 x i64] " ++ val
+
+fn emitPackScalarInto : MutableBuffer -> Ref -> @mir_facts.FlatFieldKind -> String -> String with { Mut }
+fn emitPackScalarInto buf tid fk raw =
+  match fk with
+    | @mir_facts.FfI64 ->
+      let v = tmpName tid
+      let _ = wlL buf ("  " ++ v ++ " = insertvalue [2 x i64] [ i64 1, i64 0 ], i64 " ++ raw ++ ", 1")
+      v
+    | @mir_facts.FfU64 ->
+      let v = tmpName tid
+      let _ = wlL buf ("  " ++ v ++ " = insertvalue [2 x i64] [ i64 6, i64 0 ], i64 " ++ raw ++ ", 1")
+      v
+    | @mir_facts.FfF64 ->
+      let b = tmpName tid
+      let v = tmpName tid
+      let _ = wlL buf ("  " ++ b ++ " = bitcast double " ++ raw ++ " to i64")
+      let _ = wlL buf ("  " ++ v ++ " = insertvalue [2 x i64] [ i64 4, i64 0 ], i64 " ++ b ++ ", 1")
+      v
+    | @mir_facts.FfI32 ->
+      let w = tmpName tid
+      let v = tmpName tid
+      let _ = wlL buf ("  " ++ w ++ " = sext i32 " ++ raw ++ " to i64")
+      let _ = wlL buf ("  " ++ v ++ " = insertvalue [2 x i64] [ i64 1, i64 0 ], i64 " ++ w ++ ", 1")
+      v
+    | @mir_facts.FfU32 ->
+      let w = tmpName tid
+      let v = tmpName tid
+      let _ = wlL buf ("  " ++ w ++ " = zext i32 " ++ raw ++ " to i64")
+      let _ = wlL buf ("  " ++ v ++ " = insertvalue [2 x i64] [ i64 6, i64 0 ], i64 " ++ w ++ ", 1")
+      v
+    | @mir_facts.FfF32 ->
+      let b = tmpName tid
+      let w = tmpName tid
+      let v = tmpName tid
+      let _ = wlL buf ("  " ++ b ++ " = bitcast float " ++ raw ++ " to i32")
+      let _ = wlL buf ("  " ++ w ++ " = zext i32 " ++ b ++ " to i64")
+      let _ = wlL buf ("  " ++ v ++ " = insertvalue [2 x i64] [ i64 5, i64 0 ], i64 " ++ w ++ ", 1")
+      v
+    | @mir_facts.FfI16 ->
+      let w = tmpName tid
+      let v = tmpName tid
+      let _ = wlL buf ("  " ++ w ++ " = sext i16 " ++ raw ++ " to i64")
+      let _ = wlL buf ("  " ++ v ++ " = insertvalue [2 x i64] [ i64 1, i64 0 ], i64 " ++ w ++ ", 1")
+      v
+    | @mir_facts.FfU16 ->
+      let w = tmpName tid
+      let v = tmpName tid
+      let _ = wlL buf ("  " ++ w ++ " = zext i16 " ++ raw ++ " to i64")
+      let _ = wlL buf ("  " ++ v ++ " = insertvalue [2 x i64] [ i64 6, i64 0 ], i64 " ++ w ++ ", 1")
+      v
+    | @mir_facts.FfI8 ->
+      let w = tmpName tid
+      let v = tmpName tid
+      let _ = wlL buf ("  " ++ w ++ " = sext i8 " ++ raw ++ " to i64")
+      let _ = wlL buf ("  " ++ v ++ " = insertvalue [2 x i64] [ i64 1, i64 0 ], i64 " ++ w ++ ", 1")
+      v
+    | @mir_facts.FfU8 ->
+      let w = tmpName tid
+      let v = tmpName tid
+      let _ = wlL buf ("  " ++ w ++ " = zext i8 " ++ raw ++ " to i64")
+      let _ = wlL buf ("  " ++ v ++ " = insertvalue [2 x i64] [ i64 6, i64 0 ], i64 " ++ w ++ ", 1")
+      v
+    | @mir_facts.FfBool ->
+      let m = tmpName tid
+      let w = tmpName tid
+      let v = tmpName tid
+      let _ = wlL buf ("  " ++ m ++ " = and i8 " ++ raw ++ ", 1")
+      let _ = wlL buf ("  " ++ w ++ " = zext i8 " ++ m ++ " to i64")
+      let _ = wlL buf ("  " ++ v ++ " = insertvalue [2 x i64] [ i64 2, i64 0 ], i64 " ++ w ++ ", 1")
+      v
+    | @mir_facts.FfUnit -> "[2 x i64] zeroinitializer"
+    | @mir_facts.FfObj -> emitPackObjInto buf tid raw
+    | @mir_facts.FfNested _ -> emitPackObjInto buf tid raw
+
+fn emitRcFieldsOp : MutableBuffer -> Ref -> String -> Array @mir_facts.PhysField -> Int -> String -> Unit with { Mut }
+fn emitRcFieldsOp buf tid elemPtr pfs i opKind =
+  if i < 0 || i >= @array.len pfs then ()
+  else
+    let f = @array.at pfs i
+    let _ =
+      match f.kind with
+        | @mir_facts.FfObj ->
+          let fp = gepByteOff buf tid elemPtr f.offset
+          let obj = tmpName tid
+          let _ = wlL buf ("  " ++ obj ++ " = load ptr, ptr " ++ fp ++ ", align " ++ @int.toString f.align)
+          if opKind == "drop" then wlL buf ("  call fastcc void @__tky_release_obj(ptr noundef " ++ obj ++ ")")
+          else if opKind == "retain" then
+            let _r = tmpName tid
+            wlL buf ("  " ++ _r ++ " = call fastcc ptr @__tky_retain_obj(ptr noundef " ++ obj ++ ")")
+          else wlL buf ("  call void @tky_promote_shared_obj(ptr noundef " ++ obj ++ ")")
+        | @mir_facts.FfNested sub ->
+          if isRcFlatLayoutKeyL sub then
+            let fp = gepByteOff buf tid elemPtr f.offset
+            let ssym = @mir_facts.layoutSymSuffix sub
+            wlL buf ("  call void @__tky_aos_" ++ opKind ++ "_" ++ ssym ++ "(ptr noundef " ++ fp ++ ")")
+          else ()
+        | _ -> ()
+    emitRcFieldsOp buf tid elemPtr pfs (i + 1) opKind
+
+fn emitRcBodyForLayout : MutableBuffer -> Ref -> @mir_facts.PhysLayout -> String -> String -> Unit with { Mut }
+fn emitRcBodyForLayout buf tid phys elemPtr opKind =
+  match phys.kind with
+    | @mir_facts.FlRecord -> emitRcFieldsOp buf tid elemPtr phys.recFields 0 opKind
+    | @mir_facts.FlTuple -> emitRcFieldsOp buf tid elemPtr phys.recFields 0 opKind
+    | @mir_facts.FlOptObj _ _ ->
+      let obj = tmpName tid
+      let _ = wlL buf ("  " ++ obj ++ " = load ptr, ptr " ++ elemPtr ++ ", align " ++ @int.toString phys.elemAlign)
+      if opKind == "drop" then wlL buf ("  call fastcc void @__tky_release_obj(ptr noundef " ++ obj ++ ")")
+      else if opKind == "retain" then
+        let r = tmpName tid
+        wlL buf ("  " ++ r ++ " = call fastcc ptr @__tky_retain_obj(ptr noundef " ++ obj ++ ")")
+      else wlL buf ("  call void @tky_promote_shared_obj(ptr noundef " ++ obj ++ ")")
+    | @mir_facts.FlEnum pvs_unused ->
+      let _ = pvs_unused
+      if @array.len phys.variants == 1 then
+        let v0 = @array.at phys.variants 0
+        emitRcFieldsOp buf tid elemPtr v0.fields 0 opKind
+      else
+        let tp = gepByteOff buf tid elemPtr phys.tagOffset
+        let tv = tmpName tid
+        let _ = wlL buf ("  " ++ tv ++ " = load i8, ptr " ++ tp ++ ", align 1")
+        let doneLbl = "rc_dn_" ++ @int.toString (@ref.get tid)
+        let _ = @ref.set tid (@ref.get tid + 1)
+        let caseBuf = @mutableBuffer.new ()
+        let bodyBuf = @mutableBuffer.new ()
+        let _ = emitRcSwitchCases buf tid phys.variants 0 opKind doneLbl caseBuf bodyBuf
+        let _ = wlL buf ("  switch i8 " ++ tv ++ ", label %" ++ doneLbl ++ " [ " ++ @mutableBuffer.toString caseBuf ++ "]")
+        let _ = wL buf (@mutableBuffer.toString bodyBuf)
+        wlL buf (doneLbl ++ ":")
+    | _ -> ()
+
+fn emitRcSwitchCases : MutableBuffer -> Ref -> Array @mir_facts.PhysVariant -> Int -> String -> String -> MutableBuffer -> MutableBuffer -> Unit with { Mut }
+fn emitRcSwitchCases buf tid vs i opKind doneLbl caseBuf bodyBuf =
+  let _ = buf
+  if i < 0 || i >= @array.len vs then ()
+  else
+    let v = @array.at vs i
+    let _ =
+      if v.rcCount > 0 then
+        let lbl = "rc_v" ++ @int.toString v.tag
+        let _ = wL caseBuf ("i8 " ++ @int.toString v.tag ++ ", label %" ++ lbl ++ " ")
+        let _ = wlL bodyBuf (lbl ++ ":")
+        let _ = emitRcFieldsOp bodyBuf tid "%elem" v.fields 0 opKind
+        wlL bodyBuf ("  br label %" ++ doneLbl)
+      else ()
+    emitRcSwitchCases buf tid vs (i + 1) opKind doneLbl caseBuf bodyBuf
+
+fn emitBoxFieldsToBuf : MutableBuffer -> Ref -> LlvmTargetAbi -> String -> Array @mir_facts.PhysField -> Int -> Int -> String -> Unit with { Mut }
+fn emitBoxFieldsToBuf buf tid abi elemPtr pfs srcIdx nf arrPtr =
+  if srcIdx >= nf then ()
+  else
+    let (ok, pf) = @mir_facts.findPhysFieldBySrcIdx pfs srcIdx 0
+    let dstSlot = gepByteOff buf tid arrPtr (srcIdx * 16)
+    let _ =
+      if not ok then wlL buf ("  store [2 x i64] zeroinitializer, ptr " ++ dstSlot ++ ", align 8")
+      else
+        match pf.kind with
+          | @mir_facts.FfUnit -> wlL buf ("  store [2 x i64] zeroinitializer, ptr " ++ dstSlot ++ ", align 8")
+          | @mir_facts.FfNested sub ->
+            let fp = gepByteOff buf tid elemPtr pf.offset
+            let ssym = @mir_facts.layoutSymSuffix sub
+            wlL buf ("  call void @__tky_aos_box_" ++ ssym ++ "(ptr noundef " ++ fp ++ ", ptr noundef " ++ dstSlot ++ ")")
+          | _ ->
+            let fp = gepByteOff buf tid elemPtr pf.offset
+            let llTy = flatFieldLlvmTy abi pf.kind
+            let raw = tmpName tid
+            let _ = wlL buf ("  " ++ raw ++ " = load " ++ llTy ++ ", ptr " ++ fp ++ ", align " ++ @int.toString pf.align)
+            let packed = emitPackScalarInto buf tid pf.kind raw
+            wlL buf ("  store [2 x i64] " ++ packed ++ ", ptr " ++ dstSlot ++ ", align 8")
+    emitBoxFieldsToBuf buf tid abi elemPtr pfs (srcIdx + 1) nf arrPtr
+
+fn emitReleaseBoxArrElems : MutableBuffer -> Ref -> String -> Array @mir_facts.PhysField -> Int -> Int -> Unit with { Mut }
+fn emitReleaseBoxArrElems buf tid arrPtr pfs srcIdx nf =
+  if srcIdx >= nf then ()
+  else
+    let (ok, pf) = @mir_facts.findPhysFieldBySrcIdx pfs srcIdx 0
+    let _ =
+      if ok then
+        match pf.kind with
+          | @mir_facts.FfNested _sub ->
+            let sp = gepByteOff buf tid arrPtr (srcIdx * 16)
+            let lv = tmpName tid
+            let _ = wlL buf ("  " ++ lv ++ " = load [2 x i64], ptr " ++ sp ++ ", align 8")
+            wlL buf ("  call fastcc void @__tky_release([2 x i64] " ++ lv ++ ")")
+          | _ -> ()
+      else ()
+    emitReleaseBoxArrElems buf tid arrPtr pfs (srcIdx + 1) nf
+
+fn emitBoxFieldsCallObj : MutableBuffer -> MutableBuffer -> Ref -> LlvmTargetAbi -> String -> Array @mir_facts.PhysField -> Int -> Int -> Int -> String -> Unit with { Mut }
+fn emitBoxFieldsCallObj allocaBuf buf tid abi elemPtr pfs boxKind tag nf outPtr =
+  if nf == 0 && boxKind == 3 && tag >= 0 && tag < 64 then
+    let o = tmpName tid
+    let _ = wlL buf ("  " ++ o ++ " = call ptr @tky_adt_unit_obj(i32 noundef " ++ @int.toString tag ++ ")")
+    let pk = emitPackObjInto buf tid o
+    wlL buf ("  store [2 x i64] " ++ pk ++ ", ptr " ++ outPtr ++ ", align 8")
+  else if nf == 0 then
+    let o = tmpName tid
+    let _ = wlL buf ("  " ++ o ++ " = call ptr @tky_box_new_obj(i32 noundef " ++ @int.toString boxKind ++ ", i32 noundef " ++ @int.toString tag ++ ", i32 noundef 0, ptr noundef null)")
+    let pk = emitPackObjInto buf tid o
+    wlL buf ("  store [2 x i64] " ++ pk ++ ", ptr " ++ outPtr ++ ", align 8")
+  else
+    let arrPtr = tmpName tid
+    let _ = wlL allocaBuf ("  " ++ arrPtr ++ " = alloca [" ++ @int.toString nf ++ " x [2 x i64]], align 8")
+    let _ = emitBoxFieldsToBuf buf tid abi elemPtr pfs 0 nf arrPtr
+    let o = tmpName tid
+    let _ = wlL buf ("  " ++ o ++ " = call ptr @tky_box_new_obj(i32 noundef " ++ @int.toString boxKind ++ ", i32 noundef " ++ @int.toString tag ++ ", i32 noundef " ++ @int.toString nf ++ ", ptr noundef " ++ arrPtr ++ ")")
+    let _ = emitReleaseBoxArrElems buf tid arrPtr pfs 0 nf
+    let pk = emitPackObjInto buf tid o
+    wlL buf ("  store [2 x i64] " ++ pk ++ ", ptr " ++ outPtr ++ ", align 8")
+
+fn emitAosBoxFn : MutableBuffer -> LlvmTargetAbi -> String -> String -> @mir_facts.PhysLayout -> Unit with { Mut }
+fn emitAosBoxFn buf abi lnk sym phys =
+  let tid = @ref.new 0
+  let allocaBuf = @mutableBuffer.new ()
+  let fnBody = @mutableBuffer.new ()
+  let _ = wlL buf ("define " ++ lnk ++ " void @__tky_aos_box_" ++ sym ++ "(ptr noundef %elem, ptr noundef %out) nounwind {")
+  let _ = wlL buf "entry:"
+  let _ =
+    match phys.kind with
+      | @mir_facts.FlRecord -> emitBoxFieldsCallObj allocaBuf fnBody tid abi "%elem" phys.recFields 2 0 (@array.len phys.recFields) "%out"
+      | @mir_facts.FlTuple -> emitBoxFieldsCallObj allocaBuf fnBody tid abi "%elem" phys.recFields 4 0 (@array.len phys.recFields) "%out"
+      | @mir_facts.FlOptObj noneTag someTag ->
+        let obj = tmpName tid
+        let isN = tmpName tid
+        let _ = wlL fnBody ("  " ++ obj ++ " = load ptr, ptr %elem, align " ++ @int.toString phys.elemAlign)
+        let _ = wlL fnBody ("  " ++ isN ++ " = icmp eq ptr " ++ obj ++ ", null")
+        let _ = wlL fnBody ("  br i1 " ++ isN ++ ", label %none_b, label %some_b")
+        let _ = wlL fnBody "none_b:"
+        let no = tmpName tid
+        let _ = wlL fnBody ("  " ++ no ++ " = call ptr @tky_adt_unit_obj(i32 noundef " ++ @int.toString noneTag ++ ")")
+        let npk = emitPackObjInto fnBody tid no
+        let _ = wlL fnBody ("  store [2 x i64] " ++ npk ++ ", ptr %out, align 8")
+        let _ = wlL fnBody "  ret void"
+        let _ = wlL fnBody "some_b:"
+        let sp = tmpName tid
+        let _ = wlL allocaBuf ("  " ++ sp ++ " = alloca [2 x i64], align 8")
+        let opk = emitPackObjInto fnBody tid obj
+        let _ = wlL fnBody ("  store [2 x i64] " ++ opk ++ ", ptr " ++ sp ++ ", align 8")
+        let so = tmpName tid
+        let _ = wlL fnBody ("  " ++ so ++ " = call ptr @tky_box_new_obj(i32 noundef 3, i32 noundef " ++ @int.toString someTag ++ ", i32 noundef 1, ptr noundef " ++ sp ++ ")")
+        let spk = emitPackObjInto fnBody tid so
+        wlL fnBody ("  store [2 x i64] " ++ spk ++ ", ptr %out, align 8")
+      | @mir_facts.FlOptBool noneTag someTag ->
+        let b = tmpName tid
+        let isN = tmpName tid
+        let _ = wlL fnBody ("  " ++ b ++ " = load i8, ptr %elem, align 1")
+        let _ = wlL fnBody ("  " ++ isN ++ " = icmp uge i8 " ++ b ++ ", 2")
+        let _ = wlL fnBody ("  br i1 " ++ isN ++ ", label %none_b, label %some_b")
+        let _ = wlL fnBody "none_b:"
+        let no = tmpName tid
+        let _ = wlL fnBody ("  " ++ no ++ " = call ptr @tky_adt_unit_obj(i32 noundef " ++ @int.toString noneTag ++ ")")
+        let npk = emitPackObjInto fnBody tid no
+        let _ = wlL fnBody ("  store [2 x i64] " ++ npk ++ ", ptr %out, align 8")
+        let _ = wlL fnBody "  ret void"
+        let _ = wlL fnBody "some_b:"
+        let sp = tmpName tid
+        let _ = wlL allocaBuf ("  " ++ sp ++ " = alloca [2 x i64], align 8")
+        let bpk = emitPackScalarInto fnBody tid @mir_facts.FfBool b
+        let _ = wlL fnBody ("  store [2 x i64] " ++ bpk ++ ", ptr " ++ sp ++ ", align 8")
+        let so = tmpName tid
+        let _ = wlL fnBody ("  " ++ so ++ " = call ptr @tky_box_new_obj(i32 noundef 3, i32 noundef " ++ @int.toString someTag ++ ", i32 noundef 1, ptr noundef " ++ sp ++ ")")
+        let spk = emitPackObjInto fnBody tid so
+        wlL fnBody ("  store [2 x i64] " ++ spk ++ ", ptr %out, align 8")
+      | @mir_facts.FlOptUnitEnum noneTag someTag k ->
+        let b = tmpName tid
+        let isN = tmpName tid
+        let _ = wlL fnBody ("  " ++ b ++ " = load i8, ptr %elem, align 1")
+        let _ = wlL fnBody ("  " ++ isN ++ " = icmp uge i8 " ++ b ++ ", " ++ @int.toString k)
+        let _ = wlL fnBody ("  br i1 " ++ isN ++ ", label %none_b, label %some_b")
+        let _ = wlL fnBody "none_b:"
+        let no = tmpName tid
+        let _ = wlL fnBody ("  " ++ no ++ " = call ptr @tky_adt_unit_obj(i32 noundef " ++ @int.toString noneTag ++ ")")
+        let npk = emitPackObjInto fnBody tid no
+        let _ = wlL fnBody ("  store [2 x i64] " ++ npk ++ ", ptr %out, align 8")
+        let _ = wlL fnBody "  ret void"
+        let _ = wlL fnBody "some_b:"
+        let ut = tmpName tid
+        let uo = tmpName tid
+        let sp = tmpName tid
+        let _ = wlL fnBody ("  " ++ ut ++ " = zext i8 " ++ b ++ " to i32")
+        let _ = wlL fnBody ("  " ++ uo ++ " = call ptr @tky_adt_unit_obj(i32 noundef " ++ ut ++ ")")
+        let upk = emitPackObjInto fnBody tid uo
+        let _ = wlL allocaBuf ("  " ++ sp ++ " = alloca [2 x i64], align 8")
+        let _ = wlL fnBody ("  store [2 x i64] " ++ upk ++ ", ptr " ++ sp ++ ", align 8")
+        let so = tmpName tid
+        let _ = wlL fnBody ("  " ++ so ++ " = call ptr @tky_box_new_obj(i32 noundef 3, i32 noundef " ++ @int.toString someTag ++ ", i32 noundef 1, ptr noundef " ++ sp ++ ")")
+        let _ = wlL fnBody ("  call fastcc void @__tky_release_obj(ptr noundef " ++ uo ++ ")")
+        let spk = emitPackObjInto fnBody tid so
+        wlL fnBody ("  store [2 x i64] " ++ spk ++ ", ptr %out, align 8")
+      | @mir_facts.FlEnum _ ->
+        if @array.len phys.variants == 1 then
+          let v0 = @array.at phys.variants 0
+          if v0.boxed then
+            let o = tmpName tid
+            let ro = tmpName tid
+            let _ = wlL fnBody ("  " ++ o ++ " = load ptr, ptr %elem, align " ++ @int.toString phys.elemAlign)
+            let _ = wlL fnBody ("  " ++ ro ++ " = call fastcc ptr @__tky_retain_obj(ptr noundef " ++ o ++ ")")
+            let pk = emitPackObjInto fnBody tid ro
+            wlL fnBody ("  store [2 x i64] " ++ pk ++ ", ptr %out, align 8")
+          else emitBoxFieldsCallObj allocaBuf fnBody tid abi "%elem" v0.fields 3 v0.tag (@array.len v0.fields) "%out"
+        else
+          let tp = gepByteOff fnBody tid "%elem" phys.tagOffset
+          let tv = tmpName tid
+          let _ = wlL fnBody ("  " ++ tv ++ " = load i8, ptr " ++ tp ++ ", align 1")
+          let caseBuf = @mutableBuffer.new ()
+          let bodyBuf = @mutableBuffer.new ()
+          let _ = emitBoxEnumCases allocaBuf tid abi phys.variants 0 caseBuf bodyBuf
+          let _ = wlL fnBody ("  switch i8 " ++ tv ++ ", label %bx_def [ " ++ @mutableBuffer.toString caseBuf ++ "]")
+          let _ = wL fnBody (@mutableBuffer.toString bodyBuf)
+          let _ = wlL fnBody "bx_def:"
+          wlL fnBody "  store [2 x i64] zeroinitializer, ptr %out, align 8"
+  let _ = wL buf (@mutableBuffer.toString allocaBuf)
+  let _ = wL buf (@mutableBuffer.toString fnBody)
+  let _ = wlL buf "  ret void"
+  wlL buf "}\n"
+
+fn emitBoxEnumCases : MutableBuffer -> Ref -> LlvmTargetAbi -> Array @mir_facts.PhysVariant -> Int -> MutableBuffer -> MutableBuffer -> Unit with { Mut }
+fn emitBoxEnumCases allocaBuf tid abi vs i caseBuf bodyBuf =
+  if i < 0 || i >= @array.len vs then ()
+  else
+    let v = @array.at vs i
+    let lbl = "bx_v" ++ @int.toString v.tag
+    let _ = wL caseBuf ("i8 " ++ @int.toString v.tag ++ ", label %" ++ lbl ++ " ")
+    let _ = wlL bodyBuf (lbl ++ ":")
+    let _ =
+      if v.boxed then
+        let o = tmpName tid
+        let ro = tmpName tid
+        let _ = wlL bodyBuf ("  " ++ o ++ " = load ptr, ptr %elem, align " ++ abiPtrAlign abi)
+        let _ = wlL bodyBuf ("  " ++ ro ++ " = call fastcc ptr @__tky_retain_obj(ptr noundef " ++ o ++ ")")
+        let pk = emitPackObjInto bodyBuf tid ro
+        wlL bodyBuf ("  store [2 x i64] " ++ pk ++ ", ptr %out, align 8")
+      else emitBoxFieldsCallObj allocaBuf bodyBuf tid abi "%elem" v.fields 3 v.tag (@array.len v.fields) "%out"
+    let _ = wlL bodyBuf "  ret void"
+    emitBoxEnumCases allocaBuf tid abi vs (i + 1) caseBuf bodyBuf
+
+fn expectedValTagForField : @mir_facts.FlatFieldKind -> Int
+fn expectedValTagForField fk =
+  match fk with
+    | @mir_facts.FfI64 -> 1
+    | @mir_facts.FfI32 -> 1
+    | @mir_facts.FfI16 -> 1
+    | @mir_facts.FfI8 -> 1
+    | @mir_facts.FfU64 -> 6
+    | @mir_facts.FfU32 -> 6
+    | @mir_facts.FfU16 -> 6
+    | @mir_facts.FfU8 -> 6
+    | @mir_facts.FfF64 -> 4
+    | @mir_facts.FfF32 -> 5
+    | @mir_facts.FfBool -> 2
+    | @mir_facts.FfUnit -> 0
+    | @mir_facts.FfObj -> 3
+    | @mir_facts.FfNested _ -> 3
+
+fn emitUnboxCheckScalarTags : MutableBuffer -> Ref -> String -> Array @mir_facts.PhysField -> Int -> Int -> String -> Unit with { Mut }
+fn emitUnboxCheckScalarTags buf tid fieldsBase pfs srcIdx nf failLbl =
+  if srcIdx >= nf then ()
+  else
+    let (ok, pf) = @mir_facts.findPhysFieldBySrcIdx pfs srcIdx 0
+    let _ =
+      if ok then
+        match pf.kind with
+          | @mir_facts.FfUnit -> ()
+          | _ ->
+            let fvp = gepByteOff buf tid fieldsBase (srcIdx * 16)
+            let tv = tmpName tid
+            let cmp = tmpName tid
+            let okLbl = "ut_ok_" ++ @int.toString (@ref.get tid)
+            let _ = @ref.set tid (@ref.get tid + 1)
+            let _ = wlL buf ("  " ++ tv ++ " = load i32, ptr " ++ fvp ++ ", align 4")
+            let _ = wlL buf ("  " ++ cmp ++ " = icmp eq i32 " ++ tv ++ ", " ++ @int.toString (expectedValTagForField pf.kind))
+            let _ = wlL buf ("  br i1 " ++ cmp ++ ", label %" ++ okLbl ++ ", label %" ++ failLbl)
+            wlL buf (okLbl ++ ":")
+      else ()
+    emitUnboxCheckScalarTags buf tid fieldsBase pfs (srcIdx + 1) nf failLbl
+
+fn emitRollbackRcFields : MutableBuffer -> Ref -> String -> Array @mir_facts.PhysField -> Int -> Unit with { Mut }
+fn emitRollbackRcFields buf tid outPtr pfs upto =
+  if upto <= 0 then ()
+  else
+    let idx = upto - 1
+    let (ok, pf) = @mir_facts.findPhysFieldBySrcIdx pfs idx 0
+    let _ =
+      if ok then
+        match pf.kind with
+          | @mir_facts.FfObj ->
+            let fp = gepByteOff buf tid outPtr pf.offset
+            let o = tmpName tid
+            let _ = wlL buf ("  " ++ o ++ " = load ptr, ptr " ++ fp ++ ", align " ++ @int.toString pf.align)
+            wlL buf ("  call fastcc void @__tky_release_obj(ptr noundef " ++ o ++ ")")
+          | @mir_facts.FfNested sub ->
+            if isRcFlatLayoutKeyL sub then
+              let fp = gepByteOff buf tid outPtr pf.offset
+              wlL buf ("  call void @__tky_aos_drop_" ++ @mir_facts.layoutSymSuffix sub ++ "(ptr noundef " ++ fp ++ ")")
+            else ()
+          | _ -> ()
+      else ()
+    emitRollbackRcFields buf tid outPtr pfs idx
+
+fn emitUnboxStoreFields : MutableBuffer -> Ref -> LlvmTargetAbi -> String -> String -> Array @mir_facts.PhysField -> Int -> Int -> String -> Unit with { Mut }
+fn emitUnboxStoreFields buf tid abi fieldsBase outPtr pfs srcIdx nf failLbl =
+  if srcIdx >= nf then ()
+  else
+    let (ok, pf) = @mir_facts.findPhysFieldBySrcIdx pfs srcIdx 0
+    let _ =
+      if ok then
+        let fvp = gepByteOff buf tid fieldsBase (srcIdx * 16)
+        let payP = gepByteOff buf tid fieldsBase (srcIdx * 16 + 8)
+        let dstP = gepByteOff buf tid outPtr pf.offset
+        match pf.kind with
+          | @mir_facts.FfUnit -> ()
+          | @mir_facts.FfI64 ->
+            let v = tmpName tid
+            let _ = wlL buf ("  " ++ v ++ " = load i64, ptr " ++ payP ++ ", align 8")
+            wlL buf ("  store i64 " ++ v ++ ", ptr " ++ dstP ++ ", align 8")
+          | @mir_facts.FfU64 ->
+            let v = tmpName tid
+            let _ = wlL buf ("  " ++ v ++ " = load i64, ptr " ++ payP ++ ", align 8")
+            wlL buf ("  store i64 " ++ v ++ ", ptr " ++ dstP ++ ", align 8")
+          | @mir_facts.FfF64 ->
+            let v = tmpName tid
+            let _ = wlL buf ("  " ++ v ++ " = load double, ptr " ++ payP ++ ", align 8")
+            wlL buf ("  store double " ++ v ++ ", ptr " ++ dstP ++ ", align 8")
+          | @mir_facts.FfI32 ->
+            let v = tmpName tid
+            let t = tmpName tid
+            let _ = wlL buf ("  " ++ v ++ " = load i64, ptr " ++ payP ++ ", align 8")
+            let _ = wlL buf ("  " ++ t ++ " = trunc i64 " ++ v ++ " to i32")
+            wlL buf ("  store i32 " ++ t ++ ", ptr " ++ dstP ++ ", align 4")
+          | @mir_facts.FfU32 ->
+            let v = tmpName tid
+            let t = tmpName tid
+            let _ = wlL buf ("  " ++ v ++ " = load i64, ptr " ++ payP ++ ", align 8")
+            let _ = wlL buf ("  " ++ t ++ " = trunc i64 " ++ v ++ " to i32")
+            wlL buf ("  store i32 " ++ t ++ ", ptr " ++ dstP ++ ", align 4")
+          | @mir_facts.FfF32 ->
+            let v = tmpName tid
+            let _ = wlL buf ("  " ++ v ++ " = load float, ptr " ++ payP ++ ", align 4")
+            wlL buf ("  store float " ++ v ++ ", ptr " ++ dstP ++ ", align 4")
+          | @mir_facts.FfI16 ->
+            let v = tmpName tid
+            let t = tmpName tid
+            let _ = wlL buf ("  " ++ v ++ " = load i64, ptr " ++ payP ++ ", align 8")
+            let _ = wlL buf ("  " ++ t ++ " = trunc i64 " ++ v ++ " to i16")
+            wlL buf ("  store i16 " ++ t ++ ", ptr " ++ dstP ++ ", align 2")
+          | @mir_facts.FfU16 ->
+            let v = tmpName tid
+            let t = tmpName tid
+            let _ = wlL buf ("  " ++ v ++ " = load i64, ptr " ++ payP ++ ", align 8")
+            let _ = wlL buf ("  " ++ t ++ " = trunc i64 " ++ v ++ " to i16")
+            wlL buf ("  store i16 " ++ t ++ ", ptr " ++ dstP ++ ", align 2")
+          | @mir_facts.FfI8 ->
+            let v = tmpName tid
+            let t = tmpName tid
+            let _ = wlL buf ("  " ++ v ++ " = load i64, ptr " ++ payP ++ ", align 8")
+            let _ = wlL buf ("  " ++ t ++ " = trunc i64 " ++ v ++ " to i8")
+            wlL buf ("  store i8 " ++ t ++ ", ptr " ++ dstP ++ ", align 1")
+          | @mir_facts.FfU8 ->
+            let v = tmpName tid
+            let t = tmpName tid
+            let _ = wlL buf ("  " ++ v ++ " = load i64, ptr " ++ payP ++ ", align 8")
+            let _ = wlL buf ("  " ++ t ++ " = trunc i64 " ++ v ++ " to i8")
+            wlL buf ("  store i8 " ++ t ++ ", ptr " ++ dstP ++ ", align 1")
+          | @mir_facts.FfBool ->
+            let v = tmpName tid
+            let t = tmpName tid
+            let m = tmpName tid
+            let _ = wlL buf ("  " ++ v ++ " = load i64, ptr " ++ payP ++ ", align 8")
+            let _ = wlL buf ("  " ++ t ++ " = trunc i64 " ++ v ++ " to i8")
+            let _ = wlL buf ("  " ++ m ++ " = and i8 " ++ t ++ ", 1")
+            wlL buf ("  store i8 " ++ m ++ ", ptr " ++ dstP ++ ", align 1")
+          | @mir_facts.FfObj ->
+            let o = tmpName tid
+            let _ = wlL buf ("  " ++ o ++ " = load ptr, ptr " ++ payP ++ ", align " ++ abiPtrAlign abi)
+            let ro = tmpName tid
+            let _ = wlL buf ("  " ++ ro ++ " = call fastcc ptr @__tky_retain_obj(ptr noundef " ++ o ++ ")")
+            wlL buf ("  store ptr " ++ ro ++ ", ptr " ++ dstP ++ ", align " ++ @int.toString pf.align)
+          | @mir_facts.FfNested sub ->
+            let ssym = @mir_facts.layoutSymSuffix sub
+            let okN = tmpName tid
+            let cmp = tmpName tid
+            let rbLbl = "urb_" ++ @int.toString (@ref.get tid)
+            let ctLbl = "uct_" ++ @int.toString (@ref.get tid)
+            let _ = @ref.set tid (@ref.get tid + 1)
+            let _ = wlL buf ("  " ++ okN ++ " = call i32 @__tky_aos_unbox_" ++ ssym ++ "(ptr noundef " ++ fvp ++ ", ptr noundef " ++ dstP ++ ")")
+            let _ = wlL buf ("  " ++ cmp ++ " = icmp ne i32 " ++ okN ++ ", 0")
+            let _ = wlL buf ("  br i1 " ++ cmp ++ ", label %" ++ ctLbl ++ ", label %" ++ rbLbl)
+            let _ = wlL buf (rbLbl ++ ":")
+            let _ = emitRollbackRcFields buf tid outPtr pfs srcIdx
+            let _ = wlL buf ("  br label %" ++ failLbl)
+            wlL buf (ctLbl ++ ":")
+      else ()
+    emitUnboxStoreFields buf tid abi fieldsBase outPtr pfs (srcIdx + 1) nf failLbl
+
+fn emitAosUnboxFn : MutableBuffer -> LlvmTargetAbi -> String -> String -> @mir_facts.PhysLayout -> Unit with { Mut }
+fn emitAosUnboxFn buf abi lnk sym phys =
+  let tid = @ref.new 0
+  let _ = wlL buf ("define " ++ lnk ++ " i32 @__tky_aos_unbox_" ++ sym ++ "(ptr noundef %val, ptr noundef %out) nounwind {")
+  let _ = wlL buf "entry:"
+  let vt = tmpName tid
+  let isObj = tmpName tid
+  let _ = wlL buf ("  " ++ vt ++ " = load i32, ptr %val, align 4")
+  let _ = wlL buf ("  " ++ isObj ++ " = icmp eq i32 " ++ vt ++ ", 3")
+  let _ = wlL buf ("  br i1 " ++ isObj ++ ", label %chk_ptr, label %fail")
+  let _ = wlL buf "chk_ptr:"
+  let op = gepByteOff buf tid "%val" 8
+  let obj = tmpName tid
+  let nn = tmpName tid
+  let _ = wlL buf ("  " ++ obj ++ " = load ptr, ptr " ++ op ++ ", align " ++ abiPtrAlign abi)
+  let _ = wlL buf ("  " ++ nn ++ " = icmp ne ptr " ++ obj ++ ", null")
+  let _ = wlL buf ("  br i1 " ++ nn ++ ", label %chk_hdr, label %fail")
+  let _ = wlL buf "chk_hdr:"
+  let kp = gepByteOff buf tid obj 8
+  let kind = tmpName tid
+  let tp = gepByteOff buf tid obj 12
+  let tag = tmpName tid
+  let lp = gepByteOff buf tid obj 24
+  let blen = tmpName tid
+  let fb = gepByteOff buf tid obj 32
+  let _ = wlL buf ("  " ++ kind ++ " = load i32, ptr " ++ kp ++ ", align 4")
+  let _ = wlL buf ("  " ++ tag ++ " = load i32, ptr " ++ tp ++ ", align 4")
+  let _ = wlL buf ("  " ++ blen ++ " = load i32, ptr " ++ lp ++ ", align 4")
+  let _ =
+    match phys.kind with
+      | @mir_facts.FlRecord -> emitUnboxSingleBox buf tid abi kind tag blen fb 2 0 phys.recFields
+      | @mir_facts.FlTuple -> emitUnboxSingleBox buf tid abi kind tag blen fb 4 0 phys.recFields
+      | @mir_facts.FlOptObj noneTag someTag ->
+        let isK = tmpName tid
+        let _ = wlL buf ("  " ++ isK ++ " = icmp eq i32 " ++ kind ++ ", 3")
+        let _ = wlL buf ("  br i1 " ++ isK ++ ", label %opt_sw, label %fail")
+        let _ = wlL buf "opt_sw:"
+        let isNone = tmpName tid
+        let isN0 = tmpName tid
+        let okN = tmpName tid
+        let _ = wlL buf ("  " ++ isNone ++ " = icmp eq i32 " ++ tag ++ ", " ++ @int.toString noneTag)
+        let _ = wlL buf ("  " ++ isN0 ++ " = icmp eq i32 " ++ blen ++ ", 0")
+        let _ = wlL buf ("  " ++ okN ++ " = and i1 " ++ isNone ++ ", " ++ isN0)
+        let _ = wlL buf ("  br i1 " ++ okN ++ ", label %opt_none, label %opt_some")
+        let _ = wlL buf "opt_none:"
+        let _ = wlL buf ("  store ptr null, ptr %out, align " ++ @int.toString phys.elemAlign)
+        let _ = wlL buf "  ret i32 1"
+        let _ = wlL buf "opt_some:"
+        let isSome = tmpName tid
+        let isL1 = tmpName tid
+        let okS = tmpName tid
+        let _ = wlL buf ("  " ++ isSome ++ " = icmp eq i32 " ++ tag ++ ", " ++ @int.toString someTag)
+        let _ = wlL buf ("  " ++ isL1 ++ " = icmp eq i32 " ++ blen ++ ", 1")
+        let _ = wlL buf ("  " ++ okS ++ " = and i1 " ++ isSome ++ ", " ++ isL1)
+        let _ = wlL buf ("  br i1 " ++ okS ++ ", label %opt_some_f, label %fail")
+        let _ = wlL buf "opt_some_f:"
+        let ft = tmpName tid
+        let fOk = tmpName tid
+        let _ = wlL buf ("  " ++ ft ++ " = load i32, ptr " ++ fb ++ ", align 4")
+        let _ = wlL buf ("  " ++ fOk ++ " = icmp eq i32 " ++ ft ++ ", 3")
+        let _ = wlL buf ("  br i1 " ++ fOk ++ ", label %opt_some_ok, label %fail")
+        let _ = wlL buf "opt_some_ok:"
+        let fop = gepByteOff buf tid fb 8
+        let inner = tmpName tid
+        let ri = tmpName tid
+        let _ = wlL buf ("  " ++ inner ++ " = load ptr, ptr " ++ fop ++ ", align " ++ abiPtrAlign abi)
+        let _ = wlL buf ("  " ++ ri ++ " = call fastcc ptr @__tky_retain_obj(ptr noundef " ++ inner ++ ")")
+        let _ = wlL buf ("  store ptr " ++ ri ++ ", ptr %out, align " ++ @int.toString phys.elemAlign)
+        wlL buf "  ret i32 1"
+      | @mir_facts.FlOptBool noneTag someTag ->
+        let isK = tmpName tid
+        let _ = wlL buf ("  " ++ isK ++ " = icmp eq i32 " ++ kind ++ ", 3")
+        let _ = wlL buf ("  br i1 " ++ isK ++ ", label %ob_sw, label %fail")
+        let _ = wlL buf "ob_sw:"
+        let isN = tmpName tid
+        let isL0 = tmpName tid
+        let okN = tmpName tid
+        let _ = wlL buf ("  " ++ isN ++ " = icmp eq i32 " ++ tag ++ ", " ++ @int.toString noneTag)
+        let _ = wlL buf ("  " ++ isL0 ++ " = icmp eq i32 " ++ blen ++ ", 0")
+        let _ = wlL buf ("  " ++ okN ++ " = and i1 " ++ isN ++ ", " ++ isL0)
+        let _ = wlL buf ("  br i1 " ++ okN ++ ", label %ob_none, label %ob_some")
+        let _ = wlL buf "ob_none:"
+        let _ = wlL buf "  store i8 2, ptr %out, align 1"
+        let _ = wlL buf "  ret i32 1"
+        let _ = wlL buf "ob_some:"
+        let isS = tmpName tid
+        let isL1 = tmpName tid
+        let ft = tmpName tid
+        let isB = tmpName tid
+        let a0 = tmpName tid
+        let a1 = tmpName tid
+        let _ = wlL buf ("  " ++ isS ++ " = icmp eq i32 " ++ tag ++ ", " ++ @int.toString someTag)
+        let _ = wlL buf ("  " ++ isL1 ++ " = icmp eq i32 " ++ blen ++ ", 1")
+        let _ = wlL buf ("  " ++ ft ++ " = load i32, ptr " ++ fb ++ ", align 4")
+        let _ = wlL buf ("  " ++ isB ++ " = icmp eq i32 " ++ ft ++ ", 2")
+        let _ = wlL buf ("  " ++ a0 ++ " = and i1 " ++ isS ++ ", " ++ isL1)
+        let _ = wlL buf ("  " ++ a1 ++ " = and i1 " ++ a0 ++ ", " ++ isB)
+        let _ = wlL buf ("  br i1 " ++ a1 ++ ", label %ob_ok, label %fail")
+        let _ = wlL buf "ob_ok:"
+        let fbp = gepByteOff buf tid fb 8
+        let bv = tmpName tid
+        let bm = tmpName tid
+        let _ = wlL buf ("  " ++ bv ++ " = load i8, ptr " ++ fbp ++ ", align 1")
+        let _ = wlL buf ("  " ++ bm ++ " = and i8 " ++ bv ++ ", 1")
+        let _ = wlL buf ("  store i8 " ++ bm ++ ", ptr %out, align 1")
+        wlL buf "  ret i32 1"
+      | @mir_facts.FlOptUnitEnum noneTag someTag k ->
+        let isK = tmpName tid
+        let _ = wlL buf ("  " ++ isK ++ " = icmp eq i32 " ++ kind ++ ", 3")
+        let _ = wlL buf ("  br i1 " ++ isK ++ ", label %ou_sw, label %fail")
+        let _ = wlL buf "ou_sw:"
+        let isN = tmpName tid
+        let isL0 = tmpName tid
+        let okN = tmpName tid
+        let _ = wlL buf ("  " ++ isN ++ " = icmp eq i32 " ++ tag ++ ", " ++ @int.toString noneTag)
+        let _ = wlL buf ("  " ++ isL0 ++ " = icmp eq i32 " ++ blen ++ ", 0")
+        let _ = wlL buf ("  " ++ okN ++ " = and i1 " ++ isN ++ ", " ++ isL0)
+        let _ = wlL buf ("  br i1 " ++ okN ++ ", label %ou_none, label %ou_some")
+        let _ = wlL buf "ou_none:"
+        let _ = wlL buf ("  store i8 " ++ @int.toString k ++ ", ptr %out, align 1")
+        let _ = wlL buf "  ret i32 1"
+        let _ = wlL buf "ou_some:"
+        let isS = tmpName tid
+        let isL1 = tmpName tid
+        let ft = tmpName tid
+        let isO = tmpName tid
+        let a0 = tmpName tid
+        let a1 = tmpName tid
+        let _ = wlL buf ("  " ++ isS ++ " = icmp eq i32 " ++ tag ++ ", " ++ @int.toString someTag)
+        let _ = wlL buf ("  " ++ isL1 ++ " = icmp eq i32 " ++ blen ++ ", 1")
+        let _ = wlL buf ("  " ++ ft ++ " = load i32, ptr " ++ fb ++ ", align 4")
+        let _ = wlL buf ("  " ++ isO ++ " = icmp eq i32 " ++ ft ++ ", 3")
+        let _ = wlL buf ("  " ++ a0 ++ " = and i1 " ++ isS ++ ", " ++ isL1)
+        let _ = wlL buf ("  " ++ a1 ++ " = and i1 " ++ a0 ++ ", " ++ isO)
+        let _ = wlL buf ("  br i1 " ++ a1 ++ ", label %ou_chk, label %fail")
+        let _ = wlL buf "ou_chk:"
+        let fop = gepByteOff buf tid fb 8
+        let uo = tmpName tid
+        let unn = tmpName tid
+        let _ = wlL buf ("  " ++ uo ++ " = load ptr, ptr " ++ fop ++ ", align " ++ abiPtrAlign abi)
+        let _ = wlL buf ("  " ++ unn ++ " = icmp ne ptr " ++ uo ++ ", null")
+        let _ = wlL buf ("  br i1 " ++ unn ++ ", label %ou_ok, label %fail")
+        let _ = wlL buf "ou_ok:"
+        let ukp = gepByteOff buf tid uo 8
+        let utp = gepByteOff buf tid uo 12
+        let uk = tmpName tid
+        let ut = tmpName tid
+        let okK = tmpName tid
+        let okT = tmpName tid
+        let okAll = tmpName tid
+        let _ = wlL buf ("  " ++ uk ++ " = load i32, ptr " ++ ukp ++ ", align 4")
+        let _ = wlL buf ("  " ++ ut ++ " = load i32, ptr " ++ utp ++ ", align 4")
+        let _ = wlL buf ("  " ++ okK ++ " = icmp eq i32 " ++ uk ++ ", 3")
+        let _ = wlL buf ("  " ++ okT ++ " = icmp ult i32 " ++ ut ++ ", " ++ @int.toString k)
+        let _ = wlL buf ("  " ++ okAll ++ " = and i1 " ++ okK ++ ", " ++ okT)
+        let _ = wlL buf ("  br i1 " ++ okAll ++ ", label %ou_store, label %fail")
+        let _ = wlL buf "ou_store:"
+        let tb = tmpName tid
+        let _ = wlL buf ("  " ++ tb ++ " = trunc i32 " ++ ut ++ " to i8")
+        let _ = wlL buf ("  store i8 " ++ tb ++ ", ptr %out, align 1")
+        wlL buf "  ret i32 1"
+      | @mir_facts.FlEnum _ ->
+        let isK = tmpName tid
+        let _ = wlL buf ("  " ++ isK ++ " = icmp eq i32 " ++ kind ++ ", 3")
+        let _ = wlL buf ("  br i1 " ++ isK ++ ", label %en_sw, label %fail")
+        let _ = wlL buf "en_sw:"
+        let caseBuf = @mutableBuffer.new ()
+        let bodyBuf = @mutableBuffer.new ()
+        let _ = emitUnboxEnumCases tid abi phys obj blen fb phys.variants 0 caseBuf bodyBuf
+        let _ = wlL buf ("  switch i32 " ++ tag ++ ", label %fail [ " ++ @mutableBuffer.toString caseBuf ++ "]")
+        wL buf (@mutableBuffer.toString bodyBuf)
+  let _ = wlL buf "fail:"
+  let _ = wlL buf "  ret i32 0"
+  wlL buf "}\n"
+
+fn emitUnboxSingleBox : MutableBuffer -> Ref -> LlvmTargetAbi -> String -> String -> String -> String -> Int -> Int -> Array @mir_facts.PhysField -> Unit with { Mut }
+fn emitUnboxSingleBox buf tid abi kind tag blen fb expKind expTag pfs =
+  let nf = @array.len pfs
+  let cK = tmpName tid
+  let cT = tmpName tid
+  let cL = tmpName tid
+  let a0 = tmpName tid
+  let a1 = tmpName tid
+  let _ = wlL buf ("  " ++ cK ++ " = icmp eq i32 " ++ kind ++ ", " ++ @int.toString expKind)
+  let _ = wlL buf ("  " ++ cT ++ " = icmp eq i32 " ++ tag ++ ", " ++ @int.toString expTag)
+  let _ = wlL buf ("  " ++ cL ++ " = icmp eq i32 " ++ blen ++ ", " ++ @int.toString nf)
+  let _ = wlL buf ("  " ++ a0 ++ " = and i1 " ++ cK ++ ", " ++ cT)
+  let _ = wlL buf ("  " ++ a1 ++ " = and i1 " ++ a0 ++ ", " ++ cL)
+  let _ = wlL buf ("  br i1 " ++ a1 ++ ", label %sb_ok, label %fail")
+  let _ = wlL buf "sb_ok:"
+  let _ = emitUnboxCheckScalarTags buf tid fb pfs 0 nf "fail"
+  let _ = emitUnboxStoreFields buf tid abi fb "%out" pfs 0 nf "fail"
+  wlL buf "  ret i32 1"
+
+fn emitUnboxEnumCases : Ref -> LlvmTargetAbi -> @mir_facts.PhysLayout -> String -> String -> String -> Array @mir_facts.PhysVariant -> Int -> MutableBuffer -> MutableBuffer -> Unit with { Mut }
+fn emitUnboxEnumCases tid abi phys obj blen fb vs i caseBuf bodyBuf =
+  if i < 0 || i >= @array.len vs then ()
+  else
+    let v = @array.at vs i
+    let lbl = "ue_v" ++ @int.toString v.tag
+    let okLbl = "ue_ok" ++ @int.toString v.tag
+    let _ = wL caseBuf ("i32 " ++ @int.toString v.tag ++ ", label %" ++ lbl ++ " ")
+    let _ = wlL bodyBuf (lbl ++ ":")
+    let _ =
+      if v.boxed then
+        let ro = tmpName tid
+        let _ = wlL bodyBuf ("  " ++ ro ++ " = call fastcc ptr @__tky_retain_obj(ptr noundef " ++ obj ++ ")")
+        let _ = wlL bodyBuf ("  store ptr " ++ ro ++ ", ptr %out, align " ++ abiPtrAlign abi)
+        let _ =
+          if phys.hasTag then
+            let tp = gepByteOff bodyBuf tid "%out" phys.tagOffset
+            wlL bodyBuf ("  store i8 " ++ @int.toString v.tag ++ ", ptr " ++ tp ++ ", align 1")
+          else ()
+        wlL bodyBuf "  ret i32 1"
+      else
+        let nf = @array.len v.fields
+        let cL = tmpName tid
+        let _ = wlL bodyBuf ("  " ++ cL ++ " = icmp eq i32 " ++ blen ++ ", " ++ @int.toString nf)
+        let _ = wlL bodyBuf ("  br i1 " ++ cL ++ ", label %" ++ okLbl ++ ", label %fail")
+        let _ = wlL bodyBuf (okLbl ++ ":")
+        let _ = emitUnboxCheckScalarTags bodyBuf tid fb v.fields 0 nf "fail"
+        let _ = emitUnboxStoreFields bodyBuf tid abi fb "%out" v.fields 0 nf "fail"
+        let _ =
+          if phys.hasTag then
+            let tp = gepByteOff bodyBuf tid "%out" phys.tagOffset
+            wlL bodyBuf ("  store i8 " ++ @int.toString v.tag ++ ", ptr " ++ tp ++ ", align 1")
+          else ()
+        wlL bodyBuf "  ret i32 1"
+    emitUnboxEnumCases tid abi phys obj blen fb vs (i + 1) caseBuf bodyBuf
+
+fn emitEqFieldsLoop : MutableBuffer -> MutableBuffer -> Ref -> LlvmTargetAbi -> String -> String -> Array @mir_facts.PhysField -> Int -> Unit with { Mut }
+fn emitEqFieldsLoop allocaBuf buf tid abi aPtr bPtr pfs i =
+  if i < 0 || i >= @array.len pfs then ()
+  else
+    let f = @array.at pfs i
+    let _ =
+      match f.kind with
+        | @mir_facts.FfUnit -> ()
+        | @mir_facts.FfNested sub ->
+          let pa = gepByteOff buf tid aPtr f.offset
+          let pb = gepByteOff buf tid bPtr f.offset
+          let r = tmpName tid
+          let c = tmpName tid
+          let okLbl = "eq_ok_" ++ @int.toString (@ref.get tid)
+          let _ = @ref.set tid (@ref.get tid + 1)
+          let _ = wlL buf ("  " ++ r ++ " = call i32 @__tky_aos_eq_" ++ @mir_facts.layoutSymSuffix sub ++ "(ptr noundef " ++ pa ++ ", ptr noundef " ++ pb ++ ")")
+          let _ = wlL buf ("  " ++ c ++ " = icmp ne i32 " ++ r ++ ", 0")
+          let _ = wlL buf ("  br i1 " ++ c ++ ", label %" ++ okLbl ++ ", label %neq")
+          wlL buf (okLbl ++ ":")
+        | @mir_facts.FfObj ->
+          let pa = gepByteOff buf tid aPtr f.offset
+          let pb = gepByteOff buf tid bPtr f.offset
+          let oa = tmpName tid
+          let ob = tmpName tid
+          let r = tmpName tid
+          let okLbl = "eq_ok_" ++ @int.toString (@ref.get tid)
+          let _ = @ref.set tid (@ref.get tid + 1)
+          let _ = wlL buf ("  " ++ oa ++ " = load ptr, ptr " ++ pa ++ ", align " ++ @int.toString f.align)
+          let _ = wlL buf ("  " ++ ob ++ " = load ptr, ptr " ++ pb ++ ", align " ++ @int.toString f.align)
+          let pka = emitPackObjInto buf tid oa
+          let pkb = emitPackObjInto buf tid ob
+          let caa = emitValToCArgInBuf allocaBuf buf tid abi pka
+          let cab = emitValToCArgInBuf allocaBuf buf tid abi pkb
+          let _ = wlL buf ("  " ++ r ++ " = call " ++ abiBoolRetAttr abi ++ " @tky_val_eq(" ++ caa ++ ", " ++ cab ++ ")")
+          let _ = wlL buf ("  br i1 " ++ r ++ ", label %" ++ okLbl ++ ", label %neq")
+          wlL buf (okLbl ++ ":")
+        | @mir_facts.FfF64 ->
+          let pa = gepByteOff buf tid aPtr f.offset
+          let pb = gepByteOff buf tid bPtr f.offset
+          let va = tmpName tid
+          let vb = tmpName tid
+          let c = tmpName tid
+          let okLbl = "eq_ok_" ++ @int.toString (@ref.get tid)
+          let _ = @ref.set tid (@ref.get tid + 1)
+          let _ = wlL buf ("  " ++ va ++ " = load double, ptr " ++ pa ++ ", align 8")
+          let _ = wlL buf ("  " ++ vb ++ " = load double, ptr " ++ pb ++ ", align 8")
+          let _ = wlL buf ("  " ++ c ++ " = fcmp oeq double " ++ va ++ ", " ++ vb)
+          let _ = wlL buf ("  br i1 " ++ c ++ ", label %" ++ okLbl ++ ", label %neq")
+          wlL buf (okLbl ++ ":")
+        | @mir_facts.FfF32 ->
+          let pa = gepByteOff buf tid aPtr f.offset
+          let pb = gepByteOff buf tid bPtr f.offset
+          let va = tmpName tid
+          let vb = tmpName tid
+          let c = tmpName tid
+          let okLbl = "eq_ok_" ++ @int.toString (@ref.get tid)
+          let _ = @ref.set tid (@ref.get tid + 1)
+          let _ = wlL buf ("  " ++ va ++ " = load float, ptr " ++ pa ++ ", align 4")
+          let _ = wlL buf ("  " ++ vb ++ " = load float, ptr " ++ pb ++ ", align 4")
+          let _ = wlL buf ("  " ++ c ++ " = fcmp oeq float " ++ va ++ ", " ++ vb)
+          let _ = wlL buf ("  br i1 " ++ c ++ ", label %" ++ okLbl ++ ", label %neq")
+          wlL buf (okLbl ++ ":")
+        | _ ->
+          let llTy = flatFieldLlvmTy abi f.kind
+          let pa = gepByteOff buf tid aPtr f.offset
+          let pb = gepByteOff buf tid bPtr f.offset
+          let va = tmpName tid
+          let vb = tmpName tid
+          let c = tmpName tid
+          let okLbl = "eq_ok_" ++ @int.toString (@ref.get tid)
+          let _ = @ref.set tid (@ref.get tid + 1)
+          let _ = wlL buf ("  " ++ va ++ " = load " ++ llTy ++ ", ptr " ++ pa ++ ", align " ++ @int.toString f.align)
+          let _ = wlL buf ("  " ++ vb ++ " = load " ++ llTy ++ ", ptr " ++ pb ++ ", align " ++ @int.toString f.align)
+          let _ = wlL buf ("  " ++ c ++ " = icmp eq " ++ llTy ++ " " ++ va ++ ", " ++ vb)
+          let _ = wlL buf ("  br i1 " ++ c ++ ", label %" ++ okLbl ++ ", label %neq")
+          wlL buf (okLbl ++ ":")
+    emitEqFieldsLoop allocaBuf buf tid abi aPtr bPtr pfs (i + 1)
+
+fn emitAosEqFn : MutableBuffer -> LlvmTargetAbi -> String -> String -> @mir_facts.PhysLayout -> Unit with { Mut }
+fn emitAosEqFn buf abi lnk sym phys =
+  let tid = @ref.new 0
+  let allocaBuf = @mutableBuffer.new ()
+  let fnBody = @mutableBuffer.new ()
+  let _ = wlL buf ("define " ++ lnk ++ " i32 @__tky_aos_eq_" ++ sym ++ "(ptr noundef %a, ptr noundef %b) nounwind {")
+  let _ = wlL buf "entry:"
+  let _ =
+    match phys.kind with
+      | @mir_facts.FlRecord -> emitEqFieldsLoop allocaBuf fnBody tid abi "%a" "%b" phys.recFields 0
+      | @mir_facts.FlTuple -> emitEqFieldsLoop allocaBuf fnBody tid abi "%a" "%b" phys.recFields 0
+      | @mir_facts.FlOptBool _ _ ->
+        let va = tmpName tid
+        let vb = tmpName tid
+        let c = tmpName tid
+        let _ = wlL fnBody ("  " ++ va ++ " = load i8, ptr %a, align 1")
+        let _ = wlL fnBody ("  " ++ vb ++ " = load i8, ptr %b, align 1")
+        let _ = wlL fnBody ("  " ++ c ++ " = icmp eq i8 " ++ va ++ ", " ++ vb)
+        wlL fnBody ("  br i1 " ++ c ++ ", label %eq_yes, label %neq")
+      | @mir_facts.FlOptUnitEnum _ _ _ ->
+        let va = tmpName tid
+        let vb = tmpName tid
+        let c = tmpName tid
+        let _ = wlL fnBody ("  " ++ va ++ " = load i8, ptr %a, align 1")
+        let _ = wlL fnBody ("  " ++ vb ++ " = load i8, ptr %b, align 1")
+        let _ = wlL fnBody ("  " ++ c ++ " = icmp eq i8 " ++ va ++ ", " ++ vb)
+        wlL fnBody ("  br i1 " ++ c ++ ", label %eq_yes, label %neq")
+      | @mir_facts.FlOptObj _ _ ->
+        let oa = tmpName tid
+        let ob = tmpName tid
+        let na = tmpName tid
+        let nb = tmpName tid
+        let bnull = tmpName tid
+        let onenull = tmpName tid
+        let _ = wlL fnBody ("  " ++ oa ++ " = load ptr, ptr %a, align " ++ @int.toString phys.elemAlign)
+        let _ = wlL fnBody ("  " ++ ob ++ " = load ptr, ptr %b, align " ++ @int.toString phys.elemAlign)
+        let _ = wlL fnBody ("  " ++ na ++ " = icmp eq ptr " ++ oa ++ ", null")
+        let _ = wlL fnBody ("  " ++ nb ++ " = icmp eq ptr " ++ ob ++ ", null")
+        let _ = wlL fnBody ("  " ++ bnull ++ " = and i1 " ++ na ++ ", " ++ nb)
+        let _ = wlL fnBody ("  br i1 " ++ bnull ++ ", label %eq_yes, label %opt_chk2")
+        let _ = wlL fnBody "opt_chk2:"
+        let _ = wlL fnBody ("  " ++ onenull ++ " = or i1 " ++ na ++ ", " ++ nb)
+        let _ = wlL fnBody ("  br i1 " ++ onenull ++ ", label %neq, label %opt_val_eq")
+        let _ = wlL fnBody "opt_val_eq:"
+        let pka = emitPackObjInto fnBody tid oa
+        let pkb = emitPackObjInto fnBody tid ob
+        let caa = emitValToCArgInBuf allocaBuf fnBody tid abi pka
+        let cab = emitValToCArgInBuf allocaBuf fnBody tid abi pkb
+        let r = tmpName tid
+        let _ = wlL fnBody ("  " ++ r ++ " = call " ++ abiBoolRetAttr abi ++ " @tky_val_eq(" ++ caa ++ ", " ++ cab ++ ")")
+        wlL fnBody ("  br i1 " ++ r ++ ", label %eq_yes, label %neq")
+      | @mir_facts.FlEnum _ ->
+        if @array.len phys.variants == 1 then
+          let v0 = @array.at phys.variants 0
+          if v0.boxed then
+            let oa = tmpName tid
+            let ob = tmpName tid
+            let _ = wlL fnBody ("  " ++ oa ++ " = load ptr, ptr %a, align " ++ abiPtrAlign abi)
+            let _ = wlL fnBody ("  " ++ ob ++ " = load ptr, ptr %b, align " ++ abiPtrAlign abi)
+            let pka = emitPackObjInto fnBody tid oa
+            let pkb = emitPackObjInto fnBody tid ob
+            let caa = emitValToCArgInBuf allocaBuf fnBody tid abi pka
+            let cab = emitValToCArgInBuf allocaBuf fnBody tid abi pkb
+            let r = tmpName tid
+            let _ = wlL fnBody ("  " ++ r ++ " = call " ++ abiBoolRetAttr abi ++ " @tky_val_eq(" ++ caa ++ ", " ++ cab ++ ")")
+            wlL fnBody ("  br i1 " ++ r ++ ", label %eq_yes, label %neq")
+          else emitEqFieldsLoop allocaBuf fnBody tid abi "%a" "%b" v0.fields 0
+        else
+          let taP = gepByteOff fnBody tid "%a" phys.tagOffset
+          let tbP = gepByteOff fnBody tid "%b" phys.tagOffset
+          let ta = tmpName tid
+          let tb = tmpName tid
+          let tEq = tmpName tid
+          let _ = wlL fnBody ("  " ++ ta ++ " = load i8, ptr " ++ taP ++ ", align 1")
+          let _ = wlL fnBody ("  " ++ tb ++ " = load i8, ptr " ++ tbP ++ ", align 1")
+          let _ = wlL fnBody ("  " ++ tEq ++ " = icmp eq i8 " ++ ta ++ ", " ++ tb)
+          let _ = wlL fnBody ("  br i1 " ++ tEq ++ ", label %en_sw, label %neq")
+          let _ = wlL fnBody "en_sw:"
+          let caseBuf = @mutableBuffer.new ()
+          let bodyBuf = @mutableBuffer.new ()
+          let _ = emitEqEnumCases allocaBuf tid abi phys.variants 0 caseBuf bodyBuf
+          let _ = wlL fnBody ("  switch i8 " ++ ta ++ ", label %neq [ " ++ @mutableBuffer.toString caseBuf ++ "]")
+          wL fnBody (@mutableBuffer.toString bodyBuf)
+  let _ = wL buf (@mutableBuffer.toString allocaBuf)
+  let _ = wL buf (@mutableBuffer.toString fnBody)
+  let _ = wlL buf "  br label %eq_yes"
+  let _ = wlL buf "eq_yes:"
+  let _ = wlL buf "  ret i32 1"
+  let _ = wlL buf "neq:"
+  let _ = wlL buf "  ret i32 0"
+  wlL buf "}\n"
+
+fn emitEqEnumCases : MutableBuffer -> Ref -> LlvmTargetAbi -> Array @mir_facts.PhysVariant -> Int -> MutableBuffer -> MutableBuffer -> Unit with { Mut }
+fn emitEqEnumCases allocaBuf tid abi vs i caseBuf bodyBuf =
+  if i < 0 || i >= @array.len vs then ()
+  else
+    let v = @array.at vs i
+    let lbl = "eq_v" ++ @int.toString v.tag
+    let _ = wL caseBuf ("i8 " ++ @int.toString v.tag ++ ", label %" ++ lbl ++ " ")
+    let _ = wlL bodyBuf (lbl ++ ":")
+    let _ =
+      if v.boxed then
+        let oa = tmpName tid
+        let ob = tmpName tid
+        let _ = wlL bodyBuf ("  " ++ oa ++ " = load ptr, ptr %a, align " ++ abiPtrAlign abi)
+        let _ = wlL bodyBuf ("  " ++ ob ++ " = load ptr, ptr %b, align " ++ abiPtrAlign abi)
+        let pka = emitPackObjInto bodyBuf tid oa
+        let pkb = emitPackObjInto bodyBuf tid ob
+        let caa = emitValToCArgInBuf allocaBuf bodyBuf tid abi pka
+        let cab = emitValToCArgInBuf allocaBuf bodyBuf tid abi pkb
+        let r = tmpName tid
+        let _ = wlL bodyBuf ("  " ++ r ++ " = call " ++ abiBoolRetAttr abi ++ " @tky_val_eq(" ++ caa ++ ", " ++ cab ++ ")")
+        wlL bodyBuf ("  br i1 " ++ r ++ ", label %eq_yes, label %neq")
+      else
+        let _ = emitEqFieldsLoop allocaBuf bodyBuf tid abi "%a" "%b" v.fields 0
+        wlL bodyBuf "  br label %eq_yes"
+    emitEqEnumCases allocaBuf tid abi vs (i + 1) caseBuf bodyBuf
+
+fn emitAosDescMatchCheck : MutableBuffer -> Ref -> LlvmTargetAbi -> String -> String -> String -> String -> Unit with { Mut }
+fn emitAosDescMatchCheck buf tid abi obj sym okLbl slowLbl =
+  let tp = gepByteOff buf tid obj 12
+  let lay = tmpName tid
+  let isAos = tmpName tid
+  let dpChk = "dc_chk_" ++ @int.toString (@ref.get tid)
+  let _ = @ref.set tid (@ref.get tid + 1)
+  let _ = wlL buf ("  " ++ lay ++ " = load i32, ptr " ++ tp ++ ", align 4, !tbaa !6")
+  let _ = wlL buf ("  " ++ isAos ++ " = icmp eq i32 " ++ lay ++ ", 12")
+  let _ = wlL buf ("  br i1 " ++ isAos ++ ", label %" ++ dpChk ++ ", label %" ++ slowLbl ++ ", !prof !2")
+  let _ = wlL buf (dpChk ++ ":")
+  let mp = gepByteOff buf tid obj (-8)
+  let md = tmpName tid
+  let want = tmpName tid
+  let want64 =
+    if isWasm32Abi abi then
+      let w32 = tmpName tid
+      let _ = wlL buf ("  " ++ w32 ++ " = ptrtoint ptr @__tky_aos_desc_" ++ sym ++ " to i32")
+      let _ = wlL buf ("  " ++ want ++ " = zext i32 " ++ w32 ++ " to i64")
+      want
+    else
+      let _ = wlL buf ("  " ++ want ++ " = ptrtoint ptr @__tky_aos_desc_" ++ sym ++ " to i64")
+      want
+  let dm = tmpName tid
+  let _ = wlL buf ("  " ++ md ++ " = load i64, ptr " ++ mp ++ ", align 8, !tbaa !6")
+  let _ = wlL buf ("  " ++ dm ++ " = icmp eq i64 " ++ md ++ ", " ++ want64)
+  wlL buf ("  br i1 " ++ dm ++ ", label %" ++ okLbl ++ ", label %" ++ slowLbl ++ ", !prof !2")
+
+fn emitAosArrayFastHelpers : MutableBuffer -> LlvmEmitOpts -> LlvmTargetAbi -> String -> String -> @mir_facts.PhysLayout -> Unit with { Mut }
+fn emitAosArrayFastHelpers buf opts abi lnk sym phys =
+  let llTy = flatLayoutLlvmTy abi phys.key
+  let al = @int.toString phys.elemAlign
+  let szTy = abiSizeTy abi
+  let pal = abiPtrAlign abi
+  let capOff = abiVecCapOffset abi
+  let dataOff = abiVecDataOffset abi
+  let hasRc = phys.rcFieldCount > 0
+  let descSym = "@__tky_aos_desc_" ++ sym
+  let hotA = helperAttrsL opts true
+  let coldA = "noinline cold nounwind"
+  let p2 = if opts.optSize then "" else ", !prof !2"
+  -- 1. SSA value retain/release (only for RC layouts)
+  let _ =
+    if hasRc then
+      let _ = wlL buf ("define " ++ lnk ++ " fastcc " ++ llTy ++ " @__tky_aos_val_retain_" ++ sym ++ "(" ++ llTy ++ " %v) local_unnamed_addr " ++ hotA ++ " {")
+      let _ = wlL buf "entry:"
+      let _ = wlL buf ("  %s = alloca " ++ llTy ++ ", align " ++ al)
+      let _ = wlL buf ("  store " ++ llTy ++ " %v, ptr %s, align " ++ al)
+      let _ = wlL buf ("  call void @__tky_aos_retain_" ++ sym ++ "(ptr noundef %s)")
+      let _ = wlL buf ("  ret " ++ llTy ++ " %v\n}\n")
+      let _ = wlL buf ("define " ++ lnk ++ " fastcc void @__tky_aos_val_release_" ++ sym ++ "(" ++ llTy ++ " %v) local_unnamed_addr " ++ hotA ++ " {")
+      let _ = wlL buf "entry:"
+      let _ = wlL buf ("  %s = alloca " ++ llTy ++ ", align " ++ al)
+      let _ = wlL buf ("  store " ++ llTy ++ " %v, ptr %s, align " ++ al)
+      let _ = wlL buf ("  call void @__tky_aos_drop_" ++ sym ++ "(ptr noundef %s)")
+      wlL buf "  ret void\n}\n"
+    else ()
+  -- 1b. Cold noinline slow-path wrappers (isolate alloca off hot inlinehint paths)
+  let _ = wlL buf ("define " ++ lnk ++ " fastcc " ++ llTy ++ " @__tky_vec_get_aos_cold_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx) local_unnamed_addr " ++ coldA ++ " {")
+  let _ = wlL buf ("entry:\n  %out = alloca " ++ llTy ++ ", align " ++ al ++ "\n  store " ++ llTy ++ " " ++ flatLayoutZero phys.key ++ ", ptr %out, align " ++ al ++ "\n  %ok = call i32 @tky_vec_get_aos_slow_obj(ptr noundef %obj, i64 noundef %idx, ptr noundef %out, ptr noundef " ++ descSym ++ ")\n  %sv = load " ++ llTy ++ ", ptr %out, align " ++ al ++ "\n  ret " ++ llTy ++ " %sv\n}\n")
+  let _ = wlL buf ("define " ++ lnk ++ " fastcc " ++ llTy ++ " @__tky_vec_get_or_aos_cold_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx, " ++ llTy ++ " %def) local_unnamed_addr " ++ coldA ++ " {")
+  let _ = wlL buf ("entry:\n  %out = alloca " ++ llTy ++ ", align " ++ al ++ "\n  store " ++ llTy ++ " " ++ flatLayoutZero phys.key ++ ", ptr %out, align " ++ al ++ "\n  %ok = call i32 @tky_vec_get_aos_slow_obj(ptr noundef %obj, i64 noundef %idx, ptr noundef %out, ptr noundef " ++ descSym ++ ")\n  %okb = icmp ne i32 %ok, 0\n  br i1 %okb, label %slow_ok, label %ret_def")
+  let _ = wlL buf ("slow_ok:\n  %sv = load " ++ llTy ++ ", ptr %out, align " ++ al ++ "\n  ret " ++ llTy ++ " %sv")
+  let _ = if hasRc then wlL buf ("ret_def:\n  %rd = call fastcc " ++ llTy ++ " @__tky_aos_val_retain_" ++ sym ++ "(" ++ llTy ++ " %def)\n  ret " ++ llTy ++ " %rd\n}\n") else wlL buf ("ret_def:\n  ret " ++ llTy ++ " %def\n}\n")
+  let _ = wlL buf ("define " ++ lnk ++ " fastcc void @__tky_mut_array_set_aos_cold_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx, " ++ llTy ++ " %val) local_unnamed_addr " ++ coldA ++ " {")
+  let _ = wlL buf ("entry:\n  %tmp = alloca " ++ llTy ++ ", align " ++ al ++ "\n  store " ++ llTy ++ " %val, ptr %tmp, align " ++ al ++ "\n  call void @tky_mut_array_set_aos_slow(ptr noundef %obj, i64 noundef %idx, ptr noundef %tmp, ptr noundef " ++ descSym ++ ")\n  ret void\n}\n")
+  let _ = wlL buf ("define " ++ lnk ++ " fastcc void @__tky_mut_array_push_aos_cold_" ++ sym ++ "(ptr noundef %obj, " ++ llTy ++ " %val) local_unnamed_addr " ++ coldA ++ " {")
+  let _ = wlL buf ("entry:\n  %tmp = alloca " ++ llTy ++ ", align " ++ al ++ "\n  store " ++ llTy ++ " %val, ptr %tmp, align " ++ al ++ "\n  call void @tky_mut_array_push_aos_slow(ptr noundef %obj, ptr noundef %tmp, ptr noundef " ++ descSym ++ ")\n  ret void\n}\n")
+  -- 2. get_unchecked
+  let t1 = @ref.new 0
+  let _ = wlL buf ("define " ++ lnk ++ " fastcc " ++ llTy ++ " @__tky_vec_get_aos_unchecked_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx) local_unnamed_addr " ++ hotA ++ " {")
+  let _ = wlL buf "entry:"
+  let _ = emitAosDescMatchCheck buf t1 abi "%obj" sym "fast" "slow"
+  let _ = wlL buf "fast:"
+  let _ = wlL buf ("  %dp = getelementptr inbounds i8, ptr %obj, i64 " ++ dataOff)
+  let _ = wlL buf ("  %d = load ptr, ptr %dp, align " ++ pal ++ ", !tbaa !6")
+  let _ = wlL buf ("  %ep = getelementptr inbounds " ++ llTy ++ ", ptr %d, i64 %idx")
+  let _ = wlL buf ("  %v = load " ++ llTy ++ ", ptr %ep, align " ++ al ++ ", !tbaa !7")
+  let _ = if hasRc then wlL buf ("  call void @__tky_aos_retain_" ++ sym ++ "(ptr noundef %ep)") else ()
+  let _ = wlL buf ("  ret " ++ llTy ++ " %v")
+  let _ = wlL buf ("slow:\n  %sv = tail call fastcc " ++ llTy ++ " @__tky_vec_get_aos_cold_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx) cold\n  ret " ++ llTy ++ " %sv\n}\n")
+  -- 3. unsafe_get
+  let t2 = @ref.new 0
+  let _ = wlL buf ("define " ++ lnk ++ " fastcc " ++ llTy ++ " @__tky_vec_unsafe_get_aos_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx) local_unnamed_addr " ++ hotA ++ " {")
+  let _ = wlL buf ("entry:\n  %nn = icmp ne ptr %obj, null\n  br i1 %nn, label %chk_b, label %trap0" ++ p2)
+  let _ = wlL buf "chk_b:"
+  let _ = wlL buf "  %lp = getelementptr inbounds i8, ptr %obj, i64 24"
+  let _ = wlL buf ("  %lr = load " ++ szTy ++ ", ptr %lp, align " ++ pal ++ ", !tbaa !6")
+  let _ = if szTy == "i64" then wlL buf "  %l = add i64 %lr, 0" else wlL buf "  %l = zext i32 %lr to i64"
+  let _ = wlL buf ("  %inb = icmp ult i64 %idx, %l\n  br i1 %inb, label %ok_b, label %trap_l" ++ p2)
+  let _ = wlL buf "ok_b:"
+  let _ = emitAosDescMatchCheck buf t2 abi "%obj" sym "fast" "slow"
+  let _ = wlL buf "fast:"
+  let _ = wlL buf ("  %dp = getelementptr inbounds i8, ptr %obj, i64 " ++ dataOff)
+  let _ = wlL buf ("  %d = load ptr, ptr %dp, align " ++ pal ++ ", !tbaa !6")
+  let _ = wlL buf ("  %ep = getelementptr inbounds " ++ llTy ++ ", ptr %d, i64 %idx")
+  let _ = wlL buf ("  %v = load " ++ llTy ++ ", ptr %ep, align " ++ al ++ ", !tbaa !7")
+  let _ = if hasRc then wlL buf ("  call void @__tky_aos_retain_" ++ sym ++ "(ptr noundef %ep)") else ()
+  let _ = wlL buf ("  ret " ++ llTy ++ " %v")
+  let _ = wlL buf ("slow:\n  %sv = tail call fastcc " ++ llTy ++ " @__tky_vec_get_aos_cold_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx) cold\n  ret " ++ llTy ++ " %sv")
+  let _ = wlL buf "trap0:\n  call void @tky_bounds_trap(ptr noundef null, i64 noundef %idx, i64 noundef 0) cold noreturn\n  unreachable"
+  let _ = wlL buf "trap_l:\n  call void @tky_bounds_trap(ptr noundef null, i64 noundef %idx, i64 noundef %l) cold noreturn\n  unreachable\n}\n"
+  -- 4. get_or
+  let t3 = @ref.new 0
+  let _ = wlL buf ("define " ++ lnk ++ " fastcc " ++ llTy ++ " @__tky_vec_get_or_aos_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx, " ++ llTy ++ " %def) local_unnamed_addr " ++ hotA ++ " {")
+  let _ = wlL buf ("entry:\n  %nn = icmp ne ptr %obj, null\n  br i1 %nn, label %chk_b, label %ret_def" ++ p2)
+  let _ = wlL buf "chk_b:"
+  let _ = wlL buf "  %lp = getelementptr inbounds i8, ptr %obj, i64 24"
+  let _ = wlL buf ("  %lr = load " ++ szTy ++ ", ptr %lp, align " ++ pal ++ ", !tbaa !6")
+  let _ = if szTy == "i64" then wlL buf "  %l = add i64 %lr, 0" else wlL buf "  %l = zext i32 %lr to i64"
+  let _ = wlL buf ("  %inb = icmp ult i64 %idx, %l\n  br i1 %inb, label %ok_b, label %ret_def" ++ p2)
+  let _ = wlL buf "ok_b:"
+  let _ = emitAosDescMatchCheck buf t3 abi "%obj" sym "fast" "slow"
+  let _ = wlL buf "fast:"
+  let _ = wlL buf ("  %dp = getelementptr inbounds i8, ptr %obj, i64 " ++ dataOff)
+  let _ = wlL buf ("  %d = load ptr, ptr %dp, align " ++ pal ++ ", !tbaa !6")
+  let _ = wlL buf ("  %ep = getelementptr inbounds " ++ llTy ++ ", ptr %d, i64 %idx")
+  let _ = wlL buf ("  %v = load " ++ llTy ++ ", ptr %ep, align " ++ al ++ ", !tbaa !7")
+  let _ = if hasRc then wlL buf ("  call void @__tky_aos_retain_" ++ sym ++ "(ptr noundef %ep)") else ()
+  let _ = wlL buf ("  ret " ++ llTy ++ " %v")
+  let _ = wlL buf ("slow:\n  %sv = tail call fastcc " ++ llTy ++ " @__tky_vec_get_or_aos_cold_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx, " ++ llTy ++ " %def) cold\n  ret " ++ llTy ++ " %sv")
+  let _ = if hasRc then wlL buf ("ret_def:\n  %rd = call fastcc " ++ llTy ++ " @__tky_aos_val_retain_" ++ sym ++ "(" ++ llTy ++ " %def)\n  ret " ++ llTy ++ " %rd\n}\n") else wlL buf ("ret_def:\n  ret " ++ llTy ++ " %def\n}\n")
+  -- 5. get_opt
+  let _ = wlL buf ("define " ++ lnk ++ " fastcc [2 x i64] @__tky_vec_get_aos_opt_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx, i32 noundef %expk) local_unnamed_addr " ++ hotA ++ " {")
+  let _ = wlL buf ("entry:\n  %out = alloca " ++ llTy ++ ", align " ++ al ++ "\n  %bv = alloca [2 x i64], align 8\n  %nn = icmp ne ptr %obj, null\n  br i1 %nn, label %chk_b, label %none_b" ++ p2)
+  let _ = wlL buf "chk_b:\n  %kp = getelementptr inbounds i8, ptr %obj, i64 8\n  %kv = load i32, ptr %kp, align 4\n  %kok = icmp eq i32 %kv, %expk\n  %lp = getelementptr inbounds i8, ptr %obj, i64 24"
+  let _ = wlL buf ("  %lr = load " ++ szTy ++ ", ptr %lp, align " ++ pal)
+  let _ = if szTy == "i64" then wlL buf "  %l = add i64 %lr, 0" else wlL buf "  %l = zext i32 %lr to i64"
+  let _ = wlL buf ("  %lt = icmp ult i64 %idx, %l\n  %inb = and i1 %kok, %lt\n  br i1 %inb, label %some_b, label %none_b" ++ p2)
+  let _ = wlL buf ("some_b:\n  %ok = call i32 @tky_vec_get_aos_slow_obj(ptr noundef %obj, i64 noundef %idx, ptr noundef %out, ptr noundef " ++ descSym ++ ")\n  %okb = icmp ne i32 %ok, 0\n  br i1 %okb, label %box_b, label %none_b")
+  let _ = wlL buf ("box_b:\n  call void @__tky_aos_box_" ++ sym ++ "(ptr noundef %out, ptr noundef %bv)")
+  let _ = if hasRc then wlL buf ("  call void @__tky_aos_drop_" ++ sym ++ "(ptr noundef %out)") else ()
+  let _ = wlL buf "  %so = call ptr @tky_box_new_obj(i32 noundef 3, i32 noundef 1, i32 noundef 1, ptr noundef %bv)\n  %bl = load [2 x i64], ptr %bv, align 8\n  call fastcc void @__tky_release([2 x i64] %bl)\n  %soi = ptrtoint ptr %so to i64\n  %sr = insertvalue [2 x i64] [ i64 3, i64 0 ], i64 %soi, 1\n  ret [2 x i64] %sr"
+  let _ = wlL buf "none_b:\n  %no = call ptr @tky_adt_unit_obj(i32 noundef 0)\n  %noi = ptrtoint ptr %no to i64\n  %nr = insertvalue [2 x i64] [ i64 3, i64 0 ], i64 %noi, 1\n  ret [2 x i64] %nr\n}\n"
+  -- 6. mut_array_set_unchecked (zero alloca on POD hot path!)
+  let t4 = @ref.new 0
+  let _ = wlL buf ("define " ++ lnk ++ " fastcc void @__tky_mut_array_set_aos_unchecked_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx, " ++ llTy ++ " %val) local_unnamed_addr " ++ hotA ++ " {")
+  let _ = wlL buf "entry:"
+  let _ = emitAosDescMatchCheck buf t4 abi "%obj" sym "chk_sh" "slow"
+  let _ = wlL buf "chk_sh:"
+  let _ =
+    if hasRc then
+      let _ = wlL buf "  %shp = getelementptr inbounds i8, ptr %obj, i64 -16\n  %sh = load i8, ptr %shp, align 1, !tbaa !6\n  %isl = icmp eq i8 %sh, 0"
+      wlL buf ("  br i1 %isl, label %fast, label %slow" ++ p2)
+    else wlL buf "  br label %fast"
+  let _ = wlL buf "fast:"
+  let _ = wlL buf ("  %dp = getelementptr inbounds i8, ptr %obj, i64 " ++ dataOff)
+  let _ = wlL buf ("  %d = load ptr, ptr %dp, align " ++ pal ++ ", !tbaa !6")
+  let _ = wlL buf ("  %ep = getelementptr inbounds " ++ llTy ++ ", ptr %d, i64 %idx")
+  let _ =
+    if hasRc then
+      let _ = wlL buf ("  %rv = call fastcc " ++ llTy ++ " @__tky_aos_val_retain_" ++ sym ++ "(" ++ llTy ++ " %val)")
+      let _ = wlL buf ("  call void @__tky_aos_drop_" ++ sym ++ "(ptr noundef %ep)")
+      wlL buf ("  store " ++ llTy ++ " %rv, ptr %ep, align " ++ al ++ ", !tbaa !7")
+    else
+      wlL buf ("  store " ++ llTy ++ " %val, ptr %ep, align " ++ al ++ ", !tbaa !7")
+  let _ = wlL buf "  ret void"
+  let _ = wlL buf ("slow:\n  tail call fastcc void @__tky_mut_array_set_aos_cold_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx, " ++ llTy ++ " %val) cold\n  ret void\n}\n")
+  -- 7. mut_array_unsafe_set / set_void / set_opt
+  let _ = wlL buf ("define " ++ lnk ++ " fastcc void @__tky_mut_array_unsafe_set_aos_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx, " ++ llTy ++ " %val) local_unnamed_addr " ++ hotA ++ " {")
+  let _ = wlL buf ("entry:\n  %nn = icmp ne ptr %obj, null\n  br i1 %nn, label %chk_b, label %trap0" ++ p2)
+  let _ = wlL buf "chk_b:\n  %lp = getelementptr inbounds i8, ptr %obj, i64 24"
+  let _ = wlL buf ("  %lr = load " ++ szTy ++ ", ptr %lp, align " ++ pal ++ ", !tbaa !6")
+  let _ = if szTy == "i64" then wlL buf "  %l = add i64 %lr, 0" else wlL buf "  %l = zext i32 %lr to i64"
+  let _ = wlL buf ("  %inb = icmp ult i64 %idx, %l\n  br i1 %inb, label %ok_b, label %trap_l" ++ p2)
+  let _ = wlL buf ("ok_b:\n  tail call fastcc void @__tky_mut_array_set_aos_unchecked_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx, " ++ llTy ++ " %val)\n  ret void")
+  let _ = wlL buf "trap0:\n  call void @tky_bounds_trap(ptr noundef null, i64 noundef %idx, i64 noundef 0) cold noreturn\n  unreachable"
+  let _ = wlL buf "trap_l:\n  call void @tky_bounds_trap(ptr noundef null, i64 noundef %idx, i64 noundef %l) cold noreturn\n  unreachable\n}\n"
+  let _ = wlL buf ("define " ++ lnk ++ " fastcc void @__tky_mut_array_set_void_aos_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx, " ++ llTy ++ " %val) local_unnamed_addr " ++ hotA ++ " {")
+  let _ = wlL buf ("entry:\n  %nn = icmp ne ptr %obj, null\n  br i1 %nn, label %chk_b, label %done" ++ p2)
+  let _ = wlL buf "chk_b:\n  %lp = getelementptr inbounds i8, ptr %obj, i64 24"
+  let _ = wlL buf ("  %lr = load " ++ szTy ++ ", ptr %lp, align " ++ pal ++ ", !tbaa !6")
+  let _ = if szTy == "i64" then wlL buf "  %l = add i64 %lr, 0" else wlL buf "  %l = zext i32 %lr to i64"
+  let _ = wlL buf ("  %inb = icmp ult i64 %idx, %l\n  br i1 %inb, label %ok_b, label %done" ++ p2)
+  let _ = wlL buf ("ok_b:\n  tail call fastcc void @__tky_mut_array_set_aos_unchecked_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx, " ++ llTy ++ " %val)\n  ret void\ndone:\n  ret void\n}\n")
+  let _ = wlL buf ("define " ++ lnk ++ " fastcc [2 x i64] @__tky_mut_array_set_opt_aos_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx, " ++ llTy ++ " %val) local_unnamed_addr " ++ hotA ++ " {")
+  let _ = wlL buf ("entry:\n  %uv = alloca [2 x i64], align 8\n  %nn = icmp ne ptr %obj, null\n  br i1 %nn, label %chk_b, label %none_b" ++ p2)
+  let _ = wlL buf "chk_b:\n  %lp = getelementptr inbounds i8, ptr %obj, i64 24"
+  let _ = wlL buf ("  %lr = load " ++ szTy ++ ", ptr %lp, align " ++ pal ++ ", !tbaa !6")
+  let _ = if szTy == "i64" then wlL buf "  %l = add i64 %lr, 0" else wlL buf "  %l = zext i32 %lr to i64"
+  let _ = wlL buf ("  %inb = icmp ult i64 %idx, %l\n  br i1 %inb, label %ok_b, label %none_b" ++ p2)
+  let _ = wlL buf ("ok_b:\n  call fastcc void @__tky_mut_array_set_aos_unchecked_" ++ sym ++ "(ptr noundef %obj, i64 noundef %idx, " ++ llTy ++ " %val)\n  store [2 x i64] zeroinitializer, ptr %uv, align 8\n  %so = call ptr @tky_box_new_obj(i32 noundef 3, i32 noundef 1, i32 noundef 1, ptr noundef %uv)\n  %soi = ptrtoint ptr %so to i64\n  %sr = insertvalue [2 x i64] [ i64 3, i64 0 ], i64 %soi, 1\n  ret [2 x i64] %sr")
+  let _ = wlL buf "none_b:\n  %no = call ptr @tky_adt_unit_obj(i32 noundef 0)\n  %noi = ptrtoint ptr %no to i64\n  %nr = insertvalue [2 x i64] [ i64 3, i64 0 ], i64 %noi, 1\n  ret [2 x i64] %nr\n}\n"
+  -- 8. mut_array_push (zero alloca on POD hot path!)
+  let t5 = @ref.new 0
+  let _ = wlL buf ("define " ++ lnk ++ " fastcc void @__tky_mut_array_push_aos_" ++ sym ++ "(ptr noundef %obj, " ++ llTy ++ " %val) local_unnamed_addr " ++ hotA ++ " {")
+  let _ = wlL buf "entry:"
+  let _ = emitAosDescMatchCheck buf t5 abi "%obj" sym "chk_cap" "slow"
+  let _ = wlL buf "chk_cap:\n  %lp = getelementptr inbounds i8, ptr %obj, i64 24"
+  let _ = wlL buf ("  %cp = getelementptr inbounds i8, ptr %obj, i64 " ++ capOff)
+  let _ = wlL buf ("  %len = load " ++ szTy ++ ", ptr %lp, align " ++ pal ++ ", !tbaa !6")
+  let _ = wlL buf ("  %cap = load " ++ szTy ++ ", ptr %cp, align " ++ pal ++ ", !tbaa !6")
+  let _ = wlL buf ("  %has = icmp ult " ++ szTy ++ " %len, %cap\n  br i1 %has, label %chk_sh, label %slow" ++ p2)
+  let _ = wlL buf "chk_sh:"
+  let _ =
+    if hasRc then
+      let _ = wlL buf "  %shp = getelementptr inbounds i8, ptr %obj, i64 -16\n  %sh = load i8, ptr %shp, align 1, !tbaa !6\n  %isl = icmp eq i8 %sh, 0"
+      wlL buf ("  br i1 %isl, label %fast, label %slow" ++ p2)
+    else wlL buf "  br label %fast"
+  let _ = wlL buf "fast:"
+  let _ = wlL buf ("  %dp = getelementptr inbounds i8, ptr %obj, i64 " ++ dataOff)
+  let _ = wlL buf ("  %d = load ptr, ptr %dp, align " ++ pal ++ ", !tbaa !6")
+  let _ = wlL buf ("  %ep = getelementptr inbounds " ++ llTy ++ ", ptr %d, " ++ szTy ++ " %len")
+  let _ =
+    if hasRc then
+      let _ = wlL buf ("  %rv = call fastcc " ++ llTy ++ " @__tky_aos_val_retain_" ++ sym ++ "(" ++ llTy ++ " %val)")
+      wlL buf ("  store " ++ llTy ++ " %rv, ptr %ep, align " ++ al ++ ", !tbaa !7")
+    else
+      wlL buf ("  store " ++ llTy ++ " %val, ptr %ep, align " ++ al ++ ", !tbaa !7")
+  let _ = wlL buf ("  %nl = add " ++ szTy ++ " %len, 1\n  store " ++ szTy ++ " %nl, ptr %lp, align " ++ pal ++ ", !tbaa !6\n  ret void")
+  let _ = wlL buf ("slow:\n  tail call fastcc void @__tky_mut_array_push_aos_cold_" ++ sym ++ "(ptr noundef %obj, " ++ llTy ++ " %val) cold\n  ret void\n}\n")
+  -- 9. ensure_layout (Array & MutableArray)
+  let t6 = @ref.new 0
+  let _ = wlL buf ("define " ++ lnk ++ " fastcc ptr @__tky_array_ensure_aos_" ++ sym ++ "(ptr noundef %obj) local_unnamed_addr " ++ hotA ++ " {")
+  let _ = wlL buf ("entry:\n  %nn = icmp ne ptr %obj, null\n  br i1 %nn, label %chk, label %rn" ++ p2)
+  let _ = wlL buf "chk:"
+  let _ = emitAosDescMatchCheck buf t6 abi "%obj" sym "ok" "slow"
+  let _ = wlL buf ("ok:\n  %r = call fastcc ptr @__tky_retain_obj(ptr noundef %obj)\n  ret ptr %r\nslow:\n  %s = tail call ptr @tky_array_ensure_layout_aos_obj(ptr noundef %obj, ptr noundef " ++ descSym ++ ") cold\n  ret ptr %s\nrn:\n  ret ptr null\n}\n")
+  let t7 = @ref.new 0
+  let _ = wlL buf ("define " ++ lnk ++ " fastcc void @__tky_mut_array_ensure_aos_" ++ sym ++ "(ptr noundef %obj) local_unnamed_addr " ++ hotA ++ " {")
+  let _ = wlL buf ("entry:\n  %nn = icmp ne ptr %obj, null\n  br i1 %nn, label %chk, label %done" ++ p2)
+  let _ = wlL buf "chk:"
+  let _ = emitAosDescMatchCheck buf t7 abi "%obj" sym "done" "slow"
+  let _ = wlL buf ("slow:\n  call void @tky_mut_array_ensure_layout_aos_obj_inplace(ptr noundef %obj, ptr noundef " ++ descSym ++ ") cold\n  br label %done\ndone:\n  ret void\n}\n")
+
+pub fn emitOneAosLayoutDefs : MutableBuffer -> LlvmEmitOpts -> LlvmTargetAbi -> Bool -> String -> Unit with { Mut }
+pub fn emitOneAosLayoutDefs buf opts abi isChunked key =
+  let (ok, phys) = flatLayoutPhys abi key
+  if not ok then ()
+  else
+    let sym = @mir_facts.layoutSymSuffix key
+    let lnk = if isChunked then "linkonce_odr" else "internal"
+    let hasRc = phys.rcFieldCount > 0
+    let flags = if hasRc then "1" else "0"
+    let _ =
+      if hasRc then
+        let tD = @ref.new 0
+        let _ = wlL buf ("define " ++ lnk ++ " void @__tky_aos_drop_" ++ sym ++ "(ptr noundef %elem) nounwind {")
+        let _ = wlL buf "entry:"
+        let _ = emitRcBodyForLayout buf tD phys "%elem" "drop"
+        let _ = wlL buf "  ret void\n}\n"
+        let tR = @ref.new 0
+        let _ = wlL buf ("define " ++ lnk ++ " void @__tky_aos_retain_" ++ sym ++ "(ptr noundef %elem) nounwind {")
+        let _ = wlL buf "entry:"
+        let _ = emitRcBodyForLayout buf tR phys "%elem" "retain"
+        let _ = wlL buf "  ret void\n}\n"
+        let tP = @ref.new 0
+        let _ = wlL buf ("define " ++ lnk ++ " void @__tky_aos_promote_" ++ sym ++ "(ptr noundef %elem) nounwind {")
+        let _ = wlL buf "entry:"
+        let _ = emitRcBodyForLayout buf tP phys "%elem" "promote"
+        wlL buf "  ret void\n}\n"
+      else ()
+    let _ = emitAosBoxFn buf abi lnk sym phys
+    let _ = emitAosUnboxFn buf abi lnk sym phys
+    let _ = emitAosEqFn buf abi lnk sym phys
+    let dropRef = if hasRc then "@__tky_aos_drop_" ++ sym else "null"
+    let retRef = if hasRc then "@__tky_aos_retain_" ++ sym else "null"
+    let promRef = if hasRc then "@__tky_aos_promote_" ++ sym else "null"
+    let _ = wlL buf ("@__tky_aos_desc_" ++ sym ++ " = " ++ lnk ++ " constant { i64, i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, ptr } { i64 " ++ @int.toString phys.hash64 ++ ", i32 " ++ @int.toString phys.elemSize ++ ", i32 " ++ @int.toString phys.elemAlign ++ ", i32 " ++ flags ++ ", i32 0, ptr " ++ dropRef ++ ", ptr " ++ retRef ++ ", ptr " ++ promRef ++ ", ptr @__tky_aos_box_" ++ sym ++ ", ptr @__tky_aos_unbox_" ++ sym ++ ", ptr @__tky_aos_eq_" ++ sym ++ " }, align 8\n")
+    emitAosArrayFastHelpers buf opts abi lnk sym phys
+
+pub fn emitAllAosLayoutDefs : MutableBuffer -> LlvmEmitOpts -> LlvmTargetAbi -> Bool -> MutableArray String -> Unit with { Mut }
+pub fn emitAllAosLayoutDefs buf opts abi isChunked order =
+  let sorted = sortStrListL (@mutableArray.toArray order)
+  emitAosSortedLoop buf opts abi isChunked sorted 0 (@array.len sorted)
+
+fn emitAosSortedLoop : MutableBuffer -> LlvmEmitOpts -> LlvmTargetAbi -> Bool -> Array String -> Int -> Int -> Unit with { Mut }
+fn emitAosSortedLoop buf opts abi isChunked keys i n =
+  if i >= n then ()
+  else
+    let _ = emitOneAosLayoutDefs buf opts abi isChunked (listItemL keys i)
+    emitAosSortedLoop buf opts abi isChunked keys (i + 1) n

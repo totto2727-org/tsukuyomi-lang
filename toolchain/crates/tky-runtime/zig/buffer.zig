@@ -424,6 +424,12 @@ pub export fn tky_slab_from_array(arr: abi.TkyVal) callconv(.c) abi.TkyVal {
         if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_I64) {
             const src: [*]const i64 = @ptrCast(@alignCast(v.data.?));
             @memcpy(dst[0..n], src[0..n]);
+        } else if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_AOS) {
+            for (0..n) |i| {
+                const elem = collections.vecReadVal(v, i);
+                dst[i] = elem.payload.i64_val;
+                rc.release(elem);
+            }
         } else {
             for (0..n) |i| {
                 const elem = collections.vecBorrowVal(v, i);
@@ -690,8 +696,11 @@ pub export fn tky_simd_from_array(arr: abi.TkyVal, elem: u8, lanes: u16, out_byt
         sys.abort();
     }
     if (v.data == null) return;
+    const is_aos = v.hdr.tag == abi.TKY_ARRAY_LAYOUT_AOS;
     for (0..lanes) |i| {
-        simdWriteLane(out, elem, @intCast(i), collections.vecBorrowVal(v, i));
+        const lane_val = if (is_aos) collections.vecReadVal(v, i) else collections.vecBorrowVal(v, i);
+        simdWriteLane(out, elem, @intCast(i), lane_val);
+        if (is_aos) rc.release(lane_val);
     }
 }
 

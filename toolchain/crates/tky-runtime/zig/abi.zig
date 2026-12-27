@@ -127,6 +127,30 @@ pub const TKY_ARRAY_LAYOUT_I32: u32 = 8;
 pub const TKY_ARRAY_LAYOUT_U32: u32 = 9;
 pub const TKY_ARRAY_LAYOUT_F32: u32 = 10;
 pub const TKY_ARRAY_LAYOUT_U64: u32 = 11;
+pub const TKY_ARRAY_LAYOUT_AOS: u32 = 12;
+
+pub const TKY_AOS_FLAG_HAS_RC: u32 = 1;
+
+pub const AosDropElemFn = ?*const fn (?*anyopaque) callconv(.c) void;
+pub const AosRetainElemFn = ?*const fn (?*const anyopaque) callconv(.c) void;
+pub const AosPromoteElemFn = ?*const fn (?*anyopaque) callconv(.c) void;
+pub const AosBoxElemFn = ?*const fn (?*const anyopaque, *TkyVal) callconv(.c) void;
+pub const AosUnboxElemFn = ?*const fn (*const TkyVal, ?*anyopaque) callconv(.c) i32;
+pub const AosEqElemFn = ?*const fn (?*const anyopaque, ?*const anyopaque) callconv(.c) i32;
+
+pub const TkyAosDesc = extern struct {
+    layout_hash: u64 = 0,
+    elem_size: u32 = 0,
+    elem_align: u32 = 1,
+    flags: u32 = 0,
+    _pad: u32 = 0,
+    drop_elem: AosDropElemFn = null,
+    retain_elem: AosRetainElemFn = null,
+    promote_elem: AosPromoteElemFn = null,
+    box_elem: AosBoxElemFn = null,
+    unbox_elem: AosUnboxElemFn = null,
+    eq_elem: AosEqElemFn = null,
+};
 
 pub const DropFn = ?*const fn (?*TkyObjHeader) callconv(.c) void;
 
@@ -465,6 +489,20 @@ comptime {
     std.debug.assert(@offsetOf(TkyLayer, "count") == 24);
     std.debug.assert(@sizeOf(TkyLayer) == 32);
     std.debug.assert(@sizeOf(TkyRef) == 32);
+
+    // TkyAosDesc (pointer-only / void / i32 callbacks for Zig/C/Wasm32 ABI parity)
+    std.debug.assert(@offsetOf(TkyAosDesc, "layout_hash") == 0);
+    std.debug.assert(@offsetOf(TkyAosDesc, "elem_size") == 8);
+    std.debug.assert(@offsetOf(TkyAosDesc, "elem_align") == 12);
+    std.debug.assert(@offsetOf(TkyAosDesc, "flags") == 16);
+    std.debug.assert(@offsetOf(TkyAosDesc, "_pad") == 20);
+    std.debug.assert(@offsetOf(TkyAosDesc, "drop_elem") == 24);
+    std.debug.assert(@offsetOf(TkyAosDesc, "retain_elem") == (if (is_wasm32) 28 else 32));
+    std.debug.assert(@offsetOf(TkyAosDesc, "promote_elem") == (if (is_wasm32) 32 else 40));
+    std.debug.assert(@offsetOf(TkyAosDesc, "box_elem") == (if (is_wasm32) 36 else 48));
+    std.debug.assert(@offsetOf(TkyAosDesc, "unbox_elem") == (if (is_wasm32) 40 else 56));
+    std.debug.assert(@offsetOf(TkyAosDesc, "eq_elem") == (if (is_wasm32) 44 else 64));
+    std.debug.assert(@sizeOf(TkyAosDesc) == (if (is_wasm32) 48 else 72));
 }
 
 // ============================================================================
@@ -506,6 +544,30 @@ pub inline fn tkyObj(obj: ?*TkyObjHeader) TkyVal {
 pub inline fn objMeta(obj: *const TkyObjHeader) *TkyObjMeta {
     const addr = @intFromPtr(obj) - @sizeOf(TkyObjMeta);
     return @ptrFromInt(addr);
+}
+
+pub inline fn vecAosDesc(hdr: *const TkyObjHeader) ?*const TkyAosDesc {
+    const raw = objMeta(hdr)._meta_pad2;
+    if (raw == 0) return null;
+    return @ptrFromInt(@as(usize, @truncate(raw)));
+}
+
+pub inline fn setVecAosDesc(hdr: *const TkyObjHeader, desc: ?*const TkyAosDesc) void {
+    objMeta(hdr)._meta_pad2 = if (desc) |d| @as(u64, @intFromPtr(d)) else 0;
+}
+
+pub inline fn aosDescHasRc(desc: *const TkyAosDesc) bool {
+    return (desc.flags & TKY_AOS_FLAG_HAS_RC) != 0;
+}
+
+pub inline fn aosDescMatches(a: ?*const TkyAosDesc, b: ?*const TkyAosDesc) bool {
+    const da = a orelse return false;
+    const db = b orelse return false;
+    if (da == db) return true;
+    return da.layout_hash == db.layout_hash and
+        da.elem_size == db.elem_size and
+        da.elem_align == db.elem_align and
+        da.flags == db.flags;
 }
 
 pub inline fn isCancelled(ctx: *const TkyFiberCtx) bool {

@@ -1,0 +1,417 @@
+-- Automatic hybrid layout classifier implementing Stage 3 Rules 1-4:
+--   1. Automatic pointer indirection on recursive / mutually recursive SCC cycle edges.
+--   2. Alignment-descending flat structs & small enums + niche optimization.
+--   3. Individual auto-boxing of giant enum variants (> largeVariantMinBytes).
+--   4. Perceus RC separation & RC-excess guard (> flatMaxRcFields -> heap object).
+
+fn emptyRecInfo : Unit -> @typ.RecordInfo
+fn emptyRecInfo () =
+  @typ.RecordInfo {
+    id = @typ.DefId { pkg = -2, name = "" },
+    name = "",
+    vis = @syn.VisPrivate,
+    typeParams = [],
+    fieldNames = [],
+    fieldTys = [],
+    fieldIndex = @map.empty (),
+    whereClause = None,
+    derivesSchema = false,
+    schemaOpts = @typ.emptySchemaDeriveOpts (),
+    isFiberLocal = false,
+    span = @syn.Span { file = "", line = 0, col = 0 }
+  }
+
+fn scalarFieldKind : @typ.Ty -> (Bool, @mir_facts.FlatFieldKind)
+fn scalarFieldKind ty =
+  match unwrapNominalTy ty with
+    | @typ.TInt -> (true, @mir_facts.FfI64)
+    | @typ.TU64 -> (true, @mir_facts.FfU64)
+    | @typ.TF64 -> (true, @mir_facts.FfF64)
+    | @typ.TI32 -> (true, @mir_facts.FfI32)
+    | @typ.TU32 -> (true, @mir_facts.FfU32)
+    | @typ.TF32 -> (true, @mir_facts.FfF32)
+    | @typ.TI16 -> (true, @mir_facts.FfI16)
+    | @typ.TU16 -> (true, @mir_facts.FfU16)
+    | @typ.TI8 -> (true, @mir_facts.FfI8)
+    | @typ.TU8 -> (true, @mir_facts.FfU8)
+    | @typ.TBool -> (true, @mir_facts.FfBool)
+    | @typ.TUnit -> (true, @mir_facts.FfUnit)
+    | _ -> (false, @mir_facts.FfUnit)
+
+fn isStdMathVecPkgPkgs : Array @typ.CheckedPkg -> Int -> String -> Bool
+fn isStdMathVecPkgPkgs pkgs pkgId name =
+  if pkgId < 0 || pkgId >= @array.len pkgs then false
+  else
+    let pkg = @array.at pkgs pkgId
+    pkg.path == "std/math" && (name == "Vec2" || name == "Vec3" || name == "Vec4")
+
+fn isNonNullHeapObjTy : Array @typ.CheckedPkg -> @typ.Ty -> Bool
+fn isNonNullHeapObjTy pkgs ty =
+  match unwrapNominalTy ty with
+    | @typ.TString -> true
+    | @typ.TMutableBuffer -> true
+    | @typ.TArray _ -> true
+    | @typ.TMutableArray _ -> true
+    | @typ.TMap _ _ -> true
+    | @typ.TSet _ -> true
+    | @typ.TMutableMap _ _ -> true
+    | @typ.TMutableSet _ -> true
+    | @typ.TRef -> true
+    | @typ.TSlab _ -> true
+    | @typ.TTuple _ -> true
+    | @typ.TAnonRecord _ -> true
+    | @typ.TNamed defId ->
+      if defId.pkg < 0 || defId.pkg >= @array.len pkgs then false
+      else if isStdMathVecPkgPkgs pkgs defId.pkg defId.name then false
+      else
+        let pkg = @array.at pkgs defId.pkg
+        let rec = @map.getOr pkg.records defId.name (emptyRecInfo ())
+        if rec.id.pkg != -2 then not rec.isFiberLocal
+        else
+          let adt = @map.getOr pkg.adts defId.name (@mir_type.dummyAdt ())
+          adt.id.pkg != -2 && (not adt.isFiberLocal)
+    | @typ.TApplied defId _ ->
+      if defId.pkg < 0 || defId.pkg >= @array.len pkgs then false
+      else if isStdMathVecPkgPkgs pkgs defId.pkg defId.name then false
+      else
+        let pkg = @array.at pkgs defId.pkg
+        let rec = @map.getOr pkg.records defId.name (emptyRecInfo ())
+        if rec.id.pkg != -2 then not rec.isFiberLocal
+        else
+          let adt = @map.getOr pkg.adts defId.name (@mir_type.dummyAdt ())
+          adt.id.pkg != -2 && (not adt.isFiberLocal)
+    | _ -> false
+
+fn isPureUnitEnumContiguous : Array @typ.VariantInfo -> Int -> Int -> Bool
+fn isPureUnitEnumContiguous vs i n =
+  if i < 0 || i >= n || i >= @array.len vs then true
+  else
+    let v = @array.at vs i
+    if v.arity != 0 || v.tag != i then false
+    else isPureUnitEnumContiguous vs (i + 1) n
+
+fn unitEnumVariantCount : Array @typ.CheckedPkg -> @typ.Ty -> Int
+fn unitEnumVariantCount pkgs ty =
+  match unwrapNominalTy ty with
+    | @typ.TNamed defId ->
+      if defId.pkg < 0 || defId.pkg >= @array.len pkgs then 0
+      else
+        let pkg = @array.at pkgs defId.pkg
+        let adt = @map.getOr pkg.adts defId.name (@mir_type.dummyAdt ())
+        let nv = @array.len adt.variants
+        if adt.id.pkg != -2 && (not adt.isFiberLocal) && @array.len adt.typeParams == 0 && nv >= 1 && nv <= 254 && isPureUnitEnumContiguous adt.variants 0 nv then nv
+        else 0
+    | _ -> 0
+
+fn isStdOptionAdtValid : Array @typ.CheckedPkg -> @typ.DefId -> Bool
+fn isStdOptionAdtValid pkgs defId =
+  if defId.pkg < 0 || defId.pkg >= @array.len pkgs then false
+  else
+    let pkg = @array.at pkgs defId.pkg
+    if pkg.path != "std/option" || defId.name != "Option" then false
+    else
+      let adt = @map.getOr pkg.adts defId.name (@mir_type.dummyAdt ())
+      if adt.id.pkg == -2 || adt.isFiberLocal || @array.len adt.variants != 2 then false
+      else
+        let v0 = @array.at adt.variants 0
+        let v1 = @array.at adt.variants 1
+        (v0.name == "None" && v0.tag == 0 && v0.arity == 0 && v1.name == "Some" && v1.tag == 1 && v1.arity == 1) ||
+        (v1.name == "None" && v1.tag == 0 && v1.arity == 0 && v0.name == "Some" && v0.tag == 1 && v0.arity == 1)
+
+fn anonFieldLe : (String, @typ.Ty) -> (String, @typ.Ty) -> Bool
+fn anonFieldLe a b =
+  let (ak, _) = a
+  let (bk, _) = b
+  @typ.cmpAnonFieldName ak bk <= 0
+
+fn insertSortAnon : MutableArray (String, @typ.Ty) -> Int -> Unit with { Mut }
+fn insertSortAnon arr i =
+  if i <= 0 || i >= @mutableArray.len arr then ()
+  else
+    let prev = @mutableArray.at arr (i - 1)
+    let cur = @mutableArray.at arr i
+    if not (anonFieldLe prev cur) then
+      let _ = @mutableArray.setAt arr (i - 1) cur
+      let _ = @mutableArray.setAt arr i prev
+      insertSortAnon arr (i - 1)
+    else ()
+
+fn collectSortedAnonTys : Array (String, @typ.Ty) -> Int -> MutableArray (String, @typ.Ty) -> Array @typ.Ty with { Mut }
+fn collectSortedAnonTys fs i sorted =
+  if i < 0 || i >= @array.len fs then
+    let out = @mutableArray.new ()
+    let _ = copyAnonTys sorted 0 out
+    @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push sorted (@array.at fs i)
+    let _ = insertSortAnon sorted (@mutableArray.len sorted - 1)
+    collectSortedAnonTys fs (i + 1) sorted
+
+fn copyAnonTys : MutableArray (String, @typ.Ty) -> Int -> MutableArray @typ.Ty -> Unit with { Mut }
+fn copyAnonTys sorted i out =
+  if i < 0 || i >= @mutableArray.len sorted then ()
+  else
+    let (_, t) = @mutableArray.at sorted i
+    let _ = @mutableArray.push out t
+    copyAnonTys sorted (i + 1) out
+
+fn listTysSubstToArray : Array String -> Array @typ.Ty -> Array @typ.Ty -> Int -> MutableArray @typ.Ty -> Array @typ.Ty with { Mut }
+fn listTysSubstToArray ps args xs i out =
+  if i < 0 || i >= @array.len xs then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (substTyParams ps args (@array.at xs i))
+    listTysSubstToArray ps args xs (i + 1) out
+
+fn hasAnyTypeParamArr : Array @typ.Ty -> Int -> Bool
+fn hasAnyTypeParamArr arr i =
+  if i < 0 || i >= @array.len arr then false
+  else if @typ.tyHasTypeParam (@array.at arr i) then true
+  else hasAnyTypeParamArr arr (i + 1)
+
+fn classifyFieldTy : Array @typ.CheckedPkg -> SccGraphInfo -> @typ.Ty -> String -> @typ.Ty -> Int -> (Bool, @mir_facts.FlatFieldKind) with { Mut }
+fn classifyFieldTy pkgs scc parentTy parentKey fieldTy depth =
+  let u = unwrapNominalTy fieldTy
+  if @typ.tyHasTypeParam u then (false, @mir_facts.FfUnit)
+  else
+    let (isSc, sk) = scalarFieldKind u
+    if isSc then (true, sk)
+    else if isCycleClosingEdgePkgs pkgs scc parentTy parentKey u then
+      (true, @mir_facts.FfObj)
+    else if depth >= flatMaxNestDepth () then
+      if isNonNullHeapObjTy pkgs u then (true, @mir_facts.FfObj) else (false, @mir_facts.FfUnit)
+    else
+      let subKey = classifyWithScc pkgs scc u (depth + 1)
+      if @str.len subKey > 0 then (true, @mir_facts.FfNested subKey)
+      else if isNonNullHeapObjTy pkgs u then (true, @mir_facts.FfObj)
+      else (false, @mir_facts.FfUnit)
+
+fn classifyFieldsArr : Array @typ.CheckedPkg -> SccGraphInfo -> @typ.Ty -> String -> Array @typ.Ty -> Int -> Int -> MutableArray @mir_facts.FlatFieldKind -> (Bool, Array @mir_facts.FlatFieldKind) with { Mut }
+fn classifyFieldsArr pkgs scc parentTy parentKey tys i depth out =
+  if i < 0 || i >= @array.len tys then (true, @mutableArray.toArray out)
+  else
+    let (ok, fk) = classifyFieldTy pkgs scc parentTy parentKey (@array.at tys i) depth
+    if not ok then (false, @array.empty ())
+    else
+      let _ = @mutableArray.push out fk
+      classifyFieldsArr pkgs scc parentTy parentKey tys (i + 1) depth out
+
+fn buildStructKey : Array @typ.CheckedPkg -> SccGraphInfo -> @typ.Ty -> String -> @mir_facts.FlatLayoutKind -> Array @typ.Ty -> Int -> String with { Mut }
+fn buildStructKey pkgs scc parentTy parentKey kind tys depth =
+  let n = @array.len tys
+  if n == 0 || n > 64 || hasAnyTypeParamArr tys 0 then ""
+  else
+    let (ok, fks) = classifyFieldsArr pkgs scc parentTy parentKey tys 0 depth (@mutableArray.new ())
+    if not ok then ""
+    else
+      let desc = @mir_facts.FlatLayoutDesc { kind = kind, fields = fks }
+      let phys = @mir_facts.computePhysicalLayout desc (flatPolicyPtrSize ())
+      if phys.elemSize <= flatStructMaxBytes () && phys.rcFieldCount <= flatMaxRcFields () then
+        @mir_facts.encodeFlatLayoutDesc desc
+      else ""
+
+fn classifyEnumVariantsRaw : Array @typ.CheckedPkg -> SccGraphInfo -> @typ.Ty -> String -> Array @typ.VariantInfo -> Array String -> Array @typ.Ty -> Int -> Int -> MutableArray @mir_facts.FlatVariantDesc -> (Bool, Array @mir_facts.FlatVariantDesc) with { Mut }
+fn classifyEnumVariantsRaw pkgs scc parentTy parentKey vs tparams targs i depth out =
+  if i < 0 || i >= @array.len vs then (true, @mutableArray.toArray out)
+  else
+    let v = @array.at vs i
+    let tys = listTysSubstToArray tparams targs v.fieldTys 0 (@mutableArray.new ())
+    if hasAnyTypeParamArr tys 0 then (false, @array.empty ())
+    else
+      let (ok, fks) = classifyFieldsArr pkgs scc parentTy parentKey tys 0 depth (@mutableArray.new ())
+      if not ok then (false, @array.empty ())
+      else
+        let _ = @mutableArray.push out (@mir_facts.FlatVariantDesc { tag = v.tag, boxed = false, fields = fks })
+        classifyEnumVariantsRaw pkgs scc parentTy parentKey vs tparams targs (i + 1) depth out
+
+fn applyLargeVariantBoxing : Array @mir_facts.FlatVariantDesc -> Int -> MutableArray @mir_facts.FlatVariantDesc -> Int -> (Array @mir_facts.FlatVariantDesc, Int) with { Mut }
+fn applyLargeVariantBoxing vs i out boxedCnt =
+  if i < 0 || i >= @array.len vs then (@mutableArray.toArray out, boxedCnt)
+  else
+    let v = @array.at vs i
+    let (_, rawSz, rawAl, _) = @mir_facts.packRawFields v.fields (flatPolicyPtrSize ())
+    let worstSz = @mir_facts.alignUpInt (rawSz + 1) rawAl
+    let isLarge = @array.len v.fields > 0 && worstSz > largeVariantMinBytes ()
+    let _ = @mutableArray.push out (@mir_facts.FlatVariantDesc { tag = v.tag, boxed = isLarge, fields = v.fields })
+    applyLargeVariantBoxing vs (i + 1) out (if isLarge then boxedCnt + 1 else boxedCnt)
+
+fn classifyEnumKey : Array @typ.CheckedPkg -> SccGraphInfo -> @typ.Ty -> String -> @typ.AdtInfo -> Array @typ.Ty -> Int -> String with { Mut }
+fn classifyEnumKey pkgs scc parentTy parentKey adt targs depth =
+  let nv = @array.len adt.variants
+  if adt.isFiberLocal || nv == 0 || nv > 64 || @array.len adt.typeParams != @array.len targs then ""
+  else
+    let (ok, rawVs) = classifyEnumVariantsRaw pkgs scc parentTy parentKey adt.variants adt.typeParams targs 0 depth (@mutableArray.new ())
+    if not ok then ""
+    else
+      let rawDesc = @mir_facts.FlatLayoutDesc { kind = @mir_facts.FlEnum rawVs, fields = @array.empty () }
+      let rawPhys = @mir_facts.computePhysicalLayout rawDesc (flatPolicyPtrSize ())
+      if rawPhys.elemSize <= flatEnumMaxBytes () && rawPhys.rcFieldCount <= flatMaxRcFields () then
+        @mir_facts.encodeFlatLayoutDesc rawDesc
+      else if nv >= 2 then
+        let (boxedVs, boxedCnt) = applyLargeVariantBoxing rawVs 0 (@mutableArray.new ()) 0
+        if boxedCnt == 0 || boxedCnt >= nv then ""
+        else
+          let desc2 = @mir_facts.FlatLayoutDesc { kind = @mir_facts.FlEnum boxedVs, fields = @array.empty () }
+          let phys2 = @mir_facts.computePhysicalLayout desc2 (flatPolicyPtrSize ())
+          if phys2.elemSize <= flatEnumMaxBytes () && phys2.rcFieldCount <= flatMaxRcFields () then
+            @mir_facts.encodeFlatLayoutDesc desc2
+          else ""
+      else ""
+
+fn classifyOptionKey : Array @typ.CheckedPkg -> SccGraphInfo -> @typ.Ty -> String -> @typ.Ty -> Int -> String with { Mut }
+fn classifyOptionKey pkgs scc optTy optKey inner depth =
+  let u = unwrapNominalTy inner
+  if @typ.tyHasTypeParam u then ""
+  else
+    match u with
+      | @typ.TInt -> "" -- keep dedicated UhOptInt / MvOptInt fast path
+      | @typ.TBool -> "Q0_1_b"
+      | _ ->
+        let (innerIsOpt, _) = isStdOptionTyPkgs pkgs u
+        if innerIsOpt then "" -- no double niche Option (Option T)
+        else
+          let ueCount = unitEnumVariantCount pkgs u
+          if ueCount > 0 then "K0_1_" ++ @int.toString ueCount
+          else if isCycleClosingEdgePkgs pkgs scc optTy optKey u then "P0_1_O"
+          else
+            let subKey = if depth < flatMaxNestDepth () then classifyWithScc pkgs scc u (depth + 1) else ""
+            if @str.len subKey > 0 then
+              -- Flat nested payload: represent as tagged enum only if small enough
+              let v0 = @mir_facts.FlatVariantDesc { tag = 0, boxed = false, fields = @array.empty () }
+              let someFs = @mutableArray.new ()
+              let _ = @mutableArray.push someFs (@mir_facts.FfNested subKey)
+              let v1 = @mir_facts.FlatVariantDesc { tag = 1, boxed = false, fields = @mutableArray.toArray someFs }
+              let vs = @mutableArray.new ()
+              let _ = @mutableArray.push vs v0
+              let _ = @mutableArray.push vs v1
+              let desc = @mir_facts.FlatLayoutDesc { kind = @mir_facts.FlEnum (@mutableArray.toArray vs), fields = @array.empty () }
+              let phys = @mir_facts.computePhysicalLayout desc (flatPolicyPtrSize ())
+              if phys.elemSize <= flatEnumMaxBytes () && phys.rcFieldCount <= flatMaxRcFields () then
+                @mir_facts.encodeFlatLayoutDesc desc
+              else ""
+            else if isNonNullHeapObjTy pkgs u then "P0_1_O"
+            else ""
+
+fn classifyWithScc : Array @typ.CheckedPkg -> SccGraphInfo -> @typ.Ty -> Int -> String with { Mut }
+fn classifyWithScc pkgs scc ty depth =
+  let u = unwrapNominalTy ty
+  if @typ.tyHasTypeParam u then ""
+  else
+    let key = canonicalTyKeyPkgs pkgs u
+    match u with
+      | @typ.TTuple elems ->
+        let tys = listTysSubstToArray [] [] elems 0 (@mutableArray.new ())
+        buildStructKey pkgs scc u key @mir_facts.FlTuple tys depth
+      | @typ.TAnonRecord fs ->
+        let tys = collectSortedAnonTys fs 0 (@mutableArray.new ())
+        buildStructKey pkgs scc u key @mir_facts.FlRecord tys depth
+      | @typ.TNamed defId ->
+        if defId.pkg < 0 || defId.pkg >= @array.len pkgs then ""
+        else if isStdMathVecPkgPkgs pkgs defId.pkg defId.name then ""
+        else
+          let pkg = @array.at pkgs defId.pkg
+          let rec = @map.getOr pkg.records defId.name (emptyRecInfo ())
+          if rec.id.pkg != -2 then
+            if rec.isFiberLocal || @typ.hasRecordWhere rec || @array.len rec.typeParams != 0 then ""
+            else
+              let tys = listTysSubstToArray [] [] rec.fieldTys 0 (@mutableArray.new ())
+              buildStructKey pkgs scc u key @mir_facts.FlRecord tys depth
+          else
+            let adt = @map.getOr pkg.adts defId.name (@mir_type.dummyAdt ())
+            if adt.id.pkg != -2 then classifyEnumKey pkgs scc u key adt [] depth else ""
+      | @typ.TApplied defId args ->
+        if defId.pkg < 0 || defId.pkg >= @array.len pkgs then ""
+        else if isStdMathVecPkgPkgs pkgs defId.pkg defId.name then ""
+        else if @array.len args == 1 && isStdOptionAdtValid pkgs defId then
+          classifyOptionKey pkgs scc u key (@array.at args 0) depth
+        else
+          let pkg = @array.at pkgs defId.pkg
+          let rec = @map.getOr pkg.records defId.name (emptyRecInfo ())
+          if rec.id.pkg != -2 then
+            if rec.isFiberLocal || @typ.hasRecordWhere rec || @array.len rec.typeParams != @array.len args then ""
+            else
+              let tys = listTysSubstToArray rec.typeParams args rec.fieldTys 0 (@mutableArray.new ())
+              buildStructKey pkgs scc u key @mir_facts.FlRecord tys depth
+          else
+            let adt = @map.getOr pkg.adts defId.name (@mir_type.dummyAdt ())
+            if adt.id.pkg != -2 then classifyEnumKey pkgs scc u key adt args depth else ""
+      | _ -> ""
+
+pub fn classifyFlatLayout : @typ.CheckedWorkspace -> @typ.Ty -> String
+pub fn classifyFlatLayout ws ty =
+  let u = unwrapNominalTy ty
+  if @typ.tyHasTypeParam u then ""
+  else
+    let pkgs = ws.packages
+    @mut.withLocalMut (\() ->
+      let scc = buildSccGraphPkgs pkgs u
+      classifyWithScc pkgs scc u 0)
+
+pub fn arrayAosKeyMode : @typ.CheckedWorkspace -> Bool -> @typ.Ty -> String
+pub fn arrayAosKeyMode ws narrow ty =
+  if not narrow then ""
+  else
+    match unwrapNominalTy ty with
+      | @typ.TArray elem -> classifyFlatLayout ws elem
+      | _ -> ""
+
+pub fn mutArrayAosKeyMode : @typ.CheckedWorkspace -> Bool -> @typ.Ty -> String
+pub fn mutArrayAosKeyMode ws narrow ty =
+  if not narrow then ""
+  else
+    match unwrapNominalTy ty with
+      | @typ.TMutableArray elem -> classifyFlatLayout ws elem
+      | _ -> ""
+
+pub fn specializeArrayBuiltinAos : @typ.CheckedWorkspace -> Bool -> String -> String -> @typ.Ty -> @typ.Ty -> String
+pub fn specializeArrayBuiltinAos ws narrow alias op recvTy resultTy =
+  let base = @mir_type.specializeArrayBuiltinMode narrow alias op recvTy resultTy
+  if not narrow then base
+  else if alias == "array" then
+    let aosKey =
+      if op == "empty" then arrayAosKeyMode ws narrow resultTy
+      else if op == "push" || op == "set" || op == "getOr" || op == "unsafeSet" || op == "setAt" || op == "unsafeGet" || op == "at" || op == "get" || op == "getOpt" then arrayAosKeyMode ws narrow recvTy
+      else ""
+    if @str.len aosKey == 0 then base
+    else if op == "empty" || op == "push" || op == "set" || op == "getOr" then
+      "array." ++ op ++ "#" ++ aosKey
+    else if op == "unsafeSet" || op == "setAt" then
+      "array.unsafeSet#" ++ aosKey
+    else if op == "unsafeGet" || op == "at" then
+      "array.unsafeGet#" ++ aosKey
+    else if op == "get" || op == "getOpt" then
+      "array.get#" ++ aosKey
+    else base
+  else if alias == "mutableArray" then
+    let aosKey =
+      if op == "new" || op == "withCapacity" || op == "fromArray" then mutArrayAosKeyMode ws narrow resultTy
+      else if op == "push" || op == "set" || op == "getOr" || op == "unsafeSet" || op == "setAt" || op == "unsafeGet" || op == "at" || op == "get" || op == "getOpt" then mutArrayAosKeyMode ws narrow recvTy
+      else ""
+    if @str.len aosKey == 0 then base
+    else if op == "new" || op == "withCapacity" || op == "fromArray" || op == "push" || op == "set" || op == "getOr" then
+      "mutableArray." ++ op ++ "#" ++ aosKey
+    else if op == "unsafeSet" || op == "setAt" then
+      "mutableArray.unsafeSet#" ++ aosKey
+    else if op == "unsafeGet" || op == "at" then
+      "mutableArray.unsafeGet#" ++ aosKey
+    else if op == "get" || op == "getOpt" then
+      "mutableArray.get#" ++ aosKey
+    else base
+  else base
+
+pub fn ensureLayoutBuiltinAos : @typ.CheckedWorkspace -> Bool -> @typ.Ty -> @typ.Ty -> String
+pub fn ensureLayoutBuiltinAos ws narrow polyRetTy concreteRetTy =
+  let base = @mir_type.ensureLayoutBuiltinForTy narrow polyRetTy concreteRetTy
+  if @str.len base > 0 || not narrow then base
+  else
+    let needsGuard =
+      match polyRetTy with
+        | @typ.TUnit -> true
+        | _ -> @typ.tyHasTypeParam polyRetTy
+    if not needsGuard then ""
+    else
+      let ak = arrayAosKeyMode ws narrow concreteRetTy
+      if @str.len ak > 0 then "array.ensureLayout#" ++ ak
+      else
+        let mk = mutArrayAosKeyMode ws narrow concreteRetTy
+        if @str.len mk > 0 then "mutableArray.ensureLayout#" ++ mk
+        else ""

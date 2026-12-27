@@ -2705,3 +2705,190 @@ test "tky_runtime_run_coro runs main, array.map HOF, and parallel array 100% sta
     try std.testing.expectEqual(@as(c_int, 0), exit_rc);
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+test "AoS arrays (POD and low-RC): push, get, set, self-overwrite, COW, slice, concat, pop, clear, eq/hash/cmp, ensure_layout, demotion" {
+    _ = c.pthread_mutex_lock(&g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
+
+    const base = rc.tky_live_allocations();
+
+    // 1. POD AoS struct: { f64 x, i64 y } (16B)
+    const PodElem = extern struct { x: f64, y: i64 };
+    const pod_cbs = struct {
+        fn box(elem: ?*const anyopaque, out: *abi.TkyVal) callconv(.c) void {
+            const e: *const PodElem = @ptrCast(@alignCast(elem.?));
+            const fs = [_]abi.TkyVal{ abi.tkyF64(e.x), abi.tkyInt(e.y) };
+            out.* = rc.tky_box_new(abi.TKY_OBJ_RECORD, 0, 2, &fs);
+        }
+        fn unbox(val: *const abi.TkyVal, out_elem: ?*anyopaque) callconv(.c) i32 {
+            const o = abi.tkyValAsObj(val.*, abi.TKY_OBJ_RECORD) orelse return 0;
+            const b: *const abi.TkyBox = @ptrCast(@alignCast(o));
+            if (b.len != 2) return 0;
+            const fs = b.fieldsConstPtr();
+            if (fs[0].tag != abi.TKY_TAG_F64 or fs[1].tag != abi.TKY_TAG_INT) return 0;
+            const dst: *PodElem = @ptrCast(@alignCast(out_elem.?));
+            dst.* = .{ .x = fs[0].payload.f64_val, .y = fs[1].payload.i64_val };
+            return 1;
+        }
+        fn eq(a: ?*const anyopaque, b: ?*const anyopaque) callconv(.c) i32 {
+            const ea: *const PodElem = @ptrCast(@alignCast(a.?));
+            const eb: *const PodElem = @ptrCast(@alignCast(b.?));
+            return @intFromBool((ea.x == eb.x) and (ea.y == eb.y));
+        }
+    };
+    const pod_desc: abi.TkyAosDesc = .{
+        .layout_hash = 0x1111_2222_3333_4444,
+        .elem_size = @sizeOf(PodElem),
+        .elem_align = @alignOf(PodElem),
+        .flags = 0,
+        .box_elem = pod_cbs.box,
+        .unbox_elem = pod_cbs.unbox,
+        .eq_elem = pod_cbs.eq,
+    };
+
+    var p0: PodElem = .{ .x = -0.0, .y = 10 };
+    var p1: PodElem = .{ .x = 2.5, .y = 20 };
+    var pa = collections.tky_array_empty_aos(&pod_desc);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, pa.payload.obj.?.tag);
+    const pa1 = collections.tky_array_push_aos(pa, &p0, &pod_desc);
+    rc.release(pa);
+    pa = pa1;
+    const pa2 = collections.tky_array_push_aos(pa, &p1, &pod_desc);
+    rc.release(pa);
+    pa = pa2;
+    try std.testing.expectEqual(@as(i64, 2), collections.tky_array_len(pa));
+
+    const pg0 = collections.tky_array_get(pa, 0);
+    try std.testing.expectEqual(@as(i64, 10), rc.tky_box_get(pg0, 1).payload.i64_val);
+    rc.release(pg0);
+
+    var out_p: PodElem = .{ .x = 0.0, .y = 0 };
+    try std.testing.expectEqual(@as(i32, 1), collections.tky_vec_get_aos_slow_obj(pa.payload.obj, 1, &out_p, &pod_desc));
+    try std.testing.expectEqual(@as(i64, 20), out_p.y);
+
+    // -0.0 == +0.0 & round-trip through VAL16 + tky_vec_read_val_obj_out + tky_set_from_array
+    var p0_pos: PodElem = .{ .x = 0.0, .y = 10 };
+    const pb = collections.tky_array_unsafe_set_aos(pa, 0, &p0_pos, &pod_desc);
+    try std.testing.expect(rc.tky_val_eq(pa, pb));
+    try std.testing.expectEqual(rc.valHashU32(pa), rc.valHashU32(pb));
+    var out_v: abi.TkyVal = abi.tkyUnit();
+    collections.tky_vec_read_val_obj_out(pa.payload.obj, 1, &out_v);
+    try std.testing.expectEqual(@as(i64, 20), rc.tky_box_get(out_v, 1).payload.i64_val);
+    rc.release(out_v);
+    const pset = collections.tky_set_from_array(pa);
+    try std.testing.expectEqual(@as(i64, 2), collections.tky_set_len(pset));
+    const p0_box = collections.tky_array_get(pa, 0);
+    const p1_box = collections.tky_array_get(pa, 1);
+    const pvals = [_]abi.TkyVal{ p0_box, p1_box };
+    const pboxed = collections.tky_array_new(2, &pvals);
+    rc.release(p0_box);
+    rc.release(p1_box);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, pboxed.payload.obj.?.tag);
+    try std.testing.expect(rc.tky_val_eq(pa, pboxed));
+    try std.testing.expectEqual(@as(c_int, 0), rc.valCmpImpl(pa, pboxed));
+    try std.testing.expectEqual(rc.valHashU32(pa), rc.valHashU32(pboxed));
+    const pens = collections.tky_array_ensure_layout_aos(pboxed, &pod_desc);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, pens.payload.obj.?.tag);
+    try std.testing.expect(rc.tky_val_eq(pa, pens));
+    const pma = collections.tky_mut_array_from_array_aos(pboxed, &pod_desc);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, pma.payload.obj.?.tag);
+    const psl = collections.tky_array_slice(pa, 0, 1);
+    const pcat = collections.tky_array_concat(pa, psl);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, pcat.payload.obj.?.tag);
+    try std.testing.expectEqual(@as(i64, 3), collections.tky_array_len(pcat));
+    rc.release(pcat);
+    rc.release(psl);
+    rc.release(pma);
+    rc.release(pens);
+    rc.release(pboxed);
+    rc.release(pset);
+    rc.release(pb);
+    rc.release(pa);
+
+    // 2. Low-RC AoS struct: { ?*TkyObjHeader s, i64 k }
+    const RcElem = extern struct { s: ?*abi.TkyObjHeader, k: i64 };
+    const rc_cbs = struct {
+        fn drop(elem: ?*anyopaque) callconv(.c) void {
+            const e: *RcElem = @ptrCast(@alignCast(elem.?));
+            rc.releaseObj(e.s);
+        }
+        fn retain(elem: ?*const anyopaque) callconv(.c) void {
+            const e: *const RcElem = @ptrCast(@alignCast(elem.?));
+            rc.retainObjVoid(e.s);
+        }
+        fn promote(elem: ?*anyopaque) callconv(.c) void {
+            const e: *RcElem = @ptrCast(@alignCast(elem.?));
+            rc.tky_promote_shared_obj(e.s);
+        }
+        fn box(elem: ?*const anyopaque, out: *abi.TkyVal) callconv(.c) void {
+            const e: *const RcElem = @ptrCast(@alignCast(elem.?));
+            const fs = [_]abi.TkyVal{ abi.tkyObj(e.s), abi.tkyInt(e.k) };
+            out.* = rc.tky_box_new(abi.TKY_OBJ_RECORD, 0, 2, &fs);
+        }
+        fn unbox(val: *const abi.TkyVal, out_elem: ?*anyopaque) callconv(.c) i32 {
+            const o = abi.tkyValAsObj(val.*, abi.TKY_OBJ_RECORD) orelse return 0;
+            const b: *const abi.TkyBox = @ptrCast(@alignCast(o));
+            if (b.len != 2) return 0;
+            const fs = b.fieldsConstPtr();
+            if (fs[0].tag != abi.TKY_TAG_OBJ or fs[1].tag != abi.TKY_TAG_INT) return 0;
+            rc.retainObjVoid(fs[0].payload.obj);
+            const dst: *RcElem = @ptrCast(@alignCast(out_elem.?));
+            dst.* = .{ .s = fs[0].payload.obj, .k = fs[1].payload.i64_val };
+            return 1;
+        }
+        fn eq(a: ?*const anyopaque, b: ?*const anyopaque) callconv(.c) i32 {
+            const ea: *const RcElem = @ptrCast(@alignCast(a.?));
+            const eb: *const RcElem = @ptrCast(@alignCast(b.?));
+            if (ea.k != eb.k) return 0;
+            return @intFromBool(rc.tky_val_eq(abi.tkyObj(ea.s), abi.tkyObj(eb.s)));
+        }
+    };
+    const rc_desc: abi.TkyAosDesc = .{
+        .layout_hash = 0x5555_6666_7777_8888,
+        .elem_size = @sizeOf(RcElem),
+        .elem_align = @alignOf(RcElem),
+        .flags = abi.TKY_AOS_FLAG_HAS_RC,
+        .drop_elem = rc_cbs.drop,
+        .retain_elem = rc_cbs.retain,
+        .promote_elem = rc_cbs.promote,
+        .box_elem = rc_cbs.box,
+        .unbox_elem = rc_cbs.unbox,
+        .eq_elem = rc_cbs.eq,
+    };
+
+    const s1 = string.tky_str_from_cstr("alpha-rc");
+    const s2 = string.tky_str_from_cstr("beta-rc");
+    var r0: RcElem = .{ .s = s1.payload.obj, .k = 1 };
+    var r1: RcElem = .{ .s = s2.payload.obj, .k = 2 };
+    const ma = collections.tky_mut_array_new_aos(&rc_desc);
+    const mv: *abi.TkyVec = @ptrCast(@alignCast(ma.payload.obj.?));
+    collections.tky_mut_array_push_aos_slow(mv, &r0, &rc_desc);
+    collections.tky_mut_array_push_aos_slow(mv, &r1, &rc_desc);
+    var out_rc: abi.TkyVal = abi.tkyUnit();
+    collections.tky_vec_read_val_obj_out(ma.payload.obj, 1, &out_rc);
+    try std.testing.expectEqual(@as(i64, 2), rc.tky_box_get(out_rc, 1).payload.i64_val);
+    rc.release(out_rc);
+    // Self-overwrite aliasing slot 0 into slot 0 and pushing slot 0!
+    const slot0_ptr: *const anyopaque = @as([*]const u8, @ptrCast(mv.data.?));
+    collections.tky_mut_array_set_aos_slow(mv, 0, slot0_ptr, &rc_desc);
+    collections.tky_mut_array_push_aos_slow(mv, slot0_ptr, &rc_desc);
+    try std.testing.expectEqual(@as(i64, 3), collections.tky_mut_array_len(ma));
+    const popped = collections.tky_mut_array_pop(ma);
+    rc.release(popped);
+    try std.testing.expectEqual(@as(i64, 2), collections.tky_mut_array_len(ma));
+    // Polymorphic push with wrong type demotes cleanly and preserves RC
+    collections.tky_mut_array_push(ma, abi.tkyInt(99));
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, mv.hdr.tag);
+    try std.testing.expectEqual(@as(i64, 3), collections.tky_mut_array_len(ma));
+    collections.tky_mut_array_clear(ma);
+    collections.tky_mut_array_ensure_layout_aos_inplace(ma, &rc_desc);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, mv.hdr.tag);
+    collections.tky_mut_array_push_aos_slow(mv, &r0, &rc_desc);
+    rc.tky_promote_shared_val(ma);
+    try std.testing.expectEqual(abi.SHARED_ATOMIC, abi.objMeta(s1.payload.obj.?).shared);
+    rc.release(ma);
+    rc.release(s2);
+    rc.release(s1);
+
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}

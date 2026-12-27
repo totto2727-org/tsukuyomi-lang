@@ -731,10 +731,24 @@ pub export fn tky_promote_shared_obj(obj: ?*abi.TkyObjHeader) callconv(.c) void 
         },
         abi.TKY_OBJ_ARRAY, abi.TKY_OBJ_MUT_ARRAY => {
             const v: *abi.TkyVec = @ptrCast(@alignCast(o));
-            if (v.hdr.tag != abi.TKY_ARRAY_LAYOUT_VAL) return;
-            if (v.data) |data| {
-                for (0..v.len) |i| {
-                    tky_promote_shared_val(data[i]);
+            if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL) {
+                if (v.data) |data| {
+                    for (0..v.len) |i| {
+                        tky_promote_shared_val(data[i]);
+                    }
+                }
+            } else if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_AOS) {
+                if (abi.vecAosDesc(&v.hdr)) |desc| {
+                    if (abi.aosDescHasRc(desc)) {
+                        if (desc.promote_elem) |prom| {
+                            if (v.data) |data| {
+                                const base: [*]u8 = @ptrCast(data);
+                                for (0..v.len) |i| {
+                                    prom(base + i * desc.elem_size);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         },
@@ -1023,6 +1037,31 @@ pub export fn tky_val_eq(a: abi.TkyVal, b: abi.TkyVal) callconv(.c) bool {
                             }
                             break :blk true;
                         }
+                        if (oa.tag == abi.TKY_ARRAY_LAYOUT_AOS) {
+                            const desc_a = abi.vecAosDesc(oa);
+                            const desc_b = abi.vecAosDesc(ob);
+                            const da_raw: [*]const u8 = @ptrCast(va.data orelse break :blk false);
+                            const db_raw: [*]const u8 = @ptrCast(vb.data orelse break :blk false);
+                            if (abi.aosDescMatches(desc_a, desc_b)) {
+                                const desc = desc_a.?;
+                                const elem_sz: usize = desc.elem_size;
+                                if (desc.eq_elem) |eq_fn| {
+                                    for (0..va.len) |i| {
+                                        if (eq_fn(da_raw + i * elem_sz, db_raw + i * elem_sz) == 0) break :blk false;
+                                    }
+                                    break :blk true;
+                                }
+                            }
+                            for (0..va.len) |i| {
+                                const ea = collections.vecReadVal(va, i);
+                                const eb = collections.vecReadVal(vb, i);
+                                const eq = tky_val_eq(ea, eb);
+                                release(ea);
+                                release(eb);
+                                if (!eq) break :blk false;
+                            }
+                            break :blk true;
+                        }
                         if (oa.tag != abi.TKY_ARRAY_LAYOUT_VAL) {
                             if (oa == ob) break :blk true;
                             const elem_sz = collections.vecElemSize(oa.tag);
@@ -1038,10 +1077,15 @@ pub export fn tky_val_eq(a: abi.TkyVal, b: abi.TkyVal) callconv(.c) bool {
                         break :blk true;
                     }
                     if (va.data == null or vb.data == null) break :blk false;
+                    const a_aos = oa.tag == abi.TKY_ARRAY_LAYOUT_AOS;
+                    const b_aos = ob.tag == abi.TKY_ARRAY_LAYOUT_AOS;
                     for (0..va.len) |i| {
-                        if (!tky_val_eq(collections.vecBorrowVal(va, i), collections.vecBorrowVal(vb, i))) {
-                            break :blk false;
-                        }
+                        const ea = if (a_aos) collections.vecReadVal(va, i) else collections.vecBorrowVal(va, i);
+                        const eb = if (b_aos) collections.vecReadVal(vb, i) else collections.vecBorrowVal(vb, i);
+                        const eq = tky_val_eq(ea, eb);
+                        if (a_aos) release(ea);
+                        if (b_aos) release(eb);
+                        if (!eq) break :blk false;
                     }
                     break :blk true;
                 },
@@ -1163,8 +1207,11 @@ pub fn valHashU32(v: abi.TkyVal) u32 {
                     var h: u32 = 2166136261 ^ abi.TKY_OBJ_ARRAY;
                     h = (h *% 16777619) ^ @as(u32, @truncate(a.len));
                     if (a.data != null) {
+                        const is_aos = a.hdr.tag == abi.TKY_ARRAY_LAYOUT_AOS;
                         for (0..a.len) |i| {
-                            h = (h *% 16777619) ^ valHashU32(collections.vecBorrowVal(a, i));
+                            const elem = if (is_aos) collections.vecReadVal(a, i) else collections.vecBorrowVal(a, i);
+                            h = (h *% 16777619) ^ valHashU32(elem);
+                            if (is_aos) release(elem);
                         }
                     }
                     break :blk h;
@@ -1275,8 +1322,14 @@ pub fn valCmpImpl(a: abi.TkyVal, b: abi.TkyVal) c_int {
                     const va: *const abi.TkyVec = @ptrCast(@alignCast(oa));
                     const vb: *const abi.TkyVec = @ptrCast(@alignCast(ob));
                     const mlen = @min(va.len, vb.len);
+                    const a_aos = va.hdr.tag == abi.TKY_ARRAY_LAYOUT_AOS;
+                    const b_aos = vb.hdr.tag == abi.TKY_ARRAY_LAYOUT_AOS;
                     for (0..mlen) |i| {
-                        const c = valCmpImpl(collections.vecBorrowVal(va, i), collections.vecBorrowVal(vb, i));
+                        const ea = if (a_aos) collections.vecReadVal(va, i) else collections.vecBorrowVal(va, i);
+                        const eb = if (b_aos) collections.vecReadVal(vb, i) else collections.vecBorrowVal(vb, i);
+                        const c = valCmpImpl(ea, eb);
+                        if (a_aos) release(ea);
+                        if (b_aos) release(eb);
                         if (c != 0) break :blk c;
                     }
                     break :blk if (va.len < vb.len) -1 else if (va.len > vb.len) 1 else 0;

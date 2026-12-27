@@ -154,6 +154,34 @@ _Static_assert(offsetof(TkyString, data) == 32, "TkyString.data offset must be 3
 #define TKY_ARRAY_LAYOUT_U32 9U
 #define TKY_ARRAY_LAYOUT_F32 10U
 #define TKY_ARRAY_LAYOUT_U64 11U
+#define TKY_ARRAY_LAYOUT_AOS 12U
+
+#define TKY_AOS_FLAG_HAS_RC 1U
+
+typedef struct TkyAosDesc {
+    uint64_t layout_hash;
+    uint32_t elem_size;
+    uint32_t elem_align;
+    uint32_t flags;
+    uint32_t _pad;
+    void (*drop_elem)(void* elem);
+    void (*retain_elem)(const void* elem);
+    void (*promote_elem)(void* elem);
+    void (*box_elem)(const void* elem, TkyVal* out);
+    int32_t (*unbox_elem)(const TkyVal* val, void* out_elem);
+    int32_t (*eq_elem)(const void* a, const void* b);
+} TkyAosDesc;
+
+_Static_assert(offsetof(TkyAosDesc, layout_hash) == 0, "TkyAosDesc.layout_hash offset must be 0");
+_Static_assert(offsetof(TkyAosDesc, elem_size) == 8, "TkyAosDesc.elem_size offset must be 8");
+_Static_assert(offsetof(TkyAosDesc, elem_align) == 12, "TkyAosDesc.elem_align offset must be 12");
+_Static_assert(offsetof(TkyAosDesc, flags) == 16, "TkyAosDesc.flags offset must be 16");
+_Static_assert(offsetof(TkyAosDesc, drop_elem) == 24, "TkyAosDesc.drop_elem offset must be 24");
+#if UINTPTR_MAX == 0xffffffffU
+_Static_assert(sizeof(TkyAosDesc) == 48, "TkyAosDesc must be 48 bytes on 32-bit");
+#else
+_Static_assert(sizeof(TkyAosDesc) == 72, "TkyAosDesc must be 72 bytes on 64-bit");
+#endif
 
 typedef struct {
     TkyObjHeader hdr;
@@ -817,6 +845,24 @@ TkyVal tky_array_set_i64_obj(TkyObjHeader* obj, int64_t idx, int64_t val);
 TkyVal tky_array_set_f64_obj(TkyObjHeader* obj, int64_t idx, double val);
 TkyVal tky_array_set_i64(TkyVal arr, int64_t idx, int64_t val);
 TkyVal tky_array_set_f64(TkyVal arr, int64_t idx, double val);
+TkyVal tky_array_empty_aos(const TkyAosDesc* desc);
+TkyVal tky_mut_array_new_aos(const TkyAosDesc* desc);
+TkyVal tky_mut_array_with_capacity_aos(int64_t cap, const TkyAosDesc* desc);
+TkyVal tky_mut_array_from_array_aos(TkyVal arr, const TkyAosDesc* desc);
+void tky_mut_array_push_aos_slow(TkyVec* v, const void* elem, const TkyAosDesc* desc);
+void tky_mut_array_set_aos_slow(TkyVec* v, int64_t idx, const void* elem, const TkyAosDesc* desc);
+TkyObjHeader* tky_array_push_aos_obj(TkyObjHeader* obj, const void* elem, const TkyAosDesc* desc);
+TkyVal tky_array_push_aos(TkyVal arr, const void* elem, const TkyAosDesc* desc);
+TkyObjHeader* tky_array_unsafe_set_aos_obj(TkyObjHeader* obj, int64_t idx, const void* elem, const TkyAosDesc* desc);
+TkyVal tky_array_unsafe_set_aos(TkyVal arr, int64_t idx, const void* elem, const TkyAosDesc* desc);
+TkyVal tky_array_set_aos_obj(TkyObjHeader* obj, int64_t idx, const void* elem, const TkyAosDesc* desc);
+TkyVal tky_array_set_aos(TkyVal arr, int64_t idx, const void* elem, const TkyAosDesc* desc);
+TkyObjHeader* tky_array_ensure_layout_aos_obj(TkyObjHeader* obj, const TkyAosDesc* desc);
+TkyVal tky_array_ensure_layout_aos(TkyVal arr, const TkyAosDesc* desc);
+void tky_mut_array_ensure_layout_aos_obj_inplace(TkyObjHeader* obj, const TkyAosDesc* desc);
+void tky_mut_array_ensure_layout_aos_inplace(TkyVal arr, const TkyAosDesc* desc);
+int32_t tky_vec_get_aos_slow_obj(const TkyObjHeader* obj, int64_t idx, void* out_elem, const TkyAosDesc* desc);
+void tky_vec_read_val_obj_out(const TkyObjHeader* obj, int64_t idx, TkyVal* out);
 TkyVal tky_array_slice(TkyVal arr, int64_t start, int64_t end);
 TkyVal tky_array_slice_opt(TkyVal arr, int64_t start, int64_t end);
 TkyVal tky_array_slice_clamped(TkyVal arr, int64_t start, int64_t end);

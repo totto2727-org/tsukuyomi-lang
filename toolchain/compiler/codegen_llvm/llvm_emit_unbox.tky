@@ -2,57 +2,11 @@
 -- flat scalar records/tuples (MvFlatBox), specialized flat Array/MutableArray I64/F64
 -- builtins, and escape-driven stack-allocated boxes with RC elision.
 
-fn valTyToCodeL : @mir.MirValTy -> Int
-fn valTyToCodeL vt =
-  match vt with
-    | @mir.MvVal -> 5
-    | @mir.MvInt -> 1
-    | @mir.MvBool -> 2
-    | @mir.MvUnit -> 3
-    | @mir.MvObj -> 4
-    | @mir.MvI8 -> 6
-    | @mir.MvI16 -> 7
-    | @mir.MvI32 -> 8
-    | @mir.MvU8 -> 9
-    | @mir.MvU16 -> 10
-    | @mir.MvU32 -> 11
-    | @mir.MvU64 -> 12
-    | @mir.MvF32 -> 13
-    | @mir.MvF64 -> 14
-    | @mir.MvOptInt -> 15
-    | @mir.MvSimd ty -> 1000 + @simd_opt.simdElemCode ty.elem * 100 + ty.lanes
-    | @mir.MvFlatBox k fs -> @mir_facts.encodeFlatBoxCode k (valTyListToCodesL fs)
-
 fn valTyListToCodesL : Array @mir.MirValTy -> Array Int
-fn valTyListToCodesL fs =
-  let n = @array.len fs
-  if n == 0 then []
-  else
-    let c0 = valTyToCodeL (listItemL fs 0)
-    if n == 1 then [c0]
-    else
-      let c1 = valTyToCodeL (listItemL fs 1)
-      if n == 2 then [c0, c1]
-      else
-        let c2 = valTyToCodeL (listItemL fs 2)
-        if n == 3 then [c0, c1, c2]
-        else [c0, c1, c2, valTyToCodeL (listItemL fs 3)]
+fn valTyListToCodesL fs = @lrt.valTyListToCodesL fs
 
 fn flatBoxSigL : Int -> Array @mir.MirValTy -> String
-fn flatBoxSigL kind fields =
-  @mir_facts.flatBoxCSigSuffix kind (valTyListToCodesL fields)
-
-fn formatFlatBoxLlvmFieldsLoopL : Array @mir.MirValTy -> Int -> Int -> String
-fn formatFlatBoxLlvmFieldsLoopL fs i n =
-  if i >= n then ""
-  else
-    let cur = valTyLlvm (listItemL fs i)
-    if i + 1 >= n then cur
-    else cur ++ ", " ++ formatFlatBoxLlvmFieldsLoopL fs (i + 1) n
-
-fn formatFlatBoxLlvmFieldsL : Array @mir.MirValTy -> String
-fn formatFlatBoxLlvmFieldsL fs =
-  formatFlatBoxLlvmFieldsLoopL fs 0 (@array.len fs)
+fn flatBoxSigL kind fields = @lrt.flatBoxSigL kind fields
 
 fn isTempBoxedValTyL : @mir.MirValTy -> Bool
 fn isTempBoxedValTyL vt = @lrt.isTempBoxedValTyL vt
@@ -543,10 +497,203 @@ fn tryEmitFastArrOpL c dst op suf low argLl vt args =
         true
       else false
 
+fn emitAosArrayBuiltinL : LlvmFnCtx -> Int -> String -> String -> Array Int -> Bool -> Bool with { Mut }
+fn emitAosArrayBuiltinL c dst op suf args unchecked =
+  let key = @mir_facts.stripAosSuffix suf
+  let (ok, _) = @lrt.flatLayoutPhys c.mod.abi key
+  if not ok then false
+  else
+    let _ = reqAosLayout c.mod key
+    let fastOk =
+      if c.isFast && @array.len args >= 1 && @mir_facts.isFlatLayoutPodKey key then
+        let pIdx = borrowedParamAtL c.borrowedParam (listItemL args 0)
+        if pIdx < 0 then false
+        else
+          let entry = @mutableMap.getOr c.fastArrData (@int.toString pIdx) ""
+          if not (@str.startsWith entry ("#" ++ key ++ ":")) then false
+          else
+            let isPush = op == "mutableArray.push"
+            let isRead = op == "array.getOr" || op == "array.unsafeGet" || op == "mutableArray.getOr" || op == "mutableArray.unsafeGet"
+            let isWrite = op == "mutableArray.setVoid" || op == "mutableArray.unsafeSet"
+            let idxExpr = if isRead || isWrite then loadLocalAsL c (listItemL args 1) @mir.MvInt else "0"
+            let valExpr = if isPush then loadLocalAsL c (listItemL args 1) (@mir.MvFlatLayout key) else if isWrite then loadLocalAsL c (listItemL args 2) (@mir.MvFlatLayout key) else @lrt.flatLayoutZero key
+            let (hit, res, resTy) = @lrt.tryEmitFastAosArrOpIrL (fnSinkL c) op key entry idxExpr valExpr isPush
+            if hit then
+              let _ = storeLocalTypedL c dst res resTy
+              true
+            else false
+      else false
+    if fastOk then true
+    else
+      let tempBoxes = @mutableArray.new ()
+      let tempFlat = @mutableArray.new ()
+      let tempFlatKeys = @mutableArray.new ()
+      let loadAs = \idx ty ->
+        let aid = listItemL args idx
+        let srcTy = if c.isFast then fastLocalTyL c aid else @mir.MvVal
+        let v = loadLocalAsL c aid ty
+        let _ =
+          match ty with
+            | @mir.MvFlatLayout fk ->
+              if @lrt.isRcFlatLayoutKeyL fk && not (valTyEqL srcTy ty) then
+                let _ = @mutableArray.push tempFlat v
+                @mutableArray.push tempFlatKeys fk
+              else ()
+            | _ -> ()
+        v
+      let loadObjPtr = \idx -> boxedOrFastObjPtrL c (listItemL args idx) (unchecked && (op == "array.unsafeGet" || op == "mutableArray.unsafeGet" || op == "mutableArray.unsafeSet"))
+      let loadVal = \idx ->
+        let aid = listItemL args idx
+        let v = loadLocalAsL c aid @mir.MvVal
+        let _ = if isTempBoxedLocalL c aid then @mutableArray.push tempBoxes v else ()
+        v
+      let (handled, res, resTy, rcKind) = @lrt.emitAosArrayBuiltinIrL (fnSinkL c) op key c.isFast unchecked loadAs loadObjPtr loadVal
+      let _ = releaseTempBoxesL c tempBoxes 0
+      let _ = releaseTempFlatL c tempFlat tempFlatKeys 0
+      if handled then
+        let _ =
+          if op == "array.set" || op == "array.get" || op == "mutableArray.get" || op == "mutableArray.set" then
+            storeLocalKindL c dst res @mir.MvVal (lRcMayObj ())
+          else storeLocalKindL c dst res resTy rcKind
+        true
+      else false
+
+fn trackTempBoxArgL : LlvmFnCtx -> Int -> @mir.MirValTy -> String -> MutableArray String -> Unit with { Mut }
+fn trackTempBoxArgL c aid pty av tmpBoxes =
+  if isTempBoxedLocalL c aid && isObjOrValTyL pty then
+    let packed =
+      match pty with
+        | @mir.MvObj -> packObjL c av
+        | _ -> av
+    @mutableArray.push tmpBoxes packed
+  else ()
+
+fn trackTempFlatArgL : LlvmFnCtx -> @mir.MirValTy -> @mir.MirValTy -> String -> MutableArray String -> MutableArray String -> Unit with { Mut }
+fn trackTempFlatArgL _c srcTy pty av tmpFlats tmpFlatKeys =
+  match pty with
+    | @mir.MvFlatLayout fk ->
+      if @lrt.isRcFlatLayoutKeyL fk && not (valTyEqL srcTy pty) then
+        let _ = @mutableArray.push tmpFlats av
+        @mutableArray.push tmpFlatKeys fk
+      else ()
+    | _ -> ()
+
+fn releaseTempFlatL : LlvmFnCtx -> MutableArray String -> MutableArray String -> Int -> Unit with { Mut }
+fn releaseTempFlatL c vals keys i =
+  if i < 0 || i >= @mutableArray.len vals || i >= @mutableArray.len keys then ()
+  else
+    let _ = emitReleaseExprL c (@mutableArray.at vals i) (@mir.MvFlatLayout (@mutableArray.at keys i))
+    releaseTempFlatL c vals keys (i + 1)
+
+fn emitReleaseFlatSlotL : LlvmFnCtx -> Int -> String -> Unit with { Mut }
+fn emitReleaseFlatSlotL c id dk =
+  if @lrt.isRcFlatLayoutKeyL dk then
+    let tyS = valTyLlvmAbi c.mod.abi (@mir.MvFlatLayout dk)
+    let alS = valAlignLlvmAbi c.mod.abi (@mir.MvFlatLayout dk)
+    let slot = fastLocalSlotL c id
+    let v = freshTmp c
+    let _ = emitInst c (v ++ " = load " ++ tyS ++ ", ptr " ++ slot ++ ", align " ++ alS)
+    let _ = emitReleaseExprL c v (@mir.MvFlatLayout dk)
+    emitInst c ("store " ++ tyS ++ " " ++ valZeroLlvm (@mir.MvFlatLayout dk) ++ ", ptr " ++ slot ++ ", align " ++ alS)
+  else ()
+
+fn armTagOfCondL : @mir.MirPatCond -> Int
+fn armTagOfCondL cond =
+  match cond with
+    | @mir.CondTagEq t -> t
+    | _ -> -1
+
+fn emitEqFlatL : LlvmFnCtx -> Int -> @mir.MirValTy -> String -> @mir.MirValTy -> String -> Bool -> Bool with { Mut }
+fn emitEqFlatL c dst lt lv rt rv negate =
+  match lt with
+    | @mir.MvFlatLayout lk ->
+      match rt with
+        | @mir.MvFlatLayout rk ->
+          if lk == rk then
+            let _ = reqAosLayout c.mod lk
+            let _ = storeLocalTypedL c dst (@lrt.emitFlatLayoutEqIrL (fnSinkL c) lv rv lk negate) @mir.MvBool
+            true
+          else false
+        | _ -> false
+    | _ -> false
+
+fn emitMatchCondFlatL : LlvmFnCtx -> Int -> Int -> String with { Mut }
+fn emitMatchCondFlatL c scrut t =
+  match fastLocalTyL c scrut with
+    | @mir.MvFlatLayout key ->
+      let _ = reqAosLayout c.mod key
+      let tg = @lrt.emitFlatLayoutTagIrL (fnSinkL c) (loadLocalAsL c scrut (@mir.MvFlatLayout key)) key
+      let r = freshTmp c
+      let _ = emitInst c (r ++ " = icmp eq i64 " ++ tg ++ ", " ++ @int.toString t)
+      r
+    | _ ->
+      let _ = reqHelper c.mod "box_tag_obj"
+      let obj = loadLocalAsL c scrut @mir.MvObj
+      let tag = freshTmp c
+      let r = freshTmp c
+      let _ = emitInst c (tag ++ " = call fastcc i32 @__tky_box_tag_obj(ptr noundef " ++ obj ++ ")")
+      let _ = emitInst c (r ++ " = icmp eq i32 " ++ tag ++ ", " ++ @int.toString t)
+      r
+
+fn emitSwitchTagValL : LlvmFnCtx -> Int -> String with { Mut }
+fn emitSwitchTagValL c scrut =
+  if c.isFast then
+    match fastLocalTyL c scrut with
+      | @mir.MvFlatLayout key ->
+        let _ = reqAosLayout c.mod key
+        let tg = @lrt.emitFlatLayoutTagIrL (fnSinkL c) (loadLocalAsL c scrut (@mir.MvFlatLayout key)) key
+        let r = freshTmp c
+        let _ = emitInst c (r ++ " = trunc i64 " ++ tg ++ " to i32")
+        r
+      | _ ->
+        let _ = reqHelper c.mod "box_tag_obj"
+        let obj = loadLocalAsL c scrut @mir.MvObj
+        let tag = freshTmp c
+        let _ = emitInst c (tag ++ " = call fastcc i32 @__tky_box_tag_obj(ptr noundef " ++ obj ++ ")")
+        tag
+  else
+    let _ = reqHelper c.mod "box_tag_obj"
+    let obj = loadLocalAsL c scrut @mir.MvObj
+    let tag = freshTmp c
+    let _ = emitInst c (tag ++ " = call fastcc i32 @__tky_box_tag_obj(ptr noundef " ++ obj ++ ")")
+    tag
+
+fn emitFlatLayoutBindL : LlvmFnCtx -> Int -> Int -> String -> Int -> Int -> Unit with { Mut }
+fn emitFlatLayoutBindL c dst scrut key armTag idx =
+  let _ = reqAosLayout c.mod key
+  let sv = loadLocalAsL c scrut (@mir.MvFlatLayout key)
+  let (fv, ft) = @lrt.emitFlatLayoutBoxGetIrL (fnSinkL c) sv key armTag idx
+  storeLocalTypedL c dst fv ft
+
+fn emitFastMakeFlatLayoutL : LlvmFnCtx -> Int -> String -> Int -> Int -> Array Int -> Unit with { Mut }
+fn emitFastMakeFlatLayoutL c dst key kind tag fields =
+  let _ = reqAosLayout c.mod key
+  let nf = @array.len fields
+  let loadField = \idx ty ->
+    let fid = listItemL fields idx
+    let srcTy = fastLocalTyL c fid
+    let v = loadLocalAsL c fid ty
+    let isTemp =
+      match ty with
+        | @mir.MvVal -> isTempBoxedValTyL srcTy
+        | @mir.MvObj -> isTempBoxedValTyL srcTy
+        | @mir.MvFlatLayout fk -> @lrt.isRcFlatLayoutKeyL fk && not (valTyEqL srcTy ty)
+        | _ -> false
+    (v, isTemp)
+  let res = @lrt.emitFlatLayoutMakeBoxIrL (fnSinkL c) key kind tag nf loadField
+  storeLocalTypedL c dst res (@mir.MvFlatLayout key)
+
+fn emitBoxTagFlatL : LlvmFnCtx -> Int -> Int -> String -> Unit with { Mut }
+fn emitBoxTagFlatL c dst target key =
+  let _ = reqAosLayout c.mod key
+  let sv = loadLocalAsL c target (@mir.MvFlatLayout key)
+  storeLocalTypedL c dst (@lrt.emitFlatLayoutTagIrL (fnSinkL c) sv key) @mir.MvInt
+
 fn emitFlatArrayBuiltinL : LlvmFnCtx -> Int -> String -> Array Int -> Bool -> Bool with { Mut }
 fn emitFlatArrayBuiltinL c dst name args unchecked =
   let (op, suf) = @mir_facts.splitFlatArrayBuiltin name
   if @str.len op == 0 then false
+  else if @mir_facts.isAosSuffix suf then emitAosArrayBuiltinL c dst op suf args unchecked
   else
     let (low, lay, argLl, vt, isSigned, isBool) = @lrt.flatUnboxSpecL suf
     if @str.len low == 0 then false

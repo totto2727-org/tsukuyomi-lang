@@ -733,6 +733,10 @@ pub fn Make(comptime rt: type) type {
             const ui: usize = @intCast(idx);
             if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_I64) return abi.tkyInt(arrayDataI64(v)[ui]);
             if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_F64) return abi.tkyF64(arrayDataF64(v)[ui]);
+            if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_AOS) {
+                @branchHint(.unlikely);
+                return rt.collections.tky_array_get(abi.tkyObj(@constCast(obj)), idx);
+            }
             return retain(v.data.?[ui]);
         }
 

@@ -1461,7 +1461,7 @@ fn syncMainResume(
 fn syncMainDrop(raw_frame: ?*abi.TkyCoroFrame) callconv(.c) void {
     const f: *TkySyncMainFrame = @ptrCast(@alignCast(raw_frame.?));
     rc.tky_shared_env_unref(f.hdr.owned_env);
-    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkySyncMainFrame));
+    std.c.free(@ptrCast(f));
 }
 
 const TkyNativeTaskFrame = struct {
@@ -4021,8 +4021,8 @@ fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn)
     const main_frame = if (entry_create) |create_fn|
         create_fn().?
     else blk: {
-        const mf = allocCoroFrame(TkySyncMainFrame, syncMainResume, syncMainDrop);
-        mf.entry = entry.?;
+        const mf: *TkySyncMainFrame = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(TkySyncMainFrame), "TkySyncMainFrame").?));
+        mf.* = .{ .hdr = .{ .resume_fn = syncMainResume, .drop_fn = syncMainDrop }, .entry = entry.? };
         break :blk &mf.hdr;
     };
     const main_fiber = fiberCreateStacklessFromFrame(true, main_frame, null, null);
