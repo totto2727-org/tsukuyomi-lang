@@ -1006,4 +1006,107 @@ mod tests {
         let mut r_wt = expect_ok(&wt_bytes);
         assert!(r_wt.read_u32().expect("wt diff") >= 1);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_worktree_reads_symlink_target_not_external_file() {
+        let dir = TempDir::new("diff-symlink-repo");
+        let outside = TempDir::new("diff-symlink-outside");
+        let git_dir = init_normal_repo(&dir);
+        let cfg_path = Path::new(&git_dir).join("config");
+        let mut cfg = std::fs::read_to_string(&cfg_path).expect("read cfg");
+        cfg.push_str("\n[user]\n\tname = Ada\n\temail = ada@example.test\n");
+        std::fs::write(&cfg_path, cfg).expect("write cfg");
+
+        write_file(dir.path(), "tracked.txt", b"original\n");
+        expect_ok(
+            &Req::new(Op::Stage)
+                .str(&git_dir)
+                .str_list(&["tracked.txt"])
+                .send(),
+        );
+        expect_ok(
+            &Req::new(Op::Commit)
+                .str(&git_dir)
+                .str("initial")
+                .str("")
+                .str("")
+                .str("")
+                .str("")
+                .i64(1_700_000_000)
+                .i64(0)
+                .send(),
+        );
+
+        let outside_file = outside.path().join("external.txt");
+        std::fs::write(&outside_file, b"EXTERNAL_CONTENT_SENTINEL\n").expect("write external");
+        let tracked = dir.path().join("tracked.txt");
+        std::fs::remove_file(&tracked).expect("remove tracked");
+        std::os::unix::fs::symlink(&outside_file, &tracked).expect("create symlink");
+
+        let resp = Req::new(Op::Diff).str(&git_dir).u8(1).send();
+        let mut r = expect_ok(&resp);
+        assert_eq!(r.read_u32().expect("file count"), 1);
+        assert_eq!(r.read_str().expect("old_path"), "tracked.txt");
+        assert_eq!(r.read_str().expect("new_path"), "tracked.txt");
+        let _status = r.read_u8().expect("status");
+        assert!(!r.read_bool().expect("is_binary"));
+        let hunk_count = r.read_u32().expect("hunk count");
+        assert!(hunk_count >= 1);
+
+        let mut lines = Vec::new();
+        for _ in 0..hunk_count {
+            let _old_start = r.read_u32().expect("old_start");
+            let _old_lines = r.read_u32().expect("old_lines");
+            let _new_start = r.read_u32().expect("new_start");
+            let _new_lines = r.read_u32().expect("new_lines");
+            let line_count = r.read_u32().expect("line count");
+            for _ in 0..line_count {
+                let _kind = r.read_u8().expect("line kind");
+                lines.push(r.read_str().expect("line content"));
+            }
+        }
+        let target_str = outside_file.to_str().expect("utf8 outside path");
+        assert!(
+            lines.iter().any(|line| line == target_str),
+            "expected symlink target path in diff lines, got {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains("EXTERNAL_CONTENT_SENTINEL")),
+            "diff must not contain external file contents, got {lines:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_rejects_symlinked_subdirectory_without_writing_odb() {
+        let dir = TempDir::new("stage-symlink-dir-repo");
+        let outside = TempDir::new("stage-symlink-dir-outside");
+        let git_dir = init_normal_repo(&dir);
+
+        let outside_file = outside.path().join("note.txt");
+        std::fs::write(&outside_file, b"OUTSIDE_DIR_SENTINEL\n").expect("write external");
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("sub")).expect("create dir symlink");
+
+        let (kind, _msg) = expect_err(
+            &Req::new(Op::Stage)
+                .str(&git_dir)
+                .str_list(&["sub/note.txt"])
+                .send(),
+        );
+        assert_eq!(kind, ErrorKind::InvalidRef as u8);
+
+        let objects_dir = Path::new(&git_dir).join("objects");
+        for entry in std::fs::read_dir(&objects_dir).expect("read objects dir") {
+            let entry = entry.expect("dir entry");
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                name == "info" || name == "pack",
+                "unexpected object directory written: {name}"
+            );
+        }
+    }
 }

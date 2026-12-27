@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use bstr::{BStr, BString, ByteSlice};
 use gix::Repository;
@@ -500,6 +500,58 @@ fn validate_rel_path(raw: &str) -> Result<String, BridgeError> {
         )));
     }
     Ok(parts.join("/"))
+}
+
+fn validate_worktree_intermediate_dirs(workdir: &Path, rel: &str) -> Result<PathBuf, BridgeError> {
+    let mut current = workdir.to_path_buf();
+    let mut comps = Path::new(rel).components().peekable();
+    while let Some(comp) = comps.next() {
+        if comps.peek().is_none() {
+            break;
+        }
+        let Component::Normal(seg) = comp else {
+            return Err(BridgeError::invalid_ref(format!(
+                "invalid intermediate path component in '{rel}'"
+            )));
+        };
+        current.push(seg);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(BridgeError::invalid_ref(format!(
+                        "refusing to traverse symlinked directory in '{rel}'"
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(BridgeError::invalid_ref(format!(
+                        "intermediate path component is not a directory in '{rel}'"
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(workdir.join(rel));
+            }
+            Err(e) => {
+                return Err(BridgeError::io(format!(
+                    "failed to inspect directory component for '{rel}': {e}"
+                )));
+            }
+        }
+    }
+    Ok(workdir.join(rel))
+}
+
+fn read_symlink_target_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let target = std::fs::read_link(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(target.as_os_str().as_bytes().to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(target.to_string_lossy().into_owned().into_bytes())
+    }
 }
 
 fn op_init(path: &str, is_bare: bool) -> Result<RepoInfo, BridgeError> {
@@ -1010,8 +1062,20 @@ fn op_diff(
                     .entry_by_path(st.path.as_bytes().as_bstr())
                     .map(|e| read_blob_bytes(&repo, e.id))
                     .unwrap_or_default();
-                let disk_path = workdir.join(&st.path);
-                let new_bytes = std::fs::read(&disk_path).unwrap_or_default();
+                let new_bytes = match validate_rel_path(&st.path)
+                    .and_then(|rel| validate_worktree_intermediate_dirs(workdir, &rel))
+                {
+                    Ok(disk_path) => match std::fs::symlink_metadata(&disk_path) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            read_symlink_target_bytes(&disk_path).unwrap_or_default()
+                        }
+                        Ok(meta) if meta.is_file() => {
+                            std::fs::read(&disk_path).unwrap_or_default()
+                        }
+                        Ok(_) | Err(_) => Vec::new(),
+                    },
+                    Err(_) => Vec::new(),
+                };
                 let diff_status = match st.worktree_state {
                     STATUS_DELETED => DIFF_DELETED,
                     STATUS_TYPE_CHANGED => DIFF_TYPE_CHANGED,
@@ -1282,7 +1346,7 @@ fn op_stage(git_dir: &str, paths: &[String]) -> Result<(), BridgeError> {
     let mut index = load_or_create_index(&repo)?;
     for raw in paths {
         let rel = validate_rel_path(raw)?;
-        let full = workdir.join(&rel);
+        let full = validate_worktree_intermediate_dirs(workdir, &rel)?;
         match std::fs::symlink_metadata(&full) {
             Ok(meta) => {
                 if meta.is_dir() {
@@ -1291,16 +1355,9 @@ fn op_stage(git_dir: &str, paths: &[String]) -> Result<(), BridgeError> {
                     )));
                 }
                 let (oid, mode) = if meta.file_type().is_symlink() {
-                    let target = std::fs::read_link(&full).map_err(|e| {
+                    let target_vec = read_symlink_target_bytes(&full).map_err(|e| {
                         BridgeError::io(format!("failed to read symlink '{rel}': {e}"))
                     })?;
-                    #[cfg(unix)]
-                    let target_vec: Vec<u8> = {
-                        use std::os::unix::ffi::OsStrExt;
-                        target.as_os_str().as_bytes().to_vec()
-                    };
-                    #[cfg(not(unix))]
-                    let target_vec: Vec<u8> = target.to_string_lossy().into_owned().into_bytes();
                     let id = repo
                         .write_blob(&target_vec)
                         .map_err(|e| BridgeError::io(format!("failed to write symlink blob: {e}")))?
@@ -1559,7 +1616,8 @@ fn op_is_ignored(git_dir: &str, rel_path: &str) -> Result<bool, BridgeError> {
             gix_worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
         )
         .map_err(|e| BridgeError::io(format!("failed to load ignore rules: {e}")))?;
-    let is_dir = std::fs::symlink_metadata(workdir.join(&rel))
+    let full = validate_worktree_intermediate_dirs(workdir, &rel)?;
+    let is_dir = std::fs::symlink_metadata(&full)
         .map(|m| m.is_dir())
         .unwrap_or(false);
     let mode = if is_dir {

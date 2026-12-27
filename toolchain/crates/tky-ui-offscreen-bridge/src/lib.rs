@@ -153,7 +153,23 @@ unsafe fn read_slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
     if len == 0 {
         return Some(&[]);
     }
-    if ptr.is_null() {
+    if ptr.is_null() || len > isize::MAX as usize {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts(ptr, len) })
+}
+
+unsafe fn read_f64_slice<'a>(ptr: *const f64, len: usize) -> Option<&'a [f64]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    if ptr.is_null() || !(ptr as usize).is_multiple_of(core::mem::align_of::<f64>()) {
+        return None;
+    }
+    if !len
+        .checked_mul(core::mem::size_of::<f64>())
+        .is_some_and(|b| b <= isize::MAX as usize)
+    {
         return None;
     }
     Some(unsafe { core::slice::from_raw_parts(ptr, len) })
@@ -587,13 +603,7 @@ pub unsafe extern "C" fn tky_ui_offscreen_render_canvas_rgba_buf(
     clear_rgba_out(out_rgba, out_len, out_px_w, out_px_h);
     let res = catch_unwind(AssertUnwindSafe(|| -> Option<RgbaImage> {
         let ops = unsafe { read_slice(ops_ptr, ops_len)? };
-        let slots = if slots_len == 0 {
-            &[]
-        } else if slots_ptr.is_null() {
-            return None;
-        } else {
-            unsafe { core::slice::from_raw_parts(slots_ptr, slots_len) }
-        };
+        let slots = unsafe { read_f64_slice(slots_ptr, slots_len)? };
         render_canvas_ops_rgba(width, height, scale, ops, slots).ok()
     }));
     match res {
@@ -842,6 +852,63 @@ mod tests {
             );
             let err_s = CStr::from_ptr(err_ptr).to_str().expect("utf8");
             assert!(err_s.starts_with("ERR:"), "got {err_s}");
+        }
+    }
+
+    #[test]
+    fn canvas_rgba_buf_rejects_misaligned_and_oversized_slices() {
+        let mut out_rgba = core::ptr::null();
+        let mut out_len = 0usize;
+        let mut out_pw = 0u32;
+        let mut out_ph = 0u32;
+
+        let ops = b"TCNV\x01\x00\x00\x00\x00\x00\x00\x00";
+        let aligned_backing = [0.0f64; 2];
+        let misaligned_ptr = unsafe { aligned_backing.as_ptr().cast::<u8>().add(1) }.cast::<f64>();
+        let oversized_slots_len = (isize::MAX as usize) / core::mem::size_of::<f64>() + 1;
+
+        unsafe {
+            assert!(read_slice(ops.as_ptr(), (isize::MAX as usize) + 1).is_none());
+            assert!(read_f64_slice(core::ptr::null(), 0).is_some());
+            assert!(read_f64_slice(core::ptr::null(), 1).is_none());
+            assert!(read_f64_slice(misaligned_ptr, 1).is_none());
+            assert!(read_f64_slice(aligned_backing.as_ptr(), oversized_slots_len).is_none());
+
+            assert_eq!(
+                tky_ui_offscreen_render_canvas_rgba_buf(
+                    4,
+                    4,
+                    1.0,
+                    ops.as_ptr(),
+                    ops.len(),
+                    misaligned_ptr,
+                    1,
+                    &mut out_rgba,
+                    &mut out_len,
+                    &mut out_pw,
+                    &mut out_ph,
+                ),
+                -1
+            );
+            assert!(out_rgba.is_null() && out_len == 0 && out_pw == 0 && out_ph == 0);
+
+            assert_eq!(
+                tky_ui_offscreen_render_canvas_rgba_buf(
+                    4,
+                    4,
+                    1.0,
+                    ops.as_ptr(),
+                    ops.len(),
+                    aligned_backing.as_ptr(),
+                    oversized_slots_len,
+                    &mut out_rgba,
+                    &mut out_len,
+                    &mut out_pw,
+                    &mut out_ph,
+                ),
+                -1
+            );
+            assert!(out_rgba.is_null() && out_len == 0 && out_pw == 0 && out_ph == 0);
         }
     }
 }

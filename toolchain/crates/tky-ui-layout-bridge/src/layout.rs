@@ -442,6 +442,10 @@ impl LayoutEngine {
     }
 }
 
+fn ffi_guard(f: impl FnOnce() -> i64) -> i64 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(ERR_INVALID)
+}
+
 fn get_rect_field(handle: i64, node_idx: i64, field: RectField) -> i64 {
     let Some(id) = HandleId::try_from_raw(handle) else {
         return ERR_INVALID;
@@ -460,10 +464,12 @@ fn get_rect_field(handle: i64, node_idx: i64, field: RectField) -> i64 {
 /// Safe to call with any arguments from C; no pointers are dereferenced.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_create() -> i64 {
-    LAYOUT_TABLES
-        .insert(LayoutEngine::new())
-        .map(HandleId::as_raw)
-        .unwrap_or(ERR_INVALID)
+    ffi_guard(|| {
+        LAYOUT_TABLES
+            .insert(LayoutEngine::new())
+            .map(HandleId::as_raw)
+            .unwrap_or(ERR_INVALID)
+    })
 }
 
 /// Destroy a layout engine instance. Returns `0` on success or `-1` if missing.
@@ -472,14 +478,16 @@ pub unsafe extern "C" fn tky_ui_layout_create() -> i64 {
 /// Safe to call with any integer handle value; no pointers are dereferenced.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_destroy(handle: i64) -> i64 {
-    let Some(id) = HandleId::try_from_raw(handle) else {
-        return ERR_INVALID;
-    };
-    if LAYOUT_TABLES.remove(id) {
-        STATUS_OK
-    } else {
-        ERR_INVALID
-    }
+    ffi_guard(|| {
+        let Some(id) = HandleId::try_from_raw(handle) else {
+            return ERR_INVALID;
+        };
+        if LAYOUT_TABLES.remove(id) {
+            STATUS_OK
+        } else {
+            ERR_INVALID
+        }
+    })
 }
 
 /// Add a node configured by an IBSL v1 `i64` style slab. Returns its 0-based index or `-1`.
@@ -492,21 +500,23 @@ pub unsafe extern "C" fn tky_ui_layout_add_node(
     handle: i64,
     style_slab: *const TkyUiSlabHeader,
 ) -> i64 {
-    let Some(id) = HandleId::try_from_raw(handle) else {
-        return ERR_INVALID;
-    };
-    let Some(raw_style) = (unsafe { read_i64_slab(style_slab) }) else {
-        return ERR_INVALID;
-    };
-    let Some(style) = ParsedStyle::try_from_slab(raw_style) else {
-        return ERR_INVALID;
-    };
-    LAYOUT_TABLES
-        .with_mut(id, |engine| {
-            engine.add_node(style).map(|idx| idx.as_usize() as i64)
-        })
-        .flatten()
-        .unwrap_or(ERR_INVALID)
+    ffi_guard(|| {
+        let Some(id) = HandleId::try_from_raw(handle) else {
+            return ERR_INVALID;
+        };
+        let Some(raw_style) = (unsafe { read_i64_slab(style_slab) }) else {
+            return ERR_INVALID;
+        };
+        let Some(style) = ParsedStyle::try_from_slab(raw_style) else {
+            return ERR_INVALID;
+        };
+        LAYOUT_TABLES
+            .with_mut(id, |engine| {
+                engine.add_node(style).map(|idx| idx.as_usize() as i64)
+            })
+            .flatten()
+            .unwrap_or(ERR_INVALID)
+    })
 }
 
 /// Replace a parent node's children using an IBSL v1 `i64` slab of child node indices.
@@ -520,16 +530,18 @@ pub unsafe extern "C" fn tky_ui_layout_set_children(
     parent_idx: i64,
     children_slab: *const TkyUiSlabHeader,
 ) -> i64 {
-    let Some(id) = HandleId::try_from_raw(handle) else {
-        return ERR_INVALID;
-    };
-    let Some(children) = (unsafe { read_i64_slab(children_slab) }) else {
-        return ERR_INVALID;
-    };
-    match LAYOUT_TABLES.with_mut(id, |engine| engine.set_children(parent_idx, children)) {
-        Some(Some(())) => STATUS_OK,
-        Some(None) | None => ERR_INVALID,
-    }
+    ffi_guard(|| {
+        let Some(id) = HandleId::try_from_raw(handle) else {
+            return ERR_INVALID;
+        };
+        let Some(children) = (unsafe { read_i64_slab(children_slab) }) else {
+            return ERR_INVALID;
+        };
+        match LAYOUT_TABLES.with_mut(id, |engine| engine.set_children(parent_idx, children)) {
+            Some(Some(())) => STATUS_OK,
+            Some(None) | None => ERR_INVALID,
+        }
+    })
 }
 
 /// Compute layout starting at `root_idx` and cache rounded coordinates for reachable nodes.
@@ -543,17 +555,19 @@ pub unsafe extern "C" fn tky_ui_layout_compute(
     avail_w: i64,
     avail_h: i64,
 ) -> i64 {
-    let Some(id) = HandleId::try_from_raw(handle) else {
-        return ERR_INVALID;
-    };
-    let available = Size {
-        width: available_space_from_i64(avail_w),
-        height: available_space_from_i64(avail_h),
-    };
-    match LAYOUT_TABLES.with_mut(id, |engine| engine.compute(root_idx, available)) {
-        Some(Some(())) => STATUS_OK,
-        Some(None) | None => ERR_INVALID,
-    }
+    ffi_guard(|| {
+        let Some(id) = HandleId::try_from_raw(handle) else {
+            return ERR_INVALID;
+        };
+        let available = Size {
+            width: available_space_from_i64(avail_w),
+            height: available_space_from_i64(avail_h),
+        };
+        match LAYOUT_TABLES.with_mut(id, |engine| engine.compute(root_idx, available)) {
+            Some(Some(())) => STATUS_OK,
+            Some(None) | None => ERR_INVALID,
+        }
+    })
 }
 
 /// Return the cached viewport-absolute X coordinate for `node_idx`, or `-1` on error.
@@ -562,7 +576,7 @@ pub unsafe extern "C" fn tky_ui_layout_compute(
 /// Safe to call with any integer values; no pointers are dereferenced.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_get_x(handle: i64, node_idx: i64) -> i64 {
-    get_rect_field(handle, node_idx, RectField::AbsX)
+    ffi_guard(|| get_rect_field(handle, node_idx, RectField::AbsX))
 }
 
 /// Return the cached viewport-absolute Y coordinate for `node_idx`, or `-1` on error.
@@ -571,7 +585,7 @@ pub unsafe extern "C" fn tky_ui_layout_get_x(handle: i64, node_idx: i64) -> i64 
 /// Safe to call with any integer values; no pointers are dereferenced.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_get_y(handle: i64, node_idx: i64) -> i64 {
-    get_rect_field(handle, node_idx, RectField::AbsY)
+    ffi_guard(|| get_rect_field(handle, node_idx, RectField::AbsY))
 }
 
 /// Return the cached rounded width for `node_idx`, or `-1` on error.
@@ -580,7 +594,7 @@ pub unsafe extern "C" fn tky_ui_layout_get_y(handle: i64, node_idx: i64) -> i64 
 /// Safe to call with any integer values; no pointers are dereferenced.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_get_width(handle: i64, node_idx: i64) -> i64 {
-    get_rect_field(handle, node_idx, RectField::Width)
+    ffi_guard(|| get_rect_field(handle, node_idx, RectField::Width))
 }
 
 /// Return the cached rounded height for `node_idx`, or `-1` on error.
@@ -589,7 +603,7 @@ pub unsafe extern "C" fn tky_ui_layout_get_width(handle: i64, node_idx: i64) -> 
 /// Safe to call with any integer values; no pointers are dereferenced.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_get_height(handle: i64, node_idx: i64) -> i64 {
-    get_rect_field(handle, node_idx, RectField::Height)
+    ffi_guard(|| get_rect_field(handle, node_idx, RectField::Height))
 }
 
 /// Return the cached parent-relative X coordinate for `node_idx`, or `-1` on error.
@@ -598,7 +612,7 @@ pub unsafe extern "C" fn tky_ui_layout_get_height(handle: i64, node_idx: i64) ->
 /// Safe to call with any integer values; no pointers are dereferenced.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_get_rel_x(handle: i64, node_idx: i64) -> i64 {
-    get_rect_field(handle, node_idx, RectField::RelX)
+    ffi_guard(|| get_rect_field(handle, node_idx, RectField::RelX))
 }
 
 /// Return the cached parent-relative Y coordinate for `node_idx`, or `-1` on error.
@@ -607,7 +621,7 @@ pub unsafe extern "C" fn tky_ui_layout_get_rel_x(handle: i64, node_idx: i64) -> 
 /// Safe to call with any integer values; no pointers are dereferenced.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_get_rel_y(handle: i64, node_idx: i64) -> i64 {
-    get_rect_field(handle, node_idx, RectField::RelY)
+    ffi_guard(|| get_rect_field(handle, node_idx, RectField::RelY))
 }
 
 /// Return the count of currently active layout engine handles, or `-1` on lock error.
@@ -616,7 +630,7 @@ pub unsafe extern "C" fn tky_ui_layout_get_rel_y(handle: i64, node_idx: i64) -> 
 /// Safe to call from any thread; no pointers are dereferenced.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_active_handles() -> i64 {
-    LAYOUT_TABLES.active_count()
+    ffi_guard(|| LAYOUT_TABLES.active_count())
 }
 
 #[cfg(test)]
@@ -826,5 +840,11 @@ mod tests {
             assert_eq!(tky_ui_layout_destroy(h), 0);
             assert_eq!(tky_ui_layout_active_handles(), before);
         }
+    }
+
+    #[test]
+    fn ffi_guard_converts_panic_to_err_invalid() {
+        assert_eq!(ffi_guard(|| 42), 42);
+        assert_eq!(ffi_guard(|| panic!("simulated layout panic")), ERR_INVALID);
     }
 }
