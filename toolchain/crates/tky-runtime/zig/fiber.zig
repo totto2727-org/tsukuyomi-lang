@@ -1425,6 +1425,7 @@ fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
                     mutexUnlock(jl);
                     schedEnqueue(f);
                 } else {
+                    f.next = target.waiter;
                     target.waiter = f;
                     mutexUnlock(jl);
                 }
@@ -1440,12 +1441,15 @@ fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
                 const jl = joinLock(f);
                 mutexLock(jl);
                 f.finished = true;
-                const waiter = f.waiter;
+                var cur = f.waiter;
                 f.waiter = null;
                 mutexUnlock(jl);
 
-                if (waiter) |wf| {
+                while (cur) |wf| {
+                    const nxt = wf.next;
+                    wf.next = null;
                     schedEnqueue(wf);
+                    cur = nxt;
                 }
                 if (f.is_main) {
                     mutexLock(&g_sched.run_mu);
@@ -1647,15 +1651,13 @@ pub export fn tky_coro_park_join(
     const target = h.fiber.?;
     const jl = joinLock(target);
     mutexLock(jl);
-    const done = target.finished;
-    mutexUnlock(jl);
-    if (done) {
-        h.joined = true;
-        out_val.value = target.outcome.value;
-        target.outcome.value = abi.tkyUnit();
+    if (target.finished) {
+        out_val.value = rc.retain(target.outcome.value);
         out_status.* = target.status;
+        mutexUnlock(jl);
         return abi.TKY_CORO_READY;
     }
+    mutexUnlock(jl);
     const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
     self.park_arg = .{ .join_target = target };
     self.park_kind = .join;
@@ -1896,10 +1898,12 @@ pub export fn tky_fiber_join(
     const h: *TkyFiberHandle = @ptrCast(@alignCast(fiber_val.payload.obj.?));
     const target = h.fiber.?;
     fiberJoinRaw(ctx, target);
-    h.joined = true;
-    out.value = target.outcome.value;
-    target.outcome.value = abi.tkyUnit();
-    return target.status;
+    const jl = joinLock(target);
+    mutexLock(jl);
+    out.value = rc.retain(target.outcome.value);
+    const status = target.status;
+    mutexUnlock(jl);
+    return status;
 }
 
 // ============================================================================

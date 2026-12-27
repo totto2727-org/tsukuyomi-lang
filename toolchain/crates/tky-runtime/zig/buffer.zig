@@ -283,7 +283,7 @@ pub export fn tky_mut_buf_push_buf_slice(buf: abi.TkyVal, src: abi.TkyVal, start
     if (start < 0 or @as(u64, @bitCast(start)) >= from.len or len <= 0) return;
     const start_idx: usize = @intCast(start);
     const avail = from.len - start_idx;
-    const req: usize = @intCast(len);
+    const req: usize = std.math.cast(usize, len) orelse avail;
     const n = @min(avail, req);
     bufReserve(b, n);
     // Read `from.data` after reserve because `src` may alias `buf`.
@@ -359,7 +359,7 @@ pub export fn tky_mut_buf_unsafe_slice(buf: abi.TkyVal, start: i64, end: i64) ca
 
 pub export fn tky_mut_buf_index_of_byte(buf: abi.TkyVal, byte_val: i64, from: i64) callconv(.c) i64 {
     const b = bufAs(buf) orelse return -1;
-    const start: usize = if (from < 0) 0 else @intCast(from);
+    const start: usize = if (from < 0) 0 else (std.math.cast(usize, from) orelse return -1);
     if (start >= b.len) return -1;
     const data = b.data orelse return -1;
     // Match C's signed `% 256` normalized into `[0, 255]`.
@@ -399,7 +399,7 @@ pub export fn tky_mut_buf_bytes_ptr(buf: abi.TkyVal) callconv(.c) ?[*]u8 {
 
 pub export fn tky_mut_buf_resize_zero(buf: abi.TkyVal, new_len: i64) callconv(.c) void {
     const b = bufAs(buf) orelse return;
-    const target: usize = if (new_len > 0) @intCast(new_len) else 0;
+    const target: usize = if (new_len <= 0) 0 else (std.math.cast(usize, new_len) orelse rc.tky_oom_abort("MutableBuffer.resizeZero"));
     if (target > b.len) {
         bufReserve(b, target - b.len);
         @memset(b.data.?[b.len..target], 0);
@@ -474,8 +474,8 @@ pub export fn tky_slab_is_aligned64(slab: abi.TkyVal) callconv(.c) bool {
 }
 
 pub export fn tky_slab_alloc_bytes(byte_len: i64) callconv(.c) abi.TkyVal {
-    const n: u64 = if (byte_len > 0) @intCast(byte_len) else 0;
-    return abi.tkyObj(&slabAllocRaw(n, 1, @intCast(n)).hdr);
+    const n: usize = if (byte_len <= 0) 0 else (std.math.cast(usize, byte_len) orelse rc.tky_oom_abort("Slab.allocBytes"));
+    return abi.tkyObj(&slabAllocRaw(n, 1, n).hdr);
 }
 
 pub export fn tky_slab_alloc_i64(len: i64) callconv(.c) abi.TkyVal {
@@ -749,9 +749,12 @@ pub export fn tky_simd_store_slab(
         rc.stderrWrite("tky_rt: simd.storeSlab expects Slab\n");
         sys.abort();
     };
-    const total_bytes: usize = @intCast(src.len * src.elem_size);
-    tky_simd_check_bounds(byte_off, byte_len, @intCast(total_bytes), aligned);
-    const off: usize = @intCast(byte_off);
+    const src_len = std.math.cast(usize, src.len) orelse rc.tky_oom_abort("simd.storeSlab");
+    const src_elem = std.math.cast(usize, src.elem_size) orelse rc.tky_oom_abort("simd.storeSlab");
+    const total_bytes = std.math.mul(usize, src_len, src_elem) catch rc.tky_oom_abort("simd.storeSlab");
+    const total_i64 = std.math.cast(i64, total_bytes) orelse rc.tky_oom_abort("simd.storeSlab");
+    tky_simd_check_bounds(byte_off, byte_len, total_i64, aligned);
+    const off: usize = std.math.cast(usize, byte_off) orelse rc.tky_oom_abort("simd.storeSlab");
     const len: usize = byte_len;
     const payload: ?[*]const u8 = if (in_bytes) |p| @ptrCast(p) else null;
     if (rc.isUnique(slab)) {

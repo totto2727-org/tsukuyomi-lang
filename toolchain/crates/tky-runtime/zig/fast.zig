@@ -647,6 +647,10 @@ pub fn Make(comptime rt: type) type {
 
         pub fn slabGetObjUnchecked(obj: ?*const abi.TkyObjHeader, idx: i64) i64 {
             const s: *const abi.TkySlab = @ptrCast(@alignCast(obj.?));
+            if (s.elem_size != @sizeOf(i64)) {
+                @branchHint(.unlikely);
+                rt.rc.tky_bounds_trap("Slab", idx, 0);
+            }
             return s.dataConstPtr()[@intCast(idx)];
         }
 
@@ -689,6 +693,10 @@ pub fn Make(comptime rt: type) type {
                 rt.rc.tky_bounds_trap("Slab", idx, 0);
             }
             const s: *const abi.TkySlab = @ptrCast(@alignCast(o));
+            if (s.elem_size != @sizeOf(i64)) {
+                @branchHint(.unlikely);
+                rt.rc.tky_bounds_trap("Slab", idx, 0);
+            }
             if (@as(u64, @bitCast(idx)) >= s.len) {
                 @branchHint(.unlikely);
                 rt.rc.tky_bounds_trap("Slab", idx, @intCast(s.len));

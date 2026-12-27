@@ -1111,7 +1111,7 @@ pub export fn tky_array_tabulate(
         out_ptr.value = tky_array_empty();
         return abi.TKY_DONE_OK;
     }
-    const count: usize = @intCast(n);
+    const count: usize = std.math.cast(usize, n) orelse rc.tky_oom_abort("Array.tabulate");
     const res = arrAlloc(abi.TKY_OBJ_ARRAY, count);
     for (0..count) |i| {
         const sp = safepoint(ctx);
@@ -1250,9 +1250,9 @@ fn arrayParallelExec(
         out_ptr.value = tky_array_empty();
         return abi.TKY_DONE_OK;
     }
-    const count: usize = @intCast(n);
+    const count: usize = std.math.cast(usize, n) orelse rc.tky_oom_abort("Array.parallel");
     const nw_raw = fiber.tky_sys_jobs();
-    const nw: usize = if (nw_raw > 0) @intCast(nw_raw) else 1;
+    const nw: usize = if (nw_raw > 0) (std.math.cast(usize, nw_raw) orelse max_par_fibers) else 1;
     var use_seq = (ctx == null or ctx.?.fiber == null or nw <= 1);
     var chunk_sz: usize = count;
     var num_chunks: usize = 1;
@@ -1268,7 +1268,7 @@ fn arrayParallelExec(
                 if (num_chunks <= 1) use_seq = true;
             }
         } else {
-            chunk_sz = @intCast(chunk_size_opt);
+            chunk_sz = std.math.cast(usize, chunk_size_opt) orelse count;
             if (count <= chunk_sz) {
                 use_seq = true;
             } else {

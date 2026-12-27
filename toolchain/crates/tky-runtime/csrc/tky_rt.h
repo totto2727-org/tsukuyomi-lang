@@ -1015,8 +1015,21 @@ static inline void tky_vec_bytes_read(
         *out_heap = false;
         return;
     }
+    const uint8_t layout = arr.obj->tag;
+    if (layout != TKY_ARRAY_LAYOUT_I64 && layout != TKY_ARRAY_LAYOUT_VAL) {
+        *out_buf = stack_buf;
+        *out_len = 0U;
+        *out_heap = false;
+        return;
+    }
     const TkyVec* v = (const TkyVec*)arr.obj;
     const size_t len = v->len;
+    if (len > 0U && v->data == NULL) {
+        *out_buf = stack_buf;
+        *out_len = 0U;
+        *out_heap = false;
+        return;
+    }
     uint8_t* dst = stack_buf;
     bool heap = false;
     if (len > stack_cap) {
@@ -1024,10 +1037,17 @@ static inline void tky_vec_bytes_read(
         if (!dst) abort();
         heap = true;
     }
-    if (len > 0U && v->data != NULL) {
-        const TkyVal* src = v->data;
-        for (size_t j = 0U; j < len; ++j) {
-            dst[j] = (uint8_t)src[j].i64;
+    if (len > 0U) {
+        if (layout == TKY_ARRAY_LAYOUT_I64) {
+            const int64_t* src = (const int64_t*)v->data;
+            for (size_t j = 0U; j < len; ++j) {
+                dst[j] = (uint8_t)src[j];
+            }
+        } else {
+            const TkyVal* src = v->data;
+            for (size_t j = 0U; j < len; ++j) {
+                dst[j] = (src[j].tag == TKY_TAG_INT) ? (uint8_t)src[j].i64 : 0U;
+            }
         }
     }
     *out_buf = dst;
@@ -1043,7 +1063,7 @@ static inline TkyVal tky_bytes_to_array_fast(const uint8_t* src, size_t len) {
     TkyVal m = tky_mut_array_with_capacity((int64_t)len);
     TkyVec* vec = (m.tag == TKY_TAG_OBJ && m.obj != NULL && m.obj->kind == TKY_OBJ_MUT_ARRAY)
         ? (TkyVec*)m.obj : NULL;
-    if (vec != NULL && vec->cap >= len && vec->data != NULL) {
+    if (vec != NULL && vec->hdr.tag == TKY_ARRAY_LAYOUT_VAL && vec->cap >= len && vec->data != NULL) {
         for (size_t i = 0U; i < len; ++i) {
             vec->data[i] = tky_int((int64_t)src[i]);
         }
@@ -1126,7 +1146,7 @@ static inline TkyVal tky_compress_dispatch(int64_t op, TkyVal data, int64_t limi
     TkyVal m = tky_mut_array_with_capacity((int64_t)needed);
     TkyVec* vec = (m.tag == TKY_TAG_OBJ && m.obj != NULL && m.obj->kind == TKY_OBJ_MUT_ARRAY)
         ? (TkyVec*)m.obj : NULL;
-    if (vec != NULL && vec->cap >= needed && vec->data != NULL) {
+    if (vec != NULL && vec->hdr.tag == TKY_ARRAY_LAYOUT_VAL && vec->cap >= needed && vec->data != NULL) {
         vec->data[0] = tky_int((int64_t)status);
         for (size_t i = 0U; i < payload_len; ++i) {
             vec->data[i + 1U] = tky_int((int64_t)out_ptr[i]);
@@ -1230,12 +1250,18 @@ static inline int64_t tky_slab_len_obj_inline(const TkyObjHeader* obj) {
 }
 
 static inline int64_t tky_slab_get_obj_unchecked(const TkyObjHeader* obj, int64_t idx) {
+    if (__builtin_expect(((const TkySlab*)obj)->elem_size != sizeof(int64_t), 0)) {
+        tky_bounds_trap("Slab", idx, 0);
+    }
     const int64_t* restrict data = (const int64_t*)((const uint8_t*)obj + 64);
     return data[idx];
 }
 
 static inline int64_t tky_slab_get_obj_inline(const TkyObjHeader* obj, int64_t idx) {
     const TkySlab* s = (const TkySlab*)obj;
+    if (__builtin_expect(s->elem_size != sizeof(int64_t), 0)) {
+        tky_bounds_trap("Slab", idx, 0);
+    }
     if (__builtin_expect((uint64_t)idx >= s->len, 0)) {
         tky_bounds_trap("Slab", idx, (int64_t)s->len);
     }
@@ -1243,12 +1269,18 @@ static inline int64_t tky_slab_get_obj_inline(const TkyObjHeader* obj, int64_t i
 }
 
 static inline void tky_slab_set_obj_unchecked(TkyObjHeader* obj, int64_t idx, int64_t val) {
+    if (__builtin_expect(((const TkySlab*)obj)->elem_size != sizeof(int64_t), 0)) {
+        tky_bounds_trap("Slab", idx, 0);
+    }
     int64_t* restrict data = (int64_t*)((uint8_t*)obj + 64);
     data[idx] = val;
 }
 
 static inline void tky_slab_set_obj_inline(TkyObjHeader* obj, int64_t idx, int64_t val) {
     TkySlab* s = (TkySlab*)obj;
+    if (__builtin_expect(s->elem_size != sizeof(int64_t), 0)) {
+        tky_bounds_trap("Slab", idx, 0);
+    }
     if (__builtin_expect((uint64_t)idx >= s->len, 0)) {
         tky_bounds_trap("Slab", idx, (int64_t)s->len);
     }

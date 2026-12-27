@@ -86,45 +86,109 @@ const ResolvedPath = struct {
     rel: []const u8,
 };
 
-fn resolveWasiPath(path: []const u8) ?ResolvedPath {
+const NormalizedPath = struct {
+    is_abs: bool,
+    len: usize,
+};
+
+fn normalizePath(path: []const u8, out: []u8) ?NormalizedPath {
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return null;
+    const is_abs = path.len > 0 and path[0] == '/';
+    var depth: usize = 0;
+    var seg_starts: [256]usize = undefined;
+    var seg_lens: [256]usize = undefined;
+
+    var i: usize = 0;
+    while (i < path.len) {
+        while (i < path.len and path[i] == '/') : (i += 1) {}
+        if (i >= path.len) break;
+        const start = i;
+        while (i < path.len and path[i] != '/') : (i += 1) {}
+        const seg = path[start..i];
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (depth == 0) return null;
+            depth -= 1;
+            continue;
+        }
+        if (depth >= seg_starts.len) return null;
+        seg_starts[depth] = start;
+        seg_lens[depth] = seg.len;
+        depth += 1;
+    }
+
+    var pos: usize = 0;
+    if (is_abs) {
+        if (pos >= out.len) return null;
+        out[pos] = '/';
+        pos += 1;
+    }
+    if (depth == 0) {
+        if (!is_abs) {
+            if (pos >= out.len) return null;
+            out[pos] = '.';
+            pos += 1;
+        }
+        return .{ .is_abs = is_abs, .len = pos };
+    }
+    for (0..depth) |k| {
+        if (k > 0) {
+            if (pos >= out.len) return null;
+            out[pos] = '/';
+            pos += 1;
+        }
+        const s = path[seg_starts[k] .. seg_starts[k] + seg_lens[k]];
+        if (pos + s.len > out.len) return null;
+        @memcpy(out[pos .. pos + s.len], s);
+        pos += s.len;
+    }
+    return .{ .is_abs = is_abs, .len = pos };
+}
+
+fn resolveWasiPath(path: []const u8, out_buf: *[4096]u8) ?ResolvedPath {
     initPreopensOnce();
     if (g_preopen_count == 0) return null;
+    const np = normalizePath(path, out_buf) orelse return null;
+    const norm_path = out_buf[0..np.len];
+
     var best_fd: i32 = -1;
     var best_len: usize = 0;
-    var best_rel: []const u8 = "";
-    const is_abs = path.len > 0 and path[0] == '/';
+    var best_rel_start: usize = 0;
+    var best_rel_len: usize = 0;
+    var pfx_buf: [4096]u8 = undefined;
+
     for (g_preopens[0..g_preopen_count]) |p| {
-        if (is_abs) {
-            const pfx = p.prefix;
+        if (p.prefix.len == 0) continue;
+        const npfx = normalizePath(p.prefix, &pfx_buf) orelse continue;
+        const pfx = pfx_buf[0..npfx.len];
+        if (np.is_abs) {
+            if (!npfx.is_abs) continue;
             if (std.mem.eql(u8, pfx, "/")) {
                 if (best_fd < 0 or 1 >= best_len) {
                     best_fd = p.fd;
                     best_len = 1;
-                    var r = path[1..];
-                    while (r.len > 0 and r[0] == '/') r = r[1..];
-                    best_rel = if (r.len == 0) "." else r;
+                    best_rel_start = 1;
+                    best_rel_len = norm_path.len - 1;
                 }
-            } else if (std.mem.startsWith(u8, path, pfx) and (path.len == pfx.len or path[pfx.len] == '/')) {
+            } else if (std.mem.startsWith(u8, norm_path, pfx) and (norm_path.len == pfx.len or norm_path[pfx.len] == '/')) {
                 if (pfx.len >= best_len) {
                     best_fd = p.fd;
                     best_len = pfx.len;
-                    var r = path[pfx.len..];
-                    while (r.len > 0 and r[0] == '/') r = r[1..];
-                    best_rel = if (r.len == 0) "." else r;
+                    var rs = pfx.len;
+                    if (rs < norm_path.len and norm_path[rs] == '/') rs += 1;
+                    best_rel_start = rs;
+                    best_rel_len = norm_path.len - rs;
                 }
             }
         } else {
-            if (std.mem.eql(u8, p.prefix, ".") or std.mem.eql(u8, p.prefix, "./")) {
-                return .{ .dir_fd = p.fd, .rel = if (path.len == 0) "." else path };
-            }
-            if (best_fd < 0) {
-                best_fd = p.fd;
-                best_rel = if (path.len == 0) "." else path;
+            if (!npfx.is_abs and std.mem.eql(u8, pfx, ".")) {
+                return .{ .dir_fd = p.fd, .rel = norm_path };
             }
         }
     }
     if (best_fd < 0) return null;
-    return .{ .dir_fd = best_fd, .rel = best_rel };
+    const rel = if (best_rel_len == 0) "." else out_buf[best_rel_start .. best_rel_start + best_rel_len];
+    return .{ .dir_fd = best_fd, .rel = rel };
 }
 
 fn setIoErr(out: *TkyOutcome, msg: []const u8) TkyStatus {
@@ -221,16 +285,15 @@ pub export fn tky_env_entries() callconv(.c) TkyVal {
 }
 
 pub export fn tky_sys_random_bytes(count: i64, out: *TkyOutcome) callconv(.c) TkyStatus {
-    const n: usize = if (count <= 0) 0 else @intCast(count);
-    const b = buffer.tky_mut_buf_with_capacity(@intCast(n));
+    const n: usize = if (count <= 0) 0 else (std.math.cast(usize, count) orelse return setIoErr(out, "random_bytes count overflow"));
+    const b = buffer.tky_mut_buf_new();
     if (n > 0) {
+        buffer.tky_mut_buf_resize_zero(b, @intCast(n));
         const ptr = buffer.tky_mut_buf_bytes_ptr(b).?;
         if (wasi.random_get(ptr, n) != wasi.ERRNO_SUCCESS) {
             rc.release(b);
             return setIoErr(out, "wasi random_get failed");
         }
-        const obj: *TkyBuf = @ptrCast(@alignCast(b.payload.obj.?));
-        obj.len = n;
     }
     out.value = b;
     return .ok;
@@ -280,7 +343,8 @@ fn readAllFd(fd: i32, out_bytes: *[]u8) bool {
 
 pub export fn tky_fs_read_file(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus {
     const p = strOf(path);
-    const rp = resolveWasiPath(p) orelse return setIoErr(out, "no WASI preopen for path");
+    var path_buf: [4096]u8 = undefined;
+    const rp = resolveWasiPath(p, &path_buf) orelse return setIoErr(out, "no WASI preopen for path");
     var fd: i32 = -1;
     if (wasi.path_open(rp.dir_fd, wasi.LOOKUPFLAGS_SYMLINK_FOLLOW, rp.rel.ptr, rp.rel.len, 0, wasi.RIGHTS_FILE_READ, 0, 0, &fd) != wasi.ERRNO_SUCCESS) {
         return setIoErr(out, "failed to open file");
@@ -295,7 +359,8 @@ pub export fn tky_fs_read_file(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyS
 
 pub export fn tky_fs_read_bytes(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus {
     const p = strOf(path);
-    const rp = resolveWasiPath(p) orelse return setIoErr(out, "no WASI preopen for path");
+    var path_buf: [4096]u8 = undefined;
+    const rp = resolveWasiPath(p, &path_buf) orelse return setIoErr(out, "no WASI preopen for path");
     var fd: i32 = -1;
     if (wasi.path_open(rp.dir_fd, wasi.LOOKUPFLAGS_SYMLINK_FOLLOW, rp.rel.ptr, rp.rel.len, 0, wasi.RIGHTS_FILE_READ, 0, 0, &fd) != wasi.ERRNO_SUCCESS) {
         return setIoErr(out, "failed to open file");
@@ -309,11 +374,12 @@ pub export fn tky_fs_read_bytes(path: TkyVal, out: *TkyOutcome) callconv(.c) Tky
 }
 
 fn writeFileRaw(p: []const u8, data: []const u8, append: bool) bool {
-    const rp = resolveWasiPath(p) orelse return false;
+    var path_buf: [4096]u8 = undefined;
+    const rp = resolveWasiPath(p, &path_buf) orelse return false;
     var fd: i32 = -1;
     const oflags: u16 = if (append) wasi.OFLAGS_CREAT else (wasi.OFLAGS_CREAT | wasi.OFLAGS_TRUNC);
     const fdflags: u16 = if (append) wasi.FDFLAGS_APPEND else 0;
-    if (wasi.path_open(rp.dir_fd, wasi.LOOKUPFLAGS_SYMLINK_FOLLOW, rp.rel.ptr, rp.rel.len, oflags, wasi.RIGHTS_ALL, wasi.RIGHTS_ALL, fdflags, &fd) != wasi.ERRNO_SUCCESS) {
+    if (wasi.path_open(rp.dir_fd, 0, rp.rel.ptr, rp.rel.len, oflags, wasi.RIGHT_FD_WRITE, 0, fdflags, &fd) != wasi.ERRNO_SUCCESS) {
         return false;
     }
     defer _ = wasi.fd_close(fd);
@@ -356,34 +422,39 @@ pub export fn tky_fs_append_bytes(path: TkyVal, buf: TkyVal) callconv(.c) bool {
 }
 
 pub export fn tky_fs_lstat(path: TkyVal) callconv(.c) TkyVal {
-    const rp = resolveWasiPath(strOf(path)) orelse return statToArray(&.{}, false);
+    var path_buf: [4096]u8 = undefined;
+    const rp = resolveWasiPath(strOf(path), &path_buf) orelse return statToArray(&.{}, false);
     var st: wasi.Filestat = .{};
     const ok = wasi.path_filestat_get(rp.dir_fd, 0, rp.rel.ptr, rp.rel.len, &st) == wasi.ERRNO_SUCCESS;
     return statToArray(&st, ok);
 }
 
 pub export fn tky_fs_stat(path: TkyVal) callconv(.c) TkyVal {
-    const rp = resolveWasiPath(strOf(path)) orelse return statToArray(&.{}, false);
+    var path_buf: [4096]u8 = undefined;
+    const rp = resolveWasiPath(strOf(path), &path_buf) orelse return statToArray(&.{}, false);
     var st: wasi.Filestat = .{};
     const ok = wasi.path_filestat_get(rp.dir_fd, wasi.LOOKUPFLAGS_SYMLINK_FOLLOW, rp.rel.ptr, rp.rel.len, &st) == wasi.ERRNO_SUCCESS;
     return statToArray(&st, ok);
 }
 
 pub export fn tky_fs_is_dir(path: TkyVal) callconv(.c) bool {
-    const rp = resolveWasiPath(strOf(path)) orelse return false;
+    var path_buf: [4096]u8 = undefined;
+    const rp = resolveWasiPath(strOf(path), &path_buf) orelse return false;
     var st: wasi.Filestat = .{};
     if (wasi.path_filestat_get(rp.dir_fd, wasi.LOOKUPFLAGS_SYMLINK_FOLLOW, rp.rel.ptr, rp.rel.len, &st) != wasi.ERRNO_SUCCESS) return false;
     return st.filetype == wasi.FILETYPE_DIRECTORY;
 }
 
 pub export fn tky_fs_exists(path: TkyVal) callconv(.c) bool {
-    const rp = resolveWasiPath(strOf(path)) orelse return false;
+    var path_buf: [4096]u8 = undefined;
+    const rp = resolveWasiPath(strOf(path), &path_buf) orelse return false;
     var st: wasi.Filestat = .{};
     return wasi.path_filestat_get(rp.dir_fd, wasi.LOOKUPFLAGS_SYMLINK_FOLLOW, rp.rel.ptr, rp.rel.len, &st) == wasi.ERRNO_SUCCESS;
 }
 
 fn listDirCommon(path: TkyVal, with_type: bool, out: *TkyOutcome) TkyStatus {
-    const rp = resolveWasiPath(strOf(path)) orelse return setIoErr(out, "no WASI preopen for dir");
+    var path_buf: [4096]u8 = undefined;
+    const rp = resolveWasiPath(strOf(path), &path_buf) orelse return setIoErr(out, "no WASI preopen for dir");
     var fd: i32 = -1;
     if (wasi.path_open(rp.dir_fd, wasi.LOOKUPFLAGS_SYMLINK_FOLLOW, rp.rel.ptr, rp.rel.len, wasi.OFLAGS_DIR, wasi.RIGHTS_DIR_READ, 0, 0, &fd) != wasi.ERRNO_SUCCESS) {
         return setIoErr(out, "failed to open dir");
@@ -448,7 +519,8 @@ pub export fn tky_fs_list_dir_lstat(path: TkyVal, out: *TkyOutcome) callconv(.c)
 
 pub export fn tky_fs_mkdir_all(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus {
     const p = strOf(path);
-    const rp = resolveWasiPath(p) orelse return setIoErr(out, "no WASI preopen for mkdir");
+    var path_buf: [4096]u8 = undefined;
+    const rp = resolveWasiPath(p, &path_buf) orelse return setIoErr(out, "no WASI preopen for mkdir");
     var i: usize = 0;
     while (i < rp.rel.len) {
         while (i < rp.rel.len and rp.rel[i] != '/') : (i += 1) {}
@@ -464,7 +536,8 @@ pub export fn tky_fs_mkdir_all(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyS
 }
 
 pub export fn tky_fs_remove_all(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus {
-    const rp = resolveWasiPath(strOf(path)) orelse return setIoErr(out, "no WASI preopen for remove");
+    var path_buf: [4096]u8 = undefined;
+    const rp = resolveWasiPath(strOf(path), &path_buf) orelse return setIoErr(out, "no WASI preopen for remove");
     _ = wasi.path_unlink_file(rp.dir_fd, rp.rel.ptr, rp.rel.len);
     _ = wasi.path_remove_directory(rp.dir_fd, rp.rel.ptr, rp.rel.len);
     out.value = abi.tkyUnit();
@@ -472,7 +545,8 @@ pub export fn tky_fs_remove_all(path: TkyVal, out: *TkyOutcome) callconv(.c) Tky
 }
 
 pub export fn tky_fs_readlink(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus {
-    const rp = resolveWasiPath(strOf(path)) orelse return setIoErr(out, "no WASI preopen for readlink");
+    var path_buf: [4096]u8 = undefined;
+    const rp = resolveWasiPath(strOf(path), &path_buf) orelse return setIoErr(out, "no WASI preopen for readlink");
     var buf: [4096]u8 = undefined;
     var used: usize = 0;
     if (wasi.path_readlink(rp.dir_fd, rp.rel.ptr, rp.rel.len, &buf, buf.len, &used) != wasi.ERRNO_SUCCESS) {
@@ -488,17 +562,34 @@ pub export fn tky_fs_chmod(_: TkyVal, _: i64, out: *TkyOutcome) callconv(.c) Tky
 }
 
 pub export fn tky_fs_mkdtemp(prefix: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus {
-    g_tmp_counter += 1;
+    const pfx = strOf(prefix);
     var buf: [512]u8 = undefined;
-    const p = std.fmt.bufPrint(&buf, "{s}{d}", .{ strOf(prefix), g_tmp_counter }) catch return setIoErr(out, "mkdtemp path too long");
-    const pv = string.tky_str_new(p.ptr, p.len);
-    const st = tky_fs_mkdir_all(pv, out);
-    if (st != .ok) {
-        rc.release(pv);
-        return st;
+    var path_buf: [4096]u8 = undefined;
+    const hex_chars = "0123456789abcdef";
+    var attempt: usize = 0;
+    while (attempt < 64) : (attempt += 1) {
+        var rnd: [12]u8 = undefined;
+        if (wasi.random_get(&rnd, rnd.len) != wasi.ERRNO_SUCCESS) {
+            return setIoErr(out, "wasi random_get failed");
+        }
+        var hex: [24]u8 = undefined;
+        for (rnd, 0..) |b, i| {
+            hex[i * 2] = hex_chars[b >> 4];
+            hex[i * 2 + 1] = hex_chars[b & 0x0f];
+        }
+        const p = std.fmt.bufPrint(&buf, "{s}{s}", .{ pfx, hex }) catch return setIoErr(out, "mkdtemp path too long");
+        const rp = resolveWasiPath(p, &path_buf) orelse return setIoErr(out, "no WASI preopen for mkdtemp");
+        if (std.mem.eql(u8, rp.rel, ".")) return setIoErr(out, "invalid mkdtemp path");
+        const err = wasi.path_create_directory(rp.dir_fd, rp.rel.ptr, rp.rel.len);
+        if (err == wasi.ERRNO_SUCCESS) {
+            out.value = string.tky_str_new(p.ptr, p.len);
+            return .ok;
+        }
+        if (err != wasi.ERRNO_EXIST) {
+            return setIoErr(out, "mkdtemp failed");
+        }
     }
-    out.value = pv;
-    return .ok;
+    return setIoErr(out, "mkdtemp exhausted retries");
 }
 
 pub export fn tky_io_println(s: TkyVal) callconv(.c) void {
@@ -546,9 +637,10 @@ pub export fn tky_io_read_line(out: *TkyOutcome) callconv(.c) TkyStatus {
 }
 
 pub export fn tky_io_read_bytes(n: i64, out: *TkyOutcome) callconv(.c) TkyStatus {
-    const want: usize = if (n <= 0) 0 else @intCast(n);
-    const b = buffer.tky_mut_buf_with_capacity(@intCast(want));
+    const want: usize = if (n <= 0) 0 else (std.math.cast(usize, n) orelse return setIoErr(out, "read_bytes count overflow"));
+    const b = buffer.tky_mut_buf_new();
     if (want > 0) {
+        buffer.tky_mut_buf_resize_zero(b, @intCast(want));
         const ptr = buffer.tky_mut_buf_bytes_ptr(b).?;
         const got = wasi.readSome(0, ptr[0..want]);
         const obj: *TkyBuf = @ptrCast(@alignCast(b.payload.obj.?));
@@ -626,13 +718,16 @@ pub export fn tky_rt_tmp_path(target: ?[*:0]const u8) callconv(.c) [*:0]const u8
 }
 
 pub export fn tky_rt_atomic_rename(src: ?[*:0]const u8, dst: ?[*:0]const u8) callconv(.c) i64 {
-    const s = resolveWasiPath(std.mem.span(src orelse return 0)) orelse return 0;
-    const d = resolveWasiPath(std.mem.span(dst orelse return 0)) orelse return 0;
+    var src_buf: [4096]u8 = undefined;
+    var dst_buf: [4096]u8 = undefined;
+    const s = resolveWasiPath(std.mem.span(src orelse return 0), &src_buf) orelse return 0;
+    const d = resolveWasiPath(std.mem.span(dst orelse return 0), &dst_buf) orelse return 0;
     return if (wasi.path_rename(s.dir_fd, s.rel.ptr, s.rel.len, d.dir_fd, d.rel.ptr, d.rel.len) == wasi.ERRNO_SUCCESS) 1 else 0;
 }
 
 pub export fn tky_rt_unlink_file(path: ?[*:0]const u8) callconv(.c) i64 {
-    const rp = resolveWasiPath(std.mem.span(path orelse return 0)) orelse return 0;
+    var path_buf: [4096]u8 = undefined;
+    const rp = resolveWasiPath(std.mem.span(path orelse return 0), &path_buf) orelse return 0;
     return if (wasi.path_unlink_file(rp.dir_fd, rp.rel.ptr, rp.rel.len) == wasi.ERRNO_SUCCESS) 1 else 0;
 }
 
@@ -641,7 +736,8 @@ pub export fn tky_rt_copy_atomic(_: ?[*:0]const u8, _: ?[*:0]const u8) callconv(
 }
 
 pub export fn tky_rt_file_content_sig_with(path: ?[*:0]const u8, _: ?[*:0]const u8, _: TkyFileDigest) callconv(.c) [*:0]const u8 {
-    const rp = resolveWasiPath(std.mem.span(path orelse return "")) orelse return "";
+    var path_buf: [4096]u8 = undefined;
+    const rp = resolveWasiPath(std.mem.span(path orelse return ""), &path_buf) orelse return "";
     var fd: i32 = -1;
     if (wasi.path_open(rp.dir_fd, wasi.LOOKUPFLAGS_SYMLINK_FOLLOW, rp.rel.ptr, rp.rel.len, 0, wasi.RIGHTS_FILE_READ, 0, 0, &fd) != wasi.ERRNO_SUCCESS) return "";
     defer _ = wasi.fd_close(fd);
@@ -724,7 +820,7 @@ pub export fn tky_crypto_bytes(
         },
         9 => {
             if (n < 1 or n > 8160) return 0;
-            const want: usize = @intCast(n);
+            const want: usize = std.math.cast(usize, n) orelse return 0;
             if (cap < want or a.len != 32) return 0;
             std.crypto.kdf.hkdf.HkdfSha256.expand(out[0..want], b, a[0..32].*);
             return want;

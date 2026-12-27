@@ -118,21 +118,18 @@ fn fiberHandleDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     const o = obj orelse return;
     const h: *TkyFiberHandle = @ptrCast(@alignCast(o));
     if (h.wasm_fiber) |wf| {
-        if (!h.joined and !wf.finished) {
+        if (!wf.finished) {
             wf.cancelled = 1;
             var steps: usize = 0;
             while (!wf.finished and steps < 10_000_000) : (steps += 1) {
                 stepFiber(wf);
             }
         }
-        if (!h.joined) {
-            rc.release(wf.outcome.value);
-            wf.outcome.value = abi.tkyUnit();
-        }
         wasmFiberUnref(wf);
         h.wasm_fiber = null;
-    } else if (!h.joined) {
+    } else {
         rc.release(h.value);
+        h.value = abi.tkyUnit();
     }
 }
 
@@ -516,9 +513,7 @@ pub export fn tky_coro_park_join(
     const h: *TkyFiberHandle = @ptrCast(@alignCast(fiber_val.payload.obj.?));
     if (h.wasm_fiber) |wf| {
         if (wf.finished) {
-            h.joined = true;
-            out_val.value = wf.outcome.value;
-            wf.outcome.value = abi.tkyUnit();
+            out_val.value = rc.retain(wf.outcome.value);
             out_status.* = wf.status;
             return abi.TKY_CORO_READY;
         }
@@ -527,14 +522,7 @@ pub export fn tky_coro_park_join(
         self.join_target = wf;
         return abi.TKY_CORO_SUSPENDED;
     }
-    if (h.joined) {
-        out_val.value = abi.tkyUnit();
-        out_status.* = abi.TKY_DONE_OK;
-        return abi.TKY_CORO_READY;
-    }
-    h.joined = true;
-    out_val.value = h.value;
-    h.value = abi.tkyUnit();
+    out_val.value = rc.retain(h.value);
     out_status.* = h.status;
     return abi.TKY_CORO_READY;
 }
@@ -565,7 +553,7 @@ pub export fn tky_coro_park_deferred_await(
     }
     if (g_ready_head == null) {
         out_val.value = abi.tkyUnit();
-        out_status.* = abi.TKY_DONE_OK;
+        out_status.* = abi.TKY_DONE_CANCELLED;
         return abi.TKY_CORO_READY;
     }
     const self: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
@@ -588,13 +576,13 @@ pub export fn tky_coro_park_queue_offer(
         return abi.TKY_CORO_READY;
     };
     const q: *TkyQueue = @ptrCast(@alignCast(obj));
-    if (q.cap == 0 or q.len < q.cap or g_ready_head == null) {
+    if (q.cap == 0 or q.len < q.cap) {
         _ = tky_queue_offer(ctx, qv, v);
         out_val.value = abi.tkyUnit();
         out_status.* = abi.TKY_DONE_OK;
         return abi.TKY_CORO_READY;
     }
-    if (abi.isCancelled(ctx)) {
+    if (abi.isCancelled(ctx) or g_ready_head == null) {
         out_val.value = abi.tkyUnit();
         out_status.* = abi.TKY_DONE_CANCELLED;
         return abi.TKY_CORO_READY;
@@ -618,11 +606,11 @@ pub export fn tky_coro_park_queue_take(
         return abi.TKY_CORO_READY;
     };
     const q: *TkyQueue = @ptrCast(@alignCast(obj));
-    if (q.len > 0 or g_ready_head == null) {
+    if (q.len > 0) {
         out_status.* = tky_queue_take(ctx, qv, out_val);
         return abi.TKY_CORO_READY;
     }
-    if (abi.isCancelled(ctx)) {
+    if (abi.isCancelled(ctx) or g_ready_head == null) {
         out_val.value = abi.tkyUnit();
         out_status.* = abi.TKY_DONE_CANCELLED;
         return abi.TKY_CORO_READY;
@@ -1276,23 +1264,11 @@ pub export fn tky_fiber_join(
                 stepFiber(wf);
             }
         }
-        if (h.joined) {
-            out.value = abi.tkyUnit();
-            return abi.TKY_DONE_OK;
-        }
-        h.joined = true;
-        out.value = wf.outcome.value;
-        wf.outcome.value = abi.tkyUnit();
+        out.value = rc.retain(wf.outcome.value);
         return wf.status;
     }
     _ = ctx;
-    if (h.joined) {
-        out.value = abi.tkyUnit();
-        return abi.TKY_DONE_OK;
-    }
-    h.joined = true;
-    out.value = h.value;
-    h.value = abi.tkyUnit();
+    out.value = rc.retain(h.value);
     return h.status;
 }
 
@@ -1521,7 +1497,7 @@ pub export fn tky_deferred_await(_: *abi.TkyFiberCtx, dv: abi.TkyVal, out: *abi.
     const d: *TkyDeferred = @ptrCast(@alignCast(obj));
     if (!d.resolved) {
         out.value = abi.tkyUnit();
-        return abi.TKY_DONE_OK;
+        return abi.TKY_DONE_CANCELLED;
     }
     _ = rc.retain(d.value);
     out.value = d.value;
@@ -1530,7 +1506,7 @@ pub export fn tky_deferred_await(_: *abi.TkyFiberCtx, dv: abi.TkyVal, out: *abi.
 
 pub export fn tky_queue_bounded(cap: i64) callconv(.c) abi.TkyVal {
     const q: *TkyQueue = @ptrCast(@alignCast(rc.allocObj(@sizeOf(TkyQueue), abi.TKY_OBJ_QUEUE, 0, queueDrop)));
-    q.cap = if (cap <= 0) 1 else @intCast(cap);
+    q.cap = if (cap <= 0) 1 else (std.math.cast(usize, cap) orelse rc.tky_oom_abort("Queue.bounded"));
     q.buf_cap = q.cap;
     q.items = @ptrCast(@alignCast(rc.xcalloc(q.buf_cap, @sizeOf(abi.TkyVal), "tky_queue_bounded").?));
     return abi.tkyObj(&q.hdr);
@@ -1572,7 +1548,7 @@ pub export fn tky_queue_take(_: *abi.TkyFiberCtx, qv: abi.TkyVal, out: *abi.TkyO
     const q: *TkyQueue = @ptrCast(@alignCast(obj));
     if (q.len == 0) {
         out.value = abi.tkyUnit();
-        return abi.TKY_DONE_OK;
+        return abi.TKY_DONE_CANCELLED;
     }
     out.value = q.items.?[q.head];
     q.head = (q.head + 1) % q.buf_cap;

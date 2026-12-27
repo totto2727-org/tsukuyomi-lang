@@ -55,6 +55,7 @@ pub const FDFLAGS_APPEND: u16 = 1 << 0;
 pub const LOOKUPFLAGS_SYMLINK_FOLLOW: u32 = 1 << 0;
 
 pub const RIGHTS_ALL: u64 = 0x1fff_ffff;
+pub const RIGHT_FD_WRITE: u64 = 1 << 6;
 pub const RIGHTS_FILE_READ: u64 = (1 << 1) | (1 << 2) | (1 << 5) | (1 << 21);
 pub const RIGHTS_DIR_READ: u64 = (1 << 14) | (1 << 21);
 

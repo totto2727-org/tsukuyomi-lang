@@ -2354,3 +2354,183 @@ test "tky_coro_drive_sync handles safepoint yield and NEED_STACK inside a stackl
     try std.testing.expectEqual(@as(c_int, 0), exit_rc);
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+const multi_join_payload = "multi-join-retained-fiber-payload-0123456789";
+
+fn multiJoinTargetCreate(_: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
+    const S = struct {
+        const Frame = struct { hdr: abi.TkyCoroFrame };
+        fn res(
+            c2: ?*abi.TkyFiberCtx,
+            _: ?*const abi.TkyEnv,
+            raw: ?*abi.TkyCoroFrame,
+            _: c_int,
+            _: abi.TkyVal,
+            os2: ?*c_int,
+            ov2: ?*abi.TkyOutcome,
+        ) callconv(.c) c_int {
+            const f: *Frame = @ptrCast(@alignCast(raw.?));
+            if (f.hdr.state == 0) {
+                return fiber.tky_coro_park_sleep_ms(c2.?, 10, 1, &f.hdr, os2.?, ov2.?);
+            }
+            os2.?.* = abi.TKY_DONE_OK;
+            ov2.?.value = string.tky_str_new(multi_join_payload.ptr, multi_join_payload.len);
+            return abi.TKY_CORO_READY;
+        }
+        fn drp(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+            rc.tky_coro_free(@ptrCast(raw.?), @sizeOf(Frame));
+        }
+    };
+    const f: *S.Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(S.Frame)).?));
+    f.* = .{ .hdr = .{ .resume_fn = S.res, .drop_fn = S.drp } };
+    return &f.hdr;
+}
+
+fn multiJoinWaiterCoroCreate(captures: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
+    const S = struct {
+        const Frame = struct { hdr: abi.TkyCoroFrame, handle: abi.TkyVal };
+        fn res(
+            c2: ?*abi.TkyFiberCtx,
+            _: ?*const abi.TkyEnv,
+            raw: ?*abi.TkyCoroFrame,
+            _: c_int,
+            _: abi.TkyVal,
+            os2: ?*c_int,
+            ov2: ?*abi.TkyOutcome,
+        ) callconv(.c) c_int {
+            const f: *Frame = @ptrCast(@alignCast(raw.?));
+            return fiber.tky_coro_park_join(c2.?, f.handle, 1, &f.hdr, os2.?, ov2.?);
+        }
+        fn drp(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+            const f: *Frame = @ptrCast(@alignCast(raw.?));
+            rc.release(f.handle);
+            rc.tky_coro_free(@ptrCast(f), @sizeOf(Frame));
+        }
+    };
+    const f: *S.Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(S.Frame)).?));
+    f.* = .{
+        .hdr = .{ .resume_fn = S.res, .drop_fn = S.drp },
+        .handle = rc.retain(captures.?[0]),
+    };
+    return &f.hdr;
+}
+
+fn multiJoinWaiterStackful(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    captures: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    return fiber.tky_fiber_join(ctx.?, captures.?[0], out.?);
+}
+
+fn multiJoinMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    fiber.tky_proc_set_jobs(4);
+
+    // Sequential double join on a finished fiber returning a heap String.
+    const seq_thunk = rc.tky_closure_new_coro(dummyLegacy, multiJoinTargetCreate, abi.TKY_CLOS_FLAG_NONE, 0, null);
+    var seq_fh: abi.TkyOutcome = .{};
+    std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, seq_thunk, &seq_fh) == abi.TKY_DONE_OK);
+    var j1: abi.TkyOutcome = .{};
+    var j2: abi.TkyOutcome = .{};
+    std.debug.assert(fiber.tky_fiber_join(ctx.?, seq_fh.value, &j1) == abi.TKY_DONE_OK);
+    std.debug.assert(fiber.tky_fiber_join(ctx.?, seq_fh.value, &j2) == abi.TKY_DONE_OK);
+    std.debug.assert(strEqBytes(j1.value, multi_join_payload));
+    std.debug.assert(strEqBytes(j2.value, multi_join_payload));
+    rc.release(j1.value);
+    rc.release(j2.value);
+    rc.release(seq_fh.value);
+    rc.release(seq_thunk);
+
+    // Concurrent multi-thread join by both stackful and stackless waiters.
+    const target_thunk = rc.tky_closure_new_coro(dummyLegacy, multiJoinTargetCreate, abi.TKY_CLOS_FLAG_NONE, 0, null);
+    var target_fh: abi.TkyOutcome = .{};
+    std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, target_thunk, &target_fh) == abi.TKY_DONE_OK);
+    const caps = [_]abi.TkyVal{target_fh.value};
+
+    var waiter_thunks: [8]abi.TkyVal = undefined;
+    var waiter_handles: [8]abi.TkyOutcome = undefined;
+    for (0..4) |i| {
+        waiter_thunks[i] = rc.tky_closure_new_coro(multiJoinWaiterStackful, null, abi.TKY_CLOS_FLAG_NONE, 1, &caps);
+        std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, waiter_thunks[i], &waiter_handles[i]) == abi.TKY_DONE_OK);
+    }
+    for (4..8) |i| {
+        waiter_thunks[i] = rc.tky_closure_new_coro(dummyLegacy, multiJoinWaiterCoroCreate, abi.TKY_CLOS_FLAG_NONE, 1, &caps);
+        std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, waiter_thunks[i], &waiter_handles[i]) == abi.TKY_DONE_OK);
+    }
+
+    for (0..8) |i| {
+        var w_res: abi.TkyOutcome = .{};
+        std.debug.assert(fiber.tky_fiber_join(ctx.?, waiter_handles[i].value, &w_res) == abi.TKY_DONE_OK);
+        std.debug.assert(strEqBytes(w_res.value, multi_join_payload));
+        rc.release(w_res.value);
+        rc.release(waiter_handles[i].value);
+        rc.release(waiter_thunks[i]);
+    }
+    rc.release(target_fh.value);
+    rc.release(target_thunk);
+
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+test "fiber join supports sequential double join and concurrent multi-waiter retention" {
+    _ = c.pthread_mutex_lock(&g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
+
+    const base = rc.tky_live_allocations();
+    const exit_rc = fiber.tky_runtime_run(multiJoinMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+test "byte slab rejects elem_size == 1 indexed reads" {
+    _ = c.pthread_mutex_lock(&g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
+
+    const fast = @import("root.zig").fast;
+    const base = rc.tky_live_allocations();
+
+    const sb = buffer.tky_slab_alloc_bytes(16);
+    try std.testing.expectEqual(@as(i64, -42), buffer.tky_slab_get_or(sb, 0, -42));
+    try std.testing.expectEqual(@as(i64, -77), fast.slabGetOrObj(sb.payload.obj, 0, -77));
+
+    const opt = buffer.tky_slab_get_opt(sb, 0);
+    try std.testing.expectEqual(@as(u32, 0), rc.tky_box_tag(opt));
+
+    rc.release(opt);
+    rc.release(sb);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+test "buffer slice and search safely handle oversized i64 bounds" {
+    _ = c.pthread_mutex_lock(&g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
+
+    const base = rc.tky_live_allocations();
+
+    const src = buffer.tky_mut_buf_new();
+    const dst = buffer.tky_mut_buf_new();
+    const text = string.tky_str_new("abcdef", 6);
+    buffer.tky_mut_buf_push_str(src, text);
+    buffer.tky_mut_buf_push_buf_slice(dst, src, 2, @as(i64, 1) << 33);
+    try std.testing.expectEqual(@as(i64, 4), buffer.tky_mut_buf_len(dst));
+    const out1 = buffer.tky_mut_buf_to_string(dst);
+    try std.testing.expect(strEqBytes(out1, "cdef"));
+    rc.release(out1);
+
+    buffer.tky_mut_buf_push_buf_slice(dst, src, 1, std.math.maxInt(i64));
+    const out2 = buffer.tky_mut_buf_to_string(dst);
+    try std.testing.expect(strEqBytes(out2, "cdefbcdef"));
+    rc.release(out2);
+
+    try std.testing.expectEqual(@as(i64, -1), buffer.tky_mut_buf_index_of_byte(src, 'a', @as(i64, 1) << 33));
+    try std.testing.expectEqual(@as(i64, 3), buffer.tky_mut_buf_index_of_byte(src, 'd', 0));
+
+    rc.release(text);
+    rc.release(dst);
+    rc.release(src);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
