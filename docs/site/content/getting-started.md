@@ -17,7 +17,7 @@ Nix を使って `tky` と `tkyx` を導入し、最初のプロジェクトを�
 ### プロファイルへ恒久インストール
 
 ```sh
-nix profile install github:totto2727-org/tsukuyomi
+nix profile install github:totto2727-org/tsukuyomi#tky
 tky --version
 tkyx --version
 ```
@@ -25,7 +25,7 @@ tkyx --version
 ### インストールせずに 1 回実行
 
 ```sh
-nix run github:totto2727-org/tsukuyomi -- --help
+nix run github:totto2727-org/tsukuyomi#tky -- --help
 nix run github:totto2727-org/tsukuyomi#tkyx -- ./hello.tkyx
 ```
 
@@ -43,11 +43,11 @@ nix run github:totto2727-org/tsukuyomi#tkyx -- ./hello.tkyx
       system = "aarch64-darwin"; # または x86_64-linux / aarch64-linux
       pkgs = import nixpkgs {
         inherit system;
-        overlays = [ tsukuyomi.overlays.default ];
+        overlays = [ tsukuyomi.overlays.tky ];
       };
     in {
       devShells.${system}.default = pkgs.mkShell {
-        packages = [ pkgs.tsukuyomi ];
+        packages = [ pkgs.tky ]; # Cloudflare は pkgs.tky-cf、Web バンドルは pkgs.tky-web
       };
     };
 }

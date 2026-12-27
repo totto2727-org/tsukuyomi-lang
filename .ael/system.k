@@ -106,9 +106,16 @@ ael.Invariant("quote_sql_db_integrity") {
 
 ael.Invariant("cloudflare_per_request_env_isolation") {
     title = "Per-request Cloudflare env isolation and Build Output / dev server safety"
-    statement = "Shared static routers receive env and bindings per request with strict missing-secret failure, deterministic scope disposal, and wrangler-free Build Output v1 / Vite+ dev server execution."
+    statement = "Shared static routers receive env and bindings per request with strict missing-secret failure, deterministic scope disposal, and zero-vp/zero-wrangler Build Output v1 miniflare/workerd dev server execution."
     category = "security"
     scope = [ref.component("std_cloudflare_workerd")]
+}
+
+ael.Invariant("host_boundary_hot_reload_safety") {
+    title = "Host-boundary hot-reload state validation and LIFO scope fold"
+    statement = "Hot reload keeps runtime and validated pure state in the host boundary, folds @scope cleanups LIFO before guest swap, falls back cleanly on schema/layout mismatch (TKY-HR-001..004), and maintains zero Perceus RC leak."
+    category = "safety"
+    scope = [ref.component("std_hot_reload")]
 }
 
 ael.Invariant("lsp_vscode_scope_and_framing") {
@@ -283,9 +290,15 @@ ael.Component("std_quote_sql_db") {
 }
 
 ael.Component("std_cloudflare_workerd") {
-    title = "Cloudflare Workers SDK, Build Output v1 & Vite+ dev server"
-    statement = "Implements strict per-request Cloudflare env injection, Build Output Specification v1 emission, and local Vite+/@cloudflare/vite-plugin dev server orchestration."
+    title = "Cloudflare Workers SDK, Build Output v1 & direct miniflare/workerd dev server"
+    statement = "Implements strict per-request Cloudflare env injection, Build Output Specification v1 emission, and direct miniflare/workerd local dev server orchestration (zero vp/wrangler)."
     preserves = [ref.invariant("cloudflare_per_request_env_isolation")]
+}
+
+ael.Component("std_hot_reload") {
+    title = "Host-boundary hot reload (Web HTTP/WS + Wasm, Native .dylib/.so)"
+    statement = "Implements Schema/layout-hash-validated state handoff, LIFO @scope fold registry, native dynamic-module reload (.dylib/.so), and built-in loopback HTTP/WebSocket dev server for Web apps."
+    preserves = [ref.invariant("host_boundary_hot_reload_safety")]
 }
 
 ael.Component("std_lsp_vscode") {
@@ -1082,7 +1095,7 @@ impl.Bind(ref.invariant("quote_sql_db_integrity")) {
     ]
 }
 
-# ---- Bindings: Cloudflare Workers, Build Output v1 & Vite+ dev server ----
+# ---- Bindings: Cloudflare Workers, Build Output v1 & direct miniflare/workerd dev server ----
 
 impl.Bind(ref.component("std_cloudflare_workerd")) {
     owns = [
@@ -1092,14 +1105,14 @@ impl.Bind(ref.component("std_cloudflare_workerd")) {
         impl.file("toolchain/std/cloudflare/env.tky", "Per-request Cloudflare env injection"),
         impl.file("toolchain/std/cloudflare/bindings.tky", "Cloudflare binding descriptors"),
         impl.file("toolchain/compiler/cf_deploy/build_output.tky", "Cloudflare Build Output Specification v1 emitter"),
-        impl.file("toolchain/compiler/cf_deploy/dev_server.tky", "Vite+ and @cloudflare/vite-plugin local dev server"),
+        impl.file("toolchain/compiler/cf_deploy/dev_server.tky", "Direct miniflare and workerd local dev server"),
     ]
     verified_by = [
         impl.file("toolchain/std/cloudflare/per_request_env_isolation.fsl", "FSL 5 per-request env isolation proof"),
         impl.file("toolchain/std/cloudflare/cloudflare_e2e_pbt_oracle_test.tky", "Cloudflare E2E PBT/oracle tests"),
         impl.file("toolchain/std/cloudflare/cloudflare_test.tky", "@cloudflare unit tests"),
         impl.file("toolchain/compiler/cf_deploy/build_output_e2e_test.tky", "Build Output v1 cf CLI E2E test"),
-        impl.file("toolchain/compiler/cf_deploy/dev_server_e2e_test.tky", "Vite+ @cloudflare/vite-plugin dev server HTTP E2E test"),
+        impl.file("toolchain/compiler/cf_deploy/dev_server_e2e_test.tky", "Direct miniflare/workerd dev server HTTP and hot-reload E2E test"),
     ]
 }
 
@@ -1107,7 +1120,32 @@ impl.Bind(ref.invariant("cloudflare_per_request_env_isolation")) {
     verified_by = [
         impl.file("toolchain/std/cloudflare/per_request_env_isolation.fsl", "FSL 5 per-request env isolation proof"),
         impl.file("toolchain/std/cloudflare/cloudflare_e2e_pbt_oracle_test.tky", "Cloudflare E2E PBT/oracle tests"),
-        impl.file("toolchain/compiler/cf_deploy/dev_server_e2e_test.tky", "Vite+ @cloudflare/vite-plugin dev server HTTP E2E test"),
+        impl.file("toolchain/compiler/cf_deploy/dev_server_e2e_test.tky", "Direct miniflare/workerd dev server HTTP and hot-reload E2E test"),
+    ]
+}
+
+# ---- Bindings: Host-boundary hot reload ----
+
+impl.Bind(ref.component("std_hot_reload")) {
+    owns = [
+        impl.glob("toolchain/std/hot_reload/**", "Host-boundary hot-reload protocol, native loader, Web dev server, and tests"),
+    ]
+    code = [
+        impl.file("toolchain/std/hot_reload/protocol.tky", "Pure Schema state handoff, LIFO @scope registry, SHA-1, HTTP/WS helpers"),
+        impl.file("toolchain/std/hot_reload/host_native.tky", "Native .dylib/.so loader and built-in loopback HTTP/WS dev server"),
+        impl.file("toolchain/std/hot_reload/host_wasm.tky", "Wasm-safe stubs for @hot_reload"),
+        impl.file("toolchain/std/hot_reload/hot_reload_native.zig", "Zig dlopen/dlclose and loopback HTTP/WS native bridge"),
+    ]
+    verified_by = [
+        impl.file("toolchain/std/hot_reload/hot_reload_test.tky", "Pure unit tests for Schema handoff, LIFO fold, and RFC 6455 vectors"),
+        impl.file("toolchain/std/hot_reload/hot_reload_e2e_test.tky", "Native .dylib/.so and Web HTTP/WS hot-reload E2E tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("host_boundary_hot_reload_safety")) {
+    verified_by = [
+        impl.file("toolchain/std/hot_reload/hot_reload_test.tky", "Pure unit tests for Schema handoff, LIFO fold, and RFC 6455 vectors"),
+        impl.file("toolchain/std/hot_reload/hot_reload_e2e_test.tky", "Native .dylib/.so and Web HTTP/WS hot-reload E2E tests"),
     ]
 }
 

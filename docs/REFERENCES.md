@@ -144,28 +144,28 @@ Local patch (no upstream repository): `tsukuyomi-extensions.patch` under `automa
 
 ## Local Toolchains Observed at Reference Time
 
-| Tool          | Version / Revision                                                                                                      |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `moon`        | `0.1.20261012` (`748b63c`, 2026-10-12)                                                                                  |
-| `moonc`       | `v0.10.15+943464bfa` (`943464bfa`, 2026-10-12)                                                                          |
-| `moonrun`     | `0.1.20261012` (`748b63c`, 2026-10-12)                                                                                  |
-| `rustc`       | `1.97.1` (`8bab26f4f`, 2026-07-14)                                                                                      |
-| `node`        | `v26.15.1`                                                                                                              |
-| `bun`         | `1.5.0`                                                                                                                 |
-| `clang`       | `Apple clang version 21.0.0 (clang-2100.1.1.101)`                                                                       |
-| `nix`         | `Determinate Nix 3.16.0` (`2.33.3`)                                                                                     |
-| `ghc`         | `9.10.3` (`nixpkgs` `048a61b1bf7f1d58f3103da0f7f4b2da8e5c261c`)                                                         |
-| `swiftc`      | `Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)`, `swift-driver 1.148.6` (`arm64-apple-macosx28.0`) |
-| `java` (JNI)  | `Zulu 21.0.13.1` (`build 21.0.13.1+2-LTS`)                                                                              |
-| `kotlinc-jvm` | `2.5.0`                                                                                                                 |
-| `hermetic-llvm` | `23.1.8` (`clang`-free `nix/packages/hermetic-llvm-noclang.nix` + `nix/packages/hermetic-llvm-sources.json`) |
-| `wasi-preview1-adapter` | `v50.0.1` (`nix/packages/wasi-preview1-adapter.nix`) |
-| `oxfmt` | [0.83.0](https://www.npmjs.com/package/oxfmt/v/0.83.0) and tinypool 2.2.0 in [javascript.nix](../nix/javascript.nix) |
-| `oxlint` | [1.98.0](https://www.npmjs.com/package/oxlint/v/1.98.0) in [javascript.nix](../nix/javascript.nix) |
-| `fslc` | `5.5.0` (`d67ffaa46386596b4d1677bb38313e7c00278aca`) |
-| `fsl-testgen` | `0.2.1` (`0bd10f291fd66ce2c991782d1300385c7d4602fd`) |
-| `ael` | `0.2.0-unstable-2026-12-15` (`10cfab29b5205755a65902305bdf5f796fd5d5ac`) |
-| `cargo` | `1.97.1` (`c980f4866`, 2026-06-30) |
+| Tool                    | Version / Revision                                                                                                      |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `moon`                  | `0.1.20261012` (`748b63c`, 2026-10-12)                                                                                  |
+| `moonc`                 | `v0.10.15+943464bfa` (`943464bfa`, 2026-10-12)                                                                          |
+| `moonrun`               | `0.1.20261012` (`748b63c`, 2026-10-12)                                                                                  |
+| `rustc`                 | `1.97.1` (`8bab26f4f`, 2026-07-14)                                                                                      |
+| `node`                  | `v26.15.1`                                                                                                              |
+| `bun`                   | `1.5.0`                                                                                                                 |
+| `clang`                 | `Apple clang version 21.0.0 (clang-2100.1.1.101)`                                                                       |
+| `nix`                   | `Determinate Nix 3.16.0` (`2.33.3`)                                                                                     |
+| `ghc`                   | `9.10.3` (`nixpkgs` `048a61b1bf7f1d58f3103da0f7f4b2da8e5c261c`)                                                         |
+| `swiftc`                | `Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)`, `swift-driver 1.148.6` (`arm64-apple-macosx28.0`) |
+| `java` (JNI)            | `Zulu 21.0.13.1` (`build 21.0.13.1+2-LTS`)                                                                              |
+| `kotlinc-jvm`           | `2.5.0`                                                                                                                 |
+| `hermetic-llvm`         | `23.1.8` (`clang`-free `nix/packages/hermetic-llvm-noclang.nix` + `nix/packages/hermetic-llvm-sources.json`)            |
+| `wasi-preview1-adapter` | `v50.0.1` (`nix/packages/wasi-preview1-adapter.nix`)                                                                    |
+| `oxfmt`                 | [0.83.0](https://www.npmjs.com/package/oxfmt/v/0.83.0) and tinypool 2.2.0 in [javascript.nix](../nix/javascript.nix)    |
+| `oxlint`                | [1.98.0](https://www.npmjs.com/package/oxlint/v/1.98.0) in [javascript.nix](../nix/javascript.nix)                      |
+| `fslc`                  | `5.5.0` (`d67ffaa46386596b4d1677bb38313e7c00278aca`)                                                                    |
+| `fsl-testgen`           | `0.2.1` (`0bd10f291fd66ce2c991782d1300385c7d4602fd`)                                                                    |
+| `ael`                   | `0.2.0-unstable-2026-12-15` (`10cfab29b5205755a65902305bdf5f796fd5d5ac`)                                                |
+| `cargo`                 | `1.97.1` (`c980f4866`, 2026-06-30)                                                                                      |
 
 ## Wasm bootstrap seed
 

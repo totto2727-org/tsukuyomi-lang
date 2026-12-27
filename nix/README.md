@@ -15,7 +15,7 @@ The shell puts `toolchain/_build/bin` on PATH. [dev-cli.sh](../scripts/dev-cli.s
 
 1. An explicit executable at `TKY_BOOTSTRAP_CLI`.
 2. The existing `toolchain/_build/bin/tky`, then an executable `TKY_BIN` or a `tky` on PATH.
-3. A local WASI Command at `TKY_COMMAND_SEED` or the pinned `seedWasm` built into `stageA` (`nix build --no-link --no-update-lock-file --print-out-paths ..#tsukuyomi.stageA` from `toolchain/`). `toolchain/package.nix` decompresses and verifies the `.wasm.zst` seed before Wasmtime emits LLVM IR units and `hermetic-llvm 23.1.8` (`llvm-as`, `llc`, `ld.lld` / `ld64.lld`) links `Stage A`.
+3. A local WASI Command at `TKY_COMMAND_SEED` or the pinned `seedWasm` built into `stageA` (`nix build --no-link --no-update-lock-file --print-out-paths ..#tky.stageA` from `toolchain/`). `toolchain/package.nix` decompresses and verifies the `.wasm.zst` seed before Wasmtime emits LLVM IR units and `hermetic-llvm 23.1.8` (`llvm-as`, `llc`, `ld.lld` / `ld64.lld`) links `Stage A`.
 
 From `toolchain/`, the selected CLI runs `tky build cmd/tky`. The newly built CLI compiles `cmd/tkyx` and `cmd/fsl_testgen_target_tky`. All three use stable outputs under `toolchain/_build/dev/tools`. Only after all three succeed does the script replace the executables in `toolchain/_build/bin`. Run it again after source changes. Use one checkout per concurrent build.
 
@@ -31,7 +31,7 @@ TKY_CACHE_DIR="$fresh/compiler" TKYX_CACHE_DIR="$fresh/scripts" bash scripts/dev
 
 ## Distribution
 
-`nix build` produces the 2-stage release bundle (`seedWasm -> Stage A -> bin/tky` and `tky.wasm`). Run `nix build .#tsukuyomi.fixedPointCheck` explicitly to verify the opt-in Stage C/D byte-identical LLVM IR, bitcode, and binary fixed point. The default, `tky` and `tkyx` flake apps run the distribution. Use the local executables for development. Reserve a full Nix release build for the distribution itself or an explicit compiler benchmark.
+`nix build .#tky` produces the 2-stage core release bundle (`seedWasm -> Stage A -> bin/tky` and `tky.wasm`) without Node, Effect, Rolldown, `vp`, `wrangler`, `clang`, or `binaryen`. Optional packages `nix build .#tky-cf` (`miniflare` + `workerd`, zero `vp`/`wrangler`) and `nix build .#tky-web` (`rolldown` + `effect` + `nodejs`) wrap `tky` independently. External flakes use `overlays.tky` and explicit `packages.<system>.tky`, `tky-cf`, or `tky-web` (`packages.default` and `apps.default` are removed). Run `nix build .#tky.fixedPointCheck` explicitly to verify the opt-in Stage C/D byte-identical LLVM IR, bitcode, and binary fixed point. The `tky` and `tkyx` flake apps run the core distribution. Use the local executables for development. Reserve a full Nix release build for the distribution itself or an explicit compiler benchmark.
 
 ## Test selection
 
@@ -82,7 +82,7 @@ Run `bash scripts/dev.sh ci` for the unit and static checks. The dispatcher ente
 | Command | Result |
 | --- | --- |
 | `nix run .#check` | All six checks below |
-| `nix run .#check-js` | Vite+ formatting/lint (`vp check --deny-warnings`) and Node site/VS Code tests |
+| `nix run .#check-js` | Standalone `oxfmt --check`, `oxlint --deny-warnings`, and Node site/VS Code tests |
 | `nix run .#check-rust` | Workspace formatting and strict Clippy on the workspace and Ibex bridge |
 | `nix run .#check-tky` | `tky check .` and compile the workspace script with `--help` |
 | `nix run .#check-prove` | FSL target protocol check and read-only proofs for the root, `std/ui` and `examples/advanced_demo` |
@@ -92,8 +92,8 @@ Run `bash scripts/dev.sh ci` for the unit and static checks. The dispatcher ente
 | `nix run .#test` | Both test groups below |
 | `nix run .#test-rust` | Workspace and bridge tests with locked Cargo dependencies and the live VM snapshot excluded |
 | `nix run .#test-tky` | Read-only test sync and unit cases |
-| `nix run .#fix` | Apply Vite+ format and lint fixes (`vp check --fix --deny-warnings`) |
-| `nix run .#fmt-js` | Apply Vite+ format and lint fixes (`vp check --fix --deny-warnings`) |
+| `nix run .#fix` | Apply `oxfmt --write` and `oxlint --fix --deny-warnings` |
+| `nix run .#fmt-js` | Apply `oxfmt --write` and `oxlint --fix --deny-warnings` |
 | `nix run .#test-e2e-qa` | Extended host QA |
 | `nix run .#test-e2e-vm` | Isolated VM QA, with a skip message if VM support is unavailable |
 | `nix run .#docs-api` | Generate the API reference locally |
@@ -118,7 +118,7 @@ Check for the final seven-probe success message. A `SKIP` means the VM suite did
 
 Native and Wasm32 builds use `clang`-free `hermetic-llvm 23.1.8` (`ld.lld` on Linux, `ld64.lld` on Darwin, `wasm-ld` on Wasm32) with zero external `clang`, `mold`, or `wasm-opt`/Binaryen dependency. `--release` defaults to ThinLTO (`R2 + C2`); pass `--no-lto` for non-LTO `.o` release compilation.
 
-The dependency shells set the runtime, include and bridge paths from [bridges.nix](bridges.nix). To prepare those paths separately, run `nix build .#bridges --out-link toolchain/_build/bridges`. Nix distributes `.bc`-only runtime and bitcode-embedded bridge archives (`libtky_rt.bc`, `libtky_rt_wasm32.bc`, and Rust `.a` archives), expanded lazily on first non-LTO build via `llvm-ar xN` with a header-magic guard.
+The dependency shells set the runtime, include and bridge paths from [bridges.nix](bridges.nix). To prepare those paths separately, run `nix build .#tky.bridgeBundle --out-link toolchain/_build/bridges`. Nix distributes `.bc`-only runtime and bitcode-embedded bridge archives (`libtky_rt.bc`, `libtky_rt_wasm32.bc`, and Rust `.a` archives), expanded lazily on first non-LTO build via `llvm-ar xN` with a header-magic guard.
 
 ## Linking
 

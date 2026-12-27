@@ -7,7 +7,6 @@
   makeWrapper,
   findutils,
   wasmtime,
-  rolldownCli ? (callPackage ../nix/javascript.nix { }).rolldownCli,
   fsl ? callPackage ../nix/packages/fsl.nix { },
   fsl-testgen ? callPackage ../nix/packages/fsl-testgen.nix { },
   ael ? callPackage ../nix/packages/ael.nix { },
@@ -16,9 +15,6 @@
   hermeticLlvm ? callPackage ../nix/packages/hermetic-llvm-noclang.nix { },
   wasiCommandAdapter ? callPackage ../nix/packages/wasi-preview1-adapter.nix { },
   wasmComponents ? callPackage ../nix/wasm-components.nix { },
-  effectJs ? (callPackage ../nix/javascript.nix { }).effect,
-  nodejs,
-  zip,
   zstd,
   seedWasm ? fetchurl {
     name = "tky-command.wasm.zst";
@@ -116,8 +112,6 @@ let
   darwinMinVer = stdenv.hostPlatform.darwinMinVersion or "14.0";
   linuxEmul = if stdenv.hostPlatform.isAarch64 then "aarch64linux" else "elf_x86_64";
   toolPath = lib.makeBinPath [
-    nodejs
-    zip
     hermeticLlvm
     wasmtime
     wasm-tools
@@ -400,9 +394,7 @@ stdenv.mkDerivation {
     for tool in tky tkyx; do
       makeWrapper "$out/libexec/tsukuyomi/$tool" "$out/bin/$tool" \
         --set-default TKY_BIN "$out/bin/tky" \
-        --set-default TKY_ROLLDOWN "${rolldownCli}/bin/rolldown" \
         --set-default TKY_WASMTIME "${wasmtime}/bin/wasmtime" \
-        --set-default TKY_EFFECT_ENTRY "${effectJs}/node_modules/effect/dist/index.js" \
         --set-default TKY_WASM_TOOLS "${wasm-tools}/bin/wasm-tools" \
         --set-default TKY_WAC "${wac-cli}/bin/wac" \
         --set-default TKY_WASM_COMPONENT_DIR "${wasmComponents}" \

@@ -7,7 +7,7 @@
   cmake,
   pkg-config,
   zig,
-  symlinkJoin,
+  runCommand,
   callPackage,
   hermeticLlvm ? callPackage ./packages/hermetic-llvm-noclang.nix { },
 }:
@@ -132,6 +132,7 @@ let
         export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
         mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR" include
         cp ${header} include/${baseNameOf header}
+        cp ${source} impl.zig
         ${lib.optionalString includeTkyRt ''
           cp ${../toolchain/crates/tky-runtime/csrc/tky_rt.h} include/tky_rt.h
           cp ${../toolchain/crates/tky-runtime/csrc/tky_ibsl.h} include/tky_ibsl.h
@@ -160,7 +161,7 @@ let
         zig build-obj -j1 -target ${zigTarget} -mcpu=baseline -O ReleaseSmall -fno-unwind-tables -fstrip -ffunction-sections -fdata-sections -fPIC -lc -fno-stack-check \
           --dep impl --dep c_abi \
           -Mroot=abi_entry.zig \
-          -Mimpl=${source} \
+          -Mimpl=impl.zig \
           -Mc_abi=c_abi.zig \
           -femit-bin=${name}.o
       '';
@@ -190,10 +191,11 @@ let
         export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
         mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR" include
         ${lib.optionalString (header != null) "cp ${header} include/${baseNameOf header}"}
+        cp ${source} ${name}.zig
         unset NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS
         zig build-obj -j1 -O ReleaseSmall -fno-unwind-tables -fstrip -ffunction-sections -fdata-sections -fPIC -lc -mcpu=baseline -fno-stack-check \
           ${lib.optionalString darwin "-target ${zigTarget}"} \
-          ${source} -femit-bin=${name}.o
+          ${name}.zig -femit-bin=${name}.o
       '';
       installPhase = ''
         mkdir -p "$out/lib" "$out/include"
@@ -266,14 +268,57 @@ let
     rustHelper = rust "rust_helper" "librust_helper.a";
     preview = zigAbiObject ../toolchain/cmd/tky/preview.zig ../toolchain/cmd/tky/preview.h false;
     guestSys = zigAbiObject ../toolchain/std/sandbox_guest_driver/guest_sys.zig ../toolchain/std/sandbox_guest_driver/guest_sys.h true;
+    hotReload = zigAbiObject ../toolchain/std/hot_reload/hot_reload_native.zig ../toolchain/std/hot_reload/hot_reload_native.h true;
     nativeHelper = object ../examples/advanced_demo/native_helper.c null;
     go = zigObject ../toolchain/bridges/go/csrc/tky_go_bridge.zig ../toolchain/bridges/go/include/tky_go_bridge.h;
     kotlin = zigObject ../toolchain/bridges/kotlin/csrc/tky_jni_bridge.zig ../toolchain/bridges/kotlin/csrc/tky_jni_bridge.h;
     swift = zigObject ../toolchain/bridges/swift/csrc/tky_swift_bridge.zig ../toolchain/bridges/swift/include/tky_swift_bridge.h;
   };
 in
-symlinkJoin {
-  name = "tsukuyomi-bridges";
-  paths = builtins.attrValues parts;
-  passthru = parts // { ibexSource = ibex; };
-}
+runCommand "tsukuyomi-bridges"
+  {
+    nativeBuildInputs = [ hermeticLlvm ];
+    passthru = parts // {
+      ibexSource = ibex;
+    };
+  }
+  ''
+    mkdir -p "$out/lib" "$out/include"
+    ${lib.concatMapStringsSep "\n" (p: ''
+      if [ -d "${p}/lib" ]; then cp -RL "${p}/lib/." "$out/lib/"; fi
+      if [ -d "${p}/include" ]; then cp -RL "${p}/include/." "$out/include/"; fi
+    '') (builtins.attrValues parts)}
+    chmod -R u+w "$out"
+    ar_fmt="${if stdenv.hostPlatform.isDarwin then "darwin" else "gnu"}"
+    for a in "$out"/lib/*.a; do
+      [ -f "$a" ] || continue
+      work="$(mktemp -d)"
+      mkdir -p "$work/x" "$work/dup"
+      llvm-ar t "$a" > "$work/members.txt"
+      awk '{ c[$0]++; lines[NR]=$0 } END { for (i=1; i<=NR; i++) { m=lines[i]; if (c[m]>1) { s[m]++; print s[m] "\t" m } else { print "0\t" m } } }' "$work/members.txt" > "$work/plan.tsv"
+      : > "$work/uniq.txt"
+      while IFS=$'\t' read -r occ m; do
+        [ -n "$m" ] || continue
+        if [ "$occ" = "0" ]; then
+          printf '%s\n' "$m" >> "$work/uniq.txt"
+        else
+          llvm-ar xN "$occ" --output="$work/dup" "$a" "$m"
+          mv "$work/dup/$m" "$work/x/__dup''${occ}__$m"
+        fi
+      done < "$work/plan.tsv"
+      if [ -s "$work/uniq.txt" ]; then
+        xargs -d '\n' -n 64 -r llvm-ar x --output="$work/x" "$a" < "$work/uniq.txt"
+      fi
+      for m in "$work/x/"*; do
+        [ -f "$m" ] || continue
+        hdr="$(od -An -tx1 -N4 "$m" | tr -d ' \n')"
+        if [ "$hdr" != "4243c0de" ] && [ "$hdr" != "dec0170b" ]; then
+          llvm-strip --strip-debug "$m" 2>/dev/null || true
+        fi
+      done
+      rm -f "$a"
+      find "$work/x" -maxdepth 1 -type f | LC_ALL=C sort > "$work/objs.txt"
+      llvm-ar --format="$ar_fmt" rcsD "$a" @"$work/objs.txt"
+      rm -rf "$work"
+    done
+  ''

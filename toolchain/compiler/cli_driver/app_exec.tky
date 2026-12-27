@@ -298,6 +298,7 @@ fn execSingleAppBuild g opts =
       emitJs = if resolved.canonicalName == "web" then Some true else None,
       emitWit = None,
       emitGo = false,
+      emitShared = false,
       emitLlvm = false,
       llvmIrFormat = "",
       release = opts.release,
@@ -417,6 +418,19 @@ pub layer UnavailableDevWatch : DevWatch = {
   waitMs = \_ms -> raise (IoError { message = "dev watch requires the native compiler" })
 }
 
+-- Keep @hot_reload native HTTP/WS FFI out of cmd/tky_wasm (strict 17/17 WASI 0.2 imports).
+pub capability WebDevHost {
+  start : String -> Int -> String -> Int -> (Int, Int) ! [IoError],
+  broadcast : Int -> String -> Int -> String -> String -> Int,
+  stop : Int -> Unit
+}
+
+pub layer UnavailableWebDevHost : WebDevHost = {
+  start = \_host _port _root _gen -> raise (IoError { message = "built-in Web dev server requires the native compiler" }),
+  broadcast = \_h _kind _gen _wasm _msg -> 0,
+  stop = \_h -> ()
+}
+
 fn defaultAppBuildOptsForDev : AppDevOpts -> String -> AppBuildOpts
 fn defaultAppBuildOptsForDev dOpts outRoot =
   AppBuildOpts {
@@ -483,8 +497,25 @@ fn copyDevAssetsLoop webDir assets keys i =
     let _ = @fs.writeFile dst (@map.getOr assets k "")
     copyDevAssetsLoop webDir assets keys (i + 1)
 
-fn devWatchLoop : GlobalOpts -> AppDevOpts -> String -> @app_cli.DirSnapshot -> Int -> Unit ! [IoError] with { WebExtWriter, IconRasterizer, DevWatch, Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
-fn devWatchLoop g dOpts devDir prevSnap generation =
+fn copyWebDevArtifacts : String -> String -> Unit ! [IoError] with { Fs, Proc }
+fn copyWebDevArtifacts srcDist webDir =
+  let _ = @fs.mkdirAll webDir
+  let wasmSrc = @cd_util.joinPath srcDist "app.wasm"
+  let mjsSrc = @cd_util.joinPath srcDist "app.mjs"
+  let _ =
+    if @fs.exists wasmSrc then
+      let (rc, _, _) = @proc.capture "cp" [wasmSrc, @cd_util.joinPath webDir "app.wasm"]
+      let _ = rc
+      ()
+    else ()
+  if @fs.exists mjsSrc then
+    let (rc2, _, _) = @proc.capture "cp" [mjsSrc, @cd_util.joinPath webDir "app.mjs"]
+    let _ = rc2
+    ()
+  else ()
+
+fn devWatchLoop : GlobalOpts -> AppDevOpts -> String -> Option Int -> @app_cli.DirSnapshot -> Int -> Unit ! [IoError] with { WebExtWriter, IconRasterizer, DevWatch, WebDevHost, Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+fn devWatchLoop g dOpts devDir webSrvOpt prevSnap generation =
   let effMs = if dOpts.intervalMs > 0 then dOpts.intervalMs else 250
   let _ = DevWatch.waitMs effMs
   let currSnap = @app_cli.captureSnapshot dOpts.dir
@@ -497,6 +528,12 @@ fn devWatchLoop g dOpts devDir prevSnap generation =
           (
             let gNum = generation + 1
             let _ = refreshDevAssetsOnly g dOpts devDir gNum
+            let _ =
+              match webSrvOpt with
+                | Some srvH ->
+                  let _ = WebDevHost.broadcast srvH "reload_assets" gNum "" "assets refreshed"
+                  ()
+                | None -> ()
             let _ = @io.println ("app dev: assets refreshed (gen=" ++ @int.toString gNum ++ ")")
             gNum
           ) |> catch | IoError { message } -> (
@@ -506,9 +543,20 @@ fn devWatchLoop g dOpts devDir prevSnap generation =
         | @app_cli.ReloadFullRebuild ->
           (
             let gNum = generation + 1
-            let bOpts = defaultAppBuildOptsForDev dOpts (if dOpts.target == "webext" then @cd_util.joinPath devDir "webext" else devDir)
-            let _ = execAppBuild g bOpts
+            let outRoot = if dOpts.target == "webext" then @cd_util.joinPath devDir "webext" else devDir
+            let bOpts = defaultAppBuildOptsForDev dOpts outRoot
+            let builtRoot = execAppBuild g bOpts
+            let _ =
+              if dOpts.target == "web" || dOpts.target == "wasm-jspi" then
+                copyWebDevArtifacts builtRoot (@cd_util.joinPath devDir "web")
+              else ()
             let _ = writeAppDevWrappers g dOpts devDir gNum "full_rebuild"
+            let _ =
+              match webSrvOpt with
+                | Some srvH ->
+                  let _ = WebDevHost.broadcast srvH "reload_wasm" gNum "./app.wasm" "rebuilt"
+                  ()
+                | None -> ()
             let _ = @io.println ("app dev: rebuilt (gen=" ++ @int.toString gNum ++ ")")
             gNum
           ) |> catch | IoError { message } -> (
@@ -516,15 +564,18 @@ fn devWatchLoop g dOpts devDir prevSnap generation =
             generation
           )
     else generation
-  devWatchLoop g dOpts devDir currSnap nextGen
+  devWatchLoop g dOpts devDir webSrvOpt currSnap nextGen
 
-pub fn execAppDev : GlobalOpts -> AppDevOpts -> Unit ! [IoError] with { WebExtWriter, IconRasterizer, DevWatch, Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+pub fn execAppDev : GlobalOpts -> AppDevOpts -> Unit ! [IoError] with { WebExtWriter, IconRasterizer, DevWatch, WebDevHost, Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
 pub fn execAppDev g dOpts =
   let snap0 = @app_cli.captureSnapshot dOpts.dir
   let devDir = @cd_util.joinPath3 (resolveBuildDir g dOpts.dir) "dev" dOpts.target
   let outRoot = if dOpts.target == "webext" then @cd_util.joinPath devDir "webext" else devDir
   let bOpts = defaultAppBuildOptsForDev dOpts outRoot
-  let _ = execAppBuild g bOpts
+  let builtRoot = execAppBuild g bOpts
+  let isWebTarget = dOpts.target == "web" || dOpts.target == "wasm-jspi"
+  let webDir = @cd_util.joinPath devDir "web"
+  let _ = if isWebTarget && not g.dryRun then copyWebDevArtifacts builtRoot webDir else ()
   let _ = writeAppDevWrappers g dOpts devDir 1 "initial_build"
   if dOpts.once || g.dryRun then
     let snap1 = @app_cli.captureSnapshot dOpts.dir
@@ -546,5 +597,18 @@ pub fn execAppDev g dOpts =
       @io.println ("app dev --once: ok target=" ++ dOpts.target ++ " dev_dir=" ++ devDir ++ " action=" ++ actionStr ++ " files=" ++ @int.toString (@map.len snap1.entries))
   else
     let effMs = if dOpts.intervalMs > 0 then dOpts.intervalMs else 250
+    let webSrvOpt =
+      if isWebTarget then
+        let (srvH, boundPort) = WebDevHost.start dOpts.host dOpts.port webDir 1
+        let _ = @io.println ("app dev: serving http://" ++ dOpts.host ++ ":" ++ @int.toString boundPort ++ "/ (ws /__tky_hmr)")
+        Some srvH
+      else None
     let _ = @io.println ("app dev: watching " ++ dOpts.dir ++ " target=" ++ dOpts.target ++ " dev_dir=" ++ devDir ++ " (interval " ++ @int.toString effMs ++ "ms)")
-    devWatchLoop g dOpts devDir snap0 1
+    (devWatchLoop g dOpts devDir webSrvOpt snap0 1)
+      |> catch | IoError { message } -> (
+        let _ =
+          match webSrvOpt with
+            | Some srvH -> WebDevHost.stop srvH
+            | None -> ()
+        raise (IoError { message = message })
+      )

@@ -1,5 +1,5 @@
 {
-  description = "Tsukuyomi (tky) self-hosted compiler, runtime bridges, and developer toolchain";
+  description = "Tsukuyomi (tky) self-hosted compiler, runtime bridges, and optional platform toolchains";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
@@ -25,60 +25,47 @@
           f (
             import nixpkgs {
               inherit system;
-              overlays = [ self.overlays.default ];
+              overlays = [ self.overlays.tky ];
             }
           )
         );
     in
     {
-      overlays.default = final: prev: {
-        # Cranelift in 50.0.1 and 51.0.2 can panic linking large AArch64 calls.
-        wasmtime =
-          if final.stdenv.hostPlatform.system == "aarch64-linux" then
-            final.callPackage ./nix/packages/wasmtime-aarch64-linux.nix { }
-          else
-            prev.wasmtime;
-        fsl = final.callPackage ./nix/packages/fsl.nix { };
-        fsl-testgen = final.callPackage ./nix/packages/fsl-testgen.nix { };
-        ael = final.callPackage ./nix/packages/ael.nix { };
-        wasmComponents = final.callPackage ./nix/wasm-components.nix { };
-        hermetic-llvm-noclang = final.callPackage ./nix/packages/hermetic-llvm-noclang.nix { };
-        wasiCommandAdapter = final.callPackage ./nix/packages/wasi-preview1-adapter.nix { };
-        tsukuyomi = final.callPackage ./toolchain/package.nix {
-          hermeticLlvm = final.hermetic-llvm-noclang;
-          inherit (final) wasmComponents wac-cli wasiCommandAdapter;
-        };
-      };
-
-      packages = forAllSystems (
-        pkgs:
+      overlays.tky = final: prev:
+        let
+          js = final.callPackage ./nix/javascript.nix { };
+        in
         {
-          rolldown = (jsFor pkgs).rolldownCli;
-          vp = (jsFor pkgs).vp;
-          cf = (jsFor pkgs).cf;
-          seed = pkgs.tsukuyomi.seedWasm;
-          bridges = pkgs.tsukuyomi.bridgeBundle;
-          inherit (pkgs)
-            tsukuyomi
-            hermetic-llvm-noclang
-            wasmComponents
-            wasiCommandAdapter
-            fsl
-            fsl-testgen
-            ael
-            ;
-          default = pkgs.buildEnv {
-            name = "tsukuyomi-toolchain";
-            paths = with pkgs; [
+          # Cranelift in 50.0.1 and 51.0.2 can panic linking large AArch64 calls.
+          wasmtime =
+            if final.stdenv.hostPlatform.system == "aarch64-linux" then
+              final.callPackage ./nix/packages/wasmtime-aarch64-linux.nix { }
+            else
+              prev.wasmtime;
+          fsl = final.callPackage ./nix/packages/fsl.nix { };
+          fsl-testgen = final.callPackage ./nix/packages/fsl-testgen.nix { };
+          ael = final.callPackage ./nix/packages/ael.nix { };
+          wasmComponents = final.callPackage ./nix/wasm-components.nix { };
+          hermetic-llvm-noclang = final.callPackage ./nix/packages/hermetic-llvm-noclang.nix { };
+          wasiCommandAdapter = final.callPackage ./nix/packages/wasi-preview1-adapter.nix { };
+          tsukuyomi = final.callPackage ./toolchain/package.nix {
+            hermeticLlvm = final.hermetic-llvm-noclang;
+            inherit (final) wasmComponents wac-cli wasiCommandAdapter;
+          };
+          tky = final.buildEnv {
+            name = "tky-toolchain";
+            paths = with final; [
               tsukuyomi
               hermetic-llvm-noclang
               wasmtime
+              wasm-tools
+              wac-cli
               fsl
               fsl-testgen
               ael
             ];
             postBuild = ''
-              for tool in tky tkyx wasmtime llvm-as opt llc llvm-ar ld.lld ld64.lld wasm-ld fslc fslc-lsp fsl-testgen fsl-testgen-target-tky ael; do
+              for tool in tky tkyx wasmtime wasm-tools wac llvm-as opt llc llvm-ar ld.lld ld64.lld wasm-ld fslc fslc-lsp fsl-testgen fsl-testgen-target-tky ael; do
                 test -x "$out/bin/$tool"
               done
               "$out/bin/tky" --version
@@ -86,26 +73,101 @@
               "$out/bin/fsl-testgen" --version
               "$out/bin/ael" --version
             '';
-            meta.mainProgram = "tky";
+            passthru = {
+              inherit (final)
+                tsukuyomi
+                hermetic-llvm-noclang
+                wasmComponents
+                wasiCommandAdapter
+                fsl
+                fsl-testgen
+                ael
+                ;
+              inherit (final.tsukuyomi)
+                stageA
+                fixedPointCheck
+                nativeTools
+                bridgeBundle
+                seedWasm
+                ;
+            };
+            meta = {
+              description = "Core Tsukuyomi compiler toolchain (no Node/Effect/Rolldown/wrangler/vp/clang/binaryen)";
+              mainProgram = "tky";
+            };
           };
-        }
-      );
+          tky-cf = final.symlinkJoin {
+            name = "tky-cf";
+            paths = [
+              final.tky
+              js.cf
+              js.cfRuntime
+              final.nodejs
+            ];
+            nativeBuildInputs = [ final.makeWrapper ];
+            postBuild = ''
+              for tool in tky tkyx; do
+                rm -f "$out/bin/$tool"
+                makeWrapper "${final.tky}/bin/$tool" "$out/bin/$tool" \
+                  --set-default TKY_BIN "$out/bin/tky" \
+                  --set-default TKY_CF_RUNTIME_NODE_MODULES "${js.cfRuntime}/node_modules" \
+                  --set-default TKY_WORKERD "${js.cfRuntime}/bin/workerd" \
+                  --set-default TKY_NODE "${final.nodejs}/bin/node" \
+                  --prefix PATH : "${final.lib.makeBinPath [ js.cf js.cfRuntime final.nodejs ]}"
+              done
+              test -x "$out/bin/workerd"
+              test -x "$out/bin/cf"
+            '';
+            meta = {
+              description = "Tsukuyomi toolchain with direct miniflare/workerd Cloudflare runtime (zero vp/wrangler)";
+              mainProgram = "tky";
+            };
+          };
+          tky-web = final.symlinkJoin {
+            name = "tky-web";
+            paths = [
+              final.tky
+              js.rolldownCli
+              final.nodejs
+            ];
+            nativeBuildInputs = [ final.makeWrapper ];
+            postBuild = ''
+              for tool in tky tkyx; do
+                rm -f "$out/bin/$tool"
+                makeWrapper "${final.tky}/bin/$tool" "$out/bin/$tool" \
+                  --set-default TKY_BIN "$out/bin/tky" \
+                  --set-default TKY_ROLLDOWN "${js.rolldownCli}/bin/rolldown" \
+                  --set-default TKY_EFFECT_ENTRY "${js.effect}/node_modules/effect/dist/index.js" \
+                  --set-default TKY_NODE "${final.nodejs}/bin/node" \
+                  --prefix PATH : "${final.lib.makeBinPath [ js.rolldownCli final.nodejs ]}"
+              done
+              test -x "$out/bin/rolldown"
+            '';
+            meta = {
+              description = "Tsukuyomi toolchain with Rolldown, Effect, and Node.js for web bundling";
+              mainProgram = "tky";
+            };
+          };
+        };
+
+      packages = forAllSystems (pkgs: {
+        inherit (pkgs) tky tky-cf tky-web;
+      });
 
       apps = forAllSystems (
         pkgs:
         (tasksFor pkgs).apps
-        // rec {
+        // {
           tky = {
             type = "app";
-            program = "${pkgs.tsukuyomi}/bin/tky";
+            program = "${pkgs.tky}/bin/tky";
             meta.description = "Run the Tsukuyomi compiler and toolchain CLI";
           };
           tkyx = {
             type = "app";
-            program = "${pkgs.tsukuyomi}/bin/tkyx";
+            program = "${pkgs.tky}/bin/tkyx";
             meta.description = "Run the Tsukuyomi single-file script runner";
           };
-          default = tky;
         }
       );
 

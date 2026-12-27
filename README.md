@@ -110,9 +110,9 @@ PASS: tky.wasm compiled & executed multi-package project via Wasmtime with guest
 
 ## Prerequisites
 
-- **Nix flake route**: Nix with flakes enabled.
-- **Source build route**: `clang`, `rustc` and `cargo`, and `git` (plus `wasmtime`, `binaryen`, and `wasm-tools` for WebAssembly targets).
-- **Optional target toolchains**: `go` for `foreign go` unified `c-archive` builds, Swift 6.3 or JDK/Kotlin for native host bridges, and Node.js 24+ for JSPI wrapper consumers outside Nix.
+- **Nix flake route**: Nix with flakes enabled (`packages.<system>.tky` core, optional `tky-cf` / `tky-web`, `overlays.tky`).
+- **Source build route**: `hermetic-llvm 23.1.8` (clang-free `llvm-as`/`opt`/`llc`/`ld.lld`/`ld64.lld`/`wasm-ld`), `rustc`/`cargo`, `zig 0.17.1`, and `git` (plus `wasmtime` and `wasm-tools` for WebAssembly targets; no `binaryen`/`wasm-opt`, `vp`, or `wrangler`).
+- **Optional target toolchains**: `go` for `foreign go` unified `c-archive` builds, Swift 6.3 or JDK/Kotlin for native host bridges, `packages.<system>.tky-cf` (`miniflare` + `workerd`) for local Cloudflare dev, and `packages.<system>.tky-web` (`rolldown` + `effect` + `nodejs`) for web bundling.
 
 ## Setup
 
@@ -123,17 +123,17 @@ From a checkout, run `nix develop` and then `bash scripts/dev.sh dev`. The shell
 ### Run the distribution without installing
 
 ```bash
-nix run github:totto2727-org/tsukuyomi-lang -- --help
+nix run github:totto2727-org/tsukuyomi-lang#tky -- --help
 nix run github:totto2727-org/tsukuyomi-lang#tkyx -- --help
 ```
 
 ### Install
 
 ```bash
-nix profile install github:totto2727-org/tsukuyomi-lang
+nix profile install github:totto2727-org/tsukuyomi-lang#tky
 ```
 
-The default package includes `tky`, `tkyx`, `wasm-opt`, `fslc`, `fslc-lsp`, `fsl-testgen`, `fsl-testgen-target-tky` and `ael`. See the [task reference](nix/README.md) for CI, JavaScript dependencies and documentation builds.
+`packages.<system>.tky` includes only core tools (`tky`, `tkyx`, `hermetic-llvm-noclang`, `wasmtime`, `wasm-tools`, `wac-cli`, `fslc`, `fslc-lsp`, `fsl-testgen`, `fsl-testgen-target-tky`, and `ael`). Optional bundles `packages.<system>.tky-cf` (`miniflare` + `workerd`, zero `vp`/`wrangler`) and `packages.<system>.tky-web` (`rolldown` + `effect` + `nodejs`) stay separate. There is no ambiguous `packages.<system>.default`. See the [task reference](nix/README.md) for CI, JavaScript checks (`oxfmt` + `oxlint`), and documentation builds.
 
 ### Nix flake
 
@@ -144,7 +144,7 @@ The default package includes `tky`, `tkyx`, `wasm-opt`, `fslc`, `fslc-lsp`, `fsl
   };
 
   outputs = { self, tsukuyomi, ... }: {
-    # Add tsukuyomi.overlays.default to nixpkgs overlays or use tsukuyomi.packages.<system>.default.
+    # Add tsukuyomi.overlays.tky to nixpkgs overlays or use tsukuyomi.packages.<system>.tky (plus optional tky-cf / tky-web).
     # Nix fetches the SHA-256-pinned Wasm seed before the sandbox build.
   };
 }
@@ -152,7 +152,7 @@ The default package includes `tky`, `tkyx`, `wasm-opt`, `fslc`, `fslc-lsp`, `fsl
 
 ### Native bridge builds
 
-Run `nix build .#bridges --out-link toolchain/_build/bridges` to prepare the host runtime, bridge archives, objects, headers and helper binaries. The flake dev shell and installed compiler set the corresponding paths. See [the native build instructions](nix/README.md) for the binding and linking steps.
+Run `nix build .#tky.bridgeBundle --out-link toolchain/_build/bridges` to prepare the host runtime, bridge archives, objects, headers and helper binaries. The flake dev shell and installed compiler set the corresponding paths. See [the native build instructions](nix/README.md) for the binding and linking steps.
 
 ## API
 
@@ -183,10 +183,10 @@ tkyx --help
 
 ### `tky platform cf`
 
-Declarative Cloudflare Workers Build Output v1 bundling, local `workerd` planning, and static resource-graph extraction (`build`, `dev`, `resources`). Deploy or verify prebuilt bundles externally with `cf deploy --prebuilt`, `cf previews deploy --prebuilt`, or `cf workers check --prebuilt`.
+Declarative Cloudflare Workers Build Output v1 bundling, direct `miniflare` + `workerd` local dev (zero `vp`, zero `wrangler`), and static resource-graph extraction (`build`, `dev`, `resources`). Deploy or verify prebuilt bundles externally with `cf deploy --prebuilt`, `cf previews deploy --prebuilt`, or `cf workers check --prebuilt`.
 
 ```bash
-tky platform cf dev --cluster local
+tky platform cf dev --host 127.0.0.1 --port 0
 ```
 
 ### `tky db`

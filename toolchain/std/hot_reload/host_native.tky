@@ -1,0 +1,273 @@
+-- Native host-boundary hot-reload runtime: dynamic guest modules (.dylib/.so)
+-- and built-in loopback HTTP + WebSocket dev server (@hot_reload).
+
+foreign c "tky_hr_dlopen" fn hrDlopen : String -> Int with { Ffi, Fs }
+foreign c "tky_hr_dlclose" fn hrDlclose : Int -> Unit with { Ffi }
+foreign c "tky_hr_dlsym_exists" fn hrDlsymExists : Int -> String -> Int with { Ffi }
+foreign c "tky_hr_last_error" fn hrLastError : Unit -> String with { Ffi }
+foreign c "tky_hr_call0_str" fn hrCall0Str : Int -> String -> String with { Ffi }
+foreign c "tky_hr_call1_str" fn hrCall1Str : Int -> String -> String -> String with { Ffi }
+foreign c "tky_hr_call2_str" fn hrCall2Str : Int -> String -> String -> String -> String with { Ffi }
+foreign c "tky_hr_live_allocations" fn hrLiveAllocations : Unit -> Int with { Ffi }
+
+foreign c "tky_hr_server_start" fn hrServerStart : String -> Int -> String -> String -> Int with { Ffi, Io, Fs }
+foreign c "tky_hr_server_port" fn hrServerPort : Int -> Int with { Ffi }
+foreign c "tky_hr_server_broadcast" fn hrServerBroadcast : Int -> String -> Int with { Ffi, Io }
+foreign c "tky_hr_server_ws_count" fn hrServerWsCount : Int -> Int with { Ffi }
+foreign c "tky_hr_server_stop" fn hrServerStop : Int -> Unit with { Ffi, Io }
+
+pub(all) record NativeGuestModule {
+  modHandle : Int,
+  path : String,
+  schemaHash : String,
+  layoutHash : String,
+  generation : Int
+}
+
+pub(all) record NativeHotReloadHost {
+  currentCell : MutableArray (@option.Option NativeGuestModule),
+  stateCell : MutableArray String,
+  genCell : MutableArray Int,
+  liveBaseline : Int,
+  registry : ScopeFoldRegistry,
+  diagCell : MutableArray (@option.Option HotReloadDiagnostic)
+}
+
+pub fn liveAllocations : Unit -> Int with { Ffi }
+pub fn liveAllocations () = hrLiveAllocations ()
+
+fn unwrapPrefixedCall : String -> @result.Result String String
+fn unwrapPrefixedCall raw =
+  if @str.startsWith raw "0:" then
+    @result.Ok (@str.sliceClamped raw 2 (@str.len raw))
+  else if @str.startsWith raw "1:" then
+    @result.Err (@str.sliceClamped raw 2 (@str.len raw))
+  else
+    @result.Err "malformed guest call result prefix"
+
+fn callGuest0 : Int -> String -> String ! [HotReloadError] with { Ffi }
+fn callGuest0 modH sym =
+  match unwrapPrefixedCall (hrCall0Str modH sym) with
+    | @result.Ok val -> val
+    | @result.Err msg -> raise (HotReloadError { code = "TKY-HR-004", message = sym ++ ": " ++ msg })
+
+fn callGuest1 : Int -> String -> String -> String ! [HotReloadError] with { Ffi }
+fn callGuest1 modH sym arg0 =
+  match unwrapPrefixedCall (hrCall1Str modH sym arg0) with
+    | @result.Ok val -> val
+    | @result.Err msg -> raise (HotReloadError { code = "TKY-HR-004", message = sym ++ ": " ++ msg })
+
+fn callGuest2 : Int -> String -> String -> String -> String ! [HotReloadError] with { Ffi }
+fn callGuest2 modH sym arg0 arg1 =
+  match unwrapPrefixedCall (hrCall2Str modH sym arg0 arg1) with
+    | @result.Ok val -> val
+    | @result.Err msg -> raise (HotReloadError { code = "TKY-HR-004", message = sym ++ ": " ++ msg })
+
+pub fn openGuestModule : String -> Int -> NativeGuestModule ! [HotReloadError] with { Ffi, Fs }
+pub fn openGuestModule path generation =
+  let h = hrDlopen path
+  if h == 0 then
+    raise (HotReloadError { code = "TKY-HR-004", message = "dlopen failed for " ++ path ++ ": " ++ hrLastError () })
+  else
+    let required = ["tky_export_hrSchemaHash", "tky_export_hrLayoutHash", "tky_export_hrInitialState", "tky_export_hrValidateState", "tky_export_hrRender"]
+    let ok =
+      (hrDlsymExists h (@list.at required 0) == 1)
+        && (hrDlsymExists h (@list.at required 1) == 1)
+        && (hrDlsymExists h (@list.at required 2) == 1)
+        && (hrDlsymExists h (@list.at required 3) == 1)
+        && (hrDlsymExists h (@list.at required 4) == 1)
+    if not ok then
+      let _ = hrDlclose h
+      raise (HotReloadError { code = "TKY-HR-004", message = "guest module missing required tky_export_hr* symbols: " ++ path })
+    else
+      let schemaHash =
+        callGuest0 h "tky_export_hrSchemaHash"
+          |> catch | HotReloadError { code, message } -> (
+            let _ = hrDlclose h
+            raise (HotReloadError { code = code, message = message })
+          )
+      let layoutHash =
+        callGuest0 h "tky_export_hrLayoutHash"
+          |> catch | HotReloadError { code, message } -> (
+            let _ = hrDlclose h
+            raise (HotReloadError { code = code, message = message })
+          )
+      NativeGuestModule {
+        modHandle = h,
+        path = path,
+        schemaHash = schemaHash,
+        layoutHash = layoutHash,
+        generation = generation
+      }
+
+pub fn closeGuestModule : NativeGuestModule -> Unit with { Ffi }
+pub fn closeGuestModule modInfo =
+  if modInfo.modHandle != 0 then hrDlclose modInfo.modHandle else ()
+
+pub fn initNativeHost : String -> NativeHotReloadHost ! [HotReloadError] with { Ffi, Fs, Mut }
+pub fn initNativeHost initialModulePath =
+  let baseline = hrLiveAllocations ()
+  let modInfo = openGuestModule initialModulePath 1
+  let initialState =
+    callGuest0 modInfo.modHandle "tky_export_hrInitialState"
+      |> catch | HotReloadError { code, message } -> (
+        let _ = closeGuestModule modInfo
+        raise (HotReloadError { code = code, message = message })
+      )
+  NativeHotReloadHost {
+    currentCell = @mutableArray.fromList [@option.Some modInfo],
+    stateCell = @mutableArray.fromList [initialState],
+    genCell = @mutableArray.fromList [1],
+    liveBaseline = baseline,
+    registry = newScopeFoldRegistry (),
+    diagCell = @mutableArray.fromList [@option.None]
+  }
+
+pub fn registerHostScopeCleanup : NativeHotReloadHost -> String -> (Unit -> Unit with { Mut }) -> Unit with { Mut }
+pub fn registerHostScopeCleanup host label cleanup =
+  registerScopeCleanup host.registry label cleanup
+
+fn getCurrentMod : NativeHotReloadHost -> @option.Option NativeGuestModule with { Mut }
+fn getCurrentMod host =
+  if @mutableArray.len host.currentCell > 0 then @mutableArray.at host.currentCell 0 else @option.None
+
+fn getCurrentState : NativeHotReloadHost -> String with { Mut }
+fn getCurrentState host =
+  if @mutableArray.len host.stateCell > 0 then @mutableArray.at host.stateCell 0 else ""
+
+fn getCurrentGen : NativeHotReloadHost -> Int with { Mut }
+fn getCurrentGen host =
+  if @mutableArray.len host.genCell > 0 then @mutableArray.at host.genCell 0 else 0
+
+pub fn renderCurrentGuest : NativeHotReloadHost -> String ! [HotReloadError] with { Ffi, Mut }
+pub fn renderCurrentGuest host =
+  match getCurrentMod host with
+    | @option.None -> raise (HotReloadError { code = "TKY-HR-004", message = "no active guest module" })
+    | @option.Some modInfo ->
+      let st = getCurrentState host
+      callGuest1 modInfo.modHandle "tky_export_hrRender" st
+
+pub fn callGuestCustom2 : NativeHotReloadHost -> String -> String -> String -> String ! [HotReloadError] with { Ffi, Mut }
+pub fn callGuestCustom2 host symbol arg0 arg1 =
+  match getCurrentMod host with
+    | @option.None -> raise (HotReloadError { code = "TKY-HR-004", message = "no active guest module" })
+    | @option.Some modInfo ->
+      callGuest2 modInfo.modHandle symbol arg0 arg1
+
+pub fn swapToModule : NativeHotReloadHost -> String -> (HotReloadTransition, List String) ! [HotReloadError] with { Ffi, Fs, Mut }
+pub fn swapToModule host nextPath =
+  let prevGen = getCurrentGen host
+  let nextGen = prevGen + 1
+  let prevState = getCurrentState host
+  let envelope =
+    match getCurrentMod host with
+      | @option.None -> ""
+      | @option.Some prevMod ->
+        encodeStateEnvelope 1 prevMod.schemaHash prevMod.layoutHash prevGen prevState
+  let foldedLabels = foldScopeRegistry host.registry
+  let _ =
+    match getCurrentMod host with
+      | @option.None -> ()
+      | @option.Some prevMod ->
+        let _ = closeGuestModule prevMod
+        let _ = @mutableArray.set host.currentCell 0 @option.None
+        ()
+  let nextMod = openGuestModule nextPath nextGen
+  let initJson =
+    callGuest0 nextMod.modHandle "tky_export_hrInitialState"
+      |> catch | HotReloadError { code, message } -> (
+        let _ = closeGuestModule nextMod
+        raise (HotReloadError { code = code, message = message })
+      )
+  let baseTrans = handoffState envelope nextMod.schemaHash nextMod.layoutHash initJson nextGen
+  let trans =
+    if baseTrans.preserved then
+      match unwrapPrefixedCall (hrCall1Str nextMod.modHandle "tky_export_hrValidateState" baseTrans.stateJson) with
+        | @result.Ok validatedJson ->
+          HotReloadTransition {
+            generation = nextGen,
+            preserved = true,
+            stateJson = validatedJson,
+            diagnostic = @option.None
+          }
+        | @result.Err msg ->
+          HotReloadTransition {
+            generation = nextGen,
+            preserved = false,
+            stateJson = initJson,
+            diagnostic = @option.Some (makeDiagnostic "TKY-HR-004" "warning" ("guest state validation rejected payload: " ++ msg))
+          }
+    else baseTrans
+  let _ = @mutableArray.set host.currentCell 0 (@option.Some nextMod)
+  let _ = @mutableArray.set host.stateCell 0 trans.stateJson
+  let _ = @mutableArray.set host.genCell 0 nextGen
+  let _ = @mutableArray.set host.diagCell 0 trans.diagnostic
+  (trans, foldedLabels)
+
+pub fn shutdownHost : NativeHotReloadHost -> (List String, Int) with { Ffi, Mut }
+pub fn shutdownHost host =
+  let foldedLabels = foldScopeRegistry host.registry
+  let _ =
+    match getCurrentMod host with
+      | @option.None -> ()
+      | @option.Some modInfo ->
+        let _ = closeGuestModule modInfo
+        let _ = @mutableArray.set host.currentCell 0 @option.None
+        ()
+  let delta = hrLiveAllocations () - host.liveBaseline
+  (foldedLabels, delta)
+
+-- ---- Built-in loopback HTTP + WebSocket Web Dev Server ----
+
+pub(all) record WebDevServer {
+  srvHandle : Int,
+  host : String,
+  port : Int,
+  rootDir : String
+}
+
+pub fn startWebDevServer : String -> Int -> String -> Int -> WebDevServer ! [HotReloadError] with { Ffi, Io, Fs }
+pub fn startWebDevServer host port rootDir generation =
+  let hello = @json.stringify (@json.JObject (@map.fromList [
+    ("type", @json.JString "hello"),
+    ("generation", @json.JInt generation)
+  ]))
+  let h = hrServerStart host port rootDir hello
+  if h == 0 then
+    raise (HotReloadError { code = "TKY-HR-004", message = "failed starting Web dev server on " ++ host ++ ":" ++ @int.toString port })
+  else
+    let bound = hrServerPort h
+    WebDevServer {
+      srvHandle = h,
+      host = host,
+      port = bound,
+      rootDir = rootDir
+    }
+
+pub fn webDevServerBroadcastByHandle : Int -> String -> Int -> String -> String -> Int with { Ffi, Io }
+pub fn webDevServerBroadcastByHandle srvH kind generation wasmUrl msg =
+  if srvH == 0 then 0
+  else
+    let payload = @json.stringify (@json.JObject (@map.fromList [
+      ("type", @json.JString kind),
+      ("generation", @json.JInt generation),
+      ("wasm", @json.JString wasmUrl),
+      ("message", @json.JString msg)
+    ]))
+    hrServerBroadcast srvH payload
+
+pub fn webDevServerBroadcastReload : WebDevServer -> String -> Int -> String -> String -> Int with { Ffi, Io }
+pub fn webDevServerBroadcastReload srv kind generation wasmUrl msg =
+  webDevServerBroadcastByHandle srv.srvHandle kind generation wasmUrl msg
+
+pub fn webDevServerWsCount : WebDevServer -> Int with { Ffi }
+pub fn webDevServerWsCount srv =
+  hrServerWsCount srv.srvHandle
+
+pub fn stopWebDevServerByHandle : Int -> Unit with { Ffi, Io }
+pub fn stopWebDevServerByHandle srvH =
+  if srvH != 0 then hrServerStop srvH else ()
+
+pub fn stopWebDevServer : WebDevServer -> Unit with { Ffi, Io }
+pub fn stopWebDevServer srv =
+  stopWebDevServerByHandle srv.srvHandle

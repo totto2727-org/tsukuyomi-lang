@@ -154,15 +154,15 @@ Declarative CLI (declarative option/editor/schema parity), typed ConfigProvider,
 
 - Unified sources: `voidzero-dev/void`
 - Effect signature: ! [CfDeployError]
-- Layer / Scope / Stream contract: Static Cloudflare binding extractor, Build Output Specification v1 emitter, and Vite+ @cloudflare/vite-plugin dev server.
+- Layer / Scope / Stream contract: Static Cloudflare binding extractor, Build Output Specification v1 emitter, and direct miniflare/workerd local dev server (zero vp/wrangler).
 - FSL spec: `std/cloudflare/per_request_env_isolation.fsl`
 - Tests: `compiler/cf_deploy/cf_deploy_test.tky`, `compiler/cf_deploy/cf_deploy_wbtest.tky`, `compiler/cf_deploy/dev_server_e2e_test.tky`
 
 #### Key APIs
 
-| Tsukuyomi API                                                 | Kind | Source Equivalents                            | Effect Contract   | Notes                                                                                                                     |
-| ------------------------------------------------------------- | ---- | --------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `extractResourceGraphFromSource / emitBuildOutput / runCfDev` | `fn` | edge SDK Build Output v1 and Vite+ dev server | ! [CfDeployError] | Static Cloudflare binding extractor, Build Output Specification v1 emitter, and Vite+ @cloudflare/vite-plugin dev server. |
+| Tsukuyomi API                                                 | Kind | Source Equivalents                                               | Effect Contract   | Notes                                                                                                                                         |
+| ------------------------------------------------------------- | ---- | ---------------------------------------------------------------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `extractResourceGraphFromSource / emitBuildOutput / runCfDev` | `fn` | edge SDK Build Output v1 and direct miniflare/workerd dev server | ! [CfDeployError] | Static Cloudflare binding extractor, Build Output Specification v1 emitter, and direct miniflare/workerd local dev server (zero vp/wrangler). |
 
 #### Constraints and Differences
 

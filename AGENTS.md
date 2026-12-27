@@ -6,7 +6,7 @@
 - `toolchain/compiler/`: Self-hosted `.tky` compiler packages (`pkg`, `syntax`, `types`, `mir`, `prove`, `docgen`, `codegen_llvm`, `codegen_llvm_rt`, `wasm_cm`, `wasm_glue`, `cache`, `check_lint`, `check_plugin`, `fmt`, `ide`, `tkyi`, `explain`, `lsp`, `tkyx`, `cli_driver`, `cf_deploy`, `db_cli`, `foreign_go`, `ui_plan`, `simd_opt`, `wasm_runner*`, `fsl_target`, `app_cli`).
 - `toolchain/crates/`: Native runtime and selective native bridges (`tky-runtime`, `tky-wasmtime-bridge`, `tky-compress-bridge`, `tky-sqlite-bridge`, `tky-tls-bridge`, `tky-clipboard-bridge`, `tky-ui-layout-bridge`, `tky-ui-offscreen-bridge`, `tky-unkernel-bridge`, optional `tky-ibex-bridge`).
 - `toolchain/bridges/`: Foreign C-ABI/host bridges (`swift`, `kotlin`, `go`) and `WRAPPER_CODEGEN_SPEC.md`.
-- `toolchain/std/`: Pure-`.tky` standard library packages with co-located `*.fsl`, tests, and `README.md` (plus `toolchain/std/sandbox_guest_driver/guest_sys.zig`, `toolchain/std/vscode/host_bridge.mjs`).
+- `toolchain/std/`: Pure-`.tky` standard library packages with co-located `*.fsl`, tests, and `README.md` (plus `toolchain/std/hot_reload/hot_reload_native.zig`, `toolchain/std/sandbox_guest_driver/guest_sys.zig`, `toolchain/std/vscode/host_bridge.mjs`).
 - `toolchain/specs/`: Whole-repository runtime specs (`runtime_fiber_lifecycle.fsl`, `runtime_perceus_rc.fsl`, `mn_scheduler_wakeup.{tla,cfg}`), `testplans/`, and `VERIFICATION_REPORT.md`.
 - `.ael/`, `projects/cli/`, `toolchain/scripts/`, `toolchain/tests/`, `toolchain/qa/`, `projects/vscode/`, `docs/`, `examples/`: Architecture lock model, `toolchain/cmd/fsl_testgen_target_tky`, executable `.tkyx` scripts, opt-in QA packages, ADRs/compatibility/references, and runnable demos.
 - `toolchain/package.nix`, `flake.nix`, `flake.lock`: Nix packaging pinned to `nixpkgs` rev `2786a2a72088ecf32aea5b3ec52099e6a7cff78f`.
@@ -31,7 +31,7 @@ Run Nix and `scripts/dev.sh` from the repository root. Run compiler, Cargo and t
 - `nix run .#test-e2e-vm`: Isolated-VM defensive QA (`toolchain/qa/vm_qa` via `tky test --no-sync --e2e qa/vm_qa`); skips cleanly with exit `0` on non-VM hosts unless `TKY_REQUIRE_VM_QA=1` or Linux `TKY_DEV_ENV=vm`.
 - `nix run .#test-e2e-qa`: Extended host defensive QA (`toolchain/qa/host_qa` via `tky test --no-sync --e2e qa/host_qa`), separate from fast `nix run .#ci`.
 - `bash scripts/dev.sh check-ael test-compat` verifies AEL lock freshness and the slug validator. Run `ael lock` after `.ael/system.k` changes. Select `bash scripts/dev.sh check-compat` explicitly for generated compatibility docs.
-- `nix build .#tsukuyomi` / `nix build .#tsukuyomi.fixedPointCheck` / `bash scripts/dev.sh workspace-test`: [2-stage Wasm seed bootstrap](toolchain/BOOTSTRAP.md) (`seedWasm -> Stage A -> bin/tky` and `tky.wasm`), opt-in Stage C/D byte-identical LLVM IR/bc and binary fixed-point check, and the workspace verification suite (including `tky test --no-sync --e2e tests/rust_pragma_check`).
+- `nix build .#tky` / `nix build .#tky-cf` / `nix build .#tky-web` / `nix build .#tky.fixedPointCheck` / `bash scripts/dev.sh workspace-test`: Explicit flake outputs (`overlays.tky`; no `packages.default`), [2-stage Wasm seed bootstrap](toolchain/BOOTSTRAP.md) (`seedWasm -> Stage A -> bin/tky` and `tky.wasm`), opt-in Stage C/D byte-identical LLVM IR/bc and binary fixed-point check, and the workspace verification suite (including `tky test --no-sync --e2e tests/rust_pragma_check`).
 
 ## Core invariants
 

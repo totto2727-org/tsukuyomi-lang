@@ -1,0 +1,468 @@
+-- Pure, Wasm-safe host-boundary hot-reload protocol, Schema state handoff,
+-- LIFO @scope fold registry, SHA-1, HTTP request parser, and RFC 6455 WebSocket helpers.
+
+pub error HotReloadError {
+  code : String,
+  message : String
+}
+
+pub(all) record HotReloadEnvelope {
+  schemaVersion : Int,
+  schemaHash : String,
+  layoutHash : String,
+  generation : Int,
+  payloadJson : String
+} deriving (Schema)
+
+pub(all) record HotReloadDiagnostic {
+  code : String,
+  severity : String,
+  message : String
+} deriving (Schema)
+
+pub(all) record HotReloadTransition {
+  generation : Int,
+  preserved : Bool,
+  stateJson : String,
+  diagnostic : @option.Option HotReloadDiagnostic
+} deriving (Schema)
+
+-- ---- Pure SHA-1 (RFC 3174) — zero OpenSSL/AWS-LC bridge dependency ----
+
+fn sha1PushU32BE : MutableArray Int -> Int -> Unit with { Mut }
+fn sha1PushU32BE out v =
+  let u = @binary.normU32 v
+  let _ = @mutableArray.push out (@binary.normU8 (@binary.u32Shr u 24))
+  let _ = @mutableArray.push out (@binary.normU8 (@binary.u32Shr u 16))
+  let _ = @mutableArray.push out (@binary.normU8 (@binary.u32Shr u 8))
+  @mutableArray.push out (@binary.normU8 u)
+
+fn sha1ReadU32BE : Array Int -> Int -> Int
+fn sha1ReadU32BE bs off =
+  let b0 = @binary.normU8 (@array.getOr bs off 0)
+  let b1 = @binary.normU8 (@array.getOr bs (off + 1) 0)
+  let b2 = @binary.normU8 (@array.getOr bs (off + 2) 0)
+  let b3 = @binary.normU8 (@array.getOr bs (off + 3) 0)
+  @binary.u32Or (@binary.u32Or (@binary.u32Shl b0 24) (@binary.u32Shl b1 16))
+    (@binary.u32Or (@binary.u32Shl b2 8) b3)
+
+fn sha1PadLoop : MutableArray Int -> Int -> Unit with { Mut }
+fn sha1PadLoop buf rem =
+  if rem <= 0 then ()
+  else
+    let _ = @mutableArray.push buf 0
+    sha1PadLoop buf (rem - 1)
+
+fn sha1CopyBytes : MutableArray Int -> Array Int -> Int -> Int -> Unit with { Mut }
+fn sha1CopyBytes buf src i n =
+  if i < 0 || i >= n || i >= @array.len src then ()
+  else
+    let _ = @mutableArray.push buf (@binary.normU8 (@array.at src i))
+    sha1CopyBytes buf src (i + 1) n
+
+fn sha1LoadWords : Array Int -> Int -> MutableArray Int -> Int -> Unit with { Mut }
+fn sha1LoadWords padded blockOff w i =
+  if i >= 16 then ()
+  else
+    let _ = @mutableArray.set w i (sha1ReadU32BE padded (blockOff + i * 4))
+    sha1LoadWords padded blockOff w (i + 1)
+
+fn mutAtIntOr : MutableArray Int -> Int -> Int -> Int with { Mut }
+fn mutAtIntOr arr idx def =
+  if idx >= 0 && idx < @mutableArray.len arr then @mutableArray.at arr idx else def
+
+fn sha1ExpandWords : MutableArray Int -> Int -> Unit with { Mut }
+fn sha1ExpandWords w i =
+  if i >= 80 then ()
+  else
+    let x = @binary.u32Xor (@binary.u32Xor (mutAtIntOr w (i - 3) 0) (mutAtIntOr w (i - 8) 0)) (@binary.u32Xor (mutAtIntOr w (i - 14) 0) (mutAtIntOr w (i - 16) 0))
+    let _ = @mutableArray.set w i (@binary.u32Rotl x 1)
+    sha1ExpandWords w (i + 1)
+
+fn sha1CompressLoop : MutableArray Int -> Int -> Int -> Int -> Int -> Int -> Int -> (Int, Int, Int, Int, Int) with { Mut }
+fn sha1CompressLoop w i a b c d e =
+  if i >= 80 then (a, b, c, d, e)
+  else
+    let (f, k) =
+      if i < 20 then
+        (@binary.u32Or (@binary.u32And b c) (@binary.u32And (@binary.u32Not b) d), 1518500249)
+      else if i < 40 then
+        (@binary.u32Xor (@binary.u32Xor b c) d, 1859775393)
+      else if i < 60 then
+        (@binary.u32Or (@binary.u32Or (@binary.u32And b c) (@binary.u32And b d)) (@binary.u32And c d), 2400959708)
+      else
+        (@binary.u32Xor (@binary.u32Xor b c) d, 3395469782)
+    let tmp = @binary.u32Add (@binary.u32Add (@binary.u32Rotl a 5) f) (@binary.u32Add (@binary.u32Add e k) (mutAtIntOr w i 0))
+    sha1CompressLoop w (i + 1) tmp a (@binary.u32Rotl b 30) c d
+
+fn sha1BlocksLoop : Array Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> (Int, Int, Int, Int, Int) with { Mut }
+fn sha1BlocksLoop padded off total h0 h1 h2 h3 h4 =
+  if off >= total then (h0, h1, h2, h3, h4)
+  else
+    let w = @mutableArray.new ()
+    let _ = sha1PadLoop w 80
+    let _ = sha1LoadWords padded off w 0
+    let _ = sha1ExpandWords w 16
+    let (a, b, c, d, e) = sha1CompressLoop w 0 h0 h1 h2 h3 h4
+    sha1BlocksLoop padded (off + 64) total
+      (@binary.u32Add h0 a)
+      (@binary.u32Add h1 b)
+      (@binary.u32Add h2 c)
+      (@binary.u32Add h3 d)
+      (@binary.u32Add h4 e)
+
+pub fn sha1Bytes : Array Int -> Array Int
+pub fn sha1Bytes input =
+  let n = @array.len input
+  let bitLenHi = @binary.u32Shr n 29
+  let bitLenLo = @binary.u32Shl n 3
+  let rem = (n + 1) % 64
+  let zeroPad = if rem <= 56 then 56 - rem else 120 - rem
+  @mut.withLocalMut (\() ->
+    let buf = @mutableArray.withCapacity (n + 1 + zeroPad + 8)
+    let _ = sha1CopyBytes buf input 0 n
+    let _ = @mutableArray.push buf 128
+    let _ = sha1PadLoop buf zeroPad
+    let _ = sha1PushU32BE buf bitLenHi
+    let _ = sha1PushU32BE buf bitLenLo
+    let padded = @mutableArray.toArray buf
+    let (h0, h1, h2, h3, h4) = sha1BlocksLoop padded 0 (@array.len padded) 1732584193 4023233417 2562383102 271733878 3285377520
+    let digest = @mutableArray.withCapacity 20
+    let _ = sha1PushU32BE digest h0
+    let _ = sha1PushU32BE digest h1
+    let _ = sha1PushU32BE digest h2
+    let _ = sha1PushU32BE digest h3
+    let _ = sha1PushU32BE digest h4
+    @mutableArray.toArray digest)
+
+fn hexNibble : Int -> Int
+fn hexNibble v =
+  if v < 10 then 48 + v else 87 + v
+
+fn bytesToHexLoop : Array Int -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn bytesToHexLoop bs i n out =
+  if i < 0 || i >= n || i >= @array.len bs then ()
+  else
+    let b = @binary.normU8 (@array.at bs i)
+    let _ = @mutableBuffer.pushByte out (hexNibble (b / 16))
+    let _ = @mutableBuffer.pushByte out (hexNibble (b % 16))
+    bytesToHexLoop bs (i + 1) n out
+
+pub fn sha1Hex : String -> String
+pub fn sha1Hex s =
+  let digest = sha1Bytes (@binary.bytesFromString s)
+  @mut.withLocalMut (\() ->
+    let out = @mutableBuffer.withCapacity 40
+    let _ = bytesToHexLoop digest 0 (@array.len digest) out
+    @mutableBuffer.toString out)
+
+-- ---- Schema / Layout Fingerprint & State Handoff ----
+
+pub fn computeSchemaLayoutHash : String -> String -> String
+pub fn computeSchemaLayoutHash schemaSpec layoutSpec =
+  sha1Hex (schemaSpec ++ "\n---\n" ++ layoutSpec)
+
+pub fn encodeStateEnvelope : Int -> String -> String -> Int -> String -> String
+pub fn encodeStateEnvelope schemaVersion schemaHash layoutHash generation payloadJson =
+  let env = HotReloadEnvelope {
+    schemaVersion = schemaVersion,
+    schemaHash = schemaHash,
+    layoutHash = layoutHash,
+    generation = generation,
+    payloadJson = payloadJson
+  }
+  @schema.encodeString HotReloadEnvelope.schema env
+
+pub fn makeDiagnostic : String -> String -> String -> HotReloadDiagnostic
+pub fn makeDiagnostic code severity message =
+  HotReloadDiagnostic {
+    code = code,
+    severity = severity,
+    message = message
+  }
+
+fn fallbackTransition : Int -> String -> String -> String -> HotReloadTransition
+fn fallbackTransition generation initialJson code message =
+  HotReloadTransition {
+    generation = generation,
+    preserved = false,
+    stateJson = initialJson,
+    diagnostic = @option.Some (makeDiagnostic code "warning" message)
+  }
+
+pub fn handoffStateWithValidator :
+  String -> String -> String -> String -> Int -> (String -> @result.Result String String) -> HotReloadTransition
+pub fn handoffStateWithValidator envelopeJson expectedSchemaHash expectedLayoutHash initialJson nextGen validatePayload =
+  let decodedRes =
+    @result.Ok (@schema.decodeString HotReloadEnvelope.schema envelopeJson)
+      |> catch
+        | @schema.DecodeError { path, message } ->
+          @result.Err (path ++ ": " ++ message)
+  match decodedRes with
+    | @result.Err msg ->
+      fallbackTransition nextGen initialJson "TKY-HR-002" ("invalid hot-reload state envelope: " ++ msg)
+    | @result.Ok env ->
+      if env.schemaHash != expectedSchemaHash then
+        fallbackTransition nextGen initialJson "TKY-HR-001"
+          ("schema hash mismatch (prev=" ++ env.schemaHash ++ ", next=" ++ expectedSchemaHash ++ "); reset to initial state")
+      else if env.layoutHash != expectedLayoutHash then
+        fallbackTransition nextGen initialJson "TKY-HR-003"
+          ("layout hash mismatch (prev=" ++ env.layoutHash ++ ", next=" ++ expectedLayoutHash ++ "); reset to initial state")
+      else
+        match @json.parse env.payloadJson with
+          | @result.Err msg ->
+            fallbackTransition nextGen initialJson "TKY-HR-002" ("invalid JSON state payload: " ++ msg)
+          | @result.Ok _ ->
+            match validatePayload env.payloadJson with
+              | @result.Err msg ->
+                fallbackTransition nextGen initialJson "TKY-HR-004" ("guest state validation rejected payload: " ++ msg)
+              | @result.Ok validatedJson ->
+                HotReloadTransition {
+                  generation = nextGen,
+                  preserved = true,
+                  stateJson = validatedJson,
+                  diagnostic = @option.None
+                }
+
+pub fn handoffState : String -> String -> String -> String -> Int -> HotReloadTransition
+pub fn handoffState envelopeJson expectedSchemaHash expectedLayoutHash initialJson nextGen =
+  handoffStateWithValidator envelopeJson expectedSchemaHash expectedLayoutHash initialJson nextGen (\s -> @result.Ok s)
+
+-- ---- Deterministic LIFO @scope Resource Fold Registry ----
+
+pub(all) record ScopeFoldRegistry {
+  labels : MutableArray String,
+  cleanups : MutableArray (Unit -> Unit with { Mut }),
+  foldedLog : MutableArray String
+}
+
+pub fn newScopeFoldRegistry : Unit -> ScopeFoldRegistry with { Mut }
+pub fn newScopeFoldRegistry () =
+  ScopeFoldRegistry {
+    labels = @mutableArray.new (),
+    cleanups = @mutableArray.new (),
+    foldedLog = @mutableArray.new ()
+  }
+
+pub fn registerScopeCleanup : ScopeFoldRegistry -> String -> (Unit -> Unit with { Mut }) -> Unit with { Mut }
+pub fn registerScopeCleanup reg label cleanup =
+  let _ = @mutableArray.push reg.labels label
+  @mutableArray.push reg.cleanups cleanup
+
+fn foldRegistryLoop : ScopeFoldRegistry -> Int -> Unit with { Mut }
+fn foldRegistryLoop reg idx =
+  if idx < 0 || idx >= @mutableArray.len reg.labels || idx >= @mutableArray.len reg.cleanups then ()
+  else
+    let label = @mutableArray.at reg.labels idx
+    let cleanup = @mutableArray.at reg.cleanups idx
+    let _ = cleanup ()
+    let _ = @mutableArray.push reg.foldedLog label
+    foldRegistryLoop reg (idx - 1)
+
+pub fn foldScopeRegistry : ScopeFoldRegistry -> List String with { Mut }
+pub fn foldScopeRegistry reg =
+  let n = @mutableArray.len reg.cleanups
+  let _ = foldRegistryLoop reg (n - 1)
+  let _ = @mutableArray.clear reg.labels
+  let _ = @mutableArray.clear reg.cleanups
+  @mutableArray.toList reg.foldedLog
+
+pub fn withGuestReloadScope : ScopeFoldRegistry -> (ScopeFoldRegistry -> a ! [HotReloadError] with { Mut }) -> a ! [HotReloadError] with { Mut }
+pub fn withGuestReloadScope reg body =
+  @scope.acquireRelease
+    (\() -> reg)
+    (\r ->
+      let _ = foldScopeRegistry r
+      ())
+    body
+
+-- ---- Pure HTTP Request Parser & RFC 6455 WebSocket Codec ----
+
+pub(all) record HttpParsedRequest {
+  method : String,
+  target : String,
+  path : String,
+  query : String,
+  headers : Map String String
+}
+
+fn hrLowerByte : Int -> Int
+fn hrLowerByte b =
+  if b >= 65 && b <= 90 then b + 32 else b
+
+fn hrLowerLoop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn hrLowerLoop s i n out =
+  if i < 0 || i >= n then ()
+  else
+    let _ = @mutableBuffer.pushByte out (hrLowerByte (@str.byteAtOr s i 0))
+    hrLowerLoop s (i + 1) n out
+
+pub fn hrAsciiLower : String -> String
+pub fn hrAsciiLower s =
+  @mut.withLocalMut (\() ->
+    let out = @mutableBuffer.withCapacity (@str.len s)
+    let _ = hrLowerLoop s 0 (@str.len s) out
+    @mutableBuffer.toString out)
+
+fn hrStripCr : String -> String
+fn hrStripCr line =
+  let n = @str.len line
+  if n > 0 && @str.byteAtOr line (n - 1) 0 == 13 then
+    @str.sliceClamped line 0 (n - 1)
+  else line
+
+fn hrFindByte : String -> Int -> Int -> Int -> Int
+fn hrFindByte s needle i n =
+  if i < 0 || i >= n then (-1)
+  else if @str.byteAtOr s i (-1) == needle then i
+  else hrFindByte s needle (i + 1) n
+
+fn hrParseHeadersLoop : List String -> Int -> Int -> MutableMap String String -> Unit with { Mut }
+fn hrParseHeadersLoop lines i n out =
+  if i < 0 || i >= n || i >= @list.len lines then ()
+  else
+    let line = hrStripCr (@list.at lines i)
+    let _ =
+      if @str.len line > 0 then
+        let colon = hrFindByte line 58 0 (@str.len line)
+        if colon > 0 then
+          let key = hrAsciiLower (@str.trim (@str.sliceClamped line 0 colon))
+          let val = @str.trim (@str.sliceClamped line (colon + 1) (@str.len line))
+          @mutableMap.set out key val
+        else ()
+      else ()
+    hrParseHeadersLoop lines (i + 1) n out
+
+pub fn httpParseRequestLineAndHeaders : String -> @result.Result HttpParsedRequest String
+pub fn httpParseRequestLineAndHeaders raw =
+  let lines = @str.split raw "\n"
+  if @list.len lines == 0 then @result.Err "empty HTTP request"
+  else
+    let reqLine = hrStripCr (@list.at lines 0)
+    let parts = @str.split reqLine " "
+    if @list.len parts < 2 then @result.Err "malformed HTTP request line"
+    else
+      let method = @str.trim (@list.at parts 0)
+      let target = @str.trim (@list.at parts 1)
+      let qPos = hrFindByte target 63 0 (@str.len target)
+      let path = if qPos >= 0 then @str.sliceClamped target 0 qPos else target
+      let query = if qPos >= 0 then @str.sliceClamped target (qPos + 1) (@str.len target) else ""
+      let headers =
+        @mut.withLocalMut (\() ->
+          let m = @mutableMap.new ()
+          let _ = hrParseHeadersLoop lines 1 (@list.len lines) m
+          @mutableMap.toMap m)
+      @result.Ok (HttpParsedRequest {
+        method = method,
+        target = target,
+        path = path,
+        query = query,
+        headers = headers
+      })
+
+fn wsMagicGuid : Unit -> String
+fn wsMagicGuid () = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+pub fn wsAcceptKey : String -> String
+pub fn wsAcceptKey clientKey =
+  @encoding.base64EncodeBytes (sha1Bytes (@binary.bytesFromString (clientKey ++ wsMagicGuid ())))
+
+pub fn wsParseUpgradeKey : HttpParsedRequest -> @result.Result String String
+pub fn wsParseUpgradeKey req =
+  if req.method != "GET" then @result.Err "WebSocket upgrade requires GET"
+  else
+    let up = hrAsciiLower (@map.getOr req.headers "upgrade" "")
+    let conn = hrAsciiLower (@map.getOr req.headers "connection" "")
+    let ver = @map.getOr req.headers "sec-websocket-version" ""
+    let key = @str.trim (@map.getOr req.headers "sec-websocket-key" "")
+    if up != "websocket" then @result.Err "missing Upgrade: websocket"
+    else if not (@str.contains conn "upgrade") then @result.Err "missing Connection: upgrade"
+    else if ver != "13" then @result.Err "unsupported Sec-WebSocket-Version"
+    else if @str.len key == 0 then @result.Err "missing Sec-WebSocket-Key"
+    else @result.Ok key
+
+pub fn wsBuildUpgradeResponse : String -> String
+pub fn wsBuildUpgradeResponse clientKey =
+  "HTTP/1.1 101 Switching Protocols\r\n"
+    ++ "Upgrade: websocket\r\n"
+    ++ "Connection: Upgrade\r\n"
+    ++ "Sec-WebSocket-Accept: " ++ wsAcceptKey clientKey ++ "\r\n\r\n"
+
+fn wsAppendBytesLoop : MutableArray Int -> Array Int -> Int -> Int -> Unit with { Mut }
+fn wsAppendBytesLoop out src i n =
+  if i < 0 || i >= n || i >= @array.len src then ()
+  else
+    let _ = @mutableArray.push out (@binary.normU8 (@array.at src i))
+    wsAppendBytesLoop out src (i + 1) n
+
+pub fn wsEncodeTextFrame : String -> Array Int
+pub fn wsEncodeTextFrame text =
+  let payload = @binary.bytesFromString text
+  let n = @array.len payload
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.withCapacity (n + 10)
+    let _ = @mutableArray.push out 129
+    let _ =
+      if n <= 125 then
+        @mutableArray.push out n
+      else if n <= 65535 then
+        let _ = @mutableArray.push out 126
+        let _ = @mutableArray.push out ((n / 256) % 256)
+        @mutableArray.push out (n % 256)
+      else
+        let _ = @mutableArray.push out 127
+        let _ = @mutableArray.push out 0
+        let _ = @mutableArray.push out 0
+        let _ = @mutableArray.push out 0
+        let _ = @mutableArray.push out 0
+        let _ = @mutableArray.push out (@binary.normU8 (@binary.u32Shr n 24))
+        let _ = @mutableArray.push out (@binary.normU8 (@binary.u32Shr n 16))
+        let _ = @mutableArray.push out (@binary.normU8 (@binary.u32Shr n 8))
+        @mutableArray.push out (@binary.normU8 n)
+    let _ = wsAppendBytesLoop out payload 0 n
+    @mutableArray.toArray out)
+
+fn wsDecodePayloadLoop : Array Int -> Int -> Int -> Int -> Int -> Bool -> MutableBuffer -> Unit with { Mut }
+fn wsDecodePayloadLoop raw base idx len maskOff masked outBuf =
+  if idx >= len then ()
+  else
+    let b = @binary.normU8 (@array.getOr raw (base + idx) 0)
+    let dec =
+      if masked then @binary.u32Xor b (@binary.normU8 (@array.getOr raw (maskOff + (idx % 4)) 0))
+      else b
+    let _ = @mutableBuffer.pushByte outBuf dec
+    wsDecodePayloadLoop raw base (idx + 1) len maskOff masked outBuf
+
+pub fn wsDecodeClientFrame : Array Int -> @result.Result (Int, String, Int) String
+pub fn wsDecodeClientFrame raw =
+  let total = @array.len raw
+  if total < 2 then @result.Err "truncated WebSocket frame"
+  else
+    let b0 = @binary.normU8 (@array.at raw 0)
+    let b1 = @binary.normU8 (@array.at raw 1)
+    let opcode = @binary.and8 b0 15
+    let masked = @binary.and8 b1 128 != 0
+    let len7 = @binary.and8 b1 127
+    let hdrRes =
+      if len7 <= 125 then @result.Ok (len7, 2)
+      else if len7 == 126 then
+        if total < 4 then @result.Err "truncated 16-bit WebSocket frame length"
+        else @result.Ok ((@binary.normU8 (@array.at raw 2)) * 256 + (@binary.normU8 (@array.at raw 3)), 4)
+      else
+        if total < 10 then @result.Err "truncated 64-bit WebSocket frame length"
+        else
+          let hi = (@binary.normU8 (@array.at raw 2)) * 16777216 + (@binary.normU8 (@array.at raw 3)) * 65536 + (@binary.normU8 (@array.at raw 4)) * 256 + (@binary.normU8 (@array.at raw 5))
+          let lo = (@binary.normU8 (@array.at raw 6)) * 16777216 + (@binary.normU8 (@array.at raw 7)) * 65536 + (@binary.normU8 (@array.at raw 8)) * 256 + (@binary.normU8 (@array.at raw 9))
+          @result.Ok (@binary.fromLimbs64 hi lo, 10)
+    match hdrRes with
+      | @result.Err msg -> @result.Err msg
+      | @result.Ok (payloadLen, maskOff) ->
+        let dataOff = maskOff + (if masked then 4 else 0)
+        if total < dataOff + payloadLen then @result.Err "truncated WebSocket payload"
+        else
+          let text =
+            @mut.withLocalMut (\() ->
+              let buf = @mutableBuffer.withCapacity payloadLen
+              let _ = wsDecodePayloadLoop raw dataOff 0 payloadLen maskOff masked buf
+              @mutableBuffer.toString buf)
+          @result.Ok (opcode, text, dataOff + payloadLen)

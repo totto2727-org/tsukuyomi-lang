@@ -146,11 +146,28 @@ let
     else
       sources.upstreamIrTools.version;
 
-  appleSdk =
+  # Copy the macOS SDK tree without nix-support/ so runtime closures do not pull
+  # nixpkgs' cctools-binutils-darwin -> clang-21.1.8 chain through propagated inputs.
+  appleSdkDrv =
     if isDarwin && apple-sdk != null then
-      "${apple-sdk}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+      stdenvNoCC.mkDerivation {
+        pname = "tsukuyomi-apple-sdk-slim";
+        version = apple-sdk.version or "14.4";
+        dontUnpack = true;
+        dontConfigure = true;
+        dontBuild = true;
+        dontFixup = true;
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out"
+          cp -R "${apple-sdk}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/." "$out/"
+          test -f "$out/usr/lib/libSystem.tbd"
+          runHook postInstall
+        '';
+      }
     else
-      "";
+      null;
+  appleSdk = if appleSdkDrv != null then "${appleSdkDrv}" else "";
   glibcLibDir = if isLinux && glibc != null then "${glibc}/lib" else "";
   linuxCrtDrv =
     if isLinux && stdenv != null then

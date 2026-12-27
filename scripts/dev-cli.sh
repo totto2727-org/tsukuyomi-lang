@@ -19,9 +19,9 @@ resolve_initial() {
       local seed="${TKY_COMMAND_SEED:-}" stage_a
       if [[ -n $seed ]]; then
         if [[ $seed != /* ]]; then seed="$caller_pwd/$seed"; fi
-        stage_a=$(TKY_COMMAND_SEED="$seed" nix build --no-link --no-update-lock-file --print-out-paths --impure --expr 'let flake = builtins.getFlake ("path:" + toString ./..); in (flake.packages.${builtins.currentSystem}.tsukuyomi.override { seedWasm = builtins.path { path = builtins.getEnv "TKY_COMMAND_SEED"; name = "tky-command.wasm"; }; }).stageA')
+        stage_a=$(TKY_COMMAND_SEED="$seed" nix build --no-link --no-update-lock-file --print-out-paths --impure --expr 'let flake = builtins.getFlake ("path:" + toString ./..); in (flake.packages.${builtins.currentSystem}.tky.tsukuyomi.override { seedWasm = builtins.path { path = builtins.getEnv "TKY_COMMAND_SEED"; name = "tky-command.wasm"; }; }).stageA')
       else
-        stage_a=$(nix build --no-link --no-update-lock-file --print-out-paths ..#tsukuyomi.stageA)
+        stage_a=$(nix build --no-link --no-update-lock-file --print-out-paths ..#tky.stageA)
       fi
       init="$stage_a/bin/tky"
     fi

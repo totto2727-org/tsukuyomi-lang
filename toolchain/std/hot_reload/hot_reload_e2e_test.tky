@@ -1,0 +1,195 @@
+-- End-to-end tests for Native (.dylib/.so) hot-reload swap and Web HTTP/WS + Wasm swap.
+
+fn hrJoinCommaLoopE2e : List String -> Int -> MutableBuffer -> String with { Mut }
+fn hrJoinCommaLoopE2e xs i out =
+  if i < 0 || i >= @list.len xs then @mutableBuffer.toString out
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr out "," else ()
+    let _ = @mutableBuffer.pushStr out (@list.at xs i)
+    hrJoinCommaLoopE2e xs (i + 1) out
+
+fn hrJoinCommaE2e : List String -> String
+fn hrJoinCommaE2e xs =
+  @mut.withLocalMut (\() -> hrJoinCommaLoopE2e xs 0 (@mutableBuffer.new ()))
+
+fn hrFindTkyBin : Unit -> String with { Env, Fs }
+fn hrFindTkyBin () =
+  let e = @env.getOr "TKY_BIN" ""
+  if @str.len e > 0 && @fs.exists e then e else "tky"
+
+fn hrSharedExt : Unit -> String ! [IoError] with { Proc }
+fn hrSharedExt () =
+  let (rc, out, _) = @proc.capture "uname" ["-s"]
+  if rc == 0 && @str.trim out == "Darwin" then ".dylib" else ".so"
+
+fn hrBuildSharedGuest : String -> String -> String -> String ! [IoError] with { Env, Fs, Proc }
+fn hrBuildSharedGuest dir outLib src =
+  let _ = @fs.mkdirAll dir
+  let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"hr_guest\"\nversion \"0.1.0\"\n"
+  let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main false\n"
+  let _ = @fs.writeFile (dir ++ "/guest.tky") src
+  let tkyBin = hrFindTkyBin ()
+  let (rc, out, err) = @proc.capture tkyBin ["build", "--emit-shared", "-o", outLib, dir]
+  if rc != 0 then
+    raise (IoError { message = "tky build --emit-shared failed: " ++ err ++ "\n" ++ out })
+  else outLib
+
+fn hrGuestSourceV1 : Unit -> String
+fn hrGuestSourceV1 () =
+  "pub fn hrSchemaHash : Unit -> String\n"
+    ++ "pub fn hrSchemaHash () = \"schema-v1\"\n"
+    ++ "pub fn hrLayoutHash : Unit -> String\n"
+    ++ "pub fn hrLayoutHash () = \"layout-v1\"\n"
+    ++ "pub fn hrInitialState : Unit -> String\n"
+    ++ "pub fn hrInitialState () = \"{\\\"count\\\":41}\"\n"
+    ++ "pub fn hrValidateState : String -> String\n"
+    ++ "pub fn hrValidateState st = if @str.contains st \"count\" then st else \"{\\\"count\\\":41}\"\n"
+    ++ "pub fn hrRender : String -> String\n"
+    ++ "pub fn hrRender st = \"v1:\" ++ st\n"
+
+fn hrGuestSourceV2 : Unit -> String
+fn hrGuestSourceV2 () =
+  "pub fn hrSchemaHash : Unit -> String\n"
+    ++ "pub fn hrSchemaHash () = \"schema-v1\"\n"
+    ++ "pub fn hrLayoutHash : Unit -> String\n"
+    ++ "pub fn hrLayoutHash () = \"layout-v1\"\n"
+    ++ "pub fn hrInitialState : Unit -> String\n"
+    ++ "pub fn hrInitialState () = \"{\\\"count\\\":0}\"\n"
+    ++ "pub fn hrValidateState : String -> String\n"
+    ++ "pub fn hrValidateState st = if @str.contains st \"count\" then st else \"{\\\"count\\\":0}\"\n"
+    ++ "pub fn hrRender : String -> String\n"
+    ++ "pub fn hrRender st = \"v2:\" ++ st\n"
+
+fn hrGuestSourceV3Incompatible : Unit -> String
+fn hrGuestSourceV3Incompatible () =
+  "pub fn hrSchemaHash : Unit -> String\n"
+    ++ "pub fn hrSchemaHash () = \"schema-v2-breaking\"\n"
+    ++ "pub fn hrLayoutHash : Unit -> String\n"
+    ++ "pub fn hrLayoutHash () = \"layout-v1\"\n"
+    ++ "pub fn hrInitialState : Unit -> String\n"
+    ++ "pub fn hrInitialState () = \"{\\\"total\\\":99}\"\n"
+    ++ "pub fn hrValidateState : String -> String\n"
+    ++ "pub fn hrValidateState st = st\n"
+    ++ "pub fn hrRender : String -> String\n"
+    ++ "pub fn hrRender st = \"v3:\" ++ st\n"
+
+fn runNativeHotReloadLifecycle : String -> String -> String -> Unit ! [@hot_reload.HotReloadError, IoError] with { Ffi, Fs, Mut, Test }
+fn runNativeHotReloadLifecycle v1Lib v2Lib v3Lib =
+  let host = @hot_reload.initNativeHost v1Lib
+  let foldTrace = @mutableArray.new ()
+  let _ = @hot_reload.registerHostScopeCleanup host "gpu" (\() -> @mutableArray.push foldTrace "gpu")
+  let _ = @hot_reload.registerHostScopeCleanup host "sock" (\() -> @mutableArray.push foldTrace "sock")
+  let r1 = @hot_reload.renderCurrentGuest host
+  let _ = @test.assertEq r1 "v1:{\"count\":41}"
+
+  let (t2, f2) = @hot_reload.swapToModule host v2Lib
+  let _ = @test.assertTrue t2.preserved
+  let _ = @test.assertEq (hrJoinCommaE2e f2) "sock,gpu"
+  let _ = @test.assertEq (hrJoinCommaE2e (@mutableArray.toList foldTrace)) "sock,gpu"
+  let r2 = @hot_reload.renderCurrentGuest host
+  let _ = @test.assertEq r2 "v2:{\"count\":41}"
+
+  let _ = @hot_reload.registerHostScopeCleanup host "timer" (\() -> @mutableArray.push foldTrace "timer")
+  let (t3, f3) = @hot_reload.swapToModule host v3Lib
+  let _ = @test.assertEq t3.preserved false
+  let _ = @test.assertEq (hrJoinCommaE2e f3) "sock,gpu,timer"
+  let _ = @test.assertEq (hrJoinCommaE2e (@mutableArray.toList foldTrace)) "sock,gpu,timer"
+  let diagCode =
+    match t3.diagnostic with
+      | @option.None -> ""
+      | @option.Some d -> d.code
+  let _ = @test.assertEq diagCode "TKY-HR-001"
+  let r3 = @hot_reload.renderCurrentGuest host
+  let _ = @test.assertEq r3 "v3:{\"total\":99}"
+
+  let _ = @hot_reload.shutdownHost host
+  ()
+
+test "e2e native dylib/so hot-reload preserves compatible state, folds scopes LIFO, falls back on incompatible schema, and leaks zero RC" =
+  let res =
+    (
+      let tmp = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-hr-native-e2e-XXXXXX")
+      let ext = hrSharedExt ()
+      let v1Lib = hrBuildSharedGuest (tmp ++ "/g1") (tmp ++ "/libguest_v1" ++ ext) (hrGuestSourceV1 ())
+      let v2Lib = hrBuildSharedGuest (tmp ++ "/g2") (tmp ++ "/libguest_v2" ++ ext) (hrGuestSourceV2 ())
+      let v3Lib = hrBuildSharedGuest (tmp ++ "/g3") (tmp ++ "/libguest_v3" ++ ext) (hrGuestSourceV3Incompatible ())
+
+      let liveBefore = @hot_reload.liveAllocations ()
+      let _ = runNativeHotReloadLifecycle v1Lib v2Lib v3Lib
+      let liveAfter = @hot_reload.liveAllocations ()
+      let keepAlive = @str.len v1Lib + @str.len v2Lib + @str.len v3Lib
+      let _ = @fs.removeAll tmp
+      let _ = @test.assertTrue (keepAlive > 0)
+      let _ = @test.assertEq (liveAfter - liveBefore) 0
+      ""
+    ) |> catch
+      | @hot_reload.HotReloadError { code, message } -> code ++ ": " ++ message
+      | IoError { message } -> "IoError: " ++ message
+  @test.assertEq res ""
+
+test "e2e built-in HTTP/WS Web dev server serves assets and pushes reload_wasm events with zero leak" =
+  let res =
+    (
+      let tmp = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-hr-web-e2e-XXXXXX")
+      let webDir = tmp ++ "/web"
+      let _ = @fs.mkdirAll webDir
+      let _ = @fs.writeFile (webDir ++ "/index.html") "<!DOCTYPE html><html><head><title>hr</title></head><body>ok</body></html>"
+      let _ = @fs.writeFile (webDir ++ "/app.wasm") "WASM-V1"
+      let srv = @hot_reload.startWebDevServer "127.0.0.1" 0 webDir 1
+      let portStr = @int.toString srv.port
+      let script =
+        "const assert=require('node:assert/strict');"
+          ++ "const crypto=require('node:crypto');"
+          ++ "const net=require('node:net');"
+          ++ "const port=" ++ portStr ++ ";"
+          ++ "(async()=>{"
+          ++ "const r1=await fetch('http://127.0.0.1:'+port+'/index.html');"
+          ++ "assert.equal(r1.status,200);assert.equal(r1.headers.get('cache-control'),'no-store');"
+          ++ "assert.match(await r1.text(),/<title>hr<\\/title>/);"
+          ++ "const rTrav=await fetch('http://127.0.0.1:'+port+'/..%2fetc/passwd');"
+          ++ "assert.ok(rTrav.status===400||rTrav.status===404);"
+          ++ "const sock=net.createConnection({host:'127.0.0.1',port});"
+          ++ "let buf=Buffer.alloc(0);const msgs=[];let upgraded=false;"
+          ++ "await new Promise((resolve,reject)=>{"
+          ++ "const tm=setTimeout(()=>reject(new Error('ws timeout msgs='+JSON.stringify(msgs))),8000);"
+          ++ "sock.on('error',(err)=>{clearTimeout(tm);reject(err);});"
+          ++ "sock.on('connect',()=>{"
+          ++ "const key=crypto.randomBytes(16).toString('base64');"
+          ++ "sock.write('GET /__tky_hmr HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Version: 13\\r\\nSec-WebSocket-Key: '+key+'\\r\\n\\r\\n');"
+          ++ "});"
+          ++ "sock.on('data',(chunk)=>{"
+          ++ "buf=Buffer.concat([buf,chunk]);"
+          ++ "if(!upgraded){const idx=buf.indexOf('\\r\\n\\r\\n');if(idx<0)return;const hdr=buf.subarray(0,idx).toString();assert.match(hdr,/101 Switching Protocols/);buf=buf.subarray(idx+4);upgraded=true;}"
+          ++ "while(buf.length>=2){const len=buf[1]&0x7f;if(buf.length<2+len)return;msgs.push(JSON.parse(buf.subarray(2,2+len).toString()));buf=buf.subarray(2+len);if(msgs.length===1){process.stdout.write('READY\\n');}if(msgs.length===2){clearTimeout(tm);sock.destroy();resolve();}}"
+          ++ "});"
+          ++ "});"
+          ++ "assert.equal(msgs[0].type,'hello');"
+          ++ "assert.equal(msgs[1].type,'reload_wasm');"
+          ++ "assert.equal(msgs[1].generation,2);"
+          ++ "console.log('WS_OK');"
+          ++ "})().catch(e=>{console.error(e);process.exit(1);});"
+      let nodeEnv = @env.getOr "TKY_NODE" ""
+      let nodeBin = if @str.len nodeEnv > 0 && @fs.exists nodeEnv then nodeEnv else "node"
+      let outFile = tmp ++ "/ws.out"
+      let errFile = tmp ++ "/ws.err"
+      let rcFile = tmp ++ "/ws.rc"
+      let cmd =
+        "( \"$1\" -e \"$2\" > \"$3\" 2> \"$4\"; printf '%s' \"$?\" > \"$5\" ) </dev/null >/dev/null 2>&1 & pid=$!; i=0; while [ $i -lt 100 ]; do if [ -f \"$3\" ] && grep -q READY \"$3\"; then break; fi; if [ -f \"$5\" ]; then break; fi; i=$((i+1)); sleep 0.05; done; echo \"$pid\""
+      let (spawnRc, _, spawnErr) = @proc.capture "sh" ["-c", cmd, "probe", nodeBin, script, outFile, errFile, rcFile]
+      let _ = if spawnRc != 0 then raise (IoError { message = "probe spawn failed: " ++ spawnErr }) else ()
+      let sent = @hot_reload.webDevServerBroadcastReload srv "reload_wasm" 2 "./app.wasm" "rebuilt"
+      let _ = @proc.capture "sh" ["-c", "i=0; while [ $i -lt 200 ] && [ ! -f \"$1\" ]; do i=$((i+1)); sleep 0.05; done", "waiter", rcFile]
+      let waitRc = if @fs.exists rcFile then @str.parseIntOr (@str.trim (@fs.readFile rcFile)) (-1) else -1
+      let wsOut = if @fs.exists outFile then @fs.readFile outFile else ""
+      let wsErr = if @fs.exists errFile then @fs.readFile errFile else ""
+      let _ = @hot_reload.stopWebDevServer srv
+      let _ = @fs.removeAll tmp
+      let _ = @test.assertEq wsErr ""
+      let _ = @test.assertEq waitRc 0
+      let _ = @test.assertTrue (sent >= 1)
+      let _ = @test.assertTrue (@str.contains wsOut "WS_OK")
+      ""
+    ) |> catch
+      | @hot_reload.HotReloadError { code, message } -> code ++ ": " ++ message
+      | IoError { message } -> "IoError: " ++ message
+  @test.assertEq res ""

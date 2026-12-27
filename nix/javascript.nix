@@ -23,6 +23,18 @@ let
       tar -xzf ${tarball} --strip-components=1 -C "$out/node_modules/${destName}"
     '';
   unpack = name: version: hash: unpackAs name name version hash;
+  unpackTo =
+    destRoot: pkgName: destName: version: hash:
+    let
+      tarball = fetchurl {
+        url = "https://registry.npmjs.org/${pkgName}/-/${baseNameOf pkgName}-${version}.tgz";
+        inherit hash;
+      };
+    in
+    ''
+      mkdir -p "${destRoot}/node_modules/${destName}"
+      tar -xzf ${tarball} --strip-components=1 -C "${destRoot}/node_modules/${destName}"
+    '';
   platform =
     {
       aarch64-darwin = "darwin-arm64";
@@ -44,34 +56,8 @@ let
       x86_64-linux = "linux-x64";
     }
     .${stdenv.hostPlatform.system};
-  vpVersion = "1.12.0";
-  vitePlusCoreVersion = "8.4.5000";
-  cfVitePluginVersion = "2.2.3";
-  lightningcssVersion = "1.33.0";
-  yukuVersion = "0.30.2";
-  tsrsVersion = "7.1.0";
   oxfmtVersion = "0.84.0";
   oxlintVersion = "1.99.0";
-  vpBindings = {
-    darwin-arm64 = "sha512-o0LryCQhmrpQZJtU15960PDJP4OWz534SjSA/o1OyQtMlPwlJE/ZUMmLGVA3MWIz8SOA/LyyAoNwq99yLTfGSg==";
-    linux-arm64-gnu = "sha512-Z39gdQq5m25c3KpuMzR75SILsevns+G0slRAQRTJWCy3B7b76uxKzL3C+oGpTTWNKBoKsUpTi/EwMJ9VGuy5pA==";
-    linux-x64-gnu = "sha512-nTWP6Gs6/qt2hamI5ZRSztic8mGSUOCN2T+IYYEh7cNWLGAChjnyWS1U1MvZlB3bXjf4gBcIM9cmSqTjnmafhw==";
-  };
-  lightningcssBindings = {
-    darwin-arm64 = "sha512-Sciaz8eenNTKn9b3t7+xr0ipTp9YxKQY4npwQ3mrRuL0BAVHBLyZxofhaKBAVtzmtRZ/zTyo0/to4B1uWG/Djg==";
-    linux-arm64-gnu = "sha512-j2v/itmy4HlNxlc6voKXYgBqNi0Ng2LShg4z7GufpEgs05P+2suBVyi9I6YHq5uoVFx9ETin3eCEhLVyXGQnKg==";
-    linux-x64-gnu = "sha512-ar+Ju7LmcN0Jo4FpL4hpFybwNG9/3A/Br5KW2n2jyODg3MEZXaDYADdemoNS+BDNfMgKvylJLj4S5tyRActuAg==";
-  };
-  yukuBindings = {
-    darwin-arm64 = "sha512-OiAT1wBr+OE73Z4Q95CysZUwMhKPxhdJ5HpdmsUSjtbttTxgjebQb7KJFp6o4Zw0tkSDXkKLjnu8PajmG5aUdg==";
-    linux-arm64 = "sha512-/IfXZZCM1Uu9+tjMpba1NUqYsOCXg+4C2L5P8ZurcXK5tsIfsVaHhK9dXStc89GFOHVzNjGuLG1so84kwdp7Mw==";
-    linux-x64 = "sha512-eBetIcKNwdauAAmTSX7NBvwip1xNHWRmtRUMZLJENYdtN/fTO9rjzcBj32gvgmRGN+H4U9CexafALqsIgLlznw==";
-  };
-  tsrsBindings = {
-    darwin-arm64 = "sha512-n+Wyajwi6dKXjlyUS7Qh3LVUbJTgUEi1y6C+/s0hMt+zzq/E5F0gtqC8WhUHbxhJeYFR7XFD3TzZVO/hC6n3Qg==";
-    linux-arm64-gnu = "sha512-/Ej76GLto1RIHJsQIKnkCqis0aIVi6BK0Y5WE+ZOAXCTlHiOOZFoQJP4BelIF5hM3wcO430xw/SkemjiuILPJw==";
-    linux-x64-gnu = "sha512-V7kG7ZCcySzxBL5pGMbUhJjCkKvWqWLsnLijMHaaXMxTRl233RS2uezDWQEQPfn+fBtPSXDMCDmifLVh9G0Tvg==";
-  };
   oxfmtBindings = {
     darwin-arm64 = "sha512-Li6F5nf6JPxnCf6+b8fpg4Ue8IX5kas7hCVHuGnecgFQNjtX3jbBrxSiJ30bn5w5VR+lwuTkypLDsyRMxCBaMw==";
     linux-arm64-gnu = "sha512-vXxxMKxUKT6hppZ0NVbIL8vRKthDCrB96x4mI08QsQjmJQCuoEL0Habvl0CbtX7c/v5CVcpn8mmY6m/wJ4v1Fg==";
@@ -101,43 +87,12 @@ let
     linux-arm64 = "sha512-Y3dgX/6lE2QhQb+Gxy0WZxfg9MEm/JBjamZpS2IklP7xIQoKN4hzAm7KcMVGtaVDt3neE9OKBC7vAfonA/Lr1A==";
     linux-x64 = "sha512-GJ//SSXbnwSDes02umB3nDJLFcQzw8a18V8fyhqr6tV515tOEMdImjjxj1AoafMRz56F3PHgftnj1QEKSU1zkw==";
   };
-  unpackEffect =
-    unpack "@noble/hashes" "2.0.1"
+  unpackEffectTo =
+    destRoot:
+    unpackTo destRoot "@noble/hashes" "@noble/hashes" "2.0.1"
       "sha512-XlOlEbQcE9fmuXxrVTXCTlG2nlRXa9Rj3rr5Ue/+tX+nmkgbX720YHh0VR3hBF9xDvwnb8D2shVGOwNx+ulArw=="
-    + unpack "effect" "4.1.5"
+    + unpackTo destRoot "effect" "effect" "4.1.5"
       "sha512-xyR20KhQI0vg2gD8ILUSQRTTESEYJ0JKdP+QD8J37xbwPTqXRxFM/l0+vUVD9fuSvoYruoTqyt33C4FZv1s4TQ==";
-  unpackViteCore =
-    unpackAs "@voidzero-dev/vite-plus-core" "vite" vitePlusCoreVersion
-      "sha512-5kN7qyccFYGqSuC8mgjMw6laB071PtCHRegdIH4VEEqtJKBW08m/tKXD2e1e5AsUuXT9JTvIsmvt6zJDyVNMdA=="
-    + ''
-      mkdir -p "$out/node_modules/@voidzero-dev"
-      ln -s ../vite "$out/node_modules/@voidzero-dev/vite-plus-core"
-    ''
-    + unpack "@oxc-project/types" "0.163.0"
-      "sha512-qhrnX/CaAe5hmDfzReWpZifJ7hJ7hfR4ChsDF355GjyoQAJjB2wXy5aFvJqpNCu1sEevUO45REl7JgtF1X+y8w=="
-    + unpack "lightningcss" lightningcssVersion
-      "sha512-WkUDrojuJs0xkgGf2udWxa3yGBRxPtxUkB79i6aCZLRgc7PM8fZe9TosfPDcvEpQZbuFASnHYmRLBLUbmLOIIA=="
-    + unpack "lightningcss-${platform}" lightningcssVersion lightningcssBindings.${platform}
-    + unpack "detect-libc" "2.1.2"
-      "sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ=="
-    + unpack "postcss" "8.5.35"
-      "sha512-BcO2AITrmcLMT9E6ePMePF2b8zIO3bDQrwcojnCZFncJ0V5cdITS09TOST7mj1wm/lCCMPmwkYUX3kY5zdLifA=="
-    + unpack "nanoid" "3.3.20"
-      "sha512-uKdg2G3GNCKQn9byYOpxbGqrT2fGO5KRt5J/8b3pok8rT6qxGWF6hxMyJiEYtAf+FVyYuD9hRaDqX5uPFYJ4ZQ=="
-    + unpack "picocolors" "1.1.1"
-      "sha512-xceH2snhtb5M9liqDsmEw56le376mTZkEX/jEb/RxNFyegNul7eNslCXP9FDj/Lcu0X8KEyMceP2ntpaHrDEVA=="
-    + unpack "source-map-js" "1.3.0"
-      "sha512-pdUVfIWcK0kCgK831ibqkZDcL7I9zljjOu0TQFnA+fiQ6y1CYqYB7RkTOHHO45FGMg5P/Mvk/+4ToQ7gAYAL5Q=="
-    + unpack "yuku" yukuVersion
-      "sha512-kKeUUOX5Y8a0Yl21BVoNQKn0peozBH9TNmu2Y/8JR6ZaHwB4oMwhGq2MPbyvXt/ikIs0cSJo6BB8UATceEKW6A=="
-    + unpack "@yuku-toolchain/${sharpPlatform}" yukuVersion yukuBindings.${sharpPlatform}
-    + unpack "tsrs" tsrsVersion
-      "sha512-6jCusprYTL125HEU/mbIkbNgGSz7WUCS5Hc6hWdRMffyNhJLOp/C0g83wl6To6woL+zIc7PKpHbMWSkQU+1DFA=="
-    + unpack "@tsrs/${platform}" tsrsVersion tsrsBindings.${platform}
-    + lib.optionalString stdenv.hostPlatform.isDarwin (
-      unpack "fsevents" "2.3.3"
-        "sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw=="
-    );
   unpackCfRuntime =
     unpack "workerd" workerdVersion
       "sha512-J39scuU5NNaULJ3AeKl3zziWCGkP/hnKg3z5qUtukfPp/3rZoQpOyrDkc9y7FAEOPKvkP5t5A2bWP7WimtyNhg=="
@@ -159,7 +114,7 @@ let
     + unpack "undici" "8.13.1"
       "sha512-Kt7EaPjh0s93lJH/PmW3d5rhkcpUa6fS3jqZ7+YGxNd9L7Xy/i827xe4C2uhhq+pJebM4tQOl5AgHmW11G5Skg=="
     + unpack "undici-types" "8.14.1"
-      "sha512-yzyRonQ9qjBl2nyeY0t5/7K6j54Liqfi7zPRCn+GH1a+sIAUG+PMatjpIeKyZKgphmKmvtl5nX7xa3J6RJMqgQ=="
+      "sha256-ngXrNXkc9NuGo19pYgkEDQlkN4xtpCjDLZm0bNKbGZI="
     + unpack "ws" "8.23.1"
       "sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA=="
     + unpack "@types/ws" "8.5.10"
@@ -204,18 +159,6 @@ let
       "sha512-P1Cz1dWaFfR4IR+U13mqqiGsLFf1KbayybWwdd2vfctdV6hDpUkgCY0nKOLLTMSoRd/jJNjtbqzf13K8DCCXQw=="
     + unpack "supports-color" "10.2.2"
       "sha512-SS+jx45GF1QjgEXQx4NJZV9ImqmO2NPz5FNsIHrsDjh2YsHnawpan7SNQ1o8NuhrbHZy9AZhIoCUiCeaW/C80g==";
-  unpackCfVitePlugin =
-    unpack "@cloudflare/vite-plugin" cfVitePluginVersion
-      "sha512-Xys51p6qK30VVwFZXKW5mr0VTYUvWfpsFJ4sOn5VuzULRAWP1MubExcJAUj1s5UDi5duPaFOpvSOTBokqUvKeQ=="
-    + unpack "@cloudflare/unenv-preset" "2.16.2"
-      "sha512-JBP1+Z7ZSNG/d4mRP+y8VC5dka3tZVMLEZRvS+rzQ4DGV1EoxRFQckcJTTkXbHSQiTj0DtNI01Zwb/V2fX0mvQ=="
-    + unpack "unenv" "2.0.0-rc.24"
-      "sha512-i7qRCmY42zmCwnYlh9H2SvLEypEFGye5iRmEMKjcGi7zk9UquigRjFtTLz0TYqr0ZGLZhaMHl/foy1bZR+Cwlw=="
-    + unpack "pathe" "2.0.3"
-      "sha512-WUjGcAqP1gQacoQe+OBJsFA7Ld4DyXuUIjZ5cc75cLHvJ7dtNsTugphxIADwspS+AraAUePCKrSVtPLFj/F88w==";
-in
-{
-  # nixpkgs installs the native module and CLI script without a bin link.
   rolldownCli = runCommand "rolldown-cli-${rolldown.version}" {
     nativeBuildInputs = [ makeWrapper ];
     meta.mainProgram = "rolldown";
@@ -224,10 +167,13 @@ in
       --add-flags "${rolldown}/lib/node_modules/rolldown/bin/cli.mjs"
     "$out/bin/rolldown" --version
   '';
-  effect = runCommand "effect-4.1.5" { } unpackEffect;
-  vp = stdenv.mkDerivation {
-    pname = "vp";
-    version = vpVersion;
+in
+{
+  inherit rolldownCli;
+  effect = runCommand "effect-4.1.5" { } (unpackEffectTo "$out");
+  oxfmt = stdenv.mkDerivation {
+    pname = "oxfmt";
+    version = oxfmtVersion;
     dontUnpack = true;
     dontBuild = true;
     dontStrip = true;
@@ -245,48 +191,83 @@ in
     ];
     installPhase = ''
       runHook preInstall
-      ${unpack "vite-plus" vpVersion "sha512-J0WhghI4/pbrmVAfdOOXcd7GdHJR2qyClgSLVPv/xY3OIw+vSmZ+WZctJTw2o2KMQfSvsSv1eFzHuR3q8vN+RA=="}
-      ${unpack "@voidzero-dev/vite-plus-${platform}" vpVersion vpBindings.${platform}}
       ${unpack "oxfmt" oxfmtVersion "sha512-KqySqB7PaApbMHyfqV2b1k44MkNYgRB6SxHdA/kTFvZoe5a+5rMEy9ctAi6F9xPeNfMd8ZYqNwBj8LloSn1eww=="}
       ${unpack "@oxfmt/binding-${platform}" oxfmtVersion oxfmtBindings.${platform}}
       ${unpack "tinypool" "2.2.0" "sha512-jBrmx4lYmaC9k/mgPbylxs7kBUxHtD8256up+HjLaDFfXScKJQyil+SWXSvhAtT7XHo+yTVlpB81PGmHP8oLSQ=="}
-      ${unpack "oxlint" oxlintVersion "sha512-0zssG4TwCY0FtIsaSfanm4t/vPwb1jMhF0b58OMvQk/gwdC+Zexe3s074qfQrIGVN1sIORH0qNONfebafe9MqA=="}
-      ${unpack "@oxlint/binding-${platform}" oxlintVersion oxlintBindings.${platform}}
-      ${unpack "@oxlint/plugins" oxlintVersion "sha512-CjStYF1dca8eRftFH/oCDUCYSBOngmO191mve1OuDX4uPQKiHOHaG9zIeip1DTedkzXDyPfrQT5YuqLU0aalZw=="}
-      ${unpackViteCore}
-      chmod +x \
-        "$out/node_modules/vite-plus/bin/vp" \
-        "$out/node_modules/vite/dist/vite/bin/vite.js" \
-        "$out/node_modules/oxfmt/bin/oxfmt" \
-        "$out/node_modules/oxlint/bin/oxlint"
-      if [ -f "$out/node_modules/@tsrs/${platform}/tsrs" ]; then
-        chmod +x "$out/node_modules/@tsrs/${platform}/tsrs"
-      fi
-      if [ -d "$out/node_modules/vite-plus/templates" ]; then
-        find "$out/node_modules/vite-plus/templates" -type f -exec chmod a-x {} +
-      fi
-      makeWrapper ${nodejs}/bin/node "$out/bin/vp" \
+      chmod +x "$out/node_modules/oxfmt/bin/oxfmt"
+      mkdir -p "$out/bin"
+      makeWrapper ${nodejs}/bin/node "$out/bin/oxfmt" \
         --prefix PATH : "${lib.makeBinPath [ nodejs ]}" \
-        --add-flags "$out/node_modules/vite-plus/bin/vp"
+        --add-flags "$out/node_modules/oxfmt/bin/oxfmt"
       runHook postInstall
     '';
     doInstallCheck = true;
     installCheckPhase = ''
       runHook preInstallCheck
       smoke=$(mktemp -d)
-      HOME="$smoke/home" "$out/bin/vp" --version | grep -F "vp v${vpVersion}"
-      HOME="$smoke/home" "$out/bin/vp" dev --help >/dev/null
-      printf '{\n  "name": "vp-smoke",\n  "private": true\n}\n' > "$smoke/package.json"
-      printf 'export default {\n  fmt: { semi: false, singleQuote: true },\n  lint: {},\n}\n' > "$smoke/vite.config.mjs"
+      HOME="$smoke/home" "$out/bin/oxfmt" --version | grep -F "${oxfmtVersion}"
+      printf '{\n  "semi": false,\n  "singleQuote": true\n}\n' > "$smoke/.oxfmtrc.json"
       printf 'export const ok = 1\n' > "$smoke/ok.mjs"
-      (cd "$smoke" && HOME="$smoke/home" "$out/bin/vp" check --deny-warnings)
+      (cd "$smoke" && HOME="$smoke/home" "$out/bin/oxfmt" --check ok.mjs)
       rm -rf "$smoke"
       runHook postInstallCheck
     '';
     meta = {
-      description = "Vite+ (vp) JS/TS/JSON formatter, linter, and dev server";
-      homepage = "https://viteplus.dev";
-      mainProgram = "vp";
+      description = "OxFMT standalone JS/TS/JSON/Markdown formatter";
+      homepage = "https://oxc.rs";
+      mainProgram = "oxfmt";
+      platforms = [
+        "aarch64-darwin"
+        "aarch64-linux"
+        "x86_64-linux"
+      ];
+    };
+  };
+  oxlint = stdenv.mkDerivation {
+    pname = "oxlint";
+    version = oxlintVersion;
+    dontUnpack = true;
+    dontBuild = true;
+    dontStrip = true;
+    nativeBuildInputs = [
+      makeWrapper
+    ]
+    ++ lib.optionals stdenv.hostPlatform.isLinux [
+      autoPatchelfHook
+    ];
+    buildInputs = [
+      nodejs
+    ]
+    ++ lib.optionals stdenv.hostPlatform.isLinux [
+      stdenv.cc.cc.lib
+    ];
+    installPhase = ''
+      runHook preInstall
+      ${unpack "oxlint" oxlintVersion "sha512-0zssG4TwCY0FtIsaSfanm4t/vPwb1jMhF0b58OMvQk/gwdC+Zexe3s074qfQrIGVN1sIORH0qNONfebafe9MqA=="}
+      ${unpack "@oxlint/binding-${platform}" oxlintVersion oxlintBindings.${platform}}
+      ${unpack "@oxlint/plugins" oxlintVersion "sha512-CjStYF1dca8eRftFH/oCDUCYSBOngmO191mve1OuDX4uPQKiHOHaG9zIeip1DTedkzXDyPfrQT5YuqLU0aalZw=="}
+      chmod +x "$out/node_modules/oxlint/bin/oxlint"
+      mkdir -p "$out/bin"
+      makeWrapper ${nodejs}/bin/node "$out/bin/oxlint" \
+        --prefix PATH : "${lib.makeBinPath [ nodejs ]}" \
+        --add-flags "$out/node_modules/oxlint/bin/oxlint"
+      runHook postInstall
+    '';
+    doInstallCheck = true;
+    installCheckPhase = ''
+      runHook preInstallCheck
+      smoke=$(mktemp -d)
+      HOME="$smoke/home" "$out/bin/oxlint" --version | grep -F "${oxlintVersion}"
+      printf '{}\n' > "$smoke/.oxlintrc.json"
+      printf 'export const ok = 1\n' > "$smoke/ok.mjs"
+      (cd "$smoke" && HOME="$smoke/home" "$out/bin/oxlint" --deny-warnings ok.mjs)
+      rm -rf "$smoke"
+      runHook postInstallCheck
+    '';
+    meta = {
+      description = "OxLint standalone JS/TS linter";
+      homepage = "https://oxc.rs";
+      mainProgram = "oxlint";
       platforms = [
         "aarch64-darwin"
         "aarch64-linux"
@@ -353,13 +334,18 @@ in
       ];
     };
   };
-  cfViteNodeModules = stdenv.mkDerivation {
-    pname = "cf-vite-node-modules";
-    version = "${cfVitePluginVersion}-vp-${vpVersion}";
+  cfRuntime = stdenv.mkDerivation {
+    pname = "cf-runtime";
+    version = "miniflare-5.20261217.1-workerd-${workerdVersion}";
     dontUnpack = true;
     dontBuild = true;
     dontStrip = true;
-    nativeBuildInputs = lib.optionals stdenv.hostPlatform.isLinux [
+    # rolldownCli runs strictly at build time to pre-bundle effect for workerd.
+    nativeBuildInputs = [
+      makeWrapper
+      rolldownCli
+    ]
+    ++ lib.optionals stdenv.hostPlatform.isLinux [
       autoPatchelfHook
     ];
     buildInputs = [
@@ -373,28 +359,26 @@ in
     '';
     installPhase = ''
       runHook preInstall
-      ${unpack "vite-plus" vpVersion "sha512-J0WhghI4/pbrmVAfdOOXcd7GdHJR2qyClgSLVPv/xY3OIw+vSmZ+WZctJTw2o2KMQfSvsSv1eFzHuR3q8vN+RA=="}
-      ${unpack "@voidzero-dev/vite-plus-${platform}" vpVersion vpBindings.${platform}}
-      ${unpackViteCore}
       ${unpackCfRuntime}
-      ${unpackCfVitePlugin}
-      ${unpackEffect}
-      chmod +x \
-        "$out/node_modules/vite-plus/bin/vp" \
-        "$out/node_modules/vite/dist/vite/bin/vite.js" \
-        "$out/node_modules/@cloudflare/workerd-${workerdPlatform}/bin/workerd"
+      chmod +x "$out/node_modules/@cloudflare/workerd-${workerdPlatform}/bin/workerd"
       if [ -f "$out/node_modules/workerd/bin/workerd" ]; then
         chmod +x "$out/node_modules/workerd/bin/workerd"
       fi
-      if [ -f "$out/node_modules/@tsrs/${platform}/tsrs" ]; then
-        chmod +x "$out/node_modules/@tsrs/${platform}/tsrs"
-      fi
-      if [ -d "$out/node_modules/vite-plus/templates" ]; then
-        find "$out/node_modules/vite-plus/templates" -type f -exec chmod a-x {} +
-      fi
-      mkdir -p "$out/node_modules/.bin"
-      ln -s ../vite-plus/bin/vp "$out/node_modules/.bin/vp"
-      ln -s ../vite/dist/vite/bin/vite.js "$out/node_modules/.bin/vite"
+      # Pre-bundle effect@4.1.5 into a single self-contained ESM module for workerd.
+      effect_src="$TMPDIR/effect-src"
+      mkdir -p "$effect_src" "$out/node_modules/@tsukuyomi"
+      ${unpackEffectTo "$TMPDIR/effect-src"}
+      printf 'export * from "./node_modules/effect/dist/index.js";\n' > "$effect_src/entry.mjs"
+      rolldown \
+        --input="$effect_src/entry.mjs" \
+        --file="$out/node_modules/@tsukuyomi/effect-workerd.mjs" \
+        --platform=browser \
+        --format=esm \
+        --minify \
+        --no-codeSplitting
+      mkdir -p "$out/bin" "$out/node_modules/.bin"
+      makeWrapper "$out/node_modules/@cloudflare/workerd-${workerdPlatform}/bin/workerd" "$out/bin/workerd" \
+        ${lib.optionalString stdenv.hostPlatform.isLinux ''--prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath [ stdenv.cc.cc.lib ]}:$out/node_modules/@img/sharp-libvips-${sharpPlatform}/lib"''}
       ln -s ../workerd/bin/workerd "$out/node_modules/.bin/workerd"
       runHook postInstall
     '';
@@ -402,20 +386,27 @@ in
     installCheckPhase = ''
       runHook preInstallCheck
       test ! -e "$out/node_modules/wrangler"
+      test ! -e "$out/node_modules/vite"
+      test ! -e "$out/node_modules/vite-plus"
+      test ! -e "$out/node_modules/@cloudflare/vite-plugin"
+      test -s "$out/node_modules/@tsukuyomi/effect-workerd.mjs"
       ${nodejs}/bin/node --input-type=module -e '
         const base = process.argv[1];
-        await import(base + "/vite/dist/vite/node/index.js");
-        const plugin = await import(base + "/@cloudflare/vite-plugin/dist/index.mjs");
-        if (typeof plugin.cloudflare !== "function") throw new Error("missing cloudflare export");
-        await import(base + "/miniflare/dist/src/index.js");
-        await import(base + "/effect/dist/index.js");
-        console.log("cf-vite-node-modules check ok");
+        const mf = await import(base + "/miniflare/dist/src/index.js");
+        if (typeof mf.Miniflare !== "function") throw new Error("missing Miniflare export");
+        const bo = await import(base + "/@cloudflare/build-output-utils/dist/index.mjs");
+        if (typeof bo.readBuildOutput !== "function") throw new Error("missing readBuildOutput export");
+        const eff = await import(base + "/@tsukuyomi/effect-workerd.mjs");
+        for (const k of ["Context", "Data", "Effect", "Option", "Result"]) {
+          if (!(k in eff)) throw new Error("missing effect export: " + k);
+        }
+        console.log("cf-runtime check ok");
       ' "$out/node_modules"
-      "$out/node_modules/@cloudflare/workerd-${workerdPlatform}/bin/workerd" --version
+      "$out/bin/workerd" --version
       runHook postInstallCheck
     '';
     meta = {
-      description = "Offline node_modules bundle for Vite+ dev server with @cloudflare/vite-plugin (no wrangler)";
+      description = "Direct miniflare + workerd runtime bundle for Build Output v1 local dev (zero vp, zero wrangler)";
       homepage = "https://github.com/cloudflare/workers-sdk";
       platforms = [
         "aarch64-darwin"

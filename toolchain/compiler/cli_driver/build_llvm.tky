@@ -584,20 +584,65 @@ fn finalizeWasmTargetArtifacts dt llvmPolicy effChunk globalV1 checked mirProg _
   let _ = @cd_util.removeDirQuiet stageDir
   res
 
+fn sanitizeExportIdentLoop : String -> Int -> Int -> MutableBuffer -> String with { Mut }
+fn sanitizeExportIdentLoop s i n out =
+  if i >= n then @mutableBuffer.toString out
+  else
+    let ch = @str.byteAtOr s i 95
+    let ok = ch == 95 || (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+    let _ = @mutableBuffer.pushByte out (if ok then ch else 95)
+    sanitizeExportIdentLoop s (i + 1) n out
+
+fn emitExportAliasParams : MutableBuffer -> Int -> Int -> Unit with { Mut }
+fn emitExportAliasParams buf i n =
+  if i >= n then ()
+  else
+    let _ = @mutableBuffer.pushStr buf (", [2 x i64] %arg_" ++ @int.toString i)
+    emitExportAliasParams buf (i + 1) n
+
+fn emitExportAliasesLoop : MutableBuffer -> List @mir.MirExport -> Int -> MutableMap String Bool -> Unit with { Mut }
+fn emitExportAliasesLoop buf exps i seen =
+  if i < 0 || i >= @list.len exps then ()
+  else
+    let ex = @list.at exps i
+    let fnId = sanitizeExportIdentLoop ex.fnName 0 (@str.len ex.fnName) (@mutableBuffer.new ())
+    let csym = @lrt.checkedLlvmSym ex.cSymbol
+    let _ =
+      if @str.len fnId == 0 || @mutableMap.has seen fnId then ()
+      else
+        let _ = @mutableMap.set seen fnId true
+        let _ = @mutableBuffer.pushStr buf ("\ndefine dso_local i32 @tky_export_" ++ fnId ++ "(ptr noundef %ctx, ptr noundef %env")
+        let _ = emitExportAliasParams buf 0 ex.paramCount
+        let _ = @mutableBuffer.pushStr buf ", ptr noundef %out) local_unnamed_addr nounwind {\nentry:\n  %st = call i32 @"
+        let _ = @mutableBuffer.pushStr buf (csym ++ "(ptr noundef %ctx, ptr noundef %env")
+        let _ = emitExportAliasParams buf 0 ex.paramCount
+        @mutableBuffer.pushStr buf ", ptr noundef %out)\n  ret i32 %st\n}\n"
+    emitExportAliasesLoop buf exps (i + 1) seen
+
+fn emitHotReloadExportAliasesIr : List @mir.MirExport -> String with { Mut }
+fn emitHotReloadExportAliasesIr exps =
+  let buf = @mutableBuffer.new ()
+  let _ = emitExportAliasesLoop buf exps 0 (@mutableMap.new ())
+  @mutableBuffer.toString buf
+
 pub fn buildLlvmSingle :
   @cd_foreign.NativeInputs -> @pkg.WorkspaceGraph -> String -> String -> String -> String ->
-  @pkg.ResolvedArtifactOpts -> Bool -> Bool -> Bool -> Bool -> String -> Bool -> Bool -> Bool -> String -> Bool -> String ->
+  @pkg.ResolvedArtifactOpts -> Bool -> Bool -> Bool -> Bool -> Bool -> String -> Bool -> Bool -> Bool -> String -> Bool -> String ->
   (String, String, List String, @cache.BuildTimings) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
-pub fn buildLlvmSingle inputs graph dir buildDir outBinOverride globalV1 artOpts forceEmitJs emitGo enableAppKit emitLlvm irFmtFlag release noLto quiet normTriple isCross rtLib =
+pub fn buildLlvmSingle inputs graph dir buildDir outBinOverride globalV1 artOpts forceEmitJs emitGo emitShared enableAppKit emitLlvm irFmtFlag release noLto quiet normTriple isCross rtLib =
   let tFe0 = @clock.nowMs ()
   let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
   let _ = @cd_fe.enforceTotality checked
   let tFe1 = @clock.nowMs ()
   let isWasm = isWasm32LlvmTriple normTriple || isWasmCompileOrLlvmTarget artOpts.target
+  let _ =
+    if emitShared && isWasm then
+      raise (IoError { message = "--emit-shared requires a native target" })
+    else ()
   let effTriple = if isWasm then "wasm32-unknown-unknown" else normTriple
   let _ = if not isWasm then rejectCrossOsNativeTriple (detectHostTriple ()) effTriple else ()
-  let hasMain = @cd_fe.hasMainFn checked.packages 0 (@list.len checked.packages)
-  let needExports = artOpts.emitHeader || artOpts.target == "wasm-jspi" || artOpts.target == "web"
+  let hasMain = (not emitShared) && @cd_fe.hasMainFn checked.packages 0 (@list.len checked.packages)
+  let needExports = emitShared || artOpts.emitHeader || artOpts.target == "wasm-jspi" || artOpts.target == "web"
   let lmode = if hasMain then (if needExports then @mir.ModeMainAndExports else @mir.ModeMain) else @mir.ModeLibrary
   let mainDirectImports = @mutableMap.new ()
   let _ = if hasMain then @cd_fe.collectGraphMainDirectImports graph.packages 0 (@list.len graph.packages) mainDirectImports else ()
@@ -619,7 +664,8 @@ pub fn buildLlvmSingle inputs graph dir buildDir outBinOverride globalV1 artOpts
   let optLevel = resolveLlvmOptLevel isWasm release
   let optSize = optLevel == "-Oz" || optLevel == "-Os"
   let opts = @lrt.LlvmEmitOpts { release = release, optSize = optSize, sharedHelpers = false, triple = effTriple }
-  let irCode = @lgen.generateLlvmWithCoroPlan mirProg optMeta coroPlan opts
+  let rawIrCode = @lgen.generateLlvmWithCoroPlan mirProg optMeta coroPlan opts
+  let irCode = if emitShared then rawIrCode ++ emitHotReloadExportAliasesIr mirProg.exports else rawIrCode
   let llvmDir = @cd_util.joinPath buildDir (if isWasm then "wasm" else "llvm")
   let _ = @fs.mkdirAll llvmDir
   let _ = if not isWasm then @cd_foreign.emitUiPlansIfAny checked buildDir else ()
@@ -652,6 +698,9 @@ pub fn buildLlvmSingle inputs graph dir buildDir outBinOverride globalV1 artOpts
     let outBin =
       if @str.len outBinOverride > 0 then outBinOverride
       else if isWasm then @cd_util.joinPath llvmDir (stem ++ ".wasm")
+      else if emitShared then
+        let ext = if @cache.isDarwinTriple effTriple then ".dylib" else ".so"
+        @cd_util.joinPath buildDir ("lib" ++ stem ++ ext)
       else if isCross then @cd_util.joinPath3 buildDir effTriple stem
       else @cd_util.joinPath buildDir stem
     let effGlobal = if @str.len globalV1 > 0 then globalV1 else @cd_util.joinPath (@cache.resolveGlobalCacheRoot dir) "v1"
@@ -686,12 +735,14 @@ pub fn buildLlvmSingle inputs graph dir buildDir outBinOverride globalV1 artOpts
             runLlvmAr dt staticLib [libObj]
           else ()
         let _ =
-          if @str.len mirProg.entryFn > 0 then
+          if emitShared then
+            linkLlvmDirectNative dt llvmPolicy effChunk effGlobal effTriple [objPath] linkLibs "" "" outBin false true optLevel true ""
+          else if @str.len mirProg.entryFn > 0 then
             let rtBc = @str.trim (@env.getOr "TKY_LLVM_RT_BC" "")
             let isSharedLib = hasSharedLibFlag linkLibs || @list.len mirProg.kotlinForeignDecls > 0
             linkLlvmDirectNative dt llvmPolicy effChunk effGlobal effTriple [objPath] linkLibs rtLib rtBc outBin release noLto optLevel isSharedLib ""
           else ()
-        let outVec = @mutableArray.fromList [if @str.len mirProg.entryFn > 0 then outBin else irPath]
+        let outVec = @mutableArray.fromList [if emitShared || @str.len mirProg.entryFn > 0 then outBin else irPath]
         let _ = if artOpts.emitHeader then @cd_util.appendStrings [hdrPath, staticLib] 0 2 outVec else ()
         let _ = if emitGo then @cd_foreign.emitGoReverseIfRequested checked buildDir mirProg.moduleName else ()
         let goOutFiles = if emitGo then [@cd_util.joinPath3 buildDir "go" "go.mod", @cd_util.joinPath3 buildDir "go" "tkyclient.go"] else []
