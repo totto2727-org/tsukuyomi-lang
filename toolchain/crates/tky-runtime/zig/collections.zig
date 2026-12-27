@@ -1274,94 +1274,146 @@ fn arrayParallelExec(
     out: ?*abi.TkyOutcome,
 ) c_int {
     const out_ptr = out orelse return abi.TKY_DONE_OK;
+    const prep = prepareParallelChunks(@intFromEnum(mode), chunk_size_opt, count_arg, fn_val, src_arr);
+    if (prep.use_seq) {
+        return runParallelSequential(ctx, env, @intFromEnum(mode), count_arg, fn_val, src_arr, out_ptr);
+    }
+    const final_status_and_err = blk: {
+        var err_val = abi.tkyUnit();
+        const st = fiber.runParallelChunks(
+            ctx,
+            env,
+            prep.num_chunks,
+            prep.worker_fn,
+            prep.tasks_raw,
+            prep.task_stride,
+            prep.out_chunks,
+            &err_val,
+        );
+        break :blk .{ .st = st, .err = err_val };
+    };
+    return finishParallelChunks(
+        final_status_and_err.st,
+        final_status_and_err.err,
+        prep.num_chunks,
+        count_arg,
+        src_arr,
+        prep.out_chunks,
+        prep.tasks_raw,
+        out_ptr,
+    );
+}
+
+pub const ParallelPrep = struct {
+    use_seq: bool = true,
+    num_chunks: usize = 0,
+    tasks_raw: [*]u8 = undefined,
+    task_stride: usize = @sizeOf(ParChunkTask),
+    out_chunks: [*]abi.TkyVal = undefined,
+    worker_fn: fiber.NativeFiberFn = parChunkWorker,
+};
+
+pub fn runParallelSequential(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    mode_int: i32,
+    count_arg: i64,
+    fn_val: abi.TkyVal,
+    src_arr: abi.TkyVal,
+    out_ptr: *abi.TkyOutcome,
+) c_int {
+    const mode: ParMode = @enumFromInt(mode_int);
+    return switch (mode) {
+        .fill => tky_array_tabulate(ctx, env, count_arg, fn_val, out_ptr),
+        .map => tky_array_map(ctx, env, fn_val, src_arr, out_ptr),
+        .map_with_index => tky_array_map_with_index(ctx, env, fn_val, src_arr, out_ptr),
+    };
+}
+
+pub fn prepareParallelChunks(
+    mode_int: i32,
+    chunk_size_opt: i64,
+    count_arg: i64,
+    fn_val: abi.TkyVal,
+    src_arr: abi.TkyVal,
+) ParallelPrep {
+    const mode: ParMode = @enumFromInt(mode_int);
     const n: i64 = if (mode == .fill) count_arg else blk: {
-        const v = vecAs(src_arr, abi.TKY_OBJ_ARRAY) orelse {
-            out_ptr.value = tky_array_empty();
-            return abi.TKY_DONE_OK;
-        };
+        const v = vecAs(src_arr, abi.TKY_OBJ_ARRAY) orelse return .{ .use_seq = true };
         break :blk @intCast(v.len);
     };
-    if (n <= 0) {
-        out_ptr.value = tky_array_empty();
-        return abi.TKY_DONE_OK;
-    }
+    if (n <= 0) return .{ .use_seq = true };
     const count: usize = std.math.cast(usize, n) orelse rc.tky_oom_abort("Array.parallel");
     const nw_raw = fiber.tky_sys_jobs();
     const nw: usize = if (nw_raw > 0) (std.math.cast(usize, nw_raw) orelse max_par_fibers) else 1;
-    var use_seq = (ctx == null or ctx.?.fiber == null or nw <= 1);
+    if (nw <= 1) return .{ .use_seq = true };
+
     var chunk_sz: usize = count;
     var num_chunks: usize = 1;
-
-    if (!use_seq) {
-        if (chunk_size_opt <= 0) {
-            if (n < array_par_default_threshold) {
-                use_seq = true;
-            } else {
-                const target_chunks = @min(@max(nw * 2, 2), max_par_fibers);
-                chunk_sz = @max(ceilDiv(count, target_chunks), 64);
-                num_chunks = ceilDiv(count, chunk_sz);
-                if (num_chunks <= 1) use_seq = true;
-            }
-        } else {
-            chunk_sz = std.math.cast(usize, chunk_size_opt) orelse count;
-            if (count <= chunk_sz) {
-                use_seq = true;
-            } else {
-                const max_fibers = @min(nw, max_par_fibers);
-                num_chunks = ceilDiv(count, chunk_sz);
-                if (num_chunks > max_fibers) {
-                    chunk_sz = ceilDiv(count, max_fibers);
-                    num_chunks = ceilDiv(count, chunk_sz);
-                }
-                if (num_chunks <= 1) use_seq = true;
-            }
+    if (chunk_size_opt <= 0) {
+        if (n < array_par_default_threshold) return .{ .use_seq = true };
+        const target_chunks = @min(@max(nw * 2, 2), max_par_fibers);
+        chunk_sz = @max(ceilDiv(count, target_chunks), 64);
+        num_chunks = ceilDiv(count, chunk_sz);
+        if (num_chunks <= 1) return .{ .use_seq = true };
+    } else {
+        chunk_sz = std.math.cast(usize, chunk_size_opt) orelse count;
+        if (count <= chunk_sz) return .{ .use_seq = true };
+        const max_fibers = @min(nw, max_par_fibers);
+        num_chunks = ceilDiv(count, chunk_sz);
+        if (num_chunks > max_fibers) {
+            chunk_sz = ceilDiv(count, max_fibers);
+            num_chunks = ceilDiv(count, chunk_sz);
         }
+        if (num_chunks <= 1) return .{ .use_seq = true };
     }
 
-    if (use_seq) {
-        return switch (mode) {
-            .fill => tky_array_tabulate(ctx, env, n, fn_val, out),
-            .map => tky_array_map(ctx, env, fn_val, src_arr, out),
-            .map_with_index => tky_array_map_with_index(ctx, env, fn_val, src_arr, out),
-        };
-    }
-
-    // Promote shared inputs before exposing them to worker fibers on other OS threads.
     rc.tky_promote_shared_val(fn_val);
     if (mode != .fill) rc.tky_promote_shared_val(src_arr);
 
-    const tasks_raw = rc.xcalloc(num_chunks, @sizeOf(ParChunkTask), "tky_array_parallel_exec");
+    const tasks_raw = rc.xcalloc(num_chunks, @sizeOf(ParChunkTask), "tky_array_parallel_exec").?;
     const tasks: [*]ParChunkTask = @ptrCast(@alignCast(tasks_raw));
-    defer sys.free(@ptrCast(tasks));
-
     for (0..num_chunks) |c| {
         const start = c * chunk_sz;
         const end = @min(start + chunk_sz, count);
         tasks[c] = .{
-            .mode = @intFromEnum(mode),
+            .mode = mode_int,
             .fn_val = fn_val,
             .src_arr = src_arr,
             .start = start,
             .end = end,
         };
     }
-
-    const chunks_raw = rc.xcalloc(num_chunks, @sizeOf(abi.TkyVal), "tky_array_parallel_exec");
+    const chunks_raw = rc.xcalloc(num_chunks, @sizeOf(abi.TkyVal), "tky_array_parallel_exec").?;
     const out_chunks: [*]abi.TkyVal = @ptrCast(@alignCast(chunks_raw));
-    defer sys.free(@ptrCast(out_chunks));
     for (0..num_chunks) |c| out_chunks[c] = abi.tkyUnit();
+    return .{
+        .use_seq = false,
+        .num_chunks = num_chunks,
+        .tasks_raw = @ptrCast(tasks),
+        .task_stride = @sizeOf(ParChunkTask),
+        .out_chunks = out_chunks,
+        .worker_fn = parChunkWorker,
+    };
+}
 
-    var err_val = abi.tkyUnit();
-    const final_status = fiber.runParallelChunks(
-        ctx,
-        env,
-        num_chunks,
-        parChunkWorker,
-        @ptrCast(tasks),
-        @sizeOf(ParChunkTask),
-        out_chunks,
-        &err_val,
-    );
+pub fn finishParallelChunks(
+    final_status: c_int,
+    err_val: abi.TkyVal,
+    num_chunks: usize,
+    count_arg: i64,
+    src_arr: abi.TkyVal,
+    out_chunks: [*]abi.TkyVal,
+    tasks_raw: [*]u8,
+    out_ptr: *abi.TkyOutcome,
+) c_int {
+    defer sys.free(@ptrCast(tasks_raw));
+    defer sys.free(@ptrCast(out_chunks));
+    const count: usize = blk: {
+        if (count_arg > 0) break :blk @intCast(count_arg);
+        if (vecAs(src_arr, abi.TKY_OBJ_ARRAY)) |v| break :blk v.len;
+        break :blk 0;
+    };
     if (final_status != abi.TKY_DONE_OK) {
         for (0..num_chunks) |c| rc.release(out_chunks[c]);
         out_ptr.value = err_val;

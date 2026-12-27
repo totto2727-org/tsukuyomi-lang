@@ -94,6 +94,9 @@ pub const fiber = struct {
     pub extern fn tky_fiber_join(ctx: *TkyFiberCtx, fiber_val: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
     pub extern fn tky_fiber_zip(ctx: *TkyFiberCtx, env: ?*const TkyEnv, left_thunk: TkyVal, right_thunk: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
     pub extern fn tky_fiber_all(ctx: *TkyFiberCtx, env: ?*const TkyEnv, thunk_list: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
+    pub extern fn tky_fiber_blocking(ctx: *TkyFiberCtx, env: ?*const TkyEnv, thunk: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
+    pub extern fn tky_coro_new_fiber_blocking(env: ?*const TkyEnv, thunk: TkyVal) callconv(.c) *TkyCoroFrame;
+    pub extern fn tky_coro_new_array_parallel(env: ?*const TkyEnv, mode: i32, chunk_size: i64, count_arg: i64, fn_val: TkyVal, src_arr: TkyVal) callconv(.c) *TkyCoroFrame;
     pub extern fn tky_scope_acquire_release(ctx: *TkyFiberCtx, env: ?*const TkyEnv, acquire_thunk: TkyVal, release_fn: TkyVal, use_fn: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
     pub extern fn tky_scope_ensuring(ctx: *TkyFiberCtx, env: ?*const TkyEnv, body_thunk: TkyVal, finalizer_thunk: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
     pub extern fn tky_scope_on_interrupt(ctx: *TkyFiberCtx, env: ?*const TkyEnv, body_thunk: TkyVal, interrupt_thunk: TkyVal, out: *TkyOutcome) callconv(.c) c_int;

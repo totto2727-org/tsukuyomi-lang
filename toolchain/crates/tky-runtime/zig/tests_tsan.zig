@@ -708,3 +708,54 @@ test "tsan_flat_array: 24 fibers reading and COW-cloning frozen flat i64/f64 arr
     try std.testing.expectEqual(@as(c_int, 0), exit_rc);
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+fn tsanBlockingWork(
+    _: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    caps: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    var req: c.timespec = .{ .sec = 0, .nsec = 2 * 1_000_000 };
+    _ = c.nanosleep(&req, null);
+    out.?.value = abi.tkyInt(caps.?[0].payload.i64_val * 2);
+    return abi.TKY_DONE_OK;
+}
+
+fn tsanBlockingCaller(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    caps: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const id = caps.?[0].payload.i64_val;
+    const w = rc.tky_closure_new_coro(tsanBlockingWork, null, abi.TKY_CLOS_FLAG_SYNC_SAFE, 1, &.{abi.tkyInt(id)});
+    const st = fiber.tky_fiber_blocking(ctx.?, env, w, out.?);
+    rc.release(w);
+    return st;
+}
+
+fn tsanBlockingMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    var workers: [16]abi.TkyVal = undefined;
+    for (&workers, 0..) |*w, i| {
+        w.* = rc.tky_closure_new(tsanBlockingCaller, 1, &.{abi.tkyInt(@intCast(i))});
+    }
+    const list = rc.tky_list_new(16, &workers);
+    for (workers) |w| rc.release(w);
+    const st = fiber.tky_fiber_all(ctx.?, env, list, out.?);
+    rc.release(list);
+    return st;
+}
+
+test "tsan_blocking: 16 concurrent fiber.blocking calls across blocking OS thread pool" {
+    _ = c.pthread_mutex_lock(&g_tsan_mu);
+    defer _ = c.pthread_mutex_unlock(&g_tsan_mu);
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "4", 1);
+    const exit_rc = fiber.tky_runtime_run(tsanBlockingMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}

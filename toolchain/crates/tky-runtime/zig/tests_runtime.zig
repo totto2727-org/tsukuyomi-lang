@@ -2751,6 +2751,97 @@ test "narrow packed arrays (1B/2B/4B/U64): constructors, sign/zero ext, COW, sli
     rc.release(fnan);
     rc.release(fb);
     rc.release(fa);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
 
+fn blockingSleepOk(
+    _: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    var req: std.c.timespec = .{ .sec = 0, .nsec = 25 * 1_000_000 };
+    _ = std.c.nanosleep(&req, null);
+    out.?.value = abi.tkyInt(42);
+    return abi.TKY_DONE_OK;
+}
+
+fn blockingFailErr(
+    _: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    out.?.value = string.tky_str_from_cstr("blk-err");
+    return abi.TKY_DONE_ERR;
+}
+
+var g_blk_peer_ran: i64 = 0;
+
+fn blockingPeerWorker(
+    _: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    @atomicStore(i64, &g_blk_peer_ran, fiber.tky_clock_now_ms(), .release);
+    out.?.value = abi.tkyInt(7);
+    return abi.TKY_DONE_OK;
+}
+
+fn blockingMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    @atomicStore(i64, &g_blk_peer_ran, 0, .monotonic);
+    const t0 = fiber.tky_clock_now_ms();
+    const blk_fn = rc.tky_closure_new_coro(blockingSleepOk, null, abi.TKY_CLOS_FLAG_SYNC_SAFE, 0, null);
+    const err_fn = rc.tky_closure_new_coro(blockingFailErr, null, abi.TKY_CLOS_FLAG_SYNC_SAFE, 0, null);
+    const peer_fn = rc.tky_closure_new_coro(blockingPeerWorker, null, abi.TKY_CLOS_FLAG_SYNC_SAFE, 0, null);
+
+    // Run blocking task on a forked stackless fiber while peer runs on TKY_WORKERS=1
+    const blk_frame = fiber.tky_coro_new_fiber_blocking(env, blk_fn);
+    var res1: abi.TkyOutcome = .{};
+    const st1 = fiber.tky_coro_drive_sync(ctx.?, env, blk_frame, &res1);
+    std.debug.assert(st1 == abi.TKY_DONE_OK);
+    std.debug.assert(res1.value.payload.i64_val == 42);
+    rc.release(res1.value);
+
+    // Run peer concurrently with blocking frame via fiber_zip on TKY_WORKERS=1
+    const Wrapper = struct {
+        fn call(fctx: ?*abi.TkyFiberCtx, e: ?*const abi.TkyEnv, caps: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal, o: ?*abi.TkyOutcome) callconv(.c) c_int {
+            return fiber.tky_fiber_blocking(fctx.?, e, caps.?[0], o.?);
+        }
+    };
+    const wrap = rc.tky_closure_new(Wrapper.call, 1, &.{blk_fn});
+    var z_out: abi.TkyOutcome = .{};
+    const z_st = fiber.tky_fiber_zip(ctx.?, env, wrap, peer_fn, &z_out);
+    std.debug.assert(z_st == abi.TKY_DONE_OK);
+    std.debug.assert(rc.tky_box_get(z_out.value, 0).payload.i64_val == 42);
+    std.debug.assert(rc.tky_box_get(z_out.value, 1).payload.i64_val == 7);
+    std.debug.assert(@atomicLoad(i64, &g_blk_peer_ran, .acquire) - t0 < 100);
+    rc.release(z_out.value);
+    rc.release(wrap);
+
+    var res_err: abi.TkyOutcome = .{};
+    const st_err = fiber.tky_fiber_blocking(ctx.?, env, err_fn, &res_err);
+    std.debug.assert(st_err == abi.TKY_DONE_ERR);
+    rc.release(res_err.value);
+
+    rc.release(blk_fn);
+    rc.release(err_fn);
+    rc.release(peer_fn);
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+test "fiber.blocking runs off-worker concurrently on TKY_WORKERS=1, propagates error, zero leaks" {
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "1", 1);
+    const exit_rc = fiber.tky_runtime_run(blockingMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }

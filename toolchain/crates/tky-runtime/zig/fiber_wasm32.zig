@@ -8,6 +8,13 @@ const wasi = @import("wasi.zig");
 const lc = @import("libc_wasm32.zig");
 const os = @import("os_wasm32.zig");
 
+pub const NativeFiberFn = *const fn (
+    ?*abi.TkyFiberCtx,
+    ?*const abi.TkyEnv,
+    ?*anyopaque,
+    ?*abi.TkyOutcome,
+) callconv(.c) c_int;
+
 pub var g_main_ok: bool = false;
 var g_jobs: i64 = 1;
 var g_stackless_spawned: i64 = 0;
@@ -2048,4 +2055,122 @@ pub export fn tky_runtime_run(entry: abi.TkyMainFn) callconv(.c) c_int {
     if (st == abi.TKY_DONE_EXIT) return exit_code;
     if (st != abi.TKY_DONE_OK) return if (exit_code != 0) exit_code else 1;
     return exit_code;
+}
+
+const TkyFiberBlockingFrameWasm = extern struct {
+    hdr: abi.TkyCoroFrame = undefined,
+    thunk: abi.TkyVal = .{},
+};
+
+fn fiberBlockingResumeWasm(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    raw: ?*abi.TkyCoroFrame,
+    resume_status: c_int,
+    resume_val: abi.TkyVal,
+    out_status: ?*c_int,
+    out_val: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const f: *TkyFiberBlockingFrameWasm = @ptrCast(@alignCast(raw.?));
+    if (f.hdr.state == 0) {
+        if (abi.isCancelled(ctx.?)) {
+            out_status.?.* = abi.TKY_DONE_CANCELLED;
+            out_val.?.value = abi.tkyUnit();
+            return abi.TKY_CORO_READY;
+        }
+        const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
+        if (tky_coro_from_closure(f.thunk, 1, &unit_arg)) |child| {
+            f.hdr.state = 1;
+            child.parent = &f.hdr;
+            const fib: *WasmFiber = @ptrCast(@alignCast(ctx.?.fiber.?));
+            fib.top_frame = child;
+            return abi.TKY_CORO_TAIL_CALL;
+        }
+        out_status.?.* = rc.tky_closure_call(ctx, env, f.thunk, 1, &unit_arg, out_val);
+        return abi.TKY_CORO_READY;
+    }
+    out_status.?.* = resume_status;
+    out_val.?.value = resume_val;
+    return abi.TKY_CORO_READY;
+}
+
+fn fiberBlockingDropWasm(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+    const f: *TkyFiberBlockingFrameWasm = @ptrCast(@alignCast(raw.?));
+    rc.release(f.thunk);
+    rc.tky_shared_env_unref(f.hdr.owned_env);
+    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyFiberBlockingFrameWasm));
+}
+
+pub export fn tky_coro_new_fiber_blocking(
+    env: ?*const abi.TkyEnv,
+    thunk: abi.TkyVal,
+) callconv(.c) *abi.TkyCoroFrame {
+    const frame = allocCoroFrame(TkyFiberBlockingFrameWasm, fiberBlockingResumeWasm, fiberBlockingDropWasm);
+    frame.hdr.owned_env = rc.sharedEnvFromRaw(env);
+    frame.thunk = rc.retain(thunk);
+    return &frame.hdr;
+}
+
+pub export fn tky_fiber_blocking(
+    ctx: *abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    thunk: abi.TkyVal,
+    out: *abi.TkyOutcome,
+) callconv(.c) c_int {
+    if (abi.isCancelled(ctx)) {
+        out.value = abi.tkyUnit();
+        return abi.TKY_DONE_CANCELLED;
+    }
+    const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
+    return rc.tky_closure_call(ctx, env, thunk, 1, &unit_arg, out);
+}
+
+const collections_wasm = @import("collections.zig");
+
+const TkyArrayParallelFrameWasm = extern struct {
+    hdr: abi.TkyCoroFrame = undefined,
+    mode: i32 = 0,
+    _pad: i32 = 0,
+    count_arg: i64 = 0,
+    fn_val: abi.TkyVal = .{},
+    src_arr: abi.TkyVal = .{},
+};
+
+fn arrayParallelResumeWasm(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    raw: ?*abi.TkyCoroFrame,
+    _: c_int,
+    _: abi.TkyVal,
+    out_status: ?*c_int,
+    out_val: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const f: *TkyArrayParallelFrameWasm = @ptrCast(@alignCast(raw.?));
+    out_status.?.* = collections_wasm.runParallelSequential(ctx, env, f.mode, f.count_arg, f.fn_val, f.src_arr, out_val.?);
+    return abi.TKY_CORO_READY;
+}
+
+fn arrayParallelDropWasm(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+    const f: *TkyArrayParallelFrameWasm = @ptrCast(@alignCast(raw.?));
+    rc.release(f.fn_val);
+    rc.release(f.src_arr);
+    rc.tky_shared_env_unref(f.hdr.owned_env);
+    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyArrayParallelFrameWasm));
+}
+
+pub export fn tky_coro_new_array_parallel(
+    env: ?*const abi.TkyEnv,
+    mode: i32,
+    _: i64,
+    count_arg: i64,
+    fn_val: abi.TkyVal,
+    src_arr: abi.TkyVal,
+) callconv(.c) *abi.TkyCoroFrame {
+    const frame = allocCoroFrame(TkyArrayParallelFrameWasm, arrayParallelResumeWasm, arrayParallelDropWasm);
+    frame.hdr.owned_env = rc.sharedEnvFromRaw(env);
+    frame.mode = mode;
+    frame.count_arg = count_arg;
+    frame.fn_val = rc.retain(fn_val);
+    frame.src_arr = rc.retain(src_arr);
+    return &frame.hdr;
 }

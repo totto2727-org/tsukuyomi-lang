@@ -2415,6 +2415,8 @@ TkyCoroPoll tky_coro_park_queue_take(TkyFiberCtx* ctx, TkyVal q, int32_t resume_
 TkyCoroFrame* tky_coro_new_fiber_zip(const TkyEnv* env, TkyVal left_thunk, TkyVal right_thunk);
 TkyCoroFrame* tky_coro_new_fiber_all(const TkyEnv* env, TkyVal thunk_list);
 TkyCoroFrame* tky_coro_new_fiber_race(const TkyEnv* env, TkyVal left_thunk, TkyVal right_thunk);
+TkyCoroFrame* tky_coro_new_fiber_blocking(const TkyEnv* env, TkyVal thunk);
+TkyCoroFrame* tky_coro_new_array_parallel(const TkyEnv* env, int32_t mode, int64_t chunk_size, int64_t count_arg, TkyVal fn_val, TkyVal src_arr);
 TkyCoroFrame* tky_coro_new_clock_timeout(const TkyEnv* env, int64_t ms, TkyVal thunk);
 TkyCoroFrame* tky_coro_new_schedule_retry(const TkyEnv* env, TkyVal sched, TkyVal thunk);
 TkyCoroFrame* tky_coro_new_sem_with_permits(const TkyEnv* env, TkyVal sem, int64_t permits, TkyVal thunk);
@@ -2422,6 +2424,7 @@ TkyCoroFrame* tky_coro_new_scope_acquire_release(const TkyEnv* env, TkyVal acq_t
 TkyCoroFrame* tky_coro_new_scope_ensuring(const TkyEnv* env, TkyVal body_thunk, TkyVal fin_thunk);
 TkyCoroFrame* tky_coro_new_scope_on_interrupt(const TkyEnv* env, TkyVal body_thunk, TkyVal int_thunk);
 TkyCoroFrame* tky_coro_new_layer_provide(const TkyEnv* env, TkyVal layer, TkyVal body_thunk);
+TkyStatus tky_fiber_blocking(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal thunk, TkyOutcome* out);
 
 /* Hybrid runtime telemetry */
 int64_t tky_rt_stackless_fibers_spawned(void);
