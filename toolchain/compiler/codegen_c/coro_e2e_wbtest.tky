@@ -361,3 +361,114 @@ test "generateCWithCoroPlan spills CsCallClosure callee and arg across TKY_CORO_
       res
     ) |> catch | IoError { message } -> "io=" ++ message
   @test.assertEq diag ""
+
+test "coroutine safepoint cancellation returns TKY_DONE_CANCELLED and leaks zero allocations" =
+  let fWork = @mir.MirFn {
+    symbol = "tky_coro_cancel_str",
+    paramCount = 0, localsCount = 3,
+    body = [
+      @mir.MConstStr 0 "payload",
+      @mir.MSafepoint,
+      @mir.MCallBuiltin 1 "fiber.yieldNow" [] "",
+      @mir.MAssignCopy 2 (@mir.PLocal 0)
+    ],
+    retLocal = 2, simdLocalTys = []
+  }
+  let fEntry = @mir.MirFn {
+    symbol = "tky_coro_cancel_entry",
+    paramCount = 0, localsCount = 1,
+    body = [@mir.MConstInt 0 0],
+    retLocal = 0, simdLocalTys = []
+  }
+  let prog = coroMkProg [fWork, fEntry] [] "tky_coro_cancel_entry"
+  let plan = @mir_coro.lowerCoroPlan prog None
+  let cSrc = generateCWithCoroPlan prog (@mir.emptyOptMeta ()) plan
+  let driverC =
+    "\nint main(void) {\n"
+      ++ "    TkyFiberCtx ctx; memset(&ctx, 0, sizeof(ctx));\n"
+      ++ "    atomic_store(&ctx.cancelled, 1U);\n"
+      ++ "    ctx.fuel = 16;\n"
+      ++ "    TkyEnv env; memset(&env, 0, sizeof(env));\n"
+      ++ "    TkyStatus st = TKY_DONE_OK;\n"
+      ++ "    TkyOutcome out = { tky_unit() };\n"
+      ++ "    TkyCoroFrame* fr = tky_coro_cancel_str_coro_create();\n"
+      ++ "    TkyCoroPoll poll = fr->resume_fn(&ctx, &env, fr, TKY_DONE_OK, tky_unit(), &st, &out);\n"
+      ++ "    fr->drop_fn(fr);\n"
+      ++ "    tky_release(out.value);\n"
+      ++ "    int64_t leaks = tky_live_allocations();\n"
+      ++ "    if (poll != TKY_CORO_READY || st != TKY_DONE_CANCELLED || leaks != 0) return 1;\n"
+      ++ "    return 0;\n"
+      ++ "}\n"
+  let diag =
+    (
+      let tmp = @fs.mkdtemp "/tmp/tky-coro-sf-cancel-XXXXXX"
+      let cFile = tmp ++ "/sf.c"
+      let bin = tmp ++ "/sf"
+      let _ = @fs.writeFile cFile (cSrc ++ driverC)
+      let (rc, _, err) = @proc.capture "/usr/bin/clang" [
+        "-std=c11", "-O2", "-DTKY_RT_STATS=1", "-DTKY_BUILD_LIB=1",
+        "-Wall", "-Wextra", "-Wno-unused-parameter",
+        "-I", coroRtInclude (),
+        cFile, coroRtLib (), "-lpthread", "-lm", "-o", bin
+      ]
+      let res =
+        if rc != 0 then "cc=" ++ err
+        else
+          let (runRc, _, runErr) = @proc.capture bin []
+          if runRc != 0 then "run=" ++ @int.toString runRc ++ " err=" ++ runErr
+          else if @str.contains runErr "PERCEUS RC LEAK" then "leak=" ++ runErr
+          else ""
+      let _ = @fs.removeAll tmp
+      res
+    ) |> catch | IoError { message } -> "io=" ++ message
+  @test.assertEq diag ""
+
+test "suspending SIMD function runs via stackful fallback and preserves vector lanes" =
+  let ty = @simd_opt.mkSimdTy @simd_opt.SeI32 4
+  let fSimd = @mir.MirFn {
+    symbol = "tky_coro_simd_work",
+    paramCount = 0, localsCount = 6,
+    body = [
+      @mir.MConstInt 0 17,
+      @mir.MSimdSplat 1 ty 0,
+      @mir.MCallBuiltin 2 "fiber.yieldNow" [] "",
+      @mir.MSimdExtractLane 3 ty 1 2,
+      @mir.MBinary 4 @syn.OpEq 3 0,
+      @mir.MCallBuiltin 5 "test.assertTrue" [4] ""
+    ],
+    retLocal = 3, simdLocalTys = [(1, ty)]
+  }
+  let fEntry = @mir.MirFn {
+    symbol = "tky_coro_simd_entry",
+    paramCount = 0, localsCount = 2,
+    body = [@mir.MCallDirect 0 "tky_coro_simd_work" [] "", @mir.MConstInt 1 0],
+    retLocal = 1, simdLocalTys = []
+  }
+  let prog = coroMkProg [fSimd, fEntry] [] "tky_coro_simd_entry"
+  let plan = @mir_coro.lowerCoroPlan prog None
+  let _ = @test.assertTrue (@mutableMap.has plan.analysis.needsStackfulFns "tky_coro_simd_work")
+  let _ = @test.assertTrue (not (@mutableMap.has plan.coroFns "tky_coro_simd_work"))
+  let cSrc = generateCWithCoroPlan prog (@mir.emptyOptMeta ()) plan
+  let diag =
+    (
+      let tmp = @fs.mkdtemp "/tmp/tky-coro-simd-XXXXXX"
+      let cFile = tmp ++ "/simd.c"
+      let bin = tmp ++ "/simd"
+      let _ = @fs.writeFile cFile cSrc
+      let (rc, _, err) = @proc.capture "/usr/bin/clang" [
+        "-std=c11", "-O2", "-DTKY_RT_STATS=1",
+        "-Wall", "-Wextra", "-Wno-unused-parameter",
+        "-I", coroRtInclude (),
+        cFile, coroRtLib (), "-lpthread", "-lm", "-o", bin
+      ]
+      let res =
+        if rc != 0 then "cc=" ++ err
+        else
+          let (runRc, _, runErr) = @proc.capture bin []
+          if runRc != 0 then "run=" ++ @int.toString runRc ++ " err=" ++ runErr
+          else if @str.contains runErr "PERCEUS RC LEAK" then "leak=" ++ runErr
+          else ""
+      let _ = @fs.removeAll tmp
+      res
+    ) |> catch | IoError { message } -> "io=" ++ message
+  @test.assertEq diag ""
