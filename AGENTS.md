@@ -4,7 +4,7 @@
 
 - `toolchain/cmd/`: CLI entrypoints (`toolchain/cmd/tky`, `toolchain/cmd/tkyx`, `toolchain/cmd/tky_wasm`).
 - `toolchain/compiler/`: Self-hosted `.tky` compiler packages (`pkg`, `syntax`, `types`, `mir`, `prove`, `docgen`, `codegen_c`, `codegen_wasm`, `wasm_cm`, `wasm_release`, `cache`, `check_lint`, `check_plugin`, `fmt`, `ide`, `tkyi`, `explain`, `lsp`, `tkyx`, `cli_driver`, `cf_deploy`, `db_cli`, `foreign_go`, `ui_plan`, `simd_opt`, `wasm_runner*`, `fsl_target`, `app_cli`).
-- `toolchain/crates/`: Native runtime and selective Rust/C bridges (`tky-runtime`, `tky-wasmtime-bridge`, `tky-compress-bridge`, `tky-sqlite-bridge`, `tky-tls-bridge`, `tky-clipboard-bridge`, `tky-ui-layout-bridge`, `tky-ui-offscreen-bridge`, `tky-unkernel-bridge`, optional `tky-ibex-bridge`).
+- `toolchain/crates/`: Native runtime and selective native bridges (`tky-runtime`, `tky-wasmtime-bridge`, `tky-compress-bridge`, `tky-sqlite-bridge`, `tky-tls-bridge`, `tky-clipboard-bridge`, `tky-ui-layout-bridge`, `tky-ui-offscreen-bridge`, `tky-unkernel-bridge`, optional `tky-ibex-bridge`).
 - `toolchain/bridges/`: Foreign C-ABI/host bridges (`swift`, `kotlin`, `go`) and `WRAPPER_CODEGEN_SPEC.md`.
 - `toolchain/std/`: Pure-`.tky` standard library packages with co-located `*.fsl`, tests, and `README.md` (plus `toolchain/std/sandbox_guest_driver/guest_sys.zig`, `toolchain/std/vscode/host_bridge.mjs`).
 - `toolchain/specs/`: Whole-repository runtime specs (`runtime_fiber_lifecycle.fsl`, `runtime_perceus_rc.fsl`, `mn_scheduler_wakeup.{tla,cfg}`), `testplans/`, and `VERIFICATION_REPORT.md`.
@@ -35,13 +35,13 @@ Run Nix and `scripts/dev.sh` from the repository root. Run compiler, Cargo and t
 
 ## Core invariants
 
-- Use the [strict two-commit bridge](toolchain/BOOTSTRAP.md#strict-two-commit-bridge) for syntax, types, builtins, capabilities, `toolchain/std/` APIs, and the `tky_rt` C ABI. Commit 1 keeps old sources and supports both forms. Commit 2 migrates sources and immediately removes all old support.
+- Use the [strict two-commit bridge](toolchain/BOOTSTRAP.md#strict-two-commit-bridge) for syntax, types, builtins, capabilities, `toolchain/std/` APIs, and the `tky_rt` runtime ABI. Commit 1 keeps old sources and supports both forms. Commit 2 migrates sources and immediately removes all old support.
   Verify the distribution fixed point explicitly for each bridge stage before promoting its seed. During development use direct, cached `tky build` commands and separate caches for independent runs. Reserve a full Nix release build for distribution verification or a compiler benchmark. Leave no compatibility code.
 - Keep pure signatures deterministic. Declare capabilities and errors on foreign operations and callbacks. Use persistent collections or `@mut.withLocalMut` only for scratch state whose captures and results contain no mutable or fiber-local state. Require `Mut` for externally observable mutation.
 - Expose partial operations through `Option`, `Result`, a typed error, or a proved precondition. Use `getOr` for an explicit default and `at` only with proven bounds. Keep trapping escape hatches under discouraged `unsafe*` names. The `no-unsafe-api` lint requires a local audit reason for any suppression.
 - Treat `withCapacity` as a reservation hint for mutable arrays, maps, sets and buffers. Negative hints and hints above 16,777,216 mean zero, and every new collection starts empty.
 - Link optional native bridges selectively only when imported; keep them out of `libtky_rt.a` and pure `tky.wasm`.
-- Keep Perceus atomic RC leak-free (`live_allocations == 0`) across native C11, Wasmtime, and foreign bridges.
+- Keep Perceus atomic RC leak-free (`live_allocations == 0`) across native targets, Wasmtime, and foreign bridges.
 - Keep `todo` release-gated: `TKY-TODO-001` warns in dev/check, traps at runtime in dev, and hard-fails `tky build --release` (native and Wasm).
 - Do not reintroduce `flow` syntax (`*_flow.tky`); model state machines in co-located `*.fsl` auto-synced by `tky prove` (`--no-sync` / `--check-sync` in CI).
 - Keep proof-guided MIR optimization (`toolchain/compiler/mir/pgo.tky`) fail-closed, Wasm split into `wasm-jspi` / `wasm-cm`, and linting/formatting unified under `tky check [--fix]`.
@@ -57,6 +57,7 @@ Run Nix and `scripts/dev.sh` from the repository root. Run compiler, Cargo and t
 
 ## Task-specific documentation
 
+- Canonical design specification: [docs/DESIGN.md](docs/DESIGN.md)
 - Development workflow skill: [`.agents/skills/tsukuyomi-dev/SKILL.md`](.agents/skills/tsukuyomi-dev/SKILL.md)
 - Decisions & roadmap: [docs/DECISIONS.md](docs/DECISIONS.md), [docs/ROADMAP.md](docs/ROADMAP.md)
 - Bootstrap, compatibility, references, verification, FFI ABI: [BOOTSTRAP.md](toolchain/BOOTSTRAP.md), [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md), [docs/REFERENCES.md](docs/REFERENCES.md), [specs/VERIFICATION_REPORT.md](toolchain/specs/VERIFICATION_REPORT.md), [bridges/WRAPPER_CODEGEN_SPEC.md](toolchain/bridges/WRAPPER_CODEGEN_SPEC.md)
