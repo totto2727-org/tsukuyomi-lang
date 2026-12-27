@@ -4,21 +4,14 @@ Tsukuyomi is a **100% self-hosted compiler** written in `.tky` (`compiler/*` + `
 
 ## Seed input
 
-The previous public Core seed remains available as [seed 0.3.0-seed.c67cf0f75a8d](https://tsukuyomi-wasm.totto2727.dev/v/0.3.0-seed.c67cf0f75a8d/tky.wasm).
-The [pinned mirror](https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/b7d6bc967bb91246967304e251c6c19e89a51e0c/public/v/0.3.0-seed.c67cf0f75a8d/tky.wasm) serves the same 25,126,290 bytes.
-The SHA-256 is `93808fccdc0ce3cc9261941fc12053ab87b7695ceaf1e0b89517e11c6932c73b`.
-See [seed provenance](../docs/REFERENCES.md#wasm-bootstrap-seed) for both commits, the Nix SRI, and the Binaryen 133 optimization passes.
+Cold builds bootstrap from a `zstd`-compressed WASI 0.2 Command seed (`tky.wasm.zst`, compressed target `< 25 MiB`) emitted directly by `codegen_llvm` with zero `clang` or `wasm-opt`/Binaryen dependency. `toolchain/package.nix` decompresses the seed, verifies the SHA-256 digest of the raw `.wasm` against `rawWasmSha256`, and validates the component with `wasm-tools validate` before running Stage A.
 
-The pending WASI Command version is `0.3.0-cm.1` (25,592,768 bytes).
-The source integration branch has no download URL for this Command.
-Use an existing compatible CLI for source checks.
-After the history rebuild, regenerate each stage from the official seed and verify each fixed point before publication.
-Do not substitute earlier artifacts for these checks.
+See [seed provenance](../docs/REFERENCES.md#wasm-bootstrap-seed) for exact seed URLs, commits, byte sizes, SHA-256 digests, and Nix SRIs.
 
-For local distribution verification, supply the verified file from the repository root.
+For local verification with a custom WASI Command seed (raw `.wasm` or `.wasm.zst`):
 
 ```sh
-export TKY_COMMAND_SEED="$PWD/toolchain/_build/wasm/candidate.wasm"
+export TKY_COMMAND_SEED="$PWD/toolchain/_build/wasm/tky.wasm"
 nix build --impure --expr '
   let flake = builtins.getFlake (toString ./.);
   in flake.packages.${builtins.currentSystem}.tsukuyomi.override {
@@ -29,12 +22,9 @@ nix build --impure --expr '
   }'
 ```
 
-The local file must match SHA-256 `84bf8c0e990103d4709c3a2d9100dcdbd421d74ca5386734b56f9f562547e995`.
-There is no fallback to the previous seed or generated C.
-
 ## Native dependencies
 
-[The Nix bridge bundle](../nix/README.md) supplies the runtime, native archives, host objects, and headers. Each input is a separate derivation. Nix fetches the [pinned Ibex source](../docs/REFERENCES.md) for the TypeScript bridge. Local Cargo tests can also use a checkout of that revision under `_build/ibex`.
+[The Nix bridge bundle](../nix/README.md) supplies `.bc`-only runtime and bridge archives (`libtky_rt.bc`, `libtky_rt_wasm32.bc`, and bitcode-embedded Rust `.a` archives) alongside headers. `hermetic-llvm 23.1.8` (`nix/packages/hermetic-llvm-noclang.nix`) provides `llvm-as`, `opt`, `llc`, `llvm-ar`, `ld.lld`, `ld64.lld`, and `wasm-ld` with zero `clang` or `binaryen` in runtime closures.
 
 ## First local build
 
@@ -46,76 +36,61 @@ bash scripts/dev.sh dev
 (cd toolchain && tky check .)
 ```
 
-Set `TKY_BOOTSTRAP_CLI` to a compatible native executable or reuse `toolchain/_build/bin/tky`. Without a native CLI, set `TKY_COMMAND_SEED` to the verified Command above until it is published. The workspace launcher checks the digest and obtains Stage A locally. It builds the three workspace tools with the compiler cache enabled. See [development tasks](../nix/README.md) for the lookup order and independent runs.
+Set `TKY_BOOTSTRAP_CLI` to a compatible native executable or reuse `toolchain/_build/bin/tky`. Without a native CLI, set `TKY_COMMAND_SEED` to a verified Command seed or let `scripts/dev-cli.sh` obtain `Stage A` from the pinned `seedWasm`.
 
 ## Distribution verification
 
-Use `with-auth-proxy nix build .#tsukuyomi -L` to build the default 2-stage distribution (`seedWasm -> Stage A -> bin/tky`) after publishing the pinned seed. Run `with-auth-proxy nix build .#tsukuyomi.fixedPointCheck -L` explicitly when verifying the opt-in Stage B/C byte-identical fixed point. Normal checks use `bash scripts/dev.sh ci`.
+Use `with-auth-proxy nix build .#tsukuyomi -L` to build the default 2-stage distribution (`seedWasm -> Stage A -> bin/tky` and `share/tsukuyomi/wasm/tky.wasm`). Run `with-auth-proxy nix build .#tsukuyomi.fixedPointCheck -L` explicitly to verify the byte-identical Stage C/D LLVM IR, bitcode, and binary fixed point. Normal checks use `bash scripts/dev.sh ci`.
 
 ## Stage A, 2-stage default, and opt-in fixed point
 
-1. Build the runtime and bridges. `toolchain/package.nix` inlines the `seedWasm -> Stage A` step: it validates the seed with `wasm-tools validate` and runs the Command with upstream Wasmtime, mounting sources, materialized bridge files, and output separately.
-2. The guest emits C and one literal Clang argument per line. Translate guest paths into host paths and pass the arguments as an array to link `Stage A` (`tsukuyomi-stageA`). Cold checkouts invoke `scripts/dev-cli.sh`, which fetches `Stage A` via `nix build --no-link --no-update-lock-file --print-out-paths ..#tsukuyomi.stageA`.
-3. By default, `nativeTools` builds the final `bin/tky`, `bin/tkyx`, and `bin/fsl-testgen-target-tky` directly from `Stage A` (2 stages), and `tsukuyomi` builds the statistics-enabled Command.
-4. Opt-in `passthru.fixedPointCheck` (`nix build .#tsukuyomi.fixedPointCheck`) builds `Stage B` from `Stage A` and `Stage C` from `Stage B` with identical paths, `--no-cache`, and `--release`, then compares both the emitted C11 and the executables byte for byte.
+1. Build the `.bc`-only runtime and bridge bundle and `hermetic-llvm 23.1.8`. `toolchain/package.nix` validates `seedWasm` with `wasm-tools validate` and runs the Command with upstream Wasmtime, mounting sources, materialized bridge files, and output separately.
+2. The guest runs `lang llvm emit --out-dir /out/units --triple <triple> --emit-link-args /out/link.args /src/cmd/tky`. The host assembles each emitted `.ll` unit in parallel with `llvm-as` and `llc -O0 -filetype=obj` (`-relocation-model=pic` on Linux), compiles `libtky_rt.bc` with `llc -O0`, and links `Stage A` directly with `ld.lld` (Linux) or `ld64.lld` (Darwin).
+3. By default, `nativeTools` builds a `-O0` bootstrap compiler from `Stage A`, builds release `bin/tky`, `bin/tkyx`, and `bin/fsl-testgen-target-tky` (`R2 + C2` ThinLTO), and `tsukuyomi` builds the WASI 0.2 Command `share/tsukuyomi/wasm/tky.wasm` and runs `tests/wasm_command_verify`.
+4. Opt-in `passthru.fixedPointCheck` (`nix build .#tsukuyomi.fixedPointCheck`) builds `Stage B` from `Stage A`, `Stage C` from `Stage B`, and `Stage D` from `Stage C` with `--no-cache --release`, emits `stageC.ll` / `stageD.ll` and `stageC.bc` / `stageD.bc` via `llvm-as`, and verifies byte-identical `.ll`, `.bc`, and `bin/tky`.
 
-## Reproduce the candidate
+## Reproduce the WASI Command
 
-Use compiler and sources from `d5837ecddda147cb75beb0deff1f0f2a28889e78`, the matching native bridges and Binaryen 133. Keep the checkout path stable because contract diagnostics can contain source paths. Set `TOOLS` to the checkout containing these verification scripts and `TKY_BIN` to the matching native compiler. Run in the source checkout. Omit `--release` to keep guest RC counters enabled.
+Run from `toolchain/` with `TKY_STD_DIR`, `TKY_LLVM_BIN_DIR`, `TKY_RT_INCLUDE_DIR`, `TKY_RT_LIB_PATH`, `TKY_LLVM_WASM_RT_BC`, `TKY_WASM_TOOLS`, `TKY_WASMTIME`, and `TKY_WASI_COMMAND_ADAPTER` configured (the Nix shell provides all of them):
 
 ```sh
 mkdir -p _build/wasm
-export TKY_STD_DIR="$PWD/std"
-TKY_WASM_OPT="$BINARYEN_133/bin/wasm-opt" "$TKY_BIN" build --no-cache --target wasm-cm --wasm-opt cmd/tky_wasm -o _build/wasm/candidate.wasm
-sha256sum _build/wasm/candidate.wasm
-TKY_VERIFY_WASM_PATH="$PWD/_build/wasm/candidate.wasm" \
+"$TKY_BIN" build --no-cache --release --target wasm-cm cmd/tky_wasm -o _build/wasm/tky.wasm
+sha256sum _build/wasm/tky.wasm
+zstd -19 -f _build/wasm/tky.wasm -o _build/wasm/tky.wasm.zst
+TKY_VERIFY_WASM_PATH="$PWD/_build/wasm/tky.wasm" \
 TKY_VERIFY_WASM_PROJECT="$PWD/examples/wasm_cm_demo/core_sync_app" \
-  "$TKY_BIN" test --no-sync --e2e "$TOOLS/toolchain/tests/wasm_command_verify"
+  "$TKY_BIN" test --no-sync --e2e "$PWD/tests/wasm_command_verify"
 ```
 
-Set `TKY_RT_INCLUDE_DIR` and `TKY_RT_LIB_PATH` to the runtime headers and archive before verification.
-Only the program Core passes through Binaryen. The prelude and adapter stay intact.
 The control must exit successfully and the injected leak must fail with `PERCEUS RC LEAK live_allocations=1`.
 
 ## Strict two-commit bridge
 
-Use exactly two source commits for additions, breaking changes, and removals in syntax, types, builtins, capabilities, `std/` APIs, and the `tky_rt` C ABI.
-Every commit must independently pass the two-stage self-host build and both fixed-point comparisons.
+Use exactly two source commits for additions, breaking changes, and removals in syntax, types, builtins, capabilities, `std/` APIs, and the `tky_rt` runtime ABI.
+Every commit must independently pass the cold two-stage self-host build and fixed-point comparison.
 The final source must contain no compatibility code for the old form.
-
-A single breaking commit can fail in either direction.
-The current seed cannot build the first compiler if the source already uses an unknown form.
-If the new compiler drops the old form while its own source still uses it, the next build fails.
 
 ### Commit 1 — Support both forms and promote the bridge seed
 
-1. Keep the compiler and `std/` sources in the old form so the current seed can build them.
+1. Keep the compiler and `std/` sources compatible with the current seed.
 2. Add temporary support for both forms in the affected parser, type checker, code generator, standard library, and runtime.
-3. Test both forms. Bootstrap this commit with the current seed. Require byte-identical Stage B/C C11 files and executables.
-4. Generate `tky.wasm` and [promote the bridge seed](#promote-a-seed) before starting commit 2.
+3. Verify the build from the current seed and run the Command verification suite.
+4. Compress `tky.wasm` to `tky.wasm.zst` (`zstd -19`, `< 25 MiB`) and [promote the bridge seed](#promote-a-seed) before starting commit 2.
 
 ### Commit 2 — Migrate all uses, remove the bridge, and promote the final seed
 
 1. Rewrite the compiler and `std/` sources to use the new form.
-2. In this same commit, delete the old syntax, API entries, runtime functions, and all temporary compatibility paths. Never defer removal.
-3. Build the new source with the bridge seed from commit 1. The resulting compiler accepts only the new form and rebuilds the same source.
-4. Require byte-identical Stage B/C C11 files and executables again. Check that no obsolete callers, declarations, aliases, exports, or fallback branches remain.
-5. Confirm that tests for the new form pass and that the old form is rejected or unavailable. Generate `tky.wasm` and [promote the final seed](#promote-a-seed).
-
-### Examples
-
-- **Syntax.** In commit 1, parse both spellings and lower them to the same representation. Keep the old spelling in compiler and library sources. After bridge promotion, change every use and delete the old parser branch in commit 2. Verify that the parser rejects the old spelling.
-- **`std/` API.** In commit 1, expose both function names and keep callers on the old name. After bridge promotion, migrate all calls and remove the old export and wrapper in commit 2. Check that the old name no longer resolves.
-- **`tky_rt` C ABI.** In commit 1, provide both C entry points and support both call conventions in code generation. Keep existing calls valid. After bridge promotion, switch all generated and handwritten calls in commit 2. Delete the old declaration, implementation, and adapter. Check the emitted C and runtime archive for obsolete symbols.
-
-In each example, promote the final seed only after commit 2 passes the fixed-point and removal checks.
+2. In this same commit, delete the old syntax, API entries, runtime functions, and all temporary compatibility paths.
+3. Build the new source with the bridge seed from commit 1.
+4. Compress `tky.wasm` to `tky.wasm.zst` (`zstd -19`, `< 25 MiB`), [promote the final seed](#promote-a-seed), and verify byte-identical Stage C/D `.ll`, `.bc`, and `bin/tky` fixed-point equality on the final pinned commit.
 
 ## Promote a seed
 
-Apply this procedure after each of the two commits. A seed promotion alone leaves the language version unchanged.
+Apply this procedure after each of the two commits.
 
 1. Record the full source commit H for this promotion.
-2. Build the candidate from H. Run the sample check above and regenerate the full compiler with the candidate. Verify the fixed point, successful C emission, and zero live allocations.
-3. Publish the verified bytes under a new immutable V. Record the distribution commit D. Verify both the versioned URL and the D-pinned mirror against the published manifest entry `versions[V].wasm.sri`.
-4. If either check fails, stop. Publish corrections under a new V. Never overwrite a published seed or pin `latest`.
-5. Update the local and Nix pins and [provenance](../docs/REFERENCES.md#wasm-bootstrap-seed) together. Check that both digests identify the same bytes. Repeat the cold builds and self-host checks before merging the promotion.
+2. Build `tky.wasm` from H, run `tests/wasm_command_verify`, and confirm zero live allocations.
+3. Publish the compressed `tky.wasm.zst` under a new immutable version V (`--set-latest false` while keeping earlier seeds intact). Record the distribution commit D.
+4. Verify both the versioned CDN URL and the D-pinned raw mirror independently with `nix store prefetch-file --json`.
+5. Update `toolchain/package.nix` (`urls`, `hash`, `rawWasmSha256`) and [provenance](../docs/REFERENCES.md#wasm-bootstrap-seed) together.

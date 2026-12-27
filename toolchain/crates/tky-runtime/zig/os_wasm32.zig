@@ -300,17 +300,30 @@ pub export fn tky_env_entries() callconv(.c) TkyVal {
 }
 
 pub export fn tky_sys_random_bytes(count: i64, out: *TkyOutcome) callconv(.c) TkyStatus {
-    const n: usize = if (count <= 0) 0 else (std.math.cast(usize, count) orelse return setIoErr(out, "random_bytes count overflow"));
-    const b = buffer.tky_mut_buf_new();
-    if (n > 0) {
-        buffer.tky_mut_buf_resize_zero(b, @intCast(n));
-        const ptr = buffer.tky_mut_buf_bytes_ptr(b).?;
-        if (wasi.random_get(ptr, n) != wasi.ERRNO_SUCCESS) {
-            rc.release(b);
-            return setIoErr(out, "wasi random_get failed");
-        }
+    if (count < 0) return setIoErr(out, "randomBytes count must be non-negative");
+    if (count == 0) {
+        const empty = collections.arrAlloc(abi.TKY_OBJ_ARRAY, 0);
+        out.value = abi.tkyObj(&empty.hdr);
+        return .ok;
     }
-    out.value = b;
+    if (count > 16 * 1024 * 1024) return setIoErr(out, "randomBytes count exceeds maximum allocation");
+    const n: usize = @intCast(count);
+    const raw_ptr = lc.wMalloc(n) orelse return setIoErr(out, "out of memory in randomBytes");
+    const raw: [*]u8 = @ptrCast(raw_ptr);
+    if (wasi.random_get(raw, n) != wasi.ERRNO_SUCCESS) {
+        @memset(raw[0..n], 0);
+        lc.wFree(raw_ptr);
+        return setIoErr(out, "wasi random_get failed");
+    }
+    const v = collections.arrAlloc(abi.TKY_OBJ_ARRAY, n);
+    const data = v.data.?;
+    for (0..n) |i| {
+        data[i] = abi.tkyInt(@intCast(raw[i]));
+    }
+    v.len = n;
+    @memset(raw[0..n], 0);
+    lc.wFree(raw_ptr);
+    out.value = abi.tkyObj(&v.hdr);
     return .ok;
 }
 

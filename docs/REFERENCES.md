@@ -158,24 +158,36 @@ Local patch (no upstream repository): `tsukuyomi-extensions.patch` under `automa
 | `swiftc`      | `Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)`, `swift-driver 1.148.6` (`arm64-apple-macosx28.0`) |
 | `java` (JNI)  | `Zulu 21.0.13.1` (`build 21.0.13.1+2-LTS`)                                                                              |
 | `kotlinc-jvm` | `2.5.0`                                                                                                                 |
-| `wasm-opt`    | `Binaryen version 129` (`nixpkgs` `048a61b1bf7f1d58f3103da0f7f4b2da8e5c261c`)                                           |
-| `wasm-tools`  | `1.249.0` (`nixpkgs` `048a61b1bf7f1d58f3103da0f7f4b2da8e5c261c`)                                                        |
-| `wasmtime`    | `45.0.2` (`nixpkgs` `048a61b1bf7f1d58f3103da0f7f4b2da8e5c261c`)                                                         |
-| `oxfmt`       | [0.83.0](https://www.npmjs.com/package/oxfmt/v/0.83.0) and tinypool 2.2.0 in [javascript.nix](../nix/javascript.nix)    |
-| `oxlint`      | [1.98.0](https://www.npmjs.com/package/oxlint/v/1.98.0) in [javascript.nix](../nix/javascript.nix)                      |
-| `fslc`        | `5.5.0` (`d67ffaa46386596b4d1677bb38313e7c00278aca`)                                                                    |
-| `fsl-testgen` | `0.2.1` (`0bd10f291fd66ce2c991782d1300385c7d4602fd`)                                                                    |
-| `ael`         | `0.2.0-unstable-2026-12-15` (`10cfab29b5205755a65902305bdf5f796fd5d5ac`)                                                |
-| `cargo`       | `1.97.1` (`c980f4866`, 2026-06-30)                                                                                      |
+| `hermetic-llvm` | `23.1.8` (`clang`-free `nix/packages/hermetic-llvm-noclang.nix` + `nix/packages/hermetic-llvm-sources.json`) |
+| `wasi-preview1-adapter` | `v50.0.1` (`nix/packages/wasi-preview1-adapter.nix`) |
+| `oxfmt` | [0.83.0](https://www.npmjs.com/package/oxfmt/v/0.83.0) and tinypool 2.2.0 in [javascript.nix](../nix/javascript.nix) |
+| `oxlint` | [1.98.0](https://www.npmjs.com/package/oxlint/v/1.98.0) in [javascript.nix](../nix/javascript.nix) |
+| `fslc` | `5.5.0` (`d67ffaa46386596b4d1677bb38313e7c00278aca`) |
+| `fsl-testgen` | `0.2.1` (`0bd10f291fd66ce2c991782d1300385c7d4602fd`) |
+| `ael` | `0.2.0-unstable-2026-12-15` (`10cfab29b5205755a65902305bdf5f796fd5d5ac`) |
+| `cargo` | `1.97.1` (`c980f4866`, 2026-06-30) |
 
 ## Wasm bootstrap seed
 
-The pending WASI Command `0.3.0-cm.1` uses compiler source `d5837ecddda147cb75beb0deff1f0f2a28889e78`.
-The statistics-enabled file is 25,592,768 bytes and has Nix SRI `sha256-hL+MDpkBA9RwnDotkQDc29Qh10ylOGc0tW+fViVH6ZU=`.
-The proposed mirror refers to the unpublished distribution candidate `327aff97f648bdc8f7e438c9e690a0a7075bfead`.
-At publication, compare that SHA with the actual distribution commit and update the mirror URL and this reference if the history changed.
-Fetch the versioned URL and the commit-pinned mirror independently and verify both against the published manifest and the SRI above before the cold build.
-See the [local input and reproduction instructions](../toolchain/BOOTSTRAP.md#seed-input) before publication.
+### Current pure-LLVM Command seed (`0.4.0-llvm.90a85128aaaa`)
+
+- Compiler source commit: `90a85128aaaa473cc9187046f4e584adbfebccab`.
+- Seed version V is [0.4.0-llvm.90a85128aaaa](https://tsukuyomi-wasm.totto2727.dev/v/0.4.0-llvm.90a85128aaaa/tky.wasm.zst).
+- Distribution commit D in [tsukuyomi-wasm](https://github.com/totto2727-org/tsukuyomi-wasm/commit/97b3585316418a7f955bcad2794f9de7421c19aa) is `97b3585316418a7f955bcad2794f9de7421c19aa`.
+- The [pinned mirror](https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/97b3585316418a7f955bcad2794f9de7421c19aa/public/v/0.4.0-llvm.90a85128aaaa/tky.wasm.zst) and versioned URL serve the same 4,006,257-byte `zstd -19` archive (`23,751,240` bytes raw WASI 0.2 Command, zero `wasm-opt`).
+- Compressed SHA-256: `d878dae888de6ba094f97cb65c431f960135e086f6753e49d81e454d503381e8`.
+- Nix SRI: `sha256-2Hja6Ijea6CU+Xy2XEMflgE14Ib2dT5J2B5FTVAzgeg=`.
+- Raw `.wasm` SHA-256: `cb86fe446d1c80e46fa6bc533d7b93dbf584495ab4f844b928924d31e8ed5de7`.
+
+### Bridge seed (`0.4.0-llvm-bridge.36223b8a0ef7`)
+
+- Compiler source commit: `36223b8a0ef74e61bb7a66f228722c62012b747b` (final pinned bridge commit `903849ed2d92570859cde722ddfe933fc873345f`).
+- Seed version V is [0.4.0-llvm-bridge.36223b8a0ef7](https://tsukuyomi-wasm.totto2727.dev/v/0.4.0-llvm-bridge.36223b8a0ef7/tky.wasm.zst).
+- Distribution commit D in [tsukuyomi-wasm](https://github.com/totto2727-org/tsukuyomi-wasm/commit/a0ab58e11fe32222f93179fc4df231b8710d93f4) is `a0ab58e11fe32222f93179fc4df231b8710d93f4`.
+- The [pinned mirror](https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/a0ab58e11fe32222f93179fc4df231b8710d93f4/public/v/0.4.0-llvm-bridge.36223b8a0ef7/tky.wasm.zst) and versioned URL serve the same 4,499,824-byte `zstd -19` archive (`26,666,023` bytes raw WASI 0.2 Command, zero `wasm-opt`).
+- Compressed SHA-256: `1abc8063c6b893e2804d4f2c415f89d8518bc259332a8a837747df51624c57b1`.
+- Nix SRI: `sha256-GryAY8a4k+KATU8sQV+J2FGLwlkzKoqDd0ffUWJMV7E=`.
+- Raw `.wasm` SHA-256: `f434be88efff446bf86ecae3ba388010fab71dab2dfa054e2b9c6a922afb302d`.
 
 ### Previous public Core seed
 
@@ -185,6 +197,5 @@ See the [local input and reproduction instructions](../toolchain/BOOTSTRAP.md#se
 - The [pinned mirror](https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/b7d6bc967bb91246967304e251c6c19e89a51e0c/public/v/0.3.0-seed.c67cf0f75a8d/tky.wasm) and the versioned URL serve the same 25,126,290-byte Core Wasm module.
 - SHA-256 is `93808fccdc0ce3cc9261941fc12053ab87b7695ceaf1e0b89517e11c6932c73b`.
 - Nix SRI is `sha256-k4CPzNwM48ySYZQfwSBTq4e3aVzq8eC4lRfhHGkyxzs=`.
-- The [distribution manifest](https://github.com/totto2727-org/tsukuyomi-wasm/blob/b7d6bc967bb91246967304e251c6c19e89a51e0c/public/manifest.json) records the optimizer for this seed as `binaryen-133 -Oz --always-inline-max-function-size=0 --flexible-inline-max-function-size=0 --one-caller-inline-max-function-size=0 --enable-simd --enable-tail-call --enable-bulk-memory --enable-sign-ext --enable-mutable-globals && binaryen-133 --enable-simd --enable-tail-call --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --reorder-functions-by-name`.
 
 Follow the [seed promotion procedure](../toolchain/BOOTSTRAP.md#promote-a-seed) for each new version.

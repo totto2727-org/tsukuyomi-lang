@@ -3,7 +3,7 @@
 ## Repository structure
 
 - `toolchain/cmd/`: CLI entrypoints (`toolchain/cmd/tky`, `toolchain/cmd/tkyx`, `toolchain/cmd/tky_wasm`).
-- `toolchain/compiler/`: Self-hosted `.tky` compiler packages (`pkg`, `syntax`, `types`, `mir`, `prove`, `docgen`, `codegen_c`, `codegen_wasm`, `wasm_cm`, `wasm_release`, `cache`, `check_lint`, `check_plugin`, `fmt`, `ide`, `tkyi`, `explain`, `lsp`, `tkyx`, `cli_driver`, `cf_deploy`, `db_cli`, `foreign_go`, `ui_plan`, `simd_opt`, `wasm_runner*`, `fsl_target`, `app_cli`).
+- `toolchain/compiler/`: Self-hosted `.tky` compiler packages (`pkg`, `syntax`, `types`, `mir`, `prove`, `docgen`, `codegen_llvm`, `codegen_llvm_rt`, `wasm_cm`, `wasm_glue`, `cache`, `check_lint`, `check_plugin`, `fmt`, `ide`, `tkyi`, `explain`, `lsp`, `tkyx`, `cli_driver`, `cf_deploy`, `db_cli`, `foreign_go`, `ui_plan`, `simd_opt`, `wasm_runner*`, `fsl_target`, `app_cli`).
 - `toolchain/crates/`: Native runtime and selective native bridges (`tky-runtime`, `tky-wasmtime-bridge`, `tky-compress-bridge`, `tky-sqlite-bridge`, `tky-tls-bridge`, `tky-clipboard-bridge`, `tky-ui-layout-bridge`, `tky-ui-offscreen-bridge`, `tky-unkernel-bridge`, optional `tky-ibex-bridge`).
 - `toolchain/bridges/`: Foreign C-ABI/host bridges (`swift`, `kotlin`, `go`) and `WRAPPER_CODEGEN_SPEC.md`.
 - `toolchain/std/`: Pure-`.tky` standard library packages with co-located `*.fsl`, tests, and `README.md` (plus `toolchain/std/sandbox_guest_driver/guest_sys.zig`, `toolchain/std/vscode/host_bridge.mjs`).
@@ -31,7 +31,7 @@ Run Nix and `scripts/dev.sh` from the repository root. Run compiler, Cargo and t
 - `nix run .#test-e2e-vm`: Isolated-VM defensive QA (`toolchain/qa/vm_qa` via `tky test --no-sync --e2e qa/vm_qa`); skips cleanly with exit `0` on non-VM hosts unless `TKY_REQUIRE_VM_QA=1` or Linux `TKY_DEV_ENV=vm`.
 - `nix run .#test-e2e-qa`: Extended host defensive QA (`toolchain/qa/host_qa` via `tky test --no-sync --e2e qa/host_qa`), separate from fast `nix run .#ci`.
 - `bash scripts/dev.sh check-ael test-compat` verifies AEL lock freshness and the slug validator. Run `ael lock` after `.ael/system.k` changes. Select `bash scripts/dev.sh check-compat` explicitly for generated compatibility docs.
-- `nix build .#tsukuyomi` / `nix build .#tsukuyomi.fixedPointCheck` / `bash scripts/dev.sh workspace-test`: [2-stage Wasm seed bootstrap](toolchain/BOOTSTRAP.md) (`seedWasm -> Stage A -> bin/tky` and `tky.wasm`), opt-in Stage B/C byte-identical fixed-point check, and the workspace verification suite (including `tky test --no-sync --e2e tests/rust_pragma_check`).
+- `nix build .#tsukuyomi` / `nix build .#tsukuyomi.fixedPointCheck` / `bash scripts/dev.sh workspace-test`: [2-stage Wasm seed bootstrap](toolchain/BOOTSTRAP.md) (`seedWasm -> Stage A -> bin/tky` and `tky.wasm`), opt-in Stage C/D byte-identical LLVM IR/bc and binary fixed-point check, and the workspace verification suite (including `tky test --no-sync --e2e tests/rust_pragma_check`).
 
 ## Core invariants
 
@@ -40,12 +40,12 @@ Run Nix and `scripts/dev.sh` from the repository root. Run compiler, Cargo and t
 - Keep pure signatures deterministic. Declare capabilities and errors on foreign operations and callbacks. Use persistent collections or `@mut.withLocalMut` only for scratch state whose captures and results contain no mutable or fiber-local state. Require `Mut` for externally observable mutation.
 - Expose partial operations through `Option`, `Result`, a typed error, or a proved precondition. Use `getOr` for an explicit default and `at` only with proven bounds. Keep trapping escape hatches under discouraged `unsafe*` names. The `no-unsafe-api` lint requires a local audit reason for any suppression.
 - Treat `withCapacity` as a reservation hint for mutable arrays, maps, sets and buffers. Negative hints and hints above 16,777,216 mean zero, and every new collection starts empty.
-- Link optional native bridges selectively only when imported; keep them out of `libtky_rt.a` and pure `tky.wasm`.
+- Link optional native bridges selectively only when imported; keep them out of `libtky_rt.bc` and pure `tky.wasm`.
 - Keep Perceus atomic RC leak-free (`live_allocations == 0`) across native targets, Wasmtime, and foreign bridges.
 - Keep `todo` release-gated: `TKY-TODO-001` warns in dev/check, traps at runtime in dev, and hard-fails `tky build --release` (native and Wasm).
 - Do not reintroduce `flow` syntax (`*_flow.tky`); model state machines in co-located `*.fsl` auto-synced by `tky prove` (`--no-sync` / `--check-sync` in CI).
 - Keep proof-guided MIR optimization (`toolchain/compiler/mir/pgo.tky`) fail-closed, Wasm split into `wasm-jspi` / `wasm-cm`, and linting/formatting unified under `tky check [--fix]`.
-- Do not use Python (`*.py` or `python3`) in builds, tests, verification, or helper scripts; optimize Wasm Commands inside `tky build --target wasm-cm --wasm-opt`. Only upstream tool definitions in `nix/packages/fsl.nix` and `nix/packages/fsl-testgen.nix` are exempt.
+- Do not use Python (`*.py` or `python3`) in builds, tests, verification, or helper scripts; Wasm optimization runs solely through LLVM (`opt`/`wasm-ld`) in `tky build --target wasm-cm --release` with zero `wasm-opt`/Binaryen dependency. Only upstream tool definitions in `nix/packages/fsl.nix` and `nix/packages/fsl-testgen.nix` are exempt.
 - Consolidate all tests and verification into standard test runners (`tky test` / `tky test --e2e` / `cargo test`); do not add standalone test or verification scripts (including `.py`, `.mjs`, `.sh`, or `.tkyx`) without prior approval.
 - Unify non-test helper, generator, and launch-orchestration scripts in `.tkyx`; do not use `.mjs` for helper scripts, and restrict `.sh` to minimal pre-bootstrap launch shims.
 - Keep normal tests VM-free and isolated-VM QA strictly inside `nix run .#test-e2e-vm`.

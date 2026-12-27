@@ -1149,7 +1149,7 @@ fn procCaptureWorker(
     var exp_buf: [32]u8 = undefined;
     const msg = std.fmt.bufPrint(&msg_buf, "fiber-{d}", .{id}) catch unreachable;
     const exp = std.fmt.bufPrint(&exp_buf, "fiber-{d}\n", .{id}) catch unreachable;
-    const prog = string.tky_str_from_cstr("/bin/echo");
+    const prog = string.tky_str_from_cstr("echo");
     const arg = string.tky_str_new(msg.ptr, msg.len);
     const args_list = rc.tky_list_new(1, @ptrCast(&arg));
     rc.release(arg);

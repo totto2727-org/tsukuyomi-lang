@@ -8,16 +8,16 @@ Nix supplies dependencies. Run the compiler in the checkout so its cache survive
 with-auth-proxy nix develop
 bash scripts/dev.sh dev
 (cd toolchain && tky check .)
-tky build --backend c examples/advanced_demo
+tky build examples/advanced_demo
 ```
 
 The shell puts `toolchain/_build/bin` on PATH. [dev-cli.sh](../scripts/dev-cli.sh) selects the initial compiler in this order.
 
 1. An explicit executable at `TKY_BOOTSTRAP_CLI`.
 2. The existing `toolchain/_build/bin/tky`, then an executable `TKY_BIN` or a `tky` on PATH.
-3. A local WASI Command at `TKY_COMMAND_SEED` or the pinned `seedWasm` built into `stageA` (`nix build --no-link --no-update-lock-file --print-out-paths ..#tsukuyomi.stageA` from `toolchain/`). Until publication, provide the [verified local Command](../toolchain/BOOTSTRAP.md#seed-input) or a native CLI. `toolchain/package.nix` validates the seed before Wasmtime emits C and Clang links `Stage A`.
+3. A local WASI Command at `TKY_COMMAND_SEED` or the pinned `seedWasm` built into `stageA` (`nix build --no-link --no-update-lock-file --print-out-paths ..#tsukuyomi.stageA` from `toolchain/`). `toolchain/package.nix` decompresses and verifies the `.wasm.zst` seed before Wasmtime emits LLVM IR units and `hermetic-llvm 23.1.8` (`llvm-as`, `llc`, `ld.lld` / `ld64.lld`) links `Stage A`.
 
-From `toolchain/`, the selected CLI runs `tky build --backend c cmd/tky`. The newly built CLI compiles `cmd/tkyx` and `cmd/fsl_testgen_target_tky`. All three use stable outputs under `toolchain/_build/dev/tools`. Only after all three succeed does the script replace the executables in `toolchain/_build/bin`. Run it again after source changes. Use one checkout per concurrent build.
+From `toolchain/`, the selected CLI runs `tky build cmd/tky`. The newly built CLI compiles `cmd/tkyx` and `cmd/fsl_testgen_target_tky`. All three use stable outputs under `toolchain/_build/dev/tools`. Only after all three succeed does the script replace the executables in `toolchain/_build/bin`. Run it again after source changes. Use one checkout per concurrent build.
 
 For a scoped check from the repository root, run `bash scripts/dev.sh packages toolchain/compiler/json toolchain/compiler/diag`. Pass repository-relative directories containing `tky.pkg`. This replaces only `toolchain/_build/bin/tky` and runs each package's check and tests from `toolchain/`.
 
@@ -31,7 +31,7 @@ TKY_CACHE_DIR="$fresh/compiler" TKYX_CACHE_DIR="$fresh/scripts" bash scripts/dev
 
 ## Distribution
 
-`nix build` produces the 2-stage release bundle (`seedWasm -> Stage A -> bin/tky` and `tky.wasm`). Run `nix build .#tsukuyomi.fixedPointCheck` explicitly to verify the opt-in Stage B/C byte-identical fixed point. The default, `tky` and `tkyx` flake apps run the distribution. Use the local executables for development. Reserve a full Nix release build for the distribution itself or an explicit compiler benchmark.
+`nix build` produces the 2-stage release bundle (`seedWasm -> Stage A -> bin/tky` and `tky.wasm`). Run `nix build .#tsukuyomi.fixedPointCheck` explicitly to verify the opt-in Stage C/D byte-identical LLVM IR, bitcode, and binary fixed point. The default, `tky` and `tkyx` flake apps run the distribution. Use the local executables for development. Reserve a full Nix release build for the distribution itself or an explicit compiler benchmark.
 
 ## Test selection
 
@@ -116,9 +116,9 @@ Check for the final seven-probe success message. A `SKIP` means the VM suite did
 
 ## Native artifacts and binding generation
 
-For native Linux builds the Nix sandbox, development shell and installed wrappers supply mold. Outside Nix, put `ld.mold` on `PATH` or set `CC="clang -fuse-ld=lld"`. A missing linker fails the build. Check the linked executable with `readelf -p .comment out` and look for the mold version. Darwin retains the system linker.
+Native and Wasm32 builds use `clang`-free `hermetic-llvm 23.1.8` (`ld.lld` on Linux, `ld64.lld` on Darwin, `wasm-ld` on Wasm32) with zero external `clang`, `mold`, or `wasm-opt`/Binaryen dependency. `--release` defaults to ThinLTO (`R2 + C2`); pass `--no-lto` for non-LTO `.o` release compilation.
 
-The dependency shells set the runtime, include and bridge paths from [bridges.nix](bridges.nix). To prepare those paths separately, run `nix build .#bridges --out-link toolchain/_build/bridges`. Nix can reuse each bridge derivation across worktrees. The workspace runners read the environment first and support the traditional link as a fallback.
+The dependency shells set the runtime, include and bridge paths from [bridges.nix](bridges.nix). To prepare those paths separately, run `nix build .#bridges --out-link toolchain/_build/bridges`. Nix distributes `.bc`-only runtime and bitcode-embedded bridge archives (`libtky_rt.bc`, `libtky_rt_wasm32.bc`, and Rust `.a` archives), expanded lazily on first non-LTO build via `llvm-ar xN` with a header-magic guard.
 
 ## Linking
 
@@ -130,7 +130,7 @@ native_libs ["native_helper.o", "librust_helper.a"]
 
 A bare filename resolves first in the package directory, then in the absolute directory named by `TKY_NATIVE_LIB_DIR`. Explicit relative paths resolve from the package. For project-specific generated adapters, pass `TKY_NATIVE_LIBS` as an ordered colon-separated list of absolute paths to objects and archives. The host linker receives them after the selected package libraries. `TKY_RT_LIB_PATH` names the runtime archive. The flake sets these paths and the runtime headers and Wasmtime CLI for you. TypeScript applications also use `libtky_ibex.a` in the native library directory.
 
-The CLI compiles Tsukuyomi code through C11. It rejects `c_sources` and missing link inputs. Build each external source in a host derivation and provide its object or archive. Foreign declarations that are unreachable from the program need no generated adapters. Changing the contents of a linked artifact invalidates output reuse even when its name stays the same. Package objects remain in the normal Tsukuyomi cache. Native builds for a different operating system fail before invoking a cross-linker. Wasm targets use the existing independent pipeline.
+The CLI compiles Tsukuyomi code directly through LLVM IR (`codegen_llvm` / `codegen_llvm_rt`). It rejects `c_sources` and missing link inputs. Build each external source in a host derivation and provide its object or archive. Foreign declarations that are unreachable from the program need no generated adapters. Changing the contents of a linked artifact invalidates output reuse even when its name stays the same. Package objects remain in the normal Tsukuyomi cache. Native builds for a different operating system fail cleanly. Wasm targets (`wasm-jspi`, `wasm-cm`) share the same LLVM IR pipeline via `wasm32-unknown-unknown` and `wasm-ld`.
 
 ## Demos
 

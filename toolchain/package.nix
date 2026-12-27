@@ -23,12 +23,12 @@
   seedWasm ? fetchurl {
     name = "tky-command.wasm.zst";
     urls = [
-      "https://tsukuyomi-wasm.totto2727.dev/v/0.4.0-llvm-bridge.36223b8a0ef7/tky.wasm.zst"
-      "https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/a0ab58e11fe32222f93179fc4df231b8710d93f4/public/v/0.4.0-llvm-bridge.36223b8a0ef7/tky.wasm.zst"
+      "https://tsukuyomi-wasm.totto2727.dev/v/0.4.0-llvm.90a85128aaaa/tky.wasm.zst"
+      "https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/97b3585316418a7f955bcad2794f9de7421c19aa/public/v/0.4.0-llvm.90a85128aaaa/tky.wasm.zst"
     ];
-    hash = "sha256-GryAY8a4k+KATU8sQV+J2FGLwlkzKoqDd0ffUWJMV7E=";
+    hash = "sha256-2Hja6Ijea6CU+Xy2XEMflgE14Ib2dT5J2B5FTVAzgeg=";
   },
-  rawWasmSha256 ? "f434be88efff446bf86ecae3ba388010fab71dab2dfa054e2b9c6a922afb302d",
+  rawWasmSha256 ? "cb86fe446d1c80e46fa6bc533d7b93dbf584495ab4f844b928924d31e8ed5de7",
 }:
 let
   seedUrls =
@@ -327,8 +327,8 @@ let
       "$stage_dir/stageC/tky" build --no-cache --release "$PWD/cmd/tky" -o "$stage_dir/stageD/tky"
       "$stage_dir/stageC/tky" lang llvm emit "$PWD/cmd/tky" "$stage_dir/stageC.ll"
       "$stage_dir/stageD/tky" lang llvm emit "$PWD/cmd/tky" "$stage_dir/stageD.ll"
-      "${hermeticLlvm}/bin/llvm-as" -o "$stage_dir/stageC.bc" "$stage_dir/stageC.ll"
-      "${hermeticLlvm}/bin/llvm-as" -o "$stage_dir/stageD.bc" "$stage_dir/stageD.ll"
+      "${hermeticLlvm}/bin/llvm-as" -o "$stage_dir/stageC.bc" < "$stage_dir/stageC.ll"
+      "${hermeticLlvm}/bin/llvm-as" -o "$stage_dir/stageD.bc" < "$stage_dir/stageD.ll"
       for suffix in .ll .bc /tky; do
         c="$stage_dir/stageC$suffix"
         d="$stage_dir/stageD$suffix"
