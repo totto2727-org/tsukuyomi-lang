@@ -1,0 +1,1518 @@
+-- Tier 2 interprocedural HOF / comparator / closure specialization (release mode).
+-- Specializes functions that pass closure parameters strictly to MCallClosure callees
+-- or other specializable function parameters, turning MCallClosure into MCallDirect.
+-- Zero-capture forwarding wrappers (from makeFnWrapperClosure) are unwrapped directly
+-- to their underlying function symbol.
+
+pub(all) type SpecTarget =
+  | SpecTargetDirect String
+  | SpecTargetClos String Int
+
+record SpecBinding {
+  paramIdx : Int,
+  target : SpecTarget
+}
+
+record SpecWorkItem {
+  baseSym : String,
+  specSym : String,
+  bindings : List SpecBinding
+}
+
+record ParamEdge {
+  calleeSym : String,
+  calleeParam : Int
+}
+
+record FnParamFacts {
+  allowed : MutableArray Bool,
+  reqArity : MutableArray Int,
+  edges : MutableArray (MutableArray ParamEdge)
+}
+
+record EligClos {
+  sym : String,
+  target : SpecTarget,
+  paramCount : Int,
+  captureCount : Int
+}
+
+fn emptyMirFnMc : Unit -> @mir.MirFn
+fn emptyMirFnMc () =
+  @mir.MirFn { symbol = "", paramCount = 0, localsCount = 0, body = [], retLocal = 0, simdLocalTys = [] }
+
+fn emptyMirClosMc : Unit -> @mir.MirClosureFn
+fn emptyMirClosMc () =
+  @mir.MirClosureFn { symbol = "", captureCount = 0, paramCount = 0, localsCount = 0, body = [], retLocal = 0, simdLocalTys = [] }
+
+fn emptyFastMetaMc : String -> @mir.MirFnFastMeta
+fn emptyFastMetaMc sym =
+  @mir.MirFnFastMeta {
+    fallible = false, needsCtx = true, symbol = sym, paramTys = [], retTy = @mir.MvVal,
+    localTys = [], invariantObjParams = [], borrowedParam = []
+  }
+
+fn emptySpecTarget : Unit -> SpecTarget
+fn emptySpecTarget () = SpecTargetDirect ""
+
+fn specTargetSym : SpecTarget -> String
+fn specTargetSym t =
+  match t with
+    | SpecTargetDirect s -> s
+    | SpecTargetClos s _ -> s
+
+fn specTargetCaps : SpecTarget -> Int
+fn specTargetCaps t =
+  match t with
+    | SpecTargetDirect _ -> 0
+    | SpecTargetClos _ c -> c
+
+-- ---- Indexing & Closure Eligibility ----
+
+fn indexFnsMc : List @mir.MirFn -> Int -> Int -> MutableMap String @mir.MirFn -> Unit with { Mut }
+fn indexFnsMc fns i n out =
+  if i < 0 || i >= n || i >= @list.len fns then ()
+  else
+    let f = @list.at fns i
+    let _ = @mutableMap.set out f.symbol f
+    indexFnsMc fns (i + 1) n out
+
+fn checkWrapperArgsMatch : List Int -> Int -> Int -> MutableMap String Int -> Bool with { Mut }
+fn checkWrapperArgsMatch args i n paramOfLocal =
+  if i < 0 || i >= n || i >= @list.len args then true
+  else
+    let k = @int.toString (@list.at args i)
+    if @mutableMap.getOr paramOfLocal k (-1) != i then false
+    else checkWrapperArgsMatch args (i + 1) n paramOfLocal
+
+fn matchForwardingWrapper : @mir.MirClosureFn -> MutableMap String @mir.MirFn -> (Bool, String) with { Mut }
+fn matchForwardingWrapper cfn fnMap =
+  if cfn.captureCount != 0 then (false, "")
+  else
+    let paramOfLocal = @mutableMap.new ()
+    let callSym = @mutableArray.new ()
+    let _ = @mutableArray.push callSym ""
+    let callDst = @ref.new (-1)
+    let callCount = @ref.new 0
+    let ok = @ref.new 1
+    let _ = matchWrapperStmts cfn.body 0 (@list.len cfn.body) cfn.paramCount paramOfLocal callSym callDst callCount ok
+    let sym = if @mutableArray.len callSym > 0 then @mutableArray.at callSym 0 else ""
+    if @ref.get ok == 0 || @ref.get callCount != 1 || @ref.get callDst != cfn.retLocal then (false, "")
+    else if not (@mutableMap.has fnMap sym) then (false, "")
+    else
+      let tgtFn = @mutableMap.getOr fnMap sym (emptyMirFnMc ())
+      if tgtFn.paramCount != cfn.paramCount then (false, "")
+      else (true, sym)
+
+fn matchWrapperStmts : List @mir.MirStmt -> Int -> Int -> Int -> MutableMap String Int -> MutableArray String -> Ref -> Ref -> Ref -> Unit with { Mut }
+fn matchWrapperStmts stmts i n paramCount paramOfLocal callSym callDst callCount ok =
+  if @ref.get ok == 0 || i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MSafepoint -> ()
+        | @mir.MRelease _ -> ()
+        | @mir.MAssignCopy dst (@mir.PParam idx) ->
+          if @ref.get callCount != 0 || idx < 0 || idx >= paramCount then @ref.set ok 0
+          else @mutableMap.set paramOfLocal (@int.toString dst) idx
+        | @mir.MCallDirect dst sym args envVar ->
+          if @ref.get callCount != 0 || @str.len envVar > 0 || @list.len args != paramCount then @ref.set ok 0
+          else if not (checkWrapperArgsMatch args 0 paramCount paramOfLocal) then @ref.set ok 0
+          else
+            let _ = if @mutableArray.len callSym > 0 then @mutableArray.setAt callSym 0 sym else ()
+            let _ = @ref.set callDst dst
+            @ref.set callCount 1
+        | _ -> @ref.set ok 0
+    matchWrapperStmts stmts (i + 1) n paramCount paramOfLocal callSym callDst callCount ok
+
+fn indexEligibleClosures : List @mir.MirClosureFn -> Int -> Int -> MutableMap String @mir.MirFn -> MutableMap String EligClos -> MutableMap String @mir.MirClosureFn -> Unit with { Mut }
+fn indexEligibleClosures cls i n fnMap out rawMap =
+  if i < 0 || i >= n || i >= @list.len cls then ()
+  else
+    let cfn = @list.at cls i
+    let _ = @mutableMap.set rawMap cfn.symbol cfn
+    let _ =
+      if not (stmtsMaySuspend cfn.body 0 (@list.len cfn.body)) then
+        let (isWrap, wrapSym) = matchForwardingWrapper cfn fnMap
+        if isWrap then
+          @mutableMap.set out cfn.symbol (EligClos {
+            sym = cfn.symbol,
+            target = SpecTargetDirect wrapSym,
+            paramCount = cfn.paramCount,
+            captureCount = 0
+          })
+        else
+          @mutableMap.set out cfn.symbol (EligClos {
+            sym = cfn.symbol,
+            target = SpecTargetClos (cfn.symbol ++ "_direct") cfn.captureCount,
+            paramCount = cfn.paramCount,
+            captureCount = cfn.captureCount
+          })
+      else ()
+    indexEligibleClosures cls (i + 1) n fnMap out rawMap
+
+-- ---- Strict Single-Def Parameter Alias & Escape Analysis ----
+
+fn bumpDefMc : MutableArray Int -> Int -> Unit with { Mut }
+fn bumpDefMc defs id =
+  if id >= 0 && id < @mutableArray.len defs then
+    @mutableArray.setAt defs id (@mutableArray.at defs id + 1)
+  else ()
+
+fn countDefsArmsMc : MutableArray Int -> List @mir.MirMatchArm -> Int -> Int -> Unit with { Mut }
+fn countDefsArmsMc defs arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = collectPatBinds defs a.binds 0 (@list.len a.binds)
+    let _ = countDefsStmtsMc defs a.body 0 (@list.len a.body)
+    countDefsArmsMc defs arms (i + 1) n
+
+fn countDefsCatchMc : MutableArray Int -> List @mir.MirCatchArm -> Int -> Int -> Unit with { Mut }
+fn countDefsCatchMc defs arms i n =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = if a.hasErrBind then bumpDefMc defs a.errBind else ()
+    let _ = collectFieldBinds defs a.fieldBinds 0 (@list.len a.fieldBinds)
+    let _ = countDefsStmtsMc defs a.body 0 (@list.len a.body)
+    countDefsCatchMc defs arms (i + 1) n
+
+fn countDefsStmtsMc : MutableArray Int -> List @mir.MirStmt -> Int -> Int -> Unit with { Mut }
+fn countDefsStmtsMc defs stmts i n =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MIf _ tb eb dst _ _ ->
+          let _ = bumpDefMc defs dst
+          let _ = countDefsStmtsMc defs tb 0 (@list.len tb)
+          countDefsStmtsMc defs eb 0 (@list.len eb)
+        | @mir.MMatch _ arms dst ->
+          let _ = bumpDefMc defs dst
+          countDefsArmsMc defs arms 0 (@list.len arms)
+        | @mir.MCatch tb _ el arms dst ->
+          let _ = bumpDefMc defs dst
+          let _ = bumpDefMc defs el
+          let _ = countDefsStmtsMc defs tb 0 (@list.len tb)
+          countDefsCatchMc defs arms 0 (@list.len arms)
+        | @mir.MWithLayerEnv _ _ _ body -> countDefsStmtsMc defs body 0 (@list.len body)
+        | @mir.MStripMinedLoop il _ _ _ _ body ->
+          let _ = bumpDefMc defs il
+          countDefsStmtsMc defs body 0 (@list.len body)
+        | _ -> bumpDefMc defs (simpleStmtDst s)
+    countDefsStmtsMc defs stmts (i + 1) n
+
+fn collectAliasesStmts : List @mir.MirStmt -> Int -> Int -> MutableArray Int -> MutableArray Int -> Ref -> Unit with { Mut }
+fn collectAliasesStmts stmts i n defs paramOf changed =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MAssignCopy dst (@mir.PParam pIdx) ->
+          if dst >= 0 && dst < @mutableArray.len defs && @mutableArray.at defs dst == 1 then
+            if dst < @mutableArray.len paramOf then
+              if @mutableArray.at paramOf dst < 0 then
+                let _ = @mutableArray.setAt paramOf dst pIdx
+                @ref.set changed 1
+              else ()
+            else ()
+          else ()
+        | @mir.MAssignCopy dst (@mir.PLocal src) ->
+          if dst >= 0 && dst < @mutableArray.len defs && @mutableArray.at defs dst == 1 &&
+            src >= 0 && src < @mutableArray.len paramOf then
+            let sp = @mutableArray.at paramOf src
+            if sp >= 0 then
+              if dst < @mutableArray.len paramOf then
+                if @mutableArray.at paramOf dst < 0 then
+                  let _ = @mutableArray.setAt paramOf dst sp
+                  @ref.set changed 1
+                else ()
+              else ()
+            else ()
+          else ()
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = collectAliasesStmts tb 0 (@list.len tb) defs paramOf changed
+          collectAliasesStmts eb 0 (@list.len eb) defs paramOf changed
+        | @mir.MMatch _ arms _ -> collectAliasesMatch arms 0 (@list.len arms) defs paramOf changed
+        | @mir.MCatch tb _ _ arms _ ->
+          let _ = collectAliasesStmts tb 0 (@list.len tb) defs paramOf changed
+          collectAliasesCatch arms 0 (@list.len arms) defs paramOf changed
+        | @mir.MWithLayerEnv _ _ _ body -> collectAliasesStmts body 0 (@list.len body) defs paramOf changed
+        | @mir.MStripMinedLoop _ _ _ _ _ body -> collectAliasesStmts body 0 (@list.len body) defs paramOf changed
+        | _ -> ()
+    collectAliasesStmts stmts (i + 1) n defs paramOf changed
+
+fn collectAliasesMatch : List @mir.MirMatchArm -> Int -> Int -> MutableArray Int -> MutableArray Int -> Ref -> Unit with { Mut }
+fn collectAliasesMatch arms i n defs paramOf changed =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = collectAliasesStmts a.body 0 (@list.len a.body) defs paramOf changed
+    collectAliasesMatch arms (i + 1) n defs paramOf changed
+
+fn collectAliasesCatch : List @mir.MirCatchArm -> Int -> Int -> MutableArray Int -> MutableArray Int -> Ref -> Unit with { Mut }
+fn collectAliasesCatch arms i n defs paramOf changed =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = collectAliasesStmts a.body 0 (@list.len a.body) defs paramOf changed
+    collectAliasesCatch arms (i + 1) n defs paramOf changed
+
+fn runAliasFixpoint : List @mir.MirStmt -> MutableArray Int -> MutableArray Int -> Int -> Unit with { Mut }
+fn runAliasFixpoint body defs paramOf left =
+  if left <= 0 then ()
+  else
+    let changed = @ref.new 0
+    let _ = collectAliasesStmts body 0 (@list.len body) defs paramOf changed
+    if @ref.get changed != 0 then runAliasFixpoint body defs paramOf (left - 1) else ()
+
+fn banIfParam : MutableArray Bool -> MutableArray Int -> Int -> Unit with { Mut }
+fn banIfParam allowed paramOf lid =
+  if lid >= 0 && lid < @mutableArray.len paramOf then
+    let p = @mutableArray.at paramOf lid
+    if p >= 0 && p < @mutableArray.len allowed then
+      @mutableArray.setAt allowed p false
+    else ()
+  else ()
+
+fn banListIfParam : MutableArray Bool -> MutableArray Int -> List Int -> Int -> Int -> Unit with { Mut }
+fn banListIfParam allowed paramOf xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = banIfParam allowed paramOf (@list.at xs i)
+    banListIfParam allowed paramOf xs (i + 1) n
+
+fn banSimpleStmtUses : MutableArray Bool -> MutableArray Int -> @mir.MirStmt -> Unit with { Mut }
+fn banSimpleStmtUses allowed paramOf s =
+  let bad = @mir_facts.initFalseArr (@mutableArray.len paramOf) (@mutableArray.new ())
+  let _ = markBadSimpleStmt bad s
+  banMarkedLocals allowed paramOf bad 0 (@mutableArray.len bad)
+
+fn banMarkedLocals : MutableArray Bool -> MutableArray Int -> MutableArray Bool -> Int -> Int -> Unit with { Mut }
+fn banMarkedLocals allowed paramOf bad i n =
+  if i < 0 || i >= n || i >= @mutableArray.len bad then ()
+  else
+    let _ = if @mutableArray.at bad i then banIfParam allowed paramOf i else ()
+    banMarkedLocals allowed paramOf bad (i + 1) n
+
+fn setReqArity : FnParamFacts -> Int -> Int -> Unit with { Mut }
+fn setReqArity facts pIdx arity =
+  if pIdx < 0 || pIdx >= @mutableArray.len facts.reqArity then ()
+  else
+    let prev = @mutableArray.at facts.reqArity pIdx
+    if prev < 0 then @mutableArray.setAt facts.reqArity pIdx arity
+    else if prev != arity && pIdx < @mutableArray.len facts.allowed then @mutableArray.setAt facts.allowed pIdx false
+    else ()
+
+fn addParamEdge : FnParamFacts -> Int -> String -> Int -> Unit with { Mut }
+fn addParamEdge facts pIdx calleeSym calleeParam =
+  if pIdx >= 0 && pIdx < @mutableArray.len facts.edges then
+    @mutableArray.push (@mutableArray.at facts.edges pIdx) (ParamEdge { calleeSym = calleeSym, calleeParam = calleeParam })
+  else ()
+
+fn analyzeUsesStmts : List @mir.MirStmt -> Int -> Int -> MutableArray Int -> FnParamFacts -> MutableMap String @mir.MirFn -> Unit with { Mut }
+fn analyzeUsesStmts stmts i n paramOf facts fnMap =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MRelease _ -> ()
+        | @mir.MAssignCopy dst (@mir.PParam pIdx) ->
+          if dst >= 0 && dst < @mutableArray.len paramOf && @mutableArray.at paramOf dst == pIdx then ()
+          else if pIdx >= 0 && pIdx < @mutableArray.len facts.allowed then @mutableArray.setAt facts.allowed pIdx false
+          else ()
+        | @mir.MAssignCopy dst (@mir.PLocal src) ->
+          if src >= 0 && src < @mutableArray.len paramOf then
+            let sp = @mutableArray.at paramOf src
+            if sp >= 0 then
+              if dst >= 0 && dst < @mutableArray.len paramOf && @mutableArray.at paramOf dst == sp then ()
+              else banIfParam facts.allowed paramOf src
+            else ()
+          else ()
+        | @mir.MCallClosure _ cl args envVar ->
+          let _ = banListIfParam facts.allowed paramOf args 0 (@list.len args)
+          if cl >= 0 && cl < @mutableArray.len paramOf then
+            let pIdx = @mutableArray.at paramOf cl
+            if pIdx >= 0 then
+              if @str.len envVar > 0 then
+                if pIdx < @mutableArray.len facts.allowed then @mutableArray.setAt facts.allowed pIdx false else ()
+              else setReqArity facts pIdx (@list.len args)
+            else ()
+          else ()
+        | @mir.MCallDirect _ sym args envVar ->
+          let okCallee = @str.len envVar == 0 && @mutableMap.has fnMap sym
+          let calleePc = if okCallee then (@mutableMap.getOr fnMap sym (emptyMirFnMc ())).paramCount else -1
+          analyzeDirectArgUses args 0 (@list.len args) paramOf facts okCallee sym calleePc
+        | @mir.MIf cond tb eb _ tv ev ->
+          let _ = banIfParam facts.allowed paramOf cond
+          let _ = banIfParam facts.allowed paramOf tv
+          let _ = banIfParam facts.allowed paramOf ev
+          let _ = analyzeUsesStmts tb 0 (@list.len tb) paramOf facts fnMap
+          analyzeUsesStmts eb 0 (@list.len eb) paramOf facts fnMap
+        | @mir.MMatch scrut arms _ ->
+          let _ = banIfParam facts.allowed paramOf scrut
+          analyzeUsesMatch arms 0 (@list.len arms) paramOf facts fnMap
+        | @mir.MCatch tb tv el arms _ ->
+          let _ = banIfParam facts.allowed paramOf tv
+          let _ = banIfParam facts.allowed paramOf el
+          let _ = analyzeUsesStmts tb 0 (@list.len tb) paramOf facts fnMap
+          analyzeUsesCatch arms 0 (@list.len arms) paramOf facts fnMap
+        | @mir.MWithLayerEnv _ _ ll body ->
+          let _ = banIfParam facts.allowed paramOf ll
+          analyzeUsesStmts body 0 (@list.len body) paramOf facts fnMap
+        | @mir.MStripMinedLoop il st en _ _ body ->
+          let _ = banIfParam facts.allowed paramOf il
+          let _ = banIfParam facts.allowed paramOf st
+          let _ = banIfParam facts.allowed paramOf en
+          analyzeUsesStmts body 0 (@list.len body) paramOf facts fnMap
+        | @mir.MBoxGet _ tgt _ -> banIfParam facts.allowed paramOf tgt
+        | @mir.MBoxTag _ tgt -> banIfParam facts.allowed paramOf tgt
+        | _ -> banSimpleStmtUses facts.allowed paramOf s
+    analyzeUsesStmts stmts (i + 1) n paramOf facts fnMap
+
+fn analyzeDirectArgUses : List Int -> Int -> Int -> MutableArray Int -> FnParamFacts -> Bool -> String -> Int -> Unit with { Mut }
+fn analyzeDirectArgUses args i n paramOf facts okCallee sym calleePc =
+  if i < 0 || i >= n || i >= @list.len args then ()
+  else
+    let a = @list.at args i
+    let _ =
+      if a >= 0 && a < @mutableArray.len paramOf then
+        let pIdx = @mutableArray.at paramOf a
+        if pIdx >= 0 then
+          if okCallee && n == calleePc && i < calleePc then addParamEdge facts pIdx sym i
+          else if pIdx < @mutableArray.len facts.allowed then @mutableArray.setAt facts.allowed pIdx false
+          else ()
+        else ()
+      else ()
+    analyzeDirectArgUses args (i + 1) n paramOf facts okCallee sym calleePc
+
+fn analyzeUsesMatch : List @mir.MirMatchArm -> Int -> Int -> MutableArray Int -> FnParamFacts -> MutableMap String @mir.MirFn -> Unit with { Mut }
+fn analyzeUsesMatch arms i n paramOf facts fnMap =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = banIfParam facts.allowed paramOf a.resultVal
+    let _ = analyzeUsesStmts a.body 0 (@list.len a.body) paramOf facts fnMap
+    analyzeUsesMatch arms (i + 1) n paramOf facts fnMap
+
+fn analyzeUsesCatch : List @mir.MirCatchArm -> Int -> Int -> MutableArray Int -> FnParamFacts -> MutableMap String @mir.MirFn -> Unit with { Mut }
+fn analyzeUsesCatch arms i n paramOf facts fnMap =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = banIfParam facts.allowed paramOf a.resultVal
+    let _ = if a.hasErrBind then banIfParam facts.allowed paramOf a.errBind else ()
+    let _ = analyzeUsesStmts a.body 0 (@list.len a.body) paramOf facts fnMap
+    analyzeUsesCatch arms (i + 1) n paramOf facts fnMap
+
+fn initParamEdgeArr : Int -> MutableArray (MutableArray ParamEdge) -> MutableArray (MutableArray ParamEdge) with { Mut }
+fn initParamEdgeArr n out =
+  if @mutableArray.len out >= n then out
+  else
+    let _ = @mutableArray.push out (@mutableArray.new ())
+    initParamEdgeArr n out
+
+fn analyzeSpecParams : @mir.MirFn -> MutableMap String @mir.MirFn -> (FnParamFacts, MutableArray Int) with { Mut }
+fn analyzeSpecParams f fnMap =
+  let defs = @mir_facts.initZeroArray f.localsCount (@mutableArray.new ())
+  let _ = countDefsStmtsMc defs f.body 0 (@list.len f.body)
+  let paramOf = @mir_facts.initFilledIntArray f.localsCount (-1) (@mutableArray.new ())
+  let _ = runAliasFixpoint f.body defs paramOf 4
+  let allowed = @mir_facts.arrInitBool f.paramCount true
+  let reqArity = @mir_facts.initFilledIntArray f.paramCount (-1) (@mutableArray.new ())
+  let edges = initParamEdgeArr f.paramCount (@mutableArray.new ())
+  let facts = FnParamFacts { allowed = allowed, reqArity = reqArity, edges = edges }
+  let _ = banIfParam facts.allowed paramOf f.retLocal
+  let _ = analyzeUsesStmts f.body 0 (@list.len f.body) paramOf facts fnMap
+  -- Require each allowed param to actually be used as a call or forwarded edge
+  let _ = pruneUnusedParams facts paramOf f.body 0 (@list.len f.body)
+  (facts, paramOf)
+
+fn markUsedParamCall : List @mir.MirStmt -> Int -> Int -> MutableArray Int -> MutableArray Bool -> Unit with { Mut }
+fn markUsedParamCall stmts i n paramOf used =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MCallClosure _ cl _ _ ->
+          if cl >= 0 && cl < @mutableArray.len paramOf then
+            let p = @mutableArray.at paramOf cl
+            if p >= 0 && p < @mutableArray.len used then @mutableArray.setAt used p true else ()
+          else ()
+        | @mir.MCallDirect _ _ args _ -> markUsedArgs args 0 (@list.len args) paramOf used
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = markUsedParamCall tb 0 (@list.len tb) paramOf used
+          markUsedParamCall eb 0 (@list.len eb) paramOf used
+        | @mir.MMatch _ arms _ -> markUsedMatch arms 0 (@list.len arms) paramOf used
+        | @mir.MCatch tb _ _ arms _ ->
+          let _ = markUsedParamCall tb 0 (@list.len tb) paramOf used
+          markUsedCatch arms 0 (@list.len arms) paramOf used
+        | @mir.MWithLayerEnv _ _ _ body -> markUsedParamCall body 0 (@list.len body) paramOf used
+        | @mir.MStripMinedLoop _ _ _ _ _ body -> markUsedParamCall body 0 (@list.len body) paramOf used
+        | _ -> ()
+    markUsedParamCall stmts (i + 1) n paramOf used
+
+fn markUsedArgs : List Int -> Int -> Int -> MutableArray Int -> MutableArray Bool -> Unit with { Mut }
+fn markUsedArgs args i n paramOf used =
+  if i < 0 || i >= n || i >= @list.len args then ()
+  else
+    let a = @list.at args i
+    let _ =
+      if a >= 0 && a < @mutableArray.len paramOf then
+        let p = @mutableArray.at paramOf a
+        if p >= 0 && p < @mutableArray.len used then @mutableArray.setAt used p true else ()
+      else ()
+    markUsedArgs args (i + 1) n paramOf used
+
+fn markUsedMatch : List @mir.MirMatchArm -> Int -> Int -> MutableArray Int -> MutableArray Bool -> Unit with { Mut }
+fn markUsedMatch arms i n paramOf used =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let b = (@list.at arms i).body
+    let _ = markUsedParamCall b 0 (@list.len b) paramOf used
+    markUsedMatch arms (i + 1) n paramOf used
+
+fn markUsedCatch : List @mir.MirCatchArm -> Int -> Int -> MutableArray Int -> MutableArray Bool -> Unit with { Mut }
+fn markUsedCatch arms i n paramOf used =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let b = (@list.at arms i).body
+    let _ = markUsedParamCall b 0 (@list.len b) paramOf used
+    markUsedCatch arms (i + 1) n paramOf used
+
+fn pruneUnusedLoop : MutableArray Bool -> MutableArray Bool -> Int -> Int -> Unit with { Mut }
+fn pruneUnusedLoop allowed used i n =
+  if i < 0 || i >= n || i >= @mutableArray.len allowed || i >= @mutableArray.len used then ()
+  else
+    let _ = if not (@mutableArray.at used i) then @mutableArray.setAt allowed i false else ()
+    pruneUnusedLoop allowed used (i + 1) n
+
+fn pruneUnusedParams : FnParamFacts -> MutableArray Int -> List @mir.MirStmt -> Int -> Int -> Unit with { Mut }
+fn pruneUnusedParams facts paramOf body _ _ =
+  let used = @mir_facts.arrInitBool (@mutableArray.len facts.allowed) false
+  let _ = markUsedParamCall body 0 (@list.len body) paramOf used
+  pruneUnusedLoop facts.allowed used 0 (@mutableArray.len facts.allowed)
+
+fn pruneFactsEdgesPass : List String -> Int -> Int -> MutableMap String FnParamFacts -> Ref -> Unit with { Mut }
+fn pruneFactsEdgesPass ks i n allFacts changed =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let sym = @list.at ks i
+    let dummy = FnParamFacts { allowed = @mutableArray.new (), reqArity = @mutableArray.new (), edges = @mutableArray.new () }
+    let facts = @mutableMap.getOr allFacts sym dummy
+    let _ = pruneOneFnEdges facts 0 (@mutableArray.len facts.allowed) allFacts changed
+    pruneFactsEdgesPass ks (i + 1) n allFacts changed
+
+fn pruneOneFnEdges : FnParamFacts -> Int -> Int -> MutableMap String FnParamFacts -> Ref -> Unit with { Mut }
+fn pruneOneFnEdges facts p n allFacts changed =
+  if p < 0 || p >= n || p >= @mutableArray.len facts.allowed || p >= @mutableArray.len facts.edges then ()
+  else
+    let _ =
+      if @mutableArray.at facts.allowed p then
+        let es = @mutableArray.at facts.edges p
+        checkEdgesLoop facts p es 0 (@mutableArray.len es) allFacts changed
+      else ()
+    pruneOneFnEdges facts (p + 1) n allFacts changed
+
+fn checkEdgesLoop : FnParamFacts -> Int -> MutableArray ParamEdge -> Int -> Int -> MutableMap String FnParamFacts -> Ref -> Unit with { Mut }
+fn checkEdgesLoop facts p es i n allFacts changed =
+  if i < 0 || i >= n || i >= @mutableArray.len es || p < 0 || p >= @mutableArray.len facts.allowed then ()
+  else if not (@mutableArray.at facts.allowed p) then ()
+  else
+    let e = @mutableArray.at es i
+    let dummy = FnParamFacts { allowed = @mutableArray.new (), reqArity = @mutableArray.new (), edges = @mutableArray.new () }
+    let _ =
+      if not (@mutableMap.has allFacts e.calleeSym) then
+        let _ = if p < @mutableArray.len facts.allowed then @mutableArray.setAt facts.allowed p false else ()
+        @ref.set changed 1
+      else
+        let cf = @mutableMap.getOr allFacts e.calleeSym dummy
+        let cp = e.calleeParam
+        if cp < 0 || cp >= @mutableArray.len cf.allowed || cp >= @mutableArray.len cf.reqArity || not (@mutableArray.at cf.allowed cp) then
+          let _ = if p < @mutableArray.len facts.allowed then @mutableArray.setAt facts.allowed p false else ()
+          @ref.set changed 1
+        else if p < @mutableArray.len facts.reqArity && cp < @mutableArray.len cf.reqArity then
+          let car = @mutableArray.at cf.reqArity cp
+          let par = @mutableArray.at facts.reqArity p
+          if car >= 0 then
+            if par < 0 then
+              let _ = @mutableArray.setAt facts.reqArity p car
+              @ref.set changed 1
+            else if par != car then
+              let _ = if p < @mutableArray.len facts.allowed then @mutableArray.setAt facts.allowed p false else ()
+              @ref.set changed 1
+            else ()
+          else ()
+        else ()
+    checkEdgesLoop facts p es (i + 1) n allFacts changed
+
+fn pruneFactsFixpoint : MutableMap String FnParamFacts -> Unit with { Mut }
+fn pruneFactsFixpoint allFacts =
+  let ks = @mutableMap.keys allFacts
+  let changed = @ref.new 0
+  let _ = pruneFactsEdgesPass ks 0 (@list.len ks) allFacts changed
+  if @ref.get changed != 0 then pruneFactsFixpoint allFacts else ()
+
+-- ---- Binding Helpers ----
+
+fn findBinding : List SpecBinding -> Int -> Int -> Int -> (Bool, SpecTarget)
+fn findBinding xs pIdx i n =
+  if i < 0 || i >= n || i >= @list.len xs then (false, emptySpecTarget ())
+  else
+    let b = @list.at xs i
+    if b.paramIdx == pIdx then (true, b.target)
+    else findBinding xs pIdx (i + 1) n
+
+fn insertBindingSorted : MutableArray SpecBinding -> Int -> Unit with { Mut }
+fn insertBindingSorted arr i =
+  if i <= 0 || i >= @mutableArray.len arr then ()
+  else
+    let prev = @mutableArray.at arr (i - 1)
+    let cur = @mutableArray.at arr i
+    if prev.paramIdx > cur.paramIdx then
+      let _ = @mutableArray.setAt arr (i - 1) cur
+      let _ = @mutableArray.setAt arr i prev
+      insertBindingSorted arr (i - 1)
+    else ()
+
+fn sortBindings : List SpecBinding -> List SpecBinding with { Mut }
+fn sortBindings xs =
+  let out = @mutableArray.new ()
+  sortBindingsLoop xs 0 (@list.len xs) out
+
+fn sortBindingsLoop : List SpecBinding -> Int -> Int -> MutableArray SpecBinding -> List SpecBinding with { Mut }
+fn sortBindingsLoop xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    let _ = insertBindingSorted out (@mutableArray.len out - 1)
+    sortBindingsLoop xs (i + 1) n out
+
+fn specKey : String -> List SpecBinding -> String with { Mut }
+fn specKey baseSym bindings =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf baseSym
+  let _ = @mutableBuffer.pushStr buf "|"
+  specKeyLoop bindings 0 (@list.len bindings) buf
+
+fn specKeyLoop : List SpecBinding -> Int -> Int -> MutableBuffer -> String with { Mut }
+fn specKeyLoop xs i n buf =
+  if i < 0 || i >= n || i >= @list.len xs then @mutableBuffer.toString buf
+  else
+    let b = @list.at xs i
+    let _ = if i > 0 then @mutableBuffer.pushStr buf "," else ()
+    let _ = @mutableBuffer.pushStr buf (@int.toString b.paramIdx ++ "=" ++ specTargetSym b.target)
+    specKeyLoop xs (i + 1) n buf
+
+-- ---- Worklist State ----
+
+record SpecCtx {
+  fnMap : MutableMap String @mir.MirFn,
+  rawClosMap : MutableMap String @mir.MirClosureFn,
+  eligClos : MutableMap String EligClos,
+  allFacts : MutableMap String FnParamFacts,
+  allParamOf : MutableMap String (MutableArray Int),
+  specMap : MutableMap String String,
+  perFnCount : MutableMap String Int,
+  queue : MutableArray SpecWorkItem,
+  seenDirect : MutableMap String Int,
+  directFns : MutableArray @mir.MirFn,
+  directArgTys : MutableMap String (MutableArray @mir.MirValTy),
+  specFns : MutableArray @mir.MirFn,
+  specCapArgTys : MutableMap String (MutableArray @mir.MirValTy),
+  specMetaSeeds : MutableMap String @mir.MirFnParamRetMeta,
+  baseFastFns : MutableMap String @mir.MirFnFastMeta,
+  baseParamRetMeta : MutableMap String @mir.MirFnParamRetMeta
+}
+
+fn ensureDirectSynthesized : SpecCtx -> SpecTarget -> Unit with { Mut }
+fn ensureDirectSynthesized ctx tgt =
+  match tgt with
+    | SpecTargetDirect _ -> ()
+    | SpecTargetClos dsym _ ->
+      if @mutableMap.has ctx.seenDirect dsym then ()
+      else
+        let csym = @str.sliceClamped dsym 0 (@str.len dsym - 7)
+        if @mutableMap.has ctx.rawClosMap csym then
+          let cfn = @mutableMap.getOr ctx.rawClosMap csym (emptyMirClosMc ())
+          synthesizeDirectFn cfn dsym ctx.seenDirect ctx.directFns
+        else ()
+
+fn getOrEnqueueSpec : SpecCtx -> String -> List SpecBinding -> String with { Mut }
+fn getOrEnqueueSpec ctx baseSym rawBindings =
+  let bindings = sortBindings rawBindings
+  if @list.len bindings == 0 then baseSym
+  else
+    let key = specKey baseSym bindings
+    if @mutableMap.has ctx.specMap key then
+      @mutableMap.getOr ctx.specMap key baseSym
+    else if @mutableArray.len ctx.queue >= 256 then baseSym
+    else
+      let curCnt = @mutableMap.getOr ctx.perFnCount baseSym 0
+      if curCnt >= 16 then baseSym
+      else
+        let specSym = baseSym ++ "_cl_" ++ @int.toString curCnt
+        let _ = @mutableMap.set ctx.perFnCount baseSym (curCnt + 1)
+        let _ = @mutableMap.set ctx.specMap key specSym
+        let _ = ensureBindingsDirects ctx bindings 0 (@list.len bindings)
+        let _ = @mutableArray.push ctx.queue (SpecWorkItem { baseSym = baseSym, specSym = specSym, bindings = bindings })
+        specSym
+
+fn ensureBindingsDirects : SpecCtx -> List SpecBinding -> Int -> Int -> Unit with { Mut }
+fn ensureBindingsDirects ctx bs i n =
+  if i < 0 || i >= n || i >= @list.len bs then ()
+  else
+    let _ = ensureDirectSynthesized ctx (@list.at bs i).target
+    ensureBindingsDirects ctx bs (i + 1) n
+
+-- ---- Caller Analysis & Rewriting ----
+
+record LocalClos {
+  elig : EligClos,
+  caps : List Int
+}
+
+fn emptyLocalClos : Unit -> LocalClos
+fn emptyLocalClos () =
+  LocalClos {
+    elig = EligClos { sym = "", target = emptySpecTarget (), paramCount = 0, captureCount = 0 },
+    caps = []
+  }
+
+fn collectCallerClosDefs : List @mir.MirStmt -> Int -> Int -> MutableArray Int -> MutableMap String EligClos -> MutableMap String LocalClos -> Unit with { Mut }
+fn collectCallerClosDefs stmts i n defs eligClos out =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MMakeClosure dst csym caps ->
+          if dst >= 0 && dst < @mutableArray.len defs && @mutableArray.at defs dst == 1 && @mutableMap.has eligClos csym then
+            let ec = @mutableMap.getOr eligClos csym (emptyLocalClos ()).elig
+            if @list.len caps == ec.captureCount then
+              @mutableMap.set out (@int.toString dst) (LocalClos { elig = ec, caps = caps })
+            else ()
+          else ()
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = collectCallerClosDefs tb 0 (@list.len tb) defs eligClos out
+          collectCallerClosDefs eb 0 (@list.len eb) defs eligClos out
+        | @mir.MMatch _ arms _ -> collectCallerClosMatch arms 0 (@list.len arms) defs eligClos out
+        | @mir.MCatch tb _ _ arms _ ->
+          let _ = collectCallerClosDefs tb 0 (@list.len tb) defs eligClos out
+          collectCallerClosCatch arms 0 (@list.len arms) defs eligClos out
+        | @mir.MWithLayerEnv _ _ _ body -> collectCallerClosDefs body 0 (@list.len body) defs eligClos out
+        | @mir.MStripMinedLoop _ _ _ _ _ body -> collectCallerClosDefs body 0 (@list.len body) defs eligClos out
+        | _ -> ()
+    collectCallerClosDefs stmts (i + 1) n defs eligClos out
+
+fn collectCallerClosMatch : List @mir.MirMatchArm -> Int -> Int -> MutableArray Int -> MutableMap String EligClos -> MutableMap String LocalClos -> Unit with { Mut }
+fn collectCallerClosMatch arms i n defs eligClos out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let b = (@list.at arms i).body
+    let _ = collectCallerClosDefs b 0 (@list.len b) defs eligClos out
+    collectCallerClosMatch arms (i + 1) n defs eligClos out
+
+fn collectCallerClosCatch : List @mir.MirCatchArm -> Int -> Int -> MutableArray Int -> MutableMap String EligClos -> MutableMap String LocalClos -> Unit with { Mut }
+fn collectCallerClosCatch arms i n defs eligClos out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let b = (@list.at arms i).body
+    let _ = collectCallerClosDefs b 0 (@list.len b) defs eligClos out
+    collectCallerClosCatch arms (i + 1) n defs eligClos out
+
+fn recordDirectCallArgTys : SpecCtx -> String -> List Int -> List @mir.MirValTy -> Unit with { Mut }
+fn recordDirectCallArgTys ctx dsym argLocals callerLocalTys =
+  let n = @list.len argLocals
+  let _ =
+    if not (@mutableMap.has ctx.directArgTys dsym) then
+      let arr = @mutableArray.new ()
+      let _ = padValTys arr n
+      @mutableMap.set ctx.directArgTys dsym arr
+    else ()
+  let arr = @mutableMap.getOr ctx.directArgTys dsym (@mutableArray.new ())
+  recordDirectCallArgTysLoop arr argLocals callerLocalTys 0 n
+
+fn recordDirectCallArgTysLoop : MutableArray @mir.MirValTy -> List Int -> List @mir.MirValTy -> Int -> Int -> Unit with { Mut }
+fn recordDirectCallArgTysLoop arr argLocals callerLocalTys i n =
+  if i < 0 || i >= n || i >= @mutableArray.len arr || i >= @list.len argLocals then ()
+  else
+    let lid = @list.at argLocals i
+    let vt = if lid >= 0 && lid < @list.len callerLocalTys then @list.at callerLocalTys lid else @mir.MvVal
+    let _ =
+      if vt != @mir.MvVal then
+        let prev = @mutableArray.at arr i
+        let next = if prev == @mir.MvVal then vt else if prev == vt then prev else @mir.MvVal
+        @mutableArray.setAt arr i next
+      else ()
+    recordDirectCallArgTysLoop arr argLocals callerLocalTys (i + 1) n
+
+fn buildRemapParamTable : Int -> List SpecBinding -> MutableArray Int with { Mut }
+fn buildRemapParamTable origParamCount bindings =
+  let tbl = @mir_facts.initFilledIntArray origParamCount (-1) (@mutableArray.new ())
+  let nextIdx = @ref.new 0
+  let _ = buildRemapParamLoop tbl bindings 0 origParamCount nextIdx
+  tbl
+
+fn buildRemapParamLoop : MutableArray Int -> List SpecBinding -> Int -> Int -> Ref -> Unit with { Mut }
+fn buildRemapParamLoop tbl bindings i n nextIdx =
+  if i < 0 || i >= n || i >= @mutableArray.len tbl then ()
+  else
+    let (isSpec, _) = findBinding bindings i 0 (@list.len bindings)
+    let _ =
+      if not isSpec then
+        let ni = @ref.get nextIdx
+        let _ = @mutableArray.setAt tbl i ni
+        @ref.set nextIdx (ni + 1)
+      else ()
+    buildRemapParamLoop tbl bindings (i + 1) n nextIdx
+
+fn countUnboundParams : Int -> List SpecBinding -> Int
+fn countUnboundParams origPc bindings =
+  origPc - @list.len bindings
+
+fn buildSpecCapLocals : List SpecBinding -> Int -> Int -> Int -> Ref -> MutableArray @mir.MirStmt -> MutableMap String (List Int) -> Unit with { Mut }
+fn buildSpecCapLocals bindings baseParamIdx i n nextLocal prefixStmts capLocalsByParam =
+  if i < 0 || i >= n || i >= @list.len bindings then ()
+  else
+    let b = @list.at bindings i
+    let capCnt = specTargetCaps b.target
+    let caps = @mutableArray.new ()
+    let _ = emitSpecCapLoads capCnt baseParamIdx 0 nextLocal prefixStmts caps
+    let _ = @mutableMap.set capLocalsByParam (@int.toString b.paramIdx) (@mutableArray.toList caps)
+    buildSpecCapLocals bindings (baseParamIdx + capCnt) (i + 1) n nextLocal prefixStmts capLocalsByParam
+
+fn emitSpecCapLoads : Int -> Int -> Int -> Ref -> MutableArray @mir.MirStmt -> MutableArray Int -> Unit with { Mut }
+fn emitSpecCapLoads capCnt baseParamIdx j nextLocal prefixStmts out =
+  if j < 0 || j >= capCnt then ()
+  else
+    let lid = @ref.get nextLocal
+    let _ = @ref.set nextLocal (lid + 1)
+    let _ = @mutableArray.push prefixStmts (@mir.MAssignCopy lid (@mir.PParam (baseParamIdx + j)))
+    let _ = @mutableArray.push out lid
+    emitSpecCapLoads capCnt baseParamIdx (j + 1) nextLocal prefixStmts out
+
+fn totalSpecCaps : List SpecBinding -> Int -> Int -> Int
+fn totalSpecCaps bs i n =
+  if i < 0 || i >= n || i >= @list.len bs then 0
+  else specTargetCaps (@list.at bs i).target + totalSpecCaps bs (i + 1) n
+
+fn rewriteDirectCallArgs : SpecCtx -> String -> List Int -> String -> MutableArray Int -> List SpecBinding -> MutableMap String (List Int) -> MutableMap String LocalClos -> List @mir.MirValTy -> (String, List Int, Bool) with { Mut }
+fn rewriteDirectCallArgs ctx calleeSym args envVar paramOf curBindings capLocalsByParam localClos callerLocalTys =
+  if @str.len envVar > 0 || not (@mutableMap.has ctx.allFacts calleeSym) then
+    (calleeSym, args, false)
+  else
+    let dummyFacts = FnParamFacts { allowed = @mutableArray.new (), reqArity = @mutableArray.new (), edges = @mutableArray.new () }
+    let facts = @mutableMap.getOr ctx.allFacts calleeSym dummyFacts
+    let newBindings = @mutableArray.new ()
+    let newArgs = @mutableArray.new ()
+    let extraCaps = @mutableArray.new ()
+    let anySpec = @ref.new 0
+    let _ = rewriteDirectArgsLoop ctx facts args 0 (@list.len args) paramOf curBindings capLocalsByParam localClos newBindings newArgs extraCaps anySpec
+    if @ref.get anySpec == 0 then (calleeSym, args, false)
+    else
+      let bs = @mutableArray.toList newBindings
+      let targetSym = getOrEnqueueSpec ctx calleeSym bs
+      let _ = appendInts newArgs (@mutableArray.toList extraCaps) 0 (@mutableArray.len extraCaps)
+      let _ = recordSpecCapArgTys ctx targetSym extraCaps callerLocalTys
+      (targetSym, @mutableArray.toList newArgs, true)
+
+fn recordSpecCapArgTys : SpecCtx -> String -> MutableArray Int -> List @mir.MirValTy -> Unit with { Mut }
+fn recordSpecCapArgTys ctx specSym extraCaps callerLocalTys =
+  let n = @mutableArray.len extraCaps
+  if n == 0 then ()
+  else
+    let _ =
+      if not (@mutableMap.has ctx.specCapArgTys specSym) then
+        let arr = @mutableArray.new ()
+        let _ = padValTys arr n
+        @mutableMap.set ctx.specCapArgTys specSym arr
+      else ()
+    let arr = @mutableMap.getOr ctx.specCapArgTys specSym (@mutableArray.new ())
+    recordSpecCapArgTysLoop arr extraCaps callerLocalTys 0 n
+
+fn recordSpecCapArgTysLoop : MutableArray @mir.MirValTy -> MutableArray Int -> List @mir.MirValTy -> Int -> Int -> Unit with { Mut }
+fn recordSpecCapArgTysLoop arr extraCaps callerLocalTys i n =
+  if i < 0 || i >= n || i >= @mutableArray.len arr || i >= @mutableArray.len extraCaps then ()
+  else
+    let lid = @mutableArray.at extraCaps i
+    let vt = if lid >= 0 && lid < @list.len callerLocalTys then @list.at callerLocalTys lid else @mir.MvVal
+    let _ =
+      if vt != @mir.MvVal then
+        let prev = @mutableArray.at arr i
+        let next = if prev == @mir.MvVal then vt else if prev == vt then prev else @mir.MvVal
+        @mutableArray.setAt arr i next
+      else ()
+    recordSpecCapArgTysLoop arr extraCaps callerLocalTys (i + 1) n
+
+fn rewriteDirectArgsLoop : SpecCtx -> FnParamFacts -> List Int -> Int -> Int -> MutableArray Int -> List SpecBinding -> MutableMap String (List Int) -> MutableMap String LocalClos -> MutableArray SpecBinding -> MutableArray Int -> MutableArray Int -> Ref -> Unit with { Mut }
+fn rewriteDirectArgsLoop ctx facts args i n paramOf curBindings capLocalsByParam localClos newBindings newArgs extraCaps anySpec =
+  if i < 0 || i >= n || i >= @list.len args then ()
+  else
+    let a = @list.at args i
+    let canSpecParam = i < @mutableArray.len facts.allowed && @mutableArray.at facts.allowed i
+    let pAlias = if a >= 0 && a < @mutableArray.len paramOf then @mutableArray.at paramOf a else -1
+    let (hasBound, boundTgt) = if pAlias >= 0 then findBinding curBindings pAlias 0 (@list.len curBindings) else (false, emptySpecTarget ())
+    let ak = @int.toString a
+    let reqA = if i < @mutableArray.len facts.reqArity then @mutableArray.at facts.reqArity i else -1
+    let _ =
+      if canSpecParam && hasBound then
+        let _ = @mutableArray.push newBindings (SpecBinding { paramIdx = i, target = boundTgt })
+        let clCaps = @mutableMap.getOr capLocalsByParam (@int.toString pAlias) []
+        let _ = appendInts extraCaps clCaps 0 (@list.len clCaps)
+        @ref.set anySpec 1
+      else if canSpecParam && @mutableMap.has localClos ak then
+        let lc = @mutableMap.getOr localClos ak (emptyLocalClos ())
+        if reqA < 0 || reqA == lc.elig.paramCount then
+          let _ = @mutableArray.push newBindings (SpecBinding { paramIdx = i, target = lc.elig.target })
+          let _ = appendInts extraCaps lc.caps 0 (@list.len lc.caps)
+          @ref.set anySpec 1
+        else @mutableArray.push newArgs a
+      else
+        @mutableArray.push newArgs a
+    rewriteDirectArgsLoop ctx facts args (i + 1) n paramOf curBindings capLocalsByParam localClos newBindings newArgs extraCaps anySpec
+
+fn rewriteBodyStmts : SpecCtx -> List @mir.MirStmt -> Int -> Int -> MutableArray Int -> MutableArray Int -> List SpecBinding -> MutableMap String (List Int) -> MutableMap String LocalClos -> List @mir.MirValTy -> Ref -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn rewriteBodyStmts ctx stmts i n paramRemap paramOf curBindings capLocalsByParam localClos callerLocalTys changed out =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MAssignCopy dst (@mir.PParam oldIdx) ->
+          if oldIdx >= 0 && oldIdx < @mutableArray.len paramRemap then
+            let ni = @mutableArray.at paramRemap oldIdx
+            if ni >= 0 then @mutableArray.push out (@mir.MAssignCopy dst (@mir.PParam ni))
+            else @mutableArray.push out (@mir.MConstUnit dst)
+          else @mutableArray.push out s
+        | @mir.MCallClosure dst cl args envVar ->
+          let pAlias = if cl >= 0 && cl < @mutableArray.len paramOf then @mutableArray.at paramOf cl else -1
+          let (hasBound, tgt) = if pAlias >= 0 then findBinding curBindings pAlias 0 (@list.len curBindings) else (false, emptySpecTarget ())
+          if hasBound && @str.len envVar == 0 then
+            let caps = @mutableMap.getOr capLocalsByParam (@int.toString pAlias) []
+            let callArgs = @mutableArray.new ()
+            let _ = appendInts callArgs caps 0 (@list.len caps)
+            let _ = appendInts callArgs args 0 (@list.len args)
+            let argList = @mutableArray.toList callArgs
+            let dsym = specTargetSym tgt
+            let _ =
+              match tgt with
+                | SpecTargetClos _ _ -> recordDirectCallArgTys ctx dsym argList callerLocalTys
+                | SpecTargetDirect _ -> ()
+            let _ = @mutableArray.push out (@mir.MCallDirect dst dsym argList "")
+            @ref.set changed 1
+          else @mutableArray.push out s
+        | @mir.MCallDirect dst sym args envVar ->
+          let (newSym, newArgs, didSpec) = rewriteDirectCallArgs ctx sym args envVar paramOf curBindings capLocalsByParam localClos callerLocalTys
+          let _ = if didSpec then @ref.set changed 1 else ()
+          @mutableArray.push out (@mir.MCallDirect dst newSym newArgs envVar)
+        | @mir.MIf cond tb eb dst tv ev ->
+          let tbOut = @mutableArray.new ()
+          let ebOut = @mutableArray.new ()
+          let _ = rewriteBodyStmts ctx tb 0 (@list.len tb) paramRemap paramOf curBindings capLocalsByParam localClos callerLocalTys changed tbOut
+          let _ = rewriteBodyStmts ctx eb 0 (@list.len eb) paramRemap paramOf curBindings capLocalsByParam localClos callerLocalTys changed ebOut
+          @mutableArray.push out (@mir.MIf cond (@mutableArray.toList tbOut) (@mutableArray.toList ebOut) dst tv ev)
+        | @mir.MMatch scrut arms dst ->
+          let armsOut = @mutableArray.new ()
+          let _ = rewriteBodyMatch ctx arms 0 (@list.len arms) paramRemap paramOf curBindings capLocalsByParam localClos callerLocalTys changed armsOut
+          @mutableArray.push out (@mir.MMatch scrut (@mutableArray.toList armsOut) dst)
+        | @mir.MCatch tb tv el arms dst ->
+          let tbOut = @mutableArray.new ()
+          let _ = rewriteBodyStmts ctx tb 0 (@list.len tb) paramRemap paramOf curBindings capLocalsByParam localClos callerLocalTys changed tbOut
+          let armsOut = @mutableArray.new ()
+          let _ = rewriteBodyCatch ctx arms 0 (@list.len arms) paramRemap paramOf curBindings capLocalsByParam localClos callerLocalTys changed armsOut
+          @mutableArray.push out (@mir.MCatch (@mutableArray.toList tbOut) tv el (@mutableArray.toList armsOut) dst)
+        | @mir.MWithLayerEnv en pe ll body ->
+          let bOut = @mutableArray.new ()
+          let _ = rewriteBodyStmts ctx body 0 (@list.len body) paramRemap paramOf curBindings capLocalsByParam localClos callerLocalTys changed bOut
+          @mutableArray.push out (@mir.MWithLayerEnv en pe ll (@mutableArray.toList bOut))
+        | @mir.MStripMinedLoop il sl el st ch body ->
+          let bOut = @mutableArray.new ()
+          let _ = rewriteBodyStmts ctx body 0 (@list.len body) paramRemap paramOf curBindings capLocalsByParam localClos callerLocalTys changed bOut
+          @mutableArray.push out (@mir.MStripMinedLoop il sl el st ch (@mutableArray.toList bOut))
+        | _ -> @mutableArray.push out s
+    rewriteBodyStmts ctx stmts (i + 1) n paramRemap paramOf curBindings capLocalsByParam localClos callerLocalTys changed out
+
+fn rewriteBodyMatch : SpecCtx -> List @mir.MirMatchArm -> Int -> Int -> MutableArray Int -> MutableArray Int -> List SpecBinding -> MutableMap String (List Int) -> MutableMap String LocalClos -> List @mir.MirValTy -> Ref -> MutableArray @mir.MirMatchArm -> Unit with { Mut }
+fn rewriteBodyMatch ctx arms i n paramRemap paramOf curBindings capLocalsByParam localClos callerLocalTys changed out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let bOut = @mutableArray.new ()
+    let _ = rewriteBodyStmts ctx a.body 0 (@list.len a.body) paramRemap paramOf curBindings capLocalsByParam localClos callerLocalTys changed bOut
+    let _ = @mutableArray.push out (@mir.MirMatchArm { cond = a.cond, binds = a.binds, body = @mutableArray.toList bOut, resultVal = a.resultVal })
+    rewriteBodyMatch ctx arms (i + 1) n paramRemap paramOf curBindings capLocalsByParam localClos callerLocalTys changed out
+
+fn rewriteBodyCatch : SpecCtx -> List @mir.MirCatchArm -> Int -> Int -> MutableArray Int -> MutableArray Int -> List SpecBinding -> MutableMap String (List Int) -> MutableMap String LocalClos -> List @mir.MirValTy -> Ref -> MutableArray @mir.MirCatchArm -> Unit with { Mut }
+fn rewriteBodyCatch ctx arms i n paramRemap paramOf curBindings capLocalsByParam localClos callerLocalTys changed out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let bOut = @mutableArray.new ()
+    let _ = rewriteBodyStmts ctx a.body 0 (@list.len a.body) paramRemap paramOf curBindings capLocalsByParam localClos callerLocalTys changed bOut
+    let _ = @mutableArray.push out (@mir.MirCatchArm {
+      hasTag = a.hasTag, errorTag = a.errorTag, hasErrBind = a.hasErrBind,
+      errBind = a.errBind, fieldBinds = a.fieldBinds, body = @mutableArray.toList bOut, resultVal = a.resultVal
+    })
+    rewriteBodyCatch ctx arms (i + 1) n paramRemap paramOf curBindings capLocalsByParam localClos callerLocalTys changed out
+
+fn markNonRelUses : List @mir.MirStmt -> Int -> Int -> MutableArray Bool -> Unit with { Mut }
+fn markNonRelUses stmts i n used =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MRelease _ -> ()
+        | @mir.MMakeClosure _ _ caps -> @mir_facts.lvMarkBoolList used caps 0
+        | @mir.MIf c tb eb _ tv ev ->
+          let _ = @mir_facts.arrSetBool used c true
+          let _ = @mir_facts.arrSetBool used tv true
+          let _ = @mir_facts.arrSetBool used ev true
+          let _ = markNonRelUses tb 0 (@list.len tb) used
+          markNonRelUses eb 0 (@list.len eb) used
+        | @mir.MMatch scr arms _ ->
+          let _ = @mir_facts.arrSetBool used scr true
+          markNonRelMatch arms 0 (@list.len arms) used
+        | @mir.MCatch tb tv el arms _ ->
+          let _ = @mir_facts.arrSetBool used tv true
+          let _ = @mir_facts.arrSetBool used el true
+          let _ = markNonRelUses tb 0 (@list.len tb) used
+          markNonRelCatch arms 0 (@list.len arms) used
+        | @mir.MWithLayerEnv _ _ ll body ->
+          let _ = @mir_facts.arrSetBool used ll true
+          markNonRelUses body 0 (@list.len body) used
+        | @mir.MStripMinedLoop il st en _ _ body ->
+          let _ = @mir_facts.arrSetBool used il true
+          let _ = @mir_facts.arrSetBool used st true
+          let _ = @mir_facts.arrSetBool used en true
+          markNonRelUses body 0 (@list.len body) used
+        | @mir.MBoxGet _ tgt _ -> @mir_facts.arrSetBool used tgt true
+        | @mir.MBoxTag _ tgt -> @mir_facts.arrSetBool used tgt true
+        | _ -> markBadSimpleStmt used s
+    markNonRelUses stmts (i + 1) n used
+
+fn markNonRelMatch : List @mir.MirMatchArm -> Int -> Int -> MutableArray Bool -> Unit with { Mut }
+fn markNonRelMatch arms i n used =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = @mir_facts.arrSetBool used a.resultVal true
+    let _ = markNonRelUses a.body 0 (@list.len a.body) used
+    markNonRelMatch arms (i + 1) n used
+
+fn markNonRelCatch : List @mir.MirCatchArm -> Int -> Int -> MutableArray Bool -> Unit with { Mut }
+fn markNonRelCatch arms i n used =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = @mir_facts.arrSetBool used a.resultVal true
+    let _ = markNonRelUses a.body 0 (@list.len a.body) used
+    markNonRelCatch arms (i + 1) n used
+
+fn dropDeadMakeClosures : List @mir.MirStmt -> Int -> Int -> MutableArray Bool -> MutableMap String LocalClos -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn dropDeadMakeClosures stmts i n used localClos out =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let s = @list.at stmts i
+    let _ =
+      match s with
+        | @mir.MMakeClosure dst _ _ ->
+          if @mutableMap.has localClos (@int.toString dst) && not (@mir_facts.arrGetBool used dst) then
+            @mutableArray.push out (@mir.MConstUnit dst)
+          else @mutableArray.push out s
+        | @mir.MIf cond tb eb dst tv ev ->
+          let tbOut = @mutableArray.new ()
+          let ebOut = @mutableArray.new ()
+          let _ = dropDeadMakeClosures tb 0 (@list.len tb) used localClos tbOut
+          let _ = dropDeadMakeClosures eb 0 (@list.len eb) used localClos ebOut
+          @mutableArray.push out (@mir.MIf cond (@mutableArray.toList tbOut) (@mutableArray.toList ebOut) dst tv ev)
+        | @mir.MMatch scrut arms dst ->
+          let armsOut = @mutableArray.new ()
+          let _ = dropDeadMatch arms 0 (@list.len arms) used localClos armsOut
+          @mutableArray.push out (@mir.MMatch scrut (@mutableArray.toList armsOut) dst)
+        | @mir.MCatch tb tv el arms dst ->
+          let tbOut = @mutableArray.new ()
+          let _ = dropDeadMakeClosures tb 0 (@list.len tb) used localClos tbOut
+          let armsOut = @mutableArray.new ()
+          let _ = dropDeadCatch arms 0 (@list.len arms) used localClos armsOut
+          @mutableArray.push out (@mir.MCatch (@mutableArray.toList tbOut) tv el (@mutableArray.toList armsOut) dst)
+        | @mir.MWithLayerEnv en pe ll body ->
+          let bOut = @mutableArray.new ()
+          let _ = dropDeadMakeClosures body 0 (@list.len body) used localClos bOut
+          @mutableArray.push out (@mir.MWithLayerEnv en pe ll (@mutableArray.toList bOut))
+        | @mir.MStripMinedLoop il sl el st ch body ->
+          let bOut = @mutableArray.new ()
+          let _ = dropDeadMakeClosures body 0 (@list.len body) used localClos bOut
+          @mutableArray.push out (@mir.MStripMinedLoop il sl el st ch (@mutableArray.toList bOut))
+        | _ -> @mutableArray.push out s
+    dropDeadMakeClosures stmts (i + 1) n used localClos out
+
+fn dropDeadMatch : List @mir.MirMatchArm -> Int -> Int -> MutableArray Bool -> MutableMap String LocalClos -> MutableArray @mir.MirMatchArm -> Unit with { Mut }
+fn dropDeadMatch arms i n used localClos out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let bOut = @mutableArray.new ()
+    let _ = dropDeadMakeClosures a.body 0 (@list.len a.body) used localClos bOut
+    let _ = @mutableArray.push out (@mir.MirMatchArm { cond = a.cond, binds = a.binds, body = @mutableArray.toList bOut, resultVal = a.resultVal })
+    dropDeadMatch arms (i + 1) n used localClos out
+
+fn dropDeadCatch : List @mir.MirCatchArm -> Int -> Int -> MutableArray Bool -> MutableMap String LocalClos -> MutableArray @mir.MirCatchArm -> Unit with { Mut }
+fn dropDeadCatch arms i n used localClos out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let bOut = @mutableArray.new ()
+    let _ = dropDeadMakeClosures a.body 0 (@list.len a.body) used localClos bOut
+    let _ = @mutableArray.push out (@mir.MirCatchArm {
+      hasTag = a.hasTag, errorTag = a.errorTag, hasErrBind = a.hasErrBind,
+      errBind = a.errBind, fieldBinds = a.fieldBinds, body = @mutableArray.toList bOut, resultVal = a.resultVal
+    })
+    dropDeadCatch arms (i + 1) n used localClos out
+
+-- ---- Seed Fast Meta for Specialized Functions & Direct Closures ----
+
+fn seedSpecFnMeta : SpecCtx -> @mir.MirFn -> String -> List SpecBinding -> Unit with { Mut }
+fn seedSpecFnMeta ctx baseFn specSym bindings =
+  let (hasMeta, fallible, origParams, retTy) =
+    if @mutableMap.has ctx.baseParamRetMeta baseFn.symbol then
+      let pr = @mutableMap.getOr ctx.baseParamRetMeta baseFn.symbol (@mir.MirFnParamRetMeta { fallible = false, paramTys = [], retTy = @mir.MvVal })
+      (true, pr.fallible, pr.paramTys, pr.retTy)
+    else if @mutableMap.has ctx.baseFastFns baseFn.symbol then
+      let fm = @mutableMap.getOr ctx.baseFastFns baseFn.symbol (emptyFastMetaMc baseFn.symbol)
+      (true, fm.fallible, fm.paramTys, fm.retTy)
+    else (false, false, [], @mir.MvVal)
+  if not hasMeta then ()
+  else
+    let newParams = @mutableArray.new ()
+    let _ = copyUnboundParamTys origParams bindings 0 baseFn.paramCount newParams
+    let capCount = totalSpecCaps bindings 0 (@list.len bindings)
+    let _ =
+      if capCount > 0 && @mutableMap.has ctx.specCapArgTys specSym then
+        let capArr = @mutableMap.getOr ctx.specCapArgTys specSym (@mutableArray.new ())
+        appendCapTysFromArr capArr 0 capCount newParams
+      else
+        padValTys newParams (countUnboundParams baseFn.paramCount bindings + capCount)
+    @mutableMap.set ctx.specMetaSeeds specSym (@mir.MirFnParamRetMeta {
+      fallible = fallible,
+      paramTys = @mutableArray.toList newParams,
+      retTy = retTy
+    })
+
+fn copyUnboundParamTys : List @mir.MirValTy -> List SpecBinding -> Int -> Int -> MutableArray @mir.MirValTy -> Unit with { Mut }
+fn copyUnboundParamTys pTys bindings i n out =
+  if i < 0 || i >= n then ()
+  else
+    let (isSpec, _) = findBinding bindings i 0 (@list.len bindings)
+    let _ =
+      if not isSpec then
+        let vt = if i < @list.len pTys then @list.at pTys i else @mir.MvVal
+        @mutableArray.push out vt
+      else ()
+    copyUnboundParamTys pTys bindings (i + 1) n out
+
+fn appendCapTysFromArr : MutableArray @mir.MirValTy -> Int -> Int -> MutableArray @mir.MirValTy -> Unit with { Mut }
+fn appendCapTysFromArr capArr i n out =
+  if i < 0 || i >= n then ()
+  else
+    let vt = if i < @mutableArray.len capArr then @mutableArray.at capArr i else @mir.MvVal
+    let _ = @mutableArray.push out vt
+    appendCapTysFromArr capArr (i + 1) n out
+
+fn numTyCodeMc : @mir.MirNumTy -> Int
+fn numTyCodeMc nt =
+  match nt with
+    | @mir.MnI8 -> 6
+    | @mir.MnI16 -> 7
+    | @mir.MnI32 -> 8
+    | @mir.MnI64 -> 1
+    | @mir.MnU8 -> 9
+    | @mir.MnU16 -> 10
+    | @mir.MnU32 -> 11
+    | @mir.MnU64 -> 12
+    | @mir.MnF32 -> 13
+    | @mir.MnF64 -> 14
+
+fn inferDirectCodeStmt : @mir.MirStmt -> MutableArray Int -> MutableArray Int -> Bool with { Mut }
+fn inferDirectCodeStmt s pCodes lCodes =
+  match s with
+    | @mir.MConstInt dst _ -> @mir_facts.updateTy lCodes dst 1
+    | @mir.MConstBool dst _ -> @mir_facts.updateTy lCodes dst 2
+    | @mir.MConstUnit dst -> @mir_facts.updateTy lCodes dst 3
+    | @mir.MConstStr dst _ -> @mir_facts.updateTy lCodes dst 4
+    | @mir.MConstNum dst nt _ -> @mir_facts.updateTy lCodes dst (numTyCodeMc nt)
+    | @mir.MAssignCopy dst (@mir.PParam pIdx) ->
+      let pc = @mir_facts.arrGetInt pCodes pIdx 0
+      let dc = @mir_facts.arrGetInt lCodes dst 0
+      let u1 = if pc != 0 && pc != 5 then @mir_facts.updateTy lCodes dst pc else false
+      let u2 = if dc != 0 && dc != 5 then @mir_facts.updateTy pCodes pIdx dc else false
+      u1 || u2
+    | @mir.MAssignCopy dst (@mir.PLocal src) ->
+      @mir_facts.propagateTyEq lCodes dst src
+    | @mir.MUnary dst op x ->
+      let c =
+        match op with
+          | @syn.OpNeg -> 1
+          | @syn.OpNot -> 2
+      @mir_facts.updateTy lCodes dst c || @mir_facts.updateTy lCodes x c
+    | @mir.MBinary dst op l r ->
+      let c0 = @mir_facts.updateTy lCodes dst (@mir_facts.binOpRetCode op)
+      let c1 =
+        match op with
+          | @syn.OpAdd -> @mir_facts.updateTy lCodes l 1 || @mir_facts.updateTy lCodes r 1
+          | @syn.OpSub -> @mir_facts.updateTy lCodes l 1 || @mir_facts.updateTy lCodes r 1
+          | @syn.OpMul -> @mir_facts.updateTy lCodes l 1 || @mir_facts.updateTy lCodes r 1
+          | @syn.OpDiv -> @mir_facts.updateTy lCodes l 1 || @mir_facts.updateTy lCodes r 1
+          | @syn.OpMod -> @mir_facts.updateTy lCodes l 1 || @mir_facts.updateTy lCodes r 1
+          | @syn.OpLt -> @mir_facts.updateTy lCodes l 1 || @mir_facts.updateTy lCodes r 1
+          | @syn.OpLe -> @mir_facts.updateTy lCodes l 1 || @mir_facts.updateTy lCodes r 1
+          | @syn.OpGt -> @mir_facts.updateTy lCodes l 1 || @mir_facts.updateTy lCodes r 1
+          | @syn.OpGe -> @mir_facts.updateTy lCodes l 1 || @mir_facts.updateTy lCodes r 1
+          | @syn.OpAnd -> @mir_facts.updateTy lCodes l 2 || @mir_facts.updateTy lCodes r 2
+          | @syn.OpOr -> @mir_facts.updateTy lCodes l 2 || @mir_facts.updateTy lCodes r 2
+          | @syn.OpConcat -> @mir_facts.updateTy lCodes l 4 || @mir_facts.updateTy lCodes r 4
+          | _ -> @mir_facts.propagateTyEq lCodes l r
+      c0 || c1
+    | @mir.MBinarySafe dst op l r ->
+      @mir_facts.updateTy lCodes dst (@mir_facts.binOpRetCode op) || @mir_facts.updateTy lCodes l 1 || @mir_facts.updateTy lCodes r 1
+    | @mir.MNumUnary dst nt op x ->
+      let ec = numTyCodeMc nt
+      let rc =
+        match op with
+          | @syn.OpNot -> 2
+          | _ -> ec
+      @mir_facts.updateTy lCodes dst rc || @mir_facts.updateTy lCodes x ec
+    | @mir.MNumBinary dst nt op l r ->
+      let ec = numTyCodeMc nt
+      let rc =
+        match op with
+          | @syn.OpEq -> 2
+          | @syn.OpNeq -> 2
+          | @syn.OpLt -> 2
+          | @syn.OpLe -> 2
+          | @syn.OpGt -> 2
+          | @syn.OpGe -> 2
+          | _ -> ec
+      @mir_facts.updateTy lCodes dst rc || @mir_facts.updateTy lCodes l ec || @mir_facts.updateTy lCodes r ec
+    | @mir.MNumCast dst srcNt dstNt x ->
+      @mir_facts.updateTy lCodes dst (numTyCodeMc dstNt) || @mir_facts.updateTy lCodes x (numTyCodeMc srcNt)
+    | @mir.MCallBuiltin dst name args _ -> @mir_facts.inferBuiltinStep lCodes dst name args
+    | @mir.MCallBuiltinUnchecked dst name args _ -> @mir_facts.inferBuiltinStep lCodes dst name args
+    | @mir.MBoxTag dst _ -> @mir_facts.updateTy lCodes dst 1
+    | @mir.MMakeList dst _ -> @mir_facts.updateTy lCodes dst 4
+    | @mir.MIf cond tb eb dst tv ev ->
+      let c0 = @mir_facts.updateTy lCodes cond 2
+      let c1 = inferDirectCodeStmts tb 0 (@list.len tb) pCodes lCodes false
+      let c2 = inferDirectCodeStmts eb 0 (@list.len eb) pCodes lCodes false
+      let t1 = @mir_facts.arrGetInt lCodes tv 0
+      let t2 = @mir_facts.arrGetInt lCodes ev 0
+      let c3 = if t1 != 0 && t1 == t2 then @mir_facts.updateTy lCodes dst t1 else false
+      c0 || c1 || c2 || c3
+    | _ -> false
+
+fn inferDirectCodeStmts : List @mir.MirStmt -> Int -> Int -> MutableArray Int -> MutableArray Int -> Bool -> Bool with { Mut }
+fn inferDirectCodeStmts stmts i n pCodes lCodes acc =
+  if i < 0 || i >= n || i >= @list.len stmts then acc
+  else
+    let ch = inferDirectCodeStmt (@list.at stmts i) pCodes lCodes
+    inferDirectCodeStmts stmts (i + 1) n pCodes lCodes (acc || ch)
+
+fn inferDirectCodeFixpoint : List @mir.MirStmt -> MutableArray Int -> MutableArray Int -> Int -> Unit with { Mut }
+fn inferDirectCodeFixpoint body pCodes lCodes itersLeft =
+  if itersLeft <= 0 then ()
+  else if inferDirectCodeStmts body 0 (@list.len body) pCodes lCodes false then
+    inferDirectCodeFixpoint body pCodes lCodes (itersLeft - 1)
+  else ()
+
+fn codesToValTysMc : MutableArray Int -> Int -> Int -> MutableArray @mir.MirValTy -> List @mir.MirValTy with { Mut }
+fn codesToValTysMc arr i n out =
+  if i < 0 || i >= n || i >= @mutableArray.len arr then @mutableArray.toList out
+  else
+    let c = @mutableArray.at arr i
+    let vt = if c == 0 || c == 5 then @mir.MvVal else @mir.mirCodeToValTy c
+    let _ = @mutableArray.push out vt
+    codesToValTysMc arr (i + 1) n out
+
+fn seedDirectParamCodesFromCallers : SpecCtx -> String -> MutableArray Int -> Unit with { Mut }
+fn seedDirectParamCodesFromCallers ctx sym pCodes =
+  if not (@mutableMap.has ctx.directArgTys sym) then ()
+  else
+    let arr = @mutableMap.getOr ctx.directArgTys sym (@mutableArray.new ())
+    seedDirectParamCodesLoop arr pCodes 0 (@mutableArray.len pCodes)
+
+fn seedDirectParamCodesLoop : MutableArray @mir.MirValTy -> MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn seedDirectParamCodesLoop arr pCodes i n =
+  if i < 0 || i >= n || i >= @mutableArray.len arr then ()
+  else
+    let vt = @mutableArray.at arr i
+    let _ = if vt != @mir.MvVal then @mir_facts.updateTy pCodes i (@mir.mirValTyToCode vt) else false
+    seedDirectParamCodesLoop arr pCodes (i + 1) n
+
+fn seedDirectFnMetas : SpecCtx -> List @mir.MirFn -> Int -> Int -> Unit with { Mut }
+fn seedDirectFnMetas ctx directFns i n =
+  if i < 0 || i >= n || i >= @list.len directFns then ()
+  else
+    let df = @list.at directFns i
+    let pCodes = @mir_facts.initZeroArray df.paramCount (@mutableArray.new ())
+    let lCodes = @mir_facts.initZeroArray df.localsCount (@mutableArray.new ())
+    let _ = seedDirectParamCodesFromCallers ctx df.symbol pCodes
+    let _ = inferDirectCodeFixpoint df.body pCodes lCodes 4
+    let pTys = codesToValTysMc pCodes 0 df.paramCount (@mutableArray.new ())
+    let rc = @mir_facts.arrGetInt lCodes df.retLocal 0
+    let retTy = if rc == 0 || rc == 5 then @mir.MvVal else @mir.mirCodeToValTy rc
+    let _ = @mutableMap.set ctx.specMetaSeeds df.symbol (@mir.MirFnParamRetMeta {
+      fallible = false,
+      paramTys = pTys,
+      retTy = retTy
+    })
+    seedDirectFnMetas ctx directFns (i + 1) n
+
+-- ---- Worklist Driver ----
+
+fn drainSpecQueue : SpecCtx -> Int -> Unit with { Mut }
+fn drainSpecQueue ctx qIdx =
+  if qIdx < 0 || qIdx >= @mutableArray.len ctx.queue then ()
+  else
+    let item = @mutableArray.at ctx.queue qIdx
+    let baseFn = @mutableMap.getOr ctx.fnMap item.baseSym (emptyMirFnMc ())
+    let paramOf = @mutableMap.getOr ctx.allParamOf item.baseSym (@mutableArray.new ())
+    let paramRemap = buildRemapParamTable baseFn.paramCount item.bindings
+    let nextLocal = @ref.new baseFn.localsCount
+    let prefixStmts = @mutableArray.new ()
+    let capLocalsByParam = @mutableMap.new ()
+    let unboundCount = countUnboundParams baseFn.paramCount item.bindings
+    let _ = buildSpecCapLocals item.bindings unboundCount 0 (@list.len item.bindings) nextLocal prefixStmts capLocalsByParam
+    let defs = @mir_facts.initZeroArray baseFn.localsCount (@mutableArray.new ())
+    let _ = countDefsStmtsMc defs baseFn.body 0 (@list.len baseFn.body)
+    let localClos = @mutableMap.new ()
+    let _ = collectCallerClosDefs baseFn.body 0 (@list.len baseFn.body) defs ctx.eligClos localClos
+    let baseLocalTys =
+      if @mutableMap.has ctx.baseFastFns baseFn.symbol then
+        (@mutableMap.getOr ctx.baseFastFns baseFn.symbol (emptyFastMetaMc baseFn.symbol)).localTys
+      else []
+    let changed = @ref.new 0
+    let bodyOut = @mutableArray.new ()
+    let _ = rewriteBodyStmts ctx baseFn.body 0 (@list.len baseFn.body) paramRemap paramOf item.bindings capLocalsByParam localClos baseLocalTys changed bodyOut
+    let used = @mir_facts.arrInitBool (@ref.get nextLocal) false
+    let _ = @mir_facts.arrSetBool used baseFn.retLocal true
+    let _ = markNonRelUses (@mutableArray.toList bodyOut) 0 (@mutableArray.len bodyOut) used
+    let cleanBody = @mutableArray.new ()
+    let _ = dropDeadMakeClosures (@mutableArray.toList bodyOut) 0 (@mutableArray.len bodyOut) used localClos cleanBody
+    let finalBody = @mutableArray.new ()
+    let _ = appendStmtsMc finalBody (@mutableArray.toList prefixStmts) 0 (@mutableArray.len prefixStmts)
+    let _ = appendStmtsMc finalBody (@mutableArray.toList cleanBody) 0 (@mutableArray.len cleanBody)
+    let specFn = @mir.MirFn {
+      symbol = item.specSym,
+      paramCount = unboundCount + totalSpecCaps item.bindings 0 (@list.len item.bindings),
+      localsCount = @ref.get nextLocal,
+      body = @mutableArray.toList finalBody,
+      retLocal = baseFn.retLocal,
+      simdLocalTys = baseFn.simdLocalTys
+    }
+    let _ = @mutableArray.push ctx.specFns specFn
+    let _ = seedSpecFnMeta ctx baseFn item.specSym item.bindings
+    drainSpecQueue ctx (qIdx + 1)
+
+fn appendStmtsMc : MutableArray @mir.MirStmt -> List @mir.MirStmt -> Int -> Int -> Unit with { Mut }
+fn appendStmtsMc out xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    appendStmtsMc out xs (i + 1) n
+
+fn copyFastMapMc : MutableMap String @mir.MirFnFastMeta -> List String -> Int -> Int -> MutableMap String @mir.MirFnFastMeta -> Unit with { Mut }
+fn copyFastMapMc src ks i n dst =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let _ = @mutableMap.set dst k (@mutableMap.getOr src k (emptyFastMetaMc k))
+    copyFastMapMc src ks (i + 1) n dst
+
+fn registerFastMetaList : List @mir.MirFnFastMeta -> Int -> Int -> MutableMap String @mir.MirFnFastMeta -> Unit with { Mut }
+fn registerFastMetaList xs i n dst =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let fm = @list.at xs i
+    let _ = @mutableMap.set dst fm.symbol fm
+    registerFastMetaList xs (i + 1) n dst
+
+fn stripAllFnsMc : List @mir.MirFn -> Int -> Int -> MutableArray @mir.MirFn -> List @mir.MirFn with { Mut }
+fn stripAllFnsMc xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (stripReleasesFn (@list.at xs i))
+    stripAllFnsMc xs (i + 1) n out
+
+fn seedModCallerMetas : SpecCtx -> List @mir.MirFn -> String -> Int -> Int -> Unit with { Mut }
+fn seedModCallerMetas ctx fns entryFn i n =
+  if i < 0 || i >= n || i >= @list.len fns then ()
+  else
+    let sym = (@list.at fns i).symbol
+    let _ =
+      if sym != entryFn && @mutableMap.has ctx.baseParamRetMeta sym then
+        let pr = @mutableMap.getOr ctx.baseParamRetMeta sym (@mir.MirFnParamRetMeta { fallible = false, paramTys = [], retTy = @mir.MvVal })
+        @mutableMap.set ctx.specMetaSeeds sym pr
+      else ()
+    seedModCallerMetas ctx fns entryFn (i + 1) n
+
+pub fn specializeClosuresAndHofs : @mir.MirProgram -> @mir.MirOptMeta -> MutableMap String @mir.MirFnParamRetMeta -> (@mir.MirProgram, @mir.MirOptMeta) with { Mut }
+pub fn specializeClosuresAndHofs prog meta paramRetMeta =
+  let fnMap = @mutableMap.new ()
+  let _ = indexFnsMc prog.functions 0 (@list.len prog.functions) fnMap
+  let rawClosMap = @mutableMap.new ()
+  let eligClos = @mutableMap.new ()
+  let _ = indexEligibleClosures prog.closures 0 (@list.len prog.closures) fnMap eligClos rawClosMap
+  if @mutableMap.len eligClos == 0 then (prog, meta)
+  else
+    let allFacts = @mutableMap.new ()
+    let allParamOf = @mutableMap.new ()
+    let _ = analyzeAllFnsMc prog.functions 0 (@list.len prog.functions) fnMap allFacts allParamOf
+    let _ = pruneFactsFixpoint allFacts
+    let ctx = SpecCtx {
+      fnMap = fnMap,
+      rawClosMap = rawClosMap,
+      eligClos = eligClos,
+      allFacts = allFacts,
+      allParamOf = allParamOf,
+      specMap = @mutableMap.new (),
+      perFnCount = @mutableMap.new (),
+      queue = @mutableArray.new (),
+      seenDirect = @mutableMap.new (),
+      directFns = @mutableArray.new (),
+      directArgTys = @mutableMap.new (),
+      specFns = @mutableArray.new (),
+      specCapArgTys = @mutableMap.new (),
+      specMetaSeeds = @mutableMap.new (),
+      baseFastFns = meta.fastFns,
+      baseParamRetMeta = paramRetMeta
+    }
+    let outFns = @mutableArray.new ()
+    let modIdx = @mutableArray.new ()
+    let modFns = @mutableArray.new ()
+    let _ = rewriteTopCallersMc ctx prog.functions 0 (@list.len prog.functions) outFns modIdx modFns
+    if @mutableArray.len ctx.queue == 0 then (prog, meta)
+    else
+      let _ = drainSpecQueue ctx 0
+      let directList = @mutableArray.toList ctx.directFns
+      let specList = @mutableArray.toList ctx.specFns
+      let _ = seedDirectFnMetas ctx directList 0 (@list.len directList)
+      let allNewRaw = @mutableArray.new ()
+      let _ = appendFns allNewRaw directList 0 (@list.len directList)
+      let _ = appendFns allNewRaw specList 0 (@list.len specList)
+      -- Strip MRelease BEFORE inlineSmallPureMir because inlineCountCostStmt rejects MRelease (cost 999).
+      let strippedBefore = stripAllFnsMc (@mutableArray.toList allNewRaw) 0 (@mutableArray.len allNewRaw) (@mutableArray.new ())
+      let miniForInline = @mir.MirProgram {
+        moduleName = prog.moduleName,
+        functions = strippedBefore,
+        closures = [],
+        foreignDecls = [],
+        tsForeignDecls = [],
+        swiftForeignDecls = [],
+        kotlinForeignDecls = [],
+        wasmForeignDecls = [],
+        exports = [],
+        cSources = [],
+        nativeLibs = [],
+        entryFn = ""
+      }
+      let inlinedNew = (@mir.inlineSmallPureMir miniForInline).functions
+      let refreshedNew = runPerceusSubset inlinedNew prog.moduleName
+      let refreshedMod =
+        if @mutableArray.len modFns > 0 then
+          let rm = runPerceusSubset (@mutableArray.toList modFns) prog.moduleName
+          let _ = writeBackPerceus outFns (@mutableArray.toList modIdx) rm 0 (@list.len rm)
+          rm
+        else []
+      let _ = appendFns outFns refreshedNew 0 (@list.len refreshedNew)
+      let _ = seedModCallerMetas ctx refreshedMod prog.entryFn 0 (@list.len refreshedMod)
+      let analyzeList = @mutableArray.new ()
+      let _ = appendFns analyzeList refreshedNew 0 (@list.len refreshedNew)
+      let _ = appendFns analyzeList refreshedMod 0 (@list.len refreshedMod)
+      let upstreamCopy = @mutableMap.new ()
+      let _ = copyFastMapMc meta.fastFns (@mutableMap.keys meta.fastFns) 0 (@list.len (@mutableMap.keys meta.fastFns)) upstreamCopy
+      let newMetas = @mir.analyzeFastFunctionsIncremental (@mutableArray.toList analyzeList) prog.entryFn ctx.specMetaSeeds upstreamCopy
+      let _ = registerFastMetaList newMetas 0 (@list.len newMetas) meta.fastFns
+      let prog2 = @mir.MirProgram {
+        moduleName = prog.moduleName,
+        functions = @mutableArray.toList outFns,
+        closures = prog.closures,
+        foreignDecls = prog.foreignDecls,
+        tsForeignDecls = prog.tsForeignDecls,
+        swiftForeignDecls = prog.swiftForeignDecls,
+        kotlinForeignDecls = prog.kotlinForeignDecls,
+        wasmForeignDecls = prog.wasmForeignDecls,
+        exports = prog.exports,
+        cSources = prog.cSources,
+        nativeLibs = prog.nativeLibs,
+        entryFn = prog.entryFn
+      }
+      (prog2, @mir.MirOptMeta { fastFns = meta.fastFns, escapeFns = meta.escapeFns })
+
+fn analyzeAllFnsMc : List @mir.MirFn -> Int -> Int -> MutableMap String @mir.MirFn -> MutableMap String FnParamFacts -> MutableMap String (MutableArray Int) -> Unit with { Mut }
+fn analyzeAllFnsMc fns i n fnMap allFacts allParamOf =
+  if i < 0 || i >= n || i >= @list.len fns then ()
+  else
+    let f = @list.at fns i
+    let (facts, pOf) = analyzeSpecParams f fnMap
+    let _ = @mutableMap.set allFacts f.symbol facts
+    let _ = @mutableMap.set allParamOf f.symbol pOf
+    analyzeAllFnsMc fns (i + 1) n fnMap allFacts allParamOf
+
+fn rewriteTopCallersMc : SpecCtx -> List @mir.MirFn -> Int -> Int -> MutableArray @mir.MirFn -> MutableArray Int -> MutableArray @mir.MirFn -> Unit with { Mut }
+fn rewriteTopCallersMc ctx fns i n outFns modIdx modFns =
+  if i < 0 || i >= n || i >= @list.len fns then ()
+  else
+    let f = @list.at fns i
+    let defs = @mir_facts.initZeroArray f.localsCount (@mutableArray.new ())
+    let _ = countDefsStmtsMc defs f.body 0 (@list.len f.body)
+    let localClos = @mutableMap.new ()
+    let _ = collectCallerClosDefs f.body 0 (@list.len f.body) defs ctx.eligClos localClos
+    if @mutableMap.len localClos == 0 then
+      let _ = @mutableArray.push outFns f
+      rewriteTopCallersMc ctx fns (i + 1) n outFns modIdx modFns
+    else
+      let callerLocalTys =
+        if @mutableMap.has ctx.baseFastFns f.symbol then
+          (@mutableMap.getOr ctx.baseFastFns f.symbol (emptyFastMetaMc f.symbol)).localTys
+        else []
+      let emptyParamOf = @mir_facts.initFilledIntArray f.localsCount (-1) (@mutableArray.new ())
+      let idRemap = @mir_facts.initZeroArray f.paramCount (@mutableArray.new ())
+      let _ = fillIdentityRemap idRemap 0 f.paramCount
+      let changed = @ref.new 0
+      let bodyOut = @mutableArray.new ()
+      let _ = rewriteBodyStmts ctx f.body 0 (@list.len f.body) idRemap emptyParamOf [] (@mutableMap.new ()) localClos callerLocalTys changed bodyOut
+      if @ref.get changed == 0 then
+        let _ = @mutableArray.push outFns f
+        rewriteTopCallersMc ctx fns (i + 1) n outFns modIdx modFns
+      else
+        let used = @mir_facts.arrInitBool f.localsCount false
+        let _ = @mir_facts.arrSetBool used f.retLocal true
+        let _ = markNonRelUses (@mutableArray.toList bodyOut) 0 (@mutableArray.len bodyOut) used
+        let cleanBody = @mutableArray.new ()
+        let _ = dropDeadMakeClosures (@mutableArray.toList bodyOut) 0 (@mutableArray.len bodyOut) used localClos cleanBody
+        let f2 = @mir.MirFn {
+          symbol = f.symbol,
+          paramCount = f.paramCount,
+          localsCount = f.localsCount,
+          body = @mutableArray.toList cleanBody,
+          retLocal = f.retLocal,
+          simdLocalTys = f.simdLocalTys
+        }
+        let _ = @mutableArray.push outFns f2
+        let _ = @mutableArray.push modIdx i
+        let _ = @mutableArray.push modFns (stripReleasesFn f2)
+        rewriteTopCallersMc ctx fns (i + 1) n outFns modIdx modFns
+
+fn fillIdentityRemap : MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn fillIdentityRemap arr i n =
+  if i < 0 || i >= n || i >= @mutableArray.len arr then ()
+  else
+    let _ = @mutableArray.setAt arr i i
+    fillIdentityRemap arr (i + 1) n

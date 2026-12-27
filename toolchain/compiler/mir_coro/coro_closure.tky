@@ -1,0 +1,256 @@
+-- Per-closure / per-call-site origin analysis for coroutine suspendability specialization.
+-- Fail-closed: unknown, escaping, parameter, capture, field-loaded, or >8-target locals
+-- fall back to the program-wide closure flags.
+
+pub(all) type ClosureOrigin =
+  | CoNone
+  | CoKnown (Array String)
+  | CoUnknown
+
+pub(all) record FnClosureOrigins {
+  byLocal : MutableArray ClosureOrigin
+}
+
+fn originCap : Unit -> Int
+fn originCap () = 8
+
+fn ensureOriginLen : FnClosureOrigins -> Int -> Unit with { Mut }
+fn ensureOriginLen orig id =
+  if id < 0 then ()
+  else
+    let cur = @mutableArray.len orig.byLocal
+    if id < cur then ()
+    else
+      let _ = @mutableArray.push orig.byLocal CoNone
+      ensureOriginLen orig id
+
+fn originAt : FnClosureOrigins -> Int -> ClosureOrigin with { Mut }
+fn originAt orig id =
+  if id < 0 || id >= @mutableArray.len orig.byLocal then CoNone
+  else @mutableArray.at orig.byLocal id
+
+fn mutArrHasStr : MutableArray String -> String -> Int -> Int -> Bool with { Mut }
+fn mutArrHasStr xs target i n =
+  if i < 0 || i >= n || i >= @mutableArray.len xs then false
+  else if @mutableArray.at xs i == target then true
+  else mutArrHasStr xs target (i + 1) n
+
+fn pushArrStrsUnique : Array String -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn pushArrStrsUnique xs i n out =
+  if i < 0 || i >= n || i >= @array.len xs then ()
+  else
+    let s = @array.at xs i
+    let _ = if not (mutArrHasStr out s 0 (@mutableArray.len out)) then @mutableArray.push out s else ()
+    pushArrStrsUnique xs (i + 1) n out
+
+fn arrStrsEqual : Array String -> Array String -> Int -> Int -> Bool
+fn arrStrsEqual a b i n =
+  if i < 0 || i >= n || i >= @array.len a || i >= @array.len b then true
+  else if @array.at a i != @array.at b i then false
+  else arrStrsEqual a b (i + 1) n
+
+fn originEq : ClosureOrigin -> ClosureOrigin -> Bool
+fn originEq a b =
+  match (a, b) with
+    | (CoNone, CoNone) -> true
+    | (CoUnknown, CoUnknown) -> true
+    | (CoKnown xs, CoKnown ys) ->
+      let nx = @array.len xs
+      if nx != @array.len ys then false else arrStrsEqual xs ys 0 nx
+    | _ -> false
+
+fn joinOrigin : ClosureOrigin -> ClosureOrigin -> ClosureOrigin with { Mut }
+fn joinOrigin a b =
+  match (a, b) with
+    | (CoNone, x) -> x
+    | (x, CoNone) -> x
+    | (CoUnknown, _) -> CoUnknown
+    | (_, CoUnknown) -> CoUnknown
+    | (CoKnown xs, CoKnown ys) ->
+      let out = @mutableArray.new ()
+      let _ = pushArrStrsUnique xs 0 (@array.len xs) out
+      let _ = pushArrStrsUnique ys 0 (@array.len ys) out
+      if @mutableArray.len out > originCap () then CoUnknown
+      else CoKnown (@mutableArray.toArray out)
+
+fn joinLocalOrigin : FnClosureOrigins -> Int -> ClosureOrigin -> Ref -> Unit with { Mut }
+fn joinLocalOrigin orig dst incoming changed =
+  if dst < 0 then ()
+  else
+    let _ = ensureOriginLen orig dst
+    if dst >= 0 && dst < @mutableArray.len orig.byLocal then
+      let prev = @mutableArray.at orig.byLocal dst
+      let next = joinOrigin prev incoming
+      if not (originEq prev next) then
+        let _ =
+          if dst < @mutableArray.len orig.byLocal then @mutableArray.setAt orig.byLocal dst next
+          else ()
+        @ref.set changed 1
+      else ()
+    else ()
+
+fn mkSingleOrigin : String -> ClosureOrigin with { Mut }
+fn mkSingleOrigin sym =
+  let out = @mutableArray.new ()
+  let _ = @mutableArray.push out sym
+  CoKnown (@mutableArray.toArray out)
+
+fn markPatBindsUnknown : FnClosureOrigins -> List @mir.MirPatBind -> Int -> Int -> Ref -> Unit with { Mut }
+fn markPatBindsUnknown orig binds i n changed =
+  if i < 0 || i >= n || i >= @list.len binds then ()
+  else
+    let b = @list.at binds i
+    let _ = joinLocalOrigin orig b.local CoUnknown changed
+    markPatBindsUnknown orig binds (i + 1) n changed
+
+fn markFieldBindsUnknown : FnClosureOrigins -> List @mir.MirFieldBind -> Int -> Int -> Ref -> Unit with { Mut }
+fn markFieldBindsUnknown orig binds i n changed =
+  if i < 0 || i >= n || i >= @list.len binds then ()
+  else
+    let b = @list.at binds i
+    let _ = joinLocalOrigin orig b.local CoUnknown changed
+    markFieldBindsUnknown orig binds (i + 1) n changed
+
+fn scanOriginStmt : FnClosureOrigins -> @mir.MirStmt -> Ref -> Unit with { Mut }
+fn scanOriginStmt orig stmt changed =
+  match stmt with
+    | @mir.MMakeClosure dst sym _ ->
+      joinLocalOrigin orig dst (mkSingleOrigin sym) changed
+    | @mir.MAssignCopy dst src ->
+      match src with
+        | @mir.PLocal s -> joinLocalOrigin orig dst (originAt orig s) changed
+        | @mir.PParam _ -> joinLocalOrigin orig dst CoUnknown changed
+        | @mir.PCapture _ -> joinLocalOrigin orig dst CoUnknown changed
+    | @mir.MCallDirect dst _ _ _ -> joinLocalOrigin orig dst CoUnknown changed
+    | @mir.MCallClosure dst _ _ _ -> joinLocalOrigin orig dst CoUnknown changed
+    | @mir.MCallBuiltin dst _ _ _ -> joinLocalOrigin orig dst CoUnknown changed
+    | @mir.MCallBuiltinUnchecked dst _ _ _ -> joinLocalOrigin orig dst CoUnknown changed
+    | @mir.MCallForeign dst _ _ _ -> joinLocalOrigin orig dst CoUnknown changed
+    | @mir.MCallForeignTs dst _ _ _ _ -> joinLocalOrigin orig dst CoUnknown changed
+    | @mir.MCallForeignSwift dst _ _ _ _ -> joinLocalOrigin orig dst CoUnknown changed
+    | @mir.MCallForeignKotlin dst _ _ _ _ -> joinLocalOrigin orig dst CoUnknown changed
+    | @mir.MCallForeignWasm dst _ _ _ -> joinLocalOrigin orig dst CoUnknown changed
+    | @mir.MBoxGet dst _ _ -> joinLocalOrigin orig dst CoUnknown changed
+    | @mir.MCapGetOp dst _ _ _ -> joinLocalOrigin orig dst CoUnknown changed
+    | @mir.MMakeLayerSingle dst _ _ -> joinLocalOrigin orig dst CoUnknown changed
+    | @mir.MMakeLayerEffect dst _ _ -> joinLocalOrigin orig dst CoUnknown changed
+    | @mir.MMakeLayerScoped dst _ _ _ _ -> joinLocalOrigin orig dst CoUnknown changed
+    | @mir.MIf _ tb eb dst tv ev ->
+      let _ = scanOriginStmts orig tb 0 (@list.len tb) changed
+      let _ = scanOriginStmts orig eb 0 (@list.len eb) changed
+      let _ = joinLocalOrigin orig dst (originAt orig tv) changed
+      joinLocalOrigin orig dst (originAt orig ev) changed
+    | @mir.MMatch _ arms dst ->
+      scanOriginMatchArms orig arms dst 0 (@list.len arms) changed
+    | @mir.MCatch tb tv errLocal arms dst ->
+      let _ = scanOriginStmts orig tb 0 (@list.len tb) changed
+      let _ = joinLocalOrigin orig dst (originAt orig tv) changed
+      let _ = joinLocalOrigin orig errLocal CoUnknown changed
+      scanOriginCatchArms orig arms dst 0 (@list.len arms) changed
+    | @mir.MWithLayerEnv _ _ _ body ->
+      scanOriginStmts orig body 0 (@list.len body) changed
+    | @mir.MStripMinedLoop _ _ _ _ _ body ->
+      scanOriginStmts orig body 0 (@list.len body) changed
+    | _ -> ()
+
+fn scanOriginStmts : FnClosureOrigins -> List @mir.MirStmt -> Int -> Int -> Ref -> Unit with { Mut }
+fn scanOriginStmts orig stmts i n changed =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let _ = scanOriginStmt orig (@list.at stmts i) changed
+    scanOriginStmts orig stmts (i + 1) n changed
+
+fn scanOriginMatchArms : FnClosureOrigins -> List @mir.MirMatchArm -> Int -> Int -> Int -> Ref -> Unit with { Mut }
+fn scanOriginMatchArms orig arms dst i n changed =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = markPatBindsUnknown orig a.binds 0 (@list.len a.binds) changed
+    let _ = scanOriginStmts orig a.body 0 (@list.len a.body) changed
+    let _ = joinLocalOrigin orig dst (originAt orig a.resultVal) changed
+    scanOriginMatchArms orig arms dst (i + 1) n changed
+
+fn scanOriginCatchArms : FnClosureOrigins -> List @mir.MirCatchArm -> Int -> Int -> Int -> Ref -> Unit with { Mut }
+fn scanOriginCatchArms orig arms dst i n changed =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let a = @list.at arms i
+    let _ = if a.hasErrBind then joinLocalOrigin orig a.errBind CoUnknown changed else ()
+    let _ = markFieldBindsUnknown orig a.fieldBinds 0 (@list.len a.fieldBinds) changed
+    let _ = scanOriginStmts orig a.body 0 (@list.len a.body) changed
+    let _ = joinLocalOrigin orig dst (originAt orig a.resultVal) changed
+    scanOriginCatchArms orig arms dst (i + 1) n changed
+
+fn runOriginFixpoint : FnClosureOrigins -> List @mir.MirStmt -> Int -> Unit with { Mut }
+fn runOriginFixpoint orig body itersLeft =
+  if itersLeft <= 0 then ()
+  else
+    let changed = @ref.new 0
+    let _ = scanOriginStmts orig body 0 (@list.len body) changed
+    if @ref.get changed != 0 then runOriginFixpoint orig body (itersLeft - 1) else ()
+
+pub fn emptyClosureOrigins : Unit -> FnClosureOrigins with { Mut }
+pub fn emptyClosureOrigins () =
+  FnClosureOrigins { byLocal = @mutableArray.new () }
+
+pub fn analyzeFnClosureOrigins : Int -> List @mir.MirStmt -> FnClosureOrigins with { Mut }
+pub fn analyzeFnClosureOrigins localsCount body =
+  let orig = FnClosureOrigins { byLocal = @mutableArray.new () }
+  let _ = if localsCount > 0 then ensureOriginLen orig (localsCount - 1) else ()
+  let _ = runOriginFixpoint orig body 4
+  orig
+
+fn symsStatus : Array String -> CoroAnalysis -> Int -> Int -> Bool -> Bool -> (Bool, Bool) with { Mut }
+fn symsStatus syms analysis i n accS accK =
+  if i < 0 || i >= n || i >= @array.len syms then (accS, accK)
+  else
+    let sym = @array.at syms i
+    let s = accS || @mutableMap.has analysis.canSuspendClosures sym
+    let k = accK || @mutableMap.has analysis.needsStackfulClosures sym
+    symsStatus syms analysis (i + 1) n s k
+
+-- Returns (maySuspend, needsStackful) for invoking the closure value stored in `localId`.
+-- Fail-closed for CoNone / CoUnknown.
+pub fn closureLocalStatus : FnClosureOrigins -> CoroAnalysis -> Bool -> Bool -> Int -> (Bool, Bool) with { Mut }
+pub fn closureLocalStatus orig analysis anyClosCanSuspend anyClosNeedsStackful localId =
+  match originAt orig localId with
+    | CoKnown syms -> symsStatus syms analysis 0 (@array.len syms) false false
+    | CoNone -> (anyClosCanSuspend, anyClosNeedsStackful)
+    | CoUnknown -> (anyClosCanSuspend, anyClosNeedsStackful)
+
+pub fn hofBuiltinCallbackIdx : String -> Int
+pub fn hofBuiltinCallbackIdx name =
+  match name with
+    | "list.map" -> 0
+    | "list.fold" -> 0
+    | "array.map" -> 0
+    | "array.fold" -> 0
+    | "array.filter" -> 0
+    | "array.mapWithIndex" -> 0
+    | "array.tabulate" -> 1
+    | _ -> -1
+
+pub fn hofBuiltinSiteNeedsStackful : FnClosureOrigins -> CoroAnalysis -> Bool -> Bool -> String -> List Int -> Bool with { Mut }
+pub fn hofBuiltinSiteNeedsStackful orig analysis anyClosCanSuspend anyClosNeedsStackful name args =
+  let cbIdx = hofBuiltinCallbackIdx name
+  if cbIdx < 0 || cbIdx >= @list.len args then anyClosCanSuspend || anyClosNeedsStackful
+  else
+    let (s, k) = closureLocalStatus orig analysis anyClosCanSuspend anyClosNeedsStackful (@list.at args cbIdx)
+    s || k
+
+pub fn scopedBuiltinSiteMaySuspend : FnClosureOrigins -> CoroAnalysis -> Bool -> Bool -> String -> List Int -> Bool with { Mut }
+pub fn scopedBuiltinSiteMaySuspend orig analysis anyClosCanSuspend anyClosNeedsStackful name args =
+  if name == "scope.ensuring" || name == "scope.onInterrupt" then
+    if @list.len args < 2 then anyClosCanSuspend
+    else
+      let (s0, k0) = closureLocalStatus orig analysis anyClosCanSuspend anyClosNeedsStackful (@list.at args 0)
+      let (s1, k1) = closureLocalStatus orig analysis anyClosCanSuspend anyClosNeedsStackful (@list.at args 1)
+      s0 || k0 || s1 || k1
+  else if name == "scope.acquireRelease" then
+    if @list.len args < 3 then anyClosCanSuspend
+    else
+      let (s0, k0) = closureLocalStatus orig analysis anyClosCanSuspend anyClosNeedsStackful (@list.at args 0)
+      let (s1, k1) = closureLocalStatus orig analysis anyClosCanSuspend anyClosNeedsStackful (@list.at args 1)
+      let (s2, k2) = closureLocalStatus orig analysis anyClosCanSuspend anyClosNeedsStackful (@list.at args 2)
+      s0 || k0 || s1 || k1 || s2 || k2
+  else anyClosCanSuspend

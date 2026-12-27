@@ -1,0 +1,456 @@
+-- Tier 1 release-mode lowering for:
+--   1. @array.{map, fold, filter, tabulate, mapWithIndex} -> direct typed tail-recursive loops
+--   2. Non-template generic function calls -> monomorphized specializations via monoQueue
+
+fn strsToIntMap : List String -> Int -> Int -> MutableMap String Int -> MutableMap String Int with { Mut }
+fn strsToIntMap xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then out
+  else
+    let _ = @mutableMap.set out (@list.at xs i) 1
+    strsToIntMap xs (i + 1) n out
+
+fn isSimdTyExt : @mir_type.MirLowerEmit -> @typ.Ty -> Bool
+fn isSimdTyExt em ty =
+  let (isS, _) = @mir_type.tyToMirSimdTy em.ws ty
+  isS
+
+fn hofRowOk : @typ.EffectRow -> Bool with { Mut }
+fn hofRowOk eff =
+  not (@mir_type.effectRowMaySuspendType eff)
+    && @list.len (@map.keys eff.errors) == 0
+    && @mir_type.isFastEligibleCaps eff
+
+fn allTysConcrete : List @typ.Ty -> Int -> Int -> Bool
+fn allTysConcrete xs i n =
+  if i < 0 || i >= n || i >= @list.len xs then true
+  else if not (@mir_type.tyIsFullyConcrete (@list.at xs i) 0) then false
+  else allTysConcrete xs (i + 1) n
+
+fn resolveArgTysExt : @mir_type.MirLowerEmit -> Int -> List @syn.Expr -> Int -> Int -> MutableArray @typ.Ty -> (Bool, List @typ.Ty) with { Mut }
+fn resolveArgTysExt em st args i n out =
+  if i < 0 || i >= n || i >= @list.len args then (true, @mutableArray.toList out)
+  else
+    let (ok, ty) = @mir_type.emResolveLowerExprTy em st (@mir_type.reqExprSpan (@list.at args i))
+    if not ok then (false, [])
+    else
+      let _ = @mutableArray.push out ty
+      resolveArgTysExt em st args (i + 1) n out
+
+pub fn tryResolveGenericMonoCall :
+  @mir_type.MirLowerEmit -> Int -> Int -> @typ.CheckedPkg -> @syn.QName -> @typ.FnInfo -> List @syn.Expr -> @syn.Span ->
+  (Bool, String, List @typ.Ty, @typ.Ty) with { Mut }
+pub fn tryResolveGenericMonoCall em st pid _pkg q finfo args appSp =
+  if not em.isRelease || finfo.isMonoTemplate || @list.len finfo.traitBounds > 0 then (false, "", [], @typ.TUnit)
+  else if finfo.name == "main" || @list.len finfo.params != @list.len args || @list.len finfo.paramTys != @list.len args then
+    (false, "", [], @typ.TUnit)
+  else
+    let (okArgs, argTys) = resolveArgTysExt em st args 0 (@list.len args) (@mutableArray.new ())
+    if not okArgs then (false, "", [], @typ.TUnit)
+    else
+      let (hasRet, rawRetTy) = @mir_type.emResolveLowerExprTy em st appSp
+      let retTyOrVar = if hasRet then rawRetTy else @typ.TVar (-1)
+      let (okMono, monoArgs) = @mir_type.extractConcreteMonoArgs finfo argTys retTyOrVar
+      if not okMono then (false, "", [], @typ.TUnit)
+      else if not (@mir_type.emCanEnqueueGenericMono em pid q.name monoArgs) then (false, "", [], @typ.TUnit)
+      else
+        let cEnv = @mutableMap.new ()
+        let _ = @mir_type.fillTypeEnv monoArgs 0 (@list.len monoArgs) cEnv
+        let spt = @mir_type.substTypeEnvList cEnv finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ())
+        let srt = @mir_type.substTypeEnv cEnv finfo.retTy
+        let sym = @mir_type.emEnqueueMonoCall em pid q.name monoArgs
+        (true, sym, spt, srt)
+
+record HofCallback {
+  isLam : Bool,
+  lamParams : List String,
+  lamBody : @syn.Expr,
+  directSym : String,
+  capLocals : List Int,
+  capNames : List String
+}
+
+fn captureFreeNames : @mir_type.MirLowerEmit -> Int -> List String -> Int -> Int -> MutableArray Int -> List Int with { Mut }
+fn captureFreeNames em st names i n out =
+  if i < 0 || i >= n || i >= @list.len names then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@mir_type.emCaptureVar em st (@list.at names i))
+    captureFreeNames em st names (i + 1) n out
+
+fn resolveHofCallback :
+  @mir_type.MirLowerEmit -> Int -> @syn.Expr -> Int -> (Bool, HofCallback) with { Mut }
+fn resolveHofCallback em st cbExpr expectedArity =
+  let dummy = HofCallback {
+    isLam = false, lamParams = [], lamBody = @syn.EUnit (@mir_type.dummySpan ()),
+    directSym = "", capLocals = [], capNames = []
+  }
+  let inner = @mir_type.unwrapMirAnn cbExpr
+  match inner with
+    | @syn.ELam params body lamSp ->
+      if @list.len params != expectedArity then (false, dummy)
+      else
+        let (hasOuter, outerTy) = @mir_type.emResolveLowerExprTy em st (@mir_type.reqExprSpan cbExpr)
+        let (hasTy, cbTy) =
+          if hasOuter then (true, outerTy)
+          else @mir_type.emResolveLowerExprTy em st lamSp
+        if not hasTy then (false, dummy)
+        else
+          let effOk =
+            match cbTy with
+              | @typ.TFn _ _ eff -> hofRowOk eff
+              | _ -> false
+          if not effOk then (false, dummy)
+          else
+            let bound = @mutableMap.new ()
+            let _ = @mir_type.addBoundNames params 0 (@list.len params) bound
+            let outerKeys = @mir_type.emVarPlaceKeys em st
+            let outerSet = strsToIntMap outerKeys 0 (@list.len outerKeys) (@mutableMap.new ())
+            let seen = @mutableMap.new ()
+            let freeVec = @mutableArray.new ()
+            let _ = @mir_type.collectFreeExpr body bound outerSet seen freeVec
+            let freeNames = @mutableArray.toList freeVec
+            let capLocals = captureFreeNames em st freeNames 0 (@list.len freeNames) (@mutableArray.new ())
+            (true, HofCallback {
+              isLam = true, lamParams = params, lamBody = body,
+              directSym = "", capLocals = capLocals, capNames = freeNames
+            })
+    | @syn.EVar q ->
+      if @str.len q.alias > 0 && @mir_type.isBuiltinAlias q.alias then (false, dummy)
+      else if @str.len q.alias == 0 && @mir_type.emHasVar em st q.name then (false, dummy)
+      else
+        let pid = @mir_type.emResolvePkg em st q.alias
+        if pid < 0 || pid >= @list.len em.ws.packages then (false, dummy)
+        else
+          let pkg = @list.at em.ws.packages pid
+          if @map.has pkg.ctors q.name || @map.has pkg.foreignFns q.name || not (@map.has pkg.fns q.name) then
+            (false, dummy)
+          else
+            let finfo = @map.getOr pkg.fns q.name (@mir_type.dummyFn ())
+            if finfo.isMonoTemplate || @list.len finfo.traitBounds > 0 || @list.len finfo.params != expectedArity then
+              (false, dummy)
+            else if not (hofRowOk finfo.effects) then (false, dummy)
+            else
+              (true, HofCallback {
+                isLam = false, lamParams = [], lamBody = @syn.EUnit (@mir_type.dummySpan ()),
+                directSym = @mir_type.fnSymbol pid q.name, capLocals = [], capNames = []
+              })
+    | _ -> (false, dummy)
+
+fn bindCapParams : @mir_type.MirLowerEmit -> Int -> List String -> Int -> Int -> Int -> MutableArray Int -> List Int with { Mut }
+fn bindCapParams em loopH names baseIdx i n out =
+  if i < 0 || i >= n || i >= @list.len names then @mutableArray.toList out
+  else
+    let cl = @mir_type.emAllocLocal em loopH
+    let _ = @mir_type.emAssignParam em loopH cl (baseIdx + i)
+    let _ = @mir_type.emBindLocalVar em loopH (@list.at names i) cl @typ.TUnit
+    let _ = @mutableArray.push out cl
+    bindCapParams em loopH names baseIdx (i + 1) n out
+
+fn emitDoneCond : @mir_type.MirLowerEmit -> Int -> Int -> Int -> Int with { Mut }
+fn emitDoneCond em h iL nL =
+  let zL = @mir_type.emAllocLocal em h
+  let _ = @mir_type.emConstInt em h zL 0
+  let ltL = @mir_type.emAllocLocal em h
+  let _ = @mir_type.emBinary em h ltL @syn.OpLt iL zL
+  let geL = @mir_type.emAllocLocal em h
+  let _ = @mir_type.emBinary em h geL @syn.OpGe iL nL
+  let doneL = @mir_type.emAllocLocal em h
+  let _ = @mir_type.emBinary em h doneL @syn.OpOr ltL geL
+  doneL
+
+fn appendIntListExt : List Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn appendIntListExt xs i n out =
+  if i < 0 || i >= n || i >= @list.len xs then ()
+  else
+    let _ = @mutableArray.push out (@list.at xs i)
+    appendIntListExt xs (i + 1) n out
+
+fn emitNextIdx : @mir_type.MirLowerEmit -> Int -> Int -> Int with { Mut }
+fn emitNextIdx em h iL =
+  let oneL = @mir_type.emAllocLocal em h
+  let _ = @mir_type.emConstInt em h oneL 1
+  let nextL = @mir_type.emAllocLocal em h
+  let _ = @mir_type.emBinary em h nextL @syn.OpAdd iL oneL
+  nextL
+
+fn evalHofCb : @mir_type.MirLowerEmit -> Int -> HofCallback -> List (String, Int, @typ.Ty) -> List Int -> Int ! [IoError] with { Mut }
+fn evalHofCb em h cb binds callArgs =
+  if cb.isLam then
+    let _ = bindLamLocals em h binds 0 (@list.len binds)
+    @mir_type.emLowerExpr em h cb.lamBody ""
+  else
+    let resL = @mir_type.emAllocLocal em h
+    let _ = @mir_type.emCallDirect em h resL cb.directSym callArgs ""
+    resL
+
+fn strListAtHof : List String -> Int -> String
+fn strListAtHof xs i =
+  if i >= 0 && i < @list.len xs then @list.at xs i else "_"
+
+fn bindLamLocals : @mir_type.MirLowerEmit -> Int -> List (String, Int, @typ.Ty) -> Int -> Int -> Unit with { Mut }
+fn bindLamLocals em h binds i n =
+  if i < 0 || i >= n || i >= @list.len binds then ()
+  else
+    let (nm, lid, ty) = @list.at binds i
+    let _ = @mir_type.emBindLocalVar em h nm lid ty
+    bindLamLocals em h binds (i + 1) n
+
+fn lowerArrayMapOrFilterOrMwi :
+  @mir_type.MirLowerEmit -> Int -> String -> @syn.Expr -> @syn.Expr -> @syn.Span -> String -> (Bool, Int) ! [IoError] with { Mut }
+fn lowerArrayMapOrFilterOrMwi em st op cbExpr arrExpr appSp envVar =
+  let isFilter = op == "filter"
+  let isMwi = op == "mapWithIndex"
+  let arity = if isMwi then 2 else 1
+  let (hasArr, arrTy) = @mir_type.emResolveLowerExprTy em st (@mir_type.reqExprSpan arrExpr)
+  let (hasRet, retTy) = @mir_type.emResolveLowerExprTy em st appSp
+  if not hasArr || not hasRet then (false, 0)
+  else
+    let inElemTy =
+      match @mir_type.unwrapOrdTy arrTy with
+        | @typ.TArray t -> t
+        | _ -> @typ.TVar (-1)
+    let outElemTy =
+      match @mir_type.unwrapOrdTy retTy with
+        | @typ.TArray t -> t
+        | _ -> @typ.TVar (-1)
+    if not (@mir_type.tyIsFullyConcrete inElemTy 0) || not (@mir_type.tyIsFullyConcrete outElemTy 0) then (false, 0)
+    else if isSimdTyExt em inElemTy || isSimdTyExt em outElemTy then (false, 0)
+    else
+      let (okCb, cb) = resolveHofCallback em st cbExpr arity
+      if not okCb then (false, 0)
+      else
+        let inSuf = @mir_type.flatArrayElemSuffix em.isNarrowArrays inElemTy
+        let outSuf = if isFilter then inSuf else @mir_type.flatArrayElemSuffix em.isNarrowArrays outElemTy
+        let srcL = @mir_type.emLowerExpr em st arrExpr envVar
+        let nL = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emCallBuiltin em st nL "array.len" [srcL] ""
+        let outL = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emCallBuiltin em st outL ("mutableArray.withCapacity" ++ outSuf) [nL] ""
+        let zeroL = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emConstInt em st zeroL 0
+        let loopSym = @mir_type.emFreshSym em st ("tky_ahof_" ++ op ++ "_")
+        let loopH = @mir_type.emNewState em (@mir_type.emPkgId em st) false
+        let _ = @mir_type.emCopyTypeEnv em st loopH
+        let _ = @mir_type.emSafepoint em loopH
+        let pSrc = @mir_type.emAllocLocal em loopH
+        let _ = @mir_type.emAssignParam em loopH pSrc 0
+        let pOut = @mir_type.emAllocLocal em loopH
+        let _ = @mir_type.emAssignParam em loopH pOut 1
+        let pI = @mir_type.emAllocLocal em loopH
+        let _ = @mir_type.emAssignParam em loopH pI 2
+        let pN = @mir_type.emAllocLocal em loopH
+        let _ = @mir_type.emAssignParam em loopH pN 3
+        let pCaps = bindCapParams em loopH cb.capNames 4 0 (@list.len cb.capNames) (@mutableArray.new ())
+        let doneL = emitDoneCond em loopH pI pN
+        let thenH = @mir_type.emNewSubBlock em loopH
+        let uThen = @mir_type.emAllocLocal em thenH
+        let _ = @mir_type.emConstUnit em thenH uThen
+        let elseH = @mir_type.emNewSubBlock em loopH
+        let elemL = @mir_type.emAllocLocal em elseH
+        let _ = @mir_type.emCallBuiltinUnchecked em elseH elemL ("array.unsafeGet" ++ inSuf) [pSrc, pI] ""
+        let _ =
+          if isFilter then
+            let binds = if cb.isLam then [(strListAtHof cb.lamParams 0, elemL, inElemTy)] else []
+            let keepL = evalHofCb em elseH cb binds [elemL]
+            let pThen = @mir_type.emNewSubBlock em elseH
+            let pd = @mir_type.emAllocLocal em pThen
+            let _ = @mir_type.emCallBuiltin em pThen pd ("mutableArray.push" ++ inSuf) [pOut, elemL] ""
+            let pu = @mir_type.emAllocLocal em pThen
+            let _ = @mir_type.emConstUnit em pThen pu
+            let pElse = @mir_type.emNewSubBlock em elseH
+            let eu = @mir_type.emAllocLocal em pElse
+            let _ = @mir_type.emConstUnit em pElse eu
+            let fd = @mir_type.emAllocLocal em elseH
+            @mir_type.emIf em elseH keepL pThen pElse fd pu eu
+          else
+            let binds =
+              if cb.isLam then
+                if isMwi then [(strListAtHof cb.lamParams 0, pI, @typ.TInt), (strListAtHof cb.lamParams 1, elemL, inElemTy)]
+                else [(strListAtHof cb.lamParams 0, elemL, inElemTy)]
+              else []
+            let callArgs = if isMwi then [pI, elemL] else [elemL]
+            let resL = evalHofCb em elseH cb binds callArgs
+            let pd = @mir_type.emAllocLocal em elseH
+            @mir_type.emCallBuiltin em elseH pd ("mutableArray.push" ++ outSuf) [pOut, resL] ""
+        let nextIL = emitNextIdx em elseH pI
+        let recArgs = @mutableArray.new ()
+        let _ = @mutableArray.push recArgs pSrc
+        let _ = @mutableArray.push recArgs pOut
+        let _ = @mutableArray.push recArgs nextIL
+        let _ = @mutableArray.push recArgs pN
+        let _ = appendIntListExt pCaps 0 (@list.len pCaps) recArgs
+        let recDst = @mir_type.emAllocLocal em elseH
+        let _ = @mir_type.emCallDirect em elseH recDst loopSym (@mutableArray.toList recArgs) ""
+        let dstL = @mir_type.emAllocLocal em loopH
+        let _ = @mir_type.emIf em loopH doneL thenH elseH dstL uThen recDst
+        let _ = @mir_type.emFinishExtraFn em loopH loopSym (4 + @list.len cb.capNames) dstL
+        let _ =
+          if @list.len cb.capNames == 0 then
+            let pTys = [@typ.TArray inElemTy, @typ.TMutableArray outElemTy, @typ.TInt, @typ.TInt]
+            if allTysConcrete pTys 0 4 then @mir_type.emRegisterParamRetMeta em loopSym false pTys @typ.TUnit else ()
+          else ()
+        let callTop = @mutableArray.new ()
+        let _ = @mutableArray.push callTop srcL
+        let _ = @mutableArray.push callTop outL
+        let _ = @mutableArray.push callTop zeroL
+        let _ = @mutableArray.push callTop nL
+        let _ = appendIntListExt cb.capLocals 0 (@list.len cb.capLocals) callTop
+        let topUnit = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emCallDirect em st topUnit loopSym (@mutableArray.toList callTop) ""
+        let finalArr = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emCallBuiltin em st finalArr "mutableArray.toArray" [outL] ""
+        (true, finalArr)
+
+fn lowerArrayFold :
+  @mir_type.MirLowerEmit -> Int -> @syn.Expr -> @syn.Expr -> @syn.Expr -> @syn.Span -> String -> (Bool, Int) ! [IoError] with { Mut }
+fn lowerArrayFold em st cbExpr initExpr arrExpr appSp envVar =
+  let (hasArr, arrTy) = @mir_type.emResolveLowerExprTy em st (@mir_type.reqExprSpan arrExpr)
+  let (hasAcc, accTy) = @mir_type.emResolveLowerExprTy em st appSp
+  if not hasArr || not hasAcc then (false, 0)
+  else
+    let inElemTy =
+      match @mir_type.unwrapOrdTy arrTy with
+        | @typ.TArray t -> t
+        | _ -> @typ.TVar (-1)
+    if not (@mir_type.tyIsFullyConcrete inElemTy 0) || not (@mir_type.tyIsFullyConcrete accTy 0) then (false, 0)
+    else if isSimdTyExt em inElemTy || isSimdTyExt em accTy then (false, 0)
+    else
+      let (okCb, cb) = resolveHofCallback em st cbExpr 2
+      if not okCb then (false, 0)
+      else
+        let inSuf = @mir_type.flatArrayElemSuffix em.isNarrowArrays inElemTy
+        let initL = @mir_type.emLowerExpr em st initExpr envVar
+        let srcL = @mir_type.emLowerExpr em st arrExpr envVar
+        let nL = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emCallBuiltin em st nL "array.len" [srcL] ""
+        let zeroL = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emConstInt em st zeroL 0
+        let loopSym = @mir_type.emFreshSym em st "tky_ahof_fold_"
+        let loopH = @mir_type.emNewState em (@mir_type.emPkgId em st) false
+        let _ = @mir_type.emCopyTypeEnv em st loopH
+        let _ = @mir_type.emSafepoint em loopH
+        let pSrc = @mir_type.emAllocLocal em loopH
+        let _ = @mir_type.emAssignParam em loopH pSrc 0
+        let pAcc = @mir_type.emAllocLocal em loopH
+        let _ = @mir_type.emAssignParam em loopH pAcc 1
+        let pI = @mir_type.emAllocLocal em loopH
+        let _ = @mir_type.emAssignParam em loopH pI 2
+        let pN = @mir_type.emAllocLocal em loopH
+        let _ = @mir_type.emAssignParam em loopH pN 3
+        let pCaps = bindCapParams em loopH cb.capNames 4 0 (@list.len cb.capNames) (@mutableArray.new ())
+        let doneL = emitDoneCond em loopH pI pN
+        let thenH = @mir_type.emNewSubBlock em loopH
+        let baseL = @mir_type.emAllocLocal em thenH
+        let _ = @mir_type.emAssignLocal em thenH baseL pAcc
+        let elseH = @mir_type.emNewSubBlock em loopH
+        let elemL = @mir_type.emAllocLocal em elseH
+        let _ = @mir_type.emCallBuiltinUnchecked em elseH elemL ("array.unsafeGet" ++ inSuf) [pSrc, pI] ""
+        let binds = if cb.isLam then [(strListAtHof cb.lamParams 0, pAcc, accTy), (strListAtHof cb.lamParams 1, elemL, inElemTy)] else []
+        let nextAccL = evalHofCb em elseH cb binds [pAcc, elemL]
+        let nextIL = emitNextIdx em elseH pI
+        let recArgs = @mutableArray.new ()
+        let _ = @mutableArray.push recArgs pSrc
+        let _ = @mutableArray.push recArgs nextAccL
+        let _ = @mutableArray.push recArgs nextIL
+        let _ = @mutableArray.push recArgs pN
+        let _ = appendIntListExt pCaps 0 (@list.len pCaps) recArgs
+        let recDst = @mir_type.emAllocLocal em elseH
+        let _ = @mir_type.emCallDirect em elseH recDst loopSym (@mutableArray.toList recArgs) ""
+        let dstL = @mir_type.emAllocLocal em loopH
+        let _ = @mir_type.emIf em loopH doneL thenH elseH dstL baseL recDst
+        let _ = @mir_type.emFinishExtraFn em loopH loopSym (4 + @list.len cb.capNames) dstL
+        let _ =
+          if @list.len cb.capNames == 0 then
+            let pTys = [@typ.TArray inElemTy, accTy, @typ.TInt, @typ.TInt]
+            if allTysConcrete pTys 0 4 && @mir_type.tyIsFullyConcrete accTy 0 then
+              @mir_type.emRegisterParamRetMeta em loopSym false pTys accTy
+            else ()
+          else ()
+        let callTop = @mutableArray.new ()
+        let _ = @mutableArray.push callTop srcL
+        let _ = @mutableArray.push callTop initL
+        let _ = @mutableArray.push callTop zeroL
+        let _ = @mutableArray.push callTop nL
+        let _ = appendIntListExt cb.capLocals 0 (@list.len cb.capLocals) callTop
+        let resTop = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emCallDirect em st resTop loopSym (@mutableArray.toList callTop) ""
+        (true, resTop)
+
+fn lowerArrayTabulate :
+  @mir_type.MirLowerEmit -> Int -> @syn.Expr -> @syn.Expr -> @syn.Span -> String -> (Bool, Int) ! [IoError] with { Mut }
+fn lowerArrayTabulate em st nExpr cbExpr appSp envVar =
+  let (hasRet, retTy) = @mir_type.emResolveLowerExprTy em st appSp
+  if not hasRet then (false, 0)
+  else
+    let outElemTy =
+      match @mir_type.unwrapOrdTy retTy with
+        | @typ.TArray t -> t
+        | _ -> @typ.TVar (-1)
+    if not (@mir_type.tyIsFullyConcrete outElemTy 0) || isSimdTyExt em outElemTy then (false, 0)
+    else
+      let (okCb, cb) = resolveHofCallback em st cbExpr 1
+      if not okCb then (false, 0)
+      else
+        let outSuf = @mir_type.flatArrayElemSuffix em.isNarrowArrays outElemTy
+        let nL = @mir_type.emLowerExpr em st nExpr envVar
+        let outL = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emCallBuiltin em st outL ("mutableArray.withCapacity" ++ outSuf) [nL] ""
+        let zeroL = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emConstInt em st zeroL 0
+        let loopSym = @mir_type.emFreshSym em st "tky_ahof_tab_"
+        let loopH = @mir_type.emNewState em (@mir_type.emPkgId em st) false
+        let _ = @mir_type.emCopyTypeEnv em st loopH
+        let _ = @mir_type.emSafepoint em loopH
+        let pOut = @mir_type.emAllocLocal em loopH
+        let _ = @mir_type.emAssignParam em loopH pOut 0
+        let pI = @mir_type.emAllocLocal em loopH
+        let _ = @mir_type.emAssignParam em loopH pI 1
+        let pN = @mir_type.emAllocLocal em loopH
+        let _ = @mir_type.emAssignParam em loopH pN 2
+        let pCaps = bindCapParams em loopH cb.capNames 3 0 (@list.len cb.capNames) (@mutableArray.new ())
+        let doneL = emitDoneCond em loopH pI pN
+        let thenH = @mir_type.emNewSubBlock em loopH
+        let uThen = @mir_type.emAllocLocal em thenH
+        let _ = @mir_type.emConstUnit em thenH uThen
+        let elseH = @mir_type.emNewSubBlock em loopH
+        let binds = if cb.isLam then [(strListAtHof cb.lamParams 0, pI, @typ.TInt)] else []
+        let resL = evalHofCb em elseH cb binds [pI]
+        let pd = @mir_type.emAllocLocal em elseH
+        let _ = @mir_type.emCallBuiltin em elseH pd ("mutableArray.push" ++ outSuf) [pOut, resL] ""
+        let nextIL = emitNextIdx em elseH pI
+        let recArgs = @mutableArray.new ()
+        let _ = @mutableArray.push recArgs pOut
+        let _ = @mutableArray.push recArgs nextIL
+        let _ = @mutableArray.push recArgs pN
+        let _ = appendIntListExt pCaps 0 (@list.len pCaps) recArgs
+        let recDst = @mir_type.emAllocLocal em elseH
+        let _ = @mir_type.emCallDirect em elseH recDst loopSym (@mutableArray.toList recArgs) ""
+        let dstL = @mir_type.emAllocLocal em loopH
+        let _ = @mir_type.emIf em loopH doneL thenH elseH dstL uThen recDst
+        let _ = @mir_type.emFinishExtraFn em loopH loopSym (3 + @list.len cb.capNames) dstL
+        let _ =
+          if @list.len cb.capNames == 0 then
+            let pTys = [@typ.TMutableArray outElemTy, @typ.TInt, @typ.TInt]
+            if allTysConcrete pTys 0 3 then @mir_type.emRegisterParamRetMeta em loopSym false pTys @typ.TUnit else ()
+          else ()
+        let callTop = @mutableArray.new ()
+        let _ = @mutableArray.push callTop outL
+        let _ = @mutableArray.push callTop zeroL
+        let _ = @mutableArray.push callTop nL
+        let _ = appendIntListExt cb.capLocals 0 (@list.len cb.capLocals) callTop
+        let topUnit = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emCallDirect em st topUnit loopSym (@mutableArray.toList callTop) ""
+        let finalArr = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emCallBuiltin em st finalArr "mutableArray.toArray" [outL] ""
+        (true, finalArr)
+
+pub fn tryLowerArrayHofBuiltin :
+  @mir_type.MirLowerEmit -> Int -> String -> List @syn.Expr -> @syn.Span -> String -> (Bool, Int) ! [IoError] with { Mut }
+pub fn tryLowerArrayHofBuiltin em st op args appSp envVar =
+  if not em.isRelease || @str.len envVar > 0 then (false, 0)
+  else if (op == "map" || op == "filter" || op == "mapWithIndex") && @list.len args == 2 then
+    lowerArrayMapOrFilterOrMwi em st op (@list.at args 0) (@list.at args 1) appSp envVar
+  else if op == "fold" && @list.len args == 3 then
+    lowerArrayFold em st (@list.at args 0) (@list.at args 1) (@list.at args 2) appSp envVar
+  else if op == "tabulate" && @list.len args == 2 then
+    lowerArrayTabulate em st (@list.at args 0) (@list.at args 1) appSp envVar
+  else (false, 0)
