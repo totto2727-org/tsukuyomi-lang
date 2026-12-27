@@ -1684,7 +1684,7 @@ pub export fn tky_closure_new(
     ncaptures: u32,
     captures: ?[*]const abi.TkyVal,
 ) callconv(.c) abi.TkyVal {
-    return tky_closure_new_coro(fn_ptr, null, abi.TKY_CLOS_FLAG_NEEDS_STACKFUL, ncaptures, captures);
+    return tky_closure_new_coro(fn_ptr, null, abi.TKY_CLOS_FLAG_NONE, ncaptures, captures);
 }
 
 pub export fn tky_closure_call(

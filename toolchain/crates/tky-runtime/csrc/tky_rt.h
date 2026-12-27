@@ -207,12 +207,6 @@ _Static_assert(offsetof(TkyFiberCtx, fiber) == 16, "TkyFiberCtx.fiber offset mus
 _Static_assert(offsetof(TkyFiberCtx, fuel) == 24, "TkyFiberCtx.fuel offset must be 24");
 _Static_assert(offsetof(TkyFiberCtx, _fuel_pad) == 28, "TkyFiberCtx._fuel_pad offset must be 28");
 
-#define TKY_CTX_FLAG_STACKLESS 1U
-
-static inline bool tky_ctx_is_stackless(const TkyFiberCtx* ctx) {
-    return (ctx->_fuel_pad & (int32_t)TKY_CTX_FLAG_STACKLESS) != 0;
-}
-
 extern _Atomic uint32_t g_tky_ffi_monitor;
 void tky_rt_enter_ffi_slow(TkyFiberCtx* ctx);
 void tky_rt_exit_ffi_slow(TkyFiberCtx* ctx);
@@ -247,8 +241,7 @@ typedef TkyStatus (*TkyClosureFn)(
 typedef enum {
     TKY_CORO_READY = 0,
     TKY_CORO_SUSPENDED = 1,
-    TKY_CORO_TAIL_CALL = 2,
-    TKY_CORO_NEED_STACK = 3
+    TKY_CORO_TAIL_CALL = 2
 } TkyCoroPoll;
 
 typedef struct TkySharedEnv TkySharedEnv;
@@ -290,7 +283,6 @@ _Static_assert(offsetof(TkyCoroFrame, state) == 32, "TkyCoroFrame.state offset m
 _Static_assert(offsetof(TkyCoroFrame, flags) == 36, "TkyCoroFrame.flags offset must be 36");
 
 #define TKY_CLOS_FLAG_NONE 0U
-#define TKY_CLOS_FLAG_NEEDS_STACKFUL 1U
 #define TKY_CLOS_FLAG_SYNC_SAFE 2U
 
 /* ---- Value Constructors ---- */
@@ -2447,10 +2439,8 @@ TkyCoroFrame* tky_coro_new_scope_on_interrupt(const TkyEnv* env, TkyVal body_thu
 TkyCoroFrame* tky_coro_new_layer_provide(const TkyEnv* env, TkyVal layer, TkyVal body_thunk);
 TkyStatus tky_fiber_blocking(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal thunk, TkyOutcome* out);
 
-/* Hybrid runtime telemetry */
+/* Stackless runtime telemetry */
 int64_t tky_rt_stackless_fibers_spawned(void);
-int64_t tky_rt_stackful_fibers_spawned(void);
-int64_t tky_rt_stackful_promotions(void);
 
 /* ---- Runtime Entry Point ---- */
 typedef TkyStatus (*TkyMainFn)(TkyFiberCtx* ctx, const TkyEnv* env, TkyOutcome* out);

@@ -1,4 +1,4 @@
--- Fixed-point suspendability and stackful-boundary analysis for MIR (O2b).
+-- Fixed-point suspendability analysis for MIR (O2b).
 
 fn capIdMaySuspend : @typ.CapId -> Bool
 fn capIdMaySuspend cap =
@@ -76,10 +76,7 @@ record AnalyzeCtx {
   swiftAsyncIds : MutableMap String Int,
   kotlinAsyncIds : MutableMap String Int,
   wasmAsyncIds : MutableMap String Int,
-  wasmPureIds : MutableMap String Int,
   anyClosCanSuspend : Bool,
-  anyClosNeedsStackful : Bool,
-  simdUsesStackful : Bool,
   fnOrigins : MutableMap String FnClosureOrigins,
   closOrigins : MutableMap String FnClosureOrigins
 }
@@ -147,97 +144,81 @@ fn indexKotlinDecls ds i n out =
     let _ = if d.isAsync then @mutableMap.set out (@int.toString d.id) 1 else ()
     indexKotlinDecls ds (i + 1) n out
 
-fn indexWasmDecls : List @mir.MirWasmForeignDecl -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
-fn indexWasmDecls ds i n asyncOut pureOut =
+fn indexWasmDecls : List @mir.MirWasmForeignDecl -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn indexWasmDecls ds i n asyncOut =
   if i < 0 || i >= n || i >= @list.len ds then ()
   else
     let d = @list.at ds i
-    let k = @int.toString d.id
-    let _ = if d.isAsync then @mutableMap.set asyncOut k 1 else ()
-    let _ = if d.isPure && not d.isAsync then @mutableMap.set pureOut k 1 else ()
-    indexWasmDecls ds (i + 1) n asyncOut pureOut
+    let _ = if d.isAsync then @mutableMap.set asyncOut (@int.toString d.id) 1 else ()
+    indexWasmDecls ds (i + 1) n asyncOut
 
--- Returns (addedSuspend, addedStackful)
-fn scanStmt : AnalyzeCtx -> FnClosureOrigins -> Bool -> @mir.MirStmt -> (Bool, Bool) with { Mut }
+fn scanStmt : AnalyzeCtx -> FnClosureOrigins -> Bool -> @mir.MirStmt -> Bool with { Mut }
 fn scanStmt ctx orig allowSuspByEffect stmt =
   let a = ctx.analysis
   match stmt with
     | @mir.MCallDirect _ calleeSym _ _ ->
-      let s = allowSuspByEffect && @mutableMap.has a.canSuspendFns calleeSym
-      let k = @mutableMap.has a.needsStackfulFns calleeSym
-      (s, k)
+      allowSuspByEffect && @mutableMap.has a.canSuspendFns calleeSym
     | @mir.MCallClosure _ clos _ _ ->
-      let (cs, ck) = closureLocalStatus orig a ctx.anyClosCanSuspend ctx.anyClosNeedsStackful clos
-      (allowSuspByEffect && cs, allowSuspByEffect && ck)
+      allowSuspByEffect && closureLocalMaySuspend orig a ctx.anyClosCanSuspend clos
     | @mir.MCapGetOp _ _ _ _ ->
-      let s = allowSuspByEffect && ctx.anyClosCanSuspend
-      (s, false)
+      allowSuspByEffect && ctx.anyClosCanSuspend
     | @mir.MCallBuiltin _ name args _ ->
       scanBuiltin ctx orig allowSuspByEffect name args
     | @mir.MCallBuiltinUnchecked _ name args _ ->
       scanBuiltin ctx orig allowSuspByEffect name args
-    | @mir.MCallForeign _ _ _ _ ->
-      (false, false)
-    | @mir.MCallForeignTs _ _ _ _ _ ->
-      (false, false)
+    | @mir.MCallForeign _ _ _ _ -> false
+    | @mir.MCallForeignTs _ _ _ _ _ -> false
     | @mir.MCallForeignSwift _ did _ _ _ ->
-      (allowSuspByEffect && @mutableMap.has ctx.swiftAsyncIds (@int.toString did), false)
+      allowSuspByEffect && @mutableMap.has ctx.swiftAsyncIds (@int.toString did)
     | @mir.MCallForeignKotlin _ did _ _ _ ->
-      (allowSuspByEffect && @mutableMap.has ctx.kotlinAsyncIds (@int.toString did), false)
+      allowSuspByEffect && @mutableMap.has ctx.kotlinAsyncIds (@int.toString did)
     | @mir.MCallForeignWasm _ did _ _ ->
-      let k = @int.toString did
-      let isAsync = @mutableMap.has ctx.wasmAsyncIds k
-      let isPure = @mutableMap.has ctx.wasmPureIds k
-      (isAsync, not isPure)
+      @mutableMap.has ctx.wasmAsyncIds (@int.toString did)
     | @mir.MIf _ tb eb _ _ _ ->
-      let (s1, k1) = scanStmts ctx orig allowSuspByEffect tb 0 (@list.len tb) false false
-      let (s2, k2) = scanStmts ctx orig allowSuspByEffect eb 0 (@list.len eb) false false
-      (s1 || s2, k1 || k2)
+      scanStmts ctx orig allowSuspByEffect tb 0 (@list.len tb) false
+        || scanStmts ctx orig allowSuspByEffect eb 0 (@list.len eb) false
     | @mir.MMatch _ arms _ ->
-      scanMatchArms ctx orig allowSuspByEffect arms 0 (@list.len arms) false false
+      scanMatchArms ctx orig allowSuspByEffect arms 0 (@list.len arms) false
     | @mir.MCatch tb _ _ arms _ ->
-      let (s1, k1) = scanStmts ctx orig allowSuspByEffect tb 0 (@list.len tb) false false
-      let (s2, k2) = scanCatchArms ctx orig allowSuspByEffect arms 0 (@list.len arms) false false
-      (s1 || s2, k1 || k2)
+      scanStmts ctx orig allowSuspByEffect tb 0 (@list.len tb) false
+        || scanCatchArms ctx orig allowSuspByEffect arms 0 (@list.len arms) false
     | @mir.MWithLayerEnv _ _ _ body ->
-      scanStmts ctx orig allowSuspByEffect body 0 (@list.len body) false false
+      scanStmts ctx orig allowSuspByEffect body 0 (@list.len body) false
     | @mir.MStripMinedLoop _ _ _ _ _ body ->
-      scanStmts ctx orig allowSuspByEffect body 0 (@list.len body) false false
-    | _ -> (false, false)
+      scanStmts ctx orig allowSuspByEffect body 0 (@list.len body) false
+    | _ -> false
 
-fn scanBuiltin : AnalyzeCtx -> FnClosureOrigins -> Bool -> String -> List Int -> (Bool, Bool) with { Mut }
+fn scanBuiltin : AnalyzeCtx -> FnClosureOrigins -> Bool -> String -> List Int -> Bool with { Mut }
 fn scanBuiltin ctx orig allowSuspByEffect name args =
-  let susp =
-    if isDirectSuspendingBuiltinName name then true
-    else if isScopedSuspendingBuiltinName name then
-      allowSuspByEffect && scopedBuiltinSiteMaySuspend orig ctx.analysis ctx.anyClosCanSuspend ctx.anyClosNeedsStackful name args
-    else if isHofBuiltinName name then
-      allowSuspByEffect && hofBuiltinSiteNeedsStackful orig ctx.analysis ctx.anyClosCanSuspend ctx.anyClosNeedsStackful name args
-    else false
-  (susp, false)
+  if isDirectSuspendingBuiltinName name then true
+  else if isScopedSuspendingBuiltinName name then
+    allowSuspByEffect && scopedBuiltinSiteMaySuspend orig ctx.analysis ctx.anyClosCanSuspend name args
+  else if isHofBuiltinName name then
+    allowSuspByEffect && hofBuiltinSiteMaySuspend orig ctx.analysis ctx.anyClosCanSuspend name args
+  else false
 
-fn scanStmts : AnalyzeCtx -> FnClosureOrigins -> Bool -> List @mir.MirStmt -> Int -> Int -> Bool -> Bool -> (Bool, Bool) with { Mut }
-fn scanStmts ctx orig allowSuspByEffect stmts i n accS accK =
-  if i < 0 || i >= n || i >= @list.len stmts then (accS, accK)
+fn scanStmts : AnalyzeCtx -> FnClosureOrigins -> Bool -> List @mir.MirStmt -> Int -> Int -> Bool -> Bool with { Mut }
+fn scanStmts ctx orig allowSuspByEffect stmts i n accS =
+  if i < 0 || i >= n || i >= @list.len stmts then accS
   else
-    let (s, k) = scanStmt ctx orig allowSuspByEffect (@list.at stmts i)
-    scanStmts ctx orig allowSuspByEffect stmts (i + 1) n (accS || s) (accK || k)
+    let s = scanStmt ctx orig allowSuspByEffect (@list.at stmts i)
+    scanStmts ctx orig allowSuspByEffect stmts (i + 1) n (accS || s)
 
-fn scanMatchArms : AnalyzeCtx -> FnClosureOrigins -> Bool -> List @mir.MirMatchArm -> Int -> Int -> Bool -> Bool -> (Bool, Bool) with { Mut }
-fn scanMatchArms ctx orig allowSuspByEffect arms i n accS accK =
-  if i < 0 || i >= n || i >= @list.len arms then (accS, accK)
+fn scanMatchArms : AnalyzeCtx -> FnClosureOrigins -> Bool -> List @mir.MirMatchArm -> Int -> Int -> Bool -> Bool with { Mut }
+fn scanMatchArms ctx orig allowSuspByEffect arms i n accS =
+  if i < 0 || i >= n || i >= @list.len arms then accS
   else
     let a = @list.at arms i
-    let (s, k) = scanStmts ctx orig allowSuspByEffect a.body 0 (@list.len a.body) false false
-    scanMatchArms ctx orig allowSuspByEffect arms (i + 1) n (accS || s) (accK || k)
+    let s = scanStmts ctx orig allowSuspByEffect a.body 0 (@list.len a.body) false
+    scanMatchArms ctx orig allowSuspByEffect arms (i + 1) n (accS || s)
 
-fn scanCatchArms : AnalyzeCtx -> FnClosureOrigins -> Bool -> List @mir.MirCatchArm -> Int -> Int -> Bool -> Bool -> (Bool, Bool) with { Mut }
-fn scanCatchArms ctx orig allowSuspByEffect arms i n accS accK =
-  if i < 0 || i >= n || i >= @list.len arms then (accS, accK)
+fn scanCatchArms : AnalyzeCtx -> FnClosureOrigins -> Bool -> List @mir.MirCatchArm -> Int -> Int -> Bool -> Bool with { Mut }
+fn scanCatchArms ctx orig allowSuspByEffect arms i n accS =
+  if i < 0 || i >= n || i >= @list.len arms then accS
   else
     let a = @list.at arms i
-    let (s, k) = scanStmts ctx orig allowSuspByEffect a.body 0 (@list.len a.body) false false
-    scanCatchArms ctx orig allowSuspByEffect arms (i + 1) n (accS || s) (accK || k)
+    let s = scanStmts ctx orig allowSuspByEffect a.body 0 (@list.len a.body) false
+    scanCatchArms ctx orig allowSuspByEffect arms (i + 1) n (accS || s)
 
 fn scanFnPass : AnalyzeCtx -> List @mir.MirFn -> Int -> Int -> Bool -> Bool with { Mut }
 fn scanFnPass ctx fns i n changed =
@@ -246,34 +227,26 @@ fn scanFnPass ctx fns i n changed =
     let f = @list.at fns i
     let allowSusp = not (@mutableMap.has ctx.nonSuspendingByEffect f.symbol)
     let orig = @mutableMap.getOr ctx.fnOrigins f.symbol (emptyClosureOrigins ())
-    let (s, k) = scanStmts ctx orig allowSusp f.body 0 (@list.len f.body) false false
-    let hasSimd = ctx.simdUsesStackful && @list.len f.simdLocalTys > 0
-    let effS = s && not hasSimd
-    let effK = k || (s && hasSimd)
-    let c1 = if effS then markSym ctx.analysis.canSuspendFns f.symbol else false
-    let c2 = if effK then markSym ctx.analysis.needsStackfulFns f.symbol else false
-    scanFnPass ctx fns (i + 1) n (changed || c1 || c2)
+    let s = scanStmts ctx orig allowSusp f.body 0 (@list.len f.body) false
+    let c1 = if s then markSym ctx.analysis.canSuspendFns f.symbol else false
+    scanFnPass ctx fns (i + 1) n (changed || c1)
 
-fn scanClosPass : AnalyzeCtx -> List @mir.MirClosureFn -> Int -> Int -> Bool -> (Bool, Bool, Bool) with { Mut }
+fn scanClosPass : AnalyzeCtx -> List @mir.MirClosureFn -> Int -> Int -> Bool -> (Bool, Bool) with { Mut }
 fn scanClosPass ctx cs i n changed =
   if i < 0 || i >= n || i >= @list.len cs then
-    (changed, @mutableMap.len ctx.analysis.canSuspendClosures > 0, @mutableMap.len ctx.analysis.needsStackfulClosures > 0)
+    (changed, @mutableMap.len ctx.analysis.canSuspendClosures > 0)
   else
     let c = @list.at cs i
     let orig = @mutableMap.getOr ctx.closOrigins c.symbol (emptyClosureOrigins ())
-    let (s, k) = scanStmts ctx orig true c.body 0 (@list.len c.body) false false
-    let hasSimd = ctx.simdUsesStackful && @list.len c.simdLocalTys > 0
-    let effS = s && not hasSimd
-    let effK = k || (s && hasSimd)
-    let c1 = if effS then markSym ctx.analysis.canSuspendClosures c.symbol else false
-    let c2 = if effK then markSym ctx.analysis.needsStackfulClosures c.symbol else false
-    scanClosPass ctx cs (i + 1) n (changed || c1 || c2)
+    let s = scanStmts ctx orig true c.body 0 (@list.len c.body) false
+    let c1 = if s then markSym ctx.analysis.canSuspendClosures c.symbol else false
+    scanClosPass ctx cs (i + 1) n (changed || c1)
 
 fn runFixedPoint : AnalyzeCtx -> List @mir.MirFn -> List @mir.MirClosureFn -> CoroAnalysis with { Mut }
 fn runFixedPoint ctx fns cs =
   let cF = scanFnPass ctx fns 0 (@list.len fns) false
-  let (cC, anyCS, anyCK) = scanClosPass ctx cs 0 (@list.len cs) false
-  let flagChanged = (anyCS && not ctx.anyClosCanSuspend) || (anyCK && not ctx.anyClosNeedsStackful)
+  let (cC, anyCS) = scanClosPass ctx cs 0 (@list.len cs) false
+  let flagChanged = anyCS && not ctx.anyClosCanSuspend
   if cF || cC || flagChanged then
     let nextCtx = AnalyzeCtx {
       analysis = ctx.analysis,
@@ -281,10 +254,7 @@ fn runFixedPoint ctx fns cs =
       swiftAsyncIds = ctx.swiftAsyncIds,
       kotlinAsyncIds = ctx.kotlinAsyncIds,
       wasmAsyncIds = ctx.wasmAsyncIds,
-      wasmPureIds = ctx.wasmPureIds,
       anyClosCanSuspend = anyCS,
-      anyClosNeedsStackful = anyCK,
-      simdUsesStackful = ctx.simdUsesStackful,
       fnOrigins = ctx.fnOrigins,
       closOrigins = ctx.closOrigins
     }
@@ -344,10 +314,9 @@ pub fn analyzeProgramCoro prog wsOpt =
   let swiftAsync = @mutableMap.new ()
   let kotlinAsync = @mutableMap.new ()
   let wasmAsync = @mutableMap.new ()
-  let wasmPure = @mutableMap.new ()
   let _ = indexSwiftDecls prog.swiftForeignDecls 0 (@list.len prog.swiftForeignDecls) swiftAsync
   let _ = indexKotlinDecls prog.kotlinForeignDecls 0 (@list.len prog.kotlinForeignDecls) kotlinAsync
-  let _ = indexWasmDecls prog.wasmForeignDecls 0 (@list.len prog.wasmForeignDecls) wasmAsync wasmPure
+  let _ = indexWasmDecls prog.wasmForeignDecls 0 (@list.len prog.wasmForeignDecls) wasmAsync
   let fnOrig = @mutableMap.new ()
   let clOrig = @mutableMap.new ()
   let _ = precomputeFnOrigins prog.functions 0 (@list.len prog.functions) fnOrig
@@ -358,41 +327,7 @@ pub fn analyzeProgramCoro prog wsOpt =
     swiftAsyncIds = swiftAsync,
     kotlinAsyncIds = kotlinAsync,
     wasmAsyncIds = wasmAsync,
-    wasmPureIds = wasmPure,
     anyClosCanSuspend = false,
-    anyClosNeedsStackful = false,
-    simdUsesStackful = true,
-    fnOrigins = fnOrig,
-    closOrigins = clOrig
-  }
-  runFixedPoint ctx prog.functions prog.closures
-
-pub fn analyzeProgramCoroForWasm : @mir.MirProgram -> Option @typ.CheckedWorkspace -> CoroAnalysis with { Mut }
-pub fn analyzeProgramCoroForWasm prog wsOpt =
-  let a = emptyCoroAnalysis ()
-  let nonSusp = @mutableMap.new ()
-  let _ = populateWsMeta wsOpt nonSusp a.pureForeignSyms
-  let swiftAsync = @mutableMap.new ()
-  let kotlinAsync = @mutableMap.new ()
-  let wasmAsync = @mutableMap.new ()
-  let wasmPure = @mutableMap.new ()
-  let _ = indexSwiftDecls prog.swiftForeignDecls 0 (@list.len prog.swiftForeignDecls) swiftAsync
-  let _ = indexKotlinDecls prog.kotlinForeignDecls 0 (@list.len prog.kotlinForeignDecls) kotlinAsync
-  let _ = indexWasmDecls prog.wasmForeignDecls 0 (@list.len prog.wasmForeignDecls) wasmAsync wasmPure
-  let fnOrig = @mutableMap.new ()
-  let clOrig = @mutableMap.new ()
-  let _ = precomputeFnOrigins prog.functions 0 (@list.len prog.functions) fnOrig
-  let _ = precomputeClosOrigins prog.closures 0 (@list.len prog.closures) clOrig
-  let ctx = AnalyzeCtx {
-    analysis = a,
-    nonSuspendingByEffect = nonSusp,
-    swiftAsyncIds = swiftAsync,
-    kotlinAsyncIds = kotlinAsync,
-    wasmAsyncIds = wasmAsync,
-    wasmPureIds = wasmPure,
-    anyClosCanSuspend = false,
-    anyClosNeedsStackful = false,
-    simdUsesStackful = false,
     fnOrigins = fnOrig,
     closOrigins = clOrig
   }
@@ -418,10 +353,7 @@ pub fn analyzeUnitsCoro units wsOpt =
     swiftAsyncIds = @mutableMap.new (),
     kotlinAsyncIds = @mutableMap.new (),
     wasmAsyncIds = @mutableMap.new (),
-    wasmPureIds = @mutableMap.new (),
     anyClosCanSuspend = false,
-    anyClosNeedsStackful = false,
-    simdUsesStackful = true,
     fnOrigins = fnOrig,
     closOrigins = clOrig
   }

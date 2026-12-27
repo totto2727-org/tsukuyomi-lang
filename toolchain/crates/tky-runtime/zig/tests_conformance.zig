@@ -526,6 +526,99 @@ fn rightErrAfterSleepFiber(ctx: ?*abi.TkyFiberCtx, _: ?*const abi.TkyEnv, _: ?[*
     return abi.TKY_DONE_ERR;
 }
 
+fn mainCoroZipOkCreate() callconv(.c) ?*abi.TkyCoroFrame {
+    const cap = [_]abi.TkyVal{abi.tkyInt(5)};
+    const left = rc.tky_closure_new(leftNestedScopeFiber, 1, &cap);
+    const right = rc.tky_closure_new(rightOkFiber, 0, null);
+    const S = struct {
+        const Frame = struct { hdr: abi.TkyCoroFrame, left: abi.TkyVal, right: abi.TkyVal };
+        fn r(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, rs: c_int, rv: abi.TkyVal, os: ?*c_int, ov: ?*abi.TkyOutcome) callconv(.c) c_int {
+            const f: *Frame = @ptrCast(@alignCast(raw.?));
+            if (f.hdr.state == 0) {
+                return fiber.tky_coro_push_frame(ctx.?, fiber.tky_coro_new_fiber_zip(env, f.left, f.right), 1, &f.hdr);
+            }
+            std.debug.assert(@atomicLoad(i64, &g_children_active, .seq_cst) == 0);
+            @atomicStore(i64, &g_witness_status, rs, .seq_cst);
+            rc.release(rv);
+            os.?.* = rs;
+            ov.?.value = abi.tkyUnit();
+            return abi.TKY_CORO_READY;
+        }
+        fn d(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+            const f: *Frame = @ptrCast(@alignCast(raw.?));
+            rc.release(f.left);
+            rc.release(f.right);
+            rc.tky_coro_free(@ptrCast(f), @sizeOf(Frame));
+        }
+    };
+    const f: *S.Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(S.Frame)).?));
+    f.* = .{ .hdr = .{ .resume_fn = S.r, .drop_fn = S.d }, .left = left, .right = right };
+    return &f.hdr;
+}
+
+fn mainCoroZipCancelCreate() callconv(.c) ?*abi.TkyCoroFrame {
+    const cap = [_]abi.TkyVal{abi.tkyInt(5000)};
+    const left = rc.tky_closure_new(leftNestedScopeFiber, 1, &cap);
+    const right = rc.tky_closure_new(rightErrAfterSleepFiber, 0, null);
+    const S = struct {
+        const Frame = struct { hdr: abi.TkyCoroFrame, left: abi.TkyVal, right: abi.TkyVal };
+        fn r(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, rs: c_int, rv: abi.TkyVal, os: ?*c_int, ov: ?*abi.TkyOutcome) callconv(.c) c_int {
+            const f: *Frame = @ptrCast(@alignCast(raw.?));
+            if (f.hdr.state == 0) {
+                return fiber.tky_coro_push_frame(ctx.?, fiber.tky_coro_new_fiber_zip(env, f.left, f.right), 1, &f.hdr);
+            }
+            std.debug.assert(@atomicLoad(i64, &g_children_active, .seq_cst) == 0);
+            @atomicStore(i64, &g_witness_status, rs, .seq_cst);
+            rc.release(rv);
+            os.?.* = abi.TKY_DONE_OK;
+            ov.?.value = abi.tkyUnit();
+            return abi.TKY_CORO_READY;
+        }
+        fn d(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+            const f: *Frame = @ptrCast(@alignCast(raw.?));
+            rc.release(f.left);
+            rc.release(f.right);
+            rc.tky_coro_free(@ptrCast(f), @sizeOf(Frame));
+        }
+    };
+    const f: *S.Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(S.Frame)).?));
+    f.* = .{ .hdr = .{ .resume_fn = S.r, .drop_fn = S.d }, .left = left, .right = right };
+    return &f.hdr;
+}
+
+fn mainCoroFiberAllErrPriorityCreate() callconv(.c) ?*abi.TkyCoroFrame {
+    const cap = [_]abi.TkyVal{abi.tkyInt(5000)};
+    const c0 = rc.tky_closure_new(leftNestedScopeFiber, 1, &cap);
+    const c1 = rc.tky_closure_new(rightErrAfterSleepFiber, 0, null);
+    const elems = [_]abi.TkyVal{ c0, c1 };
+    const list = rc.tky_list_new(2, &elems);
+    rc.release(c0);
+    rc.release(c1);
+    const S = struct {
+        const Frame = struct { hdr: abi.TkyCoroFrame, list: abi.TkyVal };
+        fn r(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, rs: c_int, rv: abi.TkyVal, os: ?*c_int, ov: ?*abi.TkyOutcome) callconv(.c) c_int {
+            const f: *Frame = @ptrCast(@alignCast(raw.?));
+            if (f.hdr.state == 0) {
+                return fiber.tky_coro_push_frame(ctx.?, fiber.tky_coro_new_fiber_all(env, f.list), 1, &f.hdr);
+            }
+            std.debug.assert(@atomicLoad(i64, &g_children_active, .seq_cst) == 0);
+            @atomicStore(i64, &g_witness_status, rs, .seq_cst);
+            rc.release(rv);
+            os.?.* = abi.TKY_DONE_OK;
+            ov.?.value = abi.tkyUnit();
+            return abi.TKY_CORO_READY;
+        }
+        fn d(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+            const f: *Frame = @ptrCast(@alignCast(raw.?));
+            rc.release(f.list);
+            rc.tky_coro_free(@ptrCast(f), @sizeOf(Frame));
+        }
+    };
+    const f: *S.Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(S.Frame)).?));
+    f.* = .{ .hdr = .{ .resume_fn = S.r, .drop_fn = S.d }, .list = list };
+    return &f.hdr;
+}
+
 fn mainZipOkLifo(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
     const cap = [_]abi.TkyVal{abi.tkyInt(5)};
     const left = rc.tky_closure_new(leftNestedScopeFiber, 1, &cap);
@@ -541,45 +634,24 @@ fn mainZipOkLifo(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.Tky
     return st;
 }
 
-fn mainZipCancelLifo(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
-    const cap = [_]abi.TkyVal{abi.tkyInt(5000)};
-    const left = rc.tky_closure_new(leftNestedScopeFiber, 1, &cap);
-    const right = rc.tky_closure_new(rightErrAfterSleepFiber, 0, null);
-    var zip_out: abi.TkyOutcome = .{};
-    const st = fiber.tky_fiber_zip(ctx.?, env, left, right, &zip_out);
-    std.debug.assert(@atomicLoad(i64, &g_children_active, .seq_cst) == 0);
-    @atomicStore(i64, &g_witness_status, st, .seq_cst);
-    rc.release(zip_out.value);
-    rc.release(left);
-    rc.release(right);
-    out.?.value = abi.tkyUnit();
-    return abi.TKY_DONE_OK;
-}
-
-fn mainFiberAllErrPriority(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
-    const cap = [_]abi.TkyVal{abi.tkyInt(5000)};
-    const c0 = rc.tky_closure_new(leftNestedScopeFiber, 1, &cap);
-    const c1 = rc.tky_closure_new(rightErrAfterSleepFiber, 0, null);
-    const elems = [_]abi.TkyVal{ c0, c1 };
-    const list = rc.tky_list_new(2, &elems);
-    var all_out: abi.TkyOutcome = .{};
-    const st = fiber.tky_fiber_all(ctx.?, env, list, &all_out);
-    std.debug.assert(@atomicLoad(i64, &g_children_active, .seq_cst) == 0);
-    @atomicStore(i64, &g_witness_status, st, .seq_cst);
-    rc.release(all_out.value);
-    rc.release(list);
-    rc.release(c0);
-    rc.release(c1);
-    out.?.value = abi.tkyUnit();
-    return abi.TKY_DONE_OK;
-}
-
 test "formal_conformance: zip ok with nested LIFO finalizers" {
     _ = c.pthread_mutex_lock(&g_runtime_mu);
     defer _ = c.pthread_mutex_unlock(&g_runtime_mu);
     lifoReset();
     const base = rc.tky_live_allocations();
     _ = setenv("TKY_WORKERS", "4", 1);
+    try std.testing.expectEqual(@as(c_int, 0), fiber.tky_runtime_run_coro(mainCoroZipOkCreate));
+    try std.testing.expectEqual(@as(i64, abi.TKY_DONE_OK), @atomicLoad(i64, &g_witness_status, .seq_cst));
+    try std.testing.expectEqualSlices(i64, &.{ 2, 1 }, g_lifo_log[0..g_lifo_len]);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+test "formal_conformance: tky_runtime_run sync main ABI smoke with nested LIFO finalizers" {
+    _ = c.pthread_mutex_lock(&g_runtime_mu);
+    defer _ = c.pthread_mutex_unlock(&g_runtime_mu);
+    lifoReset();
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "1", 1);
     try std.testing.expectEqual(@as(c_int, 0), fiber.tky_runtime_run(mainZipOkLifo));
     try std.testing.expectEqual(@as(i64, abi.TKY_DONE_OK), @atomicLoad(i64, &g_witness_status, .seq_cst));
     try std.testing.expectEqualSlices(i64, &.{ 2, 1 }, g_lifo_log[0..g_lifo_len]);
@@ -593,7 +665,7 @@ test "formal_conformance: sibling error cancels sleeping fiber and runs LIFO fin
     const base = rc.tky_live_allocations();
     _ = setenv("TKY_WORKERS", "4", 1);
     const t0 = fiber.tky_clock_now_ms();
-    try std.testing.expectEqual(@as(c_int, 0), fiber.tky_runtime_run(mainZipCancelLifo));
+    try std.testing.expectEqual(@as(c_int, 0), fiber.tky_runtime_run_coro(mainCoroZipCancelCreate));
     const elapsed = fiber.tky_clock_now_ms() - t0;
     try std.testing.expectEqual(@as(i64, abi.TKY_DONE_ERR), @atomicLoad(i64, &g_witness_status, .seq_cst));
     try std.testing.expectEqualSlices(i64, &.{ 2, 1 }, g_lifo_log[0..g_lifo_len]);
@@ -607,7 +679,7 @@ test "formal_conformance: fiber_all prioritizes ERR over CANCELLED" {
     lifoReset();
     const base = rc.tky_live_allocations();
     _ = setenv("TKY_WORKERS", "4", 1);
-    try std.testing.expectEqual(@as(c_int, 0), fiber.tky_runtime_run(mainFiberAllErrPriority));
+    try std.testing.expectEqual(@as(c_int, 0), fiber.tky_runtime_run_coro(mainCoroFiberAllErrPriorityCreate));
     try std.testing.expectEqual(@as(i64, abi.TKY_DONE_ERR), @atomicLoad(i64, &g_witness_status, .seq_cst));
     try std.testing.expectEqualSlices(i64, &.{ 2, 1 }, g_lifo_log[0..g_lifo_len]);
     try std.testing.expectEqual(base, rc.tky_live_allocations());

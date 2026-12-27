@@ -3,44 +3,14 @@ const builtin = @import("builtin");
 const abi = @import("abi.zig");
 const rc = @import("rc.zig");
 const os = @import("os.zig");
-const ctx_switch = @import("ctx_switch.zig");
 
 // ============================================================================
-// Hybrid Stackless + Pooled Stackful M:N Fiber Scheduler & Sync Primitives
+// Pure Stackless M:N Fiber Scheduler & Sync Primitives
 // ============================================================================
 
 extern "c" fn pthread_mutex_init(mutex: *std.c.pthread_mutex_t, attr: ?*const anyopaque) callconv(.c) c_int;
 extern "c" fn pthread_cond_init(cond: *std.c.pthread_cond_t, attr: ?*const anyopaque) callconv(.c) c_int;
 extern "c" fn signal(sig: c_int, handler: usize) callconv(.c) usize;
-extern "c" fn tky_ctx_switch(from: *abi.TkyCpuCtx, to: *const abi.TkyCpuCtx) callconv(.c) void;
-extern "c" fn tky_fiber_trampoline() callconv(.c) void;
-
-comptime {
-    _ = ctx_switch;
-}
-
-const tsan = if (builtin.sanitize_thread) struct {
-    extern "c" fn __tsan_create_fiber(flags: c_uint) ?*anyopaque;
-    extern "c" fn __tsan_destroy_fiber(fiber: ?*anyopaque) void;
-    extern "c" fn __tsan_get_current_fiber() ?*anyopaque;
-    extern "c" fn __tsan_switch_to_fiber(fiber: ?*anyopaque, flags: c_uint) void;
-} else struct {};
-
-pub const TsanCreateFiberFn = *const fn (c_uint) callconv(.c) ?*anyopaque;
-pub const TsanDestroyFiberFn = *const fn (?*anyopaque) callconv(.c) void;
-pub const TsanGetCurrentFiberFn = *const fn () callconv(.c) ?*anyopaque;
-pub const TsanSwitchToFiberFn = *const fn (?*anyopaque, c_uint) callconv(.c) void;
-
-pub export var tky_tsan_create_fiber_hook: ?TsanCreateFiberFn =
-    if (builtin.sanitize_thread) &tsan.__tsan_create_fiber else null;
-pub export var tky_tsan_destroy_fiber_hook: ?TsanDestroyFiberFn =
-    if (builtin.sanitize_thread) &tsan.__tsan_destroy_fiber else null;
-pub export var tky_tsan_get_current_fiber_hook: ?TsanGetCurrentFiberFn =
-    if (builtin.sanitize_thread) &tsan.__tsan_get_current_fiber else null;
-pub export var tky_tsan_switch_to_fiber_hook: ?TsanSwitchToFiberFn =
-    if (builtin.sanitize_thread) &tsan.__tsan_switch_to_fiber else null;
-
-const TsanFiberHandle = ?*anyopaque;
 
 const SIG_IGN: usize = 1;
 const MAX_WORKERS: usize = 128;
@@ -160,26 +130,20 @@ const TkyZipGroup = struct {
     winner: i32 = 0,
 };
 
-const TkyStackfulExt = struct {
-    cpu: abi.TkyCpuCtx = .{},
-    stack_mmap: ?*anyopaque = null,
-    stack_total_size: usize = 0,
-    child_stack_total: usize = 0,
-    main_fn: ?abi.TkyMainFn = null,
-    native_fn: ?NativeFiberFn = null,
-    native_arg: ?*anyopaque = null,
-    thunk: abi.TkyVal = .{},
-    tsan_fiber: TsanFiberHandle = null,
+const SyncParkWait = struct {
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+    ready: bool = false,
 };
 
 // Compact fiber descriptor (<= 160 bytes on 64-bit).
-// Env and stackful fields are externalized so 100k–1M stackless fibers stay tiny.
+// Env is externalized so 100k–1M stackless fibers stay tiny.
 pub const TkyFiber = struct {
     ctx: abi.TkyFiberCtx = .{},
     outcome: abi.TkyOutcome = .{},
     shared_env: ?*abi.TkySharedEnv = null,
     top_frame: ?*abi.TkyCoroFrame = null,
-    ext: ?*TkyStackfulExt = null,
+    sync_wait: ?*SyncParkWait = null,
     park_arg: ParkArg = .{ .wake_ns = 0 },
     park_commit_fn: ?ParkCommitFn = null,
     wait_wake_fn: ?WaitWakeFn = null,
@@ -190,11 +154,9 @@ pub const TkyFiber = struct {
     next: ?*TkyFiber = null,
     status: c_int = abi.TKY_DONE_OK,
     refs: u32 = 0,
-    child_stack_kb: u32 = 0,
     jobs: u16 = 0,
     park_kind: ParkKind = .none,
     is_main: bool = false,
-    is_stackless: bool = false,
     finished: bool = false,
 };
 
@@ -219,6 +181,7 @@ inline fn fiberStripe(f: *const TkyFiber) usize {
 //   run_mu -> worker.local_mu
 //   primitive.mu -> waitLock(f)
 //   joinLock(f) is always a leaf lock
+//   spare_mu is a leaf lock (serializes spawnSpareWorkerLocked)
 inline fn waitLock(f: *const TkyFiber) *std.c.pthread_mutex_t {
     return &g_wait_locks[fiberStripe(f)];
 }
@@ -227,20 +190,13 @@ inline fn joinLock(f: *const TkyFiber) *std.c.pthread_mutex_t {
     return &g_join_locks[fiberStripe(f)];
 }
 
-const WORKER_STACK_CACHE_CAP: usize = 8;
-const GLOBAL_STACK_POOL_CAP: usize = 64;
-
 const TkyWorker = struct {
     id: i32 = 0,
-    sched_ctx: abi.TkyCpuCtx = .{},
     current: ?*TkyFiber = null,
     local_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     local_head: ?*TkyFiber = null,
     local_tail: ?*TkyFiber = null,
     local_len: u32 = 0,
-    stack_cache: [WORKER_STACK_CACHE_CAP]?*anyopaque = @splat(null),
-    stack_cache_len: u32 = 0,
-    tsan_sched_fiber: TsanFiberHandle = null,
 };
 
 const TkyTimerItem = struct {
@@ -264,7 +220,8 @@ const TkyScheduler = struct {
     worker_cap: usize = 0,
     active_worker_slots: usize = 0,
     worker_stack_size: usize = 0,
-    ffi_handoff_ns: i64 = 5_000_000,
+    ffi_handoff_ns: i64 = 0,
+    spare_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
 
     // Timer min-heap
     timer_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
@@ -288,27 +245,20 @@ const TkyScheduler = struct {
     num_workers: c_int = 0,
 };
 
-var g_fiber_stack_cfg_once: Once = .{};
+var g_page_size_once: Once = .{};
 var g_fiber_page_size: usize = 4096;
-var g_fiber_default_stack_total: usize = 0;
-var g_fiber_stack_pool_enabled: bool = true;
-var g_stack_pool_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-var g_stack_pool: [GLOBAL_STACK_POOL_CAP]?*anyopaque = @splat(null);
-var g_stack_pool_len: u32 = 0;
 
 var g_worker_key: std.c.pthread_key_t = undefined;
 var g_worker_key_once: Once = .{};
 var g_worker_key_ready: u8 = 0;
 
-var g_force_stackful: bool = false;
 var g_stackless_spawned: i64 = 0;
-var g_stackful_spawned: i64 = 0;
-var g_stackful_promotions: i64 = 0;
 var g_ffi_handoff_count: i64 = 0;
 
 var g_ffi_slots: ?[*]abi.TkyFfiSlot = null;
 var g_ffi_slots_cap: usize = 0;
-pub export var g_tky_ffi_monitor: u32 = 0;
+var g_sync_waiters: u32 = 0;
+pub export var g_tky_ffi_monitor: u32 align(64) = 0;
 
 var g_sched: TkyScheduler = .{};
 
@@ -368,14 +318,6 @@ pub export fn tky_rt_stackless_fibers_spawned() callconv(.c) i64 {
     return @atomicLoad(i64, &g_stackless_spawned, .monotonic);
 }
 
-pub export fn tky_rt_stackful_fibers_spawned() callconv(.c) i64 {
-    return @atomicLoad(i64, &g_stackful_spawned, .monotonic);
-}
-
-pub export fn tky_rt_stackful_promotions() callconv(.c) i64 {
-    return @atomicLoad(i64, &g_stackful_promotions, .monotonic);
-}
-
 const SC_NPROCESSORS_ONLN: c_int = if (builtin.os.tag.isDarwin())
     58
 else if (builtin.abi.isAndroid())
@@ -383,27 +325,10 @@ else if (builtin.abi.isAndroid())
 else
     84;
 
-const FIBER_STACK_HOT_KEEP_BYTES: usize = 64 * 1024;
-
-fn initFiberStackCfg() void {
+fn initPageSize() void {
     const sc_page = std.c.sysconf(@intFromEnum(std.c._SC.PAGESIZE));
-    var page_size: usize = if (sc_page > 0) @intCast(sc_page) else 4096;
-    if (page_size == 0) page_size = 4096;
-
-    var usable: usize = 2 * 1024 * 1024;
-    if (parseEnvLong("TKY_FIBER_STACK_KB")) |kb| {
-        if (kb >= 64 and kb <= 65536) {
-            usable = @as(usize, @intCast(kb)) * 1024;
-        }
-    }
-    usable = ((usable + page_size - 1) / page_size) * page_size;
-    if (std.c.getenv("TKY_FIBER_STACK_POOL")) |pool_env| {
-        if (std.mem.eql(u8, std.mem.span(pool_env), "0")) {
-            g_fiber_stack_pool_enabled = false;
-        }
-    }
-    g_fiber_page_size = page_size;
-    g_fiber_default_stack_total = page_size + usable;
+    const page_size: usize = if (sc_page > 0) @intCast(sc_page) else 4096;
+    g_fiber_page_size = if (page_size == 0) 4096 else page_size;
 }
 
 fn initWorkerKey() void {
@@ -436,135 +361,6 @@ fn zipGroupUnref(g_opt: ?*TkyZipGroup) void {
     }
 }
 
-fn munmapStack(mem: *anyopaque, total_size: usize) void {
-    const aligned: *align(std.heap.page_size_min) const anyopaque = @alignCast(mem);
-    _ = std.c.munmap(aligned, total_size);
-}
-
-const FiberStackColdRange = struct {
-    ptr: *align(std.heap.page_size_min) anyopaque,
-    len: usize,
-};
-
-fn fiberStackColdRange(mem: *anyopaque, total_size: usize) ?FiberStackColdRange {
-    const page_size = g_fiber_page_size;
-    if (page_size == 0 or total_size <= page_size) return null;
-    const usable = total_size - page_size;
-    const keep = @max(FIBER_STACK_HOT_KEEP_BYTES, page_size);
-    if (usable <= keep) return null;
-    const cold_len = ((usable - keep) / page_size) * page_size;
-    if (cold_len == 0) return null;
-    const cold_addr = @intFromPtr(mem) + page_size;
-    return .{
-        .ptr = @alignCast(@as(*anyopaque, @ptrFromInt(cold_addr))),
-        .len = cold_len,
-    };
-}
-
-fn fiberStackReclaimColdPages(mem: *anyopaque, total_size: usize) void {
-    const cold = fiberStackColdRange(mem, total_size) orelse return;
-    if (comptime builtin.target.os.tag == .linux) {
-        _ = std.c.madvise(cold.ptr, cold.len, std.c.MADV.DONTNEED);
-    } else if (comptime builtin.target.os.tag.isDarwin()) {
-        // MADV_FREE_REUSABLE = 7
-        _ = std.c.madvise(cold.ptr, cold.len, 7);
-    }
-}
-
-fn fiberStackPrepareForReuse(mem: *anyopaque, total_size: usize) void {
-    if (comptime builtin.target.os.tag.isDarwin()) {
-        const cold = fiberStackColdRange(mem, total_size) orelse return;
-        // MADV_FREE_REUSE = 8
-        _ = std.c.madvise(cold.ptr, cold.len, 8);
-    }
-}
-
-fn fiberStackFree(mem_opt: ?*anyopaque, total_size: usize) void {
-    const mem = mem_opt orelse return;
-    if (g_fiber_stack_pool_enabled and
-        total_size == g_fiber_default_stack_total and
-        @atomicLoad(u8, &g_sched.shutdown, .acquire) == 0)
-    {
-        fiberStackReclaimColdPages(mem, total_size);
-        if (currentWorker()) |cw| {
-            if (cw.stack_cache_len < WORKER_STACK_CACHE_CAP) {
-                cw.stack_cache[cw.stack_cache_len] = mem;
-                cw.stack_cache_len += 1;
-                return;
-            }
-        }
-        mutexLock(&g_stack_pool_mu);
-        if (g_stack_pool_len < GLOBAL_STACK_POOL_CAP) {
-            g_stack_pool[g_stack_pool_len] = mem;
-            g_stack_pool_len += 1;
-            mutexUnlock(&g_stack_pool_mu);
-            return;
-        }
-        mutexUnlock(&g_stack_pool_mu);
-    }
-    munmapStack(mem, total_size);
-}
-
-fn fiberStackAlloc(total_size: usize, page_size: usize) *anyopaque {
-    if (g_fiber_stack_pool_enabled and total_size == g_fiber_default_stack_total) {
-        if (currentWorker()) |cw| {
-            if (cw.stack_cache_len > 0) {
-                cw.stack_cache_len -= 1;
-                const pooled = cw.stack_cache[cw.stack_cache_len].?;
-                fiberStackPrepareForReuse(pooled, total_size);
-                return pooled;
-            }
-        }
-        mutexLock(&g_stack_pool_mu);
-        if (g_stack_pool_len > 0) {
-            g_stack_pool_len -= 1;
-            const pooled = g_stack_pool[g_stack_pool_len].?;
-            mutexUnlock(&g_stack_pool_mu);
-            fiberStackPrepareForReuse(pooled, total_size);
-            return pooled;
-        }
-        mutexUnlock(&g_stack_pool_mu);
-    }
-    const mem = std.c.mmap(
-        null,
-        total_size,
-        .{ .READ = true, .WRITE = true },
-        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-        -1,
-        0,
-    );
-    if (mem == std.c.MAP_FAILED) {
-        fatalWrite("tky_rt: mmap failed for fiber stack\n");
-    }
-    const guard_ptr: *align(std.heap.page_size_min) anyopaque = @alignCast(mem);
-    if (std.c.mprotect(guard_ptr, page_size, .{}) != 0) {
-        fatalWrite("tky_rt: mprotect guard page failed\n");
-    }
-    return mem;
-}
-
-fn workerDrainStackCache(w: *TkyWorker) void {
-    while (w.stack_cache_len > 0) {
-        w.stack_cache_len -= 1;
-        if (w.stack_cache[w.stack_cache_len]) |mem| {
-            munmapStack(mem, g_fiber_default_stack_total);
-            w.stack_cache[w.stack_cache_len] = null;
-        }
-    }
-}
-
-fn globalDrainStackPool() void {
-    mutexLock(&g_stack_pool_mu);
-    while (g_stack_pool_len > 0) {
-        g_stack_pool_len -= 1;
-        if (g_stack_pool[g_stack_pool_len]) |mem| {
-            munmapStack(mem, g_fiber_default_stack_total);
-            g_stack_pool[g_stack_pool_len] = null;
-        }
-    }
-    mutexUnlock(&g_stack_pool_mu);
-}
-
 fn dropCoroStack(top: ?*abi.TkyCoroFrame) void {
     var cur = top;
     while (cur) |frame| {
@@ -594,19 +390,6 @@ fn fiberUnref(f_opt: ?*TkyFiber) void {
         if (f.wait_wake_task) |wt| {
             f.wait_wake_task = null;
             blockingTaskUnref(wt);
-        }
-        if (f.ext) |ext| {
-            f.ext = null;
-            rc.release(ext.thunk);
-            ext.thunk = abi.tkyUnit();
-            if (tky_tsan_destroy_fiber_hook) |destroy_fn| {
-                if (ext.tsan_fiber) |tf| {
-                    destroy_fn(tf);
-                    ext.tsan_fiber = null;
-                }
-            }
-            fiberStackFree(ext.stack_mmap, ext.stack_total_size);
-            std.c.free(@ptrCast(ext));
         }
         std.c.free(@ptrCast(f));
     }
@@ -737,18 +520,58 @@ fn globalPop() ?*TkyFiber {
     return f;
 }
 
+fn wakeSyncWaiterIfPresent(f: *TkyFiber) bool {
+    const sw = @atomicLoad(?*SyncParkWait, &f.sync_wait, .acquire) orelse return false;
+    mutexLock(&sw.mu);
+    sw.ready = true;
+    condSignal(&sw.cv);
+    mutexUnlock(&sw.mu);
+    return true;
+}
+
 fn schedEnqueueBatch(head: *TkyFiber, tail: *TkyFiber, count: u32) void {
     tail.next = null;
+    if (@atomicLoad(u32, &g_sync_waiters, .acquire) == 0) {
+        mutexLock(&g_sched.run_mu);
+        if (g_sched.run_tail) |old_tail| {
+            old_tail.next = head;
+            g_sched.run_tail = tail;
+        } else {
+            g_sched.run_head = head;
+            g_sched.run_tail = tail;
+        }
+        _ = @atomicRmw(u32, &g_sched.global_len, .Add, count, .release);
+        if (count > 1) {
+            condBroadcast(&g_sched.run_cv);
+        } else {
+            condSignal(&g_sched.run_cv);
+        }
+        mutexUnlock(&g_sched.run_mu);
+        return;
+    }
+    var rem_head: ?*TkyFiber = null;
+    var rem_tail: ?*TkyFiber = null;
+    var rem_count: u32 = 0;
+    var cur: ?*TkyFiber = head;
+    while (cur) |node| {
+        const nxt = node.next;
+        node.next = null;
+        if (!wakeSyncWaiterIfPresent(node)) {
+            appendBatch(&rem_head, &rem_tail, &rem_count, node);
+        }
+        cur = nxt;
+    }
+    const rh = rem_head orelse return;
     mutexLock(&g_sched.run_mu);
     if (g_sched.run_tail) |old_tail| {
-        old_tail.next = head;
-        g_sched.run_tail = tail;
+        old_tail.next = rh;
+        g_sched.run_tail = rem_tail.?;
     } else {
-        g_sched.run_head = head;
-        g_sched.run_tail = tail;
+        g_sched.run_head = rh;
+        g_sched.run_tail = rem_tail.?;
     }
-    _ = @atomicRmw(u32, &g_sched.global_len, .Add, count, .release);
-    if (count > 1) {
+    _ = @atomicRmw(u32, &g_sched.global_len, .Add, rem_count, .release);
+    if (rem_count > 1) {
         condBroadcast(&g_sched.run_cv);
     } else {
         condSignal(&g_sched.run_cv);
@@ -757,6 +580,7 @@ fn schedEnqueueBatch(head: *TkyFiber, tail: *TkyFiber, count: u32) void {
 }
 
 fn schedEnqueue(f: *TkyFiber) void {
+    if (@atomicLoad(u32, &g_sync_waiters, .acquire) != 0 and wakeSyncWaiterIfPresent(f)) return;
     if (currentWorker()) |cw| {
         workerPushLocal(cw, f);
         if (@atomicLoad(u32, &g_sched.idle_workers, .seq_cst) > 0) {
@@ -922,7 +746,7 @@ fn sysmonCheckFfiStalls(
     seen_since_ns: *[MAX_WORKERS + 1]i64,
 ) void {
     const active_nw = @atomicLoad(usize, &g_sched.active_worker_slots, .acquire);
-    const threshold_ns = g_sched.ffi_handoff_ns;
+    const threshold_ns = if (g_sched.ffi_handoff_ns > 0) g_sched.ffi_handoff_ns else 5_000_000;
     const slots = g_ffi_slots orelse return;
     for (0..active_nw) |i| {
         const w = g_sched.all_workers[i] orelse continue;
@@ -965,8 +789,14 @@ fn sysmonCheckFfiStalls(
         _ = @atomicRmw(i64, &g_ffi_handoff_count, .Add, 1, .monotonic);
         if (@atomicLoad(u8, &g_sched.shutdown, .acquire) == 0) {
             if (@atomicLoad(u32, &g_sched.idle_workers, .acquire) == 0) {
-                const cur_slots = @atomicLoad(usize, &g_sched.active_worker_slots, .monotonic);
-                _ = spawnSpareWorkerLocked(cur_slots);
+                mutexLock(&g_sched.spare_mu);
+                if (@atomicLoad(u8, &g_sched.shutdown, .acquire) == 0 and
+                    @atomicLoad(u32, &g_sched.idle_workers, .acquire) == 0)
+                {
+                    const cur_slots = @atomicLoad(usize, &g_sched.active_worker_slots, .monotonic);
+                    _ = spawnSpareWorkerLocked(cur_slots);
+                }
+                mutexUnlock(&g_sched.spare_mu);
             } else {
                 mutexLock(&g_sched.run_mu);
                 condBroadcast(&g_sched.run_cv);
@@ -1069,27 +899,8 @@ fn timerThreadMain(_: ?*anyopaque) callconv(.c) ?*anyopaque {
 }
 
 // ============================================================================
-// Fiber Creation (Stackless Fast-Path & Pooled Stackful Extension)
+// Fiber Creation (Pure Stackless CoroFrame)
 // ============================================================================
-
-fn initCpuCtx(cpu: *abi.TkyCpuCtx, f: *TkyFiber, mem: *anyopaque, total_size: usize) void {
-    const stack_top: usize = (@intFromPtr(mem) + total_size) & ~@as(usize, 15);
-    switch (builtin.target.cpu.arch) {
-        .aarch64 => {
-            cpu.regs[0] = @intFromPtr(f); // x19 = TkyFiber*
-            cpu.regs[10] = 0; // x29 (fp) = 0
-            cpu.regs[11] = @intFromPtr(&tky_fiber_trampoline); // x30 (lr)
-            cpu.regs[12] = @intCast(stack_top); // sp (16-byte aligned)
-        },
-        .x86_64 => {
-            cpu.regs[2] = @intFromPtr(f); // r12 = TkyFiber*
-            cpu.regs[1] = 0; // rbp = 0
-            cpu.regs[6] = @intCast(stack_top); // rsp
-            cpu.regs[7] = @intFromPtr(&tky_fiber_trampoline); // rip
-        },
-        else => @compileError("Unsupported architecture for Tsukuyomi stackful fiber initialization"),
-    }
-}
 
 fn retainSharedEnvForChild(
     env: ?*const abi.TkyEnv,
@@ -1117,7 +928,7 @@ fn noteNewLiveFiber(f: *TkyFiber) void {
                 }
             }
         }
-        if (live_after >= 2) {
+        if (live_after >= 2 and @atomicLoad(u32, &g_tky_ffi_monitor, .monotonic) == 0) {
             @atomicStore(u32, &g_tky_ffi_monitor, 1, .release);
         }
         if (live_after == 2) {
@@ -1128,93 +939,6 @@ fn noteNewLiveFiber(f: *TkyFiber) void {
     }
 }
 
-fn currentInheritedChildStack() usize {
-    const pw = currentWorker() orelse return 0;
-    const cur = pw.current orelse return 0;
-    if (cur.ext) |ce| {
-        if (ce.child_stack_total > 0) return ce.child_stack_total;
-    }
-    if (cur.child_stack_kb > 0) {
-        return @as(usize, cur.child_stack_kb) * 1024;
-    }
-    return 0;
-}
-
-fn allocStackfulExt(
-    f: *TkyFiber,
-    is_main: bool,
-    main_fn: ?abi.TkyMainFn,
-    thunk: abi.TkyVal,
-    inherited_child_stack: usize,
-) *TkyStackfulExt {
-    g_fiber_stack_cfg_once.call(initFiberStackCfg);
-    const page_size = g_fiber_page_size;
-    var total_size = g_fiber_default_stack_total;
-    if (!is_main and inherited_child_stack > total_size) {
-        total_size = ((inherited_child_stack + page_size - 1) / page_size) * page_size;
-    }
-    if (is_main) {
-        var usable_stack: usize = 64 * 1024 * 1024;
-        if (parseEnvLong("TKY_MAIN_STACK_MB")) |mb| {
-            if (mb >= 8 and mb <= 1024) {
-                usable_stack = @as(usize, @intCast(mb)) * 1024 * 1024;
-            }
-        }
-        total_size = page_size + usable_stack;
-    }
-    const mem = fiberStackAlloc(total_size, page_size);
-    const ext: *TkyStackfulExt = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(TkyStackfulExt), "tky_stackful_ext").?));
-    ext.* = .{};
-    ext.stack_mmap = mem;
-    ext.stack_total_size = total_size;
-    ext.child_stack_total = inherited_child_stack;
-    ext.main_fn = main_fn;
-    if (thunk.tag != abi.TKY_TAG_UNIT) {
-        rc.tky_promote_shared_val(thunk);
-        ext.thunk = rc.retain(thunk);
-    }
-    if (tky_tsan_create_fiber_hook) |create_fn| {
-        ext.tsan_fiber = create_fn(0);
-    }
-    initCpuCtx(&ext.cpu, f, mem, total_size);
-    return ext;
-}
-
-fn fiberCreateStackful(
-    is_main: bool,
-    main_fn: ?abi.TkyMainFn,
-    thunk: abi.TkyVal,
-    env: ?*const abi.TkyEnv,
-    parent_shared_env: ?*abi.TkySharedEnv,
-) *TkyFiber {
-    g_striped_locks_once.call(initStripedLocks);
-    const parent_w = if (is_main) null else currentWorker();
-    const inherited_child_stack: usize = if (is_main) 0 else currentInheritedChildStack();
-    const jobs: u16 = if (parent_w) |pw|
-        (if (pw.current) |cur| cur.jobs else @intCast(@max(1, g_sched.num_workers)))
-    else
-        @intCast(@max(1, g_sched.num_workers));
-
-    const f: *TkyFiber = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(TkyFiber), "tky_fiber_create").?));
-    f.* = .{};
-    f.jobs = jobs;
-    f.child_stack_kb = @intCast(@min(inherited_child_stack / 1024, std.math.maxInt(u32)));
-    f.is_main = is_main;
-    f.is_stackless = false;
-    f.shared_env = retainSharedEnvForChild(env, parent_shared_env);
-    f.ext = allocStackfulExt(f, is_main, main_fn, thunk, inherited_child_stack);
-    noteNewLiveFiber(f);
-    @atomicStore(u32, &f.ctx.cancelled, 0, .monotonic);
-    @atomicStore(u32, &f.ctx.cancel_mask_depth, 0, .monotonic);
-    f.ctx.fiber = @ptrCast(f);
-    f.ctx._fuel_pad = 0;
-    f.status = abi.TKY_DONE_OK;
-    f.outcome.value = abi.tkyUnit();
-    @atomicStore(u32, &f.refs, 2, .monotonic);
-    _ = @atomicRmw(i64, &g_stackful_spawned, .Add, 1, .monotonic);
-    return f;
-}
-
 fn fiberCreateStacklessFromFrame(
     is_main: bool,
     frame: *abi.TkyCoroFrame,
@@ -1222,7 +946,6 @@ fn fiberCreateStacklessFromFrame(
     parent_shared_env: ?*abi.TkySharedEnv,
 ) *TkyFiber {
     const parent_w = currentWorker();
-    const inherited_child_stack = currentInheritedChildStack();
     const jobs: u16 = if (parent_w) |pw|
         (if (pw.current) |cur| cur.jobs else @intCast(@max(1, g_sched.num_workers)))
     else
@@ -1231,21 +954,44 @@ fn fiberCreateStacklessFromFrame(
     const f: *TkyFiber = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(TkyFiber), "fiber_create_stackless").?));
     f.* = .{};
     f.jobs = jobs;
-    f.child_stack_kb = @intCast(@min(inherited_child_stack / 1024, std.math.maxInt(u32)));
     f.is_main = is_main;
-    f.is_stackless = true;
     f.top_frame = frame;
     f.shared_env = retainSharedEnvForChild(env, parent_shared_env);
     noteNewLiveFiber(f);
     @atomicStore(u32, &f.ctx.cancelled, 0, .monotonic);
     @atomicStore(u32, &f.ctx.cancel_mask_depth, 0, .monotonic);
     f.ctx.fiber = @ptrCast(f);
-    f.ctx._fuel_pad = abi.TKY_CTX_FLAG_STACKLESS;
+    f.ctx._fuel_pad = 0;
     f.status = abi.TKY_DONE_OK;
     f.outcome.value = abi.tkyUnit();
     @atomicStore(u32, &f.refs, 2, .monotonic);
     _ = @atomicRmw(i64, &g_stackless_spawned, .Add, 1, .monotonic);
     return f;
+}
+
+fn coroFrameFromClosureOrSync(
+    closure: abi.TkyVal,
+    argc: u32,
+    argv: ?[*]const abi.TkyVal,
+) ?*abi.TkyCoroFrame {
+    if (tky_coro_from_closure(closure, argc, argv)) |frame| {
+        return frame;
+    }
+    _ = abi.tkyValAsObj(closure, abi.TKY_OBJ_CLOSURE) orelse return null;
+    const frame = allocCoroFrame(TkySyncClosureFrame, syncClosureResume, syncClosureDrop);
+    frame.closure = rc.retain(closure);
+    frame.argc = argc;
+    if (argc > 0) {
+        const src = argv.?;
+        if (argc <= 4) {
+            for (0..argc) |i| frame.inline_argv[i] = rc.retain(src[i]);
+        } else {
+            const ha: [*]abi.TkyVal = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(abi.TkyVal) * argc).?));
+            for (0..argc) |i| ha[i] = rc.retain(src[i]);
+            frame.heap_argv = ha;
+        }
+    }
+    return &frame.hdr;
 }
 
 fn fiberCreateFromThunk(
@@ -1256,14 +1002,11 @@ fn fiberCreateFromThunk(
     g_striped_locks_once.call(initStripedLocks);
     // Promote before coro_create_fn captures values into the child frame.
     rc.tky_promote_shared_val(thunk);
-
-    if (!g_force_stackful) {
-        const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
-        if (tky_coro_from_closure(thunk, 1, &unit_arg)) |frame| {
-            return fiberCreateStacklessFromFrame(false, frame, env, parent_shared_env);
-        }
-    }
-    return fiberCreateStackful(false, null, thunk, env, parent_shared_env);
+    const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
+    const frame = coroFrameFromClosureOrSync(thunk, 1, &unit_arg) orelse {
+        fatalWrite("tky_rt: fiberCreateFromThunk requires a closure\n");
+    };
+    return fiberCreateStacklessFromFrame(false, frame, env, parent_shared_env);
 }
 
 inline fn fiberEnvHint(f: *const TkyFiber, env: ?*const abi.TkyEnv) ?*abi.TkySharedEnv {
@@ -1281,30 +1024,87 @@ inline fn fiberEnvHint(f: *const TkyFiber, env: ?*const abi.TkyEnv) ?*abi.TkySha
 }
 
 // ============================================================================
-// Context Switching, Coroutine Driver & Dynamic Stackful Promotion
+// Coroutine Driver & Synchronous OS-Thread Parking
 // ============================================================================
 
-noinline fn fiberYieldToSched(f: *TkyFiber, kind: ParkKind) void {
-    if (f.is_stackless) {
-        fatalWrite("tky_rt: blocking fiberYieldToSched called on stackless fiber\n");
-    }
-    const w = currentWorker().?;
-    const ext = f.ext.?;
-    f.park_kind = kind;
-    if (tky_tsan_switch_to_fiber_hook) |switch_fn| {
-        if (w.tsan_sched_fiber) |sf| {
-            switch_fn(sf, 0);
+fn fiberParkBlocking(f: *TkyFiber, kind: ParkKind) void {
+    if (kind == .requeue or kind == .preempt) {
+        if (@atomicLoad(i32, &g_sched.live_fibers, .monotonic) > 1) {
+            _ = std.c.sched_yield();
         }
+        return;
     }
-    tky_ctx_switch(&ext.cpu, &w.sched_ctx);
-    f.ctx.worker_id = currentWorker().?.id;
+
+    var sw: SyncParkWait = .{};
+    mutexInit(&sw.mu);
+    condInit(&sw.cv);
+    defer {
+        condDestroy(&sw.cv);
+        mutexDestroy(&sw.mu);
+    }
+    _ = @atomicRmw(u32, &g_sync_waiters, .Add, 1, .seq_cst);
+    @atomicStore(?*SyncParkWait, &f.sync_wait, &sw, .release);
+
+    if (currentWorker()) |w| {
+        if (@atomicLoad(u32, &w.local_len, .acquire) > 0) {
+            mutexLock(&w.local_mu);
+            const lh = w.local_head;
+            const lt = w.local_tail;
+            const lc = w.local_len;
+            w.local_head = null;
+            w.local_tail = null;
+            @atomicStore(u32, &w.local_len, 0, .seq_cst);
+            mutexUnlock(&w.local_mu);
+            if (lh) |head| {
+                schedEnqueueBatch(head, lt.?, lc);
+            }
+        }
+        mutexLock(&g_sched.spare_mu);
+        if (@atomicLoad(u8, &g_sched.shutdown, .acquire) == 0 and
+            @atomicLoad(u32, &g_sched.idle_workers, .acquire) == 0)
+        {
+            const cur_slots = @atomicLoad(usize, &g_sched.active_worker_slots, .monotonic);
+            _ = spawnSpareWorkerLocked(cur_slots);
+        }
+        mutexUnlock(&g_sched.spare_mu);
+    }
+
+    switch (kind) {
+        .timer => schedParkTimer(f, f.park_arg.wake_ns),
+        .join => {
+            const target = f.park_arg.join_target.?;
+            f.park_arg.join_target = null;
+            const jl = joinLock(target);
+            mutexLock(jl);
+            if (target.finished) {
+                mutexUnlock(jl);
+                schedEnqueue(f);
+            } else {
+                f.next = target.waiter;
+                target.waiter = f;
+                mutexUnlock(jl);
+            }
+        },
+        .wait => {
+            const commit = f.park_commit_fn.?;
+            const carg = f.park_arg.commit_arg;
+            f.park_commit_fn = null;
+            f.park_arg.commit_arg = null;
+            commit(f, carg);
+        },
+        else => schedEnqueue(f),
+    }
+
+    mutexLock(&sw.mu);
+    while (!sw.ready) {
+        condWait(&sw.cv, &sw.mu);
+    }
+    mutexUnlock(&sw.mu);
+    @atomicStore(?*SyncParkWait, &f.sync_wait, null, .release);
+    _ = @atomicRmw(u32, &g_sync_waiters, .Sub, 1, .release);
 }
 
 fn finalizeFiberDone(f: *TkyFiber) void {
-    if (f.ext) |ext| {
-        rc.release(ext.thunk);
-        ext.thunk = abi.tkyUnit();
-    }
     if (f.shared_env) |se| {
         f.shared_env = null;
         rc.tky_shared_env_unref(se);
@@ -1353,7 +1153,7 @@ fn resolveFrameEnv(top: ?*abi.TkyCoroFrame, base_env: *const abi.TkyEnv) *const 
     return base_env;
 }
 
-fn driveStackOnStackful(f: *TkyFiber, base_env: *const abi.TkyEnv, out: *abi.TkyOutcome) c_int {
+fn driveCoroSync(f: *TkyFiber, base_env: *const abi.TkyEnv, out: *abi.TkyOutcome) c_int {
     var resume_status: c_int = abi.TKY_DONE_OK;
     var resume_val: abi.TkyVal = abi.tkyUnit();
     var cur_env = resolveFrameEnv(f.top_frame, base_env);
@@ -1409,67 +1209,18 @@ fn driveStackOnStackful(f: *TkyFiber, base_env: *const abi.TkyEnv, out: *abi.Tky
                     fatalWrite("tky_rt: coro frame returned SUSPENDED without park_kind\n");
                 }
                 f.park_kind = .none;
-                if (f.is_stackless and (kind == .requeue or kind == .preempt)) {
+                fiberParkBlocking(f, kind);
+                if (kind == .timer or kind == .requeue) {
                     if (abi.isCancelled(&f.ctx)) {
                         resume_status = abi.TKY_DONE_CANCELLED;
                     }
-                } else {
-                    fiberYieldToSched(f, kind);
-                    if (kind == .timer or kind == .requeue) {
-                        if (abi.isCancelled(&f.ctx)) {
-                            resume_status = abi.TKY_DONE_CANCELLED;
-                        }
-                    }
                 }
-            },
-            .need_stack => {
-                fatalWrite("tky_rt: coro frame returned NEED_STACK on stackful fiber\n");
             },
         }
     }
 
     out.value = abi.tkyUnit();
     return abi.TKY_DONE_OK;
-}
-
-pub export fn tky_fiber_entry(raw_f: *anyopaque) callconv(.c) void {
-    const f: *TkyFiber = @ptrCast(@alignCast(raw_f));
-    f.ctx.worker_id = currentWorker().?.id;
-    const ext = f.ext.?;
-    const base_env = rc.tky_shared_env_ptr(f.shared_env);
-
-    if (f.top_frame != null) {
-        // Promoted seamlessly from stackless execution.
-        f.status = driveStackOnStackful(f, base_env, &f.outcome);
-    } else if (f.is_main and ext.main_fn != null) {
-        f.status = ext.main_fn.?(&f.ctx, base_env, &f.outcome);
-    } else if (ext.native_fn) |nfn| {
-        f.status = nfn(&f.ctx, base_env, ext.native_arg, &f.outcome);
-    } else {
-        const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
-        f.status = rc.tky_closure_call(&f.ctx, base_env, ext.thunk, 1, &unit_arg, &f.outcome);
-    }
-
-    finalizeFiberDone(f);
-    fiberYieldToSched(f, .done);
-    std.c.abort();
-}
-
-fn promoteAndRunStackful(w: *TkyWorker, f: *TkyFiber) void {
-    _ = @atomicRmw(i64, &g_stackful_promotions, .Add, 1, .monotonic);
-    const inherited: usize = @as(usize, f.child_stack_kb) * 1024;
-    const ext = allocStackfulExt(f, false, null, abi.tkyUnit(), inherited);
-    f.ext = ext;
-    f.is_stackless = false;
-    f.ctx._fuel_pad &= ~abi.TKY_CTX_FLAG_STACKLESS;
-    f.park_kind = .none;
-
-    if (tky_tsan_switch_to_fiber_hook) |switch_fn| {
-        if (ext.tsan_fiber) |tf| {
-            switch_fn(tf, 0);
-        }
-    }
-    tky_ctx_switch(&w.sched_ctx, &ext.cpu);
 }
 
 fn stepStacklessFiber(w: *TkyWorker, f: *TkyFiber) void {
@@ -1556,10 +1307,6 @@ fn stepStacklessFiber(w: *TkyWorker, f: *TkyFiber) void {
                 }
                 return;
             },
-            .need_stack => {
-                promoteAndRunStackful(w, f);
-                return;
-            },
         }
     }
 
@@ -1570,9 +1317,6 @@ fn stepStacklessFiber(w: *TkyWorker, f: *TkyFiber) void {
 fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
     const w: *TkyWorker = @ptrCast(@alignCast(arg.?));
     _ = std.c.pthread_setspecific(g_worker_key, @ptrCast(w));
-    if (tky_tsan_get_current_fiber_hook) |get_fn| {
-        w.tsan_sched_fiber = get_fn();
-    }
 
     while (true) {
         const nw = @atomicLoad(usize, &g_sched.active_worker_slots, .acquire);
@@ -1611,26 +1355,9 @@ fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
         }
 
         const f = f_opt.?;
-        if (f.is_stackless) {
-            stepStacklessFiber(w, f);
-        } else {
-            w.current = f;
-            f.ctx.worker_id = w.id;
-            f.ctx.reductions = abi.REDUCTION_BUDGET;
-            f.ctx.fuel = if (@atomicLoad(i32, &g_sched.live_fibers, .acquire) <= 1)
-                abi.SINGLE_FIBER_FUEL_BUDGET
-            else
-                abi.FUEL_BUDGET;
-            f.park_kind = .none;
+        stepStacklessFiber(w, f);
 
-            const ext = f.ext.?;
-            if (tky_tsan_switch_to_fiber_hook) |switch_fn| {
-                if (ext.tsan_fiber) |tf| {
-                    switch_fn(tf, 0);
-                }
-            }
-            tky_ctx_switch(&w.sched_ctx, &ext.cpu);
-        }
+        w.current = null;
 
         // Back on worker's scheduler stack: safe to expose `f` to other workers.
         w.current = null;
@@ -1688,7 +1415,7 @@ fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
                     mutexUnlock(&g_sched.blk_mu);
                 }
                 const rem_live = @atomicRmw(i32, &g_sched.live_fibers, .Sub, 1, .acq_rel) - 1;
-                if (rem_live <= 1) {
+                if (rem_live <= 1 and @atomicLoad(u32, &g_tky_ffi_monitor, .monotonic) != 0) {
                     @atomicStore(u32, &g_tky_ffi_monitor, 0, .release);
                 }
                 fiberUnref(f);
@@ -1696,7 +1423,6 @@ fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
             .none => {},
         }
     }
-    workerDrainStackCache(w);
     rc.tlsCleanupCurrentThread();
     return null;
 }
@@ -1710,6 +1436,57 @@ fn allocCoroFrame(comptime T: type, resume_fn: abi.TkyCoroPollFn, drop_fn: abi.T
     const ptr: *T = @ptrCast(@alignCast(raw));
     ptr.* = .{ .hdr = .{ .resume_fn = resume_fn, .drop_fn = drop_fn } };
     return ptr;
+}
+
+const TkySyncMainFrame = struct {
+    hdr: abi.TkyCoroFrame,
+    entry: ?abi.TkyMainFn = null,
+};
+
+fn syncMainResume(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    raw_frame: ?*abi.TkyCoroFrame,
+    _: c_int,
+    _: abi.TkyVal,
+    out_status: ?*c_int,
+    out_val: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const f: *TkySyncMainFrame = @ptrCast(@alignCast(raw_frame.?));
+    out_status.?.* = f.entry.?(ctx.?, env, out_val.?);
+    return abi.TKY_CORO_READY;
+}
+
+fn syncMainDrop(raw_frame: ?*abi.TkyCoroFrame) callconv(.c) void {
+    const f: *TkySyncMainFrame = @ptrCast(@alignCast(raw_frame.?));
+    rc.tky_shared_env_unref(f.hdr.owned_env);
+    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkySyncMainFrame));
+}
+
+const TkyNativeTaskFrame = struct {
+    hdr: abi.TkyCoroFrame,
+    native_fn: ?NativeFiberFn = null,
+    native_arg: ?*anyopaque = null,
+};
+
+fn nativeTaskResume(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    raw_frame: ?*abi.TkyCoroFrame,
+    _: c_int,
+    _: abi.TkyVal,
+    out_status: ?*c_int,
+    out_val: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const f: *TkyNativeTaskFrame = @ptrCast(@alignCast(raw_frame.?));
+    out_status.?.* = f.native_fn.?(ctx, env, f.native_arg, out_val);
+    return abi.TKY_CORO_READY;
+}
+
+fn nativeTaskDrop(raw_frame: ?*abi.TkyCoroFrame) callconv(.c) void {
+    const f: *TkyNativeTaskFrame = @ptrCast(@alignCast(raw_frame.?));
+    rc.tky_shared_env_unref(f.hdr.owned_env);
+    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyNativeTaskFrame));
 }
 
 const TkySyncClosureFrame = struct {
@@ -1764,22 +1541,6 @@ pub export fn tky_coro_from_closure(
     if (c.coro_create_fn) |create_fn| {
         return create_fn(c.capturesConstPtr(), argc, argv);
     }
-    if ((c.flags & abi.TKY_CLOS_FLAG_SYNC_SAFE) != 0) {
-        const frame = allocCoroFrame(TkySyncClosureFrame, syncClosureResume, syncClosureDrop);
-        frame.closure = rc.retain(closure);
-        frame.argc = argc;
-        if (argc > 0) {
-            const src = argv.?;
-            if (argc <= 4) {
-                for (0..argc) |i| frame.inline_argv[i] = rc.retain(src[i]);
-            } else {
-                const ha: [*]abi.TkyVal = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(abi.TkyVal) * argc).?));
-                for (0..argc) |i| ha[i] = rc.retain(src[i]);
-                frame.heap_argv = ha;
-            }
-        }
-        return &frame.hdr;
-    }
     return null;
 }
 
@@ -1820,16 +1581,11 @@ pub export fn tky_coro_drive_sync(
 ) callconv(.c) c_int {
     const f: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
     const saved_top = f.top_frame;
-    const saved_fuel_pad = f.ctx._fuel_pad;
-    if (f.is_stackless) {
-        f.ctx._fuel_pad &= ~abi.TKY_CTX_FLAG_STACKLESS;
-    }
     root.parent = null;
     f.top_frame = root;
     const base_env = env orelse rc.tky_shared_env_ptr(f.shared_env);
-    const st = driveStackOnStackful(f, base_env, out);
+    const st = driveCoroSync(f, base_env, out);
     f.top_frame = saved_top;
-    f.ctx._fuel_pad = saved_fuel_pad;
     return st;
 }
 
@@ -2001,26 +1757,10 @@ pub export fn tky_coro_park_queue_take(
 // Safepoint & Core Fiber Primitives
 // ============================================================================
 
-inline fn ctxFiberIsStackless(ctx: *const abi.TkyFiberCtx) bool {
-    if (abi.isStackless(ctx)) return true;
-    if (ctx.fiber) |fp| {
-        const f: *const TkyFiber = @ptrCast(@alignCast(fp));
-        return f.is_stackless;
-    }
-    return false;
-}
-
 pub export fn tky_safepoint_slow(ctx: *abi.TkyFiberCtx) callconv(.c) c_int {
     if (abi.isCancelled(ctx)) {
         ctx.fuel = -1;
         return abi.TKY_DONE_CANCELLED;
-    }
-    if (ctxFiberIsStackless(ctx)) {
-        ctx.fuel = if (@atomicLoad(i32, &g_sched.live_fibers, .monotonic) <= 1)
-            abi.SINGLE_FIBER_FUEL_BUDGET
-        else
-            abi.FUEL_BUDGET;
-        return abi.TKY_DONE_OK;
     }
     if (ctx.fiber == null or @atomicLoad(i32, &g_sched.live_fibers, .monotonic) <= 1) {
         ctx.fuel = abi.SINGLE_FIBER_FUEL_BUDGET;
@@ -2036,9 +1776,9 @@ pub export fn tky_safepoint_slow(ctx: *abi.TkyFiberCtx) callconv(.c) c_int {
 
 pub export fn tky_yield_from_safepoint(ctx: *abi.TkyFiberCtx) callconv(.c) c_int {
     if (abi.isCancelled(ctx)) return abi.TKY_DONE_CANCELLED;
-    if (ctxFiberIsStackless(ctx)) return abi.TKY_DONE_OK;
-    const f: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
-    fiberYieldToSched(f, .requeue);
+    if (@atomicLoad(i32, &g_sched.live_fibers, .monotonic) > 1) {
+        _ = std.c.sched_yield();
+    }
     if (abi.isCancelled(ctx)) return abi.TKY_DONE_CANCELLED;
     return abi.TKY_DONE_OK;
 }
@@ -2066,7 +1806,7 @@ pub export fn tky_clock_sleep_ms(ctx: *abi.TkyFiberCtx, ms: i64) callconv(.c) c_
     const f: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
     const delay_ns = ms *| @as(i64, 1_000_000);
     f.park_arg = .{ .wake_ns = monotonicNowNs() +| delay_ns };
-    fiberYieldToSched(f, .timer);
+    fiberParkBlocking(f, .timer);
     if (abi.isCancelled(ctx)) return abi.TKY_DONE_CANCELLED;
     return abi.TKY_DONE_OK;
 }
@@ -2079,7 +1819,7 @@ fn fiberJoinRaw(ctx: *abi.TkyFiberCtx, target: *TkyFiber) void {
     mutexUnlock(jl);
     if (!done) {
         self.park_arg = .{ .join_target = target };
-        fiberYieldToSched(self, .join);
+        fiberParkBlocking(self, .join);
     }
 }
 
@@ -2499,7 +2239,6 @@ fn scopeAcqRelResume(
                 if (tky_coro_from_closure(f.acq_thunk, 1, &unit_arg)) |child| {
                     return tky_coro_push_frame(ctx, child, 1, &f.hdr);
                 }
-                if (abi.isStackless(ctx)) return abi.TKY_CORO_NEED_STACK;
                 var acq_out: abi.TkyOutcome = .{};
                 rs = rc.tky_closure_call(ctx, env, f.acq_thunk, 1, &unit_arg, &acq_out);
                 rv = acq_out.value;
@@ -2522,7 +2261,6 @@ fn scopeAcqRelResume(
                 if (tky_coro_from_closure(f.use_fn, 1, &res_arg)) |child| {
                     return tky_coro_push_frame(ctx, child, 3, &f.hdr);
                 }
-                if (abi.isStackless(ctx)) return abi.TKY_CORO_NEED_STACK;
                 var use_out: abi.TkyOutcome = .{};
                 rs = rc.tky_closure_call(ctx, env, f.use_fn, 1, &res_arg, &use_out);
                 rv = use_out.value;
@@ -2543,7 +2281,6 @@ fn scopeAcqRelResume(
                 if (tky_coro_from_closure(f.rel_fn, 1, &res_arg)) |child| {
                     return tky_coro_push_frame(ctx, child, 5, &f.hdr);
                 }
-                if (abi.isStackless(ctx)) return abi.TKY_CORO_NEED_STACK;
                 var rel_out: abi.TkyOutcome = .{};
                 _ = rc.tky_closure_call(ctx, env, f.rel_fn, 1, &res_arg, &rel_out);
                 rs = abi.TKY_DONE_OK;
@@ -2665,7 +2402,6 @@ fn scopeHookResume(
                 if (tky_coro_from_closure(f.body_thunk, 1, &unit_arg)) |child| {
                     return tky_coro_push_frame(ctx, child, 1, &f.hdr);
                 }
-                if (abi.isStackless(ctx)) return abi.TKY_CORO_NEED_STACK;
                 var body_out: abi.TkyOutcome = .{};
                 rs = rc.tky_closure_call(ctx, env, f.body_thunk, 1, &unit_arg, &body_out);
                 rv = body_out.value;
@@ -2690,7 +2426,6 @@ fn scopeHookResume(
                 if (tky_coro_from_closure(f.hook_thunk, 1, &unit_arg)) |child| {
                     return tky_coro_push_frame(ctx, child, 3, &f.hdr);
                 }
-                if (abi.isStackless(ctx)) return abi.TKY_CORO_NEED_STACK;
                 var hook_out: abi.TkyOutcome = .{};
                 _ = rc.tky_closure_call(ctx, env, f.hook_thunk, 1, &unit_arg, &hook_out);
                 rv = hook_out.value;
@@ -3152,7 +2887,6 @@ fn scheduleRetryResume(
                 if (tky_coro_from_closure(f.thunk, 1, &unit_arg)) |child| {
                     return tky_coro_push_frame(ctx, child, 1, &f.hdr);
                 }
-                if (abi.isStackless(ctx)) return abi.TKY_CORO_NEED_STACK;
                 var res: abi.TkyOutcome = .{};
                 rs = rc.tky_closure_call(ctx, env, f.thunk, 1, &unit_arg, &res);
                 rv = res.value;
@@ -3297,7 +3031,6 @@ fn layerProvideResume(
                     if (tky_coro_from_closure(f.body_thunk, 1, &unit_arg)) |child| {
                         return tky_coro_replace_frame(ctx, child, &f.hdr);
                     }
-                    if (abi.isStackless(ctx)) return abi.TKY_CORO_NEED_STACK;
                     out_status.?.* = rc.tky_closure_call(ctx, env, f.body_thunk, 1, &unit_arg, out_val);
                     return abi.TKY_CORO_READY;
                 };
@@ -3340,7 +3073,6 @@ fn layerProvideResume(
                         const next_state: i32 = if (e.make_fn.tag == abi.TKY_TAG_UNIT) 2 else 3;
                         return tky_coro_push_frame(ctx, child, next_state, &f.hdr);
                     }
-                    if (abi.isStackless(ctx)) return abi.TKY_CORO_NEED_STACK;
                     var step_out: abi.TkyOutcome = .{};
                     rs = rc.tky_closure_call(ctx, rc.tky_shared_env_ptr(f.hdr.owned_env), e.build_fn, 1, &unit_arg, &step_out);
                     rv = step_out.value;
@@ -3386,7 +3118,6 @@ fn layerProvideResume(
                 if (tky_coro_from_closure(e.make_fn, 1, &res_arg)) |child| {
                     return tky_coro_push_frame(ctx, child, 5, &f.hdr);
                 }
-                if (abi.isStackless(ctx)) return abi.TKY_CORO_NEED_STACK;
                 var make_out: abi.TkyOutcome = .{};
                 rs = rc.tky_closure_call(ctx, rc.tky_shared_env_ptr(f.hdr.owned_env), e.make_fn, 1, &res_arg, &make_out);
                 rv = make_out.value;
@@ -3415,7 +3146,6 @@ fn layerProvideResume(
                 if (tky_coro_from_closure(f.body_thunk, 1, &unit_arg)) |child| {
                     return tky_coro_push_frame(ctx, child, 7, &f.hdr);
                 }
-                if (abi.isStackless(ctx)) return abi.TKY_CORO_NEED_STACK;
                 var body_out: abi.TkyOutcome = .{};
                 rs = rc.tky_closure_call(ctx, rc.tky_shared_env_ptr(f.hdr.owned_env), f.body_thunk, 1, &unit_arg, &body_out);
                 rv = body_out.value;
@@ -3448,7 +3178,6 @@ fn layerProvideResume(
                     if (tky_coro_from_closure(f.acquired_rel.?[k], 1, &res_arg)) |child| {
                         return tky_coro_push_frame(ctx, child, 9, &f.hdr);
                     }
-                    if (abi.isStackless(ctx)) return abi.TKY_CORO_NEED_STACK;
                     var rel_out: abi.TkyOutcome = .{};
                     _ = rc.tky_closure_call(ctx, rc.tky_shared_env_ptr(f.hdr.owned_env), f.acquired_rel.?[k], 1, &res_arg, &rel_out);
                     rv = rel_out.value;
@@ -3479,7 +3208,6 @@ fn layerProvideResume(
                 if (tky_coro_from_closure(e.release_fn, 1, &res_arg)) |child| {
                     return tky_coro_push_frame(ctx, child, 11, &f.hdr);
                 }
-                if (abi.isStackless(ctx)) return abi.TKY_CORO_NEED_STACK;
                 var rel_out: abi.TkyOutcome = .{};
                 _ = rc.tky_closure_call(ctx, rc.tky_shared_env_ptr(f.hdr.owned_env), e.release_fn, 1, &res_arg, &rel_out);
                 rv = rel_out.value;
@@ -3773,7 +3501,7 @@ pub export fn tky_deferred_await(
         }
         self.park_commit_fn = deferredParkCommit;
         self.park_arg = .{ .commit_arg = @ptrCast(d) };
-        fiberYieldToSched(self, .wait);
+        fiberParkBlocking(self, .wait);
     }
 }
 
@@ -3914,7 +3642,7 @@ pub export fn tky_queue_offer(ctx: *abi.TkyFiberCtx, qv: abi.TkyVal, v: abi.TkyV
         if (cancelled) return abi.TKY_DONE_CANCELLED;
         self.park_commit_fn = queueOfferParkCommit;
         self.park_arg = .{ .commit_arg = @ptrCast(q) };
-        fiberYieldToSched(self, .wait);
+        fiberParkBlocking(self, .wait);
     }
 }
 
@@ -3948,7 +3676,7 @@ pub export fn tky_queue_take(
         }
         self.park_commit_fn = queueTakeParkCommit;
         self.park_arg = .{ .commit_arg = @ptrCast(q) };
-        fiberYieldToSched(self, .wait);
+        fiberParkBlocking(self, .wait);
     }
 }
 
@@ -4056,7 +3784,6 @@ fn semWithPermitsResume(
             if (tky_coro_from_closure(f.thunk, 1, &unit_arg)) |child| {
                 return tky_coro_replace_frame(ctx, child, &f.hdr);
             }
-            if (abi.isStackless(ctx)) return abi.TKY_CORO_NEED_STACK;
             out_status.?.* = rc.tky_closure_call(ctx, env, f.thunk, 1, &unit_arg, out_val);
             return abi.TKY_CORO_READY;
         }
@@ -4088,7 +3815,6 @@ fn semWithPermitsResume(
         if (tky_coro_from_closure(f.thunk, 1, &unit_arg)) |child| {
             return tky_coro_push_frame(ctx, child, 2, &f.hdr);
         }
-        if (abi.isStackless(ctx)) return abi.TKY_CORO_NEED_STACK;
         var body_out: abi.TkyOutcome = .{};
         const body_st = rc.tky_closure_call(ctx, env, f.thunk, 1, &unit_arg, &body_out);
         if (f.held) {
@@ -4172,7 +3898,7 @@ pub export fn tky_semaphore_with_permits(
         var req: TkySemWaitReq = .{ .sem = s, .need = permits };
         self.park_commit_fn = semParkCommit;
         self.park_arg = .{ .commit_arg = @ptrCast(&req) };
-        fiberYieldToSched(self, .wait);
+        fiberParkBlocking(self, .wait);
     }
 
     var body_out: abi.TkyOutcome = .{};
@@ -4222,23 +3948,9 @@ pub export fn tky_proc_set_jobs(requested: i64) callconv(.c) void {
     const limit = tky_rt_worker_count();
     if (currentWorker()) |w| {
         if (w.current) |cur| {
-            if (cur.ext) |ext| {
-                ext.child_stack_total = ext.stack_total_size;
-                cur.child_stack_kb = @intCast(@min(ext.stack_total_size / 1024, std.math.maxInt(u32)));
-            }
             cur.jobs = if (requested > 0 and requested < limit) @intCast(requested) else @intCast(limit);
         }
     }
-}
-
-// Keep asm-referenced fiber entry and context-switch symbols alive under ThinLTO.
-noinline fn retainFiberAsmSymbolsForThinLto() void {
-    const keep_switch: *const anyopaque = @ptrCast(&tky_ctx_switch);
-    const keep_tramp: *const anyopaque = @ptrCast(&tky_fiber_trampoline);
-    const keep_entry: *const anyopaque = @ptrCast(&tky_fiber_entry);
-    std.mem.doNotOptimizeAway(keep_switch);
-    std.mem.doNotOptimizeAway(keep_tramp);
-    std.mem.doNotOptimizeAway(keep_entry);
 }
 
 pub export fn tky_runtime_run(entry: abi.TkyMainFn) callconv(.c) c_int {
@@ -4250,14 +3962,12 @@ pub export fn tky_runtime_run_coro(entry_create: abi.TkyMainCoroCreateFn) callco
 }
 
 fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn) c_int {
-    retainFiberAsmSymbolsForThinLto();
     if (builtin.target.os.tag != .windows) {
         _ = signal(@intFromEnum(std.c.SIG.PIPE), SIG_IGN);
     }
     os.resetRuntimeExitState();
     g_worker_key_once.call(initWorkerKey);
     g_striped_locks_once.call(initStripedLocks);
-    g_force_stackful = envIsOne("TKY_FORCE_STACKFUL");
 
     g_sched = .{};
     @atomicStore(u8, &g_sched.shutdown, 0, .monotonic);
@@ -4271,11 +3981,13 @@ fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn)
     condInit(&g_sched.timer_cv);
     mutexInit(&g_sched.blk_mu);
     condInit(&g_sched.blk_cv);
+    mutexInit(&g_sched.spare_mu);
     g_sched.blk_head = null;
     g_sched.blk_tail = null;
     g_sched.blk_total_threads = 0;
     g_sched.blk_idle_threads = 0;
 
+    @atomicStore(u32, &g_sync_waiters, 0, .monotonic);
     @atomicStore(u32, &g_tky_ffi_monitor, 0, .monotonic);
     g_sched.num_workers = detectWorkerCount();
     const handoff_ms_raw = parseEnvLong("TKY_FFI_HANDOFF_MS") orelse 5;
@@ -4303,23 +4015,27 @@ fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn)
     }
     @atomicStore(usize, &g_sched.active_worker_slots, nw, .release);
 
-    const main_fiber = if (entry_create) |create_fn| blk: {
-        const mf = create_fn().?;
-        break :blk fiberCreateStacklessFromFrame(true, mf, null, null);
-    } else fiberCreateStackful(true, entry, abi.tkyUnit(), null, null);
+    const main_frame = if (entry_create) |create_fn|
+        create_fn().?
+    else blk: {
+        const mf = allocCoroFrame(TkySyncMainFrame, syncMainResume, syncMainDrop);
+        mf.entry = entry.?;
+        break :blk &mf.hdr;
+    };
+    const main_fiber = fiberCreateStacklessFromFrame(true, main_frame, null, null);
     schedEnqueue(main_fiber);
 
     const WORKER_MIN_STACK_BYTES: usize = 8 * 1024 * 1024;
-    g_fiber_stack_cfg_once.call(initFiberStackCfg);
-    const fiber_usable: usize = if (g_fiber_default_stack_total > g_fiber_page_size)
-        g_fiber_default_stack_total - g_fiber_page_size
+    g_page_size_once.call(initPageSize);
+    const default_worker_stack: usize = if (builtin.sanitize_thread)
+        16 * 1024 * 1024
     else
-        2 * 1024 * 1024;
+        64 * 1024 * 1024;
     const raw_worker_stack: usize = blk: {
         if (parseEnvLong("TKY_MAIN_STACK_MB")) |mb| {
-            if (mb > 0) break :blk @max(WORKER_MIN_STACK_BYTES, @as(usize, @intCast(mb)) * 1024 * 1024);
+            if (mb >= 8 and mb <= 1024) break :blk @as(usize, @intCast(mb)) * 1024 * 1024;
         }
-        break :blk @max(WORKER_MIN_STACK_BYTES, fiber_usable);
+        break :blk @max(WORKER_MIN_STACK_BYTES, default_worker_stack);
     };
     const worker_stack_size: usize =
         ((raw_worker_stack + g_fiber_page_size - 1) / g_fiber_page_size) * g_fiber_page_size;
@@ -4355,11 +4071,17 @@ fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn)
         _ = std.c.pthread_attr_destroy(&worker_attr);
     }
 
-    // Join sysmon FIRST so active_worker_slots is frozen before joining workers.
+    // Join sysmon FIRST, then loop under spare_mu until all spawned workers have been joined.
     _ = std.c.pthread_join(timer_tid, null);
-    const final_nw = @atomicLoad(usize, &g_sched.active_worker_slots, .acquire);
-    for (0..final_nw) |i| {
-        _ = std.c.pthread_join(tids[i], null);
+    var joined: usize = 0;
+    while (true) {
+        mutexLock(&g_sched.spare_mu);
+        const cur_nw = @atomicLoad(usize, &g_sched.active_worker_slots, .acquire);
+        mutexUnlock(&g_sched.spare_mu);
+        if (joined >= cur_nw) break;
+        while (joined < cur_nw) : (joined += 1) {
+            _ = std.c.pthread_join(tids[joined], null);
+        }
     }
     mutexLock(&g_sched.blk_mu);
     condBroadcast(&g_sched.blk_cv);
@@ -4380,7 +4102,6 @@ fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn)
     rc.release(main_fiber.outcome.value);
     main_fiber.outcome.value = abi.tkyUnit();
     fiberUnref(main_fiber);
-    globalDrainStackPool();
 
     std.c.free(@ptrCast(workers));
     std.c.free(@ptrCast(tids));
@@ -4389,8 +4110,10 @@ fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn)
         g_ffi_slots = null;
         g_ffi_slots_cap = 0;
     }
+    @atomicStore(u32, &g_sync_waiters, 0, .monotonic);
     @atomicStore(u32, &g_tky_ffi_monitor, 0, .monotonic);
     if (g_sched.timers) |timers| std.c.free(@ptrCast(timers));
+    mutexDestroy(&g_sched.spare_mu);
     mutexDestroy(&g_sched.blk_mu);
     condDestroy(&g_sched.blk_cv);
     mutexDestroy(&g_sched.run_mu);
@@ -4453,10 +4176,10 @@ pub fn runParallelChunks(
     var batch_tail: ?*TkyFiber = null;
     var batch_count: u32 = 0;
     for (0..num_chunks) |c| {
-        const child = fiberCreateStackful(false, null, abi.tkyUnit(), env, null);
-        const ext = child.ext.?;
-        ext.native_fn = native_fn;
-        ext.native_arg = @ptrCast(tasks_ptr + c * task_stride);
+        const tf = allocCoroFrame(TkyNativeTaskFrame, nativeTaskResume, nativeTaskDrop);
+        tf.native_fn = native_fn;
+        tf.native_arg = @ptrCast(tasks_ptr + c * task_stride);
+        const child = fiberCreateStacklessFromFrame(false, &tf.hdr, env, null);
         child.zip_group = group;
         children[c] = child;
         g_fibers[c] = child;
@@ -4506,23 +4229,6 @@ pub fn runParallelChunks(
     return final_status;
 }
 
-pub fn createFiberForTest(is_main: bool) *TkyFiber {
-    return fiberCreateStackful(is_main, null, abi.tkyUnit(), null, null);
-}
-
-pub fn fiberUnrefForTest(f: *TkyFiber) void {
-    fiberUnref(f);
-}
-
-pub fn fiberStackPtr(f: *const TkyFiber) u64 {
-    const ext = f.ext orelse return 0;
-    return switch (builtin.target.cpu.arch) {
-        .x86_64 => ext.cpu.regs[6],
-        .aarch64 => ext.cpu.regs[12],
-        else => 0,
-    };
-}
-
 // ============================================================================
 // Dedicated Blocking OS Thread Pool (@fiber.blocking) & Stackless Parallel Array
 // ============================================================================
@@ -4538,7 +4244,6 @@ const TkyBlockingTask = struct {
     shared_env: ?*abi.TkySharedEnv = null,
     waiter: ?*TkyFiber = null,
     next: ?*TkyBlockingTask = null,
-    sync_cv: ?*std.c.pthread_cond_t = null,
 };
 
 fn blockingTaskUnref(task: *TkyBlockingTask) void {
@@ -4582,14 +4287,13 @@ fn blockingThreadMain(_: ?*anyopaque) callconv(.c) ?*anyopaque {
         var st: c_int = abi.TKY_DONE_CANCELLED;
         if (@atomicLoad(u32, &task.cancelled, .acquire) == 0) {
             var blk_fiber: TkyFiber = .{
-                .is_stackless = true,
                 .jobs = @intCast(@max(1, g_sched.num_workers)),
             };
             blk_fiber.ctx.fiber = @ptrCast(&blk_fiber);
             blk_fiber.ctx.worker_id = 0;
             blk_fiber.ctx.reductions = abi.REDUCTION_BUDGET;
             blk_fiber.ctx.fuel = abi.SINGLE_FIBER_FUEL_BUDGET;
-            blk_fiber.ctx._fuel_pad = abi.TKY_CTX_FLAG_STACKLESS;
+            blk_fiber.ctx._fuel_pad = 0;
             blk_fiber.shared_env = se;
             const env_ptr = rc.tky_shared_env_ptr(se);
             const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
@@ -4605,9 +4309,7 @@ fn blockingThreadMain(_: ?*anyopaque) callconv(.c) ?*anyopaque {
         task.done = true;
         const waiter = task.waiter;
         task.waiter = null;
-        const cv_opt = task.sync_cv;
         if (waiter) |wf| fiberWaitClear(wf);
-        if (cv_opt) |cv| condSignal(cv);
         mutexUnlock(&task.mu);
 
         if (waiter) |wf| schedEnqueue(wf);
@@ -4766,63 +4468,7 @@ pub export fn tky_fiber_blocking(
     thunk: abi.TkyVal,
     out: *abi.TkyOutcome,
 ) callconv(.c) c_int {
-    if (abi.isCancelled(ctx)) {
-        out.value = abi.tkyUnit();
-        return abi.TKY_DONE_CANCELLED;
-    }
-    const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
-    rc.tky_promote_shared_val(thunk);
-    const task: *TkyBlockingTask = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(TkyBlockingTask), "tky_fiber_blocking").?));
-    task.* = .{};
-    mutexInit(&task.mu);
-    @atomicStore(u32, &task.refs, 2, .monotonic);
-    task.thunk = rc.retain(thunk);
-    task.shared_env = retainSharedEnvForChild(env, fiberEnvHint(self, env));
-    if (self.is_stackless) {
-        var sync_cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER;
-        condInit(&sync_cv);
-        defer condDestroy(&sync_cv);
-        mutexLock(&task.mu);
-        task.sync_cv = &sync_cv;
-        mutexUnlock(&task.mu);
-        blockingPoolEnqueue(task);
-        enterFfiCurrent();
-        defer exitFfiCurrent();
-        mutexLock(&task.mu);
-        while (!task.done) {
-            condWait(&sync_cv, &task.mu);
-        }
-        task.sync_cv = null;
-        const st = task.status;
-        out.* = task.outcome;
-        task.outcome = .{ .value = abi.tkyUnit() };
-        mutexUnlock(&task.mu);
-        blockingTaskUnref(task);
-        return st;
-    }
-    blockingPoolEnqueue(task);
-    while (true) {
-        mutexLock(&task.mu);
-        if (task.done) {
-            const st = task.status;
-            out.* = task.outcome;
-            task.outcome = .{ .value = abi.tkyUnit() };
-            mutexUnlock(&task.mu);
-            blockingTaskUnref(task);
-            return st;
-        }
-        const cancelled = fiberIsCancelledUnmasked(self);
-        mutexUnlock(&task.mu);
-        if (cancelled) {
-            @atomicStore(u32, &task.cancelled, 1, .release);
-            blockingTaskUnref(task);
-            out.value = abi.tkyUnit();
-            return abi.TKY_DONE_CANCELLED;
-        }
-        self.park_commit_fn = blockingTaskParkCommit;
-        self.park_arg = .{ .commit_arg = @ptrCast(task) };
-        fiberYieldToSched(self, .wait);
-    }
+    return tky_coro_drive_sync(ctx, env, tky_coro_new_fiber_blocking(env, thunk), out);
 }
 
 pub const ArrayParPlan = struct {

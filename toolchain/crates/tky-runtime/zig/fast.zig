@@ -172,9 +172,7 @@ pub fn Make(comptime rt: type) type {
         pub const TkyCoroPollFn = abi.TkyCoroPollFn;
         pub const TkyCoroDropFn = abi.TkyCoroDropFn;
         pub const TkyCoroClosureCreateFn = abi.TkyCoroClosureCreateFn;
-        pub const TKY_CTX_FLAG_STACKLESS = abi.TKY_CTX_FLAG_STACKLESS;
         pub const TKY_CLOS_FLAG_NONE = abi.TKY_CLOS_FLAG_NONE;
-        pub const TKY_CLOS_FLAG_NEEDS_STACKFUL = abi.TKY_CLOS_FLAG_NEEDS_STACKFUL;
         pub const TKY_CLOS_FLAG_SYNC_SAFE = abi.TKY_CLOS_FLAG_SYNC_SAFE;
 
         pub inline fn ctxIsStackless(ctx: *const abi.TkyFiberCtx) bool {

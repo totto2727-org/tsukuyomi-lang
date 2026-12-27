@@ -5,8 +5,8 @@ import ael.impl
 # ---- Runtime Invariants ----
 
 ael.Invariant("exclusive_stack_ownership") {
-    title = "Exclusive fiber stack ownership"
-    statement = "At most one OS worker thread owns a fiber stack at any instant; a yielding fiber is never enqueued or timer-parked until after tky_ctx_switch returns to the worker scheduler stack."
+    title = "Exclusive fiber frame ownership"
+    statement = "At most one OS worker thread executes a fiber's CoroFrame stack at any instant; a yielding fiber is never enqueued or timer-parked until after its resume_fn returns to the worker scheduler loop."
     category = "safety"
     scope = [ref.component("tky_runtime")]
 }
@@ -185,7 +185,7 @@ ael.Invariant("std_concurrent_thread_safety") {
 
 ael.Interface("tky_rt_abi") {
     title = "Tsukuyomi C11 Runtime ABI"
-    statement = "C11 static library ABI exposing Perceus RC, hybrid stackless continuation + pooled M:N stackful fibers, structured concurrency, and Scope finalizers to compiled Tsukuyomi programs."
+    statement = "C11 static library ABI exposing Perceus RC, pure stackless CoroFrame M:N fibers, structured concurrency, and Scope finalizers to compiled Tsukuyomi programs."
     mechanism = "api"
     preserves = [
         ref.invariant("exclusive_stack_ownership"),
@@ -232,7 +232,7 @@ ael.Interface("tky_go_c_archive_abi") {
 
 ael.Component("tky_runtime") {
     title = "Tsukuyomi C11 M:N Fiber & Perceus Runtime"
-    statement = "Implements stackful M:N cooperative fiber scheduling, structured @fiber.zip/@fiber.all concurrency, uninterruptible LIFO @scope.acquireRelease finalizers, and thread-safe Perceus reference counting."
+    statement = "Implements pure stackless CoroFrame M:N cooperative fiber scheduling, structured @fiber.zip/@fiber.all concurrency, uninterruptible LIFO @scope.acquireRelease finalizers, and thread-safe Perceus reference counting."
     implements = [ref.interface("tky_rt_abi")]
     preserves = [
         ref.invariant("exclusive_stack_ownership"),
@@ -420,12 +420,12 @@ ael.Operation(ref.component("tky_runtime"), "perceus_rc") {
 # ---- Architectural Decisions ----
 
 ael.Decision("pthread_key_worker_tls") {
-    title = "Use pthread_getspecific for current worker lookup across fiber switches"
+    title = "Use pthread_getspecific for current worker lookup across fiber migrations"
     statement = "Look up the current OS worker thread via a noinline pthread_getspecific helper instead of _Thread_local."
-    rationale = "Clang CSEs _Thread_local addresses across tky_ctx_switch at -O1/-O2, causing migrated fibers to read the previous worker's TLS and corrupt its scheduler stack."
+    rationale = "Avoids stale TLS caching across migrating fibers and worker-thread suspension boundaries under optimizing compilers."
     governs = [ref.component("tky_runtime")]
     rejected_alternatives = {
-        c11_thread_local = "Cached in callee-saved registers across stackful context switches on arm64, causing TSan crashes and cross-worker stack corruption."
+        c11_thread_local = "Can be cached in callee-saved registers across suspension boundaries on arm64, causing TSan crashes and cross-worker corruption."
     }
 }
 
@@ -441,11 +441,11 @@ ael.Decision("cancel_mask_depth_finalizers") {
 
 ael.Decision("hotspot_jni_pthread_trampoline") {
     title = "Trampoline JNI calls from M:N fibers onto an OS pthread"
-    statement = "Marshal HotSpot JNI calls originating from mmap-backed Tsukuyomi M:N fiber stacks through an OS pthread while parking the fiber on tky_jni_awaiter_wait."
-    rationale = "HotSpot rejects AttachCurrentThread from mmap-backed fiber stacks; trampolining onto an OS pthread preserves M:N concurrency and zero Perceus leaks."
+    statement = "Marshal HotSpot JNI calls originating from Tsukuyomi M:N fibers through a dedicated OS pthread while parking the fiber on tky_jni_awaiter_wait."
+    rationale = "Running blocking JNI work on a dedicated OS pthread avoids stalling M:N scheduler workers and preserves zero Perceus leaks."
     governs = [ref.component("tky_optional_bridges")]
     rejected_alternatives = {
-        direct_fiber_attach = "Rejected by HotSpot JVM when invoked from mmap-backed stackful fiber stacks."
+        direct_fiber_attach = "Blocks scheduler worker threads and attaches transient OS contexts directly to HotSpot JVM."
     }
 }
 
@@ -463,7 +463,7 @@ ael.Decision("selective_optional_bridge_linking") {
 
 impl.Bind(ref.component("tky_runtime")) {
     owns = [
-        impl.glob("toolchain/crates/tky-runtime/zig/**", "Zig 0.17.1 modular runtime (M:N scheduler, Perceus RC, collections, buffers, strings, OS, and naked context switch)"),
+        impl.glob("toolchain/crates/tky-runtime/zig/**", "Zig 0.17.1 modular runtime (pure stackless M:N scheduler, Perceus RC, collections, buffers, strings, and OS)"),
         impl.glob("toolchain/crates/tky-runtime/csrc/**", "Public C11 runtime ABI headers (tky_rt.h, tky_ibsl.h, tky_foreign.h)"),
         impl.glob("toolchain/specs/*.fsl", "Formal FSL 5 runtime fiber and Perceus RC specifications"),
     ]
@@ -472,8 +472,7 @@ impl.Bind(ref.component("tky_runtime")) {
         impl.file("toolchain/crates/tky-runtime/zig/root.zig", "Zig runtime root module exporting C11 ABI"),
         impl.file("toolchain/crates/tky-runtime/zig/abi.zig", "C11 ABI struct mirror and comptime layout assertions"),
         impl.file("toolchain/crates/tky-runtime/zig/rc.zig", "Perceus RC, pools, anti-CSE TLS barrier, boxes, closures, and layers"),
-        impl.file("toolchain/crates/tky-runtime/zig/fiber.zig", "M:N fiber scheduler, timers, Scope finalizers, and sync primitives"),
-        impl.file("toolchain/crates/tky-runtime/zig/ctx_switch.zig", "aarch64/x86_64 naked asm callee-saved register context switch"),
+        impl.file("toolchain/crates/tky-runtime/zig/fiber.zig", "Pure stackless M:N fiber scheduler, timers, Scope finalizers, and sync primitives"),
         impl.file("toolchain/crates/tky-runtime/zig/buffer.zig", "64-byte aligned MutableBuffer, IBSL v1 Slab, and SIMD helpers"),
         impl.file("toolchain/crates/tky-runtime/zig/collections.zig", "Perceus COW Array, Map, Set, and Mutable collections"),
         impl.file("toolchain/crates/tky-runtime/zig/string.zig", "UTF-8 String, integer/float math, formatting, and parsing"),
@@ -684,7 +683,7 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("toolchain/compiler/mir/lower_driver.tky", "Package/impl/monomorphization lowering, assembly, and workspace pipeline"),
         impl.file("toolchain/compiler/mir/perceus.tky", "Perceus last-use MRelease insertion pass"),
         impl.file("toolchain/compiler/mir_coro/coro_ir.tky", "Stackless coroutine CFG IR, frame slots, and drop-map representation"),
-        impl.file("toolchain/compiler/mir_coro/coro_analyze.tky", "Effect-row canSuspend and needsStackful fixed-point analysis"),
+        impl.file("toolchain/compiler/mir_coro/coro_analyze.tky", "Effect-row canSuspend fixed-point analysis"),
         impl.file("toolchain/compiler/mir_coro/coro_closure.tky", "Per-closure origin tracking for coroutine suspendability specialization"),
         impl.file("toolchain/compiler/mir_coro/coro_lower.tky", "Structured MIR to continuation-frame state-machine lowering and drop maps"),
         impl.file("toolchain/compiler/mir_coro/coro_wbtest.tky", "Unit tests for mir_coro effect-row analysis and frame lowering"),

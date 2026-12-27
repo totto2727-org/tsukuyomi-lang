@@ -124,8 +124,6 @@ pub const fiber = struct {
     pub extern fn tky_runtime_run(entry: TkyMainFn) callconv(.c) c_int;
     pub extern fn tky_runtime_run_coro(entry_create: abi.TkyMainCoroCreateFn) callconv(.c) c_int;
     pub extern fn tky_rt_stackless_fibers_spawned() callconv(.c) i64;
-    pub extern fn tky_rt_stackful_fibers_spawned() callconv(.c) i64;
-    pub extern fn tky_rt_stackful_promotions() callconv(.c) i64;
     pub extern fn tky_rt_ffi_handoffs() callconv(.c) i64;
     pub extern fn tky_rt_enter_ffi_slow(ctx: ?*TkyFiberCtx) callconv(.c) void;
     pub extern fn tky_rt_exit_ffi_slow(ctx: ?*TkyFiberCtx) callconv(.c) void;

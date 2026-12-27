@@ -444,7 +444,6 @@ const TsanSleepFrame = struct {
     ms: i64 = 0,
     q: abi.TkyVal = .{},
     d: abi.TkyVal = .{},
-    promote: bool = false,
 };
 
 fn tsanSleepResume(
@@ -461,7 +460,6 @@ fn tsanSleepResume(
     var rv = resume_val_in;
     while (true) {
         if (f.hdr.state == 0) {
-            if (f.promote and abi.isStackless(ctx.?)) return abi.TKY_CORO_NEED_STACK;
             if (f.d.tag == abi.TKY_TAG_OBJ) {
                 var st_out: c_int = abi.TKY_DONE_OK;
                 var val_out: abi.TkyOutcome = .{};
@@ -519,7 +517,6 @@ fn tsanSleepCreate(captures: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyV
         .ms = captures.?[0].payload.i64_val,
         .q = rc.retain(captures.?[1]),
         .d = rc.retain(captures.?[2]),
-        .promote = captures.?[3].payload.b_val,
     };
     return &f.hdr;
 }
@@ -539,21 +536,18 @@ fn tsanNoopLegacy(
 fn hybridTsanMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
     const n: usize = 1024;
     const sl0 = fiber.tky_rt_stackless_fibers_spawned();
-    const pr0 = fiber.tky_rt_stackful_promotions();
 
     const q = fiber.tky_queue_unbounded();
     const d = fiber.tky_deferred_make();
     var thunks: [n]abi.TkyVal = undefined;
     for (&thunks, 0..) |*t, i| {
         const use_d = (i & 3) == 0;
-        const do_promote = (i % 128) == 0;
         const caps = [_]abi.TkyVal{
             abi.tkyInt(@intCast(i % 3)),
             q,
             if (use_d) d else abi.tkyUnit(),
-            abi.tkyBool(do_promote),
         };
-        t.* = rc.tky_closure_new_coro(tsanNoopLegacy, tsanSleepCreate, abi.TKY_CLOS_FLAG_NONE, 4, &caps);
+        t.* = rc.tky_closure_new_coro(tsanNoopLegacy, tsanSleepCreate, abi.TKY_CLOS_FLAG_NONE, 3, &caps);
     }
     const list = rc.tky_list_new(@intCast(n), &thunks);
     for (thunks) |t| rc.release(t);
@@ -587,15 +581,14 @@ fn hybridTsanMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.Tk
     std.debug.assert(fiber.tky_queue_size(q) == @as(i64, @intCast(n)));
     std.debug.assert(@atomicLoad(i64, &g_sl_done, .acquire) == @as(i64, @intCast(n)));
     std.debug.assert(fiber.tky_rt_stackless_fibers_spawned() >= sl0 + @as(i64, @intCast(n)));
-    std.debug.assert(fiber.tky_rt_stackful_promotions() >= pr0 + 8);
 
     // Race cancellation wave on stackless sleepers
     var round: usize = 0;
     while (round < 8) : (round += 1) {
-        const fast_caps = [_]abi.TkyVal{ abi.tkyInt(1), abi.tkyUnit(), abi.tkyUnit(), abi.tkyBool(false) };
-        const slow_caps = [_]abi.TkyVal{ abi.tkyInt(500), abi.tkyUnit(), abi.tkyUnit(), abi.tkyBool(false) };
-        const fast = rc.tky_closure_new_coro(tsanNoopLegacy, tsanSleepCreate, abi.TKY_CLOS_FLAG_NONE, 4, &fast_caps);
-        const slow = rc.tky_closure_new_coro(tsanNoopLegacy, tsanSleepCreate, abi.TKY_CLOS_FLAG_NONE, 4, &slow_caps);
+        const fast_caps = [_]abi.TkyVal{ abi.tkyInt(1), abi.tkyUnit(), abi.tkyUnit() };
+        const slow_caps = [_]abi.TkyVal{ abi.tkyInt(500), abi.tkyUnit(), abi.tkyUnit() };
+        const fast = rc.tky_closure_new_coro(tsanNoopLegacy, tsanSleepCreate, abi.TKY_CLOS_FLAG_NONE, 3, &fast_caps);
+        const slow = rc.tky_closure_new_coro(tsanNoopLegacy, tsanSleepCreate, abi.TKY_CLOS_FLAG_NONE, 3, &slow_caps);
         var r_out: abi.TkyOutcome = .{};
         st = fiber.tky_coro_drive_sync(ctx.?, env, fiber.tky_coro_new_fiber_race(env, fast, slow), &r_out);
         std.debug.assert(st == abi.TKY_DONE_OK);
@@ -614,7 +607,7 @@ fn hybridTsanMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.Tk
     return abi.TKY_DONE_OK;
 }
 
-test "tsan_hybrid: 1024+ stackless fibers, work-stealing, timer/deferred/queue, promotion" {
+test "tsan_stackless: 1024+ stackless fibers, work-stealing, timer/deferred/queue" {
     _ = c.pthread_mutex_lock(&g_tsan_mu);
     defer _ = c.pthread_mutex_unlock(&g_tsan_mu);
     @atomicStore(i64, &g_sl_done, 0, .seq_cst);

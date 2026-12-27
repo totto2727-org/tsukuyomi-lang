@@ -277,22 +277,17 @@ pub const TkyClosureFn = *const fn (
     ?*TkyOutcome,
 ) callconv(.c) c_int;
 
-pub const TKY_CTX_FLAG_STACKLESS: i32 = 1;
-
 pub const TkyCoroPoll = enum(c_int) {
     ready = 0,
     suspended = 1,
     tail_call = 2,
-    need_stack = 3,
 };
 
 pub const TKY_CORO_READY: c_int = @intFromEnum(TkyCoroPoll.ready);
 pub const TKY_CORO_SUSPENDED: c_int = @intFromEnum(TkyCoroPoll.suspended);
 pub const TKY_CORO_TAIL_CALL: c_int = @intFromEnum(TkyCoroPoll.tail_call);
-pub const TKY_CORO_NEED_STACK: c_int = @intFromEnum(TkyCoroPoll.need_stack);
 
 pub const TKY_CLOS_FLAG_NONE: u32 = 0;
-pub const TKY_CLOS_FLAG_NEEDS_STACKFUL: u32 = 1;
 pub const TKY_CLOS_FLAG_SYNC_SAFE: u32 = 2;
 
 pub const TkySharedEnv = opaque {};
@@ -391,10 +386,6 @@ pub const TkyRef = extern struct {
     val: i64 = 0,
 };
 
-pub const TkyCpuCtx = extern struct {
-    regs: [22]u64 = @splat(0),
-};
-
 const is_wasm32 = @sizeOf(usize) == 4;
 
 comptime {
@@ -467,7 +458,7 @@ comptime {
     std.debug.assert(@offsetOf(TkyCoroFrame, "state") == (if (is_wasm32) 16 else 32));
     std.debug.assert(@offsetOf(TkyCoroFrame, "flags") == (if (is_wasm32) 20 else 36));
 
-    // TkyClosure / TkyLayer / TkyRef / TkyCpuCtx
+    // TkyClosure / TkyLayer / TkyRef
     std.debug.assert(@offsetOf(TkyClosure, "fn_ptr") == 24);
     std.debug.assert(@offsetOf(TkyClosure, "ncaptures") == (if (is_wasm32) 28 else 32));
     std.debug.assert(@offsetOf(TkyClosure, "flags") == (if (is_wasm32) 32 else 36));
@@ -476,7 +467,6 @@ comptime {
     std.debug.assert(@offsetOf(TkyLayer, "count") == 24);
     std.debug.assert(@sizeOf(TkyLayer) == 32);
     std.debug.assert(@sizeOf(TkyRef) == 32);
-    std.debug.assert(@sizeOf(TkyCpuCtx) == 176);
 }
 
 // ============================================================================
@@ -524,10 +514,6 @@ pub inline fn isCancelled(ctx: *const TkyFiberCtx) bool {
     const mask = @atomicLoad(u32, @constCast(&ctx.cancel_mask_depth), .acquire);
     if (mask != 0) return false;
     return @atomicLoad(u32, @constCast(&ctx.cancelled), .acquire) != 0;
-}
-
-pub inline fn isStackless(ctx: *const TkyFiberCtx) bool {
-    return (ctx._fuel_pad & TKY_CTX_FLAG_STACKLESS) != 0;
 }
 
 pub inline fn f64ToBits(d: f64) u64 {
@@ -583,7 +569,6 @@ test "abi layout and value constructors" {
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(TkySlab));
     try std.testing.expectEqual(@as(usize, 64), @alignOf(TkySlab));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(TkyFiberCtx));
-    try std.testing.expectEqual(@as(usize, 176), @sizeOf(TkyCpuCtx));
 
     const v = tkyInt(-42);
     try std.testing.expectEqual(TKY_TAG_INT, v.tag);

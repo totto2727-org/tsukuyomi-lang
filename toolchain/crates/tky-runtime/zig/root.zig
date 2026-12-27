@@ -11,7 +11,6 @@ pub const abi = @import("abi.zig");
 pub const wasi = if (is_wasm) @import("wasi.zig") else struct {};
 pub const lc = if (is_wasm) @import("libc_wasm32.zig") else struct {};
 pub const rc = @import("rc.zig");
-pub const ctx_switch = if (is_wasm) struct {} else @import("ctx_switch.zig");
 pub const fiber = if (is_wasm) @import("fiber_wasm32.zig") else @import("fiber.zig");
 pub const buffer = @import("buffer.zig");
 pub const collections = @import("collections.zig");
@@ -38,8 +37,6 @@ comptime {
     if (is_wasm) {
         _ = wasi;
         _ = lc;
-    } else {
-        _ = ctx_switch;
     }
     _ = rc;
     _ = fiber;
@@ -53,7 +50,6 @@ test {
     if (!is_wasm) {
         _ = abi;
         _ = rc;
-        _ = ctx_switch;
         _ = fiber;
         _ = buffer;
         _ = collections;
