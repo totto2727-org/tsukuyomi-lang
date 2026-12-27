@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const abi = @import("abi.zig");
 const rc = @import("rc.zig");
+const collections = @import("collections.zig");
 const is_wasm = builtin.target.cpu.arch.isWasm();
 const sys = if (is_wasm) @import("libc_wasm32.zig") else std.c;
 
@@ -453,6 +454,55 @@ pub export fn tky_str_split(s: TkyVal, sep: TkyVal) callconv(.c) TkyVal {
         sys.free(arr);
     }
     return list;
+}
+
+pub export fn tky_str_split_array(s: TkyVal, sep: TkyVal) callconv(.c) TkyVal {
+    const data = strSliceOf(s);
+    const sp = strSliceOf(sep);
+    if (sp.len == 0) {
+        const arr_obj = collections.arrAlloc(abi.TKY_OBJ_ARRAY, data.len);
+        arr_obj.len = data.len;
+        if (arr_obj.data) |dst| {
+            for (data, 0..) |_, i| {
+                dst[i] = tky_str_new(data.ptr + i, 1);
+            }
+        }
+        return abi.tkyObj(&arr_obj.hdr);
+    }
+
+    var cap: usize = 8;
+    var count: usize = 0;
+    var elems: ?[*]TkyVal = @ptrCast(@alignCast(rc.xcalloc(cap, @sizeOf(TkyVal), "tky_str_split_array")));
+    var start: usize = 0;
+    var i: usize = 0;
+
+    if (sp.len == 1) {
+        const sep_ch = sp[0];
+        while (i < data.len) {
+            const pos = std.mem.indexOfScalarPos(u8, data, i, sep_ch) orelse break;
+            appendSplitPart(&elems, &count, &cap, tky_str_new(data.ptr + start, pos - start));
+            i = pos + 1;
+            start = i;
+        }
+    } else {
+        while (i + sp.len <= data.len) {
+            const pos = std.mem.indexOfPos(u8, data, i, sp) orelse break;
+            appendSplitPart(&elems, &count, &cap, tky_str_new(data.ptr + start, pos - start));
+            i = pos + sp.len;
+            start = i;
+        }
+    }
+
+    appendSplitPart(&elems, &count, &cap, tky_str_new(data.ptr + start, data.len - start));
+    const arr_obj = collections.arrAlloc(abi.TKY_OBJ_ARRAY, count);
+    arr_obj.len = count;
+    if (elems) |src| {
+        if (arr_obj.data) |dst| {
+            for (0..count) |j| dst[j] = src[j];
+        }
+        sys.free(src);
+    }
+    return abi.tkyObj(&arr_obj.hdr);
 }
 
 // ============================================================================

@@ -94,6 +94,7 @@ pub const fiber = struct {
     pub extern fn tky_fiber_join(ctx: *TkyFiberCtx, fiber_val: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
     pub extern fn tky_fiber_zip(ctx: *TkyFiberCtx, env: ?*const TkyEnv, left_thunk: TkyVal, right_thunk: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
     pub extern fn tky_fiber_all(ctx: *TkyFiberCtx, env: ?*const TkyEnv, thunk_list: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
+    pub extern fn tky_fiber_all_array(ctx: *TkyFiberCtx, env: ?*const TkyEnv, thunk_arr: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
     pub extern fn tky_fiber_blocking(ctx: *TkyFiberCtx, env: ?*const TkyEnv, thunk: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
     pub extern fn tky_coro_new_fiber_blocking(env: ?*const TkyEnv, thunk: TkyVal) callconv(.c) *TkyCoroFrame;
     pub extern fn tky_coro_new_array_parallel(env: ?*const TkyEnv, mode: i32, chunk_size: i64, count_arg: i64, fn_val: TkyVal, src_arr: TkyVal) callconv(.c) *TkyCoroFrame;
@@ -139,6 +140,7 @@ pub const fiber = struct {
     pub extern fn tky_coro_park_queue_take(ctx: *TkyFiberCtx, qv: TkyVal, resume_state: i32, frame: *TkyCoroFrame, out_status: *c_int, out_val: *TkyOutcome) callconv(.c) c_int;
     pub extern fn tky_coro_new_fiber_zip(env: ?*const TkyEnv, left_thunk: TkyVal, right_thunk: TkyVal) callconv(.c) *TkyCoroFrame;
     pub extern fn tky_coro_new_fiber_all(env: ?*const TkyEnv, thunk_list: TkyVal) callconv(.c) *TkyCoroFrame;
+    pub extern fn tky_coro_new_fiber_all_array(env: ?*const TkyEnv, thunk_arr: TkyVal) callconv(.c) *TkyCoroFrame;
     pub extern fn tky_coro_new_fiber_race(env: ?*const TkyEnv, left_thunk: TkyVal, right_thunk: TkyVal) callconv(.c) *TkyCoroFrame;
     pub extern fn tky_coro_new_clock_timeout(env: ?*const TkyEnv, ms: i64, thunk: TkyVal) callconv(.c) *TkyCoroFrame;
     pub extern fn tky_coro_new_scope_acquire_release(env: ?*const TkyEnv, acq_thunk: TkyVal, rel_fn: TkyVal, use_fn: TkyVal) callconv(.c) *TkyCoroFrame;
@@ -179,6 +181,7 @@ pub const buffer = struct {
     pub extern fn tky_mut_buf_is_aligned64(buf: TkyVal) callconv(.c) bool;
     pub extern fn tky_mut_buf_bytes_ptr(buf: TkyVal) callconv(.c) ?[*]u8;
     pub extern fn tky_mut_buf_resize_zero(buf: TkyVal, new_len: i64) callconv(.c) void;
+    pub extern fn tky_slab_from_array(arr: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_slab_from_list(list: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_slab_from_i64_slice(data: ?[*]const i64, len: u64) callconv(.c) TkyVal;
     pub extern fn tky_slab_len(slab_val: TkyVal) callconv(.c) i64;
@@ -205,6 +208,8 @@ pub const buffer = struct {
 
 pub const collections = struct {
     pub extern fn tky_array_empty() callconv(.c) TkyVal;
+    pub extern fn tky_array_new(len: u32, elems: ?[*]const TkyVal) callconv(.c) TkyVal;
+    pub extern fn tky_array_new_layout(len: u32, elems: ?[*]const TkyVal, layout: u32) callconv(.c) TkyVal;
     pub extern fn tky_array_empty_i64() callconv(.c) TkyVal;
     pub extern fn tky_array_empty_f64() callconv(.c) TkyVal;
     pub extern fn tky_array_from_list(list: TkyVal) callconv(.c) TkyVal;
@@ -296,6 +301,7 @@ pub const collections = struct {
     pub extern fn tky_mut_array_clear(arr: TkyVal) callconv(.c) void;
     pub extern fn tky_mut_array_to_array(arr: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_mut_array_from_array(arr: TkyVal) callconv(.c) TkyVal;
+    pub extern fn tky_mut_array_from_array_layout(arr: TkyVal, layout: u32) callconv(.c) TkyVal;
     pub extern fn tky_mut_array_to_list(arr: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_mut_array_from_list(list: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_imap_empty() callconv(.c) TkyVal;
@@ -308,6 +314,11 @@ pub const collections = struct {
     pub extern fn tky_imap_keys(map: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_imap_values(map: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_imap_entries(map: TkyVal) callconv(.c) TkyVal;
+    pub extern fn tky_imap_keys_array(map: TkyVal) callconv(.c) TkyVal;
+    pub extern fn tky_imap_values_array(map: TkyVal) callconv(.c) TkyVal;
+    pub extern fn tky_imap_entries_array(map: TkyVal) callconv(.c) TkyVal;
+    pub extern fn tky_imap_to_array(map: TkyVal) callconv(.c) TkyVal;
+    pub extern fn tky_imap_from_array(arr: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_imap_to_list(map: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_imap_from_list(list: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_set_empty() callconv(.c) TkyVal;
@@ -317,6 +328,7 @@ pub const collections = struct {
     pub extern fn tky_set_remove(set: TkyVal, elem: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_set_union(a: TkyVal, b: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_set_diff(a: TkyVal, b: TkyVal) callconv(.c) TkyVal;
+    pub extern fn tky_set_from_array(arr: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_set_from_list(list: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_set_to_list(set: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_set_to_array(set: TkyVal) callconv(.c) TkyVal;
@@ -331,6 +343,8 @@ pub const collections = struct {
     pub extern fn tky_mut_map_clear(map: TkyVal) callconv(.c) void;
     pub extern fn tky_mut_map_keys(map: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_mut_map_values(map: TkyVal) callconv(.c) TkyVal;
+    pub extern fn tky_mut_map_keys_array(map: TkyVal) callconv(.c) TkyVal;
+    pub extern fn tky_mut_map_values_array(map: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_mut_map_to_map(map: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_mut_map_from_map(map: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_mut_set_new() callconv(.c) TkyVal;
@@ -342,6 +356,7 @@ pub const collections = struct {
     pub extern fn tky_mut_set_clear(set: TkyVal) callconv(.c) void;
     pub extern fn tky_mut_set_to_set(set: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_mut_set_from_set(set: TkyVal) callconv(.c) TkyVal;
+    pub extern fn tky_mut_set_to_array(set: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_mut_set_to_list(set: TkyVal) callconv(.c) TkyVal;
 };
 

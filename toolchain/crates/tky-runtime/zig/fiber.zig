@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const abi = @import("abi.zig");
 const rc = @import("rc.zig");
 const os = @import("os.zig");
+const collections = @import("collections.zig");
 
 // ============================================================================
 // Pure Stackless M:N Fiber Scheduler & Sync Primitives
@@ -2198,6 +2199,148 @@ pub export fn tky_fiber_all(
     }
     var final_status: c_int = abi.TKY_DONE_OK;
     collectAllResults(children, @intCast(n), &final_status, out);
+    return final_status;
+}
+
+fn collectAllResultsArray(children: [*]*TkyFiber, n: usize, out_status: *c_int, out_val: *abi.TkyOutcome) void {
+    var final_status: c_int = abi.TKY_DONE_OK;
+    var err_val = abi.tkyUnit();
+    const vals: [*]abi.TkyVal = @ptrCast(@alignCast(rc.xcalloc(n, @sizeOf(abi.TkyVal), "collectAllResultsArray").?));
+    for (0..n) |i| vals[i] = abi.tkyUnit();
+
+    for (0..n) |i| {
+        const cs = children[i].status;
+        if (cs == abi.TKY_DONE_ERR and final_status != abi.TKY_DONE_ERR) {
+            rc.release(err_val);
+            final_status = abi.TKY_DONE_ERR;
+            err_val = children[i].outcome.value;
+            children[i].outcome.value = abi.tkyUnit();
+        } else if (final_status == abi.TKY_DONE_OK and cs != abi.TKY_DONE_OK) {
+            final_status = cs;
+            err_val = children[i].outcome.value;
+            children[i].outcome.value = abi.tkyUnit();
+        } else if (cs == abi.TKY_DONE_OK) {
+            vals[i] = children[i].outcome.value;
+            children[i].outcome.value = abi.tkyUnit();
+        } else {
+            rc.release(children[i].outcome.value);
+            children[i].outcome.value = abi.tkyUnit();
+        }
+        fiberUnref(children[i]);
+    }
+    std.c.free(@ptrCast(children));
+
+    if (final_status == abi.TKY_DONE_OK) {
+        out_val.value = collections.tky_array_new(@intCast(n), vals);
+        for (0..n) |i| rc.release(vals[i]);
+        std.c.free(@ptrCast(vals));
+        out_status.* = abi.TKY_DONE_OK;
+        return;
+    }
+    for (0..n) |i| rc.release(vals[i]);
+    std.c.free(@ptrCast(vals));
+    out_val.value = err_val;
+    out_status.* = final_status;
+}
+
+fn spawnAllGroupArray(self: *TkyFiber, env: ?*const abi.TkyEnv, thunk_arr: abi.TkyVal, n: u32) [*]*TkyFiber {
+    const n_usize: usize = @intCast(n);
+    const hint = fiberEnvHint(self, env);
+    const group: *TkyZipGroup = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(TkyZipGroup), "tky_fiber_all_array").?));
+    group.* = .{};
+    mutexInit(&group.mu);
+    @atomicStore(u32, &group.refs, n, .monotonic);
+    group.count = n;
+    const g_fibers: [*]?*TkyFiber = @ptrCast(@alignCast(rc.xcalloc(n_usize, @sizeOf(?*TkyFiber), "tky_fiber_all_array").?));
+    group.fibers = g_fibers;
+
+    const children: [*]*TkyFiber = @ptrCast(@alignCast(rc.xcalloc(n_usize, @sizeOf(*TkyFiber), "tky_fiber_all_array").?));
+    var batch_head: ?*TkyFiber = null;
+    var batch_tail: ?*TkyFiber = null;
+    var batch_count: u32 = 0;
+    for (0..n_usize) |i| {
+        const thunk = collections.tky_array_get(thunk_arr, @intCast(i));
+        const child = fiberCreateFromThunk(thunk, env, hint);
+        child.zip_group = group;
+        children[i] = child;
+        g_fibers[i] = child;
+        rc.release(thunk);
+        appendBatch(&batch_head, &batch_tail, &batch_count, child);
+    }
+    schedEnqueueBatch(batch_head.?, batch_tail.?, batch_count);
+    return children;
+}
+
+fn fiberAllArrayResume(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    raw_frame: ?*abi.TkyCoroFrame,
+    _: c_int,
+    _: abi.TkyVal,
+    out_status: ?*c_int,
+    out_val: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const f: *TkyFiberAllFrame = @ptrCast(@alignCast(raw_frame.?));
+    const self: *TkyFiber = @ptrCast(@alignCast(ctx.?.fiber.?));
+    if (f.hdr.state == 0) {
+        const n_i64 = collections.tky_array_len(f.thunk_list);
+        const n: u32 = if (n_i64 > 0) @intCast(n_i64) else 0;
+        if (n == 0) {
+            out_val.?.value = collections.tky_array_empty();
+            out_status.?.* = abi.TKY_DONE_OK;
+            return abi.TKY_CORO_READY;
+        }
+        f.n = n;
+        f.idx = 0;
+        f.children = spawnAllGroupArray(self, env, f.thunk_list, n);
+        rc.release(f.thunk_list);
+        f.thunk_list = abi.tkyUnit();
+        f.hdr.state = 1;
+    }
+    const children = f.children.?;
+    while (f.idx < f.n) {
+        const child = children[f.idx];
+        if (!fiberFinished(child)) {
+            self.park_arg = .{ .join_target = child };
+            self.park_kind = .join;
+            return abi.TKY_CORO_SUSPENDED;
+        }
+        f.idx += 1;
+    }
+    f.children = null;
+    collectAllResultsArray(children, @intCast(f.n), out_status.?, out_val.?);
+    return abi.TKY_CORO_READY;
+}
+
+pub export fn tky_coro_new_fiber_all_array(
+    env: ?*const abi.TkyEnv,
+    thunk_arr: abi.TkyVal,
+) callconv(.c) *abi.TkyCoroFrame {
+    const frame = allocCoroFrame(TkyFiberAllFrame, fiberAllArrayResume, fiberAllDrop);
+    frame.hdr.owned_env = rc.sharedEnvFromRaw(env);
+    frame.thunk_list = rc.retain(thunk_arr);
+    return &frame.hdr;
+}
+
+pub export fn tky_fiber_all_array(
+    ctx: *abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    thunk_arr: abi.TkyVal,
+    out: *abi.TkyOutcome,
+) callconv(.c) c_int {
+    const n_i64 = collections.tky_array_len(thunk_arr);
+    const n: u32 = if (n_i64 > 0) @intCast(n_i64) else 0;
+    if (n == 0) {
+        out.value = collections.tky_array_empty();
+        return abi.TKY_DONE_OK;
+    }
+    const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
+    const children = spawnAllGroupArray(self, env, thunk_arr, n);
+    for (0..n) |i| {
+        fiberJoinRaw(ctx, children[i]);
+    }
+    var final_status: c_int = abi.TKY_DONE_OK;
+    collectAllResultsArray(children, @intCast(n), &final_status, out);
     return final_status;
 }
 

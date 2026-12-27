@@ -169,7 +169,17 @@ Local patch (no upstream repository): `tsukuyomi-extensions.patch` under `automa
 
 ## Wasm bootstrap seed
 
-### Current pure-LLVM Command seed (`0.4.0-llvm.90a85128aaaa`)
+### Current Array-bridge Command seed (`0.5.0-array-bridge.1362b148ae02`)
+
+- Compiler source commit: `1362b148ae02433388dadb5f05b57f7253c179e8` (pre-pin bridge commit 1/2).
+- Seed version V is [0.5.0-array-bridge.1362b148ae02](https://tsukuyomi-wasm.totto2727.dev/v/0.5.0-array-bridge.1362b148ae02/tky.wasm.zst).
+- Distribution commit D in [tsukuyomi-wasm](https://github.com/totto2727-org/tsukuyomi-wasm/commit/fcf9eb25e7a14809267921f2e6fab722da19edb7) is `fcf9eb25e7a14809267921f2e6fab722da19edb7`.
+- The [pinned mirror](https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/fcf9eb25e7a14809267921f2e6fab722da19edb7/public/v/0.5.0-array-bridge.1362b148ae02/tky.wasm.zst) and versioned URL serve the same 3,999,079-byte `zstd -19` archive (`23,912,079` bytes raw WASI 0.2 Command, zero `wasm-opt`).
+- Raw Wasm SHA-256: `7ad60c947b9a5101172593d67e7de07ae9690e9d70e7b852e518a26d1b3d85eb`.
+- Compressed SHA-256: `807862f5a7e5dc1c21c3b2a0eecfa22be1e0758f817fd474c4a7790190e73118`.
+- Nix SRI: `sha256-gHhi9afl3Bwhw7Kg7s+iK+HgdY+Bf9R0xKd5AZDnMRg=`.
+
+### Previous pure-LLVM Command seed (`0.4.0-llvm.90a85128aaaa`)
 
 - Compiler source commit: `90a85128aaaa473cc9187046f4e584adbfebccab`.
 - Seed version V is [0.4.0-llvm.90a85128aaaa](https://tsukuyomi-wasm.totto2727.dev/v/0.4.0-llvm.90a85128aaaa/tky.wasm.zst).

@@ -411,6 +411,29 @@ pub export fn tky_mut_buf_resize_zero(buf: abi.TkyVal, new_len: i64) callconv(.c
 // Slab (IBSL v1) (12 C ABI exports)
 // ============================================================================
 
+pub export fn tky_slab_from_array(arr: abi.TkyVal) callconv(.c) abi.TkyVal {
+    const obj = abi.tkyValAsObj(arr, abi.TKY_OBJ_ARRAY) orelse {
+        const slab = slabAllocRaw(0, @sizeOf(i64), 0);
+        return abi.tkyObj(&slab.hdr);
+    };
+    const v: *const abi.TkyVec = @ptrCast(@alignCast(obj));
+    const n = v.len;
+    const slab = slabAllocRaw(n, @sizeOf(i64), n * @sizeOf(i64));
+    const dst = slab.dataPtr();
+    if (n > 0 and v.data != null) {
+        if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_I64) {
+            const src: [*]const i64 = @ptrCast(@alignCast(v.data.?));
+            @memcpy(dst[0..n], src[0..n]);
+        } else {
+            for (0..n) |i| {
+                const elem = collections.vecBorrowVal(v, i);
+                dst[i] = elem.payload.i64_val;
+            }
+        }
+    }
+    return abi.tkyObj(&slab.hdr);
+}
+
 pub export fn tky_slab_from_list(list: abi.TkyVal) callconv(.c) abi.TkyVal {
     const n: usize = rc.tky_box_len(list);
     const slab = slabAllocRaw(n, @sizeOf(i64), n * @sizeOf(i64));

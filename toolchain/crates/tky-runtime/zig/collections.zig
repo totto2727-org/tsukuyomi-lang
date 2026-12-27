@@ -663,6 +663,50 @@ fn htCollectSortedKvs(m: *const abi.TkyMap) ?[*]KvPair {
     return kvs;
 }
 
+fn htKeysArray(m: *const abi.TkyMap) abi.TkyVal {
+    if (m.len == 0) return abi.tkyObj(&arrAlloc(abi.TKY_OBJ_ARRAY, 0).hdr);
+    const arr = arrAlloc(abi.TKY_OBJ_ARRAY, m.len);
+    const keys = arr.data.?;
+    const slots = m.slots.?;
+    var k: usize = 0;
+    for (0..m.cap) |i| {
+        if (slots[i].state == slot_occupied) {
+            keys[k] = rc.retain(slots[i].key);
+            k += 1;
+        }
+    }
+    arr.len = k;
+    if (k > 1) {
+        rc.qsort(@ptrCast(keys), k, @sizeOf(abi.TkyVal), cmpValC);
+    }
+    return abi.tkyObj(&arr.hdr);
+}
+
+fn htValuesArray(m: *const abi.TkyMap) abi.TkyVal {
+    const kvs = htCollectSortedKvs(m) orelse return abi.tkyObj(&arrAlloc(abi.TKY_OBJ_ARRAY, 0).hdr);
+    defer sys.free(@ptrCast(kvs));
+    const n = m.len;
+    const arr = arrAlloc(abi.TKY_OBJ_ARRAY, n);
+    const vals = arr.data.?;
+    for (0..n) |i| vals[i] = rc.retain(kvs[i].val);
+    arr.len = n;
+    return abi.tkyObj(&arr.hdr);
+}
+
+fn htEntriesArray(m: *const abi.TkyMap) abi.TkyVal {
+    const kvs = htCollectSortedKvs(m) orelse return abi.tkyObj(&arrAlloc(abi.TKY_OBJ_ARRAY, 0).hdr);
+    defer sys.free(@ptrCast(kvs));
+    const n = m.len;
+    const arr = arrAlloc(abi.TKY_OBJ_ARRAY, n);
+    const pairs = arr.data.?;
+    for (0..n) |i| {
+        const fs = [_]abi.TkyVal{ kvs[i].key, kvs[i].val };
+        pairs[i] = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &fs);
+    }
+    arr.len = n;
+    return abi.tkyObj(&arr.hdr);
+}
+
 fn htKeysList(m: *const abi.TkyMap) abi.TkyVal {
     if (m.len == 0) return rc.tky_list_new(0, null);
     const raw = rc.xcalloc(m.len, @sizeOf(abi.TkyVal), "tky_ht_keys_list");
@@ -775,6 +819,32 @@ fn htConvertKind(comptime from_kind: u32, comptime to_kind: u32, handle: abi.Tky
 
 pub export fn tky_array_empty() callconv(.c) abi.TkyVal {
     return abi.tkyObj(&arrAlloc(abi.TKY_OBJ_ARRAY, 0).hdr);
+}
+
+pub export fn tky_array_new(len: u32, elems: ?[*]const abi.TkyVal) callconv(.c) abi.TkyVal {
+    const n: usize = len;
+    const arr = arrAlloc(abi.TKY_OBJ_ARRAY, n);
+    arr.len = n;
+    if (n > 0) {
+        const src = elems.?;
+        const dst = arr.data.?;
+        for (0..n) |i| dst[i] = rc.retain(src[i]);
+    }
+    return abi.tkyObj(&arr.hdr);
+}
+
+pub export fn tky_array_new_layout(len: u32, elems: ?[*]const abi.TkyVal, layout: u32) callconv(.c) abi.TkyVal {
+    if (!isFlatLayoutId(layout)) return tky_array_new(len, elems);
+    const n: usize = len;
+    if (n == 0) return abi.tkyObj(&arrAllocLayout(abi.TKY_OBJ_ARRAY, layout, 0).hdr);
+    const src = elems.?;
+    for (0..n) |i| {
+        if (!valMatchesLayout(layout, src[i])) return tky_array_new(len, elems);
+    }
+    const arr = arrAllocLayout(abi.TKY_OBJ_ARRAY, layout, n);
+    arr.len = n;
+    for (0..n) |i| vecWriteFlatSlotAssumeMatch(arr, i, src[i]);
+    return abi.tkyObj(&arr.hdr);
 }
 
 pub export fn tky_array_from_list(list: abi.TkyVal) callconv(.c) abi.TkyVal {
@@ -1654,6 +1724,14 @@ pub export fn tky_mut_array_from_array(arr: abi.TkyVal) callconv(.c) abi.TkyVal 
     return vecConvertKind(abi.TKY_OBJ_ARRAY, abi.TKY_OBJ_MUT_ARRAY, arr);
 }
 
+pub export fn tky_mut_array_from_array_layout(arr: abi.TkyVal, layout: u32) callconv(.c) abi.TkyVal {
+    const res = vecConvertKind(abi.TKY_OBJ_ARRAY, abi.TKY_OBJ_MUT_ARRAY, arr);
+    if (isFlatLayoutId(layout)) {
+        tky_mut_array_ensure_layout_obj_inplace(abi.tkyValAsObj(res, abi.TKY_OBJ_MUT_ARRAY), layout);
+    }
+    return res;
+}
+
 pub export fn tky_mut_array_to_list(arr: abi.TkyVal) callconv(.c) abi.TkyVal {
     return vecToList(abi.TKY_OBJ_MUT_ARRAY, arr);
 }
@@ -2398,6 +2476,39 @@ pub export fn tky_imap_entries(map: abi.TkyVal) callconv(.c) abi.TkyVal {
     return htEntriesList(m);
 }
 
+pub export fn tky_imap_keys_array(map: abi.TkyVal) callconv(.c) abi.TkyVal {
+    const m = mapAs(map, abi.TKY_OBJ_IMAP) orelse return tky_array_empty();
+    return htKeysArray(m);
+}
+
+pub export fn tky_imap_values_array(map: abi.TkyVal) callconv(.c) abi.TkyVal {
+    const m = mapAs(map, abi.TKY_OBJ_IMAP) orelse return tky_array_empty();
+    return htValuesArray(m);
+}
+
+pub export fn tky_imap_entries_array(map: abi.TkyVal) callconv(.c) abi.TkyVal {
+    const m = mapAs(map, abi.TKY_OBJ_IMAP) orelse return tky_array_empty();
+    return htEntriesArray(m);
+}
+
+pub export fn tky_imap_to_array(map: abi.TkyVal) callconv(.c) abi.TkyVal {
+    return tky_imap_entries_array(map);
+}
+
+pub export fn tky_imap_from_array(arr: abi.TkyVal) callconv(.c) abi.TkyVal {
+    const m = htAlloc(abi.TKY_OBJ_IMAP);
+    const v = vecAs(arr, abi.TKY_OBJ_ARRAY) orelse return abi.tkyObj(&m.hdr);
+    for (0..v.len) |i| {
+        const pair = vecBorrowVal(v, i);
+        const k = rc.tky_box_get(pair, 0);
+        const val = rc.tky_box_get(pair, 1);
+        htSetInplace(m, k, val);
+        rc.release(k);
+        rc.release(val);
+    }
+    return abi.tkyObj(&m.hdr);
+}
+
 pub export fn tky_imap_to_list(map: abi.TkyVal) callconv(.c) abi.TkyVal {
     return tky_imap_entries(map);
 }
@@ -2501,11 +2612,19 @@ pub export fn tky_set_to_list(set: abi.TkyVal) callconv(.c) abi.TkyVal {
     return htKeysList(s);
 }
 
+pub export fn tky_set_from_array(arr: abi.TkyVal) callconv(.c) abi.TkyVal {
+    const s = htAlloc(abi.TKY_OBJ_SET);
+    const v = vecAs(arr, abi.TKY_OBJ_ARRAY) orelse return abi.tkyObj(&s.hdr);
+    for (0..v.len) |i| {
+        const elem = vecBorrowVal(v, i);
+        htSetInplace(s, elem, abi.tkyUnit());
+    }
+    return abi.tkyObj(&s.hdr);
+}
+
 pub export fn tky_set_to_array(set: abi.TkyVal) callconv(.c) abi.TkyVal {
-    const list = tky_set_to_list(set);
-    const arr = tky_array_from_list(list);
-    rc.release(list);
-    return arr;
+    const s = mapAs(set, abi.TKY_OBJ_SET) orelse return tky_array_empty();
+    return htKeysArray(s);
 }
 
 // ============================================================================
@@ -2554,6 +2673,16 @@ pub export fn tky_mut_map_remove(map: abi.TkyVal, key: abi.TkyVal) callconv(.c) 
 pub export fn tky_mut_map_clear(map: abi.TkyVal) callconv(.c) void {
     const m = mapAs(map, abi.TKY_OBJ_MUT_MAP) orelse return;
     htClear(m);
+}
+
+pub export fn tky_mut_map_keys_array(map: abi.TkyVal) callconv(.c) abi.TkyVal {
+    const m = mapAs(map, abi.TKY_OBJ_MUT_MAP) orelse return tky_array_empty();
+    return htKeysArray(m);
+}
+
+pub export fn tky_mut_map_values_array(map: abi.TkyVal) callconv(.c) abi.TkyVal {
+    const m = mapAs(map, abi.TKY_OBJ_MUT_MAP) orelse return tky_array_empty();
+    return htValuesArray(m);
 }
 
 pub export fn tky_mut_map_keys(map: abi.TkyVal) callconv(.c) abi.TkyVal {
@@ -2619,6 +2748,11 @@ pub export fn tky_mut_set_to_set(set: abi.TkyVal) callconv(.c) abi.TkyVal {
 
 pub export fn tky_mut_set_from_set(set: abi.TkyVal) callconv(.c) abi.TkyVal {
     return htConvertKind(abi.TKY_OBJ_SET, abi.TKY_OBJ_MUT_SET, set);
+}
+
+pub export fn tky_mut_set_to_array(set: abi.TkyVal) callconv(.c) abi.TkyVal {
+    const s = mapAs(set, abi.TKY_OBJ_MUT_SET) orelse return tky_array_empty();
+    return htKeysArray(s);
 }
 
 pub export fn tky_mut_set_to_list(set: abi.TkyVal) callconv(.c) abi.TkyVal {

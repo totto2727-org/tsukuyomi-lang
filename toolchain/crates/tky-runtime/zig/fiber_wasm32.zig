@@ -7,6 +7,7 @@ const rc = @import("rc.zig");
 const wasi = @import("wasi.zig");
 const lc = @import("libc_wasm32.zig");
 const os = @import("os_wasm32.zig");
+const collections = @import("collections.zig");
 
 pub const NativeFiberFn = *const fn (
     ?*abi.TkyFiberCtx,
@@ -803,6 +804,58 @@ pub export fn tky_coro_new_fiber_all(env: ?*const abi.TkyEnv, thunk_list: abi.Tk
     const f = allocCoroFrame(TkyFiberAllFrame, fiberAllResume, fiberAllDrop);
     f.hdr.owned_env = rc.sharedEnvFromRaw(env);
     f.thunk_list = rc.retain(thunk_list);
+    return &f.hdr;
+}
+
+fn fiberAllArrayResume(ctx_o: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, r_st: c_int, r_val: abi.TkyVal, out_st: ?*c_int, out_val: ?*abi.TkyOutcome) callconv(.c) c_int {
+    const ctx = ctx_o.?;
+    const f: *TkyFiberAllFrame = @ptrCast(@alignCast(raw.?));
+    if (f.hdr.state == 0) {
+        rc.release(r_val);
+        const n_i64 = collections.tky_array_len(f.thunk_list);
+        f.count = if (n_i64 > 0) @intCast(n_i64) else 0;
+        if (f.count == 0) {
+            out_st.?.* = abi.TKY_DONE_OK;
+            out_val.?.* = .{ .value = collections.tky_array_empty() };
+            return abi.TKY_CORO_READY;
+        }
+        const vs: [*]abi.TkyVal = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(abi.TkyVal) * f.count).?));
+        for (0..f.count) |i| vs[i] = abi.tkyUnit();
+        f.vals = vs;
+        f.idx = 0;
+    } else {
+        if (r_st != abi.TKY_DONE_OK) {
+            out_st.?.* = r_st;
+            out_val.?.* = .{ .value = r_val };
+            return abi.TKY_CORO_READY;
+        }
+        f.vals.?[f.idx] = r_val;
+        f.idx += 1;
+    }
+    while (f.idx < f.count) {
+        const th = collections.tky_array_get(f.thunk_list, @intCast(f.idx));
+        var st: c_int = abi.TKY_DONE_OK;
+        var res: abi.TkyOutcome = .{};
+        const p = pushThunkOrFallback(ctx, env, th, 0, null, 1, &f.hdr, &st, &res);
+        rc.release(th);
+        if (p != abi.TKY_CORO_READY) return p;
+        if (st != abi.TKY_DONE_OK) {
+            out_st.?.* = st;
+            out_val.?.* = res;
+            return abi.TKY_CORO_READY;
+        }
+        f.vals.?[f.idx] = res.value;
+        f.idx += 1;
+    }
+    out_st.?.* = abi.TKY_DONE_OK;
+    out_val.?.* = .{ .value = collections.tky_array_new(f.count, f.vals) };
+    return abi.TKY_CORO_READY;
+}
+
+pub export fn tky_coro_new_fiber_all_array(env: ?*const abi.TkyEnv, thunk_arr: abi.TkyVal) callconv(.c) *abi.TkyCoroFrame {
+    const f = allocCoroFrame(TkyFiberAllFrame, fiberAllArrayResume, fiberAllDrop);
+    f.hdr.owned_env = rc.sharedEnvFromRaw(env);
+    f.thunk_list = rc.retain(thunk_arr);
     return &f.hdr;
 }
 
@@ -1619,6 +1672,38 @@ pub export fn tky_fiber_all(
         vals[i] = item_out.value;
     }
     out.value = rc.tky_list_new(n, vals);
+    for (0..n) |j| rc.release(vals[j]);
+    return abi.TKY_DONE_OK;
+}
+
+pub export fn tky_fiber_all_array(
+    ctx: *abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    thunk_arr: abi.TkyVal,
+    out: *abi.TkyOutcome,
+) callconv(.c) c_int {
+    const n_i64 = collections.tky_array_len(thunk_arr);
+    const n: u32 = if (n_i64 > 0) @intCast(n_i64) else 0;
+    if (n == 0) {
+        out.value = collections.tky_array_empty();
+        return abi.TKY_DONE_OK;
+    }
+    const raw = rc.xcalloc(n, @sizeOf(abi.TkyVal), "tky_fiber_all_array").?;
+    const vals: [*]abi.TkyVal = @ptrCast(@alignCast(raw));
+    defer lc.wFree(raw);
+    for (0..n) |i| {
+        const th = collections.tky_array_get(thunk_arr, @intCast(i));
+        var item_out: abi.TkyOutcome = .{};
+        const st = rc.tky_closure_call(ctx, env, th, 0, null, &item_out);
+        rc.release(th);
+        if (st != abi.TKY_DONE_OK) {
+            for (0..i) |j| rc.release(vals[j]);
+            out.value = item_out.value;
+            return st;
+        }
+        vals[i] = item_out.value;
+    }
+    out.value = collections.tky_array_new(n, vals);
     for (0..n) |j| rc.release(vals[j]);
     return abi.TKY_DONE_OK;
 }

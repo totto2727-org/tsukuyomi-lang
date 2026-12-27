@@ -247,6 +247,21 @@ pub export fn tky_set_args(argc: c_int, argv: ?[*]?[*:0]u8) callconv(.c) void {
     g_argv = ptrs;
 }
 
+pub export fn tky_env_args_array() callconv(.c) TkyVal {
+    initWasiArgsOnce();
+    if (g_argc <= 1 or g_argv == null) return collections.tky_array_empty();
+    const n = g_argc - 1;
+    const arr_obj = collections.arrAlloc(abi.TKY_OBJ_ARRAY, n);
+    arr_obj.len = n;
+    if (arr_obj.data) |dst| {
+        for (0..n) |i| {
+            const s: [*:0]const u8 = @ptrCast(g_argv.?[i + 1]);
+            dst[i] = string.tky_str_from_cstr(s);
+        }
+    }
+    return abi.tkyObj(&arr_obj.hdr);
+}
+
 pub export fn tky_env_args() callconv(.c) TkyVal {
     initWasiArgsOnce();
     if (g_argc <= 1 or g_argv == null) return rc.tky_list_new(0, null);
@@ -276,6 +291,27 @@ pub export fn tky_env_get_or(key: TkyVal, def_val: TkyVal) callconv(.c) TkyVal {
     }
     _ = rc.retain(def_val);
     return def_val;
+}
+
+pub export fn tky_env_entries_array() callconv(.c) TkyVal {
+    initWasiEnvOnce();
+    if (g_envc == 0 or g_envp == null) return collections.tky_array_empty();
+    const arr_obj = collections.arrAlloc(abi.TKY_OBJ_ARRAY, g_envc);
+    arr_obj.len = g_envc;
+    if (arr_obj.data) |dst| {
+        for (0..g_envc) |i| {
+            const entry = std.mem.span(@as([*:0]const u8, @ptrCast(g_envp.?[i])));
+            const eq = std.mem.indexOfScalar(u8, entry, '=') orelse entry.len;
+            var pair = [2]TkyVal{
+                string.tky_str_new(entry.ptr, eq),
+                if (eq < entry.len) string.tky_str_new(entry.ptr + eq + 1, entry.len - eq - 1) else string.tky_str_new("", 0),
+            };
+            dst[i] = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &pair);
+            rc.release(pair[0]);
+            rc.release(pair[1]);
+        }
+    }
+    return abi.tkyObj(&arr_obj.hdr);
 }
 
 pub export fn tky_env_entries() callconv(.c) TkyVal {
@@ -478,6 +514,55 @@ pub export fn tky_fs_exists(path: TkyVal) callconv(.c) bool {
     const rp = resolveWasiPath(strOf(path), &path_buf) orelse return false;
     var st: wasi.Filestat = .{};
     return wasi.path_filestat_get(rp.dir_fd, wasi.LOOKUPFLAGS_SYMLINK_FOLLOW, rp.rel.ptr, rp.rel.len, &st) == wasi.ERRNO_SUCCESS;
+}
+
+pub export fn tky_fs_list_dir_array(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus {
+    var path_buf: [4096]u8 = undefined;
+    const rp = resolveWasiPath(strOf(path), &path_buf) orelse return setIoErr(out, "no WASI preopen for dir");
+    var fd: i32 = -1;
+    if (wasi.path_open(rp.dir_fd, wasi.LOOKUPFLAGS_SYMLINK_FOLLOW, rp.rel.ptr, rp.rel.len, wasi.OFLAGS_DIR, wasi.RIGHTS_DIR_READ, 0, 0, &fd) != wasi.ERRNO_SUCCESS) {
+        return setIoErr(out, "failed to open dir");
+    }
+    defer _ = wasi.fd_close(fd);
+    var rbuf: [8192]u8 = undefined;
+    var cap: usize = 16;
+    var cnt: usize = 0;
+    var vals: [*]TkyVal = @ptrCast(@alignCast(rc.xcalloc(cap, @sizeOf(TkyVal), "listDirArr").?));
+    var cookie: u64 = 0;
+    while (true) {
+        var used: usize = 0;
+        if (wasi.fd_readdir(fd, &rbuf, rbuf.len, cookie, &used) != wasi.ERRNO_SUCCESS or used == 0) break;
+        var off: usize = 0;
+        while (off + @sizeOf(wasi.Dirent) <= used) {
+            const de: *align(1) const wasi.Dirent = @ptrCast(&rbuf[off]);
+            off += @sizeOf(wasi.Dirent);
+            if (de.d_namlen > used - off) break;
+            const name = rbuf[off .. off + de.d_namlen];
+            off += de.d_namlen;
+            cookie = de.d_next;
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            if (cnt == cap) {
+                if (cap > (std.math.maxInt(usize) / @sizeOf(TkyVal)) / 2) {
+                    for (0..cnt) |i| rc.release(vals[i]);
+                    lc.wFree(vals);
+                    return setIoErr(out, "out of memory in listDir");
+                }
+                cap *= 2;
+                vals = @ptrCast(@alignCast(rc.xreallocArray(vals, cap, @sizeOf(TkyVal), "listDirArr")));
+            }
+            vals[cnt] = string.tky_str_new(name.ptr, name.len);
+            cnt += 1;
+        }
+        if (used < rbuf.len) break;
+    }
+    const arr_obj = collections.arrAlloc(abi.TKY_OBJ_ARRAY, cnt);
+    arr_obj.len = cnt;
+    if (arr_obj.data) |dst| {
+        for (0..cnt) |i| dst[i] = vals[i];
+    }
+    lc.wFree(vals);
+    out.value = abi.tkyObj(&arr_obj.hdr);
+    return .ok;
 }
 
 pub export fn tky_fs_list_dir(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus {
@@ -1055,6 +1140,16 @@ pub export fn tky_wasm_str_alloc_uninit(byte_len: u32) callconv(.c) ?*abi.TkyObj
 
 pub export fn tky_wasm_box_new(kind: u32, tag: u32, len: u32, fields_ptr: ?[*]const TkyVal) callconv(.c) ?*abi.TkyObjHeader {
     return rc.tky_box_new_obj(kind, tag, len, fields_ptr);
+}
+
+pub export fn tky_wasm_arr_new(len: u32, fields_ptr: ?[*]const TkyVal) callconv(.c) ?*abi.TkyObjHeader {
+    const v = collections.tky_array_new(len, fields_ptr);
+    return v.payload.obj;
+}
+
+pub export fn tky_wasm_arr_get(arr_tag: u32, arr_val: u64, idx: i64, out: *TkyVal) callconv(.c) void {
+    const arr = TkyVal{ .tag = arr_tag, ._pad = 0, .payload = .{ .u64_val = arr_val } };
+    out.* = collections.tky_array_get(arr, idx);
 }
 
 pub export fn tky_wasm_arr_alloc(kind: u32, len: u32) callconv(.c) ?*abi.TkyObjHeader {
