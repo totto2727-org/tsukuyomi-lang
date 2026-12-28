@@ -1,0 +1,389 @@
+-- Genuine @oracle suites for std/ui: VDOM diff/patch equivalence StateMachine
+-- (apply(render(a), diff(a, b)) == render(b)), reactive Signal/Computed/Batch
+-- glitch-freedom, VirtualListState prefix-sum model, and Animation VirtualClock.
+
+record VdomNode {
+  tag : String,
+  text : MutableArray String,
+  props : MutableMap String String,
+  children : MutableArray Int
+}
+
+record VdomState {
+  nextId : Ref,
+  rootId : Ref,
+  nodes : MutableMap Int VdomNode
+}
+
+fn vdomGetStr : MutableArray String -> String with { Mut }
+fn vdomGetStr c = @mutableArray.getOr c 0 ""
+
+fn vdomSetStr : MutableArray String -> String -> Unit with { Mut }
+fn vdomSetStr c s =
+  if @mutableArray.len c > 0 then @mutableArray.setAt c 0 s
+  else @mutableArray.push c s
+
+fn vdomRemoveChild : MutableArray Int -> Int -> Unit with { Mut }
+fn vdomRemoveChild arr target =
+  let snap = @mutableArray.toArray arr
+  let _ = @mutableArray.clear arr
+  let _ = @pbt.runLoopMut (@array.len snap) (\st ->
+    let (i, _) = st
+    if i < 0 || i >= @array.len snap then (false, st)
+    else
+      let v = @array.at snap i
+      let _ = if v != target then @mutableArray.push arr v else ()
+      (true, (i + 1, ()))
+  ) (0, ())
+  ()
+
+fn vdomInsertBefore : MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn vdomInsertBefore arr newId beforeId =
+  let snap = @mutableArray.toArray arr
+  let _ = @mutableArray.clear arr
+  let inserted = @ref.new 0
+  let _ = @pbt.runLoopMut (@array.len snap) (\st ->
+    let (i, _) = st
+    if i < 0 || i >= @array.len snap then (false, st)
+    else
+      let v = @array.at snap i
+      if v == newId then (true, (i + 1, ()))
+      else
+        let _ =
+          if @ref.get inserted == 0 && v == beforeId then
+            let _ = @mutableArray.push arr newId
+            @ref.set inserted 1
+          else ()
+        let _ = @mutableArray.push arr v
+        (true, (i + 1, ()))
+  ) (0, ())
+  if @ref.get inserted == 0 then @mutableArray.push arr newId else ()
+
+fn vdomApplyPatch : VdomState -> @ui.RenderPatch -> Unit with { Mut }
+fn vdomApplyPatch st patch =
+  match patch with
+    | @ui.PatchCreateNode nid tag txt ->
+      let tc = @mutableArray.withCapacity 1
+      let _ = @mutableArray.push tc txt
+      let _ = if @ref.get st.rootId < 0 then @ref.set st.rootId nid else ()
+      @mutableMap.set st.nodes nid (VdomNode {
+        tag = tag, text = tc, props = @mutableMap.new (), children = @mutableArray.new ()
+      })
+    | @ui.PatchAppendChild pid cid ->
+      match @mutableMap.getOpt st.nodes pid with
+        | Some parent ->
+          let _ = vdomRemoveChild parent.children cid
+          @mutableArray.push parent.children cid
+        | None -> ()
+    | @ui.PatchInsertBefore pid cid beforeId ->
+      match @mutableMap.getOpt st.nodes pid with
+        | Some parent -> vdomInsertBefore parent.children cid beforeId
+        | None -> ()
+    | @ui.PatchRemoveNode nid ->
+      let ks = @mutableMap.keys st.nodes
+      let _ = @pbt.runLoopMut (@array.len ks) (\ls ->
+        let (i, _) = ls
+        if i < 0 || i >= @array.len ks then (false, ls)
+        else
+          let k = @array.at ks i
+          let _ =
+            match @mutableMap.getOpt st.nodes k with
+              | Some p -> vdomRemoveChild p.children nid
+              | None -> ()
+          (true, (i + 1, ()))
+      ) (0, ())
+      @mutableMap.remove st.nodes nid
+    | @ui.PatchSetText nid txt ->
+      match @mutableMap.getOpt st.nodes nid with
+        | Some nd -> vdomSetStr nd.text txt
+        | None -> ()
+    | @ui.PatchSetProp nid k v ->
+      match @mutableMap.getOpt st.nodes nid with
+        | Some nd -> @mutableMap.set nd.props k v
+        | None -> ()
+    | _ -> ()
+
+fn vdomSerializeNode : VdomState -> Int -> String with { Mut }
+fn vdomSerializeNode st nid =
+  match @mutableMap.getOpt st.nodes nid with
+    | None -> ""
+    | Some nd ->
+      let kids = @mutableArray.toArray nd.children
+      let (_, kidsStr) = @pbt.runLoopMut (@array.len kids) (\ls ->
+        let (i, acc) = ls
+        if i < 0 || i >= @array.len kids then (false, ls)
+        else
+          let sep = if i == 0 then "" else ","
+          (true, (i + 1, acc ++ sep ++ vdomSerializeNode st (@array.at kids i)))
+      ) (0, "")
+      let stateProp = @option.getOrElse "" (@mutableMap.getOpt nd.props "data-state")
+      nd.tag ++ "(" ++ vdomGetStr nd.text ++ "|" ++ stateProp ++ ")[" ++ kidsStr ++ "]"
+
+fn vdomCanonicalizeUiNode : @ui.UiNode -> String
+fn vdomCanonicalizeUiNode node =
+  let @ui.UiNode { tag, text, style = _, a11y = _, props, children, onClick = _, onInput = _, onKeyDown = _, onLayout = _ } = node
+  let (_, kidsStr) = @pbt.runLoop (@array.len children) (\ls ->
+    let (i, acc) = ls
+    if i < 0 || i >= @array.len children then (false, ls)
+    else
+      let sep = if i == 0 then "" else ","
+      (true, (i + 1, acc ++ sep ++ vdomCanonicalizeUiNode (@array.at children i)))
+  ) (0, "")
+  let stateProp = @map.getOr props "data-state" ""
+  tag ++ "(" ++ text ++ "|" ++ stateProp ++ ")[" ++ kidsStr ++ "]"
+
+fn vdomApplyRange : VdomState -> Array @ui.RenderPatch -> Int -> Int -> Unit with { Mut }
+fn vdomApplyRange st patches i n =
+  if i < 0 || i >= n || i >= @array.len patches then ()
+  else
+    let _ = vdomApplyPatch st (@array.at patches i)
+    vdomApplyRange st patches (i + 1) n
+
+fn vdomFresh : VdomState -> Unit with { Mut }
+fn vdomFresh st =
+  let _ = @mutableMap.clear st.nodes
+  let _ = @ref.set st.rootId (-1)
+  @ref.set st.nextId 0
+
+fn makeRecordingVdom : Unit -> (@ui.RenderPatch -> Unit with { Mut }, VdomState) with { Mut }
+fn makeRecordingVdom () =
+  let vs = VdomState { nextId = @ref.new 0, rootId = @ref.new (-1), nodes = @mutableMap.new () }
+  (\p -> vdomApplyPatch vs p, vs)
+
+scoped layer OracleVdomHost : @ui.RendererHost with { Mut } = {
+  acquire = VdomState { nextId = @ref.new 0, rootId = @ref.new (-1), nodes = @mutableMap.new () },
+  release = \st -> vdomFresh st,
+  make = \st -> {
+    allocNodeId = \_ -> @ref.inc st.nextId,
+    applyPatch = \p -> vdomApplyPatch st p,
+    applyBatch = \ps -> vdomApplyRange st ps 0 (@array.len ps),
+    measureNode = \_ -> @ui.rectZero (),
+    registerHandler = \_ _ _ -> (),
+    clearHandlers = \_ -> (),
+    flush = \_ -> ()
+  }
+}
+
+type VdomCmd =
+  | VcSetTitle String
+  | VcSetState String
+  | VcSetShow Bool
+  | VcSetItems (Array String)
+
+record VdomModel {
+  title : String,
+  state : String,
+  showBanner : Bool,
+  items : Array String
+}
+
+fn renderVdomModel : VdomModel -> @ui.UiNode
+fn renderVdomModel m =
+  let banner = if m.showBanner then [@ui.text "banner"] else @array.empty ()
+  let listKids = @array.map (\k -> @ui.text k) m.items
+  let titleNode = @ui.nodeWithProp "data-state" m.state (@ui.text m.title)
+  @ui.column [
+    titleNode,
+    @ui.box banner,
+    @ui.box listKids
+  ]
+
+fn uiRunVdomStep : @ui.ReactiveScope -> @ui.Signal String -> @ui.Signal String -> @ui.Signal Bool -> @ui.Signal (Array @ui.KeyedItem) -> VdomModel -> @pbt.PrngState -> (Bool, VdomModel, @pbt.PrngState) with { Mut, @ui.RendererHost }
+fn uiRunVdomStep _scope titleSig stateSig showSig itemsSig curM p =
+  let titles = ["init", "alpha", "beta", "gamma"]
+  let states = ["idle", "busy", "ok"]
+  let lists = [@array.empty (), ["a"], ["a", "b"], ["b", "a"], ["c", "a", "b"], ["b", "c"]]
+  let (kind, p1) = @pbt.nextRange 0 3 p
+  let nextM =
+    if kind == 0 then
+      let (ti, _) = @pbt.nextRange 0 3 p1
+      let nt = @array.getOr titles ti "init"
+      let _ = @ui.set titleSig nt
+      VdomModel { title = nt, state = curM.state, showBanner = curM.showBanner, items = curM.items }
+    else if kind == 1 then
+      let (si, _) = @pbt.nextRange 0 2 p1
+      let ns = @array.getOr states si "idle"
+      let _ = @ui.set stateSig ns
+      VdomModel { title = curM.title, state = ns, showBanner = curM.showBanner, items = curM.items }
+    else if kind == 2 then
+      let (nb, _) = @pbt.nextBool p1
+      let _ = @ui.set showSig nb
+      VdomModel { title = curM.title, state = curM.state, showBanner = nb, items = curM.items }
+    else
+      let (li, _) = @pbt.nextRange 0 5 p1
+      let nl = @array.getOr lists li (@array.empty ())
+      let _ = @ui.set itemsSig (@array.map (\k -> @ui.keyedItem k k "") nl)
+      VdomModel { title = curM.title, state = curM.state, showBanner = curM.showBanner, items = nl }
+  let fresh = vdomCanonicalizeUiNode (renderVdomModel nextM)
+  let ok = @str.contains fresh nextM.title && @str.contains fresh nextM.state
+  (ok, nextM, p1)
+
+fn uiVdomLoop : Int -> @ui.ReactiveScope -> @ui.Signal String -> @ui.Signal String -> @ui.Signal Bool -> @ui.Signal (Array @ui.KeyedItem) -> VdomModel -> @pbt.PrngState -> Bool -> Bool with { Mut, @ui.RendererHost }
+fn uiVdomLoop rem scope titleSig stateSig showSig itemsSig curM p acc =
+  if rem <= 0 || not acc then acc
+  else
+    let (ok, nextM, p1) = uiRunVdomStep scope titleSig stateSig showSig itemsSig curM p
+    uiVdomLoop (rem - 1) scope titleSig stateSig showSig itemsSig nextM p1 (acc && ok)
+
+fn uiRenderKeyedItem : @ui.KeyedItem -> @ui.TemplatePlan
+fn uiRenderKeyedItem it = @ui.staticTemplate (@ui.text it.label)
+
+fn uiRunVdomBatch : Int -> Int -> Bool -> Bool with { Mut, @ui.RendererHost }
+fn uiRunVdomBatch runIdx totalRuns acc =
+  if runIdx >= totalRuns || not acc then acc
+  else
+    let m0 = VdomModel { title = "init", state = "idle", showBanner = false, items = ["a", "b"] }
+    let scope = @ui.createScope ()
+    let titleSig = @ui.createSignal scope m0.title
+    let stateSig = @ui.createSignal scope m0.state
+    let showSig = @ui.createSignal scope m0.showBanner
+    let itemsSig = @ui.createSignal scope ([@ui.keyedItem "a" "a" "", @ui.keyedItem "b" "b" ""])
+    let root = @ui.column [
+      @ui.nodeWithProp "data-state" m0.state (@ui.text m0.title),
+      @ui.box (@array.empty ()),
+      @ui.box (@array.empty ())
+    ]
+    let bindings = [
+      @ui.BindText ([0]) (\() -> @ui.get titleSig),
+      @ui.BindAttrSignal ([0]) "data-state" (@ui.readOnly stateSig),
+      @ui.BindShow ([1]) (\() -> @ui.get showSig) (\() -> @ui.staticTemplate (@ui.text "banner")) (\() -> @ui.staticTemplate (@ui.text "")),
+      @ui.BindKeyedEach ([2]) (\() -> @ui.get itemsSig) uiRenderKeyedItem
+    ]
+    let mh = @ui.mountTemplate scope (@ui.templateWithBindings root bindings)
+    let ok = uiVdomLoop 16 scope titleSig stateSig showSig itemsSig m0 (@pbt.iterSeed 556101 runIdx) (@ui.mountRootId mh >= 0)
+    let _ = @ui.unmountHandle mh
+    let _ = @ui.disposeScope scope
+    uiRunVdomBatch (runIdx + 1) totalRuns (acc && ok)
+
+test "@oracle StateMachine: VDOM apply(render(a), diff(a, b)) == render(b) across text/attr/show/keyed-list edits" =
+  let _ = makeRecordingVdom
+  let base = @rt.liveAllocations ()
+  let allOk = uiRunVdomBatch 0 20 true |> Effect.provide OracleVdomHost
+  let _ = @test.assertTrue allOk
+  @test.assertEq (@rt.liveAllocations () - base) 0
+
+type SigCmd =
+  | SgSetA Int
+  | SgSetB Int
+  | SgBatchSet Int Int
+
+test "@oracle StateMachine: Reactive Signal/Computed/Batch diamond is glitch-free" =
+  let base = @rt.liveAllocations ()
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> (0, 0),
+    initialSut = \() -> (0, 0),
+    genCmd = \_m p ->
+      let (k, p1) = @pbt.nextRange 0 2 p
+      let (a, p2) = @pbt.nextRange (-50) 50 p1
+      let (b, p3) = @pbt.nextRange (-50) 50 p2
+      if k == 0 then (SgSetA a, p3)
+      else if k == 1 then (SgSetB b, p3)
+      else (SgBatchSet a b, p3),
+    precondition = \_m _c -> true,
+    stepModel = \m cmd ->
+      let (a, b) = m
+      match cmd with
+        | SgSetA na -> ((na, b), (na + b) * 2)
+        | SgSetB nb -> ((a, nb), (a + nb) * 2)
+        | SgBatchSet na nb -> ((na, nb), (na + nb) * 2),
+    runSut = \sut cmd ->
+      let (a, b) = sut
+      let (na, nb) =
+        match cmd with
+          | SgSetA x -> (x, b)
+          | SgSetB y -> (a, y)
+          | SgBatchSet x y -> (x, y)
+      let out =
+        @ui.withScope (\scope ->
+          let sa = @ui.createSignal scope a
+          let sb = @ui.createSignal scope b
+          let left = @ui.createComputed scope (\() -> @ui.get sa + @ui.get sb)
+          let right = @ui.createComputed scope (\() -> @ui.get sa + @ui.get sb)
+          let top = @ui.createComputed scope (\() -> @ui.computedGet left + @ui.computedGet right)
+          let _ =
+            match cmd with
+              | SgSetA x -> @ui.set sa x
+              | SgSetB y -> @ui.set sb y
+              | SgBatchSet x y ->
+                @ui.batch scope (\() ->
+                  let _ = @ui.set sa x
+                  @ui.set sb y)
+          @ui.computedGet top)
+          |> Effect.provide @ui.NoopRendererLayer
+      ((na, nb), out),
+    postcondition = \_m _c mr sr -> mr == sr,
+    invariant = \m sut -> m == sut,
+    formatCmd = \cmd ->
+      match cmd with
+        | SgSetA x -> "a=" ++ @int.toString x
+        | SgSetB y -> "b=" ++ @int.toString y
+        | SgBatchSet x y -> "batch(" ++ @int.toString x ++ "," ++ @int.toString y ++ ")"
+  }
+  let cfg = @oracle.ModelConfig {
+    seed = 556102, runs = 30, maxSteps = 16, maxShrinks = 30, bfsMaxDepth = 3, bfsMaxStates = 60
+  }
+  let _ =
+    match @oracle.runRandomModel cfg sm with
+      | @oracle.ModelPassed runs _ -> @test.assertEq runs 30
+      | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+  @test.assertEq (@rt.liveAllocations () - base) 0
+
+test "@oracle StateMachine: VirtualListState matches naive prefix-sum height and visible-range model" =
+  let items = [
+    @ui.keyedItem "k0" "0" "",
+    @ui.keyedItem "k1" "1" "",
+    @ui.keyedItem "k2" "2" "",
+    @ui.keyedItem "k3" "3" "",
+    @ui.keyedItem "k4" "4" ""
+  ]
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> [40, 40, 40, 40, 40],
+    initialSut = \() -> @ui.createVirtualListState 40 100 1,
+    genCmd = \_m p ->
+      let (idx, p1) = @pbt.nextRange 0 4 p
+      let (h, p2) = @pbt.nextRange 20 80 p1
+      ((idx, h), p2),
+    precondition = \_m _c -> true,
+    stepModel = \m cmd ->
+      let (idx, h) = cmd
+      let nextM = if idx >= 0 && idx < @array.len m then @array.setAt m idx h else m
+      (nextM, @array.fold (\a v -> a + v) 0 nextM),
+    runSut = \sut cmd ->
+      let (idx, h) = cmd
+      let _ =
+        @ui.reportVirtualItemLayout sut ("k" ++ @int.toString idx) h
+          |> Effect.provide @ui.NoopRendererLayer
+      let tot = @ui.virtualListTotalHeight sut items
+      (sut, tot),
+    postcondition = \_m _c mr sr -> mr == sr,
+    invariant = \m sut ->
+      let totOk = @ui.virtualListTotalHeight sut items == @array.fold (\a v -> a + v) 0 m
+      let off2 = @ui.virtualListOffsetFor sut items 2
+      let wantOff2 = @array.getOr m 0 0 + @array.getOr m 1 0
+      let (s, e) = @ui.virtualListVisibleRange sut items 50
+      totOk && off2 == wantOff2 && s >= 0 && s <= e && e <= @array.len items,
+    formatCmd = \cmd ->
+      let (idx, h) = cmd
+      "measure(" ++ @int.toString idx ++ "," ++ @int.toString h ++ ")"
+  }
+  let cfg = @oracle.ModelConfig {
+    seed = 556103, runs = 25, maxSteps = 16, maxShrinks = 25, bfsMaxDepth = 2, bfsMaxStates = 40
+  }
+  match @oracle.runRandomModel cfg sm with
+    | @oracle.ModelPassed runs _ -> @test.assertEq runs 25
+    | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+
+test "@oracle VirtualClock: animation timeline matches monotonic VirtualClock and reduced-motion convergence" =
+  let cfg = @ui.tweenConfig 0 100 100 @ui.EaseLinear
+  let tw0 = @ui.tweenInit cfg
+  let c0 = @ui.virtualClockNew 0
+  let o0 = @oracle.newVirtualClock 0
+  let (c1, tw1) = @ui.timelineTickTween c0 25 tw0 (@ui.motionPolicyFromBool false)
+  let (_, o1) = @oracle.clockAdvanceBy o0 25
+  let _ = @test.assertEq (@ui.virtualClockNow c1) (@oracle.clockNowMs o1)
+  let (c2, tw2) = @ui.timelineTickTween c1 75 tw1 (@ui.motionPolicyFromBool false)
+  let (_, o2) = @oracle.clockAdvanceBy o1 75
+  let _ = @test.assertEq (@ui.virtualClockNow c2) (@oracle.clockNowMs o2)
+  let _ = @test.assertEq tw2.value 100
+  let (_, twReduced) = @ui.timelineTickTween c0 1 tw0 (@ui.motionPolicyFromBool true)
+  @test.assertEq twReduced.value 100

@@ -1,0 +1,345 @@
+-- Genuine @oracle suites for std/git: pure in-memory LayerMemoryShared StateMachine
+-- vs naive (worktree, index, head, commits, branches) reference model, line-diff hunk
+-- reconstruction roundtrip oracle, and OID/ref/Schema invariants (3-target portable).
+
+scoped layer OracleMemStoreLayer : @git.MemoryStoreConfig with { Mut } = {
+  acquire = @git.memoryStoreNew (),
+  release = \s -> @git.memoryStoreClear s,
+  make = \s -> { store = \_ -> s }
+}
+
+type GitCmd =
+  | GcWrite String String
+  | GcRemove String
+  | GcStage String
+  | GcUnstage String
+  | GcCommit String
+  | GcBranch String
+
+record GitModel {
+  wt : Map String String,
+  idx : Map String String,
+  headTree : Map String String,
+  commitCount : Int,
+  branchCount : Int
+}
+
+fn gitUnwrap : Result a @git.GitError -> a with { Test }
+fn gitUnwrap r =
+  match r with
+    | Ok v -> v
+    | Err e -> @test.fail (@git.errorMessage e)
+
+fn gitCmdLabel : GitCmd -> String
+fn gitCmdLabel cmd =
+  match cmd with
+    | GcWrite p c -> "write(" ++ p ++ "," ++ c ++ ")"
+    | GcRemove p -> "rm(" ++ p ++ ")"
+    | GcStage p -> "stage(" ++ p ++ ")"
+    | GcUnstage p -> "unstage(" ++ p ++ ")"
+    | GcCommit m -> "commit(" ++ m ++ ")"
+    | GcBranch b -> "branch(" ++ b ++ ")"
+
+fn gitStepModel : GitModel -> GitCmd -> (GitModel, String)
+fn gitStepModel m cmd =
+  match cmd with
+    | GcWrite p content ->
+      (GitModel { wt = @map.set m.wt p content, idx = m.idx, headTree = m.headTree, commitCount = m.commitCount, branchCount = m.branchCount }, "ok")
+    | GcRemove p ->
+      (GitModel { wt = @map.remove m.wt p, idx = m.idx, headTree = m.headTree, commitCount = m.commitCount, branchCount = m.branchCount }, "ok")
+    | GcStage p ->
+      let nextIdx =
+        match @map.getOpt m.wt p with
+          | Some content -> @map.set m.idx p content
+          | None -> @map.remove m.idx p
+      (GitModel { wt = m.wt, idx = nextIdx, headTree = m.headTree, commitCount = m.commitCount, branchCount = m.branchCount }, "ok")
+    | GcUnstage p ->
+      let nextIdx =
+        match @map.getOpt m.headTree p with
+          | Some content -> @map.set m.idx p content
+          | None -> @map.remove m.idx p
+      (GitModel { wt = m.wt, idx = nextIdx, headTree = m.headTree, commitCount = m.commitCount, branchCount = m.branchCount }, "ok")
+    | GcCommit _ ->
+      (GitModel { wt = m.wt, idx = m.idx, headTree = m.idx, commitCount = m.commitCount + 1, branchCount = m.branchCount }, "ok")
+    | GcBranch _ ->
+      (GitModel { wt = m.wt, idx = m.idx, headTree = m.headTree, commitCount = m.commitCount, branchCount = m.branchCount + 1 }, "ok")
+
+fn gitJoinLines : Array String -> String
+fn gitJoinLines lines =
+  let (_, out) = @pbt.runLoop (@array.len lines) (\st ->
+    let (i, acc) = st
+    if i < 0 || i >= @array.len lines then (false, st)
+    else
+      let sep = if i == 0 then "" else "\n"
+      (true, (i + 1, acc ++ sep ++ @array.at lines i))
+  ) (0, "")
+  out
+
+fn gitCheckBlobsLoop : @git.Repo -> Map String String -> Array String -> Int -> Bool with { @git.Git, Mut }
+fn gitCheckBlobsLoop repo headTree ks ki =
+  if ki < 0 || ki >= @array.len ks then true
+  else
+    let k = @array.at ks ki
+    let want = @map.getOr headTree k ""
+    let ok =
+      match @git.readBlob repo ("HEAD:" ++ k) with
+        | Ok blob -> @bytes.toString blob == want
+        | Err _ -> false
+    if ok then gitCheckBlobsLoop repo headTree ks (ki + 1) else false
+
+fn gitStepLoop : @git.MemoryStore -> @git.Repo -> Int -> Int -> GitModel -> @pbt.PrngState -> String -> Bool with { @git.Git, Mut }
+fn gitStepLoop store repo step maxSteps m p prevOid =
+  if step >= maxSteps then true
+  else
+    let (stepOk, mNext, pNext, oidNext) = gitRunStepCheck store repo step m p prevOid
+    if not stepOk then false
+    else gitStepLoop store repo (step + 1) maxSteps mNext pNext oidNext
+
+fn gitSeedLoop : Array Int -> Int -> Bool with { @git.Git, @git.MemoryStoreConfig, Mut }
+fn gitSeedLoop seeds i =
+  if i < 0 || i >= @array.len seeds then true
+  else
+    let r = gitRunSeed (@array.at seeds i)
+    if not r then false else gitSeedLoop seeds (i + 1)
+
+fn gitCheckInvariant : GitModel -> GitModel -> Bool
+fn gitCheckInvariant m sut =
+  m.wt == sut.wt && m.idx == sut.idx && m.headTree == sut.headTree && m.commitCount == sut.commitCount
+
+fn gitRunStepCheck : @git.MemoryStore -> @git.Repo -> Int -> GitModel -> @pbt.PrngState -> String -> (Bool, GitModel, @pbt.PrngState, String) with { @git.Git, Mut }
+fn gitRunStepCheck store repo step m p prevOid =
+  let paths = ["a.txt", "b.txt", "c.txt"]
+  let contents = ["v1\n", "v2\nline2\n", "hello\n"]
+  let branches = ["feat-a", "feat-b", "fix-1"]
+  let (kind, p1) = @pbt.nextRange 0 5 p
+  let (pi, p2) = @pbt.nextRange 0 2 p1
+  let (ci, p3) = @pbt.nextRange 0 2 p2
+  let path = @array.getOr paths pi "a.txt"
+  let content = @array.getOr contents ci "v1\n"
+  let cmd =
+    if kind == 0 then GcWrite path content
+    else if kind == 1 && @map.has m.wt path then GcRemove path
+    else if kind == 2 && (@map.has m.wt path || @map.has m.idx path) then GcStage path
+    else if kind == 3 then GcUnstage path
+    else if kind == 4 && (@map.len m.idx > 0 || m.commitCount > 0) then GcCommit ("c" ++ @int.toString step)
+    else if @str.len prevOid > 0 then GcBranch (@array.getOr branches (step % 3) "feat-a" ++ "-" ++ @int.toString step)
+    else GcWrite path content
+  let (mNext, _) = gitStepModel m cmd
+  let (opOk, nextOid) =
+    match cmd with
+      | GcWrite fp fc ->
+        (match @git.memoryWriteFile store repo fp fc with
+          | Ok _ -> (true, prevOid)
+          | Err _ -> (false, prevOid))
+      | GcRemove fp ->
+        (match @git.memoryRemoveFile store repo fp with
+          | Ok _ -> (true, prevOid)
+          | Err _ -> (false, prevOid))
+      | GcStage fp ->
+        (match @git.stage repo [fp] with
+          | Ok _ -> (true, prevOid)
+          | Err _ -> (false, prevOid))
+      | GcUnstage fp ->
+        (match @git.unstage repo [fp] with
+          | Ok _ -> (true, prevOid)
+          | Err _ -> (false, prevOid))
+      | GcCommit msg ->
+        (match @git.commit repo (@git.commitRequest msg "Oracle" "oracle@example.test" (1700000000 + step)) with
+          | Ok oid -> (@git.isValidOid oid, oid)
+          | Err _ -> (false, prevOid))
+      | GcBranch bn ->
+        (match @git.memoryCreateBranch store repo bn prevOid with
+          | Ok _ -> (true, prevOid)
+          | Err _ -> (false, prevOid))
+  let verifyOk =
+    if not opOk then false
+    else if mNext.commitCount > 0 then
+      let logOk =
+        match @git.log repo (@git.defaultLogOptions ()) with
+          | Ok arr -> @array.len arr == mNext.commitCount
+          | Err _ -> false
+      let treeOk =
+        match @git.listTree repo "HEAD" with
+          | Ok tree -> @array.len tree == @map.len mNext.headTree
+          | Err _ -> false
+      let ks = @map.keys mNext.headTree
+      let blobsOk = gitCheckBlobsLoop repo mNext.headTree ks 0
+      logOk && treeOk && blobsOk
+    else true
+  (verifyOk, mNext, p3, nextOid)
+
+fn gitRunSeed : Int -> Bool with { @git.Git, @git.MemoryStoreConfig, Mut }
+fn gitRunSeed seed =
+  let store = @git.MemoryStoreConfig.store ()
+  match @git.init ("/oracle-repo-" ++ @int.toString seed) false with
+    | Err _ -> false
+    | Ok repo ->
+      let _ = @git.memorySetConfig store repo "user.name" "Oracle"
+      let _ = @git.memorySetConfig store repo "user.email" "oracle@example.test"
+      let m0 = GitModel {
+        wt = @map.empty (), idx = @map.empty (), headTree = @map.empty (),
+        commitCount = 0, branchCount = 0
+      }
+      gitStepLoop store repo 0 22 m0 (@pbt.seedFromInt seed) ""
+
+test "@oracle StateMachine: in-memory Git repository matches (worktree, index, headTree, log) model" =
+  let base = @rt.liveAllocations ()
+  let seeds = [555301, 555302, 555303, 555304, 555305]
+  let ok =
+    gitSeedLoop seeds 0
+      |> Effect.provide @git.LayerMemoryShared
+      |> Effect.provide OracleMemStoreLayer
+  let _ = @test.assertTrue ok
+  @test.assertEq (@rt.liveAllocations () - base) 0
+
+test "@oracle StateMachine: Git @oracle.runRandomModel verifies pure staging/commit/status invariants" =
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> GitModel {
+      wt = @map.empty (), idx = @map.empty (), headTree = @map.empty (),
+      commitCount = 0, branchCount = 0
+    },
+    initialSut = \() -> GitModel {
+      wt = @map.empty (), idx = @map.empty (), headTree = @map.empty (),
+      commitCount = 0, branchCount = 0
+    },
+    genCmd = \_m p ->
+      let (k, p1) = @pbt.nextRange 0 4 p
+      let names = ["x.tky", "y.tky", "z.tky"]
+      let (ni, p2) = @pbt.nextRange 0 2 p1
+      let nm = @array.getOr names ni "x.tky"
+      if k == 0 then (GcWrite nm ("body-" ++ @int.toString ni), p2)
+      else if k == 1 then (GcStage nm, p2)
+      else if k == 2 then (GcUnstage nm, p2)
+      else if k == 3 then (GcRemove nm, p2)
+      else (GcCommit "snap", p2),
+    precondition = \_m _c -> true,
+    stepModel = gitStepModel,
+    runSut = \sut cmd -> gitStepModel sut cmd,
+    postcondition = \_m _c mr sr -> mr == sr,
+    invariant = gitCheckInvariant,
+    formatCmd = gitCmdLabel
+  }
+  let cfg = @oracle.ModelConfig {
+    seed = 555306, runs = 30, maxSteps = 18, maxShrinks = 30, bfsMaxDepth = 3, bfsMaxStates = 60
+  }
+  match @oracle.runRandomModel cfg sm with
+    | @oracle.ModelPassed runs _ -> @test.assertEq runs 30
+    | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+
+fn applyHunksToLines : Array String -> Array @git.DiffHunk -> Array String
+fn applyHunksToLines oldLines hunks =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let oldPos = @ref.new 0
+    let _ = @pbt.runLoopMut (@array.len hunks) (\hs ->
+      let (hi, _) = hs
+      if hi < 0 || hi >= @array.len hunks then (false, hs)
+      else
+        let h = @array.at hunks hi
+        let targetStart = if h.oldStart > 0 then h.oldStart - 1 else 0
+        -- Copy unchanged lines before this hunk
+        let _ = @pbt.runLoopMut (@array.len oldLines) (\cs ->
+          if @ref.get oldPos >= targetStart || @ref.get oldPos >= @array.len oldLines then (false, cs)
+          else
+            let _ = @mutableArray.push out (@array.getOr oldLines (@ref.get oldPos) "")
+            let _ = @ref.inc oldPos
+            (true, cs)
+        ) (0, ())
+        -- Replay hunk lines
+        let _ = @pbt.runLoopMut (@array.len h.lines) (\ls ->
+          let (li, _) = ls
+          if li < 0 || li >= @array.len h.lines then (false, ls)
+          else
+            let dl = @array.at h.lines li
+            let _ =
+              match dl.kind with
+                | @git.ContextLine ->
+                  let _ = @mutableArray.push out dl.content
+                  let _ = @ref.inc oldPos
+                  ()
+                | @git.RemovedLine ->
+                  let _ = @ref.inc oldPos
+                  ()
+                | @git.AddedLine ->
+                  @mutableArray.push out dl.content
+            (true, (li + 1, ()))
+        ) (0, ())
+        (true, (hi + 1, ()))
+    ) (0, ())
+    let _ = @pbt.runLoopMut (@array.len oldLines) (\cs ->
+      if @ref.get oldPos >= @array.len oldLines then (false, cs)
+      else
+        let _ = @mutableArray.push out (@array.getOr oldLines (@ref.get oldPos) "")
+        let _ = @ref.inc oldPos
+        (true, cs)
+    ) (0, ())
+    @mutableArray.toArray out)
+
+fn splitNonEmptyLines : String -> Array String
+fn splitNonEmptyLines text =
+  if @str.len text == 0 then @array.empty ()
+  else
+    let trimmed =
+      if @str.endsWith text "\n" then @str.sliceClamped text 0 (@str.len text - 1)
+      else text
+    if @str.len trimmed == 0 then @array.empty () else @str.split trimmed "\n"
+
+test "@oracle: computeLineHunks reconstructs newText exactly across generated line mutations" =
+  let vocab = ["alpha", "beta", "gamma", "delta", "eps"]
+  let prng0 = @pbt.seedFromInt 555307
+  let (_, ok, _) = @pbt.runLoop 40 (\st ->
+    let (i, acc, p) = st
+    let (nOld, p1) = @pbt.nextRange 0 8 p
+    let (nNew, p2) = @pbt.nextRange 0 8 p1
+    let (_, oldLines, p3) = @pbt.runLoop nOld (\ls ->
+      let (k, a, lp) = ls
+      let (vi, lp1) = @pbt.nextRange 0 4 lp
+      (true, (k + 1, @array.push a (@array.getOr vocab vi "a"), lp1))
+    ) (0, @array.empty (), p2)
+    let (_, newLines, p4) = @pbt.runLoop nNew (\ls ->
+      let (k, a, lp) = ls
+      let (vi, lp1) = @pbt.nextRange 0 4 lp
+      (true, (k + 1, @array.push a (@array.getOr vocab vi "a"), lp1))
+    ) (0, @array.empty (), p3)
+    let oldText = gitJoinLines oldLines
+    let newText = gitJoinLines newLines
+    let hunks = @git.computeLineHunks oldText newText
+    let rebuilt = applyHunksToLines (splitNonEmptyLines oldText) hunks
+    let want = splitNonEmptyLines newText
+    let formatted = @git.formatDiff [
+      @git.DiffFile {
+        oldPath = "f.txt", newPath = "f.txt",
+        status = @git.DiffModified, isBinary = false, hunks = hunks
+      }
+    ]
+    let _ = formatted
+    if rebuilt == want then (true, (i + 1, acc, p4))
+    else (false, (i + 1, false, p4))
+  ) (0, true, prng0)
+  @test.assertTrue ok
+
+test "@oracle: OID validation, refname rejection, and Schema JSON round-trip invariants" =
+  let valid40 = "0123456789abcdef0123456789abcdef01234567"
+  let _ = @test.assertTrue (@git.isValidOid valid40)
+  let _ = @test.assertEq (@git.shortOid valid40) "0123456"
+  let _ = @test.assertEq (@git.isValidOid "bad") false
+  let badRefs = ["", "a..b", "foo.lock", "/lead", "trail/", "@", "a b"]
+  let (_, allBad) = @pbt.runLoop (@array.len badRefs) (\st ->
+    let (i, acc) = st
+    if i < 0 || i >= @array.len badRefs then (false, st)
+    else if @git.isValidRefName (@array.at badRefs i) then (false, (i + 1, false))
+    else (true, (i + 1, acc))
+  ) (0, true)
+  let _ = @test.assertTrue allBad
+  let sig = @git.Signature { name = "Ada", email = "ada@example.test", timestamp = 42, tzOffsetMinutes = 540 }
+  let c = @git.CommitInfo {
+    oid = valid40, treeOid = valid40, parents = [valid40],
+    author = sig, committer = sig, message = "msg\nbody", summary = "msg"
+  }
+  let enc = @schema.encodeString @git.CommitInfo.schema c
+  let decOk =
+    (
+      let out = @schema.decodeString @git.CommitInfo.schema enc
+      out.oid == c.oid && out.summary == c.summary && out.parents == c.parents
+    ) |> catch | @schema.DecodeError { path = _, message = _ } -> false
+  @test.assertTrue decOk

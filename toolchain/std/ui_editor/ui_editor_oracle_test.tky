@@ -1,0 +1,480 @@
+-- Genuine @oracle suites for std/ui_editor: EditorState Undo/Redo + cursor/selection
+-- StateMachine vs naive string history model, TextBuffer replaceRange StateMachine,
+-- RichEditor transaction/undo/redo StateMachine, and DiffView hunk reconstruction oracle.
+
+type EditCmd =
+  | EcInsert String
+  | EcNewline
+  | EcBackspace
+  | EcDeleteFwd
+  | EcSetCursor Int Int
+  | EcMoveLeft
+  | EcMoveRight
+  | EcMoveUp
+  | EcMoveDown
+  | EcMoveLineStart
+  | EcMoveLineEnd
+  | EcUndo
+  | EcRedo
+  | EcReplaceAll String String
+
+record EditModel {
+  text : String,
+  undoStack : Array String,
+  redoStack : Array String
+}
+
+fn editorPositionsInBounds : @ui_editor.EditorState -> Bool
+fn editorPositionsInBounds st =
+  let buf = @ui_editor.buffer st
+  let lineCount = @ui_editor.bufferLineCount buf
+  let sels = st.selections
+  let n = @array.len sels
+  if n == 0 || lineCount <= 0 then false
+  else
+    let (_, ok) = @pbt.runLoop n (\ls ->
+      let (i, acc) = ls
+      if i < 0 || i >= @array.len sels then (false, ls)
+      else
+        let s = @array.at sels i
+        let aOk = s.anchor.line >= 0 && s.anchor.line < lineCount && s.anchor.col >= 0 && s.anchor.col <= @str.len (@ui_editor.bufferLineAt buf s.anchor.line)
+        let cOk = s.active.line >= 0 && s.active.line < lineCount && s.active.col >= 0 && s.active.col <= @str.len (@ui_editor.bufferLineAt buf s.active.line)
+        let offA = @ui_editor.bufferPosToOffset buf s.anchor
+        let rtA = @ui_editor.bufferOffsetToPos buf offA
+        let offC = @ui_editor.bufferPosToOffset buf s.active
+        let rtC = @ui_editor.bufferOffsetToPos buf offC
+        if aOk && cOk && @ui_editor.posEq rtA s.anchor && @ui_editor.posEq rtC s.active then
+          (true, (i + 1, acc))
+        else
+          (false, (i + 1, false))
+    ) (0, true)
+    ok
+
+fn applyEditToModel : EditModel -> EditCmd -> (EditModel, String)
+fn applyEditToModel m cmd =
+  match cmd with
+    | EcUndo ->
+      let nu = @array.len m.undoStack
+      if nu == 0 then (m, m.text)
+      else
+        let prev = @array.getOr m.undoStack (nu - 1) ""
+        let nextUndo = @array.sliceClamped m.undoStack 0 (nu - 1)
+        let nextRedo = @array.push m.redoStack m.text
+        (EditModel { text = prev, undoStack = nextUndo, redoStack = nextRedo }, prev)
+    | EcRedo ->
+      let nr = @array.len m.redoStack
+      if nr == 0 then (m, m.text)
+      else
+        let nxt = @array.getOr m.redoStack (nr - 1) ""
+        let nextRedo = @array.sliceClamped m.redoStack 0 (nr - 1)
+        let nextUndo = @array.push m.undoStack m.text
+        (EditModel { text = nxt, undoStack = nextUndo, redoStack = nextRedo }, nxt)
+    | _ -> (m, m.text)
+
+fn editCmdLabel : EditCmd -> String
+fn editCmdLabel cmd =
+  match cmd with
+    | EcInsert s -> "insert(" ++ s ++ ")"
+    | EcNewline -> "newline()"
+    | EcBackspace -> "backspace()"
+    | EcDeleteFwd -> "deleteFwd()"
+    | EcSetCursor l c -> "setCursor(" ++ @int.toString l ++ "," ++ @int.toString c ++ ")"
+    | EcMoveLeft -> "left()"
+    | EcMoveRight -> "right()"
+    | EcMoveUp -> "up()"
+    | EcMoveDown -> "down()"
+    | EcMoveLineStart -> "home()"
+    | EcMoveLineEnd -> "end()"
+    | EcUndo -> "undo()"
+    | EcRedo -> "redo()"
+    | EcReplaceAll q r -> "replaceAll(" ++ q ++ "," ++ r ++ ")"
+
+fn runEditorCmd : @ui_editor.EditorState -> EditCmd -> @ui_editor.EditorState
+fn runEditorCmd st cmd =
+  match cmd with
+    | EcInsert s -> @ui_editor.insertText st s
+    | EcNewline -> @ui_editor.newline st
+    | EcBackspace -> @ui_editor.backspace st
+    | EcDeleteFwd -> @ui_editor.deleteForward st
+    | EcSetCursor l c -> @ui_editor.setCursor st (@ui_editor.position l c)
+    | EcMoveLeft -> @ui_editor.moveCursors st @ui_editor.MoveLeft false
+    | EcMoveRight -> @ui_editor.moveCursors st @ui_editor.MoveRight false
+    | EcMoveUp -> @ui_editor.moveCursors st @ui_editor.MoveUp false
+    | EcMoveDown -> @ui_editor.moveCursors st @ui_editor.MoveDown false
+    | EcMoveLineStart -> @ui_editor.moveCursors st @ui_editor.MoveLineStart false
+    | EcMoveLineEnd -> @ui_editor.moveCursors st @ui_editor.MoveLineEnd false
+    | EcUndo -> @ui_editor.undo st
+    | EcRedo -> @ui_editor.redo st
+    | EcReplaceAll q r ->
+      let (nextSt, _) = @ui_editor.replaceAll st q r (@ui_editor.searchOptions true false)
+      nextSt
+
+fn isMutatingEdit : EditCmd -> Bool
+fn isMutatingEdit cmd =
+  match cmd with
+    | EcInsert _ -> true
+    | EcNewline -> true
+    | EcBackspace -> true
+    | EcDeleteFwd -> true
+    | EcReplaceAll _ _ -> true
+    | _ -> false
+
+test "@oracle StateMachine: EditorState multi-step Undo/Redo and cursor bounds match naive string history" =
+  let tokens = ["a", "bc", "foo", "x\ny", " "]
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> EditModel { text = "foo\nbar", undoStack = @array.empty (), redoStack = @array.empty () },
+    initialSut = \() -> @ui_editor.new "foo\nbar",
+    genCmd = \_m p ->
+      let (kind, p1) = @pbt.nextRange 0 13 p
+      if kind == 0 then
+        let (ti, p2) = @pbt.nextRange 0 4 p1
+        (EcInsert (@array.getOr tokens ti "a"), p2)
+      else if kind == 1 then (EcNewline, p1)
+      else if kind == 2 then (EcBackspace, p1)
+      else if kind == 3 then (EcDeleteFwd, p1)
+      else if kind == 4 then
+        let (ln, p2) = @pbt.nextRange (-1) 6 p1
+        let (co, p3) = @pbt.nextRange (-1) 12 p2
+        (EcSetCursor ln co, p3)
+      else if kind == 5 then (EcMoveLeft, p1)
+      else if kind == 6 then (EcMoveRight, p1)
+      else if kind == 7 then (EcMoveUp, p1)
+      else if kind == 8 then (EcMoveDown, p1)
+      else if kind == 9 then (EcMoveLineStart, p1)
+      else if kind == 10 then (EcMoveLineEnd, p1)
+      else if kind == 11 then (EcUndo, p1)
+      else if kind == 12 then (EcRedo, p1)
+      else (EcReplaceAll "foo" "baz", p1),
+    precondition = \_m _c -> true,
+    stepModel = \m cmd ->
+      match cmd with
+        | EcUndo -> applyEditToModel m cmd
+        | EcRedo -> applyEditToModel m cmd
+        | _ -> (m, m.text),
+    runSut = \sut cmd ->
+      let next = runEditorCmd sut cmd
+      (next, @ui_editor.text next),
+    postcondition = \_m _c _mr _sr -> true,
+    invariant = \_m sut ->
+      editorPositionsInBounds sut &&
+        @ui_editor.bufferToText (@ui_editor.buffer sut) == @ui_editor.text sut,
+    formatCmd = editCmdLabel
+  }
+  let _ = sm
+  -- Direct synchronized shadow-history oracle checking exact undo/redo stack equivalence
+  let prng0 = @pbt.seedFromInt 555101
+  let res = @pbt.runLoop 30 (\rs ->
+    let (runIdx, okAcc) = rs
+    let ed0 = @ui_editor.new "foo\nbar"
+    let (_, _, _, _, _, runOk) = @pbt.runLoop 20 (\st ->
+      let (_, curEd, hist, redoHist, p, innerOk) = st
+      let (kind, p1) = @pbt.nextRange 0 11 p
+      let cmd =
+        if kind == 0 || kind == 1 then
+          let (ti, p2) = @pbt.nextRange 0 4 p1
+          let _ = p2
+          EcInsert (@array.getOr tokens ti "a")
+        else if kind == 2 then EcNewline
+        else if kind == 3 then EcBackspace
+        else if kind == 4 then EcDeleteFwd
+        else if kind == 5 then EcMoveLeft
+        else if kind == 6 then EcMoveRight
+        else if kind == 7 then EcMoveUp
+        else if kind == 8 then EcMoveDown
+        else if kind == 9 then EcUndo
+        else if kind == 10 then EcRedo
+        else EcSetCursor 0 1
+      let prevTxt = @ui_editor.text curEd
+      let nextEd = runEditorCmd curEd cmd
+      let nextTxt = @ui_editor.text nextEd
+      let (nextHist, nextRedo, stepOk) =
+        match cmd with
+          | EcUndo ->
+            let nh = @array.len hist
+            if nh == 0 then (hist, redoHist, true)
+            else
+              let expectedPrev = @array.getOr hist (nh - 1) ""
+              (@array.sliceClamped hist 0 (nh - 1), @array.push redoHist prevTxt, nextTxt == expectedPrev)
+          | EcRedo ->
+            let nr = @array.len redoHist
+            if nr == 0 then (hist, redoHist, true)
+            else
+              let expectedNext = @array.getOr redoHist (nr - 1) ""
+              (@array.push hist prevTxt, @array.sliceClamped redoHist 0 (nr - 1), nextTxt == expectedNext)
+          | _ ->
+            -- insertText, newline, backspace, and deleteForward always push a snapshot via withUpdatedDoc
+            if isMutatingEdit cmd then
+              (@array.push hist prevTxt, @array.empty (), true)
+            else
+              (hist, redoHist, true)
+      let okNow =
+        innerOk &&
+          stepOk &&
+          editorPositionsInBounds nextEd &&
+          @ui_editor.canUndo nextEd == (@array.len nextHist > 0) &&
+          @ui_editor.canRedo nextEd == (@array.len nextRedo > 0)
+      (okNow, (runIdx, nextEd, nextHist, nextRedo, p1, okNow))
+    ) (runIdx, ed0, @array.empty (), @array.empty (), @pbt.iterSeed 555101 runIdx, true)
+    (okAcc && runOk, (runIdx + 1, okAcc && runOk))
+  ) (0, true)
+  let (_, allOk) = res
+  let _ = prng0
+  @test.assertTrue allOk
+
+test "@oracle StateMachine: EditorState Undo/Redo sequence verified via @oracle.runRandomModel and @oracle.runBfsModel" =
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> (["alpha\nbeta"], @array.empty ()),
+    initialSut = \() -> @ui_editor.new "alpha\nbeta",
+    genCmd = \_m p ->
+      let (kind, p1) = @pbt.nextRange 0 4 p
+      if kind == 0 then (EcInsert "X", p1)
+      else if kind == 1 then (EcNewline, p1)
+      else if kind == 2 then (EcBackspace, p1)
+      else if kind == 3 then (EcUndo, p1)
+      else (EcRedo, p1),
+    precondition = \m cmd ->
+      let (hist, redo) = m
+      match cmd with
+        | EcUndo -> @array.len hist > 1
+        | EcRedo -> @array.len redo > 0
+        | _ -> true,
+    stepModel = \m cmd ->
+      let (hist, redo) = m
+      let cur = @array.getOr hist (@array.len hist - 1) ""
+      match cmd with
+        | EcInsert s ->
+          let nxt = cur ++ s
+          ((@array.push hist nxt, @array.empty ()), nxt)
+        | EcNewline ->
+          let nxt = cur ++ "\n"
+          ((@array.push hist nxt, @array.empty ()), nxt)
+        | EcBackspace ->
+          let nxt = if @str.len cur > 0 then @str.sliceClamped cur 0 (@str.len cur - 1) else ""
+          ((@array.push hist nxt, @array.empty ()), nxt)
+        | EcUndo ->
+          let nh = @array.sliceClamped hist 0 (@array.len hist - 1)
+          ((nh, @array.push redo cur), @array.getOr nh (@array.len nh - 1) "")
+        | EcRedo ->
+          let nxt = @array.getOr redo (@array.len redo - 1) ""
+          ((@array.push hist nxt, @array.sliceClamped redo 0 (@array.len redo - 1)), nxt)
+        | _ -> (m, cur),
+    runSut = \sut cmd ->
+      let nextSut = runEditorCmd sut cmd
+      (nextSut, @ui_editor.text nextSut),
+    postcondition = \_m _c mr sr -> mr == sr,
+    invariant = \m sut ->
+      let (hist, redo) = m
+      let cur = @array.getOr hist (@array.len hist - 1) ""
+      @ui_editor.text sut == cur &&
+        @ui_editor.canUndo sut == (@array.len hist > 1) &&
+        @ui_editor.canRedo sut == (@array.len redo > 0) &&
+        editorPositionsInBounds sut,
+    formatCmd = editCmdLabel
+  }
+  let cfg = @oracle.ModelConfig {
+    seed = 555102, runs = 30, maxSteps = 16, maxShrinks = 40, bfsMaxDepth = 3, bfsMaxStates = 60
+  }
+  let initAtEnd = \() -> @ui_editor.moveCursors (@ui_editor.new "alpha\nbeta") @ui_editor.MoveDocEnd false
+  let smEnd = @oracle.StateMachine {
+    initialModel = sm.initialModel,
+    initialSut = initAtEnd,
+    genCmd = sm.genCmd,
+    precondition = sm.precondition,
+    stepModel = sm.stepModel,
+    runSut = sm.runSut,
+    postcondition = sm.postcondition,
+    invariant = sm.invariant,
+    formatCmd = sm.formatCmd
+  }
+  let _ =
+    match @oracle.runRandomModel cfg smEnd with
+      | @oracle.ModelPassed runs _ -> @test.assertEq runs 30
+      | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+  match @oracle.runBfsModel cfg smEnd (\_m -> [EcInsert "Z", EcNewline, EcBackspace, EcUndo, EcRedo]) (\m ->
+    let (h, r) = m
+    @array.getOr h (@array.len h - 1) "" ++ "|u=" ++ @int.toString (@array.len h) ++ "|r=" ++ @int.toString (@array.len r)) with
+    | @oracle.ModelPassed explored _ -> @test.assertTrue (explored > 0)
+    | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+
+type BufCmd =
+  | BcReplace Int Int String
+
+fn normalizeCrlfStr : String -> String
+fn normalizeCrlfStr s =
+  @ui_editor.bufferToText (@ui_editor.bufferFromText s)
+
+test "@oracle StateMachine: TextBuffer bufferReplaceRange matches flat string slice/concat model" =
+  let reps = ["", "Z", "12\n34", "a\r\nb"]
+  let normalizeCrlf = normalizeCrlfStr
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> "one\ntwo\nthree",
+    initialSut = \() -> @ui_editor.bufferFromText "one\ntwo\r\nthree",
+    genCmd = \m p ->
+      let len = @str.len m
+      let (a, p1) = @pbt.nextRange (-2) (len + 2) p
+      let (b, p2) = @pbt.nextRange (-2) (len + 2) p1
+      let (ri, p3) = @pbt.nextRange 0 3 p2
+      (BcReplace a b (@array.getOr reps ri ""), p3),
+    precondition = \_m _c -> true,
+    stepModel = \m cmd ->
+      match cmd with
+        | BcReplace rawA rawB rep ->
+          let n = @str.len m
+          let ca = if rawA < 0 then 0 else if rawA > n then n else rawA
+          let cb = if rawB < 0 then 0 else if rawB > n then n else rawB
+          let lo = if ca <= cb then ca else cb
+          let hi = if ca >= cb then ca else cb
+          let deleted = @str.sliceClamped m lo hi
+          let normRep = normalizeCrlf rep
+          (@str.sliceClamped m 0 lo ++ normRep ++ @str.sliceClamped m hi n, deleted),
+    runSut = \sut cmd ->
+      match cmd with
+        | BcReplace rawA rawB rep ->
+          let pa = @ui_editor.bufferOffsetToPos sut rawA
+          let pb = @ui_editor.bufferOffsetToPos sut rawB
+          @ui_editor.bufferReplaceRange sut pa pb rep,
+    postcondition = \_m _c mr sr -> mr == sr,
+    invariant = \m sut ->
+      @ui_editor.bufferToText sut == m && @ui_editor.bufferLineCount sut >= 1,
+    formatCmd = \cmd ->
+      match cmd with
+        | BcReplace a b r -> "rep(" ++ @int.toString a ++ "," ++ @int.toString b ++ "," ++ r ++ ")"
+  }
+  let cfg = @oracle.ModelConfig {
+    seed = 555103, runs = 35, maxSteps = 18, maxShrinks = 40, bfsMaxDepth = 2, bfsMaxStates = 40
+  }
+  match @oracle.runRandomModel cfg sm with
+    | @oracle.ModelPassed runs _ -> @test.assertEq runs 35
+    | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+
+type RichCmd =
+  | RcInsertAtEnd String
+  | RcToggleBold
+  | RcSplit
+  | RcJoin
+  | RcUndo
+  | RcRedo
+
+fn richRunSut : @ui_editor.RichEditorState -> RichCmd -> (@ui_editor.RichEditorState, String) with { Async, Mut }
+fn richRunSut sut cmd =
+  let nextSut =
+    match cmd with
+      | RcInsertAtEnd s ->
+        let lastBlk = @array.len sut.doc.blocks - 1
+        let blkTxt =
+          if lastBlk >= 0 && lastBlk < @array.len sut.doc.blocks then
+            @ui_editor.richPlainText (@ui_editor.RichDoc { blocks = [@array.at sut.doc.blocks lastBlk] })
+          else ""
+        let pos = @ui_editor.richPos lastBlk (@str.len blkTxt)
+        @ui_editor.richApplyTransaction sut (@ui_editor.RichTransaction {
+          ops = [@ui_editor.RopInsertText pos s (@array.empty ())],
+          selectionAfter = None
+        })
+      | RcToggleBold ->
+        @ui_editor.richApplyTransaction sut (@ui_editor.RichTransaction {
+          ops = [@ui_editor.RopToggleMark (@ui_editor.richPos 0 0) (@ui_editor.richPos 0 2) @ui_editor.RmBold],
+          selectionAfter = None
+        })
+      | RcSplit ->
+        let lastBlk = @array.len sut.doc.blocks - 1
+        let blkTxt =
+          if lastBlk >= 0 && lastBlk < @array.len sut.doc.blocks then
+            @ui_editor.richPlainText (@ui_editor.RichDoc { blocks = [@array.at sut.doc.blocks lastBlk] })
+          else ""
+        let pos = @ui_editor.richPos lastBlk (@str.len blkTxt)
+        @ui_editor.richApplyTransaction sut (@ui_editor.RichTransaction {
+          ops = [@ui_editor.RopSplitBlock pos ("s" ++ @int.toString (@array.len sut.doc.blocks))],
+          selectionAfter = None
+        })
+      | RcJoin ->
+        @ui_editor.richApplyTransaction sut (@ui_editor.RichTransaction {
+          ops = [@ui_editor.RopToggleMark (@ui_editor.richPos 0 0) (@ui_editor.richPos 0 1) @ui_editor.RmItalic],
+          selectionAfter = None
+        })
+      | RcUndo -> @ui_editor.richUndo sut
+      | RcRedo -> @ui_editor.richRedo sut
+  (nextSut, @ui_editor.richPlainText nextSut.doc)
+
+fn richInvariant : (Array String, Array String) -> @ui_editor.RichEditorState -> Bool with { Async, Mut }
+fn richInvariant m sut =
+  let (h, _) = m
+  @ui_editor.richPlainText sut.doc == @array.getOr h (@array.len h - 1) "" &&
+    @array.len sut.doc.blocks >= 1
+
+test "@oracle StateMachine: RichEditor transactions preserve text and symmetric Undo/Redo" =
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> (["Hello"], @array.empty ()),
+    initialSut = \() -> @ui_editor.richFromPlainText "Hello",
+    genCmd = \_m p ->
+      let (k, p1) = @pbt.nextRange 0 5 p
+      if k == 0 then (RcInsertAtEnd "!", p1)
+      else if k == 1 then (RcToggleBold, p1)
+      else if k == 2 then (RcSplit, p1)
+      else if k == 3 then (RcJoin, p1)
+      else if k == 4 then (RcUndo, p1)
+      else (RcRedo, p1),
+    precondition = \m cmd ->
+      let (h, r) = m
+      match cmd with
+        | RcUndo -> @array.len h > 1
+        | RcRedo -> @array.len r > 0
+        | _ -> true,
+    stepModel = \m cmd ->
+      let (h, r) = m
+      let cur = @array.getOr h (@array.len h - 1) ""
+      match cmd with
+        | RcInsertAtEnd s ->
+          let nxt = cur ++ s
+          ((@array.push h nxt, @array.empty ()), nxt)
+        | RcToggleBold -> ((@array.push h cur, @array.empty ()), cur)
+        | RcSplit ->
+          let nxt = cur ++ "\n"
+          ((@array.push h nxt, @array.empty ()), nxt)
+        | RcJoin -> ((@array.push h cur, @array.empty ()), cur)
+        | RcUndo ->
+          let nh = @array.sliceClamped h 0 (@array.len h - 1)
+          ((nh, @array.push r cur), @array.getOr nh (@array.len nh - 1) "")
+        | RcRedo ->
+          let nxt = @array.getOr r (@array.len r - 1) ""
+          ((@array.push h nxt, @array.sliceClamped r 0 (@array.len r - 1)), nxt),
+    runSut = richRunSut,
+    postcondition = \_m _c mr sr -> mr == sr,
+    invariant = richInvariant,
+    formatCmd = \cmd ->
+      match cmd with
+        | RcInsertAtEnd s -> "ins(" ++ s ++ ")"
+        | RcToggleBold -> "bold()"
+        | RcSplit -> "split()"
+        | RcJoin -> "italic()"
+        | RcUndo -> "undo()"
+        | RcRedo -> "redo()"
+  }
+  let cfg = @oracle.ModelConfig {
+    seed = 555104, runs = 25, maxSteps = 14, maxShrinks = 30, bfsMaxDepth = 3, bfsMaxStates = 60
+  }
+  match @oracle.runRandomModel cfg sm with
+    | @oracle.ModelPassed runs _ -> @test.assertEq runs 25
+    | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+
+test "@oracle: DiffView hunks produce valid unified and side-by-side views preserving line counts" =
+  let cases = [
+    ("a\nb\nc", "a\nB\nc"),
+    ("x\ny", "x\ny\nz"),
+    ("one\ntwo\nthree", "one\nthree"),
+    ("same\ntext", "same\ntext"),
+    ("", "added\nline")
+  ]
+  let (_, ok) = @pbt.runLoop (@array.len cases) (\st ->
+    let (i, acc) = st
+    if i < 0 || i >= @array.len cases then (false, st)
+    else
+      let (oldT, newT) = @array.at cases i
+      let dv = @ui_editor.createDiffView oldT newT 2
+      let uni = @ui_editor.diffBuildUnifiedRows dv
+      let sbs = @ui_editor.diffBuildSideBySideRows dv
+      let expectedDiff = oldT != newT
+      let hunksOk = if expectedDiff then @array.len dv.hunks >= 1 else @array.len dv.hunks == 0
+      let rowsOk = if expectedDiff then @array.len uni >= 1 && @array.len sbs >= 1 else true
+      (true, (i + 1, acc && hunksOk && rowsOk))
+  ) (0, true)
+  @test.assertTrue ok

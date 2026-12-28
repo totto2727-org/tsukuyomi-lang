@@ -1,0 +1,280 @@
+-- Genuine @oracle suites for std/hot_reload: reload/rollback/state-preservation
+-- StateMachine (TKY-HR-001..004), LIFO ScopeFoldRegistry StateMachine, and pure
+-- HTTP/WebSocket protocol roundtrip oracle (3-target portable).
+
+type HrCmd =
+  | HrReloadValid String
+  | HrBadSchema String
+  | HrBadLayout String
+  | HrBadEnvelope
+  | HrBadPayload
+  | HrValidatorReject
+
+record HrModel {
+  gen : Int,
+  stateJson : String,
+  lastCode : String,
+  preserved : Bool
+}
+
+record HrSut {
+  gen : Int,
+  stateJson : String,
+  schemaHash : String,
+  layoutHash : String,
+  lastCode : String,
+  preserved : Bool
+}
+
+fn hrDiagCode : Option @hot_reload.HotReloadDiagnostic -> String
+fn hrDiagCode opt =
+  match opt with
+    | None -> ""
+    | Some d -> d.code
+
+fn hrApplyCmd : HrSut -> HrCmd -> (HrSut, String)
+fn hrApplyCmd sut cmd =
+  let nextGen = sut.gen + 1
+  let fallback = "{\"count\":0}"
+  let tr =
+    match cmd with
+      | HrReloadValid payload ->
+        let env = @hot_reload.encodeStateEnvelope 1 sut.schemaHash sut.layoutHash sut.gen payload
+        @hot_reload.handoffState env sut.schemaHash sut.layoutHash fallback nextGen
+      | HrBadSchema payload ->
+        let env = @hot_reload.encodeStateEnvelope 1 "stale-schema" sut.layoutHash sut.gen payload
+        @hot_reload.handoffState env sut.schemaHash sut.layoutHash fallback nextGen
+      | HrBadLayout payload ->
+        let env = @hot_reload.encodeStateEnvelope 1 sut.schemaHash "stale-layout" sut.gen payload
+        @hot_reload.handoffState env sut.schemaHash sut.layoutHash fallback nextGen
+      | HrBadEnvelope ->
+        @hot_reload.handoffState "{broken" sut.schemaHash sut.layoutHash fallback nextGen
+      | HrBadPayload ->
+        let env = @hot_reload.encodeStateEnvelope 1 sut.schemaHash sut.layoutHash sut.gen "{bad-payload"
+        @hot_reload.handoffState env sut.schemaHash sut.layoutHash fallback nextGen
+      | HrValidatorReject ->
+        let env = @hot_reload.encodeStateEnvelope 1 sut.schemaHash sut.layoutHash sut.gen sut.stateJson
+        @hot_reload.handoffStateWithValidator env sut.schemaHash sut.layoutHash fallback nextGen (\_ -> Err "rejected")
+  let code = hrDiagCode tr.diagnostic
+  let nextSut = HrSut {
+    gen = tr.generation,
+    stateJson = tr.stateJson,
+    schemaHash = sut.schemaHash,
+    layoutHash = sut.layoutHash,
+    lastCode = code,
+    preserved = tr.preserved
+  }
+  (nextSut, @int.toString nextSut.gen ++ ":" ++ (if nextSut.preserved then "ok" else "reset") ++ ":" ++ code)
+
+fn hrStepModel : HrModel -> HrCmd -> (HrModel, String)
+fn hrStepModel m cmd =
+  let nextGen = m.gen + 1
+  let (nextState, ok, code) =
+    match cmd with
+      | HrReloadValid payload -> (payload, true, "")
+      | HrBadSchema _ -> ("{\"count\":0}", false, "TKY-HR-001")
+      | HrBadLayout _ -> ("{\"count\":0}", false, "TKY-HR-003")
+      | HrBadEnvelope -> ("{\"count\":0}", false, "TKY-HR-002")
+      | HrBadPayload -> ("{\"count\":0}", false, "TKY-HR-002")
+      | HrValidatorReject -> ("{\"count\":0}", false, "TKY-HR-004")
+  let nm = HrModel { gen = nextGen, stateJson = nextState, lastCode = code, preserved = ok }
+  (nm, @int.toString nextGen ++ ":" ++ (if ok then "ok" else "reset") ++ ":" ++ code)
+
+fn hrInvariant : HrModel -> HrSut -> Bool with { Async, Mut }
+fn hrInvariant m sut =
+  sut.gen == m.gen &&
+    sut.stateJson == m.stateJson &&
+    sut.lastCode == m.lastCode &&
+    sut.preserved == m.preserved
+
+fn hrStateKey : HrModel -> String
+fn hrStateKey m = m.stateJson ++ "|" ++ m.lastCode
+
+test "@oracle StateMachine: hot-reload handoff preserves matching state and resets on TKY-HR-001..004" =
+  let sHash = @hot_reload.computeSchemaLayoutHash "count:Int" "v1"
+  let lHash = @hot_reload.computeSchemaLayoutHash "layout" "root"
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> HrModel { gen = 1, stateJson = "{\"count\":0}", lastCode = "", preserved = true },
+    initialSut = \() -> HrSut {
+      gen = 1, stateJson = "{\"count\":0}", schemaHash = sHash, layoutHash = lHash, lastCode = "", preserved = true
+    },
+    genCmd = \_m p ->
+      let (kind, p1) = @pbt.nextRange 0 5 p
+      let (cnt, p2) = @pbt.nextRange 1 99 p1
+      let payload = "{\"count\":" ++ @int.toString cnt ++ "}"
+      if kind == 0 then (HrReloadValid payload, p2)
+      else if kind == 1 then (HrBadSchema payload, p2)
+      else if kind == 2 then (HrBadLayout payload, p2)
+      else if kind == 3 then (HrBadEnvelope, p2)
+      else if kind == 4 then (HrBadPayload, p2)
+      else (HrValidatorReject, p2),
+    precondition = \_m _c -> true,
+    stepModel = hrStepModel,
+    runSut = hrApplyCmd,
+    postcondition = \_m _c mr sr -> mr == sr,
+    invariant = hrInvariant,
+    formatCmd = \cmd ->
+      match cmd with
+        | HrReloadValid p -> "reload(" ++ p ++ ")"
+        | HrBadSchema _ -> "badSchema()"
+        | HrBadLayout _ -> "badLayout()"
+        | HrBadEnvelope -> "badEnvelope()"
+        | HrBadPayload -> "badPayload()"
+        | HrValidatorReject -> "validatorReject()"
+  }
+  let cfg = @oracle.ModelConfig {
+    seed = 554401, runs = 35, maxSteps = 18, maxShrinks = 40, bfsMaxDepth = 3, bfsMaxStates = 80
+  }
+  let _ =
+    match @oracle.runRandomModel cfg sm with
+      | @oracle.ModelPassed runs _ -> @test.assertEq runs 35
+      | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+  let bfsEnum = \_m -> [
+    HrReloadValid "{\"count\":7}",
+    HrBadSchema "{\"count\":9}",
+    HrBadLayout "{\"count\":9}",
+    HrBadEnvelope,
+    HrBadPayload,
+    HrValidatorReject
+  ]
+  match @oracle.runBfsModel cfg sm bfsEnum hrStateKey with
+    | @oracle.ModelPassed explored _ -> @test.assertTrue (explored > 0)
+    | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+
+type ScopeCmd =
+  | ScRegister String
+  | ScFold
+
+record ScopeSut {
+  reg : @hot_reload.ScopeFoldRegistry,
+  trace : MutableArray String
+}
+
+fn reverseArray : Array String -> Array String
+fn reverseArray xs =
+  let n = @array.len xs
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = @pbt.runLoopMut n (\st ->
+      let (i, _) = st
+      let idx = n - 1 - i
+      if idx < 0 || idx >= @array.len xs then (false, st)
+      else
+        let _ = @mutableArray.push out (@array.at xs idx)
+        (true, (i + 1, ()))
+    ) (0, ())
+    @mutableArray.toArray out)
+
+fn scopeRunSut : ScopeSut -> ScopeCmd -> (ScopeSut, String) with { Async, Mut }
+fn scopeRunSut sut cmd =
+  match cmd with
+    | ScRegister lbl ->
+      let tr = sut.trace
+      let _ = @hot_reload.registerScopeCleanup sut.reg lbl (\() -> @mutableArray.push tr lbl)
+      (sut, "reg")
+    | ScFold ->
+      let got = @hot_reload.foldScopeRegistry sut.reg
+      (sut, @int.toString (@array.len got))
+
+fn scopeInvariant : (Array String, Array String) -> ScopeSut -> Bool with { Async, Mut }
+fn scopeInvariant m sut =
+  let (pending, folded) = m
+  @mutableArray.len sut.reg.labels == @array.len pending &&
+    @mutableArray.len sut.reg.cleanups == @array.len pending &&
+    @mutableArray.toArray sut.trace == folded &&
+    @mutableArray.toArray sut.reg.foldedLog == folded
+
+test "@oracle StateMachine: ScopeFoldRegistry always folds cleanups strictly in LIFO order once" =
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> (@array.empty (), @array.empty ()),
+    initialSut = \() -> ScopeSut {
+      reg = @hot_reload.newScopeFoldRegistry (),
+      trace = @mutableArray.new ()
+    },
+    genCmd = \_m p ->
+      let (kind, p1) = @pbt.nextRange 0 3 p
+      if kind < 3 then
+        let (lblId, p2) = @pbt.nextRange 0 9 p1
+        (ScRegister ("r" ++ @int.toString lblId), p2)
+      else (ScFold, p1),
+    precondition = \_m _c -> true,
+    stepModel = \m cmd ->
+      let (pending, folded) = m
+      match cmd with
+        | ScRegister lbl -> ((@array.push pending lbl, folded), "reg")
+        | ScFold ->
+          let nextFolded = @array.concat folded (reverseArray pending)
+          ((@array.empty (), nextFolded), @int.toString (@array.len nextFolded)),
+    runSut = scopeRunSut,
+    postcondition = \_m _c mr sr -> mr == sr,
+    invariant = scopeInvariant,
+    formatCmd = \cmd ->
+      match cmd with
+        | ScRegister lbl -> "register(" ++ lbl ++ ")"
+        | ScFold -> "fold()"
+  }
+  let cfg = @oracle.ModelConfig {
+    seed = 554402, runs = 30, maxSteps = 18, maxShrinks = 40, bfsMaxDepth = 3, bfsMaxStates = 60
+  }
+  let _ =
+    match @oracle.runRandomModel cfg sm with
+      | @oracle.ModelPassed runs _ -> @test.assertEq runs 30
+      | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+  match @oracle.runBfsModel cfg sm (\_m -> [ScRegister "a", ScRegister "b", ScFold]) (\m ->
+    let (p, f) = m
+    @int.toString (@array.len p) ++ ":" ++ @int.toString (@array.len f)) with
+    | @oracle.ModelPassed explored _ -> @test.assertTrue (explored > 0)
+    | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+
+fn hrExerciseReloadScope : Unit -> Bool with { Mut }
+fn hrExerciseReloadScope () =
+  let trace = @mutableArray.new ()
+  let reg = @hot_reload.newScopeFoldRegistry ()
+  let _ = @hot_reload.registerScopeCleanup reg "db" (\() -> @mutableArray.push trace "db")
+  let _ = @hot_reload.registerScopeCleanup reg "ws" (\() -> @mutableArray.push trace "ws")
+  let errCode =
+    (@hot_reload.withGuestReloadScope reg (\_ ->
+      let _ = @mutableArray.push trace "run"
+      raise (@hot_reload.HotReloadError { code = "TKY-HR-004", message = "rollback" })))
+      |> catch | @hot_reload.HotReloadError { code, message = _ } -> code
+  errCode == "TKY-HR-004" &&
+    @mutableArray.toArray trace == ["run", "ws", "db"] &&
+    @mutableArray.len reg.cleanups == 0
+
+test "@oracle: withGuestReloadScope enforces LIFO cleanup across Ok and raised HotReloadError" =
+  let base = @rt.liveAllocations ()
+  let ok = hrExerciseReloadScope ()
+  let _ = @test.assertTrue ok
+  @test.assertEq (@rt.liveAllocations () - base) 0
+
+test "@oracle: HTTP request parser, WebSocket handshake, and frame codec round-trip across lengths" =
+  let lens = [0, 1, 15, 125, 126, 200]
+  let (_, allOk) = @pbt.runLoop (@array.len lens) (\st ->
+    let (i, ok) = st
+    if i < 0 || i >= @array.len lens then (false, st)
+    else
+      let targetLen = @array.at lens i
+      let (_, payload) = @pbt.runLoop targetLen (\ps ->
+        let (k, buf) = ps
+        (true, (k + 1, buf ++ @str.fromByte (97 + (k % 26))))
+      ) (0, "")
+      let frame = @hot_reload.wsEncodeTextFrame payload
+      let roundOk =
+        match @hot_reload.wsDecodeClientFrame frame with
+          | Ok (op, decoded, consumed) ->
+            op == 1 && decoded == payload && consumed == @array.len frame
+          | Err _ -> false
+      if roundOk then (true, (i + 1, ok)) else (false, (i + 1, false))
+  ) (0, true)
+  let _ = @test.assertTrue allOk
+  -- Check HTTP parse + WS upgrade key extraction + SHA-1 accept determinism
+  let key = "dGhlIHNhbXBsZSBub25jZQ=="
+  let raw = "GET /__tky_hmr?gen=42 HTTP/1.1\r\nHost: localhost\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " ++ key ++ "\r\n\r\n"
+  match @hot_reload.httpParseRequestLineAndHeaders raw with
+    | Err msg -> @test.fail msg
+    | Ok req ->
+      let _ = @test.assertEq req.path "/__tky_hmr"
+      let _ = @test.assertEq req.query "gen=42"
+      let _ = @test.assertEq (@hot_reload.wsParseUpgradeKey req) (Ok key)
+      let resp = @hot_reload.wsBuildUpgradeResponse key
+      @test.assertTrue (@str.contains resp (@hot_reload.wsAcceptKey key))

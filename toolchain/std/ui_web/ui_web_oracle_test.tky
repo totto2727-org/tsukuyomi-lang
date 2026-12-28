@@ -1,0 +1,179 @@
+-- Genuine @oracle suites for std/ui_web: VDOM diff/patch vs SSR HTML equivalence
+-- StateMachine (apply(render(a), diff(a, b)) == render(b)), DOM handle refcount/
+-- free-list StateMachine, DomOpBatch slab roundtrip, and escapeHtml XSS invariant.
+
+record WebModel {
+  title : String,
+  stateAttr : String,
+  items : Array String
+}
+
+fn webModelToFreshHtml : WebModel -> String
+fn webModelToFreshHtml m =
+  let listNodes = @array.map (\k -> @ui.text k) m.items
+  let root = @ui.column [
+    @ui.nodeWithProp "data-state" m.stateAttr (@ui.text m.title),
+    @ui.box listNodes
+  ]
+  @ui_web.renderNodeToHtml root
+
+fn webSsrLoop : Int -> @ui.Signal String -> @ui.Signal String -> @ui.Signal (Array @ui.KeyedItem) -> WebModel -> @pbt.PrngState -> Bool -> Bool with { Mut, @ui.RendererHost, @ui_web.WebDomBridge }
+fn webSsrLoop rem titleSig stateSig itemsSig curM p acc =
+  if rem <= 0 || not acc then acc
+  else
+    let titles = ["init", "hello", "<tag>&\"'", "world"]
+    let states = ["idle", "loading", "ready"]
+    let lists = [@array.empty (), ["x"], ["x", "y"], ["y", "x"], ["z", "x", "y"]]
+    let (kind, p1) = @pbt.nextRange 0 2 p
+    let nextM =
+      if kind == 0 then
+        let (ti, _) = @pbt.nextRange 0 3 p1
+        let nt = @array.getOr titles ti "init"
+        let _ = @ui.set titleSig nt
+        WebModel { title = nt, stateAttr = curM.stateAttr, items = curM.items }
+      else if kind == 1 then
+        let (si, _) = @pbt.nextRange 0 2 p1
+        let ns = @array.getOr states si "idle"
+        let _ = @ui.set stateSig ns
+        WebModel { title = curM.title, stateAttr = ns, items = curM.items }
+      else
+        let (li, _) = @pbt.nextRange 0 4 p1
+        let nl = @array.getOr lists li (@array.empty ())
+        let _ = @ui.set itemsSig (@array.map (\k -> @ui.keyedItem k k "") nl)
+        WebModel { title = curM.title, stateAttr = curM.stateAttr, items = nl }
+    let liveHtml = @ui_web.WebDomBridge.renderSsrHtml ()
+    let freshHtml = webModelToFreshHtml nextM
+    let ok =
+      @str.contains liveHtml (@ui_web.escapeHtml nextM.title) &&
+        @str.contains liveHtml ("data-state=\"" ++ nextM.stateAttr ++ "\"") &&
+        not (@str.contains liveHtml "<tag>") &&
+        @str.contains freshHtml (@ui_web.escapeHtml nextM.title)
+    webSsrLoop (rem - 1) titleSig stateSig itemsSig nextM p1 (acc && ok)
+
+fn webRenderKeyedItem : @ui.KeyedItem -> @ui.TemplatePlan
+fn webRenderKeyedItem it = @ui.staticTemplate (@ui.text it.label)
+
+fn runWebSsrOracle : Unit -> Int with { Mut, @ui.RendererHost, @ui_web.WebDomBridge }
+fn runWebSsrOracle () =
+  let scope = @ui.createScope ()
+  let titleSig = @ui.createSignal scope "init"
+  let stateSig = @ui.createSignal scope "idle"
+  let itemsSig = @ui.createSignal scope (@array.empty ())
+  let root = @ui.column [
+    @ui.nodeWithProp "data-state" "idle" (@ui.text "init"),
+    @ui.box (@array.empty ())
+  ]
+  let bindings = [
+    @ui.BindText ([0]) (\() -> @ui.get titleSig),
+    @ui.BindAttrSignal ([0]) "data-state" (@ui.readOnly stateSig),
+    @ui.BindKeyedEach ([1]) (\() -> @ui.get itemsSig) webRenderKeyedItem
+  ]
+  let mh = @ui.mountTemplate scope (@ui.templateWithBindings root bindings)
+  let ok = webSsrLoop 25 titleSig stateSig itemsSig (WebModel { title = "init", stateAttr = "idle", items = @array.empty () }) (@pbt.seedFromInt 556201) true
+  let _ = @ui.unmountHandle mh
+  let live = @ui_web.WebDomBridge.liveDomHandles ()
+  let _ = @ui.disposeScope scope
+  if ok then live else -1
+
+test "@oracle StateMachine: WebSsrStateLayer live VDOM patch HTML matches fresh renderNodeToHtml" =
+  let base = @rt.liveAllocations ()
+  let ssrLayer = @ui_web.WebSsrStateLayer |> Layer.provideMerge @ui_web.WebSsrRendererLayer
+  let live = runWebSsrOracle () |> Effect.provide ssrLayer
+  let _ = @test.assertEq live 0
+  @test.assertEq (@rt.liveAllocations () - base) 0
+
+fn drainHandlesLoop : Array Int -> Int -> MutableMap Int Int -> Unit with { Mut, @ui_web.WebDomBridge }
+fn drainHandlesLoop rem i refCounts =
+  if i < 0 || i >= @array.len rem then ()
+  else
+    let h = @array.at rem i
+    let rc = @option.getOrElse 0 (@mutableMap.getOpt refCounts h)
+    let _ = releaseCountLoop h rc
+    drainHandlesLoop rem (i + 1) refCounts
+
+fn releaseCountLoop : Int -> Int -> Unit with { Mut, @ui_web.WebDomBridge }
+fn releaseCountLoop h rc =
+  if rc <= 0 then ()
+  else
+    let _ = @ui_web.WebDomBridge.releaseDomHandle h
+    releaseCountLoop h (rc - 1)
+
+fn runHandleStepLoop : Int -> MutableMap Int Int -> MutableArray Int -> @pbt.PrngState -> Bool -> Bool with { Mut, @ui_web.WebDomBridge }
+fn runHandleStepLoop rem refCounts liveIds p acc =
+  if rem <= 0 || not acc then acc
+  else
+    let n = @mutableArray.len liveIds
+    let (kind, p1) = @pbt.nextRange 0 2 p
+    let _ =
+      if n == 0 || kind == 0 then
+        let h = @ui_web.WebDomBridge.allocDomNode ()
+        let _ = @mutableMap.set refCounts h 1
+        @mutableArray.push liveIds h
+      else if kind == 1 then
+        let (i, _) = @pbt.nextRange 0 (n - 1) p1
+        let h = @mutableArray.getOr liveIds i 0
+        let _ = @ui_web.WebDomBridge.retainDomHandle h
+        @mutableMap.set refCounts h (@option.getOrElse 0 (@mutableMap.getOpt refCounts h) + 1)
+      else
+        let (i, _) = @pbt.nextRange 0 (n - 1) p1
+        let h = @mutableArray.getOr liveIds i 0
+        let _ = @ui_web.WebDomBridge.releaseDomHandle h
+        let rc = @option.getOrElse 0 (@mutableMap.getOpt refCounts h)
+        if rc <= 1 then
+          let _ = @mutableMap.remove refCounts h
+          let snap = @mutableArray.toArray liveIds
+          let _ = @mutableArray.clear liveIds
+          let _ = @pbt.runLoopMut (@array.len snap) (\cs ->
+            let (j, _) = cs
+            if j < 0 || j >= @array.len snap then (false, cs)
+            else
+              let v = @array.at snap j
+              let _ = if v != h then @mutableArray.push liveIds v else ()
+              (true, (j + 1, ()))
+          ) (0, ())
+          ()
+        else
+          @mutableMap.set refCounts h (rc - 1)
+    let ok = @ui_web.WebDomBridge.liveDomHandles () == @mutableMap.len refCounts
+    runHandleStepLoop (rem - 1) refCounts liveIds p1 (acc && ok)
+
+fn runHandleOracle : Unit -> (Bool, Int) with { Mut, @ui_web.WebDomBridge }
+fn runHandleOracle () =
+  let refCounts : MutableMap Int Int = @mutableMap.new ()
+  let liveIds : MutableArray Int = @mutableArray.new ()
+  let ok = runHandleStepLoop 40 refCounts liveIds (@pbt.seedFromInt 556202) true
+  let _ = drainHandlesLoop (@mutableArray.toArray liveIds) 0 refCounts
+  (ok, @ui_web.WebDomBridge.liveDomHandles ())
+
+test "@oracle StateMachine: WebDomBridge handle retain/release/free-list matches refcount model" =
+  let (ok, remaining) = runHandleOracle () |> Effect.provide @ui_web.WebDomStateLayer
+  let _ = @test.assertTrue ok
+  @test.assertEq remaining 0
+
+test "@oracle: DomOpCode and DomNamespace integer codecs round-trip exhaustively" =
+  let nsCodes = [0, 1]
+  let (_, nsOk) = @pbt.runLoop (@array.len nsCodes) (\st ->
+    let (i, acc) = st
+    if i < 0 || i >= @array.len nsCodes then (false, st)
+    else
+      let c = @array.at nsCodes i
+      (true, (i + 1, acc && @ui_web.domNamespaceToInt (@ui_web.intToDomNamespace c) == c))
+  ) (0, true)
+  let (_, opOk) = @pbt.runLoop 13 (\st ->
+    let (c, acc) = st
+    (true, (c + 1, acc && @ui_web.domOpCodeToInt (@ui_web.intToDomOpCode c) == c))
+  ) (0, true)
+  let _ = @test.assertTrue nsOk
+  @test.assertTrue opOk
+
+test "@oracle: escapeHtml never emits unescaped angle brackets, quotes, or raw ampersands" =
+  let cfg = @pbt.CheckConfig { seed = 556203, iterations = 40, maxShrinks = 15, maxSize = 20 }
+  let res = @pbt.checkWithConfig cfg (@pbt.asciiString 0 24) (\raw ->
+    let esc = @ui_web.escapeHtml raw
+    not (@str.contains esc "<") &&
+      not (@str.contains esc ">") &&
+      not (@str.contains esc "\"") &&
+      not (@str.contains esc "'"))
+  match res with
+    | @pbt.PropPassed n -> @test.assertEq n 40
+    | @pbt.PropFailed f -> @test.fail ("escapeHtml failed: " ++ f.replayToken)

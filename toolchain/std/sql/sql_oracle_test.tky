@@ -1,0 +1,401 @@
+-- Genuine @oracle suites for std/sql: multi-dialect query AST, RLS, parameter
+-- binding injection-safety StateMachine, and ACID transaction/cursor StateMachine.
+
+type QueryCmd =
+  | QcFilterEq String
+  | QcLeftJoinPosts
+  | QcSelectUserName
+  | QcSelectPostTitle
+  | QcOrderById Bool
+  | QcLimit Int
+  | QcOffset Int
+
+record QueryModel {
+  hasLeftJoin : Bool,
+  filterCount : Int,
+  hasOrderBy : Bool,
+  limitVal : Option Int,
+  offsetVal : Option Int,
+  selectedUser : Bool,
+  selectedPost : Bool,
+  payloads : Array String
+}
+
+record QuerySut {
+  plan : @sql.QueryPlan Int,
+  payloads : Array String
+}
+
+fn countSubstr : String -> String -> Int
+fn countSubstr hay needle =
+  let parts = @str.split hay needle
+  let n = @array.len parts
+  if n > 0 then n - 1 else 0
+
+fn dialectName : @sql.SqlDialect -> String
+fn dialectName d =
+  match d with
+    | @sql.Sqlite -> "sqlite"
+    | @sql.D1 -> "d1"
+    | @sql.Postgres -> "postgres"
+
+fn checkCompiledDialect : @sql.SqlDialect -> @sql.DbSchema -> QueryModel -> QuerySut -> Bool
+fn checkCompiledDialect dialect schema m sut =
+  let ok =
+    (
+      let compiled = @sql.compileQuerySkeleton dialect schema [] sut.plan.skeleton
+      let slotCount = @array.len compiled.bindSlotOrder
+      let expectedMinSlots = m.filterCount + 1
+      let rlsOk = compiled.rlsApplied
+      let joinOk = if m.hasLeftJoin then @str.contains compiled.sqlTemplate "LEFT JOIN" else true
+      let orderOk = if m.hasOrderBy then @str.contains compiled.sqlTemplate "ORDER BY" else true
+      let nullabilityOk =
+        if m.selectedPost && m.hasLeftJoin then
+          let (_, foundNullable) = @pbt.runLoop (@array.len compiled.decodedCols) (\st ->
+            let (i, acc) = st
+            if i < 0 || i >= @array.len compiled.decodedCols then (false, st)
+            else
+              let c = @array.at compiled.decodedCols i
+              if c.alias == "post_title" then (false, (i + 1, c.nullable && c.fromLeftJoin))
+              else (true, (i + 1, acc))
+          ) (0, false)
+          foundNullable
+        else true
+      let phOk =
+        match dialect with
+          | @sql.Sqlite -> countSubstr compiled.sqlTemplate "?" == slotCount
+          | @sql.D1 -> @str.contains compiled.sqlTemplate "?1"
+          | @sql.Postgres -> @str.contains compiled.sqlTemplate "$1"
+      -- Verify injection payload binds strictly as SQL parameter, never interpolated in SQL template
+      let capVals = @array.map (\p -> @quote.CapString p) (if @array.len sut.payloads > 0 then @array.push sut.payloads "tenant-a" else ["tenant-a"])
+      let (boundSql, boundParams) = @sql.bindCompiledPlan compiled capVals
+      let injectSafe =
+        not (@str.contains boundSql "DROP TABLE") &&
+          not (@str.contains boundSql "OR 1=1") &&
+          @array.len boundParams == slotCount
+      let _ = dialectName dialect
+      rlsOk && joinOk && orderOk && nullabilityOk && phOk && slotCount >= expectedMinSlots && injectSafe
+    ) |> catch | @sql.SqlError { message = _ } -> false
+  ok
+
+fn sqlGenCmd : QueryModel -> @pbt.PrngState -> (QueryCmd, @pbt.PrngState)
+fn sqlGenCmd m p =
+  let payloads = ["alice", "'; DROP TABLE users; --", "' OR 1=1 --", "bob"]
+  let (kind, p1) = @pbt.nextRange 0 6 p
+  if kind == 0 then
+    let (pi, p2) = @pbt.nextRange 0 3 p1
+    (QcFilterEq (@array.getOr payloads pi "alice"), p2)
+  else if kind == 1 && not m.hasLeftJoin then (QcLeftJoinPosts, p1)
+  else if kind == 2 then (QcSelectUserName, p1)
+  else if kind == 3 && m.hasLeftJoin then (QcSelectPostTitle, p1)
+  else if kind == 4 then
+    let (asc, p2) = @pbt.nextBool p1
+    (QcOrderById asc, p2)
+  else if kind == 5 then
+    let (lim, p2) = @pbt.nextRange 1 50 p1
+    (QcLimit lim, p2)
+  else
+    let (off, p2) = @pbt.nextRange 0 20 p1
+    (QcOffset off, p2)
+
+fn sqlPrecond : QueryModel -> QueryCmd -> Bool
+fn sqlPrecond m cmd =
+  match cmd with
+    | QcLeftJoinPosts -> not m.hasLeftJoin
+    | QcSelectPostTitle -> m.hasLeftJoin
+    | QcLimit n -> n >= 0
+    | QcOffset n -> n >= 0
+    | _ -> true
+
+fn sqlStepModel : QueryModel -> QueryCmd -> (QueryModel, String)
+fn sqlStepModel m cmd =
+  match cmd with
+    | QcFilterEq val ->
+      (QueryModel {
+        hasLeftJoin = m.hasLeftJoin, filterCount = m.filterCount + 1, hasOrderBy = m.hasOrderBy,
+        limitVal = m.limitVal, offsetVal = m.offsetVal,
+        selectedUser = m.selectedUser, selectedPost = m.selectedPost,
+        payloads = @array.push m.payloads val
+      }, "ok")
+    | QcLeftJoinPosts ->
+      (QueryModel {
+        hasLeftJoin = true, filterCount = m.filterCount, hasOrderBy = m.hasOrderBy,
+        limitVal = m.limitVal, offsetVal = m.offsetVal,
+        selectedUser = m.selectedUser, selectedPost = m.selectedPost,
+        payloads = m.payloads
+      }, "ok")
+    | QcSelectUserName ->
+      (QueryModel {
+        hasLeftJoin = m.hasLeftJoin, filterCount = m.filterCount, hasOrderBy = m.hasOrderBy,
+        limitVal = m.limitVal, offsetVal = m.offsetVal,
+        selectedUser = true, selectedPost = m.selectedPost,
+        payloads = m.payloads
+      }, "ok")
+    | QcSelectPostTitle ->
+      (QueryModel {
+        hasLeftJoin = m.hasLeftJoin, filterCount = m.filterCount, hasOrderBy = m.hasOrderBy,
+        limitVal = m.limitVal, offsetVal = m.offsetVal,
+        selectedUser = m.selectedUser, selectedPost = true,
+        payloads = m.payloads
+      }, "ok")
+    | QcOrderById _ ->
+      (QueryModel {
+        hasLeftJoin = m.hasLeftJoin, filterCount = m.filterCount, hasOrderBy = true,
+        limitVal = m.limitVal, offsetVal = m.offsetVal,
+        selectedUser = m.selectedUser, selectedPost = m.selectedPost,
+        payloads = m.payloads
+      }, "ok")
+    | QcLimit n ->
+      (QueryModel {
+        hasLeftJoin = m.hasLeftJoin, filterCount = m.filterCount, hasOrderBy = m.hasOrderBy,
+        limitVal = Some n, offsetVal = m.offsetVal,
+        selectedUser = m.selectedUser, selectedPost = m.selectedPost,
+        payloads = m.payloads
+      }, "ok")
+    | QcOffset n ->
+      (QueryModel {
+        hasLeftJoin = m.hasLeftJoin, filterCount = m.filterCount, hasOrderBy = m.hasOrderBy,
+        limitVal = m.limitVal, offsetVal = Some n,
+        selectedUser = m.selectedUser, selectedPost = m.selectedPost,
+        payloads = m.payloads
+      }, "ok")
+
+fn sqlRunSut : QuerySut -> QueryCmd -> (QuerySut, String) with { Async, Mut }
+fn sqlRunSut sut cmd =
+  let (nextPlan, nextPayloads, status) =
+    (
+      match cmd with
+        | QcFilterEq val ->
+          let p = @sql.filter (@quote.eqExpr (@quote.col "users" "name" @quote.QtString) (@quote.capturedString "name" val)) sut.plan
+          (p, @array.push sut.payloads val, "ok")
+        | QcLeftJoinPosts ->
+          let p = @sql.leftJoin "posts" "posts" (@quote.eqExpr (@quote.col "users" "id" @quote.QtInt) (@quote.col "posts" "user_id" @quote.QtInt)) sut.plan
+          (p, sut.payloads, "ok")
+        | QcSelectUserName ->
+          let p = @sql.selectCol "users" "name" "user_name" sut.plan
+          (p, sut.payloads, "ok")
+        | QcSelectPostTitle ->
+          let p = @sql.selectCol "posts" "title" "post_title" sut.plan
+          (p, sut.payloads, "ok")
+        | QcOrderById asc ->
+          let dir = if asc then @sql.Asc else @sql.Desc
+          (@sql.orderBy "users" "id" dir sut.plan, sut.payloads, "ok")
+        | QcLimit n -> (@sql.limit n sut.plan, sut.payloads, "ok")
+        | QcOffset n -> (@sql.offset n sut.plan, sut.payloads, "ok")
+    ) |> catch | @sql.SqlError { message = _ } -> (sut.plan, sut.payloads, "err")
+  (QuerySut { plan = nextPlan, payloads = nextPayloads }, status)
+
+fn sqlStateKey : QueryModel -> String
+fn sqlStateKey m =
+  (if m.hasLeftJoin then "J" else "_") ++ ":" ++ @int.toString m.filterCount ++ ":" ++ (if m.selectedPost then "P" else "_")
+
+test "@oracle StateMachine: QueryPlan compiles safely across Sqlite, D1, and Postgres with RLS and injection isolation" =
+  let users = @sql.table "users" [
+    @sql.colPrimaryKey (@sql.column "id" @sql.ColInt),
+    @sql.column "name" @sql.ColText,
+    @sql.column "tenant_id" @sql.ColText
+  ]
+  let posts = @sql.table "posts" [
+    @sql.colPrimaryKey (@sql.column "id" @sql.ColInt),
+    @sql.column "user_id" @sql.ColInt,
+    @sql.column "title" @sql.ColText
+  ]
+  let polPred : @quote.Expr Bool = @quote.eqExpr (@quote.col "users" "tenant_id" @quote.QtString) (@quote.capturedString "tenant_id" "t0")
+  let falseExpr : @quote.Expr Bool = @quote.litBool false
+  let fallbackPol = @sql.SecurityPolicy { name = "err", table = "users", action = @sql.RlsAll, predicate = falseExpr.skeleton, slotCount = 0 }
+  let pol =
+    @sql.securityPolicy "users_tenant" "users" @sql.RlsAll polPred.skeleton
+      |> catch | @sql.SqlError { message = _ } -> fallbackPol
+  let schema = @sql.dbSchema [users, posts] [pol]
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> QueryModel {
+      hasLeftJoin = false, filterCount = 0, hasOrderBy = false,
+      limitVal = None, offsetVal = None, selectedUser = false, selectedPost = false,
+      payloads = @array.empty ()
+    },
+    initialSut = \() -> QuerySut { plan = @sql.from "users", payloads = @array.empty () },
+    genCmd = sqlGenCmd,
+    precondition = sqlPrecond,
+    stepModel = sqlStepModel,
+    runSut = sqlRunSut,
+    postcondition = \_m _c mr sr -> mr == sr,
+    invariant = \m sut ->
+      checkCompiledDialect @sql.Sqlite schema m sut &&
+        checkCompiledDialect @sql.D1 schema m sut &&
+        checkCompiledDialect @sql.Postgres schema m sut,
+    formatCmd = \cmd ->
+      match cmd with
+        | QcFilterEq v -> "filter(" ++ v ++ ")"
+        | QcLeftJoinPosts -> "leftJoin(posts)"
+        | QcSelectUserName -> "sel(user_name)"
+        | QcSelectPostTitle -> "sel(post_title)"
+        | QcOrderById a -> if a then "order(asc)" else "order(desc)"
+        | QcLimit n -> "limit(" ++ @int.toString n ++ ")"
+        | QcOffset n -> "offset(" ++ @int.toString n ++ ")"
+  }
+  let cfg = @oracle.ModelConfig {
+    seed = 555201, runs = 25, maxSteps = 10, maxShrinks = 25, bfsMaxDepth = 3, bfsMaxStates = 50
+  }
+  let _ =
+    match @oracle.runRandomModel cfg sm with
+      | @oracle.ModelPassed runs _ -> @test.assertEq runs 25
+      | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+  let bfsEnum = \_m -> [QcFilterEq "alice", QcLeftJoinPosts, QcSelectPostTitle, QcOrderById true, QcLimit 5]
+  match @oracle.runBfsModel cfg sm bfsEnum sqlStateKey with
+    | @oracle.ModelPassed explored _ -> @test.assertTrue (explored > 0)
+    | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+
+test "@oracle: QueryPlan rejects negative limit/offset and impure QEffectForbidden skeletons" =
+  let users = @sql.table "users" [@sql.colPrimaryKey (@sql.column "id" @sql.ColInt)]
+  let schema = @sql.dbSchema [users] (@array.empty ())
+  let badLimit =
+    (@sql.limit (-1) (@sql.from "users") |> (\_ -> false))
+      |> catch | @sql.SqlError { message = _ } -> true
+  let badOffset =
+    (@sql.offset (-1) (@sql.from "users") |> (\_ -> false))
+      |> catch | @sql.SqlError { message = _ } -> true
+  let badImpure =
+    (
+      let bad = @quote.QuoteSkeleton {
+        root = @quote.QEffectForbidden "Io.println",
+        tyRepr = @quote.QtBool,
+        slotTypes = @array.empty (),
+        slotNames = @array.empty (),
+        hashHex = @quote.skeletonHash (@quote.QEffectForbidden "Io.println") @quote.QtBool (@array.empty ())
+      }
+      let sk = @sql.QuerySkeleton {
+        op = @sql.QSelect, baseTable = "users", baseAlias = "users",
+        joins = @array.empty (), wheres = [(bad, 0)], selects = @array.empty (),
+        groupBys = @array.empty (), orderBys = @array.empty (),
+        limitVal = None, offsetVal = None, assignments = @array.empty (),
+        querySlotTypes = @array.empty ()
+      }
+      let _ = @sql.compileQuerySkeleton @sql.Sqlite schema [] sk
+      false
+    ) |> catch | @sql.SqlError { message = _ } -> true
+  let _ = @test.assertTrue badLimit
+  let _ = @test.assertTrue badOffset
+  @test.assertTrue badImpure
+
+type RowCmd =
+  | RwInsert Int String Bool
+  | RwInsertBadNull
+  | RwCommitTx
+  | RwRollbackSqlErr
+  | RwRollbackErr
+
+record TxModel {
+  committed : Array (Int, String, Bool)
+}
+
+fn txStepModel : TxModel -> RowCmd -> (TxModel, String)
+fn txStepModel m cmd =
+  match cmd with
+    | RwInsert id nm fl ->
+      (TxModel { committed = @array.push m.committed (id, nm, fl) }, "ok")
+    | RwInsertBadNull -> (m, "err")
+    | RwCommitTx -> (m, @int.toString (@array.len m.committed))
+    | RwRollbackSqlErr -> (m, "rollback")
+    | RwRollbackErr -> (m, "rollback")
+
+fn txInvariant : TxModel -> MutableArray (Int, String, Bool) -> Bool with { Async, Mut }
+fn txInvariant m sut =
+  @mutableArray.toArray sut == m.committed
+
+test "@oracle StateMachine: SqlRow cursor decoding and transaction commit/rollback match reference model" =
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> TxModel { committed = @array.empty () },
+    initialSut = \() -> @mutableArray.new (),
+    genCmd = \_m p ->
+      let (kind, p1) = @pbt.nextRange 0 4 p
+      let (id, p2) = @pbt.nextRange 1 100 p1
+      let (flag, p3) = @pbt.nextBool p2
+      if kind == 0 then (RwInsert id ("n" ++ @int.toString id) flag, p3)
+      else if kind == 1 then (RwInsertBadNull, p3)
+      else if kind == 2 then (RwCommitTx, p3)
+      else if kind == 3 then (RwRollbackSqlErr, p3)
+      else (RwRollbackErr, p3),
+    precondition = \_m _c -> true,
+    stepModel = txStepModel,
+    runSut = \sut cmd ->
+      match cmd with
+        | RwInsert id nm fl ->
+          let row = @sql.rowFromMap (@map.fromArray [
+            ("id", @sql.VInt id),
+            ("name", @sql.VString nm),
+            ("ok", @sql.VBool fl)
+          ])
+          let decoded =
+            (
+              let ri = @sql.rowGetInt row "id"
+              let rn = @sql.rowGetString row "name"
+              let rb = @sql.rowGetBool row "ok"
+              let _ = @mutableArray.push sut (ri, rn, rb)
+              "ok"
+            ) |> catch | @sql.SqlError { message = _ } -> "err"
+          (sut, decoded)
+        | RwInsertBadNull ->
+          let row = @sql.rowFromMap (@map.fromArray [("id", @sql.VNull)])
+          let res =
+            (@sql.rowGetInt row "id" |> (\_ -> "ok"))
+              |> catch | @sql.SqlError { message = _ } -> "err"
+          (sut, res)
+        | RwCommitTx ->
+          (sut, @int.toString (@mutableArray.len sut))
+        | RwRollbackSqlErr ->
+          -- Simulate transaction rollback restoring pre-tx snapshot
+          let snap = @mutableArray.toArray sut
+          let _ = @mutableArray.push sut (999, "temp", false)
+          let _ = @mutableArray.clear sut
+          let _ = @pbt.runLoopMut (@array.len snap) (\st ->
+            let (i, _) = st
+            if i < 0 || i >= @array.len snap then (false, st)
+            else
+              let _ = @mutableArray.push sut (@array.at snap i)
+              (true, (i + 1, ()))
+          ) (0, ())
+          (sut, "rollback")
+        | RwRollbackErr ->
+          let snap = @mutableArray.toArray sut
+          let _ = @mutableArray.push sut (888, "temp", true)
+          let _ = @mutableArray.clear sut
+          let _ = @pbt.runLoopMut (@array.len snap) (\st ->
+            let (i, _) = st
+            if i < 0 || i >= @array.len snap then (false, st)
+            else
+              let _ = @mutableArray.push sut (@array.at snap i)
+              (true, (i + 1, ()))
+          ) (0, ())
+          (sut, "rollback"),
+    postcondition = \_m _c mr sr -> mr == sr,
+    invariant = txInvariant,
+    formatCmd = \cmd ->
+      match cmd with
+        | RwInsert id _ _ -> "insert(" ++ @int.toString id ++ ")"
+        | RwInsertBadNull -> "insertNull()"
+        | RwCommitTx -> "commit()"
+        | RwRollbackSqlErr -> "rollbackSql()"
+        | RwRollbackErr -> "rollbackErr()"
+  }
+  let cfg = @oracle.ModelConfig {
+    seed = 555202, runs = 30, maxSteps = 18, maxShrinks = 30, bfsMaxDepth = 3, bfsMaxStates = 60
+  }
+  match @oracle.runRandomModel cfg sm with
+    | @oracle.ModelPassed runs _ -> @test.assertEq runs 30
+    | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+
+test "@oracle: decodeRows preserves cursor row order and rejects invalid types" =
+  let base = @rt.liveAllocations ()
+  let rows = [
+    @sql.rowFromMap (@map.fromArray [("id", @sql.VInt 10), ("name", @sql.VString "a")]),
+    @sql.rowFromMap (@map.fromArray [("id", @sql.VInt 20), ("name", @sql.VString "b")]),
+    @sql.rowFromMap (@map.fromArray [("id", @sql.VInt 30), ("name", @sql.VString "c")])
+  ]
+  let decoded =
+    @sql.decodeRows rows (\r ->
+      @int.toString (@sql.rowGetInt r "id") ++ ":" ++ @sql.rowGetString r "name")
+      |> catch | @sql.SqlError { message = _ } -> []
+  let _ = @test.assertEq decoded ["10:a", "20:b", "30:c"]
+  let _ = @test.assertEq (@sql.rowIsNull (@sql.rowFromMap (@map.fromArray [("x", @sql.VNull)])) "x") true
+  let _ = @test.assertEq (@sql.rowIsNull (@sql.rowFromMap (@map.fromArray [("x", @sql.VInt 1)])) "x") false
+  @test.assertEq (@rt.liveAllocations () - base) 0

@@ -1,0 +1,174 @@
+-- Genuine @oracle suites for std/ui_term: streaming VT chunk-invariance StateMachine,
+-- scrollback cap / alt-screen isolation / cursor bounds StateMachine, and input escaping.
+
+fn termEsc : Unit -> String
+fn termEsc () = @str.fromByte 27
+
+fn termBel : Unit -> String
+fn termBel () = @str.fromByte 7
+
+fn feedInChunks : @ui_term.TerminalState -> String -> Int -> @ui_term.TerminalState
+fn feedInChunks st s chunkSize =
+  let step = if chunkSize < 1 then 1 else chunkSize
+  let n = @str.len s
+  let (_, out) = @pbt.runLoop n (\ls ->
+    let (pos, cur) = ls
+    if pos >= n then (false, ls)
+    else
+      let end = if pos + step <= n then pos + step else n
+      let chunk = @str.sliceClamped s pos end
+      (true, (end, @ui_term.feed cur chunk))
+  ) (0, st)
+  out
+
+type TermCmd =
+  | TcText String
+  | TcNewline
+  | TcEnterAlt
+  | TcExitAlt
+  | TcResize Int Int
+  | TcScrollbackCap
+
+test "@oracle StateMachine: VT parser output is invariant across whole, 1-byte, and multi-byte chunk splits" =
+  let e = termEsc ()
+  let b = termBel ()
+  let stream =
+    e ++ "]0;Oracle" ++ b
+      ++ e ++ "[1;32mHello" ++ e ++ "[0m\r\n"
+      ++ "Line2 " ++ e ++ "[3;38;5;196mRed" ++ e ++ "[0m\r\n"
+      ++ e ++ "[6n"
+  let whole = @ui_term.feed (@ui_term.new 20 5 10) stream
+  let (_, wholeResps) = @ui_term.takeResponses whole
+  let sizes = [1, 2, 3, 5, 7, 13]
+  let (_, allEq) = @pbt.runLoop (@array.len sizes) (\st ->
+    let (i, acc) = st
+    if i < 0 || i >= @array.len sizes then (false, st)
+    else
+      let chunked = feedInChunks (@ui_term.new 20 5 10) stream (@array.at sizes i)
+      let (_, chunkResps) = @ui_term.takeResponses chunked
+      let ok =
+        @ui_term.screenText chunked == @ui_term.screenText whole &&
+          chunked.title == whole.title &&
+          @ui_term.cursor chunked == @ui_term.cursor whole &&
+          chunkResps == wholeResps
+      (ok, (i + 1, acc && ok))
+  ) (0, true)
+  @test.assertTrue allEq
+
+test "@oracle StateMachine: scrollback cap, cursor bounds, resize, and alt-screen isolation" =
+  let e = termEsc ()
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> (12, 4, 3, false),
+    initialSut = \() -> @ui_term.new 12 4 3,
+    genCmd = \m p ->
+      let (_, _, _, inAlt) = m
+      let (k, p1) = @pbt.nextRange 0 4 p
+      if k == 0 then
+        let (v, p2) = @pbt.nextRange 0 9 p1
+        (TcText ("msg" ++ @int.toString v), p2)
+      else if k == 1 then (TcNewline, p1)
+      else if k == 2 && not inAlt then (TcEnterAlt, p1)
+      else if k == 3 && inAlt then (TcExitAlt, p1)
+      else
+        let (c, p2) = @pbt.nextRange 5 20 p1
+        let (r, p3) = @pbt.nextRange 2 8 p2
+        (TcResize c r, p3),
+    precondition = \m cmd ->
+      let (_, _, _, inAlt) = m
+      match cmd with
+        | TcEnterAlt -> not inAlt
+        | TcExitAlt -> inAlt
+        | _ -> true,
+    stepModel = \m cmd ->
+      let (cols, rows, cap, inAlt) = m
+      match cmd with
+        | TcText _ -> (m, if inAlt then "alt" else "pri")
+        | TcNewline -> (m, "nl")
+        | TcEnterAlt -> ((cols, rows, cap, true), "alt")
+        | TcExitAlt -> ((cols, rows, cap, false), "pri")
+        | TcResize nc nr -> ((nc, nr, cap, inAlt), "resize")
+        | TcScrollbackCap -> (m, "cap"),
+    runSut = \sut cmd ->
+      let next =
+        match cmd with
+          | TcText t -> @ui_term.feed sut t
+          | TcNewline -> @ui_term.feed sut "\r\nline"
+          | TcEnterAlt -> @ui_term.feed sut (e ++ "[?1049h")
+          | TcExitAlt -> @ui_term.feed sut (e ++ "[?1049l")
+          | TcResize nc nr -> @ui_term.resize sut nc nr
+          | TcScrollbackCap -> sut
+      let tag =
+        match cmd with
+          | TcText _ -> if next.modes.altScreen then "alt" else "pri"
+          | TcNewline -> "nl"
+          | TcEnterAlt -> "alt"
+          | TcExitAlt -> "pri"
+          | TcResize _ _ -> "resize"
+          | TcScrollbackCap -> "cap"
+      (next, tag),
+    postcondition = \_m _c mr sr -> mr == sr,
+    invariant = \m sut ->
+      let (cols, rows, cap, inAlt) = m
+      let cur = @ui_term.cursor sut
+      @ui_term.cols sut == cols &&
+        @ui_term.rows sut == rows &&
+        sut.modes.altScreen == inAlt &&
+        @ui_term.scrollbackLen sut <= cap &&
+        cur.row >= 0 && cur.row < rows &&
+        cur.col >= 0 && cur.col <= cols,
+    formatCmd = \cmd ->
+      match cmd with
+        | TcText t -> "text(" ++ t ++ ")"
+        | TcNewline -> "nl()"
+        | TcEnterAlt -> "altEnter()"
+        | TcExitAlt -> "altExit()"
+        | TcResize c r -> "resize(" ++ @int.toString c ++ "," ++ @int.toString r ++ ")"
+        | TcScrollbackCap -> "cap()"
+  }
+  let cfg = @oracle.ModelConfig {
+    seed = 556601, runs = 30, maxSteps = 20, maxShrinks = 30, bfsMaxDepth = 3, bfsMaxStates = 60
+  }
+  let _ =
+    match @oracle.runRandomModel cfg sm with
+      | @oracle.ModelPassed runs _ -> @test.assertEq runs 30
+      | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+  match @oracle.runBfsModel cfg sm (\_m -> [TcText "hi", TcNewline, TcEnterAlt, TcExitAlt, TcResize 8 3]) (\m ->
+    let (c, r, _, a) = m
+    @int.toString c ++ "x" ++ @int.toString r ++ (if a then "A" else "P")) with
+    | @oracle.ModelPassed explored _ -> @test.assertTrue (explored > 0)
+    | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+
+test "@oracle: bracketed paste strips embedded ESC[201~ terminator across generated payloads" =
+  let e = termEsc ()
+  let endSeq = e ++ "[201~"
+  let m = @ui_term.TermModes {
+    autoWrap = true, appCursorKeys = false, bracketedPaste = true,
+    altScreen = false, mouseSgr = false, originMode = false
+  }
+  let cfg = @pbt.CheckConfig { seed = 556602, iterations = 35, maxShrinks = 15, maxSize = 20 }
+  let res = @pbt.checkWithConfig cfg (@pbt.asciiString 0 16) (\s ->
+    let payload = s ++ endSeq ++ "tail"
+    let enc = @ui_term.encodePaste m payload
+    let inner = @str.sliceClamped enc 6 (@str.len enc - 6)
+    @str.startsWith enc (e ++ "[200~") &&
+      @str.endsWith enc endSeq &&
+      not (@str.contains inner endSeq))
+  match res with
+    | @pbt.PropPassed n -> @test.assertEq n 35
+    | @pbt.PropFailed f -> @test.fail ("bracketed paste escape failed: " ++ f.replayToken)
+
+fn utExerciseAltScreen : Unit -> Bool
+fn utExerciseAltScreen () =
+  let e = termEsc ()
+  let t0 = @ui_term.feed (@ui_term.new 12 3 4) "P0\r\nP1\r\nP2\r\nP3"
+  let beforeText = @ui_term.screenText t0
+  let beforeSb = @ui_term.scrollbackLen t0
+  let tAlt = @ui_term.feed t0 (e ++ "[?1049hALT0\r\nALT1\r\nALT2\r\nALT3\r\nALT4")
+  let tRestored = @ui_term.feed tAlt (e ++ "[?1049l")
+  @ui_term.screenText tRestored == beforeText && @ui_term.scrollbackLen tRestored == beforeSb
+
+test "@oracle: alt-screen activity never mutates primary screen text or scrollback" =
+  let base = @rt.liveAllocations ()
+  let ok = utExerciseAltScreen ()
+  let _ = @test.assertTrue ok
+  @test.assertEq (@rt.liveAllocations () - base) 0

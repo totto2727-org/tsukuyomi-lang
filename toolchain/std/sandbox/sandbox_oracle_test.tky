@@ -1,0 +1,282 @@
+-- Genuine @oracle suites for std/sandbox: snapshot/path-containment lattice
+-- StateMachine, Command capability-refinement BFS model, and binary/Base64/JSON/
+-- terminal protocol roundtrip oracles (3-target portable).
+
+type FsCmd =
+  | FcSetMissing String
+  | FcSetDir String
+  | FcSetFile String String
+  | FcSetSymlink String String
+
+fn fsStateToJson : String -> @sandbox.FileState -> String
+fn fsStateToJson path st =
+  let (kind, dataBytes, targetBytes) =
+    match st with
+      | @sandbox.StateMissing -> ("missing", @array.empty (), @array.empty ())
+      | @sandbox.StateDirectory -> ("directory", @array.empty (), @array.empty ())
+      | @sandbox.StateFile d -> ("file", @sandbox.bytesFromString d, @array.empty ())
+      | @sandbox.StateSymlink t -> ("symlink", @array.empty (), @sandbox.bytesFromString t)
+  "{\"path\":" ++ @sandbox.jsonEncode (@sandbox.JStr path)
+    ++ ",\"kind\":\"" ++ kind ++ "\""
+    ++ ",\"data\":" ++ @sandbox.jsonEncode (@sandbox.jsonEncodeByteList dataBytes)
+    ++ ",\"target\":" ++ @sandbox.jsonEncode (@sandbox.jsonEncodeByteList targetBytes)
+    ++ "}"
+
+fn buildSnapResponseJson : Map String @sandbox.FileState -> Array String -> String
+fn buildSnapResponseJson fs paths =
+  let uniq = @sandbox.sortUniqueStrings paths
+  let n = @array.len uniq
+  let (_, body) = @pbt.runLoop n (\st ->
+    let (i, acc) = st
+    if i < 0 || i >= @array.len uniq then (false, st)
+    else
+      let p = @array.at uniq i
+      let fst = @map.getOr fs p @sandbox.StateMissing
+      let sep = if i == 0 then "" else ","
+      (true, (i + 1, acc ++ sep ++ fsStateToJson p fst))
+  ) (0, "")
+  "{\"ok\":true,\"value\":[" ++ body ++ "]}"
+
+test "@oracle StateMachine: snapshot protocol enforces sorted deduplication and exact FS containment" =
+  let paths = ["/z", "/a/b", "/a", "/c/d", "/m"]
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> @map.empty (),
+    initialSut = \() -> @map.empty (),
+    genCmd = \_m p ->
+      let (kind, p1) = @pbt.nextRange 0 3 p
+      let (pi, p2) = @pbt.nextRange 0 4 p1
+      let path = @array.getOr paths pi "/a"
+      if kind == 0 then (FcSetMissing path, p2)
+      else if kind == 1 then (FcSetDir path, p2)
+      else if kind == 2 then
+        let (v, p3) = @pbt.nextRange 0 99 p2
+        (FcSetFile path ("data-" ++ @int.toString v), p3)
+      else
+        (FcSetSymlink path "/a/b", p2),
+    precondition = \_m _c -> true,
+    stepModel = \m cmd ->
+      match cmd with
+        | FcSetMissing p -> (@map.set m p @sandbox.StateMissing, "missing")
+        | FcSetDir p -> (@map.set m p @sandbox.StateDirectory, "dir")
+        | FcSetFile p d -> (@map.set m p (@sandbox.StateFile d), "file")
+        | FcSetSymlink p t -> (@map.set m p (@sandbox.StateSymlink t), "sym"),
+    runSut = \sut cmd ->
+      let (nextSut, kind) =
+        match cmd with
+          | FcSetMissing p -> (@map.set sut p @sandbox.StateMissing, "missing")
+          | FcSetDir p -> (@map.set sut p @sandbox.StateDirectory, "dir")
+          | FcSetFile p d -> (@map.set sut p (@sandbox.StateFile d), "file")
+          | FcSetSymlink p t -> (@map.set sut p (@sandbox.StateSymlink t), "sym")
+      (nextSut, kind),
+    postcondition = \_m _c mr sr -> mr == sr,
+    invariant = \m sut ->
+      let reqPaths = ["/z", "/a", "/z", "/a/b", "/c/d", "/m", "/a"]
+      let reqJson = @sandbox.encodeSnapshotRequest reqPaths
+      let respJson = buildSnapResponseJson sut reqPaths
+      let roundOk =
+        (
+          let parsedReq = @sandbox.jsonParse reqJson
+          let gotPaths = @sandbox.jsonGetArr parsedReq "paths"
+          let wantPaths = @sandbox.sortUniqueStrings reqPaths
+          let snap = @sandbox.decodeSnapshotResponse reqPaths respJson
+          let lenOk = @array.len gotPaths == @array.len wantPaths && @array.len snap.entries == @array.len wantPaths
+          let (_, matchOk) = @pbt.runLoop (@array.len snap.entries) (\st ->
+            let (i, acc) = st
+            if i < 0 || i >= @array.len snap.entries || i >= @array.len wantPaths then (false, st)
+            else
+              let entry = @array.at snap.entries i
+              let wantPath = @array.at wantPaths i
+              let wantState = @map.getOr m wantPath @sandbox.StateMissing
+              if entry.path == wantPath && entry.state == wantState then (true, (i + 1, acc))
+              else (false, (i + 1, false))
+          ) (0, true)
+          lenOk && matchOk
+        ) |> catch | @sandbox.SandboxError { code = _, message = _ } -> false
+      roundOk,
+    formatCmd = \cmd ->
+      match cmd with
+        | FcSetMissing p -> "missing(" ++ p ++ ")"
+        | FcSetDir p -> "dir(" ++ p ++ ")"
+        | FcSetFile p d -> "file(" ++ p ++ "," ++ d ++ ")"
+        | FcSetSymlink p t -> "sym(" ++ p ++ "," ++ t ++ ")"
+  }
+  let cfg = @oracle.ModelConfig {
+    seed = 555401, runs = 30, maxSteps = 16, maxShrinks = 30, bfsMaxDepth = 3, bfsMaxStates = 60
+  }
+  let _ =
+    match @oracle.runRandomModel cfg sm with
+      | @oracle.ModelPassed runs _ -> @test.assertEq runs 30
+      | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+  match @oracle.runBfsModel cfg sm (\_m -> [FcSetDir "/a", FcSetFile "/a/b" "hi", FcSetSymlink "/z" "/a/b", FcSetMissing "/a"]) (\m ->
+    @int.toString (@map.len m)) with
+    | @oracle.ModelPassed explored _ -> @test.assertTrue (explored > 0)
+    | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+
+test "@oracle: snapshot decoder fails closed on missing, duplicate, extra, and mismatched-kind entries" =
+  let badPayloads = [
+    "{\"ok\":true,\"value\":[]}",
+    "{\"ok\":true,\"value\":[{\"path\":\"/a\",\"kind\":\"file\",\"data\":[1],\"target\":[2]}]}",
+    "{\"ok\":true,\"value\":[{\"path\":\"/a\",\"kind\":\"missing\",\"data\":[1],\"target\":[]}]}",
+    "{\"ok\":true,\"value\":[{\"path\":\"/a\",\"kind\":\"directory\",\"data\":[],\"target\":[1]}]}",
+    "{\"ok\":true,\"value\":[{\"path\":\"/a\",\"kind\":\"symlink\",\"data\":[1],\"target\":[47]}]}",
+    "{\"ok\":true,\"value\":[{\"path\":\"/a\",\"kind\":\"unknown\",\"data\":[],\"target\":[]}]}",
+    "{\"ok\":true,\"value\":[{\"path\":\"/other\",\"kind\":\"missing\",\"data\":[],\"target\":[]}]}",
+    "{\"ok\":true,\"value\":[{\"path\":\"/a\",\"kind\":\"missing\",\"data\":[],\"target\":[]},{\"path\":\"/a\",\"kind\":\"missing\",\"data\":[],\"target\":[]}]}"
+  ]
+  let (_, allRejected) = @pbt.runLoop (@array.len badPayloads) (\st ->
+    let (i, acc) = st
+    if i < 0 || i >= @array.len badPayloads then (false, st)
+    else
+      let rejected =
+        (
+          let _ = @sandbox.decodeSnapshotResponse ["/a"] (@array.at badPayloads i)
+          false
+        ) |> catch | @sandbox.SandboxError { code = _, message = _ } -> true
+      if rejected then (true, (i + 1, acc)) else (false, (i + 1, false))
+  ) (0, true)
+  @test.assertTrue allRejected
+
+type CmdBuilderOp =
+  | CbDir String
+  | CbEnv (Array String)
+  | CbUser String
+  | CbStdin String
+  | CbTimeout Int
+
+fn cmdInvariant : (Option String, Array String, Option String, Option String, Option Int) -> @sandbox.Command -> Bool
+fn cmdInvariant m sut =
+  let (wd, env, u, sin, to) = m
+  sut.args == ["/bin/sh"] &&
+    sut.workingDir == wd &&
+    sut.env == env &&
+    sut.user == u &&
+    sut.stdinBytes == sin &&
+    sut.timeoutMs == to
+
+fn cmdStateKey : (Option String, Array String, Option String, Option String, Option Int) -> String
+fn cmdStateKey m =
+  let (wd, env, u, sin, to) = m
+  let swd =
+    match wd with
+      | Some _ -> "W"
+      | None -> "_"
+  let su =
+    match u with
+      | Some _ -> "U"
+      | None -> "_"
+  let ss =
+    match sin with
+      | Some _ -> "S"
+      | None -> "_"
+  let st =
+    match to with
+      | Some _ -> "T"
+      | None -> "_"
+  swd ++ @int.toString (@array.len env) ++ su ++ ss ++ st
+
+test "@oracle StateMachine: Command capability builders preserve untouched fields monotonically" =
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> (None, @array.empty (), None, None, None),
+    initialSut = \() -> @sandbox.command ["/bin/sh"],
+    genCmd = \_m p ->
+      let (k, p1) = @pbt.nextRange 0 4 p
+      if k == 0 then (CbDir "/sandbox", p1)
+      else if k == 1 then (CbEnv ["A=1"], p1)
+      else if k == 2 then (CbUser "nobody", p1)
+      else if k == 3 then (CbStdin "hi", p1)
+      else (CbTimeout 1000, p1),
+    precondition = \_m _c -> true,
+    stepModel = \m cmd ->
+      let (wd, env, u, sin, to) = m
+      match cmd with
+        | CbDir d -> ((Some d, env, u, sin, to), "dir")
+        | CbEnv e -> ((wd, e, u, sin, to), "env")
+        | CbUser nu -> ((wd, env, Some nu, sin, to), "user")
+        | CbStdin ns -> ((wd, env, u, Some ns, to), "stdin")
+        | CbTimeout nt -> ((wd, env, u, sin, Some nt), "timeout"),
+    runSut = \sut cmd ->
+      let next =
+        match cmd with
+          | CbDir d -> @sandbox.withWorkingDir d sut
+          | CbEnv e -> @sandbox.withEnv e sut
+          | CbUser nu -> @sandbox.withUser nu sut
+          | CbStdin ns -> @sandbox.withStdin ns sut
+          | CbTimeout nt -> @sandbox.withTimeoutMs nt sut
+      let tag =
+        match cmd with
+          | CbDir _ -> "dir"
+          | CbEnv _ -> "env"
+          | CbUser _ -> "user"
+          | CbStdin _ -> "stdin"
+          | CbTimeout _ -> "timeout"
+      (next, tag),
+    postcondition = \_m _c mr sr -> mr == sr,
+    invariant = cmdInvariant,
+    formatCmd = \cmd ->
+      match cmd with
+        | CbDir d -> "wd(" ++ d ++ ")"
+        | CbEnv _ -> "env()"
+        | CbUser u -> "user(" ++ u ++ ")"
+        | CbStdin s -> "stdin(" ++ s ++ ")"
+        | CbTimeout t -> "timeout(" ++ @int.toString t ++ ")"
+  }
+  let cfg = @oracle.ModelConfig {
+    seed = 555402, runs = 25, maxSteps = 12, maxShrinks = 20, bfsMaxDepth = 3, bfsMaxStates = 60
+  }
+  match @oracle.runBfsModel cfg sm (\_m -> [CbDir "/w", CbEnv ["K=V"], CbUser "u", CbStdin "in", CbTimeout 5]) cmdStateKey with
+    | @oracle.ModelPassed explored _ -> @test.assertTrue (explored > 0)
+    | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+
+test "@oracle: bytes, Base64, JSON, and POSIX dirname/basename round-trip invariants" =
+  let cfg = @pbt.CheckConfig { seed = 555403, iterations = 40, maxShrinks = 15, maxSize = 24 }
+  let byteGen = @pbt.arrayOf (@pbt.intRange 0 255) 0 16
+  let res = @pbt.checkWithConfig cfg byteGen (\bs ->
+    let s = @sandbox.stringFromBytes bs
+    let back = @sandbox.bytesFromString s
+    let b64 = @sandbox.base64Encode s
+    let b64Ok =
+      (
+        let dec = @sandbox.base64Decode b64
+        @sandbox.compareBytes (@sandbox.bytesFromString dec) bs
+      ) |> catch | @sandbox.SandboxError { code = _, message = _ } -> false
+    let jsonOk =
+      (
+        let jv = @sandbox.jsonEncodeByteList bs
+        let enc = @sandbox.jsonEncode jv
+        let parsed = @sandbox.jsonParse enc
+        let dec = @sandbox.jsonDecodeByteArray parsed
+        @sandbox.compareBytes (@sandbox.bytesFromString dec) bs
+      ) |> catch | @sandbox.SandboxError { code = _, message = _ } -> false
+    @sandbox.compareBytes back bs && b64Ok && jsonOk)
+  match res with
+    | @pbt.PropPassed n -> @test.assertEq n 40
+    | @pbt.PropFailed f -> @test.fail ("sandbox codec property failed: " ++ f.replayToken)
+
+test "@oracle: terminal protocol encoder/decoder round-trips all TerminalStatus variants" =
+  let startCmd = @sandbox.command ["/bin/sh", "-c", "true"]
+  let startOpts = @sandbox.TerminalOptions { rows = 30, cols = 100, input = Some "abc", timeoutSec = 10 }
+  let startReq = @sandbox.encodeTerminalStartRequest startCmd startOpts
+  let extraFields = [
+    ("path", @sandbox.JStr "evil"),
+    ("operation", @sandbox.JStr "evil"),
+    ("data", @sandbox.jsonEncodeByteList [65, 66])
+  ]
+  let opReq = @sandbox.encodeTerminalOpRequest "/run/pty.sock" "input" extraFields
+  let ok =
+    (
+      let sr = @sandbox.jsonParse startReq
+      let op = @sandbox.jsonParse opReq
+      let obsRun = @sandbox.decodeTerminalObservationResponse "{\"ok\":true,\"value\":{\"stdout\":[],\"terminal\":[],\"unreadInput\":[],\"status\":{\"kind\":\"running\"},\"termiosRestored\":false}}"
+      let obsExit = @sandbox.decodeTerminalObservationResponse "{\"ok\":true,\"value\":{\"stdout\":[10],\"terminal\":[65],\"unreadInput\":[],\"status\":{\"kind\":\"exited\",\"code\":0},\"termiosRestored\":true}}"
+      let obsSig = @sandbox.decodeTerminalObservationResponse "{\"ok\":true,\"value\":{\"stdout\":[],\"terminal\":[],\"unreadInput\":[],\"status\":{\"kind\":\"signaled\",\"signal\":15},\"termiosRestored\":true}}"
+      let sock = @sandbox.decodeTerminalStartResponse "{\"ok\":true,\"value\":{\"path\":\"/run/pty.sock\"}}"
+      -- Reserved keys path/operation must never be overridden by extraFields
+      @sandbox.jsonGetStr op "path" == "/run/pty.sock" &&
+        @sandbox.jsonGetStr op "operation" == "input" &&
+        @sandbox.jsonGetInt sr "rows" == 30 &&
+        sock == "/run/pty.sock" &&
+        obsRun.status == @sandbox.TermRunning &&
+        obsExit.status == @sandbox.TermExited 0 &&
+        obsSig.status == @sandbox.TermSignaled 15
+    ) |> catch | @sandbox.SandboxError { code = _, message = _ } -> false
+  @test.assertTrue ok

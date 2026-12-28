@@ -1,0 +1,125 @@
+-- Genuine @oracle suites for std/compress: payload builder StateMachine across all
+-- 5 algorithms (Gzip, Deflate, DeflateRaw, Zstd, Brotli) verifying roundtrip,
+-- exact decompressWithLimit boundary, and truncated/corrupt fail-closed invariants.
+
+type CompressCmd =
+  | CpAppendLit (Array Int)
+  | CpAppendRun Int Int
+  | CpClear
+
+fn algAt : Int -> @compress.Algorithm
+fn algAt idx =
+  let algs = [@compress.Gzip, @compress.Deflate, @compress.DeflateRaw, @compress.Zstd, @compress.Brotli]
+  @array.getOr algs (idx % 5) @compress.Gzip
+
+fn repeatByte : Int -> Int -> Array Int
+fn repeatByte b count =
+  let (_, out) = @pbt.runLoop count (\st ->
+    let (i, acc) = st
+    (true, (i + 1, @array.push acc (b % 256)))
+  ) (0, @array.empty ())
+  out
+
+test "@oracle StateMachine: all 5 compression codecs round-trip payloads and enforce exact limit boundaries" =
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> @array.empty (),
+    initialSut = \() -> @array.empty (),
+    genCmd = \_m p ->
+      let (kind, p1) = @pbt.nextRange 0 9 p
+      if kind < 5 then
+        let (b0, p2) = @pbt.nextRange 0 255 p1
+        let (b1, p3) = @pbt.nextRange 0 255 p2
+        (CpAppendLit [b0, b1, 0, 255], p3)
+      else if kind < 9 then
+        let (b, p2) = @pbt.nextRange 0 255 p1
+        let (cnt, p3) = @pbt.nextRange 1 12 p2
+        (CpAppendRun b cnt, p3)
+      else (CpClear, p1),
+    precondition = \_m _c -> true,
+    stepModel = \m cmd ->
+      match cmd with
+        | CpAppendLit bs -> (@array.concat m bs, "lit")
+        | CpAppendRun b cnt -> (@array.concat m (repeatByte b cnt), "run")
+        | CpClear -> (@array.empty (), "clear"),
+    runSut = \sut cmd ->
+      match cmd with
+        | CpAppendLit bs -> (@array.concat sut bs, "lit")
+        | CpAppendRun b cnt -> (@array.concat sut (repeatByte b cnt), "run")
+        | CpClear -> (@array.empty (), "clear"),
+    postcondition = \_m _c mr sr -> mr == sr,
+    invariant = \m sut ->
+      let n = @array.len sut
+      let (_, allOk) = @pbt.runLoop 5 (\st ->
+        let (ai, acc) = st
+        let alg = algAt ai
+        match @compress.compress alg sut with
+          | Err _ -> (false, (ai + 1, false))
+          | Ok packed ->
+            let exactOk =
+              match @compress.decompressWithLimit alg packed n with
+                | Ok out -> out == m
+                | Err _ -> false
+            let underOk =
+              if n > 0 then
+                match @compress.decompressWithLimit alg packed (n - 1) with
+                  | Err _ -> true
+                  | Ok _ -> false
+              else true
+            if exactOk && underOk then (true, (ai + 1, acc))
+            else (false, (ai + 1, false))
+      ) (0, true)
+      m == sut && allOk,
+    formatCmd = \cmd ->
+      match cmd with
+        | CpAppendLit _ -> "lit()"
+        | CpAppendRun b c -> "run(" ++ @int.toString b ++ "," ++ @int.toString c ++ ")"
+        | CpClear -> "clear()"
+  }
+  let cfg = @oracle.ModelConfig {
+    seed = 558101, runs = 15, maxSteps = 8, maxShrinks = 20, bfsMaxDepth = 2, bfsMaxStates = 20
+  }
+  match @oracle.runRandomModel cfg sm with
+    | @oracle.ModelPassed runs _ -> @test.assertEq runs 15
+    | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+
+test "@oracle: compressString and decompressToString round-trip ASCII strings with zero RC leaks" =
+  let base = @rt.liveAllocations ()
+  let cfg = @pbt.CheckConfig { seed = 558102, iterations = 30, maxShrinks = 10, maxSize = 20 }
+  let res = @pbt.checkWithConfig cfg (@pbt.asciiString 0 32) (\s ->
+    let (_, ok) = @pbt.runLoop 5 (\st ->
+      let (ai, acc) = st
+      let alg = algAt ai
+      match @compress.compressString alg s with
+        | Err _ -> (false, (ai + 1, false))
+        | Ok packed ->
+          match @compress.decompressToString alg packed with
+            | Ok out -> if out == s then (true, (ai + 1, acc)) else (false, (ai + 1, false))
+            | Err _ -> (false, (ai + 1, false))
+    ) (0, true)
+    ok)
+  let _ =
+    match res with
+      | @pbt.PropPassed n -> @test.assertEq n 30
+      | @pbt.PropFailed f -> @test.fail ("compressString failed: " ++ f.replayToken)
+  @test.assertEq (@rt.liveAllocations () - base) 0
+
+test "@oracle: truncated and empty streams fail closed across all 5 algorithms" =
+  let sample = @binary.bytesFromString "tsukuyomi-oracle-compression-payload-0123456789-repeated-repeated"
+  let (_, allOk) = @pbt.runLoop 5 (\st ->
+    let (ai, acc) = st
+    let alg = algAt ai
+    let emptyErr =
+      match @compress.decompress alg (@array.empty ()) with
+        | Err _ -> true
+        | Ok _ -> false
+    let truncErr =
+      match @compress.compress alg sample with
+        | Err _ -> false
+        | Ok packed ->
+          let half = @array.sliceClamped packed 0 (@array.len packed / 2)
+          match @compress.decompress alg half with
+            | Err _ -> true
+            | Ok _ -> false
+    if emptyErr && truncErr then (true, (ai + 1, acc)) else (false, (ai + 1, false))
+  ) (0, true)
+  @test.assertTrue allOk

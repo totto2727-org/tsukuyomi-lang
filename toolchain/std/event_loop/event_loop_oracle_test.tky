@@ -1,0 +1,204 @@
+-- Genuine @oracle suites for std/event_loop: VirtualClock reference equivalence,
+-- StateMachine pending-timer model, and DFS/PCT wakeup monotonicity exploration.
+
+fn pushOrderedEvent : Array (Int, Int, Int) -> (Int, Int, Int) -> Array (Int, Int, Int)
+fn pushOrderedEvent q item =
+  let (due, _, _) = item
+  let n = @array.len q
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let placed = @ref.new 0
+    let _ = @pbt.runLoopMut n (\st ->
+      let (i, _) = st
+      if i < 0 || i >= @array.len q then (false, st)
+      else
+        let cur = @array.at q i
+        let (curDue, _, _) = cur
+        let _ =
+          if @ref.get placed == 0 && due < curDue then
+            let _ = @mutableArray.push out item
+            @ref.set placed 1
+          else ()
+        let _ = @mutableArray.push out cur
+        (true, (i + 1, ()))
+    ) (0, ())
+    let _ = if @ref.get placed == 0 then @mutableArray.push out item else ()
+    @mutableArray.toArray out)
+
+test "@oracle VirtualClock: @event_loop.run preserves ready-first order and rejects invalid inputs" =
+  let base = @rt.liveAllocations ()
+  let trace = @mutableArray.new ()
+  let res = @event_loop.run 4 (\id phase ->
+    let _ = @mutableArray.push trace (id * 10 + phase)
+    if phase == 0 then @event_loop.Wait 0
+    else @event_loop.Done)
+  let _ = @test.assertEq res (Ok ())
+  -- All phase-0 tasks run in id order 0..3 before phase-1 wakeups
+  let _ = @test.assertEq (@mutableArray.toArray trace) [0, 10, 20, 30, 1, 11, 21, 31]
+  -- Compare ordering against @oracle.VirtualClock FIFO tie-breaking
+  let c0 = @oracle.newVirtualClock 0
+  let (_, c1) = @oracle.clockSleepMs c0 0 0
+  let (_, c2) = @oracle.clockSleepMs c1 1 0
+  let (_, c3) = @oracle.clockSleepMs c2 2 0
+  let (_, c4) = @oracle.clockSleepMs c3 3 0
+  let (fired, _) = @oracle.clockAdvanceBy c4 0
+  let _ = @test.assertEq (@array.len fired) 4
+  let _ = @test.assertEq (@oracle.expectSome (@array.get fired 0)).taskId 0
+  let _ = @test.assertEq (@oracle.expectSome (@array.get fired 3)).taskId 3
+  -- Immediate halt on Failed
+  let errTrace = @mutableArray.new ()
+  let failRes = @event_loop.run 3 (\id _phase ->
+    let _ = @mutableArray.push errTrace id
+    if id == 1 then @event_loop.Failed "boom" else @event_loop.Wait 0)
+  let _ = @test.assertEq failRes (Err "boom")
+  let _ = @test.assertEq (@mutableArray.toArray errTrace) [0, 1]
+  -- Reject negative task count and negative wait duration
+  let _ = @test.assertEq (@event_loop.run (-1) (\_ _ -> @event_loop.Done)) (Err "negative task count")
+  let _ = @test.assertEq (@event_loop.run 1 (\_ _ -> @event_loop.Wait (-5))) (Err "invalid timer duration")
+  let _ = @test.assertEq (@event_loop.run 0 (\_ _ -> @event_loop.Done)) (Ok ())
+  @test.assertEq (@rt.liveAllocations () - base) 0
+
+type LoopCmd =
+  | LcSchedule Int Int
+  | LcPopNext
+  | LcAdvance Int
+
+fn formatLoopKey : Array (Int, Int, Int) -> String
+fn formatLoopKey q =
+  let (_, out) = @pbt.runLoop (@array.len q) (\st ->
+    let (i, acc) = st
+    if i < 0 || i >= @array.len q then (false, st)
+    else
+      let (due, tid, _) = @array.at q i
+      let sep = if i == 0 then "" else ","
+      (true, (i + 1, acc ++ sep ++ @int.toString due ++ ":" ++ @int.toString tid))
+  ) (0, "")
+  out
+
+test "@oracle StateMachine: VirtualClock timer queue matches sorted pending-event model" =
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> (0, 1, @array.empty ()),
+    initialSut = \() -> @oracle.newVirtualClock 0,
+    genCmd = \_m p ->
+      let (kind, p1) = @pbt.nextRange 0 2 p
+      if kind == 0 then
+        let (delay, p2) = @pbt.nextRange (-2) 20 p1
+        let (tid, p3) = @pbt.nextRange 1 9 p2
+        (LcSchedule tid delay, p3)
+      else if kind == 1 then (LcPopNext, p1)
+      else
+        let (delta, p2) = @pbt.nextRange (-2) 15 p1
+        (LcAdvance delta, p2),
+    precondition = \_m _c -> true,
+    stepModel = \st cmd ->
+      let (now, nextId, q) = st
+      match cmd with
+        | LcSchedule tid delay ->
+          let safe = if delay < 0 then 0 else delay
+          let nextQ = pushOrderedEvent q (now + safe, nextId, tid)
+          ((now, nextId + 1, nextQ), @int.toString nextId)
+        | LcPopNext ->
+          if @array.len q == 0 then ((now, nextId, q), "none")
+          else
+            let (due, eid, tid) = @array.at q 0
+            let nextNow = if due > now then due else now
+            ((nextNow, nextId, @array.sliceAt q 1 (@array.len q)), @int.toString eid ++ ":" ++ @int.toString tid)
+        | LcAdvance delta ->
+          let safe = if delta < 0 then 0 else delta
+          let target = now + safe
+          let (_, fired, kept) = @pbt.runLoop (@array.len q) (\ls ->
+            let (i, fAcc, kAcc) = ls
+            if i < 0 || i >= @array.len q then (false, ls)
+            else
+              let item = @array.at q i
+              let (due, _, _) = item
+              if due <= target then (true, (i + 1, @array.push fAcc item, kAcc))
+              else (true, (i + 1, fAcc, @array.push kAcc item))
+          ) (0, @array.empty (), @array.empty ())
+          ((target, nextId, kept), @int.toString (@array.len fired)),
+    runSut = \clk cmd ->
+      match cmd with
+        | LcSchedule tid delay ->
+          let (eid, nextClk) = @oracle.clockSleepMs clk tid delay
+          (nextClk, @int.toString eid)
+        | LcPopNext ->
+          let (opt, nextClk) = @oracle.clockAdvanceToNext clk
+          match opt with
+            | None -> (nextClk, "none")
+            | Some e -> (nextClk, @int.toString e.timerId ++ ":" ++ @int.toString e.taskId)
+        | LcAdvance delta ->
+          let (fired, nextClk) = @oracle.clockAdvanceBy clk delta
+          (nextClk, @int.toString (@array.len fired)),
+    postcondition = \_m _c mr sr -> mr == sr,
+    invariant = \m clk ->
+      let (now, nextId, q) = m
+      @oracle.clockNowMs clk == now &&
+        clk.nextTimerId == nextId &&
+        @oracle.clockPendingCount clk == @array.len q,
+    formatCmd = \cmd ->
+      match cmd with
+        | LcSchedule tid delay -> "sleep(" ++ @int.toString tid ++ "," ++ @int.toString delay ++ ")"
+        | LcPopNext -> "popNext()"
+        | LcAdvance delta -> "advance(" ++ @int.toString delta ++ ")"
+  }
+  let cfg = @oracle.ModelConfig {
+    seed = 554201, runs = 35, maxSteps = 20, maxShrinks = 30, bfsMaxDepth = 3, bfsMaxStates = 80
+  }
+  let _ =
+    match @oracle.runRandomModel cfg sm with
+      | @oracle.ModelPassed runs _ -> @test.assertEq runs 35
+      | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+  let bfsEnum = \_m -> [LcSchedule 1 0, LcSchedule 2 5, LcPopNext, LcAdvance 5]
+  match @oracle.runBfsModel cfg sm bfsEnum (\m ->
+    let (now, _, q) = m
+    @int.toString now ++ "|" ++ formatLoopKey q) with
+    | @oracle.ModelPassed explored _ -> @test.assertTrue (explored > 0)
+    | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+
+test "@oracle exploreInterleavings: multi-task timer wakeups preserve monotonicity and zero lost wakes" =
+  let mkTicker = \id name delay ->
+    @oracle.makeTask id name (\pc st clk ->
+      let (lastMs, doneMask, wakes) = st
+      let now = @oracle.clockNowMs clk
+      let nextLast = if now > lastMs then now else lastMs
+      if pc == 0 then @oracle.sleepPoint delay (nextLast, doneMask, wakes + 1)
+      else if pc == 1 then @oracle.sleepPoint delay (nextLast, doneMask, wakes + 1)
+      else
+        let bit = if id == 0 then 1 else if id == 1 then 2 else 4
+        @oracle.completeTask (nextLast, doneMask + bit, wakes + 1)
+    )
+  let tasks = [mkTicker 0 "t0" 5, mkTicker 1 "t1" 10, mkTicker 2 "t2" 15]
+  let cfg = @oracle.SimConfig {
+    seed = 554202, maxSchedules = 48, maxStepsPerRun = 32, maxShrinks = 20, pctDepth = 2
+  }
+  let inv = \st ->
+    let (lastMs, doneMask, wakes) = st
+    lastMs >= 0 && doneMask >= 0 && doneMask <= 7 && wakes <= 9
+  match @oracle.exploreInterleavings cfg (\() -> (0, 0, 0)) tasks inv with
+    | @oracle.SimPassed count -> @test.assertEq count 48
+    | @oracle.SimFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+
+test "@oracle replaySchedule: deterministic event_loop task wakeup replay" =
+  let mkTask = \id name ->
+    @oracle.makeTask id name (\pc st clk ->
+      let (order, lastMs) = st
+      let now = @oracle.clockNowMs clk
+      if pc == 0 then @oracle.sleepPoint (id * 3) (@array.push order (id * 10), now)
+      else if pc == 1 then @oracle.completeTask (@array.push order (id * 10 + 1), now)
+      else @oracle.completeTask (order, lastMs)
+    )
+  let initFn = \() -> (@array.empty (), 0)
+  let tasks = [mkTask 0 "a", mkTask 1 "b", mkTask 2 "c"]
+  let inv = \st ->
+    let (_, lastMs) = st
+    lastMs >= 0
+  let (ok1, st1, t1, _) = @oracle.runSchedule [0, 1, 2, 0, 1, 2] (initFn ()) tasks inv
+  let (ok2, st2, t2, _) = @oracle.runSchedule [0, 1, 2, 0, 1, 2] (initFn ()) tasks inv
+  let _ = @test.assertTrue ok1
+  let _ = @test.assertTrue ok2
+  let _ = @test.assertEq st1 st2
+  let _ = @test.assertEq t1 t2
+  let tok = @oracle.encodeScheduleToken 554203 [0, 1, 2, 0, 1, 2]
+  match @oracle.replaySchedule tok initFn tasks inv with
+    | Ok (@oracle.SimPassed 1) -> @test.assertTrue true
+    | _ -> @test.fail "expected replaySchedule to pass"
