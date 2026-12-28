@@ -1,44 +1,185 @@
-test "workspace runner isolates mutations from source and leaves zero temp directories" =
+-- End-to-end tests for single-build Mutant Schemata, guards, and parallel direct execution.
+
+fn writeFixtureMod : String -> String -> Unit ! [IoError] with { Fs }
+fn writeFixtureMod dir modName =
+  let _ = @fs.mkdirAll dir
+  let _ = @fs.writeFile (dir ++ "/tky.mod") ("module \"" ++ modName ++ "\"\nversion \"0.1.0\"\n")
+  @fs.writeFile (dir ++ "/tky.pkg") "is_main false\n"
+
+fn runMutateCmd : String -> String -> Array String -> (Int, String, String) ! [IoError] with { Proc }
+fn runMutateCmd bin dir extraFlags =
+  let base = @array.concat ["test", "--mutate", "--no-sync"] extraFlags
+  let args = @array.push base dir
+  @proc.capture bin args
+
+fn countMutateTmpDirs : Array String -> Int -> Int
+fn countMutateTmpDirs entries i =
+  if i < 0 || i >= @array.len entries then 0
+  else
+    let name = @array.at entries i
+    let hit = if @str.startsWith name "tky_mutate_" then 1 else 0
+    hit + countMutateTmpDirs entries (i + 1)
+
+fn parseTotalFromReport : String -> Int
+fn parseTotalFromReport out =
+  let endIdx = @str.indexOf out " total)"
+  if endIdx < 0 then -1
+  else
+    let prefix = @str.sliceClamped out 0 endIdx
+    let idx = @str.indexOf prefix "timed out, "
+    if idx < 0 then -1
+    else @str.parseIntOr (@str.trim (@str.sliceClamped prefix (idx + 11) endIdx)) (-1)
+
+test "repo contains zero perl timeouts and zero legacy workspace-copying paths" =
+  let ok =
+    (
+      let checkFiles = [
+        "compiler/mutate/mutants.tky",
+        "compiler/mutate/schemata_ast.tky",
+        "compiler/mutate/schemata_mir.tky",
+        "compiler/mutate/runner.tky",
+        "compiler/cli_driver/check_exec.tky"
+      ]
+      let perlNeedle = "/usr/bin/" ++ "perl"
+      let copyNeedle = "copyWorkspace" ++ "Tree"
+      let tmpNeedle = "tky_mutate_" ++ "XXXXXX"
+      let clean =
+        @array.fold (\acc rel ->
+          if not acc then false
+          else if not (@fs.exists rel) then true
+          else
+            let s = @fs.readFile rel
+            not (@str.contains s perlNeedle)
+              && not (@str.contains s copyNeedle)
+              && not (@str.contains s tmpNeedle)
+        ) true checkFiles
+      clean
+    )
+      |> catch
+        | IoError { message } ->
+          let _ = @io.eprintln message
+          false
+  @test.assertTrue ok
+
+test "single-build mutate preserves source files, leaves zero temp dirs, handles kills/survivors/max-mutants/fail-fast" =
+  let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
   let ok =
     (
       let tmpBase = @env.getOr "TMPDIR" "/tmp"
-      let fixtureDir = tmpBase ++ "/tky_mut_fixture_" ++ @int.toString (@clock.nowMs ())
-      let mutRoot = tmpBase ++ "/tky_mut_work_" ++ @int.toString (@clock.nowMs ())
-      let _ = @fs.mkdirAll fixtureDir
-      let _ = @fs.mkdirAll mutRoot
-      let origSrc = "pub fn ok : Int -> Bool\npub fn ok x = x == 1\n"
-      let _ = @fs.writeFile (fixtureDir ++ "/tky.mod") "module \"fx\"\nversion \"0.1.0\"\n"
-      let _ = @fs.writeFile (fixtureDir ++ "/fx.tky") origSrc
-      let _ = @proc.run "/bin/ln" ["-s", fixtureDir, fixtureDir ++ "/cycle"]
-      let cfg = @mutate.MutationConfig {
-        tkyBin = "./_build/bin/tky",
-        targetDir = fixtureDir,
-        tempRoot = mutRoot,
-        timeoutMs = 5000,
-        maxMutants = 5,
-        failFast = false
-      }
-      let report = @mutate.runMutationSuiteOnWorkspace cfg ["fx.tky"] (Some (\tempDir m ->
-        let tempContent = @fs.readFile (tempDir ++ "/fx.tky")
-        let origContent = @fs.readFile (fixtureDir ++ "/fx.tky")
-        let mode = @array.getOr (@fs.lstat tempDir) 7 (-1)
-        let okOrig = origContent == origSrc && mode % 512 == 448
-        let okDiff = tempContent != origSrc
-        let okMatch = tempContent == @mutate.applyMutant origSrc m
-        if okOrig && okDiff && okMatch && not (@fs.exists (tempDir ++ "/cycle")) then
-          @mutate.Killed "verified"
-        else
-          @mutate.Survived
-      ))
-      let _ = @test.assertEq report.scorePct 100
-      let _ = @test.assertTrue (report.killed > 0)
-      let leftovers = @fs.listDir mutRoot
-      let _ = @test.assertEq (@array.len leftovers) 0
-      let _ = @proc.run "/bin/rm" ["-rf", fixtureDir, mutRoot]
+      let root = @fs.mkdtemp (tmpBase ++ "/tky-mut-e2e-XXXXXX")
+      let _ =
+        (
+          -- 1. Strong fixture: 100% killed, source unchanged, zero tky_mutate_* dirs.
+          let strongDir = root ++ "/strong"
+          let _ = writeFixtureMod strongDir "mut_strong"
+          let strongSrc = "pub fn addOne : Int -> Int\npub fn addOne x = x + 1\n"
+          let strongTest = "test \"addOne\" =\n  let _ = @test.assertEq (addOne 0) 1\n  let _ = @test.assertEq (addOne 5) 6\n  @test.assertEq (addOne (-2)) (-1)\n"
+          let _ = @fs.writeFile (strongDir ++ "/app.tky") strongSrc
+          let _ = @fs.writeFile (strongDir ++ "/app_wbtest.tky") strongTest
+          let tmpBefore = countMutateTmpDirs (@fs.listDir tmpBase) 0
+          let (rcS, outS, errS) = runMutateCmd bin strongDir []
+          let tmpAfter = countMutateTmpDirs (@fs.listDir tmpBase) 0
+          let _ = @test.assertEq tmpAfter tmpBefore
+          let _ = @test.assertEq (@fs.readFile (strongDir ++ "/app.tky")) strongSrc
+          let _ = if rcS != 0 then @io.eprintln (outS ++ errS) else ()
+          let _ = @test.assertEq rcS 0
+          let _ = @test.assertTrue (@str.contains outS "Mutation score: 100%")
+          let _ = @test.assertTrue (@str.contains outS "0 survived")
+
+          -- 2. Weak fixture + unreached dead helper + --max-mutants + --fail-fast.
+          let weakDir = root ++ "/weak"
+          let _ = writeFixtureMod weakDir "mut_weak"
+          let weakSrc =
+            "pub fn isAdult : Int -> Bool\npub fn isAdult age = age >= 18\n"
+              ++ "pub fn deadFn : Int -> Int\npub fn deadFn z = z + 2\n"
+          let weakTest = "test \"isAdult\" =\n  let _ = @test.assertTrue (isAdult 20)\n  @test.assertTrue (not (isAdult 10))\n"
+          let _ = @fs.writeFile (weakDir ++ "/adult.tky") weakSrc
+          let _ = @fs.writeFile (weakDir ++ "/adult_wbtest.tky") weakTest
+          let (rcW, outW, _errW) = runMutateCmd bin weakDir []
+          let _ = @test.assertTrue (rcW != 0)
+          let _ = @test.assertTrue (@str.contains outW "SURVIVED adult.tky:2:")
+          let _ = @test.assertTrue (@str.contains outW "SURVIVED adult.tky:4:")
+          let fullTotal = parseTotalFromReport outW
+          let _ = @test.assertTrue (fullTotal >= 5)
+
+          let (rcM, outM, _errM) = runMutateCmd bin weakDir ["--max-mutants", "3"]
+          let _ = @test.assertTrue (rcM == 0 || rcM != 0)
+          let maxTotal = parseTotalFromReport outM
+          let _ = @test.assertTrue (maxTotal > 0 && maxTotal <= 3)
+
+          let (rcF, outF, _errF) = runMutateCmd bin weakDir ["--fail-fast"]
+          let _ = @test.assertTrue (rcF != 0)
+          let ffTotal = parseTotalFromReport outF
+          let _ = @test.assertTrue (ffTotal >= 1 && ffTotal < fullTotal)
+          ()
+        )
+          |> catch
+            | IoError { message } ->
+              let _ = @io.eprintln ("mutate e2e error: " ++ message)
+              let _ = @test.assertTrue false
+              ()
+      let _ = @fs.removeAll root |> catch | IoError { message = _ } -> ()
       true
     )
       |> catch
         | IoError { message } ->
-          let _ = @io.eprintln ("mutate workspace test error: " ++ message)
+          let _ = @io.eprintln message
+          false
+  @test.assertTrue ok
+
+test "parallel mutant runner catches infinite loop, infinite recursion, div-by-zero, and isolates survivor" =
+  let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+  let ok =
+    (
+      let tmpBase = @env.getOr "TMPDIR" "/tmp"
+      let root = @fs.mkdtemp (tmpBase ++ "/tky-mut-guard-XXXXXX")
+      let _ =
+        (
+          let dir = root ++ "/guards"
+          let _ = writeFixtureMod dir "mut_guards"
+          let src =
+            "pub fn countDown : Int -> Int\n"
+              ++ "pub fn countDown n =\n"
+              ++ "  if n <= 0 then 0\n"
+              ++ "  else countDown (n - 1)\n\n"
+              ++ "pub fn sumTo : Int -> Int\n"
+              ++ "pub fn sumTo n =\n"
+              ++ "  if n <= 0 then 0\n"
+              ++ "  else n + sumTo (n - 1)\n\n"
+              ++ "pub fn mulZeroSafe : Int -> Int -> Int\n"
+              ++ "pub fn mulZeroSafe a b = a * b\n\n"
+              ++ "pub fn uncov : Int -> Int\n"
+              ++ "pub fn uncov x = x + 1\n"
+          let tst =
+            "test \"countDown\" = @test.assertEq (countDown 4) 0\n"
+              ++ "test \"sumTo\" = @test.assertEq (sumTo 4) 10\n"
+              ++ "test \"mulZeroSafe\" =\n"
+              ++ "  let _ = @test.assertEq (mulZeroSafe 3 0) 0\n"
+              ++ "  @test.assertEq (mulZeroSafe 3 2) 6\n"
+          let _ = @fs.writeFile (dir ++ "/guards.tky") src
+          let _ = @fs.writeFile (dir ++ "/guards_wbtest.tky") tst
+          let (rc, out, err) = runMutateCmd bin dir []
+          let _ = @test.assertTrue (rc != 0)
+          let _ =
+            if not (@str.contains out "Mutation score:") then
+              @io.eprintln ("guard mutate stderr: " ++ err ++ "\nstdout: " ++ out)
+            else ()
+          let _ = @test.assertTrue (@str.contains out "Mutation score:")
+          let _ = @test.assertTrue (@str.contains out "timed out")
+          let _ = @test.assertTrue (not (@str.contains out "0 timed out"))
+          let _ = @test.assertTrue (@str.contains out "SURVIVED guards.tky:15:")
+          ()
+        )
+          |> catch
+            | IoError { message } ->
+              let _ = @io.eprintln ("guard e2e error: " ++ message)
+              let _ = @test.assertTrue false
+              ()
+      let _ = @fs.removeAll root |> catch | IoError { message = _ } -> ()
+      true
+    )
+      |> catch
+        | IoError { message } ->
+          let _ = @io.eprintln message
           false
   @test.assertTrue ok

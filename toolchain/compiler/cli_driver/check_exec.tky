@@ -756,6 +756,75 @@ fn discoverWorkspaceForTestGen dir =
   else
     @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverWorkspace
 
+fn execMutateTest : GlobalOpts -> TestOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+fn execMutateTest g tOpts =
+  let dir = tOpts.dir
+  let buildDir = resolveBuildDir g dir
+  let effTarget = if @str.len (@str.trim tOpts.target) == 0 then "native" else tOpts.target
+  let hostTriple = detectHostTriple ()
+  let _ =
+    if isSanitizeEnabled tOpts.sanitize then
+      let envTriple = @str.trim (@env.getOr "TKY_TRIPLE" "")
+      let _ =
+        match validateSanitizeForTarget tOpts.sanitize effTarget envTriple with
+          | Ok _ -> ()
+          | Err msg -> raise (IoError { message = msg })
+      let _ =
+        match validateSanitizeForTarget tOpts.sanitize effTarget hostTriple with
+          | Ok _ -> ()
+          | Err msg -> raise (IoError { message = msg })
+      let _ = resolveSanitizerRuntimeFiles (resolveLlvmDirectToolchain ()) hostTriple tOpts.sanitize
+      ()
+    else ()
+  let sanBuildDir = if isSanitizeEnabled tOpts.sanitize then @cli_driver_util.joinPath buildDir (sanitizeBuildSubdir tOpts.sanitize) else buildDir
+  let discoverCacheDir = if tOpts.noSync then "" else @cli_driver_util.joinPath (@cli_driver_util.joinPath (@cache.resolveGlobalCacheRoot dir) "v1") "discover"
+  let fileContents0 = @mutableMap.new ()
+  let graph0 = @pkg.discoverWorkspaceForTargetWithModeAndDiscoverCache dir effTarget @pkg.DiscoverTest discoverCacheDir fileContents0
+  let syncRes = @prove.syncFslTestsInGraph graph0 dir true tOpts.noSync
+  let syncChanged =
+    match syncRes with
+      | Err msg -> raise (IoError { message = msg })
+      | Ok rs ->
+        let _ = if not g.quiet then printFslTestSyncResults rs 0 (@array.len rs) else ()
+        @cli_driver_check.hasFslTestSyncChanges rs 0 (@array.len rs)
+  let fileContents = if syncChanged then @mutableMap.new () else fileContents0
+  let graph = if syncChanged then @pkg.discoverWorkspaceForTargetWithModeAndDiscoverCache dir effTarget @pkg.DiscoverTest discoverCacheDir fileContents else graph0
+  let (testGraph, reuse) = @prove.attachSynthesizedTestsWithPreparationsAndCache graph buildDir tOpts.pbtRuns dir fileContents
+  let (checked, _, _, _) = @types.checkTestWorkspaceTimed testGraph @types.ModeTest reuse
+  let _ = @cli_driver_frontend.enforceTotality checked
+  if @array.len checked.tests == 0 then
+    if not g.quiet then @io.println ("No tests found in " ++ dir) else ()
+  else
+    let mutPlan = @mutate.instrumentWorkspaceForMutate checked dir tOpts.maxMutants
+    if @array.len mutPlan.mutants == 0 then
+      @io.println (@mutate.formatMutationReport (@mutate.summarizeOutcomes []))
+    else
+      let (rawMirProg, _) = @mir.lowerWorkspaceWithModeAndMeta mutPlan.checked @mir.ModeTest
+      let cfg = @mutate.MutationConfig {
+        targetDir = dir,
+        timeoutMs = @mutate.resolveMutateTimeoutMs 30000,
+        maxMutants = tOpts.maxMutants,
+        failFast = tOpts.failFast,
+        maxRecursionDepth = 512,
+        minStepBudget = 200000
+      }
+      let mutMirProg = @mutate.instrumentMirForMutate rawMirProg mutPlan cfg
+      let (finalProg, _) = @mir_parity.applyPostPerceusParityProg mutMirProg (@mir.emptyOptMeta ())
+      let rtLib = @cli_driver_util.findRtLibPath dir
+      let commonSalt = llvmObjectSaltWithPolicyAndSanitizer hostTriple false false "ll" "-O0" (@str.trim (@env.getOr "TKY_LLVM_RT_BC" "")) (resolveLlvmPipelinePolicy ()) tOpts.sanitize ++ "|mutate=1"
+      let batch = runNativeTestBatch dir sanBuildDir testGraph.packages hostTriple false rtLib commonSalt "tky_mutate_runner" finalProg (@mir.emptyOptMeta ()) true tOpts.sanitize
+      if batch.rc != 0 then
+        let detail = @str.trim (if @str.len batch.stderr > 0 then batch.stderr else batch.stdout)
+        raise (IoError { message = "mutation runner failed (exit " ++ @int.toString batch.rc ++ ")" ++ (if @str.len detail > 0 then ": " ++ detail else "") })
+      else
+        match @mutate.parseSchemataReport mutPlan.mutants batch.stdout with
+          | Err msg -> raise (IoError { message = msg })
+          | Ok rep ->
+            let _ = @io.println (@mutate.formatMutationReport rep)
+            if rep.survived > 0 then
+              raise (IoError { message = "mutation testing found " ++ @int.toString rep.survived ++ " surviving mutant(s)" })
+            else ()
+
 pub fn execTest : GlobalOpts -> TestOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
 pub fn execTest g tOpts =
   if g.dryRun then
@@ -798,21 +867,6 @@ pub fn execTest g tOpts =
         else
           @io.print out.content
   else if tOpts.mutate then
-    let graph = @pkg.discoverWorkspace tOpts.dir
-    let relVec = @mutableArray.new ()
-    let _ = @cli_driver_check.collectWorkspaceRelSources graph.packages 0 (@array.len graph.packages) tOpts.dir relVec
-    let cfg = @mutate.MutationConfig {
-      tkyBin = "./_build/bin/tky",
-      targetDir = tOpts.dir,
-      tempRoot = "",
-      timeoutMs = 30000,
-      maxMutants = tOpts.maxMutants,
-      failFast = tOpts.failFast
-    }
-    let rep = @mutate.runMutationSuite cfg (@mutableArray.toArray relVec)
-    let _ = @io.println (@mutate.formatMutationReport rep)
-    if rep.survived > 0 then
-      raise (IoError { message = "mutation testing found " ++ @int.toString rep.survived ++ " surviving mutant(s)" })
-    else ()
+    execMutateTest g tOpts
   else
     runTestsCore g tOpts

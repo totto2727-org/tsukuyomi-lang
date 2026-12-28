@@ -1,0 +1,700 @@
+-- Stage 1: Type-safe AST Mutant Schemata instrumentation on CheckedWorkspace.
+-- Embeds runtime mutant-ID branches directly inside typed expressions in a single
+-- pass without touching string literals, comments, patterns, or type signatures.
+
+record AstMutCtx {
+  targetDir : String,
+  pkg : @types.CheckedPkg,
+  limit : Int,
+  mutants : MutableArray Mutant,
+  pkgMutated : Ref
+}
+
+fn dummyMutSpan : Unit -> @syntax.Span
+fn dummyMutSpan () = @syntax.Span { file = "", line = 0, col = 0 }
+
+fn isTestSourceFile : String -> Bool
+fn isTestSourceFile path =
+  @str.endsWith path "_test.tky"
+    || @str.endsWith path "_wbtest.tky"
+    || @str.endsWith path "_e2e_test.tky"
+
+fn normalizeRelFile : String -> String -> String
+fn normalizeRelFile targetDir path =
+  let cleanDir =
+    if @str.endsWith targetDir "/" then targetDir
+    else if @str.len targetDir > 0 then targetDir ++ "/"
+    else ""
+  let normPath = if @str.startsWith path "./" then @str.sliceClamped path 2 (@str.len path) else path
+  if @str.len cleanDir > 0 && @str.startsWith normPath cleanDir then
+    @str.sliceClamped normPath (@str.len cleanDir) (@str.len normPath)
+  else
+    path
+
+fn isSlotUsed : Array String -> MutableMap String Int -> Int -> Int -> Int -> Bool with { Mut }
+fn isSlotUsed keys m i n slot =
+  if i < 0 || i >= n || i >= @array.len keys then false
+  else if @mutableMap.getOr m (@array.at keys i) (-1) == slot then true
+  else isSlotUsed keys m (i + 1) n slot
+
+fn findFreeCapSlotLoop : Array String -> MutableMap String Int -> Int -> Int with { Mut }
+fn findFreeCapSlotLoop keys capSlots slot =
+  if slot < 0 then 255
+  else if isSlotUsed keys capSlots 0 (@array.len keys) slot then
+    findFreeCapSlotLoop keys capSlots (slot - 1)
+  else slot
+
+fn reserveFreeCapSlot : MutableMap String Int -> Int with { Mut }
+fn reserveFreeCapSlot capSlots =
+  let keys = @mutableMap.keys capSlots
+  findFreeCapSlotLoop keys capSlots 255
+
+fn canAddMutant : AstMutCtx -> Bool with { Mut }
+fn canAddMutant ctx =
+  @mutableArray.len ctx.mutants < ctx.limit
+
+fn recordMutant : AstMutCtx -> @syntax.Span -> MutationKind -> String -> String -> String -> Int with { Mut }
+fn recordMutant ctx sp kind orig repl desc =
+  let id = @mutableArray.len ctx.mutants + 1
+  let _ = @mutableArray.push ctx.mutants (Mutant {
+    id = id,
+    file = normalizeRelFile ctx.targetDir sp.file,
+    line = sp.line,
+    col = sp.col,
+    kind = kind,
+    original = orig,
+    replacement = repl,
+    description = desc
+  })
+  let _ = @ref.set ctx.pkgMutated 1
+  id
+
+fn makeMutCheckCall : Int -> @syntax.Expr
+fn makeMutCheckCall mutId =
+  let d = dummyMutSpan ()
+  @syntax.EApp
+    (@syntax.EVar (@syntax.QName { alias = "", name = "__tky_mut_check", span = d }))
+    [@syntax.EInt mutId d]
+    d
+
+fn makeLocalVar : String -> @syntax.Span -> @syntax.Expr
+fn makeLocalVar name sp =
+  @syntax.EVar (@syntax.QName { alias = "", name = name, span = sp })
+
+fn makeMutCheckFnInfo : Unit -> @types.FnInfo
+fn makeMutCheckFnInfo () =
+  let d = dummyMutSpan ()
+  let body =
+    @syntax.EBinary
+      @syntax.OpEq
+      (@syntax.EApp (@syntax.EVar (@syntax.QName { alias = "clock", name = "nowMs", span = d })) [@syntax.EUnit d] d)
+      (@syntax.EVar (@syntax.QName { alias = "", name = "__mut_site", span = d }))
+      d
+  @types.FnInfo {
+    name = "__tky_mut_check",
+    vis = @syntax.VisPrivate,
+    params = ["__mut_site"],
+    paramTys = [@types.TInt],
+    retTy = @types.TBool,
+    effects = @types.pureRow (),
+    hasExplicitSig = true,
+    reqExprs = [],
+    ensExprs = [],
+    body = body,
+    span = d,
+    traitBounds = [],
+    polyLitObls = [],
+    isMonoTemplate = false
+  }
+
+fn unwrapRefinedTy : @types.Ty -> @types.Ty
+fn unwrapRefinedTy t =
+  match t with
+    | @types.TRefined _ inner -> unwrapRefinedTy inner
+    | @types.TComptime inner -> unwrapRefinedTy inner
+    | _ -> t
+
+fn lookupExprTy : @types.CheckedPkg -> @syntax.Span -> (Bool, @types.Ty)
+fn lookupExprTy pkg sp =
+  if sp.line <= 0 then (false, @types.TUnit)
+  else
+    let key = @types.exprLocKey sp
+    if @map.has pkg.exprTys key then
+      (true, unwrapRefinedTy (@map.getOr pkg.exprTys key @types.TUnit))
+    else (false, @types.TUnit)
+
+fn isAddSubTy : @types.Ty -> Bool
+fn isAddSubTy t =
+  match unwrapRefinedTy t with
+    | @types.TInt -> true
+    | @types.TI8 -> true
+    | @types.TI16 -> true
+    | @types.TI32 -> true
+    | @types.TU8 -> true
+    | @types.TU16 -> true
+    | @types.TU32 -> true
+    | @types.TU64 -> true
+    | @types.TF32 -> true
+    | @types.TF64 -> true
+    | @types.TBigInt -> true
+    | @types.TBigDecimal -> true
+    | _ -> false
+
+fn isMulDivTy : @types.Ty -> Bool
+fn isMulDivTy t =
+  match unwrapRefinedTy t with
+    | @types.TInt -> true
+    | @types.TI8 -> true
+    | @types.TI16 -> true
+    | @types.TI32 -> true
+    | @types.TU8 -> true
+    | @types.TU16 -> true
+    | @types.TU32 -> true
+    | @types.TU64 -> true
+    | @types.TF32 -> true
+    | @types.TF64 -> true
+    | _ -> false
+
+fn isIntModTy : @types.Ty -> Bool
+fn isIntModTy t =
+  match unwrapRefinedTy t with
+    | @types.TInt -> true
+    | @types.TI8 -> true
+    | @types.TI16 -> true
+    | @types.TI32 -> true
+    | @types.TU8 -> true
+    | @types.TU16 -> true
+    | @types.TU32 -> true
+    | @types.TU64 -> true
+    | _ -> false
+
+fn isUnsignedTy : @types.Ty -> Bool
+fn isUnsignedTy t =
+  match unwrapRefinedTy t with
+    | @types.TU8 -> true
+    | @types.TU16 -> true
+    | @types.TU32 -> true
+    | @types.TU64 -> true
+    | _ -> false
+
+fn intTypeMax : @types.Ty -> Int
+fn intTypeMax t =
+  match unwrapRefinedTy t with
+    | @types.TI8 -> 127
+    | @types.TI16 -> 32767
+    | @types.TI32 -> 2147483647
+    | @types.TU8 -> 255
+    | @types.TU16 -> 65535
+    | @types.TU32 -> 4294967295
+    | _ -> 9223372036854775807
+
+fn isMutatableIntTy : (Bool, @types.Ty) -> Bool
+fn isMutatableIntTy pair =
+  let (hasT, ty) = pair
+  if not hasT then true
+  else
+    match unwrapRefinedTy ty with
+      | @types.TInt -> true
+      | @types.TI8 -> true
+      | @types.TI16 -> true
+      | @types.TI32 -> true
+      | @types.TU8 -> true
+      | @types.TU16 -> true
+      | @types.TU32 -> true
+      | @types.TU64 -> true
+      | _ -> false
+
+fn binOpSpec : @types.CheckedPkg -> @syntax.BinOp -> @syntax.Expr -> @syntax.Expr -> @syntax.Span -> (Bool, MutationKind, @syntax.BinOp, String, String, String)
+fn binOpSpec pkg op lhs rhs sp =
+  let opKey = @types.exprLocKey sp
+  if sp.line > 0 && @map.has pkg.opImpls opKey then
+    (false, MutArith, op, "", "", "")
+  else
+    let (hasL, lTy) = lookupExprTy pkg (@mir_type.reqExprSpan lhs)
+    let (hasT, opTy) = if hasL then (true, lTy) else lookupExprTy pkg (@mir_type.reqExprSpan rhs)
+    match op with
+      | @syntax.OpAdd ->
+        if (not hasT) || isAddSubTy opTy then (true, MutArith, @syntax.OpSub, "+", "-", "swap + to -")
+        else (false, MutArith, op, "", "", "")
+      | @syntax.OpSub ->
+        if (not hasT) || isAddSubTy opTy then (true, MutArith, @syntax.OpAdd, "-", "+", "swap - to +")
+        else (false, MutArith, op, "", "", "")
+      | @syntax.OpMul ->
+        if (not hasT) || isMulDivTy opTy then (true, MutArith, @syntax.OpDiv, "*", "/", "swap * to /")
+        else (false, MutArith, op, "", "", "")
+      | @syntax.OpDiv ->
+        if (not hasT) || isMulDivTy opTy then (true, MutArith, @syntax.OpMul, "/", "*", "swap / to *")
+        else (false, MutArith, op, "", "", "")
+      | @syntax.OpMod ->
+        if (not hasT) || isIntModTy opTy then (true, MutArith, @syntax.OpMul, "%", "*", "swap % to *")
+        else (false, MutArith, op, "", "", "")
+      | @syntax.OpLt -> (true, MutRel, @syntax.OpLe, "<", "<=", "relax < to <=")
+      | @syntax.OpLe -> (true, MutRel, @syntax.OpLt, "<=", "<", "tighten <= to <")
+      | @syntax.OpGt -> (true, MutRel, @syntax.OpGe, ">", ">=", "relax > to >=")
+      | @syntax.OpGe -> (true, MutRel, @syntax.OpGt, ">=", ">", "tighten >= to >")
+      | @syntax.OpEq -> (true, MutRel, @syntax.OpNeq, "==", "!=", "invert == to !=")
+      | @syntax.OpNeq -> (true, MutRel, @syntax.OpEq, "!=", "==", "invert != to ==")
+      | @syntax.OpAnd -> (true, MutLogic, @syntax.OpOr, "&&", "||", "swap && to ||")
+      | @syntax.OpOr -> (true, MutLogic, @syntax.OpAnd, "||", "&&", "swap || to &&")
+      | @syntax.OpConcat -> (false, MutArith, op, "", "", "")
+
+fn wrapBinarySchema : AstMutCtx -> @syntax.BinOp -> @syntax.Expr -> @syntax.Expr -> @syntax.Span -> @syntax.Expr with { Mut }
+fn wrapBinarySchema ctx op lhs rhs sp =
+  let lhsP = rewriteExpr ctx lhs
+  let rhsP = rewriteExpr ctx rhs
+  if not (canAddMutant ctx) then
+    @syntax.EBinary op lhsP rhsP sp
+  else
+    let (ok, kind, mutOp, origS, replS, desc) = binOpSpec ctx.pkg op lhs rhs sp
+    if not ok then
+      @syntax.EBinary op lhsP rhsP sp
+    else
+      let id = recordMutant ctx sp kind origS replS desc
+      let d = dummyMutSpan ()
+      let lhsSp = @mir_type.reqExprSpan lhs
+      let rhsSp = @mir_type.reqExprSpan rhs
+      let lName = "__mut_l_" ++ @int.toString id
+      let rName = "__mut_r_" ++ @int.toString id
+      let mName = "__mut_m_" ++ @int.toString id
+      let lVar = makeLocalVar lName lhsSp
+      let rVar = makeLocalVar rName rhsSp
+      let mVar = makeLocalVar mName d
+      match op with
+        | @syntax.OpAnd ->
+          @syntax.EBlock [
+            @syntax.StmtLet (@syntax.PatVar mName d) (makeMutCheckCall id),
+            @syntax.StmtLet (@syntax.PatVar lName lhsSp) lhsP,
+            @syntax.StmtExpr (@syntax.EIf (@syntax.EBinary @syntax.OpEq lVar mVar d) mVar rhsP sp)
+          ] sp
+        | @syntax.OpOr ->
+          @syntax.EBlock [
+            @syntax.StmtLet (@syntax.PatVar mName d) (makeMutCheckCall id),
+            @syntax.StmtLet (@syntax.PatVar lName lhsSp) lhsP,
+            @syntax.StmtExpr (@syntax.EIf (@syntax.EBinary @syntax.OpNeq lVar mVar d) (@syntax.EUnary @syntax.OpNot mVar d) rhsP sp)
+          ] sp
+        | _ ->
+          @syntax.EBlock [
+            @syntax.StmtLet (@syntax.PatVar lName lhsSp) lhsP,
+            @syntax.StmtLet (@syntax.PatVar rName rhsSp) rhsP,
+            @syntax.StmtExpr (@syntax.EIf (makeMutCheckCall id) (@syntax.EBinary mutOp lVar rVar sp) (@syntax.EBinary op lVar rVar sp) sp)
+          ] sp
+
+fn chainIntMutants : AstMutCtx -> @syntax.Span -> String -> Array (String, @syntax.Expr, String) -> Int -> @syntax.Expr -> @syntax.Expr with { Mut }
+fn chainIntMutants ctx sp origS cands i baseExpr =
+  if i < 0 || i >= @array.len cands || not (canAddMutant ctx) then baseExpr
+  else
+    let (replS, replExpr, desc) = @array.at cands i
+    let id = recordMutant ctx sp MutIntBoundary origS replS desc
+    let rest = chainIntMutants ctx sp origS cands (i + 1) baseExpr
+    @syntax.EIf (makeMutCheckCall id) replExpr rest sp
+
+fn rewriteIntLit : AstMutCtx -> Int -> @syntax.Span -> @syntax.Expr with { Mut }
+fn rewriteIntLit ctx v sp =
+  let base = @syntax.EInt v sp
+  if not (canAddMutant ctx) then base
+  else
+    let tyPair = lookupExprTy ctx.pkg sp
+    if not (isMutatableIntTy tyPair) then base
+    else
+      let (_, ty) = tyPair
+      let maxV = intTypeMax ty
+      let unsig = isUnsignedTy ty
+      let cands = @mutableArray.new ()
+      let _ =
+        if v < maxV then
+          @mutableArray.push cands (@int.toString (v + 1), @syntax.EInt (v + 1) sp, "increment integer literal")
+        else ()
+      let _ =
+        if v > 0 then
+          let _ = @mutableArray.push cands (@int.toString (v - 1), @syntax.EInt (v - 1) sp, "decrement integer literal")
+          if v > 1 then
+            @mutableArray.push cands ("0", @syntax.EInt 0 sp, "replace integer literal with 0")
+          else ()
+        else if v == 0 && not unsig then
+          @mutableArray.push cands ("(-1)", @syntax.EUnary @syntax.OpNeg (@syntax.EInt 1 sp) sp, "replace 0 with -1")
+        else ()
+      chainIntMutants ctx sp (@int.toString v) (@mutableArray.toArray cands) 0 base
+
+fn rewriteNegIntLit : AstMutCtx -> Int -> @syntax.Span -> @syntax.Span -> @syntax.Expr with { Mut }
+fn rewriteNegIntLit ctx absV intSp sp =
+  let base = @syntax.EUnary @syntax.OpNeg (@syntax.EInt absV intSp) sp
+  if not (canAddMutant ctx) then base
+  else
+    let tyPair = lookupExprTy ctx.pkg sp
+    let (hasT, ty) = tyPair
+    if (not (isMutatableIntTy tyPair)) || (hasT && isUnsignedTy ty) then base
+    else
+      let cands = @mutableArray.new ()
+      let negOrig = "-" ++ @int.toString absV
+      let _ =
+        if absV > 1 then
+          let _ = @mutableArray.push cands ("-" ++ @int.toString (absV - 1), @syntax.EUnary @syntax.OpNeg (@syntax.EInt (absV - 1) intSp) sp, "increment negative integer literal")
+          @mutableArray.push cands ("0", @syntax.EInt 0 intSp, "replace negative integer literal with 0")
+        else if absV == 1 then
+          @mutableArray.push cands ("0", @syntax.EInt 0 intSp, "replace -1 with 0")
+        else ()
+      let _ =
+        if absV >= 0 && absV < 9223372036854775807 then
+          @mutableArray.push cands ("-" ++ @int.toString (absV + 1), @syntax.EUnary @syntax.OpNeg (@syntax.EInt (absV + 1) intSp) sp, "decrement negative integer literal")
+        else ()
+      chainIntMutants ctx sp negOrig (@mutableArray.toArray cands) 0 base
+
+fn rewriteExprList : AstMutCtx -> Array @syntax.Expr -> Int -> MutableArray @syntax.Expr -> Array @syntax.Expr with { Mut }
+fn rewriteExprList ctx xs i out =
+  if i < 0 || i >= @array.len xs then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (rewriteExpr ctx (@array.at xs i))
+    rewriteExprList ctx xs (i + 1) out
+
+fn rewriteFieldInits : AstMutCtx -> Array @syntax.FieldInit -> Int -> MutableArray @syntax.FieldInit -> Array @syntax.FieldInit with { Mut }
+fn rewriteFieldInits ctx fs i out =
+  if i < 0 || i >= @array.len fs then @mutableArray.toArray out
+  else
+    let fi = @array.at fs i
+    let _ = @mutableArray.push out (@syntax.FieldInit { name = fi.name, value = rewriteExpr ctx fi.value })
+    rewriteFieldInits ctx fs (i + 1) out
+
+fn rewriteLayerOps : AstMutCtx -> Array @syntax.LayerOpDef -> Int -> MutableArray @syntax.LayerOpDef -> Array @syntax.LayerOpDef with { Mut }
+fn rewriteLayerOps ctx ops i out =
+  if i < 0 || i >= @array.len ops then @mutableArray.toArray out
+  else
+    let op = @array.at ops i
+    let _ = @mutableArray.push out (@syntax.LayerOpDef { name = op.name, body = rewriteExpr ctx op.body, span = op.span })
+    rewriteLayerOps ctx ops (i + 1) out
+
+fn rewriteMatchArms : AstMutCtx -> Array @syntax.MatchArm -> Int -> MutableArray @syntax.MatchArm -> Array @syntax.MatchArm with { Mut }
+fn rewriteMatchArms ctx arms i out =
+  if i < 0 || i >= @array.len arms then @mutableArray.toArray out
+  else
+    let a = @array.at arms i
+    let guardP = if a.hasGuard then rewriteExpr ctx a.guard else a.guard
+    let _ = @mutableArray.push out (@syntax.MatchArm {
+      pat = a.pat,
+      hasGuard = a.hasGuard,
+      guard = guardP,
+      body = rewriteExpr ctx a.body,
+      span = a.span
+    })
+    rewriteMatchArms ctx arms (i + 1) out
+
+fn rewriteHandleArms : AstMutCtx -> Array @syntax.HandleOpArm -> Int -> MutableArray @syntax.HandleOpArm -> Array @syntax.HandleOpArm with { Mut }
+fn rewriteHandleArms ctx arms i out =
+  if i < 0 || i >= @array.len arms then @mutableArray.toArray out
+  else
+    let a = @array.at arms i
+    let _ = @mutableArray.push out (@syntax.HandleOpArm {
+      cap = a.cap,
+      op = a.op,
+      params = a.params,
+      kParam = a.kParam,
+      body = rewriteExpr ctx a.body,
+      span = a.span
+    })
+    rewriteHandleArms ctx arms (i + 1) out
+
+fn rewriteStmts : AstMutCtx -> Array @syntax.Stmt -> Int -> MutableArray @syntax.Stmt -> Array @syntax.Stmt with { Mut }
+fn rewriteStmts ctx stmts i out =
+  if i < 0 || i >= @array.len stmts then @mutableArray.toArray out
+  else
+    let s =
+      match @array.at stmts i with
+        | @syntax.StmtLet pat rhs -> @syntax.StmtLet pat (rewriteExpr ctx rhs)
+        | @syntax.StmtExpr e -> @syntax.StmtExpr (rewriteExpr ctx e)
+    let _ = @mutableArray.push out s
+    rewriteStmts ctx stmts (i + 1) out
+
+fn rewriteExpr : AstMutCtx -> @syntax.Expr -> @syntax.Expr with { Mut }
+fn rewriteExpr ctx expr =
+  match expr with
+    | @syntax.EInt v sp -> rewriteIntLit ctx v sp
+    | @syntax.EBool b sp ->
+      if not (canAddMutant ctx) then expr
+      else
+        let origS = if b then "true" else "false"
+        let replS = if b then "false" else "true"
+        let id = recordMutant ctx sp MutLogic origS replS ("flip " ++ origS ++ " to " ++ replS)
+        @syntax.EIf (makeMutCheckCall id) (@syntax.EBool (not b) sp) (@syntax.EBool b sp) sp
+    | @syntax.EBinary op lhs rhs sp -> wrapBinarySchema ctx op lhs rhs sp
+    | @syntax.EUnary op inner sp ->
+      match op with
+        | @syntax.OpNot ->
+          let innerP = rewriteExpr ctx inner
+          if not (canAddMutant ctx) then
+            @syntax.EUnary op innerP sp
+          else
+            let id = recordMutant ctx sp MutLogic "not" "" "drop logical negation"
+            let inSp = @mir_type.reqExprSpan inner
+            let uName = "__mut_u_" ++ @int.toString id
+            let uVar = makeLocalVar uName inSp
+            @syntax.EBlock [
+              @syntax.StmtLet (@syntax.PatVar uName inSp) innerP,
+              @syntax.StmtExpr (@syntax.EIf (makeMutCheckCall id) uVar (@syntax.EUnary @syntax.OpNot uVar sp) sp)
+            ] sp
+        | @syntax.OpNeg ->
+          match inner with
+            | @syntax.EInt absV intSp -> rewriteNegIntLit ctx absV intSp sp
+            | _ -> @syntax.EUnary op (rewriteExpr ctx inner) sp
+    | @syntax.EIf cond thenE elseE sp ->
+      let condP = rewriteExpr ctx cond
+      let thenP = rewriteExpr ctx thenE
+      let elseP = rewriteExpr ctx elseE
+      if not (canAddMutant ctx) then
+        @syntax.EIf condP thenP elseP sp
+      else
+        let id = recordMutant ctx sp MutBranch "if cond" "if not (cond)" "invert if condition"
+        let condSp = @mir_type.reqExprSpan cond
+        let cName = "__mut_c_" ++ @int.toString id
+        let cVar = makeLocalVar cName condSp
+        let wrappedCond =
+          @syntax.EBlock [
+            @syntax.StmtLet (@syntax.PatVar cName condSp) condP,
+            @syntax.StmtExpr (@syntax.EIf (makeMutCheckCall id) (@syntax.EUnary @syntax.OpNot cVar condSp) cVar condSp)
+          ] condSp
+        @syntax.EIf wrappedCond thenP elseP sp
+    | @syntax.EBlock stmts sp ->
+      @syntax.EBlock (rewriteStmts ctx stmts 0 (@mutableArray.new ())) sp
+    | @syntax.EApp callee args sp ->
+      @syntax.EApp (rewriteExpr ctx callee) (rewriteExprList ctx args 0 (@mutableArray.new ())) sp
+    | @syntax.ETuple elems sp ->
+      @syntax.ETuple (rewriteExprList ctx elems 0 (@mutableArray.new ())) sp
+    | @syntax.EList elems sp ->
+      @syntax.EList (rewriteExprList ctx elems 0 (@mutableArray.new ())) sp
+    | @syntax.ERecordLit q fields sp ->
+      @syntax.ERecordLit q (rewriteFieldInits ctx fields 0 (@mutableArray.new ())) sp
+    | @syntax.EAnonRecord fields sp ->
+      @syntax.EAnonRecord (rewriteFieldInits ctx fields 0 (@mutableArray.new ())) sp
+    | @syntax.EOpTable ops sp ->
+      @syntax.EOpTable (rewriteLayerOps ctx ops 0 (@mutableArray.new ())) sp
+    | @syntax.EAnn inner ty sp ->
+      @syntax.EAnn (rewriteExpr ctx inner) ty sp
+    | @syntax.EField inner fname sp ->
+      @syntax.EField (rewriteExpr ctx inner) fname sp
+    | @syntax.ELam params body sp ->
+      @syntax.ELam params (rewriteExpr ctx body) sp
+    | @syntax.EMatch scrut arms sp ->
+      @syntax.EMatch (rewriteExpr ctx scrut) (rewriteMatchArms ctx arms 0 (@mutableArray.new ())) sp
+    | @syntax.ECatch inner arms sp ->
+      @syntax.ECatch (rewriteExpr ctx inner) (rewriteMatchArms ctx arms 0 (@mutableArray.new ())) sp
+    | @syntax.ERaise inner sp ->
+      @syntax.ERaise (rewriteExpr ctx inner) sp
+    | @syntax.EProvide lay body sp ->
+      @syntax.EProvide (rewriteExpr ctx lay) (rewriteExpr ctx body) sp
+    | @syntax.EProvideMerge base other sp ->
+      @syntax.EProvideMerge (rewriteExpr ctx base) (rewriteExpr ctx other) sp
+    | @syntax.EHandle body opArms hasRet retVar retBody sp ->
+      let retBodyP = if hasRet then rewriteExpr ctx retBody else retBody
+      @syntax.EHandle (rewriteExpr ctx body) (rewriteHandleArms ctx opArms 0 (@mutableArray.new ())) hasRet retVar retBodyP sp
+    | _ -> expr
+
+fn wrapGuardPredicate : AstMutCtx -> @syntax.Span -> @syntax.Expr -> String -> @syntax.Expr with { Mut }
+fn wrapGuardPredicate ctx sp pred desc =
+  if not (canAddMutant ctx) then pred
+  else
+    let id = recordMutant ctx sp MutGuard "guard" "true" desc
+    @syntax.EIf (makeMutCheckCall id) (@syntax.EBool true sp) pred sp
+
+fn rewriteReqList : AstMutCtx -> Array @syntax.Expr -> Int -> MutableArray @syntax.Expr -> Array @syntax.Expr with { Mut }
+fn rewriteReqList ctx reqs i out =
+  if i < 0 || i >= @array.len reqs then @mutableArray.toArray out
+  else
+    let req = @array.at reqs i
+    let sp = @mir_type.reqExprSpan req
+    let _ = @mutableArray.push out (wrapGuardPredicate ctx sp req "relax requires guard to true")
+    rewriteReqList ctx reqs (i + 1) out
+
+fn rewritePkgFns : AstMutCtx -> Array String -> Int -> MutableMap String @types.FnInfo -> Unit with { Mut }
+fn rewritePkgFns ctx names i out =
+  if i < 0 || i >= @array.len names then ()
+  else
+    let name = @array.at names i
+    let fi = @map.getOr ctx.pkg.fns name (@mir_type.dummyFn ())
+    let skip =
+      isTestSourceFile fi.span.file
+        || fi.isMonoTemplate
+        || @array.len fi.traitBounds > 0
+        || name == "__tky_mut_check"
+    let updated =
+      if skip then fi
+      else
+        let newReqs = rewriteReqList ctx fi.reqExprs 0 (@mutableArray.new ())
+        let newBody = rewriteExpr ctx fi.body
+        @types.FnInfo {
+          name = fi.name,
+          vis = fi.vis,
+          params = fi.params,
+          paramTys = fi.paramTys,
+          retTy = fi.retTy,
+          effects = fi.effects,
+          hasExplicitSig = fi.hasExplicitSig,
+          reqExprs = newReqs,
+          ensExprs = fi.ensExprs,
+          body = newBody,
+          span = fi.span,
+          traitBounds = fi.traitBounds,
+          polyLitObls = fi.polyLitObls,
+          isMonoTemplate = fi.isMonoTemplate
+        }
+    let _ = @mutableMap.set out name updated
+    rewritePkgFns ctx names (i + 1) out
+
+fn rewritePkgRefinements : AstMutCtx -> Array String -> Int -> MutableMap String @types.RefinementInfo -> Unit with { Mut }
+fn rewritePkgRefinements ctx names i out =
+  if i < 0 || i >= @array.len names then ()
+  else
+    let name = @array.at names i
+    let ri = @map.getOr ctx.pkg.refinements name (@mir_type.dummyRefi ())
+    let updated =
+      if isTestSourceFile ri.span.file then ri
+      else
+        @types.RefinementInfo {
+          id = ri.id,
+          vis = ri.vis,
+          baseTy = ri.baseTy,
+          predicate = wrapGuardPredicate ctx ri.span ri.predicate "relax where guard to true",
+          derivesSchema = ri.derivesSchema,
+          isFiberLocal = ri.isFiberLocal,
+          span = ri.span
+        }
+    let _ = @mutableMap.set out name updated
+    rewritePkgRefinements ctx names (i + 1) out
+
+fn rewritePkgRecords : AstMutCtx -> Array String -> Int -> MutableMap String @types.RecordInfo -> Unit with { Mut }
+fn rewritePkgRecords ctx names i out =
+  if i < 0 || i >= @array.len names then ()
+  else
+    let name = @array.at names i
+    let rec = @map.getOr ctx.pkg.records name (@mir_type.dummyRec ())
+    let updated =
+      if isTestSourceFile rec.span.file then rec
+      else
+        match rec.whereClause with
+          | None -> rec
+          | Some w ->
+            let newW = @syntax.RecordWhere {
+              predicate = wrapGuardPredicate ctx w.whereSpan w.predicate "relax where guard to true",
+              whereSpan = w.whereSpan,
+              endSpan = w.endSpan
+            }
+            @types.RecordInfo {
+              id = rec.id,
+              name = rec.name,
+              vis = rec.vis,
+              typeParams = rec.typeParams,
+              fieldNames = rec.fieldNames,
+              fieldTys = rec.fieldTys,
+              fieldIndex = rec.fieldIndex,
+              whereClause = Some newW,
+              derivesSchema = rec.derivesSchema,
+              schemaOpts = rec.schemaOpts,
+              isFiberLocal = rec.isFiberLocal,
+              span = rec.span
+            }
+    let _ = @mutableMap.set out name updated
+    rewritePkgRecords ctx names (i + 1) out
+
+fn instrumentOnePkg : @types.CheckedPkg -> String -> Int -> MutableArray Mutant -> @types.CheckedPkg with { Mut }
+fn instrumentOnePkg pkg targetDir limit mutants =
+  let pkgMutated = @ref.new 0
+  let ctx = AstMutCtx {
+    targetDir = targetDir,
+    pkg = pkg,
+    limit = limit,
+    mutants = mutants,
+    pkgMutated = pkgMutated
+  }
+  let fnsMut = @mutableMap.new ()
+  let _ = rewritePkgFns ctx pkg.fnNames 0 fnsMut
+  let refisMut = @mutableMap.new ()
+  let _ = rewritePkgRefinements ctx pkg.refinementNames 0 refisMut
+  let recKeys = @map.keys pkg.records
+  let recsMut = @mutableMap.new ()
+  let _ = rewritePkgRecords ctx recKeys 0 recsMut
+  let newFnNames =
+    if @ref.get pkgMutated != 0 then
+      let _ = @mutableMap.set fnsMut "__tky_mut_check" (makeMutCheckFnInfo ())
+      @array.push pkg.fnNames "__tky_mut_check"
+    else
+      pkg.fnNames
+  @types.CheckedPkg {
+    pkgId = pkg.pkgId,
+    path = pkg.path,
+    dir = pkg.dir,
+    isMain = pkg.isMain,
+    isStd = pkg.isStd,
+    supportedTargets = pkg.supportedTargets,
+    activeTarget = pkg.activeTarget,
+    cSources = pkg.cSources,
+    nativeLibs = pkg.nativeLibs,
+    linkFlags = pkg.linkFlags,
+    darwinLinkFlags = pkg.darwinLinkFlags,
+    linuxLinkFlags = pkg.linuxLinkFlags,
+    e2eForeign = pkg.e2eForeign,
+    jsHosts = pkg.jsHosts,
+    witPlugs = pkg.witPlugs,
+    imports = pkg.imports,
+    reexports = pkg.reexports,
+    customPreludes = pkg.customPreludes,
+    redundantPreludeQuals = pkg.redundantPreludeQuals,
+    adts = pkg.adts,
+    ctors = pkg.ctors,
+    refinements = @mutableMap.toMap refisMut,
+    records = @mutableMap.toMap recsMut,
+    errors = pkg.errors,
+    caps = pkg.caps,
+    layers = pkg.layers,
+    foreignFns = pkg.foreignFns,
+    fns = @mutableMap.toMap fnsMut,
+    fnNames = newFnNames,
+    layerNames = pkg.layerNames,
+    refinementNames = pkg.refinementNames,
+    foreignFnNames = pkg.foreignFnNames,
+    errorNames = pkg.errorNames,
+    capNames = pkg.capNames,
+    uiViews = pkg.uiViews,
+    uiViewNames = pkg.uiViewNames,
+    uiPlans = pkg.uiPlans,
+    fiberSpawnParams = pkg.fiberSpawnParams,
+    traits = pkg.traits,
+    impls = pkg.impls,
+    traitNames = pkg.traitNames,
+    implNames = pkg.implNames,
+    traitPackages = pkg.traitPackages,
+    exprTys = pkg.exprTys,
+    callInsts = pkg.callInsts,
+    opImpls = pkg.opImpls
+  }
+
+fn instrumentPkgsLoop : Array @types.CheckedPkg -> Int -> String -> Int -> MutableArray Mutant -> MutableArray Int -> MutableArray @types.CheckedPkg -> Unit with { Mut }
+fn instrumentPkgsLoop pkgs i targetDir limit mutants userPkgIds out =
+  if i < 0 || i >= @array.len pkgs then ()
+  else
+    let pkg = @array.at pkgs i
+    let updated =
+      if pkg.isStd then pkg
+      else
+        let _ = @mutableArray.push userPkgIds pkg.pkgId
+        instrumentOnePkg pkg targetDir limit mutants
+    let _ = @mutableArray.push out updated
+    instrumentPkgsLoop pkgs (i + 1) targetDir limit mutants userPkgIds out
+
+pub fn instrumentWorkspaceForMutate : @types.CheckedWorkspace -> String -> Int -> MutatePlan with { Mut }
+pub fn instrumentWorkspaceForMutate checked targetDir maxMutants =
+  let limit = if maxMutants <= 0 then 200 else maxMutants
+  let capSlot = reserveFreeCapSlot checked.capSlots
+  let mutants = @mutableArray.new ()
+  let userPkgIds = @mutableArray.new ()
+  let newPkgs = @mutableArray.new ()
+  let _ = instrumentPkgsLoop checked.packages 0 targetDir limit mutants userPkgIds newPkgs
+  let newWs = @types.CheckedWorkspace {
+    moduleName = checked.moduleName,
+    packages = @mutableArray.toArray newPkgs,
+    tests = checked.tests,
+    errorTags = checked.errorTags,
+    capSlots = checked.capSlots
+  }
+  MutatePlan {
+    checked = newWs,
+    mutants = @mutableArray.toArray mutants,
+    userPkgIds = @mutableArray.toArray userPkgIds,
+    capSlot = capSlot
+  }

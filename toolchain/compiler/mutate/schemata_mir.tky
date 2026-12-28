@@ -1,0 +1,1476 @@
+-- Stage 2: MIR instrumentation for single-build Mutant Schemata, recursion-depth
+-- and step-cap guards, UB/trap-to-error rewriting, per-fiber TkyEnv isolation, and
+-- parallel direct mutant evaluation.
+
+pub fn mutKillErrorTag : Unit -> Int
+pub fn mutKillErrorTag () = 990001
+
+pub fn mutTimeoutErrorTag : Unit -> Int
+pub fn mutTimeoutErrorTag () = 990002
+
+pub fn mutSkipErrorTag : Unit -> Int
+pub fn mutSkipErrorTag () = 990003
+
+fn builtinTimeoutErrorTag : Unit -> Int
+fn builtinTimeoutErrorTag () = 900004
+
+fn capOpIsProvided : Unit -> Int
+fn capOpIsProvided () = 2147483647
+
+fn allocL : Ref -> Int with { Mut }
+fn allocL nextL =
+  let l = @ref.get nextL
+  let _ = @ref.set nextL (l + 1)
+  l
+
+fn pushUnit : Ref -> MutableArray @mir.MirStmt -> Int with { Mut }
+fn pushUnit nextL out =
+  let l = allocL nextL
+  let _ = @mutableArray.push out (@mir.MConstUnit l)
+  l
+
+fn pushInt : Ref -> MutableArray @mir.MirStmt -> Int -> Int with { Mut }
+fn pushInt nextL out v =
+  let l = allocL nextL
+  let _ = @mutableArray.push out (@mir.MConstInt l v)
+  l
+
+fn pushBool : Ref -> MutableArray @mir.MirStmt -> Bool -> Int with { Mut }
+fn pushBool nextL out v =
+  let l = allocL nextL
+  let _ = @mutableArray.push out (@mir.MConstBool l v)
+  l
+
+fn pushStr : Ref -> MutableArray @mir.MirStmt -> String -> Int with { Mut }
+fn pushStr nextL out s =
+  let l = allocL nextL
+  let _ = @mutableArray.push out (@mir.MConstStr l s)
+  l
+
+fn pushCallKill : Ref -> MutableArray @mir.MirStmt -> String -> Int with { Mut }
+fn pushCallKill nextL out msg =
+  let ml = pushStr nextL out msg
+  let kl = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallDirect kl "__tky_mut_kill" [ml] "")
+  kl
+
+fn arrayContainsInt : Array Int -> Int -> Int -> Bool
+fn arrayContainsInt xs i target =
+  if i < 0 || i >= @array.len xs then false
+  else if @array.at xs i == target then true
+  else arrayContainsInt xs (i + 1) target
+
+fn parseLeadingDigits : String -> Int -> Int -> Int
+fn parseLeadingDigits s i acc =
+  if i < 0 || i >= @str.len s then acc
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b >= 48 && b <= 57 then
+      parseLeadingDigits s (i + 1) (acc * 10 + (b - 48))
+    else acc
+
+fn extractPkgIdAfterPrefix : String -> String -> Int
+fn extractPkgIdAfterPrefix sym prefix =
+  if @str.startsWith sym prefix then
+    let plen = @str.len prefix
+    let b = @str.byteAtOr sym plen (-1)
+    if b >= 48 && b <= 57 then parseLeadingDigits sym plen 0
+    else -1
+  else -1
+
+fn isUserPkgFnSym : String -> Array Int -> Bool
+fn isUserPkgFnSym sym userPkgIds =
+  if @str.startsWith sym "tky_test_" then true
+  else
+    let pid1 = extractPkgIdAfterPrefix sym "tky_fn_p"
+    if pid1 >= 0 then arrayContainsInt userPkgIds 0 pid1
+    else
+      let pid2 = extractPkgIdAfterPrefix sym "tky_own0_tky_fn_p"
+      if pid2 >= 0 then arrayContainsInt userPkgIds 0 pid2
+      else
+        let pid3 = extractPkgIdAfterPrefix sym "tky_decode_p"
+        if pid3 >= 0 then arrayContainsInt userPkgIds 0 pid3
+        else false
+
+fn isUserPkgClosSym : String -> Array Int -> Bool
+fn isUserPkgClosSym sym userPkgIds =
+  if @str.startsWith sym "tky_lam_t_" || @str.startsWith sym "tky_k_t_" then true
+  else
+    let pid1 = extractPkgIdAfterPrefix sym "tky_lam_p"
+    if pid1 >= 0 then arrayContainsInt userPkgIds 0 pid1
+    else
+      let pid2 = extractPkgIdAfterPrefix sym "tky_cap_p"
+      if pid2 >= 0 then arrayContainsInt userPkgIds 0 pid2
+      else
+        let pid3 = extractPkgIdAfterPrefix sym "tky_k_p"
+        if pid3 >= 0 then arrayContainsInt userPkgIds 0 pid3
+        else false
+
+fn isDummyMutCheckSym : String -> Bool
+fn isDummyMutCheckSym sym =
+  @str.endsWith sym "___tky_mut_check"
+
+fn findTailIdx : Array @mir.MirStmt -> Int -> Int -> (Int, Int)
+fn findTailIdx stmts i target =
+  if i < 0 || i >= @array.len stmts then (-1, target)
+  else
+    match @array.at stmts i with
+      | @mir.MRelease _ -> findTailIdx stmts (i - 1) target
+      | @mir.MAssignCopy dst place ->
+        match place with
+          | @mir.PLocal src ->
+            if dst == target then findTailIdx stmts (i - 1) src
+            else (i, target)
+          | _ -> (i, target)
+      | _ -> (i, target)
+
+fn armsHaveSelfTail : String -> Int -> Array @mir.MirMatchArm -> Int -> Bool
+fn armsHaveSelfTail fnSym paramCount arms i =
+  if i < 0 || i >= @array.len arms then false
+  else
+    let a = @array.at arms i
+    if hasSelfTailStmts fnSym paramCount a.body a.resultVal then true
+    else armsHaveSelfTail fnSym paramCount arms (i + 1)
+
+fn hasSelfTailStmts : String -> Int -> Array @mir.MirStmt -> Int -> Bool
+fn hasSelfTailStmts fnSym paramCount stmts targetLocal =
+  let (tailIdx, effTarget) = findTailIdx stmts (@array.len stmts - 1) targetLocal
+  if tailIdx < 0 || tailIdx >= @array.len stmts then false
+  else
+    match @array.at stmts tailIdx with
+      | @mir.MCallDirect dst sym args envVar ->
+        dst == effTarget && sym == fnSym && @str.len envVar == 0 && @array.len args == paramCount
+      | @mir.MIf _ tb eb dst tv ev ->
+        dst == effTarget && (hasSelfTailStmts fnSym paramCount tb tv || hasSelfTailStmts fnSym paramCount eb ev)
+      | @mir.MMatch _ arms dst ->
+        dst == effTarget && armsHaveSelfTail fnSym paramCount arms 0
+      | _ -> false
+
+fn isBoxedSelfTailFn : @mir.MirFn -> Bool
+fn isBoxedSelfTailFn f =
+  not (@mir_facts.isOwnedArg0FnSym f.symbol)
+    && hasSelfTailStmts f.symbol f.paramCount f.body f.retLocal
+
+fn findSimdLocalTy : Array (Int, @simd_opt.SimdTy) -> Int -> Int -> (Bool, @simd_opt.SimdTy)
+fn findSimdLocalTy xs i target =
+  if i < 0 || i >= @array.len xs then
+    (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+  else
+    let (id, sty) = @array.at xs i
+    if id == target then (true, sty)
+    else findSimdLocalTy xs (i + 1) target
+
+fn isIntDivOrMod : @syntax.BinOp -> Bool
+fn isIntDivOrMod op =
+  match op with
+    | @syntax.OpDiv -> true
+    | @syntax.OpMod -> true
+    | _ -> false
+
+fn isFloatNumTy : @mir.MirNumTy -> Bool
+fn isFloatNumTy nt =
+  match nt with
+    | @mir.MnF32 -> true
+    | @mir.MnF64 -> true
+    | _ -> false
+
+fn isSignedNumTy : @mir.MirNumTy -> Bool
+fn isSignedNumTy nt =
+  match nt with
+    | @mir.MnI8 -> true
+    | @mir.MnI16 -> true
+    | @mir.MnI32 -> true
+    | @mir.MnI64 -> true
+    | _ -> false
+
+fn numMinBits : @mir.MirNumTy -> Int
+fn numMinBits nt =
+  match nt with
+    | @mir.MnI8 -> -128
+    | @mir.MnI16 -> -32768
+    | @mir.MnI32 -> -2147483648
+    | @mir.MnI64 -> (-9223372036854775807) - 1
+    | _ -> 0
+
+fn emitGuardedIntDivMod : Ref -> Int -> @syntax.BinOp -> Int -> Int -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn emitGuardedIntDivMod nextL dst op l r out =
+  let zeroL = pushInt nextL out 0
+  let isZero = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary isZero @syntax.OpEq r zeroL)
+  let minL = pushInt nextL out ((-9223372036854775807) - 1)
+  let negOneL = pushInt nextL out (-1)
+  let isMin = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary isMin @syntax.OpEq l minL)
+  let isNegOne = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary isNegOne @syntax.OpEq r negOneL)
+  let ovThen = @mutableArray.new ()
+  let ovTv = allocL nextL
+  let _ = @mutableArray.push ovThen (@mir.MAssignCopy ovTv (@mir.PLocal isNegOne))
+  let ovElse = @mutableArray.new ()
+  let ovEv = pushBool nextL ovElse false
+  let isOv = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf isMin (@mutableArray.toArray ovThen) (@mutableArray.toArray ovElse) isOv ovTv ovEv)
+  let badThen = @mutableArray.new ()
+  let btV = pushBool nextL badThen true
+  let badElse = @mutableArray.new ()
+  let beV = allocL nextL
+  let _ = @mutableArray.push badElse (@mir.MAssignCopy beV (@mir.PLocal isOv))
+  let isBad = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf isZero (@mutableArray.toArray badThen) (@mutableArray.toArray badElse) isBad btV beV)
+  let killBranch = @mutableArray.new ()
+  let _ = pushCallKill nextL killBranch "division/modulo by zero or overflow"
+  let kv = pushInt nextL killBranch 0
+  let okBranch = @mutableArray.new ()
+  let okv = allocL nextL
+  let _ = @mutableArray.push okBranch (@mir.MBinary okv op l r)
+  @mutableArray.push out (@mir.MIf isBad (@mutableArray.toArray killBranch) (@mutableArray.toArray okBranch) dst kv okv)
+
+fn emitGuardedNumDivMod : Ref -> Int -> @mir.MirNumTy -> @syntax.BinOp -> Int -> Int -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn emitGuardedNumDivMod nextL dst nt op l r out =
+  let zeroL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MConstNum zeroL nt 0)
+  let isZero = allocL nextL
+  let _ = @mutableArray.push out (@mir.MNumBinary isZero nt @syntax.OpEq r zeroL)
+  let isBad =
+    if isSignedNumTy nt then
+      let minL = allocL nextL
+      let _ = @mutableArray.push out (@mir.MConstNum minL nt (numMinBits nt))
+      let negOneL = allocL nextL
+      let _ = @mutableArray.push out (@mir.MConstNum negOneL nt (-1))
+      let isMin = allocL nextL
+      let _ = @mutableArray.push out (@mir.MNumBinary isMin nt @syntax.OpEq l minL)
+      let isNegOne = allocL nextL
+      let _ = @mutableArray.push out (@mir.MNumBinary isNegOne nt @syntax.OpEq r negOneL)
+      let ovThen = @mutableArray.new ()
+      let ovTv = allocL nextL
+      let _ = @mutableArray.push ovThen (@mir.MAssignCopy ovTv (@mir.PLocal isNegOne))
+      let ovElse = @mutableArray.new ()
+      let ovEv = pushBool nextL ovElse false
+      let isOv = allocL nextL
+      let _ = @mutableArray.push out (@mir.MIf isMin (@mutableArray.toArray ovThen) (@mutableArray.toArray ovElse) isOv ovTv ovEv)
+      let badThen = @mutableArray.new ()
+      let btV = pushBool nextL badThen true
+      let badElse = @mutableArray.new ()
+      let beV = allocL nextL
+      let _ = @mutableArray.push badElse (@mir.MAssignCopy beV (@mir.PLocal isOv))
+      let badR = allocL nextL
+      let _ = @mutableArray.push out (@mir.MIf isZero (@mutableArray.toArray badThen) (@mutableArray.toArray badElse) badR btV beV)
+      badR
+    else isZero
+  let killBranch = @mutableArray.new ()
+  let _ = pushCallKill nextL killBranch "numeric division/modulo by zero or overflow"
+  let kv = allocL nextL
+  let _ = @mutableArray.push killBranch (@mir.MConstNum kv nt 0)
+  let okBranch = @mutableArray.new ()
+  let okv = allocL nextL
+  let _ = @mutableArray.push okBranch (@mir.MNumBinary okv nt op l r)
+  @mutableArray.push out (@mir.MIf isBad (@mutableArray.toArray killBranch) (@mutableArray.toArray okBranch) dst kv okv)
+
+fn emitIndexBoundsGuard : Ref -> Int -> String -> Int -> Int -> String -> Array Int -> String -> Bool -> String -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn emitIndexBoundsGuard nextL dst lenBuiltin arrL idxL name args envVar unchecked errMsg out =
+  let lenL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin lenL lenBuiltin [arrL] "")
+  let zeroL = pushInt nextL out 0
+  let ltZero = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary ltZero @syntax.OpLt idxL zeroL)
+  let geLen = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary geLen @syntax.OpGe idxL lenL)
+  let bt = @mutableArray.new ()
+  let btv = pushBool nextL bt true
+  let be = @mutableArray.new ()
+  let bev = allocL nextL
+  let _ = @mutableArray.push be (@mir.MAssignCopy bev (@mir.PLocal geLen))
+  let bad = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf ltZero (@mutableArray.toArray bt) (@mutableArray.toArray be) bad btv bev)
+  let killB = @mutableArray.new ()
+  let _ = pushCallKill nextL killB errMsg
+  let kv = pushUnit nextL killB
+  let okB = @mutableArray.new ()
+  let okVal = allocL nextL
+  let okStmt =
+    if unchecked then @mir.MCallBuiltinUnchecked okVal name args envVar
+    else @mir.MCallBuiltin okVal name args envVar
+  let _ = @mutableArray.push okB okStmt
+  @mutableArray.push out (@mir.MIf bad (@mutableArray.toArray killB) (@mutableArray.toArray okB) dst kv okVal)
+
+fn emitSliceBoundsGuard : Ref -> Int -> String -> Int -> Int -> Int -> String -> Array Int -> String -> Bool -> String -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn emitSliceBoundsGuard nextL dst lenBuiltin arrL loL hiL name args envVar unchecked errMsg out =
+  let lenL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin lenL lenBuiltin [arrL] "")
+  let zeroL = pushInt nextL out 0
+  let loNeg = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary loNeg @syntax.OpLt loL zeroL)
+  let hiLtLo = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary hiLtLo @syntax.OpLt hiL loL)
+  let hiGtLen = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary hiGtLen @syntax.OpGt hiL lenL)
+  let b1t = @mutableArray.new ()
+  let b1tv = pushBool nextL b1t true
+  let b1e = @mutableArray.new ()
+  let b1ev = allocL nextL
+  let _ = @mutableArray.push b1e (@mir.MAssignCopy b1ev (@mir.PLocal hiGtLen))
+  let b1 = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf hiLtLo (@mutableArray.toArray b1t) (@mutableArray.toArray b1e) b1 b1tv b1ev)
+  let b2t = @mutableArray.new ()
+  let b2tv = pushBool nextL b2t true
+  let b2e = @mutableArray.new ()
+  let b2ev = allocL nextL
+  let _ = @mutableArray.push b2e (@mir.MAssignCopy b2ev (@mir.PLocal b1))
+  let bad = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf loNeg (@mutableArray.toArray b2t) (@mutableArray.toArray b2e) bad b2tv b2ev)
+  let killB = @mutableArray.new ()
+  let _ = pushCallKill nextL killB errMsg
+  let kv = pushUnit nextL killB
+  let okB = @mutableArray.new ()
+  let okVal = allocL nextL
+  let okStmt =
+    if unchecked then @mir.MCallBuiltinUnchecked okVal name args envVar
+    else @mir.MCallBuiltin okVal name args envVar
+  let _ = @mutableArray.push okB okStmt
+  @mutableArray.push out (@mir.MIf bad (@mutableArray.toArray killB) (@mutableArray.toArray okB) dst kv okVal)
+
+fn makePassthroughArm : Ref -> Int -> @mir.MirCatchArm with { Mut }
+fn makePassthroughArm nextL errTag =
+  let eL = allocL nextL
+  let uL = allocL nextL
+  @mir.MirCatchArm {
+    hasTag = true,
+    errorTag = errTag,
+    hasErrBind = true,
+    errBind = eL,
+    fieldBinds = [],
+    body = [@mir.MRaise eL, @mir.MConstUnit uL],
+    resultVal = uL
+  }
+
+fn rewriteBuiltinCall : Ref -> Int -> String -> Array Int -> String -> Bool -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn rewriteBuiltinCall nextL dst name args envVar unchecked out =
+  let origStmt =
+    if unchecked then @mir.MCallBuiltinUnchecked dst name args envVar
+    else @mir.MCallBuiltin dst name args envVar
+  if name == "test.assertEq" && @array.len args >= 2 then
+    let eqL = allocL nextL
+    let _ = @mutableArray.push out (@mir.MBinary eqL @syntax.OpEq (@array.at args 0) (@array.at args 1))
+    let okB = @mutableArray.new ()
+    let okv = pushUnit nextL okB
+    let failB = @mutableArray.new ()
+    let _ = pushCallKill nextL failB "assertion failed: assertEq"
+    let fv = pushUnit nextL failB
+    @mutableArray.push out (@mir.MIf eqL (@mutableArray.toArray okB) (@mutableArray.toArray failB) dst okv fv)
+  else if name == "test.assertTrue" && @array.len args >= 1 then
+    let okB = @mutableArray.new ()
+    let okv = pushUnit nextL okB
+    let failB = @mutableArray.new ()
+    let _ = pushCallKill nextL failB "assertion failed: assertTrue"
+    let fv = pushUnit nextL failB
+    @mutableArray.push out (@mir.MIf (@array.at args 0) (@mutableArray.toArray okB) (@mutableArray.toArray failB) dst okv fv)
+  else if (name == "rt.contractPanic" || name == "rt.todoPanic") && @array.len args >= 1 then
+    @mutableArray.push out (@mir.MCallDirect dst "__tky_mut_kill" [@array.at args 0] "")
+  else if name == "int.unsafeDiv" && @array.len args >= 2 then
+    emitGuardedIntDivMod nextL dst @syntax.OpDiv (@array.at args 0) (@array.at args 1) out
+  else if name == "int.unsafeMod" && @array.len args >= 2 then
+    emitGuardedIntDivMod nextL dst @syntax.OpMod (@array.at args 0) (@array.at args 1) out
+  else if (name == "array.unsafeGet" || name == "array.unsafeSet") && @array.len args >= 2 then
+    emitIndexBoundsGuard nextL dst "array.len" (@array.at args 0) (@array.at args 1) name args envVar unchecked "array index out of bounds" out
+  else if (name == "mutableArray.unsafeGet" || name == "mutableArray.unsafeSet") && @array.len args >= 2 then
+    emitIndexBoundsGuard nextL dst "mutableArray.len" (@array.at args 0) (@array.at args 1) name args envVar unchecked "mutableArray index out of bounds" out
+  else if name == "slab.unsafeGet" && @array.len args >= 2 then
+    emitIndexBoundsGuard nextL dst "slab.len" (@array.at args 0) (@array.at args 1) name args envVar unchecked "slab index out of bounds" out
+  else if name == "array.unsafeSlice" && @array.len args >= 3 then
+    emitSliceBoundsGuard nextL dst "array.len" (@array.at args 0) (@array.at args 1) (@array.at args 2) name args envVar unchecked "array slice out of bounds" out
+  else if name == "str.unsafeSlice" && @array.len args >= 3 then
+    emitSliceBoundsGuard nextL dst "str.len" (@array.at args 0) (@array.at args 1) (@array.at args 2) name args envVar unchecked "string slice out of bounds" out
+  else if name == "str.unsafeByteAt" && @array.len args >= 2 then
+    emitIndexBoundsGuard nextL dst "str.len" (@array.at args 0) (@array.at args 1) name args envVar unchecked "string byte index out of bounds" out
+  else
+    @mutableArray.push out origStmt
+
+fn rewriteMatchArmsMir : Ref -> Array @mir.MirMatchArm -> Int -> MutableArray @mir.MirMatchArm -> Array @mir.MirMatchArm with { Mut }
+fn rewriteMatchArmsMir nextL arms i out =
+  if i < 0 || i >= @array.len arms then @mutableArray.toArray out
+  else
+    let a = @array.at arms i
+    let bodyOut = @mutableArray.new ()
+    let _ = rewriteStmtsMir nextL a.body 0 bodyOut
+    let _ = @mutableArray.push out (@mir.MirMatchArm {
+      cond = a.cond,
+      binds = a.binds,
+      body = @mutableArray.toArray bodyOut,
+      resultVal = a.resultVal
+    })
+    rewriteMatchArmsMir nextL arms (i + 1) out
+
+fn rewriteCatchArmsMir : Ref -> Array @mir.MirCatchArm -> Int -> MutableArray @mir.MirCatchArm -> Unit with { Mut }
+fn rewriteCatchArmsMir nextL arms i out =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let a = @array.at arms i
+    let bodyOut = @mutableArray.new ()
+    let _ = rewriteStmtsMir nextL a.body 0 bodyOut
+    let _ = @mutableArray.push out (@mir.MirCatchArm {
+      hasTag = a.hasTag,
+      errorTag = a.errorTag,
+      hasErrBind = a.hasErrBind,
+      errBind = a.errBind,
+      fieldBinds = a.fieldBinds,
+      body = @mutableArray.toArray bodyOut,
+      resultVal = a.resultVal
+    })
+    rewriteCatchArmsMir nextL arms (i + 1) out
+
+fn rewriteStmtsMir : Ref -> Array @mir.MirStmt -> Int -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn rewriteStmtsMir nextL stmts i out =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let stmt = @array.at stmts i
+    let _ =
+      match stmt with
+        | @mir.MCallDirect dst sym args envVar ->
+          if isDummyMutCheckSym sym then
+            @mutableArray.push out (@mir.MCallDirect dst "__tky_mut_check" args envVar)
+          else
+            @mutableArray.push out stmt
+        | @mir.MCallBuiltin dst name args envVar ->
+          rewriteBuiltinCall nextL dst name args envVar false out
+        | @mir.MCallBuiltinUnchecked dst name args envVar ->
+          rewriteBuiltinCall nextL dst name args envVar true out
+        | @mir.MBinary dst op l r ->
+          if isIntDivOrMod op then emitGuardedIntDivMod nextL dst op l r out
+          else @mutableArray.push out stmt
+        | @mir.MBinarySafe dst op l r ->
+          if isIntDivOrMod op then emitGuardedIntDivMod nextL dst op l r out
+          else @mutableArray.push out stmt
+        | @mir.MNumBinary dst nt op l r ->
+          if (not (isFloatNumTy nt)) && isIntDivOrMod op then
+            emitGuardedNumDivMod nextL dst nt op l r out
+          else @mutableArray.push out stmt
+        | @mir.MIf cond tb eb dst tv ev ->
+          let tbOut = @mutableArray.new ()
+          let ebOut = @mutableArray.new ()
+          let _ = rewriteStmtsMir nextL tb 0 tbOut
+          let _ = rewriteStmtsMir nextL eb 0 ebOut
+          @mutableArray.push out (@mir.MIf cond (@mutableArray.toArray tbOut) (@mutableArray.toArray ebOut) dst tv ev)
+        | @mir.MMatch scrut arms dst ->
+          @mutableArray.push out (@mir.MMatch scrut (rewriteMatchArmsMir nextL arms 0 (@mutableArray.new ())) dst)
+        | @mir.MCatch tb tv errL arms dst ->
+          let tbOut = @mutableArray.new ()
+          let _ = rewriteStmtsMir nextL tb 0 tbOut
+          let armsOut = @mutableArray.new ()
+          let _ = @mutableArray.push armsOut (makePassthroughArm nextL (mutKillErrorTag ()))
+          let _ = @mutableArray.push armsOut (makePassthroughArm nextL (mutTimeoutErrorTag ()))
+          let _ = @mutableArray.push armsOut (makePassthroughArm nextL (mutSkipErrorTag ()))
+          let _ = rewriteCatchArmsMir nextL arms 0 armsOut
+          @mutableArray.push out (@mir.MCatch (@mutableArray.toArray tbOut) tv errL (@mutableArray.toArray armsOut) dst)
+        | @mir.MWithLayerEnv envName parentEnv lay body ->
+          let bOut = @mutableArray.new ()
+          let _ = rewriteStmtsMir nextL body 0 bOut
+          @mutableArray.push out (@mir.MWithLayerEnv envName parentEnv lay (@mutableArray.toArray bOut))
+        | @mir.MStripMinedLoop a b c d e body ->
+          let bOut = @mutableArray.new ()
+          let _ = rewriteStmtsMir nextL body 0 bOut
+          @mutableArray.push out (@mir.MStripMinedLoop a b c d e (@mutableArray.toArray bOut))
+        | _ -> @mutableArray.push out stmt
+    rewriteStmtsMir nextL stmts (i + 1) out
+
+fn wrapNonTailGuards : Ref -> Array @mir.MirStmt -> Int -> Array (Int, @simd_opt.SimdTy) -> (Array @mir.MirStmt, Int, Array (Int, @simd_opt.SimdTy)) with { Mut }
+fn wrapNonTailGuards nextL body origRet simdTys =
+  let out = @mutableArray.new ()
+  let stepL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallDirect stepL "__tky_mut_step" [] "")
+  let enterL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallDirect enterL "__tky_mut_enter" [] "")
+  let errL = allocL nextL
+  let leaveErrL = allocL nextL
+  let dummyUnitL = allocL nextL
+  let catchArm = @mir.MirCatchArm {
+    hasTag = false,
+    errorTag = 0,
+    hasErrBind = false,
+    errBind = -1,
+    fieldBinds = [],
+    body = [
+      @mir.MCallDirect leaveErrL "__tky_mut_leave" [] "",
+      @mir.MRaise errL,
+      @mir.MConstUnit dummyUnitL
+    ],
+    resultVal = dummyUnitL
+  }
+  let resL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCatch body origRet errL [catchArm] resL)
+  let leaveOkL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallDirect leaveOkL "__tky_mut_leave" [] "")
+  let (isSimd, sty) = findSimdLocalTy simdTys 0 origRet
+  let newSimd = if isSimd then @array.push simdTys (resL, sty) else simdTys
+  (@mutableArray.toArray out, resL, newSimd)
+
+fn rewriteOneFn : @mir.MirFn -> Array Int -> @mir.MirFn with { Mut }
+fn rewriteOneFn f userPkgIds =
+  let nextL = @ref.new f.localsCount
+  let rewrittenOut = @mutableArray.new ()
+  let _ = rewriteStmtsMir nextL f.body 0 rewrittenOut
+  let body1 = @mutableArray.toArray rewrittenOut
+  if isUserPkgFnSym f.symbol userPkgIds then
+    if isBoxedSelfTailFn f then
+      let prefixed = @mutableArray.new ()
+      let stepL = allocL nextL
+      let _ = @mutableArray.push prefixed (@mir.MCallDirect stepL "__tky_mut_step" [] "")
+      let _ = appendAllStmts body1 0 prefixed
+      @mir.MirFn {
+        symbol = f.symbol,
+        paramCount = f.paramCount,
+        localsCount = @ref.get nextL,
+        body = @mutableArray.toArray prefixed,
+        retLocal = f.retLocal,
+        simdLocalTys = f.simdLocalTys
+      }
+    else
+      let (guardedBody, newRet, newSimd) = wrapNonTailGuards nextL body1 f.retLocal f.simdLocalTys
+      @mir.MirFn {
+        symbol = f.symbol,
+        paramCount = f.paramCount,
+        localsCount = @ref.get nextL,
+        body = guardedBody,
+        retLocal = newRet,
+        simdLocalTys = newSimd
+      }
+  else
+    @mir.MirFn {
+      symbol = f.symbol,
+      paramCount = f.paramCount,
+      localsCount = @ref.get nextL,
+      body = body1,
+      retLocal = f.retLocal,
+      simdLocalTys = f.simdLocalTys
+    }
+
+fn appendAllStmts : Array @mir.MirStmt -> Int -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn appendAllStmts xs i out =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = @mutableArray.push out (@array.at xs i)
+    appendAllStmts xs (i + 1) out
+
+fn rewriteFnsLoop : Array @mir.MirFn -> Int -> Array Int -> MutableArray @mir.MirFn -> MutableArray String -> Unit with { Mut }
+fn rewriteFnsLoop fns i userPkgIds out testSyms =
+  if i < 0 || i >= @array.len fns then ()
+  else
+    let f = @array.at fns i
+    let _ =
+      if f.symbol == "tky_entry_tests" || isDummyMutCheckSym f.symbol then ()
+      else
+        let _ = if @str.startsWith f.symbol "tky_test_" then @mutableArray.push testSyms f.symbol else ()
+        @mutableArray.push out (rewriteOneFn f userPkgIds)
+    rewriteFnsLoop fns (i + 1) userPkgIds out testSyms
+
+fn rewriteOneClosure : @mir.MirClosureFn -> Array Int -> @mir.MirClosureFn with { Mut }
+fn rewriteOneClosure cf userPkgIds =
+  let nextL = @ref.new cf.localsCount
+  let rewrittenOut = @mutableArray.new ()
+  let _ = rewriteStmtsMir nextL cf.body 0 rewrittenOut
+  let body1 = @mutableArray.toArray rewrittenOut
+  if isUserPkgClosSym cf.symbol userPkgIds then
+    let (guardedBody, newRet, newSimd) = wrapNonTailGuards nextL body1 cf.retLocal cf.simdLocalTys
+    @mir.MirClosureFn {
+      symbol = cf.symbol,
+      captureCount = cf.captureCount,
+      paramCount = cf.paramCount,
+      localsCount = @ref.get nextL,
+      body = guardedBody,
+      retLocal = newRet,
+      simdLocalTys = newSimd
+    }
+  else
+    @mir.MirClosureFn {
+      symbol = cf.symbol,
+      captureCount = cf.captureCount,
+      paramCount = cf.paramCount,
+      localsCount = @ref.get nextL,
+      body = body1,
+      retLocal = cf.retLocal,
+      simdLocalTys = cf.simdLocalTys
+    }
+
+fn rewriteClosuresLoop : Array @mir.MirClosureFn -> Int -> Array Int -> MutableArray @mir.MirClosureFn -> Unit with { Mut }
+fn rewriteClosuresLoop cs i userPkgIds out =
+  if i < 0 || i >= @array.len cs then ()
+  else
+    let _ = @mutableArray.push out (rewriteOneClosure (@array.at cs i) userPkgIds)
+    rewriteClosuresLoop cs (i + 1) userPkgIds out
+
+fn testSymIndex : String -> Int
+fn testSymIndex sym =
+  if @str.startsWith sym "tky_test_" then
+    @str.parseIntOr (@str.sliceClamped sym 9 (@str.len sym)) 0
+  else 0
+
+fn insertTestSymSorted : MutableArray String -> String -> Unit with { Mut }
+fn insertTestSymSorted arr sym =
+  let _ = @mutableArray.push arr sym
+  shiftTestSym arr (@mutableArray.len arr - 1) sym (testSymIndex sym)
+
+fn shiftTestSym : MutableArray String -> Int -> String -> Int -> Unit with { Mut }
+fn shiftTestSym arr j sym idx =
+  if j <= 0 then
+    let _ = @mutableArray.set arr 0 sym
+    ()
+  else
+    let prev = @mutableArray.getOr arr (j - 1) sym
+    if testSymIndex prev > idx then
+      let _ = @mutableArray.set arr j prev
+      shiftTestSym arr (j - 1) sym idx
+    else
+      let _ = @mutableArray.set arr j sym
+      ()
+
+fn sortTestSyms : Array String -> Int -> MutableArray String -> Array String with { Mut }
+fn sortTestSyms xs i out =
+  if i < 0 || i >= @array.len xs then @mutableArray.toArray out
+  else
+    let _ = insertTestSymSorted out (@array.at xs i)
+    sortTestSyms xs (i + 1) out
+
+fn mkRaiseTagFn : String -> Int -> @mir.MirFn with { Mut }
+fn mkRaiseTagFn sym tag =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let msgL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy msgL (@mir.PParam 0))
+  let errL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MMakeBox errL 8 tag [msgL])
+  let _ = @mutableArray.push out (@mir.MRaise errL)
+  let uL = pushUnit nextL out
+  @mir.MirFn { symbol = sym, paramCount = 1, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = uL, simdLocalTys = [] }
+
+fn mkMutSkipFn : Unit -> @mir.MirFn with { Mut }
+fn mkMutSkipFn () =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let msgL = pushStr nextL out "fail-fast skipped"
+  let errL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MMakeBox errL 8 (mutSkipErrorTag ()) [msgL])
+  let _ = @mutableArray.push out (@mir.MRaise errL)
+  let uL = pushUnit nextL out
+  @mir.MirFn { symbol = "__tky_mut_skip", paramCount = 0, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = uL, simdLocalTys = [] }
+
+fn mkMutCheckFn : Int -> @mir.MirFn with { Mut }
+fn mkMutCheckFn capSlot =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let siteL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy siteL (@mir.PParam 0))
+  let hasL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCapGetOp hasL capSlot (capOpIsProvided ()) "")
+  let thenB = @mutableArray.new ()
+  let activeL = allocL nextL
+  let _ = @mutableArray.push thenB (@mir.MCapGetOp activeL capSlot 0 "")
+  let zeroL = pushInt nextL thenB 0
+  let isBase = allocL nextL
+  let _ = @mutableArray.push thenB (@mir.MBinary isBase @syntax.OpEq activeL zeroL)
+  let baseB = @mutableArray.new ()
+  let reachL = allocL nextL
+  let _ = @mutableArray.push baseB (@mir.MCapGetOp reachL capSlot 3 "")
+  let rLenL = allocL nextL
+  let _ = @mutableArray.push baseB (@mir.MCallBuiltin rLenL "mutableArray.len" [reachL] "")
+  let ge0 = allocL nextL
+  let _ = @mutableArray.push baseB (@mir.MBinary ge0 @syntax.OpGe siteL zeroL)
+  let geThen = @mutableArray.new ()
+  let ltLen = allocL nextL
+  let _ = @mutableArray.push geThen (@mir.MBinary ltLen @syntax.OpLt siteL rLenL)
+  let inBThen = @mutableArray.new ()
+  let oneL = pushInt nextL inBThen 1
+  let setDst = allocL nextL
+  let _ = @mutableArray.push inBThen (@mir.MCallBuiltin setDst "mutableArray.setVoid" [reachL, siteL, oneL] "")
+  let ibtv = pushUnit nextL inBThen
+  let inBElse = @mutableArray.new ()
+  let ibev = pushUnit nextL inBElse
+  let gtv = allocL nextL
+  let _ = @mutableArray.push geThen (@mir.MIf ltLen (@mutableArray.toArray inBThen) (@mutableArray.toArray inBElse) gtv ibtv ibev)
+  let geElse = @mutableArray.new ()
+  let gev = pushUnit nextL geElse
+  let geDst = allocL nextL
+  let _ = @mutableArray.push baseB (@mir.MIf ge0 (@mutableArray.toArray geThen) (@mutableArray.toArray geElse) geDst gtv gev)
+  let baseRet = pushBool nextL baseB false
+  let mutB = @mutableArray.new ()
+  let eqL = allocL nextL
+  let _ = @mutableArray.push mutB (@mir.MBinary eqL @syntax.OpEq activeL siteL)
+  let thenRet = allocL nextL
+  let _ = @mutableArray.push thenB (@mir.MIf isBase (@mutableArray.toArray baseB) (@mutableArray.toArray mutB) thenRet baseRet eqL)
+  let elseB = @mutableArray.new ()
+  let elseRet = pushBool nextL elseB false
+  let dst = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf hasL (@mutableArray.toArray thenB) (@mutableArray.toArray elseB) dst thenRet elseRet)
+  @mir.MirFn { symbol = "__tky_mut_check", paramCount = 1, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = dst, simdLocalTys = [] }
+
+fn mkMutStepFn : Int -> @mir.MirFn with { Mut }
+fn mkMutStepFn capSlot =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let hasL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCapGetOp hasL capSlot (capOpIsProvided ()) "")
+  let thenB = @mutableArray.new ()
+  let cancelRef = allocL nextL
+  let _ = @mutableArray.push thenB (@mir.MCapGetOp cancelRef capSlot 4 "")
+  let cancVal = allocL nextL
+  let _ = @mutableArray.push thenB (@mir.MCallBuiltin cancVal "ref.get" [cancelRef] "")
+  let zeroL = pushInt nextL thenB 0
+  let isCanc = allocL nextL
+  let _ = @mutableArray.push thenB (@mir.MBinary isCanc @syntax.OpNeq cancVal zeroL)
+  let skipB = @mutableArray.new ()
+  let skL = allocL nextL
+  let _ = @mutableArray.push skipB (@mir.MCallDirect skL "__tky_mut_skip" [] "")
+  let skv = pushUnit nextL skipB
+  let contB = @mutableArray.new ()
+  let fuelRef = allocL nextL
+  let _ = @mutableArray.push contB (@mir.MCapGetOp fuelRef capSlot 2 "")
+  let remL = allocL nextL
+  let _ = @mutableArray.push contB (@mir.MCallBuiltin remL "ref.get" [fuelRef] "")
+  let expired = allocL nextL
+  let _ = @mutableArray.push contB (@mir.MBinary expired @syntax.OpLe remL zeroL)
+  let toB = @mutableArray.new ()
+  let toMsg = pushStr nextL toB "step limit exceeded"
+  let toCall = allocL nextL
+  let _ = @mutableArray.push toB (@mir.MCallDirect toCall "__tky_mut_timeout" [toMsg] "")
+  let tov = pushUnit nextL toB
+  let decB = @mutableArray.new ()
+  let oneL = pushInt nextL decB 1
+  let nextRem = allocL nextL
+  let _ = @mutableArray.push decB (@mir.MBinary nextRem @syntax.OpSub remL oneL)
+  let setL = allocL nextL
+  let _ = @mutableArray.push decB (@mir.MCallBuiltin setL "ref.set" [fuelRef, nextRem] "")
+  let dv = pushUnit nextL decB
+  let cv = allocL nextL
+  let _ = @mutableArray.push contB (@mir.MIf expired (@mutableArray.toArray toB) (@mutableArray.toArray decB) cv tov dv)
+  let tv = allocL nextL
+  let _ = @mutableArray.push thenB (@mir.MIf isCanc (@mutableArray.toArray skipB) (@mutableArray.toArray contB) tv skv cv)
+  let elseB = @mutableArray.new ()
+  let ev = pushUnit nextL elseB
+  let dst = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf hasL (@mutableArray.toArray thenB) (@mutableArray.toArray elseB) dst tv ev)
+  @mir.MirFn { symbol = "__tky_mut_step", paramCount = 0, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = dst, simdLocalTys = [] }
+
+fn mkMutEnterFn : Int -> Int -> @mir.MirFn with { Mut }
+fn mkMutEnterFn capSlot maxDepth =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let hasL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCapGetOp hasL capSlot (capOpIsProvided ()) "")
+  let thenB = @mutableArray.new ()
+  let depthRef = allocL nextL
+  let _ = @mutableArray.push thenB (@mir.MCapGetOp depthRef capSlot 1 "")
+  let dL = allocL nextL
+  let _ = @mutableArray.push thenB (@mir.MCallBuiltin dL "ref.inc" [depthRef] "")
+  let limL = pushInt nextL thenB maxDepth
+  let over = allocL nextL
+  let _ = @mutableArray.push thenB (@mir.MBinary over @syntax.OpGt dL limL)
+  let killB = @mutableArray.new ()
+  let oneL = pushInt nextL killB 1
+  let dBack = allocL nextL
+  let _ = @mutableArray.push killB (@mir.MBinary dBack @syntax.OpSub dL oneL)
+  let setL = allocL nextL
+  let _ = @mutableArray.push killB (@mir.MCallBuiltin setL "ref.set" [depthRef, dBack] "")
+  let _ = pushCallKill nextL killB "recursion depth limit exceeded"
+  let kv = pushUnit nextL killB
+  let okB = @mutableArray.new ()
+  let okv = pushUnit nextL okB
+  let tv = allocL nextL
+  let _ = @mutableArray.push thenB (@mir.MIf over (@mutableArray.toArray killB) (@mutableArray.toArray okB) tv kv okv)
+  let elseB = @mutableArray.new ()
+  let ev = pushUnit nextL elseB
+  let dst = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf hasL (@mutableArray.toArray thenB) (@mutableArray.toArray elseB) dst tv ev)
+  @mir.MirFn { symbol = "__tky_mut_enter", paramCount = 0, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = dst, simdLocalTys = [] }
+
+fn mkMutLeaveFn : Int -> @mir.MirFn with { Mut }
+fn mkMutLeaveFn capSlot =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let hasL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCapGetOp hasL capSlot (capOpIsProvided ()) "")
+  let thenB = @mutableArray.new ()
+  let depthRef = allocL nextL
+  let _ = @mutableArray.push thenB (@mir.MCapGetOp depthRef capSlot 1 "")
+  let dL = allocL nextL
+  let _ = @mutableArray.push thenB (@mir.MCallBuiltin dL "ref.get" [depthRef] "")
+  let zeroL = pushInt nextL thenB 0
+  let gt0 = allocL nextL
+  let _ = @mutableArray.push thenB (@mir.MBinary gt0 @syntax.OpGt dL zeroL)
+  let decB = @mutableArray.new ()
+  let oneL = pushInt nextL decB 1
+  let dBack = allocL nextL
+  let _ = @mutableArray.push decB (@mir.MBinary dBack @syntax.OpSub dL oneL)
+  let setL = allocL nextL
+  let _ = @mutableArray.push decB (@mir.MCallBuiltin setL "ref.set" [depthRef, dBack] "")
+  let dv = pushUnit nextL decB
+  let okB = @mutableArray.new ()
+  let okv = pushUnit nextL okB
+  let tv = allocL nextL
+  let _ = @mutableArray.push thenB (@mir.MIf gt0 (@mutableArray.toArray decB) (@mutableArray.toArray okB) tv dv okv)
+  let elseB = @mutableArray.new ()
+  let ev = pushUnit nextL elseB
+  let dst = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf hasL (@mutableArray.toArray thenB) (@mutableArray.toArray elseB) dst tv ev)
+  @mir.MirFn { symbol = "__tky_mut_leave", paramCount = 0, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = dst, simdLocalTys = [] }
+
+fn emitTestCallsLoop : Ref -> Array String -> Int -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn emitTestCallsLoop nextL testSyms i out =
+  if i < 0 || i >= @array.len testSyms then ()
+  else
+    let dst = allocL nextL
+    let _ = @mutableArray.push out (@mir.MCallDirect dst (@array.at testSyms i) [] "")
+    let _ = @mutableArray.push out (@mir.MRelease dst)
+    emitTestCallsLoop nextL testSyms (i + 1) out
+
+fn mkRunAllTestsFn : Array String -> @mir.MirFn with { Mut }
+fn mkRunAllTestsFn testSyms =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let _ = emitTestCallsLoop nextL testSyms 0 out
+  let uL = pushUnit nextL out
+  @mir.MirFn { symbol = "__tky_mut_run_all_tests", paramCount = 0, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = uL, simdLocalTys = [] }
+
+fn mkRunTestsClos : Unit -> @mir.MirClosureFn with { Mut }
+fn mkRunTestsClos () =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let _ = @mutableArray.push out @mir.MSafepoint
+  let dst = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallDirect dst "__tky_mut_run_all_tests" [] "")
+  @mir.MirClosureFn { symbol = "__tky_mut_run_tests_clos", captureCount = 0, paramCount = 1, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = dst, simdLocalTys = [] }
+
+fn mkTimedClos : Unit -> @mir.MirClosureFn with { Mut }
+fn mkTimedClos () =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let _ = @mutableArray.push out @mir.MSafepoint
+  let toMs = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy toMs (@mir.PCapture 0))
+  let tClos = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy tClos (@mir.PCapture 1))
+  let zeroL = pushInt nextL out 0
+  let hasTo = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary hasTo @syntax.OpGt toMs zeroL)
+  let thenB = @mutableArray.new ()
+  let tv = allocL nextL
+  let _ = @mutableArray.push thenB (@mir.MCallBuiltin tv "clock.timeout" [toMs, tClos] "")
+  let elseB = @mutableArray.new ()
+  let uArg = pushUnit nextL elseB
+  let ev = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MCallClosure ev tClos [uArg] "")
+  let dst = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf hasTo (@mutableArray.toArray thenB) (@mutableArray.toArray elseB) dst tv ev)
+  @mir.MirClosureFn { symbol = "__tky_mut_timed_clos", captureCount = 2, paramCount = 1, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = dst, simdLocalTys = [] }
+
+fn mkStatusBox : Ref -> MutableArray @mir.MirStmt -> Int -> Int -> Int with { Mut }
+fn mkStatusBox nextL out code detailL =
+  let cL = pushInt nextL out code
+  let bL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MMakeBox bL 2 0 [cL, detailL])
+  bL
+
+fn mkEvalOneFn : Int -> @mir.MirFn with { Mut }
+fn mkEvalOneFn capSlot =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let mutId = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy mutId (@mir.PParam 0))
+  let timeoutMs = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy timeoutMs (@mir.PParam 1))
+  let stepBudget = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy stepBudget (@mir.PParam 2))
+  let reachObj = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy reachObj (@mir.PParam 3))
+  let cancelRef = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy cancelRef (@mir.PParam 4))
+  let t0 = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin t0 "clock.nowMs" [] "")
+  let zeroL = pushInt nextL out 0
+  let depthRef = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin depthRef "ref.new" [zeroL] "")
+  let fuelRef = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin fuelRef "ref.new" [stepBudget] "")
+  let vt = allocL nextL
+  let _ = @mutableArray.push out (@mir.MMakeBox vt 2 0 [mutId, depthRef, fuelRef, reachObj, cancelRef])
+  let lay = allocL nextL
+  let _ = @mutableArray.push out (@mir.MMakeLayerSingle lay capSlot vt)
+  let testsClos = allocL nextL
+  let _ = @mutableArray.push out (@mir.MMakeClosure testsClos "__tky_mut_run_tests_clos" [])
+  let timedClos = allocL nextL
+  let _ = @mutableArray.push out (@mir.MMakeClosure timedClos "__tky_mut_timed_clos" [timeoutMs, testsClos])
+  let tryB = @mutableArray.new ()
+  let runDst = allocL nextL
+  let _ = @mutableArray.push tryB (@mir.MCallBuiltin runDst "layer.provide" [lay, timedClos] "")
+  let emptyS = pushStr nextL tryB ""
+  let tryBox = mkStatusBox nextL tryB 0 emptyS
+  let errL = allocL nextL
+  let killMsg = allocL nextL
+  let killBody = @mutableArray.new ()
+  let killBox = mkStatusBox nextL killBody 1 killMsg
+  let toMsg = allocL nextL
+  let toBody = @mutableArray.new ()
+  let toBox = mkStatusBox nextL toBody 2 toMsg
+  let ftBody = @mutableArray.new ()
+  let ftMsg = pushStr nextL ftBody "fiber timeout"
+  let ftBox = mkStatusBox nextL ftBody 2 ftMsg
+  let skBody = @mutableArray.new ()
+  let skMsg = pushStr nextL skBody ""
+  let skBox = mkStatusBox nextL skBody 3 skMsg
+  let otherBody = @mutableArray.new ()
+  let otherMsg = pushStr nextL otherBody "uncaught runtime error"
+  let otherBox = mkStatusBox nextL otherBody 1 otherMsg
+  let arms = [
+    @mir.MirCatchArm { hasTag = true, errorTag = mutKillErrorTag (), hasErrBind = false, errBind = -1, fieldBinds = [@mir.MirFieldBind { fieldIdx = 0, local = killMsg }], body = @mutableArray.toArray killBody, resultVal = killBox },
+    @mir.MirCatchArm { hasTag = true, errorTag = mutTimeoutErrorTag (), hasErrBind = false, errBind = -1, fieldBinds = [@mir.MirFieldBind { fieldIdx = 0, local = toMsg }], body = @mutableArray.toArray toBody, resultVal = toBox },
+    @mir.MirCatchArm { hasTag = true, errorTag = builtinTimeoutErrorTag (), hasErrBind = false, errBind = -1, fieldBinds = [], body = @mutableArray.toArray ftBody, resultVal = ftBox },
+    @mir.MirCatchArm { hasTag = true, errorTag = mutSkipErrorTag (), hasErrBind = false, errBind = -1, fieldBinds = [], body = @mutableArray.toArray skBody, resultVal = skBox },
+    @mir.MirCatchArm { hasTag = false, errorTag = 0, hasErrBind = false, errBind = -1, fieldBinds = [], body = @mutableArray.toArray otherBody, resultVal = otherBox }
+  ]
+  let stPair = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCatch (@mutableArray.toArray tryB) tryBox errL arms stPair)
+  let t1 = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin t1 "clock.nowMs" [] "")
+  let durRaw = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary durRaw @syntax.OpSub t1 t0)
+  let durNeg = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary durNeg @syntax.OpLt durRaw zeroL)
+  let dtB = @mutableArray.new ()
+  let dtV = pushInt nextL dtB 0
+  let deB = @mutableArray.new ()
+  let deV = allocL nextL
+  let _ = @mutableArray.push deB (@mir.MAssignCopy deV (@mir.PLocal durRaw))
+  let dur = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf durNeg (@mutableArray.toArray dtB) (@mutableArray.toArray deB) dur dtV deV)
+  let remF = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin remF "ref.get" [fuelRef] "")
+  let usedRaw = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary usedRaw @syntax.OpSub stepBudget remF)
+  let usedNeg = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary usedNeg @syntax.OpLt usedRaw zeroL)
+  let utB = @mutableArray.new ()
+  let utV = pushInt nextL utB 0
+  let ueB = @mutableArray.new ()
+  let ueV = allocL nextL
+  let _ = @mutableArray.push ueB (@mir.MAssignCopy ueV (@mir.PLocal usedRaw))
+  let used = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf usedNeg (@mutableArray.toArray utB) (@mutableArray.toArray ueB) used utV ueV)
+  let stCode = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBoxGet stCode stPair 0)
+  let detail = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBoxGet detail stPair 1)
+  let res = allocL nextL
+  let _ = @mutableArray.push out (@mir.MMakeBox res 2 0 [mutId, stCode, dur, detail, used])
+  @mir.MirFn { symbol = "__tky_mut_eval_one", paramCount = 5, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = res, simdLocalTys = [] }
+
+fn mkFillZerosFn : Unit -> @mir.MirFn with { Mut }
+fn mkFillZerosFn () =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let arr = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy arr (@mir.PParam 0))
+  let idx = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy idx (@mir.PParam 1))
+  let total = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy total (@mir.PParam 2))
+  let done = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary done @syntax.OpGe idx total)
+  let thenB = @mutableArray.new ()
+  let tv = pushUnit nextL thenB
+  let elseB = @mutableArray.new ()
+  let zL = pushInt nextL elseB 0
+  let pL = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MCallBuiltin pL "mutableArray.push" [arr, zL] "")
+  let oneL = pushInt nextL elseB 1
+  let nextI = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MBinary nextI @syntax.OpAdd idx oneL)
+  let ev = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MCallDirect ev "__tky_mut_fill_zeros" [arr, nextI, total] "")
+  let dst = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf done (@mutableArray.toArray thenB) (@mutableArray.toArray elseB) dst tv ev)
+  @mir.MirFn { symbol = "__tky_mut_fill_zeros", paramCount = 3, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = dst, simdLocalTys = [] }
+
+fn mkPartitionFn : Unit -> @mir.MirFn with { Mut }
+fn mkPartitionFn () =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let idL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy idL (@mir.PParam 0))
+  let total = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy total (@mir.PParam 1))
+  let reachArr = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy reachArr (@mir.PParam 2))
+  let reachedOut = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy reachedOut (@mir.PParam 3))
+  let unreachedOut = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy unreachedOut (@mir.PParam 4))
+  let failFast = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy failFast (@mir.PParam 5))
+  let firstUnrRef = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy firstUnrRef (@mir.PParam 6))
+  let done = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary done @syntax.OpGt idL total)
+  let thenB = @mutableArray.new ()
+  let tv = pushUnit nextL thenB
+  let elseB = @mutableArray.new ()
+  let zeroL = pushInt nextL elseB 0
+  let hit = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MCallBuiltin hit "mutableArray.getOr" [reachArr, idL, zeroL] "")
+  let isUnr = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MBinary isUnr @syntax.OpEq hit zeroL)
+  let unrB = @mutableArray.new ()
+  let isFf = allocL nextL
+  let _ = @mutableArray.push unrB (@mir.MBinary isFf @syntax.OpNeq failFast zeroL)
+  let ffB = @mutableArray.new ()
+  let curFirst = allocL nextL
+  let _ = @mutableArray.push ffB (@mir.MCallBuiltin curFirst "ref.get" [firstUnrRef] "")
+  let noFirst = allocL nextL
+  let _ = @mutableArray.push ffB (@mir.MBinary noFirst @syntax.OpEq curFirst zeroL)
+  let setFirstB = @mutableArray.new ()
+  let sfDst = allocL nextL
+  let _ = @mutableArray.push setFirstB (@mir.MCallBuiltin sfDst "ref.set" [firstUnrRef, idL] "")
+  let sfv = pushUnit nextL setFirstB
+  let noSetB = @mutableArray.new ()
+  let nsv = pushUnit nextL noSetB
+  let ffv = allocL nextL
+  let _ = @mutableArray.push ffB (@mir.MIf noFirst (@mutableArray.toArray setFirstB) (@mutableArray.toArray noSetB) ffv sfv nsv)
+  let noFfB = @mutableArray.new ()
+  let msg = pushStr nextL noFfB "unreached-fast-skip"
+  let skipRec = allocL nextL
+  let _ = @mutableArray.push noFfB (@mir.MMakeBox skipRec 2 0 [idL, zeroL, zeroL, msg, zeroL])
+  let puL = allocL nextL
+  let _ = @mutableArray.push noFfB (@mir.MCallBuiltin puL "mutableArray.push" [unreachedOut, skipRec] "")
+  let nfv = pushUnit nextL noFfB
+  let uv = allocL nextL
+  let _ = @mutableArray.push unrB (@mir.MIf isFf (@mutableArray.toArray ffB) (@mutableArray.toArray noFfB) uv ffv nfv)
+  let rchB = @mutableArray.new ()
+  let isFf2 = allocL nextL
+  let _ = @mutableArray.push rchB (@mir.MBinary isFf2 @syntax.OpEq failFast zeroL)
+  let prB1 = @mutableArray.new ()
+  let pr1 = allocL nextL
+  let _ = @mutableArray.push prB1 (@mir.MCallBuiltin pr1 "mutableArray.push" [reachedOut, idL] "")
+  let pr1v = pushUnit nextL prB1
+  let noRch = @mutableArray.new ()
+  let curFirst2 = allocL nextL
+  let _ = @mutableArray.push noRch (@mir.MCallBuiltin curFirst2 "ref.get" [firstUnrRef] "")
+  let allowRch = allocL nextL
+  let _ = @mutableArray.push noRch (@mir.MBinary allowRch @syntax.OpEq curFirst2 zeroL)
+  let prB2 = @mutableArray.new ()
+  let pr2 = allocL nextL
+  let _ = @mutableArray.push prB2 (@mir.MCallBuiltin pr2 "mutableArray.push" [reachedOut, idL] "")
+  let pr2v = pushUnit nextL prB2
+  let skipRch = @mutableArray.new ()
+  let srv = pushUnit nextL skipRch
+  let nrVal = allocL nextL
+  let _ = @mutableArray.push noRch (@mir.MIf allowRch (@mutableArray.toArray prB2) (@mutableArray.toArray skipRch) nrVal pr2v srv)
+  let rv = allocL nextL
+  let _ = @mutableArray.push rchB (@mir.MIf isFf2 (@mutableArray.toArray prB1) (@mutableArray.toArray noRch) rv pr1v nrVal)
+  let stepD = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MIf isUnr (@mutableArray.toArray unrB) (@mutableArray.toArray rchB) stepD uv rv)
+  let oneL = pushInt nextL elseB 1
+  let nextId = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MBinary nextId @syntax.OpAdd idL oneL)
+  let ev = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MCallDirect ev "__tky_mut_partition" [nextId, total, reachArr, reachedOut, unreachedOut, failFast, firstUnrRef] "")
+  let dst = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf done (@mutableArray.toArray thenB) (@mutableArray.toArray elseB) dst tv ev)
+  @mir.MirFn { symbol = "__tky_mut_partition", paramCount = 7, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = dst, simdLocalTys = [] }
+
+fn mkWorkerLoopFn : Unit -> @mir.MirFn with { Mut }
+fn mkWorkerLoopFn () =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let reachedIds = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy reachedIds (@mir.PParam 0))
+  let cursorRef = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy cursorRef (@mir.PParam 1))
+  let cancelRef = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy cancelRef (@mir.PParam 2))
+  let failFast = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy failFast (@mir.PParam 3))
+  let timeoutMs = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy timeoutMs (@mir.PParam 4))
+  let stepBudget = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy stepBudget (@mir.PParam 5))
+  let outArr = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy outArr (@mir.PParam 6))
+  let zeroL = pushInt nextL out 0
+  let ffOn = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary ffOn @syntax.OpNeq failFast zeroL)
+  let cancVal = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin cancVal "ref.get" [cancelRef] "")
+  let isCanc = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary isCanc @syntax.OpNeq cancVal zeroL)
+  let stopThen = @mutableArray.new ()
+  let stv = allocL nextL
+  let _ = @mutableArray.push stopThen (@mir.MAssignCopy stv (@mir.PLocal isCanc))
+  let stopElse = @mutableArray.new ()
+  let sev = pushBool nextL stopElse false
+  let shouldStop = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf ffOn (@mutableArray.toArray stopThen) (@mutableArray.toArray stopElse) shouldStop stv sev)
+  let retStop = @mutableArray.new ()
+  let rsVal = allocL nextL
+  let _ = @mutableArray.push retStop (@mir.MAssignCopy rsVal (@mir.PLocal outArr))
+  let workB = @mutableArray.new ()
+  let oneL = pushInt nextL workB 1
+  let rawIdx = allocL nextL
+  let _ = @mutableArray.push workB (@mir.MCallBuiltin rawIdx "ref.inc" [cursorRef] "")
+  let idx = allocL nextL
+  let _ = @mutableArray.push workB (@mir.MBinary idx @syntax.OpSub rawIdx oneL)
+  let total = allocL nextL
+  let _ = @mutableArray.push workB (@mir.MCallBuiltin total "array.len" [reachedIds] "")
+  let atEnd = allocL nextL
+  let _ = @mutableArray.push workB (@mir.MBinary atEnd @syntax.OpGe idx total)
+  let endB = @mutableArray.new ()
+  let endVal = allocL nextL
+  let _ = @mutableArray.push endB (@mir.MAssignCopy endVal (@mir.PLocal outArr))
+  let evalB = @mutableArray.new ()
+  let mutId = allocL nextL
+  let _ = @mutableArray.push evalB (@mir.MCallBuiltin mutId "array.getOr" [reachedIds, idx, zeroL] "")
+  let unitL = pushUnit nextL evalB
+  let res = allocL nextL
+  let _ = @mutableArray.push evalB (@mir.MCallDirect res "__tky_mut_eval_one" [mutId, timeoutMs, stepBudget, unitL, cancelRef] "")
+  let stCode = allocL nextL
+  let _ = @mutableArray.push evalB (@mir.MBoxGet stCode res 1)
+  let isSurv = allocL nextL
+  let _ = @mutableArray.push evalB (@mir.MBinary isSurv @syntax.OpEq stCode zeroL)
+  let setCancB = @mutableArray.new ()
+  let sc1 = allocL nextL
+  let _ = @mutableArray.push setCancB (@mir.MCallBuiltin sc1 "ref.set" [cancelRef, oneL] "")
+  let sc1v = pushUnit nextL setCancB
+  let noCancB = @mutableArray.new ()
+  let nc1v = pushUnit nextL noCancB
+  let survFfB = @mutableArray.new ()
+  let sfd = allocL nextL
+  let _ = @mutableArray.push survFfB (@mir.MIf ffOn (@mutableArray.toArray setCancB) (@mutableArray.toArray noCancB) sfd sc1v nc1v)
+  let noSurvB = @mutableArray.new ()
+  let nsv = pushUnit nextL noSurvB
+  let scDst = allocL nextL
+  let _ = @mutableArray.push evalB (@mir.MIf isSurv (@mutableArray.toArray survFfB) (@mutableArray.toArray noSurvB) scDst sfd nsv)
+  let threeL = pushInt nextL evalB 3
+  let notSkip = allocL nextL
+  let _ = @mutableArray.push evalB (@mir.MBinary notSkip @syntax.OpNeq stCode threeL)
+  let pushB = @mutableArray.new ()
+  let pDst = allocL nextL
+  let _ = @mutableArray.push pushB (@mir.MCallBuiltin pDst "mutableArray.push" [outArr, res] "")
+  let pbv = pushUnit nextL pushB
+  let skPushB = @mutableArray.new ()
+  let spv = pushUnit nextL skPushB
+  let puRes = allocL nextL
+  let _ = @mutableArray.push evalB (@mir.MIf notSkip (@mutableArray.toArray pushB) (@mutableArray.toArray skPushB) puRes pbv spv)
+  let evalRet = allocL nextL
+  let _ = @mutableArray.push evalB (@mir.MCallDirect evalRet "__tky_mut_worker_loop" [reachedIds, cursorRef, cancelRef, failFast, timeoutMs, stepBudget, outArr] "")
+  let workRet = allocL nextL
+  let _ = @mutableArray.push workB (@mir.MIf atEnd (@mutableArray.toArray endB) (@mutableArray.toArray evalB) workRet endVal evalRet)
+  let dst = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf shouldStop (@mutableArray.toArray retStop) (@mutableArray.toArray workB) dst rsVal workRet)
+  @mir.MirFn { symbol = "__tky_mut_worker_loop", paramCount = 7, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = dst, simdLocalTys = [] }
+
+fn mkWorkerClos : Unit -> @mir.MirClosureFn with { Mut }
+fn mkWorkerClos () =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let _ = @mutableArray.push out @mir.MSafepoint
+  let reachedIds = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy reachedIds (@mir.PCapture 0))
+  let cursorRef = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy cursorRef (@mir.PCapture 1))
+  let cancelRef = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy cancelRef (@mir.PCapture 2))
+  let failFast = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy failFast (@mir.PCapture 3))
+  let timeoutMs = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy timeoutMs (@mir.PCapture 4))
+  let stepBudget = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy stepBudget (@mir.PCapture 5))
+  let outArr = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin outArr "mutableArray.new" [] "")
+  let filled = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallDirect filled "__tky_mut_worker_loop" [reachedIds, cursorRef, cancelRef, failFast, timeoutMs, stepBudget, outArr] "")
+  let resArr = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin resArr "mutableArray.toArray" [filled] "")
+  @mir.MirClosureFn { symbol = "__tky_mut_worker_clos", captureCount = 6, paramCount = 1, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = resArr, simdLocalTys = [] }
+
+fn mkPrintOneFn : Unit -> @mir.MirFn with { Mut }
+fn mkPrintOneFn () =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let res = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy res (@mir.PParam 0))
+  let idL = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBoxGet idL res 0)
+  let stCode = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBoxGet stCode res 1)
+  let dur = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBoxGet dur res 2)
+  let detail = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBoxGet detail res 3)
+  let zeroL = pushInt nextL out 0
+  let oneL = pushInt nextL out 1
+  let isS = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary isS @syntax.OpEq stCode zeroL)
+  let sB = @mutableArray.new ()
+  let sStr = pushStr nextL sB "S"
+  let notSB = @mutableArray.new ()
+  let isK = allocL nextL
+  let _ = @mutableArray.push notSB (@mir.MBinary isK @syntax.OpEq stCode oneL)
+  let kB = @mutableArray.new ()
+  let kStr = pushStr nextL kB "K"
+  let tB = @mutableArray.new ()
+  let tStr = pushStr nextL tB "T"
+  let ktStr = allocL nextL
+  let _ = @mutableArray.push notSB (@mir.MIf isK (@mutableArray.toArray kB) (@mutableArray.toArray tB) ktStr kStr tStr)
+  let codeStr = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf isS (@mutableArray.toArray sB) (@mutableArray.toArray notSB) codeStr sStr ktStr)
+  let idStr = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin idStr "int.toString" [idL] "")
+  let durStr = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin durStr "int.toString" [dur] "")
+  let pfx = pushStr nextL out "@@TKY_MUT_OUTCOME@@\t"
+  let tab = pushStr nextL out "\t"
+  let s1 = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin s1 "str.concat" [pfx, idStr] "")
+  let s2 = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin s2 "str.concat" [s1, tab] "")
+  let s3 = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin s3 "str.concat" [s2, codeStr] "")
+  let s4 = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin s4 "str.concat" [s3, tab] "")
+  let s5 = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin s5 "str.concat" [s4, durStr] "")
+  let s6 = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin s6 "str.concat" [s5, tab] "")
+  let line = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin line "str.concat" [s6, detail] "")
+  let pr = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin pr "io.println" [line] "")
+  @mir.MirFn { symbol = "__tky_mut_print_one", paramCount = 1, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = pr, simdLocalTys = [] }
+
+fn mkPrintArrFn : Unit -> @mir.MirFn with { Mut }
+fn mkPrintArrFn () =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let arr = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy arr (@mir.PParam 0))
+  let idx = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy idx (@mir.PParam 1))
+  let n = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin n "array.len" [arr] "")
+  let done = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary done @syntax.OpGe idx n)
+  let thenB = @mutableArray.new ()
+  let tv = pushUnit nextL thenB
+  let elseB = @mutableArray.new ()
+  let item = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MCallBuiltin item "array.unsafeGet" [arr, idx] "")
+  let pL = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MCallDirect pL "__tky_mut_print_one" [item] "")
+  let oneL = pushInt nextL elseB 1
+  let nextI = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MBinary nextI @syntax.OpAdd idx oneL)
+  let ev = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MCallDirect ev "__tky_mut_print_arr" [arr, nextI] "")
+  let dst = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf done (@mutableArray.toArray thenB) (@mutableArray.toArray elseB) dst tv ev)
+  @mir.MirFn { symbol = "__tky_mut_print_arr", paramCount = 2, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = dst, simdLocalTys = [] }
+
+fn mkPrintBucketsFn : Unit -> @mir.MirFn with { Mut }
+fn mkPrintBucketsFn () =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let buckets = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy buckets (@mir.PParam 0))
+  let bi = allocL nextL
+  let _ = @mutableArray.push out (@mir.MAssignCopy bi (@mir.PParam 1))
+  let n = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin n "array.len" [buckets] "")
+  let done = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary done @syntax.OpGe bi n)
+  let thenB = @mutableArray.new ()
+  let tv = pushUnit nextL thenB
+  let elseB = @mutableArray.new ()
+  let bucket = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MCallBuiltin bucket "array.unsafeGet" [buckets, bi] "")
+  let zeroL = pushInt nextL elseB 0
+  let pL = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MCallDirect pL "__tky_mut_print_arr" [bucket, zeroL] "")
+  let oneL = pushInt nextL elseB 1
+  let nextBi = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MBinary nextBi @syntax.OpAdd bi oneL)
+  let ev = allocL nextL
+  let _ = @mutableArray.push elseB (@mir.MCallDirect ev "__tky_mut_print_buckets" [buckets, nextBi] "")
+  let dst = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf done (@mutableArray.toArray thenB) (@mutableArray.toArray elseB) dst tv ev)
+  @mir.MirFn { symbol = "__tky_mut_print_buckets", paramCount = 2, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = dst, simdLocalTys = [] }
+
+fn mkMutateEntryFn : Int -> MutationConfig -> @mir.MirFn with { Mut }
+fn mkMutateEntryFn mutantCount cfg =
+  let nextL = @ref.new 0
+  let out = @mutableArray.new ()
+  let zeroL = pushInt nextL out 0
+  let oneL = pushInt nextL out 1
+  let nMut = pushInt nextL out mutantCount
+  let nPlus1 = pushInt nextL out (mutantCount + 1)
+  let timeoutMs = pushInt nextL out cfg.timeoutMs
+  let failFast = pushInt nextL out (if cfg.failFast then 1 else 0)
+  let minBudget = pushInt nextL out (if cfg.minStepBudget <= 0 then 200000 else cfg.minStepBudget)
+  let baseBudget = pushInt nextL out 10000000
+  let reachArr = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin reachArr "mutableArray.new" [] "")
+  let fzDst = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallDirect fzDst "__tky_mut_fill_zeros" [reachArr, zeroL, nPlus1] "")
+  let baseCancel = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallBuiltin baseCancel "ref.new" [zeroL] "")
+  let baseRes = allocL nextL
+  let _ = @mutableArray.push out (@mir.MCallDirect baseRes "__tky_mut_eval_one" [zeroL, timeoutMs, baseBudget, reachArr, baseCancel] "")
+  let baseSt = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBoxGet baseSt baseRes 1)
+  let baseFailed = allocL nextL
+  let _ = @mutableArray.push out (@mir.MBinary baseFailed @syntax.OpNeq baseSt zeroL)
+  let failB = @mutableArray.new ()
+  let failDetail = allocL nextL
+  let _ = @mutableArray.push failB (@mir.MBoxGet failDetail baseRes 3)
+  let failPfx = pushStr nextL failB "@@TKY_MUT_BASELINE_FAIL@@\t"
+  let failLine = allocL nextL
+  let _ = @mutableArray.push failB (@mir.MCallBuiltin failLine "str.concat" [failPfx, failDetail] "")
+  let failPr = allocL nextL
+  let _ = @mutableArray.push failB (@mir.MCallBuiltin failPr "io.println" [failLine] "")
+  let fv = pushUnit nextL failB
+  let runB = @mutableArray.new ()
+  let baseSteps = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MBoxGet baseSteps baseRes 4)
+  let tenL = pushInt nextL runB 10
+  let scaled = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MBinary scaled @syntax.OpMul baseSteps tenL)
+  let useScaled = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MBinary useScaled @syntax.OpGt scaled minBudget)
+  let bsT = @mutableArray.new ()
+  let bsTv = allocL nextL
+  let _ = @mutableArray.push bsT (@mir.MAssignCopy bsTv (@mir.PLocal scaled))
+  let bsE = @mutableArray.new ()
+  let bsEv = allocL nextL
+  let _ = @mutableArray.push bsE (@mir.MAssignCopy bsEv (@mir.PLocal minBudget))
+  let stepBudget = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MIf useScaled (@mutableArray.toArray bsT) (@mutableArray.toArray bsE) stepBudget bsTv bsEv)
+  let reachedMut = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MCallBuiltin reachedMut "mutableArray.new" [] "")
+  let unreachedMut = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MCallBuiltin unreachedMut "mutableArray.new" [] "")
+  let firstUnrRef = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MCallBuiltin firstUnrRef "ref.new" [zeroL] "")
+  let partDst = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MCallDirect partDst "__tky_mut_partition" [oneL, nMut, reachArr, reachedMut, unreachedMut, failFast, firstUnrRef] "")
+  let reachedIds = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MCallBuiltin reachedIds "mutableArray.toArray" [reachedMut] "")
+  let reachedCount = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MCallBuiltin reachedCount "array.len" [reachedIds] "")
+  let cancelRef = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MCallBuiltin cancelRef "ref.new" [zeroL] "")
+  let hasReached = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MBinary hasReached @syntax.OpGt reachedCount zeroL)
+  let parB = @mutableArray.new ()
+  let rawJobs = allocL nextL
+  let _ = @mutableArray.push parB (@mir.MCallBuiltin rawJobs "sys.jobs" [] "")
+  let jPos = allocL nextL
+  let _ = @mutableArray.push parB (@mir.MBinary jPos @syntax.OpGt rawJobs zeroL)
+  let jT = @mutableArray.new ()
+  let jTv = allocL nextL
+  let _ = @mutableArray.push jT (@mir.MAssignCopy jTv (@mir.PLocal rawJobs))
+  let jE = @mutableArray.new ()
+  let jEv = pushInt nextL jE 1
+  let jobs = allocL nextL
+  let _ = @mutableArray.push parB (@mir.MIf jPos (@mutableArray.toArray jT) (@mutableArray.toArray jE) jobs jTv jEv)
+  let jLtR = allocL nextL
+  let _ = @mutableArray.push parB (@mir.MBinary jLtR @syntax.OpLt jobs reachedCount)
+  let wT = @mutableArray.new ()
+  let wTv = allocL nextL
+  let _ = @mutableArray.push wT (@mir.MAssignCopy wTv (@mir.PLocal jobs))
+  let wE = @mutableArray.new ()
+  let wEv = allocL nextL
+  let _ = @mutableArray.push wE (@mir.MAssignCopy wEv (@mir.PLocal reachedCount))
+  let workers = allocL nextL
+  let _ = @mutableArray.push parB (@mir.MIf jLtR (@mutableArray.toArray wT) (@mutableArray.toArray wE) workers wTv wEv)
+  let cursorRef = allocL nextL
+  let _ = @mutableArray.push parB (@mir.MCallBuiltin cursorRef "ref.new" [zeroL] "")
+  let wClos = allocL nextL
+  let _ = @mutableArray.push parB (@mir.MMakeClosure wClos "__tky_mut_worker_clos" [reachedIds, cursorRef, cancelRef, failFast, timeoutMs, stepBudget])
+  let buckets = allocL nextL
+  let _ = @mutableArray.push parB (@mir.MCallBuiltin buckets "array.parallelFillChunked" [oneL, workers, wClos] "")
+  let pbDst = allocL nextL
+  let _ = @mutableArray.push parB (@mir.MCallDirect pbDst "__tky_mut_print_buckets" [buckets, zeroL] "")
+  let pv = pushUnit nextL parB
+  let noParB = @mutableArray.new ()
+  let npv = pushUnit nextL noParB
+  let parRes = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MIf hasReached (@mutableArray.toArray parB) (@mutableArray.toArray noParB) parRes pv npv)
+  let cancAfter = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MCallBuiltin cancAfter "ref.get" [cancelRef] "")
+  let notCanc = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MBinary notCanc @syntax.OpEq cancAfter zeroL)
+  let ffUnr = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MCallBuiltin ffUnr "ref.get" [firstUnrRef] "")
+  let hasFfUnr = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MBinary hasFfUnr @syntax.OpGt ffUnr zeroL)
+  let ffPrintB = @mutableArray.new ()
+  let ffMsg = pushStr nextL ffPrintB "unreached-fast-skip"
+  let ffRec = allocL nextL
+  let _ = @mutableArray.push ffPrintB (@mir.MMakeBox ffRec 2 0 [ffUnr, zeroL, zeroL, ffMsg, zeroL])
+  let ffPr = allocL nextL
+  let _ = @mutableArray.push ffPrintB (@mir.MCallDirect ffPr "__tky_mut_print_one" [ffRec] "")
+  let ffpv = pushUnit nextL ffPrintB
+  let ffNoB = @mutableArray.new ()
+  let ffnv = pushUnit nextL ffNoB
+  let ffCondB = @mutableArray.new ()
+  let ffcd = allocL nextL
+  let _ = @mutableArray.push ffCondB (@mir.MIf hasFfUnr (@mutableArray.toArray ffPrintB) (@mutableArray.toArray ffNoB) ffcd ffpv ffnv)
+  let ffNoC = @mutableArray.new ()
+  let ffncv = pushUnit nextL ffNoC
+  let ffOut = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MIf notCanc (@mutableArray.toArray ffCondB) (@mutableArray.toArray ffNoC) ffOut ffcd ffncv)
+  let unrArr = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MCallBuiltin unrArr "mutableArray.toArray" [unreachedMut] "")
+  let prUnr = allocL nextL
+  let _ = @mutableArray.push runB (@mir.MCallDirect prUnr "__tky_mut_print_arr" [unrArr, zeroL] "")
+  let rv = pushUnit nextL runB
+  let dst = allocL nextL
+  let _ = @mutableArray.push out (@mir.MIf baseFailed (@mutableArray.toArray failB) (@mutableArray.toArray runB) dst fv rv)
+  @mir.MirFn { symbol = "tky_entry_tests", paramCount = 0, localsCount = @ref.get nextL, body = @mutableArray.toArray out, retLocal = dst, simdLocalTys = [] }
+
+pub fn instrumentMirForMutate : @mir.MirProgram -> MutatePlan -> MutationConfig -> @mir.MirProgram with { Mut }
+pub fn instrumentMirForMutate prog plan cfg =
+  let newFns = @mutableArray.new ()
+  let rawTestSyms = @mutableArray.new ()
+  let _ = rewriteFnsLoop prog.functions 0 plan.userPkgIds newFns rawTestSyms
+  let sortedTestSyms = sortTestSyms (@mutableArray.toArray rawTestSyms) 0 (@mutableArray.new ())
+  let newClos = @mutableArray.new ()
+  let _ = rewriteClosuresLoop prog.closures 0 plan.userPkgIds newClos
+  let _ = @mutableArray.push newFns (mkRaiseTagFn "__tky_mut_kill" (mutKillErrorTag ()))
+  let _ = @mutableArray.push newFns (mkRaiseTagFn "__tky_mut_timeout" (mutTimeoutErrorTag ()))
+  let _ = @mutableArray.push newFns (mkMutSkipFn ())
+  let _ = @mutableArray.push newFns (mkMutCheckFn plan.capSlot)
+  let _ = @mutableArray.push newFns (mkMutStepFn plan.capSlot)
+  let _ = @mutableArray.push newFns (mkMutEnterFn plan.capSlot cfg.maxRecursionDepth)
+  let _ = @mutableArray.push newFns (mkMutLeaveFn plan.capSlot)
+  let _ = @mutableArray.push newFns (mkRunAllTestsFn sortedTestSyms)
+  let _ = @mutableArray.push newFns (mkEvalOneFn plan.capSlot)
+  let _ = @mutableArray.push newFns (mkFillZerosFn ())
+  let _ = @mutableArray.push newFns (mkPartitionFn ())
+  let _ = @mutableArray.push newFns (mkWorkerLoopFn ())
+  let _ = @mutableArray.push newFns (mkPrintOneFn ())
+  let _ = @mutableArray.push newFns (mkPrintArrFn ())
+  let _ = @mutableArray.push newFns (mkPrintBucketsFn ())
+  let _ = @mutableArray.push newFns (mkMutateEntryFn (@array.len plan.mutants) cfg)
+  let _ = @mutableArray.push newClos (mkRunTestsClos ())
+  let _ = @mutableArray.push newClos (mkTimedClos ())
+  let _ = @mutableArray.push newClos (mkWorkerClos ())
+  @mir.MirProgram {
+    moduleName = prog.moduleName,
+    functions = @mutableArray.toArray newFns,
+    closures = @mutableArray.toArray newClos,
+    foreignDecls = prog.foreignDecls,
+    tsForeignDecls = prog.tsForeignDecls,
+    swiftForeignDecls = prog.swiftForeignDecls,
+    kotlinForeignDecls = prog.kotlinForeignDecls,
+    wasmForeignDecls = prog.wasmForeignDecls,
+    exports = prog.exports,
+    cSources = prog.cSources,
+    nativeLibs = prog.nativeLibs,
+    entryFn = "tky_entry_tests"
+  }
