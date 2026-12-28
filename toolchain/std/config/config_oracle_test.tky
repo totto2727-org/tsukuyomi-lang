@@ -1,0 +1,115 @@
+-- Genuine @oracle suites for std/config: layered ProviderSource precedence
+-- StateMachine vs merged Map model, plus Secret redaction non-leakage invariants.
+
+type CfgCmd =
+  | CcSetPrimary String String
+  | CcSetFallback String String
+  | CcSetNested String String
+
+fn cfgMerge : Map String String -> Map String String -> Map String String
+fn cfgMerge prim fb =
+  let ks = @map.keys prim
+  @array.fold (\acc k -> @map.set acc k (@map.getOr prim k "")) fb ks
+
+fn cfgBuildSource : Map String String -> Map String String -> Map String String -> @config.ProviderSource
+fn cfgBuildSource prim fb nest =
+  @config.layered [
+    @config.providerFromMap prim,
+    @config.nestedProvider "app" (@config.providerFromMap nest),
+    @config.providerFromMap fb
+  ]
+
+fn cfgStepModel : (Map String String, Map String String, Map String String) -> CfgCmd -> ((Map String String, Map String String, Map String String), String)
+fn cfgStepModel m cmd =
+  let (prim, fb, nest) = m
+  match cmd with
+    | CcSetPrimary k v -> ((@map.set prim k v, fb, nest), "p")
+    | CcSetFallback k v -> ((prim, @map.set fb k v, nest), "f")
+    | CcSetNested k v -> ((prim, fb, @map.set nest k v), "n")
+
+fn cfgLookupModel : (Map String String, Map String String, Map String String) -> String -> Option String
+fn cfgLookupModel m key =
+  let (prim, fb, nest) = m
+  match @map.getOpt prim key with
+    | Some v -> Some v
+    | None ->
+      match @map.getOpt nest ("app." ++ key) with
+        | Some v -> Some v
+        | None -> @map.getOpt fb key
+
+fn cfgInvariant : (Map String String, Map String String, Map String String) -> (Map String String, Map String String, Map String String) -> Bool
+fn cfgInvariant m sut =
+  let (prim, fb, nest) = sut
+  let src = cfgBuildSource prim fb nest
+  let probeKeys = ["host", "port", "mode", "app.host", "missing"]
+  let (_, ok) = @pbt.runLoop (@array.len probeKeys) (\st ->
+    let (i, acc) = st
+    if i < 0 || i >= @array.len probeKeys then (false, st)
+    else
+      let k = @array.at probeKeys i
+      if @config.lookupSourcePure src k == cfgLookupModel m k then (true, (i + 1, acc))
+      else (false, (i + 1, false))
+  ) (0, true)
+  m == sut && ok
+
+test "@oracle StateMachine: layered ProviderSource precedence matches pure fallback model" =
+  let keys = ["host", "port", "app.host"]
+  let nestKeys = ["app.host", "app.mode"]
+  let vals = ["v1", "v2", "v3", "override"]
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> (@map.empty (), @map.empty (), @map.empty ()),
+    initialSut = \() -> (@map.empty (), @map.empty (), @map.empty ()),
+    genCmd = \_m p ->
+      let (k, p1) = @pbt.nextRange 0 2 p
+      let (vi, p2) = @pbt.nextRange 0 3 p1
+      let v = @array.getOr vals vi "v1"
+      if k == 0 then
+        let (ki, p3) = @pbt.nextRange 0 2 p2
+        (CcSetPrimary (@array.getOr keys ki "host") v, p3)
+      else if k == 1 then
+        let (ki, p3) = @pbt.nextRange 0 2 p2
+        (CcSetFallback (@array.getOr keys ki "host") v, p3)
+      else
+        let (ki, p3) = @pbt.nextRange 0 1 p2
+        (CcSetNested (@array.getOr nestKeys ki "host") v, p3),
+    precondition = \_m _c -> true,
+    stepModel = cfgStepModel,
+    runSut = cfgStepModel,
+    postcondition = \_m _c mr sr -> mr == sr,
+    invariant = cfgInvariant,
+    formatCmd = \cmd ->
+      match cmd with
+        | CcSetPrimary k v -> "primary(" ++ k ++ "=" ++ v ++ ")"
+        | CcSetFallback k v -> "fallback(" ++ k ++ "=" ++ v ++ ")"
+        | CcSetNested k v -> "nested(" ++ k ++ "=" ++ v ++ ")"
+  }
+  let cfg = @oracle.ModelConfig {
+    seed = 558701, runs = 30, maxSteps = 16, maxShrinks = 25, bfsMaxDepth = 3, bfsMaxStates = 50
+  }
+  let _ =
+    match @oracle.runRandomModel cfg sm with
+      | @oracle.ModelPassed runs _ -> @test.assertEq runs 30
+      | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+  match @oracle.runBfsModel cfg sm (\_m -> [CcSetPrimary "host" "p", CcSetNested "app.host" "n", CcSetFallback "host" "f"]) (\m ->
+    let (a, b, c) = m
+    @int.toString (@map.len a) ++ ":" ++ @int.toString (@map.len b) ++ ":" ++ @int.toString (@map.len c)) with
+    | @oracle.ModelPassed explored _ -> @test.assertTrue (explored > 0)
+    | @oracle.ModelFailed f -> @test.fail (f.reason ++ " token=" ++ f.replayToken)
+
+test "@oracle: Secret redaction never leaks raw value and preserves equality and reveal" =
+  let cfg = @pbt.CheckConfig { seed = 558702, iterations = 35, maxShrinks = 15, maxSize = 20 }
+  let res = @pbt.checkWithConfig cfg (@pbt.asciiString 4 20) (\raw ->
+    let s1 = @config.makeSecret raw
+    let s2 = @config.makeSecret raw
+    let s3 = @config.makeSecret (raw ++ "x")
+    let summary = @config.redactedSummary (@map.fromArray [("token", s1)])
+    let red = @config.redactSecret s1
+    @config.revealSecret s1 == raw &&
+      @config.secretEquals s1 s2 &&
+      not (@config.secretEquals s1 s3) &&
+      not (@config.secretIsEmpty s1) &&
+      not (@str.contains red raw) &&
+      not (@str.contains (@map.getOr summary "token" raw) raw))
+  match res with
+    | @pbt.PropPassed n -> @test.assertEq n 35
+    | @pbt.PropFailed f -> @test.fail ("secret invariant failed: " ++ f.replayToken)
