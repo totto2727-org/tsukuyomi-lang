@@ -1,0 +1,432 @@
+-- Reference-model StateMachine, algebraic laws, Knuth D, 128-limb Karatsuba,
+-- BigDecimal scaled-BigInt oracles, and IEEE-754 float_fmt roundtrips for std/num_core.
+
+fn biAssertCanonical : @num_core.BigInt -> Bool
+fn biAssertCanonical x =
+  let n = @array.len x.limbs
+  if n == 0 then true
+  else if x.negative != 1 && x.negative != -1 then false
+  else
+    let last = @array.getOr x.limbs (n - 1) (0 : U32)
+    if last == (0 : U32) then false
+    else if n == 2 then
+      let hi : Int = @numrt.cast (@array.getOr x.limbs 1 (0 : U32))
+      let lo : Int = @numrt.cast (@array.getOr x.limbs 0 (0 : U32))
+      if x.negative == 1 then hi >= 2147483648
+      else hi > 2147483648 || (hi == 2147483648 && lo > 0)
+    else n >= 3
+
+fn decAssertCanonical : @num_core.BigDecimal -> Bool
+fn decAssertCanonical d =
+  if not (biAssertCanonical d.value) then false
+  else if d.scale < 0 then false
+  else if @num_core.bigIntIsZero d.value then d.scale == 0
+  else if d.scale == 0 then true
+  else
+    match @num_core.bigIntDivModRaw d.value (@num_core.bigIntFromInt 10) with
+      | Ok pair ->
+        let (_, r) = pair
+        not (@num_core.bigIntIsZero r)
+      | Err _ -> false
+
+fn mustBi : String -> @num_core.BigInt
+fn mustBi s =
+  match @num_core.bigIntParseRaw s with
+    | Ok v -> v
+    | Err _ -> @num_core.bigIntZero ()
+
+fn mustDec : String -> @num_core.BigDecimal
+fn mustDec s =
+  match @num_core.decimalParseRaw s with
+    | Ok v -> v
+    | Err _ -> @num_core.decimalZero ()
+
+fn biFromU32Limbs : Bool -> Array U32 -> @num_core.BigInt
+fn biFromU32Limbs neg limbs =
+  let n = @array.len limbs
+  let (trimN, _) = @pbt.runLoop n (\st ->
+    let (cur, _) = st
+    if cur <= 0 then (false, (0, 0))
+    else if @array.getOr limbs (cur - 1) (0 : U32) == (0 : U32) then (true, (cur - 1, 0))
+    else (false, (cur, 0))
+  ) (n, 0)
+  if trimN == 0 then @num_core.bigIntZero ()
+  else if trimN == 1 then
+    let d0 : Int = @numrt.cast (@array.getOr limbs 0 (0 : U32))
+    @num_core.bigIntFromInt (if neg then 0 - d0 else d0)
+  else if trimN == 2 then
+    let d0 : Int = @numrt.cast (@array.getOr limbs 0 (0 : U32))
+    let d1 : Int = @numrt.cast (@array.getOr limbs 1 (0 : U32))
+    if d1 < 2147483648 then
+      let v = @int.bitOr (@int.shl d1 32) d0
+      @num_core.bigIntFromInt (if neg then 0 - v else v)
+    else if neg && d1 == 2147483648 && d0 == 0 then
+      @num_core.bigIntFromInt ((-9223372036854775807) - 1)
+    else
+      @num_core.BigInt { negative = if neg then -1 else 1, limbs = @array.sliceClamped limbs 0 2 }
+  else
+    @num_core.BigInt { negative = if neg then -1 else 1, limbs = @array.sliceClamped limbs 0 trimN }
+
+fn biToMag : @num_core.BigInt -> Array U32
+fn biToMag a =
+  if @array.len a.limbs > 0 then a.limbs
+  else if a.negative == 0 then ([] : Array U32)
+  else
+    let u : U64 =
+      if a.negative >= 0 then @numrt.cast a.negative
+      else (0 : U64) - (@numrt.cast a.negative : U64)
+    let ui : Int = @numrt.cast u
+    let lo : U32 = @numrt.cast (@int.bitAnd ui 4294967295)
+    let hi : U32 = @numrt.cast (@int.ushr ui 32)
+    if hi == (0 : U32) then [lo] else [lo, hi]
+
+fn refAddLimbCarry : MutableArray U32 -> Int -> U64 -> Unit with { Mut }
+fn refAddLimbCarry out idx carry =
+  if carry == (0 : U64) || idx < 0 || idx >= @mutableArray.len out then ()
+  else
+    let cur : U64 = @numrt.cast (@mutableArray.at out idx)
+    let sum = cur + carry
+    let si : Int = @numrt.cast sum
+    let _ = @mutableArray.setAt out idx (@numrt.cast (@int.bitAnd si 4294967295) : U32)
+    refAddLimbCarry out (idx + 1) (@numrt.cast (@int.ushr si 32) : U64)
+
+fn refMulLimbsExact : Array U32 -> Array U32 -> Array U32
+fn refMulLimbsExact a b =
+  let la = @array.len a
+  let lb = @array.len b
+  if la == 0 || lb == 0 then ([] : Array U32)
+  else
+    @mut.withLocalMut (\() ->
+      let out = @mutableArray.withCapacity (la + lb)
+      let _ = @pbt.runLoopMut (la + lb) (\st ->
+        let (i, _) = st
+        let _ = @mutableArray.push out (0 : U32)
+        (true, (i + 1, ()))
+      ) (0, ())
+      let _ = @pbt.runLoopMut la (\ost ->
+        let (i, _) = ost
+        let ai : U64 = @numrt.cast (@array.getOr a i (0 : U32))
+        let (_, carryEnd) = @pbt.runLoopMut lb (\ist ->
+          let (j, carry) = ist
+          let idx = i + j
+          if idx < 0 || idx >= @mutableArray.len out then (false, ist)
+          else
+            let bi : U64 = @numrt.cast (@array.getOr b j (0 : U32))
+            let cur : U64 = @numrt.cast (@mutableArray.at out idx)
+            let prod = cur + ai * bi + carry
+            let pi : Int = @numrt.cast prod
+            let _ = @mutableArray.setAt out idx (@numrt.cast (@int.bitAnd pi 4294967295) : U32)
+            (true, (j + 1, (@numrt.cast (@int.ushr pi 32) : U64)))
+        ) (0, (0 : U64))
+        let _ = refAddLimbCarry out (i + lb) carryEnd
+        (true, (i + 1, ()))
+      ) (0, ())
+      let raw = @mutableArray.toArray out
+      let n = @array.len raw
+      let (trimmedLen, _) = @pbt.runLoop n (\st ->
+        let (cur, _) = st
+        if cur <= 0 then (false, (0, 0))
+        else if @array.getOr raw (cur - 1) (0 : U32) == (0 : U32) then (true, (cur - 1, 0))
+        else (false, (cur, 0))
+      ) (n, 0)
+      @array.sliceClamped raw 0 trimmedLen)
+
+fn genLimbArray : Int -> @pbt.Gen (Array U32)
+fn genLimbArray count =
+  @pbt.mapGen (\ints ->
+    @array.map (\v ->
+      let w : U32 = @numrt.cast (@int.bitAnd v 4294967295)
+      w) ints) (@pbt.arrayOf (@pbt.intRange 0 2147483647) count count)
+
+fn makePatternLimbs : Int -> Int -> Array U32
+fn makePatternLimbs n seed =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.withCapacity n
+    let _ = @pbt.runLoopMut n (\st ->
+      let (i, p) = st
+      let (v, p1) = @pbt.nextRange 1 2147483647 p
+      let w : U32 = @numrt.cast (if i == n - 1 then @int.bitOr v 1 else @int.bitOr v (@int.shl 1 (i % 31)))
+      let _ = @mutableArray.push out w
+      (true, (i + 1, p1))
+    ) (0, @pbt.seedFromInt seed)
+    @mutableArray.toArray out)
+
+type BiSmCmd =
+  | BSAdd Int
+  | BSSub Int
+  | BSMul Int
+  | BSNeg
+  | BSAbs
+  | BSDiv Int
+  | BSPromoteDemote
+
+fn formatBiCmd : BiSmCmd -> String
+fn formatBiCmd cmd =
+  match cmd with
+    | BSAdd x -> "add(" ++ @int.toString x ++ ")"
+    | BSSub x -> "sub(" ++ @int.toString x ++ ")"
+    | BSMul x -> "mul(" ++ @int.toString x ++ ")"
+    | BSNeg -> "neg()"
+    | BSAbs -> "abs()"
+    | BSDiv x -> "div(" ++ @int.toString x ++ ")"
+    | BSPromoteDemote -> "promoteDemote()"
+
+test "oracle: BigInt Small<->Large StateMachine random and BFS against I64 reference" =
+  let base = @rt.liveAllocations ()
+  let huge = mustBi "1234567890123456789012345678901234567890"
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> 0,
+    initialSut = \() -> @num_core.bigIntZero (),
+    genCmd = \_ prng ->
+      let (op, p1) = @pbt.nextRange 0 6 prng
+      let (x, p2) = @pbt.nextRange (-50) 50 p1
+      if op == 0 then (BSAdd x, p2)
+      else if op == 1 then (BSSub x, p2)
+      else if op == 2 then
+        let (m, p3) = @pbt.nextRange (-12) 12 p2
+        (BSMul m, p3)
+      else if op == 3 then (BSNeg, p2)
+      else if op == 4 then (BSAbs, p2)
+      else if op == 5 then
+        let (d, p3) = @pbt.nextRange 1 9 p2
+        let (sgn, p4) = @pbt.nextBool p3
+        (BSDiv (if sgn then d else 0 - d), p4)
+      else (BSPromoteDemote, p2),
+    precondition = \model cmd ->
+      match cmd with
+        | BSAdd x -> model + x < 1000000000000 && model + x > (-1000000000000)
+        | BSSub x -> model - x < 1000000000000 && model - x > (-1000000000000)
+        | BSMul m -> model * m < 1000000000000 && model * m > (-1000000000000)
+        | BSDiv d -> d != 0
+        | _ -> true,
+    stepModel = \model cmd ->
+      match cmd with
+        | BSAdd x -> (model + x, 0)
+        | BSSub x -> (model - x, 0)
+        | BSMul m -> (model * m, 0)
+        | BSNeg -> (0 - model, 0)
+        | BSAbs -> (if model < 0 then 0 - model else model, 0)
+        | BSDiv d ->
+          if d == 0 then (model, 0)
+          else if d == -1 then (0 - model, 0)
+          else (model / d, model % d)
+        | BSPromoteDemote -> (model, model),
+    runSut = \sut cmd ->
+      match cmd with
+        | BSAdd x -> (@num_core.bigIntAdd sut (@num_core.bigIntFromInt x), 0)
+        | BSSub x -> (@num_core.bigIntSub sut (@num_core.bigIntFromInt x), 0)
+        | BSMul m -> (@num_core.bigIntMul sut (@num_core.bigIntFromInt m), 0)
+        | BSNeg -> (@num_core.bigIntNeg sut, 0)
+        | BSAbs -> (@num_core.bigIntAbs sut, 0)
+        | BSDiv d ->
+          match @num_core.bigIntDivModRaw sut (@num_core.bigIntFromInt d) with
+            | Ok pair ->
+              let (q, r) = pair
+              let rv =
+                match @num_core.bigIntTryToInt r with
+                  | Some v -> v
+                  | None -> 999999
+              (q, rv)
+            | Err _ -> (sut, -999999)
+        | BSPromoteDemote ->
+          let back = @num_core.bigIntSub (@num_core.bigIntAdd sut huge) huge
+          let backInt =
+            match @num_core.bigIntTryToInt back with
+              | Some v -> v
+              | None -> -999999
+          (back, backInt),
+    postcondition = \_ _ mRes sRes -> mRes == sRes,
+    invariant = \model sut ->
+      let refBi = @num_core.bigIntFromInt model
+      biAssertCanonical sut
+        && @array.len sut.limbs == 0
+        && sut.negative == model
+        && @num_core.bigIntEquals sut refBi
+        && sut == refBi
+        && @rt.hash sut == @rt.hash refBi
+        && @num_core.bigIntToString sut == @int.toString model,
+    formatCmd = formatBiCmd
+  }
+  let cfg = @oracle.ModelConfig { seed = 80801, runs = 40, maxSteps = 22, maxShrinks = 40, bfsMaxDepth = 3, bfsMaxStates = 120 }
+  let _ =
+    match @oracle.runRandomModel cfg sm with
+      | @oracle.ModelPassed runs _ -> @test.assertEq runs 40
+      | @oracle.ModelFailed f -> @test.fail ("bigint SM random failed: " ++ f.reason ++ " replay=" ++ f.replayToken)
+  let bfsCmds = [BSAdd 3, BSSub 5, BSMul (-2), BSNeg, BSAbs, BSDiv 3, BSPromoteDemote]
+  let _ =
+    match @oracle.runBfsModel cfg sm (\_ -> bfsCmds) (\m -> @int.toString m) with
+      | @oracle.ModelPassed explored _ -> @test.assertTrue (explored > 10)
+      | @oracle.ModelFailed f -> @test.fail ("bigint SM BFS failed: " ++ f.reason ++ " replay=" ++ f.replayToken)
+  @test.assertEq (@rt.liveAllocations () - base) 0
+
+test "oracle: BigInt ring/order laws, Knuth D divMod, bitLen, pow10, and parse/format" =
+  let base = @rt.liveAllocations ()
+  let genBi = @pbt.mapGen (\p ->
+    let (neg, ls) = p
+    biFromU32Limbs neg ls) (@pbt.tuple2 (@pbt.bool ()) (@pbt.oneOf [genLimbArray 1, genLimbArray 2, genLimbArray 3, genLimbArray 4]))
+  let cfg = @pbt.CheckConfig { seed = 80802, iterations = 35, maxShrinks = 20, maxSize = 10 }
+  let _ =
+    match @pbt.checkWithConfig cfg (@pbt.tuple3 genBi genBi genBi) (\t ->
+      let (a, b, c) = t
+      let z = @num_core.bigIntZero ()
+      let one = @num_core.bigIntOne ()
+      let ab = @num_core.bigIntAdd a b
+      let ba = @num_core.bigIntAdd b a
+      let ringOk =
+        biAssertCanonical ab
+          && @num_core.bigIntEquals ab ba
+          && @num_core.bigIntEquals (@num_core.bigIntAdd ab c) (@num_core.bigIntAdd a (@num_core.bigIntAdd b c))
+          && @num_core.bigIntEquals (@num_core.bigIntMul a b) (@num_core.bigIntMul b a)
+          && @num_core.bigIntEquals (@num_core.bigIntMul (@num_core.bigIntMul a b) c) (@num_core.bigIntMul a (@num_core.bigIntMul b c))
+          && @num_core.bigIntEquals (@num_core.bigIntMul a (@num_core.bigIntAdd b c)) (@num_core.bigIntAdd (@num_core.bigIntMul a b) (@num_core.bigIntMul a c))
+          && @num_core.bigIntEquals (@num_core.bigIntAdd a (@num_core.bigIntNeg a)) z
+          && @num_core.bigIntEquals (@num_core.bigIntMul a one) a
+      let ordOk =
+        @num_core.bigIntCompare a b == 0 - @num_core.bigIntCompare b a
+          && @num_core.bigIntCompare (@num_core.bigIntNeg a) (@num_core.bigIntNeg b) == @num_core.bigIntCompare b a
+      let strOk =
+        match @num_core.bigIntParseRaw (@num_core.bigIntToString a) with
+          | Ok rt -> biAssertCanonical rt && @num_core.bigIntEquals rt a && rt == a && @rt.hash rt == @rt.hash a
+          | Err _ -> false
+      let bl = @num_core.bigIntBitLen a
+      let blOk =
+        if @num_core.bigIntIsZero a then bl == 0
+        else
+          let absA = @num_core.bigIntAbs a
+          let lo = @num_core.bigIntPow2 (bl - 1)
+          let hi = @num_core.bigIntPow2 bl
+          @num_core.bigIntCompare lo absA <= 0 && @num_core.bigIntCompare absA hi < 0
+      let shOk = @num_core.bigIntEquals (@num_core.bigIntShiftLeftPow2 a 5) (@num_core.bigIntMul a (@num_core.bigIntPow2 5))
+      let p10Ok =
+        let scaled = @num_core.bigIntMulPow10 a 11
+        let (pq, pr) = @num_core.bigIntDivModPow10 scaled 11
+        @num_core.bigIntEquals pq a && @num_core.bigIntIsZero pr
+      let divOk =
+        if @num_core.bigIntIsZero b then true
+        else
+          match @num_core.bigIntDivModRaw a b with
+            | Ok pair ->
+              let (q, r) = pair
+              biAssertCanonical q
+                && biAssertCanonical r
+                && @num_core.bigIntEquals (@num_core.bigIntAdd (@num_core.bigIntMul q b) r) a
+                && @num_core.bigIntCompare (@num_core.bigIntAbs r) (@num_core.bigIntAbs b) < 0
+                && (@num_core.bigIntIsZero r || @num_core.bigIntSignum r == @num_core.bigIntSignum a)
+            | Err _ -> false
+      ringOk && ordOk && strOk && blOk && shOk && p10Ok && divOk
+    ) with
+      | @pbt.PropPassed _ -> ()
+      | @pbt.PropFailed f -> @test.fail ("bigint laws failed: " ++ f.replayToken)
+  @test.assertEq (@rt.liveAllocations () - base) 0
+
+test "oracle: BigInt 128-limb Karatsuba crossover vs independent naive schoolbook" =
+  let base = @rt.liveAllocations ()
+  let checkPair = \na nb seed ->
+    let la = makePatternLimbs na seed
+    let lb = makePatternLimbs nb (seed + 97)
+    let a = biFromU32Limbs false la
+    let b = biFromU32Limbs true lb
+    let _ = @test.assertEq a.negative 1
+    let _ = @test.assertEq b.negative (-1)
+    let _ = @test.assertEq (@array.len a.limbs) na
+    let _ = @test.assertEq (@array.len b.limbs) nb
+    let expected = refMulLimbsExact la lb
+    let got = @num_core.bigIntMul a b
+    let _ = @test.assertTrue (biAssertCanonical got)
+    let _ = @test.assertEq got.negative (-1)
+    @test.assertEq (biToMag got) expected
+  let _ = checkPair 127 127 101
+  let _ = checkPair 128 128 202
+  let _ = checkPair 129 129 303
+  let _ = checkPair 260 128 404
+  @test.assertEq (@rt.liveAllocations () - base) 0
+
+fn refDecAlignCmp : @num_core.BigDecimal -> @num_core.BigDecimal -> Int
+fn refDecAlignCmp a b =
+  if a.scale == b.scale then @num_core.bigIntCompare a.value b.value
+  else if a.scale < b.scale then
+    @num_core.bigIntCompare (@num_core.bigIntMulPow10 a.value (b.scale - a.scale)) b.value
+  else
+    @num_core.bigIntCompare a.value (@num_core.bigIntMulPow10 b.value (a.scale - b.scale))
+
+fn checkDecAndFloatFmtBody : Unit -> Unit with { Test }
+fn checkDecAndFloatFmtBody () =
+  let decSamples = [
+    mustDec "0",
+    mustDec "1.000000",
+    mustDec "-1.024",
+    mustDec "1.024",
+    mustDec "1.025",
+    mustDec "1024",
+    mustDec "1000",
+    mustDec "1000000000",
+    mustDec "1073741824",
+    mustDec "123456789012345678901234567890.00000000000000000000",
+    mustDec "-123456789012345678901234567890.0001",
+    @num_core.BigDecimal { value = mustBi "123456789012345678901234567890", scale = 50000 },
+    @num_core.BigDecimal { value = mustBi "-123456789012345678901234567890", scale = 50000 }
+  ]
+  let dn = @array.len decSamples
+  let (_, allDecOk) = @pbt.runLoop dn (\ost ->
+    let (i, okO) = ost
+    if i < 0 || i >= @array.len decSamples then (false, ost)
+    else
+      let a = @array.at decSamples i
+      let na = @num_core.decimalNormalize a
+      let (_, okI) = @pbt.runLoop dn (\ist ->
+        let (j, okJ) = ist
+        if j < 0 || j >= @array.len decSamples then (false, ist)
+        else
+          let b = @array.at decSamples j
+          let nb = @num_core.decimalNormalize b
+          let cmp = @num_core.decimalCompare na nb
+          let pairOk = cmp == 0 - @num_core.decimalCompare nb na
+          let algOk =
+            if a.scale < 500 && b.scale < 500 then
+              let sum = @num_core.decimalAdd na nb
+              let diff = @num_core.decimalSub na nb
+              let prod = @num_core.decimalMul na nb
+              cmp == refDecAlignCmp na nb
+                && decAssertCanonical sum
+                && decAssertCanonical diff
+                && decAssertCanonical prod
+                && @num_core.decimalCompare (@num_core.decimalSub sum nb) na == 0
+            else true
+          (true, (j + 1, okJ && pairOk && algOk))
+      ) (0, decAssertCanonical na)
+      (true, (i + 1, okO && okI))
+  ) (0, true)
+  let _ = @test.assertTrue allDecOk
+  -- decimalSqrt (exercises decDivHalfEven / decTryDivHalfEvenSmall) residual oracle
+  let sqrtInputs = [mustDec "0", mustDec "1", mustDec "2", mustDec "0.25", mustDec "3", mustDec "10", mustDec "12345.6789"]
+  let _ = @array.map (\x ->
+    let s = @num_core.decimalSqrt x
+    let _ = @test.assertTrue (decAssertCanonical s)
+    let sq = @num_core.decimalMul s s
+    let err = @num_core.decimalAbs (@num_core.decimalSub sq x)
+    let tol = @num_core.decimalMul (@num_core.decimalAdd (@num_core.decimalAdd s s) (@num_core.decimalOne ())) (mustDec "1e-33")
+    @test.assertTrue (@num_core.decimalCompare err tol <= 0)
+  ) sqrtInputs
+  -- Exact squares roundtrip
+  let _ = @test.assertEq (@num_core.decimalCompare (@num_core.decimalSqrt (@num_core.decimalMul (mustDec "12.345") (mustDec "12.345"))) (mustDec "12.345")) 0
+  -- float_fmt bit-exact roundtrip via parseF64Bits/formatF64Bits and F32
+  let f64Bits = [0, (-9223372036854775807) - 1, 4607182418800017408, 4591870180066957722, 1, 9218868437227405312, ((-9223372036854775807) - 1) + 9218868437227405312]
+  let _ = @array.map (\bits ->
+    let s = @num_core.formatF64Bits bits
+    match @num_core.parseF64Bits s with
+      | Some rt -> @test.assertEq rt bits
+      | None -> @test.fail ("parseF64Bits failed for " ++ s)
+  ) f64Bits
+  let f32Bits = [0, 2147483648, 1065353216, 1036831949, 1, 2139095040, 2147483648 + 2139095040]
+  let _ = @array.map (\bits ->
+    let s = @num_core.formatF32Bits bits
+    match @num_core.parseF32Bits s with
+      | Some rt -> @test.assertEq rt bits
+      | None -> @test.fail ("parseF32Bits failed for " ++ s)
+  ) f32Bits
+  ()
+
+test "oracle: BigDecimal canonical strip, alignment ref, decCmpScaledMagBound, sqrt, float_fmt" =
+  let base = @rt.liveAllocations ()
+  let _ = checkDecAndFloatFmtBody ()
+  @test.assertEq (@rt.liveAllocations () - base) 0
