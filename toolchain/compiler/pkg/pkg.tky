@@ -20,6 +20,7 @@ pub(all) record WitPlugSpec {
 
 pub(all) record TargetSection {
   imports : Array ImportSpec,
+  testImports : Array ImportSpec,
   nativeLibs : Array String,
   cSources : Array String,
   linkFlags : Array String,
@@ -35,6 +36,7 @@ pub(all) record ParsedPkgManifest {
   supportedTargets : Array String,
   fileTargets : Map String (Array String),
   imports : Array ImportSpec,
+  testImports : Array ImportSpec,
   preludes : Array String,
   redundantStdPreludeLine : Int,
   cSources : Array String,
@@ -51,6 +53,7 @@ pub(all) record PackageInfo {
   supportedTargets : Array String,
   activeTarget : String,
   imports : Array ImportSpec,
+  testImports : Array ImportSpec,
   preludes : Array String,
   redundantStdPreludeLine : Int,
   cSources : Array String,
@@ -275,6 +278,9 @@ fn collectFiles excluded mode activeTarget fileTargets dir entries i n srcOut wb
         @mutableMap.set srcOut full ()
     collectFiles excluded mode activeTarget fileTargets dir entries (i + 1) n srcOut wbOut bbOut
 
+pub fn concatImportSpecs : Array ImportSpec -> Array ImportSpec -> Array ImportSpec
+pub fn concatImportSpecs a b = concatLists a b
+
 fn checkDupAliases : String -> Array ImportSpec -> Int -> Int -> MutableMap String Int -> Unit ! [IoError] with { Mut }
 fn checkDupAliases pkgPath imps i n seen =
   if i < 0 || i >= n || i >= @array.len imps then
@@ -320,7 +326,10 @@ fn buildPackageInfoForTarget excluded activeTarget fileMode pkgPath dir isStd co
       | Err msg -> raise (IoError { message = msg })
   let sec = @map.getOr manifest.targetSections activeTarget (pmEmptyTargetSection ())
   let imports = concatLists manifest.imports sec.imports
-  let _ = checkDupAliases pkgPath imports 0 (@array.len imports) (@mutableMap.new ())
+  let testImports = concatLists manifest.testImports sec.testImports
+  let seenAliases = @mutableMap.new ()
+  let _ = checkDupAliases pkgPath imports 0 (@array.len imports) seenAliases
+  let _ = checkDupAliases pkgPath testImports 0 (@array.len testImports) seenAliases
   let (srcFiles, wbFiles, bbFiles) =
     collectFiles excluded fileMode activeTarget manifest.fileTargets dir entries 0 (@array.len entries) (@mutableMap.new ()) (@mutableMap.new ()) (@mutableMap.new ())
   let isNative = activeTarget == "native"
@@ -335,6 +344,7 @@ fn buildPackageInfoForTarget excluded activeTarget fileMode pkgPath dir isStd co
     supportedTargets = manifest.supportedTargets,
     activeTarget = activeTarget,
     imports = imports,
+    testImports = testImports,
     preludes = manifest.preludes,
     redundantStdPreludeLine = manifest.redundantStdPreludeLine,
     cSources = if isNative then concatLists manifest.cSources sec.cSources else [],
@@ -483,6 +493,7 @@ fn emptyPackageInfo activeTarget =
     supportedTargets = defaultSupportedTargets (),
     activeTarget = activeTarget,
     imports = [],
+    testImports = [],
     preludes = [],
     redundantStdPreludeLine = 0,
     cSources = [],
@@ -498,8 +509,22 @@ fn emptyPackageInfo activeTarget =
     bbtestFiles = []
   }
 
-fn topoVisit : String -> Bool -> String -> MutableMap String PackageInfo -> MutableMap String Int -> MutableArray PackageInfo -> Unit ! [IoError] with { Fs, Env, Mut }
-fn topoVisit activeTarget checkSupport path byPathMap state out =
+fn wbtestRefsAny : MutableMap String String -> Array String -> Int -> String -> String -> Bool ! [IoError] with { Fs, Mut }
+fn wbtestRefsAny fileContents files i pkgPath alias =
+  if i < 0 || i >= @array.len files then false
+  else
+    let src = readCachedFile (@array.at files i) fileContents
+    if @str.contains src ("@" ++ alias ++ ".") || (pkgPath == "std/schema" && @str.contains src "deriving" && @str.contains src "Schema") then
+      true
+    else
+      wbtestRefsAny fileContents files (i + 1) pkgPath alias
+
+fn wbtestReferencesImport : MutableMap String String -> Array String -> String -> String -> Bool ! [IoError] with { Fs, Mut }
+fn wbtestReferencesImport fileContents wbtestFiles pkgPath alias =
+  wbtestRefsAny fileContents wbtestFiles 0 pkgPath alias
+
+fn topoVisit : String -> Bool -> Bool -> String -> MutableMap String PackageInfo -> MutableMap String String -> MutableMap String Int -> MutableArray PackageInfo -> Unit ! [IoError] with { Fs, Env, Mut }
+fn topoVisit activeTarget checkSupport visitTestDeps path byPathMap fileContents state out =
   let st = @mutableMap.getOr state path 0
   if st == 2 then
     ()
@@ -515,8 +540,12 @@ fn topoVisit activeTarget checkSupport path byPathMap state out =
             | Ok _ -> ()
             | Err msg -> raise (IoError { message = msg })
         else ()
-      let _ = topoVisitImports activeTarget checkSupport pkg.imports 0 (@array.len pkg.imports) byPathMap state out
-      let _ = topoVisitPreludes activeTarget checkSupport pkg.preludes 0 (@array.len pkg.preludes) byPathMap state out
+      let _ = topoVisitImports activeTarget checkSupport visitTestDeps pkg.imports 0 (@array.len pkg.imports) byPathMap fileContents state out
+      let _ = topoVisitPreludes activeTarget checkSupport visitTestDeps pkg.preludes 0 (@array.len pkg.preludes) byPathMap fileContents state out
+      let _ =
+        if visitTestDeps && (@array.len pkg.wbtestFiles > 0 || @array.len pkg.bbtestFiles > 0) then
+          topoVisitTestImports activeTarget checkSupport pkg.wbtestFiles pkg.testImports 0 (@array.len pkg.testImports) byPathMap fileContents state out
+        else ()
       let _ = @mutableMap.set state path 2
       let assigned = PackageInfo {
         pkgId = @mutableArray.len out,
@@ -527,6 +556,7 @@ fn topoVisit activeTarget checkSupport path byPathMap state out =
         supportedTargets = pkg.supportedTargets,
         activeTarget = pkg.activeTarget,
         imports = pkg.imports,
+        testImports = pkg.testImports,
         preludes = pkg.preludes,
         redundantStdPreludeLine = pkg.redundantStdPreludeLine,
         cSources = pkg.cSources,
@@ -543,30 +573,43 @@ fn topoVisit activeTarget checkSupport path byPathMap state out =
       }
       @mutableArray.push out assigned
 
-fn topoVisitImports : String -> Bool -> Array ImportSpec -> Int -> Int -> MutableMap String PackageInfo -> MutableMap String Int -> MutableArray PackageInfo -> Unit ! [IoError] with { Fs, Env, Mut }
-fn topoVisitImports activeTarget checkSupport imps i n byPathMap state out =
+fn topoVisitImports : String -> Bool -> Bool -> Array ImportSpec -> Int -> Int -> MutableMap String PackageInfo -> MutableMap String String -> MutableMap String Int -> MutableArray PackageInfo -> Unit ! [IoError] with { Fs, Env, Mut }
+fn topoVisitImports activeTarget checkSupport visitTestDeps imps i n byPathMap fileContents state out =
   if i < 0 || i >= n || i >= @array.len imps then
     ()
   else
     let imp = @array.at imps i
     let _ =
       if @mutableMap.has byPathMap imp.path then
-        topoVisit activeTarget checkSupport imp.path byPathMap state out
+        topoVisit activeTarget checkSupport visitTestDeps imp.path byPathMap fileContents state out
       else
         raise (IoError { message = "unknown imported package: " ++ imp.path })
-    topoVisitImports activeTarget checkSupport imps (i + 1) n byPathMap state out
+    topoVisitImports activeTarget checkSupport visitTestDeps imps (i + 1) n byPathMap fileContents state out
 
-fn topoVisitPreludes : String -> Bool -> Array String -> Int -> Int -> MutableMap String PackageInfo -> MutableMap String Int -> MutableArray PackageInfo -> Unit ! [IoError] with { Fs, Env, Mut }
-fn topoVisitPreludes activeTarget checkSupport pres i n byPathMap state out =
+fn topoVisitTestImports : String -> Bool -> Array String -> Array ImportSpec -> Int -> Int -> MutableMap String PackageInfo -> MutableMap String String -> MutableMap String Int -> MutableArray PackageInfo -> Unit ! [IoError] with { Fs, Env, Mut }
+fn topoVisitTestImports activeTarget checkSupport wbtestFiles imps i n byPathMap fileContents state out =
+  if i < 0 || i >= n || i >= @array.len imps then ()
+  else
+    let imp = @array.at imps i
+    let _ =
+      if not (@mutableMap.has byPathMap imp.path) then
+        raise (IoError { message = "unknown test_import package: " ++ imp.path })
+      else if @array.len wbtestFiles > 0 && wbtestReferencesImport fileContents wbtestFiles imp.path imp.alias then
+        topoVisit activeTarget checkSupport true imp.path byPathMap fileContents state out
+      else ()
+    topoVisitTestImports activeTarget checkSupport wbtestFiles imps (i + 1) n byPathMap fileContents state out
+
+fn topoVisitPreludes : String -> Bool -> Bool -> Array String -> Int -> Int -> MutableMap String PackageInfo -> MutableMap String String -> MutableMap String Int -> MutableArray PackageInfo -> Unit ! [IoError] with { Fs, Env, Mut }
+fn topoVisitPreludes activeTarget checkSupport visitTestDeps pres i n byPathMap fileContents state out =
   if i < 0 || i >= n || i >= @array.len pres then ()
   else
     let prePath = @array.at pres i
     let _ =
       if @mutableMap.has byPathMap prePath then
-        topoVisit activeTarget checkSupport prePath byPathMap state out
+        topoVisit activeTarget checkSupport visitTestDeps prePath byPathMap fileContents state out
       else
         raise (IoError { message = "unknown prelude package: " ++ prePath })
-    topoVisitPreludes activeTarget checkSupport pres (i + 1) n byPathMap state out
+    topoVisitPreludes activeTarget checkSupport visitTestDeps pres (i + 1) n byPathMap fileContents state out
 
 fn registerRawPkgs : Array PackageInfo -> Int -> Int -> MutableMap String PackageInfo -> Unit with { Mut }
 fn registerRawPkgs pkgs i n m =
@@ -577,8 +620,8 @@ fn registerRawPkgs pkgs i n m =
     let _ = @mutableMap.set m p.path p
     registerRawPkgs pkgs (i + 1) n m
 
-fn topoAll : String -> Bool -> Array String -> Int -> Int -> Bool -> MutableMap String PackageInfo -> MutableMap String Int -> MutableArray PackageInfo -> Unit ! [IoError] with { Fs, Env, Mut }
-fn topoAll activeTarget checkSupport keys i n wantStd byPathMap state out =
+fn topoAll : String -> Bool -> Bool -> Array String -> Int -> Int -> Bool -> MutableMap String PackageInfo -> MutableMap String String -> MutableMap String Int -> MutableArray PackageInfo -> Unit ! [IoError] with { Fs, Env, Mut }
+fn topoAll activeTarget checkSupport visitTestDeps keys i n wantStd byPathMap fileContents state out =
   if i < 0 || i >= n || i >= @array.len keys then
     ()
   else
@@ -586,10 +629,10 @@ fn topoAll activeTarget checkSupport keys i n wantStd byPathMap state out =
     let isStdKey = @str.startsWith k "std/"
     let _ =
       if isStdKey == wantStd then
-        topoVisit activeTarget checkSupport k byPathMap state out
+        topoVisit activeTarget checkSupport visitTestDeps k byPathMap fileContents state out
       else
         ()
-    topoAll activeTarget checkSupport keys (i + 1) n wantStd byPathMap state out
+    topoAll activeTarget checkSupport visitTestDeps keys (i + 1) n wantStd byPathMap fileContents state out
 
 fn buildPathIndex : Array PackageInfo -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
 fn buildPathIndex pkgs i n out =
@@ -1157,6 +1200,10 @@ fn bfsWorkspacePkgs activeTarget strictMode wsMap wsQueue idx seenWs rawMap seen
       else ()
     let _ = @mutableMap.set rawMap p.path p
     let _ = enqueueWsImports p.imports 0 (@array.len p.imports) wsMap seenWs wsQueue seenStd stdQueue
+    let _ =
+      if isTestDiscoverMode mode && (@array.len p.wbtestFiles > 0 || @array.len p.bbtestFiles > 0) then
+        enqueueWsImports p.testImports 0 (@array.len p.testImports) wsMap seenWs wsQueue seenStd stdQueue
+      else ()
     let _ = enqueueWsPaths p.preludes 0 (@array.len p.preludes) wsMap seenWs wsQueue seenStd stdQueue
     let _ =
       if @str.len stdDir > 0 then
@@ -1250,6 +1297,10 @@ pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache dir rawTarget mode dis
         let stdQueue = @mutableArray.new ()
         let _ = enqueuePreludeIfAvail stdPath seenStd availStd stdQueue
         let _ = enqueuePkgExplicitStd pInfo.imports 0 (@array.len pInfo.imports) seenStd stdQueue
+        let _ =
+          if isTestDiscoverMode mode && (@array.len pInfo.wbtestFiles > 0 || @array.len pInfo.bbtestFiles > 0) then
+            enqueuePkgExplicitStd pInfo.testImports 0 (@array.len pInfo.testImports) seenStd stdQueue
+          else ()
         let _ = enqueuePkgExplicitStdPaths pInfo.preludes 0 (@array.len pInfo.preludes) seenStd stdQueue
         let _ =
           if @str.len discoverCacheDir > 0 && @str.len stdDir > 0 then
@@ -1314,16 +1365,17 @@ pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache dir rawTarget mode dis
   let sortedKeys = @mutableMap.keys rawMap
   let state = @mutableMap.new ()
   let orderedVec = @mutableArray.new ()
-  let _ = if @mutableMap.has rawMap "std/option" then topoVisit activeTarget checkTargetSupport "std/option" rawMap state orderedVec else ()
-  let _ = if @mutableMap.has rawMap "std/prelude" then topoVisit activeTarget checkTargetSupport "std/prelude" rawMap state orderedVec else ()
-  let _ = if @mutableMap.has rawMap "std/str" then topoVisit activeTarget checkTargetSupport "std/str" rawMap state orderedVec else ()
-  let _ = if @mutableMap.has rawMap "std/mutable_buffer" then topoVisit activeTarget checkTargetSupport "std/mutable_buffer" rawMap state orderedVec else ()
-  let _ = if @mutableMap.has rawMap "std/map" then topoVisit activeTarget checkTargetSupport "std/map" rawMap state orderedVec else ()
-  let _ = if @mutableMap.has rawMap "std/set" then topoVisit activeTarget checkTargetSupport "std/set" rawMap state orderedVec else ()
-  let _ = if @mutableMap.has rawMap "std/mutable_map" then topoVisit activeTarget checkTargetSupport "std/mutable_map" rawMap state orderedVec else ()
-  let _ = if @mutableMap.has rawMap "std/mutable_set" then topoVisit activeTarget checkTargetSupport "std/mutable_set" rawMap state orderedVec else ()
-  let _ = topoAll activeTarget checkTargetSupport sortedKeys 0 (@array.len sortedKeys) true rawMap state orderedVec
-  let _ = topoAll activeTarget checkTargetSupport sortedKeys 0 (@array.len sortedKeys) false rawMap state orderedVec
+  let visitTestDeps = isTestDiscoverMode mode
+  let _ = if @mutableMap.has rawMap "std/option" then topoVisit activeTarget checkTargetSupport visitTestDeps "std/option" rawMap fileContents state orderedVec else ()
+  let _ = if @mutableMap.has rawMap "std/prelude" then topoVisit activeTarget checkTargetSupport visitTestDeps "std/prelude" rawMap fileContents state orderedVec else ()
+  let _ = if @mutableMap.has rawMap "std/str" then topoVisit activeTarget checkTargetSupport visitTestDeps "std/str" rawMap fileContents state orderedVec else ()
+  let _ = if @mutableMap.has rawMap "std/mutable_buffer" then topoVisit activeTarget checkTargetSupport visitTestDeps "std/mutable_buffer" rawMap fileContents state orderedVec else ()
+  let _ = if @mutableMap.has rawMap "std/map" then topoVisit activeTarget checkTargetSupport visitTestDeps "std/map" rawMap fileContents state orderedVec else ()
+  let _ = if @mutableMap.has rawMap "std/set" then topoVisit activeTarget checkTargetSupport visitTestDeps "std/set" rawMap fileContents state orderedVec else ()
+  let _ = if @mutableMap.has rawMap "std/mutable_map" then topoVisit activeTarget checkTargetSupport visitTestDeps "std/mutable_map" rawMap fileContents state orderedVec else ()
+  let _ = if @mutableMap.has rawMap "std/mutable_set" then topoVisit activeTarget checkTargetSupport visitTestDeps "std/mutable_set" rawMap fileContents state orderedVec else ()
+  let _ = topoAll activeTarget checkTargetSupport visitTestDeps sortedKeys 0 (@array.len sortedKeys) true rawMap fileContents state orderedVec
+  let _ = topoAll activeTarget checkTargetSupport visitTestDeps sortedKeys 0 (@array.len sortedKeys) false rawMap fileContents state orderedVec
   let ordered = @mutableArray.toArray orderedVec
   let byPath = @mutableMap.new ()
   let _ = buildPathIndex ordered 0 (@array.len ordered) byPath

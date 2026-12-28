@@ -1,0 +1,114 @@
+-- Whitebox tests for `test_import { ... }` manifest parsing, discovery isolation, and cycle avoidance.
+
+fn tiParentLoop : Array String -> Int -> Int -> String -> String
+fn tiParentLoop parts i stop acc =
+  if i < 0 || i >= stop || i >= @array.len parts then acc
+  else
+    let seg = @array.at parts i
+    let next = if i == 0 then seg else acc ++ "/" ++ seg
+    tiParentLoop parts (i + 1) stop next
+
+fn tiWrite : String -> String -> Unit ! [IoError] with { Fs }
+fn tiWrite path content =
+  let parts = @str.split path "/"
+  let n = @array.len parts
+  let _ =
+    if n > 1 then
+      let dir = tiParentLoop parts 0 (n - 1) ""
+      if @str.len dir > 0 then @fs.mkdirAll dir else ()
+    else ()
+  @fs.writeFile path content
+
+fn tiHasPkg : Array PackageInfo -> String -> Int -> Bool
+fn tiHasPkg pkgs target i =
+  if i < 0 || i >= @array.len pkgs then false
+  else if (@array.at pkgs i).path == target then true
+  else tiHasPkg pkgs target (i + 1)
+
+test "test_import parses top-level and target blocks and enforces Addendum 5 and alias uniqueness" =
+  let m =
+    "is_main false\n" ++
+    "import {\n  \"std/json\"\n}\n" ++
+    "test_import {\n  \"std/oracle\"\n}\n" ++
+    "target native {\n" ++
+    "  test_import {\n    \"std/pbt\"\n  }\n" ++
+    "}\n"
+  let _ =
+    match parsePkgManifestFull "tky.pkg" m with
+      | Err msg -> @test.assertEq msg ""
+      | Ok parsed ->
+        let _ = @test.assertEq (@array.len parsed.testImports) 1
+        let nat = @map.getOr parsed.targetSections "native" (pmEmptyTargetSection ())
+        @test.assertEq (@array.len nat.testImports) 1
+  let badPre = "is_main false\ntest_import {\n  \"std/prelude\"\n}\n"
+  let _ =
+    match parsePkgManifestFull "tky.pkg" badPre with
+      | Err msg -> @test.assertTrue (@str.contains msg "cannot be listed in 'import'")
+      | Ok _ -> @test.assertTrue false
+  let badUiPre = "is_main false\ntarget native {\n  test_import {\n    \"std/ui/prelude\" as @u\n  }\n}\n"
+  match parsePkgManifestFull "tky.pkg" badUiPre with
+    | Err msg -> @test.assertTrue (@str.contains msg "cannot be listed in 'import'")
+    | Ok _ -> @test.assertTrue false
+
+test "test_import is excluded from production builds, included in test modes, and avoids bbtest cycles" =
+  (
+    let dir = @fs.mkdtemp "/tmp/tky-test-imp-XXXXXX"
+    let _ = tiWrite (dir ++ "/tky.mod") "module \"ti\"\nversion \"0.1.0\"\n"
+    let _ = tiWrite (dir ++ "/a/tky.pkg") "is_main true\nimport {}\ntest_import {\n  \"ti/b\"\n}\n"
+    let _ = tiWrite (dir ++ "/a/a.tky") "pub fn val : Unit -> Int\npub fn val () = 42\npub fn main : Unit -> Int\npub fn main () = val ()\n"
+    let _ = tiWrite (dir ++ "/a/a_test.tky") "test \"uses b\" =\n  @test.assertEq (@b.doubleVal ()) 84\n"
+    let _ = tiWrite (dir ++ "/b/tky.pkg") "is_main false\nimport {\n  \"ti/a\"\n}\n"
+    let _ = tiWrite (dir ++ "/b/b.tky") "pub fn doubleVal : Unit -> Int\npub fn doubleVal () = @a.val () * 2\n"
+    let gBuild = discoverWorkspaceWithMode dir DiscoverBuild
+    let _ = @test.assertTrue (not (tiHasPkg gBuild.packages "ti/b" 0))
+    let gWs = discoverWorkspaceWithMode dir DiscoverWorkspace
+    let _ = @test.assertTrue (tiHasPkg gWs.packages "ti/a" 0 && tiHasPkg gWs.packages "ti/b" 0)
+    let gTest = discoverWorkspaceWithMode dir DiscoverTest
+    let _ = @test.assertTrue (tiHasPkg gTest.packages "ti/a" 0 && tiHasPkg gTest.packages "ti/b" 0)
+    let dupErr =
+      (
+        let _ = tiWrite (dir ++ "/a/tky.pkg") "is_main true\nimport {\n  \"ti/b\"\n}\ntest_import {\n  \"ti/b\"\n}\n"
+        let _ = discoverWorkspaceWithMode dir DiscoverBuild
+        ""
+      ) |> catch | IoError { message } -> message
+    let _ = @test.assertTrue (@str.contains dupErr "duplicate import alias")
+    let _ = @fs.removeAll dir
+    ()
+  ) |> catch | IoError { message } -> @test.assertEq message ""
+
+fn tiPkgId : Array PackageInfo -> String -> Int -> Int
+fn tiPkgId pkgs target i =
+  if i < 0 || i >= @array.len pkgs then -1
+  else
+    let p = @array.at pkgs i
+    if p.path == target then p.pkgId else tiPkgId pkgs target (i + 1)
+
+test "test_import orders acyclic wbtest deps, skips bbtest-only back-edges, and catches wbtest cycles" =
+  (
+    let dir = @fs.mkdtemp "/tmp/tky-test-imp-wb-XXXXXX"
+    let _ = tiWrite (dir ++ "/tky.mod") "module \"tiw\"\nversion \"0.1.0\"\n"
+    let _ = tiWrite (dir ++ "/c/tky.pkg") "is_main false\nimport {}\n"
+    let _ = tiWrite (dir ++ "/c/c.tky") "pub fn helper : Unit -> Int\npub fn helper () = 7\n"
+    let _ = tiWrite (dir ++ "/a/tky.pkg") "is_main false\nimport {}\ntest_import {\n  \"tiw/b\"\n  \"tiw/c\"\n}\n"
+    let _ = tiWrite (dir ++ "/a/a.tky") "pub fn val : Unit -> Int\npub fn val () = 1\n"
+    let _ = tiWrite (dir ++ "/a/a_wbtest.tky") "test \"wb uses c\" =\n  @test.assertEq (@c.helper ()) 7\n"
+    let _ = tiWrite (dir ++ "/a/a_test.tky") "test \"bb uses b\" =\n  @test.assertEq (@b.dbl ()) 2\n"
+    let _ = tiWrite (dir ++ "/b/tky.pkg") "is_main false\nimport {\n  \"tiw/a\"\n}\n"
+    let _ = tiWrite (dir ++ "/b/b.tky") "pub fn dbl : Unit -> Int\npub fn dbl () = @a.val () * 2\n"
+    let g = discoverWorkspaceWithMode dir DiscoverTest
+    let idA = tiPkgId g.packages "tiw/a" 0
+    let idB = tiPkgId g.packages "tiw/b" 0
+    let idC = tiPkgId g.packages "tiw/c" 0
+    let _ = @test.assertTrue (idC >= 0 && idA >= 0 && idB >= 0)
+    let _ = @test.assertTrue (idC < idA)
+    let _ = @test.assertTrue (idA < idB)
+    let _ = tiWrite (dir ++ "/a/a_wbtest.tky") "test \"wb cycle\" =\n  @test.assertEq (@b.dbl ()) 2\n"
+    let cycErr =
+      (
+        let _ = discoverWorkspaceWithMode dir DiscoverTest
+        ""
+      ) |> catch | IoError { message } -> message
+    let _ = @test.assertTrue (@str.contains cycErr "import cycle detected")
+    let _ = @fs.removeAll dir
+    ()
+  ) |> catch | IoError { message } -> @test.assertEq message ""
