@@ -72,6 +72,15 @@ Security review of Tsukuyomi follows `cloudflare/security-audit-skill` pinned at
 - **Role separation.** Read-only vulnerability assessment, audit execution, and audit-context preparation are separated from vulnerability remediation and independent re-verification.
 - **Public repository boundary.** Tsukuyomi is a public repository. Unfixed `baseline.json` files, raw audit packets, raw reports, and other unpublished audit artifacts stay strictly outside the repository, with zero tracked symbolic links. Only post-fix summaries are recorded in `docs/audit/`.
 
+### Explicit Package Imports, `pub export`, `std/prelude`, and `test_import`
+
+- **Rejected `using` / `pub using`:** We do not import foreign package symbols into local unqualified scope. Every non-prelude dependency uses `@alias.sym`.
+- **Single public re-export syntax (`pub export @pkg { ... }`):** `pub export` forwards symbols in `.iface`, MIR, and LLVM IR directly to the origin package's canonical symbol with zero wrapper functions. The declaring package itself cannot reference re-exported symbols without `@pkg.`.
+- **Minimal default `std/prelude` and opt-in per-package `prelude { ... }`:** `std/prelude` exposes only `Option`/`Result`/`Nullable`/`Nullish` and their constructors via `pub export`. Custom preludes are per-`tky.pkg` only (rejected in `tky.mod`), restricted to leaf `.../prelude` packages with zero direct non-test `pub` definitions, excluded from `import`/`test_import`, and forbidden from shadowing on conflict.
+- **No unnecessary `as @alias`:** Default binding names equal the final path segment (e.g., `"std/internal/num_core"` -> `@num_core`). `TKY-LINT-016` flags any `as @alias` unless disambiguating a leaf collision, built-in alias collision, or blackbox `ownLeaf` self-alias collision.
+- **Explicit `test_import { ... }`:** Test-only dependencies declare in `test_import { ... }`, keeping production DAGs, builds, and cycle checks isolated from test harnesses (`std/oracle`, `std/pbt`, `std/expect`).
+- **Single canonical public owner:** `no-public-reexport` (`TKY-LINT-022`) and `no-duplicate-public-export` (`TKY-LINT-023`) warn when non-`prelude` packages re-export non-`internal` packages or expose duplicate public owners for an origin symbol.
+
 ## Related Documentation
 
 - [Canonical Design Specification (`docs/DESIGN.md`)](DESIGN.md)
