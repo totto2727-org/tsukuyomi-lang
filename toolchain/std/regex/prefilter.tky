@@ -3,7 +3,12 @@
 record SearchFilter {
   bitmap : Array Int,
   prefixes : Array (Array Int),
-  required : Array Int
+  required : Array Int,
+  bitmapU8 : Array U8,
+  singlePrefix : String,
+  prefixStrs : Array String,
+  requiredStr : String,
+  completeBytes : Bool
 }
 
 fn filterLead : Int -> Int
@@ -117,6 +122,61 @@ fn filterRequired node =
       filterInner xs (filterRunEnd xs i + 1) (@array.len xs) 0
     | _ -> @array.empty ()
 
+fn pushValidUtf8 : MutableBuffer -> Int -> Bool with { Mut }
+fn pushValidUtf8 buf cp =
+  if cp < 0 || cp == 65533 || cp > 1114111 || (cp >= 55296 && cp <= 57343) then false
+  else if cp < 128 then
+    let _ = @mutableBuffer.pushByte buf cp
+    true
+  else if cp < 2048 then
+    let _ = @mutableBuffer.pushByte buf (192 + cp / 64)
+    let _ = @mutableBuffer.pushByte buf (128 + cp % 64)
+    true
+  else if cp < 65536 then
+    let _ = @mutableBuffer.pushByte buf (224 + cp / 4096)
+    let _ = @mutableBuffer.pushByte buf (128 + (cp / 64) % 64)
+    let _ = @mutableBuffer.pushByte buf (128 + cp % 64)
+    true
+  else
+    let _ = @mutableBuffer.pushByte buf (240 + cp / 262144)
+    let _ = @mutableBuffer.pushByte buf (128 + (cp / 4096) % 64)
+    let _ = @mutableBuffer.pushByte buf (128 + (cp / 64) % 64)
+    let _ = @mutableBuffer.pushByte buf (128 + cp % 64)
+    true
+
+fn encodeValidScalarsLoop : Array Int -> Int -> Int -> MutableBuffer -> Bool with { Mut }
+fn encodeValidScalarsLoop run i n buf =
+  if i >= n then true
+  else if pushValidUtf8 buf (@array.getOr run i (-1)) then
+    encodeValidScalarsLoop run (i + 1) n buf
+  else false
+
+fn encodeValidScalars : Array Int -> String with { Mut }
+fn encodeValidScalars run =
+  let n = @array.len run
+  if n == 0 then ""
+  else
+    let buf = @mutableBuffer.withCapacity n
+    if encodeValidScalarsLoop run 0 n buf then @mutableBuffer.toString buf else ""
+
+fn encodeAllPrefixesLoop : Array (Array Int) -> Int -> Int -> MutableArray String -> Bool with { Mut }
+fn encodeAllPrefixesLoop runs i n out =
+  if i < 0 || i >= n || i >= @array.len runs then true
+  else
+    let s = encodeValidScalars (@array.at runs i)
+    if @str.len s == 0 then false
+    else
+      let _ = @mutableArray.push out s
+      encodeAllPrefixesLoop runs (i + 1) n out
+
+fn buildBitmapU8Loop : Array Int -> Int -> MutableArray U8 -> Array U8 with { Mut }
+fn buildBitmapU8Loop marks i out =
+  if i >= 256 then @mutableArray.toArray out
+  else
+    let b : U8 = @numrt.cast (@array.getOr marks i 0)
+    let _ = @mutableArray.push out b
+    buildBitmapU8Loop marks (i + 1) out
+
 -- Keep the lead-byte bitmap expanded. One direct load in the skip loop
 -- avoids a division and a variable-width shift on every rejected byte.
 fn buildFilter : RNode -> SearchFilter with { Mut }
@@ -124,10 +184,38 @@ fn buildFilter node =
   let marks = makeIntArray 256 0
   let runs = @mutableArray.new ()
   let inner = filterRequired node
+  let requiredStr = encodeValidScalars inner
   if filterCollect node marks runs then
-    SearchFilter { bitmap = @mutableArray.toArray marks, prefixes = @mutableArray.toArray runs, required = inner }
+    let bitmap = @mutableArray.toArray marks
+    let prefixes = @mutableArray.toArray runs
+    let pCount = @array.len prefixes
+    let pStrBuf = @mutableArray.withCapacity pCount
+    let allOk = pCount > 0 && encodeAllPrefixesLoop prefixes 0 pCount pStrBuf
+    let pStrs = if allOk then @mutableArray.toArray pStrBuf else @array.empty ()
+    let singlePrefix = if allOk && pCount == 1 then @array.getOr pStrs 0 "" else ""
+    let prefixStrs = if allOk && pCount >= 2 then pStrs else @array.empty ()
+    let bitmapU8 = buildBitmapU8Loop bitmap 0 (@mutableArray.withCapacity 256)
+    SearchFilter {
+      bitmap = bitmap,
+      prefixes = prefixes,
+      required = inner,
+      bitmapU8 = bitmapU8,
+      singlePrefix = singlePrefix,
+      prefixStrs = prefixStrs,
+      requiredStr = requiredStr,
+      completeBytes = allOk
+    }
   else
-    SearchFilter { bitmap = @array.empty (), prefixes = @array.empty (), required = inner }
+    SearchFilter {
+      bitmap = @array.empty (),
+      prefixes = @array.empty (),
+      required = inner,
+      bitmapU8 = @array.empty (),
+      singlePrefix = "",
+      prefixStrs = @array.empty (),
+      requiredStr = requiredStr,
+      completeBytes = false
+    }
 
 fn filterMatches : Array Int -> String -> Int -> Int -> Int -> Bool
 fn filterMatches run s pos end i =
@@ -162,12 +250,45 @@ fn filterBoundary s st i =
       let next = filterAdvance s i b
       if next > st then next else st
 
+fn matchBytesAtStr : String -> Int -> String -> Int -> Int -> Bool
+fn matchBytesAtStr s pos pat i plen =
+  if i >= plen then true
+  else if i >= 0 && pos + i >= 0 && pos + i < @str.len s && i < @str.len pat then
+    if @str.at s (pos + i) == @str.at pat i then
+      matchBytesAtStr s pos pat (i + 1) plen
+    else false
+  else false
+
+fn anyPrefixStrAt : Array String -> String -> Int -> Int -> Int -> Bool
+fn anyPrefixStrAt pats s pos i n =
+  if i < 0 || i >= n || i >= @array.len pats then false
+  else
+    let pat = @array.at pats i
+    if matchBytesAtStr s pos pat 0 (@str.len pat) then true
+    else anyPrefixStrAt pats s pos (i + 1) n
+
+fn scanPrefixStrs : String -> Int -> Int -> Array U8 -> Array String -> Int
+fn scanPrefixStrs s pos slen bitmapU8 pats =
+  if pos >= slen then slen + 1
+  else if pos >= 0 && pos < @str.len s then
+    let b = @str.at s pos
+    if b >= 0 && b < @array.len bitmapU8 && @array.at bitmapU8 b != (0 : U8) && anyPrefixStrAt pats s pos 0 (@array.len pats) then pos
+    else scanPrefixStrs s (pos + 1) slen bitmapU8 pats
+  else slen + 1
+
 fn nextCandidate : SearchFilter -> String -> Int -> Int -> Int
 fn nextCandidate f s st slen =
-  let b = @str.byteAtOr s st (-1)
-  if st < 0 then filterScan f s 0 slen
-  else if b >= 128 && b < 192 then filterScan f s (filterBoundary s st (st - 1)) slen
-  else filterScan f s st slen
+  let start = if st < 0 then 0 else st
+  if @str.len f.singlePrefix > 0 then
+    let p = @str.indexOfFrom s f.singlePrefix start
+    if p < 0 then slen + 1 else p
+  else if @array.len f.prefixStrs > 0 then
+    scanPrefixStrs s start slen f.bitmapU8 f.prefixStrs
+  else
+    let b = @str.byteAtOr s st (-1)
+    if st < 0 then filterScan f s 0 slen
+    else if b >= 128 && b < 192 then filterScan f s (filterBoundary s st (st - 1)) slen
+    else filterScan f s st slen
 
 fn filterScan : SearchFilter -> String -> Int -> Int -> Int
 fn filterScan f s st slen =
@@ -190,5 +311,10 @@ fn filterContains run s pos end =
 
 fn filterStart : SearchFilter -> String -> Int -> Int -> Int
 fn filterStart f s st slen =
-  let pos = nextCandidate f s st slen
-  if @array.len f.required == 0 || filterContains f.required s pos slen then pos else slen + 1
+  let start = if st < 0 then 0 else st
+  if @str.len f.requiredStr > 0 then
+    if @str.indexOfFrom s f.requiredStr start < 0 then slen + 1
+    else nextCandidate f s st slen
+  else
+    let pos = nextCandidate f s st slen
+    if @array.len f.required == 0 || filterContains f.required s pos slen then pos else slen + 1
