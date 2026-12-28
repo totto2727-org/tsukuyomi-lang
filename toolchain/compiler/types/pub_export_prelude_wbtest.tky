@@ -1,0 +1,261 @@
+-- Whitebox tests for Item 543: `pub export @pkg { ... }`, `std/prelude`, per-`tky.pkg` custom `prelude`,
+-- Addenda 2/3/5/6 diagnostics, multi-segment `std/internal/...`, and `TKY_STRICT_STD_IMPORTS`.
+
+fn pepCountCode : Array @diag.Diagnostic -> String -> Int -> Int
+fn pepCountCode ds code i =
+  if i < 0 || i >= @array.len ds then 0
+  else
+    let hit = if (@array.at ds i).code == code then 1 else 0
+    hit + pepCountCode ds code (i + 1)
+
+fn pepHasMsg : Array @diag.Diagnostic -> String -> Int -> Bool
+fn pepHasMsg ds needle i =
+  if i < 0 || i >= @array.len ds then false
+  else if @str.contains (@array.at ds i).message needle then true
+  else pepHasMsg ds needle (i + 1)
+
+fn pepCountSev : Array @diag.Diagnostic -> String -> Int -> Int -> Int
+fn pepCountSev ds code wantRank i =
+  if i < 0 || i >= @array.len ds then 0
+  else
+    let d = @array.at ds i
+    let hit = if d.code == code && @diag.severityRank d.severity == wantRank then 1 else 0
+    hit + pepCountSev ds code wantRank (i + 1)
+
+fn pepCheckDir : String -> (Bool, Array @diag.Diagnostic, CheckedWorkspace) ! [IoError] with { Fs, Env, Mut, Async }
+fn pepCheckDir dir =
+  let g = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverWorkspace
+  let res = checkWorkspaceIncrementalWithDiagnostics g ModeNormal (@mutableMap.new ()) (@mutableMap.new ()) true
+  (not (@diag.hasErrorDiagnostics res.diags), res.diags, res.inc.ws)
+
+fn pepWrite : String -> String -> String -> Unit ! [IoError] with { Fs }
+fn pepWrite dir rel content =
+  let full = dir ++ "/" ++ rel
+  let parts = @str.split rel "/"
+  let _ =
+    if @array.len parts > 1 then
+      let parent = @str.sliceClamped full 0 (@str.len full - @str.len (@array.at parts (@array.len parts - 1)) - 1)
+      @fs.mkdirAll parent
+    else @fs.mkdirAll dir
+  @fs.writeFile full content
+
+test "pub export enforces zero bare local access and forwards all symbol kinds transitively" =
+  (
+    let dir = tsMkDir "pe-bare"
+    let _ = pepWrite dir "tky.mod" "module \"pe\"\nversion \"0.1.0\"\n"
+    let _ = pepWrite dir "sub/tky.pkg" "is_main false\nimport {}\n"
+    let _ = pepWrite dir "sub/sub.tky" (
+      "pub fn addOne : Int -> Int\n" ++
+      "pub fn addOne x = x + 1\n" ++
+      "pub(all) type Box = Full Int | Empty\n" ++
+      "pub(all) record Pair { a : Int, b : Int }\n" ++
+      "pub error Boom { msg : String }\n" ++
+      "pub capability Store { get : Unit -> Int }\n" ++
+      "pub layer LiveStore : Store = { get = \\() -> 7 }\n" ++
+      "pub(all) trait Labelable a { label : a -> String }\n" ++
+      "impl Labelable for Pair { label = \\p -> @int.toString p.a }\n" ++
+      "type Opaque = Hidden Int\n" ++
+      "fn secret : Int -> Int\n" ++
+      "fn secret x = x\n" ++
+      "pub fn usePrivLocal : Int -> Int\n" ++
+      "pub fn usePrivLocal x =\n" ++
+      "  match Hidden x with\n" ++
+      "    | Hidden n -> secret n\n"
+    )
+    -- Valid re-exporter uses @sub.addOne internally
+    let _ = pepWrite dir "mid/tky.pkg" "is_main false\nimport {\n  \"pe/sub\"\n}\n"
+    let _ = pepWrite dir "mid/mid.tky" (
+      "pub export @sub { addOne, Box, Full, Empty, Pair, Boom, Store, LiveStore, Labelable }\n" ++
+      "pub fn wrap : Int -> Int\n" ++
+      "pub fn wrap x = @sub.addOne x\n"
+    )
+    let _ = pepWrite dir "top/tky.pkg" "is_main false\nimport {\n  \"pe/mid\"\n}\n"
+    let _ = pepWrite dir "top/top.tky" (
+      "pub export @mid { addOne, Box, Full, Empty, Pair, Boom, Store, LiveStore, Labelable, wrap }\n"
+    )
+    let _ = pepWrite dir "app/tky.pkg" "is_main false\nimport {\n  \"pe/top\"\n}\n"
+    let _ = pepWrite dir "app/app.tky" (
+      "pub fn useAll : Unit -> Int with { @top.Store }\n" ++
+      "pub fn useAll () =\n" ++
+      "  let p = @top.Pair { a = @top.addOne 1, b = @top.wrap 2 }\n" ++
+      "  let v =\n" ++
+      "    match @top.Full p.a with\n" ++
+      "      | @top.Full n -> n\n" ++
+      "      | @top.Empty -> 0\n" ++
+      "  let e = (raise (@top.Boom { msg = \"x\" })) |> catch | @top.Boom { msg = _ } -> 1\n" ++
+      "  v + e + @top.Store.get ()\n" ++
+      "pub fn run : Unit -> Int\n" ++
+      "pub fn run () = useAll () |> Effect.provide @top.LiveStore\n"
+    )
+    let (okValid, dValid, _) = pepCheckDir dir
+    let _ = @test.assertTrue okValid
+    let _ = @test.assertEq (@diag.countErrorDiagnostics dValid) 0
+
+    -- Mandatory negative test: bare `addOne` inside `mid` MUST fail (TKY-TYPE-008)!
+    let _ = pepWrite dir "mid/mid.tky" (
+      "pub export @sub { addOne }\n" ++
+      "pub fn bad : Int -> Int\n" ++
+      "pub fn bad x = addOne x\n"
+    )
+    let (okBare, dBare, _) = pepCheckDir dir
+    let _ = @test.assertTrue (not okBare)
+    let _ = @test.assertTrue (pepCountCode dBare "TKY-TYPE-008" 0 > 0)
+
+    -- Private symbol & opaque ctor re-export MUST fail
+    let _ = pepWrite dir "mid/mid.tky" "pub export @sub { secret, Hidden }\n"
+    let (okPriv, dPriv, _) = pepCheckDir dir
+    let _ = @test.assertTrue (not okPriv)
+    let _ = @test.assertTrue (pepCountCode dPriv "TKY-TYPE-004" 0 > 0)
+    let _ = @test.assertTrue (pepCountCode dPriv "TKY-TYPE-002" 0 > 0)
+    let _ = tsRmDir dir
+    ()
+  ) |> catch | IoError { message } -> @test.assertEq message ""
+
+test "Addendum 2, 5, 6 custom prelude rules, rejections, conflict errors, and cycles" =
+  (
+    -- 1. Valid custom prelude (composed strictly via pub export) works without import duplication
+    let dir = tsMkDir "pe-custom-pre"
+    let _ = pepWrite dir "tky.mod" "module \"cp\"\nversion \"0.1.0\"\n"
+    let _ = pepWrite dir "ui/tky.pkg" "is_main false\nimport {}\n"
+    let _ = pepWrite dir "ui/ui.tky" (
+      "pub(all) type Btn = Primary | Secondary\n" ++
+      "pub error UiErr { msg : String }\n" ++
+      "pub fn renderBtn : Btn -> Int\n" ++
+      "pub fn renderBtn b =\n" ++
+      "  match b with\n" ++
+      "    | Primary -> 1\n" ++
+      "    | Secondary -> 2\n"
+    )
+    let _ = pepWrite dir "ui/prelude/tky.pkg" "is_main false\nimport {\n  \"cp/ui\"\n}\n"
+    let _ = pepWrite dir "ui/prelude/prelude.tky" (
+      "pub export @ui { Btn, Primary, Secondary, UiErr, renderBtn }\n" ++
+      "fn _a : Int -> Int\n" ++
+      "fn _a n =\n" ++
+      "  if n <= 0 then @ui.renderBtn @ui.Primary else _b (n - 1)\n" ++
+      "fn _b : Int -> Int\n" ++
+      "fn _b n = _a n\n"
+    )
+    let _ = pepWrite dir "ui/prelude/prelude_wbtest.tky" "pub fn wbHelper () = 1\ntest \"wb\" = @test.assertEq (wbHelper ()) 1\n"
+    let _ = pepWrite dir "app/tky.pkg" "is_main false\nprelude {\n  \"cp/ui/prelude\"\n}\n"
+    let _ = pepWrite dir "app/app.tky" (
+      "pub fn go : Unit -> Int ! [UiErr]\n" ++
+      "pub fn go () = renderBtn Primary\n"
+    )
+    let (okValid, dValid, _) = pepCheckDir dir
+    let _ = @test.assertTrue okValid
+    let _ = @test.assertEq (@diag.countErrorDiagnostics dValid) 0
+    let _ = @test.assertEq (pepCountCode dValid "TKY-LINT-019" 0) 0
+    let _ = @test.assertEq (pepCountCode dValid "TKY-LINT-020" 0) 0
+
+    -- 2. Addendum 6: direct pub fn / pub type inside .../prelude normal file MUST fail (DiagError)
+    let _ = pepWrite dir "ui/prelude/bad.tky" "pub fn directPub : Int -> Int\npub fn directPub x = x\npub type DirectTy = DOne\n"
+    let (okDirectPub, dDirectPub, _) = pepCheckDir dir
+    let _ = @test.assertTrue (not okDirectPub)
+    let _ = @test.assertTrue (pepHasMsg dDirectPub "direct `pub`" 0)
+    let _ = @fs.removeAll (dir ++ "/ui/prelude/bad.tky")
+
+    -- 3. Addendum 3: unused custom prelude warns TKY-LINT-019 (SevWarning)
+    let _ = pepWrite dir "app/app.tky" "pub fn unused : Int -> Int\npub fn unused x = x\n"
+    let (okUnused, dUnused, _) = pepCheckDir dir
+    let _ = @test.assertTrue okUnused
+    let _ = @test.assertEq (pepCountSev dUnused "TKY-LINT-019" 1 0) 1
+
+    -- 4. Addendum 3: redundant qualifier warns TKY-LINT-020, and shadowing / conflict exclude it
+    let _ = pepWrite dir "app/tky.pkg" "is_main false\nimport {\n  \"cp/ui\"\n}\nprelude {\n  \"cp/ui/prelude\"\n}\n"
+    let _ = pepWrite dir "app/app.tky" (
+      "pub fn red : Unit -> Int\n" ++
+      "pub fn red () = @ui.renderBtn @ui.Primary\n" ++
+      "pub fn sh : Int -> Int\n" ++
+      "pub fn sh renderBtn = renderBtn + @ui.renderBtn @ui.Secondary\n"
+    )
+    let (okRed, dRed, wsRed) = pepCheckDir dir
+    let _ = @test.assertTrue okRed
+    -- @ui.Primary (1x) + @ui.Secondary (1x) + @ui.renderBtn (1x unshadowed) = 3, shadowed @ui.renderBtn excluded!
+    let _ = @test.assertEq (pepCountSev dRed "TKY-LINT-020" 1 0) 3
+    let appCp = semTestPkgByPath wsRed.packages "cp/app" 0
+    let _ = @test.assertTrue (@array.len appCp.redundantPreludeQuals >= 3)
+
+    -- 5. Multi-prelude conflict: errors on unqualified ref, passes & suppresses TKY-LINT-020 when qualified!
+    let _ = pepWrite dir "alt/tky.pkg" "is_main false\nimport {}\n"
+    let _ = pepWrite dir "alt/alt.tky" "pub fn renderBtn : Int -> Int\npub fn renderBtn x = x\n"
+    let _ = pepWrite dir "alt/prelude/tky.pkg" "is_main false\nimport {\n  \"cp/alt\"\n}\n"
+    let _ = pepWrite dir "alt/prelude/prelude.tky" "pub export @alt { renderBtn }\n"
+    let _ = pepWrite dir "app/tky.pkg" "is_main false\nimport {\n  \"cp/ui\"\n  \"cp/alt\"\n}\nprelude {\n  \"cp/ui/prelude\"\n  \"cp/alt/prelude\"\n}\n"
+    let _ = pepWrite dir "app/app.tky" "pub fn amb : Unit -> Int\npub fn amb () = renderBtn Primary\n"
+    let (okAmb, dAmb, _) = pepCheckDir dir
+    let _ = @test.assertTrue (not okAmb)
+    let _ = @test.assertTrue (pepHasMsg dAmb "ambiguous unqualified symbol" 0)
+    let _ = pepWrite dir "app/app.tky" "pub fn qual : Unit -> Int\npub fn qual () = @ui.renderBtn Primary + @alt.renderBtn 1\n"
+    let (okQual, dQual, _) = pepCheckDir dir
+    let _ = @test.assertTrue okQual
+    -- @ui.renderBtn must NOT trigger TKY-LINT-020 because `renderBtn` conflicts across preludes!
+    let _ = @test.assertEq (pepCountCode dQual "TKY-LINT-020" 0) 0
+    let _ = tsRmDir dir
+
+    -- 6. Cycle through custom prelude detected by topoVisit
+    let cycDir = tsMkDir "pe-cyc"
+    let _ = pepWrite cycDir "tky.mod" "module \"cyc\"\nversion \"0.1.0\"\n"
+    let _ = pepWrite cycDir "a/tky.pkg" "is_main false\nprelude {\n  \"cyc/b/prelude\"\n}\n"
+    let _ = pepWrite cycDir "a/a.tky" "pub fn f () = 1\n"
+    let _ = pepWrite cycDir "b/prelude/tky.pkg" "is_main false\nimport {\n  \"cyc/a\"\n}\n"
+    let _ = pepWrite cycDir "b/prelude/p.tky" "pub export @a { f }\n"
+    let cycErr =
+      (
+        let _ = @pkg.discoverWorkspaceWithMode cycDir @pkg.DiscoverWorkspace
+        ""
+      ) |> catch | IoError { message } -> message
+    let _ = @test.assertTrue (@str.contains cycErr "cycle")
+    let _ = tsRmDir cycDir
+
+    -- 7. Rejections: prelude in tky.mod, non-prelude leaf, as @alias, .../prelude in import (Addendum 5)
+    let badMod = @pkg.parsePkgManifestFull "tky.pkg" "is_main false\nprelude {\n  \"cp/ui\"\n}\n"
+    let _ =
+      match badMod with
+        | Err m -> @test.assertTrue (@str.contains m "/prelude")
+        | Ok _ -> @test.assertTrue false
+    let badAs = @pkg.parsePkgManifestFull "tky.pkg" "is_main false\nprelude {\n  \"cp/ui/prelude\" as @up\n}\n"
+    let _ =
+      match badAs with
+        | Err m -> @test.assertTrue (@str.contains m "as @alias")
+        | Ok _ -> @test.assertTrue false
+    let badImp = @pkg.parsePkgManifestFull "tky.pkg" "is_main false\nimport {\n  \"std/prelude\"\n}\n"
+    let _ =
+      match badImp with
+        | Err m -> @test.assertTrue (@str.contains m "cannot be listed in 'import'")
+        | Ok _ -> @test.assertTrue false
+    let badTgtImp = @pkg.parsePkgManifestFull "tky.pkg" "is_main false\ntarget native {\n  import {\n    \"std/ui/prelude\" as @u\n  }\n}\n"
+    let _ =
+      match badTgtImp with
+        | Err m -> @test.assertTrue (@str.contains m "cannot be listed in 'import'")
+        | Ok _ -> @test.assertTrue false
+    let redStd = @pkg.parsePkgManifestFull "tky.pkg" "is_main false\nprelude {\n  \"std/prelude\"\n}\n"
+    let _ =
+      match redStd with
+        | Ok m -> @test.assertTrue (m.redundantStdPreludeLine > 0)
+        | Err _ -> @test.assertTrue false
+    let modDir = tsMkDir "pe-mod-pre"
+    let _ = pepWrite modDir "tky.mod" "module \"mp\"\nprelude {\n  \"mp/ui/prelude\"\n}\n"
+    let _ = pepWrite modDir "tky.pkg" "is_main false\n"
+    let _ = pepWrite modDir "a.tky" "pub fn x () = 1\n"
+    let modErr =
+      (
+        let _ = @pkg.discoverWorkspaceWithMode modDir @pkg.DiscoverWorkspace
+        ""
+      ) |> catch | IoError { message } -> message
+    let _ = @test.assertTrue (@str.contains modErr "tky.mod")
+    let _ = tsRmDir modDir
+    ()
+  ) |> catch | IoError { message } -> @test.assertEq message ""
+
+test "duplicate std/prelude in tky.pkg emits DiagWarning TKY-LINT-021, not DiagError" =
+  (
+    let dir = tsMkDir "pe-std-dup"
+    let _ = pepWrite dir "tky.mod" "module \"dp\"\nversion \"0.1.0\"\n"
+    let _ = pepWrite dir "tky.pkg" "is_main false\nprelude {\n  \"std/prelude\"\n}\n"
+    let _ = pepWrite dir "a.tky" "pub fn ok : Int -> Int\npub fn ok x = x\n"
+    let (ok, ds, _) = pepCheckDir dir
+    let _ = @test.assertTrue ok
+    let _ = @test.assertEq (pepCountSev ds "TKY-LINT-021" 1 0) 1
+    let _ = tsRmDir dir
+    ()
+  ) |> catch | IoError { message } -> @test.assertEq message ""

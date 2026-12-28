@@ -341,11 +341,27 @@ fn lintOnePkg p checkedByPath sourcesMap =
     let _ =
       match @map.getOpt checkedByPath p.path with
         | Some cp ->
+          let reDiags = @check_lint.lintNoPublicReexportPackage p cp sourcesMap
+          let _ = appendDiags reDiags 0 (@array.len reDiags) out
           let _ = lintFloatFilesFromMap sourcesMap p.sourceFiles 0 (@array.len p.sourceFiles) cp.exprTys out
           let _ = lintFloatFilesFromMap sourcesMap p.wbtestFiles 0 (@array.len p.wbtestFiles) cp.exprTys out
           lintFloatFilesFromMap sourcesMap p.bbtestFiles 0 (@array.len p.bbtestFiles) cp.exprTys out
         | None -> ()
     (@mutableArray.toArray out, resPkgFile, resPkgContent)
+
+pub fn lintStdPublicReexports :
+  Array @pkg.PackageInfo -> Map String @typ.CheckedPkg -> Map String String ->
+  MutableArray @check_lint.CheckDiag -> Unit with { Mut }
+pub fn lintStdPublicReexports pkgsArr checkedByPath sourcesMap out =
+  @array.fold (\_ item ->
+    let p : @pkg.PackageInfo = item
+    if p.isStd then
+      match @map.getOpt checkedByPath p.path with
+        | Some cp ->
+          let ds = @check_lint.lintNoPublicReexportPackage p cp sourcesMap
+          appendDiags ds 0 (@array.len ds) out
+        | None -> ()
+    else ()) () pkgsArr
 
 fn mergePkgLintResults :
   Array (Array @check_lint.CheckDiag, String, String) -> Int ->
@@ -382,12 +398,21 @@ pub fn checkPkgsLintParallel pkgsArr checkedByPath sourcesMap out pkgSourcesOut 
   else
     checkPkgsLintSerial pkgsArr 0 checkedByPath sourcesMap out pkgSourcesOut
 
+fn concatCheckDiags : Array @check_lint.CheckDiag -> Array @check_lint.CheckDiag -> Array @check_lint.CheckDiag with { Mut }
+fn concatCheckDiags a b =
+  if @array.len b == 0 then a
+  else if @array.len a == 0 then b
+  else
+    let out = @mutableArray.fromArray a
+    let _ = appendDiags b 0 (@array.len b) out
+    @mutableArray.toArray out
+
 fn checkFilesLoop :
-  Array (String, Array (String, String)) -> Map String String -> Int -> Int ->
+  Array (String, Array (String, String)) -> Map String String -> Map String (Array @check_lint.CheckDiag) -> Int -> Int ->
   Array Int -> Bool -> Bool -> Bool ->
-  MutableArray @check_lint.CheckDiag -> Int ->
+  MutableArray @check_lint.CheckDiag -> MutableMap String Bool -> Int ->
   Result (Array @check_lint.CheckDiag, Int) String ! [IoError] with { Fs, @wasm_runner.WasmRunner, Mut }
-fn checkFilesLoop files sourcesMap i n sessions noFmt noLint doFix allDiags fixedCount =
+fn checkFilesLoop files sourcesMap extraFixesByFile i n sessions noFmt noLint doFix allDiags fixedPreludeFiles fixedCount =
   if i < 0 || i >= n || i >= @array.len files then Ok (@mutableArray.toArray allDiags, fixedCount)
   else
     let (file, aliases) = @array.at files i
@@ -416,10 +441,16 @@ fn checkFilesLoop files sourcesMap i n sessions noFmt noLint doFix allDiags fixe
         let diags0 = @check_lint.runUnifiedCheckWithFlags file src opts false false pluginDiags
         let (finalDiags, nextFixed) =
           if doFix then
+            let extraFixes = @map.getOr extraFixesByFile file []
+            let combinedFixes = concatCheckDiags diags0 extraFixes
             let (afterLint, cntLint) =
-              match @check_lint.applyAutoFixes src diags0 with
+              match @check_lint.applyAutoFixes src combinedFixes with
                 | Ok pair -> pair
                 | Err _ -> (src, 0)
+            let _ =
+              if @array.len extraFixes > 0 && afterLint != src then
+                @mutableMap.set fixedPreludeFiles file true
+              else ()
             let afterFmt =
               if not noFmt then
                 match @fmt.formatSource afterLint with
@@ -434,23 +465,23 @@ fn checkFilesLoop files sourcesMap i n sessions noFmt noLint doFix allDiags fixe
           else
             (diags0, fixedCount)
         let _ = appendDiags finalDiags 0 (@array.len finalDiags) allDiags
-        checkFilesLoop files sourcesMap (i + 1) n sessions noFmt noLint doFix allDiags nextFixed
+        checkFilesLoop files sourcesMap extraFixesByFile (i + 1) n sessions noFmt noLint doFix allDiags fixedPreludeFiles nextFixed
 
 fn checkFilesWithSessions :
-  Array (String, Array (String, String)) -> Map String String -> Int -> Int ->
+  Array (String, Array (String, String)) -> Map String String -> Map String (Array @check_lint.CheckDiag) -> Int -> Int ->
   Array @check_plugin.PreparedPlugin -> Bool -> Bool -> Bool ->
-  MutableArray @check_lint.CheckDiag ->
+  MutableArray @check_lint.CheckDiag -> MutableMap String Bool ->
   Result (Array @check_lint.CheckDiag, Int) String ! [IoError] with { Fs, @wasm_runner.WasmRunner, Mut }
-fn checkFilesWithSessions files sourcesMap start stop preps noFmt noLint fix out =
+fn checkFilesWithSessions files sourcesMap extraFixesByFile start stop preps noFmt noLint fix out fixedPreludeFiles =
   if @array.len preps == 0 then
-    checkFilesLoop files sourcesMap start stop (@array.empty ()) noFmt noLint fix out 0
+    checkFilesLoop files sourcesMap extraFixesByFile start stop (@array.empty ()) noFmt noLint fix out fixedPreludeFiles 0
   else
     match openPluginSessions preps with
       | Err msg -> Err msg
       | Ok sessions ->
         let res =
           (
-            checkFilesLoop files sourcesMap start stop sessions noFmt noLint fix out 0
+            checkFilesLoop files sourcesMap extraFixesByFile start stop sessions noFmt noLint fix out fixedPreludeFiles 0
           ) |> catch
             | IoError { message } ->
               let _ = closePluginSessions sessions 0 (@array.len sessions)
@@ -477,14 +508,16 @@ fn mergeChecks parts i out fixed =
         let _ = appendDiags ds 0 (@array.len ds) out
         mergeChecks parts (i + 1) out (fixed + count)
 
-pub fn checkFilesWithSources :
-  Array (String, Array (String, String)) -> Map String String -> Array @check_plugin.PreparedPlugin -> Bool -> Bool -> Bool ->
-  MutableArray @check_lint.CheckDiag -> Result (Array @check_lint.CheckDiag, Int) String ! [IoError] with { Fs, @wasm_runner.WasmRunner, Async, Mut }
-pub fn checkFilesWithSources files sourcesMap preps noFmt noLint fix out =
+pub fn checkFilesWithSourcesAndFixes :
+  Array (String, Array (String, String)) -> Map String String -> Map String (Array @check_lint.CheckDiag) ->
+  Array @check_plugin.PreparedPlugin -> Bool -> Bool -> Bool ->
+  MutableArray @check_lint.CheckDiag -> MutableMap String Bool ->
+  Result (Array @check_lint.CheckDiag, Int) String ! [IoError] with { Fs, @wasm_runner.WasmRunner, Async, Mut }
+pub fn checkFilesWithSourcesAndFixes files sourcesMap extraFixesByFile preps noFmt noLint fix out fixedPreludeFiles =
   let n = @array.len files
   let jobs = @parallelism.jobs ()
   if fix || n < 4 || jobs <= 1 then
-    checkFilesWithSessions files sourcesMap 0 n preps noFmt noLint fix out
+    checkFilesWithSessions files sourcesMap extraFixesByFile 0 n preps noFmt noLint fix out fixedPreludeFiles
   else
     let chunkCount =
       if jobs < n then (if jobs > 0 then jobs else 1)
@@ -494,9 +527,15 @@ pub fn checkFilesWithSources files sourcesMap preps noFmt noLint fix out =
     let chunks = buildFileChunksLoop 0 n chunkSize (@mutableArray.new ())
     let checkChunk = \pair ->
       let (start, stop) = pair
-      checkFilesWithSessions files sourcesMap start stop preps noFmt noLint false (@mutableArray.new ())
+      checkFilesWithSessions files sourcesMap extraFixesByFile start stop preps noFmt noLint false (@mutableArray.new ()) (@mutableMap.new ())
     let parts = @array.parallelMapChunked 1 checkChunk chunks
     mergeChecks parts 0 out 0
+
+pub fn checkFilesWithSources :
+  Array (String, Array (String, String)) -> Map String String -> Array @check_plugin.PreparedPlugin -> Bool -> Bool -> Bool ->
+  MutableArray @check_lint.CheckDiag -> Result (Array @check_lint.CheckDiag, Int) String ! [IoError] with { Fs, @wasm_runner.WasmRunner, Async, Mut }
+pub fn checkFilesWithSources files sourcesMap preps noFmt noLint fix out =
+  checkFilesWithSourcesAndFixes files sourcesMap (@map.empty ()) preps noFmt noLint fix out (@mutableMap.new ())
 
 pub fn checkFiles :
   Array (String, Array (String, String)) -> Array @check_plugin.PreparedPlugin -> Bool -> Bool -> Bool ->

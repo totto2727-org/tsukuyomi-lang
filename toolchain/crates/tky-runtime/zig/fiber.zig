@@ -1293,13 +1293,17 @@ fn stepStacklessFiber(w: *TkyWorker, f: *TkyFiber) void {
                     }
                 }
                 f.ctx.fuel -= 1;
-                if (f.ctx.fuel <= 0 and
-                    f.top_frame != null and
-                    !abi.isCancelled(&f.ctx) and
-                    @atomicLoad(i32, &g_sched.live_fibers, .monotonic) > 1)
-                {
-                    f.park_kind = .preempt;
-                    return;
+                if (f.ctx.fuel <= 0) {
+                    if (f.top_frame != null and
+                        !abi.isCancelled(&f.ctx) and
+                        @atomicLoad(i32, &g_sched.live_fibers, .monotonic) > 1)
+                    {
+                        f.park_kind = .preempt;
+                        return;
+                    }
+                    if (!abi.isCancelled(&f.ctx)) {
+                        f.ctx.fuel = abi.SINGLE_FIBER_FUEL_BUDGET;
+                    }
                 }
             },
             .suspended => {

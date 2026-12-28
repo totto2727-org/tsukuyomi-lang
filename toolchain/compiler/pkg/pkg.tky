@@ -35,6 +35,8 @@ pub(all) record ParsedPkgManifest {
   supportedTargets : Array String,
   fileTargets : Map String (Array String),
   imports : Array ImportSpec,
+  preludes : Array String,
+  redundantStdPreludeLine : Int,
   cSources : Array String,
   nativeLibs : Array String,
   targetSections : Map String TargetSection
@@ -49,6 +51,8 @@ pub(all) record PackageInfo {
   supportedTargets : Array String,
   activeTarget : String,
   imports : Array ImportSpec,
+  preludes : Array String,
+  redundantStdPreludeLine : Int,
   cSources : Array String,
   nativeLibs : Array String,
   linkFlags : Array String,
@@ -74,8 +78,17 @@ pub(all) record WorkspaceGraph {
   moduleName : String,
   rootDir : String,
   packages : Array PackageInfo,
-  byPath : MutableMap String Int
+  byPath : MutableMap String Int,
+  strictStdImports : Bool
 }
+
+pub fn isPreludeExcludedPath : String -> Bool
+pub fn isPreludeExcludedPath path =
+  path == "std/prelude" || path == "std/option" || path == "std/result" || path == "std/nullable" || path == "std/nullish"
+
+pub fn isStrictStdImportsMode : Unit -> Bool with { Env }
+pub fn isStrictStdImportsMode () =
+  @env.getOr "TKY_STRICT_STD_IMPORTS" "" == "1"
 
 fn pkgJoinPath : String -> String -> String
 fn pkgJoinPath a b =
@@ -322,6 +335,8 @@ fn buildPackageInfoForTarget excluded activeTarget fileMode pkgPath dir isStd co
     supportedTargets = manifest.supportedTargets,
     activeTarget = activeTarget,
     imports = imports,
+    preludes = manifest.preludes,
+    redundantStdPreludeLine = manifest.redundantStdPreludeLine,
     cSources = if isNative then concatLists manifest.cSources sec.cSources else [],
     nativeLibs = if isNative then concatLists manifest.nativeLibs sec.nativeLibs else [],
     linkFlags = if isNative then sec.linkFlags else [],
@@ -468,6 +483,8 @@ fn emptyPackageInfo activeTarget =
     supportedTargets = defaultSupportedTargets (),
     activeTarget = activeTarget,
     imports = [],
+    preludes = [],
+    redundantStdPreludeLine = 0,
     cSources = [],
     nativeLibs = [],
     linkFlags = [],
@@ -499,6 +516,7 @@ fn topoVisit activeTarget checkSupport path byPathMap state out =
             | Err msg -> raise (IoError { message = msg })
         else ()
       let _ = topoVisitImports activeTarget checkSupport pkg.imports 0 (@array.len pkg.imports) byPathMap state out
+      let _ = topoVisitPreludes activeTarget checkSupport pkg.preludes 0 (@array.len pkg.preludes) byPathMap state out
       let _ = @mutableMap.set state path 2
       let assigned = PackageInfo {
         pkgId = @mutableArray.len out,
@@ -509,6 +527,8 @@ fn topoVisit activeTarget checkSupport path byPathMap state out =
         supportedTargets = pkg.supportedTargets,
         activeTarget = pkg.activeTarget,
         imports = pkg.imports,
+        preludes = pkg.preludes,
+        redundantStdPreludeLine = pkg.redundantStdPreludeLine,
         cSources = pkg.cSources,
         nativeLibs = resolveNativeLibs pkg.dir pkg.nativeLibs,
         linkFlags = pkg.linkFlags,
@@ -535,6 +555,18 @@ fn topoVisitImports activeTarget checkSupport imps i n byPathMap state out =
       else
         raise (IoError { message = "unknown imported package: " ++ imp.path })
     topoVisitImports activeTarget checkSupport imps (i + 1) n byPathMap state out
+
+fn topoVisitPreludes : String -> Bool -> Array String -> Int -> Int -> MutableMap String PackageInfo -> MutableMap String Int -> MutableArray PackageInfo -> Unit ! [IoError] with { Fs, Env, Mut }
+fn topoVisitPreludes activeTarget checkSupport pres i n byPathMap state out =
+  if i < 0 || i >= n || i >= @array.len pres then ()
+  else
+    let prePath = @array.at pres i
+    let _ =
+      if @mutableMap.has byPathMap prePath then
+        topoVisit activeTarget checkSupport prePath byPathMap state out
+      else
+        raise (IoError { message = "unknown prelude package: " ++ prePath })
+    topoVisitPreludes activeTarget checkSupport pres (i + 1) n byPathMap state out
 
 fn registerRawPkgs : Array PackageInfo -> Int -> Int -> MutableMap String PackageInfo -> Unit with { Mut }
 fn registerRawPkgs pkgs i n m =
@@ -632,6 +664,19 @@ fn enqueueStdIfAvail name seenStd availStd queue =
     else enqueueStdPath path seenStd queue
   else ()
 
+fn enqueueNumCoreIfAvail : MutableMap String Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn enqueueNumCoreIfAvail seenStd availStd queue =
+  if @mutableMap.has availStd "internal/num_core" then
+    enqueueStdPath "std/internal/num_core" seenStd queue
+  else
+    enqueueStdIfAvail "num_core" seenStd availStd queue
+
+fn enqueuePreludeIfAvail : String -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn enqueuePreludeIfAvail pkgPath seenStd availStd queue =
+  if not (isPreludeExcludedPath pkgPath) && @mutableMap.has availStd "prelude" then
+    enqueueStdPath "std/prelude" seenStd queue
+  else ()
+
 fn isPureStdStrBuiltin : String -> Bool
 fn isPureStdStrBuiltin mName =
   mName == "byteAt" || mName == "slice" || mName == "indexOfFrom" ||
@@ -687,15 +732,15 @@ fn isOptionReturningBuiltinRef alias mName =
     false
 
 fn scanSrcRefsChunk :
-  String -> Int -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> Int with { Mut }
-fn scanSrcRefsChunk s i n rem localAliases availStd seenStd queue =
+  String -> Int -> Int -> Int -> Bool -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> Int with { Mut }
+fn scanSrcRefsChunk s i n rem strictMode localAliases availStd seenStd queue =
   if i >= n || rem <= 0 then i
   else
     let b = @str.byteAtOr s i (-1)
     if b == 45 && i + 1 < n && @str.byteAtOr s (i + 1) (-1) == 45 then
-      scanSrcRefsChunk s (skipToNewlineByte s (i + 2) n) n (rem - 1) localAliases availStd seenStd queue
+      scanSrcRefsChunk s (skipToNewlineByte s (i + 2) n) n (rem - 1) strictMode localAliases availStd seenStd queue
     else if b == 34 then
-      scanSrcRefsChunk s (skipStrLitByte s (i + 1) n) n (rem - 1) localAliases availStd seenStd queue
+      scanSrcRefsChunk s (skipStrLitByte s (i + 1) n) n (rem - 1) strictMode localAliases availStd seenStd queue
     else if b == 64 && i + 1 < n && isIdentStart (@str.byteAtOr s (i + 1) (-1)) then
       let endIdx = scanIdentEnd s (i + 1) n
       let alias = @str.sliceClamped s (i + 1) endIdx
@@ -718,14 +763,15 @@ fn scanSrcRefsChunk s i n rem localAliases availStd seenStd queue =
               else if alias == "mutableSet" then
                 if isPureStdMutSetBuiltin mName then enqueueStdIfAvail "mutable_set" seenStd availStd queue else ()
               else if alias == "slab" then ()
-              else
+              else if not strictMode then
                 enqueueStdIfAvail alias seenStd availStd queue
+              else ()
             else ()
-          if isOptionReturningBuiltinRef alias mName then
+          if isOptionReturningBuiltinRef alias mName && (not strictMode || not (@mutableMap.has availStd "prelude")) then
             enqueueStdIfAvail "option" seenStd availStd queue
           else ()
         else ()
-      scanSrcRefsChunk s endIdx n (rem - 1) localAliases availStd seenStd queue
+      scanSrcRefsChunk s endIdx n (rem - 1) strictMode localAliases availStd seenStd queue
     else if isIdentStart b then
       let endIdx = scanIdentEnd s i n
       let prevB = if i > 0 then @str.byteAtOr s (i - 1) (-1) else 0
@@ -734,27 +780,35 @@ fn scanSrcRefsChunk s i n rem localAliases availStd seenStd queue =
           if isFastStdKeywordStart b then
             let word = @str.sliceClamped s i endIdx
             if word == "Option" || word == "Some" || word == "None" then
-              enqueueStdIfAvail "option" seenStd availStd queue
+              if not strictMode || not (@mutableMap.has availStd "prelude") then
+                enqueueStdIfAvail "option" seenStd availStd queue
+              else ()
             else if word == "Result" || word == "Ok" || word == "Err" then
-              enqueueStdIfAvail "result" seenStd availStd queue
+              if not strictMode then enqueueStdIfAvail "result" seenStd availStd queue else ()
             else if word == "Nullable" || word == "Null" || word == "NotNull" then
-              enqueueStdIfAvail "nullable" seenStd availStd queue
+              if not strictMode then enqueueStdIfAvail "nullable" seenStd availStd queue else ()
             else if word == "Nullish" || word == "Missing" || word == "NullishNull" || word == "Present" then
-              enqueueStdIfAvail "nullish" seenStd availStd queue
+              if not strictMode then enqueueStdIfAvail "nullish" seenStd availStd queue else ()
             else if word == "BigInt" || word == "BigDecimal" || word == "Frac" || word == "Float" || word == "F32" || word == "F64" then
-              let _ = enqueueStdIfAvail "num_core" seenStd availStd queue
-              enqueueStdIfAvail "option" seenStd availStd queue
+              let _ = enqueueNumCoreIfAvail seenStd availStd queue
+              if not strictMode || not (@mutableMap.has availStd "prelude") then
+                enqueueStdIfAvail "option" seenStd availStd queue
+              else ()
             else if word == "TotalOrderFloat" || word == "FiniteFloat" then
-              let _ = enqueueStdIfAvail "num_core" seenStd availStd queue
-              let _ = enqueueStdIfAvail "float" seenStd availStd queue
-              enqueueStdIfAvail "option" seenStd availStd queue
+              let _ = enqueueNumCoreIfAvail seenStd availStd queue
+              let _ = if not strictMode then enqueueStdIfAvail "float" seenStd availStd queue else ()
+              if not strictMode || not (@mutableMap.has availStd "prelude") then
+                enqueueStdIfAvail "option" seenStd availStd queue
+              else ()
             else if word == "Schema" then
-              let _ = enqueueStdIfAvail "schema" seenStd availStd queue
-              let _ = enqueueStdIfAvail "json" seenStd availStd queue
-              let _ = enqueueStdIfAvail "option" seenStd availStd queue
-              let _ = enqueueStdIfAvail "result" seenStd availStd queue
-              let _ = enqueueStdIfAvail "nullable" seenStd availStd queue
-              enqueueStdIfAvail "nullish" seenStd availStd queue
+              if not strictMode then
+                let _ = enqueueStdIfAvail "schema" seenStd availStd queue
+                let _ = enqueueStdIfAvail "json" seenStd availStd queue
+                let _ = enqueueStdIfAvail "option" seenStd availStd queue
+                let _ = enqueueStdIfAvail "result" seenStd availStd queue
+                let _ = enqueueStdIfAvail "nullable" seenStd availStd queue
+                enqueueStdIfAvail "nullish" seenStd availStd queue
+              else ()
             else ()
           else ()
         else if b == 115 && (endIdx - i == 4 || endIdx - i == 6) then
@@ -763,28 +817,28 @@ fn scanSrcRefsChunk s i n rem localAliases availStd seenStd queue =
             enqueueStdIfAvail "array" seenStd availStd queue
           else ()
         else ()
-      scanSrcRefsChunk s endIdx n (rem - 1) localAliases availStd seenStd queue
+      scanSrcRefsChunk s endIdx n (rem - 1) strictMode localAliases availStd seenStd queue
     else if b >= 48 && b <= 57 && i + 2 < n && @str.byteAtOr s (i + 1) (-1) == 46 && @str.byteAtOr s (i + 2) (-1) >= 48 && @str.byteAtOr s (i + 2) (-1) <= 57 then
-      let _ = enqueueStdIfAvail "num_core" seenStd availStd queue
-      scanSrcRefsChunk s (i + 1) n (rem - 1) localAliases availStd seenStd queue
+      let _ = enqueueNumCoreIfAvail seenStd availStd queue
+      scanSrcRefsChunk s (i + 1) n (rem - 1) strictMode localAliases availStd seenStd queue
     else
-      scanSrcRefsChunk s (i + 1) n (rem - 1) localAliases availStd seenStd queue
+      scanSrcRefsChunk s (i + 1) n (rem - 1) strictMode localAliases availStd seenStd queue
 
 fn scanSrcRefsDriver :
-  String -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
-fn scanSrcRefsDriver s i n localAliases availStd seenStd queue =
+  String -> Int -> Int -> Bool -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn scanSrcRefsDriver s i n strictMode localAliases availStd seenStd queue =
   if i >= n then ()
   else
-    let i1 = scanSrcRefsChunk s i n 64 localAliases availStd seenStd queue
-    let i2 = if i1 < n then scanSrcRefsChunk s i1 n 64 localAliases availStd seenStd queue else i1
-    let i3 = if i2 < n then scanSrcRefsChunk s i2 n 64 localAliases availStd seenStd queue else i2
-    let i4 = if i3 < n then scanSrcRefsChunk s i3 n 64 localAliases availStd seenStd queue else i3
-    let i5 = if i4 < n then scanSrcRefsChunk s i4 n 64 localAliases availStd seenStd queue else i4
-    let i6 = if i5 < n then scanSrcRefsChunk s i5 n 64 localAliases availStd seenStd queue else i5
-    let i7 = if i6 < n then scanSrcRefsChunk s i6 n 64 localAliases availStd seenStd queue else i6
-    let i8 = if i7 < n then scanSrcRefsChunk s i7 n 64 localAliases availStd seenStd queue else i7
+    let i1 = scanSrcRefsChunk s i n 64 strictMode localAliases availStd seenStd queue
+    let i2 = if i1 < n then scanSrcRefsChunk s i1 n 64 strictMode localAliases availStd seenStd queue else i1
+    let i3 = if i2 < n then scanSrcRefsChunk s i2 n 64 strictMode localAliases availStd seenStd queue else i2
+    let i4 = if i3 < n then scanSrcRefsChunk s i3 n 64 strictMode localAliases availStd seenStd queue else i3
+    let i5 = if i4 < n then scanSrcRefsChunk s i4 n 64 strictMode localAliases availStd seenStd queue else i4
+    let i6 = if i5 < n then scanSrcRefsChunk s i5 n 64 strictMode localAliases availStd seenStd queue else i5
+    let i7 = if i6 < n then scanSrcRefsChunk s i6 n 64 strictMode localAliases availStd seenStd queue else i6
+    let i8 = if i7 < n then scanSrcRefsChunk s i7 n 64 strictMode localAliases availStd seenStd queue else i7
     if i8 < n then
-      scanSrcRefsDriver s i8 n localAliases availStd seenStd queue
+      scanSrcRefsDriver s i8 n strictMode localAliases availStd seenStd queue
     else ()
 
 fn buildLocalAliases : Array ImportSpec -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
@@ -839,11 +893,11 @@ fn collectSources files i bytes cache aliases available out =
     let _ = @mutableArray.push out (aliases, available, src)
     collectSources files (i + 1) (bytes + @str.len src) cache aliases available out
 
-fn sourceRefs : Map String Int -> Map String Int -> String -> Array String
-fn sourceRefs aliases available src =
+fn sourceRefs : Bool -> Map String Int -> Map String Int -> String -> Array String
+fn sourceRefs strictMode aliases available src =
   @mut.withLocalMut (\() ->
     let refs = @mutableArray.new ()
-    let _ = scanSrcRefsDriver src 0 (@str.len src) (@mutableMap.fromMap aliases) (@mutableMap.fromMap available) (@mutableMap.new ()) refs
+    let _ = scanSrcRefsDriver src 0 (@str.len src) strictMode (@mutableMap.fromMap aliases) (@mutableMap.fromMap available) (@mutableMap.new ()) refs
     @mutableArray.toArray refs)
 
 -- Replay first occurrences in file order, regardless of worker completion order.
@@ -858,8 +912,8 @@ fn publishRefs batches i j seen queue =
       publishRefs batches i (j + 1) seen queue
 
 fn scanFileListStdRefs :
-  Array String -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut, Async }
-fn scanFileListStdRefs files i n localAliases availStd seenStd queue fileContents =
+  Array String -> Int -> Int -> Bool -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut, Async }
+fn scanFileListStdRefs files i n strictMode localAliases availStd seenStd queue fileContents =
   let _ = if i == 0 then prefetchSources files n fileContents else ()
   if i == 0 && n >= 8 && n == @array.len files && @parallelism.jobs () > 1 then
     let sources = @mutableArray.new ()
@@ -868,20 +922,20 @@ fn scanFileListStdRefs files i n localAliases availStd seenStd queue fileContent
       let inputs = @mutableArray.toArray sources
       let batches = @parallelism.map (\input ->
         let (local, avail, src) = input
-        sourceRefs local avail src) inputs
+        sourceRefs strictMode local avail src) inputs
       publishRefs batches 0 0 seenStd queue
-    else scanRefsSerial files i n localAliases availStd seenStd queue fileContents
-  else scanRefsSerial files i n localAliases availStd seenStd queue fileContents
+    else scanRefsSerial files i n strictMode localAliases availStd seenStd queue fileContents
+  else scanRefsSerial files i n strictMode localAliases availStd seenStd queue fileContents
 
 fn scanRefsSerial :
-  Array String -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut }
-fn scanRefsSerial files i n localAliases availStd seenStd queue fileContents =
+  Array String -> Int -> Int -> Bool -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut }
+fn scanRefsSerial files i n strictMode localAliases availStd seenStd queue fileContents =
   if i < 0 || i >= n || i >= @array.len files then ()
   else
     let fp = @array.at files i
     let src = readCachedFile fp fileContents
-    let _ = scanSrcRefsDriver src 0 (@str.len src) localAliases availStd seenStd queue
-    scanRefsSerial files (i + 1) n localAliases availStd seenStd queue fileContents
+    let _ = scanSrcRefsDriver src 0 (@str.len src) strictMode localAliases availStd seenStd queue
+    scanRefsSerial files (i + 1) n strictMode localAliases availStd seenStd queue fileContents
 
 fn enqueuePkgExplicitStd : Array ImportSpec -> Int -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
 fn enqueuePkgExplicitStd imps i n seenStd queue =
@@ -890,6 +944,33 @@ fn enqueuePkgExplicitStd imps i n seenStd queue =
     let imp = @array.at imps i
     let _ = if @str.startsWith imp.path "std/" then enqueueStdPath imp.path seenStd queue else ()
     enqueuePkgExplicitStd imps (i + 1) n seenStd queue
+
+fn enqueuePkgExplicitStdPaths : Array String -> Int -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn enqueuePkgExplicitStdPaths paths i n seenStd queue =
+  if i < 0 || i >= n || i >= @array.len paths then ()
+  else
+    let p = @array.at paths i
+    let _ = if @str.startsWith p "std/" then enqueueStdPath p seenStd queue else ()
+    enqueuePkgExplicitStdPaths paths (i + 1) n seenStd queue
+
+fn isPreludeDirectiveLine : String -> Bool
+fn isPreludeDirectiveLine line =
+  if line == "prelude" then true
+  else if @str.startsWith line "prelude" && @str.len line > 7 then
+    let b = @str.byteAtOr line 7 (-1)
+    b == 32 || b == 9 || b == 123 || b == 61 || b == 91 || b == 34
+  else false
+
+fn validateModNoPreludeLoop : String -> Array String -> Int -> Int -> Unit ! [IoError]
+fn validateModNoPreludeLoop modFile lines i n =
+  if i < 0 || i >= n || i >= @array.len lines then ()
+  else
+    let line = stripComment (@array.at lines i)
+    let _ =
+      if isPreludeDirectiveLine line then
+        raise (IoError { message = modFile ++ ":" ++ @int.toString (i + 1) ++ ": 'prelude' is not allowed in tky.mod; declare custom preludes per package in tky.pkg" })
+      else ()
+    validateModNoPreludeLoop modFile lines (i + 1) n
 
 fn isTestDiscoverMode : DiscoverMode -> Bool
 fn isTestDiscoverMode m =
@@ -947,9 +1028,19 @@ fn resolveWorkspaceRootAndTarget dir =
   else
     (norm, "")
 
+fn registerSpecialStdEntries : String -> MutableMap String Int -> Unit with { Fs, Mut }
+fn registerSpecialStdEntries stdDir out =
+  let _ =
+    if hasRegularEntry stdDir "prelude/tky.pkg" false then
+      @mutableMap.set out "prelude" 1
+    else ()
+  if hasRegularEntry stdDir "internal/num_core/tky.pkg" false then
+    @mutableMap.set out "internal/num_core" 1
+  else ()
+
 fn registerAvailStdEntries : String -> Array String -> Int -> Int -> MutableMap String Int -> Unit with { Fs, Mut }
 fn registerAvailStdEntries stdDir entries i n out =
-  if i < 0 || i >= n || i >= @array.len entries then ()
+  if i < 0 || i >= n || i >= @array.len entries then registerSpecialStdEntries stdDir out
   else
     let nm = @array.at entries i
     let _ =
@@ -1021,6 +1112,22 @@ fn enqueueWsImports imps i n wsMap seenWs wsQueue seenStd stdQueue =
       else ()
     enqueueWsImports imps (i + 1) n wsMap seenWs wsQueue seenStd stdQueue
 
+fn enqueueWsPaths :
+  Array String -> Int -> Int -> MutableMap String PackageInfo ->
+  MutableMap String Int -> MutableArray String -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn enqueueWsPaths paths i n wsMap seenWs wsQueue seenStd stdQueue =
+  if i < 0 || i >= n || i >= @array.len paths then ()
+  else
+    let path = @array.at paths i
+    let _ =
+      if @str.startsWith path "std/" then
+        enqueueStdPath path seenStd stdQueue
+      else if @mutableMap.has wsMap path && not (@mutableMap.has seenWs path) then
+        let _ = @mutableMap.set seenWs path 1
+        @mutableArray.push wsQueue path
+      else ()
+    enqueueWsPaths paths (i + 1) n wsMap seenWs wsQueue seenStd stdQueue
+
 fn seedWsQueue : Array String -> Int -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
 fn seedWsQueue roots i n seenWs wsQueue =
   if i < 0 || i >= n || i >= @array.len roots then ()
@@ -1034,11 +1141,11 @@ fn seedWsQueue roots i n seenWs wsQueue =
     seedWsQueue roots (i + 1) n seenWs wsQueue
 
 fn bfsWorkspacePkgs :
-  String -> MutableMap String PackageInfo -> MutableArray String -> Int ->
+  String -> Bool -> MutableMap String PackageInfo -> MutableArray String -> Int ->
   MutableMap String Int -> MutableMap String PackageInfo ->
   MutableMap String Int -> MutableArray String ->
   String -> MutableMap String Int -> DiscoverMode -> String -> MutableMap String @walk.FileStat -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut, Async }
-fn bfsWorkspacePkgs activeTarget wsMap wsQueue idx seenWs rawMap seenStd stdQueue stdDir availStd mode discoverCacheDir statByPath fileContents =
+fn bfsWorkspacePkgs activeTarget strictMode wsMap wsQueue idx seenWs rawMap seenStd stdQueue stdDir availStd mode discoverCacheDir statByPath fileContents =
   if idx < 0 || idx >= @mutableArray.len wsQueue then ()
   else
     let path = @mutableArray.at wsQueue idx
@@ -1050,20 +1157,22 @@ fn bfsWorkspacePkgs activeTarget wsMap wsQueue idx seenWs rawMap seenStd stdQueu
       else ()
     let _ = @mutableMap.set rawMap p.path p
     let _ = enqueueWsImports p.imports 0 (@array.len p.imports) wsMap seenWs wsQueue seenStd stdQueue
+    let _ = enqueueWsPaths p.preludes 0 (@array.len p.preludes) wsMap seenWs wsQueue seenStd stdQueue
     let _ =
       if @str.len stdDir > 0 then
+        let _ = enqueuePreludeIfAvail p.path seenStd availStd stdQueue
         if @str.len discoverCacheDir > 0 then
-          scanSinglePkgWithDiscoverCache p (isTestDiscoverMode mode) stdDir discoverCacheDir statByPath (@mutableMap.toMap availStd) seenStd stdQueue fileContents
+          scanSinglePkgWithDiscoverCache p (isTestDiscoverMode mode) strictMode stdDir discoverCacheDir statByPath (@mutableMap.toMap availStd) seenStd stdQueue fileContents
         else
           let localAliases = @mutableMap.new ()
           let _ = buildLocalAliases p.imports 0 (@array.len p.imports) localAliases
-          let _ = scanFileListStdRefs p.sourceFiles 0 (@array.len p.sourceFiles) localAliases availStd seenStd stdQueue fileContents
+          let _ = scanFileListStdRefs p.sourceFiles 0 (@array.len p.sourceFiles) strictMode localAliases availStd seenStd stdQueue fileContents
           if isTestDiscoverMode mode then
-            let _ = scanFileListStdRefs p.wbtestFiles 0 (@array.len p.wbtestFiles) localAliases availStd seenStd stdQueue fileContents
-            scanFileListStdRefs p.bbtestFiles 0 (@array.len p.bbtestFiles) localAliases availStd seenStd stdQueue fileContents
+            let _ = scanFileListStdRefs p.wbtestFiles 0 (@array.len p.wbtestFiles) strictMode localAliases availStd seenStd stdQueue fileContents
+            scanFileListStdRefs p.bbtestFiles 0 (@array.len p.bbtestFiles) strictMode localAliases availStd seenStd stdQueue fileContents
           else ()
       else ()
-    bfsWorkspacePkgs activeTarget wsMap wsQueue (idx + 1) seenWs rawMap seenStd stdQueue stdDir availStd mode discoverCacheDir statByPath fileContents
+    bfsWorkspacePkgs activeTarget strictMode wsMap wsQueue (idx + 1) seenWs rawMap seenStd stdQueue stdDir availStd mode discoverCacheDir statByPath fileContents
 
 fn extractStdRelPathWithRoot : String -> String -> String -> String
 fn extractStdRelPathWithRoot singlePkgDir stdDir rootDir =
@@ -1088,6 +1197,7 @@ pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache dir rawTarget mode dis
     match normalizePkgTarget rawTarget with
       | Ok t -> t
       | Err msg -> raise (IoError { message = msg })
+  let strictMode = isStrictStdImportsMode ()
   let (resolved, pkgDir) = resolveWorkspaceRootAndTarget dir
   let parent = if isTestDiscoverMode mode && not (@fs.exists (pkgJoinPath resolved "tky.mod")) then findModRootWalk resolved 0 else ""
   let rootDir = if parent == "" then resolved else parent
@@ -1097,6 +1207,7 @@ pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache dir rawTarget mode dis
   let modSrc = readCachedFile modFile fileContents
   let excluded = pluginSources rootDir (checkPluginPaths modSrc) 0 (@mutableMap.new ())
   let modLines = @str.split modSrc "\n"
+  let _ = validateModNoPreludeLoop modFile modLines 0 (@array.len modLines)
   let modName = parseModNameLines modLines 0 (@array.len modLines)
   let rawVec = @mutableArray.new ()
   let stdDir = findStdDir rootDir
@@ -1137,24 +1248,26 @@ pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache dir rawTarget mode dis
         let seenStd = @mutableMap.new ()
         let _ = @mutableMap.set seenStd stdPath 1
         let stdQueue = @mutableArray.new ()
+        let _ = enqueuePreludeIfAvail stdPath seenStd availStd stdQueue
         let _ = enqueuePkgExplicitStd pInfo.imports 0 (@array.len pInfo.imports) seenStd stdQueue
+        let _ = enqueuePkgExplicitStdPaths pInfo.preludes 0 (@array.len pInfo.preludes) seenStd stdQueue
         let _ =
           if @str.len discoverCacheDir > 0 && @str.len stdDir > 0 then
-            scanSinglePkgWithDiscoverCache pInfo true stdDir discoverCacheDir statByPath (@mutableMap.toMap availStd) seenStd stdQueue fileContents
+            scanSinglePkgWithDiscoverCache pInfo true strictMode stdDir discoverCacheDir statByPath (@mutableMap.toMap availStd) seenStd stdQueue fileContents
           else
             let localAliases = @mutableMap.new ()
             let _ = buildLocalAliases pInfo.imports 0 (@array.len pInfo.imports) localAliases
-            let _ = scanFileListStdRefs pInfo.sourceFiles 0 (@array.len pInfo.sourceFiles) localAliases availStd seenStd stdQueue fileContents
-            let _ = scanFileListStdRefs pInfo.wbtestFiles 0 (@array.len pInfo.wbtestFiles) localAliases availStd seenStd stdQueue fileContents
-            scanFileListStdRefs pInfo.bbtestFiles 0 (@array.len pInfo.bbtestFiles) localAliases availStd seenStd stdQueue fileContents
-        bfsStdFrontierFast activeTarget stdDir stdQueue 0 availStd seenStd rawMap discoverCacheDir statByPath fileContents
+            let _ = scanFileListStdRefs pInfo.sourceFiles 0 (@array.len pInfo.sourceFiles) strictMode localAliases availStd seenStd stdQueue fileContents
+            let _ = scanFileListStdRefs pInfo.wbtestFiles 0 (@array.len pInfo.wbtestFiles) strictMode localAliases availStd seenStd stdQueue fileContents
+            scanFileListStdRefs pInfo.bbtestFiles 0 (@array.len pInfo.bbtestFiles) strictMode localAliases availStd seenStd stdQueue fileContents
+        bfsStdFrontierFast activeTarget strictMode stdDir stdQueue 0 availStd seenStd rawMap discoverCacheDir statByPath fileContents
       else ()
     else if includeAllStd then
       let _ = if @str.len stdDir > 0 then scanDir excluded activeTarget scope mode "std" "" stdDir true discoverCacheDir statByPath fileContents rawVec else ()
       let _ = scanDir excluded activeTarget scope mode modName "" rootDir false discoverCacheDir statByPath fileContents rawVec
       let rawList = @mutableArray.toArray rawVec
       registerRawPkgs rawList 0 (@array.len rawList) rawMap
-    else if tryDiscoverTargetedWorkspace rootDir modName excluded activeTarget scope mode singlePkgDir modLines stdDir rawMap discoverCacheDir statByPath fileContents then
+    else if tryDiscoverTargetedWorkspace rootDir modName excluded activeTarget strictMode scope mode singlePkgDir modLines stdDir rawMap discoverCacheDir statByPath fileContents then
       ()
     else
       let _ = scanDir excluded activeTarget scope mode modName "" rootDir false discoverCacheDir statByPath fileContents rawVec
@@ -1194,14 +1307,15 @@ pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache dir rawTarget mode dis
       let _ = seedWsQueue (@mutableArray.toArray rootVec) 0 (@mutableArray.len rootVec) seenWs wsQueue
       let seenStd = @mutableMap.new ()
       let stdQueue = @mutableArray.new ()
-      let _ = bfsWorkspacePkgs activeTarget wsMap wsQueue 0 seenWs rawMap seenStd stdQueue stdDir availStd mode discoverCacheDir statByPath fileContents
+      let _ = bfsWorkspacePkgs activeTarget strictMode wsMap wsQueue 0 seenWs rawMap seenStd stdQueue stdDir availStd mode discoverCacheDir statByPath fileContents
       if @str.len stdDir > 0 then
-        bfsStdFrontierFast activeTarget stdDir stdQueue 0 availStd seenStd rawMap discoverCacheDir statByPath fileContents
+        bfsStdFrontierFast activeTarget strictMode stdDir stdQueue 0 availStd seenStd rawMap discoverCacheDir statByPath fileContents
       else ()
   let sortedKeys = @mutableMap.keys rawMap
   let state = @mutableMap.new ()
   let orderedVec = @mutableArray.new ()
   let _ = if @mutableMap.has rawMap "std/option" then topoVisit activeTarget checkTargetSupport "std/option" rawMap state orderedVec else ()
+  let _ = if @mutableMap.has rawMap "std/prelude" then topoVisit activeTarget checkTargetSupport "std/prelude" rawMap state orderedVec else ()
   let _ = if @mutableMap.has rawMap "std/str" then topoVisit activeTarget checkTargetSupport "std/str" rawMap state orderedVec else ()
   let _ = if @mutableMap.has rawMap "std/mutable_buffer" then topoVisit activeTarget checkTargetSupport "std/mutable_buffer" rawMap state orderedVec else ()
   let _ = if @mutableMap.has rawMap "std/map" then topoVisit activeTarget checkTargetSupport "std/map" rawMap state orderedVec else ()
@@ -1217,7 +1331,8 @@ pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache dir rawTarget mode dis
     moduleName = modName,
     rootDir = rootDir,
     packages = ordered,
-    byPath = byPath
+    byPath = byPath,
+    strictStdImports = strictMode
   }
 
 pub fn discoverWorkspaceForTargetWithModeAndCache : String -> String -> DiscoverMode -> MutableMap String String -> WorkspaceGraph ! [IoError] with { Fs, Env, Mut, Async }

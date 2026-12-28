@@ -1,0 +1,180 @@
+-- Public re-export (`pub export @pkg { ... }`) validation and active prelude resolution helpers.
+-- Strictly enforces: bare `@`-less references inside a package NEVER consult its own `reexports`.
+
+fn pkgHasDirectDecl : PackageState -> String -> Bool with { Mut }
+fn pkgHasDirectDecl p name =
+  @mutableMap.has p.fns name || @mutableMap.has p.foreignFns name || @mutableMap.has p.layers name
+    || @mutableMap.has p.ctors name || @mutableMap.has p.errors name || @mutableMap.has p.records name
+    || @mutableMap.has p.adts name || @mutableMap.has p.refinements name || @mutableMap.has p.caps name
+    || @mutableMap.has p.uiViews name || @mutableMap.has p.traits name
+
+fn preludePkgIdFor : CheckerCtx -> Int -> (Bool, Int) with { Mut }
+fn preludePkgIdFor ctx curPkg =
+  let excluded = curPkg >= 0 && curPkg < @mutableArray.len ctx.pkgs && isPreludeExcludedPath (checkedPackage ctx curPkg).path
+  if excluded then (false, -1)
+  else
+    let ppid = findStdPkgId ctx "std/prelude"
+    if ppid >= 0 && ppid < @mutableArray.len ctx.pkgs then (true, ppid) else (false, -1)
+
+fn registerPreludePkgIntoTable : CheckerCtx -> @types_ast.PreludeTable -> Int -> Int -> String -> Unit with { Mut }
+fn registerPreludePkgIntoTable ctx table pid idx prePath =
+  if pid < 0 || pid >= @mutableArray.len ctx.pkgs then ()
+  else
+    let pp = checkedPackage ctx pid
+    let _ = @array.fold (\_ nm ->
+      let e = @mutableMap.getOr pp.reexports nm (dummyReexport ())
+      @types_ast.registerPreludeSym table nm e.originPkg e.originName idx prePath) () (@mutableMap.keys pp.reexports)
+    let keyGroups = [
+      @mutableMap.keys pp.fns, @mutableMap.keys pp.foreignFns, @mutableMap.keys pp.layers,
+      @mutableMap.keys pp.ctors, @mutableMap.keys pp.errors, @mutableMap.keys pp.records,
+      @mutableMap.keys pp.adts, @mutableMap.keys pp.refinements, @mutableMap.keys pp.caps,
+      @mutableMap.keys pp.uiViews, @mutableMap.keys pp.traits
+    ]
+    @array.fold (\_ ks -> @array.fold (\_ nm -> @types_ast.registerPreludeSym table nm pid nm idx prePath) () ks) () keyGroups
+
+fn buildPkgPreludeTable : CheckerCtx -> Int -> String -> String -> Array Int -> @types_ast.PreludeTable with { Mut }
+fn buildPkgPreludeTable ctx curPkgId curPkgPath curPkgDir customPreludes =
+  let ids = @mutableArray.new ()
+  let paths = @mutableArray.new ()
+  let isDef = @mutableArray.new ()
+  let _ =
+    if not (isPreludeExcludedPath curPkgPath) then
+      let stdPid = findStdPkgId ctx "std/prelude"
+      if stdPid >= 0 && stdPid < @mutableArray.len ctx.pkgs then
+        let _ = @mutableArray.push ids stdPid
+        let _ = @mutableArray.push paths "std/prelude"
+        @mutableArray.push isDef true
+      else ()
+    else ()
+  let _ = @array.fold (\_ pid ->
+    if pid >= 0 && pid < @mutableArray.len ctx.pkgs then
+      let _ = @mutableArray.push ids pid
+      let _ = @mutableArray.push paths (checkedPackage ctx pid).path
+      @mutableArray.push isDef false
+    else ()) () customPreludes
+  let idsArr = @mutableArray.toArray ids
+  let pathsArr = @mutableArray.toArray paths
+  let table = @types_ast.newPreludeTable curPkgId curPkgPath curPkgDir idsArr pathsArr (@mutableArray.toArray isDef)
+  let _ = @array.fold (\idx pid ->
+    let _ = registerPreludePkgIntoTable ctx table pid idx (@array.getOr pathsArr idx "")
+    idx + 1) 0 idsArr
+  table
+
+fn resolveQualifiedTarget : CheckerCtx -> Int -> MutableMap String Int -> @syn.QName -> (Int, String) with { Mut }
+fn resolveQualifiedTarget ctx curPkg imports q =
+  if @str.len q.alias == 0 then (curPkg, q.name)
+  else
+    let pid = @mutableMap.getOr imports q.alias (-1)
+    if pid < 0 || pid >= @mutableArray.len ctx.pkgs then (pid, q.name)
+    else
+      let p = checkedPackage ctx pid
+      if @mutableMap.has p.reexports q.name then
+        let e = @mutableMap.getOr p.reexports q.name (dummyReexport ())
+        (e.originPkg, e.originName)
+      else (pid, q.name)
+
+fn warnRedundantQualIfNeeded : CheckerCtx -> Int -> @syn.QName -> Int -> String -> Bool -> Unit with { Mut }
+fn warnRedundantQualIfNeeded ctx curPkg q resolvedPid resolvedName shadowed =
+  if curPkg >= 0 && curPkg < @mutableArray.len ctx.pkgs && @str.len q.alias > 0 then
+    @types_ast.checkRedundantQualAndRecord (checkedPackage ctx curPkg).preludeTable ctx.diags ctx.sources q resolvedPid resolvedName shadowed
+  else ()
+
+fn lookupPreludeHitAt : CheckerCtx -> Int -> String -> @syn.Span -> @types_ast.PreludeHit with { Mut }
+fn lookupPreludeHitAt ctx curPkg name sp =
+  if curPkg < 0 || curPkg >= @mutableArray.len ctx.pkgs then @types_ast.PlNone
+  else
+    let hit = @types_ast.lookupPreludeHit (checkedPackage ctx curPkg).preludeTable name
+    match hit with
+      | @types_ast.PlConflict providers ->
+        let _ = @mutableArray.push ctx.diags (@types_ast.makePreludeAmbiguousDiag name sp providers)
+        hit
+      | _ -> hit
+
+fn resolveTargetWithPrelude : CheckerCtx -> Int -> MutableMap String Int -> @syn.QName -> (Int, String) with { Mut }
+fn resolveTargetWithPrelude ctx curPkg imports q =
+  if @str.len q.alias > 0 then resolveQualifiedTarget ctx curPkg imports q
+  else if curPkg >= 0 && curPkg < @mutableArray.len ctx.pkgs && pkgHasDirectDecl (checkedPackage ctx curPkg) q.name then
+    (curPkg, q.name)
+  else
+    match lookupPreludeHitAt ctx curPkg q.name q.span with
+      | @types_ast.PlFound ppid pname -> (ppid, pname)
+      | @types_ast.PlConflict _ -> (-2, q.name)
+      | @types_ast.PlNone -> (curPkg, q.name)
+
+fn validateReexportOrigin : CheckerCtx -> Int -> String -> String -> @syn.Span -> Bool with { Mut }
+fn validateReexportOrigin ctx originPkg originName alias sp =
+  if originPkg < 0 || originPkg >= @mutableArray.len ctx.pkgs then
+    let _ = recordTypeErr ctx "TKY-TYPE-008" sp ("unknown origin package for `pub export` symbol `" ++ originName ++ "`")
+    false
+  else
+    let op = checkedPackage ctx originPkg
+    let matchedNonCtor = @ref.new 0
+    let ok = @ref.new 1
+    let checkOne = \vis kind ->
+      let _ = @ref.set matchedNonCtor 1
+      if @types_ast.astIsVisPrivate vis then
+        let _ = @ref.set ok 0
+        recordTypeErr ctx "TKY-TYPE-004" sp ("cannot `pub export` private " ++ kind ++ " `" ++ originName ++ "` from `@" ++ alias ++ "`")
+      else ()
+    let _ = if @mutableMap.has op.adts originName then checkOne (@mutableMap.getOr op.adts originName (dummyAdt ())).vis "type" else ()
+    let _ = if @mutableMap.has op.records originName then checkOne (@mutableMap.getOr op.records originName (dummyRec ())).vis "record" else ()
+    let _ = if @mutableMap.has op.refinements originName then checkOne (@mutableMap.getOr op.refinements originName (dummyRefi ())).vis "refinement type" else ()
+    let _ = if @mutableMap.has op.errors originName then checkOne (@mutableMap.getOr op.errors originName (dummyErr ())).vis "error" else ()
+    let _ = if @mutableMap.has op.caps originName then checkOne (@mutableMap.getOr op.caps originName (dummyCap ())).vis "capability" else ()
+    let _ = if @mutableMap.has op.layers originName then checkOne (@mutableMap.getOr op.layers originName (dummyLayer ())).vis "layer" else ()
+    let _ = if @mutableMap.has op.foreignFns originName then checkOne (@mutableMap.getOr op.foreignFns originName (dummyForeign ())).vis "foreign function" else ()
+    let _ = if @mutableMap.has op.fns originName then checkOne (@mutableMap.getOr op.fns originName (dummyFn ())).vis "function" else ()
+    let _ = if @mutableMap.has op.uiViews originName then checkOne (@mutableMap.getOr op.uiViews originName (dummyUiView ())).vis "UI view" else ()
+    let _ = if @mutableMap.has op.traits originName then checkOne (@mutableMap.getOr op.traits originName (dummyTrait ())).vis "trait" else ()
+    let hasCtor = @mutableMap.has op.ctors originName
+    let _ =
+      if hasCtor && @ref.get matchedNonCtor == 0 then
+        let cinfo = @mutableMap.getOr op.ctors originName (dummyCtor ())
+        if not (@types_ast.astIsVisPubAll cinfo.vis) then
+          let _ = @ref.set ok 0
+          recordTypeErr ctx "TKY-TYPE-002" sp ("cannot `pub export` constructor `" ++ originName ++ "` of opaque type `" ++ cinfo.adtName ++ "`; use `pub(all)`")
+        else ()
+      else ()
+    if @ref.get matchedNonCtor == 0 && not hasCtor then
+      let _ = recordTypeErr ctx "TKY-TYPE-008" sp ("unknown symbol `" ++ originName ++ "` in `@" ++ alias ++ "` for `pub export`")
+      false
+    else @ref.get ok == 1
+
+fn pass1cResolveExportItems :
+  CheckerCtx -> PackageState -> Int -> String -> Array @syn.ExportItem -> Int -> MutableMap String ReexportEntry -> Unit with { Mut }
+fn pass1cResolveExportItems ctx curP srcPid alias items i reexports =
+  if i < 0 || i >= @array.len items then ()
+  else
+    let item = @array.at items i
+    let nm = item.name
+    let _ =
+      if @mutableMap.has reexports nm then
+        recordTypeErr ctx "TKY-TYPE-001" item.span ("duplicate `pub export` of `" ++ nm ++ "`")
+      else if pkgHasDirectDecl curP nm then
+        recordTypeErr ctx "TKY-TYPE-001" item.span ("`pub export` of `" ++ nm ++ "` conflicts with local declaration")
+      else
+        let srcP = checkedPackage ctx srcPid
+        let (originPkg, originName) =
+          if @mutableMap.has srcP.reexports nm then
+            let e = @mutableMap.getOr srcP.reexports nm (dummyReexport ())
+            (e.originPkg, e.originName)
+          else (srcPid, nm)
+        if validateReexportOrigin ctx originPkg originName alias item.span then
+          @mutableMap.set reexports nm (ReexportEntry { name = nm, originPkg = originPkg, originName = originName })
+        else ()
+    pass1cResolveExportItems ctx curP srcPid alias items (i + 1) reexports
+
+fn pass1cResolveReexports : CheckerCtx -> Int -> MutableMap String Int -> Array @syn.Decl -> MutableMap String ReexportEntry -> Unit with { Mut }
+fn pass1cResolveReexports ctx pkgId imports decls reexports =
+  let curP = checkedPackage ctx pkgId
+  @array.fold (\_ d ->
+    match d with
+      | @syn.DeclExport _ alias items sp ->
+        let srcPid = @mutableMap.getOr imports alias (-1)
+        if srcPid < 0 || srcPid >= @mutableArray.len ctx.pkgs then
+          recordTypeErr ctx "TKY-TYPE-008" sp ("unknown package alias `@" ++ alias ++ "` in `pub export`")
+        else if srcPid == pkgId then
+          recordTypeErr ctx "TKY-TYPE-001" sp "cannot `pub export` symbols from current package"
+        else
+          pass1cResolveExportItems ctx curP srcPid alias items 0 reexports
+      | _ -> ()) () decls
