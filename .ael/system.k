@@ -1423,6 +1423,7 @@ impl.Bind(ref.component("std_p2_services")) {
         impl.file("toolchain/std/graph/graph_test.tky", "@graph unit tests"),
         impl.file("toolchain/std/i18n/i18n_test.tky", "@i18n unit tests"),
         impl.file("toolchain/std/num/num_test.tky", "@num unit tests"),
+        impl.file("toolchain/std/num/complex_test.tky", "@num generic Complex unit tests"),
         impl.file("toolchain/std/parser/parser_test.tky", "@parser unit tests"),
         impl.file("toolchain/std/cred/cred_test.tky", "@cred unit tests"),
         impl.file("toolchain/std/cred/cred_e2e_test.tky", "E2E coverage for @cred unit tests"),
@@ -1462,6 +1463,7 @@ impl.Bind(ref.invariant("std_p2a_p2b_service_and_algorithm_contracts")) {
         impl.file("toolchain/std/parser/chunk_property_test.tky", "parser contract tests"),
         impl.file("toolchain/std/graph/p2b_pbt_oracle_test.tky", "graph conformance tests"),
         impl.file("toolchain/std/num/p2b_pbt_oracle_test.tky", "num conformance tests"),
+        impl.file("toolchain/std/num/complex_test.tky", "@num generic Complex unit tests"),
     ]
 }
 
@@ -1513,6 +1515,9 @@ impl.Bind(ref.component("std_p3_protocols_and_archives")) {
         impl.file("toolchain/std/deque/p3a_pbt_oracle_test.tky", "deque conformance tests"),
         impl.file("toolchain/std/heap/p3a_pbt_oracle_test.tky", "heap conformance tests"),
         impl.file("toolchain/std/math/p3a_pbt_oracle_test.tky", "math conformance tests"),
+        impl.file("toolchain/std/math/spatial/spatial_test.tky", "@spatial vector unit tests"),
+        impl.file("toolchain/std/math/spatial/spatial_pbt_test.tky", "@spatial vector PBT tests"),
+        impl.file("toolchain/std/math/stats/stats_test.tky", "@stats descriptive statistics tests"),
         impl.file("toolchain/std/mcp/p3b_pbt_oracle_test.tky", "mcp contract tests"),
         impl.file("toolchain/std/integration/proto_mcp_session_test.tky", "integration contract tests"),
         impl.file("toolchain/std/proto/field_refinement_test.tky", "proto contract tests"),
@@ -1535,6 +1540,9 @@ impl.Bind(ref.invariant("std_p3_archive_proto_mcp_safety")) {
         impl.file("toolchain/std/deque/p3a_pbt_oracle_test.tky", "deque conformance tests"),
         impl.file("toolchain/std/heap/p3a_pbt_oracle_test.tky", "heap conformance tests"),
         impl.file("toolchain/std/math/p3a_pbt_oracle_test.tky", "math conformance tests"),
+        impl.file("toolchain/std/math/spatial/spatial_test.tky", "@spatial vector unit tests"),
+        impl.file("toolchain/std/math/spatial/spatial_pbt_test.tky", "@spatial vector PBT tests"),
+        impl.file("toolchain/std/math/stats/stats_test.tky", "@stats descriptive statistics tests"),
         impl.file("toolchain/std/mcp/p3b_pbt_oracle_test.tky", "mcp contract tests"),
         impl.file("toolchain/std/integration/proto_mcp_session_test.tky", "integration contract tests"),
         impl.file("toolchain/std/proto/field_refinement_test.tky", "proto contract tests"),
