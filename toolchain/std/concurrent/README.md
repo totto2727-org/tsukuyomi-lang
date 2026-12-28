@@ -41,9 +41,9 @@ On `wasm-jspi` and `wasm-cm`, `backend_wasm.tky` implements `AtomicArrayHandle` 
 `fiber_combinators.tky` adds portable Bucket P1a pure `.tky` combinators built strictly on microkernel primitives (`@fiber.{fork,join}`, `@semaphore.{make,withPermits}`):
 
 - `RetryPolicy` (`scheduleRecurs`, `scheduleSpaced`, `scheduleExponential`, `scheduleMaxRetries`, `scheduleMaxAttempts`, `scheduleDelayMs`)
-- Non-cancelling structured combinators (`forkJoinPair`, `mapBounded`)
+- Non-cancelling structured combinators (`retryResult`, `forkJoinPair`, `forkJoinAll`, `mapBounded`)
 
-Held in Bucket P1b after release spot benchmarking (`> 1.25x` regression vs Zig): `retryResult` (1.47x; Stage 2/3) and `forkJoinAll` (1.40x; Stage 2). Cancelling `zip`, `all`, `race`, and `timeout` remain in the runtime until a Bucket K `fiber.cancel` primitive is exposed to `.tky`.
+Cancelling `zip`, `all`, `race`, `timeout`, and `@schedule.retry` remain in the runtime until a Bucket K `fiber.cancel` primitive is exposed to `.tky`.
 
 ## Verification
 
