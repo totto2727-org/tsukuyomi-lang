@@ -63,12 +63,8 @@ fn readRawFile(allocator: std.mem.Allocator, path: [*:0]const u8) ![]u8 {
 }
 
 fn strEqBytes(v: abi.TkyVal, expected: []const u8) bool {
-    const n = string.tky_str_len_i64(v);
-    if (n != @as(i64, @intCast(expected.len))) return false;
-    for (expected, 0..) |b, i| {
-        if (string.tky_str_byte_at(v, @intCast(i)) != @as(i64, b)) return false;
-    }
-    return true;
+    const str = abi.tkyValAsString(v) orelse return false;
+    return std.mem.eql(u8, str.slice(), expected);
 }
 
 fn fixtureDigest(fd: c_int, hash: [*]u8, total: *u64) callconv(.c) bool {
@@ -262,11 +258,11 @@ test "simd_helpers: alignment, overlap, slab, mut_buf, simd box/eq/hash/roundtri
     _ = c.pthread_mutex_lock(&g_rt_test_mu);
     defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
 
-    try std.testing.expect(buffer.tky_ptr_is_aligned(@ptrFromInt(64), 64));
-    try std.testing.expect(buffer.tky_ptr_is_aligned(@ptrFromInt(128), 16));
-    try std.testing.expect(!buffer.tky_ptr_is_aligned(@ptrFromInt(65), 64));
-    try std.testing.expect(!buffer.tky_ptr_is_aligned(@ptrFromInt(64), 0));
-    try std.testing.expect(!buffer.tky_ptr_is_aligned(@ptrFromInt(64), 48));
+    try std.testing.expect(buffer.ptrIsAligned(@ptrFromInt(64), 64));
+    try std.testing.expect(buffer.ptrIsAligned(@ptrFromInt(128), 16));
+    try std.testing.expect(!buffer.ptrIsAligned(@ptrFromInt(65), 64));
+    try std.testing.expect(!buffer.ptrIsAligned(@ptrFromInt(64), 0));
+    try std.testing.expect(!buffer.ptrIsAligned(@ptrFromInt(64), 48));
 
     var raw: [128]u8 = @splat(0);
     const base_ptr: *const anyopaque = @ptrCast(&raw[0]);
@@ -286,52 +282,44 @@ test "simd_helpers: alignment, overlap, slab, mut_buf, simd box/eq/hash/roundtri
     const base_allocs = rc.tky_live_allocations();
 
     const sb = buffer.tky_slab_alloc_bytes(131);
-    try std.testing.expect(buffer.tky_slab_is_aligned64(sb));
     try std.testing.expectEqual(@as(i64, 131), buffer.tky_slab_byte_len(sb));
     const sb_ptr = buffer.tky_slab_bytes_ptr(sb).?;
-    try std.testing.expect(buffer.tky_ptr_is_aligned(sb_ptr, 64));
+    try std.testing.expect(buffer.ptrIsAligned(sb_ptr, 64));
     for (sb_ptr[0..131]) |b| try std.testing.expectEqual(@as(u8, 0), b);
     rc.release(sb);
 
     const si = buffer.tky_slab_alloc_i64(17);
-    try std.testing.expect(buffer.tky_slab_is_aligned64(si));
     try std.testing.expectEqual(@as(i64, 17 * 8), buffer.tky_slab_byte_len(si));
-    try std.testing.expect(buffer.tky_ptr_is_aligned(buffer.tky_slab_bytes_ptr(si), 64));
+    try std.testing.expect(buffer.ptrIsAligned(buffer.tky_slab_bytes_ptr(si), 64));
     rc.release(si);
 
     var src = [_]i64{ 10, 20, 30, 40 };
     const ss = buffer.tky_slab_from_i64_slice(&src, src.len);
-    try std.testing.expect(buffer.tky_slab_is_aligned64(ss));
+    try std.testing.expect(buffer.ptrIsAligned(buffer.tky_slab_bytes_ptr(ss), 64));
     try std.testing.expectEqual(@as(i64, 32), buffer.tky_slab_byte_len(ss));
     rc.release(ss);
 
     const mb0 = buffer.tky_mut_buf_new();
-    try std.testing.expect(buffer.tky_mut_buf_is_aligned64(mb0));
     for ([_]i64{ 16, 64, 256, 4096 }) |target| {
         buffer.tky_mut_buf_resize_zero(mb0, target);
         try std.testing.expectEqual(target, buffer.tky_mut_buf_len(mb0));
-        try std.testing.expect(buffer.tky_mut_buf_is_aligned64(mb0));
-        try std.testing.expect(buffer.tky_ptr_is_aligned(buffer.tky_mut_buf_bytes_ptr(mb0), 64));
+        try std.testing.expect(buffer.ptrIsAligned(buffer.tky_mut_buf_bytes_ptr(mb0), 64));
     }
     buffer.tky_mut_buf_resize_zero(mb0, 32);
     try std.testing.expectEqual(@as(i64, 32), buffer.tky_mut_buf_len(mb0));
-    try std.testing.expect(buffer.tky_mut_buf_is_aligned64(mb0));
+    try std.testing.expect(buffer.ptrIsAligned(buffer.tky_mut_buf_bytes_ptr(mb0), 64));
     rc.release(mb0);
 
     const mb1 = buffer.tky_mut_buf_with_capacity(16);
-    try std.testing.expect(buffer.tky_mut_buf_is_aligned64(mb1));
+    const mb1_ptr: *abi.TkyBuf = @ptrCast(@alignCast(mb1.payload.obj.?));
+    try std.testing.expect(buffer.ptrIsAligned(buffer.tky_mut_buf_bytes_ptr(mb1), 64));
     var i: i64 = 0;
     while (i < 300) : (i += 1) {
-        buffer.tky_mut_buf_push_byte(mb1, i & 0xFF);
-        try std.testing.expect(buffer.tky_mut_buf_is_aligned64(mb1));
+        buffer.tky_mut_buf_push_byte_slow(mb1_ptr, i & 0xFF);
+        try std.testing.expect(buffer.ptrIsAligned(buffer.tky_mut_buf_bytes_ptr(mb1), 64));
     }
     try std.testing.expectEqual(@as(i64, 300), buffer.tky_mut_buf_len(mb1));
     rc.release(mb1);
-
-    var out: abi.TkyOutcome = .{};
-    try std.testing.expectEqual(abi.TKY_DONE_ERR, buffer.tky_simd_bounds_error(&out, 48, 16, 50));
-    try std.testing.expectEqual(abi.BUILTIN_SIMD_BOUNDS_ERROR_TAG, rc.tky_box_tag(out.value));
-    rc.release(out.value);
 
     // F32x2 / F32x8 / I32x16
     const f32_2 = [_]f32{ 1.5, -0.0 };
@@ -371,7 +359,7 @@ test "simd_helpers: alignment, overlap, slab, mut_buf, simd box/eq/hash/roundtri
     // Slab copies input and survives until last release
     const empty = buffer.tky_slab_from_i64_slice(null, 0);
     try std.testing.expectEqual(@as(i64, 0), buffer.tky_slab_len(empty));
-    try std.testing.expectEqual(@as(i64, 42), buffer.tky_slab_get_or(empty, 0, 42));
+    try std.testing.expectEqual(@as(u32, 0), rc.tky_box_tag(buffer.tky_slab_get_opt(empty, 0)));
     rc.release(empty);
 
     var data = [_]i64{ std.math.minInt(i64), std.math.maxInt(i64) };
@@ -380,12 +368,12 @@ test "simd_helpers: alignment, overlap, slab, mut_buf, simd box/eq/hash/roundtri
     const alias = rc.retain(s_copy);
     rc.release(s_copy);
     try std.testing.expectEqual(base_allocs + 1, rc.tky_live_allocations());
-    try std.testing.expect(buffer.tky_slab_is_aligned64(alias));
+    try std.testing.expect(buffer.ptrIsAligned(buffer.tky_slab_bytes_ptr(alias), 64));
     try std.testing.expectEqual(@as(i64, 2), buffer.tky_slab_len(alias));
-    try std.testing.expectEqual(@as(i64, 42), buffer.tky_slab_get_or(alias, -1, 42));
+    try std.testing.expectEqual(@as(u32, 0), rc.tky_box_tag(buffer.tky_slab_get_opt(alias, -1)));
     try std.testing.expectEqual(std.math.minInt(i64), buffer.tky_slab_get(alias, 0));
     try std.testing.expectEqual(std.math.maxInt(i64), buffer.tky_slab_get(alias, 1));
-    try std.testing.expectEqual(@as(i64, 42), buffer.tky_slab_get_or(alias, 2, 42));
+    try std.testing.expectEqual(@as(u32, 0), rc.tky_box_tag(buffer.tky_slab_get_opt(alias, 2)));
     rc.release(alias);
 
     try std.testing.expectEqual(base_allocs, rc.tky_live_allocations());
@@ -400,52 +388,29 @@ test "cli_foundation_rt: string search/slice, fs lstat/readdir/binary, csprng/re
 
     const base = rc.tky_live_allocations();
 
-    // 1. String search, slice, mut_buf
+    // 1. String slice & mut_buf (search/byteAt migrated to pure .tky std/str in Item 527)
     const hay = string.tky_str_from_cstr("abracadabra-needle-xyz");
-    const empty = string.tky_str_from_cstr("");
-    const one = string.tky_str_from_cstr("n");
-    const two = string.tky_str_from_cstr("xy");
-    const multi = string.tky_str_from_cstr("needle");
-    const miss = string.tky_str_from_cstr("nope");
-
-    try std.testing.expectEqual(@as(i64, 0), string.tky_str_index_of(hay, empty));
-    try std.testing.expectEqual(@as(i64, 12), string.tky_str_index_of(hay, one));
-    try std.testing.expectEqual(@as(i64, 19), string.tky_str_index_of(hay, two));
-    try std.testing.expectEqual(@as(i64, 12), string.tky_str_index_of(hay, multi));
-    try std.testing.expectEqual(@as(i64, -1), string.tky_str_index_of(hay, miss));
-    try std.testing.expect(string.tky_str_contains(hay, multi));
-    try std.testing.expect(!string.tky_str_contains(hay, miss));
-    try std.testing.expectEqual(@as(i64, 'a'), string.tky_str_byte_at(hay, 0));
-    try std.testing.expectEqual(@as(i64, -1), string.tky_str_byte_at(hay, -1));
-    try std.testing.expectEqual(@as(i64, -1), string.tky_str_byte_at(hay, 999));
-
-    const same = string.tky_str_slice(hay, 0, string.tky_str_len_i64(hay));
+    const hay_len: i64 = @intCast(string.tky_str_len(hay));
+    const same = string.tky_str_slice_clamped(hay, 0, hay_len);
     try std.testing.expectEqual(hay.payload.obj, same.payload.obj);
-    const empty_sl = string.tky_str_slice(hay, 5, 5);
-    try std.testing.expectEqual(@as(i64, 0), string.tky_str_len_i64(empty_sl));
+    const empty_sl = string.tky_str_slice_clamped(hay, 5, 5);
+    try std.testing.expectEqual(@as(usize, 0), string.tky_str_len(empty_sl));
 
     const buf = buffer.tky_mut_buf_with_capacity(8);
-    try std.testing.expect(buffer.tky_mut_buf_is_aligned64(buf));
-    buffer.tky_mut_buf_push_byte(buf, 0x11);
-    buffer.tky_mut_buf_push_byte(buf, 0x22);
-    buffer.tky_mut_buf_push_byte(buf, 0x00);
-    buffer.tky_mut_buf_set_byte(buf, 1, 0x7f);
-    buffer.tky_mut_buf_set_byte(buf, -1, 0xff);
-    buffer.tky_mut_buf_set_byte(buf, 10, 0xff);
+    const buf_ptr: *abi.TkyBuf = @ptrCast(@alignCast(buf.payload.obj.?));
+    try std.testing.expect(buffer.ptrIsAligned(buffer.tky_mut_buf_bytes_ptr(buf), 64));
+    buffer.tky_mut_buf_push_byte_slow(buf_ptr, 0x11);
+    buffer.tky_mut_buf_push_byte_slow(buf_ptr, 0x7f);
+    buffer.tky_mut_buf_push_byte_slow(buf_ptr, 0x00);
     try std.testing.expectEqual(@as(i64, 3), buffer.tky_mut_buf_len(buf));
-    try std.testing.expectEqual(@as(i64, 0x11), buffer.tky_mut_buf_byte_at(buf, 0));
-    try std.testing.expectEqual(@as(i64, 0x7f), buffer.tky_mut_buf_byte_at(buf, 1));
-    try std.testing.expectEqual(@as(i64, 0x00), buffer.tky_mut_buf_byte_at(buf, 2));
-    try std.testing.expectEqual(@as(i64, 0), buffer.tky_mut_buf_byte_at(buf, 9));
+    const buf_bytes = buffer.tky_mut_buf_bytes_ptr(buf).?;
+    try std.testing.expectEqual(@as(u8, 0x11), buf_bytes[0]);
+    try std.testing.expectEqual(@as(u8, 0x7f), buf_bytes[1]);
+    try std.testing.expectEqual(@as(u8, 0x00), buf_bytes[2]);
 
     rc.release(buf);
     rc.release(empty_sl);
     rc.release(same);
-    rc.release(miss);
-    rc.release(multi);
-    rc.release(two);
-    rc.release(one);
-    rc.release(empty);
     rc.release(hay);
 
     // 2. FS lstat / list_dir_types / binary roundtrip
@@ -475,17 +440,19 @@ test "cli_foundation_rt: string search/slice, fs lstat/readdir/binary, csprng/re
     const rp = string.tky_str_new(root.ptr, root.len);
 
     const wbuf = buffer.tky_mut_buf_with_capacity(6);
-    for (raw_bytes) |b| buffer.tky_mut_buf_push_byte(wbuf, b);
+    const wbuf_ptr: *abi.TkyBuf = @ptrCast(@alignCast(wbuf.payload.obj.?));
+    for (raw_bytes) |b| buffer.tky_mut_buf_push_byte_slow(wbuf_ptr, b);
     try std.testing.expect(os.tky_fs_write_bytes(fp, wbuf));
     try std.testing.expect(!os.tky_fs_write_bytes(dp, wbuf));
 
     var out: abi.TkyOutcome = .{};
     try std.testing.expectEqual(@as(abi.TkyStatus, .ok), os.tky_fs_read_bytes(fp, &out));
     const rbuf = out.value;
-    try std.testing.expect(buffer.tky_mut_buf_is_aligned64(rbuf));
+    try std.testing.expect(buffer.ptrIsAligned(buffer.tky_mut_buf_bytes_ptr(rbuf), 64));
     try std.testing.expectEqual(@as(i64, raw_bytes.len), buffer.tky_mut_buf_len(rbuf));
+    const rbuf_bytes = buffer.tky_mut_buf_bytes_ptr(rbuf).?;
     for (raw_bytes, 0..) |b, i| {
-        try std.testing.expectEqual(@as(i64, b), buffer.tky_mut_buf_byte_at(rbuf, @intCast(i)));
+        try std.testing.expectEqual(b, rbuf_bytes[i]);
     }
     rc.release(rbuf);
 
@@ -514,8 +481,9 @@ test "cli_foundation_rt: string search/slice, fs lstat/readdir/binary, csprng/re
     try std.testing.expectEqual(@as(i64, 0), collections.tky_array_get(st_miss, 0).payload.i64_val);
 
     const abuf = buffer.tky_mut_buf_with_capacity(2);
-    buffer.tky_mut_buf_push_byte(abuf, 0x41);
-    buffer.tky_mut_buf_push_byte(abuf, 0x42);
+    const abuf_ptr: *abi.TkyBuf = @ptrCast(@alignCast(abuf.payload.obj.?));
+    buffer.tky_mut_buf_push_byte_slow(abuf_ptr, 0x41);
+    buffer.tky_mut_buf_push_byte_slow(abuf_ptr, 0x42);
     try std.testing.expect(os.tky_fs_append_bytes(fp, abuf));
     try std.testing.expectEqual(@as(abi.TkyStatus, .ok), os.tky_fs_read_bytes(fp, &out));
     const rbuf2 = out.value;
@@ -1757,9 +1725,9 @@ test "flat_array: alloc/drop, COW, cross-layout eq/hash, NaN/-0.0, demotion, sim
     const ci_cat = collections.tky_array_concat(ci1_a, ci2_a);
     try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_I64, ci_cat.payload.obj.?.tag);
     try std.testing.expectEqual(@as(i64, 2), collections.tky_array_len(ci_cat));
-    const ci_sl = collections.tky_array_slice(ci_cat, 1, 2);
+    const ci_sl = collections.tky_array_slice_clamped(ci_cat, 1, 2);
     try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_I64, ci_sl.payload.obj.?.tag);
-    try std.testing.expectEqual(@as(i64, 8), collections.tky_array_unsafe_get(ci_sl, 0).payload.i64_val);
+    try std.testing.expectEqual(@as(i64, 8), collections.tky_array_get_or(ci_sl, 0, abi.tkyInt(-1)).payload.i64_val);
     rc.release(ci_sl);
 
     // Filter preserves flat layout; map and fold read flat elements cleanly
@@ -1859,8 +1827,8 @@ test "flat_array: alloc/drop, COW, cross-layout eq/hash, NaN/-0.0, demotion, sim
     const mi_v: *abi.TkyVec = @ptrCast(@alignCast(mi.payload.obj.?));
     try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_I64, mi_v.hdr.tag);
     for (0..12) |k| collections.tky_mut_array_push_i64_slow(mi_v, @intCast(k * 10));
-    try std.testing.expectEqual(@as(i64, 12), collections.tky_mut_array_len(mi));
-    try std.testing.expectEqual(@as(i64, 50), collections.tky_mut_array_get(mi, 5).payload.i64_val);
+    try std.testing.expectEqual(@as(usize, 12), mi_v.len);
+    try std.testing.expectEqual(@as(i64, 50), collections.tky_mut_array_get_or(mi, 5, abi.tkyInt(-1)).payload.i64_val);
     const popped = collections.tky_mut_array_pop(mi);
     try std.testing.expectEqual(@as(u32, 1), rc.tky_box_tag(popped));
     try std.testing.expectEqual(@as(i64, 110), rc.tky_box_get(popped, 0).payload.i64_val);
@@ -1874,7 +1842,7 @@ test "flat_array: alloc/drop, COW, cross-layout eq/hash, NaN/-0.0, demotion, sim
     collections.tky_mut_array_push_i64_slow(mi_v, 9);
     collections.tky_mut_array_push(mi, abi.tkyF64(1.0)); // mismatch promotes to boxed
     try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, mi_v.hdr.tag);
-    try std.testing.expectEqual(@as(i64, 2), collections.tky_mut_array_len(mi));
+    try std.testing.expectEqual(@as(usize, 2), mi_v.len);
     rc.release(mi);
 
     // Generic mut_array_with_capacity (data != null) stays boxed on push_i64_slow
@@ -1882,7 +1850,7 @@ test "flat_array: alloc/drop, COW, cross-layout eq/hash, NaN/-0.0, demotion, sim
     const mb_cap_v: *abi.TkyVec = @ptrCast(@alignCast(mb_cap.payload.obj.?));
     collections.tky_mut_array_push_i64_slow(mb_cap_v, 77);
     try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, mb_cap_v.hdr.tag);
-    try std.testing.expectEqual(@as(i64, 77), collections.tky_mut_array_get(mb_cap, 0).payload.i64_val);
+    try std.testing.expectEqual(@as(i64, 77), collections.tky_mut_array_get_or(mb_cap, 0, abi.tkyInt(-1)).payload.i64_val);
     rc.release(mb_cap);
 
     // 8. MutableArray f64 -> freeze in-place -> tky_simd_from_array + shared promotion
@@ -2167,13 +2135,9 @@ test "byte slab rejects elem_size == 1 indexed reads" {
     _ = c.pthread_mutex_lock(&g_rt_test_mu);
     defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
 
-    const fast = @import("root.zig").fast;
     const base = rc.tky_live_allocations();
 
     const sb = buffer.tky_slab_alloc_bytes(16);
-    try std.testing.expectEqual(@as(i64, -42), buffer.tky_slab_get_or(sb, 0, -42));
-    try std.testing.expectEqual(@as(i64, -77), fast.slabGetOrObj(sb.payload.obj, 0, -77));
-
     const opt = buffer.tky_slab_get_opt(sb, 0);
     try std.testing.expectEqual(@as(u32, 0), rc.tky_box_tag(opt));
 
@@ -2296,10 +2260,10 @@ test "narrow packed arrays (1B/2B/4B/U64): constructors, sign/zero ext, COW, sli
         try std.testing.expectEqual(g0.payload.u64_val, collections.tky_array_get(a, 0).payload.u64_val);
 
         // Slice (non-empty and empty preserve layout)
-        const sl = collections.tky_array_slice(a, 1, 3);
+        const sl = collections.tky_array_slice_clamped(a, 1, 3);
         try std.testing.expectEqual(tc.layout, sl.payload.obj.?.tag);
         try std.testing.expectEqual(@as(i64, 2), collections.tky_array_len(sl));
-        const sl_empty = collections.tky_array_slice(a, 2, 2);
+        const sl_empty = collections.tky_array_slice_clamped(a, 2, 2);
         try std.testing.expectEqual(tc.layout, sl_empty.payload.obj.?.tag);
         try std.testing.expectEqual(@as(i64, 0), collections.tky_array_len(sl_empty));
 
@@ -2354,16 +2318,17 @@ test "narrow packed arrays (1B/2B/4B/U64): constructors, sign/zero ext, COW, sli
         const mut_box = collections.tky_mut_array_from_array(box_for_mut);
         rc.release(box_for_mut);
         const orig_ptr = mut_box.payload.obj;
-        collections.tky_mut_array_ensure_layout_inplace(mut_box, tc.layout);
+        collections.tky_mut_array_ensure_layout_obj_inplace(orig_ptr, tc.layout);
         try std.testing.expectEqual(orig_ptr, mut_box.payload.obj);
         try std.testing.expectEqual(tc.layout, mut_box.payload.obj.?.tag);
         const mut_v: *abi.TkyVec = @ptrCast(@alignCast(orig_ptr.?));
         collections.tky_mut_array_push_i64_layout_slow(mut_v, tc.v0, tc.layout);
-        collections.tky_mut_array_set_i64_layout_slow(mut_v, 0, tc.v1, tc.layout);
-        try std.testing.expectEqual(@as(i64, 4), collections.tky_mut_array_len(mut_box));
+        const set_opt = collections.tky_mut_array_set_opt(mut_box, 0, abi.tkyInt(tc.v1));
+        rc.release(set_opt);
+        try std.testing.expectEqual(@as(usize, 4), mut_v.len);
         const mut_empty = collections.tky_mut_array_with_capacity(8);
         const empty_ptr = mut_empty.payload.obj;
-        collections.tky_mut_array_ensure_layout_inplace(mut_empty, tc.layout);
+        collections.tky_mut_array_ensure_layout_obj_inplace(empty_ptr, tc.layout);
         try std.testing.expectEqual(empty_ptr, mut_empty.payload.obj);
         try std.testing.expectEqual(tc.layout, mut_empty.payload.obj.?.tag);
         const mut_fl = collections.tky_mut_array_from_array_layout(a, tc.layout);
@@ -2420,7 +2385,7 @@ test "narrow packed arrays (1B/2B/4B/U64): constructors, sign/zero ext, COW, sli
     const fmut = collections.tky_mut_array_from_array(fboxed2);
     rc.release(fboxed2);
     const fmut_ptr = fmut.payload.obj;
-    collections.tky_mut_array_ensure_layout_inplace(fmut, abi.TKY_ARRAY_LAYOUT_F32);
+    collections.tky_mut_array_ensure_layout_obj_inplace(fmut_ptr, abi.TKY_ARRAY_LAYOUT_F32);
     try std.testing.expectEqual(fmut_ptr, fmut.payload.obj);
     try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_F32, fmut.payload.obj.?.tag);
 
@@ -2792,7 +2757,7 @@ test "AoS arrays (POD and low-RC): push, get, set, self-overwrite, COW, slice, c
     try std.testing.expect(rc.tky_val_eq(pa, pens));
     const pma = collections.tky_mut_array_from_array_aos(pboxed, &pod_desc);
     try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, pma.payload.obj.?.tag);
-    const psl = collections.tky_array_slice(pa, 0, 1);
+    const psl = collections.tky_array_slice_clamped(pa, 0, 1);
     const pcat = collections.tky_array_concat(pa, psl);
     try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, pcat.payload.obj.?.tag);
     try std.testing.expectEqual(@as(i64, 3), collections.tky_array_len(pcat));
@@ -2872,14 +2837,14 @@ test "AoS arrays (POD and low-RC): push, get, set, self-overwrite, COW, slice, c
     const slot0_ptr: *const anyopaque = @as([*]const u8, @ptrCast(mv.data.?));
     collections.tky_mut_array_set_aos_slow(mv, 0, slot0_ptr, &rc_desc);
     collections.tky_mut_array_push_aos_slow(mv, slot0_ptr, &rc_desc);
-    try std.testing.expectEqual(@as(i64, 3), collections.tky_mut_array_len(ma));
+    try std.testing.expectEqual(@as(usize, 3), mv.len);
     const popped = collections.tky_mut_array_pop(ma);
     rc.release(popped);
-    try std.testing.expectEqual(@as(i64, 2), collections.tky_mut_array_len(ma));
+    try std.testing.expectEqual(@as(usize, 2), mv.len);
     // Polymorphic push with wrong type demotes cleanly and preserves RC
     collections.tky_mut_array_push(ma, abi.tkyInt(99));
     try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, mv.hdr.tag);
-    try std.testing.expectEqual(@as(i64, 3), collections.tky_mut_array_len(ma));
+    try std.testing.expectEqual(@as(usize, 3), mv.len);
     collections.tky_mut_array_clear(ma);
     collections.tky_mut_array_ensure_layout_aos_inplace(ma, &rc_desc);
     try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, mv.hdr.tag);

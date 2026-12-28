@@ -257,42 +257,7 @@ pub export fn tky_int_to_string(x: i64) callconv(.c) TkyVal {
     return tky_str_new(formatted.ptr, formatted.len);
 }
 
-pub export fn tky_str_len_i64(s: TkyVal) callconv(.c) i64 {
-    return @intCast(tky_str_len(s));
-}
-
-pub export fn tky_str_byte_at(s: TkyVal, idx: i64) callconv(.c) i64 {
-    if (idx < 0) return -1;
-    const str = abi.tkyValAsString(s) orelse return -1;
-    const uidx: usize = @intCast(idx);
-    if (uidx >= str.len) return -1;
-    return @intCast(str.dataConstPtr()[uidx]);
-}
-
-pub export fn tky_str_byte_at_opt(s: TkyVal, idx: i64) callconv(.c) TkyVal {
-    const str = abi.tkyValAsString(s) orelse return rc.tky_option_none();
-    if (idx < 0 or @as(u64, @bitCast(idx)) >= str.len) return rc.tky_option_none();
-    const uidx: usize = @intCast(idx);
-    return rc.tky_option_some(abi.tkyInt(@intCast(str.dataConstPtr()[uidx])));
-}
-
-pub export fn tky_str_byte_at_or(s: TkyVal, idx: i64, def_val: i64) callconv(.c) i64 {
-    const str = abi.tkyValAsString(s) orelse return def_val;
-    if (idx < 0 or @as(u64, @bitCast(idx)) >= str.len) return def_val;
-    const uidx: usize = @intCast(idx);
-    return @intCast(str.dataConstPtr()[uidx]);
-}
-
-pub export fn tky_str_unsafe_byte_at(s: TkyVal, idx: i64) callconv(.c) i64 {
-    const str = abi.tkyValAsString(s) orelse rc.tky_bounds_trap("String", idx, 0);
-    if (idx < 0 or @as(u64, @bitCast(idx)) >= str.len) {
-        rc.tky_bounds_trap("String", idx, @intCast(str.len));
-    }
-    const uidx: usize = @intCast(idx);
-    return @intCast(str.dataConstPtr()[uidx]);
-}
-
-pub export fn tky_str_slice(s: TkyVal, start_in: i64, end_in: i64) callconv(.c) TkyVal {
+fn strSlice(s: TkyVal, start_in: i64, end_in: i64) TkyVal {
     const str = abi.tkyValAsString(s) orelse return tky_str_new("", 0);
     const len_i64: i64 = @intCast(str.len);
     var start = start_in;
@@ -325,7 +290,7 @@ pub export fn tky_str_slice_opt(s: TkyVal, start: i64, end: i64) callconv(.c) Tk
 }
 
 pub export fn tky_str_slice_clamped(s: TkyVal, start: i64, end: i64) callconv(.c) TkyVal {
-    return tky_str_slice(s, start, end);
+    return strSlice(s, start, end);
 }
 
 pub export fn tky_str_unsafe_slice(s: TkyVal, start: i64, end: i64) callconv(.c) TkyVal {
@@ -342,25 +307,6 @@ pub export fn tky_str_unsafe_slice(s: TkyVal, start: i64, end: i64) callconv(.c)
 pub export fn tky_str_from_byte(b: i64) callconv(.c) TkyVal {
     const c: [1]u8 = .{@truncate(@as(u64, @bitCast(b)))};
     return tky_str_new(&c, 1);
-}
-
-pub export fn tky_str_parse_int(s: TkyVal) callconv(.c) i64 {
-    const data = tky_str_cstr(s);
-    if (data[0] == 0) return 0;
-    return @intCast(sys.strtoll(@ptrCast(data), null, 10));
-}
-
-pub export fn tky_str_index_of(hay: TkyVal, needle: TkyVal) callconv(.c) i64 {
-    const h = strSliceOf(hay);
-    const n = strSliceOf(needle);
-    if (n.len == 0) return 0;
-    if (n.len > h.len) return -1;
-    const pos = std.mem.indexOf(u8, h, n) orelse return -1;
-    return @intCast(pos);
-}
-
-pub export fn tky_str_contains(hay: TkyVal, needle: TkyVal) callconv(.c) bool {
-    return tky_str_index_of(hay, needle) >= 0;
 }
 
 pub export fn tky_str_compare(a: TkyVal, b: TkyVal) callconv(.c) i64 {
@@ -393,16 +339,6 @@ pub export fn tky_str_parse_int_or(s: TkyVal, def_val: i64) callconv(.c) i64 {
 pub export fn tky_str_unsafe_parse_int(s: TkyVal) callconv(.c) i64 {
     const str = abi.tkyValAsString(s) orelse rc.tky_parse_trap("Int", "", 0);
     return parseIntChecked(str.slice()) orelse rc.tky_parse_trap("Int", @ptrCast(str.dataConstPtr()), str.len);
-}
-
-pub export fn tky_str_trim(s: TkyVal) callconv(.c) TkyVal {
-    const data = strSliceOf(s);
-    var start: usize = 0;
-    while (start < data.len and isAsciiWs(data[start])) : (start += 1) {}
-    var end: usize = data.len;
-    while (end > start and isAsciiWs(data[end - 1])) : (end -= 1) {}
-    if (start == 0 and end == data.len) return rc.retain(s);
-    return tky_str_new(data.ptr + start, end - start);
 }
 
 pub export fn tky_str_split_array(s: TkyVal, sep: TkyVal) callconv(.c) TkyVal {
@@ -457,32 +393,6 @@ pub export fn tky_str_split_array(s: TkyVal, sep: TkyVal) callconv(.c) TkyVal {
 // ============================================================================
 // Comptime Float Helpers (f64 / f32)
 // ============================================================================
-
-fn floatToI64Sat(x: f64) i64 {
-    if (std.math.isNan(x)) return 0;
-    if (x >= 9223372036854775808.0) return std.math.maxInt(i64);
-    if (x <= -9223372036854775808.0) return std.math.minInt(i64);
-    return @intFromFloat(x);
-}
-
-fn floatToU64Sat(x: f64) u64 {
-    if (std.math.isNan(x) or x <= 0.0) return 0;
-    if (x >= 18446744073709551616.0) return std.math.maxInt(u64);
-    return @intFromFloat(x);
-}
-
-fn floatToI32Sat(x: f64) i32 {
-    if (std.math.isNan(x)) return 0;
-    if (x >= 2147483647.0) return std.math.maxInt(i32);
-    if (x <= -2147483648.0) return std.math.minInt(i32);
-    return @intFromFloat(x);
-}
-
-fn floatToU32Sat(x: f64) u32 {
-    if (std.math.isNan(x) or x <= 0.0) return 0;
-    if (x >= 4294967295.0) return std.math.maxInt(u32);
-    return @intFromFloat(x);
-}
 
 fn floatMin(comptime T: type, a: T, b: T) T {
     if (std.math.isNan(a) or std.math.isNan(b)) return std.math.nan(T);
@@ -557,78 +467,9 @@ fn floatParseChecked(comptime T: type, data: [*]const u8, len: usize) ?T {
     }
 }
 
-fn floatParseSimple(comptime T: type, s: TkyVal) T {
-    if (comptime is_wasm) {
-        const str = abi.tkyValAsString(s) orelse return std.math.nan(T);
-        return floatParseChecked(T, str.dataConstPtr(), str.len) orelse std.math.nan(T);
-    } else {
-        const c_s = tky_str_cstr(s);
-        var end: [*:0]const u8 = undefined;
-        const v: T = if (T == f64) native_c.strtod(c_s, &end) else native_c.strtof(c_s, &end);
-        if (end == c_s or end[0] != 0) return std.math.nan(T);
-        return v;
-    }
-}
-
 // ============================================================================
-// Float Conversions, IEEE 754 Math & Formatting Exports (41 symbols)
+// Float Min/Max & Formatting Exports (12 symbols; math/cast/raw-parse emitted inline)
 // ============================================================================
-
-pub export fn tky_f64_to_i64_sat(x: f64) callconv(.c) i64 {
-    return floatToI64Sat(x);
-}
-
-pub export fn tky_f64_to_u64_sat(x: f64) callconv(.c) u64 {
-    return floatToU64Sat(x);
-}
-
-pub export fn tky_f64_to_i32_sat(x: f64) callconv(.c) i32 {
-    return floatToI32Sat(x);
-}
-
-pub export fn tky_f64_to_u32_sat(x: f64) callconv(.c) u32 {
-    return floatToU32Sat(x);
-}
-
-pub export fn tky_f32_to_i64_sat(x: f32) callconv(.c) i64 {
-    return floatToI64Sat(@as(f64, x));
-}
-
-pub export fn tky_f32_to_u64_sat(x: f32) callconv(.c) u64 {
-    return floatToU64Sat(@as(f64, x));
-}
-
-pub export fn tky_f32_to_i32_sat(x: f32) callconv(.c) i32 {
-    return floatToI32Sat(@as(f64, x));
-}
-
-pub export fn tky_f32_to_u32_sat(x: f32) callconv(.c) u32 {
-    return floatToU32Sat(@as(f64, x));
-}
-
-pub export fn tky_f64_floor(x: f64) callconv(.c) f64 {
-    return @floor(x);
-}
-
-pub export fn tky_f64_ceil(x: f64) callconv(.c) f64 {
-    return @ceil(x);
-}
-
-pub export fn tky_f64_round(x: f64) callconv(.c) f64 {
-    return @round(x);
-}
-
-pub export fn tky_f64_trunc(x: f64) callconv(.c) f64 {
-    return @trunc(x);
-}
-
-pub export fn tky_f64_abs(x: f64) callconv(.c) f64 {
-    return @abs(x);
-}
-
-pub export fn tky_f64_sqrt(x: f64) callconv(.c) f64 {
-    return @sqrt(x);
-}
 
 pub export fn tky_f64_min(a: f64, b: f64) callconv(.c) f64 {
     return floatMin(f64, a, b);
@@ -638,60 +479,12 @@ pub export fn tky_f64_max(a: f64, b: f64) callconv(.c) f64 {
     return floatMax(f64, a, b);
 }
 
-pub export fn tky_f64_is_nan(x: f64) callconv(.c) bool {
-    return std.math.isNan(x);
-}
-
-pub export fn tky_f64_is_inf(x: f64) callconv(.c) bool {
-    return std.math.isInf(x);
-}
-
-pub export fn tky_f64_is_finite(x: f64) callconv(.c) bool {
-    return std.math.isFinite(x);
-}
-
-pub export fn tky_f32_floor(x: f32) callconv(.c) f32 {
-    return @floor(x);
-}
-
-pub export fn tky_f32_ceil(x: f32) callconv(.c) f32 {
-    return @ceil(x);
-}
-
-pub export fn tky_f32_round(x: f32) callconv(.c) f32 {
-    return @round(x);
-}
-
-pub export fn tky_f32_trunc(x: f32) callconv(.c) f32 {
-    return @trunc(x);
-}
-
-pub export fn tky_f32_abs(x: f32) callconv(.c) f32 {
-    return @abs(x);
-}
-
-pub export fn tky_f32_sqrt(x: f32) callconv(.c) f32 {
-    return @sqrt(x);
-}
-
 pub export fn tky_f32_min(a: f32, b: f32) callconv(.c) f32 {
     return floatMin(f32, a, b);
 }
 
 pub export fn tky_f32_max(a: f32, b: f32) callconv(.c) f32 {
     return floatMax(f32, a, b);
-}
-
-pub export fn tky_f32_is_nan(x: f32) callconv(.c) bool {
-    return std.math.isNan(x);
-}
-
-pub export fn tky_f32_is_inf(x: f32) callconv(.c) bool {
-    return std.math.isInf(x);
-}
-
-pub export fn tky_f32_is_finite(x: f32) callconv(.c) bool {
-    return std.math.isFinite(x);
 }
 
 pub export fn tky_u64_to_string(x: u64) callconv(.c) TkyVal {
@@ -706,10 +499,6 @@ pub export fn tky_f64_to_string(x: f64) callconv(.c) TkyVal {
 
 pub export fn tky_f64_to_json_string(x: f64) callconv(.c) TkyVal {
     return floatToJsonString(f64, x);
-}
-
-pub export fn tky_f64_parse(s: TkyVal) callconv(.c) f64 {
-    return floatParseSimple(f64, s);
 }
 
 pub export fn tky_f64_parse_opt(s: TkyVal) callconv(.c) TkyVal {
@@ -730,10 +519,6 @@ pub export fn tky_f32_to_string(x: f32) callconv(.c) TkyVal {
 
 pub export fn tky_f32_to_json_string(x: f32) callconv(.c) TkyVal {
     return floatToJsonString(f32, x);
-}
-
-pub export fn tky_f32_parse(s: TkyVal) callconv(.c) f32 {
-    return floatParseSimple(f32, s);
 }
 
 pub export fn tky_f32_parse_opt(s: TkyVal) callconv(.c) TkyVal {

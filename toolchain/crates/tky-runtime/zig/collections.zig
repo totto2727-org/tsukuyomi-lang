@@ -1019,10 +1019,6 @@ pub export fn tky_array_get_or(arr: abi.TkyVal, idx: i64, def_val: abi.TkyVal) c
     return vecGetOr(abi.TKY_OBJ_ARRAY, arr, idx, def_val);
 }
 
-pub export fn tky_array_unsafe_get(arr: abi.TkyVal, idx: i64) callconv(.c) abi.TkyVal {
-    return vecUnsafeGet(abi.TKY_OBJ_ARRAY, "Array", arr, idx);
-}
-
 pub export fn tky_array_push(arr: abi.TkyVal, val: abi.TkyVal) callconv(.c) abi.TkyVal {
     const v = vecAs(arr, abi.TKY_OBJ_ARRAY) orelse {
         const nv = arrAlloc(abi.TKY_OBJ_ARRAY, 8);
@@ -1125,7 +1121,7 @@ pub export fn tky_array_unsafe_set(arr: abi.TkyVal, idx: i64, val: abi.TkyVal) c
     return arraySetInPlaceOrClone(arr, v, @intCast(idx), val);
 }
 
-pub export fn tky_array_slice(arr: abi.TkyVal, start: i64, end: i64) callconv(.c) abi.TkyVal {
+fn arraySlice(arr: abi.TkyVal, start: i64, end: i64) abi.TkyVal {
     const v = vecAs(arr, abi.TKY_OBJ_ARRAY) orelse return tky_array_empty();
     const n: i64 = @intCast(v.len);
     const lo = @max(start, 0);
@@ -1144,7 +1140,7 @@ pub export fn tky_array_slice_opt(arr: abi.TkyVal, start: i64, end: i64) callcon
 }
 
 pub export fn tky_array_slice_clamped(arr: abi.TkyVal, start: i64, end: i64) callconv(.c) abi.TkyVal {
-    return tky_array_slice(arr, start, end);
+    return arraySlice(arr, start, end);
 }
 
 pub export fn tky_array_unsafe_slice(arr: abi.TkyVal, start: i64, end: i64) callconv(.c) abi.TkyVal {
@@ -1819,25 +1815,12 @@ pub export fn tky_mut_array_with_capacity(cap: i64) callconv(.c) abi.TkyVal {
     return abi.tkyObj(&arrAlloc(abi.TKY_OBJ_MUT_ARRAY, capacityHint(cap)).hdr);
 }
 
-pub export fn tky_mut_array_len(arr: abi.TkyVal) callconv(.c) i64 {
-    const v = vecAs(arr, abi.TKY_OBJ_MUT_ARRAY) orelse return 0;
-    return @intCast(v.len);
-}
-
-pub export fn tky_mut_array_get(arr: abi.TkyVal, idx: i64) callconv(.c) abi.TkyVal {
-    return vecGet(abi.TKY_OBJ_MUT_ARRAY, arr, idx);
-}
-
 pub export fn tky_mut_array_get_opt(arr: abi.TkyVal, idx: i64) callconv(.c) abi.TkyVal {
     return vecGetOpt(abi.TKY_OBJ_MUT_ARRAY, arr, idx);
 }
 
 pub export fn tky_mut_array_get_or(arr: abi.TkyVal, idx: i64, def_val: abi.TkyVal) callconv(.c) abi.TkyVal {
     return vecGetOr(abi.TKY_OBJ_MUT_ARRAY, arr, idx, def_val);
-}
-
-pub export fn tky_mut_array_unsafe_get(arr: abi.TkyVal, idx: i64) callconv(.c) abi.TkyVal {
-    return vecUnsafeGet(abi.TKY_OBJ_MUT_ARRAY, "MutableArray", arr, idx);
 }
 
 pub export fn tky_mut_array_set(arr: abi.TkyVal, idx: i64, val: abi.TkyVal) callconv(.c) void {
@@ -1851,14 +1834,6 @@ pub export fn tky_mut_array_set_opt(arr: abi.TkyVal, idx: i64, val: abi.TkyVal) 
     if (idx < 0 or @as(u64, @bitCast(idx)) >= v.len) return rc.tky_option_none();
     mutArraySetUnchecked(v, @intCast(idx), val);
     return rc.tky_option_some(abi.tkyUnit());
-}
-
-pub export fn tky_mut_array_unsafe_set(arr: abi.TkyVal, idx: i64, val: abi.TkyVal) callconv(.c) void {
-    const v = vecAs(arr, abi.TKY_OBJ_MUT_ARRAY) orelse rc.tky_bounds_trap("MutableArray", idx, 0);
-    if (idx < 0 or @as(u64, @bitCast(idx)) >= v.len) {
-        rc.tky_bounds_trap("MutableArray", idx, @intCast(v.len));
-    }
-    mutArraySetUnchecked(v, @intCast(idx), val);
 }
 
 pub export fn tky_mut_array_push_slow(v: *abi.TkyVec, val: abi.TkyVal) callconv(.c) void {
@@ -2525,16 +2500,6 @@ pub export fn tky_mut_array_push_f32_slow(v: *abi.TkyVec, val: f32) callconv(.c)
     tky_mut_array_push_slow(v, abi.tkyF32(val));
 }
 
-pub export fn tky_mut_array_set_i64_layout_slow(v: *abi.TkyVec, idx: i64, val: i64, layout: u32) callconv(.c) void {
-    if (idx < 0 or @as(u64, @bitCast(idx)) >= v.len) return;
-    mutArraySetUnchecked(v, @intCast(idx), boxedValFromI64Layout(layout, val));
-}
-
-pub export fn tky_mut_array_set_f32_slow(v: *abi.TkyVec, idx: i64, val: f32) callconv(.c) void {
-    if (idx < 0 or @as(u64, @bitCast(idx)) >= v.len) return;
-    mutArraySetUnchecked(v, @intCast(idx), abi.tkyF32(val));
-}
-
 fn repackValVecInto(v: *const abi.TkyVec, layout: u32, cap: usize) ?*anyopaque {
     if (cap == 0) return null;
     const elem_sz = vecElemSize(layout);
@@ -2597,10 +2562,6 @@ pub export fn tky_mut_array_ensure_layout_obj_inplace(obj: ?*abi.TkyObjHeader, l
     v.data = if (raw) |r| @ptrCast(@alignCast(r)) else null;
     v.cap = ncap;
     v.hdr.tag = layout;
-}
-
-pub export fn tky_mut_array_ensure_layout_inplace(arr: abi.TkyVal, layout: u32) callconv(.c) void {
-    tky_mut_array_ensure_layout_obj_inplace(abi.tkyValAsObj(arr, abi.TKY_OBJ_MUT_ARRAY), layout);
 }
 
 // ============================================================================

@@ -1007,12 +1007,6 @@ pub export fn tky_wasm_proc_exit(code: c_int) callconv(.c) noreturn {
     wasi.proc_exit(@bitCast(code));
 }
 
-pub export fn tky_wasm_release_globals() callconv(.c) void {}
-
-pub export fn tky_wasm_write_stderr(ptr: [*]const u8, len: usize) callconv(.c) void {
-    _ = wasi.writeAll(2, ptr[0..len]);
-}
-
 fn defaultWasmStderrWrite(ptr: [*]const u8, len: usize) callconv(.c) void {
     _ = wasi.writeAll(2, ptr[0..len]);
 }

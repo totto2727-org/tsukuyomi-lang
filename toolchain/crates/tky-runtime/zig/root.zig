@@ -16,7 +16,6 @@ pub const buffer = @import("buffer.zig");
 pub const collections = @import("collections.zig");
 pub const string = @import("string.zig");
 pub const os = if (is_wasm) @import("os_wasm32.zig") else @import("os.zig");
-pub const fast = @import("fast.zig").Make(@This());
 
 fn tkyAbortPanic(msg: []const u8, _: ?usize) noreturn {
     @branchHint(.cold);

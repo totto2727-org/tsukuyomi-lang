@@ -198,67 +198,10 @@ pub export fn tky_mut_buf_len(buf: abi.TkyVal) callconv(.c) i64 {
     return @intCast(b.len);
 }
 
-pub export fn tky_mut_buf_byte_at(buf: abi.TkyVal, idx: i64) callconv(.c) i64 {
-    const b = bufAs(buf) orelse return 0;
-    if (idx < 0 or @as(u64, @bitCast(idx)) >= b.len) return 0;
-    return b.data.?[@intCast(idx)];
-}
-
-pub export fn tky_mut_buf_byte_at_opt(buf: abi.TkyVal, idx: i64) callconv(.c) abi.TkyVal {
-    const b = bufAs(buf) orelse return rc.tky_option_none();
-    if (idx < 0 or @as(u64, @bitCast(idx)) >= b.len) return rc.tky_option_none();
-    return rc.tky_option_some(abi.tkyInt(b.data.?[@intCast(idx)]));
-}
-
-pub export fn tky_mut_buf_byte_at_or(buf: abi.TkyVal, idx: i64, def_val: i64) callconv(.c) i64 {
-    const b = bufAs(buf) orelse return def_val;
-    if (idx < 0 or @as(u64, @bitCast(idx)) >= b.len) return def_val;
-    return b.data.?[@intCast(idx)];
-}
-
-pub export fn tky_mut_buf_unsafe_byte_at(buf: abi.TkyVal, idx: i64) callconv(.c) i64 {
-    const b = bufAs(buf) orelse rc.tky_bounds_trap("MutableBuffer", idx, 0);
-    if (idx < 0 or @as(u64, @bitCast(idx)) >= b.len) {
-        rc.tky_bounds_trap("MutableBuffer", idx, @intCast(b.len));
-    }
-    return b.data.?[@intCast(idx)];
-}
-
-pub export fn tky_mut_buf_set_byte(buf: abi.TkyVal, idx: i64, val: i64) callconv(.c) void {
-    const b = bufAs(buf) orelse return;
-    if (idx < 0 or @as(u64, @bitCast(idx)) >= b.len) return;
-    b.data.?[@intCast(idx)] = truncateU8(val);
-}
-
-pub export fn tky_mut_buf_set_byte_opt(buf: abi.TkyVal, idx: i64, val: i64) callconv(.c) abi.TkyVal {
-    const b = bufAs(buf) orelse return rc.tky_option_none();
-    if (idx < 0 or @as(u64, @bitCast(idx)) >= b.len) return rc.tky_option_none();
-    b.data.?[@intCast(idx)] = truncateU8(val);
-    return rc.tky_option_some(abi.tkyUnit());
-}
-
-pub export fn tky_mut_buf_unsafe_set_byte(buf: abi.TkyVal, idx: i64, val: i64) callconv(.c) void {
-    const b = bufAs(buf) orelse rc.tky_bounds_trap("MutableBuffer", idx, 0);
-    if (idx < 0 or @as(u64, @bitCast(idx)) >= b.len) {
-        rc.tky_bounds_trap("MutableBuffer", idx, @intCast(b.len));
-    }
-    b.data.?[@intCast(idx)] = truncateU8(val);
-}
-
 pub export fn tky_mut_buf_push_byte_slow(b: *abi.TkyBuf, byte: i64) callconv(.c) void {
     bufReserve(b, 1);
     b.data.?[b.len] = truncateU8(byte);
     b.len += 1;
-}
-
-pub export fn tky_mut_buf_push_byte(buf: abi.TkyVal, byte: i64) callconv(.c) void {
-    const b = bufAs(buf) orelse return;
-    if (b.len < b.cap) {
-        b.data.?[b.len] = truncateU8(byte);
-        b.len += 1;
-    } else {
-        tky_mut_buf_push_byte_slow(b, byte);
-    }
 }
 
 pub export fn tky_mut_buf_push_str(buf: abi.TkyVal, s: abi.TkyVal) callconv(.c) void {
@@ -293,18 +236,6 @@ pub export fn tky_mut_buf_push_buf_slice(buf: abi.TkyVal, src: abi.TkyVal, start
     b.len += n;
 }
 
-pub export fn tky_mut_buf_push_u32_be(buf: abi.TkyVal, value: i64) callconv(.c) void {
-    const b = bufAs(buf) orelse return;
-    const word: u32 = @truncate(@as(u64, @bitCast(value)));
-    bufReserve(b, 4);
-    const dst = b.data.?;
-    dst[b.len] = @truncate(word >> 24);
-    dst[b.len + 1] = @truncate(word >> 16);
-    dst[b.len + 2] = @truncate(word >> 8);
-    dst[b.len + 3] = @truncate(word);
-    b.len += 4;
-}
-
 pub export fn tky_mut_buf_push_int(buf: abi.TkyVal, n: i64) callconv(.c) void {
     const b = bufAs(buf) orelse return;
     var tmp: [24]u8 = undefined;
@@ -327,7 +258,7 @@ pub export fn tky_mut_buf_from_raw(ptr: ?[*]const u8, len: usize) callconv(.c) a
     return bval;
 }
 
-pub export fn tky_mut_buf_slice(buf: abi.TkyVal, start: i64, end: i64) callconv(.c) abi.TkyVal {
+fn mutBufSlice(buf: abi.TkyVal, start: i64, end: i64) abi.TkyVal {
     const b = bufAs(buf) orelse return rc.makeStr("");
     const n: i64 = @intCast(b.len);
     const lo = @max(start, 0);
@@ -336,17 +267,8 @@ pub export fn tky_mut_buf_slice(buf: abi.TkyVal, start: i64, end: i64) callconv(
     return bufSliceBytes(b, @intCast(lo), @intCast(hi));
 }
 
-pub export fn tky_mut_buf_slice_opt(buf: abi.TkyVal, start: i64, end: i64) callconv(.c) abi.TkyVal {
-    const b = bufAs(buf) orelse return rc.tky_option_none();
-    if (start < 0 or end < start or @as(u64, @bitCast(end)) > b.len) return rc.tky_option_none();
-    const s = bufSliceBytes(b, @intCast(start), @intCast(end));
-    const opt = rc.tky_option_some(s);
-    rc.release(s);
-    return opt;
-}
-
 pub export fn tky_mut_buf_slice_clamped(buf: abi.TkyVal, start: i64, end: i64) callconv(.c) abi.TkyVal {
-    return tky_mut_buf_slice(buf, start, end);
+    return mutBufSlice(buf, start, end);
 }
 
 pub export fn tky_mut_buf_unsafe_slice(buf: abi.TkyVal, start: i64, end: i64) callconv(.c) abi.TkyVal {
@@ -376,20 +298,6 @@ pub export fn tky_mut_buf_clear(buf: abi.TkyVal) callconv(.c) void {
 pub export fn tky_mut_buf_to_string(buf: abi.TkyVal) callconv(.c) abi.TkyVal {
     const b = bufAs(buf) orelse return rc.makeStr("");
     return bufSliceBytes(b, 0, b.len);
-}
-
-pub export fn tky_mut_buf_from_string(s: abi.TkyVal) callconv(.c) abi.TkyVal {
-    const len: usize = if (abi.tkyValAsString(s)) |str| str.len else 0;
-    const hint: i64 = if (@sizeOf(usize) < 8 or len <= std.math.maxInt(i64)) @intCast(len) else -1;
-    const bval = tky_mut_buf_with_capacity(hint);
-    tky_mut_buf_push_str(bval, s);
-    return bval;
-}
-
-pub export fn tky_mut_buf_is_aligned64(buf: abi.TkyVal) callconv(.c) bool {
-    const b = bufAs(buf) orelse return false;
-    if (b.data == null and b.len == 0) return true;
-    return tky_ptr_is_aligned(@ptrCast(b.data), abi.SIMD_ALIGN);
 }
 
 pub export fn tky_mut_buf_bytes_ptr(buf: abi.TkyVal) callconv(.c) ?[*]u8 {
@@ -471,23 +379,6 @@ pub export fn tky_slab_get_opt(slab_val: abi.TkyVal, idx: i64) callconv(.c) abi.
         return rc.tky_option_none();
     }
     return rc.tky_option_some(abi.tkyInt(s.dataConstPtr()[@intCast(idx)]));
-}
-
-pub export fn tky_slab_get_or(slab_val: abi.TkyVal, idx: i64, def_val: i64) callconv(.c) i64 {
-    const s = slabAs(slab_val) orelse return def_val;
-    if (idx < 0 or s.elem_size != @sizeOf(i64) or @as(u64, @bitCast(idx)) >= s.len) {
-        return def_val;
-    }
-    return s.dataConstPtr()[@intCast(idx)];
-}
-
-pub export fn tky_slab_unsafe_get(slab_val: abi.TkyVal, idx: i64) callconv(.c) i64 {
-    return tky_slab_get(slab_val, idx);
-}
-
-pub export fn tky_slab_is_aligned64(slab: abi.TkyVal) callconv(.c) bool {
-    const s = slabAs(slab) orelse return false;
-    return tky_ptr_is_aligned(@ptrCast(s.bytesPtr()), abi.SIMD_ALIGN);
 }
 
 pub export fn tky_slab_alloc_bytes(byte_len: i64) callconv(.c) abi.TkyVal {
@@ -593,7 +484,7 @@ fn simdReadLane(in_bytes: [*]const u8, elem: u8, lane: u16) abi.TkyVal {
     };
 }
 
-pub export fn tky_ptr_is_aligned(ptr: ?*const anyopaque, alignment: usize) callconv(.c) bool {
+pub fn ptrIsAligned(ptr: ?*const anyopaque, alignment: usize) bool {
     if (alignment == 0 or (alignment & (alignment - 1)) != 0) return false;
     return (@intFromPtr(ptr) & (alignment - 1)) == 0;
 }
@@ -608,27 +499,6 @@ pub export fn tky_ranges_overlap(
     const a = @intFromPtr(ptr_a);
     const b = @intFromPtr(ptr_b);
     return if (a <= b) (b - a) < len_a else (a - b) < len_b;
-}
-
-pub export fn tky_simd_bounds_error(
-    out: ?*abi.TkyOutcome,
-    byte_offset: i64,
-    access_bytes: i64,
-    buf_bytes: i64,
-) callconv(.c) c_int {
-    var msg_buf: [160]u8 = undefined;
-    const text = std.fmt.bufPrint(
-        &msg_buf,
-        "simd bounds error: offset {d} with width {d} exceeds buffer length {d}",
-        .{ byte_offset, access_bytes, buf_bytes },
-    ) catch msg_buf[0..0];
-    const msg = rc.makeStr(text);
-    if (out) |o| {
-        const fields = [_]abi.TkyVal{msg};
-        o.value = rc.tky_box_new(abi.TKY_OBJ_ERROR, abi.BUILTIN_SIMD_BOUNDS_ERROR_TAG, 1, &fields);
-    }
-    rc.release(msg);
-    return abi.TKY_DONE_ERR;
 }
 
 pub export fn tky_simd_box(elem: u8, lanes: u16, data: ?*const anyopaque, byte_len: u16) callconv(.c) abi.TkyVal {

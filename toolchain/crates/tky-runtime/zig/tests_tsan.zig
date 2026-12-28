@@ -638,7 +638,7 @@ fn readAndCowFlat(
     while (i < 32) : (i += 1) {
         const ei = collections.tky_array_get(arr_i, 1);
         std.debug.assert(ei.payload.i64_val == 20);
-        const ef = collections.tky_array_unsafe_get(arr_f, 2);
+        const ef = collections.tky_array_get_or(arr_f, 2, abi.tkyF64(0.0));
         std.debug.assert(ef.payload.f64_val == 3.5);
         const ci = collections.tky_array_push_i64(arr_i, @intCast(i));
         std.debug.assert(ci.payload.obj != arr_i.payload.obj);
