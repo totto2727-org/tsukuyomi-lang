@@ -1,0 +1,814 @@
+-- General ADT direct typed boxed-variant field access, move-construct packing,
+-- last-use move eligibility, and Perceus in-place reuse plan detection & IR helpers.
+
+pub(all) record AdtReusePlanL {
+  fnSym : String,
+  reuseParamIdx : Int,
+  layoutKey : String,
+  unitTag : Int,
+  boxTag : Int,
+  boxArity : Int,
+  matchIdx : Int,
+  unitArmIdx : Int,
+  boxArmIdx : Int,
+  makeBoxIdx : Int,
+  fieldBinds : Array Int,
+  fieldIsChild : Array Bool,
+  fieldIsRc : Array Bool
+}
+
+pub fn findFlatVariantByTagL : Array @mir_facts.FlatVariantDesc -> Int -> Int -> (Bool, @mir_facts.FlatVariantDesc)
+pub fn findFlatVariantByTagL vs tag i =
+  if i < 0 || i >= @array.len vs then (false, @mir_facts.FlatVariantDesc { tag = -1, boxed = false, fields = [] })
+  else
+    let v = @array.at vs i
+    if v.tag == tag then (true, v) else findFlatVariantByTagL vs tag (i + 1)
+
+pub fn isSingleUnitAndBoxedEnumL : @codegen_llvm_rt.LlvmTargetAbi -> String -> (Bool, Int, Int, @mir_facts.FlatVariantDesc)
+pub fn isSingleUnitAndBoxedEnumL abi key =
+  let _ = abi
+  let emptyVd = @mir_facts.FlatVariantDesc { tag = 0, boxed = false, fields = [] }
+  let (ok, desc) = @mir_facts.parseFlatLayoutKey key
+  if not ok then (false, 0, 0, emptyVd)
+  else
+    match desc.kind with
+      | @mir_facts.FlEnum vs ->
+        if @array.len vs != 2 then (false, 0, 0, emptyVd)
+        else
+          let v0 = @array.at vs 0
+          let v1 = @array.at vs 1
+          let isU0 = (not v0.boxed) && @array.len v0.fields == 0
+          let isU1 = (not v1.boxed) && @array.len v1.fields == 0
+          if isU0 && v1.boxed && @array.len v1.fields >= 1 then (true, v0.tag, v1.tag, v1)
+          else if isU1 && v0.boxed && @array.len v0.fields >= 1 then (true, v1.tag, v0.tag, v0)
+          else (false, 0, 0, emptyVd)
+      | _ -> (false, 0, 0, emptyVd)
+
+pub fn isUnitBoxedWordLayoutL : @codegen_llvm_rt.LlvmTargetAbi -> String -> (Bool, String, String, Int)
+pub fn isUnitBoxedWordLayoutL abi key =
+  let (ok, phys) = @codegen_llvm_rt.flatLayoutPhys abi key
+  if not ok then (false, "", "", 0)
+  else
+    let wordTy = if @codegen_llvm_rt.isWasm32Abi abi then "i32" else "i64"
+    let expectedSz = if @codegen_llvm_rt.isWasm32Abi abi then 8 else 16
+    let expectedTagOff = if @codegen_llvm_rt.isWasm32Abi abi then 4 else 8
+    let llTy = @codegen_llvm_rt.flatLayoutLlvmTy abi key
+    if llTy == "[2 x " ++ wordTy ++ "]" && phys.elemSize == expectedSz && phys.tagOffset == expectedTagOff then
+      (true, llTy, wordTy, phys.tagOffset)
+    else (false, llTy, wordTy, phys.tagOffset)
+
+pub fn emitExtractUnitBoxedPtrIrL : @codegen_llvm_rt.LlvmIrSink -> String -> String -> Int -> Int -> (Bool, String, String) with { Mut }
+pub fn emitExtractUnitBoxedPtrIrL s expr key unitTag boxTag =
+  let (okTy, llTy, wordTy, _) = isUnitBoxedWordLayoutL s.abi key
+  let _ = unitTag
+  if not okTy then (false, "0", "null")
+  else
+    let w0 = @codegen_llvm_rt.sinkFreshTmp s
+    let w1 = @codegen_llvm_rt.sinkFreshTmp s
+    let tag8 = @codegen_llvm_rt.sinkFreshTmp s
+    let isBox = @codegen_llvm_rt.sinkFreshTmp s
+    let pRaw = @codegen_llvm_rt.sinkFreshTmp s
+    let pNull = @codegen_llvm_rt.sinkFreshTmp s
+    let _ = @codegen_llvm_rt.sinkEmitInst s (w0 ++ " = extractvalue " ++ llTy ++ " " ++ expr ++ ", 0")
+    let _ = @codegen_llvm_rt.sinkEmitInst s (w1 ++ " = extractvalue " ++ llTy ++ " " ++ expr ++ ", 1")
+    let _ = @codegen_llvm_rt.sinkEmitInst s (tag8 ++ " = trunc " ++ wordTy ++ " " ++ w1 ++ " to i8")
+    let _ = @codegen_llvm_rt.sinkEmitInst s (isBox ++ " = icmp eq i8 " ++ tag8 ++ ", " ++ @int.toString boxTag)
+    let _ = @codegen_llvm_rt.sinkEmitInst s (pRaw ++ " = inttoptr " ++ wordTy ++ " " ++ w0 ++ " to ptr")
+    let _ = @codegen_llvm_rt.sinkEmitInst s (pNull ++ " = select i1 " ++ isBox ++ ", ptr " ++ pRaw ++ ", ptr null")
+    (true, isBox, pNull)
+
+pub fn emitPackUnitBoxedIrL : @codegen_llvm_rt.LlvmIrSink -> String -> String -> Int -> Int -> String -> Bool -> String with { Mut }
+pub fn emitPackUnitBoxedIrL s key cp unitTag boxTag isBoxExpr doRetain =
+  let (okTy, llTy, wordTy, _) = isUnitBoxedWordLayoutL s.abi key
+  if not okTy then @codegen_llvm_rt.flatLayoutZero key
+  else
+    let _ =
+      if doRetain then
+        let rtB = @codegen_llvm_rt.sinkFreshBlk s "ub_ret"
+        let dnB = @codegen_llvm_rt.sinkFreshBlk s "ub_dn"
+        let _ = @codegen_llvm_rt.sinkEmitCondBrW s isBoxExpr rtB dnB "2"
+        let _ = @codegen_llvm_rt.sinkEmitLabel s rtB
+        let rt = @codegen_llvm_rt.sinkFreshTmp s
+        let _ = @codegen_llvm_rt.sinkEmitInst s (rt ++ " = call fastcc ptr @__tky_retain_obj(ptr noundef " ++ cp ++ ")")
+        let _ = @codegen_llvm_rt.sinkEmitBr s dnB
+        @codegen_llvm_rt.sinkEmitLabel s dnB
+      else ()
+    let pi = @codegen_llvm_rt.sinkFreshTmp s
+    let pSel = @codegen_llvm_rt.sinkFreshTmp s
+    let tSel = @codegen_llvm_rt.sinkFreshTmp s
+    let a0 = @codegen_llvm_rt.sinkFreshTmp s
+    let a1 = @codegen_llvm_rt.sinkFreshTmp s
+    let _ = @codegen_llvm_rt.sinkEmitInst s (pi ++ " = ptrtoint ptr " ++ cp ++ " to " ++ wordTy)
+    let _ = @codegen_llvm_rt.sinkEmitInst s (pSel ++ " = select i1 " ++ isBoxExpr ++ ", " ++ wordTy ++ " " ++ pi ++ ", " ++ wordTy ++ " 0")
+    let _ = @codegen_llvm_rt.sinkEmitInst s (tSel ++ " = select i1 " ++ isBoxExpr ++ ", " ++ wordTy ++ " " ++ @int.toString boxTag ++ ", " ++ wordTy ++ " " ++ @int.toString unitTag)
+    let _ = @codegen_llvm_rt.sinkEmitInst s (a0 ++ " = insertvalue " ++ llTy ++ " poison, " ++ wordTy ++ " " ++ pSel ++ ", 0")
+    let _ = @codegen_llvm_rt.sinkEmitInst s (a1 ++ " = insertvalue " ++ llTy ++ " " ++ a0 ++ ", " ++ wordTy ++ " " ++ tSel ++ ", 1")
+    a1
+
+pub fn emitDirectBoxedFieldGetIrL :
+  @codegen_llvm_rt.LlvmIrSink -> String -> Array @mir_facts.FlatFieldKind -> Int -> @mir.MirValTy -> Bool -> (Bool, String, @mir.MirValTy) with { Mut }
+pub fn emitDirectBoxedFieldGetIrL s bo vFields idx dstTy elideRc =
+  if idx < 0 || idx >= @array.len vFields then (false, "0", @mir.MvUnit)
+  else
+    let fk = @array.at vFields idx
+    let plOff = 40 + idx * 16
+    let szTy = @codegen_llvm_rt.abiSizeTy s.abi
+    let pa = @codegen_llvm_rt.abiPtrAlign s.abi
+    let pp = @codegen_llvm_rt.sinkFreshTmp s
+    match (fk, dstTy) with
+      | (@mir_facts.FfUnit, _) -> (true, "0", @mir.MvUnit)
+      | (@mir_facts.FfI64, @mir.MvInt) ->
+        let v = @codegen_llvm_rt.sinkFreshTmp s
+        let _ = @codegen_llvm_rt.sinkEmitInst s (pp ++ " = getelementptr inbounds i8, ptr " ++ bo ++ ", " ++ szTy ++ " " ++ @int.toString plOff)
+        let _ = @codegen_llvm_rt.sinkEmitInst s (v ++ " = load i64, ptr " ++ pp ++ ", align 8")
+        (true, v, @mir.MvInt)
+      | (@mir_facts.FfU64, @mir.MvU64) ->
+        let v = @codegen_llvm_rt.sinkFreshTmp s
+        let _ = @codegen_llvm_rt.sinkEmitInst s (pp ++ " = getelementptr inbounds i8, ptr " ++ bo ++ ", " ++ szTy ++ " " ++ @int.toString plOff)
+        let _ = @codegen_llvm_rt.sinkEmitInst s (v ++ " = load i64, ptr " ++ pp ++ ", align 8")
+        (true, v, @mir.MvU64)
+      | (@mir_facts.FfF64, @mir.MvF64) ->
+        let v = @codegen_llvm_rt.sinkFreshTmp s
+        let _ = @codegen_llvm_rt.sinkEmitInst s (pp ++ " = getelementptr inbounds i8, ptr " ++ bo ++ ", " ++ szTy ++ " " ++ @int.toString plOff)
+        let _ = @codegen_llvm_rt.sinkEmitInst s (v ++ " = load double, ptr " ++ pp ++ ", align 8")
+        (true, v, @mir.MvF64)
+      | (@mir_facts.FfF32, @mir.MvF32) ->
+        let v = @codegen_llvm_rt.sinkFreshTmp s
+        let _ = @codegen_llvm_rt.sinkEmitInst s (pp ++ " = getelementptr inbounds i8, ptr " ++ bo ++ ", " ++ szTy ++ " " ++ @int.toString plOff)
+        let _ = @codegen_llvm_rt.sinkEmitInst s (v ++ " = load float, ptr " ++ pp ++ ", align 4")
+        (true, v, @mir.MvF32)
+      | (@mir_facts.FfI32, @mir.MvI32) ->
+        let v = @codegen_llvm_rt.sinkFreshTmp s
+        let _ = @codegen_llvm_rt.sinkEmitInst s (pp ++ " = getelementptr inbounds i8, ptr " ++ bo ++ ", " ++ szTy ++ " " ++ @int.toString plOff)
+        let _ = @codegen_llvm_rt.sinkEmitInst s (v ++ " = load i32, ptr " ++ pp ++ ", align 4")
+        (true, v, @mir.MvI32)
+      | (@mir_facts.FfU32, @mir.MvU32) ->
+        let v = @codegen_llvm_rt.sinkFreshTmp s
+        let _ = @codegen_llvm_rt.sinkEmitInst s (pp ++ " = getelementptr inbounds i8, ptr " ++ bo ++ ", " ++ szTy ++ " " ++ @int.toString plOff)
+        let _ = @codegen_llvm_rt.sinkEmitInst s (v ++ " = load i32, ptr " ++ pp ++ ", align 4")
+        (true, v, @mir.MvU32)
+      | (@mir_facts.FfI16, @mir.MvI16) ->
+        let v = @codegen_llvm_rt.sinkFreshTmp s
+        let _ = @codegen_llvm_rt.sinkEmitInst s (pp ++ " = getelementptr inbounds i8, ptr " ++ bo ++ ", " ++ szTy ++ " " ++ @int.toString plOff)
+        let _ = @codegen_llvm_rt.sinkEmitInst s (v ++ " = load i16, ptr " ++ pp ++ ", align 2")
+        (true, v, @mir.MvI16)
+      | (@mir_facts.FfU16, @mir.MvU16) ->
+        let v = @codegen_llvm_rt.sinkFreshTmp s
+        let _ = @codegen_llvm_rt.sinkEmitInst s (pp ++ " = getelementptr inbounds i8, ptr " ++ bo ++ ", " ++ szTy ++ " " ++ @int.toString plOff)
+        let _ = @codegen_llvm_rt.sinkEmitInst s (v ++ " = load i16, ptr " ++ pp ++ ", align 2")
+        (true, v, @mir.MvU16)
+      | (@mir_facts.FfI8, @mir.MvI8) ->
+        let v = @codegen_llvm_rt.sinkFreshTmp s
+        let _ = @codegen_llvm_rt.sinkEmitInst s (pp ++ " = getelementptr inbounds i8, ptr " ++ bo ++ ", " ++ szTy ++ " " ++ @int.toString plOff)
+        let _ = @codegen_llvm_rt.sinkEmitInst s (v ++ " = load i8, ptr " ++ pp ++ ", align 1")
+        (true, v, @mir.MvI8)
+      | (@mir_facts.FfU8, @mir.MvU8) ->
+        let v = @codegen_llvm_rt.sinkFreshTmp s
+        let _ = @codegen_llvm_rt.sinkEmitInst s (pp ++ " = getelementptr inbounds i8, ptr " ++ bo ++ ", " ++ szTy ++ " " ++ @int.toString plOff)
+        let _ = @codegen_llvm_rt.sinkEmitInst s (v ++ " = load i8, ptr " ++ pp ++ ", align 1")
+        (true, v, @mir.MvU8)
+      | (@mir_facts.FfBool, @mir.MvBool) ->
+        let raw = @codegen_llvm_rt.sinkFreshTmp s
+        let b = @codegen_llvm_rt.sinkFreshTmp s
+        let _ = @codegen_llvm_rt.sinkEmitInst s (pp ++ " = getelementptr inbounds i8, ptr " ++ bo ++ ", " ++ szTy ++ " " ++ @int.toString plOff)
+        let _ = @codegen_llvm_rt.sinkEmitInst s (raw ++ " = load i8, ptr " ++ pp ++ ", align 1")
+        let _ = @codegen_llvm_rt.sinkEmitInst s (b ++ " = icmp ne i8 " ++ raw ++ ", 0")
+        (true, b, @mir.MvBool)
+      | (@mir_facts.FfObj, @mir.MvObj) ->
+        let cp = @codegen_llvm_rt.sinkFreshTmp s
+        let _ = @codegen_llvm_rt.sinkEmitInst s (pp ++ " = getelementptr inbounds i8, ptr " ++ bo ++ ", " ++ szTy ++ " " ++ @int.toString plOff)
+        let _ = @codegen_llvm_rt.sinkEmitInst s (cp ++ " = load ptr, ptr " ++ pp ++ ", align " ++ pa)
+        let out =
+          if elideRc then cp
+          else
+            let rp = @codegen_llvm_rt.sinkFreshTmp s
+            let _ = @codegen_llvm_rt.sinkEmitInst s (rp ++ " = call fastcc ptr @__tky_retain_obj(ptr noundef " ++ cp ++ ")")
+            rp
+        (true, out, @mir.MvObj)
+      | (@mir_facts.FfObj, @mir.MvVal) ->
+        let vp = @codegen_llvm_rt.sinkFreshTmp s
+        let rv = @codegen_llvm_rt.sinkFreshTmp s
+        let _ = @codegen_llvm_rt.sinkEmitInst s (vp ++ " = getelementptr inbounds i8, ptr " ++ bo ++ ", " ++ szTy ++ " " ++ @int.toString (32 + idx * 16))
+        let _ = @codegen_llvm_rt.sinkEmitInst s (rv ++ " = load [2 x i64], ptr " ++ vp ++ ", align 8")
+        let out =
+          if elideRc then rv
+          else
+            let ret = @codegen_llvm_rt.sinkFreshTmp s
+            let _ = @codegen_llvm_rt.sinkEmitInst s (ret ++ " = call fastcc [2 x i64] @__tky_retain([2 x i64] " ++ rv ++ ")")
+            ret
+        (true, out, @mir.MvVal)
+      | (@mir_facts.FfObj, @mir.MvFlatLayout subKey) ->
+        let (isUB, unitTag, boxTag, _) = isSingleUnitAndBoxedEnumL s.abi subKey
+        let (okTy, _, _, _) = isUnitBoxedWordLayoutL s.abi subKey
+        if isUB && okTy then
+          let cp = @codegen_llvm_rt.sinkFreshTmp s
+          let tp = @codegen_llvm_rt.sinkFreshTmp s
+          let ct = @codegen_llvm_rt.sinkFreshTmp s
+          let isBox = @codegen_llvm_rt.sinkFreshTmp s
+          let _ = @codegen_llvm_rt.sinkEmitInst s (pp ++ " = getelementptr inbounds i8, ptr " ++ bo ++ ", " ++ szTy ++ " " ++ @int.toString plOff)
+          let _ = @codegen_llvm_rt.sinkEmitInst s (cp ++ " = load ptr, ptr " ++ pp ++ ", align " ++ pa)
+          let _ = @codegen_llvm_rt.sinkEmitInst s (tp ++ " = getelementptr inbounds i8, ptr " ++ cp ++ ", " ++ szTy ++ " 12")
+          let _ = @codegen_llvm_rt.sinkEmitInst s (ct ++ " = load i32, ptr " ++ tp ++ ", align 4")
+          let _ = @codegen_llvm_rt.sinkEmitInst s (isBox ++ " = icmp eq i32 " ++ ct ++ ", " ++ @int.toString boxTag)
+          let packed = emitPackUnitBoxedIrL s subKey cp unitTag boxTag isBox (not elideRc)
+          (true, packed, @mir.MvFlatLayout subKey)
+        else (false, "0", @mir.MvUnit)
+      | _ -> (false, "0", @mir.MvUnit)
+
+pub fn emitPackObjPtrToValIrL : @codegen_llvm_rt.LlvmIrSink -> String -> String with { Mut }
+pub fn emitPackObjPtrToValIrL s ptrExpr =
+  let p64 =
+    if @codegen_llvm_rt.isWasm32Abi s.abi then
+      let p32 = @codegen_llvm_rt.sinkFreshTmp s
+      let pz = @codegen_llvm_rt.sinkFreshTmp s
+      let _ = @codegen_llvm_rt.sinkEmitInst s (p32 ++ " = ptrtoint ptr " ++ ptrExpr ++ " to i32")
+      let _ = @codegen_llvm_rt.sinkEmitInst s (pz ++ " = zext i32 " ++ p32 ++ " to i64")
+      pz
+    else
+      let pz = @codegen_llvm_rt.sinkFreshTmp s
+      let _ = @codegen_llvm_rt.sinkEmitInst s (pz ++ " = ptrtoint ptr " ++ ptrExpr ++ " to i64")
+      pz
+  let v0 = @codegen_llvm_rt.sinkFreshTmp s
+  let v1 = @codegen_llvm_rt.sinkFreshTmp s
+  let _ = @codegen_llvm_rt.sinkEmitInst s (v0 ++ " = insertvalue [2 x i64] poison, i64 3, 0")
+  let _ = @codegen_llvm_rt.sinkEmitInst s (v1 ++ " = insertvalue [2 x i64] " ++ v0 ++ ", i64 " ++ p64 ++ ", 1")
+  v1
+
+pub fn emitPackScalarToValIrL : @codegen_llvm_rt.LlvmIrSink -> @mir.MirValTy -> String -> (Bool, String) with { Mut }
+pub fn emitPackScalarToValIrL s ty v =
+  let packTagPl = \tag pl ->
+    let v0 = @codegen_llvm_rt.sinkFreshTmp s
+    let v1 = @codegen_llvm_rt.sinkFreshTmp s
+    let _ = @codegen_llvm_rt.sinkEmitInst s (v0 ++ " = insertvalue [2 x i64] poison, i64 " ++ tag ++ ", 0")
+    let _ = @codegen_llvm_rt.sinkEmitInst s (v1 ++ " = insertvalue [2 x i64] " ++ v0 ++ ", i64 " ++ pl ++ ", 1")
+    (true, v1)
+  match ty with
+    | @mir.MvUnit -> (true, "zeroinitializer")
+    | @mir.MvInt -> packTagPl "1" v
+    | @mir.MvU64 -> packTagPl "6" v
+    | @mir.MvBool ->
+      let z = @codegen_llvm_rt.sinkFreshTmp s
+      let _ = @codegen_llvm_rt.sinkEmitInst s (z ++ " = zext i1 " ++ v ++ " to i64")
+      packTagPl "2" z
+    | @mir.MvF64 ->
+      let b = @codegen_llvm_rt.sinkFreshTmp s
+      let _ = @codegen_llvm_rt.sinkEmitInst s (b ++ " = bitcast double " ++ v ++ " to i64")
+      packTagPl "4" b
+    | @mir.MvF32 ->
+      let b = @codegen_llvm_rt.sinkFreshTmp s
+      let z = @codegen_llvm_rt.sinkFreshTmp s
+      let _ = @codegen_llvm_rt.sinkEmitInst s (b ++ " = bitcast float " ++ v ++ " to i32")
+      let _ = @codegen_llvm_rt.sinkEmitInst s (z ++ " = zext i32 " ++ b ++ " to i64")
+      packTagPl "5" z
+    | @mir.MvI8 ->
+      let sx = @codegen_llvm_rt.sinkFreshTmp s
+      let _ = @codegen_llvm_rt.sinkEmitInst s (sx ++ " = sext i8 " ++ v ++ " to i64")
+      packTagPl "1" sx
+    | @mir.MvU8 ->
+      let zx = @codegen_llvm_rt.sinkFreshTmp s
+      let _ = @codegen_llvm_rt.sinkEmitInst s (zx ++ " = zext i8 " ++ v ++ " to i64")
+      packTagPl "6" zx
+    | @mir.MvI16 ->
+      let sx = @codegen_llvm_rt.sinkFreshTmp s
+      let _ = @codegen_llvm_rt.sinkEmitInst s (sx ++ " = sext i16 " ++ v ++ " to i64")
+      packTagPl "1" sx
+    | @mir.MvU16 ->
+      let zx = @codegen_llvm_rt.sinkFreshTmp s
+      let _ = @codegen_llvm_rt.sinkEmitInst s (zx ++ " = zext i16 " ++ v ++ " to i64")
+      packTagPl "6" zx
+    | @mir.MvI32 ->
+      let sx = @codegen_llvm_rt.sinkFreshTmp s
+      let _ = @codegen_llvm_rt.sinkEmitInst s (sx ++ " = sext i32 " ++ v ++ " to i64")
+      packTagPl "1" sx
+    | @mir.MvU32 ->
+      let zx = @codegen_llvm_rt.sinkFreshTmp s
+      let _ = @codegen_llvm_rt.sinkEmitInst s (zx ++ " = zext i32 " ++ v ++ " to i64")
+      packTagPl "6" zx
+    | _ -> (false, "zeroinitializer")
+
+pub fn emitPackUnitBoxedToValIrL : @codegen_llvm_rt.LlvmIrSink -> String -> String -> String -> Int -> Int -> Bool -> String with { Mut }
+pub fn emitPackUnitBoxedToValIrL s key expr unitPtrExpr unitTag boxTag doRetain =
+  let (_, isBox, cp) = emitExtractUnitBoxedPtrIrL s expr key unitTag boxTag
+  let _ =
+    if doRetain then
+      let rtB = @codegen_llvm_rt.sinkFreshBlk s "ubp_ret"
+      let dnB = @codegen_llvm_rt.sinkFreshBlk s "ubp_dn"
+      let _ = @codegen_llvm_rt.sinkEmitCondBrW s isBox rtB dnB "2"
+      let _ = @codegen_llvm_rt.sinkEmitLabel s rtB
+      let rt = @codegen_llvm_rt.sinkFreshTmp s
+      let _ = @codegen_llvm_rt.sinkEmitInst s (rt ++ " = call fastcc ptr @__tky_retain_obj(ptr noundef " ++ cp ++ ")")
+      let _ = @codegen_llvm_rt.sinkEmitBr s dnB
+      @codegen_llvm_rt.sinkEmitLabel s dnB
+    else ()
+  let chosen = @codegen_llvm_rt.sinkFreshTmp s
+  let _ = @codegen_llvm_rt.sinkEmitInst s (chosen ++ " = select i1 " ++ isBox ++ ", ptr " ++ cp ++ ", ptr " ++ unitPtrExpr)
+  emitPackObjPtrToValIrL s chosen
+
+pub fn canDirectPackToValL : @codegen_llvm_rt.LlvmTargetAbi -> @mir.MirValTy -> Bool
+pub fn canDirectPackToValL abi ty =
+  match ty with
+    | @mir.MvUnit -> true
+    | @mir.MvInt -> true
+    | @mir.MvU64 -> true
+    | @mir.MvBool -> true
+    | @mir.MvF64 -> true
+    | @mir.MvF32 -> true
+    | @mir.MvI8 -> true
+    | @mir.MvU8 -> true
+    | @mir.MvI16 -> true
+    | @mir.MvU16 -> true
+    | @mir.MvI32 -> true
+    | @mir.MvU32 -> true
+    | @mir.MvObj -> true
+    | @mir.MvVal -> true
+    | @mir.MvFlatLayout fk ->
+      let (isUB, ut, _, _) = isSingleUnitAndBoxedEnumL abi fk
+      let (okTy, _, _, _) = isUnitBoxedWordLayoutL abi fk
+      isUB && okTy && ut >= 0 && ut < 64
+    | _ -> false
+
+pub fn emitPackAnyToValIrL :
+  @codegen_llvm_rt.LlvmIrSink -> @mir.MirValTy -> String -> Bool -> (Int -> String with { Mut }) -> (Bool, String) with { Mut }
+pub fn emitPackAnyToValIrL s ty v isMoved internUnit =
+  let (isSc, scV) = emitPackScalarToValIrL s ty v
+  if isSc then (true, scV)
+  else
+    match ty with
+      | @mir.MvObj ->
+        let ptrE =
+          if isMoved then v
+          else
+            let r = @codegen_llvm_rt.sinkFreshTmp s
+            let _ = @codegen_llvm_rt.sinkEmitInst s (r ++ " = call fastcc ptr @__tky_retain_obj(ptr noundef " ++ v ++ ")")
+            r
+        (true, emitPackObjPtrToValIrL s ptrE)
+      | @mir.MvVal ->
+        let rv =
+          if isMoved then v
+          else
+            let r = @codegen_llvm_rt.sinkFreshTmp s
+            let _ = @codegen_llvm_rt.sinkEmitInst s (r ++ " = call fastcc [2 x i64] @__tky_retain([2 x i64] " ++ v ++ ")")
+            r
+        (true, rv)
+      | @mir.MvFlatLayout fk ->
+        let (isUB, ut, bt, _) = isSingleUnitAndBoxedEnumL s.abi fk
+        let (okTy, _, _, _) = isUnitBoxedWordLayoutL s.abi fk
+        if isUB && okTy && ut >= 0 && ut < 64 then
+          (true, emitPackUnitBoxedToValIrL s fk v (internUnit ut) ut bt (not isMoved))
+        else (false, "zeroinitializer")
+      | _ -> (false, "zeroinitializer")
+
+-- ---- Shared Reuse IR Emitters ----
+
+pub fn emitAdtReuseHeaderCheckIrL :
+  @codegen_llvm_rt.LlvmIrSink -> String -> String -> Int -> Int -> String -> String -> String -> String with { Mut }
+pub fn emitAdtReuseHeaderCheckIrL s arg0 key unitTag boxTag leafBlk sharedBlk uniqBlk =
+  let (_, isBox, bo) = emitExtractUnitBoxedPtrIrL s arg0 key unitTag boxTag
+  let chkB = @codegen_llvm_rt.sinkFreshBlk s "reuse_chk"
+  let _ = @codegen_llvm_rt.sinkEmitCondBrW s isBox chkB leafBlk "2"
+  let _ = @codegen_llvm_rt.sinkEmitLabel s chkB
+  let szTy = @codegen_llvm_rt.abiSizeTy s.abi
+  let mp = @codegen_llvm_rt.sinkFreshTmp s
+  let sh = @codegen_llvm_rt.sinkFreshTmp s
+  let isLoc = @codegen_llvm_rt.sinkFreshTmp s
+  let rc = @codegen_llvm_rt.sinkFreshTmp s
+  let isOne = @codegen_llvm_rt.sinkFreshTmp s
+  let isUniq = @codegen_llvm_rt.sinkFreshTmp s
+  let _ = @codegen_llvm_rt.sinkEmitInst s (mp ++ " = getelementptr i8, ptr " ++ bo ++ ", " ++ szTy ++ " -16")
+  let _ = @codegen_llvm_rt.sinkEmitInst s (sh ++ " = load i8, ptr " ++ mp ++ ", align 1")
+  let _ = @codegen_llvm_rt.sinkEmitInst s (isLoc ++ " = icmp eq i8 " ++ sh ++ ", 0")
+  let _ = @codegen_llvm_rt.sinkEmitInst s (rc ++ " = load i64, ptr " ++ bo ++ ", align 8")
+  let _ = @codegen_llvm_rt.sinkEmitInst s (isOne ++ " = icmp eq i64 " ++ rc ++ ", 1")
+  let _ = @codegen_llvm_rt.sinkEmitInst s (isUniq ++ " = and i1 " ++ isLoc ++ ", " ++ isOne)
+  let _ = @codegen_llvm_rt.sinkEmitCondBrW s isUniq uniqBlk sharedBlk "2"
+  let _ = unitTag
+  bo
+
+pub fn emitAdtReuseZeroFieldIrL : @codegen_llvm_rt.LlvmIrSink -> String -> Int -> Unit with { Mut }
+pub fn emitAdtReuseZeroFieldIrL s bo idx =
+  let fp = @codegen_llvm_rt.sinkFreshTmp s
+  let _ = @codegen_llvm_rt.sinkEmitInst s (fp ++ " = getelementptr inbounds i8, ptr " ++ bo ++ ", " ++ @codegen_llvm_rt.abiSizeTy s.abi ++ " " ++ @int.toString (32 + idx * 16))
+  @codegen_llvm_rt.sinkEmitInst s ("store [2 x i64] zeroinitializer, ptr " ++ fp ++ ", align 8")
+
+pub fn emitAdtReuseStoreFieldIrL :
+  @codegen_llvm_rt.LlvmIrSink -> String -> Int -> @mir.MirValTy -> String -> Bool -> (Int -> String with { Mut }) -> Unit with { Mut }
+pub fn emitAdtReuseStoreFieldIrL s bo idx ty val isMoved internUnit =
+  let (_, packed) = emitPackAnyToValIrL s ty val isMoved internUnit
+  let fp = @codegen_llvm_rt.sinkFreshTmp s
+  let _ = @codegen_llvm_rt.sinkEmitInst s (fp ++ " = getelementptr inbounds i8, ptr " ++ bo ++ ", " ++ @codegen_llvm_rt.abiSizeTy s.abi ++ " " ++ @int.toString (32 + idx * 16))
+  @codegen_llvm_rt.sinkEmitInst s ("store [2 x i64] " ++ packed ++ ", ptr " ++ fp ++ ", align 8")
+
+pub fn emitAdtReuseStealLoopIrL :
+  @codegen_llvm_rt.LlvmIrSink -> AdtReusePlanL -> String -> Array @mir_facts.FlatFieldKind -> Int ->
+  (Int -> @mir.MirValTy) -> (Int -> String -> @mir.MirValTy -> Int -> Unit with { Mut }) -> Unit with { Mut }
+pub fn emitAdtReuseStealLoopIrL s plan bo vFields i getLocalTy storeOwned =
+  if i < 0 || i >= @array.len plan.fieldBinds then ()
+  else
+    let lid = @array.at plan.fieldBinds i
+    let _ =
+      if lid >= 0 then
+        let dstTy = getLocalTy lid
+        let (ok, fv, ft) = emitDirectBoxedFieldGetIrL s bo vFields i dstTy true
+        if ok then
+          let isRc = @array.getOr plan.fieldIsRc i false
+          let _ = if isRc then emitAdtReuseZeroFieldIrL s bo i else ()
+          storeOwned lid fv ft (if isRc then 2 else 0)
+        else ()
+      else ()
+    emitAdtReuseStealLoopIrL s plan bo vFields (i + 1) getLocalTy storeOwned
+
+pub fn emitAdtReuseStoreAllIrL :
+  @codegen_llvm_rt.LlvmIrSink -> String -> Array Int -> Int ->
+  (Int -> (String, @mir.MirValTy, Bool) with { Mut }) -> (Int -> String with { Mut }) -> Unit with { Mut }
+pub fn emitAdtReuseStoreAllIrL s bo newFs i loadMove internUnit =
+  if i < 0 || i >= @array.len newFs then ()
+  else
+    let (fv, fty, moved) = loadMove i
+    let _ = emitAdtReuseStoreFieldIrL s bo i fty fv moved internUnit
+    emitAdtReuseStoreAllIrL s bo newFs (i + 1) loadMove internUnit
+
+-- ---- Fail-Closed Last-Use Move & Reuse Plan Detection ----
+
+fn aoHasControlEffects : Array @mir.MirStmt -> Int -> Bool
+fn aoHasControlEffects stmts i =
+  if i < 0 || i >= @array.len stmts then false
+  else
+    let bad =
+      match @array.at stmts i with
+        | @mir.MRaise _ -> true
+        | @mir.MCatch _ _ _ _ _ -> true
+        | @mir.MWithLayerEnv _ _ _ _ -> true
+        | @mir.MStripMinedLoop _ _ _ _ _ _ -> true
+        | @mir.MIf _ tb eb _ _ _ -> aoHasControlEffects tb 0 || aoHasControlEffects eb 0
+        | @mir.MMatch _ arms _ -> aoArmsHaveControlEffects arms 0
+        | _ -> false
+    if bad then true else aoHasControlEffects stmts (i + 1)
+
+fn aoArmsHaveControlEffects : Array @mir.MirMatchArm -> Int -> Bool
+fn aoArmsHaveControlEffects arms i =
+  if i < 0 || i >= @array.len arms then false
+  else if aoHasControlEffects (@array.at arms i).body 0 then true
+  else aoArmsHaveControlEffects arms (i + 1)
+
+fn aoValTyEq : @mir.MirValTy -> @mir.MirValTy -> Bool
+fn aoValTyEq a b =
+  match (a, b) with
+    | (@mir.MvObj, @mir.MvObj) -> true
+    | (@mir.MvVal, @mir.MvVal) -> true
+    | (@mir.MvInt, @mir.MvInt) -> true
+    | (@mir.MvBool, @mir.MvBool) -> true
+    | (@mir.MvUnit, @mir.MvUnit) -> true
+    | (@mir.MvFlatLayout ka, @mir.MvFlatLayout kb) -> ka == kb
+    | _ -> false
+
+pub fn stmtReadsLocalL : @mir.MirStmt -> Int -> Bool
+pub fn stmtReadsLocalL s target =
+  match s with
+    | @mir.MAssignCopy _ (@mir.PLocal id) -> id == target
+    | @mir.MUnary _ _ x -> x == target
+    | @mir.MBinary _ _ a b -> a == target || b == target
+    | @mir.MBinarySafe _ _ a b -> a == target || b == target
+    | @mir.MNumUnary _ _ _ x -> x == target
+    | @mir.MNumBinary _ _ _ a b -> a == target || b == target
+    | @mir.MNumCast _ _ _ x -> x == target
+    | @mir.MMakeBox _ _ _ fs -> aoArrHas fs target 0
+    | @mir.MBoxGet _ x _ -> x == target
+    | @mir.MBoxTag _ x -> x == target
+    | @mir.MMakeArray _ _ fs -> aoArrHas fs target 0
+    | @mir.MMakeClosure _ _ cs -> aoArrHas cs target 0
+    | @mir.MCallDirect _ _ args _ -> aoArrHas args target 0
+    | @mir.MCallClosure _ fnL args _ -> fnL == target || aoArrHas args target 0
+    | @mir.MCallBuiltin _ _ args _ -> aoArrHas args target 0
+    | @mir.MCallBuiltinUnchecked _ _ args _ -> aoArrHas args target 0
+    | @mir.MCallForeign _ _ args _ -> aoForeignHas args target 0
+    | @mir.MCallForeignTs _ _ args _ _ -> aoForeignHas args target 0
+    | @mir.MCallForeignSwift _ _ args _ _ -> aoForeignHas args target 0
+    | @mir.MCallForeignKotlin _ _ args _ _ -> aoForeignHas args target 0
+    | @mir.MCallForeignWasm _ _ args _ -> aoForeignHas args target 0
+    | @mir.MRaise x -> x == target
+    | @mir.MIf c tb eb _ tv ev ->
+      c == target || tv == target || ev == target || aoStmtsRead tb 0 target || aoStmtsRead eb 0 target
+    | @mir.MMatch sc arms _ -> sc == target || aoArmsRead arms 0 target
+    | @mir.MCatch tb tv _ arms _ ->
+      tv == target || aoStmtsRead tb 0 target || aoCatchArmsRead arms 0 target
+    | @mir.MWithLayerEnv _ _ ly body -> ly == target || aoStmtsRead body 0 target
+    | @mir.MStripMinedLoop _ sl el _ _ body -> sl == target || el == target || aoStmtsRead body 0 target
+    | _ -> false
+
+fn aoArrHas : Array Int -> Int -> Int -> Bool
+fn aoArrHas xs target i =
+  if i < 0 || i >= @array.len xs then false
+  else if @array.at xs i == target then true
+  else aoArrHas xs target (i + 1)
+
+fn aoForeignHas : Array @mir.MirForeignArg -> Int -> Int -> Bool
+fn aoForeignHas xs target i =
+  if i < 0 || i >= @array.len xs then false
+  else if (@array.at xs i).local == target then true
+  else aoForeignHas xs target (i + 1)
+
+fn aoStmtsRead : Array @mir.MirStmt -> Int -> Int -> Bool
+fn aoStmtsRead stmts i target =
+  if i < 0 || i >= @array.len stmts then false
+  else if stmtReadsLocalL (@array.at stmts i) target then true
+  else aoStmtsRead stmts (i + 1) target
+
+fn aoArmsRead : Array @mir.MirMatchArm -> Int -> Int -> Bool
+fn aoArmsRead arms i target =
+  if i < 0 || i >= @array.len arms then false
+  else
+    let a = @array.at arms i
+    if a.resultVal == target || aoStmtsRead a.body 0 target then true
+    else aoArmsRead arms (i + 1) target
+
+fn aoCatchArmsRead : Array @mir.MirCatchArm -> Int -> Int -> Bool
+fn aoCatchArmsRead arms i target =
+  if i < 0 || i >= @array.len arms then false
+  else
+    let a = @array.at arms i
+    if a.resultVal == target || aoStmtsRead a.body 0 target then true
+    else aoCatchArmsRead arms (i + 1) target
+
+fn aoStmtDefinesLocal : @mir.MirStmt -> Int -> Bool
+fn aoStmtDefinesLocal s target =
+  match s with
+    | @mir.MAssignCopy d _ -> d == target
+    | @mir.MConstInt d _ -> d == target
+    | @mir.MConstNum d _ _ -> d == target
+    | @mir.MNumUnary d _ _ _ -> d == target
+    | @mir.MNumBinary d _ _ _ _ -> d == target
+    | @mir.MNumCast d _ _ _ -> d == target
+    | @mir.MConstBool d _ -> d == target
+    | @mir.MConstStr d _ -> d == target
+    | @mir.MConstUnit d -> d == target
+    | @mir.MUnary d _ _ -> d == target
+    | @mir.MBinary d _ _ _ -> d == target
+    | @mir.MBinarySafe d _ _ _ -> d == target
+    | @mir.MMakeBox d _ _ _ -> d == target
+    | @mir.MBoxGet d _ _ -> d == target
+    | @mir.MBoxTag d _ -> d == target
+    | @mir.MMakeArray d _ _ -> d == target
+    | @mir.MMakeClosure d _ _ -> d == target
+    | @mir.MCallDirect d _ _ _ -> d == target
+    | @mir.MCallClosure d _ _ _ -> d == target
+    | @mir.MCallBuiltin d _ _ _ -> d == target
+    | @mir.MCallBuiltinUnchecked d _ _ _ -> d == target
+    | @mir.MIf _ _ _ d _ _ -> d == target
+    | @mir.MMatch _ _ d -> d == target
+    | _ -> false
+
+fn aoDefinedBeforeInBlock : Array @mir.MirStmt -> Int -> Int -> Int -> Bool
+fn aoDefinedBeforeInBlock stmts i stop target =
+  if i < 0 || i >= stop || i >= @array.len stmts then false
+  else if aoStmtDefinesLocal (@array.at stmts i) target then true
+  else aoDefinedBeforeInBlock stmts (i + 1) stop target
+
+pub fn aoCountOccurrences : Array Int -> Int -> Int -> Int -> Int
+pub fn aoCountOccurrences xs target i acc =
+  if i < 0 || i >= @array.len xs then acc
+  else aoCountOccurrences xs target (i + 1) (if @array.at xs i == target then acc + 1 else acc)
+
+pub fn fieldCanMoveInBlockL : Array @mir.MirStmt -> Int -> Int -> Int -> Int -> Array Int -> Int -> Array Int -> Bool
+pub fn fieldCanMoveInBlockL stmts k _n blkRet fnRet bindLocals fid fields =
+  if fid < 0 || fid == blkRet || fid == fnRet || aoCountOccurrences fields fid 0 0 != 1 then false
+  else if not (aoDefinedBeforeInBlock stmts 0 k fid || aoArrHas bindLocals fid 0) then false
+  else not (aoStmtsRead stmts (k + 1) fid)
+
+fn aoCheckPrefixOnlyParamCopies : Array @mir.MirStmt -> Int -> Int -> Bool
+fn aoCheckPrefixOnlyParamCopies stmts i stop =
+  if i < 0 || i >= stop || i >= @array.len stmts then true
+  else
+    let ok =
+      match @array.at stmts i with
+        | @mir.MSafepoint -> true
+        | @mir.MRelease _ -> true
+        | @mir.MAssignCopy _ (@mir.PParam _) -> true
+        | _ -> false
+    if ok then aoCheckPrefixOnlyParamCopies stmts (i + 1) stop else false
+
+fn aoScrutIsParam0 : Array @mir.MirStmt -> Int -> Array Int -> Int -> Bool
+fn aoScrutIsParam0 stmts matchIdx bp scrut =
+  if @codegen_llvm_rt.borrowedParamAtL bp scrut == 0 then true
+  else aoFindUniqueParam0Copy stmts 0 matchIdx scrut false
+
+fn aoFindUniqueParam0Copy : Array @mir.MirStmt -> Int -> Int -> Int -> Bool -> Bool
+fn aoFindUniqueParam0Copy stmts i stop scrut found =
+  if i < 0 || i >= stop || i >= @array.len stmts then found
+  else
+    match @array.at stmts i with
+      | @mir.MAssignCopy d (@mir.PParam p) ->
+        if d == scrut then
+          if p == 0 && not found then aoFindUniqueParam0Copy stmts (i + 1) stop scrut true
+          else false
+        else aoFindUniqueParam0Copy stmts (i + 1) stop scrut found
+      | _ ->
+        if aoStmtDefinesLocal (@array.at stmts i) scrut then false
+        else aoFindUniqueParam0Copy stmts (i + 1) stop scrut found
+
+fn aoFindMatchIdx : Array @mir.MirStmt -> Int -> Int
+fn aoFindMatchIdx stmts i =
+  if i < 0 || i >= @array.len stmts then (-1)
+  else
+    match @array.at stmts i with
+      | @mir.MMatch _ _ _ -> i
+      | @mir.MSafepoint -> aoFindMatchIdx stmts (i + 1)
+      | @mir.MRelease _ -> aoFindMatchIdx stmts (i + 1)
+      | @mir.MAssignCopy _ (@mir.PParam _) -> aoFindMatchIdx stmts (i + 1)
+      | _ -> (-1)
+
+fn aoFindMakeBoxIdx : Array @mir.MirStmt -> Int -> Int -> Int -> Int
+fn aoFindMakeBoxIdx stmts i retLocal boxTag =
+  if i < 0 || i >= @array.len stmts then (-1)
+  else
+    match @array.at stmts i with
+      | @mir.MRelease _ -> aoFindMakeBoxIdx stmts (i - 1) retLocal boxTag
+      | @mir.MSafepoint -> aoFindMakeBoxIdx stmts (i - 1) retLocal boxTag
+      | @mir.MAssignCopy d (@mir.PLocal src) ->
+        if d == retLocal then aoFindMakeBoxIdx stmts (i - 1) src boxTag
+        else aoFindMakeBoxIdx stmts (i - 1) retLocal boxTag
+      | @mir.MMakeBox d 3 tg _ ->
+        if d == retLocal && tg == boxTag then i else (-1)
+      | _ -> (-1)
+
+fn aoCollectBoxBinds : Array @mir.MirPatBind -> Int -> Int -> MutableArray Int -> Bool with { Mut }
+fn aoCollectBoxBinds binds i arity out =
+  if i < 0 || i >= @array.len binds then true
+  else
+    let b = @array.at binds i
+    if @array.len b.path != 1 then false
+    else
+      let fi = @array.at b.path 0
+      if fi < 0 || fi >= arity || fi >= @mutableArray.len out then false
+      else
+        let _ = @mutableArray.setAt out fi b.local
+        aoCollectBoxBinds binds (i + 1) arity out
+
+fn aoInitNegOnes : Int -> MutableArray Int -> Unit with { Mut }
+fn aoInitNegOnes n out =
+  if @mutableArray.len out >= n then ()
+  else
+    let _ = @mutableArray.push out (-1)
+    aoInitNegOnes n out
+
+fn aoValidateAndClassifyFields :
+  Array @mir_facts.FlatFieldKind -> Array @mir.MirValTy -> Array Int -> String -> Int ->
+  MutableArray Bool -> MutableArray Bool -> Bool with { Mut }
+fn aoValidateAndClassifyFields vFields ltys fbinds key i outCh outRc =
+  if i < 0 || i >= @array.len fbinds then true
+  else if i >= @array.len vFields then false
+  else
+    let fk = @array.at vFields i
+    let lid = @array.at fbinds i
+    let (ok, isCh, isRc) =
+      match fk with
+        | @mir_facts.FfObj ->
+          if lid < 0 || lid >= @array.len ltys then (false, false, false)
+          else
+            match @array.at ltys lid with
+              | @mir.MvFlatLayout fkKey -> (fkKey == key, fkKey == key, true)
+              | @mir.MvObj -> (true, false, true)
+              | _ -> (false, false, false)
+        | @mir_facts.FfNested _ -> (false, false, false)
+        | _ -> (true, false, false)
+    if not ok then false
+    else
+      let _ = @mutableArray.push outCh isCh
+      let _ = @mutableArray.push outRc isRc
+      aoValidateAndClassifyFields vFields ltys fbinds key (i + 1) outCh outRc
+
+fn aoAllNewFieldsPackable : @codegen_llvm_rt.LlvmTargetAbi -> Array @mir.MirValTy -> Array Int -> Int -> Bool
+fn aoAllNewFieldsPackable abi ltys newFs i =
+  if i < 0 || i >= @array.len newFs then true
+  else
+    let fid = @array.at newFs i
+    if fid < 0 || fid >= @array.len ltys then false
+    else if canDirectPackToValL abi (@array.at ltys fid) then aoAllNewFieldsPackable abi ltys newFs (i + 1)
+    else false
+
+fn aoHasChildField : Array Bool -> Int -> Bool
+fn aoHasChildField xs i =
+  if i < 0 || i >= @array.len xs then false
+  else if @array.at xs i then true
+  else aoHasChildField xs (i + 1)
+
+fn aoArmHasOnlyUnitMake : Array @mir.MirStmt -> Int -> Int -> Bool
+fn aoArmHasOnlyUnitMake stmts i unitTag =
+  if i < 0 || i >= @array.len stmts then true
+  else
+    match @array.at stmts i with
+      | @mir.MSafepoint -> aoArmHasOnlyUnitMake stmts (i + 1) unitTag
+      | @mir.MRelease _ -> aoArmHasOnlyUnitMake stmts (i + 1) unitTag
+      | @mir.MMakeBox _ 3 tg fs -> @array.len fs == 0 && tg == unitTag && aoArmHasOnlyUnitMake stmts (i + 1) unitTag
+      | _ -> false
+
+fn aoCheckTrailingReleases : Array @mir.MirStmt -> Int -> Bool
+fn aoCheckTrailingReleases stmts i =
+  if i < 0 || i >= @array.len stmts then true
+  else
+    match @array.at stmts i with
+      | @mir.MRelease _ -> aoCheckTrailingReleases stmts (i + 1)
+      | @mir.MSafepoint -> aoCheckTrailingReleases stmts (i + 1)
+      | _ -> false
+
+pub fn analyzeAdtReuseFnL : @codegen_llvm_rt.LlvmTargetAbi -> @mir.MirFn -> @mir.MirFnFastMeta -> Option AdtReusePlanL with { Mut }
+pub fn analyzeAdtReuseFnL abi f fm =
+  if fm.fallible || (not fm.needsCtx) || f.paramCount < 1 || aoHasControlEffects f.body 0 then None
+  else
+    let p0 = @array.getOr fm.paramTys 0 @mir.MvVal
+    if not (aoValTyEq p0 fm.retTy) then None
+    else
+      match p0 with
+        | @mir.MvFlatLayout key ->
+          let (isUB, unitTag, boxTag, bv) = isSingleUnitAndBoxedEnumL abi key
+          let (okTy, _, _, _) = isUnitBoxedWordLayoutL abi key
+          if not (isUB && okTy && unitTag >= 0 && unitTag < 64) then None
+          else
+            let arity = @array.len bv.fields
+            let matchIdx = aoFindMatchIdx f.body 0
+            if matchIdx < 0 || matchIdx >= @array.len f.body || (not (aoCheckTrailingReleases f.body (matchIdx + 1))) || (not (aoCheckPrefixOnlyParamCopies f.body 0 matchIdx)) then None
+            else
+              match @array.at f.body matchIdx with
+                | @mir.MMatch scrut arms dst ->
+                  if dst != f.retLocal || (not (aoScrutIsParam0 f.body matchIdx fm.borrowedParam scrut)) || @array.len arms != 2 then None
+                  else
+                    let a0 = @array.at arms 0
+                    let a1 = @array.at arms 1
+                    let (uIdx, bIdx) =
+                      match (a0.cond, a1.cond) with
+                        | (@mir.CondTagEq t0, @mir.CondTagEq t1) ->
+                          if t0 == unitTag && t1 == boxTag then (0, 1)
+                          else if t1 == unitTag && t0 == boxTag then (1, 0)
+                          else (-1, -1)
+                        | _ -> (-1, -1)
+                    if uIdx < 0 || uIdx >= @array.len arms || bIdx < 0 || bIdx >= @array.len arms then None
+                    else
+                      let uArm = @array.at arms uIdx
+                      let bArm = @array.at arms bIdx
+                      if not (aoArmHasOnlyUnitMake uArm.body 0 unitTag) then None
+                      else
+                        let mbIdx = aoFindMakeBoxIdx bArm.body (@array.len bArm.body - 1) bArm.resultVal boxTag
+                        if mbIdx < 0 || mbIdx >= @array.len bArm.body then None
+                        else
+                          let bindArr = @mutableArray.new ()
+                          let _ = aoInitNegOnes arity bindArr
+                          if not (aoCollectBoxBinds bArm.binds 0 arity bindArr) then None
+                          else
+                            let fbinds = @mutableArray.toArray bindArr
+                            let isChArr = @mutableArray.new ()
+                            let isRcArr = @mutableArray.new ()
+                            if not (aoValidateAndClassifyFields bv.fields fm.localTys fbinds key 0 isChArr isRcArr) then None
+                            else
+                              let fieldIsChild = @mutableArray.toArray isChArr
+                              let fieldIsRc = @mutableArray.toArray isRcArr
+                              if mbIdx < 0 || mbIdx >= @array.len bArm.body then None
+                              else
+                                match @array.at bArm.body mbIdx with
+                                | @mir.MMakeBox _ 3 _ newFs ->
+                                  if @array.len newFs == arity && aoHasChildField fieldIsChild 0 &&
+                                    (not (aoStmtsRead bArm.body 0 scrut)) &&
+                                    aoAllNewFieldsPackable abi fm.localTys newFs 0
+                                  then
+                                    Some (AdtReusePlanL {
+                                      fnSym = f.symbol,
+                                      reuseParamIdx = 0,
+                                      layoutKey = key,
+                                      unitTag = unitTag,
+                                      boxTag = boxTag,
+                                      boxArity = arity,
+                                      matchIdx = matchIdx,
+                                      unitArmIdx = uIdx,
+                                      boxArmIdx = bIdx,
+                                      makeBoxIdx = mbIdx,
+                                      fieldBinds = fbinds,
+                                      fieldIsChild = fieldIsChild,
+                                      fieldIsRc = fieldIsRc
+                                    })
+                                  else None
+                                | _ -> None
+                | _ -> None
+        | _ -> None
+
+pub fn collectUnitReusePlansL :
+  @codegen_llvm_rt.LlvmTargetAbi -> Array @mir.MirFn -> MutableMap String @mir.MirFnFastMeta ->
+  MutableMap String AdtReusePlanL -> Unit with { Mut }
+pub fn collectUnitReusePlansL abi fns fastFns out =
+  collectUnitReuseLoopL abi fns 0 fastFns out
+
+fn collectUnitReuseLoopL :
+  @codegen_llvm_rt.LlvmTargetAbi -> Array @mir.MirFn -> Int -> MutableMap String @mir.MirFnFastMeta ->
+  MutableMap String AdtReusePlanL -> Unit with { Mut }
+fn collectUnitReuseLoopL abi fns i fastFns out =
+  if i < 0 || i >= @array.len fns then ()
+  else
+    let f = @array.at fns i
+    let _ =
+      if @mutableMap.has fastFns f.symbol then
+        let fm = @mutableMap.getOr fastFns f.symbol (@mir.MirFnFastMeta {
+          fallible = true, needsCtx = true, symbol = f.symbol, paramTys = [], retTy = @mir.MvVal,
+          localTys = [], invariantObjParams = [], borrowedParam = []
+        })
+        match analyzeAdtReuseFnL abi f fm with
+          | Some plan -> @mutableMap.set out f.symbol plan
+          | None -> ()
+      else ()
+    collectUnitReuseLoopL abi fns (i + 1) fastFns out

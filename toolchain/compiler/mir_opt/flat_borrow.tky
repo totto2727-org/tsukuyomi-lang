@@ -1,0 +1,1256 @@
+-- Flat-layout local type refinement, borrowed-parameter/invariance extension,
+-- and borrowed-field RC elision pass (runs in @mir_opt).
+
+fn fbDummyFastMeta : String -> @mir.MirFnFastMeta
+fn fbDummyFastMeta sym =
+  @mir.MirFnFastMeta {
+    fallible = true, needsCtx = true, symbol = sym, paramTys = [], retTy = @mir.MvVal,
+    localTys = [], invariantObjParams = [], borrowedParam = []
+  }
+
+fn fbIsRcFlatLayoutKey : String -> Bool
+fn fbIsRcFlatLayoutKey key =
+  not (@mir_facts.isFlatLayoutPodKey key)
+
+fn fbIsRcFlatLayoutTy : @mir.MirValTy -> Bool
+fn fbIsRcFlatLayoutTy vt =
+  match vt with
+    | @mir.MvFlatLayout key -> fbIsRcFlatLayoutKey key
+    | _ -> false
+
+fn fbValTyEq : @mir.MirValTy -> @mir.MirValTy -> Bool
+fn fbValTyEq a b =
+  match (a, b) with
+    | (@mir.MvObj, @mir.MvObj) -> true
+    | (@mir.MvVal, @mir.MvVal) -> true
+    | (@mir.MvInt, @mir.MvInt) -> true
+    | (@mir.MvBool, @mir.MvBool) -> true
+    | (@mir.MvUnit, @mir.MvUnit) -> true
+    | (@mir.MvFlatLayout ka, @mir.MvFlatLayout kb) -> ka == kb
+    | _ -> false
+
+fn fbIsSingleUnitAndBoxedKey : String -> Bool
+fn fbIsSingleUnitAndBoxedKey key =
+  let (ok, desc) = @mir_facts.parseFlatLayoutKey key
+  if not ok then false
+  else
+    match desc.kind with
+      | @mir_facts.FlEnum vs ->
+        if @array.len vs != 2 then false
+        else
+          let v0 = @array.at vs 0
+          let v1 = @array.at vs 1
+          let isU0 = (not v0.boxed) && @array.len v0.fields == 0 && v0.tag >= 0 && v0.tag < 64
+          let isU1 = (not v1.boxed) && @array.len v1.fields == 0 && v1.tag >= 0 && v1.tag < 64
+          (isU0 && v1.boxed) || (isU1 && v0.boxed)
+      | _ -> false
+
+fn fbFlatFieldMatchesTy : @mir_facts.FlatFieldKind -> @mir.MirValTy -> Bool
+fn fbFlatFieldMatchesTy fk dstTy =
+  match (fk, dstTy) with
+    | (@mir_facts.FfObj, @mir.MvObj) -> true
+    | (@mir_facts.FfNested sub, @mir.MvFlatLayout dk) -> sub == dk && fbIsRcFlatLayoutKey sub
+    | _ -> false
+
+fn fbFindVariantByTag : Array @mir_facts.FlatVariantDesc -> Int -> Int -> (Bool, @mir_facts.FlatVariantDesc)
+fn fbFindVariantByTag vs tag i =
+  if i < 0 || i >= @array.len vs then (false, @mir_facts.FlatVariantDesc { tag = -1, boxed = false, fields = [] })
+  else
+    let v = @array.at vs i
+    if v.tag == tag then (true, v) else fbFindVariantByTag vs tag (i + 1)
+
+fn fbCanElideFieldGet : Array @mir.MirValTy -> Int -> Int -> Int -> Int -> Bool
+fn fbCanElideFieldGet ltys dst scrut armTag idx =
+  if dst < 0 || dst >= @array.len ltys || scrut < 0 || scrut >= @array.len ltys || idx < 0 then false
+  else
+    let dstTy = @array.at ltys dst
+    let scrTy = @array.at ltys scrut
+    match scrTy with
+      | @mir.MvObj -> fbValTyEq dstTy @mir.MvObj
+      | @mir.MvFlatLayout key ->
+        let (ok, desc) = @mir_facts.parseFlatLayoutKey key
+        if not ok then false
+        else
+          match desc.kind with
+            | @mir_facts.FlRecord ->
+              if idx < @array.len desc.fields then fbFlatFieldMatchesTy (@array.at desc.fields idx) dstTy else false
+            | @mir_facts.FlTuple ->
+              if idx < @array.len desc.fields then fbFlatFieldMatchesTy (@array.at desc.fields idx) dstTy else false
+            | @mir_facts.FlOptObj _ _ -> idx == 0 && fbValTyEq dstTy @mir.MvObj
+            | @mir_facts.FlEnum vs ->
+              let effTag =
+                if armTag >= 0 then armTag
+                else if @array.len vs == 1 then (@array.at vs 0).tag
+                else (-1)
+              if effTag < 0 then false
+              else
+                let (fv, v) = fbFindVariantByTag vs effTag 0
+                if (not fv) || idx >= @array.len v.fields then false
+                else if not v.boxed then fbFlatFieldMatchesTy (@array.at v.fields idx) dstTy
+                else if armTag < 0 then false
+                else
+                  match @array.at v.fields idx with
+                    | @mir_facts.FfObj ->
+                      match dstTy with
+                        | @mir.MvObj -> true
+                        | @mir.MvFlatLayout subKey -> fbIsSingleUnitAndBoxedKey subKey
+                        | _ -> false
+                    | _ -> false
+            | _ -> false
+      | _ -> false
+
+fn fbIsUnitBoxedKeyAndObjField : String -> Int -> Bool
+fn fbIsUnitBoxedKeyAndObjField key fieldIdx =
+  let (ok, desc) = @mir_facts.parseFlatLayoutKey key
+  if not ok then false
+  else
+    match desc.kind with
+      | @mir_facts.FlEnum vs ->
+        if @array.len vs != 2 then false
+        else
+          let v0 = @array.at vs 0
+          let v1 = @array.at vs 1
+          let isU0 = (not v0.boxed) && @array.len v0.fields == 0
+          let isU1 = (not v1.boxed) && @array.len v1.fields == 0
+          let bv =
+            if isU0 && v1.boxed && @array.len v1.fields >= 1 then (true, v1)
+            else if isU1 && v0.boxed && @array.len v0.fields >= 1 then (true, v0)
+            else (false, v0)
+          if not bv.0 || fieldIdx < 0 || fieldIdx >= @array.len bv.1.fields then false
+          else
+            match @array.at bv.1.fields fieldIdx with
+              | @mir_facts.FfObj -> true
+              | _ -> false
+      | _ -> false
+
+fn fbIsPureReadonlyBuiltin : String -> Bool
+fn fbIsPureReadonlyBuiltin name =
+  name == "str.len" || name == "str.byteAtOr" || name == "str.unsafeByteAt" ||
+    name == "str.isEmpty" || name == "str.eq" || name == "str.startsWith" ||
+    name == "str.endsWith" || name == "str.compare" ||
+    name == "array.len" || name == "mutableArray.len" || name == "mutableBuffer.len" ||
+    name == "slab.len" || name == "slab.byteLen"
+
+fn fbHasControlEffects : Array @mir.MirStmt -> Int -> Bool
+fn fbHasControlEffects stmts i =
+  if i < 0 || i >= @array.len stmts then false
+  else
+    let bad =
+      match @array.at stmts i with
+        | @mir.MRaise _ -> true
+        | @mir.MCatch _ _ _ _ _ -> true
+        | @mir.MWithLayerEnv _ _ _ _ -> true
+        | @mir.MStripMinedLoop _ _ _ _ _ _ -> true
+        | @mir.MIf _ tb eb _ _ _ -> fbHasControlEffects tb 0 || fbHasControlEffects eb 0
+        | @mir.MMatch _ arms _ -> fbArmsHaveControlEffects arms 0
+        | _ -> false
+    if bad then true else fbHasControlEffects stmts (i + 1)
+
+fn fbArmsHaveControlEffects : Array @mir.MirMatchArm -> Int -> Bool
+fn fbArmsHaveControlEffects arms i =
+  if i < 0 || i >= @array.len arms then false
+  else if fbHasControlEffects (@array.at arms i).body 0 then true
+  else fbArmsHaveControlEffects arms (i + 1)
+
+fn fbHasSelfTail : String -> Array @mir.MirStmt -> Int -> Bool
+fn fbHasSelfTail fnSym stmts targetLocal =
+  if @mir_facts.isOwnedArg0FnSym fnSym then false
+  else
+    let (tailIdx, effTarget) = fbFindTailIdx stmts (@array.len stmts - 1) targetLocal
+    if tailIdx < 0 || tailIdx >= @array.len stmts then false
+    else
+      match @array.at stmts tailIdx with
+        | @mir.MCallDirect dst sym _ envVar -> dst == effTarget && sym == fnSym && @str.len envVar == 0
+        | @mir.MIf _ tb eb dst tv ev ->
+          dst == effTarget && (fbHasSelfTail fnSym tb tv || fbHasSelfTail fnSym eb ev)
+        | @mir.MMatch _ arms dst ->
+          dst == effTarget && fbArmsHaveSelfTail fnSym arms 0
+        | _ -> false
+
+fn fbArmsHaveSelfTail : String -> Array @mir.MirMatchArm -> Int -> Bool
+fn fbArmsHaveSelfTail fnSym arms i =
+  if i < 0 || i >= @array.len arms then false
+  else
+    let a = @array.at arms i
+    if fbHasSelfTail fnSym a.body a.resultVal then true
+    else fbArmsHaveSelfTail fnSym arms (i + 1)
+
+fn fbFindTailIdx : Array @mir.MirStmt -> Int -> Int -> (Int, Int)
+fn fbFindTailIdx stmts i target =
+  if i < 0 || i >= @array.len stmts then (-1, target)
+  else
+    match @array.at stmts i with
+      | @mir.MRelease _ -> fbFindTailIdx stmts (i - 1) target
+      | @mir.MSafepoint -> fbFindTailIdx stmts (i - 1) target
+      | @mir.MAssignCopy dst (@mir.PLocal src) ->
+        if dst == target then fbFindTailIdx stmts (i - 1) src
+        else fbFindTailIdx stmts (i - 1) target
+      | _ -> (i, target)
+
+fn fbCountDefs : Array @mir.MirStmt -> Int -> MutableMap String Int -> Unit with { Mut }
+fn fbCountDefs stmts i defs =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let bump = \id ->
+      if id >= 0 then
+        let k = @int.toString id
+        @mutableMap.set defs k (@mutableMap.getOr defs k 0 + 1)
+      else ()
+    let _ =
+      match @array.at stmts i with
+        | @mir.MAssignCopy d _ -> bump d
+        | @mir.MConstInt d _ -> bump d
+        | @mir.MConstNum d _ _ -> bump d
+        | @mir.MNumUnary d _ _ _ -> bump d
+        | @mir.MNumBinary d _ _ _ _ -> bump d
+        | @mir.MNumCast d _ _ _ -> bump d
+        | @mir.MConstBool d _ -> bump d
+        | @mir.MConstStr d _ -> bump d
+        | @mir.MConstUnit d -> bump d
+        | @mir.MUnary d _ _ -> bump d
+        | @mir.MBinary d _ _ _ -> bump d
+        | @mir.MBinarySafe d _ _ _ -> bump d
+        | @mir.MMakeBox d _ _ _ -> bump d
+        | @mir.MBoxGet d _ _ -> bump d
+        | @mir.MBoxTag d _ -> bump d
+        | @mir.MMakeArray d _ _ -> bump d
+        | @mir.MMakeClosure d _ _ -> bump d
+        | @mir.MCallDirect d _ _ _ -> bump d
+        | @mir.MCallClosure d _ _ _ -> bump d
+        | @mir.MCallBuiltin d _ _ _ -> bump d
+        | @mir.MCallBuiltinUnchecked d _ _ _ -> bump d
+        | @mir.MIf _ tb eb d _ _ ->
+          let _ = fbCountDefs tb 0 defs
+          let _ = fbCountDefs eb 0 defs
+          bump d
+        | @mir.MMatch _ arms d ->
+          let _ = fbCountDefsArms arms 0 defs
+          bump d
+        | _ -> ()
+    fbCountDefs stmts (i + 1) defs
+
+fn fbCountDefsArms : Array @mir.MirMatchArm -> Int -> MutableMap String Int -> Unit with { Mut }
+fn fbCountDefsArms arms i defs =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let arm = @array.at arms i
+    let _ = fbCountBinds arm.binds 0 defs
+    let _ = fbCountDefs arm.body 0 defs
+    fbCountDefsArms arms (i + 1) defs
+
+fn fbCountBinds : Array @mir.MirPatBind -> Int -> MutableMap String Int -> Unit with { Mut }
+fn fbCountBinds binds i defs =
+  if i < 0 || i >= @array.len binds then ()
+  else
+    let k = @int.toString (@array.at binds i).local
+    let _ = @mutableMap.set defs k (@mutableMap.getOr defs k 0 + 1)
+    fbCountBinds binds (i + 1) defs
+
+-- ---- Sub-pass 1: Flat-layout localTys refinement ----
+
+fn fbCollectFlatCandidates :
+  Array @mir.MirStmt -> Int -> MutableArray @mir.MirValTy -> MutableMap String Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String String -> MutableMap String Int -> Unit with { Mut }
+fn fbCollectFlatCandidates stmts i ltys defs fastFns candKey candFromBind =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let _ =
+      match @array.at stmts i with
+        | @mir.MCallDirect dst sym _ envVar ->
+          if @str.len envVar == 0 && dst >= 0 && dst < @mutableArray.len ltys &&
+            @mutableMap.getOr defs (@int.toString dst) 0 == 1 && @mutableMap.has fastFns sym
+          then
+            if dst >= 0 && dst < @mutableArray.len ltys then
+              match @mutableArray.at ltys dst with
+                | @mir.MvVal ->
+                  let cfm = @mutableMap.getOr fastFns sym (fbDummyFastMeta sym)
+                  match cfm.retTy with
+                    | @mir.MvFlatLayout key ->
+                      if fbIsRcFlatLayoutKey key then @mutableMap.set candKey (@int.toString dst) key else ()
+                    | _ -> ()
+                | _ -> ()
+            else ()
+          else ()
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = fbCollectFlatCandidates tb 0 ltys defs fastFns candKey candFromBind
+          fbCollectFlatCandidates eb 0 ltys defs fastFns candKey candFromBind
+        | @mir.MMatch scrut arms _ ->
+          let scrKey =
+            if scrut >= 0 && scrut < @mutableArray.len ltys then
+              match @mutableArray.at ltys scrut with
+                | @mir.MvFlatLayout k -> k
+                | _ -> ""
+            else ""
+          fbCollectFlatArms scrKey arms 0 ltys defs fastFns candKey candFromBind
+        | _ -> ()
+    fbCollectFlatCandidates stmts (i + 1) ltys defs fastFns candKey candFromBind
+
+fn fbCollectFlatArms :
+  String -> Array @mir.MirMatchArm -> Int -> MutableArray @mir.MirValTy -> MutableMap String Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String String -> MutableMap String Int -> Unit with { Mut }
+fn fbCollectFlatArms scrKey arms i ltys defs fastFns candKey candFromBind =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let arm = @array.at arms i
+    let _ = if @str.len scrKey > 0 then fbCollectFlatBinds scrKey arm.binds 0 ltys defs candKey candFromBind else ()
+    let _ = fbCollectFlatCandidates arm.body 0 ltys defs fastFns candKey candFromBind
+    fbCollectFlatArms scrKey arms (i + 1) ltys defs fastFns candKey candFromBind
+
+fn fbCollectFlatBinds :
+  String -> Array @mir.MirPatBind -> Int -> MutableArray @mir.MirValTy -> MutableMap String Int ->
+  MutableMap String String -> MutableMap String Int -> Unit with { Mut }
+fn fbCollectFlatBinds scrKey binds i ltys defs candKey candFromBind =
+  if i < 0 || i >= @array.len binds then ()
+  else
+    let b = @array.at binds i
+    let d = b.local
+    let _ =
+      if @array.len b.path == 1 && d >= 0 && d < @mutableArray.len ltys &&
+        @mutableMap.getOr defs (@int.toString d) 0 == 1 &&
+        fbIsUnitBoxedKeyAndObjField scrKey (@array.at b.path 0)
+      then
+        if d >= 0 && d < @mutableArray.len ltys then
+          match @mutableArray.at ltys d with
+            | @mir.MvVal ->
+              let dk = @int.toString d
+              let _ = @mutableMap.set candKey dk scrKey
+              @mutableMap.set candFromBind dk 1
+            | _ -> ()
+        else ()
+      else ()
+    fbCollectFlatBinds scrKey binds (i + 1) ltys defs candKey candFromBind
+
+fn fbCheckFlatUsesStmts :
+  Array @mir.MirStmt -> Int -> Int -> @mir.MirValTy -> MutableMap String @mir.MirFnFastMeta ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn fbCheckFlatUsesStmts stmts i retLocal retTy fastFns candKey badCand sawCallHit =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let ban = \id ->
+      let k = @int.toString id
+      if @mutableMap.has candKey k then @mutableMap.set badCand k 1 else ()
+    let banArr = \xs -> fbBanList xs ban 0
+    let _ =
+      match @array.at stmts i with
+        | @mir.MRelease _ -> ()
+        | @mir.MMakeBox _ _ _ _ -> ()
+        | @mir.MBoxGet _ _ _ -> ()
+        | @mir.MBoxTag _ _ -> ()
+        | @mir.MAssignCopy _ (@mir.PLocal src) -> ban src
+        | @mir.MUnary _ _ x -> ban x
+        | @mir.MBinary _ _ a b ->
+          let _ = ban a
+          ban b
+        | @mir.MBinarySafe _ _ a b ->
+          let _ = ban a
+          ban b
+        | @mir.MNumUnary _ _ _ x -> ban x
+        | @mir.MNumBinary _ _ _ a b ->
+          let _ = ban a
+          ban b
+        | @mir.MNumCast _ _ _ x -> ban x
+        | @mir.MMakeArray _ _ fs -> banArr fs
+        | @mir.MMakeClosure _ _ cs -> banArr cs
+        | @mir.MCallDirect _ sym args envVar ->
+          if @str.len envVar > 0 || not (@mutableMap.has fastFns sym) then banArr args
+          else
+            let cfm = @mutableMap.getOr fastFns sym (fbDummyFastMeta sym)
+            fbCheckFlatCallArgs args 0 cfm.paramTys candKey badCand sawCallHit
+        | @mir.MCallClosure _ fnL args _ ->
+          let _ = ban fnL
+          banArr args
+        | @mir.MCallBuiltin _ _ args _ -> banArr args
+        | @mir.MCallBuiltinUnchecked _ _ args _ -> banArr args
+        | @mir.MCallForeign _ _ args _ -> fbBanForeign args ban 0
+        | @mir.MCallForeignTs _ _ args _ _ -> fbBanForeign args ban 0
+        | @mir.MCallForeignSwift _ _ args _ _ -> fbBanForeign args ban 0
+        | @mir.MCallForeignKotlin _ _ args _ _ -> fbBanForeign args ban 0
+        | @mir.MCallForeignWasm _ _ args _ -> fbBanForeign args ban 0
+        | @mir.MRaise x -> ban x
+        | @mir.MIf cond tb eb _ tv ev ->
+          let _ = ban cond
+          let _ = ban tv
+          let _ = ban ev
+          let _ = fbCheckFlatUsesStmts tb 0 retLocal retTy fastFns candKey badCand sawCallHit
+          fbCheckFlatUsesStmts eb 0 retLocal retTy fastFns candKey badCand sawCallHit
+        | @mir.MMatch _ arms _ ->
+          fbCheckFlatUsesArms arms 0 retLocal retTy fastFns candKey badCand sawCallHit
+        | @mir.MCatch tb tv _ arms _ ->
+          let _ = ban tv
+          let _ = fbCheckFlatUsesStmts tb 0 retLocal retTy fastFns candKey badCand sawCallHit
+          fbCheckFlatUsesCatchArms arms 0 ban
+        | @mir.MWithLayerEnv _ _ ly body ->
+          let _ = ban ly
+          fbCheckFlatUsesStmts body 0 retLocal retTy fastFns candKey badCand sawCallHit
+        | @mir.MStripMinedLoop _ sl el _ _ body ->
+          let _ = ban sl
+          let _ = ban el
+          fbCheckFlatUsesStmts body 0 retLocal retTy fastFns candKey badCand sawCallHit
+        | _ -> ()
+    fbCheckFlatUsesStmts stmts (i + 1) retLocal retTy fastFns candKey badCand sawCallHit
+
+fn fbBanList : Array Int -> (Int -> Unit with { Mut }) -> Int -> Unit with { Mut }
+fn fbBanList xs ban i =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = ban (@array.at xs i)
+    fbBanList xs ban (i + 1)
+
+fn fbBanForeign : Array @mir.MirForeignArg -> (Int -> Unit with { Mut }) -> Int -> Unit with { Mut }
+fn fbBanForeign xs ban i =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = ban (@array.at xs i).local
+    fbBanForeign xs ban (i + 1)
+
+fn fbCheckFlatCallArgs :
+  Array Int -> Int -> Array @mir.MirValTy ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn fbCheckFlatCallArgs args i ptys candKey badCand sawCallHit =
+  if i < 0 || i >= @array.len args then ()
+  else
+    let ak = @int.toString (@array.at args i)
+    let _ =
+      if @mutableMap.has candKey ak then
+        let wantKey = @mutableMap.getOr candKey ak ""
+        if i < @array.len ptys && fbValTyEq (@array.at ptys i) (@mir.MvFlatLayout wantKey) then
+          @mutableMap.set sawCallHit ak 1
+        else @mutableMap.set badCand ak 1
+      else ()
+    fbCheckFlatCallArgs args (i + 1) ptys candKey badCand sawCallHit
+
+fn fbCheckFlatUsesArms :
+  Array @mir.MirMatchArm -> Int -> Int -> @mir.MirValTy -> MutableMap String @mir.MirFnFastMeta ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn fbCheckFlatUsesArms arms i retLocal retTy fastFns candKey badCand sawCallHit =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let a = @array.at arms i
+    let _ = fbCheckFlatUsesStmts a.body 0 retLocal retTy fastFns candKey badCand sawCallHit
+    let rk = @int.toString a.resultVal
+    let _ = if @mutableMap.has candKey rk then @mutableMap.set badCand rk 1 else ()
+    fbCheckFlatUsesArms arms (i + 1) retLocal retTy fastFns candKey badCand sawCallHit
+
+fn fbCheckFlatUsesCatchArms : Array @mir.MirCatchArm -> Int -> (Int -> Unit with { Mut }) -> Unit with { Mut }
+fn fbCheckFlatUsesCatchArms arms i ban =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let a = @array.at arms i
+    let _ = ban a.resultVal
+    let _ = fbBanStmts a.body 0 ban
+    fbCheckFlatUsesCatchArms arms (i + 1) ban
+
+fn fbBanStmts : Array @mir.MirStmt -> Int -> (Int -> Unit with { Mut }) -> Unit with { Mut }
+fn fbBanStmts stmts i ban =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let _ =
+      match @array.at stmts i with
+        | @mir.MAssignCopy _ (@mir.PLocal x) -> ban x
+        | @mir.MCallDirect _ _ args _ -> fbBanList args ban 0
+        | @mir.MMakeBox _ _ _ fs -> fbBanList fs ban 0
+        | @mir.MIf c tb eb _ tv ev ->
+          let _ = ban c
+          let _ = ban tv
+          let _ = ban ev
+          let _ = fbBanStmts tb 0 ban
+          fbBanStmts eb 0 ban
+        | @mir.MMatch sc arms _ ->
+          let _ = ban sc
+          fbBanArms arms 0 ban
+        | _ -> ()
+    fbBanStmts stmts (i + 1) ban
+
+fn fbBanArms : Array @mir.MirMatchArm -> Int -> (Int -> Unit with { Mut }) -> Unit with { Mut }
+fn fbBanArms arms i ban =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let a = @array.at arms i
+    let _ = ban a.resultVal
+    let _ = fbBanStmts a.body 0 ban
+    fbBanArms arms (i + 1) ban
+
+fn fbApplyFlatRefines :
+  Array String -> Int -> MutableArray @mir.MirValTy ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Bool with { Mut }
+fn fbApplyFlatRefines keys i ltys candKey candFromBind badCand sawCallHit =
+  fbApplyFlatRefinesLoop keys i ltys candKey candFromBind badCand sawCallHit false
+
+fn fbApplyFlatRefinesLoop :
+  Array String -> Int -> MutableArray @mir.MirValTy ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Bool -> Bool with { Mut }
+fn fbApplyFlatRefinesLoop keys i ltys candKey candFromBind badCand sawCallHit changed =
+  if i < 0 || i >= @array.len keys then changed
+  else
+    let k = @array.at keys i
+    let needCall = @mutableMap.has candFromBind k
+    let ok = (not (@mutableMap.has badCand k)) && ((not needCall) || @mutableMap.has sawCallHit k)
+    let nextChanged =
+      if ok then
+        let id = @str.parseIntOr k (-1)
+        let newTy = @mir.MvFlatLayout (@mutableMap.getOr candKey k "")
+        if id >= 0 && id < @mutableArray.len ltys then
+          let _ = @mutableArray.setAt ltys id newTy
+          true
+        else changed
+      else changed
+    fbApplyFlatRefinesLoop keys (i + 1) ltys candKey candFromBind badCand sawCallHit nextChanged
+
+fn fbRefineLocalTysOnce : @mir.MirFn -> @mir.MirFnFastMeta -> MutableArray @mir.MirValTy -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta -> Bool with { Mut }
+fn fbRefineLocalTysOnce f fm ltys defs fastFns =
+  let candKey = @mutableMap.new ()
+  let candFromBind = @mutableMap.new ()
+  let badCand = @mutableMap.new ()
+  let sawCallHit = @mutableMap.new ()
+  let _ = fbCollectFlatCandidates f.body 0 ltys defs fastFns candKey candFromBind
+  if @mutableMap.len candKey == 0 then false
+  else
+    let _ = fbCheckFlatUsesStmts f.body 0 f.retLocal fm.retTy fastFns candKey badCand sawCallHit
+    let rk = @int.toString f.retLocal
+    let _ =
+      if @mutableMap.has candKey rk then
+        let wantKey = @mutableMap.getOr candKey rk ""
+        if not (fbValTyEq fm.retTy (@mir.MvFlatLayout wantKey)) then @mutableMap.set badCand rk 1 else ()
+      else ()
+    fbApplyFlatRefines (@mutableMap.keys candKey) 0 ltys candKey candFromBind badCand sawCallHit
+
+-- ---- Sub-pass 2: Flat-layout borrowedParam & invariantObjParams ----
+
+fn fbCollectFlatAssigns : Array @mir.MirStmt -> Int -> Array @mir.MirValTy -> MutableArray Int -> MutableArray Int -> Unit with { Mut }
+fn fbCollectFlatAssigns stmts i ptys assignCount srcParam =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let bump = \id p ->
+      if id >= 0 && id < @mutableArray.len assignCount && id < @mutableArray.len srcParam then
+        let prev = @mutableArray.at assignCount id
+        let _ = @mutableArray.setAt assignCount id (prev + 1)
+        if prev == 0 then @mutableArray.setAt srcParam id p else @mutableArray.setAt srcParam id (-1)
+      else ()
+    let _ =
+      match @array.at stmts i with
+        | @mir.MAssignCopy d (@mir.PParam j) ->
+          let p = if j >= 0 && j < @array.len ptys && fbIsRcFlatLayoutTy (@array.at ptys j) then j else (-1)
+          bump d p
+        | @mir.MAssignCopy d _ -> bump d (-1)
+        | @mir.MConstInt d _ -> bump d (-1)
+        | @mir.MConstNum d _ _ -> bump d (-1)
+        | @mir.MNumUnary d _ _ _ -> bump d (-1)
+        | @mir.MNumBinary d _ _ _ _ -> bump d (-1)
+        | @mir.MNumCast d _ _ _ -> bump d (-1)
+        | @mir.MConstBool d _ -> bump d (-1)
+        | @mir.MConstStr d _ -> bump d (-1)
+        | @mir.MConstUnit d -> bump d (-1)
+        | @mir.MUnary d _ _ -> bump d (-1)
+        | @mir.MBinary d _ _ _ -> bump d (-1)
+        | @mir.MBinarySafe d _ _ _ -> bump d (-1)
+        | @mir.MMakeBox d _ _ _ -> bump d (-1)
+        | @mir.MBoxGet d _ _ -> bump d (-1)
+        | @mir.MBoxTag d _ -> bump d (-1)
+        | @mir.MMakeArray d _ _ -> bump d (-1)
+        | @mir.MMakeClosure d _ _ -> bump d (-1)
+        | @mir.MCallDirect d _ _ _ -> bump d (-1)
+        | @mir.MCallClosure d _ _ _ -> bump d (-1)
+        | @mir.MCallBuiltin d _ _ _ -> bump d (-1)
+        | @mir.MCallBuiltinUnchecked d _ _ _ -> bump d (-1)
+        | @mir.MIf _ tb eb d _ _ ->
+          let _ = bump d (-1)
+          let _ = fbCollectFlatAssigns tb 0 ptys assignCount srcParam
+          fbCollectFlatAssigns eb 0 ptys assignCount srcParam
+        | @mir.MMatch _ arms d ->
+          let _ = bump d (-1)
+          fbCollectFlatAssignsArms arms 0 ptys assignCount srcParam
+        | _ -> ()
+    fbCollectFlatAssigns stmts (i + 1) ptys assignCount srcParam
+
+fn fbCollectFlatAssignsArms : Array @mir.MirMatchArm -> Int -> Array @mir.MirValTy -> MutableArray Int -> MutableArray Int -> Unit with { Mut }
+fn fbCollectFlatAssignsArms arms i ptys assignCount srcParam =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let a = @array.at arms i
+    let _ = fbCollectFlatAssignsBinds a.binds 0 assignCount srcParam
+    let _ = fbCollectFlatAssigns a.body 0 ptys assignCount srcParam
+    fbCollectFlatAssignsArms arms (i + 1) ptys assignCount srcParam
+
+fn fbCollectFlatAssignsBinds : Array @mir.MirPatBind -> Int -> MutableArray Int -> MutableArray Int -> Unit with { Mut }
+fn fbCollectFlatAssignsBinds binds i assignCount srcParam =
+  if i < 0 || i >= @array.len binds then ()
+  else
+    let id = (@array.at binds i).local
+    let _ =
+      if id >= 0 && id < @mutableArray.len assignCount && id < @mutableArray.len srcParam then
+        let _ = @mutableArray.setAt assignCount id (@mutableArray.at assignCount id + 1)
+        @mutableArray.setAt srcParam id (-1)
+      else ()
+    fbCollectFlatAssignsBinds binds (i + 1) assignCount srcParam
+
+fn fbCheckClassicSelfInv : String -> Array @mir.MirStmt -> Int -> MutableArray Int -> MutableArray Int -> MutableArray Bool -> Unit with { Mut }
+fn fbCheckClassicSelfInv fnSym stmts i assignCount srcParam inv =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let _ =
+      match @array.at stmts i with
+        | @mir.MCallDirect _ sym args _ ->
+          if sym == fnSym then
+            @mir_facts.checkSelfCallInvariant args 0 (@mutableArray.len inv) assignCount srcParam inv
+          else ()
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = fbCheckClassicSelfInv fnSym tb 0 assignCount srcParam inv
+          fbCheckClassicSelfInv fnSym eb 0 assignCount srcParam inv
+        | @mir.MMatch _ arms _ -> fbCheckClassicSelfInvArms fnSym arms 0 assignCount srcParam inv
+        | _ -> ()
+    fbCheckClassicSelfInv fnSym stmts (i + 1) assignCount srcParam inv
+
+fn fbCheckClassicSelfInvArms : String -> Array @mir.MirMatchArm -> Int -> MutableArray Int -> MutableArray Int -> MutableArray Bool -> Unit with { Mut }
+fn fbCheckClassicSelfInvArms fnSym arms i assignCount srcParam inv =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let _ = fbCheckClassicSelfInv fnSym (@array.at arms i).body 0 assignCount srcParam inv
+    fbCheckClassicSelfInvArms fnSym arms (i + 1) assignCount srcParam inv
+
+fn fbMarkBadUsesStmts : Array @mir.MirStmt -> Int -> MutableArray Bool -> Unit with { Mut }
+fn fbMarkBadUsesStmts stmts i badUse =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let _ =
+      match @array.at stmts i with
+        | @mir.MRelease _ -> ()
+        | @mir.MRaise err -> @mir_facts.markBad badUse err
+        | @mir.MBoxTag _ _ -> ()
+        | @mir.MBoxGet _ _ _ -> ()
+        | @mir.MCallDirect _ sym args _ ->
+          if @mir_facts.isOwnedArg0FnSym sym && @array.len args >= 1 then
+            @mir_facts.markBad badUse (@array.at args 0)
+          else ()
+        | @mir.MAssignCopy _ (@mir.PLocal src) -> @mir_facts.markBad badUse src
+        | @mir.MUnary _ _ x -> @mir_facts.markBad badUse x
+        | @mir.MBinary _ _ a b ->
+          let _ = @mir_facts.markBad badUse a
+          @mir_facts.markBad badUse b
+        | @mir.MBinarySafe _ _ a b ->
+          let _ = @mir_facts.markBad badUse a
+          @mir_facts.markBad badUse b
+        | @mir.MMakeBox _ _ _ fs -> @mir_facts.markBadList badUse fs 0 (@array.len fs)
+        | @mir.MMakeArray _ _ fs -> @mir_facts.markBadList badUse fs 0 (@array.len fs)
+        | @mir.MMakeClosure _ _ cs -> @mir_facts.markBadList badUse cs 0 (@array.len cs)
+        | @mir.MCallClosure _ fnL args _ ->
+          let _ = @mir_facts.markBad badUse fnL
+          @mir_facts.markBadList badUse args 0 (@array.len args)
+        | @mir.MCallBuiltin _ name args _ -> @mir_facts.markBadBuiltinArgs badUse name args 0 (@array.len args)
+        | @mir.MCallBuiltinUnchecked _ name args _ -> @mir_facts.markBadBuiltinArgs badUse name args 0 (@array.len args)
+        | @mir.MCallForeign _ _ args _ -> fbMarkBadForeign badUse args 0
+        | @mir.MCallForeignTs _ _ args _ _ -> fbMarkBadForeign badUse args 0
+        | @mir.MCallForeignSwift _ _ args _ _ -> fbMarkBadForeign badUse args 0
+        | @mir.MCallForeignKotlin _ _ args _ _ -> fbMarkBadForeign badUse args 0
+        | @mir.MCallForeignWasm _ _ args _ -> fbMarkBadForeign badUse args 0
+        | @mir.MSimdFromArray _ _ arr -> @mir_facts.markBad badUse arr
+        | @mir.MSimdStoreSlab _ _ slab _ _ _ -> @mir_facts.markBad badUse slab
+        | @mir.MSimdUnbox _ _ src -> @mir_facts.markBad badUse src
+        | @mir.MSimdStore _ _ buf _ _ _ -> @mir_facts.markBad badUse buf
+        | @mir.MSimdBox _ _ src -> @mir_facts.markBad badUse src
+        | @mir.MIf cond tb eb _ tv ev ->
+          let _ = @mir_facts.markBad badUse cond
+          let _ = fbMarkBadUsesStmts tb 0 badUse
+          let _ = fbMarkBadUsesStmts eb 0 badUse
+          let _ = @mir_facts.markBad badUse tv
+          @mir_facts.markBad badUse ev
+        | @mir.MMatch _ arms _ -> fbMarkBadUsesArms arms 0 badUse
+        | @mir.MCatch tb tv _ arms _ ->
+          let _ = fbMarkBadUsesStmts tb 0 badUse
+          let _ = @mir_facts.markBad badUse tv
+          fbMarkBadUsesCatchArms arms 0 badUse
+        | @mir.MWithLayerEnv _ _ ly body ->
+          let _ = @mir_facts.markBad badUse ly
+          fbMarkBadUsesStmts body 0 badUse
+        | @mir.MStripMinedLoop _ sl el _ _ body ->
+          let _ = @mir_facts.markBad badUse sl
+          let _ = @mir_facts.markBad badUse el
+          fbMarkBadUsesStmts body 0 badUse
+        | _ -> ()
+    fbMarkBadUsesStmts stmts (i + 1) badUse
+
+fn fbMarkBadForeign : MutableArray Bool -> Array @mir.MirForeignArg -> Int -> Unit with { Mut }
+fn fbMarkBadForeign badUse args i =
+  if i < 0 || i >= @array.len args then ()
+  else
+    let _ = @mir_facts.markBad badUse (@array.at args i).local
+    fbMarkBadForeign badUse args (i + 1)
+
+fn fbMarkBadUsesCatchArms : Array @mir.MirCatchArm -> Int -> MutableArray Bool -> Unit with { Mut }
+fn fbMarkBadUsesCatchArms arms i badUse =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let a = @array.at arms i
+    let _ = fbMarkBadUsesStmts a.body 0 badUse
+    let _ = @mir_facts.markBad badUse a.resultVal
+    fbMarkBadUsesCatchArms arms (i + 1) badUse
+
+fn fbMarkBadUsesArms : Array @mir.MirMatchArm -> Int -> MutableArray Bool -> Unit with { Mut }
+fn fbMarkBadUsesArms arms i badUse =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let a = @array.at arms i
+    let _ = fbMarkBadUsesStmts a.body 0 badUse
+    let _ = @mir_facts.markBad badUse a.resultVal
+    fbMarkBadUsesArms arms (i + 1) badUse
+
+-- ---- Shared Borrow-Root Propagation (for self-tail traversal & field RC elision) ----
+
+fn fbSeedRootsFromAssigns : MutableArray Int -> MutableArray Int -> MutableArray Bool -> MutableMap String Int -> Int -> Unit with { Mut }
+fn fbSeedRootsFromAssigns assignCount srcParam cand roots i =
+  if i < 0 || i >= @mutableArray.len srcParam then ()
+  else
+    let p = @mutableArray.at srcParam i
+    let _ =
+      if i < @mutableArray.len assignCount && @mutableArray.at assignCount i == 1 && p >= 0 && p < @mutableArray.len cand && @mutableArray.at cand p then
+        @mutableMap.set roots (@int.toString i) p
+      else ()
+    fbSeedRootsFromAssigns assignCount srcParam cand roots (i + 1)
+
+fn fbSeedRootsFromBorrowed : Array Int -> Array Bool -> MutableMap String Int -> Int -> Unit with { Mut }
+fn fbSeedRootsFromBorrowed bp inv roots i =
+  if i < 0 || i >= @array.len bp then ()
+  else
+    let p = @array.at bp i
+    let _ =
+      if p >= 0 && p < @array.len inv && @array.at inv p then
+        @mutableMap.set roots (@int.toString i) p
+      else ()
+    fbSeedRootsFromBorrowed bp inv roots (i + 1)
+
+fn fbPropagateBorrowLoop :
+  Array @mir.MirStmt -> Int -> Array @mir.MirValTy -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Bool -> Bool with { Mut }
+fn fbPropagateBorrowLoop stmts i ltys defs roots fieldMap changed =
+  if i < 0 || i >= @array.len stmts then changed
+  else
+    let c1 =
+      match @array.at stmts i with
+        | @mir.MBoxGet d scrut _ ->
+          let dk = @int.toString d
+          let sk = @int.toString scrut
+          if @mutableMap.getOr defs dk 0 == 1 && (not (@mutableMap.has roots dk)) && @mutableMap.has roots sk &&
+            d >= 0 && d < @array.len ltys && fbIsRcLocalTy (@array.at ltys d)
+          then
+            let r = @mutableMap.getOr roots sk (-1)
+            let _ = @mutableMap.set roots dk r
+            let _ = @mutableMap.set fieldMap dk r
+            true
+          else changed
+        | @mir.MAssignCopy d (@mir.PLocal src) ->
+          let dk = @int.toString d
+          let sk = @int.toString src
+          if @mutableMap.getOr defs dk 0 == 1 && (not (@mutableMap.has roots dk)) && @mutableMap.has fieldMap sk then
+            let r = @mutableMap.getOr fieldMap sk (-1)
+            let _ = @mutableMap.set roots dk r
+            let _ = @mutableMap.set fieldMap dk r
+            true
+          else changed
+        | @mir.MIf _ tb eb _ _ _ ->
+          let ct = fbPropagateBorrowLoop tb 0 ltys defs roots fieldMap changed
+          fbPropagateBorrowLoop eb 0 ltys defs roots fieldMap ct
+        | @mir.MMatch scrut arms _ ->
+          fbPropagateBorrowArms scrut arms 0 ltys defs roots fieldMap changed
+        | _ -> changed
+    fbPropagateBorrowLoop stmts (i + 1) ltys defs roots fieldMap c1
+
+fn fbPropagateBorrowArms :
+  Int -> Array @mir.MirMatchArm -> Int -> Array @mir.MirValTy -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Bool -> Bool with { Mut }
+fn fbPropagateBorrowArms scrut arms i ltys defs roots fieldMap changed =
+  if i < 0 || i >= @array.len arms then changed
+  else
+    let arm = @array.at arms i
+    let sk = @int.toString scrut
+    let c1 =
+      if @mutableMap.has roots sk then
+        fbPropagateBinds arm.binds 0 (@mutableMap.getOr roots sk (-1)) ltys defs roots fieldMap changed
+      else changed
+    let c2 = fbPropagateBorrowLoop arm.body 0 ltys defs roots fieldMap c1
+    fbPropagateBorrowArms scrut arms (i + 1) ltys defs roots fieldMap c2
+
+fn fbPropagateBinds :
+  Array @mir.MirPatBind -> Int -> Int -> Array @mir.MirValTy -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Bool -> Bool with { Mut }
+fn fbPropagateBinds binds i rootP ltys defs roots fieldMap changed =
+  if i < 0 || i >= @array.len binds then changed
+  else
+    let b = @array.at binds i
+    let dk = @int.toString b.local
+    let c1 =
+      if @array.len b.path == 1 && @mutableMap.getOr defs dk 0 == 1 && (not (@mutableMap.has roots dk)) &&
+        b.local >= 0 && b.local < @array.len ltys && fbIsRcLocalTy (@array.at ltys b.local)
+      then
+        let _ = @mutableMap.set roots dk rootP
+        let _ = @mutableMap.set fieldMap dk rootP
+        true
+      else changed
+    fbPropagateBinds binds (i + 1) rootP ltys defs roots fieldMap c1
+
+fn fbPropagateToFixpoint : Array @mir.MirStmt -> Array @mir.MirValTy -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Int -> Unit with { Mut }
+fn fbPropagateToFixpoint stmts ltys defs roots fieldMap fuel =
+  if fuel <= 0 then ()
+  else if fbPropagateBorrowLoop stmts 0 ltys defs roots fieldMap false then
+    fbPropagateToFixpoint stmts ltys defs roots fieldMap (fuel - 1)
+  else ()
+
+fn fbParamBorrowedByCallee :
+  String -> Int -> @mir.MirFn -> MutableMap String @mir.MirFnFastMeta ->
+  MutableMap String @mir_facts.MirFnEscapeMeta -> Bool -> @mir.MirValTy -> Bool with { Mut }
+fn fbParamBorrowedByCallee sym argIdx selfFn fastFns escapeFns hasEsc srcTy =
+  let _ = selfFn
+  if not (@mutableMap.has fastFns sym) then false
+  else
+    let cfm = @mutableMap.getOr fastFns sym (fbDummyFastMeta sym)
+    let escOk =
+      if not hasEsc then true
+      else
+        @mutableMap.has escapeFns sym &&
+          @mir_facts.isParamNonEscaping (@mutableMap.getOr escapeFns sym (@mir_facts.emptyFnEscapeMeta sym)) argIdx
+    (not cfm.fallible) &&
+      argIdx >= 0 && argIdx < @array.len cfm.invariantObjParams && @array.at cfm.invariantObjParams argIdx &&
+      escOk && argIdx < @array.len cfm.paramTys && fbValTyEq srcTy (@array.at cfm.paramTys argIdx)
+
+fn fbCheckEscapesStmts :
+  Array @mir.MirStmt -> Int -> @mir.MirFn -> @mir.MirFnFastMeta -> Array Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String @mir_facts.MirFnEscapeMeta ->
+  Bool -> MutableArray Bool -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn fbCheckEscapesStmts stmts i f fm bp fastFns escapeFns hasEsc cand roots fieldMap escapedField =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let markBad = \id ->
+      let k = @int.toString id
+      let _ =
+        if @mutableMap.has roots k then
+          let p = @mutableMap.getOr roots k (-1)
+          if p >= 0 && p < @mutableArray.len cand then @mutableArray.setAt cand p false else ()
+        else ()
+      if @mutableMap.has fieldMap k then @mutableMap.set escapedField k 1 else ()
+    let markBadArr = \xs -> fbBanList xs markBad 0
+    let _ =
+      match @array.at stmts i with
+        | @mir.MRelease _ -> ()
+        | @mir.MBoxTag _ _ -> ()
+        | @mir.MBoxGet d scrut _ ->
+          if not (@mutableMap.has fieldMap (@int.toString d)) then markBad scrut else ()
+        | @mir.MAssignCopy d (@mir.PLocal src) ->
+          if not (@mutableMap.has fieldMap (@int.toString d)) && @array.getOr bp d (-1) < 0 then
+            markBad src
+          else ()
+        | @mir.MUnary _ _ x -> markBad x
+        | @mir.MBinary _ _ a b ->
+          let _ = markBad a
+          markBad b
+        | @mir.MBinarySafe _ _ a b ->
+          let _ = markBad a
+          markBad b
+        | @mir.MSimdFromArray _ _ arr -> markBad arr
+        | @mir.MSimdStoreSlab _ _ slab _ _ _ -> markBad slab
+        | @mir.MSimdUnbox _ _ src -> markBad src
+        | @mir.MSimdStore _ _ buf _ _ _ -> markBad buf
+        | @mir.MSimdBox _ _ src -> markBad src
+        | @mir.MRaise err -> markBad err
+        | @mir.MMakeBox _ _ _ fs -> markBadArr fs
+        | @mir.MMakeArray _ _ fs -> markBadArr fs
+        | @mir.MMakeClosure _ _ cs -> markBadArr cs
+        | @mir.MCallDirect _ sym args envVar ->
+          if @str.len envVar > 0 then markBadArr args
+          else fbCheckDirectArgs sym args 0 f fm fastFns escapeFns hasEsc cand roots fieldMap escapedField markBad
+        | @mir.MCallClosure _ fnL args _ ->
+          let _ = markBad fnL
+          markBadArr args
+        | @mir.MCallBuiltin _ name args _ -> if fbIsPureReadonlyBuiltin name then () else markBadArr args
+        | @mir.MCallBuiltinUnchecked _ name args _ -> if fbIsPureReadonlyBuiltin name then () else markBadArr args
+        | @mir.MCallForeign _ _ args _ -> fbBanForeign args markBad 0
+        | @mir.MCallForeignTs _ _ args _ _ -> fbBanForeign args markBad 0
+        | @mir.MCallForeignSwift _ _ args _ _ -> fbBanForeign args markBad 0
+        | @mir.MCallForeignKotlin _ _ args _ _ -> fbBanForeign args markBad 0
+        | @mir.MCallForeignWasm _ _ args _ -> fbBanForeign args markBad 0
+        | @mir.MIf cond tb eb dst tv ev ->
+          let _ = markBad cond
+          let _ =
+            if not (@mutableMap.has fieldMap (@int.toString dst)) then
+              let _ = markBad tv
+              markBad ev
+            else ()
+          let _ = fbCheckEscapesStmts tb 0 f fm bp fastFns escapeFns hasEsc cand roots fieldMap escapedField
+          fbCheckEscapesStmts eb 0 f fm bp fastFns escapeFns hasEsc cand roots fieldMap escapedField
+        | @mir.MMatch scrut arms dst ->
+          let _ = if not (fbAllArmsFieldBinds arms 0 fm.localTys fieldMap) then markBad scrut else ()
+          fbCheckEscapesArms arms 0 dst f fm bp fastFns escapeFns hasEsc cand roots fieldMap escapedField markBad
+        | @mir.MCatch tb tv _ arms _ ->
+          let _ = markBad tv
+          let _ = fbCheckEscapesStmts tb 0 f fm bp fastFns escapeFns hasEsc cand roots fieldMap escapedField
+          fbCheckEscapesCatchArms arms 0 f fm bp fastFns escapeFns hasEsc cand roots fieldMap escapedField markBad
+        | @mir.MWithLayerEnv _ _ ly body ->
+          let _ = markBad ly
+          fbCheckEscapesStmts body 0 f fm bp fastFns escapeFns hasEsc cand roots fieldMap escapedField
+        | @mir.MStripMinedLoop _ sl el _ _ body ->
+          let _ = markBad sl
+          let _ = markBad el
+          fbCheckEscapesStmts body 0 f fm bp fastFns escapeFns hasEsc cand roots fieldMap escapedField
+        | _ -> ()
+    fbCheckEscapesStmts stmts (i + 1) f fm bp fastFns escapeFns hasEsc cand roots fieldMap escapedField
+
+fn fbCheckEscapesCatchArms :
+  Array @mir.MirCatchArm -> Int -> @mir.MirFn -> @mir.MirFnFastMeta -> Array Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String @mir_facts.MirFnEscapeMeta ->
+  Bool -> MutableArray Bool -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  (Int -> Unit with { Mut }) -> Unit with { Mut }
+fn fbCheckEscapesCatchArms arms i f fm bp fastFns escapeFns hasEsc cand roots fieldMap escapedField markBad =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let a = @array.at arms i
+    let _ = fbCheckEscapesStmts a.body 0 f fm bp fastFns escapeFns hasEsc cand roots fieldMap escapedField
+    let _ = markBad a.resultVal
+    fbCheckEscapesCatchArms arms (i + 1) f fm bp fastFns escapeFns hasEsc cand roots fieldMap escapedField markBad
+
+fn fbIsRcLocalTy : @mir.MirValTy -> Bool
+fn fbIsRcLocalTy vt =
+  match vt with
+    | @mir.MvObj -> true
+    | @mir.MvVal -> true
+    | @mir.MvFlatLayout key -> fbIsRcFlatLayoutKey key
+    | _ -> false
+
+fn fbAllArmsFieldBinds : Array @mir.MirMatchArm -> Int -> Array @mir.MirValTy -> MutableMap String Int -> Bool with { Mut }
+fn fbAllArmsFieldBinds arms i ltys fieldMap =
+  if i < 0 || i >= @array.len arms then true
+  else if fbAllBindsInField (@array.at arms i).binds 0 ltys fieldMap then
+    fbAllArmsFieldBinds arms (i + 1) ltys fieldMap
+  else false
+
+fn fbAllBindsInField : Array @mir.MirPatBind -> Int -> Array @mir.MirValTy -> MutableMap String Int -> Bool with { Mut }
+fn fbAllBindsInField binds i ltys fieldMap =
+  if i < 0 || i >= @array.len binds then true
+  else
+    let b = @array.at binds i
+    let isSafe =
+      @mutableMap.has fieldMap (@int.toString b.local) ||
+        (b.local >= 0 && b.local < @array.len ltys && not (fbIsRcLocalTy (@array.at ltys b.local)))
+    if @array.len b.path == 1 && isSafe then
+      fbAllBindsInField binds (i + 1) ltys fieldMap
+    else false
+
+fn fbCheckDirectArgs :
+  String -> Array Int -> Int -> @mir.MirFn -> @mir.MirFnFastMeta ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String @mir_facts.MirFnEscapeMeta ->
+  Bool -> MutableArray Bool -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  (Int -> Unit with { Mut }) -> Unit with { Mut }
+fn fbCheckDirectArgs sym args i f fm fastFns escapeFns hasEsc cand roots fieldMap escapedField markBad =
+  if i < 0 || i >= @array.len args then ()
+  else
+    let aid = @array.at args i
+    let ak = @int.toString aid
+    let srcTy = @array.getOr fm.localTys aid @mir.MvVal
+    let _ =
+      if @mutableMap.has roots ak || @mutableMap.has fieldMap ak then
+        let okSelf =
+          sym == f.symbol &&
+            i < @mutableArray.len cand && @mutableArray.at cand i &&
+            @mutableMap.getOr roots ak (-1) == i &&
+            fbValTyEq srcTy (@array.getOr fm.paramTys i @mir.MvVal)
+        let okCallee = (sym != f.symbol) && fbParamBorrowedByCallee sym i f fastFns escapeFns hasEsc srcTy
+        if not (okSelf || okCallee) then markBad aid else ()
+      else ()
+    fbCheckDirectArgs sym args (i + 1) f fm fastFns escapeFns hasEsc cand roots fieldMap escapedField markBad
+
+fn fbCheckEscapesArms :
+  Array @mir.MirMatchArm -> Int -> Int -> @mir.MirFn -> @mir.MirFnFastMeta -> Array Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String @mir_facts.MirFnEscapeMeta ->
+  Bool -> MutableArray Bool -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  (Int -> Unit with { Mut }) -> Unit with { Mut }
+fn fbCheckEscapesArms arms i dst f fm bp fastFns escapeFns hasEsc cand roots fieldMap escapedField markBad =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let a = @array.at arms i
+    let _ = fbCheckEscapesStmts a.body 0 f fm bp fastFns escapeFns hasEsc cand roots fieldMap escapedField
+    let _ = if not (@mutableMap.has fieldMap (@int.toString dst)) then markBad a.resultVal else ()
+    fbCheckEscapesArms arms (i + 1) dst f fm bp fastFns escapeFns hasEsc cand roots fieldMap escapedField markBad
+
+fn fbVerifySelfArgRoots : Array @mir.MirStmt -> Int -> String -> MutableArray Bool -> MutableMap String Int -> Unit with { Mut }
+fn fbVerifySelfArgRoots stmts i fnSym cand roots =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let _ =
+      match @array.at stmts i with
+        | @mir.MCallDirect _ sym args envVar ->
+          if sym == fnSym && @str.len envVar == 0 then
+            fbVerifyArgsLoop args 0 cand roots
+          else ()
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = fbVerifySelfArgRoots tb 0 fnSym cand roots
+          fbVerifySelfArgRoots eb 0 fnSym cand roots
+        | @mir.MMatch _ arms _ -> fbVerifySelfArgArms arms 0 fnSym cand roots
+        | _ -> ()
+    fbVerifySelfArgRoots stmts (i + 1) fnSym cand roots
+
+fn fbVerifySelfArgArms : Array @mir.MirMatchArm -> Int -> String -> MutableArray Bool -> MutableMap String Int -> Unit with { Mut }
+fn fbVerifySelfArgArms arms i fnSym cand roots =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let _ = fbVerifySelfArgRoots (@array.at arms i).body 0 fnSym cand roots
+    fbVerifySelfArgArms arms (i + 1) fnSym cand roots
+
+fn fbVerifyArgsLoop : Array Int -> Int -> MutableArray Bool -> MutableMap String Int -> Unit with { Mut }
+fn fbVerifyArgsLoop args i cand roots =
+  if i < 0 || i >= @array.len args || i >= @mutableArray.len cand then ()
+  else
+    let _ =
+      if @mutableArray.at cand i && @mutableMap.getOr roots (@int.toString (@array.at args i)) (-1) != i then
+        @mutableArray.setAt cand i false
+      else ()
+    fbVerifyArgsLoop args (i + 1) cand roots
+
+fn fbExtendFlatBorrowFn : @mir.MirFn -> @mir.MirFnFastMeta -> Array @mir.MirValTy -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta -> @mir.MirFnFastMeta with { Mut }
+fn fbExtendFlatBorrowFn f fm ltys defs fastFns =
+  let nP = @array.len fm.paramTys
+  let inv = @mutableArray.new ()
+  let _ = fbInitInvCopy fm.invariantObjParams nP 0 inv
+  let assignCount = @mir_facts.initFilledIntArray f.localsCount 0 (@mutableArray.new ())
+  let srcParam = @mir_facts.initFilledIntArray f.localsCount (-1) (@mutableArray.new ())
+  let _ = fbCollectFlatAssigns f.body 0 fm.paramTys assignCount srcParam
+  let useSelfLoop = fbHasSelfTail f.symbol f.body f.retLocal
+  let flatCand = @mutableArray.new ()
+  let _ = fbInitFlatCand f.symbol fm.paramTys 0 flatCand
+  let _ =
+    if useSelfLoop then
+      let classicInv = @mutableArray.fromArray (@mutableArray.toArray flatCand)
+      let _ = fbCheckClassicSelfInv f.symbol f.body 0 assignCount srcParam classicInv
+      let _ =
+        if not (fbHasControlEffects f.body 0) then
+          let roots = @mutableMap.new ()
+          let fieldMap = @mutableMap.new ()
+          let escapedField = @mutableMap.new ()
+          let _ = fbSeedRootsFromAssigns assignCount srcParam flatCand roots 0
+          let _ = fbPropagateToFixpoint f.body ltys defs roots fieldMap 6
+          let _ = fbVerifySelfArgRoots f.body 0 f.symbol flatCand roots
+          let _ = fbCheckEscapesStmts f.body 0 f fm fm.borrowedParam fastFns (@mutableMap.new ()) false flatCand roots fieldMap escapedField
+          let rk = @int.toString f.retLocal
+          let _ =
+            if @mutableMap.has roots rk then
+              let p = @mutableMap.getOr roots rk (-1)
+              if p >= 0 && p < @mutableArray.len flatCand then @mutableArray.setAt flatCand p false else ()
+            else ()
+          fbOrInvInto inv flatCand classicInv 0
+        else fbOrInvInto inv classicInv classicInv 0
+    else fbOrInvInto inv flatCand flatCand 0
+  let badUse = @mir_facts.initFalseArr f.localsCount (@mutableArray.new ())
+  let _ = @mir_facts.markBad badUse f.retLocal
+  let _ = fbMarkBadUsesStmts f.body 0 badUse
+  let bp = @mutableArray.new ()
+  let _ = fbBuildExtendedBorrowed 0 f.localsCount fm.borrowedParam ltys assignCount srcParam inv badUse bp
+  @mir.MirFnFastMeta {
+    fallible = fm.fallible,
+    needsCtx = fm.needsCtx,
+    symbol = fm.symbol,
+    paramTys = fm.paramTys,
+    retTy = fm.retTy,
+    localTys = ltys,
+    invariantObjParams = @mutableArray.toArray inv,
+    borrowedParam = @mutableArray.toArray bp
+  }
+
+fn fbInitInvCopy : Array Bool -> Int -> Int -> MutableArray Bool -> Unit with { Mut }
+fn fbInitInvCopy base n i out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@array.getOr base i false)
+    fbInitInvCopy base n (i + 1) out
+
+fn fbInitFlatCand : String -> Array @mir.MirValTy -> Int -> MutableArray Bool -> Unit with { Mut }
+fn fbInitFlatCand fnSym ptys i out =
+  if i < 0 || i >= @array.len ptys then ()
+  else
+    let isOwned0 = i == 0 && @mir_facts.isOwnedArg0FnSym fnSym
+    let _ = @mutableArray.push out ((not isOwned0) && fbIsRcFlatLayoutTy (@array.at ptys i))
+    fbInitFlatCand fnSym ptys (i + 1) out
+
+fn fbOrInvInto : MutableArray Bool -> MutableArray Bool -> MutableArray Bool -> Int -> Unit with { Mut }
+fn fbOrInvInto inv a b i =
+  if i < 0 || i >= @mutableArray.len inv then ()
+  else
+    let va = i < @mutableArray.len a && @mutableArray.at a i
+    let vb = i < @mutableArray.len b && @mutableArray.at b i
+    let _ = if va || vb then @mutableArray.setAt inv i true else ()
+    fbOrInvInto inv a b (i + 1)
+
+fn fbBuildExtendedBorrowed :
+  Int -> Int -> Array Int -> Array @mir.MirValTy ->
+  MutableArray Int -> MutableArray Int -> MutableArray Bool -> MutableArray Bool -> MutableArray Int -> Unit with { Mut }
+fn fbBuildExtendedBorrowed i n baseBp ltys assignCount srcParam inv badUse out =
+  if i < 0 || i >= n then ()
+  else
+    let prev = @array.getOr baseBp i (-1)
+    let next =
+      if prev >= 0 then prev
+      else if i < @array.len ltys && i < @mutableArray.len assignCount && i < @mutableArray.len srcParam && i < @mutableArray.len badUse then
+        let p = @mutableArray.at srcParam i
+        if fbIsRcFlatLayoutTy (@array.at ltys i) && @mutableArray.at assignCount i == 1 && (not (@mutableArray.at badUse i)) &&
+          p >= 0 && p < @mutableArray.len inv && @mutableArray.at inv p
+        then p
+        else (-1)
+      else (-1)
+    let _ = @mutableArray.push out next
+    fbBuildExtendedBorrowed (i + 1) n baseBp ltys assignCount srcParam inv badUse out
+
+fn fbRefineLoop : Array @mir.MirFn -> Int -> MutableMap String @mir.MirFnFastMeta -> Unit with { Mut }
+fn fbRefineLoop fns i fastFns =
+  if i < 0 || i >= @array.len fns then ()
+  else
+    let f = @array.at fns i
+    let _ =
+      if @mutableMap.has fastFns f.symbol then
+        let fm = @mutableMap.getOr fastFns f.symbol (fbDummyFastMeta f.symbol)
+        if not fm.fallible then
+          let ltys = @mutableArray.fromArray fm.localTys
+          let defs = @mutableMap.new ()
+          let _ = fbCountDefs f.body 0 defs
+          let _ = fbRefineFixpoint f fm ltys defs fastFns 4
+          let ltysArr = @mutableArray.toArray ltys
+          let fmRef = @mir.MirFnFastMeta {
+            fallible = fm.fallible, needsCtx = fm.needsCtx, symbol = fm.symbol,
+            paramTys = fm.paramTys, retTy = fm.retTy, localTys = ltysArr,
+            invariantObjParams = fm.invariantObjParams, borrowedParam = fm.borrowedParam
+          }
+          let fm2 = fbExtendFlatBorrowFn f fmRef ltysArr defs fastFns
+          @mutableMap.set fastFns f.symbol fm2
+        else ()
+      else ()
+    fbRefineLoop fns (i + 1) fastFns
+
+fn fbRefineFixpoint : @mir.MirFn -> @mir.MirFnFastMeta -> MutableArray @mir.MirValTy -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta -> Int -> Unit with { Mut }
+fn fbRefineFixpoint f fm ltys defs fastFns fuel =
+  if fuel <= 0 then ()
+  else if fbRefineLocalTysOnce f fm ltys defs fastFns then
+    fbRefineFixpoint f fm ltys defs fastFns (fuel - 1)
+  else ()
+
+pub fn refineAndBorrowFlatLayouts : @mir.MirProgram -> MutableMap String @mir.MirFnFastMeta -> Unit with { Mut }
+pub fn refineAndBorrowFlatLayouts prog fastFns =
+  fbRefineLoop prog.functions 0 fastFns
+
+-- ---- Sub-pass 3: Augment escapeMap.elideRcLocals with non-escaping borrowed fields ----
+
+fn fbPropagateElideLoop :
+  Array @mir.MirStmt -> Int -> Array @mir.MirValTy -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> Bool -> Bool with { Mut }
+fn fbPropagateElideLoop stmts i ltys defs roots fieldMap changed =
+  if i < 0 || i >= @array.len stmts then changed
+  else
+    let c1 =
+      match @array.at stmts i with
+        | @mir.MBoxGet d scrut idx ->
+          let dk = @int.toString d
+          let sk = @int.toString scrut
+          if @mutableMap.getOr defs dk 0 == 1 && (not (@mutableMap.has roots dk)) && @mutableMap.has roots sk &&
+            fbCanElideFieldGet ltys d scrut (-1) idx
+          then
+            let r = @mutableMap.getOr roots sk (-1)
+            let _ = @mutableMap.set roots dk r
+            let _ = @mutableMap.set fieldMap dk r
+            true
+          else changed
+        | @mir.MIf _ tb eb _ _ _ ->
+          let ct = fbPropagateElideLoop tb 0 ltys defs roots fieldMap changed
+          fbPropagateElideLoop eb 0 ltys defs roots fieldMap ct
+        | @mir.MMatch scrut arms _ ->
+          fbPropagateElideArms scrut arms 0 ltys defs roots fieldMap changed
+        | _ -> changed
+    fbPropagateElideLoop stmts (i + 1) ltys defs roots fieldMap c1
+
+fn fbPropagateElideArms :
+  Int -> Array @mir.MirMatchArm -> Int -> Array @mir.MirValTy -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> Bool -> Bool with { Mut }
+fn fbPropagateElideArms scrut arms i ltys defs roots fieldMap changed =
+  if i < 0 || i >= @array.len arms then changed
+  else
+    let arm = @array.at arms i
+    let sk = @int.toString scrut
+    let c1 =
+      if @mutableMap.has roots sk then
+        match arm.cond with
+          | @mir.CondTagEq armTag ->
+            fbPropagateElideBinds scrut armTag arm.binds 0 (@mutableMap.getOr roots sk (-1)) ltys defs roots fieldMap changed
+          | _ -> changed
+      else changed
+    let c2 = fbPropagateElideLoop arm.body 0 ltys defs roots fieldMap c1
+    fbPropagateElideArms scrut arms (i + 1) ltys defs roots fieldMap c2
+
+fn fbPropagateElideBinds :
+  Int -> Int -> Array @mir.MirPatBind -> Int -> Int -> Array @mir.MirValTy -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> Bool -> Bool with { Mut }
+fn fbPropagateElideBinds scrut armTag binds i rootP ltys defs roots fieldMap changed =
+  if i < 0 || i >= @array.len binds then changed
+  else
+    let b = @array.at binds i
+    let dk = @int.toString b.local
+    let c1 =
+      if @array.len b.path == 1 && @mutableMap.getOr defs dk 0 == 1 && (not (@mutableMap.has roots dk)) &&
+        fbCanElideFieldGet ltys b.local scrut armTag (@array.at b.path 0)
+      then
+        let _ = @mutableMap.set roots dk rootP
+        let _ = @mutableMap.set fieldMap dk rootP
+        true
+      else changed
+    fbPropagateElideBinds scrut armTag binds (i + 1) rootP ltys defs roots fieldMap c1
+
+fn fbPropagateElideFixpoint :
+  Array @mir.MirStmt -> Array @mir.MirValTy -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> Int -> Unit with { Mut }
+fn fbPropagateElideFixpoint stmts ltys defs roots fieldMap fuel =
+  if fuel <= 0 then ()
+  else if fbPropagateElideLoop stmts 0 ltys defs roots fieldMap false then
+    fbPropagateElideFixpoint stmts ltys defs roots fieldMap (fuel - 1)
+  else ()
+
+fn fbAppendElidedFields : Array String -> Int -> @mir_facts.MirFnEscapeMeta -> MutableMap String Int -> MutableArray Int -> Unit with { Mut }
+fn fbAppendElidedFields keys i baseEsc escapedField out =
+  if i < 0 || i >= @array.len keys then ()
+  else
+    let k = @array.at keys i
+    let _ =
+      if not (@mutableMap.has escapedField k) then
+        let id = @str.parseIntOr k (-1)
+        if id >= 0 && not (@mir_facts.isElidedRcLocal baseEsc id) then @mutableArray.push out id else ()
+      else ()
+    fbAppendElidedFields keys (i + 1) baseEsc escapedField out
+
+fn fbAugmentFnElisions : @mir.MirFn -> MutableMap String @mir.MirFnFastMeta -> MutableMap String @mir_facts.MirFnEscapeMeta -> Unit with { Mut }
+fn fbAugmentFnElisions f fastFns escMap =
+  if not (@mutableMap.has fastFns f.symbol) || fbHasControlEffects f.body 0 then ()
+  else
+    let fm = @mutableMap.getOr fastFns f.symbol (fbDummyFastMeta f.symbol)
+    if fm.fallible then ()
+    else
+      let defs = @mutableMap.new ()
+      let _ = fbCountDefs f.body 0 defs
+      let roots = @mutableMap.new ()
+      let fieldMap = @mutableMap.new ()
+      let escapedField = @mutableMap.new ()
+      let _ = fbSeedRootsFromBorrowed fm.borrowedParam fm.invariantObjParams roots 0
+      let _ = fbPropagateElideFixpoint f.body fm.localTys defs roots fieldMap 6
+      if @mutableMap.len fieldMap == 0 then ()
+      else
+        let cand = @mutableArray.fromArray fm.invariantObjParams
+        let _ = fbCheckEscapesStmts f.body 0 f fm fm.borrowedParam fastFns escMap true cand roots fieldMap escapedField
+        let rk = @int.toString f.retLocal
+        let _ = if @mutableMap.has fieldMap rk then @mutableMap.set escapedField rk 1 else ()
+        let baseEsc = @mutableMap.getOr escMap f.symbol (@mir_facts.emptyFnEscapeMeta f.symbol)
+        let elideArr = @mutableArray.fromArray baseEsc.elideRcLocals
+        let _ = fbAppendElidedFields (@mutableMap.keys fieldMap) 0 baseEsc escapedField elideArr
+        @mutableMap.set escMap f.symbol (@mir_facts.MirFnEscapeMeta {
+          symbol = baseEsc.symbol,
+          nonEscapingParams = baseEsc.nonEscapingParams,
+          stackBoxes = baseEsc.stackBoxes,
+          elideRcLocals = @mutableArray.toArray elideArr,
+          devirtClosureCount = baseEsc.devirtClosureCount,
+          sroaBoxCount = baseEsc.sroaBoxCount
+        })
+
+fn fbAugmentLoop : Array @mir.MirFn -> Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String @mir_facts.MirFnEscapeMeta -> Unit with { Mut }
+fn fbAugmentLoop fns i fastFns escMap =
+  if i < 0 || i >= @array.len fns then ()
+  else
+    let _ = fbAugmentFnElisions (@array.at fns i) fastFns escMap
+    fbAugmentLoop fns (i + 1) fastFns escMap
+
+pub fn augmentBorrowedFieldElisions : @mir.MirProgram -> MutableMap String @mir.MirFnFastMeta -> MutableMap String @mir_facts.MirFnEscapeMeta -> Unit with { Mut }
+pub fn augmentBorrowedFieldElisions prog fastFns escMap =
+  fbAugmentLoop prog.functions 0 fastFns escMap

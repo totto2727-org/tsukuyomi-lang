@@ -3014,3 +3014,38 @@ test "single-fiber tail_call refills fuel instead of underflowing negative" {
     try std.testing.expectEqual(@as(c_int, 0), exit_rc);
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+test "tky_box_new_move_obj transfers ownership with leak-0 drop and sizeToBucket formula matches power-of-two buckets" {
+    _ = c.pthread_mutex_lock(&g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
+
+    const base = rc.tky_live_allocations();
+    const s = string.tky_str_from_cstr("moved-into-box");
+    const fields = [_]abi.TkyVal{ abi.tkyInt(77), s };
+    const hdr = rc.tky_box_new_move_obj(abi.TKY_OBJ_ADT, 1, 2, &fields);
+    try std.testing.expectEqual(@as(u64, 1), hdr.rc);
+    try std.testing.expectEqual(@as(i64, 77), rc.tky_box_get(abi.tkyObj(hdr), 0).payload.i64_val);
+    const got = rc.tky_box_get(abi.tkyObj(hdr), 1);
+    try std.testing.expect(strEqBytes(got, "moved-into-box"));
+    rc.release(got);
+    rc.tky_obj_drop_slow(hdr);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+
+    // Mirror libc_wasm32.zig:sizeToBucket (MIN_CLASS_SHIFT = 5, NUM_BUCKETS = 20).
+    const min_cap: usize = 1 << 5;
+    const calcBucket = struct {
+        fn f(size: usize) u32 {
+            if (size <= min_cap) return 0;
+            const b: u32 = @intCast((@bitSizeOf(usize) - @clz(size - 1)) - 5);
+            return if (b < 20) b else 0xFFFF_FFFF;
+        }
+    }.f;
+    try std.testing.expectEqual(@as(u32, 0), calcBucket(0));
+    try std.testing.expectEqual(@as(u32, 0), calcBucket(1));
+    try std.testing.expectEqual(@as(u32, 0), calcBucket(32));
+    try std.testing.expectEqual(@as(u32, 1), calcBucket(33));
+    try std.testing.expectEqual(@as(u32, 1), calcBucket(64));
+    try std.testing.expectEqual(@as(u32, 2), calcBucket(65));
+    try std.testing.expectEqual(@as(u32, 19), calcBucket(1 << 24));
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), calcBucket((1 << 24) + 1));
+}

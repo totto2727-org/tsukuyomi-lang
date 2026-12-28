@@ -1,0 +1,846 @@
+-- General binary-range divide-and-conquer coalescing pass (O2a).
+-- Rewrites recursive wrappers that split [lo, hi) at mid = lo + (hi - lo) / 2
+-- until hi - lo <= K and call a self-tail-recursive counted leaf loop over
+-- [lo, hi) directly into a call to the leaf loop, preserving exact iteration
+-- order, side effects, and floating-point evaluation order while unlocking
+-- strip-mining and SIMD auto-vectorization over large ranges.
+
+record RangeLeafInfo {
+  symbol : String,
+  paramCount : Int,
+  idxParam : Int,
+  hiParam : Int,
+  hasAcc : Bool,
+  accParam : Int
+}
+
+fn rcConstAt : MutableMap String Int -> Int -> (Bool, Int) with { Mut }
+fn rcConstAt consts id =
+  let k = @int.toString id
+  if @mutableMap.has consts k then (true, @mutableMap.getOr consts k 0)
+  else (false, 0)
+
+fn rcParamAt : MutableMap String Int -> Int -> Int with { Mut }
+fn rcParamAt params id =
+  @mutableMap.getOr params (@int.toString id) (-1)
+
+fn rcIsAddOp : @syntax.BinOp -> Bool
+fn rcIsAddOp op =
+  match op with
+    | @syntax.OpAdd -> true
+    | _ -> false
+
+fn rcIsSubOp : @syntax.BinOp -> Bool
+fn rcIsSubOp op =
+  match op with
+    | @syntax.OpSub -> true
+    | _ -> false
+
+fn rcIsDivOp : @syntax.BinOp -> Bool
+fn rcIsDivOp op =
+  match op with
+    | @syntax.OpDiv -> true
+    | _ -> false
+
+fn rcIsLeOp : @syntax.BinOp -> Bool
+fn rcIsLeOp op =
+  match op with
+    | @syntax.OpLe -> true
+    | _ -> false
+
+fn rcIsLtOp : @syntax.BinOp -> Bool
+fn rcIsLtOp op =
+  match op with
+    | @syntax.OpLt -> true
+    | _ -> false
+
+fn rcIsGeOp : @syntax.BinOp -> Bool
+fn rcIsGeOp op =
+  match op with
+    | @syntax.OpGe -> true
+    | _ -> false
+
+fn rcIsGtOp : @syntax.BinOp -> Bool
+fn rcIsGtOp op =
+  match op with
+    | @syntax.OpGt -> true
+    | _ -> false
+
+fn rcIsSafeDivBuiltin : String -> Bool
+fn rcIsSafeDivBuiltin name =
+  name == "int.div" || name == "int.divNonzero" || name == "int.unsafeDiv"
+
+fn rcMarkTrackedCopy : MutableMap String Int -> MutableMap String Int -> MutableMap String String -> MutableMap String String -> MutableMap String String -> Int -> Int -> Unit with { Mut }
+fn rcMarkTrackedCopy params consts diffs halfDiffs mids dst src =
+  let pk = @int.toString src
+  let dk = @int.toString dst
+  let _ = if @mutableMap.has params pk then @mutableMap.set params dk (@mutableMap.getOr params pk (-1)) else ()
+  let _ = if @mutableMap.has consts pk then @mutableMap.set consts dk (@mutableMap.getOr consts pk 0) else ()
+  let _ = if @mutableMap.has diffs pk then @mutableMap.set diffs dk (@mutableMap.getOr diffs pk "") else ()
+  let _ = if @mutableMap.has halfDiffs pk then @mutableMap.set halfDiffs dk (@mutableMap.getOr halfDiffs pk "") else ()
+  if @mutableMap.has mids pk then @mutableMap.set mids dk (@mutableMap.getOr mids pk "") else ()
+
+fn rcRecordBin :
+  MutableMap String Int -> MutableMap String Int -> MutableMap String String ->
+  MutableMap String String -> MutableMap String String -> MutableMap String Int ->
+  Int -> @syntax.BinOp -> Int -> Int -> Unit with { Mut }
+fn rcRecordBin params consts diffs halfDiffs mids incs dst op lhs rhs =
+  let dk = @int.toString dst
+  let lp = rcParamAt params lhs
+  let rp = rcParamAt params rhs
+  let (lIsC, lC) = rcConstAt consts lhs
+  let (rIsC, rC) = rcConstAt consts rhs
+  if rcIsSubOp op && lp >= 0 && rp >= 0 && lp != rp then
+    @mutableMap.set diffs dk (@int.toString lp ++ ":" ++ @int.toString rp)
+  else if rcIsDivOp op && rIsC && rC == 2 then
+    let diffS = @mutableMap.getOr diffs (@int.toString lhs) ""
+    if @str.len diffS > 0 then @mutableMap.set halfDiffs dk diffS else ()
+  else if rcIsAddOp op then
+    let _ =
+      if lp >= 0 && rIsC && rC == 1 then @mutableMap.set incs dk lp
+      else if rp >= 0 && lIsC && lC == 1 then @mutableMap.set incs dk rp
+      else ()
+    let rHalf = @mutableMap.getOr halfDiffs (@int.toString rhs) ""
+    let lHalf = @mutableMap.getOr halfDiffs (@int.toString lhs) ""
+    if lp >= 0 && @str.len rHalf > 0 then
+      let ps = @str.split rHalf ":"
+      if @array.len ps == 2 && @array.at ps 1 == @int.toString lp then
+        @mutableMap.set mids dk (@int.toString lp ++ ":" ++ @array.at ps 0)
+      else ()
+    else if rp >= 0 && @str.len lHalf > 0 then
+      let ps = @str.split lHalf ":"
+      if @array.len ps == 2 && @array.at ps 1 == @int.toString rp then
+        @mutableMap.set mids dk (@int.toString rp ++ ":" ++ @array.at ps 0)
+      else ()
+    else ()
+  else ()
+
+fn rcScanPreamble :
+  Array @mir.MirStmt -> Int -> Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String String ->
+  MutableMap String String -> MutableMap String String -> MutableMap String Int ->
+  MutableMap String String -> MutableMap String String -> Int with { Mut }
+fn rcScanPreamble stmts i n params consts diffs halfDiffs mids incs geCmp diffLe =
+  if i < 0 || i >= n || i >= @array.len stmts then (-1)
+  else
+    let s = @array.at stmts i
+    match s with
+      | @mir.MIf _ _ _ _ _ _ -> i
+      | @mir.MSafepoint -> rcScanPreamble stmts (i + 1) n params consts diffs halfDiffs mids incs geCmp diffLe
+      | @mir.MRelease _ -> rcScanPreamble stmts (i + 1) n params consts diffs halfDiffs mids incs geCmp diffLe
+      | @mir.MConstInt dst v ->
+        let _ = @mutableMap.set consts (@int.toString dst) v
+        rcScanPreamble stmts (i + 1) n params consts diffs halfDiffs mids incs geCmp diffLe
+      | @mir.MConstUnit _ -> rcScanPreamble stmts (i + 1) n params consts diffs halfDiffs mids incs geCmp diffLe
+      | @mir.MAssignCopy dst place ->
+        let _ =
+          match place with
+            | @mir.PParam p -> @mutableMap.set params (@int.toString dst) p
+            | @mir.PLocal src -> rcMarkTrackedCopy params consts diffs halfDiffs mids dst src
+            | _ -> ()
+        rcScanPreamble stmts (i + 1) n params consts diffs halfDiffs mids incs geCmp diffLe
+      | @mir.MBinary dst op lhs rhs ->
+        let _ = rcRecordBin params consts diffs halfDiffs mids incs dst op lhs rhs
+        let _ = rcRecordCmp params consts diffs dst op lhs rhs geCmp diffLe
+        rcScanPreamble stmts (i + 1) n params consts diffs halfDiffs mids incs geCmp diffLe
+      | @mir.MBinarySafe dst op lhs rhs ->
+        let _ = rcRecordBin params consts diffs halfDiffs mids incs dst op lhs rhs
+        let _ = rcRecordCmp params consts diffs dst op lhs rhs geCmp diffLe
+        rcScanPreamble stmts (i + 1) n params consts diffs halfDiffs mids incs geCmp diffLe
+      | @mir.MCallBuiltin dst name args _ ->
+        if rcIsSafeDivBuiltin name && @array.len args == 2 then
+          let _ = rcRecordBin params consts diffs halfDiffs mids incs dst @syntax.OpDiv (@array.at args 0) (@array.at args 1)
+          rcScanPreamble stmts (i + 1) n params consts diffs halfDiffs mids incs geCmp diffLe
+        else (-1)
+      | _ -> (-1)
+
+fn rcRecordCmp :
+  MutableMap String Int -> MutableMap String Int -> MutableMap String String ->
+  Int -> @syntax.BinOp -> Int -> Int -> MutableMap String String -> MutableMap String String -> Unit with { Mut }
+fn rcRecordCmp params consts diffs dst op lhs rhs geCmp diffLe =
+  let dk = @int.toString dst
+  let lp = rcParamAt params lhs
+  let rp = rcParamAt params rhs
+  let (lIsC, lC) = rcConstAt consts lhs
+  let (rIsC, rC) = rcConstAt consts rhs
+  if rcIsGeOp op && lp >= 0 && rp >= 0 && lp != rp then
+    @mutableMap.set geCmp dk (@int.toString lp ++ ":" ++ @int.toString rp ++ ":ge")
+  else if rcIsLeOp op && lp >= 0 && rp >= 0 && lp != rp then
+    @mutableMap.set geCmp dk (@int.toString rp ++ ":" ++ @int.toString lp ++ ":ge")
+  else if rcIsLtOp op && lp >= 0 && rp >= 0 && lp != rp then
+    @mutableMap.set geCmp dk (@int.toString lp ++ ":" ++ @int.toString rp ++ ":lt")
+  else if rcIsGtOp op && lp >= 0 && rp >= 0 && lp != rp then
+    @mutableMap.set geCmp dk (@int.toString rp ++ ":" ++ @int.toString lp ++ ":lt")
+  else if rcIsLeOp op && rIsC && rC >= 1 then
+    let ds = @mutableMap.getOr diffs (@int.toString lhs) ""
+    if @str.len ds > 0 then @mutableMap.set diffLe dk (ds ++ ":" ++ @int.toString rC) else ()
+  else if rcIsLtOp op && rIsC && rC >= 2 then
+    let ds = @mutableMap.getOr diffs (@int.toString lhs) ""
+    if @str.len ds > 0 then @mutableMap.set diffLe dk (ds ++ ":" ++ @int.toString (rC - 1)) else ()
+  else if rcIsGeOp op && lIsC && lC >= 1 then
+    let ds = @mutableMap.getOr diffs (@int.toString rhs) ""
+    if @str.len ds > 0 then @mutableMap.set diffLe dk (ds ++ ":" ++ @int.toString lC) else ()
+  else if rcIsGtOp op && lIsC && lC >= 2 then
+    let ds = @mutableMap.getOr diffs (@int.toString rhs) ""
+    if @str.len ds > 0 then @mutableMap.set diffLe dk (ds ++ ":" ++ @int.toString (lC - 1)) else ()
+  else ()
+
+fn rcAllTrailingTrivial : Array @mir.MirStmt -> Int -> Int -> Int -> Int -> (Bool, Int)
+fn rcAllTrailingTrivial stmts i n curRet defRet =
+  if i < 0 || i >= n || i >= @array.len stmts then (true, curRet)
+  else
+    let s = @array.at stmts i
+    match s with
+      | @mir.MSafepoint -> rcAllTrailingTrivial stmts (i + 1) n curRet defRet
+      | @mir.MRelease _ -> rcAllTrailingTrivial stmts (i + 1) n curRet defRet
+      | @mir.MConstUnit _ -> rcAllTrailingTrivial stmts (i + 1) n curRet defRet
+      | @mir.MAssignCopy dst place ->
+        match place with
+          | @mir.PLocal src ->
+            let nextRet = if dst == curRet then src else curRet
+            rcAllTrailingTrivial stmts (i + 1) n nextRet defRet
+          | _ -> (false, defRet)
+      | _ -> (false, defRet)
+
+fn rcFollowCopyBack : Array @mir.MirStmt -> Int -> Int -> Int
+fn rcFollowCopyBack stmts i target =
+  if i < 0 || i >= @array.len stmts then target
+  else
+    match @array.at stmts i with
+      | @mir.MAssignCopy dst place ->
+        if dst == target then
+          match place with
+            | @mir.PLocal src -> rcFollowCopyBack stmts (i - 1) src
+            | _ -> target
+        else rcFollowCopyBack stmts (i - 1) target
+      | _ -> rcFollowCopyBack stmts (i - 1) target
+
+fn rcCheckNoForbiddenStmts : Array @mir.MirStmt -> Int -> Int -> Bool
+fn rcCheckNoForbiddenStmts stmts i n =
+  if i < 0 || i >= n || i >= @array.len stmts then true
+  else
+    let ok =
+      match @array.at stmts i with
+        | @mir.MRaise _ -> false
+        | @mir.MCatch _ _ _ _ _ -> false
+        | @mir.MWithLayerEnv _ _ _ _ -> false
+        | @mir.MStripMinedLoop _ _ _ _ _ _ -> false
+        | @mir.MIf _ tb eb _ _ _ ->
+          rcCheckNoForbiddenStmts tb 0 (@array.len tb) && rcCheckNoForbiddenStmts eb 0 (@array.len eb)
+        | @mir.MMatch _ arms _ -> rcCheckNoForbiddenArms arms 0 (@array.len arms)
+        | _ -> true
+    if ok then rcCheckNoForbiddenStmts stmts (i + 1) n else false
+
+fn rcCheckNoForbiddenArms : Array @mir.MirMatchArm -> Int -> Int -> Bool
+fn rcCheckNoForbiddenArms arms i n =
+  if i < 0 || i >= n || i >= @array.len arms then true
+  else
+    let b = (@array.at arms i).body
+    if rcCheckNoForbiddenStmts b 0 (@array.len b) then rcCheckNoForbiddenArms arms (i + 1) n else false
+
+fn rcStmtUsesAny : @mir.MirStmt -> MutableMap String Int -> Bool with { Mut }
+fn rcStmtUsesAny s bad =
+  match s with
+    | @mir.MAssignCopy _ place ->
+      match place with
+        | @mir.PLocal id -> @mutableMap.has bad (@int.toString id)
+        | _ -> false
+    | @mir.MUnary _ _ x -> @mutableMap.has bad (@int.toString x)
+    | @mir.MBinary _ _ a b -> @mutableMap.has bad (@int.toString a) || @mutableMap.has bad (@int.toString b)
+    | @mir.MBinarySafe _ _ a b -> @mutableMap.has bad (@int.toString a) || @mutableMap.has bad (@int.toString b)
+    | @mir.MNumUnary _ _ _ x -> @mutableMap.has bad (@int.toString x)
+    | @mir.MNumBinary _ _ _ a b -> @mutableMap.has bad (@int.toString a) || @mutableMap.has bad (@int.toString b)
+    | @mir.MNumCast _ _ _ x -> @mutableMap.has bad (@int.toString x)
+    | @mir.MMakeBox _ _ _ fs -> rcAnyInBad fs bad 0
+    | @mir.MBoxGet _ x _ -> @mutableMap.has bad (@int.toString x)
+    | @mir.MBoxTag _ x -> @mutableMap.has bad (@int.toString x)
+    | @mir.MMakeArray _ _ fs -> rcAnyInBad fs bad 0
+    | @mir.MMakeClosure _ _ cs -> rcAnyInBad cs bad 0
+    | @mir.MCallDirect _ _ args _ -> rcAnyInBad args bad 0
+    | @mir.MCallClosure _ fnL args _ -> @mutableMap.has bad (@int.toString fnL) || rcAnyInBad args bad 0
+    | @mir.MCallBuiltin _ _ args _ -> rcAnyInBad args bad 0
+    | @mir.MCallBuiltinUnchecked _ _ args _ -> rcAnyInBad args bad 0
+    | @mir.MCallForeign _ _ args _ -> rcAnyForeignInBad args bad 0
+    | @mir.MCallForeignTs _ _ args _ _ -> rcAnyForeignInBad args bad 0
+    | @mir.MCallForeignSwift _ _ args _ _ -> rcAnyForeignInBad args bad 0
+    | @mir.MCallForeignKotlin _ _ args _ _ -> rcAnyForeignInBad args bad 0
+    | @mir.MCallForeignWasm _ _ args _ -> rcAnyForeignInBad args bad 0
+    | @mir.MIf cond tb eb _ tv ev ->
+      @mutableMap.has bad (@int.toString cond) || @mutableMap.has bad (@int.toString tv) ||
+        @mutableMap.has bad (@int.toString ev) || rcStmtsUseBad tb 0 (@array.len tb) bad ||
+        rcStmtsUseBad eb 0 (@array.len eb) bad
+    | @mir.MMatch scrut arms _ ->
+      @mutableMap.has bad (@int.toString scrut) || rcArmsUseBad arms 0 (@array.len arms) bad
+    | _ -> false
+
+fn rcAnyInBad : Array Int -> MutableMap String Int -> Int -> Bool with { Mut }
+fn rcAnyInBad xs bad i =
+  if i < 0 || i >= @array.len xs then false
+  else if @mutableMap.has bad (@int.toString (@array.at xs i)) then true
+  else rcAnyInBad xs bad (i + 1)
+
+fn rcAnyForeignInBad : Array @mir.MirForeignArg -> MutableMap String Int -> Int -> Bool with { Mut }
+fn rcAnyForeignInBad xs bad i =
+  if i < 0 || i >= @array.len xs then false
+  else if @mutableMap.has bad (@int.toString (@array.at xs i).local) then true
+  else rcAnyForeignInBad xs bad (i + 1)
+
+fn rcStmtsUseBad : Array @mir.MirStmt -> Int -> Int -> MutableMap String Int -> Bool with { Mut }
+fn rcStmtsUseBad stmts i n bad =
+  if i < 0 || i >= n || i >= @array.len stmts then false
+  else if rcStmtUsesAny (@array.at stmts i) bad then true
+  else rcStmtsUseBad stmts (i + 1) n bad
+
+fn rcArmsUseBad : Array @mir.MirMatchArm -> Int -> Int -> MutableMap String Int -> Bool with { Mut }
+fn rcArmsUseBad arms i n bad =
+  if i < 0 || i >= n || i >= @array.len arms then false
+  else
+    let a = @array.at arms i
+    if @mutableMap.has bad (@int.toString a.resultVal) || rcStmtsUseBad a.body 0 (@array.len a.body) bad then true
+    else rcArmsUseBad arms (i + 1) n bad
+
+fn rcCollectHiLocals : Array @mir.MirStmt -> Int -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn rcCollectHiLocals stmts i n hiParam out =
+  if i < 0 || i >= n || i >= @array.len stmts then ()
+  else
+    let s = @array.at stmts i
+    let _ =
+      match s with
+        | @mir.MAssignCopy dst place ->
+          match place with
+            | @mir.PParam p -> if p == hiParam then @mutableMap.set out (@int.toString dst) 1 else ()
+            | @mir.PLocal src -> if @mutableMap.has out (@int.toString src) then @mutableMap.set out (@int.toString dst) 1 else ()
+            | _ -> ()
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = rcCollectHiLocals tb 0 (@array.len tb) hiParam out
+          rcCollectHiLocals eb 0 (@array.len eb) hiParam out
+        | @mir.MMatch _ arms _ -> rcCollectHiLocalsArms arms 0 (@array.len arms) hiParam out
+        | _ -> ()
+    rcCollectHiLocals stmts (i + 1) n hiParam out
+
+fn rcCollectHiLocalsArms : Array @mir.MirMatchArm -> Int -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn rcCollectHiLocalsArms arms i n hiParam out =
+  if i < 0 || i >= n || i >= @array.len arms then ()
+  else
+    let b = (@array.at arms i).body
+    let _ = rcCollectHiLocals b 0 (@array.len b) hiParam out
+    rcCollectHiLocalsArms arms (i + 1) n hiParam out
+
+fn rcCheckOnlyAllowedHiUses : Array @mir.MirStmt -> Int -> Int -> MutableMap String Int -> Int -> Int -> Int -> Bool with { Mut }
+fn rcCheckOnlyAllowedHiUses stmts i n hiLocals skipCmpIdx tailCallIdx hiParam =
+  if i < 0 || i >= n || i >= @array.len stmts then true
+  else
+    let ok =
+      if i == skipCmpIdx then true
+      else
+        match @array.at stmts i with
+          | @mir.MAssignCopy _ place ->
+            match place with
+              | @mir.PLocal _ -> true
+              | _ -> true
+          | @mir.MRelease _ -> true
+          | @mir.MCallDirect _ _ args _ ->
+            if i == tailCallIdx then rcArgsNoHiExcept args 0 hiParam hiLocals
+            else not (rcAnyInBad args hiLocals 0)
+          | _ -> not (rcStmtUsesAny (@array.at stmts i) hiLocals)
+    if ok then rcCheckOnlyAllowedHiUses stmts (i + 1) n hiLocals skipCmpIdx tailCallIdx hiParam
+    else false
+
+fn rcArgsNoHiExcept : Array Int -> Int -> Int -> MutableMap String Int -> Bool with { Mut }
+fn rcArgsNoHiExcept args i hiParam hiLocals =
+  if i < 0 || i >= @array.len args then true
+  else if i == hiParam then rcArgsNoHiExcept args (i + 1) hiParam hiLocals
+  else if @mutableMap.has hiLocals (@int.toString (@array.at args i)) then false
+  else rcArgsNoHiExcept args (i + 1) hiParam hiLocals
+
+fn rcFindTailCallIdx : Array @mir.MirStmt -> Int -> Int -> String -> (Int, Int)
+fn rcFindTailCallIdx stmts i target sym =
+  if i < 0 || i >= @array.len stmts then (-1, target)
+  else
+    match @array.at stmts i with
+      | @mir.MRelease _ -> rcFindTailCallIdx stmts (i - 1) target sym
+      | @mir.MSafepoint -> rcFindTailCallIdx stmts (i - 1) target sym
+      | @mir.MAssignCopy dst place ->
+        match place with
+          | @mir.PLocal src ->
+            if dst == target then rcFindTailCallIdx stmts (i - 1) src sym
+            else rcFindTailCallIdx stmts (i - 1) target sym
+          | _ -> (-1, target)
+      | @mir.MCallDirect dst s _ envVar ->
+        if dst == target && s == sym && @str.len envVar == 0 then (i, target) else (-1, target)
+      | _ -> (-1, target)
+
+fn rcFindHiCmpIdx : Array @mir.MirStmt -> Int -> Int -> Int -> Int
+fn rcFindHiCmpIdx stmts i stop condLocal =
+  if i < 0 || i >= stop || i >= @array.len stmts then (-1)
+  else
+    match @array.at stmts i with
+      | @mir.MBinary dst _ _ _ -> if dst == condLocal then i else rcFindHiCmpIdx stmts (i + 1) stop condLocal
+      | @mir.MBinarySafe dst _ _ _ -> if dst == condLocal then i else rcFindHiCmpIdx stmts (i + 1) stop condLocal
+      | _ -> rcFindHiCmpIdx stmts (i + 1) stop condLocal
+
+fn rcTrackLocalCopies : Array @mir.MirStmt -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn rcTrackLocalCopies stmts i n params consts incs =
+  if i < 0 || i >= n || i >= @array.len stmts then ()
+  else
+    let _ =
+      match @array.at stmts i with
+        | @mir.MConstInt dst v -> @mutableMap.set consts (@int.toString dst) v
+        | @mir.MAssignCopy dst place ->
+          match place with
+            | @mir.PParam p -> @mutableMap.set params (@int.toString dst) p
+            | @mir.PLocal src ->
+              let sk = @int.toString src
+              let dk = @int.toString dst
+              let _ = if @mutableMap.has params sk then @mutableMap.set params dk (@mutableMap.getOr params sk (-1)) else ()
+              let _ = if @mutableMap.has consts sk then @mutableMap.set consts dk (@mutableMap.getOr consts sk 0) else ()
+              if @mutableMap.has incs sk then @mutableMap.set incs dk (@mutableMap.getOr incs sk (-1)) else ()
+            | _ -> ()
+        | @mir.MBinary dst op lhs rhs ->
+          if rcIsAddOp op then
+            let lp = rcParamAt params lhs
+            let rp = rcParamAt params rhs
+            let (lC, lv) = rcConstAt consts lhs
+            let (rC, rv) = rcConstAt consts rhs
+            if lp >= 0 && rC && rv == 1 then @mutableMap.set incs (@int.toString dst) lp
+            else if rp >= 0 && lC && lv == 1 then @mutableMap.set incs (@int.toString dst) rp
+            else ()
+          else ()
+        | @mir.MBinarySafe dst op lhs rhs ->
+          if rcIsAddOp op then
+            let lp = rcParamAt params lhs
+            let rp = rcParamAt params rhs
+            let (lC, lv) = rcConstAt consts lhs
+            let (rC, rv) = rcConstAt consts rhs
+            if lp >= 0 && rC && rv == 1 then @mutableMap.set incs (@int.toString dst) lp
+            else if rp >= 0 && lC && lv == 1 then @mutableMap.set incs (@int.toString dst) rp
+            else ()
+          else ()
+        | _ -> ()
+    rcTrackLocalCopies stmts (i + 1) n params consts incs
+
+fn rcCheckLeafTailArgs : Array Int -> Int -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> (Bool, Bool, Int) with { Mut }
+fn rcCheckLeafTailArgs args i idxP hiP params incs =
+  rcCheckLeafTailArgsLoop args i idxP hiP params incs false (-1)
+
+fn rcCheckLeafTailArgsLoop : Array Int -> Int -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> Bool -> Int -> (Bool, Bool, Int) with { Mut }
+fn rcCheckLeafTailArgsLoop args i idxP hiP params incs hasAcc accP =
+  if i < 0 || i >= @array.len args then (true, hasAcc, accP)
+  else
+    let aid = @array.at args i
+    if i == idxP then
+      if @mutableMap.getOr incs (@int.toString aid) (-1) == idxP then
+        rcCheckLeafTailArgsLoop args (i + 1) idxP hiP params incs hasAcc accP
+      else (false, false, -1)
+    else if i == hiP then
+      if rcParamAt params aid == hiP then
+        rcCheckLeafTailArgsLoop args (i + 1) idxP hiP params incs hasAcc accP
+      else (false, false, -1)
+    else if rcParamAt params aid == i then
+      rcCheckLeafTailArgsLoop args (i + 1) idxP hiP params incs hasAcc accP
+    else if not hasAcc then
+      rcCheckLeafTailArgsLoop args (i + 1) idxP hiP params incs true i
+    else (false, false, -1)
+
+fn rcIsUnitBaseBody : Array @mir.MirStmt -> Int -> Int -> Int -> MutableMap String Int -> Bool with { Mut }
+fn rcIsUnitBaseBody stmts i n retLocal unitLocals =
+  if i < 0 || i >= n || i >= @array.len stmts then true
+  else
+    match @array.at stmts i with
+      | @mir.MSafepoint -> rcIsUnitBaseBody stmts (i + 1) n retLocal unitLocals
+      | @mir.MRelease _ -> rcIsUnitBaseBody stmts (i + 1) n retLocal unitLocals
+      | @mir.MConstUnit dst ->
+        let _ = @mutableMap.set unitLocals (@int.toString dst) 1
+        rcIsUnitBaseBody stmts (i + 1) n retLocal unitLocals
+      | @mir.MAssignCopy dst (@mir.PLocal src) ->
+        if @mutableMap.has unitLocals (@int.toString src) then
+          let _ = @mutableMap.set unitLocals (@int.toString dst) 1
+          rcIsUnitBaseBody stmts (i + 1) n retLocal unitLocals
+        else false
+      | _ -> false
+
+fn rcAnalyzeLeafFn : @mir.MirFn -> MutableMap String @mir.MirFnFastMeta -> Option RangeLeafInfo with { Mut }
+fn rcAnalyzeLeafFn f fastFns =
+  if f.paramCount < 2 || not (rcCheckNoForbiddenStmts f.body 0 (@array.len f.body)) then None
+  else if @mutableMap.has fastFns f.symbol && (@mutableMap.getOr fastFns f.symbol (@mir.MirFnFastMeta {
+    fallible = true, needsCtx = true, symbol = f.symbol, paramTys = [], retTy = @mir.MvVal,
+    localTys = [], invariantObjParams = [], borrowedParam = []
+  })).fallible then None
+  else
+    let params = @mutableMap.new ()
+    let consts = @mutableMap.new ()
+    let diffs = @mutableMap.new ()
+    let halfDiffs = @mutableMap.new ()
+    let mids = @mutableMap.new ()
+    let incs = @mutableMap.new ()
+    let geCmp = @mutableMap.new ()
+    let diffLe = @mutableMap.new ()
+    let ifIdx = rcScanPreamble f.body 0 (@array.len f.body) params consts diffs halfDiffs mids incs geCmp diffLe
+    if ifIdx < 0 || ifIdx >= @array.len f.body then None
+    else
+      let (tailOk, effRet) = rcAllTrailingTrivial f.body (ifIdx + 1) (@array.len f.body) f.retLocal f.retLocal
+      if not tailOk then None
+      else
+        match @array.at f.body ifIdx with
+          | @mir.MIf cond tb eb dst tv ev ->
+            if dst != effRet then None
+            else
+              let gs = @mutableMap.getOr geCmp (@int.toString cond) ""
+              let parts = if @str.len gs > 0 then @str.split gs ":" else []
+              if @array.len parts != 3 then None
+              else
+                let idxP = @str.parseIntOr (@array.at parts 0) (-1)
+                let hiP = @str.parseIntOr (@array.at parts 1) (-1)
+                let isGe = @array.at parts 2 == "ge"
+                if idxP < 0 || hiP < 0 || idxP == hiP then None
+                else
+                  let baseBody = if isGe then tb else eb
+                  let baseRet = if isGe then tv else ev
+                  let stepBody = if isGe then eb else tb
+                  let stepRet = if isGe then ev else tv
+                  let (tcIdx, tcRet) = rcFindTailCallIdx stepBody (@array.len stepBody - 1) stepRet f.symbol
+                  if tcIdx < 0 || tcIdx >= @array.len stepBody then None
+                  else
+                    let _ = tcRet
+                    let hiLocals = @mutableMap.new ()
+                    let _ = rcCollectHiLocals f.body 0 (@array.len f.body) hiP hiLocals
+                    let cmpIdx = rcFindHiCmpIdx f.body 0 ifIdx cond
+                    let hiOkPre = cmpIdx >= 0 && rcCheckOnlyAllowedHiUses f.body 0 ifIdx hiLocals cmpIdx (-1) hiP
+                    let hiOkBase = not (rcStmtsUseBad baseBody 0 (@array.len baseBody) hiLocals) && not (@mutableMap.has hiLocals (@int.toString baseRet))
+                    let hiOkStep = rcCheckOnlyAllowedHiUses stepBody 0 (@array.len stepBody) hiLocals (-1) tcIdx hiP
+                    if not (hiOkPre && hiOkBase && hiOkStep) then None
+                    else if tcIdx < 0 || tcIdx >= @array.len stepBody then None
+                    else
+                      let _ = rcTrackLocalCopies stepBody 0 tcIdx params consts incs
+                      match @array.at stepBody tcIdx with
+                        | @mir.MCallDirect _ _ args _ ->
+                          if @array.len args != f.paramCount then None
+                          else
+                            let (argsOk, hasAcc, accP) = rcCheckLeafTailArgs args 0 idxP hiP params incs
+                            if not argsOk then None
+                            else if hasAcc then
+                              let _ = rcTrackLocalCopies baseBody 0 (@array.len baseBody) params consts incs
+                              let baseResolved = rcFollowCopyBack baseBody (@array.len baseBody - 1) baseRet
+                              if rcParamAt params baseResolved == accP then
+                                Some (RangeLeafInfo { symbol = f.symbol, paramCount = f.paramCount, idxParam = idxP, hiParam = hiP, hasAcc = true, accParam = accP })
+                              else None
+                            else if rcIsUnitBaseBody baseBody 0 (@array.len baseBody) baseRet (@mutableMap.new ()) then
+                              Some (RangeLeafInfo { symbol = f.symbol, paramCount = f.paramCount, idxParam = idxP, hiParam = hiP, hasAcc = false, accParam = -1 })
+                            else None
+                        | _ -> None
+          | _ -> None
+
+fn rcCheckIdentityArgs : Array Int -> Int -> Int -> Int -> Int -> MutableMap String Int -> Bool with { Mut }
+fn rcCheckIdentityArgs args i loP hiP accP params =
+  if i < 0 || i >= @array.len args then true
+  else
+    let _ = loP
+    let _ = hiP
+    let _ = accP
+    if rcParamAt params (@array.at args i) == i then
+      rcCheckIdentityArgs args (i + 1) loP hiP accP params
+    else false
+
+fn rcCheckSplitCall1Args : Array Int -> Int -> Int -> Int -> MutableMap String Int -> MutableMap String String -> Bool with { Mut }
+fn rcCheckSplitCall1Args args i loP hiP params mids =
+  if i < 0 || i >= @array.len args then true
+  else
+    let aid = @array.at args i
+    let ok =
+      if i == hiP then @mutableMap.getOr mids (@int.toString aid) "" == (@int.toString loP ++ ":" ++ @int.toString hiP)
+      else rcParamAt params aid == i
+    if ok then rcCheckSplitCall1Args args (i + 1) loP hiP params mids else false
+
+fn rcCheckSplitCall2Args : Array Int -> Int -> Int -> Int -> Bool -> Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String String -> Bool with { Mut }
+fn rcCheckSplitCall2Args args i loP hiP hasAcc accP c1Copies params mids =
+  if i < 0 || i >= @array.len args then true
+  else
+    let aid = @array.at args i
+    let ok =
+      if i == loP then @mutableMap.getOr mids (@int.toString aid) "" == (@int.toString loP ++ ":" ++ @int.toString hiP)
+      else if hasAcc && i == accP then @mutableMap.has c1Copies (@int.toString aid)
+      else rcParamAt params aid == i
+    if ok then rcCheckSplitCall2Args args (i + 1) loP hiP hasAcc accP c1Copies params mids else false
+
+fn rcCollectCopiesAndMids :
+  Array @mir.MirStmt -> Int -> Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String String ->
+  MutableMap String String -> MutableMap String String -> MutableMap String Int ->
+  MutableMap String String -> MutableMap String String -> MutableMap String Int -> Unit with { Mut }
+fn rcCollectCopiesAndMids stmts i n params consts diffs halfDiffs mids incs geCmp diffLe c1Copies =
+  if i < 0 || i >= n || i >= @array.len stmts then ()
+  else
+    let _ =
+      match @array.at stmts i with
+        | @mir.MConstInt dst v -> @mutableMap.set consts (@int.toString dst) v
+        | @mir.MAssignCopy dst place ->
+          match place with
+            | @mir.PParam p -> @mutableMap.set params (@int.toString dst) p
+            | @mir.PLocal src ->
+              let _ = rcMarkTrackedCopy params consts diffs halfDiffs mids dst src
+              if @mutableMap.has c1Copies (@int.toString src) then
+                @mutableMap.set c1Copies (@int.toString dst) 1
+              else ()
+            | _ -> ()
+        | @mir.MBinary dst op lhs rhs ->
+          let _ = rcRecordBin params consts diffs halfDiffs mids incs dst op lhs rhs
+          rcRecordCmp params consts diffs dst op lhs rhs geCmp diffLe
+        | @mir.MBinarySafe dst op lhs rhs ->
+          let _ = rcRecordBin params consts diffs halfDiffs mids incs dst op lhs rhs
+          rcRecordCmp params consts diffs dst op lhs rhs geCmp diffLe
+        | @mir.MCallBuiltin dst name args _ ->
+          if rcIsSafeDivBuiltin name && @array.len args == 2 then
+            rcRecordBin params consts diffs halfDiffs mids incs dst @syntax.OpDiv (@array.at args 0) (@array.at args 1)
+          else ()
+        | _ -> ()
+    rcCollectCopiesAndMids stmts (i + 1) n params consts diffs halfDiffs mids incs geCmp diffLe c1Copies
+
+fn rcLocalIsUnitConst : Array @mir.MirStmt -> Int -> Int -> Int -> Bool with { Mut }
+fn rcLocalIsUnitConst stmts i n target =
+  let ul = @mutableMap.new ()
+  let _ = rcCollectUnitLocals stmts i n ul
+  @mutableMap.has ul (@int.toString target)
+
+fn rcCollectUnitLocals : Array @mir.MirStmt -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn rcCollectUnitLocals stmts i n out =
+  if i < 0 || i >= n || i >= @array.len stmts then ()
+  else
+    let _ =
+      match @array.at stmts i with
+        | @mir.MConstUnit dst -> @mutableMap.set out (@int.toString dst) 1
+        | @mir.MAssignCopy dst (@mir.PLocal src) ->
+          if @mutableMap.has out (@int.toString src) then @mutableMap.set out (@int.toString dst) 1 else ()
+        | _ -> ()
+    rcCollectUnitLocals stmts (i + 1) n out
+
+fn rcFindTwoCalls : Array @mir.MirStmt -> Int -> Int -> String -> (Bool, Int, Int)
+fn rcFindTwoCalls stmts i n selfSym =
+  rcFindTwoCallsLoop stmts i n selfSym (-1) (-1)
+
+fn rcFindTwoCallsLoop : Array @mir.MirStmt -> Int -> Int -> String -> Int -> Int -> (Bool, Int, Int)
+fn rcFindTwoCallsLoop stmts i n selfSym c1 c2 =
+  if i < 0 || i >= n || i >= @array.len stmts then (c1 >= 0 && c2 >= 0, c1, c2)
+  else
+    match @array.at stmts i with
+      | @mir.MCallDirect _ sym _ envVar ->
+        if sym != selfSym || @str.len envVar > 0 then (false, -1, -1)
+        else if c1 < 0 then rcFindTwoCallsLoop stmts (i + 1) n selfSym i c2
+        else if c2 < 0 then rcFindTwoCallsLoop stmts (i + 1) n selfSym c1 i
+        else (false, -1, -1)
+      | @mir.MSafepoint -> rcFindTwoCallsLoop stmts (i + 1) n selfSym c1 c2
+      | @mir.MRelease _ -> rcFindTwoCallsLoop stmts (i + 1) n selfSym c1 c2
+      | @mir.MConstInt _ _ -> rcFindTwoCallsLoop stmts (i + 1) n selfSym c1 c2
+      | @mir.MConstUnit _ -> rcFindTwoCallsLoop stmts (i + 1) n selfSym c1 c2
+      | @mir.MAssignCopy _ _ -> rcFindTwoCallsLoop stmts (i + 1) n selfSym c1 c2
+      | @mir.MBinary _ op _ _ ->
+        if rcIsSubOp op || rcIsAddOp op || rcIsDivOp op then rcFindTwoCallsLoop stmts (i + 1) n selfSym c1 c2
+        else (false, -1, -1)
+      | @mir.MBinarySafe _ op _ _ ->
+        if rcIsSubOp op || rcIsAddOp op || rcIsDivOp op then rcFindTwoCallsLoop stmts (i + 1) n selfSym c1 c2
+        else (false, -1, -1)
+      | @mir.MCallBuiltin _ name args _ ->
+        if rcIsSafeDivBuiltin name && @array.len args == 2 then rcFindTwoCallsLoop stmts (i + 1) n selfSym c1 c2
+        else (false, -1, -1)
+      | _ -> (false, -1, -1)
+
+fn rcTryMatchWrapper : @mir.MirFn -> MutableMap String RangeLeafInfo -> MutableMap String @mir.MirFnFastMeta -> Option RangeLeafInfo with { Mut }
+fn rcTryMatchWrapper f leafMap fastFns =
+  if f.paramCount < 2 || not (rcCheckNoForbiddenStmts f.body 0 (@array.len f.body)) then None
+  else if @mutableMap.has fastFns f.symbol && (@mutableMap.getOr fastFns f.symbol (@mir.MirFnFastMeta {
+    fallible = true, needsCtx = true, symbol = f.symbol, paramTys = [], retTy = @mir.MvVal,
+    localTys = [], invariantObjParams = [], borrowedParam = []
+  })).fallible then None
+  else
+    let params = @mutableMap.new ()
+    let consts = @mutableMap.new ()
+    let diffs = @mutableMap.new ()
+    let halfDiffs = @mutableMap.new ()
+    let mids = @mutableMap.new ()
+    let incs = @mutableMap.new ()
+    let geCmp = @mutableMap.new ()
+    let diffLe = @mutableMap.new ()
+    let ifIdx = rcScanPreamble f.body 0 (@array.len f.body) params consts diffs halfDiffs mids incs geCmp diffLe
+    if ifIdx < 0 || ifIdx >= @array.len f.body then None
+    else
+      let (tailOk, effRet) = rcAllTrailingTrivial f.body (ifIdx + 1) (@array.len f.body) f.retLocal f.retLocal
+      if not tailOk then None
+      else
+        match @array.at f.body ifIdx with
+          | @mir.MIf cond tb eb dst tv ev ->
+            if dst != effRet then None
+            else
+              let ds = @mutableMap.getOr diffLe (@int.toString cond) ""
+              let parts = if @str.len ds > 0 then @str.split ds ":" else []
+              if @array.len parts != 3 then None
+              else
+                let hiP = @str.parseIntOr (@array.at parts 0) (-1)
+                let loP = @str.parseIntOr (@array.at parts 1) (-1)
+                if hiP < 0 || loP < 0 || hiP == loP then None
+                else
+                  let (tcIdx, tcRet) = rcFindSingleLeafCall tb 0 (@array.len tb) tv f.symbol leafMap
+                  if tcIdx < 0 || tcIdx >= @array.len tb then None
+                  else
+                    let _ = tcRet
+                    match @array.at tb tcIdx with
+                      | @mir.MCallDirect _ leafSym leafArgs _ ->
+                        let leaf = @mutableMap.getOr leafMap leafSym (RangeLeafInfo {
+                          symbol = "", paramCount = 0, idxParam = -1, hiParam = -1, hasAcc = false, accParam = -1
+                        })
+                        if @str.len leaf.symbol == 0 || leaf.paramCount != f.paramCount || leaf.idxParam != loP || leaf.hiParam != hiP then None
+                        else
+                          let _ = rcTrackLocalCopies tb 0 tcIdx params consts incs
+                          if not (rcCheckIdentityArgs leafArgs 0 loP hiP leaf.accParam params) then None
+                          else
+                            let (twoOk, c1Idx, c2Idx) = rcFindTwoCalls eb 0 (@array.len eb) f.symbol
+                            if (not twoOk) || c1Idx < 0 || c1Idx >= @array.len eb || c2Idx < 0 || c2Idx >= @array.len eb then None
+                            else
+                              let c1Copies = @mutableMap.new ()
+                              let _ = rcCollectCopiesAndMids eb 0 c1Idx params consts diffs halfDiffs mids incs geCmp diffLe c1Copies
+                              let c1 = @array.at eb c1Idx
+                              let c2 = @array.at eb c2Idx
+                              match (c1, c2) with
+                                | (@mir.MCallDirect c1Dst _ c1Args _, @mir.MCallDirect c2Dst _ c2Args _) ->
+                                  let _ = if leaf.hasAcc then @mutableMap.set c1Copies (@int.toString c1Dst) 1 else ()
+                                  let _ = rcCollectCopiesAndMids eb (c1Idx + 1) c2Idx params consts diffs halfDiffs mids incs geCmp diffLe c1Copies
+                                  let c2RetOk =
+                                    rcFollowCopyBack eb (@array.len eb - 1) ev == c2Dst ||
+                                      (not leaf.hasAcc && rcLocalIsUnitConst eb 0 (@array.len eb) ev)
+                                  let c1Ok = @array.len c1Args == f.paramCount && rcCheckSplitCall1Args c1Args 0 loP hiP params mids
+                                  let c2Ok = @array.len c2Args == f.paramCount && rcCheckSplitCall2Args c2Args 0 loP hiP leaf.hasAcc leaf.accParam c1Copies params mids
+                                  if c2RetOk && c1Ok && c2Ok then Some leaf else None
+                                | _ -> None
+                      | _ -> None
+          | _ -> None
+
+fn rcFindSingleLeafCall : Array @mir.MirStmt -> Int -> Int -> Int -> String -> MutableMap String RangeLeafInfo -> (Int, Int) with { Mut }
+fn rcFindSingleLeafCall stmts i n retLocal selfSym leafMap =
+  rcFindSingleLeafCallLoop stmts i n retLocal selfSym leafMap (-1)
+
+fn rcFindSingleLeafCallLoop : Array @mir.MirStmt -> Int -> Int -> Int -> String -> MutableMap String RangeLeafInfo -> Int -> (Int, Int) with { Mut }
+fn rcFindSingleLeafCallLoop stmts i n retLocal selfSym leafMap found =
+  if i < 0 || i >= n || i >= @array.len stmts then
+    if found >= 0 && found < @array.len stmts then
+      match @array.at stmts found with
+        | @mir.MCallDirect dst sym _ _ ->
+          let leaf = @mutableMap.getOr leafMap sym (RangeLeafInfo {
+            symbol = "", paramCount = 0, idxParam = -1, hiParam = -1, hasAcc = false, accParam = -1
+          })
+          if rcFollowCopyBack stmts (n - 1) retLocal == dst ||
+            ((not leaf.hasAcc) && rcLocalIsUnitConst stmts 0 n retLocal)
+          then (found, dst)
+          else (-1, -1)
+        | _ -> (-1, -1)
+    else (-1, -1)
+  else
+    match @array.at stmts i with
+      | @mir.MSafepoint -> rcFindSingleLeafCallLoop stmts (i + 1) n retLocal selfSym leafMap found
+      | @mir.MRelease _ -> rcFindSingleLeafCallLoop stmts (i + 1) n retLocal selfSym leafMap found
+      | @mir.MConstUnit _ -> rcFindSingleLeafCallLoop stmts (i + 1) n retLocal selfSym leafMap found
+      | @mir.MAssignCopy _ _ -> rcFindSingleLeafCallLoop stmts (i + 1) n retLocal selfSym leafMap found
+      | @mir.MCallDirect _ sym _ envVar ->
+        if found < 0 && sym != selfSym && @str.len envVar == 0 && @mutableMap.has leafMap sym then
+          rcFindSingleLeafCallLoop stmts (i + 1) n retLocal selfSym leafMap i
+        else (-1, -1)
+      | _ -> (-1, -1)
+
+fn rcBuildForwardStmts : Int -> Int -> Int -> MutableArray @mir.MirStmt -> MutableArray Int -> Unit with { Mut }
+fn rcBuildForwardStmts p n base outStmts outArgs =
+  if p >= n then ()
+  else
+    let loc = base + p
+    let _ = @mutableArray.push outStmts (@mir.MAssignCopy loc (@mir.PParam p))
+    let _ = @mutableArray.push outArgs loc
+    rcBuildForwardStmts (p + 1) n base outStmts outArgs
+
+fn rcPadLocalMeta : MutableArray @mir.MirValTy -> MutableArray Int -> Array @mir.MirValTy -> Int -> Int -> Unit with { Mut }
+fn rcPadLocalMeta ltys bp ptys p n =
+  if p < 0 || p >= n then ()
+  else
+    let pt = if p < @array.len ptys then @array.at ptys p else @mir.MvVal
+    let _ = @mutableArray.push ltys pt
+    let _ = @mutableArray.push bp p
+    rcPadLocalMeta ltys bp ptys (p + 1) n
+
+fn rcPadToLen : MutableArray @mir.MirValTy -> MutableArray Int -> Int -> Unit with { Mut }
+fn rcPadToLen ltys bp target =
+  if @mutableArray.len ltys >= target && @mutableArray.len bp >= target then ()
+  else
+    let _ = if @mutableArray.len ltys < target then @mutableArray.push ltys @mir.MvVal else ()
+    let _ = if @mutableArray.len bp < target then @mutableArray.push bp (-1) else ()
+    rcPadToLen ltys bp target
+
+fn rcSyncFastMeta : MutableMap String @mir.MirFnFastMeta -> String -> Int -> Int -> Unit with { Mut }
+fn rcSyncFastMeta fastFns sym base paramCount =
+  if not (@mutableMap.has fastFns sym) then ()
+  else
+    let fm = @mutableMap.getOr fastFns sym (@mir.MirFnFastMeta {
+      fallible = false, needsCtx = true, symbol = sym, paramTys = [], retTy = @mir.MvVal,
+      localTys = [], invariantObjParams = [], borrowedParam = []
+    })
+    let ltys = @mutableArray.fromArray fm.localTys
+    let bp = @mutableArray.fromArray fm.borrowedParam
+    let _ = rcPadToLen ltys bp base
+    let _ = rcPadLocalMeta ltys bp fm.paramTys 0 paramCount
+    let _ = @mutableArray.push ltys fm.retTy
+    let _ = @mutableArray.push bp (-1)
+    @mutableMap.set fastFns sym (@mir.MirFnFastMeta {
+      fallible = fm.fallible,
+      needsCtx = fm.needsCtx,
+      symbol = fm.symbol,
+      paramTys = fm.paramTys,
+      retTy = fm.retTy,
+      localTys = @mutableArray.toArray ltys,
+      invariantObjParams = fm.invariantObjParams,
+      borrowedParam = @mutableArray.toArray bp
+    })
+
+fn rcCollectLeaves : Array @mir.MirFn -> Int -> Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String RangeLeafInfo -> Unit with { Mut }
+fn rcCollectLeaves fns i n fastFns leafMap =
+  if i < 0 || i >= n || i >= @array.len fns then ()
+  else
+    let f = @array.at fns i
+    let _ =
+      match rcAnalyzeLeafFn f fastFns with
+        | Some info -> @mutableMap.set leafMap f.symbol info
+        | None -> ()
+    rcCollectLeaves fns (i + 1) n fastFns leafMap
+
+fn rcRewriteWrappers :
+  MutableArray @mir.MirFn -> Int -> Int -> MutableMap String RangeLeafInfo ->
+  MutableMap String @mir.MirFnFastMeta -> MutableArray Int -> MutableArray @mir.MirFn -> Int -> Int with { Mut }
+fn rcRewriteWrappers outFns i n leafMap fastFns modIdx modFns count =
+  if i < 0 || i >= n || i >= @mutableArray.len outFns then count
+  else
+    let f = @mutableArray.at outFns i
+    let nextCount =
+      match rcTryMatchWrapper f leafMap fastFns with
+        | Some leaf ->
+          let base = f.localsCount
+          let dst = base + f.paramCount
+          let stmts = @mutableArray.new ()
+          let args = @mutableArray.new ()
+          let _ = rcBuildForwardStmts 0 f.paramCount base stmts args
+          let _ = @mutableArray.push stmts (@mir.MCallDirect dst leaf.symbol (@mutableArray.toArray args) "")
+          let f2 = @mir.MirFn {
+            symbol = f.symbol,
+            paramCount = f.paramCount,
+            localsCount = dst + 1,
+            body = @mutableArray.toArray stmts,
+            retLocal = dst,
+            simdLocalTys = f.simdLocalTys
+          }
+          let _ = if i >= 0 && i < @mutableArray.len outFns then @mutableArray.setAt outFns i f2 else ()
+          let _ = rcSyncFastMeta fastFns f.symbol base f.paramCount
+          let _ = @mutableArray.push modIdx i
+          let _ = @mutableArray.push modFns f2
+          count + 1
+        | None -> count
+    rcRewriteWrappers outFns (i + 1) n leafMap fastFns modIdx modFns nextCount
+
+pub fn coalesceBinaryRangeFns : MutableArray @mir.MirFn -> MutableMap String @mir.MirFnFastMeta -> MutableArray Int -> MutableArray @mir.MirFn -> Int with { Mut }
+pub fn coalesceBinaryRangeFns outFns fastFns modIdx modFns =
+  let snap = @mutableArray.toArray outFns
+  let leafMap = @mutableMap.new ()
+  let _ = rcCollectLeaves snap 0 (@array.len snap) fastFns leafMap
+  if @mutableMap.len leafMap == 0 then 0
+  else rcRewriteWrappers outFns 0 (@mutableArray.len outFns) leafMap fastFns modIdx modFns 0

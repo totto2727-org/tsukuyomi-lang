@@ -414,7 +414,7 @@ fn emitFastSwitchArmsTailL c fm arms i scrut dst doneBlk armBlks entryRc mergedR
     let _ = emitLabel c (armBlkAtL armBlks i)
     let _ = lRcCopyFrom c.rcState entryRc
     let _ = if @array.len arm.binds > 0 then emitMatchBindsForFastL c arm.binds 0 scrut (armTagOfCondL arm.cond) else ()
-    let didRet = emitFastStmtsTailL c fm arm.body arm.resultVal
+    let didRet = emitFastStmtsTailCtxL c fm arm.body arm.resultVal (emitBindLocalIdsL arm.binds 0 (@mutableArray.new ()))
     let _ =
       if not didRet then
         let _ = emitCopyLocalL c dst arm.resultVal
@@ -445,7 +445,7 @@ fn emitFastMatchArmsTailL c fm arms i scrut dst doneBlk entryRc mergedRc allRet 
     let didRet =
       let blen = @array.len arm.binds
       let _ = if blen > 0 then emitMatchBindsForFastL c arm.binds 0 scrut (armTagOfCondL arm.cond) else ()
-      let dr = emitFastStmtsTailL c fm arm.body arm.resultVal
+      let dr = emitFastStmtsTailCtxL c fm arm.body arm.resultVal (emitBindLocalIdsL arm.binds 0 (@mutableArray.new ()))
       let _ =
         if not dr then
           let _ = emitCopyLocalL c dst arm.resultVal
@@ -495,10 +495,11 @@ fn emitMatchBindsForFastL c binds i scrut armTag =
             match dt with
               | @mir.MvInt -> emitFastBoxGetI64L c b.local obj idx
               | @mir.MvObj ->
-                let _ = reqHelper c.mod "box_get_hdr_obj"
+                let h = if (not c.isCoro) && @mir_facts.isElidedRcLocal c.escMeta b.local then "box_get_hdr_borrowed_obj" else "box_get_hdr_obj"
+                let _ = reqHelper c.mod h
                 let r = freshTmp c
-                let _ = emitInst c (r ++ " = call fastcc ptr @__tky_box_get_hdr_obj(ptr noundef " ++ obj ++ ", i32 noundef " ++ @int.toString idx ++ ")")
-                storeLocalTypedL c b.local r @mir.MvObj
+                let _ = emitInst c (r ++ " = call fastcc ptr @__tky_" ++ h ++ "(ptr noundef " ++ obj ++ ", i32 noundef " ++ @int.toString idx ++ ")")
+                storeLocalKindL c b.local r @mir.MvObj (if h == "box_get_hdr_obj" then lRcMayObj () else lRcNonObj ())
               | _ ->
                 let _ = reqHelper c.mod "box_get_obj"
                 let r = freshTmp c
@@ -530,13 +531,16 @@ fn emitFastPathLoopL c path i curObj =
     else emitFastPathLoopL c path (i + 1) (unpackObjL c nextVal)
 
 fn emitFastStmtsTailL : LlvmFnCtx -> @mir.MirFnFastMeta -> Array @mir.MirStmt -> Int -> Bool with { Mut }
-fn emitFastStmtsTailL c fm stmts targetLocal =
+fn emitFastStmtsTailL c fm stmts targetLocal = emitFastStmtsTailCtxL c fm stmts targetLocal []
+
+fn emitFastStmtsTailCtxL : LlvmFnCtx -> @mir.MirFnFastMeta -> Array @mir.MirStmt -> Int -> Array Int -> Bool with { Mut }
+fn emitFastStmtsTailCtxL c fm stmts targetLocal bindLocals =
   let n = @array.len stmts
   if n == 0 then false
   else
     let (tailIdx, effTarget) = @codegen_llvm_rt.findTailIdxL stmts (n - 1) targetLocal
     if tailIdx < 0 then
-      let _ = emitStmtsL c stmts 0 n
+      let _ = emitStmtsCtxL c stmts 0 n targetLocal bindLocals
       false
     else
       let trailingCall =
@@ -545,13 +549,13 @@ fn emitFastStmtsTailL c fm stmts targetLocal =
         else (-1)
       let _ =
         if trailingCall >= 0 then
-          let _ = emitStmtsL c stmts 0 trailingCall
+          let _ = emitStmtsCtxL c stmts 0 trailingCall targetLocal bindLocals
           match listItemL stmts trailingCall with
             | @mir.MCallDirect dst sym args envVar ->
               let _ = emitCallDirectL c dst sym args envVar true
-              emitStmtsL c stmts (trailingCall + 1) tailIdx
-            | _ -> emitStmtsL c stmts trailingCall tailIdx
-        else emitStmtsL c stmts 0 tailIdx
+              emitStmtsCtxL c stmts (trailingCall + 1) tailIdx targetLocal bindLocals
+            | _ -> emitStmtsCtxL c stmts trailingCall tailIdx targetLocal bindLocals
+        else emitStmtsCtxL c stmts 0 tailIdx targetLocal bindLocals
       let tailStmt = listItemL stmts tailIdx
       match tailStmt with
         | @mir.MCallDirect dst sym args envVar ->
@@ -565,6 +569,9 @@ fn emitFastStmtsTailL c fm stmts targetLocal =
             let _ = @ref.set c.usedTailLoop 1
             let _ = emitBr c c.tailLoopBlk
             true
+          else if tryEmitReuseCallL c dst sym args envVar stmts tailIdx n targetLocal bindLocals then
+            let _ = emitStmtsCtxL c stmts (tailIdx + 1) n targetLocal bindLocals
+            false
           else if @str.len envVar == 0 && dst == effTarget && not (@mir_facts.isOwnedArg0FnSym sym) && @mutableMap.has c.fastFns sym && not (c.mod.coroEnabled && @mutableMap.has c.mod.coroPlan.coroFns sym) then
             let callee = @mutableMap.getOr c.fastFns sym (dummyFastMetaL ())
             let hasSimdBox = anySimdArgToValL c args callee.paramTys 0
@@ -823,7 +830,7 @@ fn emitStripMinedCountedTailL c fm plan =
           let _ = @codegen_llvm_rt.emitArrGuardsCheckL s c.invariantTailParams plan.arrGuards 0 curI chunkEnd step smSlowHdr extraChk arrPtrs dataPtrs baseLens lenPtrs
           emitLabel c extraChk
         else ()
-      let aAlias = @codegen_llvm_rt.emitAliasChecksL s plan.arrGuards arrPtrs 0 1 "true"
+      let (aAlias, aliasDisjoint) = @codegen_llvm_rt.emitAliasChecksWithMetaL s plan.arrGuards dataPtrs 0 1 "true" true
       let aAll = @codegen_llvm_rt.emitSkipGuardsChecksL s c.invariantTailParams plan.skipIfGuards 0 curI chunkEnd aAlias
       let _ = emitCondBrW c aAll smFastHdr smSlowHdr "2"
       let _ = emitLabel c smFastHdr
@@ -834,7 +841,7 @@ fn emitStripMinedCountedTailL c fm plan =
       let _ = emitCondBr c fc smFastBody smFastExit
       let _ = emitLabel c smFastBody
       let _ = @ref.set c.suppressSafepoint 1
-      let _ = @codegen_llvm_rt.populateFastLoopMapsL c.fastArrData c.fastSkipIfTrue plan.arrGuards plan.skipIfGuards dataPtrs baseLens curI plan.idxParam
+      let _ = @codegen_llvm_rt.populateFastLoopMapsL c.fastArrData c.fastSkipIfTrue plan.arrGuards plan.skipIfGuards dataPtrs baseLens curI plan.idxParam aliasDisjoint
       let _ = emitStmtsL c plan.loopBody 0 (@array.len plan.loopBody)
       let newValsF = @mutableArray.new ()
       let _ = emitLoadTailArgsL c plan.tailArgs fm.paramTys 0 newValsF
@@ -899,7 +906,7 @@ pub fn emitFastFnAndWrapperL m fastFns escMeta f fm =
           emitInst c ("store " ++ tyS ++ " " ++ valZeroLlvm fm.retTy ++ ", ptr " ++ c.retSlot ++ ", align " ++ alS)
     else ()
   let smPlan =
-    if m.opts.release && not m.opts.optSize && useSelfLoop && not needsCleanup then
+    if m.opts.release && useSelfLoop && not needsCleanup then
       @codegen_llvm_rt.analyzeCountedTailLoopL f fm needsCleanup
     else None
   let didEmitSm =
@@ -918,7 +925,7 @@ pub fn emitFastFnAndWrapperL m fastFns escMeta f fm =
     if didEmitSm then true
     else if useSelfLoop || not needsCleanup then emitFastStmtsTailL c fm f.body f.retLocal
     else
-      let _ = emitStmtsL c f.body 0 (@array.len f.body)
+      let _ = emitStmtsCtxL c f.body 0 (@array.len f.body) f.retLocal []
       false
   let _ =
     if needsCleanup then
@@ -1003,7 +1010,7 @@ pub fn emitFastFnAndWrapperL m fastFns escMeta f fm =
   let _ = emitFastParamListDefL m.abi fm.paramTys fm.invariantObjParams roParams allowRestrict 0 fm.needsCtx pbuf
   let attr =
     (if isCold then "cold " else "")
-      ++ (if m.opts.optSize then "optsize minsize " else if not m.opts.release then "noinline " else "")
+      ++ (if not m.opts.release then "noinline " else if (not fm.fallible) && (not fm.needsCtx) && (not isCold) && (not useSelfLoop) && @array.len f.body <= 24 then "inlinehint " else "")
       ++ "nounwind"
   let fastLnk = if @codegen_llvm_rt.fastFnIsInternalL m.linkScope f.symbol then "internal" else "dso_local"
   let out = m.defsBuf
@@ -1013,9 +1020,101 @@ pub fn emitFastFnAndWrapperL m fastFns escMeta f fm =
   let _ = wlL out "  br label %entry_body\nentry_body:"
   let _ = wL out (@mutableBuffer.toString c.bodyBuf)
   let _ = wlL out "}\n"
+  let _ =
+    if @mutableMap.has m.reusePlans f.symbol then
+      emitAdtReuseFnL m fastFns f fm (@mutableMap.getOr m.reusePlans f.symbol (@codegen_llvm_opt.AdtReusePlanL {
+        fnSym = "", reuseParamIdx = 0, layoutKey = "", unitTag = 0, boxTag = 0, boxArity = 0,
+        matchIdx = -1, unitArmIdx = -1, boxArmIdx = -1, makeBoxIdx = -1,
+        fieldBinds = [], fieldIsChild = [], fieldIsRc = []
+      }))
+    else ()
   if @codegen_llvm_rt.shouldEmitFastWrapperL m.linkScope m.localSlowCalled m.entryFn f.symbol then
     emitFastBoxedWrapperL m f fm
   else ()
+
+fn emitAdtReuseFnL : LlvmModCtx -> MutableMap String @mir.MirFnFastMeta -> @mir.MirFn -> @mir.MirFnFastMeta -> @codegen_llvm_opt.AdtReusePlanL -> Unit with { Mut }
+fn emitAdtReuseFnL m fastFns f fm plan =
+  let _ = reqHelper m "release_obj"
+  let _ = reqHelper m "retain_obj"
+  let _ = reqHelper m "retain"
+  let llTy = valTyLlvmAbi m.abi fm.retTy
+  let alS = valAlignLlvmAbi m.abi fm.retTy
+  let pa = abiPtrAlign m.abi
+  let c = newLlvmFnCtx m f.symbol f.paramCount (@array.len fm.localTys) true false false false true 0 fm.retTy fm.paramTys fm.localTys fm.borrowedParam [] [] [] [] (@mutableMap.new ()) (@mutableMap.new ()) fastFns (@mir_facts.emptyFnEscapeMeta f.symbol)
+  let _ = emitFastLocalInitAllocasL c fm.localTys fm.borrowedParam (@mutableMap.new ()) 0
+  let _ = emitAlloca c c.retSlot ("alloca " ++ llTy ++ ", align " ++ alS)
+  let _ = emitInst c ("store " ++ llTy ++ " " ++ valZeroLlvm fm.retTy ++ ", ptr " ++ c.retSlot ++ ", align " ++ alS)
+  let _ = emitAlloca c "%_reuse_box" "alloca ptr, align 8"
+  let _ = emitInst c ("store ptr null, ptr %_reuse_box, align " ++ pa)
+  let leafB = freshBlk c "r_leaf"
+  let shB = freshBlk c "r_sh"
+  let uniqB = freshBlk c "r_uniq"
+  let bo = @codegen_llvm_opt.emitAdtReuseHeaderCheckIrL (fnSinkL c) "%arg_0" plan.layoutKey plan.unitTag plan.boxTag leafB shB uniqB
+  let _ = emitLabel c leafB
+  let _ = emitTerm c ("ret " ++ llTy ++ " " ++ @codegen_llvm_opt.emitPackUnitBoxedIrL (fnSinkL c) plan.layoutKey "null" plan.unitTag plan.boxTag "false" false)
+  let _ = emitLabel c shB
+  let sb = @mutableBuffer.new ()
+  let _ = wL sb "ptr noundef %ctx"
+  let _ = emitCallArgFwdL sb m.abi fm.paramTys 0
+  let shR = freshTmp c
+  let _ = emitInst c (shR ++ " = call fastcc " ++ llTy ++ " @" ++ checkedLlvmSym f.symbol ++ "_fast(" ++ @mutableBuffer.toString sb ++ ")")
+  let _ = emitInst c ("call fastcc void @__tky_release_obj(ptr noundef " ++ bo ++ ")")
+  let _ = emitTerm c ("ret " ++ llTy ++ " " ++ shR)
+  let _ = emitLabel c uniqB
+  let _ = emitInst c ("store ptr " ++ bo ++ ", ptr %_reuse_box, align " ++ pa)
+  let _ = emitStmtsL c f.body 0 plan.matchIdx
+  let bArm =
+    match listItemL f.body plan.matchIdx with
+      | @mir.MMatch _ arms _ -> listItemL arms plan.boxArmIdx
+      | _ -> @mir.MirMatchArm { cond = @mir.CondAlways, binds = [], body = [], resultVal = -1 }
+  let (_, _, _, bv) = @codegen_llvm_opt.isSingleUnitAndBoxedEnumL m.abi plan.layoutKey
+  let _ = @codegen_llvm_opt.emitAdtReuseStealLoopIrL (fnSinkL c) plan bo bv.fields 0 (\lid -> fastLocalTyL c lid) (\lid fv ft rk -> storeLocalKindL c lid fv ft rk)
+  let _ = emitStmtsCtxL c bArm.body 0 plan.makeBoxIdx bArm.resultVal plan.fieldBinds
+  let _ =
+    match listItemL bArm.body plan.makeBoxIdx with
+      | @mir.MMakeBox _ 3 _ newFs ->
+        let _ =
+          @codegen_llvm_opt.emitAdtReuseStoreAllIrL (fnSinkL c) bo newFs 0 (\fi ->
+            let fid = listItemL newFs fi
+            let fty = fastLocalTyL c fid
+            let mv = @codegen_llvm_opt.fieldCanMoveInBlockL bArm.body plan.makeBoxIdx (@array.len bArm.body) (-1) (-1) plan.fieldBinds fid newFs
+            let (v, isMv) = emitMoveOrLoadFieldL c fid fty mv
+            (v, fty, isMv)) (\t -> internImmAdtUnitObjL m t)
+        emitStmtsCtxL c bArm.body (plan.makeBoxIdx + 1) (@array.len bArm.body) bArm.resultVal plan.fieldBinds
+      | _ -> ()
+  let _ =
+    if not (isTermL c) then
+      let _ = emitInst c ("store ptr null, ptr %_reuse_box, align " ++ pa)
+      let pk = @codegen_llvm_opt.emitPackUnitBoxedIrL (fnSinkL c) plan.layoutKey bo plan.unitTag plan.boxTag "true" false
+      let _ = emitInst c ("store " ++ llTy ++ " " ++ pk ++ ", ptr " ++ c.retSlot ++ ", align " ++ alS)
+      let _ = lRcJoinInto c.cleanupState c.rcState
+      emitBr c c.cleanupBlk
+    else ()
+  let _ = emitLabel c c.cleanupBlk
+  let _ = emitFastLocalReleasesOnlyL c fm.localTys fm.borrowedParam 0
+  let rb = freshTmp c
+  let _ = emitInst c (rb ++ " = load ptr, ptr %_reuse_box, align " ++ pa)
+  let _ = emitInst c ("call fastcc void @__tky_release_obj(ptr noundef " ++ rb ++ ")")
+  let rv = freshTmp c
+  let _ = emitInst c (rv ++ " = load " ++ llTy ++ ", ptr " ++ c.retSlot ++ ", align " ++ alS)
+  let _ = emitTerm c ("ret " ++ llTy ++ " " ++ rv)
+  let pb = @mutableBuffer.new ()
+  let _ = wL pb "ptr noundef %ctx"
+  let _ = emitFastParamListDefL m.abi fm.paramTys [] [] false 0 true pb
+  let out = m.defsBuf
+  let _ = wlL out ("define internal fastcc " ++ llTy ++ " @" ++ checkedLlvmSym f.symbol ++ "_reuse(" ++ @mutableBuffer.toString pb ++ ") local_unnamed_addr nounwind {")
+  let _ = wlL out "entry:"
+  let _ = wL out (@mutableBuffer.toString c.allocaBuf)
+  let _ = wlL out "  br label %entry_body\nentry_body:"
+  let _ = wL out (@mutableBuffer.toString c.bodyBuf)
+  wlL out "}\n"
+
+fn emitCallArgFwdL : MutableBuffer -> @codegen_llvm_rt.LlvmTargetAbi -> Array @mir.MirValTy -> Int -> Unit with { Mut }
+fn emitCallArgFwdL buf abi ptys i =
+  if i >= @array.len ptys then ()
+  else
+    let _ = wL buf (", " ++ valTyLlvmAbi abi (listItemL ptys i) ++ " %arg_" ++ @int.toString i)
+    emitCallArgFwdL buf abi ptys (i + 1)
 
 fn emitFastBoxedWrapperL : LlvmModCtx -> @mir.MirFn -> @mir.MirFnFastMeta -> Unit with { Mut }
 fn emitFastBoxedWrapperL m f fm =

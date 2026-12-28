@@ -121,7 +121,7 @@ test "llvm IR supports all 4 ABIs incl. wasm32 fuel/str offsets and shared helpe
   let irW32 = generateLlvmWithMeta prog (@mir.MirOptMeta { fastFns = fastFns, escapeFns = @mutableMap.new () }) (sampleOptsL "wasm32-unknown-unknown" true true)
   let _ = @test.assertTrue (@str.contains irX64 "x86_64-unknown-linux-gnu")
   let _ = @test.assertTrue (@str.contains irX64 "noalias readonly %arg_0")
-  let _ = @test.assertTrue (@str.contains irX64 "declare fastcc i32 @__tky_box_tag_obj")
+  let _ = @test.assertTrue (@str.contains irX64 "define internal fastcc i32 @__tky_box_tag_obj")
   let _ = @test.assertTrue (@str.contains irA64 "aarch64-unknown-linux-gnu")
   let _ = @test.assertTrue (@str.contains irW32 "wasm32-unknown-unknown")
   let _ = @test.assertTrue (@str.contains irW32 "define dso_local i32 @tky_wasm_run()")
@@ -1347,3 +1347,144 @@ test "entry split for ASan, vector SIMD convert IR, and wasm32 pure-IR round" =
   let _ = @test.assertTrue (@str.contains natIr "br label %entry_body\nentry_body:")
   let _ = @test.assertTrue (@str.contains natIr "llvm.round.f64")
   @test.assertTrue (@str.contains natIr "llvm.round.f32")
+
+test "llvm IR Wasm32 release keeps hot helpers inlinehint, _fast free of minsize, and strip-mining enabled" =
+  let fLoop = @mir.MirFn {
+    symbol = "tky_test_w32_loop", paramCount = 3, localsCount = 12,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MAssignCopy 1 (@mir.PParam 1),
+      @mir.MAssignCopy 2 (@mir.PParam 2),
+      @mir.MBinary 3 @syntax.OpGe 1 2,
+      @mir.MIf 3 [@mir.MConstUnit 4] [
+        @mir.MCallBuiltin 5 "mutableArray.getOrU8" [0, 1, 10] "",
+        @mir.MCallBuiltin 11 "mutableArray.setVoidU8" [0, 1, 5] "",
+        @mir.MConstInt 6 1,
+        @mir.MBinary 7 @syntax.OpAdd 1 6,
+        @mir.MCallDirect 8 "tky_test_w32_loop" [0, 7, 2] ""
+      ] 9 4 8
+    ],
+    retLocal = 9, simdLocalTys = []
+  }
+  let fastFns = @mutableMap.new ()
+  let _ = @mutableMap.set fastFns "tky_test_w32_loop" (@mir.MirFnFastMeta {
+    symbol = "tky_test_w32_loop", fallible = false, needsCtx = true,
+    paramTys = [@mir.MvObj, @mir.MvInt, @mir.MvInt], retTy = @mir.MvUnit,
+    localTys = [@mir.MvObj, @mir.MvInt, @mir.MvInt, @mir.MvBool, @mir.MvUnit, @mir.MvU8, @mir.MvInt, @mir.MvInt, @mir.MvUnit, @mir.MvUnit, @mir.MvU8, @mir.MvUnit],
+    invariantObjParams = [true, false, false], borrowedParam = [0, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+  })
+  let prog = @mir.MirProgram {
+    moduleName = "test_w32_perf",
+    functions = [fLoop], closures = [],
+    foreignDecls = [], tsForeignDecls = [], swiftForeignDecls = [], kotlinForeignDecls = [], wasmForeignDecls = [],
+    exports = [], cSources = [], nativeLibs = [], entryFn = ""
+  }
+  let ir = generateLlvmWithMeta prog (@mir.MirOptMeta { fastFns = fastFns, escapeFns = @mutableMap.new () }) (sampleOptsSizeL "wasm32-unknown-unknown" true true false)
+  let _ = wbAssertUniqueSsaAndLabelsL ir
+  let fastLine = @array.getOr (@str.split (@array.getOr (@str.split ir "@tky_test_w32_loop_fast(") 1 "") "{") 0 ""
+  let _ = @test.assertTrue (not (@str.contains fastLine "minsize"))
+  let _ = @test.assertTrue (@str.contains ir "sm_fast_body_")
+  let _ = @test.assertTrue (@str.contains ir "inlinehint nounwind")
+  let helpersW32 = generateLlvmHelpersModule "wasm32-unknown-unknown" true true
+  @test.assertTrue (@str.contains helpersW32 "noinline optsize minsize nounwind")
+
+test "llvm IR Wasm32 SIMD128 F32 FMA lowers branchlessly via fpext and fptrunc" =
+  let vty = @simd_opt.mkSimdTy @simd_opt.SeF32 4
+  let fFma = @mir.MirFn {
+    symbol = "tky_test_w32_fma", paramCount = 0, localsCount = 4,
+    body = [
+      @mir.MSimdZero 0 vty,
+      @mir.MSimdFma 1 vty 0 0 0,
+      @mir.MSimdBox 2 vty 1,
+      @mir.MConstInt 3 0
+    ],
+    retLocal = 3, simdLocalTys = [(0, vty), (1, vty)]
+  }
+  let prog = @mir.MirProgram {
+    moduleName = "test_w32_fma",
+    functions = [fFma], closures = [],
+    foreignDecls = [], tsForeignDecls = [], swiftForeignDecls = [], kotlinForeignDecls = [], wasmForeignDecls = [],
+    exports = [], cSources = [], nativeLibs = [], entryFn = ""
+  }
+  let ir = generateLlvmWithMeta prog (@mir.emptyOptMeta ()) (sampleOptsSizeL "wasm32-unknown-unknown" true true false)
+  let _ = wbAssertUniqueSsaAndLabelsL ir
+  let _ = @test.assertTrue (not (@str.contains ir "@llvm.fma.v4f32"))
+  let _ = @test.assertTrue (@str.contains ir "fpext <2 x float>")
+  @test.assertTrue (@str.contains ir "fptrunc <2 x double>")
+
+test "llvm IR emits ADT reuse companion and dispatches only on dead owned arg0" =
+  let treeKey = "E2_V0_0_X1_3_iOO"
+  let fTrans = @mir.MirFn {
+    symbol = "tky_test_tree_map", paramCount = 1, localsCount = 9,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MMatch 0 [
+        @mir.MirMatchArm { cond = @mir.CondTagEq 0, binds = [], body = [@mir.MMakeBox 1 3 0 []], resultVal = 1 },
+        @mir.MirMatchArm {
+          cond = @mir.CondTagEq 1,
+          binds = [
+            @mir.MirPatBind { local = 2, path = [0] },
+            @mir.MirPatBind { local = 3, path = [1] },
+            @mir.MirPatBind { local = 4, path = [2] }
+          ],
+          body = [
+            @mir.MCallDirect 5 "tky_test_tree_map" [3] "",
+            @mir.MCallDirect 6 "tky_test_tree_map" [4] "",
+            @mir.MMakeBox 7 3 1 [2, 5, 6]
+          ],
+          resultVal = 7
+        }
+      ] 8
+    ],
+    retLocal = 8, simdLocalTys = []
+  }
+  let fDead = @mir.MirFn {
+    symbol = "tky_test_tree_dead_caller", paramCount = 0, localsCount = 3,
+    body = [
+      @mir.MMakeBox 0 3 0 [],
+      @mir.MCallDirect 1 "tky_test_tree_map" [0] "",
+      @mir.MRelease 0
+    ],
+    retLocal = 1, simdLocalTys = []
+  }
+  let fLive = @mir.MirFn {
+    symbol = "tky_test_tree_live_caller", paramCount = 0, localsCount = 3,
+    body = [
+      @mir.MMakeBox 0 3 0 [],
+      @mir.MCallDirect 1 "tky_test_tree_map" [0] "",
+      @mir.MBoxTag 2 0
+    ],
+    retLocal = 1, simdLocalTys = []
+  }
+  let fastFns = @mutableMap.new ()
+  let _ = @mutableMap.set fastFns "tky_test_tree_map" (@mir.MirFnFastMeta {
+    symbol = "tky_test_tree_map", fallible = false, needsCtx = true,
+    paramTys = [@mir.MvFlatLayout treeKey], retTy = @mir.MvFlatLayout treeKey,
+    localTys = [@mir.MvFlatLayout treeKey, @mir.MvFlatLayout treeKey, @mir.MvInt, @mir.MvFlatLayout treeKey, @mir.MvFlatLayout treeKey, @mir.MvFlatLayout treeKey, @mir.MvFlatLayout treeKey, @mir.MvFlatLayout treeKey, @mir.MvFlatLayout treeKey],
+    invariantObjParams = [true], borrowedParam = [0, -1, -1, -1, -1, -1, -1, -1, -1]
+  })
+  let _ = @mutableMap.set fastFns "tky_test_tree_dead_caller" (@mir.MirFnFastMeta {
+    symbol = "tky_test_tree_dead_caller", fallible = false, needsCtx = true,
+    paramTys = [], retTy = @mir.MvFlatLayout treeKey,
+    localTys = [@mir.MvFlatLayout treeKey, @mir.MvFlatLayout treeKey, @mir.MvInt],
+    invariantObjParams = [], borrowedParam = [-1, -1, -1]
+  })
+  let _ = @mutableMap.set fastFns "tky_test_tree_live_caller" (@mir.MirFnFastMeta {
+    symbol = "tky_test_tree_live_caller", fallible = false, needsCtx = true,
+    paramTys = [], retTy = @mir.MvFlatLayout treeKey,
+    localTys = [@mir.MvFlatLayout treeKey, @mir.MvFlatLayout treeKey, @mir.MvInt],
+    invariantObjParams = [], borrowedParam = [-1, -1, -1]
+  })
+  let prog = @mir.MirProgram {
+    moduleName = "test_adt_reuse",
+    functions = [fTrans, fDead, fLive], closures = [],
+    foreignDecls = [], tsForeignDecls = [], swiftForeignDecls = [], kotlinForeignDecls = [], wasmForeignDecls = [],
+    exports = [], cSources = [], nativeLibs = [], entryFn = ""
+  }
+  let ir = generateLlvmWithMeta prog (@mir.MirOptMeta { fastFns = fastFns, escapeFns = @mutableMap.new () }) (sampleOptsL "x86_64-unknown-linux-gnu" true false)
+  let _ = wbAssertUniqueSsaAndLabelsL ir
+  let _ = @test.assertTrue (@str.contains ir "define internal fastcc [2 x i64] @tky_test_tree_map_reuse(")
+  let deadBody = @array.getOr (@str.split (@array.getOr (@str.split ir "@tky_test_tree_dead_caller_fast(") 1 "") "\n}\n") 0 ""
+  let _ = @test.assertTrue (@str.contains deadBody "@tky_test_tree_map_reuse(")
+  let liveBody = @array.getOr (@str.split (@array.getOr (@str.split ir "@tky_test_tree_live_caller_fast(") 1 "") "\n}\n") 0 ""
+  @test.assertTrue (not (@str.contains liveBody "@tky_test_tree_map_reuse("))

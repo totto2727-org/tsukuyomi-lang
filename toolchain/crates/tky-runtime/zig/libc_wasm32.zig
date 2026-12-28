@@ -55,14 +55,11 @@ fn brkAlloc(size: usize, align_req: usize) ?usize {
     return aligned;
 }
 
-fn sizeToBucket(size: usize) u32 {
-    var b: u32 = 0;
-    var cap: usize = @as(usize, 1) << MIN_CLASS_SHIFT;
-    while (b < NUM_BUCKETS) : (b += 1) {
-        if (size <= cap) return b;
-        cap <<= 1;
-    }
-    return 0xFFFF_FFFF;
+inline fn sizeToBucket(size: usize) u32 {
+    const min_cap: usize = @as(usize, 1) << MIN_CLASS_SHIFT;
+    if (size <= min_cap) return 0;
+    const b: u32 = @intCast((@bitSizeOf(usize) - @clz(size - 1)) - MIN_CLASS_SHIFT);
+    return if (b < NUM_BUCKETS) b else 0xFFFF_FFFF;
 }
 
 fn bucketCap(b: u32) usize {
@@ -192,10 +189,72 @@ pub fn wAbort() noreturn {
     @trap();
 }
 
+fn fmtDecU64(out: *[24]u8, val: u64) []const u8 {
+    var tmp: [24]u8 = undefined;
+    var n: usize = 0;
+    var v = val;
+    if (v == 0) {
+        out[0] = '0';
+        return out[0..1];
+    }
+    while (v != 0) {
+        tmp[n] = @intCast('0' + (v % 10));
+        v /= 10;
+        n += 1;
+    }
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        out[i] = tmp[n - 1 - i];
+    }
+    return out[0..n];
+}
+
+fn fmtDecI64(out: *[24]u8, val: i64) []const u8 {
+    if (val >= 0) return fmtDecU64(out, @intCast(val));
+    var tmp: [24]u8 = undefined;
+    const mag: u64 = @as(u64, 0) -% @as(u64, @bitCast(val));
+    const digits = fmtDecU64(&tmp, mag);
+    out[0] = '-';
+    @memcpy(out[1 .. 1 + digits.len], digits);
+    return out[0 .. 1 + digits.len];
+}
+
 pub fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
-    var buf: [512]u8 = undefined;
-    const msg = std.fmt.bufPrint(&buf, fmt, args) catch "tky_rt_wasm32: error\n";
-    tky_wasm_stderr_write(msg.ptr, msg.len);
+    const field_names = @typeInfo(@TypeOf(args)).@"struct".field_names;
+    comptime var pos: usize = 0;
+    comptime var arg_i: usize = 0;
+    inline while (pos < fmt.len) {
+        const next_brace = comptime std.mem.indexOfScalarPos(u8, fmt, pos, '{') orelse fmt.len;
+        if (next_brace > pos) {
+            const lit = fmt[pos..next_brace];
+            tky_wasm_stderr_write(lit.ptr, lit.len);
+        }
+        if (next_brace == fmt.len) break;
+        const close_brace = comptime std.mem.indexOfScalarPos(u8, fmt, next_brace, '}') orelse @compileError("unclosed format brace");
+        const spec = fmt[next_brace + 1 .. close_brace];
+        if (arg_i < field_names.len) {
+            const val = @field(args, field_names[arg_i]);
+            if (comptime std.mem.eql(u8, spec, "s")) {
+                const s: []const u8 = switch (@typeInfo(@TypeOf(val))) {
+                    .pointer => |pi| if (pi.size == .many and pi.sentinel() == 0) std.mem.span(val) else val,
+                    else => val,
+                };
+                if (s.len > 0) tky_wasm_stderr_write(s.ptr, s.len);
+            } else if (comptime std.mem.eql(u8, spec, "d")) {
+                var numbuf: [24]u8 = undefined;
+                const s = switch (@typeInfo(@TypeOf(val))) {
+                    .int => |info| if (info.signedness == .signed) fmtDecI64(&numbuf, @intCast(val)) else fmtDecU64(&numbuf, @intCast(val)),
+                    .comptime_int => if (val < 0) fmtDecI64(&numbuf, @intCast(val)) else fmtDecU64(&numbuf, @intCast(val)),
+                    else => @compileError("unsupported {d} arg type"),
+                };
+                tky_wasm_stderr_write(s.ptr, s.len);
+            } else {
+                @compileError("unsupported wasm stderrPrint specifier");
+            }
+            arg_i += 1;
+        }
+        pos = close_brace + 1;
+    }
 }
 
 pub fn wExit(code: i32) noreturn {
@@ -300,16 +359,16 @@ pub export fn snprintf(buf: [*]u8, size: usize, fmt: [*:0]const u8, ...) callcon
             const ch = fmt[fi];
             if (ch == 'd' or ch == 'i') {
                 const v: i64 = if (is_llong) @cVaArg(&ap, i64) else if (is_long) @as(i64, @cVaArg(&ap, c_long)) else @as(i64, @cVaArg(&ap, c_int));
-                var numbuf: [32]u8 = undefined;
-                const s = std.fmt.bufPrint(&numbuf, "{d}", .{v}) catch "";
+                var numbuf: [24]u8 = undefined;
+                const s = fmtDecI64(&numbuf, v);
                 for (s) |b| {
                     if (bi + 1 < size) buf[bi] = b;
                     bi += 1;
                 }
             } else if (ch == 'u') {
                 const v: u64 = if (is_llong) @cVaArg(&ap, u64) else if (is_long) @as(u64, @cVaArg(&ap, c_ulong)) else @as(u64, @cVaArg(&ap, c_uint));
-                var numbuf: [32]u8 = undefined;
-                const s = std.fmt.bufPrint(&numbuf, "{d}", .{v}) catch "";
+                var numbuf: [24]u8 = undefined;
+                const s = fmtDecU64(&numbuf, v);
                 for (s) |b| {
                     if (bi + 1 < size) buf[bi] = b;
                     bi += 1;
