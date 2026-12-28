@@ -358,6 +358,14 @@ pub export fn fma(a: f64, b: f64, c: f64) callconv(.c) f64 {
     return a * b + c;
 }
 
+pub export fn round(x: f64) callconv(.c) f64 {
+    return abi.roundF64Impl(x);
+}
+
+pub export fn roundf(x: f32) callconv(.c) f32 {
+    return abi.roundF32Impl(x);
+}
+
 // Freestanding wasm32 compiler-rt i128 shift helpers (exact (i32 sret, i64 lo, i64 hi, i32 shift) ABI).
 
 pub export fn __ashlti3(out: *[2]u64, lo: u64, hi: u64, shift: i32) callconv(.c) void {
@@ -424,6 +432,22 @@ pub export fn __ashrti3(out: *[2]u64, lo: u64, hi: u64, shift: i32) callconv(.c)
 
 pub export fn __multi3(out: *[2]u64, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) callconv(.c) void {
     out.* = abi.mul128Limbs(a_lo, a_hi, b_lo, b_hi);
+}
+
+pub export fn __udivti3(out: *[2]u64, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) callconv(.c) void {
+    out.* = abi.udivmod128Limbs(a_lo, a_hi, b_lo, b_hi).q;
+}
+
+pub export fn __umodti3(out: *[2]u64, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) callconv(.c) void {
+    out.* = abi.udivmod128Limbs(a_lo, a_hi, b_lo, b_hi).r;
+}
+
+pub export fn __divti3(out: *[2]u64, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) callconv(.c) void {
+    out.* = abi.sdivmod128Limbs(a_lo, a_hi, b_lo, b_hi).q;
+}
+
+pub export fn __modti3(out: *[2]u64, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) callconv(.c) void {
+    out.* = abi.sdivmod128Limbs(a_lo, a_hi, b_lo, b_hi).r;
 }
 
 pub fn strtoll(s: [*:0]const u8, _: ?*[*:0]u8, _: c_int) c_longlong {

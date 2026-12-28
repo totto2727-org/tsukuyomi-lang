@@ -150,7 +150,7 @@ pub fn slabAllocRaw(len: u64, elem_size: u64, payload_bytes: usize) *abi.TkySlab
     const total = slab_overhead + payload_bytes;
     const raw = allocAligned64PreHeader(total, "tky_slab_alloc_raw");
     // Generated foreign calls can hand off a slab before bridge validation.
-    initMetaAt64(raw, abi.SHARED_ATOMIC);
+    initMetaAt64(raw, if (comptime is_wasm) abi.SHARED_LOCAL else abi.SHARED_ATOMIC);
     const slab: *abi.TkySlab = @ptrCast(@alignCast(raw + abi.SIMD_ALIGN));
     slab.* = .{
         .hdr = .{

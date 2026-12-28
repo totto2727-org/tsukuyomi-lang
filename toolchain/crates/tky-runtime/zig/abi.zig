@@ -592,6 +592,31 @@ pub inline fn f32FromBits(bits: u32) f32 {
     return @bitCast(bits);
 }
 
+// IEEE-754 round-half-away-from-zero using only bit ops and @trunc (no @round recursion).
+pub fn roundF64Impl(x: f64) f64 {
+    const u: u64 = @bitCast(x);
+    const sign: u64 = u & 0x8000_0000_0000_0000;
+    const absu: u64 = u & 0x7fff_ffff_ffff_ffff;
+    if (absu >= 0x4330_0000_0000_0000) return x;
+    if (absu < 0x3fe0_0000_0000_0000) return @bitCast(sign);
+    const ax: f64 = @bitCast(absu);
+    const t: f64 = @trunc(ax);
+    const mag: f64 = if (ax - t >= 0.5) t + 1.0 else t;
+    return @bitCast(@as(u64, @bitCast(mag)) | sign);
+}
+
+pub fn roundF32Impl(x: f32) f32 {
+    const u: u32 = @bitCast(x);
+    const sign: u32 = u & 0x8000_0000;
+    const absu: u32 = u & 0x7fff_ffff;
+    if (absu >= 0x4b00_0000) return x;
+    if (absu < 0x3f00_0000) return @bitCast(sign);
+    const ax: f32 = @bitCast(absu);
+    const t: f32 = @trunc(ax);
+    const mag: f32 = if (ax - t >= 0.5) t + 1.0 else t;
+    return @bitCast(@as(u32, @bitCast(mag)) | sign);
+}
+
 pub inline fn tkyValAsString(v: TkyVal) ?*const TkyString {
     if (v.tag != TKY_TAG_OBJ) return null;
     const obj = v.payload.obj orelse return null;
@@ -620,6 +645,60 @@ pub fn mul128Limbs(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) [2]u64 {
     const hi_carry: u64 = p11 +% (p01 >> 32) +% (p10 >> 32) +% (mid >> 32);
     const hi: u64 = hi_carry +% (a_lo *% b_hi) +% (a_hi *% b_lo);
     return .{ lo, hi };
+}
+
+pub const UDivMod128 = struct {
+    q: [2]u64,
+    r: [2]u64,
+};
+
+pub fn udivmod128Limbs(n_lo: u64, n_hi: u64, d_lo: u64, d_hi: u64) UDivMod128 {
+    if (d_lo == 0 and d_hi == 0) @trap();
+    if (n_hi == 0 and d_hi == 0) {
+        return .{ .q = .{ n_lo / d_lo, 0 }, .r = .{ n_lo % d_lo, 0 } };
+    }
+    var q_lo: u64 = 0;
+    var q_hi: u64 = 0;
+    var r_lo: u64 = 0;
+    var r_hi: u64 = 0;
+    var cur_lo: u64 = n_lo;
+    var cur_hi: u64 = n_hi;
+    var i: u32 = 0;
+    while (i < 128) : (i += 1) {
+        const top_bit: u64 = cur_hi >> 63;
+        cur_hi = (cur_hi << 1) | (cur_lo >> 63);
+        cur_lo = cur_lo << 1;
+        const r_carry: u64 = r_hi >> 63;
+        r_hi = (r_hi << 1) | (r_lo >> 63);
+        r_lo = (r_lo << 1) | top_bit;
+        q_hi = (q_hi << 1) | (q_lo >> 63);
+        q_lo = q_lo << 1;
+        if (r_carry != 0 or r_hi > d_hi or (r_hi == d_hi and r_lo >= d_lo)) {
+            const borrow: u64 = @intFromBool(r_lo < d_lo);
+            r_lo = r_lo -% d_lo;
+            r_hi = r_hi -% d_hi -% borrow;
+            q_lo |= 1;
+        }
+    }
+    return .{ .q = .{ q_lo, q_hi }, .r = .{ r_lo, r_hi } };
+}
+
+pub fn neg128Limbs(lo: u64, hi: u64) [2]u64 {
+    const nlo: u64 = (~lo) +% 1;
+    const carry: u64 = @intFromBool(nlo == 0);
+    const nhi: u64 = (~hi) +% carry;
+    return .{ nlo, nhi };
+}
+
+pub fn sdivmod128Limbs(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) UDivMod128 {
+    const a_neg = (a_hi >> 63) != 0;
+    const b_neg = (b_hi >> 63) != 0;
+    const ua = if (a_neg) neg128Limbs(a_lo, a_hi) else [2]u64{ a_lo, a_hi };
+    const ub = if (b_neg) neg128Limbs(b_lo, b_hi) else [2]u64{ b_lo, b_hi };
+    const ures = udivmod128Limbs(ua[0], ua[1], ub[0], ub[1]);
+    const q = if (a_neg != b_neg) neg128Limbs(ures.q[0], ures.q[1]) else ures.q;
+    const r = if (a_neg) neg128Limbs(ures.r[0], ures.r[1]) else ures.r;
+    return .{ .q = q, .r = r };
 }
 
 test "abi layout and value constructors" {

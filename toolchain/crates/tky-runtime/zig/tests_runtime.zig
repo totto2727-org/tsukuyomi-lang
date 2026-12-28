@@ -2857,3 +2857,105 @@ test "AoS arrays (POD and low-RC): push, get, set, self-overwrite, COW, slice, c
 
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+test "wasm round and roundf IEEE-754 edge cases" {
+    const neg_zero64: f64 = -0.0;
+    const pos_zero64: f64 = 0.0;
+    const below_half64: f64 = @bitCast(@as(u64, 0x3fdf_ffff_ffff_ffff));
+    const neg_below_half64: f64 = -below_half64;
+    const two52: f64 = 4503599627370496.0;
+    try std.testing.expect(std.math.isNan(abi.roundF64Impl(std.math.nan(f64))));
+    try std.testing.expectEqual(@as(u64, @bitCast(pos_zero64)), @as(u64, @bitCast(abi.roundF64Impl(pos_zero64))));
+    try std.testing.expectEqual(@as(u64, @bitCast(neg_zero64)), @as(u64, @bitCast(abi.roundF64Impl(neg_zero64))));
+    try std.testing.expectEqual(std.math.inf(f64), abi.roundF64Impl(std.math.inf(f64)));
+    try std.testing.expectEqual(-std.math.inf(f64), abi.roundF64Impl(-std.math.inf(f64)));
+    try std.testing.expectEqual(@as(f64, 1.0), abi.roundF64Impl(0.5));
+    try std.testing.expectEqual(@as(f64, -1.0), abi.roundF64Impl(-0.5));
+    try std.testing.expectEqual(@as(f64, 2.0), abi.roundF64Impl(1.5));
+    try std.testing.expectEqual(@as(f64, -2.0), abi.roundF64Impl(-1.5));
+    try std.testing.expectEqual(@as(f64, 3.0), abi.roundF64Impl(2.5));
+    try std.testing.expectEqual(@as(f64, -3.0), abi.roundF64Impl(-2.5));
+    try std.testing.expectEqual(@as(u64, @bitCast(pos_zero64)), @as(u64, @bitCast(abi.roundF64Impl(below_half64))));
+    try std.testing.expectEqual(@as(u64, @bitCast(neg_zero64)), @as(u64, @bitCast(abi.roundF64Impl(neg_below_half64))));
+    try std.testing.expectEqual(two52, abi.roundF64Impl(two52 - 0.5));
+    try std.testing.expectEqual(-two52, abi.roundF64Impl(-(two52 - 0.5)));
+    try std.testing.expectEqual(two52, abi.roundF64Impl(two52));
+    try std.testing.expectEqual(-two52, abi.roundF64Impl(-two52));
+
+    const neg_zero32: f32 = -0.0;
+    const pos_zero32: f32 = 0.0;
+    const below_half32: f32 = @bitCast(@as(u32, 0x3eff_ffff));
+    const neg_below_half32: f32 = -below_half32;
+    const two23: f32 = 8388608.0;
+    try std.testing.expect(std.math.isNan(abi.roundF32Impl(std.math.nan(f32))));
+    try std.testing.expectEqual(@as(u32, @bitCast(pos_zero32)), @as(u32, @bitCast(abi.roundF32Impl(pos_zero32))));
+    try std.testing.expectEqual(@as(u32, @bitCast(neg_zero32)), @as(u32, @bitCast(abi.roundF32Impl(neg_zero32))));
+    try std.testing.expectEqual(std.math.inf(f32), abi.roundF32Impl(std.math.inf(f32)));
+    try std.testing.expectEqual(-std.math.inf(f32), abi.roundF32Impl(-std.math.inf(f32)));
+    try std.testing.expectEqual(@as(f32, 1.0), abi.roundF32Impl(0.5));
+    try std.testing.expectEqual(@as(f32, -1.0), abi.roundF32Impl(-0.5));
+    try std.testing.expectEqual(@as(f32, 2.0), abi.roundF32Impl(1.5));
+    try std.testing.expectEqual(@as(f32, -2.0), abi.roundF32Impl(-1.5));
+    try std.testing.expectEqual(@as(f32, 3.0), abi.roundF32Impl(2.5));
+    try std.testing.expectEqual(@as(f32, -3.0), abi.roundF32Impl(-2.5));
+    try std.testing.expectEqual(@as(u32, @bitCast(pos_zero32)), @as(u32, @bitCast(abi.roundF32Impl(below_half32))));
+    try std.testing.expectEqual(@as(u32, @bitCast(neg_zero32)), @as(u32, @bitCast(abi.roundF32Impl(neg_below_half32))));
+    try std.testing.expectEqual(two23, abi.roundF32Impl(two23 - 0.5));
+    try std.testing.expectEqual(-two23, abi.roundF32Impl(-(two23 - 0.5)));
+    try std.testing.expectEqual(two23, abi.roundF32Impl(two23));
+    try std.testing.expectEqual(-two23, abi.roundF32Impl(-two23));
+}
+
+test "wasm udivmod128Limbs and sdivmod128Limbs compiler-rt edge cases" {
+    const max64: u64 = std.math.maxInt(u64);
+    const highBit: u64 = @as(u64, 1) << 63;
+
+    // 64-bit fast path
+    const f1 = abi.udivmod128Limbs(100, 0, 7, 0);
+    try std.testing.expectEqual([2]u64{ 14, 0 }, f1.q);
+    try std.testing.expectEqual([2]u64{ 2, 0 }, f1.r);
+
+    // 128-bit by 64-bit: (1<<64) / 3 and maxInt(u128) / 10
+    const p1 = abi.udivmod128Limbs(0, 1, 3, 0);
+    try std.testing.expectEqual([2]u64{ 0x5555_5555_5555_5555, 0 }, p1.q);
+    try std.testing.expectEqual([2]u64{ 1, 0 }, p1.r);
+    const p2 = abi.udivmod128Limbs(max64, max64, 10, 0);
+    const max128_q: u128 = std.math.maxInt(u128) / 10;
+    const max128_r: u128 = std.math.maxInt(u128) % 10;
+    try std.testing.expectEqual([2]u64{ @truncate(max128_q), @truncate(max128_q >> 64) }, p2.q);
+    try std.testing.expectEqual([2]u64{ @truncate(max128_r), @truncate(max128_r >> 64) }, p2.r);
+
+    // 128-bit by d >= 2^127 (exercises r_carry)
+    const big1 = abi.udivmod128Limbs(100, highBit, 3, highBit);
+    try std.testing.expectEqual([2]u64{ 1, 0 }, big1.q);
+    try std.testing.expectEqual([2]u64{ 97, 0 }, big1.r);
+    const big2 = abi.udivmod128Limbs(max64, max64, 1, highBit);
+    try std.testing.expectEqual([2]u64{ 1, 0 }, big2.q);
+    try std.testing.expectEqual([2]u64{ max64 - 1, highBit - 1 }, big2.r);
+
+    // n < d and n == d
+    const lt = abi.udivmod128Limbs(5, 2, 6, 2);
+    try std.testing.expectEqual([2]u64{ 0, 0 }, lt.q);
+    try std.testing.expectEqual([2]u64{ 5, 2 }, lt.r);
+    const eq = abi.udivmod128Limbs(5, 2, 5, 2);
+    try std.testing.expectEqual([2]u64{ 1, 0 }, eq.q);
+    try std.testing.expectEqual([2]u64{ 0, 0 }, eq.r);
+
+    // Signed: all 4 sign combinations + minInt(i128) / 2
+    const m7 = abi.neg128Limbs(7, 0);
+    const m3 = abi.neg128Limbs(3, 0);
+    const m2 = abi.neg128Limbs(2, 0);
+    const m1 = abi.neg128Limbs(1, 0);
+    const s1 = abi.sdivmod128Limbs(m7[0], m7[1], 3, 0);
+    try std.testing.expectEqual(m2, s1.q);
+    try std.testing.expectEqual(m1, s1.r);
+    const s2 = abi.sdivmod128Limbs(7, 0, m3[0], m3[1]);
+    try std.testing.expectEqual(m2, s2.q);
+    try std.testing.expectEqual([2]u64{ 1, 0 }, s2.r);
+    const s3 = abi.sdivmod128Limbs(m7[0], m7[1], m3[0], m3[1]);
+    try std.testing.expectEqual([2]u64{ 2, 0 }, s3.q);
+    try std.testing.expectEqual(m1, s3.r);
+    const s4 = abi.sdivmod128Limbs(0, highBit, 2, 0);
+    try std.testing.expectEqual([2]u64{ 0, @as(u64, 0xc000_0000_0000_0000) }, s4.q);
+    try std.testing.expectEqual([2]u64{ 0, 0 }, s4.r);
+}
