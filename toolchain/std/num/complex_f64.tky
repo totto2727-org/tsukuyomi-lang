@@ -1,0 +1,686 @@
+-- Pure portable IEEE-754 Complex F64 operations:
+--   overflow/underflow-safe hypot (abs), Smith's scaled division algorithm,
+--   C99 Annex G NaN/Infinity/signed-zero edge cases, and elementary/transcendental functions.
+
+-- ---- Exact IEEE-754 binary64 constants (fdlibm bit patterns) ----
+
+fn cf64PosInf : Unit -> F64
+fn cf64PosInf () = @f64.fromBits 9218868437227405312
+
+fn cf64NegInf : Unit -> F64
+fn cf64NegInf () = @f64.fromBits (((-9223372036854775807) - 1) + 9218868437227405312)
+
+fn cf64NaN : Unit -> F64
+fn cf64NaN () = @f64.fromBits 9221120237041090560
+
+fn cf64NegZero : Unit -> F64
+fn cf64NegZero () = @f64.fromBits ((-9223372036854775807) - 1)
+
+fn cf64Pi : Unit -> F64
+fn cf64Pi () = @f64.fromBits 4614256656552045848
+
+fn cf64HalfPi : Unit -> F64
+fn cf64HalfPi () = @f64.fromBits 4609753056924675352
+
+fn cf64HalfPi1 : Unit -> F64
+fn cf64HalfPi1 () = @f64.fromBits 4609753056924401664
+
+fn cf64HalfPi2 : Unit -> F64
+fn cf64HalfPi2 () = @f64.fromBits 4454258360616747008
+
+fn cf64HalfPi3 : Unit -> F64
+fn cf64HalfPi3 () = @f64.fromBits 4297306550709743731
+
+fn cf64QuarterPi : Unit -> F64
+fn cf64QuarterPi () = @f64.fromBits 4605249457297304856
+
+fn cf64SixthPi : Unit -> F64
+fn cf64SixthPi () = @f64.fromBits 4602891378046628710
+
+fn cf64Ln2 : Unit -> F64
+fn cf64Ln2 () = @f64.fromBits 4604418534313441775
+
+fn cf64Ln2Hi : Unit -> F64
+fn cf64Ln2Hi () = @f64.fromBits 4604418534311723008
+
+fn cf64Ln2Lo : Unit -> F64
+fn cf64Ln2Lo () = @f64.fromBits 4461442080421002358
+
+fn cf64InvLn2 : Unit -> F64
+fn cf64InvLn2 () = @f64.fromBits 4609176140021203710
+
+fn cf64InvHalfPi : Unit -> F64
+fn cf64InvHalfPi () = @f64.fromBits 4603909380684499075
+
+fn cf64Sqrt2 : Unit -> F64
+fn cf64Sqrt2 () = @f64.fromBits 4609047870845172685
+
+fn cf64Sqrt3 : Unit -> F64
+fn cf64Sqrt3 () = @f64.fromBits 4610479282544200874
+
+fn cf64TanPi12 : Unit -> F64
+fn cf64TanPi12 () = @f64.fromBits 4598498563450654038
+
+-- ---- IEEE-754 bit helpers ----
+
+fn cf64Signbit : F64 -> Bool
+fn cf64Signbit x = @f64.toBits x < 0
+
+fn cf64Copysign : F64 -> F64 -> F64
+fn cf64Copysign mag sgn =
+  let signMask = (-9223372036854775807) - 1
+  let magMask = 9223372036854775807
+  @f64.fromBits (@int.bitOr (@int.bitAnd (@f64.toBits mag) magMask) (@int.bitAnd (@f64.toBits sgn) signMask))
+
+-- Pure IEEE-754 half-away-from-zero round (avoids llvm.round.f64 -> libm `round` on wasm32).
+fn cf64Round : F64 -> F64
+fn cf64Round x =
+  if not (@f64.isFinite x) then x
+  else
+    let ax = @f64.abs x
+    if ax >= 4503599627370496.0 then x
+    else
+      let fl = @f64.floor ax
+      let r = if ax - fl >= 0.5 then fl + 1.0 else fl
+      cf64Copysign r x
+
+fn cf64Ldexp : F64 -> Int -> F64
+fn cf64Ldexp x k =
+  if k == 0 || x == 0.0 || not (@f64.isFinite x) then x
+  else if k > 2100 then cf64Copysign (cf64PosInf ()) x
+  else if k < -2100 then cf64Copysign 0.0 x
+  else
+    let step = if k > 512 then 512 else if k < -512 then -512 else k
+    let factor = @f64.fromBits ((step + 1023) * 4503599627370496)
+    cf64Ldexp (x * factor) (k - step)
+
+-- Binary exponent of a finite non-zero F64 (supports subnormals down to 2^-1074).
+fn cf64Ilogb : F64 -> Int
+fn cf64Ilogb x =
+  let magBits = @int.bitAnd (@f64.toBits x) 9223372036854775807
+  let exp = magBits / 4503599627370496
+  if exp == 0 then
+    let scaled = @f64.abs x * 18014398509481984.0
+    let sBits = @int.bitAnd (@f64.toBits scaled) 9223372036854775807
+    let sExp = sBits / 4503599627370496
+    (sExp - 1023) - 54
+  else
+    exp - 1023
+
+fn cf64Frexp : F64 -> (F64, Int)
+fn cf64Frexp x =
+  let k = cf64Ilogb x
+  (cf64Ldexp (@f64.abs x) (0 - k - 1), k + 1)
+
+-- C99 Annex G / F.9.4.3 overflow- and underflow-safe hypot.
+fn cf64Hypot : F64 -> F64 -> F64
+fn cf64Hypot x y =
+  if @f64.isInf x || @f64.isInf y then cf64PosInf ()
+  else if @f64.isNaN x || @f64.isNaN y then cf64NaN ()
+  else
+    let ax = @f64.abs x
+    let ay = @f64.abs y
+    let hi = if ax >= ay then ax else ay
+    let lo = if ax >= ay then ay else ax
+    if hi == 0.0 then 0.0
+    else
+      let r = lo / hi
+      hi * @f64.sqrt (1.0 + r * r)
+
+-- ---- Real elementary helpers (portable F64, zero external calls) ----
+
+fn cf64ExpPoly : F64 -> Int -> F64 -> F64
+fn cf64ExpPoly r i acc =
+  if i <= 0 then acc
+  else
+    let d : F64 = @numrt.cast i
+    cf64ExpPoly r (i - 1) (1.0 + (r * acc) / d)
+
+fn cf64Exp : F64 -> F64
+fn cf64Exp x =
+  if @f64.isNaN x then cf64NaN ()
+  else if @f64.isInf x then
+    if x > 0.0 then cf64PosInf () else 0.0
+  else if x == 0.0 then 1.0
+  else if x > 709.782712893384 then cf64PosInf ()
+  else if x < -745.1332191019412 then 0.0
+  else
+    let kf = cf64Round (x * cf64InvLn2 ())
+    let k : Int = @numrt.cast kf
+    let r = (x - kf * cf64Ln2Hi ()) - kf * cf64Ln2Lo ()
+    let poly = cf64ExpPoly r 14 1.0
+    cf64Ldexp poly k
+
+fn cf64LnOddSeries : F64 -> Int -> F64 -> F64
+fn cf64LnOddSeries u2 oddDen acc =
+  if oddDen < 1 then acc
+  else
+    let d : F64 = @numrt.cast oddDen
+    cf64LnOddSeries u2 (oddDen - 2) ((1.0 / d) + u2 * acc)
+
+fn cf64Log1p : F64 -> F64
+fn cf64Log1p x =
+  if @f64.isNaN x then cf64NaN ()
+  else if x < -1.0 then cf64NaN ()
+  else if x == -1.0 then cf64NegInf ()
+  else if @f64.isInf x then cf64PosInf ()
+  else if x == 0.0 then x
+  else if @f64.abs x <= 0.5 then
+    let u = x / (2.0 + x)
+    let u2 = u * u
+    2.0 * u * cf64LnOddSeries u2 23 0.0
+  else
+    cf64Ln (1.0 + x)
+
+fn cf64Ln : F64 -> F64
+fn cf64Ln x =
+  if @f64.isNaN x then cf64NaN ()
+  else if x == 0.0 then cf64NegInf ()
+  else if x < 0.0 then cf64NaN ()
+  else if @f64.isInf x then cf64PosInf ()
+  else
+    let (m0, k0) = cf64Frexp x
+    let halfSqrt2 = 0.5 * cf64Sqrt2 ()
+    let (m, k) = if m0 < halfSqrt2 then (m0 * 2.0, k0 - 1) else (m0, k0)
+    let u = (m - 1.0) / (m + 1.0)
+    let u2 = u * u
+    let lnM = 2.0 * u * cf64LnOddSeries u2 23 0.0
+    if k == 0 then lnM
+    else
+      let kf : F64 = @numrt.cast k
+      (lnM + kf * cf64Ln2Lo ()) + kf * cf64Ln2Hi ()
+
+fn cf64SinPoly : F64 -> F64
+fn cf64SinPoly r =
+  let z = r * r
+  let a8 = 1.0 - z / 272.0
+  let a7 = 1.0 - (z * a8) / 210.0
+  let a6 = 1.0 - (z * a7) / 156.0
+  let a5 = 1.0 - (z * a6) / 110.0
+  let a4 = 1.0 - (z * a5) / 72.0
+  let a3 = 1.0 - (z * a4) / 42.0
+  let a2 = 1.0 - (z * a3) / 20.0
+  let a1 = 1.0 - (z * a2) / 6.0
+  r * a1
+
+fn cf64CosPoly : F64 -> F64
+fn cf64CosPoly r =
+  let z = r * r
+  let a8 = 1.0 - z / 240.0
+  let a7 = 1.0 - (z * a8) / 182.0
+  let a6 = 1.0 - (z * a7) / 132.0
+  let a5 = 1.0 - (z * a6) / 90.0
+  let a4 = 1.0 - (z * a5) / 56.0
+  let a3 = 1.0 - (z * a4) / 30.0
+  let a2 = 1.0 - (z * a3) / 12.0
+  1.0 - (z * a2) / 2.0
+
+fn cf64TrigComp : Int -> F64 -> F64
+fn cf64TrigComp quad r =
+  let v = if quad % 2 == 0 then cf64SinPoly r else cf64CosPoly r
+  if quad < 2 then v else -v
+
+fn cf64SinCos : F64 -> (F64, F64)
+fn cf64SinCos x =
+  if not (@f64.isFinite x) then (cf64NaN (), cf64NaN ())
+  else if x == 0.0 then (x, 1.0)
+  else if @f64.abs x > 1.0e15 then
+    -- Reduce large finite values without overflowing integer quadrant casts.
+    let tau = 2.0 * cf64Pi ()
+    let turns = cf64Round (x / tau)
+    let rem = x - turns * tau
+    let qf = cf64Round (rem * cf64InvHalfPi ())
+    let q : Int = @numrt.cast qf
+    let quad = ((q % 4) + 4) % 4
+    let r = ((rem - qf * cf64HalfPi1 ()) - qf * cf64HalfPi2 ()) - qf * cf64HalfPi3 ()
+    (cf64TrigComp quad r, cf64TrigComp ((quad + 1) % 4) r)
+  else
+    let qf = cf64Round (x * cf64InvHalfPi ())
+    let q : Int = @numrt.cast qf
+    let quad = ((q % 4) + 4) % 4
+    let r = ((x - qf * cf64HalfPi1 ()) - qf * cf64HalfPi2 ()) - qf * cf64HalfPi3 ()
+    (cf64TrigComp quad r, cf64TrigComp ((quad + 1) % 4) r)
+
+fn cf64AtanSeries : F64 -> Int -> F64 -> F64
+fn cf64AtanSeries u2 k acc =
+  if k < 0 then acc
+  else
+    let d : F64 = @numrt.cast (2 * k + 1)
+    cf64AtanSeries u2 (k - 1) ((1.0 / d) - u2 * acc)
+
+fn cf64Atan : F64 -> F64
+fn cf64Atan x =
+  if @f64.isNaN x then cf64NaN ()
+  else if @f64.isInf x then cf64Copysign (cf64HalfPi ()) x
+  else if x == 0.0 then x
+  else
+    let neg = cf64Signbit x
+    let ax = @f64.abs x
+    let (recip, x1) = if ax > 1.0 then (true, 1.0 / ax) else (false, ax)
+    let (shifted, x2) =
+      if x1 > cf64TanPi12 () then
+        let s3 = cf64Sqrt3 ()
+        (true, (x1 * s3 - 1.0) / (s3 + x1))
+      else (false, x1)
+    let r0 = x2 * cf64AtanSeries (x2 * x2) 12 0.0
+    let r1 = if shifted then r0 + cf64SixthPi () else r0
+    let r2 = if recip then cf64HalfPi () - r1 else r1
+    if neg then -r2 else r2
+
+fn cf64Atan2 : F64 -> F64 -> F64
+fn cf64Atan2 y x =
+  if @f64.isNaN y || @f64.isNaN x then cf64NaN ()
+  else if @f64.isInf x then
+    if @f64.isInf y then
+      if x > 0.0 then cf64Copysign (cf64QuarterPi ()) y
+      else cf64Copysign (3.0 * cf64QuarterPi ()) y
+    else if x > 0.0 then cf64Copysign 0.0 y
+    else cf64Copysign (cf64Pi ()) y
+  else if @f64.isInf y then
+    cf64Copysign (cf64HalfPi ()) y
+  else if y == 0.0 then
+    if cf64Signbit x then cf64Copysign (cf64Pi ()) y else y
+  else if x == 0.0 then
+    if y > 0.0 then cf64HalfPi () else -cf64HalfPi ()
+  else
+    let a = cf64Atan (@f64.abs (y / x))
+    if cf64Signbit x then
+      cf64Copysign (cf64Pi () - a) y
+    else
+      cf64Copysign a y
+
+fn cf64Sinh : F64 -> F64
+fn cf64Sinh x =
+  if @f64.isNaN x then cf64NaN ()
+  else if @f64.isInf x then x
+  else if x == 0.0 then x
+  else
+    let ax = @f64.abs x
+    if ax < 0.05 then
+      let x2 = x * x
+      x * (1.0 + x2 * ((1.0 / 6.0) + x2 * ((1.0 / 120.0) + x2 * (1.0 / 5040.0))))
+    else if ax <= 709.782712893384 then
+      let e = cf64Exp ax
+      cf64Copysign (0.5 * (e - 1.0 / e)) x
+    else if ax <= 710.4758600739439 then
+      let eh = cf64Exp (0.5 * ax)
+      cf64Copysign ((0.5 * eh) * eh) x
+    else
+      cf64Copysign (cf64PosInf ()) x
+
+fn cf64Cosh : F64 -> F64
+fn cf64Cosh x =
+  if @f64.isNaN x then cf64NaN ()
+  else if @f64.isInf x then cf64PosInf ()
+  else
+    let ax = @f64.abs x
+    if ax <= 709.782712893384 then
+      let e = cf64Exp ax
+      0.5 * (e + 1.0 / e)
+    else if ax <= 710.4758600739439 then
+      let eh = cf64Exp (0.5 * ax)
+      (0.5 * eh) * eh
+    else
+      cf64PosInf ()
+
+fn cf64Tanh : F64 -> F64
+fn cf64Tanh x =
+  if @f64.isNaN x then cf64NaN ()
+  else if @f64.isInf x then cf64Copysign 1.0 x
+  else if x == 0.0 then x
+  else
+    let ax = @f64.abs x
+    if ax > 20.0 then cf64Copysign 1.0 x
+    else if ax < 0.05 then
+      let r = 2.0 * ax
+      let e2m1 = r * (1.0 + r * (0.5 + r * ((1.0 / 6.0) + r * ((1.0 / 24.0) + r * ((1.0 / 120.0) + r * ((1.0 / 720.0) + r * (1.0 / 5040.0)))))))
+      cf64Copysign (e2m1 / (e2m1 + 2.0)) x
+    else
+      let e2 = cf64Exp (2.0 * ax)
+      cf64Copysign ((e2 - 1.0) / (e2 + 1.0)) x
+
+-- ---- Public Complex F64 API ----
+
+pub fn complexF64Zero : Unit -> Complex F64
+pub fn complexF64Zero () = Complex { re = 0.0, im = 0.0 }
+
+pub fn complexF64One : Unit -> Complex F64
+pub fn complexF64One () = Complex { re = 1.0, im = 0.0 }
+
+pub fn complexF64I : Unit -> Complex F64
+pub fn complexF64I () = Complex { re = 0.0, im = 1.0 }
+
+pub fn complexF64FromReal : F64 -> Complex F64
+pub fn complexF64FromReal x = Complex { re = x, im = 0.0 }
+
+pub fn complexF64IsNaN : Complex F64 -> Bool
+pub fn complexF64IsNaN z = @f64.isNaN z.re || @f64.isNaN z.im
+
+-- C99 Annex G G.3: complex value with any infinite part is infinite even if the other part is NaN.
+pub fn complexF64IsInf : Complex F64 -> Bool
+pub fn complexF64IsInf z = @f64.isInf z.re || @f64.isInf z.im
+
+pub fn complexF64IsFinite : Complex F64 -> Bool
+pub fn complexF64IsFinite z = @f64.isFinite z.re && @f64.isFinite z.im
+
+pub fn complexF64Abs : Complex F64 -> F64
+pub fn complexF64Abs z = cf64Hypot z.re z.im
+
+pub fn complexF64Hypot : Complex F64 -> F64
+pub fn complexF64Hypot z = cf64Hypot z.re z.im
+
+pub fn complexF64Arg : Complex F64 -> F64
+pub fn complexF64Arg z = cf64Atan2 z.im z.re
+
+pub fn complexF64Polar : F64 -> F64 -> Complex F64
+pub fn complexF64Polar r theta =
+  let (s, c) = cf64SinCos theta
+  Complex { re = r * c, im = r * s }
+
+-- C99 Annex G G.5.1 multiplication with infinity recovery.
+pub fn complexF64Mul : Complex F64 -> Complex F64 -> Complex F64
+pub fn complexF64Mul z w =
+  let a0 = z.re
+  let b0 = z.im
+  let c0 = w.re
+  let d0 = w.im
+  let ac = a0 * c0
+  let bd = b0 * d0
+  let ad = a0 * d0
+  let bc = b0 * c0
+  let x0 = ac - bd
+  let y0 = ad + bc
+  if @f64.isNaN x0 && @f64.isNaN y0 then
+    let zInf = @f64.isInf a0 || @f64.isInf b0
+    let wInf = @f64.isInf c0 || @f64.isInf d0
+    let a1 = if zInf then cf64Copysign (if @f64.isInf a0 then 1.0 else 0.0) a0 else a0
+    let b1 = if zInf then cf64Copysign (if @f64.isInf b0 then 1.0 else 0.0) b0 else b0
+    let c1 = if wInf then cf64Copysign (if @f64.isInf c0 then 1.0 else 0.0) c0 else c0
+    let d1 = if wInf then cf64Copysign (if @f64.isInf d0 then 1.0 else 0.0) d0 else d0
+    let a2 = if (not zInf) && wInf && @f64.isNaN a1 then cf64Copysign 0.0 a1 else a1
+    let b2 = if (not zInf) && wInf && @f64.isNaN b1 then cf64Copysign 0.0 b1 else b1
+    let c2 = if zInf && (not wInf) && @f64.isNaN c1 then cf64Copysign 0.0 c1 else c1
+    let d2 = if zInf && (not wInf) && @f64.isNaN d1 then cf64Copysign 0.0 d1 else d1
+    let a3 = if (not zInf) && (not wInf) && (@f64.isInf ac || @f64.isInf bd || @f64.isInf ad || @f64.isInf bc) && @f64.isNaN a2 then cf64Copysign 0.0 a2 else a2
+    let b3 = if (not zInf) && (not wInf) && (@f64.isInf ac || @f64.isInf bd || @f64.isInf ad || @f64.isInf bc) && @f64.isNaN b2 then cf64Copysign 0.0 b2 else b2
+    let c3 = if (not zInf) && (not wInf) && (@f64.isInf ac || @f64.isInf bd || @f64.isInf ad || @f64.isInf bc) && @f64.isNaN c2 then cf64Copysign 0.0 c2 else c2
+    let d3 = if (not zInf) && (not wInf) && (@f64.isInf ac || @f64.isInf bd || @f64.isInf ad || @f64.isInf bc) && @f64.isNaN d2 then cf64Copysign 0.0 d2 else d2
+    let recalc = zInf || wInf || @f64.isInf ac || @f64.isInf bd || @f64.isInf ad || @f64.isInf bc
+    if recalc then
+      Complex {
+        re = cf64PosInf () * (a3 * c3 - b3 * d3),
+        im = cf64PosInf () * (a3 * d3 + b3 * c3)
+      }
+    else
+      Complex { re = x0, im = y0 }
+  else
+    Complex { re = x0, im = y0 }
+
+-- Smith's scaled complex division algorithm with full C99 Annex G G.5.1 edge cases.
+pub fn complexF64Div : Complex F64 -> Complex F64 -> Complex F64
+pub fn complexF64Div z w =
+  let a = z.re
+  let b = z.im
+  let c = w.re
+  let d = w.im
+  let denomInf = @f64.isInf c || @f64.isInf d
+  let numInf = @f64.isInf a || @f64.isInf b
+  if denomInf && @f64.isFinite a && @f64.isFinite b then
+    let c1 = cf64Copysign (if @f64.isInf c then 1.0 else 0.0) c
+    let d1 = cf64Copysign (if @f64.isInf d then 1.0 else 0.0) d
+    Complex {
+      re = 0.0 * (a * c1 + b * d1),
+      im = 0.0 * (b * c1 - a * d1)
+    }
+  else if numInf && @f64.isFinite c && @f64.isFinite d then
+    let a1 = cf64Copysign (if @f64.isInf a then 1.0 else 0.0) a
+    let b1 = cf64Copysign (if @f64.isInf b then 1.0 else 0.0) b
+    Complex {
+      re = cf64PosInf () * (a1 * c + b1 * d),
+      im = cf64PosInf () * (b1 * c - a1 * d)
+    }
+  else if (not (@f64.isFinite c)) || (not (@f64.isFinite d)) || (not (@f64.isFinite a)) || (not (@f64.isFinite b)) then
+    Complex { re = cf64NaN (), im = cf64NaN () }
+  else if c == 0.0 && d == 0.0 then
+    let infSgn = cf64Copysign (cf64PosInf ()) c
+    Complex { re = infSgn * a, im = infSgn * b }
+  else
+    let ac = @f64.abs c
+    let ad = @f64.abs d
+    let maxW = if ac >= ad then ac else ad
+    let logbW = cf64Ilogb maxW
+    let cs = cf64Ldexp c (0 - logbW)
+    let ds = cf64Ldexp d (0 - logbW)
+    let aa = @f64.abs a
+    let ab = @f64.abs b
+    let maxA = if aa >= ab then aa else ab
+    let shiftA = if maxA > 1.0e300 then -2 else if maxA > 0.0 && maxA < 1.0e-300 then 128 else 0
+    let aS = if shiftA == 0 then a else cf64Ldexp a shiftA
+    let bS = if shiftA == 0 then b else cf64Ldexp b shiftA
+    let (x0, y0) =
+      if @f64.abs cs >= @f64.abs ds then
+        let r = ds / cs
+        let denom = cs + ds * r
+        ((aS + bS * r) / denom, (bS - aS * r) / denom)
+      else
+        let r = cs / ds
+        let denom = ds + cs * r
+        ((aS * r + bS) / denom, (bS * r - aS) / denom)
+    let scaleBack = 0 - logbW - shiftA
+    if shiftA == 0 then
+      Complex { re = cf64Ldexp x0 (0 - logbW), im = cf64Ldexp y0 (0 - logbW) }
+    else
+      Complex { re = cf64Ldexp x0 scaleBack, im = cf64Ldexp y0 scaleBack }
+
+-- C99 Annex G G.6.4.2 complex square root (checks isInf(im) before isNaN(re)).
+pub fn complexF64Sqrt : Complex F64 -> Complex F64
+pub fn complexF64Sqrt z =
+  let a = z.re
+  let b = z.im
+  if @f64.isInf b then
+    Complex { re = cf64PosInf (), im = b }
+  else if @f64.isNaN a then
+    Complex { re = cf64NaN (), im = cf64NaN () }
+  else if @f64.isInf a then
+    if a < 0.0 then
+      let reOut = if @f64.isNaN b then cf64NaN () else 0.0
+      Complex { re = reOut, im = cf64Copysign (cf64PosInf ()) b }
+    else
+      let imOut = if @f64.isNaN b then cf64NaN () else cf64Copysign 0.0 b
+      Complex { re = cf64PosInf (), im = imOut }
+  else if @f64.isNaN b then
+    Complex { re = cf64NaN (), im = cf64NaN () }
+  else if a == 0.0 && b == 0.0 then
+    Complex { re = 0.0, im = b }
+  else
+    let aa = @f64.abs a
+    let ab = @f64.abs b
+    let maxV = if aa >= ab then aa else ab
+    let shift = if maxV > 1.0e300 then -2 else if maxV < 1.0e-300 then 54 else 0
+    let aS = if shift == 0 then a else cf64Ldexp a shift
+    let bS = if shift == 0 then b else cf64Ldexp b shift
+    let h = cf64Hypot aS bS
+    let w =
+      if aS >= 0.0 then
+        let t = @f64.sqrt (0.5 * (h + aS))
+        Complex { re = t, im = bS / (2.0 * t) }
+      else
+        let t = @f64.sqrt (0.5 * (h - aS))
+        Complex { re = @f64.abs bS / (2.0 * t), im = cf64Copysign t bS }
+    if shift == 0 then w
+    else
+      let back = 0 - (shift / 2)
+      Complex { re = cf64Ldexp w.re back, im = cf64Ldexp w.im back }
+
+-- C99 Annex G G.6.3.1 complex exponential.
+pub fn complexF64Exp : Complex F64 -> Complex F64
+pub fn complexF64Exp z =
+  let x = z.re
+  let y = z.im
+  if @f64.isNaN x then
+    if y == 0.0 then Complex { re = cf64NaN (), im = y }
+    else Complex { re = cf64NaN (), im = cf64NaN () }
+  else if @f64.isInf x then
+    if x < 0.0 then
+      if @f64.isFinite y then
+        let (s, c) = cf64SinCos y
+        Complex { re = 0.0 * c, im = 0.0 * s }
+      else
+        Complex { re = 0.0, im = 0.0 }
+    else if y == 0.0 then
+      Complex { re = cf64PosInf (), im = y }
+    else if not (@f64.isFinite y) then
+      Complex { re = cf64PosInf (), im = cf64NaN () }
+    else
+      let (s, c) = cf64SinCos y
+      Complex { re = cf64PosInf () * c, im = cf64PosInf () * s }
+  else if not (@f64.isFinite y) then
+    Complex { re = cf64NaN (), im = cf64NaN () }
+  else
+    let (s, c) = cf64SinCos y
+    if x > 709.0 && x <= 710.4758600739439 then
+      let eh = cf64Exp (0.5 * x)
+      Complex { re = (eh * c) * eh, im = (eh * s) * eh }
+    else
+      let ex = cf64Exp x
+      Complex { re = ex * c, im = ex * s }
+
+-- C99 Annex G G.6.3.2 complex natural logarithm (alias complexF64Log).
+pub fn complexF64Ln : Complex F64 -> Complex F64
+pub fn complexF64Ln z =
+  let x = z.re
+  let y = z.im
+  if @f64.isNaN x || @f64.isNaN y then
+    if @f64.isInf x || @f64.isInf y then
+      Complex { re = cf64PosInf (), im = cf64NaN () }
+    else
+      Complex { re = cf64NaN (), im = cf64NaN () }
+  else if @f64.isInf x || @f64.isInf y then
+    Complex { re = cf64PosInf (), im = cf64Atan2 y x }
+  else if x == 0.0 && y == 0.0 then
+    Complex { re = cf64NegInf (), im = cf64Atan2 y x }
+  else
+    let ax = @f64.abs x
+    let ay = @f64.abs y
+    let hi = if ax >= ay then ax else ay
+    let lo = if ax >= ay then ay else ax
+    let reVal =
+      if hi > 1.0e150 || hi < 1.0e-150 then
+        let k = cf64Ilogb hi
+        let r = lo / hi
+        let hs = cf64Ldexp hi (0 - k)
+        let kf : F64 = @numrt.cast k
+        cf64Ln (hs * @f64.sqrt (1.0 + r * r)) + kf * cf64Ln2 ()
+      else if hi > 0.7 && hi < 1.3 then
+        0.5 * cf64Log1p ((hi - 1.0) * (hi + 1.0) + lo * lo)
+      else
+        cf64Ln (cf64Hypot ax ay)
+    Complex { re = reVal, im = cf64Atan2 y x }
+
+pub fn complexF64Log : Complex F64 -> Complex F64
+pub fn complexF64Log z = complexF64Ln z
+
+pub fn complexF64Pow : Complex F64 -> Complex F64 -> Complex F64
+pub fn complexF64Pow z w =
+  if w.re == 0.0 && w.im == 0.0 then
+    Complex { re = 1.0, im = 0.0 }
+  else
+    complexF64Exp (complexF64Mul w (complexF64Ln z))
+
+-- C99 Annex G G.6.2.5 complex hyperbolic sine.
+pub fn complexF64Sinh : Complex F64 -> Complex F64
+pub fn complexF64Sinh z =
+  let x = z.re
+  let y = z.im
+  if x == 0.0 && not (@f64.isFinite y) then
+    Complex { re = x, im = cf64NaN () }
+  else if @f64.isNaN x then
+    if y == 0.0 then Complex { re = cf64NaN (), im = y }
+    else Complex { re = cf64NaN (), im = cf64NaN () }
+  else if @f64.isInf x then
+    if y == 0.0 then Complex { re = x, im = y }
+    else if not (@f64.isFinite y) then Complex { re = x, im = cf64NaN () }
+    else
+      let (s, c) = cf64SinCos y
+      Complex { re = x * c, im = cf64PosInf () * s }
+  else if not (@f64.isFinite y) then
+    Complex { re = cf64NaN (), im = cf64NaN () }
+  else
+    let (s, c) = cf64SinCos y
+    Complex { re = cf64Sinh x * c, im = cf64Cosh x * s }
+
+-- C99 Annex G G.6.2.4 complex hyperbolic cosine.
+pub fn complexF64Cosh : Complex F64 -> Complex F64
+pub fn complexF64Cosh z =
+  let x = z.re
+  let y = z.im
+  if x == 0.0 && not (@f64.isFinite y) then
+    Complex { re = cf64NaN (), im = x }
+  else if @f64.isNaN x then
+    if y == 0.0 then Complex { re = cf64NaN (), im = y }
+    else Complex { re = cf64NaN (), im = cf64NaN () }
+  else if @f64.isInf x then
+    if y == 0.0 then Complex { re = cf64PosInf (), im = cf64Copysign 0.0 x * y }
+    else if not (@f64.isFinite y) then Complex { re = cf64PosInf (), im = cf64NaN () }
+    else
+      let (s, c) = cf64SinCos y
+      Complex { re = cf64PosInf () * c, im = x * s }
+  else if not (@f64.isFinite y) then
+    Complex { re = cf64NaN (), im = cf64NaN () }
+  else
+    let (s, c) = cf64SinCos y
+    Complex { re = cf64Cosh x * c, im = cf64Sinh x * s }
+
+-- C99 Annex G G.6.2.6 complex hyperbolic tangent.
+pub fn complexF64Tanh : Complex F64 -> Complex F64
+pub fn complexF64Tanh z =
+  let x = z.re
+  let y = z.im
+  if @f64.isNaN x then
+    if y == 0.0 then Complex { re = cf64NaN (), im = y }
+    else Complex { re = cf64NaN (), im = cf64NaN () }
+  else if @f64.isInf x then
+    if not (@f64.isFinite y) then
+      Complex { re = cf64Copysign 1.0 x, im = 0.0 }
+    else
+      let (s, c) = cf64SinCos (2.0 * y)
+      let _ = c
+      Complex { re = cf64Copysign 1.0 x, im = cf64Copysign 0.0 s }
+  else if not (@f64.isFinite y) then
+    Complex { re = cf64NaN (), im = cf64NaN () }
+  else if @f64.abs x >= 20.0 then
+    let (s, c) = cf64SinCos y
+    let e2 = cf64Exp (-2.0 * @f64.abs x)
+    let imPart = 4.0 * s * c * e2
+    Complex { re = cf64Copysign 1.0 x, im = imPart }
+  else
+    let sh = cf64Sinh x
+    let ch = cf64Cosh x
+    let (s, c) = cf64SinCos y
+    let denom = c * c + sh * sh
+    Complex { re = (sh * ch) / denom, im = (s * c) / denom }
+
+-- C99 Annex G G.6 trigonometric identities: sin(z) = -i*sinh(i*z), cos(z) = cosh(i*z), tan(z) = -i*tanh(i*z).
+pub fn complexF64Sin : Complex F64 -> Complex F64
+pub fn complexF64Sin z =
+  let w = complexF64Sinh (Complex { re = -z.im, im = z.re })
+  Complex { re = w.im, im = -w.re }
+
+pub fn complexF64Cos : Complex F64 -> Complex F64
+pub fn complexF64Cos z =
+  complexF64Cosh (Complex { re = -z.im, im = z.re })
+
+pub fn complexF64Tan : Complex F64 -> Complex F64
+pub fn complexF64Tan z =
+  let w = complexF64Tanh (Complex { re = -z.im, im = z.re })
+  Complex { re = w.im, im = -w.re }
+
+pub fn complexF64ToString : Complex F64 -> String
+pub fn complexF64ToString z =
+  let reStr = @num_core.formatF64Bits (@f64.toBits z.re)
+  if z.im == 0.0 then
+    reStr
+  else if cf64Signbit z.im then
+    reStr ++ " - " ++ @num_core.formatF64Bits (@f64.toBits (@f64.abs z.im)) ++ "i"
+  else
+    reStr ++ " + " ++ @num_core.formatF64Bits (@f64.toBits z.im) ++ "i"
