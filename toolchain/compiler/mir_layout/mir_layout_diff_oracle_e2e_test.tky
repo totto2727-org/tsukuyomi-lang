@@ -1,0 +1,121 @@
+-- Multi-target differential E2E oracle for compiler/mir_layout:
+-- Covers Stage 3 flat AoS records, small vs giant-variant ADTs, and Stage 4 Map/Set/MutableMap/MutableSet.
+-- Matrix: {native, wasm-cm} x {dev, --release ThinLTO} + TKY_RT_STATS=1 RC leak 0.
+
+fn mldOrcFindTky : Unit -> String with { Env, Fs }
+fn mldOrcFindTky () =
+  let fromEnv = @str.trim (@env.getOr "TKY_BIN" "")
+  if @str.len fromEnv > 0 && @fs.exists fromEnv then fromEnv
+  else if @fs.exists "./_build/bin/tky" then "./_build/bin/tky"
+  else "../../_build/bin/tky"
+
+fn mldOrcRmDir : String -> Unit with { Fs }
+fn mldOrcRmDir dir =
+  (@fs.removeAll dir) |> catch | IoError { message = _ } -> ()
+
+fn mldOrcRunCell : String -> String -> String -> Bool -> (Bool, Int, String, String) with { Env, Fs, Proc, Mut }
+fn mldOrcRunCell dir tag backend isRel =
+  let tky = mldOrcFindTky ()
+  let stem = dir ++ "/o_" ++ tag ++ "_" ++ backend ++ (if isRel then "_r" else "_d")
+  let outPath = if backend == "native" then stem else stem ++ ".wasm"
+  let args = @mutableArray.fromArray ["build", "--no-cache", "--jobs", "2"]
+  let _ = if isRel then @mutableArray.push args "--release" else ()
+  let _ =
+    if backend == "wasm-cm" then
+      let _ = @mutableArray.push args "--target"
+      @mutableArray.push args "wasm-cm"
+    else ()
+  let _ = @mutableArray.push args dir
+  let _ = @mutableArray.push args "-o"
+  let _ = @mutableArray.push args outPath
+  let (brc, bout, berr) = (@proc.capture tky (@mutableArray.toArray args)) |> catch | IoError { message } -> (-1, "", message)
+  if brc != 0 then (false, brc, bout, "BUILD FAIL [" ++ tag ++ "/" ++ backend ++ "]: " ++ berr)
+  else
+    let (rrc, rout, rerr) =
+      (
+        if backend == "wasm-cm" then
+          @proc.capture "wasmtime" ["run", "-W", "component-model=y,tail-call=y,simd=y", outPath]
+        else
+          @proc.capture "/usr/bin/env" ["TKY_RT_STATS=1", outPath]
+      ) |> catch | IoError { message } -> (-1, "", message)
+    (true, rrc, rout, rerr)
+
+fn mldOrcMatrixLoop : String -> String -> String -> String -> Array (String, Bool) -> Int -> String -> String with { Env, Fs, Proc, Mut }
+fn mldOrcMatrixLoop dir tag tok expected cells i refOut =
+  if i < 0 || i >= @array.len cells then ""
+  else
+    let (backend, isRel) = @array.at cells i
+    let label = tag ++ "/" ++ backend ++ "/" ++ (if isRel then "rel" else "dev") ++ " replay=" ++ tok
+    let (built, rc, outS, errS) = mldOrcRunCell dir tag backend isRel
+    if not built then errS ++ " replay=" ++ tok
+    else if rc != 0 then label ++ " exit=" ++ @int.toString rc ++ " err=" ++ errS
+    else if @str.contains errS "PERCEUS RC LEAK" then label ++ " LEAK: " ++ errS
+    else if outS != expected then
+      label ++ " expected=[" ++ expected ++ "] got=[" ++ outS ++ "]"
+    else if @str.len refOut > 0 && outS != refOut then
+      label ++ " divergence ref=[" ++ refOut ++ "] got=[" ++ outS ++ "]"
+    else
+      let nextRef = if @str.len refOut == 0 then outS else refOut
+      mldOrcMatrixLoop dir tag tok expected cells (i + 1) nextRef
+
+fn mldOrcVerifyMatrix : String -> String -> String -> String -> String with { Env, Fs, Proc, Mut }
+fn mldOrcVerifyMatrix tag tok mainSrc expected =
+  (
+    let dir = @fs.mkdtemp ("/tmp/tky-mld-orc-" ++ tag ++ "-XXXXXX")
+    let _ = @fs.writeFile (dir ++ "/tky.mod") ("module \"mld_" ++ tag ++ "\"\nversion \"0.1.0\"\n")
+    let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+    let _ = @fs.writeFile (dir ++ "/main.tky") mainSrc
+    let cells = [("native", false), ("native", true), ("wasm-cm", false), ("wasm-cm", true)]
+    let err = mldOrcMatrixLoop dir tag tok expected cells 0 ""
+    let _ = mldOrcRmDir dir
+    err
+  ) |> catch | IoError { message } -> "io=" ++ message
+
+test "mir_layout differential oracle: Stage 3 flat AoS records and small/giant ADTs" =
+  let tok = @oracle.encodeOracleToken 554410 0 [0]
+  let src =
+    "record Pod { flag : Bool, a : Int, b : Int }\n"
+      ++ "fn podScore : Pod -> Int\n"
+      ++ "fn podScore p = if p.flag then p.a + p.b else p.a - p.b\n"
+      ++ "type Mixed =\n"
+      ++ "  | Small Int\n"
+      ++ "  | Giant Int Int Int Int Int\n"
+      ++ "  | Label String\n"
+      ++ "fn score : Mixed -> Int\n"
+      ++ "fn score m =\n"
+      ++ "  match m with\n"
+      ++ "    | Small x -> x\n"
+      ++ "    | Giant a b c d e -> a + b + c + d + e\n"
+      ++ "    | Label s -> @str.len s\n"
+      ++ "pub fn main : Unit -> Unit with { Io }\n"
+      ++ "pub fn main () =\n"
+      ++ "  let ps = [Pod { flag = true, a = 3, b = 4 }, Pod { flag = false, a = 10, b = 2 }]\n"
+      ++ "  let pSum = @array.fold (\\acc p -> acc + podScore p) 0 ps\n"
+      ++ "  let ms = [Small 7, Giant 1 2 3 4 5, Label \"hello\"]\n"
+      ++ "  let mSum = @array.fold (\\acc m -> acc + score m) 0 ms\n"
+      ++ "  let _ = @io.println (@int.toString pSum ++ \":\" ++ @int.toString mSum)\n"
+      ++ "  ()\n"
+  @test.assertEq (mldOrcVerifyMatrix "stage3" tok src "15:27\n") ""
+
+test "mir_layout differential oracle: Stage 4 pure Map, Set, MutableMap, and MutableSet" =
+  let tok = @oracle.encodeOracleToken 554411 0 [0]
+  let src =
+    "record Key { id : Int, tag : Int }\n"
+      ++ "pub fn main : Unit -> Unit with { Io, Mut }\n"
+      ++ "pub fn main () =\n"
+      ++ "  let k1 = Key { id = 1, tag = 2 }\n"
+      ++ "  let k2 = Key { id = 3, tag = 4 }\n"
+      ++ "  let m0 = @map.set (@map.set (@map.empty ()) k1 10) k2 25\n"
+      ++ "  let m1 = @map.set m0 k1 15\n"
+      ++ "  let s0 = @set.add (@set.add (@set.empty ()) k1) k2\n"
+      ++ "  let mm = @mutableMap.new ()\n"
+      ++ "  let _ = @mutableMap.set mm \"alpha\" 100\n"
+      ++ "  let _ = @mutableMap.set mm \"beta\" 23\n"
+      ++ "  let ms = @mutableSet.new ()\n"
+      ++ "  let _ = @mutableSet.add ms k1\n"
+      ++ "  let _ = @mutableSet.add ms k2\n"
+      ++ "  let _ = @mutableSet.add ms k1\n"
+      ++ "  let total = @map.getOr m1 k1 0 + @map.getOr m1 k2 0 + @set.len s0 + @mutableMap.getOr mm \"alpha\" 0 + @mutableMap.getOr mm \"beta\" 0 + @mutableSet.len ms\n"
+      ++ "  let _ = @io.println (@int.toString total)\n"
+      ++ "  ()\n"
+  @test.assertEq (mldOrcVerifyMatrix "stage4" tok src "167\n") ""
