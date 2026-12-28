@@ -1,0 +1,83 @@
+-- Property-based and stateful differential oracle tests for compiler/simd_opt vs scalar loops.
+
+fn sopOrcMkPlan : @simd_opt.ScalarLoopOp -> Int -> @simd_opt.VectorizedLoopPlan
+fn sopOrcMkPlan op endIdx =
+  let bA = @simd_opt.LoopBufRef { bufId = 0, kind = @simd_opt.BufSlab, aliasGroup = 0, isAligned64 = true, byteOffset = 0 }
+  let bB = @simd_opt.LoopBufRef { bufId = 1, kind = @simd_opt.BufSlab, aliasGroup = 1, isAligned64 = true, byteOffset = 0 }
+  let bOut = @simd_opt.LoopBufRef { bufId = 2, kind = @simd_opt.BufMutBuf, aliasGroup = 2, isAligned64 = true, byteOffset = 0 }
+  let loop = @simd_opt.CountedLoop {
+    loopId = 1,
+    elemTy = @simd_opt.mkSimdTy @simd_opt.SeI32 4,
+    startIdx = 0,
+    endIdx = endIdx,
+    step = 1,
+    hasInnerSafepoint = true,
+    hasSideEffects = false,
+    op = op,
+    inputs = [bA, bB],
+    hasOutput = true,
+    output = bOut
+  }
+  let sm = @simd_opt.stripMineLoop loop 1024
+  match @simd_opt.autoVectorize sm with
+    | @simd_opt.VecOk p -> p
+    | @simd_opt.VecSkip _ ->
+      @simd_opt.VectorizedLoopPlan {
+        stripMined = sm, lanes = 4, vecWidthBytes = 16,
+        aliasGuard = @simd_opt.ProvenDisjoint, hasScalarFallback = false, hasScalarTail = true, simdOpKind = "zip"
+      }
+
+test "simd_opt evalZipAddPlan, evalMapAddPlan, evalFillPlan, and evalReducePlan match scalar oracle" =
+  let cfg = @pbt.CheckConfig { seed = 554374, iterations = 100, maxShrinks = 25, maxSize = 20 }
+  let gen = @pbt.tuple3 (@pbt.arrayOf (@pbt.intRange (-200) 200) 0 19) (@pbt.arrayOf (@pbt.intRange (-200) 200) 0 19) (@pbt.intRange (-50) 50)
+  let res = @pbt.checkDetailed cfg gen (\triple ->
+    let (a0, b0, bias) = triple
+    let n = if @array.len a0 <= @array.len b0 then @array.len a0 else @array.len b0
+    let a = @array.sliceClamped a0 0 n
+    let b = @array.sliceClamped b0 0 n
+    let zipPlan = sopOrcMkPlan (@simd_opt.SLZipBinary @simd_opt.SBinAdd) n
+    let dotPlan = sopOrcMkPlan @simd_opt.SLReduceDot n
+    let gotZip = @simd_opt.evalZipAddPlan zipPlan a b
+    let gotMap = @simd_opt.evalMapAddPlan zipPlan a bias
+    let gotFill = @simd_opt.evalFillPlan zipPlan n bias
+    let gotRed = @simd_opt.evalReducePlan dotPlan a b
+    let (_, zipOk) = @pbt.runLoop n (\st ->
+      let (i, ok) = st
+      if i < 0 || i >= n || i >= @array.len gotZip || i >= @array.len a || i >= @array.len b || i >= @array.len gotMap || i >= @array.len gotFill then (false, st)
+      else if @array.at gotZip i == @array.at a i + @array.at b i && @array.at gotMap i == @array.at a i + bias && @array.at gotFill i == bias then
+        (true, (i + 1, ok))
+      else (false, (i + 1, false))
+    ) (0, true)
+    let (_, expRed) = @pbt.runLoop n (\st ->
+      let (i, acc) = st
+      if i < 0 || i >= n || i >= @array.len a || i >= @array.len b then (false, st)
+      else (true, (i + 1, acc + @array.at a i * @array.at b i))
+    ) (0, 0)
+    if @array.len gotZip != n || @array.len gotMap != n || @array.len gotFill != n then @pbt.CheckFail "length mismatch"
+    else if not zipOk then @pbt.CheckFail "elementwise SIMD vs scalar mismatch"
+    else if gotRed != expRed then @pbt.CheckFail ("reduce mismatch: got=" ++ @int.toString gotRed ++ " exp=" ++ @int.toString expRed)
+    else @pbt.CheckPass
+  )
+  match res with
+    | @pbt.PropPassed n -> @test.assertEq n 100
+    | @pbt.PropFailed f -> @test.fail ("replay=" ++ f.replayToken ++ " reason=" ++ f.reason)
+
+test "simd_opt stateful cooperative yield simulation matches chunk ceiling" =
+  let sm : @oracle.StateMachine Int Int Int Int = @oracle.StateMachine {
+    initialModel = \() -> 0,
+    initialSut = \() -> 0,
+    genCmd = \_ prng -> @pbt.nextRange 0 5000 prng,
+    precondition = \_ n -> n >= 0 && n <= 5000,
+    stepModel = \m n -> (m + 1, n),
+    runSut = \sut n ->
+      let plan = sopOrcMkPlan (@simd_opt.SLZipBinary @simd_opt.SBinAdd) n
+      let (processed, _, _) = @simd_opt.simulateCooperativeYield plan.stripMined 2 n
+      (sut + 1, processed),
+    postcondition = \_ _ mRes sRes -> mRes == sRes,
+    invariant = \m sut -> m == sut,
+    formatCmd = \n -> "YieldSim(" ++ @int.toString n ++ ")"
+  }
+  let cfg = @oracle.ModelConfig { seed = 554375, runs = 16, maxSteps = 6, maxShrinks = 15, bfsMaxDepth = 2, bfsMaxStates = 32 }
+  match @oracle.runRandomModel cfg sm with
+    | @oracle.ModelPassed runs _ -> @test.assertEq runs 16
+    | @oracle.ModelFailed fail -> @test.fail ("replay=" ++ fail.replayToken ++ " reason=" ++ fail.reason)

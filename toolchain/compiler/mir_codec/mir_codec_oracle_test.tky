@@ -1,0 +1,183 @@
+-- Property-based and stateful codec roundtrip oracle tests for compiler/mir_codec.
+
+fn mcdOrcGenStmt : @pbt.PrngState -> (@mir.MirStmt, @pbt.PrngState)
+fn mcdOrcGenStmt prng =
+  let (kind, p1) = @pbt.nextRange 0 7 prng
+  let (dst, p2) = @pbt.nextRange 0 30 p1
+  if kind == 0 then (@mir.MSafepoint, p2)
+  else if kind == 1 then
+    let (v, p3) = @pbt.nextRange (-500000) 500000 p2
+    (@mir.MConstInt dst v, p3)
+  else if kind == 2 then
+    let (b, p3) = @pbt.nextBool p2
+    (@mir.MConstBool dst b, p3)
+  else if kind == 3 then
+    let (r, p3) = @pbt.nextRange 0 3 p2
+    let s = if r == 0 then "" else if r == 1 then "a:b\n\"c\"" else if r == 2 then "λ✓" else "sym_" ++ @int.toString dst
+    (@mir.MConstStr dst s, p3)
+  else if kind == 4 then
+    (@mir.MConstUnit dst, p2)
+  else if kind == 5 then
+    (@mir.MAssignCopy dst (@mir.PParam (dst % 4)), p2)
+  else if kind == 6 then
+    (@mir.MConstNum dst @mir.MnI32 42, p2)
+  else
+    (@mir.MRelease dst, p2)
+
+fn mcdOrcGenUnit : @pbt.PrngState -> (@mir.PkgMirUnit, @pbt.PrngState)
+fn mcdOrcGenUnit prng =
+  let (pid, p1) = @pbt.nextRange 0 50 prng
+  let (nStmts, p2) = @pbt.nextRange 0 8 p1
+  let (_, body, p3) = @pbt.runLoop nStmts (\st ->
+    let (i, acc, p) = st
+    let (s, pA) = mcdOrcGenStmt p
+    (true, (i + 1, @array.push acc s, pA))
+  ) (0, [], p2)
+  let (hasMain, p4) = @pbt.nextBool p3
+  let fn0 = @mir.MirFn {
+    symbol = "tky_orc_fn_" ++ @int.toString pid,
+    paramCount = 2,
+    localsCount = 32,
+    body = body,
+    retLocal = 0,
+    simdLocalTys = []
+  }
+  let fm0 = @mir.MirFnFastMeta {
+    symbol = fn0.symbol,
+    paramTys = [@mir.MvInt, @mir.MvBool],
+    retTy = @mir.MvInt,
+    localTys = [@mir.MvInt],
+    invariantObjParams = [false, true],
+    borrowedParam = [-1, 0],
+    fallible = false,
+    needsCtx = hasMain
+  }
+  let u = @mir.PkgMirUnit {
+    pkgId = pid,
+    pkgPath = "orc/pkg" ++ @int.toString pid,
+    functions = [fn0],
+    closures = [],
+    foreignDecls = [@mir.MirForeignDecl { cSymbol = "c_helper", params = [@mir.FInt, @mir.FString], ret = @mir.FBool }],
+    exports = [@mir.MirExport { pkgPath = "orc/pkg", fnName = "f", cSymbol = fn0.symbol, paramCount = 2 }],
+    cSources = [],
+    nativeLibs = ["libx.a"],
+    fastMetas = [fm0],
+    escapeBlob = "esc_" ++ @int.toString pid,
+    hasMain = hasMain,
+    mainSymbol = if hasMain then fn0.symbol else "",
+    mainParamCount = if hasMain then 1 else 0,
+    usesSpecialForeign = not hasMain
+  }
+  (u, p4)
+
+fn mcdOrcUnitGen : Unit -> @pbt.Gen @mir.PkgMirUnit
+fn mcdOrcUnitGen () =
+  @pbt.mapGen (\seed ->
+    let (u, _) = mcdOrcGenUnit (@pbt.seedFromInt seed)
+    u
+  ) (@pbt.intRange 1 100000)
+
+fn mcdOrcCheckUnit : @mir.PkgMirUnit -> @pbt.CheckOutcome
+fn mcdOrcCheckUnit unit =
+  @mut.withLocalMut (\() ->
+    let raw1 = @mir_codec.serializePkgMirUnit unit
+    match @mir_codec.deserializePkgMirUnit raw1 with
+      | None -> @pbt.CheckFail "deserialize returned None"
+      | Some back ->
+        let raw2 = @mir_codec.serializePkgMirUnit back
+        if raw2 != raw1 then @pbt.CheckFail "re-serialization differed from original"
+        else if back.pkgId != unit.pkgId || back.pkgPath != unit.pkgPath || back.hasMain != unit.hasMain then
+          @pbt.CheckFail "header field mismatch"
+        else if @array.len back.functions != @array.len unit.functions then
+          @pbt.CheckFail "function count mismatch"
+        else if @array.len back.fastMetas != @array.len unit.fastMetas then
+          @pbt.CheckFail "fastMeta count mismatch"
+        else if @str.len raw1 > 1 then
+          let trunc = @str.sliceClamped raw1 0 (@str.len raw1 - 2)
+          match @mir_codec.deserializePkgMirUnit trunc with
+            | Some _ -> @pbt.CheckFail "truncated payload unexpectedly succeeded"
+            | None -> @pbt.CheckPass
+        else
+          @pbt.CheckPass)
+
+test "mir_codec serialize/deserialize round-trips random PkgMirUnit canonically" =
+  let cfg = @pbt.CheckConfig { seed = 554114, iterations = 80, maxShrinks = 30, maxSize = 20 }
+  let res = @pbt.checkDetailed cfg (mcdOrcUnitGen ()) mcdOrcCheckUnit
+  match res with
+    | @pbt.PropPassed n -> @test.assertEq n 80
+    | @pbt.PropFailed f -> @test.fail ("replay=" ++ f.replayToken ++ " reason=" ++ f.reason)
+
+type McdOrcCmd =
+  | McdOrcPushStmt @mir.MirStmt
+  | McdOrcToggleMain
+
+fn mcdOrcApplyCmd : @mir.PkgMirUnit -> McdOrcCmd -> @mir.PkgMirUnit
+fn mcdOrcApplyCmd u cmd =
+  match cmd with
+    | McdOrcPushStmt stmt ->
+      if @array.len u.functions == 0 then u
+      else
+        let f0 = @array.at u.functions 0
+        let f1 = @mir.MirFn {
+          symbol = f0.symbol, paramCount = f0.paramCount, localsCount = f0.localsCount,
+          body = @array.push f0.body stmt, retLocal = f0.retLocal, simdLocalTys = f0.simdLocalTys
+        }
+        @mir.PkgMirUnit {
+          pkgId = u.pkgId, pkgPath = u.pkgPath, functions = [f1], closures = u.closures,
+          foreignDecls = u.foreignDecls, exports = u.exports, cSources = u.cSources, nativeLibs = u.nativeLibs,
+          fastMetas = u.fastMetas, escapeBlob = u.escapeBlob, hasMain = u.hasMain,
+          mainSymbol = u.mainSymbol, mainParamCount = u.mainParamCount, usesSpecialForeign = u.usesSpecialForeign
+        }
+    | McdOrcToggleMain ->
+      let nxt = not u.hasMain
+      @mir.PkgMirUnit {
+        pkgId = u.pkgId, pkgPath = u.pkgPath, functions = u.functions, closures = u.closures,
+        foreignDecls = u.foreignDecls, exports = u.exports, cSources = u.cSources, nativeLibs = u.nativeLibs,
+        fastMetas = u.fastMetas, escapeBlob = u.escapeBlob, hasMain = nxt,
+        mainSymbol = if nxt then "tky_sm_fn" else "", mainParamCount = if nxt then 1 else 0,
+        usesSpecialForeign = u.usesSpecialForeign
+      }
+
+test "mir_codec stateful unit mutation machine maintains lossless roundtrip parity" =
+  let initFn = @mir.MirFn {
+    symbol = "tky_sm_fn", paramCount = 1, localsCount = 32, body = [], retLocal = 0, simdLocalTys = []
+  }
+  let initUnit = @mir.PkgMirUnit {
+    pkgId = 7, pkgPath = "sm/pkg", functions = [initFn], closures = [],
+    foreignDecls = [], exports = [], cSources = [], nativeLibs = [],
+    fastMetas = [], escapeBlob = "", hasMain = false, mainSymbol = "", mainParamCount = 0, usesSpecialForeign = false
+  }
+  let applyCmd = mcdOrcApplyCmd
+  let sm : @oracle.StateMachine @mir.PkgMirUnit String McdOrcCmd String = @oracle.StateMachine {
+    initialModel = \() -> initUnit,
+    initialSut = \() -> @mut.withLocalMut (\() -> @mir_codec.serializePkgMirUnit initUnit),
+    genCmd = \_ prng ->
+      let (roll, p1) = @pbt.nextRange 0 4 prng
+      if roll == 0 then (McdOrcToggleMain, p1)
+      else
+        let (st, p2) = mcdOrcGenStmt p1
+        (McdOrcPushStmt st, p2),
+    precondition = \_ _ -> true,
+    stepModel = \m cmd ->
+      let nxt = applyCmd m cmd
+      (nxt, @mut.withLocalMut (\() -> @mir_codec.serializePkgMirUnit nxt)),
+    runSut = \sut cmd ->
+      @mut.withLocalMut (\() ->
+        match @mir_codec.deserializePkgMirUnit sut with
+          | None -> ("", "ERR")
+          | Some u ->
+            let raw = @mir_codec.serializePkgMirUnit (applyCmd u cmd)
+            (raw, raw)),
+    postcondition = \_ _ mRes sRes -> mRes == sRes,
+    invariant = \m sut ->
+      @mut.withLocalMut (\() ->
+        @mir_codec.serializePkgMirUnit m == sut),
+    formatCmd = \cmd ->
+      match cmd with
+        | McdOrcPushStmt _ -> "PushStmt"
+        | McdOrcToggleMain -> "ToggleMain"
+  }
+  let cfg = @oracle.ModelConfig { seed = 554115, runs = 20, maxSteps = 12, maxShrinks = 25, bfsMaxDepth = 3, bfsMaxStates = 64 }
+  match @oracle.runRandomModel cfg sm with
+    | @oracle.ModelPassed runs _ -> @test.assertEq runs 20
+    | @oracle.ModelFailed fail -> @test.fail ("replay=" ++ fail.replayToken ++ " reason=" ++ fail.reason)

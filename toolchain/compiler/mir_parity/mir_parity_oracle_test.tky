@@ -1,0 +1,77 @@
+-- Property-based and stateful oracle tests for compiler/mir_parity release pruning and ABI slimming.
+
+fn mpaOrcCountReleases : Array @mir.MirStmt -> Int
+fn mpaOrcCountReleases stmts =
+  @array.fold (\acc st ->
+    match st with
+      | @mir.MRelease _ -> acc + 1
+      | _ -> acc
+  ) 0 stmts
+
+fn mpaOrcGenProg : Int -> @mir.MirProgram
+fn mpaOrcGenProg seed =
+  let p0 = @pbt.seedFromInt seed
+  let (nRels, p1) = @pbt.nextRange 0 4 p0
+  let (dup, _) = @pbt.nextBool p1
+  let base = [@mir.MConstInt 0 7, @mir.MConstStr 1 "hi"]
+  let (_, withRels) = @pbt.runLoop nRels (\st ->
+    let (i, acc) = st
+    (true, (i + 1, @array.push acc (@mir.MRelease (if i % 2 == 0 then 0 else 1))))
+  ) (0, base)
+  let body = if dup then @array.push withRels (@mir.MRelease 1) else withRels
+  let f = @mir.MirFn {
+    symbol = "tky_mp_orc_" ++ @int.toString seed,
+    paramCount = 0, localsCount = 3, body = body, retLocal = 0, simdLocalTys = []
+  }
+  @mir.MirProgram {
+    moduleName = "mp_orc", functions = [f], closures = [],
+    foreignDecls = [], tsForeignDecls = [], swiftForeignDecls = [],
+    kotlinForeignDecls = [], wasmForeignDecls = [], exports = [],
+    cSources = [], nativeLibs = [], entryFn = f.symbol
+  }
+
+test "mir_parity pruneDeadReleasesProgWithStats is idempotent and monotonic" =
+  let cfg = @pbt.CheckConfig { seed = 554312, iterations = 100, maxShrinks = 25, maxSize = 20 }
+  let res = @pbt.checkDetailed cfg (@pbt.intRange 1 50000) (\seed ->
+    @mut.withLocalMut (\() ->
+      let prog = mpaOrcGenProg seed
+      let (p1, _) = @mir_parity.pruneDeadReleasesProgWithStats prog (@mutableMap.new ())
+      let (p2, st2) = @mir_parity.pruneDeadReleasesProgWithStats p1 (@mutableMap.new ())
+      if @array.len prog.functions == 0 || @array.len p1.functions == 0 || @array.len p2.functions == 0 then
+        @pbt.CheckFail "missing function after release prune"
+      else
+        let before = mpaOrcCountReleases (@array.at prog.functions 0).body
+        let after1 = mpaOrcCountReleases (@array.at p1.functions 0).body
+        let after2 = mpaOrcCountReleases (@array.at p2.functions 0).body
+        if after1 > before then @pbt.CheckFail "release prune increased release count"
+        else if after2 != after1 then @pbt.CheckFail "release prune not idempotent"
+        else if st2.droppedDeadReleases != 0 || st2.droppedDupReleases != 0 then
+          @pbt.CheckFail "second release prune dropped additional releases"
+        else @pbt.CheckPass)
+  )
+  match res with
+    | @pbt.PropPassed n -> @test.assertEq n 100
+    | @pbt.PropFailed f -> @test.fail ("replay=" ++ f.replayToken ++ " reason=" ++ f.reason)
+
+test "mir_parity analyzeMirUnitAbi fail-closed invariant under isExtern=true" =
+  let sm : @oracle.StateMachine Int Int Bool Bool = @oracle.StateMachine {
+    initialModel = \() -> 0,
+    initialSut = \() -> 0,
+    genCmd = \_ prng -> @pbt.nextBool prng,
+    precondition = \_ _ -> true,
+    stepModel = \m isExt -> (m + 1, isExt),
+    runSut = \sut isExt ->
+      @mut.withLocalMut (\() ->
+        let leaf = @mir.MirFn { symbol = "tky_p_leaf", paramCount = 0, localsCount = 1, body = [@mir.MConstInt 0 1], retLocal = 0, simdLocalTys = [] }
+        let entry = @mir.MirFn { symbol = "tky_p_entry", paramCount = 0, localsCount = 1, body = [@mir.MCallDirect 0 "tky_p_leaf" [] ""], retLocal = 0, simdLocalTys = [] }
+        let an = @mir_parity.analyzeMirUnitAbi [entry, leaf] [] [] "tky_p_entry" (@mutableMap.new ()) isExt
+        let ok = if isExt then an.fnCtxElided == 0 && an.fnEnvElided == 0 else an.fnCtxElided >= 1
+        (sut + 1, if ok then isExt else not isExt)),
+    postcondition = \_ _ mRes sRes -> mRes == sRes,
+    invariant = \m sut -> m == sut,
+    formatCmd = \isExt -> if isExt then "Abi(extern=true)" else "Abi(extern=false)"
+  }
+  let cfg = @oracle.ModelConfig { seed = 554313, runs = 10, maxSteps = 4, maxShrinks = 10, bfsMaxDepth = 2, bfsMaxStates = 16 }
+  match @oracle.runBfsModel cfg sm (\_ -> [false, true]) (\m -> @int.toString m) with
+    | @oracle.ModelPassed states _ -> @test.assertTrue (states >= 1)
+    | @oracle.ModelFailed fail -> @test.fail ("replay=" ++ fail.replayToken ++ " reason=" ++ fail.reason)

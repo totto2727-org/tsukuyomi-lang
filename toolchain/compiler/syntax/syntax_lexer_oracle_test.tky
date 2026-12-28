@@ -1,0 +1,145 @@
+-- Property-based and stateful oracle tests for compiler/syntax lexer determinism and spans.
+
+fn synLexOrcSpanMono : Array @syntax.Token -> Int -> Int -> Bool
+fn synLexOrcSpanMono toks prevLine prevCol =
+  let n = @array.len toks
+  let (_, _, _, ok) = @pbt.runLoop n (\st ->
+    let (i, pl, pc, curOk) = st
+    if i < 0 || i >= @array.len toks then (false, st)
+    else
+      let tok = @array.at toks i
+      let sp = tok.span
+      if sp.line < 1 || sp.col < 1 then (false, (i + 1, pl, pc, false))
+      else if sp.line < pl || (sp.line == pl && sp.col < pc) then (false, (i + 1, sp.line, sp.col, false))
+      else (true, (i + 1, sp.line, sp.col, curOk))
+  ) (0, prevLine, prevCol, true)
+  ok
+
+fn synLexOrcSameToks : Array @syntax.Token -> Array @syntax.Token -> Bool
+fn synLexOrcSameToks a b =
+  if @array.len a != @array.len b then false
+  else
+    let n = @array.len a
+    let (_, ok) = @pbt.runLoop n (\st ->
+      let (i, curOk) = st
+      if i < 0 || i >= @array.len a || i >= @array.len b then (false, st)
+      else
+        let ta = @array.at a i
+        let tb = @array.at b i
+        let same = ta.kind == tb.kind && ta.span.line == tb.span.line && ta.span.col == tb.span.col
+        if same then (true, (i + 1, curOk)) else (false, (i + 1, false))
+    ) (0, true)
+    ok
+
+fn synLexOrcGenChunk : @pbt.PrngState -> (String, @pbt.PrngState)
+fn synLexOrcGenChunk prng =
+  let pal = [
+    "fn", "let", "if", "then", "else", "match", "with", "pub", "record", "type",
+    "x", "y", "Foo", "@str", ".", "->", "|>", "+", "-", "*", "/", "==", "!=",
+    "(", ")", "[", "]", "{", "}", ",", ":", "=", "42", "3.14", "\"ab\"", "\n", " ", "\t", "-- c\n"
+  ]
+  let lastIdx = @array.len pal - 1
+  let (count, p1) = @pbt.nextRange 0 18 prng
+  let (_, out, pOut) = @pbt.runLoop count (\st ->
+    let (i, acc, p) = st
+    let (idx, pA) = @pbt.nextRange 0 lastIdx p
+    let tok = @array.getOr pal idx " "
+    (true, (i + 1, acc ++ tok ++ " ", pA))
+  ) (0, "", p1)
+  (out, pOut)
+
+fn synLexOrcGenSrc : Unit -> @pbt.Gen String
+fn synLexOrcGenSrc () =
+  @pbt.mapGen (\seed ->
+    let (s, _) = synLexOrcGenChunk (@pbt.seedFromInt seed)
+    s
+  ) (@pbt.intRange 1 100000)
+
+test "syntax lexer is deterministic and emits monotonically ordered spans" =
+  let cfg = @pbt.CheckConfig { seed = 554105, iterations = 100, maxShrinks = 40, maxSize = 20 }
+  let res = @pbt.checkDetailed cfg (synLexOrcGenSrc ()) (\src ->
+    let (t1, d1) = @syntax.lexSourceRecoverWithFile "lex.tky" src
+    let (t2, d2) = @syntax.lexSourceRecoverWithFile "lex.tky" src
+    if not (synLexOrcSameToks t1 t2) then
+      @pbt.CheckFail "lexer produced non-deterministic tokens"
+    else if @array.len d1 != @array.len d2 then
+      @pbt.CheckFail "lexer produced non-deterministic diagnostics"
+    else if @array.len t1 == 0 then
+      @pbt.CheckFail "expected at least TEof token"
+    else if not (synLexOrcSpanMono t1 1 1) then
+      @pbt.CheckFail "lexer token spans are not monotonic"
+    else
+      @pbt.CheckPass
+  )
+  match res with
+    | @pbt.PropPassed n -> @test.assertEq n 100
+    | @pbt.PropFailed f -> @test.fail ("replay=" ++ f.replayToken ++ " reason=" ++ f.reason)
+
+test "syntax lexer recovers cleanly on arbitrary ASCII and UTF-8 streams" =
+  let cfg = @pbt.CheckConfig { seed = 554106, iterations = 60, maxShrinks = 30, maxSize = 32 }
+  let res = @pbt.checkDetailed cfg (@pbt.utf8String 0 32) (\src ->
+    let (toks, _) = @syntax.lexSourceRecoverWithFile "fuzz.tky" src
+    if @array.len toks == 0 then
+      @pbt.CheckFail "missing trailing TEof"
+    else if not (synLexOrcSpanMono toks 1 1) then
+      @pbt.CheckFail "non-monotonic spans on arbitrary utf8"
+    else
+      @pbt.CheckPass
+  )
+  match res with
+    | @pbt.PropPassed n -> @test.assertEq n 60
+    | @pbt.PropFailed f -> @test.fail ("replay=" ++ f.replayToken ++ " reason=" ++ f.reason)
+
+type SynLexOrcCmd =
+  | SynLexOrcPushValid String
+  | SynLexOrcPushNewline
+  | SynLexOrcReset
+
+test "syntax lexer stateful stream machine preserves trailing EOF and determinism" =
+  let sm : @oracle.StateMachine String String SynLexOrcCmd Int = @oracle.StateMachine {
+    initialModel = \() -> "",
+    initialSut = \() -> "",
+    genCmd = \_ prng ->
+      let (roll, p1) = @pbt.nextRange 0 4 prng
+      if roll == 0 then (SynLexOrcPushValid "pub fn a x = x + 1", p1)
+      else if roll == 1 then (SynLexOrcPushValid "let b = (1, 2)", p1)
+      else if roll == 2 then (SynLexOrcPushValid "match x with | 0 -> 1 | _ -> 2", p1)
+      else if roll == 3 then (SynLexOrcPushNewline, p1)
+      else (SynLexOrcReset, p1),
+    precondition = \_ _ -> true,
+    stepModel = \m cmd ->
+      let nxt =
+        match cmd with
+          | SynLexOrcPushValid s -> m ++ s ++ " "
+          | SynLexOrcPushNewline -> m ++ "\n"
+          | SynLexOrcReset -> ""
+      (nxt, @str.len nxt),
+    runSut = \sut cmd ->
+      let nxt =
+        match cmd with
+          | SynLexOrcPushValid s -> sut ++ s ++ " "
+          | SynLexOrcPushNewline -> sut ++ "\n"
+          | SynLexOrcReset -> ""
+      (nxt, @str.len nxt),
+    postcondition = \_ _ mRes sRes -> mRes == sRes,
+    invariant = \m sut ->
+      if m != sut then false
+      else
+        let (toks, _) = @syntax.lexSourceRecoverWithFile "m.tky" sut
+        let n = @array.len toks
+        if n == 0 then false
+        else
+          let lastTok = @array.at toks (n - 1)
+          match lastTok.kind with
+            | @syntax.TEof -> synLexOrcSpanMono toks 1 1
+            | _ -> false,
+    formatCmd = \cmd ->
+      match cmd with
+        | SynLexOrcPushValid s -> "Push(" ++ s ++ ")"
+        | SynLexOrcPushNewline -> "Newline"
+        | SynLexOrcReset -> "Reset"
+  }
+  let cfg = @oracle.ModelConfig { seed = 554107, runs = 20, maxSteps = 12, maxShrinks = 30, bfsMaxDepth = 3, bfsMaxStates = 64 }
+  match @oracle.runRandomModel cfg sm with
+    | @oracle.ModelPassed runs _ -> @test.assertEq runs 20
+    | @oracle.ModelFailed fail -> @test.fail ("replay=" ++ fail.replayToken ++ " reason=" ++ fail.reason)

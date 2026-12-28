@@ -1,0 +1,93 @@
+-- Property-based and stateful oracle tests for compiler/mir_coro suspendability analysis.
+
+fn mcoOrcRowWith : Array String -> @types.EffectRow
+fn mcoOrcRowWith names =
+  let caps = @array.fold (\acc nm -> @map.set acc ("B:" ++ nm) (@types.CapBuiltin nm)) (@map.empty ()) names
+  @types.EffectRow { errors = @map.empty (), caps = caps, hasLinear = false }
+
+test "mir_coro effectRowMaySuspend monotonicity and HOF callback index invariants" =
+  let hofs = ["array.map", "array.fold", "array.filter", "array.mapWithIndex", "array.tabulate"]
+  let suspBuiltins = ["clock.sleepMs", "fiber.yieldNow", "fiber.join", "deferred.await", "queue.take", "scope.ensuring"]
+  let pureBuiltins = ["int.toString", "str.len", "array.len", "array.push"]
+  let _ = @array.fold (\_ nm ->
+    let _ = @test.assertTrue (@mir_coro.isHofBuiltinName nm)
+    @test.assertTrue (@mir_coro.hofBuiltinCallbackIdx nm >= 0)
+  ) () hofs
+  let _ = @array.fold (\_ nm -> @test.assertTrue (@mir_coro.isSuspendingBuiltinName nm)) () suspBuiltins
+  let _ = @array.fold (\_ nm -> @test.assertTrue (not (@mir_coro.isSuspendingBuiltinName nm))) () pureBuiltins
+  let cfg = @pbt.CheckConfig { seed = 554303, iterations = 100, maxShrinks = 25, maxSize = 20 }
+  let res = @pbt.checkDetailed cfg (@pbt.intRange 0 7) (\mask ->
+    let hasAsync = mask % 2 == 1
+    let hasClock = (mask / 2) % 2 == 1
+    let hasFs = (mask / 4) % 2 == 1
+    let baseNames = if hasFs then ["Fs"] else []
+    let names1 = if hasAsync then @array.push baseNames "Async" else baseNames
+    let names2 = if hasClock then @array.push names1 "Clock" else names1
+    let r = mcoOrcRowWith names2
+    let rPlusAsync = mcoOrcRowWith (@array.push names2 "Async")
+    let exp = hasAsync || hasClock
+    if @mir_coro.effectRowMaySuspend r != exp then @pbt.CheckFail "suspendability mismatch"
+    else if not (@mir_coro.effectRowMaySuspend rPlusAsync) then @pbt.CheckFail "adding Async did not suspend"
+    else @pbt.CheckPass
+  )
+  match res with
+    | @pbt.PropPassed n -> @test.assertEq n 100
+    | @pbt.PropFailed f -> @test.fail ("replay=" ++ f.replayToken ++ " reason=" ++ f.reason)
+
+type McoOrcCmd =
+  | McoOrcAddPure
+  | McoOrcAddSuspCall
+
+test "mir_coro analyzeProgramCoro propagates suspension monotonically across call chains" =
+  let sm : @oracle.StateMachine (Int, Bool) (Array @mir.MirFn, Bool) McoOrcCmd Bool = @oracle.StateMachine {
+    initialModel = \() -> (0, false),
+    initialSut = \() -> ([], false),
+    genCmd = \_ prng ->
+      let (roll, p1) = @pbt.nextRange 0 3 prng
+      if roll == 0 then (McoOrcAddSuspCall, p1) else (McoOrcAddPure, p1),
+    precondition = \_ _ -> true,
+    stepModel = \m cmd ->
+      let (n, hasSusp) = m
+      match cmd with
+        | McoOrcAddPure -> ((n + 1, hasSusp), hasSusp)
+        | McoOrcAddSuspCall -> ((n + 1, true), true),
+    runSut = \sut cmd ->
+      let (fns, _) = sut
+      let idx = @array.len fns
+      let sym = "tky_coro_orc_" ++ @int.toString idx
+      let callPrev =
+        if idx == 0 then [@mir.MConstInt 0 1]
+        else [@mir.MCallDirect 0 ("tky_coro_orc_" ++ @int.toString (idx - 1)) [] ""]
+      let body =
+        match cmd with
+          | McoOrcAddPure -> callPrev
+          | McoOrcAddSuspCall -> @array.push callPrev (@mir.MCallBuiltin 1 "fiber.yieldNow" [] "")
+      let f = @mir.MirFn {
+        symbol = sym, paramCount = 0, localsCount = 2, body = body, retLocal = 0, simdLocalTys = []
+      }
+      let nextFns = @array.push fns f
+      let prog = @mir.MirProgram {
+        moduleName = "coro_orc", functions = nextFns, closures = [],
+        foreignDecls = [], tsForeignDecls = [], swiftForeignDecls = [],
+        kotlinForeignDecls = [], wasmForeignDecls = [], exports = [],
+        cSources = [], nativeLibs = [], entryFn = sym
+      }
+      let anySusp =
+        @mut.withLocalMut (\() ->
+          let an = @mir_coro.analyzeProgramCoro prog None
+          @mutableMap.has an.canSuspendFns sym)
+      ((nextFns, anySusp), anySusp),
+    postcondition = \_ _ mRes sRes -> mRes == sRes,
+    invariant = \m sut ->
+      let (_, exp) = m
+      let (_, got) = sut
+      exp == got,
+    formatCmd = \cmd ->
+      match cmd with
+        | McoOrcAddPure -> "AddPure"
+        | McoOrcAddSuspCall -> "AddSuspCall"
+  }
+  let cfg = @oracle.ModelConfig { seed = 554304, runs = 20, maxSteps = 8, maxShrinks = 20, bfsMaxDepth = 3, bfsMaxStates = 64 }
+  match @oracle.runRandomModel cfg sm with
+    | @oracle.ModelPassed runs _ -> @test.assertEq runs 20
+    | @oracle.ModelFailed fail -> @test.fail ("replay=" ++ fail.replayToken ++ " reason=" ++ fail.reason)
