@@ -341,7 +341,7 @@ fn llvmObjectSalt : String -> Bool -> Bool -> String -> String -> String -> Stri
 fn llvmObjectSalt normTriple release noLto irFmt optLevel rtBc =
   let mode = if release then (if noLto then "rel-nolto-" ++ optLevel else "rel-thinlto-" ++ optLevel) else "dev-O0"
   let darwin = if @cache.isDarwinTriple normTriple then "-mno-outline" else ""
-  @cache.hashString ("llvm-v8-mono-s3-sfunify1-o2bac6|" ++ normTriple ++ "|" ++ mode ++ darwin ++ "|" ++ irFmt ++ "|llvm-noclang|" ++ rtBc)
+  @cache.hashString ("llvm-v9-mono-s3-w1-sfunify1-o2bac6|" ++ normTriple ++ "|" ++ mode ++ darwin ++ "|" ++ irFmt ++ "|llvm-noclang|" ++ rtBc)
 
 fn llvmObjectSaltWithPolicy : String -> Bool -> Bool -> String -> String -> String -> LlvmPipelinePolicy -> String with { @cache.CacheOs, Env }
 fn llvmObjectSaltWithPolicy normTriple release noLto irFmt optLevel rtBc llvmPolicy =
@@ -450,13 +450,166 @@ fn collectAllCrossRefsLlvm units i n accumFastFns exFns crossFast crossSlow =
     let _ = @codegen_llvm_rt.collectOneChunkCrossRefsL u.fns u.closures u.entrySym accumFastFns exFns crossFast crossSlow
     collectAllCrossRefsLlvm units (i + 1) n accumFastFns exFns crossFast crossSlow
 
+fn recordAosKeysLoop : Array String -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn recordAosKeysLoop keys i seen order =
+  if i < 0 || i >= @array.len keys then ()
+  else
+    let k = @array.at keys i
+    let _ =
+      if @str.len k > 0 && not (@mutableMap.has seen k) then
+        let _ = @mutableMap.set seen k 1
+        @mutableArray.push order k
+      else ()
+    recordAosKeysLoop keys (i + 1) seen order
+
+fn writeLlvmAosSharedObjsWithSanitizer :
+  String -> String -> String -> Bool -> Bool -> Bool -> SanitizeMode ->
+  Array String -> MutableArray String -> MutableArray (String, String, String) -> Ref -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
+fn writeLlvmAosSharedObjsWithSanitizer helpersBaseDir normTriple salt isWasm release optSize sanitize rawKeys objects triplesOut bytesRef =
+  if @array.len rawKeys == 0 then ()
+  else
+    let keys = @codegen_llvm_rt.expandAosKeysTransitiveL rawKeys
+    let objDir = @cli_driver_util.joinPath helpersBaseDir (sanitizeObjDirName sanitize)
+    let _ = @fs.mkdirAll objDir
+    writeLlvmAosSharedObjsLoop objDir normTriple salt isWasm release optSize keys 0 (@array.len keys) objects triplesOut bytesRef
+
+fn writeLlvmAosSharedObjsLoop :
+  String -> String -> String -> Bool -> Bool -> Bool -> Array String -> Int -> Int ->
+  MutableArray String -> MutableArray (String, String, String) -> Ref -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
+fn writeLlvmAosSharedObjsLoop objDir normTriple salt isWasm release optSize keys i n objects triplesOut bytesRef =
+  if i < 0 || i >= n || i >= @array.len keys then ()
+  else
+    let key = @array.at keys i
+    let aosIr = @codegen_llvm_rt.generateAosLayoutSharedModule normTriple release optSize key
+    let _ =
+      if @str.len aosIr == 0 then ()
+      else
+        let _ = @ref.set bytesRef (@ref.get bytesRef + @str.len aosIr)
+        let sym = @mir_facts.layoutSymSuffix key
+        let aObj = @cli_driver_util.joinPath objDir ("_tky_aos_" ++ sym ++ "_" ++ (if isWasm then "w32_" else "") ++ (if optSize then "oz_" else "") ++ @cache.hashString (salt ++ aosIr) ++ ".o")
+        let _ = @mutableArray.push objects aObj
+        if @fs.exists aObj then ()
+        else
+          let tmp = @cache.uniqueTmpPath aObj
+          let stage = @fs.mkdtemp (@cli_driver_util.joinPath objDir ".tky-llvm-XXXXXX")
+          let llPath = @cli_driver_util.joinPath stage ("aos_" ++ sym ++ ".ll")
+          let _ = @fs.writeFile llPath aosIr
+          @mutableArray.push triplesOut (llPath, tmp, aObj)
+    writeLlvmAosSharedObjsLoop objDir normTriple salt isWasm release optSize keys (i + 1) n objects triplesOut bytesRef
+
+fn emitUnitIrWorkerLoop :
+  Int -> Int -> Int ->
+  Array (MissedNativeUnit, Bool, Map String @mir_parity.MirFnAbi, Map String @mir_parity.MirClosureAbi, Array String) ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableMap String @mir_facts.MirFnEscapeMeta -> @mir_coro.CoroProgramPlan ->
+  Array @mir.MirWasmForeignDecl -> @codegen_llvm_rt.LlvmEmitOpts -> Bool ->
+  MutableMap String Int -> MutableMap String Int -> String ->
+  MutableArray (Int, String, String, Array String) -> Unit with { Mut }
+fn emitUnitIrWorkerLoop idx step count expanded fastM aritiesM escM coroPlan wasmDecls opts closedWorld crossFastM crossSlowM salt out =
+  if idx < 0 || idx >= count || idx >= @array.len expanded then ()
+  else
+    let (u, isChunked, fnMap, closMap, privClos) = @array.at expanded idx
+    let linkScope = @codegen_llvm_rt.makeSplitLlvmLinkScopeL closedWorld crossFastM crossSlowM privClos
+    let (irCode, usedAos) = @codegen_llvm.generatePkgUnitLlvmWithAllForeignsAndAos u.fns u.closures u.foreignDecls wasmDecls u.ts u.swift u.kotlin u.entrySym fastM aritiesM (@mutableMap.fromMap fnMap) (@mutableMap.fromMap closMap) isChunked escM true coroPlan linkScope opts
+    let irHash = @cache.hashString (salt ++ irCode)
+    let _ = @mutableArray.push out (idx, irCode, irHash, usedAos)
+    emitUnitIrWorkerLoop (idx + step) step count expanded fastM aritiesM escM coroPlan wasmDecls opts closedWorld crossFastM crossSlowM salt out
+
+fn flattenIrGroupItems :
+  Array (Int, String, String, Array String) -> Int -> MutableArray (String, String, Array String) -> Unit with { Mut }
+fn flattenIrGroupItems items i dst =
+  if i < 0 || i >= @array.len items then ()
+  else
+    let (idx, irCode, irHash, usedAos) = @array.at items i
+    let _ =
+      if idx >= 0 && idx < @mutableArray.len dst then
+        @mutableArray.setAt dst idx (irCode, irHash, usedAos)
+      else ()
+    flattenIrGroupItems items (i + 1) dst
+
+fn flattenIrGroups :
+  Array (Array (Int, String, String, Array String)) -> Int -> MutableArray (String, String, Array String) -> Unit with { Mut }
+fn flattenIrGroups groups i dst =
+  if i < 0 || i >= @array.len groups then ()
+  else
+    let _ = flattenIrGroupItems (@array.at groups i) 0 dst
+    flattenIrGroups groups (i + 1) dst
+
+fn makeEmptyIrSlots : Int -> MutableArray (String, String, Array String) -> Unit with { Mut }
+fn makeEmptyIrSlots rem out =
+  if rem <= 0 then ()
+  else
+    let _ = @mutableArray.push out ("", "", [])
+    makeEmptyIrSlots (rem - 1) out
+
+fn commitParallelUnitIrOrdered :
+  Array (MissedNativeUnit, Bool, Map String @mir_parity.MirFnAbi, Map String @mir_parity.MirClosureAbi, Array String) ->
+  Array (String, String, Array String) -> Int -> Int -> String -> String ->
+  MutableArray String -> MutableArray (String, String, String) -> Ref ->
+  MutableMap String Int -> MutableArray String -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
+fn commitParallelUnitIrOrdered units results i n objKind objDirName objects triplesOut bytesRef aosSeen aosOrder =
+  if i < 0 || i >= n || i >= @array.len units || i >= @array.len results then ()
+  else
+    let (u, _, _, _, _) = @array.at units i
+    let (irCode, irHash, usedAos) = @array.at results i
+    let objDir = @cli_driver_util.joinPath u.pkgCacheBase objDirName
+    let _ = @fs.mkdirAll objDir
+    let _ = recordAosKeysLoop usedAos 0 aosSeen aosOrder
+    let _ = @ref.set bytesRef (@ref.get bytesRef + @str.len irCode)
+    let obj = @cli_driver_util.joinPath objDir (u.safePath ++ objKind ++ irHash ++ ".o")
+    let _ = @mutableArray.push objects obj
+    let _ =
+      if @fs.exists obj then ()
+      else
+        let tmp = @cache.uniqueTmpPath obj
+        let stage = @fs.mkdtemp (@cli_driver_util.joinPath objDir ".tky-llvm-XXXXXX")
+        let llPath = @cli_driver_util.joinPath stage (u.safePath ++ ".ll")
+        let _ = @fs.writeFile llPath irCode
+        @mutableArray.push triplesOut (llPath, tmp, obj)
+    commitParallelUnitIrOrdered units results (i + 1) n objKind objDirName objects triplesOut bytesRef aosSeen aosOrder
+
+fn emitLlvmUnitSourcesParallelMaps :
+  Array (MissedNativeUnit, Bool, Map String @mir_parity.MirFnAbi, Map String @mir_parity.MirClosureAbi, Array String) -> Int ->
+  Map String @mir.MirFnFastMeta -> Map String Int -> Map String @mir_facts.MirFnEscapeMeta ->
+  Map String @mir_coro.CoroFn -> Map String @mir_coro.CoroFn ->
+  Map String Int -> Map String Int -> Map String Int ->
+  Array @mir.MirWasmForeignDecl -> @codegen_llvm_rt.LlvmEmitOpts -> Bool -> Map String Int -> Map String Int -> String ->
+  Array (String, String, Array String) with { Mut, Async }
+fn emitLlvmUnitSourcesParallelMaps expanded count fastSnap aritiesSnap escSnap coroFnsSnap coroClosSnap canSuspFnsSnap canSuspClosSnap pureForSnap wasmDecls opts closedWorld crossFastSnap crossSlowSnap salt =
+  let jobs = @parallelism.jobs ()
+  let w0 = if jobs < count then jobs else count
+  let workers = if w0 > 16 then 16 else w0
+  let work = \w ->
+    let fastM = @mutableMap.fromMap fastSnap
+    let aritiesM = @mutableMap.fromMap aritiesSnap
+    let escM = @mutableMap.fromMap escSnap
+    let crossFastM = @mutableMap.fromMap crossFastSnap
+    let crossSlowM = @mutableMap.fromMap crossSlowSnap
+    let localCoro = @mir_coro.CoroProgramPlan {
+      analysis = @mir_coro.CoroAnalysis {
+        canSuspendFns = @mutableMap.fromMap canSuspFnsSnap,
+        canSuspendClosures = @mutableMap.fromMap canSuspClosSnap,
+        pureForeignSyms = @mutableMap.fromMap pureForSnap
+      },
+      coroFns = @mutableMap.fromMap coroFnsSnap,
+      coroClosures = @mutableMap.fromMap coroClosSnap
+    }
+    let out = @mutableArray.new ()
+    let _ = emitUnitIrWorkerLoop w workers count expanded fastM aritiesM escM localCoro wasmDecls opts closedWorld crossFastM crossSlowM salt out
+    @mutableArray.toArray out
+  let groups = @array.parallelMapChunked 1 work (@parallelism.indices workers)
+  let slotBuf = @mutableArray.withCapacity count
+  let _ = makeEmptyIrSlots count slotBuf
+  let _ = flattenIrGroups groups 0 slotBuf
+  @mutableArray.toArray slotBuf
+
 fn writeLlvmUnitSourcesWithExportsAndSanitizer :
-  Array MissedNativeUnit -> Int -> Int -> Array @mir.MirExport ->
+  String -> Array MissedNativeUnit -> Int -> Int -> Array @mir.MirExport ->
   MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
   MutableMap String @mir_facts.MirFnEscapeMeta -> @mir_coro.CoroProgramPlan ->
   Array @mir.MirWasmForeignDecl -> String -> String -> String -> Bool -> Bool -> Bool -> SanitizeMode ->
   MutableArray String -> MutableArray (String, String, String) -> Ref -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
-fn writeLlvmUnitSourcesWithExportsAndSanitizer units i n exports accumFastFns allArities escapeFns coroPlan wasmDecls normTriple salt objKind release optSize isSharedLib sanitize objects triplesOut bytesRef =
+fn writeLlvmUnitSourcesWithExportsAndSanitizer helpersBaseDir units i n exports accumFastFns allArities escapeFns coroPlan wasmDecls normTriple salt objKind release optSize isSharedLib sanitize objects triplesOut bytesRef =
   let (exFns, exClos) = markCoroExcludedL coroPlan
   let expandedBuf = @mutableArray.new ()
   let _ = expandChunkedLlvmUnitsWithExports units i n exports accumFastFns exFns exClos expandedBuf
@@ -467,7 +620,13 @@ fn writeLlvmUnitSourcesWithExportsAndSanitizer units i n exports accumFastFns al
   let crossSlow = @mutableMap.new ()
   let _ = if closedWorld then collectAllCrossRefsLlvm expanded 0 count accumFastFns exFns crossFast crossSlow else ()
   let opts = @codegen_llvm_rt.LlvmEmitOpts { release = release, optSize = optSize, sharedHelpers = true, triple = normTriple }
-  writeLlvmUnitSourcesOrdered expanded 0 count accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow salt objKind (sanitizeObjDirName sanitize) objects triplesOut bytesRef
+  let aosSeen = @mutableMap.new ()
+  let aosOrder = @mutableArray.new ()
+  let objDirName = sanitizeObjDirName sanitize
+  (
+    let _ = writeLlvmUnitSourcesOrdered expanded 0 count accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow salt objKind objDirName objects triplesOut bytesRef aosSeen aosOrder
+    writeLlvmAosSharedObjsWithSanitizer helpersBaseDir normTriple salt (isWasm32LlvmTriple normTriple) release optSize sanitize (@mutableArray.toArray aosOrder) objects triplesOut bytesRef
+  )
     |> catch
       | IoError { message } ->
         raise (IoError { message = @cli_driver_util.cleanUnitTriples (@mutableArray.toArray triplesOut) 0 message })
@@ -477,15 +636,17 @@ fn writeLlvmUnitSourcesOrdered :
   MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
   MutableMap String @mir_facts.MirFnEscapeMeta -> @mir_coro.CoroProgramPlan ->
   Array @mir.MirWasmForeignDecl -> @codegen_llvm_rt.LlvmEmitOpts -> Bool -> MutableMap String Int -> MutableMap String Int ->
-  String -> String -> String -> MutableArray String -> MutableArray (String, String, String) -> Ref -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
-fn writeLlvmUnitSourcesOrdered units i n accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow salt objKind objDirName objects triplesOut bytesRef =
+  String -> String -> String -> MutableArray String -> MutableArray (String, String, String) -> Ref ->
+  MutableMap String Int -> MutableArray String -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
+fn writeLlvmUnitSourcesOrdered units i n accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow salt objKind objDirName objects triplesOut bytesRef aosSeen aosOrder =
   if i < 0 || i >= n || i >= @array.len units then ()
   else
     let (u, isChunked, fnMap, closMap, privClos) = @array.at units i
     let objDir = @cli_driver_util.joinPath u.pkgCacheBase objDirName
     let _ = @fs.mkdirAll objDir
     let linkScope = @codegen_llvm_rt.makeSplitLlvmLinkScopeL closedWorld crossFast crossSlow privClos
-    let irCode = @codegen_llvm.generatePkgUnitLlvmWithAllForeigns u.fns u.closures u.foreignDecls wasmDecls u.ts u.swift u.kotlin u.entrySym accumFastFns allArities (@mutableMap.fromMap fnMap) (@mutableMap.fromMap closMap) isChunked escapeFns true coroPlan linkScope opts
+    let (irCode, usedAos) = @codegen_llvm.generatePkgUnitLlvmWithAllForeignsAndAos u.fns u.closures u.foreignDecls wasmDecls u.ts u.swift u.kotlin u.entrySym accumFastFns allArities (@mutableMap.fromMap fnMap) (@mutableMap.fromMap closMap) isChunked escapeFns true coroPlan linkScope opts
+    let _ = recordAosKeysLoop usedAos 0 aosSeen aosOrder
     let _ = @ref.set bytesRef (@ref.get bytesRef + @str.len irCode)
     let obj = @cli_driver_util.joinPath objDir (u.safePath ++ objKind ++ @cache.hashString (salt ++ irCode) ++ ".o")
     let _ = @mutableArray.push objects obj
@@ -497,7 +658,7 @@ fn writeLlvmUnitSourcesOrdered units i n accumFastFns allArities escapeFns coroP
         let llPath = @cli_driver_util.joinPath stage (u.safePath ++ ".ll")
         let _ = @fs.writeFile llPath irCode
         @mutableArray.push triplesOut (llPath, tmp, obj)
-    writeLlvmUnitSourcesOrdered units (i + 1) n accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow salt objKind objDirName objects triplesOut bytesRef
+    writeLlvmUnitSourcesOrdered units (i + 1) n accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow salt objKind objDirName objects triplesOut bytesRef aosSeen aosOrder
 
 fn resolveWasmRuntimeBc : Unit -> String with { Fs, Env }
 fn resolveWasmRuntimeBc () =
@@ -902,7 +1063,48 @@ pub fn tryBuildLlvmIncremental inputs enableAppKit modName rootDir pkgs byPathMa
           let _ = writeLlvmHelpersObjWithSanitizer helpersDir effTriple salt isWasm release optSize sanitize linkObjs triples irBytesRef
           let escapeFns = @mir_opt.decodeUnitEscapeMetas unitList
           let coroPlan = @mir_coro.lowerUnitsCoroPlan unitList (Some checked)
-          let _ = writeLlvmUnitSourcesWithExportsAndSanitizer missedList 0 (@array.len missedList) raw.exports accumFastFns allArities escapeFns coroPlan raw.wasmForeignDecls effTriple salt objKind release optSize unitClosedWorld sanitize linkObjs triples irBytesRef
+          let _ =
+            if @array.len missedList >= 4 && @parallelism.jobs () > 1 then
+              let (exFns, exClos) = markCoroExcludedL coroPlan
+              let expandedBuf = @mutableArray.new ()
+              let _ = expandChunkedLlvmUnitsWithExports missedList 0 (@array.len missedList) raw.exports accumFastFns exFns exClos expandedBuf
+              let expanded = @mutableArray.toArray expandedBuf
+              let count = @array.len expanded
+              let closedWorld = release && not unitClosedWorld
+              let crossFast = @mutableMap.new ()
+              let crossSlow = @mutableMap.new ()
+              let _ = if closedWorld then collectAllCrossRefsLlvm expanded 0 count accumFastFns exFns crossFast crossSlow else ()
+              let emitOpts = @codegen_llvm_rt.LlvmEmitOpts { release = release, optSize = optSize, sharedHelpers = true, triple = effTriple }
+              let aosSeen = @mutableMap.new ()
+              let aosOrder = @mutableArray.new ()
+              let objDirName = sanitizeObjDirName sanitize
+              (
+                let fastSnap = @mutableMap.toMap accumFastFns
+                let aritiesSnap = @mutableMap.toMap allArities
+                let escSnap = @mutableMap.toMap escapeFns
+                let coroFnsSnap = @mutableMap.toMap coroPlan.coroFns
+                let coroClosSnap = @mutableMap.toMap coroPlan.coroClosures
+                let canSuspFnsSnap = @mutableMap.toMap coroPlan.analysis.canSuspendFns
+                let canSuspClosSnap = @mutableMap.toMap coroPlan.analysis.canSuspendClosures
+                let pureForSnap = @mutableMap.toMap coroPlan.analysis.pureForeignSyms
+                let crossFastSnap = @mutableMap.toMap crossFast
+                let crossSlowSnap = @mutableMap.toMap crossSlow
+                let results =
+                  emitLlvmUnitSourcesParallelMaps
+                    expanded count
+                    fastSnap aritiesSnap escSnap
+                    coroFnsSnap coroClosSnap
+                    canSuspFnsSnap canSuspClosSnap
+                    pureForSnap
+                    raw.wasmForeignDecls emitOpts closedWorld crossFastSnap crossSlowSnap salt
+                let _ = commitParallelUnitIrOrdered expanded results 0 count objKind objDirName linkObjs triples irBytesRef aosSeen aosOrder
+                writeLlvmAosSharedObjsWithSanitizer helpersDir effTriple salt (isWasm32LlvmTriple effTriple) release optSize sanitize (@mutableArray.toArray aosOrder) linkObjs triples irBytesRef
+              )
+                |> catch
+                  | IoError { message } ->
+                    raise (IoError { message = @cli_driver_util.cleanUnitTriples (@mutableArray.toArray triples) 0 message })
+            else
+              writeLlvmUnitSourcesWithExportsAndSanitizer helpersDir missedList 0 (@array.len missedList) raw.exports accumFastFns allArities escapeFns coroPlan raw.wasmForeignDecls effTriple salt objKind release optSize unitClosedWorld sanitize linkObjs triples irBytesRef
           let tEmit1 = @clock.nowMs ()
           let tripleList = @mutableArray.toArray triples
           let _ =
@@ -947,17 +1149,32 @@ fn writeSplitLlvmUnitsLoop :
   MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
   MutableMap String @mir_facts.MirFnEscapeMeta -> @mir_coro.CoroProgramPlan ->
   Array @mir.MirWasmForeignDecl -> @codegen_llvm_rt.LlvmEmitOpts -> Bool -> MutableMap String Int -> MutableMap String Int ->
-  String -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
-fn writeSplitLlvmUnitsLoop units i n accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow outDir manifest =
+  String -> MutableArray String -> MutableMap String Int -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn writeSplitLlvmUnitsLoop units i n accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow outDir manifest aosSeen aosOrder =
   if i < 0 || i >= n || i >= @array.len units then ()
   else
     let (u, isChunked, fnMap, closMap, privClos) = @array.at units i
     let linkScope = @codegen_llvm_rt.makeSplitLlvmLinkScopeL closedWorld crossFast crossSlow privClos
-    let irCode = @codegen_llvm.generatePkgUnitLlvmWithAllForeigns u.fns u.closures u.foreignDecls wasmDecls u.ts u.swift u.kotlin u.entrySym accumFastFns allArities (@mutableMap.fromMap fnMap) (@mutableMap.fromMap closMap) isChunked escapeFns true coroPlan linkScope opts
+    let (irCode, usedAos) = @codegen_llvm.generatePkgUnitLlvmWithAllForeignsAndAos u.fns u.closures u.foreignDecls wasmDecls u.ts u.swift u.kotlin u.entrySym accumFastFns allArities (@mutableMap.fromMap fnMap) (@mutableMap.fromMap closMap) isChunked escapeFns true coroPlan linkScope opts
+    let _ = recordAosKeysLoop usedAos 0 aosSeen aosOrder
     let filePath = @cli_driver_util.joinPath outDir (u.safePath ++ ".ll")
     let _ = @fs.writeFile filePath irCode
     let _ = @mutableArray.push manifest filePath
-    writeSplitLlvmUnitsLoop units (i + 1) n accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow outDir manifest
+    writeSplitLlvmUnitsLoop units (i + 1) n accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow outDir manifest aosSeen aosOrder
+
+fn writeSplitAosLlvmLoop : String -> String -> Array String -> Int -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn writeSplitAosLlvmLoop nt outDir keys i manifest =
+  if i < 0 || i >= @array.len keys then ()
+  else
+    let key = @array.at keys i
+    let aosIr = @codegen_llvm_rt.generateAosLayoutSharedModule nt false false key
+    let _ =
+      if @str.len aosIr > 0 then
+        let p = @cli_driver_util.joinPath outDir ("_tky_aos_" ++ @mir_facts.layoutSymSuffix key ++ ".ll")
+        let _ = @fs.writeFile p aosIr
+        @mutableArray.push manifest p
+      else ()
+    writeSplitAosLlvmLoop nt outDir keys (i + 1) manifest
 
 pub fn execEmitLlvm : GlobalOpts -> String -> String -> String -> String -> String -> Unit ! [IoError] with { Io, Fs, Env, Proc, Mut, Async }
 pub fn execEmitLlvm g dir outPath triple linkArgsPath outDir =
@@ -1003,7 +1220,10 @@ pub fn execEmitLlvm g dir outPath triple linkArgsPath outDir =
         let expanded = @mutableArray.toArray expandedBuf
         let opts = @codegen_llvm_rt.LlvmEmitOpts { release = false, optSize = false, sharedHelpers = true, triple = nt }
         let manifest = @mutableArray.fromArray [helpersPath]
-        let _ = writeSplitLlvmUnitsLoop expanded 0 (@array.len expanded) optMeta.fastFns arities optMeta.escapeFns coroPlan mirProg.wasmForeignDecls opts false (@mutableMap.new ()) (@mutableMap.new ()) outDir manifest
+        let aosSeen = @mutableMap.new ()
+        let aosOrder = @mutableArray.new ()
+        let _ = writeSplitLlvmUnitsLoop expanded 0 (@array.len expanded) optMeta.fastFns arities optMeta.escapeFns coroPlan mirProg.wasmForeignDecls opts false (@mutableMap.new ()) (@mutableMap.new ()) outDir manifest aosSeen aosOrder
+        let _ = if @mutableArray.len aosOrder > 0 then writeSplitAosLlvmLoop nt outDir (@codegen_llvm_rt.expandAosKeysTransitiveL (@mutableArray.toArray aosOrder)) 0 manifest else ()
         let mBuf = @mutableBuffer.new ()
         let _ = @cli_driver_util.joinListLoop (@mutableArray.toArray manifest) 0 (@mutableArray.len manifest) "\n" mBuf
         @fs.writeFile (@cli_driver_util.joinPath outDir "units.list") (@mutableBuffer.toString mBuf ++ "\n")

@@ -1,30 +1,50 @@
 -- Check, format, and test command executors (@cli_driver).
 
-fn emitCheckResult : GlobalOpts -> String -> Array @diag.Diagnostic -> MutableMap String String -> Int -> Unit ! [IoError] with { Io, Mut }
-fn emitCheckResult g dir rawDiags sources fixedCount =
+fn formatCheckResult : GlobalOpts -> String -> Array @diag.Diagnostic -> MutableMap String String -> Int -> (String, String, Bool, Bool) with { Mut }
+fn formatCheckResult g dir rawDiags sources fixedCount =
   let sorted = @diag.sortDiagnostics rawDiags
   let hasErrs = @diag.hasErrorDiagnostics sorted
   let warnCount = @diag.countWarningDiagnostics sorted
   let failed = hasErrs || (g.denyWarn && warnCount > 0)
-  let _ =
+  let (outText, errText) =
     if g.outputJson then
-      @io.println (@json.stringify (@json.JObj [
+      (@json.stringify (@json.JObj [
         ("ok", @json.JBool (not failed)),
         ("fixed", @json.JInt fixedCount),
         ("warnings", @json.JInt warnCount),
         ("diagnostics", @diag.diagnosticsToJson sorted)
-      ]))
+      ]), "")
     else if @array.len sorted > 0 then
       let rendered = @diag.renderDiagnostics sorted sources
       let trimmed = if @str.endsWith rendered "\n" then @str.sliceClamped rendered 0 (@str.len rendered - 1) else rendered
-      let _ = @io.eprintln trimmed
-      if fixedCount > 0 then @io.println ("Fixed " ++ @int.toString fixedCount ++ " issue(s) in " ++ dir) else ()
+      let outS = if fixedCount > 0 then "Fixed " ++ @int.toString fixedCount ++ " issue(s) in " ++ dir else ""
+      (outS, trimmed)
     else if not g.quiet then
-      @io.println ("OK: checked " ++ dir ++ (if fixedCount > 0 then " (fixed " ++ @int.toString fixedCount ++ ")" else ""))
+      ("OK: checked " ++ dir ++ (if fixedCount > 0 then " (fixed " ++ @int.toString fixedCount ++ ")" else ""), "")
+    else ("", "")
+  (outText, errText, hasErrs, failed)
+
+fn replayCheckOutput : String -> String -> Bool -> Unit ! [IoError] with { Io }
+fn replayCheckOutput outText errText failed =
+  let _ = if @str.len errText > 0 then @io.eprintln errText else ()
+  let _ = if @str.len outText > 0 then @io.println outText else ()
+  if failed then raise (IoError { message = "" }) else ()
+
+fn emitCheckResultAndCache :
+  GlobalOpts -> String -> String -> Array @diag.Diagnostic -> MutableMap String String -> Int ->
+  Bool -> String -> String -> Array @pkg.PackageInfo -> Array @check_plugin.PreparedPlugin -> String -> Unit ! [IoError] with { Io, Fs, @cache.CacheOs, Mut }
+fn emitCheckResultAndCache g dir rootDir rawDiags sources fixedCount canCache globalV1 cacheKey pkgs preps memoDir =
+  let (outText, errText, hasErrs, failed) = formatCheckResult g dir rawDiags sources fixedCount
+  let _ =
+    if canCache && not hasErrs then
+      @cli_driver_check.saveCheckCache globalV1 cacheKey dir rootDir pkgs preps memoDir outText errText failed
     else ()
-  if failed then
-    raise (IoError { message = "" })
-  else ()
+  replayCheckOutput outText errText failed
+
+fn emitCheckResult : GlobalOpts -> String -> Array @diag.Diagnostic -> MutableMap String String -> Int -> Unit ! [IoError] with { Io, Mut }
+fn emitCheckResult g dir rawDiags sources fixedCount =
+  let (outText, errText, _, failed) = formatCheckResult g dir rawDiags sources fixedCount
+  replayCheckOutput outText errText failed
 
 -- Test checking is advisory here. Keep ordinary check diagnostics and exit
 -- status independent of any test-only type or lowering failure.
@@ -182,6 +202,25 @@ pub fn execCheck g cOpts =
   let discoverCacheDir = @cli_driver_util.joinPath globalV1 "discover"
   let memoDir = @cli_driver_util.joinPath globalV1 "tool_sigs"
   let pkgMarkerDir = @cli_driver_util.joinPath globalV1 "pkgs"
+  let dirId = if (not cOpts.fix) && (not g.dryRun) && (not cOpts.timings) then @cli_driver_check.dirIdentityKey dir else ""
+  let canCacheCheck = @str.len dirId > 0
+  let checkCacheKey =
+    if canCacheCheck then
+      let cid = @cache.computeCompilerIdWithCacheOs dir "" "" "" effTarget memoDir
+      let stdDir = @env.getOr "TKY_STD_DIR" ""
+      let repoRoot = @env.getOr "TKY_REPO_ROOT" ""
+      @cli_driver_check.computeCheckCacheKey cid dir dirId effTarget g.denyWarn g.outputJson g.quiet cOpts.noLint cOpts.noFmt cOpts.noPlugins stdDir repoRoot
+    else ""
+  let cachedHit =
+    if canCacheCheck then @cli_driver_check.tryReadCheckCache globalV1 checkCacheKey memoDir
+    else None
+  match cachedHit with
+    | Some hit -> replayCheckOutput hit.stdoutText hit.stderrText hit.failed
+    | None ->
+      execCheckUncached g cOpts t0 dir effTarget globalV1 stdCacheDir discoverCacheDir memoDir pkgMarkerDir canCacheCheck checkCacheKey
+
+fn execCheckUncached : GlobalOpts -> CheckOpts -> Int -> String -> String -> String -> String -> String -> String -> String -> Bool -> String -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner, @cache.CacheOs, Mut, Async }
+fn execCheckUncached g cOpts t0 dir effTarget globalV1 stdCacheDir discoverCacheDir memoDir pkgMarkerDir canCacheCheck checkCacheKey =
   let fileContents = @mutableMap.new ()
   let graph = @pkg.discoverWorkspaceForTargetWithModeAndDiscoverCache dir effTarget @pkg.DiscoverWorkspace discoverCacheDir fileContents
   let linkErrs = @pkg.validateWorkspaceLinkConfigs graph
@@ -293,7 +332,7 @@ pub fn execCheck g cOpts =
           let _ = @cli_driver_check.loadSourcesForFiles files 0 (@array.len files) allSources
           let _ = @cli_driver_check.convertCheckDiagsToUnified diags 0 (@array.len diags) unifiedVec
           let finalDiags = filterFixedPreludeDiags (@mutableArray.toArray unifiedVec) fixedPreludeFiles
-          emitCheckResult g dir finalDiags allSources fixedCount
+          emitCheckResultAndCache g dir graph.rootDir finalDiags allSources fixedCount canCacheCheck globalV1 checkCacheKey graph.packages preps memoDir
 
 -- ---- Format Subcommand ----
 
@@ -394,7 +433,7 @@ fn runNativeTestBatch dir buildDir pkgs hostTriple coverage rtLib commonSalt ste
   let coroPlan = @mir_coro.lowerCoroPlan mirProg None
   let objKind = "_llvm_dev" ++ sanitizeBackendSuffix sanitize ++ "_"
   let _ = writeLlvmHelpersObjWithSanitizer root hostTriple commonSalt false false false sanitize linkObjs triples irBytesRef
-  let _ = writeLlvmUnitSourcesWithExportsAndSanitizer (@mutableArray.toArray units) 0 (@mutableArray.len units) [] optMeta.fastFns arities optMeta.escapeFns coroPlan mirProg.wasmForeignDecls hostTriple commonSalt objKind false false false sanitize linkObjs triples irBytesRef
+  let _ = writeLlvmUnitSourcesWithExportsAndSanitizer root (@mutableArray.toArray units) 0 (@mutableArray.len units) [] optMeta.fastFns arities optMeta.escapeFns coroPlan mirProg.wasmForeignDecls hostTriple commonSalt objKind false false false sanitize linkObjs triples irBytesRef
   let compiling = @clock.nowMs ()
   let dt = resolveLlvmDirectToolchain ()
   let _ = compileLlvmDirectTriplesWithSanitizer dt ChunkPolicyC1ObjNoLto (@mutableArray.toArray triples) 0 hostTriple false false "-O0" sanitize
@@ -478,6 +517,53 @@ fn runNativeTestBatchesLoop timings quiet dir buildDir pkgs hostTriple rtLib com
               ) |> catch | IoError { message = _ } -> ()
           raise (IoError { message = message })
 
+fn discoverModeTag : @pkg.DiscoverMode -> String
+fn discoverModeTag m =
+  match m with
+    | @pkg.DiscoverAll -> "all"
+    | @pkg.DiscoverWorkspace -> "ws"
+    | @pkg.DiscoverBuild -> "build"
+    | @pkg.DiscoverTest -> "test"
+    | @pkg.DiscoverE2E -> "e2e"
+    | @pkg.DiscoverAllTests -> "all_tests"
+
+fn collectRunnerPaths : String -> Int -> Array String with { Mut }
+fn collectRunnerPaths buildDir total =
+  if total == 0 then []
+  else if total == 1 then [@cli_driver_util.joinPath buildDir "tky_test_runner"]
+  else collectRunnerPathsLoop buildDir 0 total (@mutableArray.new ())
+
+fn collectRunnerPathsLoop : String -> Int -> Int -> MutableArray String -> Array String with { Mut }
+fn collectRunnerPathsLoop buildDir i total out =
+  if i >= total then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (@cli_driver_util.joinPath buildDir ("tky_test_runner_" ++ @int.toString i))
+    collectRunnerPathsLoop buildDir (i + 1) total out
+
+fn replayCachedTestRunners : GlobalOpts -> String -> Array String -> Unit ! [IoError] with { Io, Proc }
+fn replayCachedTestRunners g dir paths =
+  let n = @array.len paths
+  if n == 0 then
+    if not g.quiet then @io.println ("No tests found in " ++ dir) else ()
+  else if n == 1 then
+    let rc = @proc.run (@array.at paths 0) []
+    if rc != 0 then raise (IoError { message = "test failed (exit " ++ @int.toString rc ++ ")" }) else ()
+  else
+    replayCachedTestRunnersLoop paths 0 n
+
+fn replayCachedTestRunnersLoop : Array String -> Int -> Int -> Unit ! [IoError] with { Io, Proc }
+fn replayCachedTestRunnersLoop paths i n =
+  if i < 0 || i >= n || i >= @array.len paths then ()
+  else
+    let (rc, stdout, stderr) = @proc.capture (@array.at paths i) []
+    let _ = if @str.len stdout > 0 then @io.print stdout else ()
+    let _ =
+      if @str.endsWith stderr "\n" then @io.eprintln (@str.sliceClamped stderr 0 (@str.len stderr - 1))
+      else if @str.len stderr > 0 then @io.eprintln stderr
+      else ()
+    if rc != 0 then raise (IoError { message = "test batch " ++ @int.toString i ++ " failed (exit " ++ @int.toString rc ++ ")" })
+    else replayCachedTestRunnersLoop paths (i + 1) n
+
 fn runTestsCore : GlobalOpts -> TestOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
 fn runTestsCore g tOpts =
   let t0 = @clock.nowMs ()
@@ -487,6 +573,29 @@ fn runTestsCore g tOpts =
   let covDir = @cli_driver_util.joinPath buildDir "coverage"
   let _ = if tOpts.enableCoverage then @cli_driver_check.prepareCovDir covDir else ()
   let effTarget = if @str.len (@str.trim tOpts.target) == 0 then "native" else tOpts.target
+  let hostTriple = detectHostTriple ()
+  let sanBuildDir = if isSanitizeEnabled tOpts.sanitize then @cli_driver_util.joinPath buildDir (sanitizeBuildSubdir tOpts.sanitize) else buildDir
+  let globalV1 = @cli_driver_util.joinPath (@cache.resolveGlobalCacheRoot dir) "v1"
+  let memoDir = @cli_driver_util.joinPath globalV1 "tool_sigs"
+  let baseCanCacheTest = (not tOpts.mutate) && (not (isWasmCompileTarget tOpts.target)) && (not tOpts.enableCoverage) && (not tOpts.timings) && (not profOn)
+  let dirId = if baseCanCacheTest then @cli_driver_check.dirIdentityKey dir else ""
+  let canCacheTest = @str.len dirId > 0
+  let rtLib0 = if canCacheTest then @cli_driver_util.findRtLibPath dir else ""
+  let testCacheKey =
+    if canCacheTest then
+      let cid = @cache.computeCompilerIdWithCacheOs dir "" rtLib0 "" effTarget memoDir
+      @cli_driver_check.computeTestCacheKey cid hostTriple effTarget dir dirId sanBuildDir (discoverModeTag tOpts.discovery) tOpts.noSync tOpts.pbtRuns (sanitizeModeName tOpts.sanitize) g.quiet g.outputJson ((@str.trim (@env.getOr "TKY_LLVM_RT_BC" "")) ++ "|rtstats=" ++ (@env.getOr "TKY_RT_STATS" "")) (llvmPolicyTag (resolveLlvmPipelinePolicy ())) (@env.getOr "TKY_STD_DIR" "") (@int.toString (@parallelism.jobs ()))
+    else ""
+  let cachedTestHit =
+    if canCacheTest then @cli_driver_check.tryReadTestCache globalV1 testCacheKey memoDir
+    else None
+  match cachedTestHit with
+    | Some hit -> replayCachedTestRunners g dir hit.runnerPaths
+    | None ->
+      runTestsCoreUncached g tOpts t0 profOn dir buildDir covDir effTarget sanBuildDir globalV1 memoDir canCacheTest testCacheKey
+
+fn runTestsCoreUncached : GlobalOpts -> TestOpts -> Int -> Bool -> String -> String -> String -> String -> String -> String -> String -> Bool -> String -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+fn runTestsCoreUncached g tOpts t0 profOn dir buildDir covDir effTarget sanBuildDir globalV1 memoDir canCacheTest testCacheKey =
   let _ =
     if isSanitizeEnabled tOpts.sanitize then
       let envTriple = @str.trim (@env.getOr "TKY_TRIPLE" "")
@@ -502,7 +611,6 @@ fn runTestsCore g tOpts =
       let _ = resolveSanitizerRuntimeFiles (resolveLlvmDirectToolchain ()) ht tOpts.sanitize
       ()
     else ()
-  let sanBuildDir = if isSanitizeEnabled tOpts.sanitize then @cli_driver_util.joinPath buildDir (sanitizeBuildSubdir tOpts.sanitize) else buildDir
   let discoverCacheDir = if tOpts.noSync then "" else @cli_driver_util.joinPath (@cli_driver_util.joinPath (@cache.resolveGlobalCacheRoot dir) "v1") "discover"
   let fileContents0 = @mutableMap.new ()
   let graph0 = @pkg.discoverWorkspaceForTargetWithModeAndDiscoverCache dir effTarget tOpts.discovery discoverCacheDir fileContents0
@@ -571,6 +679,7 @@ fn runTestsCore g tOpts =
         else ()
       if @array.len checked.tests == 0 then
         let _ = emitIncTimings 0 0
+        let _ = if canCacheTest then @cli_driver_check.saveTestCache globalV1 testCacheKey dir testGraph.rootDir testGraph.packages [] [] memoDir else ()
         let _ = @cache.emitPhaseProfile "test" (@cache.PhaseProfile {
           enabled = profOn,
           discoverMs = tRawDisc1 - t0,
@@ -605,6 +714,7 @@ fn runTestsCore g tOpts =
         let runRef = @ref.new 0
         let (totalCgMs, totalLinkMs) =
           runNativeTestBatchesLoop tOpts.timings (g.quiet || size < 350) dir sanBuildDir pkgs hostTriple rtLib commonSalt incRes.batches false tOpts.sanitize 0 (@array.len incRes.batches) 0 0 emitRef ccRef runRef
+        let _ = if canCacheTest then @cli_driver_check.saveTestCache globalV1 testCacheKey dir testGraph.rootDir testGraph.packages [] (collectRunnerPaths sanBuildDir (@array.len incRes.batches)) memoDir else ()
         let _ = emitIncTimings totalCgMs totalLinkMs
         @cache.emitPhaseProfile "test" (@cache.PhaseProfile {
           enabled = profOn,

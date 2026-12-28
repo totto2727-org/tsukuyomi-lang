@@ -1,0 +1,137 @@
+-- E2E tests for fail-closed persistent `tky check` and `tky test` warm caches.
+
+fn ccE2eJoin : String -> String -> String
+fn ccE2eJoin a b =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf a
+    let _ = if @str.endsWith a "/" then () else @mutableBuffer.pushByte buf 47
+    let _ = @mutableBuffer.pushStr buf b
+    @mutableBuffer.toString buf)
+
+fn ccE2eRun : String -> Array String -> (Int, String, String) ! [IoError] with { Env, Proc }
+fn ccE2eRun cacheDir args =
+  let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+  let shArgs = @mut.withLocalMut (\() ->
+    let xs = @mutableArray.fromArray ["-c", "cdir=\"$1\"; bin=\"$2\"; shift 2; TKY_CACHE_DIR=\"$cdir\" exec \"$bin\" \"$@\"", "_", cacheDir, bin]
+    let _ = ccE2ePushAll xs args 0
+    @mutableArray.toArray xs)
+  @proc.capture "/bin/sh" shArgs
+
+fn ccE2ePushAll : MutableArray String -> Array String -> Int -> Unit with { Mut }
+fn ccE2ePushAll dst src i =
+  if i < 0 || i >= @array.len src then ()
+  else
+    let _ = @mutableArray.push dst (@array.at src i)
+    ccE2ePushAll dst src (i + 1)
+
+fn ccE2eInitWs : String -> String -> String -> String -> Unit ! [IoError] with { Fs }
+fn ccE2eInitWs dir modSrc pkgSrc mainSrc =
+  let _ = @fs.mkdirAll dir
+  let _ = @fs.writeFile (ccE2eJoin dir "tky.mod") modSrc
+  let _ = @fs.writeFile (ccE2eJoin dir "tky.pkg") pkgSrc
+  @fs.writeFile (ccE2eJoin dir "main.tky") mainSrc
+
+test "tky check warm cache matches cold output, invalidates on edits and flags, replays warnings, and never hides errors" =
+  let base = @fs.mkdtemp "/tmp/tky-check-cache-e2e-XXXXXX" |> catch | IoError { message } -> @test.fail message
+  let _ =
+    (
+      let cacheDir = ccE2eJoin base "cache"
+      let _ = @fs.mkdirAll cacheDir
+      let _ = @fs.chmod cacheDir 448
+      let ws = ccE2eJoin base "ws"
+      let modClean = "module \"chk_e2e\"\nversion \"0.1.0\"\n"
+      let pkgClean = "is_main true\n"
+      let mainClean = "fn main : Unit -> Int\nfn main () = 42\n"
+      let _ = ccE2eInitWs ws modClean pkgClean mainClean
+
+      -- 1. Text cold vs warm parity (0B stderr).
+      let (tRc1, tOut1, tErr1) = ccE2eRun cacheDir ["check", ws]
+      let _ = @test.assertEq tRc1 0
+      let _ = @test.assertEq tErr1 ""
+      let (tRc2, tOut2, tErr2) = ccE2eRun cacheDir ["check", ws]
+      let _ = @test.assertEq tRc2 0
+      let _ = @test.assertEq tOut2 tOut1
+      let _ = @test.assertEq tErr2 ""
+
+      -- 2. JSON cold vs warm parity (0B stderr).
+      let (jRc1, jOut1, jErr1) = ccE2eRun cacheDir ["check", "--output-json", ws]
+      let _ = @test.assertEq jRc1 0
+      let _ = @test.assertEq jErr1 ""
+      let _ = @test.assertTrue (@str.contains jOut1 "\"ok\":true")
+      let (jRc2, jOut2, jErr2) = ccE2eRun cacheDir ["check", "--output-json", ws]
+      let _ = @test.assertEq jRc2 0
+      let _ = @test.assertEq jOut2 jOut1
+      let _ = @test.assertEq jErr2 ""
+
+      -- 3. Flag changes produce distinct outputs / keys.
+      let (qRc, qOut, qErr) = ccE2eRun cacheDir ["check", "--quiet", ws]
+      let _ = @test.assertEq qRc 0
+      let _ = @test.assertEq qOut ""
+      let _ = @test.assertEq qErr ""
+      let (nfRc, nfOut, _) = ccE2eRun cacheDir ["check", "--no-fmt", "--no-lint", "--output-json", ws]
+      let _ = @test.assertEq nfRc 0
+      let _ = @test.assertTrue (@str.contains nfOut "\"ok\":true")
+
+      -- 4. 1-byte source edit causing error invalidates warm green cache immediately.
+      let _ = @fs.writeFile (ccE2eJoin ws "main.tky") "fn main : Unit -> Int\nfn main () = \"x\"\n"
+      let (eRc1, eOut1, eErr1) = ccE2eRun cacheDir ["check", "--output-json", ws]
+      let _ = @test.assertTrue (eRc1 != 0)
+      let _ = @test.assertTrue (@str.contains (eOut1 ++ eErr1) "\"ok\":false")
+      let (eRc2, _, _) = ccE2eRun cacheDir ["check", ws]
+      let _ = @test.assertTrue (eRc2 != 0)
+
+      -- 5. tky.pkg edit invalidates warm green cache.
+      let _ = @fs.writeFile (ccE2eJoin ws "main.tky") mainClean
+      let (rRc, _, _) = ccE2eRun cacheDir ["check", ws]
+      let _ = @test.assertEq rRc 0
+      let _ = @fs.writeFile (ccE2eJoin ws "tky.pkg") "is_main true\nimport {\n  \"no/such_pkg\"\n}\n"
+      let (pRc, _, _) = ccE2eRun cacheDir ["check", ws]
+      let _ = @test.assertTrue (pRc != 0)
+      let _ = @fs.writeFile (ccE2eJoin ws "tky.pkg") pkgClean
+
+      -- 6. Adding a new .tky file with an error invalidates warm green cache.
+      let (rRc2, _, _) = ccE2eRun cacheDir ["check", ws]
+      let _ = @test.assertEq rRc2 0
+      let badFile = ccE2eJoin ws "bad.tky"
+      let _ = @fs.writeFile badFile "fn bad : Int -> Int\nfn bad x = \"oops\"\n"
+      let (aRc, _, _) = ccE2eRun cacheDir ["check", ws]
+      let _ = @test.assertTrue (aRc != 0)
+      let _ = @fs.removeAll badFile
+
+      -- 7. Warning replay with and without --deny-warn.
+      let warnMain = "fn main : Unit -> Int\nfn main () = 42  \n"
+      let _ = @fs.writeFile (ccE2eJoin ws "main.tky") warnMain
+      let (wRc1, wOut1, wErr1) = ccE2eRun cacheDir ["check", "--no-fmt", ws]
+      let _ = @test.assertEq wRc1 0
+      let _ = @test.assertTrue (@str.contains (wOut1 ++ wErr1) "TKY-LINT-001")
+      let (wRc2, wOut2, wErr2) = ccE2eRun cacheDir ["check", "--no-fmt", ws]
+      let _ = @test.assertEq wRc2 0
+      let _ = @test.assertEq wOut2 wOut1
+      let _ = @test.assertEq wErr2 wErr1
+      let (dwRc1, dwOut1, dwErr1) = ccE2eRun cacheDir ["check", "--no-fmt", "--deny-warn", ws]
+      let _ = @test.assertTrue (dwRc1 != 0)
+      let _ = @test.assertTrue (@str.contains (dwOut1 ++ dwErr1) "TKY-LINT-001")
+      let (dwRc2, dwOut2, dwErr2) = ccE2eRun cacheDir ["check", "--no-fmt", "--deny-warn", ws]
+      let _ = @test.assertTrue (dwRc2 != 0)
+      let _ = @test.assertEq dwOut2 dwOut1
+      let _ = @test.assertEq dwErr2 dwErr1
+
+      -- 8. Warm tky test cache hits on unchanged workspace and invalidates on failing edit.
+      let tws = ccE2eJoin base "tws"
+      let _ = ccE2eInitWs tws "module \"tst_e2e\"\nversion \"0.1.0\"\n" "is_main false\n" "pub fn add : Int -> Int -> Int\npub fn add a b = a + b\n"
+      let testFile = ccE2eJoin tws "add_wbtest.tky"
+      let _ = @fs.writeFile testFile "test \"add\" =\n  @test.assertEq (add 2 3) 5\n"
+      let (trc1, _, _) = ccE2eRun cacheDir ["test", "--no-sync", tws]
+      let _ = @test.assertEq trc1 0
+      let (trc2, _, _) = ccE2eRun cacheDir ["test", "--no-sync", tws]
+      let _ = @test.assertEq trc2 0
+      -- 9. Warm .tstcache never short-circuits --mutate runs.
+      let (mrc, mout, merr) = ccE2eRun cacheDir ["test", "--no-sync", "--mutate", tws]
+      let _ = @test.assertTrue (mrc == 0 || @str.contains (mout ++ merr) "mutant")
+      let _ = @test.assertTrue (@str.contains (mout ++ merr) "mutant" || @str.contains (mout ++ merr) "Mutation")
+      let _ = @fs.writeFile testFile "test \"add\" =\n  @test.assertEq (add 2 3) 6\n"
+      let (trc3, _, _) = ccE2eRun cacheDir ["test", "--no-sync", tws]
+      @test.assertTrue (trc3 != 0)
+    ) |> catch | IoError { message } -> @test.fail message
+  @fs.removeAll base |> catch | IoError { message = _ } -> ()

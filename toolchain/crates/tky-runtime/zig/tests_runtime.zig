@@ -2959,3 +2959,58 @@ test "wasm udivmod128Limbs and sdivmod128Limbs compiler-rt edge cases" {
     try std.testing.expectEqual([2]u64{ 0, @as(u64, 0xc000_0000_0000_0000) }, s4.q);
     try std.testing.expectEqual([2]u64{ 0, 0 }, s4.r);
 }
+
+fn singleFiberTailFuelRefillCreate() callconv(.c) ?*abi.TkyCoroFrame {
+    const S = struct {
+        const Frame = struct {
+            hdr: abi.TkyCoroFrame,
+            steps: i32,
+            saw_negative: bool,
+            saw_refill: bool,
+        };
+        fn res(
+            ctx: ?*abi.TkyFiberCtx,
+            _: ?*const abi.TkyEnv,
+            raw: ?*abi.TkyCoroFrame,
+            _: c_int,
+            _: abi.TkyVal,
+            out_st: ?*c_int,
+            out_val: ?*abi.TkyOutcome,
+        ) callconv(.c) c_int {
+            const f: *Frame = @ptrCast(@alignCast(raw.?));
+            const fctx = ctx.?;
+            if (fctx.fuel < 0) f.saw_negative = true;
+            if (f.steps == 0) {
+                fctx.fuel = 1;
+                f.steps = 1;
+                return abi.TKY_CORO_TAIL_CALL;
+            }
+            if (f.steps == 1) {
+                if (fctx.fuel == abi.SINGLE_FIBER_FUEL_BUDGET) f.saw_refill = true;
+                f.steps = 2;
+                return abi.TKY_CORO_TAIL_CALL;
+            }
+            out_st.?.* = if (!f.saw_negative and f.saw_refill) abi.TKY_DONE_OK else abi.TKY_DONE_ERR;
+            out_val.?.value = abi.tkyUnit();
+            return abi.TKY_CORO_READY;
+        }
+        fn drp(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+            rc.tky_coro_free(@ptrCast(raw.?), @sizeOf(Frame));
+        }
+    };
+    const f: *S.Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(S.Frame)).?));
+    f.* = .{
+        .hdr = .{ .resume_fn = S.res, .drop_fn = S.drp },
+        .steps = 0,
+        .saw_negative = false,
+        .saw_refill = false,
+    };
+    return &f.hdr;
+}
+
+test "single-fiber tail_call refills fuel instead of underflowing negative" {
+    const base = rc.tky_live_allocations();
+    const exit_rc = fiber.tky_runtime_run_coro(singleFiberTailFuelRefillCreate);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}

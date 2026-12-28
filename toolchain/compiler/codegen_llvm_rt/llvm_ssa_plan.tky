@@ -1,0 +1,461 @@
+-- Scoped O(N) single-def SSA scalar eligibility, invariant tail-parameter
+-- detection, and compact inline LLVM IR emitters for --dev speedups (@codegen_llvm_rt).
+
+record SsaScopeState {
+  defCount : MutableMap String Int,
+  defScope : MutableMap String Int,
+  ineligible : MutableMap String Int,
+  activeScopes : MutableMap Int Int,
+  nextScope : Ref
+}
+
+fn newSsaScopeState : Unit -> SsaScopeState with { Mut }
+fn newSsaScopeState () =
+  let active = @mutableMap.new ()
+  let _ = @mutableMap.set active 0 1
+  SsaScopeState {
+    defCount = @mutableMap.new (),
+    defScope = @mutableMap.new (),
+    ineligible = @mutableMap.new (),
+    activeScopes = active,
+    nextScope = @ref.new 1
+  }
+
+fn ssaPushScope : SsaScopeState -> Int with { Mut }
+fn ssaPushScope st =
+  let sid = @ref.get st.nextScope
+  let _ = @ref.set st.nextScope (sid + 1)
+  let _ = @mutableMap.set st.activeScopes sid 1
+  sid
+
+fn ssaPopScope : SsaScopeState -> Int -> Unit with { Mut }
+fn ssaPopScope st sid =
+  @mutableMap.remove st.activeScopes sid
+
+fn ssaMarkIneligible : SsaScopeState -> Int -> Unit with { Mut }
+fn ssaMarkIneligible st id =
+  if id >= 0 then @mutableMap.set st.ineligible (@int.toString id) 1 else ()
+
+fn ssaUse : SsaScopeState -> Int -> Unit with { Mut }
+fn ssaUse st id =
+  if id < 0 then ()
+  else
+    let k = @int.toString id
+    if @mutableMap.getOr st.defCount k 0 != 1 then
+      @mutableMap.set st.ineligible k 1
+    else
+      let ds = @mutableMap.getOr st.defScope k (-1)
+      if not (@mutableMap.has st.activeScopes ds) then
+        @mutableMap.set st.ineligible k 1
+      else ()
+
+fn ssaUseList : SsaScopeState -> Array Int -> Int -> Unit with { Mut }
+fn ssaUseList st ids i =
+  if i < 0 || i >= @array.len ids then ()
+  else
+    let _ = ssaUse st (@array.at ids i)
+    ssaUseList st ids (i + 1)
+
+fn ssaUseForeignArgs : SsaScopeState -> Array @mir.MirForeignArg -> Int -> Unit with { Mut }
+fn ssaUseForeignArgs st args i =
+  if i < 0 || i >= @array.len args then ()
+  else
+    let _ = ssaUse st (@array.at args i).local
+    ssaUseForeignArgs st args (i + 1)
+
+fn ssaDef : SsaScopeState -> Int -> Int -> Unit with { Mut }
+fn ssaDef st id scopeId =
+  if id < 0 then ()
+  else
+    let k = @int.toString id
+    let prev = @mutableMap.getOr st.defCount k 0
+    let _ = @mutableMap.set st.defCount k (prev + 1)
+    if prev == 0 then
+      @mutableMap.set st.defScope k scopeId
+    else
+      @mutableMap.set st.ineligible k 1
+
+fn ssaDefBinds : SsaScopeState -> Array @mir.MirPatBind -> Int -> Int -> Unit with { Mut }
+fn ssaDefBinds st binds i scopeId =
+  if i < 0 || i >= @array.len binds then ()
+  else
+    let _ = ssaDef st (@array.at binds i).local scopeId
+    ssaDefBinds st binds (i + 1) scopeId
+
+fn ssaDefFieldBinds : SsaScopeState -> Array @mir.MirFieldBind -> Int -> Int -> Unit with { Mut }
+fn ssaDefFieldBinds st fbs i scopeId =
+  if i < 0 || i >= @array.len fbs then ()
+  else
+    let _ = ssaDef st (@array.at fbs i).local scopeId
+    ssaDefFieldBinds st fbs (i + 1) scopeId
+
+fn ssaScanMatchArms : SsaScopeState -> Array @mir.MirMatchArm -> Int -> Unit with { Mut }
+fn ssaScanMatchArms st arms i =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let arm = @array.at arms i
+    let sid = ssaPushScope st
+    let _ = ssaDefBinds st arm.binds 0 sid
+    let _ = ssaScanStmts st arm.body 0 sid
+    let _ = ssaUse st arm.resultVal
+    let _ = ssaPopScope st sid
+    ssaScanMatchArms st arms (i + 1)
+
+fn ssaScanCatchArms : SsaScopeState -> Array @mir.MirCatchArm -> Int -> Unit with { Mut }
+fn ssaScanCatchArms st arms i =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let arm = @array.at arms i
+    let sid = ssaPushScope st
+    let _ = if arm.hasErrBind then ssaDef st arm.errBind sid else ()
+    let _ = ssaDefFieldBinds st arm.fieldBinds 0 sid
+    let _ = ssaScanStmts st arm.body 0 sid
+    let _ = ssaUse st arm.resultVal
+    let _ = ssaPopScope st sid
+    ssaScanCatchArms st arms (i + 1)
+
+fn ssaScanStmts : SsaScopeState -> Array @mir.MirStmt -> Int -> Int -> Unit with { Mut }
+fn ssaScanStmts st stmts i scopeId =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let _ =
+      match @array.at stmts i with
+        | @mir.MSafepoint -> ()
+        | @mir.MAssignCopy dst place ->
+          let _ =
+            match place with
+              | @mir.PLocal src -> ssaUse st src
+              | _ -> ()
+          ssaDef st dst scopeId
+        | @mir.MRelease lid -> ssaUse st lid
+        | @mir.MConstInt dst _ -> ssaDef st dst scopeId
+        | @mir.MConstNum dst _ _ -> ssaDef st dst scopeId
+        | @mir.MNumUnary dst _ _ operand ->
+          let _ = ssaUse st operand
+          ssaDef st dst scopeId
+        | @mir.MNumBinary dst _ _ lhs rhs ->
+          let _ = ssaUse st lhs
+          let _ = ssaUse st rhs
+          ssaDef st dst scopeId
+        | @mir.MNumCast dst _ _ operand ->
+          let _ = ssaUse st operand
+          ssaDef st dst scopeId
+        | @mir.MConstBool dst _ -> ssaDef st dst scopeId
+        | @mir.MConstStr dst _ -> ssaDef st dst scopeId
+        | @mir.MConstUnit dst -> ssaDef st dst scopeId
+        | @mir.MUnary dst _ operand ->
+          let _ = ssaUse st operand
+          ssaDef st dst scopeId
+        | @mir.MBinary dst _ lhs rhs ->
+          let _ = ssaUse st lhs
+          let _ = ssaUse st rhs
+          ssaDef st dst scopeId
+        | @mir.MBinarySafe dst _ lhs rhs ->
+          let _ = ssaUse st lhs
+          let _ = ssaUse st rhs
+          ssaDef st dst scopeId
+        | @mir.MMakeBox dst _ _ fields ->
+          let _ = ssaUseList st fields 0
+          ssaDef st dst scopeId
+        | @mir.MBoxGet dst target _ ->
+          let _ = ssaUse st target
+          ssaDef st dst scopeId
+        | @mir.MBoxTag dst target ->
+          let _ = ssaUse st target
+          ssaDef st dst scopeId
+        | @mir.MMakeArray dst _ elems ->
+          let _ = ssaUseList st elems 0
+          ssaDef st dst scopeId
+        | @mir.MMakeClosure dst _ caps ->
+          let _ = ssaUseList st caps 0
+          ssaDef st dst scopeId
+        | @mir.MCallDirect dst _ args _ ->
+          let _ = ssaUseList st args 0
+          ssaDef st dst scopeId
+        | @mir.MCallClosure dst clos args _ ->
+          let _ = ssaUse st clos
+          let _ = ssaUseList st args 0
+          ssaDef st dst scopeId
+        | @mir.MCallBuiltin dst _ args _ ->
+          let _ = ssaUseList st args 0
+          ssaDef st dst scopeId
+        | @mir.MCallBuiltinUnchecked dst _ args _ ->
+          let _ = ssaUseList st args 0
+          ssaDef st dst scopeId
+        | @mir.MCallForeign dst _ args _ ->
+          let _ = ssaUseForeignArgs st args 0
+          ssaDef st dst scopeId
+        | @mir.MCallForeignTs dst _ args _ _ ->
+          let _ = ssaUseForeignArgs st args 0
+          ssaDef st dst scopeId
+        | @mir.MCallForeignSwift dst _ args _ _ ->
+          let _ = ssaUseForeignArgs st args 0
+          ssaDef st dst scopeId
+        | @mir.MCallForeignKotlin dst _ args _ _ ->
+          let _ = ssaUseForeignArgs st args 0
+          ssaDef st dst scopeId
+        | @mir.MCallForeignWasm dst _ args _ ->
+          let _ = ssaUseForeignArgs st args 0
+          ssaDef st dst scopeId
+        | @mir.MCapGetOp dst _ _ _ -> ssaDef st dst scopeId
+        | @mir.MMakeLayerSingle dst _ vt ->
+          let _ = ssaUse st vt
+          ssaDef st dst scopeId
+        | @mir.MMakeLayerEffect dst _ fnId ->
+          let _ = ssaUse st fnId
+          ssaDef st dst scopeId
+        | @mir.MMakeLayerScoped dst _ acq rel mk ->
+          let _ = ssaUse st acq
+          let _ = ssaUse st rel
+          let _ = ssaUse st mk
+          ssaDef st dst scopeId
+        | @mir.MLayerMerge dst base other ->
+          let _ = ssaUse st base
+          let _ = ssaUse st other
+          ssaDef st dst scopeId
+        | @mir.MWithLayerEnv _ _ lay body ->
+          let _ = ssaUse st lay
+          let sid = ssaPushScope st
+          let _ = ssaScanStmts st body 0 sid
+          ssaPopScope st sid
+        | @mir.MRaise err -> ssaUse st err
+        | @mir.MIf cond tb eb dst tv ev ->
+          let _ = ssaUse st cond
+          let tSid = ssaPushScope st
+          let _ = ssaScanStmts st tb 0 tSid
+          let _ = ssaUse st tv
+          let _ = ssaPopScope st tSid
+          let eSid = ssaPushScope st
+          let _ = ssaScanStmts st eb 0 eSid
+          let _ = ssaUse st ev
+          let _ = ssaPopScope st eSid
+          ssaMarkIneligible st dst
+        | @mir.MCatch tryBody tryVal errLocal arms dst ->
+          let tSid = ssaPushScope st
+          let _ = ssaScanStmts st tryBody 0 tSid
+          let _ = ssaUse st tryVal
+          let _ = ssaPopScope st tSid
+          let _ = ssaMarkIneligible st errLocal
+          let _ = ssaScanCatchArms st arms 0
+          ssaMarkIneligible st dst
+        | @mir.MMatch scrut arms dst ->
+          let _ = ssaUse st scrut
+          let _ = ssaScanMatchArms st arms 0
+          ssaMarkIneligible st dst
+        | @mir.MSimdSplat dst _ x ->
+          let _ = ssaUse st x
+          ssaDef st dst scopeId
+        | @mir.MSimdZero dst _ -> ssaDef st dst scopeId
+        | @mir.MSimdFromLanes dst _ lanes ->
+          let _ = ssaUseList st lanes 0
+          ssaDef st dst scopeId
+        | @mir.MSimdFromArray dst _ arr ->
+          let _ = ssaUse st arr
+          ssaDef st dst scopeId
+        | @mir.MSimdToArray dst _ v ->
+          let _ = ssaUse st v
+          ssaDef st dst scopeId
+        | @mir.MSimdUnary dst _ _ v ->
+          let _ = ssaUse st v
+          ssaDef st dst scopeId
+        | @mir.MSimdBinary dst _ _ a b ->
+          let _ = ssaUse st a
+          let _ = ssaUse st b
+          ssaDef st dst scopeId
+        | @mir.MSimdFma dst _ a b c ->
+          let _ = ssaUse st a
+          let _ = ssaUse st b
+          let _ = ssaUse st c
+          ssaDef st dst scopeId
+        | @mir.MSimdShift dst _ _ v sh ->
+          let _ = ssaUse st v
+          let _ = ssaUse st sh
+          ssaDef st dst scopeId
+        | @mir.MSimdBitselect dst _ m a b ->
+          let _ = ssaUse st m
+          let _ = ssaUse st a
+          let _ = ssaUse st b
+          ssaDef st dst scopeId
+        | @mir.MSimdCmp dst _ _ a b ->
+          let _ = ssaUse st a
+          let _ = ssaUse st b
+          ssaDef st dst scopeId
+        | @mir.MSimdTest dst _ _ v ->
+          let _ = ssaUse st v
+          ssaDef st dst scopeId
+        | @mir.MSimdShuffle dst _ a b _ ->
+          let _ = ssaUse st a
+          let _ = ssaUse st b
+          ssaDef st dst scopeId
+        | @mir.MSimdLoad dst _ _ buf idx _ ->
+          let _ = ssaUse st buf
+          let _ = ssaUse st idx
+          ssaDef st dst scopeId
+        | @mir.MSimdStore _ _ buf idx val _ ->
+          let _ = ssaUse st buf
+          let _ = ssaUse st idx
+          ssaUse st val
+        | @mir.MSimdStoreSlab _ _ slab idx val _ ->
+          let _ = ssaUse st slab
+          let _ = ssaUse st idx
+          ssaUse st val
+        | @mir.MSimdExtractLane dst _ v _ ->
+          let _ = ssaUse st v
+          ssaDef st dst scopeId
+        | @mir.MSimdExtractLaneDyn dst _ v idx ->
+          let _ = ssaUse st v
+          let _ = ssaUse st idx
+          ssaDef st dst scopeId
+        | @mir.MSimdInsertLane dst _ v _ elem ->
+          let _ = ssaUse st v
+          let _ = ssaUse st elem
+          ssaDef st dst scopeId
+        | @mir.MSimdInsertLaneDyn dst _ v idx elem ->
+          let _ = ssaUse st v
+          let _ = ssaUse st idx
+          let _ = ssaUse st elem
+          ssaDef st dst scopeId
+        | @mir.MSimdReduce dst _ _ v _ ->
+          let _ = ssaUse st v
+          ssaDef st dst scopeId
+        | @mir.MSimdConvert dst _ _ _ v _ ->
+          let _ = ssaUse st v
+          ssaDef st dst scopeId
+        | @mir.MSimdBox dst _ v ->
+          let _ = ssaUse st v
+          ssaDef st dst scopeId
+        | @mir.MSimdUnbox dst _ v ->
+          let _ = ssaUse st v
+          ssaDef st dst scopeId
+        | @mir.MStripMinedLoop idxL startL endL _ _ body ->
+          let _ = ssaUse st startL
+          let _ = ssaUse st endL
+          let _ = ssaMarkIneligible st idxL
+          let sid = ssaPushScope st
+          let _ = ssaScanStmts st body 0 sid
+          ssaPopScope st sid
+    ssaScanStmts st stmts (i + 1) scopeId
+
+fn isScalarSsaValTyL : @mir.MirValTy -> Bool
+fn isScalarSsaValTyL vt =
+  match vt with
+    | @mir.MvObj -> false
+    | @mir.MvVal -> false
+    | @mir.MvOptInt -> false
+    | @mir.MvFlatBox _ _ -> false
+    | @mir.MvFlatLayout _ -> false
+    | _ -> true
+
+fn collectScopedSsaOutL : Array @mir.MirValTy -> Array Int -> SsaScopeState -> Int -> MutableMap String Int -> Unit with { Mut }
+fn collectScopedSsaOutL ltys bp st i out =
+  if i >= @array.len ltys then ()
+  else
+    let k = @int.toString i
+    let _ =
+      if borrowedParamAtL bp i < 0
+        && isScalarSsaValTyL (listItemL ltys i)
+        && @mutableMap.getOr st.defCount k 0 == 1
+        && not (@mutableMap.has st.ineligible k) then
+        @mutableMap.set out k 1
+      else ()
+    collectScopedSsaOutL ltys bp st (i + 1) out
+
+pub fn computeScopedSsaEligibleL : @mir.MirFn -> @mir.MirFnFastMeta -> MutableMap String Int with { Mut }
+pub fn computeScopedSsaEligibleL f fm =
+  let st = newSsaScopeState ()
+  let _ = ssaScanStmts st f.body 0 0
+  let _ = ssaUse st f.retLocal
+  let out = @mutableMap.new ()
+  let _ = collectScopedSsaOutL fm.localTys fm.borrowedParam st 0 out
+  out
+
+-- ---- Invariant Self-Tail Parameter Detection ----
+
+fn initInvTailParamsL : Int -> Array Bool -> Int -> MutableArray Bool -> Unit with { Mut }
+fn initInvTailParamsL n varObj i out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (not (boolAtFalseL varObj i))
+    initInvTailParamsL n varObj (i + 1) out
+
+fn markVaryingTailArgsL : Array Int -> Array Int -> Int -> MutableArray Bool -> Unit with { Mut }
+fn markVaryingTailArgsL bp args i inv =
+  if i < 0 || i >= @mutableArray.len inv then ()
+  else
+    let isSame = i < @array.len args && borrowedParamAtL bp (listItemL args i) == i
+    let _ = if not isSame then @mutableArray.setAt inv i false else ()
+    markVaryingTailArgsL bp args (i + 1) inv
+
+fn scanInvTailArmsL : String -> Array Int -> Array @mir.MirMatchArm -> Int -> MutableArray Bool -> Unit with { Mut }
+fn scanInvTailArmsL fnSym bp arms i inv =
+  if i >= @array.len arms then ()
+  else
+    let arm = listItemL arms i
+    let _ = scanInvTailStmtsL fnSym bp arm.body arm.resultVal inv
+    scanInvTailArmsL fnSym bp arms (i + 1) inv
+
+fn scanInvTailStmtsL : String -> Array Int -> Array @mir.MirStmt -> Int -> MutableArray Bool -> Unit with { Mut }
+fn scanInvTailStmtsL fnSym bp stmts targetLocal inv =
+  let n = @array.len stmts
+  let (tailIdx, effTarget) = findTailIdxL stmts (n - 1) targetLocal
+  if tailIdx < 0 then ()
+  else
+    match listItemL stmts tailIdx with
+      | @mir.MCallDirect dst sym args envVar ->
+        if dst == effTarget && sym == fnSym && @str.len envVar == 0 then
+          markVaryingTailArgsL bp args 0 inv
+        else ()
+      | @mir.MIf _ tb eb dst tv ev ->
+        if dst == effTarget then
+          let _ = scanInvTailStmtsL fnSym bp tb tv inv
+          scanInvTailStmtsL fnSym bp eb ev inv
+        else ()
+      | @mir.MMatch _ arms dst ->
+        if dst == effTarget then
+          scanInvTailArmsL fnSym bp arms 0 inv
+        else ()
+      | _ -> ()
+
+pub fn analyzeInvariantTailParamsL : @mir.MirFn -> @mir.MirFnFastMeta -> Array Bool -> Array Bool with { Mut }
+pub fn analyzeInvariantTailParamsL f fm varObj =
+  let inv = @mutableArray.new ()
+  let _ = initInvTailParamsL f.paramCount varObj 0 inv
+  let _ = scanInvTailStmtsL f.symbol fm.borrowedParam f.body f.retLocal inv
+  @mutableArray.toArray inv
+
+-- ---- Inline --dev Fast Emitters ----
+
+pub fn tryParseSafeDivModConstL : String -> Option String
+pub fn tryParseSafeDivModConstL constSpec =
+  if not (@str.startsWith constSpec "i64:") then None
+  else
+    let numStr = @str.sliceClamped constSpec 4 (@str.len constSpec)
+    match @str.parseInt numStr with
+      | Some n -> if n != 0 && n != -1 then Some (@int.toString n) else None
+      | None -> None
+
+pub fn emitInlineBoxGetI64IrL : LlvmIrSink -> String -> Int -> String with { Mut }
+pub fn emitInlineBoxGetI64IrL s obj idx =
+  let off = 40 + idx * 16
+  let pp = sinkFreshTmp s
+  let v = sinkFreshTmp s
+  let _ = sinkEmitInst s (pp ++ " = getelementptr inbounds i8, ptr " ++ obj ++ ", i64 " ++ @int.toString off)
+  let _ = sinkEmitInst s (v ++ " = load i64, ptr " ++ pp ++ ", align 8")
+  v
+
+pub fn emitInlineSafepointFastIrL : LlvmIrSink -> String -> String -> (String, String) with { Mut }
+pub fn emitInlineSafepointFastIrL s slowLbl okLbl =
+  let szTy = abiSizeTy s.abi
+  let fo = abiFuelOffset s.abi
+  let fp = sinkFreshTmp s
+  let f0 = sinkFreshTmp s
+  let f1 = sinkFreshTmp s
+  let slow = sinkFreshTmp s
+  let _ = sinkEmitInst s (fp ++ " = getelementptr inbounds i8, ptr %ctx, " ++ szTy ++ " " ++ fo)
+  let _ = sinkEmitInst s (f0 ++ " = load i32, ptr " ++ fp ++ ", align 4")
+  let _ = sinkEmitInst s (f1 ++ " = sub i32 " ++ f0 ++ ", 1")
+  let _ = sinkEmitInst s ("store i32 " ++ f1 ++ ", ptr " ++ fp ++ ", align 4")
+  let _ = sinkEmitInst s (slow ++ " = icmp sle i32 " ++ f1 ++ ", 0")
+  let _ = sinkEmitInst s ("br i1 " ++ slow ++ ", label %" ++ slowLbl ++ ", label %" ++ okLbl ++ (if s.optSize then "" else ", !prof !1"))
+  let _ = @ref.set s.terminated 1
+  (slowLbl, okLbl)
