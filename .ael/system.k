@@ -477,7 +477,6 @@ impl.Bind(ref.component("tky_runtime")) {
         impl.file("toolchain/crates/tky-runtime/zig/collections.zig", "Perceus COW Array, Map, Set, and Mutable collections"),
         impl.file("toolchain/crates/tky-runtime/zig/string.zig", "UTF-8 String, integer/float math, formatting, and parsing"),
         impl.file("toolchain/crates/tky-runtime/zig/os.zig", "OS, stdio, filesystem, process spawn, and atomic cache primitives"),
-        impl.file("toolchain/crates/tky-runtime/zig/fast.zig", "Generic native and wasm32 runtime fast-path specialization helpers"),
         impl.file("toolchain/crates/tky-runtime/zig/fiber_wasm32.zig", "Wasm32 cooperative single-threaded fiber and coroutine runtime"),
         impl.file("toolchain/crates/tky-runtime/zig/iface.zig", "Runtime interface contract and cross-target ABI verification helpers"),
         impl.file("toolchain/crates/tky-runtime/zig/libc_wasm32.zig", "Wasm32 freestanding libc and allocator shim for unified Zig runtime"),
