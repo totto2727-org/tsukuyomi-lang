@@ -1,0 +1,110 @@
+-- Property-based and stateful oracle tests for compiler/cli_driver_frontend scheduling, todo dedup, and sem_cutoff.
+
+fn foCountVal : Array Int -> Int -> Int -> Int -> Int
+fn foCountVal xs target i acc =
+  if i < 0 || i >= @array.len xs then acc
+  else
+    let next = if @array.at xs i == target then acc + 1 else acc
+    foCountVal xs target (i + 1) next
+
+fn foSameMultiset : Array Int -> Array Int -> Int -> Bool
+fn foSameMultiset a b v =
+  if v >= 8 then true
+  else foCountVal a v 0 0 == foCountVal b v 0 0 && foSameMultiset a b (v + 1)
+
+fn foIsOrdered : Array Int -> Array Int -> Int -> Bool
+fn foIsOrdered out prios i =
+  if i < 0 || i + 1 < 0 || i >= @array.len out || i + 1 >= @array.len out then true
+  else
+    let a = @array.at out i
+    let b = @array.at out (i + 1)
+    let pa = if a >= 0 && a < @array.len prios then @array.at prios a else 0
+    let pb = if b >= 0 && b < @array.len prios then @array.at prios b else 0
+    (pa > pb || (pa == pb && a <= b)) && foIsOrdered out prios (i + 1)
+
+fn foModelPushTodo : Array String -> String -> Array String
+fn foModelPushTodo acc entry =
+  if @str.len entry == 0 then acc
+  else if @array.fold (\seen x -> seen || x == entry) false acc then acc
+  else @array.push acc entry
+
+fn foMakeCheckedPkg : Int -> Bool -> @types.CheckedPkg with { Mut }
+fn foMakeCheckedPkg privLit pubIsString =
+  let pubTy = if pubIsString then @types.TString else @types.TInt
+  let pubFn = wbFn "api" @syntax.VisPub false (@syntax.EInt 1 (wbSpan ())) pubTy
+  let privFn = wbFn "helper" @syntax.VisPrivate false (@syntax.EInt privLit (wbSpan ())) @types.TInt
+  let fns = @mutableMap.new ()
+  let _ = @mutableMap.set fns "api" pubFn
+  let _ = @mutableMap.set fns "helper" privFn
+  wbBasePkg (@mutableMap.toMap fns) ["api", "helper"] (@map.empty ()) [] (@map.empty ()) [] (@map.empty ())
+
+test "cli_driver_frontend orderReadyQueueIndices preserves multiset, order, and idempotence" =
+  let cfg = @pbt.CheckConfig { seed = 554507, iterations = 100, maxShrinks = 25, maxSize = 16 }
+  let gen = @pbt.tuple3 (@pbt.intRange 1 8) (@pbt.arrayOf (@pbt.intRange 0 5) 8 8) (@pbt.arrayOf (@pbt.intRange 0 7) 0 10)
+  let res = @pbt.checkDetailed cfg gen (\t ->
+    let (n, rawPrios, rawReady) = t
+    let prios =
+      match @array.slice rawPrios 0 n with
+        | Some xs -> xs
+        | None -> rawPrios
+    let safeN = if n <= 0 then 1 else n
+    let ready = @array.map (\x -> if safeN > 0 then (if x < 0 then 0 else x) % safeN else 0) rawReady
+    let out1 = orderReadyQueueIndices ready prios
+    let out2 = orderReadyQueueIndices out1 prios
+    if @array.len out1 != @array.len ready then @pbt.CheckFail "length changed"
+    else if not (foSameMultiset ready out1 0) then @pbt.CheckFail "index multiset changed"
+    else if not (foIsOrdered out1 prios 0) then @pbt.CheckFail "order violated"
+    else if out1 != out2 then @pbt.CheckFail "not idempotent"
+    else @pbt.CheckPass
+  )
+  match res with
+    | @pbt.PropPassed n -> @test.assertEq n 100
+    | @pbt.PropFailed f -> @test.fail ("replay=" ++ f.replayToken ++ " reason=" ++ f.reason)
+
+test "cli_driver_frontend todo dedup and strict cutoff semantic hash state machine" =
+  let todoItems = ["todo_a", "todo_b", "todo_c"]
+  let sm : @oracle.StateMachine (Array String, Int, Bool) (MutableMap String Int, MutableArray String, String, String) Int Bool = @oracle.StateMachine {
+    initialModel = \() -> ([], 1, false),
+    initialSut = \() ->
+      let hInt = computeStrictCutoffSemHash (foMakeCheckedPkg 1 false) [] []
+      let hStr = computeStrictCutoffSemHash (foMakeCheckedPkg 1 true) [] []
+      (@mutableMap.new (), @mutableArray.new (), hInt, hStr),
+    genCmd = \_ prng -> @pbt.nextRange 0 4 prng,
+    precondition = \_ cmd -> cmd >= 0 && cmd <= 4,
+    stepModel = \m cmd ->
+      let (todos, privLit, pubStr) = m
+      if cmd <= 2 then
+        let entry = if cmd >= 0 && cmd < @array.len todoItems then @array.at todoItems cmd else "todo_a"
+        ((foModelPushTodo todos entry, privLit, pubStr), true)
+      else if cmd == 3 then
+        ((todos, privLit + 1, pubStr), true)
+      else
+        ((todos, privLit, not pubStr), true),
+    runSut = \sut cmd ->
+      let (seen, out, hInt, hStr) = sut
+      if cmd <= 2 then
+        let entry = if cmd >= 0 && cmd < @array.len todoItems then @array.at todoItems cmd else "todo_a"
+        let _ = pushUniqueTodoEntry entry seen out
+        ((seen, out, hInt, hStr), true)
+      else if cmd == 3 then
+        let hNext = computeStrictCutoffSemHash (foMakeCheckedPkg 42 false) [] []
+        let hNextStr = computeStrictCutoffSemHash (foMakeCheckedPkg 99 true) [] []
+        ((seen, out, hNext, hNextStr), hNext == hInt && hNext != hNextStr)
+      else
+        let hA = computeStrictCutoffSemHash (foMakeCheckedPkg 7 false) [] []
+        let hB = computeStrictCutoffSemHash (foMakeCheckedPkg 7 true) [] []
+        ((seen, out, hA, hB), hA != hB),
+    postcondition = \_ _ mRes sRes -> mRes == sRes,
+    invariant = \m sut ->
+      let (todos, _, _) = m
+      let (_, out, hInt, hStr) = sut
+      @mutableArray.toArray out == todos && hInt != hStr,
+    formatCmd = \cmd ->
+      if cmd <= 2 then "PushTodo(" ++ @int.toString cmd ++ ")"
+      else if cmd == 3 then "EditPrivBody"
+      else "TogglePubSig"
+  }
+  let cfg = @oracle.ModelConfig { seed = 554508, runs = 20, maxSteps = 10, maxShrinks = 15, bfsMaxDepth = 2, bfsMaxStates = 16 }
+  match @oracle.runRandomModel cfg sm with
+    | @oracle.ModelPassed runs _ -> @test.assertEq runs 20
+    | @oracle.ModelFailed fail -> @test.fail ("replay=" ++ fail.replayToken ++ " reason=" ++ fail.reason)

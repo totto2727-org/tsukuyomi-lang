@@ -1,0 +1,104 @@
+-- Property-based and BFS oracle tests for compiler/cf_deploy error schema wire roundtrips and resource extraction.
+
+fn cfErrKindAt : Int -> @cf_deploy.CfDeployErrorKind
+fn cfErrKindAt idx =
+  match idx with
+    | 0 -> @cf_deploy.ParseFailed
+    | 1 -> @cf_deploy.UnsupportedCapability
+    | 2 -> @cf_deploy.TopologyInvalid
+    | 3 -> @cf_deploy.DanglingServiceBinding
+    | 4 -> @cf_deploy.DuplicateBindingName
+    | 5 -> @cf_deploy.MissingRequiredSecret
+    | 6 -> @cf_deploy.DiffConflict
+    | 7 -> @cf_deploy.ProvisionFailed
+    | 8 -> @cf_deploy.MigrationFailed
+    | 9 -> @cf_deploy.DeployFailed
+    | _ -> @cf_deploy.InvalidCommand
+
+fn cfCountDistinctNames : Int -> Array String -> Array String
+fn cfCountDistinctNames i acc =
+  if i >= 11 then acc
+  else
+    let nm = @cf_deploy.cfDeployErrorKindName (cfErrKindAt i)
+    let next = if @array.fold (\seen x -> seen || x == nm) false acc then acc else @array.push acc nm
+    cfCountDistinctNames (i + 1) next
+
+test "cf_deploy error kinds are injective and CfDeployErrorPayload JSON roundtrips cleanly" =
+  let _ = @test.assertEq (@array.len (cfCountDistinctNames 0 [])) 11
+  let cfg = @pbt.CheckConfig { seed = 554515, iterations = 100, maxShrinks = 25, maxSize = 24 }
+  let gen = @pbt.tuple3 (@pbt.intRange 0 10) (@pbt.asciiString 0 20) (@pbt.asciiString 0 28)
+  let res = @pbt.checkDetailed cfg gen (\t ->
+    let (ki, target, msg) = t
+    let kind = cfErrKindAt ki
+    let err = @cf_deploy.cfDeployErrorMake kind target msg
+    let payload = @cf_deploy.cfDeployErrorToPayload err
+    let rawJson = @cf_deploy.cfDeployErrorToJson err
+    let decodedOk =
+      (
+        let dec = @schema.decodeString @cf_deploy.CfDeployErrorPayload.schema rawJson
+        @cf_deploy.cfDeployErrorKindName dec.kind == @cf_deploy.cfDeployErrorKindName kind
+          && dec.target == payload.target
+          && dec.message == payload.message
+      ) |> catch
+        | @schema.DecodeError { path = _, message = _ } -> false
+    if not decodedOk then @pbt.CheckFail ("roundtrip failed for kind=" ++ @cf_deploy.cfDeployErrorKindName kind)
+    else @pbt.CheckPass
+  )
+  match res with
+    | @pbt.PropPassed n -> @test.assertEq n 100
+    | @pbt.PropFailed f -> @test.fail ("replay=" ++ f.replayToken ++ " reason=" ++ f.reason)
+
+test "cf_deploy BFS oracle checks worker resource extraction, JSON roundtrip, and fail-closed parse errors" =
+  let sm : @oracle.StateMachine Int Int Int Bool = @oracle.StateMachine {
+    initialModel = \() -> 0,
+    initialSut = \() -> 0,
+    genCmd = \_ prng -> @pbt.nextRange 0 7 prng,
+    precondition = \_ cmd -> cmd >= 0 && cmd <= 7,
+    stepModel = \m _cmd -> (m + 1, true),
+    runSut = \sut cmd ->
+      if cmd == 7 then
+        let badOk =
+          (
+            let _ = @cf_deploy.extractResourceGraphFromSource "bad" "bad.tky" "pub fn broken = ("
+            false
+          ) |> catch
+            | @cf_deploy.CfDeployError { kind, target = _, message = _ } ->
+              @cf_deploy.cfDeployErrorKindName kind == "parse_failed"
+        (sut + 1, badOk)
+      else
+        let wantSecret = cmd % 2 == 1
+        let wantRoute = (cmd / 2) % 2 == 1
+        let wantCron = (cmd / 4) % 2 == 1
+        let bodySec = if wantSecret then "  let _ = CfSecret.requireNonEmpty \"TOK\"\n" else ""
+        let bodyRt = if wantRoute then "  let _ = routerAdd \"GET\" \"/ok\" \"ok\"\n" else ""
+        let bodyCr = if wantCron then "  let _ = registerCron \"0 * * * *\"\n" else ""
+        let src =
+          "pub fn workerEntry : Int -> Int\npub fn workerEntry x =\n"
+            ++ bodySec
+            ++ bodyRt
+            ++ bodyCr
+            ++ "  x\n"
+        let ok =
+          (
+            let g = @cf_deploy.extractResourceGraphFromSource "w1" "w1.tky" src
+            let entry = @cf_deploy.resourceGraphToWorkerEntryConfig g "w1.wasm" @cloudflare.CfWasmJspi "2026-01-01"
+            let raw = @cf_deploy.formatResourceGraphJson g
+            let dec = @schema.decodeString @cf_deploy.ExtractedResourceGraph.schema raw
+            let secMatch = (@array.len g.requiredSecrets == (if wantSecret then 1 else 0))
+            let rtMatch = (g.hasFetch == wantRoute)
+            let crMatch = (g.hasScheduled == wantCron)
+            let entryMatch = (entry.workerName == "w1" && entry.enableFetch == g.hasFetch && entry.enableScheduled == g.hasScheduled)
+            let jsonMatch = (dec.workerName == g.workerName && @array.len dec.requiredSecrets == @array.len g.requiredSecrets)
+            secMatch && rtMatch && crMatch && entryMatch && jsonMatch
+          ) |> catch
+            | @cf_deploy.CfDeployError { kind = _, target = _, message = _ } -> false
+            | @schema.DecodeError { path = _, message = _ } -> false
+        (sut + 1, ok),
+    postcondition = \_ _ mRes sRes -> mRes == sRes,
+    invariant = \m sut -> m == sut,
+    formatCmd = \cmd -> if cmd == 7 then "ExtractInvalid" else "ExtractFlags(" ++ @int.toString cmd ++ ")"
+  }
+  let cfg = @oracle.ModelConfig { seed = 554516, runs = 16, maxSteps = 2, maxShrinks = 12, bfsMaxDepth = 2, bfsMaxStates = 32 }
+  match @oracle.runBfsModel cfg sm (\_ -> [0, 1, 2, 3, 4, 5, 6, 7]) (\m -> @int.toString m) with
+    | @oracle.ModelPassed states _ -> @test.assertTrue (states >= 1)
+    | @oracle.ModelFailed fail -> @test.fail ("replay=" ++ fail.replayToken ++ " reason=" ++ fail.reason)

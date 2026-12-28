@@ -1,0 +1,99 @@
+-- Property-based and BFS lifecycle oracle tests for compiler/wasm_runner wire codec and session cleanup.
+
+layer OracleMockWasmRunner : @wasm_runner.WasmRunner = {
+  openCheckPlugin = \path _fuel ->
+    if path == "fail_open" then
+      raise (@wasm_runner.WasmRunnerError { kind = @wasm_runner.CompileError, message = "open failed" })
+    else if path == "close_fails" then
+      @wasm_runner.CheckPluginSessionInfo { sessionId = 999, cacheHit = false, moduleSha256 = "sha-close" }
+    else
+      @wasm_runner.CheckPluginSessionInfo { sessionId = 7, cacheHit = true, moduleSha256 = "sha-ok" },
+  evalCheckPluginSession = \_sessionId input ->
+    if input.source == "trap" then
+      raise (@wasm_runner.WasmRunnerError { kind = @wasm_runner.RuntimeTrap, message = "eval trap" })
+    else if input.source == "leak" then
+      raise (@wasm_runner.WasmRunnerError { kind = @wasm_runner.AllocationLeak, message = "eval leak" })
+    else
+      @wasm_runner.CheckPluginEvalResult {
+        diagnostics = [],
+        liveAllocations = 0,
+        elapsedUs = 5,
+        evalCount = @str.len input.source
+      },
+  closeCheckPlugin = \sessionId ->
+    if sessionId == 999 then
+      raise (@wasm_runner.WasmRunnerError { kind = @wasm_runner.IoFailure, message = "close failed" })
+    else ()
+}
+
+fn wrRunOnce : String -> String -> String with { @wasm_runner.WasmRunner }
+fn wrRunOnce path src =
+  let inp = @wasm_runner.CheckPluginInput { file = "f.tky", source = src, astArena = "a" }
+  (
+    let res = @wasm_runner.evalCheckPluginOnce path inp 1000
+    "ok:" ++ @int.toString res.evalCount
+  ) |> catch
+    | @wasm_runner.WasmRunnerError { kind, message = _ } -> "err:" ++ @wasm_runner.errorKindToCode kind
+
+test "wasm_runner errorKind wire codec bijection, totality, and formatRunnerError laws" =
+  let codes = [
+    "sandbox_violation",
+    "compile_error",
+    "runtime_trap",
+    "allocation_leak",
+    "host_unavailable",
+    "invalid_input",
+    "io_failure"
+  ]
+  let cfg = @pbt.CheckConfig { seed = 554511, iterations = 100, maxShrinks = 25, maxSize = 20 }
+  let gen = @pbt.tuple2 (@pbt.intRange (-5) 20) (@pbt.asciiString 0 24)
+  let res = @pbt.checkDetailed cfg gen (\pair ->
+    let (b, msg) = pair
+    let k = @wasm_runner.errorKindFromByte b
+    let code = @wasm_runner.errorKindToCode k
+    let rt = @wasm_runner.errorKindToCode (@wasm_runner.errorKindFromCode code)
+    let badCode = @wasm_runner.errorKindToCode (@wasm_runner.errorKindFromCode ("bad_" ++ msg))
+    let expected = if b >= 0 && b < @array.len codes then @array.at codes b else "io_failure"
+    let fmtOk = @wasm_runner.formatRunnerError k msg == code ++ ": " ++ msg
+    if code != expected then @pbt.CheckFail ("byte mapping mismatch for " ++ @int.toString b)
+    else if rt != code then @pbt.CheckFail ("code roundtrip failed for " ++ code)
+    else if badCode != "io_failure" then @pbt.CheckFail "unknown code did not fall back to io_failure"
+    else if not fmtOk then @pbt.CheckFail "formatRunnerError mismatch"
+    else @pbt.CheckPass
+  )
+  match res with
+    | @pbt.PropPassed n -> @test.assertEq n 100
+    | @pbt.PropFailed f -> @test.fail ("replay=" ++ f.replayToken ++ " reason=" ++ f.reason)
+
+test "wasm_runner BFS oracle verifies evalCheckPluginOnce error preservation and close suppression" =
+  let paths = ["ok", "close_fails", "fail_open"]
+  let srcs = ["abc", "trap", "leak"]
+  let sm : @oracle.StateMachine Int Int Int String = @oracle.StateMachine {
+    initialModel = \() -> 0,
+    initialSut = \() -> 0,
+    genCmd = \_ prng -> @pbt.nextRange 0 8 prng,
+    precondition = \_ cmd -> cmd >= 0 && cmd <= 8,
+    stepModel = \m cmd ->
+      let pi = cmd / 3
+      let si = cmd % 3
+      let out =
+        if pi == 2 then "err:compile_error"
+        else if si == 1 then "err:runtime_trap"
+        else if si == 2 then "err:allocation_leak"
+        else "ok:3"
+      (m + 1, out),
+    runSut = \sut cmd ->
+      let pi = cmd / 3
+      let si = cmd % 3
+      let p = if pi >= 0 && pi < @array.len paths then @array.at paths pi else "ok"
+      let s = if si >= 0 && si < @array.len srcs then @array.at srcs si else "abc"
+      let out = wrRunOnce p s |> Effect.provide OracleMockWasmRunner
+      (sut + 1, out),
+    postcondition = \_ _ mRes sRes -> mRes == sRes,
+    invariant = \m sut -> m == sut,
+    formatCmd = \cmd -> "EvalOnce(" ++ @int.toString cmd ++ ")"
+  }
+  let cfg = @oracle.ModelConfig { seed = 554512, runs = 16, maxSteps = 2, maxShrinks = 12, bfsMaxDepth = 2, bfsMaxStates = 32 }
+  match @oracle.runBfsModel cfg sm (\_ -> [0, 1, 2, 3, 4, 5, 6, 7, 8]) (\m -> @int.toString m) with
+    | @oracle.ModelPassed states _ -> @test.assertTrue (states >= 1)
+    | @oracle.ModelFailed fail -> @test.fail ("replay=" ++ fail.replayToken ++ " reason=" ++ fail.reason)

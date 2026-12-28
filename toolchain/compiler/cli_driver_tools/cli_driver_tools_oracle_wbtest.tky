@@ -1,0 +1,112 @@
+-- Property-based and stateful oracle tests for compiler/cli_driver_tools SQL and migration helpers.
+
+fn toVerToken : Int -> String
+fn toVerToken k =
+  let v = (if k < 0 then 0 - k else k) % 999
+  if v < 10 then "000" ++ @int.toString v
+  else if v < 100 then "00" ++ @int.toString v
+  else "0" ++ @int.toString v
+
+fn toNameToken : Int -> String
+fn toNameToken k =
+  let xs = ["init", "users_v2", "add_idx", "events", "sessions", "audit_log"]
+  let idx = (if k < 0 then 0 - k else k) % @array.len xs
+  if idx >= 0 && idx < @array.len xs then @array.at xs idx else "init"
+
+fn expectedMigVersion : Int -> String
+fn expectedMigVersion count =
+  let nextNum = count + 1
+  if nextNum < 10 then "000" ++ @int.toString nextNum
+  else if nextNum < 100 then "00" ++ @int.toString nextNum
+  else if nextNum < 1000 then "0" ++ @int.toString nextNum
+  else @int.toString nextNum
+
+fn isFourDigits : String -> Bool
+fn isFourDigits s =
+  @str.len s == 4
+    && @str.byteAtOr s 0 0 >= 48
+    && @str.byteAtOr s 0 0 <= 57
+    && @str.byteAtOr s 1 0 >= 48
+    && @str.byteAtOr s 1 0 <= 57
+    && @str.byteAtOr s 2 0 >= 48
+    && @str.byteAtOr s 2 0 <= 57
+    && @str.byteAtOr s 3 0 >= 48
+    && @str.byteAtOr s 3 0 <= 57
+
+fn dialectAccepted : String -> Bool
+fn dialectAccepted raw =
+  match parseSqlDialect raw with
+    | Ok _ -> true
+    | Err _ -> false
+
+test "cli_driver_tools dialect parsing, migration filenames, and CREATE TABLE parsing laws" =
+  let cfg = @pbt.CheckConfig { seed = 554503, iterations = 100, maxShrinks = 25, maxSize = 20 }
+  let gen = @pbt.tuple3 (@pbt.intRange 0 999) (@pbt.intRange 0 5) (@pbt.bool ())
+  let res = @pbt.checkDetailed cfg gen (\t ->
+    let (vRaw, nRaw, ifNotExists) = t
+    let ver = toVerToken vRaw
+    let nm = toNameToken nRaw
+    let validDialects = ["", "  ", "sqlite", " sqlite ", "d1", "\td1\n", "postgres", "pg"]
+    let allValidOk = @array.fold (\acc d -> acc && dialectAccepted d) true validDialects
+    let badRejected = not (dialectAccepted ("unknown_" ++ nm))
+    let (pv, pnm) = parseMigFileName (ver ++ "_" ++ nm ++ ".sql")
+    let tblName = "t_" ++ ver
+    let kw = if ifNotExists then "IF NOT EXISTS " else ""
+    let sql = "CREATE TABLE " ++ kw ++ tblName ++ " (id INTEGER PRIMARY KEY NOT NULL, val TEXT);"
+    let schema = @mut.withLocalMut (\() -> parseSimpleTablesFromSql sql)
+    let schemaOk =
+      if @array.len schema.tables != 1 then false
+      else
+        let tbl = @array.at schema.tables 0
+        if tbl.name != tblName || @array.len tbl.columns != 2 then false
+        else
+          let c0 = @array.at tbl.columns 0
+          let c1 = @array.at tbl.columns 1
+          c0.name == "id" && c0.primaryKey && not c0.nullable && c1.name == "val" && not c1.primaryKey && c1.nullable
+    if not allValidOk || not badRejected then @pbt.CheckFail "parseSqlDialect contract failed"
+    else if pv != ver || pnm != nm then @pbt.CheckFail "parseMigFileName roundtrip failed"
+    else if not schemaOk then @pbt.CheckFail ("parseSimpleTablesFromSql failed for " ++ tblName)
+    else @pbt.CheckPass
+  )
+  match res with
+    | @pbt.PropPassed n -> @test.assertEq n 100
+    | @pbt.PropFailed f -> @test.fail ("replay=" ++ f.replayToken ++ " reason=" ++ f.reason)
+
+fn lastMigChecksum : Array @db_cli.MigrationFile -> String
+fn lastMigChecksum migs =
+  let n = @array.len migs
+  if n == 0 then @db_cli.genesisHash ()
+  else (@array.at migs (n - 1)).checksumHex
+
+test "cli_driver_tools migration version and checksum chain state machine" =
+  let sm : @oracle.StateMachine (Int, String) (Array @db_cli.MigrationFile) Int (String, String, String) = @oracle.StateMachine {
+    initialModel = \() -> (0, @db_cli.genesisHash ()),
+    initialSut = \() -> [],
+    genCmd = \_ prng -> @pbt.nextRange 0 5 prng,
+    precondition = \_ cmd -> cmd >= 0 && cmd <= 5,
+    stepModel = \m cmd ->
+      let (cnt, prevHash) = m
+      let ver = expectedMigVersion cnt
+      let sql = "CREATE TABLE tbl_" ++ ver ++ " (id INTEGER PRIMARY KEY NOT NULL);"
+      let mf = @db_cli.makeMigrationFile prevHash ver (toNameToken cmd) sql
+      ((cnt + 1, mf.checksumHex), (ver, mf.checksumHex, prevHash)),
+    runSut = \migs cmd ->
+      let ver = nextMigrationVersion migs
+      let prev = lastMigChecksum migs
+      let sql = "CREATE TABLE tbl_" ++ ver ++ " (id INTEGER PRIMARY KEY NOT NULL);"
+      let mf = @db_cli.makeMigrationFile prev ver (toNameToken cmd) sql
+      let nextMigs = @array.push migs mf
+      let s1 = @db_cli.computeSumFile nextMigs
+      let s2 = @db_cli.computeSumFile nextMigs
+      let okHash = if s1 == s2 && mf.checksumHex != prev && isFourDigits ver then mf.checksumHex else ""
+      (nextMigs, (ver, okHash, prev)),
+    postcondition = \_ _ mRes sRes -> mRes == sRes,
+    invariant = \m sut ->
+      let (cnt, lastHash) = m
+      @array.len sut == cnt && lastMigChecksum sut == lastHash,
+    formatCmd = \cmd -> "AppendMig(" ++ toNameToken cmd ++ ")"
+  }
+  let cfg = @oracle.ModelConfig { seed = 554504, runs = 20, maxSteps = 10, maxShrinks = 15, bfsMaxDepth = 2, bfsMaxStates = 16 }
+  match @oracle.runRandomModel cfg sm with
+    | @oracle.ModelPassed runs _ -> @test.assertEq runs 20
+    | @oracle.ModelFailed fail -> @test.fail ("replay=" ++ fail.replayToken ++ " reason=" ++ fail.reason)
