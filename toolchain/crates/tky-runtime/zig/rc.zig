@@ -1265,6 +1265,10 @@ pub export fn tky_val_hash_i64(v: abi.TkyVal) callconv(.c) i64 {
     return @bitCast(@as(u64, valHashU32(v)));
 }
 
+pub export fn tky_val_cmp(a: abi.TkyVal, b: abi.TkyVal) callconv(.c) i64 {
+    return @as(i64, valCmpImpl(a, b));
+}
+
 inline fn floatCmpTotal(comptime T: type, a: T, b: T) c_int {
     const a_nan = std.math.isNan(a);
     const b_nan = std.math.isNan(b);

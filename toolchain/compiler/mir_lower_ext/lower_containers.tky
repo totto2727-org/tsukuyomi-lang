@@ -1,0 +1,203 @@
+-- Pure std container monomorphization and keyHash/keyEq/keyCmp intrinsic lowering.
+-- Keeps compiler/mir under its 10,000-line ceiling and avoids touching lower_numeric.tky.
+
+pub fn isPureStdContainerPkgPath : String -> Bool
+pub fn isPureStdContainerPkgPath p =
+  p == "std/map" || p == "std/set" || p == "std/mutable_map" || p == "std/mutable_set"
+
+fn mapAnonFieldsToData : @typ.CheckedWorkspace -> Array (String, @typ.Ty) -> Int -> MutableArray (String, @typ.Ty) -> Array (String, @typ.Ty) with { Mut }
+fn mapAnonFieldsToData ws fs i out =
+  if i < 0 || i >= @array.len fs then @mutableArray.toArray out
+  else
+    let (nm, t) = @array.at fs i
+    let _ = @mutableArray.push out (nm, mapBuiltinContainerTyToData ws t)
+    mapAnonFieldsToData ws fs (i + 1) out
+
+fn mapTyListToData : @typ.CheckedWorkspace -> Array @typ.Ty -> Int -> MutableArray @typ.Ty -> Array @typ.Ty with { Mut }
+fn mapTyListToData ws ts i out =
+  if i < 0 || i >= @array.len ts then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (mapBuiltinContainerTyToData ws (@array.at ts i))
+    mapTyListToData ws ts (i + 1) out
+
+fn mapBuiltinContainerTyToData : @typ.CheckedWorkspace -> @typ.Ty -> @typ.Ty with { Mut }
+fn mapBuiltinContainerTyToData ws ty =
+  let u = @mir_type.unwrapOrdTy ty
+  match u with
+    | @typ.TMap k v ->
+      let spid = @mir_type.findStdPkgId ws "std/map"
+      let mk = mapBuiltinContainerTyToData ws k
+      let mv = mapBuiltinContainerTyToData ws v
+      if spid >= 0 then @typ.TApplied (@typ.DefId { pkg = spid, name = "MapData" }) [mk, mv]
+      else @typ.TMap mk mv
+    | @typ.TSet a ->
+      let spid = @mir_type.findStdPkgId ws "std/set"
+      let ma = mapBuiltinContainerTyToData ws a
+      if spid >= 0 then @typ.TApplied (@typ.DefId { pkg = spid, name = "SetData" }) [ma]
+      else @typ.TSet ma
+    | @typ.TMutableMap k v ->
+      let spid = @mir_type.findStdPkgId ws "std/mutable_map"
+      let mk = mapBuiltinContainerTyToData ws k
+      let mv = mapBuiltinContainerTyToData ws v
+      if spid >= 0 then @typ.TApplied (@typ.DefId { pkg = spid, name = "MutMapData" }) [mk, mv]
+      else @typ.TMutableMap mk mv
+    | @typ.TMutableSet a ->
+      let spid = @mir_type.findStdPkgId ws "std/mutable_set"
+      let ma = mapBuiltinContainerTyToData ws a
+      if spid >= 0 then @typ.TApplied (@typ.DefId { pkg = spid, name = "MutSetData" }) [ma]
+      else @typ.TMutableSet ma
+    | @typ.TArray a -> @typ.TArray (mapBuiltinContainerTyToData ws a)
+    | @typ.TMutableArray a -> @typ.TMutableArray (mapBuiltinContainerTyToData ws a)
+    | @typ.TTuple xs -> @typ.TTuple (mapTyListToData ws xs 0 (@mutableArray.new ()))
+    | @typ.TAnonRecord fs -> @typ.TAnonRecord (mapAnonFieldsToData ws fs 0 (@mutableArray.new ()))
+    | @typ.TApplied d args -> @typ.TApplied d (mapTyListToData ws args 0 (@mutableArray.new ()))
+    | @typ.TRefined d inner -> @typ.TRefined d (mapBuiltinContainerTyToData ws inner)
+    | @typ.TComptime inner -> @typ.TComptime (mapBuiltinContainerTyToData ws inner)
+    | _ -> u
+
+fn resolveMappedArgTys : @mir_type.MirLowerEmit -> Int -> Array @syn.Expr -> Int -> MutableArray @typ.Ty -> (Bool, Array @typ.Ty) with { Mut }
+fn resolveMappedArgTys em st args i out =
+  if i < 0 || i >= @array.len args then (true, @mutableArray.toArray out)
+  else
+    let (ok, ty) = @mir_type.emResolveLowerExprTy em st (@mir_type.reqExprSpan (@array.at args i))
+    if not ok then (false, [])
+    else
+      let _ = @mutableArray.push out (mapBuiltinContainerTyToData em.ws ty)
+      resolveMappedArgTys em st args (i + 1) out
+
+pub fn tryResolvePureStdMonoCall :
+  @mir_type.MirLowerEmit -> Int -> Int -> String -> Array @syn.Expr -> @syn.Span -> (Bool, String) with { Mut }
+pub fn tryResolvePureStdMonoCall em st spid member args appSp =
+  if not em.isRelease || spid < 0 || spid >= @array.len em.ws.packages then (false, "")
+  else
+    let pkg = @array.at em.ws.packages spid
+    if not (isPureStdContainerPkgPath pkg.path) || not (@map.has pkg.fns member) then (false, "")
+    else
+      let finfo = @map.getOr pkg.fns member (@mir_type.dummyFn ())
+      if finfo.isMonoTemplate || @array.len finfo.traitBounds > 0 || finfo.span.line <= 0 then (false, "")
+      else if @array.len finfo.params != @array.len args || @array.len finfo.paramTys != @array.len args then (false, "")
+      else
+        let (okArgs, argTys) = resolveMappedArgTys em st args 0 (@mutableArray.new ())
+        if not okArgs then (false, "")
+        else
+          let (hasRet, rawRetTy) = @mir_type.emResolveLowerExprTy em st appSp
+          let retTyOrVar =
+            if hasRet then mapBuiltinContainerTyToData em.ws rawRetTy
+            else @typ.TVar (-1)
+          let (okMono, monoArgs) = @mir_type.extractConcreteMonoArgs finfo argTys retTyOrVar
+          if not okMono then (false, "")
+          else if not (@mir_type.emCanEnqueueGenericMono em spid member monoArgs) then (false, "")
+          else (true, @mir_type.ownedArg0SymFor pkg.path member (@mir_type.emEnqueueMonoCall em spid member monoArgs))
+
+fn keyHashBuiltinForTy : @typ.CheckedWorkspace -> @typ.Ty -> String
+fn keyHashBuiltinForTy ws keyTy =
+  match @mir_type.unwrapOrdTy keyTy with
+    | @typ.TInt -> "rt.hashI64"
+    | @typ.TU64 -> "rt.hashU64"
+    | @typ.TI32 -> "rt.hashI32"
+    | @typ.TU32 -> "rt.hashU32"
+    | @typ.TI16 -> "rt.hashI16"
+    | @typ.TU16 -> "rt.hashU16"
+    | @typ.TI8 -> "rt.hashI8"
+    | @typ.TU8 -> "rt.hashU8"
+    | @typ.TBool -> "rt.hashBool"
+    | @typ.TString -> "rt.hashStr"
+    | _ ->
+      let fk = @mir_layout.classifyFlatLayout ws keyTy
+      if @str.len fk > 0 then "rt.hashFlat#" ++ fk
+      else "rt.hash"
+
+fn intNumElemForTy : @typ.Ty -> (Bool, @simd_opt.SimdElemTy)
+fn intNumElemForTy ty =
+  match @mir_type.unwrapOrdTy ty with
+    | @typ.TU64 -> (true, @simd_opt.SeU64)
+    | @typ.TI32 -> (true, @simd_opt.SeI32)
+    | @typ.TU32 -> (true, @simd_opt.SeU32)
+    | @typ.TI16 -> (true, @simd_opt.SeI16)
+    | @typ.TU16 -> (true, @simd_opt.SeU16)
+    | @typ.TI8 -> (true, @simd_opt.SeI8)
+    | @typ.TU8 -> (true, @simd_opt.SeU8)
+    | _ -> (false, @simd_opt.SeI64)
+
+fn emitKeyCmpInt : @mir_type.MirLowerEmit -> Int -> Int -> Int -> Int with { Mut }
+fn emitKeyCmpInt em st aL bL =
+  let ltL = @mir_type.emAllocLocal em st
+  let _ = @mir_type.emBinary em st ltL @syn.OpLt aL bL
+  let tH = @mir_type.emNewSubBlock em st
+  let negOne = @mir_type.emAllocLocal em tH
+  let _ = @mir_type.emConstInt em tH negOne (-1)
+  let eH = @mir_type.emNewSubBlock em st
+  let gtL = @mir_type.emAllocLocal em eH
+  let _ = @mir_type.emBinary em eH gtL @syn.OpGt aL bL
+  let gtTH = @mir_type.emNewSubBlock em eH
+  let posOne = @mir_type.emAllocLocal em gtTH
+  let _ = @mir_type.emConstInt em gtTH posOne 1
+  let gtEH = @mir_type.emNewSubBlock em eH
+  let zeroL = @mir_type.emAllocLocal em gtEH
+  let _ = @mir_type.emConstInt em gtEH zeroL 0
+  let eDst = @mir_type.emAllocLocal em eH
+  let _ = @mir_type.emIf em eH gtL gtTH gtEH eDst posOne zeroL
+  let dst = @mir_type.emAllocLocal em st
+  let _ = @mir_type.emIf em st ltL tH eH dst negOne eDst
+  dst
+
+pub fn tryLowerStdContainerHelperFn :
+  @mir_type.MirLowerEmit -> String -> @typ.CheckedPkg -> @typ.FnInfo -> Array (String, @typ.Ty) -> Bool with { Mut }
+pub fn tryLowerStdContainerHelperFn em sym pkg finfo typeArgs =
+  if not (isPureStdContainerPkgPath pkg.path) then false
+  else
+    let fnName = finfo.name
+    if fnName != "keyHash" && fnName != "keyEq" && fnName != "keyCmp" then false
+    else
+      let isMono = @array.len typeArgs == 1
+      let keyTy =
+        if @array.len typeArgs == 1 then
+          let (_, t0) = @array.at typeArgs 0
+          t0
+        else @typ.TParam "k"
+      let st = @mir_type.emNewState em pkg.pkgId false
+      let _ = @mir_type.emSafepoint em st
+      if fnName == "keyHash" then
+        let p0 = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emAssignParam em st p0 0
+        let dst = @mir_type.emAllocLocal em st
+        let bName = if isMono then keyHashBuiltinForTy em.ws keyTy else "rt.hash"
+        let _ = @mir_type.emCallBuiltin em st dst bName [p0] ""
+        let _ = @mir_type.emFinishExtraFn em st sym 1 dst
+        true
+      else if fnName == "keyEq" then
+        let p0 = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emAssignParam em st p0 0
+        let p1 = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emAssignParam em st p1 1
+        let dst = @mir_type.emAllocLocal em st
+        let _ =
+          if isMono then
+            match @mir_type.unwrapOrdTy keyTy with
+              | @typ.TString -> @mir_type.emCallBuiltin em st dst "str.eq" [p0, p1] ""
+              | _ ->
+                let (isNum, numElem) = intNumElemForTy keyTy
+                if isNum then @mir_type.emNumBinary em st dst numElem @syn.OpEq p0 p1
+                else @mir_type.emBinary em st dst @syn.OpEq p0 p1
+          else @mir_type.emBinary em st dst @syn.OpEq p0 p1
+        let _ = @mir_type.emFinishExtraFn em st sym 2 dst
+        true
+      else
+        let p0 = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emAssignParam em st p0 0
+        let p1 = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emAssignParam em st p1 1
+        let dst =
+          if isMono then
+            match @mir_type.unwrapOrdTy keyTy with
+              | @typ.TInt -> emitKeyCmpInt em st p0 p1
+              | _ ->
+                let d = @mir_type.emAllocLocal em st
+                let _ = @mir_type.emCallBuiltin em st d "rt.valCmp" [p0, p1] ""
+                d
+          else
+            let d = @mir_type.emAllocLocal em st
+            let _ = @mir_type.emCallBuiltin em st d "rt.valCmp" [p0, p1] ""
+            d
+        let _ = @mir_type.emFinishExtraFn em st sym 2 dst
+        true

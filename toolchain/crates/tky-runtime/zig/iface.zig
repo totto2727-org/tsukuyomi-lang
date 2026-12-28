@@ -52,6 +52,7 @@ pub const rc = struct {
     pub extern fn tky_box_get(v: TkyVal, idx: u32) callconv(.c) TkyVal;
     pub extern fn tky_val_eq(a: TkyVal, b: TkyVal) callconv(.c) bool;
     pub extern fn tky_val_hash_i64(v: TkyVal) callconv(.c) i64;
+    pub extern fn tky_val_cmp(a: TkyVal, b: TkyVal) callconv(.c) i64;
     pub extern fn tky_closure_new(fn_ptr: TkyClosureFn, ncaptures: u32, captures: ?[*]const TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_closure_new_coro(fn_ptr: TkyClosureFn, coro_create_fn: ?TkyCoroClosureCreateFn, flags: u32, ncaptures: u32, captures: ?[*]const TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_closure_call(ctx: ?*TkyFiberCtx, env: ?*const TkyEnv, closure: TkyVal, argc: u32, argv: ?[*]const TkyVal, out: ?*TkyOutcome) callconv(.c) c_int;

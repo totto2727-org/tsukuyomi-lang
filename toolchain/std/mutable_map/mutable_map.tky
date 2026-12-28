@@ -1,0 +1,399 @@
+-- Dense SoA open-addressed mutable map backing @mutableMap.* (zero unsafe, seedWasm-compatible).
+-- Keys and values are stored densely (no Default trait required), enabling Stage 1 narrow & Stage 3 AoS arrays.
+
+pub(all) record MutMapData k v {
+  used : Ref,
+  ctrl : MutableArray U8,
+  buckets : MutableArray I32,
+  hashes : MutableArray U32,
+  keys : MutableArray k,
+  vals : MutableArray v
+}
+
+fn keyHash : k -> Int
+fn keyHash _ = 0
+
+fn keyEq : k -> k -> Bool
+fn keyEq _ _ = false
+
+fn keyCmp : k -> k -> Int
+fn keyCmp _ _ = 0
+
+fn mixHash : Int -> Int
+fn mixHash h =
+  let a = @int.bitAnd h 4294967295
+  let b = @int.bitXor a (@int.ushr a 16)
+  let c = @int.bitAnd (b * 73244475) 4294967295
+  let d = @int.bitXor c (@int.ushr c 16)
+  let e = @int.bitAnd (d * 73244475) 4294967295
+  @int.bitAnd (@int.bitXor e (@int.ushr e 16)) 4294967295
+
+fn h2Byte : Int -> U8
+fn h2Byte h =
+  let x = @int.bitOr (@int.bitAnd (@int.ushr h 25) 127) 128
+  let b : U8 = @numrt.cast x
+  b
+
+fn nextPow2 : Int -> Int -> Int
+fn nextPow2 cur need =
+  if cur >= need || cur >= 33554432 then cur
+  else nextPow2 (cur * 2) need
+
+fn capForHint : Int -> Int
+fn capForHint hint =
+  if hint <= 0 || hint > 16777216 then 0
+  else
+    let need = ((hint + 1) * 10) / 7 + 1
+    nextPow2 16 need
+
+fn fillZeroCtrl : MutableArray U8 -> Int -> Int -> Unit with { Mut }
+fn fillZeroCtrl ctrl i n =
+  if i >= 0 && i < n then
+    let _ = @mutableArray.push ctrl (0 : U8)
+    fillZeroCtrl ctrl (i + 1) n
+  else ()
+
+fn fillZeroBuckets : MutableArray I32 -> Int -> Int -> Unit with { Mut }
+fn fillZeroBuckets buckets i n =
+  if i >= 0 && i < n then
+    let _ = @mutableArray.push buckets (0 : I32)
+    fillZeroBuckets buckets (i + 1) n
+  else ()
+
+fn clearCtrlInPlace : MutableArray U8 -> Int -> Int -> Unit with { Mut }
+fn clearCtrlInPlace ctrl i n =
+  if i >= 0 && i < n && i < @mutableArray.len ctrl then
+    let _ = @mutableArray.setAt ctrl i (0 : U8)
+    clearCtrlInPlace ctrl (i + 1) n
+  else ()
+
+fn findBucketSlot : MutMapData k v -> k -> Int -> U8 -> Int -> Int -> Int -> (Int, Int) with { Mut }
+fn findBucketSlot m k slot h2 mask steps maxSteps =
+  if steps >= maxSteps || slot < 0 || slot >= @mutableArray.len m.ctrl || slot >= @mutableArray.len m.buckets then
+    (-1, -1)
+  else
+    let tag = @mutableArray.at m.ctrl slot
+    if tag == (0 : U8) then (-1, -1)
+    else if tag == h2 then
+      let di : Int = @numrt.cast (@mutableArray.at m.buckets slot)
+      if di >= 0 && di < @mutableArray.len m.keys && keyEq (@mutableArray.at m.keys di) k then
+        (slot, di)
+      else
+        findBucketSlot m k (@int.bitAnd (slot + 1) mask) h2 mask (steps + 1) maxSteps
+    else
+      findBucketSlot m k (@int.bitAnd (slot + 1) mask) h2 mask (steps + 1) maxSteps
+
+fn reinsertDense : MutMapData k v -> Int -> Int -> Int -> Unit with { Mut }
+fn reinsertDense m di n mask =
+  if di >= 0 && di < n && di < @mutableArray.len m.hashes then
+    let h : Int = @numrt.cast (@mutableArray.at m.hashes di)
+    let h2 = h2Byte h
+    let _ = placeDenseSlot m (@int.bitAnd h mask) mask h2 di 0 (mask + 1)
+    reinsertDense m (di + 1) n mask
+  else ()
+
+fn placeDenseSlot : MutMapData k v -> Int -> Int -> U8 -> Int -> Int -> Int -> Unit with { Mut }
+fn placeDenseSlot m slot mask h2 di steps maxSteps =
+  if steps >= maxSteps || slot < 0 || slot >= @mutableArray.len m.ctrl || slot >= @mutableArray.len m.buckets then ()
+  else if @mutableArray.at m.ctrl slot == (0 : U8) then
+    let _ = @mutableArray.setAt m.ctrl slot h2
+    let idx32 : I32 = @numrt.cast di
+    @mutableArray.setAt m.buckets slot idx32
+  else
+    placeDenseSlot m (@int.bitAnd (slot + 1) mask) mask h2 di (steps + 1) maxSteps
+
+fn rehash : MutMapData k v -> Unit with { Mut }
+fn rehash m =
+  let n = @mutableArray.len m.keys
+  let curCap = @mutableArray.len m.ctrl
+  let need = ((n + 1) * 10) / 7 + 1
+  let newCap = nextPow2 16 need
+  let _ =
+    if curCap == newCap then
+      clearCtrlInPlace m.ctrl 0 curCap
+    else
+      let _ = @mutableArray.clear m.ctrl
+      let _ = @mutableArray.clear m.buckets
+      let _ = fillZeroCtrl m.ctrl 0 newCap
+      fillZeroBuckets m.buckets 0 newCap
+  let _ = reinsertDense m 0 n (newCap - 1)
+  @ref.set m.used n
+
+fn insertLoop : MutMapData k v -> k -> v -> Int -> U8 -> Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn insertLoop m k v h h2 slot mask firstTomb steps maxSteps =
+  if steps >= maxSteps || slot < 0 || slot >= @mutableArray.len m.ctrl || slot >= @mutableArray.len m.buckets then ()
+  else
+    let tag = @mutableArray.at m.ctrl slot
+    if tag == (0 : U8) then
+      let insSlot = if firstTomb >= 0 && firstTomb < @mutableArray.len m.ctrl && firstTomb < @mutableArray.len m.buckets then firstTomb else slot
+      let di = @mutableArray.len m.keys
+      let _ =
+        if firstTomb < 0 then
+          let _ = @ref.inc m.used
+          ()
+        else ()
+      let di32 : I32 = @numrt.cast di
+      let ctrl = m.ctrl
+      let buckets = m.buckets
+      let _ = if insSlot >= 0 && insSlot < @mutableArray.len ctrl then @mutableArray.setAt ctrl insSlot h2 else ()
+      let _ = if insSlot >= 0 && insSlot < @mutableArray.len buckets then @mutableArray.setAt buckets insSlot di32 else ()
+      let h32 : U32 = @numrt.cast h
+      let _ = @mutableArray.push m.hashes h32
+      let _ = @mutableArray.push m.keys k
+      @mutableArray.push m.vals v
+    else if tag == (1 : U8) then
+      let ft = if firstTomb < 0 then slot else firstTomb
+      insertLoop m k v h h2 (@int.bitAnd (slot + 1) mask) mask ft (steps + 1) maxSteps
+    else if tag == h2 then
+      let di : Int = @numrt.cast (@mutableArray.at m.buckets slot)
+      let ks = m.keys
+      if di >= 0 && di < @mutableArray.len ks && keyEq (@mutableArray.at ks di) k then
+        let vs = m.vals
+        if di >= 0 && di < @mutableArray.len vs then @mutableArray.setAt vs di v else ()
+      else
+        insertLoop m k v h h2 (@int.bitAnd (slot + 1) mask) mask firstTomb (steps + 1) maxSteps
+    else
+      insertLoop m k v h h2 (@int.bitAnd (slot + 1) mask) mask firstTomb (steps + 1) maxSteps
+
+fn updateMovedBucket : MutMapData k v -> Int -> U8 -> Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn updateMovedBucket m slot h2 oldIdx newIdx mask steps maxSteps =
+  if steps >= maxSteps || slot < 0 || slot >= @mutableArray.len m.ctrl || slot >= @mutableArray.len m.buckets then ()
+  else
+    let tag = @mutableArray.at m.ctrl slot
+    if tag == (0 : U8) then ()
+    else if tag == h2 then
+      let cur : Int = @numrt.cast (@mutableArray.at m.buckets slot)
+      if cur == oldIdx then
+        let new32 : I32 = @numrt.cast newIdx
+        @mutableArray.setAt m.buckets slot new32
+      else
+        updateMovedBucket m (@int.bitAnd (slot + 1) mask) h2 oldIdx newIdx mask (steps + 1) maxSteps
+    else
+      updateMovedBucket m (@int.bitAnd (slot + 1) mask) h2 oldIdx newIdx mask (steps + 1) maxSteps
+
+fn collectPairsLoop : MutMapData k v -> Int -> Int -> MutableArray (k, v) -> Unit with { Mut }
+fn collectPairsLoop m i n out =
+  if i >= 0 && i < n && i < @mutableArray.len m.keys && i < @mutableArray.len m.vals then
+    let _ = @mutableArray.push out (@mutableArray.at m.keys i, @mutableArray.at m.vals i)
+    collectPairsLoop m (i + 1) n out
+  else ()
+
+fn mergeSortedPairs : Array (k, v) -> Int -> Array (k, v) -> Int -> MutableArray (k, v) -> Array (k, v) with { Mut }
+fn mergeSortedPairs a i b j out =
+  if i >= 0 && i < @array.len a && j >= 0 && j < @array.len b then
+    let pa = @array.at a i
+    let pb = @array.at b j
+    let (ka, _) = pa
+    let (kb, _) = pb
+    if keyCmp ka kb <= 0 then
+      let _ = @mutableArray.push out pa
+      mergeSortedPairs a (i + 1) b j out
+    else
+      let _ = @mutableArray.push out pb
+      mergeSortedPairs a i b (j + 1) out
+  else if i >= 0 && i < @array.len a then
+    let _ = @mutableArray.push out (@array.at a i)
+    mergeSortedPairs a (i + 1) b j out
+  else if j >= 0 && j < @array.len b then
+    let _ = @mutableArray.push out (@array.at b j)
+    mergeSortedPairs a i b (j + 1) out
+  else @mutableArray.toArray out
+
+fn sortPairsRange : Array (k, v) -> Int -> Int -> Array (k, v) with { Mut }
+fn sortPairsRange src lo hi =
+  let len = hi - lo
+  if len <= 0 then []
+  else if len == 1 then
+    if lo >= 0 && lo < @array.len src then [@array.at src lo] else []
+  else
+    let mid = lo + len / 2
+    let left = sortPairsRange src lo mid
+    let right = sortPairsRange src mid hi
+    let out = @mutableArray.withCapacity len
+    mergeSortedPairs left 0 right 0 out
+
+fn projectKeys : Array (k, v) -> Int -> MutableArray k -> Array k with { Mut }
+fn projectKeys ps i out =
+  if i >= 0 && i < @array.len ps then
+    let (k, _) = @array.at ps i
+    let _ = @mutableArray.push out k
+    projectKeys ps (i + 1) out
+  else @mutableArray.toArray out
+
+fn projectVals : Array (k, v) -> Int -> MutableArray v -> Array v with { Mut }
+fn projectVals ps i out =
+  if i >= 0 && i < @array.len ps then
+    let (_, v) = @array.at ps i
+    let _ = @mutableArray.push out v
+    projectVals ps (i + 1) out
+  else @mutableArray.toArray out
+
+fn toMapLoop : MutMapData k v -> Int -> Int -> @smap.MapData k v -> @smap.MapData k v with { Mut }
+fn toMapLoop m i n acc =
+  if i >= 0 && i < n && i < @mutableArray.len m.keys && i < @mutableArray.len m.vals then
+    toMapLoop m (i + 1) n (@smap.set acc (@mutableArray.at m.keys i) (@mutableArray.at m.vals i))
+  else acc
+
+fn fromPairsLoop : MutMapData k v -> Array (k, v) -> Int -> Unit with { Mut }
+fn fromPairsLoop m ps i =
+  if i >= 0 && i < @array.len ps then
+    let (k, v) = @array.at ps i
+    let _ = set m k v
+    fromPairsLoop m ps (i + 1)
+  else ()
+
+pub fn new : Unit -> MutMapData k v with { Mut }
+pub fn new () =
+  MutMapData {
+    used = @ref.new 0,
+    ctrl = @mutableArray.new (),
+    buckets = @mutableArray.new (),
+    hashes = @mutableArray.new (),
+    keys = @mutableArray.new (),
+    vals = @mutableArray.new ()
+  }
+
+pub fn withCapacity : Int -> MutMapData k v with { Mut }
+pub fn withCapacity hint =
+  let bcap = capForHint hint
+  if bcap == 0 then new ()
+  else
+    let ctrl = @mutableArray.withCapacity bcap
+    let buckets = @mutableArray.withCapacity bcap
+    let _ = fillZeroCtrl ctrl 0 bcap
+    let _ = fillZeroBuckets buckets 0 bcap
+    MutMapData {
+      used = @ref.new 0,
+      ctrl = ctrl,
+      buckets = buckets,
+      hashes = @mutableArray.withCapacity hint,
+      keys = @mutableArray.withCapacity hint,
+      vals = @mutableArray.withCapacity hint
+    }
+
+pub fn len : MutMapData k v -> Int with { Mut }
+pub fn len m = @mutableArray.len m.keys
+
+pub fn has : MutMapData k v -> k -> Bool with { Mut }
+pub fn has m k =
+  let cap = @mutableArray.len m.ctrl
+  if cap == 0 || @mutableArray.len m.keys == 0 then false
+  else
+    let h = mixHash (keyHash k)
+    let mask = cap - 1
+    let (slot, _) = findBucketSlot m k (@int.bitAnd h mask) (h2Byte h) mask 0 cap
+    slot >= 0
+
+pub fn get : MutMapData k v -> k -> Option v with { Mut }
+pub fn get m k =
+  let cap = @mutableArray.len m.ctrl
+  if cap == 0 || @mutableArray.len m.keys == 0 then None
+  else
+    let h = mixHash (keyHash k)
+    let mask = cap - 1
+    let (_, di) = findBucketSlot m k (@int.bitAnd h mask) (h2Byte h) mask 0 cap
+    if di >= 0 && di < @mutableArray.len m.vals then Some (@mutableArray.at m.vals di) else None
+
+pub fn getOpt : MutMapData k v -> k -> Option v with { Mut }
+pub fn getOpt m k = get m k
+
+pub fn getOr : MutMapData k v -> k -> v -> v with { Mut }
+pub fn getOr m k defv =
+  let cap = @mutableArray.len m.ctrl
+  if cap == 0 || @mutableArray.len m.keys == 0 then defv
+  else
+    let h = mixHash (keyHash k)
+    let mask = cap - 1
+    let (_, di) = findBucketSlot m k (@int.bitAnd h mask) (h2Byte h) mask 0 cap
+    if di >= 0 && di < @mutableArray.len m.vals then @mutableArray.at m.vals di else defv
+
+pub fn set : MutMapData k v -> k -> v -> Unit with { Mut }
+pub fn set m k v =
+  let cap0 = @mutableArray.len m.ctrl
+  let _ = if cap0 == 0 || (@ref.get m.used + 1) * 10 >= cap0 * 7 then rehash m else ()
+  let cap = @mutableArray.len m.ctrl
+  if cap > 0 then
+    let h = mixHash (keyHash k)
+    let mask = cap - 1
+    insertLoop m k v h (h2Byte h) (@int.bitAnd h mask) mask (-1) 0 cap
+  else ()
+
+pub fn remove : MutMapData k v -> k -> Unit with { Mut }
+pub fn remove m k =
+  let cap = @mutableArray.len m.ctrl
+  let n = @mutableArray.len m.keys
+  if cap == 0 || n == 0 then ()
+  else
+    let h = mixHash (keyHash k)
+    let mask = cap - 1
+    let (slot, di) = findBucketSlot m k (@int.bitAnd h mask) (h2Byte h) mask 0 cap
+    if slot >= 0 && slot < cap && di >= 0 && di < n then
+      let ctrl = m.ctrl
+      let _ = if slot >= 0 && slot < @mutableArray.len ctrl then @mutableArray.setAt ctrl slot (1 : U8) else ()
+      let last = n - 1
+      let _ =
+        if di < last then
+          let ks = m.keys
+          let vs = m.vals
+          let hs = m.hashes
+          let _ =
+            if last >= 0 && last < @mutableArray.len ks && di >= 0 && di < @mutableArray.len ks then
+              @mutableArray.setAt ks di (@mutableArray.at ks last)
+            else ()
+          let _ =
+            if last >= 0 && last < @mutableArray.len vs && di >= 0 && di < @mutableArray.len vs then
+              @mutableArray.setAt vs di (@mutableArray.at vs last)
+            else ()
+          if last >= 0 && last < @mutableArray.len hs && di >= 0 && di < @mutableArray.len hs then
+            let mh = @mutableArray.at hs last
+            let _ = @mutableArray.setAt hs di mh
+            let mhInt : Int = @numrt.cast mh
+            updateMovedBucket m (@int.bitAnd mhInt mask) (h2Byte mhInt) last di mask 0 cap
+          else ()
+        else ()
+      let _ = @mutableArray.pop m.keys
+      let _ = @mutableArray.pop m.vals
+      let _ = @mutableArray.pop m.hashes
+      ()
+    else ()
+
+pub fn clear : MutMapData k v -> Unit with { Mut }
+pub fn clear m =
+  let _ = @ref.set m.used 0
+  let _ = @mutableArray.clear m.ctrl
+  let _ = @mutableArray.clear m.buckets
+  let _ = @mutableArray.clear m.hashes
+  let _ = @mutableArray.clear m.keys
+  @mutableArray.clear m.vals
+
+pub fn keys : MutMapData k v -> Array k with { Mut }
+pub fn keys m =
+  let n = @mutableArray.len m.keys
+  if n == 0 then []
+  else
+    let buf = @mutableArray.withCapacity n
+    let _ = collectPairsLoop m 0 n buf
+    let raw = @mutableArray.toArray buf
+    let sorted = sortPairsRange raw 0 (@array.len raw)
+    projectKeys sorted 0 (@mutableArray.withCapacity (@array.len sorted))
+
+pub fn values : MutMapData k v -> Array v with { Mut }
+pub fn values m =
+  let n = @mutableArray.len m.keys
+  if n == 0 then []
+  else
+    let buf = @mutableArray.withCapacity n
+    let _ = collectPairsLoop m 0 n buf
+    let raw = @mutableArray.toArray buf
+    let sorted = sortPairsRange raw 0 (@array.len raw)
+    projectVals sorted 0 (@mutableArray.withCapacity (@array.len sorted))
+
+pub fn toMap : MutMapData k v -> @smap.MapData k v with { Mut }
+pub fn toMap m = toMapLoop m 0 (@mutableArray.len m.keys) (@smap.empty ())
+
+pub fn fromMap : @smap.MapData k v -> MutMapData k v with { Mut }
+pub fn fromMap sm =
+  let ps = @smap.entries sm
+  let m = withCapacity (@array.len ps)
+  let _ = fromPairsLoop m ps 0
+  m
