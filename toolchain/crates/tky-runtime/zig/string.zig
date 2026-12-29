@@ -15,7 +15,7 @@ const native_c = if (is_wasm) struct {} else struct {
     extern "c" fn strtof(noalias nptr: [*:0]const u8, noalias endptr: ?*[*:0]const u8) f32;
 };
 
-const ERANGE: c_int = if (is_wasm) 0 else @intFromEnum(std.c.E.RANGE);
+const ERANGE: c_int = if (is_wasm) 0 else @backingInt(std.c.E.RANGE);
 
 // ============================================================================
 // Internal Helpers

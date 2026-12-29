@@ -195,11 +195,11 @@ pub fn slabAllocRaw(len: u64, elem_size: u64, payload_bytes: usize) *abi.TkySlab
 
 pub fn simdElemSize(elem: u8) u16 {
     return switch (elem) {
-        @intFromEnum(abi.TkySimdElem.i8), @intFromEnum(abi.TkySimdElem.u8) => 1,
-        @intFromEnum(abi.TkySimdElem.i16), @intFromEnum(abi.TkySimdElem.u16) => 2,
-        @intFromEnum(abi.TkySimdElem.i32),
-        @intFromEnum(abi.TkySimdElem.u32),
-        @intFromEnum(abi.TkySimdElem.f32),
+        @backingInt(abi.TkySimdElem.i8), @backingInt(abi.TkySimdElem.u8) => 1,
+        @backingInt(abi.TkySimdElem.i16), @backingInt(abi.TkySimdElem.u16) => 2,
+        @backingInt(abi.TkySimdElem.i32),
+        @backingInt(abi.TkySimdElem.u32),
+        @backingInt(abi.TkySimdElem.f32),
         => 4,
         else => 8,
     };
@@ -480,30 +480,30 @@ fn SimdLaneCodec(comptime T: type) type {
 
 fn simdWriteLane(out_bytes: [*]u8, elem: u8, lane: u16, v: abi.TkyVal) void {
     switch (elem) {
-        @intFromEnum(abi.TkySimdElem.i8) => SimdLaneCodec(i8).write(out_bytes, lane, v),
-        @intFromEnum(abi.TkySimdElem.u8) => SimdLaneCodec(u8).write(out_bytes, lane, v),
-        @intFromEnum(abi.TkySimdElem.i16) => SimdLaneCodec(i16).write(out_bytes, lane, v),
-        @intFromEnum(abi.TkySimdElem.u16) => SimdLaneCodec(u16).write(out_bytes, lane, v),
-        @intFromEnum(abi.TkySimdElem.i32) => SimdLaneCodec(i32).write(out_bytes, lane, v),
-        @intFromEnum(abi.TkySimdElem.u32) => SimdLaneCodec(u32).write(out_bytes, lane, v),
-        @intFromEnum(abi.TkySimdElem.i64) => SimdLaneCodec(i64).write(out_bytes, lane, v),
-        @intFromEnum(abi.TkySimdElem.u64) => SimdLaneCodec(u64).write(out_bytes, lane, v),
-        @intFromEnum(abi.TkySimdElem.f32) => SimdLaneCodec(f32).write(out_bytes, lane, v),
+        @backingInt(abi.TkySimdElem.i8) => SimdLaneCodec(i8).write(out_bytes, lane, v),
+        @backingInt(abi.TkySimdElem.u8) => SimdLaneCodec(u8).write(out_bytes, lane, v),
+        @backingInt(abi.TkySimdElem.i16) => SimdLaneCodec(i16).write(out_bytes, lane, v),
+        @backingInt(abi.TkySimdElem.u16) => SimdLaneCodec(u16).write(out_bytes, lane, v),
+        @backingInt(abi.TkySimdElem.i32) => SimdLaneCodec(i32).write(out_bytes, lane, v),
+        @backingInt(abi.TkySimdElem.u32) => SimdLaneCodec(u32).write(out_bytes, lane, v),
+        @backingInt(abi.TkySimdElem.i64) => SimdLaneCodec(i64).write(out_bytes, lane, v),
+        @backingInt(abi.TkySimdElem.u64) => SimdLaneCodec(u64).write(out_bytes, lane, v),
+        @backingInt(abi.TkySimdElem.f32) => SimdLaneCodec(f32).write(out_bytes, lane, v),
         else => SimdLaneCodec(f64).write(out_bytes, lane, v),
     }
 }
 
 fn simdReadLane(in_bytes: [*]const u8, elem: u8, lane: u16) abi.TkyVal {
     return switch (elem) {
-        @intFromEnum(abi.TkySimdElem.i8) => SimdLaneCodec(i8).read(in_bytes, lane),
-        @intFromEnum(abi.TkySimdElem.u8) => SimdLaneCodec(u8).read(in_bytes, lane),
-        @intFromEnum(abi.TkySimdElem.i16) => SimdLaneCodec(i16).read(in_bytes, lane),
-        @intFromEnum(abi.TkySimdElem.u16) => SimdLaneCodec(u16).read(in_bytes, lane),
-        @intFromEnum(abi.TkySimdElem.i32) => SimdLaneCodec(i32).read(in_bytes, lane),
-        @intFromEnum(abi.TkySimdElem.u32) => SimdLaneCodec(u32).read(in_bytes, lane),
-        @intFromEnum(abi.TkySimdElem.i64) => SimdLaneCodec(i64).read(in_bytes, lane),
-        @intFromEnum(abi.TkySimdElem.u64) => SimdLaneCodec(u64).read(in_bytes, lane),
-        @intFromEnum(abi.TkySimdElem.f32) => SimdLaneCodec(f32).read(in_bytes, lane),
+        @backingInt(abi.TkySimdElem.i8) => SimdLaneCodec(i8).read(in_bytes, lane),
+        @backingInt(abi.TkySimdElem.u8) => SimdLaneCodec(u8).read(in_bytes, lane),
+        @backingInt(abi.TkySimdElem.i16) => SimdLaneCodec(i16).read(in_bytes, lane),
+        @backingInt(abi.TkySimdElem.u16) => SimdLaneCodec(u16).read(in_bytes, lane),
+        @backingInt(abi.TkySimdElem.i32) => SimdLaneCodec(i32).read(in_bytes, lane),
+        @backingInt(abi.TkySimdElem.u32) => SimdLaneCodec(u32).read(in_bytes, lane),
+        @backingInt(abi.TkySimdElem.i64) => SimdLaneCodec(i64).read(in_bytes, lane),
+        @backingInt(abi.TkySimdElem.u64) => SimdLaneCodec(u64).read(in_bytes, lane),
+        @backingInt(abi.TkySimdElem.f32) => SimdLaneCodec(f32).read(in_bytes, lane),
         else => SimdLaneCodec(f64).read(in_bytes, lane),
     };
 }
