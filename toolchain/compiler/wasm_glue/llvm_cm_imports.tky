@@ -1,0 +1,861 @@
+-- Pure LLVM IR Canonical ABI import trampolines for wasm-cm Command wit_plug contracts (@wasm_glue).
+-- Defines `@__tky_wasm_import_<id>` in a separate object linked alongside package objects,
+-- overriding codegen_llvm's external declarations without touching package caches.
+
+record LciCtx {
+  defs : MutableBuffer,
+  tmpId : Ref,
+  blkId : Ref
+}
+
+fn lciW : MutableBuffer -> String -> Unit with { Mut }
+fn lciW b s = @mutableBuffer.pushStr b s
+
+fn lciWl : MutableBuffer -> String -> Unit with { Mut }
+fn lciWl b s =
+  let _ = @mutableBuffer.pushStr b s
+  @mutableBuffer.pushByte b 10
+
+fn lciTmp : LciCtx -> String with { Mut }
+fn lciTmp c =
+  let id = @ref.get c.tmpId
+  let _ = @ref.set c.tmpId (id + 1)
+  "%t" ++ @int.toString id
+
+fn lciBlk : LciCtx -> String -> String with { Mut }
+fn lciBlk c pfx =
+  let id = @ref.get c.blkId
+  let _ = @ref.set c.blkId (id + 1)
+  pfx ++ "_" ++ @int.toString id
+
+fn lciTkyParamIrTy : @mir.ForeignTy -> String
+fn lciTkyParamIrTy ft =
+  match ft with
+    | @mir.FInt -> "i64 noundef"
+    | @mir.FBool -> "i1"
+    | @mir.FF64 -> "double noundef"
+    | _ -> "ptr noundef"
+
+fn lciTkyRetIrTy : @mir.ForeignTy -> String
+fn lciTkyRetIrTy ft =
+  match ft with
+    | @mir.FUnit -> "void"
+    | @mir.FInt -> "i64"
+    | @mir.FBool -> "i1"
+    | @mir.FF64 -> "double"
+    | _ -> "ptr"
+
+fn lciFormatTkyParams : Array @mir.ForeignTy -> Int -> Int -> Bool -> MutableBuffer -> Unit with { Mut }
+fn lciFormatTkyParams ps i slot had buf =
+  if i < 0 || i >= @array.len ps then ()
+  else
+    let ft = @array.at ps i
+    match ft with
+      | @mir.FUnit -> lciFormatTkyParams ps (i + 1) slot had buf
+      | _ ->
+        let _ = if had then lciW buf ", " else ()
+        let _ = lciW buf (lciTkyParamIrTy ft ++ " %p" ++ @int.toString slot)
+        lciFormatTkyParams ps (i + 1) (slot + 1) true buf
+
+fn lciPushFlatValTys : Map String @wasm_cm.WitTypeDef -> @wasm_cm.WitTy -> Int -> MutableArray String -> Unit ! [IoError] with { Mut }
+fn lciPushFlatValTys env ty depth out =
+  if depth > 64 then
+    raise (IoError { message = "[TKY-WASM-CM-002] WIT type nesting exceeds limit" })
+  else
+    match ty with
+      | @wasm_cm.WitBool -> @mutableArray.push out "i32"
+      | @wasm_cm.WitU8 -> @mutableArray.push out "i32"
+      | @wasm_cm.WitS8 -> @mutableArray.push out "i32"
+      | @wasm_cm.WitU16 -> @mutableArray.push out "i32"
+      | @wasm_cm.WitS16 -> @mutableArray.push out "i32"
+      | @wasm_cm.WitU32 -> @mutableArray.push out "i32"
+      | @wasm_cm.WitS32 -> @mutableArray.push out "i32"
+      | @wasm_cm.WitChar -> @mutableArray.push out "i32"
+      | @wasm_cm.WitU64 -> @mutableArray.push out "i64"
+      | @wasm_cm.WitS64 -> @mutableArray.push out "i64"
+      | @wasm_cm.WitF32 -> @mutableArray.push out "float"
+      | @wasm_cm.WitF64 -> @mutableArray.push out "double"
+      | @wasm_cm.WitString ->
+        let _ = @mutableArray.push out "i32"
+        @mutableArray.push out "i32"
+      | @wasm_cm.WitList _ ->
+        let _ = @mutableArray.push out "i32"
+        @mutableArray.push out "i32"
+      | @wasm_cm.WitTuple elems -> lciPushFlatTupleTys env elems 0 (depth + 1) out
+      | @wasm_cm.WitNamed nm ->
+        match @map.getOpt env nm with
+          | None -> raise (IoError { message = "[TKY-WASM-CM-002] unknown WIT type `" ++ nm ++ "`" })
+          | Some td ->
+            match td with
+              | @wasm_cm.WitEnumDef _ _ -> @mutableArray.push out "i32"
+              | @wasm_cm.WitRecordDef _ fields -> lciPushFlatFieldTys env fields 0 (depth + 1) out
+              | @wasm_cm.WitVariantDef _ _ ->
+                raise (IoError { message = "[TKY-WASM-CM-002] flat variant parameter `" ++ nm ++ "` is not supported" })
+      | _ -> raise (IoError { message = "[TKY-WASM-CM-002] unsupported WIT parameter shape for Canonical ABI lowering" })
+
+fn lciPushFlatTupleTys : Map String @wasm_cm.WitTypeDef -> Array @wasm_cm.WitTy -> Int -> Int -> MutableArray String -> Unit ! [IoError] with { Mut }
+fn lciPushFlatTupleTys env elems i depth out =
+  if i < 0 || i >= @array.len elems then ()
+  else
+    let _ = lciPushFlatValTys env (@array.at elems i) depth out
+    lciPushFlatTupleTys env elems (i + 1) depth out
+
+fn lciPushFlatFieldTys : Map String @wasm_cm.WitTypeDef -> Array @wasm_cm.WitField -> Int -> Int -> MutableArray String -> Unit ! [IoError] with { Mut }
+fn lciPushFlatFieldTys env fields i depth out =
+  if i < 0 || i >= @array.len fields then ()
+  else
+    let _ = lciPushFlatValTys env (@array.at fields i).ty depth out
+    lciPushFlatFieldTys env fields (i + 1) depth out
+
+fn lciPushAllParamTys : Map String @wasm_cm.WitTypeDef -> Array @wasm_cm.WitParam -> Int -> MutableArray String -> Unit ! [IoError] with { Mut }
+fn lciPushAllParamTys env ps i out =
+  if i < 0 || i >= @array.len ps then ()
+  else
+    let _ = lciPushFlatValTys env (@array.at ps i).ty 0 out
+    lciPushAllParamTys env ps (i + 1) out
+
+fn lciJoinComma : Array String -> Int -> MutableBuffer -> String with { Mut }
+fn lciJoinComma xs i out =
+  if i < 0 || i >= @array.len xs then @mutableBuffer.toString out
+  else
+    let _ = if i > 0 then lciW out ", " else ()
+    let _ = lciW out (@array.at xs i)
+    lciJoinComma xs (i + 1) out
+
+fn lciRawImportSig : Map String @wasm_cm.WitTypeDef -> @wasm_cm.WitFunc -> (String, String, Bool) ! [IoError] with { Mut }
+fn lciRawImportSig env wf =
+  let ps = @mutableArray.new ()
+  let _ = lciPushAllParamTys env wf.params 0 ps
+  if @wasm_cm.witFuncIsIndirectResult env wf then
+    let _ = @mutableArray.push ps "ptr"
+    (lciJoinComma (@mutableArray.toArray ps) 0 (@mutableBuffer.new ()), "void", true)
+  else
+    match wf.result with
+      | @wasm_cm.WitNoTy ->
+        (lciJoinComma (@mutableArray.toArray ps) 0 (@mutableBuffer.new ()), "void", false)
+      | @wasm_cm.WitSomeTy ty ->
+        let rs = @mutableArray.new ()
+        let _ =
+          match ty with
+            | @wasm_cm.WitResult _ _ -> @mutableArray.push rs "i32"
+            | _ -> lciPushFlatValTys env ty 0 rs
+        let rTy = if @mutableArray.len rs == 0 then "void" else @mutableArray.getOr rs 0 "void"
+        (lciJoinComma (@mutableArray.toArray ps) 0 (@mutableBuffer.new ()), rTy, false)
+
+fn lciEmitHelpers : MutableBuffer -> Unit with { Mut }
+fn lciEmitHelpers b =
+  let _ = lciWl b "declare ptr @tky_wasm_alloc_raw(i32 noundef, i32 noundef) nounwind"
+  let _ = lciWl b "declare void @tky_wasm_free_raw(ptr noundef) nounwind"
+  let _ = lciWl b "declare ptr @tky_wasm_str_alloc_uninit(i32 noundef) nounwind"
+  let _ = lciWl b "declare ptr @tky_box_new_move_obj(i32 noundef, i32 noundef, i32 noundef, ptr noundef) nounwind"
+  let _ = lciWl b "declare ptr @tky_wasm_arr_new(i32 noundef, ptr noundef) nounwind"
+  let _ = lciWl b "declare ptr @tky_wasm_arr_alloc(i32 noundef, i32 noundef) nounwind"
+  let _ = lciWl b "declare void @tky_wasm_arr_get(i32 noundef, i64 noundef, i64 noundef, ptr noundef) nounwind"
+  let _ = lciWl b "declare void @tky_wasm_release(i32 noundef, i64 noundef) nounwind"
+  let _ = lciWl b "declare ptr @memcpy(ptr noundef, ptr noundef, i32 noundef) nounwind\n"
+  let _ = lciWl b "define internal void @__tky_cmi_lower_bytes(ptr %arr, ptr %out_ptr, ptr %out_len) nounwind {"
+  let _ = lciWl b "entry:\n  %isnull = icmp eq ptr %arr, null\n  br i1 %isnull, label %empty, label %chk"
+  let _ = lciWl b "empty:\n  store i32 0, ptr %out_ptr, align 4\n  store i32 0, ptr %out_len, align 4\n  ret void"
+  let _ = lciWl b "chk:\n  %np = getelementptr i8, ptr %arr, i32 24\n  %n = load i32, ptr %np, align 4\n  %zle = icmp sle i32 %n, 0\n  br i1 %zle, label %empty, label %alloc"
+  let _ = lciWl b "alloc:\n  %out = call ptr @tky_wasm_alloc_raw(i32 noundef %n, i32 noundef 1)\n  %onull = icmp eq ptr %out, null\n  br i1 %onull, label %trap, label %disp"
+  let _ = lciWl b "trap:\n  unreachable"
+  let _ = lciWl b "disp:\n  %lp = getelementptr i8, ptr %arr, i32 12\n  %lay = load i32, ptr %lp, align 4\n  %dp = getelementptr i8, ptr %arr, i32 32\n  %data = load ptr, ptr %dp, align 4\n  %is_u8 = icmp eq i32 %lay, 4\n  br i1 %is_u8, label %fast_u8, label %chk_i64"
+  let _ = lciWl b "fast_u8:\n  call ptr @memcpy(ptr noundef %out, ptr noundef %data, i32 noundef %n)\n  br label %done"
+  let _ = lciWl b "chk_i64:\n  %is_i64 = icmp eq i32 %lay, 1\n  br i1 %is_i64, label %i64_init, label %chk_val"
+  let _ = lciWl b "i64_init:\n  %i1 = alloca i32, align 4\n  store i32 0, ptr %i1, align 4\n  br label %i64_lp"
+  let _ = lciWl b "i64_lp:\n  %iv1 = load i32, ptr %i1, align 4\n  %d1 = icmp sge i32 %iv1, %n\n  br i1 %d1, label %done, label %i64_bd"
+  let _ = lciWl b "i64_bd:\n  %so1 = mul i32 %iv1, 8\n  %sp1 = getelementptr i8, ptr %data, i32 %so1\n  %v1 = load i64, ptr %sp1, align 8\n  %b1 = trunc i64 %v1 to i8\n  %op1 = getelementptr i8, ptr %out, i32 %iv1\n  store i8 %b1, ptr %op1, align 1\n  %ni1 = add i32 %iv1, 1\n  store i32 %ni1, ptr %i1, align 4\n  br label %i64_lp"
+  let _ = lciWl b "chk_val:\n  %is_val = icmp eq i32 %lay, 0\n  br i1 %is_val, label %val_init, label %fb_init"
+  let _ = lciWl b "val_init:\n  %i2 = alloca i32, align 4\n  store i32 0, ptr %i2, align 4\n  br label %val_lp"
+  let _ = lciWl b "val_lp:\n  %iv2 = load i32, ptr %i2, align 4\n  %d2 = icmp sge i32 %iv2, %n\n  br i1 %d2, label %done, label %val_bd"
+  let _ = lciWl b "val_bd:\n  %so2 = mul i32 %iv2, 16\n  %sp2 = getelementptr i8, ptr %data, i32 %so2\n  %pp2 = getelementptr i8, ptr %sp2, i32 8\n  %v2 = load i64, ptr %pp2, align 8\n  %b2 = trunc i64 %v2 to i8\n  %op2 = getelementptr i8, ptr %out, i32 %iv2\n  store i8 %b2, ptr %op2, align 1\n  %ni2 = add i32 %iv2, 1\n  store i32 %ni2, ptr %i2, align 4\n  br label %val_lp"
+  let _ = lciWl b "fb_init:\n  %a32 = ptrtoint ptr %arr to i32\n  %a64 = zext i32 %a32 to i64\n  %slot = alloca [2 x i64], align 8\n  %i3 = alloca i32, align 4\n  store i32 0, ptr %i3, align 4\n  br label %fb_lp"
+  let _ = lciWl b "fb_lp:\n  %iv3 = load i32, ptr %i3, align 4\n  %d3 = icmp sge i32 %iv3, %n\n  br i1 %d3, label %done, label %fb_bd"
+  let _ = lciWl b "fb_bd:\n  %ix3 = zext i32 %iv3 to i64\n  call void @tky_wasm_arr_get(i32 noundef 3, i64 noundef %a64, i64 noundef %ix3, ptr noundef %slot)\n  %tg3 = load i32, ptr %slot, align 4\n  %pp3 = getelementptr i8, ptr %slot, i32 8\n  %v3 = load i64, ptr %pp3, align 8\n  %b3 = trunc i64 %v3 to i8\n  %op3 = getelementptr i8, ptr %out, i32 %iv3\n  store i8 %b3, ptr %op3, align 1\n  call void @tky_wasm_release(i32 noundef %tg3, i64 noundef %v3)\n  %ni3 = add i32 %iv3, 1\n  store i32 %ni3, ptr %i3, align 4\n  br label %fb_lp"
+  let _ = lciWl b "done:\n  %oi = ptrtoint ptr %out to i32\n  store i32 %oi, ptr %out_ptr, align 4\n  store i32 %n, ptr %out_len, align 4\n  ret void\n}\n"
+  let _ = lciWl b "define internal void @__tky_cmi_lower_f64s(ptr %arr, ptr %out_ptr, ptr %out_len) nounwind {"
+  let _ = lciWl b "entry:\n  %isnull = icmp eq ptr %arr, null\n  br i1 %isnull, label %empty, label %chk"
+  let _ = lciWl b "empty:\n  store i32 0, ptr %out_ptr, align 4\n  store i32 0, ptr %out_len, align 4\n  ret void"
+  let _ = lciWl b "chk:\n  %np = getelementptr i8, ptr %arr, i32 24\n  %n = load i32, ptr %np, align 4\n  %zle = icmp sle i32 %n, 0\n  br i1 %zle, label %empty, label %ov_chk"
+  let _ = lciWl b "ov_chk:\n  %ov = icmp ugt i32 %n, 268435455\n  br i1 %ov, label %trap, label %alloc"
+  let _ = lciWl b "trap:\n  unreachable"
+  let _ = lciWl b "alloc:\n  %bytes = mul i32 %n, 8\n  %out = call ptr @tky_wasm_alloc_raw(i32 noundef %bytes, i32 noundef 8)\n  %onull = icmp eq ptr %out, null\n  br i1 %onull, label %trap, label %disp"
+  let _ = lciWl b "disp:\n  %lp = getelementptr i8, ptr %arr, i32 12\n  %lay = load i32, ptr %lp, align 4\n  %dp = getelementptr i8, ptr %arr, i32 32\n  %data = load ptr, ptr %dp, align 4\n  %is_f64 = icmp eq i32 %lay, 2\n  br i1 %is_f64, label %fast_f64, label %chk_val"
+  let _ = lciWl b "fast_f64:\n  call ptr @memcpy(ptr noundef %out, ptr noundef %data, i32 noundef %bytes)\n  br label %done"
+  let _ = lciWl b "chk_val:\n  %is_val = icmp eq i32 %lay, 0\n  br i1 %is_val, label %val_init, label %fb_init"
+  let _ = lciWl b "val_init:\n  %i2 = alloca i32, align 4\n  store i32 0, ptr %i2, align 4\n  br label %val_lp"
+  let _ = lciWl b "val_lp:\n  %iv2 = load i32, ptr %i2, align 4\n  %d2 = icmp sge i32 %iv2, %n\n  br i1 %d2, label %done, label %val_bd"
+  let _ = lciWl b "val_bd:\n  %so2 = mul i32 %iv2, 16\n  %sp2 = getelementptr i8, ptr %data, i32 %so2\n  %pp2 = getelementptr i8, ptr %sp2, i32 8\n  %v2 = load i64, ptr %pp2, align 8\n  %do2 = mul i32 %iv2, 8\n  %op2 = getelementptr i8, ptr %out, i32 %do2\n  store i64 %v2, ptr %op2, align 8\n  %ni2 = add i32 %iv2, 1\n  store i32 %ni2, ptr %i2, align 4\n  br label %val_lp"
+  let _ = lciWl b "fb_init:\n  %a32 = ptrtoint ptr %arr to i32\n  %a64 = zext i32 %a32 to i64\n  %slot = alloca [2 x i64], align 8\n  %i3 = alloca i32, align 4\n  store i32 0, ptr %i3, align 4\n  br label %fb_lp"
+  let _ = lciWl b "fb_lp:\n  %iv3 = load i32, ptr %i3, align 4\n  %d3 = icmp sge i32 %iv3, %n\n  br i1 %d3, label %done, label %fb_bd"
+  let _ = lciWl b "fb_bd:\n  %ix3 = zext i32 %iv3 to i64\n  call void @tky_wasm_arr_get(i32 noundef 3, i64 noundef %a64, i64 noundef %ix3, ptr noundef %slot)\n  %tg3 = load i32, ptr %slot, align 4\n  %pp3 = getelementptr i8, ptr %slot, i32 8\n  %v3 = load i64, ptr %pp3, align 8\n  %do3 = mul i32 %iv3, 8\n  %op3 = getelementptr i8, ptr %out, i32 %do3\n  store i64 %v3, ptr %op3, align 8\n  call void @tky_wasm_release(i32 noundef %tg3, i64 noundef %v3)\n  %ni3 = add i32 %iv3, 1\n  store i32 %ni3, ptr %i3, align 4\n  br label %fb_lp"
+  let _ = lciWl b "done:\n  %oi = ptrtoint ptr %out to i32\n  store i32 %oi, ptr %out_ptr, align 4\n  store i32 %n, ptr %out_len, align 4\n  ret void\n}\n"
+  let _ = lciWl b "define internal void @__tky_cmi_lower_bytes_list(ptr %outer, ptr %out_ptr, ptr %out_len) nounwind {"
+  let _ = lciWl b "entry:\n  %isnull = icmp eq ptr %outer, null\n  br i1 %isnull, label %empty, label %chk"
+  let _ = lciWl b "empty:\n  store i32 0, ptr %out_ptr, align 4\n  store i32 0, ptr %out_len, align 4\n  ret void"
+  let _ = lciWl b "chk:\n  %np = getelementptr i8, ptr %outer, i32 24\n  %n = load i32, ptr %np, align 4\n  %zle = icmp sle i32 %n, 0\n  br i1 %zle, label %empty, label %ov_chk"
+  let _ = lciWl b "ov_chk:\n  %ov = icmp ugt i32 %n, 268435455\n  br i1 %ov, label %trap, label %alloc"
+  let _ = lciWl b "trap:\n  unreachable"
+  let _ = lciWl b "alloc:\n  %bytes = mul i32 %n, 8\n  %tbl = call ptr @tky_wasm_alloc_raw(i32 noundef %bytes, i32 noundef 4)\n  %tnull = icmp eq ptr %tbl, null\n  br i1 %tnull, label %trap, label %init"
+  let _ = lciWl b "init:\n  %o32 = ptrtoint ptr %outer to i32\n  %o64 = zext i32 %o32 to i64\n  %slot = alloca [2 x i64], align 8\n  %i = alloca i32, align 4\n  store i32 0, ptr %i, align 4\n  br label %lp"
+  let _ = lciWl b "lp:\n  %iv = load i32, ptr %i, align 4\n  %done_c = icmp sge i32 %iv, %n\n  br i1 %done_c, label %done, label %bd"
+  let _ = lciWl b "bd:\n  %ix = zext i32 %iv to i64\n  call void @tky_wasm_arr_get(i32 noundef 3, i64 noundef %o64, i64 noundef %ix, ptr noundef %slot)\n  %tg = load i32, ptr %slot, align 4\n  %pp = getelementptr i8, ptr %slot, i32 8\n  %v64 = load i64, ptr %pp, align 8\n  %i32p = trunc i64 %v64 to i32\n  %inner = inttoptr i32 %i32p to ptr\n  %eo = mul i32 %iv, 8\n  %ep = getelementptr i8, ptr %tbl, i32 %eo\n  %epl = getelementptr i8, ptr %ep, i32 4\n  call void @__tky_cmi_lower_bytes(ptr %inner, ptr %ep, ptr %epl)\n  call void @tky_wasm_release(i32 noundef %tg, i64 noundef %v64)\n  %ni = add i32 %iv, 1\n  store i32 %ni, ptr %i, align 4\n  br label %lp"
+  let _ = lciWl b "done:\n  %ti = ptrtoint ptr %tbl to i32\n  store i32 %ti, ptr %out_ptr, align 4\n  store i32 %n, ptr %out_len, align 4\n  ret void\n}\n"
+  let _ = lciWl b "define internal void @__tky_cmi_free_raw_i32(i32 %p) nounwind {"
+  let _ = lciWl b "entry:\n  %nz = icmp ne i32 %p, 0\n  br i1 %nz, label %fr, label %done"
+  let _ = lciWl b "fr:\n  %ptr = inttoptr i32 %p to ptr\n  call void @tky_wasm_free_raw(ptr noundef %ptr)\n  br label %done"
+  let _ = lciWl b "done:\n  ret void\n}\n"
+  let _ = lciWl b "define internal void @__tky_cmi_free_bytes_list(i32 %tbl_i32, i32 %n) nounwind {"
+  let _ = lciWl b "entry:\n  %nz = icmp ne i32 %tbl_i32, 0\n  br i1 %nz, label %init, label %done"
+  let _ = lciWl b "init:\n  %tbl = inttoptr i32 %tbl_i32 to ptr\n  %i = alloca i32, align 4\n  store i32 0, ptr %i, align 4\n  br label %lp"
+  let _ = lciWl b "lp:\n  %iv = load i32, ptr %i, align 4\n  %dc = icmp sge i32 %iv, %n\n  br i1 %dc, label %free_tbl, label %bd"
+  let _ = lciWl b "bd:\n  %eo = mul i32 %iv, 8\n  %ep = getelementptr i8, ptr %tbl, i32 %eo\n  %ip = load i32, ptr %ep, align 4\n  %epl = getelementptr i8, ptr %ep, i32 4\n  %il = load i32, ptr %epl, align 4\n  %pos = icmp sgt i32 %il, 0\n  %pnz = icmp ne i32 %ip, 0\n  %dofr = and i1 %pos, %pnz\n  br i1 %dofr, label %fr_in, label %step"
+  let _ = lciWl b "fr_in:\n  %in_ptr = inttoptr i32 %ip to ptr\n  call void @tky_wasm_free_raw(ptr noundef %in_ptr)\n  br label %step"
+  let _ = lciWl b "step:\n  %ni = add i32 %iv, 1\n  store i32 %ni, ptr %i, align 4\n  br label %lp"
+  let _ = lciWl b "free_tbl:\n  call void @tky_wasm_free_raw(ptr noundef %tbl)\n  br label %done"
+  let _ = lciWl b "done:\n  ret void\n}\n"
+  let _ = lciWl b "define internal ptr @__tky_cmi_lift_str(ptr %p, i32 %n) nounwind {"
+  let _ = lciWl b "entry:\n  %obj = call ptr @tky_wasm_str_alloc_uninit(i32 noundef %n)\n  %onull = icmp eq ptr %obj, null\n  br i1 %onull, label %trap, label %chk"
+  let _ = lciWl b "trap:\n  unreachable"
+  let _ = lciWl b "chk:\n  %pos = icmp sgt i32 %n, 0\n  br i1 %pos, label %cp, label %done"
+  let _ = lciWl b "cp:\n  %dst = getelementptr i8, ptr %obj, i32 28\n  call ptr @memcpy(ptr noundef %dst, ptr noundef %p, i32 noundef %n)\n  %pnz = icmp ne ptr %p, null\n  br i1 %pnz, label %fr, label %done"
+  let _ = lciWl b "fr:\n  call void @tky_wasm_free_raw(ptr noundef %p)\n  br label %done"
+  let _ = lciWl b "done:\n  ret ptr %obj\n}\n"
+  let _ = lciWl b "define internal ptr @__tky_cmi_lift_bytes(ptr %p, i32 %n) nounwind {"
+  let _ = lciWl b "entry:\n  %empty = icmp sle i32 %n, 0\n  br i1 %empty, label %ret_empty, label %alloc"
+  let _ = lciWl b "ret_empty:\n  %eo = call ptr @tky_wasm_arr_new(i32 noundef 0, ptr noundef null)\n  ret ptr %eo"
+  let _ = lciWl b "alloc:\n  %arr = call ptr @tky_wasm_arr_alloc(i32 noundef 19, i32 noundef %n)\n  %anull = icmp eq ptr %arr, null\n  br i1 %anull, label %trap, label %init"
+  let _ = lciWl b "trap:\n  unreachable"
+  let _ = lciWl b "init:\n  %np = getelementptr i8, ptr %arr, i32 24\n  store i32 %n, ptr %np, align 4\n  %dp = getelementptr i8, ptr %arr, i32 32\n  %data = load ptr, ptr %dp, align 4\n  %i = alloca i32, align 4\n  store i32 0, ptr %i, align 4\n  br label %lp"
+  let _ = lciWl b "lp:\n  %iv = load i32, ptr %i, align 4\n  %dc = icmp sge i32 %iv, %n\n  br i1 %dc, label %after, label %bd"
+  let _ = lciWl b "bd:\n  %sp = getelementptr i8, ptr %p, i32 %iv\n  %b = load i8, ptr %sp, align 1\n  %bv = zext i8 %b to i64\n  %bo = mul i32 %iv, 16\n  %ep = getelementptr i8, ptr %data, i32 %bo\n  store i32 1, ptr %ep, align 4\n  %ep4 = getelementptr i8, ptr %ep, i32 4\n  store i32 0, ptr %ep4, align 4\n  %ep8 = getelementptr i8, ptr %ep, i32 8\n  store i64 %bv, ptr %ep8, align 8\n  %ni = add i32 %iv, 1\n  store i32 %ni, ptr %i, align 4\n  br label %lp"
+  let _ = lciWl b "after:\n  %pnz = icmp ne ptr %p, null\n  br i1 %pnz, label %fr, label %done"
+  let _ = lciWl b "fr:\n  call void @tky_wasm_free_raw(ptr noundef %p)\n  br label %done"
+  let _ = lciWl b "done:\n  ret ptr %arr\n}\n"
+  ()
+
+fn lciStoreVal : MutableBuffer -> String -> Int -> String -> String -> LciCtx -> Unit with { Mut }
+fn lciStoreVal b dstPtr off tagI32 payI64 c =
+  let tp = lciTmp c
+  let p4 = lciTmp c
+  let p8 = lciTmp c
+  let _ = lciWl b ("  " ++ tp ++ " = getelementptr i8, ptr " ++ dstPtr ++ ", i32 " ++ @int.toString off)
+  let _ = lciWl b ("  store i32 " ++ tagI32 ++ ", ptr " ++ tp ++ ", align 4")
+  let _ = lciWl b ("  " ++ p4 ++ " = getelementptr i8, ptr " ++ dstPtr ++ ", i32 " ++ @int.toString (off + 4))
+  let _ = lciWl b ("  store i32 0, ptr " ++ p4 ++ ", align 4")
+  let _ = lciWl b ("  " ++ p8 ++ " = getelementptr i8, ptr " ++ dstPtr ++ ", i32 " ++ @int.toString (off + 8))
+  lciWl b ("  store i64 " ++ payI64 ++ ", ptr " ++ p8 ++ ", align 8")
+
+fn lciLoadAt : LciCtx -> MutableBuffer -> String -> Int -> String -> Int -> String with { Mut }
+fn lciLoadAt c b base off ty alignB =
+  let p = lciTmp c
+  let v = lciTmp c
+  let _ = lciWl b ("  " ++ p ++ " = getelementptr i8, ptr " ++ base ++ ", i32 " ++ @int.toString off)
+  let _ = lciWl b ("  " ++ v ++ " = load " ++ ty ++ ", ptr " ++ p ++ ", align " ++ @int.toString alignB)
+  v
+
+fn lciEmitLowerArg :
+  LciCtx -> MutableBuffer -> Map String @wasm_cm.WitTypeDef -> @wasm_cm.WitTy ->
+  String -> String -> Bool -> MutableArray String -> MutableArray String -> MutableArray (String, String) -> Unit ! [IoError] with { Mut }
+fn lciEmitLowerArg c b env ty srcVal srcIrTy isObjField rawArgs rawPtrs nestedLists =
+  match ty with
+    | @wasm_cm.WitBool ->
+      let v = lciTmp c
+      let _ =
+        if isObjField then lciWl b ("  " ++ v ++ " = trunc i64 " ++ srcVal ++ " to i32")
+        else if srcIrTy == "i1" then lciWl b ("  " ++ v ++ " = zext i1 " ++ srcVal ++ " to i32")
+        else lciWl b ("  " ++ v ++ " = trunc i64 " ++ srcVal ++ " to i32")
+      @mutableArray.push rawArgs ("i32 " ++ v)
+    | @wasm_cm.WitU8 ->
+      let v = lciTmp c
+      let _ = lciWl b ("  " ++ v ++ " = trunc i64 " ++ srcVal ++ " to i32")
+      @mutableArray.push rawArgs ("i32 " ++ v)
+    | @wasm_cm.WitS8 ->
+      let v = lciTmp c
+      let _ = lciWl b ("  " ++ v ++ " = trunc i64 " ++ srcVal ++ " to i32")
+      @mutableArray.push rawArgs ("i32 " ++ v)
+    | @wasm_cm.WitU16 ->
+      let v = lciTmp c
+      let _ = lciWl b ("  " ++ v ++ " = trunc i64 " ++ srcVal ++ " to i32")
+      @mutableArray.push rawArgs ("i32 " ++ v)
+    | @wasm_cm.WitS16 ->
+      let v = lciTmp c
+      let _ = lciWl b ("  " ++ v ++ " = trunc i64 " ++ srcVal ++ " to i32")
+      @mutableArray.push rawArgs ("i32 " ++ v)
+    | @wasm_cm.WitU32 ->
+      let v = lciTmp c
+      let _ = lciWl b ("  " ++ v ++ " = trunc i64 " ++ srcVal ++ " to i32")
+      @mutableArray.push rawArgs ("i32 " ++ v)
+    | @wasm_cm.WitS32 ->
+      let v = lciTmp c
+      let _ = lciWl b ("  " ++ v ++ " = trunc i64 " ++ srcVal ++ " to i32")
+      @mutableArray.push rawArgs ("i32 " ++ v)
+    | @wasm_cm.WitChar ->
+      let v = lciTmp c
+      let _ = lciWl b ("  " ++ v ++ " = trunc i64 " ++ srcVal ++ " to i32")
+      @mutableArray.push rawArgs ("i32 " ++ v)
+    | @wasm_cm.WitU64 -> @mutableArray.push rawArgs ("i64 " ++ srcVal)
+    | @wasm_cm.WitS64 -> @mutableArray.push rawArgs ("i64 " ++ srcVal)
+    | @wasm_cm.WitF64 -> @mutableArray.push rawArgs ("double " ++ srcVal)
+    | @wasm_cm.WitF32 ->
+      let v = lciTmp c
+      let _ = lciWl b ("  " ++ v ++ " = fptrunc double " ++ srcVal ++ " to float")
+      @mutableArray.push rawArgs ("float " ++ v)
+    | @wasm_cm.WitString ->
+      let isNull = lciTmp c
+      let bNull = lciBlk c "str_null"
+      let bOk = lciBlk c "str_ok"
+      let bEnd = lciBlk c "str_end"
+      let dp = lciTmp c
+      let di = lciTmp c
+      let lv = lciTmp c
+      let sp = lciTmp c
+      let sl = lciTmp c
+      let _ = lciWl b ("  " ++ isNull ++ " = icmp eq ptr " ++ srcVal ++ ", null")
+      let _ = lciWl b ("  br i1 " ++ isNull ++ ", label %" ++ bNull ++ ", label %" ++ bOk)
+      let _ = lciWl b (bNull ++ ":\n  br label %" ++ bEnd)
+      let _ = lciWl b (bOk ++ ":")
+      let lp = lciTmp c
+      let _ = lciWl b ("  " ++ dp ++ " = getelementptr i8, ptr " ++ srcVal ++ ", i32 28")
+      let _ = lciWl b ("  " ++ di ++ " = ptrtoint ptr " ++ dp ++ " to i32")
+      let _ = lciWl b ("  " ++ lp ++ " = getelementptr i8, ptr " ++ srcVal ++ ", i32 24")
+      let _ = lciWl b ("  " ++ lv ++ " = load i32, ptr " ++ lp ++ ", align 4")
+      let _ = lciWl b ("  br label %" ++ bEnd)
+      let _ = lciWl b (bEnd ++ ":")
+      let _ = lciWl b ("  " ++ sp ++ " = phi i32 [ 0, %" ++ bNull ++ " ], [ " ++ di ++ ", %" ++ bOk ++ " ]")
+      let _ = lciWl b ("  " ++ sl ++ " = phi i32 [ 0, %" ++ bNull ++ " ], [ " ++ lv ++ ", %" ++ bOk ++ " ]")
+      let _ = @mutableArray.push rawArgs ("i32 " ++ sp)
+      @mutableArray.push rawArgs ("i32 " ++ sl)
+    | @wasm_cm.WitList elem ->
+      let op = lciTmp c
+      let ol = lciTmp c
+      let pv = lciTmp c
+      let lv = lciTmp c
+      let _ = lciWl b ("  " ++ op ++ " = alloca i32, align 4")
+      let _ = lciWl b ("  " ++ ol ++ " = alloca i32, align 4")
+      let _ =
+        match elem with
+          | @wasm_cm.WitU8 ->
+            let _ = lciWl b ("  call void @__tky_cmi_lower_bytes(ptr " ++ srcVal ++ ", ptr " ++ op ++ ", ptr " ++ ol ++ ")")
+            let _ = lciWl b ("  " ++ pv ++ " = load i32, ptr " ++ op ++ ", align 4")
+            let _ = lciWl b ("  " ++ lv ++ " = load i32, ptr " ++ ol ++ ", align 4")
+            @mutableArray.push rawPtrs pv
+          | @wasm_cm.WitF64 ->
+            let _ = lciWl b ("  call void @__tky_cmi_lower_f64s(ptr " ++ srcVal ++ ", ptr " ++ op ++ ", ptr " ++ ol ++ ")")
+            let _ = lciWl b ("  " ++ pv ++ " = load i32, ptr " ++ op ++ ", align 4")
+            let _ = lciWl b ("  " ++ lv ++ " = load i32, ptr " ++ ol ++ ", align 4")
+            @mutableArray.push rawPtrs pv
+          | @wasm_cm.WitList inner ->
+            match inner with
+              | @wasm_cm.WitU8 ->
+                let _ = lciWl b ("  call void @__tky_cmi_lower_bytes_list(ptr " ++ srcVal ++ ", ptr " ++ op ++ ", ptr " ++ ol ++ ")")
+                let _ = lciWl b ("  " ++ pv ++ " = load i32, ptr " ++ op ++ ", align 4")
+                let _ = lciWl b ("  " ++ lv ++ " = load i32, ptr " ++ ol ++ ", align 4")
+                @mutableArray.push nestedLists (pv, lv)
+              | _ -> raise (IoError { message = "[TKY-WASM-CM-002] unsupported nested WIT list lowering type" })
+          | _ -> raise (IoError { message = "[TKY-WASM-CM-002] unsupported WIT list element lowering type" })
+      let _ = @mutableArray.push rawArgs ("i32 " ++ pv)
+      @mutableArray.push rawArgs ("i32 " ++ lv)
+    | @wasm_cm.WitTuple elems -> lciEmitLowerTupleFields c b env elems srcVal 0 rawArgs rawPtrs nestedLists
+    | @wasm_cm.WitNamed nm ->
+      match @map.getOpt env nm with
+        | None -> raise (IoError { message = "[TKY-WASM-CM-002] unknown WIT type `" ++ nm ++ "`" })
+        | Some td ->
+          match td with
+            | @wasm_cm.WitEnumDef _ _ ->
+              let v = lciTmp c
+              let _ = lciWl b ("  " ++ v ++ " = trunc i64 " ++ srcVal ++ " to i32")
+              @mutableArray.push rawArgs ("i32 " ++ v)
+            | @wasm_cm.WitRecordDef _ fields ->
+              lciEmitLowerRecordFields c b env fields srcVal 0 rawArgs rawPtrs nestedLists
+            | @wasm_cm.WitVariantDef _ _ ->
+              raise (IoError { message = "[TKY-WASM-CM-002] variant parameter lowering is not supported" })
+    | _ -> raise (IoError { message = "[TKY-WASM-CM-002] unsupported WIT parameter lowering type" })
+
+fn lciIsPtrFieldTy : Map String @wasm_cm.WitTypeDef -> @wasm_cm.WitTy -> Bool
+fn lciIsPtrFieldTy env fty =
+  match fty with
+    | @wasm_cm.WitString -> true
+    | @wasm_cm.WitList _ -> true
+    | @wasm_cm.WitTuple _ -> true
+    | @wasm_cm.WitNamed nm ->
+      match @map.getOpt env nm with
+        | Some td ->
+          match td with
+            | @wasm_cm.WitEnumDef _ _ -> false
+            | _ -> true
+        | None -> false
+    | _ -> false
+
+fn lciEmitLowerObjField :
+  LciCtx -> MutableBuffer -> Map String @wasm_cm.WitTypeDef -> @wasm_cm.WitTy ->
+  String -> Int -> MutableArray String -> MutableArray String -> MutableArray (String, String) -> Unit ! [IoError] with { Mut }
+fn lciEmitLowerObjField c b env fty objPtr idx rawArgs rawPtrs nestedLists =
+  let off = 32 + idx * 16 + 8
+  if lciIsPtrFieldTy env fty then
+    let i = lciLoadAt c b objPtr off "i32" 4
+    let p = lciTmp c
+    let _ = lciWl b ("  " ++ p ++ " = inttoptr i32 " ++ i ++ " to ptr")
+    lciEmitLowerArg c b env fty p "ptr" true rawArgs rawPtrs nestedLists
+  else
+    match fty with
+      | @wasm_cm.WitF64 ->
+        let v = lciLoadAt c b objPtr off "double" 8
+        lciEmitLowerArg c b env fty v "double" true rawArgs rawPtrs nestedLists
+      | @wasm_cm.WitF32 ->
+        let v = lciLoadAt c b objPtr off "double" 8
+        lciEmitLowerArg c b env fty v "double" true rawArgs rawPtrs nestedLists
+      | _ ->
+        let v = lciLoadAt c b objPtr off "i64" 8
+        lciEmitLowerArg c b env fty v "i64" true rawArgs rawPtrs nestedLists
+
+fn lciEmitLowerTupleFields :
+  LciCtx -> MutableBuffer -> Map String @wasm_cm.WitTypeDef -> Array @wasm_cm.WitTy ->
+  String -> Int -> MutableArray String -> MutableArray String -> MutableArray (String, String) -> Unit ! [IoError] with { Mut }
+fn lciEmitLowerTupleFields c b env elems objPtr i rawArgs rawPtrs nestedLists =
+  if i < 0 || i >= @array.len elems then ()
+  else
+    let _ = lciEmitLowerObjField c b env (@array.at elems i) objPtr i rawArgs rawPtrs nestedLists
+    lciEmitLowerTupleFields c b env elems objPtr (i + 1) rawArgs rawPtrs nestedLists
+
+fn lciEmitLowerRecordFields :
+  LciCtx -> MutableBuffer -> Map String @wasm_cm.WitTypeDef -> Array @wasm_cm.WitField ->
+  String -> Int -> MutableArray String -> MutableArray String -> MutableArray (String, String) -> Unit ! [IoError] with { Mut }
+fn lciEmitLowerRecordFields c b env fields objPtr i rawArgs rawPtrs nestedLists =
+  if i < 0 || i >= @array.len fields then ()
+  else
+    let _ = lciEmitLowerObjField c b env (@array.at fields i).ty objPtr i rawArgs rawPtrs nestedLists
+    lciEmitLowerRecordFields c b env fields objPtr (i + 1) rawArgs rawPtrs nestedLists
+
+fn lciEmitLowerAllParams :
+  LciCtx -> MutableBuffer -> Map String @wasm_cm.WitTypeDef -> Array @mir.ForeignTy -> Array @wasm_cm.WitParam ->
+  Int -> Int -> Int -> MutableArray String -> MutableArray String -> MutableArray (String, String) -> Unit ! [IoError] with { Mut }
+fn lciEmitLowerAllParams c b env tkyPs witPs tkyIdx witIdx slotIdx rawArgs rawPtrs nestedLists =
+  if tkyIdx < 0 || witIdx < 0 || tkyIdx >= @array.len tkyPs || witIdx >= @array.len witPs then ()
+  else
+    let ft = @array.at tkyPs tkyIdx
+    match ft with
+      | @mir.FUnit ->
+        lciEmitLowerAllParams c b env tkyPs witPs (tkyIdx + 1) witIdx slotIdx rawArgs rawPtrs nestedLists
+      | _ ->
+        let wp = @array.at witPs witIdx
+        let pTy =
+          match ft with
+            | @mir.FBool -> "i1"
+            | @mir.FInt -> "i64"
+            | @mir.FF64 -> "double"
+            | _ -> "ptr"
+        let _ = lciEmitLowerArg c b env wp.ty ("%p" ++ @int.toString slotIdx) pTy false rawArgs rawPtrs nestedLists
+        lciEmitLowerAllParams c b env tkyPs witPs (tkyIdx + 1) (witIdx + 1) (slotIdx + 1) rawArgs rawPtrs nestedLists
+
+fn lciEmitCleanups : MutableBuffer -> Array String -> Int -> Array (String, String) -> Int -> Unit with { Mut }
+fn lciEmitCleanups b rawPtrs i nestedLists j =
+  if i >= 0 && i < @array.len rawPtrs then
+    let _ = lciWl b ("  call void @__tky_cmi_free_raw_i32(i32 " ++ @array.at rawPtrs i ++ ")")
+    lciEmitCleanups b rawPtrs (i + 1) nestedLists j
+  else if j >= 0 && j < @array.len nestedLists then
+    let (p, n) = @array.at nestedLists j
+    let _ = lciWl b ("  call void @__tky_cmi_free_bytes_list(i32 " ++ p ++ ", i32 " ++ n ++ ")")
+    lciEmitCleanups b rawPtrs i nestedLists (j + 1)
+  else ()
+
+fn lciStoreObjVal : LciCtx -> MutableBuffer -> String -> Int -> String -> Unit with { Mut }
+fn lciStoreObjVal c b dstPtr off objPtr =
+  let i = lciTmp c
+  let w = lciTmp c
+  let _ = lciWl b ("  " ++ i ++ " = ptrtoint ptr " ++ objPtr ++ " to i32")
+  let _ = lciWl b ("  " ++ w ++ " = zext i32 " ++ i ++ " to i64")
+  lciStoreVal b dstPtr off "3" w c
+
+fn lciOptLayout : Map String @wasm_cm.WitTypeDef -> @wasm_cm.WitOptTy -> @wasm_cm.CabiLayout
+fn lciOptLayout env opt =
+  match opt with
+    | @wasm_cm.WitNoTy -> @wasm_cm.CabiLayout { size = 0, align = 1, flatCount = 0, needsRetPtr = false }
+    | @wasm_cm.WitSomeTy t -> @wasm_cm.witLayoutOf env t
+
+fn lciEmitMakeAdt :
+  LciCtx -> MutableBuffer -> Map String @wasm_cm.WitTypeDef -> Int -> @wasm_cm.WitOptTy ->
+  String -> Int -> String ! [IoError] with { Mut }
+fn lciEmitMakeAdt c b env adtTag payloadOpt basePtr payloadOff =
+  match payloadOpt with
+    | @wasm_cm.WitNoTy ->
+      let obj = lciTmp c
+      let _ = lciWl b ("  " ++ obj ++ " = call ptr @tky_box_new_move_obj(i32 noundef 3, i32 noundef " ++ @int.toString adtTag ++ ", i32 noundef 0, ptr noundef null)")
+      obj
+    | @wasm_cm.WitSomeTy pty ->
+      let fslot = lciTmp c
+      let obj = lciTmp c
+      let _ = lciWl b ("  " ++ fslot ++ " = alloca [2 x i64], align 8")
+      let _ = lciEmitLiftFromMem c b env pty basePtr payloadOff fslot 0
+      let _ = lciWl b ("  " ++ obj ++ " = call ptr @tky_box_new_move_obj(i32 noundef 3, i32 noundef " ++ @int.toString adtTag ++ ", i32 noundef 1, ptr noundef " ++ fslot ++ ")")
+      obj
+
+fn lciEmitResultBox :
+  LciCtx -> MutableBuffer -> Map String @wasm_cm.WitTypeDef -> Int -> Int ->
+  @wasm_cm.WitOptTy -> @wasm_cm.WitOptTy -> String -> Int -> String ! [IoError] with { Mut }
+fn lciEmitResultBox c b env okTag errTag okOpt errOpt basePtr baseOff =
+  let vl = @wasm_cm.cabiLayoutResult (lciOptLayout env okOpt) (lciOptLayout env errOpt)
+  let disc = lciLoadAt c b basePtr baseOff "i8" 1
+  let isOk = lciTmp c
+  let bOk = lciBlk c "res_ok"
+  let bOkEnd = lciBlk c "res_ok_end"
+  let bErr = lciBlk c "res_err"
+  let bErrEnd = lciBlk c "res_err_end"
+  let bEnd = lciBlk c "res_end"
+  let res = lciTmp c
+  let _ = lciWl b ("  " ++ isOk ++ " = icmp eq i8 " ++ disc ++ ", 0")
+  let _ = lciWl b ("  br i1 " ++ isOk ++ ", label %" ++ bOk ++ ", label %" ++ bErr)
+  let _ = lciWl b (bOk ++ ":")
+  let okObj = lciEmitMakeAdt c b env okTag okOpt basePtr (baseOff + vl.payloadOffset)
+  let _ = lciWl b ("  br label %" ++ bOkEnd)
+  let _ = lciWl b (bOkEnd ++ ":\n  br label %" ++ bEnd)
+  let _ = lciWl b (bErr ++ ":")
+  let errObj = lciEmitMakeAdt c b env errTag errOpt basePtr (baseOff + vl.payloadOffset)
+  let _ = lciWl b ("  br label %" ++ bErrEnd)
+  let _ = lciWl b (bErrEnd ++ ":\n  br label %" ++ bEnd)
+  let _ = lciWl b (bEnd ++ ":")
+  let _ = lciWl b ("  " ++ res ++ " = phi ptr [ " ++ okObj ++ ", %" ++ bOkEnd ++ " ], [ " ++ errObj ++ ", %" ++ bErrEnd ++ " ]")
+  res
+
+fn lciEmitLiftFromMem :
+  LciCtx -> MutableBuffer -> Map String @wasm_cm.WitTypeDef -> @wasm_cm.WitTy ->
+  String -> Int -> String -> Int -> Unit ! [IoError] with { Mut }
+fn lciEmitLiftFromMem c b env ty basePtr off dstValPtr dstOff =
+  match ty with
+    | @wasm_cm.WitBool ->
+      let v = lciLoadAt c b basePtr off "i8" 1
+      let nz = lciTmp c
+      let w = lciTmp c
+      let _ = lciWl b ("  " ++ nz ++ " = icmp ne i8 " ++ v ++ ", 0")
+      let _ = lciWl b ("  " ++ w ++ " = zext i1 " ++ nz ++ " to i64")
+      lciStoreVal b dstValPtr dstOff "2" w c
+    | @wasm_cm.WitU8 ->
+      let v = lciLoadAt c b basePtr off "i8" 1
+      let w = lciTmp c
+      let _ = lciWl b ("  " ++ w ++ " = zext i8 " ++ v ++ " to i64")
+      lciStoreVal b dstValPtr dstOff "1" w c
+    | @wasm_cm.WitS8 ->
+      let v = lciLoadAt c b basePtr off "i8" 1
+      let w = lciTmp c
+      let _ = lciWl b ("  " ++ w ++ " = sext i8 " ++ v ++ " to i64")
+      lciStoreVal b dstValPtr dstOff "1" w c
+    | @wasm_cm.WitU16 ->
+      let v = lciLoadAt c b basePtr off "i16" 2
+      let w = lciTmp c
+      let _ = lciWl b ("  " ++ w ++ " = zext i16 " ++ v ++ " to i64")
+      lciStoreVal b dstValPtr dstOff "1" w c
+    | @wasm_cm.WitS16 ->
+      let v = lciLoadAt c b basePtr off "i16" 2
+      let w = lciTmp c
+      let _ = lciWl b ("  " ++ w ++ " = sext i16 " ++ v ++ " to i64")
+      lciStoreVal b dstValPtr dstOff "1" w c
+    | @wasm_cm.WitU32 ->
+      let v = lciLoadAt c b basePtr off "i32" 4
+      let w = lciTmp c
+      let _ = lciWl b ("  " ++ w ++ " = zext i32 " ++ v ++ " to i64")
+      lciStoreVal b dstValPtr dstOff "1" w c
+    | @wasm_cm.WitS32 ->
+      let v = lciLoadAt c b basePtr off "i32" 4
+      let w = lciTmp c
+      let _ = lciWl b ("  " ++ w ++ " = sext i32 " ++ v ++ " to i64")
+      lciStoreVal b dstValPtr dstOff "1" w c
+    | @wasm_cm.WitChar ->
+      let v = lciLoadAt c b basePtr off "i32" 4
+      let w = lciTmp c
+      let _ = lciWl b ("  " ++ w ++ " = zext i32 " ++ v ++ " to i64")
+      lciStoreVal b dstValPtr dstOff "1" w c
+    | @wasm_cm.WitU64 ->
+      let v = lciLoadAt c b basePtr off "i64" 8
+      lciStoreVal b dstValPtr dstOff "1" v c
+    | @wasm_cm.WitS64 ->
+      let v = lciLoadAt c b basePtr off "i64" 8
+      lciStoreVal b dstValPtr dstOff "1" v c
+    | @wasm_cm.WitF32 ->
+      let v = lciLoadAt c b basePtr off "float" 4
+      let d = lciTmp c
+      let bits = lciTmp c
+      let _ = lciWl b ("  " ++ d ++ " = fpext float " ++ v ++ " to double")
+      let _ = lciWl b ("  " ++ bits ++ " = bitcast double " ++ d ++ " to i64")
+      lciStoreVal b dstValPtr dstOff "4" bits c
+    | @wasm_cm.WitF64 ->
+      let v = lciLoadAt c b basePtr off "i64" 8
+      lciStoreVal b dstValPtr dstOff "4" v c
+    | @wasm_cm.WitString ->
+      let p = lciLoadAt c b basePtr off "ptr" 4
+      let n = lciLoadAt c b basePtr (off + 4) "i32" 4
+      let obj = lciTmp c
+      let _ = lciWl b ("  " ++ obj ++ " = call ptr @__tky_cmi_lift_str(ptr " ++ p ++ ", i32 " ++ n ++ ")")
+      lciStoreObjVal c b dstValPtr dstOff obj
+    | @wasm_cm.WitList elem ->
+      match elem with
+        | @wasm_cm.WitU8 ->
+          let p = lciLoadAt c b basePtr off "ptr" 4
+          let n = lciLoadAt c b basePtr (off + 4) "i32" 4
+          let obj = lciTmp c
+          let _ = lciWl b ("  " ++ obj ++ " = call ptr @__tky_cmi_lift_bytes(ptr " ++ p ++ ", i32 " ++ n ++ ")")
+          lciStoreObjVal c b dstValPtr dstOff obj
+        | _ -> raise (IoError { message = "[TKY-WASM-CM-002] unsupported WIT list lift element type" })
+    | @wasm_cm.WitTuple elems ->
+      lciEmitLiftTuple c b env elems basePtr off dstValPtr dstOff
+    | @wasm_cm.WitOption inner ->
+      let emptyLay = @wasm_cm.CabiLayout { size = 0, align = 1, flatCount = 0, needsRetPtr = false }
+      let vl = @wasm_cm.cabiLayoutVariant [emptyLay, @wasm_cm.witLayoutOf env inner]
+      let disc = lciLoadAt c b basePtr off "i8" 1
+      let isSome = lciTmp c
+      let bSome = lciBlk c "opt_s"
+      let bSomeEnd = lciBlk c "opt_se"
+      let bNone = lciBlk c "opt_n"
+      let bNoneEnd = lciBlk c "opt_ne"
+      let bEnd = lciBlk c "opt_end"
+      let res = lciTmp c
+      let _ = lciWl b ("  " ++ isSome ++ " = icmp ne i8 " ++ disc ++ ", 0")
+      let _ = lciWl b ("  br i1 " ++ isSome ++ ", label %" ++ bSome ++ ", label %" ++ bNone)
+      let _ = lciWl b (bSome ++ ":")
+      let someObj = lciEmitMakeAdt c b env 1 (@wasm_cm.WitSomeTy inner) basePtr (off + vl.payloadOffset)
+      let _ = lciWl b ("  br label %" ++ bSomeEnd)
+      let _ = lciWl b (bSomeEnd ++ ":\n  br label %" ++ bEnd)
+      let _ = lciWl b (bNone ++ ":")
+      let noneObj = lciEmitMakeAdt c b env 0 @wasm_cm.WitNoTy basePtr (off + vl.payloadOffset)
+      let _ = lciWl b ("  br label %" ++ bNoneEnd)
+      let _ = lciWl b (bNoneEnd ++ ":\n  br label %" ++ bEnd)
+      let _ = lciWl b (bEnd ++ ":")
+      let _ = lciWl b ("  " ++ res ++ " = phi ptr [ " ++ someObj ++ ", %" ++ bSomeEnd ++ " ], [ " ++ noneObj ++ ", %" ++ bNoneEnd ++ " ]")
+      lciStoreObjVal c b dstValPtr dstOff res
+    | @wasm_cm.WitResult okOpt errOpt ->
+      let obj = lciEmitResultBox c b env 0 1 okOpt errOpt basePtr off
+      lciStoreObjVal c b dstValPtr dstOff obj
+    | @wasm_cm.WitNamed nm ->
+      match @map.getOpt env nm with
+        | None -> raise (IoError { message = "[TKY-WASM-CM-002] unknown WIT type `" ++ nm ++ "`" })
+        | Some td ->
+          match td with
+            | @wasm_cm.WitEnumDef _ cases ->
+              let n = @array.len cases
+              let w = lciTmp c
+              let _ =
+                if n <= 256 then
+                  let v = lciLoadAt c b basePtr off "i8" 1
+                  lciWl b ("  " ++ w ++ " = zext i8 " ++ v ++ " to i64")
+                else if n <= 65536 then
+                  let v = lciLoadAt c b basePtr off "i16" 2
+                  lciWl b ("  " ++ w ++ " = zext i16 " ++ v ++ " to i64")
+                else
+                  let v = lciLoadAt c b basePtr off "i32" 4
+                  lciWl b ("  " ++ w ++ " = zext i32 " ++ v ++ " to i64")
+              lciStoreVal b dstValPtr dstOff "1" w c
+            | @wasm_cm.WitRecordDef _ fields ->
+              let tys = @mutableArray.new ()
+              let _ = lciCollectFieldTys fields 0 tys
+              lciEmitLiftTuple c b env (@mutableArray.toArray tys) basePtr off dstValPtr dstOff
+            | @wasm_cm.WitVariantDef _ _ ->
+              raise (IoError { message = "[TKY-WASM-CM-002] variant lift is not supported" })
+    | _ -> raise (IoError { message = "[TKY-WASM-CM-002] unsupported WIT result lift type" })
+
+fn lciCollectFieldTys : Array @wasm_cm.WitField -> Int -> MutableArray @wasm_cm.WitTy -> Unit with { Mut }
+fn lciCollectFieldTys fs i out =
+  if i < 0 || i >= @array.len fs then ()
+  else
+    let _ = @mutableArray.push out (@array.at fs i).ty
+    lciCollectFieldTys fs (i + 1) out
+
+fn lciEmitLiftTuple :
+  LciCtx -> MutableBuffer -> Map String @wasm_cm.WitTypeDef -> Array @wasm_cm.WitTy ->
+  String -> Int -> String -> Int -> Unit ! [IoError] with { Mut }
+fn lciEmitLiftTuple c b env elemTys basePtr baseOff dstValPtr dstOff =
+  let n = @array.len elemTys
+  let obj = lciTmp c
+  let _ =
+    if n == 0 then
+      lciWl b ("  " ++ obj ++ " = call ptr @tky_box_new_move_obj(i32 noundef 4, i32 noundef 0, i32 noundef 0, ptr noundef null)")
+    else
+      let fields = lciTmp c
+      let _ = lciWl b ("  " ++ fields ++ " = alloca [" ++ @int.toString n ++ " x [2 x i64]], align 8")
+      let _ = lciEmitLiftTupleFields c b env elemTys basePtr baseOff 0 0 fields
+      lciWl b ("  " ++ obj ++ " = call ptr @tky_box_new_move_obj(i32 noundef 4, i32 noundef 0, i32 noundef " ++ @int.toString n ++ ", ptr noundef " ++ fields ++ ")")
+  lciStoreObjVal c b dstValPtr dstOff obj
+
+fn lciEmitLiftTupleFields :
+  LciCtx -> MutableBuffer -> Map String @wasm_cm.WitTypeDef -> Array @wasm_cm.WitTy ->
+  String -> Int -> Int -> Int -> String -> Unit ! [IoError] with { Mut }
+fn lciEmitLiftTupleFields c b env elemTys basePtr baseOff cursor i fieldsPtr =
+  if i < 0 || i >= @array.len elemTys then ()
+  else
+    let fty = @array.at elemTys i
+    let lay = @wasm_cm.witLayoutOf env fty
+    let aligned = @wasm_cm.cabiAlignTo cursor lay.align
+    let _ = lciEmitLiftFromMem c b env fty basePtr (baseOff + aligned) fieldsPtr (i * 16)
+    lciEmitLiftTupleFields c b env elemTys basePtr baseOff (aligned + lay.size) (i + 1) fieldsPtr
+
+fn lciEmitOneTrampoline :
+  LciCtx -> @mir.MirWasmForeignDecl -> @wasm_cm.WitFunc -> Map String @wasm_cm.WitTypeDef ->
+  Int -> String -> Bool -> Unit ! [IoError] with { Mut }
+fn lciEmitOneTrampoline c d wf env impIdx rawRetTy isIndirect =
+  let b = c.defs
+  let pb = @mutableBuffer.new ()
+  let _ = lciFormatTkyParams d.params 0 0 false pb
+  let _ = lciWl b ("define dso_local " ++ lciTkyRetIrTy d.ret ++ " @__tky_wasm_import_" ++ @int.toString d.id ++ "(" ++ @mutableBuffer.toString pb ++ ") nounwind {")
+  let _ = lciWl b "entry:"
+  let rawArgs = @mutableArray.new ()
+  let rawPtrs = @mutableArray.new ()
+  let nestedLists = @mutableArray.new ()
+  let _ = lciEmitLowerAllParams c b env d.params wf.params 0 0 0 rawArgs rawPtrs nestedLists
+  let retArea =
+    if isIndirect then
+      let sz =
+        match wf.result with
+          | @wasm_cm.WitSomeTy rty ->
+            let s = (@wasm_cm.witLayoutOf env rty).size
+            if s < 8 then 8 else s
+          | @wasm_cm.WitNoTy -> 8
+      let ra = lciTmp c
+      let _ = lciWl b ("  " ++ ra ++ " = alloca [" ++ @int.toString sz ++ " x i8], align 8")
+      let _ = @mutableArray.push rawArgs ("ptr " ++ ra)
+      ra
+    else ""
+  let argStr = lciJoinComma (@mutableArray.toArray rawArgs) 0 (@mutableBuffer.new ())
+  let rawCall = "@__tky_cm_wit_import_" ++ @int.toString impIdx ++ "(" ++ argStr ++ ")"
+  let rawRes =
+    if rawRetTy == "void" then
+      let _ = lciWl b ("  call void " ++ rawCall)
+      ""
+    else
+      let r = lciTmp c
+      let _ = lciWl b ("  " ++ r ++ " = call " ++ rawRetTy ++ " " ++ rawCall)
+      r
+  let _ = lciEmitCleanups b (@mutableArray.toArray rawPtrs) 0 (@mutableArray.toArray nestedLists) 0
+  let _ =
+    if isIndirect then
+      match wf.result with
+        | @wasm_cm.WitNoTy -> lciWl b "  ret void"
+        | @wasm_cm.WitSomeTy rty ->
+          match rty with
+            | @wasm_cm.WitResult okOpt errOpt ->
+              let obj = lciEmitResultBox c b env d.okTag d.errTag okOpt errOpt retArea 0
+              lciWl b ("  ret ptr " ++ obj)
+            | _ ->
+              let rslot = lciTmp c
+              let _ = lciWl b ("  " ++ rslot ++ " = alloca [2 x i64], align 8")
+              let _ = lciEmitLiftFromMem c b env rty retArea 0 rslot 0
+              match d.ret with
+                | @mir.FUnit -> lciWl b "  ret void"
+                | @mir.FInt -> lciWl b ("  ret i64 " ++ lciLoadAt c b rslot 8 "i64" 8)
+                | @mir.FBool ->
+                  let v = lciLoadAt c b rslot 8 "i64" 8
+                  let bi = lciTmp c
+                  let _ = lciWl b ("  " ++ bi ++ " = icmp ne i64 " ++ v ++ ", 0")
+                  lciWl b ("  ret i1 " ++ bi)
+                | @mir.FF64 -> lciWl b ("  ret double " ++ lciLoadAt c b rslot 8 "double" 8)
+                | _ ->
+                  let pi = lciLoadAt c b rslot 8 "i32" 4
+                  let pv = lciTmp c
+                  let _ = lciWl b ("  " ++ pv ++ " = inttoptr i32 " ++ pi ++ " to ptr")
+                  lciWl b ("  ret ptr " ++ pv)
+    else
+      match d.ret with
+        | @mir.FUnit -> lciWl b "  ret void"
+        | @mir.FInt ->
+          let isSigned32 =
+            match wf.result with
+              | @wasm_cm.WitSomeTy ty ->
+                match ty with
+                  | @wasm_cm.WitS8 -> true
+                  | @wasm_cm.WitS16 -> true
+                  | @wasm_cm.WitS32 -> true
+                  | _ -> false
+              | _ -> false
+          if rawRetTy == "i64" then lciWl b ("  ret i64 " ++ rawRes)
+          else
+            let w = lciTmp c
+            let op = if isSigned32 then "sext" else "zext"
+            let _ = lciWl b ("  " ++ w ++ " = " ++ op ++ " i32 " ++ rawRes ++ " to i64")
+            lciWl b ("  ret i64 " ++ w)
+        | @mir.FBool ->
+          let bi = lciTmp c
+          let _ = lciWl b ("  " ++ bi ++ " = icmp ne i32 " ++ rawRes ++ ", 0")
+          lciWl b ("  ret i1 " ++ bi)
+        | @mir.FF64 ->
+          if rawRetTy == "float" then
+            let fd = lciTmp c
+            let _ = lciWl b ("  " ++ fd ++ " = fpext float " ++ rawRes ++ " to double")
+            lciWl b ("  ret double " ++ fd)
+          else lciWl b ("  ret double " ++ rawRes)
+        | _ ->
+          match wf.result with
+            | @wasm_cm.WitSomeTy rty ->
+              match rty with
+                | @wasm_cm.WitResult _ _ ->
+                  let isOk = lciTmp c
+                  let bOk = lciBlk c "dres_ok"
+                  let bErr = lciBlk c "dres_err"
+                  let bEnd = lciBlk c "dres_end"
+                  let obj = lciTmp c
+                  let _ = lciWl b ("  " ++ isOk ++ " = icmp eq i32 " ++ rawRes ++ ", 0")
+                  let _ = lciWl b ("  br i1 " ++ isOk ++ ", label %" ++ bOk ++ ", label %" ++ bErr)
+                  let _ = lciWl b (bOk ++ ":")
+                  let okObj = lciEmitMakeAdt c b env d.okTag @wasm_cm.WitNoTy "" 0
+                  let _ = lciWl b ("  br label %" ++ bEnd)
+                  let _ = lciWl b (bErr ++ ":")
+                  let errObj = lciEmitMakeAdt c b env d.errTag @wasm_cm.WitNoTy "" 0
+                  let _ = lciWl b ("  br label %" ++ bEnd)
+                  let _ = lciWl b (bEnd ++ ":")
+                  let _ = lciWl b ("  " ++ obj ++ " = phi ptr [ " ++ okObj ++ ", %" ++ bOk ++ " ], [ " ++ errObj ++ ", %" ++ bErr ++ " ]")
+                  lciWl b ("  ret ptr " ++ obj)
+                | _ -> raise (IoError { message = "[TKY-WASM-CM-002] unsupported direct WIT pointer return type" })
+            | @wasm_cm.WitNoTy -> raise (IoError { message = "[TKY-WASM-CM-002] missing WIT return type for pointer result" })
+  lciWl b "}\n"
+
+fn lciEmitDeclsLoop :
+  LciCtx -> Array @mir.MirWasmForeignDecl -> Int -> Array @wasm_cm.ParsedWitPkg ->
+  MutableMap String Int -> Ref -> MutableBuffer -> MutableBuffer -> Ref -> Unit ! [IoError] with { Mut }
+fn lciEmitDeclsLoop c decls i parsedWits seenImp nextImp importBuf attrBuf matched =
+  if i < 0 || i >= @array.len decls then ()
+  else
+    let d = @array.at decls i
+    let _ =
+      match @wasm_cm.findWitFunc parsedWits d.moduleName d.symbol with
+        | None -> ()
+        | Some (_, iface, wf, env) ->
+          let _ =
+            if d.isAsync || d.needsCtx then
+              raise (IoError { message = "[TKY-WASM-CM-001] async foreign wasm `" ++ d.moduleName ++ "::" ++ d.symbol ++ "` is not supported on wasm-cm" })
+            else if @wasm_cm.witFuncFlatParamCount env wf > 16 then
+              raise (IoError { message = "[TKY-WASM-CM-002] indirect WIT parameter lowering (>16 flat args) is not supported" })
+            else ()
+          let _ = @ref.set matched (@ref.get matched + 1)
+          let (rawParamStr, rawRetTy, isIndirect) = lciRawImportSig env wf
+          let key = iface.fullName ++ "\n" ++ wf.name
+          let impIdx =
+            if @mutableMap.has seenImp key then
+              @mutableMap.getOr seenImp key 0
+            else
+              let idx = @ref.get nextImp
+              let _ = @ref.set nextImp (idx + 1)
+              let _ = @mutableMap.set seenImp key idx
+              let attrTag = "#" ++ @int.toString idx
+              let _ = lciWl importBuf ("declare " ++ rawRetTy ++ " @__tky_cm_wit_import_" ++ @int.toString idx ++ "(" ++ rawParamStr ++ ") " ++ attrTag)
+              let _ = lciWl attrBuf ("attributes " ++ attrTag ++ " = { \"wasm-import-module\"=\"" ++ iface.fullName ++ "\" \"wasm-import-name\"=\"" ++ wf.name ++ "\" nounwind }")
+              idx
+          lciEmitOneTrampoline c d wf env impIdx rawRetTy isIndirect
+    lciEmitDeclsLoop c decls (i + 1) parsedWits seenImp nextImp importBuf attrBuf matched
+
+pub fn emitCmCommandImportsIr :
+  Array @mir.MirWasmForeignDecl -> Array @wasm_cm.ParsedWitPkg -> String ! [IoError] with { Mut }
+pub fn emitCmCommandImportsIr decls parsedWits =
+  if @array.len decls == 0 || @array.len parsedWits == 0 then ""
+  else
+    let c = LciCtx { defs = @mutableBuffer.new (), tmpId = @ref.new 0, blkId = @ref.new 0 }
+    let importBuf = @mutableBuffer.new ()
+    let attrBuf = @mutableBuffer.new ()
+    let matched = @ref.new 0
+    let _ = lciEmitDeclsLoop c decls 0 parsedWits (@mutableMap.new ()) (@ref.new 0) importBuf attrBuf matched
+    if @ref.get matched == 0 then ""
+    else
+      let out = @mutableBuffer.new ()
+      let _ = lciWl out "target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20\""
+      let _ = lciWl out "target triple = \"wasm32-unknown-unknown\"\n"
+      let _ = lciEmitHelpers out
+      let _ = lciW out (@mutableBuffer.toString importBuf)
+      let _ = lciWl out ""
+      let _ = lciW out (@mutableBuffer.toString c.defs)
+      let _ = lciW out (@mutableBuffer.toString attrBuf)
+      @mutableBuffer.toString out
