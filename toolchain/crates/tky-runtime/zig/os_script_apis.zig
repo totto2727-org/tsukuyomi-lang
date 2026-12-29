@@ -862,37 +862,34 @@ fn linuxWriteErrno(fd: std.os.linux.fd_t, err_code: i32) void {
     }
 }
 
-fn linuxMadviseExcludingOne(
+const AddrRange = struct {
     lo: usize,
     hi: usize,
-    ex_lo: usize,
-    ex_hi: usize,
-    ex2_lo: usize,
-    ex2_hi: usize,
-    step: u8,
-) void {
+};
+
+fn linuxAlignForwardSafe(addr: usize, page_size: usize) usize {
+    const max_aligned = std.math.maxInt(usize) - (page_size - 1);
+    const clamped = @min(addr, max_aligned);
+    return std.mem.alignForward(usize, clamped, page_size);
+}
+
+fn linuxMadviseExcluding(lo: usize, hi: usize, excludes: []const AddrRange) void {
     if (lo == 0 or hi <= lo) return;
-    if (hi <= ex_lo or lo >= ex_hi) {
-        if (step == 0) {
-            linuxMadviseExcludingOne(lo, hi, ex2_lo, ex2_hi, 0, 0, 1);
-        } else {
-            _ = std.os.linux.madvise(@ptrFromInt(lo), hi - lo, std.os.linux.MADV.DONTNEED);
-        }
+    if (excludes.len == 0) {
+        _ = std.os.linux.madvise(@ptrFromInt(lo), hi - lo, std.os.linux.MADV.DONTNEED);
         return;
     }
-    if (lo < ex_lo) {
-        if (step == 0) {
-            linuxMadviseExcludingOne(lo, ex_lo, ex2_lo, ex2_hi, 0, 0, 1);
-        } else {
-            _ = std.os.linux.madvise(@ptrFromInt(lo), ex_lo - lo, std.os.linux.MADV.DONTNEED);
-        }
+    const ex = excludes[0];
+    const rest = excludes[1..];
+    if (ex.hi <= ex.lo or hi <= ex.lo or lo >= ex.hi) {
+        linuxMadviseExcluding(lo, hi, rest);
+        return;
     }
-    if (hi > ex_hi) {
-        if (step == 0) {
-            linuxMadviseExcludingOne(ex_hi, hi, ex2_lo, ex2_hi, 0, 0, 1);
-        } else {
-            _ = std.os.linux.madvise(@ptrFromInt(ex_hi), hi - ex_hi, std.os.linux.MADV.DONTNEED);
-        }
+    if (lo < ex.lo) {
+        linuxMadviseExcluding(lo, ex.lo, rest);
+    }
+    if (hi > ex.hi) {
+        linuxMadviseExcluding(ex.hi, hi, rest);
     }
 }
 
@@ -916,6 +913,30 @@ fn linuxParseHex(s: []const u8, pos: *usize) ?usize {
     return if (saw) val else null;
 }
 
+fn linuxGetThreadPointer() usize {
+    return switch (builtin.cpu.arch) {
+        .x86_64 => switch (@sizeOf(usize)) {
+            8 => asm volatile ("movq %%fs:0, %[ret]"
+                : [ret] "=r" (-> usize),
+            ),
+            4 => asm volatile ("movl %%fs:0, %[ret]"
+                : [ret] "=r" (-> usize),
+            ),
+            else => 0,
+        },
+        .aarch64, .aarch64_be => asm volatile ("mrs %[ret], tpidr_el0"
+            : [ret] "=r" (-> usize),
+        ),
+        .riscv32, .riscv64 => asm volatile ("mv %[ret], tp"
+            : [ret] "=r" (-> usize),
+        ),
+        .x86 => asm volatile ("movl %%gs:0, %[ret]"
+            : [ret] "=r" (-> usize),
+        ),
+        else => 0,
+    };
+}
+
 fn linuxClearInheritedRss(keep_lo: usize, keep_hi: usize, page_size: usize) void {
     if (comptime !is_linux or builtin.sanitize_thread) return;
     const linux = std.os.linux;
@@ -924,7 +945,20 @@ fn linuxClearInheritedRss(keep_lo: usize, keep_hi: usize, page_size: usize) void
     const sp: usize = @intFromPtr(&stack_anchor);
     const guard: usize = 128 * 1024;
     const stack_lo = std.mem.alignBackward(usize, sp -| guard, page_size);
-    const stack_hi = std.mem.alignForward(usize, sp +| guard, page_size);
+    const stack_hi = linuxAlignForwardSafe(sp +| guard, page_size);
+
+    const tp = linuxGetThreadPointer();
+    const tls_guard: usize = 64 * 1024;
+    const tls_range: AddrRange = if (tp != 0) .{
+        .lo = std.mem.alignBackward(usize, tp -| tls_guard, page_size),
+        .hi = linuxAlignForwardSafe(tp +| tls_guard, page_size),
+    } else .{ .lo = 0, .hi = 0 };
+    const excludes = [3]AddrRange{
+        .{ .lo = stack_lo, .hi = stack_hi },
+        .{ .lo = keep_lo, .hi = keep_hi },
+        tls_range,
+    };
+    var prev_file_rw_hi: usize = 0;
 
     const maps_rc = linux.openat(linux.AT.FDCWD, "/proc/self/maps", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(maps_rc) == .SUCCESS) {
@@ -949,12 +983,14 @@ fn linuxClearInheritedRss(keep_lo: usize, keep_hi: usize, page_size: usize) void
                 start = nl + 1;
                 if (skip_line) {
                     skip_line = false;
+                    prev_file_rw_hi = 0;
                     continue;
                 }
-                linuxProcessMapsLine(line, stack_lo, stack_hi, keep_lo, keep_hi);
+                linuxProcessMapsLine(line, &excludes, &prev_file_rw_hi);
             }
             if (start == 0 and used == buf.len) {
                 skip_line = true;
+                prev_file_rw_hi = 0;
                 used = 0;
             } else if (start > 0) {
                 const rem = used - start;
@@ -976,18 +1012,35 @@ fn linuxClearInheritedRss(keep_lo: usize, keep_hi: usize, page_size: usize) void
     }
 }
 
-fn linuxProcessMapsLine(line: []const u8, stack_lo: usize, stack_hi: usize, keep_lo: usize, keep_hi: usize) void {
+fn linuxProcessMapsLine(line: []const u8, excludes: []const AddrRange, prev_file_rw_hi: *usize) void {
     var pos: usize = 0;
-    const lo = linuxParseHex(line, &pos) orelse return;
-    if (pos >= line.len or line[pos] != '-') return;
+    const lo = linuxParseHex(line, &pos) orelse {
+        prev_file_rw_hi.* = 0;
+        return;
+    };
+    if (pos >= line.len or line[pos] != '-') {
+        prev_file_rw_hi.* = 0;
+        return;
+    }
     pos += 1;
-    const hi = linuxParseHex(line, &pos) orelse return;
-    if (hi <= lo or (hi - lo) > (@as(usize, 64) << 30)) return;
-    if (pos >= line.len or line[pos] != ' ') return;
+    const hi = linuxParseHex(line, &pos) orelse {
+        prev_file_rw_hi.* = 0;
+        return;
+    };
+    if (hi <= lo or (hi - lo) > (@as(usize, 64) << 30)) {
+        prev_file_rw_hi.* = 0;
+        return;
+    }
+    if (pos >= line.len or line[pos] != ' ') {
+        prev_file_rw_hi.* = 0;
+        return;
+    }
     pos += 1;
-    if (pos + 4 > line.len) return;
+    if (pos + 4 > line.len) {
+        prev_file_rw_hi.* = 0;
+        return;
+    }
     const perms = line[pos .. pos + 4];
-    if (perms[3] != 'p' or perms[2] != '-') return;
     pos += 4;
 
     // Skip offset, dev, inode fields (3 whitespace-separated tokens).
@@ -1000,9 +1053,28 @@ fn linuxProcessMapsLine(line: []const u8, stack_lo: usize, stack_hi: usize, keep
     var end = line.len;
     while (end > pos and (line[end - 1] == '\r' or line[end - 1] == ' ' or line[end - 1] == '\t')) : (end -= 1) {}
     const path = line[pos..end];
-    if (path.len == 0 or std.mem.eql(u8, path, "[heap]")) {
-        linuxMadviseExcludingOne(lo, hi, stack_lo, stack_hi, keep_lo, keep_hi, 0);
+    if (path.len > 0) {
+        if (path[0] == '/' and perms[1] == 'w' and perms[3] == 'p') {
+            prev_file_rw_hi.* = hi;
+            return;
+        }
+        prev_file_rw_hi.* = 0;
+        if (std.mem.eql(u8, path, "[heap]") and perms[1] == 'w' and perms[2] == '-' and perms[3] == 'p') {
+            linuxMadviseExcluding(lo, hi, excludes);
+        }
+        return;
     }
+
+    const file_bss_hi = prev_file_rw_hi.*;
+    prev_file_rw_hi.* = 0;
+    if (perms[1] != 'w' or perms[2] != '-' or perms[3] != 'p') return;
+    var madv_lo = lo;
+    if (lo == file_bss_hi) {
+        const bss_keep: usize = 256 * 1024;
+        if (hi - lo <= bss_keep) return;
+        madv_lo = lo + bss_keep;
+    }
+    linuxMadviseExcluding(madv_lo, hi, excludes);
 }
 
 noinline fn linuxChildExec(
