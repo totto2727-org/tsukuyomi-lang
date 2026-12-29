@@ -20,6 +20,7 @@ pub(all) record SignRequest {
   pkgPath : String,
   trustRoots : Array String,
   revocationList : String,
+  minRevocationSeq : Int,
   sequence : Int,
   keyIds : Array String,
   pkgHashes : Array String,
@@ -65,36 +66,66 @@ pub fn runCertify opts =
   else
     @io.println ("Issued cert " ++ res.keyId ++ ": " ++ res.certPath)
 
-fn collectArtifactFilesLoop : String -> String -> Array String -> Int -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
-fn collectArtifactFilesLoop root rel entries i out =
+fn hasArtifactPathUnsafeByte : String -> Int -> Int -> Bool
+fn hasArtifactPathUnsafeByte s i n =
+  if i >= n then false
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 0 || b == 10 || b == 13 then true else hasArtifactPathUnsafeByte s (i + 1) n
+
+fn collectArtifactFilesLoop : String -> String -> Array String -> Int -> Int -> Ref -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn collectArtifactFilesLoop root rel entries i depth totalBytes out =
   if i < 0 || i >= @array.len entries then ()
+  else if depth > 32 then raise (IoError { message = "artifact directory exceeds maximum nesting depth (32)" })
   else
     let nm = @array.at entries i
     let full = if @str.len rel == 0 then @cli_driver_util.joinPath root nm else @cli_driver_util.joinPath3 root rel nm
     let nextRel = if @str.len rel == 0 then nm else @cli_driver_util.joinPath rel nm
+    let _ = if hasArtifactPathUnsafeByte nextRel 0 (@str.len nextRel) then raise (IoError { message = "unsafe control byte in artifact relative path: " ++ nextRel }) else ()
+    let st = @fs.lstat full
+    let kind = @array.getOr st 1 0
     let _ =
-      if @fs.isDir full then
-        collectArtifactFilesLoop root nextRel (@fs.listDir full) 0 out
-      else
+      if kind == 3 then
+        raise (IoError { message = "refusing symlink inside artifact directory: " ++ full })
+      else if kind == 2 then
+        collectArtifactFilesLoop root nextRel (@fs.listDir full) 0 (depth + 1) totalBytes out
+      else if kind == 1 then
+        let sz = @array.getOr st 2 0
+        let _ = if @mutableArray.len out >= 4096 then raise (IoError { message = "artifact directory exceeds maximum file count (4096)" }) else ()
+        let _ = if sz > 67108864 then raise (IoError { message = "artifact file exceeds 64 MiB limit: " ++ full }) else ()
+        let nextTotal = @ref.get totalBytes + sz
+        let _ = if nextTotal > 268435456 then raise (IoError { message = "artifact directory exceeds 256 MiB total size limit" }) else ()
+        let _ = @ref.set totalBytes nextTotal
         let content = @fs.readFile full
         let digest = @app_cli.sha256Hex content
-        @mutableArray.push out (digest ++ "  " ++ nextRel)
-    collectArtifactFilesLoop root rel entries (i + 1) out
+        @mutableArray.push out (digest ++ " " ++ @int.toString (@str.len nextRel) ++ ":" ++ nextRel)
+      else
+        raise (IoError { message = "refusing non-regular entry inside artifact directory: " ++ full })
+    collectArtifactFilesLoop root rel entries (i + 1) depth totalBytes out
 
 fn computeArtifactDigestAndSize : String -> (String, Int, String) ! [IoError] with { Fs, Mut }
 fn computeArtifactDigestAndSize path =
-  if @fs.isDir path then
+  let _ = @cli_driver_util.requireLinkFree "artifact path" path
+  let st = @fs.lstat path
+  let kindCode = @array.getOr st 1 0
+  if kindCode == 2 then
     let entries = @mutableArray.new ()
-    let _ = collectArtifactFilesLoop path "" (@fs.listDir path) 0 entries
+    let totalBytes = @ref.new 0
+    let _ = collectArtifactFilesLoop path "" (@fs.listDir path) 0 0 totalBytes entries
     let sorted = @cli_driver_util.sortStringsAsc (@mutableArray.toArray entries)
     let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf "tky-artifact-dir-v2\n"
     let _ = @cli_driver_util.joinListLoop sorted 0 (@array.len sorted) "\n" buf
     let manifest = @mutableBuffer.toString buf
     (@app_cli.sha256Hex manifest, @str.len manifest, "bundle-dir")
-  else
+  else if kindCode == 1 then
+    let sz = @array.getOr st 2 0
+    let _ = if sz > 67108864 then raise (IoError { message = "artifact file exceeds 64 MiB limit: " ++ path }) else ()
     let raw = @fs.readFile path
     let kind = if @str.endsWith path ".wasm" then "wasm" else if @str.endsWith path ".dmg" then "dmg" else if @str.endsWith path ".tar.gz" then "tarball" else if @str.endsWith path ".zip" then "zip" else "binary"
     (@app_cli.sha256Hex raw, @str.len raw, kind)
+  else
+    raise (IoError { message = "artifact path must be a link-free regular file or directory: " ++ path })
 
 fn resolveArtifactMeta : SignRequest -> String -> (String, String, String) ! [IoError] with { Fs }
 fn resolveArtifactMeta opts targetPath =
@@ -156,15 +187,32 @@ pub fn runSignArtifact opts =
 
 pub fn readRevocations : String -> String ! [IoError] with { Fs }
 pub fn readRevocations path =
-  if @fs.exists path then @fs.readFile path
-  else raise (IoError { message = "revocation list not found: " ++ path })
+  if @cli_driver_util.isRegularLinkFree path then @fs.readFile path
+  else raise (IoError { message = "revocation list missing, symlinked, or non-regular: " ++ path })
+
+fn resolveInlineOrFile : String -> Int -> String -> String ! [IoError] with { Fs }
+fn resolveInlineOrFile raw expectedBytes label =
+  let trimmed = @str.trim raw
+  if @str.startsWith trimmed "file:" then
+    let path = @str.sliceClamped trimmed 5 (@str.len trimmed)
+    if not (@cli_driver_util.isRegularLinkFree path) then
+      raise (IoError { message = "unsafe or missing " ++ label ++ " file: " ++ path })
+    else @str.trim (@fs.readFile path)
+  else
+    let (okB64, dec, _err) = @app_cli.base64DecodeStrict trimmed
+    if okB64 && @str.len dec == expectedBytes then
+      trimmed
+    else if @cli_driver_util.isRegularLinkFree trimmed then
+      @str.trim (@fs.readFile trimmed)
+    else
+      raise (IoError { message = "invalid inline " ++ label ++ " (expected " ++ @int.toString expectedBytes ++ "-byte canonical base64 or regular file via file:<path>)" })
 
 fn loadTrustRootsLoop : Array String -> Int -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
 fn loadTrustRootsLoop raw i out =
   if i < 0 || i >= @array.len raw then ()
   else
     let r = @array.at raw i
-    let val = if @fs.exists r then @str.trim (@fs.readFile r) else @str.trim r
+    let val = resolveInlineOrFile r 32 "trust root"
     let _ = if @str.len val > 0 then @mutableArray.push out val else ()
     loadTrustRootsLoop raw (i + 1) out
 
@@ -179,6 +227,10 @@ pub fn runVerify opts =
         | @app_cli.TrustStoreOk s -> s
         | @app_cli.TrustStoreErr msg -> raise (IoError { message = msg })
     else store0
+  let _ =
+    if opts.minRevocationSeq > 0 && store.revocationSequence < opts.minRevocationSeq then
+      raise (IoError { message = "revocation list sequence " ++ @int.toString store.revocationSequence ++ " is below required --min-revocation-seq " ++ @int.toString opts.minRevocationSeq })
+    else ()
   let isDetached =
     @str.len opts.sigPath > 0
       || (@str.len opts.pkgPath == 0 && @str.len opts.artifactPath > 0 && @fs.exists opts.artifactPath && not (@str.endsWith opts.artifactPath ".tkypkg"))
@@ -186,11 +238,11 @@ pub fn runVerify opts =
     let artPath = if @str.len opts.artifactPath > 0 then opts.artifactPath else raise (IoError { message = "sign verify requires <path> or --package <file>" })
     let sigFile = if @str.len opts.sigPath > 0 then opts.sigPath else artPath ++ ".tkysig"
     if not (@fs.exists artPath) then raise (IoError { message = "artifact not found: " ++ artPath })
-    else if not (@fs.exists sigFile) then raise (IoError { message = "signature file not found: " ++ sigFile })
+    else if not (@cli_driver_util.isRegularLinkFree sigFile) then raise (IoError { message = "signature file missing, symlinked, or non-regular: " ++ sigFile })
     else
-      let (digest, _, _) = computeArtifactDigestAndSize artPath
+      let (digest, sz, kind) = computeArtifactDigestAndSize artPath
       let sigJson = @fs.readFile sigFile
-      let res = @app_cli.verifySignedArtifact store sigJson opts.appId digest (@clock.nowMs () / 1000)
+      let res = @app_cli.verifySignedArtifactWithMeta store sigJson opts.appId digest kind sz (@clock.nowMs () / 1000)
       if not res.ok then raise (IoError { message = res.message })
       else if opts.outputJson then
         @io.println (@json.stringify (@json.JObj [("ok", @json.JBool true), ("mode", @json.JStr "artifact"), ("app_id", @json.JStr res.appId), ("key_id", @json.JStr res.keyId)]))
@@ -198,7 +250,11 @@ pub fn runVerify opts =
         @io.println ("Verified artifact " ++ res.appId ++ " (key=" ++ res.keyId ++ ")")
   else
     let pkgSrc = if @str.len opts.pkgPath > 0 then opts.pkgPath else opts.artifactPath
-    let pkgJson = if @fs.exists pkgSrc then @fs.readFile pkgSrc else pkgSrc
+    let pkgJson =
+      if @fs.exists pkgSrc then
+        let _ = if not (@cli_driver_util.isRegularLinkFree pkgSrc) then raise (IoError { message = "package file symlinked or non-regular: " ++ pkgSrc }) else ()
+        @fs.readFile pkgSrc
+      else pkgSrc
     let res = @app_cli.verifySignedPackage store pkgJson opts.appId (@clock.nowMs () / 1000)
     if not res.ok then raise (IoError { message = res.message })
     else if opts.outputJson then
@@ -224,7 +280,7 @@ pub fn runRevoke opts =
   else
     @io.println ("Revocation list seq=" ++ @int.toString res.sequence ++ ": " ++ res.listPath)
 
-pub fn runOta : SignRequest -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock }
+pub fn runOta : SignRequest -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, Mut }
 pub fn runOta opts =
   match opts.sub with
     | "generate" ->
@@ -250,10 +306,32 @@ pub fn runOta opts =
       else
         @io.println ("Generated OTA manifest: " ++ res.manifestPath)
     | "verify" ->
-      let manifestBytes = if @fs.exists opts.manifestPath then @fs.readFile opts.manifestPath else opts.manifestPath
-      let sigB64 = if @fs.exists opts.sigPath then @str.trim (@fs.readFile opts.sigPath) else @str.trim opts.sigPath
-      let pubKey = if @fs.exists opts.pubKey then @str.trim (@fs.readFile opts.pubKey) else @str.trim opts.pubKey
-      let (ok, msg) = @app_cli.verifyUpdateManifest manifestBytes sigB64 pubKey
+      let manifestBytes =
+        if @fs.exists opts.manifestPath then
+          let _ = if not (@cli_driver_util.isRegularLinkFree opts.manifestPath) then raise (IoError { message = "OTA manifest symlinked or non-regular: " ++ opts.manifestPath }) else ()
+          @fs.readFile opts.manifestPath
+        else opts.manifestPath
+      let sigB64 = resolveInlineOrFile opts.sigPath 64 "signature"
+      let (ok, msg) =
+        if @array.len opts.trustRoots > 0 && @str.len opts.certPath > 0 then
+          let _ = if not (@cli_driver_util.isRegularLinkFree opts.certPath) then raise (IoError { message = "OTA certificate missing, symlinked, or non-regular: " ++ opts.certPath }) else ()
+          let rootVec = @mutableArray.new ()
+          let _ = loadTrustRootsLoop opts.trustRoots 0 rootVec
+          let store0 = @app_cli.newTrustStore (@mutableArray.toArray rootVec)
+          let store =
+            if @str.len opts.revocationList > 0 then
+              match @app_cli.applyRevocationList store0 (readRevocations opts.revocationList) with
+                | @app_cli.TrustStoreOk s -> s
+                | @app_cli.TrustStoreErr m -> raise (IoError { message = m })
+            else store0
+          let _ =
+            if opts.minRevocationSeq > 0 && store.revocationSequence < opts.minRevocationSeq then
+              raise (IoError { message = "revocation list sequence below required --min-revocation-seq" })
+            else ()
+          @app_cli.verifyUpdateManifestWithTrustStore store (@fs.readFile opts.certPath) opts.appId manifestBytes sigB64 (@clock.nowMs () / 1000)
+        else
+          let pubKey = resolveInlineOrFile opts.pubKey 32 "public key"
+          @app_cli.verifyUpdateManifest manifestBytes sigB64 pubKey
       if not ok then raise (IoError { message = msg })
       else if opts.outputJson then
         @io.println (@json.stringify (@json.JObj [("ok", @json.JBool true), ("message", @json.JStr msg)]))

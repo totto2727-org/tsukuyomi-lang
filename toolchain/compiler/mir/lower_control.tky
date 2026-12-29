@@ -1,11 +1,13 @@
 -- One-shot continuation, algebraic effect handle, catch, and Maranget match cascade MIR lowering.
 -- Extracted from compiler/mir/lower.tky.
 
-fn findFirstHandledCapArg : FnState -> MutableMap String Int -> Array @syntax.Expr -> Int -> Int -> Int with { Mut }
-fn findFirstHandledCapArg st handledCaps args i n =
-  if i < 0 || i >= n || i >= @array.len args then -1
-  else if @mir_type.exprUsesHandledCap st.pkgId st.imports handledCaps (@array.at args i) then i
-  else findFirstHandledCapArg st handledCaps args (i + 1) n
+fn hoistOneShot : FnState -> MutableMap String Int -> @syntax.Expr -> @syntax.Span -> Int -> String -> String -> Int -> String -> Int ! [IoError] with { Mut }
+fn hoistOneShot st handledCaps expr sp kLocal envVar outerEnv reLayer msg =
+  let tname = "#k_sub_" ++ @int.toString (@ref.inc st.ctx.nextCpsVar)
+  match @mir_lower_ext.hoistFirstHandledSubexpr st.pkgId st.imports handledCaps expr tname sp with
+    | Some (subE, rebuilt) ->
+      lowerStmtsOneShot st handledCaps [@syntax.StmtLet (@syntax.PatVar tname sp) subE, @syntax.StmtExpr rebuilt] 0 2 kLocal envVar outerEnv reLayer
+    | None -> raise (IoError { message = msg })
 
 fn buildOneShotGuardClosure : FnState -> Int -> Int ! [IoError] with { Mut }
 fn buildOneShotGuardClosure st kLocal =
@@ -35,11 +37,11 @@ fn buildOneShotGuardClosure st kLocal =
   let innerK = allocLocal cSt
   let _ = emit cSt (MAssignCopy innerK (PCapture 1))
   let curVal = allocLocal cSt
-  let _ = emit cSt (MCallBuiltin curVal "ref.get" [refCap] "")
-  let zeroC = allocLocal cSt
-  let _ = emit cSt (MConstInt zeroC 0)
+  let _ = emit cSt (MCallBuiltin curVal "ref.inc" [refCap] "")
+  let oneC = allocLocal cSt
+  let _ = emit cSt (MConstInt oneC 1)
   let alreadyUsed = allocLocal cSt
-  let _ = emit cSt (MBinary alreadyUsed @syntax.OpNeq curVal zeroC)
+  let _ = emit cSt (MBinary alreadyUsed @syntax.OpGt curVal oneC)
   let thenSub = subState cSt (@mutableArray.new ()) (@mutableMap.new ()) (@mutableMap.new ())
   let msgL = allocLocal thenSub
   let _ = emit thenSub (MConstStr msgL "fatal: one-shot continuation resumed more than once")
@@ -52,10 +54,6 @@ fn buildOneShotGuardClosure st kLocal =
   let tv = allocLocal thenSub
   let _ = emit thenSub (MConstUnit tv)
   let elseSub = subState cSt (@mutableArray.new ()) (@mutableMap.new ()) (@mutableMap.new ())
-  let oneC = allocLocal elseSub
-  let _ = emit elseSub (MConstInt oneC 1)
-  let setDst = allocLocal elseSub
-  let _ = emit elseSub (MCallBuiltin setDst "ref.set" [refCap, oneC] "")
   let ev = allocLocal elseSub
   let _ = emit elseSub (MCallClosure ev innerK [argL] "")
   let resL = allocLocal cSt
@@ -73,20 +71,32 @@ fn buildOneShotGuardClosure st kLocal =
   let _ = emit st (MMakeClosure d csym [consumedRef, kLocal])
   d
 
-fn buildOneShotRestClosure : FnState -> MutableMap String Int -> @syntax.Pattern -> Array @syntax.Stmt -> Int -> Int ! [IoError] with { Mut }
-fn buildOneShotRestClosure st handledCaps pat restStmts outerK =
+fn buildOneShotRestClosure : FnState -> MutableMap String Int -> @syntax.Pattern -> Array @syntax.Stmt -> Int -> Int -> Int ! [IoError] with { Mut }
+fn buildOneShotRestClosure st handledCaps pat restStmts outerK reLayer =
   let bound = @mutableMap.new ()
   let _ = @mir_type.addBoundPat pat bound
   let seen = @mutableMap.new ()
   let freeVec = @mutableArray.new ()
   let _ = @mir_type.collectFreeStmts restStmts 0 (@array.len restStmts) bound (placeMapKeysSet st.vars) seen freeVec
-  let (cSt, capLocals, argLocal, innerK) = beginRestClosure st freeVec outerK
-  let _ = bindLetPattern cSt pat argLocal @mir_type.MtUnknown
-  let ret = lowerStmtsOneShot cSt handledCaps restStmts 0 (@array.len restStmts) innerK ""
+  let (cSt, capLocals, argLocal, innerK, layCap) = beginRestClosure st freeVec outerK reLayer
+  let innerSt = subState cSt (@mutableArray.new ()) cSt.vars cSt.varTys
+  let _ = bindLetPattern innerSt pat argLocal @mir_type.MtUnknown
+  let reEnv = if layCap >= 0 then "env_" ++ @int.toString (@ref.inc st.ctx.nextEnvId) else ""
+  let ret = lowerStmtsOneShot innerSt handledCaps restStmts 0 (@array.len restStmts) innerK reEnv "" layCap
+  let _ =
+    if layCap >= 0 then emit cSt (MWithLayerEnv reEnv "" layCap (@mutableArray.toArray innerSt.stmts))
+    else emitAllStmts cSt (@mutableArray.toArray innerSt.stmts) 0
   finishRestClosure st cSt capLocals ret
 
-fn beginRestClosure : FnState -> MutableArray String -> Int -> (FnState, MutableArray Int, Int, Int) with { Mut }
-fn beginRestClosure st freeVec outerK =
+fn emitAllStmts : FnState -> Array MirStmt -> Int -> Unit with { Mut }
+fn emitAllStmts st xs i =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = emit st (@array.at xs i)
+    emitAllStmts st xs (i + 1)
+
+fn beginRestClosure : FnState -> MutableArray String -> Int -> Int -> (FnState, MutableArray Int, Int, Int, Int) with { Mut }
+fn beginRestClosure st freeVec outerK reLayer =
   let freeNames = @mutableArray.toArray freeVec
   let capLocals = @mutableArray.new ()
   let clVars = @mutableMap.new ()
@@ -94,6 +104,12 @@ fn beginRestClosure st freeVec outerK =
   let _ = buildCaptures st freeNames 0 (@array.len freeNames) capLocals clVars clTys
   let kCapIdx = @mutableArray.len capLocals
   let _ = @mutableArray.push capLocals outerK
+  let layCapIdx =
+    if reLayer >= 0 then
+      let idx = @mutableArray.len capLocals
+      let _ = @mutableArray.push capLocals reLayer
+      idx
+    else -1
   let cSt = FnState {
     ctx = st.ctx,
     pkgId = st.pkgId,
@@ -112,7 +128,13 @@ fn beginRestClosure st freeVec outerK =
   let _ = emit cSt (MAssignCopy argLocal (PParam 0))
   let innerK = allocLocal cSt
   let _ = emit cSt (MAssignCopy innerK (PCapture kCapIdx))
-  (cSt, capLocals, argLocal, innerK)
+  let layLocal =
+    if layCapIdx >= 0 then
+      let l = allocLocal cSt
+      let _ = emit cSt (MAssignCopy l (PCapture layCapIdx))
+      l
+    else -1
+  (cSt, capLocals, argLocal, innerK, layLocal)
 
 fn finishRestClosure : FnState -> FnState -> MutableArray Int -> Int -> Int with { Mut }
 fn finishRestClosure st cSt capLocals ret =
@@ -130,25 +152,25 @@ fn finishRestClosure st cSt capLocals ret =
   let _ = emit st (MMakeClosure d csym (@mutableArray.toArray capLocals))
   d
 
-fn lowerStmtsOneShot : FnState -> MutableMap String Int -> Array @syntax.Stmt -> Int -> Int -> Int -> String -> Int ! [IoError] with { Mut }
-fn lowerStmtsOneShot st handledCaps stmts i n kLocal envVar =
+fn lowerStmtsOneShot : FnState -> MutableMap String Int -> Array @syntax.Stmt -> Int -> Int -> Int -> String -> String -> Int -> Int ! [IoError] with { Mut }
+fn lowerStmtsOneShot st handledCaps stmts i n kLocal envVar outerEnv reLayer =
   if i < 0 || i >= n || i >= @array.len stmts then
     let u = allocLocal st
     let _ = emit st (MConstUnit u)
     let d = allocLocal st
-    let _ = emit st (MCallClosure d kLocal [u] envVar)
+    let _ = emit st (MCallClosure d kLocal [u] outerEnv)
     d
   else
     let s = @array.at stmts i
     let isLast = i + 1 == n
     if isLast then
       match s with
-        | @syntax.StmtExpr e -> lowerExprOneShot st handledCaps e kLocal envVar
+        | @syntax.StmtExpr e -> lowerExprOneShot st handledCaps e kLocal envVar outerEnv reLayer
         | @syntax.StmtLet pat rhs ->
           if @mir_type.exprUsesHandledCap st.pkgId st.imports handledCaps rhs then
             let rest = [@syntax.StmtExpr (@syntax.EUnit (@mir_type.dummySpan ()))]
-            let kNext = buildOneShotRestClosure st handledCaps pat rest kLocal
-            lowerExprOneShot st handledCaps rhs kNext envVar
+            let kNext = buildOneShotRestClosure st handledCaps pat rest kLocal reLayer
+            lowerExprOneShot st handledCaps rhs kNext envVar outerEnv reLayer
           else
             let rhsTy = @mir_type.inferExprType (inferEnvOf st) rhs
             let r = lowerExpr st rhs envVar
@@ -156,153 +178,129 @@ fn lowerStmtsOneShot st handledCaps stmts i n kLocal envVar =
             let u = allocLocal st
             let _ = emit st (MConstUnit u)
             let d = allocLocal st
-            let _ = emit st (MCallClosure d kLocal [u] envVar)
+            let _ = emit st (MCallClosure d kLocal [u] outerEnv)
             d
     else
       match s with
         | @syntax.StmtLet pat rhs ->
           if @mir_type.exprUsesHandledCap st.pkgId st.imports handledCaps rhs then
             let rest = @mir_facts.sliceStmts stmts (i + 1) n (@mutableArray.new ())
-            let kNext = buildOneShotRestClosure st handledCaps pat rest kLocal
-            lowerExprOneShot st handledCaps rhs kNext envVar
+            let kNext = buildOneShotRestClosure st handledCaps pat rest kLocal reLayer
+            lowerExprOneShot st handledCaps rhs kNext envVar outerEnv reLayer
           else
             let rhsTy = @mir_type.inferExprType (inferEnvOf st) rhs
             let r = lowerExpr st rhs envVar
             let _ = bindLetPattern st pat r rhsTy
-            lowerStmtsOneShot st handledCaps stmts (i + 1) n kLocal envVar
+            lowerStmtsOneShot st handledCaps stmts (i + 1) n kLocal envVar outerEnv reLayer
         | @syntax.StmtExpr e ->
           if @mir_type.exprUsesHandledCap st.pkgId st.imports handledCaps e then
             let rest = @mir_facts.sliceStmts stmts (i + 1) n (@mutableArray.new ())
-            let kNext = buildOneShotRestClosure st handledCaps (@syntax.PatWild (@mir_type.dummySpan ())) rest kLocal
-            lowerExprOneShot st handledCaps e kNext envVar
+            let kNext = buildOneShotRestClosure st handledCaps (@syntax.PatWild (@mir_type.dummySpan ())) rest kLocal reLayer
+            lowerExprOneShot st handledCaps e kNext envVar outerEnv reLayer
           else
             let _ = lowerExpr st e envVar
-            lowerStmtsOneShot st handledCaps stmts (i + 1) n kLocal envVar
+            lowerStmtsOneShot st handledCaps stmts (i + 1) n kLocal envVar outerEnv reLayer
 
-fn lowerExprOneShot : FnState -> MutableMap String Int -> @syntax.Expr -> Int -> String -> Int ! [IoError] with { Mut }
-fn lowerExprOneShot st handledCaps expr kLocal envVar =
+fn lowerExprOneShot : FnState -> MutableMap String Int -> @syntax.Expr -> Int -> String -> String -> Int -> Int ! [IoError] with { Mut }
+fn lowerExprOneShot st handledCaps expr kLocal envVar outerEnv reLayer =
   if not (@mir_type.exprUsesHandledCap st.pkgId st.imports handledCaps expr) then
     let v = lowerExpr st expr envVar
     let d = allocLocal st
-    let _ = emit st (MCallClosure d kLocal [v] envVar)
+    let _ = emit st (MCallClosure d kLocal [v] outerEnv)
     d
   else
     match expr with
       | @syntax.EBlock stmts _ ->
         let sub = subState st st.stmts (clonePlaceMap st.vars) (@mir_type.cloneTypeMap st.varTys)
-        lowerStmtsOneShot sub handledCaps stmts 0 (@array.len stmts) kLocal envVar
+        lowerStmtsOneShot sub handledCaps stmts 0 (@array.len stmts) kLocal envVar outerEnv reLayer
       | @syntax.EIf cond thenE elseE sp ->
         if @mir_type.exprUsesHandledCap st.pkgId st.imports handledCaps cond then
-          let cid = @ref.inc st.ctx.nextCpsVar
-          let cname = "__k_cond_" ++ @int.toString cid
-          let stmts = [
-            @syntax.StmtLet (@syntax.PatVar cname sp) cond,
-            @syntax.StmtExpr (@syntax.EIf (@syntax.EVar (@syntax.QName { alias = "", name = cname, span = sp })) thenE elseE sp)
-          ]
-          lowerStmtsOneShot st handledCaps stmts 0 2 kLocal envVar
+          hoistOneShot st handledCaps expr sp kLocal envVar outerEnv reLayer "unsupported condition expression"
         else
           let c = lowerExpr st cond envVar
           let savedVars = clonePlaceMap st.vars
           let savedTys = @mir_type.cloneTypeMap st.varTys
           let thenSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (@mir_type.cloneTypeMap savedTys)
           let _ = emitBranchCov thenSub sp true
-          let tv = lowerExprOneShot thenSub handledCaps thenE kLocal envVar
+          let tv = lowerExprOneShot thenSub handledCaps thenE kLocal envVar outerEnv reLayer
           let elseSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (@mir_type.cloneTypeMap savedTys)
           let _ = emitBranchCov elseSub sp false
-          let ev = lowerExprOneShot elseSub handledCaps elseE kLocal envVar
+          let ev = lowerExprOneShot elseSub handledCaps elseE kLocal envVar outerEnv reLayer
           let d = allocLocal st
           let _ = emit st (MIf c (@mutableArray.toArray thenSub.stmts) (@mutableArray.toArray elseSub.stmts) d tv ev)
           d
       | @syntax.ECatch inner arms sp ->
-        lowerCatchOneShot st handledCaps inner arms sp kLocal envVar
+        lowerCatchOneShot st handledCaps inner arms sp kLocal envVar outerEnv reLayer
       | @syntax.EMatch scrut arms sp ->
         if @mir_type.exprUsesHandledCap st.pkgId st.imports handledCaps scrut then
-          let cid = @ref.inc st.ctx.nextCpsVar
-          let sname = "__k_scrut_" ++ @int.toString cid
-          let stmts = [
-            @syntax.StmtLet (@syntax.PatVar sname sp) scrut,
-            @syntax.StmtExpr (@syntax.EMatch (@syntax.EVar (@syntax.QName { alias = "", name = sname, span = sp })) arms sp)
-          ]
-          lowerStmtsOneShot st handledCaps stmts 0 2 kLocal envVar
+          hoistOneShot st handledCaps expr sp kLocal envVar outerEnv reLayer "unsupported scrutinee expression"
         else if @mir_type.matchNeedsCascade arms 0 (@array.len arms) then
           let scrutTy = @mir_type.inferExprType (inferEnvOf st) scrut
           let sl = ensureBoxedSimd st (lowerExpr st scrut envVar)
-          lowerCascadeOneShot st handledCaps sl scrutTy sp arms 0 (@array.len arms) kLocal envVar false
+          lowerCascadeOneShot st handledCaps sl scrutTy sp arms 0 (@array.len arms) kLocal envVar outerEnv reLayer false
         else
           let scrutTy = @mir_type.inferExprType (inferEnvOf st) scrut
           let sl = lowerExpr st scrut envVar
-          let mirArms = lowerMatchArmsOneShot st handledCaps scrutTy sp arms 0 (@array.len arms) kLocal envVar (@mutableArray.new ())
+          let mirArms = lowerMatchArmsOneShot st handledCaps scrutTy sp arms 0 (@array.len arms) kLocal envVar outerEnv reLayer (@mutableArray.new ())
           let d = allocLocal st
           let _ = emit st (MMatch sl mirArms d)
           d
       | @syntax.EBinary op lhs rhs sp ->
-        if @mir_type.exprUsesHandledCap st.pkgId st.imports handledCaps lhs then
-          let cid = @ref.inc st.ctx.nextCpsVar
-          let lname = "__k_l_" ++ @int.toString cid
-          let stmts = [
-            @syntax.StmtLet (@syntax.PatVar lname sp) lhs,
-            @syntax.StmtExpr (@syntax.EBinary op (@syntax.EVar (@syntax.QName { alias = "", name = lname, span = sp })) rhs sp)
-          ]
-          lowerStmtsOneShot st handledCaps stmts 0 2 kLocal envVar
+        match op with
+          | @syntax.OpAnd -> lowerExprOneShot st handledCaps (@syntax.EIf lhs rhs (@syntax.EBool false sp) sp) kLocal envVar outerEnv reLayer
+          | @syntax.OpOr -> lowerExprOneShot st handledCaps (@syntax.EIf lhs (@syntax.EBool true sp) rhs sp) kLocal envVar outerEnv reLayer
+          | _ -> hoistOneShot st handledCaps expr sp kLocal envVar outerEnv reLayer "unsupported binary expression containing handled capability operation"
+      | @syntax.EAnn inner _ _ ->
+        lowerExprOneShot st handledCaps inner kLocal envVar outerEnv reLayer
+      | @syntax.EHandle body opArms hasRet retVar retBody _ ->
+        if @mir_lower_ext.handleUsesOuterHandledCap st.ctx.ws st.pkgId st.imports handledCaps body opArms hasRet retBody then
+          raise (IoError { message = "nested handle invoking an outer handled capability is unsupported in one-shot CPS lowering" })
         else
-          if @mir_type.exprUsesHandledCap st.pkgId st.imports handledCaps rhs then
-            let cid = @ref.inc st.ctx.nextCpsVar
-            let rname = "__k_r_" ++ @int.toString cid
-            let stmts = [
-              @syntax.StmtLet (@syntax.PatVar rname sp) rhs,
-              @syntax.StmtExpr (@syntax.EBinary op lhs (@syntax.EVar (@syntax.QName { alias = "", name = rname, span = sp })) sp)
-            ]
-            lowerStmtsOneShot st handledCaps stmts 0 2 kLocal envVar
-          else
-            let v = lowerExpr st expr envVar
-            let d = allocLocal st
-            let _ = emit st (MCallClosure d kLocal [v] envVar)
-            d
+          let v = lowerHandle st body opArms hasRet retVar retBody envVar
+          let d = allocLocal st
+          let _ = emit st (MCallClosure d kLocal [v] outerEnv)
+          d
       | @syntax.EApp callee args sp ->
-        let hIdx = findFirstHandledCapArg st handledCaps args 0 (@array.len args)
-        if hIdx >= 0 && hIdx < @array.len args then
-          let cid = @ref.inc st.ctx.nextCpsVar
-          let aname = "__k_arg_" ++ @int.toString cid
-          let newArgs = @mir_facts.replaceExprAt args hIdx (@syntax.EVar (@syntax.QName { alias = "", name = aname, span = sp })) 0 (@array.len args) (@mutableArray.new ())
-          let stmts = [
-            @syntax.StmtLet (@syntax.PatVar aname sp) (@array.at args hIdx),
-            @syntax.StmtExpr (@syntax.EApp callee newArgs sp)
-          ]
-          lowerStmtsOneShot st handledCaps stmts 0 2 kLocal envVar
-        else
-          match callee with
-            | @syntax.ECapOp cap op _ ->
-              let (pid, tname) = @mir_type.resolveTargetWithPrelude st.ctx.ws st.pkgId st.imports cap
-              if pid >= 0 && @mutableMap.has handledCaps (@int.toString pid ++ ":" ++ tname) then
+        match @mir_lower_ext.unwrapAnnExpr callee with
+          | @syntax.ECapOp cap op _ ->
+            let (pid, tname) = @mir_type.resolveTargetWithPrelude st.ctx.ws st.pkgId st.imports cap
+            let isHandled = pid >= 0 && @mutableMap.has handledCaps (@int.toString pid ++ ":" ++ tname)
+            if @mir_type.exprUsesHandledCap st.pkgId st.imports handledCaps expr && not isHandled then
+              hoistOneShot st handledCaps expr sp kLocal envVar outerEnv reLayer "unsupported cap op argument expression"
+            else if isHandled then
+              let argHasCap =
+                match @mir_lower_ext.hoistFirstHandledSubexpr st.pkgId st.imports handledCaps expr "#k_chk" sp with
+                  | Some _ -> true
+                  | None -> false
+              if argHasCap then
+                hoistOneShot st handledCaps expr sp kLocal envVar outerEnv reLayer "unsupported cap op argument expression"
+              else
                 let pkg = @mir_type.requireLowerPkg st.ctx.ws pid
                 let cinfo = @map.getOr pkg.caps tname (@mir_type.dummyCap ())
-                let opIdx = @map.getOr cinfo.opIndex op 0
                 let opFn = allocLocal st
-                let _ = emit st (MCapGetOp opFn cinfo.capSlot opIdx envVar)
+                let _ = emit st (MCapGetOp opFn cinfo.capSlot (@map.getOr cinfo.opIndex op 0) envVar)
                 let argLocals = lowerExprList st args 0 (@array.len args) envVar (@mutableArray.new ())
                 let guardedK = buildOneShotGuardClosure st kLocal
-                let fullArgs = @mir_facts.appendInt argLocals guardedK
                 let d = allocLocal st
-                let _ = emit st (MCallClosure d opFn fullArgs envVar)
+                let _ = emit st (MCallClosure d opFn (@mir_facts.appendInt argLocals guardedK) outerEnv)
                 d
-              else
-                let v = lowerApp st callee args sp envVar
-                let d = allocLocal st
-                let _ = emit st (MCallClosure d kLocal [v] envVar)
-                d
-            | _ ->
+            else
               let v = lowerApp st callee args sp envVar
               let d = allocLocal st
-              let _ = emit st (MCallClosure d kLocal [v] envVar)
+              let _ = emit st (MCallClosure d kLocal [v] outerEnv)
               d
-      | _ ->
-        let v = lowerExpr st expr envVar
-        let d = allocLocal st
-        let _ = emit st (MCallClosure d kLocal [v] envVar)
-        d
+          | _ ->
+            match @mir_lower_ext.hoistFirstHandledSubexpr st.pkgId st.imports handledCaps expr "#k_chk" sp with
+              | Some _ -> hoistOneShot st handledCaps expr sp kLocal envVar outerEnv reLayer "unsupported callee expression containing handled capability operation"
+              | None ->
+                let v = lowerApp st callee args sp envVar
+                let d = allocLocal st
+                let _ = emit st (MCallClosure d kLocal [v] outerEnv)
+                d
+      | _ -> hoistOneShot st handledCaps expr (@mir_type.reqExprSpan expr) kLocal envVar outerEnv reLayer "unsupported expression form containing handled capability operation"
 
-fn lowerMatchArmsOneShot : FnState -> MutableMap String Int -> @mir_type.MirType -> @syntax.Span -> Array @syntax.MatchArm -> Int -> Int -> Int -> String -> MutableArray MirMatchArm -> Array MirMatchArm ! [IoError] with { Mut }
-fn lowerMatchArmsOneShot st handledCaps scrutTy matchSp arms i n kLocal envVar acc =
+fn lowerMatchArmsOneShot : FnState -> MutableMap String Int -> @mir_type.MirType -> @syntax.Span -> Array @syntax.MatchArm -> Int -> Int -> Int -> String -> String -> Int -> MutableArray MirMatchArm -> Array MirMatchArm ! [IoError] with { Mut }
+fn lowerMatchArmsOneShot st handledCaps scrutTy matchSp arms i n kLocal envVar outerEnv reLayer acc =
   if i < 0 || i >= n || i >= @array.len arms then
     @mutableArray.toArray acc
   else
@@ -313,44 +311,49 @@ fn lowerMatchArmsOneShot st handledCaps scrutTy matchSp arms i n kLocal envVar a
     let cond = bindMatchArmPat st scrutTy arm.pat subVars subTys binds
     let armSub = subState st (@mutableArray.new ()) subVars subTys
     let _ = emitMatchArmCov armSub matchSp i
-    let rval = lowerExprOneShot armSub handledCaps arm.body kLocal envVar
+    let rval = lowerExprOneShot armSub handledCaps arm.body kLocal envVar outerEnv reLayer
     let _ = @mutableArray.push acc (MirMatchArm {
       cond = cond,
       binds = @mutableArray.toArray binds,
       body = @mutableArray.toArray armSub.stmts,
       resultVal = rval
     })
-    lowerMatchArmsOneShot st handledCaps scrutTy matchSp arms (i + 1) n kLocal envVar acc
+    lowerMatchArmsOneShot st handledCaps scrutTy matchSp arms (i + 1) n kLocal envVar outerEnv reLayer acc
 
 -- A handled guard can suspend. Capture the lexical environment before binding
 -- this pattern so that a false result cannot shadow names in subsequent arms.
-fn buildGuardRest : FnState -> MutableMap String Int -> Int -> @mir_type.MirType -> @syntax.Span -> Array @syntax.MatchArm -> Int -> Int -> Int -> Bool -> Int ! [IoError] with { Mut }
-fn buildGuardRest st handledCaps sl scrutTy sp arms i n kLocal isCatch =
+fn buildGuardRest : FnState -> MutableMap String Int -> Int -> @mir_type.MirType -> @syntax.Span -> Array @syntax.MatchArm -> Int -> Int -> Int -> Int -> Bool -> Int ! [IoError] with { Mut }
+fn buildGuardRest st handledCaps sl scrutTy sp arms i n kLocal reLayer isCatch =
   let freeVec = @mutableArray.new ()
   let _ = @mir_type.collectFreeArms arms i n (@mutableMap.new ()) (placeMapKeysSet st.vars) (@mutableMap.new ()) freeVec
-  let (cSt, caps, cond, innerK) = beginRestClosure st freeVec kLocal
+  let (cSt, caps, cond, innerK, layCap) = beginRestClosure st freeVec kLocal reLayer
   let innerSl = allocLocal cSt
   let _ = emit cSt (MAssignCopy innerSl (PCapture (@mutableArray.len caps)))
   let _ = @mutableArray.push caps sl
-  let ret = lowerArmChoiceOneShot cSt handledCaps innerSl scrutTy sp arms i n innerK "" isCatch cond
+  let innerSt = subState cSt (@mutableArray.new ()) cSt.vars cSt.varTys
+  let reEnv = if layCap >= 0 then "env_" ++ @int.toString (@ref.inc st.ctx.nextEnvId) else ""
+  let ret = lowerArmChoiceOneShot innerSt handledCaps innerSl scrutTy sp arms i n innerK reEnv "" layCap isCatch cond
+  let _ =
+    if layCap >= 0 then emit cSt (MWithLayerEnv reEnv "" layCap (@mutableArray.toArray innerSt.stmts))
+    else emitAllStmts cSt (@mutableArray.toArray innerSt.stmts) 0
   finishRestClosure st cSt caps ret
 
-fn lowerArmChoiceOneShot : FnState -> MutableMap String Int -> Int -> @mir_type.MirType -> @syntax.Span -> Array @syntax.MatchArm -> Int -> Int -> Int -> String -> Bool -> Int -> Int ! [IoError] with { Mut }
-fn lowerArmChoiceOneShot st handledCaps sl scrutTy sp arms i n kLocal envVar isCatch cond =
+fn lowerArmChoiceOneShot : FnState -> MutableMap String Int -> Int -> @mir_type.MirType -> @syntax.Span -> Array @syntax.MatchArm -> Int -> Int -> Int -> String -> String -> Int -> Bool -> Int -> Int ! [IoError] with { Mut }
+fn lowerArmChoiceOneShot st handledCaps sl scrutTy sp arms i n kLocal envVar outerEnv reLayer isCatch cond =
   if i < 0 || i >= @array.len arms then raise (IoError { message = "missing match arm in one-shot lowering" })
   else
     let arm = @array.at arms i
     let yes = armScope st sl scrutTy arm.pat isCatch (@mutableArray.new ())
     let _ = emitMatchArmCov yes sp i
-    let tv = lowerExprOneShot yes handledCaps arm.body kLocal envVar
+    let tv = lowerExprOneShot yes handledCaps arm.body kLocal envVar outerEnv reLayer
     let no = subState st (@mutableArray.new ()) st.vars st.varTys
-    let ev = lowerCascadeOneShot no handledCaps sl scrutTy sp arms (i + 1) n kLocal envVar isCatch
+    let ev = lowerCascadeOneShot no handledCaps sl scrutTy sp arms (i + 1) n kLocal envVar outerEnv reLayer isCatch
     let dst = allocLocal st
     let _ = emit st (MIf cond (@mutableArray.toArray yes.stmts) (@mutableArray.toArray no.stmts) dst tv ev)
     dst
 
-fn lowerCascadeOneShot : FnState -> MutableMap String Int -> Int -> @mir_type.MirType -> @syntax.Span -> Array @syntax.MatchArm -> Int -> Int -> Int -> String -> Bool -> Int ! [IoError] with { Mut }
-fn lowerCascadeOneShot st handledCaps sl scrutTy sp arms i n kLocal envVar isCatch =
+fn lowerCascadeOneShot : FnState -> MutableMap String Int -> Int -> @mir_type.MirType -> @syntax.Span -> Array @syntax.MatchArm -> Int -> Int -> Int -> String -> String -> Int -> Bool -> Int ! [IoError] with { Mut }
+fn lowerCascadeOneShot st handledCaps sl scrutTy sp arms i n kLocal envVar outerEnv reLayer isCatch =
   if i < 0 || i >= n || i >= @array.len arms then
     let _ = if isCatch then emit st (MRaise sl) else ()
     let u = allocLocal st
@@ -361,29 +364,47 @@ fn lowerCascadeOneShot st handledCaps sl scrutTy sp arms i n kLocal envVar isCat
     if not arm.hasGuard && (@mir_type.isAlwaysTruePat arm.pat || (not isCatch && i + 1 == n)) then
       let sub = armScope st sl scrutTy arm.pat isCatch st.stmts
       let _ = emitMatchArmCov sub sp i
-      lowerExprOneShot sub handledCaps arm.body kLocal envVar
+      lowerExprOneShot sub handledCaps arm.body kLocal envVar outerEnv reLayer
     else if arm.hasGuard && @mir_type.exprUsesHandledCap st.pkgId st.imports handledCaps arm.guard then
-      let guardK = buildGuardRest st handledCaps sl scrutTy sp arms i n kLocal isCatch
+      let guardK = buildGuardRest st handledCaps sl scrutTy sp arms i n kLocal reLayer isCatch
       let matched = armPatternCond st sl scrutTy arm.pat isCatch
       let yes = armScope st sl scrutTy arm.pat isCatch (@mutableArray.new ())
-      let tv = lowerExprOneShot yes handledCaps arm.guard guardK envVar
+      let tv = lowerExprOneShot yes handledCaps arm.guard guardK envVar outerEnv reLayer
       let f = allocLocal st
       let ev = allocLocal st
       let dst = allocLocal st
-      let _ = emit st (MIf matched (@mutableArray.toArray yes.stmts) [MConstBool f false, MCallClosure ev guardK [f] envVar] dst tv ev)
+      let _ = emit st (MIf matched (@mutableArray.toArray yes.stmts) [MConstBool f false, MCallClosure ev guardK [f] outerEnv] dst tv ev)
       dst
     else
       let cond = armCondition st sl scrutTy arm isCatch envVar
-      lowerArmChoiceOneShot st handledCaps sl scrutTy sp arms i n kLocal envVar isCatch cond
+      lowerArmChoiceOneShot st handledCaps sl scrutTy sp arms i n kLocal envVar outerEnv reLayer isCatch cond
+
+fn buildCatchOkClosure : FnState -> Int with { Mut }
+fn buildCatchOkClosure st =
+  let csym = freshClosureSym st "tky_cok_"
+  let cstmts = [MSafepoint, MAssignCopy 0 (PParam 0), MMakeBox 1 3 0 [0]]
+  let _ = @mutableArray.push st.ctx.closures (MirClosureFn {
+    symbol = csym, captureCount = 0, paramCount = 1, localsCount = 2,
+    body = cstmts, retLocal = 1, simdLocalTys = []
+  })
+  let d = allocLocal st
+  let _ = emit st (MMakeClosure d csym [])
+  d
 
 -- Leave the protected region before resuming the continuation. Errors from
 -- guards, handlers or the caller must not be caught by this same catch.
-fn lowerCatchOneShot : FnState -> MutableMap String Int -> @syntax.Expr -> Array @syntax.MatchArm -> @syntax.Span -> Int -> String -> Int ! [IoError] with { Mut }
-fn lowerCatchOneShot st handledCaps inner arms sp kLocal envVar =
+fn lowerCatchOneShot : FnState -> MutableMap String Int -> @syntax.Expr -> Array @syntax.MatchArm -> @syntax.Span -> Int -> String -> String -> Int -> Int ! [IoError] with { Mut }
+fn lowerCatchOneShot st handledCaps inner arms sp kLocal envVar outerEnv reLayer =
   let sub = subState st (@mutableArray.new ()) (clonePlaceMap st.vars) (@mir_type.cloneTypeMap st.varTys)
-  let value = ensureBoxedSimd sub (lowerExpr sub inner envVar)
-  let success = allocLocal st
-  let _ = emit sub (MMakeBox success 3 0 [value])
+  let success =
+    if @mir_type.exprUsesHandledCap st.pkgId st.imports handledCaps inner then
+      let kOk = buildCatchOkClosure sub
+      lowerExprOneShot sub handledCaps inner kOk envVar outerEnv reLayer
+    else
+      let value = ensureBoxedSimd sub (lowerExpr sub inner envVar)
+      let okBox = allocLocal sub
+      let _ = emit sub (MMakeBox okBox 3 0 [value])
+      okBox
   let raw = allocLocal st
   let failure = allocLocal st
   let handler = MirCatchArm {
@@ -396,20 +417,20 @@ fn lowerCatchOneShot st handledCaps inner arms sp kLocal envVar =
   let _ = emit st (MBoxGet payload result 0)
   let failed = boxHasTag st result 1
   let err = subState st (@mutableArray.new ()) st.vars st.varTys
-  let tv = lowerCascadeOneShot err handledCaps payload @mir_type.MtUnknown sp arms 0 (@array.len arms) kLocal envVar true
+  let tv = lowerCascadeOneShot err handledCaps payload @mir_type.MtUnknown sp arms 0 (@array.len arms) kLocal envVar outerEnv reLayer true
   let ev = allocLocal st
   let dst = allocLocal st
-  let _ = emit st (MIf failed (@mutableArray.toArray err.stmts) [MCallClosure ev kLocal [payload] envVar] dst tv ev)
+  let _ = emit st (MIf failed (@mutableArray.toArray err.stmts) [MCallClosure ev kLocal [payload] outerEnv] dst tv ev)
   dst
 
-fn findHandleArmForOp : Array @syntax.HandleOpArm -> Int -> Int -> String -> String -> (Bool, @syntax.HandleOpArm)
-fn findHandleArmForOp arms i n capName opName =
+fn findHandleArmForOp : FnState -> Int -> Array @syntax.HandleOpArm -> Int -> Int -> String -> String -> (Bool, @syntax.HandleOpArm) with { Mut }
+fn findHandleArmForOp st capPid arms i n capName opName =
   if i < 0 || i >= n || i >= @array.len arms then
     (false, @syntax.HandleOpArm { cap = @syntax.QName { alias = "", name = "", span = @mir_type.dummySpan () }, op = "", params = [], kParam = "", body = @syntax.EUnit (@mir_type.dummySpan ()), span = @mir_type.dummySpan () })
   else
     let a = @array.at arms i
-    if a.cap.name == capName && a.op == opName then (true, a)
-    else findHandleArmForOp arms (i + 1) n capName opName
+    if resolvePkg st a.cap.alias == capPid && a.cap.name == capName && a.op == opName then (true, a)
+    else findHandleArmForOp st capPid arms (i + 1) n capName opName
 
 fn lowerHandleOpClosure : FnState -> @syntax.HandleOpArm -> Int ! [IoError] with { Mut }
 fn lowerHandleOpClosure st arm =
@@ -463,7 +484,7 @@ fn buildHandleCapOps st cinfo opArms i n out =
     @mutableArray.toArray out
   else
     let oname = @array.at cinfo.opNames i
-    let (ok, arm) = findHandleArmForOp opArms 0 (@array.len opArms) cinfo.name oname
+    let (ok, arm) = findHandleArmForOp st cinfo.id.pkg opArms 0 (@array.len opArms) cinfo.name oname
     let cl =
       if ok then lowerHandleOpClosure st arm
       else
@@ -529,7 +550,7 @@ fn lowerHandle st body opArms hasRet retVar retBody envVar =
   let eid = @ref.inc st.ctx.nextEnvId
   let newEnv = "env_" ++ @int.toString eid
   let sub = subState st (@mutableArray.new ()) (clonePlaceMap st.vars) (@mir_type.cloneTypeMap st.varTys)
-  let res = lowerExprOneShot sub handledCaps body kInit newEnv
+  let res = lowerExprOneShot sub handledCaps body kInit newEnv envVar combinedLayer
   let _ = emit st (MWithLayerEnv newEnv envVar combinedLayer (@mutableArray.toArray sub.stmts))
   res
 
@@ -663,7 +684,7 @@ fn lowerCatch st inner arms catchSp envVar =
   let tryVal = if isResSimd then ensureUnboxedSimd trySub tryValRaw resSty else ensureBoxedSimd trySub tryValRaw
   let errLocal = allocLocal st
   let mirArms =
-    if @mir_type.catchNeedsCascade arms 0 (@array.len arms) then
+    if @mir_type.catchNeedsCascade arms 0 (@array.len arms) || @mir_lower_ext.catchArmsHaveSubPat arms 0 then
       let rawErr = allocLocal st
       let cascadeSub = subState st (@mutableArray.new ()) (clonePlaceMap st.vars) (@mir_type.cloneTypeMap st.varTys)
       let rval = lowerCatchCascade cascadeSub rawErr catchSp arms 0 (@array.len arms) envVar isResSimd resSty
@@ -715,14 +736,15 @@ fn lowerCatchArms st catchSp arms i n envVar isResSimd resSty acc =
         | @syntax.PatVar v _ ->
           let bl = allocLocal st
           let _ = @mutableMap.set subVars v (PLocal bl)
+          let _ = @mutableMap.set subTys v @mir_type.MtUnknown
           (false, 0, true, bl)
         | @syntax.PatRecord q fps _ ->
           let (tag, einfo, isBuiltin) = resolveCatchErrorInfo st q
           let _ =
             if isBuiltin then
-              bindCatchBuiltinFields st fps 0 (@array.len fps) subVars fbinds
+              bindCatchBuiltinFields st fps 0 (@array.len fps) subVars subTys fbinds
             else
-              bindCatchErrFields st fps 0 (@array.len fps) einfo subVars fbinds
+              bindCatchErrFields st fps 0 (@array.len fps) einfo subVars subTys fbinds
           (true, tag, false, 0)
         | @syntax.PatCtor q _ _ ->
           let (tag, _, _) = resolveCatchErrorInfo st q
@@ -743,8 +765,8 @@ fn lowerCatchArms st catchSp arms i n envVar isResSimd resSty acc =
     })
     lowerCatchArms st catchSp arms (i + 1) n envVar isResSimd resSty acc
 
-fn bindCatchBuiltinFields : FnState -> Array @syntax.FieldPat -> Int -> Int -> MutableMap String MirPlace -> MutableArray MirFieldBind -> Unit with { Mut }
-fn bindCatchBuiltinFields st fps i n subVars out =
+fn bindCatchBuiltinFields : FnState -> Array @syntax.FieldPat -> Int -> Int -> MutableMap String MirPlace -> MutableMap String @mir_type.MirType -> MutableArray MirFieldBind -> Unit with { Mut }
+fn bindCatchBuiltinFields st fps i n subVars subTys out =
   if i < 0 || i >= n || i >= @array.len fps then
     ()
   else
@@ -754,29 +776,36 @@ fn bindCatchBuiltinFields st fps i n subVars out =
     let _ =
       if fp.hasSub then
         match fp.sub with
-          | @syntax.PatVar v _ -> @mutableMap.set subVars v (PLocal bl)
+          | @syntax.PatVar v _ ->
+            let _ = @mutableMap.set subVars v (PLocal bl)
+            @mutableMap.set subTys v @mir_type.MtString
           | _ -> ()
       else
-        @mutableMap.set subVars fp.name (PLocal bl)
-    bindCatchBuiltinFields st fps (i + 1) n subVars out
+        let _ = @mutableMap.set subVars fp.name (PLocal bl)
+        @mutableMap.set subTys fp.name @mir_type.MtString
+    bindCatchBuiltinFields st fps (i + 1) n subVars subTys out
 
-fn bindCatchErrFields : FnState -> Array @syntax.FieldPat -> Int -> Int -> @types.ErrorInfo -> MutableMap String MirPlace -> MutableArray MirFieldBind -> Unit with { Mut }
-fn bindCatchErrFields st fps i n einfo subVars out =
+fn bindCatchErrFields : FnState -> Array @syntax.FieldPat -> Int -> Int -> @types.ErrorInfo -> MutableMap String MirPlace -> MutableMap String @mir_type.MirType -> MutableArray MirFieldBind -> Unit with { Mut }
+fn bindCatchErrFields st fps i n einfo subVars subTys out =
   if i < 0 || i >= n || i >= @array.len fps then
     ()
   else
     let fp = @array.at fps i
     let fidx = @map.getOr einfo.fieldIndex fp.name 0
+    let fty = if fidx >= 0 && fidx < @array.len einfo.fieldTys then @mir_type.tyToMirType (@array.at einfo.fieldTys fidx) else @mir_type.MtUnknown
     let bl = allocLocal st
     let _ = @mutableArray.push out (MirFieldBind { fieldIdx = fidx, local = bl })
     let _ =
       if fp.hasSub then
         match fp.sub with
-          | @syntax.PatVar v _ -> @mutableMap.set subVars v (PLocal bl)
+          | @syntax.PatVar v _ ->
+            let _ = @mutableMap.set subVars v (PLocal bl)
+            @mutableMap.set subTys v fty
           | _ -> ()
       else
-        @mutableMap.set subVars fp.name (PLocal bl)
-    bindCatchErrFields st fps (i + 1) n einfo subVars out
+        let _ = @mutableMap.set subVars fp.name (PLocal bl)
+        @mutableMap.set subTys fp.name fty
+    bindCatchErrFields st fps (i + 1) n einfo subVars subTys out
 
 record PatOblig {
   valLocal : Int,
@@ -1098,6 +1127,9 @@ fn bindSubPat st pat path ty subVars subTys binds =
             if spid == cpid && sname == cinfo.adtName then ts else []
           | _ -> []
       bindSubCtorArgs st args 0 (@array.len args) path cinfo.typeParams argMts cinfo.fieldTys subVars subTys binds
+    | @syntax.PatRecord q fps _ ->
+      let rec = @mir_type.lookupPatternRecord (inferEnvOf st) q
+      bindSubRecFieldsPath st fps rec 0 (@array.len fps) path subVars subTys binds
     | @syntax.PatAnonRecord fps _ ->
       let sorted = @mir_type.sortAnonFieldPats fps
       let fs =
@@ -1106,6 +1138,23 @@ fn bindSubPat st pat path ty subVars subTys binds =
           | _ -> []
       bindSubAnonRecFieldsPath st sorted fs 0 (@array.len sorted) path subVars subTys binds
     | _ -> ()
+
+fn bindSubRecFieldsPath : FnState -> Array @syntax.FieldPat -> @types.RecordInfo -> Int -> Int -> Array Int -> MutableMap String MirPlace -> MutableMap String @mir_type.MirType -> MutableArray MirPatBind -> Unit with { Mut }
+fn bindSubRecFieldsPath st fps rec i n path subVars subTys binds =
+  if i < 0 || i >= n || i >= @array.len fps then ()
+  else
+    let fp = @array.at fps i
+    let fidx = @map.getOr rec.fieldIndex fp.name i
+    let fty = if fidx >= 0 && fidx < @array.len rec.fieldTys then @mir_type.tyToMirType (@array.at rec.fieldTys fidx) else @mir_type.MtUnknown
+    let fpath = @mir_facts.appendInt path fidx
+    let _ =
+      if fp.hasSub then bindSubPat st fp.sub fpath fty subVars subTys binds
+      else
+        let bl = allocLocal st
+        let _ = @mutableArray.push binds (MirPatBind { path = fpath, local = bl })
+        let _ = @mutableMap.set subVars fp.name (PLocal bl)
+        @mutableMap.set subTys fp.name fty
+    bindSubRecFieldsPath st fps rec (i + 1) n path subVars subTys binds
 
 fn bindSubAnonRecFieldsPath : FnState -> Array @syntax.FieldPat -> Array (String, @mir_type.MirType) -> Int -> Int -> Array Int -> MutableMap String MirPlace -> MutableMap String @mir_type.MirType -> MutableArray MirPatBind -> Unit with { Mut }
 fn bindSubAnonRecFieldsPath st fps fs i n path subVars subTys binds =

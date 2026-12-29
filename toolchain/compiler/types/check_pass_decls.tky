@@ -1,9 +1,9 @@
 -- Pass 1a/1b declaration resolution, layers, derived schemas, foreign ABI, UI views, and predicates.
 
 fn pass1aStubOne :
-  PackageIds -> Int -> @syntax.Decl ->
+  CheckerCtx -> PackageIds -> Int -> @syntax.Decl ->
   MutableMap String AdtInfo -> MutableMap String RefinementInfo -> MutableMap String RecordInfo -> MutableMap String ErrorInfo -> MutableMap String CapInfo -> Unit with { Mut }
-fn pass1aStubOne ids pkgId d adts refis records errors caps =
+fn pass1aStubOne ctx ids pkgId d adts refis records errors caps =
   match d with
     | @syntax.DeclType vis name tps _ _ isFl sp ->
       @mutableMap.set adts name (AdtInfo { id = DefId { pkg = pkgId, name = name }, vis = vis, typeParams = tps, variants = [], derivesSchema = false, schemaOpts = emptySchemaDeriveOpts (), isFiberLocal = isFl, span = sp })
@@ -12,30 +12,70 @@ fn pass1aStubOne ids pkgId d adts refis records errors caps =
     | @syntax.DeclRecord vis name tps _ clause _ isFl sp ->
       @mutableMap.set records name (RecordInfo { id = DefId { pkg = pkgId, name = name }, name = name, vis = vis, typeParams = tps, fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), whereClause = clause, derivesSchema = false, schemaOpts = emptySchemaDeriveOpts (), isFiberLocal = isFl, span = sp })
     | @syntax.DeclError vis name _ sp ->
-      let tag = ids.errors + @mutableMap.len errors + 1
-      let did = DefId { pkg = pkgId, name = name }
-      @mutableMap.set errors name (ErrorInfo { id = did, name = name, vis = vis, tag = tag, fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), span = sp })
+      if @mutableMap.has errors name then
+        recordTypeErr ctx "TKY-TYPE-001" sp ("duplicate error declaration `" ++ name ++ "`")
+      else
+        let tag = ids.errors + @mutableMap.len errors + 1
+        if tag >= 900000 then
+          recordTypeErr ctx "TKY-TYPE-001" sp ("user error tag limit exceeded for `" ++ name ++ "`")
+        else
+          @mutableMap.set errors name (ErrorInfo { id = DefId { pkg = pkgId, name = name }, name = name, vis = vis, tag = tag, fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), span = sp })
     | @syntax.DeclCap vis name ops sp ->
-      -- A layer may precede its capability. It copies the operation order
-      -- during pass 1b, before the field types have necessarily been resolved.
-      let slot = ids.caps + @mutableMap.len caps + 1
-      let did = DefId { pkg = pkgId, name = name }
-      @mutableMap.set caps name (CapInfo { id = did, name = name, vis = vis, capSlot = slot, opNames = @array.map capabilityOpName ops, opTys = [], opIndex = @map.empty (), span = sp })
+      if @mutableMap.has caps name then
+        recordTypeErr ctx "TKY-TYPE-001" sp ("duplicate capability declaration `" ++ name ++ "`")
+      else
+        let slot = ids.caps + @mutableMap.len caps + 1
+        @mutableMap.set caps name (CapInfo { id = DefId { pkg = pkgId, name = name }, name = name, vis = vis, capSlot = slot, opNames = @array.map capabilityOpName ops, opTys = [], opIndex = @map.empty (), span = sp })
     | _ -> ()
 
 fn pass1aStubs :
-  PackageIds -> Int -> Array @syntax.Decl -> Int -> Int ->
+  CheckerCtx -> PackageIds -> Int -> Array @syntax.Decl -> Int -> Int ->
   MutableMap String AdtInfo -> MutableMap String RefinementInfo -> MutableMap String RecordInfo -> MutableMap String ErrorInfo -> MutableMap String CapInfo -> Unit with { Mut }
-fn pass1aStubs ids pkgId decls lo hi adts refis records errors caps =
-  if lo < 0 || lo >= hi || lo >= @array.len decls then
-    ()
+fn pass1aStubs ctx ids pkgId decls lo hi adts refis records errors caps =
+  if lo < 0 || lo >= hi || lo >= @array.len decls then ()
+  else if hi - lo == 1 then
+    pass1aStubOne ctx ids pkgId (@array.at decls lo) adts refis records errors caps
   else
-    if hi - lo == 1 then
-      pass1aStubOne ids pkgId (@array.at decls lo) adts refis records errors caps
-    else
-      let mid = lo + (hi - lo) / 2
-      let _ = pass1aStubs ids pkgId decls lo mid adts refis records errors caps
-      pass1aStubs ids pkgId decls mid hi adts refis records errors caps
+    let mid = lo + (hi - lo) / 2
+    let _ = pass1aStubs ctx ids pkgId decls lo mid adts refis records errors caps
+    pass1aStubs ctx ids pkgId decls mid hi adts refis records errors caps
+
+fn collectRefiDecls : CheckerCtx -> Array @syntax.Decl -> Int -> Unit with { Mut }
+fn collectRefiDecls ctx decls i =
+  if i < 0 || i >= @array.len decls then ()
+  else
+    let d = @array.at decls i
+    let _ =
+      match d with
+        | @syntax.DeclTypeRefinement _ name _ _ _ _ _ -> @mutableMap.set ctx.refiDecls name d
+        | _ -> ()
+    collectRefiDecls ctx decls (i + 1)
+
+fn resolveRefiDeclLazy : CheckerCtx -> Int -> MutableMap String Int -> String -> Unit with { Mut }
+fn resolveRefiDeclLazy ctx pkgId imports name =
+  let st = @mutableMap.getOr ctx.refiState name 0
+  if st == 2 || not (@mutableMap.has ctx.refiDecls name) then ()
+  else if st == 1 then
+    let p = checkedPackage ctx pkgId
+    let prev = @mutableMap.getOr p.refinements name (dummyRefi ())
+    let _ = recordTypeErr ctx "TKY-TYPE-001" prev.span ("cyclic refinement type `" ++ name ++ "`")
+    @mutableMap.set p.refinements name (RefinementInfo { id = prev.id, vis = prev.vis, baseTy = TPoison, predicate = prev.predicate, derivesSchema = prev.derivesSchema, isFiberLocal = prev.isFiberLocal, span = prev.span })
+  else
+    let _ = @mutableMap.set ctx.refiState name 1
+    let d = @mutableMap.getOr ctx.refiDecls name (@syntax.DeclTypeRefinement @syntax.VisPrivate "" @syntax.TyUnit (@syntax.EUnit (dummySpan ())) [] false (dummySpan ()))
+    let _ =
+      match d with
+        | @syntax.DeclTypeRefinement vis rname baseTe pred derives isFl sp ->
+          let ds = validateAndCheckDerives ctx derives sp
+          let bt = resolveTypeExpr ctx pkgId imports baseTe
+          let p = checkedPackage ctx pkgId
+          @mutableMap.set p.refinements rname (RefinementInfo { id = DefId { pkg = pkgId, name = rname }, vis = vis, baseTy = bt, predicate = pred, derivesSchema = ds, isFiberLocal = isFl, span = sp })
+        | _ -> ()
+    @mutableMap.set ctx.refiState name 2
+
+fn pass1bResolveRefinements : CheckerCtx -> Int -> MutableMap String Int -> Unit with { Mut }
+fn pass1bResolveRefinements ctx pkgId imports =
+  @array.fold (\_ nm -> resolveRefiDeclLazy ctx pkgId imports nm) () (@mutableMap.keys ctx.refiDecls)
 
 fn resolveFields :
   CheckerCtx -> Int -> MutableMap String Int -> Array @syntax.FieldDecl -> Int -> Int ->
@@ -62,32 +102,18 @@ fn resolveVariantsPass1b ctx pkgId imports adtId vis tps vs i n out ctors ctorTo
     let v = @array.at vs i
     let fTys = resolveTypeExprList ctx pkgId imports v.fields 0 (@array.len v.fields) (@mutableArray.new ())
     let _ = @mutableArray.push out (VariantInfo { name = v.name, tag = i, arity = @array.len fTys, fieldTys = fTys })
-    let _ = @mutableMap.set ctors v.name (CtorInfo {
-      adtId = adtId,
-      adtName = adtId.name,
-      vis = vis,
-      tag = i,
-      arity = @array.len fTys,
-      typeParams = tps,
-      fieldTys = fTys
-    })
+    let _ = @mutableMap.set ctors v.name (CtorInfo { adtId = adtId, adtName = adtId.name, vis = vis, tag = i, arity = @array.len fTys, typeParams = tps, fieldTys = fTys })
     let _ = @mutableMap.set ctorToAdt v.name adtId.name
     resolveVariantsPass1b ctx pkgId imports adtId vis tps vs (i + 1) n out ctors ctorToAdt
 
-record SigHolder {
-  vis : @syntax.Vis,
-  ty : Ty,
-  traitBounds : Array @syntax.TraitBound,
-  reqExprs : Array @syntax.Expr,
-  ensExprs : Array @syntax.Expr
-}
+record SigHolder { vis : @syntax.Vis, ty : Ty, traitBounds : Array @syntax.TraitBound, reqExprs : Array @syntax.Expr, ensExprs : Array @syntax.Expr }
 
 fn pass1bResolveOne :
-  CheckerCtx -> Int -> MutableMap String Int -> @syntax.Decl ->
+  CheckerCtx -> Unifier -> Int -> MutableMap String Int -> @syntax.Decl ->
   MutableMap String AdtInfo -> MutableMap String CtorInfo -> MutableMap String String -> MutableMap String RefinementInfo ->
   MutableMap String RecordInfo -> MutableMap String ErrorInfo -> MutableMap String CapInfo -> MutableMap String LayerInfo ->
   MutableMap String ForeignFnInfo -> MutableMap String SigHolder -> Unit with { Mut }
-fn pass1bResolveOne ctx pkgId imports d adts ctors ctorToAdt refis records errors caps layers foreignFns sigs =
+fn pass1bResolveOne ctx u pkgId imports d adts ctors ctorToAdt _refis records errors caps layers foreignFns sigs =
   match d with
     | @syntax.DeclType vis name tps variants derives isFl sp ->
       let aid = DefId { pkg = pkgId, name = name }
@@ -95,10 +121,7 @@ fn pass1bResolveOne ctx pkgId imports d adts ctors ctorToAdt refis records error
       let vnames = variantNamesOf vinfos 0 (@array.len vinfos) (@mutableArray.new ())
       let (ds, sopts) = validateDeriveItems ctx derives sp 1 vnames
       @mutableMap.set adts name (AdtInfo { id = aid, vis = vis, typeParams = tps, variants = vinfos, derivesSchema = ds, schemaOpts = sopts, isFiberLocal = isFl, span = sp })
-    | @syntax.DeclTypeRefinement vis name baseTe pred derives isFl sp ->
-      let ds = validateAndCheckDerives ctx derives sp
-      let bt = resolveTypeExpr ctx pkgId imports baseTe
-      @mutableMap.set refis name (RefinementInfo { id = DefId { pkg = pkgId, name = name }, vis = vis, baseTy = bt, predicate = pred, derivesSchema = ds, isFiberLocal = isFl, span = sp })
+    | @syntax.DeclTypeRefinement _ _ _ _ _ _ _ -> ()
     | @syntax.DeclRecord vis name tps fields clause derives isFl sp ->
       let (fnames, ftys, fidx) = resolveFields ctx pkgId imports fields 0 (@array.len fields) (@mutableArray.new ()) (@mutableArray.new ()) (@mutableMap.new ())
       let _ = if @map.len (@mutableMap.toMap fidx) != @array.len fnames then recordTypeErr ctx "TKY-TYPE-001" sp ("duplicate field in record `" ++ name ++ "`") else ()
@@ -107,10 +130,12 @@ fn pass1bResolveOne ctx pkgId imports d adts ctors ctorToAdt refis records error
     | @syntax.DeclError vis name fields sp ->
       let prev = @mutableMap.getOr errors name (dummyErr ())
       let (fnames, ftys, fidx) = resolveFields ctx pkgId imports fields 0 (@array.len fields) (@mutableArray.new ()) (@mutableArray.new ()) (@mutableMap.new ())
+      let _ = if @map.len (@mutableMap.toMap fidx) != @array.len fnames then recordTypeErr ctx "TKY-TYPE-001" sp ("duplicate field in error `" ++ name ++ "`") else ()
       @mutableMap.set errors name (ErrorInfo { id = prev.id, name = name, vis = vis, tag = prev.tag, fieldNames = fnames, fieldTys = ftys, fieldIndex = @mutableMap.toMap fidx, span = sp })
     | @syntax.DeclCap vis name ops sp ->
       let prev = @mutableMap.getOr caps name (dummyCap ())
       let (onames, otys, oidx) = resolveFields ctx pkgId imports ops 0 (@array.len ops) (@mutableArray.new ()) (@mutableArray.new ()) (@mutableMap.new ())
+      let _ = if @map.len (@mutableMap.toMap oidx) != @array.len onames then recordTypeErr ctx "TKY-TYPE-001" sp ("duplicate operation in capability `" ++ name ++ "`") else ()
       @mutableMap.set caps name (CapInfo { id = prev.id, name = name, vis = vis, capSlot = prev.capSlot, opNames = onames, opTys = otys, opIndex = @mutableMap.toMap oidx, span = sp })
     | @syntax.DeclLayer vis name provides errs reqs kind sp ->
       let provCap = resolveCapQName ctx pkgId imports provides
@@ -191,7 +216,7 @@ fn pass1bResolveOne ctx pkgId imports d adts ctors ctorToAdt refis records error
         let mBodies = @mutableArray.new ()
         let mTys = @mutableArray.new ()
         let mSyms = @mutableArray.new ()
-        let _ = collectImplMethodsPass1b ctx pkgId traitName targetTy tyKey ops 0 (@array.len ops) mNames mBodies mTys mSyms
+        let _ = collectImplMethodsPass1b ctx u pkgId traitName targetTy tyKey ops 0 (@array.len ops) (@mutableMap.new ()) mNames mBodies mTys mSyms
         let p = checkedPackage ctx pkgId
         let ikey = implKeyFor traitName targetTy
         @mutableMap.set p.impls ikey (ImplInfo {
@@ -210,35 +235,38 @@ fn pass1bResolveOne ctx pkgId imports d adts ctors ctorToAdt refis records error
     | _ -> ()
 
 fn collectImplMethodsPass1b :
-  CheckerCtx -> Int -> String -> Ty -> String -> Array @syntax.LayerOpDef -> Int -> Int ->
-  MutableArray String -> MutableArray @syntax.Expr -> MutableArray Ty -> MutableArray String -> Unit with { Mut }
-fn collectImplMethodsPass1b ctx pkgId traitName targetTy tyKey ops i n mNames mBodies mTys mSyms =
+  CheckerCtx -> Unifier -> Int -> String -> Ty -> String -> Array @syntax.LayerOpDef -> Int -> Int ->
+  MutableMap String Int -> MutableArray String -> MutableArray @syntax.Expr -> MutableArray Ty -> MutableArray String -> Unit with { Mut }
+fn collectImplMethodsPass1b ctx u pkgId traitName targetTy tyKey ops i n seen mNames mBodies mTys mSyms =
   if i < 0 || i >= n || i >= @array.len ops then ()
   else
     let op = @array.at ops i
-    let (ok, mty) = resolveTraitMethodTy ctx pkgId traitName targetTy op.name
-    let sym = "tky_impl_p" ++ @int.toString pkgId ++ "_" ++ @pkg.sanitizeIdent traitName ++ "_" ++ @pkg.sanitizeIdent tyKey ++ "_" ++ @pkg.sanitizeIdent op.name
-    let _ = @mutableArray.push mNames op.name
-    let _ = @mutableArray.push mBodies op.body
-    let _ = @mutableArray.push mTys (if ok then mty else TPoison)
-    let _ = @mutableArray.push mSyms sym
-    collectImplMethodsPass1b ctx pkgId traitName targetTy tyKey ops (i + 1) n mNames mBodies mTys mSyms
+    let _ =
+      if @mutableMap.has seen op.name then
+        recordTypeErr ctx "TKY-TYPE-001" op.span ("duplicate method `" ++ op.name ++ "` in impl `" ++ traitName ++ "`")
+      else
+        let _ = @mutableMap.set seen op.name 1
+        let (ok, mty) = resolveTraitMethodTy ctx u pkgId traitName targetTy op.name
+        let sym = "tky_impl_p" ++ @int.toString pkgId ++ "_" ++ @types_num.manglePart (@pkg.sanitizeIdent traitName) ++ "_" ++ @types_num.manglePart (@pkg.sanitizeIdent tyKey) ++ "_" ++ @types_num.manglePart (@pkg.sanitizeIdent op.name)
+        let _ = @mutableArray.push mNames op.name
+        let _ = @mutableArray.push mBodies op.body
+        let _ = @mutableArray.push mTys (if ok then mty else TPoison)
+        @mutableArray.push mSyms sym
+    collectImplMethodsPass1b ctx u pkgId traitName targetTy tyKey ops (i + 1) n seen mNames mBodies mTys mSyms
 
 fn pass1bResolve :
-  CheckerCtx -> Int -> MutableMap String Int -> Array @syntax.Decl -> Int -> Int ->
+  CheckerCtx -> Unifier -> Int -> MutableMap String Int -> Array @syntax.Decl -> Int -> Int ->
   MutableMap String AdtInfo -> MutableMap String CtorInfo -> MutableMap String String -> MutableMap String RefinementInfo ->
   MutableMap String RecordInfo -> MutableMap String ErrorInfo -> MutableMap String CapInfo -> MutableMap String LayerInfo ->
   MutableMap String ForeignFnInfo -> MutableMap String SigHolder -> Unit with { Mut }
-fn pass1bResolve ctx pkgId imports decls lo hi adts ctors ctorToAdt refis records errors caps layers foreignFns sigs =
-  if lo < 0 || lo >= hi || lo >= @array.len decls then
-    ()
+fn pass1bResolve ctx u pkgId imports decls lo hi adts ctors ctorToAdt refis records errors caps layers foreignFns sigs =
+  if lo < 0 || lo >= hi || lo >= @array.len decls then ()
+  else if hi - lo == 1 then
+    pass1bResolveOne ctx u pkgId imports (@array.at decls lo) adts ctors ctorToAdt refis records errors caps layers foreignFns sigs
   else
-    if hi - lo == 1 then
-      pass1bResolveOne ctx pkgId imports (@array.at decls lo) adts ctors ctorToAdt refis records errors caps layers foreignFns sigs
-    else
-      let mid = lo + (hi - lo) / 2
-      let _ = pass1bResolve ctx pkgId imports decls lo mid adts ctors ctorToAdt refis records errors caps layers foreignFns sigs
-      pass1bResolve ctx pkgId imports decls mid hi adts ctors ctorToAdt refis records errors caps layers foreignFns sigs
+    let mid = lo + (hi - lo) / 2
+    let _ = pass1bResolve ctx u pkgId imports decls lo mid adts ctors ctorToAdt refis records errors caps layers foreignFns sigs
+    pass1bResolve ctx u pkgId imports decls mid hi adts ctors ctorToAdt refis records errors caps layers foreignFns sigs
 
 fn replaceSynthParamVars : Unifier -> Ty -> Ty with { Mut }
 fn replaceSynthParamVars u t =
@@ -340,19 +368,19 @@ fn pass1bRegisterFns ctx u decls i n sigs fns =
         | _ -> ()
     pass1bRegisterFns ctx u decls (i + 1) n sigs fns
 
-fn checkOpTableAgainstCap : CheckerCtx -> Unifier -> Map String Ty -> CapInfo -> Map String CapId -> @syntax.Span -> String -> Unit with { Mut }
+fn checkOpTableAgainstCap : CheckerCtx -> Unifier -> Map String Ty -> CapInfo -> Map String CapId -> @syntax.Span -> String -> Bool with { Mut }
 fn checkOpTableAgainstCap ctx u table capInfo reqCaps sp layerName =
-  checkOpTableLoop ctx u table capInfo.opNames capInfo.opTys 0 (@array.len capInfo.opNames) reqCaps sp layerName
+  checkOpTableLoop ctx u table capInfo.opNames capInfo.opTys 0 (@array.len capInfo.opNames) reqCaps sp layerName false
 
-fn checkOpTableLoop : CheckerCtx -> Unifier -> Map String Ty -> Array String -> Array Ty -> Int -> Int -> Map String CapId -> @syntax.Span -> String -> Unit with { Mut }
-fn checkOpTableLoop ctx u table opNames opTys i n reqCaps sp layerName =
-  if i < 0 || i >= n || i >= @array.len opNames || i >= @array.len opTys then
-    ()
+fn checkOpTableLoop : CheckerCtx -> Unifier -> Map String Ty -> Array String -> Array Ty -> Int -> Int -> Map String CapId -> @syntax.Span -> String -> Bool -> Bool with { Mut }
+fn checkOpTableLoop ctx u table opNames opTys i n reqCaps sp layerName hasLin =
+  if i < 0 || i >= n || i >= @array.len opNames || i >= @array.len opTys then hasLin
   else
     let oname = @array.at opNames i
-    let _ =
+    let nextLin =
       if not (@map.has table oname) then
-        recordTypeErr ctx "TKY-EFF-003" sp ("layer `" ++ layerName ++ "` is missing operation `" ++ oname ++ "`")
+        let _ = recordTypeErr ctx "TKY-EFF-003" sp ("layer `" ++ layerName ++ "` is missing operation `" ++ oname ++ "`")
+        hasLin
       else
         let actualTy = @map.getOr table oname TUnit
         let expectedTy = @array.at opTys i
@@ -376,9 +404,19 @@ fn checkOpTableLoop ctx u table opNames opTys i n reqCaps sp layerName =
                   checkErrSubset ctx feff.errors expEff.errors eks 0 (@array.len eks) sp ("layer `" ++ layerName ++ "." ++ oname ++ "`")
                 | _ -> ()
             let cks = @map.keys feff.caps
-            checkCapSubset ctx feff.caps reqCaps cks 0 (@array.len cks) sp ("layer `" ++ layerName ++ "." ++ oname ++ "`")
-          | _ -> ()
-    checkOpTableLoop ctx u table opNames opTys (i + 1) n reqCaps sp layerName
+            let _ = checkCapSubset ctx feff.caps reqCaps cks 0 (@array.len cks) sp ("layer `" ++ layerName ++ "." ++ oname ++ "`")
+            hasLin || feff.hasLinear
+          | _ -> hasLin
+    checkOpTableLoop ctx u table opNames opTys (i + 1) n reqCaps sp layerName nextLin
+
+fn finalizeLayerLin : CheckerCtx -> LayerInfo -> Bool -> Unit with { Mut }
+fn finalizeLayerLin ctx linfo hasLin =
+  if not hasLin then ()
+  else
+    let _ = @mutableMap.set ctx.layerHasLinear (capKey linfo.provides) true
+    if @map.len linfo.reqCaps == 0 && @map.len linfo.errors == 0 then
+      recordTypeErr ctx "TKY-EFF-002" linfo.span ("layer `" ++ linfo.name ++ "` performs a linear/foreign operation without declaring required capabilities")
+    else ()
 
 fn checkLayerBody : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> LayerInfo -> Unit with { Mut }
 fn checkLayerBody ctx u pkgId imports linfo =
@@ -394,20 +432,26 @@ fn checkLayerBody ctx u pkgId imports linfo =
           let _ = checkErrSubset ctx tabEff.errors linfo.errors eks 0 (@array.len eks) linfo.span ("layer `" ++ linfo.name ++ "`")
           let cks = @map.keys tabEff.caps
           let _ = checkCapSubset ctx tabEff.caps linfo.reqCaps cks 0 (@array.len cks) linfo.span ("layer `" ++ linfo.name ++ "`")
-          match resolveTy u tabTy with
-            | TOpTable tab -> checkOpTableAgainstCap ctx u tab cinfo linfo.reqCaps linfo.span linfo.name
-            | _ -> ()
+          let opLin =
+            match resolveTy u tabTy with
+              | TOpTable tab -> checkOpTableAgainstCap ctx u tab cinfo linfo.reqCaps linfo.span linfo.name
+              | _ -> false
+          finalizeLayerLin ctx linfo (tabEff.hasLinear || opLin)
         | @syntax.LayerEffect body ->
           let (bt, beff) = checkLayerExprWithCap ctx u pkgId imports (@mutableMap.new ()) body cinfo
           let eks = @map.keys beff.errors
           let _ = checkErrSubset ctx beff.errors linfo.errors eks 0 (@array.len eks) linfo.span ("effect layer `" ++ linfo.name ++ "`")
           let cks = @map.keys beff.caps
           let _ = checkCapSubset ctx beff.caps linfo.reqCaps cks 0 (@array.len cks) linfo.span ("effect layer `" ++ linfo.name ++ "`")
-          match resolveTy u bt with
-            | TPoison -> ()
-            | TOpTable tab -> checkOpTableAgainstCap ctx u tab cinfo linfo.reqCaps linfo.span linfo.name
-            | TAnonRecord fs -> checkOpTableAgainstCap ctx u (@mutableMap.toMap (anonFieldsToOpMap fs 0 (@array.len fs) (@mutableMap.new ()))) cinfo linfo.reqCaps linfo.span linfo.name
-            | _ -> recordTypeErr ctx "TKY-EFF-003" linfo.span ("effect layer `" ++ linfo.name ++ "` must return an op table `{ ... }`")
+          let opLin =
+            match resolveTy u bt with
+              | TPoison -> false
+              | TOpTable tab -> checkOpTableAgainstCap ctx u tab cinfo linfo.reqCaps linfo.span linfo.name
+              | TAnonRecord fs -> checkOpTableAgainstCap ctx u (@mutableMap.toMap (anonFieldsToOpMap fs 0 (@array.len fs) (@mutableMap.new ()))) cinfo linfo.reqCaps linfo.span linfo.name
+              | _ ->
+                let _ = recordTypeErr ctx "TKY-EFF-003" linfo.span ("effect layer `" ++ linfo.name ++ "` must return an op table `{ ... }`")
+                false
+          finalizeLayerLin ctx linfo (beff.hasLinear || opLin)
         | @syntax.LayerScoped acq rel mk ->
           let (resTy, acqEff) = checkExpr ctx u pkgId imports (@mutableMap.new ()) acq
           let _ = checkErrSubset ctx acqEff.errors linfo.errors (@map.keys acqEff.errors) 0 (@array.len (@map.keys acqEff.errors)) linfo.span ("scoped layer `" ++ linfo.name ++ "` acquire")
@@ -416,6 +460,7 @@ fn checkLayerBody ctx u pkgId imports linfo =
           let _ = checkErrSubset ctx relEff.errors linfo.errors (@map.keys relEff.errors) 0 (@array.len (@map.keys relEff.errors)) linfo.span ("scoped layer `" ++ linfo.name ++ "` release")
           let _ = checkCapSubset ctx relEff.caps linfo.reqCaps (@map.keys relEff.caps) 0 (@array.len (@map.keys relEff.caps)) linfo.span ("scoped layer `" ++ linfo.name ++ "` release")
           let (okRel, relPs, relRet, relFnEff) = expectFnTy ctx u relTy (exprSpanOf rel)
+          let _ = if okRel && @array.len relPs != 1 then recordTypeErr ctx "TKY-TYPE-001" (exprSpanOf rel) ("scoped layer `" ++ linfo.name ++ "` release must take exactly 1 parameter") else ()
           let _ = if okRel && @array.len relPs == 1 then unifyAt ctx u (@array.getOr relPs 0 TPoison) resTy (exprSpanOf rel) else ()
           let _ = if okRel then unifyAt ctx u TUnit relRet (exprSpanOf rel) else ()
           let _ = if okRel then checkErrSubset ctx relFnEff.errors linfo.errors (@map.keys relFnEff.errors) 0 (@array.len (@map.keys relFnEff.errors)) linfo.span ("scoped layer `" ++ linfo.name ++ "` release") else ()
@@ -429,23 +474,26 @@ fn checkLayerBody ctx u pkgId imports linfo =
                   let _ = if pName != "_" then @mutableMap.set mkLocals pName resTy else ()
                   let (mkRetTy, mkBodyEff) = checkLayerExprWithCap ctx u pkgId imports mkLocals mkBody cinfo
                   (TFn [resTy] mkRetTy mkBodyEff, pureRow ())
-                else
-                  checkExpr ctx u pkgId imports (@mutableMap.new ()) mk
-              | _ ->
-                checkExpr ctx u pkgId imports (@mutableMap.new ()) mk
+                else checkExpr ctx u pkgId imports (@mutableMap.new ()) mk
+              | _ -> checkExpr ctx u pkgId imports (@mutableMap.new ()) mk
           let _ = checkErrSubset ctx mkEff.errors linfo.errors (@map.keys mkEff.errors) 0 (@array.len (@map.keys mkEff.errors)) linfo.span ("scoped layer `" ++ linfo.name ++ "` make")
           let _ = checkCapSubset ctx mkEff.caps linfo.reqCaps (@map.keys mkEff.caps) 0 (@array.len (@map.keys mkEff.caps)) linfo.span ("scoped layer `" ++ linfo.name ++ "` make")
           let (okMk, mkPs, mkRet, mkFnEff) = expectFnTy ctx u mkTy (exprSpanOf mk)
+          let _ = if okMk && @array.len mkPs != 1 then recordTypeErr ctx "TKY-TYPE-001" (exprSpanOf mk) ("scoped layer `" ++ linfo.name ++ "` make must take exactly 1 parameter") else ()
           let _ = if okMk && @array.len mkPs == 1 then unifyAt ctx u (@array.getOr mkPs 0 TPoison) resTy (exprSpanOf mk) else ()
           let _ = if okMk then checkErrSubset ctx mkFnEff.errors linfo.errors (@map.keys mkFnEff.errors) 0 (@array.len (@map.keys mkFnEff.errors)) linfo.span ("scoped layer `" ++ linfo.name ++ "` make") else ()
           let _ = if okMk then checkCapSubset ctx mkFnEff.caps linfo.reqCaps (@map.keys mkFnEff.caps) 0 (@array.len (@map.keys mkFnEff.caps)) linfo.span ("scoped layer `" ++ linfo.name ++ "` make") else ()
-          if okMk then
-            match resolveTy u mkRet with
-              | TPoison -> ()
-              | TOpTable tab -> checkOpTableAgainstCap ctx u tab cinfo linfo.reqCaps linfo.span linfo.name
-              | TAnonRecord fs -> checkOpTableAgainstCap ctx u (@mutableMap.toMap (anonFieldsToOpMap fs 0 (@array.len fs) (@mutableMap.new ()))) cinfo linfo.reqCaps linfo.span linfo.name
-              | _ -> recordTypeErr ctx "TKY-EFF-003" linfo.span ("scoped layer `" ++ linfo.name ++ "` make must return an op table `{ ... }`")
-          else ()
+          let opLin =
+            if okMk then
+              match resolveTy u mkRet with
+                | TPoison -> false
+                | TOpTable tab -> checkOpTableAgainstCap ctx u tab cinfo linfo.reqCaps linfo.span linfo.name
+                | TAnonRecord fs -> checkOpTableAgainstCap ctx u (@mutableMap.toMap (anonFieldsToOpMap fs 0 (@array.len fs) (@mutableMap.new ()))) cinfo linfo.reqCaps linfo.span linfo.name
+                | _ ->
+                  let _ = recordTypeErr ctx "TKY-EFF-003" linfo.span ("scoped layer `" ++ linfo.name ++ "` make must return an op table `{ ... }`")
+                  false
+            else false
+          finalizeLayerLin ctx linfo (acqEff.hasLinear || relEff.hasLinear || relFnEff.hasLinear || mkEff.hasLinear || mkFnEff.hasLinear || opLin)
 
 fn anonFieldsToOpMap : Array (String, Ty) -> Int -> Int -> MutableMap String Ty -> MutableMap String Ty with { Mut }
 fn anonFieldsToOpMap fs i n out =
@@ -537,7 +585,9 @@ fn validateForeignAbiPass2 ctx u foreignFns ks i n =
     let a = newTyArena ()
     let h = makeValidateHost ctx u a
     let meta = @types_validate.ForeignMeta {
-      name = ff.name, abi = ff.abi, isPure = ff.isPure, modulePath = ff.modulePath,
+      name = ff.name, abi = ff.abi, isPure = ff.isPure, isAsync = ff.isAsync,
+      isStdPkg = ff.id.pkg >= 0 && ff.id.pkg < @mutableArray.len ctx.pkgs && (checkedPackage ctx ff.id.pkg).isStd,
+      modulePath = ff.modulePath,
       symbol = ff.symbol, paramTys = internTyList a ff.paramTys 0 (@array.len ff.paramTys) (@mutableArray.new ()),
       retTy = internTy a ff.retTy, effRow = internRow a ff.effects, span = ff.span
     }
@@ -579,7 +629,15 @@ fn registerUiViewsPass2 ctx u pkgId imports isStd fns ks i n uiViews uiPlans =
       let (isUiView, viewArg) = findComptimeUiViewCall ctx pkgId imports finfo.body
       let _ =
         if isUiView then
-          match @ui_plan.validateStaticViewExpr fname viewArg with
+          let imps = @mutableMap.toMap imports
+          let pkgs = @mutableArray.toArray ctx.pkgs
+          let uiCtx = @ui_plan.buildUiResolveCtxFromKeys (pkgId == uiPkgId) (@map.keys imps) (\al ->
+            let ip = @map.getOr imps al (-1)
+            if ip >= 0 && ip < @array.len pkgs then
+              let pp = @array.at pkgs ip
+              (pp.isStd, pp.path)
+            else (false, ""))
+          match @ui_plan.validateStaticViewExprWithCtx fname uiCtx viewArg with
             | @ui_plan.PlanErr msg ->
               recordTypeErr ctx "TKY-UI-001" (exprSpanOf viewArg) ("non-static view expression in `" ++ fname ++ "` rejected (zero silent fallback): " ++ msg)
             | @ui_plan.PlanOk plan ->
@@ -596,17 +654,7 @@ fn registerUiViewsPass2 ctx u pkgId imports isStd fns ks i n uiViews uiPlans =
                   let (_, mt) = extractReadSignalModelTy ctx u uiPkgId (@array.at finfo.paramTys 1)
                   mt
                 else TUnit
-              let _ = @mutableMap.set uiViews fname (UiViewInfo {
-                fnName = fname,
-                planFnName = fname,
-                vis = finfo.vis,
-                modelParam = modelParam,
-                modelTy = modelTy,
-                body = viewBody,
-                uiPkgId = uiPkgId,
-                plan = plan,
-                span = finfo.span
-              })
+              let _ = @mutableMap.set uiViews fname (UiViewInfo { fnName = fname, planFnName = fname, vis = finfo.vis, modelParam = modelParam, modelTy = modelTy, body = viewBody, uiPkgId = uiPkgId, plan = plan, span = finfo.span })
               @mutableArray.push uiPlans plan
         else ()
       registerUiViewsPass2 ctx u pkgId imports isStd fns ks (i + 1) n uiViews uiPlans
@@ -622,28 +670,33 @@ fn checkDerivedSchemasPass2 ctx pkgId records refis adts =
 
 fn checkRefinementsPass2 : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String RefinementInfo -> Array String -> Int -> Int -> Unit with { Mut }
 fn checkRefinementsPass2 ctx u pkgId imports refis ks i n =
-  if i < 0 || i >= n || i >= @array.len ks then
-    ()
+  if i < 0 || i >= n || i >= @array.len ks then ()
   else
     let rf = @mutableMap.getOr refis (@array.at ks i) (dummyRefi ())
+    let _ = clearPerFnObls ctx
+    let _ = pushCurBounds ctx []
+    let _ = @mutableMap.clear ctx.curFnParams
     let locs = @mutableMap.new ()
     let _ = @mutableMap.set locs "self" rf.baseTy
     let (pt, peff) = checkExpr ctx u pkgId imports locs rf.predicate
     let _ = if not (isPoisonTy u pt) then unifyAt ctx u TBool pt (exprSpanOf rf.predicate) else ()
+    let _ = finalizeNumericObligations ctx u []
     let _ =
       if @array.len (@map.keys peff.errors) > 0 || @array.len (@map.keys peff.caps) > 0 || peff.hasLinear then
         recordTypeErr ctx "TKY-TYPE-006" rf.span ("refinement predicate for `" ++ rf.id.name ++ "` must be pure")
-      else
-        ()
+      else ()
     checkRefinementsPass2 ctx u pkgId imports refis ks (i + 1) n
 
 fn checkLayersPass2 : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String LayerInfo -> Array String -> Int -> Int -> Unit with { Mut }
 fn checkLayersPass2 ctx u pkgId imports layers ks i n =
-  if i < 0 || i >= n || i >= @array.len ks then
-    ()
+  if i < 0 || i >= n || i >= @array.len ks then ()
   else
     let linfo = @mutableMap.getOr layers (@array.at ks i) (dummyLayer ())
+    let _ = clearPerFnObls ctx
+    let _ = pushCurBounds ctx []
+    let _ = @mutableMap.clear ctx.curFnParams
     let _ = checkLayerBody ctx u pkgId imports linfo
+    let _ = finalizeNumericObligations ctx u []
     checkLayersPass2 ctx u pkgId imports layers ks (i + 1) n
 
 fn checkRequiresExprs : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty -> Array @syntax.Expr -> Int -> Int -> Unit with { Mut }
@@ -666,15 +719,17 @@ fn checkEnsuresExprs ctx u pkgId imports locals retTy ens i n =
     let _ =
       match e with
         | @syntax.ELam ps body _ ->
-          let inner = cloneLocals locals
-          let _ = if @array.len ps == 1 && @array.getOr ps 0 "_" != "_" then @mutableMap.set inner (@array.getOr ps 0 "_") retTy else ()
-          let (t, eeff) = checkExpr ctx u pkgId imports inner body
+          let _ = pushScope ctx
+          let _ = if @array.len ps == 1 then scopeBindLocal ctx locals (@array.getOr ps 0 "_") retTy else ()
+          let (t, eeff) = checkExpr ctx u pkgId imports locals body
+          let _ = popScope ctx locals
           let _ = if not (isPoisonTy u t) then unifyAt ctx u TBool t (exprSpanOf body) else ()
           checkPureRowEmpty ctx eeff (exprSpanOf body) "`ensures` contract"
         | _ ->
-          let inner = cloneLocals locals
-          let _ = @mutableMap.set inner "result" retTy
-          let (t, eeff) = checkExpr ctx u pkgId imports inner e
+          let _ = pushScope ctx
+          let _ = scopeBindLocal ctx locals "result" retTy
+          let (t, eeff) = checkExpr ctx u pkgId imports locals e
+          let _ = popScope ctx locals
           let _ = if not (isPoisonTy u t) then unifyAt ctx u TBool t (exprSpanOf e) else ()
           checkPureRowEmpty ctx eeff (exprSpanOf e) "`ensures` contract"
     checkEnsuresExprs ctx u pkgId imports locals retTy ens (i + 1) n
@@ -723,6 +778,8 @@ fn settleHelperEffects ctx u pid isMain imports fns names =
       let info = @mutableMap.getOr fns name (dummyFn ())
       let refs = @mutableMap.new ()
       let _ = @types_ast.collectExpr info.body name (@mutableMap.new ()) (@mutableMap.new ()) refs
+      let _ = @array.fold (\_ re -> @types_ast.collectExpr re name (@mutableMap.new ()) (@mutableMap.new ()) refs) () info.reqExprs
+      let _ = @array.fold (\_ ee -> @types_ast.collectExpr ee name (@mutableMap.new ()) (@mutableMap.new ()) refs) () info.ensExprs
       let _ = @array.fold (\_ callee ->
         if not (@mutableMap.has fns callee) then ()
         else

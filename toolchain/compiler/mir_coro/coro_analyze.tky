@@ -4,7 +4,7 @@ fn capIdMaySuspend : @types.CapId -> Bool
 fn capIdMaySuspend cap =
   match cap with
     | @types.CapBuiltin name ->
-      name == "Async" || name == "Clock" || name == "Ffi"
+      name == "Async" || name == "Clock" || name == "Ffi" || name == "Random"
     | @types.CapUser _ -> true
 
 fn checkCapKeysSuspend : Map String @types.CapId -> Array String -> Int -> Int -> Bool
@@ -68,13 +68,60 @@ pub fn isHofBuiltinName name =
     | "array.mapWithIndex" -> true
     | _ -> false
 
+fn isEffectProvingAsyncClockBuiltin : String -> Bool
+fn isEffectProvingAsyncClockBuiltin name =
+  match name with
+    | "clock.sleepMs" -> true
+    | "clock.nowMs" -> true
+    | "clock.timeout" -> true
+    | "schedule.retry" -> true
+    | "fiber.yieldNow" -> true
+    | "fiber.fork" -> true
+    | "fiber.workerId" -> true
+    | "fiber.join" -> true
+    | "fiber.zip" -> true
+    | "fiber.all" -> true
+    | "fiber.race" -> true
+    | "deferred.make" -> true
+    | "deferred.await" -> true
+    | "queue.bounded" -> true
+    | "queue.unbounded" -> true
+    | "queue.size" -> true
+    | "queue.offer" -> true
+    | "queue.take" -> true
+    | "semaphore.make" -> true
+    | "semaphore.withPermits" -> true
+    | "sys.jobs" -> true
+    | _ -> false
+
 record AnalyzeCtx {
   analysis : CoroAnalysis,
   nonSuspendingByEffect : MutableMap String Int,
+  suspendingByEffect : MutableMap String Int,
+  nonSuspendingMonoPrefixes : MutableMap String Int,
+  suspendingMonoPrefixes : MutableMap String Int,
+  monoPrefixCollisions : MutableMap String Int,
+  userCapSlots : MutableMap Int Int,
+  hasWs : Bool,
+  hasAnyDynamicLayer : Bool,
+  slotHasLayer : MutableMap Int Int,
+  slotDynamicOrUnknown : MutableMap Int Int,
+  slotOpClosures : MutableMap String (Array String),
+  fnStaticLayerLocals : MutableMap String (MutableMap Int Int),
+  closStaticLayerLocals : MutableMap String (MutableMap Int Int),
   swiftAsyncIds : MutableMap String Int,
   kotlinAsyncIds : MutableMap String Int,
   wasmAsyncIds : MutableMap String Int,
   anyClosCanSuspend : Bool,
+  canSuspendClosuresNonSusp : MutableMap String Int,
+  nonSuspClosCanSuspend : MutableMap String Int,
+  anyNonSuspClosCanSuspend : Bool,
+  seenCreatedClosures : MutableMap String Int,
+  escapingClosures : MutableMap String Int,
+  closMayHaveSuspContext : MutableMap String Int,
+  seenAhofCallers : MutableMap String Int,
+  ahofMayHaveSuspContext : MutableMap String Int,
+  closProvesSuspEff : MutableMap String Int,
   fnOrigins : MutableMap String FnClosureOrigins,
   closOrigins : MutableMap String FnClosureOrigins
 }
@@ -86,24 +133,158 @@ fn markSym m sym =
     let _ = @mutableMap.set m sym 1
     true
 
-fn collectPkgEffectsAndForeigns : @types.CheckedPkg -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
-fn collectPkgEffectsAndForeigns pkg nonSusp pureFns =
-  let _ = collectPkgFnEffects pkg pkg.pkgId pkg.fnNames 0 (@array.len pkg.fnNames) nonSusp
+fn parseDecDigits : String -> Int -> Int -> (Int, Int)
+fn parseDecDigits s i n =
+  parseDecDigitsLoop s i n 0 0
+
+fn parseDecDigitsLoop : String -> Int -> Int -> Int -> Int -> (Int, Int)
+fn parseDecDigitsLoop s i n acc count =
+  if i < 0 || i >= n then
+    if count > 0 then (i, acc) else (-1, 0)
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b >= 48 && b <= 57 then
+      let d = b - 48
+      if acc > 100000000 then (-1, 0)
+      else parseDecDigitsLoop s (i + 1) n (acc * 10 + d) (count + 1)
+    else if count > 0 then (i, acc)
+    else (-1, 0)
+
+fn findUnitPkgStart : String -> Int -> Int -> Int
+fn findUnitPkgStart s i n =
+  if i < 0 || i + 1 >= n then -1
+  else if @str.byteAtOr s i (-1) == 95 && @str.byteAtOr s (i + 1) (-1) == 112 then i + 1
+  else findUnitPkgStart s (i + 1) n
+
+fn extractMonoKey : String -> String
+fn extractMonoKey sym =
+  let n = @str.len sym
+  let pStart =
+    if @str.startsWith sym "tky_mono_g_" then 11
+    else if @str.startsWith sym "tky_mono_u" then findUnitPkgStart sym 10 n
+    else -1
+  if pStart < 0 || pStart >= n || @str.byteAtOr sym pStart (-1) != 112 then ""
+  else
+    let (afterPid, _) = parseDecDigits sym (pStart + 1) n
+    if afterPid < 0 || afterPid >= n || @str.byteAtOr sym afterPid (-1) != 95 then ""
+    else
+      let (afterLen, nameLen) = parseDecDigits sym (afterPid + 1) n
+      if afterLen < 0 || nameLen <= 0 || afterLen >= n || @str.byteAtOr sym afterLen (-1) != 95 then ""
+      else
+        let nameStart = afterLen + 1
+        let nameEnd = nameStart + nameLen
+        if nameEnd + 2 > n then ""
+        else if @str.byteAtOr sym nameEnd (-1) == 95 && @str.byteAtOr sym (nameEnd + 1) (-1) == 95 then
+          @str.sliceClamped sym pStart nameEnd
+        else ""
+
+fn fnIsNonSuspendingByEffect : AnalyzeCtx -> String -> Bool with { Mut }
+fn fnIsNonSuspendingByEffect ctx sym =
+  if @mutableMap.has ctx.nonSuspendingByEffect sym then true
+  else if @mutableMap.has ctx.suspendingByEffect sym then false
+  else if isCallerContextSynthFn sym then
+    @mutableMap.has ctx.seenAhofCallers sym && not (@mutableMap.has ctx.ahofMayHaveSuspContext sym)
+  else
+    let base0 = if @str.startsWith sym "tky_own0_" then @str.sliceClamped sym 9 (@str.len sym) else sym
+    let base = stripClosureSpecSuffix base0
+    if base != sym && @mutableMap.has ctx.nonSuspendingByEffect base then true
+    else if base != sym && @mutableMap.has ctx.suspendingByEffect base then false
+    else
+      let mk = extractMonoKey base
+      if @str.len mk == 0 || @mutableMap.has ctx.monoPrefixCollisions mk then false
+      else @mutableMap.has ctx.nonSuspendingMonoPrefixes mk
+
+fn fnIsSuspendingByEffect : AnalyzeCtx -> String -> Bool with { Mut }
+fn fnIsSuspendingByEffect ctx sym =
+  if @mutableMap.has ctx.suspendingByEffect sym then true
+  else if @mutableMap.has ctx.nonSuspendingByEffect sym then false
+  else
+    let base0 = if @str.startsWith sym "tky_own0_" then @str.sliceClamped sym 9 (@str.len sym) else sym
+    let base = stripClosureSpecSuffix base0
+    if base != sym && @mutableMap.has ctx.suspendingByEffect base then true
+    else if base != sym && @mutableMap.has ctx.nonSuspendingByEffect base then false
+    else
+      let mk = extractMonoKey base
+      if @str.len mk == 0 || @mutableMap.has ctx.monoPrefixCollisions mk then false
+      else @mutableMap.has ctx.suspendingMonoPrefixes mk
+
+fn registerMonoPrefix :
+  Int -> String -> String -> Bool ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn registerMonoPrefix pid fname sym maySusp seenMono nonSuspMono suspMono collisions =
+  let prefix = "tky_fn_p" ++ @int.toString pid ++ "_"
+  let clean = @str.sliceClamped sym (@str.len prefix) (@str.len sym)
+  if @str.len clean == 0 then ()
+  else
+    let mk = "p" ++ @int.toString pid ++ "_" ++ @int.toString (@str.len clean) ++ "_" ++ clean
+    if @mutableMap.has seenMono mk then
+      let prev = @mutableMap.getOr seenMono mk ""
+      if prev != fname then
+        let _ = @mutableMap.set collisions mk 1
+        ()
+      else ()
+    else
+      let _ = @mutableMap.set seenMono mk fname
+      if maySusp then
+        let _ = @mutableMap.set suspMono mk 1
+        ()
+      else
+        let _ = @mutableMap.set nonSuspMono mk 1
+        ()
+
+fn collectPkgCapSlots : @types.CheckedPkg -> Array String -> Int -> Int -> MutableMap Int Int -> Unit with { Mut }
+fn collectPkgCapSlots pkg names i n out =
+  if i < 0 || i >= n || i >= @array.len names then ()
+  else
+    let cname = @array.at names i
+    let _ =
+      if @map.has pkg.caps cname then
+        let cinfo = @map.getOr pkg.caps cname (@mir_type.dummyCap ())
+        if cinfo.capSlot >= 0 then @mutableMap.set out cinfo.capSlot 1 else ()
+      else ()
+    collectPkgCapSlots pkg names (i + 1) n out
+
+fn collectWsCapSlots : MutableMap String Int -> Array String -> Int -> Int -> MutableMap Int Int -> Unit with { Mut }
+fn collectWsCapSlots capSlots ks i n out =
+  if i < 0 || i >= n || i >= @array.len ks then ()
+  else
+    let slot = @mutableMap.getOr capSlots (@array.at ks i) (-1)
+    let _ = if slot >= 0 then @mutableMap.set out slot 1 else ()
+    collectWsCapSlots capSlots ks (i + 1) n out
+
+fn collectPkgEffectsAndForeigns :
+  @types.CheckedPkg -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableMap Int Int -> Unit with { Mut }
+fn collectPkgEffectsAndForeigns pkg nonSusp susp pureFns seenMono nonSuspMono suspMono collisions userSlots =
+  let _ = collectPkgFnEffects pkg pkg.pkgId pkg.fnNames 0 (@array.len pkg.fnNames) nonSusp susp seenMono nonSuspMono suspMono collisions
+  let _ = collectPkgCapSlots pkg pkg.capNames 0 (@array.len pkg.capNames) userSlots
   collectPkgForeignPures pkg pkg.foreignFnNames 0 (@array.len pkg.foreignFnNames) pureFns
 
-fn collectPkgFnEffects : @types.CheckedPkg -> Int -> Array String -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
-fn collectPkgFnEffects pkg pid names i n nonSusp =
+fn collectPkgFnEffects :
+  @types.CheckedPkg -> Int -> Array String -> Int -> Int ->
+  MutableMap String Int -> MutableMap String Int ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn collectPkgFnEffects pkg pid names i n nonSusp susp seenMono nonSuspMono suspMono collisions =
   if i < 0 || i >= n || i >= @array.len names then ()
   else
     let fname = @array.at names i
     let _ =
       if @map.has pkg.fns fname then
         let fi = @map.getOr pkg.fns fname (@mir_type.dummyFn ())
-        if not (effectRowMaySuspend fi.effects) then
-          @mutableMap.set nonSusp (@mir_type.fnSymbol pid fname) 1
-        else ()
+        let sym = @mir_type.fnSymbol pid fname
+        let ownSym = @mir_type.ownedArg0SymFor pkg.path fname sym
+        let maySusp = effectRowMaySuspend fi.effects
+        let _ =
+          if maySusp then
+            let _ = @mutableMap.set susp sym 1
+            if ownSym != sym then @mutableMap.set susp ownSym 1 else ()
+          else
+            let _ = @mutableMap.set nonSusp sym 1
+            if ownSym != sym then @mutableMap.set nonSusp ownSym 1 else ()
+        registerMonoPrefix pid fname sym maySusp seenMono nonSuspMono suspMono collisions
       else ()
-    collectPkgFnEffects pkg pid names (i + 1) n nonSusp
+    collectPkgFnEffects pkg pid names (i + 1) n nonSusp susp seenMono nonSuspMono suspMono collisions
 
 fn collectPkgForeignPures : @types.CheckedPkg -> Array String -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
 fn collectPkgForeignPures pkg names i n pureFns =
@@ -119,12 +300,16 @@ fn collectPkgForeignPures pkg names i n pureFns =
       else ()
     collectPkgForeignPures pkg names (i + 1) n pureFns
 
-fn collectAllWsMeta : Array @types.CheckedPkg -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
-fn collectAllWsMeta pkgs i n nonSusp pureFns =
+fn collectAllWsMeta :
+  Array @types.CheckedPkg -> Int -> Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableMap String String -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableMap Int Int -> Unit with { Mut }
+fn collectAllWsMeta pkgs i n nonSusp susp pureFns seenMono nonSuspMono suspMono collisions userSlots =
   if i < 0 || i >= n || i >= @array.len pkgs then ()
   else
-    let _ = collectPkgEffectsAndForeigns (@array.at pkgs i) nonSusp pureFns
-    collectAllWsMeta pkgs (i + 1) n nonSusp pureFns
+    let _ = collectPkgEffectsAndForeigns (@array.at pkgs i) nonSusp susp pureFns seenMono nonSuspMono suspMono collisions userSlots
+    collectAllWsMeta pkgs (i + 1) n nonSusp susp pureFns seenMono nonSuspMono suspMono collisions userSlots
 
 fn indexSwiftDecls : Array @mir.MirSwiftForeignDecl -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
 fn indexSwiftDecls ds i n out =
@@ -150,139 +335,431 @@ fn indexWasmDecls ds i n asyncOut =
     let _ = if d.isAsync then @mutableMap.set asyncOut (@int.toString d.id) 1 else ()
     indexWasmDecls ds (i + 1) n asyncOut
 
-fn scanStmt : AnalyzeCtx -> FnClosureOrigins -> Bool -> @mir.MirStmt -> Bool with { Mut }
-fn scanStmt ctx orig allowSuspByEffect stmt =
+fn capSlotOpMaySuspend : AnalyzeCtx -> Int -> Int -> Bool with { Mut }
+fn capSlotOpMaySuspend ctx slot opIdx =
+  if opIdx == 2147483647 then false
+  else if not ctx.hasWs || not (@mutableMap.has ctx.slotHasLayer slot) || @mutableMap.has ctx.slotDynamicOrUnknown slot then
+    ctx.anyClosCanSuspend
+  else
+    let key = slotOpKey slot opIdx
+    if not (@mutableMap.has ctx.slotOpClosures key) then ctx.anyClosCanSuspend
+    else
+      let syms = @mutableMap.getOr ctx.slotOpClosures key []
+      symsMaySuspendMap syms ctx.analysis.canSuspendClosures 0 (@array.len syms) false
+
+fn layerProvideMaySuspend : AnalyzeCtx -> FnClosureOrigins -> MutableMap Int Int -> Array Int -> Bool with { Mut }
+fn layerProvideMaySuspend ctx orig staticLayerLocals args =
+  if @array.len args < 2 then ctx.anyClosCanSuspend
+  else
+    let layLocal = @array.at args 0
+    let thunkLocal = @array.at args 1
+    let layBuildMaySusp =
+      if ctx.hasWs && (not ctx.hasAnyDynamicLayer || @mutableMap.has staticLayerLocals layLocal) then false
+      else ctx.anyClosCanSuspend
+    let thunkMaySusp = closureLocalMaySuspend orig ctx.analysis ctx.anyClosCanSuspend thunkLocal
+    layBuildMaySusp || thunkMaySusp
+
+fn scanStmt : AnalyzeCtx -> FnClosureOrigins -> MutableMap Int Int -> Bool -> @mir.MirStmt -> Bool with { Mut }
+fn scanStmt ctx orig staticLayers allowSuspByEffect stmt =
   let a = ctx.analysis
+  let closFallback = if allowSuspByEffect then ctx.anyClosCanSuspend else ctx.anyNonSuspClosCanSuspend
   match stmt with
     | @mir.MCallDirect _ calleeSym _ _ ->
-      allowSuspByEffect && @mutableMap.has a.canSuspendFns calleeSym
+      @mutableMap.has a.canSuspendFns calleeSym
     | @mir.MCallClosure _ clos _ _ ->
-      allowSuspByEffect && closureLocalMaySuspend orig a ctx.anyClosCanSuspend clos
-    | @mir.MCapGetOp _ _ _ _ ->
-      allowSuspByEffect && ctx.anyClosCanSuspend
+      closureLocalMaySuspend orig a closFallback clos
+    | @mir.MCapGetOp _ slot opIdx _ ->
+      if opIdx == 2147483647 then false
+      else if allowSuspByEffect || @mutableMap.has ctx.userCapSlots slot then capSlotOpMaySuspend ctx slot opIdx
+      else false
     | @mir.MCallBuiltin _ name args _ ->
-      scanBuiltin ctx orig allowSuspByEffect name args
+      scanBuiltin ctx orig staticLayers allowSuspByEffect name args
     | @mir.MCallBuiltinUnchecked _ name args _ ->
-      scanBuiltin ctx orig allowSuspByEffect name args
+      scanBuiltin ctx orig staticLayers allowSuspByEffect name args
     | @mir.MCallForeign _ _ _ _ -> false
     | @mir.MCallForeignTs _ _ _ _ _ -> false
     | @mir.MCallForeignSwift _ did _ _ _ ->
-      allowSuspByEffect && @mutableMap.has ctx.swiftAsyncIds (@int.toString did)
-    | @mir.MCallForeignKotlin _ did _ _ _ ->
-      allowSuspByEffect && @mutableMap.has ctx.kotlinAsyncIds (@int.toString did)
+      @mutableMap.has ctx.swiftAsyncIds (@int.toString did)
+    | @mir.MCallForeignKotlin _ _ _ _ _ ->
+      true
     | @mir.MCallForeignWasm _ did _ _ ->
       @mutableMap.has ctx.wasmAsyncIds (@int.toString did)
     | @mir.MIf _ tb eb _ _ _ ->
-      scanStmts ctx orig allowSuspByEffect tb 0 (@array.len tb) false
-        || scanStmts ctx orig allowSuspByEffect eb 0 (@array.len eb) false
+      scanStmts ctx orig staticLayers allowSuspByEffect tb 0 (@array.len tb) false
+        || scanStmts ctx orig staticLayers allowSuspByEffect eb 0 (@array.len eb) false
     | @mir.MMatch _ arms _ ->
-      scanMatchArms ctx orig allowSuspByEffect arms 0 (@array.len arms) false
+      scanMatchArms ctx orig staticLayers allowSuspByEffect arms 0 (@array.len arms) false
     | @mir.MCatch tb _ _ arms _ ->
-      scanStmts ctx orig allowSuspByEffect tb 0 (@array.len tb) false
-        || scanCatchArms ctx orig allowSuspByEffect arms 0 (@array.len arms) false
+      scanStmts ctx orig staticLayers allowSuspByEffect tb 0 (@array.len tb) false
+        || scanCatchArms ctx orig staticLayers allowSuspByEffect arms 0 (@array.len arms) false
     | @mir.MWithLayerEnv _ _ _ body ->
-      scanStmts ctx orig allowSuspByEffect body 0 (@array.len body) false
+      scanStmts ctx orig staticLayers true body 0 (@array.len body) false
     | @mir.MStripMinedLoop _ _ _ _ _ body ->
-      scanStmts ctx orig allowSuspByEffect body 0 (@array.len body) false
+      scanStmts ctx orig staticLayers allowSuspByEffect body 0 (@array.len body) false
     | _ -> false
 
-fn scanBuiltin : AnalyzeCtx -> FnClosureOrigins -> Bool -> String -> Array Int -> Bool with { Mut }
-fn scanBuiltin ctx orig allowSuspByEffect name args =
+fn scanBuiltin : AnalyzeCtx -> FnClosureOrigins -> MutableMap Int Int -> Bool -> String -> Array Int -> Bool with { Mut }
+fn scanBuiltin ctx orig staticLayers allowSuspByEffect name args =
   if isDirectSuspendingBuiltinName name then true
+  else if name == "layer.provide" then layerProvideMaySuspend ctx orig staticLayers args
   else if isScopedSuspendingBuiltinName name then
-    allowSuspByEffect && scopedBuiltinSiteMaySuspend orig ctx.analysis ctx.anyClosCanSuspend name args
+    let closFallback = if allowSuspByEffect then ctx.anyClosCanSuspend else ctx.anyNonSuspClosCanSuspend
+    scopedBuiltinSiteMaySuspend orig ctx.analysis closFallback name args
   else if isHofBuiltinName name then
-    allowSuspByEffect && hofBuiltinSiteMaySuspend orig ctx.analysis ctx.anyClosCanSuspend name args
+    let closFallback = if allowSuspByEffect then ctx.anyClosCanSuspend else ctx.anyNonSuspClosCanSuspend
+    hofBuiltinSiteMaySuspend orig ctx.analysis closFallback name args
   else false
 
-fn scanStmts : AnalyzeCtx -> FnClosureOrigins -> Bool -> Array @mir.MirStmt -> Int -> Int -> Bool -> Bool with { Mut }
-fn scanStmts ctx orig allowSuspByEffect stmts i n accS =
+fn scanStmts : AnalyzeCtx -> FnClosureOrigins -> MutableMap Int Int -> Bool -> Array @mir.MirStmt -> Int -> Int -> Bool -> Bool with { Mut }
+fn scanStmts ctx orig staticLayers allowSuspByEffect stmts i n accS =
   if i < 0 || i >= n || i >= @array.len stmts then accS
   else
-    let s = scanStmt ctx orig allowSuspByEffect (@array.at stmts i)
-    scanStmts ctx orig allowSuspByEffect stmts (i + 1) n (accS || s)
+    let s = scanStmt ctx orig staticLayers allowSuspByEffect (@array.at stmts i)
+    scanStmts ctx orig staticLayers allowSuspByEffect stmts (i + 1) n (accS || s)
 
-fn scanMatchArms : AnalyzeCtx -> FnClosureOrigins -> Bool -> Array @mir.MirMatchArm -> Int -> Int -> Bool -> Bool with { Mut }
-fn scanMatchArms ctx orig allowSuspByEffect arms i n accS =
+fn scanMatchArms : AnalyzeCtx -> FnClosureOrigins -> MutableMap Int Int -> Bool -> Array @mir.MirMatchArm -> Int -> Int -> Bool -> Bool with { Mut }
+fn scanMatchArms ctx orig staticLayers allowSuspByEffect arms i n accS =
   if i < 0 || i >= n || i >= @array.len arms then accS
   else
     let a = @array.at arms i
-    let s = scanStmts ctx orig allowSuspByEffect a.body 0 (@array.len a.body) false
-    scanMatchArms ctx orig allowSuspByEffect arms (i + 1) n (accS || s)
+    let s = scanStmts ctx orig staticLayers allowSuspByEffect a.body 0 (@array.len a.body) false
+    scanMatchArms ctx orig staticLayers allowSuspByEffect arms (i + 1) n (accS || s)
 
-fn scanCatchArms : AnalyzeCtx -> FnClosureOrigins -> Bool -> Array @mir.MirCatchArm -> Int -> Int -> Bool -> Bool with { Mut }
-fn scanCatchArms ctx orig allowSuspByEffect arms i n accS =
+fn scanCatchArms : AnalyzeCtx -> FnClosureOrigins -> MutableMap Int Int -> Bool -> Array @mir.MirCatchArm -> Int -> Int -> Bool -> Bool with { Mut }
+fn scanCatchArms ctx orig staticLayers allowSuspByEffect arms i n accS =
   if i < 0 || i >= n || i >= @array.len arms then accS
   else
     let a = @array.at arms i
-    let s = scanStmts ctx orig allowSuspByEffect a.body 0 (@array.len a.body) false
-    scanCatchArms ctx orig allowSuspByEffect arms (i + 1) n (accS || s)
+    let s = scanStmts ctx orig staticLayers allowSuspByEffect a.body 0 (@array.len a.body) false
+    scanCatchArms ctx orig staticLayers allowSuspByEffect arms (i + 1) n (accS || s)
+
+fn scanNonSuspClosStmt : AnalyzeCtx -> FnClosureOrigins -> MutableMap Int Int -> @mir.MirStmt -> Bool with { Mut }
+fn scanNonSuspClosStmt ctx orig staticLayers stmt =
+  let a = ctx.analysis
+  match stmt with
+    | @mir.MCallDirect _ calleeSym _ _ ->
+      @mutableMap.has a.canSuspendFns calleeSym
+    | @mir.MCallClosure _ clos _ _ ->
+      closureLocalMaySuspendMap orig ctx.canSuspendClosuresNonSusp ctx.anyNonSuspClosCanSuspend clos
+    | @mir.MCapGetOp _ slot opIdx _ ->
+      if opIdx == 2147483647 then false
+      else if @mutableMap.has ctx.userCapSlots slot then capSlotOpMaySuspend ctx slot opIdx
+      else false
+    | @mir.MCallBuiltin _ name args _ ->
+      scanNonSuspClosBuiltin ctx orig staticLayers name args
+    | @mir.MCallBuiltinUnchecked _ name args _ ->
+      scanNonSuspClosBuiltin ctx orig staticLayers name args
+    | @mir.MCallForeign _ _ _ _ -> false
+    | @mir.MCallForeignTs _ _ _ _ _ -> false
+    | @mir.MCallForeignSwift _ did _ _ _ ->
+      @mutableMap.has ctx.swiftAsyncIds (@int.toString did)
+    | @mir.MCallForeignKotlin _ _ _ _ _ ->
+      true
+    | @mir.MCallForeignWasm _ did _ _ ->
+      @mutableMap.has ctx.wasmAsyncIds (@int.toString did)
+    | @mir.MIf _ tb eb _ _ _ ->
+      scanNonSuspClosStmts ctx orig staticLayers tb 0 (@array.len tb) false
+        || scanNonSuspClosStmts ctx orig staticLayers eb 0 (@array.len eb) false
+    | @mir.MMatch _ arms _ ->
+      scanNonSuspClosMatchArms ctx orig staticLayers arms 0 (@array.len arms) false
+    | @mir.MCatch tb _ _ arms _ ->
+      scanNonSuspClosStmts ctx orig staticLayers tb 0 (@array.len tb) false
+        || scanNonSuspClosCatchArms ctx orig staticLayers arms 0 (@array.len arms) false
+    | @mir.MWithLayerEnv _ _ _ body ->
+      scanStmts ctx orig staticLayers true body 0 (@array.len body) false
+    | @mir.MStripMinedLoop _ _ _ _ _ body ->
+      scanNonSuspClosStmts ctx orig staticLayers body 0 (@array.len body) false
+    | _ -> false
+
+fn scanNonSuspClosBuiltin : AnalyzeCtx -> FnClosureOrigins -> MutableMap Int Int -> String -> Array Int -> Bool with { Mut }
+fn scanNonSuspClosBuiltin ctx orig staticLayers name args =
+  if isDirectSuspendingBuiltinName name then true
+  else if name == "layer.provide" then layerProvideMaySuspend ctx orig staticLayers args
+  else if isScopedSuspendingBuiltinName name then
+    scopedBuiltinSiteMaySuspendMap orig ctx.canSuspendClosuresNonSusp ctx.anyNonSuspClosCanSuspend name args
+  else if isHofBuiltinName name then
+    hofBuiltinSiteMaySuspendMap orig ctx.canSuspendClosuresNonSusp ctx.anyNonSuspClosCanSuspend name args
+  else false
+
+fn scanNonSuspClosStmts : AnalyzeCtx -> FnClosureOrigins -> MutableMap Int Int -> Array @mir.MirStmt -> Int -> Int -> Bool -> Bool with { Mut }
+fn scanNonSuspClosStmts ctx orig staticLayers stmts i n accS =
+  if i < 0 || i >= n || i >= @array.len stmts then accS
+  else
+    let s = scanNonSuspClosStmt ctx orig staticLayers (@array.at stmts i)
+    scanNonSuspClosStmts ctx orig staticLayers stmts (i + 1) n (accS || s)
+
+fn scanNonSuspClosMatchArms : AnalyzeCtx -> FnClosureOrigins -> MutableMap Int Int -> Array @mir.MirMatchArm -> Int -> Int -> Bool -> Bool with { Mut }
+fn scanNonSuspClosMatchArms ctx orig staticLayers arms i n accS =
+  if i < 0 || i >= n || i >= @array.len arms then accS
+  else
+    let a = @array.at arms i
+    let s = scanNonSuspClosStmts ctx orig staticLayers a.body 0 (@array.len a.body) false
+    scanNonSuspClosMatchArms ctx orig staticLayers arms (i + 1) n (accS || s)
+
+fn scanNonSuspClosCatchArms : AnalyzeCtx -> FnClosureOrigins -> MutableMap Int Int -> Array @mir.MirCatchArm -> Int -> Int -> Bool -> Bool with { Mut }
+fn scanNonSuspClosCatchArms ctx orig staticLayers arms i n accS =
+  if i < 0 || i >= n || i >= @array.len arms then accS
+  else
+    let a = @array.at arms i
+    let s = scanNonSuspClosStmts ctx orig staticLayers a.body 0 (@array.len a.body) false
+    scanNonSuspClosCatchArms ctx orig staticLayers arms (i + 1) n (accS || s)
 
 fn scanFnPass : AnalyzeCtx -> Array @mir.MirFn -> Int -> Int -> Bool -> Bool with { Mut }
 fn scanFnPass ctx fns i n changed =
   if i < 0 || i >= n || i >= @array.len fns then changed
   else
     let f = @array.at fns i
-    let allowSusp = not (@mutableMap.has ctx.nonSuspendingByEffect f.symbol)
+    let allowSusp = not (fnIsNonSuspendingByEffect ctx f.symbol)
     let orig = @mutableMap.getOr ctx.fnOrigins f.symbol (emptyClosureOrigins ())
-    let s = scanStmts ctx orig allowSusp f.body 0 (@array.len f.body) false
+    let staticLayers = @mutableMap.getOr ctx.fnStaticLayerLocals f.symbol (@mutableMap.new ())
+    let s = scanStmts ctx orig staticLayers allowSusp f.body 0 (@array.len f.body) false
     let c1 = if s then markSym ctx.analysis.canSuspendFns f.symbol else false
     scanFnPass ctx fns (i + 1) n (changed || c1)
 
-fn scanClosPass : AnalyzeCtx -> Array @mir.MirClosureFn -> Int -> Int -> Bool -> (Bool, Bool) with { Mut }
+fn scanClosPass : AnalyzeCtx -> Array @mir.MirClosureFn -> Int -> Int -> Bool -> (Bool, Bool, Bool) with { Mut }
 fn scanClosPass ctx cs i n changed =
   if i < 0 || i >= n || i >= @array.len cs then
-    (changed, @mutableMap.len ctx.analysis.canSuspendClosures > 0)
+    (changed, @mutableMap.len ctx.analysis.canSuspendClosures > 0, @mutableMap.len ctx.nonSuspClosCanSuspend > 0)
   else
     let c = @array.at cs i
+    let isEsc = not (@mutableMap.has ctx.seenCreatedClosures c.symbol) || @mutableMap.has ctx.escapingClosures c.symbol
+    let allowSuspForClos = isEsc || @mutableMap.has ctx.closMayHaveSuspContext c.symbol
     let orig = @mutableMap.getOr ctx.closOrigins c.symbol (emptyClosureOrigins ())
-    let s = scanStmts ctx orig true c.body 0 (@array.len c.body) false
-    let c1 = if s then markSym ctx.analysis.canSuspendClosures c.symbol else false
-    scanClosPass ctx cs (i + 1) n (changed || c1)
+    let staticLayers = @mutableMap.getOr ctx.closStaticLayerLocals c.symbol (@mutableMap.new ())
+    let sFull = scanStmts ctx orig staticLayers allowSuspForClos c.body 0 (@array.len c.body) false
+    let c1 = if sFull then markSym ctx.analysis.canSuspendClosures c.symbol else false
+    let sNonSusp = scanNonSuspClosStmts ctx orig staticLayers c.body 0 (@array.len c.body) false
+    let c2 = if sNonSusp then markSym ctx.canSuspendClosuresNonSusp c.symbol else false
+    let c3 =
+      if isEsc && sNonSusp && not (@mutableMap.has ctx.closProvesSuspEff c.symbol) then
+        markSym ctx.nonSuspClosCanSuspend c.symbol
+      else false
+    scanClosPass ctx cs (i + 1) n (changed || c1 || c2 || c3)
 
 fn runFixedPoint : AnalyzeCtx -> Array @mir.MirFn -> Array @mir.MirClosureFn -> CoroAnalysis with { Mut }
 fn runFixedPoint ctx fns cs =
   let cF = scanFnPass ctx fns 0 (@array.len fns) false
-  let (cC, anyCS) = scanClosPass ctx cs 0 (@array.len cs) false
-  let flagChanged = anyCS && not ctx.anyClosCanSuspend
+  let (cC, anyCS, anyNonSuspCS) = scanClosPass ctx cs 0 (@array.len cs) false
+  let flagChanged = (anyCS && not ctx.anyClosCanSuspend) || (anyNonSuspCS && not ctx.anyNonSuspClosCanSuspend)
   if cF || cC || flagChanged then
     let nextCtx = AnalyzeCtx {
       analysis = ctx.analysis,
       nonSuspendingByEffect = ctx.nonSuspendingByEffect,
+      suspendingByEffect = ctx.suspendingByEffect,
+      nonSuspendingMonoPrefixes = ctx.nonSuspendingMonoPrefixes,
+      suspendingMonoPrefixes = ctx.suspendingMonoPrefixes,
+      monoPrefixCollisions = ctx.monoPrefixCollisions,
+      userCapSlots = ctx.userCapSlots,
+      hasWs = ctx.hasWs,
+      hasAnyDynamicLayer = ctx.hasAnyDynamicLayer,
+      slotHasLayer = ctx.slotHasLayer,
+      slotDynamicOrUnknown = ctx.slotDynamicOrUnknown,
+      slotOpClosures = ctx.slotOpClosures,
+      fnStaticLayerLocals = ctx.fnStaticLayerLocals,
+      closStaticLayerLocals = ctx.closStaticLayerLocals,
       swiftAsyncIds = ctx.swiftAsyncIds,
       kotlinAsyncIds = ctx.kotlinAsyncIds,
       wasmAsyncIds = ctx.wasmAsyncIds,
       anyClosCanSuspend = anyCS,
+      canSuspendClosuresNonSusp = ctx.canSuspendClosuresNonSusp,
+      nonSuspClosCanSuspend = ctx.nonSuspClosCanSuspend,
+      anyNonSuspClosCanSuspend = anyNonSuspCS,
+      seenCreatedClosures = ctx.seenCreatedClosures,
+      escapingClosures = ctx.escapingClosures,
+      closMayHaveSuspContext = ctx.closMayHaveSuspContext,
+      seenAhofCallers = ctx.seenAhofCallers,
+      ahofMayHaveSuspContext = ctx.ahofMayHaveSuspContext,
+      closProvesSuspEff = ctx.closProvesSuspEff,
       fnOrigins = ctx.fnOrigins,
       closOrigins = ctx.closOrigins
     }
     runFixedPoint nextCtx fns cs
   else ctx.analysis
 
-fn precomputeFnOrigins : Array @mir.MirFn -> Int -> Int -> MutableMap String FnClosureOrigins -> Unit with { Mut }
-fn precomputeFnOrigins fns i n out =
+fn precomputeFnOrigins : Array @mir.MirFn -> Int -> Int -> Option (MutableMap String ClosureOrigin) -> MutableMap String FnClosureOrigins -> MutableMap String Int -> Unit with { Mut }
+fn precomputeFnOrigins fns i n slotOpOriginsOpt out overflowOut =
   if i < 0 || i >= n || i >= @array.len fns then ()
   else
     let f = @array.at fns i
-    let _ = @mutableMap.set out f.symbol (analyzeFnClosureOrigins f.localsCount f.body)
-    precomputeFnOrigins fns (i + 1) n out
+    let _ = @mutableMap.set out f.symbol (analyzeFnClosureOriginsWithCaps f.localsCount f.body None slotOpOriginsOpt overflowOut)
+    precomputeFnOrigins fns (i + 1) n slotOpOriginsOpt out overflowOut
 
-fn precomputeClosOrigins : Array @mir.MirClosureFn -> Int -> Int -> MutableMap String FnClosureOrigins -> Unit with { Mut }
-fn precomputeClosOrigins cs i n out =
+fn precomputeClosOrigins :
+  Array @mir.MirClosureFn -> Int -> Int -> Option (MutableMap String (MutableArray ClosureOrigin)) ->
+  Option (MutableMap String ClosureOrigin) ->
+  MutableMap String FnClosureOrigins -> MutableMap String Int -> Unit with { Mut }
+fn precomputeClosOrigins cs i n capMapOpt slotOpOriginsOpt out overflowOut =
   if i < 0 || i >= n || i >= @array.len cs then ()
   else
     let c = @array.at cs i
-    let _ = @mutableMap.set out c.symbol (analyzeFnClosureOrigins c.localsCount c.body)
-    precomputeClosOrigins cs (i + 1) n out
+    let capOpt =
+      match capMapOpt with
+        | None -> None
+        | Some cm ->
+          if @mutableMap.has cm c.symbol then
+            Some (@mutableArray.toArray (@mutableMap.getOr cm c.symbol (@mutableArray.new ())))
+          else None
+    let _ = @mutableMap.set out c.symbol (analyzeFnClosureOriginsWithCaps c.localsCount c.body capOpt slotOpOriginsOpt overflowOut)
+    precomputeClosOrigins cs (i + 1) n capMapOpt slotOpOriginsOpt out overflowOut
 
-fn collectUnitItems : Array @mir.PkgMirUnit -> Int -> Int -> MutableArray @mir.MirFn -> MutableArray @mir.MirClosureFn -> Unit with { Mut }
-fn collectUnitItems units i n fnOut clOut =
+fn collectFnCapOrigins :
+  Array @mir.MirFn -> Int -> Int -> MutableMap String FnClosureOrigins ->
+  MutableMap String (MutableArray ClosureOrigin) -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn collectFnCapOrigins fns i n fnOrig capMap seenCreated escapingOut =
+  if i < 0 || i >= n || i >= @array.len fns then ()
+  else
+    let f = @array.at fns i
+    let orig = @mutableMap.getOr fnOrig f.symbol (emptyClosureOrigins ())
+    let _ = collectCaptureOriginsStmts orig f.body 0 (@array.len f.body) capMap seenCreated escapingOut
+    collectFnCapOrigins fns (i + 1) n fnOrig capMap seenCreated escapingOut
+
+fn collectClosCapOrigins :
+  Array @mir.MirClosureFn -> Int -> Int -> MutableMap String FnClosureOrigins ->
+  MutableMap String (MutableArray ClosureOrigin) -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn collectClosCapOrigins cs i n clOrig capMap seenCreated escapingOut =
+  if i < 0 || i >= n || i >= @array.len cs then ()
+  else
+    let c = @array.at cs i
+    let orig = @mutableMap.getOr clOrig c.symbol (emptyClosureOrigins ())
+    let _ = collectCaptureOriginsStmts orig c.body 0 (@array.len c.body) capMap seenCreated escapingOut
+    collectClosCapOrigins cs (i + 1) n clOrig capMap seenCreated escapingOut
+
+fn collectAllFnAhofCallers : Array @mir.MirFn -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn collectAllFnAhofCallers fns i n seenAhofOut =
+  if i < 0 || i >= n || i >= @array.len fns then ()
+  else
+    let f = @array.at fns i
+    let _ = collectAhofCallersStmts f.symbol f.body 0 (@array.len f.body) seenAhofOut
+    collectAllFnAhofCallers fns (i + 1) n seenAhofOut
+
+fn collectAllClosAhofCallers : Array @mir.MirClosureFn -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn collectAllClosAhofCallers cs i n seenAhofOut =
+  if i < 0 || i >= n || i >= @array.len cs then ()
+  else
+    let c = @array.at cs i
+    let _ = collectAhofCallersStmts "" c.body 0 (@array.len c.body) seenAhofOut
+    collectAllClosAhofCallers cs (i + 1) n seenAhofOut
+
+fn markAllClosEscaping : Array @mir.MirClosureFn -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn markAllClosEscaping cs i n escapingOut =
+  if i < 0 || i >= n || i >= @array.len cs then ()
+  else
+    let c = @array.at cs i
+    let _ = @mutableMap.set escapingOut c.symbol 1
+    markAllClosEscaping cs (i + 1) n escapingOut
+
+fn markAllAhofSusp : Array @mir.MirFn -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn markAllAhofSusp fns i n ahofSuspOut =
+  if i < 0 || i >= n || i >= @array.len fns then ()
+  else
+    let f = @array.at fns i
+    let _ = if isCallerContextSynthFn f.symbol then @mutableMap.set ahofSuspOut f.symbol 1 else ()
+    markAllAhofSusp fns (i + 1) n ahofSuspOut
+
+fn collectFnEscapesPass :
+  AnalyzeCtx -> Array @mir.MirFn -> Int -> Int -> Bool -> Bool with { Mut }
+fn collectFnEscapesPass ctx fns i n changed =
+  if i < 0 || i >= n || i >= @array.len fns then changed
+  else
+    let f = @array.at fns i
+    let orig = @mutableMap.getOr ctx.fnOrigins f.symbol (emptyClosureOrigins ())
+    let inSusp = not (fnIsNonSuspendingByEffect ctx f.symbol)
+    let c1 = collectEscapingClosuresStmts orig f.body 0 (@array.len f.body) inSusp f.symbol ctx.escapingClosures ctx.closMayHaveSuspContext ctx.ahofMayHaveSuspContext false
+    let c2 = markLocalSyms orig f.retLocal ctx.escapingClosures
+    collectFnEscapesPass ctx fns (i + 1) n (changed || c1 || c2)
+
+fn collectClosEscapesPass :
+  AnalyzeCtx -> Array @mir.MirClosureFn -> Int -> Int -> Bool -> Bool with { Mut }
+fn collectClosEscapesPass ctx cs i n changed =
+  if i < 0 || i >= n || i >= @array.len cs then changed
+  else
+    let c = @array.at cs i
+    let orig = @mutableMap.getOr ctx.closOrigins c.symbol (emptyClosureOrigins ())
+    let cSuspCtx =
+      not (@mutableMap.has ctx.seenCreatedClosures c.symbol)
+        || @mutableMap.has ctx.escapingClosures c.symbol
+        || @mutableMap.has ctx.closMayHaveSuspContext c.symbol
+    let c1 = collectEscapingClosuresStmts orig c.body 0 (@array.len c.body) cSuspCtx "" ctx.escapingClosures ctx.closMayHaveSuspContext ctx.ahofMayHaveSuspContext false
+    let c2 = markLocalSyms orig c.retLocal ctx.escapingClosures
+    collectClosEscapesPass ctx cs (i + 1) n (changed || c1 || c2)
+
+fn runEscapeAndContextFixpoint : AnalyzeCtx -> Array @mir.MirFn -> Array @mir.MirClosureFn -> Int -> Unit with { Mut }
+fn runEscapeAndContextFixpoint ctx fns cs itersLeft =
+  if itersLeft <= 0 then
+    let _ = markAllClosEscaping cs 0 (@array.len cs) ctx.escapingClosures
+    markAllAhofSusp fns 0 (@array.len fns) ctx.ahofMayHaveSuspContext
+  else
+    let c1 = collectFnEscapesPass ctx fns 0 (@array.len fns) false
+    let c2 = collectClosEscapesPass ctx cs 0 (@array.len cs) false
+    if c1 || c2 then runEscapeAndContextFixpoint ctx fns cs (itersLeft - 1) else ()
+
+fn stmtProvesSuspEff : AnalyzeCtx -> Bool -> @mir.MirStmt -> Bool with { Mut }
+fn stmtProvesSuspEff ctx inLayerEnv stmt =
+  match stmt with
+    | @mir.MCallBuiltin _ name _ _ -> isEffectProvingAsyncClockBuiltin name
+    | @mir.MCallBuiltinUnchecked _ name _ _ -> isEffectProvingAsyncClockBuiltin name
+    | @mir.MCallDirect _ calleeSym _ _ ->
+      (not inLayerEnv) && fnIsSuspendingByEffect ctx calleeSym
+    | @mir.MCapGetOp _ slot _ _ ->
+      (not inLayerEnv) && @mutableMap.has ctx.userCapSlots slot
+    | @mir.MWithLayerEnv _ _ _ body ->
+      stmtsProveSuspEff ctx true body 0 (@array.len body)
+    | @mir.MIf _ tb eb _ _ _ ->
+      stmtsProveSuspEff ctx inLayerEnv tb 0 (@array.len tb)
+        || stmtsProveSuspEff ctx inLayerEnv eb 0 (@array.len eb)
+    | @mir.MMatch _ arms _ ->
+      matchArmsProveSuspEff ctx inLayerEnv arms 0 (@array.len arms)
+    | @mir.MCatch tb _ _ arms _ ->
+      stmtsProveSuspEff ctx inLayerEnv tb 0 (@array.len tb)
+        || catchArmsProveSuspEff ctx inLayerEnv arms 0 (@array.len arms)
+    | @mir.MStripMinedLoop _ _ _ _ _ body ->
+      stmtsProveSuspEff ctx inLayerEnv body 0 (@array.len body)
+    | _ -> false
+
+fn stmtsProveSuspEff : AnalyzeCtx -> Bool -> Array @mir.MirStmt -> Int -> Int -> Bool with { Mut }
+fn stmtsProveSuspEff ctx inLayerEnv stmts i n =
+  if i < 0 || i >= n || i >= @array.len stmts then false
+  else if stmtProvesSuspEff ctx inLayerEnv (@array.at stmts i) then true
+  else stmtsProveSuspEff ctx inLayerEnv stmts (i + 1) n
+
+fn matchArmsProveSuspEff : AnalyzeCtx -> Bool -> Array @mir.MirMatchArm -> Int -> Int -> Bool with { Mut }
+fn matchArmsProveSuspEff ctx inLayerEnv arms i n =
+  if i < 0 || i >= n || i >= @array.len arms then false
+  else
+    let a = @array.at arms i
+    if stmtsProveSuspEff ctx inLayerEnv a.body 0 (@array.len a.body) then true
+    else matchArmsProveSuspEff ctx inLayerEnv arms (i + 1) n
+
+fn catchArmsProveSuspEff : AnalyzeCtx -> Bool -> Array @mir.MirCatchArm -> Int -> Int -> Bool with { Mut }
+fn catchArmsProveSuspEff ctx inLayerEnv arms i n =
+  if i < 0 || i >= n || i >= @array.len arms then false
+  else
+    let a = @array.at arms i
+    if stmtsProveSuspEff ctx inLayerEnv a.body 0 (@array.len a.body) then true
+    else catchArmsProveSuspEff ctx inLayerEnv arms (i + 1) n
+
+fn precomputeClosProvesSuspEff : AnalyzeCtx -> Array @mir.MirClosureFn -> Int -> Int -> Unit with { Mut }
+fn precomputeClosProvesSuspEff ctx cs i n =
+  if i < 0 || i >= n || i >= @array.len cs then ()
+  else
+    let c = @array.at cs i
+    let _ =
+      if stmtsProveSuspEff ctx false c.body 0 (@array.len c.body) then
+        @mutableMap.set ctx.closProvesSuspEff c.symbol 1
+      else ()
+    precomputeClosProvesSuspEff ctx cs (i + 1) n
+
+fn collectUnitItems : Array @mir.PkgMirUnit -> Int -> Int -> MutableArray @mir.MirFn -> MutableArray @mir.MirClosureFn -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn collectUnitItems units i n fnOut clOut swiftAsync kotlinAsync wasmAsync =
   if i < 0 || i >= n || i >= @array.len units then ()
   else
     let u = @array.at units i
     let _ = pushFns u.functions 0 (@array.len u.functions) fnOut
     let _ = pushClos u.closures 0 (@array.len u.closures) clOut
-    collectUnitItems units (i + 1) n fnOut clOut
+    let _ = indexSwiftDecls u.swiftForeignDecls 0 (@array.len u.swiftForeignDecls) swiftAsync
+    let _ = indexKotlinDecls u.kotlinForeignDecls 0 (@array.len u.kotlinForeignDecls) kotlinAsync
+    let _ = indexWasmDecls u.wasmForeignDecls 0 (@array.len u.wasmForeignDecls) wasmAsync
+    collectUnitItems units (i + 1) n fnOut clOut swiftAsync kotlinAsync wasmAsync
 
 fn pushFns : Array @mir.MirFn -> Int -> Int -> MutableArray @mir.MirFn -> Unit with { Mut }
 fn pushFns xs i n out =
@@ -298,61 +775,200 @@ fn pushClos xs i n out =
     let _ = @mutableArray.push out (@array.at xs i)
     pushClos xs (i + 1) n out
 
-fn populateWsMeta : Option @types.CheckedWorkspace -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
-fn populateWsMeta wsOpt nonSusp pureFns =
+fn populateWsMeta :
+  Option @types.CheckedWorkspace ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableMap Int Int -> Unit with { Mut }
+fn populateWsMeta wsOpt nonSusp susp pureFns nonSuspMono suspMono collisions userSlots =
   match wsOpt with
-    | Some ws -> collectAllWsMeta ws.packages 0 (@array.len ws.packages) nonSusp pureFns
+    | Some ws ->
+      let seenMono = @mutableMap.new ()
+      let _ = collectAllWsMeta ws.packages 0 (@array.len ws.packages) nonSusp susp pureFns seenMono nonSuspMono suspMono collisions userSlots
+      let capKs = @mutableMap.keys ws.capSlots
+      collectWsCapSlots ws.capSlots capKs 0 (@array.len capKs) userSlots
     | None -> ()
+
+fn collectFnSlotLayers :
+  Array @mir.MirFn -> Int -> Int -> MutableMap String FnClosureOrigins ->
+  MutableMap Int Int -> MutableMap Int Int -> MutableMap String (MutableArray String) ->
+  Ref -> MutableMap String Int -> Unit with { Mut }
+fn collectFnSlotLayers fns i n fnOrig slotHasLayer slotDynamicOrUnknown slotOpClosMut hasDynLayerRef staticFns =
+  if i < 0 || i >= n || i >= @array.len fns then ()
+  else
+    let f = @array.at fns i
+    let orig = @mutableMap.getOr fnOrig f.symbol (emptyClosureOrigins ())
+    let _ = collectBodyLayerSlots orig f.body slotHasLayer slotDynamicOrUnknown slotOpClosMut hasDynLayerRef
+    let _ = if fnIsStaticSingleLayerFactory f then @mutableMap.set staticFns f.symbol 1 else ()
+    collectFnSlotLayers fns (i + 1) n fnOrig slotHasLayer slotDynamicOrUnknown slotOpClosMut hasDynLayerRef staticFns
+
+fn collectClosSlotLayers :
+  Array @mir.MirClosureFn -> Int -> Int -> MutableMap String FnClosureOrigins ->
+  MutableMap Int Int -> MutableMap Int Int -> MutableMap String (MutableArray String) -> Ref -> Unit with { Mut }
+fn collectClosSlotLayers cs i n clOrig slotHasLayer slotDynamicOrUnknown slotOpClosMut hasDynLayerRef =
+  if i < 0 || i >= n || i >= @array.len cs then ()
+  else
+    let c = @array.at cs i
+    let orig = @mutableMap.getOr clOrig c.symbol (emptyClosureOrigins ())
+    let _ = collectBodyLayerSlots orig c.body slotHasLayer slotDynamicOrUnknown slotOpClosMut hasDynLayerRef
+    collectClosSlotLayers cs (i + 1) n clOrig slotHasLayer slotDynamicOrUnknown slotOpClosMut hasDynLayerRef
+
+fn keySlotPrefix : String -> Int -> Int -> Int
+fn keySlotPrefix key i n =
+  if i < 0 || i >= n then -1
+  else if @str.byteAtOr key i (-1) == 58 then
+    let (_, slot) = parseDecDigits key 0 i
+    slot
+  else keySlotPrefix key (i + 1) n
+
+fn freezeSlotOpClosures :
+  MutableMap String (MutableArray String) -> Array String -> Int -> Int ->
+  MutableMap Int Int -> MutableMap String Int ->
+  MutableMap String (Array String) -> MutableMap String ClosureOrigin -> Unit with { Mut }
+fn freezeSlotOpClosures raw ks i n slotDynamicOrUnknown escapingOut frozenOut originsOut =
+  if i < 0 || i >= n || i >= @array.len ks then ()
+  else
+    let key = @array.at ks i
+    let syms = @mutableArray.toArray (@mutableMap.getOr raw key (@mutableArray.new ()))
+    let _ = @mutableMap.set frozenOut key syms
+    let slot = keySlotPrefix key 0 (@str.len key)
+    let _ =
+      if slot >= 0 && not (@mutableMap.has slotDynamicOrUnknown slot) then
+        if @array.len syms <= originCap () then
+          let _ = @mutableMap.set originsOut key (CoKnown syms)
+          ()
+        else
+          let _ = markArrSyms syms 0 (@array.len syms) escapingOut
+          let _ = @mutableMap.set originsOut key CoUnknown
+          ()
+      else ()
+    freezeSlotOpClosures raw ks (i + 1) n slotDynamicOrUnknown escapingOut frozenOut originsOut
+
+fn precomputeFnStaticLayers : Array @mir.MirFn -> Int -> Int -> MutableMap String Int -> MutableMap String (MutableMap Int Int) -> Unit with { Mut }
+fn precomputeFnStaticLayers fns i n staticFns out =
+  if i < 0 || i >= n || i >= @array.len fns then ()
+  else
+    let f = @array.at fns i
+    let _ = @mutableMap.set out f.symbol (analyzeStaticLayerLocals f.body staticFns)
+    precomputeFnStaticLayers fns (i + 1) n staticFns out
+
+fn precomputeClosStaticLayers : Array @mir.MirClosureFn -> Int -> Int -> MutableMap String Int -> MutableMap String (MutableMap Int Int) -> Unit with { Mut }
+fn precomputeClosStaticLayers cs i n staticFns out =
+  if i < 0 || i >= n || i >= @array.len cs then ()
+  else
+    let c = @array.at cs i
+    let _ = @mutableMap.set out c.symbol (analyzeStaticLayerLocals c.body staticFns)
+    precomputeClosStaticLayers cs (i + 1) n staticFns out
+
+fn runCoroAnalysis :
+  Array @mir.MirFn -> Array @mir.MirClosureFn -> Option @types.CheckedWorkspace ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> CoroAnalysis with { Mut }
+fn runCoroAnalysis fns cls wsOpt swiftAsync kotlinAsync wasmAsync =
+  let a = emptyCoroAnalysis ()
+  let nonSusp = @mutableMap.new ()
+  let susp = @mutableMap.new ()
+  let nonSuspMono = @mutableMap.new ()
+  let suspMono = @mutableMap.new ()
+  let collisions = @mutableMap.new ()
+  let userSlots = @mutableMap.new ()
+  let hasWs =
+    match wsOpt with
+      | Some _ -> true
+      | None -> false
+  let _ = populateWsMeta wsOpt nonSusp susp a.pureForeignSyms nonSuspMono suspMono collisions userSlots
+  let seenCreated = @mutableMap.new ()
+  let escaping = @mutableMap.new ()
+  let suspCtxClos = @mutableMap.new ()
+  let fnOrig = @mutableMap.new ()
+  let clOrig = @mutableMap.new ()
+  let capMap = @mutableMap.new ()
+  -- Pass A: initial closure origins without slot op feedback
+  let _ = precomputeFnOrigins fns 0 (@array.len fns) None fnOrig escaping
+  let _ = precomputeClosOrigins cls 0 (@array.len cls) None None clOrig escaping
+  let _ = collectFnCapOrigins fns 0 (@array.len fns) fnOrig capMap seenCreated escaping
+  let _ = collectClosCapOrigins cls 0 (@array.len cls) clOrig capMap seenCreated escaping
+  let _ = precomputeClosOrigins cls 0 (@array.len cls) (Some capMap) None clOrig escaping
+  let _ = collectClosCapOrigins cls 0 (@array.len cls) clOrig capMap seenCreated escaping
+  let _ = precomputeClosOrigins cls 0 (@array.len cls) (Some capMap) None clOrig escaping
+  -- Pass B: per-slot layer operations & static single-layer factories
+  let slotHasLayer = @mutableMap.new ()
+  let slotDynamicOrUnknown = @mutableMap.new ()
+  let slotOpClosMut = @mutableMap.new ()
+  let hasDynLayerRef = @ref.new 0
+  let staticSingleLayerFns = @mutableMap.new ()
+  let _ = collectFnSlotLayers fns 0 (@array.len fns) fnOrig slotHasLayer slotDynamicOrUnknown slotOpClosMut hasDynLayerRef staticSingleLayerFns
+  let _ = collectClosSlotLayers cls 0 (@array.len cls) clOrig slotHasLayer slotDynamicOrUnknown slotOpClosMut hasDynLayerRef
+  let slotOpClosures = @mutableMap.new ()
+  let slotOpOrigins = @mutableMap.new ()
+  let opKs = @mutableMap.keys slotOpClosMut
+  let _ = freezeSlotOpClosures slotOpClosMut opKs 0 (@array.len opKs) slotDynamicOrUnknown escaping slotOpClosures slotOpOrigins
+  -- Pass C: feed closed-world static slot op origins back into origin maps once
+  let _ =
+    if hasWs then
+      let _ = precomputeFnOrigins fns 0 (@array.len fns) (Some slotOpOrigins) fnOrig escaping
+      let _ = precomputeClosOrigins cls 0 (@array.len cls) (Some capMap) (Some slotOpOrigins) clOrig escaping
+      let _ = collectFnCapOrigins fns 0 (@array.len fns) fnOrig capMap seenCreated escaping
+      collectClosCapOrigins cls 0 (@array.len cls) clOrig capMap seenCreated escaping
+    else ()
+  -- Pass D: static single-layer local tracking per fn/closure
+  let fnStaticLayers = @mutableMap.new ()
+  let closStaticLayers = @mutableMap.new ()
+  let _ = precomputeFnStaticLayers fns 0 (@array.len fns) staticSingleLayerFns fnStaticLayers
+  let _ = precomputeClosStaticLayers cls 0 (@array.len cls) staticSingleLayerFns closStaticLayers
+  let ctx = AnalyzeCtx {
+    analysis = a,
+    nonSuspendingByEffect = nonSusp,
+    suspendingByEffect = susp,
+    nonSuspendingMonoPrefixes = nonSuspMono,
+    suspendingMonoPrefixes = suspMono,
+    monoPrefixCollisions = collisions,
+    userCapSlots = userSlots,
+    hasWs = hasWs,
+    hasAnyDynamicLayer = @ref.get hasDynLayerRef != 0,
+    slotHasLayer = slotHasLayer,
+    slotDynamicOrUnknown = slotDynamicOrUnknown,
+    slotOpClosures = slotOpClosures,
+    fnStaticLayerLocals = fnStaticLayers,
+    closStaticLayerLocals = closStaticLayers,
+    swiftAsyncIds = swiftAsync,
+    kotlinAsyncIds = kotlinAsync,
+    wasmAsyncIds = wasmAsync,
+    anyClosCanSuspend = false,
+    canSuspendClosuresNonSusp = @mutableMap.new (),
+    nonSuspClosCanSuspend = @mutableMap.new (),
+    anyNonSuspClosCanSuspend = false,
+    seenCreatedClosures = seenCreated,
+    escapingClosures = escaping,
+    closMayHaveSuspContext = suspCtxClos,
+    seenAhofCallers = @mutableMap.new (),
+    ahofMayHaveSuspContext = @mutableMap.new (),
+    closProvesSuspEff = @mutableMap.new (),
+    fnOrigins = fnOrig,
+    closOrigins = clOrig
+  }
+  -- Pass E: caller/escape/context fixpoint and suspendability fixpoint
+  let _ = collectAllFnAhofCallers fns 0 (@array.len fns) ctx.seenAhofCallers
+  let _ = collectAllClosAhofCallers cls 0 (@array.len cls) ctx.seenAhofCallers
+  let _ = runEscapeAndContextFixpoint ctx fns cls 16
+  let _ = precomputeClosProvesSuspEff ctx cls 0 (@array.len cls)
+  runFixedPoint ctx fns cls
 
 pub fn analyzeProgramCoro : @mir.MirProgram -> Option @types.CheckedWorkspace -> CoroAnalysis with { Mut }
 pub fn analyzeProgramCoro prog wsOpt =
-  let a = emptyCoroAnalysis ()
-  let nonSusp = @mutableMap.new ()
-  let _ = populateWsMeta wsOpt nonSusp a.pureForeignSyms
   let swiftAsync = @mutableMap.new ()
   let kotlinAsync = @mutableMap.new ()
   let wasmAsync = @mutableMap.new ()
   let _ = indexSwiftDecls prog.swiftForeignDecls 0 (@array.len prog.swiftForeignDecls) swiftAsync
   let _ = indexKotlinDecls prog.kotlinForeignDecls 0 (@array.len prog.kotlinForeignDecls) kotlinAsync
   let _ = indexWasmDecls prog.wasmForeignDecls 0 (@array.len prog.wasmForeignDecls) wasmAsync
-  let fnOrig = @mutableMap.new ()
-  let clOrig = @mutableMap.new ()
-  let _ = precomputeFnOrigins prog.functions 0 (@array.len prog.functions) fnOrig
-  let _ = precomputeClosOrigins prog.closures 0 (@array.len prog.closures) clOrig
-  let ctx = AnalyzeCtx {
-    analysis = a,
-    nonSuspendingByEffect = nonSusp,
-    swiftAsyncIds = swiftAsync,
-    kotlinAsyncIds = kotlinAsync,
-    wasmAsyncIds = wasmAsync,
-    anyClosCanSuspend = false,
-    fnOrigins = fnOrig,
-    closOrigins = clOrig
-  }
-  runFixedPoint ctx prog.functions prog.closures
+  runCoroAnalysis prog.functions prog.closures wsOpt swiftAsync kotlinAsync wasmAsync
 
 pub fn analyzeUnitsCoro : Array @mir.PkgMirUnit -> Option @types.CheckedWorkspace -> CoroAnalysis with { Mut }
 pub fn analyzeUnitsCoro units wsOpt =
-  let a = emptyCoroAnalysis ()
-  let nonSusp = @mutableMap.new ()
-  let _ = populateWsMeta wsOpt nonSusp a.pureForeignSyms
   let fnBuf = @mutableArray.new ()
   let clBuf = @mutableArray.new ()
-  let _ = collectUnitItems units 0 (@array.len units) fnBuf clBuf
-  let fns = @mutableArray.toArray fnBuf
-  let cls = @mutableArray.toArray clBuf
-  let fnOrig = @mutableMap.new ()
-  let clOrig = @mutableMap.new ()
-  let _ = precomputeFnOrigins fns 0 (@array.len fns) fnOrig
-  let _ = precomputeClosOrigins cls 0 (@array.len cls) clOrig
-  let ctx = AnalyzeCtx {
-    analysis = a,
-    nonSuspendingByEffect = nonSusp,
-    swiftAsyncIds = @mutableMap.new (),
-    kotlinAsyncIds = @mutableMap.new (),
-    wasmAsyncIds = @mutableMap.new (),
-    anyClosCanSuspend = false,
-    fnOrigins = fnOrig,
-    closOrigins = clOrig
-  }
-  runFixedPoint ctx fns cls
+  let swiftAsync = @mutableMap.new ()
+  let kotlinAsync = @mutableMap.new ()
+  let wasmAsync = @mutableMap.new ()
+  let _ = collectUnitItems units 0 (@array.len units) fnBuf clBuf swiftAsync kotlinAsync wasmAsync
+  runCoroAnalysis (@mutableArray.toArray fnBuf) (@mutableArray.toArray clBuf) wsOpt swiftAsync kotlinAsync wasmAsync

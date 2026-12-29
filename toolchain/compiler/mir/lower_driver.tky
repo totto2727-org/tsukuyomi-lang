@@ -37,16 +37,27 @@ fn collectTsCaps ctx caps ks i n out =
             @mutableArray.push out (MirTsCapDesc { name = cinfo.name, kind = TsCapUser cinfo.capSlot ops })
     collectTsCaps ctx caps ks (i + 1) n out
 
-fn registerNativeForeign : LowerCtx -> String -> @types.ForeignFnInfo -> Unit with { Mut }
+fn findForeignDeclBySym : MutableArray MirForeignDecl -> String -> Int -> Int with { Mut }
+fn findForeignDeclBySym ds sym i =
+  if i < 0 || i >= @mutableArray.len ds then -1
+  else if (@mutableArray.at ds i).cSymbol == sym then i
+  else findForeignDeclBySym ds sym (i + 1)
+
+fn registerNativeForeign : LowerCtx -> String -> @types.ForeignFnInfo -> Unit ! [IoError] with { Mut }
 fn registerNativeForeign ctx symbol ff =
-  if @mutableMap.has ctx.seenForeigns symbol then ()
+  let newParams = tyListToForeign ff.paramTys 0 (@array.len ff.paramTys) (@mutableArray.new ())
+  let newRet = tyToForeign ff.retTy
+  if @mutableMap.has ctx.seenForeigns symbol then
+    let idx = findForeignDeclBySym ctx.foreignDecls symbol 0
+    if idx >= 0 && idx < @mutableArray.len ctx.foreignDecls then
+      let prev = @mutableArray.at ctx.foreignDecls idx
+      if prev.params != newParams || prev.ret != newRet then
+        raise (IoError { message = "conflicting foreign C signature for symbol: " ++ symbol })
+      else ()
+    else ()
   else
     let _ = @mutableMap.set ctx.seenForeigns symbol 1
-    @mutableArray.push ctx.foreignDecls (MirForeignDecl {
-      cSymbol = symbol,
-      params = tyListToForeign ff.paramTys 0 (@array.len ff.paramTys) (@mutableArray.new ()),
-      ret = tyToForeign ff.retTy
-    })
+    @mutableArray.push ctx.foreignDecls (MirForeignDecl { cSymbol = symbol, params = newParams, ret = newRet })
 
 fn foreignModulePath : String -> String -> String ! [IoError] with { Fs }
 fn foreignModulePath dir path =
@@ -137,7 +148,13 @@ fn collectPkgForeigns ctx pkg names i n =
           })
         | _ ->
           let symbol = @mir_type.nativeForeignSymbol pkg.path ff
-          let _ = @mutableMap.set ctx.foreignSymPkg symbol pkg.pkgId
+          let _ =
+            if not (@mutableMap.has ctx.foreignSymPkg symbol) then
+              @mutableMap.set ctx.foreignSymPkg symbol pkg.pkgId
+            else
+              let prevPid = @mutableMap.getOr ctx.foreignSymPkg symbol (-1)
+              let prevStd = prevPid >= 0 && prevPid < @array.len ctx.ws.packages && (@array.at ctx.ws.packages prevPid).isStd
+              if pkg.isStd && not prevStd then @mutableMap.set ctx.foreignSymPkg symbol pkg.pkgId else ()
           registerNativeForeign ctx symbol ff
     collectPkgForeigns ctx pkg names (i + 1) n
 
@@ -492,7 +509,7 @@ fn lowerOnePkgFnConcrete ctx pkg fname finfo out =
   if @mir_lower_ext.tryLowerStdContainerHelperFn (makeMirLowerEmit ctx ctx.emitStates out) sym pkg finfo [] then ()
   else
     let paramSimds = @mir_type.buildParamSimdTys ctx.ws finfo.paramTys 0 (@array.len finfo.paramTys) (@mutableArray.new ())
-    let (isRetSimd, retSty) = tyToMirSimdTy ctx.ws finfo.retTy
+    let (isRetSimd, retSty) = @mir_lower_ext.tyToDirectSimdTy ctx.ws finfo.retTy
     let st = mkFnState ctx pkg.pkgId pkg.imports (@mutableMap.new ()) (@mutableMap.new ()) (@mutableMap.new ()) paramSimds
     let _ = bindFnParamsOwned0 st sym finfo.params finfo.paramTys
     let _ = emit st MSafepoint
@@ -776,6 +793,9 @@ pub fn lowerPackageWithBridgesMode ws pkg wsHasMain mainDirectImports accumFastF
     functions = relProg.functions,
     closures = relProg.closures,
     foreignDecls = relProg.foreignDecls,
+    swiftForeignDecls = relProg.swiftForeignDecls,
+    kotlinForeignDecls = relProg.kotlinForeignDecls,
+    wasmForeignDecls = relProg.wasmForeignDecls,
     exports = relProg.exports,
     cSources = relProg.cSources,
     nativeLibs = relProg.nativeLibs,
@@ -1285,7 +1305,7 @@ pub fn lowerWorkspaceWithMode ws mode =
 pub fn lowerWorkspace : @types.CheckedWorkspace -> MirProgram ! [IoError] with { Fs, Mut }
 pub fn lowerWorkspace ws = lowerWorkspaceWithMode ws ModeMain
 
-fn collectUnitNativeForeigns : LowerCtx -> @types.CheckedPkg -> Array String -> Int -> Unit with { Mut }
+fn collectUnitNativeForeigns : LowerCtx -> @types.CheckedPkg -> Array String -> Int -> Unit ! [IoError] with { Mut }
 fn collectUnitNativeForeigns ctx pkg names i =
   if i < 0 || i >= @array.len names then ()
   else
@@ -1327,37 +1347,48 @@ fn lowerOneImplMethodBody ctx pkg sym body rawMethodTy typeEnv out =
       })
     else ()
   let paramSimds = @mir_type.buildParamSimdTys ctx.ws subParamTys 0 (@array.len subParamTys) (@mutableArray.new ())
-  let (isRetSimd, retSty) = tyToMirSimdTy ctx.ws subRetTy
-  match body with
-    | @syntax.ELam ps lamBody _ ->
-      let vars = @mutableMap.new ()
-      let varTys = @mutableMap.new ()
-      let _ = bindFnParams ps subParamTys 0 (@array.len ps) vars varTys
-      let st = mkFnState ctx pkg.pkgId pkg.imports vars varTys typeEnv paramSimds
-      let _ = emit st MSafepoint
-      let rawRet = lowerExpr st lamBody ""
-      let ret = if isRetSimd then ensureUnboxedSimd st rawRet retSty else ensureBoxedSimd st rawRet
-      @mutableArray.push out (MirFn {
-        symbol = sym,
-        paramCount = @array.len ps,
-        localsCount = @ref.get st.nextLocal,
-        body = @mutableArray.toArray st.stmts,
-        retLocal = ret,
-        simdLocalTys = collectSimdLocalTys st
-      })
-    | _ ->
-      let st = mkFnState ctx pkg.pkgId pkg.imports (@mutableMap.new ()) (@mutableMap.new ()) typeEnv paramSimds
-      let _ = emit st MSafepoint
-      let rawRet = lowerExpr st body ""
-      let ret = if isRetSimd then ensureUnboxedSimd st rawRet retSty else ensureBoxedSimd st rawRet
-      @mutableArray.push out (MirFn {
-        symbol = sym,
-        paramCount = 0,
-        localsCount = @ref.get st.nextLocal,
-        body = @mutableArray.toArray st.stmts,
-        retLocal = ret,
-        simdLocalTys = collectSimdLocalTys st
-      })
+  let (isRetSimd, retSty) = @mir_lower_ext.tyToDirectSimdTy ctx.ws subRetTy
+  let unwrappedBody =
+    match body with
+      | @syntax.EAnn inner _ _ -> inner
+      | other -> other
+  let (pc, st, rawRet) =
+    match unwrappedBody with
+      | @syntax.ELam ps lamBody _ ->
+        if @array.len ps != @array.len subParamTys then
+          raise (IoError { message = "impl method arity mismatch: " ++ sym })
+        else
+          let vars = @mutableMap.new ()
+          let varTys = @mutableMap.new ()
+          let _ = bindFnParams ps subParamTys 0 (@array.len ps) vars varTys
+          let st = mkFnState ctx pkg.pkgId pkg.imports vars varTys typeEnv paramSimds
+          let _ = emit st MSafepoint
+          (@array.len ps, st, lowerExpr st lamBody "")
+      | _ ->
+        let np = @array.len subParamTys
+        let st = mkFnState ctx pkg.pkgId pkg.imports (@mutableMap.new ()) (@mutableMap.new ()) typeEnv paramSimds
+        let _ = emit st MSafepoint
+        let rawFn = lowerExpr st unwrappedBody ""
+        let rr =
+          if np == 0 then rawFn
+          else
+            let pLocals = @mutableArray.new ()
+            let _ = bindWrapperParams st 0 np pLocals
+            let callDst = allocLocal st
+            let _ = emit st (MCallClosure callDst rawFn (@mutableArray.toArray pLocals) "")
+            callDst
+        (np, st, rr)
+  let ret = if isRetSimd then ensureUnboxedSimd st rawRet retSty else ensureBoxedSimd st rawRet
+  @mutableArray.push out (MirFn { symbol = sym, paramCount = pc, localsCount = @ref.get st.nextLocal, body = @mutableArray.toArray st.stmts, retLocal = ret, simdLocalTys = collectSimdLocalTys st })
+
+fn bindWrapperParams : FnState -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn bindWrapperParams st i n out =
+  if i >= n then ()
+  else
+    let p = allocLocal st
+    let _ = emit st (MAssignCopy p (PParam i))
+    let _ = @mutableArray.push out p
+    bindWrapperParams st (i + 1) n out
 
 fn lowerImplMethods : LowerCtx -> @types.CheckedPkg -> @types.ImplInfo -> Int -> Int -> MutableArray MirFn -> Unit ! [IoError] with { Mut }
 fn lowerImplMethods ctx pkg imp i n out =
@@ -1375,7 +1406,9 @@ fn drainMonoQueue ctx out =
 
 fn drainMonoBothLoop : LowerCtx -> Int -> Int -> MutableArray MirFn -> Unit ! [IoError] with { Mut }
 fn drainMonoBothLoop ctx fnIdx implIdx out =
-  if fnIdx >= 0 && fnIdx < @mutableArray.len ctx.monoQueue then
+  if fnIdx + implIdx >= 8192 || @mutableArray.len ctx.monoQueue + @mutableArray.len ctx.implMonoQueue >= 8192 then
+    raise (IoError { message = "monomorphization worklist limit exceeded (8192)" })
+  else if fnIdx >= 0 && fnIdx < @mutableArray.len ctx.monoQueue then
     let item = @mutableArray.at ctx.monoQueue fnIdx
     let _ = lowerOneMonoFn ctx item out
     drainMonoBothLoop ctx (fnIdx + 1) implIdx out
@@ -1387,50 +1420,56 @@ fn drainMonoBothLoop ctx fnIdx implIdx out =
 
 fn lowerOneMonoImpl : LowerCtx -> @mir_type.ImplMonoWorkItem -> MutableArray MirFn -> Unit ! [IoError] with { Mut }
 fn lowerOneMonoImpl ctx item out =
-  let pkg = @mir_type.requireLowerPkg ctx.ws item.defPkg
-  let imp = @map.getOr pkg.impls item.implKey (@types.dummyImpl ())
-  let typeEnv = @mutableMap.new ()
-  let _ = @mir_type.fillTypeEnv item.typeArgs 0 (@array.len item.typeArgs) typeEnv
-  if item.methodIdx < 0 || item.methodIdx >= @array.len imp.methodBodies then raise (IoError { message = "missing monomorphized method body" })
+  if not (@mir_lower_ext.checkMonoTypeArgsDepth item.typeArgs 32) then
+    raise (IoError { message = "monomorphization type-arg depth limit exceeded (32): " ++ item.symbol })
   else
-    let body = @array.at imp.methodBodies item.methodIdx
-    let mTy = if item.methodIdx < @array.len imp.methodTys then @array.at imp.methodTys item.methodIdx else @types.TUnit
-    lowerOneImplMethodBody ctx pkg item.symbol body mTy typeEnv out
+    let pkg = @mir_type.requireLowerPkg ctx.ws item.defPkg
+    let imp = @map.getOr pkg.impls item.implKey (@types.dummyImpl ())
+    let typeEnv = @mutableMap.new ()
+    let _ = @mir_type.fillTypeEnv item.typeArgs 0 (@array.len item.typeArgs) typeEnv
+    if item.methodIdx < 0 || item.methodIdx >= @array.len imp.methodBodies then raise (IoError { message = "missing monomorphized method body" })
+    else
+      let body = @array.at imp.methodBodies item.methodIdx
+      let mTy = if item.methodIdx < @array.len imp.methodTys then @array.at imp.methodTys item.methodIdx else @types.TUnit
+      lowerOneImplMethodBody ctx pkg item.symbol body mTy typeEnv out
 
 fn lowerOneMonoFn : LowerCtx -> @mir_type.MonoWorkItem -> MutableArray MirFn -> Unit ! [IoError] with { Mut }
 fn lowerOneMonoFn ctx item out =
-  let pkg = @mir_type.requireLowerPkg ctx.ws item.defPkg
-  let finfo = @map.getOr pkg.fns item.fnName (@mir_type.dummyFn ())
-  let sym = @mir_type.ownedArg0SymFor pkg.path item.fnName item.symbol
-  let typeEnv = @mutableMap.new ()
-  let _ = @mir_type.fillTypeEnv item.typeArgs 0 (@array.len item.typeArgs) typeEnv
-  let subParamTys = @mir_type.substTypeEnvList typeEnv finfo.paramTys 0 (@array.len finfo.paramTys) (@mutableArray.new ())
-  let subRetTy = @mir_type.substTypeEnv typeEnv finfo.retTy
-  let _ =
-    if @mir_type.isFastEligibleCaps finfo.effects then
-      @mutableMap.set ctx.paramRetMeta sym (MirFnParamRetMeta {
-        fallible = @array.len (@map.keys finfo.effects.errors) > 0,
-        paramTys = tyListToMirValTy ctx.ws subParamTys 0 (@array.len subParamTys) (@mutableArray.new ()),
-        retTy = tyToMirValTy ctx.ws subRetTy
-      })
-    else ()
-  if @mir_lower_ext.tryLowerStdContainerHelperFn (makeMirLowerEmit ctx ctx.emitStates out) sym pkg finfo item.typeArgs then ()
+  if not (@mir_lower_ext.checkMonoTypeArgsDepth item.typeArgs 32) then
+    raise (IoError { message = "monomorphization type-arg depth limit exceeded (32): " ++ item.symbol })
   else
-    let paramSimds = @mir_type.buildParamSimdTys ctx.ws subParamTys 0 (@array.len subParamTys) (@mutableArray.new ())
-    let (isRetSimd, retSty) = tyToMirSimdTy ctx.ws subRetTy
-    let st = mkFnState ctx pkg.pkgId pkg.imports (@mutableMap.new ()) (@mutableMap.new ()) typeEnv paramSimds
-    let _ = bindFnParamsOwned0 st sym finfo.params subParamTys
-    let _ = emit st MSafepoint
-    let privateFn = @mir_type.isVisPrivate finfo.vis && item.fnName != "main"
-    let provedReq = privateFn && @mutableMap.has ctx.elideRequiresSyms (@mir_type.fnSymbol pkg.pkgId item.fnName)
-    let _ = if not provedReq then emitRequiresGuards st finfo finfo.reqExprs 0 (@array.len finfo.reqExprs) else ()
-    let rawRet = lowerExpr st finfo.body ""
-    let ret = if isRetSimd then ensureUnboxedSimd st rawRet retSty else ensureBoxedSimd st rawRet
-    @mutableArray.push out (MirFn {
-      symbol = sym,
-      paramCount = @array.len finfo.params,
-      localsCount = @ref.get st.nextLocal,
-      body = @mutableArray.toArray st.stmts,
-      retLocal = ret,
-      simdLocalTys = collectSimdLocalTys st
-    })
+    let pkg = @mir_type.requireLowerPkg ctx.ws item.defPkg
+    let finfo = @map.getOr pkg.fns item.fnName (@mir_type.dummyFn ())
+    let sym = @mir_type.ownedArg0SymFor pkg.path item.fnName item.symbol
+    let typeEnv = @mutableMap.new ()
+    let _ = @mir_type.fillTypeEnv item.typeArgs 0 (@array.len item.typeArgs) typeEnv
+    let subParamTys = @mir_type.substTypeEnvList typeEnv finfo.paramTys 0 (@array.len finfo.paramTys) (@mutableArray.new ())
+    let subRetTy = @mir_type.substTypeEnv typeEnv finfo.retTy
+    let _ =
+      if @mir_type.isFastEligibleCaps finfo.effects then
+        @mutableMap.set ctx.paramRetMeta sym (MirFnParamRetMeta {
+          fallible = @array.len (@map.keys finfo.effects.errors) > 0,
+          paramTys = tyListToMirValTy ctx.ws subParamTys 0 (@array.len subParamTys) (@mutableArray.new ()),
+          retTy = tyToMirValTy ctx.ws subRetTy
+        })
+      else ()
+    if @mir_lower_ext.tryLowerStdContainerHelperFn (makeMirLowerEmit ctx ctx.emitStates out) sym pkg finfo item.typeArgs then ()
+    else
+      let paramSimds = @mir_type.buildParamSimdTys ctx.ws subParamTys 0 (@array.len subParamTys) (@mutableArray.new ())
+      let (isRetSimd, retSty) = @mir_lower_ext.tyToDirectSimdTy ctx.ws subRetTy
+      let st = mkFnState ctx pkg.pkgId pkg.imports (@mutableMap.new ()) (@mutableMap.new ()) typeEnv paramSimds
+      let _ = bindFnParamsOwned0 st sym finfo.params subParamTys
+      let _ = emit st MSafepoint
+      let privateFn = @mir_type.isVisPrivate finfo.vis && item.fnName != "main"
+      let provedReq = privateFn && @mutableMap.has ctx.elideRequiresSyms (@mir_type.fnSymbol pkg.pkgId item.fnName)
+      let _ = if not provedReq then emitRequiresGuards st finfo finfo.reqExprs 0 (@array.len finfo.reqExprs) else ()
+      let rawRet = lowerExpr st finfo.body ""
+      let ret = if isRetSimd then ensureUnboxedSimd st rawRet retSty else ensureBoxedSimd st rawRet
+      @mutableArray.push out (MirFn {
+        symbol = sym,
+        paramCount = @array.len finfo.params,
+        localsCount = @ref.get st.nextLocal,
+        body = @mutableArray.toArray st.stmts,
+        retLocal = ret,
+        simdLocalTys = collectSimdLocalTys st
+      })

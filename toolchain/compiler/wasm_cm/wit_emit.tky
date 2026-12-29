@@ -330,12 +330,70 @@ fn weEmitWorldExports b names i n =
     let _ = @mutableBuffer.pushStr b ("  export " ++ toKebabCase (@array.at names i) ++ ";\n")
     weEmitWorldExports b names (i + 1) n
 
-pub fn emitWitDocument : WitDocument -> String with { Mut }
+fn weIsAlphaNumHyphen : Int -> Bool
+fn weIsAlphaNumHyphen c = weIsUpper c || weIsLower c || weIsDigit c || c == 45
+
+fn weScanDigits : String -> Int -> Int -> Int
+fn weScanDigits s i n =
+  if i >= n then i
+  else if weIsDigit (@str.byteAtOr s i (-1)) then weScanDigits s (i + 1) n
+  else i
+
+fn weScanSemVerDotIdents : String -> Int -> Int -> Bool
+fn weScanSemVerDotIdents s i n =
+  if i >= n then false
+  else
+    let endI = weScanSemVerIdentEnd s i n
+    if endI == i then false
+    else if endI >= n then true
+    else if @str.byteAtOr s endI (-1) == 46 then weScanSemVerDotIdents s (endI + 1) n
+    else false
+
+fn weScanSemVerIdentEnd : String -> Int -> Int -> Int
+fn weScanSemVerIdentEnd s i n =
+  if i >= n then n
+  else if weIsAlphaNumHyphen (@str.byteAtOr s i (-1)) then weScanSemVerIdentEnd s (i + 1) n
+  else i
+
+fn weIsValidSemVer : String -> Bool
+fn weIsValidSemVer raw =
+  let s = @str.trim raw
+  let n = @str.len s
+  if n == 0 then true
+  else if n > 128 then false
+  else
+    let p0 = weScanDigits s 0 n
+    if p0 == 0 || p0 >= n || @str.byteAtOr s p0 (-1) != 46 then false
+    else
+      let p1 = weScanDigits s (p0 + 1) n
+      if p1 == p0 + 1 || p1 >= n || @str.byteAtOr s p1 (-1) != 46 then false
+      else
+        let p2 = weScanDigits s (p1 + 1) n
+        if p2 == p1 + 1 then false
+        else if p2 == n then true
+        else
+          let sep = @str.byteAtOr s p2 (-1)
+          if sep == 45 then
+            let plusIdx = @str.indexOfFrom s "+" (p2 + 1)
+            if plusIdx < 0 then
+              weScanSemVerDotIdents s (p2 + 1) n
+            else
+              weScanSemVerDotIdents s (p2 + 1) plusIdx && weScanSemVerDotIdents s (plusIdx + 1) n
+          else if sep == 43 then
+            weScanSemVerDotIdents s (p2 + 1) n
+          else false
+
+pub fn emitWitDocument : WitDocument -> String ! [IoError] with { Mut }
 pub fn emitWitDocument doc =
   let b = @mutableBuffer.new ()
   let ns = weSanitizePkgToken doc.pkgNamespace
   let nm = weSanitizePkgToken doc.pkgName
-  let ver = if @str.len (@str.trim doc.pkgVersion) > 0 then "@" ++ @str.trim doc.pkgVersion else ""
+  let vTrim = @str.trim doc.pkgVersion
+  let _ =
+    if not (weIsValidSemVer vTrim) then
+      raise (IoError { message = "wasm-cm: invalid WIT package version: " ++ vTrim })
+    else ()
+  let ver = if @str.len vTrim > 0 then "@" ++ vTrim else ""
   let _ = @mutableBuffer.pushStr b ("package " ++ ns ++ ":" ++ nm ++ ver ++ ";\n\n")
   let hasTypes = @array.len doc.sharedTypes > 0
   let worldLocal =
@@ -422,11 +480,11 @@ fn weIsStdType : @types.CheckedWorkspace -> @types.DefId -> String -> String -> 
 fn weIsStdType ws d pkgPath typeName =
   if d.pkg >= 0 && d.pkg < @array.len ws.packages then
     let p = @array.at ws.packages d.pkg
-    p.path == pkgPath && d.name == typeName
+    p.isStd && p.path == pkgPath && d.name == typeName
   else
     false
 
-fn weMapTy : @types.CheckedWorkspace -> @types.Ty -> MutableMap String Int -> WitTy with { Mut }
+fn weMapTy : @types.CheckedWorkspace -> @types.Ty -> MutableMap String String -> WitTy ! [IoError] with { Mut }
 fn weMapTy ws t knownTypes =
   match t with
     | @types.TBool -> WitBool
@@ -440,13 +498,16 @@ fn weMapTy ws t knownTypes =
     | @types.TU64 -> WitU64
     | @types.TF32 -> WitF32
     | @types.TF64 -> WitF64
-    | @types.TSimd inner _ -> WitList (weMapTy ws inner knownTypes)
+    | @types.TSimd _ _ ->
+      raise (IoError { message = "wasm-cm: SIMD vector is not supported in WIT output" })
     | @types.TString -> WitString
     | @types.TMutableBuffer -> WitList WitU8
     | @types.TUnit -> WitBool
     | @types.TArray inner -> WitList (weMapTy ws inner knownTypes)
-    | @types.TMutableArray inner -> WitList (weMapTy ws inner knownTypes)
-    | @types.TSlab inner -> WitList (weMapTy ws inner knownTypes)
+    | @types.TMutableArray _ ->
+      raise (IoError { message = "wasm-cm: MutableArray is not supported in WIT output" })
+    | @types.TSlab _ ->
+      raise (IoError { message = "wasm-cm: Slab is not supported in WIT output" })
     | @types.TTuple elems ->
       let out = @mutableArray.new ()
       let _ = weMapTupleTys ws elems 0 (@array.len elems) knownTypes out
@@ -458,36 +519,47 @@ fn weMapTy ws t knownTypes =
         WitResult (WitSomeTy (weMapTy ws (@array.at args 0) knownTypes)) (WitSomeTy (weMapTy ws (@array.at args 1) knownTypes))
       else if @array.len args == 0 && weIsStdType ws d "std/bytes" "Bytes" then
         WitList WitU8
-      else if @mutableMap.has knownTypes (toKebabCase d.name) then
-        WitNamed d.name
+      else if @array.len args == 0 then
+        let k = @types.defKey d
+        if @mutableMap.has knownTypes k then
+          WitNamed (@mutableMap.getOr knownTypes k d.name)
+        else
+          raise (IoError { message = "wasm-cm: unknown type in WIT output: " ++ d.name })
       else
-        WitString
+        raise (IoError { message = "wasm-cm: parameterized type is not supported in WIT output: " ++ d.name })
     | @types.TRefined _ inner -> weMapTy ws inner knownTypes
     | @types.TNamed d ->
       if weIsStdType ws d "std/bytes" "Bytes" then WitList WitU8
-      else if @mutableMap.has knownTypes (toKebabCase d.name) then WitNamed d.name
-      else WitString
+      else
+        let k = @types.defKey d
+        if @mutableMap.has knownTypes k then WitNamed (@mutableMap.getOr knownTypes k d.name)
+        else raise (IoError { message = "wasm-cm: unknown named type in WIT output: " ++ d.name })
     | @types.TError d ->
-      if @mutableMap.has knownTypes (toKebabCase d.name) then WitNamed d.name else WitString
-    | _ -> WitString
+      let k = @types.defKey d
+      if @mutableMap.has knownTypes k then WitNamed (@mutableMap.getOr knownTypes k d.name)
+      else raise (IoError { message = "wasm-cm: unknown error type in WIT output: " ++ d.name })
+    | _ -> raise (IoError { message = "wasm-cm: unsupported type in WIT output" })
 
-fn weMapTupleTys : @types.CheckedWorkspace -> Array @types.Ty -> Int -> Int -> MutableMap String Int -> MutableArray WitTy -> Unit with { Mut }
+fn weMapTupleTys : @types.CheckedWorkspace -> Array @types.Ty -> Int -> Int -> MutableMap String String -> MutableArray WitTy -> Unit ! [IoError] with { Mut }
 fn weMapTupleTys ws elems i n knownTypes out =
   if i < 0 || i >= n || i >= @array.len elems then ()
   else
     let _ = @mutableArray.push out (weMapTy ws (@array.at elems i) knownTypes)
     weMapTupleTys ws elems (i + 1) n knownTypes out
 
-fn weAddSharedType : MutableArray WitTypeDef -> MutableArray String -> MutableMap String Int -> String -> WitTypeDef -> Unit with { Mut }
-fn weAddSharedType types used seen rawName td =
+fn weAddSharedType : MutableArray WitTypeDef -> MutableArray String -> MutableMap String Int -> MutableMap String String -> String -> String -> WitTypeDef -> Unit ! [IoError] with { Mut }
+fn weAddSharedType types used emitted usedKebab defKeyStr rawName td =
   let k = toKebabCase rawName
-  if @mutableMap.has seen k then ()
+  if @mutableMap.has emitted defKeyStr then ()
+  else if @mutableMap.has usedKebab k && @mutableMap.getOr usedKebab k "" != defKeyStr then
+    raise (IoError { message = "wasm-cm: colliding WIT type name '" ++ k ++ "' across distinct definitions" })
   else
-    let _ = @mutableMap.set seen k 1
+    let _ = @mutableMap.set emitted defKeyStr 1
+    let _ = @mutableMap.set usedKebab k defKeyStr
     let _ = @mutableArray.push used rawName
     @mutableArray.push types td
 
-fn weCollectRecFields : @types.CheckedWorkspace -> Array String -> Array @types.Ty -> Int -> Int -> MutableMap String Int -> MutableArray WitField -> Unit with { Mut }
+fn weCollectRecFields : @types.CheckedWorkspace -> Array String -> Array @types.Ty -> Int -> Int -> MutableMap String String -> MutableArray WitField -> Unit ! [IoError] with { Mut }
 fn weCollectRecFields ws fnames ftys i n known out =
   if i < 0 || i >= n || i >= @array.len fnames || i >= @array.len ftys then ()
   else
@@ -504,7 +576,7 @@ fn weCollectEnumNames vs i n out =
     let _ = @mutableArray.push out (@array.at vs i).name
     weCollectEnumNames vs (i + 1) n out
 
-fn weCollectVariantCases : @types.CheckedWorkspace -> Array @types.VariantInfo -> Int -> Int -> MutableMap String Int -> MutableArray WitVariantCase -> Unit with { Mut }
+fn weCollectVariantCases : @types.CheckedWorkspace -> Array @types.VariantInfo -> Int -> Int -> MutableMap String String -> MutableArray WitVariantCase -> Unit ! [IoError] with { Mut }
 fn weCollectVariantCases ws vs i n known out =
   if i < 0 || i >= n || i >= @array.len vs then ()
   else
@@ -521,7 +593,7 @@ fn weCollectVariantCases ws vs i n known out =
     let _ = @mutableArray.push out (WitVariantCase { name = v.name, payload = payload })
     weCollectVariantCases ws vs (i + 1) n known out
 
-fn weCollectCapFuncs : @types.CheckedWorkspace -> Array String -> Array @types.Ty -> Int -> Int -> MutableMap String Int -> MutableArray WitFunc -> Unit with { Mut }
+fn weCollectCapFuncs : @types.CheckedWorkspace -> Array String -> Array @types.Ty -> Int -> Int -> MutableMap String String -> MutableArray WitFunc -> Unit ! [IoError] with { Mut }
 fn weCollectCapFuncs ws opNames opTys i n known out =
   if i < 0 || i >= n || i >= @array.len opNames || i >= @array.len opTys then ()
   else
@@ -539,7 +611,7 @@ fn weCollectCapFuncs ws opNames opTys i n known out =
     let _ = @mutableArray.push out f
     weCollectCapFuncs ws opNames opTys (i + 1) n known out
 
-fn weBuildAnonParams : @types.CheckedWorkspace -> Array @types.Ty -> Int -> Int -> MutableMap String Int -> MutableArray WitParam -> Unit with { Mut }
+fn weBuildAnonParams : @types.CheckedWorkspace -> Array @types.Ty -> Int -> Int -> MutableMap String String -> MutableArray WitParam -> Unit ! [IoError] with { Mut }
 fn weBuildAnonParams ws ps i n known out =
   if i < 0 || i >= n || i >= @array.len ps then ()
   else
@@ -549,7 +621,7 @@ fn weBuildAnonParams ws ps i n known out =
       else @mutableArray.push out (WitParam { name = "arg" ++ @int.toString i, ty = weMapTy ws pt known })
     weBuildAnonParams ws ps (i + 1) n known out
 
-fn weBuildNamedParams : @types.CheckedWorkspace -> Array String -> Array @types.Ty -> Int -> Int -> MutableMap String Int -> MutableArray WitParam -> Unit with { Mut }
+fn weBuildNamedParams : @types.CheckedWorkspace -> Array String -> Array @types.Ty -> Int -> Int -> MutableMap String String -> MutableArray WitParam -> Unit ! [IoError] with { Mut }
 fn weBuildNamedParams ws pnames ptys i n known out =
   if i < 0 || i >= n || i >= @array.len ptys || i >= @array.len pnames then ()
   else
@@ -562,20 +634,24 @@ fn weBuildNamedParams ws pnames ptys i n known out =
         @mutableArray.push out (WitParam { name = nm, ty = weMapTy ws pt known })
     weBuildNamedParams ws pnames ptys (i + 1) n known out
 
-fn weCollectCapsPkg : @types.CheckedWorkspace -> @types.CheckedPkg -> MutableMap String Int -> MutableArray String -> MutableArray WitInterface -> MutableArray String -> MutableMap String Int -> Unit with { Mut }
-fn weCollectCapsPkg ws pkg known sharedUsed ifaces impNames seenCaps =
-  weCollectCapsLoop ws pkg pkg.capNames 0 (@array.len pkg.capNames) known sharedUsed ifaces impNames seenCaps
+fn weCollectCapsPkg : @types.CheckedWorkspace -> @types.CheckedPkg -> MutableMap String String -> MutableArray String -> MutableArray WitInterface -> MutableArray String -> MutableMap String Int -> MutableMap String String -> Unit ! [IoError] with { Mut }
+fn weCollectCapsPkg ws pkg known sharedUsed ifaces impNames seenCaps usedKebabCaps =
+  weCollectCapsLoop ws pkg pkg.capNames 0 (@array.len pkg.capNames) known sharedUsed ifaces impNames seenCaps usedKebabCaps
 
-fn weCollectCapsLoop : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> Int -> MutableMap String Int -> MutableArray String -> MutableArray WitInterface -> MutableArray String -> MutableMap String Int -> Unit with { Mut }
-fn weCollectCapsLoop ws pkg cnames i n known sharedUsed ifaces impNames seenCaps =
+fn weCollectCapsLoop : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> Int -> MutableMap String String -> MutableArray String -> MutableArray WitInterface -> MutableArray String -> MutableMap String Int -> MutableMap String String -> Unit ! [IoError] with { Mut }
+fn weCollectCapsLoop ws pkg cnames i n known sharedUsed ifaces impNames seenCaps usedKebabCaps =
   if i < 0 || i >= n || i >= @array.len cnames then ()
   else
     let cname = @array.at cnames i
+    let capKey = pkg.path ++ ":" ++ cname
     let k = toKebabCase cname
     let _ =
-      if @mutableMap.has seenCaps k then ()
+      if @mutableMap.has seenCaps capKey then ()
+      else if @mutableMap.has usedKebabCaps k && @mutableMap.getOr usedKebabCaps k "" != capKey then
+        raise (IoError { message = "wasm-cm: colliding WIT capability interface name '" ++ k ++ "' across packages" })
       else
-        let _ = @mutableMap.set seenCaps k 1
+        let _ = @mutableMap.set seenCaps capKey 1
+        let _ = @mutableMap.set usedKebabCaps k capKey
         let cinfo = @map.getOr pkg.caps cname (weDummyCap ())
         let fvec = @mutableArray.new ()
         let _ = weCollectCapFuncs ws cinfo.opNames cinfo.opTys 0 (@array.len cinfo.opNames) known fvec
@@ -587,25 +663,29 @@ fn weCollectCapsLoop ws pkg cnames i n known sharedUsed ifaces impNames seenCaps
         }
         let _ = @mutableArray.push ifaces iface
         @mutableArray.push impNames cname
-    weCollectCapsLoop ws pkg cnames (i + 1) n known sharedUsed ifaces impNames seenCaps
+    weCollectCapsLoop ws pkg cnames (i + 1) n known sharedUsed ifaces impNames seenCaps usedKebabCaps
 
-fn weCollectErrVariantCases : Array String -> Map String @types.DefId -> Int -> Int -> MutableMap String Int -> MutableArray WitVariantCase -> Unit with { Mut }
+fn weCollectErrVariantCases : Array String -> Map String @types.DefId -> Int -> Int -> MutableMap String String -> MutableArray WitVariantCase -> Unit ! [IoError] with { Mut }
 fn weCollectErrVariantCases ks errMap i n known out =
   if i < 0 || i >= n || i >= @array.len ks then ()
   else
     let d = @map.getOr errMap (@array.at ks i) (weDummyDef ())
-    let payload = if @mutableMap.has known (toKebabCase d.name) then WitSomeTy (WitNamed d.name) else WitSomeTy WitString
+    let dk = @types.defKey d
+    let payload =
+      if @mutableMap.has known dk then WitSomeTy (WitNamed (@mutableMap.getOr known dk d.name))
+      else raise (IoError { message = "wasm-cm: unknown error variant case in WIT output: " ++ d.name })
     let _ = @mutableArray.push out (WitVariantCase { name = d.name, payload = payload })
     weCollectErrVariantCases ks errMap (i + 1) n known out
 
 fn weEmitNamedTypesLoop :
   @types.CheckedWorkspace -> Array CmNamedType -> Int -> Int ->
-  MutableMap String Int -> MutableArray WitTypeDef -> MutableArray String -> MutableMap String Int -> Unit with { Mut }
-fn weEmitNamedTypesLoop ws items i n known types used emitted =
+  MutableMap String String -> MutableArray WitTypeDef -> MutableArray String -> MutableMap String Int -> MutableMap String String -> Unit ! [IoError] with { Mut }
+fn weEmitNamedTypesLoop ws items i n known types used emitted usedKebab =
   if i < 0 || i >= n || i >= @array.len items then ()
   else
     let item = @array.at items i
     let d = item.defId
+    let dk = @types.defKey d
     let _ =
       if d.pkg >= 0 && d.pkg < @array.len ws.packages then
         let pkg = @array.at ws.packages d.pkg
@@ -618,17 +698,17 @@ fn weEmitNamedTypesLoop ws items i n known types used emitted =
                 let fs = @mutableArray.new ()
                 let _ = weCollectRecFields ws rinfo.fieldNames rinfo.fieldTys 0 (@array.len rinfo.fieldNames) known fs
                 WitRecordDef item.name (@mutableArray.toArray fs)
-            weAddSharedType types used emitted item.name td
+            weAddSharedType types used emitted usedKebab dk item.name td
           | CmNamedEnum ->
             let ainfo = @map.getOr pkg.adts item.name (weDummyAdt ())
             let cs = @mutableArray.new ()
             let _ = weCollectEnumNames ainfo.variants 0 (@array.len ainfo.variants) cs
-            weAddSharedType types used emitted item.name (WitEnumDef item.name (@mutableArray.toArray cs))
+            weAddSharedType types used emitted usedKebab dk item.name (WitEnumDef item.name (@mutableArray.toArray cs))
           | CmNamedVariant ->
             let ainfo = @map.getOr pkg.adts item.name (weDummyAdt ())
             let vcs = @mutableArray.new ()
             let _ = weCollectVariantCases ws ainfo.variants 0 (@array.len ainfo.variants) known vcs
-            weAddSharedType types used emitted item.name (WitVariantDef item.name (@mutableArray.toArray vcs))
+            weAddSharedType types used emitted usedKebab dk item.name (WitVariantDef item.name (@mutableArray.toArray vcs))
           | CmNamedError ->
             let einfo = @map.getOr pkg.errors item.name (weDummyErr ())
             let td =
@@ -637,16 +717,24 @@ fn weEmitNamedTypesLoop ws items i n known types used emitted =
                 let fs = @mutableArray.new ()
                 let _ = weCollectRecFields ws einfo.fieldNames einfo.fieldTys 0 (@array.len einfo.fieldNames) known fs
                 WitRecordDef item.name (@mutableArray.toArray fs)
-            weAddSharedType types used emitted item.name td
+            weAddSharedType types used emitted usedKebab dk item.name td
       else ()
-    weEmitNamedTypesLoop ws items (i + 1) n known types used emitted
+    weEmitNamedTypesLoop ws items (i + 1) n known types used emitted usedKebab
 
-fn weRegisterNamedKeys : Array CmNamedType -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
-fn weRegisterNamedKeys items i n known =
+fn weRegisterNamedKeys : Array CmNamedType -> Int -> Int -> MutableMap String String -> MutableMap String String -> Unit ! [IoError] with { Mut }
+fn weRegisterNamedKeys items i n known usedKebab =
   if i < 0 || i >= n || i >= @array.len items then ()
   else
-    let _ = @mutableMap.set known (toKebabCase (@array.at items i).name) 1
-    weRegisterNamedKeys items (i + 1) n known
+    let item = @array.at items i
+    let dk = @types.defKey item.defId
+    let k = toKebabCase item.name
+    let _ =
+      if @mutableMap.has usedKebab k && @mutableMap.getOr usedKebab k "" != dk then
+        raise (IoError { message = "wasm-cm: colliding WIT type name '" ++ k ++ "' across distinct definitions" })
+      else
+        let _ = @mutableMap.set usedKebab k dk
+        @mutableMap.set known dk item.name
+    weRegisterNamedKeys items (i + 1) n known usedKebab
 
 fn weVisitCapOpTys : @types.CheckedWorkspace -> Array @types.Ty -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableArray CmNamedType -> Unit with { Mut }
 fn weVisitCapOpTys ws opTys i n visiting visited out =
@@ -687,12 +775,12 @@ fn weVisitAllCapTypes ws pkgs i n visiting visited out =
     let _ = if p.isStd then () else weVisitPkgCapTypes ws p visiting visited out
     weVisitAllCapTypes ws pkgs (i + 1) n visiting visited out
 
-fn weCollectExportFnsPkg : @types.CheckedWorkspace -> @types.CheckedPkg -> Bool -> MutableMap String Int -> MutableMap String Int -> MutableArray WitTypeDef -> MutableArray String -> MutableMap String Int -> MutableArray WitFunc -> Unit with { Mut }
-fn weCollectExportFnsPkg ws pkg hasMain mainDirectImports known sharedTypes sharedUsed emittedTypes out =
-  weCollectExportFnsLoop ws pkg pkg.fnNames 0 (@array.len pkg.fnNames) hasMain mainDirectImports known sharedTypes sharedUsed emittedTypes out
+fn weCollectExportFnsPkg : @types.CheckedWorkspace -> @types.CheckedPkg -> Bool -> MutableMap String Int -> MutableMap String String -> MutableArray WitTypeDef -> MutableArray String -> MutableMap String Int -> MutableMap String String -> MutableMap String String -> MutableArray WitFunc -> Unit ! [IoError] with { Mut }
+fn weCollectExportFnsPkg ws pkg hasMain mainDirectImports known sharedTypes sharedUsed emittedTypes usedKebabTypes usedKebabFns out =
+  weCollectExportFnsLoop ws pkg pkg.fnNames 0 (@array.len pkg.fnNames) hasMain mainDirectImports known sharedTypes sharedUsed emittedTypes usedKebabTypes usedKebabFns out
 
-fn weCollectExportFnsLoop : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> Int -> Bool -> MutableMap String Int -> MutableMap String Int -> MutableArray WitTypeDef -> MutableArray String -> MutableMap String Int -> MutableArray WitFunc -> Unit with { Mut }
-fn weCollectExportFnsLoop ws pkg fnames i n hasMain mainDirectImports known sharedTypes sharedUsed emittedTypes out =
+fn weCollectExportFnsLoop : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> Int -> Bool -> MutableMap String Int -> MutableMap String String -> MutableArray WitTypeDef -> MutableArray String -> MutableMap String Int -> MutableMap String String -> MutableMap String String -> MutableArray WitFunc -> Unit ! [IoError] with { Mut }
+fn weCollectExportFnsLoop ws pkg fnames i n hasMain mainDirectImports known sharedTypes sharedUsed emittedTypes usedKebabTypes usedKebabFns out =
   if i < 0 || i >= n || i >= @array.len fnames then ()
   else
     let fname = @array.at fnames i
@@ -700,6 +788,12 @@ fn weCollectExportFnsLoop ws pkg fnames i n hasMain mainDirectImports known shar
     let _ =
       if not (cmIsExportedFn pkg fname finfo hasMain mainDirectImports) then ()
       else
+        let fk = toKebabCase fname
+        let fnKey = pkg.path ++ ":" ++ fname
+        let _ =
+          if @mutableMap.has usedKebabFns fk && @mutableMap.getOr usedKebabFns fk "" != fnKey then
+            raise (IoError { message = "wasm-cm: colliding WIT exported function name '" ++ fk ++ "' across packages" })
+          else @mutableMap.set usedKebabFns fk fnKey
         let pcnt =
           if @array.len finfo.params < @array.len finfo.paramTys then @array.len finfo.params
           else @array.len finfo.paramTys
@@ -713,35 +807,39 @@ fn weCollectExportFnsLoop ws pkg fnames i n hasMain mainDirectImports known shar
             okOpt
           else if errLen == 1 then
             let d = @map.getOr finfo.effects.errors (@array.at errKs 0) (weDummyDef ())
-            let errWitTy = if @mutableMap.has known (toKebabCase d.name) then WitNamed d.name else WitString
+            let dk = @types.defKey d
+            let errWitTy =
+              if @mutableMap.has known dk then WitNamed (@mutableMap.getOr known dk d.name)
+              else raise (IoError { message = "wasm-cm: unknown error type in WIT export '" ++ fname ++ "': " ++ d.name })
             WitSomeTy (WitResult okOpt (WitSomeTy errWitTy))
           else
             let varName = fname ++ "-error"
+            let varKey = "err:" ++ pkg.path ++ ":" ++ varName
             let vcs = @mutableArray.new ()
             let _ = weCollectErrVariantCases errKs finfo.effects.errors 0 errLen known vcs
-            let _ = weAddSharedType sharedTypes sharedUsed emittedTypes varName (WitVariantDef varName (@mutableArray.toArray vcs))
-            let _ = @mutableMap.set known (toKebabCase varName) 1
+            let _ = weAddSharedType sharedTypes sharedUsed emittedTypes usedKebabTypes varKey varName (WitVariantDef varName (@mutableArray.toArray vcs))
+            let _ = @mutableMap.set known varKey varName
             WitSomeTy (WitResult okOpt (WitSomeTy (WitNamed varName)))
         @mutableArray.push out (WitFunc { name = fname, params = @mutableArray.toArray pvec, result = resultOpt })
-    weCollectExportFnsLoop ws pkg fnames (i + 1) n hasMain mainDirectImports known sharedTypes sharedUsed emittedTypes out
+    weCollectExportFnsLoop ws pkg fnames (i + 1) n hasMain mainDirectImports known sharedTypes sharedUsed emittedTypes usedKebabTypes usedKebabFns out
 
-fn weCollectAllCaps : @types.CheckedWorkspace -> Array @types.CheckedPkg -> Int -> Int -> MutableMap String Int -> MutableArray String -> MutableArray WitInterface -> MutableArray String -> MutableMap String Int -> Unit with { Mut }
-fn weCollectAllCaps ws pkgs i n known sharedUsed ifaces impNames seenCaps =
+fn weCollectAllCaps : @types.CheckedWorkspace -> Array @types.CheckedPkg -> Int -> Int -> MutableMap String String -> MutableArray String -> MutableArray WitInterface -> MutableArray String -> MutableMap String Int -> MutableMap String String -> Unit ! [IoError] with { Mut }
+fn weCollectAllCaps ws pkgs i n known sharedUsed ifaces impNames seenCaps usedKebabCaps =
   if i < 0 || i >= n || i >= @array.len pkgs then ()
   else
     let p = @array.at pkgs i
-    let _ = if p.isStd then () else weCollectCapsPkg ws p known sharedUsed ifaces impNames seenCaps
-    weCollectAllCaps ws pkgs (i + 1) n known sharedUsed ifaces impNames seenCaps
+    let _ = if p.isStd then () else weCollectCapsPkg ws p known sharedUsed ifaces impNames seenCaps usedKebabCaps
+    weCollectAllCaps ws pkgs (i + 1) n known sharedUsed ifaces impNames seenCaps usedKebabCaps
 
-fn weCollectAllFns : @types.CheckedWorkspace -> Array @types.CheckedPkg -> Int -> Int -> Bool -> MutableMap String Int -> MutableMap String Int -> MutableArray WitTypeDef -> MutableArray String -> MutableMap String Int -> MutableArray WitFunc -> Unit with { Mut }
-fn weCollectAllFns ws pkgs i n hasMain mainDirectImports known sharedTypes sharedUsed emittedTypes out =
+fn weCollectAllFns : @types.CheckedWorkspace -> Array @types.CheckedPkg -> Int -> Int -> Bool -> MutableMap String Int -> MutableMap String String -> MutableArray WitTypeDef -> MutableArray String -> MutableMap String Int -> MutableMap String String -> MutableMap String String -> MutableArray WitFunc -> Unit ! [IoError] with { Mut }
+fn weCollectAllFns ws pkgs i n hasMain mainDirectImports known sharedTypes sharedUsed emittedTypes usedKebabTypes usedKebabFns out =
   if i < 0 || i >= n || i >= @array.len pkgs then ()
   else
     let p = @array.at pkgs i
-    let _ = if cmIsExportablePkg p hasMain mainDirectImports then weCollectExportFnsPkg ws p hasMain mainDirectImports known sharedTypes sharedUsed emittedTypes out else ()
-    weCollectAllFns ws pkgs (i + 1) n hasMain mainDirectImports known sharedTypes sharedUsed emittedTypes out
+    let _ = if cmIsExportablePkg p hasMain mainDirectImports then weCollectExportFnsPkg ws p hasMain mainDirectImports known sharedTypes sharedUsed emittedTypes usedKebabTypes usedKebabFns out else ()
+    weCollectAllFns ws pkgs (i + 1) n hasMain mainDirectImports known sharedTypes sharedUsed emittedTypes usedKebabTypes usedKebabFns out
 
-pub fn workspaceToWitDocument : @types.CheckedWorkspace -> String -> String -> WitDocument with { Mut }
+pub fn workspaceToWitDocument : @types.CheckedWorkspace -> String -> String -> WitDocument ! [IoError] with { Mut }
 pub fn workspaceToWitDocument ws pkgNamespace pkgVersion =
   let hasMain = cmWorkspaceHasMain ws
   let mainImports = cmMainDirectImports ws
@@ -752,17 +850,20 @@ pub fn workspaceToWitDocument ws pkgNamespace pkgVersion =
   let _ = weVisitAllCapTypes ws ws.packages 0 (@array.len ws.packages) visiting visited orderedVec
   let ordered = @mutableArray.toArray orderedVec
   let known = @mutableMap.new ()
-  let _ = weRegisterNamedKeys ordered 0 (@array.len ordered) known
+  let usedKebabTypes = @mutableMap.new ()
+  let _ = weRegisterNamedKeys ordered 0 (@array.len ordered) known usedKebabTypes
   let types = @mutableArray.new ()
   let used = @mutableArray.new ()
   let emitted = @mutableMap.new ()
-  let _ = weEmitNamedTypesLoop ws ordered 0 (@array.len ordered) known types used emitted
+  let _ = weEmitNamedTypesLoop ws ordered 0 (@array.len ordered) known types used emitted usedKebabTypes
   let ifaces = @mutableArray.new ()
   let impNames = @mutableArray.new ()
   let seenCaps = @mutableMap.new ()
-  let _ = weCollectAllCaps ws ws.packages 0 (@array.len ws.packages) known used ifaces impNames seenCaps
+  let usedKebabCaps = @mutableMap.new ()
+  let _ = weCollectAllCaps ws ws.packages 0 (@array.len ws.packages) known used ifaces impNames seenCaps usedKebabCaps
   let expFuncs = @mutableArray.new ()
-  let _ = weCollectAllFns ws ws.packages 0 (@array.len ws.packages) hasMain mainImports known types used emitted expFuncs
+  let usedKebabFns = @mutableMap.new ()
+  let _ = weCollectAllFns ws ws.packages 0 (@array.len ws.packages) hasMain mainImports known types used emitted usedKebabTypes usedKebabFns expFuncs
   WitDocument {
     pkgNamespace = pkgNamespace,
     pkgName = ws.moduleName,
@@ -778,7 +879,7 @@ pub fn workspaceToWitDocument ws pkgNamespace pkgVersion =
     }
   }
 
-pub fn emitWitFromWorkspace : @types.CheckedWorkspace -> String -> String -> String with { Mut }
+pub fn emitWitFromWorkspace : @types.CheckedWorkspace -> String -> String -> String ! [IoError] with { Mut }
 pub fn emitWitFromWorkspace ws pkgNamespace pkgVersion =
   emitWitDocument (workspaceToWitDocument ws pkgNamespace pkgVersion)
 

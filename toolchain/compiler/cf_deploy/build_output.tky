@@ -72,12 +72,30 @@ fn stripTrailingSlash s =
   if n > 1 && @str.endsWith s "/" then stripTrailingSlash (@str.sliceClamped s 0 (n - 1))
   else s
 
-fn joinPath : String -> String -> String
-fn joinPath dir child =
-  if @str.len dir == 0 then child
+fn hasNulByte : String -> Int -> Bool
+fn hasNulByte s i =
+  if i >= @str.len s then false
+  else if @str.byteAtOr s i (-1) == 0 then true
+  else hasNulByte s (i + 1)
+
+fn hasDotDotSegment : String -> Int -> Int -> Bool
+fn hasDotDotSegment s i start =
+  let n = @str.len s
+  if i > n then false
+  else if i == n || @str.byteAtOr s i 0 == 47 then
+    let seg = @str.sliceClamped s start i
+    if seg == ".." then true
+    else hasDotDotSegment s (i + 1) (i + 1)
+  else hasDotDotSegment s (i + 1) start
+
+fn joinPathStrict : String -> String -> String ! [CfDeployError]
+fn joinPathStrict dir child =
+  if hasNulByte dir 0 || hasNulByte child 0 then
+    raise (cfDeployErrorMake InvalidCommand child "NUL byte is not permitted in Build Output path")
+  else if @str.len dir == 0 then child
   else
     @glob.join dir child
-      |> catch | @glob.GlobError { kind = _, message = _ } -> child
+      |> catch | @glob.GlobError { kind = _, message } -> raise (cfDeployErrorMake InvalidCommand child message)
 
 fn findLastSlash : String -> Int -> Int
 fn findLastSlash s i =
@@ -112,8 +130,10 @@ fn validNotFoundHandling h =
 fn validModuleRelPath : String -> Bool
 fn validModuleRelPath p =
   @str.len p > 0
+    && p != "."
+    && not (hasNulByte p 0)
     && not (@str.startsWith p "/")
-    && not (@str.contains p "..")
+    && not (hasDotDotSegment p 0 0)
     && not (@str.contains p "\\")
 
 fn strArrToJson : Array String -> @json.JsonValue
@@ -471,7 +491,7 @@ fn assertNoSymlinksLoop : String -> Array String -> Int -> Int -> Unit ! [CfDepl
 fn assertNoSymlinksLoop dir names i n =
   if i < 0 || i >= n || i >= @array.len names then ()
   else
-    let child = joinPath dir (@array.at names i)
+    let child = joinPathStrict dir (@array.at names i)
     let st = @fs.lstat child
     let _ =
       if @array.getOr st 0 0 == 1 && @array.getOr st 1 0 == 3 then
@@ -503,6 +523,18 @@ fn copyBinaryFile src dst =
   (@fs.writeBuffer dst buf)
     |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed dst message)
 
+fn maxAssetFiles : Unit -> Int
+fn maxAssetFiles () = 10000
+
+fn maxSingleAssetBytes : Unit -> Int
+fn maxSingleAssetBytes () = 26214400
+
+fn maxTotalAssetBytes : Unit -> Int
+fn maxTotalAssetBytes () = 104857600
+
+fn maxWasmBundleBytes : Unit -> Int
+fn maxWasmBundleBytes () = 52428800
+
 fn copyAssetsLoop :
   String ->
   String ->
@@ -511,63 +543,62 @@ fn copyAssetsLoop :
   Int ->
   Bool ->
   Int ->
+  Ref ->
   MutableArray String ->
   Unit ! [CfDeployError] with { Fs, Mut }
-fn copyAssetsLoop srcDir dstDir names i n skipDotCloudflare depth emitted =
+fn copyAssetsLoop srcDir dstDir names i n skipDotCloudflare depth totalBytes emitted =
   if i < 0 || i >= n || i >= @array.len names then ()
   else
     let name = @array.at names i
     let _ =
       if skipDotCloudflare && name == ".cloudflare" then ()
       else
-        let srcPath = joinPath srcDir name
-        let dstPath = joinPath dstDir name
+        let srcPath = joinPathStrict srcDir name
+        let dstPath = joinPathStrict dstDir name
         let lst = @fs.lstat srcPath
         let kind = if @array.getOr lst 0 0 == 1 then @array.getOr lst 1 0 else 0
         if kind == 3 then
-          -- Dereference symlinks so the output tree never contains symlinks.
-          let st = @fs.stat srcPath
-          if @array.getOr st 0 0 != 1 then
-            raise (cfDeployErrorMake DeployFailed srcPath ("broken symlink in static assets directory: " ++ srcPath))
-          else
-            let targetKind = @array.getOr st 1 0
-            if targetKind == 1 then
-              let _ = copyBinaryFile srcPath dstPath
-              @mutableArray.push emitted dstPath
-            else if targetKind == 2 then
-              if depth >= 32 then
-                raise (cfDeployErrorMake DeployFailed srcPath ("asset directory nesting/symlink cycle exceeded depth 32: " ++ srcPath))
-              else
-                copyAssetsDirRecursive srcPath dstPath false (depth + 1) emitted
-            else
-              ()
+          raise (cfDeployErrorMake DeployFailed srcPath ("symlink is not permitted in static assets directory: " ++ srcPath))
         else if kind == 1 then
-          let _ = copyBinaryFile srcPath dstPath
-          @mutableArray.push emitted dstPath
+          let sz = @array.getOr lst 2 0
+          let curTotal = @ref.get totalBytes
+          let nextTotal = curTotal + sz
+          if sz < 0 || sz > maxSingleAssetBytes () then
+            raise (cfDeployErrorMake DeployFailed srcPath ("static asset exceeds 25 MiB limit: " ++ srcPath))
+          else if @mutableArray.len emitted >= maxAssetFiles () then
+            raise (cfDeployErrorMake DeployFailed srcPath "static asset count exceeds 10000 limit")
+          else if nextTotal < curTotal || nextTotal > maxTotalAssetBytes () then
+            raise (cfDeployErrorMake DeployFailed srcPath "total static asset size exceeds 100 MiB limit")
+          else
+            let _ = @ref.set totalBytes nextTotal
+            let _ = copyBinaryFile srcPath dstPath
+            @mutableArray.push emitted dstPath
         else if kind == 2 then
           if depth >= 32 then
             raise (cfDeployErrorMake DeployFailed srcPath ("asset directory nesting exceeded depth 32: " ++ srcPath))
           else
-            copyAssetsDirRecursive srcPath dstPath false (depth + 1) emitted
+            copyAssetsDirRecursive srcPath dstPath false (depth + 1) totalBytes emitted
         else
           ()
-    copyAssetsLoop srcDir dstDir names (i + 1) n skipDotCloudflare depth emitted
+    copyAssetsLoop srcDir dstDir names (i + 1) n skipDotCloudflare depth totalBytes emitted
 
 fn copyAssetsDirRecursive :
   String ->
   String ->
   Bool ->
   Int ->
+  Ref ->
   MutableArray String ->
   Unit ! [CfDeployError] with { Fs, Mut }
-fn copyAssetsDirRecursive srcDir dstDir skipDotCloudflare depth emitted =
+fn copyAssetsDirRecursive srcDir dstDir skipDotCloudflare depth totalBytes emitted =
+  let _ = assertDirNotSymlink srcDir
   let _ =
     (@fs.mkdirAll dstDir)
       |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed dstDir message)
   let names =
     (@fs.listDir srcDir)
       |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed srcDir message)
-  copyAssetsLoop srcDir dstDir names 0 (@array.len names) skipDotCloudflare depth emitted
+  copyAssetsLoop srcDir dstDir names 0 (@array.len names) skipDotCloudflare depth totalBytes emitted
 
 fn writeTextFileStrict : String -> String -> Unit ! [CfDeployError] with { Fs }
 fn writeTextFileStrict path content =
@@ -586,19 +617,21 @@ fn emitBundleFiles :
   MutableArray String ->
   String ! [CfDeployError] with { Fs, Mut }
 fn emitBundleFiles workerDir entryName entryJs wasmName wasmSrcPath emitted =
-  let bundleDir = joinPath workerDir "bundle"
-  let entryDst = joinPath bundleDir entryName
-  let wasmDst = joinPath bundleDir wasmName
+  let bundleDir = joinPathStrict workerDir "bundle"
+  let entryDst = joinPathStrict bundleDir entryName
+  let wasmDst = joinPathStrict bundleDir wasmName
   let _ = writeTextFileStrict entryDst entryJs
   let _ = @mutableArray.push emitted entryDst
+  let lst = @fs.lstat wasmSrcPath
   let _ =
-    if not (@fs.exists wasmSrcPath) then
+    if @array.getOr lst 0 0 != 1 then
       raise (cfDeployErrorMake DeployFailed wasmSrcPath ("Wasm module file not found: " ++ wasmSrcPath))
-    else if isSymlinkPath wasmSrcPath then
-      let st = @fs.stat wasmSrcPath
-      if @array.getOr st 0 0 != 1 then
-        raise (cfDeployErrorMake DeployFailed wasmSrcPath ("broken Wasm symlink: " ++ wasmSrcPath))
-      else copyBinaryFile wasmSrcPath wasmDst
+    else if @array.getOr lst 1 0 == 3 then
+      raise (cfDeployErrorMake DeployFailed wasmSrcPath ("symlink is not permitted for Wasm module file: " ++ wasmSrcPath))
+    else if @array.getOr lst 1 0 != 1 then
+      raise (cfDeployErrorMake DeployFailed wasmSrcPath ("Wasm module path must be a regular file: " ++ wasmSrcPath))
+    else if @array.getOr lst 2 0 < 0 || @array.getOr lst 2 0 > maxWasmBundleBytes () then
+      raise (cfDeployErrorMake DeployFailed wasmSrcPath ("Wasm module exceeds 50 MiB limit: " ++ wasmSrcPath))
     else
       copyBinaryFile wasmSrcPath wasmDst
   let _ = @mutableArray.push emitted wasmDst
@@ -615,7 +648,7 @@ fn emitExtraBundleModulesLoop bundleDir extras i n emitted =
   if i < 0 || i >= n || i >= @array.len extras then ()
   else
     let m = @array.at extras i
-    let dst = joinPath bundleDir m.relPath
+    let dst = joinPathStrict bundleDir m.relPath
     let _ = writeTextFileStrict dst m.content
     let _ = @mutableArray.push emitted dst
     emitExtraBundleModulesLoop bundleDir extras (i + 1) n emitted
@@ -626,9 +659,14 @@ pub fn emitBuildOutputWithExtraModules :
   Array BuildOutputExtraModule ->
   BuildOutputResult ! [CfDeployError] with { Fs, Mut }
 pub fn emitBuildOutputWithExtraModules outputRoot spec extras =
+  let _ =
+    if hasNulByte outputRoot 0 then
+      raise (cfDeployErrorMake InvalidCommand outputRoot "NUL byte is not permitted in Build Output root")
+    else ()
   let rootNorm = stripTrailingSlash outputRoot
-  let dotCfDir = joinPath rootNorm ".cloudflare"
-  let outRootDir = joinPath dotCfDir "output"
+  let _ = assertDirNotSymlink rootNorm
+  let dotCfDir = joinPathStrict rootNorm ".cloudflare"
+  let outRootDir = joinPathStrict dotCfDir "output"
   let _ = assertDirNotSymlink dotCfDir
   let _ = assertDirNotSymlink outRootDir
   let rootConfigJson = renderRootConfigJson spec
@@ -638,6 +676,11 @@ pub fn emitBuildOutputWithExtraModules outputRoot spec extras =
     match spec.assetsSourceDir with
       | None -> ()
       | Some srcDir ->
+        let _ =
+          if hasNulByte srcDir 0 then
+            raise (cfDeployErrorMake InvalidCommand srcDir "NUL byte is not permitted in static assets directory")
+          else ()
+        let _ = assertDirNotSymlink (stripTrailingSlash srcDir)
         if not (@fs.exists srcDir) || not (@fs.isDir srcDir) then
           raise (cfDeployErrorMake DeployFailed srcDir ("static assets directory not found: " ++ srcDir))
         else ()
@@ -647,10 +690,10 @@ pub fn emitBuildOutputWithExtraModules outputRoot spec extras =
       (@fs.removeAll outRootDir)
         |> catch | IoError { message } -> raise (cfDeployErrorMake DeployFailed outRootDir message)
     else ()
-  let versionDir = joinPath outRootDir (buildOutputVersion ())
-  let workerDir = joinPath (joinPath versionDir "workers") "default"
-  let rootConfigPath = joinPath versionDir "config.json"
-  let workerConfigPath = joinPath workerDir "worker.config.json"
+  let versionDir = joinPathStrict outRootDir (buildOutputVersion ())
+  let workerDir = joinPathStrict (joinPathStrict versionDir "workers") "default"
+  let rootConfigPath = joinPathStrict versionDir "config.json"
+  let workerConfigPath = joinPathStrict workerDir "worker.config.json"
   let emitted = @mutableArray.new ()
   let _ = writeTextFileStrict rootConfigPath rootConfigJson
   let _ = @mutableArray.push emitted rootConfigPath
@@ -671,9 +714,10 @@ pub fn emitBuildOutputWithExtraModules outputRoot spec extras =
     match spec.assetsSourceDir with
       | None -> None
       | Some srcDir ->
-        let dstAssets = joinPath workerDir "assets"
+        let dstAssets = joinPathStrict workerDir "assets"
         let skipCf = stripTrailingSlash srcDir == rootNorm
-        let _ = copyAssetsDirRecursive srcDir dstAssets skipCf 0 emitted
+        let totalBytes = @ref.new 0
+        let _ = copyAssetsDirRecursive (stripTrailingSlash srcDir) dstAssets skipCf 0 totalBytes emitted
         Some dstAssets
   let _ = assertNoSymlinksInTree versionDir
   BuildOutputResult {

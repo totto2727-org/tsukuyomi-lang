@@ -47,13 +47,14 @@ Run Nix and `scripts/dev.sh` from the repository root. Run compiler, Cargo and t
 - Keep proof-guided MIR optimization (`toolchain/compiler/mir/pgo.tky`) fail-closed, Wasm split into `wasm-jspi` / `wasm-cm`, and linting/formatting unified under `tky check [--fix]`.
 - Do not use Python (`*.py` or `python3`) in builds, tests, verification, or helper scripts; Wasm optimization runs solely through LLVM (`opt`/`wasm-ld`) in `tky build --target wasm-cm --release` with zero `wasm-opt`/Binaryen dependency. Only upstream tool definitions in `nix/packages/fsl.nix` and `nix/packages/fsl-testgen.nix` are exempt.
 - Consolidate all tests and verification into standard test runners (`tky test` / `tky test --e2e` / `cargo test`); do not add standalone test or verification scripts (including `.py`, `.mjs`, `.sh`, or `.tkyx`) without prior approval.
-- Unify non-test helper, generator, and launch-orchestration scripts in `.tkyx`; do not use `.mjs` for helper scripts, and restrict `.sh` to minimal pre-bootstrap launch shims.
+- Write all Tsukuyomi scripts (helpers, generators, and launch orchestration) in `.tky`/`.tkyx` without exception, restricting `.sh` strictly to minimal pre-bootstrap shims; when compiler or `std/` capabilities are missing, extend `tky`/`std/` rather than falling back to shell, Node/TS, Python, or `.mjs` scripts (see [docs/DESIGN.md](docs/DESIGN.md#5-compiler-architecture-backend--distribution)).
 - Keep normal tests VM-free and isolated-VM QA strictly inside `nix run .#test-e2e-vm`.
 - Compose Effect Layers sequentially with `.pipe(Layer.provideMerge(...))`; avoid lint suppressions and shell heredocs.
 - Co-locate docs, tests, and `*.fsl` specs at minimal scope (`inline` -> sibling `*_test.tky`/`*_wbtest.tky`/`*.fsl` -> small submodule -> package + `README.md` -> feature/group -> repo root only when repo-wide).
 - Keep direct dependencies explicit and upstream SHAs in `docs/REFERENCES.md`; generalize all non-dependency design-reference product names to neutral technical terms.
 - Keep `.ael/ael.lock` free of volatile CLI driver paths in `verifier_files`.
 - Keep the threat model, security audit policy, and differential review policy current: [THREAT-MODEL.md](THREAT-MODEL.md), [docs/DECISIONS.md](docs/DECISIONS.md#security-audit--differential-review-policy).
+- At major fixes, integration checkpoints, and significant compiler, runtime, or standard library changes, run `tsukuyomi-benchmarks` and compare against the previous saved result (`bench:compare` / `--prev`) to catch compile-time, binary-size, runtime, and RSS regressions (skipping unchanged comparison languages); see [docs/DESIGN.md](docs/DESIGN.md#7-testing-security-audit--benchmarking).
 
 ## Task-specific documentation
 

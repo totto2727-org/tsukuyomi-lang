@@ -25,7 +25,7 @@ Before publication or replacement, verify the candidate and destination against 
 
 ### Local builds
 
-Use Nix only for development dependencies. The only development exception for a full Nix release build is an explicit compiler benchmark. Run Nix and [scripts/dev.sh](../../../scripts/dev.sh) (which delegates to [scripts/dev.tkyx](../../../scripts/dev.tkyx)) from the repository root. Run direct compiler commands from [toolchain/](../../../toolchain/), which contains `cmd/tky` and `std/`. Use the local standard library, runtime headers and archive specified in [AGENTS.md](../../../AGENTS.md#standard-commands).
+Use Nix only for development dependencies. The only development exception for a full Nix release build is an explicit compiler benchmark. Run Nix and [scripts/dev.sh](../../../scripts/dev.sh) (which delegates to [dev.tkyx](../../../dev.tkyx)) from the repository root. Run direct compiler commands from [toolchain/](../../../toolchain/), which contains `cmd/tky` and `std/`. Use the local standard library, runtime headers and archive specified in [AGENTS.md](../../../AGENTS.md#standard-commands).
 
 Share an immutable native CLI as a starting compiler only when its host architecture, OS, runtime ABI and accepted source language match. Record its source SHA. Rebuild after changes to the compiler, CLI, standard library, runtime or build inputs. Refresh native dependencies first if they changed. Test with the new executable. Keep caching enabled across edits.
 

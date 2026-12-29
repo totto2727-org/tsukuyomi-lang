@@ -170,11 +170,11 @@ fn emitExtCoroCreateDeclL : MutableBuffer -> Bool -> String -> Int -> Unit with 
 fn emitExtCoroCreateDeclL out isClosure rawSym paramCount =
   let sym = checkedLlvmSym rawSym
   if isClosure then
-    wlL out ("declare ptr @" ++ sym ++ "_coro_create(ptr noundef, i32 noundef, ptr noundef) nounwind")
+    wlL out ("declare ptr @" ++ sym ++ ".coro_create(ptr noundef, i32 noundef, ptr noundef) nounwind")
   else
     let buf = @mutableBuffer.new ()
     let _ = emitBoxedParamListDeclL 0 paramCount false buf
-    wlL out ("declare ptr @" ++ sym ++ "_coro_create(" ++ @mutableBuffer.toString buf ++ ") nounwind")
+    wlL out ("declare ptr @" ++ sym ++ ".coro_create(" ++ @mutableBuffer.toString buf ++ ") nounwind")
 
 fn coroHdrFieldPtrL : LlvmFnCtx -> String -> String -> String with { Mut }
 fn coroHdrFieldPtrL c basePtr byteOff =
@@ -340,7 +340,7 @@ fn emitCoroDropFnL m cf needsPending slotsOff pendingOff envsOff frameSz =
   let _ = emitInst dc ("call void @tky_coro_free(ptr noundef %raw, " ++ abiSizeTy m.abi ++ " noundef " ++ @int.toString frameSz ++ ")")
   let _ = emitTerm dc "ret void"
   let out = m.defsBuf
-  let _ = wlL out ("define internal void @" ++ sym ++ "_coro_drop(ptr noundef %raw) local_unnamed_addr " ++ fnAttrsL m.opts false ++ " {")
+  let _ = wlL out ("define internal void @" ++ sym ++ ".coro_drop(ptr noundef %raw) local_unnamed_addr " ++ fnAttrsL m.opts false ++ " {")
   let _ = wlL out "entry:"
   let _ = wL out (@mutableBuffer.toString dc.allocaBuf)
   let _ = wL out (@mutableBuffer.toString dc.bodyBuf)
@@ -439,11 +439,16 @@ fn emitCoroCreateFnL m cf slotsOff envsOff frameSz =
   let _ = emitInst c ("%f = call ptr @tky_coro_alloc(" ++ abiSizeTy m.abi ++ " noundef " ++ @int.toString frameSz ++ ")")
   let _ = emitMemsetZeroL c "%f" "8" frameSz 0
   let ptrAl = abiPtrAlign m.abi
-  let _ = emitInst c ("store ptr @" ++ sym ++ "_coro_resume, ptr %f, align " ++ ptrAl)
+  let _ = emitInst c ("store ptr @" ++ sym ++ ".coro_resume, ptr %f, align " ++ ptrAl)
   let dp = coroHdrFieldPtrL c "%f" (abiCoroDropFnOffset m.abi)
-  let _ = emitInst c ("store ptr @" ++ sym ++ "_coro_drop, ptr " ++ dp ++ ", align " ++ ptrAl)
+  let _ = emitInst c ("store ptr @" ++ sym ++ ".coro_drop, ptr " ++ dp ++ ", align " ++ ptrAl)
   let sp = coroHdrFieldPtrL c "%f" (abiCoroStateOffset m.abi)
   let _ = emitInst c ("store i32 " ++ @int.toString cf.entryState ++ ", ptr " ++ sp ++ ", align 4")
+  let _ =
+    if cf.isClosure && cf.paramCount > 0 then
+      let _ = reqIntrinsic m "llvm.trap" "declare void @llvm.trap() cold noreturn nounwind"
+      @codegen_llvm_rt.emitClosureArityTrapIrL (fnSinkL c) cf.paramCount
+    else ()
   let _ =
     if cf.isClosure then
       let _ = emitCoroCreateStoreCapsL c cf.captureSlots 0 (@array.len cf.captureSlots)
@@ -458,7 +463,7 @@ fn emitCoroCreateFnL m cf slotsOff envsOff frameSz =
     else
       emitBoxedParamListL 0 cf.paramCount false pbuf
   let out = m.defsBuf
-  let _ = wlL out ("define dso_local ptr @" ++ sym ++ "_coro_create(" ++ @mutableBuffer.toString pbuf ++ ") local_unnamed_addr " ++ fnAttrsL m.opts false ++ " {")
+  let _ = wlL out ("define dso_local ptr @" ++ sym ++ ".coro_create(" ++ @mutableBuffer.toString pbuf ++ ") local_unnamed_addr " ++ fnAttrsL m.opts false ++ " {")
   let _ = wlL out "entry:"
   let _ = wL out (@mutableBuffer.toString c.allocaBuf)
   let _ = wL out (@mutableBuffer.toString c.bodyBuf)
@@ -600,8 +605,10 @@ fn coroIsCancelledL c =
   let unmasked = freshTmp c
   let isCanc = freshTmp c
   let r = freshTmp c
-  let _ = emitInst c (mv ++ " = load i32, ptr " ++ mp ++ ", align 4")
-  let _ = emitInst c (cv ++ " = load i32, ptr " ++ cp ++ ", align 4")
+  let ld = if isWasm32Abi c.mod.abi then " = load i32, ptr " else " = load atomic i32, ptr "
+  let ord = if isWasm32Abi c.mod.abi then ", align 4" else " acquire, align 4"
+  let _ = emitInst c (mv ++ ld ++ mp ++ ord)
+  let _ = emitInst c (cv ++ ld ++ cp ++ ord)
   let _ = emitInst c (unmasked ++ " = icmp eq i32 " ++ mv ++ ", 0")
   let _ = emitInst c (isCanc ++ " = icmp ne i32 " ++ cv ++ ", 0")
   let _ = emitInst c (r ++ " = and i1 " ++ unmasked ++ ", " ++ isCanc)
@@ -614,9 +621,19 @@ fn coroSaveForStateL c cf resumeState dst =
   let (simdEntries, _) = coroSimdEntriesL cf (c.coroEnvsOff + @array.len cf.envSlots * abiPtrSize c.mod.abi)
   coroEmitSaveSimdL c simdEntries 0 dst
 
-fn coroEmitSaveAndClearForParkL : LlvmFnCtx -> @mir_coro.CoroFn -> Int -> Int -> Unit with { Mut }
-fn coroEmitSaveAndClearForParkL c cf resumeState dst =
+fn coroCatchOnlyForL : @mir_coro.CoroFn -> Int -> Int -> Array Int with { Mut }
+fn coroCatchOnlyForL cf resSt cSt =
+  if cSt < 0 || cSt == resSt then []
+  else
+    let rs = coroFindStateByIdL cf.states 0 (@array.len cf.states) resSt
+    let cs = coroFindStateByIdL cf.states 0 (@array.len cf.states) cSt
+    @codegen_llvm_rt.coroCatchOnlySlotsL rs.liveAtSuspend cs.liveAtSuspend cs.catchErrLocal cf.frameSlotLocals
+
+fn coroEmitSaveAndClearForParkL : LlvmFnCtx -> @mir_coro.CoroFn -> Int -> Int -> Int -> Unit with { Mut }
+fn coroEmitSaveAndClearForParkL c cf resumeState catchState dst =
   let _ = coroSaveForStateL c cf resumeState dst
+  let co = coroCatchOnlyForL cf resumeState catchState
+  let _ = if @array.len co > 0 then coroSaveLocalsForSlotsL c cf co 0 (@array.len co) (-1) else ()
   coroClearLocalArrL c cf.localsCount
 
 fn coroEmitRetainChildEnvL : LlvmFnCtx -> String -> String -> Unit with { Mut }
@@ -678,12 +695,14 @@ fn coroEmitDeliverResultL c cf dst resumeState catchState catchInfoOpt stExpr va
     else ()
   let _ = coroEmitReadyReturnL c stExpr valExpr
   let _ = emitLabel c okB
+  let co = coroCatchOnlyForL cf resumeState catchState
+  let _ = if @array.len co > 0 then coroDropSlotListL c co 0 (@array.len co) else ()
   let _ = coroStoreValToLocalL c dst valExpr
   let _ = coroSetStateL c resumeState
   emitBr c "coro_dispatch"
 
-fn coroEmitPushOrTailChildL : LlvmFnCtx -> @mir_coro.CoroFn -> String -> String -> Int -> Int -> Bool -> Unit with { Mut }
-fn coroEmitPushOrTailChildL c cf childPtr envVar resumeState dst isTail =
+fn coroEmitPushOrTailChildL : LlvmFnCtx -> @mir_coro.CoroFn -> String -> String -> Int -> Int -> Int -> Bool -> Unit with { Mut }
+fn coroEmitPushOrTailChildL c cf childPtr envVar resumeState catchState dst isTail =
   let _ = coroEmitRetainChildEnvL c envVar childPtr
   if isTail then
     let _ = reqRt c.mod "tky_coro_replace_frame"
@@ -693,7 +712,7 @@ fn coroEmitPushOrTailChildL c cf childPtr envVar resumeState dst isTail =
     emitTerm c ("ret i32 " ++ r)
   else
     let _ = reqRt c.mod "tky_coro_push_frame"
-    let _ = coroEmitSaveAndClearForParkL c cf resumeState dst
+    let _ = coroEmitSaveAndClearForParkL c cf resumeState catchState dst
     let _ = coroOrFlagsL c 2
     let r = freshTmp c
     let _ = emitInst c (r ++ " = call i32 @tky_coro_push_frame(ptr noundef %ctx, ptr noundef " ++ childPtr ++ ", i32 noundef " ++ @int.toString resumeState ++ ", ptr noundef %raw)")
@@ -706,7 +725,7 @@ fn coroEmitSyncSaveContinueL c cf resumeState dst =
     let saved = freshTmp c
     let _ = emitInst c (saved ++ " = load [2 x i64], ptr " ++ lp ++ ", align 8")
     let _ = emitInst c ("store [2 x i64] zeroinitializer, ptr " ++ lp ++ ", align 8")
-    let _ = coroEmitSaveAndClearForParkL c cf resumeState dst
+    let _ = coroEmitSaveAndClearForParkL c cf resumeState (-1) dst
     let _ = emitInst c ("store [2 x i64] " ++ saved ++ ", ptr " ++ lp ++ ", align 8")
     let _ = coroSetStateL c resumeState
     emitBr c "coro_dispatch"
@@ -733,7 +752,7 @@ fn coroEmitParkRetryL c cf stateId pendingOff dst resumeState catchState catchIn
   let pp1 = coroPendingPtrL c pendingOff 1
   let _ = emitInst c ("store [2 x i64] " ++ p0Expr ++ ", ptr " ++ pp0 ++ ", align 8")
   let _ = emitInst c ("store [2 x i64] " ++ p1Expr ++ ", ptr " ++ pp1 ++ ", align 8")
-  let _ = coroEmitSaveAndClearForParkL c cf resumeState dst
+  let _ = coroEmitSaveAndClearForParkL c cf resumeState catchState dst
   let _ = coroSetStateL c stateId
   let _ = coroOrFlagsL c 1
   let _ = emitBr c cB
@@ -786,8 +805,8 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
       if @mutableMap.has c.mod.coroPlan.analysis.canSuspendFns callee then
         let aStr = coroFormatDirectCreateArgsL c args 0 (@mutableBuffer.new ())
         let ch = freshTmp c
-        let _ = emitInst c (ch ++ " = call ptr @" ++ checkedLlvmSym callee ++ "_coro_create(" ++ aStr ++ ")")
-        coroEmitPushOrTailChildL c cf ch envVar resumeState dst isTail
+        let _ = emitInst c (ch ++ " = call ptr @" ++ checkedLlvmSym callee ++ ".coro_create(" ++ aStr ++ ")")
+        coroEmitPushOrTailChildL c cf ch envVar resumeState catchState dst isTail
       else
         let _ = emitCallDirectL c dst callee args envVar false
         if not (isTermL c) then coroEmitSyncSaveContinueL c cf resumeState dst else ()
@@ -810,7 +829,7 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
       let _ = emitInst c (nn ++ " = icmp ne ptr " ++ ch ++ ", null")
       let _ = emitCondBr c nn chB syncB
       let _ = emitLabel c chB
-      let _ = coroEmitPushOrTailChildL c cf ch envVar resumeState dst isTail
+      let _ = coroEmitPushOrTailChildL c cf ch envVar resumeState catchState dst isTail
       let _ = emitLabel c syncB
       let _ = emitStmtL c (@mir.MCallClosure dst closLocal args envVar)
       if not (isTermL c) then
@@ -824,7 +843,7 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
       else ()
     | @mir_coro.CsYieldNow ->
       let _ = reqRt c.mod "tky_coro_park_yield"
-      let _ = coroEmitSaveAndClearForParkL c cf resumeState dst
+      let _ = coroEmitSaveAndClearForParkL c cf resumeState catchState dst
       let _ = coroSetStateL c resumeState
       let c0 = coroIsCancelledL c
       let c0B = freshBlk c "yn_c0"
@@ -852,6 +871,8 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
       let _ = emitLabel c c1B
       let _ = coroEmitReadyReturnL c "2" "zeroinitializer"
       let _ = emitLabel c g1B
+      let coY = coroCatchOnlyForL cf resumeState catchState
+      let _ = if @array.len coY > 0 then coroDropSlotListL c coY 0 (@array.len coY) else ()
       let _ = coroStoreValToLocalL c dst "zeroinitializer"
       emitBr c "coro_dispatch"
     | @mir_coro.CsSafepointYield ->
@@ -879,7 +900,7 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
       let _ = emitCondBr c low pB kB
       let _ = emitLabel c pB
       let _ = emitInst c ("store i32 4096, ptr " ++ fp ++ ", align 4")
-      let _ = coroEmitSaveAndClearForParkL c cf resumeState (-1)
+      let _ = coroEmitSaveAndClearForParkL c cf resumeState catchState (-1)
       let _ = coroSetStateL c resumeState
       let _ = coroOrFlagsL c 2
       let pr = freshTmp c
@@ -893,6 +914,8 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
       let _ = emitTerm c "ret i32 1"
       let _ = emitLabel c rB
       let _ = coroAndNotFlagsL c 2
+      let coSp = coroCatchOnlyForL cf resumeState catchState
+      let _ = if @array.len coSp > 0 then coroDropSlotListL c coSp 0 (@array.len coSp) else ()
       let _ = emitBr c "coro_dispatch"
       let _ = emitLabel c kB
       let _ = coroSaveForStateL c cf resumeState (-1)
@@ -901,7 +924,7 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
     | @mir_coro.CsSleepMs msL ->
       let _ = reqRt c.mod "tky_coro_park_sleep_ms"
       let ms = loadLocalAsL c msL @mir.MvInt
-      let _ = coroEmitSaveAndClearForParkL c cf resumeState dst
+      let _ = coroEmitSaveAndClearForParkL c cf resumeState catchState dst
       let _ = coroSetStateL c resumeState
       let ps = freshTmp c
       let po = freshTmp c
@@ -945,14 +968,14 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
       let a1 = emitValToCArgSlot c 1 (loadLocalAsL c rL @mir.MvVal)
       let ch = freshTmp c
       let _ = emitInst c (ch ++ " = call ptr @tky_coro_new_fiber_zip(ptr noundef " ++ ep ++ ", " ++ a0 ++ ", " ++ a1 ++ ")")
-      coroEmitPushOrTailChildL c cf ch "" resumeState dst false
+      coroEmitPushOrTailChildL c cf ch "" resumeState catchState dst false
     | @mir_coro.CsFiberAll listL envVar ->
       let _ = reqRt c.mod "tky_coro_new_fiber_all_array"
       let ep = coroEnvPtrL c envVar
       let a0 = emitValToCArgSlot c 0 (loadLocalAsL c listL @mir.MvVal)
       let ch = freshTmp c
       let _ = emitInst c (ch ++ " = call ptr @tky_coro_new_fiber_all_array(ptr noundef " ++ ep ++ ", " ++ a0 ++ ")")
-      coroEmitPushOrTailChildL c cf ch "" resumeState dst false
+      coroEmitPushOrTailChildL c cf ch "" resumeState catchState dst false
     | @mir_coro.CsFiberRace lL rL envVar ->
       let _ = reqRt c.mod "tky_coro_new_fiber_race"
       let ep = coroEnvPtrL c envVar
@@ -960,14 +983,14 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
       let a1 = emitValToCArgSlot c 1 (loadLocalAsL c rL @mir.MvVal)
       let ch = freshTmp c
       let _ = emitInst c (ch ++ " = call ptr @tky_coro_new_fiber_race(ptr noundef " ++ ep ++ ", " ++ a0 ++ ", " ++ a1 ++ ")")
-      coroEmitPushOrTailChildL c cf ch "" resumeState dst false
+      coroEmitPushOrTailChildL c cf ch "" resumeState catchState dst false
     | @mir_coro.CsFiberBlocking thL envVar ->
       let _ = reqRt c.mod "tky_coro_new_fiber_blocking"
       let ep = coroEnvPtrL c envVar
       let a0 = emitValToCArgSlot c 0 (loadLocalAsL c thL @mir.MvVal)
       let ch = freshTmp c
       let _ = emitInst c (ch ++ " = call ptr @tky_coro_new_fiber_blocking(ptr noundef " ++ ep ++ ", " ++ a0 ++ ")")
-      coroEmitPushOrTailChildL c cf ch "" resumeState dst false
+      coroEmitPushOrTailChildL c cf ch "" resumeState catchState dst false
     | @mir_coro.CsArrayParallel mode csL cntL fnL srcL envVar ->
       let _ = reqRt c.mod "tky_coro_new_array_parallel"
       let ep = coroEnvPtrL c envVar
@@ -978,7 +1001,7 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
       let srcA = emitValToCArgByValSlot c 1 srcV
       let ch = freshTmp c
       let _ = emitInst c (ch ++ " = call ptr @tky_coro_new_array_parallel(ptr noundef " ++ ep ++ ", i32 noundef " ++ @int.toString mode ++ ", i64 noundef " ++ cs ++ ", i64 noundef " ++ cnt ++ ", " ++ fnA ++ ", " ++ srcA ++ ")")
-      coroEmitPushOrTailChildL c cf ch "" resumeState dst false
+      coroEmitPushOrTailChildL c cf ch "" resumeState catchState dst false
     | @mir_coro.CsClockTimeout msL thL envVar ->
       let _ = reqRt c.mod "tky_coro_new_clock_timeout"
       let ep = coroEnvPtrL c envVar
@@ -986,7 +1009,7 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
       let a0 = emitValToCArgSlot c 0 (loadLocalAsL c thL @mir.MvVal)
       let ch = freshTmp c
       let _ = emitInst c (ch ++ " = call ptr @tky_coro_new_clock_timeout(ptr noundef " ++ ep ++ ", i64 noundef " ++ ms ++ ", " ++ a0 ++ ")")
-      coroEmitPushOrTailChildL c cf ch "" resumeState dst false
+      coroEmitPushOrTailChildL c cf ch "" resumeState catchState dst false
     | @mir_coro.CsScheduleRetry scL thL envVar ->
       let _ = reqRt c.mod "tky_coro_new_schedule_retry"
       let ep = coroEnvPtrL c envVar
@@ -994,7 +1017,7 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
       let a1 = emitValToCArgSlot c 1 (loadLocalAsL c thL @mir.MvVal)
       let ch = freshTmp c
       let _ = emitInst c (ch ++ " = call ptr @tky_coro_new_schedule_retry(ptr noundef " ++ ep ++ ", " ++ a0 ++ ", " ++ a1 ++ ")")
-      coroEmitPushOrTailChildL c cf ch "" resumeState dst false
+      coroEmitPushOrTailChildL c cf ch "" resumeState catchState dst false
     | @mir_coro.CsSemWithPermits semL pL thL envVar ->
       let _ = reqRt c.mod "tky_coro_new_sem_with_permits"
       let ep = coroEnvPtrL c envVar
@@ -1003,7 +1026,7 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
       let a1 = emitValToCArgSlot c 1 (loadLocalAsL c thL @mir.MvVal)
       let ch = freshTmp c
       let _ = emitInst c (ch ++ " = call ptr @tky_coro_new_sem_with_permits(ptr noundef " ++ ep ++ ", " ++ a0 ++ ", i64 noundef " ++ pm ++ ", " ++ a1 ++ ")")
-      coroEmitPushOrTailChildL c cf ch "" resumeState dst false
+      coroEmitPushOrTailChildL c cf ch "" resumeState catchState dst false
     | @mir_coro.CsScopeAcquireRelease aL rL uL envVar ->
       let _ = reqRt c.mod "tky_coro_new_scope_acquire_release"
       let ep = coroEnvPtrL c envVar
@@ -1012,7 +1035,7 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
       let a2 = emitValToCArgByValSlot c 2 (loadLocalAsL c uL @mir.MvVal)
       let ch = freshTmp c
       let _ = emitInst c (ch ++ " = call ptr @tky_coro_new_scope_acquire_release(ptr noundef " ++ ep ++ ", " ++ a0 ++ ", " ++ a1 ++ ", " ++ a2 ++ ")")
-      coroEmitPushOrTailChildL c cf ch "" resumeState dst false
+      coroEmitPushOrTailChildL c cf ch "" resumeState catchState dst false
     | @mir_coro.CsScopeEnsuring bL fL envVar ->
       let _ = reqRt c.mod "tky_coro_new_scope_ensuring"
       let ep = coroEnvPtrL c envVar
@@ -1020,7 +1043,7 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
       let a1 = emitValToCArgSlot c 1 (loadLocalAsL c fL @mir.MvVal)
       let ch = freshTmp c
       let _ = emitInst c (ch ++ " = call ptr @tky_coro_new_scope_ensuring(ptr noundef " ++ ep ++ ", " ++ a0 ++ ", " ++ a1 ++ ")")
-      coroEmitPushOrTailChildL c cf ch "" resumeState dst false
+      coroEmitPushOrTailChildL c cf ch "" resumeState catchState dst false
     | @mir_coro.CsScopeOnInterrupt bL oL envVar ->
       let _ = reqRt c.mod "tky_coro_new_scope_on_interrupt"
       let ep = coroEnvPtrL c envVar
@@ -1028,7 +1051,7 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
       let a1 = emitValToCArgSlot c 1 (loadLocalAsL c oL @mir.MvVal)
       let ch = freshTmp c
       let _ = emitInst c (ch ++ " = call ptr @tky_coro_new_scope_on_interrupt(ptr noundef " ++ ep ++ ", " ++ a0 ++ ", " ++ a1 ++ ")")
-      coroEmitPushOrTailChildL c cf ch "" resumeState dst false
+      coroEmitPushOrTailChildL c cf ch "" resumeState catchState dst false
     | @mir_coro.CsLayerProvide layL bL envVar ->
       let _ = reqRt c.mod "tky_coro_new_layer_provide"
       let ep = coroEnvPtrL c envVar
@@ -1036,7 +1059,7 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
       let a1 = emitValToCArgSlot c 1 (loadLocalAsL c bL @mir.MvVal)
       let ch = freshTmp c
       let _ = emitInst c (ch ++ " = call ptr @tky_coro_new_layer_provide(ptr noundef " ++ ep ++ ", " ++ a0 ++ ", " ++ a1 ++ ")")
-      coroEmitPushOrTailChildL c cf ch "" resumeState dst false
+      coroEmitPushOrTailChildL c cf ch "" resumeState catchState dst false
     | @mir_coro.CsHof op args envVar ->
       let _ = reqRt c.mod "tky_coro_new_hof"
       let ep = coroEnvPtrL c envVar
@@ -1050,7 +1073,7 @@ fn coroEmitSuspendL c cf stateId pendingOff kind dst resumeState catchState catc
           arr
       let ch = freshTmp c
       let _ = emitInst c (ch ++ " = call ptr @tky_coro_new_hof(ptr noundef " ++ ep ++ ", i32 noundef " ++ @int.toString op ++ ", i32 noundef " ++ @int.toString na ++ ", ptr noundef " ++ arrPtr ++ ")")
-      coroEmitPushOrTailChildL c cf ch "" resumeState dst false
+      coroEmitPushOrTailChildL c cf ch "" resumeState catchState dst false
 
 fn coroEmitSelfTailCallL : LlvmFnCtx -> @mir_coro.CoroFn -> Array Int -> Unit with { Mut }
 fn coroEmitSelfTailCallL c cf args =
@@ -1254,7 +1277,7 @@ fn emitCoroCaseL c cf s pendingOff needsPending =
               match s.catchInfo with
                 | Some ci -> coroDropSlotListL csCtx ci.dropOnCatch 0 (@array.len ci.dropOnCatch)
                 | None -> ()
-            let _ = coroEmitSaveAndClearForParkL csCtx cf catchState errL
+            let _ = coroEmitSaveAndClearForParkL csCtx cf catchState (-1) csInfo.catchErrLocal
             let _ = coroStoreValToLocalL csCtx csInfo.catchErrLocal ev
             let _ = coroSetStateL csCtx catchState
             emitBr csCtx "coro_dispatch"
@@ -1275,7 +1298,7 @@ fn emitCoroCaseL c cf s pendingOff needsPending =
         let ce = freshTmp csCtx
         let _ = emitInst csCtx (ce ++ " = load [2 x i64], ptr " ++ lp ++ ", align 8")
         let _ = emitInst csCtx ("store [2 x i64] zeroinitializer, ptr " ++ lp ++ ", align 8")
-        let _ = coroEmitSaveAndClearForParkL csCtx cf ci.catchState ci.errLocal
+        let _ = coroEmitSaveAndClearForParkL csCtx cf ci.catchState (-1) ci.errLocal
         let _ = coroStoreValToLocalL csCtx ci.errLocal ce
         let _ = coroSetStateL csCtx ci.catchState
         emitBr csCtx "coro_dispatch"
@@ -1383,7 +1406,7 @@ fn emitCoroResumeAndWrapperL m cf fastFns needsPending slotsOff pendingOff envsO
       | @codegen_llvm_rt.AbiX8664Linux -> "i64 %resume_val_0, i64 %resume_val_1"
       | _ -> "[2 x i64] %resume_val"
   let out = m.defsBuf
-  let _ = wlL out ("define internal i32 @" ++ sym ++ "_coro_resume(ptr noundef %ctx, ptr noundef %env, ptr noundef %raw, i32 noundef %resume_status, " ++ rvParam ++ ", ptr noundef %out_st, ptr noundef %out) local_unnamed_addr " ++ fnAttrsL m.opts false ++ " {")
+  let _ = wlL out ("define internal i32 @" ++ sym ++ ".coro_resume(ptr noundef %ctx, ptr noundef %env, ptr noundef %raw, i32 noundef %resume_status, " ++ rvParam ++ ", ptr noundef %out_st, ptr noundef %out) local_unnamed_addr " ++ fnAttrsL m.opts false ++ " {")
   let _ = wlL out "entry:"
   let _ = wL out (@mutableBuffer.toString c.allocaBuf)
   let _ = wL out (@mutableBuffer.toString c.bodyBuf)
@@ -1391,7 +1414,7 @@ fn emitCoroResumeAndWrapperL m cf fastFns needsPending slotsOff pendingOff envsO
   -- Sync wrapper calling tky_coro_drive_sync
   if cf.isClosure then
     let _ = wlL out ("define dso_local i32 @" ++ sym ++ "(ptr noundef %ctx, ptr noundef %env, ptr noundef %captures, i32 noundef %argc, ptr noundef %argv, ptr noundef %out) local_unnamed_addr " ++ fnAttrsL m.opts false ++ " {")
-    let _ = wlL out ("  %cf = call ptr @" ++ sym ++ "_coro_create(ptr noundef %captures, i32 noundef %argc, ptr noundef %argv)")
+    let _ = wlL out ("  %cf = call ptr @" ++ sym ++ ".coro_create(ptr noundef %captures, i32 noundef %argc, ptr noundef %argv)")
     let _ = wlL out "  %rc = call i32 @tky_coro_drive_sync(ptr noundef %ctx, ptr noundef %env, ptr noundef %cf, ptr noundef %out)"
     let _ = wlL out "  ret i32 %rc"
     wlL out "}\n"
@@ -1402,7 +1425,7 @@ fn emitCoroResumeAndWrapperL m cf fastFns needsPending slotsOff pendingOff envsO
     let _ = emitCoroSyncArgsL 0 cf.paramCount abuf
     let pSep = if @mutableBuffer.len pbuf > 0 then ", " ++ @mutableBuffer.toString pbuf else ""
     let _ = wlL out ("define dso_local i32 @" ++ sym ++ "(ptr noundef %ctx, ptr noundef %env" ++ pSep ++ ", ptr noundef %out) local_unnamed_addr " ++ fnAttrsL m.opts false ++ " {")
-    let _ = wlL out ("  %cf = call ptr @" ++ sym ++ "_coro_create(" ++ @mutableBuffer.toString abuf ++ ")")
+    let _ = wlL out ("  %cf = call ptr @" ++ sym ++ ".coro_create(" ++ @mutableBuffer.toString abuf ++ ")")
     let _ = wlL out "  %rc = call i32 @tky_coro_drive_sync(ptr noundef %ctx, ptr noundef %env, ptr noundef %cf, ptr noundef %out)"
     let _ = wlL out "  ret i32 %rc"
     wlL out "}\n"

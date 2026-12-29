@@ -1,7 +1,6 @@
 // Build-time module run with node --input-type=module --eval. No project code
 // is evaluated. The CLI supplies a fresh, private output directory.
 import fs from 'node:fs'
-import { createRequire } from 'node:module'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 
@@ -69,8 +68,8 @@ const root = process.env.TKY_REPO_ROOT || (process.env.TKY_STD_DIR && path.dirna
 if (!root) throw Error('Set TKY_REPO_ROOT to the compiler toolchain directory')
 const config = path.resolve(root, 'scripts/rolldown.config.mjs')
 const cli = process.env.TKY_ROLLDOWN || 'rolldown'
-const effect = process.env.TKY_EFFECT_ENTRY ||
-  createRequire(path.resolve(project, 'package.json')).resolve('effect')
+const effect = process.env.TKY_EFFECT_ENTRY
+if (!effect) throw Error('Set TKY_EFFECT_ENTRY to the Effect module entry path')
 function bundle(source, file, format) {
   // A private entry file replaces stdin. Both paths stay on the destination
   // filesystem so the completed bundle can be published with one rename.

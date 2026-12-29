@@ -280,6 +280,9 @@ test "lowerUnitsCoroPlan lowers suspending units and keeps pure MIf verbatim" =
     functions = [f],
     closures = [],
     foreignDecls = [],
+    swiftForeignDecls = [],
+    kotlinForeignDecls = [],
+    wasmForeignDecls = [],
     exports = [],
     cSources = [],
     nativeLibs = [],
@@ -350,6 +353,7 @@ test "CsCallClosure spills operand locals and foreign calls stay inline" =
   let u = @mir.PkgMirUnit {
     pkgId = 0, pkgPath = "demo", functions = [hofFn, ffiFn], closures = [clos, closYield],
     foreignDecls = [], exports = [], cSources = [], nativeLibs = [], fastMetas = [],
+    swiftForeignDecls = [], kotlinForeignDecls = [], wasmForeignDecls = [],
     escapeBlob = "", hasMain = false, mainSymbol = "", mainParamCount = 0, usesSpecialForeign = false
   }
   let plan = lowerUnitsCoroPlan [u] None
@@ -465,3 +469,590 @@ fn countSuspendStates states i =
         | CtSuspend _ _ _ _ -> 1
         | _ -> 0
     inc + countSuspendStates states (i + 1)
+
+test "coro_analyze treats Kotlin foreign calls and MWithLayerEnv bodies as suspending" =
+  let fKt = @mir.MirFn {
+    symbol = "kt_call", paramCount = 0, localsCount = 1,
+    body = [@mir.MCallForeignKotlin 0 1 [] @mir.FInt ""], retLocal = 0, simdLocalTys = []
+  }
+  let fLayer = @mir.MirFn {
+    symbol = "layer_wrap", paramCount = 0, localsCount = 2,
+    body = [@mir.MConstInt 0 0, @mir.MWithLayerEnv "e" "e" 0 [@mir.MCallForeignKotlin 1 2 [] @mir.FInt ""]],
+    retLocal = 1, simdLocalTys = []
+  }
+  let p = @mir.MirProgram {
+    moduleName = "coro_sec", functions = [fKt, fLayer], closures = [],
+    foreignDecls = [], tsForeignDecls = [], swiftForeignDecls = [],
+    kotlinForeignDecls = [], wasmForeignDecls = [], exports = [],
+    cSources = [], nativeLibs = [], entryFn = ""
+  }
+  let an = analyzeProgramCoro p None
+  let _ = @test.assertTrue (@mutableMap.has an.canSuspendFns "kt_call")
+  @test.assertTrue (@mutableMap.has an.canSuspendFns "layer_wrap")
+
+test "analyzeUnitsCoro marks callers of unit-level async foreign decls as suspending" =
+  let swiftDecl = @mir.MirSwiftForeignDecl { id = 11, modulePath = "M", exportName = "fetch", isAsync = true, params = [], ret = @mir.FInt, allowedCaps = [], bridgeErrorTag = 900005 }
+  let kotlinDecl = @mir.MirKotlinForeignDecl { id = 13, modulePath = "K", exportName = "ping", isAsync = false, params = [], ret = @mir.FInt, allowedCaps = [], bridgeErrorTag = 900006 }
+  let wasmDecl = @mir.MirWasmForeignDecl { id = 12, moduleName = "w", symbol = "wait", isPure = false, isAsync = true, needsCtx = false, params = [], ret = @mir.FInt, okTag = 0, errTag = 900002 }
+  let fSw = mkTestFn "unit_sw_async" 0 1 [@mir.MCallForeignSwift 0 11 [] @mir.FInt ""] 0
+  let fKt = mkTestFn "unit_kt_sync" 0 1 [@mir.MCallForeignKotlin 0 13 [] @mir.FInt ""] 0
+  let fWa = mkTestFn "unit_wa_async" 0 1 [@mir.MCallForeignWasm 0 12 [] @mir.FInt] 0
+  let u = @mir.PkgMirUnit {
+    pkgId = 0, pkgPath = "demo", functions = [fSw, fKt, fWa], closures = [],
+    foreignDecls = [], swiftForeignDecls = [swiftDecl], kotlinForeignDecls = [kotlinDecl], wasmForeignDecls = [wasmDecl],
+    exports = [], cSources = [], nativeLibs = [], fastMetas = [],
+    escapeBlob = "", hasMain = false, mainSymbol = "", mainParamCount = 0, usesSpecialForeign = true
+  }
+  let a = analyzeUnitsCoro [u] None
+  let _ = @test.assertTrue (@mutableMap.has a.canSuspendFns "unit_sw_async")
+  let _ = @test.assertTrue (@mutableMap.has a.canSuspendFns "unit_kt_sync")
+  @test.assertTrue (@mutableMap.has a.canSuspendFns "unit_wa_async")
+
+fn mkRow : Array String -> @types.EffectRow
+fn mkRow capNames =
+  let caps = @array.fold (\acc nm -> @map.set acc ("B:" ++ nm) (@types.CapBuiltin nm)) (@map.empty ()) capNames
+  @types.EffectRow { errors = @map.empty (), caps = caps, hasLinear = false }
+
+fn mkFnInfo : String -> @types.EffectRow -> @types.FnInfo with { Mut }
+fn mkFnInfo name eff =
+  let base = @mir_type.dummyFn ()
+  @types.FnInfo {
+    name = name, vis = base.vis, params = base.params, paramTys = base.paramTys,
+    retTy = base.retTy, effects = eff, hasExplicitSig = base.hasExplicitSig,
+    reqExprs = base.reqExprs, ensExprs = base.ensExprs, body = base.body,
+    span = base.span, traitBounds = base.traitBounds, polyLitObls = base.polyLitObls,
+    isMonoTemplate = base.isMonoTemplate
+  }
+
+fn mkCheckedWs : Array (String, @types.EffectRow) -> Array (String, Int) -> @types.CheckedWorkspace with { Mut }
+fn mkCheckedWs fnSpecs capSlotSpecs =
+  let fnsMap = @mutableMap.new ()
+  let fnNames = @mutableArray.new ()
+  let _ = @array.fold (\_ spec ->
+    let (nm, eff) = spec
+    let _ = @mutableMap.set fnsMap nm (mkFnInfo nm eff)
+    @mutableArray.push fnNames nm
+  ) () fnSpecs
+  let pkg = @types.CheckedPkg {
+    pkgId = 0, path = "demo", dir = ".", isMain = false, isStd = false,
+    supportedTargets = [], activeTarget = "native", cSources = [], nativeLibs = [],
+    linkFlags = [], darwinLinkFlags = [], linuxLinkFlags = [], e2eForeign = [],
+    jsHosts = [], witPlugs = [], imports = @map.empty (), reexports = @map.empty (),
+    customPreludes = [], redundantPreludeQuals = [], adts = @map.empty (), ctors = @map.empty (),
+    refinements = @map.empty (), records = @map.empty (), errors = @map.empty (),
+    caps = @map.empty (), layers = @map.empty (), foreignFns = @map.empty (),
+    fns = @mutableMap.toMap fnsMap, fnNames = @mutableArray.toArray fnNames,
+    layerNames = [], refinementNames = [], foreignFnNames = [], errorNames = [],
+    capNames = [], uiViews = @map.empty (), uiViewNames = [], uiPlans = [],
+    fiberSpawnParams = @map.empty (), traits = @map.empty (), impls = @map.empty (),
+    traitNames = [], implNames = [], traitPackages = [], exprTys = @map.empty (),
+    callInsts = @map.empty (), opImpls = @map.empty ()
+  }
+  let capSlots = @mutableMap.new ()
+  let _ = @array.fold (\_ spec ->
+    let (k, slot) = spec
+    @mutableMap.set capSlots k slot
+  ) () capSlotSpecs
+  @types.CheckedWorkspace {
+    moduleName = "demo", packages = [pkg], tests = [],
+    errorTags = @mutableMap.new (), capSlots = capSlots
+  }
+
+test "effectRowMaySuspend treats Random capability as suspending" =
+  let _ = @test.assertTrue (effectRowMaySuspend (mkRow ["Random"]))
+  @test.assertTrue (not (effectRowMaySuspend (mkRow ["Mut"])))
+
+test "soundness: direct, layer, user cap, parallel, blocking, and foreign closures propagate into non-Async fns" =
+  let pureRow = mkRow []
+  let mutRow = mkRow ["Mut"]
+  let asyncRow = mkRow ["Async"]
+  let ws = mkCheckedWs [
+    ("leafSusp", asyncRow),
+    ("directCaller", mutRow),
+    ("layerEnvCaller", mutRow),
+    ("layerProvideCaller", mutRow),
+    ("userCapCaller", mutRow),
+    ("unkClosCaller", mutRow),
+    ("unkHofCaller", pureRow),
+    ("sinkFn", pureRow)
+  ] [("0:Db", 7)]
+  let leaf = mkTestFn (@mir_type.fnSymbol 0 "leafSusp") 0 1 [@mir.MCallBuiltin 0 "fiber.yieldNow" [] ""] 0
+  let directCaller = mkTestFn (@mir_type.fnSymbol 0 "directCaller") 0 1 [@mir.MCallDirect 0 (@mir_type.fnSymbol 0 "leafSusp") [] ""] 0
+  let layerEnvCaller = mkTestFn (@mir_type.fnSymbol 0 "layerEnvCaller") 1 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MConstInt 1 0,
+    @mir.MWithLayerEnv "e" "" 1 [@mir.MCallClosure 2 0 [] "e"]
+  ] 2
+  let layerProvideCaller = mkTestFn (@mir_type.fnSymbol 0 "layerProvideCaller") 2 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MAssignCopy 1 (@mir.PParam 1),
+    @mir.MCallBuiltin 2 "layer.provide" [0, 1] ""
+  ] 2
+  let userCapCaller = mkTestFn (@mir_type.fnSymbol 0 "userCapCaller") 0 1 [@mir.MCapGetOp 0 7 0 ""] 0
+  let unkClosCaller = mkTestFn (@mir_type.fnSymbol 0 "unkClosCaller") 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let unkHofCaller = mkTestFn (@mir_type.fnSymbol 0 "unkHofCaller") 2 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MAssignCopy 1 (@mir.PParam 1),
+    @mir.MCallBuiltin 2 "array.map" [0, 1] ""
+  ] 2
+  let sinkFn = mkTestFn (@mir_type.fnSymbol 0 "sinkFn") 0 3 [
+    @mir.MMakeClosure 0 "esc_par" [],
+    @mir.MMakeClosure 1 "esc_blk" [],
+    @mir.MCallDirect 2 (@mir_type.fnSymbol 0 "directCaller") [0, 1] ""
+  ] 2
+  let escPar = mkTestClos "esc_par" 0 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallBuiltin 1 "array.parallelMap" [0, 0] ""
+  ] 1
+  let escBlk = mkTestClos "esc_blk" 0 0 1 [@mir.MCallBuiltin 0 "fiber.blocking" [0] ""] 0
+  let an1 = analyzeProgramCoro (mkTestProg [leaf, directCaller, layerEnvCaller, layerProvideCaller, userCapCaller, unkClosCaller, unkHofCaller, sinkFn] [escPar, escBlk]) (Some ws)
+  let _ = @test.assertTrue (@mutableMap.has an1.canSuspendFns (@mir_type.fnSymbol 0 "directCaller"))
+  let _ = @test.assertTrue (@mutableMap.has an1.canSuspendFns (@mir_type.fnSymbol 0 "layerEnvCaller"))
+  let _ = @test.assertTrue (@mutableMap.has an1.canSuspendFns (@mir_type.fnSymbol 0 "layerProvideCaller"))
+  let _ = @test.assertTrue (@mutableMap.has an1.canSuspendFns (@mir_type.fnSymbol 0 "userCapCaller"))
+  let _ = @test.assertTrue (@mutableMap.has an1.canSuspendFns (@mir_type.fnSymbol 0 "unkClosCaller"))
+  let _ = @test.assertTrue (@mutableMap.has an1.canSuspendFns (@mir_type.fnSymbol 0 "unkHofCaller"))
+  let an2 = analyzeProgramCoro (mkTestProg [unkClosCaller, unkHofCaller] [escBlk]) (Some ws)
+  let _ = @test.assertTrue (@mutableMap.has an2.canSuspendFns (@mir_type.fnSymbol 0 "unkClosCaller"))
+  let _ = @test.assertTrue (@mutableMap.has an2.canSuspendFns (@mir_type.fnSymbol 0 "unkHofCaller"))
+  let layerClos = mkTestClos "esc_layer_susp" 0 0 2 [
+    @mir.MConstInt 0 0,
+    @mir.MWithLayerEnv "e" "" 0 [@mir.MCallForeignKotlin 1 9 [] @mir.FInt ""]
+  ] 1
+  let an3 = analyzeProgramCoro (mkTestProg [unkClosCaller, unkHofCaller] [layerClos]) (Some ws)
+  let _ = @test.assertTrue (@mutableMap.has an3.canSuspendFns (@mir_type.fnSymbol 0 "unkClosCaller"))
+  let _ = @test.assertTrue (@mutableMap.has an3.canSuspendFns (@mir_type.fnSymbol 0 "unkHofCaller"))
+  let wasmDecl = @mir.MirWasmForeignDecl { id = 42, moduleName = "w", symbol = "wait", isPure = false, isAsync = true, needsCtx = false, params = [], ret = @mir.FInt, okTag = 0, errTag = 900002 }
+  let wasmClos = mkTestClos "esc_wasm_async" 0 0 1 [@mir.MCallForeignWasm 0 42 [] @mir.FInt] 0
+  let p4 = @mir.MirProgram {
+    moduleName = "coro_wasm_esc", functions = [unkClosCaller], closures = [wasmClos],
+    foreignDecls = [], tsForeignDecls = [], swiftForeignDecls = [],
+    kotlinForeignDecls = [], wasmForeignDecls = [wasmDecl], exports = [],
+    cSources = [], nativeLibs = [], entryFn = ""
+  }
+  let an4 = analyzeProgramCoro p4 (Some ws)
+  @test.assertTrue (@mutableMap.has an4.canSuspendFns (@mir_type.fnSymbol 0 "unkClosCaller"))
+
+test "precision: Async and Clock closures do not infect non-Async MCapGetOp, unknown HOF, mono, or nested closures" =
+  let pureRow = mkRow []
+  let mutRow = mkRow ["Mut"]
+  let asyncRow = mkRow ["Async"]
+  let ws = mkCheckedWs [
+    ("mutCapGet", mutRow),
+    ("pureUnkClos", pureRow),
+    ("mutUnkHof", mutRow),
+    ("pureFold", pureRow),
+    ("pureScope", pureRow),
+    ("pureAcquire", pureRow),
+    ("sortBy", pureRow),
+    ("nestedCap", pureRow),
+    ("provideHost", asyncRow),
+    ("asyncSink", asyncRow),
+    ("pureHelper", pureRow)
+  ] [("0:Db", 7)]
+  let pureHelper = mkTestFn (@mir_type.fnSymbol 0 "pureHelper") 1 1 [@mir.MAssignCopy 0 (@mir.PParam 0)] 0
+  let mutCapGet = mkTestFn (@mir_type.fnSymbol 0 "mutCapGet") 0 1 [@mir.MCapGetOp 0 99 0 ""] 0
+  let pureUnkClos = mkTestFn (@mir_type.fnSymbol 0 "pureUnkClos") 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let mutUnkHof = mkTestFn (@mir_type.fnSymbol 0 "mutUnkHof") 2 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MAssignCopy 1 (@mir.PParam 1),
+    @mir.MCallBuiltin 2 "array.map" [0, 1] ""
+  ] 2
+  let pureFold = mkTestFn (@mir_type.fnSymbol 0 "pureFold") 3 4 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MAssignCopy 1 (@mir.PParam 1),
+    @mir.MAssignCopy 2 (@mir.PParam 2),
+    @mir.MCallBuiltin 3 "array.fold" [0, 1, 2] ""
+  ] 3
+  let pureScope = mkTestFn (@mir_type.fnSymbol 0 "pureScope") 2 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MAssignCopy 1 (@mir.PParam 1),
+    @mir.MCallBuiltin 2 "scope.ensuring" [0, 1] ""
+  ] 2
+  let pureAcquire = mkTestFn (@mir_type.fnSymbol 0 "pureAcquire") 3 4 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MAssignCopy 1 (@mir.PParam 1),
+    @mir.MAssignCopy 2 (@mir.PParam 2),
+    @mir.MCallBuiltin 3 "scope.acquireRelease" [0, 1, 2] ""
+  ] 3
+  let monoSortBy = mkTestFn "tky_mono_g_p0_6_sortBy__1_a_3_I64" 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let nestedInner = mkTestClos "nested_r" 0 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallDirect 1 (@mir_type.fnSymbol 0 "pureHelper") [0] ""
+  ] 1
+  let nestedOuter = mkTestClos "nested_rList" 1 1 3 [
+    @mir.MAssignCopy 0 (@mir.PCapture 0),
+    @mir.MAssignCopy 1 (@mir.PParam 0),
+    @mir.MCallBuiltin 2 "array.map" [0, 1] ""
+  ] 2
+  let nestedCap = mkTestFn (@mir_type.fnSymbol 0 "nestedCap") 1 4 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MMakeClosure 1 "nested_r" [],
+    @mir.MMakeClosure 2 "nested_rList" [1],
+    @mir.MCallClosure 3 2 [0] ""
+  ] 3
+  let escPureWrap = mkTestClos "esc_pure_wrap" 1 1 3 [
+    @mir.MAssignCopy 0 (@mir.PCapture 0),
+    @mir.MAssignCopy 1 (@mir.PParam 0),
+    @mir.MCallClosure 2 0 [1] ""
+  ] 2
+  let asyncClos = mkTestClos "async_esc" 0 0 1 [@mir.MCallBuiltin 0 "fiber.yieldNow" [] ""] 0
+  let clockClos = mkTestClos "clock_esc" 0 0 2 [@mir.MConstInt 0 1, @mir.MCallBuiltin 1 "clock.sleepMs" [0] ""] 1
+  let provThunk = mkTestClos "provide_thunk" 0 0 1 [@mir.MCallBuiltin 0 "fiber.yieldNow" [] ""] 0
+  let provideHost = mkTestFn (@mir_type.fnSymbol 0 "provideHost") 1 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MMakeClosure 1 "provide_thunk" [],
+    @mir.MCallBuiltin 2 "layer.provide" [0, 1] ""
+  ] 2
+  let asyncSink = mkTestFn (@mir_type.fnSymbol 0 "asyncSink") 1 5 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MMakeClosure 1 "async_esc" [],
+    @mir.MMakeClosure 2 "clock_esc" [],
+    @mir.MMakeClosure 3 "esc_pure_wrap" [0],
+    @mir.MCallDirect 4 (@mir_type.fnSymbol 0 "provideHost") [1, 2, 3] ""
+  ] 4
+  let prog = mkTestProg [pureHelper, mutCapGet, pureUnkClos, mutUnkHof, pureFold, pureScope, pureAcquire, monoSortBy, nestedCap, provideHost, asyncSink] [nestedInner, nestedOuter, escPureWrap, asyncClos, clockClos, provThunk]
+  let an = analyzeProgramCoro prog (Some ws)
+  let _ = @test.assertTrue (@mutableMap.has an.canSuspendClosures "async_esc")
+  let _ = @test.assertTrue (@mutableMap.has an.canSuspendClosures "clock_esc")
+  let _ = @test.assertTrue (not (@mutableMap.has an.canSuspendClosures "nested_r"))
+  let _ = @test.assertTrue (not (@mutableMap.has an.canSuspendClosures "nested_rList"))
+  let _ = @test.assertTrue (not (@mutableMap.has an.canSuspendFns (@mir_type.fnSymbol 0 "mutCapGet")))
+  let _ = @test.assertTrue (not (@mutableMap.has an.canSuspendFns (@mir_type.fnSymbol 0 "pureUnkClos")))
+  let _ = @test.assertTrue (not (@mutableMap.has an.canSuspendFns (@mir_type.fnSymbol 0 "mutUnkHof")))
+  let _ = @test.assertTrue (not (@mutableMap.has an.canSuspendFns (@mir_type.fnSymbol 0 "pureFold")))
+  let _ = @test.assertTrue (not (@mutableMap.has an.canSuspendFns (@mir_type.fnSymbol 0 "pureScope")))
+  let _ = @test.assertTrue (not (@mutableMap.has an.canSuspendFns (@mir_type.fnSymbol 0 "pureAcquire")))
+  let _ = @test.assertTrue (not (@mutableMap.has an.canSuspendFns "tky_mono_g_p0_6_sortBy__1_a_3_I64"))
+  @test.assertTrue (not (@mutableMap.has an.canSuspendFns (@mir_type.fnSymbol 0 "nestedCap")))
+
+test "synthetic tky_ahof_ loops stay sync for non-Async callers and suspend for Async, layer, or uncalled callers" =
+  let pureRow = mkRow []
+  let asyncRow = mkRow ["Async"]
+  let ws = mkCheckedWs [
+    ("pureCaller", pureRow),
+    ("asyncCaller", asyncRow),
+    ("layerCaller", pureRow)
+  ] []
+  let ahofPure = mkTestFn "tky_ahof_fold_p0_1" 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let ahofAsync = mkTestFn "tky_ahof_fold_p0_2" 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let ahofLayer = mkTestFn "tky_ahof_fold_p0_3" 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let ahofUncalled = mkTestFn "tky_ahof_fold_p0_4" 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let pureCaller = mkTestFn (@mir_type.fnSymbol 0 "pureCaller") 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallDirect 1 "tky_ahof_fold_p0_1" [0] ""
+  ] 1
+  let asyncCaller = mkTestFn (@mir_type.fnSymbol 0 "asyncCaller") 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallDirect 1 "tky_ahof_fold_p0_2" [0] ""
+  ] 1
+  let layerCaller = mkTestFn (@mir_type.fnSymbol 0 "layerCaller") 1 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MConstInt 1 0,
+    @mir.MWithLayerEnv "e" "" 1 [@mir.MCallDirect 2 "tky_ahof_fold_p0_3" [0] "e"]
+  ] 2
+  let escAsync = mkTestClos "esc_async_src" 0 0 1 [@mir.MCallBuiltin 0 "fiber.yieldNow" [] ""] 0
+  let an = analyzeProgramCoro (mkTestProg [ahofPure, ahofAsync, ahofLayer, ahofUncalled, pureCaller, asyncCaller, layerCaller] [escAsync]) (Some ws)
+  let _ = @test.assertTrue (not (@mutableMap.has an.canSuspendFns "tky_ahof_fold_p0_1"))
+  let _ = @test.assertTrue (not (@mutableMap.has an.canSuspendFns (@mir_type.fnSymbol 0 "pureCaller")))
+  let _ = @test.assertTrue (@mutableMap.has an.canSuspendFns "tky_ahof_fold_p0_2")
+  let _ = @test.assertTrue (@mutableMap.has an.canSuspendFns "tky_ahof_fold_p0_3")
+  let _ = @test.assertTrue (@mutableMap.has an.canSuspendFns (@mir_type.fnSymbol 0 "layerCaller"))
+  @test.assertTrue (@mutableMap.has an.canSuspendFns "tky_ahof_fold_p0_4")
+
+test "nested CoKnown closures in scope.ensuring and clock.nowMs avoid self-poisoning while propagating fiber.blocking and array.parallelMap" =
+  let pureRow = mkRow []
+  let asyncRow = mkRow ["Async"]
+  let ws = mkCheckedWs [
+    ("pureUnkCaller", pureRow),
+    ("asyncSink", asyncRow)
+  ] []
+  let pureUnkCaller = mkTestFn (@mir_type.fnSymbol 0 "pureUnkCaller") 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let asyncSink = mkTestFn (@mir_type.fnSymbol 0 "asyncSink") 0 4 [
+    @mir.MMakeClosure 0 "esc_ens_wrap" [],
+    @mir.MMakeClosure 1 "esc_sem_clock" [],
+    @mir.MMakeClosure 2 "async_seed" [],
+    @mir.MCallDirect 3 (@mir_type.fnSymbol 0 "pureUnkCaller") [0, 1, 2] ""
+  ] 3
+  let asyncSeed = mkTestClos "async_seed" 0 0 1 [@mir.MCallBuiltin 0 "fiber.yieldNow" [] ""] 0
+  let ensInner = mkTestClos "esc_ens_inner" 1 0 2 [
+    @mir.MAssignCopy 0 (@mir.PCapture 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let ensWrap = mkTestClos "esc_ens_wrap" 0 1 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MMakeClosure 1 "esc_ens_inner" [0],
+    @mir.MCallBuiltin 2 "scope.ensuring" [1, 1] ""
+  ] 2
+  let semInner = mkTestClos "esc_sem_inner" 1 0 2 [
+    @mir.MAssignCopy 0 (@mir.PCapture 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let semClock = mkTestClos "esc_sem_clock" 0 1 5 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallBuiltin 1 "clock.nowMs" [] "",
+    @mir.MConstInt 2 1,
+    @mir.MMakeClosure 3 "esc_sem_inner" [0],
+    @mir.MCallBuiltin 4 "semaphore.withPermits" [2, 2, 3] ""
+  ] 4
+  let anClean = analyzeProgramCoro (mkTestProg [pureUnkCaller, asyncSink] [asyncSeed, ensInner, ensWrap, semInner, semClock]) (Some ws)
+  let _ = @test.assertTrue (@mutableMap.has anClean.canSuspendClosures "esc_ens_inner")
+  let _ = @test.assertTrue (not (@mutableMap.has anClean.canSuspendFns (@mir_type.fnSymbol 0 "pureUnkCaller")))
+  let blkInner = mkTestClos "esc_blk_inner" 0 0 1 [@mir.MCallBuiltin 0 "fiber.blocking" [0] ""] 0
+  let blkWrap = mkTestClos "esc_blk_wrap" 0 0 2 [
+    @mir.MMakeClosure 0 "esc_blk_inner" [],
+    @mir.MCallBuiltin 1 "scope.ensuring" [0, 0] ""
+  ] 1
+  let anBlk = analyzeProgramCoro (mkTestProg [pureUnkCaller] [blkInner, blkWrap]) (Some ws)
+  let _ = @test.assertTrue (@mutableMap.has anBlk.canSuspendFns (@mir_type.fnSymbol 0 "pureUnkCaller"))
+  let parInner = mkTestClos "esc_par_inner" 0 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallBuiltin 1 "array.parallelMap" [0, 0] ""
+  ] 1
+  let parWrap = mkTestClos "esc_par_wrap" 0 0 2 [
+    @mir.MMakeClosure 0 "esc_par_inner" [],
+    @mir.MCallBuiltin 1 "scope.ensuring" [0, 0] ""
+  ] 1
+  let anPar = analyzeProgramCoro (mkTestProg [pureUnkCaller] [parInner, parWrap]) (Some ws)
+  @test.assertTrue (@mutableMap.has anPar.canSuspendFns (@mir_type.fnSymbol 0 "pureUnkCaller"))
+
+test "non-escaping callbacks of array.parallelMapChunked and fiber.fork do not poison unrelated non-Async MCallClosure" =
+  let pureRow = mkRow []
+  let asyncRow = mkRow ["Async"]
+  let ws = mkCheckedWs [
+    ("pureUnkCaller", pureRow),
+    ("parHost", asyncRow)
+  ] []
+  let pureUnkCaller = mkTestFn (@mir_type.fnSymbol 0 "pureUnkCaller") 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let parCb = mkTestClos "par_cb" 1 1 3 [
+    @mir.MAssignCopy 0 (@mir.PCapture 0),
+    @mir.MAssignCopy 1 (@mir.PParam 0),
+    @mir.MCallClosure 2 0 [1] ""
+  ] 2
+  let forkCb = mkTestClos "fork_cb" 1 0 2 [
+    @mir.MAssignCopy 0 (@mir.PCapture 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let parHost = mkTestFn (@mir_type.fnSymbol 0 "parHost") 2 7 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MAssignCopy 1 (@mir.PParam 1),
+    @mir.MConstInt 2 1,
+    @mir.MMakeClosure 3 "par_cb" [0],
+    @mir.MCallBuiltin 4 "array.parallelMapChunked" [2, 3, 1] "",
+    @mir.MMakeClosure 5 "fork_cb" [0],
+    @mir.MCallBuiltin 6 "fiber.fork" [5] ""
+  ] 4
+  let asyncSeed = mkTestClos "async_seed" 0 0 1 [@mir.MCallBuiltin 0 "fiber.yieldNow" [] ""] 0
+  let an = analyzeProgramCoro (mkTestProg [pureUnkCaller, parHost] [parCb, forkCb, asyncSeed]) (Some ws)
+  let _ = @test.assertTrue (@mutableMap.has an.canSuspendClosures "par_cb")
+  let _ = @test.assertTrue (@mutableMap.has an.canSuspendClosures "fork_cb")
+  @test.assertTrue (not (@mutableMap.has an.canSuspendFns (@mir_type.fnSymbol 0 "pureUnkCaller")))
+
+test "static single-layer precision keeps sync layer.provide pure while suspending layer op or dynamic layer propagates soundly" =
+  let pureRow = mkRow []
+  let asyncRow = mkRow ["Async"]
+  let ws = mkCheckedWs [
+    ("withBackend", pureRow),
+    ("pureWrapper", pureRow),
+    ("pureUnkCaller", pureRow),
+    ("asyncSink", asyncRow)
+  ] [("0:SyncDb", 7), ("0:OtherCap", 8)]
+  let syncOp = mkTestClos "sync_op" 0 0 1 [@mir.MConstInt 0 42] 0
+  let layerSync = mkTestFn "tky_layer_p0_SyncLayer" 0 3 [
+    @mir.MMakeClosure 0 "sync_op" [],
+    @mir.MMakeBox 1 2 0 [0],
+    @mir.MMakeLayerSingle 2 7 1,
+    @mir.MRelease 1
+  ] 2
+  let layerDynOther = mkTestFn "tky_layer_p0_OtherScoped" 0 2 [
+    @mir.MMakeClosure 0 "sync_op" [],
+    @mir.MMakeLayerScoped 1 8 0 0 0
+  ] 1
+  let withBackend = mkTestFn (@mir_type.fnSymbol 0 "withBackend") 0 2 [
+    @mir.MCapGetOp 0 7 0 "",
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let wrapThunk = mkTestClos "wrap_thunk" 0 0 1 [
+    @mir.MCallDirect 0 (@mir_type.fnSymbol 0 "withBackend") [] ""
+  ] 0
+  let pureWrapper = mkTestFn (@mir_type.fnSymbol 0 "pureWrapper") 0 3 [
+    @mir.MCallDirect 0 "tky_layer_p0_SyncLayer" [] "",
+    @mir.MMakeClosure 1 "wrap_thunk" [],
+    @mir.MCallBuiltin 2 "layer.provide" [0, 1] ""
+  ] 2
+  let escPureCaller = mkTestClos "esc_pure_wrapper_caller" 0 0 1 [
+    @mir.MCallDirect 0 (@mir_type.fnSymbol 0 "pureWrapper") [] ""
+  ] 0
+  let pureUnkCaller = mkTestFn (@mir_type.fnSymbol 0 "pureUnkCaller") 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let asyncSeed = mkTestClos "async_seed" 0 0 1 [@mir.MCallBuiltin 0 "fiber.yieldNow" [] ""] 0
+  let asyncSink = mkTestFn (@mir_type.fnSymbol 0 "asyncSink") 0 4 [
+    @mir.MMakeClosure 0 "esc_pure_wrapper_caller" [],
+    @mir.MMakeClosure 1 "async_seed" [],
+    @mir.MCallDirect 2 (@mir_type.fnSymbol 0 "pureUnkCaller") [0, 1] "",
+    @mir.MCallDirect 3 "tky_layer_p0_OtherScoped" [] ""
+  ] 2
+  let anClean = analyzeProgramCoro (mkTestProg [layerSync, layerDynOther, withBackend, pureWrapper, pureUnkCaller, asyncSink] [syncOp, wrapThunk, escPureCaller, asyncSeed]) (Some ws)
+  let _ = @test.assertTrue (not (@mutableMap.has anClean.canSuspendFns (@mir_type.fnSymbol 0 "withBackend")))
+  let _ = @test.assertTrue (not (@mutableMap.has anClean.canSuspendFns (@mir_type.fnSymbol 0 "pureWrapper")))
+  let _ = @test.assertTrue (not (@mutableMap.has anClean.canSuspendClosures "esc_pure_wrapper_caller"))
+  let _ = @test.assertTrue (not (@mutableMap.has anClean.canSuspendFns (@mir_type.fnSymbol 0 "pureUnkCaller")))
+  let suspOp = mkTestClos "susp_op" 0 0 2 [@mir.MConstInt 0 1, @mir.MCallBuiltin 1 "clock.sleepMs" [0] ""] 1
+  let layerSusp = mkTestFn "tky_layer_p0_SuspLayer" 0 3 [
+    @mir.MMakeClosure 0 "susp_op" [],
+    @mir.MMakeBox 1 2 0 [0],
+    @mir.MMakeLayerSingle 2 7 1
+  ] 2
+  let anSusp = analyzeProgramCoro (mkTestProg [layerSync, layerSusp, layerDynOther, withBackend, pureWrapper, pureUnkCaller, asyncSink] [syncOp, suspOp, wrapThunk, escPureCaller, asyncSeed]) (Some ws)
+  let _ = @test.assertTrue (@mutableMap.has anSusp.canSuspendFns (@mir_type.fnSymbol 0 "withBackend"))
+  let _ = @test.assertTrue (@mutableMap.has anSusp.canSuspendFns (@mir_type.fnSymbol 0 "pureWrapper"))
+  let _ = @test.assertTrue (@mutableMap.has anSusp.canSuspendClosures "esc_pure_wrapper_caller")
+  @test.assertTrue (@mutableMap.has anSusp.canSuspendFns (@mir_type.fnSymbol 0 "pureUnkCaller"))
+
+test "synthesized direct, _cl_, and owned mono helpers stay non-suspending for non-Async callers" =
+  let mutRow = mkRow ["Mut"]
+  let asyncRow = mkRow ["Async"]
+  let ws = mkCheckedWs [
+    ("skolem", mutRow),
+    ("asyncSink", asyncRow)
+  ] []
+  let asyncClos = mkTestClos "tky_lam_p0_async" 0 0 2 [
+    @mir.MConstInt 0 1,
+    @mir.MCallBuiltin 1 "clock.sleepMs" [0] ""
+  ] 1
+  let directHelper = mkTestFn "tky_lam_p0_2110_direct" 2 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MAssignCopy 1 (@mir.PParam 1),
+    @mir.MCallBuiltin 2 "array.map" [0, 1] ""
+  ] 2
+  let skolem = mkTestFn (@mir_type.fnSymbol 0 "skolem") 2 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MAssignCopy 1 (@mir.PParam 1),
+    @mir.MCallDirect 2 "tky_lam_p0_2110_direct" [0, 1] ""
+  ] 2
+  let skolemCl = mkTestFn "tky_fn_p0_skolem_cl_0" 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let ownedMono = mkTestFn "tky_own0_tky_mono_g_p0_6_skolem__1_a_6_String" 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let goClos = mkTestClos "tky_lam_p0_go" 0 2 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MAssignCopy 1 (@mir.PParam 1),
+    @mir.MCallDirect 2 (@mir_type.fnSymbol 0 "skolem") [0, 1] ""
+  ] 2
+  let asyncSink = mkTestFn (@mir_type.fnSymbol 0 "asyncSink") 0 3 [
+    @mir.MMakeClosure 0 "tky_lam_p0_async" [],
+    @mir.MMakeClosure 1 "tky_lam_p0_go" [],
+    @mir.MCallDirect 2 "tky_fn_p0_skolem_cl_0" [0] ""
+  ] 2
+  let prog = mkTestProg [directHelper, skolem, skolemCl, ownedMono, asyncSink] [asyncClos, goClos]
+  let an = analyzeProgramCoro prog (Some ws)
+  let _ = @test.assertTrue (@mutableMap.has an.canSuspendClosures "tky_lam_p0_async")
+  let _ = @test.assertTrue (not (@mutableMap.has an.canSuspendFns "tky_lam_p0_2110_direct"))
+  let _ = @test.assertTrue (not (@mutableMap.has an.canSuspendFns (@mir_type.fnSymbol 0 "skolem")))
+  let _ = @test.assertTrue (not (@mutableMap.has an.canSuspendClosures "tky_lam_p0_go"))
+  let _ = @test.assertTrue (not (@mutableMap.has an.canSuspendFns "tky_fn_p0_skolem_cl_0"))
+  @test.assertTrue (not (@mutableMap.has an.canSuspendFns "tky_own0_tky_mono_g_p0_6_skolem__1_a_6_String"))
+
+test "synthesized direct and _cl_ helpers stay sound under Async, layer, blocking, and exact-effect collisions" =
+  let pureRow = mkRow []
+  let asyncRow = mkRow ["Async"]
+  let ws = mkCheckedWs [
+    ("asyncCaller", asyncRow),
+    ("pureCaller", pureRow),
+    ("layerCaller", pureRow),
+    ("nonSuspCaller", pureRow),
+    ("skolem", pureRow),
+    ("skolem_cl_0", asyncRow)
+  ] []
+  let asyncClos = mkTestClos "tky_lam_p0_async" 0 0 2 [
+    @mir.MConstInt 0 1,
+    @mir.MCallBuiltin 1 "clock.sleepMs" [0] ""
+  ] 1
+  -- (a) tky_lam_p0_susp_direct called from both Async and pure callers
+  let suspDirect = mkTestFn "tky_lam_p0_susp_direct" 2 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MAssignCopy 1 (@mir.PParam 1),
+    @mir.MCallBuiltin 2 "array.map" [0, 1] ""
+  ] 2
+  let asyncCaller = mkTestFn (@mir_type.fnSymbol 0 "asyncCaller") 2 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MAssignCopy 1 (@mir.PParam 1),
+    @mir.MCallDirect 2 "tky_lam_p0_susp_direct" [0, 1] ""
+  ] 2
+  let pureCaller = mkTestFn (@mir_type.fnSymbol 0 "pureCaller") 2 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MAssignCopy 1 (@mir.PParam 1),
+    @mir.MCallDirect 2 "tky_lam_p0_susp_direct" [0, 1] ""
+  ] 2
+  -- (b) tky_lam_p0_layer_direct called inside MWithLayerEnv in a pure fn
+  let layerDirect = mkTestFn "tky_lam_p0_layer_direct" 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let layerCaller = mkTestFn (@mir_type.fnSymbol 0 "layerCaller") 1 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MConstInt 1 0,
+    @mir.MWithLayerEnv "e" "" 1 [@mir.MCallDirect 2 "tky_lam_p0_layer_direct" [0] "e"]
+  ] 2
+  -- (d) declared Async user fn literally named tky_fn_p0_skolem_cl_0 (while skolem is pure)
+  let skolemClAsync = mkTestFn (@mir_type.fnSymbol 0 "skolem_cl_0") 1 2 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MCallClosure 1 0 [] ""
+  ] 1
+  let anABD = analyzeProgramCoro (mkTestProg [suspDirect, asyncCaller, pureCaller, layerDirect, layerCaller, skolemClAsync] [asyncClos]) (Some ws)
+  let _ = @test.assertTrue (@mutableMap.has anABD.canSuspendFns "tky_lam_p0_susp_direct")
+  let _ = @test.assertTrue (@mutableMap.has anABD.canSuspendFns (@mir_type.fnSymbol 0 "asyncCaller"))
+  let _ = @test.assertTrue (@mutableMap.has anABD.canSuspendFns (@mir_type.fnSymbol 0 "pureCaller"))
+  let _ = @test.assertTrue (@mutableMap.has anABD.canSuspendFns "tky_lam_p0_layer_direct")
+  let _ = @test.assertTrue (@mutableMap.has anABD.canSuspendFns (@mir_type.fnSymbol 0 "layerCaller"))
+  let _ = @test.assertTrue (@mutableMap.has anABD.canSuspendFns (@mir_type.fnSymbol 0 "skolem_cl_0"))
+  -- (c) tky_lam_p0_nonsusp_direct called only from a pure fn when an escaping non-Async closure calls fiber.blocking
+  let nonSuspDirect = mkTestFn "tky_lam_p0_nonsusp_direct" 2 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MAssignCopy 1 (@mir.PParam 1),
+    @mir.MCallBuiltin 2 "array.map" [0, 1] ""
+  ] 2
+  let nonSuspCaller = mkTestFn (@mir_type.fnSymbol 0 "nonSuspCaller") 2 3 [
+    @mir.MAssignCopy 0 (@mir.PParam 0),
+    @mir.MAssignCopy 1 (@mir.PParam 1),
+    @mir.MCallDirect 2 "tky_lam_p0_nonsusp_direct" [0, 1] ""
+  ] 2
+  let escBlocking = mkTestClos "esc_blk_direct" 0 0 1 [
+    @mir.MCallBuiltin 0 "fiber.blocking" [0] ""
+  ] 0
+  let anC = analyzeProgramCoro (mkTestProg [nonSuspDirect, nonSuspCaller] [escBlocking]) (Some ws)
+  let _ = @test.assertTrue (@mutableMap.has anC.canSuspendFns "tky_lam_p0_nonsusp_direct")
+  @test.assertTrue (@mutableMap.has anC.canSuspendFns (@mir_type.fnSymbol 0 "nonSuspCaller"))

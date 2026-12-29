@@ -8,8 +8,62 @@ record ContractCtx {
   finfo : @types.FnInfo,
   totalityOnly : Bool,
   nextTmp : Ref,
+  fnAliases : MutableMap String @syntax.QName,
   results : MutableArray ContractWork
 }
+
+fn emptyQName : Unit -> @syntax.QName
+fn emptyQName () = @syntax.QName { alias = "", name = "", span = dummySpan () }
+
+fn unwrapCalleeExpr : @syntax.Expr -> @syntax.Expr
+fn unwrapCalleeExpr e =
+  match e with
+    | @syntax.EAnn inner _ _ -> unwrapCalleeExpr inner
+    | @syntax.EBlock stmts _ ->
+      if @array.len stmts == 1 then
+        match @array.at stmts 0 with
+          | @syntax.StmtExpr inner -> unwrapCalleeExpr inner
+          | _ -> e
+      else e
+    | _ -> e
+
+fn resolveFnAlias : ContractCtx -> @syntax.QName -> Int -> @syntax.QName with { Mut }
+fn resolveFnAlias ctx q depth =
+  if depth >= 8 || @str.len q.alias > 0 || not (@mutableMap.has ctx.fnAliases q.name) then q
+  else
+    let target = @mutableMap.getOr ctx.fnAliases q.name (emptyQName ())
+    if @str.len target.name == 0 then q
+    else resolveFnAlias ctx target (depth + 1)
+
+fn cloneAliasMapLoop : MutableMap String @syntax.QName -> Array String -> Int -> MutableMap String @syntax.QName -> MutableMap String @syntax.QName with { Mut }
+fn cloneAliasMapLoop src keys i dst =
+  if i < 0 || i >= @array.len keys then dst
+  else
+    let k = @array.at keys i
+    let _ = @mutableMap.set dst k (@mutableMap.getOr src k (emptyQName ()))
+    cloneAliasMapLoop src keys (i + 1) dst
+
+fn cloneAliasMap : MutableMap String @syntax.QName -> MutableMap String @syntax.QName with { Mut }
+fn cloneAliasMap src =
+  cloneAliasMapLoop src (@mutableMap.keys src) 0 (@mutableMap.new ())
+
+fn withAliasScope : ContractCtx -> ContractCtx with { Mut }
+fn withAliasScope ctx =
+  ContractCtx {
+    ws = ctx.ws,
+    pkgId = ctx.pkgId,
+    finfo = ctx.finfo,
+    totalityOnly = ctx.totalityOnly,
+    nextTmp = ctx.nextTmp,
+    fnAliases = cloneAliasMap ctx.fnAliases,
+    results = ctx.results
+  }
+
+fn syncMutEpoch : ContractCtx -> MutableMap String LinExpr -> MutableMap String LinExpr -> Unit with { Mut }
+fn syncMutEpoch ctx parent child =
+  let pEp = @mutableMap.getOr parent "#mutEpoch" (linConst 0)
+  let cEp = @mutableMap.getOr child "#mutEpoch" (linConst 0)
+  if pEp.constant != cEp.constant then invalidateMutableLengths ctx parent else ()
 
 fn freshTmpVar : ContractCtx -> String -> String with { Mut }
 fn freshTmpVar ctx prefix =
@@ -204,12 +258,20 @@ fn augmentWithLenNonNeg hyps goal =
 
 -- Most index checks are established by the immediately enclosing branch.
 -- Split only conjunctions. A disjunction cannot justify either arm alone.
+fn factContainsBudgeted : Prop -> Prop -> Ref -> Bool with { Mut }
+fn factContainsBudgeted fact goal budget =
+  if not (decSolverBudget budget) then false
+  else
+    match fact with
+      | PAnd a b -> factContainsBudgeted a goal budget || factContainsBudgeted b goal budget
+      | PNot p ->
+        let (ok, neg) = negatePropBudgeted p budget
+        if ok then factContainsBudgeted neg goal budget else false
+      | _ -> fact == goal
+
 fn factContains : Prop -> Prop -> Bool
 fn factContains fact goal =
-  match fact with
-    | PAnd a b -> factContains a goal || factContains b goal
-    | PNot p -> factContains (negateProp p) goal
-    | _ -> fact == goal
+  @mut.withLocalMut (\() -> factContainsBudgeted fact goal (@ref.new 512))
 
 fn hasExactFact : Array Prop -> Int -> Prop -> Bool
 fn hasExactFact hyps i goal =
@@ -324,21 +386,64 @@ fn checkSimdLaneBoundsCall ctx q isSimdCallee args sp hyps env =
   let isCheck =
     (isSimdCallee && (q.name == "extractLaneAt" || q.name == "replaceLaneAt"))
       || (q.alias == "simdrt" && (q.name == "extractLane" || q.name == "replaceLane"))
-  if not isCheck || @array.len args < 2 then false
+  if not isCheck then false
+  else if @array.len args < 2 then
+    let _ = recordUnproven ctx "TKY-PROVE-001" ("@" ++ q.alias ++ "." ++ q.name) "SIMD lane bounds" sp sp "0 <= lane && lane < lanes" "UNPROVEN (partial application of SIMD lane builtin)"
+    true
   else
     let vecExpr = @array.at args 0
     let idxExpr = @array.at args 1
-    let (okLanes, nLanes) = simdLanesFromExprTyMap ctx.ws ctx.pkgId vecExpr
-    if not okLanes then false
+    let (okLanes, lanesLin) = simdLaneCount ctx.ws ctx.pkgId vecExpr env
+    if not okLanes then
+      let _ = recordUnproven ctx "TKY-PROVE-001" ("@" ++ q.alias ++ "." ++ q.name) "SIMD lane bounds" sp sp "0 <= lane && lane < lanes" "UNPROVEN (unknown SIMD lane count)"
+      true
     else
       let (okIdx, idxLin) = exprToLinWs ctx.ws ctx.pkgId idxExpr env hyps
       let idxVal = if okIdx then idxLin else linVar (freshTmpVar ctx "lane")
-      let goal = PAnd (PGe idxVal (linConst 0)) (PLt idxVal (linConst nLanes))
+      let goal = PAnd (PGe idxVal (linConst 0)) (PLt idxVal lanesLin)
       let sub = cloneLinMap env
       let _ = @mutableMap.set sub "lane" idxVal
-      let exprText = "0 <= lane && lane < " ++ @int.toString nLanes
+      let exprText =
+        if @array.len lanesLin.terms == 0 then
+          "0 <= lane && lane < " ++ @int.toString lanesLin.constant
+        else
+          "0 <= lane && lane < lanes"
       let _ = recordObligationFull ctx "TKY-PROVE-001" ("@" ++ q.alias ++ "." ++ q.name) "SIMD lane bounds" sp sp exprText hyps goal ["lane"] sub
       true
+
+fn checkSimdFromArrayBoundsCall : ContractCtx -> @syntax.QName -> Bool -> Array @syntax.Expr -> @syntax.Span -> Array Prop -> MutableMap String LinExpr -> Bool with { Mut }
+fn checkSimdFromArrayBoundsCall ctx q isSimdCallee args sp hyps env =
+  let isCheck =
+    (isSimdCallee && q.name == "fromArray")
+      || (q.alias == "simdrt" && q.name == "fromArray")
+  if not isCheck then false
+  else if (not isSimdCallee) && q.alias == "simdrt" && ctx.pkgId >= 0 && ctx.pkgId < @array.len ctx.ws.packages && isStdSimdPkg (@array.at ctx.ws.packages ctx.pkgId) && ctx.finfo.name == "fromArray" then
+    true
+  else if @array.len args < 1 then
+    let label = if @str.len q.alias > 0 then "@" ++ q.alias ++ "." ++ q.name else q.name
+    let _ = recordUnproven ctx "TKY-PROVE-001" label "SIMD fromArray bounds" sp sp "@array.len arr >= lanes" "UNPROVEN (partial application of SIMD fromArray)"
+    true
+  else
+    let label = if @str.len q.alias > 0 then "@" ++ q.alias ++ "." ++ q.name else q.name
+    let (okLanes, lanesLin) = simdLanesLinFromSpan ctx.ws ctx.pkgId sp
+    if not okLanes then
+      let _ = recordUnproven ctx "TKY-PROVE-001" label "SIMD fromArray bounds" sp sp "@array.len arr >= lanes" "UNPROVEN (unknown SIMD lane count)"
+      true
+    else
+      let arrExpr = @array.at args 0
+      let (okArrLen, arrLenLin) = immutableLengthWs ctx.ws ctx.pkgId arrExpr env
+      if not okArrLen then
+        let _ = recordUnproven ctx "TKY-PROVE-001" label "SIMD fromArray bounds" sp (exprSpan arrExpr) "@array.len arr >= lanes" "UNPROVEN (array length is not statically tracked; use @simd.tryFromArray for dynamic arrays)"
+        true
+      else
+        let goal = PGe arrLenLin lanesLin
+        let exprText =
+          if @array.len lanesLin.terms == 0 then
+            "@array.len arr >= " ++ @int.toString lanesLin.constant
+          else
+            "@array.len arr >= lanes"
+        let _ = recordObligationFull ctx "TKY-PROVE-001" label "SIMD fromArray bounds" sp (exprSpan arrExpr) exprText hyps goal ctx.finfo.params env
+        true
 
 fn checkEnsuresLoop : ContractCtx -> Array @syntax.Expr -> Int -> Int -> Array Prop -> MutableMap String LinExpr -> LinExpr -> Unit with { Mut }
 fn checkEnsuresLoop ctx ensList i n hyps env retLin =
@@ -376,11 +481,18 @@ fn strListHasContract xs i n target =
   else if @array.at xs i == target then true
   else strListHasContract xs (i + 1) n target
 
+fn clearFnAlias : ContractCtx -> String -> Unit with { Mut }
+fn clearFnAlias ctx name =
+  if name != "_" && @mutableMap.has ctx.fnAliases name then
+    @mutableMap.set ctx.fnAliases name (emptyQName ())
+  else ()
+
 fn shadowPatBindings : ContractCtx -> @syntax.Pattern -> MutableMap String LinExpr -> Unit with { Mut }
 fn shadowPatBindings ctx pat env =
   match pat with
     | @syntax.PatVar name _ ->
       if name != "_" then
+        let _ = clearFnAlias ctx name
         @mutableMap.set env name (linVar (freshTmpVar ctx ("sh_" ++ name)))
       else ()
     | @syntax.PatTuple ps _ -> shadowPatListBindings ctx ps 0 (@array.len ps) env
@@ -403,7 +515,9 @@ fn shadowFieldPatBindings ctx fps i n env =
     let fp = @array.at fps i
     let _ =
       if fp.hasSub then shadowPatBindings ctx fp.sub env
-      else if fp.name != "_" then @mutableMap.set env fp.name (linVar (freshTmpVar ctx ("sh_" ++ fp.name)))
+      else if fp.name != "_" then
+        let _ = clearFnAlias ctx fp.name
+        @mutableMap.set env fp.name (linVar (freshTmpVar ctx ("sh_" ++ fp.name)))
       else ()
     shadowFieldPatBindings ctx fps (i + 1) n env
 
@@ -412,63 +526,128 @@ fn shadowParamNames ctx ps i n env =
   if i < 0 || i >= n || i >= @array.len ps then ()
   else
     let p = @array.at ps i
-    let _ = if p != "_" then @mutableMap.set env p (linVar (freshTmpVar ctx ("sh_" ++ p))) else ()
+    let _ =
+      if p != "_" then
+        let _ = clearFnAlias ctx p
+        @mutableMap.set env p (linVar (freshTmpVar ctx ("sh_" ++ p)))
+      else ()
     shadowParamNames ctx ps (i + 1) n env
 
-fn bindStmtLetIntoEnv : ContractCtx -> @syntax.Pattern -> @syntax.Expr -> MutableMap String LinExpr -> Array Prop -> Array Prop with { Mut }
-fn bindStmtLetIntoEnv ctx pat val env hyps =
+fn applyStagedBindings : ContractCtx -> Array (String, LinExpr) -> Int -> MutableMap String LinExpr -> Unit with { Mut }
+fn applyStagedBindings ctx staged i env =
+  if i < 0 || i >= @array.len staged then ()
+  else
+    let (nm, lin) = @array.at staged i
+    let _ = @mutableMap.set env nm lin
+    applyStagedBindings ctx staged (i + 1) env
+
+fn applyStagedShadows : ContractCtx -> Array @syntax.Pattern -> Int -> MutableMap String LinExpr -> Unit with { Mut }
+fn applyStagedShadows ctx pats i env =
+  if i < 0 || i >= @array.len pats then ()
+  else
+    let _ = shadowPatBindings ctx (@array.at pats i) env
+    applyStagedShadows ctx pats (i + 1) env
+
+fn stageStmtLetBindings :
+  ContractCtx -> @syntax.Pattern -> @syntax.Expr -> MutableMap String LinExpr -> Array Prop ->
+  MutableArray (String, LinExpr) -> MutableArray @syntax.Pattern -> MutableArray (String, @syntax.QName) -> Array Prop with { Mut }
+fn stageStmtLetBindings ctx pat val oldEnv hyps staged shadows aliases =
   match pat with
     | @syntax.PatWild _ -> hyps
     | @syntax.PatVar vname _ ->
       if vname == "_" then hyps
       else
-        let oldEnv = cloneLinMap env
+        let _ =
+          match unwrapCalleeExpr val with
+            | @syntax.EVar q -> @mutableArray.push aliases (vname, resolveFnAlias ctx q 0)
+            | _ ->
+              if not ctx.totalityOnly && exprMentionsCheckedFn ctx val oldEnv then
+                @mutableArray.push aliases (vname, @syntax.QName { alias = "#indirect", name = vname, span = exprSpan val })
+              else
+                @mutableArray.push aliases (vname, emptyQName ())
         let (okL, lin) = exprToLinWs ctx.ws ctx.pkgId val oldEnv hyps
         let isShadow = @mutableMap.has oldEnv vname || strListHasContract ctx.finfo.params 0 (@array.len ctx.finfo.params) vname
         let bvar = if isShadow then freshTmpVar ctx ("let_" ++ vname) else vname
         let bLin = linVar bvar
         if okL then
-          let _ = @mutableMap.set env vname lin
+          let _ = @mutableArray.push staged (vname, lin)
           appendProps hyps (PEq bLin lin)
         else
-          let _ = @mutableMap.set env vname bLin
-          let facts = letLengthFacts bvar val oldEnv hyps
+          let _ = @mutableArray.push staged (vname, bLin)
+          let facts = letLengthFacts ctx.ws ctx.pkgId bvar val oldEnv hyps
           assumeCallPost ctx val bLin oldEnv facts
     | @syntax.PatTuple subPats _ ->
       match val with
         | @syntax.ETuple subVals _ ->
           if @array.len subPats == @array.len subVals then
-            bindTupleLetLoop ctx subPats subVals 0 (@array.len subPats) env hyps
+            stageTupleLetLoop ctx subPats subVals 0 (@array.len subPats) oldEnv hyps staged shadows aliases
           else
-            let _ = shadowPatBindings ctx pat env
+            let _ = @mutableArray.push shadows pat
             hyps
         | _ ->
-          let _ = shadowPatBindings ctx pat env
+          let _ = @mutableArray.push shadows pat
           hyps
     | _ ->
-      let _ = shadowPatBindings ctx pat env
+      let _ = @mutableArray.push shadows pat
       hyps
 
-fn bindTupleLetLoop : ContractCtx -> Array @syntax.Pattern -> Array @syntax.Expr -> Int -> Int -> MutableMap String LinExpr -> Array Prop -> Array Prop with { Mut }
-fn bindTupleLetLoop ctx ps vs i n env hyps =
+fn stageTupleLetLoop :
+  ContractCtx -> Array @syntax.Pattern -> Array @syntax.Expr -> Int -> Int -> MutableMap String LinExpr -> Array Prop ->
+  MutableArray (String, LinExpr) -> MutableArray @syntax.Pattern -> MutableArray (String, @syntax.QName) -> Array Prop with { Mut }
+fn stageTupleLetLoop ctx ps vs i n oldEnv hyps staged shadows aliases =
   if i < 0 || i >= n || i >= @array.len ps || i >= @array.len vs then hyps
   else
-    let nextHyps = bindStmtLetIntoEnv ctx (@array.at ps i) (@array.at vs i) env hyps
-    bindTupleLetLoop ctx ps vs (i + 1) n env nextHyps
+    let nextHyps = stageStmtLetBindings ctx (@array.at ps i) (@array.at vs i) oldEnv hyps staged shadows aliases
+    stageTupleLetLoop ctx ps vs (i + 1) n oldEnv nextHyps staged shadows aliases
+
+fn applyStagedAliases : ContractCtx -> Array (String, @syntax.QName) -> Int -> Unit with { Mut }
+fn applyStagedAliases ctx aliases i =
+  if i < 0 || i >= @array.len aliases then ()
+  else
+    let (nm, q) = @array.at aliases i
+    let _ = @mutableMap.set ctx.fnAliases nm q
+    applyStagedAliases ctx aliases (i + 1)
+
+fn bindStmtLetIntoEnv : ContractCtx -> @syntax.Pattern -> @syntax.Expr -> MutableMap String LinExpr -> Array Prop -> Array Prop with { Mut }
+fn bindStmtLetIntoEnv ctx pat val env hyps =
+  let oldEnv = cloneLinMap env
+  let staged = @mutableArray.new ()
+  let shadows = @mutableArray.new ()
+  let aliases = @mutableArray.new ()
+  let nextHyps = stageStmtLetBindings ctx pat val oldEnv hyps staged shadows aliases
+  let _ = applyStagedShadows ctx (@mutableArray.toArray shadows) 0 env
+  let _ = applyStagedBindings ctx (@mutableArray.toArray staged) 0 env
+  let _ = applyStagedAliases ctx (@mutableArray.toArray aliases) 0
+  nextHyps
 
 fn invalidateMutableLengths : ContractCtx -> MutableMap String LinExpr -> Unit with { Mut }
 fn invalidateMutableLengths ctx env =
   @mutableMap.set env "#mutEpoch" (linConst (@ref.inc ctx.nextTmp))
 
+fn isPureNonResizeBuiltinAlias : String -> Bool
+fn isPureNonResizeBuiltinAlias a =
+  a == "int" || a == "i8" || a == "i16" || a == "i32"
+    || a == "u8" || a == "u16" || a == "u32" || a == "u64"
+    || a == "f32" || a == "f64" || a == "bool" || a == "char"
+    || a == "str" || a == "slab" || a == "simd" || a == "simdrt"
+    || a == "numrt" || a == "binary" || a == "rt"
+    || a == "option" || a == "result" || a == "ref"
+
 fn mayResizeAtCall : ContractCtx -> @syntax.Expr -> MutableMap String LinExpr -> Bool with { Mut }
 fn mayResizeAtCall ctx callee env =
-  match callee with
-    | @syntax.EVar q ->
-      if q.alias == "mutableArray" then q.name == "push" || q.name == "pop" || q.name == "clear"
-      else if q.alias == "mutableBuffer" then @str.startsWith q.name "push" || q.name == "clear"
+  match unwrapCalleeExpr callee with
+    | @syntax.EVar rawQ ->
+      let q = resolveFnAlias ctx rawQ 0
+      if q.alias == "mutableArray" then
+        not (q.name == "len" || q.name == "at" || q.name == "get" || q.name == "getOpt" || q.name == "getOr" || q.name == "toArray" || q.name == "setAt" || q.name == "isEmpty")
+      else if q.alias == "mutableBuffer" then
+        not (q.name == "len" || q.name == "at" || q.name == "byteAt" || q.name == "byteAtOr" || q.name == "setByteAt" || q.name == "indexOfByte" || q.name == "slice" || q.name == "sliceAt" || q.name == "sliceClamped" || q.name == "isEmpty" || q.name == "toString")
       else if q.alias == "array" then
-        q.name == "map" || q.name == "filter" || q.name == "mapWithIndex" || q.name == "fold" || q.name == "tabulate" || q.name == "sortBy"
-      else if @types.isBuiltinAliasName q.alias then q.alias == "scope" || q.alias == "semaphore"
+        not (q.name == "len" || q.name == "at" || q.name == "get" || q.name == "getOpt" || q.name == "setAt" || q.name == "sliceAt" || q.name == "empty" || q.name == "isEmpty")
+      else if q.alias == "test" then
+        not (q.name == "assertTrue" || q.name == "assertFalse" || q.name == "assertEq" || q.name == "assertNeq")
+      else if isPureNonResizeBuiltinAlias q.alias then false
+      else if @types.isBuiltinAliasName q.alias then true
       else if q.alias == "" && (@mutableMap.has env q.name || strListHasContract ctx.finfo.params 0 (@array.len ctx.finfo.params) q.name) then true
       else
         let pid = proofCalleePkg ctx.ws ctx.pkgId q env
@@ -525,23 +704,32 @@ fn checkExprAsReturn : ContractCtx -> @syntax.Expr -> Array Prop -> MutableMap S
 fn checkExprAsReturn ctx e hyps env =
   match e with
     | @syntax.EBlock stmts _ ->
-      checkBlockAsReturn ctx stmts 0 (@array.len stmts) hyps (cloneLinMap env)
+      let nested = cloneLinMap env
+      let _ = checkBlockAsReturn (withAliasScope ctx) stmts 0 (@array.len stmts) hyps nested
+      syncMutEpoch ctx env nested
     | @syntax.EIf cond tb eb _ ->
       let _ = checkExprCalls ctx cond hyps env
       let th = branchFacts ctx cond true hyps env
       let eh = branchFacts ctx cond false hyps env
-      let _ = checkExprAsReturn ctx tb th (cloneLinMap env)
-      checkExprAsReturn ctx eb eh env
+      let thenEnv = cloneLinMap env
+      let elseEnv = cloneLinMap env
+      let _ = checkExprAsReturn (withAliasScope ctx) tb th thenEnv
+      let _ = checkExprAsReturn (withAliasScope ctx) eb eh elseEnv
+      let _ = syncMutEpoch ctx env thenEnv
+      syncMutEpoch ctx env elseEnv
     | @syntax.EMatch scrut arms _ ->
       let _ = checkExprCalls ctx scrut hyps env
       let (okSL, sl) = exprToLinWs ctx.ws ctx.pkgId scrut env hyps
       let (okSP, spProp) = exprToProp ctx.ws ctx.pkgId scrut env hyps
-      checkMatchAsReturn ctx arms 0 (@array.len arms) okSL sl okSP spProp hyps env
+      let _ = checkMatchAsReturn ctx arms 0 (@array.len arms) okSL sl okSP spProp hyps env
+      invalidateMutableLengths ctx env
     | @syntax.ERaise inner _ ->
       checkExprCalls ctx inner hyps env
     | @syntax.ECatch inner arms _ ->
       let _ = checkExprAsReturn ctx inner hyps env
-      checkCatchArmsAsReturn ctx arms 0 (@array.len arms) hyps env
+      let _ = invalidateMutableLengths ctx env
+      let _ = checkCatchArmsAsReturn ctx arms 0 (@array.len arms) hyps env
+      invalidateMutableLengths ctx env
     | @syntax.EProvide layerExpr body _ ->
       let _ = checkExprCalls ctx layerExpr hyps env
       checkExprAsReturn ctx body hyps env
@@ -581,21 +769,23 @@ fn checkExprAsReturn ctx e hyps env =
 
 fn checkBlockAsReturn : ContractCtx -> Array @syntax.Stmt -> Int -> Int -> Array Prop -> MutableMap String LinExpr -> Unit with { Mut }
 fn checkBlockAsReturn ctx stmts i n hyps env =
-  if i < 0 || i >= n || i >= @array.len stmts then ()
+  if i < 0 || i >= n || i >= @array.len stmts then
+    checkExprAsReturn ctx (@syntax.EUnit (dummySpan ())) hyps env
   else
     let isLast = i + 1 == n
     match @array.at stmts i with
       | @syntax.StmtLet pat val ->
         let _ = checkExprCalls ctx val hyps env
-
         let nextHyps = bindStmtLetIntoEnv ctx pat val env hyps
-        checkBlockAsReturn ctx stmts (i + 1) n nextHyps env
+        if isLast then
+          checkExprAsReturn ctx (@syntax.EUnit (exprSpan val)) nextHyps env
+        else
+          checkBlockAsReturn ctx stmts (i + 1) n nextHyps env
       | @syntax.StmtExpr e ->
         if isLast then
           checkExprAsReturn ctx e hyps env
         else
           let _ = checkExprCalls ctx e hyps env
-
           checkBlockAsReturn ctx stmts (i + 1) n hyps env
 
 fn checkedArmHyps : ContractCtx -> @syntax.MatchArm -> Bool -> LinExpr -> Bool -> Prop -> Array Prop -> MutableMap String LinExpr -> (Array Prop, Array Prop) with { Mut }
@@ -628,8 +818,11 @@ fn checkMatchAsReturn ctx arms i n okSL sl okSP spProp hyps env =
   else
     let arm = @array.at arms i
     let armEnv = cloneLinMap env
-    let (armHyps, nextHyps) = checkedArmHyps ctx arm okSL sl okSP spProp hyps armEnv
-    let _ = checkExprAsReturn ctx arm.body armHyps armEnv
+    let armCtx = withAliasScope ctx
+    let (armHyps, nextHyps) = checkedArmHyps armCtx arm okSL sl okSP spProp hyps armEnv
+    let _ = syncMutEpoch armCtx env armEnv
+    let _ = checkExprAsReturn armCtx arm.body armHyps armEnv
+    let _ = syncMutEpoch armCtx env armEnv
     checkMatchAsReturn ctx arms (i + 1) n okSL sl okSP spProp nextHyps env
 
 fn checkCatchArmsAsReturn : ContractCtx -> Array @syntax.MatchArm -> Int -> Int -> Array Prop -> MutableMap String LinExpr -> Unit with { Mut }
@@ -638,8 +831,11 @@ fn checkCatchArmsAsReturn ctx arms i n hyps env =
   else
     let arm = @array.at arms i
     let armEnv = cloneLinMap env
-    let (armHyps, _) = checkedArmHyps ctx arm false (linConst 0) false PTrue hyps armEnv
-    let _ = checkExprAsReturn ctx arm.body armHyps armEnv
+    let armCtx = withAliasScope ctx
+    let (armHyps, _) = checkedArmHyps armCtx arm false (linConst 0) false PTrue hyps armEnv
+    let _ = syncMutEpoch armCtx env armEnv
+    let _ = checkExprAsReturn armCtx arm.body armHyps armEnv
+    let _ = syncMutEpoch armCtx env armEnv
     checkCatchArmsAsReturn ctx arms (i + 1) n hyps env
 
 fn checkCallParamRefis : ContractCtx -> @types.FnInfo -> Array String -> Array @types.Ty -> Int -> Int -> @syntax.Span -> Array Prop -> MutableMap String LinExpr -> Unit with { Mut }
@@ -769,8 +965,11 @@ fn checkMatchArmsCalls ctx arms i n okSL sl okSP spProp hyps env =
   else
     let arm = @array.at arms i
     let armEnv = cloneLinMap env
-    let (armHyps, nextHyps) = checkedArmHyps ctx arm okSL sl okSP spProp hyps armEnv
-    let _ = checkExprCalls ctx arm.body armHyps armEnv
+    let armCtx = withAliasScope ctx
+    let (armHyps, nextHyps) = checkedArmHyps armCtx arm okSL sl okSP spProp hyps armEnv
+    let _ = syncMutEpoch armCtx env armEnv
+    let _ = checkExprCalls armCtx arm.body armHyps armEnv
+    let _ = syncMutEpoch armCtx env armEnv
     checkMatchArmsCalls ctx arms (i + 1) n okSL sl okSP spProp nextHyps env
 
 fn checkArmsCalls : ContractCtx -> Array @syntax.MatchArm -> Int -> Int -> Array Prop -> MutableMap String LinExpr -> Unit with { Mut }
@@ -779,8 +978,11 @@ fn checkArmsCalls ctx arms i n hyps env =
   else
     let arm = @array.at arms i
     let armEnv = cloneLinMap env
-    let (armHyps, _) = checkedArmHyps ctx arm false (linConst 0) false PTrue hyps armEnv
-    let _ = checkExprCalls ctx arm.body armHyps armEnv
+    let armCtx = withAliasScope ctx
+    let (armHyps, _) = checkedArmHyps armCtx arm false (linConst 0) false PTrue hyps armEnv
+    let _ = syncMutEpoch armCtx env armEnv
+    let _ = checkExprCalls armCtx arm.body armHyps armEnv
+    let _ = syncMutEpoch armCtx env armEnv
     checkArmsCalls ctx arms (i + 1) n hyps env
 
 fn checkHandleArmsCalls : ContractCtx -> Array @syntax.HandleOpArm -> Int -> Int -> Array Prop -> MutableMap String LinExpr -> Unit with { Mut }
@@ -789,16 +991,22 @@ fn checkHandleArmsCalls ctx arms i n hyps env =
   else
     let arm = @array.at arms i
     let armEnv = cloneLinMap env
-    let _ = shadowParamNames ctx arm.params 0 (@array.len arm.params) armEnv
-    let _ = if @str.len arm.kParam > 0 && arm.kParam != "_" then @mutableMap.set armEnv arm.kParam (linVar (freshTmpVar ctx ("sh_" ++ arm.kParam))) else ()
-    let _ = checkExprCalls ctx arm.body hyps armEnv
+    let armCtx = withAliasScope ctx
+    let _ = invalidateMutableLengths armCtx armEnv
+    let _ = shadowParamNames armCtx arm.params 0 (@array.len arm.params) armEnv
+    let _ = if @str.len arm.kParam > 0 && arm.kParam != "_" then @mutableMap.set armEnv arm.kParam (linVar (freshTmpVar armCtx ("sh_" ++ arm.kParam))) else ()
+    let _ = checkExprCalls armCtx arm.body hyps armEnv
     checkHandleArmsCalls ctx arms (i + 1) n hyps env
 
 fn checkOpTableCalls : ContractCtx -> Array @syntax.LayerOpDef -> Int -> Int -> Array Prop -> MutableMap String LinExpr -> Unit with { Mut }
 fn checkOpTableCalls ctx ops i n hyps env =
   if i < 0 || i >= n || i >= @array.len ops then ()
   else
-    let _ = checkExprCalls ctx (@array.at ops i).body hyps env
+    let opEnv = cloneLinMap env
+    let opCtx = withAliasScope ctx
+    let _ = invalidateMutableLengths opCtx opEnv
+    let _ = checkExprCalls opCtx (@array.at ops i).body hyps opEnv
+    let _ = invalidateMutableLengths ctx env
     checkOpTableCalls ctx ops (i + 1) n hyps env
 
 fn recordUnprovenTotality : ContractCtx -> String -> String -> @syntax.Span -> @syntax.Span -> String -> String -> Unit with { Mut }
@@ -841,7 +1049,7 @@ fn checkTotalityBuiltinCall ctx alias name args sp hyps env =
     let fullCallee = "@" ++ alias ++ "." ++ name
     let cExpr = "0 <= " ++ formatSurfaceExpr idxExpr ++ " && " ++ formatSurfaceExpr idxExpr ++ " < @" ++ alias ++ ".len " ++ formatSurfaceExpr xsExpr
     let kind = "bounds check for `" ++ fullCallee ++ "`"
-    let (okLen, lenLin) = resolveContainerLenLin alias xsExpr env
+    let (okLen, lenLin) = resolveContainerLenLin ctx.ws ctx.pkgId alias xsExpr env
     let _ =
       if not okLen then
         recordUnprovenTotality ctx fullCallee kind sp (exprSpan xsExpr) cExpr "UNPROVEN (receiver length is not a tracked variable)"
@@ -860,7 +1068,7 @@ fn checkTotalityBuiltinCall ctx alias name args sp hyps env =
         ++ " && " ++ formatSurfaceExpr startExpr ++ " <= " ++ formatSurfaceExpr endExpr
         ++ " && " ++ formatSurfaceExpr endExpr ++ " <= @" ++ alias ++ ".len " ++ formatSurfaceExpr xsExpr
     let kind = "slice bounds check for `" ++ fullCallee ++ "`"
-    let (okLen, lenLin) = resolveContainerLenLin alias xsExpr env
+    let (okLen, lenLin) = resolveContainerLenLin ctx.ws ctx.pkgId alias xsExpr env
     let _ =
       if not okLen then
         recordUnprovenTotality ctx fullCallee kind sp (exprSpan xsExpr) cExpr "UNPROVEN (receiver length is not a tracked variable)"
@@ -1001,42 +1209,232 @@ fn checkDivModTotality ctx op lhs rhs sp hyps env =
               | Sat _ ->
                 recordUnprovenTotality ctx opSym "divisor != 0" sp (exprSpan rhs) cExpr ("UNPROVEN (cannot prove divisor `" ++ formatSurfaceExpr rhs ++ "` is non-zero)")
 
+fn hasRefinedParamTy : Array @types.Ty -> Int -> Bool
+fn hasRefinedParamTy ptys i =
+  if i < 0 || i >= @array.len ptys then false
+  else
+    match @array.at ptys i with
+      | @types.TRefined _ _ -> true
+      | _ -> hasRefinedParamTy ptys (i + 1)
+
+fn isTotalityOrSimdBuiltinRef : String -> String -> Bool
+fn isTotalityOrSimdBuiltinRef alias name =
+  (alias == "simdrt" && (name == "extractLane" || name == "replaceLane" || name == "fromArray"))
+    || (name == "at" && (alias == "array" || alias == "slab" || alias == "mutableArray" || alias == "str" || alias == "mutableBuffer"))
+    || (name == "setAt" && (alias == "array" || alias == "mutableArray"))
+    || (name == "setByteAt" && alias == "mutableBuffer")
+    || (name == "sliceAt" && (alias == "array" || alias == "str" || alias == "mutableBuffer"))
+
+fn totalityOrSimdBuiltinArity : String -> String -> Int
+fn totalityOrSimdBuiltinArity alias name =
+  if alias == "simdrt" && name == "fromArray" then 1
+  else if alias == "simdrt" && name == "extractLane" then 2
+  else if alias == "simdrt" && name == "replaceLane" then 3
+  else if name == "at" && (alias == "array" || alias == "slab" || alias == "mutableArray" || alias == "str" || alias == "mutableBuffer") then 2
+  else if name == "setAt" && (alias == "array" || alias == "mutableArray") then 3
+  else if name == "setByteAt" && alias == "mutableBuffer" then 3
+  else if name == "sliceAt" && (alias == "array" || alias == "str" || alias == "mutableBuffer") then 3
+  else 0
+
+fn exprMentionsCheckedFnLoop : ContractCtx -> Array @syntax.Expr -> Int -> MutableMap String LinExpr -> Int -> Bool with { Mut }
+fn exprMentionsCheckedFnLoop ctx es i env depth =
+  if i < 0 || i >= @array.len es then false
+  else if exprMentionsCheckedFnDepth ctx (@array.at es i) env (depth + 1) then true
+  else exprMentionsCheckedFnLoop ctx es (i + 1) env depth
+
+fn exprMentionsCheckedFieldsLoop : ContractCtx -> Array @syntax.FieldInit -> Int -> MutableMap String LinExpr -> Int -> Bool with { Mut }
+fn exprMentionsCheckedFieldsLoop ctx fs i env depth =
+  if i < 0 || i >= @array.len fs then false
+  else if exprMentionsCheckedFnDepth ctx (@array.at fs i).value env (depth + 1) then true
+  else exprMentionsCheckedFieldsLoop ctx fs (i + 1) env depth
+
+fn exprMentionsCheckedStmtsLoop : ContractCtx -> Array @syntax.Stmt -> Int -> MutableMap String LinExpr -> Int -> Bool with { Mut }
+fn exprMentionsCheckedStmtsLoop ctx stmts i env depth =
+  if i < 0 || i >= @array.len stmts then false
+  else
+    let hit =
+      match @array.at stmts i with
+        | @syntax.StmtLet _ val -> exprMentionsCheckedFnDepth ctx val env (depth + 1)
+        | @syntax.StmtExpr inner ->
+          if i + 1 == @array.len stmts then exprMentionsCheckedFnDepth ctx inner env (depth + 1)
+          else false
+    if hit then true else exprMentionsCheckedStmtsLoop ctx stmts (i + 1) env depth
+
+fn exprMentionsCheckedArmsLoop : ContractCtx -> Array @syntax.MatchArm -> Int -> MutableMap String LinExpr -> Int -> Bool with { Mut }
+fn exprMentionsCheckedArmsLoop ctx arms i env depth =
+  if i < 0 || i >= @array.len arms then false
+  else
+    let arm = @array.at arms i
+    if exprMentionsCheckedFnDepth ctx arm.body env (depth + 1) then true
+    else exprMentionsCheckedArmsLoop ctx arms (i + 1) env depth
+
+fn exprMentionsCheckedFnDepth : ContractCtx -> @syntax.Expr -> MutableMap String LinExpr -> Int -> Bool with { Mut }
+fn exprMentionsCheckedFnDepth ctx e env depth =
+  if depth >= 16 then false
+  else
+    match e with
+      | @syntax.EVar rawQ ->
+        let q = resolveFnAlias ctx rawQ 0
+        if q.alias == "#indirect" then true
+        else if @str.len q.alias > 0 && @types.isBuiltinAliasName q.alias then
+          isTotalityOrSimdBuiltinRef q.alias q.name
+        else
+          let pid = proofCalleePkg ctx.ws ctx.pkgId q env
+          if pid >= 0 && pid < @array.len ctx.ws.packages then
+            let pkg = @array.at ctx.ws.packages pid
+            if isStdSimdPkg pkg && q.name == "fromArray" then true
+            else if @map.has pkg.fns q.name then
+              let calleeFn = @map.getOr pkg.fns q.name (dummyFn ())
+              @array.len calleeFn.reqExprs > 0 || hasRefinedParamTy calleeFn.paramTys 0
+            else false
+          else false
+      | @syntax.EAnn inner _ _ -> exprMentionsCheckedFnDepth ctx inner env (depth + 1)
+      | @syntax.EBlock stmts _ -> exprMentionsCheckedStmtsLoop ctx stmts 0 env depth
+      | @syntax.EIf _ tb eb _ ->
+        exprMentionsCheckedFnDepth ctx tb env (depth + 1)
+          || exprMentionsCheckedFnDepth ctx eb env (depth + 1)
+      | @syntax.EMatch _ arms _ ->
+        exprMentionsCheckedArmsLoop ctx arms 0 env depth
+      | @syntax.ELam _ body _ -> exprMentionsCheckedFnDepth ctx body env (depth + 1)
+      | @syntax.EApp callee args _ ->
+        let uCallee = unwrapCalleeExpr callee
+        let calleeChecked =
+          match uCallee with
+            | @syntax.EVar rawQ ->
+              let q = resolveFnAlias ctx rawQ 0
+              if q.alias == "#indirect" then true
+              else if @str.len q.alias > 0 && @types.isBuiltinAliasName q.alias then
+                let arity = totalityOrSimdBuiltinArity q.alias q.name
+                arity > 0 && @array.len args < arity
+              else
+                let pid = proofCalleePkg ctx.ws ctx.pkgId q env
+                if pid >= 0 && pid < @array.len ctx.ws.packages then
+                  let pkg = @array.at ctx.ws.packages pid
+                  if isStdSimdPkg pkg && q.name == "fromArray" then @array.len args < 1
+                  else if @map.has pkg.fns q.name then
+                    let calleeFn = @map.getOr pkg.fns q.name (dummyFn ())
+                    let isChecked = @array.len calleeFn.reqExprs > 0 || hasRefinedParamTy calleeFn.paramTys 0
+                    isChecked && @array.len args < @array.len calleeFn.params
+                  else false
+                else false
+            | _ -> exprMentionsCheckedFnDepth ctx uCallee env (depth + 1)
+        calleeChecked || exprMentionsCheckedFnLoop ctx args 0 env depth
+      | @syntax.ETuple es _ -> exprMentionsCheckedFnLoop ctx es 0 env depth
+      | @syntax.EList es _ -> exprMentionsCheckedFnLoop ctx es 0 env depth
+      | @syntax.ERecordLit _ fs _ -> exprMentionsCheckedFieldsLoop ctx fs 0 env depth
+      | @syntax.EAnonRecord fs _ -> exprMentionsCheckedFieldsLoop ctx fs 0 env depth
+      | @syntax.EField target _ _ -> exprMentionsCheckedFnDepth ctx target env (depth + 1)
+      | _ -> false
+
+fn exprMentionsCheckedFn : ContractCtx -> @syntax.Expr -> MutableMap String LinExpr -> Bool with { Mut }
+fn exprMentionsCheckedFn ctx e env = exprMentionsCheckedFnDepth ctx e env 0
+
+fn checkCalleeBlockStmts : ContractCtx -> Array @syntax.Stmt -> Int -> Int -> Array @syntax.Expr -> @syntax.Span -> Array Prop -> MutableMap String LinExpr -> Unit with { Mut }
+fn checkCalleeBlockStmts ctx stmts i n args sp hyps env =
+  if i < 0 || i >= n || i >= @array.len stmts then ()
+  else
+    let isLast = i + 1 == n
+    match @array.at stmts i with
+      | @syntax.StmtLet pat val ->
+        let _ = checkExprCalls ctx val hyps env
+        let nextHyps = bindStmtLetIntoEnv ctx pat val env hyps
+        checkCalleeBlockStmts ctx stmts (i + 1) n args sp nextHyps env
+      | @syntax.StmtExpr lastE ->
+        if isLast then
+          checkCalleeApp ctx lastE args sp hyps env
+        else
+          let _ = checkExprCalls ctx lastE hyps env
+          checkCalleeBlockStmts ctx stmts (i + 1) n args sp hyps env
+
+fn checkCalleeApp : ContractCtx -> @syntax.Expr -> Array @syntax.Expr -> @syntax.Span -> Array Prop -> MutableMap String LinExpr -> Unit with { Mut }
+fn checkCalleeApp ctx callee args sp hyps env =
+  let unwrapped = unwrapCalleeExpr callee
+  match unwrapped with
+    | @syntax.EVar rawQ ->
+      let q = resolveFnAlias ctx rawQ 0
+      if q.alias == "#indirect" then
+        recordUnproven ctx "TKY-PROVE-001" q.name ("indirect call `" ++ q.name ++ "`") sp q.span q.name "UNPROVEN (call through indirect alias to function with requires/refined parameters)"
+      else if @str.len q.alias > 0 && @types.isBuiltinAliasName q.alias then
+        let _ =
+          if q.alias == "simdrt" then
+            let _ = checkSimdLaneBoundsCall ctx q false args sp hyps env
+            checkSimdFromArrayBoundsCall ctx q false args sp hyps env
+          else false
+        let _ = checkTotalityBuiltinCall ctx q.alias q.name args sp hyps env
+        ()
+      else
+        let pid = proofCalleePkg ctx.ws ctx.pkgId q env
+        if pid >= 0 && pid < @array.len ctx.ws.packages then
+          let pkg = @array.at ctx.ws.packages pid
+          let isSimd = isStdSimdPkg pkg
+          if ctx.totalityOnly then
+            let _ = if isSimd then checkSimdFromArrayBoundsCall ctx q true args sp hyps env else false
+            ()
+          else if @map.has pkg.fns q.name then
+            let calleeFn = @map.getOr pkg.fns q.name (dummyFn ())
+            let subEnv = @mutableMap.new ()
+            let callHyps = prepareCallArgs ctx calleeFn.params args 0 (@array.len calleeFn.params) (@array.len args) env hyps subEnv
+            let _ = checkCallParamRefis ctx calleeFn calleeFn.params calleeFn.paramTys 0 (@array.len calleeFn.params) sp callHyps subEnv
+            let checkedLane = isSimd && checkSimdLaneBoundsCall ctx q isSimd args sp hyps env
+            let checkedFromArr = isSimd && checkSimdFromArrayBoundsCall ctx q isSimd args sp hyps env
+            if (checkedLane || checkedFromArr) && @array.len args >= @array.len calleeFn.params then ()
+            else checkCallReqs ctx pid calleeFn calleeFn.reqExprs 0 (@array.len calleeFn.reqExprs) (@array.len args) sp callHyps subEnv
+          else ()
+        else ()
+    | @syntax.EIf cond tb eb _ ->
+      let _ = checkExprCalls ctx cond hyps env
+      let th = branchFacts ctx cond true hyps env
+      let eh = branchFacts ctx cond false hyps env
+      let thenEnv = cloneLinMap env
+      let elseEnv = cloneLinMap env
+      let _ = checkCalleeApp (withAliasScope ctx) tb args sp th thenEnv
+      let _ = checkCalleeApp (withAliasScope ctx) eb args sp eh elseEnv
+      let _ = syncMutEpoch ctx env thenEnv
+      syncMutEpoch ctx env elseEnv
+    | @syntax.EBlock stmts _ ->
+      let nested = cloneLinMap env
+      let _ = checkCalleeBlockStmts (withAliasScope ctx) stmts 0 (@array.len stmts) args sp hyps nested
+      syncMutEpoch ctx env nested
+    | _ ->
+      let _ = checkExprCalls ctx callee hyps env
+      if not ctx.totalityOnly && exprMentionsCheckedFn ctx unwrapped env then
+        recordUnproven ctx "TKY-PROVE-001" (formatSurfaceExpr unwrapped) "indirect call" sp (exprSpan unwrapped) (formatSurfaceExpr unwrapped) "UNPROVEN (indirect call to function with requires/refined parameters)"
+      else ()
+
 fn checkExprCalls : ContractCtx -> @syntax.Expr -> Array Prop -> MutableMap String LinExpr -> Unit with { Mut }
 fn checkExprCalls ctx e hyps env =
   match e with
-    | @syntax.EApp callee args sp ->
-      let _ = checkExprCalls ctx callee hyps env
-      let _ = checkExprListCalls ctx args 0 (@array.len args) hyps env
-      let _ = if mayResizeAtCall ctx callee env then invalidateMutableLengths ctx env else ()
-      match callee with
-        | @syntax.EVar q ->
-          if @str.len q.alias > 0 && @types.isBuiltinAliasName q.alias then
-            let _ = if q.alias == "simdrt" && not ctx.totalityOnly then checkSimdLaneBoundsCall ctx q false args sp hyps env else false
-            let _ = checkTotalityBuiltinCall ctx q.alias q.name args sp hyps env
-            ()
-          else if ctx.totalityOnly then
-            ()
-          else
-            let pid = proofCalleePkg ctx.ws ctx.pkgId q env
-            if pid >= 0 && pid < @array.len ctx.ws.packages then
-              let pkg = @array.at ctx.ws.packages pid
-              if @map.has pkg.fns q.name then
-                let calleeFn = @map.getOr pkg.fns q.name (dummyFn ())
-                let subEnv = @mutableMap.new ()
-                let callHyps = prepareCallArgs ctx calleeFn.params args 0 (@array.len calleeFn.params) (@array.len args) env hyps subEnv
-                let _ = checkCallParamRefis ctx calleeFn calleeFn.params calleeFn.paramTys 0 (@array.len calleeFn.params) sp callHyps subEnv
-                let isSimd = isStdSimdPkg pkg
-                let checked = isSimd && checkSimdLaneBoundsCall ctx q isSimd args sp hyps env
-                if checked && @array.len args >= @array.len calleeFn.params then ()
-                else checkCallReqs ctx pid calleeFn calleeFn.reqExprs 0 (@array.len calleeFn.reqExprs) (@array.len args) sp callHyps subEnv
-              else ()
+    | @syntax.EVar q ->
+      if @str.len q.alias > 0 && @types.isBuiltinAliasName q.alias then
+        if isTotalityOrSimdBuiltinRef q.alias q.name then
+          recordUnproven ctx "TKY-PROVE-001" ("@" ++ q.alias ++ "." ++ q.name) "first-class builtin reference" q.span q.span ("@" ++ q.alias ++ "." ++ q.name) "UNPROVEN (first-class reference to checked builtin)"
+        else ()
+      else
+        let pid = proofCalleePkg ctx.ws ctx.pkgId q env
+        if pid >= 0 && pid < @array.len ctx.ws.packages then
+          let pkg = @array.at ctx.ws.packages pid
+          if isStdSimdPkg pkg && q.name == "fromArray" then
+            let label = if @str.len q.alias > 0 then "@" ++ q.alias ++ "." ++ q.name else q.name
+            recordUnproven ctx "TKY-PROVE-001" label "first-class SIMD fromArray reference" q.span q.span label "UNPROVEN (first-class reference to @simd.fromArray)"
+          else if ctx.totalityOnly then ()
+          else if @map.has pkg.fns q.name then
+            let calleeFn = @map.getOr pkg.fns q.name (dummyFn ())
+            if @array.len calleeFn.params == 0 && @array.len calleeFn.reqExprs > 0 then
+              checkCallReqs ctx pid calleeFn calleeFn.reqExprs 0 (@array.len calleeFn.reqExprs) 0 q.span hyps (@mutableMap.new ())
+            else if hasRefinedParamTy calleeFn.paramTys 0 then
+              recordUnproven ctx "TKY-PROVE-001" calleeFn.name ("reference to `" ++ calleeFn.name ++ "`") q.span calleeFn.span calleeFn.name "UNPROVEN (first-class reference to function with refined parameters)"
             else ()
-        | _ -> ()
+          else ()
+        else ()
+    | @syntax.ECapOp _ _ _ -> invalidateMutableLengths ctx env
+    | @syntax.EApp callee args sp ->
+      let _ = checkExprListCalls ctx args 0 (@array.len args) hyps env
+      let _ = checkCalleeApp ctx callee args sp hyps env
+      if mayResizeAtCall ctx (unwrapCalleeExpr callee) env then invalidateMutableLengths ctx env else ()
     | @syntax.EBlock stmts _ ->
       let nested = cloneLinMap env
-      let _ = checkBlockCalls ctx stmts 0 (@array.len stmts) hyps nested
-      let _ = @mutableMap.set env "#mutEpoch" (@mutableMap.getOr nested "#mutEpoch" (linConst 0))
-      ()
+      let _ = checkBlockCalls (withAliasScope ctx) stmts 0 (@array.len stmts) hyps nested
+      syncMutEpoch ctx env nested
     | @syntax.EIf cond tb eb _ ->
       let _ = checkExprCalls ctx cond hyps env
       let th = branchFacts ctx cond true hyps env
@@ -1044,11 +1442,11 @@ fn checkExprCalls ctx e hyps env =
       -- Effects on one edge cannot invalidate a fact on the other edge.
       -- At the join, either edge may have resized an aliased collection.
       let thenEnv = cloneLinMap env
-      let _ = checkExprCalls ctx tb th thenEnv
-      let _ = checkExprCalls ctx eb eh env
-      let tEpoch = @mutableMap.getOr thenEnv "#mutEpoch" (linConst 0)
-      let eEpoch = @mutableMap.getOr env "#mutEpoch" (linConst 0)
-      if tEpoch.constant != eEpoch.constant then invalidateMutableLengths ctx env else ()
+      let elseEnv = cloneLinMap env
+      let _ = checkExprCalls (withAliasScope ctx) tb th thenEnv
+      let _ = checkExprCalls (withAliasScope ctx) eb eh elseEnv
+      let _ = syncMutEpoch ctx env thenEnv
+      syncMutEpoch ctx env elseEnv
     | @syntax.EUnary _ inner _ -> checkExprCalls ctx inner hyps env
     | @syntax.ERaise inner _ -> checkExprCalls ctx inner hyps env
     | @syntax.EBinary op lhs rhs sp ->
@@ -1078,9 +1476,10 @@ fn checkExprCalls ctx e hyps env =
     | @syntax.EField target _ _ -> checkExprCalls ctx target hyps env
     | @syntax.ELam ps body _ ->
       let lamEnv = cloneLinMap env
-      let _ = invalidateMutableLengths ctx lamEnv
-      let _ = shadowParamNames ctx ps 0 (@array.len ps) lamEnv
-      checkExprCalls ctx body hyps lamEnv
+      let lamCtx = withAliasScope ctx
+      let _ = invalidateMutableLengths lamCtx lamEnv
+      let _ = shadowParamNames lamCtx ps 0 (@array.len ps) lamEnv
+      checkExprCalls lamCtx body hyps lamEnv
     | @syntax.EMatch scrut arms _ ->
       let _ = checkExprCalls ctx scrut hyps env
       let (okSL, sl) = exprToLinWs ctx.ws ctx.pkgId scrut env hyps
@@ -1098,12 +1497,17 @@ fn checkExprCalls ctx e hyps env =
       let _ = checkExprCalls ctx base hyps env
       checkExprCalls ctx other hyps env
     | @syntax.EHandle body arms hasRet retVar retBody _ ->
+      let _ = invalidateMutableLengths ctx env
       let _ = checkExprCalls ctx body hyps env
+      let _ = invalidateMutableLengths ctx env
       let _ = checkHandleArmsCalls ctx arms 0 (@array.len arms) hyps env
+      let _ = invalidateMutableLengths ctx env
       if hasRet then
         let retEnv = cloneLinMap env
-        let _ = if @str.len retVar > 0 && retVar != "_" then @mutableMap.set retEnv retVar (linVar (freshTmpVar ctx ("sh_" ++ retVar))) else ()
-        checkExprCalls ctx retBody hyps retEnv
+        let retCtx = withAliasScope ctx
+        let _ = if @str.len retVar > 0 && retVar != "_" then @mutableMap.set retEnv retVar (linVar (freshTmpVar retCtx ("sh_" ++ retVar))) else ()
+        let _ = checkExprCalls retCtx retBody hyps retEnv
+        invalidateMutableLengths ctx env
       else ()
     | @syntax.EOpTable ops _ -> checkOpTableCalls ctx ops 0 (@array.len ops) hyps env
     | _ -> ()
@@ -1120,6 +1524,7 @@ fn verifyPkgFns ws pkg fnNames i n totalityOnly out =
       finfo = finfo,
       totalityOnly = totalityOnly,
       nextTmp = @ref.new 0,
+      fnAliases = @mutableMap.new (),
       results = out
     }
     let env = @mutableMap.new ()
@@ -1161,6 +1566,7 @@ fn verifyImplMethodsLoop ws pkg imp i n totalityOnly out =
       finfo = fStub,
       totalityOnly = totalityOnly,
       nextTmp = @ref.new 0,
+      fnAliases = @mutableMap.new (),
       results = out
     }
     let env = @mutableMap.new ()
@@ -1226,6 +1632,7 @@ fn verifyPkgLayers ws pkg layerNames i n totalityOnly out =
       finfo = fStub,
       totalityOnly = totalityOnly,
       nextTmp = @ref.new 0,
+      fnAliases = @mutableMap.new (),
       results = out
     }
     let _ =
@@ -1268,6 +1675,7 @@ fn verifyWorkspaceTests ws tests i n totalityOnly out =
           finfo = fStub,
           totalityOnly = totalityOnly,
           nextTmp = @ref.new 0,
+          fnAliases = @mutableMap.new (),
           results = out
         }
         checkExprCalls ctx t.body [] (@mutableMap.new ())
@@ -1290,7 +1698,7 @@ fn verifyRecordPredicates ws pkg totalityOnly out =
         }
         let ctx = ContractCtx {
           ws = ws, pkgId = pkg.pkgId, finfo = fnInfo, totalityOnly = totalityOnly,
-          nextTmp = @ref.new 0, results = out
+          nextTmp = @ref.new 0, fnAliases = @mutableMap.new (), results = out
         }
         checkExprCalls ctx w.predicate [] (@mutableMap.new ())
   ) () (@map.keys pkg.records)

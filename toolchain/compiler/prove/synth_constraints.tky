@@ -93,15 +93,60 @@ fn pkgHasContractKeywordsCached files i n fileContents =
   else if fileHasContractKeywordsCached (@array.at files i) fileContents then true
   else pkgHasContractKeywordsCached files (i + 1) n fileContents
 
-fn computeSynthHashCached : @pkg.PackageInfo -> Int -> MutableMap String String -> String ! [IoError] with { Fs, Mut }
-fn computeSynthHashCached pkgInfo pbtRuns fileContents =
-  let sortedFiles = sortStrings pkgInfo.sourceFiles
+fn collectTransitivePkgPaths : @pkg.WorkspaceGraph -> String -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn collectTransitivePkgPaths graph path visited out =
+  if @mutableMap.has visited path then ()
+  else
+    let _ = @mutableMap.set visited path 1
+    let _ = @mutableArray.push out path
+    if @mutableMap.has graph.byPath path then
+      let idx = @mutableMap.getOr graph.byPath path (-1)
+      if idx >= 0 && idx < @array.len graph.packages then
+        let pkg = @array.at graph.packages idx
+        collectImportPaths graph pkg.imports 0 (@array.len pkg.imports) visited out
+      else ()
+    else ()
+
+fn collectImportPaths : @pkg.WorkspaceGraph -> Array @pkg.ImportSpec -> Int -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn collectImportPaths graph imps i n visited out =
+  if i < 0 || i >= n || i >= @array.len imps then ()
+  else
+    let _ = collectTransitivePkgPaths graph (@array.at imps i).path visited out
+    collectImportPaths graph imps (i + 1) n visited out
+
+fn appendTransitivePkgFiles : @pkg.WorkspaceGraph -> Array String -> Int -> Int -> MutableMap String String -> MutableBuffer -> Unit ! [IoError] with { Fs, Mut }
+fn appendTransitivePkgFiles graph paths i n fileContents buf =
+  if i < 0 || i >= n || i >= @array.len paths then ()
+  else
+    let pth = @array.at paths i
+    let _ =
+      if @mutableMap.has graph.byPath pth then
+        let idx = @mutableMap.getOr graph.byPath pth (-1)
+        if idx >= 0 && idx < @array.len graph.packages then
+          let pkg = @array.at graph.packages idx
+          let sortedFiles = sortStrings pkg.sourceFiles
+          let _ = @mutableBuffer.pushStr buf ("\n---PKG:" ++ pkg.path ++ "---\n")
+          appendFileContentsLoopCached sortedFiles 0 (@array.len sortedFiles) fileContents buf
+        else ()
+      else ()
+    appendTransitivePkgFiles graph paths (i + 1) n fileContents buf
+
+fn computeSynthHashCached : @pkg.WorkspaceGraph -> @pkg.PackageInfo -> Int -> MutableMap String String -> String ! [IoError] with { Fs, Mut }
+fn computeSynthHashCached graph pkgInfo pbtRuns fileContents =
+  let visited = @mutableMap.new ()
+  let pkgPathsVec = @mutableArray.new ()
+  let _ = collectTransitivePkgPaths graph pkgInfo.path visited pkgPathsVec
+  let sortedPkgPaths = sortStrings (@mutableArray.toArray pkgPathsVec)
   let payload =
     let buf = @mutableBuffer.new ()
     let _ = @mutableBuffer.pushStr buf (synthConstraintsVersion () ++ "\npbtRuns=" ++ @int.toString pbtRuns ++ "\n")
-    let _ = appendFileContentsLoopCached sortedFiles 0 (@array.len sortedFiles) fileContents buf
+    let _ = appendTransitivePkgFiles graph sortedPkgPaths 0 (@array.len sortedPkgPaths) fileContents buf
     @mutableBuffer.toString buf
   @crypto.sha256StringHex payload
+
+fn synthCacheFileName : String -> String
+fn synthCacheFileName pkgPath =
+  sanitizePkgFileStem pkgPath ++ "_" ++ @str.sliceClamped (@crypto.sha256StringHex pkgPath) 0 12 ++ "_synth_wbtest.tky"
 
 fn appendFileContentsLoopCached : Array String -> Int -> Int -> MutableMap String String -> MutableBuffer -> Unit ! [IoError] with { Fs, Mut }
 fn appendFileContentsLoopCached files i n fileContents buf =
@@ -119,23 +164,6 @@ fn appendFileContentsLoopCached files i n fileContents buf =
         @mutableBuffer.pushStr buf s
       else ()
     appendFileContentsLoopCached files (i + 1) n fileContents buf
-
-fn readSynthHashHeader : String -> String
-fn readSynthHashHeader content =
-  let lines = @str.split content "\n"
-  if @array.len lines == 0 then ""
-  else
-    let first = @str.trim (@array.at lines 0)
-    let prefix = "-- tky-synth-sha256: "
-    if @str.startsWith first prefix then
-      @str.trim (@str.sliceClamped first (@str.len prefix) (@str.len first))
-    else ""
-
-fn isSynthCacheEmpty : String -> Bool
-fn isSynthCacheEmpty content =
-  let lines = @str.split content "\n"
-  if @array.len lines < 2 then false
-  else @str.trim (@array.at lines 1) == "-- tky-synth-empty"
 
 fn pushAllStrList : Array String -> Int -> Int -> MutableArray String -> Unit with { Mut }
 fn pushAllStrList xs i n out =
@@ -550,31 +578,47 @@ fn attachSynthLoop graph pkgs i n cacheDir pbtRuns ownsStd scope fileContents ch
       let _ = @mutableArray.push out p
       attachSynthLoop graph pkgs (i + 1) n cacheDir pbtRuns ownsStd scope fileContents checkedOpt out
     else
-      let hashHex = computeSynthHashCached p pbtRuns fileContents
-      let cachePath = proveJoinPath cacheDir (sanitizePkgFileStem p.path ++ "_synth_wbtest.tky")
-      let cacheExists = @fs.exists cachePath
-      let prev = if cacheExists then @fs.readFile cachePath else ""
-      let isHit = cacheExists && readSynthHashHeader prev == hashHex
-      if isHit then
-        let nextPkg = if isSynthCacheEmpty prev then p else appendWbtestFile p cachePath
-        let _ = @mutableArray.push out nextPkg
-        attachSynthLoop graph pkgs (i + 1) n cacheDir pbtRuns ownsStd scope fileContents checkedOpt out
-      else
-        let (ws, prepared) =
-          match checkedOpt with
-            | Some existing -> existing
-            | None -> @types.checkTestWorkspace graph @types.ModeNormal None
-        let nextCheckedOpt = Some (ws, prepared)
-        let nextPkg =
-          match findCheckedPkgByPath ws.packages p.path 0 (@array.len ws.packages) with
-            | None -> p
-            | Some cp ->
-              let _ = @fs.mkdirAll cacheDir
-              let (code, total) = renderSynthesizedPkgSource ws cp hashHex pbtRuns
-              let _ = @fs.writeFile cachePath code
-              if total > 0 then appendWbtestFile p cachePath else p
-        let _ = @mutableArray.push out nextPkg
-        attachSynthLoop graph pkgs (i + 1) n cacheDir pbtRuns ownsStd scope fileContents nextCheckedOpt out
+      let hashHex = computeSynthHashCached graph p pbtRuns fileContents
+      let cachePath = proveJoinPath cacheDir (synthCacheFileName p.path)
+      let cacheParent = stripTrailingSlash cacheDir
+      let cacheGrand = stripTrailingSlash (proveJoinPath cacheParent "..")
+      let _ =
+        if @array.getOr (@fs.lstat cacheGrand) 0 0 == 1 && @array.getOr (@fs.lstat cacheGrand) 1 0 != 2 then
+          raise (IoError { message = "refusing symlink or non-directory synth cache ancestor: " ++ cacheGrand })
+        else ()
+      let _ =
+        if @array.getOr (@fs.lstat cacheParent) 0 0 == 1 && @array.getOr (@fs.lstat cacheParent) 1 0 != 2 then
+          raise (IoError { message = "refusing symlink or non-directory synth cache dir: " ++ cacheParent })
+        else ()
+      let _ =
+        if not (isAbsentOrRegularFslFile cachePath) then
+          raise (IoError { message = "refusing symlink or non-regular synth cache file: " ++ cachePath })
+        else ()
+      let (ws, prepared) =
+        match checkedOpt with
+          | Some existing -> existing
+          | None -> @types.checkTestWorkspace graph @types.ModeNormal None
+      let nextCheckedOpt = Some (ws, prepared)
+      let nextPkg =
+        match findCheckedPkgByPath ws.packages p.path 0 (@array.len ws.packages) with
+          | None -> p
+          | Some cp ->
+            let (code, total) = renderSynthesizedPkgSource ws cp hashHex pbtRuns
+            let cacheExists = @array.getOr (@fs.lstat cachePath) 0 0 == 1
+            let prev = if cacheExists && isRegularFslFile cachePath then @fs.readFile cachePath else ""
+            let _ =
+              if not cacheExists || prev != code then
+                let _ = @fs.mkdirAll cacheDir
+                if not (isRealFslDir cacheDir) then
+                  raise (IoError { message = "refusing symlink or non-directory synth cache dir: " ++ cacheDir })
+                else if not (isAbsentOrRegularFslFile cachePath) then
+                  raise (IoError { message = "refusing symlink or non-regular synth cache file: " ++ cachePath })
+                else
+                  @fs.writeFile cachePath code
+              else ()
+            if total > 0 then appendWbtestFile p cachePath else p
+      let _ = @mutableArray.push out nextPkg
+      attachSynthLoop graph pkgs (i + 1) n cacheDir pbtRuns ownsStd scope fileContents nextCheckedOpt out
 
 pub fn attachSynthesizedConstraintTestsForTarget :
   @pkg.WorkspaceGraph -> String -> Int -> String -> @pkg.WorkspaceGraph ! [IoError] with { Fs, Mut, Async }

@@ -153,7 +153,10 @@ fn runDirectTool prog args label =
 
 fn runDirectToolAtomic : String -> String -> Array String -> String -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
 fn runDirectToolAtomic prog outPath args label =
-  let _ = @fs.mkdirAll (@cli_driver_util.dirNamePath outPath)
+  let outDir = @cli_driver_util.dirNamePath outPath
+  let _ = @cli_driver_util.requireLinkFree "tool output" outPath
+  let _ = if @str.len outDir > 0 then @cli_driver_util.requireLinkFree "tool output directory" outDir else ()
+  let _ = @fs.mkdirAll outDir
   let tmpDir = @cache.uniqueTmpPath outPath
   let _ = @fs.mkdirAll tmpDir
   let tmpOut = @cli_driver_util.joinPath tmpDir (@cli_driver_util.pathBaseName outPath)
@@ -164,12 +167,14 @@ fn runDirectToolAtomic prog outPath args label =
     let _ = @cache.unlinkFile tmpOut
     let _ = @cli_driver_util.removeDirQuiet tmpDir
     raise (IoError { message = label ++ " failed (exit " ++ @int.toString rc ++ "): " ++ @str.trim err })
-  else if not (@cache.atomicRename tmpOut outPath) then
-    let _ = @cache.unlinkFile tmpOut
-    let _ = @cli_driver_util.removeDirQuiet tmpDir
-    raise (IoError { message = "atomic rename failed for " ++ outPath })
   else
-    @cli_driver_util.removeDirQuiet tmpDir
+    let _ = @cli_driver_util.requireLinkFree "tool output" outPath
+    if not (@cache.atomicRename tmpOut outPath) then
+      let _ = @cache.unlinkFile tmpOut
+      let _ = @cli_driver_util.removeDirQuiet tmpDir
+      raise (IoError { message = "atomic rename failed for " ++ outPath })
+    else
+      @cli_driver_util.removeDirQuiet tmpDir
 
 fn optLevelDigit : String -> String
 fn optLevelDigit optLevel =
@@ -260,9 +265,14 @@ pub fn buildLlvmLlcArgs : String -> String -> String -> String -> String -> Stri
 pub fn buildLlvmLlcArgs inPath outPath triple optLevel mcpu mattr pic =
   buildLlvmLlcArgsWithSanitizer inPath outPath triple optLevel mcpu mattr pic SanitizeNone
 
+fn safeArArchivePath : String -> String
+fn safeArArchivePath archivePath =
+  if @str.startsWith archivePath "-" || @str.startsWith archivePath "@" then @cli_driver_util.joinPath "." archivePath else archivePath
+
 pub fn buildLlvmArArgs : String -> Array String -> Array String with { Mut }
 pub fn buildLlvmArArgs archivePath members =
-  let out = @mutableArray.fromArray ["rcsD", archivePath]
+  let safeArc = safeArArchivePath archivePath
+  let out = @mutableArray.fromArray ["rcsD", "--", safeArc]
   let _ = @cli_driver_util.appendStrings members 0 (@array.len members) out
   @mutableArray.toArray out
 
@@ -272,19 +282,142 @@ pub fn buildLlvmLinkArgs outPath inputs =
   let _ = @cli_driver_util.appendStrings inputs 0 (@array.len inputs) out
   @mutableArray.toArray out
 
+fn isSafeLibIdentByte : Int -> Bool
+fn isSafeLibIdentByte b =
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46 || b == 43
+
+fn allSafeLibIdentBytes : String -> Int -> Int -> Bool
+fn allSafeLibIdentBytes s i n =
+  if i >= n then n > 0
+  else if isSafeLibIdentByte (@str.byteAtOr s i (-1)) then allSafeLibIdentBytes s (i + 1) n
+  else false
+
+fn isAllowedSingleLinkFlag : String -> Bool
+fn isAllowedSingleLinkFlag tok =
+  tok == "-dynamic" || tok == "-static" || tok == "-shared" || tok == "-dynamiclib" || tok == "-dylib"
+    || tok == "-rdynamic" || tok == "-ObjC" || tok == "-all_load" || tok == "-dead_strip"
+    || tok == "--gc-sections" || tok == "--as-needed" || tok == "--no-as-needed"
+    || tok == "-Bdynamic" || tok == "-Bstatic" || tok == "-pie" || tok == "-no-pie"
+    || tok == "-pthread" || tok == "--export-dynamic" || tok == "-export_dynamic"
+    || tok == "-export-dynamic" || tok == "-no_dead_strip_inits_and_terms"
+
+fn isAllowedLinkArtifactPath : String -> Bool
+fn isAllowedLinkArtifactPath tok =
+  @str.len tok > 0 && not (@cli_driver_util.hasUnitNul tok 0) && not (@str.startsWith tok "-") && not (@str.startsWith tok "@") && (@str.endsWith tok ".o" || @str.endsWith tok ".a" || @str.endsWith tok ".bc" || @str.endsWith tok ".dylib" || @str.endsWith tok ".so")
+
+fn validateUnwrappedLinkerTokens : Array String -> Int -> Unit ! [IoError]
+fn validateUnwrappedLinkerTokens toks i =
+  if i < 0 || i >= @array.len toks then ()
+  else
+    let t = @array.at toks i
+    if @str.len t == 0 || @cli_driver_util.hasUnitNul t 0 then
+      raise (IoError { message = "rejected empty or NUL linker token" })
+    else if isAllowedSingleLinkFlag t then
+      validateUnwrappedLinkerTokens toks (i + 1)
+    else if @str.startsWith t "-l" && allSafeLibIdentBytes t 2 (@str.len t) then
+      validateUnwrappedLinkerTokens toks (i + 1)
+    else if t == "-z" && i + 1 < @array.len toks then
+      let v = @array.at toks (i + 1)
+      if v == "noexecstack" || v == "relro" || v == "now" then
+        validateUnwrappedLinkerTokens toks (i + 2)
+      else
+        raise (IoError { message = "rejected disallowed -z linker option: " ++ v })
+    else if (t == "-framework" || t == "-weak_framework" || t == "-u") && i + 1 < @array.len toks then
+      let v = @array.at toks (i + 1)
+      if allSafeLibIdentBytes v 0 (@str.len v) && not (@str.startsWith v "-") then
+        validateUnwrappedLinkerTokens toks (i + 2)
+      else
+        raise (IoError { message = "rejected unsafe argument to " ++ t ++ ": " ++ v })
+    else if isAllowedLinkArtifactPath t then
+      validateUnwrappedLinkerTokens toks (i + 1)
+    else
+      raise (IoError { message = "rejected disallowed linker flag: " ++ t })
+
+pub fn validateLinkerArgs : Array String -> Int -> Unit ! [IoError]
+pub fn validateLinkerArgs xs i =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let a = @array.at xs i
+    if a == "-lpthread" then
+      validateLinkerArgs xs (i + 1)
+    else if @str.startsWith a "-Wl," then
+      let parts = @str.split (@str.sliceClamped a 4 (@str.len a)) ","
+      let _ = validateUnwrappedLinkerTokens parts 0
+      validateLinkerArgs xs (i + 1)
+    else if a == "-z" && i + 1 < @array.len xs then
+      let v = @array.at xs (i + 1)
+      if v == "noexecstack" || v == "relro" || v == "now" then validateLinkerArgs xs (i + 2)
+      else raise (IoError { message = "rejected disallowed -z linker option: " ++ v })
+    else if (a == "-framework" || a == "-weak_framework" || a == "-u") && i + 1 < @array.len xs then
+      let v = @array.at xs (i + 1)
+      if allSafeLibIdentBytes v 0 (@str.len v) && not (@str.startsWith v "-") then validateLinkerArgs xs (i + 2)
+      else raise (IoError { message = "rejected unsafe argument to " ++ a ++ ": " ++ v })
+    else if isAllowedSingleLinkFlag a || (@str.startsWith a "-l" && allSafeLibIdentBytes a 2 (@str.len a)) || isAllowedLinkArtifactPath a then
+      validateLinkerArgs xs (i + 1)
+    else
+      raise (IoError { message = "rejected disallowed linker flag: " ++ a })
+
+fn appendValidatedUnwrappedTokens : Array String -> Int -> MutableArray String -> Unit with { Mut }
+fn appendValidatedUnwrappedTokens toks i out =
+  if i < 0 || i >= @array.len toks then ()
+  else
+    let t = @array.at toks i
+    if @str.len t == 0 || @cli_driver_util.hasUnitNul t 0 then
+      appendValidatedUnwrappedTokens toks (i + 1) out
+    else if isAllowedSingleLinkFlag t || (@str.startsWith t "-l" && allSafeLibIdentBytes t 2 (@str.len t)) || isAllowedLinkArtifactPath t then
+      let _ = @mutableArray.push out t
+      appendValidatedUnwrappedTokens toks (i + 1) out
+    else if t == "-z" && i + 1 < @array.len toks then
+      let v = @array.at toks (i + 1)
+      let _ =
+        if v == "noexecstack" || v == "relro" || v == "now" then
+          let _ = @mutableArray.push out t
+          @mutableArray.push out v
+        else ()
+      appendValidatedUnwrappedTokens toks (i + 2) out
+    else if (t == "-framework" || t == "-weak_framework" || t == "-u") && i + 1 < @array.len toks then
+      let v = @array.at toks (i + 1)
+      let _ =
+        if allSafeLibIdentBytes v 0 (@str.len v) && not (@str.startsWith v "-") then
+          let _ = @mutableArray.push out t
+          @mutableArray.push out v
+        else ()
+      appendValidatedUnwrappedTokens toks (i + 2) out
+    else
+      appendValidatedUnwrappedTokens toks (i + 1) out
+
 fn appendUnwrappedWlFlags : Array String -> Int -> MutableArray String -> Unit with { Mut }
 fn appendUnwrappedWlFlags xs i out =
   if i < 0 || i >= @array.len xs then ()
   else
     let a = @array.at xs i
-    let _ =
-      if a == "-lpthread" then ()
-      else if @str.startsWith a "-Wl," then
-        let parts = @str.split (@str.sliceClamped a 4 (@str.len a)) ","
-        @cli_driver_util.appendStrings parts 0 (@array.len parts) out
-      else
-        @mutableArray.push out a
-    appendUnwrappedWlFlags xs (i + 1) out
+    if a == "-lpthread" then
+      appendUnwrappedWlFlags xs (i + 1) out
+    else if @str.startsWith a "-Wl," then
+      let parts = @str.split (@str.sliceClamped a 4 (@str.len a)) ","
+      let _ = appendValidatedUnwrappedTokens parts 0 out
+      appendUnwrappedWlFlags xs (i + 1) out
+    else if a == "-z" && i + 1 < @array.len xs then
+      let v = @array.at xs (i + 1)
+      let _ =
+        if v == "noexecstack" || v == "relro" || v == "now" then
+          let _ = @mutableArray.push out a
+          @mutableArray.push out v
+        else ()
+      appendUnwrappedWlFlags xs (i + 2) out
+    else if (a == "-framework" || a == "-weak_framework" || a == "-u") && i + 1 < @array.len xs then
+      let v = @array.at xs (i + 1)
+      let _ =
+        if allSafeLibIdentBytes v 0 (@str.len v) && not (@str.startsWith v "-") then
+          let _ = @mutableArray.push out a
+          @mutableArray.push out v
+        else ()
+      appendUnwrappedWlFlags xs (i + 2) out
+    else if isAllowedSingleLinkFlag a || (@str.startsWith a "-l" && allSafeLibIdentBytes a 2 (@str.len a)) || isAllowedLinkArtifactPath a then
+      let _ = @mutableArray.push out a
+      appendUnwrappedWlFlags xs (i + 1) out
+    else
+      appendUnwrappedWlFlags xs (i + 1) out
 
 pub fn buildLd64LldArgsWithSanitizer :
   String -> String -> String -> Array String -> Array String -> String -> Bool -> String -> Bool -> String -> String -> Bool -> SanitizeMode -> SanitizerRuntimeFiles -> Array String with { Mut }
@@ -400,6 +533,7 @@ pub fn buildWasmLdArgs objs rtBc optLevel release ltoDir allowUndef extraExports
     "--stack-first",
     "-z",
     "stack-size=16777216",
+    "--max-memory=268435456",
     "--mllvm=-mattr=" ++ defaultWasmMattr,
     "--export-if-defined=_start",
     "--export-if-defined=tky_wasm_run",
@@ -461,6 +595,7 @@ pub fn runLlvmLink dt outPath inputs =
 pub fn runLd64LldWithSanitizer :
   LlvmDirectToolchain -> String -> Array String -> Array String -> String -> String -> Bool -> String -> Bool -> String -> String -> Bool -> SanitizeMode -> SanitizerRuntimeFiles -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
 pub fn runLd64LldWithSanitizer dt triple objs libs rtInput outBin release optLevel isSharedLib ltoDir mcpu noLto sanitize sanRt =
+  let _ = validateLinkerArgs libs 0
   let _ = requireDirectTool "ld64.lld" dt.ld64Lld
   let effNoLto = noLto || isSanitizeEnabled sanitize
   let _ = if (not effNoLto) && @str.len ltoDir > 0 then @fs.mkdirAll ltoDir else ()
@@ -475,6 +610,7 @@ pub fn runLd64Lld dt triple objs libs rtInput outBin release optLevel isSharedLi
 pub fn runLdLldWithSanitizer :
   LlvmDirectToolchain -> String -> Array String -> Array String -> String -> String -> Bool -> String -> Bool -> String -> Bool -> SanitizeMode -> SanitizerRuntimeFiles -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
 pub fn runLdLldWithSanitizer dt triple objs libs rtInput outBin release optLevel isSharedLib ltoDir noLto sanitize sanRt =
+  let _ = validateLinkerArgs libs 0
   let _ = requireDirectTool "ld.lld" dt.ldLld
   let effNoLto = noLto || isSanitizeEnabled sanitize
   let _ = if (not effNoLto) && @str.len ltoDir > 0 then @fs.mkdirAll ltoDir else ()
@@ -533,7 +669,7 @@ fn isSafeArchiveMemberLoop name i n =
   if i >= n then true
   else
     let ch = @str.byteAtOr name i (-1)
-    if ch < 32 || ch == 47 || ch == 92 || ch == 127 then false
+    if ch < 32 || ch == 47 || ch == 92 || ch == 127 || (i == 0 && (ch == 45 || ch == 64)) then false
     else isSafeArchiveMemberLoop name (i + 1) n
 
 pub fn hasDuplicateArchiveMembers : Array String -> Bool with { Mut }
@@ -590,17 +726,20 @@ fn buildArchivePlanLoop members i n totals seen out =
 
 pub fn buildLlvmArListArgs : String -> Array String
 pub fn buildLlvmArListArgs archivePath =
-  ["t", archivePath]
+  let safeArc = safeArArchivePath archivePath
+  ["t", "--", safeArc]
 
 pub fn buildLlvmArExtractArgs : String -> String -> Array String -> Array String with { Mut }
 pub fn buildLlvmArExtractArgs archivePath outDir members =
-  let out = @mutableArray.fromArray ["x", "--output=" ++ outDir, archivePath]
+  let safeArc = safeArArchivePath archivePath
+  let out = @mutableArray.fromArray ["x", "--output=" ++ outDir, "--", safeArc]
   let _ = @cli_driver_util.appendStrings members 0 (@array.len members) out
   @mutableArray.toArray out
 
 pub fn buildLlvmArExtractOccurrenceArgs : String -> Int -> String -> String -> Array String
 pub fn buildLlvmArExtractOccurrenceArgs archivePath occ outDir member =
-  ["xN", @int.toString occ, "--output=" ++ outDir, archivePath, member]
+  let safeArc = safeArArchivePath archivePath
+  ["xN", @int.toString occ, "--output=" ++ outDir, "--", safeArc, member]
 
 pub fn runLlvmArList : LlvmDirectToolchain -> String -> Array String ! [IoError] with { Proc, Mut }
 pub fn runLlvmArList dt archivePath =
@@ -670,14 +809,25 @@ fn collectExtractedPathsLoop outDir ops i n out =
     let _ = @mutableArray.push out (@cli_driver_util.joinPath outDir op.outName)
     collectExtractedPathsLoop outDir ops (i + 1) n out
 
+fn countDupOpsLoop : Array ArchiveExtractOp -> Int -> Int -> Int
+fn countDupOpsLoop ops i acc =
+  if i < 0 || i >= @array.len ops then acc
+  else
+    let nextAcc = if (@array.at ops i).occurrence > 0 then acc + 1 else acc
+    countDupOpsLoop ops (i + 1) nextAcc
+
 pub fn extractArchiveSafe : LlvmDirectToolchain -> String -> String -> Array String ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
 pub fn extractArchiveSafe dt archivePath outDir =
   let _ = requireDirectTool "llvm-ar" dt.llvmAr
   let members = runLlvmArList dt archivePath
+  let _ = if @array.len members > 4096 then raise (IoError { message = "archive exceeds maximum member count (4096)" }) else ()
   let _ = validateArchiveMembersLoop members 0 (@array.len members)
+  let _ = @cli_driver_util.requireLinkFree "archive extract dir" outDir
   let _ = @fs.mkdirAll outDir
   let ops = planArchiveExtractions members
   let nOps = @array.len ops
+  let dupCount = countDupOpsLoop ops 0 0
+  let _ = if dupCount > 256 then raise (IoError { message = "archive exceeds maximum duplicate extraction count (256)" }) else ()
   if nOps == 0 then []
   else if not (hasDuplicateArchiveMembers members) then
     let _ = runDirectTool dt.llvmAr (buildLlvmArExtractArgs archivePath outDir []) "llvm-ar x"
@@ -767,6 +917,22 @@ fn bridgeTargetMattr : Bool -> String
 fn bridgeTargetMattr isWasm =
   if isWasm then defaultWasmMattr else ""
 
+fn verifyCachedFileDigest : String -> String -> Bool ! [IoError] with { Fs, Mut }
+fn verifyCachedFileDigest filePath sidecarPath =
+  if not (@cli_driver_util.isRegularLinkFree filePath) || not (@cli_driver_util.isRegularLinkFree sidecarPath) then false
+  else
+    let expected = @str.trim (@fs.readFile sidecarPath)
+    if @str.len expected != 64 then false
+    else
+      let buf = @cli_driver_util.readBytesAsBuffer filePath
+      @app_cli.sha256Hex (@mutableBuffer.toString buf) == expected
+
+fn writeCachedFileDigest : String -> String -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
+fn writeCachedFileDigest filePath sidecarPath =
+  let buf = @cli_driver_util.readBytesAsBuffer filePath
+  let hex = @app_cli.sha256Hex (@mutableBuffer.toString buf)
+  @cli_driver_util.atomicWriteSafe sidecarPath (hex ++ "\n")
+
 pub fn expandBitcodeInputCachedWithSanitizer :
   LlvmDirectToolchain -> String -> String -> Bool -> String -> String -> SanitizeMode -> String ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
 pub fn expandBitcodeInputCachedWithSanitizer dt globalV1 normTriple isWasm optLevel inputPath sanitize =
@@ -775,20 +941,25 @@ pub fn expandBitcodeInputCachedWithSanitizer dt globalV1 normTriple isWasm optLe
   else
     let sanOn = isSanitizeEnabled sanitize
     let cacheDir = sanitizerBitcodeCacheDir globalV1 normTriple optLevel sanitize
+    let _ = @cli_driver_util.requireLinkFree "bitcode cache dir" cacheDir
     let _ = @fs.mkdirAll cacheDir
     let mcpu = bridgeTargetMcpu normTriple isWasm
     let mattr = bridgeTargetMattr isWasm
     let pic = (not isWasm) && @cache.isLinuxTriple normTriple
     let sig = @cache.fileContentSig inputPath ""
+    let llcSig = @cache.fileContentSig dt.llc ""
+    let optSig = if sanOn then @cache.fileContentSig dt.opt "" else ""
     let base = @pkg.sanitizeIdent (@cli_driver_util.pathBaseName inputPath)
     let keyInput =
       if sanOn then
-        "san-v1|" ++ sanitizeModeTag sanitize ++ "|" ++ sig ++ "|" ++ normTriple ++ "|" ++ optLevel ++ "|" ++ mcpu ++ "|" ++ mattr ++ "|" ++ (if pic then "pic" else "nopic")
+        "san-v2|" ++ sanitizeModeTag sanitize ++ "|" ++ sig ++ "|" ++ llcSig ++ "|" ++ optSig ++ "|" ++ normTriple ++ "|" ++ optLevel ++ "|" ++ mcpu ++ "|" ++ mattr ++ "|" ++ (if pic then "pic" else "nopic")
       else
-        sig ++ "|" ++ normTriple ++ "|" ++ optLevel ++ "|" ++ mcpu ++ "|" ++ mattr ++ "|" ++ (if pic then "pic" else "nopic")
+        "bc-v2|" ++ sig ++ "|" ++ llcSig ++ "|" ++ normTriple ++ "|" ++ optLevel ++ "|" ++ mcpu ++ "|" ++ mattr ++ "|" ++ (if pic then "pic" else "nopic")
     let key = @cache.hashString keyInput
     let outObj = @cli_driver_util.joinPath cacheDir (base ++ "_" ++ key ++ ".o")
-    if @fs.exists outObj then outObj
+    let outSha = outObj ++ ".sha256"
+    let _ = @cli_driver_util.requireLinkFree "cached bitcode object" outObj
+    if verifyCachedFileDigest outObj outSha then outObj
     else
       let _ = if sanOn then requireDirectTool "opt" dt.opt else ()
       let _ = requireDirectTool "llc" dt.llc
@@ -806,7 +977,9 @@ pub fn expandBitcodeInputCachedWithSanitizer dt globalV1 normTriple isWasm optLe
           let _ = runLlvmLlcWithSanitizer dt llcIn tmpObj normTriple optLevel mcpu mattr pic sanitize
           if not (@cache.atomicRename tmpObj outObj) then
             "atomic rename failed for " ++ outObj
-          else ""
+          else
+            let _ = writeCachedFileDigest outObj outSha
+            ""
         ) |> catch
           | IoError { message } -> message
       let _ = @cache.unlinkFile tmpSanBc
@@ -893,17 +1066,23 @@ pub fn expandArchiveWithMagicGuard dt globalV1 normTriple isWasm optLevel archiv
   else if not (@fs.exists archivePath) || @fs.isDir archivePath then archivePath
   else
     let cacheDir = bridgeObjCacheDir globalV1 normTriple optLevel
+    let _ = @cli_driver_util.requireLinkFree "bridge obj cache dir" cacheDir
     let _ = @fs.mkdirAll cacheDir
     let mcpu = bridgeTargetMcpu normTriple isWasm
     let mattr = bridgeTargetMattr isWasm
     let pic = (not isWasm) && @cache.isLinuxTriple normTriple
     let sig = @cache.fileContentSig archivePath ""
+    let llcSig = @cache.fileContentSig dt.llc ""
+    let arSig = @cache.fileContentSig dt.llvmAr ""
     let base = @pkg.sanitizeIdent (@cli_driver_util.pathBaseName archivePath)
-    let key = @cache.hashString ("armagic-v1|" ++ sig ++ "|" ++ normTriple ++ "|" ++ optLevel ++ "|" ++ mcpu ++ "|" ++ mattr ++ "|" ++ (if pic then "pic" else "nopic"))
+    let key = @cache.hashString ("armagic-v2|" ++ sig ++ "|" ++ llcSig ++ "|" ++ arSig ++ "|" ++ normTriple ++ "|" ++ optLevel ++ "|" ++ mcpu ++ "|" ++ mattr ++ "|" ++ (if pic then "pic" else "nopic"))
     let outArchive = @cli_driver_util.joinPath cacheDir (base ++ "_" ++ key ++ ".a")
+    let outSha = outArchive ++ ".sha256"
     let passMarker = @cli_driver_util.joinPath cacheDir (base ++ "_" ++ key ++ ".orig")
-    if @fs.exists outArchive then outArchive
-    else if @fs.exists passMarker then archivePath
+    let _ = @cli_driver_util.requireLinkFree "cached archive output" outArchive
+    let _ = @cli_driver_util.requireLinkFree "cached archive marker" passMarker
+    if verifyCachedFileDigest outArchive outSha then outArchive
+    else if @cli_driver_util.isRegularLinkFree passMarker then archivePath
     else
       let stageDir = @cache.uniqueTmpPath outArchive
       let extractDir = @cli_driver_util.joinPath stageDir "x"
@@ -917,7 +1096,7 @@ pub fn expandArchiveWithMagicGuard dt globalV1 normTriple isWasm optLevel archiv
           let bcOuts = @mutableArray.new ()
           let _ = classifyExtractedMembersLoop extracted 0 objDir finalMembers bcPairs bcOuts
           if @mutableArray.len bcPairs == 0 then
-            let _ = @fs.writeFile passMarker "passthrough\n"
+            let _ = @cli_driver_util.atomicWriteSafe passMarker "passthrough\n"
             ("", true)
           else
             let _ = compileBcPairs dt (@mutableArray.toArray bcPairs) normTriple optLevel mcpu mattr pic
@@ -925,7 +1104,9 @@ pub fn expandArchiveWithMagicGuard dt globalV1 normTriple isWasm optLevel archiv
             let _ = runLlvmAr dt tmpArchive (@mutableArray.toArray finalMembers)
             if not (@cache.atomicRename tmpArchive outArchive) then
               ("atomic rename failed for " ++ outArchive, false)
-            else ("", false)
+            else
+              let _ = writeCachedFileDigest outArchive outSha
+              ("", false)
         ) |> catch
           | IoError { message } -> (message, false)
       let _ = @cli_driver_util.removeDirQuiet stageDir

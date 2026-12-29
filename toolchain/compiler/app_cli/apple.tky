@@ -279,9 +279,9 @@ pub fn renderMacOsAppKitWrapperSwift em exeStem =
     ++ "            children: []\n"
     ++ "        )\n"
     ++ "        host.mount(tree: rootNode)\n\n"
-    ++ "        let exeUrl = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL\n"
-    ++ "        let coreUrl = exeUrl.deletingLastPathComponent().appendingPathComponent(\"" ++ escCore ++ "\")\n"
-    ++ "        let hasCore = FileManager.default.isExecutableFile(atPath: coreUrl.path)\n"
+    ++ "        let exeUrl = Bundle.main.executableURL?.resolvingSymlinksInPath()\n"
+    ++ "        let coreUrl = exeUrl?.deletingLastPathComponent().appendingPathComponent(\"" ++ escCore ++ "\")\n"
+    ++ "        let hasCore = coreUrl.map { FileManager.default.isExecutableFile(atPath: $0.path) } ?? false\n"
     ++ "        let env = ProcessInfo.processInfo.environment\n"
     ++ "        let isSmoke = CommandLine.arguments.contains(\"--smoke\") || env[\"TKY_APP_SMOKE\"] == \"1\"\n"
     ++ "        if isSmoke {\n"
@@ -290,9 +290,9 @@ pub fn renderMacOsAppKitWrapperSwift em exeStem =
     ++ "                host.teardown()\n"
     ++ "                exit(1)\n"
     ++ "            }\n"
-    ++ "            if hasCore && env[\"TKY_APP_SMOKE_RUN_CORE\"] == \"1\" {\n"
+    ++ "            if hasCore, let resolvedCore = coreUrl, env[\"TKY_APP_SMOKE_RUN_CORE\"] == \"1\" {\n"
     ++ "                let proc = Process()\n"
-    ++ "                proc.executableURL = coreUrl\n"
+    ++ "                proc.executableURL = resolvedCore\n"
     ++ "                proc.standardInput = FileHandle.nullDevice\n"
     ++ "                do {\n"
     ++ "                    try proc.run()\n"
@@ -304,9 +304,9 @@ pub fn renderMacOsAppKitWrapperSwift em exeStem =
     ++ "            exit(0)\n"
     ++ "        }\n\n"
     ++ "        var coreProc: Process? = nil\n"
-    ++ "        if hasCore {\n"
+    ++ "        if hasCore, let resolvedCore = coreUrl {\n"
     ++ "            let proc = Process()\n"
-    ++ "            proc.executableURL = coreUrl\n"
+    ++ "            proc.executableURL = resolvedCore\n"
     ++ "            do {\n"
     ++ "                try proc.run()\n"
     ++ "                coreProc = proc\n"
@@ -659,16 +659,23 @@ pub fn packageMacOsDmg appPath outDmgPath volName =
   if rc == 0 then makeExecOk rc stdout stderr
   else makeExecErr rc stdout stderr ("hdiutil create failed: " ++ @str.trim stderr)
 
-pub fn packageMacOsTarGz : String -> String -> String -> ExecResult ! [IoError] with { Proc }
+pub fn packageMacOsTarGz : String -> String -> String -> ExecResult ! [IoError] with { Fs, Proc }
 pub fn packageMacOsTarGz appPath outTarGzPath _label =
   let cleanApp = if @str.len appPath > 1 && @str.endsWith appPath "/" then @str.sliceClamped appPath 0 (@str.len appPath - 1) else appPath
+  let _ = appRequireLinkFree "macOS bundle path" cleanApp
+  let _ = appRequireLinkFree "tar.gz output path" outTarGzPath
   let parent = apParentDir cleanApp
   let name = apBaseName cleanApp
-  let (rc, stdout, stderr) = @proc.capture "/usr/bin/env" [
-    "COPYFILE_DISABLE=1", "tar", "-czf", outTarGzPath, "-C", parent, name
-  ]
-  if rc == 0 then makeExecOk rc stdout stderr
-  else makeExecErr rc stdout stderr ("tar -czf failed: " ++ @str.trim stderr)
+  if @str.len cleanApp == 0 || @str.len name == 0 || name == "." || name == ".." || @str.startsWith name "-" || cuHasNul name 0 || cuHasNul parent 0 || cuHasNul outTarGzPath 0 then
+    makeExecErr 1 "" "" ("refusing unsafe macOS bundle basename for tar: " ++ name)
+  else
+    let safeOut = if @str.startsWith outTarGzPath "-" then appJoinPath "." outTarGzPath else outTarGzPath
+    let safeParent = if @str.startsWith parent "-" then appJoinPath "." parent else parent
+    let (rc, stdout, stderr) = @proc.capture "/usr/bin/env" [
+      "COPYFILE_DISABLE=1", "/usr/bin/tar", "-czf", safeOut, "-C", safeParent, "--", name
+    ]
+    if rc == 0 then makeExecOk rc stdout stderr
+    else makeExecErr rc stdout stderr ("tar -czf failed: " ++ @str.trim stderr)
 
 fn apPushMapArtifacts : MutableArray BundleArtifact -> String -> Array String -> Int -> Int -> Map String String -> Unit with { Mut }
 fn apPushMapArtifacts out prefix keys i n entries =
@@ -682,31 +689,62 @@ fn apPushMapArtifacts out prefix keys i n entries =
     apPushMapArtifacts out prefix keys (i + 1) n entries
   )
 
-pub fn planIosSimulatorApp : ExtendedAppManifest -> String -> String -> Map String String -> BundlePlan
-pub fn planIosSimulatorApp em outputRoot binaryBytes assets =
+fn apIsReservedIosAsset : String -> String -> Bool
+fn apIsReservedIosAsset stem rel =
+  let low = toLowerAscii rel
+  let lowStem = toLowerAscii stem
+  low == "info.plist"
+    || low == lowStem
+    || low == "pkginfo"
+    || low == "embedded.mobileprovision"
+    || @str.startsWith low "_codesignature/"
+    || @str.contains low ".lproj/"
+
+fn apPushIosAssets : MutableArray BundleArtifact -> String -> Array String -> Int -> Int -> Map String String -> Unit with { Mut }
+fn apPushIosAssets out stem keys i n entries =
+  if i < 0 || i >= n || i >= @array.len keys then ()
+  else
+    let k = @array.at keys i
+    let _ =
+      if safeAssetPath k && not (apIsReservedIosAsset stem k) then
+        @mutableArray.push out (BundleArtifact { relPath = k, content = @map.getOr entries k "", isExecutable = false })
+      else ()
+    apPushIosAssets out stem keys (i + 1) n entries
+
+pub fn planIosSimulatorAppChecked : ExtendedAppManifest -> String -> String -> Map String String -> (Bool, BundlePlan, String)
+pub fn planIosSimulatorAppChecked em outputRoot binaryBytes assets =
   let m = em.base
   let stem = @pkg.sanitizeIdent m.name
   let cleanRoot = if @str.len outputRoot > 1 && @str.endsWith outputRoot "/" then @str.sliceClamped outputRoot 0 (@str.len outputRoot - 1) else outputRoot
   let bundleRoot = appJoinPath cleanRoot (stem ++ ".app")
-  let (okPlist, plistXml, _errPlist) = buildAppleInfoPlist em "ios" stem
-  let finalPlist = if okPlist then plistXml else ""
-  let (_okLoc, locMap, _errLoc) = buildLocalizedInfoPlistStrings em "ios"
-  let artifacts =
-    @mut.withLocalMut (\() ->
-      let arts : MutableArray BundleArtifact = @mutableArray.new ()
-      let _ = @mutableArray.push arts (BundleArtifact { relPath = "Info.plist", content = finalPlist, isExecutable = false })
-      let _ = @mutableArray.push arts (BundleArtifact { relPath = stem, content = binaryBytes, isExecutable = true })
-      let locKeys = @map.keys locMap
-      let _ = apPushMapArtifacts arts "" locKeys 0 (@array.len locKeys) locMap
-      let assetKeys = @map.keys assets
-      let _ = apPushMapArtifacts arts "" assetKeys 0 (@array.len assetKeys) assets
-      @mutableArray.toArray arts)
-  BundlePlan {
-    targetName = "ios-simulator",
-    bundleRoot = bundleRoot,
-    entryArtifact = appJoinPath bundleRoot stem,
-    artifacts = artifacts
-  }
+  let (okPlist, plistXml, errPlist) = buildAppleInfoPlist em "ios" stem
+  let (okLoc, locMap, errLoc) = buildLocalizedInfoPlistStrings em "ios"
+  if not okPlist then
+    (false, BundlePlan { targetName = "ios-simulator", bundleRoot = bundleRoot, entryArtifact = "", artifacts = [] }, errPlist)
+  else if not okLoc then
+    (false, BundlePlan { targetName = "ios-simulator", bundleRoot = bundleRoot, entryArtifact = "", artifacts = [] }, errLoc)
+  else
+    let artifacts =
+      @mut.withLocalMut (\() ->
+        let arts : MutableArray BundleArtifact = @mutableArray.new ()
+        let _ = @mutableArray.push arts (BundleArtifact { relPath = "Info.plist", content = plistXml, isExecutable = false })
+        let _ = @mutableArray.push arts (BundleArtifact { relPath = stem, content = binaryBytes, isExecutable = true })
+        let locKeys = @map.keys locMap
+        let _ = apPushMapArtifacts arts "" locKeys 0 (@array.len locKeys) locMap
+        let assetKeys = @map.keys assets
+        let _ = apPushIosAssets arts stem assetKeys 0 (@array.len assetKeys) assets
+        @mutableArray.toArray arts)
+    (true, BundlePlan {
+      targetName = "ios-simulator",
+      bundleRoot = bundleRoot,
+      entryArtifact = appJoinPath bundleRoot stem,
+      artifacts = artifacts
+    }, "")
+
+pub fn planIosSimulatorApp : ExtendedAppManifest -> String -> String -> Map String String -> BundlePlan
+pub fn planIosSimulatorApp em outputRoot binaryBytes assets =
+  let (_, plan, _) = planIosSimulatorAppChecked em outputRoot binaryBytes assets
+  plan
 
 pub fn packageIosIpa : String -> String -> ExecResult ! [IoError] with { Fs, Proc, @cache.CacheOs }
 pub fn packageIosIpa appPath outIpaPath =

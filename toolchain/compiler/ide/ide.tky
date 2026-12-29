@@ -102,13 +102,6 @@ fn resolveTargetSym idx maybeSym maybeLoc =
         | Some symName -> resolveSymbolByName idx symName
         | None -> Err "either <symbol> or --loc path[:line[:col]] is required"
 
-fn countNonDefRefs : Array RefSite -> Int -> Int -> Int -> Int
-fn countNonDefRefs refs i n acc =
-  if i < 0 || i >= n || i >= @array.len refs then acc
-  else
-    let r = @array.at refs i
-    countNonDefRefs refs (i + 1) n (if r.isDefinition then acc else acc + 1)
-
 -- ---- 1. peek-def ----
 
 pub fn peekDef : String -> Option String -> Option String -> Int -> PeekDefResult ! [IoError] with { Fs, Env, Async }
@@ -283,29 +276,29 @@ pub fn workspaceSymbols rootDir query =
 -- ---- 8. analyze ----
 
 fn analyzeLoop :
-  WorkspaceIndex -> Array SymbolEntry -> Int -> Int ->
-  Array ExportUsage -> Array SymbolEntry -> Int -> (Array ExportUsage, Array SymbolEntry, Int) ! [IoError] with { Mut }
-fn analyzeLoop idx syms i n usages unused usedCount =
+  MutableMap String Int -> Array SymbolEntry -> Int -> Int ->
+  Array ExportUsage -> Array SymbolEntry -> Int -> (Array ExportUsage, Array SymbolEntry, Int) with { Mut }
+fn analyzeLoop refCounts syms i n usages unused usedCount =
   if i < 0 || i >= n || i >= @array.len syms then (usages, unused, usedCount)
   else
     let s = @array.at syms i
     if s.isStd || s.visibility == "private" || s.kind == "wbtest" || s.kind == "bbtest" then
-      analyzeLoop idx syms (i + 1) n usages unused usedCount
+      analyzeLoop refCounts syms (i + 1) n usages unused usedCount
     else
-      let refs = findSymbolRefs idx s
-      let count = countNonDefRefs refs 0 (@array.len refs) 0
+      let count = @mutableMap.getOr refCounts (symRefCountKey s.pkgId s.name) 0
       let isUnused = count == 0
       let u = ExportUsage { symbol = s, usageCount = count, isUnused = isUnused }
       let nextUnused = if isUnused then @array.push unused s else unused
       let nextUsed = if isUnused then usedCount else usedCount + 1
-      analyzeLoop idx syms (i + 1) n (@array.push usages u) nextUnused nextUsed
+      analyzeLoop refCounts syms (i + 1) n (@array.push usages u) nextUnused nextUsed
 
 pub fn analyzeWorkspace : String -> AnalyzeResult ! [IoError] with { Fs, Env, Async }
 pub fn analyzeWorkspace rootDir =
   @mut.withLocalMut (\() ->
     let idx = loadWorkspaceIndex rootDir
+    let refCounts = countAllWorkspaceRefs idx
     let (usages, unused, usedCount) =
-      analyzeLoop idx idx.symbols 0 (@array.len idx.symbols) (@array.empty ()) (@array.empty ()) 0
+      analyzeLoop refCounts idx.symbols 0 (@array.len idx.symbols) (@array.empty ()) (@array.empty ()) 0
     AnalyzeResult {
       totalExports = @array.len usages,
       usedExports = usedCount,
@@ -316,21 +309,51 @@ pub fn analyzeWorkspace rootDir =
 
 -- ---- 9. codelens ----
 
-fn buildLensesForSym : WorkspaceIndex -> SymbolEntry -> Array CodeLensEntry -> Array CodeLensEntry ! [IoError] with { Mut }
-fn buildLensesForSym idx s acc =
+fn ideHasCtrlByte : String -> Int -> Int -> Bool
+fn ideHasCtrlByte s i n =
+  if i >= n then false
+  else
+    let b = @str.byteAtOr s i (-1)
+    if (b >= 0 && b < 32) || b == 127 then true
+    else ideHasCtrlByte s (i + 1) n
+
+fn ideShellQuoteRange : MutableBuffer -> String -> Int -> Int -> Unit with { Mut }
+fn ideShellQuoteRange buf s i n =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr s i (-1)
+    let _ = if b == 39 then @mutableBuffer.pushStr buf "'\\''" else @mutableBuffer.pushByte buf b
+    ideShellQuoteRange buf s (i + 1) n
+
+fn ideShellQuote : String -> String ! [IoError] with { Mut }
+fn ideShellQuote s =
+  let n = @str.len s
+  if ideHasCtrlByte s 0 n then
+    raise (IoError { message = "refusing control character in CodeLens command argument" })
+  else
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushByte buf 39
+    let _ = ideShellQuoteRange buf s 0 n
+    let _ = @mutableBuffer.pushByte buf 39
+    @mutableBuffer.toString buf
+
+fn buildLensesForSym : WorkspaceIndex -> MutableMap String Int -> SymbolEntry -> Array CodeLensEntry -> Array CodeLensEntry ! [IoError] with { Mut }
+fn buildLensesForSym idx refCounts s acc =
   if s.kind == "wbtest" || s.kind == "bbtest" then
+    let qRoot = ideShellQuote idx.rootDir
     @array.push acc (CodeLensEntry {
       file = s.file, line = s.line, col = s.col,
-      lensKind = "test", title = "Run test", command = "tky test " ++ idx.rootDir, symbol = s.name
+      lensKind = "test", title = "Run test", command = "tky test -- " ++ qRoot, symbol = s.name
     })
   else
-    let refs = findSymbolRefs idx s
-    let refCount = countNonDefRefs refs 0 (@array.len refs) 0
+    let refCount = @mutableMap.getOr refCounts (symRefCountKey s.pkgId s.name) 0
+    let qName = ideShellQuote s.name
+    let qRoot = ideShellQuote idx.rootDir
     let a1 = @array.push acc (CodeLensEntry {
       file = s.file, line = s.line, col = s.col,
       lensKind = "references",
       title = @int.toString refCount ++ " reference(s)",
-      command = "tky ide find-references " ++ s.name,
+      command = "tky ide find-references -- " ++ qName,
       symbol = s.name
     })
     let hasContract = @str.contains s.signature " requires " || @str.contains s.signature " ensures "
@@ -339,7 +362,7 @@ fn buildLensesForSym idx s acc =
         @array.push a1 (CodeLensEntry {
           file = s.file, line = s.line, col = s.col,
           lensKind = "prove", title = "Prove obligations",
-          command = "tky prove " ++ idx.rootDir, symbol = s.name
+          command = "tky prove -- " ++ qRoot, symbol = s.name
         })
       else a1
     let a3 =
@@ -347,7 +370,7 @@ fn buildLensesForSym idx s acc =
         @array.push a2 (CodeLensEntry {
           file = s.file, line = s.line, col = s.col,
           lensKind = "pbt", title = "Run @pbt property",
-          command = "tky test " ++ idx.rootDir, symbol = s.name
+          command = "tky test -- " ++ qRoot, symbol = s.name
         })
       else a2
     let a4 =
@@ -355,24 +378,25 @@ fn buildLensesForSym idx s acc =
         @array.push a3 (CodeLensEntry {
           file = s.file, line = s.line, col = s.col,
           lensKind = "bench", title = "Run @bench",
-          command = "tky bench " ++ idx.rootDir, symbol = s.name
+          command = "tky bench -- " ++ qRoot, symbol = s.name
         })
       else a3
     if s.kind == "view" then
+      let qLoc = ideShellQuote (s.file ++ ":" ++ @int.toString s.line ++ ":" ++ @int.toString s.col)
       @array.push a4 (CodeLensEntry {
         file = s.file, line = s.line, col = s.col,
         lensKind = "view", title = "Inspect TemplatePlan",
-        command = "tky ide hover --loc " ++ s.file ++ ":" ++ @int.toString s.line ++ ":" ++ @int.toString s.col,
+        command = "tky ide hover --loc " ++ qLoc,
         symbol = s.name
       })
     else a4
 
-fn codeLensLoop : WorkspaceIndex -> Array SymbolEntry -> Int -> Int -> Array CodeLensEntry -> Array CodeLensEntry ! [IoError] with { Mut }
-fn codeLensLoop idx syms i n acc =
+fn codeLensLoop : WorkspaceIndex -> MutableMap String Int -> Array SymbolEntry -> Int -> Int -> Array CodeLensEntry -> Array CodeLensEntry ! [IoError] with { Mut }
+fn codeLensLoop idx refCounts syms i n acc =
   if i < 0 || i >= n || i >= @array.len syms then acc
   else
-    let next = buildLensesForSym idx (@array.at syms i) acc
-    codeLensLoop idx syms (i + 1) n next
+    let next = buildLensesForSym idx refCounts (@array.at syms i) acc
+    codeLensLoop idx refCounts syms (i + 1) n next
 
 pub fn codeLens : String -> String -> CodeLensResult ! [IoError] with { Fs, Env, Async }
 pub fn codeLens rootDir targetPath =
@@ -387,7 +411,8 @@ pub fn codeLens rootDir targetPath =
     if @array.len syms == 0 then
       CodeLensResult { found = false, targetPath = normTarget, lenses = @array.empty (), errMsg = "no symbols found in `" ++ normTarget ++ "`" }
     else
-      let lenses = codeLensLoop idx syms 0 (@array.len syms) (@array.empty ())
+      let refCounts = countAllWorkspaceRefs idx
+      let lenses = codeLensLoop idx refCounts syms 0 (@array.len syms) (@array.empty ())
       CodeLensResult { found = true, targetPath = normTarget, lenses = lenses, errMsg = "" })
 
 -- ---- 10. gen-symbols ----
@@ -486,6 +511,42 @@ fn usagesToJsonLoop xs i n acc =
   else
     usagesToJsonLoop xs (i + 1) n (@array.push acc (exportUsageToJson (@array.at xs i)))
 
+fn lensArgvJson : CodeLensEntry -> @json.Json
+fn lensArgvJson l =
+  let loc = l.file ++ ":" ++ @int.toString l.line ++ ":" ++ @int.toString l.col
+  match l.lensKind with
+    | "test" -> @json.JArr [@json.JStr "tky", @json.JStr "test", @json.JStr "--", @json.JStr (ideStripSingleQuotesArg l.command "tky test -- ")]
+    | "pbt" -> @json.JArr [@json.JStr "tky", @json.JStr "test", @json.JStr "--", @json.JStr (ideStripSingleQuotesArg l.command "tky test -- ")]
+    | "prove" -> @json.JArr [@json.JStr "tky", @json.JStr "prove", @json.JStr "--", @json.JStr (ideStripSingleQuotesArg l.command "tky prove -- ")]
+    | "bench" -> @json.JArr [@json.JStr "tky", @json.JStr "bench", @json.JStr "--", @json.JStr (ideStripSingleQuotesArg l.command "tky bench -- ")]
+    | "references" -> @json.JArr [@json.JStr "tky", @json.JStr "ide", @json.JStr "find-references", @json.JStr "--", @json.JStr l.symbol]
+    | "view" -> @json.JArr [@json.JStr "tky", @json.JStr "ide", @json.JStr "hover", @json.JStr "--loc", @json.JStr loc]
+    | _ -> @json.JArr []
+
+fn ideUnescapeShellSingle : String -> Int -> Int -> MutableBuffer -> String with { Mut }
+fn ideUnescapeShellSingle s i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else if i + 3 < n
+    && @str.byteAtOr s i (-1) == 39
+    && @str.byteAtOr s (i + 1) (-1) == 92
+    && @str.byteAtOr s (i + 2) (-1) == 39
+    && @str.byteAtOr s (i + 3) (-1) == 39 then
+    let _ = @mutableBuffer.pushByte buf 39
+    ideUnescapeShellSingle s (i + 4) n buf
+  else
+    let _ = @mutableBuffer.pushByte buf (@str.byteAtOr s i (-1))
+    ideUnescapeShellSingle s (i + 1) n buf
+
+fn ideStripSingleQuotesArg : String -> String -> String
+fn ideStripSingleQuotesArg cmd prefix =
+  if not (@str.startsWith cmd prefix) then cmd
+  else
+    let rest = @str.sliceClamped cmd (@str.len prefix) (@str.len cmd)
+    if @str.len rest >= 2 && @str.startsWith rest "'" && @str.endsWith rest "'" then
+      let inner = @str.sliceClamped rest 1 (@str.len rest - 1)
+      @mut.withLocalMut (\() -> ideUnescapeShellSingle inner 0 (@str.len inner) (@mutableBuffer.new ()))
+    else rest
+
 fn lensToJson : CodeLensEntry -> @json.Json
 fn lensToJson l =
   @json.JObj [
@@ -495,6 +556,7 @@ fn lensToJson l =
     ("kind", @json.JStr l.lensKind),
     ("title", @json.JStr l.title),
     ("command", @json.JStr l.command),
+    ("argv", lensArgvJson l),
     ("symbol", @json.JStr l.symbol)
   ]
 

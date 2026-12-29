@@ -67,6 +67,40 @@ fn pkEscapeStrLitRange buf s lo hi =
     pkEscapeStrLitRange buf s mid hi
   )
 
+fn pkHexDigitLower : Int -> Int
+fn pkHexDigitLower v =
+  if v < 10 then 48 + v else 87 + v
+
+fn pkEscapeKotlinStrLitRange : MutableBuffer -> String -> Int -> Int -> Unit with { Mut }
+fn pkEscapeKotlinStrLitRange buf s lo hi =
+  if lo >= hi then
+    ()
+  else if hi - lo == 1 then (
+    let b = @str.byteAtOr s lo (-1)
+    if b == 92 then @mutableBuffer.pushStr buf "\\\\"
+    else if b == 34 then @mutableBuffer.pushStr buf "\\\""
+    else if b == 36 then @mutableBuffer.pushStr buf "\\$"
+    else if b == 10 then @mutableBuffer.pushStr buf "\\n"
+    else if b == 13 then @mutableBuffer.pushStr buf "\\r"
+    else if b == 9 then @mutableBuffer.pushStr buf "\\t"
+    else if b >= 0 && b < 32 then (
+      let _ = @mutableBuffer.pushStr buf "\\u00"
+      let _ = @mutableBuffer.pushByte buf (pkHexDigitLower (b / 16))
+      @mutableBuffer.pushByte buf (pkHexDigitLower (b % 16))
+    ) else @mutableBuffer.pushByte buf b
+  ) else (
+    let mid = lo + (hi - lo) / 2
+    let _ = pkEscapeKotlinStrLitRange buf s lo mid
+    pkEscapeKotlinStrLitRange buf s mid hi
+  )
+
+fn pkEscapeKotlinStrLit : String -> String
+fn pkEscapeKotlinStrLit s =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = pkEscapeKotlinStrLitRange buf s 0 (@str.len s)
+    @mutableBuffer.toString buf)
+
 fn pkEscapeStrLit : String -> String
 fn pkEscapeStrLit s =
   @mut.withLocalMut (\() ->
@@ -279,8 +313,8 @@ fn pkAndroidMainActivityKt m stem =
     ++ "    private lateinit var host: TkyAndroidViewHost\n\n"
     ++ "    override fun onCreate(savedInstanceState: Bundle?) {\n"
     ++ "        super.onCreate(savedInstanceState)\n"
-    ++ "        title = \"" ++ pkEscapeStrLit m.window.title ++ "\"\n"
-    ++ "        TkyNative.loadLibrary(\"tky_" ++ pkEscapeStrLit stem ++ "\")\n"
+    ++ "        title = \"" ++ pkEscapeKotlinStrLit m.window.title ++ "\"\n"
+    ++ "        TkyNative.loadLibrary(\"tky_" ++ pkEscapeKotlinStrLit stem ++ "\")\n"
     ++ "        host = TkyAndroidViewHost()\n"
     ++ "    }\n"
     ++ "}\n"
@@ -320,7 +354,8 @@ pub fn planBundle req =
     let arts : MutableArray BundleArtifact = @mutableArray.new ()
     match req.target.target with
       | TargetMacOS ->
-        let safeAppName = pkReplaceByte m.name 47 95
+        let rawSafe = @pkg.sanitizeIdent m.name
+        let safeAppName = if @str.len rawSafe == 0 || rawSafe == "." || rawSafe == ".." || @str.startsWith rawSafe "-" then "app" else rawSafe
         let bundleRoot = appJoinPath outRoot (safeAppName ++ ".app")
         let binRel = appJoinPath "Contents/MacOS" stem
         let (okPlist, plistXml, _errPlist) = buildAppleInfoPlistWithIcon req.manifest "macos" stem false
@@ -334,7 +369,8 @@ pub fn planBundle req =
             let locKeys = (@map.keys locMap)
             pkPushAssetsLoop arts "Contents/Resources" locKeys 0 (@array.len locKeys) locMap
           ) else ()
-        let _ = pkPushAssetsLoop arts "Contents/Resources" assetKeys 0 (@array.len assetKeys) req.assetContents
+        let macAssetKeys = pkFilterMacOsAssets assetKeys 0 (@mutableArray.new ())
+        let _ = pkPushAssetsLoop arts "Contents/Resources" macAssetKeys 0 (@array.len macAssetKeys) req.assetContents
         BundlePlan {
           targetName = req.target.canonicalName,
           bundleRoot = bundleRoot,
@@ -359,7 +395,7 @@ pub fn planBundle req =
           wasmBytes = req.wasmBytes,
           mjsWrapper = req.mjsWrapper,
           cssContent = "",
-          assets = req.assetContents,
+          assets = pkFilteredAssets m req.assetContents,
           icons = @map.empty ()
         }))
       | TargetIOS ->
@@ -425,34 +461,62 @@ pub fn planBundle req =
           artifacts = @mutableArray.toArray arts
         })
 
-fn pkWriteArtifactsLoop : String -> Array BundleArtifact -> Int -> Int -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
-fn pkWriteArtifactsLoop bundleRoot arts i n written =
+fn pkIsReservedMacOsAsset : String -> Bool
+fn pkIsReservedMacOsAsset rel =
+  let low = toLowerAscii (pkStripLeadingSlashes rel)
+  low == "tkyappmain.swift"
+    || low == "appicon.icns"
+    || low == "info.plist"
+    || @str.startsWith low "macos/"
+    || @str.startsWith low "_codesignature/"
+    || @str.endsWith low "/infoplist.strings"
+    || low == "infoplist.strings"
+    || @str.contains low ".lproj/"
+
+fn pkFilterMacOsAssets : Array String -> Int -> MutableArray String -> Array String with { Mut }
+fn pkFilterMacOsAssets keys i out =
+  if i < 0 || i >= @array.len keys then @mutableArray.toArray out
+  else
+    let k = @array.at keys i
+    let _ = if not (pkIsReservedMacOsAsset k) then @mutableArray.push out k else ()
+    pkFilterMacOsAssets keys (i + 1) out
+
+fn pkWriteArtifactsLoop : String -> Array BundleArtifact -> Int -> Int -> MutableSet String -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn pkWriteArtifactsLoop bundleRoot arts i n seenPaths written =
   if i < 0 || i >= n || i >= @array.len arts then
     ()
   else if not (safeAssetPath ((@array.at arts i).relPath)) then
-    pkWriteArtifactsLoop bundleRoot arts (i + 1) n written
+    pkWriteArtifactsLoop bundleRoot arts (i + 1) n seenPaths written
   else (
     let art = @array.at arts i
     let cleanRel = pkStripLeadingSlashes art.relPath
+    let lowRel = toLowerAscii cleanRel
+    let _ =
+      if @mutableSet.has seenPaths lowRel then
+        raise (IoError { message = "duplicate or colliding bundle artifact path: " ++ cleanRel })
+      else
+        @mutableSet.add seenPaths lowRel
     let _ = pkCheckParents bundleRoot (@str.split cleanRel "/") 0
     let fullPath = appJoinPath bundleRoot cleanRel
     let parent = pkParentDir fullPath
     let _ = if @str.len parent > 0 then @fs.mkdirAll parent else ()
     let _ = @fs.writeFile fullPath art.content
     let _ = @mutableArray.push written fullPath
-    pkWriteArtifactsLoop bundleRoot arts (i + 1) n written
+    pkWriteArtifactsLoop bundleRoot arts (i + 1) n seenPaths written
   )
 
 pub fn writeBundle : BundlePlan -> Array String ! [IoError] with { Fs }
 pub fn writeBundle plan =
   let cleanRoot = pkStripTrailingSlash plan.bundleRoot
+  let _ = appRequireLinkFree "bundle root" cleanRoot
   @mut.withLocalMut (\() ->
+    let seenPaths : MutableSet String = @mutableSet.new ()
     let written : MutableArray String = @mutableArray.new ()
-    let _ = pkWriteArtifactsLoop cleanRoot plan.artifacts 0 (@array.len plan.artifacts) written
+    let _ = pkWriteArtifactsLoop cleanRoot plan.artifacts 0 (@array.len plan.artifacts) seenPaths written
     @mutableArray.toArray written)
 
 fn pkCheckParents : String -> Array String -> Int -> Unit ! [IoError] with { Fs }
 fn pkCheckParents path parts i =
-  if @array.getOr (@fs.lstat path) 1 0 == 3 then raise (IoError { message = "cannot write through a bundle symlink" })
+  if not (appLinkFree path) then raise (IoError { message = "cannot write through a bundle symlink" })
   else if i < 0 || i >= @array.len parts then ()
   else pkCheckParents (appJoinPath path (@array.at parts i)) parts (i + 1)

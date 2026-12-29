@@ -382,29 +382,37 @@ fn collectOracleStems files i n out =
       else ()
     collectOracleStems files (i + 1) n out
 
-fn collectFslStemsInDir : String -> Array String ! [IoError] with { Fs }
+fn collectFslStemsInDir : String -> Result (Array String) String ! [IoError] with { Fs }
 fn collectFslStemsInDir dir =
-  if @str.len dir == 0 || not (@fs.exists dir) || not (@fs.isDir dir) then
-    []
+  if @str.len dir == 0 then
+    Ok []
   else
-    let entries = @fs.listDir dir
-    let raw =
-      @mut.withLocalMut (\() ->
-        let out = @mutableArray.new ()
-        let _ = pushFslStems entries 0 (@array.len entries) out
-        @mutableArray.toArray out)
-    sortStrings raw
+    let st = @fs.lstat dir
+    if @array.getOr st 0 0 == 0 then Ok []
+    else if @array.len st < 9 || @array.getOr st 1 0 != 2 then
+      Err ("TKY-FSL-002: refusing symlink or non-directory path: " ++ dir)
+    else
+      let entries = @fs.listDir dir
+      let raw =
+        @mut.withLocalMut (\() ->
+          let out = @mutableArray.new ()
+          let _ = pushFslStems dir entries 0 (@array.len entries) out
+          @mutableArray.toArray out)
+      Ok (sortStrings raw)
 
-fn pushFslStems : Array String -> Int -> Int -> MutableArray String -> Unit with { Mut }
-fn pushFslStems entries i n out =
+fn pushFslStems : String -> Array String -> Int -> Int -> MutableArray String -> Unit with { Fs, Mut }
+fn pushFslStems dir entries i n out =
   if i < 0 || i >= n || i >= @array.len entries then ()
   else
     let nm = @array.at entries i
     let _ =
-      if @str.endsWith nm ".fsl" then
-        @mutableArray.push out (stripExt nm ".fsl")
+      if isSafeFslEntryName nm && @str.endsWith nm ".fsl" then
+        let full = proveJoinPath (stripTrailingSlash dir) nm
+        if isRegularFslFile full then
+          @mutableArray.push out (stripExt nm ".fsl")
+        else ()
       else ()
-    pushFslStems entries (i + 1) n out
+    pushFslStems dir entries (i + 1) n out
 
 fn collectTestTargets : Array @pkg.PackageInfo -> Int -> @pkg.TestScope -> Bool -> MutableArray @pkg.PackageInfo -> Array @pkg.PackageInfo with { Mut }
 fn collectTestTargets pkgs i scope ownsStd out =
@@ -423,15 +431,44 @@ fn selectTargetPkgInfos graph targetDir =
 
 fn obtainTestPlanJson : String -> String -> Bool -> Result String String ! [IoError] with { Fs, Proc }
 fn obtainTestPlanJson fslPath fslc hasFslc =
-  if hasFslc then
+  if not (isRegularFslFile fslPath) then
+    Err ("TKY-FSL-002: refusing symlink, non-regular, or oversized .fsl file: " ++ fslPath)
+  else if hasFslc then
     let (rc, outS, errS) = @proc.capture fslc ["testplan", "--depth", "4", fslPath]
     if rc == 0 then
-      Ok outS
+      if @str.len outS > 16777216 then
+        Err ("TKY-FSL-002: fslc testplan output exceeded 16 MiB limit for " ++ fslPath)
+      else Ok outS
     else
       let detail = if @str.len (@str.trim errS) > 0 then @str.trim errS else @str.trim outS
       Err ("TKY-FSL-002: fslc testplan failed for " ++ fslPath ++ " (exit " ++ @int.toString rc ++ "): " ++ detail)
   else
     Err "TKY-FSL-002: fslc not found. Set TKY_FSLC or install fslc on PATH."
+
+fn fslSyncTmpPath : String -> String -> Int -> String with { Fs }
+fn fslSyncTmpPath dst tag idx =
+  let cand = dst ++ ".tmp." ++ tag ++ "." ++ @int.toString idx
+  if @array.getOr (@fs.lstat cand) 0 0 == 0 || idx >= 16 then cand
+  else fslSyncTmpPath dst tag (idx + 1)
+
+fn fslSyncAtomicWrite : String -> String -> Result Unit String ! [IoError] with { Fs, Proc }
+fn fslSyncAtomicWrite dst content =
+  if not (isAbsentOrRegularFslFile dst) then
+    Err ("TKY-FSL-002: refusing symlink or non-regular output path: " ++ dst)
+  else
+    let tag = @str.sliceClamped (@crypto.sha256StringHex (dst ++ "\n" ++ content)) 0 12
+    let tmp = fslSyncTmpPath dst tag 0
+    if @array.getOr (@fs.lstat tmp) 0 0 != 0 then
+      Err ("TKY-FSL-002: failed to allocate temp file for " ++ dst)
+    else
+      let _ = @fs.writeFile tmp content
+      let mvTool = if @fs.exists "/bin/mv" then "/bin/mv" else "/run/current-system/sw/bin/mv"
+      let (rc, _, errS) = @proc.capture mvTool ["-f", "--", tmp, dst]
+      if rc == 0 then Ok ()
+      else
+        let rmTool = if @fs.exists "/bin/rm" then "/bin/rm" else "/run/current-system/sw/bin/rm"
+        let _ = @proc.capture rmTool ["-f", "--", tmp]
+        Err ("TKY-FSL-002: atomic rename failed for " ++ dst ++ ": " ++ @str.trim errS)
 
 -- The handwritten adapter may acquire resources while constructing its
 -- callbacks. Only the aggregate runner calls it outside a test block.
@@ -462,25 +499,102 @@ fn syncSingleFslTest pkgInfo stem fslPath existingOnly noSync fslc hasFslc =
   let fslName = stem ++ ".fsl"
   let base = proveJoinPath dir stem
   let nativeAdapter = base ++ "_fsl_adapter_e2e_test.tky"
-  let e2e = @fs.exists nativeAdapter || @fs.exists (base ++ e2eOracleSuffix ())
-  let oraclePath = if e2e then base ++ e2eOracleSuffix () else base ++ oracleSuffix ()
-  let adapterPath = if e2e then nativeAdapter else base ++ adapterSuffix ()
-  let symPrefix = "fsl_" ++ sanitizePkgFileStem stem
-  let fslContent = @fs.readFile fslPath
-  let oracleExists = @fs.exists oraclePath
-  let adapterExists = @fs.exists adapterPath
-  let extraCaps =
-    if adapterExists then
-      @mut.withLocalMut (\() ->
-        let mf = @syntax.parseSourceWithFile adapterPath (@fs.readFile adapterPath)
-        findAdapterCaps mf.decls 0 (symPrefix ++ "_makeAdapter"))
-    else ""
-  let hashInput = if extraCaps == "" then fslContent else fslContent ++ "\n---adapter-caps---" ++ extraCaps
-  let currentHash = computeFslTestSyncHash pkgInfo fslName hashInput
-  let recordedHash = if oracleExists then readRecordedSyncHash (@fs.readFile oraclePath) else ""
-  let isHit = oracleExists && recordedHash == currentHash
-  if isHit then
-    if not existingOnly && not adapterExists && not noSync then
+  let e2eOracle = base ++ e2eOracleSuffix ()
+  let ordOracle = base ++ oracleSuffix ()
+  let ordAdapter = base ++ adapterSuffix ()
+  if not (isRealFslDir dir) then
+    Err ("TKY-FSL-002: refusing symlink or non-directory package dir: " ++ dir)
+  else if not (isSafeFslEntryName fslName) || not (isRegularFslFile fslPath) then
+    Err ("TKY-FSL-002: refusing symlink, non-regular, or oversized .fsl file: " ++ fslPath)
+  else if not (isAbsentOrRegularFslFile nativeAdapter)
+    || not (isAbsentOrRegularFslFile e2eOracle)
+    || not (isAbsentOrRegularFslFile ordOracle)
+    || not (isAbsentOrRegularFslFile ordAdapter) then
+    Err ("TKY-FSL-002: refusing symlink, non-regular, or oversized oracle/adapter path for " ++ fslPath)
+  else
+    let e2e = @array.getOr (@fs.lstat nativeAdapter) 0 0 == 1 || @array.getOr (@fs.lstat e2eOracle) 0 0 == 1
+    let oraclePath = if e2e then e2eOracle else ordOracle
+    let adapterPath = if e2e then nativeAdapter else ordAdapter
+    let symPrefix = "fsl_" ++ sanitizePkgFileStem stem
+    let fslContent = @fs.readFile fslPath
+    let oracleExists = @array.getOr (@fs.lstat oraclePath) 0 0 == 1
+    let adapterExists = @array.getOr (@fs.lstat adapterPath) 0 0 == 1
+    let extraCaps =
+      if adapterExists then
+        @mut.withLocalMut (\() ->
+          let mf = @syntax.parseSourceWithFile adapterPath (@fs.readFile adapterPath)
+          findAdapterCaps mf.decls 0 (symPrefix ++ "_makeAdapter"))
+      else ""
+    let hashInput = if extraCaps == "" then fslContent else fslContent ++ "\n---adapter-caps---" ++ extraCaps
+    let currentHash = computeFslTestSyncHash pkgInfo fslName hashInput
+    let recordedHash = if oracleExists then readRecordedSyncHash (@fs.readFile oraclePath) else ""
+    let isHit = oracleExists && recordedHash == currentHash
+    if isHit then
+      if not existingOnly && not adapterExists && not noSync then
+        match obtainTestPlanJson fslPath fslc hasFslc with
+          | Err msg -> Err msg
+          | Ok rawPlan ->
+            let banner = buildOracleHeaderBanner fslName currentHash
+            match @fsl_target.generateSplitOracleFromTestPlanJson rawPlan symPrefix banner true with
+              | Err msg -> Err ("TKY-FSL-002: " ++ fslPath ++ ": " ++ msg)
+              | Ok pair ->
+                let (_, adapterCode) = pair
+                match fslSyncAtomicWrite adapterPath adapterCode with
+                  | Err msg -> Err msg
+                  | Ok _ ->
+                    Ok (FslTestSyncResult {
+                      pkgPath = pkgInfo.path,
+                      fslPath = fslPath,
+                      oraclePath = oraclePath,
+                      adapterPath = adapterPath,
+                      oracleStatus = "hit",
+                      adapterCreated = true,
+                      hash = currentHash,
+                      errorMessage = ""
+                    })
+      else
+        if not noSync && oracleExists then
+          let prevOracle = @fs.readFile oraclePath
+          let nextOracle = applyOracleSizeSuppress prevOracle
+          if nextOracle != prevOracle then
+            match fslSyncAtomicWrite oraclePath nextOracle with
+              | Err msg -> Err msg
+              | Ok _ ->
+                Ok (FslTestSyncResult {
+                  pkgPath = pkgInfo.path,
+                  fslPath = fslPath,
+                  oraclePath = oraclePath,
+                  adapterPath = adapterPath,
+                  oracleStatus = "updated",
+                  adapterCreated = false,
+                  hash = currentHash,
+                  errorMessage = ""
+                })
+          else
+            Ok (FslTestSyncResult {
+              pkgPath = pkgInfo.path,
+              fslPath = fslPath,
+              oraclePath = oraclePath,
+              adapterPath = adapterPath,
+              oracleStatus = "hit",
+              adapterCreated = false,
+              hash = currentHash,
+              errorMessage = ""
+            })
+        else
+          Ok (FslTestSyncResult {
+            pkgPath = pkgInfo.path,
+            fslPath = fslPath,
+            oraclePath = oraclePath,
+            adapterPath = adapterPath,
+            oracleStatus = "hit",
+            adapterCreated = false,
+            hash = currentHash,
+            errorMessage = ""
+          })
+    else if noSync then
+      Err ("TKY-FSL-003: FSL oracle test suite drift in " ++ oraclePath ++ " (source " ++ fslPath ++ " hash " ++ @str.sliceClamped currentHash 0 12 ++ " != recorded " ++ (if @str.len recordedHash >= 12 then @str.sliceClamped recordedHash 0 12 else "<none>") ++ "); run `tky fsl test sync " ++ pkgInfo.dir ++ "` or `tky test " ++ pkgInfo.dir ++ "`")
+    else
       match obtainTestPlanJson fslPath fslc hasFslc with
         | Err msg -> Err msg
         | Ok rawPlan ->
@@ -488,77 +602,43 @@ fn syncSingleFslTest pkgInfo stem fslPath existingOnly noSync fslc hasFslc =
           match @fsl_target.generateSplitOracleFromTestPlanJson rawPlan symPrefix banner true with
             | Err msg -> Err ("TKY-FSL-002: " ++ fslPath ++ ": " ++ msg)
             | Ok pair ->
-              let (_, adapterCode) = pair
-              let _ = @fs.writeFile adapterPath adapterCode
-              Ok (FslTestSyncResult {
-                pkgPath = pkgInfo.path,
-                fslPath = fslPath,
-                oraclePath = oraclePath,
-                adapterPath = adapterPath,
-                oracleStatus = "hit",
-                adapterCreated = true,
-                hash = currentHash,
-                errorMessage = ""
-              })
-    else
-      let oracleStatus =
-        if not noSync && oracleExists then
-          let prevOracle = @fs.readFile oraclePath
-          let nextOracle = applyOracleSizeSuppress prevOracle
-          if nextOracle != prevOracle then
-            let _ = @fs.writeFile oraclePath nextOracle
-            "updated"
-          else "hit"
-        else "hit"
-      Ok (FslTestSyncResult {
-        pkgPath = pkgInfo.path,
-        fslPath = fslPath,
-        oraclePath = oraclePath,
-        adapterPath = adapterPath,
-        oracleStatus = oracleStatus,
-        adapterCreated = false,
-        hash = currentHash,
-        errorMessage = ""
-      })
-  else if noSync then
-    Err ("TKY-FSL-003: FSL oracle test suite drift in " ++ oraclePath ++ " (source " ++ fslPath ++ " hash " ++ @str.sliceClamped currentHash 0 12 ++ " != recorded " ++ (if @str.len recordedHash >= 12 then @str.sliceClamped recordedHash 0 12 else "<none>") ++ "); run `tky fsl test sync " ++ pkgInfo.dir ++ "` or `tky test " ++ pkgInfo.dir ++ "`")
-  else
-    match obtainTestPlanJson fslPath fslc hasFslc with
-      | Err msg -> Err msg
-      | Ok rawPlan ->
-        let banner = buildOracleHeaderBanner fslName currentHash
-        match @fsl_target.generateSplitOracleFromTestPlanJson rawPlan symPrefix banner true with
-          | Err msg -> Err ("TKY-FSL-002: " ++ fslPath ++ ": " ++ msg)
-          | Ok pair ->
-            let (generated, adapterCode) = pair
-            let sig = symPrefix ++ "_runAllConformanceChecks : Unit -> Array (String, @oracle.ConformanceStatus) with { Async, Mut"
-            let oracleCode = applyOracleSizeSuppress (if extraCaps == "" then generated else replaceAllStr generated (sig ++ " }") (sig ++ extraCaps ++ " }"))
-            let oracleStatus =
-              if not oracleExists then
-                let _ = @fs.writeFile oraclePath oracleCode
-                "created"
-              else
-                let prevOracle = @fs.readFile oraclePath
-                if prevOracle == oracleCode then
-                  "hit"
+              let (generated, adapterCode) = pair
+              let sig = symPrefix ++ "_runAllConformanceChecks : Unit -> Array (String, @oracle.ConformanceStatus) with { Async, Mut"
+              let oracleCode = applyOracleSizeSuppress (if extraCaps == "" then generated else replaceAllStr generated (sig ++ " }") (sig ++ extraCaps ++ " }"))
+              let oracleRes =
+                if not oracleExists then
+                  match fslSyncAtomicWrite oraclePath oracleCode with
+                    | Err msg -> Err msg
+                    | Ok _ -> Ok "created"
                 else
-                  let _ = @fs.writeFile oraclePath oracleCode
-                  "updated"
-            let adapterCreated =
-              if not adapterExists then
-                let _ = @fs.writeFile adapterPath adapterCode
-                true
-              else false
-            Ok (FslTestSyncResult {
-              pkgPath = pkgInfo.path,
-              fslPath = fslPath,
-              oraclePath = oraclePath,
-              adapterPath = adapterPath,
-              oracleStatus = oracleStatus,
-              adapterCreated = adapterCreated,
-              hash = currentHash,
-              errorMessage = ""
-            })
+                  let prevOracle = @fs.readFile oraclePath
+                  if prevOracle == oracleCode then Ok "hit"
+                  else
+                    match fslSyncAtomicWrite oraclePath oracleCode with
+                      | Err msg -> Err msg
+                      | Ok _ -> Ok "updated"
+              match oracleRes with
+                | Err msg -> Err msg
+                | Ok oracleStatus ->
+                  let adapterRes =
+                    if not adapterExists then
+                      match fslSyncAtomicWrite adapterPath adapterCode with
+                        | Err msg -> Err msg
+                        | Ok _ -> Ok true
+                    else Ok false
+                  match adapterRes with
+                    | Err msg -> Err msg
+                    | Ok adapterCreated ->
+                      Ok (FslTestSyncResult {
+                        pkgPath = pkgInfo.path,
+                        fslPath = fslPath,
+                        oraclePath = oraclePath,
+                        adapterPath = adapterPath,
+                        oracleStatus = oracleStatus,
+                        adapterCreated = adapterCreated,
+                        hash = currentHash,
+                        errorMessage = ""
+                      })
 
 fn syncStemsForPkg :
   @pkg.PackageInfo -> Array String -> Int -> Int -> Bool -> Bool -> String -> Bool ->
@@ -567,20 +647,34 @@ fn syncStemsForPkg pkgInfo stems i n existingOnly noSync fslc hasFslc out =
   if i < 0 || i >= n || i >= @array.len stems then Ok ()
   else
     let stem = @array.at stems i
-    let fslPath = proveJoinPath (stripTrailingSlash pkgInfo.dir) (stem ++ ".fsl")
-    if not (@fs.exists fslPath) then
-      syncStemsForPkg pkgInfo stems (i + 1) n existingOnly noSync fslc hasFslc out
+    if not (isSafeFslEntryName (stem ++ ".fsl")) then
+      Err ("TKY-FSL-002: unsafe FSL stem: " ++ stem)
     else
-      let base = proveJoinPath (stripTrailingSlash pkgInfo.dir) stem
-      let ordinary = @fs.exists (base ++ oracleSuffix ()) || @fs.exists (base ++ adapterSuffix ())
-      let e2e = @fs.exists (base ++ e2eOracleSuffix ()) || @fs.exists (base ++ "_fsl_adapter_e2e_test.tky")
-      if ordinary && e2e then Err ("TKY-FSL-003: mixed ordinary and E2E oracle files for " ++ fslPath)
+      let fslPath = proveJoinPath (stripTrailingSlash pkgInfo.dir) (stem ++ ".fsl")
+      let fslSt = @fs.lstat fslPath
+      if @array.getOr fslSt 0 0 == 0 then
+        syncStemsForPkg pkgInfo stems (i + 1) n existingOnly noSync fslc hasFslc out
+      else if not (isRegularFslFile fslPath) then
+        Err ("TKY-FSL-002: refusing symlink, non-regular, or oversized .fsl file: " ++ fslPath)
       else
-        match syncSingleFslTest pkgInfo stem fslPath existingOnly noSync fslc hasFslc with
-          | Err msg -> Err msg
-          | Ok res ->
-            let _ = @mutableArray.push out res
-            syncStemsForPkg pkgInfo stems (i + 1) n existingOnly noSync fslc hasFslc out
+        let base = proveJoinPath (stripTrailingSlash pkgInfo.dir) stem
+        let ordO = base ++ oracleSuffix ()
+        let ordA = base ++ adapterSuffix ()
+        let e2eO = base ++ e2eOracleSuffix ()
+        let e2eA = base ++ "_fsl_adapter_e2e_test.tky"
+        if not (isAbsentOrRegularFslFile ordO) || not (isAbsentOrRegularFslFile ordA)
+          || not (isAbsentOrRegularFslFile e2eO) || not (isAbsentOrRegularFslFile e2eA) then
+          Err ("TKY-FSL-002: refusing symlink, non-regular, or oversized oracle/adapter path for " ++ fslPath)
+        else
+          let ordinary = @array.getOr (@fs.lstat ordO) 0 0 == 1 || @array.getOr (@fs.lstat ordA) 0 0 == 1
+          let e2e = @array.getOr (@fs.lstat e2eO) 0 0 == 1 || @array.getOr (@fs.lstat e2eA) 0 0 == 1
+          if ordinary && e2e then Err ("TKY-FSL-003: mixed ordinary and E2E oracle files for " ++ fslPath)
+          else
+            match syncSingleFslTest pkgInfo stem fslPath existingOnly noSync fslc hasFslc with
+              | Err msg -> Err msg
+              | Ok res ->
+                let _ = @mutableArray.push out res
+                syncStemsForPkg pkgInfo stems (i + 1) n existingOnly noSync fslc hasFslc out
 
 fn syncFslTestsPkgsLoop :
   Array @pkg.PackageInfo -> Int -> Int -> Bool -> Bool -> String -> Bool ->
@@ -589,19 +683,22 @@ fn syncFslTestsPkgsLoop pkgs i n existingOnly noSync fslc hasFslc out =
   if i < 0 || i >= n || i >= @array.len pkgs then Ok ()
   else
     let pkgInfo = @array.at pkgs i
-    let stems =
+    let stemsRes =
       if existingOnly then
         if hasOracleSuiteInList pkgInfo.bbtestFiles 0 (@array.len pkgInfo.bbtestFiles) then
-          collectOracleStems pkgInfo.bbtestFiles 0 (@array.len pkgInfo.bbtestFiles) (@mutableArray.new ())
-        else []
+          Ok (collectOracleStems pkgInfo.bbtestFiles 0 (@array.len pkgInfo.bbtestFiles) (@mutableArray.new ()))
+        else Ok []
       else
         collectFslStemsInDir pkgInfo.dir
-    if @array.len stems == 0 then
-      syncFslTestsPkgsLoop pkgs (i + 1) n existingOnly noSync fslc hasFslc out
-    else
-      match syncStemsForPkg pkgInfo stems 0 (@array.len stems) existingOnly noSync fslc hasFslc out with
-        | Err msg -> Err msg
-        | Ok _ -> syncFslTestsPkgsLoop pkgs (i + 1) n existingOnly noSync fslc hasFslc out
+    match stemsRes with
+      | Err msg -> Err msg
+      | Ok stems ->
+        if @array.len stems == 0 then
+          syncFslTestsPkgsLoop pkgs (i + 1) n existingOnly noSync fslc hasFslc out
+        else
+          match syncStemsForPkg pkgInfo stems 0 (@array.len stems) existingOnly noSync fslc hasFslc out with
+            | Err msg -> Err msg
+            | Ok _ -> syncFslTestsPkgsLoop pkgs (i + 1) n existingOnly noSync fslc hasFslc out
 
 pub fn syncFslTestsInGraph :
   @pkg.WorkspaceGraph -> String -> Bool -> Bool ->

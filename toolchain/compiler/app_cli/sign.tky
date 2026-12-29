@@ -327,7 +327,7 @@ fn sgSignRaw seed ctx msg =
 
 fn sgVerifyRaw : String -> String -> String -> String -> (Bool, String) ! [IoError] with { Fs, Env, Proc, Clock }
 fn sgVerifyRaw pubRaw ctx msg sigB64 =
-  let (okS, sigRaw, _errS) = base64Decode (@str.trim sigB64)
+  let (okS, sigRaw, _errS) = base64DecodeStrict sigB64
   if not okS || @str.len sigRaw != 64 then (false, "invalid Ed25519 signature encoding")
   else (
     let (okO, opensslBin, errO) = findEd25519OpenSsl ()
@@ -482,9 +482,12 @@ fn sgParseEnvelope jsonStr =
       if @str.len bodyB64 == 0 || @str.len signer == 0 || @str.len sigB64 == 0 then
         SgOpenedEnvelope { ok = false, bodyJson = "", signerId = "", signatureB64 = "", message = "signed envelope missing body/signer/signature" }
       else (
-        let (okB, bodyRaw, errB) = base64Decode bodyB64
+        let (okB, bodyRaw, errB) = base64DecodeStrict bodyB64
+        let (okS, _sigRaw, errS) = base64DecodeStrict sigB64
         if not okB then
           SgOpenedEnvelope { ok = false, bodyJson = "", signerId = "", signatureB64 = "", message = "invalid signed body base64: " ++ errB }
+        else if not okS then
+          SgOpenedEnvelope { ok = false, bodyJson = "", signerId = "", signatureB64 = "", message = "invalid signed envelope signature base64: " ++ errS }
         else
           SgOpenedEnvelope { ok = true, bodyJson = bodyRaw, signerId = signer, signatureB64 = sigB64, message = "" }
       )
@@ -718,52 +721,86 @@ fn sgMergeStrSetFromJson xs i n acc =
     sgMergeStrSetFromJson xs (i + 1) n nextAcc
   )
 
+fn sgValidateJsonHexIds : Array @json.Json -> Int -> Int -> Int -> String -> Set String -> (Bool, Set String, String)
+fn sgValidateJsonHexIds xs i n expectedHexLen label acc =
+  if i < 0 || i >= n || i >= @array.len xs then (true, acc, "")
+  else
+    match @array.at xs i with
+      | @json.JStr raw ->
+        let norm = toLowerAscii (@str.trim raw)
+        if not (isHexStringOfLen norm expectedHexLen) then
+          (false, acc, label ++ " '" ++ raw ++ "' must be exactly " ++ @int.toString expectedHexLen ++ " hex characters")
+        else
+          sgValidateJsonHexIds xs (i + 1) n expectedHexLen label (@set.add acc norm)
+      | _ -> (false, acc, label ++ " entries must be strings")
+
 pub fn revoke : RevokeRequest -> RevokeResult ! [IoError] with { Fs, Env, Proc, Clock }
 pub fn revoke req =
   let (okR, rootSeed, errR) = sgReadKeyBytes32 req.rootSecretPath "root secret key"
   if not okR then
     RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = errR }
   else (
-    let emptySet : Set String = @set.empty ()
-    let (prevSeq, prevKeys, prevPkgs, prevOk, prevErr) =
-      if @str.len req.previousListPath > 0 && @fs.exists req.previousListPath then (
-        let prevEnv = sgParseEnvelope (@fs.readFile req.previousListPath)
-        if not prevEnv.ok then (0, emptySet, emptySet, false, prevEnv.message)
-        else (
-          match @json.parse prevEnv.bodyJson with
-            | @json.JErr eMsg -> (0, emptySet, emptySet, false, "invalid previous revocation list: " ++ eMsg)
-            | @json.JOk pRoot ->
-              let ps = @json.objGetInt pRoot "sequence" 0
-              let pk = sgMergeStrSetFromJson (@json.objGetArr pRoot "keys") 0 (@array.len (@json.objGetArr pRoot "keys")) emptySet
-              let pp = sgMergeStrSetFromJson (@json.objGetArr pRoot "packages") 0 (@array.len (@json.objGetArr pRoot "packages")) emptySet
-              (ps, pk, pp, true, "")
-        )
-      ) else
-        (0, emptySet, emptySet, true, "")
-    if not prevOk then
-      RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = prevErr }
+    let (okO, opensslBin, errO) = findEd25519OpenSsl ()
+    if not okO then
+      RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = errO }
     else (
-      let nextSeq = if req.sequence > 0 then req.sequence else prevSeq + 1
-      if nextSeq <= prevSeq then
-        RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = "revocation sequence must exceed previous sequence " ++ @int.toString prevSeq }
+      let (okRP, rootPubRaw, errRP) = sgDerivePubFromSeed opensslBin rootSeed
+      if not okRP then
+        RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = errRP }
       else (
-        let (okKeys, allKeys, errKeys) = sgAddNormalizedIds req.keyIds 0 (@array.len req.keyIds) 16 "revoked key id" prevKeys
-        if not okKeys then
-          RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = errKeys }
-        else (
-          let (okPkgs, allPkgs, errPkgs) = sgAddNormalizedIds req.packageHashes 0 (@array.len req.packageHashes) 64 "revoked package sha256" prevPkgs
-          if not okPkgs then
-            RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = errPkgs }
-          else (
-            let (okO, opensslBin, errO) = findEd25519OpenSsl ()
-            if not okO then
-              RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = errO }
+        let rootId = sha256ShortHex rootPubRaw 16
+        let emptySet : Set String = @set.empty ()
+        let (prevSeq, prevKeys, prevPkgs, prevOk, prevErr) =
+          if @str.len req.previousListPath > 0 then (
+            if not (appLinkFree req.previousListPath) || @array.getOr (@fs.lstat req.previousListPath) 1 0 != 1 then
+              (0, emptySet, emptySet, false, "previous revocation list missing, symlinked, or non-regular: " ++ req.previousListPath)
             else (
-              let (okRP, rootPubRaw, errRP) = sgDerivePubFromSeed opensslBin rootSeed
-              if not okRP then
-                RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = errRP }
+              let prevEnv = sgParseEnvelope (@fs.readFile req.previousListPath)
+              if not prevEnv.ok then (0, emptySet, emptySet, false, prevEnv.message)
+              else if prevEnv.signerId != rootId then
+                (0, emptySet, emptySet, false, "previous revocation list signer does not match root key")
               else (
-                let rootId = sha256ShortHex rootPubRaw 16
+                let (okPSig, errPSig) = sgVerifyRaw rootPubRaw (sgCtxRevocations ()) prevEnv.bodyJson prevEnv.signatureB64
+                if not okPSig then (0, emptySet, emptySet, false, "previous revocation list signature rejected: " ++ errPSig)
+                else (
+                  match @json.parse prevEnv.bodyJson with
+                    | @json.JErr eMsg -> (0, emptySet, emptySet, false, "invalid previous revocation list: " ++ eMsg)
+                    | @json.JOk pRoot ->
+                      let pFmt = @json.objGetInt pRoot "format" 0
+                      let ps = @json.objGetInt pRoot "sequence" 0
+                      if pFmt != 1 then
+                        (0, emptySet, emptySet, false, "unsupported previous revocation list format")
+                      else (
+                        let rawKeys = @json.objGetArr pRoot "keys"
+                        let rawPkgs = @json.objGetArr pRoot "packages"
+                        let (okPK, pk, errPK) = sgValidateJsonHexIds rawKeys 0 (@array.len rawKeys) 16 "previous revoked key id" emptySet
+                        if not okPK then (0, emptySet, emptySet, false, errPK)
+                        else (
+                          let (okPP, pp, errPP) = sgValidateJsonHexIds rawPkgs 0 (@array.len rawPkgs) 64 "previous revoked package sha256" emptySet
+                          if not okPP then (0, emptySet, emptySet, false, errPP)
+                          else (ps, pk, pp, true, "")
+                        )
+                      )
+                )
+              )
+            )
+          ) else
+            (0, emptySet, emptySet, true, "")
+        if not prevOk then
+          RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = prevErr }
+        else (
+          let nextSeq = if req.sequence > 0 then req.sequence else prevSeq + 1
+          if nextSeq <= prevSeq then
+            RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = "revocation sequence must exceed previous sequence " ++ @int.toString prevSeq }
+          else (
+            let (okKeys, allKeys, errKeys) = sgAddNormalizedIds req.keyIds 0 (@array.len req.keyIds) 16 "revoked key id" prevKeys
+            if not okKeys then
+              RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = errKeys }
+            else (
+              let (okPkgs, allPkgs, errPkgs) = sgAddNormalizedIds req.packageHashes 0 (@array.len req.packageHashes) 64 "revoked package sha256" prevPkgs
+              if not okPkgs then
+                RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = errPkgs }
+              else (
                 let body = @json.JObj [
                   ("format", @json.JInt 1),
                   ("sequence", @json.JInt nextSeq),
@@ -799,8 +836,10 @@ pub fn newTrustStore roots =
 
 pub fn applyRevocationList : TrustStore -> String -> TrustStoreResult ! [IoError] with { Fs, Env, Proc, Clock }
 pub fn applyRevocationList store listJson =
-  let (okV, bodyJson, _signer, errV) = sgVerifyEnvelopeWithRoots listJson (sgCtxRevocations ()) store.roots
-  if not okV then TrustStoreErr ("revocation list rejected: " ++ errV)
+  let (okV, bodyJson, signer, errV) = sgVerifyEnvelopeWithRoots listJson (sgCtxRevocations ()) store.roots
+  if @set.has store.revokedKeys signer then
+    TrustStoreErr ("revocation list signer key is revoked: " ++ signer)
+  else if not okV then TrustStoreErr ("revocation list rejected: " ++ errV)
   else (
     match @json.parse bodyJson with
       | @json.JErr eMsg -> TrustStoreErr ("invalid revocation list body: " ++ eMsg)
@@ -879,10 +918,12 @@ pub fn verifySignedPackage store rawPkgJson expectedAppId nowUnix =
                 let headerB64 = @json.objGetStr pkgRoot "header" ""
                 let sigB64 = @json.objGetStr pkgRoot "signature" ""
                 let payloadB64 = @json.objGetStr pkgRoot "payload" ""
-                let (okH, headerJson, errH) = base64Decode headerB64
-                let (okPl, payloadRaw, errPl) = base64Decode payloadB64
+                let (okH, headerJson, errH) = base64DecodeStrict headerB64
+                let (okPl, payloadRaw, errPl) = base64DecodeStrict payloadB64
+                let (okSg, _sigCheck, errSg) = base64DecodeStrict sigB64
                 if not okH then sgVerifyFail ("invalid package header base64: " ++ errH)
                 else if not okPl then sgVerifyFail ("invalid package payload base64: " ++ errPl)
+                else if not okSg then sgVerifyFail ("invalid package signature base64: " ++ errSg)
                 else (
                   let (okSig, errSig) = sgVerifyRaw cert.keyRaw (sgCtxPackage ()) headerJson sigB64
                   if not okSig then sgVerifyFail ("package signature rejected: " ++ errSig)
@@ -902,6 +943,8 @@ pub fn verifySignedPackage store rawPkgJson expectedAppId nowUnix =
                           sgVerifyFail ("package appId '" ++ appId ++ "' does not match expected '" ++ expectedAppId ++ "'")
                         else if not (sgAnyAppMatches cert.apps 0 (@array.len cert.apps) appId) then
                           sgVerifyFail ("certificate does not allow appId '" ++ appId ++ "'")
+                        else if @set.has store.revokedPackages expectedPayloadSha then
+                          sgVerifyFail ("package payload is revoked: " ++ expectedPayloadSha)
                         else if sha256Hex payloadRaw != expectedPayloadSha then
                           sgVerifyFail "package payload SHA-256 mismatch (tampered payload)"
                         else
@@ -1015,8 +1058,8 @@ pub fn signArtifact req =
     )
   )
 
-pub fn verifySignedArtifact : TrustStore -> String -> String -> String -> Int -> VerifyResult ! [IoError] with { Fs, Env, Proc, Clock }
-pub fn verifySignedArtifact store rawSigJson expectedAppId actualPayloadSha256 nowUnix =
+pub fn verifySignedArtifactWithMeta : TrustStore -> String -> String -> String -> String -> Int -> Int -> VerifyResult ! [IoError] with { Fs, Env, Proc, Clock }
+pub fn verifySignedArtifactWithMeta store rawSigJson expectedAppId actualPayloadSha256 expectedKind expectedSize nowUnix =
   let normActualSha = toLowerAscii (@str.trim actualPayloadSha256)
   if not (isHexStringOfLen normActualSha 64) then
     sgVerifyFail "actual payload SHA-256 must be exactly 64 hex characters"
@@ -1073,8 +1116,10 @@ pub fn verifySignedArtifact store rawSigJson expectedAppId actualPayloadSha256 n
                 else (
                   let headerB64 = @json.objGetStr sigRoot "header" ""
                   let sigB64 = @json.objGetStr sigRoot "signature" ""
-                  let (okH, headerJson, errH) = base64Decode headerB64
+                  let (okH, headerJson, errH) = base64DecodeStrict headerB64
+                  let (okSg, _sigCheck, errSg) = base64DecodeStrict sigB64
                   if not okH then sgVerifyFail ("invalid artifact header base64: " ++ errH)
+                  else if not okSg then sgVerifyFail ("invalid artifact signature base64: " ++ errSg)
                   else (
                     let (okSig, errSig) = sgVerifyRaw cert.keyRaw (sgCtxArtifact ()) headerJson sigB64
                     if not okSig then sgVerifyFail ("artifact signature rejected: " ++ errSig)
@@ -1090,7 +1135,10 @@ pub fn verifySignedArtifact store rawSigJson expectedAppId actualPayloadSha256 n
                           let build = @json.objGetInt hdr "build" 0
                           let signedAt = @json.objGetInt hdr "signedAt" (-1)
                           let hdrPayloadSha = toLowerAscii (@json.objGetStr hdr "payloadSha256" "")
+                          let hdrPayloadSize = @json.objGetInt hdr "payloadSize" (-1)
+                          let hdrArtifactKind = @json.objGetStr hdr "artifactKind" ""
                           let outerPayloadSha = toLowerAscii (@json.objGetStr sigRoot "payloadSha256" "")
+                          let outerPayloadSize = @json.objGetInt sigRoot "payloadSize" (-1)
                           if hdrFmt != 1 then
                             sgVerifyFail "unsupported artifact header format"
                           else if hdrKind != "artifact" then
@@ -1101,9 +1149,17 @@ pub fn verifySignedArtifact store rawSigJson expectedAppId actualPayloadSha256 n
                             sgVerifyFail ("artifact appId '" ++ appId ++ "' does not match expected '" ++ expectedAppId ++ "'")
                           else if not (sgAnyAppMatches cert.apps 0 (@array.len cert.apps) appId) then
                             sgVerifyFail ("certificate does not allow appId '" ++ appId ++ "'")
+                          else if hdrPayloadSize < 0 || outerPayloadSize != hdrPayloadSize then
+                            sgVerifyFail "artifact envelope payloadSize mismatch"
+                          else if expectedSize >= 0 && hdrPayloadSize != expectedSize then
+                            sgVerifyFail "artifact payload size mismatch"
+                          else if @str.len expectedKind > 0 && hdrArtifactKind != expectedKind then
+                            sgVerifyFail ("artifact kind '" ++ hdrArtifactKind ++ "' does not match expected '" ++ expectedKind ++ "'")
                           else if hdrPayloadSha != normActualSha then
                             sgVerifyFail "artifact payload SHA-256 mismatch (tampered payload)"
-                          else if @str.len outerPayloadSha > 0 && outerPayloadSha != normActualSha then
+                          else if @set.has store.revokedPackages hdrPayloadSha then
+                            sgVerifyFail ("artifact payload is revoked: " ++ hdrPayloadSha)
+                          else if @str.len outerPayloadSha == 0 || outerPayloadSha != normActualSha then
                             sgVerifyFail "artifact envelope payload SHA-256 mismatch"
                           else
                             VerifyResult {
@@ -1188,8 +1244,37 @@ pub fn generateUpdateManifest req =
     )
   )
 
+pub fn verifySignedArtifact : TrustStore -> String -> String -> String -> Int -> VerifyResult ! [IoError] with { Fs, Env, Proc, Clock }
+pub fn verifySignedArtifact store rawSigJson expectedAppId actualPayloadSha256 nowUnix =
+  verifySignedArtifactWithMeta store rawSigJson expectedAppId actualPayloadSha256 "" (-1) nowUnix
+
 pub fn verifyUpdateManifest : String -> String -> String -> (Bool, String) ! [IoError] with { Fs, Env, Proc, Clock }
 pub fn verifyUpdateManifest manifestBytes sigB64 pubKeyB64 =
   let (okK, pubRaw, errK) = sgDecodeKeyBytes32 pubKeyB64 "update manifest public key"
   if not okK then (false, errK)
   else sgVerifyRaw pubRaw (sgCtxUpdateManifest ()) manifestBytes sigB64
+
+pub fn verifyUpdateManifestWithTrustStore : TrustStore -> String -> String -> String -> String -> Int -> (Bool, String) ! [IoError] with { Fs, Env, Proc, Clock }
+pub fn verifyUpdateManifestWithTrustStore store certJsonStr expectedAppId manifestBytes sigB64 nowUnix =
+  let (okCert, certBodyJson, rootSigner, errCert) = sgVerifyEnvelopeWithRoots certJsonStr (sgCtxCertificate ()) store.roots
+  if @set.has store.revokedKeys rootSigner then (false, "root key is revoked")
+  else if not okCert then (false, "certificate rejected: " ++ errCert)
+  else
+    let cert = sgParseCertBody certBodyJson
+    if not cert.ok then (false, cert.message)
+    else if @set.has store.revokedKeys cert.keyId then (false, "release key is revoked: " ++ cert.keyId)
+    else if nowUnix < cert.notBefore || nowUnix > cert.notAfter then (false, "certificate has expired or is not yet valid")
+    else
+      match @json.parse manifestBytes with
+        | @json.JErr eMsg -> (false, "invalid update manifest JSON: " ++ eMsg)
+        | @json.JOk root ->
+          let appId = @json.objGetStr root "id" ""
+          let pkgSha = toLowerAscii (@json.objGetStr (@json.objGet root "package") "sha256" "")
+          if @str.len expectedAppId > 0 && appId != expectedAppId then
+            (false, "update manifest appId does not match expected")
+          else if not (sgAnyAppMatches cert.apps 0 (@array.len cert.apps) appId) then
+            (false, "certificate does not allow appId '" ++ appId ++ "'")
+          else if @str.len pkgSha > 0 && @set.has store.revokedPackages pkgSha then
+            (false, "update manifest references revoked package: " ++ pkgSha)
+          else
+            sgVerifyRaw cert.keyRaw (sgCtxUpdateManifest ()) manifestBytes sigB64

@@ -136,20 +136,25 @@ pub fn splitRunnerArgs : Array String -> ParseArgsResult
 pub fn splitRunnerArgs argv =
   @mut.withLocalMut (\() -> rnSplitLoop argv 0 (@array.len argv) false false false "native")
 
+fn rnIsSafeAbsBin : String -> Bool with { Fs }
+fn rnIsSafeAbsBin p =
+  if @str.len p == 0 || not (@str.startsWith p "/") || @str.contains p "/../" || @str.endsWith p "/.." then false
+  else
+    let st = @fs.lstat p
+    @array.getOr st 0 0 == 1 && @array.getOr st 1 0 == 1
+
 pub fn locateTkyBin : String -> String with { Fs, Env }
 pub fn locateTkyBin selfDirHint =
   let envBin = @str.trim (@env.getOr "TKY_BIN" "")
-  if @str.len envBin > 0 && @fs.exists envBin then
+  if rnIsSafeAbsBin envBin then
     envBin
   else
     let effSelf =
       let s = @str.trim selfDirHint
       if @str.len s > 0 then s else @str.trim (@env.getOr "TKYX_SELF_DIR" "")
     let sibling = if @str.len effSelf > 0 then tcJoinPath effSelf "tky" else ""
-    if @str.len sibling > 0 && @fs.exists sibling then
+    if rnIsSafeAbsBin sibling then
       sibling
-    else if @fs.exists "_build/bin/tky" then
-      "_build/bin/tky"
     else
       "tky"
 
@@ -233,33 +238,6 @@ fn rnIsWasmTarget : String -> Bool
 fn rnIsWasmTarget t =
   t == "wasm-jspi"
 
-fn rnResolveAbsCwd : Unit -> String with { Fs, Env, Proc }
-fn rnResolveAbsCwd () =
-  let (rc, out, _) =
-    (
-      @proc.capture (tcSystemTool "/bin/pwd") ["-P"]
-    ) |> catch
-      | IoError { message = _ } -> (1, "", "")
-  if rc == 0 then @str.trim out else "."
-
-fn rnMaybeLinkNodeModules : String -> Unit with { Fs, Env, Proc }
-fn rnMaybeLinkNodeModules entryDir =
-  let targetLink = tcJoinPath entryDir "node_modules"
-  if @fs.exists targetLink then
-    ()
-  else
-    let cwd = rnResolveAbsCwd ()
-    let srcMods = tcJoinPath cwd "node_modules"
-    if @fs.exists (tcJoinPath srcMods "effect") then
-      let _ =
-        (
-          @proc.run (tcSystemTool "/bin/ln") ["-s", srcMods, targetLink]
-        ) |> catch
-          | IoError { message = _ } -> 0
-      ()
-    else
-      ()
-
 fn rnBaseNameNoExt : String -> String
 fn rnBaseNameNoExt path =
   let parts = @str.split path "/"
@@ -298,7 +276,10 @@ fn rnCompile :
   String -> RunnerArgs -> CachePaths -> String -> Int ->
   (Bool, Bool, Int, String, String) ! [IoError] with { Fs, Env, Proc, Clock }
 fn rnCompile tkyBin args paths compilerTag start =
-  let _ = if rnIsWasmTarget args.target then rnMaybeLinkNodeModules paths.entryDir else ()
+  let _ =
+    if tcSkipLink (tcJoinPath paths.entryDir "node_modules") then
+      raise (IoError { message = "symbolic link node_modules in cache entry rejected" })
+    else ()
   let argv = buildTkyCommandArgs args.target paths.entryDir args.release paths.defaultArtifactPath
   let (rc, out, err) = @proc.capture tkyBin argv
   let dt = @clock.nowMs () - start
@@ -441,73 +422,80 @@ fn rnPrepareAndRunPkgDir :
 fn rnPrepareAndRunPkgDir pkgDir label args cfg cacheRoot tkyBin compilerTag =
   let modPath = tcJoinPath pkgDir "tky.mod"
   let pkgPath = tcJoinPath pkgDir "tky.pkg"
-  let hasMod = @fs.exists modPath
-  let hasPkg = @fs.exists pkgPath
-  let modContent =
-    if hasMod then @fs.readFile modPath
-    else "module \"" ++ @pkg.sanitizeIdent (rnBaseNameNoExt label) ++ "\"\nversion \"0.1.0\"\n"
-  let pkgContent =
-    if hasPkg then @fs.readFile pkgPath
-    else "is_main true\n"
-  let linkCheck = @pkg.parsePkgLinkConfig label pkgContent
-  match linkCheck with
-    | @pkg.LinkErr msg -> RunErr msg
-    | @pkg.LinkOk lcfg ->
-      let cliOv = @pkg.CliArtifactOverrides {
-        emitHeader = None,
-        emitJs = if rnIsWasmTarget args.target then Some true else None,
-        emitWit = None,
-        release = args.release
-      }
-      let (okOpts, resOpts, optErr) = @pkg.resolveArtifactOptions lcfg args.target cliOv
-      if not okOpts then
-        RunErr optErr
-      else
-        let artifactSalt = @pkg.formatArtifactCacheSalt resOpts
-        let fp = fingerprintDirFiles pkgDir
-        let stem = rnModuleStem (rnExtractModName modContent)
-        let sha = computeCacheKey (CacheKeyInput {
-          targetKind = "pkg_dir",
-          sourceFingerprint = fp,
-          target = args.target,
-          release = args.release,
-          compilerTag = compilerTag,
-          normalizedPkg = pkgContent,
-          normalizedMod = modContent,
-          artifactSalt = artifactSalt
-        })
-        let paths = buildCachePaths cacheRoot sha args.target stem
-        let (okBuild, cacheHit, compileMs, artifactPath, buildErr) =
-          match checkCacheHit paths args.noCache with
-            | CacheHit _ ->
-              (true, true, 0, paths.defaultArtifactPath, "")
-            | CacheMiss _ ->
-              let t0 = @clock.nowMs ()
-              let emptyMap : Map String String = @map.empty ()
-              let _ = materializeDirRecursive pkgDir paths.entryDir false emptyMap ""
-              let _ = if not hasMod then @fs.writeFile paths.modFile modContent else ()
-              let _ = if not hasPkg then @fs.writeFile paths.pkgFile pkgContent else ()
-              rnCompile tkyBin args paths compilerTag t0
-        if not okBuild then
-          RunErr buildErr
+  let modSt = @fs.lstat modPath
+  let pkgSt = @fs.lstat pkgPath
+  let hasMod = @array.getOr modSt 0 0 == 1
+  let hasPkg = @array.getOr pkgSt 0 0 == 1
+  if hasMod && (@array.getOr modSt 1 0 != 1 || @array.getOr modSt 2 (-1) > 1048576) then
+    RunErr ("refusing non-regular or oversized manifest: " ++ modPath)
+  else if hasPkg && (@array.getOr pkgSt 1 0 != 1 || @array.getOr pkgSt 2 (-1) > 1048576) then
+    RunErr ("refusing non-regular or oversized manifest: " ++ pkgPath)
+  else
+    let modContent =
+      if hasMod then @fs.readFile modPath
+      else "module \"" ++ @pkg.sanitizeIdent (rnBaseNameNoExt label) ++ "\"\nversion \"0.1.0\"\n"
+    let pkgContent =
+      if hasPkg then @fs.readFile pkgPath
+      else "is_main true\n"
+    let linkCheck = @pkg.parsePkgLinkConfig label pkgContent
+    match linkCheck with
+      | @pkg.LinkErr msg -> RunErr msg
+      | @pkg.LinkOk lcfg ->
+        let cliOv = @pkg.CliArtifactOverrides {
+          emitHeader = None,
+          emitJs = if rnIsWasmTarget args.target then Some true else None,
+          emitWit = None,
+          release = args.release
+        }
+        let (okOpts, resOpts, optErr) = @pkg.resolveArtifactOptions lcfg args.target cliOv
+        if not okOpts then
+          RunErr optErr
         else
-          let (rc, outS, errS, execMs) =
-            rnExecuteArtifact args.target artifactPath cfg.nodeBinOverride args.scriptArgs cfg.captureOutput
-          let stats = BuildStatsReport {
-            cacheHit = cacheHit,
-            sha256 = sha,
-            compileMs = compileMs,
-            execMs = execMs,
+          let artifactSalt = @pkg.formatArtifactCacheSalt resOpts
+          let fp = fingerprintDirFiles pkgDir
+          let stem = rnModuleStem (rnExtractModName modContent)
+          let sha = computeCacheKey (CacheKeyInput {
+            targetKind = "pkg_dir",
+            sourceFingerprint = fp,
             target = args.target,
-            artifactPath = artifactPath
-          }
-          let _ = rnEmitStatsIfRequested args.buildStats stats
-          RunOk (RunReport {
-            exitCode = rc,
-            stdout = outS,
-            stderr = errS,
-            stats = stats
+            release = args.release,
+            compilerTag = compilerTag,
+            normalizedPkg = pkgContent,
+            normalizedMod = modContent,
+            artifactSalt = artifactSalt
           })
+          let paths = buildCachePaths cacheRoot sha args.target stem
+          let (okBuild, cacheHit, compileMs, artifactPath, buildErr) =
+            match checkCacheHit paths args.noCache with
+              | CacheHit _ ->
+                (true, true, 0, paths.defaultArtifactPath, "")
+              | CacheMiss _ ->
+                let t0 = @clock.nowMs ()
+                let emptyMap : Map String String = @map.empty ()
+                let _ = materializeDirRecursive pkgDir paths.entryDir false emptyMap ""
+                let _ = if not hasMod then @fs.writeFile paths.modFile modContent else ()
+                let _ = if not hasPkg then @fs.writeFile paths.pkgFile pkgContent else ()
+                rnCompile tkyBin args paths compilerTag t0
+          if not okBuild then
+            RunErr buildErr
+          else
+            let (rc, outS, errS, execMs) =
+              rnExecuteArtifact args.target artifactPath cfg.nodeBinOverride args.scriptArgs cfg.captureOutput
+            let stats = BuildStatsReport {
+              cacheHit = cacheHit,
+              sha256 = sha,
+              compileMs = compileMs,
+              execMs = execMs,
+              target = args.target,
+              artifactPath = artifactPath
+            }
+            let _ = rnEmitStatsIfRequested args.buildStats stats
+            RunOk (RunReport {
+              exitCode = rc,
+              stdout = outS,
+              stderr = errS,
+              stats = stats
+            })
 
 pub fn runTkyxWithConfig : RunnerArgs -> RunConfig -> RunResult ! [IoError] with { Io, Fs, Env, Proc, Clock }
 pub fn runTkyxWithConfig args cfg =
@@ -516,7 +504,7 @@ pub fn runTkyxWithConfig args cfg =
   else
     let cacheRoot =
       if @str.len (@str.trim cfg.cacheRootOverride) > 0 then
-        cfg.cacheRootOverride
+        tcStripTrailingSlash (@str.trim cfg.cacheRootOverride)
       else
         resolveCacheRoot ()
     let tkyBin =
@@ -524,7 +512,7 @@ pub fn runTkyxWithConfig args cfg =
         cfg.tkyBinOverride
       else
         locateTkyBin cfg.selfDir
-    let _ = if cacheRoot == "" || not (@str.startsWith cacheRoot "/") || tcSkipLink cacheRoot then raise (IoError { message = "a private absolute cache directory is required" }) else ()
+    let _ = if cacheRoot == "" || not (@str.startsWith cacheRoot "/") || @str.contains cacheRoot "/./" || @str.endsWith cacheRoot "/." || @str.contains cacheRoot "/../" || @str.endsWith cacheRoot "/.." || tcSkipLink cacheRoot then raise (IoError { message = "a private absolute cache directory is required" }) else ()
     let (modeRc, _, _) = @proc.capture "/bin/sh" [
       "-c", "umask 077 && \"$2\" -p \"$1\" && test ! -L \"$1\" && uid=$(\"$4\" -u) && "
         ++ "owned=$(\"$3\" \"$1\" -prune -type d -user \"$uid\" -perm 700 -print) && test -n \"$owned\"",

@@ -668,6 +668,7 @@ fn emitCatchArmsL c arms i errLocal dst etag doneBlk catchBase mergedRc =
     let _ = if not (isTermL c) then lRcJoinInto mergedRc c.rcState else ()
     let _ = emitBr c doneBlk
     let _ = emitLabel c nxtB
+    let _ = lRcCopyFrom c.rcState catchBase
     emitCatchArmsL c arms (i + 1) errLocal dst etag doneBlk catchBase mergedRc
 
 fn emitCatchStmtL : LlvmFnCtx -> Array @mir.MirStmt -> Int -> Int -> Array @mir.MirCatchArm -> Int -> MutableArray Int -> Unit with { Mut }
@@ -699,12 +700,12 @@ fn emitCatchStmtL c tryBody tryVal errLocal arms dst catchBase =
   let _ = lRcCopyFrom c.rcState mergedRc
   emitLabel c doneBlk
 
-fn formatForeignArgsL : LlvmFnCtx -> Array @mir.MirForeignArg -> Int -> Bool -> Bool -> Int -> MutableBuffer -> MutableArray String -> String with { Mut }
-fn formatForeignArgsL c args i hadAny rawValArg usedGprs buf tempBoxes =
+fn formatForeignArgsL : LlvmFnCtx -> String -> Array @mir.MirForeignArg -> Int -> Bool -> Bool -> Int -> MutableBuffer -> MutableArray String -> String with { Mut }
+fn formatForeignArgsL c csym args i hadAny rawValArg usedGprs buf tempBoxes =
   if i >= @array.len args then @mutableBuffer.toString buf
   else
     let a = listItemL args i
-    if @codegen_llvm_rt.isForeignUnitL a.ty then formatForeignArgsL c args (i + 1) hadAny rawValArg usedGprs buf tempBoxes
+    if @codegen_llvm_rt.isForeignUnitL a.ty then formatForeignArgsL c csym args (i + 1) hadAny rawValArg usedGprs buf tempBoxes
     else
       let _ = if hadAny then wL buf ", " else ()
       let nextGprs =
@@ -719,12 +720,13 @@ fn formatForeignArgsL c args i hadAny rawValArg usedGprs buf tempBoxes =
             let _ = wL buf ("double noundef " ++ loadLocalAsL c a.local @mir.MvF64)
             usedGprs
           | @mir.FString ->
-            let _ = reqRt c.mod "tky_str_cstr"
+            let cstrFn = @codegen_llvm_rt.foreignCstrHelperL csym
+            let _ = reqRt c.mod cstrFn
             let raw = loadLocalAsL c a.local @mir.MvVal
             let _ = if isTempBoxedLocalL c a.local then @mutableArray.push tempBoxes raw else ()
             let v = emitValToCArgSlot c i raw
             let p = freshTmp c
-            let _ = emitInst c (p ++ " = call ptr @tky_str_cstr(" ++ v ++ ")")
+            let _ = emitInst c (p ++ " = call ptr @" ++ cstrFn ++ "(" ++ v ++ ")")
             let _ = wL buf ("ptr noundef " ++ p)
             usedGprs + 1
           | @mir.FSlabInt ->
@@ -761,7 +763,7 @@ fn formatForeignArgsL c args i hadAny rawValArg usedGprs buf tempBoxes =
             else
               let _ = wL buf (emitValToCArgSlot c i raw)
               usedGprs + 2
-      formatForeignArgsL c args (i + 1) true rawValArg nextGprs buf tempBoxes
+      formatForeignArgsL c csym args (i + 1) true rawValArg nextGprs buf tempBoxes
 
 pub fn emitCallForeignStmtL : LlvmFnCtx -> Int -> String -> Array @mir.MirForeignArg -> @mir.ForeignTy -> Unit with { Mut }
 pub fn emitCallForeignStmtL c dst rawSym args ret =
@@ -769,7 +771,7 @@ pub fn emitCallForeignStmtL c dst rawSym args ret =
   let _ = emitInlineBridgeWrapperIfNeededL c.mod csym
   let isInternalRaw = isWasm32Abi c.mod.abi && (csym == "tky_crypto_dispatch" || csym == "tky_compress_dispatch" || csym == "tky_crypto_dispatch_raw" || csym == "tky_compress_dispatch_raw_bytes")
   let tempBoxes = @mutableArray.new ()
-  let argStr = formatForeignArgsL c args 0 false isInternalRaw 0 (@mutableBuffer.new ()) tempBoxes
+  let argStr = formatForeignArgsL c csym args 0 false isInternalRaw 0 (@mutableBuffer.new ()) tempBoxes
   let a = c.mod.abi
   let szTy = abiSizeTy a
   let ft = emitEnterFfiL c
@@ -837,54 +839,58 @@ pub fn emitCallForeignStmtL c dst rawSym args ret =
         storeLocalKindL c dst r @mir.MvVal (lRcMayObj ())
 
 fn findWasmDeclL : Array @mir.MirWasmForeignDecl -> Int -> Int -> Option @mir.MirWasmForeignDecl
-fn findWasmDeclL ds i targetId =
-  if i >= @array.len ds then None
+fn findWasmDeclL ds i targetId = @codegen_llvm_rt.findWasmDeclL ds i targetId
+
+fn emitWasmArgOneL : LlvmFnCtx -> @mir.MirForeignArg -> MutableBuffer -> Bool with { Mut }
+fn emitWasmArgOneL c a buf =
+  let (tyS, mvTy, rcK) = @codegen_llvm_rt.wasmRetSpecL a.ty
+  if rcK <= 0 then false
   else
-    let d = listItemL ds i
-    if d.id == targetId then Some d else findWasmDeclL ds (i + 1) targetId
+    let _ = wL buf (tyS ++ (if tyS == "i1" then " " else " noundef ") ++ loadLocalAsL c a.local mvTy)
+    true
+
+fn fmtWasmArgsL : LlvmFnCtx -> Array @mir.MirForeignArg -> Int -> Bool -> MutableBuffer -> Bool with { Mut }
+fn fmtWasmArgsL c args i had buf =
+  if i >= @array.len args then true
+  else
+    let a = listItemL args i
+    if @codegen_llvm_rt.isForeignUnitL a.ty then fmtWasmArgsL c args (i + 1) had buf
+    else
+      let _ = if had then wL buf ", " else ()
+      if emitWasmArgOneL c a buf then fmtWasmArgsL c args (i + 1) true buf else false
+
+fn emitWasmTrapL : LlvmFnCtx -> Unit with { Mut }
+fn emitWasmTrapL c =
+  let _ = reqIntrinsic c.mod "llvm.trap" "declare void @llvm.trap() cold noreturn nounwind"
+  let _ = @codegen_llvm_rt.emitTrapAbortIrL (fnSinkL c)
+  @ref.set c.terminated 1
 
 fn emitCallForeignWasmL : LlvmFnCtx -> Int -> Int -> Array @mir.MirForeignArg -> @mir.ForeignTy -> Unit with { Mut }
 fn emitCallForeignWasmL c dst declId args ret =
-  if isWasm32Abi c.mod.abi then
+  if not (isWasm32Abi c.mod.abi) then
+    let _ = reqRt c.mod "tky_todo_panic"
+    let _ = emitInst c ("call void @tky_todo_panic(" ++ emitValToCArgSlot c 0 "zeroinitializer" ++ ") cold noreturn")
+    emitTerm c "unreachable"
+  else
     let needsCtx =
       match findWasmDeclL c.mod.wasmDecls 0 declId with
         | Some d -> d.needsCtx
         | None -> false
     let buf = @mutableBuffer.new ()
     let _ = if needsCtx then wL buf "ptr noundef %ctx" else ()
-    let tempBoxes = @mutableArray.new ()
-    let argStr = formatForeignArgsL c args 0 needsCtx false (if needsCtx then 1 else 0) buf tempBoxes
-    let sym = "@__tky_wasm_import_" ++ @int.toString declId
-    match ret with
-      | @mir.FUnit ->
+    if not (fmtWasmArgsL c args 0 needsCtx buf) then emitWasmTrapL c
+    else
+      let argStr = @mutableBuffer.toString buf
+      let sym = "@__tky_wasm_import_" ++ @int.toString declId
+      let (rtTy, mvTy, rcK) = @codegen_llvm_rt.wasmRetSpecL ret
+      if rcK < 0 then emitWasmTrapL c
+      else if rtTy == "void" then
         let _ = emitInst c ("call void " ++ sym ++ "(" ++ argStr ++ ")")
-        let _ = releaseTempBoxesL c tempBoxes 0
         storeLocalTypedL c dst "0" @mir.MvUnit
-      | @mir.FInt ->
+      else
         let r = freshTmp c
-        let _ = emitInst c (r ++ " = call i64 " ++ sym ++ "(" ++ argStr ++ ")")
-        let _ = releaseTempBoxesL c tempBoxes 0
-        storeLocalTypedL c dst r @mir.MvInt
-      | @mir.FBool ->
-        let r = freshTmp c
-        let _ = emitInst c (r ++ " = call i1 " ++ sym ++ "(" ++ argStr ++ ")")
-        let _ = releaseTempBoxesL c tempBoxes 0
-        storeLocalTypedL c dst r @mir.MvBool
-      | @mir.FF64 ->
-        let r = freshTmp c
-        let _ = emitInst c (r ++ " = call double " ++ sym ++ "(" ++ argStr ++ ")")
-        let _ = releaseTempBoxesL c tempBoxes 0
-        storeLocalTypedL c dst r @mir.MvF64
-      | _ ->
-        let r = freshTmp c
-        let _ = emitInst c (r ++ " = call ptr " ++ sym ++ "(" ++ argStr ++ ")")
-        let _ = releaseTempBoxesL c tempBoxes 0
-        storeLocalTypedL c dst r @mir.MvObj
-  else
-    let _ = reqRt c.mod "tky_todo_panic"
-    let zv = emitValToCArgSlot c 0 "zeroinitializer"
-    let _ = emitInst c ("call void @tky_todo_panic(" ++ zv ++ ") cold noreturn")
-    emitTerm c "unreachable"
+        let _ = emitInst c (r ++ " = call " ++ rtTy ++ " " ++ sym ++ "(" ++ argStr ++ ")")
+        storeLocalKindL c dst r mvTy rcK
 
 pub fn emitCallDirectL : LlvmFnCtx -> Int -> String -> Array Int -> String -> Bool -> Unit with { Mut }
 pub fn emitCallDirectL c dst sym args envVar skipCancel =
@@ -897,7 +903,7 @@ pub fn emitCallDirectL c dst sym args envVar skipCancel =
     let tmpFlatKeys = @mutableArray.new ()
     let _ = if fm.needsCtx then wL argBuf "ptr noundef %ctx" else ()
     let _ = formatFastCallArgsTrackOwn0L c sym args fm.paramTys 0 fm.needsCtx argBuf tmpBoxes tmpFlats tmpFlatKeys
-    let target = "@" ++ sym ++ "_fast(" ++ @mutableBuffer.toString argBuf ++ ")"
+    let target = "@" ++ checkedLlvmSym sym ++ ".fast(" ++ @mutableBuffer.toString argBuf ++ ")"
     let doCancel = fm.needsCtx && not skipCancel
     if fm.fallible then
       let res = freshTmp c
@@ -995,12 +1001,7 @@ fn emitStripMinedLoopL c idxL startL endL step chunk body =
   let sp = freshTmp c
   let _ = emitInst c (sp ++ " = call fastcc i32 @__tky_safepoint_inline(ptr noundef %ctx)")
   let _ = emitCheckStatusOnlyL c sp
-  let seRaw = freshTmp c
-  let seGt = freshTmp c
-  let se = freshTmp c
-  let _ = emitInst c (seRaw ++ " = add i64 " ++ si ++ ", " ++ @int.toString safeChunk)
-  let _ = emitInst c (seGt ++ " = icmp sgt i64 " ++ seRaw ++ ", " ++ endV)
-  let _ = emitInst c (se ++ " = select i1 " ++ seGt ++ ", i64 " ++ endV ++ ", i64 " ++ seRaw)
+  let se = @codegen_llvm_rt.emitStripMinedBoundIrL (fnSinkL c) si endV safeChunk
   let _ = storeLocalTypedL c idxL si @mir.MvInt
   let _ = emitBr c innerHdr
   let _ = emitLabel c innerHdr
@@ -1011,13 +1012,11 @@ fn emitStripMinedLoopL c idxL startL endL step chunk body =
   let _ = emitLabel c innerBody
   let _ = emitStmtsL c body 0 (@array.len body)
   let nextI0 = loadLocalAsL c idxL @mir.MvInt
-  let nextI = freshTmp c
-  let _ = emitInst c (nextI ++ " = add i64 " ++ nextI0 ++ ", " ++ @int.toString safeStep)
+  let nextI = @codegen_llvm_rt.emitStripMinedCheckedAddIrL (fnSinkL c) nextI0 safeStep outerNext
   let _ = storeLocalTypedL c idxL nextI @mir.MvInt
   let _ = emitBr c innerHdr
   let _ = emitLabel c outerNext
-  let nextSi = freshTmp c
-  let _ = emitInst c (nextSi ++ " = add i64 " ++ si ++ ", " ++ @int.toString safeChunk)
+  let nextSi = @codegen_llvm_rt.emitStripMinedCheckedAddIrL (fnSinkL c) si safeChunk doneB
   let _ = emitInst c ("store i64 " ++ nextSi ++ ", ptr " ++ siSlot ++ ", align 8")
   let _ = emitBr c outerHdr
   emitLabel c doneB
@@ -1102,10 +1101,8 @@ pub fn emitStmtL c stmt =
                   lRcSet c.rcState dst (if elide then lRcNonObj () else lRcMayObj ())
                 else storeLocalKindL c dst (if elide || own0 then pv else emitRetainExprL c pv pty) pty (if elide then lRcNonObj () else lValTyRcKind pty)
             else if c.isClosure then
-              let gp = freshTmp c
-              let v = freshTmp c
-              let _ = emitInst c (gp ++ " = getelementptr inbounds [2 x i64], ptr %argv, i64 " ++ @int.toString idx)
-              let _ = emitInst c (v ++ " = load [2 x i64], ptr " ++ gp ++ ", align 8")
+              let _ = reqIntrinsic c.mod "llvm.trap" "declare void @llvm.trap() cold noreturn nounwind"
+              let v = @codegen_llvm_rt.emitClosureArgvLoadIrL (fnSinkL c) idx
               let elide = @mir_facts.isElidedRcLocal c.escMeta dst
               storeLocalKindL c dst (if elide then v else emitRetainExprL c v @mir.MvVal) @mir.MvVal (if elide then lRcNonObj () else lRcMayObj ())
             else
@@ -1349,7 +1346,7 @@ pub fn emitStmtL c stmt =
           let (coroCreate, flags) =
             if c.mod.coroEnabled then
               if @mutableMap.has c.mod.coroPlan.analysis.canSuspendClosures sym then
-                (sym ++ "_coro_create", 0)
+                (sym ++ ".coro_create", 0)
               else
                 ("", 2)
             else ("", 0)
@@ -1960,6 +1957,11 @@ pub fn emitClosureFnL m fastFns cf =
   let _ = emitInst c ("store [2 x i64] zeroinitializer, ptr " ++ c.retSlot ++ ", align 8")
   let _ = emitInst c ("store i32 0, ptr " ++ c.retStatusSlot ++ ", align 4")
   let _ = emitBoxedSelectiveInitL c 0 cf.localsCount
+  let _ =
+    if cf.paramCount > 0 then
+      let _ = reqIntrinsic c.mod "llvm.trap" "declare void @llvm.trap() cold noreturn nounwind"
+      @codegen_llvm_rt.emitClosureArityTrapIrL (fnSinkL c) cf.paramCount
+    else ()
   let _ = emitStmtsL c cf.body 0 (@array.len cf.body)
   let _ =
     if not (isTermL c) then

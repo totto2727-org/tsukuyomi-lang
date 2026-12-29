@@ -110,7 +110,7 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
   let t0 = @clock.nowMs ()
   let profOn = @cache.isPhaseProfileEnabled ()
   let dir = bOpts.dir
-  let buildDir = resolveBuildDir g dir
+  let buildDir = resolveSafeBuildDir g dir
   let effTarget = bOpts.target
   let _ = validateManifestTargetIfPresent dir effTarget
   let isWasmTgt = isWasmCompileTarget effTarget
@@ -162,6 +162,7 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
   let extraTool = ""
   let rtStatsSalt = (if bOpts.release then "rt_stats=0|req_mode=release-proven" else "rt_stats=1|req_mode=dev-guarded") ++ sanitizeCacheSuffix bOpts.sanitize
   let baseCompilerId = @cache.computeCompilerIdWithCacheOs dir "" rtLib extraTool cacheTarget memoDir
+  let skipCache = skipCache || @str.len baseCompilerId == 0
   let artSalt = @pkg.formatArtifactCacheSalt artOpts ++ "|" ++ rtStatsSalt ++ (if isWasm then (if artOpts.emitJs || forceEmitJs then "|jspi=effect-v4" else "|js=off") else "")
   let webSalt =
     if effTarget == "web" then "|rolldown=" ++ @env.getOr "TKY_ROLLDOWN" "rolldown" ++ "|effect=" ++ @env.getOr "TKY_EFFECT_ENTRY" "effect"
@@ -173,7 +174,7 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
       && @array.len nativeExtras == 0 && not (anyPkgHasLinkFlags graph.packages 0)
       && @pkg.checkWorkspaceBridgeFreeCached discoverCacheDir graph.packages
   let inputs =
-    if isWasm then @cli_driver_foreign.NativeInputs { extras = [], layout = "", ts = "", linkSalt = "" }
+    if isWasm then @cli_driver_foreign.nativeInputs true dir effTarget memoDir graph fileContents
     else if bridgeFree then
       @cli_driver_foreign.NativeInputs { extras = [], layout = "", ts = "", linkSalt = @cache.hashString (effTarget ++ "|||" ++ @env.getOr "TKY_SWIFT_LIB_DIR" "") }
     else @cli_driver_foreign.nativeInputs isWasm dir effTarget memoDir graph fileContents
@@ -241,9 +242,9 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
     (primaryDefault, secondaryDefault, stats, timings)
   else
     let plan = @cache.planBuildCacheWithLinkInputsAsync dir pkgMarkerDir memoDir graph cacheTarget normTriple cacheBackend artOpts.emitHeader compilerId outKey linkSalt expectedOutputs skipCache fileContents
-    let _ = if skipCache then @cache.invalidateBuildOutput plan else ()
+    let _ = if skipCache then @cache.invalidateBuildOutputWithCacheOs plan else ()
     let tCache1 = @clock.nowMs ()
-    if plan.fullHit && mayReuseBuild bOpts.noCache bOpts.release then
+    if (not skipCache) && plan.fullHit && mayReuseBuild bOpts.noCache bOpts.release then
       let totalMs = @clock.nowMs () - t0
       let _ = @cache.emitPhaseProfile "build" (@cache.PhaseProfile {
         enabled = profOn,
@@ -279,14 +280,14 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
           let gPkgs = graph.packages
           let byPathSnap = @mutableMap.toMap graph.byPath
           let fcSnap = @mutableMap.toMap fileContents
-          tryBuildLlvmIncremental inputs enableAppKit gModName gRootDir gPkgs byPathSnap plan dir buildDir bOpts.outPath globalV1 artOpts forceEmitJs bOpts.llvmIrFormat bOpts.release bOpts.noLto bOpts.noCache g.quiet normTriple isCross rtLib fcSnap bOpts.sanitize
+          tryBuildLlvmIncremental inputs enableAppKit gModName gRootDir gPkgs byPathSnap plan dir buildDir bOpts.outPath globalV1 artOpts forceEmitJs bOpts.llvmIrFormat bOpts.release bOpts.noLto skipCache g.quiet normTriple isCross rtLib fcSnap bOpts.sanitize
         else
           (false, "", "", [], @cache.emptyBuildTimings (), @cache.emptyPhaseProfile profOn)
       if incOk then
         let tCommit0 = @clock.nowMs ()
         let _ =
-          if not bOpts.noCache then
-            let _ = @cache.commitBuildCache dir plan cacheTarget cacheBackend compilerId iOutputs
+          if not skipCache then
+            let _ = @cache.commitBuildCacheWithCacheOs dir plan cacheTarget cacheBackend compilerId iOutputs
             let _ = @cache.maybeAutoPruneCache globalV1 (@cache.resolveCacheMaxMb () * 1048576) 300 600
             ()
           else ()
@@ -301,7 +302,7 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
           packagesTotal = iprof.packagesTotal, packagesCached = iprof.packagesCached,
           packagesCompiled = iprof.packagesCompiled, packagesCutoff = iprof.packagesCutoff
         })
-        let stats = makeBuildStats plan globalV1 bOpts.noCache false false totalMs wantMeasure
+        let stats = makeBuildStats plan globalV1 skipCache false false totalMs wantMeasure
         let timings = @cache.BuildTimings {
           discoverCacheMs = tCache1 - t0, frontendMs = ipt.frontendMs, mirOptMs = ipt.mirOptMs,
           codegenEmitMs = ipt.codegenEmitMs, linkMs = ipt.linkMs,
@@ -313,7 +314,7 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
         let (primOut, secOut, outputs, pt) = buildLlvmSingle inputs graph dir buildDir bOpts.outPath globalV1 artOpts forceEmitJs bOpts.emitGo bOpts.emitShared enableAppKit bOpts.emitLlvm bOpts.llvmIrFormat bOpts.release bOpts.noLto g.quiet normTriple isCross rtLib bOpts.sanitize
         let _ =
           if not skipCache then
-            let _ = @cache.commitBuildCache dir plan cacheTarget cacheBackend compilerId outputs
+            let _ = @cache.commitBuildCacheWithCacheOs dir plan cacheTarget cacheBackend compilerId outputs
             let _ = @cache.maybeAutoPruneCache globalV1 (@cache.resolveCacheMaxMb () * 1048576) 300 600
             ()
           else ()
@@ -406,12 +407,25 @@ pub fn execRun g rOpts =
     else ()
   )
 
-fn copyExecBinary : Int -> String -> String -> Unit ! [IoError] with { Fs, Proc }
+fn copyExecBinary : Int -> String -> String -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
 fn copyExecBinary mask src dst =
-  let _ = @fs.mkdirAll (@cli_driver_util.dirNamePath dst)
-  let (rc, _, err) = @proc.capture "cp" [src, dst]
-  if rc != 0 then raise (IoError { message = "failed copying binary " ++ src ++ " -> " ++ dst ++ ": " ++ err })
+  let _ = @cli_driver_util.requireLinkFree "copy source" src
+  let _ = @cli_driver_util.requireLinkFree "copy destination" dst
+  let parent = @cli_driver_util.dirNamePath dst
+  let _ = if @str.len parent > 0 then @cli_driver_util.requireLinkFree "copy destination directory" parent else ()
+  let _ = if @str.len parent > 0 then @fs.mkdirAll parent else ()
+  let meta = @fs.stat dst
+  let srcMeta = @fs.lstat src
+  if @array.len srcMeta < 2 || @array.at srcMeta 1 != 1 then
+    raise (IoError { message = "copy source must be a regular non-symlink file: " ++ src })
   else
-    let meta = @fs.stat dst
-    if @array.len meta < 8 || @array.at meta 0 == 0 then raise (IoError { message = "cannot stat " ++ dst })
-    else @fs.chmod dst (executableMode mask (@array.at meta 7))
+    let tmp = @cache.uniqueTmpPath dst
+    let buf = @cli_driver_util.readBytesAsBuffer src
+    let _ = @fs.writeBuffer tmp buf
+    let tmpMeta = @fs.stat tmp
+    let mode = if @array.len tmpMeta >= 8 && @array.at tmpMeta 0 != 0 then executableMode mask (@array.at tmpMeta 7) else (if @array.len meta >= 8 && @array.at meta 0 != 0 then executableMode mask (@array.at meta 7) else 493)
+    let _ = @fs.chmod tmp mode
+    if @cache.atomicRename tmp dst then ()
+    else
+      let _ = @cache.unlinkFile tmp
+      raise (IoError { message = "failed atomically publishing binary " ++ dst })

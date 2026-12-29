@@ -395,6 +395,77 @@ fn dsSecurityHeaders ctype allowWasm =
     ("X-Content-Type-Options", "nosniff")
   ]
 
+fn dsPathKind : String -> Int with { Fs }
+fn dsPathKind path =
+  @array.getOr (@fs.lstat path) 1 0
+
+fn dsDirAlias : String -> Bool with { Fs }
+fn dsDirAlias path =
+  if path != "/tmp" && path != "/var" then false
+  else
+    let target = @fs.readlink path |> catch | IoError { message = _ } -> ""
+    target == "private" ++ path || target == "/private" ++ path
+
+fn dsSafeComponents : String -> Bool with { Fs }
+fn dsSafeComponents path =
+  if @str.len path == 0 || dsHasNullByte path 0 (@str.len path) then false
+  else
+    let parts = @str.split path "/"
+    if @array.len parts > 128 then false
+    else
+      let (_, ok) = @array.fold (\state part ->
+        let (base, valid) = state
+        let full = base ++ part
+        if not valid then (full ++ "/", false)
+        else if part == ".." then (full ++ "/", false)
+        else if @str.len part == 0 then (full ++ "/", true)
+        else
+          let isLink = dsPathKind full == 3
+          (full ++ "/", not isLink || dsDirAlias full)) ("", true) parts
+      ok
+
+fn dsLowerAsciiLoop : String -> Int -> Int -> MutableBuffer -> String with { Mut }
+fn dsLowerAsciiLoop s i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let b = @str.byteAtOr s i (-1)
+    let _ = @mutableBuffer.pushByte buf (if b >= 65 && b <= 90 then b + 32 else b)
+    dsLowerAsciiLoop s (i + 1) n buf
+
+fn dsLowerAscii : String -> String
+fn dsLowerAscii s =
+  @mut.withLocalMut (\() ->
+    let n = @str.len s
+    dsLowerAsciiLoop s 0 n (@mutableBuffer.withCapacity n))
+
+fn dsValidPortSuffix : String -> Int -> Int -> Bool
+fn dsValidPortSuffix s i n =
+  if i >= n then false
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b < 48 || b > 57 then false
+    else if i + 1 == n then true
+    else dsValidPortSuffix s (i + 1) n
+
+pub fn validatePreviewHost : String -> Bool
+pub fn validatePreviewHost rawHost =
+  let h = dsLowerAscii (@str.trim rawHost)
+  if h == "localhost" || h == "127.0.0.1" || h == "[::1]" then true
+  else if @str.startsWith h "localhost:" then dsValidPortSuffix h 10 (@str.len h)
+  else if @str.startsWith h "127.0.0.1:" then dsValidPortSuffix h 10 (@str.len h)
+  else if @str.startsWith h "[::1]:" then dsValidPortSuffix h 6 (@str.len h)
+  else false
+
+fn dsExtractHostHeader : Array String -> Int -> Option String
+fn dsExtractHostHeader lines i =
+  if i < 0 || i >= @array.len lines then None
+  else
+    let line = @str.trim (@array.at lines i)
+    let low = dsLowerAscii line
+    if @str.startsWith low "host:" then
+      Some (@str.trim (@str.sliceClamped line 5 (@str.len line)))
+    else dsExtractHostHeader lines (i + 1)
+
 pub fn serveStaticFileWithCsp : String -> String -> Bool -> HttpStaticResponse ! [IoError] with { Fs }
 pub fn serveStaticFileWithCsp docDir reqPath allowWasm =
   match resolveStaticDocPath docDir reqPath with
@@ -408,7 +479,15 @@ pub fn serveStaticFileWithCsp docDir reqPath allowWasm =
       }
     | Ok resolved ->
       let fullPath = if @fs.exists resolved then resolved else resolved ++ ".html"
-      if @fs.exists fullPath && not (@fs.isDir fullPath) then
+      if not (dsSafeComponents docDir) || not (dsSafeComponents fullPath) || dsPathKind fullPath == 3 then
+        HttpStaticResponse {
+          statusCode = 403,
+          statusText = "Forbidden",
+          contentType = "text/plain; charset=utf-8",
+          headers = dsSecurityHeaders "text/plain; charset=utf-8" allowWasm,
+          body = "forbidden"
+        }
+      else if dsPathKind fullPath == 1 then
         let ctype = dsMimeType fullPath
         HttpStaticResponse {
           statusCode = 200,
@@ -439,26 +518,44 @@ fn dsHeader text pair =
   let (name, value) = pair
   text ++ name ++ ": " ++ value ++ "\r\n"
 
+pub fn servePreviewRequestWithHostAndCsp : String -> String -> String -> Bool -> String with { Fs }
+pub fn servePreviewRequestWithHostAndCsp docDir requestLine hostHeader allowWasm =
+  if not (validatePreviewHost hostHeader) then
+    dsStatusResponse "403 Forbidden"
+  else
+    let fields = @str.split requestLine " "
+    let method = @array.getOr fields 0 ""
+    let target = @array.getOr fields 1 ""
+    let version = @array.getOr fields 2 ""
+    if @array.len fields != 3 || not (@str.startsWith target "/") || (version != "HTTP/1.1" && version != "HTTP/1.0") then
+      dsStatusResponse "400 Bad Request"
+    else if method != "GET" && method != "HEAD" then
+      dsStatusResponse "405 Method Not Allowed\r\nAllow: GET, HEAD"
+    else
+      (
+        let response = serveStaticFileWithCsp docDir target allowWasm
+        let status = "HTTP/1.1 " ++ @int.toString response.statusCode ++ " " ++ response.statusText ++ "\r\n"
+        let headers = @array.fold dsHeader status response.headers
+        headers ++ "Content-Length: " ++ @int.toString (@str.len response.body) ++ "\r\nConnection: close\r\n\r\n" ++
+          (if method == "HEAD" then "" else response.body)
+      ) |> catch
+        | IoError { message = _ } -> dsStatusResponse "500 Internal Server Error"
+
 -- One request per connection. A HEAD response advertises the GET byte count.
 pub fn servePreviewRequestWithCsp : String -> String -> Bool -> String with { Fs }
 pub fn servePreviewRequestWithCsp docDir requestLine allowWasm =
-  let fields = @str.split requestLine " "
-  let method = @array.getOr fields 0 ""
-  let target = @array.getOr fields 1 ""
-  let version = @array.getOr fields 2 ""
-  if @array.len fields != 3 || not (@str.startsWith target "/") || (version != "HTTP/1.1" && version != "HTTP/1.0") then
-    dsStatusResponse "400 Bad Request"
-  else if method != "GET" && method != "HEAD" then
-    dsStatusResponse "405 Method Not Allowed\r\nAllow: GET, HEAD"
+  let rawLines = @str.split requestLine "\n"
+  let firstLine = @str.trim (@array.getOr rawLines 0 "")
+  let hostCheck =
+    if @array.len rawLines > 1 then
+      match dsExtractHostHeader rawLines 1 with
+        | Some h -> validatePreviewHost h
+        | None -> true
+    else true
+  if not hostCheck then
+    dsStatusResponse "403 Forbidden"
   else
-    (
-      let response = serveStaticFileWithCsp docDir target allowWasm
-      let status = "HTTP/1.1 " ++ @int.toString response.statusCode ++ " " ++ response.statusText ++ "\r\n"
-      let headers = @array.fold dsHeader status response.headers
-      headers ++ "Content-Length: " ++ @int.toString (@str.len response.body) ++ "\r\nConnection: close\r\n\r\n" ++
-        (if method == "HEAD" then "" else response.body)
-    ) |> catch
-      | IoError { message = _ } -> dsStatusResponse "500 Internal Server Error"
+    servePreviewRequestWithHostAndCsp docDir firstLine "localhost" allowWasm
 
 pub fn servePreviewRequest : String -> String -> String with { Fs }
 pub fn servePreviewRequest docDir requestLine =

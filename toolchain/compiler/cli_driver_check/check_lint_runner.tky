@@ -85,9 +85,25 @@ fn pluginDiagToCheckDiag file d =
     fix = fixOpt
   }
 
-fn appendPluginDiags : String -> Array @wasm_runner.PluginDiag -> Int -> Int -> MutableArray @check_lint.CheckDiag -> Unit with { Mut }
+fn diagByteLen : @check_lint.CheckDiag -> Int
+fn diagByteLen d =
+  @str.len d.file + @str.len d.code + @str.len d.message
+
+fn checkDiagCapLoop : Array @check_lint.CheckDiag -> Int -> Int -> Int -> Result (Int, Int) String
+fn checkDiagCapLoop ds i count bytes =
+  if i < 0 || i >= @array.len ds then Ok (count, bytes)
+  else
+    let nextCount = count + 1
+    let nextBytes = bytes + diagByteLen (@array.at ds i)
+    if nextCount > 2048 || nextBytes > 1048576 then
+      Err "plugin diagnostic output exceeded safety limit (2048 items or 1 MiB)"
+    else checkDiagCapLoop ds (i + 1) nextCount nextBytes
+
+fn appendPluginDiags : String -> Array @wasm_runner.PluginDiag -> Int -> Int -> MutableArray @check_lint.CheckDiag -> Result Unit String with { Mut }
 fn appendPluginDiags file ds i n out =
-  if i < 0 || i >= n || i >= @array.len ds then ()
+  if i < 0 || i >= n || i >= @array.len ds then Ok ()
+  else if @mutableArray.len out >= 2048 then
+    Err "plugin diagnostic output exceeded safety limit (2048 items)"
   else
     let _ = @mutableArray.push out (pluginDiagToCheckDiag file (@array.at ds i))
     appendPluginDiags file ds (i + 1) n out
@@ -148,8 +164,12 @@ fn evalPluginsForFile sessions i n input out =
         if res.liveAllocations != 0 then
           Err ("check plugin leaked Perceus RC allocations: " ++ @int.toString res.liveAllocations)
         else
-          let _ = appendPluginDiags input.file res.diagnostics 0 (@array.len res.diagnostics) out
-          evalPluginsForFile sessions (i + 1) n input out
+          match appendPluginDiags input.file res.diagnostics 0 (@array.len res.diagnostics) out with
+            | Err msg -> Err msg
+            | Ok _ ->
+              match checkDiagCapLoop (@mutableArray.toArray out) 0 0 0 with
+                | Err msg -> Err msg
+                | Ok _ -> evalPluginsForFile sessions (i + 1) n input out
 
 fn buildPluginInputForFile : String -> String -> Array String -> @wasm_runner.CheckPluginInput with { Mut }
 fn buildPluginInputForFile file src imports =
@@ -259,7 +279,9 @@ fn checkPkgFloatLintFiles files i n exprTys out =
         let src = @fs.readFile fp
         let lines = @str.split src "\n"
         let ds = @check_lint.lintFloatComparisonsTyped fp src lines exprTys
-        appendDiags ds 0 (@array.len ds) out
+        let _ = appendDiags ds 0 (@array.len ds) out
+        let uds = @check_lint.lintUnsafeApiTyped fp src lines exprTys
+        appendDiags uds 0 (@array.len uds) out
       else ()
     checkPkgFloatLintFiles files (i + 1) n exprTys out
 
@@ -320,7 +342,9 @@ fn lintFloatFilesFromMap sources files i n exprTys out =
       if @str.len src > 0 then
         let lines = @str.split src "\n"
         let ds = @check_lint.lintFloatComparisonsTyped fp src lines exprTys
-        appendDiags ds 0 (@array.len ds) out
+        let _ = appendDiags ds 0 (@array.len ds) out
+        let uds = @check_lint.lintUnsafeApiTyped fp src lines exprTys
+        appendDiags uds 0 (@array.len uds) out
       else ()
     lintFloatFilesFromMap sources files (i + 1) n exprTys out
 
@@ -588,7 +612,12 @@ fn checkFilesLoop files sourcesMap extraFixesByFile i n sessions noFmt noLint do
           else
             (diags0, fixedCount)
         let _ = appendDiags finalDiags 0 (@array.len finalDiags) allDiags
-        checkFilesLoop files sourcesMap extraFixesByFile (i + 1) n sessions noFmt noLint doFix allDiags fixedPreludeFiles nextFixed
+        if @array.len sessions > 0 then
+          match checkDiagCapLoop (@mutableArray.toArray allDiags) 0 0 0 with
+            | Err msg -> Err msg
+            | Ok _ -> checkFilesLoop files sourcesMap extraFixesByFile (i + 1) n sessions noFmt noLint doFix allDiags fixedPreludeFiles nextFixed
+        else
+          checkFilesLoop files sourcesMap extraFixesByFile (i + 1) n sessions noFmt noLint doFix allDiags fixedPreludeFiles nextFixed
 
 fn checkFilesWithSessions :
   Array (String, Array (String, String)) -> Map String String -> Map String (Array @check_lint.CheckDiag) -> Int -> Int ->
@@ -622,7 +651,10 @@ fn buildFileChunksLoop pos n chunkSize out =
 
 fn mergeChecks : Array (Result (Array @check_lint.CheckDiag, Int) String) -> Int -> MutableArray @check_lint.CheckDiag -> Int -> Result (Array @check_lint.CheckDiag, Int) String with { Mut }
 fn mergeChecks parts i out fixed =
-  if i < 0 || i >= @array.len parts then Ok (@mutableArray.toArray out, fixed)
+  if i < 0 || i >= @array.len parts then
+    match checkDiagCapLoop (@mutableArray.toArray out) 0 0 0 with
+      | Err msg -> Err msg
+      | Ok _ -> Ok (@mutableArray.toArray out, fixed)
   else
     match @array.at parts i with
       | Err msg -> Err msg
@@ -642,10 +674,17 @@ pub fn checkFilesWithSourcesAndFixes files sourcesMap extraFixesByFile preps noF
   if fix || n < 4 || jobs <= 1 then
     checkFilesWithSessions files sourcesMap extraFixesByFile 0 n preps noFmt noLint fix out fixedPreludeFiles
   else
-    let chunkCount =
+    let rawChunkCount =
       if jobs < n then (if jobs > 0 then jobs else 1)
       else if n > 0 then n
       else 1
+    let nPreps = @array.len preps
+    let maxByPreps =
+      if nPreps > 0 then
+        let m = 16 / nPreps
+        if m < 1 then 1 else m
+      else rawChunkCount
+    let chunkCount = if rawChunkCount > maxByPreps then maxByPreps else rawChunkCount
     let chunkSize = if chunkCount > 0 then (n + chunkCount - 1) / chunkCount else n
     let chunks = buildFileChunksLoop 0 n chunkSize (@mutableArray.new ())
     let checkChunk = \pair ->

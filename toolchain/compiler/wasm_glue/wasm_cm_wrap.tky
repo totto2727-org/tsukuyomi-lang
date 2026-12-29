@@ -92,10 +92,16 @@ fn appendWitFilesLoop files i out =
   if i < 0 || i >= @array.len files then ()
   else
     let p = @array.at files i
+    let st = @fs.lstat p
     let _ =
-      if @fs.exists p then
-        let _ = @mutableBuffer.pushStr out (@fs.readFile p)
-        @mutableBuffer.pushByte out 10
+      if @array.len st >= 3 && @array.at st 0 != 0 then
+        if @array.at st 1 != 1 then
+          raise (IoError { message = "[TKY-WIT-PLUG-001] wit_plug .wit file is not a regular non-symlink file: " ++ p })
+        else if @array.at st 2 < 0 || @array.at st 2 > 4194304 then
+          raise (IoError { message = "[TKY-WIT-PLUG-001] wit_plug .wit file exceeds 4 MiB limit: " ++ p })
+        else
+          let _ = @mutableBuffer.pushStr out (@fs.readFile p)
+          @mutableBuffer.pushByte out 10
       else ()
     appendWitFilesLoop files (i + 1) out
 
@@ -113,12 +119,25 @@ pub fn wrapCoreLibraryComponent coreWasmPath outCompPath =
     raise (IoError { message = "atomic rename failed for " ++ outCompPath })
   else ()
 
+pub fn resolveTrustedRolldownConfig : String -> String ! [IoError] with { Fs }
+pub fn resolveTrustedRolldownConfig rawRoot =
+  let root = @str.trim rawRoot
+  if @str.len root == 0 || not (@str.startsWith root "/") then
+    raise (IoError { message = "TKY_REPO_ROOT must be set to an absolute toolchain path for web bundling." })
+  else
+    let cfgPath = @cli_driver_util.joinPath root "scripts/rolldown.config.mjs"
+    let cfgSt = @fs.lstat cfgPath
+    if @array.len cfgSt < 2 || @array.at cfgSt 0 == 0 || @array.at cfgSt 1 != 1 then
+      raise (IoError { message = "Rolldown config is missing or not a regular non-symlink file: " ++ cfgPath })
+    else
+      cfgPath
+
 pub fn bundleWebModule : String -> Unit ! [IoError] with { Fs, Env, Proc, @cache.CacheOs }
 pub fn bundleWebModule path =
   let binary = @env.getOr "TKY_ROLLDOWN" "rolldown"
-  let root = @env.getOr "TKY_REPO_ROOT" ""
+  let cfgPath = resolveTrustedRolldownConfig (@env.getOr "TKY_REPO_ROOT" "")
   let tmp = @cache.uniqueTmpPath path
-  let args = ["--config=" ++ @cli_driver_util.joinPath root "scripts/rolldown.config.mjs", "--input=" ++ path, "--file=" ++ tmp, "--platform=browser", "--format=esm", "--minify", "--no-codeSplitting"]
+  let args = ["--config=" ++ cfgPath, "--input=" ++ path, "--file=" ++ tmp, "--platform=browser", "--format=esm", "--minify", "--no-codeSplitting"]
   let rc = @proc.run binary args
   if rc == 0 && @cache.atomicRename tmp path then ()
   else
@@ -226,6 +245,14 @@ pub fn collectWitFullPaths entries i out =
     let _ = if @str.len e.witFull > 0 then @mutableArray.push out e.witFull else ()
     collectWitFullPaths entries (i + 1) out
 
+fn hasPathTraversalSeg : String -> Array String -> Int -> Bool
+fn hasPathTraversalSeg _s parts i =
+  if i < 0 || i >= @array.len parts then false
+  else
+    let seg = @array.at parts i
+    if seg == ".." || seg == "" then true
+    else hasPathTraversalSeg _s parts (i + 1)
+
 pub fn loadParsedWitPackages :
   Array ResolvedWitPlug -> Int -> MutableMap String Int -> MutableArray @wasm_cm.ParsedWitPkg ->
   MutableMap String (Array String) -> Unit ! [IoError] with { Fs, Mut }
@@ -237,8 +264,17 @@ pub fn loadParsedWitPackages entries i seenWits outPkgs ifaceMap =
       if @str.len e.witFull == 0 || @mutableMap.has seenWits e.witFull then ()
       else
         let _ = @mutableMap.set seenWits e.witFull 1
-        if not (@fs.exists e.witFull) then
-          raise (IoError { message = "[TKY-WIT-PLUG-001] missing wit_plug .wit file: " ++ e.witFull })
+        let _ =
+          if @str.len e.spec.witPath == 0 || @str.startsWith e.spec.witPath "/" || hasPathTraversalSeg e.spec.witPath (@str.split e.spec.witPath "/") 0 then
+            raise (IoError { message = "[TKY-WIT-PLUG-001] invalid relative wit_plug .wit path: " ++ e.spec.witPath })
+          else if not (@pkg.hasRegularEntry e.pkgDir e.spec.witPath false) then
+            raise (IoError { message = "[TKY-WIT-PLUG-001] missing or non-regular/symlink wit_plug .wit file: " ++ e.spec.witPath })
+          else ()
+        let st = @fs.lstat e.witFull
+        if @array.len st < 3 || @array.at st 0 == 0 || @array.at st 1 != 1 then
+          raise (IoError { message = "[TKY-WIT-PLUG-001] missing or non-regular wit_plug .wit file: " ++ e.witFull })
+        else if @array.at st 2 < 0 || @array.at st 2 > 4194304 then
+          raise (IoError { message = "[TKY-WIT-PLUG-001] wit_plug .wit file exceeds 4 MiB limit: " ++ e.witFull })
         else
           let src = @fs.readFile e.witFull
           match @wasm_cm.parseWitPackage src with
@@ -286,9 +322,9 @@ fn plugNeededByImports entry liveImports ifaceMap =
     anyIfaceImported ifaceNames 0 liveImports
 
 fn verifyNeededWitPlugs :
-  Array ResolvedWitPlug -> Int -> Array String -> MutableMap String (Array String) ->
+  Array ResolvedWitPlug -> Int -> Array String -> MutableMap String (Array String) -> String ->
   MutableMap String Int -> MutableArray String -> Unit ! [IoError] with { Fs, Env, Mut }
-fn verifyNeededWitPlugs entries i liveImports ifaceMap seenPaths out =
+fn verifyNeededWitPlugs entries i liveImports ifaceMap stageDir seenPaths out =
   if i < 0 || i >= @array.len entries then ()
   else
     let e = @array.at entries i
@@ -297,16 +333,16 @@ fn verifyNeededWitPlugs entries i liveImports ifaceMap seenPaths out =
       else
         let resolved =
           if @str.len e.spec.sha256 > 0 then
-            @wasm_cm.verifyDirectPlugFile e.pkgDir e.spec.componentPath e.spec.sha256
+            @wasm_cm.verifyAndStageDirectPlugFile e.pkgDir e.spec.componentPath e.spec.sha256 stageDir
           else if @str.len e.spec.manifestPath > 0 then
-            @wasm_cm.verifyManifestPlugFile e.pkgDir e.spec.componentPath e.spec.manifestPath
+            @wasm_cm.verifyAndStageManifestPlugFile e.pkgDir e.spec.componentPath e.spec.manifestPath stageDir
           else
             raise (IoError { message = "[TKY-WIT-PLUG-001] wit_plug `" ++ e.spec.componentPath ++ "` must specify sha256 or manifest" })
         if @mutableMap.has seenPaths resolved then ()
         else
           let _ = @mutableMap.set seenPaths resolved 1
           @mutableArray.push out resolved
-    verifyNeededWitPlugs entries (i + 1) liveImports ifaceMap seenPaths out
+    verifyNeededWitPlugs entries (i + 1) liveImports ifaceMap stageDir seenPaths out
 
 fn validateOrUnlinkTmp : String -> Unit ! [IoError] with { Fs, Env, Proc, @cache.CacheOs }
 fn validateOrUnlinkTmp tmpOut =
@@ -322,7 +358,7 @@ pub fn plugAndPublishComponent :
 pub fn plugAndPublishComponent compBuf entries ifaceMap stageDir finalWasm validateCommand =
   let liveImports = @wasm_cm.scanComponentImports compBuf
   let plugPathsVec = @mutableArray.new ()
-  let _ = verifyNeededWitPlugs entries 0 liveImports ifaceMap (@mutableMap.new ()) plugPathsVec
+  let _ = verifyNeededWitPlugs entries 0 liveImports ifaceMap stageDir (@mutableMap.new ()) plugPathsVec
   let plugPaths = @mutableArray.toArray plugPathsVec
   if @array.len plugPaths == 0 then
     let tmpOut = @cache.uniqueTmpPath finalWasm

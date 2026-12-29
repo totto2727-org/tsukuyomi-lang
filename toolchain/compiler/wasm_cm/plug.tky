@@ -430,58 +430,152 @@ fn plugBaseName path =
   let n = @array.len parts
   if n == 0 then path else @array.at parts (n - 1)
 
+fn plugMaxWasmBytes : Unit -> Int
+fn plugMaxWasmBytes () = 134217728
+
+fn plugMaxManifestBytes : Unit -> Int
+fn plugMaxManifestBytes () = 1048576
+
+fn plugHasControlOrNul : String -> Int -> Int -> Bool
+fn plugHasControlOrNul s i n =
+  if i >= n then false
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b <= 0 || b < 32 || b == 127 then true
+    else plugHasControlOrNul s (i + 1) n
+
+fn plugCheckRelSegmentsNoSymlink : String -> Array String -> Int -> Int -> String ! [IoError] with { Fs }
+fn plugCheckRelSegmentsNoSymlink cur parts i n =
+  if i < 0 || i >= n || i >= @array.len parts then cur
+  else
+    let seg = @array.at parts i
+    if @str.len seg == 0 || seg == "." || seg == ".." then
+      raise (IoError { message = "[TKY-WIT-PLUG-001] invalid relative wit_plug path segment: " ++ seg })
+    else
+      let next = joinPath cur seg
+      let st = @fs.lstat next
+      if @array.len st < 3 || @array.at st 0 == 0 then
+        raise (IoError { message = "[TKY-WIT-PLUG-001] missing wit_plug path: " ++ next })
+      else if @array.at st 1 == 3 then
+        raise (IoError { message = "[TKY-WIT-PLUG-001] refusing symlink in wit_plug path: " ++ next })
+      else
+        plugCheckRelSegmentsNoSymlink next parts (i + 1) n
+
+fn plugAssertRegularBounded : String -> Int -> String -> Unit ! [IoError] with { Fs }
+fn plugAssertRegularBounded path maxBytes label =
+  let st = @fs.lstat path
+  if @array.len st < 3 || @array.at st 0 == 0 then
+    raise (IoError { message = "[TKY-WIT-PLUG-001] missing wit_plug " ++ label ++ ": " ++ path })
+  else if @array.at st 1 == 3 then
+    raise (IoError { message = "[TKY-WIT-PLUG-001] refusing symlink wit_plug " ++ label ++ ": " ++ path })
+  else if @array.at st 1 != 1 then
+    raise (IoError { message = "[TKY-WIT-PLUG-001] wit_plug " ++ label ++ " is not a regular file: " ++ path })
+  else if @array.at st 2 < 0 || @array.at st 2 > maxBytes then
+    raise (IoError { message = "[TKY-WIT-PLUG-001] wit_plug " ++ label ++ " exceeds size limit: " ++ path })
+  else ()
+
+fn plugResolveRelNoSymlink : String -> String -> Int -> String -> String ! [IoError] with { Fs }
+fn plugResolveRelNoSymlink root rel maxBytes label =
+  if @str.len root == 0 || @str.len rel == 0 || @str.startsWith rel "/" || plugHasControlOrNul rel 0 (@str.len rel) then
+    raise (IoError { message = "[TKY-WIT-PLUG-001] invalid wit_plug " ++ label ++ " path: " ++ rel })
+  else
+    let parts = @str.split rel "/"
+    let full = plugCheckRelSegmentsNoSymlink root parts 0 (@array.len parts)
+    let _ = plugAssertRegularBounded full maxBytes label
+    full
+
 fn resolvePlugComponent : String -> String -> (String, String) ! [IoError] with { Fs, Env }
 fn resolvePlugComponent pkgDir componentPath =
-  if @str.len componentPath == 0 then
-    raise (IoError { message = "[TKY-WIT-PLUG-001] empty wit_plug component path" })
-  else if @str.startsWith componentPath "/" && @fs.exists componentPath then
+  if @str.len componentPath == 0 || plugHasControlOrNul componentPath 0 (@str.len componentPath) then
+    raise (IoError { message = "[TKY-WIT-PLUG-001] invalid wit_plug component path" })
+  else if @str.startsWith componentPath "/" then
+    let _ = plugAssertRegularBounded componentPath (plugMaxWasmBytes ()) "component file"
     let b = plugBaseName componentPath
     let d = @str.sliceClamped componentPath 0 (@str.len componentPath - @str.len b)
     (d, componentPath)
   else
-    let localCand = joinPath pkgDir componentPath
-    if @str.len pkgDir > 0 && @fs.exists localCand then
-      (pkgDir, localCand)
+    let localExists =
+      if @str.len pkgDir > 0 then
+        let st = @fs.lstat (joinPath pkgDir componentPath)
+        @array.len st >= 1 && @array.at st 0 != 0
+      else false
+    if localExists then
+      (pkgDir, plugResolveRelNoSymlink pkgDir componentPath (plugMaxWasmBytes ()) "component file")
     else
       let envDir = @str.trim (@env.getOr "TKY_WASM_COMPONENT_DIR" "")
-      let envCand = joinPath envDir componentPath
-      if @str.len envDir > 0 && @fs.exists envCand then
-        (envDir, envCand)
+      if @str.len envDir > 0 then
+        (envDir, plugResolveRelNoSymlink envDir componentPath (plugMaxWasmBytes ()) "component file")
       else
         raise (IoError { message = "[TKY-WIT-PLUG-001] missing wit_plug component file: " ++ componentPath })
 
-pub fn verifyDirectPlugFile : String -> String -> String -> String ! [IoError] with { Fs, Env, Mut }
-pub fn verifyDirectPlugFile pkgDir componentPath expectedSha256 =
+fn plugStageVerifiedBuffer : String -> String -> MutableBuffer -> String ! [IoError] with { Fs }
+fn plugStageVerifiedBuffer stageDir digest bytes =
+  let _ = @fs.mkdirAll stageDir
+  let st = @fs.lstat stageDir
+  if @array.len st < 2 || @array.at st 0 == 0 || @array.at st 1 != 2 then
+    raise (IoError { message = "[TKY-WIT-PLUG-001] invalid wit_plug stage directory: " ++ stageDir })
+  else
+    let prefix = @str.sliceClamped digest 0 16
+    let staged = joinPath stageDir ("plug-" ++ prefix ++ ".wasm")
+    let _ = @fs.writeBuffer staged bytes
+    staged
+
+fn plugVerifyDirectBytes : String -> String -> String -> (String, MutableBuffer) ! [IoError] with { Fs, Env, Mut }
+fn plugVerifyDirectBytes pkgDir componentPath expectedSha256 =
   let (_, plugPath) = resolvePlugComponent pkgDir componentPath
+  let _ = plugAssertRegularBounded plugPath (plugMaxWasmBytes ()) "component file"
   let bytes = @fs.readBytes plugPath
   let actual = sha256HexBuffer bytes
   if actual != expectedSha256 then
     raise (IoError {
-      message = "[TKY-WIT-PLUG-001] sha256 mismatch for wit_plug `" ++ componentPath ++ "`: expected " ++ expectedSha256 ++ ", got " ++ actual
+      message = "[TKY-WIT-PLUG-001] sha256 mismatch for wit_plug `" ++ componentPath ++ "`"
     })
-  else plugPath
+  else (plugPath, bytes)
+
+fn plugVerifyManifestBytes : String -> String -> String -> (String, String, MutableBuffer) ! [IoError] with { Fs, Env, Mut }
+fn plugVerifyManifestBytes pkgDir componentPath manifestRel =
+  let (resolvedDir, plugPath) = resolvePlugComponent pkgDir componentPath
+  let envManifest = @str.trim (@env.getOr "TKY_WASM_COMPONENT_MANIFEST" "")
+  let manifestPath =
+    if @str.len envManifest > 0 then
+      let _ = plugAssertRegularBounded envManifest (plugMaxManifestBytes ()) "sha256 manifest"
+      envManifest
+    else
+      plugResolveRelNoSymlink resolvedDir manifestRel (plugMaxManifestBytes ()) "sha256 manifest"
+  let manifest = parseSha256Manifest (@fs.readFile manifestPath)
+  let key = if @map.has manifest componentPath then componentPath else plugBaseName componentPath
+  if not (@map.has manifest key) then
+    raise (IoError { message = "[TKY-WIT-PLUG-001] missing sha256 manifest entry for " ++ componentPath })
+  else
+    let expected = @map.getOr manifest key ""
+    let _ = plugAssertRegularBounded plugPath (plugMaxWasmBytes ()) "component file"
+    let bytes = @fs.readBytes plugPath
+    let actual = sha256HexBuffer bytes
+    if actual != expected then
+      raise (IoError {
+        message = "[TKY-WIT-PLUG-001] sha256 mismatch for " ++ componentPath
+      })
+    else (plugPath, expected, bytes)
+
+pub fn verifyDirectPlugFile : String -> String -> String -> String ! [IoError] with { Fs, Env, Mut }
+pub fn verifyDirectPlugFile pkgDir componentPath expectedSha256 =
+  let (plugPath, _) = plugVerifyDirectBytes pkgDir componentPath expectedSha256
+  plugPath
+
+pub fn verifyAndStageDirectPlugFile : String -> String -> String -> String -> String ! [IoError] with { Fs, Env, Mut }
+pub fn verifyAndStageDirectPlugFile pkgDir componentPath expectedSha256 stageDir =
+  let (_, bytes) = plugVerifyDirectBytes pkgDir componentPath expectedSha256
+  plugStageVerifiedBuffer stageDir expectedSha256 bytes
 
 pub fn verifyManifestPlugFile : String -> String -> String -> String ! [IoError] with { Fs, Env, Mut }
 pub fn verifyManifestPlugFile pkgDir componentPath manifestRel =
-  let (resolvedDir, plugPath) = resolvePlugComponent pkgDir componentPath
-  let envManifest = @str.trim (@env.getOr "TKY_WASM_COMPONENT_MANIFEST" "")
-  let manifestPath = if @str.len envManifest > 0 then envManifest else joinPath resolvedDir manifestRel
-  if not (@fs.exists manifestPath) then
-    raise (IoError { message = "[TKY-WIT-PLUG-001] missing wit_plug sha256 manifest: " ++ manifestPath })
-  else
-    let manifest = parseSha256Manifest (@fs.readFile manifestPath)
-    let key = if @map.has manifest componentPath then componentPath else plugBaseName componentPath
-    if not (@map.has manifest key) then
-      raise (IoError { message = "[TKY-WIT-PLUG-001] missing sha256 manifest entry for " ++ componentPath })
-    else
-      let expected = @map.getOr manifest key ""
-      let bytes = @fs.readBytes plugPath
-      let actual = sha256HexBuffer bytes
-      if actual != expected then
-        raise (IoError {
-          message = "[TKY-WIT-PLUG-001] sha256 mismatch for " ++ componentPath ++ ": expected " ++ expected ++ ", got " ++ actual
-        })
-      else plugPath
+  let (plugPath, _, _) = plugVerifyManifestBytes pkgDir componentPath manifestRel
+  plugPath
+
+pub fn verifyAndStageManifestPlugFile : String -> String -> String -> String -> String ! [IoError] with { Fs, Env, Mut }
+pub fn verifyAndStageManifestPlugFile pkgDir componentPath manifestRel stageDir =
+  let (_, expected, bytes) = plugVerifyManifestBytes pkgDir componentPath manifestRel
+  plugStageVerifiedBuffer stageDir expected bytes
 
 fn appendPlugFlags : Array String -> Int -> MutableArray String -> Unit ! [IoError] with { Mut }
 fn appendPlugFlags plugPaths i args =

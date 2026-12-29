@@ -77,8 +77,8 @@ fn cabiLayoutRecLoop fields i n cursor maxAlign flatTotal out =
     let _ = @ref.set flatTotal (@ref.get flatTotal + lay.flatCount)
     cabiLayoutRecLoop fields (i + 1) n cursor maxAlign flatTotal out
 
-fn cabiDiscSize : Int -> Int
-fn cabiDiscSize caseCount =
+pub fn cabiDiscSize : Int -> Int
+pub fn cabiDiscSize caseCount =
   if caseCount <= 256 then 1
   else if caseCount <= 65536 then 2
   else 4
@@ -1130,12 +1130,12 @@ pub(all) type CabiKind =
   | CkMutBuf
   | CkArray CabiTyLayout
   | CkTuple (Array CabiFieldInfo)
-  | CkRecord String (Array CabiFieldInfo)
-  | CkEnum String Int
-  | CkVariant String Int Int (Array CabiCaseInfo)
+  | CkRecord @types.DefId String (Array CabiFieldInfo)
+  | CkEnum @types.DefId String Int
+  | CkVariant @types.DefId String Int Int (Array CabiCaseInfo)
   | CkOption Int Int CabiTyLayout
   | CkResult Int Int (Option CabiTyLayout) (Option CabiTyLayout)
-  | CkError String Int (Array CabiFieldInfo)
+  | CkError @types.DefId String Int (Array CabiFieldInfo)
 
 pub(all) record CabiFieldInfo {
   name : String,
@@ -1200,7 +1200,7 @@ pub fn cmIsStdType : @types.CheckedWorkspace -> @types.DefId -> String -> String
 pub fn cmIsStdType ws d pkgPath typeName =
   if d.pkg >= 0 && d.pkg < @array.len ws.packages then
     let p = @array.at ws.packages d.pkg
-    p.path == pkgPath && d.name == typeName
+    p.isStd && p.path == pkgPath && d.name == typeName
   else
     false
 
@@ -1401,6 +1401,36 @@ pub fn collectReachableNamedTypes ws =
 
 -- ---- Recursive Canonical ABI Layout Calculator over @typ.Ty ----
 
+record CabiLayoutState {
+  visiting : MutableMap String Int,
+  memo : MutableMap String CabiTyLayout,
+  nodes : Ref
+}
+
+fn cabiNewLayoutState : Unit -> CabiLayoutState with { Mut }
+fn cabiNewLayoutState () =
+  CabiLayoutState {
+    visiting = @mutableMap.new (),
+    memo = @mutableMap.new (),
+    nodes = @ref.new 0
+  }
+
+fn cabiChargeNode : CabiLayoutState -> Unit ! [IoError] with { Mut }
+fn cabiChargeNode st =
+  let n = @ref.get st.nodes + 1
+  if n > 2048 then
+    raise (IoError { message = "wasm-cm: canonical ABI type graph exceeds node limit (2048)" })
+  else
+    @ref.set st.nodes n
+
+fn cabiCheckLayoutBounds : CabiTyLayout -> CabiTyLayout ! [IoError]
+fn cabiCheckLayoutBounds lay =
+  if lay.size < 0 || lay.size > 65536 then
+    raise (IoError { message = "wasm-cm: canonical ABI layout size exceeds limit (65536 bytes)" })
+  else if @array.len lay.flat.lanes > 256 then
+    raise (IoError { message = "wasm-cm: canonical ABI layout exceeds flat lane limit (256)" })
+  else lay
+
 fn cabiScalarLayout : Int -> Int -> Int -> CabiKind -> CabiTyLayout
 fn cabiScalarLayout sz al lane kind =
   CabiTyLayout { size = sz, align = al, flat = cabiFlatScalar lane, hasDynStorage = false, kind = kind }
@@ -1411,23 +1441,31 @@ fn cabiPtrLenLayout kind =
 
 fn cabiUnitLayout : Unit -> CabiTyLayout
 fn cabiUnitLayout () =
-  CabiTyLayout { size = 0, align = 1, flat = cabiFlatUnit (), hasDynStorage = false, kind = CkUnit }
+  CabiTyLayout { size = 1, align = 1, flat = cabiFlatScalar 127, hasDynStorage = false, kind = CkUnit }
 
 fn cabiLayoutFieldsLoop :
-  @types.CheckedWorkspace -> Array String -> Array @types.Ty -> Int -> Int -> Int ->
-  Ref -> Ref -> MutableArray Int -> Ref -> MutableArray CabiFieldInfo -> Unit with { Mut }
-fn cabiLayoutFieldsLoop ws fnames ftys i n depth cursor maxAlign flatLanes hasDyn out =
+  @types.CheckedWorkspace -> CabiLayoutState -> Array String -> Array @types.Ty -> Int -> Int -> Int ->
+  Ref -> Ref -> MutableArray Int -> Ref -> MutableArray CabiFieldInfo -> Unit ! [IoError] with { Mut }
+fn cabiLayoutFieldsLoop ws st fnames ftys i n depth cursor maxAlign flatLanes hasDyn out =
   if i < 0 || i >= n || i >= @array.len ftys then ()
   else
     let nm = if i < @array.len fnames then @array.at fnames i else "field" ++ @int.toString i
-    let lay = cabiLayoutTyDepth ws (@array.at ftys i) (depth + 1)
+    let lay = cabiLayoutTyDepth ws st (@array.at ftys i) (depth + 1)
     let off = cabiAlignTo (@ref.get cursor) lay.align
+    let nextCur = off + lay.size
+    let _ =
+      if nextCur > 65536 then
+        raise (IoError { message = "wasm-cm: canonical ABI aggregate exceeds size limit (65536 bytes)" })
+      else ()
     let _ = @mutableArray.push out (CabiFieldInfo { name = nm, offset = off, layout = lay })
-    let _ = @ref.set cursor (off + lay.size)
+    let _ = @ref.set cursor nextCur
     let _ = if lay.align > @ref.get maxAlign then @ref.set maxAlign lay.align else ()
     let _ = if lay.hasDynStorage then @ref.set hasDyn 1 else ()
-    let _ = cabiPushInts flatLanes lay.flat.lanes 0 (@array.len lay.flat.lanes)
-    cabiLayoutFieldsLoop ws fnames ftys (i + 1) n depth cursor maxAlign flatLanes hasDyn out
+    let _ =
+      if @mutableArray.len flatLanes + @array.len lay.flat.lanes > 256 then
+        raise (IoError { message = "wasm-cm: canonical ABI aggregate exceeds flat lane limit (256)" })
+      else cabiPushInts flatLanes lay.flat.lanes 0 (@array.len lay.flat.lanes)
+    cabiLayoutFieldsLoop ws st fnames ftys (i + 1) n depth cursor maxAlign flatLanes hasDyn out
 
 fn cabiPushInts : MutableArray Int -> Array Int -> Int -> Int -> Unit with { Mut }
 fn cabiPushInts dst src i n =
@@ -1436,32 +1474,39 @@ fn cabiPushInts dst src i n =
     let _ = @mutableArray.push dst (@array.at src i)
     cabiPushInts dst src (i + 1) n
 
-fn cabiBuildFieldsLayout : @types.CheckedWorkspace -> Array String -> Array @types.Ty -> Int -> (Array CabiFieldInfo, Int, Int, CabiFlat, Bool) with { Mut }
-fn cabiBuildFieldsLayout ws fnames ftys depth =
+fn cabiBuildFieldsLayout : @types.CheckedWorkspace -> CabiLayoutState -> Array String -> Array @types.Ty -> Int -> (Array CabiFieldInfo, Int, Int, CabiFlat, Bool) ! [IoError] with { Mut }
+fn cabiBuildFieldsLayout ws st fnames ftys depth =
   let out = @mutableArray.new ()
   let cursor = @ref.new 0
   let maxAlign = @ref.new 1
   let flatLanes = @mutableArray.new ()
   let hasDyn = @ref.new 0
-  let _ = cabiLayoutFieldsLoop ws fnames ftys 0 (@array.len ftys) depth cursor maxAlign flatLanes hasDyn out
+  let _ = cabiLayoutFieldsLoop ws st fnames ftys 0 (@array.len ftys) depth cursor maxAlign flatLanes hasDyn out
   let al = @ref.get maxAlign
   let sz = cabiAlignTo (@ref.get cursor) al
+  let _ =
+    if sz > 65536 then
+      raise (IoError { message = "wasm-cm: canonical ABI aggregate exceeds size limit (65536 bytes)" })
+    else ()
   let dyn = @ref.get hasDyn != 0
   (@mutableArray.toArray out, sz, al, CabiFlat { lanes = @mutableArray.toArray flatLanes, dynamicStorage = dyn }, dyn)
 
-fn cabiJoinFlatPair : CabiFlat -> CabiFlat -> CabiFlat with { Mut }
+fn cabiJoinFlatPair : CabiFlat -> CabiFlat -> CabiFlat ! [IoError] with { Mut }
 fn cabiJoinFlatPair left right =
   let out = @mutableArray.new ()
   let _ = cabiJoinLanes left.lanes right.lanes 0 out
-  CabiFlat { lanes = @mutableArray.toArray out, dynamicStorage = left.dynamicStorage || right.dynamicStorage }
+  if @mutableArray.len out > 256 then
+    raise (IoError { message = "wasm-cm: canonical ABI variant exceeds flat lane limit (256)" })
+  else
+    CabiFlat { lanes = @mutableArray.toArray out, dynamicStorage = left.dynamicStorage || right.dynamicStorage }
 
-fn cabiLayoutOptionInner : CabiTyLayout -> CabiTyLayout with { Mut }
+fn cabiLayoutOptionInner : CabiTyLayout -> CabiTyLayout ! [IoError] with { Mut }
 fn cabiLayoutOptionInner inner =
   let pOff = cabiAlignTo 1 inner.align
   let al = cabiMax 1 inner.align
   let sz = cabiAlignTo (pOff + inner.size) al
   let flat = cabiFlatResult (cabiFlatUnit ()) inner.flat
-  CabiTyLayout { size = sz, align = al, flat = flat, hasDynStorage = inner.hasDynStorage, kind = CkOption 1 pOff inner }
+  cabiCheckLayoutBounds (CabiTyLayout { size = sz, align = al, flat = flat, hasDynStorage = inner.hasDynStorage, kind = CkOption 1 pOff inner })
 
 pub fn cabiLayoutResultTys : Option CabiTyLayout -> Option CabiTyLayout -> CabiTyLayout with { Mut }
 pub fn cabiLayoutResultTys okOpt errOpt =
@@ -1506,9 +1551,9 @@ pub fn cabiLayoutResultTys okOpt errOpt =
   CabiTyLayout { size = sz, align = al, flat = flat, hasDynStorage = okDy || errDy, kind = CkResult 1 pOff okOpt errOpt }
 
 fn cabiLayoutVariantCases :
-  @types.CheckedWorkspace -> Array @types.VariantInfo -> Int -> Int -> Int ->
-  Ref -> Ref -> CabiFlat -> Ref -> MutableArray CabiCaseInfo -> CabiFlat with { Mut }
-fn cabiLayoutVariantCases ws vs i n depth maxAlign maxSize joined dynRef out =
+  @types.CheckedWorkspace -> CabiLayoutState -> Array @types.VariantInfo -> Int -> Int -> Int ->
+  Ref -> Ref -> CabiFlat -> Ref -> MutableArray CabiCaseInfo -> CabiFlat ! [IoError] with { Mut }
+fn cabiLayoutVariantCases ws st vs i n depth maxAlign maxSize joined dynRef out =
   if i < 0 || i >= n || i >= @array.len vs then joined
   else
     let v = @array.at vs i
@@ -1516,10 +1561,10 @@ fn cabiLayoutVariantCases ws vs i n depth maxAlign maxSize joined dynRef out =
       if v.arity == 0 then
         (@array.empty (), None)
       else if v.arity == 1 && @array.len v.fieldTys == 1 then
-        let pLay = cabiLayoutTyDepth ws (@array.at v.fieldTys 0) (depth + 1)
+        let pLay = cabiLayoutTyDepth ws st (@array.at v.fieldTys 0) (depth + 1)
         (@array.empty (), Some pLay)
       else
-        let (tfields, tsz, tal, tflat, tdyn) = cabiBuildFieldsLayout ws [] v.fieldTys depth
+        let (tfields, tsz, tal, tflat, tdyn) = cabiBuildFieldsLayout ws st [] v.fieldTys depth
         (tfields, Some (CabiTyLayout { size = tsz, align = tal, flat = tflat, hasDynStorage = tdyn, kind = CkTuple tfields }))
     let nextJoined =
       match payloadOpt with
@@ -1530,61 +1575,80 @@ fn cabiLayoutVariantCases ws vs i n depth maxAlign maxSize joined dynRef out =
           let _ = if pLay.hasDynStorage then @ref.set dynRef 1 else ()
           cabiJoinFlatPair joined pLay.flat
     let _ = @mutableArray.push out (CabiCaseInfo { name = v.name, tag = v.tag, arity = v.arity, tupleFields = tf, payload = payloadOpt })
-    cabiLayoutVariantCases ws vs (i + 1) n depth maxAlign maxSize nextJoined dynRef out
+    cabiLayoutVariantCases ws st vs (i + 1) n depth maxAlign maxSize nextJoined dynRef out
 
-fn cabiLayoutDef : @types.CheckedWorkspace -> @types.DefId -> Int -> CabiTyLayout with { Mut }
-fn cabiLayoutDef ws d depth =
-  if d.pkg < 0 || d.pkg >= @array.len ws.packages || depth > 64 then cabiUnitLayout ()
-  else if cmIsStdType ws d "std/bytes" "Bytes" then cabiPtrLenLayout CkBytes
+fn cabiLayoutDef : @types.CheckedWorkspace -> CabiLayoutState -> @types.DefId -> Int -> CabiTyLayout ! [IoError] with { Mut }
+fn cabiLayoutDef ws st d depth =
+  if depth > 64 then
+    raise (IoError { message = "wasm-cm: canonical ABI type nesting exceeds limit (64) for " ++ d.name })
+  else if d.pkg < 0 || d.pkg >= @array.len ws.packages then
+    raise (IoError { message = "wasm-cm: unresolved package for type " ++ d.name })
+  else if cmIsStdType ws d "std/bytes" "Bytes" then
+    cabiPtrLenLayout CkBytes
   else
-    let pkg = @array.at ws.packages d.pkg
-    if @map.has pkg.records d.name then
-      let rinfo = @map.getOr pkg.records d.name (cabiDummyRec ())
-      if @array.len rinfo.fieldNames == 0 then
-        cabiScalarLayout 1 1 127 (CkEnum d.name 1)
-      else
-        let (fields, sz, al, flat, dyn) = cabiBuildFieldsLayout ws rinfo.fieldNames rinfo.fieldTys depth
-        CabiTyLayout { size = sz, align = al, flat = flat, hasDynStorage = dyn, kind = CkRecord d.name fields }
-    else if @map.has pkg.adts d.name then
-      let ainfo = @map.getOr pkg.adts d.name (cabiDummyAdt ())
-      let cnt = @array.len ainfo.variants
-      if cnt == 0 then cabiUnitLayout ()
-      else if cmIsPureEnum ainfo.variants 0 cnt then
-        let ds = cabiDiscSize cnt
-        cabiScalarLayout ds ds 127 (CkEnum d.name cnt)
-      else
-        let ds = cabiDiscSize cnt
-        let maxAlign = @ref.new 1
-        let maxSize = @ref.new 0
-        let dyn = @ref.new 0
-        let cases = @mutableArray.new ()
-        let joined = cabiLayoutVariantCases ws ainfo.variants 0 cnt depth maxAlign maxSize (cabiFlatUnit ()) dyn cases
-        let al = cabiMax ds (@ref.get maxAlign)
-        let pOff = cabiAlignTo ds (@ref.get maxAlign)
-        let sz = cabiAlignTo (pOff + @ref.get maxSize) al
-        let flat = cabiFlatPair (cabiFlatScalar 127) joined
-        let hasDyn = @ref.get dyn != 0
-        CabiTyLayout {
-          size = sz,
-          align = al,
-          flat = CabiFlat { lanes = flat.lanes, dynamicStorage = hasDyn },
-          hasDynStorage = hasDyn,
-          kind = CkVariant d.name ds pOff (@mutableArray.toArray cases)
-        }
-    else if @map.has pkg.errors d.name then
-      let einfo = @map.getOr pkg.errors d.name (cabiDummyErr ())
-      if @array.len einfo.fieldNames == 0 then
-        cabiScalarLayout 1 1 127 (CkEnum d.name 1)
-      else
-        let (fields, sz, al, flat, dyn) = cabiBuildFieldsLayout ws einfo.fieldNames einfo.fieldTys depth
-        CabiTyLayout { size = sz, align = al, flat = flat, hasDynStorage = dyn, kind = CkError d.name einfo.tag fields }
+    let key = @types.defKey d
+    if @mutableMap.has st.memo key then
+      @mutableMap.getOr st.memo key (cabiUnitLayout ())
+    else if @mutableMap.getOr st.visiting key 0 == 1 then
+      raise (IoError { message = "wasm-cm: recursive type is not supported by canonical ABI: " ++ d.name })
     else
-      cabiPtrLenLayout CkString
+      let _ = cabiChargeNode st
+      let _ = @mutableMap.set st.visiting key 1
+      let pkg = @array.at ws.packages d.pkg
+      let lay =
+        if @map.has pkg.records d.name then
+          let rinfo = @map.getOr pkg.records d.name (cabiDummyRec ())
+          if @array.len rinfo.fieldNames == 0 then
+            cabiScalarLayout 1 1 127 (CkRecord d d.name (@array.empty ()))
+          else
+            let (fields, sz, al, flat, dyn) = cabiBuildFieldsLayout ws st rinfo.fieldNames rinfo.fieldTys depth
+            cabiCheckLayoutBounds (CabiTyLayout { size = sz, align = al, flat = flat, hasDynStorage = dyn, kind = CkRecord d d.name fields })
+        else if @map.has pkg.adts d.name then
+          let ainfo = @map.getOr pkg.adts d.name (cabiDummyAdt ())
+          let cnt = @array.len ainfo.variants
+          if cnt == 0 then
+            raise (IoError { message = "wasm-cm: uninhabited ADT is not supported by canonical ABI: " ++ d.name })
+          else if cmIsPureEnum ainfo.variants 0 cnt then
+            let ds = cabiDiscSize cnt
+            cabiScalarLayout ds ds 127 (CkEnum d d.name cnt)
+          else
+            let ds = cabiDiscSize cnt
+            let maxAlign = @ref.new 1
+            let maxSize = @ref.new 0
+            let dyn = @ref.new 0
+            let cases = @mutableArray.new ()
+            let joined = cabiLayoutVariantCases ws st ainfo.variants 0 cnt depth maxAlign maxSize (cabiFlatUnit ()) dyn cases
+            let al = cabiMax ds (@ref.get maxAlign)
+            let pOff = cabiAlignTo ds (@ref.get maxAlign)
+            let sz = cabiAlignTo (pOff + @ref.get maxSize) al
+            let flat = cabiFlatPair (cabiFlatScalar 127) joined
+            let hasDyn = @ref.get dyn != 0
+            cabiCheckLayoutBounds (CabiTyLayout {
+              size = sz,
+              align = al,
+              flat = CabiFlat { lanes = flat.lanes, dynamicStorage = hasDyn },
+              hasDynStorage = hasDyn,
+              kind = CkVariant d d.name ds pOff (@mutableArray.toArray cases)
+            })
+        else if @map.has pkg.errors d.name then
+          let einfo = @map.getOr pkg.errors d.name (cabiDummyErr ())
+          if @array.len einfo.fieldNames == 0 then
+            cabiScalarLayout 1 1 127 (CkError d d.name einfo.tag (@array.empty ()))
+          else
+            let (fields, sz, al, flat, dyn) = cabiBuildFieldsLayout ws st einfo.fieldNames einfo.fieldTys depth
+            cabiCheckLayoutBounds (CabiTyLayout { size = sz, align = al, flat = flat, hasDynStorage = dyn, kind = CkError d d.name einfo.tag fields })
+        else
+          raise (IoError { message = "wasm-cm: unknown named type in canonical ABI: " ++ d.name })
+      let _ = @mutableMap.set st.visiting key 2
+      let _ = @mutableMap.set st.memo key lay
+      lay
 
-fn cabiLayoutTyDepth : @types.CheckedWorkspace -> @types.Ty -> Int -> CabiTyLayout with { Mut }
-fn cabiLayoutTyDepth ws t depth =
-  if depth > 64 then cabiUnitLayout ()
+fn cabiLayoutTyDepth : @types.CheckedWorkspace -> CabiLayoutState -> @types.Ty -> Int -> CabiTyLayout ! [IoError] with { Mut }
+fn cabiLayoutTyDepth ws st t depth =
+  if depth > 64 then
+    raise (IoError { message = "wasm-cm: canonical ABI type nesting exceeds limit (64)" })
   else
+    let _ = cabiChargeNode st
     match t with
       | @types.TUnit -> cabiUnitLayout ()
       | @types.TBool -> cabiScalarLayout 1 1 127 CkBool
@@ -1600,36 +1664,40 @@ fn cabiLayoutTyDepth ws t depth =
       | @types.TF64 -> cabiScalarLayout 8 8 124 CkF64
       | @types.TString -> cabiPtrLenLayout CkString
       | @types.TMutableBuffer -> cabiPtrLenLayout CkMutBuf
-      | @types.TArray inner -> cabiPtrLenLayout (CkArray (cabiLayoutTyDepth ws inner (depth + 1)))
-      | @types.TMutableArray inner -> cabiPtrLenLayout (CkArray (cabiLayoutTyDepth ws inner (depth + 1)))
-      | @types.TSlab inner -> cabiPtrLenLayout (CkArray (cabiLayoutTyDepth ws inner (depth + 1)))
-      | @types.TSimd inner _ -> cabiPtrLenLayout (CkArray (cabiLayoutTyDepth ws inner (depth + 1)))
-      | @types.TRefined _ inner -> cabiLayoutTyDepth ws inner (depth + 1)
+      | @types.TArray inner -> cabiPtrLenLayout (CkArray (cabiLayoutTyDepth ws st inner (depth + 1)))
+      | @types.TMutableArray _ ->
+        raise (IoError { message = "wasm-cm: MutableArray is not supported at canonical ABI boundary" })
+      | @types.TSlab _ ->
+        raise (IoError { message = "wasm-cm: Slab is not supported at canonical ABI boundary" })
+      | @types.TSimd _ _ ->
+        raise (IoError { message = "wasm-cm: SIMD vector is not supported at canonical ABI boundary" })
+      | @types.TRefined _ inner -> cabiLayoutTyDepth ws st inner (depth + 1)
       | @types.TTuple elems ->
-        let (fields, sz, al, flat, dyn) = cabiBuildFieldsLayout ws [] elems depth
-        CabiTyLayout { size = sz, align = al, flat = flat, hasDynStorage = dyn, kind = CkTuple fields }
+        let (fields, sz, al, flat, dyn) = cabiBuildFieldsLayout ws st [] elems depth
+        cabiCheckLayoutBounds (CabiTyLayout { size = sz, align = al, flat = flat, hasDynStorage = dyn, kind = CkTuple fields })
       | @types.TApplied d args ->
         if @array.len args == 1 && cmIsStdType ws d "std/option" "Option" then
-          cabiLayoutOptionInner (cabiLayoutTyDepth ws (@array.at args 0) (depth + 1))
+          cabiLayoutOptionInner (cabiLayoutTyDepth ws st (@array.at args 0) (depth + 1))
         else if @array.len args == 2 && cmIsStdType ws d "std/result" "Result" then
-          let okLay = cabiLayoutTyDepth ws (@array.at args 0) (depth + 1)
-          let errLay = cabiLayoutTyDepth ws (@array.at args 1) (depth + 1)
-          cabiLayoutResultTys (Some okLay) (Some errLay)
+          let okLay = cabiLayoutTyDepth ws st (@array.at args 0) (depth + 1)
+          let errLay = cabiLayoutTyDepth ws st (@array.at args 1) (depth + 1)
+          cabiCheckLayoutBounds (cabiLayoutResultTys (Some okLay) (Some errLay))
         else if @array.len args == 0 && cmIsStdType ws d "std/bytes" "Bytes" then
           cabiPtrLenLayout CkBytes
         else if @array.len args == 0 then
-          cabiLayoutDef ws d (depth + 1)
+          cabiLayoutDef ws st d (depth + 1)
         else
-          cabiPtrLenLayout CkString
-      | @types.TNamed d -> cabiLayoutDef ws d (depth + 1)
-      | @types.TError d -> cabiLayoutDef ws d (depth + 1)
-      | _ -> cabiPtrLenLayout CkString
+          raise (IoError { message = "wasm-cm: parameterized type is not supported by canonical ABI: " ++ d.name })
+      | @types.TNamed d -> cabiLayoutDef ws st d (depth + 1)
+      | @types.TError d -> cabiLayoutDef ws st d (depth + 1)
+      | _ ->
+        raise (IoError { message = "wasm-cm: unsupported type at canonical ABI boundary" })
 
-pub fn cabiLayoutTy : @types.CheckedWorkspace -> @types.Ty -> CabiTyLayout with { Mut }
-pub fn cabiLayoutTy ws t = cabiLayoutTyDepth ws t 0
+pub fn cabiLayoutTy : @types.CheckedWorkspace -> @types.Ty -> CabiTyLayout ! [IoError] with { Mut }
+pub fn cabiLayoutTy ws t = cabiLayoutTyDepth ws (cabiNewLayoutState ()) t 0
 
-pub fn cabiLayoutErrorDef : @types.CheckedWorkspace -> @types.DefId -> CabiTyLayout with { Mut }
-pub fn cabiLayoutErrorDef ws d = cabiLayoutDef ws d 0
+pub fn cabiLayoutErrorDef : @types.CheckedWorkspace -> @types.DefId -> CabiTyLayout ! [IoError] with { Mut }
+pub fn cabiLayoutErrorDef ws d = cabiLayoutDef ws (cabiNewLayoutState ()) d 0
 
 fn cabiErrTagForDef : @types.CheckedWorkspace -> @types.DefId -> Int with { Mut }
 fn cabiErrTagForDef ws d =
@@ -1640,13 +1708,13 @@ fn cabiErrTagForDef ws d =
   else 0
 
 fn cabiLayoutMultiErrCases :
-  @types.CheckedWorkspace -> Array @types.DefId -> Int -> Int ->
-  Ref -> Ref -> CabiFlat -> Ref -> MutableArray CabiCaseInfo -> CabiFlat with { Mut }
-fn cabiLayoutMultiErrCases ws ds i n maxAlign maxSize joined dynRef out =
+  @types.CheckedWorkspace -> CabiLayoutState -> Array @types.DefId -> Int -> Int ->
+  Ref -> Ref -> CabiFlat -> Ref -> MutableArray CabiCaseInfo -> CabiFlat ! [IoError] with { Mut }
+fn cabiLayoutMultiErrCases ws st ds i n maxAlign maxSize joined dynRef out =
   if i < 0 || i >= n || i >= @array.len ds then joined
   else
     let d = @array.at ds i
-    let pLay = cabiLayoutDef ws d 0
+    let pLay = cabiLayoutDef ws st d 0
     let _ = if pLay.align > @ref.get maxAlign then @ref.set maxAlign pLay.align else ()
     let _ = if pLay.size > @ref.get maxSize then @ref.set maxSize pLay.size else ()
     let _ = if pLay.hasDynStorage then @ref.set dynRef 1 else ()
@@ -1658,28 +1726,30 @@ fn cabiLayoutMultiErrCases ws ds i n maxAlign maxSize joined dynRef out =
       tupleFields = @array.empty (),
       payload = Some pLay
     })
-    cabiLayoutMultiErrCases ws ds (i + 1) n maxAlign maxSize nextJoined dynRef out
+    cabiLayoutMultiErrCases ws st ds (i + 1) n maxAlign maxSize nextJoined dynRef out
 
-pub fn cabiLayoutMultiError : @types.CheckedWorkspace -> String -> Array @types.DefId -> CabiTyLayout with { Mut }
+pub fn cabiLayoutMultiError : @types.CheckedWorkspace -> String -> Array @types.DefId -> CabiTyLayout ! [IoError] with { Mut }
 pub fn cabiLayoutMultiError ws fnName errDefs =
+  let st = cabiNewLayoutState ()
   let ds = cabiDiscSize (@array.len errDefs)
   let maxAlign = @ref.new 1
   let maxSize = @ref.new 0
   let dyn = @ref.new 0
   let cases = @mutableArray.new ()
-  let joined = cabiLayoutMultiErrCases ws errDefs 0 (@array.len errDefs) maxAlign maxSize (cabiFlatUnit ()) dyn cases
+  let joined = cabiLayoutMultiErrCases ws st errDefs 0 (@array.len errDefs) maxAlign maxSize (cabiFlatUnit ()) dyn cases
   let al = cabiMax ds (@ref.get maxAlign)
   let pOff = cabiAlignTo ds (@ref.get maxAlign)
   let sz = cabiAlignTo (pOff + @ref.get maxSize) al
   let flat = cabiFlatPair (cabiFlatScalar 127) joined
   let hasDyn = @ref.get dyn != 0
-  CabiTyLayout {
+  let varName = fnName ++ "-error"
+  cabiCheckLayoutBounds (CabiTyLayout {
     size = sz,
     align = al,
     flat = CabiFlat { lanes = flat.lanes, dynamicStorage = hasDyn },
     hasDynStorage = hasDyn,
-    kind = CkVariant (fnName ++ "-error") ds pOff (@mutableArray.toArray cases)
-  }
+    kind = CkVariant (@types.DefId { pkg = (-2), name = varName }) varName ds pOff (@mutableArray.toArray cases)
+  })
 
 fn cabiErrDefsFromMap : Array String -> Map String @types.DefId -> Int -> Int -> MutableArray @types.DefId -> Unit with { Mut }
 fn cabiErrDefsFromMap ks errMap i n out =
@@ -1688,7 +1758,7 @@ fn cabiErrDefsFromMap ks errMap i n out =
     let _ = @mutableArray.push out (@map.getOr errMap (@array.at ks i) (cabiDummyDef ()))
     cabiErrDefsFromMap ks errMap (i + 1) n out
 
-fn cabiCollectParamLayouts : @types.CheckedWorkspace -> Array String -> Array @types.Ty -> Int -> Int -> MutableArray (Int, String, CabiTyLayout) -> Unit with { Mut }
+fn cabiCollectParamLayouts : @types.CheckedWorkspace -> Array String -> Array @types.Ty -> Int -> Int -> MutableArray (Int, String, CabiTyLayout) -> Unit ! [IoError] with { Mut }
 fn cabiCollectParamLayouts ws pnames ptys i n out =
   if i < 0 || i >= n || i >= @array.len ptys then ()
   else
@@ -1701,7 +1771,7 @@ fn cabiCollectParamLayouts ws pnames ptys i n out =
         @mutableArray.push out (i, nm, cabiLayoutTy ws pt)
     cabiCollectParamLayouts ws pnames ptys (i + 1) n out
 
-pub fn cabiLayoutFnSignature : @types.CheckedWorkspace -> String -> @types.FnInfo -> (Array (Int, String, CabiTyLayout), Option CabiTyLayout) with { Mut }
+pub fn cabiLayoutFnSignature : @types.CheckedWorkspace -> String -> @types.FnInfo -> (Array (Int, String, CabiTyLayout), Option CabiTyLayout) ! [IoError] with { Mut }
 pub fn cabiLayoutFnSignature ws fnName finfo =
   let pcnt =
     if @array.len finfo.params < @array.len finfo.paramTys then @array.len finfo.params
@@ -1716,9 +1786,9 @@ pub fn cabiLayoutFnSignature ws fnName finfo =
       okOpt
     else if errLen == 1 then
       let d = @map.getOr finfo.effects.errors (@array.at errKs 0) (cabiDummyDef ())
-      Some (cabiLayoutResultTys okOpt (Some (cabiLayoutErrorDef ws d)))
+      Some (cabiCheckLayoutBounds (cabiLayoutResultTys okOpt (Some (cabiLayoutErrorDef ws d))))
     else
       let ds = @mutableArray.new ()
       let _ = cabiErrDefsFromMap errKs finfo.effects.errors 0 errLen ds
-      Some (cabiLayoutResultTys okOpt (Some (cabiLayoutMultiError ws fnName (@mutableArray.toArray ds))))
+      Some (cabiCheckLayoutBounds (cabiLayoutResultTys okOpt (Some (cabiLayoutMultiError ws fnName (@mutableArray.toArray ds)))))
   (@mutableArray.toArray pvec, resOpt)

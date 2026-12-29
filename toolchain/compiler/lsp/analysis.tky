@@ -22,22 +22,159 @@ pub(all) record WorkspaceCache {
 }
 
 pub(all) record AnalyzerState {
+  initialized : Ref,
+  allowedRoots : MutableArray String,
   overlays : MutableMap String String,
+  totalOverlayBytes : Ref,
   caches : MutableMap String WorkspaceCache,
   publishedFiles : MutableMap String (Array String)
 }
 
+fn maxOverlayFiles : Unit -> Int
+fn maxOverlayFiles () = 256
+
+fn maxOverlayBytes : Unit -> Int
+fn maxOverlayBytes () = 33554432
+
+fn maxCachedRoots : Unit -> Int
+fn maxCachedRoots () = 16
+
+fn maxDiagsPerFile : Unit -> Int
+fn maxDiagsPerFile () = 256
+
 pub fn newAnalyzer : Unit -> AnalyzerState with { Mut }
 pub fn newAnalyzer () =
   AnalyzerState {
+    initialized = @ref.new 0,
+    allowedRoots = @mutableArray.new (),
     overlays = @mutableMap.new (),
+    totalOverlayBytes = @ref.new 0,
     caches = @mutableMap.new (),
     publishedFiles = @mutableMap.new ()
   }
 
-pub fn setOverlay : AnalyzerState -> String -> String -> Unit with { Mut }
+fn normalizeRootDir : String -> String
+fn normalizeRootDir p =
+  let n = @str.len p
+  if n > 1 && @str.byteAtOr p (n - 1) (-1) == 47 then
+    normalizeRootDir (@str.sliceClamped p 0 (n - 1))
+  else p
+
+fn validRootDir : String -> Bool with { Fs }
+fn validRootDir p =
+  @str.startsWith p "/"
+    && not (@str.contains p "/../" || @str.contains p "/./" || @str.contains p "//" || @str.contains p "\\")
+    && not (@str.endsWith p "/..")
+    && validDocumentBytes p 0
+    && safeComponents p 0 0
+
+fn hasBuildSegment : String -> Bool
+fn hasBuildSegment p =
+  @str.contains p "/_build/" || @str.endsWith p "/_build"
+
+pub fn addAllowedRoot : AnalyzerState -> String -> Unit with { Fs, Mut }
+pub fn addAllowedRoot st rawRoot =
+  let root = normalizeRootDir rawRoot
+  if @str.len root > 0 && validRootDir root && not (hasRootInArray st.allowedRoots root 0) then
+    @mutableArray.push st.allowedRoots root
+  else ()
+
+fn hasRootInArray : MutableArray String -> String -> Int -> Bool with { Mut }
+fn hasRootInArray roots target i =
+  if i < 0 || i >= @mutableArray.len roots then false
+  else if @mutableArray.at roots i == target then true
+  else hasRootInArray roots target (i + 1)
+
+fn rootUriToDir : String -> String with { Mut }
+fn rootUriToDir uri =
+  if not (@str.startsWith uri "file:///") then ""
+  else
+    let stripped = @str.sliceClamped uri 7 (@str.len uri)
+    normalizeRootDir (percentDecodeLoop stripped 0 (@str.len stripped) (@mutableBuffer.new ()))
+
+pub fn registerWorkspaceRoots : AnalyzerState -> @json.Json -> Unit with { Fs, Mut }
+pub fn registerWorkspaceRoots st params =
+  let _ =
+    if @json.objHas params "rootUri" then
+      addAllowedRoot st (rootUriToDir (@json.objGetStr params "rootUri" ""))
+    else ()
+  let _ =
+    if @json.objHas params "rootPath" then
+      addAllowedRoot st (@json.objGetStr params "rootPath" "")
+    else ()
+  let folders = @json.objGetArr params "workspaceFolders"
+  registerFoldersLoop st folders 0 (@array.len folders)
+
+fn registerFoldersLoop : AnalyzerState -> Array @json.Json -> Int -> Int -> Unit with { Fs, Mut }
+fn registerFoldersLoop st folders i n =
+  if i < 0 || i >= n || i >= @array.len folders then ()
+  else
+    let f = @array.at folders i
+    let _ = addAllowedRoot st (rootUriToDir (@json.objGetStr f "uri" ""))
+    registerFoldersLoop st folders (i + 1) n
+
+fn isUnderRoot : String -> String -> Bool
+fn isUnderRoot path root =
+  if root == "/" then @str.startsWith path "/"
+  else path == root || @str.startsWith path (root ++ "/")
+
+fn isUnderAnyAllowedRoot : MutableArray String -> String -> Int -> Bool with { Mut }
+fn isUnderAnyAllowedRoot roots path i =
+  if i < 0 || i >= @mutableArray.len roots then false
+  else if isUnderRoot path (@mutableArray.at roots i) then true
+  else isUnderAnyAllowedRoot roots path (i + 1)
+
+pub fn isAllowedDocumentPath : AnalyzerState -> String -> Bool with { Fs, Mut }
+pub fn isAllowedDocumentPath st path =
+  validDocumentPath path
+    && not (hasBuildSegment path)
+    && safeComponents path 0 0
+    && isUnderAnyAllowedRoot st.allowedRoots path 0
+
+pub fn setOverlay : AnalyzerState -> String -> String -> Bool with { Mut }
 pub fn setOverlay st path text =
-  if validDocumentPath path then @mutableMap.set st.overlays path text else ()
+  if not (validDocumentPath path) || hasBuildSegment path then false
+  else
+    let hasPrev = @mutableMap.has st.overlays path
+    let prevLen = if hasPrev then @str.len (@mutableMap.getOr st.overlays path "") else 0
+    let newLen = @str.len text
+    let curCount = @array.len (@mutableMap.keys st.overlays)
+    let curTotal = @ref.get st.totalOverlayBytes
+    let nextTotal = curTotal - prevLen + newLen
+    if (not hasPrev && curCount >= maxOverlayFiles ()) || nextTotal > maxOverlayBytes () then
+      false
+    else
+      let _ = @mutableMap.set st.overlays path text
+      let _ = @ref.set st.totalOverlayBytes nextTotal
+      true
+
+pub fn removeOverlay : AnalyzerState -> String -> Unit with { Mut }
+pub fn removeOverlay st path =
+  if @mutableMap.has st.overlays path then
+    let prevLen = @str.len (@mutableMap.getOr st.overlays path "")
+    let curTotal = @ref.get st.totalOverlayBytes
+    let nextTotal = if curTotal > prevLen then curTotal - prevLen else 0
+    let _ = @ref.set st.totalOverlayBytes nextTotal
+    @mutableMap.remove st.overlays path
+  else ()
+
+pub fn resetAnalyzer : AnalyzerState -> Unit with { Mut }
+pub fn resetAnalyzer st =
+  let _ = @mutableMap.clear st.overlays
+  let _ = @mutableMap.clear st.caches
+  let _ = @mutableMap.clear st.publishedFiles
+  @ref.set st.totalOverlayBytes 0
+
+fn evictCachesIfFull : AnalyzerState -> String -> Unit with { Mut }
+fn evictCachesIfFull st incomingRoot =
+  if @mutableMap.has st.caches incomingRoot then ()
+  else
+    let ks = @mutableMap.keys st.caches
+    if @array.len ks >= maxCachedRoots () then
+      let evictKey = @array.at ks 0
+      let _ = @mutableMap.remove st.caches evictKey
+      @mutableMap.remove st.publishedFiles evictKey
+    else ()
 
 fn dummySpan : Unit -> @syntax.Span
 fn dummySpan () = @syntax.Span { file = "", line = 1, col = 1 }
@@ -131,9 +268,13 @@ fn copyEntriesToShadow srcDir dstDir entries i n =
     let srcFull = lspJoinPathIo srcDir name
     let dstFull = lspJoinPathIo dstDir name
     let _ =
-      if not (safeComponents dstFull 0 0) then ()
+      if shouldSkipShadowDir name then ()
+      else if not (safeComponents srcFull 0 0) || not (safeComponents dstFull 0 0) then
+        raise (IoError { message = "refusing unsafe path in workspace: " ++ srcFull })
+      else if pathKind srcFull == 3 then
+        raise (IoError { message = "refusing symlink in workspace: " ++ srcFull })
       else if pathKind srcFull == 2 then
-        if not (shouldSkipShadowDir name) && not (@fs.exists (lspJoinPathIo srcFull "tky.mod")) then
+        if not (@fs.exists (lspJoinPathIo srcFull "tky.mod")) then
           copyTreeToShadow srcFull dstFull
         else ()
       else if pathKind srcFull == 1 && (name == "tky.mod" || name == "tky.pkg" || @str.endsWith name ".tky") then (
@@ -155,13 +296,17 @@ fn applyOverlaysLoop overlays ks i n realRoot shadowRoot =
     let p = @array.at ks i
     let prefix = realRoot ++ "/"
     let _ =
-      if @str.startsWith p prefix && validDocumentPath p && safeComponents (shadowRoot ++ @str.sliceClamped p (@str.len realRoot) (@str.len p)) 0 0 then (
+      if @str.startsWith p prefix then
         let rel = @str.sliceClamped p (@str.len prefix) (@str.len p)
         let dst = lspJoinPathIo shadowRoot rel
-        let dstParent = parentPath dst
-        let _ = if @str.len dstParent > 0 then @fs.mkdirAll dstParent else ()
-        @fs.writeFile dst (@mutableMap.getOr overlays p "")
-      ) else ()
+        if not (validDocumentPath p) || hasBuildSegment p || not (safeComponents p 0 0) || not (safeComponents dst 0 0) then
+          raise (IoError { message = "refusing unsafe overlay path: " ++ p })
+        else (
+          let dstParent = parentPath dst
+          let _ = if @str.len dstParent > 0 then @fs.mkdirAll dstParent else ()
+          @fs.writeFile dst (@mutableMap.getOr overlays p "")
+        )
+      else ()
     applyOverlaysLoop overlays ks (i + 1) n realRoot shadowRoot
 
 fn hasOverlayUnder : MutableMap String String -> Array String -> Int -> Int -> String -> Bool
@@ -196,28 +341,34 @@ fn indexSrcFiles files i n pkgId shadowRoot realRoot fileToPkg allFiles =
     let _ = @mutableArray.push allFiles realF
     indexSrcFiles files (i + 1) n pkgId shadowRoot realRoot fileToPkg allFiles
 
-fn pushDiag : MutableMap String (Array LspDiagnostic) -> String -> LspDiagnostic -> Unit with { Mut }
-fn pushDiag diagMap file d =
-  let cur = @mutableMap.getOr diagMap file []
-  let out = @mutableArray.new ()
-  let _ = pushDiagsLoop cur 0 (@array.len cur) out
-  let _ = @mutableArray.push out d
-  @mutableMap.set diagMap file (@mutableArray.toArray out)
+fn pushDiagBuf : MutableMap String (MutableArray LspDiagnostic) -> String -> LspDiagnostic -> Unit with { Mut }
+fn pushDiagBuf diagBuf file d =
+  let arr =
+    if @mutableMap.has diagBuf file then @mutableMap.getOr diagBuf file (@mutableArray.new ())
+    else
+      let fresh = @mutableArray.new ()
+      let _ = @mutableMap.set diagBuf file fresh
+      fresh
+  if @mutableArray.len arr < maxDiagsPerFile () then
+    @mutableArray.push arr d
+  else ()
 
-fn pushDiagsLoop : Array LspDiagnostic -> Int -> Int -> MutableArray LspDiagnostic -> Unit with { Mut }
-fn pushDiagsLoop xs i n out =
-  if i < 0 || i >= n || i >= @array.len xs then ()
+fn finalizeDiagMapLoop : MutableMap String (MutableArray LspDiagnostic) -> Array String -> Int -> Int -> MutableMap String (Array LspDiagnostic) -> Unit with { Mut }
+fn finalizeDiagMapLoop src ks i n dst =
+  if i < 0 || i >= n || i >= @array.len ks then ()
   else
-    let _ = @mutableArray.push out (@array.at xs i)
-    pushDiagsLoop xs (i + 1) n out
+    let k = @array.at ks i
+    let arr = @mutableMap.getOr src k (@mutableArray.new ())
+    let _ = @mutableMap.set dst k (@mutableArray.toArray arr)
+    finalizeDiagMapLoop src ks (i + 1) n dst
 
-fn ensureFilesInMap : Array String -> Int -> Int -> MutableMap String (Array LspDiagnostic) -> Unit with { Mut }
-fn ensureFilesInMap files i n diagMap =
+fn ensureFilesInMap : Array String -> Int -> Int -> MutableMap String (MutableArray LspDiagnostic) -> Unit with { Mut }
+fn ensureFilesInMap files i n diagBuf =
   if i < 0 || i >= n || i >= @array.len files then ()
   else
     let f = @array.at files i
-    let _ = if not (@mutableMap.has diagMap f) then @mutableMap.set diagMap f [] else ()
-    ensureFilesInMap files (i + 1) n diagMap
+    let _ = if not (@mutableMap.has diagBuf f) then @mutableMap.set diagBuf f (@mutableArray.new ()) else ()
+    ensureFilesInMap files (i + 1) n diagBuf
 
 fn parseErrLocation : String -> String -> String -> String -> (String, Int, Int)
 fn parseErrLocation msg fallbackFile shadowRoot realRoot =
@@ -246,8 +397,8 @@ fn diagToLspMessage d =
   if @array.len d.helps > 0 then withNote ++ "\nhelp: " ++ @array.at d.helps 0
   else withNote
 
-fn pushUnifiedDiags : Array @diag.Diagnostic -> Int -> Int -> String -> String -> String -> MutableMap String (Array LspDiagnostic) -> Unit with { Mut }
-fn pushUnifiedDiags ds i n sourceLabel shadowRoot realRoot diagMap =
+fn pushUnifiedDiags : Array @diag.Diagnostic -> Int -> Int -> String -> String -> String -> MutableMap String (MutableArray LspDiagnostic) -> Unit with { Mut }
+fn pushUnifiedDiags ds i n sourceLabel shadowRoot realRoot diagBuf =
   if i < 0 || i >= n || i >= @array.len ds then ()
   else
     let d = @array.at ds i
@@ -261,28 +412,28 @@ fn pushUnifiedDiags ds i n sourceLabel shadowRoot realRoot diagMap =
     let sc = if d.span.startCol > 0 then d.span.startCol - 1 else 0
     let el = if d.span.endLine > 0 then d.span.endLine - 1 else sl
     let ec = if d.span.endCol > 0 && d.span.endCol > d.span.startCol then d.span.endCol - 1 else sc + 1
-    let _ = pushDiag diagMap realF (LspDiagnostic {
+    let _ = pushDiagBuf diagBuf realF (LspDiagnostic {
       range = LspRange { startLine = sl, startChar = sc, endLine = el, endChar = ec },
       severity = sev,
       source = sourceLabel,
       message = diagToLspMessage d
     })
-    pushUnifiedDiags ds (i + 1) n sourceLabel shadowRoot realRoot diagMap
+    pushUnifiedDiags ds (i + 1) n sourceLabel shadowRoot realRoot diagBuf
 
-fn addContractDiags : Array @prove.ContractProofResult -> Int -> Int -> String -> String -> MutableMap String (Array LspDiagnostic) -> Unit with { Mut }
-fn addContractDiags cs i n shadowRoot realRoot diagMap =
+fn addContractDiags : Array @prove.ContractProofResult -> Int -> Int -> String -> String -> MutableMap String (MutableArray LspDiagnostic) -> Unit with { Mut }
+fn addContractDiags cs i n shadowRoot realRoot diagBuf =
   if i < 0 || i >= n || i >= @array.len cs then ()
   else
     let c = @array.at cs i
     let _ =
       if not c.passed then (
         let d = @prove.contractFailureToDiagnostic c
-        pushUnifiedDiags [d] 0 1 "tky-prove" shadowRoot realRoot diagMap
+        pushUnifiedDiags [d] 0 1 "tky-prove" shadowRoot realRoot diagBuf
       ) else ()
-    addContractDiags cs (i + 1) n shadowRoot realRoot diagMap
+    addContractDiags cs (i + 1) n shadowRoot realRoot diagBuf
 
-fn addLintDiagsForFiles : AnalyzerState -> Array @pkg.PackageInfo -> Int -> Int -> String -> String -> MutableMap String (Array LspDiagnostic) -> Unit ! [IoError] with { Fs, Mut }
-fn addLintDiagsForFiles st pkgs i n shadowRoot realRoot diagMap =
+fn addLintDiagsForFiles : AnalyzerState -> Array @pkg.PackageInfo -> Int -> Int -> String -> String -> MutableMap String (MutableArray LspDiagnostic) -> Unit ! [IoError] with { Fs, Mut }
+fn addLintDiagsForFiles st pkgs i n shadowRoot realRoot diagBuf =
   if i < 0 || i >= n || i >= @array.len pkgs then ()
   else
     let pkg = @array.at pkgs i
@@ -290,13 +441,13 @@ fn addLintDiagsForFiles st pkgs i n shadowRoot realRoot diagMap =
       if not pkg.isStd then
         let opts = @check_lint.defaultUnifiedCheckOptions ()
         let noFmt = @check_lint.UnifiedCheckOptions { checkFmt = false, checkLint = opts.checkLint, importedAliases = opts.importedAliases }
-        let _ = addLintDiagsForPkgFiles st pkg.sourceFiles 0 (@array.len pkg.sourceFiles) noFmt shadowRoot realRoot diagMap
+        let _ = addLintDiagsForPkgFiles st pkg.sourceFiles 0 (@array.len pkg.sourceFiles) noFmt shadowRoot realRoot diagBuf
         ()
       else ()
-    addLintDiagsForFiles st pkgs (i + 1) n shadowRoot realRoot diagMap
+    addLintDiagsForFiles st pkgs (i + 1) n shadowRoot realRoot diagBuf
 
-fn addLintDiagsForPkgFiles : AnalyzerState -> Array String -> Int -> Int -> @check_lint.UnifiedCheckOptions -> String -> String -> MutableMap String (Array LspDiagnostic) -> Unit ! [IoError] with { Fs, Mut }
-fn addLintDiagsForPkgFiles st files i n opts shadowRoot realRoot diagMap =
+fn addLintDiagsForPkgFiles : AnalyzerState -> Array String -> Int -> Int -> @check_lint.UnifiedCheckOptions -> String -> String -> MutableMap String (MutableArray LspDiagnostic) -> Unit ! [IoError] with { Fs, Mut }
+fn addLintDiagsForPkgFiles st files i n opts shadowRoot realRoot diagBuf =
   if i < 0 || i >= n || i >= @array.len files then ()
   else
     let f = @array.at files i
@@ -308,22 +459,22 @@ fn addLintDiagsForPkgFiles st files i n opts shadowRoot realRoot diagMap =
     let _ =
       if @str.len src > 0 then
         let cdiags = @check_lint.runUnifiedCheck realF src opts (@array.empty ())
-        pushCheckDiags diagMap realF cdiags 0 (@array.len cdiags)
+        pushCheckDiags diagBuf realF cdiags 0 (@array.len cdiags)
       else ()
-    addLintDiagsForPkgFiles st files (i + 1) n opts shadowRoot realRoot diagMap
+    addLintDiagsForPkgFiles st files (i + 1) n opts shadowRoot realRoot diagBuf
 
-fn pushCheckDiags : MutableMap String (Array LspDiagnostic) -> String -> Array @check_lint.CheckDiag -> Int -> Int -> Unit with { Mut }
-fn pushCheckDiags diagMap file cdiags i n =
+fn pushCheckDiags : MutableMap String (MutableArray LspDiagnostic) -> String -> Array @check_lint.CheckDiag -> Int -> Int -> Unit with { Mut }
+fn pushCheckDiags diagBuf file cdiags i n =
   if i < 0 || i >= n || i >= @array.len cdiags then ()
   else
     let cd = @array.at cdiags i
     let d = @check_lint.checkDiagToDiagnostic cd
-    let _ = pushUnifiedDiags [d] 0 1 "tky-check" "" "" diagMap
+    let _ = pushUnifiedDiags [d] 0 1 "tky-check" "" "" diagBuf
     let _ = file
-    pushCheckDiags diagMap file cdiags (i + 1) n
+    pushCheckDiags diagBuf file cdiags (i + 1) n
 
-fn analyzeInner : AnalyzerState -> String -> String -> String -> Bool -> Array String -> MutableMap String (Array LspDiagnostic) -> Unit ! [IoError] with { Fs, Env, Mut, Async }
-fn analyzeInner st realRoot shadowRoot checkRoot useShadow overlayKeys diagMap =
+fn analyzeInner : AnalyzerState -> String -> String -> String -> Bool -> Array String -> MutableMap String (MutableArray LspDiagnostic) -> Unit ! [IoError] with { Fs, Env, Mut, Async }
+fn analyzeInner st realRoot shadowRoot checkRoot useShadow overlayKeys diagBuf =
   let _ =
     if useShadow && not (safeComponents shadowRoot 0 0) then raise (IoError { message = "invalid shadow directory" })
     else if useShadow then (
@@ -335,16 +486,17 @@ fn analyzeInner st realRoot shadowRoot checkRoot useShadow overlayKeys diagMap =
   let allFilesVec = @mutableArray.new ()
   let _ = indexPkgFiles graph.packages 0 (@array.len graph.packages) shadowRoot realRoot fileToPkg allFilesVec
   let allFiles = @mutableArray.toArray allFilesVec
-  let _ = ensureFilesInMap allFiles 0 (@array.len allFiles) diagMap
+  let _ = ensureFilesInMap allFiles 0 (@array.len allFiles) diagBuf
   let feRes = @types.checkWorkspaceWithDiagnostics graph @types.ModeNormal
-  let _ = pushUnifiedDiags feRes.diags 0 (@array.len feRes.diags) "tky" shadowRoot realRoot diagMap
+  let _ = pushUnifiedDiags feRes.diags 0 (@array.len feRes.diags) "tky" shadowRoot realRoot diagBuf
   let checked = feRes.inc.ws
   let _ =
     if not (@diag.hasErrorDiagnostics feRes.diags) then
       let contracts = @prove.verifyContracts checked
-      addContractDiags contracts 0 (@array.len contracts) shadowRoot realRoot diagMap
+      addContractDiags contracts 0 (@array.len contracts) shadowRoot realRoot diagBuf
     else ()
-  let _ = addLintDiagsForFiles st graph.packages 0 (@array.len graph.packages) shadowRoot realRoot diagMap
+  let _ = addLintDiagsForFiles st graph.packages 0 (@array.len graph.packages) shadowRoot realRoot diagBuf
+  let _ = evictCachesIfFull st realRoot
   @mutableMap.set st.caches realRoot (WorkspaceCache {
     valid = true,
     realRoot = realRoot,
@@ -353,33 +505,67 @@ fn analyzeInner st realRoot shadowRoot checkRoot useShadow overlayKeys diagMap =
     fileToPkg = fileToPkg
   })
 
+fn createTempShadowDir : Unit -> String ! [IoError] with { Fs, Env }
+fn createTempShadowDir () =
+  let base = @env.getOr "TMPDIR" "/tmp"
+  let prefix = if @str.endsWith base "/" then base else base ++ "/"
+  let dir = @fs.mkdtemp (prefix ++ "tky-lsp-shadow-XXXXXX")
+  if not (safeComponents dir 0 0) then
+    let _ = @fs.removeAll dir
+    raise (IoError { message = "unsafe temporary shadow directory" })
+  else dir
+
 pub fn analyzeForFile : AnalyzerState -> String -> MutableMap String (Array LspDiagnostic) with { Fs, Env, Mut, Async }
 pub fn analyzeForFile st filePath =
+  let diagBuf = @mutableMap.new ()
+  let _ = @mutableMap.set diagBuf filePath (@mutableArray.new ())
   let diagMap = @mutableMap.new ()
-  let _ = @mutableMap.set diagMap filePath []
-  let realRoot = if @mutableMap.has st.overlays filePath && safeComponents filePath 0 0 then findWorkspaceRoot filePath else ""
-  if @str.len realRoot == 0 then
+  let rootAllowed = @mutableArray.len st.allowedRoots == 0 || isUnderAnyAllowedRoot st.allowedRoots filePath 0
+  let realRoot =
+    if @mutableMap.has st.overlays filePath && not (hasBuildSegment filePath) && safeComponents filePath 0 0 && rootAllowed then
+      findWorkspaceRoot filePath
+    else ""
+  if @str.len realRoot == 0 || (@mutableArray.len st.allowedRoots > 0 && not (isUnderAnyAllowedRoot st.allowedRoots realRoot 0)) then (
+    let _ = finalizeDiagMapLoop diagBuf (@mutableMap.keys diagBuf) 0 (@array.len (@mutableMap.keys diagBuf)) diagMap
     diagMap
-  else (
+  ) else (
     let prevFiles = @mutableMap.getOr st.publishedFiles realRoot []
-    let _ = ensureFilesInMap prevFiles 0 (@array.len prevFiles) diagMap
+    let _ = ensureFilesInMap prevFiles 0 (@array.len prevFiles) diagBuf
     let overlayKeys = @mutableMap.keys st.overlays
     let useShadow = hasOverlayUnder st.overlays overlayKeys 0 (@array.len overlayKeys) realRoot
-    let shadowRoot = if useShadow then lspJoinPath realRoot "_build/lsp_shadow" else ""
+    let shadowRoot =
+      if useShadow then
+        createTempShadowDir () |> catch | IoError { message = _ } -> ""
+      else ""
     let checkRoot = if useShadow then shadowRoot else realRoot
     let _ =
-      analyzeInner st realRoot shadowRoot checkRoot useShadow overlayKeys diagMap
-        |> catch
-          | IoError { message } ->
-            let (errFile, l0, c0) = parseErrLocation message filePath shadowRoot realRoot
-            let rng = LspRange { startLine = l0, startChar = c0, endLine = l0, endChar = c0 + 1 }
-            pushDiag diagMap errFile (LspDiagnostic {
-              range = rng,
-              severity = 1,
-              source = "tky",
-              message = message
-            })
-    let _ = @mutableMap.set st.publishedFiles realRoot (@mutableMap.keys diagMap)
+      if useShadow && @str.len shadowRoot == 0 then
+        pushDiagBuf diagBuf filePath (LspDiagnostic {
+          range = LspRange { startLine = 0, startChar = 0, endLine = 0, endChar = 1 },
+          severity = 1,
+          source = "tky",
+          message = "failed to create temporary shadow workspace"
+        })
+      else
+        let _ =
+          analyzeInner st realRoot shadowRoot checkRoot useShadow overlayKeys diagBuf
+            |> catch
+              | IoError { message } ->
+                let (errFile, l0, c0) = parseErrLocation message filePath shadowRoot realRoot
+                let rng = LspRange { startLine = l0, startChar = c0, endLine = l0, endChar = c0 + 1 }
+                pushDiagBuf diagBuf errFile (LspDiagnostic {
+                  range = rng,
+                  severity = 1,
+                  source = "tky",
+                  message = message
+                })
+        if useShadow && @str.len shadowRoot > 0 then
+          let _ = @fs.removeAll shadowRoot |> catch | IoError { message = _ } -> ()
+          ()
+        else ()
+    let ks = @mutableMap.keys diagBuf
+    let _ = finalizeDiagMapLoop diagBuf ks 0 (@array.len ks) diagMap
+    let _ = @mutableMap.set st.publishedFiles realRoot ks
     diagMap
   )
 
@@ -555,14 +741,57 @@ fn formatAnonFieldsPretty xs i n b =
     let _ = @mutableBuffer.pushStr b (k ++ " : " ++ formatTyPretty t)
     formatAnonFieldsPretty xs (i + 1) n b
 
-fn formatExprBrief : @syntax.Expr -> String
+fn longestBacktickRun : String -> Int -> Int -> Int -> Int -> Int
+fn longestBacktickRun s i n cur best =
+  if i >= n then best
+  else if @str.byteAtOr s i (-1) == 96 then
+    let nextCur = cur + 1
+    let nextBest = if nextCur > best then nextCur else best
+    longestBacktickRun s (i + 1) n nextCur nextBest
+  else
+    longestBacktickRun s (i + 1) n 0 best
+
+fn repeatBackticks : Int -> MutableBuffer -> String with { Mut }
+fn repeatBackticks count buf =
+  if count <= 0 then @mutableBuffer.toString buf
+  else
+    let _ = @mutableBuffer.pushByte buf 96
+    repeatBackticks (count - 1) buf
+
+pub fn wrapCodeFence : String -> String with { Mut }
+pub fn wrapCodeFence body =
+  let longest = longestBacktickRun body 0 (@str.len body) 0 0
+  let fenceLen = if longest >= 3 then longest + 1 else 3
+  let fence = repeatBackticks fenceLen (@mutableBuffer.new ())
+  fence ++ "tsukuyomi\n" ++ body ++ "\n" ++ fence
+
+fn escapeHoverStrLitLoop : String -> Int -> Int -> MutableBuffer -> String with { Mut }
+fn escapeHoverStrLitLoop s i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let b = @str.byteAtOr s i (-1)
+    let _ =
+      if b == 92 then @mutableBuffer.pushStr buf "\\\\"
+      else if b == 34 then @mutableBuffer.pushStr buf "\\\""
+      else if b == 10 then @mutableBuffer.pushStr buf "\\n"
+      else if b == 13 then @mutableBuffer.pushStr buf "\\r"
+      else if b == 9 then @mutableBuffer.pushStr buf "\\t"
+      else if (b >= 0 && b < 32) || b == 127 then @mutableBuffer.pushStr buf "\\x"
+      else @mutableBuffer.pushByte buf b
+    escapeHoverStrLitLoop s (i + 1) n buf
+
+fn escapeHoverStrLit : String -> String with { Mut }
+fn escapeHoverStrLit s =
+  escapeHoverStrLitLoop s 0 (@str.len s) (@mutableBuffer.new ())
+
+fn formatExprBrief : @syntax.Expr -> String with { Mut }
 fn formatExprBrief e =
   match e with
     | @syntax.EInt n _ -> @int.toString n
     | @syntax.EIntBig s _ -> s
     | @syntax.EFloat s _ -> s
     | @syntax.EBool b _ -> if b then "true" else "false"
-    | @syntax.EStr s _ -> "\"" ++ s ++ "\""
+    | @syntax.EStr s _ -> "\"" ++ escapeHoverStrLit s ++ "\""
     | @syntax.EUnit _ -> "()"
     | @syntax.EVar q -> if @str.len q.alias > 0 then "@" ++ q.alias ++ "." ++ q.name else q.name
     | @syntax.EField inner field _ -> formatExprBrief inner ++ "." ++ field
@@ -624,7 +853,6 @@ fn appendParamRefis ws ptys i n b =
 fn formatFnHover : @types.CheckedWorkspace -> @types.FnInfo -> String with { Mut }
 fn formatFnHover ws finfo =
   let b = @mutableBuffer.new ()
-  let _ = @mutableBuffer.pushStr b "```tsukuyomi\n"
   let _ = @mutableBuffer.pushStr b (formatVis finfo.vis ++ " fn " ++ finfo.name ++ " : ")
   let _ =
     if @array.len finfo.paramTys == 0 then @mutableBuffer.pushStr b "Unit"
@@ -634,8 +862,7 @@ fn formatFnHover ws finfo =
   let _ = appendClauseLines "requires" finfo.reqExprs 0 (@array.len finfo.reqExprs) b
   let _ = appendClauseLines "ensures" finfo.ensExprs 0 (@array.len finfo.ensExprs) b
   let _ = appendParamRefis ws finfo.paramTys 0 (@array.len finfo.paramTys) b
-  let _ = @mutableBuffer.pushStr b "\n```"
-  @mutableBuffer.toString b
+  wrapCodeFence (@mutableBuffer.toString b)
 
 fn formatForeignHover : @types.ForeignFnInfo -> String with { Mut }
 fn formatForeignHover ff =
@@ -652,26 +879,24 @@ fn formatForeignHover ff =
   let asyncStr = if ff.isAsync then " async" else ""
   let header =
     if @str.len ff.modulePath > 0 then
-      formatVis ff.vis ++ " foreign " ++ abiStr ++ pureStr ++ asyncStr ++ " \"" ++ ff.modulePath ++ "\" \"" ++ ff.symbol ++ "\""
+      formatVis ff.vis ++ " foreign " ++ abiStr ++ pureStr ++ asyncStr ++ " \"" ++ escapeHoverStrLit ff.modulePath ++ "\" \"" ++ escapeHoverStrLit ff.symbol ++ "\""
     else
-      formatVis ff.vis ++ " foreign " ++ abiStr ++ " \"" ++ ff.symbol ++ "\""
+      formatVis ff.vis ++ " foreign " ++ abiStr ++ " \"" ++ escapeHoverStrLit ff.symbol ++ "\""
   let b = @mutableBuffer.new ()
-  let _ = @mutableBuffer.pushStr b "```tsukuyomi\n"
   let _ = @mutableBuffer.pushStr b (header ++ "\n  fn " ++ ff.name ++ " : ")
   let _ =
     if @array.len ff.paramTys == 0 then @mutableBuffer.pushStr b "Unit"
     else formatTyList ff.paramTys 0 (@array.len ff.paramTys) " -> " b
   let _ = @mutableBuffer.pushStr b (" -> " ++ formatTyPretty ff.retTy)
   let _ = @mutableBuffer.pushStr b (formatEffectRow ff.effects)
-  let _ = @mutableBuffer.pushStr b "\n```"
-  @mutableBuffer.toString b
+  wrapCodeFence (@mutableBuffer.toString b)
 
 fn formatUiViewHover : @types.UiViewInfo -> String with { Mut }
 fn formatUiViewHover uv =
-  "```tsukuyomi\n"
-    ++ formatVis uv.vis ++ " fn " ++ uv.planFnName ++ " : @ui.ReactiveScope -> @ui.ReadSignal " ++ formatTyPretty uv.modelTy ++ " -> @ui.TemplatePlan\n"
-    ++ "-- " ++ @ui_plan.formatPlanSummary uv.plan
-    ++ "\n```"
+  wrapCodeFence (
+    formatVis uv.vis ++ " fn " ++ uv.planFnName ++ " : @ui.ReactiveScope -> @ui.ReadSignal " ++ formatTyPretty uv.modelTy ++ " -> @ui.TemplatePlan\n"
+      ++ "-- " ++ @ui_plan.formatPlanSummary uv.plan
+  )
 
 fn dummyUiViewInfo : Unit -> @types.UiViewInfo
 fn dummyUiViewInfo () =
@@ -696,7 +921,7 @@ fn formatLayerHover linfo =
       | @syntax.LayerEffect _ -> "effect layer"
       | @syntax.LayerScoped _ _ _ -> "scoped layer"
   let eff = @types.EffectRow { errors = linfo.errors, caps = linfo.reqCaps, hasLinear = false }
-  "```tsukuyomi\n" ++ formatVis linfo.vis ++ " " ++ kindPrefix ++ " " ++ linfo.name ++ " : " ++ capDisplayName linfo.provides ++ formatEffectRow eff ++ "\n```"
+  wrapCodeFence (formatVis linfo.vis ++ " " ++ kindPrefix ++ " " ++ linfo.name ++ " : " ++ capDisplayName linfo.provides ++ formatEffectRow eff)
 
 fn ensureCache : AnalyzerState -> String -> WorkspaceCache with { Fs, Env, Mut, Async }
 fn ensureCache st filePath =
@@ -829,7 +1054,7 @@ pub fn hoverAt st filePath line0 col0 =
     if not okPkg then (false, "")
     else if sym.name == "self" && sym.alias == "" then
       let (desc, _) = predicateSymbol pkg filePath text (line0 + 1) (col0 + 1) sym.member
-      if desc == "" then (false, "") else (true, "```tsukuyomi\n" ++ desc ++ "\n```")
+      if desc == "" then (false, "") else (true, wrapCodeFence desc)
     else if @map.has pkg.fns sym.name then (
       let dummyF = @types.FnInfo {
         name = "", vis = @syntax.VisPrivate, params = [], paramTys = [], retTy = @types.TUnit,
@@ -873,7 +1098,7 @@ pub fn hoverAt st filePath line0 col0 =
       }
       let refi = @map.getOr pkg.refinements sym.name dummyR
       let deriv = if refi.derivesSchema then " deriving (Schema)" else ""
-      (true, "```tsukuyomi\n" ++ formatVis refi.vis ++ " type " ++ refi.id.name ++ " = " ++ formatTyPretty refi.baseTy ++ " where " ++ formatExprBrief refi.predicate ++ deriv ++ "\n```")
+      (true, wrapCodeFence (formatVis refi.vis ++ " type " ++ refi.id.name ++ " = " ++ formatTyPretty refi.baseTy ++ " where " ++ formatExprBrief refi.predicate ++ deriv))
     ) else if @map.has pkg.records sym.name then (
       let dummyRec = @types.RecordInfo {
         id = dummyDef (), name = "", vis = @syntax.VisPrivate, typeParams = [],
@@ -892,7 +1117,7 @@ pub fn hoverAt st filePath line0 col0 =
             if note != "" && sym.alias != "" then ("", "")
             else (" where " ++ formatExprBrief w.predicate, "\n" ++ rec.name ++ ".decode : " ++ formatTyPretty (@types.recordInputTy rec) ++ " -> " ++ title ++ " ! [RefinementError] with {}")
           | None -> ("", "")
-      (true, "```tsukuyomi\n" ++ formatVis rec.vis ++ " record " ++ title ++ pred ++ deriv ++ decoder ++ "\n```" ++ note)
+      (true, wrapCodeFence (formatVis rec.vis ++ " record " ++ title ++ pred ++ deriv ++ decoder) ++ note)
     ) else if @map.has pkg.adts sym.name then (
       let dummyA = @types.AdtInfo {
         id = dummyDef (), vis = @syntax.VisPrivate, typeParams = [], variants = [], derivesSchema = false, schemaOpts = @types.emptySchemaDeriveOpts (), isFiberLocal = false, span = dummySpan ()
