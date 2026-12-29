@@ -543,6 +543,13 @@ pub fn runCooperativeRace(
     return true;
 }
 
+fn checkDeadlineImpl(ctx: *abi.TkyFiberCtx, fib: *WasmFiber) void {
+    if (fib.deadline_ns > 0 and monotonicNowNs() >= fib.deadline_ns) {
+        fib.cancelled = 1;
+        if (ctx.cancel_mask_depth == 0) ctx.cancelled = 1;
+    }
+}
+
 pub fn runTimeoutRace(
     ctx: *abi.TkyFiberCtx,
     env: ?*const abi.TkyEnv,
@@ -556,6 +563,7 @@ pub fn runTimeoutRace(
         out_val.* = .{ .value = makeTimeoutError(ms) };
         return;
     }
+    shared_state.registerDeadlineCheckHook(checkDeadlineImpl);
     if (spawnCoroFiber(env, thunk)) |lf| {
         const timer_f = spawnTimerFiber(env, ms);
         const saved_fib = ctx.fiber;

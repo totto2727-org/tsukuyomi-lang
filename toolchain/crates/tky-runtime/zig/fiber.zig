@@ -417,7 +417,11 @@ pub fn fiberUnref(f_opt: ?*TkyFiber) void {
         f.wait_wake_kind = .none;
         f.wait_wake_ptr = null;
         releaseWakeHook(wk, wp);
-        std.c.free(@ptrCast(f));
+        if (f.is_main) {
+            std.c.free(@ptrCast(f));
+        } else {
+            rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyFiber));
+        }
     }
 }
 
@@ -439,7 +443,7 @@ fn workerPushLocal(w: *TkyWorker, f: *TkyFiber) void {
     mutexUnlock(&w.local_mu);
 }
 
-fn workerPushBatchLocal(w: *TkyWorker, head: *TkyFiber, tail: *TkyFiber, count: u32) void {
+pub fn workerPushBatchLocal(w: *TkyWorker, head: *TkyFiber, tail: *TkyFiber, count: u32) void {
     tail.next = null;
     mutexLock(&w.local_mu);
     if (w.local_tail) |old_tail| {
@@ -531,19 +535,43 @@ pub fn workerStealFromOthers(self: *TkyWorker, nw: usize, seq_cst_check: bool) ?
     return null;
 }
 
-pub fn globalPop() ?*TkyFiber {
+pub fn globalPop(w: *TkyWorker, nw: usize) ?*TkyFiber {
     if (@atomicLoad(u32, &g_sched.global_len, .acquire) == 0) return null;
     mutexLock(&g_sched.run_mu);
-    const f = g_sched.run_head orelse {
+    const first = g_sched.run_head orelse {
         mutexUnlock(&g_sched.run_mu);
         return null;
     };
-    g_sched.run_head = f.next;
-    if (g_sched.run_head == null) g_sched.run_tail = null;
-    f.next = null;
-    _ = @atomicRmw(u32, &g_sched.global_len, .Sub, 1, .monotonic);
+    const cur_len = @atomicLoad(u32, &g_sched.global_len, .monotonic);
+    const want: u32 = @min(@max(cur_len / @max(@as(u32, @intCast(nw)), 1), 1), @as(u32, STEAL_BATCH_MAX));
+    var extra_head: ?*TkyFiber = null;
+    var extra_tail: ?*TkyFiber = null;
+    var extra_count: u32 = 0;
+    var cur = first.next;
+    first.next = null;
+    var taken: u32 = 1;
+    while (taken < want) {
+        const node = cur orelse break;
+        cur = node.next;
+        node.next = null;
+        if (extra_tail) |et| {
+            et.next = node;
+            extra_tail = node;
+        } else {
+            extra_head = node;
+            extra_tail = node;
+        }
+        taken += 1;
+        extra_count += 1;
+    }
+    g_sched.run_head = cur;
+    if (cur == null) g_sched.run_tail = null;
+    _ = @atomicRmw(u32, &g_sched.global_len, .Sub, taken, .monotonic);
     mutexUnlock(&g_sched.run_mu);
-    return f;
+    if (extra_head) |eh| {
+        workerPushBatchLocal(w, eh, extra_tail.?, extra_count);
+    }
+    return first;
 }
 
 fn wakeSyncWaiterIfPresent(f: *TkyFiber) bool {
@@ -1052,7 +1080,7 @@ fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn)
         mf.* = .{ .hdr = .{ .resume_fn = syncMainResume, .drop_fn = syncMainDrop }, .entry = entry.? };
         break :blk &mf.hdr;
     };
-    const main_fiber = fiberCreateStacklessFromFrame(true, main_frame, null, null);
+    const main_fiber = fiberCreateStacklessFromFrame(true, main_frame, null, null, null);
     schedEnqueue(main_fiber);
 
     const WORKER_MIN_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -1213,7 +1241,7 @@ pub fn runParallelChunks(
         const tf = allocCoroFrame(TkyNativeTaskFrame, nativeTaskResume, nativeTaskDrop);
         tf.native_fn = native_fn;
         tf.native_arg = @ptrCast(tasks_ptr + c * task_stride);
-        const child = fiberCreateStacklessFromFrame(false, &tf.hdr, env, null);
+        const child = fiberCreateStacklessFromFrame(false, &tf.hdr, env, null, ctx);
         child.zip_group = group;
         children[c] = child;
         g_fibers[c] = child;

@@ -678,3 +678,134 @@ test "fast-path eq/cmp/hash match compound worklist paths and map/set hooks" {
     }
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+test "direct SipHash-1-3 parity, shallow/deep drop & promote, and cached map slot hash + clear reuse" {
+    _ = c.pthread_mutex_lock(&shared_state.g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&shared_state.g_rt_test_mu);
+
+    // 1. Direct SipHash-1-3 parity with std.crypto.auth.siphash.SipHash64(1, 3)
+    const SipRef = std.crypto.auth.siphash.SipHash64(1, 3);
+    const key = [16]u8{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f };
+    const k0 = std.mem.readInt(u64, key[0..8], .little);
+    const k1 = std.mem.readInt(u64, key[8..16], .little);
+    const domain: u64 = 0x0000_0001_0000_0000;
+    const rc_values = @import("rc_values.zig");
+
+    var dom_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &dom_bytes, domain, .little);
+    var val_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &val_bytes, 0xdead_beef_cafe_babe, .little);
+    var ref_u64 = SipRef.init(&key);
+    ref_u64.update(&dom_bytes);
+    ref_u64.update(&val_bytes);
+    const exp_u64_full = ref_u64.finalInt();
+    const exp_u64: u32 = @truncate(exp_u64_full ^ (exp_u64_full >> 32));
+    try std.testing.expectEqual(exp_u64, rc_values.sipHash13U64(k0, k1, domain, 0xdead_beef_cafe_babe));
+
+    const sample = "0123456789abcdefXYZ!";
+    for (0..sample.len + 1) |len| {
+        var ref_b = SipRef.init(&key);
+        ref_b.update(&dom_bytes);
+        ref_b.update(sample[0..len]);
+        const full = ref_b.finalInt();
+        const exp: u32 = @truncate(full ^ (full >> 32));
+        try std.testing.expectEqual(exp, rc_values.sipHash13Bytes(k0, k1, domain, sample[0..len]));
+    }
+
+    const base = rc.tky_live_allocations();
+
+    // 2. Shallow (multi-leaf + 1 deep child) and deep binary-tree drop & promote, plus val-arrays len <= 8 and > 8
+    const s1 = string.tky_str_from_cstr("leaf-a");
+    const s2 = string.tky_str_from_cstr("leaf-b");
+    const arr_small_elems = [_]abi.TkyVal{ s1, s2, abi.tkyInt(1), abi.tkyInt(2) };
+    const arr_small = collections.tky_array_new(4, &arr_small_elems);
+    const arr_large_elems = [_]abi.TkyVal{ s1, s2, s1, s2, s1, s2, s1, s2, s1, s2 };
+    const arr_large = collections.tky_array_new(10, &arr_large_elems);
+    rc.release(s1);
+    rc.release(s2);
+    rc.tky_promote_shared_val(arr_small);
+    rc.tky_promote_shared_val(arr_large);
+    try std.testing.expectEqual(abi.SHARED_ATOMIC, abi.objMeta(arr_small.payload.obj.?).shared);
+    try std.testing.expectEqual(abi.SHARED_ATOMIC, abi.objMeta(arr_large.payload.obj.?).shared);
+    rc.release(arr_small);
+    rc.release(arr_large);
+
+    // Binary tree of depth 7 (127 boxes, every internal node has 2 non-leaf children -> hits remainder slow paths)
+    const TreeBuilder = struct {
+        fn build(depth: usize) abi.TkyVal {
+            if (depth == 0) {
+                const lf = string.tky_str_from_cstr("tree-leaf");
+                const fs = [_]abi.TkyVal{ lf, abi.tkyInt(1) };
+                const node = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &fs);
+                rc.release(lf);
+                return node;
+            }
+            const left = build(depth - 1);
+            const right = build(depth - 1);
+            const fs = [_]abi.TkyVal{ left, right };
+            const node = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &fs);
+            rc.release(left);
+            rc.release(right);
+            return node;
+        }
+    };
+    const tree = TreeBuilder.build(7);
+    rc.tky_promote_shared_val(tree);
+    rc.release(tree);
+
+    // 3. Cached TkyMapSlot hash across rehash, clone, remove, and clear-reuse (cap <= 256 keeps buffer)
+    const mm = collections.tky_mut_map_new();
+    const mm_obj: *abi.TkyMap = @ptrCast(@alignCast(mm.payload.obj.?));
+    var key_buf: [16]u8 = undefined;
+    for (0..40) |i| {
+        const ks = std.fmt.bufPrint(&key_buf, "k-{d}", .{i}) catch unreachable;
+        const kv = string.tky_str_new(ks.ptr, ks.len);
+        collections.tky_mut_map_set(mm, kv, abi.tkyInt(@intCast(i * 3)));
+        rc.release(kv);
+    }
+    try std.testing.expectEqual(@as(i64, 40), collections.tky_mut_map_len(mm));
+    const slots_before_clear = mm_obj.slots;
+    const cap_before_clear = mm_obj.cap;
+    try std.testing.expect(cap_before_clear > 0 and cap_before_clear <= 256);
+
+    // Clone (via immutable conversion on shared ref) and verify every entry's cached hash works
+    const keep_mm = rc.retain(mm);
+    const imm = collections.tky_mut_map_to_map(mm);
+    rc.release(keep_mm);
+    for (0..40) |i| {
+        const ks = std.fmt.bufPrint(&key_buf, "k-{d}", .{i}) catch unreachable;
+        const kv = string.tky_str_new(ks.ptr, ks.len);
+        const got = collections.tky_imap_get_or(imm, kv, abi.tkyInt(-1));
+        rc.release(kv);
+        try std.testing.expectEqual(@as(i64, @intCast(i * 3)), got.payload.i64_val);
+    }
+    rc.release(imm);
+
+    collections.tky_mut_map_clear(mm);
+    try std.testing.expectEqual(@as(i64, 0), collections.tky_mut_map_len(mm));
+    try std.testing.expectEqual(slots_before_clear, mm_obj.slots);
+    try std.testing.expectEqual(cap_before_clear, mm_obj.cap);
+
+    // Re-insert and remove after clear reuse
+    const k0_str = string.tky_str_from_cstr("k-0");
+    collections.tky_mut_map_set(mm, k0_str, abi.tkyInt(999));
+    try std.testing.expectEqual(@as(i64, 999), collections.tky_mut_map_get_or(mm, k0_str, abi.tkyInt(-1)).payload.i64_val);
+    collections.tky_mut_map_remove(mm, k0_str);
+    try std.testing.expect(!collections.tky_mut_map_has(mm, k0_str));
+    rc.release(k0_str);
+    rc.release(mm);
+
+    // MutableSet clear-reuse
+    const ms = collections.tky_mut_set_new();
+    const s_el = string.tky_str_from_cstr("elem-1");
+    collections.tky_mut_set_add(ms, s_el);
+    try std.testing.expect(collections.tky_mut_set_has(ms, s_el));
+    collections.tky_mut_set_clear(ms);
+    try std.testing.expect(!collections.tky_mut_set_has(ms, s_el));
+    collections.tky_mut_set_add(ms, s_el);
+    try std.testing.expect(collections.tky_mut_set_has(ms, s_el));
+    rc.release(s_el);
+    rc.release(ms);
+
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}

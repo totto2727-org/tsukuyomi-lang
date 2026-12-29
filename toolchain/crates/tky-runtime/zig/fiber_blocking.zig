@@ -453,7 +453,7 @@ fn arrayParallelResume(
         for (0..n_chunks) |c| {
             const pcf = allocCoroFrame(TkyParChunkFrame, parChunkResume, parChunkDrop);
             pcf.task = tasks_typed[c];
-            const child = fiberCreateStacklessFromFrame(false, &pcf.hdr, env, null);
+            const child = fiberCreateStacklessFromFrame(false, &pcf.hdr, env, null, ctx);
             child.zip_group = group;
             children[c] = child;
             g_fibers[c] = child;

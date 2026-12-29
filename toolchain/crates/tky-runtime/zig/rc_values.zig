@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const abi = @import("abi.zig");
 const rc_module = @import("rc.zig");
 const is_wasm = rc_module.is_wasm;
+const sys = if (is_wasm) @import("libc_wasm32.zig") else std.c;
 const fiber = if (is_wasm) @import("fiber_wasm32.zig") else @import("fiber.zig");
 const wasi = if (is_wasm) @import("wasi.zig") else struct {};
 const collections = @import("collections.zig");
@@ -111,10 +112,17 @@ pub export fn tky_option_some(val: abi.TkyVal) callconv(.c) abi.TkyVal {
 
 const SipHash13 = std.crypto.auth.siphash.SipHash64(1, 3);
 var g_hash_key: [16]u8 = @splat(0);
+var g_hash_k0: u64 = 0;
+var g_hash_k1: u64 = 0;
 var g_hash_key_state: u32 = 0; // 0 = uninit, 1 = initing, 2 = ready
 
+fn storeHashKeyWords() void {
+    g_hash_k0 = std.mem.readInt(u64, g_hash_key[0..8], .little);
+    g_hash_k1 = std.mem.readInt(u64, g_hash_key[8..16], .little);
+}
+
 fn initHashKey() void {
-    if (@atomicLoad(u32, &g_hash_key_state, .acquire) == 2) return;
+    if (if (comptime is_wasm) g_hash_key_state == 2 else @atomicLoad(u32, &g_hash_key_state, .acquire) == 2) return;
     if (comptime is_wasm) {
         if (wasi.random_get(&g_hash_key, g_hash_key.len) != wasi.ERRNO_SUCCESS) {
             var seed: u64 = wasi.nowNs(wasi.CLOCK_MONOTONIC) ^ @as(u64, @intFromPtr(&g_hash_key));
@@ -125,7 +133,8 @@ fn initHashKey() void {
                 std.mem.writeInt(u64, g_hash_key[i * 8 ..][0..8], seed, .little);
             }
         }
-        @atomicStore(u32, &g_hash_key_state, 2, .release);
+        storeHashKeyWords();
+        g_hash_key_state = 2;
         return;
     }
     if (@cmpxchgStrong(u32, &g_hash_key_state, 0, 1, .acq_rel, .acquire) != null) {
@@ -180,12 +189,89 @@ fn initHashKey() void {
             std.mem.writeInt(u64, g_hash_key[i * 8 ..][0..8], seed, .little);
         }
     }
+    storeHashKeyWords();
     @atomicStore(u32, &g_hash_key_state, 2, .release);
 }
 
-inline fn getHashKey() *const [16]u8 {
-    if (@atomicLoad(u32, &g_hash_key_state, .acquire) != 2) initHashKey();
-    return &g_hash_key;
+inline fn ensureHashKeyReady() void {
+    const ready = if (comptime is_wasm) g_hash_key_state == 2 else @atomicLoad(u32, &g_hash_key_state, .acquire) == 2;
+    if (!ready) initHashKey();
+}
+
+const SipState = struct {
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+
+    inline fn init(k0: u64, k1: u64) SipState {
+        return .{
+            .v0 = k0 ^ 0x736f6d6570736575,
+            .v1 = k1 ^ 0x646f72616e646f6d,
+            .v2 = k0 ^ 0x6c7967656e657261,
+            .v3 = k1 ^ 0x7465646279746573,
+        };
+    }
+
+    inline fn round(self: *SipState) void {
+        self.v0 +%= self.v1;
+        self.v1 = std.math.rotl(u64, self.v1, 13);
+        self.v1 ^= self.v0;
+        self.v0 = std.math.rotl(u64, self.v0, 32);
+        self.v2 +%= self.v3;
+        self.v3 = std.math.rotl(u64, self.v3, 16);
+        self.v3 ^= self.v2;
+        self.v0 +%= self.v3;
+        self.v3 = std.math.rotl(u64, self.v3, 21);
+        self.v3 ^= self.v0;
+        self.v2 +%= self.v1;
+        self.v1 = std.math.rotl(u64, self.v1, 17);
+        self.v1 ^= self.v2;
+        self.v2 = std.math.rotl(u64, self.v2, 32);
+    }
+
+    inline fn compress(self: *SipState, m: u64) void {
+        self.v3 ^= m;
+        self.round();
+        self.v0 ^= m;
+    }
+
+    inline fn finishU32(self: *SipState) u32 {
+        self.v2 ^= 0xff;
+        self.round();
+        self.round();
+        self.round();
+        const out = self.v0 ^ self.v1 ^ self.v2 ^ self.v3;
+        return @truncate(out ^ (out >> 32));
+    }
+};
+
+pub fn sipHash13U64(k0: u64, k1: u64, domain: u64, x: u64) u32 {
+    var st = SipState.init(k0, k1);
+    st.compress(domain);
+    st.compress(x);
+    st.compress(@as(u64, 16) << 56);
+    return st.finishU32();
+}
+
+pub fn sipHash13Bytes(k0: u64, k1: u64, domain: u64, bytes: []const u8) u32 {
+    var st = SipState.init(k0, k1);
+    st.compress(domain);
+    var off: usize = 0;
+    while (off + 8 <= bytes.len) : (off += 8) {
+        st.compress(std.mem.readInt(u64, bytes[off..][0..8], .little));
+    }
+    var tail: u64 = @as(u64, @as(u8, @truncate(bytes.len +% 8))) << 56;
+    const rem = bytes.len - off;
+    if (rem >= 7) tail |= @as(u64, bytes[off + 6]) << 48;
+    if (rem >= 6) tail |= @as(u64, bytes[off + 5]) << 40;
+    if (rem >= 5) tail |= @as(u64, bytes[off + 4]) << 32;
+    if (rem >= 4) tail |= @as(u64, bytes[off + 3]) << 24;
+    if (rem >= 3) tail |= @as(u64, bytes[off + 2]) << 16;
+    if (rem >= 2) tail |= @as(u64, bytes[off + 1]) << 8;
+    if (rem >= 1) tail |= @as(u64, bytes[off]);
+    st.compress(tail);
+    return st.finishU32();
 }
 
 inline fn sipFeedU8(h: *SipHash13, x: u8) void {
@@ -297,15 +383,13 @@ var g_set_has_hook: usize = 0;
 
 pub fn registerMapHooks(find_fn: MapFindHookFn, set_has_fn: SetHasHookFn) void {
     if (comptime is_wasm) {
+        if (g_set_has_hook != 0) return;
         g_map_find_hook = @intFromPtr(find_fn);
         g_set_has_hook = @intFromPtr(set_has_fn);
     } else {
-        if (@atomicLoad(usize, &g_map_find_hook, .acquire) == 0) {
-            @atomicStore(usize, &g_map_find_hook, @intFromPtr(find_fn), .release);
-        }
-        if (@atomicLoad(usize, &g_set_has_hook, .acquire) == 0) {
-            @atomicStore(usize, &g_set_has_hook, @intFromPtr(set_has_fn), .release);
-        }
+        if (@atomicLoad(usize, &g_set_has_hook, .acquire) != 0) return;
+        @atomicStore(usize, &g_map_find_hook, @intFromPtr(find_fn), .release);
+        @atomicStore(usize, &g_set_has_hook, @intFromPtr(set_has_fn), .release);
     }
 }
 
@@ -860,71 +944,32 @@ const KeyedHashItem = struct {
 
 /// Keyed SipHash-1-3 hash for open-addressing hash-table buckets in collections.zig.
 pub fn valHashKeyedU32(root: abi.TkyVal) u32 {
-    const key = getHashKey();
-    var hasher = SipHash13.init(key);
-    switch (root.tag) {
-        abi.TKY_TAG_UNIT => {
-            var buf: [4]u8 = undefined;
-            std.mem.writeInt(u32, &buf, abi.TKY_TAG_UNIT, .little);
-            hasher.update(&buf);
-        },
-        abi.TKY_TAG_INT, abi.TKY_TAG_UINT => {
-            var buf: [12]u8 = undefined;
-            std.mem.writeInt(u32, buf[0..4], root.tag, .little);
-            std.mem.writeInt(u64, buf[4..12], root.payload.u64_val, .little);
-            hasher.update(&buf);
-        },
-        abi.TKY_TAG_F64 => {
+    ensureHashKeyReady();
+    const k0 = g_hash_k0;
+    const k1 = g_hash_k1;
+    return switch (root.tag) {
+        abi.TKY_TAG_UNIT => sipHash13U64(k0, k1, abi.TKY_TAG_UNIT, 0),
+        abi.TKY_TAG_INT, abi.TKY_TAG_UINT => sipHash13U64(k0, k1, root.tag, root.payload.u64_val),
+        abi.TKY_TAG_F64 => blk: {
             const d: f64 = if (root.payload.f64_val == 0.0) 0.0 else root.payload.f64_val;
-            var buf: [12]u8 = undefined;
-            std.mem.writeInt(u32, buf[0..4], abi.TKY_TAG_F64, .little);
-            std.mem.writeInt(u64, buf[4..12], abi.f64ToBits(d), .little);
-            hasher.update(&buf);
+            break :blk sipHash13U64(k0, k1, abi.TKY_TAG_F64, abi.f64ToBits(d));
         },
-        abi.TKY_TAG_F32 => {
+        abi.TKY_TAG_F32 => blk: {
             const f: f32 = if (root.payload.f32_val == 0.0) 0.0 else root.payload.f32_val;
-            var buf: [8]u8 = undefined;
-            std.mem.writeInt(u32, buf[0..4], abi.TKY_TAG_F32, .little);
-            std.mem.writeInt(u32, buf[4..8], abi.f32ToBits(f), .little);
-            hasher.update(&buf);
+            break :blk sipHash13U64(k0, k1, abi.TKY_TAG_F32, @as(u64, abi.f32ToBits(f)));
         },
-        abi.TKY_TAG_BOOL => {
-            var buf: [5]u8 = undefined;
-            std.mem.writeInt(u32, buf[0..4], abi.TKY_TAG_BOOL, .little);
-            buf[4] = @intFromBool(root.payload.b_val);
-            hasher.update(&buf);
-        },
-        abi.TKY_TAG_OBJ => {
-            const o = root.payload.obj orelse {
-                var buf: [8]u8 = undefined;
-                std.mem.writeInt(u32, buf[0..4], abi.TKY_TAG_OBJ, .little);
-                std.mem.writeInt(u32, buf[4..8], 0, .little);
-                hasher.update(&buf);
-                const out = hasher.finalInt();
-                return @truncate(out ^ (out >> 32));
-            };
+        abi.TKY_TAG_BOOL => sipHash13U64(k0, k1, abi.TKY_TAG_BOOL, @intFromBool(root.payload.b_val)),
+        abi.TKY_TAG_OBJ => blk: {
+            const o = root.payload.obj orelse break :blk sipHash13U64(k0, k1, abi.TKY_TAG_OBJ, 0);
             if (o.kind == abi.TKY_OBJ_STRING) {
                 const s: *const abi.TkyString = @ptrCast(@alignCast(o));
-                var buf: [20]u8 = undefined;
-                std.mem.writeInt(u32, buf[0..4], abi.TKY_TAG_OBJ, .little);
-                std.mem.writeInt(u32, buf[4..8], abi.TKY_OBJ_STRING, .little);
-                std.mem.writeInt(u32, buf[8..12], o.tag, .little);
-                std.mem.writeInt(u64, buf[12..20], @as(u64, s.len), .little);
-                hasher.update(&buf);
-                hasher.update(s.slice());
-                const out = hasher.finalInt();
-                return @truncate(out ^ (out >> 32));
+                const domain: u64 = (@as(u64, abi.TKY_OBJ_STRING) << 32) | o.tag;
+                break :blk sipHash13Bytes(k0, k1, domain, s.slice());
             }
-            return valHashKeyedCompoundSlow(root, key);
+            break :blk valHashKeyedCompoundSlow(root, &g_hash_key);
         },
-        else => {
-            var buf: [4]u8 = undefined;
-            std.mem.writeInt(u32, &buf, root.tag, .little);
-            hasher.update(&buf);
-        },
-    }
-    const out = hasher.finalInt();
-    return @truncate(out ^ (out >> 32));
+        else => sipHash13U64(k0, k1, root.tag, 0),
+    };
 }
 
 noinline fn valHashKeyedCompoundSlow(root: abi.TkyVal, key: *const [16]u8) u32 {
@@ -1276,6 +1321,376 @@ noinline fn valCmpCompoundSlow(a_in: abi.TkyVal, b_in: abi.TkyVal) c_int {
 // ============================================================================
 // List
 // ============================================================================
+
+inline fn releaseChildIntoWorklist(v: abi.TkyVal, work: *WorkStack(*abi.TkyObjHeader, 64)) void {
+    if (v.tag != abi.TKY_TAG_OBJ) return;
+    const child = v.payload.obj orelse return;
+    const csh = abi.objMeta(child).shared;
+    if (csh == abi.SHARED_LOCAL) {
+        const next_rc = child.rc - 1;
+        child.rc = next_rc;
+        if (next_rc == 0) work.push(child);
+    } else if (comptime !is_wasm) {
+        if (csh == abi.SHARED_ATOMIC) {
+            if (@atomicRmw(u64, &child.rc, .Sub, 1, .acq_rel) == 1) work.push(child);
+        }
+    }
+}
+
+fn dropWorkLoop(work: *WorkStack(*abi.TkyObjHeader, 64), tls_in: ?*rc_module.TkyTlsState) void {
+    var tls = tls_in;
+    while (work.pop()) |cur| {
+        if (cur.drop_fn) |dfn| {
+            switch (cur.kind) {
+                abi.TKY_OBJ_RECORD, abi.TKY_OBJ_ADT, abi.TKY_OBJ_TUPLE, abi.TKY_OBJ_ERROR => {
+                    const b: *abi.TkyBox = @ptrCast(@alignCast(cur));
+                    const fields = b.fieldsPtr();
+                    for (0..b.len) |i| releaseChildIntoWorklist(fields[i], work);
+                },
+                abi.TKY_OBJ_CLOSURE => {
+                    const c: *abi.TkyClosure = @ptrCast(@alignCast(cur));
+                    const captures = c.capturesPtr();
+                    for (0..c.ncaptures) |i| releaseChildIntoWorklist(captures[i], work);
+                },
+                abi.TKY_OBJ_LAYER => {
+                    const l: *abi.TkyLayer = @ptrCast(@alignCast(cur));
+                    const entries = l.entriesPtr();
+                    for (0..l.count) |i| {
+                        releaseChildIntoWorklist(entries[i].vtable, work);
+                        releaseChildIntoWorklist(entries[i].build_fn, work);
+                        releaseChildIntoWorklist(entries[i].release_fn, work);
+                        releaseChildIntoWorklist(entries[i].make_fn, work);
+                    }
+                },
+                abi.TKY_OBJ_ARRAY, abi.TKY_OBJ_MUT_ARRAY => {
+                    if (cur.tag == abi.TKY_ARRAY_LAYOUT_VAL) {
+                        const v: *abi.TkyVec = @ptrCast(@alignCast(cur));
+                        if (v.data) |data| {
+                            for (0..v.len) |i| releaseChildIntoWorklist(data[i], work);
+                            sys.free(@ptrCast(data));
+                            v.data = null;
+                        }
+                        v.len = 0;
+                        v.cap = 0;
+                    } else dfn(cur);
+                },
+                abi.TKY_OBJ_IMAP, abi.TKY_OBJ_SET, abi.TKY_OBJ_MUT_MAP, abi.TKY_OBJ_MUT_SET => {
+                    const m: *abi.TkyMap = @ptrCast(@alignCast(cur));
+                    if (m.slots) |slots| {
+                        for (0..m.cap) |i| {
+                            if (slots[i].state == 1) {
+                                releaseChildIntoWorklist(slots[i].key, work);
+                                releaseChildIntoWorklist(slots[i].val, work);
+                            }
+                        }
+                        sys.free(@ptrCast(slots));
+                        m.slots = null;
+                    }
+                    m.len = 0;
+                    m.used = 0;
+                    m.cap = 0;
+                },
+                else => dfn(cur),
+            }
+        }
+        const t = tls orelse blk: {
+            const loaded = rc_module.tlsGet();
+            tls = loaded;
+            break :blk loaded;
+        };
+        rc_module.freeObjHeader(cur, t);
+    }
+}
+
+pub noinline fn dropObjWorklistSlow(first: *abi.TkyObjHeader) void {
+    @branchHint(.cold);
+    var work: WorkStack(*abi.TkyObjHeader, 64) = .{};
+    defer work.deinit();
+    work.push(first);
+    dropWorkLoop(&work, null);
+}
+
+pub noinline fn dropObjWithRemainder(
+    cur: *abi.TkyObjHeader,
+    first_dead: *abi.TkyObjHeader,
+    second_dead: *abi.TkyObjHeader,
+    vals: [*]const abi.TkyVal,
+    next_idx: usize,
+    total_len: usize,
+    tls_in: ?*rc_module.TkyTlsState,
+) void {
+    @branchHint(.cold);
+    var work: WorkStack(*abi.TkyObjHeader, 64) = .{};
+    defer work.deinit();
+    work.push(first_dead);
+    work.push(second_dead);
+    for (next_idx..total_len) |i| releaseChildIntoWorklist(vals[i], &work);
+    const t = tls_in orelse rc_module.tlsGet();
+    rc_module.freeObjHeader(cur, t);
+    dropWorkLoop(&work, t);
+}
+
+pub noinline fn dropObjVecWithRemainder(
+    cur: *abi.TkyObjHeader,
+    v: *abi.TkyVec,
+    first_dead: *abi.TkyObjHeader,
+    second_dead: *abi.TkyObjHeader,
+    data: [*]abi.TkyVal,
+    next_idx: usize,
+    total_len: usize,
+    tls_in: ?*rc_module.TkyTlsState,
+) void {
+    @branchHint(.cold);
+    var work: WorkStack(*abi.TkyObjHeader, 64) = .{};
+    defer work.deinit();
+    work.push(first_dead);
+    work.push(second_dead);
+    for (next_idx..total_len) |i| releaseChildIntoWorklist(data[i], &work);
+    sys.free(@ptrCast(data));
+    v.data = null;
+    v.len = 0;
+    v.cap = 0;
+    const t = tls_in orelse rc_module.tlsGet();
+    rc_module.freeObjHeader(cur, t);
+    dropWorkLoop(&work, t);
+}
+
+inline fn pushPromoteVal(v: abi.TkyVal, work: *WorkStack(*abi.TkyObjHeader, 64)) void {
+    if (v.tag == abi.TKY_TAG_OBJ) {
+        if (v.payload.obj) |child| {
+            if (abi.objMeta(child).shared == abi.SHARED_LOCAL) work.push(child);
+        }
+    }
+}
+
+fn enqueuePromoteChildren(o: *abi.TkyObjHeader, work: *WorkStack(*abi.TkyObjHeader, 64)) void {
+    switch (o.kind) {
+        abi.TKY_OBJ_RECORD, abi.TKY_OBJ_ADT, abi.TKY_OBJ_TUPLE, abi.TKY_OBJ_ERROR => {
+            const b: *abi.TkyBox = @ptrCast(@alignCast(o));
+            const fields = b.fieldsPtr();
+            for (0..b.len) |i| pushPromoteVal(fields[i], work);
+        },
+        abi.TKY_OBJ_CLOSURE => {
+            const c: *abi.TkyClosure = @ptrCast(@alignCast(o));
+            const captures = c.capturesPtr();
+            for (0..c.ncaptures) |i| pushPromoteVal(captures[i], work);
+        },
+        abi.TKY_OBJ_LAYER => {
+            const l: *abi.TkyLayer = @ptrCast(@alignCast(o));
+            const entries = l.entriesPtr();
+            for (0..l.count) |i| {
+                pushPromoteVal(entries[i].vtable, work);
+                pushPromoteVal(entries[i].build_fn, work);
+                pushPromoteVal(entries[i].release_fn, work);
+                pushPromoteVal(entries[i].make_fn, work);
+            }
+        },
+        abi.TKY_OBJ_ARRAY, abi.TKY_OBJ_MUT_ARRAY => {
+            const v: *abi.TkyVec = @ptrCast(@alignCast(o));
+            if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL) {
+                if (v.data) |data| {
+                    for (0..v.len) |i| pushPromoteVal(data[i], work);
+                }
+            } else if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_AOS) {
+                if (abi.vecAosDesc(&v.hdr)) |desc| {
+                    if (abi.aosDescHasRc(desc)) {
+                        if (desc.promote_elem) |prom| {
+                            if (v.data) |data| {
+                                const base: [*]u8 = @ptrCast(data);
+                                for (0..v.len) |i| {
+                                    prom(base + i * desc.elem_size);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        abi.TKY_OBJ_IMAP, abi.TKY_OBJ_SET, abi.TKY_OBJ_MUT_MAP, abi.TKY_OBJ_MUT_SET => {
+            const m: *abi.TkyMap = @ptrCast(@alignCast(o));
+            if (m.slots) |slots| {
+                for (0..m.cap) |i| {
+                    if (slots[i].state == 1) {
+                        pushPromoteVal(slots[i].key, work);
+                        pushPromoteVal(slots[i].val, work);
+                    }
+                }
+            }
+        },
+        abi.TKY_OBJ_REF => {},
+        abi.TKY_OBJ_DEFERRED => fiber.promoteDeferred(o),
+        abi.TKY_OBJ_QUEUE => fiber.promoteQueue(o),
+        else => {},
+    }
+}
+
+fn promoteWorkLoop(work: *WorkStack(*abi.TkyObjHeader, 64)) void {
+    while (work.pop()) |o| {
+        const meta = abi.objMeta(o);
+        if (meta.shared != abi.SHARED_LOCAL) continue;
+        const cur_rc = o.rc;
+        meta.shared = abi.SHARED_ATOMIC;
+        @atomicStore(u64, &o.rc, cur_rc, .monotonic);
+        enqueuePromoteChildren(o, work);
+    }
+}
+
+pub noinline fn promoteSharedChildrenSlow(already_atomic_obj: *abi.TkyObjHeader) void {
+    @branchHint(.cold);
+    var work: WorkStack(*abi.TkyObjHeader, 64) = .{};
+    defer work.deinit();
+    enqueuePromoteChildren(already_atomic_obj, &work);
+    promoteWorkLoop(&work);
+}
+
+pub noinline fn promoteSharedWithRemainder(
+    first_child: *abi.TkyObjHeader,
+    second_child: *abi.TkyObjHeader,
+    vals: [*]const abi.TkyVal,
+    next_idx: usize,
+    total_len: usize,
+) void {
+    @branchHint(.cold);
+    var work: WorkStack(*abi.TkyObjHeader, 64) = .{};
+    defer work.deinit();
+    work.push(first_child);
+    work.push(second_child);
+    for (next_idx..total_len) |i| pushPromoteVal(vals[i], &work);
+    promoteWorkLoop(&work);
+}
+
+const SharedEnvImpl = struct {
+    refs: u32 = 1,
+    env: abi.TkyEnv = .{},
+};
+
+fn envHasAnyCap(env: *const abi.TkyEnv) bool {
+    for (0..abi.MAX_CAPS) |i| {
+        if (env.caps[i].tag != abi.TKY_TAG_UNIT) return true;
+    }
+    return false;
+}
+
+pub fn sharedEnvFromRaw(env_opt: ?*const abi.TkyEnv) ?*abi.TkySharedEnv {
+    const e = env_opt orelse return null;
+    if (e == &rc_module.k_empty_env or !envHasAnyCap(e)) return null;
+    const se: *SharedEnvImpl = @ptrCast(@alignCast(rc_module.tky_coro_alloc(@sizeOf(SharedEnvImpl)).?));
+    if (comptime is_wasm) {
+        se.refs = 1;
+    } else {
+        @atomicStore(u32, &se.refs, 1, .monotonic);
+    }
+    for (0..abi.MAX_CAPS) |i| {
+        if (e.caps[i].tag != abi.TKY_TAG_UNIT) {
+            rc_module.tky_promote_shared_val(e.caps[i]);
+            se.env.caps[i] = retain(e.caps[i]);
+        } else {
+            se.env.caps[i] = abi.tkyUnit();
+        }
+    }
+    return @ptrCast(se);
+}
+
+pub fn sharedEnvClone(env_opt: ?*const abi.TkyEnv) *abi.TkySharedEnv {
+    const se: *SharedEnvImpl = @ptrCast(@alignCast(rc_module.tky_coro_alloc(@sizeOf(SharedEnvImpl)).?));
+    if (comptime is_wasm) {
+        se.refs = 1;
+    } else {
+        @atomicStore(u32, &se.refs, 1, .monotonic);
+    }
+    if (env_opt) |e| {
+        if (e != &rc_module.k_empty_env) {
+            for (0..abi.MAX_CAPS) |i| {
+                if (e.caps[i].tag != abi.TKY_TAG_UNIT) {
+                    rc_module.tky_promote_shared_val(e.caps[i]);
+                    se.env.caps[i] = retain(e.caps[i]);
+                } else {
+                    se.env.caps[i] = abi.tkyUnit();
+                }
+            }
+            return @ptrCast(se);
+        }
+    }
+    se.env = .{};
+    return @ptrCast(se);
+}
+
+pub fn sharedEnvSetCapCow(cur_opt: ?*abi.TkySharedEnv, slot: u32, val: abi.TkyVal) ?*abi.TkySharedEnv {
+    if (slot >= abi.MAX_CAPS) return cur_opt;
+    rc_module.tky_promote_shared_val(val);
+    if (cur_opt) |cur_opaque| {
+        const cur: *SharedEnvImpl = @ptrCast(@alignCast(cur_opaque));
+        const is_uniq = if (comptime is_wasm) cur.refs == 1 else @atomicLoad(u32, &cur.refs, .acquire) == 1;
+        if (is_uniq) {
+            const old = cur.env.caps[slot];
+            cur.env.caps[slot] = retain(val);
+            release(old);
+            return cur_opaque;
+        }
+        const next_opaque = sharedEnvClone(&cur.env);
+        const next: *SharedEnvImpl = @ptrCast(@alignCast(next_opaque));
+        const old = next.env.caps[slot];
+        next.env.caps[slot] = retain(val);
+        release(old);
+        tky_shared_env_unref(cur_opaque);
+        return next_opaque;
+    }
+    if (val.tag == abi.TKY_TAG_UNIT) return null;
+    const next_opaque = sharedEnvClone(null);
+    const next: *SharedEnvImpl = @ptrCast(@alignCast(next_opaque));
+    next.env.caps[slot] = retain(val);
+    return next_opaque;
+}
+
+pub export fn tky_shared_env_apply(base_env: ?*const abi.TkyEnv, layer: abi.TkyVal) callconv(.c) ?*abi.TkySharedEnv {
+    const obj = abi.tkyValAsObj(layer, abi.TKY_OBJ_LAYER) orelse return sharedEnvFromRaw(base_env);
+    const l: *const abi.TkyLayer = @ptrCast(@alignCast(obj));
+    if (l.count == 0) return sharedEnvFromRaw(base_env);
+    const se_opaque = sharedEnvClone(base_env);
+    const se: *SharedEnvImpl = @ptrCast(@alignCast(se_opaque));
+    const entries = l.entriesConstPtr();
+    for (0..l.count) |i| {
+        const slot = entries[i].cap_slot;
+        if (slot < abi.MAX_CAPS) {
+            rc_module.tky_promote_shared_val(entries[i].vtable);
+            const old = se.env.caps[slot];
+            se.env.caps[slot] = retain(entries[i].vtable);
+            release(old);
+        }
+    }
+    return se_opaque;
+}
+
+pub export fn tky_shared_env_retain(env_opt: ?*abi.TkySharedEnv) callconv(.c) void {
+    const se: *SharedEnvImpl = @ptrCast(@alignCast(env_opt orelse return));
+    if (comptime is_wasm) {
+        se.refs += 1;
+    } else {
+        _ = @atomicRmw(u32, &se.refs, .Add, 1, .monotonic);
+    }
+}
+
+pub export fn tky_shared_env_unref(env_opt: ?*abi.TkySharedEnv) callconv(.c) void {
+    const se: *SharedEnvImpl = @ptrCast(@alignCast(env_opt orelse return));
+    const was_one = if (comptime is_wasm) blk: {
+        const prev = se.refs;
+        se.refs = prev - 1;
+        break :blk prev == 1;
+    } else @atomicRmw(u32, &se.refs, .Sub, 1, .acq_rel) == 1;
+    if (was_one) {
+        for (0..abi.MAX_CAPS) |i| {
+            if (se.env.caps[i].tag == abi.TKY_TAG_OBJ) {
+                rc_module.releaseObj(se.env.caps[i].payload.obj);
+            }
+        }
+        rc_module.tky_coro_free(@ptrCast(se), @sizeOf(SharedEnvImpl));
+    }
+}
+
+pub export fn tky_shared_env_ptr(env_opt: ?*const abi.TkySharedEnv) callconv(.c) *const abi.TkyEnv {
+    const se: *const SharedEnvImpl = @ptrCast(@alignCast(env_opt orelse return &rc_module.k_empty_env));
+    return &se.env;
+}
 
 inline fn safepoint(ctx: ?*abi.TkyFiberCtx) c_int {
     const c = ctx orelse return abi.TKY_DONE_OK;

@@ -646,7 +646,7 @@ pub fn vecConvertKind(
 
 fn mapDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     const hdr = obj orelse return;
-    htClear(@ptrCast(@alignCast(hdr)));
+    htClearFree(@ptrCast(@alignCast(hdr)));
 }
 
 fn htSetHasMap(m: *const abi.TkyMap, key: abi.TkyVal) bool {
@@ -692,7 +692,7 @@ fn htRehash(m: *abi.TkyMap, new_cap: usize) void {
     if (m.slots) |old| {
         for (0..m.cap) |i| {
             if (old[i].state == slot_occupied) {
-                var idx: usize = @as(usize, rc.valHashKeyedU32(old[i].key)) & mask;
+                var idx: usize = @as(usize, old[i].hash) & mask;
                 while (nslots[idx].state == slot_occupied) {
                     idx = (idx + 1) & mask;
                 }
@@ -721,7 +721,8 @@ fn htSetInplace(m: *abi.TkyMap, key: abi.TkyVal, val: abi.TkyVal) void {
     }
     const slots = m.slots.?;
     const mask = m.cap - 1;
-    var idx: usize = @as(usize, rc.valHashKeyedU32(key)) & mask;
+    const h = rc.valHashKeyedU32(key);
+    var idx: usize = @as(usize, h) & mask;
     var first_tomb: ?usize = null;
     while (true) {
         switch (slots[idx].state) {
@@ -730,6 +731,7 @@ fn htSetInplace(m: *abi.TkyMap, key: abi.TkyVal, val: abi.TkyVal) void {
                 if (slots[target].state == slot_empty) m.used += 1;
                 slots[target] = .{
                     .state = slot_occupied,
+                    .hash = h,
                     .key = rc.retain(key),
                     .val = rc.retain(val),
                 };
@@ -740,7 +742,7 @@ fn htSetInplace(m: *abi.TkyMap, key: abi.TkyVal, val: abi.TkyVal) void {
                 if (first_tomb == null) first_tomb = idx;
             },
             else => {
-                if (rc.tky_val_eq(slots[idx].key, key)) {
+                if (slots[idx].hash == h and rc.tky_val_eq(slots[idx].key, key)) {
                     const nv = rc.retain(val);
                     rc.release(slots[idx].val);
                     slots[idx].val = nv;
@@ -756,14 +758,16 @@ fn htRemoveInplace(m: *abi.TkyMap, key: abi.TkyVal) bool {
     if (m.cap == 0) return false;
     const slots = m.slots orelse return false;
     const mask = m.cap - 1;
-    var idx: usize = @as(usize, rc.valHashKeyedU32(key)) & mask;
+    const h = rc.valHashKeyedU32(key);
+    var idx: usize = @as(usize, h) & mask;
     while (true) {
         if (slots[idx].state == slot_empty) return false;
-        if (slots[idx].state == slot_occupied and rc.tky_val_eq(slots[idx].key, key)) {
+        if (slots[idx].state == slot_occupied and slots[idx].hash == h and rc.tky_val_eq(slots[idx].key, key)) {
             rc.release(slots[idx].key);
             rc.release(slots[idx].val);
             slots[idx] = .{
                 .state = slot_tombstone,
+                .hash = 0,
                 .key = abi.tkyUnit(),
                 .val = abi.tkyUnit(),
             };
@@ -778,10 +782,11 @@ pub fn htFindPtr(m: *const abi.TkyMap, key: abi.TkyVal) ?*const abi.TkyVal {
     if (m.cap == 0) return null;
     const slots = m.slots orelse return null;
     const mask = m.cap - 1;
-    var idx: usize = @as(usize, rc.valHashKeyedU32(key)) & mask;
+    const h = rc.valHashKeyedU32(key);
+    var idx: usize = @as(usize, h) & mask;
     while (true) {
         if (slots[idx].state == slot_empty) return null;
-        if (slots[idx].state == slot_occupied and rc.tky_val_eq(slots[idx].key, key)) {
+        if (slots[idx].state == slot_occupied and slots[idx].hash == h and rc.tky_val_eq(slots[idx].key, key)) {
             return &slots[idx].val;
         }
         idx = (idx + 1) & mask;
@@ -809,10 +814,12 @@ fn htClone(src: *const abi.TkyMap, kind: u32) *abi.TkyMap {
     const sslots = src.slots.?;
     for (0..src.cap) |i| {
         if (sslots[i].state == slot_occupied) {
-            var idx: usize = @as(usize, rc.valHashKeyedU32(sslots[i].key)) & mask;
+            const h = sslots[i].hash;
+            var idx: usize = @as(usize, h) & mask;
             while (dslots[idx].state == slot_occupied) idx = (idx + 1) & mask;
             dslots[idx] = .{
                 .state = slot_occupied,
+                .hash = h,
                 .key = rc.retain(sslots[i].key),
                 .val = rc.retain(sslots[i].val),
             };
@@ -823,13 +830,35 @@ fn htClone(src: *const abi.TkyMap, kind: u32) *abi.TkyMap {
     return dst;
 }
 
-fn htClear(m: *abi.TkyMap) void {
+fn htClearFree(m: *abi.TkyMap) void {
     if (m.slots) |slots| {
         for (0..m.cap) |i| {
             if (slots[i].state == slot_occupied) {
                 rc.release(slots[i].key);
                 rc.release(slots[i].val);
             }
+        }
+        sys.free(@ptrCast(slots));
+    }
+    m.slots = null;
+    m.len = 0;
+    m.used = 0;
+    m.cap = 0;
+}
+
+fn htClearReuse(m: *abi.TkyMap) void {
+    if (m.slots) |slots| {
+        for (0..m.cap) |i| {
+            if (slots[i].state == slot_occupied) {
+                rc.release(slots[i].key);
+                rc.release(slots[i].val);
+            }
+        }
+        if (m.cap <= 256) {
+            @memset(slots[0..m.cap], .{});
+            m.len = 0;
+            m.used = 0;
+            return;
         }
         sys.free(@ptrCast(slots));
     }
@@ -1171,7 +1200,7 @@ pub export fn tky_mut_map_remove(map: abi.TkyVal, key: abi.TkyVal) callconv(.c) 
 
 pub export fn tky_mut_map_clear(map: abi.TkyVal) callconv(.c) void {
     const m = mapAs(map, abi.TKY_OBJ_MUT_MAP) orelse return;
-    htClear(m);
+    htClearReuse(m);
 }
 
 pub export fn tky_mut_map_keys_array(map: abi.TkyVal) callconv(.c) abi.TkyVal {
@@ -1228,7 +1257,7 @@ pub export fn tky_mut_set_remove(set: abi.TkyVal, elem: abi.TkyVal) callconv(.c)
 
 pub export fn tky_mut_set_clear(set: abi.TkyVal) callconv(.c) void {
     const s = mapAs(set, abi.TKY_OBJ_MUT_SET) orelse return;
-    htClear(s);
+    htClearReuse(s);
 }
 
 pub export fn tky_mut_set_to_set(set: abi.TkyVal) callconv(.c) abi.TkyVal {

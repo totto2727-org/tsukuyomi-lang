@@ -76,8 +76,8 @@ fn spawnPairGroup(
     group_refs: u32,
 ) struct { left: *TkyFiber, right: *TkyFiber, group: *TkyZipGroup } {
     const hint = fiberEnvHint(self, env);
-    const left = fiberCreateFromThunk(left_thunk, env, hint);
-    const right = fiberCreateFromThunk(right_thunk, env, hint);
+    const left = fiberCreateFromThunk(left_thunk, env, hint, &self.ctx);
+    const right = fiberCreateFromThunk(right_thunk, env, hint, &self.ctx);
     const group: *TkyZipGroup = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(TkyZipGroup), "spawnPairGroup").?));
     group.* = .{};
     mutexInit(&group.mu);
@@ -98,11 +98,7 @@ fn spawnPairGroup(
 }
 
 pub fn fiberFinished(target: *const TkyFiber) bool {
-    const jl = joinLock(target);
-    mutexLock(jl);
-    const done = target.finished;
-    mutexUnlock(jl);
-    return done;
+    return @atomicLoad(bool, &target.finished, .acquire);
 }
 
 const TkyFiberZipFrame = struct {
@@ -228,8 +224,10 @@ fn fiberAllDrop(raw_frame: ?*abi.TkyCoroFrame) callconv(.c) void {
 fn collectAllResultsArray(children: [*]*TkyFiber, n: usize, out_status: *c_int, out_val: *abi.TkyOutcome) void {
     var final_status: c_int = abi.TKY_DONE_OK;
     var err_val = abi.tkyUnit();
-    const vals: [*]abi.TkyVal = @ptrCast(@alignCast(rc.xcalloc(n, @sizeOf(abi.TkyVal), "collectAllResultsArray").?));
-    for (0..n) |i| vals[i] = abi.tkyUnit();
+    const out_vec = collections.arrAlloc(abi.TKY_OBJ_ARRAY, n);
+    const dst = out_vec.data.?;
+    for (0..n) |i| dst[i] = abi.tkyUnit();
+    out_vec.len = n;
 
     for (0..n) |i| {
         const cs = children[i].status;
@@ -243,7 +241,7 @@ fn collectAllResultsArray(children: [*]*TkyFiber, n: usize, out_status: *c_int, 
             err_val = children[i].outcome.value;
             children[i].outcome.value = abi.tkyUnit();
         } else if (cs == abi.TKY_DONE_OK) {
-            vals[i] = children[i].outcome.value;
+            dst[i] = children[i].outcome.value;
             children[i].outcome.value = abi.tkyUnit();
         } else {
             rc.release(children[i].outcome.value);
@@ -254,14 +252,11 @@ fn collectAllResultsArray(children: [*]*TkyFiber, n: usize, out_status: *c_int, 
     std.c.free(@ptrCast(children));
 
     if (final_status == abi.TKY_DONE_OK) {
-        out_val.value = collections.tky_array_new(@intCast(n), vals);
-        for (0..n) |i| rc.release(vals[i]);
-        std.c.free(@ptrCast(vals));
+        out_val.value = abi.tkyObj(&out_vec.hdr);
         out_status.* = abi.TKY_DONE_OK;
         return;
     }
-    for (0..n) |i| rc.release(vals[i]);
-    std.c.free(@ptrCast(vals));
+    rc.releaseObj(&out_vec.hdr);
     out_val.value = err_val;
     out_status.* = final_status;
 }
@@ -278,16 +273,18 @@ fn spawnAllGroupArray(self: *TkyFiber, env: ?*const abi.TkyEnv, thunk_arr: abi.T
     group.fibers = g_fibers;
 
     const children: [*]*TkyFiber = @ptrCast(@alignCast(rc.xcalloc(n_usize, @sizeOf(*TkyFiber), "tky_fiber_all_array").?));
+    const vec_opt = collections.vecAs(thunk_arr, abi.TKY_OBJ_ARRAY);
+    const is_val = if (vec_opt) |vec| vec.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL and vec.data != null else false;
     var batch_head: ?*TkyFiber = null;
     var batch_tail: ?*TkyFiber = null;
     var batch_count: u32 = 0;
     for (0..n_usize) |i| {
-        const thunk = collections.tky_array_get(thunk_arr, @intCast(i));
-        const child = fiberCreateFromThunk(thunk, env, hint);
+        const thunk = if (is_val) vec_opt.?.data.?[i] else collections.tky_array_get(thunk_arr, @intCast(i));
+        const child = fiberCreateFromThunk(thunk, env, hint, &self.ctx);
         child.zip_group = group;
         children[i] = child;
         g_fibers[i] = child;
-        rc.release(thunk);
+        if (!is_val) rc.release(thunk);
         appendBatch(&batch_head, &batch_tail, &batch_count, child);
     }
     schedEnqueueBatch(batch_head.?, batch_tail.?, batch_count);

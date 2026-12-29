@@ -394,6 +394,9 @@ pub const TkyLayer = extern struct {
 
 pub const TkyMapSlot = extern struct {
     state: u8 = 0, // 0 = empty, 1 = occupied, 2 = tombstone
+    _pad0: u8 = 0,
+    _pad1: u16 = 0,
+    hash: u32 = 0,
     key: TkyVal = .{},
     val: TkyVal = .{},
 };
@@ -490,6 +493,11 @@ comptime {
     std.debug.assert(@offsetOf(TkyCoroFrame, "flags") == (if (is_wasm32) 20 else 36));
 
     // TkyClosure / TkyLayer / TkyRef
+    std.debug.assert(@offsetOf(TkyMapSlot, "state") == 0);
+    std.debug.assert(@offsetOf(TkyMapSlot, "hash") == 4);
+    std.debug.assert(@offsetOf(TkyMapSlot, "key") == 8);
+    std.debug.assert(@offsetOf(TkyMapSlot, "val") == 24);
+    std.debug.assert(@sizeOf(TkyMapSlot) == 40);
     std.debug.assert(@offsetOf(TkyClosure, "fn_ptr") == 24);
     std.debug.assert(@offsetOf(TkyClosure, "ncaptures") == (if (is_wasm32) 28 else 32));
     std.debug.assert(@offsetOf(TkyClosure, "flags") == (if (is_wasm32) 32 else 36));

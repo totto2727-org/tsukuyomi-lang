@@ -331,7 +331,7 @@ noinline fn tlsInitSlow() *TkyTlsState {
     return tls;
 }
 
-inline fn tlsGet() *TkyTlsState {
+pub fn tlsGet() *TkyTlsState {
     if (comptime is_wasm) {
         return &g_tls_single;
     } else {
@@ -606,22 +606,23 @@ pub fn isUnique(v: abi.TkyVal) bool {
     return false;
 }
 
-inline fn releaseChildIntoWorklist(v: abi.TkyVal, work: *WorkStack(*abi.TkyObjHeader, 64)) void {
-    if (v.tag != abi.TKY_TAG_OBJ) return;
-    const child = v.payload.obj orelse return;
+inline fn decChildForDrop(v: abi.TkyVal) ?*abi.TkyObjHeader {
+    if (v.tag != abi.TKY_TAG_OBJ) return null;
+    const child = v.payload.obj orelse return null;
     const csh = abi.objMeta(child).shared;
     if (csh == abi.SHARED_LOCAL) {
         const next_rc = child.rc - 1;
         child.rc = next_rc;
-        if (next_rc == 0) work.push(child);
+        return if (next_rc == 0) child else null;
     } else if (comptime !is_wasm) {
         if (csh == abi.SHARED_ATOMIC) {
-            if (@atomicRmw(u64, &child.rc, .Sub, 1, .acq_rel) == 1) work.push(child);
+            if (@atomicRmw(u64, &child.rc, .Sub, 1, .acq_rel) == 1) return child;
         }
     }
+    return null;
 }
 
-inline fn freeObjHeader(cur: *abi.TkyObjHeader, tls: *TkyTlsState) void {
+pub inline fn freeObjHeader(cur: *abi.TkyObjHeader, tls: *TkyTlsState) void {
     const meta = abi.objMeta(cur);
     const pc = meta.pool_class;
     const from_slab: u8 = @truncate(meta._meta_pad & 1);
@@ -642,67 +643,101 @@ pub export fn tky_obj_drop_slow(obj: ?*abi.TkyObjHeader) callconv(.c) void {
         freeObjHeader(first, tlsGet());
         return;
     }
-    dropObjWorklistSlow(first);
-}
-
-noinline fn dropObjWorklistSlow(first: *abi.TkyObjHeader) void {
-    var work: WorkStack(*abi.TkyObjHeader, 64) = .{};
-    defer work.deinit();
-    var cur_opt: ?*abi.TkyObjHeader = first;
+    var cur = first;
     var tls: ?*TkyTlsState = null;
-    while (cur_opt) |cur| {
-        if (cur.drop_fn) |dfn| {
-            switch (cur.kind) {
-                abi.TKY_OBJ_RECORD, abi.TKY_OBJ_ADT, abi.TKY_OBJ_TUPLE, abi.TKY_OBJ_ERROR => {
-                    const b: *abi.TkyBox = @ptrCast(@alignCast(cur));
-                    const fields = b.fieldsPtr();
-                    for (0..b.len) |i| releaseChildIntoWorklist(fields[i], &work);
-                },
-                abi.TKY_OBJ_CLOSURE => {
-                    const c: *abi.TkyClosure = @ptrCast(@alignCast(cur));
-                    const captures = c.capturesPtr();
-                    for (0..c.ncaptures) |i| releaseChildIntoWorklist(captures[i], &work);
-                },
-                abi.TKY_OBJ_LAYER => {
-                    const l: *abi.TkyLayer = @ptrCast(@alignCast(cur));
-                    const entries = l.entriesPtr();
-                    for (0..l.count) |i| {
-                        releaseChildIntoWorklist(entries[i].vtable, &work);
-                        releaseChildIntoWorklist(entries[i].build_fn, &work);
-                        releaseChildIntoWorklist(entries[i].release_fn, &work);
-                        releaseChildIntoWorklist(entries[i].make_fn, &work);
-                    }
-                },
-                abi.TKY_OBJ_ARRAY, abi.TKY_OBJ_MUT_ARRAY => {
-                    if (cur.tag == abi.TKY_ARRAY_LAYOUT_VAL) {
-                        const v: *abi.TkyVec = @ptrCast(@alignCast(cur));
-                        if (v.data) |data| {
-                            for (0..v.len) |i| releaseChildIntoWorklist(data[i], &work);
-                            sys.free(@ptrCast(data));
-                            v.data = null;
+    while (true) {
+        const dfn = cur.drop_fn orelse {
+            const t = tls orelse blk: {
+                const loaded = tlsGet();
+                tls = loaded;
+                break :blk loaded;
+            };
+            freeObjHeader(cur, t);
+            return;
+        };
+        var next_drop: ?*abi.TkyObjHeader = null;
+        switch (cur.kind) {
+            abi.TKY_OBJ_RECORD, abi.TKY_OBJ_ADT, abi.TKY_OBJ_TUPLE, abi.TKY_OBJ_ERROR => {
+                const b: *abi.TkyBox = @ptrCast(@alignCast(cur));
+                const fields = b.fieldsPtr();
+                for (0..b.len) |i| {
+                    if (decChildForDrop(fields[i])) |dead| {
+                        if (dead.drop_fn == null) {
+                            const t = tls orelse blk: {
+                                const loaded = tlsGet();
+                                tls = loaded;
+                                break :blk loaded;
+                            };
+                            freeObjHeader(dead, t);
+                        } else if (next_drop == null) {
+                            next_drop = dead;
+                        } else {
+                            rc_values.dropObjWithRemainder(cur, next_drop.?, dead, fields, i + 1, b.len, tls);
+                            return;
                         }
-                        v.len = 0;
-                        v.cap = 0;
-                    } else dfn(cur);
-                },
-                abi.TKY_OBJ_IMAP, abi.TKY_OBJ_SET, abi.TKY_OBJ_MUT_MAP, abi.TKY_OBJ_MUT_SET => {
-                    const m: *abi.TkyMap = @ptrCast(@alignCast(cur));
-                    if (m.slots) |slots| {
-                        for (0..m.cap) |i| {
-                            if (slots[i].state == 1) {
-                                releaseChildIntoWorklist(slots[i].key, &work);
-                                releaseChildIntoWorklist(slots[i].val, &work);
+                    }
+                }
+            },
+            abi.TKY_OBJ_CLOSURE => {
+                const c: *abi.TkyClosure = @ptrCast(@alignCast(cur));
+                const caps = c.capturesPtr();
+                for (0..c.ncaptures) |i| {
+                    if (decChildForDrop(caps[i])) |dead| {
+                        if (dead.drop_fn == null) {
+                            const t = tls orelse blk: {
+                                const loaded = tlsGet();
+                                tls = loaded;
+                                break :blk loaded;
+                            };
+                            freeObjHeader(dead, t);
+                        } else if (next_drop == null) {
+                            next_drop = dead;
+                        } else {
+                            rc_values.dropObjWithRemainder(cur, next_drop.?, dead, caps, i + 1, c.ncaptures, tls);
+                            return;
+                        }
+                    }
+                }
+            },
+            abi.TKY_OBJ_ARRAY, abi.TKY_OBJ_MUT_ARRAY => {
+                if (cur.tag == abi.TKY_ARRAY_LAYOUT_VAL) {
+                    const v: *abi.TkyVec = @ptrCast(@alignCast(cur));
+                    if (v.data) |data| {
+                        if (v.len > 8) {
+                            rc_values.dropObjWorklistSlow(cur);
+                            return;
+                        }
+                        for (0..v.len) |i| {
+                            if (decChildForDrop(data[i])) |dead| {
+                                if (dead.drop_fn == null) {
+                                    const t = tls orelse blk: {
+                                        const loaded = tlsGet();
+                                        tls = loaded;
+                                        break :blk loaded;
+                                    };
+                                    freeObjHeader(dead, t);
+                                } else if (next_drop == null) {
+                                    next_drop = dead;
+                                } else {
+                                    rc_values.dropObjVecWithRemainder(cur, v, next_drop.?, dead, data, i + 1, v.len, tls);
+                                    return;
+                                }
                             }
                         }
-                        sys.free(@ptrCast(slots));
-                        m.slots = null;
+                        sys.free(@ptrCast(data));
+                        v.data = null;
                     }
-                    m.len = 0;
-                    m.used = 0;
-                    m.cap = 0;
-                },
-                else => dfn(cur),
-            }
+                    v.len = 0;
+                    v.cap = 0;
+                } else {
+                    dfn(cur);
+                }
+            },
+            abi.TKY_OBJ_IMAP, abi.TKY_OBJ_SET, abi.TKY_OBJ_MUT_MAP, abi.TKY_OBJ_MUT_SET, abi.TKY_OBJ_LAYER => {
+                rc_values.dropObjWorklistSlow(cur);
+                return;
+            },
+            else => dfn(cur),
         }
         const t = tls orelse blk: {
             const loaded = tlsGet();
@@ -710,7 +745,7 @@ noinline fn dropObjWorklistSlow(first: *abi.TkyObjHeader) void {
             break :blk loaded;
         };
         freeObjHeader(cur, t);
-        cur_opt = work.pop();
+        cur = next_drop orelse return;
     }
 }
 
@@ -805,107 +840,96 @@ pub export fn tky_promote_shared_val(v: abi.TkyVal) callconv(.c) void {
     }
 }
 
-inline fn pushPromoteVal(v: abi.TkyVal, work: *WorkStack(*abi.TkyObjHeader, 64)) void {
-    if (v.tag == abi.TKY_TAG_OBJ) {
-        if (v.payload.obj) |child| {
-            if (abi.objMeta(child).shared == abi.SHARED_LOCAL) work.push(child);
-        }
-    }
+inline fn localChildForPromote(v: abi.TkyVal) ?*abi.TkyObjHeader {
+    if (v.tag != abi.TKY_TAG_OBJ) return null;
+    const child = v.payload.obj orelse return null;
+    return if (abi.objMeta(child).shared == abi.SHARED_LOCAL) child else null;
+}
+
+inline fn promoteLeafObj(child: *abi.TkyObjHeader) void {
+    const cm = abi.objMeta(child);
+    const crc = child.rc;
+    cm.shared = abi.SHARED_ATOMIC;
+    @atomicStore(u64, &child.rc, crc, .monotonic);
 }
 
 pub export fn tky_promote_shared_obj(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     if (comptime is_wasm) return;
-    const first = obj orelse return;
-    const meta = abi.objMeta(first);
-    if (meta.shared != abi.SHARED_LOCAL) return;
-    if (first.drop_fn == null) {
-        const cur_rc = first.rc;
+    var cur = obj orelse return;
+    while (true) {
+        const meta = abi.objMeta(cur);
+        if (meta.shared != abi.SHARED_LOCAL) return;
+        const cur_rc = cur.rc;
         meta.shared = abi.SHARED_ATOMIC;
-        @atomicStore(u64, &first.rc, cur_rc, .monotonic);
-        return;
-    }
-    promoteSharedCompoundSlow(first);
-}
-
-noinline fn promoteSharedCompoundSlow(first: *abi.TkyObjHeader) void {
-    var work: WorkStack(*abi.TkyObjHeader, 64) = .{};
-    defer work.deinit();
-    work.push(first);
-
-    while (work.pop()) |o| {
-        const meta = abi.objMeta(o);
-        if (meta.shared != abi.SHARED_LOCAL) continue;
-
-        const cur_rc = o.rc;
-        meta.shared = abi.SHARED_ATOMIC;
-        @atomicStore(u64, &o.rc, cur_rc, .monotonic);
-
-        switch (o.kind) {
-            abi.TKY_OBJ_RECORD,
-            abi.TKY_OBJ_ADT,
-            abi.TKY_OBJ_TUPLE,
-            abi.TKY_OBJ_ERROR,
-            => {
-                const b: *abi.TkyBox = @ptrCast(@alignCast(o));
+        @atomicStore(u64, &cur.rc, cur_rc, .monotonic);
+        if (cur.drop_fn == null) return;
+        var next_prom: ?*abi.TkyObjHeader = null;
+        switch (cur.kind) {
+            abi.TKY_OBJ_RECORD, abi.TKY_OBJ_ADT, abi.TKY_OBJ_TUPLE, abi.TKY_OBJ_ERROR => {
+                const b: *abi.TkyBox = @ptrCast(@alignCast(cur));
                 const fields = b.fieldsPtr();
-                for (0..b.len) |i| pushPromoteVal(fields[i], &work);
+                for (0..b.len) |i| {
+                    if (localChildForPromote(fields[i])) |child| {
+                        if (child.drop_fn == null) {
+                            promoteLeafObj(child);
+                        } else if (next_prom == null) {
+                            next_prom = child;
+                        } else {
+                            rc_values.promoteSharedWithRemainder(next_prom.?, child, fields, i + 1, b.len);
+                            return;
+                        }
+                    }
+                }
             },
             abi.TKY_OBJ_CLOSURE => {
-                const c: *abi.TkyClosure = @ptrCast(@alignCast(o));
-                const captures = c.capturesPtr();
-                for (0..c.ncaptures) |i| pushPromoteVal(captures[i], &work);
-            },
-            abi.TKY_OBJ_LAYER => {
-                const l: *abi.TkyLayer = @ptrCast(@alignCast(o));
-                const entries = l.entriesPtr();
-                for (0..l.count) |i| {
-                    pushPromoteVal(entries[i].vtable, &work);
-                    pushPromoteVal(entries[i].build_fn, &work);
-                    pushPromoteVal(entries[i].release_fn, &work);
-                    pushPromoteVal(entries[i].make_fn, &work);
+                const c: *abi.TkyClosure = @ptrCast(@alignCast(cur));
+                const caps = c.capturesPtr();
+                for (0..c.ncaptures) |i| {
+                    if (localChildForPromote(caps[i])) |child| {
+                        if (child.drop_fn == null) {
+                            promoteLeafObj(child);
+                        } else if (next_prom == null) {
+                            next_prom = child;
+                        } else {
+                            rc_values.promoteSharedWithRemainder(next_prom.?, child, caps, i + 1, c.ncaptures);
+                            return;
+                        }
+                    }
                 }
             },
             abi.TKY_OBJ_ARRAY, abi.TKY_OBJ_MUT_ARRAY => {
-                const v: *abi.TkyVec = @ptrCast(@alignCast(o));
+                const v: *abi.TkyVec = @ptrCast(@alignCast(cur));
                 if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL) {
-                    if (v.data) |data| {
-                        for (0..v.len) |i| pushPromoteVal(data[i], &work);
+                    const data = v.data orelse return;
+                    if (v.len == 0) return;
+                    if (v.len > 8) {
+                        rc_values.promoteSharedChildrenSlow(cur);
+                        return;
                     }
-                } else if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_AOS) {
-                    if (abi.vecAosDesc(&v.hdr)) |desc| {
-                        if (abi.aosDescHasRc(desc)) {
-                            if (desc.promote_elem) |prom| {
-                                if (v.data) |data| {
-                                    const base: [*]u8 = @ptrCast(data);
-                                    for (0..v.len) |i| {
-                                        prom(base + i * desc.elem_size);
-                                    }
-                                }
+                    for (0..v.len) |i| {
+                        if (localChildForPromote(data[i])) |child| {
+                            if (child.drop_fn == null) {
+                                promoteLeafObj(child);
+                            } else if (next_prom == null) {
+                                next_prom = child;
+                            } else {
+                                rc_values.promoteSharedWithRemainder(next_prom.?, child, data, i + 1, v.len);
+                                return;
                             }
                         }
                     }
+                } else {
+                    rc_values.promoteSharedChildrenSlow(cur);
+                    return;
                 }
             },
-            abi.TKY_OBJ_IMAP,
-            abi.TKY_OBJ_SET,
-            abi.TKY_OBJ_MUT_MAP,
-            abi.TKY_OBJ_MUT_SET,
-            => {
-                const m: *abi.TkyMap = @ptrCast(@alignCast(o));
-                if (m.slots) |slots| {
-                    for (0..m.cap) |i| {
-                        if (slots[i].state == 1) {
-                            pushPromoteVal(slots[i].key, &work);
-                            pushPromoteVal(slots[i].val, &work);
-                        }
-                    }
-                }
+            abi.TKY_OBJ_REF => return,
+            else => {
+                rc_values.promoteSharedChildrenSlow(cur);
+                return;
             },
-            abi.TKY_OBJ_REF => {},
-            abi.TKY_OBJ_DEFERRED => fiber.promoteDeferred(o),
-            abi.TKY_OBJ_QUEUE => fiber.promoteQueue(o),
-            else => {},
         }
+        cur = next_prom orelse return;
     }
 }
 
@@ -1061,139 +1085,6 @@ pub export fn tky_coro_free(ptr: ?*anyopaque, size: usize) callconv(.c) void {
     }
 
     poolFreeBase(tls, base, pc, from_slab);
-}
-
-const SharedEnvImpl = struct {
-    refs: u32 = 1,
-    env: abi.TkyEnv = .{},
-};
-
-fn envHasAnyCap(env: *const abi.TkyEnv) bool {
-    for (0..abi.MAX_CAPS) |i| {
-        if (env.caps[i].tag != abi.TKY_TAG_UNIT) return true;
-    }
-    return false;
-}
-
-pub fn sharedEnvFromRaw(env_opt: ?*const abi.TkyEnv) ?*abi.TkySharedEnv {
-    const e = env_opt orelse return null;
-    if (e == &k_empty_env or !envHasAnyCap(e)) return null;
-    const se: *SharedEnvImpl = @ptrCast(@alignCast(tky_coro_alloc(@sizeOf(SharedEnvImpl)).?));
-    if (comptime is_wasm) {
-        se.refs = 1;
-    } else {
-        @atomicStore(u32, &se.refs, 1, .monotonic);
-    }
-    for (0..abi.MAX_CAPS) |i| {
-        if (e.caps[i].tag != abi.TKY_TAG_UNIT) {
-            tky_promote_shared_val(e.caps[i]);
-            se.env.caps[i] = retain(e.caps[i]);
-        } else {
-            se.env.caps[i] = abi.tkyUnit();
-        }
-    }
-    return @ptrCast(se);
-}
-
-pub fn sharedEnvClone(env_opt: ?*const abi.TkyEnv) *abi.TkySharedEnv {
-    const se: *SharedEnvImpl = @ptrCast(@alignCast(tky_coro_alloc(@sizeOf(SharedEnvImpl)).?));
-    if (comptime is_wasm) {
-        se.refs = 1;
-    } else {
-        @atomicStore(u32, &se.refs, 1, .monotonic);
-    }
-    if (env_opt) |e| {
-        if (e != &k_empty_env) {
-            for (0..abi.MAX_CAPS) |i| {
-                if (e.caps[i].tag != abi.TKY_TAG_UNIT) {
-                    tky_promote_shared_val(e.caps[i]);
-                    se.env.caps[i] = retain(e.caps[i]);
-                } else {
-                    se.env.caps[i] = abi.tkyUnit();
-                }
-            }
-            return @ptrCast(se);
-        }
-    }
-    se.env = .{};
-    return @ptrCast(se);
-}
-
-pub fn sharedEnvSetCapCow(cur_opt: ?*abi.TkySharedEnv, slot: u32, val: abi.TkyVal) ?*abi.TkySharedEnv {
-    if (slot >= abi.MAX_CAPS) return cur_opt;
-    tky_promote_shared_val(val);
-    if (cur_opt) |cur_opaque| {
-        const cur: *SharedEnvImpl = @ptrCast(@alignCast(cur_opaque));
-        const is_uniq = if (comptime is_wasm) cur.refs == 1 else @atomicLoad(u32, &cur.refs, .acquire) == 1;
-        if (is_uniq) {
-            const old = cur.env.caps[slot];
-            cur.env.caps[slot] = retain(val);
-            release(old);
-            return cur_opaque;
-        }
-        const next_opaque = sharedEnvClone(&cur.env);
-        const next: *SharedEnvImpl = @ptrCast(@alignCast(next_opaque));
-        const old = next.env.caps[slot];
-        next.env.caps[slot] = retain(val);
-        release(old);
-        tky_shared_env_unref(cur_opaque);
-        return next_opaque;
-    }
-    if (val.tag == abi.TKY_TAG_UNIT) return null;
-    const next_opaque = sharedEnvClone(null);
-    const next: *SharedEnvImpl = @ptrCast(@alignCast(next_opaque));
-    next.env.caps[slot] = retain(val);
-    return next_opaque;
-}
-
-pub export fn tky_shared_env_apply(base_env: ?*const abi.TkyEnv, layer: abi.TkyVal) callconv(.c) ?*abi.TkySharedEnv {
-    const obj = abi.tkyValAsObj(layer, abi.TKY_OBJ_LAYER) orelse return sharedEnvFromRaw(base_env);
-    const l: *const abi.TkyLayer = @ptrCast(@alignCast(obj));
-    if (l.count == 0) return sharedEnvFromRaw(base_env);
-    const se_opaque = sharedEnvClone(base_env);
-    const se: *SharedEnvImpl = @ptrCast(@alignCast(se_opaque));
-    const entries = l.entriesConstPtr();
-    for (0..l.count) |i| {
-        const slot = entries[i].cap_slot;
-        if (slot < abi.MAX_CAPS) {
-            tky_promote_shared_val(entries[i].vtable);
-            const old = se.env.caps[slot];
-            se.env.caps[slot] = retain(entries[i].vtable);
-            release(old);
-        }
-    }
-    return se_opaque;
-}
-
-pub export fn tky_shared_env_retain(env_opt: ?*abi.TkySharedEnv) callconv(.c) void {
-    const se: *SharedEnvImpl = @ptrCast(@alignCast(env_opt orelse return));
-    if (comptime is_wasm) {
-        se.refs += 1;
-    } else {
-        _ = @atomicRmw(u32, &se.refs, .Add, 1, .monotonic);
-    }
-}
-
-pub export fn tky_shared_env_unref(env_opt: ?*abi.TkySharedEnv) callconv(.c) void {
-    const se: *SharedEnvImpl = @ptrCast(@alignCast(env_opt orelse return));
-    const was_one = if (comptime is_wasm) blk: {
-        const prev = se.refs;
-        se.refs = prev - 1;
-        break :blk prev == 1;
-    } else @atomicRmw(u32, &se.refs, .Sub, 1, .acq_rel) == 1;
-    if (was_one) {
-        for (0..abi.MAX_CAPS) |i| {
-            if (se.env.caps[i].tag == abi.TKY_TAG_OBJ) {
-                releaseObj(se.env.caps[i].payload.obj);
-            }
-        }
-        tky_coro_free(@ptrCast(se), @sizeOf(SharedEnvImpl));
-    }
-}
-
-pub export fn tky_shared_env_ptr(env_opt: ?*const abi.TkySharedEnv) callconv(.c) *const abi.TkyEnv {
-    const se: *const SharedEnvImpl = @ptrCast(@alignCast(env_opt orelse return &k_empty_env));
-    return &se.env;
 }
 
 pub export fn tky_closure_new_coro(
@@ -1975,6 +1866,13 @@ pub const tky_val_hash_i64 = rc_values.tky_val_hash_i64;
 pub const registerMapHooks = rc_values.registerMapHooks;
 pub const tky_val_cmp = rc_values.tky_val_cmp;
 pub const valCmpImpl = rc_values.valCmpImpl;
+pub const sharedEnvFromRaw = rc_values.sharedEnvFromRaw;
+pub const sharedEnvClone = rc_values.sharedEnvClone;
+pub const sharedEnvSetCapCow = rc_values.sharedEnvSetCapCow;
+pub const tky_shared_env_apply = rc_values.tky_shared_env_apply;
+pub const tky_shared_env_retain = rc_values.tky_shared_env_retain;
+pub const tky_shared_env_unref = rc_values.tky_shared_env_unref;
+pub const tky_shared_env_ptr = rc_values.tky_shared_env_ptr;
 comptime {
     _ = @import("rc_values.zig");
 }

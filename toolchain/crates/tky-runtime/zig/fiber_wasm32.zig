@@ -76,11 +76,15 @@ fn setJoinTarget(self: *WasmFiber, target: ?*WasmFiber) void {
     if (old) |o| wasmFiberUnref(o);
 }
 
-fn checkDeadline(ctx: *abi.TkyFiberCtx, fib: *WasmFiber) void {
-    if (fib.deadline_ns > 0 and monotonicNowNs() >= fib.deadline_ns) {
-        fib.cancelled = 1;
-        if (ctx.cancel_mask_depth == 0) ctx.cancelled = 1;
-    }
+pub const DeadlineCheckFn = *const fn (*abi.TkyFiberCtx, *WasmFiber) void;
+var g_deadline_check_hook: ?DeadlineCheckFn = null;
+
+pub fn registerDeadlineCheckHook(hook: DeadlineCheckFn) void {
+    g_deadline_check_hook = hook;
+}
+
+inline fn checkDeadline(ctx: *abi.TkyFiberCtx, fib: *WasmFiber) void {
+    if (g_deadline_check_hook) |hook| hook(ctx, fib);
 }
 
 pub fn makeTimeoutError(ms: i64) abi.TkyVal {
