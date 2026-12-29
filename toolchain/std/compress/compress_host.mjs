@@ -175,7 +175,6 @@ export function createJsHost(host) {
     if (host.isNode && typeof process !== "undefined" && process.versions?.node && typeof process.getBuiltinModule === "function") {
       return nodeFallback(meta, input, maxBytes, level);
     }
-    if (!meta.decompress && level !== null) return statusResult(7, null);
     const StreamCtor = meta.decompress ? globalThis.DecompressionStream : globalThis.CompressionStream;
     let stream;
     if (typeof StreamCtor === "function") {
