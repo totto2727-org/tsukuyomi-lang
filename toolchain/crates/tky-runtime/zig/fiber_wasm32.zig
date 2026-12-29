@@ -80,11 +80,14 @@ pub const DeadlineCheckFn = *const fn (*abi.TkyFiberCtx, *WasmFiber) void;
 var g_deadline_check_hook: ?DeadlineCheckFn = null;
 
 pub fn registerDeadlineCheckHook(hook: DeadlineCheckFn) void {
-    g_deadline_check_hook = hook;
+    // Volatile access prevents LLVM GlobalOpt from shrinking this single-writer
+    // internal global into a boolean + direct call to checkDeadlineImpl, which
+    // would pull wasi_snapshot_preview1.clock_time_get into pure wasm-cm libraries.
+    @as(*volatile ?DeadlineCheckFn, &g_deadline_check_hook).* = hook;
 }
 
 inline fn checkDeadline(ctx: *abi.TkyFiberCtx, fib: *WasmFiber) void {
-    if (g_deadline_check_hook) |hook| hook(ctx, fib);
+    if (@as(*volatile ?DeadlineCheckFn, &g_deadline_check_hook).*) |hook| hook(ctx, fib);
 }
 
 pub fn makeTimeoutError(ms: i64) abi.TkyVal {
