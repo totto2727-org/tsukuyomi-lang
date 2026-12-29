@@ -809,3 +809,109 @@ test "direct SipHash-1-3 parity, shallow/deep drop & promote, and cached map slo
 
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+test "unified RC drop/promote handles deep chains, wide WorkStack spill, small vec remainder, empty cap, and diamond promote" {
+    _ = c.pthread_mutex_lock(&shared_state.g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&shared_state.g_rt_test_mu);
+
+    const base = rc.tky_live_allocations();
+
+    // 1. Deep linked list (5,000 nested boxes) — O(1) stack iterative drop & promote
+    var chain = string.tky_str_from_cstr("tail-leaf");
+    for (0..5000) |i| {
+        const fs = [_]abi.TkyVal{ abi.tkyInt(@intCast(i)), chain };
+        const node = rc.tky_box_new(abi.TKY_OBJ_ADT, 1, 2, &fs);
+        rc.release(chain);
+        chain = node;
+    }
+    rc.tky_promote_shared_val(chain);
+    try std.testing.expectEqual(abi.SHARED_ATOMIC, abi.objMeta(chain.payload.obj.?).shared);
+    rc.release(chain);
+
+    // 2. Wide branching array (> 64 non-leaf children) — exercises WorkStack.growSlow heap spill & deinit
+    var wide_elems: [80]abi.TkyVal = undefined;
+    for (0..wide_elems.len) |i| {
+        const lf = string.tky_str_from_cstr("w-leaf");
+        const fs = [_]abi.TkyVal{ lf, abi.tkyInt(@intCast(i)) };
+        wide_elems[i] = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &fs);
+        rc.release(lf);
+    }
+    const wide_arr = collections.tky_array_new(wide_elems.len, &wide_elems);
+    for (wide_elems) |el| rc.release(el);
+    rc.tky_promote_shared_val(wide_arr);
+    try std.testing.expectEqual(abi.SHARED_ATOMIC, abi.objMeta(wide_arr.payload.obj.?).shared);
+    rc.release(wide_arr);
+
+    // Also test non-promoted wide drop directly from dropObjWorklistSlow
+    var wide_local: [80]abi.TkyVal = undefined;
+    for (0..wide_local.len) |i| {
+        const lf = string.tky_str_from_cstr("wl-leaf");
+        const fs = [_]abi.TkyVal{ lf, abi.tkyInt(@intCast(i)) };
+        wide_local[i] = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &fs);
+        rc.release(lf);
+    }
+    const wide_local_arr = collections.tky_array_new(wide_local.len, &wide_local);
+    for (wide_local) |el| rc.release(el);
+    rc.release(wide_local_arr);
+
+    // 3. Small val-array (len <= 8) with >= 2 non-leaf children + trailing leaf children
+    const lf_a = string.tky_str_from_cstr("rem-leaf-a");
+    const lf_b = string.tky_str_from_cstr("rem-leaf-b");
+    const b1_fs = [_]abi.TkyVal{ lf_a, abi.tkyInt(1) };
+    const b2_fs = [_]abi.TkyVal{ lf_b, abi.tkyInt(2) };
+    const b1 = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &b1_fs);
+    const b2 = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &b2_fs);
+    const lf_tail1 = string.tky_str_from_cstr("rem-tail-1");
+    const lf_tail2 = string.tky_str_from_cstr("rem-tail-2");
+    const small_elems = [_]abi.TkyVal{ b1, b2, lf_tail1, lf_tail2, abi.tkyInt(9) };
+    const small_arr = collections.tky_array_new(small_elems.len, &small_elems);
+    rc.release(b1);
+    rc.release(b2);
+    rc.release(lf_a);
+    rc.release(lf_b);
+    rc.release(lf_tail1);
+    rc.release(lf_tail2);
+    rc.release(small_arr);
+
+    // Same shape exercised through promote remainder path
+    const p_lf_a = string.tky_str_from_cstr("prem-leaf-a");
+    const p_lf_b = string.tky_str_from_cstr("prem-leaf-b");
+    const pb1_fs = [_]abi.TkyVal{ p_lf_a, abi.tkyInt(1) };
+    const pb2_fs = [_]abi.TkyVal{ p_lf_b, abi.tkyInt(2) };
+    const pb1 = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &pb1_fs);
+    const pb2 = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &pb2_fs);
+    const p_tail = string.tky_str_from_cstr("prem-tail");
+    const p_elems = [_]abi.TkyVal{ pb1, pb2, p_tail, abi.tkyInt(7) };
+    const p_arr = collections.tky_array_new(p_elems.len, &p_elems);
+    rc.release(pb1);
+    rc.release(pb2);
+    rc.release(p_lf_a);
+    rc.release(p_lf_b);
+    rc.release(p_tail);
+    rc.tky_promote_shared_val(p_arr);
+    try std.testing.expectEqual(abi.SHARED_ATOMIC, abi.objMeta(p_arr.payload.obj.?).shared);
+    try std.testing.expectEqual(abi.SHARED_ATOMIC, abi.objMeta(p_tail.payload.obj.?).shared);
+    rc.release(p_arr);
+
+    // 4. Empty pre-allocated MutableArray (len == 0, cap > 0, data != null)
+    const empty_cap = collections.tky_mut_array_with_capacity(16);
+    const empty_vec: *abi.TkyVec = @ptrCast(@alignCast(empty_cap.payload.obj.?));
+    try std.testing.expect(empty_vec.data != null and empty_vec.len == 0 and empty_vec.cap >= 16);
+    rc.release(empty_cap);
+
+    // 5. Diamond shared reference (x, x) promote
+    const d_leaf = string.tky_str_from_cstr("diamond-leaf");
+    const x_fs = [_]abi.TkyVal{ d_leaf, abi.tkyInt(42) };
+    const x_box = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &x_fs);
+    const diamond_fs = [_]abi.TkyVal{ x_box, x_box };
+    const diamond = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &diamond_fs);
+    rc.release(d_leaf);
+    rc.release(x_box);
+    rc.tky_promote_shared_val(diamond);
+    try std.testing.expectEqual(abi.SHARED_ATOMIC, abi.objMeta(diamond.payload.obj.?).shared);
+    try std.testing.expectEqual(abi.SHARED_ATOMIC, abi.objMeta(x_box.payload.obj.?).shared);
+    try std.testing.expectEqual(abi.SHARED_ATOMIC, abi.objMeta(d_leaf.payload.obj.?).shared);
+    rc.release(diamond);
+
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
