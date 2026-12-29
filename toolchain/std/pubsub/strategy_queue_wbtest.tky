@@ -1,0 +1,182 @@
+-- Whitebox tests for StrategyQueue internals and capacity clamping
+
+fn sqPushStrings : StrategyQueue String -> Int -> Int -> Int -> Int -> (Int, Int) with { Async, Mut }
+fn sqPushStrings sq i n accepted dropped =
+  if i >= n then (accepted, dropped)
+  else
+    let out = sqOffer sq ("item-" ++ @int.toString i)
+    let nextAcc = if out.accepted then accepted + 1 else accepted
+    sqPushStrings sq (i + 1) n nextAcc (dropped + out.dropped)
+
+fn sqDrainLoop : StrategyQueue a -> MutableArray a -> Array a with { Async, Mut }
+fn sqDrainLoop sq out =
+  match sqPoll sq with
+    | None -> @mutableArray.toArray out
+    | Some x ->
+      let _ = @mutableArray.push out x
+      sqDrainLoop sq out
+
+fn expectStringsRange : Array String -> Int -> Int -> Int -> Unit with { Test }
+fn expectStringsRange arr i start count =
+  if i >= count then @test.assertEq (@array.len arr) count
+  else
+    let _ = @test.assertEq (@oracle.expectSome (@array.get arr i)) ("item-" ++ @int.toString (start + i))
+    expectStringsRange arr (i + 1) start count
+
+test "clampCapacity enforces [1, 65536] bounds" =
+  let _ = @test.assertEq (defaultCapacity ()) 256
+  let _ = @test.assertEq (maxCapacity ()) 65536
+  let _ = @test.assertEq (clampCapacity (-100)) 1
+  let _ = @test.assertEq (clampCapacity (-1)) 1
+  let _ = @test.assertEq (clampCapacity 0) 1
+  let _ = @test.assertEq (clampCapacity 1) 1
+  let _ = @test.assertEq (clampCapacity 256) 256
+  let _ = @test.assertEq (clampCapacity 65536) 65536
+  let _ = @test.assertEq (clampCapacity 65537) 65536
+  @test.assertEq (clampCapacity 1000000000) 65536
+
+test "StrategyQueue ring buffer preserves FIFO across lazy growth and wrap-around" =
+  -- cap = 1
+  let q1 : StrategyQueue Int = sqNew Bounded 1
+  let _ = @test.assertEq (sqCapacity q1) 1
+  let _ = sqOffer q1 10
+  let _ = @test.assertEq (sqSize q1) 1
+  let _ = @test.assertEq (sqTake q1) 10
+  let _ = @test.assertEq (sqSize q1) 0
+  let _ = sqOffer q1 20
+  let _ = @test.assertEq (sqTake q1) 20
+  let _ = @test.assertEq (sqPoll q1) None
+  -- cap = 3
+  let q3 : StrategyQueue Int = sqNew Bounded 3
+  let _ = sqOffer q3 1
+  let _ = sqOffer q3 2
+  let _ = @test.assertEq (sqTake q3) 1
+  let _ = sqOffer q3 3
+  let _ = sqOffer q3 4
+  let _ = @test.assertEq (sqSize q3) 3
+  let _ = @test.assertEq (sqTake q3) 2
+  let _ = @test.assertEq (sqTake q3) 3
+  let _ = sqOffer q3 5
+  let _ = sqOffer q3 6
+  let _ = @test.assertEq (sqTakeAll q3) [4, 5, 6]
+  let _ = @test.assertEq (sqSize q3) 0
+  -- cap = 4
+  let q4 : StrategyQueue Int = sqNew Bounded 4
+  let _ = sqOffer q4 100
+  let _ = sqOffer q4 101
+  let _ = sqOffer q4 102
+  let _ = sqOffer q4 103
+  let _ = @test.assertEq (sqTake q4) 100
+  let _ = sqOffer q4 104
+  let _ = @test.assertEq (sqTake q4) 101
+  let _ = sqOffer q4 105
+  @test.assertEq (sqTakeAll q4) [102, 103, 104, 105]
+
+test "StrategyQueue sliding drops oldest heap strings cleanly across wraps" =
+  let q : StrategyQueue String = sqNew Sliding 5
+  let (acc, drp) = sqPushStrings q 0 500 0 0
+  let _ = @test.assertEq acc 500
+  let _ = @test.assertEq drp 495
+  let _ = @test.assertEq (sqDroppedCount q) 495
+  let _ = @test.assertEq (sqSize q) 5
+  let got = sqDrainLoop q (@mutableArray.new ())
+  let _ = expectStringsRange got 0 495 5
+  @test.assertEq (sqSize q) 0
+
+test "StrategyQueue dropping discards newest heap strings cleanly" =
+  let q : StrategyQueue String = sqNew Dropping 5
+  let (acc, drp) = sqPushStrings q 0 500 0 0
+  let _ = @test.assertEq acc 5
+  let _ = @test.assertEq drp 495
+  let _ = @test.assertEq (sqDroppedCount q) 495
+  let _ = @test.assertEq (sqSize q) 5
+  let got = sqDrainLoop q (@mutableArray.new ())
+  let _ = expectStringsRange got 0 0 5
+  @test.assertEq (sqSize q) 0
+
+test "StrategyQueue sqClose unblocks waiting Bounded offerer and sqTakeAll promotes FIFO" =
+  let q : StrategyQueue Int = sqNew Bounded 2
+  let _ = sqOffer q 1
+  let _ = sqOffer q 2
+  let (out3, rest) =
+    @fiber.zip
+      (\() -> sqOffer q 3)
+      (\() ->
+        @fiber.zip
+          (\() -> sqOffer q 4)
+          (\() ->
+            let _ = @clock.sleepMs 25
+            let batch1 = sqTakeAll q
+            let _ = @clock.sleepMs 25
+            let batch2 = sqTakeAll q
+            (batch1, batch2)))
+  let (o4, (b1, b2)) = rest
+  let _ = @test.assertTrue out3.accepted
+  let _ = @test.assertEq out3.dropped 0
+  let _ = @test.assertTrue o4.accepted
+  let _ = @test.assertEq o4.dropped 0
+  let _ = @test.assertEq b1 [1, 2]
+  let _ = @test.assertEq (@array.len b2) 2
+  -- Verify sqClose unblocks a parked Bounded publisher with accepted = false
+  let qc : StrategyQueue Int = sqNew Bounded 1
+  let _ = sqOffer qc 99
+  let closedOut =
+    @fiber.zip
+      (\() -> sqOffer qc 100)
+      (\() ->
+        let _ = @clock.sleepMs 20
+        sqClose qc)
+  let (oClosed, _) = closedOut
+  let _ = @test.assertEq oClosed.accepted false
+  let _ = @test.assertEq oClosed.dropped 0
+  let afterClose = sqOffer qc 101
+  let _ = @test.assertEq afterClose.accepted false
+  let _ = @test.assertEq afterClose.dropped 0
+  @test.assertEq (sqPoll qc) None
+
+test "StrategyQueue ringPushFrontLocked handles empty, head>0, wrap, and shift cases" =
+  let buf : MutableArray (Option Int) = @mutableArray.new ()
+  let headRef = @ref.new 0
+  let countRef = @ref.new 0
+  -- Case 1: empty
+  let _ = ringPushFrontLocked buf headRef countRef 4 10
+  -- Case 2: head == 0 && len < cap (shift right)
+  let _ = ringPushFrontLocked buf headRef countRef 4 9
+  -- Case 3: push back then pop once so head > 0
+  let _ = ringPushLocked buf headRef countRef 4 11
+  let _ = @test.assertEq (ringPopLocked buf headRef countRef 4) (Some 9)
+  -- head == 1, pushFront uses head - 1
+  let _ = ringPushFrontLocked buf headRef countRef 4 8
+  -- Fill to cap == 4, pop twice so head == 2, wrap pushes 14 & 15, verify FIFO order
+  let _ = ringPushLocked buf headRef countRef 4 12
+  let _ = @test.assertEq (ringPopLocked buf headRef countRef 4) (Some 8)
+  let _ = @test.assertEq (ringPopLocked buf headRef countRef 4) (Some 10)
+  let _ = ringPushLocked buf headRef countRef 4 13
+  let _ = ringPushLocked buf headRef countRef 4 14
+  let _ = @test.assertEq (ringPopLocked buf headRef countRef 4) (Some 11)
+  let _ = @test.assertEq (ringPopLocked buf headRef countRef 4) (Some 12)
+  let _ = @test.assertEq (ringPopLocked buf headRef countRef 4) (Some 13)
+  let _ = ringPushLocked buf headRef countRef 4 15
+  let _ = @test.assertEq (ringPopLocked buf headRef countRef 4) (Some 14)
+  let _ = @test.assertEq (ringPopLocked buf headRef countRef 4) (Some 15)
+  -- Reset and test n == cap && head == 0 wrap to cap - 1
+  let buf2 : MutableArray (Option Int) = @mutableArray.new ()
+  let h2 = @ref.new 0
+  let c2 = @ref.new 0
+  let _ = ringPushLocked buf2 h2 c2 3 1
+  let _ = ringPushLocked buf2 h2 c2 3 2
+  let _ = ringPushLocked buf2 h2 c2 3 3
+  let _ = @test.assertEq (ringPopLocked buf2 h2 c2 3) (Some 1)
+  let _ = @test.assertEq (ringPopLocked buf2 h2 c2 3) (Some 2)
+  let _ = ringPushLocked buf2 h2 c2 3 4
+  let _ = ringPushLocked buf2 h2 c2 3 5
+  let _ = @test.assertEq (ringPopLocked buf2 h2 c2 3) (Some 3)
+  let _ = @test.assertEq (ringPopLocked buf2 h2 c2 3) (Some 4)
+  -- buf2 now has len == 3, head == 0, count == 1 ([5])
+  let _ = @ref.set h2 0
+  let v5 = Some 5
+  let _ = if 0 < @mutableArray.len buf2 then @mutableArray.setAt buf2 0 v5 else ()
+  let _ = @ref.set c2 1
+  let _ = ringPushFrontLocked buf2 h2 c2 3 4
+  let _ = @test.assertEq (ringPopLocked buf2 h2 c2 3) (Some 4)
+  @test.assertEq (ringPopLocked buf2 h2 c2 3) (Some 5)

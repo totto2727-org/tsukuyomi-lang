@@ -1,24 +1,159 @@
--- Blackbox tests for std/pubsub
+-- Blackbox tests for std/pubsub (Bounded, Sliding, Dropping)
+
+fn isBounded : @pubsub.Strategy -> Bool
+fn isBounded s =
+  match s with
+    | @pubsub.Bounded -> true
+    | _ -> false
+
+fn isSliding : @pubsub.Strategy -> Bool
+fn isSliding s =
+  match s with
+    | @pubsub.Sliding -> true
+    | _ -> false
+
+fn isDropping : @pubsub.Strategy -> Bool
+fn isDropping s =
+  match s with
+    | @pubsub.Dropping -> true
+    | _ -> false
+
+fn publishSeqLoop : @pubsub.PubSub Int -> Int -> Int -> Int -> Int -> @pubsub.PublishResult with { Async, Mut }
+fn publishSeqLoop ps i n del drop =
+  if i >= n then @pubsub.PublishResult { delivered = del, dropped = drop }
+  else
+    let r = @pubsub.publishWithReport ps i
+    publishSeqLoop ps (i + 1) n (del + r.delivered) (drop + r.dropped)
+
+fn publishStrLoop : @pubsub.PubSub String -> Int -> Int -> Int -> Int -> @pubsub.PublishResult with { Async, Mut }
+fn publishStrLoop ps i n del drop =
+  if i >= n then @pubsub.PublishResult { delivered = del, dropped = drop }
+  else
+    let r = @pubsub.publishWithReport ps ("msg-" ++ @int.toString i)
+    publishStrLoop ps (i + 1) n (del + r.delivered) (drop + r.dropped)
+
+fn takeNLoop : @pubsub.Subscription Int -> Int -> Int -> MutableArray Int -> Array Int with { Async, Mut }
+fn takeNLoop sub i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (@pubsub.take sub)
+    takeNLoop sub (i + 1) n out
+
+fn checkSeqFrom : Array Int -> Int -> Int -> Int -> Unit with { Test }
+fn checkSeqFrom arr i start count =
+  if i >= count then @test.assertEq (@array.len arr) count
+  else
+    let _ = @test.assertEq (@oracle.expectSome (@array.get arr i)) (start + i)
+    checkSeqFrom arr (i + 1) start count
+
+fn checkStrSeqFrom : Array String -> Int -> Int -> Int -> Unit with { Test }
+fn checkStrSeqFrom arr i start count =
+  if i >= count then @test.assertEq (@array.len arr) count
+  else
+    let _ = @test.assertEq (@oracle.expectSome (@array.get arr i)) ("msg-" ++ @int.toString (start + i))
+    checkStrSeqFrom arr (i + 1) start count
+
+fn checkStrictlyIncreasing : Array Int -> Int -> Int -> Unit with { Test }
+fn checkStrictlyIncreasing arr i prev =
+  if i >= @array.len arr then ()
+  else
+    let v = @oracle.expectSome (@array.get arr i)
+    let _ = @test.assertTrue (v > prev)
+    checkStrictlyIncreasing arr (i + 1) v
+
+fn drainUntilSentinel : @pubsub.Subscription Int -> Int -> MutableArray Int -> Array Int with { Async, Mut }
+fn drainUntilSentinel sub sentinel out =
+  let v = @pubsub.take sub
+  let _ = @mutableArray.push out v
+  if v == sentinel then @mutableArray.toArray out
+  else drainUntilSentinel sub sentinel out
+
+fn drainPollUntilDone : @pubsub.Subscription Int -> Ref -> MutableArray Int -> Array Int with { Async, Mut }
+fn drainPollUntilDone sub doneRef out =
+  match @pubsub.poll sub with
+    | Some v ->
+      let _ = @mutableArray.push out v
+      drainPollUntilDone sub doneRef out
+    | None ->
+      if @ref.get doneRef != 0 then
+        @mutableArray.toArray out
+      else
+        let _ = @fiber.yieldNow ()
+        drainPollUntilDone sub doneRef out
+
+fn subscribeManySliding : @pubsub.PubSub Int -> Int -> Deferred Unit -> Ref -> Deferred Unit -> Ref -> Unit with { Async, Mut }
+fn subscribeManySliding ps remaining go readyCountRef readyDone okCountRef =
+  if remaining <= 0 then
+    @deferred.await go
+  else
+    @pubsub.subscribe ps (\sub ->
+      let c = @ref.inc readyCountRef
+      let _ =
+        if c == 70 then
+          let _ = @deferred.succeed readyDone ()
+          ()
+        else ()
+      let _ = subscribeManySliding ps (remaining - 1) go readyCountRef readyDone okCountRef
+      let got = @pubsub.takeAll sub
+      if got == [3, 4] then
+        let _ = @ref.inc okCountRef
+        ()
+      else ())
+
+fn exerciseLeakCycle : Unit -> Unit with { Async, Clock, Mut }
+fn exerciseLeakCycle () =
+  -- Bounded concurrent drain
+  let psB = @pubsub.bounded 4
+  let readyB = @deferred.make ()
+  let _ =
+    @fiber.zip
+      (\() ->
+        @pubsub.subscribe psB (\sub ->
+          let _ = @deferred.succeed readyB ()
+          takeNLoop sub 0 20 (@mutableArray.new ())))
+      (\() ->
+        let _ = @deferred.await readyB
+        publishSeqLoop psB 0 20 0 0)
+  -- Sliding bulk strings
+  let psS = @pubsub.sliding 4
+  let _ =
+    @pubsub.subscribe psS (\sub ->
+      let _ = publishStrLoop psS 0 40 0 0
+      @pubsub.takeAll sub)
+  -- Dropping bulk strings
+  let psD = @pubsub.dropping 4
+  let _ =
+    @pubsub.subscribe psD (\sub ->
+      let _ = publishStrLoop psD 0 40 0 0
+      @pubsub.takeAll sub)
+  -- Timeout cancellation
+  let _ =
+    (@pubsub.subscribe psB (\sub -> @pubsub.take sub))
+      |> Effect.timeout 15
+      |> catch | TimeoutError { message = _ } -> 0
+  ()
 
 test "pubsub broadcasts 3 items in order to 2 concurrent subscribers" =
   let ps = @pubsub.make ()
+  let _ = @test.assertTrue (isBounded (@pubsub.strategy ps))
+  let _ = @test.assertEq (@pubsub.capacity ps) 256
   let ready1 = @deferred.make ()
   let ready2 = @deferred.make ()
   let results =
     @fiber.all [
       \() ->
-        @pubsub.subscribe ps (\q ->
+        @pubsub.subscribe ps (\sub ->
           let _ = @deferred.succeed ready1 ()
-          let a = @queue.take q
-          let b = @queue.take q
-          let c = @queue.take q
+          let a = @pubsub.take sub
+          let b = @pubsub.take sub
+          let c = @pubsub.take sub
           [a, b, c]),
       \() ->
-        @pubsub.subscribe ps (\q ->
+        @pubsub.subscribe ps (\sub ->
           let _ = @deferred.succeed ready2 ()
-          let a = @queue.take q
-          let b = @queue.take q
-          let c = @queue.take q
+          let a = @pubsub.take sub
+          let b = @pubsub.take sub
+          let c = @pubsub.take sub
           [a, b, c]),
       \() ->
         let _ = @deferred.await ready1
@@ -30,16 +165,17 @@ test "pubsub broadcasts 3 items in order to 2 concurrent subscribers" =
   let _ = @test.assertEq (@oracle.expectSome (@array.get results 0)) [10, 20, 30]
   let _ = @test.assertEq (@oracle.expectSome (@array.get results 1)) [10, 20, 30]
   let _ = @test.assertEq (@oracle.expectSome (@array.get results 2)) [6, 2, 0]
+  let _ = @test.assertEq (@pubsub.droppedCount ps) 0
   @test.assertEq (@pubsub.subscriberCount ps) 0
 
 test "pubsub unsubscribes on normal scope exit" =
   let ps = @pubsub.make ()
   let _ = @test.assertEq (@pubsub.subscriberCount ps) 0
   let (insideCount, delivered, gotMsg) =
-    @pubsub.subscribe ps (\q ->
+    @pubsub.subscribe ps (\sub ->
       let cnt = @pubsub.subscriberCount ps
       let n = @pubsub.publish ps "hello"
-      let msg = @queue.take q
+      let msg = @pubsub.take sub
       (cnt, n, msg))
   let _ = @test.assertEq insideCount 1
   let _ = @test.assertEq gotMsg "hello"
@@ -51,9 +187,9 @@ test "pubsub unsubscribes cleanly on timeout cancellation" =
   let entered = @ref.new 0
   let outcome =
     (
-      @pubsub.subscribe ps (\q ->
+      @pubsub.subscribe ps (\sub ->
         let _ = @ref.set entered 1
-        @queue.take q)
+        @pubsub.take sub)
     )
       |> Effect.timeout 25
       |> catch
@@ -61,3 +197,339 @@ test "pubsub unsubscribes cleanly on timeout cancellation" =
   let _ = @test.assertEq outcome "timed-out"
   let _ = @test.assertEq (@ref.get entered) 1
   @test.assertEq (@pubsub.subscriberCount ps) 0
+
+test "bounded delivers >256 items with zero loss under concurrent drain and enforces backpressure" =
+  -- 400 items through cap 16 with 2 concurrent subscribers
+  let ps = @pubsub.bounded 16
+  let r1 = @deferred.make ()
+  let r2 = @deferred.make ()
+  let (sub1Data, (sub2Data, pubRes)) =
+    @fiber.zip
+      (\() ->
+        @pubsub.subscribe ps (\sub ->
+          let _ = @deferred.succeed r1 ()
+          let items = takeNLoop sub 0 400 (@mutableArray.new ())
+          (items, @pubsub.subscriptionDroppedCount sub)))
+      (\() ->
+        @fiber.zip
+          (\() ->
+            @pubsub.subscribe ps (\sub ->
+              let _ = @deferred.succeed r2 ()
+              let items = takeNLoop sub 0 400 (@mutableArray.new ())
+              (items, @pubsub.subscriptionDroppedCount sub)))
+          (\() ->
+            let _ = @deferred.await r1
+            let _ = @deferred.await r2
+            publishSeqLoop ps 0 400 0 0))
+  let (items1, drp1) = sub1Data
+  let (items2, drp2) = sub2Data
+  let _ = checkSeqFrom items1 0 0 400
+  let _ = checkSeqFrom items2 0 0 400
+  let _ = @test.assertEq drp1 0
+  let _ = @test.assertEq drp2 0
+  let _ = @test.assertEq pubRes.delivered 800
+  let _ = @test.assertEq pubRes.dropped 0
+  let _ = @test.assertEq (@pubsub.droppedCount ps) 0
+  -- 320 items through default make () (cap 256)
+  let psDef = @pubsub.make ()
+  let rDef = @deferred.make ()
+  let (defItems, defRes) =
+    @fiber.zip
+      (\() ->
+        @pubsub.subscribe psDef (\sub ->
+          let _ = @deferred.succeed rDef ()
+          takeNLoop sub 0 320 (@mutableArray.new ())))
+      (\() ->
+        let _ = @deferred.await rDef
+        publishSeqLoop psDef 0 320 0 0)
+  let _ = checkSeqFrom defItems 0 0 320
+  let _ = @test.assertEq defRes.delivered 320
+  let _ = @test.assertEq defRes.dropped 0
+  -- Explicit backpressure at cap = 2
+  let psBp = @pubsub.bounded 2
+  let readyBp = @deferred.make ()
+  let allowDrain = @deferred.make ()
+  let pub3Done = @ref.new 0
+  let (bpGot, (bpPubRes, bpSeenBlocked)) =
+    @fiber.zip
+      (\() ->
+        @pubsub.subscribe psBp (\sub ->
+          let _ = @deferred.succeed readyBp ()
+          let _ = @deferred.await allowDrain
+          let sz = @pubsub.size sub
+          let a = @pubsub.take sub
+          let b = @pubsub.take sub
+          let c = @pubsub.take sub
+          (sz, [a, b, c])))
+      (\() ->
+        @fiber.zip
+          (\() ->
+            let _ = @deferred.await readyBp
+            let _ = @pubsub.publish psBp 1
+            let _ = @pubsub.publish psBp 2
+            let r3 = @pubsub.publishWithReport psBp 3
+            let _ = @ref.set pub3Done 1
+            r3)
+          (\() ->
+            let _ = @deferred.await readyBp
+            let _ = @clock.sleepMs 30
+            let blocked = @ref.get pub3Done
+            let _ = @deferred.succeed allowDrain ()
+            blocked))
+  let (bpSz, bpItems) = bpGot
+  let _ = @test.assertEq bpSeenBlocked 0
+  let _ = @test.assertTrue (bpSz <= 2)
+  let _ = @test.assertEq (@ref.get pub3Done) 1
+  let _ = @test.assertEq bpPubRes.delivered 1
+  let _ = @test.assertEq bpPubRes.dropped 0
+  let _ = @test.assertEq bpItems [1, 2, 3]
+  @test.assertEq (@pubsub.subscriberCount psBp) 0
+
+test "bounded publisher unblocks cleanly when subscriber times out" =
+  let ps = @pubsub.bounded 1
+  let filled = @deferred.make ()
+  let never : Deferred Int = @deferred.make ()
+  let (subOut, pubOut) =
+    @fiber.zip
+      (\() ->
+        (
+          @pubsub.subscribe ps (\_sub ->
+            let _ = @deferred.succeed filled ()
+            @deferred.await never)
+        )
+          |> Effect.timeout 25
+          |> catch | TimeoutError { message = _ } -> -1)
+      (\() ->
+        let _ = @deferred.await filled
+        let r1 = @pubsub.publishWithReport ps 1
+        let r2 = @pubsub.publishWithReport ps 2
+        (r1, r2))
+  let (r1, r2) = pubOut
+  let _ = @test.assertEq subOut (-1)
+  let _ = @test.assertEq r1.delivered 1
+  let _ = @test.assertEq r1.dropped 0
+  let _ = @test.assertEq r2.delivered 0
+  let _ = @test.assertEq r2.dropped 0
+  @test.assertEq (@pubsub.subscriberCount ps) 0
+
+test "sliding handles >256 same-fiber publishes without deadlock and keeps latest N" =
+  -- cap 8, 400 Int items
+  let ps8 = @pubsub.sliding 8
+  let _ = @test.assertTrue (isSliding (@pubsub.strategy ps8))
+  let (items8, subDrp8, rep8) =
+    @pubsub.subscribe ps8 (\sub ->
+      let rep = publishSeqLoop ps8 0 400 0 0
+      (@pubsub.takeAll sub, @pubsub.subscriptionDroppedCount sub, rep))
+  let _ = checkSeqFrom items8 0 392 8
+  let _ = @test.assertEq rep8.delivered 400
+  let _ = @test.assertEq rep8.dropped 392
+  let _ = @test.assertEq subDrp8 392
+  let _ = @test.assertEq (@pubsub.droppedCount ps8) 392
+  -- cap 256, 350 Int items
+  let ps256 = @pubsub.sliding 256
+  let (items256, subDrp256, rep256) =
+    @pubsub.subscribe ps256 (\sub ->
+      let rep = publishSeqLoop ps256 0 350 0 0
+      (@pubsub.takeAll sub, @pubsub.subscriptionDroppedCount sub, rep))
+  let _ = checkSeqFrom items256 0 94 256
+  let _ = @test.assertEq rep256.delivered 350
+  let _ = @test.assertEq rep256.dropped 94
+  let _ = @test.assertEq subDrp256 94
+  -- Heap String payload eviction check
+  let psStr = @pubsub.sliding 4
+  let (strs, strDrp) =
+    @pubsub.subscribe psStr (\sub ->
+      let _ = publishStrLoop psStr 0 300 0 0
+      (@pubsub.takeAll sub, @pubsub.subscriptionDroppedCount sub))
+  let _ = checkStrSeqFrom strs 0 296 4
+  @test.assertEq strDrp 296
+
+test "sliding prevents HOL blocking with slow subscriber and cleans up on timeout" =
+  let ps = @pubsub.sliding 4
+  let slowReady = @deferred.make ()
+  let fastReady = @deferred.make ()
+  let fastDone = @deferred.make ()
+  let (slowData, (fastItems, pubRes)) =
+    @fiber.zip
+      (\() ->
+        @pubsub.subscribe ps (\sub ->
+          let _ = @deferred.succeed slowReady ()
+          let _ = @deferred.await fastDone
+          (@pubsub.takeAll sub, @pubsub.subscriptionDroppedCount sub)))
+      (\() ->
+        @fiber.zip
+          (\() ->
+            @pubsub.subscribe ps (\sub ->
+              let _ = @deferred.succeed fastReady ()
+              let got = drainUntilSentinel sub 300 (@mutableArray.new ())
+              let _ = @deferred.succeed fastDone ()
+              got))
+          (\() ->
+            let _ = @deferred.await slowReady
+            let _ = @deferred.await fastReady
+            publishSeqLoop ps 0 301 0 0))
+  let (slowItems, slowDropped) = slowData
+  let _ = checkSeqFrom slowItems 0 297 4
+  let _ = @test.assertEq slowDropped 297
+  let _ = @test.assertTrue (@array.len fastItems >= 1)
+  let _ = checkStrictlyIncreasing fastItems 0 (-1)
+  let _ = @test.assertEq (@oracle.expectSome (@array.get fastItems (@array.len fastItems - 1))) 300
+  let _ = @test.assertTrue (pubRes.delivered == 602)
+  let cancelOutcome =
+    (@pubsub.subscribe ps (\sub -> @pubsub.take sub))
+      |> Effect.timeout 20
+      |> catch | TimeoutError { message = _ } -> -1
+  let _ = @test.assertEq cancelOutcome (-1)
+  @test.assertEq (@pubsub.subscriberCount ps) 0
+
+test "dropping handles >256 same-fiber publishes without deadlock and keeps first N" =
+  -- cap 8, 400 Int items
+  let ps8 = @pubsub.dropping 8
+  let _ = @test.assertTrue (isDropping (@pubsub.strategy ps8))
+  let (items8, subDrp8, rep8) =
+    @pubsub.subscribe ps8 (\sub ->
+      let rep = publishSeqLoop ps8 0 400 0 0
+      (@pubsub.takeAll sub, @pubsub.subscriptionDroppedCount sub, rep))
+  let _ = checkSeqFrom items8 0 0 8
+  let _ = @test.assertEq rep8.delivered 8
+  let _ = @test.assertEq rep8.dropped 392
+  let _ = @test.assertEq subDrp8 392
+  let _ = @test.assertEq (@pubsub.droppedCount ps8) 392
+  -- cap 256, 350 Int items
+  let ps256 = @pubsub.dropping 256
+  let (items256, subDrp256, rep256) =
+    @pubsub.subscribe ps256 (\sub ->
+      let rep = publishSeqLoop ps256 0 350 0 0
+      (@pubsub.takeAll sub, @pubsub.subscriptionDroppedCount sub, rep))
+  let _ = checkSeqFrom items256 0 0 256
+  let _ = @test.assertEq rep256.delivered 256
+  let _ = @test.assertEq rep256.dropped 94
+  let _ = @test.assertEq subDrp256 94
+  -- Per-publish report check & heap String payload
+  let psStr = @pubsub.dropping 2
+  let (r1, r2, r3, strs) =
+    @pubsub.subscribe psStr (\sub ->
+      let a = @pubsub.publishWithReport psStr "msg-0"
+      let b = @pubsub.publishWithReport psStr "msg-1"
+      let c = @pubsub.publishWithReport psStr "msg-2"
+      (a, b, c, @pubsub.takeAll sub))
+  let _ = @test.assertEq (r1.delivered, r1.dropped) (1, 0)
+  let _ = @test.assertEq (r2.delivered, r2.dropped) (1, 0)
+  let _ = @test.assertEq (r3.delivered, r3.dropped) (0, 1)
+  checkStrSeqFrom strs 0 0 2
+
+test "dropping prevents HOL blocking with slow subscriber and cleans up on timeout" =
+  let ps = @pubsub.dropping 4
+  let slowReady = @deferred.make ()
+  let fastReady = @deferred.make ()
+  let fastDone = @deferred.make ()
+  let pubDone = @ref.new 0
+  let (slowData, (fastItems, pubRes)) =
+    @fiber.zip
+      (\() ->
+        @pubsub.subscribe ps (\sub ->
+          let _ = @deferred.succeed slowReady ()
+          let _ = @deferred.await fastDone
+          (@pubsub.takeAll sub, @pubsub.subscriptionDroppedCount sub)))
+      (\() ->
+        @fiber.zip
+          (\() ->
+            @pubsub.subscribe ps (\sub ->
+              let _ = @deferred.succeed fastReady ()
+              let got = drainPollUntilDone sub pubDone (@mutableArray.new ())
+              let _ = @deferred.succeed fastDone ()
+              got))
+          (\() ->
+            let _ = @deferred.await slowReady
+            let _ = @deferred.await fastReady
+            let rep = publishSeqLoop ps 0 300 0 0
+            let _ = @ref.set pubDone 1
+            rep))
+  let (slowItems, slowDropped) = slowData
+  let _ = checkSeqFrom slowItems 0 0 4
+  let _ = @test.assertEq slowDropped 296
+  let _ = checkStrictlyIncreasing fastItems 0 (-1)
+  let _ = @test.assertEq pubRes.delivered (@array.len fastItems + 4)
+  let _ = @test.assertEq (pubRes.delivered + pubRes.dropped) 600
+  let cancelOutcome =
+    (@pubsub.subscribe ps (\sub -> @pubsub.take sub))
+      |> Effect.timeout 20
+      |> catch | TimeoutError { message = _ } -> -1
+  let _ = @test.assertEq cancelOutcome (-1)
+  @test.assertEq (@pubsub.subscriberCount ps) 0
+
+test "mixed per-subscriber Sliding and Dropping strategies coexist on one PubSub" =
+  let ps = @pubsub.bounded 2
+  let (sItems, dItems, sDrp, dDrp, pubRep) =
+    @pubsub.subscribeSliding ps 3 (\sSub ->
+      @pubsub.subscribeDropping ps 3 (\dSub ->
+        let rep = @pubsub.publishAllWithReport ps [10, 20, 30, 40, 50]
+        (
+          @pubsub.takeAll sSub,
+          @pubsub.takeAll dSub,
+          @pubsub.subscriptionDroppedCount sSub,
+          @pubsub.subscriptionDroppedCount dSub,
+          rep
+        )))
+  let _ = @test.assertEq sItems [30, 40, 50]
+  let _ = @test.assertEq dItems [10, 20, 30]
+  let _ = @test.assertEq sDrp 2
+  let _ = @test.assertEq dDrp 2
+  let _ = @test.assertEq pubRep.delivered 8
+  let _ = @test.assertEq pubRep.dropped 4
+  @test.assertEq (@pubsub.droppedCount ps) 4
+
+test "capacity boundaries (0, negative, 1, maxCapacity, overflow) clamp safely" =
+  let pZero = @pubsub.bounded 0
+  let pNeg = @pubsub.sliding (-10)
+  let pOne = @pubsub.dropping 1
+  let pMax = @pubsub.bounded (@pubsub.maxCapacity ())
+  let pOver = @pubsub.sliding 1000000000
+  let _ = @test.assertEq (@pubsub.capacity pZero) 1
+  let _ = @test.assertEq (@pubsub.capacity pNeg) 1
+  let _ = @test.assertEq (@pubsub.capacity pOne) 1
+  let _ = @test.assertEq (@pubsub.capacity pMax) 65536
+  let _ = @test.assertEq (@pubsub.capacity pOver) 65536
+  let zCap = @pubsub.subscribeBounded pZero 0 (\sub -> @pubsub.subscriptionCapacity sub)
+  let _ = @test.assertEq zCap 1
+  let (nCap, nItems) =
+    @pubsub.subscribeSliding pNeg (-5) (\sub ->
+      let c = @pubsub.subscriptionCapacity sub
+      let _ = @pubsub.publish pNeg 11
+      let _ = @pubsub.publish pNeg 22
+      (c, @pubsub.takeAll sub))
+  let _ = @test.assertEq nCap 1
+  let _ = @test.assertEq nItems [22]
+  let (oCap, oItems) =
+    @pubsub.subscribeDropping pOne 1000000000 (\sub ->
+      let c = @pubsub.subscriptionCapacity sub
+      let _ = @pubsub.publish pOne 7
+      (c, @pubsub.takeAll sub))
+  let _ = @test.assertEq oCap 65536
+  @test.assertEq oItems [7]
+
+test "parallel fan-out delivers to 70 Sliding subscribers without blocking" =
+  let ps = @pubsub.sliding 2
+  let go = @deferred.make ()
+  let readyCountRef = @ref.new 0
+  let readyDone = @deferred.make ()
+  let okCountRef = @ref.new 0
+  let (_, rep) =
+    @fiber.zip
+      (\() -> subscribeManySliding ps 70 go readyCountRef readyDone okCountRef)
+      (\() ->
+        let _ = @deferred.await readyDone
+        let r = @pubsub.publishAllWithReport ps [0, 1, 2, 3, 4]
+        let _ = @deferred.succeed go ()
+        r)
+  let _ = @test.assertEq rep.delivered 350
+  let _ = @test.assertEq rep.dropped 210
+  let _ = @test.assertEq (@ref.get okCountRef) 70
+  @test.assertEq (@pubsub.subscriberCount ps) 0
+
+test "pubsub releases all Perceus RC allocations across Bounded, Sliding, and Dropping" =
+  let _ = exerciseLeakCycle ()
+  let a0 = @rt.liveAllocations ()
+  let _ = exerciseLeakCycle ()
+  let a1 = @rt.liveAllocations ()
+  @test.assertEq a1 a0

@@ -1,9 +1,30 @@
--- Pure Tsukuyomi typed broadcast PubSub (@pubsub)
+-- Pure Tsukuyomi typed broadcast PubSub (@pubsub) with bounded Effect-style backpressure strategies.
+--
+-- Strategy guide (all capacities are clamped to [1, 65536]; unbounded is intentionally absent):
+-- - Bounded (Block, safe default via `make` / `bounded`): zero message loss; publishers wait when
+--   a subscriber queue is full. High-volume publish (> capacity) requires concurrent draining or an
+--   explicit larger capacity.
+-- - Sliding (DropOldest via `sliding` / `subscribeSliding`): evicts the oldest unread item when
+--   full so publishers never block, preventing Head-of-Line (HOL) blocking and same-fiber deadlock.
+-- - Dropping (DropNewest via `dropping` / `subscribeDropping`): discards the incoming item when
+--   full so publishers never block, preventing HOL blocking and same-fiber deadlock. Drops are
+--   observable via `PublishResult`, `droppedCount`, and `subscriptionDroppedCount`.
 
+-- Per-publish delivery and drop counts across all active subscribers.
+pub(all) record PublishResult {
+  delivered : Int,
+  dropped : Int
+}
+
+-- Opaque Semaphore-guarded broadcast hub. Always bounded; never unbounded.
 pub type PubSub a =
-  | PubSub Semaphore (MutableMap Int (Queue a)) Ref
+  | PubSub Strategy Int Semaphore (MutableMap Int (StrategyQueue a)) Ref Ref
 
-fn collectQueues : MutableMap Int (Queue a) -> Array Int -> Int -> Int -> MutableArray (Queue a) -> Unit with { Mut }
+-- Opaque scoped subscriber handle backed by a bounded StrategyQueue.
+pub type Subscription a =
+  | Subscription (StrategyQueue a)
+
+fn collectQueues : MutableMap Int (StrategyQueue a) -> Array Int -> Int -> Int -> MutableArray (StrategyQueue a) -> Unit with { Mut }
 fn collectQueues subs ks i n out =
   if i < 0 || i >= n || i >= @array.len ks then
     ()
@@ -15,77 +36,197 @@ fn collectQueues subs ks i n out =
         | None -> ()
     collectQueues subs ks (i + 1) n out
 
-fn offerAll : Array (Queue a) -> a -> Int -> Int -> Int -> Unit with { Async }
+fn offerAllSeq : Array (StrategyQueue a) -> a -> Int -> Int -> Int -> Int -> PublishResult with { Async, Mut }
+fn offerAllSeq queues msg i n del drop =
+  if i < 0 || i >= n || i >= @array.len queues then
+    PublishResult { delivered = del, dropped = drop }
+  else
+    let out = sqOffer (@array.at queues i) msg
+    let nextDel = if out.accepted then del + 1 else del
+    offerAllSeq queues msg (i + 1) n nextDel (drop + out.dropped)
+
+fn offerAll : Array (StrategyQueue a) -> a -> Int -> Int -> Int -> PublishResult with { Async, Mut }
 fn offerAll queues msg i n budget =
   if i < 0 || i >= n || i >= @array.len queues then
-    ()
+    PublishResult { delivered = 0, dropped = 0 }
   else if n - i >= 64 && budget > 1 then
     let mid = i + (n - i) / 2
-    let _ =
+    let (left, right) =
       @fiber.zip
         (\() -> offerAll queues msg i mid (budget / 2))
         (\() -> offerAll queues msg mid n (budget - budget / 2))
-    ()
+    PublishResult { delivered = left.delivered + right.delivered, dropped = left.dropped + right.dropped }
   else
-    let _ = @queue.offer (@array.at queues i) msg
-    offerAll queues msg (i + 1) n budget
+    offerAllSeq queues msg i n 0 0
 
-fn publishArrayLoop : PubSub a -> Array a -> Int -> Int -> Int -> Int with { Async, Mut }
-fn publishArrayLoop ps items i n total =
+fn publishArrayLoop : PubSub a -> Array a -> Int -> Int -> Int -> Int -> PublishResult with { Async, Mut }
+fn publishArrayLoop ps items i n del drop =
   if i < 0 || i >= n || i >= @array.len items then
-    total
+    PublishResult { delivered = del, dropped = drop }
   else
-    let delivered = publish ps (@array.at items i)
-    publishArrayLoop ps items (i + 1) n (total + delivered)
+    let r = publishWithReport ps (@array.at items i)
+    publishArrayLoop ps items (i + 1) n (del + r.delivered) (drop + r.dropped)
 
+-- Create a bounded PubSub with an explicit backpressure strategy and capacity in [1, 65536].
+pub fn withStrategy : Strategy -> Int -> PubSub a with { Async, Mut }
+pub fn withStrategy strat cap =
+  let clamped = clampCapacity cap
+  PubSub strat clamped (@semaphore.make 1) (@mutableMap.new ()) (@ref.new 0) (@ref.new 0)
+
+-- Create a Bounded (blocking, zero-loss) PubSub with capacity clamped to [1, 65536].
+pub fn bounded : Int -> PubSub a with { Async, Mut }
+pub fn bounded cap =
+  withStrategy Bounded cap
+
+-- Create a Sliding (DropOldest, non-blocking, no HOL blocking) PubSub with capacity in [1, 65536].
+pub fn sliding : Int -> PubSub a with { Async, Mut }
+pub fn sliding cap =
+  withStrategy Sliding cap
+
+-- Create a Dropping (DropNewest, non-blocking, no HOL blocking) PubSub with capacity in [1, 65536].
+pub fn dropping : Int -> PubSub a with { Async, Mut }
+pub fn dropping cap =
+  withStrategy Dropping cap
+
+-- Safe default constructor: Bounded with defaultCapacity (256). Never unbounded.
 pub fn make : Unit -> PubSub a with { Async, Mut }
 pub fn make () =
-  PubSub (@semaphore.make 1) (@mutableMap.new ()) (@ref.new 0)
+  bounded (defaultCapacity ())
 
-pub fn publish : PubSub a -> a -> Int with { Async, Mut }
-pub fn publish ps msg =
+pub fn strategy : PubSub a -> Strategy
+pub fn strategy ps =
   match ps with
-    | PubSub mu subs _ ->
+    | PubSub strat _ _ _ _ _ -> strat
+
+pub fn capacity : PubSub a -> Int
+pub fn capacity ps =
+  match ps with
+    | PubSub _ cap _ _ _ _ -> cap
+
+-- Publish one item and return both accepted deliveries and total drops across subscribers.
+pub fn publishWithReport : PubSub a -> a -> PublishResult with { Async, Mut }
+pub fn publishWithReport ps msg =
+  match ps with
+    | PubSub _ _ mu subs _ droppedRef ->
       let queues =
         @semaphore.withPermits mu 1 (\() ->
           let ks = @mutableMap.keys subs
           let snap = @mutableArray.new ()
           let _ = collectQueues subs ks 0 (@array.len ks) snap
           @mutableArray.toArray snap)
-      let count = @array.len queues
-      let _ = offerAll queues msg 0 count (@parallelism.jobs ())
-      count
+      let res = offerAll queues msg 0 (@array.len queues) (@parallelism.jobs ())
+      let _ =
+        if res.dropped > 0 then
+          @semaphore.withPermits mu 1 (\() ->
+            @ref.set droppedRef (@ref.get droppedRef + res.dropped))
+        else ()
+      res
 
--- Publishes each item in order and returns the total number of item deliveries across subscribers.
+-- Publish one item and return the number of subscribers that accepted it.
+pub fn publish : PubSub a -> a -> Int with { Async, Mut }
+pub fn publish ps msg =
+  (publishWithReport ps msg).delivered
+
+-- Publish each item in order and return cumulative accepted deliveries and drops.
+pub fn publishAllWithReport : PubSub a -> Array a -> PublishResult with { Async, Mut }
+pub fn publishAllWithReport ps items =
+  publishArrayLoop ps items 0 (@array.len items) 0 0
+
+-- Publish each item in order and return the total number of accepted deliveries.
 pub fn publishAll : PubSub a -> Array a -> Int with { Async, Mut }
 pub fn publishAll ps items =
-  publishArrayLoop ps items 0 (@array.len items) 0
+  (publishAllWithReport ps items).delivered
 
-pub fn subscribeBounded : PubSub a -> Int -> (Queue a -> b with { Async, Mut }) -> b with { Async, Mut }
-pub fn subscribeBounded ps capacity use =
-  let cap = if capacity < 1 then 1 else capacity
+-- Subscribe with an explicit strategy and capacity clamped to [1, 65536].
+-- On normal scope exit or cancellation, the subscriber is unregistered and its queue is closed,
+-- releasing buffered elements and unblocking any waiting Bounded publishers.
+pub fn subscribeWith : PubSub a -> Strategy -> Int -> (Subscription a -> b with { Async, Mut }) -> b with { Async, Mut }
+pub fn subscribeWith ps strat cap use =
+  let clamped = clampCapacity cap
   match ps with
-    | PubSub mu subs nextSubId ->
+    | PubSub _ _ mu subs nextSubId _ ->
       @scope.acquireRelease
         (\() ->
           @semaphore.withPermits mu 1 (\() ->
             let id = @ref.inc nextSubId
-            let q = @queue.bounded cap
+            let q = sqNew strat clamped
             let _ = @mutableMap.set subs id q
             (id, q)))
         (\pair ->
-          let (id, _) = pair
-          @semaphore.withPermits mu 1 (\() -> @mutableMap.remove subs id))
+          let (id, q) = pair
+          let _ = @semaphore.withPermits mu 1 (\() -> @mutableMap.remove subs id)
+          sqClose q)
         (\pair ->
           let (_, q) = pair
-          use q)
+          use (Subscription q))
 
-pub fn subscribe : PubSub a -> (Queue a -> b with { Async, Mut }) -> b with { Async, Mut }
+-- Subscribe using the PubSub default strategy and capacity.
+pub fn subscribe : PubSub a -> (Subscription a -> b with { Async, Mut }) -> b with { Async, Mut }
 pub fn subscribe ps use =
-  subscribeBounded ps 256 use
+  subscribeWith ps (strategy ps) (capacity ps) use
+
+-- Subscribe with Bounded (Block, zero-loss) backpressure and capacity clamped to [1, 65536].
+pub fn subscribeBounded : PubSub a -> Int -> (Subscription a -> b with { Async, Mut }) -> b with { Async, Mut }
+pub fn subscribeBounded ps cap use =
+  subscribeWith ps Bounded cap use
+
+-- Subscribe with Sliding (DropOldest, non-blocking, no HOL blocking) backpressure.
+pub fn subscribeSliding : PubSub a -> Int -> (Subscription a -> b with { Async, Mut }) -> b with { Async, Mut }
+pub fn subscribeSliding ps cap use =
+  subscribeWith ps Sliding cap use
+
+-- Subscribe with Dropping (DropNewest, non-blocking, no HOL blocking) backpressure.
+pub fn subscribeDropping : PubSub a -> Int -> (Subscription a -> b with { Async, Mut }) -> b with { Async, Mut }
+pub fn subscribeDropping ps cap use =
+  subscribeWith ps Dropping cap use
 
 pub fn subscriberCount : PubSub a -> Int with { Async, Mut }
 pub fn subscriberCount ps =
   match ps with
-    | PubSub mu subs _ ->
+    | PubSub _ _ mu subs _ _ ->
       @semaphore.withPermits mu 1 (\() -> @mutableMap.len subs)
+
+-- Total dropped messages accumulated across all publishes on this PubSub.
+pub fn droppedCount : PubSub a -> Int with { Async, Mut }
+pub fn droppedCount ps =
+  match ps with
+    | PubSub _ _ mu _ _ droppedRef ->
+      @semaphore.withPermits mu 1 (\() -> @ref.get droppedRef)
+
+-- Wait for and remove the next item from a subscription in FIFO order.
+pub fn take : Subscription a -> a with { Async, Mut }
+pub fn take sub =
+  match sub with
+    | Subscription q -> sqTake q
+
+-- Non-blocking take from a subscription; returns None when empty or closed.
+pub fn poll : Subscription a -> Option a with { Async, Mut }
+pub fn poll sub =
+  match sub with
+    | Subscription q -> sqPoll q
+
+-- Drain all currently buffered items in FIFO order without blocking.
+pub fn takeAll : Subscription a -> Array a with { Async, Mut }
+pub fn takeAll sub =
+  match sub with
+    | Subscription q -> sqTakeAll q
+
+pub fn size : Subscription a -> Int with { Async, Mut }
+pub fn size sub =
+  match sub with
+    | Subscription q -> sqSize q
+
+pub fn subscriptionCapacity : Subscription a -> Int
+pub fn subscriptionCapacity sub =
+  match sub with
+    | Subscription q -> sqCapacity q
+
+pub fn subscriptionStrategy : Subscription a -> Strategy
+pub fn subscriptionStrategy sub =
+  match sub with
+    | Subscription q -> sqStrategy q
+
+pub fn subscriptionDroppedCount : Subscription a -> Int with { Async, Mut }
+pub fn subscriptionDroppedCount sub =
+  match sub with
+    | Subscription q -> sqDroppedCount q

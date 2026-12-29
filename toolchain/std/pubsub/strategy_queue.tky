@@ -1,0 +1,642 @@
+-- Bounded strategy queue foundation for std/pubsub (Bounded, Sliding, Dropping).
+--
+-- Strategy selection:
+-- - Bounded (Block, safe default): zero message loss; publishers wait when full.
+--   Publishing more than capacity items requires concurrent draining or explicit capacity.
+-- - Sliding (DropOldest): evicts the oldest unread item when full; publishers never block,
+--   avoiding Head-of-Line (HOL) blocking from slow subscribers and same-fiber self-deadlock.
+-- - Dropping (DropNewest): discards the incoming item when full; publishers never block,
+--   avoiding HOL blocking and same-fiber self-deadlock. Drops are reported in OfferOutcome.
+
+-- Backpressure strategy for bounded pubsub queues and subscriptions.
+-- - Bounded: Block producer on full queue (zero loss; requires concurrent drain for bulk publish).
+-- - Sliding: DropOldest on full queue (non-blocking; no HOL blocking or self-deadlock).
+-- - Dropping: DropNewest on full queue (non-blocking; no HOL blocking or self-deadlock).
+pub(all) type Strategy =
+  | Bounded
+  | Sliding
+  | Dropping
+
+-- Default bounded subscriber queue capacity (Phase 2 OOM/DoS guard).
+pub fn defaultCapacity : Unit -> Int
+pub fn defaultCapacity () = 256
+
+-- Maximum allowed bounded subscriber queue capacity (Phase 2 OOM/DoS guard).
+pub fn maxCapacity : Unit -> Int
+pub fn maxCapacity () = 65536
+
+-- Clamp any requested capacity into the safe bounded interval [1, 65536].
+pub fn clampCapacity : Int -> Int
+pub fn clampCapacity capacity =
+  if capacity < 1 then 1
+  else if capacity > 65536 then 65536
+  else capacity
+
+record OfferOutcome {
+  accepted : Bool,
+  dropped : Int
+}
+
+-- Waiter state values: 0 = Waiting, 1 = HandedOff, 2 = CancelledOrClosed
+type TakeWaiter a =
+  | TakeWaiter Int (Deferred Unit) (MutableArray a) Ref
+
+type OfferWaiter a =
+  | OfferWaiter Int (Deferred Unit) (MutableArray a) Ref
+
+type OfferStep a =
+  | OfferDone OfferOutcome
+  | OfferWakeTake (Deferred Unit) OfferOutcome
+  | OfferWait (OfferWaiter a)
+
+type TakeStep a =
+  | TakeGot a
+  | TakeGotAndWakeOffer a (Deferred Unit)
+  | TakeWait (TakeWaiter a)
+  | TakeClosed
+
+-- Fields:
+-- strategy, cap, mu, buf, headRef, countRef,
+-- takeWaiters, takeHeadRef, offerWaiters, offerHeadRef,
+-- nextWaiterId, droppedRef, closedRef
+type StrategyQueue a =
+  | StrategyQueue
+    Strategy
+    Int
+    Semaphore
+    (MutableArray (Option a))
+    Ref
+    Ref
+    (MutableArray (Option (TakeWaiter a)))
+    Ref
+    (MutableArray (Option (OfferWaiter a)))
+    Ref
+    Ref
+    Ref
+    Ref
+
+-- ---- Bounded ring buffer helpers (caller must hold mu) ----
+
+fn ringPushLocked : MutableArray (Option a) -> Ref -> Ref -> Int -> a -> Unit with { Mut }
+fn ringPushLocked buf headRef countRef cap item =
+  let count = @ref.get countRef
+  if count >= cap || cap < 1 then ()
+  else
+    let wrapped = Some item
+    let head = if count == 0 then 0 else @ref.get headRef
+    let _ = if count == 0 then @ref.set headRef 0 else ()
+    let n = @mutableArray.len buf
+    let _ =
+      if n < cap then
+        let idx = head + count
+        if 0 <= idx && idx < @mutableArray.len buf then
+          @mutableArray.setAt buf idx wrapped
+        else
+          @mutableArray.push buf wrapped
+      else
+        let tail = (head + count) % cap
+        if 0 <= tail && tail < @mutableArray.len buf then
+          @mutableArray.setAt buf tail wrapped
+        else
+          ()
+    @ref.set countRef (count + 1)
+
+fn ringPopLocked : MutableArray (Option a) -> Ref -> Ref -> Int -> Option a with { Mut }
+fn ringPopLocked buf headRef countRef cap =
+  let count = @ref.get countRef
+  let head = @ref.get headRef
+  let n = @mutableArray.len buf
+  if count <= 0 || cap < 1 || head < 0 || head >= n then
+    None
+  else
+    let slot = @mutableArray.at buf head
+    let _ = @mutableArray.setAt buf head None
+    let nextCount = count - 1
+    let _ = @ref.set countRef nextCount
+    let _ =
+      if nextCount == 0 then
+        @ref.set headRef 0
+      else if n < cap then
+        @ref.set headRef (head + 1)
+      else
+        @ref.set headRef ((head + 1) % cap)
+    slot
+
+fn ringSlideOverwriteLocked : MutableArray (Option a) -> Ref -> Int -> a -> Unit with { Mut }
+fn ringSlideOverwriteLocked buf headRef cap item =
+  let wrapped = Some item
+  let head = @ref.get headRef
+  if cap < 1 then ()
+  else if 0 <= head && head < @mutableArray.len buf then
+    let _ = @mutableArray.setAt buf head wrapped
+    @ref.set headRef ((head + 1) % cap)
+  else ()
+
+fn shiftBufRightLoop : MutableArray (Option a) -> Int -> Unit with { Mut }
+fn shiftBufRightLoop buf i =
+  let n = @mutableArray.len buf
+  if i < 0 || i >= n || i + 1 >= n then ()
+  else
+    let _ = @mutableArray.setAt buf (i + 1) (@mutableArray.at buf i)
+    shiftBufRightLoop buf (i - 1)
+
+fn ringPushFrontLocked : MutableArray (Option a) -> Ref -> Ref -> Int -> a -> Unit with { Mut }
+fn ringPushFrontLocked buf headRef countRef cap item =
+  let wrapped = Some item
+  let count = @ref.get countRef
+  if count >= cap || cap < 1 then ()
+  else if count == 0 then
+    let _ = @ref.set headRef 0
+    let _ =
+      if 0 < @mutableArray.len buf then
+        @mutableArray.setAt buf 0 wrapped
+      else
+        @mutableArray.push buf wrapped
+    @ref.set countRef 1
+  else
+    let head = @ref.get headRef
+    let n = @mutableArray.len buf
+    if head > 0 && 0 <= head - 1 && head - 1 < @mutableArray.len buf then
+      let nh = head - 1
+      let _ =
+        if 0 <= nh && nh < @mutableArray.len buf then
+          @mutableArray.setAt buf nh wrapped
+        else ()
+      let _ = @ref.set headRef nh
+      @ref.set countRef (count + 1)
+    else if n == cap then
+      let nh = cap - 1
+      if 0 <= nh && nh < @mutableArray.len buf then
+        let _ = @mutableArray.setAt buf nh wrapped
+        let _ = @ref.set headRef nh
+        @ref.set countRef (count + 1)
+      else ()
+    else
+      let _ = @mutableArray.push buf None
+      let _ = shiftBufRightLoop buf (count - 1)
+      let _ =
+        if 0 < @mutableArray.len buf then
+          @mutableArray.setAt buf 0 wrapped
+        else ()
+      @ref.set countRef (count + 1)
+
+-- ---- Waiter queue helpers (caller must hold mu) ----
+
+fn copyOptLoop : MutableArray (Option w) -> Int -> Int -> MutableArray (Option w) -> Unit with { Mut }
+fn copyOptLoop src i n dst =
+  if i < 0 || i >= n || i >= @mutableArray.len src then ()
+  else
+    let _ = @mutableArray.push dst (@mutableArray.at src i)
+    copyOptLoop src (i + 1) n dst
+
+fn compactWaitersLocked : MutableArray (Option w) -> Ref -> Unit with { Mut }
+fn compactWaitersLocked ws headRef =
+  let h = @ref.get headRef
+  let n = @mutableArray.len ws
+  if h >= n then
+    let _ = @mutableArray.clear ws
+    @ref.set headRef 0
+  else if h >= 32 && h * 2 >= n then
+    let tmp = @mutableArray.withCapacity (n - h)
+    let _ = copyOptLoop ws h n tmp
+    let _ = @mutableArray.clear ws
+    let _ = copyOptLoop tmp 0 (@mutableArray.len tmp) ws
+    @ref.set headRef 0
+  else
+    ()
+
+fn trimTakeHeadLocked : MutableArray (Option (TakeWaiter a)) -> Ref -> Unit with { Mut }
+fn trimTakeHeadLocked ws headRef =
+  let h = @ref.get headRef
+  let n = @mutableArray.len ws
+  if h >= n then
+    let _ = @mutableArray.clear ws
+    @ref.set headRef 0
+  else if h < 0 then
+    @ref.set headRef 0
+  else
+    match @mutableArray.at ws h with
+      | None ->
+        let _ = @ref.set headRef (h + 1)
+        trimTakeHeadLocked ws headRef
+      | Some _ ->
+        compactWaitersLocked ws headRef
+
+fn trimOfferHeadLocked : MutableArray (Option (OfferWaiter a)) -> Ref -> Unit with { Mut }
+fn trimOfferHeadLocked ws headRef =
+  let h = @ref.get headRef
+  let n = @mutableArray.len ws
+  if h >= n then
+    let _ = @mutableArray.clear ws
+    @ref.set headRef 0
+  else if h < 0 then
+    @ref.set headRef 0
+  else
+    match @mutableArray.at ws h with
+      | None ->
+        let _ = @ref.set headRef (h + 1)
+        trimOfferHeadLocked ws headRef
+      | Some _ ->
+        compactWaitersLocked ws headRef
+
+fn popLiveTakeWaiterLocked : MutableArray (Option (TakeWaiter a)) -> Ref -> Option (TakeWaiter a) with { Mut }
+fn popLiveTakeWaiterLocked ws headRef =
+  let h = @ref.get headRef
+  let n = @mutableArray.len ws
+  if h < 0 || h >= n then
+    let _ = @mutableArray.clear ws
+    let _ = @ref.set headRef 0
+    None
+  else
+    let entry = @mutableArray.at ws h
+    let _ = @mutableArray.setAt ws h None
+    let _ = @ref.set headRef (h + 1)
+    match entry with
+      | None -> popLiveTakeWaiterLocked ws headRef
+      | Some w ->
+        match w with
+          | TakeWaiter _ _ _ stRef ->
+            if @ref.get stRef == 0 then
+              let _ = compactWaitersLocked ws headRef
+              Some w
+            else
+              popLiveTakeWaiterLocked ws headRef
+
+fn popLiveOfferWaiterLocked : MutableArray (Option (OfferWaiter a)) -> Ref -> Option (OfferWaiter a) with { Mut }
+fn popLiveOfferWaiterLocked ws headRef =
+  let h = @ref.get headRef
+  let n = @mutableArray.len ws
+  if h < 0 || h >= n then
+    let _ = @mutableArray.clear ws
+    let _ = @ref.set headRef 0
+    None
+  else
+    let entry = @mutableArray.at ws h
+    let _ = @mutableArray.setAt ws h None
+    let _ = @ref.set headRef (h + 1)
+    match entry with
+      | None -> popLiveOfferWaiterLocked ws headRef
+      | Some w ->
+        match w with
+          | OfferWaiter _ _ _ stRef ->
+            if @ref.get stRef == 0 then
+              let _ = compactWaitersLocked ws headRef
+              Some w
+            else
+              popLiveOfferWaiterLocked ws headRef
+
+fn removeTakeLoop : MutableArray (Option (TakeWaiter a)) -> Int -> Int -> Int -> Unit with { Mut }
+fn removeTakeLoop ws i n targetId =
+  if i < 0 || i >= n || i >= @mutableArray.len ws then ()
+  else
+    match @mutableArray.at ws i with
+      | Some (TakeWaiter wid _ _ _) ->
+        if wid == targetId then
+          @mutableArray.setAt ws i None
+        else
+          removeTakeLoop ws (i + 1) n targetId
+      | None ->
+        removeTakeLoop ws (i + 1) n targetId
+
+fn removeTakeWaiterLocked : MutableArray (Option (TakeWaiter a)) -> Ref -> Int -> Unit with { Mut }
+fn removeTakeWaiterLocked ws headRef targetId =
+  let h = @ref.get headRef
+  let _ = removeTakeLoop ws h (@mutableArray.len ws) targetId
+  trimTakeHeadLocked ws headRef
+
+fn removeOfferLoop : MutableArray (Option (OfferWaiter a)) -> Int -> Int -> Int -> Unit with { Mut }
+fn removeOfferLoop ws i n targetId =
+  if i < 0 || i >= n || i >= @mutableArray.len ws then ()
+  else
+    match @mutableArray.at ws i with
+      | Some (OfferWaiter wid _ _ _) ->
+        if wid == targetId then
+          @mutableArray.setAt ws i None
+        else
+          removeOfferLoop ws (i + 1) n targetId
+      | None ->
+        removeOfferLoop ws (i + 1) n targetId
+
+fn removeOfferWaiterLocked : MutableArray (Option (OfferWaiter a)) -> Ref -> Int -> Unit with { Mut }
+fn removeOfferWaiterLocked ws headRef targetId =
+  let h = @ref.get headRef
+  let _ = removeOfferLoop ws h (@mutableArray.len ws) targetId
+  trimOfferHeadLocked ws headRef
+
+fn drainTakeLoop : MutableArray (Option (TakeWaiter a)) -> Int -> Int -> MutableArray (Deferred Unit) -> Unit with { Mut }
+fn drainTakeLoop ws i n wakes =
+  if i < 0 || i >= n || i >= @mutableArray.len ws then ()
+  else
+    let _ =
+      match @mutableArray.at ws i with
+        | Some (TakeWaiter _ ready slot stRef) ->
+          let _ = @mutableArray.setAt ws i None
+          let _ = @mutableArray.clear slot
+          let _ = @ref.set stRef 2
+          @mutableArray.push wakes ready
+        | None -> ()
+    drainTakeLoop ws (i + 1) n wakes
+
+fn drainOfferLoop : MutableArray (Option (OfferWaiter a)) -> Int -> Int -> MutableArray (Deferred Unit) -> Unit with { Mut }
+fn drainOfferLoop ws i n wakes =
+  if i < 0 || i >= n || i >= @mutableArray.len ws then ()
+  else
+    let _ =
+      match @mutableArray.at ws i with
+        | Some (OfferWaiter _ ready slot stRef) ->
+          let _ = @mutableArray.setAt ws i None
+          let _ = @mutableArray.clear slot
+          let _ = @ref.set stRef 2
+          @mutableArray.push wakes ready
+        | None -> ()
+    drainOfferLoop ws (i + 1) n wakes
+
+fn succeedAll : Array (Deferred Unit) -> Int -> Int -> Unit with { Async }
+fn succeedAll wakes i n =
+  if i < 0 || i >= n || i >= @array.len wakes then ()
+  else
+    let _ = @deferred.succeed (@array.at wakes i) ()
+    succeedAll wakes (i + 1) n
+
+fn promoteOneOfferWaiterLocked :
+  Int -> MutableArray (Option a) -> Ref -> Ref ->
+  MutableArray (Option (OfferWaiter a)) -> Ref -> Option (Deferred Unit) with { Mut }
+fn promoteOneOfferWaiterLocked cap buf headRef countRef offerWaiters offerHeadRef =
+  if @ref.get countRef >= cap then None
+  else
+    match popLiveOfferWaiterLocked offerWaiters offerHeadRef with
+      | None -> None
+      | Some (OfferWaiter _ oReady oSlot oStRef) ->
+        match @mutableArray.pop oSlot with
+          | Some offered ->
+            let _ = @ref.set oStRef 1
+            let _ = ringPushLocked buf headRef countRef cap offered
+            Some oReady
+          | None ->
+            let _ = @ref.set oStRef 2
+            promoteOneOfferWaiterLocked cap buf headRef countRef offerWaiters offerHeadRef
+
+fn drainBufToMutLocked : MutableArray (Option a) -> Ref -> Ref -> Int -> MutableArray a -> Unit with { Mut }
+fn drainBufToMutLocked buf headRef countRef cap out =
+  match ringPopLocked buf headRef countRef cap with
+    | None -> ()
+    | Some item ->
+      let _ = @mutableArray.push out item
+      drainBufToMutLocked buf headRef countRef cap out
+
+fn promoteOffersLoopLocked :
+  Int -> MutableArray (Option a) -> Ref -> Ref ->
+  MutableArray (Option (OfferWaiter a)) -> Ref -> MutableArray (Deferred Unit) -> Unit with { Mut }
+fn promoteOffersLoopLocked cap buf headRef countRef offerWaiters offerHeadRef wakes =
+  match promoteOneOfferWaiterLocked cap buf headRef countRef offerWaiters offerHeadRef with
+    | None -> ()
+    | Some ready ->
+      let _ = @mutableArray.push wakes ready
+      promoteOffersLoopLocked cap buf headRef countRef offerWaiters offerHeadRef wakes
+
+-- ---- Core StrategyQueue operations ----
+
+fn sqNew : Strategy -> Int -> StrategyQueue a with { Async, Mut }
+fn sqNew strat capacity =
+  let cap = clampCapacity capacity
+  StrategyQueue
+    strat
+    cap
+    (@semaphore.make 1)
+    (@mutableArray.new ())
+    (@ref.new 0)
+    (@ref.new 0)
+    (@mutableArray.new ())
+    (@ref.new 0)
+    (@mutableArray.new ())
+    (@ref.new 0)
+    (@ref.new 0)
+    (@ref.new 0)
+    (@ref.new 0)
+
+fn sqStrategy : StrategyQueue a -> Strategy
+fn sqStrategy sq =
+  match sq with
+    | StrategyQueue strat _ _ _ _ _ _ _ _ _ _ _ _ -> strat
+
+fn sqCapacity : StrategyQueue a -> Int
+fn sqCapacity sq =
+  match sq with
+    | StrategyQueue _ cap _ _ _ _ _ _ _ _ _ _ _ -> cap
+
+fn sqSize : StrategyQueue a -> Int with { Async, Mut }
+fn sqSize sq =
+  match sq with
+    | StrategyQueue _ _ mu _ _ countRef _ _ _ _ _ _ _ ->
+      @semaphore.withPermits mu 1 (\() -> @ref.get countRef)
+
+fn sqDroppedCount : StrategyQueue a -> Int with { Async, Mut }
+fn sqDroppedCount sq =
+  match sq with
+    | StrategyQueue _ _ mu _ _ _ _ _ _ _ _ droppedRef _ ->
+      @semaphore.withPermits mu 1 (\() -> @ref.get droppedRef)
+
+fn sqOffer : StrategyQueue a -> a -> OfferOutcome with { Async, Mut }
+fn sqOffer sq msg =
+  match sq with
+    | StrategyQueue strat cap mu buf headRef countRef takeWaiters takeHeadRef offerWaiters offerHeadRef nextWaiterId droppedRef closedRef ->
+      let step =
+        @semaphore.withPermits mu 1 (\() ->
+          if @ref.get closedRef != 0 then
+            OfferDone (OfferOutcome { accepted = false, dropped = 0 })
+          else
+            match popLiveTakeWaiterLocked takeWaiters takeHeadRef with
+              | Some (TakeWaiter _ ready slot stRef) ->
+                let _ = @mutableArray.push slot msg
+                let _ = @ref.set stRef 1
+                OfferWakeTake ready (OfferOutcome { accepted = true, dropped = 0 })
+              | None ->
+                if @ref.get countRef < cap then
+                  let _ = ringPushLocked buf headRef countRef cap msg
+                  OfferDone (OfferOutcome { accepted = true, dropped = 0 })
+                else
+                  match strat with
+                    | Sliding ->
+                      let _ = ringSlideOverwriteLocked buf headRef cap msg
+                      let _ = @ref.inc droppedRef
+                      OfferDone (OfferOutcome { accepted = true, dropped = 1 })
+                    | Dropping ->
+                      let _ = @ref.inc droppedRef
+                      OfferDone (OfferOutcome { accepted = false, dropped = 1 })
+                    | Bounded ->
+                      let wid = @ref.inc nextWaiterId
+                      let ready = @deferred.make ()
+                      let slot = @mutableArray.withCapacity 1
+                      let _ = @mutableArray.push slot msg
+                      let stRef = @ref.new 0
+                      let w = OfferWaiter wid ready slot stRef
+                      let _ = @mutableArray.push offerWaiters (Some w)
+                      OfferWait w)
+      match step with
+        | OfferDone out -> out
+        | OfferWakeTake ready out ->
+          let _ = @deferred.succeed ready ()
+          out
+        | OfferWait (OfferWaiter wid ready slot stRef) ->
+          let accepted =
+            @scope.onInterrupt
+              (\() ->
+                let _ = @deferred.await ready
+                @semaphore.withPermits mu 1 (\() -> @ref.get stRef == 1))
+              (\() ->
+                @semaphore.withPermits mu 1 (\() ->
+                  let _ = @mutableArray.clear slot
+                  if @ref.get stRef == 0 then
+                    let _ = @ref.set stRef 2
+                    removeOfferWaiterLocked offerWaiters offerHeadRef wid
+                  else ()))
+          OfferOutcome { accepted = accepted, dropped = 0 }
+
+fn sqTake : StrategyQueue a -> a with { Async, Mut }
+fn sqTake sq =
+  match sq with
+    | StrategyQueue _ cap mu buf headRef countRef takeWaiters takeHeadRef offerWaiters offerHeadRef nextWaiterId droppedRef closedRef ->
+      let step =
+        @semaphore.withPermits mu 1 (\() ->
+          if @ref.get countRef > 0 then
+            match ringPopLocked buf headRef countRef cap with
+              | Some item ->
+                match promoteOneOfferWaiterLocked cap buf headRef countRef offerWaiters offerHeadRef with
+                  | Some oReady -> TakeGotAndWakeOffer item oReady
+                  | None -> TakeGot item
+              | None ->
+                if @ref.get closedRef != 0 then TakeClosed
+                else
+                  let wid = @ref.inc nextWaiterId
+                  let ready = @deferred.make ()
+                  let slot = @mutableArray.withCapacity 1
+                  let stRef = @ref.new 0
+                  let w = TakeWaiter wid ready slot stRef
+                  let _ = @mutableArray.push takeWaiters (Some w)
+                  TakeWait w
+          else if @ref.get closedRef != 0 then
+            TakeClosed
+          else
+            let wid = @ref.inc nextWaiterId
+            let ready = @deferred.make ()
+            let slot = @mutableArray.withCapacity 1
+            let stRef = @ref.new 0
+            let w = TakeWaiter wid ready slot stRef
+            let _ = @mutableArray.push takeWaiters (Some w)
+            TakeWait w)
+      match step with
+        | TakeGot item -> item
+        | TakeGotAndWakeOffer item oReady ->
+          let _ = @deferred.succeed oReady ()
+          item
+        | TakeClosed ->
+          let never : Deferred a = @deferred.make ()
+          @deferred.await never
+        | TakeWait (TakeWaiter wid ready slot stRef) ->
+          let gotOpt =
+            @scope.onInterrupt
+              (\() ->
+                let _ = @deferred.await ready
+                @semaphore.withPermits mu 1 (\() ->
+                  if @ref.get stRef == 1 then
+                    let res = @mutableArray.pop slot
+                    let _ = @ref.set stRef 2
+                    res
+                  else
+                    None))
+              (\() ->
+                let wakeNext =
+                  @semaphore.withPermits mu 1 (\() ->
+                    let prev = @ref.get stRef
+                    let _ = @ref.set stRef 2
+                    let _ = removeTakeWaiterLocked takeWaiters takeHeadRef wid
+                    if prev == 1 then
+                      let rescued = @mutableArray.pop slot
+                      let _ = @mutableArray.clear slot
+                      match rescued with
+                        | None -> None
+                        | Some item ->
+                          if @ref.get closedRef != 0 then None
+                          else
+                            match popLiveTakeWaiterLocked takeWaiters takeHeadRef with
+                              | Some (TakeWaiter _ nextReady nextSlot nextStRef) ->
+                                let _ = @mutableArray.push nextSlot item
+                                let _ = @ref.set nextStRef 1
+                                Some nextReady
+                              | None ->
+                                if @ref.get countRef < cap then
+                                  let _ = ringPushFrontLocked buf headRef countRef cap item
+                                  None
+                                else
+                                  let _ = @ref.inc droppedRef
+                                  None
+                    else
+                      let _ = @mutableArray.clear slot
+                      None)
+                match wakeNext with
+                  | Some nextReady ->
+                    let _ = @deferred.succeed nextReady ()
+                    ()
+                  | None -> ())
+          match gotOpt with
+            | Some item -> item
+            | None -> sqTake sq
+
+fn sqPoll : StrategyQueue a -> Option a with { Async, Mut }
+fn sqPoll sq =
+  match sq with
+    | StrategyQueue _ cap mu buf headRef countRef _ _ offerWaiters offerHeadRef _ _ closedRef ->
+      let (itemOpt, wakeOpt) =
+        @semaphore.withPermits mu 1 (\() ->
+          if @ref.get closedRef != 0 || @ref.get countRef == 0 then
+            (None, None)
+          else
+            match ringPopLocked buf headRef countRef cap with
+              | None -> (None, None)
+              | Some item ->
+                let w = promoteOneOfferWaiterLocked cap buf headRef countRef offerWaiters offerHeadRef
+                (Some item, w))
+      let _ =
+        match wakeOpt with
+          | Some oReady ->
+            let _ = @deferred.succeed oReady ()
+            ()
+          | None -> ()
+      itemOpt
+
+fn sqTakeAll : StrategyQueue a -> Array a with { Async, Mut }
+fn sqTakeAll sq =
+  match sq with
+    | StrategyQueue _ cap mu buf headRef countRef _ _ offerWaiters offerHeadRef _ _ closedRef ->
+      let (items, wakes) =
+        @semaphore.withPermits mu 1 (\() ->
+          if @ref.get closedRef != 0 || @ref.get countRef == 0 then
+            ([], [])
+          else
+            let out = @mutableArray.withCapacity (@ref.get countRef)
+            let _ = drainBufToMutLocked buf headRef countRef cap out
+            let wakeBuf = @mutableArray.new ()
+            let _ = promoteOffersLoopLocked cap buf headRef countRef offerWaiters offerHeadRef wakeBuf
+            (@mutableArray.toArray out, @mutableArray.toArray wakeBuf))
+      let _ = succeedAll wakes 0 (@array.len wakes)
+      items
+
+fn sqClose : StrategyQueue a -> Unit with { Async, Mut }
+fn sqClose sq =
+  match sq with
+    | StrategyQueue _ _ mu buf headRef countRef takeWaiters takeHeadRef offerWaiters offerHeadRef _ _ closedRef ->
+      let wakes =
+        @semaphore.withPermits mu 1 (\() ->
+          let _ = @ref.set closedRef 1
+          let _ = @mutableArray.clear buf
+          let _ = @ref.set headRef 0
+          let _ = @ref.set countRef 0
+          let wakeBuf = @mutableArray.new ()
+          let _ = drainTakeLoop takeWaiters (@ref.get takeHeadRef) (@mutableArray.len takeWaiters) wakeBuf
+          let _ = @mutableArray.clear takeWaiters
+          let _ = @ref.set takeHeadRef 0
+          let _ = drainOfferLoop offerWaiters (@ref.get offerHeadRef) (@mutableArray.len offerWaiters) wakeBuf
+          let _ = @mutableArray.clear offerWaiters
+          let _ = @ref.set offerHeadRef 0
+          @mutableArray.toArray wakeBuf)
+      succeedAll wakes 0 (@array.len wakes)
