@@ -679,7 +679,7 @@ fn addLinuxCloseExcept(actions: *SpawnFileActions, keep0: std.c.fd_t, keep1: std
     }
 }
 
-fn spawnChild(
+fn spawnChildLinuxCleanRss(
     prog_z: [*:0]const u8,
     argv: [*:null]const ?[*:0]const u8,
     envp: [*:null]const ?[*:0]const u8,
@@ -689,6 +689,460 @@ fn spawnChild(
     stderr_fd: std.c.fd_t,
     out: *TkyOutcome,
 ) ?std.c.pid_t {
+    if (comptime !is_linux) unreachable;
+    const linux = std.os.linux;
+
+    const sc_page = std.c.sysconf(@backingInt(std.c._SC.PAGESIZE));
+    const page_size: usize = if (sc_page > 0) @intCast(sc_page) else 4096;
+
+    const prog_slice = std.mem.span(prog_z);
+    const has_slash = std.mem.indexOfScalar(u8, prog_slice, '/') != null;
+    const path_slice: []const u8 = if (has_slash) "" else blk: {
+        if (getEnviron()) |ep| {
+            var i: usize = 0;
+            while (ep[i]) |ent| : (i += 1) {
+                const span = std.mem.span(ent);
+                if (span.len >= 5 and std.mem.eql(u8, span[0..5], "PATH=")) {
+                    break :blk span[5..];
+                }
+            }
+        }
+        break :blk "/usr/local/bin:/usr/bin:/bin";
+    };
+
+    var argc: usize = 0;
+    while (argv[argc] != null) : (argc += 1) {}
+    var envc: usize = 0;
+    while (envp[envc] != null) : (envc += 1) {}
+
+    // Single page-aligned anonymous keep buffer holds all execve inputs so child
+    // madvise(MADV_DONTNEED) never discards argv/envp/prog/cwd/PATH even after VMA merging.
+    var total: usize = 0;
+    const argv_ptrs_bytes = std.math.mul(usize, argc + 1, @sizeOf(?[*:0]const u8)) catch return makeIoErrorNull("process argv size overflow", out);
+    const envp_ptrs_bytes = std.math.mul(usize, envc + 1, @sizeOf(?[*:0]const u8)) catch return makeIoErrorNull("process envp size overflow", out);
+    total = std.math.add(usize, total, argv_ptrs_bytes) catch return makeIoErrorNull("process spawn buffer overflow", out);
+    total = std.math.add(usize, total, envp_ptrs_bytes) catch return makeIoErrorNull("process spawn buffer overflow", out);
+    total = std.math.add(usize, total, prog_slice.len + 1) catch return makeIoErrorNull("process spawn buffer overflow", out);
+    if (cwd_z) |cz| {
+        total = std.math.add(usize, total, std.mem.len(cz) + 1) catch return makeIoErrorNull("process spawn buffer overflow", out);
+    }
+    total = std.math.add(usize, total, path_slice.len) catch return makeIoErrorNull("process spawn buffer overflow", out);
+    for (0..argc) |i| {
+        total = std.math.add(usize, total, std.mem.len(argv[i].?) + 1) catch return makeIoErrorNull("process spawn buffer overflow", out);
+    }
+    for (0..envc) |i| {
+        total = std.math.add(usize, total, std.mem.len(envp[i].?) + 1) catch return makeIoErrorNull("process spawn buffer overflow", out);
+    }
+    const map_len = std.mem.alignForward(usize, if (total == 0) page_size else total, page_size);
+    const map_rc = linux.mmap(
+        null,
+        map_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    if (linux.errno(map_rc) != .SUCCESS) {
+        return makeIoErrorNull("failed to allocate child exec buffer", out);
+    }
+    const keep_ptr: [*]u8 = @ptrFromInt(map_rc);
+    const keep_lo: usize = map_rc;
+    const keep_hi: usize = map_rc + map_len;
+    defer _ = linux.munmap(@ptrCast(keep_ptr), map_len);
+
+    var off: usize = 0;
+    const k_argv: [*:null]?[*:0]const u8 = @ptrCast(@alignCast(keep_ptr + off));
+    off += argv_ptrs_bytes;
+    const k_envp: [*:null]?[*:0]const u8 = @ptrCast(@alignCast(keep_ptr + off));
+    off += envp_ptrs_bytes;
+    const k_prog_z: [*:0]const u8 = copyZIntoKeep(keep_ptr, &off, prog_slice);
+    const k_cwd_z: ?[*:0]const u8 = if (cwd_z) |cz| copyZIntoKeep(keep_ptr, &off, std.mem.span(cz)) else null;
+    const k_path: []const u8 = if (path_slice.len > 0) blk: {
+        const dst = keep_ptr[off .. off + path_slice.len];
+        @memcpy(dst, path_slice);
+        off += path_slice.len;
+        break :blk dst;
+    } else "";
+    for (0..argc) |i| {
+        k_argv[i] = copyZIntoKeep(keep_ptr, &off, std.mem.span(argv[i].?));
+    }
+    k_argv[argc] = null;
+    for (0..envc) |i| {
+        k_envp[i] = copyZIntoKeep(keep_ptr, &off, std.mem.span(envp[i].?));
+    }
+    k_envp[envc] = null;
+
+    var err_pipe: [2]std.c.fd_t = .{ -1, -1 };
+    if (capturePipe(&err_pipe) != 0 or !moveFdAboveStdio(&err_pipe[0]) or !moveFdAboveStdio(&err_pipe[1])) {
+        closeFd(&err_pipe[0]);
+        closeFd(&err_pipe[1]);
+        return makeIoErrorNull("failed to create exec error pipe", out);
+    }
+
+    const pid = std.c.fork();
+    if (pid < 0) {
+        const err = std.c._errno().*;
+        closeFd(&err_pipe[0]);
+        closeFd(&err_pipe[1]);
+        var msg: [512]u8 = undefined;
+        _ = snprintf(&msg, msg.len, "failed to fork '%s': %s", prog_z, strerror(err));
+        _ = makeIoError(@ptrCast(&msg), out);
+        return null;
+    }
+    if (pid == 0) {
+        linuxChildExec(
+            k_prog_z,
+            k_argv,
+            k_envp,
+            k_cwd_z,
+            k_path,
+            stdin_fd,
+            stdout_fd,
+            stderr_fd,
+            err_pipe[0],
+            err_pipe[1],
+            keep_lo,
+            keep_hi,
+            page_size,
+        );
+    }
+
+    closeFd(&err_pipe[1]);
+    var child_errno: i32 = 0;
+    var read_bytes: usize = 0;
+    const dst_bytes: [*]u8 = @ptrCast(&child_errno);
+    while (read_bytes < @sizeOf(i32)) {
+        const n = std.c.read(err_pipe[0], dst_bytes + read_bytes, @sizeOf(i32) - read_bytes);
+        if (n > 0) {
+            read_bytes += @intCast(n);
+            continue;
+        }
+        if (n < 0 and std.c._errno().* == EINTR) continue;
+        break;
+    }
+    closeFd(&err_pipe[0]);
+
+    if (read_bytes == @sizeOf(i32)) {
+        var st: c_int = 0;
+        var ru: std.c.rusage = undefined;
+        _ = waitPidRusage(pid, &st, &ru);
+        var msg: [512]u8 = undefined;
+        _ = snprintf(&msg, msg.len, "failed to spawn '%s': %s", prog_z, strerror(child_errno));
+        _ = makeIoError(@ptrCast(&msg), out);
+        return null;
+    }
+    return pid;
+}
+
+fn makeIoErrorNull(msg: [*:0]const u8, out: *TkyOutcome) ?std.c.pid_t {
+    _ = makeIoError(msg, out);
+    return null;
+}
+
+fn copyZIntoKeep(base: [*]u8, off: *usize, slice: []const u8) [*:0]const u8 {
+    const start = off.*;
+    if (slice.len > 0) {
+        @memcpy(base[start .. start + slice.len], slice);
+    }
+    base[start + slice.len] = 0;
+    off.* = start + slice.len + 1;
+    return @ptrCast(base + start);
+}
+
+fn linuxWriteErrno(fd: std.os.linux.fd_t, err_code: i32) void {
+    const linux = std.os.linux;
+    const bytes = std.mem.asBytes(&err_code);
+    var sent: usize = 0;
+    while (sent < bytes.len) {
+        const rc_w = linux.write(fd, bytes.ptr + sent, bytes.len - sent);
+        const e = linux.errno(rc_w);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc_w == 0) break;
+        sent += rc_w;
+    }
+}
+
+fn linuxMadviseExcludingOne(
+    lo: usize,
+    hi: usize,
+    ex_lo: usize,
+    ex_hi: usize,
+    ex2_lo: usize,
+    ex2_hi: usize,
+    step: u8,
+) void {
+    if (lo == 0 or hi <= lo) return;
+    if (hi <= ex_lo or lo >= ex_hi) {
+        if (step == 0) {
+            linuxMadviseExcludingOne(lo, hi, ex2_lo, ex2_hi, 0, 0, 1);
+        } else {
+            _ = std.os.linux.madvise(@ptrFromInt(lo), hi - lo, std.os.linux.MADV.DONTNEED);
+        }
+        return;
+    }
+    if (lo < ex_lo) {
+        if (step == 0) {
+            linuxMadviseExcludingOne(lo, ex_lo, ex2_lo, ex2_hi, 0, 0, 1);
+        } else {
+            _ = std.os.linux.madvise(@ptrFromInt(lo), ex_lo - lo, std.os.linux.MADV.DONTNEED);
+        }
+    }
+    if (hi > ex_hi) {
+        if (step == 0) {
+            linuxMadviseExcludingOne(ex_hi, hi, ex2_lo, ex2_hi, 0, 0, 1);
+        } else {
+            _ = std.os.linux.madvise(@ptrFromInt(ex_hi), hi - ex_hi, std.os.linux.MADV.DONTNEED);
+        }
+    }
+}
+
+fn linuxParseHex(s: []const u8, pos: *usize) ?usize {
+    var val: usize = 0;
+    var saw = false;
+    while (pos.* < s.len) {
+        const ch = s[pos.*];
+        const d: usize = if (ch >= '0' and ch <= '9')
+            ch - '0'
+        else if (ch >= 'a' and ch <= 'f')
+            ch - 'a' + 10
+        else if (ch >= 'A' and ch <= 'F')
+            ch - 'A' + 10
+        else
+            break;
+        val = (val << 4) | d;
+        pos.* += 1;
+        saw = true;
+    }
+    return if (saw) val else null;
+}
+
+fn linuxClearInheritedRss(keep_lo: usize, keep_hi: usize, page_size: usize) void {
+    if (comptime !is_linux or builtin.sanitize_thread) return;
+    const linux = std.os.linux;
+
+    var stack_anchor: u8 = 0;
+    const sp: usize = @intFromPtr(&stack_anchor);
+    const guard: usize = 128 * 1024;
+    const stack_lo = std.mem.alignBackward(usize, sp -| guard, page_size);
+    const stack_hi = std.mem.alignForward(usize, sp +| guard, page_size);
+
+    const maps_rc = linux.openat(linux.AT.FDCWD, "/proc/self/maps", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(maps_rc) == .SUCCESS) {
+        const maps_fd: linux.fd_t = @intCast(maps_rc);
+        var buf: [4096]u8 = undefined;
+        var used: usize = 0;
+        var skip_line = false;
+        while (true) {
+            const nr = linux.read(maps_fd, buf[used..].ptr, buf.len - used);
+            const re = linux.errno(nr);
+            if (re == .INTR) continue;
+            if (re != .SUCCESS) break;
+            if (nr == 0) break;
+            used += nr;
+
+            var start: usize = 0;
+            while (start < used) {
+                var nl = start;
+                while (nl < used and buf[nl] != '\n') : (nl += 1) {}
+                if (nl == used) break;
+                const line = buf[start..nl];
+                start = nl + 1;
+                if (skip_line) {
+                    skip_line = false;
+                    continue;
+                }
+                linuxProcessMapsLine(line, stack_lo, stack_hi, keep_lo, keep_hi);
+            }
+            if (start == 0 and used == buf.len) {
+                skip_line = true;
+                used = 0;
+            } else if (start > 0) {
+                const rem = used - start;
+                if (rem > 0) {
+                    for (0..rem) |k| buf[k] = buf[start + k];
+                }
+                used = rem;
+            }
+        }
+        _ = linux.close(maps_fd);
+    }
+
+    const cr_rc = linux.openat(linux.AT.FDCWD, "/proc/self/clear_refs", .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(cr_rc) == .SUCCESS) {
+        const cr_fd: linux.fd_t = @intCast(cr_rc);
+        const five = "5";
+        _ = linux.write(cr_fd, five.ptr, 1);
+        _ = linux.close(cr_fd);
+    }
+}
+
+fn linuxProcessMapsLine(line: []const u8, stack_lo: usize, stack_hi: usize, keep_lo: usize, keep_hi: usize) void {
+    var pos: usize = 0;
+    const lo = linuxParseHex(line, &pos) orelse return;
+    if (pos >= line.len or line[pos] != '-') return;
+    pos += 1;
+    const hi = linuxParseHex(line, &pos) orelse return;
+    if (hi <= lo or (hi - lo) > (@as(usize, 64) << 30)) return;
+    if (pos >= line.len or line[pos] != ' ') return;
+    pos += 1;
+    if (pos + 4 > line.len) return;
+    const perms = line[pos .. pos + 4];
+    if (perms[3] != 'p' or perms[2] != '-') return;
+    pos += 4;
+
+    // Skip offset, dev, inode fields (3 whitespace-separated tokens).
+    var fields_left: usize = 3;
+    while (fields_left > 0) : (fields_left -= 1) {
+        while (pos < line.len and (line[pos] == ' ' or line[pos] == '\t')) : (pos += 1) {}
+        while (pos < line.len and line[pos] != ' ' and line[pos] != '\t') : (pos += 1) {}
+    }
+    while (pos < line.len and (line[pos] == ' ' or line[pos] == '\t')) : (pos += 1) {}
+    var end = line.len;
+    while (end > pos and (line[end - 1] == '\r' or line[end - 1] == ' ' or line[end - 1] == '\t')) : (end -= 1) {}
+    const path = line[pos..end];
+    if (path.len == 0 or std.mem.eql(u8, path, "[heap]")) {
+        linuxMadviseExcludingOne(lo, hi, stack_lo, stack_hi, keep_lo, keep_hi, 0);
+    }
+}
+
+noinline fn linuxChildExec(
+    prog_z: [*:0]const u8,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]const u8,
+    cwd_z: ?[*:0]const u8,
+    path_slice: []const u8,
+    stdin_fd: std.c.fd_t,
+    stdout_fd: std.c.fd_t,
+    stderr_fd: std.c.fd_t,
+    err_rd: std.c.fd_t,
+    err_wr: std.c.fd_t,
+    keep_lo: usize,
+    keep_hi: usize,
+    page_size: usize,
+) noreturn {
+    if (comptime !is_linux) unreachable;
+    const linux = std.os.linux;
+
+    _ = linux.close(err_rd);
+
+    var report_fd: linux.fd_t = err_wr;
+    if (stdin_fd >= 0) {
+        const r = linux.dup3(stdin_fd, STDIN_FILENO, 0);
+        if (linux.errno(r) != .SUCCESS) {
+            linuxWriteErrno(report_fd, @backingInt(linux.errno(r)));
+            linux.exit_group(127);
+        }
+    }
+    if (stdout_fd >= 0) {
+        const r = linux.dup3(stdout_fd, STDOUT_FILENO, 0);
+        if (linux.errno(r) != .SUCCESS) {
+            linuxWriteErrno(report_fd, @backingInt(linux.errno(r)));
+            linux.exit_group(127);
+        }
+    }
+    if (stderr_fd >= 0) {
+        const r = linux.dup3(stderr_fd, STDERR_FILENO, 0);
+        if (linux.errno(r) != .SUCCESS) {
+            linuxWriteErrno(report_fd, @backingInt(linux.errno(r)));
+            linux.exit_group(127);
+        }
+    }
+    if (err_wr != 3) {
+        const r = linux.dup3(err_wr, 3, @bitCast(linux.O{ .CLOEXEC = true }));
+        if (linux.errno(r) != .SUCCESS) {
+            linuxWriteErrno(report_fd, @backingInt(linux.errno(r)));
+            linux.exit_group(127);
+        }
+        report_fd = 3;
+    } else {
+        _ = linux.fcntl(3, linux.F.SETFD, linux.FD_CLOEXEC);
+    }
+
+    const cr = linux.close_range(4, std.math.maxInt(linux.fd_t), .{ .UNSHARE = false, .CLOEXEC = false });
+    if (linux.errno(cr) != .SUCCESS) {
+        if (stdin_fd >= 4) _ = linux.close(stdin_fd);
+        if (stdout_fd >= 4) _ = linux.close(stdout_fd);
+        if (stderr_fd >= 4) _ = linux.close(stderr_fd);
+        if (err_wr >= 4) _ = linux.close(err_wr);
+        var fd: linux.fd_t = 4;
+        while (fd < 1024) : (fd += 1) {
+            _ = linux.close(fd);
+        }
+    }
+
+    if (cwd_z) |cz| {
+        const ch = linux.chdir(cz);
+        const ce = linux.errno(ch);
+        if (ce != .SUCCESS) {
+            linuxWriteErrno(report_fd, @backingInt(ce));
+            linux.exit_group(127);
+        }
+    }
+
+    linuxClearInheritedRss(keep_lo, keep_hi, page_size);
+
+    const prog_slice = std.mem.span(prog_z);
+    if (std.mem.indexOfScalar(u8, prog_slice, '/') != null) {
+        const ex = linux.execve(prog_z, argv, envp);
+        linuxWriteErrno(report_fd, @backingInt(linux.errno(ex)));
+        linux.exit_group(127);
+    }
+
+    var cand: [4096]u8 = undefined;
+    var saved_errno: i32 = @backingInt(linux.E.NOENT);
+    var p_start: usize = 0;
+    while (p_start <= path_slice.len) {
+        var p_end = p_start;
+        while (p_end < path_slice.len and path_slice[p_end] != ':') : (p_end += 1) {}
+        const seg = if (p_end == p_start) "." else path_slice[p_start..p_end];
+        const need_slash = seg.len == 0 or seg[seg.len - 1] != '/';
+        const full_len = seg.len + @as(usize, @intFromBool(need_slash)) + prog_slice.len;
+        if (full_len + 1 <= cand.len) {
+            @memcpy(cand[0..seg.len], seg);
+            var idx = seg.len;
+            if (need_slash) {
+                cand[idx] = '/';
+                idx += 1;
+            }
+            @memcpy(cand[idx .. idx + prog_slice.len], prog_slice);
+            cand[idx + prog_slice.len] = 0;
+            const ex = linux.execve(@ptrCast(&cand), argv, envp);
+            const e = linux.errno(ex);
+            if (e == .NOENT or e == .NOTDIR) {
+                // Keep searching remaining PATH entries.
+            } else if (e == .ACCES or e == .ISDIR or e == .PERM) {
+                saved_errno = @backingInt(linux.E.ACCES);
+            } else {
+                linuxWriteErrno(report_fd, @backingInt(e));
+                linux.exit_group(127);
+            }
+        } else {
+            if (saved_errno == @backingInt(linux.E.NOENT)) {
+                saved_errno = @backingInt(linux.E.NAMETOOLONG);
+            }
+        }
+        if (p_end == path_slice.len) break;
+        p_start = p_end + 1;
+    }
+
+    linuxWriteErrno(report_fd, saved_errno);
+    linux.exit_group(127);
+}
+
+fn spawnChild(
+    prog_z: [*:0]const u8,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]const u8,
+    cwd_z: ?[*:0]const u8,
+    stdin_fd: std.c.fd_t,
+    stdout_fd: std.c.fd_t,
+    stderr_fd: std.c.fd_t,
+    clean_rss: bool,
+    out: *TkyOutcome,
+) ?std.c.pid_t {
+    if (is_linux and clean_rss) {
+        return spawnChildLinuxCleanRss(prog_z, argv, envp, cwd_z, stdin_fd, stdout_fd, stderr_fd, out);
+    }
     var pid: std.c.pid_t = 0;
     var spawn_rc: c_int = 0;
     if (comptime is_darwin) {
@@ -927,7 +1381,7 @@ pub export fn tky_proc_exec(prog: TkyVal, args_list: TkyVal, opts: TkyVal, out: 
     }
 
     const start_ns = fiber.monotonicNowNs();
-    const pid = spawnChild(prog_z, argv.argv, env.envp, cwd_z, child_stdin, stdout_pipe[1], stderr_pipe[1], out) orelse return .err;
+    const pid = spawnChild(prog_z, argv.argv, env.envp, cwd_z, child_stdin, stdout_pipe[1], stderr_pipe[1], true, out) orelse return .err;
 
     closeFd(&stdin_pipe[0]);
     closeFd(&stdin_file_fd);
@@ -1078,7 +1532,7 @@ pub export fn tky_proc_spawn(prog: TkyVal, args_list: TkyVal, opts: TkyVal, out:
     }
 
     const start_ns = fiber.monotonicNowNs();
-    const pid = spawnChild(prog_z, argv.argv, env.envp, cwd_z, stdin_file_fd, -1, -1, out) orelse return .err;
+    const pid = spawnChild(prog_z, argv.argv, env.envp, cwd_z, stdin_file_fd, -1, -1, true, out) orelse return .err;
     recordSpawnStart(pid, start_ns);
     out.value = abi.tkyInt(@intCast(pid));
     return .ok;
@@ -1244,8 +1698,8 @@ pub export fn tky_proc_pipe(lhs: TkyVal, rhs: TkyVal, out: *TkyOutcome) callconv
     }
 
     const start_ns = fiber.monotonicNowNs();
-    const l_pid = spawnChild(l_prog_z, l_argv.argv, l_env_owned.envp, l_cwd_z, child_stdin, mid_pipe[1], l_err_pipe[1], out) orelse return .err;
-    const r_pid = spawnChild(r_prog_z, r_argv.argv, r_env_owned.envp, r_cwd_z, mid_pipe[0], r_out_pipe[1], r_err_pipe[1], out) orelse {
+    const l_pid = spawnChild(l_prog_z, l_argv.argv, l_env_owned.envp, l_cwd_z, child_stdin, mid_pipe[1], l_err_pipe[1], false, out) orelse return .err;
+    const r_pid = spawnChild(r_prog_z, r_argv.argv, r_env_owned.envp, r_cwd_z, mid_pipe[0], r_out_pipe[1], r_err_pipe[1], false, out) orelse {
         closeFd(&mid_pipe[0]);
         closeFd(&mid_pipe[1]);
         _ = kill(l_pid, SIG_TERM);

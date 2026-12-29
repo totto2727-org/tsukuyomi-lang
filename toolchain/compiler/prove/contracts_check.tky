@@ -7,6 +7,8 @@ record ContractCtx {
   pkgId : Int,
   finfo : @types.FnInfo,
   totalityOnly : Bool,
+  hasCheckedFns : Bool,
+  hasAnyEnsures : Bool,
   nextTmp : Ref,
   fnAliases : MutableMap String @syntax.QName,
   results : MutableArray ContractWork
@@ -29,7 +31,7 @@ fn unwrapCalleeExpr e =
 
 fn resolveFnAlias : ContractCtx -> @syntax.QName -> Int -> @syntax.QName with { Mut }
 fn resolveFnAlias ctx q depth =
-  if depth >= 8 || @str.len q.alias > 0 || not (@mutableMap.has ctx.fnAliases q.name) then q
+  if depth >= 8 || @str.len q.alias > 0 || @mutableMap.len ctx.fnAliases == 0 || not (@mutableMap.has ctx.fnAliases q.name) then q
   else
     let target = @mutableMap.getOr ctx.fnAliases q.name (emptyQName ())
     if @str.len target.name == 0 then q
@@ -45,7 +47,8 @@ fn cloneAliasMapLoop src keys i dst =
 
 fn cloneAliasMap : MutableMap String @syntax.QName -> MutableMap String @syntax.QName with { Mut }
 fn cloneAliasMap src =
-  cloneAliasMapLoop src (@mutableMap.keys src) 0 (@mutableMap.new ())
+  if @mutableMap.len src == 0 then @mutableMap.new ()
+  else cloneAliasMapLoop src (@mutableMap.keys src) 0 (@mutableMap.new ())
 
 fn withAliasScope : ContractCtx -> ContractCtx with { Mut }
 fn withAliasScope ctx =
@@ -54,6 +57,8 @@ fn withAliasScope ctx =
     pkgId = ctx.pkgId,
     finfo = ctx.finfo,
     totalityOnly = ctx.totalityOnly,
+    hasCheckedFns = ctx.hasCheckedFns,
+    hasAnyEnsures = ctx.hasAnyEnsures,
     nextTmp = ctx.nextTmp,
     fnAliases = cloneAliasMap ctx.fnAliases,
     results = ctx.results
@@ -127,13 +132,14 @@ fn assumeCallPost ctx e target env hyps =
             let pid = proofCalleePkg ctx.ws ctx.pkgId q env
             if pid >= 0 && pid < @array.len ctx.ws.packages then
               let pkg = @array.at ctx.ws.packages pid
-              if not ctx.totalityOnly && @map.has pkg.fns q.name then
+              if not ctx.totalityOnly && ctx.hasAnyEnsures && @map.has pkg.fns q.name then
                 let calleeFn = @map.getOr pkg.fns q.name (dummyFn ())
                 -- A return annotation alone cannot discharge a caller obligation.
-                let subEnv = @mutableMap.new ()
-                let _ = bindCallArgs ctx calleeFn.params args 0 (@array.len calleeFn.params) (@array.len args) env subEnv hyps
-                if @array.len calleeFn.params != @array.len args then hyps
-                else assumeEnsuresLoop ctx.ws pid calleeFn.ensExprs 0 (@array.len calleeFn.ensExprs) subEnv target hyps
+                if @array.len calleeFn.ensExprs == 0 || @array.len calleeFn.params != @array.len args then hyps
+                else
+                  let subEnv = @mutableMap.new ()
+                  let _ = bindCallArgs ctx calleeFn.params args 0 (@array.len calleeFn.params) (@array.len args) env subEnv hyps
+                  assumeEnsuresLoop ctx.ws pid calleeFn.ensExprs 0 (@array.len calleeFn.ensExprs) subEnv target hyps
               else hyps
             else hyps
         | _ -> hyps
@@ -271,7 +277,10 @@ fn factContainsBudgeted fact goal budget =
 
 fn factContains : Prop -> Prop -> Bool
 fn factContains fact goal =
-  @mut.withLocalMut (\() -> factContainsBudgeted fact goal (@ref.new 512))
+  match fact with
+    | PAnd _ _ -> @mut.withLocalMut (\() -> factContainsBudgeted fact goal (@ref.new 512))
+    | PNot _ -> @mut.withLocalMut (\() -> factContainsBudgeted fact goal (@ref.new 512))
+    | _ -> fact == goal
 
 fn hasExactFact : Array Prop -> Int -> Prop -> Bool
 fn hasExactFact hyps i goal =
@@ -483,9 +492,17 @@ fn strListHasContract xs i n target =
 
 fn clearFnAlias : ContractCtx -> String -> Unit with { Mut }
 fn clearFnAlias ctx name =
-  if name != "_" && @mutableMap.has ctx.fnAliases name then
-    @mutableMap.set ctx.fnAliases name (emptyQName ())
+  if name != "_" && @mutableMap.len ctx.fnAliases > 0 then
+    @mutableMap.remove ctx.fnAliases name
   else ()
+
+fn shouldKeepFnAlias : ContractCtx -> @syntax.QName -> MutableMap String LinExpr -> Bool with { Mut }
+fn shouldKeepFnAlias ctx resolved env =
+  if resolved.alias == "#indirect" || @str.len resolved.alias > 0 then true
+  else if @mutableMap.has env resolved.name || strListHasContract ctx.finfo.params 0 (@array.len ctx.finfo.params) resolved.name then false
+  else if ctx.pkgId >= 0 && ctx.pkgId < @array.len ctx.ws.packages then
+    @map.has (@array.at ctx.ws.packages ctx.pkgId).fns resolved.name
+  else false
 
 fn shadowPatBindings : ContractCtx -> @syntax.Pattern -> MutableMap String LinExpr -> Unit with { Mut }
 fn shadowPatBindings ctx pat env =
@@ -559,7 +576,12 @@ fn stageStmtLetBindings ctx pat val oldEnv hyps staged shadows aliases =
       else
         let _ =
           match unwrapCalleeExpr val with
-            | @syntax.EVar q -> @mutableArray.push aliases (vname, resolveFnAlias ctx q 0)
+            | @syntax.EVar q ->
+              let resolved = resolveFnAlias ctx q 0
+              if shouldKeepFnAlias ctx resolved oldEnv then
+                @mutableArray.push aliases (vname, resolved)
+              else
+                @mutableArray.push aliases (vname, emptyQName ())
             | _ ->
               if not ctx.totalityOnly && exprMentionsCheckedFn ctx val oldEnv then
                 @mutableArray.push aliases (vname, @syntax.QName { alias = "#indirect", name = vname, span = exprSpan val })
@@ -605,20 +627,53 @@ fn applyStagedAliases ctx aliases i =
   if i < 0 || i >= @array.len aliases then ()
   else
     let (nm, q) = @array.at aliases i
-    let _ = @mutableMap.set ctx.fnAliases nm q
+    let _ =
+      if @str.len q.name == 0 then clearFnAlias ctx nm
+      else @mutableMap.set ctx.fnAliases nm q
     applyStagedAliases ctx aliases (i + 1)
 
 fn bindStmtLetIntoEnv : ContractCtx -> @syntax.Pattern -> @syntax.Expr -> MutableMap String LinExpr -> Array Prop -> Array Prop with { Mut }
 fn bindStmtLetIntoEnv ctx pat val env hyps =
-  let oldEnv = cloneLinMap env
-  let staged = @mutableArray.new ()
-  let shadows = @mutableArray.new ()
-  let aliases = @mutableArray.new ()
-  let nextHyps = stageStmtLetBindings ctx pat val oldEnv hyps staged shadows aliases
-  let _ = applyStagedShadows ctx (@mutableArray.toArray shadows) 0 env
-  let _ = applyStagedBindings ctx (@mutableArray.toArray staged) 0 env
-  let _ = applyStagedAliases ctx (@mutableArray.toArray aliases) 0
-  nextHyps
+  match pat with
+    | @syntax.PatWild _ -> hyps
+    | @syntax.PatVar vname _ ->
+      if vname == "_" then hyps
+      else
+        let (hasAlias, aliasQ) =
+          match unwrapCalleeExpr val with
+            | @syntax.EVar q ->
+              let resolved = resolveFnAlias ctx q 0
+              if shouldKeepFnAlias ctx resolved env then (true, resolved)
+              else (false, emptyQName ())
+            | _ ->
+              if not ctx.totalityOnly && exprMentionsCheckedFn ctx val env then
+                (true, @syntax.QName { alias = "#indirect", name = vname, span = exprSpan val })
+              else
+                (false, emptyQName ())
+        let (okL, lin) = exprToLinWs ctx.ws ctx.pkgId val env hyps
+        let isShadow = @mutableMap.has env vname || strListHasContract ctx.finfo.params 0 (@array.len ctx.finfo.params) vname
+        let bvar = if isShadow then freshTmpVar ctx ("let_" ++ vname) else vname
+        let bLin = linVar bvar
+        let nextHyps =
+          if okL then appendProps hyps (PEq bLin lin)
+          else
+            let facts = letLengthFacts ctx.ws ctx.pkgId bvar val env hyps
+            assumeCallPost ctx val bLin env facts
+        let _ = @mutableMap.set env vname (if okL then lin else bLin)
+        let _ =
+          if hasAlias then @mutableMap.set ctx.fnAliases vname aliasQ
+          else clearFnAlias ctx vname
+        nextHyps
+    | _ ->
+      let oldEnv = cloneLinMap env
+      let staged = @mutableArray.new ()
+      let shadows = @mutableArray.new ()
+      let aliases = @mutableArray.new ()
+      let nextHyps = stageStmtLetBindings ctx pat val oldEnv hyps staged shadows aliases
+      let _ = applyStagedShadows ctx (@mutableArray.toArray shadows) 0 env
+      let _ = applyStagedBindings ctx (@mutableArray.toArray staged) 0 env
+      let _ = applyStagedAliases ctx (@mutableArray.toArray aliases) 0
+      nextHyps
 
 fn invalidateMutableLengths : ContractCtx -> MutableMap String LinExpr -> Unit with { Mut }
 fn invalidateMutableLengths ctx env =
@@ -1278,12 +1333,13 @@ fn exprMentionsCheckedFnDepth ctx e env depth =
         if q.alias == "#indirect" then true
         else if @str.len q.alias > 0 && @types.isBuiltinAliasName q.alias then
           isTotalityOrSimdBuiltinRef q.alias q.name
+        else if not ctx.hasCheckedFns && q.name != "fromArray" then false
         else
           let pid = proofCalleePkg ctx.ws ctx.pkgId q env
           if pid >= 0 && pid < @array.len ctx.ws.packages then
             let pkg = @array.at ctx.ws.packages pid
             if isStdSimdPkg pkg && q.name == "fromArray" then true
-            else if @map.has pkg.fns q.name then
+            else if ctx.hasCheckedFns && @map.has pkg.fns q.name then
               let calleeFn = @map.getOr pkg.fns q.name (dummyFn ())
               @array.len calleeFn.reqExprs > 0 || hasRefinedParamTy calleeFn.paramTys 0
             else false
@@ -1306,12 +1362,13 @@ fn exprMentionsCheckedFnDepth ctx e env depth =
               else if @str.len q.alias > 0 && @types.isBuiltinAliasName q.alias then
                 let arity = totalityOrSimdBuiltinArity q.alias q.name
                 arity > 0 && @array.len args < arity
+              else if not ctx.hasCheckedFns && q.name != "fromArray" then false
               else
                 let pid = proofCalleePkg ctx.ws ctx.pkgId q env
                 if pid >= 0 && pid < @array.len ctx.ws.packages then
                   let pkg = @array.at ctx.ws.packages pid
                   if isStdSimdPkg pkg && q.name == "fromArray" then @array.len args < 1
-                  else if @map.has pkg.fns q.name then
+                  else if ctx.hasCheckedFns && @map.has pkg.fns q.name then
                     let calleeFn = @map.getOr pkg.fns q.name (dummyFn ())
                     let isChecked = @array.len calleeFn.reqExprs > 0 || hasRefinedParamTy calleeFn.paramTys 0
                     isChecked && @array.len args < @array.len calleeFn.params
@@ -1362,6 +1419,7 @@ fn checkCalleeApp ctx callee args sp hyps env =
           else false
         let _ = checkTotalityBuiltinCall ctx q.alias q.name args sp hyps env
         ()
+      else if not ctx.hasCheckedFns && q.name != "fromArray" && q.name != "extractLaneAt" && q.name != "replaceLaneAt" then ()
       else
         let pid = proofCalleePkg ctx.ws ctx.pkgId q env
         if pid >= 0 && pid < @array.len ctx.ws.packages then
@@ -1370,15 +1428,26 @@ fn checkCalleeApp ctx callee args sp hyps env =
           if ctx.totalityOnly then
             let _ = if isSimd then checkSimdFromArrayBoundsCall ctx q true args sp hyps env else false
             ()
-          else if @map.has pkg.fns q.name then
+          else if ctx.hasCheckedFns && @map.has pkg.fns q.name then
             let calleeFn = @map.getOr pkg.fns q.name (dummyFn ())
-            let subEnv = @mutableMap.new ()
-            let callHyps = prepareCallArgs ctx calleeFn.params args 0 (@array.len calleeFn.params) (@array.len args) env hyps subEnv
-            let _ = checkCallParamRefis ctx calleeFn calleeFn.params calleeFn.paramTys 0 (@array.len calleeFn.params) sp callHyps subEnv
-            let checkedLane = isSimd && checkSimdLaneBoundsCall ctx q isSimd args sp hyps env
-            let checkedFromArr = isSimd && checkSimdFromArrayBoundsCall ctx q isSimd args sp hyps env
-            if (checkedLane || checkedFromArr) && @array.len args >= @array.len calleeFn.params then ()
-            else checkCallReqs ctx pid calleeFn calleeFn.reqExprs 0 (@array.len calleeFn.reqExprs) (@array.len args) sp callHyps subEnv
+            let needCallCheck = @array.len calleeFn.reqExprs > 0 || hasRefinedParamTy calleeFn.paramTys 0
+            if needCallCheck then
+              let subEnv = @mutableMap.new ()
+              let callHyps = prepareCallArgs ctx calleeFn.params args 0 (@array.len calleeFn.params) (@array.len args) env hyps subEnv
+              let _ = checkCallParamRefis ctx calleeFn calleeFn.params calleeFn.paramTys 0 (@array.len calleeFn.params) sp callHyps subEnv
+              let checkedLane = isSimd && checkSimdLaneBoundsCall ctx q isSimd args sp hyps env
+              let checkedFromArr = isSimd && checkSimdFromArrayBoundsCall ctx q isSimd args sp hyps env
+              if (checkedLane || checkedFromArr) && @array.len args >= @array.len calleeFn.params then ()
+              else checkCallReqs ctx pid calleeFn calleeFn.reqExprs 0 (@array.len calleeFn.reqExprs) (@array.len args) sp callHyps subEnv
+            else if isSimd then
+              let _ = checkSimdLaneBoundsCall ctx q isSimd args sp hyps env
+              let _ = checkSimdFromArrayBoundsCall ctx q isSimd args sp hyps env
+              ()
+            else ()
+          else if isSimd then
+            let _ = checkSimdLaneBoundsCall ctx q isSimd args sp hyps env
+            let _ = checkSimdFromArrayBoundsCall ctx q isSimd args sp hyps env
+            ()
           else ()
         else ()
     | @syntax.EIf cond tb eb _ ->
@@ -1409,6 +1478,7 @@ fn checkExprCalls ctx e hyps env =
         if isTotalityOrSimdBuiltinRef q.alias q.name then
           recordUnproven ctx "TKY-PROVE-001" ("@" ++ q.alias ++ "." ++ q.name) "first-class builtin reference" q.span q.span ("@" ++ q.alias ++ "." ++ q.name) "UNPROVEN (first-class reference to checked builtin)"
         else ()
+      else if not ctx.hasCheckedFns && q.name != "fromArray" then ()
       else
         let pid = proofCalleePkg ctx.ws ctx.pkgId q env
         if pid >= 0 && pid < @array.len ctx.ws.packages then
@@ -1416,7 +1486,7 @@ fn checkExprCalls ctx e hyps env =
           if isStdSimdPkg pkg && q.name == "fromArray" then
             let label = if @str.len q.alias > 0 then "@" ++ q.alias ++ "." ++ q.name else q.name
             recordUnproven ctx "TKY-PROVE-001" label "first-class SIMD fromArray reference" q.span q.span label "UNPROVEN (first-class reference to @simd.fromArray)"
-          else if ctx.totalityOnly then ()
+          else if ctx.totalityOnly || not ctx.hasCheckedFns then ()
           else if @map.has pkg.fns q.name then
             let calleeFn = @map.getOr pkg.fns q.name (dummyFn ())
             if @array.len calleeFn.params == 0 && @array.len calleeFn.reqExprs > 0 then
@@ -1512,8 +1582,25 @@ fn checkExprCalls ctx e hyps env =
     | @syntax.EOpTable ops _ -> checkOpTableCalls ctx ops 0 (@array.len ops) hyps env
     | _ -> ()
 
-fn verifyPkgFns : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> Int -> Bool -> MutableArray ContractWork -> Unit with { Mut }
-fn verifyPkgFns ws pkg fnNames i n totalityOnly out =
+fn scanPkgContractFlags : @types.CheckedPkg -> Array String -> Int -> Int -> Bool -> Bool -> (Bool, Bool) with { Mut }
+fn scanPkgContractFlags pkg fnNames i n hasChecked hasEns =
+  if (hasChecked && hasEns) || i < 0 || i >= n || i >= @array.len fnNames then (hasChecked, hasEns)
+  else
+    let finfo = @map.getOr pkg.fns (@array.at fnNames i) (dummyFn ())
+    let nextChecked = hasChecked || @array.len finfo.reqExprs > 0 || hasRefinedParamTy finfo.paramTys 0
+    let nextEns = hasEns || @array.len finfo.ensExprs > 0
+    scanPkgContractFlags pkg fnNames (i + 1) n nextChecked nextEns
+
+fn scanWorkspaceContractFlags : Array @types.CheckedPkg -> Int -> Int -> Bool -> Bool -> (Bool, Bool) with { Mut }
+fn scanWorkspaceContractFlags pkgs i n hasChecked hasEns =
+  if (hasChecked && hasEns) || i < 0 || i >= n || i >= @array.len pkgs then (hasChecked, hasEns)
+  else
+    let pkg = @array.at pkgs i
+    let (nextChecked, nextEns) = scanPkgContractFlags pkg pkg.fnNames 0 (@array.len pkg.fnNames) hasChecked hasEns
+    scanWorkspaceContractFlags pkgs (i + 1) n nextChecked nextEns
+
+fn verifyPkgFns : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> Int -> Bool -> Bool -> Bool -> MutableArray ContractWork -> Unit with { Mut }
+fn verifyPkgFns ws pkg fnNames i n totalityOnly hasCheckedFns hasAnyEnsures out =
   if i < 0 || i >= n || i >= @array.len fnNames then ()
   else
     let fname = @array.at fnNames i
@@ -1523,6 +1610,8 @@ fn verifyPkgFns ws pkg fnNames i n totalityOnly out =
       pkgId = pkg.pkgId,
       finfo = finfo,
       totalityOnly = totalityOnly,
+      hasCheckedFns = hasCheckedFns,
+      hasAnyEnsures = hasAnyEnsures,
       nextTmp = @ref.new 0,
       fnAliases = @mutableMap.new (),
       results = out
@@ -1532,10 +1621,10 @@ fn verifyPkgFns ws pkg fnNames i n totalityOnly out =
     let _ = bindSimdParams finfo.params finfo.paramTys 0 env
     let h2 = addReqHyps ws pkg.pkgId finfo.reqExprs 0 (@array.len finfo.reqExprs) env []
     let _ = checkExprAsReturn ctx finfo.body h2 env
-    verifyPkgFns ws pkg fnNames (i + 1) n totalityOnly out
+    verifyPkgFns ws pkg fnNames (i + 1) n totalityOnly hasCheckedFns hasAnyEnsures out
 
-fn verifyImplMethodsLoop : @types.CheckedWorkspace -> @types.CheckedPkg -> @types.ImplInfo -> Int -> Int -> Bool -> MutableArray ContractWork -> Unit with { Mut }
-fn verifyImplMethodsLoop ws pkg imp i n totalityOnly out =
+fn verifyImplMethodsLoop : @types.CheckedWorkspace -> @types.CheckedPkg -> @types.ImplInfo -> Int -> Int -> Bool -> Bool -> Bool -> MutableArray ContractWork -> Unit with { Mut }
+fn verifyImplMethodsLoop ws pkg imp i n totalityOnly hasCheckedFns hasAnyEnsures out =
   if i < 0 || i >= n || i >= @array.len imp.methodNames || i >= @array.len imp.methodBodies then ()
   else
     let mname = @array.at imp.methodNames i
@@ -1565,6 +1654,8 @@ fn verifyImplMethodsLoop ws pkg imp i n totalityOnly out =
       pkgId = pkg.pkgId,
       finfo = fStub,
       totalityOnly = totalityOnly,
+      hasCheckedFns = hasCheckedFns,
+      hasAnyEnsures = hasAnyEnsures,
       nextTmp = @ref.new 0,
       fnAliases = @mutableMap.new (),
       results = out
@@ -1572,15 +1663,15 @@ fn verifyImplMethodsLoop ws pkg imp i n totalityOnly out =
     let env = @mutableMap.new ()
     let _ = bindProofParams pkg ps 0 env
     let _ = checkExprCalls ctx innerBody [] env
-    verifyImplMethodsLoop ws pkg imp (i + 1) n totalityOnly out
+    verifyImplMethodsLoop ws pkg imp (i + 1) n totalityOnly hasCheckedFns hasAnyEnsures out
 
-fn verifyPkgImpls : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> Int -> Bool -> MutableArray ContractWork -> Unit with { Mut }
-fn verifyPkgImpls ws pkg implNames i n totalityOnly out =
+fn verifyPkgImpls : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> Int -> Bool -> Bool -> Bool -> MutableArray ContractWork -> Unit with { Mut }
+fn verifyPkgImpls ws pkg implNames i n totalityOnly hasCheckedFns hasAnyEnsures out =
   if i < 0 || i >= n || i >= @array.len implNames then ()
   else
     let imp = @map.getOr pkg.impls (@array.at implNames i) (@types.dummyImpl ())
-    let _ = verifyImplMethodsLoop ws pkg imp 0 (@array.len imp.methodNames) totalityOnly out
-    verifyPkgImpls ws pkg implNames (i + 1) n totalityOnly out
+    let _ = verifyImplMethodsLoop ws pkg imp 0 (@array.len imp.methodNames) totalityOnly hasCheckedFns hasAnyEnsures out
+    verifyPkgImpls ws pkg implNames (i + 1) n totalityOnly hasCheckedFns hasAnyEnsures out
 
 fn dummyLayer : Unit -> @types.LayerInfo with { Mut }
 fn dummyLayer () =
@@ -1604,8 +1695,8 @@ fn verifyLayerOps ctx ops i n =
     let _ = checkExprCalls ctx (@array.at ops i).body [] (@mutableMap.new ())
     verifyLayerOps ctx ops (i + 1) n
 
-fn verifyPkgLayers : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> Int -> Bool -> MutableArray ContractWork -> Unit with { Mut }
-fn verifyPkgLayers ws pkg layerNames i n totalityOnly out =
+fn verifyPkgLayers : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> Int -> Bool -> Bool -> Bool -> MutableArray ContractWork -> Unit with { Mut }
+fn verifyPkgLayers ws pkg layerNames i n totalityOnly hasCheckedFns hasAnyEnsures out =
   if i < 0 || i >= n || i >= @array.len layerNames then ()
   else
     let lname = @array.at layerNames i
@@ -1631,6 +1722,8 @@ fn verifyPkgLayers ws pkg layerNames i n totalityOnly out =
       pkgId = pkg.pkgId,
       finfo = fStub,
       totalityOnly = totalityOnly,
+      hasCheckedFns = hasCheckedFns,
+      hasAnyEnsures = hasAnyEnsures,
       nextTmp = @ref.new 0,
       fnAliases = @mutableMap.new (),
       results = out
@@ -1643,10 +1736,10 @@ fn verifyPkgLayers ws pkg layerNames i n totalityOnly out =
           let _ = checkExprCalls ctx acq [] (@mutableMap.new ())
           let _ = checkExprCalls ctx rel [] (@mutableMap.new ())
           checkExprCalls ctx mk [] (@mutableMap.new ())
-    verifyPkgLayers ws pkg layerNames (i + 1) n totalityOnly out
+    verifyPkgLayers ws pkg layerNames (i + 1) n totalityOnly hasCheckedFns hasAnyEnsures out
 
-fn verifyWorkspaceTests : @types.CheckedWorkspace -> Array @types.CheckedTest -> Int -> Int -> Bool -> MutableArray ContractWork -> Unit with { Mut }
-fn verifyWorkspaceTests ws tests i n totalityOnly out =
+fn verifyWorkspaceTests : @types.CheckedWorkspace -> Array @types.CheckedTest -> Int -> Int -> Bool -> Bool -> Bool -> MutableArray ContractWork -> Unit with { Mut }
+fn verifyWorkspaceTests ws tests i n totalityOnly hasCheckedFns hasAnyEnsures out =
   if i < 0 || i >= n || i >= @array.len tests then ()
   else
     let t = @array.at tests i
@@ -1674,16 +1767,18 @@ fn verifyWorkspaceTests ws tests i n totalityOnly out =
           pkgId = t.pkgId,
           finfo = fStub,
           totalityOnly = totalityOnly,
+          hasCheckedFns = hasCheckedFns,
+          hasAnyEnsures = hasAnyEnsures,
           nextTmp = @ref.new 0,
           fnAliases = @mutableMap.new (),
           results = out
         }
         checkExprCalls ctx t.body [] (@mutableMap.new ())
       else ()
-    verifyWorkspaceTests ws tests (i + 1) n totalityOnly out
+    verifyWorkspaceTests ws tests (i + 1) n totalityOnly hasCheckedFns hasAnyEnsures out
 
-fn verifyRecordPredicates : @types.CheckedWorkspace -> @types.CheckedPkg -> Bool -> MutableArray ContractWork -> Unit with { Mut }
-fn verifyRecordPredicates ws pkg totalityOnly out =
+fn verifyRecordPredicates : @types.CheckedWorkspace -> @types.CheckedPkg -> Bool -> Bool -> Bool -> MutableArray ContractWork -> Unit with { Mut }
+fn verifyRecordPredicates ws pkg totalityOnly hasCheckedFns hasAnyEnsures out =
   @array.fold (\_ name ->
     let rec = @map.getOr pkg.records name (dummyRecordInfo ())
     match rec.whereClause with
@@ -1698,18 +1793,19 @@ fn verifyRecordPredicates ws pkg totalityOnly out =
         }
         let ctx = ContractCtx {
           ws = ws, pkgId = pkg.pkgId, finfo = fnInfo, totalityOnly = totalityOnly,
+          hasCheckedFns = hasCheckedFns, hasAnyEnsures = hasAnyEnsures,
           nextTmp = @ref.new 0, fnAliases = @mutableMap.new (), results = out
         }
         checkExprCalls ctx w.predicate [] (@mutableMap.new ())
   ) () (@map.keys pkg.records)
 
-fn verifyPkgsContracts : @types.CheckedWorkspace -> Int -> Int -> Bool -> MutableArray ContractWork -> Unit with { Mut }
-fn verifyPkgsContracts ws i n totalityOnly out =
+fn verifyPkgsContracts : @types.CheckedWorkspace -> Int -> Int -> Bool -> Bool -> Bool -> MutableArray ContractWork -> Unit with { Mut }
+fn verifyPkgsContracts ws i n totalityOnly hasCheckedFns hasAnyEnsures out =
   if i < 0 || i >= n || i >= @array.len ws.packages then ()
   else
     let pkg = @array.at ws.packages i
-    let _ = verifyRecordPredicates ws pkg totalityOnly out
-    let _ = verifyPkgFns ws pkg pkg.fnNames 0 (@array.len pkg.fnNames) totalityOnly out
-    let _ = verifyPkgImpls ws pkg pkg.implNames 0 (@array.len pkg.implNames) totalityOnly out
-    let _ = verifyPkgLayers ws pkg pkg.layerNames 0 (@array.len pkg.layerNames) totalityOnly out
-    verifyPkgsContracts ws (i + 1) n totalityOnly out
+    let _ = verifyRecordPredicates ws pkg totalityOnly hasCheckedFns hasAnyEnsures out
+    let _ = verifyPkgFns ws pkg pkg.fnNames 0 (@array.len pkg.fnNames) totalityOnly hasCheckedFns hasAnyEnsures out
+    let _ = verifyPkgImpls ws pkg pkg.implNames 0 (@array.len pkg.implNames) totalityOnly hasCheckedFns hasAnyEnsures out
+    let _ = verifyPkgLayers ws pkg pkg.layerNames 0 (@array.len pkg.layerNames) totalityOnly hasCheckedFns hasAnyEnsures out
+    verifyPkgsContracts ws (i + 1) n totalityOnly hasCheckedFns hasAnyEnsures out

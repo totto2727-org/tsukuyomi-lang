@@ -290,6 +290,35 @@ pub export fn tky_box_get(v: abi.TkyVal, idx: u32) callconv(.c) abi.TkyVal {
     return abi.tkyUnit();
 }
 
+pub const MapFindHookFn = *const fn (*const abi.TkyMap, abi.TkyVal) ?*const abi.TkyVal;
+pub const SetHasHookFn = *const fn (*const abi.TkyMap, abi.TkyVal) bool;
+var g_map_find_hook: usize = 0;
+var g_set_has_hook: usize = 0;
+
+pub fn registerMapHooks(find_fn: MapFindHookFn, set_has_fn: SetHasHookFn) void {
+    if (comptime is_wasm) {
+        g_map_find_hook = @intFromPtr(find_fn);
+        g_set_has_hook = @intFromPtr(set_has_fn);
+    } else {
+        if (@atomicLoad(usize, &g_map_find_hook, .acquire) == 0) {
+            @atomicStore(usize, &g_map_find_hook, @intFromPtr(find_fn), .release);
+        }
+        if (@atomicLoad(usize, &g_set_has_hook, .acquire) == 0) {
+            @atomicStore(usize, &g_set_has_hook, @intFromPtr(set_has_fn), .release);
+        }
+    }
+}
+
+inline fn loadMapFindHook() ?MapFindHookFn {
+    const p = if (comptime is_wasm) g_map_find_hook else @atomicLoad(usize, &g_map_find_hook, .acquire);
+    return if (p == 0) null else @ptrFromInt(p);
+}
+
+inline fn loadSetHasHook() ?SetHasHookFn {
+    const p = if (comptime is_wasm) g_set_has_hook else @atomicLoad(usize, &g_set_has_hook, .acquire);
+    return if (p == 0) null else @ptrFromInt(p);
+}
+
 const EqPair = struct {
     a: abi.TkyVal,
     b: abi.TkyVal,
@@ -297,7 +326,121 @@ const EqPair = struct {
     release_b: bool = false,
 };
 
-pub export fn tky_val_eq(a_in: abi.TkyVal, b_in: abi.TkyVal) callconv(.c) bool {
+noinline fn valEqArrayStep(oa: *const abi.TkyObjHeader, ob: *const abi.TkyObjHeader, work: *WorkStack(EqPair, 64)) bool {
+    const va: *const abi.TkyVec = @ptrCast(@alignCast(oa));
+    const vb: *const abi.TkyVec = @ptrCast(@alignCast(ob));
+    if (va.len != vb.len) return false;
+    if (va.len == 0) return true;
+    if (oa.tag == ob.tag) {
+        if (oa.tag == abi.TKY_ARRAY_LAYOUT_F64) {
+            const da: [*]const f64 = @ptrCast(@alignCast(va.data orelse return false));
+            const db: [*]const f64 = @ptrCast(@alignCast(vb.data orelse return false));
+            for (0..va.len) |i| {
+                if (!(da[i] == db[i])) return false;
+            }
+            return true;
+        }
+        if (oa.tag == abi.TKY_ARRAY_LAYOUT_F32) {
+            const da: [*]const f32 = @ptrCast(@alignCast(va.data orelse return false));
+            const db: [*]const f32 = @ptrCast(@alignCast(vb.data orelse return false));
+            for (0..va.len) |i| {
+                if (!(da[i] == db[i])) return false;
+            }
+            return true;
+        }
+        if (oa.tag == abi.TKY_ARRAY_LAYOUT_AOS) {
+            const desc_a = abi.vecAosDesc(oa);
+            const desc_b = abi.vecAosDesc(ob);
+            const da_raw: [*]const u8 = @ptrCast(va.data orelse return false);
+            const db_raw: [*]const u8 = @ptrCast(vb.data orelse return false);
+            if (abi.aosDescMatches(desc_a, desc_b)) {
+                const desc = desc_a.?;
+                const elem_sz: usize = desc.elem_size;
+                if (desc.eq_elem) |eq_fn| {
+                    for (0..va.len) |i| {
+                        if (eq_fn(da_raw + i * elem_sz, db_raw + i * elem_sz) == 0) return false;
+                    }
+                    return true;
+                }
+            }
+            var i: usize = va.len;
+            while (i > 0) {
+                i -= 1;
+                const ea = collections.vecReadVal(va, i);
+                const eb = collections.vecReadVal(vb, i);
+                work.push(.{ .a = ea, .b = eb, .release_a = true, .release_b = true });
+            }
+            return true;
+        }
+        if (oa.tag != abi.TKY_ARRAY_LAYOUT_VAL) {
+            if (oa == ob) return true;
+            const elem_sz = collections.vecElemSize(oa.tag);
+            const da: [*]const u8 = @ptrCast(va.data orelse return false);
+            const db: [*]const u8 = @ptrCast(vb.data orelse return false);
+            return std.mem.eql(u8, da[0 .. va.len * elem_sz], db[0 .. vb.len * elem_sz]);
+        }
+        const da = va.data orelse return false;
+        const db = vb.data orelse return false;
+        var i: usize = va.len;
+        while (i > 0) {
+            i -= 1;
+            work.push(.{ .a = da[i], .b = db[i] });
+        }
+        return true;
+    }
+    if (va.data == null or vb.data == null) return false;
+    const a_aos = oa.tag == abi.TKY_ARRAY_LAYOUT_AOS;
+    const b_aos = ob.tag == abi.TKY_ARRAY_LAYOUT_AOS;
+    var i: usize = va.len;
+    while (i > 0) {
+        i -= 1;
+        const ea = if (a_aos) collections.vecReadVal(va, i) else collections.vecBorrowVal(va, i);
+        const eb = if (b_aos) collections.vecReadVal(vb, i) else collections.vecBorrowVal(vb, i);
+        work.push(.{ .a = ea, .b = eb, .release_a = a_aos, .release_b = b_aos });
+    }
+    return true;
+}
+
+noinline fn valEqSimd(oa: *const abi.TkyObjHeader, ob: *const abi.TkyObjHeader) bool {
+    const pa: [*]const u8 = @as([*]const u8, @ptrCast(oa)) + 24;
+    const pb: [*]const u8 = @as([*]const u8, @ptrCast(ob)) + 24;
+    const ea = pa[0];
+    const eb = pb[0];
+    var la: u16 = 0;
+    var lb: u16 = 0;
+    var ba_len: u16 = 0;
+    var bb_len: u16 = 0;
+    @memcpy(std.mem.asBytes(&la), pa[2..4]);
+    @memcpy(std.mem.asBytes(&lb), pb[2..4]);
+    @memcpy(std.mem.asBytes(&ba_len), pa[4..6]);
+    @memcpy(std.mem.asBytes(&bb_len), pb[4..6]);
+    if (ea != eb or la != lb or ba_len != bb_len) return false;
+    const da: [*]const u8 = @as([*]const u8, @ptrCast(oa)) + 32;
+    const db: [*]const u8 = @as([*]const u8, @ptrCast(ob)) + 32;
+    if (ea == @backingInt(abi.TkySimdElem.f32)) {
+        for (0..la) |i| {
+            var fa: f32 = 0.0;
+            var fb: f32 = 0.0;
+            @memcpy(std.mem.asBytes(&fa), da[i * 4 ..][0..4]);
+            @memcpy(std.mem.asBytes(&fb), db[i * 4 ..][0..4]);
+            if (!(fa == fb)) return false;
+        }
+        return true;
+    }
+    if (ea == @backingInt(abi.TkySimdElem.f64)) {
+        for (0..la) |i| {
+            var fa: f64 = 0.0;
+            var fb: f64 = 0.0;
+            @memcpy(std.mem.asBytes(&fa), da[i * 8 ..][0..8]);
+            @memcpy(std.mem.asBytes(&fb), db[i * 8 ..][0..8]);
+            if (!(fa == fb)) return false;
+        }
+        return true;
+    }
+    return std.mem.eql(u8, da[0..ba_len], db[0..ba_len]);
+}
+
+noinline fn valEqCompoundSlow(a_in: abi.TkyVal, b_in: abi.TkyVal) bool {
     var work: WorkStack(EqPair, 64) = .{};
     defer {
         while (work.pop()) |rem| {
@@ -306,6 +449,7 @@ pub export fn tky_val_eq(a_in: abi.TkyVal, b_in: abi.TkyVal) callconv(.c) bool {
         }
         work.deinit();
     }
+    var eq = true;
     work.push(.{ .a = a_in, .b = b_in });
     while (work.pop()) |pair| {
         const a = pair.a;
@@ -314,27 +458,60 @@ pub export fn tky_val_eq(a_in: abi.TkyVal, b_in: abi.TkyVal) callconv(.c) bool {
             if (pair.release_a) release(a);
             if (pair.release_b) release(b);
         }
-        if (a.tag != b.tag) return false;
+        if (a.tag != b.tag) {
+            eq = false;
+            break;
+        }
         switch (a.tag) {
             abi.TKY_TAG_UNIT => {},
-            abi.TKY_TAG_INT => if (a.payload.i64_val != b.payload.i64_val) return false,
-            abi.TKY_TAG_UINT => if (a.payload.u64_val != b.payload.u64_val) return false,
-            abi.TKY_TAG_F64 => if (a.payload.f64_val != b.payload.f64_val) return false,
-            abi.TKY_TAG_F32 => if (a.payload.f32_val != b.payload.f32_val) return false,
-            abi.TKY_TAG_BOOL => if (a.payload.b_val != b.payload.b_val) return false,
+            abi.TKY_TAG_INT => if (a.payload.i64_val != b.payload.i64_val) {
+                eq = false;
+                break;
+            },
+            abi.TKY_TAG_UINT => if (a.payload.u64_val != b.payload.u64_val) {
+                eq = false;
+                break;
+            },
+            abi.TKY_TAG_F64 => if (a.payload.f64_val != b.payload.f64_val) {
+                eq = false;
+                break;
+            },
+            abi.TKY_TAG_F32 => if (a.payload.f32_val != b.payload.f32_val) {
+                eq = false;
+                break;
+            },
+            abi.TKY_TAG_BOOL => if (a.payload.b_val != b.payload.b_val) {
+                eq = false;
+                break;
+            },
             abi.TKY_TAG_OBJ => {
                 const ao = a.payload.obj;
                 const bo = b.payload.obj;
                 if (ao == bo and (ao == null or (ao.?.kind != abi.TKY_OBJ_SIMD and ao.?.kind != abi.TKY_OBJ_ARRAY))) continue;
-                const oa = ao orelse return false;
-                const ob = bo orelse return false;
-                if (oa.kind != ob.kind) return false;
-                if (oa.kind != abi.TKY_OBJ_ARRAY and oa.tag != ob.tag) return false;
+                const oa = ao orelse {
+                    eq = false;
+                    break;
+                };
+                const ob = bo orelse {
+                    eq = false;
+                    break;
+                };
+                if (oa.kind != ob.kind) {
+                    eq = false;
+                    break;
+                }
+                if (oa.kind != abi.TKY_OBJ_ARRAY and oa.tag != ob.tag) {
+                    eq = false;
+                    break;
+                }
                 switch (oa.kind) {
                     abi.TKY_OBJ_STRING => {
                         const sa: *const abi.TkyString = @ptrCast(@alignCast(oa));
                         const sb: *const abi.TkyString = @ptrCast(@alignCast(ob));
-                        if (!std.mem.eql(u8, sa.slice(), sb.slice())) return false;
+                        if (!std.mem.eql(u8, sa.slice(), sb.slice())) {
+                            eq = false;
+                            break;
+                        }
                     },
                     abi.TKY_OBJ_RECORD,
                     abi.TKY_OBJ_ADT,
@@ -343,7 +520,10 @@ pub export fn tky_val_eq(a_in: abi.TkyVal, b_in: abi.TkyVal) callconv(.c) bool {
                     => {
                         const ba: *const abi.TkyBox = @ptrCast(@alignCast(oa));
                         const bb: *const abi.TkyBox = @ptrCast(@alignCast(ob));
-                        if (ba.len != bb.len) return false;
+                        if (ba.len != bb.len) {
+                            eq = false;
+                            break;
+                        }
                         const fa = ba.fieldsConstPtr();
                         const fb = bb.fieldsConstPtr();
                         var i: usize = ba.len;
@@ -353,147 +533,115 @@ pub export fn tky_val_eq(a_in: abi.TkyVal, b_in: abi.TkyVal) callconv(.c) bool {
                         }
                     },
                     abi.TKY_OBJ_ARRAY => {
-                        const va: *const abi.TkyVec = @ptrCast(@alignCast(oa));
-                        const vb: *const abi.TkyVec = @ptrCast(@alignCast(ob));
-                        if (va.len != vb.len) return false;
-                        if (va.len == 0) continue;
-                        if (oa.tag == ob.tag) {
-                            if (oa.tag == abi.TKY_ARRAY_LAYOUT_F64) {
-                                const da: [*]const f64 = @ptrCast(@alignCast(va.data orelse return false));
-                                const db: [*]const f64 = @ptrCast(@alignCast(vb.data orelse return false));
-                                for (0..va.len) |i| {
-                                    if (!(da[i] == db[i])) return false;
-                                }
-                                continue;
-                            }
-                            if (oa.tag == abi.TKY_ARRAY_LAYOUT_F32) {
-                                const da: [*]const f32 = @ptrCast(@alignCast(va.data orelse return false));
-                                const db: [*]const f32 = @ptrCast(@alignCast(vb.data orelse return false));
-                                for (0..va.len) |i| {
-                                    if (!(da[i] == db[i])) return false;
-                                }
-                                continue;
-                            }
-                            if (oa.tag == abi.TKY_ARRAY_LAYOUT_AOS) {
-                                const desc_a = abi.vecAosDesc(oa);
-                                const desc_b = abi.vecAosDesc(ob);
-                                const da_raw: [*]const u8 = @ptrCast(va.data orelse return false);
-                                const db_raw: [*]const u8 = @ptrCast(vb.data orelse return false);
-                                if (abi.aosDescMatches(desc_a, desc_b)) {
-                                    const desc = desc_a.?;
-                                    const elem_sz: usize = desc.elem_size;
-                                    if (desc.eq_elem) |eq_fn| {
-                                        for (0..va.len) |i| {
-                                            if (eq_fn(da_raw + i * elem_sz, db_raw + i * elem_sz) == 0) return false;
-                                        }
-                                        continue;
-                                    }
-                                }
-                                var i: usize = va.len;
-                                while (i > 0) {
-                                    i -= 1;
-                                    const ea = collections.vecReadVal(va, i);
-                                    const eb = collections.vecReadVal(vb, i);
-                                    work.push(.{ .a = ea, .b = eb, .release_a = true, .release_b = true });
-                                }
-                                continue;
-                            }
-                            if (oa.tag != abi.TKY_ARRAY_LAYOUT_VAL) {
-                                if (oa == ob) continue;
-                                const elem_sz = collections.vecElemSize(oa.tag);
-                                const da: [*]const u8 = @ptrCast(va.data orelse return false);
-                                const db: [*]const u8 = @ptrCast(vb.data orelse return false);
-                                if (!std.mem.eql(u8, da[0 .. va.len * elem_sz], db[0 .. vb.len * elem_sz])) return false;
-                                continue;
-                            }
-                            const da = va.data orelse return false;
-                            const db = vb.data orelse return false;
-                            var i: usize = va.len;
-                            while (i > 0) {
-                                i -= 1;
-                                work.push(.{ .a = da[i], .b = db[i] });
-                            }
-                            continue;
-                        }
-                        if (va.data == null or vb.data == null) return false;
-                        const a_aos = oa.tag == abi.TKY_ARRAY_LAYOUT_AOS;
-                        const b_aos = ob.tag == abi.TKY_ARRAY_LAYOUT_AOS;
-                        var i: usize = va.len;
-                        while (i > 0) {
-                            i -= 1;
-                            const ea = if (a_aos) collections.vecReadVal(va, i) else collections.vecBorrowVal(va, i);
-                            const eb = if (b_aos) collections.vecReadVal(vb, i) else collections.vecBorrowVal(vb, i);
-                            work.push(.{ .a = ea, .b = eb, .release_a = a_aos, .release_b = b_aos });
+                        if (!valEqArrayStep(oa, ob, &work)) {
+                            eq = false;
+                            break;
                         }
                     },
                     abi.TKY_OBJ_SIMD => {
-                        const pa: [*]const u8 = @as([*]const u8, @ptrCast(oa)) + 24;
-                        const pb: [*]const u8 = @as([*]const u8, @ptrCast(ob)) + 24;
-                        const ea = pa[0];
-                        const eb = pb[0];
-                        var la: u16 = 0;
-                        var lb: u16 = 0;
-                        var ba_len: u16 = 0;
-                        var bb_len: u16 = 0;
-                        @memcpy(std.mem.asBytes(&la), pa[2..4]);
-                        @memcpy(std.mem.asBytes(&lb), pb[2..4]);
-                        @memcpy(std.mem.asBytes(&ba_len), pa[4..6]);
-                        @memcpy(std.mem.asBytes(&bb_len), pb[4..6]);
-                        if (ea != eb or la != lb or ba_len != bb_len) return false;
-                        const da: [*]const u8 = @as([*]const u8, @ptrCast(oa)) + 32;
-                        const db: [*]const u8 = @as([*]const u8, @ptrCast(ob)) + 32;
-                        if (ea == @backingInt(abi.TkySimdElem.f32)) {
-                            for (0..la) |i| {
-                                var fa: f32 = 0.0;
-                                var fb: f32 = 0.0;
-                                @memcpy(std.mem.asBytes(&fa), da[i * 4 ..][0..4]);
-                                @memcpy(std.mem.asBytes(&fb), db[i * 4 ..][0..4]);
-                                if (!(fa == fb)) return false;
-                            }
-                            continue;
+                        if (!valEqSimd(oa, ob)) {
+                            eq = false;
+                            break;
                         }
-                        if (ea == @backingInt(abi.TkySimdElem.f64)) {
-                            for (0..la) |i| {
-                                var fa: f64 = 0.0;
-                                var fb: f64 = 0.0;
-                                @memcpy(std.mem.asBytes(&fa), da[i * 8 ..][0..8]);
-                                @memcpy(std.mem.asBytes(&fb), db[i * 8 ..][0..8]);
-                                if (!(fa == fb)) return false;
-                            }
-                            continue;
-                        }
-                        if (!std.mem.eql(u8, da[0..ba_len], db[0..ba_len])) return false;
                     },
                     abi.TKY_OBJ_IMAP => {
                         const ma: *const abi.TkyMap = @ptrCast(@alignCast(oa));
                         const mb: *const abi.TkyMap = @ptrCast(@alignCast(ob));
-                        if (ma.len != mb.len) return false;
+                        if (ma.len != mb.len) {
+                            eq = false;
+                            break;
+                        }
                         const slots = ma.slots orelse continue;
+                        const find_fn = loadMapFindHook() orelse {
+                            eq = false;
+                            break;
+                        };
+                        var ok_map = true;
                         for (0..ma.cap) |i| {
                             if (slots[i].state == 1) {
-                                const vb_ptr = collections.htFindPtr(mb, slots[i].key) orelse return false;
+                                const vb_ptr = find_fn(mb, slots[i].key) orelse {
+                                    ok_map = false;
+                                    break;
+                                };
                                 work.push(.{ .a = slots[i].val, .b = vb_ptr.* });
                             }
+                        }
+                        if (!ok_map) {
+                            eq = false;
+                            break;
                         }
                     },
                     abi.TKY_OBJ_SET => {
                         const sa: *const abi.TkyMap = @ptrCast(@alignCast(oa));
                         const sb: *const abi.TkyMap = @ptrCast(@alignCast(ob));
-                        if (sa.len != sb.len) return false;
+                        if (sa.len != sb.len) {
+                            eq = false;
+                            break;
+                        }
                         const slots = sa.slots orelse continue;
+                        const set_has_fn = loadSetHasHook() orelse {
+                            eq = false;
+                            break;
+                        };
+                        var ok_set = true;
                         for (0..sa.cap) |i| {
                             if (slots[i].state == 1) {
-                                if (!collections.tky_set_has(b, slots[i].key)) return false;
+                                if (!set_has_fn(sb, slots[i].key)) {
+                                    ok_set = false;
+                                    break;
+                                }
                             }
                         }
+                        if (!ok_set) {
+                            eq = false;
+                            break;
+                        }
                     },
-                    else => return false,
+                    else => {
+                        eq = false;
+                        break;
+                    },
                 }
             },
-            else => return false,
+            else => {
+                eq = false;
+                break;
+            },
         }
     }
-    return true;
+    return eq;
+}
+
+pub export fn tky_val_eq(a_in: abi.TkyVal, b_in: abi.TkyVal) callconv(.c) bool {
+    if (a_in.tag != b_in.tag) return false;
+    switch (a_in.tag) {
+        abi.TKY_TAG_UNIT => return true,
+        abi.TKY_TAG_INT => return a_in.payload.i64_val == b_in.payload.i64_val,
+        abi.TKY_TAG_UINT => return a_in.payload.u64_val == b_in.payload.u64_val,
+        abi.TKY_TAG_F64 => return a_in.payload.f64_val == b_in.payload.f64_val,
+        abi.TKY_TAG_F32 => return a_in.payload.f32_val == b_in.payload.f32_val,
+        abi.TKY_TAG_BOOL => return a_in.payload.b_val == b_in.payload.b_val,
+        abi.TKY_TAG_OBJ => {
+            const ao = a_in.payload.obj;
+            const bo = b_in.payload.obj;
+            if (ao == bo) {
+                if (ao == null) return true;
+                const k = ao.?.kind;
+                if (k != abi.TKY_OBJ_SIMD and k != abi.TKY_OBJ_ARRAY) return true;
+            }
+            const oa = ao orelse return false;
+            const ob = bo orelse return false;
+            if (oa.kind != ob.kind) return false;
+            if (oa.kind != abi.TKY_OBJ_ARRAY and oa.tag != ob.tag) return false;
+            if (oa.kind == abi.TKY_OBJ_STRING) {
+                const sa: *const abi.TkyString = @ptrCast(@alignCast(oa));
+                const sb: *const abi.TkyString = @ptrCast(@alignCast(ob));
+                return std.mem.eql(u8, sa.slice(), sb.slice());
+            }
+            return valEqCompoundSlow(a_in, b_in);
+        },
+        else => return false,
+    }
 }
 
 inline fn splitMix64Fold(x0: u64) u32 {
@@ -512,6 +660,31 @@ const HashFrame = union(enum) {
 };
 
 pub fn valHashU32(root: abi.TkyVal) u32 {
+    return switch (root.tag) {
+        abi.TKY_TAG_UNIT => 0x9e3779b9,
+        abi.TKY_TAG_INT, abi.TKY_TAG_UINT => splitMix64Fold(root.payload.u64_val),
+        abi.TKY_TAG_F64 => blk: {
+            const d: f64 = if (root.payload.f64_val == 0.0) 0.0 else root.payload.f64_val;
+            break :blk splitMix64Fold(abi.f64ToBits(d));
+        },
+        abi.TKY_TAG_F32 => blk: {
+            const f: f32 = if (root.payload.f32_val == 0.0) 0.0 else root.payload.f32_val;
+            break :blk splitMix64Fold(@as(u64, abi.f32ToBits(f)));
+        },
+        abi.TKY_TAG_BOOL => if (root.payload.b_val) 0x12345679 else 0x12345678,
+        abi.TKY_TAG_OBJ => blk: {
+            const o = root.payload.obj orelse break :blk 0;
+            if (o.kind == abi.TKY_OBJ_STRING) {
+                const s: *const abi.TkyString = @ptrCast(@alignCast(o));
+                break :blk fnv1a(s.slice());
+            }
+            break :blk valHashCompoundSlow(root);
+        },
+        else => 0,
+    };
+}
+
+noinline fn valHashCompoundSlow(root: abi.TkyVal) u32 {
     var stack: WorkStack(HashFrame, 64) = .{};
     defer {
         while (stack.pop()) |fr| {
@@ -689,6 +862,73 @@ const KeyedHashItem = struct {
 pub fn valHashKeyedU32(root: abi.TkyVal) u32 {
     const key = getHashKey();
     var hasher = SipHash13.init(key);
+    switch (root.tag) {
+        abi.TKY_TAG_UNIT => {
+            var buf: [4]u8 = undefined;
+            std.mem.writeInt(u32, &buf, abi.TKY_TAG_UNIT, .little);
+            hasher.update(&buf);
+        },
+        abi.TKY_TAG_INT, abi.TKY_TAG_UINT => {
+            var buf: [12]u8 = undefined;
+            std.mem.writeInt(u32, buf[0..4], root.tag, .little);
+            std.mem.writeInt(u64, buf[4..12], root.payload.u64_val, .little);
+            hasher.update(&buf);
+        },
+        abi.TKY_TAG_F64 => {
+            const d: f64 = if (root.payload.f64_val == 0.0) 0.0 else root.payload.f64_val;
+            var buf: [12]u8 = undefined;
+            std.mem.writeInt(u32, buf[0..4], abi.TKY_TAG_F64, .little);
+            std.mem.writeInt(u64, buf[4..12], abi.f64ToBits(d), .little);
+            hasher.update(&buf);
+        },
+        abi.TKY_TAG_F32 => {
+            const f: f32 = if (root.payload.f32_val == 0.0) 0.0 else root.payload.f32_val;
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u32, buf[0..4], abi.TKY_TAG_F32, .little);
+            std.mem.writeInt(u32, buf[4..8], abi.f32ToBits(f), .little);
+            hasher.update(&buf);
+        },
+        abi.TKY_TAG_BOOL => {
+            var buf: [5]u8 = undefined;
+            std.mem.writeInt(u32, buf[0..4], abi.TKY_TAG_BOOL, .little);
+            buf[4] = @intFromBool(root.payload.b_val);
+            hasher.update(&buf);
+        },
+        abi.TKY_TAG_OBJ => {
+            const o = root.payload.obj orelse {
+                var buf: [8]u8 = undefined;
+                std.mem.writeInt(u32, buf[0..4], abi.TKY_TAG_OBJ, .little);
+                std.mem.writeInt(u32, buf[4..8], 0, .little);
+                hasher.update(&buf);
+                const out = hasher.finalInt();
+                return @truncate(out ^ (out >> 32));
+            };
+            if (o.kind == abi.TKY_OBJ_STRING) {
+                const s: *const abi.TkyString = @ptrCast(@alignCast(o));
+                var buf: [20]u8 = undefined;
+                std.mem.writeInt(u32, buf[0..4], abi.TKY_TAG_OBJ, .little);
+                std.mem.writeInt(u32, buf[4..8], abi.TKY_OBJ_STRING, .little);
+                std.mem.writeInt(u32, buf[8..12], o.tag, .little);
+                std.mem.writeInt(u64, buf[12..20], @as(u64, s.len), .little);
+                hasher.update(&buf);
+                hasher.update(s.slice());
+                const out = hasher.finalInt();
+                return @truncate(out ^ (out >> 32));
+            }
+            return valHashKeyedCompoundSlow(root, key);
+        },
+        else => {
+            var buf: [4]u8 = undefined;
+            std.mem.writeInt(u32, &buf, root.tag, .little);
+            hasher.update(&buf);
+        },
+    }
+    const out = hasher.finalInt();
+    return @truncate(out ^ (out >> 32));
+}
+
+noinline fn valHashKeyedCompoundSlow(root: abi.TkyVal, key: *const [16]u8) u32 {
+    var hasher = SipHash13.init(key);
     var work: WorkStack(KeyedHashItem, 64) = .{};
     defer {
         while (work.pop()) |rem| {
@@ -858,6 +1098,36 @@ const CmpItem = union(enum) {
 };
 
 pub fn valCmpImpl(a_in: abi.TkyVal, b_in: abi.TkyVal) c_int {
+    if (a_in.tag != b_in.tag) return if (a_in.tag < b_in.tag) -1 else 1;
+    switch (a_in.tag) {
+        abi.TKY_TAG_UNIT => return 0,
+        abi.TKY_TAG_INT => return if (a_in.payload.i64_val < b_in.payload.i64_val) -1 else if (a_in.payload.i64_val > b_in.payload.i64_val) 1 else 0,
+        abi.TKY_TAG_UINT => return if (a_in.payload.u64_val < b_in.payload.u64_val) -1 else if (a_in.payload.u64_val > b_in.payload.u64_val) 1 else 0,
+        abi.TKY_TAG_F64 => return floatCmpTotal(f64, a_in.payload.f64_val, b_in.payload.f64_val),
+        abi.TKY_TAG_F32 => return floatCmpTotal(f32, a_in.payload.f32_val, b_in.payload.f32_val),
+        abi.TKY_TAG_BOOL => return @as(c_int, @intFromBool(a_in.payload.b_val)) - @as(c_int, @intFromBool(b_in.payload.b_val)),
+        abi.TKY_TAG_OBJ => {
+            if (a_in.payload.obj == b_in.payload.obj) return 0;
+            const oa = a_in.payload.obj orelse return -1;
+            const ob = b_in.payload.obj orelse return 1;
+            if (oa.kind != ob.kind) return if (oa.kind < ob.kind) -1 else 1;
+            if (oa.kind != abi.TKY_OBJ_ARRAY and oa.tag != ob.tag) return if (oa.tag < ob.tag) -1 else 1;
+            if (oa.kind == abi.TKY_OBJ_STRING) {
+                const sa: *const abi.TkyString = @ptrCast(@alignCast(oa));
+                const sb: *const abi.TkyString = @ptrCast(@alignCast(ob));
+                return switch (std.mem.order(u8, sa.slice(), sb.slice())) {
+                    .lt => -1,
+                    .eq => 0,
+                    .gt => 1,
+                };
+            }
+            return valCmpCompoundSlow(a_in, b_in);
+        },
+        else => return 0,
+    }
+}
+
+noinline fn valCmpCompoundSlow(a_in: abi.TkyVal, b_in: abi.TkyVal) c_int {
     var work: WorkStack(CmpItem, 64) = .{};
     defer {
         while (work.pop()) |rem| {
@@ -871,10 +1141,14 @@ pub fn valCmpImpl(a_in: abi.TkyVal, b_in: abi.TkyVal) c_int {
         }
         work.deinit();
     }
+    var cmp_res: c_int = 0;
     work.push(.{ .pair = .{ .a = a_in, .b = b_in } });
     while (work.pop()) |item| {
         switch (item) {
-            .len_tie => |t| if (t != 0) return t,
+            .len_tie => |t| if (t != 0) {
+                cmp_res = t;
+                break;
+            },
             .pair => |p| {
                 const a = p.a;
                 const b = p.b;
@@ -882,37 +1156,73 @@ pub fn valCmpImpl(a_in: abi.TkyVal, b_in: abi.TkyVal) c_int {
                     if (p.release_a) release(a);
                     if (p.release_b) release(b);
                 }
-                if (a.tag != b.tag) return if (a.tag < b.tag) -1 else 1;
+                if (a.tag != b.tag) {
+                    cmp_res = if (a.tag < b.tag) -1 else 1;
+                    break;
+                }
                 switch (a.tag) {
                     abi.TKY_TAG_UNIT => {},
-                    abi.TKY_TAG_INT => if (a.payload.i64_val != b.payload.i64_val) return if (a.payload.i64_val < b.payload.i64_val) -1 else 1,
-                    abi.TKY_TAG_UINT => if (a.payload.u64_val != b.payload.u64_val) return if (a.payload.u64_val < b.payload.u64_val) -1 else 1,
+                    abi.TKY_TAG_INT => if (a.payload.i64_val != b.payload.i64_val) {
+                        cmp_res = if (a.payload.i64_val < b.payload.i64_val) -1 else 1;
+                        break;
+                    },
+                    abi.TKY_TAG_UINT => if (a.payload.u64_val != b.payload.u64_val) {
+                        cmp_res = if (a.payload.u64_val < b.payload.u64_val) -1 else 1;
+                        break;
+                    },
                     abi.TKY_TAG_F64 => {
                         const c = floatCmpTotal(f64, a.payload.f64_val, b.payload.f64_val);
-                        if (c != 0) return c;
+                        if (c != 0) {
+                            cmp_res = c;
+                            break;
+                        }
                     },
                     abi.TKY_TAG_F32 => {
                         const c = floatCmpTotal(f32, a.payload.f32_val, b.payload.f32_val);
-                        if (c != 0) return c;
+                        if (c != 0) {
+                            cmp_res = c;
+                            break;
+                        }
                     },
                     abi.TKY_TAG_BOOL => {
                         const c = @as(c_int, @intFromBool(a.payload.b_val)) - @as(c_int, @intFromBool(b.payload.b_val));
-                        if (c != 0) return c;
+                        if (c != 0) {
+                            cmp_res = c;
+                            break;
+                        }
                     },
                     abi.TKY_TAG_OBJ => {
                         if (a.payload.obj == b.payload.obj) continue;
-                        const oa = a.payload.obj orelse return -1;
-                        const ob = b.payload.obj orelse return 1;
-                        if (oa.kind != ob.kind) return if (oa.kind < ob.kind) -1 else 1;
-                        if (oa.kind != abi.TKY_OBJ_ARRAY and oa.tag != ob.tag) return if (oa.tag < ob.tag) -1 else 1;
+                        const oa = a.payload.obj orelse {
+                            cmp_res = -1;
+                            break;
+                        };
+                        const ob = b.payload.obj orelse {
+                            cmp_res = 1;
+                            break;
+                        };
+                        if (oa.kind != ob.kind) {
+                            cmp_res = if (oa.kind < ob.kind) -1 else 1;
+                            break;
+                        }
+                        if (oa.kind != abi.TKY_OBJ_ARRAY and oa.tag != ob.tag) {
+                            cmp_res = if (oa.tag < ob.tag) -1 else 1;
+                            break;
+                        }
                         switch (oa.kind) {
                             abi.TKY_OBJ_STRING => {
                                 const sa: *const abi.TkyString = @ptrCast(@alignCast(oa));
                                 const sb: *const abi.TkyString = @ptrCast(@alignCast(ob));
                                 switch (std.mem.order(u8, sa.slice(), sb.slice())) {
-                                    .lt => return -1,
+                                    .lt => {
+                                        cmp_res = -1;
+                                        break;
+                                    },
                                     .eq => {},
-                                    .gt => return 1,
+                                    .gt => {
+                                        cmp_res = 1;
+                                        break;
+                                    },
                                 }
                             },
                             abi.TKY_OBJ_RECORD,
@@ -949,7 +1259,10 @@ pub fn valCmpImpl(a_in: abi.TkyVal, b_in: abi.TkyVal) c_int {
                                     work.push(.{ .pair = .{ .a = ea, .b = eb, .release_a = a_aos, .release_b = b_aos } });
                                 }
                             },
-                            else => return if (@intFromPtr(oa) < @intFromPtr(ob)) -1 else 1,
+                            else => {
+                                cmp_res = if (@intFromPtr(oa) < @intFromPtr(ob)) -1 else 1;
+                                break;
+                            },
                         }
                     },
                     else => {},
@@ -957,7 +1270,7 @@ pub fn valCmpImpl(a_in: abi.TkyVal, b_in: abi.TkyVal) c_int {
             },
         }
     }
-    return 0;
+    return cmp_res;
 }
 
 // ============================================================================

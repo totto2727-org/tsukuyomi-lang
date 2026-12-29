@@ -331,3 +331,83 @@ test "proc.exec, proc.spawn/wait/kill, and proc.pipe with zero RC leaks" {
 
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+test "proc.exec and proc.spawn/wait child maxRssBytes does not inherit large parent RSS" {
+    const base = rc.tky_live_allocations();
+    {
+        // Allocate and dirty 48 MiB in the parent so hiwater_rss jumps well above 24 MiB.
+        const big_len: usize = 48 * 1024 * 1024;
+        const big = try std.heap.page_allocator.alloc(u8, big_len);
+        defer std.heap.page_allocator.free(big);
+        var p: usize = 0;
+        while (p < big_len) : (p += 4096) {
+            big[p] = @truncate((p / 4096) ^ 0x5A);
+        }
+        big[big_len - 1] = 0xC3;
+        std.mem.doNotOptimizeAway(big.ptr);
+
+        const prog_true = mkStr("true");
+        defer rc.release(prog_true);
+        const args_empty = mkStrArr(&.{});
+        defer rc.release(args_empty);
+        const cwd_none = optStr(null);
+        defer rc.release(cwd_none);
+        const env_empty = mkEnvArr(&.{});
+        defer rc.release(env_empty);
+        const sb_none = optStr(null);
+        defer rc.release(sb_none);
+        const sf_none = optStr(null);
+        defer rc.release(sf_none);
+
+        const e_fields = [4]TkyVal{ cwd_none, env_empty, sb_none, sf_none };
+        const e_opts = rc.tky_box_new(abi.TKY_OBJ_RECORD, 0, 4, &e_fields);
+        defer rc.release(e_opts);
+
+        var exec_out: TkyOutcome = .{};
+        try std.testing.expectEqual(abi.TkyStatus.ok, os.tky_proc_exec(prog_true, args_empty, e_opts, &exec_out));
+        defer rc.release(exec_out.value);
+        const e_exit = rc.tky_box_get(exec_out.value, 0);
+        defer rc.release(e_exit);
+        const e_rss_opt = rc.tky_box_get(exec_out.value, 1);
+        defer rc.release(e_rss_opt);
+        try std.testing.expectEqual(@as(i64, 0), e_exit.payload.i64_val);
+        try std.testing.expectEqual(@as(u32, 1), rc.tky_box_tag(e_rss_opt));
+        const e_rss = rc.tky_box_get(e_rss_opt, 0);
+        defer rc.release(e_rss);
+        try std.testing.expect(e_rss.payload.i64_val > 0);
+        if (@import("builtin").target.os.tag == .linux) {
+            try std.testing.expect(e_rss.payload.i64_val < 24 * 1024 * 1024);
+        }
+
+        const s_fields = [3]TkyVal{ cwd_none, env_empty, sf_none };
+        const s_opts = rc.tky_box_new(abi.TKY_OBJ_RECORD, 0, 3, &s_fields);
+        defer rc.release(s_opts);
+
+        var sp_out: TkyOutcome = .{};
+        try std.testing.expectEqual(abi.TkyStatus.ok, os.tky_proc_spawn(prog_true, args_empty, s_opts, &sp_out));
+        const child_pid = sp_out.value.payload.i64_val;
+        try std.testing.expect(child_pid > 0);
+
+        var w_out: TkyOutcome = .{};
+        try std.testing.expectEqual(abi.TkyStatus.ok, os.tky_proc_wait(child_pid, &w_out));
+        defer rc.release(w_out.value);
+        const w_exit = rc.tky_box_get(w_out.value, 0);
+        defer rc.release(w_exit);
+        const w_rss_opt = rc.tky_box_get(w_out.value, 1);
+        defer rc.release(w_rss_opt);
+        try std.testing.expectEqual(@as(i64, 0), w_exit.payload.i64_val);
+        try std.testing.expectEqual(@as(u32, 1), rc.tky_box_tag(w_rss_opt));
+        const w_rss = rc.tky_box_get(w_rss_opt, 0);
+        defer rc.release(w_rss);
+        try std.testing.expect(w_rss.payload.i64_val > 0);
+        if (@import("builtin").target.os.tag == .linux) {
+            try std.testing.expect(w_rss.payload.i64_val < 24 * 1024 * 1024);
+        }
+
+        // Verify parent memory remained intact across both child launches.
+        try std.testing.expectEqual(@as(u8, 0x5A), big[0]);
+        try std.testing.expectEqual(@as(u8, @truncate(((big_len / 2) / 4096) ^ 0x5A)), big[big_len / 2]);
+        try std.testing.expectEqual(@as(u8, 0xC3), big[big_len - 1]);
+    }
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}

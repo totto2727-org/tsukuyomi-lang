@@ -621,82 +621,95 @@ inline fn releaseChildIntoWorklist(v: abi.TkyVal, work: *WorkStack(*abi.TkyObjHe
     }
 }
 
+inline fn freeObjHeader(cur: *abi.TkyObjHeader, tls: *TkyTlsState) void {
+    const meta = abi.objMeta(cur);
+    const pc = meta.pool_class;
+    const from_slab: u8 = @truncate(meta._meta_pad & 1);
+    const base_off: usize = if (meta.base_offset == 0) @sizeOf(abi.TkyObjMeta) else meta.base_offset;
+    const base: [*]u8 = @as([*]u8, @ptrCast(cur)) - base_off;
+    if (comptime is_wasm) {
+        tls.live_delta -= 1;
+    } else {
+        const live = @atomicLoad(i64, &tls.live_delta, .monotonic);
+        @atomicStore(i64, &tls.live_delta, live - 1, .monotonic);
+    }
+    poolFreeBase(tls, base, pc, from_slab);
+}
+
 pub export fn tky_obj_drop_slow(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     const first = obj orelse return;
+    if (first.drop_fn == null) {
+        freeObjHeader(first, tlsGet());
+        return;
+    }
+    dropObjWorklistSlow(first);
+}
+
+noinline fn dropObjWorklistSlow(first: *abi.TkyObjHeader) void {
     var work: WorkStack(*abi.TkyObjHeader, 64) = .{};
     defer work.deinit();
     var cur_opt: ?*abi.TkyObjHeader = first;
     var tls: ?*TkyTlsState = null;
     while (cur_opt) |cur| {
-        if (cur.drop_fn == @as(abi.DropFn, &tky_box_drop)) {
-            const b: *abi.TkyBox = @ptrCast(@alignCast(cur));
-            const fields = b.fieldsPtr();
-            for (0..b.len) |i| releaseChildIntoWorklist(fields[i], &work);
-        } else if (cur.drop_fn == @as(abi.DropFn, &closureDrop)) {
-            const c: *abi.TkyClosure = @ptrCast(@alignCast(cur));
-            const captures = c.capturesPtr();
-            for (0..c.ncaptures) |i| releaseChildIntoWorklist(captures[i], &work);
-        } else if (cur.drop_fn == @as(abi.DropFn, &layerDrop)) {
-            const l: *abi.TkyLayer = @ptrCast(@alignCast(cur));
-            const entries = l.entriesPtr();
-            for (0..l.count) |i| {
-                releaseChildIntoWorklist(entries[i].vtable, &work);
-                releaseChildIntoWorklist(entries[i].build_fn, &work);
-                releaseChildIntoWorklist(entries[i].release_fn, &work);
-                releaseChildIntoWorklist(entries[i].make_fn, &work);
-            }
-        } else if ((cur.kind == abi.TKY_OBJ_ARRAY or cur.kind == abi.TKY_OBJ_MUT_ARRAY) and
-            cur.tag == abi.TKY_ARRAY_LAYOUT_VAL and
-            cur.drop_fn == @as(abi.DropFn, &collections.vecDrop))
-        {
-            const v: *abi.TkyVec = @ptrCast(@alignCast(cur));
-            if (v.data) |data| {
-                for (0..v.len) |i| releaseChildIntoWorklist(data[i], &work);
-                sys.free(@ptrCast(data));
-                v.data = null;
-            }
-            v.len = 0;
-            v.cap = 0;
-        } else if (cur.kind == abi.TKY_OBJ_IMAP or cur.kind == abi.TKY_OBJ_SET or
-            cur.kind == abi.TKY_OBJ_MUT_MAP or cur.kind == abi.TKY_OBJ_MUT_SET)
-        {
-            const m: *abi.TkyMap = @ptrCast(@alignCast(cur));
-            if (m.slots) |slots| {
-                for (0..m.cap) |i| {
-                    if (slots[i].state == 1) {
-                        releaseChildIntoWorklist(slots[i].key, &work);
-                        releaseChildIntoWorklist(slots[i].val, &work);
+        if (cur.drop_fn) |dfn| {
+            switch (cur.kind) {
+                abi.TKY_OBJ_RECORD, abi.TKY_OBJ_ADT, abi.TKY_OBJ_TUPLE, abi.TKY_OBJ_ERROR => {
+                    const b: *abi.TkyBox = @ptrCast(@alignCast(cur));
+                    const fields = b.fieldsPtr();
+                    for (0..b.len) |i| releaseChildIntoWorklist(fields[i], &work);
+                },
+                abi.TKY_OBJ_CLOSURE => {
+                    const c: *abi.TkyClosure = @ptrCast(@alignCast(cur));
+                    const captures = c.capturesPtr();
+                    for (0..c.ncaptures) |i| releaseChildIntoWorklist(captures[i], &work);
+                },
+                abi.TKY_OBJ_LAYER => {
+                    const l: *abi.TkyLayer = @ptrCast(@alignCast(cur));
+                    const entries = l.entriesPtr();
+                    for (0..l.count) |i| {
+                        releaseChildIntoWorklist(entries[i].vtable, &work);
+                        releaseChildIntoWorklist(entries[i].build_fn, &work);
+                        releaseChildIntoWorklist(entries[i].release_fn, &work);
+                        releaseChildIntoWorklist(entries[i].make_fn, &work);
                     }
-                }
-                sys.free(@ptrCast(slots));
-                m.slots = null;
+                },
+                abi.TKY_OBJ_ARRAY, abi.TKY_OBJ_MUT_ARRAY => {
+                    if (cur.tag == abi.TKY_ARRAY_LAYOUT_VAL) {
+                        const v: *abi.TkyVec = @ptrCast(@alignCast(cur));
+                        if (v.data) |data| {
+                            for (0..v.len) |i| releaseChildIntoWorklist(data[i], &work);
+                            sys.free(@ptrCast(data));
+                            v.data = null;
+                        }
+                        v.len = 0;
+                        v.cap = 0;
+                    } else dfn(cur);
+                },
+                abi.TKY_OBJ_IMAP, abi.TKY_OBJ_SET, abi.TKY_OBJ_MUT_MAP, abi.TKY_OBJ_MUT_SET => {
+                    const m: *abi.TkyMap = @ptrCast(@alignCast(cur));
+                    if (m.slots) |slots| {
+                        for (0..m.cap) |i| {
+                            if (slots[i].state == 1) {
+                                releaseChildIntoWorklist(slots[i].key, &work);
+                                releaseChildIntoWorklist(slots[i].val, &work);
+                            }
+                        }
+                        sys.free(@ptrCast(slots));
+                        m.slots = null;
+                    }
+                    m.len = 0;
+                    m.used = 0;
+                    m.cap = 0;
+                },
+                else => dfn(cur),
             }
-            m.len = 0;
-            m.used = 0;
-            m.cap = 0;
-        } else if (cur.drop_fn) |dfn| {
-            dfn(cur);
         }
-
-        const meta = abi.objMeta(cur);
-        const pc = meta.pool_class;
-        const from_slab: u8 = @truncate(meta._meta_pad & 1);
-        const base_off: usize = if (meta.base_offset == 0) @sizeOf(abi.TkyObjMeta) else meta.base_offset;
-        const base: [*]u8 = @as([*]u8, @ptrCast(cur)) - base_off;
-
         const t = tls orelse blk: {
             const loaded = tlsGet();
             tls = loaded;
             break :blk loaded;
         };
-        if (comptime is_wasm) {
-            t.live_delta -= 1;
-        } else {
-            const live = @atomicLoad(i64, &t.live_delta, .monotonic);
-            @atomicStore(i64, &t.live_delta, live - 1, .monotonic);
-        }
-
-        poolFreeBase(t, base, pc, from_slab);
+        freeObjHeader(cur, t);
         cur_opt = work.pop();
     }
 }
@@ -803,8 +816,18 @@ inline fn pushPromoteVal(v: abi.TkyVal, work: *WorkStack(*abi.TkyObjHeader, 64))
 pub export fn tky_promote_shared_obj(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     if (comptime is_wasm) return;
     const first = obj orelse return;
-    if (abi.objMeta(first).shared != abi.SHARED_LOCAL) return;
+    const meta = abi.objMeta(first);
+    if (meta.shared != abi.SHARED_LOCAL) return;
+    if (first.drop_fn == null) {
+        const cur_rc = first.rc;
+        meta.shared = abi.SHARED_ATOMIC;
+        @atomicStore(u64, &first.rc, cur_rc, .monotonic);
+        return;
+    }
+    promoteSharedCompoundSlow(first);
+}
 
+noinline fn promoteSharedCompoundSlow(first: *abi.TkyObjHeader) void {
     var work: WorkStack(*abi.TkyObjHeader, 64) = .{};
     defer work.deinit();
     work.push(first);
@@ -1949,6 +1972,7 @@ pub const tky_val_eq = rc_values.tky_val_eq;
 pub const valHashU32 = rc_values.valHashU32;
 pub const valHashKeyedU32 = rc_values.valHashKeyedU32;
 pub const tky_val_hash_i64 = rc_values.tky_val_hash_i64;
+pub const registerMapHooks = rc_values.registerMapHooks;
 pub const tky_val_cmp = rc_values.tky_val_cmp;
 pub const valCmpImpl = rc_values.valCmpImpl;
 comptime {

@@ -649,7 +649,12 @@ fn mapDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     htClear(@ptrCast(@alignCast(hdr)));
 }
 
+fn htSetHasMap(m: *const abi.TkyMap, key: abi.TkyVal) bool {
+    return htFindPtr(m, key) != null;
+}
+
 fn htAlloc(kind: u32) *abi.TkyMap {
+    rc.registerMapHooks(htFindPtr, htSetHasMap);
     const hdr = rc.allocObj(@sizeOf(abi.TkyMap), kind, 0, mapDrop);
     const m: *abi.TkyMap = @ptrCast(@alignCast(hdr));
     m.* = .{

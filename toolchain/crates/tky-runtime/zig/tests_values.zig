@@ -599,3 +599,82 @@ test "tky_box_new_move_obj transfers ownership with leak-0 drop and sizeToBucket
     try std.testing.expectEqual(@as(u32, 19), calcBucket(1 << 24));
     try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), calcBucket((1 << 24) + 1));
 }
+
+test "fast-path eq/cmp/hash match compound worklist paths and map/set hooks" {
+    _ = c.pthread_mutex_lock(&shared_state.g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&shared_state.g_rt_test_mu);
+
+    const base = rc.tky_live_allocations();
+    {
+        // Verify SipHash-1-3 fast paths on scalars and strings are deterministic and match compound keys.
+        const k_str = string.tky_str_from_cstr("alpha-key");
+        const k_str2 = string.tky_str_from_cstr("alpha-key");
+        const k_diff = string.tky_str_from_cstr("beta-key");
+        defer {
+            rc.release(k_str);
+            rc.release(k_str2);
+            rc.release(k_diff);
+        }
+        try std.testing.expectEqual(rc.valHashKeyedU32(k_str), rc.valHashKeyedU32(k_str2));
+        try std.testing.expectEqual(rc.valHashU32(k_str), rc.valHashU32(k_str2));
+        try std.testing.expectEqual(rc.valHashKeyedU32(abi.tkyF64(0.0)), rc.valHashKeyedU32(abi.tkyF64(-0.0)));
+        try std.testing.expectEqual(rc.valHashKeyedU32(abi.tkyF32(0.0)), rc.valHashKeyedU32(abi.tkyF32(-0.0)));
+        try std.testing.expect(rc.tky_val_eq(k_str, k_str2));
+        try std.testing.expect(!rc.tky_val_eq(k_str, k_diff));
+        try std.testing.expectEqual(@as(c_int, 0), rc.valCmpImpl(k_str, k_str2));
+        try std.testing.expectEqual(@as(c_int, -1), rc.valCmpImpl(k_str, k_diff));
+
+        // Verify Map/Set equality through registered hooks (empty, equal, unequal val, unequal key, nested).
+        var m1 = collections.tky_imap_empty();
+        var m2 = collections.tky_imap_empty();
+        try std.testing.expect(rc.tky_val_eq(m1, m2));
+        const m1a = collections.tky_imap_set(m1, k_str, abi.tkyInt(1));
+        rc.release(m1);
+        m1 = m1a;
+        const m2a = collections.tky_imap_set(m2, k_str2, abi.tkyInt(1));
+        rc.release(m2);
+        m2 = m2a;
+        try std.testing.expect(rc.tky_val_eq(m1, m2));
+        try std.testing.expectEqual(rc.valHashKeyedU32(m1), rc.valHashKeyedU32(m2));
+        const box1_fs = [_]abi.TkyVal{m1};
+        const box2_fs = [_]abi.TkyVal{m2};
+        const box1 = rc.tky_box_new(abi.TKY_OBJ_RECORD, 0, 1, &box1_fs);
+        const box2 = rc.tky_box_new(abi.TKY_OBJ_RECORD, 0, 1, &box2_fs);
+        try std.testing.expect(rc.tky_val_eq(box1, box2));
+        const m2b = collections.tky_imap_set(m2, k_str2, abi.tkyInt(2));
+        try std.testing.expect(!rc.tky_val_eq(m1, m2b));
+        const m2c = collections.tky_imap_set(m2, k_diff, abi.tkyInt(1));
+        try std.testing.expect(!rc.tky_val_eq(m1, m2c));
+        rc.release(box2);
+        rc.release(box1);
+        rc.release(m2c);
+        rc.release(m2b);
+        rc.release(m2);
+        rc.release(m1);
+
+        var s1 = collections.tky_set_empty();
+        var s2 = collections.tky_set_empty();
+        try std.testing.expect(rc.tky_val_eq(s1, s2));
+        const s1a = collections.tky_set_add(s1, k_str);
+        rc.release(s1);
+        s1 = s1a;
+        const s2a = collections.tky_set_add(s2, k_str2);
+        rc.release(s2);
+        s2 = s2a;
+        try std.testing.expect(rc.tky_val_eq(s1, s2));
+        const s2_keep = rc.retain(s2);
+        const s2b = collections.tky_set_add(s2, k_diff);
+        rc.release(s2_keep);
+        try std.testing.expect(!rc.tky_val_eq(s1, s2b));
+        rc.release(s2b);
+        rc.release(s2);
+        rc.release(s1);
+
+        // Promote leaf string directly (drop_fn == null fast path) and drop cleanly.
+        const leaf = string.tky_str_from_cstr("promote-leaf");
+        rc.tky_promote_shared_val(leaf);
+        try std.testing.expectEqual(abi.SHARED_ATOMIC, abi.objMeta(leaf.payload.obj.?).shared);
+        rc.tky_rt_release_obj_shared(leaf.payload.obj);
+    }
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
