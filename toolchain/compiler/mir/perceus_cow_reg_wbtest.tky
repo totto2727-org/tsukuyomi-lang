@@ -1,0 +1,141 @@
+-- Perceus RC balance, COW ownership transition, and error-unwinding leak-0 regression guards.
+
+error RcRegError {
+  code : Int,
+  note : String
+}
+
+type RcTree =
+  | RcLeaf String
+  | RcNode RcTree (Array String)
+
+fn pcCountReleasesFor : Array MirStmt -> Int -> Int -> Int
+fn pcCountReleasesFor stmts target i =
+  if i < 0 || i >= @array.len stmts then 0
+  else
+    let inc =
+      match @array.at stmts i with
+        | MRelease id -> if id == target then 1 else 0
+        | _ -> 0
+    inc + pcCountReleasesFor stmts target (i + 1)
+
+test "insertPerceusReleases emits at most one straight-line release per dead owned local" =
+  let f = MirFn {
+    symbol = "tky_pc_balance",
+    paramCount = 1,
+    localsCount = 6,
+    body = [
+      MAssignCopy 0 (PParam 0),
+      MConstStr 1 "temp_a",
+      MConstStr 2 "temp_b",
+      MMakeArray 3 0 [1, 2],
+      MCallBuiltin 4 "array.len" [3] "",
+      MConstInt 5 7
+    ],
+    retLocal = 5,
+    simdLocalTys = []
+  }
+  let outProg = insertPerceusReleases (mpMkProg [f] [] [] "tky_pc_balance")
+  let fOut = @oracle.expectSome (@array.get outProg.functions 0)
+  let _ = @test.assertEq (pcCountReleasesFor fOut.body 1 0) 1
+  let _ = @test.assertEq (pcCountReleasesFor fOut.body 2 0) 1
+  let _ = @test.assertEq (pcCountReleasesFor fOut.body 3 0) 1
+  let _ = @test.assertEq (pcCountReleasesFor fOut.body 4 0) 0
+  @test.assertEq (pcCountReleasesFor fOut.body 5 0) 0
+
+fn rcTreeSize : RcTree -> Int
+fn rcTreeSize t =
+  match t with
+    | RcNode _ xs -> @array.len xs
+    | RcLeaf _ -> 0
+
+fn rcUnwindStep : Int -> Int ! [RcRegError] with { Mut }
+fn rcUnwindStep i =
+  let baseStr = "item-" ++ @int.toString i
+  let arr = [baseStr, baseStr ++ "-b", baseStr ++ "-c"]
+  let m = @mutableMap.new ()
+  let _ = @mutableMap.set m "k" arr
+  let ma = @mutableArray.fromArray arr
+  let _ = @mutableArray.push ma (baseStr ++ "-d")
+  let tree = RcNode (RcLeaf baseStr) (@mutableArray.toArray ma)
+  let clos = \x -> x + @array.len arr + rcTreeSize tree
+  if i % 3 == 0 then
+    raise (RcRegError { code = i, note = baseStr ++ "-unwind" })
+  else
+    clos i
+
+fn rcUnwindLoop : Int -> Int -> Int -> Int with { Mut }
+fn rcUnwindLoop i n acc =
+  if i >= n then acc
+  else
+    let v =
+      rcUnwindStep i
+        |> catch | RcRegError { code = c, note = msg } -> c + @str.len msg
+    rcUnwindLoop (i + 1) n (acc + v)
+
+test "nested raise/catch unwinding with heap collections, ADTs, and closures leaks zero allocations" =
+  let before = @rt.liveAllocations ()
+  let total = rcUnwindLoop 0 120 0
+  let after = @rt.liveAllocations ()
+  let _ = @test.assertTrue (total > 0)
+  @test.assertEq after before
+
+fn cowRegStep : Unit -> Bool with { RtStats, Test }
+fn cowRegStep () =
+  let cowBefore = @rt.cowReuses ()
+  let a0 = [1, 2, 3, 4, 5, 6, 7, 8]
+  let a1 = @array.setAt a0 0 10
+  let a2 = @array.setAt a1 1 20
+  let cowAfterUnique = @rt.cowReuses ()
+  -- Alias blocks in-place overwrite and preserves the original snapshot.
+  let alias = a2
+  let cloned = @array.setAt a2 2 99
+  let _ = @test.assertEq (@array.getOr alias 2 (-1)) 3
+  let _ = @test.assertEq (@array.getOr cloned 2 (-1)) 99
+  let errVal =
+    (
+      let _ = @array.set alias 3 77
+      raise (RcRegError { code = 1, note = "cow-err" })
+    ) |> catch | RcRegError { code = c, note = _ } -> c
+  let _ = @test.assertEq errVal 1
+  let _ = @test.assertEq (@array.getOr alias 3 (-1)) 4
+  cowAfterUnique >= cowBefore
+
+fn cowRegLoop : Int -> Int -> Bool with { RtStats, Test }
+fn cowRegLoop i n =
+  if i >= n then true
+  else
+    let ok = cowRegStep ()
+    let _ = @test.assertTrue ok
+    cowRegLoop (i + 1) n
+
+test "COW ownership reuses unique arrays, isolates aliases, and stays leak-free across errors" =
+  let before = @rt.liveAllocations ()
+  let _ = @test.assertTrue (cowRegLoop 0 10)
+  let after = @rt.liveAllocations ()
+  @test.assertEq after before
+
+fn rcMoveOrRaise : Bool -> Array String -> String ! [RcRegError]
+fn rcMoveOrRaise shouldFail xs =
+  match @array.len xs with
+    | 0 -> "empty"
+    | n ->
+      if shouldFail then raise (RcRegError { code = 9, note = @array.getOr xs 0 "" })
+      else @array.getOr xs 0 "" ++ ":" ++ @int.toString n
+
+fn rcMoveLoop : Int -> Int -> Int
+fn rcMoveLoop i acc =
+  if i >= 80 then acc
+  else
+    let xs = ["alpha-" ++ @int.toString i, "beta-" ++ @int.toString i]
+    let out =
+      rcMoveOrRaise (i % 2 == 0) xs
+        |> catch | RcRegError { code = _, note = n } -> n
+    rcMoveLoop (i + 1) (acc + @str.len out)
+
+test "match/if move-or-raise stress test prevents leaks and double-frees" =
+  let before = @rt.liveAllocations ()
+  let total = rcMoveLoop 0 0
+  let after = @rt.liveAllocations ()
+  let _ = @test.assertTrue (total > 0)
+  @test.assertEq after before

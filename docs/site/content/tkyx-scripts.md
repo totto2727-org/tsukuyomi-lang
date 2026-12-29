@@ -131,8 +131,8 @@ tky db schema diff --baseline v1.sql --to v2.sql
 tky db migrate lint --migrations-dir migrations
 
 # ベースラインとのベンチマーク比較
-tky bench --save-baseline base.json .
-tky bench --baseline base.json .
+tky test --bench --save-baseline base.json .
+tky test --bench --baseline base.json .
 
 # マルチパッケージのワークスペース初期化
 tky work init ./packages/core ./packages/app

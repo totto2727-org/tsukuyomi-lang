@@ -1,0 +1,333 @@
+-- Declarative external language adapter boundary for cross-language benchmarking.
+-- Generic measurement, ABBA scheduling, size accounting, RC gates, and RunStore integration
+-- live in runner_core.tky and compiler/run_store; external toolchains plug in here.
+
+pub(all) record ExternalLangAdapter {
+  lang : String,
+  buildCmd : Array String,
+  runCmd : Array String,
+  versionCmd : Array String,
+  envKeys : Array String,
+  usesRtStats : Bool,
+  isBaseline : Bool
+}
+
+pub(all) record WorkloadSpec {
+  name : String,
+  srcPath : String,
+  outBin : String,
+  expectedChecksum : String,
+  threads : Int,
+  profile : String
+}
+
+pub(all) record BenchBuildArtifact {
+  lang : String,
+  workload : String,
+  binPath : String,
+  compileMs : Int,
+  rawBytes : Int,
+  strippedBytes : Int,
+  zstdBytes : Int,
+  gzipBytes : Int,
+  brotliBytes : Int
+}
+
+pub(all) record BenchSampleRun {
+  lang : String,
+  workload : String,
+  elapsedNs : Int,
+  peakRssKb : Int,
+  checksum : String,
+  rcLeaks : Int,
+  exitCode : Int,
+  stdout : String
+}
+
+pub(all) record AdapterSuiteManifest {
+  schemaVersion : Int,
+  baselineLang : String,
+  adapters : Array ExternalLangAdapter,
+  workloads : Array WorkloadSpec
+}
+
+pub capability BenchTargetAdapter {
+  toolchainVersion : ExternalLangAdapter -> Result String String ! Never,
+  buildWorkload : ExternalLangAdapter -> WorkloadSpec -> Result BenchBuildArtifact String ! Never,
+  runOnce : ExternalLangAdapter -> WorkloadSpec -> BenchBuildArtifact -> Result BenchSampleRun String ! Never
+}
+
+fn baHasNul : String -> Int -> Bool
+fn baHasNul s i =
+  if i >= @str.len s then false
+  else if @str.byteAtOr s i (-1) == 0 then true
+  else baHasNul s (i + 1)
+
+fn baJoinStrLoop : String -> Array String -> Int -> MutableBuffer -> Unit with { Mut }
+fn baJoinStrLoop sep xs i buf =
+  if i < 0 || i >= @array.len xs then ()
+  else (
+    let _ = if i > 0 then @mutableBuffer.pushStr buf sep else ()
+    let _ = @mutableBuffer.pushStr buf (@array.at xs i)
+    baJoinStrLoop sep xs (i + 1) buf
+  )
+
+fn baJoinStr : String -> Array String -> String
+fn baJoinStr sep xs =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = baJoinStrLoop sep xs 0 buf
+    @mutableBuffer.toString buf)
+
+fn baReplaceAll : String -> String -> String -> String
+fn baReplaceAll s needle repl =
+  let parts = @str.split s needle
+  if @array.len parts <= 1 then s
+  else baJoinStr repl parts
+
+pub fn expandAdapterTemplate : Array String -> WorkloadSpec -> String -> Result (Array String) String
+pub fn expandAdapterTemplate tmpl w binPath =
+  if @array.len tmpl == 0 then
+    Err "adapter command template must not be empty"
+  else
+    let out =
+      @mut.withLocalMut (\() ->
+        let buf = @mutableArray.new ()
+        let errOpt = baExpandLoop tmpl 0 w binPath buf
+        match errOpt with
+          | Some e -> Err e
+          | None -> Ok (@mutableArray.toArray buf))
+    match out with
+      | Err e -> Err e
+      | Ok argv ->
+        let exe = @array.getOr argv 0 ""
+        if @str.len exe == 0 then Err "adapter command executable must not be empty"
+        else if exe == "sh" || exe == "/bin/sh" || exe == "bash" || exe == "/bin/bash" then
+          Err ("adapter command must invoke toolchain directly without shell wrapper '" ++ exe ++ "'")
+        else Ok argv
+
+fn baExpandLoop : Array String -> Int -> WorkloadSpec -> String -> MutableArray String -> Option String with { Mut }
+fn baExpandLoop tmpl i w binPath out =
+  if i < 0 || i >= @array.len tmpl then None
+  else
+    let raw = @array.at tmpl i
+    if baHasNul raw 0 then Some "adapter command argument contains NUL byte"
+    else
+      let s1 = baReplaceAll raw "{{workload}}" w.name
+      let s2 = baReplaceAll s1 "{{src}}" w.srcPath
+      let s3 = baReplaceAll s2 "{{out}}" w.outBin
+      let s4 = baReplaceAll s3 "{{bin}}" binPath
+      let s5 = baReplaceAll s4 "{{profile}}" w.profile
+      let s6 = baReplaceAll s5 "{{threads}}" (@int.toString w.threads)
+      if baHasNul s6 0 then Some "expanded adapter argument contains NUL byte"
+      else
+        let _ = @mutableArray.push out s6
+        baExpandLoop tmpl (i + 1) w binPath out
+
+fn baRunDirect : Array String -> (Int, String, String) with { Proc }
+fn baRunDirect argv =
+  let exe = @array.getOr argv 0 ""
+  let args =
+    match @array.slice argv 1 (@array.len argv) with
+      | Some s -> s
+      | None -> []
+  @proc.capture exe args
+    |> catch | IoError { message } -> (127, "", message)
+
+fn baFileSize : String -> Int with { Fs }
+fn baFileSize path =
+  if not (@fs.exists path) then 0
+  else
+    let st = @fs.lstat path
+    if @array.len st >= 1 then @array.at st 0 else 0
+
+fn baCompressedSize : String -> String -> Array String -> Int with { Fs, Proc }
+fn baCompressedSize binPath tool args =
+  if not (@fs.exists binPath) then 0
+  else
+    let (rc, _, _) = @proc.capture tool args |> catch | IoError { message = _ } -> (127, "", "")
+    if rc != 0 then 0
+    else
+      let tmpOut = binPath ++ "." ++ tool
+      let sz = baFileSize tmpOut
+      let _ = @fs.removeAll tmpOut |> catch | IoError { message = _ } -> ()
+      sz
+
+fn baParseIntPrefix : String -> Int -> Int -> Int
+fn baParseIntPrefix s i acc =
+  if i >= @str.len s then acc
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b >= 48 && b <= 57 then baParseIntPrefix s (i + 1) (acc * 10 + (b - 48))
+    else acc
+
+pub fn parseLiveAllocations : String -> Int
+pub fn parseLiveAllocations stderrText =
+  let parts = @str.split stderrText "live_allocations="
+  if @array.len parts < 2 then 0
+  else baParseIntPrefix (@str.trim (@array.at parts 1)) 0 0
+
+fn baMeasureSizes : String -> (Int, Int, Int, Int, Int) with { Fs, Proc }
+fn baMeasureSizes binPath =
+  let rawBytes = baFileSize binPath
+  let stripCopy = binPath ++ ".stripped"
+  let strippedBytes =
+    if rawBytes == 0 then 0
+    else
+      let (cpRc, _, _) = @proc.capture "cp" [binPath, stripCopy] |> catch | IoError { message = _ } -> (127, "", "")
+      if cpRc != 0 then 0
+      else
+        let (stRc, _, _) = @proc.capture "strip" [stripCopy] |> catch | IoError { message = _ } -> (127, "", "")
+        let sz = if stRc == 0 then baFileSize stripCopy else 0
+        let _ = @fs.removeAll stripCopy |> catch | IoError { message = _ } -> ()
+        sz
+  let zstdBytes = baCompressedSize binPath "zstd" ["-q", "-f", "-k", "-o", binPath ++ ".zstd", binPath]
+  let gzipBytes =
+    if rawBytes == 0 then 0
+    else
+      let gzTmp = binPath ++ ".gz"
+      let (gRc, _, _) = @proc.capture "gzip" ["-k", "-f", binPath] |> catch | IoError { message = _ } -> (127, "", "")
+      let sz = if gRc == 0 then baFileSize gzTmp else 0
+      let _ = @fs.removeAll gzTmp |> catch | IoError { message = _ } -> ()
+      sz
+  let brotliBytes = baCompressedSize binPath "brotli" ["-q", "6", "-f", "-k", "-o", binPath ++ ".brotli", binPath]
+  (rawBytes, strippedBytes, zstdBytes, gzipBytes, brotliBytes)
+
+pub layer SubprocessBenchAdapterLayer : BenchTargetAdapter with { Fs, Proc, Env, Clock, Mut } = {
+  toolchainVersion = \adapter ->
+    if @array.len adapter.versionCmd == 0 then Ok ""
+    else
+      let exe = @array.getOr adapter.versionCmd 0 ""
+      if exe == "sh" || exe == "/bin/sh" || exe == "bash" || exe == "/bin/bash" then
+        Err "versionCmd must invoke toolchain directly without shell wrapper"
+      else
+        let (rc, out, err) = baRunDirect adapter.versionCmd
+        if rc == 0 then Ok (@str.trim out) else Err (@str.trim (err ++ out)),
+  buildWorkload = \adapter w ->
+    match expandAdapterTemplate adapter.buildCmd w w.outBin with
+      | Err msg -> Err msg
+      | Ok argv ->
+        let t0 = @clock.nowMs ()
+        let (rc, out, err) = baRunDirect argv
+        let dt = @clock.nowMs () - t0
+        if rc != 0 then
+          Err ("build failed for " ++ adapter.lang ++ "/" ++ w.name ++ ": " ++ @str.trim (err ++ "\n" ++ out))
+        else
+          let (rawB, stripB, zstdB, gzipB, brB) = baMeasureSizes w.outBin
+          Ok (BenchBuildArtifact {
+            lang = adapter.lang,
+            workload = w.name,
+            binPath = w.outBin,
+            compileMs = if dt < 0 then 0 else dt,
+            rawBytes = rawB,
+            strippedBytes = stripB,
+            zstdBytes = zstdB,
+            gzipBytes = gzipB,
+            brotliBytes = brB
+          }),
+  runOnce = \adapter w art ->
+    match expandAdapterTemplate adapter.runCmd w art.binPath with
+      | Err msg -> Err msg
+      | Ok argv ->
+        let effArgv =
+          if adapter.usesRtStats then
+            @array.concat ["/usr/bin/env", "TKY_RT_STATS=1"] argv
+          else argv
+        let t0 = @clock.nowMs ()
+        let (rc, out, err) = baRunDirect effArgv
+        let dtMs = @clock.nowMs () - t0
+        let ns = if dtMs < 0 then 0 else dtMs * 1000000
+        let leaks = if adapter.usesRtStats then parseLiveAllocations err else 0
+        Ok (BenchSampleRun {
+          lang = adapter.lang,
+          workload = w.name,
+          elapsedNs = ns,
+          peakRssKb = 0,
+          checksum = @str.trim out,
+          rcLeaks = leaks,
+          exitCode = rc,
+          stdout = out
+        })
+}
+
+-- ---- JSON Codec for Declarative Adapter Suites ----
+
+fn adapterToJson : ExternalLangAdapter -> @json.Json
+fn adapterToJson a =
+  @json.JObj [
+    ("lang", @json.JStr a.lang),
+    ("build_cmd", @json.JArr (@array.map (\s -> @json.JStr s) a.buildCmd)),
+    ("run_cmd", @json.JArr (@array.map (\s -> @json.JStr s) a.runCmd)),
+    ("version_cmd", @json.JArr (@array.map (\s -> @json.JStr s) a.versionCmd)),
+    ("env_keys", @json.JArr (@array.map (\s -> @json.JStr s) a.envKeys)),
+    ("uses_rt_stats", @json.JBool a.usesRtStats),
+    ("is_baseline", @json.JBool a.isBaseline)
+  ]
+
+fn workloadToJson : WorkloadSpec -> @json.Json
+fn workloadToJson w =
+  @json.JObj [
+    ("name", @json.JStr w.name),
+    ("src_path", @json.JStr w.srcPath),
+    ("out_bin", @json.JStr w.outBin),
+    ("expected_checksum", @json.JStr w.expectedChecksum),
+    ("threads", @json.JInt w.threads),
+    ("profile", @json.JStr w.profile)
+  ]
+
+pub fn adapterSuiteToJson : AdapterSuiteManifest -> @json.Json
+pub fn adapterSuiteToJson s =
+  @json.JObj [
+    ("schema_version", @json.JInt s.schemaVersion),
+    ("baseline_lang", @json.JStr s.baselineLang),
+    ("adapters", @json.JArr (@array.map adapterToJson s.adapters)),
+    ("workloads", @json.JArr (@array.map workloadToJson s.workloads))
+  ]
+
+fn baJsonStrFromEl : @json.Json -> String
+fn baJsonStrFromEl el =
+  match el with
+    | @json.JStr s -> s
+    | _ -> ""
+
+fn baJsonStrArr : @json.Json -> String -> Array String
+fn baJsonStrArr j key =
+  @array.map baJsonStrFromEl (@json.objGetArr j key)
+
+fn adapterFromJson : @json.Json -> ExternalLangAdapter
+fn adapterFromJson j =
+  ExternalLangAdapter {
+    lang = @json.objGetStr j "lang" "",
+    buildCmd = baJsonStrArr j "build_cmd",
+    runCmd = baJsonStrArr j "run_cmd",
+    versionCmd = baJsonStrArr j "version_cmd",
+    envKeys = baJsonStrArr j "env_keys",
+    usesRtStats = @json.objGetBool j "uses_rt_stats" false,
+    isBaseline = @json.objGetBool j "is_baseline" false
+  }
+
+fn workloadFromJson : @json.Json -> WorkloadSpec
+fn workloadFromJson j =
+  WorkloadSpec {
+    name = @json.objGetStr j "name" "",
+    srcPath = @json.objGetStr j "src_path" "",
+    outBin = @json.objGetStr j "out_bin" "",
+    expectedChecksum = @json.objGetStr j "expected_checksum" "",
+    threads = @json.objGetInt j "threads" 1,
+    profile = @json.objGetStr j "profile" "release"
+  }
+
+pub fn parseAdapterSuiteJson : String -> Result AdapterSuiteManifest String
+pub fn parseAdapterSuiteJson raw =
+  match @json.parse raw with
+    | @json.JErr msg -> Err ("failed to parse adapter manifest JSON: " ++ msg)
+    | @json.JOk j ->
+      match j with
+        | @json.JObj _ ->
+          Ok (AdapterSuiteManifest {
+            schemaVersion = @json.objGetInt j "schema_version" 1,
+            baselineLang = @json.objGetStr j "baseline_lang" "",
+            adapters = @array.map adapterFromJson (@json.objGetArr j "adapters"),
+            workloads = @array.map workloadFromJson (@json.objGetArr j "workloads")
+          })
+        | _ -> Err "expected JSON object for adapter suite manifest"

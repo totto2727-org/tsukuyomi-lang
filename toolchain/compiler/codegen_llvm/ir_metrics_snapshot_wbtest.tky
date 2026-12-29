@@ -1,0 +1,591 @@
+-- MIR, CoroPlan, and LLVM IR structural metrics ratchets and normalized IR snapshots.
+
+record IrRegResult {
+  prog : @mir.MirProgram,
+  meta : @mir.MirOptMeta,
+  coroPlan : @mir_coro.CoroProgramPlan,
+  fns : Array @mir.MirFn,
+  closures : Array @mir.MirClosureFn,
+  ir : String,
+  fixturePid : Int
+}
+
+fn irRegJoin : String -> String -> String
+fn irRegJoin a b =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf a
+    let _ = if @str.endsWith a "/" then () else @mutableBuffer.pushByte buf 47
+    let _ = @mutableBuffer.pushStr buf b
+    @mutableBuffer.toString buf)
+
+fn irRegFindPid : Array @types.CheckedPkg -> String -> Int -> Int
+fn irRegFindPid pkgs targetPath i =
+  if i < 0 || i >= @array.len pkgs then 0
+  else
+    let p = @array.at pkgs i
+    if p.path == targetPath then p.pkgId
+    else irRegFindPid pkgs targetPath (i + 1)
+
+fn irRegFilterFns : Array @mir.MirFn -> String -> Int -> MutableArray @mir.MirFn -> Array @mir.MirFn with { Mut }
+fn irRegFilterFns xs pfx i out =
+  if i < 0 || i >= @array.len xs then @mutableArray.toArray out
+  else
+    let f = @array.at xs i
+    let _ = if @str.contains f.symbol pfx then @mutableArray.push out f else ()
+    irRegFilterFns xs pfx (i + 1) out
+
+fn irRegFilterClos : Array @mir.MirClosureFn -> String -> Int -> MutableArray @mir.MirClosureFn -> Array @mir.MirClosureFn with { Mut }
+fn irRegFilterClos xs pfx i out =
+  if i < 0 || i >= @array.len xs then @mutableArray.toArray out
+  else
+    let c = @array.at xs i
+    let _ = if @str.contains c.symbol pfx then @mutableArray.push out c else ()
+    irRegFilterClos xs pfx (i + 1) out
+
+fn irRegCompile : String -> String -> String -> IrRegResult ! [IoError] with { Fs, Env, Mut, Async }
+fn irRegCompile modName extraPkgImports mainSrc =
+  let _ = @fs.mkdirAll "/tmp/tky-snapshot-tests"
+  let dir = @fs.mkdtemp "/tmp/tky-snapshot-tests/ir-reg-XXXXXX"
+  let res =
+    (
+      let _ = @fs.writeFile (irRegJoin dir "tky.mod") ("module \"" ++ modName ++ "\"\nversion \"0.1.0\"\n")
+      let pkgSrc =
+        if @str.len extraPkgImports == 0 then "is_main false\n"
+        else "is_main false\nimport {\n" ++ extraPkgImports ++ "\n}\n"
+      let _ = @fs.writeFile (irRegJoin dir "tky.pkg") pkgSrc
+      let _ = @fs.writeFile (irRegJoin dir "fixture.tky") mainSrc
+      let g = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverWorkspace
+      let checked = @types.checkWorkspaceWithMode g @types.ModeNormal
+      let (rawProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked @mir.ModeLibrary
+      let (prog, _) = @mir_parity.applyPostPerceusParityProg rawProg optMeta
+      let coroPlan = @mir_coro.lowerCoroPlan prog (Some checked)
+      let pid = irRegFindPid checked.packages modName 0
+      let pfx = "_p" ++ @int.toString pid ++ "_"
+      let fns = irRegFilterFns prog.functions pfx 0 (@mutableArray.new ())
+      let clos = irRegFilterClos prog.closures pfx 0 (@mutableArray.new ())
+      let arities = @mutableMap.new ()
+      let _ = collectAllAritiesL prog.functions 0 arities
+      let (exFns, exClos) = buildCoroExcludedMapsL true coroPlan
+      let abiAn = @mir_parity.analyzeMirUnitAbiExcluding prog.functions prog.closures prog.exports prog.entryFn optMeta.fastFns false exFns exClos
+      let scope = @codegen_llvm_rt.makeSingleLlvmLinkScopeL prog.exports prog.entryFn
+      let opts = @codegen_llvm_rt.LlvmEmitOpts { release = true, optSize = false, sharedHelpers = false, triple = "x86_64-unknown-linux-gnu" }
+      let ir = generatePkgUnitLlvmWithAllForeigns fns clos prog.foreignDecls prog.wasmForeignDecls prog.tsForeignDecls prog.swiftForeignDecls prog.kotlinForeignDecls "" optMeta.fastFns arities abiAn.fnAbis abiAn.closureAbis false optMeta.escapeFns true coroPlan scope opts
+      IrRegResult { prog = prog, meta = optMeta, coroPlan = coroPlan, fns = fns, closures = clos, ir = ir, fixturePid = pid }
+    )
+  let _ = @fs.removeAll dir |> catch | IoError { message = _ } -> ()
+  res
+
+-- ---- Metrics Counting ----
+
+fn irRegCountStmt : @mir.MirStmt -> Int
+fn irRegCountStmt s =
+  match s with
+    | @mir.MIf _ tb eb _ _ _ -> 1 + irRegCountStmts tb 0 + irRegCountStmts eb 0
+    | @mir.MMatch _ arms _ -> 1 + irRegCountMatchArms arms 0
+    | @mir.MCatch tb _ _ arms _ -> 1 + irRegCountStmts tb 0 + irRegCountCatchArms arms 0
+    | @mir.MWithLayerEnv _ _ _ body -> 1 + irRegCountStmts body 0
+    | @mir.MStripMinedLoop _ _ _ _ _ body -> 1 + irRegCountStmts body 0
+    | _ -> 1
+
+fn irRegCountStmts : Array @mir.MirStmt -> Int -> Int
+fn irRegCountStmts xs i =
+  if i < 0 || i >= @array.len xs then 0
+  else irRegCountStmt (@array.at xs i) + irRegCountStmts xs (i + 1)
+
+fn irRegCountMatchArms : Array @mir.MirMatchArm -> Int -> Int
+fn irRegCountMatchArms xs i =
+  if i < 0 || i >= @array.len xs then 0
+  else irRegCountStmts (@array.at xs i).body 0 + irRegCountMatchArms xs (i + 1)
+
+fn irRegCountCatchArms : Array @mir.MirCatchArm -> Int -> Int
+fn irRegCountCatchArms xs i =
+  if i < 0 || i >= @array.len xs then 0
+  else irRegCountStmts (@array.at xs i).body 0 + irRegCountCatchArms xs (i + 1)
+
+fn irRegCountFnStmts : Array @mir.MirFn -> Int -> Int
+fn irRegCountFnStmts fns i =
+  if i < 0 || i >= @array.len fns then 0
+  else irRegCountStmts (@array.at fns i).body 0 + irRegCountFnStmts fns (i + 1)
+
+fn irRegCountSubstr : String -> String -> Int
+fn irRegCountSubstr hay needle =
+  let parts = @str.split hay needle
+  let n = @array.len parts
+  if n > 0 then n - 1 else 0
+
+fn irRegCountDefSubstrLoop : Array String -> String -> Int -> Int
+fn irRegCountDefSubstrLoop lines needle i =
+  if i < 0 || i >= @array.len lines then 0
+  else
+    let line = @array.at lines i
+    let inc = if @str.startsWith line "define " && @str.contains line needle then 1 else 0
+    inc + irRegCountDefSubstrLoop lines needle (i + 1)
+
+fn irRegCountDefSubstr : String -> String -> Int
+fn irRegCountDefSubstr ir needle =
+  irRegCountDefSubstrLoop (@str.split ir "\n") needle 0
+
+fn irRegCountFastFns : Array @mir.MirFn -> MutableMap String @mir.MirFnFastMeta -> Int -> Int with { Mut }
+fn irRegCountFastFns fns fastMap i =
+  if i < 0 || i >= @array.len fns then 0
+  else
+    let inc = if @mutableMap.has fastMap (@array.at fns i).symbol then 1 else 0
+    inc + irRegCountFastFns fns fastMap (i + 1)
+
+fn irRegCountCanSuspend : Array @mir.MirFn -> MutableMap String Int -> Int -> Int with { Mut }
+fn irRegCountCanSuspend fns csMap i =
+  if i < 0 || i >= @array.len fns then 0
+  else
+    let inc = if @mutableMap.has csMap (@array.at fns i).symbol then 1 else 0
+    inc + irRegCountCanSuspend fns csMap (i + 1)
+
+fn irRegCountCoro : Array @mir.MirFn -> @mir_coro.CoroProgramPlan -> Int -> (Int, Int) with { Mut }
+fn irRegCountCoro fns plan i =
+  if i < 0 || i >= @array.len fns then (0, 0)
+  else
+    let sym = (@array.at fns i).symbol
+    let (restF, restS) = irRegCountCoro fns plan (i + 1)
+    if @mutableMap.has plan.coroFns sym then
+      let dummy = @mir_coro.CoroFn {
+        symbol = "", isClosure = false, captureCount = 0, paramCount = 0, localsCount = 0,
+        frameSlots = [], frameSlotCount = 0, frameSlotLocals = [], paramSlots = [], captureSlots = [],
+        envSlots = [], simdLocalTys = [], states = [], entryState = 0
+      }
+      let cf = @mutableMap.getOr plan.coroFns sym dummy
+      (restF + 1, restS + @array.len cf.states)
+    else (restF, restS)
+
+fn irRegCollectMetrics : IrRegResult -> Array (String, Int) with { Mut }
+fn irRegCollectMetrics r =
+  let (coroFns, coroStates) = irRegCountCoro r.fns r.coroPlan 0
+  let lines = @array.len (@str.split r.ir "\n")
+  let invMut = irRegCountSubstr r.ir ", !invariant.load !0"
+  [
+    ("mir_fns", @array.len r.fns),
+    ("mir_stmts", irRegCountFnStmts r.fns 0),
+    ("mir_fast_fns", irRegCountFastFns r.fns r.meta.fastFns 0),
+    ("coro_can_suspend_fns", irRegCountCanSuspend r.fns r.coroPlan.analysis.canSuspendFns 0),
+    ("coro_fns", coroFns),
+    ("coro_total_states", coroStates),
+    ("ir_bytes", @str.len r.ir),
+    ("ir_lines", lines),
+    ("ir_def_fast", irRegCountDefSubstr r.ir ".fast("),
+    ("ir_def_coro_create", irRegCountDefSubstr r.ir ".coro_create("),
+    ("ir_def_coro_resume", irRegCountDefSubstr r.ir ".coro_resume("),
+    ("ir_call_retain", irRegCountSubstr r.ir "@__tky_retain("),
+    ("ir_call_release", irRegCountSubstr r.ir "@__tky_release("),
+    ("ir_call_drop_slow", irRegCountSubstr r.ir "@tky_obj_drop_slow("),
+    ("ir_alloca", irRegCountSubstr r.ir " = alloca "),
+    ("ir_load_atomic", irRegCountSubstr r.ir "load atomic "),
+    ("ir_llvm_trap", irRegCountSubstr r.ir "@llvm.trap("),
+    ("ir_switch", irRegCountSubstr r.ir "switch "),
+    ("ir_invariant_load_mut", invMut)
+  ]
+
+fn irRegMetricVal : Array (String, Int) -> String -> Int
+fn irRegMetricVal ms key = irRegMetricValLoop ms key 0
+
+fn irRegMetricValLoop : Array (String, Int) -> String -> Int -> Int
+fn irRegMetricValLoop ms key i =
+  if i < 0 || i >= @array.len ms then -1
+  else
+    let (k, v) = @array.at ms i
+    if k == key then v else irRegMetricValLoop ms key (i + 1)
+
+-- ---- Deterministic LLVM IR Function Extractor & Normalizer ----
+
+fn irRegFindDefineLine : Array String -> String -> Int -> Int
+fn irRegFindDefineLine lines symNeedle i =
+  if i < 0 || i >= @array.len lines then -1
+  else
+    let line = @array.at lines i
+    if @str.startsWith line "define " && @str.contains line symNeedle then i
+    else irRegFindDefineLine lines symNeedle (i + 1)
+
+fn irRegCollectFnLines : Array String -> Int -> MutableArray String -> Array String with { Mut }
+fn irRegCollectFnLines lines i out =
+  if i < 0 || i >= @array.len lines then @mutableArray.toArray out
+  else
+    let line = @array.at lines i
+    let _ = @mutableArray.push out line
+    if line == "}" then @mutableArray.toArray out
+    else irRegCollectFnLines lines (i + 1) out
+
+fn irRegIsIdentByte : Int -> Bool
+fn irRegIsIdentByte b =
+  (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 46
+
+fn irRegScanIdentEnd : String -> Int -> Int -> Int
+fn irRegScanIdentEnd s i n =
+  if i >= n then n
+  else if irRegIsIdentByte (@str.byteAtOr s i (-1)) then irRegScanIdentEnd s (i + 1) n
+  else i
+
+fn irRegAllDigits : String -> Int -> Int -> Bool
+fn irRegAllDigits s i n =
+  if i >= n then n > 0
+  else
+    let b = @str.byteAtOr s i (-1)
+    b >= 48 && b <= 57 && irRegAllDigits s (i + 1) n
+
+fn irRegIsPreserveLocal : String -> Bool
+fn irRegIsPreserveLocal name =
+  name == "ctx" || name == "env" || name == "out" || @str.startsWith name "arg_"
+
+fn irRegIsTempSsa : String -> Bool
+fn irRegIsTempSsa name =
+  if irRegIsPreserveLocal name then false
+  else if irRegAllDigits name 0 (@str.len name) then true
+  else if @str.startsWith name "t" && irRegAllDigits name 1 (@str.len name) then true
+  else if @str.startsWith name "r" && irRegAllDigits name 1 (@str.len name) then true
+  else if @str.startsWith name "tmp" && irRegAllDigits name 3 (@str.len name) then true
+  else if @str.startsWith name "v" && irRegAllDigits name 1 (@str.len name) then true
+  else false
+
+fn irRegLabelDefName : String -> Option String
+fn irRegLabelDefName line =
+  let n = @str.len line
+  if n < 2 || @str.startsWith line " " || @str.startsWith line ";" || @str.startsWith line "define " || @str.startsWith line "}" then None
+  else
+    let endIdx = irRegScanIdentEnd line 0 n
+    if endIdx > 0 && endIdx < n && @str.byteAtOr line endIdx (-1) == 58 then
+      Some (@str.sliceClamped line 0 endIdx)
+    else None
+
+fn irRegIndexLabels : Array String -> Int -> MutableMap String String -> Ref -> Unit with { Mut }
+fn irRegIndexLabels lines i lblMap nextLbl =
+  if i < 0 || i >= @array.len lines then ()
+  else
+    let _ =
+      match irRegLabelDefName (@array.at lines i) with
+        | Some raw ->
+          if not (@mutableMap.has lblMap raw) then
+            let idx = @ref.get nextLbl
+            let _ = @ref.set nextLbl (idx + 1)
+            @mutableMap.set lblMap raw ("L" ++ @int.toString idx)
+          else ()
+        | None -> ()
+    irRegIndexLabels lines (i + 1) lblMap nextLbl
+
+fn irRegNormSsaLine : String -> MutableMap String String -> MutableMap String String -> Ref -> String with { Mut }
+fn irRegNormSsaLine line lblMap ssaMap nextSsa =
+  let buf = @mutableBuffer.new ()
+  let _ =
+    match irRegLabelDefName line with
+      | Some raw ->
+        let mapped = @mutableMap.getOr lblMap raw raw
+        let _ = @mutableBuffer.pushStr buf (mapped ++ ":")
+        irRegNormTokens line (@str.len raw + 1) (@str.len line) lblMap ssaMap nextSsa buf
+      | None ->
+        irRegNormTokens line 0 (@str.len line) lblMap ssaMap nextSsa buf
+  @mutableBuffer.toString buf
+
+fn irRegNormTokens : String -> Int -> Int -> MutableMap String String -> MutableMap String String -> Ref -> MutableBuffer -> Unit with { Mut }
+fn irRegNormTokens line i n lblMap ssaMap nextSsa buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr line i (-1)
+    if b == 37 then
+      let endIdx = irRegScanIdentEnd line (i + 1) n
+      let name = @str.sliceClamped line (i + 1) endIdx
+      let repl =
+        if @mutableMap.has lblMap name then
+          "%" ++ @mutableMap.getOr lblMap name name
+        else if irRegIsTempSsa name then
+          if @mutableMap.has ssaMap name then
+            @mutableMap.getOr ssaMap name ("%" ++ name)
+          else
+            let idx = @ref.get nextSsa
+            let _ = @ref.set nextSsa (idx + 1)
+            let tok = "%v" ++ @int.toString idx
+            let _ = @mutableMap.set ssaMap name tok
+            tok
+        else "%" ++ name
+      let _ = @mutableBuffer.pushStr buf repl
+      irRegNormTokens line endIdx n lblMap ssaMap nextSsa buf
+    else if b == 64 then
+      let endIdx = irRegScanIdentEnd line (i + 1) n
+      let sym = @str.sliceClamped line (i + 1) endIdx
+      let repl =
+        if @str.startsWith sym "tky_fn_p" then
+          let parts = @str.split sym "_"
+          let nparts = @array.len parts
+          if nparts >= 4 then
+            "@fn_" ++ irRegJoinTail parts 3 nparts
+          else "@" ++ sym
+        else "@" ++ sym
+      let _ = @mutableBuffer.pushStr buf repl
+      irRegNormTokens line endIdx n lblMap ssaMap nextSsa buf
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      irRegNormTokens line (i + 1) n lblMap ssaMap nextSsa buf
+
+fn irRegJoinTail : Array String -> Int -> Int -> String
+fn irRegJoinTail parts i n =
+  if i < 0 || i >= n || i >= @array.len parts then ""
+  else if i + 1 >= n then @array.at parts i
+  else @array.at parts i ++ "_" ++ irRegJoinTail parts (i + 1) n
+
+fn irRegExtractRawFn : String -> String -> String with { Mut }
+fn irRegExtractRawFn ir fnNeedle =
+  let lines = @str.split ir "\n"
+  let start = irRegFindDefineLine lines fnNeedle 0
+  if start < 0 then ""
+  else
+    let fnLines = irRegCollectFnLines lines start (@mutableArray.new ())
+    let out = @mutableBuffer.new ()
+    let _ = irRegRawLinesLoop fnLines 0 out
+    @mutableBuffer.toString out
+
+fn irRegRawLinesLoop : Array String -> Int -> MutableBuffer -> Unit with { Mut }
+fn irRegRawLinesLoop fnLines i out =
+  if i < 0 || i >= @array.len fnLines then ()
+  else
+    let _ = @mutableBuffer.pushStr out (@array.at fnLines i)
+    let _ = @mutableBuffer.pushByte out 10
+    irRegRawLinesLoop fnLines (i + 1) out
+
+fn irRegExtractNormalizedFn : String -> String -> String with { Mut }
+fn irRegExtractNormalizedFn ir fnNeedle =
+  let lines = @str.split ir "\n"
+  let start = irRegFindDefineLine lines fnNeedle 0
+  if start < 0 then ""
+  else
+    let fnLines = irRegCollectFnLines lines start (@mutableArray.new ())
+    let lblMap = @mutableMap.new ()
+    let nextLbl = @ref.new 0
+    let _ = irRegIndexLabels fnLines 0 lblMap nextLbl
+    let ssaMap = @mutableMap.new ()
+    let nextSsa = @ref.new 0
+    let out = @mutableBuffer.new ()
+    let _ = irRegNormLinesLoop fnLines 0 lblMap ssaMap nextSsa out
+    @mutableBuffer.toString out
+
+fn irRegNormLinesLoop : Array String -> Int -> MutableMap String String -> MutableMap String String -> Ref -> MutableBuffer -> Unit with { Mut }
+fn irRegNormLinesLoop fnLines i lblMap ssaMap nextSsa out =
+  if i < 0 || i >= @array.len fnLines then ()
+  else
+    let _ = @mutableBuffer.pushStr out (irRegNormSsaLine (@array.at fnLines i) lblMap ssaMap nextSsa)
+    let _ = @mutableBuffer.pushByte out 10
+    irRegNormLinesLoop fnLines (i + 1) lblMap ssaMap nextSsa out
+
+fn irRegSnapPkg : Unit -> String
+fn irRegSnapPkg () = "tsukuyomi/compiler/codegen_llvm"
+
+fn irRegHasSymContaining : MutableMap String Int -> String -> Bool with { Mut }
+fn irRegHasSymContaining m needle =
+  let ks = @mutableMap.keys m
+  irRegHasKeySubstr ks needle 0
+
+fn irRegHasKeySubstr : Array String -> String -> Int -> Bool
+fn irRegHasKeySubstr ks needle i =
+  if i < 0 || i >= @array.len ks then false
+  else if @str.contains (@array.at ks i) needle then true
+  else irRegHasKeySubstr ks needle (i + 1)
+
+fn irRegAssertSnap : String -> String -> Unit with { Fs, Proc, Env, Mut, Test }
+fn irRegAssertSnap name actual =
+  (@expect.matchPkgSnapshot (irRegSnapPkg ()) name actual)
+    |> catch | @expect.AssertionError { message } -> @test.fail message
+
+fn irRegAssertRatchet : String -> Array (String, Int) -> Array @expect.MetricRatchet -> Unit with { Fs, Proc, Env, Mut, Test }
+fn irRegAssertRatchet name metrics ratchets =
+  (@expect.matchPkgMetricsRatchet (irRegSnapPkg ()) name metrics ratchets)
+    |> catch | @expect.AssertionError { message } -> @test.fail message
+
+-- ---- Representative Pre-Benchmark Regression Suites ----
+
+test "IR metrics and normalized snapshot: narrow numeric and flat array loop" =
+  let src =
+    "pub fn sumRange : Int -> Int -> Int\n" ++
+    "pub fn sumRange i acc =\n" ++
+    "  if i <= 0 then acc else sumRange (i - 1) (acc + i)\n" ++
+    "pub fn fillU8 : MutableArray U8 -> Int -> Int -> Unit with { Mut }\n" ++
+    "pub fn fillU8 arr i n =\n" ++
+    "  if i < 0 || i >= n || i >= @mutableArray.len arr then ()\n" ++
+    "  else\n" ++
+    "    let _ = @mutableArray.setAt arr i (0 : U8)\n" ++
+    "    fillU8 arr (i + 1) n\n"
+  let r = irRegCompile "reg_narrow" "" src |> catch | IoError { message } -> @test.fail message
+  let ms = irRegCollectMetrics r
+  let _ = @test.assertEq (irRegMetricVal ms "coro_can_suspend_fns") 0
+  let _ = @test.assertEq (irRegMetricVal ms "coro_fns") 0
+  let _ = @test.assertEq (irRegMetricVal ms "coro_total_states") 0
+  let _ = @test.assertEq (irRegMetricVal ms "ir_def_coro_create") 0
+  let _ = @test.assertEq (irRegMetricVal ms "ir_def_coro_resume") 0
+  let _ = @test.assertEq (irRegMetricVal ms "ir_load_atomic") 0
+  let _ = @test.assertEq (irRegMetricVal ms "ir_invariant_load_mut") 0
+  let _ = @test.assertTrue (irRegMetricVal ms "mir_fast_fns" >= 2)
+  let _ = @test.assertTrue (irRegMetricVal ms "ir_def_fast" >= 2)
+  let _ = irRegAssertRatchet "metrics_narrow_array_loop" ms [
+    @expect.ratchet "coro_can_suspend_fns" 0 (Some 0),
+    @expect.ratchet "coro_fns" 0 (Some 0),
+    @expect.ratchet "ir_invariant_load_mut" 0 (Some 0),
+    @expect.ratchet "ir_bytes" 0 (Some 12000)
+  ]
+  let snapIr = irRegExtractNormalizedFn r.ir "_sumRange.fast("
+  let _ = @test.assertTrue (@str.len snapIr > 0)
+  irRegAssertSnap "ir_narrow_sum_fast" snapIr
+
+test "IR metrics and normalized snapshot: monomorphized generic and small ADT" =
+  let src =
+    "pub(all) type Shape = Circle Int | Rect Int Int | Empty\n" ++
+    "fn idVal : a -> a\n" ++
+    "fn idVal x = x\n" ++
+    "pub fn shapeArea : Shape -> Int\n" ++
+    "pub fn shapeArea s =\n" ++
+    "  match idVal s with\n" ++
+    "    | Circle r -> r * r\n" ++
+    "    | Rect w h -> w * h\n" ++
+    "    | Empty -> 0\n"
+  let r = irRegCompile "reg_adt" "" src |> catch | IoError { message } -> @test.fail message
+  let ms = irRegCollectMetrics r
+  let _ = @test.assertEq (irRegMetricVal ms "coro_can_suspend_fns") 0
+  let _ = @test.assertEq (irRegMetricVal ms "coro_fns") 0
+  let _ = @test.assertEq (irRegMetricVal ms "ir_invariant_load_mut") 0
+  let _ = @test.assertTrue (irRegMetricVal ms "mir_fast_fns" >= 1)
+  let _ = irRegAssertRatchet "metrics_mono_generic_small_adt" ms [
+    @expect.ratchet "coro_can_suspend_fns" 0 (Some 0),
+    @expect.ratchet "coro_fns" 0 (Some 0),
+    @expect.ratchet "ir_invariant_load_mut" 0 (Some 0),
+    @expect.ratchet "ir_bytes" 0 (Some 16000)
+  ]
+  let snapIr = irRegExtractNormalizedFn r.ir "_shapeArea.fast("
+  let _ = @test.assertTrue (@str.len snapIr > 0)
+  irRegAssertSnap "ir_small_adt_fast" snapIr
+
+test "IR metrics and non-infection check: non-suspending Mut and unknown closure alongside Async" =
+  let src =
+    "pub fn mutKnownClosureLoop : Array Int -> Ref -> Array Int with { Mut }\n" ++
+    "pub fn mutKnownClosureLoop xs counter =\n" ++
+    "  let _ = @ref.inc counter\n" ++
+    "  @array.map (\\x -> x + 1) xs\n" ++
+    "pub fn mutUnknownClosure : (Int -> Int with { Mut }) -> Int -> Int with { Mut }\n" ++
+    "pub fn mutUnknownClosure f x = f x\n" ++
+    "pub fn pureUnknownMap : (Int -> Int) -> Array Int -> Array Int\n" ++
+    "pub fn pureUnknownMap f xs = @array.map f xs\n" ++
+    "pub fn asyncYieldClosure : Unit -> Unit with { Async }\n" ++
+    "pub fn asyncYieldClosure () =\n" ++
+    "  let c = \\_ -> @fiber.yieldNow ()\n" ++
+    "  c ()\n"
+  let r = irRegCompile "reg_mixed" "" src |> catch | IoError { message } -> @test.fail message
+  let cs = r.coroPlan.analysis.canSuspendFns
+  let cf = r.coroPlan.coroFns
+  -- Known pure closure in non-suspending Mut function must never be infected.
+  let _ = @test.assertTrue (not (irRegHasSymContaining cs "_mutKnownClosureLoop"))
+  let _ = @test.assertTrue (not (@mutableMap.has cf ("tky_fn_p" ++ @int.toString r.fixturePid ++ "_mutKnownClosureLoop")))
+  -- Async closure path must suspend.
+  let _ = @test.assertTrue (irRegHasSymContaining cs "_asyncYieldClosure")
+  let _ = @test.assertTrue (@mutableMap.has cf ("tky_fn_p" ++ @int.toString r.fixturePid ++ "_asyncYieldClosure"))
+  -- On the post-mir_coro-fix base (coro_analyze.tky effect-row filtering),
+  -- unknown-closure infection on non-suspending callers must remain strictly 0.
+  let expectedPreFixUnknownClosureInfection = 0
+  let unkInfected =
+    (if irRegHasSymContaining cs "_mutUnknownClosure" then 1 else 0)
+      + (if irRegHasSymContaining cs "_pureUnknownMap" then 1 else 0)
+  let _ = @test.assertEq unkInfected expectedPreFixUnknownClosureInfection
+  let ms = irRegCollectMetrics r
+  let _ = @test.assertEq (irRegMetricVal ms "ir_invariant_load_mut") 0
+  let _ = irRegAssertRatchet "metrics_mixed_mut_closure_async" ms [
+    @expect.ratchet "ir_invariant_load_mut" 0 (Some 0),
+    @expect.ratchet "ir_bytes" 0 (Some 60000)
+  ]
+  -- Standalone minimal with { Mut } hot kernel snapshot proves zero coro/trap/retain bloat.
+  let mutSrc =
+    "pub fn bumpCounter : Ref -> Int -> Int with { Mut }\n" ++
+    "pub fn bumpCounter r n =\n" ++
+    "  if n <= 0 then @ref.get r\n" ++
+    "  else\n" ++
+    "    let _ = @ref.inc r\n" ++
+    "    bumpCounter r (n - 1)\n"
+  let rm = irRegCompile "reg_mut_kernel" "" mutSrc |> catch | IoError { message } -> @test.fail message
+  let mutSnap = irRegExtractNormalizedFn rm.ir "_bumpCounter.fast("
+  let _ = @test.assertTrue (@str.len mutSnap > 0)
+  let _ = @test.assertEq (irRegCountSubstr rm.ir ", !invariant.load !0") 0
+  irRegAssertSnap "ir_mut_kernel_fast" mutSnap
+
+test "IR metrics: legitimate suspend paths lower to coroutines while pure sibling stays fast" =
+  let src =
+    "pub capability Work { run : Int -> Int ! Never }\n" ++
+    "pub layer YieldWorkLayer : Work with { Async } = {\n" ++
+    "  run = \\x -> (\n" ++
+    "    let _ = @fiber.yieldNow ()\n" ++
+    "    x + 1\n" ++
+    "  )\n" ++
+    "}\n" ++
+    "pub fn pureLeafAdd : Int -> Int -> Int\n" ++
+    "pub fn pureLeafAdd a b = a + b\n" ++
+    "pub fn directYieldLeaf : Unit -> Unit with { Async }\n" ++
+    "pub fn directYieldLeaf () = @fiber.yieldNow ()\n" ++
+    "pub fn directYieldCaller : Unit -> Unit with { Async }\n" ++
+    "pub fn directYieldCaller () = directYieldLeaf ()\n" ++
+    "pub fn withSuspendingLayer : Int -> Int with { Async }\n" ++
+    "pub fn withSuspendingLayer x = (Work.run x) |> Effect.provide YieldWorkLayer\n" ++
+    "pub fn parallelMapCaller : Array Int -> Array Int with { Async }\n" ++
+    "pub fn parallelMapCaller xs = @array.parallelMap (\\x -> x + 1) xs\n"
+  let r = irRegCompile "reg_suspend" "" src |> catch | IoError { message } -> @test.fail message
+  let cs = r.coroPlan.analysis.canSuspendFns
+  let cf = r.coroPlan.coroFns
+  let _ = @test.assertTrue (not (irRegHasSymContaining cs "_pureLeafAdd"))
+  let _ = @test.assertTrue (not (@mutableMap.has cf ("tky_fn_p" ++ @int.toString r.fixturePid ++ "_pureLeafAdd")))
+  let _ = @test.assertTrue (irRegHasSymContaining cs "_directYieldLeaf")
+  let _ = @test.assertTrue (irRegHasSymContaining cs "_directYieldCaller")
+  let _ = @test.assertTrue (irRegHasSymContaining cs "_withSuspendingLayer")
+  let _ = @test.assertTrue (irRegHasSymContaining cs "_parallelMapCaller")
+  let ms = irRegCollectMetrics r
+  let _ = @test.assertTrue (irRegMetricVal ms "coro_fns" >= 4)
+  let _ = @test.assertTrue (irRegMetricVal ms "coro_total_states" > 0)
+  let _ = @test.assertTrue (irRegMetricVal ms "ir_def_coro_create" > 0)
+  let _ = @test.assertTrue (irRegMetricVal ms "ir_def_coro_resume" > 0)
+  let _ = @test.assertTrue (irRegMetricVal ms "ir_load_atomic" > 0)
+  let _ = @test.assertEq (irRegMetricVal ms "ir_invariant_load_mut") 0
+  let _ = @test.assertTrue (irRegMetricVal ms "ir_def_fast" >= 1)
+  irRegAssertRatchet "metrics_legit_suspend_paths" ms [
+    @expect.ratchet "ir_invariant_load_mut" 0 (Some 0),
+    @expect.ratchet "ir_bytes" 0 (Some 85000)
+  ]
+
+test "IR metrics and normalized snapshot: musttail tail recursion and return-register budget" =
+  let src =
+    "pub(all) record Acc3 { a : Int, b : Int, c : Int }\n" ++
+    "pub(all) record Acc5 { a : Int, b : Int, c : Int, d : Int, e : Int }\n" ++
+    "pub fn tailScalar : Int -> Int -> Int\n" ++
+    "pub fn tailScalar n acc = if n <= 0 then acc else tailScalar (n - 1) (acc + n)\n" ++
+    "pub fn tailAcc3 : Int -> Acc3 -> Acc3\n" ++
+    "pub fn tailAcc3 n acc = if n <= 0 then acc else tailAcc3 (n - 1) (Acc3 { a = acc.a + 1, b = acc.b + 2, c = acc.c + 3 })\n" ++
+    "pub fn tailAcc3A : Int -> Acc3 -> Acc3\n" ++
+    "pub fn tailAcc3B : Int -> Acc3 -> Acc3\n" ++
+    "pub fn tailAcc3A n acc = if n <= 0 then acc else tailAcc3B (n - 1) (Acc3 { a = acc.a + 1, b = acc.b + 2, c = acc.c + 3 })\n" ++
+    "pub fn tailAcc3B n acc = if n <= 0 then acc else tailAcc3A (n - 1) (Acc3 { a = acc.a + 2, b = acc.b + 1, c = acc.c + 3 })\n" ++
+    "pub fn tailAcc5A : Int -> Acc5 -> Acc5\n" ++
+    "pub fn tailAcc5B : Int -> Acc5 -> Acc5\n" ++
+    "pub fn tailAcc5A n acc = if n <= 0 then acc else tailAcc5B (n - 1) (Acc5 { a = acc.a + 1, b = acc.b + 2, c = acc.c + 3, d = acc.d + 4, e = acc.e + 5 })\n" ++
+    "pub fn tailAcc5B n acc = if n <= 0 then acc else tailAcc5A (n - 1) (Acc5 { a = acc.a + 2, b = acc.b + 1, c = acc.c + 3, d = acc.d + 4, e = acc.e + 5 })\n"
+  let r = irRegCompile "reg_musttail" "" src |> catch | IoError { message } -> @test.fail message
+  let ms = irRegCollectMetrics r
+  let _ = @test.assertEq (irRegMetricVal ms "coro_can_suspend_fns") 0
+  let _ = @test.assertEq (irRegMetricVal ms "coro_fns") 0
+  let _ = @test.assertEq (irRegMetricVal ms "ir_invariant_load_mut") 0
+  let selfAcc3Raw = irRegExtractRawFn r.ir "_tailAcc3.fast("
+  let acc3Body = irRegExtractNormalizedFn r.ir "_tailAcc3A.fast("
+  let acc5Body = irRegExtractNormalizedFn r.ir "_tailAcc5A.fast("
+  let _ = @test.assertTrue (@str.contains selfAcc3Raw "tky_tail_loop:")
+  let _ = @test.assertTrue (not (@str.contains selfAcc3Raw "call fastcc"))
+  let _ = @test.assertTrue (@str.contains acc3Body "musttail call fastcc")
+  let _ = @test.assertTrue (not (@str.contains acc5Body "musttail call fastcc"))
+  let _ = @test.assertTrue (@str.contains acc5Body "tail call fastcc")
+  let _ = irRegAssertRatchet "metrics_musttail_tail_rec" ms [
+    @expect.ratchet "coro_can_suspend_fns" 0 (Some 0),
+    @expect.ratchet "coro_fns" 0 (Some 0),
+    @expect.ratchet "ir_invariant_load_mut" 0 (Some 0),
+    @expect.ratchet "ir_bytes" 0 (Some 40000)
+  ]
+  irRegAssertSnap "ir_musttail_acc3_fast" acc3Body
+
+test "generated helpers module omits , !invariant.load !0 across all 4 ABIs" =
+  let triples = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "arm64-apple-macosx14.0.0", "wasm32-unknown-unknown"]
+  let _ = @array.map (\tr ->
+    let h = generateLlvmHelpersModule tr true false
+    @test.assertEq (irRegCountSubstr h ", !invariant.load !0") 0) triples
+  ()

@@ -1,0 +1,190 @@
+-- E2E test for tky test external Git snapshot store lifecycle against a local bare repository.
+
+fn seJoin : String -> String -> String
+fn seJoin a b =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf a
+    let _ = if @str.endsWith a "/" then () else @mutableBuffer.pushByte buf 47
+    let _ = @mutableBuffer.pushStr buf b
+    @mutableBuffer.toString buf)
+
+fn seGit : Array String -> (Int, String, String) ! [IoError] with { Proc }
+fn seGit args = @proc.capture "git" args
+
+fn seGitOk : Array String -> String ! [IoError] with { Proc, Test }
+fn seGitOk args =
+  let (rc, out, err) = seGit args
+  let _ = @test.assertEq rc 0
+  let _ = if rc != 0 then @test.fail ("git failed: " ++ err ++ out) else ()
+  @str.trim out
+
+fn seRunTky : String -> Array String -> (Int, String, String) ! [IoError] with { Env, Proc }
+fn seRunTky cacheDir args =
+  let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+  let shArgs = @mut.withLocalMut (\() ->
+    let xs = @mutableArray.fromArray ["-c", "cdir=\"$1\"; bin=\"$2\"; shift 2; TKY_CACHE_DIR=\"$cdir\" TKY_RT_STATS=1 exec \"$bin\" \"$@\"", "_", cacheDir, bin]
+    let _ = sePushAll xs args 0
+    @mutableArray.toArray xs)
+  @proc.capture "/bin/sh" shArgs
+
+fn sePushAll : MutableArray String -> Array String -> Int -> Unit with { Mut }
+fn sePushAll dst src i =
+  if i < 0 || i >= @array.len src then ()
+  else
+    let _ = @mutableArray.push dst (@array.at src i)
+    sePushAll dst src (i + 1)
+
+test "tky test external git snapshot store supports upload, ancestor fallback, diff error, and re-upload" =
+  let ok =
+    (
+      let _ = @fs.mkdirAll "/tmp/tky-snapshot-tests"
+      let root = @fs.mkdtemp "/tmp/tky-snapshot-tests/e2e-XXXXXX"
+      let bareDir = seJoin root "store.git"
+      let srcDir = seJoin root "src"
+      let cache1 = seJoin root "cache1"
+      let cache2 = seJoin root "cache2"
+      let cache3 = seJoin root "cache3"
+      let _ = @fs.mkdirAll bareDir
+      let _ = @fs.mkdirAll srcDir
+      let _ = @fs.mkdirAll cache1
+      let _ = @fs.mkdirAll cache2
+      let _ = @fs.mkdirAll cache3
+      let _ = seGitOk ["init", "--bare", bareDir]
+      let _ = seGitOk ["-C", srcDir, "init"]
+      let _ = seGitOk ["-C", srcDir, "config", "commit.gpgsign", "false"]
+      let _ = seGitOk ["-C", srcDir, "config", "user.name", "Snapshot E2E"]
+      let _ = seGitOk ["-C", srcDir, "config", "user.email", "e2e@tsukuyomi.local"]
+      let _ = @fs.writeFile (seJoin srcDir "tky.mod") "module \"snap_demo\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (seJoin srcDir "tky.pkg") (
+        "is_main false\n" ++
+        "import {\n  \"std/expect\"\n}\n" ++
+        "snapshots {\n" ++
+        "  store = \"git\"\n" ++
+        "  repo = \"" ++ bareDir ++ "\"\n" ++
+        "  branch = \"snapshots\"\n" ++
+        "  prefix = \"suite\"\n" ++
+        "}\n"
+      )
+      let _ = @fs.writeFile (seJoin srcDir "greet.tky") "pub fn renderGreeting : Unit -> String\npub fn renderGreeting () = \"hello-v1\\n\"\n"
+      let _ = @fs.writeFile (seJoin srcDir "greet_wbtest.tky") (
+        "test \"greeting snapshot\" =\n" ++
+        "  (@expect.matchTextSnapshot \"greeting\" (renderGreeting ()))\n" ++
+        "    |> catch | @expect.AssertionError { message } -> @test.fail message\n" ++
+        "test \"stats ratchet\" =\n" ++
+        "  (@expect.matchMetricsRatchet \"stats\" [(\"size\", 100), (\"traps\", 0)] [@expect.ratchet \"size\" 0 (Some 120)])\n" ++
+        "    |> catch | @expect.AssertionError { message } -> @test.fail message\n"
+      )
+      let _ = seGitOk ["-C", srcDir, "add", "."]
+      let _ = seGitOk ["-C", srcDir, "commit", "-m", "initial"]
+      let sha1 = seGitOk ["-C", srcDir, "rev-parse", "HEAD"]
+
+      -- 1. Plain tky test fails without baseline and never pushes.
+      let (rc1, out1, err1) = seRunTky cache1 ["test", srcDir]
+      let _ = @test.assertTrue (rc1 != 0)
+      let _ = @test.assertTrue (@str.contains (out1 ++ err1) "no baseline")
+      let refs1 = seGitOk ["ls-remote", bareDir]
+      let _ = @test.assertEq refs1 ""
+
+      -- 2. tky test -u writes local cache only and still never pushes.
+      let (rc2, out2, err2) = seRunTky cache1 ["test", "-u", srcDir]
+      let _ = if rc2 != 0 then @test.fail ("step 2 failed: " ++ out2 ++ err2) else ()
+      let _ = @test.assertEq rc2 0
+      let refs2 = seGitOk ["ls-remote", bareDir]
+      let _ = @test.assertEq refs2 ""
+
+      -- 3. tky test -u --snapshot-upload commits and pushes sha1 baseline to bare repo.
+      let (rc3, out3, err3) = seRunTky cache1 ["test", "-u", "--snapshot-upload", srcDir]
+      let _ = if rc3 != 0 then @test.fail ("step 3 failed: " ++ out3 ++ err3) else ()
+      let _ = @test.assertEq rc3 0
+      let refs3 = seGitOk ["ls-remote", "--heads", bareDir, "snapshots"]
+      let _ = @test.assertTrue (@str.contains refs3 "refs/heads/snapshots")
+      let snapRel1 = "suite/commits/" ++ sha1 ++ "/snap_demo/greeting.snap"
+      let pushedSnap1 = seGitOk ["--git-dir=" ++ bareDir, "show", "snapshots:" ++ snapRel1]
+      let _ = @test.assertEq pushedSnap1 "hello-v1"
+      let pushedIdx1 = seGitOk ["--git-dir=" ++ bareDir, "show", "snapshots:suite/latest.json"]
+      let _ = @test.assertTrue (@str.contains pushedIdx1 sha1)
+
+      -- 4. New commit sha2 succeeds from a fresh cache via ancestor fallback, and --no-sync stays offline.
+      let _ = @fs.writeFile (seJoin srcDir "README.md") "second commit\n"
+      let _ = seGitOk ["-C", srcDir, "add", "README.md"]
+      let _ = seGitOk ["-C", srcDir, "commit", "-m", "second"]
+      let sha2 = seGitOk ["-C", srcDir, "rev-parse", "HEAD"]
+      let _ = @test.assertTrue (sha1 != sha2)
+      let (rc4, out4, err4) = seRunTky cache2 ["test", srcDir]
+      let _ = if rc4 != 0 then @test.fail ("step 4 failed: " ++ out4 ++ err4) else ()
+      let _ = @test.assertEq rc4 0
+      let (rc4Off, out4Off, err4Off) = seRunTky cache2 ["test", "--no-sync", srcDir]
+      let _ = if rc4Off != 0 then @test.fail ("step 4 offline failed: " ++ out4Off ++ err4Off) else ()
+      let _ = @test.assertEq rc4Off 0
+
+      -- 5. Intentional change fails with expected/actual diff, ancestor commit SHA, and update hint.
+      let _ = @fs.writeFile (seJoin srcDir "greet.tky") "pub fn renderGreeting : Unit -> String\npub fn renderGreeting () = \"hello-v2\\n\"\n"
+      let (rc5, out5, err5) = seRunTky cache2 ["test", srcDir]
+      let comb5 = out5 ++ err5
+      let _ = @test.assertTrue (rc5 != 0)
+      let _ = @test.assertTrue (@str.contains comb5 "hello-v1")
+      let _ = @test.assertTrue (@str.contains comb5 "hello-v2")
+      let _ = @test.assertTrue (@str.contains comb5 sha1)
+      let _ = @test.assertTrue (@str.contains comb5 "ancestor -1")
+      let _ = @test.assertTrue (@str.contains comb5 "--snapshot-upload")
+
+      -- 6. Re-upload updated snapshot for sha2 and verify exact match from a brand new cache.
+      let (rc6, out6, err6) = seRunTky cache2 ["test", "-u", "--snapshot-upload", srcDir]
+      let _ = if rc6 != 0 then @test.fail ("step 6 failed: " ++ out6 ++ err6) else ()
+      let _ = @test.assertEq rc6 0
+      let snapRel2 = "suite/commits/" ++ sha2 ++ "/snap_demo/greeting.snap"
+      let pushedSnap2 = seGitOk ["--git-dir=" ++ bareDir, "show", "snapshots:" ++ snapRel2]
+      let _ = @test.assertEq pushedSnap2 "hello-v2"
+      let pushedIdx2 = seGitOk ["--git-dir=" ++ bareDir, "show", "snapshots:suite/latest.json"]
+      let _ = @test.assertTrue (@str.contains pushedIdx2 sha2)
+      let (rc7, out7, err7) = seRunTky cache3 ["test", srcDir]
+      let _ = if rc7 != 0 then @test.fail ("step 7 failed: " ++ out7 ++ err7) else ()
+      let _ = @test.assertEq rc7 0
+      let _ = @fs.removeAll root
+      true
+    ) |> catch | IoError { message } -> (
+      let _ = @test.fail message
+      false
+    )
+  @test.assertTrue ok
+
+test "local snapshot store passes across repeated tky test --no-sync runs with shared cache" =
+  let ok =
+    (
+      let _ = @fs.mkdirAll "/tmp/tky-snapshot-tests"
+      let root = @fs.mkdtemp "/tmp/tky-snapshot-tests/local-XXXXXX"
+      let srcDir = seJoin root "src"
+      let cache1 = seJoin root "cache1"
+      let _ = @fs.mkdirAll srcDir
+      let _ = @fs.mkdirAll cache1
+      let _ = @fs.writeFile (seJoin srcDir "tky.mod") "module \"local_snap_demo\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (seJoin srcDir "tky.pkg") (
+        "is_main false\n" ++
+        "import {\n  \"std/expect\"\n}\n" ++
+        "snapshots {\n" ++
+        "  store = \"local\"\n" ++
+        "}\n"
+      )
+      let _ = @fs.writeFile (seJoin srcDir "greet.tky") "pub fn renderGreeting : Unit -> String\npub fn renderGreeting () = \"hello-local\\n\"\n"
+      let _ = @fs.writeFile (seJoin srcDir "greet_wbtest.tky") (
+        "test \"local greeting snapshot\" =\n" ++
+        "  (@expect.matchTextSnapshot \"greeting\" (renderGreeting ()))\n" ++
+        "    |> catch | @expect.AssertionError { message } -> @test.fail message\n"
+      )
+      let (rc1, out1, err1) = seRunTky cache1 ["test", "-u", "--no-sync", srcDir]
+      let _ = if rc1 != 0 then @test.fail ("local step 1 failed: " ++ out1 ++ err1) else ()
+      let _ = @test.assertEq rc1 0
+      let (rc2, out2, err2) = seRunTky cache1 ["test", "--no-sync", srcDir]
+      let _ = if rc2 != 0 then @test.fail ("local step 2 failed: " ++ out2 ++ err2) else ()
+      let _ = @test.assertEq rc2 0
+      let (rc3, out3, err3) = seRunTky cache1 ["test", "--no-sync", srcDir]
+      let _ = if rc3 != 0 then @test.fail ("local step 3 failed: " ++ out3 ++ err3) else ()
+      let _ = @test.assertEq rc3 0
+      let _ = @fs.removeAll root
+      true
+    ) |> catch | IoError { message } -> (
+      let _ = @test.fail message
+      false
+    )
+  @test.assertTrue ok

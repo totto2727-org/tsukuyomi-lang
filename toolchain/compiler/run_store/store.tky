@@ -1,0 +1,770 @@
+-- Pluggable RunStore capability, immutable run layout, provenance collection, and baseline resolution.
+
+pub(all) record RunStoreError {
+  code : String,
+  message : String
+}
+
+pub(all) record RunStoreConfig {
+  backend : RunStoreBackend,
+  repoDir : String,
+  storeDir : String,
+  repoUrl : String,
+  branch : String,
+  prefix : String,
+  cacheDir : String,
+  cacheRepoDir : String,
+  offline : Bool,
+  noSync : Bool,
+  upload : Bool
+}
+
+pub(all) record RunWriteResult {
+  runId : String,
+  commitSha : String,
+  partitionKey : String,
+  relPath : String,
+  fullPath : String,
+  reportRelPath : String,
+  updatedBaseline : Bool,
+  provenance : RunProvenance
+}
+
+pub(all) record ResolvedBaseline {
+  found : Bool,
+  source : String,
+  commitSha : String,
+  runId : String,
+  partitionKey : String,
+  treeDirty : Bool,
+  cpuFallback : Bool,
+  relPath : String,
+  record : Option RunRecord
+}
+
+pub(all) record RunUploadResult {
+  uploaded : Bool,
+  commitSha : String,
+  sourceSha : String,
+  branch : String,
+  filesCount : Int,
+  message : String
+}
+
+pub capability RunStore {
+  sync : RunStoreConfig -> Result String RunStoreError ! Never,
+  writeRun : RunStoreConfig -> RunRecord -> String -> Result RunWriteResult RunStoreError ! Never,
+  readRun : RunStoreConfig -> String -> Result RunRecord RunStoreError ! Never,
+  resolveRef : RunStoreConfig -> RunPartition -> String -> String -> Bool -> String -> Result ResolvedBaseline RunStoreError ! Never,
+  upload : RunStoreConfig -> String -> Result RunUploadResult RunStoreError ! Never
+}
+
+pub fn disabledRunStoreConfig : Unit -> RunStoreConfig
+pub fn disabledRunStoreConfig () =
+  RunStoreConfig {
+    backend = StoreNone,
+    repoDir = "",
+    storeDir = "",
+    repoUrl = "",
+    branch = "main",
+    prefix = "",
+    cacheDir = "",
+    cacheRepoDir = "",
+    offline = false,
+    noSync = false,
+    upload = false
+  }
+
+fn rsErr : String -> String -> RunStoreError
+fn rsErr code message = RunStoreError { code = code, message = message }
+
+fn rsJoin : String -> String -> String
+fn rsJoin a b =
+  if @str.len a == 0 then b
+  else if @str.len b == 0 then a
+  else if @str.startsWith b "/" then b
+  else
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.new ()
+      let _ = @mutableBuffer.pushStr buf a
+      let _ = if @str.endsWith a "/" then () else @mutableBuffer.pushByte buf 47
+      let _ = @mutableBuffer.pushStr buf b
+      @mutableBuffer.toString buf)
+
+fn rsLastSlash : String -> Int -> Int -> Int
+fn rsLastSlash s i best =
+  if i >= @str.len s then best
+  else
+    let next = if @str.byteAtOr s i (-1) == 47 then i else best
+    rsLastSlash s (i + 1) next
+
+fn rsDirName : String -> String
+fn rsDirName path =
+  let idx = rsLastSlash path 0 (-1)
+  if idx < 0 then "."
+  else if idx == 0 then "/"
+  else @str.sliceClamped path 0 idx
+
+fn rsIsHexSha : String -> Int -> Int -> Bool
+fn rsIsHexSha s i n =
+  if i >= n then n >= 7 && n <= 64
+  else
+    let b = @str.byteAtOr s i (-1)
+    let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+    ok && rsIsHexSha s (i + 1) n
+
+fn rsSafeBranchSegLoop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn rsSafeBranchSegLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr s i (-1)
+    let _ =
+      if b == 47 then
+        let _ = @mutableBuffer.pushByte buf 95
+        @mutableBuffer.pushByte buf 95
+      else
+        @mutableBuffer.pushByte buf b
+    rsSafeBranchSegLoop s (i + 1) n buf
+
+pub fn safeBranchSeg : String -> String
+pub fn safeBranchSeg branch =
+  let raw = if @str.len (@str.trim branch) == 0 then "detached" else @str.trim branch
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = rsSafeBranchSegLoop raw 0 (@str.len raw) buf
+    @mutableBuffer.toString buf)
+
+fn rsWithPrefix : String -> String -> String
+fn rsWithPrefix prefix rel =
+  if @str.len prefix == 0 then rel else rsJoin prefix rel
+
+pub fn runRecordRelPath : String -> String -> String -> String -> String
+pub fn runRecordRelPath prefix commitSha partKey runId =
+  rsWithPrefix prefix (rsJoinSegs ["commits", commitSha, partKey, "runs", runId ++ ".json"])
+
+pub fn runReportRelPath : String -> String -> String -> String -> String
+pub fn runReportRelPath prefix commitSha partKey runId =
+  rsWithPrefix prefix (rsJoinSegs ["commits", commitSha, partKey, "reports", runId ++ ".md"])
+
+pub fn commitLatestRelPath : String -> String -> String -> String
+pub fn commitLatestRelPath prefix commitSha partKey =
+  rsWithPrefix prefix (rsJoinSegs ["commits", commitSha, partKey, "latest.json"])
+
+pub fn branchPartitionLatestRelPath : String -> String -> String -> String
+pub fn branchPartitionLatestRelPath prefix branch partKey =
+  rsWithPrefix prefix (rsJoinSegs ["branches", safeBranchSeg branch, partKey, "latest.json"])
+
+pub fn branchTopLatestRelPath : String -> String -> String
+pub fn branchTopLatestRelPath prefix branch =
+  rsWithPrefix prefix (rsJoinSegs ["branches", safeBranchSeg branch, "latest.json"])
+
+pub fn topLatestRelPath : String -> String
+pub fn topLatestRelPath prefix =
+  rsWithPrefix prefix "latest.json"
+
+pub fn runStoreGitCacheDir : String -> String -> String -> String
+pub fn runStoreGitCacheDir cacheDir repoUrl branch =
+  let key = digestHex16 (repoUrl ++ "\n" ++ branch)
+  rsJoin (rsJoin cacheDir "run_store") ("git_" ++ key)
+
+fn rsRunCmd : String -> Array String -> (Int, String, String) with { Proc }
+fn rsRunCmd cmd args =
+  @proc.capture cmd args
+    |> catch | IoError { message } -> (127, "", message)
+
+fn rsFindCpuModelLoop : Array String -> Int -> String
+fn rsFindCpuModelLoop lines i =
+  if i < 0 || i >= @array.len lines then ""
+  else
+    let line = @array.at lines i
+    if @str.startsWith line "model name" || @str.startsWith line "Model Name" || @str.startsWith line "Hardware" then
+      let parts = @str.split line ":"
+      if @array.len parts >= 2 then @str.trim (@array.at parts 1) else rsFindCpuModelLoop lines (i + 1)
+    else
+      rsFindCpuModelLoop lines (i + 1)
+
+fn rsParsePosInt : String -> Int -> Int -> Int
+fn rsParsePosInt s i acc =
+  if i >= @str.len s then acc
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b >= 48 && b <= 57 then rsParsePosInt s (i + 1) (acc * 10 + (b - 48))
+    else acc
+
+pub fn detectHostInfo : Unit -> RunHostInfo with { Proc, Fs, Mut }
+pub fn detectHostInfo () =
+  let (_, osOut, _) = rsRunCmd "uname" ["-s"]
+  let (_, archOut, _) = rsRunCmd "uname" ["-m"]
+  let os = sanitizePartitionSeg "unknown" (@str.trim osOut)
+  let arch = sanitizePartitionSeg "unknown" (@str.trim archOut)
+  let rawModel =
+    if @fs.exists "/proc/cpuinfo" then
+      let info = @fs.readFile "/proc/cpuinfo" |> catch | IoError { message = _ } -> ""
+      rsFindCpuModelLoop (@str.split info "\n") 0
+    else
+      let (scRc, scOut, _) = rsRunCmd "sysctl" ["-n", "machdep.cpu.brand_string"]
+      if scRc == 0 then @str.trim scOut else ""
+  let cpuModel = if @str.len rawModel > 0 then rawModel else arch ++ "-" ++ os
+  let cpuSlug = sanitizePartitionSeg "unknown" (arch ++ "-" ++ cpuModel)
+  let (npRc, npOut, _) = rsRunCmd "nproc" []
+  let coresRaw =
+    if npRc == 0 then rsParsePosInt (@str.trim npOut) 0 0
+    else
+      let (sRc, sOut, _) = rsRunCmd "sysctl" ["-n", "hw.ncpu"]
+      if sRc == 0 then rsParsePosInt (@str.trim sOut) 0 0 else 0
+  RunHostInfo {
+    os = os,
+    arch = arch,
+    cpuModel = cpuModel,
+    cpuSlug = cpuSlug,
+    cores = coresRaw
+  }
+
+fn rsCollectAncestors : String -> String -> Array String with { Proc, Mut }
+fn rsCollectAncestors dir headSha =
+  let (rc, out, _) = rsRunCmd "git" ["-C", dir, "rev-list", "--max-count=64", "HEAD"]
+  if rc != 0 then []
+  else
+    @mut.withLocalMut (\() ->
+      let buf = @mutableArray.new ()
+      let lines = @str.split out "\n"
+      let _ = rsPushAncestors lines 0 headSha buf
+      @mutableArray.toArray buf)
+
+fn rsPushAncestors : Array String -> Int -> String -> MutableArray String -> Unit with { Mut }
+fn rsPushAncestors lines i skip out =
+  if i < 0 || i >= @array.len lines then ()
+  else
+    let s = @str.trim (@array.at lines i)
+    let _ = if @str.len s > 0 && s != skip && rsIsHexSha s 0 (@str.len s) then @mutableArray.push out s else ()
+    rsPushAncestors lines (i + 1) skip out
+
+pub fn collectGitProvenance : String -> String -> String -> RunProvenance with { Proc, Fs, Env, Clock, Mut }
+pub fn collectGitProvenance repoDir kindTag toolchainHint =
+  let d = if @str.len repoDir == 0 then "." else repoDir
+  let (shaRc, shaOut, _) = rsRunCmd "git" ["-C", d, "rev-parse", "HEAD"]
+  let shaTrim = @str.trim shaOut
+  let commitSha = if shaRc == 0 && rsIsHexSha shaTrim 0 (@str.len shaTrim) then shaTrim else "0000000000000000000000000000000000000000"
+  let (brRc, brOut, _) = rsRunCmd "git" ["-C", d, "rev-parse", "--abbrev-ref", "HEAD"]
+  let brTrim = @str.trim brOut
+  let branch = if brRc == 0 && @str.len brTrim > 0 && brTrim != "HEAD" then brTrim else "detached"
+  let (stRc, stOut, _) = rsRunCmd "git" ["-C", d, "status", "--porcelain"]
+  let treeDirty = stRc == 0 && @str.len (@str.trim stOut) > 0
+  let worktreeDigest =
+    if not treeDirty then "clean"
+    else
+      let (_, diffOut, _) = rsRunCmd "git" ["-C", d, "diff", "HEAD"]
+      "dirty-" ++ digestHex16 (stOut ++ "\n---\n" ++ diffOut)
+  let envTool = @env.getOr "TKY_TOOLCHAIN_DIGEST" ""
+  let toolchainDigest =
+    if @str.len envTool > 0 then envTool
+    else "tky-" ++ digestHex16 (if @str.len toolchainHint > 0 then toolchainHint else "local")
+  let (tsRc, tsOut, _) = rsRunCmd "date" ["-u", "+%Y-%m-%dT%H:%M:%SZ"]
+  let tsUtc = if tsRc == 0 && @str.len (@str.trim tsOut) > 0 then @str.trim tsOut else "1970-01-01T00:00:00Z"
+  let nowMs = @clock.nowMs ()
+  let (ctRc, ctOut, _) = rsRunCmd "date" ["-u", "+%Y%m%dT%H%M%SZ"]
+  let compactTs = if ctRc == 0 && @str.len (@str.trim ctOut) > 0 then @str.trim ctOut else @int.toString nowMs
+  let host = detectHostInfo ()
+  let shortHash = @str.sliceClamped (digestHex16 (commitSha ++ "|" ++ kindTag ++ "|" ++ @int.toString nowMs ++ "|" ++ worktreeDigest)) 0 8
+  let runId = compactTs ++ "_" ++ shortHash
+  RunProvenance {
+    runId = runId,
+    commitSha = commitSha,
+    branch = branch,
+    treeDirty = treeDirty,
+    worktreeDigest = worktreeDigest,
+    toolchainDigest = toolchainDigest,
+    host = host,
+    timestampUtc = tsUtc
+  }
+
+fn rsIsOffline : RunStoreConfig -> Bool with { Env }
+fn rsIsOffline cfg =
+  cfg.offline || cfg.noSync || @env.getOr "TKY_SNAPSHOT_OFFLINE" "" == "1"
+
+fn rsEffCacheRepoDir : RunStoreConfig -> String
+fn rsEffCacheRepoDir cfg =
+  if @str.len cfg.cacheRepoDir > 0 then cfg.cacheRepoDir
+  else runStoreGitCacheDir (if @str.len cfg.cacheDir > 0 then cfg.cacheDir else ".tky-cache") cfg.repoUrl cfg.branch
+
+fn rsValidatePrefix : String -> Result Unit RunStoreError
+fn rsValidatePrefix prefix =
+  if @str.len prefix == 0 then Ok ()
+  else
+    match @pkg.validateSafeRelPath "run_store" "prefix" prefix with
+      | Ok _ -> Ok ()
+      | Err msg -> Err (rsErr "TKY-STORE-PATH" msg)
+
+fn rsRootDir : RunStoreConfig -> Result String RunStoreError
+fn rsRootDir cfg =
+  match cfg.backend with
+    | StoreNone -> Err (rsErr "TKY-STORE-DISABLED" "run_store backend is 'none'")
+    | StoreLocal ->
+      let dir = if @str.len cfg.storeDir == 0 then ".tky/runs" else cfg.storeDir
+      if @str.startsWith dir "/" then Ok dir else Ok (rsJoin cfg.repoDir dir)
+    | StoreSameRepo ->
+      if @str.len cfg.storeDir == 0 then
+        Err (rsErr "TKY-STORE-CONFIG" "run_store backend 'same-repo' requires 'dir'")
+      else
+        match @pkg.validateSafeRelPath "run_store" "dir" cfg.storeDir with
+          | Err msg -> Err (rsErr "TKY-STORE-PATH" msg)
+          | Ok _ -> Ok (rsJoin cfg.repoDir cfg.storeDir)
+    | StoreGit ->
+      match @expect.validateSnapshotRepo cfg.repoUrl with
+        | Err e -> Err (rsErr "TKY-STORE-REPO" e.message)
+        | Ok _ ->
+          match @expect.validateSnapshotBranch cfg.branch with
+            | Err e -> Err (rsErr "TKY-STORE-BRANCH" e.message)
+            | Ok _ -> Ok (rsEffCacheRepoDir cfg)
+
+fn rsWriteFileSafe : String -> String -> Result Unit RunStoreError with { Fs }
+fn rsWriteFileSafe path content =
+  if not (@expect.snapLinkFree path) then
+    Err (rsErr "TKY-STORE-PATH" ("refusing symlinked or unsafe path: " ++ path))
+  else
+    let parent = rsDirName path
+    (
+      let _ = if @str.len parent > 0 then @fs.mkdirAll parent else ()
+      if not (@expect.snapLinkFree parent) then
+        Err (rsErr "TKY-STORE-PATH" ("refusing symlinked directory: " ++ parent))
+      else
+        let _ = @fs.writeFile path content
+        Ok ()
+    ) |> catch | IoError { message } -> Err (rsErr "TKY-STORE-IO" message)
+
+fn rsReadFileSafe : String -> Result (Option String) RunStoreError with { Fs }
+fn rsReadFileSafe path =
+  if not (@expect.snapLinkFree path) then
+    Err (rsErr "TKY-STORE-PATH" ("refusing symlinked or unsafe path: " ++ path))
+  else if not (@fs.exists path) || @fs.isDir path then
+    Ok None
+  else
+    (Ok (Some (@fs.readFile path)))
+      |> catch | IoError { message } -> Err (rsErr "TKY-STORE-IO" message)
+
+fn rsEnsureGitLocalConfig : String -> Unit with { Proc }
+fn rsEnsureGitLocalConfig dir =
+  let _ = rsRunCmd "git" ["-C", dir, "config", "commit.gpgsign", "false"]
+  let _ = rsRunCmd "git" ["-C", dir, "config", "user.name", "Tsukuyomi RunStore Bot"]
+  let _ = rsRunCmd "git" ["-C", dir, "config", "user.email", "runs@tsukuyomi.local"]
+  ()
+
+pub fn syncGitRunStore : RunStoreConfig -> Result String RunStoreError with { Fs, Proc, Env, Mut }
+pub fn syncGitRunStore cfg =
+  match rsValidatePrefix cfg.prefix with
+    | Err e -> Err e
+    | Ok _ ->
+      match rsRootDir cfg with
+        | Err e -> Err e
+        | Ok cacheDir ->
+          if cfg.backend != StoreGit || rsIsOffline cfg then Ok cacheDir
+          else if not (@expect.snapLinkFree cacheDir) then
+            Err (rsErr "TKY-STORE-PATH" ("refusing symlinked run_store cache dir: " ++ cacheDir))
+          else
+            let mkOk =
+              (
+                let _ = @fs.mkdirAll cacheDir
+                Ok ()
+              ) |> catch | IoError { message } -> Err (rsErr "TKY-STORE-IO" message)
+            match mkOk with
+              | Err e -> Err e
+              | Ok _ ->
+                let gitMarker = rsJoin cacheDir ".git"
+                let initRes =
+                  if @fs.exists gitMarker then
+                    let _ = rsEnsureGitLocalConfig cacheDir
+                    let (uRc, _, uErr) = rsRunCmd "git" ["-C", cacheDir, "remote", "set-url", "origin", cfg.repoUrl]
+                    if uRc == 0 then Ok ()
+                    else
+                      let (aRc, _, aErr) = rsRunCmd "git" ["-C", cacheDir, "remote", "add", "origin", cfg.repoUrl]
+                      if aRc == 0 then Ok () else Err (rsErr "TKY-STORE-GIT" (@str.trim (aErr ++ uErr)))
+                  else
+                    let (iRc, _, iErr) = rsRunCmd "git" ["-C", cacheDir, "init"]
+                    if iRc != 0 then Err (rsErr "TKY-STORE-GIT" ("git init failed: " ++ @str.trim iErr))
+                    else
+                      let _ = rsEnsureGitLocalConfig cacheDir
+                      let (aRc, _, aErr) = rsRunCmd "git" ["-C", cacheDir, "remote", "add", "origin", cfg.repoUrl]
+                      if aRc == 0 then Ok () else Err (rsErr "TKY-STORE-GIT" ("git remote add failed: " ++ @str.trim aErr))
+                match initRes with
+                  | Err e -> Err e
+                  | Ok _ ->
+                    let (_, stOut, _) = rsRunCmd "git" ["-C", cacheDir, "status", "--porcelain"]
+                    let isClean = @str.len (@str.trim stOut) == 0
+                    let (fRc, _, fErr) = rsRunCmd "git" ["-C", cacheDir, "fetch", "--depth=1", "origin", cfg.branch]
+                    if fRc == 0 then
+                      if isClean then
+                        let (cRc, _, cErr) = rsRunCmd "git" ["-C", cacheDir, "checkout", "-B", cfg.branch, "FETCH_HEAD"]
+                        if cRc == 0 then Ok cacheDir
+                        else Err (rsErr "TKY-STORE-GIT" ("git checkout failed: " ++ @str.trim cErr))
+                      else Ok cacheDir
+                    else
+                      let (lsRc, lsOut, _) = rsRunCmd "git" ["ls-remote", "--heads", "--", cfg.repoUrl, cfg.branch]
+                      if lsRc == 0 && @str.len (@str.trim lsOut) == 0 then
+                        if isClean then
+                          let _ = rsRunCmd "git" ["-C", cacheDir, "checkout", "-B", cfg.branch]
+                          Ok cacheDir
+                        else Ok cacheDir
+                      else
+                        let (hRc, _, _) = rsRunCmd "git" ["-C", cacheDir, "rev-parse", "HEAD"]
+                        if hRc == 0 then Ok cacheDir
+                        else Err (rsErr "TKY-STORE-GIT" ("failed to fetch branch '" ++ cfg.branch ++ "': " ++ @str.trim fErr))
+
+fn rsPointerJson : RunRecord -> String -> String -> String
+fn rsPointerJson rec partKey relPath =
+  @json.stringify (@json.JObj [
+    ("schema_version", @json.JInt 1),
+    ("run_id", @json.JStr rec.provenance.runId),
+    ("commit_sha", @json.JStr rec.provenance.commitSha),
+    ("branch", @json.JStr rec.provenance.branch),
+    ("partition_key", @json.JStr partKey),
+    ("tree_dirty", @json.JBool rec.provenance.treeDirty),
+    ("host_cpu", @json.JStr rec.partition.hostCpu),
+    ("rel_path", @json.JStr relPath),
+    ("timestamp_utc", @json.JStr rec.provenance.timestampUtc)
+  ]) ++ "\n"
+
+fn rsWriteRunImpl : RunStoreConfig -> RunRecord -> String -> Result RunWriteResult RunStoreError with { Fs, Proc, Env, Mut }
+fn rsWriteRunImpl cfg rec markdownReport =
+  match rsValidatePrefix cfg.prefix with
+    | Err e -> Err e
+    | Ok _ ->
+      match rsRootDir cfg with
+        | Err e -> Err e
+        | Ok root ->
+          let sha = rec.provenance.commitSha
+          let runId = rec.provenance.runId
+          if @str.len sha == 0 || @str.len runId == 0 then
+            Err (rsErr "TKY-STORE-PROVENANCE" "commitSha and runId are required to persist a run")
+          else
+            let partKey = partitionPathKey rec.partition
+            let relPath = runRecordRelPath cfg.prefix sha partKey runId
+            let fullPath = rsJoin root relPath
+            if @fs.exists fullPath then
+              Err (rsErr "TKY-STORE-IMMUTABLE" ("refusing to overwrite existing immutable run: " ++ relPath))
+            else
+              let reportRel = if @str.len markdownReport > 0 then runReportRelPath cfg.prefix sha partKey runId else ""
+              let reportRes =
+                if @str.len reportRel > 0 then rsWriteFileSafe (rsJoin root reportRel) markdownReport
+                else Ok ()
+              match reportRes with
+                | Err e -> Err e
+                | Ok _ ->
+                  match rsWriteFileSafe fullPath (formatRunRecordJson rec ++ "\n") with
+                    | Err e -> Err e
+                    | Ok _ ->
+                      let updatedBaseline = not rec.provenance.treeDirty
+                      let ptrRes =
+                        if not updatedBaseline then Ok ()
+                        else
+                          let ptr = rsPointerJson rec partKey relPath
+                          match rsWriteFileSafe (rsJoin root (commitLatestRelPath cfg.prefix sha partKey)) ptr with
+                            | Err e -> Err e
+                            | Ok _ ->
+                              match rsWriteFileSafe (rsJoin root (branchPartitionLatestRelPath cfg.prefix rec.provenance.branch partKey)) ptr with
+                                | Err e -> Err e
+                                | Ok _ ->
+                                  match rsWriteFileSafe (rsJoin root (branchTopLatestRelPath cfg.prefix rec.provenance.branch)) ptr with
+                                    | Err e -> Err e
+                                    | Ok _ -> rsWriteFileSafe (rsJoin root (topLatestRelPath cfg.prefix)) ptr
+                      match ptrRes with
+                        | Err e -> Err e
+                        | Ok _ ->
+                          Ok (RunWriteResult {
+                            runId = runId,
+                            commitSha = sha,
+                            partitionKey = partKey,
+                            relPath = relPath,
+                            fullPath = fullPath,
+                            reportRelPath = reportRel,
+                            updatedBaseline = updatedBaseline,
+                            provenance = rec.provenance
+                          })
+
+fn rsReadRunFromPath : String -> Result RunRecord RunStoreError with { Fs }
+fn rsReadRunFromPath fullPath =
+  match rsReadFileSafe fullPath with
+    | Err e -> Err e
+    | Ok None -> Err (rsErr "TKY-STORE-NOT-FOUND" ("run record not found: " ++ fullPath))
+    | Ok (Some raw) ->
+      match parseRunRecordJson raw with
+        | Err msg -> Err (rsErr "TKY-STORE-CORRUPT" msg)
+        | Ok rec -> Ok rec
+
+fn rsReadRunImpl : RunStoreConfig -> String -> Result RunRecord RunStoreError with { Fs, Proc, Env, Mut }
+fn rsReadRunImpl cfg refPath =
+  if @str.startsWith refPath "/" || @fs.exists refPath then
+    rsReadRunFromPath refPath
+  else
+    match rsRootDir cfg with
+      | Err e -> Err e
+      | Ok root -> rsReadRunFromPath (rsJoin root refPath)
+
+fn rsReadPointer : String -> String -> String -> String -> Bool -> Result (Option ResolvedBaseline) RunStoreError with { Fs }
+fn rsReadPointer root ptrRel source excludeRunId cpuFallback =
+  match rsReadFileSafe (rsJoin root ptrRel) with
+    | Err e -> Err e
+    | Ok None -> Ok None
+    | Ok (Some raw) ->
+      match @json.parse raw with
+        | @json.JErr _ -> Ok None
+        | @json.JOk j ->
+          let rel = @json.objGetStr j "rel_path" ""
+          let runId = @json.objGetStr j "run_id" ""
+          if @str.len rel == 0 || (@str.len excludeRunId > 0 && runId == excludeRunId) then Ok None
+          else
+            match rsReadRunFromPath (rsJoin root rel) with
+              | Err _ -> Ok None
+              | Ok rec ->
+                Ok (Some (ResolvedBaseline {
+                  found = true,
+                  source = source,
+                  commitSha = rec.provenance.commitSha,
+                  runId = rec.provenance.runId,
+                  partitionKey = partitionPathKey rec.partition,
+                  treeDirty = rec.provenance.treeDirty,
+                  cpuFallback = cpuFallback,
+                  relPath = rel,
+                  record = Some rec
+                }))
+
+fn rsCollectCpuSubdirsLoop : Array (String, @fs_walk.FileStat) -> Int -> MutableArray String -> Unit with { Mut }
+fn rsCollectCpuSubdirsLoop entries i out =
+  if i < 0 || i >= @array.len entries then ()
+  else (
+    let (name, st) = @array.at entries i
+    let _ =
+      match st.kind with
+        | @fs_walk.Directory ->
+          if @str.startsWith name "cpu-" then @mutableArray.push out name else ()
+        | _ -> ()
+    rsCollectCpuSubdirsLoop entries (i + 1) out
+  )
+
+fn rsListCpuSubdirs : String -> Array String with { Fs, Mut }
+fn rsListCpuSubdirs parentDir =
+  if not (@fs.exists parentDir) || not (@fs.isDir parentDir) then []
+  else
+    let entries = @fs_walk.listDirectoryStatsNoFollow parentDir |> catch | IoError { message = _ } -> []
+    let out = @mutableArray.new ()
+    let _ = rsCollectCpuSubdirsLoop entries 0 out
+    @mutableArray.toArray out
+
+fn rsTryExactCommit : String -> RunStoreConfig -> RunPartition -> String -> String -> Bool -> Result (Option ResolvedBaseline) RunStoreError with { Fs, Mut }
+fn rsTryExactCommit root cfg part sha excludeRunId allowCpuMismatch =
+  let partKey = partitionPathKey part
+  match rsReadPointer root (commitLatestRelPath cfg.prefix sha partKey) "exact-commit" excludeRunId false with
+    | Err e -> Err e
+    | Ok (Some hit) -> Ok (Some hit)
+    | Ok None ->
+      if not allowCpuMismatch || not (runKindIsCpuSensitive part.kind) then Ok None
+      else
+        let baseRel = rsWithPrefix cfg.prefix (rsJoinSegs ["commits", sha, partitionBasePrefix part])
+        let cpus = rsListCpuSubdirs (rsJoin root baseRel)
+        rsTryCpuPtrLoop root cfg part sha excludeRunId cpus 0
+
+fn rsTryCpuPtrLoop : String -> RunStoreConfig -> RunPartition -> String -> String -> Array String -> Int -> Result (Option ResolvedBaseline) RunStoreError with { Fs }
+fn rsTryCpuPtrLoop root cfg part sha excludeRunId cpus i =
+  if i < 0 || i >= @array.len cpus then Ok None
+  else
+    let sibKey = rsJoinSegs [partitionBasePrefix part, @array.at cpus i]
+    match rsReadPointer root (commitLatestRelPath cfg.prefix sha sibKey) "exact-commit" excludeRunId true with
+      | Err e -> Err e
+      | Ok (Some hit) -> Ok (Some hit)
+      | Ok None -> rsTryCpuPtrLoop root cfg part sha excludeRunId cpus (i + 1)
+
+fn rsTryAncestors : String -> RunStoreConfig -> RunPartition -> Array String -> String -> Bool -> Int -> Result (Option ResolvedBaseline) RunStoreError with { Fs, Mut }
+fn rsTryAncestors root cfg part ancestors excludeRunId allowCpuMismatch i =
+  if i < 0 || i >= @array.len ancestors then Ok None
+  else
+    let anc = @array.at ancestors i
+    match rsTryExactCommit root cfg part anc excludeRunId allowCpuMismatch with
+      | Err e -> Err e
+      | Ok (Some hit) ->
+        Ok (Some (ResolvedBaseline {
+          found = true,
+          source = "ancestor",
+          commitSha = hit.commitSha,
+          runId = hit.runId,
+          partitionKey = hit.partitionKey,
+          treeDirty = hit.treeDirty,
+          cpuFallback = hit.cpuFallback,
+          relPath = hit.relPath,
+          record = hit.record
+        }))
+      | Ok None -> rsTryAncestors root cfg part ancestors excludeRunId allowCpuMismatch (i + 1)
+
+fn rsMissingBaseline : Unit -> ResolvedBaseline
+fn rsMissingBaseline () =
+  ResolvedBaseline {
+    found = false, source = "missing", commitSha = "", runId = "",
+    partitionKey = "", treeDirty = false, cpuFallback = false, relPath = "", record = None
+  }
+
+fn rsResolvePin : String -> RunStoreConfig -> RunPartition -> String -> String -> Bool -> Result ResolvedBaseline RunStoreError with { Fs, Mut }
+fn rsResolvePin root cfg part sha runId allowCpuMismatch =
+  let partKey = partitionPathKey part
+  let rel = runRecordRelPath cfg.prefix sha partKey runId
+  let full = rsJoin root rel
+  if @fs.exists full then
+    match rsReadRunFromPath full with
+      | Err e -> Err e
+      | Ok rec ->
+        Ok (ResolvedBaseline {
+          found = true, source = "exact-pin", commitSha = rec.provenance.commitSha,
+          runId = rec.provenance.runId, partitionKey = partKey, treeDirty = rec.provenance.treeDirty,
+          cpuFallback = false, relPath = rel, record = Some rec
+        })
+  else if allowCpuMismatch && runKindIsCpuSensitive part.kind then
+    let baseDir = rsJoin root (rsWithPrefix cfg.prefix (rsJoinSegs ["commits", sha, partitionBasePrefix part]))
+    let cpus = rsListCpuSubdirs baseDir
+    rsTryCpuPinLoop root cfg part sha runId cpus 0
+  else
+    Ok (rsMissingBaseline ())
+
+fn rsTryCpuPinLoop : String -> RunStoreConfig -> RunPartition -> String -> String -> Array String -> Int -> Result ResolvedBaseline RunStoreError with { Fs }
+fn rsTryCpuPinLoop root cfg part sha runId cpus i =
+  if i < 0 || i >= @array.len cpus then Ok (rsMissingBaseline ())
+  else
+    let sibKey = rsJoinSegs [partitionBasePrefix part, @array.at cpus i]
+    let rel = runRecordRelPath cfg.prefix sha sibKey runId
+    let full = rsJoin root rel
+    if @fs.exists full then
+      match rsReadRunFromPath full with
+        | Err e -> Err e
+        | Ok rec ->
+          Ok (ResolvedBaseline {
+            found = true, source = "exact-pin", commitSha = rec.provenance.commitSha,
+            runId = rec.provenance.runId, partitionKey = sibKey, treeDirty = rec.provenance.treeDirty,
+            cpuFallback = true, relPath = rel, record = Some rec
+          })
+    else rsTryCpuPinLoop root cfg part sha runId cpus (i + 1)
+
+fn rsResolveRefImpl : RunStoreConfig -> RunPartition -> String -> String -> Bool -> String -> Result ResolvedBaseline RunStoreError with { Fs, Proc, Env, Mut }
+fn rsResolveRefImpl cfg part refSpec excludeRunId allowCpuMismatch repoRoot =
+  let refTrim = @str.trim refSpec
+  if @str.len refTrim > 0 && refTrim != "auto" && (@str.endsWith refTrim ".json" || @fs.exists refTrim) then
+    match rsReadRunFromPath refTrim with
+      | Err e -> Err e
+      | Ok rec ->
+        Ok (ResolvedBaseline {
+          found = true, source = "file", commitSha = rec.provenance.commitSha,
+          runId = rec.provenance.runId, partitionKey = partitionPathKey rec.partition,
+          treeDirty = rec.provenance.treeDirty, cpuFallback = false, relPath = refTrim, record = Some rec
+        })
+  else
+    match rsRootDir cfg with
+      | Err e -> Err e
+      | Ok root ->
+        if @str.contains refTrim "#" then
+          let parts = @str.split refTrim "#"
+          if @array.len parts != 2 then
+            Err (rsErr "TKY-STORE-REF" ("invalid pinned ref '" ++ refTrim ++ "' (expected <commit-sha>#<run-id>)"))
+          else
+            let sha = @str.trim (@array.at parts 0)
+            let rid = @str.trim (@array.at parts 1)
+            if not (rsIsHexSha sha 0 (@str.len sha)) || @str.len rid == 0 then
+              Err (rsErr "TKY-STORE-REF" ("invalid pinned ref '" ++ refTrim ++ "'"))
+            else
+              rsResolvePin root cfg part sha rid allowCpuMismatch
+        else
+          let d = if @str.len repoRoot > 0 then repoRoot else if @str.len cfg.repoDir > 0 then cfg.repoDir else "."
+          if @str.len refTrim > 0 && refTrim != "auto" then
+            let (rvRc, rvOut, _) = rsRunCmd "git" ["-C", d, "rev-parse", refTrim]
+            let targetSha = if rvRc == 0 && rsIsHexSha (@str.trim rvOut) 0 (@str.len (@str.trim rvOut)) then @str.trim rvOut else refTrim
+            match rsTryExactCommit root cfg part targetSha excludeRunId allowCpuMismatch with
+              | Err e -> Err e
+              | Ok (Some hit) -> Ok hit
+              | Ok None ->
+                let ancs = rsCollectAncestors d targetSha
+                match rsTryAncestors root cfg part ancs excludeRunId allowCpuMismatch 0 with
+                  | Err e -> Err e
+                  | Ok (Some hit) -> Ok hit
+                  | Ok None -> Ok (rsMissingBaseline ())
+          else
+            let (hRc, hOut, _) = rsRunCmd "git" ["-C", d, "rev-parse", "HEAD"]
+            let headSha = if hRc == 0 && rsIsHexSha (@str.trim hOut) 0 (@str.len (@str.trim hOut)) then @str.trim hOut else ""
+            let (bRc, bOut, _) = rsRunCmd "git" ["-C", d, "rev-parse", "--abbrev-ref", "HEAD"]
+            let br = if bRc == 0 && @str.len (@str.trim bOut) > 0 && @str.trim bOut != "HEAD" then @str.trim bOut else "detached"
+            let exactOpt =
+              if @str.len headSha > 0 then rsTryExactCommit root cfg part headSha excludeRunId allowCpuMismatch
+              else Ok None
+            match exactOpt with
+              | Err e -> Err e
+              | Ok (Some hit) -> Ok hit
+              | Ok None ->
+                let ancs = if @str.len headSha > 0 then rsCollectAncestors d headSha else []
+                match rsTryAncestors root cfg part ancs excludeRunId allowCpuMismatch 0 with
+                  | Err e -> Err e
+                  | Ok (Some hit) -> Ok hit
+                  | Ok None ->
+                    let partKey = partitionPathKey part
+                    match rsReadPointer root (branchPartitionLatestRelPath cfg.prefix br partKey) "branch-latest" excludeRunId false with
+                      | Err e -> Err e
+                      | Ok (Some hit) -> Ok hit
+                      | Ok None -> Ok (rsMissingBaseline ())
+
+fn rsCountNonEmpty : String -> Int
+fn rsCountNonEmpty s = rsCountNonEmptyLoop (@str.split s "\n") 0 0
+
+fn rsCountNonEmptyLoop : Array String -> Int -> Int -> Int
+fn rsCountNonEmptyLoop lines i acc =
+  if i < 0 || i >= @array.len lines then acc
+  else
+    let next = if @str.len (@str.trim (@array.at lines i)) > 0 then acc + 1 else acc
+    rsCountNonEmptyLoop lines (i + 1) next
+
+fn rsUploadImpl : RunStoreConfig -> String -> Result RunUploadResult RunStoreError with { Fs, Proc, Env, Mut }
+fn rsUploadImpl cfg msg =
+  if cfg.backend != StoreGit then
+    Ok (RunUploadResult {
+      uploaded = false, commitSha = "", sourceSha = "", branch = cfg.branch,
+      filesCount = 0, message = "backend '" ++ backendToString cfg.backend ++ "' does not require remote upload"
+    })
+  else if rsIsOffline cfg then
+    Err (rsErr "TKY-STORE-OFFLINE" "run_store upload is disabled in offline/--no-sync mode")
+  else
+    match rsRootDir cfg with
+      | Err e -> Err e
+      | Ok cacheDir ->
+        if not (@fs.exists (rsJoin cacheDir ".git")) then
+          Ok (RunUploadResult {
+            uploaded = false, commitSha = "", sourceSha = "", branch = cfg.branch,
+            filesCount = 0, message = "no local run_store git cache to upload"
+          })
+        else
+          let _ = rsEnsureGitLocalConfig cacheDir
+          let (addRc, _, addErr) = rsRunCmd "git" ["-C", cacheDir, "add", "--", "."]
+          if addRc != 0 then Err (rsErr "TKY-STORE-GIT" ("git add failed: " ++ @str.trim addErr))
+          else
+            let (_, stOut, _) = rsRunCmd "git" ["-C", cacheDir, "status", "--porcelain"]
+            let filesCount = rsCountNonEmpty stOut
+            let cRes =
+              if filesCount == 0 then Ok ()
+              else
+                let commitMsg = if @str.len (@str.trim msg) > 0 then msg else "chore(run-store): record run artifacts"
+                let (cRc, _, cErr) = rsRunCmd "git" ["-C", cacheDir, "-c", "commit.gpgsign=false", "commit", "-m", commitMsg]
+                if cRc == 0 then Ok () else Err (rsErr "TKY-STORE-GIT" ("git commit failed: " ++ @str.trim cErr))
+            match cRes with
+              | Err e -> Err e
+              | Ok _ ->
+                let (hRc, hOut, hErr) = rsRunCmd "git" ["-C", cacheDir, "rev-parse", "HEAD"]
+                if hRc != 0 then Err (rsErr "TKY-STORE-GIT" (@str.trim hErr))
+                else
+                  let commitSha = @str.trim hOut
+                  let (pRc, _, pErr) = rsRunCmd "git" ["-C", cacheDir, "push", "origin", "HEAD:refs/heads/" ++ cfg.branch]
+                  if pRc != 0 then Err (rsErr "TKY-STORE-GIT" ("git push failed: " ++ @str.trim pErr))
+                  else
+                    Ok (RunUploadResult {
+                      uploaded = true, commitSha = commitSha, sourceSha = "",
+                      branch = cfg.branch, filesCount = filesCount,
+                      message = "uploaded run_store artifacts to " ++ cfg.branch ++ " at " ++ commitSha
+                    })
+
+pub layer DefaultRunStoreLayer : RunStore with { Fs, Proc, Env, Mut } = {
+  sync = \cfg -> syncGitRunStore cfg,
+  writeRun = \cfg rec reportMd -> rsWriteRunImpl cfg rec reportMd,
+  readRun = \cfg refPath -> rsReadRunImpl cfg refPath,
+  resolveRef = \cfg part refSpec excludeRunId allowCpuMismatch repoRoot ->
+    rsResolveRefImpl cfg part refSpec excludeRunId allowCpuMismatch repoRoot,
+  upload = \cfg msg -> rsUploadImpl cfg msg
+}

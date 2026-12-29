@@ -38,43 +38,65 @@ fn findStrOptValLoop argv longFlag shortFlag i n =
     else
       findStrOptValLoop argv longFlag shortFlag (i + 1) n
 
--- bench keeps its own parser. Consume the global job option on
--- either side of the subcommand, stopping at the argument separator.
-fn rawJobArgs : DriverEnv -> Int -> Int -> Option String -> MutableArray String -> Result (Int, Array String) String with { Mut }
-fn rawJobArgs env cmdIdx i value rest =
-  let argv = env.argv
-  if i < 0 || i >= @array.len argv then
-    let raw =
-      match value with
-        | Some s -> Ok s
-        | None ->
-          match @map.getOpt env.env "TKY_JOBS" with
-            | Some s -> Ok s
-            | None ->
-              match @map.getOpt env.config "jobs" with
-                | None -> Ok "0"
-                | Some (@sjson.JInt n) -> Ok (@int.toString n)
-                | Some (@sjson.JString s) -> Ok s
-                | Some _ -> Err "expected integer"
-    match raw with
-      | Err msg -> Err msg
-      | Ok s ->
-        match @cli.parseStrictInt s with
-          | Err msg -> Err msg
-          | Ok n -> Ok ((if n < 0 then 0 else n), @mutableArray.toArray rest)
+fn hasExplicitJobsArg : DriverEnv -> Bool
+fn hasExplicitJobsArg env =
+  if @map.has env.env "TKY_JOBS" && @str.len (@str.trim (@map.getOr env.env "TKY_JOBS" "")) > 0 then true
+  else hasExplicitJobsLoop env.argv 0 (@array.len env.argv)
+
+fn hasExplicitJobsLoop : Array String -> Int -> Int -> Bool
+fn hasExplicitJobsLoop argv i n =
+  if i < 0 || i >= n || i >= @array.len argv then false
   else
-    let arg = @array.at argv i
-    if arg == "--" then
-      let _ = @cli_driver_util.appendStrings argv i (@array.len argv) rest
-      rawJobArgs env cmdIdx (@array.len argv) value rest
-    else if arg == "-j" || arg == "--jobs" then
-      if i + 1 >= @array.len argv then Err "missing job count"
-      else rawJobArgs env cmdIdx (i + 2) (Some (@array.at argv (i + 1))) rest
-    else if @str.startsWith arg "--jobs=" then
-      rawJobArgs env cmdIdx (i + 1) (Some (@str.sliceClamped arg 7 (@str.len arg))) rest
+    let tok = @array.at argv i
+    if tok == "--" then false
+    else if tok == "-j" || tok == "--jobs" || @str.startsWith tok "--jobs=" then true
+    else hasExplicitJobsLoop argv (i + 1) n
+
+fn splitTestPathsLoop :
+  GlobalOpts -> Array String -> Int -> MutableArray String -> MutableArray String -> Unit with { Mut }
+fn splitTestPathsLoop g raw i filesOut dirsOut =
+  if i < 0 || i >= @array.len raw then ()
+  else
+    let p = resolveEffectiveDir g (@array.at raw i)
+    let _ =
+      if @str.endsWith p ".tky" then @mutableArray.push filesOut p
+      else @mutableArray.push dirsOut p
+    splitTestPathsLoop g raw (i + 1) filesOut dirsOut
+
+fn commonParentOfFiles : Array String -> String -> Int -> String
+fn commonParentOfFiles fs cur i =
+  if i < 0 || i >= @array.len fs then cur
+  else
+    let p0 = @cli_driver_util.dirNamePath (@array.at fs i)
+    let parent = if @str.len p0 == 0 then "." else p0
+    if i == 0 then commonParentOfFiles fs parent 1
+    else if parent == cur then commonParentOfFiles fs cur (i + 1)
+    else ""
+
+fn resolveTestPaths : GlobalOpts -> Array String -> (String, Array String, Array String)
+fn resolveTestPaths g rawPaths =
+  let n = @array.len rawPaths
+  if n == 0 then (resolveEffectiveDir g "", [], [])
+  else if n == 1 then
+    let p = resolveEffectiveDir g (@array.at rawPaths 0)
+    if @str.endsWith p ".tky" then
+      let parent0 = @cli_driver_util.dirNamePath p
+      let parent = if @str.len parent0 == 0 then "." else parent0
+      (parent, [p], [])
     else
-      let _ = if i > cmdIdx then @mutableArray.push rest arg else ()
-      rawJobArgs env cmdIdx (i + 1) value rest
+      (p, [], [])
+  else
+    @mut.withLocalMut (\() ->
+      let fs = @mutableArray.new ()
+      let ds = @mutableArray.new ()
+      let _ = splitTestPathsLoop g rawPaths 0 fs ds
+      let fsArr = @mutableArray.toArray fs
+      let dsArr = @mutableArray.toArray ds
+      let commonDir =
+        if @array.len dsArr == 0 && @array.len fsArr > 0 then commonParentOfFiles fsArr "" 0
+        else ""
+      let effDir = if @str.len commonDir > 0 then commonDir else resolveEffectiveDir g ""
+      (effDir, fsArr, dsArr))
 
 fn extractPreGlobalOpts : DriverEnv -> Int -> GlobalOpts
 fn extractPreGlobalOpts env jobs =
@@ -175,8 +197,8 @@ fn resolveTemplateFromCtx ctx =
   else if isApp then "app"
   else "lib"
 
-fn interpretCommand : GlobalOpts -> Array String -> @cli.Context -> Array String -> ParseOutcome ! [@cli.CliError]
-fn interpretCommand g path ctx passArgs =
+fn interpretCommand : GlobalOpts -> Array String -> @cli.Context -> Array String -> Bool -> ParseOutcome ! [@cli.CliError]
+fn interpretCommand g path ctx passArgs explicitJobs =
   let plen = @array.len path
   if plen < 2 then
     ParsePrint (@cli.renderHelp (buildCliApp ()))
@@ -313,6 +335,15 @@ fn interpretCommand g path ctx passArgs =
         let failFast = @cli.getBool ctx (@cli.boolOpt "fail-fast")
         let gen = @cli.getBool ctx (@cli.boolOpt "gen")
         let noSync = @cli.getBool ctx (@cli.boolOpt "no-sync") || @cli.getBool ctx (@cli.boolOpt "check-sync")
+        let offline = @cli.getBool ctx (@cli.boolOpt "offline")
+        let updateSnapshots = @cli.getBool ctx (@cli.boolOpt "update-snapshots")
+        let snapshotUpload = @cli.getBool ctx (@cli.boolOpt "snapshot-upload")
+        let saveLocal = @cli.getBool ctx (@cli.boolOpt "save-local")
+        let saveRemote = @cli.getBool ctx (@cli.boolOpt "save-remote")
+        let recRaw = optStrVal ctx (@cli.stringOpt "record") "auto"
+        let prevRef = optStrVal ctx (@cli.stringOpt "prev") ""
+        let allowCpu = @cli.getBool ctx (@cli.boolOpt "allow-cpu-mismatch")
+        let cmpOvRes = readCompareOverrides ctx
         let pbtRunsRaw = optIntVal ctx (@cli.intOpt "pbt-runs" |> @cli.optDefault 32) 32
         let pbtRuns = if pbtRunsRaw < 0 then 0 else pbtRunsRaw
         let outA = optStrVal ctx (makeOutOpt ()) ""
@@ -320,39 +351,137 @@ fn interpretCommand g path ctx passArgs =
         let genOut = if @str.len outB > 0 then outB else outA
         let sanitizeRaw = @cli.getStrings ctx (makeSanitizeOpt ())
         let timings = @cli.getBool ctx (makeTimingsOpt ())
-        let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+        let rawPaths = @cli.getPosStrings ctx (@cli.variadicPos "paths")
+        let (effDir, fileFilters, dirFilters) = resolveTestPaths g rawPaths
+        let nameFilter = optStrVal ctx (@cli.stringOpt "filter") ""
+        let bench = @cli.getBool ctx (@cli.boolOpt "bench")
+        let releaseFlag = @cli.getBool ctx (makeReleaseOpt ())
+        let devFlag = @cli.getBool ctx (@cli.boolOpt "dev")
+        let timeoutMsRaw = optIntVal ctx (@cli.intOpt "timeout-ms" |> @cli.optDefault 0) 0
+        let timeoutMs = if timeoutMsRaw < 0 then 0 else timeoutMsRaw
+        let warmupIters = optIntVal ctx (@cli.intOpt "warmup" |> @cli.optDefault (-1)) (-1)
+        let fixedIters = optIntVal ctx (@cli.intOpt "iterations" |> @cli.optDefault (-1)) (-1)
+        let buildOnly = @cli.getBool ctx (@cli.boolOpt "build-only")
+        let packageFilter = optStrVal ctx (@cli.stringOpt "package") ""
+        let fileFilterOpt = optStrVal ctx (@cli.stringOpt "file") ""
+        let indexRange = optStrVal ctx (@cli.stringOpt "index") ""
+        let adapterManifest = optStrVal ctx (@cli.stringOpt "adapter") ""
+        let reportMdPath = optStrVal ctx (@cli.stringOpt "report-md") ""
+        let saveBaseline = optStrVal ctx (@cli.stringOpt "save-baseline") ""
+        let baselinePath = optStrVal ctx (@cli.stringOpt "baseline") ""
         let e2e = @cli.getBool ctx (@cli.boolOpt "e2e")
         let allTests = @cli.getBool ctx (@cli.boolOpt "all")
+        let recModeRes = resolveCliRecordMode recRaw saveLocal saveRemote
         if e2e && allTests then ParseErr "TKY-CLI-001" "--e2e and --all are mutually exclusive"
+        else if releaseFlag && devFlag then ParseErr "TKY-CLI-001" "--release and --dev are mutually exclusive"
+        else if bench && (e2e || allTests || gen || mutate) then
+          ParseErr "TKY-CLI-001" "--bench cannot be combined with --e2e, --all, --gen, or --mutate"
         else if (e2e || allTests) && (gen || mutate) then
           ParseErr "TKY-CLI-001" "--e2e and --all cannot be combined with --gen or --mutate"
+        else if snapshotUpload && (noSync || offline) then
+          ParseErr "TKY-CLI-001" "--snapshot-upload cannot be combined with --no-sync or --offline"
+        else if (updateSnapshots || snapshotUpload) && (gen || mutate) then
+          ParseErr "TKY-CLI-001" "--update-snapshots and --snapshot-upload cannot be combined with --gen or --mutate"
         else
-          match parseSanitizeFlags sanitizeRaw with
+          let effRelease = if bench then (not devFlag) else releaseFlag
+          match recModeRes with
             | Err msg -> ParseErr "TKY-CLI-001" msg
-            | Ok sanMode ->
-              match validateWasmTargetFlags @wasm_cm.CmdTest rawTarget false false with
-                | Err pair ->
-                  let (code, msg) = pair
-                  ParseErr code msg
-                | Ok plan ->
-                  match validateSanitizeForTarget sanMode plan.targetName "" with
-                    | Err msg -> ParseErr "TKY-CLI-001" msg
-                    | Ok _ ->
-                      ParseOk g (CmdTest (TestOpts {
-                        discovery = if e2e then @pkg.DiscoverE2E else if allTests then @pkg.DiscoverAllTests else @pkg.DiscoverTest,
-                        dir = resolveEffectiveDir g posDir,
-                        target = plan.targetName,
-                        mutate = mutate,
-                        enableCoverage = enableCov,
-                        maxMutants = maxMut,
-                        failFast = failFast,
-                        timings = timings,
-                        gen = gen,
-                        genOut = genOut,
-                        noSync = noSync,
-                        pbtRuns = pbtRuns,
-                        sanitize = sanMode
-                      }))
+            | Ok recordMode ->
+              if recordMode == "remote" && (noSync || offline) then
+                ParseErr "TKY-CLI-001" "--save-remote / --record remote cannot be combined with --no-sync or --offline"
+              else
+                match cmpOvRes with
+                  | Err msg -> ParseErr "TKY-CLI-001" msg
+                  | Ok cmpOv ->
+                    match parseSanitizeFlags sanitizeRaw with
+                      | Err msg -> ParseErr "TKY-CLI-001" msg
+                      | Ok sanMode ->
+                        match validateWasmTargetFlags @wasm_cm.CmdTest rawTarget false false with
+                          | Err pair ->
+                            let (code, msg) = pair
+                            ParseErr code msg
+                          | Ok plan ->
+                            match validateSanitizeForTarget sanMode plan.targetName "" with
+                              | Err msg -> ParseErr "TKY-CLI-001" msg
+                              | Ok _ ->
+                                ParseOk g (CmdTest (TestOpts {
+                                  discovery =
+                                    if bench then @pkg.DiscoverBench
+                                    else if e2e then @pkg.DiscoverE2E
+                                    else if allTests then @pkg.DiscoverAllTests
+                                    else @pkg.DiscoverTest,
+                                  dir = effDir,
+                                  paths = rawPaths,
+                                  fileFilters = fileFilters,
+                                  dirFilters = dirFilters,
+                                  nameFilter = nameFilter,
+                                  target = plan.targetName,
+                                  bench = bench,
+                                  release = effRelease,
+                                  dev = devFlag,
+                                  explicitJobs = explicitJobs,
+                                  timeoutMs = timeoutMs,
+                                  warmupIters = warmupIters,
+                                  fixedIters = fixedIters,
+                                  buildOnly = buildOnly,
+                                  packageFilter = packageFilter,
+                                  fileFilterOpt = fileFilterOpt,
+                                  indexRange = indexRange,
+                                  adapterManifest = adapterManifest,
+                                  reportMdPath = reportMdPath,
+                                  saveBaseline = saveBaseline,
+                                  baselinePath = baselinePath,
+                                  mutate = mutate,
+                                  enableCoverage = enableCov,
+                                  maxMutants = maxMut,
+                                  failFast = failFast,
+                                  timings = timings,
+                                  gen = gen,
+                                  genOut = genOut,
+                                  noSync = noSync,
+                                  offline = offline,
+                                  pbtRuns = pbtRuns,
+                                  updateSnapshots = updateSnapshots,
+                                  snapshotUpload = snapshotUpload,
+                                  recordMode = recordMode,
+                                  prevRef = prevRef,
+                                  allowCpuMismatch = allowCpu,
+                                  compareOverrides = cmpOv,
+                                  sanitize = sanMode
+                                }))
+      | "compare" ->
+        let fromRef = optStrVal ctx (@cli.stringOpt "from") ""
+        let toRef = optStrVal ctx (@cli.stringOpt "to") ""
+        let kind = optStrVal ctx (@cli.stringOpt "kind") "test-unit"
+        let profile0 = optStrVal ctx (@cli.stringOpt "target-profile") ""
+        let profile =
+          if @str.len profile0 > 0 then profile0
+          else if kind == "bench" || kind == "benchmark" then "native-release"
+          else "native-debug"
+        let scope = optStrVal ctx (@cli.stringOpt "scope") "workspace"
+        let cpu = optStrVal ctx (@cli.stringOpt "cpu") ""
+        let allowCpu = @cli.getBool ctx (@cli.boolOpt "allow-cpu-mismatch")
+        let noSync = @cli.getBool ctx (@cli.boolOpt "no-sync") || @cli.getBool ctx (@cli.boolOpt "offline")
+        let fmt = optStrVal ctx (@cli.stringOpt "format") "text"
+        let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+        if @str.len fromRef == 0 || @str.len toRef == 0 then
+          ParseErr "TKY-CLI-001" "compare requires both --from <ref> and --to <ref>"
+        else if fmt != "text" && fmt != "markdown" && fmt != "json" then
+          ParseErr "TKY-CLI-001" ("invalid --format '" ++ fmt ++ "'; expected text, markdown, or json")
+        else
+          match @run_store.parseRunKind kind with
+            | Err msg -> ParseErr "TKY-CLI-001" msg
+            | Ok _ ->
+              match readCompareOverrides ctx with
+                | Err msg -> ParseErr "TKY-CLI-001" msg
+                | Ok cmpOv ->
+                  ParseOk g (CmdCompare (CompareOpts {
+                    dir = resolveEffectiveDir g posDir,
+                    fromRef = fromRef, toRef = toRef, kind = kind,
+                    targetProfile = profile, scope = scope, cpu = cpu,
+                    allowCpuMismatch = allowCpu, noSync = noSync, format = fmt,
+                    compareOverrides = cmpOv
+                  }))
       | "fsl" ->
         let noSync = @cli.getBool ctx (@cli.boolOpt "no-sync") || @cli.getBool ctx (@cli.boolOpt "check-sync")
         let initFsl = @cli.getBool ctx (@cli.boolOpt "init-fsl")
@@ -376,34 +505,66 @@ fn interpretCommand g path ctx passArgs =
       | "lsp" ->
         ParseOk g CmdLsp
       | "ide" ->
-        let loc = optStrVal ctx (@cli.stringOpt "loc") ""
-        let sym = optStrVal ctx (@cli.stringOpt "symbol") ""
-        let newName = optStrVal ctx (@cli.stringOpt "new-name") ""
-        let fpath = optStrVal ctx (@cli.stringOpt "path") ""
-        let query = optStrVal ctx (@cli.stringOpt "query") ""
-        let outPath = optStrVal ctx (makeOutOpt ()) ""
-        let radius = optIntVal ctx (@cli.intOpt "radius" |> @cli.optDefault 3) 3
-        let apply = @cli.getBool ctx (@cli.boolOpt "apply")
-        let includeStd = @cli.getBool ctx (@cli.boolOpt "include-std")
-        let arg = posStrVal ctx (@cli.optionalPos "arg") ""
-        let effSym = if @str.len sym > 0 then sym else arg
-        let effPath = if @str.len fpath > 0 then fpath else arg
-        let effQuery = if @str.len query > 0 then query else arg
-        ParseOk g (CmdIde (IdeOpts {
-          hintFn = optStrVal ctx (@cli.stringOpt "fn" |> @cli.optDefault "") "",
-          hintLines = optStrVal ctx (@cli.stringOpt "lines" |> @cli.optDefault "") "",
-          sub = sub1,
-          dir = resolveEffectiveDir g "",
-          symbol = effSym,
-          newName = newName,
-          loc = loc,
-          path = effPath,
-          query = effQuery,
-          outPath = outPath,
-          radius = radius,
-          apply = apply,
-          includeStd = includeStd
-        }))
+        if sub1 == "ir" || sub1 == "ir-diff" then
+          let stageDefault = if sub1 == "ir" then "both" else "llvm"
+          let stage = optStrVal ctx (@cli.stringOpt "stage") stageDefault
+          let symA = optStrVal ctx (@cli.stringOpt "symbol") ""
+          let symB = optStrVal ctx (@cli.stringOpt "fn") ""
+          let sym = if @str.len symA > 0 then symA else symB
+          let pFilter = optStrVal ctx (@cli.stringOpt "path") ""
+          let target = optStrVal ctx (makeTargetOpt ()) "native"
+          let rel = @cli.getBool ctx (makeReleaseOpt ())
+          let norm = @cli.getBool ctx (@cli.boolOpt "normalize")
+          let noCoro = @cli.getBool ctx (@cli.boolOpt "no-coro")
+          let outPath = optStrVal ctx (makeOutOpt ()) ""
+          let baseline = if sub1 == "ir-diff" then optStrVal ctx (@cli.stringOpt "baseline") "" else ""
+          let fromF = if sub1 == "ir-diff" then optStrVal ctx (@cli.stringOpt "from") "" else ""
+          let toF = if sub1 == "ir-diff" then optStrVal ctx (@cli.stringOpt "to") "" else ""
+          let vsRel = if sub1 == "ir-diff" then @cli.getBool ctx (@cli.boolOpt "against-release") else false
+          let posDir = posStrVal ctx (@cli.optionalPos "dir") ""
+          if stage != "mir" && stage != "llvm" && stage != "both" then
+            ParseErr "TKY-CLI-001" ("invalid --stage '" ++ stage ++ "'; expected mir, llvm, or both")
+          else if sub1 == "ir-diff" && @str.len baseline == 0 && @str.len fromF == 0 && @str.len toF == 0 && not vsRel then
+            ParseErr "TKY-CLI-001" "ide ir-diff requires --baseline <file>, --from <file> --to <file>, or --against-release"
+          else if sub1 == "ir-diff" && ((@str.len fromF > 0) != (@str.len toF > 0)) then
+            ParseErr "TKY-CLI-001" "ide ir-diff requires both --from and --to"
+          else
+            ParseOk g (CmdIdeIr (IdeIrOpts {
+              dir = resolveEffectiveDir g posDir,
+              sub = sub1, stage = stage, symbol = sym, path = pFilter,
+              target = target, release = rel, normalize = norm, includeCoro = not noCoro,
+              outPath = outPath, baseline = baseline, fromFile = fromF, toFile = toF,
+              againstRelease = vsRel
+            }))
+        else
+          let loc = optStrVal ctx (@cli.stringOpt "loc") ""
+          let sym = optStrVal ctx (@cli.stringOpt "symbol") ""
+          let newName = optStrVal ctx (@cli.stringOpt "new-name") ""
+          let fpath = optStrVal ctx (@cli.stringOpt "path") ""
+          let query = optStrVal ctx (@cli.stringOpt "query") ""
+          let outPath = optStrVal ctx (makeOutOpt ()) ""
+          let radius = optIntVal ctx (@cli.intOpt "radius" |> @cli.optDefault 3) 3
+          let apply = @cli.getBool ctx (@cli.boolOpt "apply")
+          let includeStd = @cli.getBool ctx (@cli.boolOpt "include-std")
+          let arg = posStrVal ctx (@cli.optionalPos "arg") ""
+          let effSym = if @str.len sym > 0 then sym else arg
+          let effPath = if @str.len fpath > 0 then fpath else arg
+          let effQuery = if @str.len query > 0 then query else arg
+          ParseOk g (CmdIde (IdeOpts {
+            hintFn = optStrVal ctx (@cli.stringOpt "fn" |> @cli.optDefault "") "",
+            hintLines = optStrVal ctx (@cli.stringOpt "lines" |> @cli.optDefault "") "",
+            sub = sub1,
+            dir = resolveEffectiveDir g "",
+            symbol = effSym,
+            newName = newName,
+            loc = loc,
+            path = effPath,
+            query = effQuery,
+            outPath = outPath,
+            radius = radius,
+            apply = apply,
+            includeStd = includeStd
+          }))
       | "info" ->
         let target = optStrVal ctx (@cli.stringOpt "target" |> @cli.optDefault "all") "all"
         let diffTarget = optStrVal ctx (@cli.stringOpt "diff-target") ""
@@ -683,6 +844,81 @@ fn lintRejectionOutcome () =
     "TKY-CLI-LINT-UNIFIED"
     "subcommand 'lint' does not exist; linting and formatting are unified into 'tky check'. Run 'tky check' or 'tky check --fix' instead."
 
+fn resolveCliRecordMode : String -> Bool -> Bool -> Result String String
+fn resolveCliRecordMode raw saveLocal saveRemote =
+  let base = @str.trim raw
+  if base != "auto" && base != "none" && base != "local" && base != "remote" then
+    Err ("invalid --record mode '" ++ base ++ "'; expected auto, none, local, or remote")
+  else if saveLocal && saveRemote then
+    Err "cannot combine --save-local and --save-remote"
+  else if saveLocal && base != "auto" && base != "local" then
+    Err ("conflicting record flags: --save-local vs --record " ++ base)
+  else if saveRemote && base != "auto" && base != "remote" then
+    Err ("conflicting record flags: --save-remote vs --record " ++ base)
+  else if saveLocal then Ok "local"
+  else if saveRemote then Ok "remote"
+  else Ok base
+
+fn readCompareOverrides : @cli.Context -> Result @run_store.CompareOverrides String ! [@cli.CliError]
+fn readCompareOverrides ctx =
+  let modeRaw = @str.trim (optStrVal ctx (@cli.stringOpt "compare-mode") "")
+  let strictFlag = @cli.getBool ctx (@cli.boolOpt "strict") || @cli.getBool ctx (@cli.boolOpt "strict-compare")
+  let effMode =
+    if strictFlag && modeRaw == "significant" then ""
+    else if strictFlag then "strict"
+    else modeRaw
+  if strictFlag && modeRaw == "significant" then
+    Err "cannot combine --strict / --strict-compare with --compare-mode significant"
+  else if @str.len effMode > 0 && effMode != "significant" && effMode != "strict" then
+    Err ("invalid --compare-mode '" ++ effMode ++ "'; expected significant or strict")
+  else
+    let ov = @run_store.CompareOverrides {
+      compareMode = effMode,
+      alpha = optStrVal ctx (@cli.stringOpt "alpha") "",
+      benchMinPct = optStrVal ctx (@cli.stringOpt "bench-min-pct") "",
+      benchMadMult = optStrVal ctx (@cli.stringOpt "bench-mad-mult") "",
+      testMinPct = optStrVal ctx (@cli.stringOpt "test-min-pct") "",
+      testMinMs = optStrVal ctx (@cli.stringOpt "test-min-ms") "",
+      compileMinPct = optStrVal ctx (@cli.stringOpt "compile-min-pct") "",
+      compileMinMs = optStrVal ctx (@cli.stringOpt "compile-min-ms") "",
+      rssMinPct = optStrVal ctx (@cli.stringOpt "rss-min-pct") "",
+      rssMinKb = optStrVal ctx (@cli.stringOpt "rss-min-kb") "",
+      sizeMinPct = optStrVal ctx (@cli.stringOpt "size-min-pct") "",
+      sizeMinBytes = optStrVal ctx (@cli.stringOpt "size-min-bytes") "",
+      coverageMinPp = optStrVal ctx (@cli.stringOpt "coverage-min-pp") ""
+    }
+    match @run_store.applyCompareOverrides (@run_store.defaultCompareThresholds ()) ov with
+      | Err msg -> Err msg
+      | Ok _ -> Ok ov
+
+fn benchRejectionOutcome : Unit -> ParseOutcome
+fn benchRejectionOutcome () =
+  ParseErr
+    "TKY-CLI-BENCH-UNIFIED"
+    "subcommand 'bench' does not exist; benchmarks are unified into 'tky test --bench'. Run 'tky test --bench' instead."
+
+fn rewriteCompareFlagsLoop : Array String -> Int -> MutableArray String -> Array String with { Mut }
+fn rewriteCompareFlagsLoop xs i out =
+  if i < 0 || i >= @array.len xs then @mutableArray.toArray out
+  else
+    let tok = @array.at xs i
+    let _ =
+      if tok == "--bench" then
+        let _ = @mutableArray.push out "--kind"
+        @mutableArray.push out "bench"
+      else @mutableArray.push out tok
+    rewriteCompareFlagsLoop xs (i + 1) out
+
+fn rewriteTestCompareArgv : Array String -> Int -> Array String
+fn rewriteTestCompareArgv argv cmdIdx =
+  let prefix =
+    match @array.slice argv 0 cmdIdx with
+      | Some s -> s
+      | None -> []
+  let tail0 = sliceAfterIndex argv (cmdIdx + 2)
+  let tail = @mut.withLocalMut (\() -> rewriteCompareFlagsLoop tail0 0 (@mutableArray.new ()))
+  @array.concat prefix (@array.concat ["compare"] tail)
+
 pub fn parseDriverArgs : DriverEnv -> ParseOutcome
 pub fn parseDriverArgs env =
   let argv = env.argv
@@ -698,18 +934,17 @@ pub fn parseDriverArgs env =
         if cmdName == "lint" then
           lintRejectionOutcome ()
         else if cmdName == "bench" then
-          match @mut.withLocalMut (\() -> rawJobArgs env cmdIdx 0 None (@mutableArray.new ())) with
-            | Err msg -> ParseErr "TKY-CLI-INVALID-VALUE" ("invalid --jobs: " ++ msg)
-            | Ok pair ->
-              let (jobs, rest) = pair
-              let g = extractPreGlobalOpts env jobs
-              ParseOk g (CmdBench (BenchOpts { rawArgs = rest }))
+          benchRejectionOutcome ()
+        else if cmdName == "test" && cmdIdx >= 0 && @array.getOr argv (cmdIdx + 1) "" == "compare" then
+          let rewritten = rewriteTestCompareArgv argv cmdIdx
+          parseDriverArgs (DriverEnv { argv = rewritten, env = env.env, config = env.config })
         else if cmdName == "coverage" then
           let g = extractPreGlobalOpts env 0
           let sub = @array.getOr argv (cmdIdx + 1) "analyze"
           let rest = sliceAfterIndex argv (cmdIdx + 2)
           ParseOk g (CmdCoverage (CoverageOpts { sub = sub, rawArgs = rest }))
         else
+          let explicitJobs = hasExplicitJobsArg env
           let app = buildCliApp ()
           let gDefs = makeGlobalOptDefs ()
           let cfg = @cli.runConfigFull argv env.env (\() -> Ok env.config) false
@@ -719,7 +954,7 @@ pub fn parseDriverArgs env =
             if g.showSchema then
               ParsePrint (renderCliSchema ())
             else
-              interpretCommand g res.commandPath res.context res.passthrough
+              interpretCommand g res.commandPath res.context res.passthrough explicitJobs
           )
             |> catch
               | @cli.CliError { kind, message } ->
@@ -729,6 +964,7 @@ pub fn parseDriverArgs env =
                   | @cli.CompletionRequested _ text -> ParsePrint text
                   | @cli.UnknownCommand name _ ->
                     if name == "lint" then lintRejectionOutcome ()
+                    else if name == "bench" then benchRejectionOutcome ()
                     else ParseErr "TKY-CLI-UNKNOWN-CMD" message
                   | @cli.UnknownFlag _ _ -> ParseErr "TKY-CLI-UNKNOWN-FLAG" message
                   | @cli.MissingRequired _ -> ParseErr "TKY-CLI-MISSING-REQUIRED" message

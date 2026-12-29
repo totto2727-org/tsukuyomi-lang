@@ -1,0 +1,196 @@
+-- Historical ABI, wide SIMD boxing, musttail register-budget, and FFI NUL-byte regression guards.
+
+fn asrCheckWideSimdFast : @simd_opt.SimdTy -> Bool -> String -> Unit with { Mut, Test }
+fn asrCheckWideSimdFast sty expectFast label =
+  let f = @mir.MirFn {
+    symbol = "tky_ws_" ++ label,
+    paramCount = 1,
+    localsCount = 2,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MSimdBinary 1 sty @simd_opt.SBinAdd 0 0
+    ],
+    retLocal = 1,
+    simdLocalTys = [(0, sty), (1, sty)]
+  }
+  let prm = @mutableMap.new ()
+  let _ = @mutableMap.set prm f.symbol (@mir.MirFnParamRetMeta {
+    fallible = false,
+    paramTys = [@mir.MvSimd sty],
+    retTy = @mir.MvSimd sty
+  })
+  let prog = @mir.MirProgram {
+    moduleName = "wide_simd_" ++ label,
+    functions = [f], closures = [],
+    foreignDecls = [], tsForeignDecls = [], swiftForeignDecls = [],
+    kotlinForeignDecls = [], wasmForeignDecls = [], exports = [],
+    cSources = [], nativeLibs = [], entryFn = ""
+  }
+  let meta = @mir.analyzeFastFunctions prog prm
+  @test.assertEq (@mutableMap.has meta.fastFns f.symbol) expectFast
+
+test "wide SIMD (>4 chunks) is excluded from fast ABI and boxes across direct calls" =
+  let ty4 = @simd_opt.mkSimdTy @simd_opt.SeF64 8
+  let ty8 = @simd_opt.mkSimdTy @simd_opt.SeF64 16
+  let tyF32x32 = @simd_opt.mkSimdTy @simd_opt.SeF32 32
+  let _ = @test.assertEq (@simd_opt.simdChunkCount ty4) 4
+  let _ = @test.assertEq (@simd_opt.simdChunkCount ty8) 8
+  let _ = @test.assertEq (@simd_opt.simdChunkCount tyF32x32) 8
+  let _ = asrCheckWideSimdFast ty4 true "f64x8"
+  let _ = asrCheckWideSimdFast ty8 false "f64x16"
+  let _ = asrCheckWideSimdFast tyF32x32 false "f32x32"
+  -- Verify real .tky source lowering keeps 4-chunk direct call fast and 8-chunk direct call boxed.
+  let src =
+    "pub fn id4 : Simd F64 8 -> Simd F64 8\n" ++
+    "pub fn id4 x = x\n" ++
+    "pub fn call4 : Simd F64 8 -> Simd F64 8\n" ++
+    "pub fn call4 x = id4 x\n" ++
+    "pub fn id8 : Simd F64 16 -> Simd F64 16\n" ++
+    "pub fn id8 x = x\n" ++
+    "pub fn call8 : Simd F64 16 -> Simd F64 16\n" ++
+    "pub fn call8 x = id8 x\n"
+  let r = irRegCompile "reg_wide_simd" "" src |> catch | IoError { message } -> @test.fail message
+  let _ = @test.assertTrue (@str.contains r.ir "_id4.fast(")
+  let _ = @test.assertTrue (not (@str.contains r.ir "_id8.fast("))
+  let _ = @test.assertTrue (not (@str.contains r.ir "_call8.fast("))
+  -- Verify synthetic MIR wide-SIMD boxed direct call agrees on [2 x i64] ABI across targets.
+  let fCallee = @mir.MirFn {
+    symbol = "tky_wide_callee",
+    paramCount = 1,
+    localsCount = 4,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MSimdUnbox 1 ty8 0,
+      @mir.MSimdUnary 2 ty8 @simd_opt.SUnNeg 1,
+      @mir.MSimdBox 3 ty8 2
+    ],
+    retLocal = 3,
+    simdLocalTys = [(1, ty8), (2, ty8)]
+  }
+  let fCaller = @mir.MirFn {
+    symbol = "tky_wide_caller",
+    paramCount = 1,
+    localsCount = 2,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MCallDirect 1 "tky_wide_callee" [0] ""
+    ],
+    retLocal = 1,
+    simdLocalTys = []
+  }
+  let prog = @mir.MirProgram {
+    moduleName = "wide_simd_abi",
+    functions = [fCallee, fCaller], closures = [],
+    foreignDecls = [], tsForeignDecls = [], swiftForeignDecls = [],
+    kotlinForeignDecls = [], wasmForeignDecls = [], exports = [],
+    cSources = [], nativeLibs = [], entryFn = ""
+  }
+  let triples = ["x86_64-unknown-linux-gnu", "arm64-apple-macosx14.0.0", "wasm32-unknown-unknown"]
+  let _ = @array.map (\tr ->
+    let ir = generateLlvmWithCoroPlan prog (@mir.emptyOptMeta ()) (@mir_coro.emptyCoroPlan ()) (sampleOptsL tr true false)
+    let _ = wbAssertUniqueSsaAndLabelsL ir
+    let _ = @test.assertTrue (not (@str.contains ir "@tky_wide_callee.fast("))
+    let _ = @test.assertTrue (@str.contains ir "@tky_wide_callee(")
+    let _ = @test.assertTrue (@str.contains ir "@tky_simd_unbox_ptr(")
+    @test.assertTrue (@str.contains ir "@tky_simd_box(")) triples
+  ()
+
+test "x86_64-linux fastcc musttail enforces mixed GPR/XMM and SIMD return-register budgets" =
+  let r4iiid = @mir.MvFlatBox 0 [@mir.MvInt, @mir.MvInt, @mir.MvInt, @mir.MvF64]
+  let r5iiiid = @mir.MvFlatBox 0 [@mir.MvInt, @mir.MvInt, @mir.MvInt, @mir.MvInt, @mir.MvF64]
+  let s3 = @mir.MvSimd (@simd_opt.mkSimdTy @simd_opt.SeF64 6)
+  let s4 = @mir.MvSimd (@simd_opt.mkSimdTy @simd_opt.SeF64 8)
+  let _ = @test.assertTrue (@codegen_llvm_opt.retTyFitsMusttailRegsL @codegen_llvm_rt.AbiX8664Linux false r4iiid)
+  let _ = @test.assertTrue (not (@codegen_llvm_opt.retTyFitsMusttailRegsL @codegen_llvm_rt.AbiX8664Linux false r5iiiid))
+  let _ = @test.assertTrue (@codegen_llvm_opt.retTyFitsMusttailRegsL @codegen_llvm_rt.AbiAarch64Linux false r5iiiid)
+  let _ = @test.assertTrue (@codegen_llvm_opt.retTyFitsMusttailRegsL @codegen_llvm_rt.AbiX8664Linux false s3)
+  let _ = @test.assertTrue (not (@codegen_llvm_opt.retTyFitsMusttailRegsL @codegen_llvm_rt.AbiX8664Linux false s4))
+  let _ = @test.assertTrue (@codegen_llvm_opt.retTyFitsMusttailRegsL @codegen_llvm_rt.AbiAarch64Linux false s4)
+  -- Real source-to-IR check for self-tail loop vs mutual fastcc musttail on x86_64-linux.
+  let src =
+    "pub(all) record Flt3 { x : F64, y : F64, z : F64 }\n" ++
+    "pub(all) record Flt4 { x : F64, y : F64, z : F64, w : F64 }\n" ++
+    "pub fn recFlt3 : Int -> Flt3 -> Flt3\n" ++
+    "pub fn recFlt3 n acc = if n <= 0 then acc else recFlt3 (n - 1) (Flt3 { x = acc.x + 1.0, y = acc.y, z = acc.z })\n" ++
+    "pub fn recFlt3A : Int -> Flt3 -> Flt3\n" ++
+    "pub fn recFlt3B : Int -> Flt3 -> Flt3\n" ++
+    "pub fn recFlt3A n acc = if n <= 0 then acc else recFlt3B (n - 1) (Flt3 { x = acc.x + 1.0, y = acc.y, z = acc.z })\n" ++
+    "pub fn recFlt3B n acc = if n <= 0 then acc else recFlt3A (n - 1) (Flt3 { x = acc.x, y = acc.y + 1.0, z = acc.z })\n" ++
+    "pub fn recFlt4A : Int -> Flt4 -> Flt4\n" ++
+    "pub fn recFlt4B : Int -> Flt4 -> Flt4\n" ++
+    "pub fn recFlt4A n acc = if n <= 0 then acc else recFlt4B (n - 1) (Flt4 { x = acc.x + 1.0, y = acc.y, z = acc.z, w = acc.w })\n" ++
+    "pub fn recFlt4B n acc = if n <= 0 then acc else recFlt4A (n - 1) (Flt4 { x = acc.x, y = acc.y + 1.0, z = acc.z, w = acc.w })\n"
+  let r = irRegCompile "reg_flt_musttail" "" src |> catch | IoError { message } -> @test.fail message
+  let selfRaw = irRegExtractRawFn r.ir "_recFlt3.fast("
+  let f3Body = irRegExtractNormalizedFn r.ir "_recFlt3A.fast("
+  let f4Body = irRegExtractNormalizedFn r.ir "_recFlt4A.fast("
+  let _ = @test.assertTrue (@str.contains selfRaw "tky_tail_loop:")
+  let _ = @test.assertTrue (not (@str.contains selfRaw "call fastcc"))
+  let _ = @test.assertTrue (@str.contains f3Body "musttail call fastcc")
+  let _ = @test.assertTrue (not (@str.contains f4Body "musttail call fastcc"))
+  @test.assertTrue (@str.contains f4Body "tail call fastcc")
+
+test "multi-FString foreign calls emit tky_str_cstr_nonul across all 4 ABIs and coro lowering" =
+  let fMulti = @mir.MirFn {
+    symbol = "tky_multi_fstr",
+    paramCount = 2,
+    localsCount = 3,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MAssignCopy 1 (@mir.PParam 1),
+      @mir.MCallForeign 2 "tky_ext_pair" [
+        @mir.MirForeignArg { local = 0, ty = @mir.FString },
+        @mir.MirForeignArg { local = 1, ty = @mir.FString }
+      ] @mir.FInt
+    ],
+    retLocal = 2,
+    simdLocalTys = []
+  }
+  let fCoro = @mir.MirFn {
+    symbol = "tky_coro_fstr",
+    paramCount = 1,
+    localsCount = 3,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MCallBuiltin 1 "fiber.yieldNow" [] "",
+      @mir.MCallForeign 2 "tky_ext_pair" [
+        @mir.MirForeignArg { local = 0, ty = @mir.FString },
+        @mir.MirForeignArg { local = 0, ty = @mir.FString }
+      ] @mir.FInt
+    ],
+    retLocal = 2,
+    simdLocalTys = []
+  }
+  let fExempt = @mir.MirFn {
+    symbol = "tky_doc_caller",
+    paramCount = 2,
+    localsCount = 3,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MAssignCopy 1 (@mir.PParam 1),
+      @mir.MCallForeign 2 "tky_doc_send" [
+        @mir.MirForeignArg { local = 0, ty = @mir.FInt },
+        @mir.MirForeignArg { local = 1, ty = @mir.FString }
+      ] @mir.FUnit
+    ],
+    retLocal = 2,
+    simdLocalTys = []
+  }
+  let prog = @mir.MirProgram {
+    moduleName = "ffi_nul_guard",
+    functions = [fMulti, fCoro, fExempt], closures = [],
+    foreignDecls = [
+      @mir.MirForeignDecl { cSymbol = "tky_ext_pair", params = [@mir.FString, @mir.FString], ret = @mir.FInt },
+      @mir.MirForeignDecl { cSymbol = "tky_doc_send", params = [@mir.FInt, @mir.FString], ret = @mir.FUnit }
+    ],
+    tsForeignDecls = [], swiftForeignDecls = [], kotlinForeignDecls = [], wasmForeignDecls = [],
+    exports = [], cSources = [], nativeLibs = [], entryFn = ""
+  }
+  let coroPlan = @mir_coro.lowerCoroPlan prog None
+  let triples = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "arm64-apple-macosx14.0.0", "wasm32-unknown-unknown"]
+  let _ = @array.map (\tr ->
+    let ir = generateLlvmWithCoroPlan prog (@mir.emptyOptMeta ()) coroPlan (sampleOptsL tr true false)
+    let _ = wbAssertUniqueSsaAndLabelsL ir
+    let _ = @test.assertTrue (irRegCountSubstr ir "call ptr @tky_str_cstr_nonul(" >= 4)
+    @test.assertEq (irRegCountSubstr ir "call ptr @tky_str_cstr(") 1) triples
+  ()

@@ -1,0 +1,311 @@
+-- Generic ABBA interleaved benchmark runner over BenchTargetAdapter and RunStore conversion.
+
+pub(all) record AbbaBenchResult {
+  workload : String,
+  lang : String,
+  baselineLang : String,
+  threads : Int,
+  iterations : Int,
+  samplesNs : Array Int,
+  madNs : Int,
+  iqrNs : Int,
+  medianNs : Int,
+  meanNs : Int,
+  p95Ns : Int,
+  compileMs : Int,
+  rawBytes : Int,
+  strippedBytes : Int,
+  zstdBytes : Int,
+  gzipBytes : Int,
+  brotliBytes : Int,
+  peakRssKb : Int,
+  rssSamplesKb : Array Int,
+  rssMadKb : Int,
+  checksum : String,
+  rcLeaks : Int,
+  baselineRatioBps : Int,
+  ok : Bool,
+  errorMessage : String
+}
+
+fn rcWarmup : ExternalLangAdapter -> WorkloadSpec -> BenchBuildArtifact -> Int -> Result Unit String with { BenchTargetAdapter }
+fn rcWarmup adapter w art remaining =
+  if remaining <= 0 then Ok ()
+  else
+    match BenchTargetAdapter.runOnce adapter w art with
+      | Err msg -> Err msg
+      | Ok run ->
+        if run.exitCode != 0 then Err ("warmup failed for " ++ adapter.lang ++ "/" ++ w.name)
+        else rcWarmup adapter w art (remaining - 1)
+
+fn rcRecordSample :
+  ExternalLangAdapter -> WorkloadSpec -> BenchBuildArtifact ->
+  MutableArray Int -> MutableArray Int -> Ref -> Ref -> Ref -> String ->
+  Result String String with { BenchTargetAdapter, Mut }
+fn rcRecordSample adapter w art times rssList maxRss leakSum lastChkRef expected =
+  match BenchTargetAdapter.runOnce adapter w art with
+    | Err msg -> Err msg
+    | Ok run ->
+      if run.exitCode != 0 then
+        Err ("benchmark exited non-zero (" ++ @int.toString run.exitCode ++ ") for " ++ adapter.lang ++ "/" ++ w.name)
+      else if @str.len expected > 0 && run.checksum != expected then
+        Err ("checksum mismatch for " ++ adapter.lang ++ "/" ++ w.name ++ ": expected '" ++ expected ++ "', got '" ++ run.checksum ++ "'")
+      else
+        let _ = @mutableArray.push times run.elapsedNs
+        let _ = @mutableArray.push rssList run.peakRssKb
+        let curMax = @ref.get maxRss
+        let _ = if run.peakRssKb > curMax then @ref.set maxRss run.peakRssKb else ()
+        let _ = @ref.set leakSum (@ref.get leakSum + run.rcLeaks)
+        let _ = @ref.set lastChkRef (if @str.len run.checksum > 0 then 1 else 0)
+        Ok run.checksum
+
+fn rcAbbaLoop :
+  ExternalLangAdapter -> BenchBuildArtifact ->
+  ExternalLangAdapter -> BenchBuildArtifact ->
+  WorkloadSpec -> Int -> Int ->
+  MutableArray Int -> MutableArray Int -> Ref -> Ref -> Ref ->
+  MutableArray Int -> MutableArray Int -> Ref -> Ref -> Ref ->
+  String -> String ->
+  Result (String, String) String with { BenchTargetAdapter, Mut }
+fn rcAbbaLoop baseA baseArt candA candArt w pairIdx pairs bTimes bRssList bRss bLeaks bChk cTimes cRssList cRss cLeaks cChk lastBaseChk lastCandChk =
+  if pairIdx >= pairs then Ok (lastBaseChk, lastCandChk)
+  else
+    -- Interleaved ABBA order cancels thermal and background load drift across pairs.
+    match rcRecordSample baseA w baseArt bTimes bRssList bRss bLeaks bChk w.expectedChecksum with
+      | Err msg -> Err msg
+      | Ok bc1 ->
+        match rcRecordSample candA w candArt cTimes cRssList cRss cLeaks cChk w.expectedChecksum with
+          | Err msg -> Err msg
+          | Ok cc1 ->
+            match rcRecordSample candA w candArt cTimes cRssList cRss cLeaks cChk w.expectedChecksum with
+              | Err msg -> Err msg
+              | Ok cc2 ->
+                match rcRecordSample baseA w baseArt bTimes bRssList bRss bLeaks bChk w.expectedChecksum with
+                  | Err msg -> Err msg
+                  | Ok bc2 ->
+                    let effB = if @str.len bc2 > 0 then bc2 else bc1
+                    let effC = if @str.len cc2 > 0 then cc2 else cc1
+                    rcAbbaLoop baseA baseArt candA candArt w (pairIdx + 1) pairs bTimes bRssList bRss bLeaks bChk cTimes cRssList cRss cLeaks cChk effB effC
+
+fn rcFinalizeOne :
+  String -> String -> String -> Int -> BenchBuildArtifact ->
+  Array Int -> Array Int -> Int -> Int -> String -> Int -> AbbaBenchResult
+fn rcFinalizeOne workload lang baselineLang threads art samples rssSamples peakRssKb leaks checksum ratioBps =
+  let st = computeStatsFromSamples (lang ++ "/" ++ workload) "" "" 0 "native" "adapter" true 0 samples leaks 0
+  let ok = leaks == 0
+  let errMsg = if leaks > 0 then "Perceus RC leak detected: live_allocations=" ++ @int.toString leaks else ""
+  AbbaBenchResult {
+    workload = workload,
+    lang = lang,
+    baselineLang = baselineLang,
+    threads = threads,
+    iterations = st.iterations,
+    samplesNs = samples,
+    madNs = @run_store.madInt samples,
+    iqrNs = @run_store.iqrInt samples,
+    medianNs = st.medianNs,
+    meanNs = st.meanNs,
+    p95Ns = st.p95Ns,
+    compileMs = art.compileMs,
+    rawBytes = art.rawBytes,
+    strippedBytes = art.strippedBytes,
+    zstdBytes = art.zstdBytes,
+    gzipBytes = art.gzipBytes,
+    brotliBytes = art.brotliBytes,
+    peakRssKb = peakRssKb,
+    rssSamplesKb = rssSamples,
+    rssMadKb = @run_store.madInt rssSamples,
+    checksum = checksum,
+    rcLeaks = leaks,
+    baselineRatioBps = ratioBps,
+    ok = ok,
+    errorMessage = errMsg
+  }
+
+pub fn runAbbaBenchPair :
+  ExternalLangAdapter -> BenchBuildArtifact ->
+  ExternalLangAdapter -> BenchBuildArtifact ->
+  WorkloadSpec -> Int -> Int ->
+  Result (AbbaBenchResult, AbbaBenchResult) String with { BenchTargetAdapter, Mut }
+pub fn runAbbaBenchPair baseA baseArt candA candArt w warmupIters pairs =
+  let effPairs = if pairs > 0 then pairs else 2
+  match rcWarmup baseA w baseArt warmupIters with
+    | Err msg -> Err msg
+    | Ok _ ->
+      match rcWarmup candA w candArt warmupIters with
+        | Err msg -> Err msg
+        | Ok _ ->
+          let bTimes = @mutableArray.new ()
+          let bRssList = @mutableArray.new ()
+          let bRss = @ref.new 0
+          let bLeaks = @ref.new 0
+          let bChk = @ref.new 0
+          let cTimes = @mutableArray.new ()
+          let cRssList = @mutableArray.new ()
+          let cRss = @ref.new 0
+          let cLeaks = @ref.new 0
+          let cChk = @ref.new 0
+          match rcAbbaLoop baseA baseArt candA candArt w 0 effPairs bTimes bRssList bRss bLeaks bChk cTimes cRssList cRss cLeaks cChk "" "" with
+            | Err msg -> Err msg
+            | Ok (bc, cc) ->
+              let bArr = @mutableArray.toArray bTimes
+              let bRssArr = @mutableArray.toArray bRssList
+              let cArr = @mutableArray.toArray cTimes
+              let cRssArr = @mutableArray.toArray cRssList
+              let bRes0 = rcFinalizeOne w.name baseA.lang baseA.lang w.threads baseArt bArr bRssArr (@ref.get bRss) (@ref.get bLeaks) bc 10000
+              let cSt = computeStatsFromSamples "" "" "" 0 "native" "adapter" true 0 cArr 0 0
+              let ratioBps = if bRes0.medianNs > 0 then (cSt.medianNs * 10000) / bRes0.medianNs else 0
+              let cRes = rcFinalizeOne w.name candA.lang baseA.lang w.threads candArt cArr cRssArr (@ref.get cRss) (@ref.get cLeaks) cc ratioBps
+              Ok (bRes0, cRes)
+
+fn rcFilterAdaptersByLang : Array ExternalLangAdapter -> String -> Bool -> Int -> MutableArray ExternalLangAdapter -> Array ExternalLangAdapter with { Mut }
+fn rcFilterAdaptersByLang xs lang matchEq i out =
+  if i < 0 || i >= @array.len xs then @mutableArray.toArray out
+  else (
+    let a = @array.at xs i
+    let keep = if matchEq then a.lang == lang else a.lang != lang
+    let _ = if keep then @mutableArray.push out a else ()
+    rcFilterAdaptersByLang xs lang matchEq (i + 1) out
+  )
+
+fn rcFilterBaselineAdapters : Array ExternalLangAdapter -> Int -> MutableArray ExternalLangAdapter -> Array ExternalLangAdapter with { Mut }
+fn rcFilterBaselineAdapters xs i out =
+  if i < 0 || i >= @array.len xs then @mutableArray.toArray out
+  else (
+    let a = @array.at xs i
+    let _ = if a.isBaseline then @mutableArray.push out a else ()
+    rcFilterBaselineAdapters xs (i + 1) out
+  )
+
+fn rcFindBaselineAdapter : AdapterSuiteManifest -> Option ExternalLangAdapter
+fn rcFindBaselineAdapter suite =
+  if @array.len suite.adapters == 0 then None
+  else
+    let byName =
+      if @str.len suite.baselineLang > 0 then
+        @mut.withLocalMut (\() -> rcFilterAdaptersByLang suite.adapters suite.baselineLang true 0 (@mutableArray.new ()))
+      else []
+    if @array.len byName > 0 then Some (@array.at byName 0)
+    else
+      let byFlag = @mut.withLocalMut (\() -> rcFilterBaselineAdapters suite.adapters 0 (@mutableArray.new ()))
+      if @array.len byFlag > 0 then Some (@array.at byFlag 0)
+      else Some (@array.at suite.adapters 0)
+
+pub fn runAdapterSuite : AdapterSuiteManifest -> BenchConfig -> Result (Array AbbaBenchResult) String with { BenchTargetAdapter, Mut }
+pub fn runAdapterSuite suite cfg =
+  match rcFindBaselineAdapter suite with
+    | None -> Err "adapter suite manifest defines no adapters"
+    | Some baseA ->
+      let pairs = if cfg.fixedIters > 0 then (if cfg.fixedIters >= 2 then cfg.fixedIters / 2 else 1) else 2
+      let out = @mutableArray.new ()
+      match rcRunWorkloadsLoop suite baseA 0 cfg.warmupIters pairs out with
+        | Err msg -> Err msg
+        | Ok _ -> Ok (@mutableArray.toArray out)
+
+fn rcRunWorkloadsLoop :
+  AdapterSuiteManifest -> ExternalLangAdapter -> Int -> Int -> Int -> MutableArray AbbaBenchResult ->
+  Result Unit String with { BenchTargetAdapter, Mut }
+fn rcRunWorkloadsLoop suite baseA wi warmup pairs out =
+  if wi < 0 || wi >= @array.len suite.workloads then Ok ()
+  else
+    let w = @array.at suite.workloads wi
+    match BenchTargetAdapter.buildWorkload baseA w with
+      | Err msg -> Err msg
+      | Ok baseArt ->
+        let cands = rcFilterAdaptersByLang suite.adapters baseA.lang false 0 (@mutableArray.new ())
+        if @array.len cands == 0 then
+          match runAbbaBenchPair baseA baseArt baseA baseArt w warmup pairs with
+            | Err msg -> Err msg
+            | Ok (bRes, _) ->
+              let _ = @mutableArray.push out bRes
+              rcRunWorkloadsLoop suite baseA (wi + 1) warmup pairs out
+        else
+          match rcRunCandsLoop baseA baseArt cands w 0 warmup pairs false out with
+            | Err msg -> Err msg
+            | Ok _ -> rcRunWorkloadsLoop suite baseA (wi + 1) warmup pairs out
+
+fn rcRunCandsLoop :
+  ExternalLangAdapter -> BenchBuildArtifact -> Array ExternalLangAdapter -> WorkloadSpec -> Int -> Int -> Int -> Bool -> MutableArray AbbaBenchResult ->
+  Result Unit String with { BenchTargetAdapter, Mut }
+fn rcRunCandsLoop baseA baseArt cands w ci warmup pairs emittedBase out =
+  if ci < 0 || ci >= @array.len cands then Ok ()
+  else
+    let candA = @array.at cands ci
+    match BenchTargetAdapter.buildWorkload candA w with
+      | Err msg -> Err msg
+      | Ok candArt ->
+        match runAbbaBenchPair baseA baseArt candA candArt w warmup pairs with
+          | Err msg -> Err msg
+          | Ok (bRes, cRes) ->
+            let _ = if not emittedBase then @mutableArray.push out bRes else ()
+            let _ = @mutableArray.push out cRes
+            rcRunCandsLoop baseA baseArt cands w (ci + 1) warmup pairs true out
+
+fn rcConvertResultsLoop : Array AbbaBenchResult -> Int -> MutableArray @run_store.BenchEntryMetric -> Int -> Int -> Int -> (Array @run_store.BenchEntryMetric, Int, Int, Int) with { Mut }
+fn rcConvertResultsLoop results i out leaks fails maxRss =
+  if i < 0 || i >= @array.len results then (@mutableArray.toArray out, leaks, fails, maxRss)
+  else (
+    let r = @array.at results i
+    let _ = @mutableArray.push out (@run_store.BenchEntryMetric {
+      name = r.lang ++ "/" ++ r.workload,
+      lang = r.lang,
+      workload = r.workload,
+      threads = r.threads,
+      iterations = r.iterations,
+      samplesNs = r.samplesNs,
+      madNs = r.madNs,
+      iqrNs = r.iqrNs,
+      medianNs = r.medianNs,
+      meanNs = r.meanNs,
+      p95Ns = r.p95Ns,
+      compileMs = r.compileMs,
+      compileSamplesMs = [],
+      rawBytes = r.rawBytes,
+      strippedBytes = r.strippedBytes,
+      zstdBytes = r.zstdBytes,
+      gzipBytes = r.gzipBytes,
+      brotliBytes = r.brotliBytes,
+      peakRssKb = r.peakRssKb,
+      rssSamplesKb = r.rssSamplesKb,
+      rssMadKb = r.rssMadKb,
+      checksum = r.checksum,
+      rcLeaks = r.rcLeaks,
+      baselineRatioBps = r.baselineRatioBps,
+      policy = @run_store.emptyBenchPolicyMeta ()
+    })
+    let nLeaks = leaks + r.rcLeaks
+    let nFails = fails + (if r.ok then 0 else 1)
+    let nRss = if r.peakRssKb > maxRss then r.peakRssKb else maxRss
+    rcConvertResultsLoop results (i + 1) out nLeaks nFails nRss
+  )
+
+pub fn abbaResultsToRunRecord : @run_store.RunPartition -> @run_store.RunProvenance -> Array AbbaBenchResult -> @run_store.RunRecord
+pub fn abbaResultsToRunRecord part prov results =
+  let base = @run_store.emptyRunRecord part prov
+  let (entries, leaks, fails, maxRss) =
+    @mut.withLocalMut (\() -> rcConvertResultsLoop results 0 (@mutableArray.new ()) 0 0 0)
+  @run_store.RunRecord {
+    schemaVersion = base.schemaVersion,
+    partition = base.partition,
+    provenance = base.provenance,
+    passed = @array.len results - fails,
+    failed = fails,
+    skipped = 0,
+    durationMs = 0,
+    peakRssKb = maxRss,
+    rcLeaks = leaks,
+    mutationScoreBps = 0,
+    linesTotal = 0,
+    linesCovered = 0,
+    linePctBps = 0,
+    branchesTotal = 0,
+    branchesCovered = 0,
+    branchPctBps = 0,
+    tests = [],
+    mutants = [],
+    coveragePkgs = [],
+    metrics = [],
+    snapshots = [],
+    benches = entries,
+    reports = []
+  }

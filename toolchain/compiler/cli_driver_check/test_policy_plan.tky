@@ -1,0 +1,230 @@
+-- Shared test path/name filtering and static TestPolicy Layer watchdog planner (@cli_driver_check).
+
+fn tpNormPath : String -> String
+fn tpNormPath raw =
+  let s = @str.trim raw
+  if @str.startsWith s "./" && @str.len s > 2 then @str.sliceClamped s 2 (@str.len s)
+  else s
+
+fn tpMatchesFileFilter : String -> Array String -> Int -> Bool
+fn tpMatchesFileFilter filePath filters i =
+  if i < 0 || i >= @array.len filters then false
+  else
+    let f = tpNormPath (@array.at filters i)
+    let fp = tpNormPath filePath
+    if @str.len f > 0 && (fp == f || @str.endsWith fp ("/" ++ f)) then true
+    else tpMatchesFileFilter filePath filters (i + 1)
+
+fn tpMatchesDirFilter : String -> Array String -> Int -> Bool
+fn tpMatchesDirFilter filePath dirs i =
+  if i < 0 || i >= @array.len dirs then false
+  else
+    let d0 = tpNormPath (@array.at dirs i)
+    let d = if @str.len d0 > 1 && @str.endsWith d0 "/" then @str.sliceClamped d0 0 (@str.len d0 - 1) else d0
+    let fp = tpNormPath filePath
+    if d == "." || d == "" || @str.startsWith fp (d ++ "/") || @str.contains fp ("/" ++ d ++ "/") then true
+    else tpMatchesDirFilter filePath dirs (i + 1)
+
+fn tpFilterTestsLoop :
+  Array @types.CheckedTest -> Array String -> Array String -> String -> Int ->
+  MutableArray @types.CheckedTest -> Array @types.CheckedTest with { Mut }
+fn tpFilterTestsLoop tests fileFilters dirFilters nameFilter i out =
+  if i < 0 || i >= @array.len tests then @mutableArray.toArray out
+  else
+    let t = @array.at tests i
+    let nameOk = @str.len nameFilter == 0 || @str.contains t.name nameFilter
+    let pathOk =
+      (@array.len fileFilters == 0 && @array.len dirFilters == 0)
+        || tpMatchesFileFilter t.file fileFilters 0
+        || tpMatchesDirFilter t.file dirFilters 0
+    let _ = if nameOk && pathOk then @mutableArray.push out t else ()
+    tpFilterTestsLoop tests fileFilters dirFilters nameFilter (i + 1) out
+
+pub fn filterCheckedTests :
+  Array @types.CheckedTest -> Array String -> Array String -> String ->
+  Array @types.CheckedTest
+pub fn filterCheckedTests tests fileFilters dirFilters nameFilter =
+  if @array.len fileFilters == 0 && @array.len dirFilters == 0 && @str.len nameFilter == 0 then
+    tests
+  else
+    @mut.withLocalMut (\() ->
+      tpFilterTestsLoop tests fileFilters dirFilters nameFilter 0 (@mutableArray.new ()))
+
+fn tpMaxInt : Int -> Int -> Int
+fn tpMaxInt a b = if a > b then a else b
+
+fn tpExtractFieldInt : Array @syntax.FieldInit -> String -> Int -> Int
+fn tpExtractFieldInt fields target i =
+  if i < 0 || i >= @array.len fields then 0
+  else
+    let f = @array.at fields i
+    if f.name == target then
+      match f.value with
+        | @syntax.EInt v _ -> if v > 0 then v else 0
+        | _ -> 0
+    else tpExtractFieldInt fields target (i + 1)
+
+fn tpTimeoutFromPresetName : String -> Int
+fn tpTimeoutFromPresetName nm =
+  if nm == "Timeout1sLayer" then 1000
+  else if nm == "Timeout5sLayer" then 5000
+  else if nm == "Timeout30sLayer" then 30000
+  else if nm == "Timeout120sLayer" then 120000
+  else 0
+
+fn tpExprTimeoutLit : @syntax.Expr -> Int
+fn tpExprTimeoutLit expr =
+  match expr with
+    | @syntax.EInt v _ -> if v > 0 then v else 0
+    | @syntax.EApp fnExpr args _ ->
+      match fnExpr with
+        | @syntax.EVar q ->
+          if q.name == "timeoutPolicy" && @array.len args >= 1 then
+            tpExprTimeoutLit (@array.at args 0)
+          else 0
+        | _ -> 0
+    | @syntax.ERecordLit q fields _ ->
+      if q.name == "TestPolicyConfig" then tpExtractFieldInt fields "timeoutMs" 0
+      else 0
+    | @syntax.ELam _ body _ -> tpExprTimeoutLit body
+    | @syntax.EBlock stmts _ -> tpBlockTimeoutLit stmts 0
+    | _ -> 0
+
+fn tpBlockTimeoutLit : Array @syntax.Stmt -> Int -> Int
+fn tpBlockTimeoutLit stmts i =
+  if i < 0 || i >= @array.len stmts then 0
+  else
+    let v =
+      match @array.at stmts i with
+        | @syntax.StmtLet _ e -> tpExprTimeoutLit e
+        | @syntax.StmtExpr e -> tpExprTimeoutLit e
+    if v > 0 then v else tpBlockTimeoutLit stmts (i + 1)
+
+fn tpLookupLayerTimeoutInPkg : @types.CheckedPkg -> String -> Int
+fn tpLookupLayerTimeoutInPkg pkg layerName =
+  match @map.getOpt pkg.layers layerName with
+    | None -> 0
+    | Some info ->
+      match info.kind with
+        | @syntax.LayerPure ops -> tpScanLayerOps ops 0
+        | _ -> 0
+
+fn tpScanLayerOps : Array @syntax.LayerOpDef -> Int -> Int
+fn tpScanLayerOps ops i =
+  if i < 0 || i >= @array.len ops then 0
+  else
+    let op = @array.at ops i
+    if op.name == "getPolicy" then tpExprTimeoutLit op.body
+    else tpScanLayerOps ops (i + 1)
+
+fn tpLookupLayerTimeout : @types.CheckedWorkspace -> Int -> String -> Int
+fn tpLookupLayerTimeout ws pkgId layerName =
+  let preset = tpTimeoutFromPresetName layerName
+  if preset > 0 then preset
+  else
+    let pkgs = ws.packages
+    tpFindLayerPkg pkgs pkgId layerName 0
+
+fn tpFindLayerPkg : Array @types.CheckedPkg -> Int -> String -> Int -> Int
+fn tpFindLayerPkg pkgs pkgId layerName i =
+  if i < 0 || i >= @array.len pkgs then 0
+  else
+    let p = @array.at pkgs i
+    if p.pkgId == pkgId then
+      let v = tpLookupLayerTimeoutInPkg p layerName
+      if v > 0 then v else tpFindLayerPkg pkgs pkgId layerName (i + 1)
+    else tpFindLayerPkg pkgs pkgId layerName (i + 1)
+
+fn tpLayerExprTimeout : @types.CheckedWorkspace -> Int -> @syntax.Expr -> Int
+fn tpLayerExprTimeout ws pkgId expr =
+  match expr with
+    | @syntax.EVar q -> tpLookupLayerTimeout ws pkgId q.name
+    | @syntax.EProvideMerge l r _ ->
+      tpMaxInt (tpLayerExprTimeout ws pkgId l) (tpLayerExprTimeout ws pkgId r)
+    | _ -> 0
+
+fn tpWalkExprList : @types.CheckedWorkspace -> Int -> Array @syntax.Expr -> Int -> Int
+fn tpWalkExprList ws pkgId xs i =
+  if i < 0 || i >= @array.len xs then 0
+  else
+    tpMaxInt (tpWalkExpr ws pkgId (@array.at xs i)) (tpWalkExprList ws pkgId xs (i + 1))
+
+fn tpWalkStmts : @types.CheckedWorkspace -> Int -> Array @syntax.Stmt -> Int -> Int
+fn tpWalkStmts ws pkgId xs i =
+  if i < 0 || i >= @array.len xs then 0
+  else
+    let v =
+      match @array.at xs i with
+        | @syntax.StmtLet _ e -> tpWalkExpr ws pkgId e
+        | @syntax.StmtExpr e -> tpWalkExpr ws pkgId e
+    tpMaxInt v (tpWalkStmts ws pkgId xs (i + 1))
+
+fn tpWalkMatchArms : @types.CheckedWorkspace -> Int -> Array @syntax.MatchArm -> Int -> Int
+fn tpWalkMatchArms ws pkgId xs i =
+  if i < 0 || i >= @array.len xs then 0
+  else
+    let arm = @array.at xs i
+    tpMaxInt (tpWalkExpr ws pkgId arm.body) (tpWalkMatchArms ws pkgId xs (i + 1))
+
+fn tpWalkExpr : @types.CheckedWorkspace -> Int -> @syntax.Expr -> Int
+fn tpWalkExpr ws pkgId expr =
+  match expr with
+    | @syntax.EApp fnExpr args _ ->
+      let direct =
+        match fnExpr with
+          | @syntax.EVar q ->
+            if (q.name == "withTimeout" || q.name == "withIoTimeout") && @array.len args >= 1 then
+              tpExprTimeoutLit (@array.at args 0)
+            else 0
+          | _ -> 0
+      tpMaxInt direct (tpMaxInt (tpWalkExpr ws pkgId fnExpr) (tpWalkExprList ws pkgId args 0))
+    | @syntax.EProvide lay body _ ->
+      tpMaxInt (tpLayerExprTimeout ws pkgId lay) (tpWalkExpr ws pkgId body)
+    | @syntax.EBlock stmts _ -> tpWalkStmts ws pkgId stmts 0
+    | @syntax.EIf c t e _ ->
+      tpMaxInt (tpWalkExpr ws pkgId c) (tpMaxInt (tpWalkExpr ws pkgId t) (tpWalkExpr ws pkgId e))
+    | @syntax.EMatch s arms _ ->
+      tpMaxInt (tpWalkExpr ws pkgId s) (tpWalkMatchArms ws pkgId arms 0)
+    | @syntax.ECatch b arms _ ->
+      tpMaxInt (tpWalkExpr ws pkgId b) (tpWalkMatchArms ws pkgId arms 0)
+    | @syntax.ELam _ body _ -> tpWalkExpr ws pkgId body
+    | @syntax.EAnn inner _ _ -> tpWalkExpr ws pkgId inner
+    | @syntax.ETuple xs _ -> tpWalkExprList ws pkgId xs 0
+    | @syntax.EList xs _ -> tpWalkExprList ws pkgId xs 0
+    | _ -> 0
+
+pub fn extractTestLayerTimeoutMs : @types.CheckedWorkspace -> @types.CheckedTest -> Int
+pub fn extractTestLayerTimeoutMs ws t =
+  tpWalkExpr ws t.pkgId t.body
+
+-- Precedence per test: CLI > Layer > tky.pkg > 0.
+-- Returns (watchdogMs, source) where watchdogMs includes 1000ms startup/teardown grace when > 0.
+fn tpBatchLoop :
+  @types.CheckedWorkspace -> Array @types.CheckedTest -> Int -> Int -> Int -> Int -> Bool ->
+  (Int, Bool)
+fn tpBatchLoop ws tests cliMs pkgMs i acc hasLayer =
+  if i < 0 || i >= @array.len tests then (acc, hasLayer)
+  else
+    let t = @array.at tests i
+    let layerMs = extractTestLayerTimeoutMs ws t
+    let (eff, fromLayer) =
+      if cliMs > 0 then (cliMs, false)
+      else if layerMs > 0 then (layerMs, true)
+      else if pkgMs > 0 then (pkgMs, false)
+      else (0, false)
+    let nextAcc = acc + eff
+    tpBatchLoop ws tests cliMs pkgMs (i + 1) nextAcc (hasLayer || fromLayer)
+
+pub fn computeBatchWatchdogMs :
+  @types.CheckedWorkspace -> Array @types.CheckedTest -> Int -> Int ->
+  (Int, String)
+pub fn computeBatchWatchdogMs ws tests cliMs pkgMs =
+  let (sumMs, usedLayer) = tpBatchLoop ws tests cliMs pkgMs 0 0 false
+  if sumMs <= 0 then (0, "none")
+  else
+    let src =
+      if cliMs > 0 then "cli"
+      else if usedLayer then "layer"
+      else "pkg"
+    let capped = if sumMs > 600000 then 600000 else sumMs
+    (capped + 1000, src)

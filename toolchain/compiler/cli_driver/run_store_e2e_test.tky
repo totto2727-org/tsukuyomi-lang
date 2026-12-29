@@ -1,0 +1,146 @@
+-- E2E test for generic RunStore (git bare remote, immutable multi-run, dirty baseline guard,
+-- ancestor fallback, offline cache, compare significant/strict, distinct partitions, and ide ir/ir-diff).
+
+fn rseRun : String -> Array String -> (Int, String, String) with { Proc }
+fn rseRun cmd args =
+  @proc.capture cmd args |> catch | IoError { message } -> (127, "", message)
+
+fn rseGitOk : String -> Array String -> Unit ! [IoError] with { Proc, Test }
+fn rseGitOk dir args =
+  let (rc, out, err) = rseRun "git" (@array.concat ["-C", dir] args)
+  if rc != 0 then @test.fail ("git failed: " ++ @str.trim (err ++ "\n" ++ out)) else ()
+
+fn rseTky : String -> String -> Array String -> (Int, String, String) with { Env, Proc }
+fn rseTky bin cacheDir args =
+  let cmdArgs = @array.concat ["TKY_CACHE_DIR=" ++ cacheDir, "TKY_RT_STATS=1", bin] args
+  rseRun "/usr/bin/env" cmdArgs
+
+fn rseHasRunsFiles : String -> Bool with { Fs }
+fn rseHasRunsFiles dir =
+  @fs.exists (dir ++ "/.tky/runs")
+
+test "run_store E2E: zero-overhead default, bare git upload, dirty guard, ancestor fallback, compare, partitions, and ide ir" =
+  let bin = @env.getOr "TKY_BIN" "_build/bin/tky"
+  let ok = (
+    let _ = @fs.mkdirAll "/tmp/tky-snapshot-tests"
+    let root = @fs.mkdtemp "/tmp/tky-snapshot-tests/rs-e2e-XXXXXX"
+    let bare = root ++ "/store.git"
+    let proj = root ++ "/proj"
+    let cache1 = root ++ "/cache1"
+    let cache2 = root ++ "/cache2"
+    let _ = @fs.mkdirAll proj
+    let (initBareRc, _, _) = rseRun "git" ["init", "--bare", bare]
+    let _ = @test.assertEq initBareRc 0
+    let _ = rseGitOk proj ["init", "-b", "main"]
+    let _ = rseGitOk proj ["config", "commit.gpgsign", "false"]
+    let _ = rseGitOk proj ["config", "user.name", "Tky E2E"]
+    let _ = rseGitOk proj ["config", "user.email", "e2e@tky.local"]
+    let _ = @fs.writeFile (proj ++ "/.gitignore") "_build/\n"
+    let _ = @fs.writeFile (proj ++ "/tky.mod") "module \"rs_e2e\"\nversion \"0.1.0\"\n"
+    let _ = @fs.writeFile (proj ++ "/tky.pkg") "is_main false\n"
+    let _ = @fs.writeFile (proj ++ "/calc.tky") "pub fn add : Int -> Int -> Int\npub fn add a b = a + b\n"
+    let _ = @fs.writeFile (proj ++ "/calc_wbtest.tky") "test \"add\" =\n  @test.assertEq (add 2 3) 5\n"
+    let _ = rseGitOk proj ["add", "."]
+    let _ = rseGitOk proj ["commit", "-m", "initial"]
+    -- 1. Unset run_store creates zero .tky/runs artifacts.
+    let (rc0, _, err0) = rseTky bin cache1 ["test", "--no-sync", proj]
+    let _ = if rc0 != 0 then @test.fail ("plain test failed: " ++ err0) else ()
+    let _ = @test.assertTrue (not (rseHasRunsFiles proj))
+    -- 2. Configure external bare git run_store and commit sha1.
+    let pkgGit =
+      "is_main false\n" ++
+      "run_store {\n" ++
+      "  backend = \"git\"\n" ++
+      "  repo = \"" ++ bare ++ "\"\n" ++
+      "  branch = \"runs/main\"\n" ++
+      "  prefix = \"e2e\"\n" ++
+      "}\n"
+    let _ = @fs.writeFile (proj ++ "/tky.pkg") pkgGit
+    let _ = rseGitOk proj ["add", "."]
+    let _ = rseGitOk proj ["commit", "-m", "enable run_store"]
+    let (_, sha1Raw, _) = rseRun "git" ["-C", proj, "rev-parse", "HEAD"]
+    let sha1 = @str.trim sha1Raw
+    -- 3. Clean --save-remote writes run #1 and pushes to bare store.
+    let (rc1, out1, err1) = rseTky bin cache1 ["test", "--save-remote", proj]
+    let _ = if rc1 != 0 then @test.fail ("save-remote failed: " ++ err1 ++ "\n" ++ out1) else ()
+    let (_, refs1, _) = rseRun "git" ["--git-dir=" ++ bare, "rev-parse", "refs/heads/runs/main"]
+    let remoteRev1 = @str.trim refs1
+    let _ = @test.assertTrue (@str.len remoteRev1 >= 7)
+    -- 4. Dirty --save-local writes immutable run #2 without pushing to bare store.
+    let _ = @fs.writeFile (proj ++ "/calc.tky") "pub fn add : Int -> Int -> Int\npub fn add a b = a + b + 0\n"
+    let (rc2, out2, err2) = rseTky bin cache1 ["test", "--save-local", proj]
+    let _ = if rc2 != 0 then @test.fail ("dirty save-local failed: " ++ err2 ++ "\n" ++ out2) else ()
+    let (_, refs2, _) = rseRun "git" ["--git-dir=" ++ bare, "rev-parse", "refs/heads/runs/main"]
+    let _ = @test.assertEq (@str.trim refs2) remoteRev1
+    -- 5. Commit sha2 and run --prev auto --save-remote with fresh cache2 -> ancestor fallback + push.
+    let _ = rseGitOk proj ["add", "."]
+    let _ = rseGitOk proj ["commit", "-m", "commit2"]
+    let (_, sha2Raw, _) = rseRun "git" ["-C", proj, "rev-parse", "HEAD"]
+    let sha2 = @str.trim sha2Raw
+    let (rc3, out3, err3) = rseTky bin cache2 ["test", "--prev", "auto", "--test-min-pct", "5000", "--save-remote", proj]
+    let _ = if rc3 != 0 then @test.fail ("sha2 prev auto save-remote failed: " ++ err3 ++ "\n" ++ out3) else ()
+    let (_, refs3, _) = rseRun "git" ["--git-dir=" ++ bare, "rev-parse", "refs/heads/runs/main"]
+    let _ = @test.assertTrue (@str.trim refs3 != remoteRev1)
+    -- 6. Offline --prev auto --no-sync runs from cache2.
+    let (rc4, out4, err4) = rseTky bin cache2 ["test", "--prev", "auto", "--no-sync", proj]
+    let _ = if rc4 != 0 then @test.fail ("offline prev auto failed: " ++ err4 ++ "\n" ++ out4) else ()
+    -- 7. Compare commands (significant & strict, markdown & text).
+    let (rc5, out5, err5) = rseTky bin cache2 ["compare", "--from", sha1, "--to", sha2, "--kind", "test-unit", "--format", "markdown", "--test-min-pct", "5000", "--no-sync", proj]
+    let _ = if rc5 != 0 then @test.fail ("compare markdown failed: " ++ err5 ++ "\n" ++ out5) else ()
+    let _ = @test.assertTrue (@str.contains out5 "Run Comparison")
+    let (rc6, out6, err6) = rseTky bin cache2 ["test", "compare", "--from", sha1, "--to", sha2, "--no-sync", "--strict", proj]
+    let _ = if rc6 != 0 && not (@str.contains out6 "compare [test-unit") then @test.fail ("test compare failed: " ++ err6 ++ "\n" ++ out6) else ()
+    -- 8. Distinct partitions for coverage, release tests, and unified tky test --bench (incl. Layer policy).
+    let (rc7, _, err7) = rseTky bin cache2 ["test", "--enable-coverage", "--save-local", "--no-sync", proj]
+    let _ = if rc7 != 0 then @test.fail ("coverage save-local failed: " ++ err7) else ()
+    let pkgWithStd =
+      pkgGit ++
+      "test_import {\n" ++
+      "  \"std/bench\"\n" ++
+      "  \"std/expect\"\n" ++
+      "}\n"
+    let _ = @fs.writeFile (proj ++ "/tky.pkg") pkgWithStd
+    let _ = @fs.writeFile (proj ++ "/calc_bench.tky") (
+      "fn sum_loop : Int -> Int -> Int\n" ++
+      "fn sum_loop n acc =\n  if n <= 0 then acc else sum_loop (n - 1) (acc + n)\n\n" ++
+      "@bench(\"sum_100\")\npub fn bench_sum_100 () = sum_loop 100 0\n\n" ++
+      "@bench(\"layer_strict\")\npub fn bench_layer_strict () =\n" ++
+      "  @bench.measurePure \"layer_strict\" (\\() -> sum_loop 50 0)\n" ++
+      "    |> Effect.provide (@bench.QuickBenchPolicyLayer |> Layer.provideMerge @bench.StrictCompareLayer)\n\n" ++
+      "bench \"const_42\" = 42\n"
+    )
+    let (rc8, out8, err8) = rseTky bin cache2 ["test", "--bench", "--json", "--save-local", "--no-sync", proj]
+    let _ = if rc8 != 0 then @test.fail ("test --bench save-local failed: " ++ err8 ++ "\n" ++ out8) else ()
+    let _ = @test.assertTrue (@str.contains out8 "sum_100" && @str.contains out8 "\"compare_mode\":\"strict\"")
+    let (rc8b, out8b, err8b) = rseTky bin cache2 ["test", "--bench", "-k", "const_42", "--warmup", "0", "--iterations", "2", "--no-sync", proj]
+    let _ = if rc8b != 0 then @test.fail ("test --bench -k failed: " ++ err8b ++ "\n" ++ out8b) else ()
+    let _ = @test.assertTrue (@str.contains out8b "const_42" && not (@str.contains out8b "sum_100"))
+    let (rcRel, outRel, errRel) = rseTky bin cache2 ["test", "--release", "--save-local", "--no-sync", proj]
+    let _ = if rcRel != 0 then @test.fail ("test --release failed: " ++ errRel ++ "\n" ++ outRel) else ()
+    let _ = @test.assertTrue (@str.contains outRel "native-release")
+    let (rcFilt, outFilt, errFilt) = rseTky bin cache2 ["test", "-k", "add", "--no-sync", proj ++ "/calc_wbtest.tky"]
+    let _ = if rcFilt != 0 then @test.fail ("filtered test failed: " ++ errFilt ++ "\n" ++ outFilt) else ()
+    let _ = @test.assertTrue (@str.contains outFilt "PASS")
+    let (rcOld, _, errOld) = rseTky bin cache2 ["bench", proj]
+    let _ = @test.assertTrue (rcOld != 0 && @str.contains errOld "TKY-CLI-BENCH-UNIFIED")
+    -- 8c. Cooperative @expect.withTimeout and OS watchdog stop slow tests cleanly.
+    let _ = @fs.writeFile (proj ++ "/coop_test.tky") "test \"coop_timeout\" =\n  let hit = (\n    let _ = @expect.withTimeout 40 (\\() -> @clock.sleepMs 500)\n    false\n  ) |> catch | @expect.AssertionError { message = _ } -> true\n  @test.assertTrue hit\n"
+    let (rcCoop, _, errCoop) = rseTky bin cache2 ["test", "--no-sync", proj ++ "/coop_test.tky"]
+    let _ = if rcCoop != 0 then @test.fail ("coop timeout test failed: " ++ errCoop) else ()
+    let _ = @fs.writeFile (proj ++ "/slow_test.tky") "test \"sleeps_too_long\" =\n  @clock.sleepMs 15000\n"
+    let (rcTo, _, errTo) = rseTky bin cache2 ["test", "--timeout-ms", "400", "--no-sync", proj ++ "/slow_test.tky"]
+    let _ = @test.assertTrue (rcTo != 0 && @str.contains errTo "timed out")
+    -- 9. Loosely coupled tky ide ir and tky ide ir-diff.
+    let (rc9, out9, err9) = rseTky bin cache2 ["ide", "ir", "--symbol", "add", "--stage", "both", "--normalize", proj]
+    let _ = if rc9 != 0 then @test.fail ("ide ir failed: " ++ err9 ++ "\n" ++ out9) else ()
+    let _ = @test.assertTrue (@str.contains out9 "MIR" && @str.contains out9 "@fn_add")
+    let (rc10, out10, err10) = rseTky bin cache2 ["ide", "ir-diff", "--symbol", "add", "--against-release", proj]
+    let _ = if rc10 != 0 then @test.fail ("ide ir-diff failed: " ++ err10 ++ "\n" ++ out10) else ()
+    let _ = @test.assertTrue (@str.len out10 > 0)
+    let _ = @fs.removeAll root
+    true
+  ) |> catch | IoError { message } -> (
+    let _ = @io.eprintln message
+    false
+  )
+  @test.assertTrue ok

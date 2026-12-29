@@ -1,0 +1,583 @@
+-- Scoped partial MIR and LLVM IR inspection for IDE debugging and optimization feedback.
+-- Deliberately decoupled from RunStore so RunStore remains compiler-agnostic.
+
+pub(all) record IrInspectOpts {
+  dir : String,
+  stage : String,
+  symbol : String,
+  pathFilter : String,
+  target : String,
+  release : Bool,
+  normalize : Bool,
+  includeCoro : Bool
+}
+
+pub(all) record IrInspectSummary {
+  mirFns : Int,
+  mirStmts : Int,
+  fastFns : Int,
+  coroCanSuspendFns : Int,
+  coroFns : Int,
+  coroStates : Int,
+  llvmBytes : Int,
+  llvmLines : Int
+}
+
+pub(all) record IrInspectResult {
+  ok : Bool,
+  stage : String,
+  target : String,
+  release : Bool,
+  normalized : Bool,
+  matchedSymbols : Array String,
+  mirText : String,
+  llvmText : String,
+  summary : IrInspectSummary,
+  errMsg : String
+}
+
+fn iiEmptySummary : Unit -> IrInspectSummary
+fn iiEmptySummary () =
+  IrInspectSummary {
+    mirFns = 0, mirStmts = 0, fastFns = 0,
+    coroCanSuspendFns = 0, coroFns = 0, coroStates = 0,
+    llvmBytes = 0, llvmLines = 0
+  }
+
+fn iiMatchSymbol : String -> String -> Bool
+fn iiMatchSymbol mirSym filter =
+  if @str.len (@str.trim filter) == 0 then true
+  else
+    let q = @str.trim filter
+    mirSym == q || @str.endsWith mirSym ("_" ++ q) || @str.contains mirSym q
+
+fn iiFindPidsForPath : Array @types.CheckedPkg -> String -> Int -> MutableMap Int Int -> Unit with { Mut }
+fn iiFindPidsForPath pkgs pathFilter i out =
+  if i < 0 || i >= @array.len pkgs then ()
+  else
+    let p = @array.at pkgs i
+    let hit = @str.contains p.path pathFilter
+    let _ = if hit then @mutableMap.set out p.pkgId 1 else ()
+    iiFindPidsForPath pkgs pathFilter (i + 1) out
+
+fn iiSymInPidSet : String -> Array Int -> Int -> Bool
+fn iiSymInPidSet sym pids i =
+  if i < 0 || i >= @array.len pids then false
+  else
+    let tag = "_p" ++ @int.toString (@array.at pids i) ++ "_"
+    if @str.contains sym tag then true else iiSymInPidSet sym pids (i + 1)
+
+fn iiFilterFnsLoop : Array @mir.MirFn -> String -> Array Int -> Bool -> Int -> MutableArray @mir.MirFn -> Array @mir.MirFn with { Mut }
+fn iiFilterFnsLoop fns symFilter pids hasPath i out =
+  if i < 0 || i >= @array.len fns then @mutableArray.toArray out
+  else (
+    let f = @array.at fns i
+    let pathOk = (not hasPath) || iiSymInPidSet f.symbol pids 0
+    let _ = if pathOk && iiMatchSymbol f.symbol symFilter then @mutableArray.push out f else ()
+    iiFilterFnsLoop fns symFilter pids hasPath (i + 1) out
+  )
+
+fn iiFilterFns : Array @mir.MirFn -> String -> Array Int -> Bool -> Array @mir.MirFn
+fn iiFilterFns fns symFilter pids hasPath =
+  @mut.withLocalMut (\() -> iiFilterFnsLoop fns symFilter pids hasPath 0 (@mutableArray.new ()))
+
+fn iiFilterClosLoop : Array @mir.MirClosureFn -> String -> Array Int -> Bool -> Int -> MutableArray @mir.MirClosureFn -> Array @mir.MirClosureFn with { Mut }
+fn iiFilterClosLoop clos symFilter pids hasPath i out =
+  if i < 0 || i >= @array.len clos then @mutableArray.toArray out
+  else (
+    let c = @array.at clos i
+    let pathOk = (not hasPath) || iiSymInPidSet c.symbol pids 0
+    let _ = if pathOk && iiMatchSymbol c.symbol symFilter then @mutableArray.push out c else ()
+    iiFilterClosLoop clos symFilter pids hasPath (i + 1) out
+  )
+
+fn iiFilterClos : Array @mir.MirClosureFn -> String -> Array Int -> Bool -> Array @mir.MirClosureFn
+fn iiFilterClos clos symFilter pids hasPath =
+  @mut.withLocalMut (\() -> iiFilterClosLoop clos symFilter pids hasPath 0 (@mutableArray.new ()))
+
+-- ---- Compact MIR Formatter ----
+
+fn iiCountStmt : @mir.MirStmt -> Int
+fn iiCountStmt s =
+  match s with
+    | @mir.MIf _ tb eb _ _ _ -> 1 + iiCountStmts tb 0 + iiCountStmts eb 0
+    | @mir.MMatch _ arms _ -> 1 + iiCountMatchArms arms 0
+    | @mir.MCatch tb _ _ arms _ -> 1 + iiCountStmts tb 0 + iiCountCatchArms arms 0
+    | @mir.MWithLayerEnv _ _ _ body -> 1 + iiCountStmts body 0
+    | @mir.MStripMinedLoop _ _ _ _ _ body -> 1 + iiCountStmts body 0
+    | _ -> 1
+
+fn iiCountStmts : Array @mir.MirStmt -> Int -> Int
+fn iiCountStmts xs i =
+  if i < 0 || i >= @array.len xs then 0 else iiCountStmt (@array.at xs i) + iiCountStmts xs (i + 1)
+
+fn iiCountMatchArms : Array @mir.MirMatchArm -> Int -> Int
+fn iiCountMatchArms xs i =
+  if i < 0 || i >= @array.len xs then 0 else iiCountStmts (@array.at xs i).body 0 + iiCountMatchArms xs (i + 1)
+
+fn iiCountCatchArms : Array @mir.MirCatchArm -> Int -> Int
+fn iiCountCatchArms xs i =
+  if i < 0 || i >= @array.len xs then 0 else iiCountStmts (@array.at xs i).body 0 + iiCountCatchArms xs (i + 1)
+
+fn iiIndent : Int -> String
+fn iiIndent depth =
+  if depth <= 0 then "" else "  " ++ iiIndent (depth - 1)
+
+fn iiJoinStrLoop : String -> Array String -> Int -> MutableBuffer -> Unit with { Mut }
+fn iiJoinStrLoop sep xs i buf =
+  if i < 0 || i >= @array.len xs then ()
+  else (
+    let _ = if i > 0 then @mutableBuffer.pushStr buf sep else ()
+    let _ = @mutableBuffer.pushStr buf (@array.at xs i)
+    iiJoinStrLoop sep xs (i + 1) buf
+  )
+
+fn iiJoinStr : String -> Array String -> String
+fn iiJoinStr sep xs =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = iiJoinStrLoop sep xs 0 buf
+    @mutableBuffer.toString buf)
+
+fn iiFmtInts : Array Int -> String
+fn iiFmtInts xs =
+  iiJoinStr ", " (@array.map (\n -> "%" ++ @int.toString n) xs)
+
+fn iiFmtStmt : MutableBuffer -> Int -> @mir.MirStmt -> Unit with { Mut }
+fn iiFmtStmt buf depth s =
+  let pad = iiIndent depth
+  match s with
+    | @mir.MSafepoint -> @mutableBuffer.pushStr buf (pad ++ "safepoint\n")
+    | @mir.MRelease l -> @mutableBuffer.pushStr buf (pad ++ "release %" ++ @int.toString l ++ "\n")
+    | @mir.MConstInt d v -> @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString d ++ " = const.int " ++ @int.toString v ++ "\n")
+    | @mir.MConstBool d v -> @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString d ++ " = const.bool " ++ (if v then "true" else "false") ++ "\n")
+    | @mir.MConstStr d v -> @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString d ++ " = const.str len=" ++ @int.toString (@str.len v) ++ "\n")
+    | @mir.MConstUnit d -> @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString d ++ " = const.unit\n")
+    | @mir.MAssignCopy d _ -> @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString d ++ " = copy\n")
+    | @mir.MCallDirect d sym args _ ->
+      @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString d ++ " = call.direct @" ++ sym ++ "(" ++ iiFmtInts args ++ ")\n")
+    | @mir.MCallClosure d callee args _ ->
+      @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString d ++ " = call.closure %" ++ @int.toString callee ++ "(" ++ iiFmtInts args ++ ")\n")
+    | @mir.MCallBuiltin d name args _ ->
+      @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString d ++ " = call.builtin @" ++ name ++ "(" ++ iiFmtInts args ++ ")\n")
+    | @mir.MCallBuiltinUnchecked d name args _ ->
+      @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString d ++ " = call.builtin_unchecked @" ++ name ++ "(" ++ iiFmtInts args ++ ")\n")
+    | @mir.MMakeClosure d sym caps ->
+      @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString d ++ " = make.closure @" ++ sym ++ " [" ++ iiFmtInts caps ++ "]\n")
+    | @mir.MMakeBox d tag _ fields ->
+      @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString d ++ " = make.box tag=" ++ @int.toString tag ++ " [" ++ iiFmtInts fields ++ "]\n")
+    | @mir.MMakeArray d _ elems ->
+      @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString d ++ " = make.array [" ++ iiFmtInts elems ++ "]\n")
+    | @mir.MBinary d _ a b ->
+      @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString d ++ " = binop %" ++ @int.toString a ++ ", %" ++ @int.toString b ++ "\n")
+    | @mir.MBinarySafe d _ a b ->
+      @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString d ++ " = binop.safe %" ++ @int.toString a ++ ", %" ++ @int.toString b ++ "\n")
+    | @mir.MNumBinary d _ _ a b ->
+      @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString d ++ " = num.binop %" ++ @int.toString a ++ ", %" ++ @int.toString b ++ "\n")
+    | @mir.MIf c tb eb dst _ _ ->
+      let _ = @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString dst ++ " = if %" ++ @int.toString c ++ " then\n")
+      let _ = iiFmtStmts buf (depth + 1) tb 0
+      let _ = @mutableBuffer.pushStr buf (pad ++ "else\n")
+      iiFmtStmts buf (depth + 1) eb 0
+    | @mir.MMatch scrut arms dst ->
+      let _ = @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString dst ++ " = match %" ++ @int.toString scrut ++ " (" ++ @int.toString (@array.len arms) ++ " arms)\n")
+      iiFmtMatchArms buf (depth + 1) arms 0
+    | @mir.MCatch tb _ _ arms dst ->
+      let _ = @mutableBuffer.pushStr buf (pad ++ "%" ++ @int.toString dst ++ " = catch\n")
+      let _ = iiFmtStmts buf (depth + 1) tb 0
+      let _ = @mutableBuffer.pushStr buf (pad ++ "handlers (" ++ @int.toString (@array.len arms) ++ ")\n")
+      iiFmtCatchArms buf (depth + 1) arms 0
+    | @mir.MWithLayerEnv _ _ _ body ->
+      let _ = @mutableBuffer.pushStr buf (pad ++ "with.layer_env\n")
+      iiFmtStmts buf (depth + 1) body 0
+    | @mir.MStripMinedLoop _ _ _ _ _ body ->
+      let _ = @mutableBuffer.pushStr buf (pad ++ "loop.strip_mined\n")
+      iiFmtStmts buf (depth + 1) body 0
+    | @mir.MRaise l -> @mutableBuffer.pushStr buf (pad ++ "raise %" ++ @int.toString l ++ "\n")
+    | _ -> @mutableBuffer.pushStr buf (pad ++ "<stmt>\n")
+
+fn iiFmtStmts : MutableBuffer -> Int -> Array @mir.MirStmt -> Int -> Unit with { Mut }
+fn iiFmtStmts buf depth xs i =
+  if i < 0 || i >= @array.len xs then ()
+  else (
+    let _ = iiFmtStmt buf depth (@array.at xs i)
+    iiFmtStmts buf depth xs (i + 1)
+  )
+
+fn iiFmtMatchArms : MutableBuffer -> Int -> Array @mir.MirMatchArm -> Int -> Unit with { Mut }
+fn iiFmtMatchArms buf depth arms i =
+  if i < 0 || i >= @array.len arms then ()
+  else (
+    let a = @array.at arms i
+    let _ = @mutableBuffer.pushStr buf (iiIndent depth ++ "arm#" ++ @int.toString i ++ ":\n")
+    let _ = iiFmtStmts buf (depth + 1) a.body 0
+    iiFmtMatchArms buf depth arms (i + 1)
+  )
+
+fn iiFmtCatchArms : MutableBuffer -> Int -> Array @mir.MirCatchArm -> Int -> Unit with { Mut }
+fn iiFmtCatchArms buf depth arms i =
+  if i < 0 || i >= @array.len arms then ()
+  else (
+    let a = @array.at arms i
+    let _ = @mutableBuffer.pushStr buf (iiIndent depth ++ "catch#" ++ @int.toString i ++ ":\n")
+    let _ = iiFmtStmts buf (depth + 1) a.body 0
+    iiFmtCatchArms buf depth arms (i + 1)
+  )
+
+fn iiFormatCoroTag : String -> @mir_coro.CoroProgramPlan -> String with { Mut }
+fn iiFormatCoroTag sym plan =
+  let susp = if @mutableMap.has plan.analysis.canSuspendFns sym then " [can-suspend]" else ""
+  if @mutableMap.has plan.coroFns sym then
+    let dummy = @mir_coro.CoroFn {
+      symbol = "", isClosure = false, captureCount = 0, paramCount = 0, localsCount = 0,
+      frameSlots = [], frameSlotCount = 0, frameSlotLocals = [], paramSlots = [], captureSlots = [],
+      envSlots = [], simdLocalTys = [], states = [], entryState = 0
+    }
+    let cf = @mutableMap.getOr plan.coroFns sym dummy
+    susp ++ " [coro states=" ++ @int.toString (@array.len cf.states) ++ "]"
+  else susp
+
+fn iiFmtFnsLoop : MutableBuffer -> Array @mir.MirFn -> @mir.MirOptMeta -> @mir_coro.CoroProgramPlan -> Int -> Unit with { Mut }
+fn iiFmtFnsLoop buf fns meta coroPlan i =
+  if i < 0 || i >= @array.len fns then ()
+  else (
+    let f = @array.at fns i
+    let fastTag = if @mutableMap.has meta.fastFns f.symbol then " [fast-abi]" else ""
+    let coroTag = iiFormatCoroTag f.symbol coroPlan
+    let _ = @mutableBuffer.pushStr buf ("fn @" ++ f.symbol ++ "(params=" ++ @int.toString f.paramCount ++ ", locals=" ++ @int.toString f.localsCount ++ ")" ++ fastTag ++ coroTag ++ " {\n")
+    let _ = iiFmtStmts buf 1 f.body 0
+    let _ = @mutableBuffer.pushStr buf ("  ret %" ++ @int.toString f.retLocal ++ "\n}\n")
+    iiFmtFnsLoop buf fns meta coroPlan (i + 1)
+  )
+
+fn iiFmtClosLoop : MutableBuffer -> Array @mir.MirClosureFn -> @mir_coro.CoroProgramPlan -> Int -> Unit with { Mut }
+fn iiFmtClosLoop buf clos coroPlan i =
+  if i < 0 || i >= @array.len clos then ()
+  else (
+    let c = @array.at clos i
+    let coroTag = iiFormatCoroTag c.symbol coroPlan
+    let _ = @mutableBuffer.pushStr buf ("closure @" ++ c.symbol ++ "(caps=" ++ @int.toString c.captureCount ++ ", params=" ++ @int.toString c.paramCount ++ ")" ++ coroTag ++ " {\n")
+    let _ = iiFmtStmts buf 1 c.body 0
+    let _ = @mutableBuffer.pushStr buf ("  ret %" ++ @int.toString c.retLocal ++ "\n}\n")
+    iiFmtClosLoop buf clos coroPlan (i + 1)
+  )
+
+fn iiFormatMirSection : Array @mir.MirFn -> Array @mir.MirClosureFn -> @mir.MirOptMeta -> @mir_coro.CoroProgramPlan -> String with { Mut }
+fn iiFormatMirSection fns clos meta coroPlan =
+  let buf = @mutableBuffer.new ()
+  let _ = iiFmtFnsLoop buf fns meta coroPlan 0
+  let _ = iiFmtClosLoop buf clos coroPlan 0
+  @mutableBuffer.toString buf
+
+-- ---- Scoped LLVM IR Extractor & SSA Normalizer ----
+
+fn iiIsIdentByte : Int -> Bool
+fn iiIsIdentByte b =
+  (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 46
+
+fn iiScanIdentEnd : String -> Int -> Int -> Int
+fn iiScanIdentEnd s i n =
+  if i >= n then n
+  else if iiIsIdentByte (@str.byteAtOr s i (-1)) then iiScanIdentEnd s (i + 1) n
+  else i
+
+fn iiAllDigits : String -> Int -> Int -> Bool
+fn iiAllDigits s i n =
+  if i >= n then n > 0
+  else
+    let b = @str.byteAtOr s i (-1)
+    b >= 48 && b <= 57 && iiAllDigits s (i + 1) n
+
+fn iiIsTempSsa : String -> Bool
+fn iiIsTempSsa name =
+  if name == "ctx" || name == "env" || name == "out" || @str.startsWith name "arg_" then false
+  else if iiAllDigits name 0 (@str.len name) then true
+  else if @str.startsWith name "t" && iiAllDigits name 1 (@str.len name) then true
+  else if @str.startsWith name "r" && iiAllDigits name 1 (@str.len name) then true
+  else if @str.startsWith name "tmp" && iiAllDigits name 3 (@str.len name) then true
+  else if @str.startsWith name "v" && iiAllDigits name 1 (@str.len name) then true
+  else false
+
+fn iiLabelDefName : String -> Option String
+fn iiLabelDefName line =
+  let n = @str.len line
+  if n < 2 || @str.startsWith line " " || @str.startsWith line ";" || @str.startsWith line "define " || @str.startsWith line "}" then None
+  else
+    let endIdx = iiScanIdentEnd line 0 n
+    if endIdx > 0 && endIdx < n && @str.byteAtOr line endIdx (-1) == 58 then
+      Some (@str.sliceClamped line 0 endIdx)
+    else None
+
+fn iiJoinTail : Array String -> Int -> Int -> String
+fn iiJoinTail parts i n =
+  if i < 0 || i >= n || i >= @array.len parts then ""
+  else if i + 1 >= n then @array.at parts i
+  else @array.at parts i ++ "_" ++ iiJoinTail parts (i + 1) n
+
+fn iiNormTokens : String -> Int -> Int -> MutableMap String String -> MutableMap String String -> Ref -> MutableBuffer -> Unit with { Mut }
+fn iiNormTokens line i n lblMap ssaMap nextSsa buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr line i (-1)
+    if b == 37 then
+      let endIdx = iiScanIdentEnd line (i + 1) n
+      let name = @str.sliceClamped line (i + 1) endIdx
+      let repl =
+        if @mutableMap.has lblMap name then "%" ++ @mutableMap.getOr lblMap name name
+        else if iiIsTempSsa name then
+          if @mutableMap.has ssaMap name then @mutableMap.getOr ssaMap name ("%" ++ name)
+          else
+            let idx = @ref.get nextSsa
+            let _ = @ref.set nextSsa (idx + 1)
+            let tok = "%v" ++ @int.toString idx
+            let _ = @mutableMap.set ssaMap name tok
+            tok
+        else "%" ++ name
+      let _ = @mutableBuffer.pushStr buf repl
+      iiNormTokens line endIdx n lblMap ssaMap nextSsa buf
+    else if b == 64 then
+      let endIdx = iiScanIdentEnd line (i + 1) n
+      let sym = @str.sliceClamped line (i + 1) endIdx
+      let repl =
+        if @str.startsWith sym "tky_fn_p" then
+          let parts = @str.split sym "_"
+          if @array.len parts >= 4 then "@fn_" ++ iiJoinTail parts 3 (@array.len parts) else "@" ++ sym
+        else "@" ++ sym
+      let _ = @mutableBuffer.pushStr buf repl
+      iiNormTokens line endIdx n lblMap ssaMap nextSsa buf
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      iiNormTokens line (i + 1) n lblMap ssaMap nextSsa buf
+
+fn iiNormalizeFnBlock : Array String -> String with { Mut }
+fn iiNormalizeFnBlock fnLines =
+  let lblMap = @mutableMap.new ()
+  let nextLbl = @ref.new 0
+  let _ = @array.fold (\_ line ->
+    match iiLabelDefName line with
+      | Some raw ->
+        if not (@mutableMap.has lblMap raw) then
+          let idx = @ref.get nextLbl
+          let _ = @ref.set nextLbl (idx + 1)
+          @mutableMap.set lblMap raw ("L" ++ @int.toString idx)
+        else ()
+      | None -> ()) () fnLines
+  let ssaMap = @mutableMap.new ()
+  let nextSsa = @ref.new 0
+  let out = @mutableBuffer.new ()
+  let _ = @array.fold (\_ line ->
+    let _ =
+      match iiLabelDefName line with
+        | Some raw ->
+          let _ = @mutableBuffer.pushStr out (@mutableMap.getOr lblMap raw raw ++ ":")
+          iiNormTokens line (@str.len raw + 1) (@str.len line) lblMap ssaMap nextSsa out
+        | None ->
+          iiNormTokens line 0 (@str.len line) lblMap ssaMap nextSsa out
+    @mutableBuffer.pushByte out 10) () fnLines
+  @mutableBuffer.toString out
+
+fn iiDefineMatches : String -> Array String -> Bool -> Int -> Bool
+fn iiDefineMatches line syms includeCoro i =
+  if i < 0 || i >= @array.len syms then false
+  else
+    let sym = @array.at syms i
+    let isCoro = @str.contains line ".coro_create" || @str.contains line ".coro_resume"
+    let hit = @str.contains line ("@" ++ sym) && (includeCoro || not isCoro)
+    if hit then true else iiDefineMatches line syms includeCoro (i + 1)
+
+fn iiExtractMatchedDefines : String -> Array String -> Bool -> Bool -> String with { Mut }
+fn iiExtractMatchedDefines ir syms includeCoro normalize =
+  let lines = @str.split ir "\n"
+  let out = @mutableBuffer.new ()
+  let _ = iiExtractLoop lines 0 syms includeCoro normalize out
+  @mutableBuffer.toString out
+
+fn iiExtractLoop : Array String -> Int -> Array String -> Bool -> Bool -> MutableBuffer -> Unit with { Mut }
+fn iiExtractLoop lines i syms includeCoro normalize out =
+  if i < 0 || i >= @array.len lines then ()
+  else
+    let line = @array.at lines i
+    if @str.startsWith line "define " && iiDefineMatches line syms includeCoro 0 then
+      let block = @mutableArray.new ()
+      let nextI = iiCollectBlock lines i block
+      let blockArr = @mutableArray.toArray block
+      let text = if normalize then iiNormalizeFnBlock blockArr else iiJoinStr "\n" blockArr ++ "\n"
+      let _ = @mutableBuffer.pushStr out text
+      iiExtractLoop lines nextI syms includeCoro normalize out
+    else
+      iiExtractLoop lines (i + 1) syms includeCoro normalize out
+
+fn iiCollectBlock : Array String -> Int -> MutableArray String -> Int with { Mut }
+fn iiCollectBlock lines i out =
+  if i < 0 || i >= @array.len lines then i
+  else
+    let line = @array.at lines i
+    let _ = @mutableArray.push out line
+    if line == "}" then i + 1
+    else iiCollectBlock lines (i + 1) out
+
+fn iiBuildAritiesLoop : Array @mir.MirFn -> Int -> MutableMap String Int -> Unit with { Mut }
+fn iiBuildAritiesLoop fns i out =
+  if i < 0 || i >= @array.len fns then ()
+  else (
+    let f = @array.at fns i
+    let _ = @mutableMap.set out f.symbol f.paramCount
+    iiBuildAritiesLoop fns (i + 1) out
+  )
+
+fn iiBuildArities : Array @mir.MirFn -> MutableMap String Int -> Unit with { Mut }
+fn iiBuildArities fns out =
+  iiBuildAritiesLoop fns 0 out
+
+fn iiBuildCoroExcluded : @mir_coro.CoroProgramPlan -> (MutableMap String Bool, MutableMap String Bool) with { Mut }
+fn iiBuildCoroExcluded plan =
+  let exFns = @mutableMap.new ()
+  let exClos = @mutableMap.new ()
+  let ks = @mutableMap.keys plan.coroFns
+  let _ = @array.fold (\_ sym ->
+    let dummy = @mir_coro.CoroFn {
+      symbol = "", isClosure = false, captureCount = 0, paramCount = 0, localsCount = 0,
+      frameSlots = [], frameSlotCount = 0, frameSlotLocals = [], paramSlots = [], captureSlots = [],
+      envSlots = [], simdLocalTys = [], states = [], entryState = 0
+    }
+    let cf = @mutableMap.getOr plan.coroFns sym dummy
+    if cf.isClosure then @mutableMap.set exClos sym true else @mutableMap.set exFns sym true) () ks
+  (exFns, exClos)
+
+fn iiCollectFnSyms : Array @mir.MirFn -> Int -> MutableArray String -> Unit with { Mut }
+fn iiCollectFnSyms fns i out =
+  if i < 0 || i >= @array.len fns then ()
+  else (
+    let _ = @mutableArray.push out (@array.at fns i).symbol
+    iiCollectFnSyms fns (i + 1) out
+  )
+
+fn iiCollectClosSyms : Array @mir.MirClosureFn -> Int -> MutableArray String -> Unit with { Mut }
+fn iiCollectClosSyms clos i out =
+  if i < 0 || i >= @array.len clos then ()
+  else (
+    let _ = @mutableArray.push out (@array.at clos i).symbol
+    iiCollectClosSyms clos (i + 1) out
+  )
+
+fn iiSummarizeFns : Array @mir.MirFn -> @mir.MirOptMeta -> @mir_coro.CoroProgramPlan -> Int -> Int -> Int -> Int -> Int -> Int -> (Int, Int, Int, Int, Int) with { Mut }
+fn iiSummarizeFns fns meta coroPlan i stmtsAcc fastAcc suspAcc cfAcc stAcc =
+  if i < 0 || i >= @array.len fns then (stmtsAcc, fastAcc, suspAcc, cfAcc, stAcc)
+  else (
+    let f = @array.at fns i
+    let nStmts = stmtsAcc + iiCountStmts f.body 0
+    let nFast = fastAcc + (if @mutableMap.has meta.fastFns f.symbol then 1 else 0)
+    let nSusp = suspAcc + (if @mutableMap.has coroPlan.analysis.canSuspendFns f.symbol then 1 else 0)
+    let (nCf, nSt) =
+      if @mutableMap.has coroPlan.coroFns f.symbol then (
+        let dummy = @mir_coro.CoroFn {
+          symbol = "", isClosure = false, captureCount = 0, paramCount = 0, localsCount = 0,
+          frameSlots = [], frameSlotCount = 0, frameSlotLocals = [], paramSlots = [], captureSlots = [],
+          envSlots = [], simdLocalTys = [], states = [], entryState = 0
+        }
+        let cf = @mutableMap.getOr coroPlan.coroFns f.symbol dummy
+        (cfAcc + 1, stAcc + @array.len cf.states)
+      ) else (cfAcc, stAcc)
+    iiSummarizeFns fns meta coroPlan (i + 1) nStmts nFast nSusp nCf nSt
+  )
+pub fn inspectPartialIr : IrInspectOpts -> IrInspectResult ! [IoError] with { Fs, Env, Mut, Async }
+pub fn inspectPartialIr opts =
+  let stage = if @str.len opts.stage == 0 then "both" else opts.stage
+  let target = if @str.len opts.target == 0 then "native" else opts.target
+  if stage != "mir" && stage != "llvm" && stage != "both" then
+    IrInspectResult {
+      ok = false, stage = stage, target = target, release = opts.release, normalized = opts.normalize,
+      matchedSymbols = [], mirText = "", llvmText = "", summary = iiEmptySummary (),
+      errMsg = "invalid --stage '" ++ stage ++ "'; expected mir, llvm, or both"
+    }
+  else
+    let graph = @pkg.discoverWorkspaceWithMode opts.dir @pkg.DiscoverWorkspace
+    let checked = @types.checkWorkspaceWithMode graph @types.ModeNormal
+    let (rawProg, optMeta, _) = @mir.lowerWorkspaceForBuildWithStats checked @mir.ModeLibrary (@mutableMap.new ()) opts.release
+    let (prog, _) = @mir_parity.applyPostPerceusParityProg rawProg optMeta
+    let coroPlan = @mir_coro.lowerCoroPlan prog (Some checked)
+    let hasPath = @str.len (@str.trim opts.pathFilter) > 0
+    let pidMap = @mutableMap.new ()
+    let _ = if hasPath then iiFindPidsForPath checked.packages (@str.trim opts.pathFilter) 0 pidMap else ()
+    let pids = @mutableMap.keys pidMap
+    let fns = iiFilterFns prog.functions opts.symbol pids hasPath
+    let clos = iiFilterClos prog.closures opts.symbol pids hasPath
+    if @array.len fns == 0 && @array.len clos == 0 then
+      IrInspectResult {
+        ok = false, stage = stage, target = target, release = opts.release, normalized = opts.normalize,
+        matchedSymbols = [], mirText = "", llvmText = "", summary = iiEmptySummary (),
+        errMsg = "no matching symbols found for symbol='" ++ opts.symbol ++ "' path='" ++ opts.pathFilter ++ "'"
+      }
+    else
+      let matchedSyms =
+        let buf = @mutableArray.new ()
+        let _ = iiCollectFnSyms fns 0 buf
+        let _ = iiCollectClosSyms clos 0 buf
+        @mutableArray.toArray buf
+      let mirText = if stage == "mir" || stage == "both" then iiFormatMirSection fns clos optMeta coroPlan else ""
+      let llvmText =
+        if stage == "llvm" || stage == "both" then
+          let arities = @mutableMap.new ()
+          let _ = iiBuildArities prog.functions arities
+          let (exFns, exClos) = iiBuildCoroExcluded coroPlan
+          let abiAn = @mir_parity.analyzeMirUnitAbiExcluding prog.functions prog.closures prog.exports prog.entryFn optMeta.fastFns false exFns exClos
+          let scope = @codegen_llvm_rt.makeSingleLlvmLinkScopeL prog.exports prog.entryFn
+          let llOpts = @codegen_llvm_rt.LlvmEmitOpts { release = opts.release, optSize = false, sharedHelpers = false, triple = if target == "wasm-jspi" || target == "wasm-cm" then "wasm32-unknown-unknown" else "x86_64-unknown-linux-gnu" }
+          let fullIr = @codegen_llvm.generatePkgUnitLlvmWithAllForeigns fns clos prog.foreignDecls prog.wasmForeignDecls prog.tsForeignDecls prog.swiftForeignDecls prog.kotlinForeignDecls "" optMeta.fastFns arities abiAn.fnAbis abiAn.closureAbis false optMeta.escapeFns true coroPlan scope llOpts
+          iiExtractMatchedDefines fullIr matchedSyms opts.includeCoro opts.normalize
+        else ""
+      let (mirStmts, fastCount, canSuspCount, coroCount, coroStates) = iiSummarizeFns fns optMeta coroPlan 0 0 0 0 0 0
+      let llvmLines = if @str.len llvmText == 0 then 0 else @array.len (@str.split llvmText "\n")
+      IrInspectResult {
+        ok = true, stage = stage, target = target, release = opts.release, normalized = opts.normalize,
+        matchedSymbols = matchedSyms, mirText = mirText, llvmText = llvmText,
+        summary = IrInspectSummary {
+          mirFns = @array.len fns, mirStmts = mirStmts, fastFns = fastCount,
+          coroCanSuspendFns = canSuspCount, coroFns = coroCount, coroStates = coroStates,
+          llvmBytes = @str.len llvmText, llvmLines = llvmLines
+        },
+        errMsg = ""
+      }
+
+pub fn formatIrInspectText : IrInspectResult -> String
+pub fn formatIrInspectText r =
+  if not r.ok then "error: " ++ r.errMsg ++ "\n"
+  else
+    let hdr =
+      "; ide ir stage=" ++ r.stage
+        ++ " target=" ++ r.target
+        ++ " release=" ++ (if r.release then "true" else "false")
+        ++ " normalized=" ++ (if r.normalized then "true" else "false")
+        ++ " fns=" ++ @int.toString r.summary.mirFns
+        ++ " stmts=" ++ @int.toString r.summary.mirStmts
+        ++ " fast=" ++ @int.toString r.summary.fastFns
+        ++ " coro=" ++ @int.toString r.summary.coroFns
+        ++ " states=" ++ @int.toString r.summary.coroStates
+        ++ " llvm_bytes=" ++ @int.toString r.summary.llvmBytes ++ "\n"
+    let mirPart = if @str.len r.mirText > 0 then "; --- MIR ---\n" ++ r.mirText else ""
+    let llvmPart = if @str.len r.llvmText > 0 then "; --- LLVM IR ---\n" ++ r.llvmText else ""
+    hdr ++ mirPart ++ llvmPart
+
+pub fn irInspectToJson : IrInspectResult -> @json.Json
+pub fn irInspectToJson r =
+  @json.JObj [
+    ("ok", @json.JBool r.ok),
+    ("stage", @json.JStr r.stage),
+    ("target", @json.JStr r.target),
+    ("release", @json.JBool r.release),
+    ("normalized", @json.JBool r.normalized),
+    ("matched_symbols", @json.JArr (@array.map (\s -> @json.JStr s) r.matchedSymbols)),
+    ("mir", @json.JStr r.mirText),
+    ("llvm", @json.JStr r.llvmText),
+    ("error", @json.JStr r.errMsg),
+    ("summary", @json.JObj [
+      ("mir_fns", @json.JInt r.summary.mirFns),
+      ("mir_stmts", @json.JInt r.summary.mirStmts),
+      ("fast_fns", @json.JInt r.summary.fastFns),
+      ("coro_can_suspend_fns", @json.JInt r.summary.coroCanSuspendFns),
+      ("coro_fns", @json.JInt r.summary.coroFns),
+      ("coro_states", @json.JInt r.summary.coroStates),
+      ("llvm_bytes", @json.JInt r.summary.llvmBytes),
+      ("llvm_lines", @json.JInt r.summary.llvmLines)
+    ])
+  ]

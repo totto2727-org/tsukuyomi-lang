@@ -1,0 +1,193 @@
+-- Unit tests for external language adapter boundary, ABBA runner, gates, and RunStore conversion.
+
+fn baExpectOk : Result a String -> a with { Test }
+fn baExpectOk res =
+  match res with
+    | Ok v -> v
+    | Err msg -> @test.fail ("unexpected error: " ++ msg)
+
+capability MockAdapterLog {
+  recordRun : String -> Unit ! Never,
+  getLog : Unit -> Array String ! Never
+}
+
+scoped layer MockAdapterLogLayer : MockAdapterLog with { Mut } = {
+  acquire = @mutableArray.new (),
+  release = \a -> @mutableArray.clear a,
+  make = \a -> {
+    recordRun = \tag -> (
+      let _ = @mutableArray.push a tag
+      ()
+    ),
+    getLog = \() -> @mutableArray.toArray a
+  }
+}
+
+layer MockBenchAdapterOk : BenchTargetAdapter with { MockAdapterLog } = {
+  toolchainVersion = \a -> Ok (a.lang ++ "-1.0"),
+  buildWorkload = \a w ->
+    Ok (BenchBuildArtifact {
+      lang = a.lang, workload = w.name, binPath = "/mock/" ++ a.lang ++ "/" ++ w.name,
+      compileMs = if a.lang == "tsukuyomi" then 250 else 500,
+      rawBytes = 10000, strippedBytes = 4000, zstdBytes = 1500, gzipBytes = 1800, brotliBytes = 1400
+    }),
+  runOnce = \a w _art ->
+    let _ = MockAdapterLog.recordRun a.lang
+    Ok (BenchSampleRun {
+      lang = a.lang, workload = w.name,
+      elapsedNs = if a.lang == "tsukuyomi" then 100000 else 200000,
+      peakRssKb = 2048,
+      checksum = "42",
+      rcLeaks = 0,
+      exitCode = 0,
+      stdout = "42\n"
+    })
+}
+
+layer MockBenchAdapterLeak : BenchTargetAdapter = {
+  toolchainVersion = \_a -> Ok "1.0",
+  buildWorkload = \a w ->
+    Ok (BenchBuildArtifact {
+      lang = a.lang, workload = w.name, binPath = "/mock/" ++ a.lang,
+      compileMs = 100, rawBytes = 1000, strippedBytes = 500, zstdBytes = 200, gzipBytes = 250, brotliBytes = 180
+    }),
+  runOnce = \a w _art ->
+    Ok (BenchSampleRun {
+      lang = a.lang, workload = w.name, elapsedNs = 100000, peakRssKb = 1024,
+      checksum = "42", rcLeaks = if a.lang == "tsukuyomi" then 3 else 0, exitCode = 0, stdout = "42\n"
+    })
+}
+
+test "adapter manifest JSON roundtrip and template expansion reject unsafe shells and NUL" =
+  let suite = AdapterSuiteManifest {
+    schemaVersion = 1,
+    baselineLang = "tsukuyomi",
+    adapters = [
+      ExternalLangAdapter {
+        lang = "tsukuyomi", buildCmd = ["tky", "build", "{{src}}", "-o", "{{out}}"],
+        runCmd = ["{{bin}}", "{{threads}}"], versionCmd = ["tky", "--version"],
+        envKeys = ["TKY_RT_STATS"], usesRtStats = true, isBaseline = true
+      }
+    ],
+    workloads = [
+      WorkloadSpec { name = "fib", srcPath = "src/fib.tky", outBin = "bin/fib", expectedChecksum = "42", threads = 4, profile = "release" }
+    ]
+  }
+  let raw = @json.stringify (adapterSuiteToJson suite)
+  let parsed = baExpectOk (parseAdapterSuiteJson raw)
+  let _ = @test.assertEq parsed.baselineLang "tsukuyomi"
+  let a0 = @oracle.expectSome (@array.get parsed.adapters 0)
+  let w0 = @oracle.expectSome (@array.get parsed.workloads 0)
+  let expanded = baExpectOk (expandAdapterTemplate a0.buildCmd w0 w0.outBin)
+  let _ = @test.assertEq (@array.getOr expanded 2 "") "src/fib.tky"
+  let shErr =
+    match expandAdapterTemplate ["/bin/sh", "-c", "echo hi"] w0 "b" with
+      | Err _ -> true
+      | Ok _ -> false
+  let _ = @test.assertTrue shErr
+  let nul = @mut.withLocalMut (\() ->
+    let b = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr b "bad"
+    let _ = @mutableBuffer.pushByte b 0
+    @mutableBuffer.toString b)
+  let nulErr =
+    match expandAdapterTemplate ["tky", nul] w0 "b" with
+      | Err _ -> true
+      | Ok _ -> false
+  let _ = @test.assertTrue nulErr
+  @test.assertEq (parseLiveAllocations "stats: live_allocations=7\n") 7
+
+test "ABBA runner interleaves A-B-B-A, computes cross-language ratio, and converts to RunRecord" =
+  let suite = AdapterSuiteManifest {
+    schemaVersion = 1,
+    baselineLang = "tsukuyomi",
+    adapters = [
+      ExternalLangAdapter { lang = "tsukuyomi", buildCmd = ["tky"], runCmd = ["b"], versionCmd = [], envKeys = [], usesRtStats = true, isBaseline = true },
+      ExternalLangAdapter { lang = "other", buildCmd = ["cc"], runCmd = ["b"], versionCmd = [], envKeys = [], usesRtStats = false, isBaseline = false }
+    ],
+    workloads = [WorkloadSpec { name = "sum", srcPath = "s", outBin = "o", expectedChecksum = "42", threads = 1, profile = "release" }]
+  }
+  let cfg = defaultBenchConfig ()
+  let (results, log) = (
+    let rs = baExpectOk (runAdapterSuite suite (BenchConfig {
+      dir = cfg.dir, targetDir = cfg.targetDir, target = cfg.target, release = true,
+      packageFilter = cfg.packageFilter, fileFilter = cfg.fileFilter, indexRanges = cfg.indexRanges,
+      buildOnly = false, noParallelize = false, outputJson = false, saveBaseline = "", baselinePath = "",
+      regressionThresholdBps = 500, warmupIters = 1, fixedIters = 2, targetTimeMs = 100, minIters = 1, maxIters = 2,
+      quiet = false, verbose = false, dryRun = false, jobs = 0, denyWarn = false, frozen = false,
+      recordMode = "auto", prevRef = "", allowCpuMismatch = false, noSync = false,
+      adapterManifest = "", reportMdPath = "", isCompare = false, compareFrom = "", compareTo = "",
+      compareMode = "", alphaRaw = "", benchMinPctRaw = "", benchMadMultRaw = "",
+      compileMinPctRaw = "", compileMinMsRaw = "", rssMinPctRaw = "", rssMinKbRaw = "",
+      sizeMinPctRaw = "", sizeMinBytesRaw = ""
+    }))
+    (rs, MockAdapterLog.getLog ())
+  ) |> Effect.provide MockBenchAdapterOk |> Effect.provide MockAdapterLogLayer
+  -- Warmup (tky, other) + 1 ABBA pair (tky, other, other, tky)
+  let _ = @test.assertEq (@array.len log) 6
+  let _ = @test.assertEq (@array.getOr log 2 "") "tsukuyomi"
+  let _ = @test.assertEq (@array.getOr log 3 "") "other"
+  let _ = @test.assertEq (@array.getOr log 4 "") "other"
+  let _ = @test.assertEq (@array.getOr log 5 "") "tsukuyomi"
+  let _ = @test.assertEq (@array.len results) 2
+  let cand = @oracle.expectSome (@array.get results 1)
+  let _ = @test.assertEq cand.baselineRatioBps 20000
+  let part = @run_store.RunPartition { kind = @run_store.KindBench, targetProfile = "native-release", scope = "ext", hostCpu = "cpuA" }
+  let prov = @run_store.RunProvenance {
+    runId = "r1", commitSha = "1111111111111111111111111111111111111111", branch = "main",
+    treeDirty = false, worktreeDigest = "clean", toolchainDigest = "t",
+    host = @run_store.emptyHostInfo (), timestampUtc = "2026-12-29T00:00:00Z"
+  }
+  let rec = abbaResultsToRunRecord part prov results
+  let _ = @test.assertEq (@array.len rec.benches) 2
+  @test.assertEq rec.rcLeaks 0
+
+test "ABBA runner flags Perceus RC leaks and rejects checksum mismatch" =
+  let baseA = ExternalLangAdapter { lang = "tsukuyomi", buildCmd = ["tky"], runCmd = ["b"], versionCmd = [], envKeys = [], usesRtStats = true, isBaseline = true }
+  let candA = ExternalLangAdapter { lang = "other", buildCmd = ["cc"], runCmd = ["b"], versionCmd = [], envKeys = [], usesRtStats = false, isBaseline = false }
+  let wOk = WorkloadSpec { name = "sum", srcPath = "s", outBin = "o", expectedChecksum = "42", threads = 1, profile = "release" }
+  let wBad = WorkloadSpec { name = "sum", srcPath = "s", outBin = "o", expectedChecksum = "999", threads = 1, profile = "release" }
+  let art = BenchBuildArtifact { lang = "tsukuyomi", workload = "sum", binPath = "o", compileMs = 1, rawBytes = 1, strippedBytes = 1, zstdBytes = 1, gzipBytes = 1, brotliBytes = 1 }
+  (
+    let (bRes, _) = baExpectOk (runAbbaBenchPair baseA art candA art wOk 0 1)
+    let _ = @test.assertTrue (not bRes.ok)
+    let _ = @test.assertTrue (bRes.rcLeaks > 0)
+    let bad = runAbbaBenchPair baseA art candA art wBad 0 1
+    let isMismatch =
+      match bad with
+        | Err msg -> @str.contains msg "checksum mismatch"
+        | Ok _ -> false
+    @test.assertTrue isMismatch
+  ) |> Effect.provide MockBenchAdapterLeak
+
+test "harness transform, path/name filters, and result parsing work cleanly" =
+  let src =
+    "@bench(\"fast_sum\")\n" ++
+    "fn bench_sum : Unit -> Int\n" ++
+    "fn bench_sum () = 1 + 2\n\n" ++
+    "bench \"inline_blk\" = 42\n\n" ++
+    "fn bench_auto () =\n" ++
+    "  @bench.measurePure \"auto\" (\\() -> 7)\n"
+  let (outSrc, entries) = transformBenchSource "pkg/perf_bench.tky" src
+  let _ = @test.assertEq (@array.len entries) 3
+  let _ = @test.assertTrue (@str.contains outSrc "-- @bench(\"fast_sum\")")
+  let _ = @test.assertTrue (@str.contains outSrc "pub fn bench_sum () =")
+  let _ = @test.assertTrue (@str.contains outSrc "pub fn __tky_bench_blk_0 () = 42")
+  let ent0 = @oracle.expectSome (@array.get entries 0)
+  let ent2 = @oracle.expectSome (@array.get entries 2)
+  let _ = @test.assertTrue (not ent0.selfMeasured)
+  let _ = @test.assertTrue ent2.selfMeasured
+  let (defs, _) = discoverBenchmarksInSource "pkg" "pkg/perf_bench.tky" src 0
+  let _ = @test.assertEq (@array.len defs) 3
+  let filtered = filterBenchmarksWithPaths defs (defaultBenchConfig ()) (BenchPathFilter { nameFilter = "auto", fileFilters = ["perf_bench.tky"], dirFilters = [] })
+  let _ = @test.assertEq (@array.len filtered) 1
+  let _ = @test.assertEq (parseRtStatsLiveAllocations "rc: live_allocations=0\n") 0
+  let _ = @test.assertEq (parseRtStatsLiveAllocations "rc: live_allocations=4\n") 4
+  let fakeStdout = "__TKY_BENCH_RESULT__{\"name\":\"fast_sum\",\"warmup\":1,\"iterations\":3,\"samples_ns\":[100,200,150],\"policy\":{\"compare_mode\":\"strict\",\"alpha_micros\":10000,\"bench_min_pct_bps\":100,\"bench_mad_mult_bps\":20000,\"compile_min_pct_bps\":-1,\"compile_min_abs_ms\":-1,\"rss_min_pct_bps\":-1,\"rss_min_abs_kb\":-1,\"size_min_pct_bps\":-1,\"size_min_abs_bytes\":-1}}\n"
+  let parsed = baExpectOk (parseBenchHarnessResults "" fakeStdout 120 8192 3072 0)
+  let _ = @test.assertEq (@array.len parsed) 1
+  let e0 = @oracle.expectSome (@array.get parsed 0)
+  let _ = @test.assertEq e0.medianNs 150
+  let _ = @test.assertEq e0.compileMs 120
+  let _ = @test.assertEq e0.rawBytes 8192
+  @test.assertEq e0.policy.compareMode "strict"

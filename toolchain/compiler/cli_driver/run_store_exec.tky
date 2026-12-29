@@ -1,0 +1,528 @@
+-- Thin CLI glue connecting generic RunStore, CompareThresholds, and loosely coupled ide_ir.
+
+fn rseFindManifestLoop : Array @pkg.PackageInfo -> @pkg.TestScope -> Bool -> Int -> Option @pkg.RunStoreManifestConfig
+fn rseFindManifestLoop pkgs scope checkScope i =
+  if i < 0 || i >= @array.len pkgs then None
+  else
+    let p = @array.at pkgs i
+    if (not checkScope || @pkg.isTestTarget scope false p) && p.runStore.backend != "none" then
+      Some p.runStore
+    else
+      rseFindManifestLoop pkgs scope checkScope (i + 1)
+
+fn rseResolveManifest : @pkg.WorkspaceGraph -> String -> @pkg.RunStoreManifestConfig with { Fs }
+fn rseResolveManifest graph dir =
+  let scope = @pkg.testScope graph.rootDir dir
+  match rseFindManifestLoop graph.packages scope true 0 with
+    | Some m -> m
+    | None ->
+      match rseFindManifestLoop graph.packages scope false 0 with
+        | Some m -> m
+        | None -> @pkg.defaultRunStoreConfig ()
+
+fn rseCountTargetsLoop : Array @pkg.PackageInfo -> @pkg.TestScope -> Int -> Int -> String -> (Int, String)
+fn rseCountTargetsLoop pkgs scope i count lastPath =
+  if i < 0 || i >= @array.len pkgs then (count, lastPath)
+  else
+    let p = @array.at pkgs i
+    if @pkg.isTestTarget scope false p then rseCountTargetsLoop pkgs scope (i + 1) (count + 1) p.path
+    else rseCountTargetsLoop pkgs scope (i + 1) count lastPath
+
+fn rseScopeLabel : @pkg.WorkspaceGraph -> String -> String with { Fs }
+fn rseScopeLabel graph dir =
+  let scope = @pkg.testScope graph.rootDir dir
+  let (cnt, lastPath) = rseCountTargetsLoop graph.packages scope 0 0 ""
+  if cnt == 1 then @run_store.sanitizePartitionSeg "workspace" lastPath
+  else @run_store.sanitizePartitionSeg "workspace" graph.moduleName
+
+fn rseTargetProfile : String -> Bool -> String
+fn rseTargetProfile target release =
+  let t = if @str.len (@str.trim target) == 0 then "native" else @str.trim target
+  t ++ (if release then "-release" else "-debug")
+
+fn rseEmitComparison : GlobalOpts -> String -> @run_store.RunComparison -> Unit with { Io }
+fn rseEmitComparison g fmt cmp =
+  if fmt == "json" || g.outputJson then
+    @io.println (@json.stringify (@run_store.comparisonToJson cmp))
+  else if fmt == "markdown" then
+    @io.print (@run_store.formatComparisonMarkdown cmp)
+  else
+    @io.print (@run_store.formatComparisonText cmp)
+
+fn rseFinalizeRun :
+  GlobalOpts -> @run_store.EffectiveStorePlan -> @run_store.RunRecord ->
+  @pkg.RunStoreManifestConfig -> @run_store.CompareOverrides -> Bool -> String ->
+  Unit ! [IoError] with { Io, Fs, Env, Proc, Mut }
+fn rseFinalizeRun g plan rec manifestCfg cmpOv allowCpu reportMdOut =
+  if not plan.active && @str.len reportMdOut == 0 then ()
+  else
+    let th0 = @run_store.thresholdsFromManifest manifestCfg
+    match @run_store.applyCompareOverrides th0 cmpOv with
+      | Err msg -> raise (IoError { message = msg })
+      | Ok _ -> ()
+    if not plan.active then
+      if @str.len reportMdOut > 0 then
+        @cli_driver_util.atomicWriteSafe reportMdOut (@run_store.formatRunMarkdownReport rec None) |> Effect.provide @cache.PureCacheOs
+      else ()
+    else
+      let res =
+        @run_store.recordAndCompareRunWithOverrides plan rec "" th0 cmpOv allowCpu
+          |> Effect.provide @run_store.DefaultRunStoreLayer
+      match res with
+        | Err msg -> raise (IoError { message = msg })
+        | Ok (wOpt, _bOpt, cmpOpt, upOpt) ->
+          let _ =
+            if @str.len reportMdOut > 0 then
+              @cli_driver_util.atomicWriteSafe reportMdOut (@run_store.formatRunMarkdownReport rec cmpOpt) |> Effect.provide @cache.PureCacheOs
+            else ()
+          let _ =
+            match wOpt with
+              | Some w ->
+                if not g.quiet then
+                  let kindTag = if w.updatedBaseline then "clean baseline" else "dirty immutable run"
+                  @io.println ("[run-store] saved " ++ w.relPath ++ " (" ++ kindTag ++ ")")
+                else ()
+              | None -> ()
+          let _ =
+            match upOpt with
+              | Some u ->
+                if not g.quiet && u.uploaded then
+                  @io.println ("[run-store] " ++ u.message)
+                else ()
+              | None -> ()
+          match cmpOpt with
+            | Some cmp ->
+              let _ = rseEmitComparison g "text" cmp
+              if not cmp.ok then
+                raise (IoError { message = "RunStore comparison detected correctness signal or significant regression" })
+              else ()
+            | None -> ()
+
+fn rsePlanForWorkspace :
+  @pkg.WorkspaceGraph -> String -> String -> Bool -> Bool -> String ->
+  (@pkg.RunStoreManifestConfig, @run_store.EffectiveStorePlan) ! [IoError] with { Fs, Env }
+fn rsePlanForWorkspace graph dir recordMode noSync offline prevRef =
+  let man = rseResolveManifest graph dir
+  let cacheRoot = @cache.resolveGlobalCacheRoot dir
+  match @run_store.resolveEffectiveStorePlan man graph.rootDir cacheRoot recordMode noSync offline prevRef with
+    | Err msg -> raise (IoError { message = msg })
+    | Ok plan -> (man, plan)
+
+fn rseMakeProvenance : @pkg.WorkspaceGraph -> @run_store.RunKind -> (@run_store.RunHostInfo, @run_store.RunProvenance) with { Proc, Fs, Env, Clock, Mut }
+fn rseMakeProvenance graph kind =
+  let prov = @run_store.collectGitProvenance graph.rootDir (@run_store.runKindToString kind) "tky-cli"
+  (prov.host, prov)
+
+fn maybePersistTestRun :
+  GlobalOpts -> TestOpts -> @pkg.WorkspaceGraph -> @run_store.RunKind -> Int -> Int -> Int ->
+  Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, Mut }
+fn maybePersistTestRun g tOpts graph kind testCount durationMs rcLeaks =
+  let (man, plan) = rsePlanForWorkspace graph tOpts.dir tOpts.recordMode tOpts.noSync tOpts.offline tOpts.prevRef
+  if not plan.active then ()
+  else
+    let (host, prov) = rseMakeProvenance graph kind
+    let part = @run_store.RunPartition {
+      kind = kind,
+      targetProfile = rseTargetProfile tOpts.target tOpts.release,
+      scope = rseScopeLabel graph tOpts.dir,
+      hostCpu = host.cpuSlug
+    }
+    let rec0 = @run_store.emptyRunRecord part prov
+    let rec = @run_store.RunRecord {
+      schemaVersion = rec0.schemaVersion, partition = part, provenance = prov,
+      passed = testCount, failed = 0, skipped = 0, durationMs = durationMs, peakRssKb = 0, rcLeaks = rcLeaks,
+      mutationScoreBps = 0, linesTotal = 0, linesCovered = 0, linePctBps = 0,
+      branchesTotal = 0, branchesCovered = 0, branchPctBps = 0,
+      tests = [], mutants = [], coveragePkgs = [], metrics = [], snapshots = [], benches = [], reports = []
+    }
+    rseFinalizeRun g plan rec man tOpts.compareOverrides tOpts.allowCpuMismatch ""
+
+fn rseCollectUncoveredLineHits : String -> Array @coverage.LineHit -> Int -> MutableArray String -> Unit with { Mut }
+fn rseCollectUncoveredLineHits file hits i out =
+  if i < 0 || i >= @array.len hits then ()
+  else (
+    let lh = @array.at hits i
+    let _ = if lh.hits == 0 then @mutableArray.push out (file ++ ":" ++ @int.toString lh.line) else ()
+    rseCollectUncoveredLineHits file hits (i + 1) out
+  )
+
+fn rseCollectUncoveredFiles : Array @coverage.FileCoverage -> Int -> MutableArray String -> Unit with { Mut }
+fn rseCollectUncoveredFiles files i out =
+  if i < 0 || i >= @array.len files then ()
+  else (
+    let f = @array.at files i
+    let _ = rseCollectUncoveredLineHits f.file f.lineHits 0 out
+    rseCollectUncoveredFiles files (i + 1) out
+  )
+
+fn rseConvertCovPkgs : Array @coverage.PackageCoverage -> Int -> MutableArray @run_store.CoveragePkgMetric -> Array @run_store.CoveragePkgMetric with { Mut }
+fn rseConvertCovPkgs xs i out =
+  if i < 0 || i >= @array.len xs then @mutableArray.toArray out
+  else (
+    let p = @array.at xs i
+    let unc =
+      let uBuf = @mutableArray.new ()
+      let _ = rseCollectUncoveredFiles p.files 0 uBuf
+      @mutableArray.toArray uBuf
+    let _ = @mutableArray.push out (@run_store.CoveragePkgMetric {
+      pkgPath = p.pkgPath, linesTotal = p.linesTotal, linesCovered = p.linesCovered, linePctBps = p.linePctBps,
+      branchesTotal = p.branchesTotal, branchesCovered = p.branchesCovered, branchPctBps = p.branchPctBps,
+      uncoveredItems = unc
+    })
+    rseConvertCovPkgs xs (i + 1) out
+  )
+
+fn maybePersistCoverageRun :
+  GlobalOpts -> TestOpts -> @pkg.WorkspaceGraph -> @coverage.CoverageReport -> Int ->
+  Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, Mut }
+fn maybePersistCoverageRun g tOpts graph rep durationMs =
+  let (man, plan) = rsePlanForWorkspace graph tOpts.dir tOpts.recordMode tOpts.noSync tOpts.offline tOpts.prevRef
+  if not plan.active then ()
+  else
+    let (host, prov) = rseMakeProvenance graph @run_store.KindCoverage
+    let part = @run_store.RunPartition {
+      kind = @run_store.KindCoverage,
+      targetProfile = rseTargetProfile tOpts.target tOpts.release,
+      scope = rseScopeLabel graph tOpts.dir,
+      hostCpu = host.cpuSlug
+    }
+    let pkgs = @mut.withLocalMut (\() -> rseConvertCovPkgs rep.packages 0 (@mutableArray.new ()))
+    let rec0 = @run_store.emptyRunRecord part prov
+    let rec = @run_store.RunRecord {
+      schemaVersion = rec0.schemaVersion, partition = part, provenance = prov,
+      passed = 0, failed = 0, skipped = 0, durationMs = durationMs, peakRssKb = 0, rcLeaks = 0,
+      mutationScoreBps = 0, linesTotal = rep.linesTotal, linesCovered = rep.linesCovered, linePctBps = rep.linePctBps,
+      branchesTotal = rep.branchesTotal, branchesCovered = rep.branchesCovered, branchPctBps = rep.branchPctBps,
+      tests = [], mutants = [], coveragePkgs = pkgs, metrics = [], snapshots = [], benches = [], reports = []
+    }
+    rseFinalizeRun g plan rec man tOpts.compareOverrides tOpts.allowCpuMismatch ""
+
+fn rseConvertMutants : Array @mutate.MutantOutcome -> Int -> MutableArray @run_store.MutantMetric -> Array @run_store.MutantMetric with { Mut }
+fn rseConvertMutants xs i out =
+  if i < 0 || i >= @array.len xs then @mutableArray.toArray out
+  else (
+    let o = @array.at xs i
+    let status =
+      match o.status with
+        | @mutate.Killed _ -> "killed"
+        | @mutate.Survived -> "survived"
+        | @mutate.TimedOut -> "timeout"
+    let _ = @mutableArray.push out (@run_store.MutantMetric {
+      id = @int.toString o.mutant.id,
+      location = o.mutant.file ++ ":" ++ @int.toString o.mutant.line,
+      op = o.mutant.original ++ " -> " ++ o.mutant.replacement,
+      status = status,
+      durationMs = o.durationMs
+    })
+    rseConvertMutants xs (i + 1) out
+  )
+
+fn maybePersistMutateRun :
+  GlobalOpts -> TestOpts -> @pkg.WorkspaceGraph -> @mutate.MutationReport ->
+  Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, Mut }
+fn maybePersistMutateRun g tOpts graph rep =
+  let (man, plan) = rsePlanForWorkspace graph tOpts.dir tOpts.recordMode tOpts.noSync tOpts.offline tOpts.prevRef
+  if not plan.active then ()
+  else
+    let (host, prov) = rseMakeProvenance graph @run_store.KindMutate
+    let part = @run_store.RunPartition {
+      kind = @run_store.KindMutate,
+      targetProfile = rseTargetProfile tOpts.target false,
+      scope = rseScopeLabel graph tOpts.dir,
+      hostCpu = host.cpuSlug
+    }
+    let ms = @mut.withLocalMut (\() -> rseConvertMutants rep.outcomes 0 (@mutableArray.new ()))
+    let rec0 = @run_store.emptyRunRecord part prov
+    let rec = @run_store.RunRecord {
+      schemaVersion = rec0.schemaVersion, partition = part, provenance = prov,
+      passed = rep.killed, failed = rep.survived + rep.timedOut, skipped = 0, durationMs = 0, peakRssKb = 0, rcLeaks = 0,
+      mutationScoreBps = rep.scorePct * 100, linesTotal = 0, linesCovered = 0, linePctBps = 0,
+      branchesTotal = 0, branchesCovered = 0, branchPctBps = 0,
+      tests = [], mutants = ms, coveragePkgs = [], metrics = [], snapshots = [], benches = [], reports = []
+    }
+    rseFinalizeRun g plan rec man tOpts.compareOverrides tOpts.allowCpuMismatch ""
+
+fn benchCompareOverrides : @bench.BenchConfig -> @run_store.CompareOverrides
+fn benchCompareOverrides cfg =
+  @run_store.CompareOverrides {
+    compareMode = cfg.compareMode, alpha = cfg.alphaRaw,
+    benchMinPct = cfg.benchMinPctRaw, benchMadMult = cfg.benchMadMultRaw,
+    testMinPct = "", testMinMs = "",
+    compileMinPct = cfg.compileMinPctRaw, compileMinMs = cfg.compileMinMsRaw,
+    rssMinPct = cfg.rssMinPctRaw, rssMinKb = cfg.rssMinKbRaw,
+    sizeMinPct = cfg.sizeMinPctRaw, sizeMinBytes = cfg.sizeMinBytesRaw, coverageMinPp = ""
+  }
+
+fn maybePersistBenchRun :
+  GlobalOpts -> @bench.BenchConfig -> @pkg.WorkspaceGraph -> @run_store.RunRecord ->
+  Unit ! [IoError] with { Io, Fs, Env, Proc, Mut }
+fn maybePersistBenchRun g cfg graph rec =
+  let (man, plan) = rsePlanForWorkspace graph cfg.dir cfg.recordMode cfg.noSync cfg.noSync cfg.prevRef
+  rseFinalizeRun g plan rec man (benchCompareOverrides cfg) cfg.allowCpuMismatch cfg.reportMdPath
+
+fn rseBenchConfigFromTestOpts : GlobalOpts -> TestOpts -> @bench.BenchConfig ! [IoError]
+fn rseBenchConfigFromTestOpts g tOpts =
+  let effTarget =
+    match @bench.parseBenchTarget (if @str.len (@str.trim tOpts.target) == 0 then "native" else tOpts.target) with
+      | Ok t -> t
+      | Err msg -> raise (IoError { message = msg })
+  let idxRanges =
+    if @str.len (@str.trim tOpts.indexRange) == 0 then []
+    else
+      match @bench.parseIndexSpec tOpts.indexRange with
+        | Ok rs -> rs
+        | Err msg -> raise (IoError { message = msg })
+  @bench.BenchConfig {
+    dir = tOpts.dir,
+    targetDir = g.targetDir,
+    target = effTarget,
+    release = tOpts.release,
+    packageFilter = tOpts.packageFilter,
+    fileFilter = tOpts.fileFilterOpt,
+    indexRanges = idxRanges,
+    buildOnly = tOpts.buildOnly,
+    noParallelize = not tOpts.explicitJobs,
+    outputJson = g.outputJson,
+    saveBaseline = tOpts.saveBaseline,
+    baselinePath = tOpts.baselinePath,
+    regressionThresholdBps = 500,
+    warmupIters = tOpts.warmupIters,
+    fixedIters = tOpts.fixedIters,
+    targetTimeMs = 100,
+    minIters = 5,
+    maxIters = 10000,
+    quiet = g.quiet,
+    verbose = g.verbose,
+    dryRun = g.dryRun,
+    jobs = if tOpts.explicitJobs then g.jobs else 1,
+    denyWarn = g.denyWarn,
+    frozen = g.frozen,
+    recordMode = tOpts.recordMode,
+    prevRef = tOpts.prevRef,
+    allowCpuMismatch = tOpts.allowCpuMismatch,
+    noSync = tOpts.noSync || tOpts.offline,
+    adapterManifest = tOpts.adapterManifest,
+    reportMdPath = tOpts.reportMdPath,
+    isCompare = false,
+    compareFrom = "",
+    compareTo = "",
+    compareMode = tOpts.compareOverrides.compareMode,
+    alphaRaw = tOpts.compareOverrides.alpha,
+    benchMinPctRaw = tOpts.compareOverrides.benchMinPct,
+    benchMadMultRaw = tOpts.compareOverrides.benchMadMult,
+    compileMinPctRaw = tOpts.compareOverrides.compileMinPct,
+    compileMinMsRaw = tOpts.compareOverrides.compileMinMs,
+    rssMinPctRaw = tOpts.compareOverrides.rssMinPct,
+    rssMinKbRaw = tOpts.compareOverrides.rssMinKb,
+    sizeMinPctRaw = tOpts.compareOverrides.sizeMinPct,
+    sizeMinBytesRaw = tOpts.compareOverrides.sizeMinBytes
+  }
+
+fn rseMeasureGzipBytes : String -> String -> Int with { Fs, Proc }
+fn rseMeasureGzipBytes binPath workDir =
+  (
+    let tmp = @cli_driver_util.joinPath workDir "size_tmp"
+    let _ = @fs.writeBuffer tmp (@fs.readBytes binPath)
+    let (rc, _, _) = @proc.capture "gzip" ["-k", "-f", tmp]
+    let gz = tmp ++ ".gz"
+    let sz = if rc == 0 && @fs.exists gz then @array.getOr (@fs.stat gz) 2 0 else 0
+    let _ = if @fs.exists gz then @fs.removeAll gz else ()
+    let _ = if @fs.exists tmp then @fs.removeAll tmp else ()
+    sz
+  ) |> catch | IoError { message = _ } -> 0
+
+fn execTestBench : GlobalOpts -> TestOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+fn execTestBench g tOpts =
+  let effJobs = if tOpts.explicitJobs then g.jobs else 1
+  let _ = @parallelism.configure effJobs
+  let cfg = rseBenchConfigFromTestOpts g tOpts
+  let effTarget = if @str.len (@str.trim tOpts.target) == 0 then "native" else tOpts.target
+  let graph = @pkg.discoverWorkspaceForTargetWithModeAndDiscoverCache tOpts.dir effTarget @pkg.DiscoverBench "" (@mutableMap.new ())
+  let man = rseResolveManifest graph tOpts.dir
+  if @str.len tOpts.adapterManifest > 0 then
+    let raw = @fs.readFile tOpts.adapterManifest
+    match @bench.parseAdapterSuiteJson raw with
+      | Err msg -> raise (IoError { message = msg })
+      | Ok suite ->
+        let results =
+          match @bench.runAdapterSuite suite cfg |> Effect.provide @bench.SubprocessBenchAdapterLayer with
+            | Err msg -> raise (IoError { message = msg })
+            | Ok rs -> rs
+        let (host, prov) = rseMakeProvenance graph @run_store.KindBench
+        let part = @run_store.RunPartition {
+          kind = @run_store.KindBench,
+          targetProfile = rseTargetProfile effTarget tOpts.release,
+          scope = rseScopeLabel graph tOpts.dir,
+          hostCpu = host.cpuSlug
+        }
+        let rec = @bench.abbaResultsToRunRecord part prov results
+        let _ = maybePersistBenchRun g cfg graph rec
+        let _ =
+          if g.outputJson then @io.println (@run_store.formatRunRecordJson rec)
+          else @io.print (@run_store.formatRunMarkdownReport rec None)
+        if rec.rcLeaks > 0 then
+          raise (IoError { message = "benchmark suite detected Perceus RC leak(s): " ++ @int.toString rec.rcLeaks })
+        else ()
+  else
+    let pf = @bench.BenchPathFilter {
+      nameFilter = tOpts.nameFilter,
+      fileFilters = tOpts.fileFilters,
+      dirFilters = tOpts.dirFilters
+    }
+    let defs = @bench.filterBenchmarksWithPaths (@bench.discoverBenchmarksInWorkspace graph) cfg pf
+    let buildDir = resolveSafeBuildDir g tOpts.dir
+    let (host, prov) = rseMakeProvenance graph @run_store.KindBench
+    let part = @run_store.RunPartition {
+      kind = @run_store.KindBench,
+      targetProfile = rseTargetProfile effTarget tOpts.release,
+      scope = rseScopeLabel graph tOpts.dir,
+      hostCpu = host.cpuSlug
+    }
+    if @array.len defs == 0 then
+      let rec = @run_store.emptyRunRecord part prov
+      let _ = maybePersistBenchRun g cfg graph rec
+      if g.outputJson then @io.println (@run_store.formatRunRecordJson rec)
+      else if not g.quiet then @io.println ("No benchmarks found in " ++ tOpts.dir)
+      else ()
+    else
+      let plan = @bench.materializeBenchHarness graph defs buildDir
+      let bGlobal = GlobalOpts {
+        dir = plan.entryDir,
+        targetDir = @cli_driver_util.joinPath plan.harnessDir "_build",
+        outputJson = false,
+        quiet = true,
+        verbose = g.verbose,
+        dryRun = false,
+        jobs = effJobs,
+        denyWarn = g.denyWarn,
+        frozen = g.frozen,
+        showSchema = false
+      }
+      let bOpts = BuildOpts {
+        dir = plan.entryDir,
+        target = effTarget,
+        triple = "",
+        outPath = "",
+        emitHeader = None,
+        emitJs = None,
+        emitWit = None,
+        emitGo = false,
+        emitShared = false,
+        emitLlvm = false,
+        llvmIrFormat = "",
+        release = tOpts.release,
+        noLto = true,
+        noCache = false,
+        buildStats = false,
+        timings = tOpts.timings,
+        sanitize = tOpts.sanitize
+      }
+      let tBuild0 = @clock.nowMs ()
+      let (binPath, _, _, _) = runBuildWithCache bGlobal bOpts false
+      let compileMs = @clock.nowMs () - tBuild0
+      let rawBytes = if @fs.exists binPath then @array.getOr (@fs.stat binPath) 2 0 else 0
+      let gzipBytes = if @fs.exists binPath then rseMeasureGzipBytes binPath plan.harnessDir else 0
+      if tOpts.buildOnly then
+        if g.outputJson then
+          @io.println (@json.stringify (@json.JObj [
+            ("build_only", @json.JBool true),
+            ("discovered", @json.JInt (@array.len defs)),
+            ("binary", @json.JStr binPath),
+            ("compile_ms", @json.JInt compileMs),
+            ("raw_bytes", @json.JInt rawBytes)
+          ]))
+        else if not g.quiet then
+          @io.println ("bench: built " ++ @int.toString plan.benchCount ++ " benchmark(s) -> " ++ binPath ++ " (" ++ @int.toString compileMs ++ "ms)")
+        else ()
+      else
+        let envArgs = @mutableArray.new ()
+        let _ = @mutableArray.push envArgs "TKY_RT_STATS=1"
+        let _ = @mutableArray.push envArgs ("TKY_BENCH_OUT_FILE=" ++ plan.resultFile)
+        let _ = if tOpts.warmupIters >= 0 then @mutableArray.push envArgs ("TKY_BENCH_CLI_WARMUP=" ++ @int.toString tOpts.warmupIters) else ()
+        let _ = if tOpts.fixedIters >= 1 then @mutableArray.push envArgs ("TKY_BENCH_CLI_ITERS=" ++ @int.toString tOpts.fixedIters) else ()
+        let _ = if man.benchWarmupIters >= 0 then @mutableArray.push envArgs ("TKY_BENCH_PKG_WARMUP=" ++ @int.toString man.benchWarmupIters) else ()
+        let _ = if man.benchIterations >= 1 then @mutableArray.push envArgs ("TKY_BENCH_PKG_ITERS=" ++ @int.toString man.benchIterations) else ()
+        let _ = @mutableArray.push envArgs binPath
+        let (rc, stdout, stderr) = @proc.capture "/usr/bin/env" (@mutableArray.toArray envArgs)
+        if rc != 0 then
+          raise (IoError { message = "benchmark harness failed (exit " ++ @int.toString rc ++ "): " ++ @str.trim (stderr ++ "\n" ++ stdout) })
+        else
+          let rcLeaks = @bench.parseRtStatsLiveAllocations stderr
+          let entries =
+            match @bench.parseBenchHarnessResults plan.resultFile stdout compileMs rawBytes gzipBytes rcLeaks with
+              | Ok es -> es
+              | Err msg -> raise (IoError { message = msg })
+          let rec0 = @run_store.emptyRunRecord part prov
+          let rec = @run_store.RunRecord {
+            schemaVersion = rec0.schemaVersion, partition = part, provenance = prov,
+            passed = @array.len entries, failed = 0, skipped = 0, durationMs = compileMs,
+            peakRssKb = 0, rcLeaks = rcLeaks,
+            mutationScoreBps = 0, linesTotal = 0, linesCovered = 0, linePctBps = 0,
+            branchesTotal = 0, branchesCovered = 0, branchPctBps = 0,
+            tests = [], mutants = [], coveragePkgs = [], metrics = [], snapshots = [],
+            benches = entries, reports = []
+          }
+          let _ = maybePersistBenchRun g cfg graph rec
+          let _ =
+            if g.outputJson then @io.println (@run_store.formatRunRecordJson rec)
+            else @io.print (@run_store.formatRunMarkdownReport rec None)
+          if rcLeaks > 0 then
+            raise (IoError { message = "benchmark harness detected Perceus RC leak(s): " ++ @int.toString rcLeaks })
+          else ()
+
+pub fn execCompare : GlobalOpts -> CompareOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Mut, Async }
+pub fn execCompare g opts =
+  let graph = @pkg.discoverWorkspaceWithMode opts.dir @pkg.DiscoverWorkspace
+  let man = rseResolveManifest graph opts.dir
+  let effMode = if man.backend == "none" then "local" else "auto"
+  let cacheRoot = @cache.resolveGlobalCacheRoot opts.dir
+  let plan =
+    match @run_store.resolveEffectiveStorePlan man graph.rootDir cacheRoot effMode opts.noSync opts.noSync "" with
+      | Err msg -> raise (IoError { message = msg })
+      | Ok p -> p
+  let kind =
+    match @run_store.parseRunKind opts.kind with
+      | Err msg -> raise (IoError { message = msg })
+      | Ok k -> k
+  let hostCpu = if @str.len opts.cpu > 0 then opts.cpu else (@run_store.detectHostInfo ()).cpuSlug
+  let effScope = if opts.scope == "workspace" then rseScopeLabel graph opts.dir else opts.scope
+  let part = @run_store.RunPartition {
+    kind = kind, targetProfile = opts.targetProfile, scope = effScope, hostCpu = hostCpu
+  }
+  let th0 = @run_store.thresholdsFromManifest man
+  match @run_store.applyCompareOverrides th0 opts.compareOverrides with
+    | Err msg -> raise (IoError { message = msg })
+    | Ok _ -> ()
+  let res =
+    @run_store.compareStoreRefsWithOverrides plan.cfg part opts.fromRef opts.toRef th0 opts.compareOverrides opts.allowCpuMismatch graph.rootDir
+      |> Effect.provide @run_store.DefaultRunStoreLayer
+  match res with
+    | Err msg -> raise (IoError { message = msg })
+    | Ok (_bFrom, _bTo, cmp) ->
+      let _ = rseEmitComparison g opts.format cmp
+      if not cmp.ok then
+        raise (IoError { message = "comparison reported correctness signal or significant regression" })
+      else ()
+
+pub fn execIdeIr : GlobalOpts -> IdeIrOpts -> Unit ! [IoError] with { Io, Fs, Env, Mut, Async }
+pub fn execIdeIr g opts =
+  let iOpts = @ide_ir.IrInspectOpts {
+    dir = opts.dir, stage = opts.stage, symbol = opts.symbol, pathFilter = opts.path,
+    target = opts.target, release = opts.release, normalize = opts.normalize, includeCoro = opts.includeCoro
+  }
+  if opts.sub == "ir" then
+    let res = @ide_ir.inspectPartialIr iOpts
+    if not res.ok then raise (IoError { message = res.errMsg })
+    else
+      let text = if g.outputJson then @json.stringify (@ide_ir.irInspectToJson res) else @ide_ir.formatIrInspectText res
+      let _ =
+        if @str.len opts.outPath > 0 then @fs.writeFile opts.outPath text else ()
+      @io.print text
+  else
+    match @ide_ir.runIrDiff iOpts opts.baseline opts.fromFile opts.toFile opts.againstRelease with
+      | Err msg -> raise (IoError { message = msg })
+      | Ok d ->
+        let text = if g.outputJson then @json.stringify (@ide_ir.irDiffToJson d) else @ide_ir.formatIrDiffText d
+        let _ =
+          if @str.len opts.outPath > 0 then @fs.writeFile opts.outPath text else ()
+        @io.print text

@@ -1,0 +1,208 @@
+-- Snapshot session setup (context JSON + single git cache sync) and opt-in upload (@cli_driver).
+
+record SnapshotRunSession {
+  ctxPath : String,
+  hasGitStore : Bool,
+  gitConfigs : Array @expect.SnapshotConfig
+}
+
+fn snapImportsContainExpect : Array @pkg.ImportSpec -> Int -> Bool
+fn snapImportsContainExpect xs i =
+  if i < 0 || i >= @array.len xs then false
+  else if (@array.at xs i).path == "std/expect" then true
+  else snapImportsContainExpect xs (i + 1)
+
+fn snapPkgUsesSnapshots : @pkg.PackageInfo -> Bool
+fn snapPkgUsesSnapshots p =
+  p.snapshots.store != "none"
+    && (
+      p.snapshots.store == "git"
+        || p.snapshots.store == "same-repo"
+        || p.snapshots.dir != "__snapshots__"
+        || p.path == "std/expect"
+        || snapImportsContainExpect p.imports 0
+        || snapImportsContainExpect p.testImports 0
+    )
+
+fn snapCollectTargetPkgs : Array @pkg.PackageInfo -> @pkg.TestScope -> Bool -> Int -> MutableArray @pkg.PackageInfo -> Array @pkg.PackageInfo with { Mut }
+fn snapCollectTargetPkgs pkgs scope ownsStd i out =
+  if i < 0 || i >= @array.len pkgs then @mutableArray.toArray out
+  else
+    let p = @array.at pkgs i
+    let _ = if @pkg.isTestTarget scope ownsStd p then @mutableArray.push out p else ()
+    snapCollectTargetPkgs pkgs scope ownsStd (i + 1) out
+
+fn snapAnyPkgUsesSnapshots : Array @pkg.PackageInfo -> Int -> Bool
+fn snapAnyPkgUsesSnapshots pkgs i =
+  if i < 0 || i >= @array.len pkgs then false
+  else if snapPkgUsesSnapshots (@array.at pkgs i) then true
+  else snapAnyPkgUsesSnapshots pkgs (i + 1)
+
+fn snapBuildPkgCtxs :
+  GlobalOpts -> TestOpts -> String -> String -> Array @pkg.PackageInfo -> Int ->
+  MutableMap String (String, String, Array String) ->
+  MutableMap String Bool ->
+  MutableArray @expect.SnapshotPkgContext ->
+  MutableArray @expect.SnapshotConfig ->
+  Bool ->
+  (Array @expect.SnapshotPkgContext, Array @expect.SnapshotConfig, Bool) ! [IoError] with { Io, Fs, Env, Proc, Mut }
+fn snapBuildPkgCtxs g tOpts wsRoot cacheRoot targets i gitInfoMemo syncedRemotes pkgCtxsOut gitCfgsOut hasGit =
+  if i < 0 || i >= @array.len targets then
+    (@mutableArray.toArray pkgCtxsOut, @mutableArray.toArray gitCfgsOut, hasGit)
+  else
+    let p = @array.at targets i
+    let isOffline = tOpts.noSync || tOpts.offline
+    if p.snapshots.store == "none" then
+      snapBuildPkgCtxs g tOpts wsRoot cacheRoot targets (i + 1) gitInfoMemo syncedRemotes pkgCtxsOut gitCfgsOut hasGit
+    else if p.snapshots.store == "same-repo" then
+      let subRel = if @str.len p.snapshots.prefix > 0 then @cli_driver_util.joinPath p.snapshots.dir p.snapshots.prefix else p.snapshots.dir
+      let _ = @mutableArray.push pkgCtxsOut (@expect.SnapshotPkgContext {
+        pkgPath = p.path,
+        pkgDir = wsRoot,
+        store = "local",
+        dir = @cli_driver_util.joinPath3 subRel "snapshots" p.path,
+        repo = "",
+        branch = "main",
+        prefix = "",
+        cacheDir = cacheRoot,
+        cacheRepoDir = "",
+        sourceSha = "",
+        sourceBranch = "",
+        ancestors = [],
+        synced = true
+      })
+      snapBuildPkgCtxs g tOpts wsRoot cacheRoot targets (i + 1) gitInfoMemo syncedRemotes pkgCtxsOut gitCfgsOut hasGit
+    else if p.snapshots.store == "git" then
+      let repo = p.snapshots.repo
+      let branch = if @str.len p.snapshots.branch > 0 then p.snapshots.branch else "main"
+      let cacheRepoDir = @expect.gitCacheRepoDir cacheRoot repo branch
+      let gitDirKey = if @str.len p.dir > 0 then p.dir else "."
+      let (sourceSha, sourceBranch, ancestors) =
+        match @mutableMap.getOpt gitInfoMemo gitDirKey with
+          | Some info -> info
+          | None ->
+            let info = @expect.resolveSourceGitInfo gitDirKey
+            let _ = @mutableMap.set gitInfoMemo gitDirKey info
+            info
+      let remoteKey = repo ++ "\n" ++ branch
+      let baseCfg = @expect.SnapshotConfig {
+        store = @expect.GitStore,
+        pkgPath = p.path,
+        pkgDir = p.dir,
+        dir = p.snapshots.dir,
+        repo = repo,
+        branch = branch,
+        prefix = p.snapshots.prefix,
+        cacheDir = cacheRoot,
+        cacheRepoDir = cacheRepoDir,
+        sourceSha = sourceSha,
+        sourceBranch = sourceBranch,
+        ancestors = ancestors,
+        update = tOpts.updateSnapshots,
+        upload = tOpts.snapshotUpload,
+        noSync = isOffline,
+        synced = false
+      }
+      let synced =
+        if isOffline then false
+        else if @mutableMap.has syncedRemotes remoteKey then
+          @mutableMap.getOr syncedRemotes remoteKey false
+        else
+          match @expect.syncGitSnapshotCache baseCfg with
+            | Ok _ ->
+              let _ = @mutableMap.set syncedRemotes remoteKey true
+              let _ = @mutableArray.push gitCfgsOut baseCfg
+              true
+            | Err e ->
+              let _ = @mutableMap.set syncedRemotes remoteKey false
+              if tOpts.updateSnapshots || tOpts.snapshotUpload then
+                raise (IoError { message = "[" ++ e.code ++ "] " ++ e.message })
+              else
+                let _ = if not g.quiet then @io.eprintln ("snapshot warning [" ++ e.code ++ "]: " ++ e.message) else ()
+                false
+      let _ =
+        if isOffline && not (@mutableMap.has syncedRemotes remoteKey) then
+          let _ = @mutableMap.set syncedRemotes remoteKey false
+          @mutableArray.push gitCfgsOut baseCfg
+        else ()
+      let _ = @mutableArray.push pkgCtxsOut (@expect.SnapshotPkgContext {
+        pkgPath = p.path,
+        pkgDir = p.dir,
+        store = "git",
+        dir = p.snapshots.dir,
+        repo = repo,
+        branch = branch,
+        prefix = p.snapshots.prefix,
+        cacheDir = cacheRoot,
+        cacheRepoDir = cacheRepoDir,
+        sourceSha = sourceSha,
+        sourceBranch = sourceBranch,
+        ancestors = ancestors,
+        synced = synced
+      })
+      snapBuildPkgCtxs g tOpts wsRoot cacheRoot targets (i + 1) gitInfoMemo syncedRemotes pkgCtxsOut gitCfgsOut true
+    else
+      let _ = @mutableArray.push pkgCtxsOut (@expect.SnapshotPkgContext {
+        pkgPath = p.path,
+        pkgDir = p.dir,
+        store = "local",
+        dir = if @str.len p.snapshots.dir > 0 then p.snapshots.dir else "__snapshots__",
+        repo = "",
+        branch = "main",
+        prefix = "",
+        cacheDir = cacheRoot,
+        cacheRepoDir = "",
+        sourceSha = "",
+        sourceBranch = "",
+        ancestors = [],
+        synced = true
+      })
+      snapBuildPkgCtxs g tOpts wsRoot cacheRoot targets (i + 1) gitInfoMemo syncedRemotes pkgCtxsOut gitCfgsOut hasGit
+
+fn prepareSnapshotSession : GlobalOpts -> TestOpts -> String -> String -> @pkg.WorkspaceGraph -> SnapshotRunSession ! [IoError] with { Io, Fs, Env, Proc, @cache.CacheOs, Mut }
+fn prepareSnapshotSession g tOpts dir buildDir graph =
+  let scope = @pkg.testScope graph.rootDir dir
+  let ownsStd = @fs.exists (@cli_driver_util.joinPath graph.rootDir "std/option/tky.pkg")
+  let targets = snapCollectTargetPkgs graph.packages scope ownsStd 0 (@mutableArray.new ())
+  let active = tOpts.updateSnapshots || tOpts.snapshotUpload || snapAnyPkgUsesSnapshots targets 0
+  if not active then
+    SnapshotRunSession { ctxPath = "", hasGitStore = false, gitConfigs = [] }
+  else
+    let cacheRoot = @cache.resolveGlobalCacheRoot dir
+    let (pkgCtxs, gitCfgs, hasGit) =
+      snapBuildPkgCtxs g tOpts graph.rootDir cacheRoot targets 0 (@mutableMap.new ()) (@mutableMap.new ()) (@mutableArray.new ()) (@mutableArray.new ()) false
+    let defaultPkg = if @array.len targets == 1 then (@array.at targets 0).path else ""
+    let sess = @expect.SnapshotSessionContext {
+      update = tOpts.updateSnapshots,
+      upload = tOpts.snapshotUpload,
+      noSync = tOpts.noSync || tOpts.offline,
+      defaultPkg = defaultPkg,
+      packages = pkgCtxs
+    }
+    let ctxPath = @cli_driver_util.joinPath buildDir "snapshot_context.json"
+    let _ = @cli_driver_util.atomicWriteSafe ctxPath (@expect.encodeSnapshotContext sess)
+    SnapshotRunSession { ctxPath = ctxPath, hasGitStore = hasGit, gitConfigs = gitCfgs }
+
+fn finalizeSnapshotSessionLoop : GlobalOpts -> Array @expect.SnapshotConfig -> Int -> Unit ! [IoError] with { Io, Fs, Env, Proc, Mut }
+fn finalizeSnapshotSessionLoop g cfgs i =
+  if i < 0 || i >= @array.len cfgs then ()
+  else
+    let cfg = @array.at cfgs i
+    let shaLabel = if @str.len cfg.sourceSha > 0 then cfg.sourceSha else "HEAD"
+    let msg = "chore(snapshots): update snapshots for " ++ shaLabel
+    match @expect.uploadGitSnapshots cfg msg with
+      | Err e -> raise (IoError { message = "[" ++ e.code ++ "] " ++ e.message })
+      | Ok res ->
+        let _ =
+          if not g.quiet then
+            if res.uploaded then
+              @io.println ("Uploaded " ++ @int.toString res.filesCount ++ " snapshot file(s) to " ++ cfg.repo ++ "#" ++ res.branch ++ " (" ++ res.commitSha ++ ")")
+            else
+              @io.println res.message
+          else ()
+        finalizeSnapshotSessionLoop g cfgs (i + 1)
+
+fn finalizeSnapshotSession : GlobalOpts -> TestOpts -> SnapshotRunSession -> Unit ! [IoError] with { Io, Fs, Env, Proc, Mut }
+fn finalizeSnapshotSession g tOpts session =
+  if not tOpts.snapshotUpload then ()
+  else finalizeSnapshotSessionLoop g session.gitConfigs 0

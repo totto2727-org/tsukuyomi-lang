@@ -1,0 +1,167 @@
+-- Pure line-based unified diff for loosely coupled partial MIR / LLVM IR inspection.
+
+pub(all) record IrDiffResult {
+  changed : Bool,
+  fromLabel : String,
+  toLabel : String,
+  addedLines : Int,
+  removedLines : Int,
+  diffText : String
+}
+
+fn idMax : Int -> Int -> Int
+fn idMax a b = if a > b then a else b
+
+fn idMin : Int -> Int -> Int
+fn idMin a b = if a < b then a else b
+
+fn idFindNextMatch : Array String -> Array String -> Int -> Int -> Int -> Int -> Option (Int, Int)
+fn idFindNextMatch a b ia ib lookA lookB =
+  let na = @array.len a
+  let nb = @array.len b
+  let limA = idMin na (ia + lookA)
+  let limB = idMin nb (ib + lookB)
+  idScanMatch a b ia ib ia ib limA limB
+
+fn idScanMatch : Array String -> Array String -> Int -> Int -> Int -> Int -> Int -> Int -> Option (Int, Int)
+fn idScanMatch a b ia ib x y limA limB =
+  if x < 0 || x >= limA || x >= @array.len a then None
+  else if y < 0 || y >= limB || y >= @array.len b then idScanMatch a b ia ib (x + 1) ib limA limB
+  else if @array.at a x == @array.at b y then Some (x, y)
+  else idScanMatch a b ia ib x (y + 1) limA limB
+
+fn idFlushChanged :
+  Array String -> Array String -> Int -> Int -> Int -> Int ->
+  MutableBuffer -> Ref -> Ref -> Unit with { Mut }
+fn idFlushChanged a b ia ma ib mb buf addRef remRef =
+  let _ = idFlushRemLoop a ia ma buf remRef
+  idFlushAddLoop b ib mb buf addRef
+
+fn idFlushRemLoop : Array String -> Int -> Int -> MutableBuffer -> Ref -> Unit with { Mut }
+fn idFlushRemLoop a i hi buf remRef =
+  if i < 0 || i >= hi || i >= @array.len a then ()
+  else (
+    let _ = @mutableBuffer.pushStr buf ("-" ++ @array.at a i ++ "\n")
+    let _ = @ref.set remRef (@ref.get remRef + 1)
+    idFlushRemLoop a (i + 1) hi buf remRef
+  )
+
+fn idFlushAddLoop : Array String -> Int -> Int -> MutableBuffer -> Ref -> Unit with { Mut }
+fn idFlushAddLoop b i hi buf addRef =
+  if i < 0 || i >= hi || i >= @array.len b then ()
+  else (
+    let _ = @mutableBuffer.pushStr buf ("+" ++ @array.at b i ++ "\n")
+    let _ = @ref.set addRef (@ref.get addRef + 1)
+    idFlushAddLoop b (i + 1) hi buf addRef
+  )
+
+fn idEmitHunkHeader : Int -> Int -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn idEmitHunkHeader ia ib na nb buf =
+  @mutableBuffer.pushStr buf ("@@ -" ++ @int.toString (ia + 1) ++ "," ++ @int.toString na ++ " +" ++ @int.toString (ib + 1) ++ "," ++ @int.toString nb ++ " @@\n")
+
+fn idDiffLoop :
+  Array String -> Array String -> Int -> Int ->
+  MutableBuffer -> Ref -> Ref -> Bool -> Unit with { Mut }
+fn idDiffLoop a b ia ib buf addRef remRef wroteHeader =
+  let na = @array.len a
+  let nb = @array.len b
+  if ia < 0 || ib < 0 || (ia >= na && ib >= nb) then ()
+  else if ia >= na then (
+    let _ = if not wroteHeader then idEmitHunkHeader ia ib 0 (nb - ib) buf else ()
+    idFlushAddLoop b ib nb buf addRef
+  ) else if ib >= nb then (
+    let _ = if not wroteHeader then idEmitHunkHeader ia ib (na - ia) 0 buf else ()
+    idFlushRemLoop a ia na buf remRef
+  ) else if @array.at a ia == @array.at b ib then (
+    let _ = if wroteHeader then @mutableBuffer.pushStr buf (" " ++ @array.at a ia ++ "\n") else ()
+    idDiffLoop a b (ia + 1) (ib + 1) buf addRef remRef wroteHeader
+  ) else (
+    let matchOpt = idFindNextMatch a b ia ib 24 24
+    let (ma, mb) =
+      match matchOpt with
+        | Some pair -> pair
+        | None -> (na, nb)
+    let _ = if not wroteHeader then idEmitHunkHeader ia ib (idMax 1 (ma - ia)) (idMax 1 (mb - ib)) buf else ()
+    let _ = idFlushChanged a b ia ma ib mb buf addRef remRef
+    idDiffLoop a b ma mb buf addRef remRef true
+  )
+
+pub fn computeUnifiedDiff : String -> String -> String -> String -> IrDiffResult
+pub fn computeUnifiedDiff fromLabel toLabel fromText toText =
+  if fromText == toText then
+    IrDiffResult { changed = false, fromLabel = fromLabel, toLabel = toLabel, addedLines = 0, removedLines = 0, diffText = "" }
+  else
+    let a = @str.split fromText "\n"
+    let b = @str.split toText "\n"
+    let (diffText, added, removed) =
+      @mut.withLocalMut (\() ->
+        let buf = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushStr buf ("--- " ++ fromLabel ++ "\n+++ " ++ toLabel ++ "\n")
+        let addRef = @ref.new 0
+        let remRef = @ref.new 0
+        let _ = idDiffLoop a b 0 0 buf addRef remRef false
+        (@mutableBuffer.toString buf, @ref.get addRef, @ref.get remRef))
+    IrDiffResult {
+      changed = added > 0 || removed > 0,
+      fromLabel = fromLabel,
+      toLabel = toLabel,
+      addedLines = added,
+      removedLines = removed,
+      diffText = diffText
+    }
+
+fn idSelectOutputText : IrInspectResult -> String
+fn idSelectOutputText r =
+  if r.stage == "mir" then r.mirText
+  else if r.stage == "llvm" then r.llvmText
+  else r.mirText ++ "\n" ++ r.llvmText
+
+pub fn runIrDiff : IrInspectOpts -> String -> String -> String -> Bool -> Result IrDiffResult String ! [IoError] with { Fs, Env, Mut, Async }
+pub fn runIrDiff opts baselinePath fromFile toFile againstRelease =
+  if @str.len fromFile > 0 || @str.len toFile > 0 then
+    if @str.len fromFile == 0 || @str.len toFile == 0 then
+      Err "ir-diff requires both --from and --to when comparing saved files"
+    else
+      let a = @fs.readFile fromFile
+      let b = @fs.readFile toFile
+      Ok (computeUnifiedDiff fromFile toFile a b)
+  else if @str.len baselinePath > 0 then
+    let baseText = @fs.readFile baselinePath
+    let curRes = inspectPartialIr opts
+    if not curRes.ok then Err curRes.errMsg
+    else Ok (computeUnifiedDiff baselinePath ("current(" ++ opts.stage ++ ")") baseText (idSelectOutputText curRes))
+  else if againstRelease then
+    let devOpts = IrInspectOpts {
+      dir = opts.dir, stage = opts.stage, symbol = opts.symbol, pathFilter = opts.pathFilter,
+      target = opts.target, release = false, normalize = opts.normalize, includeCoro = opts.includeCoro
+    }
+    let relOpts = IrInspectOpts {
+      dir = opts.dir, stage = opts.stage, symbol = opts.symbol, pathFilter = opts.pathFilter,
+      target = opts.target, release = true, normalize = opts.normalize, includeCoro = opts.includeCoro
+    }
+    let devRes = inspectPartialIr devOpts
+    if not devRes.ok then Err devRes.errMsg
+    else
+      let relRes = inspectPartialIr relOpts
+      if not relRes.ok then Err relRes.errMsg
+      else Ok (computeUnifiedDiff "dev" "release" (idSelectOutputText devRes) (idSelectOutputText relRes))
+  else
+    Err "ir-diff requires --baseline <file>, --from <file> --to <file>, or --against-release"
+
+pub fn formatIrDiffText : IrDiffResult -> String
+pub fn formatIrDiffText d =
+  if not d.changed then
+    "No differences between " ++ d.fromLabel ++ " and " ++ d.toLabel ++ ".\n"
+  else
+    d.diffText ++ "summary: +" ++ @int.toString d.addedLines ++ " -" ++ @int.toString d.removedLines ++ "\n"
+
+pub fn irDiffToJson : IrDiffResult -> @json.Json
+pub fn irDiffToJson d =
+  @json.JObj [
+    ("changed", @json.JBool d.changed),
+    ("from", @json.JStr d.fromLabel),
+    ("to", @json.JStr d.toLabel),
+    ("added_lines", @json.JInt d.addedLines),
+    ("removed_lines", @json.JInt d.removedLines),
+    ("diff", @json.JStr d.diffText)
+  ]

@@ -1,0 +1,474 @@
+-- Synthetic harness materializer and result parser for `tky test --bench` (@bench).
+
+pub(all) record TransformedBenchEntry {
+  name : String,
+  callName : String,
+  selfMeasured : Bool
+}
+
+pub(all) record BenchHarnessPlan {
+  harnessDir : String,
+  entryDir : String,
+  resultFile : String,
+  benchCount : Int
+}
+
+fn bhJoinPath : String -> String -> String
+fn bhJoinPath a b =
+  if @str.len a == 0 then b
+  else if @str.len b == 0 then a
+  else if @str.endsWith a "/" || @str.startsWith b "/" then a ++ b
+  else
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.new ()
+      let _ = @mutableBuffer.pushStr buf a
+      let _ = @mutableBuffer.pushByte buf 47
+      let _ = @mutableBuffer.pushStr buf b
+      @mutableBuffer.toString buf)
+
+fn bhBaseName : String -> String
+fn bhBaseName p =
+  let parts = @str.split p "/"
+  if @array.len parts == 0 then p else @array.at parts (@array.len parts - 1)
+
+fn bhEnsurePubFn : String -> String
+fn bhEnsurePubFn rawLine =
+  if @str.startsWith rawLine "fn " then "pub " ++ rawLine
+  else rawLine
+
+fn bhIsTopDeclLine : String -> Bool
+fn bhIsTopDeclLine rawLine =
+  if @str.len rawLine == 0 then false
+  else if @str.startsWith rawLine " " || @str.startsWith rawLine "\t" then false
+  else
+    let t = @str.trim rawLine
+    @str.startsWith t "pub " || @str.startsWith t "fn " || @str.startsWith t "test "
+      || @str.startsWith t "bench " || @str.startsWith t "@bench" || @str.startsWith t "layer "
+      || @str.startsWith t "type " || @str.startsWith t "record " || @str.startsWith t "capability "
+
+fn bhBodySelfMeasured : Array String -> Int -> Bool
+fn bhBodySelfMeasured lines i =
+  if i < 0 || i >= @array.len lines then false
+  else
+    let raw = bdStripCr (@array.at lines i)
+    let t = @str.trim raw
+    if @str.len t > 0 && not (@str.startsWith t "--") && bhIsTopDeclLine raw then false
+    else if @str.contains raw "measurePure" || @str.contains raw "measureWithMut" then true
+    else bhBodySelfMeasured lines (i + 1)
+
+fn bhSplitBlockHeader : String -> (Bool, String, String)
+fn bhSplitBlockHeader rawLine =
+  let trimmed = @str.trim rawLine
+  let (isBlk, label) = bdParseBenchBlockName trimmed
+  if not isBlk then (false, "", "")
+  else
+    let parts = @str.split rawLine "="
+    if @array.len parts < 2 then (true, label, "()")
+    else
+      let tail = @str.trim (rawLine |> (\s -> @str.sliceClamped s (@str.len (@array.at parts 0) + 1) (@str.len s)))
+      (true, label, tail)
+
+fn bhTransformLoop :
+  String -> Array String -> Int -> Int ->
+  Bool -> String -> Int ->
+  MutableArray String -> MutableArray TransformedBenchEntry ->
+  (String, Array TransformedBenchEntry) with { Mut }
+fn bhTransformLoop filePath lines i blkIdx pendingAttr pendingLabel pendingSigIdx outLines outEntries =
+  if i < 0 || i >= @array.len lines then (
+    let buf = @mutableBuffer.new ()
+    let _ = bhPushLines buf outLines 0
+    (@mutableBuffer.toString buf, @mutableArray.toArray outEntries)
+  ) else
+    let raw = bdStripCr (@array.at lines i)
+    let trimmed = @str.trim raw
+    if @str.len trimmed == 0 || @str.startsWith trimmed "--" then
+      let _ = @mutableArray.push outLines raw
+      bhTransformLoop filePath lines (i + 1) blkIdx pendingAttr pendingLabel pendingSigIdx outLines outEntries
+    else
+      let (isAttr, attrLabel) = bdParseBenchAttr trimmed
+      if isAttr then
+        let _ = @mutableArray.push outLines ("-- " ++ trimmed)
+        bhTransformLoop filePath lines (i + 1) blkIdx true attrLabel (-1) outLines outEntries
+      else if pendingAttr then
+        let (isFn, isSig, fnName) = bdParseFnName trimmed
+        if isFn && isSig then
+          let sigIdx = @mutableArray.len outLines
+          let _ = @mutableArray.push outLines (bhEnsurePubFn raw)
+          bhTransformLoop filePath lines (i + 1) blkIdx true pendingLabel sigIdx outLines outEntries
+        else if isFn then
+          let label = if @str.len pendingLabel > 0 then pendingLabel else fnName
+          let selfM = bhBodySelfMeasured lines (i + 1)
+          let _ = @mutableArray.push outLines (bhEnsurePubFn raw)
+          let _ = @mutableArray.push outEntries (TransformedBenchEntry { name = label, callName = fnName, selfMeasured = selfM })
+          let _ = pendingSigIdx
+          bhTransformLoop filePath lines (i + 1) blkIdx false "" (-1) outLines outEntries
+        else
+          let _ = @mutableArray.push outLines raw
+          bhTransformLoop filePath lines (i + 1) blkIdx false "" (-1) outLines outEntries
+      else
+        let (isBlk, blkLabel, blkRhs) = bhSplitBlockHeader raw
+        if isBlk then
+          let fnName = "__tky_bench_blk_" ++ @int.toString blkIdx
+          let selfM = (@str.contains blkRhs "measurePure" || @str.contains blkRhs "measureWithMut") || bhBodySelfMeasured lines (i + 1)
+          let _ = @mutableArray.push outLines ("pub fn " ++ fnName ++ " () =" ++ (if @str.len blkRhs > 0 then " " ++ blkRhs else ""))
+          let _ = @mutableArray.push outEntries (TransformedBenchEntry { name = blkLabel, callName = fnName, selfMeasured = selfM })
+          bhTransformLoop filePath lines (i + 1) (blkIdx + 1) false "" (-1) outLines outEntries
+        else if @str.endsWith filePath "_bench.tky" && not (@str.startsWith raw " ") && not (@str.startsWith raw "\t") then
+          let (isFn, isSig, fnName) = bdParseFnName trimmed
+          if isFn && isSig && @str.startsWith fnName "bench_" then
+            let _ = @mutableArray.push outLines (bhEnsurePubFn raw)
+            bhTransformLoop filePath lines (i + 1) blkIdx false "" (-1) outLines outEntries
+          else if isFn && not isSig && @str.startsWith fnName "bench_" then
+            let selfM = bhBodySelfMeasured lines (i + 1)
+            let _ = @mutableArray.push outLines (bhEnsurePubFn raw)
+            let _ = @mutableArray.push outEntries (TransformedBenchEntry { name = fnName, callName = fnName, selfMeasured = selfM })
+            bhTransformLoop filePath lines (i + 1) blkIdx false "" (-1) outLines outEntries
+          else
+            let _ = @mutableArray.push outLines raw
+            bhTransformLoop filePath lines (i + 1) blkIdx false "" (-1) outLines outEntries
+        else
+          let _ = @mutableArray.push outLines raw
+          bhTransformLoop filePath lines (i + 1) blkIdx false "" (-1) outLines outEntries
+
+fn bhPushLines : MutableBuffer -> MutableArray String -> Int -> Unit with { Mut }
+fn bhPushLines buf xs i =
+  if i < 0 || i >= @mutableArray.len xs then ()
+  else
+    let _ = @mutableBuffer.pushStr buf (@mutableArray.at xs i)
+    let _ = @mutableBuffer.pushByte buf 10
+    bhPushLines buf xs (i + 1)
+
+pub fn transformBenchSource : String -> String -> (String, Array TransformedBenchEntry)
+pub fn transformBenchSource filePath src =
+  let lines = @str.split src "\n"
+  @mut.withLocalMut (\() ->
+    bhTransformLoop filePath lines 0 0 false "" (-1) (@mutableArray.new ()) (@mutableArray.new ()))
+
+fn bhEscapeStrLoop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn bhEscapeStrLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr s i 0
+    let _ =
+      if b == 34 then @mutableBuffer.pushStr buf "\\\""
+      else if b == 92 then @mutableBuffer.pushStr buf "\\\\"
+      else if b == 10 then @mutableBuffer.pushStr buf "\\n"
+      else @mutableBuffer.pushByte buf b
+    bhEscapeStrLoop s (i + 1) n buf
+
+fn bhEscapeStr : String -> String
+fn bhEscapeStr s =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = bhEscapeStrLoop s 0 (@str.len s) buf
+    @mutableBuffer.toString buf)
+
+fn bhFormatImportLine : @pkg.ImportSpec -> String
+fn bhFormatImportLine imp =
+  let parts = @str.split imp.path "/"
+  let leaf = if @array.len parts == 0 then imp.path else @array.at parts (@array.len parts - 1)
+  if @str.len imp.alias > 0 && imp.alias != leaf then
+    "  \"" ++ imp.path ++ "\" as @" ++ imp.alias ++ "\n"
+  else
+    "  \"" ++ imp.path ++ "\"\n"
+
+fn bhImportAlias : @pkg.ImportSpec -> String
+fn bhImportAlias imp =
+  if @str.len imp.alias > 0 then imp.alias
+  else
+    let parts = @str.split imp.path "/"
+    if @array.len parts == 0 then imp.path else @array.at parts (@array.len parts - 1)
+
+fn bhSafeBenchOutName : Int -> String -> String
+fn bhSafeBenchOutName i fp =
+  let base0 = bhBaseName fp
+  let stem =
+    if @str.endsWith base0 "_bench.tky" then @str.sliceClamped base0 0 (@str.len base0 - 10)
+    else if @str.endsWith base0 "_wbtest.tky" then @str.sliceClamped base0 0 (@str.len base0 - 11)
+    else if @str.endsWith base0 "_test.tky" then @str.sliceClamped base0 0 (@str.len base0 - 9)
+    else if @str.endsWith base0 ".tky" then @str.sliceClamped base0 0 (@str.len base0 - 4)
+    else base0
+  "__tky_bench_src_" ++ @int.toString i ++ "_" ++ stem ++ "_src.tky"
+
+fn bhAppendImportLines : MutableBuffer -> Array @pkg.ImportSpec -> MutableMap String Bool -> Int -> Unit with { Mut }
+fn bhAppendImportLines buf imps seen i =
+  if i < 0 || i >= @array.len imps then ()
+  else
+    let imp = @array.at imps i
+    let _ =
+      if @mutableMap.has seen imp.path then ()
+      else
+        let _ = @mutableMap.set seen imp.path true
+        @mutableBuffer.pushStr buf (bhFormatImportLine imp)
+    bhAppendImportLines buf imps seen (i + 1)
+
+fn bhAppendTestImportLines : MutableBuffer -> Array @pkg.ImportSpec -> MutableMap String Bool -> String -> Int -> Unit with { Mut }
+fn bhAppendTestImportLines buf imps seen combinedSrc i =
+  if i < 0 || i >= @array.len imps then ()
+  else
+    let imp = @array.at imps i
+    let aliasNeedle = "@" ++ bhImportAlias imp ++ "."
+    let _ =
+      if @mutableMap.has seen imp.path || not (@str.contains combinedSrc aliasNeedle) then ()
+      else
+        let _ = @mutableMap.set seen imp.path true
+        @mutableBuffer.pushStr buf (bhFormatImportLine imp)
+    bhAppendTestImportLines buf imps seen combinedSrc (i + 1)
+
+fn bhRenderPkgManifest : @pkg.PackageInfo -> String -> String
+fn bhRenderPkgManifest p combinedSrc =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf "is_main false\n"
+    let seen = @mutableMap.new ()
+    let impBuf = @mutableBuffer.new ()
+    let _ = bhAppendImportLines impBuf p.imports seen 0
+    let _ = bhAppendTestImportLines impBuf p.testImports seen combinedSrc 0
+    let impStr = @mutableBuffer.toString impBuf
+    let _ =
+      if @str.len impStr > 0 then
+        let _ = @mutableBuffer.pushStr buf "import {\n"
+        let _ = @mutableBuffer.pushStr buf impStr
+        @mutableBuffer.pushStr buf "}\n"
+      else ()
+    let _ =
+      if @array.len p.preludes > 0 then
+        let _ = @mutableBuffer.pushStr buf "prelude {\n"
+        let _ = @array.fold (\_ pr ->
+          let _ = @mutableBuffer.pushStr buf ("  \"" ++ pr ++ "\"\n")
+          ()) () p.preludes
+        @mutableBuffer.pushStr buf "}\n"
+      else ()
+    @mutableBuffer.toString buf)
+
+fn bhRelDirFromRoot : String -> String -> String
+fn bhRelDirFromRoot rootDir pkgDir =
+  let normRoot = if @str.len rootDir > 1 && @str.endsWith rootDir "/" then @str.sliceClamped rootDir 0 (@str.len rootDir - 1) else rootDir
+  let normPkg = if @str.len pkgDir > 1 && @str.endsWith pkgDir "/" then @str.sliceClamped pkgDir 0 (@str.len pkgDir - 1) else pkgDir
+  if normPkg == normRoot || normPkg == "" || normPkg == "." then ""
+  else if @str.startsWith normPkg (normRoot ++ "/") then
+    @str.sliceClamped normPkg (@str.len normRoot + 1) (@str.len normPkg)
+  else
+    @pkg.sanitizeIdent normPkg
+
+fn bhCopySourceFiles : Array String -> String -> Int -> MutableBuffer -> Unit ! [IoError] with { Fs, Mut }
+fn bhCopySourceFiles files dstDir i srcBuf =
+  if i < 0 || i >= @array.len files then ()
+  else
+    let fp = @array.at files i
+    let _ =
+      if @fs.exists fp then
+        let raw = @fs.readFile fp
+        let out = bhJoinPath dstDir (bhBaseName fp)
+        let _ = @mutableBuffer.pushStr srcBuf raw
+        let _ = @mutableBuffer.pushByte srcBuf 10
+        @fs.writeFile out raw
+      else ()
+    bhCopySourceFiles files dstDir (i + 1) srcBuf
+
+fn bhMatchDefByName : Array BenchDef -> String -> String -> Int -> Bool
+fn bhMatchDefByName defs filePath label i =
+  if i < 0 || i >= @array.len defs then false
+  else
+    let d = @array.at defs i
+    if d.file == filePath && (d.name == label || d.fnName == label) then true
+    else bhMatchDefByName defs filePath label (i + 1)
+
+fn bhPkgHasSelectedFile : Array BenchDef -> String -> Int -> Bool
+fn bhPkgHasSelectedFile defs pkgPath i =
+  if i < 0 || i >= @array.len defs then false
+  else if (@array.at defs i).pkgPath == pkgPath then true
+  else bhPkgHasSelectedFile defs pkgPath (i + 1)
+
+fn bhCollectCallLines :
+  String -> String -> Array BenchDef -> Array TransformedBenchEntry -> Int -> MutableArray String -> Unit with { Mut }
+fn bhCollectCallLines alias filePath defs entries i out =
+  if i < 0 || i >= @array.len entries then ()
+  else
+    let e = @array.at entries i
+    let _ =
+      if bhMatchDefByName defs filePath e.name 0 || bhMatchDefByName defs filePath e.callName 0 then
+        let line =
+          if e.selfMeasured then
+            "  let _ = @" ++ alias ++ "." ++ e.callName ++ " () |> Effect.provide (@tky_std_bench.DefaultBenchPolicyLayer |> Layer.provideMerge @tky_std_bench.DefaultComparePolicyLayer)"
+          else
+            "  let _ = (@tky_std_bench.measurePure \"" ++ bhEscapeStr e.name ++ "\" (\\() ->\n    let _ = @" ++ alias ++ "." ++ e.callName ++ " ()\n    ())) |> Effect.provide (@tky_std_bench.DefaultBenchPolicyLayer |> Layer.provideMerge @tky_std_bench.DefaultComparePolicyLayer)"
+        @mutableArray.push out line
+      else ()
+    bhCollectCallLines alias filePath defs entries (i + 1) out
+
+fn bhMaterializeBenchFiles :
+  String -> String -> Array BenchDef -> Array String -> String -> Int ->
+  MutableBuffer -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn bhMaterializeBenchFiles alias dstDir defs files pkgPath i srcBuf callLines =
+  if i < 0 || i >= @array.len files then ()
+  else
+    let fp = @array.at files i
+    let _ =
+      if @fs.exists fp then
+        let (transformed, entries) = transformBenchSource fp (@fs.readFile fp)
+        let outFile = bhJoinPath dstDir (bhSafeBenchOutName i fp)
+        let _ = @mutableBuffer.pushStr srcBuf transformed
+        let _ = @mutableBuffer.pushByte srcBuf 10
+        let _ = @fs.writeFile outFile transformed
+        bhCollectCallLines alias fp defs entries 0 callLines
+      else ()
+    let _ = pkgPath
+    bhMaterializeBenchFiles alias dstDir defs files pkgPath (i + 1) srcBuf callLines
+
+fn bhMaterializePkgs :
+  @pkg.WorkspaceGraph -> String -> Array BenchDef -> Array @pkg.PackageInfo -> Int ->
+  MutableArray (String, String) -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn bhMaterializePkgs graph harnessDir defs pkgs i pkgAliases callLines =
+  if i < 0 || i >= @array.len pkgs then ()
+  else
+    let p = @array.at pkgs i
+    let _ =
+      if p.isStd then ()
+      else
+        let rel = bhRelDirFromRoot graph.rootDir p.dir
+        let dstDir = if @str.len rel == 0 then bhJoinPath harnessDir "__root_pkg" else bhJoinPath harnessDir rel
+        let _ = @fs.mkdirAll dstDir
+        let srcBuf = @mutableBuffer.new ()
+        let _ = bhCopySourceFiles p.sourceFiles dstDir 0 srcBuf
+        let _ =
+          if bhPkgHasSelectedFile defs p.path 0 then
+            let alias = "bpkg_" ++ @int.toString (@mutableArray.len pkgAliases)
+            let effPkgPath = if @str.len rel == 0 then bhJoinPath graph.moduleName "__root_pkg" else p.path
+            let _ = @mutableArray.push pkgAliases (effPkgPath, alias)
+            bhMaterializeBenchFiles alias dstDir defs p.wbtestFiles p.path 0 srcBuf callLines
+          else ()
+        @fs.writeFile (bhJoinPath dstDir "tky.pkg") (bhRenderPkgManifest p (@mutableBuffer.toString srcBuf))
+    bhMaterializePkgs graph harnessDir defs pkgs (i + 1) pkgAliases callLines
+
+pub fn materializeBenchHarness :
+  @pkg.WorkspaceGraph -> Array BenchDef -> String ->
+  BenchHarnessPlan ! [IoError] with { Fs, Mut }
+pub fn materializeBenchHarness graph defs buildDir =
+  let harnessDir = bhJoinPath buildDir "bench_harness"
+  let _ = if @fs.exists harnessDir then @fs.removeAll harnessDir else ()
+  let _ = @fs.mkdirAll harnessDir
+  let _ = @fs.writeFile (bhJoinPath harnessDir "tky.mod") ("module \"" ++ graph.moduleName ++ "\"\nversion \"0.1.0\"\n")
+  let pkgAliases = @mutableArray.new ()
+  let callLines = @mutableArray.new ()
+  let _ = bhMaterializePkgs graph harnessDir defs graph.packages 0 pkgAliases callLines
+  let entryDir = bhJoinPath harnessDir "__tky_bench_entry"
+  let _ = @fs.mkdirAll entryDir
+  let entryPkg =
+    let aliasesArr = @mutableArray.toArray pkgAliases
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf "is_main true\nimport {\n  \"std/bench\" as @tky_std_bench\n"
+    let _ = @array.fold (\_ pair ->
+      let (pPath, alias) = pair
+      let _ = @mutableBuffer.pushStr buf ("  \"" ++ pPath ++ "\" as @" ++ alias ++ "\n")
+      ()) () aliasesArr
+    let _ = @mutableBuffer.pushStr buf "}\n"
+    @mutableBuffer.toString buf
+  let _ = @fs.writeFile (bhJoinPath entryDir "tky.pkg") entryPkg
+  let mainSrc =
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf "pub fn main () =\n"
+    let _ = bhPushLines buf callLines 0
+    let _ = @mutableBuffer.pushStr buf "  ()\n"
+    @mutableBuffer.toString buf
+  let _ = @fs.writeFile (bhJoinPath entryDir "main.tky") mainSrc
+  BenchHarnessPlan {
+    harnessDir = harnessDir,
+    entryDir = entryDir,
+    resultFile = bhJoinPath harnessDir "results.jsonl",
+    benchCount = @mutableArray.len callLines
+  }
+
+pub fn parseRtStatsLiveAllocations : String -> Int
+pub fn parseRtStatsLiveAllocations stderr =
+  parseLiveAllocations stderr
+
+fn bhParseSamplesJson : @json.Json -> Array Int
+fn bhParseSamplesJson j =
+  let arr = @json.objGetArr j "samples_ns"
+  @array.map (\item ->
+    match item with
+      | @json.JInt n -> n
+      | _ -> 0) arr
+
+fn bhParseLineToMetric : String -> Int -> Int -> Int -> Int -> Option @run_store.BenchEntryMetric
+fn bhParseLineToMetric rawLine compileMs rawBytes gzipBytes rcLeaks =
+  let line = @str.trim rawLine
+  if @str.len line == 0 then None
+  else
+    match @json.parse line with
+      | @json.JErr _ -> None
+      | @json.JOk j ->
+        let name = @json.objGetStr j "name" ""
+        if @str.len name == 0 then None
+        else
+          let samples = bhParseSamplesJson j
+          let med = @run_store.medianInt samples
+          let mad = @run_store.madInt samples
+          let iqr = @run_store.iqrInt samples
+          let mean =
+            if @array.len samples == 0 then 0
+            else
+              let sum = @array.fold (\acc v -> acc + v) 0 samples
+              sum / @array.len samples
+          let p95 = @run_store.quantileInt samples 9500
+          let pol = @run_store.benchPolicyMetaFromJson (@json.objGet j "policy")
+          Some (@run_store.BenchEntryMetric {
+            name = name,
+            lang = "tsukuyomi",
+            workload = name,
+            threads = 1,
+            iterations = @json.objGetInt j "iterations" (@array.len samples),
+            samplesNs = samples,
+            madNs = mad,
+            iqrNs = iqr,
+            medianNs = med,
+            meanNs = mean,
+            p95Ns = p95,
+            compileMs = compileMs,
+            compileSamplesMs = if compileMs > 0 then [compileMs] else [],
+            rawBytes = rawBytes,
+            strippedBytes = 0,
+            zstdBytes = 0,
+            gzipBytes = gzipBytes,
+            brotliBytes = 0,
+            peakRssKb = 0,
+            rssSamplesKb = [],
+            rssMadKb = 0,
+            checksum = "",
+            rcLeaks = rcLeaks,
+            baselineRatioBps = 10000,
+            policy = pol
+          })
+
+fn bhParseJsonLinesLoop : Array String -> Int -> Bool -> Int -> Int -> Int -> Int -> MutableArray @run_store.BenchEntryMetric -> Unit with { Mut }
+fn bhParseJsonLinesLoop lines i requirePrefix compileMs rawBytes gzipBytes rcLeaks out =
+  if i < 0 || i >= @array.len lines then ()
+  else
+    let line = @str.trim (@array.at lines i)
+    let pfx = "__TKY_BENCH_RESULT__"
+    let candidate =
+      if requirePrefix then
+        if @str.startsWith line pfx then @str.sliceClamped line (@str.len pfx) (@str.len line) else ""
+      else line
+    let _ =
+      match bhParseLineToMetric candidate compileMs rawBytes gzipBytes rcLeaks with
+        | Some entry -> @mutableArray.push out entry
+        | None -> ()
+    bhParseJsonLinesLoop lines (i + 1) requirePrefix compileMs rawBytes gzipBytes rcLeaks out
+
+pub fn parseBenchHarnessResults :
+  String -> String -> Int -> Int -> Int -> Int ->
+  Result (Array @run_store.BenchEntryMetric) String with { Fs, Mut }
+pub fn parseBenchHarnessResults resultFile stdout compileMs rawBytes gzipBytes rcLeaks =
+  let out = @mutableArray.new ()
+  (
+    let _ =
+      if @str.len resultFile > 0 && @fs.exists resultFile then
+        let raw = @fs.readFile resultFile
+        bhParseJsonLinesLoop (@str.split raw "\n") 0 false compileMs rawBytes gzipBytes rcLeaks out
+      else
+        bhParseJsonLinesLoop (@str.split stdout "\n") 0 true compileMs rawBytes gzipBytes rcLeaks out
+    Ok (@mutableArray.toArray out)
+  ) |> catch
+    | IoError { message } -> Err ("failed to read benchmark result file: " ++ message)

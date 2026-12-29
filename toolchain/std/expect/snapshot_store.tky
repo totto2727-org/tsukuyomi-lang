@@ -1,0 +1,1249 @@
+-- Pluggable SnapshotStore capability, local filesystem store, and external Git store (@expect).
+-- Zero extra package dependencies: uses only std/prelude and built-in Fs/Proc/Env/Mut.
+
+pub(all) record SnapshotError {
+  code : String,
+  message : String
+}
+
+pub(all) type SnapshotStoreKind =
+  | LocalStore
+  | GitStore
+
+pub(all) record SnapshotKey {
+  pkg : String,
+  name : String
+}
+
+pub(all) record SnapshotConfig {
+  store : SnapshotStoreKind,
+  pkgPath : String,
+  pkgDir : String,
+  dir : String,
+  repo : String,
+  branch : String,
+  prefix : String,
+  cacheDir : String,
+  cacheRepoDir : String,
+  sourceSha : String,
+  sourceBranch : String,
+  ancestors : Array String,
+  update : Bool,
+  upload : Bool,
+  noSync : Bool,
+  synced : Bool
+}
+
+pub(all) type BaselineOrigin =
+  | OriginLocal String
+  | OriginExactCommit String String
+  | OriginAncestorCommit String Int String
+  | OriginBranchLatest String String
+  | OriginMissing
+
+pub(all) record BaselineResult {
+  found : Bool,
+  content : String,
+  origin : BaselineOrigin
+}
+
+pub(all) record SnapshotUploadResult {
+  uploaded : Bool,
+  commitSha : String,
+  sourceSha : String,
+  branch : String,
+  filesCount : Int,
+  message : String
+}
+
+pub(all) record SnapshotPkgContext {
+  pkgPath : String,
+  pkgDir : String,
+  store : String,
+  dir : String,
+  repo : String,
+  branch : String,
+  prefix : String,
+  cacheDir : String,
+  cacheRepoDir : String,
+  sourceSha : String,
+  sourceBranch : String,
+  ancestors : Array String,
+  synced : Bool
+}
+
+pub(all) record SnapshotSessionContext {
+  update : Bool,
+  upload : Bool,
+  noSync : Bool,
+  defaultPkg : String,
+  packages : Array SnapshotPkgContext
+}
+
+pub capability SnapshotStore {
+  resolveBaseline : SnapshotConfig -> SnapshotKey -> Result BaselineResult SnapshotError ! Never,
+  read : SnapshotConfig -> SnapshotKey -> String -> Result (Option String) SnapshotError ! Never,
+  write : SnapshotConfig -> SnapshotKey -> String -> Result BaselineOrigin SnapshotError ! Never,
+  upload : SnapshotConfig -> String -> Result SnapshotUploadResult SnapshotError ! Never
+}
+
+-- ---- Internal String, Path, and Validation Helpers ----
+
+fn snapErr : String -> String -> SnapshotError
+fn snapErr code message = SnapshotError { code = code, message = message }
+
+fn snapHasControlByte : String -> Int -> Bool
+fn snapHasControlByte s i =
+  if i >= @str.len s then false
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b < 32 || b == 127 then true else snapHasControlByte s (i + 1)
+
+fn snapHasRemoteHelperPrefix : String -> Int -> Int -> Bool
+fn snapHasRemoteHelperPrefix s i n =
+  if i >= n then false
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 47 then false
+    else if b == 58 then i + 1 < n && @str.byteAtOr s (i + 1) (-1) == 58
+    else snapHasRemoteHelperPrefix s (i + 1) n
+
+fn snapBadBranchByte : Int -> Bool
+fn snapBadBranchByte b =
+  b <= 32 || b == 127 || b == 92 || b == 126 || b == 94 || b == 58 || b == 63 || b == 42 || b == 91
+
+fn snapAllBranchBytesOk : String -> Int -> Int -> Bool
+fn snapAllBranchBytesOk s i n =
+  if i >= n then true
+  else if snapBadBranchByte (@str.byteAtOr s i (-1)) then false
+  else snapAllBranchBytesOk s (i + 1) n
+
+fn snapValidSegChars : String -> Int -> Int -> Bool
+fn snapValidSegChars seg i n =
+  if i >= n then true
+  else
+    let b = @str.byteAtOr seg i (-1)
+    if b < 32 || b == 127 || b == 92 || b == 58 then false
+    else snapValidSegChars seg (i + 1) n
+
+fn snapValidRelParts : Array String -> Int -> Bool
+fn snapValidRelParts parts i =
+  if i < 0 || i >= @array.len parts then true
+  else
+    let seg = @array.at parts i
+    @str.len seg > 0
+      && seg != "."
+      && seg != ".."
+      && snapValidSegChars seg 0 (@str.len seg)
+      && snapValidRelParts parts (i + 1)
+
+fn snapValidateRelPath : String -> String -> Result Unit SnapshotError
+fn snapValidateRelPath field path =
+  let n = @str.len path
+  if n == 0 || n > 4096 then
+    Err (snapErr "TKY-SNAP-PATH" (field ++ " must be 1..4096 bytes"))
+  else if @str.startsWith path "/" || @str.contains path "\\" || @str.contains path ":" || snapHasControlByte path 0 then
+    Err (snapErr "TKY-SNAP-PATH" (field ++ " must be a safe relative POSIX path"))
+  else
+    let parts = @str.split path "/"
+    if @array.len parts > 128 || not (snapValidRelParts parts 0) then
+      Err (snapErr "TKY-SNAP-PATH" (field ++ " contains disallowed path segment"))
+    else
+      Ok ()
+
+pub fn validateSnapshotKey : SnapshotKey -> Result Unit SnapshotError
+pub fn validateSnapshotKey key =
+  match snapValidateRelPath "snapshot pkg" key.pkg with
+    | Err e -> Err e
+    | Ok _ -> snapValidateRelPath "snapshot name" key.name
+
+pub fn validateSnapshotRepo : String -> Result Unit SnapshotError
+pub fn validateSnapshotRepo repo =
+  let n = @str.len repo
+  if n == 0 || n > 4096 then
+    Err (snapErr "TKY-SNAP-REPO" "snapshot git repo must be 1..4096 bytes")
+  else if @str.startsWith repo "-" || snapHasControlByte repo 0 then
+    Err (snapErr "TKY-SNAP-REPO" "snapshot git repo contains disallowed leading '-' or control byte")
+  else if snapHasRemoteHelperPrefix repo 0 n then
+    Err (snapErr "TKY-SNAP-REPO" "snapshot git repo disallows remote-helper protocols")
+  else
+    Ok ()
+
+pub fn validateSnapshotBranch : String -> Result Unit SnapshotError
+pub fn validateSnapshotBranch branch =
+  let n = @str.len branch
+  if n == 0 || n > 255 then
+    Err (snapErr "TKY-SNAP-BRANCH" "snapshot git branch must be 1..255 bytes")
+  else if @str.startsWith branch "-" || @str.startsWith branch "/" || @str.endsWith branch "/" || @str.startsWith branch "." || @str.endsWith branch "." || @str.endsWith branch ".lock" then
+    Err (snapErr "TKY-SNAP-BRANCH" ("invalid snapshot git branch '" ++ branch ++ "'"))
+  else if @str.contains branch ".." || @str.contains branch "@{" || @str.contains branch "//" || not (snapAllBranchBytesOk branch 0 n) then
+    Err (snapErr "TKY-SNAP-BRANCH" ("invalid snapshot git branch '" ++ branch ++ "'"))
+  else
+    Ok ()
+
+fn snapIsHexSha : String -> Int -> Int -> Bool
+fn snapIsHexSha s i n =
+  if i >= n then n >= 7 && n <= 64
+  else
+    let b = @str.byteAtOr s i (-1)
+    let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+    ok && snapIsHexSha s (i + 1) n
+
+fn snapJoinPath : String -> String -> String
+fn snapJoinPath a b =
+  if @str.len a == 0 then b
+  else if @str.len b == 0 then a
+  else if @str.startsWith b "/" then b
+  else
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.new ()
+      let _ = @mutableBuffer.pushStr buf a
+      let _ = if @str.endsWith a "/" then () else @mutableBuffer.pushByte buf 47
+      let _ = @mutableBuffer.pushStr buf b
+      @mutableBuffer.toString buf)
+
+fn snapLastSlash : String -> Int -> Int -> Int
+fn snapLastSlash s i best =
+  if i >= @str.len s then best
+  else
+    let next = if @str.byteAtOr s i (-1) == 47 then i else best
+    snapLastSlash s (i + 1) next
+
+fn snapDirName : String -> String
+fn snapDirName path =
+  let idx = snapLastSlash path 0 (-1)
+  if idx < 0 then "."
+  else if idx == 0 then "/"
+  else @str.sliceClamped path 0 idx
+
+fn snapDirAlias : String -> Bool with { Fs }
+fn snapDirAlias path =
+  if path != "/tmp" && path != "/var" then false
+  else
+    let target = @fs.readlink path |> catch | IoError { message = _ } -> ""
+    target == "private" ++ path || target == "/private" ++ path
+
+fn snapHasNul : String -> Int -> Bool
+fn snapHasNul s i =
+  if i >= @str.len s then false
+  else if @str.byteAtOr s i (-1) == 0 then true
+  else snapHasNul s (i + 1)
+
+pub fn snapLinkFree : String -> Bool with { Fs }
+pub fn snapLinkFree path =
+  if @str.len path == 0 || snapHasNul path 0 then false
+  else
+    let parts = @str.split path "/"
+    if @array.len parts > 128 then false
+    else
+      let (_, ok) = @array.fold (\state part ->
+        let (base, valid) = state
+        let full = base ++ part
+        if not valid then (full ++ "/", false)
+        else if part == ".." then (full ++ "/", false)
+        else if @str.len part == 0 then (full ++ "/", true)
+        else
+          let st = @fs.lstat full
+          let isLink = @array.len st >= 2 && @array.at st 1 == 3
+          (full ++ "/", not isLink || snapDirAlias full)) ("", true) parts
+      ok
+
+fn snapHashRange2 : String -> Int -> Int -> Int -> Int -> (Int, Int)
+fn snapHashRange2 s lo hi h0 h1 =
+  if lo >= hi then (h0, h1)
+  else if hi - lo > 64 then
+    let mid = lo + (hi - lo) / 2
+    let (a, b) = snapHashRange2 s lo mid h0 h1
+    snapHashRange2 s mid hi a b
+  else
+    let v = @str.byteAtOr s lo (-1) + 1
+    let nh0 = (h0 * 131 + v) % 4294967291
+    let nh1 = (h1 * 257 + v) % 4294967279
+    snapHashRange2 s (lo + 1) hi nh0 nh1
+
+fn snapPushHex : MutableBuffer -> Int -> Int -> Unit with { Mut }
+fn snapPushHex buf v digits =
+  if digits <= 0 then ()
+  else
+    let _ = snapPushHex buf (v / 16) (digits - 1)
+    let d = v % 16
+    @mutableBuffer.pushByte buf (if d < 10 then 48 + d else 97 + (d - 10))
+
+fn snapHashHex16 : String -> String
+fn snapHashHex16 s =
+  @mut.withLocalMut (\() ->
+    let n = @str.len s
+    let (v0, v1) = snapHashRange2 s 0 n 0 0
+    let h0 = (v0 * 131 + (n % 4294967291)) % 4294967291
+    let h1 = (v1 * 257 + (n % 4294967279)) % 4294967279
+    let buf = @mutableBuffer.new ()
+    let _ = snapPushHex buf h0 8
+    let _ = snapPushHex buf h1 8
+    @mutableBuffer.toString buf)
+
+fn snapSafeBranchSeg : String -> String
+fn snapSafeBranchSeg branch =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let n = @str.len branch
+    let _ = snapSafeBranchLoop branch 0 n buf
+    @mutableBuffer.toString buf)
+
+fn snapSafeBranchLoop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn snapSafeBranchLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr s i (-1)
+    let _ =
+      if b == 47 then
+        let _ = @mutableBuffer.pushByte buf 95
+        @mutableBuffer.pushByte buf 95
+      else
+        @mutableBuffer.pushByte buf b
+    snapSafeBranchLoop s (i + 1) n buf
+
+-- ---- Public Defaults and Path Layout Helpers ----
+
+pub fn defaultLocalSnapshotConfig : String -> String -> SnapshotConfig
+pub fn defaultLocalSnapshotConfig pkgPath pkgDir =
+  SnapshotConfig {
+    store = LocalStore,
+    pkgPath = pkgPath,
+    pkgDir = pkgDir,
+    dir = "__snapshots__",
+    repo = "",
+    branch = "main",
+    prefix = "",
+    cacheDir = "",
+    cacheRepoDir = "",
+    sourceSha = "",
+    sourceBranch = "",
+    ancestors = [],
+    update = false,
+    upload = false,
+    noSync = false,
+    synced = false
+  }
+
+pub fn gitSnapshotRelPath : String -> String -> String -> String -> String
+pub fn gitSnapshotRelPath prefix sha pkg name =
+  let base = "commits/" ++ sha ++ "/" ++ pkg ++ "/" ++ name ++ ".snap"
+  if @str.len prefix == 0 then base else snapJoinPath prefix base
+
+pub fn gitBranchIndexRelPath : String -> String -> String
+pub fn gitBranchIndexRelPath prefix branch =
+  let safe = snapSafeBranchSeg (if @str.len branch == 0 then "detached" else branch)
+  let base = "branches/" ++ safe ++ "/latest.json"
+  if @str.len prefix == 0 then base else snapJoinPath prefix base
+
+pub fn gitLatestIndexRelPath : String -> String
+pub fn gitLatestIndexRelPath prefix =
+  if @str.len prefix == 0 then "latest.json" else snapJoinPath prefix "latest.json"
+
+pub fn gitCacheRepoDir : String -> String -> String -> String
+pub fn gitCacheRepoDir cacheDir repo branch =
+  let key = snapHashHex16 (repo ++ "\n" ++ branch)
+  snapJoinPath (snapJoinPath cacheDir "snapshots") ("git_" ++ key)
+
+fn localSnapshotPath : SnapshotConfig -> SnapshotKey -> Result String SnapshotError
+fn localSnapshotPath cfg key =
+  match validateSnapshotKey key with
+    | Err e -> Err e
+    | Ok _ ->
+      let dir = if @str.len cfg.dir == 0 then "__snapshots__" else cfg.dir
+      match snapValidateRelPath "snapshot dir" dir with
+        | Err e -> Err e
+        | Ok _ ->
+          let rel = snapJoinPath dir (key.name ++ ".snap")
+          Ok (if @str.len cfg.pkgDir == 0 then rel else snapJoinPath cfg.pkgDir rel)
+
+fn snapWriteChecked : String -> String -> Result Unit SnapshotError with { Fs }
+fn snapWriteChecked path content =
+  if not (snapLinkFree path) then
+    Err (snapErr "TKY-SNAP-PATH" ("refusing symlinked or unsafe snapshot path: " ++ path))
+  else
+    let parent = snapDirName path
+    let ok =
+      (
+        let _ = if @str.len parent > 0 then @fs.mkdirAll parent else ()
+        if not (snapLinkFree parent) then
+          Err (snapErr "TKY-SNAP-PATH" ("refusing symlinked snapshot directory: " ++ parent))
+        else
+          let _ = @fs.writeFile path content
+          Ok ()
+      ) |> catch | IoError { message } -> Err (snapErr "TKY-SNAP-IO" message)
+    ok
+
+fn snapReadChecked : String -> Result (Option String) SnapshotError with { Fs }
+fn snapReadChecked path =
+  if not (snapLinkFree path) then
+    Err (snapErr "TKY-SNAP-PATH" ("refusing symlinked or unsafe snapshot path: " ++ path))
+  else if not (@fs.exists path) || @fs.isDir path then
+    Ok None
+  else
+    (Ok (Some (@fs.readFile path)))
+      |> catch | IoError { message } -> Err (snapErr "TKY-SNAP-IO" message)
+
+-- ---- Minimal Self-Contained JSON Encode / Decode ----
+
+fn snapJsonEscapeLoop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn snapJsonEscapeLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr s i (-1)
+    let _ =
+      if b == 34 then @mutableBuffer.pushStr buf "\\\""
+      else if b == 92 then @mutableBuffer.pushStr buf "\\\\"
+      else if b == 10 then @mutableBuffer.pushStr buf "\\n"
+      else if b == 13 then @mutableBuffer.pushStr buf "\\r"
+      else if b == 9 then @mutableBuffer.pushStr buf "\\t"
+      else if b >= 0 && b < 32 then
+        let _ = @mutableBuffer.pushStr buf "\\u00"
+        snapPushHex buf b 2
+      else if b >= 0 then
+        @mutableBuffer.pushByte buf b
+      else ()
+    snapJsonEscapeLoop s (i + 1) n buf
+
+fn snapJsonStr : String -> String
+fn snapJsonStr s =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushByte buf 34
+    let _ = snapJsonEscapeLoop s 0 (@str.len s) buf
+    let _ = @mutableBuffer.pushByte buf 34
+    @mutableBuffer.toString buf)
+
+fn snapJsonBool : Bool -> String
+fn snapJsonBool b = if b then "true" else "false"
+
+fn snapJsonStrArrLoop : Array String -> Int -> MutableBuffer -> Unit with { Mut }
+fn snapJsonStrArrLoop xs i buf =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let _ = @mutableBuffer.pushStr buf (snapJsonStr (@array.at xs i))
+    snapJsonStrArrLoop xs (i + 1) buf
+
+fn snapJsonStrArr : Array String -> String
+fn snapJsonStrArr xs =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushByte buf 91
+    let _ = snapJsonStrArrLoop xs 0 buf
+    let _ = @mutableBuffer.pushByte buf 93
+    @mutableBuffer.toString buf)
+
+fn snapSkipWs : String -> Int -> Int -> Int
+fn snapSkipWs s i n =
+  if i >= n then n
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 32 || b == 9 || b == 10 || b == 13 then snapSkipWs s (i + 1) n else i
+
+fn snapHexDigit : Int -> Int
+fn snapHexDigit b =
+  if b >= 48 && b <= 57 then b - 48
+  else if b >= 97 && b <= 102 then 10 + (b - 97)
+  else if b >= 65 && b <= 70 then 10 + (b - 65)
+  else -1
+
+fn snapParseJsonStrLoop : String -> Int -> Int -> MutableBuffer -> Option (String, Int) with { Mut }
+fn snapParseJsonStrLoop s i n buf =
+  if i >= n then None
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 34 then Some (@mutableBuffer.toString buf, i + 1)
+    else if b == 92 then
+      if i + 1 >= n then None
+      else
+        let esc = @str.byteAtOr s (i + 1) (-1)
+        if esc == 34 || esc == 92 || esc == 47 then
+          let _ = @mutableBuffer.pushByte buf esc
+          snapParseJsonStrLoop s (i + 2) n buf
+        else if esc == 110 then
+          let _ = @mutableBuffer.pushByte buf 10
+          snapParseJsonStrLoop s (i + 2) n buf
+        else if esc == 114 then
+          let _ = @mutableBuffer.pushByte buf 13
+          snapParseJsonStrLoop s (i + 2) n buf
+        else if esc == 116 then
+          let _ = @mutableBuffer.pushByte buf 9
+          snapParseJsonStrLoop s (i + 2) n buf
+        else if esc == 117 && i + 5 < n then
+          let d0 = snapHexDigit (@str.byteAtOr s (i + 2) (-1))
+          let d1 = snapHexDigit (@str.byteAtOr s (i + 3) (-1))
+          let d2 = snapHexDigit (@str.byteAtOr s (i + 4) (-1))
+          let d3 = snapHexDigit (@str.byteAtOr s (i + 5) (-1))
+          if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 then None
+          else
+            let cp = ((d0 * 16 + d1) * 16 + d2) * 16 + d3
+            let _ = if cp < 128 then @mutableBuffer.pushByte buf cp else @mutableBuffer.pushByte buf 63
+            snapParseJsonStrLoop s (i + 6) n buf
+        else None
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      snapParseJsonStrLoop s (i + 1) n buf
+
+fn snapParseJsonStr : String -> Int -> Option (String, Int) with { Mut }
+fn snapParseJsonStr s pos =
+  let n = @str.len s
+  let i = snapSkipWs s pos n
+  if i >= n || @str.byteAtOr s i (-1) != 34 then None
+  else snapParseJsonStrLoop s (i + 1) n (@mutableBuffer.new ())
+
+fn snapParseJsonBool : String -> Int -> Option (Bool, Int)
+fn snapParseJsonBool s pos =
+  let n = @str.len s
+  let i = snapSkipWs s pos n
+  let tail = @str.sliceClamped s i n
+  if @str.startsWith tail "true" then Some (true, i + 4)
+  else if @str.startsWith tail "false" then Some (false, i + 5)
+  else None
+
+fn snapParseJsonStrArrLoop : String -> Int -> Int -> MutableArray String -> Option (Array String, Int) with { Mut }
+fn snapParseJsonStrArrLoop s pos n out =
+  let i = snapSkipWs s pos n
+  if i >= n then None
+  else if @str.byteAtOr s i (-1) == 93 then Some (@mutableArray.toArray out, i + 1)
+  else
+    match snapParseJsonStr s i with
+      | None -> None
+      | Some (val, p1) ->
+        let _ = @mutableArray.push out val
+        let j = snapSkipWs s p1 n
+        if j >= n then None
+        else
+          let sep = @str.byteAtOr s j (-1)
+          if sep == 44 then snapParseJsonStrArrLoop s (j + 1) n out
+          else if sep == 93 then Some (@mutableArray.toArray out, j + 1)
+          else None
+
+fn snapParseJsonStrArr : String -> Int -> Option (Array String, Int) with { Mut }
+fn snapParseJsonStrArr s pos =
+  let n = @str.len s
+  let i = snapSkipWs s pos n
+  if i >= n || @str.byteAtOr s i (-1) != 91 then None
+  else snapParseJsonStrArrLoop s (i + 1) n (@mutableArray.new ())
+
+fn snapExtractJsonStrField : String -> String -> Option String
+fn snapExtractJsonStrField json targetKey =
+  @mut.withLocalMut (\() ->
+    let n = @str.len json
+    let i = snapSkipWs json 0 n
+    if i >= n || @str.byteAtOr json i (-1) != 123 then None
+    else snapScanSimpleObjStr json (i + 1) n targetKey)
+
+fn snapSkipSimpleVal : String -> Int -> Int -> Int with { Mut }
+fn snapSkipSimpleVal s pos n =
+  let i = snapSkipWs s pos n
+  if i >= n then n
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 34 then
+      match snapParseJsonStr s i with
+        | Some (_, p1) -> p1
+        | None -> n
+    else if b == 91 || b == 123 then
+      snapSkipBalanced s (i + 1) n 1
+    else
+      snapSkipAtom s i n
+
+fn snapSkipBalanced : String -> Int -> Int -> Int -> Int with { Mut }
+fn snapSkipBalanced s i n depth =
+  if i >= n || depth <= 0 then i
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 34 then
+      match snapParseJsonStr s i with
+        | Some (_, p1) -> snapSkipBalanced s p1 n depth
+        | None -> n
+    else if b == 91 || b == 123 then snapSkipBalanced s (i + 1) n (depth + 1)
+    else if b == 93 || b == 125 then snapSkipBalanced s (i + 1) n (depth - 1)
+    else snapSkipBalanced s (i + 1) n depth
+
+fn snapSkipAtom : String -> Int -> Int -> Int
+fn snapSkipAtom s i n =
+  if i >= n then n
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 44 || b == 125 || b == 93 then i else snapSkipAtom s (i + 1) n
+
+fn snapScanSimpleObjStr : String -> Int -> Int -> String -> Option String with { Mut }
+fn snapScanSimpleObjStr s pos n targetKey =
+  let i = snapSkipWs s pos n
+  if i >= n || @str.byteAtOr s i (-1) == 125 then None
+  else
+    match snapParseJsonStr s i with
+      | None -> None
+      | Some (key, p1) ->
+        let c = snapSkipWs s p1 n
+        if c >= n || @str.byteAtOr s c (-1) != 58 then None
+        else
+          let vPos = snapSkipWs s (c + 1) n
+          if key == targetKey then
+            match snapParseJsonStr s vPos with
+              | Some (val, _) -> Some val
+              | None -> None
+          else
+            let next = snapSkipWs s (snapSkipSimpleVal s vPos n) n
+            if next < n && @str.byteAtOr s next (-1) == 44 then
+              snapScanSimpleObjStr s (next + 1) n targetKey
+            else None
+
+fn snapEncodePkgCtx : SnapshotPkgContext -> String
+fn snapEncodePkgCtx p =
+  "{"
+    ++ "\"pkgPath\":" ++ snapJsonStr p.pkgPath ++ ","
+    ++ "\"pkgDir\":" ++ snapJsonStr p.pkgDir ++ ","
+    ++ "\"store\":" ++ snapJsonStr p.store ++ ","
+    ++ "\"dir\":" ++ snapJsonStr p.dir ++ ","
+    ++ "\"repo\":" ++ snapJsonStr p.repo ++ ","
+    ++ "\"branch\":" ++ snapJsonStr p.branch ++ ","
+    ++ "\"prefix\":" ++ snapJsonStr p.prefix ++ ","
+    ++ "\"cacheDir\":" ++ snapJsonStr p.cacheDir ++ ","
+    ++ "\"cacheRepoDir\":" ++ snapJsonStr p.cacheRepoDir ++ ","
+    ++ "\"sourceSha\":" ++ snapJsonStr p.sourceSha ++ ","
+    ++ "\"sourceBranch\":" ++ snapJsonStr p.sourceBranch ++ ","
+    ++ "\"ancestors\":" ++ snapJsonStrArr p.ancestors ++ ","
+    ++ "\"synced\":" ++ snapJsonBool p.synced
+    ++ "}"
+
+fn snapEncodePkgsLoop : Array SnapshotPkgContext -> Int -> MutableBuffer -> Unit with { Mut }
+fn snapEncodePkgsLoop xs i buf =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let _ = @mutableBuffer.pushStr buf (snapEncodePkgCtx (@array.at xs i))
+    snapEncodePkgsLoop xs (i + 1) buf
+
+pub fn encodeSnapshotContext : SnapshotSessionContext -> String
+pub fn encodeSnapshotContext ctx =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf "{\"update\":"
+    let _ = @mutableBuffer.pushStr buf (snapJsonBool ctx.update)
+    let _ = @mutableBuffer.pushStr buf ",\"upload\":"
+    let _ = @mutableBuffer.pushStr buf (snapJsonBool ctx.upload)
+    let _ = @mutableBuffer.pushStr buf ",\"noSync\":"
+    let _ = @mutableBuffer.pushStr buf (snapJsonBool ctx.noSync)
+    let _ = @mutableBuffer.pushStr buf ",\"defaultPkg\":"
+    let _ = @mutableBuffer.pushStr buf (snapJsonStr ctx.defaultPkg)
+    let _ = @mutableBuffer.pushStr buf ",\"packages\":["
+    let _ = snapEncodePkgsLoop ctx.packages 0 buf
+    let _ = @mutableBuffer.pushStr buf "]}"
+    @mutableBuffer.toString buf)
+
+fn snapDecodePkgFields :
+  String -> Int -> Int ->
+  String -> String -> String -> String -> String -> String -> String -> String -> String -> String -> String -> Array String -> Bool ->
+  Option (SnapshotPkgContext, Int) with { Mut }
+fn snapDecodePkgFields s pos n pkgPath pkgDir store dir repo branch prefix cacheDir cacheRepoDir sourceSha sourceBranch ancestors synced =
+  let i = snapSkipWs s pos n
+  if i >= n then None
+  else if @str.byteAtOr s i (-1) == 125 then
+    Some (SnapshotPkgContext {
+      pkgPath = pkgPath, pkgDir = pkgDir, store = store, dir = dir, repo = repo,
+      branch = branch, prefix = prefix, cacheDir = cacheDir, cacheRepoDir = cacheRepoDir,
+      sourceSha = sourceSha, sourceBranch = sourceBranch, ancestors = ancestors, synced = synced
+    }, i + 1)
+  else
+    match snapParseJsonStr s i with
+      | None -> None
+      | Some (key, p1) ->
+        let c = snapSkipWs s p1 n
+        if c >= n || @str.byteAtOr s c (-1) != 58 then None
+        else
+          let vp = snapSkipWs s (c + 1) n
+          let nextOpt =
+            if key == "ancestors" then
+              match snapParseJsonStrArr s vp with
+                | None -> None
+                | Some (arr, p2) ->
+                  Some (pkgPath, pkgDir, store, dir, repo, branch, prefix, cacheDir, cacheRepoDir, sourceSha, sourceBranch, arr, synced, p2)
+            else if key == "synced" then
+              match snapParseJsonBool s vp with
+                | None -> None
+                | Some (b, p2) ->
+                  Some (pkgPath, pkgDir, store, dir, repo, branch, prefix, cacheDir, cacheRepoDir, sourceSha, sourceBranch, ancestors, b, p2)
+            else
+              match snapParseJsonStr s vp with
+                | None -> None
+                | Some (v, p2) ->
+                  if key == "pkgPath" then Some (v, pkgDir, store, dir, repo, branch, prefix, cacheDir, cacheRepoDir, sourceSha, sourceBranch, ancestors, synced, p2)
+                  else if key == "pkgDir" then Some (pkgPath, v, store, dir, repo, branch, prefix, cacheDir, cacheRepoDir, sourceSha, sourceBranch, ancestors, synced, p2)
+                  else if key == "store" then Some (pkgPath, pkgDir, v, dir, repo, branch, prefix, cacheDir, cacheRepoDir, sourceSha, sourceBranch, ancestors, synced, p2)
+                  else if key == "dir" then Some (pkgPath, pkgDir, store, v, repo, branch, prefix, cacheDir, cacheRepoDir, sourceSha, sourceBranch, ancestors, synced, p2)
+                  else if key == "repo" then Some (pkgPath, pkgDir, store, dir, v, branch, prefix, cacheDir, cacheRepoDir, sourceSha, sourceBranch, ancestors, synced, p2)
+                  else if key == "branch" then Some (pkgPath, pkgDir, store, dir, repo, v, prefix, cacheDir, cacheRepoDir, sourceSha, sourceBranch, ancestors, synced, p2)
+                  else if key == "prefix" then Some (pkgPath, pkgDir, store, dir, repo, branch, v, cacheDir, cacheRepoDir, sourceSha, sourceBranch, ancestors, synced, p2)
+                  else if key == "cacheDir" then Some (pkgPath, pkgDir, store, dir, repo, branch, prefix, v, cacheRepoDir, sourceSha, sourceBranch, ancestors, synced, p2)
+                  else if key == "cacheRepoDir" then Some (pkgPath, pkgDir, store, dir, repo, branch, prefix, cacheDir, v, sourceSha, sourceBranch, ancestors, synced, p2)
+                  else if key == "sourceSha" then Some (pkgPath, pkgDir, store, dir, repo, branch, prefix, cacheDir, cacheRepoDir, v, sourceBranch, ancestors, synced, p2)
+                  else if key == "sourceBranch" then Some (pkgPath, pkgDir, store, dir, repo, branch, prefix, cacheDir, cacheRepoDir, sourceSha, v, ancestors, synced, p2)
+                  else Some (pkgPath, pkgDir, store, dir, repo, branch, prefix, cacheDir, cacheRepoDir, sourceSha, sourceBranch, ancestors, synced, p2)
+          match nextOpt with
+            | None -> None
+            | Some (a, b, c0, d, e, f, g, h, k, l, m, anc, sy, p2) ->
+              let sep = snapSkipWs s p2 n
+              if sep >= n then None
+              else
+                let sb = @str.byteAtOr s sep (-1)
+                let np = if sb == 44 then sep + 1 else sep
+                snapDecodePkgFields s np n a b c0 d e f g h k l m anc sy
+
+fn snapDecodePkgsLoop : String -> Int -> Int -> MutableArray SnapshotPkgContext -> Option (Array SnapshotPkgContext, Int) with { Mut }
+fn snapDecodePkgsLoop s pos n out =
+  let i = snapSkipWs s pos n
+  if i >= n then None
+  else if @str.byteAtOr s i (-1) == 93 then Some (@mutableArray.toArray out, i + 1)
+  else if @str.byteAtOr s i (-1) != 123 then None
+  else
+    match snapDecodePkgFields s (i + 1) n "" "" "local" "__snapshots__" "" "main" "" "" "" "" "" [] false with
+      | None -> None
+      | Some (pkg, p1) ->
+        let _ = @mutableArray.push out pkg
+        let j = snapSkipWs s p1 n
+        if j >= n then None
+        else
+          let sep = @str.byteAtOr s j (-1)
+          if sep == 44 then snapDecodePkgsLoop s (j + 1) n out
+          else if sep == 93 then Some (@mutableArray.toArray out, j + 1)
+          else None
+
+fn snapDecodeSessionFields :
+  String -> Int -> Int -> Bool -> Bool -> Bool -> String -> Array SnapshotPkgContext -> Option SnapshotSessionContext with { Mut }
+fn snapDecodeSessionFields s pos n upd upl noS defPkg pkgs =
+  let i = snapSkipWs s pos n
+  if i >= n then None
+  else if @str.byteAtOr s i (-1) == 125 then
+    Some (SnapshotSessionContext { update = upd, upload = upl, noSync = noS, defaultPkg = defPkg, packages = pkgs })
+  else
+    match snapParseJsonStr s i with
+      | None -> None
+      | Some (key, p1) ->
+        let c = snapSkipWs s p1 n
+        if c >= n || @str.byteAtOr s c (-1) != 58 then None
+        else
+          let vp = snapSkipWs s (c + 1) n
+          let resOpt =
+            if key == "update" then
+              match snapParseJsonBool s vp with
+                | Some (b, p2) -> Some (b, upl, noS, defPkg, pkgs, p2)
+                | None -> None
+            else if key == "upload" then
+              match snapParseJsonBool s vp with
+                | Some (b, p2) -> Some (upd, b, noS, defPkg, pkgs, p2)
+                | None -> None
+            else if key == "noSync" then
+              match snapParseJsonBool s vp with
+                | Some (b, p2) -> Some (upd, upl, b, defPkg, pkgs, p2)
+                | None -> None
+            else if key == "defaultPkg" then
+              match snapParseJsonStr s vp with
+                | Some (v, p2) -> Some (upd, upl, noS, v, pkgs, p2)
+                | None -> None
+            else if key == "packages" then
+              if vp >= n || @str.byteAtOr s vp (-1) != 91 then None
+              else
+                match snapDecodePkgsLoop s (vp + 1) n (@mutableArray.new ()) with
+                  | Some (arr, p2) -> Some (upd, upl, noS, defPkg, arr, p2)
+                  | None -> None
+            else
+              Some (upd, upl, noS, defPkg, pkgs, snapSkipSimpleVal s vp n)
+          match resOpt with
+            | None -> None
+            | Some (u1, u2, ns, dp, ps, p2) ->
+              let sep = snapSkipWs s p2 n
+              if sep >= n then None
+              else
+                let sb = @str.byteAtOr s sep (-1)
+                let np = if sb == 44 then sep + 1 else sep
+                snapDecodeSessionFields s np n u1 u2 ns dp ps
+
+pub fn decodeSnapshotContext : String -> Option SnapshotSessionContext
+pub fn decodeSnapshotContext raw =
+  @mut.withLocalMut (\() ->
+    let n = @str.len raw
+    let i = snapSkipWs raw 0 n
+    if i >= n || @str.byteAtOr raw i (-1) != 123 then None
+    else snapDecodeSessionFields raw (i + 1) n false false false "" [])
+
+fn snapFindPkgCtx : Array SnapshotPkgContext -> String -> Int -> Option SnapshotPkgContext
+fn snapFindPkgCtx xs needle i =
+  if i < 0 || i >= @array.len xs then None
+  else
+    let p = @array.at xs i
+    if @str.len needle > 0 && (p.pkgPath == needle || p.pkgDir == needle) then Some p
+    else snapFindPkgCtx xs needle (i + 1)
+
+fn snapPkgCtxToConfig : SnapshotSessionContext -> SnapshotPkgContext -> SnapshotConfig
+fn snapPkgCtxToConfig sess p =
+  let kind = if p.store == "git" then GitStore else LocalStore
+  SnapshotConfig {
+    store = kind,
+    pkgPath = p.pkgPath,
+    pkgDir = p.pkgDir,
+    dir = if @str.len p.dir == 0 then "__snapshots__" else p.dir,
+    repo = p.repo,
+    branch = if @str.len p.branch == 0 then "main" else p.branch,
+    prefix = p.prefix,
+    cacheDir = p.cacheDir,
+    cacheRepoDir = p.cacheRepoDir,
+    sourceSha = p.sourceSha,
+    sourceBranch = p.sourceBranch,
+    ancestors = p.ancestors,
+    update = sess.update,
+    upload = sess.upload,
+    noSync = sess.noSync,
+    synced = p.synced
+  }
+
+pub fn resolveActiveSnapshotConfig : String -> SnapshotConfig with { Fs, Env, Mut }
+pub fn resolveActiveSnapshotConfig pkgHint =
+  let envUpd = @env.getOr "TKY_UPDATE_SNAPSHOTS" "" == "1"
+  let ctxPath = @env.getOr "TKY_SNAPSHOT_CONTEXT" ""
+  let fallback =
+    let base = defaultLocalSnapshotConfig (if @str.len pkgHint > 0 then pkgHint else "default") ""
+    SnapshotConfig {
+      store = base.store, pkgPath = base.pkgPath, pkgDir = base.pkgDir, dir = base.dir,
+      repo = base.repo, branch = base.branch, prefix = base.prefix,
+      cacheDir = base.cacheDir, cacheRepoDir = base.cacheRepoDir,
+      sourceSha = base.sourceSha, sourceBranch = base.sourceBranch, ancestors = base.ancestors,
+      update = envUpd, upload = false, noSync = false, synced = false
+    }
+  if @str.len ctxPath == 0 || not (snapLinkFree ctxPath) || not (@fs.exists ctxPath) then
+    fallback
+  else
+    let raw = @fs.readFile ctxPath |> catch | IoError { message = _ } -> ""
+    match decodeSnapshotContext raw with
+      | None -> fallback
+      | Some sess ->
+        let matchOpt =
+          match snapFindPkgCtx sess.packages pkgHint 0 with
+            | Some p -> Some p
+            | None ->
+              match snapFindPkgCtx sess.packages sess.defaultPkg 0 with
+                | Some p -> Some p
+                | None -> if @array.len sess.packages == 1 then Some (@array.at sess.packages 0) else None
+        match matchOpt with
+          | Some p -> snapPkgCtxToConfig sess p
+          | None ->
+            SnapshotConfig {
+              store = LocalStore,
+              pkgPath = if @str.len pkgHint > 0 then pkgHint else if @str.len sess.defaultPkg > 0 then sess.defaultPkg else "default",
+              pkgDir = "",
+              dir = "__snapshots__",
+              repo = "",
+              branch = "main",
+              prefix = "",
+              cacheDir = "",
+              cacheRepoDir = "",
+              sourceSha = "",
+              sourceBranch = "",
+              ancestors = [],
+              update = sess.update || envUpd,
+              upload = sess.upload,
+              noSync = sess.noSync,
+              synced = false
+            }
+
+-- ---- Git Store Backend ----
+
+fn snapRunGit : Array String -> (Int, String, String) with { Proc }
+fn snapRunGit args =
+  @proc.capture "git" args
+    |> catch | IoError { message } -> (127, "", message)
+
+fn snapTrimLinesLoop : Array String -> Int -> String -> MutableArray String -> Unit with { Mut }
+fn snapTrimLinesLoop lines i skip out =
+  if i < 0 || i >= @array.len lines then ()
+  else
+    let s = @str.trim (@array.at lines i)
+    let _ = if @str.len s > 0 && s != skip && snapIsHexSha s 0 (@str.len s) then @mutableArray.push out s else ()
+    snapTrimLinesLoop lines (i + 1) skip out
+
+pub fn resolveSourceGitInfo : String -> (String, String, Array String) with { Proc }
+pub fn resolveSourceGitInfo dir =
+  let d = if @str.len dir == 0 then "." else dir
+  let (shaRc, shaOut, _) = snapRunGit ["-C", d, "rev-parse", "HEAD"]
+  let headSha = @str.trim shaOut
+  if shaRc != 0 || not (snapIsHexSha headSha 0 (@str.len headSha)) then
+    ("", "", [])
+  else
+    let (brRc, brOut, _) = snapRunGit ["-C", d, "rev-parse", "--abbrev-ref", "HEAD"]
+    let brRaw = @str.trim brOut
+    let brName = if brRc == 0 && @str.len brRaw > 0 && brRaw != "HEAD" then brRaw else "detached"
+    let (ancRc, ancOut, _) = snapRunGit ["-C", d, "rev-list", "--max-count=64", "HEAD"]
+    let ancestors =
+      if ancRc != 0 then []
+      else
+        @mut.withLocalMut (\() ->
+          let out = @mutableArray.new ()
+          let lines = @str.split ancOut "\n"
+          let _ = snapTrimLinesLoop lines 0 headSha out
+          @mutableArray.toArray out)
+    (headSha, brName, ancestors)
+
+fn snapIsOffline : SnapshotConfig -> Bool with { Env }
+fn snapIsOffline cfg =
+  cfg.noSync || @env.getOr "TKY_SNAPSHOT_OFFLINE" "" == "1"
+
+fn snapEffCacheRepoDir : SnapshotConfig -> String
+fn snapEffCacheRepoDir cfg =
+  if @str.len cfg.cacheRepoDir > 0 then cfg.cacheRepoDir
+  else gitCacheRepoDir (if @str.len cfg.cacheDir > 0 then cfg.cacheDir else ".tky-cache") cfg.repo cfg.branch
+
+fn snapEnsureGitLocalConfig : String -> Unit with { Proc }
+fn snapEnsureGitLocalConfig repoDir =
+  let _ = snapRunGit ["-C", repoDir, "config", "commit.gpgsign", "false"]
+  let _ = snapRunGit ["-C", repoDir, "config", "user.name", "Tsukuyomi Snapshot Bot"]
+  let _ = snapRunGit ["-C", repoDir, "config", "user.email", "snapshots@tsukuyomi.local"]
+  ()
+
+pub fn syncGitSnapshotCache : SnapshotConfig -> Result String SnapshotError with { Fs, Proc, Env, Mut }
+pub fn syncGitSnapshotCache cfg =
+  match validateSnapshotRepo cfg.repo with
+    | Err e -> Err e
+    | Ok _ ->
+      match validateSnapshotBranch cfg.branch with
+        | Err e -> Err e
+        | Ok _ ->
+          let cacheDir = snapEffCacheRepoDir cfg
+          if not (snapLinkFree cacheDir) then
+            Err (snapErr "TKY-SNAP-PATH" ("refusing symlinked snapshot cache directory: " ++ cacheDir))
+          else if snapIsOffline cfg then
+            Ok cacheDir
+          else
+            let mkOk =
+              (
+                let _ = @fs.mkdirAll cacheDir
+                Ok ()
+              ) |> catch | IoError { message } -> Err (snapErr "TKY-SNAP-IO" message)
+            match mkOk with
+              | Err e -> Err e
+              | Ok _ ->
+                let gitMarker = snapJoinPath cacheDir ".git"
+                let initRes =
+                  if @fs.exists gitMarker then
+                    let _ = snapEnsureGitLocalConfig cacheDir
+                    let (uRc, _, uErr) = snapRunGit ["-C", cacheDir, "remote", "set-url", "origin", cfg.repo]
+                    if uRc == 0 then Ok ()
+                    else
+                      let (aRc, _, aErr) = snapRunGit ["-C", cacheDir, "remote", "add", "origin", cfg.repo]
+                      if aRc == 0 then Ok () else Err (snapErr "TKY-SNAP-GIT" ("failed to configure snapshot remote: " ++ @str.trim (aErr ++ uErr)))
+                  else
+                    let (iRc, _, iErr) = snapRunGit ["-C", cacheDir, "init"]
+                    if iRc != 0 then Err (snapErr "TKY-SNAP-GIT" ("git init failed: " ++ @str.trim iErr))
+                    else
+                      let _ = snapEnsureGitLocalConfig cacheDir
+                      let (aRc, _, aErr) = snapRunGit ["-C", cacheDir, "remote", "add", "origin", cfg.repo]
+                      if aRc == 0 then Ok () else Err (snapErr "TKY-SNAP-GIT" ("git remote add failed: " ++ @str.trim aErr))
+                match initRes with
+                  | Err e -> Err e
+                  | Ok _ ->
+                    let (_, statusOut, _) = snapRunGit ["-C", cacheDir, "status", "--porcelain"]
+                    let isClean = @str.len (@str.trim statusOut) == 0
+                    let (fRc, _, fErr) = snapRunGit ["-C", cacheDir, "fetch", "--depth=1", "origin", cfg.branch]
+                    if fRc == 0 then
+                      if isClean then
+                        let (cRc, _, cErr) = snapRunGit ["-C", cacheDir, "checkout", "-B", cfg.branch, "FETCH_HEAD"]
+                        if cRc == 0 then Ok cacheDir
+                        else Err (snapErr "TKY-SNAP-GIT" ("git checkout failed: " ++ @str.trim cErr))
+                      else
+                        Ok cacheDir
+                    else
+                      let (lsRc, lsOut, _) = snapRunGit ["ls-remote", "--heads", "--", cfg.repo, cfg.branch]
+                      if lsRc == 0 && @str.len (@str.trim lsOut) == 0 then
+                        if isClean then
+                          let _ = snapRunGit ["-C", cacheDir, "checkout", "-B", cfg.branch]
+                          Ok cacheDir
+                        else Ok cacheDir
+                      else
+                        let (hRc, _, _) = snapRunGit ["-C", cacheDir, "rev-parse", "HEAD"]
+                        if hRc == 0 then Ok cacheDir
+                        else Err (snapErr "TKY-SNAP-GIT" ("failed to fetch snapshot branch '" ++ cfg.branch ++ "': " ++ @str.trim fErr))
+
+fn gitEnsureCacheForAccess : SnapshotConfig -> Result String SnapshotError with { Fs, Proc, Env, Mut }
+fn gitEnsureCacheForAccess cfg =
+  if cfg.synced || snapIsOffline cfg then
+    match validateSnapshotRepo cfg.repo with
+      | Err e -> Err e
+      | Ok _ ->
+        match validateSnapshotBranch cfg.branch with
+          | Err e -> Err e
+          | Ok _ -> Ok (snapEffCacheRepoDir cfg)
+  else
+    syncGitSnapshotCache cfg
+
+fn gitTryAncestorLoop : String -> SnapshotConfig -> SnapshotKey -> Int -> Result (Option BaselineResult) SnapshotError with { Fs }
+fn gitTryAncestorLoop cacheDir cfg key i =
+  if i < 0 || i >= @array.len cfg.ancestors then Ok None
+  else
+    let anc = @array.at cfg.ancestors i
+    if anc == cfg.sourceSha || not (snapIsHexSha anc 0 (@str.len anc)) then
+      gitTryAncestorLoop cacheDir cfg key (i + 1)
+    else
+      let rel = gitSnapshotRelPath cfg.prefix anc key.pkg key.name
+      let full = snapJoinPath cacheDir rel
+      match snapReadChecked full with
+        | Err e -> Err e
+        | Ok (Some text) ->
+          Ok (Some (BaselineResult { found = true, content = text, origin = OriginAncestorCommit anc (i + 1) rel }))
+        | Ok None ->
+          gitTryAncestorLoop cacheDir cfg key (i + 1)
+
+fn gitTryIndexFallback : String -> SnapshotConfig -> SnapshotKey -> String -> Result (Option BaselineResult) SnapshotError with { Fs }
+fn gitTryIndexFallback cacheDir cfg key idxRel =
+  let idxPath = snapJoinPath cacheDir idxRel
+  match snapReadChecked idxPath with
+    | Err e -> Err e
+    | Ok None -> Ok None
+    | Ok (Some idxJson) ->
+      match snapExtractJsonStrField idxJson "source_sha" with
+        | None -> Ok None
+        | Some sha ->
+          if not (snapIsHexSha sha 0 (@str.len sha)) then Ok None
+          else
+            let rel = gitSnapshotRelPath cfg.prefix sha key.pkg key.name
+            let full = snapJoinPath cacheDir rel
+            match snapReadChecked full with
+              | Err e -> Err e
+              | Ok None -> Ok None
+              | Ok (Some text) ->
+                Ok (Some (BaselineResult { found = true, content = text, origin = OriginBranchLatest sha rel }))
+
+fn gitResolveBaselineImpl : SnapshotConfig -> SnapshotKey -> Result BaselineResult SnapshotError with { Fs, Proc, Env, Mut }
+fn gitResolveBaselineImpl cfg key =
+  match validateSnapshotKey key with
+    | Err e -> Err e
+    | Ok _ ->
+      if @str.len cfg.prefix > 0 then
+        match snapValidateRelPath "snapshot prefix" cfg.prefix with
+          | Err e -> Err e
+          | Ok _ -> gitResolveBaselineValidated cfg key
+      else
+        gitResolveBaselineValidated cfg key
+
+fn gitResolveBaselineValidated : SnapshotConfig -> SnapshotKey -> Result BaselineResult SnapshotError with { Fs, Proc, Env, Mut }
+fn gitResolveBaselineValidated cfg key =
+  match gitEnsureCacheForAccess cfg with
+    | Err e -> Err e
+    | Ok cacheDir ->
+      let exactRes =
+        if @str.len cfg.sourceSha > 0 && snapIsHexSha cfg.sourceSha 0 (@str.len cfg.sourceSha) then
+          let rel = gitSnapshotRelPath cfg.prefix cfg.sourceSha key.pkg key.name
+          let full = snapJoinPath cacheDir rel
+          match snapReadChecked full with
+            | Err e -> Err e
+            | Ok (Some text) -> Ok (Some (BaselineResult { found = true, content = text, origin = OriginExactCommit cfg.sourceSha rel }))
+            | Ok None -> Ok None
+        else Ok None
+      match exactRes with
+        | Err e -> Err e
+        | Ok (Some hit) -> Ok hit
+        | Ok None ->
+          match gitTryAncestorLoop cacheDir cfg key 0 with
+            | Err e -> Err e
+            | Ok (Some hit) -> Ok hit
+            | Ok None ->
+              let brIdx = gitBranchIndexRelPath cfg.prefix cfg.sourceBranch
+              match gitTryIndexFallback cacheDir cfg key brIdx with
+                | Err e -> Err e
+                | Ok (Some hit) -> Ok hit
+                | Ok None ->
+                  let topIdx = gitLatestIndexRelPath cfg.prefix
+                  match gitTryIndexFallback cacheDir cfg key topIdx with
+                    | Err e -> Err e
+                    | Ok (Some hit) -> Ok hit
+                    | Ok None -> Ok (BaselineResult { found = false, content = "", origin = OriginMissing })
+
+fn gitReadAtRefImpl : SnapshotConfig -> SnapshotKey -> String -> Result (Option String) SnapshotError with { Fs, Proc, Env, Mut }
+fn gitReadAtRefImpl cfg key refSha =
+  match validateSnapshotKey key with
+    | Err e -> Err e
+    | Ok _ ->
+      if not (snapIsHexSha refSha 0 (@str.len refSha)) then
+        Err (snapErr "TKY-SNAP-REF" ("invalid commit SHA for snapshot read: " ++ refSha))
+      else
+        match gitEnsureCacheForAccess cfg with
+          | Err e -> Err e
+          | Ok cacheDir ->
+            let rel = gitSnapshotRelPath cfg.prefix refSha key.pkg key.name
+            snapReadChecked (snapJoinPath cacheDir rel)
+
+fn gitIndexPayload : SnapshotConfig -> String
+fn gitIndexPayload cfg =
+  "{\"schema_version\":1,\"source_sha\":" ++ snapJsonStr cfg.sourceSha
+    ++ ",\"source_branch\":" ++ snapJsonStr (if @str.len cfg.sourceBranch == 0 then "detached" else cfg.sourceBranch)
+    ++ ",\"snapshot_branch\":" ++ snapJsonStr cfg.branch ++ "}\n"
+
+fn gitWriteImpl : SnapshotConfig -> SnapshotKey -> String -> Result BaselineOrigin SnapshotError with { Fs, Proc, Env, Mut }
+fn gitWriteImpl cfg key content =
+  match validateSnapshotKey key with
+    | Err e -> Err e
+    | Ok _ ->
+      if not (snapIsHexSha cfg.sourceSha 0 (@str.len cfg.sourceSha)) then
+        Err (snapErr "TKY-SNAP-GIT" "source repository HEAD commit SHA is required to write git snapshots")
+      else
+        match (if @str.len cfg.prefix > 0 then snapValidateRelPath "snapshot prefix" cfg.prefix else Ok ()) with
+          | Err e -> Err e
+          | Ok _ ->
+            match gitEnsureCacheForAccess cfg with
+              | Err e -> Err e
+              | Ok cacheDir ->
+                let rel = gitSnapshotRelPath cfg.prefix cfg.sourceSha key.pkg key.name
+                let snapPath = snapJoinPath cacheDir rel
+                match snapWriteChecked snapPath content with
+                  | Err e -> Err e
+                  | Ok _ ->
+                    let idxBody = gitIndexPayload cfg
+                    let brIdx = snapJoinPath cacheDir (gitBranchIndexRelPath cfg.prefix cfg.sourceBranch)
+                    let topIdx = snapJoinPath cacheDir (gitLatestIndexRelPath cfg.prefix)
+                    match snapWriteChecked brIdx idxBody with
+                      | Err e -> Err e
+                      | Ok _ ->
+                        match snapWriteChecked topIdx idxBody with
+                          | Err e -> Err e
+                          | Ok _ -> Ok (OriginExactCommit cfg.sourceSha rel)
+
+fn snapCountNonEmptyLines : String -> Int
+fn snapCountNonEmptyLines s =
+  let lines = @str.split s "\n"
+  snapCountNonEmptyLoop lines 0 0
+
+fn snapCountNonEmptyLoop : Array String -> Int -> Int -> Int
+fn snapCountNonEmptyLoop lines i acc =
+  if i < 0 || i >= @array.len lines then acc
+  else
+    let next = if @str.len (@str.trim (@array.at lines i)) > 0 then acc + 1 else acc
+    snapCountNonEmptyLoop lines (i + 1) next
+
+pub fn uploadGitSnapshots : SnapshotConfig -> String -> Result SnapshotUploadResult SnapshotError with { Fs, Proc, Env, Mut }
+pub fn uploadGitSnapshots cfg message =
+  if snapIsOffline cfg then
+    Err (snapErr "TKY-SNAP-OFFLINE" "snapshot upload is disabled in offline/--no-sync mode")
+  else
+    match validateSnapshotRepo cfg.repo with
+      | Err e -> Err e
+      | Ok _ ->
+        match validateSnapshotBranch cfg.branch with
+          | Err e -> Err e
+          | Ok _ ->
+            let cacheDir = snapEffCacheRepoDir cfg
+            if not (snapLinkFree cacheDir) then
+              Err (snapErr "TKY-SNAP-PATH" ("refusing symlinked snapshot cache directory: " ++ cacheDir))
+            else if not (@fs.exists (snapJoinPath cacheDir ".git")) then
+              Ok (SnapshotUploadResult {
+                uploaded = false,
+                commitSha = "",
+                sourceSha = cfg.sourceSha,
+                branch = cfg.branch,
+                filesCount = 0,
+                message = "no updated git snapshots to upload"
+              })
+            else
+              let _ = snapEnsureGitLocalConfig cacheDir
+              let (addRc, _, addErr) = snapRunGit ["-C", cacheDir, "add", "--", "."]
+              if addRc != 0 then
+                Err (snapErr "TKY-SNAP-GIT" ("git add failed: " ++ @str.trim addErr))
+              else
+                let (_, stOut, _) = snapRunGit ["-C", cacheDir, "status", "--porcelain"]
+                let filesCount = snapCountNonEmptyLines stOut
+                let commitRes =
+                  if filesCount == 0 then Ok ()
+                  else
+                    let msg =
+                      if @str.len (@str.trim message) > 0 then message
+                      else "chore(snapshots): update snapshots for " ++ (if @str.len cfg.sourceSha > 0 then cfg.sourceSha else "HEAD")
+                    let (cRc, _, cErr) = snapRunGit ["-C", cacheDir, "-c", "commit.gpgsign=false", "commit", "-m", msg]
+                    if cRc == 0 then Ok () else Err (snapErr "TKY-SNAP-GIT" ("git commit failed: " ++ @str.trim cErr))
+                match commitRes with
+                  | Err e -> Err e
+                  | Ok _ ->
+                    let (hRc, hOut, hErr) = snapRunGit ["-C", cacheDir, "rev-parse", "HEAD"]
+                    if hRc != 0 then
+                      Err (snapErr "TKY-SNAP-GIT" ("git rev-parse HEAD failed: " ++ @str.trim hErr))
+                    else
+                      let commitSha = @str.trim hOut
+                      let refspec = "HEAD:refs/heads/" ++ cfg.branch
+                      let (pRc, _, pErr) = snapRunGit ["-C", cacheDir, "push", "origin", refspec]
+                      if pRc != 0 then
+                        Err (snapErr "TKY-SNAP-GIT" ("git push failed: " ++ @str.trim pErr))
+                      else
+                        Ok (SnapshotUploadResult {
+                          uploaded = true,
+                          commitSha = commitSha,
+                          sourceSha = cfg.sourceSha,
+                          branch = cfg.branch,
+                          filesCount = filesCount,
+                          message = "uploaded snapshots to " ++ cfg.branch ++ " at " ++ commitSha
+                        })
+
+-- ---- Standard SnapshotStore Layers ----
+
+fn localResolveBaselineImpl : SnapshotConfig -> SnapshotKey -> Result BaselineResult SnapshotError with { Fs }
+fn localResolveBaselineImpl cfg key =
+  match localSnapshotPath cfg key with
+    | Err e -> Err e
+    | Ok path ->
+      match snapReadChecked path with
+        | Err e -> Err e
+        | Ok None -> Ok (BaselineResult { found = false, content = "", origin = OriginMissing })
+        | Ok (Some text) -> Ok (BaselineResult { found = true, content = text, origin = OriginLocal path })
+
+fn localReadImpl : SnapshotConfig -> SnapshotKey -> Result (Option String) SnapshotError with { Fs }
+fn localReadImpl cfg key =
+  match localSnapshotPath cfg key with
+    | Err e -> Err e
+    | Ok path -> snapReadChecked path
+
+fn localWriteImpl : SnapshotConfig -> SnapshotKey -> String -> Result BaselineOrigin SnapshotError with { Fs }
+fn localWriteImpl cfg key content =
+  match localSnapshotPath cfg key with
+    | Err e -> Err e
+    | Ok path ->
+      match snapWriteChecked path content with
+        | Err e -> Err e
+        | Ok _ -> Ok (OriginLocal path)
+
+pub layer LocalSnapshotStoreLayer : SnapshotStore with { Fs, Mut } = {
+  resolveBaseline = \cfg key -> localResolveBaselineImpl cfg key,
+  read = \cfg key _refSha -> localReadImpl cfg key,
+  write = \cfg key content -> localWriteImpl cfg key content,
+  upload = \cfg _msg ->
+    Ok (SnapshotUploadResult {
+      uploaded = false, commitSha = "", sourceSha = cfg.sourceSha,
+      branch = cfg.branch, filesCount = 0, message = "local snapshot store does not require upload"
+    })
+}
+
+pub layer GitSnapshotStoreLayer : SnapshotStore with { Fs, Proc, Env, Mut } = {
+  resolveBaseline = \cfg key -> gitResolveBaselineImpl cfg key,
+  read = \cfg key refSha -> gitReadAtRefImpl cfg key refSha,
+  write = \cfg key content -> gitWriteImpl cfg key content,
+  upload = \cfg msg -> uploadGitSnapshots cfg msg
+}
+
+pub layer DefaultSnapshotStoreLayer : SnapshotStore with { Fs, Proc, Env, Mut } = {
+  resolveBaseline = \cfg key ->
+    match cfg.store with
+      | LocalStore -> localResolveBaselineImpl cfg key
+      | GitStore -> gitResolveBaselineImpl cfg key,
+  read = \cfg key refSha ->
+    match cfg.store with
+      | LocalStore -> localReadImpl cfg key
+      | GitStore -> gitReadAtRefImpl cfg key refSha,
+  write = \cfg key content ->
+    match cfg.store with
+      | LocalStore -> localWriteImpl cfg key content
+      | GitStore -> gitWriteImpl cfg key content,
+  upload = \cfg msg ->
+    match cfg.store with
+      | LocalStore ->
+        Ok (SnapshotUploadResult {
+          uploaded = false, commitSha = "", sourceSha = cfg.sourceSha,
+          branch = cfg.branch, filesCount = 0, message = "local snapshot store does not require upload"
+        })
+      | GitStore -> uploadGitSnapshots cfg msg
+}

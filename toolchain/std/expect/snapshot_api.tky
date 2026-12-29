@@ -1,0 +1,371 @@
+-- Vitest-style text snapshot, structured metrics snapshot, and ratchet ceiling APIs (@expect).
+
+pub(all) record MetricRatchet {
+  name : String,
+  maxDelta : Int,
+  hardCap : Option Int
+}
+
+pub fn ratchet : String -> Int -> Option Int -> MetricRatchet
+pub fn ratchet name maxDelta hardCap =
+  MetricRatchet { name = name, maxDelta = maxDelta, hardCap = hardCap }
+
+-- ---- Provenance and Diff Formatting ----
+
+pub fn formatBaselineOrigin : BaselineOrigin -> String
+pub fn formatBaselineOrigin origin =
+  match origin with
+    | OriginLocal path -> "local file " ++ path
+    | OriginExactCommit sha rel -> "git commit " ++ sha ++ " (exact) at " ++ rel
+    | OriginAncestorCommit sha depth rel ->
+      "git commit " ++ sha ++ " (ancestor -" ++ @int.toString depth ++ ") at " ++ rel
+    | OriginBranchLatest sha rel -> "git branch-latest commit " ++ sha ++ " at " ++ rel
+    | OriginMissing -> "missing baseline"
+
+pub fn formatUpdateHint : SnapshotConfig -> String
+pub fn formatUpdateHint cfg =
+  match cfg.store with
+    | LocalStore -> "tky test -u"
+    | GitStore -> "tky test -u (local cache) or tky test -u --snapshot-upload (commit & push)"
+
+fn snapDiffMaxLines : Unit -> Int
+fn snapDiffMaxLines () = 40
+
+fn snapLineAt : Array String -> Int -> String
+fn snapLineAt lines i =
+  if i >= 0 && i < @array.len lines then @array.at lines i else ""
+
+fn snapFormatDiffLoop : Array String -> Array String -> Int -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn snapFormatDiffLoop expLines actLines i maxN shown buf =
+  if i >= maxN then ()
+  else if shown >= snapDiffMaxLines () then
+    let _ = @mutableBuffer.pushStr buf "  ... diff truncated ("
+    let _ = @mutableBuffer.pushStr buf (@int.toString (maxN - i))
+    let _ = @mutableBuffer.pushStr buf " remaining line(s))\n"
+    ()
+  else
+    let hasExp = i < @array.len expLines
+    let hasAct = i < @array.len actLines
+    let e = snapLineAt expLines i
+    let a = snapLineAt actLines i
+    if hasExp && hasAct && e == a then
+      snapFormatDiffLoop expLines actLines (i + 1) maxN shown buf
+    else
+      let ln = @int.toString (i + 1)
+      let _ = if hasExp then @mutableBuffer.pushStr buf ("  - " ++ ln ++ ": " ++ e ++ "\n") else ()
+      let _ = if hasAct then @mutableBuffer.pushStr buf ("  + " ++ ln ++ ": " ++ a ++ "\n") else ()
+      snapFormatDiffLoop expLines actLines (i + 1) maxN (shown + 1) buf
+
+pub fn formatTextDiff : String -> String -> String
+pub fn formatTextDiff expected actual =
+  let expLines = @str.split expected "\n"
+  let actLines = @str.split actual "\n"
+  let ne = @array.len expLines
+  let na = @array.len actLines
+  let maxN = if ne > na then ne else na
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = snapFormatDiffLoop expLines actLines 0 maxN 0 buf
+    @mutableBuffer.toString buf)
+
+fn snapStoreName : SnapshotConfig -> String
+fn snapStoreName cfg =
+  match cfg.store with
+    | LocalStore -> "local"
+    | GitStore -> "git(" ++ cfg.repo ++ "#" ++ cfg.branch ++ ")"
+
+fn snapRaiseError : String -> SnapshotError -> Unit ! [AssertionError]
+fn snapRaiseError name err =
+  raise (AssertionError { message = "snapshot \"" ++ name ++ "\" failed [" ++ err.code ++ "]: " ++ err.message })
+
+fn snapRaiseMissing : SnapshotConfig -> SnapshotKey -> Unit ! [AssertionError]
+fn snapRaiseMissing cfg key =
+  let shaPart =
+    if @str.len cfg.sourceSha > 0 then " (source HEAD " ++ cfg.sourceSha ++ ")" else ""
+  raise (AssertionError {
+    message = "snapshot \"" ++ key.pkg ++ "/" ++ key.name ++ "\" has no baseline in "
+      ++ snapStoreName cfg ++ shaPart
+      ++ "\n  run: " ++ formatUpdateHint cfg
+  })
+
+fn snapRaiseMismatch : SnapshotConfig -> SnapshotKey -> BaselineOrigin -> String -> String -> Unit ! [AssertionError]
+fn snapRaiseMismatch cfg key origin expected actual =
+  raise (AssertionError {
+    message = "snapshot \"" ++ key.pkg ++ "/" ++ key.name ++ "\" mismatch"
+      ++ "\n  baseline: " ++ formatBaselineOrigin origin
+      ++ "\n  diff:\n" ++ formatTextDiff expected actual
+      ++ "  update: " ++ formatUpdateHint cfg
+  })
+
+-- ---- Text Snapshot API ----
+
+pub fn matchTextSnapshotIn : SnapshotConfig -> String -> String -> Unit ! [AssertionError] with { SnapshotStore }
+pub fn matchTextSnapshotIn cfg name actual =
+  let key = SnapshotKey { pkg = if @str.len cfg.pkgPath > 0 then cfg.pkgPath else "default", name = name }
+  match validateSnapshotKey key with
+    | Err err -> snapRaiseError name err
+    | Ok _ ->
+      if cfg.update then
+        match SnapshotStore.write cfg key actual with
+          | Ok _ -> ()
+          | Err err -> snapRaiseError name err
+      else
+        match SnapshotStore.resolveBaseline cfg key with
+          | Err err -> snapRaiseError name err
+          | Ok base ->
+            if not base.found then
+              snapRaiseMissing cfg key
+            else if base.content == actual then
+              ()
+            else
+              snapRaiseMismatch cfg key base.origin base.content actual
+
+pub fn matchTextSnapshotWith : SnapshotConfig -> String -> String -> Unit ! [AssertionError] with { Fs, Proc, Env, Mut }
+pub fn matchTextSnapshotWith cfg name actual =
+  matchTextSnapshotIn cfg name actual |> Effect.provide DefaultSnapshotStoreLayer
+
+pub fn matchPkgSnapshot : String -> String -> String -> Unit ! [AssertionError] with { Fs, Proc, Env, Mut }
+pub fn matchPkgSnapshot pkgPath name actual =
+  let cfg = resolveActiveSnapshotConfig pkgPath
+  matchTextSnapshotWith cfg name actual
+
+pub fn matchTextSnapshot : String -> String -> Unit ! [AssertionError] with { Fs, Proc, Env, Mut }
+pub fn matchTextSnapshot name actual =
+  let cfg = resolveActiveSnapshotConfig ""
+  matchTextSnapshotWith cfg name actual
+
+-- ---- Structured Metrics and Ratchet Ceiling APIs ----
+
+fn snapStrCmpLoop : String -> String -> Int -> Int -> Int -> Int
+fn snapStrCmpLoop a b i na nb =
+  if i >= na && i >= nb then 0
+  else if i >= na then -1
+  else if i >= nb then 1
+  else
+    let ca = @str.byteAtOr a i 0
+    let cb = @str.byteAtOr b i 0
+    if ca < cb then -1
+    else if ca > cb then 1
+    else snapStrCmpLoop a b (i + 1) na nb
+
+fn snapStrCmp : String -> String -> Int
+fn snapStrCmp a b = snapStrCmpLoop a b 0 (@str.len a) (@str.len b)
+
+fn snapFormatMetricsLoop : Array (String, Int) -> Int -> MutableBuffer -> Unit with { Mut }
+fn snapFormatMetricsLoop sorted i buf =
+  if i < 0 || i >= @array.len sorted then ()
+  else
+    let (k, v) = @array.at sorted i
+    let _ = @mutableBuffer.pushStr buf k
+    let _ = @mutableBuffer.pushByte buf 61
+    let _ = @mutableBuffer.pushStr buf (@int.toString v)
+    let _ = @mutableBuffer.pushByte buf 10
+    snapFormatMetricsLoop sorted (i + 1) buf
+
+pub fn formatMetricsSnapshot : Array (String, Int) -> String
+pub fn formatMetricsSnapshot metrics =
+  let sorted = @array.sortBy (\a b ->
+    let (ka, _) = a
+    let (kb, _) = b
+    snapStrCmp ka kb) metrics
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = snapFormatMetricsLoop sorted 0 buf
+    @mutableBuffer.toString buf)
+
+fn snapFindEq : String -> Int -> Int -> Int
+fn snapFindEq s i n =
+  if i >= n then -1
+  else if @str.byteAtOr s i (-1) == 61 then i
+  else snapFindEq s (i + 1) n
+
+fn snapParseMetricsLoop : Array String -> Int -> Map String Int -> Map String Int
+fn snapParseMetricsLoop lines i acc =
+  if i < 0 || i >= @array.len lines then acc
+  else
+    let line = @str.trim (@array.at lines i)
+    let next =
+      if @str.len line == 0 || @str.startsWith line "#" then acc
+      else
+        let eq = snapFindEq line 0 (@str.len line)
+        if eq <= 0 then acc
+        else
+          let k = @str.trim (@str.sliceClamped line 0 eq)
+          let rawV = @str.trim (@str.sliceClamped line (eq + 1) (@str.len line))
+          match @str.parseInt rawV with
+            | Some v -> @map.set acc k v
+            | None -> acc
+    snapParseMetricsLoop lines (i + 1) next
+
+pub fn parseMetricsSnapshot : String -> Map String Int
+pub fn parseMetricsSnapshot raw =
+  snapParseMetricsLoop (@str.split raw "\n") 0 (@map.empty ())
+
+fn snapMetricsToMapLoop : Array (String, Int) -> Int -> Map String Int -> Map String Int
+fn snapMetricsToMapLoop xs i acc =
+  if i < 0 || i >= @array.len xs then acc
+  else
+    let (k, v) = @array.at xs i
+    snapMetricsToMapLoop xs (i + 1) (@map.set acc k v)
+
+fn snapMetricsToMap : Array (String, Int) -> Map String Int
+fn snapMetricsToMap xs = snapMetricsToMapLoop xs 0 (@map.empty ())
+
+fn snapFindRatchet : Array MetricRatchet -> String -> Int -> Option MetricRatchet
+fn snapFindRatchet xs name i =
+  if i < 0 || i >= @array.len xs then None
+  else
+    let r = @array.at xs i
+    if r.name == name then Some r
+    else snapFindRatchet xs name (i + 1)
+
+fn snapCheckCeilingsLoop : Array (String, Int) -> Map String Int -> Int -> MutableArray String -> Unit with { Mut }
+fn snapCheckCeilingsLoop ceilings actMap i errs =
+  if i < 0 || i >= @array.len ceilings then ()
+  else
+    let (name, cap) = @array.at ceilings i
+    let _ =
+      match @map.getOpt actMap name with
+        | None -> @mutableArray.push errs (name ++ ": missing metric (ceiling=" ++ @int.toString cap ++ ")")
+        | Some actual ->
+          if actual > cap then
+            @mutableArray.push errs (name ++ ": actual=" ++ @int.toString actual ++ " exceeds ceiling=" ++ @int.toString cap)
+          else ()
+    snapCheckCeilingsLoop ceilings actMap (i + 1) errs
+
+fn snapJoinErrLinesLoop : Array String -> Int -> MutableBuffer -> Unit with { Mut }
+fn snapJoinErrLinesLoop xs i buf =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = @mutableBuffer.pushStr buf "  - "
+    let _ = @mutableBuffer.pushStr buf (@array.at xs i)
+    let _ = @mutableBuffer.pushByte buf 10
+    snapJoinErrLinesLoop xs (i + 1) buf
+
+fn snapJoinErrLines : Array String -> String
+fn snapJoinErrLines xs =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = snapJoinErrLinesLoop xs 0 buf
+    @mutableBuffer.toString buf)
+
+pub fn toStayWithinCeilings : Array (String, Int) -> Matcher (Array (String, Int))
+pub fn toStayWithinCeilings ceilings =
+  Matcher "metrics within ceilings" (\actual ->
+    let actMap = snapMetricsToMap actual
+    let errs = @mut.withLocalMut (\() ->
+      let out = @mutableArray.new ()
+      let _ = snapCheckCeilingsLoop ceilings actMap 0 out
+      @mutableArray.toArray out)
+    if @array.len errs == 0 then MatchPass
+    else MatchFail ("\n" ++ snapJoinErrLines errs))
+
+pub fn checkMetricCeilings : String -> Array (String, Int) -> Array (String, Int) -> Unit ! [AssertionError]
+pub fn checkMetricCeilings label actual ceilings =
+  let actMap = snapMetricsToMap actual
+  let errs = @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ = snapCheckCeilingsLoop ceilings actMap 0 out
+    @mutableArray.toArray out)
+  if @array.len errs == 0 then ()
+  else
+    raise (AssertionError { message = "metric ceiling check \"" ++ label ++ "\" failed:\n" ++ snapJoinErrLines errs })
+
+fn snapCheckRatchetsLoop : Array (String, Int) -> Map String Int -> Array MetricRatchet -> Int -> MutableArray String -> Unit with { Mut }
+fn snapCheckRatchetsLoop actual baseMap ratchets i errs =
+  if i < 0 || i >= @array.len actual then ()
+  else
+    let (name, actVal) = @array.at actual i
+    let rOpt = snapFindRatchet ratchets name 0
+    let maxDelta =
+      match rOpt with
+        | Some r -> r.maxDelta
+        | None -> 0
+    let _ =
+      match rOpt with
+        | Some r ->
+          match r.hardCap with
+            | Some cap ->
+              if actVal > cap then
+                @mutableArray.push errs (name ++ ": actual=" ++ @int.toString actVal ++ " exceeds hard cap=" ++ @int.toString cap)
+              else ()
+            | None -> ()
+        | None -> ()
+    let _ =
+      match @map.getOpt baseMap name with
+        | None ->
+          @mutableArray.push errs (name ++ ": missing from baseline (actual=" ++ @int.toString actVal ++ ")")
+        | Some baseVal ->
+          let delta = actVal - baseVal
+          if delta > maxDelta then
+            @mutableArray.push errs (
+              name ++ ": baseline=" ++ @int.toString baseVal
+                ++ " actual=" ++ @int.toString actVal
+                ++ " (+" ++ @int.toString delta ++ " > maxDelta=" ++ @int.toString maxDelta ++ ")"
+            )
+          else ()
+    snapCheckRatchetsLoop actual baseMap ratchets (i + 1) errs
+
+pub fn matchMetricsSnapshotIn : SnapshotConfig -> String -> Array (String, Int) -> Unit ! [AssertionError] with { SnapshotStore }
+pub fn matchMetricsSnapshotIn cfg name metrics =
+  matchTextSnapshotIn cfg name (formatMetricsSnapshot metrics)
+
+pub fn matchMetricsSnapshotWith : SnapshotConfig -> String -> Array (String, Int) -> Unit ! [AssertionError] with { Fs, Proc, Env, Mut }
+pub fn matchMetricsSnapshotWith cfg name metrics =
+  matchMetricsSnapshotIn cfg name metrics |> Effect.provide DefaultSnapshotStoreLayer
+
+pub fn matchPkgMetricsSnapshot : String -> String -> Array (String, Int) -> Unit ! [AssertionError] with { Fs, Proc, Env, Mut }
+pub fn matchPkgMetricsSnapshot pkgPath name metrics =
+  let cfg = resolveActiveSnapshotConfig pkgPath
+  matchMetricsSnapshotWith cfg name metrics
+
+pub fn matchMetricsSnapshot : String -> Array (String, Int) -> Unit ! [AssertionError] with { Fs, Proc, Env, Mut }
+pub fn matchMetricsSnapshot name metrics =
+  let cfg = resolveActiveSnapshotConfig ""
+  matchMetricsSnapshotWith cfg name metrics
+
+pub fn matchMetricsRatchetIn : SnapshotConfig -> String -> Array (String, Int) -> Array MetricRatchet -> Unit ! [AssertionError] with { SnapshotStore }
+pub fn matchMetricsRatchetIn cfg name metrics ratchets =
+  let key = SnapshotKey { pkg = if @str.len cfg.pkgPath > 0 then cfg.pkgPath else "default", name = name }
+  let formatted = formatMetricsSnapshot metrics
+  match validateSnapshotKey key with
+    | Err err -> snapRaiseError name err
+    | Ok _ ->
+      if cfg.update then
+        match SnapshotStore.write cfg key formatted with
+          | Ok _ -> ()
+          | Err err -> snapRaiseError name err
+      else
+        match SnapshotStore.resolveBaseline cfg key with
+          | Err err -> snapRaiseError name err
+          | Ok base ->
+            if not base.found then
+              snapRaiseMissing cfg key
+            else
+              let baseMap = parseMetricsSnapshot base.content
+              let errs = @mut.withLocalMut (\() ->
+                let out = @mutableArray.new ()
+                let _ = snapCheckRatchetsLoop metrics baseMap ratchets 0 out
+                @mutableArray.toArray out)
+              if @array.len errs == 0 then ()
+              else
+                raise (AssertionError {
+                  message = "metric ratchet \"" ++ key.pkg ++ "/" ++ key.name ++ "\" failed"
+                    ++ "\n  baseline: " ++ formatBaselineOrigin base.origin
+                    ++ "\n" ++ snapJoinErrLines errs
+                    ++ "  update: " ++ formatUpdateHint cfg
+                })
+
+pub fn matchMetricsRatchetWith : SnapshotConfig -> String -> Array (String, Int) -> Array MetricRatchet -> Unit ! [AssertionError] with { Fs, Proc, Env, Mut }
+pub fn matchMetricsRatchetWith cfg name metrics ratchets =
+  matchMetricsRatchetIn cfg name metrics ratchets |> Effect.provide DefaultSnapshotStoreLayer
+
+pub fn matchPkgMetricsRatchet : String -> String -> Array (String, Int) -> Array MetricRatchet -> Unit ! [AssertionError] with { Fs, Proc, Env, Mut }
+pub fn matchPkgMetricsRatchet pkgPath name metrics ratchets =
+  let cfg = resolveActiveSnapshotConfig pkgPath
+  matchMetricsRatchetWith cfg name metrics ratchets
+
+pub fn matchMetricsRatchet : String -> Array (String, Int) -> Array MetricRatchet -> Unit ! [AssertionError] with { Fs, Proc, Env, Mut }
+pub fn matchMetricsRatchet name metrics ratchets =
+  let cfg = resolveActiveSnapshotConfig ""
+  matchMetricsRatchetWith cfg name metrics ratchets

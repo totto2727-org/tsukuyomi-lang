@@ -1,0 +1,229 @@
+-- CLI orchestration helpers for resolving effective RunStore plans, recording runs, and comparing refs.
+
+pub(all) record EffectiveStorePlan {
+  cfg : RunStoreConfig,
+  active : Bool,
+  shouldSave : Bool,
+  upload : Bool,
+  prevRef : String
+}
+
+fn rsManifestToBackend : @pkg.RunStoreManifestConfig -> RunStoreBackend
+fn rsManifestToBackend m =
+  match parseRunStoreBackend m.backend with
+    | Ok b -> b
+    | Err _ -> StoreNone
+
+pub fn resolveEffectiveStorePlan :
+  @pkg.RunStoreManifestConfig -> String -> String -> String -> Bool -> Bool -> String ->
+  Result EffectiveStorePlan String
+pub fn resolveEffectiveStorePlan manifestCfg repoRoot cacheRoot cliRecordMode cliNoSync cliOffline prevRef =
+  let mode = if @str.len cliRecordMode == 0 then "auto" else cliRecordMode
+  let manBackend = rsManifestToBackend manifestCfg
+  let isOffline = cliNoSync || cliOffline
+  if mode != "auto" && mode != "none" && mode != "local" && mode != "remote" then
+    Err ("invalid --record mode '" ++ mode ++ "'; expected auto, none, local, or remote")
+  else if mode == "remote" && isOffline then
+    Err "cannot combine --save-remote / --record remote with --no-sync / --offline"
+  else if mode == "none" then
+    if @str.len prevRef == 0 then
+      Ok (EffectiveStorePlan {
+        cfg = disabledRunStoreConfig (), active = false, shouldSave = false, upload = false, prevRef = ""
+      })
+    else
+      let effBackend =
+        match manBackend with
+          | StoreNone -> StoreLocal
+          | b -> b
+      let effDir =
+        match effBackend with
+          | StoreLocal -> if @str.len manifestCfg.dir > 0 then manifestCfg.dir else ".tky/runs"
+          | _ -> manifestCfg.dir
+      let cacheRepo =
+        match effBackend with
+          | StoreGit -> runStoreGitCacheDir cacheRoot manifestCfg.repo manifestCfg.branch
+          | _ -> ""
+      Ok (EffectiveStorePlan {
+        cfg = RunStoreConfig {
+          backend = effBackend, repoDir = repoRoot, storeDir = effDir,
+          repoUrl = manifestCfg.repo, branch = manifestCfg.branch, prefix = manifestCfg.prefix,
+          cacheDir = cacheRoot, cacheRepoDir = cacheRepo,
+          offline = cliOffline, noSync = cliNoSync, upload = false
+        },
+        active = true, shouldSave = false, upload = false, prevRef = prevRef
+      })
+  else if mode == "auto" && manBackend == StoreNone && @str.len prevRef == 0 then
+    -- Zero-overhead default: when tky.pkg has no run_store block and no CLI store flags are set.
+    Ok (EffectiveStorePlan {
+      cfg = disabledRunStoreConfig (), active = false, shouldSave = false, upload = false, prevRef = ""
+    })
+  else if mode == "remote" then
+    if manBackend != StoreGit then
+      Err "--save-remote / --record remote requires run_store { backend = \"git\", repo = \"...\" } in tky.pkg"
+    else
+      let cacheRepo = runStoreGitCacheDir cacheRoot manifestCfg.repo manifestCfg.branch
+      Ok (EffectiveStorePlan {
+        cfg = RunStoreConfig {
+          backend = StoreGit, repoDir = repoRoot, storeDir = manifestCfg.dir,
+          repoUrl = manifestCfg.repo, branch = manifestCfg.branch, prefix = manifestCfg.prefix,
+          cacheDir = cacheRoot, cacheRepoDir = cacheRepo,
+          offline = cliOffline, noSync = cliNoSync, upload = true
+        },
+        active = true, shouldSave = true, upload = true, prevRef = prevRef
+      })
+  else if mode == "local" then
+    let effBackend =
+      match manBackend with
+        | StoreSameRepo -> StoreSameRepo
+        | _ -> StoreLocal
+    let effDir =
+      match effBackend with
+        | StoreSameRepo -> manifestCfg.dir
+        | _ -> if manBackend == StoreLocal && @str.len manifestCfg.dir > 0 then manifestCfg.dir else ".tky/runs"
+    Ok (EffectiveStorePlan {
+      cfg = RunStoreConfig {
+        backend = effBackend, repoDir = repoRoot, storeDir = effDir,
+        repoUrl = "", branch = manifestCfg.branch, prefix = manifestCfg.prefix,
+        cacheDir = cacheRoot, cacheRepoDir = "",
+        offline = cliOffline, noSync = cliNoSync, upload = false
+      },
+      active = true, shouldSave = true, upload = false, prevRef = prevRef
+    })
+  else
+    -- mode == "auto" with configured run_store backend or explicit --prev.
+    let effBackend =
+      match manBackend with
+        | StoreNone -> StoreLocal
+        | b -> b
+    let shouldSave = manBackend != StoreNone
+    let effDir =
+      match effBackend with
+        | StoreLocal -> if @str.len manifestCfg.dir > 0 then manifestCfg.dir else ".tky/runs"
+        | _ -> manifestCfg.dir
+    let cacheRepo =
+      match effBackend with
+        | StoreGit -> runStoreGitCacheDir cacheRoot manifestCfg.repo manifestCfg.branch
+        | _ -> ""
+    Ok (EffectiveStorePlan {
+      cfg = RunStoreConfig {
+        backend = effBackend, repoDir = repoRoot, storeDir = effDir,
+        repoUrl = manifestCfg.repo, branch = manifestCfg.branch, prefix = manifestCfg.prefix,
+        cacheDir = cacheRoot, cacheRepoDir = cacheRepo,
+        offline = cliOffline, noSync = cliNoSync, upload = false
+      },
+      active = true, shouldSave = shouldSave, upload = false, prevRef = prevRef
+    })
+
+pub fn recordAndCompareRunWithOverrides :
+  EffectiveStorePlan -> RunRecord -> String -> CompareThresholds -> CompareOverrides -> Bool ->
+  Result (Option RunWriteResult, Option ResolvedBaseline, Option RunComparison, Option RunUploadResult) String ! Never with { RunStore, Fs, Proc, Env, Mut }
+pub fn recordAndCompareRunWithOverrides plan rec mdReport baseTh cliOv allowCpuMismatch =
+  if not plan.active then
+    Ok (None, None, None, None)
+  else
+    let syncRes =
+      match plan.cfg.backend with
+        | StoreGit ->
+          if plan.cfg.offline || plan.cfg.noSync then Ok ""
+          else
+            match RunStore.sync plan.cfg with
+              | Ok p -> Ok p
+              | Err e -> Err ("[" ++ e.code ++ "] " ++ e.message)
+        | _ -> Ok ""
+    match syncRes with
+      | Err msg -> Err msg
+      | Ok _ ->
+        -- Resolve baseline BEFORE writing the new run so --prev auto never compares against itself.
+        let baseRes =
+          if @str.len plan.prevRef == 0 then Ok None
+          else
+            match RunStore.resolveRef plan.cfg rec.partition plan.prevRef "" allowCpuMismatch plan.cfg.repoDir with
+              | Ok b -> Ok (Some b)
+              | Err e -> Err ("[" ++ e.code ++ "] " ++ e.message)
+        match baseRes with
+          | Err msg -> Err msg
+          | Ok baseOpt ->
+            let cmpRes =
+              match baseOpt with
+                | Some b ->
+                  if b.found then
+                    match b.record with
+                      | Some baseRec ->
+                        match compareRunsWithCliOverrides baseRec rec baseTh cliOv allowCpuMismatch with
+                          | Ok c -> Ok (Some c)
+                          | Err msg -> Err msg
+                      | None -> Ok None
+                  else Ok None
+                | None -> Ok None
+            match cmpRes with
+              | Err msg -> Err msg
+              | Ok cmpOpt ->
+                let fullMd =
+                  if @str.len mdReport > 0 then mdReport
+                  else formatRunMarkdownReport rec cmpOpt
+                let writeRes =
+                  if not plan.shouldSave then Ok None
+                  else
+                    match RunStore.writeRun plan.cfg rec fullMd with
+                      | Ok w -> Ok (Some w)
+                      | Err e -> Err ("[" ++ e.code ++ "] " ++ e.message)
+                match writeRes with
+                  | Err msg -> Err msg
+                  | Ok writeOpt ->
+                    let uploadRes =
+                      if not plan.upload then Ok None
+                      else
+                        let msg = "chore(run-store): " ++ runKindToString rec.partition.kind ++ " " ++ rec.provenance.commitSha ++ "#" ++ rec.provenance.runId
+                        match RunStore.upload plan.cfg msg with
+                          | Ok u -> Ok (Some u)
+                          | Err e -> Err ("[" ++ e.code ++ "] " ++ e.message)
+                    match uploadRes with
+                      | Err msg -> Err msg
+                      | Ok upOpt -> Ok (writeOpt, baseOpt, cmpOpt, upOpt)
+
+pub fn recordAndCompareRun :
+  EffectiveStorePlan -> RunRecord -> String -> CompareThresholds -> Bool ->
+  Result (Option RunWriteResult, Option ResolvedBaseline, Option RunComparison, Option RunUploadResult) String ! Never with { RunStore, Fs, Proc, Env, Mut }
+pub fn recordAndCompareRun plan rec mdReport th allowCpuMismatch =
+  recordAndCompareRunWithOverrides plan rec mdReport th (emptyCompareOverrides ()) allowCpuMismatch
+
+pub fn compareStoreRefsWithOverrides :
+  RunStoreConfig -> RunPartition -> String -> String -> CompareThresholds -> CompareOverrides -> Bool -> String ->
+  Result (ResolvedBaseline, ResolvedBaseline, RunComparison) String ! Never with { RunStore, Fs, Proc, Env, Mut }
+pub fn compareStoreRefsWithOverrides cfg part fromRef toRef baseTh cliOv allowCpuMismatch repoRoot =
+  let syncRes =
+    match cfg.backend with
+      | StoreGit ->
+        if cfg.offline || cfg.noSync then Ok ""
+        else
+          match RunStore.sync cfg with
+            | Ok p -> Ok p
+            | Err e -> Err ("[" ++ e.code ++ "] " ++ e.message)
+      | _ -> Ok ""
+  match syncRes with
+    | Err msg -> Err msg
+    | Ok _ ->
+      match RunStore.resolveRef cfg part fromRef "" allowCpuMismatch repoRoot with
+        | Err e -> Err ("[" ++ e.code ++ "] " ++ e.message)
+        | Ok fromB ->
+          if not fromB.found then
+            Err ("baseline run not found for --from '" ++ fromRef ++ "' (partition: " ++ partitionPathKey part ++ ")")
+          else
+            match RunStore.resolveRef cfg part toRef "" allowCpuMismatch repoRoot with
+              | Err e -> Err ("[" ++ e.code ++ "] " ++ e.message)
+              | Ok toB ->
+                if not toB.found then
+                  Err ("target run not found for --to '" ++ toRef ++ "' (partition: " ++ partitionPathKey part ++ ")")
+                else
+                  match (fromB.record, toB.record) with
+                    | (Some bRec, Some tRec) ->
+                      match compareRunsWithCliOverrides bRec tRec baseTh cliOv allowCpuMismatch with
+                        | Err msg -> Err msg
+                        | Ok cmp -> Ok (fromB, toB, cmp)
+                    | _ -> Err "resolved run records missing payload"
+
+pub fn compareStoreRefs :
+  RunStoreConfig -> RunPartition -> String -> String -> CompareThresholds -> Bool -> String ->
+  Result (ResolvedBaseline, ResolvedBaseline, RunComparison) String ! Never with { RunStore, Fs, Proc, Env, Mut }
+pub fn compareStoreRefs cfg part fromRef toRef th allowCpuMismatch repoRoot =
+  compareStoreRefsWithOverrides cfg part fromRef toRef th (emptyCompareOverrides ()) allowCpuMismatch repoRoot

@@ -1,0 +1,400 @@
+-- Unit tests for RunStore partitioning, immutable runs, clean/dirty pointers,
+-- Mann-Whitney U exact DP & normal approximation, 3-tier significant/strict compare, and overrides.
+
+fn rsExpectOk : Result a String -> a with { Test }
+fn rsExpectOk res =
+  match res with
+    | Ok v -> v
+    | Err msg -> @test.fail ("unexpected error: " ++ msg)
+
+fn rsExpectStoreOk : Result a RunStoreError -> a with { Test }
+fn rsExpectStoreOk res =
+  match res with
+    | Ok v -> v
+    | Err e -> @test.fail ("unexpected store error [" ++ e.code ++ "]: " ++ e.message)
+
+capability MockRsState {
+  save : String -> RunRecord -> Unit ! Never,
+  get : String -> Option RunRecord ! Never
+}
+
+scoped layer MockRsStateLayer : MockRsState with { Mut } = {
+  acquire = @mutableMap.new (),
+  release = \m -> @mutableMap.clear m,
+  make = \m -> {
+    save = \k v -> (
+      let _ = @mutableMap.set m k v
+      ()
+    ),
+    get = \k -> @mutableMap.getOpt m k
+  }
+}
+
+layer MockRunStoreLayer : RunStore with { MockRsState } = {
+  sync = \_cfg -> Ok "mock://runs",
+  writeRun = \cfg rec _md ->
+    let key = runRecordRelPath cfg.prefix rec.provenance.commitSha (partitionPathKey rec.partition) rec.provenance.runId
+    let _ = MockRsState.save key rec
+    Ok (RunWriteResult {
+      runId = rec.provenance.runId, commitSha = rec.provenance.commitSha,
+      partitionKey = partitionPathKey rec.partition, relPath = key, fullPath = key,
+      reportRelPath = "", updatedBaseline = not rec.provenance.treeDirty, provenance = rec.provenance
+    }),
+  readRun = \_cfg key ->
+    match MockRsState.get key with
+      | Some r -> Ok r
+      | None -> Err (RunStoreError { code = "TKY-STORE-NOT-FOUND", message = key }),
+  resolveRef = \_cfg _part _ref _excl _allow _repo ->
+    Ok (ResolvedBaseline {
+      found = false, source = "missing", commitSha = "", runId = "",
+      partitionKey = "", treeDirty = false, cpuFallback = false, relPath = "", record = None
+    }),
+  upload = \cfg _msg ->
+    Ok (RunUploadResult {
+      uploaded = true, commitSha = "abcdef0123456789abcdef0123456789abcdef01",
+      sourceSha = "", branch = cfg.branch, filesCount = 1, message = "mock uploaded"
+    })
+}
+
+fn rsTestProv : String -> String -> String -> Bool -> RunProvenance
+fn rsTestProv runId sha br dirty =
+  RunProvenance {
+    runId = runId, commitSha = sha, branch = br, treeDirty = dirty,
+    worktreeDigest = if dirty then "dirty-abc" else "clean",
+    toolchainDigest = "tky-test",
+    host = RunHostInfo { os = "linux", arch = "x86_64", cpuModel = "EPYC Test", cpuSlug = "x86_64-epyc-test", cores = 8 },
+    timestampUtc = "2026-12-29T00:00:00Z"
+  }
+
+fn rsMkBenchRec : String -> String -> Array Int -> Int -> Int -> Int -> RunRecord
+fn rsMkBenchRec runId sha samples rawB compMs rssKb =
+  let part = RunPartition { kind = KindBench, targetProfile = "native-release", scope = "s", hostCpu = "cpuA" }
+  let base = emptyRunRecord part (rsTestProv runId sha "main" false)
+  let med = medianInt samples
+  let mad = madInt samples
+  let iqr = iqrInt samples
+  RunRecord {
+    schemaVersion = base.schemaVersion, partition = part, provenance = base.provenance,
+    passed = 1, failed = 0, skipped = 0, durationMs = 0, peakRssKb = rssKb, rcLeaks = 0,
+    mutationScoreBps = 0, linesTotal = 0, linesCovered = 0, linePctBps = 0,
+    branchesTotal = 0, branchesCovered = 0, branchPctBps = 0,
+    tests = [], mutants = [], coveragePkgs = [], metrics = [], snapshots = [],
+    benches = [BenchEntryMetric {
+      name = "w", lang = "tky", workload = "w", threads = 1, iterations = @array.len samples,
+      samplesNs = samples, madNs = mad, iqrNs = iqr, medianNs = med, meanNs = med, p95Ns = med,
+      compileMs = compMs, compileSamplesMs = [], rawBytes = rawB, strippedBytes = 0,
+      zstdBytes = 0, gzipBytes = 0, brotliBytes = 0, peakRssKb = rssKb, rssSamplesKb = [], rssMadKb = 0,
+      checksum = "ok", rcLeaks = 0, baselineRatioBps = 10000,
+      policy = emptyBenchPolicyMeta ()
+    }],
+    reports = []
+  }
+
+fn rsRunGit : Array String -> Int with { Proc }
+fn rsRunGit args =
+  let (rc, _, _) = @proc.capture "git" args |> catch | IoError { message = _ } -> (127, "", "")
+  rc
+
+fn rsGitOut : Array String -> String with { Proc }
+fn rsGitOut args =
+  let (_, out, _) = @proc.capture "git" args |> catch | IoError { message = _ } -> (127, "", "")
+  @str.trim out
+
+test "partitionPathKey separates CPU-sensitive and deterministic kinds" =
+  let pBench = RunPartition { kind = KindBench, targetProfile = "native-release", scope = "core", hostCpu = "x86_64-ryzen" }
+  let pMut = RunPartition { kind = KindMutate, targetProfile = "native-dev", scope = "compiler/pkg", hostCpu = "x86_64-ryzen" }
+  let pSnap = RunPartition { kind = KindSnapshot, targetProfile = "native-dev", scope = "compiler/codegen_llvm", hostCpu = "arm64-m3" }
+  let _ = @test.assertEq (partitionPathKey pBench) "bench/native-release/core/cpu-x86_64-ryzen"
+  let _ = @test.assertEq (partitionPathKey pMut) "mutate/native-dev/compiler-pkg"
+  @test.assertEq (partitionPathKey pSnap) "snapshot/native-dev/compiler-codegen_llvm"
+
+test "RunRecord JSON roundtrip preserves raw samples, dispersion, and generic metrics" =
+  let rec0 = rsMkBenchRec "r1" "1111111111111111111111111111111111111111" [1000, 1020, 1010, 990, 1005] 50000 300 4096
+  let rec = RunRecord {
+    schemaVersion = rec0.schemaVersion, partition = rec0.partition, provenance = rec0.provenance,
+    passed = 12, failed = 0, skipped = 1, durationMs = 200, peakRssKb = 16384, rcLeaks = 0,
+    mutationScoreBps = 9500, linesTotal = 100, linesCovered = 95, linePctBps = 9500,
+    branchesTotal = 40, branchesCovered = 36, branchPctBps = 9000,
+    tests = [TestCaseMetric {
+      name = "t1", status = "pass", durationMs = 10, durationSamplesMs = [9, 10, 11], durationMadMs = 1,
+      peakRssKb = 1024, rssSamplesKb = [1024, 1024], rssMadKb = 0, rcLeaks = 0, message = ""
+    }],
+    mutants = [MutantMetric { id = "m1", location = "a.tky:1", op = "eq->ne", status = "killed", durationMs = 5 }],
+    coveragePkgs = [CoveragePkgMetric {
+      pkgPath = "p/a", linesTotal = 100, linesCovered = 95, linePctBps = 9500,
+      branchesTotal = 40, branchesCovered = 36, branchPctBps = 9000, uncoveredItems = ["p/a/f.tky:12"]
+    }],
+    metrics = [CustomMetricEntry { name = "alloc_count", value = 1234, unit = "allocs", maxDelta = 0 }],
+    snapshots = [SnapshotEntryMetric { pkg = "p/a", name = "s1", contentHash = "deadbeef", content = "ok\n", origin = "local" }],
+    benches = rec0.benches,
+    reports = [ReportAttachment { name = "summary", format = "markdown", relPath = "reports/r1.md", content = "# ok" }]
+  }
+  match parseRunRecordJson (formatRunRecordJson rec) with
+    | Err msg -> @test.fail msg
+    | Ok parsed ->
+      let _ = @test.assertEq parsed.provenance.runId "r1"
+      let b0 = @oracle.expectSome (@array.get parsed.benches 0)
+      let _ = @test.assertEq (@array.len b0.samplesNs) 5
+      let _ = @test.assertEq b0.madNs 5
+      let c0 = @oracle.expectSome (@array.get parsed.coveragePkgs 0)
+      let _ = @test.assertEq (@array.len c0.uncoveredItems) 1
+      @test.assertEq (@oracle.expectSome (@array.get parsed.metrics 0)).unit "allocs"
+
+test "mannWhitneyU exact DP, ties, and tie-corrected normal approximation" =
+  let r3 = mannWhitneyU [1, 2, 3] [4, 5, 6]
+  let _ = @test.assertTrue r3.usedExact
+  let _ = @test.assertEq r3.pValueMicros 100000
+  let r5 = mannWhitneyU [10, 11, 12, 13, 14] [20, 21, 22, 23, 24]
+  let _ = @test.assertTrue r5.usedExact
+  let _ = @test.assertEq r5.pValueMicros 7936
+  let rId = mannWhitneyU [5, 5, 5] [5, 5, 5]
+  let _ = @test.assertTrue rId.hasTies
+  let _ = @test.assertEq rId.pValueMicros 1000000
+  let rTie = mannWhitneyU [1, 1, 2, 2] [2, 2, 3, 3]
+  let _ = @test.assertTrue rTie.hasTies
+  let _ = @test.assertTrue (rTie.pValueMicros > 50000 && rTie.pValueMicros < 300000)
+  let gA = [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111]
+  let gB = [200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211]
+  let rNorm = mannWhitneyU gA gB
+  let _ = @test.assertTrue (not rNorm.usedExact)
+  let _ = @test.assertTrue (rNorm.pValueMicros < 1000)
+  let rTieNorm = mannWhitneyU [1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2] [1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2]
+  let _ = @test.assertTrue (not rTieNorm.usedExact && rTieNorm.hasTies)
+  @test.assertTrue (rTieNorm.pValueMicros > 300000)
+
+test "significant vs strict 3-tier classification, noise floors, MAD guard, inconclusive, and overrides" =
+  let th = defaultCompareThresholds ()
+  let sha1 = "1111111111111111111111111111111111111111"
+  let sha2 = "2222222222222222222222222222222222222222"
+  -- 2% bench shift + 2 KiB binary bump -> filtered as noise in significant mode, reported in strict mode.
+  let bBase = rsMkBenchRec "b1" sha1 [1000, 1001, 1002, 1003, 1004] 100000 300 4096
+  let bNoise = rsMkBenchRec "b2" sha2 [1018, 1019, 1020, 1021, 1022] 102048 310 4200
+  let cSigNoise = rsExpectOk (compareRuns bBase bNoise th false)
+  let _ = @test.assertTrue cSigNoise.ok
+  let _ = @test.assertEq cSigNoise.regressionCount 0
+  let _ = @test.assertTrue (cSigNoise.withinNoiseCount >= 2)
+  let strictOv = CompareOverrides {
+    compareMode = "strict", alpha = "", benchMinPct = "", benchMadMult = "",
+    testMinPct = "", testMinMs = "", compileMinPct = "", compileMinMs = "",
+    rssMinPct = "", rssMinKb = "", sizeMinPct = "", sizeMinBytes = "", coverageMinPp = ""
+  }
+  let thStrict = rsExpectOk (applyCompareOverrides th strictOv)
+  let cStrict = rsExpectOk (compareRuns bBase bNoise thStrict false)
+  let _ = @test.assertTrue (not cStrict.ok)
+  let _ = @test.assertTrue (cStrict.regressionCount >= 2)
+  -- Significant n>=5 regression (+5% clean shift) + deterministic size (+2%, +8 KiB).
+  let bReg = rsMkBenchRec "b3" sha2 [1050, 1051, 1052, 1053, 1054] 108192 300 4096
+  let cReg = rsExpectOk (compareRuns bBase bReg th false)
+  let _ = @test.assertTrue (not cReg.ok)
+  let _ = @test.assertTrue (cReg.regressionCount >= 2)
+  let _ = @test.assertTrue (@str.contains (formatComparisonMarkdown cReg) "Significant Regressions")
+  -- Small sample n=3 (+8% clean shift, p=0.10 <= 0.10, MAD pass) -> significant regression.
+  let bS1 = rsMkBenchRec "s1" sha1 [1000, 1001, 1002] 10000 100 1024
+  let bS2 = rsMkBenchRec "s2" sha2 [1080, 1081, 1082] 10000 100 1024
+  let cSmall = rsExpectOk (compareRuns bS1 bS2 th false)
+  let _ = @test.assertTrue (not cSmall.ok)
+  -- High-variance large delta (>= 10% with p >= 0.05) -> inconclusive bucket, ok = true.
+  let bHv1 = rsMkBenchRec "h1" sha1 [100, 200, 300, 400, 500] 10000 100 1024
+  let bHv2 = rsMkBenchRec "h2" sha2 [105, 220, 360, 450, 550] 10000 100 1024
+  let cInc = rsExpectOk (compareRuns bHv1 bHv2 th false)
+  let _ = @test.assertTrue cInc.ok
+  let _ = @test.assertTrue (cInc.inconclusiveCount >= 1)
+  let _ = @test.assertTrue (@str.contains (formatComparisonText cInc) "Inconclusive")
+  -- MAD guard blocks a narrow-variance shift when threshold multiplier is raised very high.
+  let madOv = CompareOverrides {
+    compareMode = "significant", alpha = "", benchMinPct = "1", benchMadMult = "500",
+    testMinPct = "", testMinMs = "", compileMinPct = "", compileMinMs = "",
+    rssMinPct = "", rssMinKb = "", sizeMinPct = "", sizeMinBytes = "", coverageMinPp = ""
+  }
+  let thMad = rsExpectOk (applyCompareOverrides th madOv)
+  let bRegMadOnly = rsMkBenchRec "b3m" sha2 [1050, 1051, 1052, 1053, 1054] 100000 300 4096
+  let cMadBlocked = rsExpectOk (compareRuns bBase bRegMadOnly thMad false)
+  let _ = @test.assertTrue cMadBlocked.ok
+  -- Coverage: 0.2pp is noise; new uncovered item or -1.0pp fails.
+  let pCov = RunPartition { kind = KindCoverage, targetProfile = "native-dev", scope = "p", hostCpu = "cpuA" }
+  let cb0 = emptyRunRecord pCov (rsTestProv "cb" sha1 "main" false)
+  let cBase = RunRecord {
+    schemaVersion = cb0.schemaVersion, partition = pCov, provenance = cb0.provenance,
+    passed = 0, failed = 0, skipped = 0, durationMs = 0, peakRssKb = 0, rcLeaks = 0,
+    mutationScoreBps = 0, linesTotal = 1000, linesCovered = 900, linePctBps = 9000,
+    branchesTotal = 100, branchesCovered = 90, branchPctBps = 9000,
+    tests = [], mutants = [],
+    coveragePkgs = [CoveragePkgMetric { pkgPath = "a", linesTotal = 1000, linesCovered = 900, linePctBps = 9000, branchesTotal = 100, branchesCovered = 90, branchPctBps = 9000, uncoveredItems = [] }],
+    metrics = [], snapshots = [], benches = [], reports = []
+  }
+  let cSmallCov = RunRecord {
+    schemaVersion = cb0.schemaVersion, partition = pCov, provenance = rsTestProv "cs" sha2 "main" false,
+    passed = 0, failed = 0, skipped = 0, durationMs = 0, peakRssKb = 0, rcLeaks = 0,
+    mutationScoreBps = 0, linesTotal = 1000, linesCovered = 898, linePctBps = 8980,
+    branchesTotal = 100, branchesCovered = 90, branchPctBps = 9000,
+    tests = [], mutants = [],
+    coveragePkgs = [CoveragePkgMetric { pkgPath = "a", linesTotal = 1000, linesCovered = 898, linePctBps = 8980, branchesTotal = 100, branchesCovered = 90, branchPctBps = 9000, uncoveredItems = [] }],
+    metrics = [], snapshots = [], benches = [], reports = []
+  }
+  let cNewUnc = RunRecord {
+    schemaVersion = cb0.schemaVersion, partition = pCov, provenance = rsTestProv "cu" sha2 "main" false,
+    passed = 0, failed = 0, skipped = 0, durationMs = 0, peakRssKb = 0, rcLeaks = 0,
+    mutationScoreBps = 0, linesTotal = 1000, linesCovered = 900, linePctBps = 9000,
+    branchesTotal = 100, branchesCovered = 90, branchPctBps = 9000,
+    tests = [], mutants = [],
+    coveragePkgs = [CoveragePkgMetric { pkgPath = "a", linesTotal = 1000, linesCovered = 900, linePctBps = 9000, branchesTotal = 100, branchesCovered = 90, branchPctBps = 9000, uncoveredItems = ["a/x.tky:5"] }],
+    metrics = [], snapshots = [], benches = [], reports = []
+  }
+  let _ = @test.assertTrue (rsExpectOk (compareRuns cBase cSmallCov th false)).ok
+  let _ = @test.assertTrue (not (rsExpectOk (compareRuns cBase cNewUnc th false)).ok)
+  -- CPU mismatch fails closed on bench unless allowed.
+  let pbB = RunPartition { kind = KindBench, targetProfile = "native-release", scope = "s", hostCpu = "cpuB" }
+  let bCpuB = RunRecord {
+    schemaVersion = bBase.schemaVersion, partition = pbB, provenance = bBase.provenance,
+    passed = 1, failed = 0, skipped = 0, durationMs = 0, peakRssKb = 4096, rcLeaks = 0,
+    mutationScoreBps = 0, linesTotal = 0, linesCovered = 0, linePctBps = 0,
+    branchesTotal = 0, branchesCovered = 0, branchPctBps = 0,
+    tests = [], mutants = [], coveragePkgs = [], metrics = [], snapshots = [], benches = bBase.benches, reports = []
+  }
+  let _ = @test.assertTrue (
+    match compareRuns bBase bCpuB th false with
+      | Err msg -> @str.contains msg "TKY-COMPARE-CPU-MISMATCH"
+      | Ok _ -> false
+  )
+  let _ = @test.assertTrue (rsExpectOk (compareRuns bBase bCpuB th true)).cpuMismatch
+  -- CLI override takes precedence over manifest strict mode.
+  let manStrict = @pkg.RunStoreManifestConfig {
+    backend = "local", dir = ".tky/runs", repo = "", branch = "main", prefix = "",
+    compareMode = "strict", alphaMicros = 10000, benchMinPctBps = 100, benchMadMultBps = 15000,
+    testMinPctBps = 2000, testMinAbsMs = 50, compileMinPctBps = 500, compileMinAbsMs = 50,
+    rssMinPctBps = 500, rssMinAbsKb = 1024, sizeMinPctBps = 100, sizeMinAbsBytes = 4096, covMinPpBps = 50,
+    testTimeoutMs = 0, benchWarmupIters = -1, benchIterations = -1
+  }
+  let baseMan = thresholdsFromManifest manStrict
+  let _ = @test.assertEq (compareModeToString baseMan.mode) "strict"
+  let ovSig = CompareOverrides {
+    compareMode = "significant", alpha = "0.05", benchMinPct = "3.0", benchMadMult = "",
+    testMinPct = "", testMinMs = "", compileMinPct = "", compileMinMs = "",
+    rssMinPct = "", rssMinKb = "", sizeMinPct = "", sizeMinBytes = "", coverageMinPp = ""
+  }
+  let eff = rsExpectOk (applyCompareOverrides baseMan ovSig)
+  let _ = @test.assertEq (compareModeToString eff.mode) "significant"
+  let _ = @test.assertEq eff.alphaMicros 50000
+  -- Full 4-tier precedence: CLI > Layer > tky.pkg > defaults.
+  let bTinyBase = rsMkBenchRec "b1" sha1 [1000, 1000, 1000, 1000, 1000] 50000 300 4096
+  let bTinyCurr0 = rsMkBenchRec "b2" sha2 [1005, 1005, 1005, 1005, 1005] 50000 300 4096
+  let b0 =
+    match @array.get bTinyCurr0.benches 0 with
+      | Some b -> b
+      | None -> @test.fail "missing bench entry"
+  let strictLayerPol = BenchPolicyMeta {
+    compareMode = "strict", alphaMicros = 0, benchMinPctBps = -1, benchMadMultBps = -1,
+    compileMinPctBps = -1, compileMinAbsMs = -1, rssMinPctBps = -1, rssMinAbsKb = -1,
+    sizeMinPctBps = -1, sizeMinAbsBytes = -1
+  }
+  let bTinyLayer = RunRecord {
+    schemaVersion = bTinyCurr0.schemaVersion, partition = bTinyCurr0.partition, provenance = bTinyCurr0.provenance,
+    passed = 1, failed = 0, skipped = 0, durationMs = 0, peakRssKb = 4096, rcLeaks = 0,
+    mutationScoreBps = 0, linesTotal = 0, linesCovered = 0, linePctBps = 0,
+    branchesTotal = 0, branchesCovered = 0, branchPctBps = 0,
+    tests = [], mutants = [], coveragePkgs = [], metrics = [], snapshots = [],
+    benches = [BenchEntryMetric {
+      name = b0.name, lang = b0.lang, workload = b0.workload, threads = b0.threads, iterations = b0.iterations,
+      samplesNs = b0.samplesNs, madNs = b0.madNs, iqrNs = b0.iqrNs, medianNs = b0.medianNs, meanNs = b0.meanNs, p95Ns = b0.p95Ns,
+      compileMs = b0.compileMs, compileSamplesMs = b0.compileSamplesMs, rawBytes = b0.rawBytes, strippedBytes = b0.strippedBytes,
+      zstdBytes = b0.zstdBytes, gzipBytes = b0.gzipBytes, brotliBytes = b0.brotliBytes, peakRssKb = b0.peakRssKb,
+      rssSamplesKb = b0.rssSamplesKb, rssMadKb = b0.rssMadKb, checksum = b0.checksum, rcLeaks = b0.rcLeaks,
+      baselineRatioBps = b0.baselineRatioBps, policy = strictLayerPol
+    }],
+    reports = []
+  }
+  let pkgSig = defaultCompareThresholds ()
+  let _ = @test.assertTrue (rsExpectOk (compareRuns bTinyBase bTinyCurr0 pkgSig false)).ok
+  let layerCmp = rsExpectOk (compareRuns bTinyBase bTinyLayer pkgSig false)
+  let _ = @test.assertTrue (not layerCmp.ok)
+  let cliOverride = CompareOverrides {
+    compareMode = "significant", alpha = "", benchMinPct = "25.0", benchMadMult = "",
+    testMinPct = "", testMinMs = "", compileMinPct = "", compileMinMs = "",
+    rssMinPct = "", rssMinKb = "", sizeMinPct = "", sizeMinBytes = "", coverageMinPp = ""
+  }
+  let cliCmp = rsExpectOk (compareRunsWithCliOverrides bTinyBase bTinyLayer pkgSig cliOverride false)
+  let _ = @test.assertTrue cliCmp.ok
+  let gm = computeGeomeanRatioBps [10000, 40000]
+  @test.assertTrue (gm >= 19800 && gm <= 20200)
+
+test "immutable multi-run, dirty baseline guard, pin lookup, and ancestor fallback" =
+  let ok = (
+    let _ = @fs.mkdirAll "/tmp/tky-snapshot-tests"
+    let root = @fs.mkdtemp "/tmp/tky-snapshot-tests/rs-unit-XXXXXX"
+    let repo = root ++ "/repo"
+    let storeDir = root ++ "/store"
+    let _ = @fs.mkdirAll repo
+    let _ = @test.assertEq (rsRunGit ["-C", repo, "init", "-b", "main"]) 0
+    let _ = @test.assertEq (rsRunGit ["-C", repo, "config", "commit.gpgsign", "false"]) 0
+    let _ = @test.assertEq (rsRunGit ["-C", repo, "config", "user.name", "Tky Test"]) 0
+    let _ = @test.assertEq (rsRunGit ["-C", repo, "config", "user.email", "t@t.local"]) 0
+    let _ = @fs.writeFile (repo ++ "/a.txt") "v1"
+    let _ = @test.assertEq (rsRunGit ["-C", repo, "add", "."]) 0
+    let _ = @test.assertEq (rsRunGit ["-C", repo, "commit", "-m", "c1"]) 0
+    let sha1 = rsGitOut ["-C", repo, "rev-parse", "HEAD"]
+    let cfg = RunStoreConfig {
+      backend = StoreLocal, repoDir = repo, storeDir = storeDir, repoUrl = "",
+      branch = "main", prefix = "ci", cacheDir = "", cacheRepoDir = "",
+      offline = false, noSync = false, upload = false
+    }
+    let part = RunPartition { kind = KindTestUnit, targetProfile = "native-dev", scope = "demo", hostCpu = "cpuA" }
+    let r1 = emptyRunRecord part (rsTestProv "run_clean_1" sha1 "main" false)
+    let rDirty = emptyRunRecord part (rsTestProv "run_dirty_2" sha1 "main" true)
+    let _ = (
+      let w1 = rsExpectStoreOk (RunStore.writeRun cfg r1 "# clean\n")
+      let _ = @test.assertTrue w1.updatedBaseline
+      let w2 = rsExpectStoreOk (RunStore.writeRun cfg rDirty "# dirty\n")
+      let _ = @test.assertTrue (not w2.updatedBaseline)
+      let dup = RunStore.writeRun cfg r1 ""
+      let dupOk =
+        match dup with
+          | Err _ -> true
+          | Ok _ -> false
+      let _ = @test.assertTrue dupOk
+      let bClean = rsExpectStoreOk (RunStore.resolveRef cfg part sha1 "" false repo)
+      let _ = @test.assertEq bClean.runId "run_clean_1"
+      let _ = @test.assertTrue (not bClean.treeDirty)
+      let bPin = rsExpectStoreOk (RunStore.resolveRef cfg part (sha1 ++ "#run_dirty_2") "" false repo)
+      let _ = @test.assertEq bPin.runId "run_dirty_2"
+      let _ = @test.assertEq bPin.source "exact-pin"
+      let _ = @fs.writeFile (repo ++ "/a.txt") "v2"
+      let _ = @test.assertEq (rsRunGit ["-C", repo, "add", "."]) 0
+      let _ = @test.assertEq (rsRunGit ["-C", repo, "commit", "-m", "c2"]) 0
+      let bAnc = rsExpectStoreOk (RunStore.resolveRef cfg part "auto" "" false repo)
+      let _ = @test.assertEq bAnc.source "ancestor"
+      @test.assertEq bAnc.commitSha sha1
+    ) |> Effect.provide DefaultRunStoreLayer
+    let _ = @fs.removeAll root
+    true
+  ) |> catch | IoError { message } -> (
+    let _ = @io.eprintln message
+    false
+  )
+  @test.assertTrue ok
+
+test "mock RunStore layer and resolveEffectiveStorePlan keep unset zero-overhead" =
+  let cfg = RunStoreConfig {
+    backend = StoreGit, repoDir = ".", storeDir = "", repoUrl = "https://example.com/r.git",
+    branch = "main", prefix = "", cacheDir = "", cacheRepoDir = "", offline = false, noSync = false, upload = true
+  }
+  let part = RunPartition { kind = KindTestUnit, targetProfile = "native-release", scope = "suite", hostCpu = "any" }
+  let rec = emptyRunRecord part (rsTestProv "mrun" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "main" false)
+  let _ = (
+    let w = rsExpectStoreOk (RunStore.writeRun cfg rec "# report")
+    let r = rsExpectStoreOk (RunStore.readRun cfg w.relPath)
+    let up = rsExpectStoreOk (RunStore.upload cfg "save")
+    let _ = @test.assertEq r.provenance.runId "mrun"
+    @test.assertTrue up.uploaded
+  ) |> Effect.provide MockRunStoreLayer |> Effect.provide MockRsStateLayer
+  let noneMan = @pkg.defaultRunStoreConfig ()
+  let pOff = rsExpectOk (resolveEffectiveStorePlan noneMan "." "/tmp/c" "auto" false false "")
+  let _ = @test.assertTrue (not pOff.active && not pOff.shouldSave && not pOff.upload)
+  let pLocal = rsExpectOk (resolveEffectiveStorePlan noneMan "." "/tmp/c" "local" false false "")
+  let _ = @test.assertTrue (pLocal.active && pLocal.shouldSave && not pLocal.upload)
+  let pPrevOnly = rsExpectOk (resolveEffectiveStorePlan noneMan "." "/tmp/c" "none" false false "auto")
+  let _ = @test.assertTrue (pPrevOnly.active && not pPrevOnly.shouldSave)
+  let remErr =
+    match resolveEffectiveStorePlan noneMan "." "/tmp/c" "remote" false false "" with
+      | Err _ -> true
+      | Ok _ -> false
+  @test.assertTrue remErr

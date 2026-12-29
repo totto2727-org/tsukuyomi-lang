@@ -1,0 +1,250 @@
+-- Unit tests for SnapshotStore, LocalSnapshotStoreLayer, mock remote store, diffs, and ratchets.
+
+capability MockSnapState {
+  get : String -> Option String ! Never,
+  put : String -> String -> Unit ! Never,
+  sha : Unit -> String ! Never
+}
+
+scoped layer MockSnapStateLayer : MockSnapState with { Mut } = {
+  acquire = @mutableMap.new (),
+  release = \store -> @mutableMap.clear store,
+  make = \store -> {
+    get = \k -> @mutableMap.getOpt store k,
+    put = \k v -> (
+      let _ = @mutableMap.set store k v
+      ()
+    ),
+    sha = \() -> "0123456789abcdef0123456789abcdef01234567"
+  }
+}
+
+layer MockRemoteSnapshotStore : @expect.SnapshotStore with { MockSnapState } = {
+  resolveBaseline = \cfg key ->
+    let k = key.pkg ++ "/" ++ key.name
+    match MockSnapState.get k with
+      | None ->
+        Ok (@expect.BaselineResult { found = false, content = "", origin = @expect.OriginMissing })
+      | Some text ->
+        let sha = MockSnapState.sha ()
+        let rel = @expect.gitSnapshotRelPath cfg.prefix sha key.pkg key.name
+        Ok (@expect.BaselineResult { found = true, content = text, origin = @expect.OriginAncestorCommit sha 2 rel }),
+  read = \_cfg key _refSha ->
+    Ok (MockSnapState.get (key.pkg ++ "/" ++ key.name)),
+  write = \cfg key content ->
+    let _ = MockSnapState.put (key.pkg ++ "/" ++ key.name) content
+    let sha = MockSnapState.sha ()
+    Ok (@expect.OriginExactCommit sha (@expect.gitSnapshotRelPath cfg.prefix sha key.pkg key.name)),
+  upload = \cfg msg ->
+    Ok (@expect.SnapshotUploadResult {
+      uploaded = true,
+      commitSha = "fedcba9876543210fedcba9876543210fedcba98",
+      sourceSha = cfg.sourceSha,
+      branch = cfg.branch,
+      filesCount = 1,
+      message = msg
+    })
+}
+
+fn snapExpectFail : (Unit -> Unit ! [@expect.AssertionError]) -> Array String -> Unit with { Test }
+fn snapExpectFail f needles =
+  let msg =
+    (
+      let _ = f ()
+      ""
+    ) |> catch
+      | @expect.AssertionError { message } -> message
+  let _ = @test.assertTrue (@str.len msg > 0)
+  snapAssertNeedles msg needles 0
+
+fn snapExpectFailIo : (Unit -> Unit ! [@expect.AssertionError] with { Fs, Proc, Env, Mut }) -> Array String -> Unit with { Fs, Proc, Env, Mut, Test }
+fn snapExpectFailIo f needles =
+  let msg =
+    (
+      let _ = f ()
+      ""
+    ) |> catch
+      | @expect.AssertionError { message } -> message
+  let _ = @test.assertTrue (@str.len msg > 0)
+  snapAssertNeedles msg needles 0
+
+fn snapAssertNeedles : String -> Array String -> Int -> Unit with { Test }
+fn snapAssertNeedles msg needles i =
+  if i < 0 || i >= @array.len needles then ()
+  else
+    let needle = @array.at needles i
+    let _ = @test.assertTrue (@str.contains msg needle)
+    snapAssertNeedles msg needles (i + 1)
+
+fn snapIsKeyErr : @expect.SnapshotKey -> Bool
+fn snapIsKeyErr key =
+  match @expect.validateSnapshotKey key with
+    | Err _ -> true
+    | Ok _ -> false
+
+fn snapIsRepoErr : String -> Bool
+fn snapIsRepoErr repo =
+  match @expect.validateSnapshotRepo repo with
+    | Err _ -> true
+    | Ok _ -> false
+
+fn snapIsBranchErr : String -> Bool
+fn snapIsBranchErr br =
+  match @expect.validateSnapshotBranch br with
+    | Err _ -> true
+    | Ok _ -> false
+
+test "LocalSnapshotStoreLayer writes, matches, reports diffs, and updates cleanly" =
+  let ok =
+    (
+      let _ = @fs.mkdirAll "/tmp/tky-snapshot-tests"
+      let dir = @fs.mkdtemp "/tmp/tky-snapshot-tests/expect-local-XXXXXX"
+      let baseCfg = @expect.defaultLocalSnapshotConfig "demo/app" dir
+      let updCfg = @expect.SnapshotConfig {
+        store = baseCfg.store, pkgPath = baseCfg.pkgPath, pkgDir = baseCfg.pkgDir, dir = baseCfg.dir,
+        repo = baseCfg.repo, branch = baseCfg.branch, prefix = baseCfg.prefix,
+        cacheDir = baseCfg.cacheDir, cacheRepoDir = baseCfg.cacheRepoDir,
+        sourceSha = baseCfg.sourceSha, sourceBranch = baseCfg.sourceBranch, ancestors = baseCfg.ancestors,
+        update = true, upload = false, noSync = true, synced = true
+      }
+      -- Missing baseline fails with update hint
+      let _ = snapExpectFailIo (\_ -> @expect.matchTextSnapshotWith baseCfg "greet" "hello\nworld\n") ["no baseline", "tky test -u"]
+      -- Update creates local file
+      let _ = @expect.matchTextSnapshotWith updCfg "greet" "hello\nworld\n" |> catch | @expect.AssertionError { message = m } -> @test.fail m
+      -- Matching check passes
+      let _ = @expect.matchTextSnapshotWith baseCfg "greet" "hello\nworld\n" |> catch | @expect.AssertionError { message = m } -> @test.fail m
+      -- Mismatch shows origin, diff, and update hint
+      let _ = snapExpectFailIo (\_ -> @expect.matchTextSnapshotWith baseCfg "greet" "hello\nthere\n") ["local file", "- 2: world", "+ 2: there", "tky test -u"]
+      let _ = @fs.removeAll dir
+      true
+    ) |> catch
+      | IoError { message } ->
+        let _ = @test.fail message
+        false
+  @test.assertTrue ok
+
+test "pluggable SnapshotStore layer supports remote ancestor provenance and metric ratchets" =
+  let remoteCfg = @expect.SnapshotConfig {
+    store = @expect.GitStore,
+    pkgPath = "compiler/codegen_llvm",
+    pkgDir = "",
+    dir = "__snapshots__",
+    repo = "https://example.com/snaps.git",
+    branch = "snapshots",
+    prefix = "ir",
+    cacheDir = "",
+    cacheRepoDir = "",
+    sourceSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    sourceBranch = "main",
+    ancestors = [],
+    update = false,
+    upload = false,
+    noSync = false,
+    synced = true
+  }
+  let updRemoteCfg = @expect.SnapshotConfig {
+    store = remoteCfg.store, pkgPath = remoteCfg.pkgPath, pkgDir = remoteCfg.pkgDir, dir = remoteCfg.dir,
+    repo = remoteCfg.repo, branch = remoteCfg.branch, prefix = remoteCfg.prefix,
+    cacheDir = remoteCfg.cacheDir, cacheRepoDir = remoteCfg.cacheRepoDir,
+    sourceSha = remoteCfg.sourceSha, sourceBranch = remoteCfg.sourceBranch, ancestors = remoteCfg.ancestors,
+    update = true, upload = false, noSync = false, synced = true
+  }
+  let res =
+    (
+      let _ = @expect.matchTextSnapshotIn updRemoteCfg "kernel" "ret i64 0\n"
+      let _ = @expect.matchTextSnapshotIn remoteCfg "kernel" "ret i64 0\n"
+      let diffMsg =
+        (
+          let _ = @expect.matchTextSnapshotIn remoteCfg "kernel" "ret i64 1\n"
+          ""
+        ) |> catch | @expect.AssertionError { message } -> message
+      let _ = @expect.matchMetricsRatchetIn updRemoteCfg "stats" [("ir_bytes", 120), ("coro_fns", 0)] []
+      -- Improvement (100 < 120) passes with maxDelta=0
+      let _ = @expect.matchMetricsRatchetIn remoteCfg "stats" [("ir_bytes", 100), ("coro_fns", 0)] [@expect.ratchet "ir_bytes" 0 (Some 130)]
+      -- Bloat (+5 > 0) fails with baseline SHA and update hint
+      let bloatMsg =
+        (
+          let _ = @expect.matchMetricsRatchetIn remoteCfg "stats" [("ir_bytes", 125), ("coro_fns", 0)] [@expect.ratchet "ir_bytes" 0 (Some 150)]
+          ""
+        ) |> catch | @expect.AssertionError { message } -> message
+      -- Hard cap violation fails even if delta <= maxDelta
+      let capMsg =
+        (
+          let _ = @expect.matchMetricsRatchetIn remoteCfg "stats" [("ir_bytes", 125), ("coro_fns", 0)] [@expect.ratchet "ir_bytes" 20 (Some 122)]
+          ""
+        ) |> catch | @expect.AssertionError { message } -> message
+      (diffMsg, bloatMsg, capMsg)
+    )
+      |> Effect.provide MockRemoteSnapshotStore
+      |> Effect.provide MockSnapStateLayer
+      |> catch | @expect.AssertionError { message } -> (message, message, message)
+  let (diffMsg, bloatMsg, capMsg) = res
+  let _ = @test.assertTrue (@str.contains diffMsg "ancestor -2")
+  let _ = @test.assertTrue (@str.contains diffMsg "0123456789abcdef0123456789abcdef01234567")
+  let _ = @test.assertTrue (@str.contains diffMsg "--snapshot-upload")
+  let _ = @test.assertTrue (@str.contains bloatMsg "baseline=120 actual=125 (+5 > maxDelta=0)")
+  @test.assertTrue (@str.contains capMsg "exceeds hard cap=122")
+
+test "metrics formatting, parsing, ceilings, context roundtrip, and fail-closed validation" =
+  let formatted = @expect.formatMetricsSnapshot [("z_metric", 9), ("a_metric", 2)]
+  let _ = @test.assertEq formatted "a_metric=2\nz_metric=9\n"
+  let parsed = @expect.parseMetricsSnapshot formatted
+  let _ = @test.assertEq (@map.getOr parsed "a_metric" (-1)) 2
+  let _ = @test.assertEq (@map.getOr parsed "z_metric" (-1)) 9
+  let _ =
+    (@expect.that [("a", 5), ("b", 0)] (@expect.toStayWithinCeilings [("a", 5), ("b", 0)]))
+      |> catch | @expect.AssertionError { message } -> @test.fail message
+  let _ = snapExpectFail (\_ -> @expect.checkMetricCeilings "ceil" [("a", 6)] [("a", 5)]) ["exceeds ceiling=5"]
+  let ctx = @expect.SnapshotSessionContext {
+    update = true,
+    upload = false,
+    noSync = true,
+    defaultPkg = "demo/app",
+    packages = [
+      @expect.SnapshotPkgContext {
+        pkgPath = "demo/app", pkgDir = "app", store = "git", dir = "__snapshots__",
+        repo = "/tmp/store.git", branch = "snaps", prefix = "p",
+        cacheDir = "/tmp/cache", cacheRepoDir = "/tmp/cache/snapshots/git_1",
+        sourceSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        sourceBranch = "feat/x",
+        ancestors = ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+        synced = true
+      }
+    ]
+  }
+  let enc = @expect.encodeSnapshotContext ctx
+  let _ =
+    match @expect.decodeSnapshotContext enc with
+      | None -> @test.fail "failed to decode snapshot context"
+      | Some dec ->
+        let _ = @test.assertTrue (dec.update && dec.noSync && not dec.upload)
+        let _ = @test.assertEq dec.defaultPkg "demo/app"
+        let _ = @test.assertEq (@array.len dec.packages) 1
+        if @array.len dec.packages < 1 then @test.fail "missing decoded package"
+        else
+          let p0 = @array.at dec.packages 0
+          let _ = @test.assertEq p0.repo "/tmp/store.git"
+          @test.assertEq (@array.len p0.ancestors) 1
+  let nul = @mut.withLocalMut (\() ->
+    let b = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr b "a"
+    let _ = @mutableBuffer.pushByte b 0
+    let _ = @mutableBuffer.pushStr b "b"
+    @mutableBuffer.toString b)
+  let _ = @test.assertTrue (snapIsKeyErr (@expect.SnapshotKey { pkg = "../x", name = "a" }))
+  let _ = @test.assertTrue (snapIsKeyErr (@expect.SnapshotKey { pkg = "a", name = "/abs" }))
+  let _ = @test.assertTrue (snapIsKeyErr (@expect.SnapshotKey { pkg = "a", name = nul }))
+  let _ = @test.assertTrue (snapIsRepoErr "--upload-pack=x")
+  let _ = @test.assertTrue (snapIsRepoErr "ext::sh -c id")
+  let _ = @test.assertTrue (snapIsRepoErr ("file:///tmp/" ++ nul))
+  let _ = @test.assertTrue (snapIsBranchErr "-bad")
+  let offCfg = @expect.SnapshotConfig {
+    store = @expect.GitStore, pkgPath = "p", pkgDir = "", dir = "__snapshots__",
+    repo = "/tmp/nonexistent.git", branch = "main", prefix = "",
+    cacheDir = "/tmp/tky-snapshot-tests/off", cacheRepoDir = "/tmp/tky-snapshot-tests/off/repo",
+    sourceSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", sourceBranch = "main", ancestors = [],
+    update = true, upload = true, noSync = true, synced = false
+  }
+  match @expect.uploadGitSnapshots offCfg "msg" with
+    | Ok _ -> @test.fail "expected offline upload refusal"
+    | Err e -> @test.assertEq e.code "TKY-SNAP-OFFLINE"
