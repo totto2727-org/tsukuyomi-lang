@@ -1,4 +1,10 @@
-use std::collections::BTreeMap;
+mod diff;
+use diff::op_diff;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsStr;
+#[cfg(not(unix))]
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use bstr::{BStr, BString, ByteSlice};
@@ -11,10 +17,7 @@ use gix::status::index_worktree::Item as IwItem;
 use gix::status::plumbing as gix_status;
 use gix::status::tree_index::TrackRenames;
 use gix::worktree as gix_worktree;
-use gix_diff::blob::unified_diff::{ConsumeHunk, ContextSize, DiffLineKind, HunkHeader};
-use gix_diff::blob::{Algorithm, InternedInput, UnifiedDiff, diff_with_slider_heuristics};
 use gix_diff::index::Change as IndexChange;
-use gix_diff::tree_with_rewrites::Change as TreeChange;
 use gix_index::entry::{Flags, Mode as IndexMode, Stage, Stat as IndexStat};
 
 use crate::wire::{BridgeError, ErrorKind, Op, Reader, Writer};
@@ -50,6 +53,390 @@ const ENTRY_EXECUTABLE: u8 = 1;
 const ENTRY_SYMLINK: u8 = 2;
 const ENTRY_TREE: u8 = 3;
 const ENTRY_SUBMODULE: u8 = 4;
+
+const MAX_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_WORKTREE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DIFF_FILES: usize = 4_096;
+const MAX_DIFF_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_LOG_ENTRIES: usize = 10_000;
+const MAX_REFS: usize = 100_000;
+const MAX_STATUS_ENTRIES: usize = 100_000;
+const MAX_TREE_ENTRIES: usize = 100_000;
+const MAX_WORKTREES: usize = 4_096;
+const MAX_STAGE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_LOCK_REASON_BYTES: u64 = 4_096;
+const MAX_SYMLINK_TARGET_BYTES: usize = 65_536;
+
+enum WorktreeEntry {
+    NotFound,
+    Directory,
+    Symlink(Vec<u8>),
+    RegularFile {
+        bytes: Vec<u8>,
+        meta: std::fs::Metadata,
+        stat: IndexStat,
+    },
+}
+
+#[cfg(unix)]
+mod unix_fs {
+    use std::ffi::{CString, OsStr};
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, Path};
+
+    use super::{IndexStat, MAX_SYMLINK_TARGET_BYTES, WorktreeEntry};
+    use crate::wire::BridgeError;
+
+    const O_RDONLY: i32 = 0;
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos"
+    ))]
+    const O_NONBLOCK: i32 = 0x4;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos"
+    ))]
+    const O_NOFOLLOW: i32 = 0x100;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos"
+    ))]
+    const O_DIRECTORY: i32 = 0x0010_0000;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos"
+    ))]
+    const O_CLOEXEC: i32 = 0x0100_0000;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos"
+    ))]
+    const ELOOP: i32 = 62;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos"
+    ))]
+    const ENOENT: i32 = 2;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const O_NONBLOCK: i32 = 2048;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const O_NOFOLLOW: i32 = 0x20000;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const O_DIRECTORY: i32 = 0x10000;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const O_CLOEXEC: i32 = 0x80000;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const ELOOP: i32 = 40;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const ENOENT: i32 = 2;
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const O_NONBLOCK: i32 = 2048;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const O_NOFOLLOW: i32 = 0x8000;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const O_DIRECTORY: i32 = 0x4000;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const O_CLOEXEC: i32 = 0x80000;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const ELOOP: i32 = 40;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const ENOENT: i32 = 2;
+
+    unsafe extern "C" {
+        fn open(path: *const std::ffi::c_char, oflag: i32, ...) -> i32;
+        fn openat(dirfd: i32, path: *const std::ffi::c_char, oflag: i32, ...) -> i32;
+        fn readlinkat(
+            dirfd: i32,
+            pathname: *const std::ffi::c_char,
+            buf: *mut u8,
+            bufsiz: usize,
+        ) -> isize;
+    }
+
+    fn cstring_os(name: &OsStr) -> Result<CString, BridgeError> {
+        CString::new(name.as_bytes())
+            .map_err(|_| BridgeError::invalid_ref("path component contains NUL byte"))
+    }
+
+    fn open_dir_root(path: &Path) -> Result<OwnedFd, std::io::Error> {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from_raw_os_error(22))?;
+        let fd = unsafe { open(c_path.as_ptr(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn open_dir_child(parent: &OwnedFd, seg: &OsStr) -> Result<OwnedFd, std::io::Error> {
+        let c_seg =
+            CString::new(seg.as_bytes()).map_err(|_| std::io::Error::from_raw_os_error(22))?;
+        let fd = unsafe {
+            openat(
+                parent.as_raw_fd(),
+                c_seg.as_ptr(),
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    pub(super) fn read_worktree_entry(
+        workdir: &Path,
+        rel: &str,
+        max_bytes: u64,
+    ) -> Result<WorktreeEntry, BridgeError> {
+        let mut dir_fd = open_dir_root(workdir)
+            .map_err(|e| BridgeError::io(format!("failed to open worktree root: {e}")))?;
+        let mut comps = Path::new(rel).components().peekable();
+        let mut leaf: Option<&OsStr> = None;
+        while let Some(comp) = comps.next() {
+            let Component::Normal(seg) = comp else {
+                return Err(BridgeError::invalid_ref(format!(
+                    "invalid path component in '{rel}'"
+                )));
+            };
+            if comps.peek().is_none() {
+                leaf = Some(seg);
+                break;
+            }
+            match open_dir_child(&dir_fd, seg) {
+                Ok(next) => dir_fd = next,
+                Err(e) if e.raw_os_error() == Some(ENOENT) => return Ok(WorktreeEntry::NotFound),
+                Err(e) if e.raw_os_error() == Some(ELOOP) => {
+                    return Err(BridgeError::invalid_ref(format!(
+                        "refusing to traverse symlinked directory in '{rel}'"
+                    )));
+                }
+                Err(e) => {
+                    return Err(BridgeError::invalid_ref(format!(
+                        "intermediate path component is not a directory in '{rel}': {e}"
+                    )));
+                }
+            }
+        }
+        let leaf_os = leaf.ok_or_else(|| {
+            BridgeError::invalid_ref(format!("path must refer to a file: '{rel}'"))
+        })?;
+        let c_leaf = cstring_os(leaf_os)?;
+        let raw_fd = unsafe {
+            openat(
+                dir_fd.as_raw_fd(),
+                c_leaf.as_ptr(),
+                O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ENOENT) {
+                return Ok(WorktreeEntry::NotFound);
+            }
+            if err.raw_os_error() == Some(ELOOP) {
+                let mut buf = vec![0u8; MAX_SYMLINK_TARGET_BYTES];
+                let n = unsafe {
+                    readlinkat(
+                        dir_fd.as_raw_fd(),
+                        c_leaf.as_ptr(),
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                    )
+                };
+                if n < 0 {
+                    return Err(BridgeError::io(format!(
+                        "failed to read symlink '{rel}': {}",
+                        std::io::Error::last_os_error()
+                    )));
+                }
+                buf.truncate(n as usize);
+                return Ok(WorktreeEntry::Symlink(buf));
+            }
+            return Err(BridgeError::io(format!("failed to open '{rel}': {err}")));
+        }
+        let file = File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+        let meta = file
+            .metadata()
+            .map_err(|e| BridgeError::io(format!("failed to stat '{rel}': {e}")))?;
+        if meta.is_dir() {
+            return Ok(WorktreeEntry::Directory);
+        }
+        if !meta.file_type().is_file() {
+            return Err(BridgeError::unsupported(format!(
+                "refusing to read non-regular special file: {rel}"
+            )));
+        }
+        if meta.len() > max_bytes {
+            return Err(BridgeError::io(format!(
+                "file '{rel}' exceeds maximum size ({max_bytes} bytes)"
+            )));
+        }
+        let stat = gix_index::fs::Metadata::from_file(&file)
+            .ok()
+            .and_then(|m| IndexStat::from_fs(&m).ok())
+            .unwrap_or_default();
+        let mut bytes = Vec::new();
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| BridgeError::io(format!("failed to read '{rel}': {e}")))?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(BridgeError::io(format!(
+                "file '{rel}' exceeds maximum size ({max_bytes} bytes)"
+            )));
+        }
+        Ok(WorktreeEntry::RegularFile { bytes, meta, stat })
+    }
+
+    pub(super) fn read_worktree_lock_reason(
+        main_git_dir: &Path,
+        wt_git_dir: &Path,
+        max_bytes: u64,
+    ) -> String {
+        let Ok(canon_main) = std::fs::canonicalize(main_git_dir) else {
+            return String::new();
+        };
+        let Ok(canon_wt) = std::fs::canonicalize(wt_git_dir) else {
+            return String::new();
+        };
+        let expected_parent = canon_main.join("worktrees");
+        if canon_wt.parent() != Some(expected_parent.as_path()) {
+            return String::new();
+        }
+        let Some(wt_name) = canon_wt.file_name() else {
+            return String::new();
+        };
+        let Ok(main_fd) = open_dir_root(&canon_main) else {
+            return String::new();
+        };
+        let Ok(wts_fd) = open_dir_child(&main_fd, OsStr::new("worktrees")) else {
+            return String::new();
+        };
+        let Ok(wt_fd) = open_dir_child(&wts_fd, wt_name) else {
+            return String::new();
+        };
+        let Ok(c_locked) = CString::new("locked") else {
+            return String::new();
+        };
+        let raw_fd = unsafe {
+            openat(
+                wt_fd.as_raw_fd(),
+                c_locked.as_ptr(),
+                O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            return String::new();
+        }
+        let file = File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+        let Ok(meta) = file.metadata() else {
+            return String::new();
+        };
+        if !meta.file_type().is_file() {
+            return String::new();
+        }
+        let mut buf = Vec::new();
+        if file.take(max_bytes).read_to_end(&mut buf).is_err() {
+            return String::new();
+        }
+        String::from_utf8_lossy(&buf).trim().to_owned()
+    }
+}
+
+#[cfg(not(unix))]
+fn read_worktree_entry(
+    workdir: &Path,
+    rel: &str,
+    max_bytes: u64,
+) -> Result<WorktreeEntry, BridgeError> {
+    let full = validate_worktree_intermediate_dirs(workdir, rel)?;
+    match std::fs::symlink_metadata(&full) {
+        Ok(meta) if meta.is_dir() => Ok(WorktreeEntry::Directory),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = read_symlink_target_bytes(&full)
+                .map_err(|e| BridgeError::io(format!("failed to read symlink '{rel}': {e}")))?;
+            Ok(WorktreeEntry::Symlink(target))
+        }
+        Ok(meta) if meta.file_type().is_file() => {
+            if meta.len() > max_bytes {
+                return Err(BridgeError::io(format!(
+                    "file '{rel}' exceeds maximum size ({max_bytes} bytes)"
+                )));
+            }
+            let file = std::fs::File::open(&full)
+                .map_err(|e| BridgeError::io(format!("failed to read '{rel}': {e}")))?;
+            let stat = gix_index::fs::Metadata::from_file(&file)
+                .ok()
+                .and_then(|m| IndexStat::from_fs(&m).ok())
+                .unwrap_or_default();
+            let mut bytes = Vec::new();
+            file.take(max_bytes.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|e| BridgeError::io(format!("failed to read '{rel}': {e}")))?;
+            if bytes.len() as u64 > max_bytes {
+                return Err(BridgeError::io(format!(
+                    "file '{rel}' exceeds maximum size ({max_bytes} bytes)"
+                )));
+            }
+            Ok(WorktreeEntry::RegularFile { bytes, meta, stat })
+        }
+        Ok(_) => Err(BridgeError::unsupported(format!(
+            "refusing to read non-regular special file: {rel}"
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(WorktreeEntry::NotFound),
+        Err(e) => Err(BridgeError::io(format!("failed to stat '{rel}': {e}"))),
+    }
+}
+
+#[cfg(unix)]
+use unix_fs::{read_worktree_entry, read_worktree_lock_reason};
+
+#[cfg(not(unix))]
+fn read_worktree_lock_reason(main_git_dir: &Path, wt_git_dir: &Path, max_bytes: u64) -> String {
+    let Ok(canon_main) = std::fs::canonicalize(main_git_dir) else {
+        return String::new();
+    };
+    let Ok(canon_wt) = std::fs::canonicalize(wt_git_dir) else {
+        return String::new();
+    };
+    if canon_wt.parent() != Some(canon_main.join("worktrees").as_path()) {
+        return String::new();
+    }
+    let locked = canon_wt.join("locked");
+    let Ok(meta) = std::fs::symlink_metadata(&locked) else {
+        return String::new();
+    };
+    if !meta.file_type().is_file() {
+        return String::new();
+    }
+    let Ok(file) = std::fs::File::open(&locked) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    if file.take(max_bytes).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
 
 pub fn dispatch(r: &mut Reader<'_>, w: &mut Writer) -> Result<(), BridgeError> {
     let version = r.read_u8()?;
@@ -446,18 +833,137 @@ fn repo_info_from(repo: &Repository) -> RepoInfo {
     }
 }
 
+fn strip_external_command_config(repo: &mut Repository) {
+    let mut cfg = repo.config_snapshot_mut();
+    let filter_ids: Vec<_> = cfg
+        .sections_and_ids_by_name("filter")
+        .into_iter()
+        .flatten()
+        .map(|(_, id)| id)
+        .collect();
+    for id in filter_ids {
+        cfg.remove_section_by_id(id);
+    }
+    let diff_ids: Vec<_> = cfg
+        .sections_and_ids_by_name("diff")
+        .into_iter()
+        .flatten()
+        .map(|(_, id)| id)
+        .collect();
+    for id in diff_ids {
+        if let Some(mut sec) = cfg.section_mut_by_id(id) {
+            let _ = sec.remove("command");
+            let _ = sec.remove("textconv");
+        }
+    }
+    let core_ids: Vec<_> = cfg
+        .sections_and_ids_by_name("core")
+        .into_iter()
+        .flatten()
+        .map(|(_, id)| id)
+        .collect();
+    for id in core_ids {
+        if let Some(mut sec) = cfg.section_mut_by_id(id) {
+            for key in ["fsmonitor", "sshCommand", "hooksPath", "pager", "editor"] {
+                let _ = sec.remove(key);
+            }
+        }
+    }
+    let _ = cfg.commit();
+}
+
+fn validate_worktree_containment(repo: &Repository) -> Result<(), BridgeError> {
+    let has_core_worktree = repo.config_snapshot().string("core.worktree").is_some();
+    if !has_core_worktree {
+        return Ok(());
+    }
+    let Some(wd) = repo.workdir() else {
+        return Ok(());
+    };
+    let Ok(canon_wd) = std::fs::canonicalize(wd) else {
+        return Err(BridgeError::unsupported(
+            "refusing core.worktree pointing to inaccessible directory",
+        ));
+    };
+    let Ok(canon_git) = std::fs::canonicalize(repo.git_dir()) else {
+        return Err(BridgeError::unsupported(
+            "refusing core.worktree for inaccessible git directory",
+        ));
+    };
+    if canon_git.file_name() == Some(OsStr::new(".git"))
+        && canon_git.parent() == Some(canon_wd.as_path())
+    {
+        return Ok(());
+    }
+    Err(BridgeError::unsupported(
+        "refusing untrusted core.worktree redirect outside repository",
+    ))
+}
+
+fn open_repo_path(path: &Path) -> Result<Repository, BridgeError> {
+    let opts = gix::open::Options::isolated().bail_if_untrusted(true);
+    let mut repo = gix::open_opts(path, opts).map_err(|e| {
+        BridgeError::not_repo(format!(
+            "failed to open repository '{}': {e}",
+            path.display()
+        ))
+    })?;
+    strip_external_command_config(&mut repo);
+    validate_worktree_containment(&repo)?;
+    Ok(repo)
+}
+
 fn open_repo(path: &str) -> Result<Repository, BridgeError> {
     if path.is_empty() {
         return Err(BridgeError::not_repo("repository path must not be empty"));
     }
-    gix::open_opts(path, gix::open::Options::isolated())
-        .map_err(|e| BridgeError::not_repo(format!("failed to open repository '{path}': {e}")))
+    open_repo_path(Path::new(path))
 }
 
 fn require_workdir(repo: &Repository) -> Result<&Path, BridgeError> {
+    validate_worktree_containment(repo)?;
     repo.workdir().ok_or_else(|| {
         BridgeError::unsupported("operation requires a working tree (bare repository)")
     })
+}
+
+fn is_dot_git_component(seg: &str) -> bool {
+    let stripped: String = seg
+        .chars()
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{00AD}'
+                    | '\u{034F}'
+                    | '\u{061C}'
+                    | '\u{115F}'
+                    | '\u{1160}'
+                    | '\u{17B4}'
+                    | '\u{17B5}'
+                    | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{3164}'
+                    | '\u{FE00}'..='\u{FE0F}'
+                    | '\u{FEFF}'
+                    | '\u{FFA0}'
+            )
+        })
+        .collect();
+    let before_stream = stripped.split(':').next().unwrap_or("");
+    let trimmed = before_stream.trim_end_matches(['.', ' ']);
+    if trimmed.eq_ignore_ascii_case(".git") {
+        return true;
+    }
+    if let Some((prefix, suffix)) = trimmed.split_once('~')
+        && prefix.eq_ignore_ascii_case("git")
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
 }
 
 fn validate_rel_path(raw: &str) -> Result<String, BridgeError> {
@@ -479,11 +985,23 @@ fn validate_rel_path(raw: &str) -> Result<String, BridgeError> {
         match comp {
             Component::Normal(seg) => {
                 let s = seg.to_string_lossy();
-                if s == ".git" {
+                if is_dot_git_component(&s) {
                     return Err(BridgeError::invalid_ref(format!(
                         "refusing to access .git metadata path: {raw}"
                     )));
                 }
+                gix::validate::path::component(
+                    s.as_bytes().as_bstr(),
+                    None,
+                    gix::validate::path::component::Options {
+                        protect_windows: true,
+                        protect_hfs: true,
+                        protect_ntfs: true,
+                    },
+                )
+                .map_err(|_| {
+                    BridgeError::invalid_ref(format!("invalid repository path component: {raw}"))
+                })?;
                 parts.push(s.into_owned());
             }
             Component::CurDir => {}
@@ -500,6 +1018,18 @@ fn validate_rel_path(raw: &str) -> Result<String, BridgeError> {
         )));
     }
     Ok(parts.join("/"))
+}
+
+fn check_object_size(repo: &Repository, id: gix::ObjectId) -> Result<u64, BridgeError> {
+    let hdr = repo
+        .find_header(id)
+        .map_err(|e| BridgeError::not_found(format!("object header not found: {e}")))?;
+    if hdr.size() > MAX_OBJECT_BYTES {
+        return Err(BridgeError::io(format!(
+            "git object exceeds maximum size ({MAX_OBJECT_BYTES} bytes)"
+        )));
+    }
+    Ok(hdr.size())
 }
 
 fn validate_worktree_intermediate_dirs(workdir: &Path, rel: &str) -> Result<PathBuf, BridgeError> {
@@ -541,6 +1071,7 @@ fn validate_worktree_intermediate_dirs(workdir: &Path, rel: &str) -> Result<Path
     Ok(workdir.join(rel))
 }
 
+#[cfg(not(unix))]
 fn read_symlink_target_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     let target = std::fs::read_link(path)?;
     #[cfg(unix)]
@@ -571,12 +1102,36 @@ fn op_discover(path: &str) -> Result<RepoInfo, BridgeError> {
     if path.is_empty() {
         return Err(BridgeError::not_repo("discover path must not be empty"));
     }
-    let (repo_path, _trust) = gix::discover::upwards(Path::new(path)).map_err(|e| {
+    let mut ceiling_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(env_ceil) = std::env::var_os("GIT_CEILING_DIRECTORIES") {
+        ceiling_dirs.extend(std::env::split_paths(&env_ceil));
+    }
+    for candidate in [
+        std::env::temp_dir(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/var/tmp"),
+    ] {
+        if let Ok(canon) = std::fs::canonicalize(&candidate) {
+            ceiling_dirs.push(canon);
+        }
+        ceiling_dirs.push(candidate);
+    }
+    let opts = gix::discover::upwards::Options {
+        trust: gix::discover::upwards::TrustPolicy::Required(gix::sec::Trust::Full),
+        ceiling_dirs,
+        match_ceiling_dir_or_error: false,
+        cross_fs: false,
+        ..Default::default()
+    };
+    let (repo_path, trust) = gix::discover::upwards_opts(Path::new(path), opts).map_err(|e| {
         BridgeError::not_repo(format!("no git repository found from '{path}': {e}"))
     })?;
-    let target = repo_path.as_ref();
-    let repo = gix::open_opts(target, gix::open::Options::isolated())
-        .map_err(|e| BridgeError::not_repo(format!("failed to open discovered repo: {e}")))?;
+    if trust != gix::sec::Trust::Full {
+        return Err(BridgeError::not_repo(format!(
+            "refusing untrusted repository discovered from '{path}'"
+        )));
+    }
+    let repo = open_repo_path(repo_path.as_ref())?;
     Ok(repo_info_from(&repo))
 }
 
@@ -675,6 +1230,11 @@ fn op_refs(git_dir: &str) -> Result<Vec<RefInfo>, BridgeError> {
         .map_err(|e| BridgeError::io(format!("failed to iterate references: {e}")))?;
     let mut out = Vec::new();
     for item in iter {
+        if out.len() >= MAX_REFS {
+            return Err(BridgeError::io(format!(
+                "repository ref count exceeds limit ({MAX_REFS})"
+            )));
+        }
         let mut r = item.map_err(|e| BridgeError::io(format!("invalid reference entry: {e}")))?;
         let full_name = bstr_to_string(r.name().as_bstr());
         let short_name = bstr_to_string(r.name().shorten());
@@ -736,6 +1296,11 @@ fn op_status(git_dir: &str) -> Result<Vec<StatusEntry>, BridgeError> {
         .map_err(|e| BridgeError::io(format!("failed to collect status: {e}")))?;
 
     for item in iter {
+        if map.len() >= MAX_STATUS_ENTRIES {
+            return Err(BridgeError::io(format!(
+                "status entry count exceeds limit ({MAX_STATUS_ENTRIES})"
+            )));
+        }
         let item = item.map_err(|e| BridgeError::io(format!("status entry error: {e}")))?;
         match item {
             gix::status::Item::TreeIndex(change) => {
@@ -845,336 +1410,6 @@ fn op_status(git_dir: &str) -> Result<Vec<StatusEntry>, BridgeError> {
     Ok(map.into_values().collect())
 }
 
-struct HunkCollector {
-    hunks: Vec<DiffHunk>,
-}
-
-impl ConsumeHunk for HunkCollector {
-    type Out = Vec<DiffHunk>;
-
-    fn consume_hunk(
-        &mut self,
-        header: HunkHeader,
-        lines: &[(DiffLineKind, &[u8])],
-    ) -> std::io::Result<()> {
-        let mut out_lines = Vec::with_capacity(lines.len());
-        for (kind, bytes) in lines {
-            let k = match kind {
-                DiffLineKind::Context => LINE_CONTEXT,
-                DiffLineKind::Add => LINE_ADDED,
-                DiffLineKind::Remove => LINE_REMOVED,
-            };
-            let text = String::from_utf8_lossy(bytes)
-                .trim_end_matches('\n')
-                .trim_end_matches('\r')
-                .to_owned();
-            out_lines.push(DiffLine {
-                kind: k,
-                content: text,
-            });
-        }
-        self.hunks.push(DiffHunk {
-            old_start: header.before_hunk_start,
-            old_lines: header.before_hunk_len,
-            new_start: header.after_hunk_start,
-            new_lines: header.after_hunk_len,
-            lines: out_lines,
-        });
-        Ok(())
-    }
-
-    fn finish(self) -> Self::Out {
-        self.hunks
-    }
-}
-
-fn is_binary_bytes(bytes: &[u8]) -> bool {
-    bytes.iter().take(8000).any(|&b| b == 0)
-}
-
-fn compute_diff_file(
-    old_path: String,
-    new_path: String,
-    status: u8,
-    old_bytes: &[u8],
-    new_bytes: &[u8],
-) -> DiffFile {
-    let is_binary = is_binary_bytes(old_bytes) || is_binary_bytes(new_bytes);
-    if is_binary || old_bytes == new_bytes {
-        return DiffFile {
-            old_path,
-            new_path,
-            status,
-            is_binary,
-            hunks: Vec::new(),
-        };
-    }
-    let input = InternedInput::new(old_bytes, new_bytes);
-    let diff = diff_with_slider_heuristics(Algorithm::Histogram, &input);
-    let collector = HunkCollector { hunks: Vec::new() };
-    let hunks = UnifiedDiff::new(&diff, &input, collector, ContextSize::symmetrical(3))
-        .consume()
-        .unwrap_or_default();
-    DiffFile {
-        old_path,
-        new_path,
-        status,
-        is_binary: false,
-        hunks,
-    }
-}
-
-fn read_blob_bytes(repo: &Repository, id: gix::ObjectId) -> Vec<u8> {
-    repo.find_blob(id)
-        .map(|b| b.data.clone())
-        .unwrap_or_default()
-}
-
-fn op_diff(
-    git_dir: &str,
-    scope_tag: u8,
-    old_ref: &str,
-    new_ref: &str,
-) -> Result<Vec<DiffFile>, BridgeError> {
-    let repo = open_repo(git_dir)?;
-    match scope_tag {
-        0 => {
-            let old_tree = if old_ref.is_empty() {
-                repo.empty_tree()
-            } else {
-                let id = resolve_rev_id(&repo, old_ref)?;
-                repo.find_object(id)
-                    .map_err(|e| BridgeError::not_found(format!("old ref object not found: {e}")))?
-                    .peel_to_tree()
-                    .map_err(|e| BridgeError::invalid_ref(format!("old ref is not a tree: {e}")))?
-            };
-            let new_tree = if new_ref.is_empty() {
-                repo.empty_tree()
-            } else {
-                let id = resolve_rev_id(&repo, new_ref)?;
-                repo.find_object(id)
-                    .map_err(|e| BridgeError::not_found(format!("new ref object not found: {e}")))?
-                    .peel_to_tree()
-                    .map_err(|e| BridgeError::invalid_ref(format!("new ref is not a tree: {e}")))?
-            };
-            let changes = repo
-                .diff_tree_to_tree(Some(&old_tree), Some(&new_tree), None)
-                .map_err(|e| BridgeError::io(format!("tree diff failed: {e}")))?;
-            let mut out = Vec::new();
-            for ch in changes {
-                match ch {
-                    TreeChange::Addition {
-                        location,
-                        entry_mode,
-                        id,
-                        ..
-                    } => {
-                        if entry_mode.is_tree() {
-                            continue;
-                        }
-                        let path = bstr_to_string(location.as_bstr());
-                        let new_b = read_blob_bytes(&repo, id);
-                        out.push(compute_diff_file(
-                            path.clone(),
-                            path,
-                            DIFF_ADDED,
-                            &[],
-                            &new_b,
-                        ));
-                    }
-                    TreeChange::Deletion {
-                        location,
-                        entry_mode,
-                        id,
-                        ..
-                    } => {
-                        if entry_mode.is_tree() {
-                            continue;
-                        }
-                        let path = bstr_to_string(location.as_bstr());
-                        let old_b = read_blob_bytes(&repo, id);
-                        out.push(compute_diff_file(
-                            path.clone(),
-                            path,
-                            DIFF_DELETED,
-                            &old_b,
-                            &[],
-                        ));
-                    }
-                    TreeChange::Modification {
-                        location,
-                        previous_entry_mode,
-                        previous_id,
-                        entry_mode,
-                        id,
-                    } => {
-                        if entry_mode.is_tree() && previous_entry_mode.is_tree() {
-                            continue;
-                        }
-                        let path = bstr_to_string(location.as_bstr());
-                        let st = if previous_entry_mode.kind() != entry_mode.kind() {
-                            DIFF_TYPE_CHANGED
-                        } else {
-                            DIFF_MODIFIED
-                        };
-                        let old_b = read_blob_bytes(&repo, previous_id);
-                        let new_b = read_blob_bytes(&repo, id);
-                        out.push(compute_diff_file(path.clone(), path, st, &old_b, &new_b));
-                    }
-                    TreeChange::Rewrite {
-                        source_location,
-                        source_id,
-                        location,
-                        id,
-                        ..
-                    } => {
-                        let old_b = read_blob_bytes(&repo, source_id);
-                        let new_b = read_blob_bytes(&repo, id);
-                        out.push(compute_diff_file(
-                            bstr_to_string(source_location.as_bstr()),
-                            bstr_to_string(location.as_bstr()),
-                            DIFF_RENAMED,
-                            &old_b,
-                            &new_b,
-                        ));
-                    }
-                }
-            }
-            out.sort_by(|a, b| a.new_path.cmp(&b.new_path));
-            Ok(out)
-        }
-        1 => {
-            let workdir = require_workdir(&repo)?;
-            let idx = match repo.open_index() {
-                Ok(i) => i,
-                Err(_) => return Ok(Vec::new()),
-            };
-            let status_entries = op_status(git_dir)?;
-            let mut out = Vec::new();
-            for st in status_entries {
-                if st.worktree_state == STATUS_UNCHANGED
-                    || st.worktree_state == STATUS_UNTRACKED
-                    || st.worktree_state == STATUS_IGNORED
-                {
-                    continue;
-                }
-                let old_bytes = idx
-                    .entry_by_path(st.path.as_bytes().as_bstr())
-                    .map(|e| read_blob_bytes(&repo, e.id))
-                    .unwrap_or_default();
-                let new_bytes = match validate_rel_path(&st.path)
-                    .and_then(|rel| validate_worktree_intermediate_dirs(workdir, &rel))
-                {
-                    Ok(disk_path) => match std::fs::symlink_metadata(&disk_path) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
-                            read_symlink_target_bytes(&disk_path).unwrap_or_default()
-                        }
-                        Ok(meta) if meta.is_file() => {
-                            std::fs::read(&disk_path).unwrap_or_default()
-                        }
-                        Ok(_) | Err(_) => Vec::new(),
-                    },
-                    Err(_) => Vec::new(),
-                };
-                let diff_status = match st.worktree_state {
-                    STATUS_DELETED => DIFF_DELETED,
-                    STATUS_TYPE_CHANGED => DIFF_TYPE_CHANGED,
-                    STATUS_RENAMED => DIFF_RENAMED,
-                    _ => DIFF_MODIFIED,
-                };
-                let old_p = if st.old_path.is_empty() {
-                    st.path.clone()
-                } else {
-                    st.old_path
-                };
-                out.push(compute_diff_file(
-                    old_p,
-                    st.path,
-                    diff_status,
-                    &old_bytes,
-                    &new_bytes,
-                ));
-            }
-            out.sort_by(|a, b| a.new_path.cmp(&b.new_path));
-            Ok(out)
-        }
-        2 => {
-            let _ = require_workdir(&repo)?;
-            let head_tree_id = repo
-                .head_tree_id()
-                .map(|id| id.detach())
-                .unwrap_or_else(|_| repo.empty_tree().id);
-            let head_idx = repo
-                .index_from_tree(&head_tree_id)
-                .map_err(|e| BridgeError::io(format!("failed to load HEAD tree index: {e}")))?;
-            let work_idx = match repo.open_index() {
-                Ok(i) => i,
-                Err(_) => return Ok(Vec::new()),
-            };
-            let mut head_map: BTreeMap<String, (IndexMode, gix::ObjectId)> = BTreeMap::new();
-            let hpb = head_idx.path_backing();
-            for entry in head_idx.entries() {
-                head_map.insert(bstr_to_string(entry.path_in(hpb)), (entry.mode, entry.id));
-            }
-            let mut work_map: BTreeMap<String, (IndexMode, gix::ObjectId)> = BTreeMap::new();
-            let wpb = work_idx.path_backing();
-            for entry in work_idx.entries() {
-                work_map.insert(bstr_to_string(entry.path_in(wpb)), (entry.mode, entry.id));
-            }
-            let mut out = Vec::new();
-            for (path, (new_mode, new_id)) in &work_map {
-                match head_map.get(path) {
-                    None => {
-                        let new_b = read_blob_bytes(&repo, *new_id);
-                        out.push(compute_diff_file(
-                            path.clone(),
-                            path.clone(),
-                            DIFF_ADDED,
-                            &[],
-                            &new_b,
-                        ));
-                    }
-                    Some((old_mode, old_id)) => {
-                        if old_mode != new_mode || old_id != new_id {
-                            let st = if old_mode != new_mode {
-                                DIFF_TYPE_CHANGED
-                            } else {
-                                DIFF_MODIFIED
-                            };
-                            let old_b = read_blob_bytes(&repo, *old_id);
-                            let new_b = read_blob_bytes(&repo, *new_id);
-                            out.push(compute_diff_file(
-                                path.clone(),
-                                path.clone(),
-                                st,
-                                &old_b,
-                                &new_b,
-                            ));
-                        }
-                    }
-                }
-            }
-            for (path, (_, old_id)) in &head_map {
-                if !work_map.contains_key(path) {
-                    let old_b = read_blob_bytes(&repo, *old_id);
-                    out.push(compute_diff_file(
-                        path.clone(),
-                        path.clone(),
-                        DIFF_DELETED,
-                        &old_b,
-                        &[],
-                    ));
-                }
-            }
-            out.sort_by(|a, b| a.new_path.cmp(&b.new_path));
-            Ok(out)
-        }
-        other => Err(BridgeError::unsupported(format!(
-            "unknown diff scope: {other}"
-        ))),
-    }
-}
-
 fn sig_to_info(sig: gix_actor::SignatureRef<'_>) -> SigInfo {
     let time = sig.time().unwrap_or_default();
     SigInfo {
@@ -1238,12 +1473,18 @@ fn op_log(
     }
     .all()
     .map_err(|e| BridgeError::io(format!("rev walk failed: {e}")))?;
+    let effective_max = if max_count == 0 {
+        MAX_LOG_ENTRIES
+    } else {
+        (max_count as usize).min(MAX_LOG_ENTRIES)
+    };
     let mut out = Vec::new();
     for info in walk {
-        if max_count > 0 && out.len() >= max_count as usize {
+        if out.len() >= effective_max {
             break;
         }
         let info = info.map_err(|e| BridgeError::io(format!("rev walk entry error: {e}")))?;
+        check_object_size(&repo, info.id)?;
         let commit = repo
             .find_commit(info.id)
             .map_err(|e| BridgeError::not_found(format!("commit not found: {e}")))?;
@@ -1255,6 +1496,7 @@ fn op_log(
 fn op_read_blob(git_dir: &str, spec: &str) -> Result<Vec<u8>, BridgeError> {
     let repo = open_repo(git_dir)?;
     let oid = resolve_rev_id(&repo, spec)?;
+    check_object_size(&repo, oid)?;
     let obj = repo
         .find_object(oid)
         .map_err(|e| BridgeError::not_found(format!("object not found for '{spec}': {e}")))?;
@@ -1271,6 +1513,7 @@ fn op_list_tree(git_dir: &str, spec: &str) -> Result<Vec<TreeEntry>, BridgeError
             .map_err(|e| BridgeError::not_found(format!("HEAD tree not available: {e}")))?
     } else {
         let oid = resolve_rev_id(&repo, spec)?;
+        check_object_size(&repo, oid)?;
         repo.find_object(oid)
             .map_err(|e| BridgeError::not_found(format!("object not found for '{spec}': {e}")))?
             .peel_to_tree()
@@ -1278,6 +1521,11 @@ fn op_list_tree(git_dir: &str, spec: &str) -> Result<Vec<TreeEntry>, BridgeError
     };
     let mut out = Vec::new();
     for entry in tree.iter() {
+        if out.len() >= MAX_TREE_ENTRIES {
+            return Err(BridgeError::io(format!(
+                "tree entry count exceeds limit ({MAX_TREE_ENTRIES})"
+            )));
+        }
         let entry = entry.map_err(|e| BridgeError::io(format!("tree entry error: {e}")))?;
         let name = bstr_to_string(entry.filename());
         let mode_val = entry.mode().value();
@@ -1303,6 +1551,7 @@ fn op_list_tree(git_dir: &str, spec: &str) -> Result<Vec<TreeEntry>, BridgeError
 fn op_read_commit(git_dir: &str, spec: &str) -> Result<CommitInfo, BridgeError> {
     let repo = open_repo(git_dir)?;
     let oid = resolve_rev_id(&repo, spec)?;
+    check_object_size(&repo, oid)?;
     let commit = repo
         .find_object(oid)
         .map_err(|e| BridgeError::not_found(format!("object not found for '{spec}': {e}")))?
@@ -1328,85 +1577,99 @@ fn write_index_file(_repo: &Repository, index: &mut gix_index::File) -> Result<(
         .map_err(|e| BridgeError::io(format!("failed to write index: {e}")))
 }
 
-fn upsert_index_entry(
-    index: &mut gix_index::File,
-    rel: &str,
-    stat: IndexStat,
-    oid: gix::ObjectId,
-    mode: IndexMode,
-) {
-    let bpath: &BStr = rel.as_bytes().as_bstr();
-    index.remove_entries(|_, path, _| path == bpath);
-    index.dangerously_push_entry(stat, oid, Flags::empty(), mode, bpath);
+fn dedup_rel_paths(paths: &[String]) -> Result<BTreeSet<String>, BridgeError> {
+    let mut unique = BTreeSet::new();
+    for raw in paths {
+        unique.insert(validate_rel_path(raw)?);
+    }
+    Ok(unique)
 }
 
 fn op_stage(git_dir: &str, paths: &[String]) -> Result<(), BridgeError> {
     let repo = open_repo(git_dir)?;
     let workdir = require_workdir(&repo)?;
+    let unique_paths = dedup_rel_paths(paths)?;
     let mut index = load_or_create_index(&repo)?;
-    for raw in paths {
-        let rel = validate_rel_path(raw)?;
-        let full = validate_worktree_intermediate_dirs(workdir, &rel)?;
-        match std::fs::symlink_metadata(&full) {
-            Ok(meta) => {
-                if meta.is_dir() {
-                    return Err(BridgeError::unsupported(format!(
-                        "staging directories directly is unsupported; specify files: {rel}"
+    let existing_paths: HashSet<Vec<u8>> = {
+        let pb = index.path_backing();
+        index
+            .entries()
+            .iter()
+            .map(|e| e.path_in(pb).to_vec())
+            .collect()
+    };
+
+    let mut total_staged: u64 = 0;
+    let mut to_remove: HashSet<Vec<u8>> = HashSet::with_capacity(unique_paths.len());
+    let mut to_insert: Vec<(String, IndexStat, gix::ObjectId, IndexMode)> = Vec::new();
+
+    for rel in unique_paths {
+        match read_worktree_entry(workdir, &rel, MAX_WORKTREE_FILE_BYTES)? {
+            WorktreeEntry::Directory => {
+                return Err(BridgeError::unsupported(format!(
+                    "staging directories directly is unsupported; specify files: {rel}"
+                )));
+            }
+            WorktreeEntry::Symlink(target_vec) => {
+                total_staged = total_staged.saturating_add(target_vec.len() as u64);
+                if total_staged > MAX_STAGE_TOTAL_BYTES {
+                    return Err(BridgeError::io(format!(
+                        "staged payload exceeds maximum size ({MAX_STAGE_TOTAL_BYTES} bytes)"
                     )));
                 }
-                let (oid, mode) = if meta.file_type().is_symlink() {
-                    let target_vec = read_symlink_target_bytes(&full).map_err(|e| {
-                        BridgeError::io(format!("failed to read symlink '{rel}': {e}"))
-                    })?;
-                    let id = repo
-                        .write_blob(&target_vec)
-                        .map_err(|e| BridgeError::io(format!("failed to write symlink blob: {e}")))?
-                        .detach();
-                    (id, IndexMode::SYMLINK)
-                } else {
-                    let bytes = std::fs::read(&full)
-                        .map_err(|e| BridgeError::io(format!("failed to read '{rel}': {e}")))?;
-                    let id = repo
-                        .write_blob(&bytes)
-                        .map_err(|e| BridgeError::io(format!("failed to write blob '{rel}': {e}")))?
-                        .detach();
-                    #[cfg(unix)]
-                    let is_exec = {
-                        use std::os::unix::fs::PermissionsExt;
-                        (meta.permissions().mode() & 0o111) != 0
-                    };
-                    #[cfg(not(unix))]
-                    let is_exec = false;
-                    let m = if is_exec {
-                        IndexMode::FILE_EXECUTABLE
-                    } else {
-                        IndexMode::FILE
-                    };
-                    (id, m)
-                };
-                let stat = gix_index::fs::Metadata::from_path_no_follow(&full)
+                let oid = repo
+                    .write_blob(&target_vec)
+                    .map_err(|e| BridgeError::io(format!("failed to write symlink blob: {e}")))?
+                    .detach();
+                let stat = gix_index::fs::Metadata::from_path_no_follow(&workdir.join(&rel))
                     .ok()
                     .and_then(|m| IndexStat::from_fs(&m).ok())
                     .unwrap_or_default();
-                upsert_index_entry(&mut index, &rel, stat, oid, mode);
+                to_remove.insert(rel.as_bytes().to_vec());
+                to_insert.push((rel, stat, oid, IndexMode::SYMLINK));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let bpath: &BStr = rel.as_bytes().as_bstr();
-                let existed = {
-                    let pb = index.path_backing();
-                    index.entries().iter().any(|e| e.path_in(pb) == bpath)
+            WorktreeEntry::RegularFile { bytes, meta, stat } => {
+                total_staged = total_staged.saturating_add(bytes.len() as u64);
+                if total_staged > MAX_STAGE_TOTAL_BYTES {
+                    return Err(BridgeError::io(format!(
+                        "staged payload exceeds maximum size ({MAX_STAGE_TOTAL_BYTES} bytes)"
+                    )));
+                }
+                let oid = repo
+                    .write_blob(&bytes)
+                    .map_err(|e| BridgeError::io(format!("failed to write blob '{rel}': {e}")))?
+                    .detach();
+                #[cfg(unix)]
+                let is_exec = {
+                    use std::os::unix::fs::PermissionsExt;
+                    (meta.permissions().mode() & 0o111) != 0
                 };
-                if !existed {
+                #[cfg(not(unix))]
+                let is_exec = false;
+                let mode = if is_exec {
+                    IndexMode::FILE_EXECUTABLE
+                } else {
+                    IndexMode::FILE
+                };
+                to_remove.insert(rel.as_bytes().to_vec());
+                to_insert.push((rel, stat, oid, mode));
+            }
+            WorktreeEntry::NotFound => {
+                if !existing_paths.contains(rel.as_bytes()) {
                     return Err(BridgeError::not_found(format!(
                         "path not found on disk or in index: {rel}"
                     )));
                 }
-                index.remove_entries(|_, path, _| path == bpath);
-            }
-            Err(e) => {
-                return Err(BridgeError::io(format!("failed to stat '{rel}': {e}")));
+                to_remove.insert(rel.as_bytes().to_vec());
             }
         }
+    }
+
+    if !to_remove.is_empty() {
+        index.remove_entries(|_, path, _| to_remove.contains(path.as_bytes()));
+    }
+    for (rel, stat, oid, mode) in to_insert {
+        index.dangerously_push_entry(stat, oid, Flags::empty(), mode, rel.as_bytes().as_bstr());
     }
     write_index_file(&repo, &mut index)
 }
@@ -1414,28 +1677,33 @@ fn op_stage(git_dir: &str, paths: &[String]) -> Result<(), BridgeError> {
 fn op_unstage(git_dir: &str, paths: &[String]) -> Result<(), BridgeError> {
     let repo = open_repo(git_dir)?;
     let _ = require_workdir(&repo)?;
+    let unique_paths = dedup_rel_paths(paths)?;
     let mut index = load_or_create_index(&repo)?;
     let head_tree = repo.head_tree().ok();
-    for raw in paths {
-        let rel = validate_rel_path(raw)?;
-        let bpath: &BStr = rel.as_bytes().as_bstr();
-        index.remove_entries(|_, path, _| path == bpath);
-        if let Some(tree) = &head_tree
-            && let Ok(Some(entry)) = tree.lookup_entry_by_path(Path::new(&rel))
-        {
-            let mode = match entry.mode().kind() {
-                gix_object::tree::EntryKind::BlobExecutable => IndexMode::FILE_EXECUTABLE,
-                gix_object::tree::EntryKind::Link => IndexMode::SYMLINK,
-                gix_object::tree::EntryKind::Commit => IndexMode::COMMIT,
-                _ => IndexMode::FILE,
-            };
-            index.dangerously_push_entry(
-                IndexStat::default(),
-                entry.id().detach(),
-                Flags::empty(),
-                mode,
-                bpath,
-            );
+    let to_remove: HashSet<Vec<u8>> = unique_paths
+        .iter()
+        .map(|rel| rel.as_bytes().to_vec())
+        .collect();
+    if !to_remove.is_empty() {
+        index.remove_entries(|_, path, _| to_remove.contains(path.as_bytes()));
+    }
+    if let Some(tree) = &head_tree {
+        for rel in &unique_paths {
+            if let Ok(Some(entry)) = tree.lookup_entry_by_path(Path::new(rel)) {
+                let mode = match entry.mode().kind() {
+                    gix_object::tree::EntryKind::BlobExecutable => IndexMode::FILE_EXECUTABLE,
+                    gix_object::tree::EntryKind::Link => IndexMode::SYMLINK,
+                    gix_object::tree::EntryKind::Commit => IndexMode::COMMIT,
+                    _ => IndexMode::FILE,
+                };
+                index.dangerously_push_entry(
+                    IndexStat::default(),
+                    entry.id().detach(),
+                    Flags::empty(),
+                    mode,
+                    rel.as_bytes().as_bstr(),
+                );
+            }
         }
     }
     write_index_file(&repo, &mut index)
@@ -1571,23 +1839,28 @@ fn op_worktrees(git_dir: &str) -> Result<Vec<WorktreeInfo>, BridgeError> {
         .worktrees()
         .map_err(|e| BridgeError::io(format!("failed to list linked worktrees: {e}")))?;
     for proxy in proxies {
+        if out.len() >= MAX_WORKTREES {
+            return Err(BridgeError::io(format!(
+                "worktree count exceeds limit ({MAX_WORKTREES})"
+            )));
+        }
         let name = proxy.id().map(bstr_to_string).unwrap_or_default();
         let wt_git_dir = path_to_string(proxy.git_dir());
         let wt_work_dir = proxy.base().map(|p| path_to_string(&p)).unwrap_or_default();
         let is_locked = proxy.is_locked();
-        let lock_reason = proxy
-            .lock_reason()
-            .map(|b| bstr_to_string(b.as_bstr()))
-            .unwrap_or_default();
+        let lock_reason = if is_locked {
+            read_worktree_lock_reason(main.git_dir(), proxy.git_dir(), MAX_LOCK_REASON_BYTES)
+        } else {
+            String::new()
+        };
         let is_prunable = proxy.is_prunable();
-        let (head_oid, head_ref) =
-            match gix::open_opts(proxy.git_dir(), gix::open::Options::isolated()) {
-                Ok(wt_repo) => match head_info_of(&wt_repo) {
-                    Ok(h) => (h.oid, h.ref_name),
-                    Err(_) => (String::new(), String::new()),
-                },
+        let (head_oid, head_ref) = match open_repo_path(proxy.git_dir()) {
+            Ok(wt_repo) => match head_info_of(&wt_repo) {
+                Ok(h) => (h.oid, h.ref_name),
                 Err(_) => (String::new(), String::new()),
-            };
+            },
+            Err(_) => (String::new(), String::new()),
+        };
         out.push(WorktreeInfo {
             name,
             git_dir: wt_git_dir,

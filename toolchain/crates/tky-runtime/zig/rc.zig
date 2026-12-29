@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const abi = @import("abi.zig");
-const is_wasm = builtin.target.cpu.arch.isWasm();
+pub const is_wasm = builtin.target.cpu.arch.isWasm();
 const sys = if (is_wasm) @import("libc_wasm32.zig") else std.c;
 const fiber = if (is_wasm) @import("fiber_wasm32.zig") else @import("fiber.zig");
 const wasi = if (is_wasm) @import("wasi.zig") else struct {};
@@ -35,8 +35,61 @@ const TkyFreeNode = extern struct {
 
 const TkySlabChunk = extern struct {
     next: ?*TkySlabChunk,
-    _pad: [8]u8 = @splat(0),
+    _pad: [16 - @sizeOf(?*TkySlabChunk)]u8 = @splat(0),
 };
+
+comptime {
+    std.debug.assert(@sizeOf(TkySlabChunk) == 16);
+}
+
+pub fn WorkStack(comptime T: type, comptime inline_cap: usize) type {
+    return struct {
+        inline_buf: [inline_cap]T = undefined,
+        heap: ?[*]T = null,
+        len: usize = 0,
+        cap: usize = inline_cap,
+
+        const Self = @This();
+
+        pub fn push(self: *Self, item: T) void {
+            if (self.len == self.cap) {
+                const new_cap = std.math.mul(usize, self.cap, 2) catch tky_oom_abort("WorkStack");
+                const new_bytes = std.math.mul(usize, new_cap, @sizeOf(T)) catch tky_oom_abort("WorkStack");
+                if (self.heap) |h| {
+                    const nh = sys.realloc(@ptrCast(h), new_bytes) orelse tky_oom_abort("WorkStack");
+                    self.heap = @ptrCast(@alignCast(nh));
+                } else {
+                    const nh = sys.malloc(new_bytes) orelse tky_oom_abort("WorkStack");
+                    const ptr: [*]T = @ptrCast(@alignCast(nh));
+                    @memcpy(ptr[0..self.len], self.inline_buf[0..self.len]);
+                    self.heap = ptr;
+                }
+                self.cap = new_cap;
+            }
+            if (self.heap) |h| {
+                h[self.len] = item;
+            } else {
+                self.inline_buf[self.len] = item;
+            }
+            self.len += 1;
+        }
+
+        pub fn pop(self: *Self) ?T {
+            if (self.len == 0) return null;
+            self.len -= 1;
+            return if (self.heap) |h| h[self.len] else self.inline_buf[self.len];
+        }
+
+        pub fn deinit(self: *Self) void {
+            if (self.heap) |h| {
+                sys.free(@ptrCast(h));
+                self.heap = null;
+            }
+            self.len = 0;
+            self.cap = inline_cap;
+        }
+    };
+}
 
 pub const TkyTlsState = struct {
     freelists: [TKY_POOL_CLASSES]?*TkyFreeNode = @splat(null),
@@ -111,10 +164,7 @@ noinline fn tky_tls_store_raw(tls: ?*TkyTlsState) void {
             :
             : .{ .memory = true });
         native_tls.tky_tl_state = @ptrFromInt(raw);
-        asm volatile (""
-            :
-            :
-            : .{ .memory = true });
+        asm volatile ("" ::: .{ .memory = true });
     }
 }
 
@@ -556,40 +606,74 @@ pub fn isUnique(v: abi.TkyVal) bool {
     return false;
 }
 
+inline fn releaseChildIntoWorklist(v: abi.TkyVal, work: *WorkStack(*abi.TkyObjHeader, 64)) void {
+    if (v.tag != abi.TKY_TAG_OBJ) return;
+    const child = v.payload.obj orelse return;
+    const csh = abi.objMeta(child).shared;
+    if (csh == abi.SHARED_LOCAL) {
+        const next_rc = child.rc - 1;
+        child.rc = next_rc;
+        if (next_rc == 0) work.push(child);
+    } else if (comptime !is_wasm) {
+        if (csh == abi.SHARED_ATOMIC) {
+            if (@atomicRmw(u64, &child.rc, .Sub, 1, .acq_rel) == 1) work.push(child);
+        }
+    }
+}
+
 pub export fn tky_obj_drop_slow(obj: ?*abi.TkyObjHeader) callconv(.c) void {
-    var cur_opt = obj;
+    const first = obj orelse return;
+    var work: WorkStack(*abi.TkyObjHeader, 64) = .{};
+    defer work.deinit();
+    var cur_opt: ?*abi.TkyObjHeader = first;
     var tls: ?*TkyTlsState = null;
     while (cur_opt) |cur| {
-        var tail_next: ?*abi.TkyObjHeader = null;
         if (cur.drop_fn == @as(abi.DropFn, &tky_box_drop)) {
             const b: *abi.TkyBox = @ptrCast(@alignCast(cur));
             const fields = b.fieldsPtr();
-            for (0..b.len) |i| {
-                const fv = fields[i];
-                if (fv.tag == abi.TKY_TAG_OBJ) {
-                    const child = fv.payload.obj orelse continue;
-                    const csh = abi.objMeta(child).shared;
-                    if (csh == abi.SHARED_LOCAL) {
-                        const next_rc = child.rc - 1;
-                        child.rc = next_rc;
-                        if (next_rc == 0) {
-                            if (tail_next) |tn| {
-                                tky_obj_drop_slow(tn);
-                            }
-                            tail_next = child;
-                        }
-                    } else if (comptime !is_wasm) {
-                        if (csh == abi.SHARED_ATOMIC) {
-                            if (@atomicRmw(u64, &child.rc, .Sub, 1, .acq_rel) == 1) {
-                                if (tail_next) |tn| {
-                                    tky_obj_drop_slow(tn);
-                                }
-                                tail_next = child;
-                            }
-                        }
+            for (0..b.len) |i| releaseChildIntoWorklist(fields[i], &work);
+        } else if (cur.drop_fn == @as(abi.DropFn, &closureDrop)) {
+            const c: *abi.TkyClosure = @ptrCast(@alignCast(cur));
+            const captures = c.capturesPtr();
+            for (0..c.ncaptures) |i| releaseChildIntoWorklist(captures[i], &work);
+        } else if (cur.drop_fn == @as(abi.DropFn, &layerDrop)) {
+            const l: *abi.TkyLayer = @ptrCast(@alignCast(cur));
+            const entries = l.entriesPtr();
+            for (0..l.count) |i| {
+                releaseChildIntoWorklist(entries[i].vtable, &work);
+                releaseChildIntoWorklist(entries[i].build_fn, &work);
+                releaseChildIntoWorklist(entries[i].release_fn, &work);
+                releaseChildIntoWorklist(entries[i].make_fn, &work);
+            }
+        } else if ((cur.kind == abi.TKY_OBJ_ARRAY or cur.kind == abi.TKY_OBJ_MUT_ARRAY) and
+            cur.tag == abi.TKY_ARRAY_LAYOUT_VAL and
+            cur.drop_fn == @as(abi.DropFn, &collections.vecDrop))
+        {
+            const v: *abi.TkyVec = @ptrCast(@alignCast(cur));
+            if (v.data) |data| {
+                for (0..v.len) |i| releaseChildIntoWorklist(data[i], &work);
+                sys.free(@ptrCast(data));
+                v.data = null;
+            }
+            v.len = 0;
+            v.cap = 0;
+        } else if (cur.kind == abi.TKY_OBJ_IMAP or cur.kind == abi.TKY_OBJ_SET or
+            cur.kind == abi.TKY_OBJ_MUT_MAP or cur.kind == abi.TKY_OBJ_MUT_SET)
+        {
+            const m: *abi.TkyMap = @ptrCast(@alignCast(cur));
+            if (m.slots) |slots| {
+                for (0..m.cap) |i| {
+                    if (slots[i].state == 1) {
+                        releaseChildIntoWorklist(slots[i].key, &work);
+                        releaseChildIntoWorklist(slots[i].val, &work);
                     }
                 }
+                sys.free(@ptrCast(slots));
+                m.slots = null;
             }
+            m.len = 0;
+            m.used = 0;
+            m.cap = 0;
         } else if (cur.drop_fn) |dfn| {
             dfn(cur);
         }
@@ -613,7 +697,7 @@ pub export fn tky_obj_drop_slow(obj: ?*abi.TkyObjHeader) callconv(.c) void {
         }
 
         poolFreeBase(t, base, pc, from_slab);
-        cur_opt = tail_next;
+        cur_opt = work.pop();
     }
 }
 
@@ -708,86 +792,97 @@ pub export fn tky_promote_shared_val(v: abi.TkyVal) callconv(.c) void {
     }
 }
 
+inline fn pushPromoteVal(v: abi.TkyVal, work: *WorkStack(*abi.TkyObjHeader, 64)) void {
+    if (v.tag == abi.TKY_TAG_OBJ) {
+        if (v.payload.obj) |child| {
+            if (abi.objMeta(child).shared == abi.SHARED_LOCAL) work.push(child);
+        }
+    }
+}
+
 pub export fn tky_promote_shared_obj(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     if (comptime is_wasm) return;
-    const o = obj orelse return;
-    const meta = abi.objMeta(o);
-    if (meta.shared != abi.SHARED_LOCAL) return;
+    const first = obj orelse return;
+    if (abi.objMeta(first).shared != abi.SHARED_LOCAL) return;
 
-    const cur_rc = o.rc;
-    meta.shared = abi.SHARED_ATOMIC;
-    @atomicStore(u64, &o.rc, cur_rc, .monotonic);
+    var work: WorkStack(*abi.TkyObjHeader, 64) = .{};
+    defer work.deinit();
+    work.push(first);
 
-    switch (o.kind) {
-        abi.TKY_OBJ_RECORD,
-        abi.TKY_OBJ_ADT,
-        abi.TKY_OBJ_TUPLE,
-        abi.TKY_OBJ_ERROR,
-        => {
-            const b: *abi.TkyBox = @ptrCast(@alignCast(o));
-            const fields = b.fieldsPtr();
-            for (0..b.len) |i| {
-                tky_promote_shared_val(fields[i]);
-            }
-        },
-        abi.TKY_OBJ_CLOSURE => {
-            const c: *abi.TkyClosure = @ptrCast(@alignCast(o));
-            const captures = c.capturesPtr();
-            for (0..c.ncaptures) |i| {
-                tky_promote_shared_val(captures[i]);
-            }
-        },
-        abi.TKY_OBJ_LAYER => {
-            const l: *abi.TkyLayer = @ptrCast(@alignCast(o));
-            const entries = l.entriesPtr();
-            for (0..l.count) |i| {
-                tky_promote_shared_val(entries[i].vtable);
-                tky_promote_shared_val(entries[i].build_fn);
-                tky_promote_shared_val(entries[i].release_fn);
-                tky_promote_shared_val(entries[i].make_fn);
-            }
-        },
-        abi.TKY_OBJ_ARRAY, abi.TKY_OBJ_MUT_ARRAY => {
-            const v: *abi.TkyVec = @ptrCast(@alignCast(o));
-            if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL) {
-                if (v.data) |data| {
-                    for (0..v.len) |i| {
-                        tky_promote_shared_val(data[i]);
-                    }
+    while (work.pop()) |o| {
+        const meta = abi.objMeta(o);
+        if (meta.shared != abi.SHARED_LOCAL) continue;
+
+        const cur_rc = o.rc;
+        meta.shared = abi.SHARED_ATOMIC;
+        @atomicStore(u64, &o.rc, cur_rc, .monotonic);
+
+        switch (o.kind) {
+            abi.TKY_OBJ_RECORD,
+            abi.TKY_OBJ_ADT,
+            abi.TKY_OBJ_TUPLE,
+            abi.TKY_OBJ_ERROR,
+            => {
+                const b: *abi.TkyBox = @ptrCast(@alignCast(o));
+                const fields = b.fieldsPtr();
+                for (0..b.len) |i| pushPromoteVal(fields[i], &work);
+            },
+            abi.TKY_OBJ_CLOSURE => {
+                const c: *abi.TkyClosure = @ptrCast(@alignCast(o));
+                const captures = c.capturesPtr();
+                for (0..c.ncaptures) |i| pushPromoteVal(captures[i], &work);
+            },
+            abi.TKY_OBJ_LAYER => {
+                const l: *abi.TkyLayer = @ptrCast(@alignCast(o));
+                const entries = l.entriesPtr();
+                for (0..l.count) |i| {
+                    pushPromoteVal(entries[i].vtable, &work);
+                    pushPromoteVal(entries[i].build_fn, &work);
+                    pushPromoteVal(entries[i].release_fn, &work);
+                    pushPromoteVal(entries[i].make_fn, &work);
                 }
-            } else if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_AOS) {
-                if (abi.vecAosDesc(&v.hdr)) |desc| {
-                    if (abi.aosDescHasRc(desc)) {
-                        if (desc.promote_elem) |prom| {
-                            if (v.data) |data| {
-                                const base: [*]u8 = @ptrCast(data);
-                                for (0..v.len) |i| {
-                                    prom(base + i * desc.elem_size);
+            },
+            abi.TKY_OBJ_ARRAY, abi.TKY_OBJ_MUT_ARRAY => {
+                const v: *abi.TkyVec = @ptrCast(@alignCast(o));
+                if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL) {
+                    if (v.data) |data| {
+                        for (0..v.len) |i| pushPromoteVal(data[i], &work);
+                    }
+                } else if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_AOS) {
+                    if (abi.vecAosDesc(&v.hdr)) |desc| {
+                        if (abi.aosDescHasRc(desc)) {
+                            if (desc.promote_elem) |prom| {
+                                if (v.data) |data| {
+                                    const base: [*]u8 = @ptrCast(data);
+                                    for (0..v.len) |i| {
+                                        prom(base + i * desc.elem_size);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-        },
-        abi.TKY_OBJ_IMAP,
-        abi.TKY_OBJ_SET,
-        abi.TKY_OBJ_MUT_MAP,
-        abi.TKY_OBJ_MUT_SET,
-        => {
-            const m: *abi.TkyMap = @ptrCast(@alignCast(o));
-            if (m.slots) |slots| {
-                for (0..m.cap) |i| {
-                    if (slots[i].state == 1) {
-                        tky_promote_shared_val(slots[i].key);
-                        tky_promote_shared_val(slots[i].val);
+            },
+            abi.TKY_OBJ_IMAP,
+            abi.TKY_OBJ_SET,
+            abi.TKY_OBJ_MUT_MAP,
+            abi.TKY_OBJ_MUT_SET,
+            => {
+                const m: *abi.TkyMap = @ptrCast(@alignCast(o));
+                if (m.slots) |slots| {
+                    for (0..m.cap) |i| {
+                        if (slots[i].state == 1) {
+                            pushPromoteVal(slots[i].key, &work);
+                            pushPromoteVal(slots[i].val, &work);
+                        }
                     }
                 }
-            }
-        },
-        abi.TKY_OBJ_DEFERRED => fiber.promoteDeferred(o),
-        abi.TKY_OBJ_QUEUE => fiber.promoteQueue(o),
-        else => {},
+            },
+            abi.TKY_OBJ_REF => {},
+            abi.TKY_OBJ_DEFERRED => fiber.promoteDeferred(o),
+            abi.TKY_OBJ_QUEUE => fiber.promoteQueue(o),
+            else => {},
+        }
     }
 }
 
@@ -821,6 +916,11 @@ pub export fn tky_parse_trap(kind: ?[*:0]const u8, raw: ?[*]const u8, len: usize
     sys.abort();
 }
 
+pub export fn tky_crypto_unsupported_trap(op: i64) callconv(.c) void {
+    stderrPrint("tky_rt: unsupported crypto operation (op={d})\n", .{op});
+    sys.abort();
+}
+
 pub fn xmalloc(size: usize, context: [*:0]const u8) *anyopaque {
     return sys.malloc(if (size == 0) 1 else size) orelse tky_oom_abort(context);
 }
@@ -839,566 +939,6 @@ pub fn xreallocArray(ptr: ?*anyopaque, count: usize, elem_size: usize, context: 
     }
     const bytes = count * elem_size;
     return sys.realloc(ptr, if (bytes == 0) 1 else bytes) orelse tky_oom_abort(context);
-}
-
-// ============================================================================
-// 2. Direct String / IO Error Helpers, Box, Immortal ADT Singletons, Equality,
-//    Hashing, List, Closure, Layer, Evidence Passing, Atomic Ref
-// ============================================================================
-
-pub fn makeStr(bytes: []const u8) abi.TkyVal {
-    if (bytes.len > std.math.maxInt(usize) - @sizeOf(abi.TkyString) - 1) {
-        tky_oom_abort("makeStr");
-    }
-    const obj = allocObjUninit(@sizeOf(abi.TkyString) + bytes.len + 1, abi.TKY_OBJ_STRING, 0, null);
-    const s: *abi.TkyString = @ptrCast(@alignCast(obj));
-    s.len = bytes.len;
-    const dst = s.dataPtr();
-    if (bytes.len > 0) {
-        @memcpy(dst[0..bytes.len], bytes);
-    }
-    dst[bytes.len] = 0;
-    return abi.tkyObj(&s.hdr);
-}
-
-pub fn makeIoError(msg: []const u8, out: *abi.TkyOutcome) c_int {
-    const s = makeStr(msg);
-    out.value = tky_box_new(abi.TKY_OBJ_ERROR, abi.BUILTIN_IO_ERROR_TAG, 1, @ptrCast(&s));
-    release(s);
-    return abi.TKY_DONE_ERR;
-}
-
-pub fn fnv1a(bytes: []const u8) u32 {
-    var h: u32 = 2166136261;
-    for (bytes) |byte| {
-        h ^= byte;
-        h *%= 16777619;
-    }
-    return h;
-}
-
-pub export fn tky_box_drop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
-    const o = obj orelse return;
-    const b: *abi.TkyBox = @ptrCast(@alignCast(o));
-    const fields = b.fieldsPtr();
-    for (0..b.len) |i| {
-        release(fields[i]);
-    }
-}
-
-const TkyImmortalAdtUnit = extern struct {
-    meta: abi.TkyObjMeta,
-    hdr: abi.TkyObjHeader,
-    len: u32,
-    _pad: u32,
-};
-
-comptime {
-    std.debug.assert(@offsetOf(TkyImmortalAdtUnit, "hdr") == @sizeOf(abi.TkyObjMeta));
-    std.debug.assert(@offsetOf(TkyImmortalAdtUnit, "len") - @offsetOf(TkyImmortalAdtUnit, "hdr") == @offsetOf(abi.TkyBox, "len"));
-}
-
-var k_adt_unit_singletons: [abi.ADT_UNIT_SINGLETON_COUNT]TkyImmortalAdtUnit = blk: {
-    @setEvalBranchQuota(10000);
-    var arr: [abi.ADT_UNIT_SINGLETON_COUNT]TkyImmortalAdtUnit = undefined;
-    for (&arr, 0..) |*entry, i| {
-        entry.* = .{
-            .meta = .{
-                .shared = abi.SHARED_IMMORTAL,
-                .pool_class = 0,
-                .base_offset = @intCast(@sizeOf(abi.TkyObjMeta)),
-                ._meta_pad = 0,
-                ._meta_pad2 = 0,
-            },
-            .hdr = .{
-                .rc = @as(u64, 1) << 60,
-                .kind = abi.TKY_OBJ_ADT,
-                .tag = @intCast(i),
-                .drop_fn = null,
-            },
-            .len = 0,
-            ._pad = 0,
-        };
-    }
-    break :blk arr;
-};
-
-pub export fn tky_adt_unit_obj(tag: u32) callconv(.c) *abi.TkyObjHeader {
-    if (tag < abi.ADT_UNIT_SINGLETON_COUNT) {
-        return &k_adt_unit_singletons[tag].hdr;
-    }
-    return tky_box_new_obj(abi.TKY_OBJ_ADT, tag, 0, null);
-}
-
-pub export fn tky_option_none() callconv(.c) abi.TkyVal {
-    return abi.tkyObj(tky_adt_unit_obj(0));
-}
-
-pub export fn tky_option_some(val: abi.TkyVal) callconv(.c) abi.TkyVal {
-    return tky_box_new(abi.TKY_OBJ_ADT, 1, 1, @ptrCast(&val));
-}
-
-pub export fn tky_box_new_obj(
-    kind: u32,
-    tag: u32,
-    nfields: u32,
-    fields: ?[*]const abi.TkyVal,
-) callconv(.c) *abi.TkyObjHeader {
-    const obj = allocObjUninit(@sizeOf(abi.TkyBox) + @sizeOf(abi.TkyVal) * nfields, kind, tag, tky_box_drop);
-    const b: *abi.TkyBox = @ptrCast(@alignCast(obj));
-    b.len = nfields;
-    if (nfields > 0) {
-        const src = fields.?;
-        const dst = b.fieldsPtr();
-        for (0..nfields) |i| {
-            dst[i] = retain(src[i]);
-        }
-    }
-    return &b.hdr;
-}
-
-pub export fn tky_box_new_move_obj(
-    kind: u32,
-    tag: u32,
-    nfields: u32,
-    fields: ?[*]const abi.TkyVal,
-) callconv(.c) *abi.TkyObjHeader {
-    const obj = allocObjUninit(@sizeOf(abi.TkyBox) + @sizeOf(abi.TkyVal) * nfields, kind, tag, tky_box_drop);
-    const b: *abi.TkyBox = @ptrCast(@alignCast(obj));
-    b.len = nfields;
-    if (nfields > 0) {
-        const src = fields.?;
-        const dst = b.fieldsPtr();
-        @memcpy(dst[0..nfields], src[0..nfields]);
-    }
-    return &b.hdr;
-}
-
-pub export fn tky_box_new(
-    kind: u32,
-    tag: u32,
-    nfields: u32,
-    fields: ?[*]const abi.TkyVal,
-) callconv(.c) abi.TkyVal {
-    return abi.tkyObj(tky_box_new_obj(kind, tag, nfields, fields));
-}
-
-pub export fn tky_box_tag(v: abi.TkyVal) callconv(.c) u32 {
-    if (v.tag == abi.TKY_TAG_OBJ) {
-        if (v.payload.obj) |o| return o.tag;
-    }
-    return 0;
-}
-
-pub export fn tky_box_len(v: abi.TkyVal) callconv(.c) u32 {
-    if (v.tag == abi.TKY_TAG_OBJ) {
-        if (v.payload.obj) |o| {
-            const b: *const abi.TkyBox = @ptrCast(@alignCast(o));
-            return b.len;
-        }
-    }
-    return 0;
-}
-
-pub export fn tky_box_get(v: abi.TkyVal, idx: u32) callconv(.c) abi.TkyVal {
-    if (v.tag == abi.TKY_TAG_OBJ) {
-        if (v.payload.obj) |o| {
-            const b: *const abi.TkyBox = @ptrCast(@alignCast(o));
-            if (idx < b.len) {
-                return retain(b.fieldsConstPtr()[idx]);
-            }
-        }
-    }
-    return abi.tkyUnit();
-}
-
-noinline fn valEqArraySlow(oa: *const abi.TkyObjHeader, ob: *const abi.TkyObjHeader) bool {
-    const va: *const abi.TkyVec = @ptrCast(@alignCast(oa));
-    const vb: *const abi.TkyVec = @ptrCast(@alignCast(ob));
-    if (va.len != vb.len) return false;
-    if (va.len == 0) return true;
-    if (oa.tag == ob.tag) {
-        if (oa.tag == abi.TKY_ARRAY_LAYOUT_F64) {
-            const da: [*]const f64 = @ptrCast(@alignCast(va.data orelse return false));
-            const db: [*]const f64 = @ptrCast(@alignCast(vb.data orelse return false));
-            for (0..va.len) |i| {
-                if (!(da[i] == db[i])) return false;
-            }
-            return true;
-        }
-        if (oa.tag == abi.TKY_ARRAY_LAYOUT_F32) {
-            const da: [*]const f32 = @ptrCast(@alignCast(va.data orelse return false));
-            const db: [*]const f32 = @ptrCast(@alignCast(vb.data orelse return false));
-            for (0..va.len) |i| {
-                if (!(da[i] == db[i])) return false;
-            }
-            return true;
-        }
-        if (oa.tag == abi.TKY_ARRAY_LAYOUT_AOS) {
-            const desc_a = abi.vecAosDesc(oa);
-            const desc_b = abi.vecAosDesc(ob);
-            const da_raw: [*]const u8 = @ptrCast(va.data orelse return false);
-            const db_raw: [*]const u8 = @ptrCast(vb.data orelse return false);
-            if (abi.aosDescMatches(desc_a, desc_b)) {
-                const desc = desc_a.?;
-                const elem_sz: usize = desc.elem_size;
-                if (desc.eq_elem) |eq_fn| {
-                    for (0..va.len) |i| {
-                        if (eq_fn(da_raw + i * elem_sz, db_raw + i * elem_sz) == 0) return false;
-                    }
-                    return true;
-                }
-            }
-            for (0..va.len) |i| {
-                const ea = collections.vecReadVal(va, i);
-                const eb = collections.vecReadVal(vb, i);
-                const eq = tky_val_eq(ea, eb);
-                release(ea);
-                release(eb);
-                if (!eq) return false;
-            }
-            return true;
-        }
-        if (oa.tag != abi.TKY_ARRAY_LAYOUT_VAL) {
-            if (oa == ob) return true;
-            const elem_sz = collections.vecElemSize(oa.tag);
-            const da: [*]const u8 = @ptrCast(va.data orelse return false);
-            const db: [*]const u8 = @ptrCast(vb.data orelse return false);
-            return std.mem.eql(u8, da[0 .. va.len * elem_sz], db[0 .. vb.len * elem_sz]);
-        }
-        const da = va.data orelse return false;
-        const db = vb.data orelse return false;
-        for (0..va.len) |i| {
-            if (!tky_val_eq(da[i], db[i])) return false;
-        }
-        return true;
-    }
-    if (va.data == null or vb.data == null) return false;
-    const a_aos = oa.tag == abi.TKY_ARRAY_LAYOUT_AOS;
-    const b_aos = ob.tag == abi.TKY_ARRAY_LAYOUT_AOS;
-    for (0..va.len) |i| {
-        const ea = if (a_aos) collections.vecReadVal(va, i) else collections.vecBorrowVal(va, i);
-        const eb = if (b_aos) collections.vecReadVal(vb, i) else collections.vecBorrowVal(vb, i);
-        const eq = tky_val_eq(ea, eb);
-        if (a_aos) release(ea);
-        if (b_aos) release(eb);
-        if (!eq) return false;
-    }
-    return true;
-}
-
-noinline fn valEqSimdSlow(oa: *const abi.TkyObjHeader, ob: *const abi.TkyObjHeader) bool {
-    const pa: [*]const u8 = @as([*]const u8, @ptrCast(oa)) + 24;
-    const pb: [*]const u8 = @as([*]const u8, @ptrCast(ob)) + 24;
-    const ea = pa[0];
-    const eb = pb[0];
-    var la: u16 = 0;
-    var lb: u16 = 0;
-    var ba_len: u16 = 0;
-    var bb_len: u16 = 0;
-    @memcpy(std.mem.asBytes(&la), pa[2..4]);
-    @memcpy(std.mem.asBytes(&lb), pb[2..4]);
-    @memcpy(std.mem.asBytes(&ba_len), pa[4..6]);
-    @memcpy(std.mem.asBytes(&bb_len), pb[4..6]);
-    if (ea != eb or la != lb or ba_len != bb_len) return false;
-    const da: [*]const u8 = @as([*]const u8, @ptrCast(oa)) + 32;
-    const db: [*]const u8 = @as([*]const u8, @ptrCast(ob)) + 32;
-    if (ea == @intFromEnum(abi.TkySimdElem.f32)) {
-        for (0..la) |i| {
-            var fa: f32 = 0.0;
-            var fb: f32 = 0.0;
-            @memcpy(std.mem.asBytes(&fa), da[i * 4 ..][0..4]);
-            @memcpy(std.mem.asBytes(&fb), db[i * 4 ..][0..4]);
-            if (!(fa == fb)) return false;
-        }
-        return true;
-    }
-    if (ea == @intFromEnum(abi.TkySimdElem.f64)) {
-        for (0..la) |i| {
-            var fa: f64 = 0.0;
-            var fb: f64 = 0.0;
-            @memcpy(std.mem.asBytes(&fa), da[i * 8 ..][0..8]);
-            @memcpy(std.mem.asBytes(&fb), db[i * 8 ..][0..8]);
-            if (!(fa == fb)) return false;
-        }
-        return true;
-    }
-    return std.mem.eql(u8, da[0..ba_len], db[0..ba_len]);
-}
-
-pub export fn tky_val_eq(a: abi.TkyVal, b: abi.TkyVal) callconv(.c) bool {
-    if (a.tag != b.tag) return false;
-    return switch (a.tag) {
-        abi.TKY_TAG_UNIT => true,
-        abi.TKY_TAG_INT => a.payload.i64_val == b.payload.i64_val,
-        abi.TKY_TAG_UINT => a.payload.u64_val == b.payload.u64_val,
-        abi.TKY_TAG_F64 => a.payload.f64_val == b.payload.f64_val,
-        abi.TKY_TAG_F32 => a.payload.f32_val == b.payload.f32_val,
-        abi.TKY_TAG_BOOL => a.payload.b_val == b.payload.b_val,
-        abi.TKY_TAG_OBJ => blk: {
-            const ao = a.payload.obj;
-            const bo = b.payload.obj;
-            if (ao == bo and (ao == null or (ao.?.kind != abi.TKY_OBJ_SIMD and ao.?.kind != abi.TKY_OBJ_ARRAY))) break :blk true;
-            const oa = ao orelse break :blk false;
-            const ob = bo orelse break :blk false;
-            if (oa.kind != ob.kind) break :blk false;
-            if (oa.kind != abi.TKY_OBJ_ARRAY and oa.tag != ob.tag) break :blk false;
-            switch (oa.kind) {
-                abi.TKY_OBJ_STRING => {
-                    const sa: *const abi.TkyString = @ptrCast(@alignCast(oa));
-                    const sb: *const abi.TkyString = @ptrCast(@alignCast(ob));
-                    break :blk std.mem.eql(u8, sa.slice(), sb.slice());
-                },
-                abi.TKY_OBJ_RECORD,
-                abi.TKY_OBJ_ADT,
-                abi.TKY_OBJ_TUPLE,
-                abi.TKY_OBJ_ERROR,
-                => {
-                    const ba: *const abi.TkyBox = @ptrCast(@alignCast(oa));
-                    const bb: *const abi.TkyBox = @ptrCast(@alignCast(ob));
-                    if (ba.len != bb.len) break :blk false;
-                    const fa = ba.fieldsConstPtr();
-                    const fb = bb.fieldsConstPtr();
-                    for (0..ba.len) |i| {
-                        if (!tky_val_eq(fa[i], fb[i])) break :blk false;
-                    }
-                    break :blk true;
-                },
-                abi.TKY_OBJ_ARRAY => break :blk valEqArraySlow(oa, ob),
-                abi.TKY_OBJ_SIMD => break :blk valEqSimdSlow(oa, ob),
-                abi.TKY_OBJ_IMAP => {
-                    const ma: *const abi.TkyMap = @ptrCast(@alignCast(oa));
-                    const mb: *const abi.TkyMap = @ptrCast(@alignCast(ob));
-                    if (ma.len != mb.len) break :blk false;
-                    const slots = ma.slots orelse break :blk true;
-                    for (0..ma.cap) |i| {
-                        if (slots[i].state == 1) {
-                            const vb_ptr = collections.htFindPtr(mb, slots[i].key) orelse break :blk false;
-                            if (!tky_val_eq(slots[i].val, vb_ptr.*)) break :blk false;
-                        }
-                    }
-                    break :blk true;
-                },
-                abi.TKY_OBJ_SET => {
-                    const sa: *const abi.TkyMap = @ptrCast(@alignCast(oa));
-                    const sb: *const abi.TkyMap = @ptrCast(@alignCast(ob));
-                    if (sa.len != sb.len) break :blk false;
-                    const slots = sa.slots orelse break :blk true;
-                    for (0..sa.cap) |i| {
-                        if (slots[i].state == 1) {
-                            if (!collections.tky_set_has(b, slots[i].key)) break :blk false;
-                        }
-                    }
-                    break :blk true;
-                },
-                else => break :blk false,
-            }
-        },
-        else => false,
-    };
-}
-
-inline fn splitMix64Fold(x0: u64) u32 {
-    var x = x0;
-    x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
-    x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
-    x = x ^ (x >> 31);
-    return @truncate(x ^ (x >> 32));
-}
-
-noinline fn valHashArraySlow(a: *const abi.TkyVec) u32 {
-    var h: u32 = 2166136261 ^ abi.TKY_OBJ_ARRAY;
-    h = (h *% 16777619) ^ @as(u32, @truncate(a.len));
-    if (a.data != null) {
-        const is_aos = a.hdr.tag == abi.TKY_ARRAY_LAYOUT_AOS;
-        for (0..a.len) |i| {
-            const elem = if (is_aos) collections.vecReadVal(a, i) else collections.vecBorrowVal(a, i);
-            h = (h *% 16777619) ^ valHashU32(elem);
-            if (is_aos) release(elem);
-        }
-    }
-    return h;
-}
-
-noinline fn valHashSimdSlow(o: *const abi.TkyObjHeader) u32 {
-    const p: [*]const u8 = @as([*]const u8, @ptrCast(o)) + 24;
-    const elem = p[0];
-    var lanes: u16 = 0;
-    var byte_len: u16 = 0;
-    @memcpy(std.mem.asBytes(&lanes), p[2..4]);
-    @memcpy(std.mem.asBytes(&byte_len), p[4..6]);
-    const data: [*]const u8 = @as([*]const u8, @ptrCast(o)) + 32;
-    var h: u32 = 2166136261 ^ abi.TKY_OBJ_SIMD;
-    h = (h *% 16777619) ^ elem;
-    h = (h *% 16777619) ^ lanes;
-    if (elem == @intFromEnum(abi.TkySimdElem.f32)) {
-        for (0..lanes) |i| {
-            var f: f32 = 0.0;
-            @memcpy(std.mem.asBytes(&f), data[i * 4 ..][0..4]);
-            if (f == 0.0) f = 0.0;
-            h = (h *% 16777619) ^ abi.f32ToBits(f);
-        }
-        return h;
-    }
-    if (elem == @intFromEnum(abi.TkySimdElem.f64)) {
-        for (0..lanes) |i| {
-            var d: f64 = 0.0;
-            @memcpy(std.mem.asBytes(&d), data[i * 8 ..][0..8]);
-            if (d == 0.0) d = 0.0;
-            const bits = abi.f64ToBits(d);
-            h = (h *% 16777619) ^ @as(u32, @truncate(bits ^ (bits >> 32)));
-        }
-        return h;
-    }
-    for (0..byte_len) |i| {
-        h = (h *% 16777619) ^ data[i];
-    }
-    return h;
-}
-
-pub fn valHashU32(v: abi.TkyVal) u32 {
-    return switch (v.tag) {
-        abi.TKY_TAG_UNIT => 0x9e3779b9,
-        abi.TKY_TAG_INT, abi.TKY_TAG_UINT => splitMix64Fold(v.payload.u64_val),
-        abi.TKY_TAG_F64 => blk: {
-            const d: f64 = if (v.payload.f64_val == 0.0) 0.0 else v.payload.f64_val;
-            break :blk splitMix64Fold(abi.f64ToBits(d));
-        },
-        abi.TKY_TAG_F32 => blk: {
-            const f: f32 = if (v.payload.f32_val == 0.0) 0.0 else v.payload.f32_val;
-            break :blk splitMix64Fold(@as(u64, abi.f32ToBits(f)));
-        },
-        abi.TKY_TAG_BOOL => if (v.payload.b_val) 0x12345679 else 0x12345678,
-        abi.TKY_TAG_OBJ => blk: {
-            const o = v.payload.obj orelse break :blk 0;
-            switch (o.kind) {
-                abi.TKY_OBJ_STRING => {
-                    const s: *const abi.TkyString = @ptrCast(@alignCast(o));
-                    break :blk fnv1a(s.slice());
-                },
-                abi.TKY_OBJ_RECORD,
-                abi.TKY_OBJ_ADT,
-                abi.TKY_OBJ_TUPLE,
-                abi.TKY_OBJ_ERROR,
-                => {
-                    const b: *const abi.TkyBox = @ptrCast(@alignCast(o));
-                    var h: u32 = 2166136261 ^ o.kind;
-                    h = (h *% 16777619) ^ o.tag;
-                    h = (h *% 16777619) ^ b.len;
-                    const fields = b.fieldsConstPtr();
-                    for (0..b.len) |i| {
-                        h = (h *% 16777619) ^ valHashU32(fields[i]);
-                    }
-                    break :blk h;
-                },
-                abi.TKY_OBJ_ARRAY => break :blk valHashArraySlow(@ptrCast(@alignCast(o))),
-                abi.TKY_OBJ_SIMD => break :blk valHashSimdSlow(o),
-                else => {
-                    const p = @intFromPtr(o);
-                    break :blk @truncate(p ^ (p >> 16));
-                },
-            }
-        },
-        else => 0,
-    };
-}
-
-pub export fn tky_val_hash_i64(v: abi.TkyVal) callconv(.c) i64 {
-    return @bitCast(@as(u64, valHashU32(v)));
-}
-
-pub export fn tky_val_cmp(a: abi.TkyVal, b: abi.TkyVal) callconv(.c) i64 {
-    return @as(i64, valCmpImpl(a, b));
-}
-
-inline fn floatCmpTotal(comptime T: type, a: T, b: T) c_int {
-    const a_nan = std.math.isNan(a);
-    const b_nan = std.math.isNan(b);
-    if (a_nan or b_nan) {
-        if (a_nan and b_nan) return 0;
-        return if (a_nan) 1 else -1;
-    }
-    if (a < b) return -1;
-    if (a > b) return 1;
-    return 0;
-}
-
-pub fn valCmpImpl(a: abi.TkyVal, b: abi.TkyVal) c_int {
-    if (a.tag != b.tag) return if (a.tag < b.tag) -1 else 1;
-    return switch (a.tag) {
-        abi.TKY_TAG_UNIT => 0,
-        abi.TKY_TAG_INT => if (a.payload.i64_val < b.payload.i64_val) -1 else if (a.payload.i64_val > b.payload.i64_val) 1 else 0,
-        abi.TKY_TAG_UINT => if (a.payload.u64_val < b.payload.u64_val) -1 else if (a.payload.u64_val > b.payload.u64_val) 1 else 0,
-        abi.TKY_TAG_F64 => floatCmpTotal(f64, a.payload.f64_val, b.payload.f64_val),
-        abi.TKY_TAG_F32 => floatCmpTotal(f32, a.payload.f32_val, b.payload.f32_val),
-        abi.TKY_TAG_BOOL => @as(c_int, @intFromBool(a.payload.b_val)) - @as(c_int, @intFromBool(b.payload.b_val)),
-        abi.TKY_TAG_OBJ => blk: {
-            if (a.payload.obj == b.payload.obj) break :blk 0;
-            const oa = a.payload.obj orelse break :blk -1;
-            const ob = b.payload.obj orelse break :blk 1;
-            if (oa.kind != ob.kind) break :blk if (oa.kind < ob.kind) -1 else 1;
-            if (oa.kind != abi.TKY_OBJ_ARRAY and oa.tag != ob.tag) break :blk if (oa.tag < ob.tag) -1 else 1;
-            switch (oa.kind) {
-                abi.TKY_OBJ_STRING => {
-                    const sa: *const abi.TkyString = @ptrCast(@alignCast(oa));
-                    const sb: *const abi.TkyString = @ptrCast(@alignCast(ob));
-                    break :blk switch (std.mem.order(u8, sa.slice(), sb.slice())) {
-                        .lt => -1,
-                        .eq => 0,
-                        .gt => 1,
-                    };
-                },
-                abi.TKY_OBJ_RECORD,
-                abi.TKY_OBJ_ADT,
-                abi.TKY_OBJ_TUPLE,
-                abi.TKY_OBJ_ERROR,
-                => {
-                    const ba: *const abi.TkyBox = @ptrCast(@alignCast(oa));
-                    const bb: *const abi.TkyBox = @ptrCast(@alignCast(ob));
-                    const mlen = @min(ba.len, bb.len);
-                    const fa = ba.fieldsConstPtr();
-                    const fb = bb.fieldsConstPtr();
-                    for (0..mlen) |i| {
-                        const c = valCmpImpl(fa[i], fb[i]);
-                        if (c != 0) break :blk c;
-                    }
-                    break :blk if (ba.len < bb.len) -1 else if (ba.len > bb.len) 1 else 0;
-                },
-                abi.TKY_OBJ_ARRAY => {
-                    const va: *const abi.TkyVec = @ptrCast(@alignCast(oa));
-                    const vb: *const abi.TkyVec = @ptrCast(@alignCast(ob));
-                    const mlen = @min(va.len, vb.len);
-                    const a_aos = va.hdr.tag == abi.TKY_ARRAY_LAYOUT_AOS;
-                    const b_aos = vb.hdr.tag == abi.TKY_ARRAY_LAYOUT_AOS;
-                    for (0..mlen) |i| {
-                        const ea = if (a_aos) collections.vecReadVal(va, i) else collections.vecBorrowVal(va, i);
-                        const eb = if (b_aos) collections.vecReadVal(vb, i) else collections.vecBorrowVal(vb, i);
-                        const c = valCmpImpl(ea, eb);
-                        if (a_aos) release(ea);
-                        if (b_aos) release(eb);
-                        if (c != 0) break :blk c;
-                    }
-                    break :blk if (va.len < vb.len) -1 else if (va.len > vb.len) 1 else 0;
-                },
-                else => break :blk if (@intFromPtr(oa) < @intFromPtr(ob)) -1 else 1,
-            }
-        },
-        else => 0,
-    };
-}
-
-// ============================================================================
-// List
-// ============================================================================
-
-inline fn safepoint(ctx: ?*abi.TkyFiberCtx) c_int {
-    const c = ctx orelse return abi.TKY_DONE_OK;
-    if (abi.isCancelled(c)) return abi.TKY_DONE_CANCELLED;
-    c.reductions -= 1;
-    if (c.reductions <= 0) {
-        return fiber.tky_yield_from_safepoint(c);
-    }
-    return abi.TKY_DONE_OK;
 }
 
 // ============================================================================
@@ -1640,8 +1180,11 @@ pub export fn tky_closure_new_coro(
     ncaptures: u32,
     captures: ?[*]const abi.TkyVal,
 ) callconv(.c) abi.TkyVal {
+    const cbytes = std.math.mul(usize, @as(usize, ncaptures), @sizeOf(abi.TkyVal)) catch tky_oom_abort("tky_closure_new_coro");
+    const total = std.math.add(usize, @sizeOf(abi.TkyClosure), cbytes) catch tky_oom_abort("tky_closure_new_coro");
+    if (ncaptures > 0 and captures == null) tky_oom_abort("tky_closure_new_coro");
     const obj = allocObjUninit(
-        @sizeOf(abi.TkyClosure) + @sizeOf(abi.TkyVal) * ncaptures,
+        total,
         abi.TKY_OBJ_CLOSURE,
         0,
         closureDrop,
@@ -1749,11 +1292,23 @@ pub export fn tky_layer_scoped(
 }
 
 pub export fn tky_layer_merge(base: abi.TkyVal, other: abi.TkyVal) callconv(.c) abi.TkyVal {
-    const la: *const abi.TkyLayer = @ptrCast(@alignCast(base.payload.obj.?));
-    const lb: *const abi.TkyLayer = @ptrCast(@alignCast(other.payload.obj.?));
-    const total = la.count + lb.count;
+    const ba_obj = abi.tkyValAsObj(base, abi.TKY_OBJ_LAYER);
+    const ob_obj = abi.tkyValAsObj(other, abi.TKY_OBJ_LAYER);
+    if (ba_obj == null and ob_obj == null) {
+        const obj = allocObj(@sizeOf(abi.TkyLayer), abi.TKY_OBJ_LAYER, 0, layerDrop);
+        const out: *abi.TkyLayer = @ptrCast(@alignCast(obj));
+        out.count = 0;
+        return abi.tkyObj(&out.hdr);
+    }
+    if (ba_obj == null) return retain(other);
+    if (ob_obj == null) return retain(base);
+    const la: *const abi.TkyLayer = @ptrCast(@alignCast(ba_obj.?));
+    const lb: *const abi.TkyLayer = @ptrCast(@alignCast(ob_obj.?));
+    const total = std.math.add(u32, la.count, lb.count) catch tky_oom_abort("tky_layer_merge");
+    const ebytes = std.math.mul(usize, @as(usize, total), @sizeOf(abi.TkyLayerEntry)) catch tky_oom_abort("tky_layer_merge");
+    const alloc_sz = std.math.add(usize, @sizeOf(abi.TkyLayer), ebytes) catch tky_oom_abort("tky_layer_merge");
     const obj = allocObj(
-        @sizeOf(abi.TkyLayer) + @sizeOf(abi.TkyLayerEntry) * total,
+        alloc_sz,
         abi.TKY_OBJ_LAYER,
         0,
         layerDrop,
@@ -1960,18 +1515,22 @@ pub export fn tky_ref_new(init: i64) callconv(.c) abi.TkyVal {
         r.val = init;
     } else {
         @atomicStore(i64, &r.val, init, .monotonic);
+        // Refs are shareable across fibers; promote at birth so RC updates are atomic.
+        tky_promote_shared_obj(&r.hdr);
     }
     return abi.tkyObj(&r.hdr);
 }
 
 pub export fn tky_ref_get(r: abi.TkyVal) callconv(.c) i64 {
-    const ref: *const abi.TkyRef = @ptrCast(@alignCast(r.payload.obj.?));
+    const obj = abi.tkyValAsObj(r, abi.TKY_OBJ_REF) orelse return 0;
+    const ref: *const abi.TkyRef = @ptrCast(@alignCast(obj));
     if (comptime is_wasm) return ref.val;
     return @atomicLoad(i64, @constCast(&ref.val), .acquire);
 }
 
 pub export fn tky_ref_set(r: abi.TkyVal, v: i64) callconv(.c) void {
-    const ref: *abi.TkyRef = @ptrCast(@alignCast(r.payload.obj.?));
+    const obj = abi.tkyValAsObj(r, abi.TKY_OBJ_REF) orelse return;
+    const ref: *abi.TkyRef = @ptrCast(@alignCast(obj));
     if (comptime is_wasm) {
         ref.val = v;
     } else {
@@ -1980,12 +1539,13 @@ pub export fn tky_ref_set(r: abi.TkyVal, v: i64) callconv(.c) void {
 }
 
 pub export fn tky_ref_inc(r: abi.TkyVal) callconv(.c) i64 {
-    const ref: *abi.TkyRef = @ptrCast(@alignCast(r.payload.obj.?));
+    const obj = abi.tkyValAsObj(r, abi.TKY_OBJ_REF) orelse return 0;
+    const ref: *abi.TkyRef = @ptrCast(@alignCast(obj));
     if (comptime is_wasm) {
-        ref.val += 1;
+        ref.val +%= 1;
         return ref.val;
     }
-    return @atomicRmw(i64, &ref.val, .Add, 1, .acq_rel) + 1;
+    return @atomicRmw(i64, &ref.val, .Add, 1, .acq_rel) +% 1;
 }
 
 // ============================================================================
@@ -2162,7 +1722,7 @@ test "equality, hashing, ordering, list, closure, layer, ref" {
     const simd_raw = allocObj(32 + 8, abi.TKY_OBJ_SIMD, 0, null);
     defer releaseObj(simd_raw);
     const sp: [*]u8 = @as([*]u8, @ptrCast(simd_raw)) + 24;
-    sp[0] = @intFromEnum(abi.TkySimdElem.f64);
+    sp[0] = @backingInt(abi.TkySimdElem.f64);
     sp[1] = 0;
     const lanes: u16 = 1;
     const blen: u16 = 8;
@@ -2313,6 +1873,84 @@ test "tky_coro_free overflows per-thread freelist to central pool without corrup
     try std.testing.expectEqual(base, tky_live_allocations());
 }
 
+test "hardening: kind validation, ref wrapping, deterministic hash, and deep iterative traversals" {
+    const base = tky_live_allocations();
+
+    // Non-box / non-ref / non-layer rejection
+    try std.testing.expectEqual(@as(u32, 0), tky_box_len(abi.tkyInt(7)));
+    try std.testing.expectEqual(abi.TKY_TAG_UNIT, tky_box_get(abi.tkyInt(7), 0).tag);
+    const s = makeStr("not-a-box");
+    try std.testing.expectEqual(@as(u32, 0), tky_box_len(s));
+    try std.testing.expectEqual(abi.TKY_TAG_UNIT, tky_box_get(s, 0).tag);
+    try std.testing.expectEqual(@as(i64, 0), tky_ref_get(abi.tkyInt(7)));
+    tky_ref_set(abi.tkyInt(7), 99);
+    try std.testing.expectEqual(@as(i64, 0), tky_ref_inc(abi.tkyInt(7)));
+    try std.testing.expectEqual(@as(i64, 0), tky_ref_get(s));
+    try std.testing.expectEqual(@as(i64, 0), tky_ref_inc(s));
+    release(s);
+
+    const bogus_layer = tky_layer_merge(abi.tkyInt(1), abi.tkyInt(2));
+    try std.testing.expectEqual(abi.TKY_TAG_OBJ, bogus_layer.tag);
+    release(bogus_layer);
+
+    // Ref wrapping at i64 max and no pointer-address leak in tky_val_hash_i64
+    const r1 = tky_ref_new(std.math.maxInt(i64));
+    const r2 = tky_ref_new(1);
+    try std.testing.expectEqual(std.math.minInt(i64), tky_ref_inc(r1));
+    try std.testing.expectEqual(std.math.minInt(i64), tky_ref_get(r1));
+    try std.testing.expectEqual(tky_val_hash_i64(r1), tky_val_hash_i64(r2));
+    release(r2);
+    release(r1);
+
+    // Deeply nested (5000+) boxes: iterative eq, hash, cmp, promote, drop without stack overflow
+    const depth: usize = 5000;
+    var a = abi.tkyInt(42);
+    var b = abi.tkyInt(42);
+    for (0..depth) |_| {
+        const fa = [_]abi.TkyVal{a};
+        const next_a = tky_box_new(abi.TKY_OBJ_RECORD, 1, 1, &fa);
+        release(a);
+        a = next_a;
+        const fb = [_]abi.TkyVal{b};
+        const next_b = tky_box_new(abi.TKY_OBJ_RECORD, 1, 1, &fb);
+        release(b);
+        b = next_b;
+    }
+    try std.testing.expect(tky_val_eq(a, b));
+    try std.testing.expectEqual(tky_val_hash_i64(a), tky_val_hash_i64(b));
+    try std.testing.expectEqual(valHashKeyedU32(a), valHashKeyedU32(b));
+    try std.testing.expectEqual(@as(i64, 0), tky_val_cmp(a, b));
+    tky_promote_shared_val(a);
+    release(b);
+    release(a);
+
+    try std.testing.expectEqual(base, tky_live_allocations());
+}
+
 test "live allocations return to zero after test block" {
     try std.testing.expectEqual(@as(i64, 0), tky_live_allocations());
+}
+
+const rc_values = @import("rc_values.zig");
+pub const makeStr = rc_values.makeStr;
+pub const makeIoError = rc_values.makeIoError;
+pub const fnv1a = rc_values.fnv1a;
+pub const tky_box_drop = rc_values.tky_box_drop;
+pub const tky_adt_unit_obj = rc_values.tky_adt_unit_obj;
+pub const tky_option_none = rc_values.tky_option_none;
+pub const tky_option_some = rc_values.tky_option_some;
+pub const tky_box_new_obj = rc_values.tky_box_new_obj;
+pub const tky_box_new_move_obj = rc_values.tky_box_new_move_obj;
+pub const tky_box_new = rc_values.tky_box_new;
+pub const tky_box_tag = rc_values.tky_box_tag;
+pub const tky_box_len = rc_values.tky_box_len;
+pub const tky_box_get = rc_values.tky_box_get;
+pub const tky_val_eq = rc_values.tky_val_eq;
+pub const valHashU32 = rc_values.valHashU32;
+pub const valHashKeyedU32 = rc_values.valHashKeyedU32;
+pub const tky_val_hash_i64 = rc_values.tky_val_hash_i64;
+pub const tky_val_cmp = rc_values.tky_val_cmp;
+pub const valCmpImpl = rc_values.valCmpImpl;
+comptime {
+    _ = @import("rc_values.zig");
 }

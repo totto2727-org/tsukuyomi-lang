@@ -219,6 +219,7 @@ extern "c" fn tky_slab_from_i64_slice(data: ?[*]const i64, len: u64) TkyVal;
 extern "c" fn tky_deferred_make() TkyVal;
 extern "c" fn tky_deferred_succeed(deferred: TkyVal, val: TkyVal) bool;
 extern "c" fn tky_deferred_await(ctx: ?*TkyFiberCtx, deferred: TkyVal, out: *TkyOutcome) TkyStatus;
+extern "c" fn tky_promote_shared_val(v: TkyVal) void;
 
 extern "c" fn pthread_mutex_init(mu: *std.c.pthread_mutex_t, attr: ?*const anyopaque) c_int;
 extern "c" fn pthread_cond_init(cv: *std.c.pthread_cond_t, attr: ?*const anyopaque) c_int;
@@ -360,10 +361,10 @@ pub fn cancelTokenInit(ctx: ?*TkyFiberCtx) ?*TkyForeignCancelToken {
 
 pub fn cancelTokenDetachFiber(token: ?*TkyForeignCancelToken, mark_cancelled: bool) void {
     const tok = token orelse return;
+    _ = std.c.pthread_mutex_lock(&tok.mu);
     if (mark_cancelled) {
         tok.cancelled.store(true, .release);
     }
-    _ = std.c.pthread_mutex_lock(&tok.mu);
     tok.fiber_ctx = null;
     _ = std.c.pthread_mutex_unlock(&tok.mu);
 }
@@ -373,6 +374,11 @@ pub fn awaiterFinish(awaiter: ?*TkyForeignAwaiter, status: TkyStatus, error_tag:
         tkyRelease(value);
         return;
     };
+    _ = aw.refs.fetchAdd(1, .monotonic);
+    defer awaiterRelease(aw);
+
+    tky_promote_shared_val(value);
+
     _ = std.c.pthread_mutex_lock(&aw.mu);
     if (aw.has_result) {
         _ = std.c.pthread_mutex_unlock(&aw.mu);
@@ -387,13 +393,12 @@ pub fn awaiterFinish(awaiter: ?*TkyForeignAwaiter, status: TkyStatus, error_tag:
     aw.result_val = value;
     aw.has_result = true;
     const use_deferred = aw.use_deferred;
-    const deferred = aw.deferred;
-    _ = std.c.pthread_mutex_unlock(&aw.mu);
-
     if (use_deferred) {
+        const deferred = tkyRetain(aw.deferred);
+        _ = std.c.pthread_mutex_unlock(&aw.mu);
         _ = tky_deferred_succeed(deferred, tkyUnit());
+        tkyRelease(deferred);
     } else {
-        _ = std.c.pthread_mutex_lock(&aw.mu);
         _ = std.c.pthread_cond_broadcast(&aw.cv);
         _ = std.c.pthread_mutex_unlock(&aw.mu);
     }
@@ -449,6 +454,7 @@ fn foreignAwaiterOnCancel(user_data: ?*anyopaque) callconv(.c) void {
 // ---- Perceus RC & Allocation Tracking ----
 
 pub export fn tky_swift_retain(v: TkyVal) callconv(.c) TkyVal {
+    tky_promote_shared_val(v);
     return tkyRetain(v);
 }
 
@@ -500,9 +506,9 @@ pub export fn tky_swift_val_as_bool(v: TkyVal) callconv(.c) bool {
 }
 
 pub export fn tky_swift_str_from_utf8(data: ?[*]const u8, len: usize) callconv(.c) TkyVal {
-    const ptr = data orelse return tky_str_new("", 0);
-    if (len == 0) return tky_str_new("", 0);
-    return tky_str_new(ptr, len);
+    const s = if (data) |ptr| (if (len == 0) tky_str_new("", 0) else tky_str_new(ptr, len)) else tky_str_new("", 0);
+    tky_promote_shared_val(s);
+    return s;
 }
 
 pub export fn tky_swift_str_cstr(v: TkyVal) callconv(.c) ?[*:0]const u8 {
@@ -517,6 +523,7 @@ pub export fn tky_swift_error_new(tag: u32, msg: ?[*]const u8, len: usize) callc
     const msg_val = tky_swift_str_from_utf8(msg, len);
     const err = tky_box_new(@intFromEnum(TkyObjKind.err), tag, 1, @ptrCast(&msg_val));
     tkyRelease(msg_val);
+    tky_promote_shared_val(err);
     return err;
 }
 
@@ -528,7 +535,11 @@ pub export fn tky_swift_error_read(err_val: TkyVal, out_tag: ?*u32, out_msg_val:
     if (obj.kind != @intFromEnum(TkyObjKind.err)) return false;
     if (out_tag) |t| t.* = tky_box_tag(err_val);
     if (out_msg_val) |m| {
-        if (tky_box_len(err_val) >= 1) m.* = tky_box_get(err_val, 0);
+        if (tky_box_len(err_val) >= 1) {
+            const msg = tky_box_get(err_val, 0);
+            tky_promote_shared_val(msg);
+            m.* = msg;
+        }
     }
     return true;
 }
@@ -536,11 +547,15 @@ pub export fn tky_swift_error_read(err_val: TkyVal, out_tag: ?*u32, out_msg_val:
 // ---- Zero-Copy IBSL v1 Slab ----
 
 pub export fn tky_swift_slab_alloc(len: u64) callconv(.c) TkyVal {
-    return tky_slab_from_i64_slice(null, len);
+    const s = tky_slab_from_i64_slice(null, len);
+    tky_promote_shared_val(s);
+    return s;
 }
 
 pub export fn tky_swift_slab_from_i64(data: ?[*]const i64, len: u64) callconv(.c) TkyVal {
-    return tky_slab_from_i64_slice(data, len);
+    const s = tky_slab_from_i64_slice(data, len);
+    tky_promote_shared_val(s);
+    return s;
 }
 
 pub export fn tky_swift_slab_inspect(slab_val: TkyVal, out_info: ?*TkySwiftSlabInfo) callconv(.c) bool {
@@ -584,6 +599,10 @@ pub export fn tky_swift_cancel_token_is_cancelled(token: ?*const TkyForeignCance
     if (tok.cancelled.load(.acquire)) return true;
     const mut_tok: *TkyForeignCancelToken = @constCast(tok);
     _ = std.c.pthread_mutex_lock(&mut_tok.mu);
+    if (mut_tok.cancelled.load(.acquire)) {
+        _ = std.c.pthread_mutex_unlock(&mut_tok.mu);
+        return true;
+    }
     const ctx = mut_tok.fiber_ctx;
     var fiber_cancelled = false;
     if (ctx) |c| {
@@ -626,7 +645,13 @@ pub export fn tky_swift_awaiter_new(ctx: ?*TkyFiberCtx) callconv(.c) ?*TkyForeig
     aw.fiber_ctx = ctx;
     const use_deferred = if (ctx) |c| c.fiber != null else false;
     aw.use_deferred = use_deferred;
-    aw.deferred = if (use_deferred) tky_deferred_make() else tkyUnit();
+    if (use_deferred) {
+        const d = tky_deferred_make();
+        tky_promote_shared_val(d);
+        aw.deferred = d;
+    } else {
+        aw.deferred = tkyUnit();
+    }
     aw.has_result = false;
     aw.consumed = false;
     aw.status = .cancelled;
@@ -678,6 +703,8 @@ pub export fn tky_swift_awaiter_wait(awaiter: ?*TkyForeignAwaiter, out: ?*TkyOut
 
 pub export fn tky_swift_awaiter_cancel(awaiter: ?*TkyForeignAwaiter) callconv(.c) void {
     const aw = awaiter orelse return;
+    _ = aw.refs.fetchAdd(1, .monotonic);
+    defer awaiterRelease(aw);
     tky_swift_cancel_token_cancel(aw.cancel_token);
     awaiterFinish(aw, .cancelled, 0, tkyUnit());
 }
@@ -739,4 +766,68 @@ test "TkySwift ABI layouts, values, cancel token, and IBSL helpers" {
     const cont = tky_swift_awaiter_continuation(null);
     try std.testing.expect(cont.user_data == null);
     try std.testing.expect(cont.on_ok != null);
+}
+
+fn swiftRetainReleaseWorker(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const val_ptr: *const TkyVal = @ptrCast(@alignCast(arg.?));
+    const v = val_ptr.*;
+    var i: usize = 0;
+    while (i < 10_000) : (i += 1) {
+        const copy = tky_swift_retain(v);
+        tky_swift_release(copy);
+    }
+    return null;
+}
+
+test "TkySwift promotes local objects to atomic RC before cross-thread sharing" {
+    const base = tky_live_allocations();
+
+    const local_str = tky_str_new("local", 5);
+    try std.testing.expectEqual(TKY_SHARED_LOCAL, tkyObjMeta(local_str.payload.obj.?).shared);
+    const retained = tky_swift_retain(local_str);
+    try std.testing.expectEqual(TKY_SHARED_ATOMIC, tkyObjMeta(local_str.payload.obj.?).shared);
+
+    var threads: [4]std.c.pthread_t = undefined;
+    for (&threads) |*t| {
+        try std.testing.expectEqual(std.c.E.SUCCESS, std.c.pthread_create(t, null, swiftRetainReleaseWorker, @constCast(&local_str)));
+    }
+    for (threads) |t| {
+        try std.testing.expectEqual(std.c.E.SUCCESS, std.c.pthread_join(t, null));
+    }
+    tky_swift_release(retained);
+    tky_swift_release(local_str);
+
+    const bridge_str = tky_swift_str_from_utf8("bridge", 6);
+    try std.testing.expectEqual(TKY_SHARED_ATOMIC, tkyObjMeta(bridge_str.payload.obj.?).shared);
+    tky_swift_release(bridge_str);
+
+    const err_val = tky_swift_error_new(123, "boom", 4);
+    try std.testing.expectEqual(TKY_SHARED_ATOMIC, tkyObjMeta(err_val.payload.obj.?).shared);
+    var out_tag: u32 = 0;
+    var out_msg = tkyUnit();
+    try std.testing.expect(tky_swift_error_read(err_val, &out_tag, &out_msg));
+    try std.testing.expectEqual(TKY_SHARED_ATOMIC, tkyObjMeta(out_msg.payload.obj.?).shared);
+    tky_swift_release(out_msg);
+    tky_swift_release(err_val);
+
+    const aw = tky_swift_awaiter_new(null) orelse return error.OutOfMemory;
+    const aw_res = tky_str_new("done", 4);
+    try std.testing.expectEqual(TKY_SHARED_LOCAL, tkyObjMeta(aw_res.payload.obj.?).shared);
+    awaiterFinish(aw, .ok, 0, aw_res);
+    try std.testing.expectEqual(TKY_SHARED_ATOMIC, tkyObjMeta(aw_res.payload.obj.?).shared);
+    var outcome: TkyOutcome = .{};
+    try std.testing.expectEqual(TkyStatus.ok, tky_swift_awaiter_wait(aw, &outcome));
+    tky_swift_release(outcome.value);
+    tky_swift_awaiter_free(aw);
+
+    try std.testing.expectEqual(base, tky_live_allocations());
+}
+
+test "TkySwift cancel token detach marks cancelled under mutex" {
+    var ctx: TkyFiberCtx = .{};
+    const tok = tky_swift_cancel_token_from_fiber(&ctx) orelse return error.OutOfMemory;
+    defer tky_swift_cancel_token_free(tok);
+    try std.testing.expect(!tky_swift_cancel_token_is_cancelled(tok));
+    cancelTokenDetachFiber(tok, true);
+    try std.testing.expect(tky_swift_cancel_token_is_cancelled(tok));
 }

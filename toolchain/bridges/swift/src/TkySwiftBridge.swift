@@ -64,7 +64,9 @@ public final class TkyOwnedVal: @unchecked Sendable {
     private var released: Bool
 
     public init(takingOwnershipOf raw: TkyVal) {
-        self.raw = raw
+        let promoted = tky_swift_retain(raw)
+        tky_swift_release(promoted)
+        self.raw = promoted
         self.released = false
     }
 
@@ -152,7 +154,9 @@ public final class TkySwiftSlab: @unchecked Sendable {
     public convenience init(takingOwnershipOf rawVal: TkyVal) throws {
         do {
             let info = try TkySwiftSlab.inspectValidated(rawVal)
-            self.init(validatedOwnershipOf: rawVal, info: info)
+            let promoted = tky_swift_retain(rawVal)
+            tky_swift_release(promoted)
+            self.init(validatedOwnershipOf: promoted, info: info)
         } catch {
             tky_swift_release(rawVal)
             throw error
@@ -219,31 +223,31 @@ public final class TkySwiftSlab: @unchecked Sendable {
         return released ? 0 : tky_swift_slab_rc(raw)
     }
 
-    public var rawBytes: UnsafeRawBufferPointer {
+    public func withUnsafeRawBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R {
         lock.lock()
         defer { lock.unlock() }
         guard !released, let base = info.raw_base else {
-            return UnsafeRawBufferPointer(start: nil, count: 0)
+            return try body(UnsafeRawBufferPointer(start: nil, count: 0))
         }
-        return UnsafeRawBufferPointer(start: base, count: 64 + Int(info.byte_len))
+        return try body(UnsafeRawBufferPointer(start: base, count: 64 + Int(info.byte_len)))
     }
 
-    public var payloadBytes: UnsafeMutableRawBufferPointer {
+    public func withUnsafeInt64Buffer<R>(_ body: (UnsafeBufferPointer<Int64>) throws -> R) rethrows -> R {
         lock.lock()
         defer { lock.unlock() }
         guard !released, let data = info.data_ptr else {
-            return UnsafeMutableRawBufferPointer(start: nil, count: 0)
+            return try body(UnsafeBufferPointer(start: nil, count: 0))
         }
-        return UnsafeMutableRawBufferPointer(start: data, count: Int(info.byte_len))
+        return try body(UnsafeBufferPointer(start: data, count: Int(info.len)))
     }
 
-    public var int64Buffer: UnsafeMutableBufferPointer<Int64> {
+    public func withUnsafeMutableInt64Buffer<R>(_ body: (UnsafeMutableBufferPointer<Int64>) throws -> R) rethrows -> R {
         lock.lock()
         defer { lock.unlock() }
-        guard !released, let data = info.data_ptr else {
-            return UnsafeMutableBufferPointer(start: nil, count: 0)
+        guard !released, tky_swift_is_unique(raw), let data = info.data_ptr else {
+            return try body(UnsafeMutableBufferPointer(start: nil, count: 0))
         }
-        return UnsafeMutableBufferPointer(start: data, count: Int(info.len))
+        return try body(UnsafeMutableBufferPointer(start: data, count: Int(info.len)))
     }
 
     public subscript(index: Int) -> Int64 {
@@ -258,6 +262,7 @@ public final class TkySwiftSlab: @unchecked Sendable {
             lock.lock()
             defer { lock.unlock() }
             precondition(!released, "mutated released TkySwiftSlab")
+            precondition(tky_swift_is_unique(raw), "cannot mutate shared TkySwiftSlab (rc > 1)")
             precondition(index >= 0 && UInt64(index) < info.len, "TkySwiftSlab index out of bounds")
             info.data_ptr[index] = newValue
         }

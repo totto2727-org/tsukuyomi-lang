@@ -18,7 +18,7 @@ pub const NativeFiberFn = *const fn (
 
 pub var g_main_ok: bool = false;
 var g_jobs: i64 = 1;
-var g_stackless_spawned: i64 = 0;
+pub var g_stackless_spawned: i64 = 0;
 
 const ParkKind = enum(u8) {
     none = 0,
@@ -27,35 +27,81 @@ const ParkKind = enum(u8) {
     sleep = 3,
 };
 
-const WasmFiber = struct {
+pub const WasmFiber = struct {
     top_frame: ?*abi.TkyCoroFrame = null,
     shared_env: ?*abi.TkySharedEnv = null,
     next_ready: ?*WasmFiber = null,
     next_sleep: ?*WasmFiber = null,
     wake_ms: i64 = 0,
+    deadline_ns: i64 = 0,
     park_kind: ParkKind = .none,
     join_target: ?*WasmFiber = null,
     finished: bool = false,
+    in_ready: bool = false,
+    in_sleep: bool = false,
     cancelled: u32 = 0,
+    cancel_mask_depth: u32 = 0,
     status: c_int = abi.TKY_DONE_OK,
     outcome: abi.TkyOutcome = .{},
     resume_status: c_int = abi.TKY_DONE_OK,
     resume_val: abi.TkyVal = .{},
     refs: u32 = 1,
     is_root: bool = false,
+    id: u64 = 1,
 };
+
+var g_next_fiber_id: u64 = 2;
+var g_current_fiber_id: u64 = 1;
+
+pub fn allocFiberId() u64 {
+    const id = g_next_fiber_id;
+    g_next_fiber_id += 1;
+    return id;
+}
 
 var g_ready_head: ?*WasmFiber = null;
 var g_ready_tail: ?*WasmFiber = null;
 var g_sleep_head: ?*WasmFiber = null;
 var g_virtual_ms: i64 = 0;
 
+pub fn wasmFiberRetain(f: *WasmFiber) void {
+    f.refs += 1;
+}
+
+fn setJoinTarget(self: *WasmFiber, target: ?*WasmFiber) void {
+    if (self.join_target == target) return;
+    if (target) |t| wasmFiberRetain(t);
+    const old = self.join_target;
+    self.join_target = target;
+    if (old) |o| wasmFiberUnref(o);
+}
+
+fn checkDeadline(ctx: *abi.TkyFiberCtx, fib: *WasmFiber) void {
+    if (fib.deadline_ns > 0 and monotonicNowNs() >= fib.deadline_ns) {
+        fib.cancelled = 1;
+        if (ctx.cancel_mask_depth == 0) ctx.cancelled = 1;
+    }
+}
+
+pub fn makeTimeoutError(ms: i64) abi.TkyVal {
+    var msg_buf: [128]u8 = undefined;
+    const msg_slice = std.fmt.bufPrint(&msg_buf, "operation timed out after {d}ms", .{ms}) catch "operation timed out";
+    const msg_arr = [_]abi.TkyVal{rc.makeStr(msg_slice)};
+    const err_val = rc.tky_box_new(abi.TKY_OBJ_ERROR, abi.BUILTIN_TIMEOUT_ERROR_TAG, 1, &msg_arr);
+    rc.release(msg_arr[0]);
+    return err_val;
+}
+
 fn sleepPush(f: *WasmFiber) void {
+    if (f.in_sleep or f.finished) return;
+    wasmFiberRetain(f);
+    f.in_sleep = true;
     f.next_sleep = g_sleep_head;
     g_sleep_head = f;
 }
 
-fn sleepRemove(target: *WasmFiber) bool {
+pub fn sleepRemove(target: *WasmFiber) bool {
+    if (!target.in_sleep) return false;
     var prev: ?*WasmFiber = null;
     var cur = g_sleep_head;
     while (cur) |node| {
@@ -66,11 +112,14 @@ fn sleepRemove(target: *WasmFiber) bool {
                 g_sleep_head = node.next_sleep;
             }
             node.next_sleep = null;
+            node.in_sleep = false;
+            wasmFiberUnref(node);
             return true;
         }
         prev = node;
         cur = node.next_sleep;
     }
+    target.in_sleep = false;
     return false;
 }
 
@@ -86,8 +135,21 @@ fn sleepWakeReady() void {
                 g_sleep_head = next;
             }
             node.next_sleep = null;
-            node.park_kind = .none;
-            readyPush(node);
+            node.in_sleep = false;
+            if (node.park_kind == .sleep) node.park_kind = .none;
+            if (!node.in_ready and !node.finished) {
+                node.in_ready = true;
+                node.next_ready = null;
+                if (g_ready_tail) |t| {
+                    t.next_ready = node;
+                    g_ready_tail = node;
+                } else {
+                    g_ready_head = node;
+                    g_ready_tail = node;
+                }
+            } else {
+                wasmFiberUnref(node);
+            }
         } else {
             prev = node;
         }
@@ -95,7 +157,7 @@ fn sleepWakeReady() void {
     }
 }
 
-fn sleepWakeEarliest() bool {
+pub fn sleepWakeEarliest() bool {
     var cur = g_sleep_head orelse return false;
     var min_wake = cur.wake_ms;
     while (cur.next_sleep) |n| {
@@ -107,7 +169,10 @@ fn sleepWakeEarliest() bool {
     return true;
 }
 
-fn readyPush(f: *WasmFiber) void {
+pub fn readyPush(f: *WasmFiber) void {
+    if (f.in_ready or f.finished) return;
+    wasmFiberRetain(f);
+    f.in_ready = true;
     f.next_ready = null;
     if (g_ready_tail) |t| {
         t.next_ready = f;
@@ -118,16 +183,70 @@ fn readyPush(f: *WasmFiber) void {
     }
 }
 
-fn readyPop() ?*WasmFiber {
+fn readyRemove(target: *WasmFiber) bool {
+    if (!target.in_ready) return false;
+    var prev: ?*WasmFiber = null;
+    var cur = g_ready_head;
+    while (cur) |node| {
+        if (node == target) {
+            if (prev) |p| {
+                p.next_ready = node.next_ready;
+            } else {
+                g_ready_head = node.next_ready;
+            }
+            if (g_ready_tail == node) {
+                g_ready_tail = prev;
+            }
+            node.next_ready = null;
+            node.in_ready = false;
+            wasmFiberUnref(node);
+            return true;
+        }
+        prev = node;
+        cur = node.next_ready;
+    }
+    target.in_ready = false;
+    return false;
+}
+
+pub fn readyPop() ?*WasmFiber {
     const f = g_ready_head orelse return null;
     g_ready_head = f.next_ready;
     if (g_ready_head == null) g_ready_tail = null;
     f.next_ready = null;
+    f.in_ready = false;
     return f;
 }
 
-fn wasmFiberUnref(f: *WasmFiber) void {
+fn readyCount() usize {
+    var n: usize = 0;
+    var cur = g_ready_head;
+    while (cur) |node| : (cur = node.next_ready) {
+        n += 1;
+    }
+    return n;
+}
+
+pub fn checkParkStall() bool {
+    if (g_ready_head != null) return false;
+    return !sleepWakeEarliest();
+}
+
+fn clearSchedulerLists() void {
+    while (readyPop()) |f| {
+        wasmFiberUnref(f);
+    }
+    while (g_sleep_head) |f| {
+        g_sleep_head = f.next_sleep;
+        f.next_sleep = null;
+        f.in_sleep = false;
+        wasmFiberUnref(f);
+    }
+}
+
+pub fn wasmFiberUnref(f: *WasmFiber) void {
     if (f.refs <= 1) {
+        setJoinTarget(f, null);
         while (f.top_frame) |top| {
             f.top_frame = top.parent;
             top.drop_fn(top);
@@ -169,12 +288,12 @@ const TkyQueue = extern struct {
     items: ?[*]abi.TkyVal = null,
 };
 
-const TkySemaphore = extern struct {
+pub const TkySemaphore = extern struct {
     hdr: abi.TkyObjHeader = .{},
     permits: i64 = 0,
 };
 
-const TkySchedule = extern struct {
+pub const TkySchedule = extern struct {
     hdr: abi.TkyObjHeader = .{},
     max_retries: i64 = 0,
     base_ms: i64 = 0,
@@ -188,9 +307,23 @@ fn fiberHandleDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     if (h.wasm_fiber) |wf| {
         if (!wf.finished) {
             wf.cancelled = 1;
+            if (wf.in_sleep) _ = sleepRemove(wf);
+            if (wf.in_ready) _ = readyRemove(wf);
             var steps: usize = 0;
-            while (!wf.finished and steps < 10_000_000) : (steps += 1) {
+            while (!wf.finished and steps < 4096) : (steps += 1) {
+                if (wf.park_kind == .join) {
+                    if (wf.join_target) |jt| {
+                        if (!jt.finished) {
+                            setJoinTarget(wf, null);
+                            wf.park_kind = .none;
+                        }
+                    }
+                }
                 stepFiber(wf);
+                if (wf.finished) break;
+                if (wf.park_kind == .join and wf.join_target != null) break;
+                if (wf.in_sleep) _ = sleepRemove(wf);
+                if (wf.in_ready) _ = readyRemove(wf);
             }
         }
         wasmFiberUnref(wf);
@@ -218,7 +351,7 @@ fn queueDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     }
 }
 
-fn monotonicNowNs() i64 {
+pub fn monotonicNowNs() i64 {
     return @intCast(wasi.nowNs(wasi.CLOCK_MONOTONIC));
 }
 
@@ -244,7 +377,7 @@ pub export fn tky_rt_stackless_fibers_spawned() callconv(.c) i64 {
 // Stackless Coroutine Frame Allocation & Cooperative Driver
 // ============================================================================
 
-fn allocCoroFrame(comptime T: type, resume_fn: abi.TkyCoroPollFn, drop_fn: abi.TkyCoroDropFn) *T {
+pub fn allocCoroFrame(comptime T: type, resume_fn: abi.TkyCoroPollFn, drop_fn: abi.TkyCoroDropFn) *T {
     comptime {
         if (@offsetOf(T, "hdr") != 0) @compileError("coro frame must have hdr at offset 0");
     }
@@ -270,54 +403,88 @@ fn effectiveEnv(cur: *abi.TkyCoroFrame, base: *const abi.TkyEnv) *const abi.TkyE
     return base;
 }
 
-fn saveAndMaskCancel(ctx: *abi.TkyFiberCtx, fib: *WasmFiber) u32 {
+pub fn saveAndMaskCancel(ctx: *abi.TkyFiberCtx, fib: *WasmFiber) u32 {
     const saved = fib.cancelled | ctx.cancelled;
-    ctx.cancel_mask_depth += 1;
+    fib.cancel_mask_depth += 1;
+    ctx.cancel_mask_depth = fib.cancel_mask_depth;
     fib.cancelled = 0;
     ctx.cancelled = 0;
     return saved;
 }
 
-fn restoreCancel(ctx: *abi.TkyFiberCtx, fib: *WasmFiber, saved: u32) void {
-    if (ctx.cancel_mask_depth > 0) ctx.cancel_mask_depth -= 1;
-    fib.cancelled = saved;
-    ctx.cancelled = if (ctx.cancel_mask_depth > 0) 0 else saved;
+pub fn restoreCancel(ctx: *abi.TkyFiberCtx, fib: *WasmFiber, saved: u32) void {
+    if (fib.cancel_mask_depth > 0) fib.cancel_mask_depth -= 1;
+    ctx.cancel_mask_depth = fib.cancel_mask_depth;
+    fib.cancelled |= saved;
+    ctx.cancelled = if (fib.cancel_mask_depth > 0) 0 else fib.cancelled;
 }
 
-fn stepFiber(fib: *WasmFiber) void {
+fn joinTargetCreatesCycle(self: *WasmFiber, target: *WasmFiber) bool {
+    var cur: ?*WasmFiber = target;
+    var depth: usize = 0;
+    while (cur) |node| : (depth += 1) {
+        if (node == self) return true;
+        if (depth >= 1024) return true;
+        cur = node.join_target;
+    }
+    return false;
+}
+
+pub fn stepFiber(fib: *WasmFiber) void {
     if (fib.finished) return;
+    const prev_id = g_current_fiber_id;
+    g_current_fiber_id = fib.id;
+    defer g_current_fiber_id = prev_id;
+    wasmFiberRetain(fib);
+    defer wasmFiberUnref(fib);
+    if (fib.in_ready) _ = readyRemove(fib);
+    if (fib.in_sleep) _ = sleepRemove(fib);
     if (fib.park_kind == .join) {
         if (fib.join_target) |t| {
             if (!t.finished) {
-                readyPush(fib);
-                return;
+                if (fib.cancelled != 0 and fib.cancel_mask_depth == 0) {
+                    setJoinTarget(fib, null);
+                    fib.park_kind = .none;
+                } else if (joinTargetCreatesCycle(fib, t) or (g_ready_head == null and g_sleep_head == null and !t.in_ready and !t.in_sleep)) {
+                    setJoinTarget(fib, null);
+                    fib.park_kind = .none;
+                } else {
+                    readyPush(fib);
+                    return;
+                }
+            } else {
+                setJoinTarget(fib, null);
+                fib.park_kind = .none;
             }
+        } else {
+            fib.park_kind = .none;
         }
-        fib.park_kind = .none;
-        fib.join_target = null;
     } else if (fib.park_kind == .requeue) {
         fib.park_kind = .none;
     }
 
     var ctx: abi.TkyFiberCtx = .{
         .reductions = abi.REDUCTION_BUDGET,
-        .cancelled = fib.cancelled,
+        .cancelled = if (fib.cancel_mask_depth > 0) 0 else fib.cancelled,
         .worker_id = 0,
-        .cancel_mask_depth = 0,
+        .cancel_mask_depth = fib.cancel_mask_depth,
         .fiber = @ptrCast(fib),
         .fuel = abi.FUEL_BUDGET,
         ._fuel_pad = 0,
     };
+    checkDeadline(&ctx, fib);
     const base_env = rc.tky_shared_env_ptr(fib.shared_env);
     var budget: usize = 4096;
     while (fib.top_frame) |top| {
         if (budget == 0) {
-            fib.cancelled = ctx.cancelled;
+            fib.cancelled |= ctx.cancelled;
+            fib.cancel_mask_depth = ctx.cancel_mask_depth;
             fib.park_kind = .requeue;
             readyPush(fib);
             return;
         }
         budget -= 1;
+        checkDeadline(&ctx, fib);
         const env = effectiveEnv(top, base_env);
         var out_st: c_int = abi.TKY_DONE_OK;
         var out_val: abi.TkyOutcome = .{};
@@ -332,7 +499,8 @@ fn stepFiber(fib: *WasmFiber) void {
         }
         if (poll == abi.TKY_CORO_SUSPENDED) {
             rc.release(out_val.value);
-            fib.cancelled = ctx.cancelled;
+            fib.cancelled |= ctx.cancelled;
+            fib.cancel_mask_depth = ctx.cancel_mask_depth;
             if (fib.park_kind == .sleep) {
                 sleepPush(fib);
             } else {
@@ -349,20 +517,31 @@ fn stepFiber(fib: *WasmFiber) void {
             fib.resume_status = out_st;
             fib.resume_val = out_val.value;
         } else {
+            fib.cancelled |= ctx.cancelled;
+            fib.cancel_mask_depth = ctx.cancel_mask_depth;
+            setJoinTarget(fib, null);
             fib.status = out_st;
             fib.outcome = out_val;
             fib.finished = true;
             return;
         }
     }
+    setJoinTarget(fib, null);
     fib.finished = true;
 }
 
 fn driveFiberToFrame(ctx: *abi.TkyFiberCtx, env: *const abi.TkyEnv, fib: *WasmFiber, stop_parent: ?*abi.TkyCoroFrame, out: *abi.TkyOutcome) c_int {
+    const prev_id = g_current_fiber_id;
+    g_current_fiber_id = fib.id;
+    defer g_current_fiber_id = prev_id;
+    wasmFiberRetain(fib);
+    defer wasmFiberUnref(fib);
     var cur_st: c_int = abi.TKY_DONE_OK;
     var cur_val: abi.TkyVal = abi.tkyUnit();
+    fib.cancel_mask_depth = ctx.cancel_mask_depth;
     while (fib.top_frame) |top| {
         if (top == stop_parent) break;
+        checkDeadline(ctx, fib);
         const e = effectiveEnv(top, env);
         var out_st: c_int = abi.TKY_DONE_OK;
         var out_val: abi.TkyOutcome = .{};
@@ -375,11 +554,17 @@ fn driveFiberToFrame(ctx: *abi.TkyFiberCtx, env: *const abi.TkyEnv, fib: *WasmFi
         }
         if (poll == abi.TKY_CORO_SUSPENDED) {
             rc.release(out_val.value);
+            fib.cancelled |= ctx.cancelled;
+            fib.cancel_mask_depth = ctx.cancel_mask_depth;
             if (fib.park_kind == .sleep) {
                 const target_wake = fib.wake_ms;
-                while (readyPop()) |other| {
+                const snap = readyCount();
+                var i: usize = 0;
+                while (i < snap) : (i += 1) {
+                    const other = readyPop() orelse break;
                     const saved_fib = ctx.fiber;
                     stepFiber(other);
+                    wasmFiberUnref(other);
                     ctx.fiber = saved_fib;
                 }
                 if (target_wake > g_virtual_ms) g_virtual_ms = target_wake;
@@ -387,25 +572,62 @@ fn driveFiberToFrame(ctx: *abi.TkyFiberCtx, env: *const abi.TkyEnv, fib: *WasmFi
             } else if (readyPop()) |other| {
                 const saved_fib = ctx.fiber;
                 stepFiber(other);
+                wasmFiberUnref(other);
                 ctx.fiber = saved_fib;
             }
             if (fib.park_kind == .join) {
+                var join_stalled = false;
                 if (fib.join_target) |jt| {
+                    wasmFiberRetain(jt);
+                    defer wasmFiberUnref(jt);
+                    var stall_steps: usize = 0;
                     while (!jt.finished) {
+                        if (abi.isCancelled(ctx) or joinTargetCreatesCycle(fib, jt)) {
+                            join_stalled = true;
+                            break;
+                        }
                         if (readyPop()) |next| {
                             const saved_fib = ctx.fiber;
                             stepFiber(next);
+                            wasmFiberUnref(next);
                             ctx.fiber = saved_fib;
                         } else if (!sleepWakeEarliest()) {
+                            stall_steps += 1;
+                            if (stall_steps > 4096) {
+                                join_stalled = true;
+                                break;
+                            }
                             const saved_fib = ctx.fiber;
                             stepFiber(jt);
                             ctx.fiber = saved_fib;
+                            if (!jt.finished and !jt.in_ready and !jt.in_sleep) {
+                                join_stalled = true;
+                                break;
+                            }
                         }
                     }
                 }
-                fib.join_target = null;
+                setJoinTarget(fib, null);
+                if (join_stalled) {
+                    if (ctx.cancel_mask_depth == 0) {
+                        fib.cancelled = 1;
+                        ctx.cancelled = 1;
+                    } else {
+                        while (fib.top_frame) |fr| {
+                            if (fr == stop_parent) break;
+                            const parent = fr.parent;
+                            fr.drop_fn(fr);
+                            fib.top_frame = parent;
+                        }
+                        fib.park_kind = .none;
+                        out.value = abi.tkyUnit();
+                        return abi.TKY_DONE_CANCELLED;
+                    }
+                }
             }
             fib.park_kind = .none;
+            ctx.cancel_mask_depth = fib.cancel_mask_depth;
+            ctx.cancelled = if (fib.cancel_mask_depth > 0) 0 else fib.cancelled;
             continue;
         }
         const parent = top.parent;
@@ -510,7 +732,7 @@ pub export fn tky_coro_park_sleep_ms(
     const f: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
     frame.state = resume_state;
     f.park_kind = .sleep;
-    f.wake_ms = g_virtual_ms + ms;
+    f.wake_ms = g_virtual_ms +| ms;
     return abi.TKY_CORO_SUSPENDED;
 }
 
@@ -522,7 +744,17 @@ pub export fn tky_coro_park_join(
     out_status: *c_int,
     out_val: *abi.TkyOutcome,
 ) callconv(.c) c_int {
-    const h: *TkyFiberHandle = @ptrCast(@alignCast(fiber_val.payload.obj.?));
+    if (abi.isCancelled(ctx)) {
+        out_val.value = abi.tkyUnit();
+        out_status.* = abi.TKY_DONE_CANCELLED;
+        return abi.TKY_CORO_READY;
+    }
+    const fobj = abi.tkyValAsObj(fiber_val, abi.TKY_OBJ_FIBER) orelse {
+        out_val.value = abi.tkyUnit();
+        out_status.* = abi.TKY_DONE_CANCELLED;
+        return abi.TKY_CORO_READY;
+    };
+    const h: *TkyFiberHandle = @ptrCast(@alignCast(fobj));
     if (h.wasm_fiber) |wf| {
         if (wf.finished) {
             out_val.value = rc.retain(wf.outcome.value);
@@ -530,8 +762,13 @@ pub export fn tky_coro_park_join(
             return abi.TKY_CORO_READY;
         }
         const self: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
+        if (joinTargetCreatesCycle(self, wf) or (!wf.in_ready and !wf.in_sleep and g_ready_head == null and g_sleep_head == null)) {
+            out_val.value = abi.tkyUnit();
+            out_status.* = abi.TKY_DONE_CANCELLED;
+            return abi.TKY_CORO_READY;
+        }
         self.park_kind = .join;
-        self.join_target = wf;
+        setJoinTarget(self, wf);
         return abi.TKY_CORO_SUSPENDED;
     }
     out_val.value = rc.retain(h.value);
@@ -558,12 +795,7 @@ pub export fn tky_coro_park_deferred_await(
         out_status.* = abi.TKY_DONE_OK;
         return abi.TKY_CORO_READY;
     }
-    if (abi.isCancelled(ctx)) {
-        out_val.value = abi.tkyUnit();
-        out_status.* = abi.TKY_DONE_CANCELLED;
-        return abi.TKY_CORO_READY;
-    }
-    if (g_ready_head == null) {
+    if (abi.isCancelled(ctx) or checkParkStall()) {
         out_val.value = abi.tkyUnit();
         out_status.* = abi.TKY_DONE_CANCELLED;
         return abi.TKY_CORO_READY;
@@ -589,12 +821,11 @@ pub export fn tky_coro_park_queue_offer(
     };
     const q: *TkyQueue = @ptrCast(@alignCast(obj));
     if (q.cap == 0 or q.len < q.cap) {
-        _ = tky_queue_offer(ctx, qv, v);
+        out_status.* = tky_queue_offer(ctx, qv, v);
         out_val.value = abi.tkyUnit();
-        out_status.* = abi.TKY_DONE_OK;
         return abi.TKY_CORO_READY;
     }
-    if (abi.isCancelled(ctx) or g_ready_head == null) {
+    if (abi.isCancelled(ctx) or checkParkStall()) {
         out_val.value = abi.tkyUnit();
         out_status.* = abi.TKY_DONE_CANCELLED;
         return abi.TKY_CORO_READY;
@@ -622,7 +853,7 @@ pub export fn tky_coro_park_queue_take(
         out_status.* = tky_queue_take(ctx, qv, out_val);
         return abi.TKY_CORO_READY;
     }
-    if (abi.isCancelled(ctx) or g_ready_head == null) {
+    if (abi.isCancelled(ctx) or checkParkStall()) {
         out_val.value = abi.tkyUnit();
         out_status.* = abi.TKY_DONE_CANCELLED;
         return abi.TKY_CORO_READY;
@@ -633,865 +864,13 @@ pub export fn tky_coro_park_queue_take(
 }
 
 // ============================================================================
-// Stackless Coroutine Combinator Frames (10 constructors matching fiber.zig)
-// ============================================================================
-
-fn pushThunkOrFallback(ctx: *abi.TkyFiberCtx, env: ?*const abi.TkyEnv, thunk: abi.TkyVal, argc: u32, argv: ?[*]const abi.TkyVal, resume_state: i32, parent: *abi.TkyCoroFrame, out_st: *c_int, out_val: *abi.TkyOutcome) c_int {
-    if (tky_coro_from_closure(thunk, argc, argv)) |child| {
-        return tky_coro_push_frame(ctx, child, resume_state, parent);
-    }
-    out_st.* = rc.tky_closure_call(ctx, env, thunk, argc, argv, out_val);
-    return abi.TKY_CORO_READY;
-}
-
-const TkyFiberZipFrame = extern struct {
-    hdr: abi.TkyCoroFrame = undefined,
-    left_thunk: abi.TkyVal = .{},
-    right_thunk: abi.TkyVal = .{},
-    left_val: abi.TkyVal = .{},
-};
-
-fn fiberZipDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-    const f: *TkyFiberZipFrame = @ptrCast(@alignCast(raw.?));
-    rc.release(f.left_thunk);
-    rc.release(f.right_thunk);
-    rc.release(f.left_val);
-    rc.tky_shared_env_unref(f.hdr.owned_env);
-    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyFiberZipFrame));
-}
-
-fn fiberZipResume(ctx_o: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, r_st: c_int, r_val: abi.TkyVal, out_st: ?*c_int, out_val: ?*abi.TkyOutcome) callconv(.c) c_int {
-    const ctx = ctx_o.?;
-    const f: *TkyFiberZipFrame = @ptrCast(@alignCast(raw.?));
-    if (f.hdr.state == 0) {
-        rc.release(r_val);
-        var st: c_int = abi.TKY_DONE_OK;
-        var res: abi.TkyOutcome = .{};
-        const p = pushThunkOrFallback(ctx, env, f.left_thunk, 0, null, 1, &f.hdr, &st, &res);
-        if (p != abi.TKY_CORO_READY) return p;
-        if (st != abi.TKY_DONE_OK) {
-            out_st.?.* = st;
-            out_val.?.* = res;
-            return abi.TKY_CORO_READY;
-        }
-        f.left_val = res.value;
-        f.hdr.state = 2;
-        const p2 = pushThunkOrFallback(ctx, env, f.right_thunk, 0, null, 2, &f.hdr, &st, &res);
-        if (p2 != abi.TKY_CORO_READY) return p2;
-        if (st != abi.TKY_DONE_OK) {
-            out_st.?.* = st;
-            out_val.?.* = res;
-            return abi.TKY_CORO_READY;
-        }
-        var pair = [2]abi.TkyVal{ f.left_val, res.value };
-        out_val.?.* = .{ .value = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &pair) };
-        rc.release(f.left_val);
-        f.left_val = abi.tkyUnit();
-        rc.release(res.value);
-        out_st.?.* = abi.TKY_DONE_OK;
-        return abi.TKY_CORO_READY;
-    }
-    if (f.hdr.state == 1) {
-        if (r_st != abi.TKY_DONE_OK) {
-            out_st.?.* = r_st;
-            out_val.?.* = .{ .value = r_val };
-            return abi.TKY_CORO_READY;
-        }
-        f.left_val = r_val;
-        var st: c_int = abi.TKY_DONE_OK;
-        var res: abi.TkyOutcome = .{};
-        const p2 = pushThunkOrFallback(ctx, env, f.right_thunk, 0, null, 2, &f.hdr, &st, &res);
-        if (p2 != abi.TKY_CORO_READY) return p2;
-        if (st != abi.TKY_DONE_OK) {
-            out_st.?.* = st;
-            out_val.?.* = res;
-            return abi.TKY_CORO_READY;
-        }
-        var pair = [2]abi.TkyVal{ f.left_val, res.value };
-        out_val.?.* = .{ .value = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &pair) };
-        rc.release(f.left_val);
-        f.left_val = abi.tkyUnit();
-        rc.release(res.value);
-        out_st.?.* = abi.TKY_DONE_OK;
-        return abi.TKY_CORO_READY;
-    }
-    if (r_st != abi.TKY_DONE_OK) {
-        out_st.?.* = r_st;
-        out_val.?.* = .{ .value = r_val };
-        return abi.TKY_CORO_READY;
-    }
-    var pair = [2]abi.TkyVal{ f.left_val, r_val };
-    out_val.?.* = .{ .value = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &pair) };
-    rc.release(f.left_val);
-    f.left_val = abi.tkyUnit();
-    rc.release(r_val);
-    out_st.?.* = abi.TKY_DONE_OK;
-    return abi.TKY_CORO_READY;
-}
-
-pub export fn tky_coro_new_fiber_zip(env: ?*const abi.TkyEnv, left_thunk: abi.TkyVal, right_thunk: abi.TkyVal) callconv(.c) *abi.TkyCoroFrame {
-    const f = allocCoroFrame(TkyFiberZipFrame, fiberZipResume, fiberZipDrop);
-    f.hdr.owned_env = rc.sharedEnvFromRaw(env);
-    f.left_thunk = rc.retain(left_thunk);
-    f.right_thunk = rc.retain(right_thunk);
-    return &f.hdr;
-}
-
-const TkyFiberAllFrame = extern struct {
-    hdr: abi.TkyCoroFrame = undefined,
-    thunk_list: abi.TkyVal = .{},
-    vals: ?[*]abi.TkyVal = null,
-    count: u32 = 0,
-    idx: u32 = 0,
-};
-
-fn fiberAllDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-    const f: *TkyFiberAllFrame = @ptrCast(@alignCast(raw.?));
-    if (f.vals) |vs| {
-        for (0..f.count) |i| rc.release(vs[i]);
-        rc.tky_coro_free(@ptrCast(vs), @sizeOf(abi.TkyVal) * f.count);
-    }
-    rc.release(f.thunk_list);
-    rc.tky_shared_env_unref(f.hdr.owned_env);
-    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyFiberAllFrame));
-}
-
-fn fiberAllArrayResume(ctx_o: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, r_st: c_int, r_val: abi.TkyVal, out_st: ?*c_int, out_val: ?*abi.TkyOutcome) callconv(.c) c_int {
-    const ctx = ctx_o.?;
-    const f: *TkyFiberAllFrame = @ptrCast(@alignCast(raw.?));
-    if (f.hdr.state == 0) {
-        rc.release(r_val);
-        const n_i64 = collections.tky_array_len(f.thunk_list);
-        f.count = if (n_i64 > 0) @intCast(n_i64) else 0;
-        if (f.count == 0) {
-            out_st.?.* = abi.TKY_DONE_OK;
-            out_val.?.* = .{ .value = collections.tky_array_empty() };
-            return abi.TKY_CORO_READY;
-        }
-        const vs: [*]abi.TkyVal = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(abi.TkyVal) * f.count).?));
-        for (0..f.count) |i| vs[i] = abi.tkyUnit();
-        f.vals = vs;
-        f.idx = 0;
-    } else {
-        if (r_st != abi.TKY_DONE_OK) {
-            out_st.?.* = r_st;
-            out_val.?.* = .{ .value = r_val };
-            return abi.TKY_CORO_READY;
-        }
-        f.vals.?[f.idx] = r_val;
-        f.idx += 1;
-    }
-    while (f.idx < f.count) {
-        const th = collections.tky_array_get(f.thunk_list, @intCast(f.idx));
-        var st: c_int = abi.TKY_DONE_OK;
-        var res: abi.TkyOutcome = .{};
-        const p = pushThunkOrFallback(ctx, env, th, 0, null, 1, &f.hdr, &st, &res);
-        rc.release(th);
-        if (p != abi.TKY_CORO_READY) return p;
-        if (st != abi.TKY_DONE_OK) {
-            out_st.?.* = st;
-            out_val.?.* = res;
-            return abi.TKY_CORO_READY;
-        }
-        f.vals.?[f.idx] = res.value;
-        f.idx += 1;
-    }
-    out_st.?.* = abi.TKY_DONE_OK;
-    out_val.?.* = .{ .value = collections.tky_array_new(f.count, f.vals) };
-    return abi.TKY_CORO_READY;
-}
-
-pub export fn tky_coro_new_fiber_all_array(env: ?*const abi.TkyEnv, thunk_arr: abi.TkyVal) callconv(.c) *abi.TkyCoroFrame {
-    const f = allocCoroFrame(TkyFiberAllFrame, fiberAllArrayResume, fiberAllDrop);
-    f.hdr.owned_env = rc.sharedEnvFromRaw(env);
-    f.thunk_list = rc.retain(thunk_arr);
-    return &f.hdr;
-}
-
-const TkyScopeAcqRelFrame = extern struct {
-    hdr: abi.TkyCoroFrame = undefined,
-    acq_thunk: abi.TkyVal = .{},
-    rel_fn: abi.TkyVal = .{},
-    use_fn: abi.TkyVal = .{},
-    resource: abi.TkyVal = .{},
-    saved_val: abi.TkyVal = .{},
-    saved_status: c_int = abi.TKY_DONE_OK,
-    saved_cancel: u32 = 0,
-};
-
-fn scopeAcqRelDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-    const f: *TkyScopeAcqRelFrame = @ptrCast(@alignCast(raw.?));
-    rc.release(f.acq_thunk);
-    rc.release(f.rel_fn);
-    rc.release(f.use_fn);
-    rc.release(f.resource);
-    rc.release(f.saved_val);
-    rc.tky_shared_env_unref(f.hdr.owned_env);
-    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyScopeAcqRelFrame));
-}
-
-fn scopeAcqRelResume(ctx_o: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, r_st: c_int, r_val: abi.TkyVal, out_st: ?*c_int, out_val: ?*abi.TkyOutcome) callconv(.c) c_int {
-    const ctx = ctx_o.?;
-    const fib: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
-    const f: *TkyScopeAcqRelFrame = @ptrCast(@alignCast(raw.?));
-    if (f.hdr.state == 0) {
-        rc.release(r_val);
-        var st: c_int = abi.TKY_DONE_OK;
-        var res: abi.TkyOutcome = .{};
-        const p = pushThunkOrFallback(ctx, env, f.acq_thunk, 0, null, 1, &f.hdr, &st, &res);
-        if (p != abi.TKY_CORO_READY) return p;
-        if (st != abi.TKY_DONE_OK) {
-            out_st.?.* = st;
-            out_val.?.* = res;
-            return abi.TKY_CORO_READY;
-        }
-        f.resource = res.value;
-        var args = [1]abi.TkyVal{f.resource};
-        const p2 = pushThunkOrFallback(ctx, env, f.use_fn, 1, &args, 2, &f.hdr, &st, &res);
-        if (p2 != abi.TKY_CORO_READY) return p2;
-        f.saved_status = st;
-        f.saved_val = res.value;
-        f.saved_cancel = saveAndMaskCancel(ctx, fib);
-        const p3 = pushThunkOrFallback(ctx, env, f.rel_fn, 1, &args, 3, &f.hdr, &st, &res);
-        if (p3 != abi.TKY_CORO_READY) return p3;
-        rc.release(res.value);
-        restoreCancel(ctx, fib, f.saved_cancel);
-        out_st.?.* = f.saved_status;
-        out_val.?.* = .{ .value = f.saved_val };
-        f.saved_val = abi.tkyUnit();
-        return abi.TKY_CORO_READY;
-    }
-    if (f.hdr.state == 1) {
-        if (r_st != abi.TKY_DONE_OK) {
-            out_st.?.* = r_st;
-            out_val.?.* = .{ .value = r_val };
-            return abi.TKY_CORO_READY;
-        }
-        f.resource = r_val;
-        var args = [1]abi.TkyVal{f.resource};
-        var st: c_int = abi.TKY_DONE_OK;
-        var res: abi.TkyOutcome = .{};
-        const p2 = pushThunkOrFallback(ctx, env, f.use_fn, 1, &args, 2, &f.hdr, &st, &res);
-        if (p2 != abi.TKY_CORO_READY) return p2;
-        f.saved_status = st;
-        f.saved_val = res.value;
-        f.saved_cancel = saveAndMaskCancel(ctx, fib);
-        const p3 = pushThunkOrFallback(ctx, env, f.rel_fn, 1, &args, 3, &f.hdr, &st, &res);
-        if (p3 != abi.TKY_CORO_READY) return p3;
-        rc.release(res.value);
-        restoreCancel(ctx, fib, f.saved_cancel);
-        out_st.?.* = f.saved_status;
-        out_val.?.* = .{ .value = f.saved_val };
-        f.saved_val = abi.tkyUnit();
-        return abi.TKY_CORO_READY;
-    }
-    if (f.hdr.state == 2) {
-        f.saved_status = r_st;
-        f.saved_val = r_val;
-        f.saved_cancel = saveAndMaskCancel(ctx, fib);
-        var args = [1]abi.TkyVal{f.resource};
-        var st: c_int = abi.TKY_DONE_OK;
-        var res: abi.TkyOutcome = .{};
-        const p3 = pushThunkOrFallback(ctx, env, f.rel_fn, 1, &args, 3, &f.hdr, &st, &res);
-        if (p3 != abi.TKY_CORO_READY) return p3;
-        rc.release(res.value);
-        restoreCancel(ctx, fib, f.saved_cancel);
-        out_st.?.* = f.saved_status;
-        out_val.?.* = .{ .value = f.saved_val };
-        f.saved_val = abi.tkyUnit();
-        return abi.TKY_CORO_READY;
-    }
-    rc.release(r_val);
-    restoreCancel(ctx, fib, f.saved_cancel);
-    out_st.?.* = f.saved_status;
-    out_val.?.* = .{ .value = f.saved_val };
-    f.saved_val = abi.tkyUnit();
-    return abi.TKY_CORO_READY;
-}
-
-pub export fn tky_coro_new_scope_acquire_release(env: ?*const abi.TkyEnv, acq_thunk: abi.TkyVal, rel_fn: abi.TkyVal, use_fn: abi.TkyVal) callconv(.c) *abi.TkyCoroFrame {
-    const f = allocCoroFrame(TkyScopeAcqRelFrame, scopeAcqRelResume, scopeAcqRelDrop);
-    f.hdr.owned_env = rc.sharedEnvFromRaw(env);
-    f.acq_thunk = rc.retain(acq_thunk);
-    f.rel_fn = rc.retain(rel_fn);
-    f.use_fn = rc.retain(use_fn);
-    return &f.hdr;
-}
-
-const TkyScopeHookFrame = extern struct {
-    hdr: abi.TkyCoroFrame = undefined,
-    body_thunk: abi.TkyVal = .{},
-    hook_thunk: abi.TkyVal = .{},
-    saved_val: abi.TkyVal = .{},
-    saved_status: c_int = abi.TKY_DONE_OK,
-    saved_cancel: u32 = 0,
-    only_on_interrupt: bool = false,
-};
-
-fn scopeHookDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-    const f: *TkyScopeHookFrame = @ptrCast(@alignCast(raw.?));
-    rc.release(f.body_thunk);
-    rc.release(f.hook_thunk);
-    rc.release(f.saved_val);
-    rc.tky_shared_env_unref(f.hdr.owned_env);
-    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyScopeHookFrame));
-}
-
-fn scopeHookResume(ctx_o: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, r_st: c_int, r_val: abi.TkyVal, out_st: ?*c_int, out_val: ?*abi.TkyOutcome) callconv(.c) c_int {
-    const ctx = ctx_o.?;
-    const fib: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
-    const f: *TkyScopeHookFrame = @ptrCast(@alignCast(raw.?));
-    if (f.hdr.state == 0) {
-        rc.release(r_val);
-        var st: c_int = abi.TKY_DONE_OK;
-        var res: abi.TkyOutcome = .{};
-        const p = pushThunkOrFallback(ctx, env, f.body_thunk, 0, null, 1, &f.hdr, &st, &res);
-        if (p != abi.TKY_CORO_READY) return p;
-        if (f.only_on_interrupt and st != abi.TKY_DONE_CANCELLED) {
-            out_st.?.* = st;
-            out_val.?.* = res;
-            return abi.TKY_CORO_READY;
-        }
-        f.saved_status = st;
-        f.saved_val = res.value;
-        f.saved_cancel = saveAndMaskCancel(ctx, fib);
-        const p2 = pushThunkOrFallback(ctx, env, f.hook_thunk, 0, null, 2, &f.hdr, &st, &res);
-        if (p2 != abi.TKY_CORO_READY) return p2;
-        rc.release(res.value);
-        restoreCancel(ctx, fib, f.saved_cancel);
-        out_st.?.* = f.saved_status;
-        out_val.?.* = .{ .value = f.saved_val };
-        f.saved_val = abi.tkyUnit();
-        return abi.TKY_CORO_READY;
-    }
-    if (f.hdr.state == 1) {
-        if (f.only_on_interrupt and r_st != abi.TKY_DONE_CANCELLED) {
-            out_st.?.* = r_st;
-            out_val.?.* = .{ .value = r_val };
-            return abi.TKY_CORO_READY;
-        }
-        f.saved_status = r_st;
-        f.saved_val = r_val;
-        f.saved_cancel = saveAndMaskCancel(ctx, fib);
-        var st: c_int = abi.TKY_DONE_OK;
-        var res: abi.TkyOutcome = .{};
-        const p2 = pushThunkOrFallback(ctx, env, f.hook_thunk, 0, null, 2, &f.hdr, &st, &res);
-        if (p2 != abi.TKY_CORO_READY) return p2;
-        rc.release(res.value);
-        restoreCancel(ctx, fib, f.saved_cancel);
-        out_st.?.* = f.saved_status;
-        out_val.?.* = .{ .value = f.saved_val };
-        f.saved_val = abi.tkyUnit();
-        return abi.TKY_CORO_READY;
-    }
-    rc.release(r_val);
-    restoreCancel(ctx, fib, f.saved_cancel);
-    out_st.?.* = f.saved_status;
-    out_val.?.* = .{ .value = f.saved_val };
-    f.saved_val = abi.tkyUnit();
-    return abi.TKY_CORO_READY;
-}
-
-pub export fn tky_coro_new_scope_ensuring(env: ?*const abi.TkyEnv, body_thunk: abi.TkyVal, fin_thunk: abi.TkyVal) callconv(.c) *abi.TkyCoroFrame {
-    const f = allocCoroFrame(TkyScopeHookFrame, scopeHookResume, scopeHookDrop);
-    f.hdr.owned_env = rc.sharedEnvFromRaw(env);
-    f.body_thunk = rc.retain(body_thunk);
-    f.hook_thunk = rc.retain(fin_thunk);
-    f.only_on_interrupt = false;
-    return &f.hdr;
-}
-
-pub export fn tky_coro_new_scope_on_interrupt(env: ?*const abi.TkyEnv, body_thunk: abi.TkyVal, int_thunk: abi.TkyVal) callconv(.c) *abi.TkyCoroFrame {
-    const f = allocCoroFrame(TkyScopeHookFrame, scopeHookResume, scopeHookDrop);
-    f.hdr.owned_env = rc.sharedEnvFromRaw(env);
-    f.body_thunk = rc.retain(body_thunk);
-    f.hook_thunk = rc.retain(int_thunk);
-    f.only_on_interrupt = true;
-    return &f.hdr;
-}
-
-const TkyFiberRaceFrame = extern struct {
-    hdr: abi.TkyCoroFrame = undefined,
-    left_thunk: abi.TkyVal = .{},
-    right_thunk: abi.TkyVal = .{},
-};
-
-fn fiberRaceDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-    const f: *TkyFiberRaceFrame = @ptrCast(@alignCast(raw.?));
-    rc.release(f.left_thunk);
-    rc.release(f.right_thunk);
-    rc.tky_shared_env_unref(f.hdr.owned_env);
-    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyFiberRaceFrame));
-}
-
-fn spawnCoroFiber(env: ?*const abi.TkyEnv, thunk: abi.TkyVal) ?*WasmFiber {
-    const obj = abi.tkyValAsObj(thunk, abi.TKY_OBJ_CLOSURE) orelse return null;
-    const c: *const abi.TkyClosure = @ptrCast(@alignCast(obj));
-    if (c.coro_create_fn == null) return null;
-    const frame = tky_coro_from_closure(thunk, 0, null) orelse return null;
-    const wf: *WasmFiber = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(WasmFiber), "WasmFiber").?));
-    wf.* = .{
-        .top_frame = frame,
-        .shared_env = rc.sharedEnvFromRaw(env),
-        .refs = 1,
-    };
-    g_stackless_spawned += 1;
-    return wf;
-}
-
-fn runCooperativeRace(
-    ctx: *abi.TkyFiberCtx,
-    env: ?*const abi.TkyEnv,
-    left_thunk: abi.TkyVal,
-    right_thunk: abi.TkyVal,
-    out_st: *c_int,
-    out_val: *abi.TkyOutcome,
-) bool {
-    const lf = spawnCoroFiber(env, left_thunk) orelse return false;
-    const rf = spawnCoroFiber(env, right_thunk) orelse {
-        wasmFiberUnref(lf);
-        return false;
-    };
-    const saved_fib = ctx.fiber;
-    defer ctx.fiber = saved_fib;
-    readyPush(lf);
-    readyPush(rf);
-    while (!lf.finished and !rf.finished) {
-        if (readyPop()) |next| {
-            stepFiber(next);
-        } else if (!sleepWakeEarliest()) {
-            stepFiber(lf);
-            if (!lf.finished) stepFiber(rf);
-        }
-    }
-    const winner = if (lf.finished) lf else rf;
-    const loser = if (lf.finished) rf else lf;
-    loser.cancelled = 1;
-    if (sleepRemove(loser)) {
-        loser.park_kind = .none;
-        readyPush(loser);
-    }
-    while (!loser.finished) {
-        if (readyPop()) |next| {
-            stepFiber(next);
-        } else if (!sleepWakeEarliest()) {
-            stepFiber(loser);
-        }
-    }
-    out_st.* = winner.status;
-    out_val.* = .{ .value = rc.retain(winner.outcome.value) };
-    wasmFiberUnref(lf);
-    wasmFiberUnref(rf);
-    return true;
-}
-
-fn fiberRaceResume(ctx_o: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, r_st: c_int, r_val: abi.TkyVal, out_st: ?*c_int, out_val: ?*abi.TkyOutcome) callconv(.c) c_int {
-    const f: *TkyFiberRaceFrame = @ptrCast(@alignCast(raw.?));
-    if (f.hdr.state == 0) {
-        rc.release(r_val);
-        if (abi.tkyValAsObj(f.right_thunk, abi.TKY_OBJ_CLOSURE) != null) {
-            if (runCooperativeRace(ctx_o.?, env, f.left_thunk, f.right_thunk, out_st.?, out_val.?)) {
-                return abi.TKY_CORO_READY;
-            }
-        }
-        return pushThunkOrFallback(ctx_o.?, env, f.left_thunk, 0, null, 1, &f.hdr, out_st.?, out_val.?);
-    }
-    out_st.?.* = r_st;
-    out_val.?.* = .{ .value = r_val };
-    return abi.TKY_CORO_READY;
-}
-
-pub export fn tky_coro_new_fiber_race(env: ?*const abi.TkyEnv, left_thunk: abi.TkyVal, right_thunk: abi.TkyVal) callconv(.c) *abi.TkyCoroFrame {
-    const f = allocCoroFrame(TkyFiberRaceFrame, fiberRaceResume, fiberRaceDrop);
-    f.hdr.owned_env = rc.sharedEnvFromRaw(env);
-    f.left_thunk = rc.retain(left_thunk);
-    f.right_thunk = rc.retain(right_thunk);
-    return &f.hdr;
-}
-
-pub export fn tky_coro_new_clock_timeout(env: ?*const abi.TkyEnv, _: i64, thunk: abi.TkyVal) callconv(.c) *abi.TkyCoroFrame {
-    const f = allocCoroFrame(TkyFiberRaceFrame, fiberRaceResume, fiberRaceDrop);
-    f.hdr.owned_env = rc.sharedEnvFromRaw(env);
-    f.left_thunk = rc.retain(thunk);
-    f.right_thunk = abi.tkyUnit();
-    return &f.hdr;
-}
-
-const TkyScheduleRetryFrame = extern struct {
-    hdr: abi.TkyCoroFrame = undefined,
-    sched: abi.TkyVal = .{},
-    thunk: abi.TkyVal = .{},
-    attempt: i64 = 0,
-    max_r: i64 = 0,
-};
-
-fn scheduleRetryDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-    const f: *TkyScheduleRetryFrame = @ptrCast(@alignCast(raw.?));
-    rc.release(f.sched);
-    rc.release(f.thunk);
-    rc.tky_shared_env_unref(f.hdr.owned_env);
-    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyScheduleRetryFrame));
-}
-
-fn scheduleRetryResume(ctx_o: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, r_st: c_int, r_val: abi.TkyVal, out_st: ?*c_int, out_val: ?*abi.TkyOutcome) callconv(.c) c_int {
-    const f: *TkyScheduleRetryFrame = @ptrCast(@alignCast(raw.?));
-    if (f.hdr.state == 0) {
-        rc.release(r_val);
-        if (abi.tkyValAsObj(f.sched, abi.TKY_OBJ_SCHEDULE)) |obj| {
-            const s: *const TkySchedule = @ptrCast(@alignCast(obj));
-            f.max_r = s.max_retries;
-        }
-    } else {
-        if (r_st == abi.TKY_DONE_OK or f.attempt >= f.max_r or r_st == abi.TKY_DONE_CANCELLED) {
-            out_st.?.* = r_st;
-            out_val.?.* = .{ .value = r_val };
-            return abi.TKY_CORO_READY;
-        }
-        rc.release(r_val);
-        f.attempt += 1;
-    }
-    while (true) {
-        var st: c_int = abi.TKY_DONE_OK;
-        var res: abi.TkyOutcome = .{};
-        const p = pushThunkOrFallback(ctx_o.?, env, f.thunk, 0, null, 1, &f.hdr, &st, &res);
-        if (p != abi.TKY_CORO_READY) return p;
-        if (st == abi.TKY_DONE_OK or f.attempt >= f.max_r or st == abi.TKY_DONE_CANCELLED) {
-            out_st.?.* = st;
-            out_val.?.* = res;
-            return abi.TKY_CORO_READY;
-        }
-        rc.release(res.value);
-        f.attempt += 1;
-    }
-}
-
-pub export fn tky_coro_new_schedule_retry(env: ?*const abi.TkyEnv, sched: abi.TkyVal, thunk: abi.TkyVal) callconv(.c) *abi.TkyCoroFrame {
-    const f = allocCoroFrame(TkyScheduleRetryFrame, scheduleRetryResume, scheduleRetryDrop);
-    f.hdr.owned_env = rc.sharedEnvFromRaw(env);
-    f.sched = rc.retain(sched);
-    f.thunk = rc.retain(thunk);
-    return &f.hdr;
-}
-
-const TkyLayerProvideFrame = extern struct {
-    hdr: abi.TkyCoroFrame = undefined,
-    layer: abi.TkyVal = .{},
-    body_thunk: abi.TkyVal = .{},
-    saved_val: abi.TkyVal = .{},
-    pending_res: abi.TkyVal = .{},
-    prev_caps: ?[*]abi.TkyVal = null,
-    built_vtables: ?[*]abi.TkyVal = null,
-    acquired_res: ?[*]abi.TkyVal = null,
-    acquired_rel: ?[*]abi.TkyVal = null,
-    mask_ctx: ?*abi.TkyFiberCtx = null,
-    n: usize = 0,
-    idx: usize = 0,
-    acquired: usize = 0,
-    unwind_idx: usize = 0,
-    saved_status: c_int = abi.TKY_DONE_OK,
-    masked: bool = false,
-};
-
-fn layerProvideSetCap(f: *TkyLayerProvideFrame, slot: u32, val: abi.TkyVal) void {
-    f.hdr.owned_env = rc.sharedEnvSetCapCow(f.hdr.owned_env, slot, val);
-}
-
-fn freeValSlice(ptr_opt: ?[*]abi.TkyVal, n: usize) void {
-    const ptr = ptr_opt orelse return;
-    for (0..n) |i| rc.release(ptr[i]);
-    rc.tky_coro_free(@ptrCast(ptr), @sizeOf(abi.TkyVal) * n);
-}
-
-fn layerProvideDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-    const f: *TkyLayerProvideFrame = @ptrCast(@alignCast(raw.?));
-    if (f.masked) {
-        if (f.mask_ctx) |mc| {
-            if (mc.cancel_mask_depth > 0) mc.cancel_mask_depth -= 1;
-        }
-        f.masked = false;
-    }
-    freeValSlice(f.prev_caps, f.n);
-    freeValSlice(f.built_vtables, f.n);
-    freeValSlice(f.acquired_res, f.n);
-    freeValSlice(f.acquired_rel, f.n);
-    rc.release(f.pending_res);
-    rc.release(f.saved_val);
-    rc.release(f.layer);
-    rc.release(f.body_thunk);
-    rc.tky_shared_env_unref(f.hdr.owned_env);
-    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyLayerProvideFrame));
-}
-
-fn layerProvideResume(ctx_o: ?*abi.TkyFiberCtx, env_in: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, rs_in: c_int, rv_in: abi.TkyVal, out_st: ?*c_int, out_val: ?*abi.TkyOutcome) callconv(.c) c_int {
-    const ctx = ctx_o.?;
-    const f: *TkyLayerProvideFrame = @ptrCast(@alignCast(raw.?));
-    var rs = rs_in;
-    var rv = rv_in;
-    var env = env_in;
-    const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
-
-    while (true) {
-        switch (f.hdr.state) {
-            0 => {
-                const l_obj = abi.tkyValAsObj(f.layer, abi.TKY_OBJ_LAYER) orelse {
-                    if (tky_coro_from_closure(f.body_thunk, 1, &unit_arg)) |child| {
-                        return tky_coro_replace_frame(ctx, child, &f.hdr);
-                    }
-                    out_st.?.* = rc.tky_closure_call(ctx, env, f.body_thunk, 1, &unit_arg, out_val.?);
-                    return abi.TKY_CORO_READY;
-                };
-                const l: *const abi.TkyLayer = @ptrCast(@alignCast(l_obj));
-                const n: usize = l.count;
-                f.n = n;
-                if (f.hdr.owned_env == null) {
-                    f.hdr.owned_env = rc.sharedEnvFromRaw(env);
-                }
-                if (n > 0) {
-                    f.prev_caps = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(abi.TkyVal) * n).?));
-                    f.built_vtables = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(abi.TkyVal) * n).?));
-                    f.acquired_res = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(abi.TkyVal) * n).?));
-                    f.acquired_rel = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(abi.TkyVal) * n).?));
-                }
-                f.idx = 0;
-                f.acquired = 0;
-                f.hdr.state = 1;
-            },
-            1 => {
-                const l: *const abi.TkyLayer = @ptrCast(@alignCast(f.layer.payload.obj.?));
-                const entries = l.entriesConstPtr();
-                while (f.idx < f.n) {
-                    const i = f.idx;
-                    const e = &entries[i];
-                    const cur_env_ptr = rc.tky_shared_env_ptr(f.hdr.owned_env);
-                    if (e.cap_slot < abi.MAX_CAPS) {
-                        rc.release(f.prev_caps.?[i]);
-                        f.prev_caps.?[i] = rc.retain(cur_env_ptr.caps[e.cap_slot]);
-                    }
-                    if (e.build_fn.tag == abi.TKY_TAG_UNIT) {
-                        f.built_vtables.?[i] = rc.retain(e.vtable);
-                        layerProvideSetCap(f, e.cap_slot, f.built_vtables.?[i]);
-                        env = rc.tky_shared_env_ptr(f.hdr.owned_env);
-                        f.idx += 1;
-                        f.acquired = f.idx;
-                        continue;
-                    }
-                    if (tky_coro_from_closure(e.build_fn, 1, &unit_arg)) |child| {
-                        const next_state: i32 = if (e.make_fn.tag == abi.TKY_TAG_UNIT) 2 else 3;
-                        return tky_coro_push_frame(ctx, child, next_state, &f.hdr);
-                    }
-                    var step_out: abi.TkyOutcome = .{};
-                    rs = rc.tky_closure_call(ctx, rc.tky_shared_env_ptr(f.hdr.owned_env), e.build_fn, 1, &unit_arg, &step_out);
-                    rv = step_out.value;
-                    f.hdr.state = if (e.make_fn.tag == abi.TKY_TAG_UNIT) 2 else 3;
-                    break;
-                }
-                if (f.hdr.state == 1) f.hdr.state = 6;
-            },
-            2 => {
-                if (rs != abi.TKY_DONE_OK) {
-                    f.saved_status = rs;
-                    f.saved_val = rv;
-                    f.unwind_idx = f.acquired;
-                    f.hdr.state = 8;
-                } else {
-                    const l: *const abi.TkyLayer = @ptrCast(@alignCast(f.layer.payload.obj.?));
-                    const e = &l.entriesConstPtr()[f.idx];
-                    f.built_vtables.?[f.idx] = rv;
-                    layerProvideSetCap(f, e.cap_slot, rv);
-                    env = rc.tky_shared_env_ptr(f.hdr.owned_env);
-                    f.idx += 1;
-                    f.acquired = f.idx;
-                    f.hdr.state = 1;
-                }
-            },
-            3 => {
-                if (rs != abi.TKY_DONE_OK) {
-                    f.saved_status = rs;
-                    f.saved_val = rv;
-                    f.unwind_idx = f.acquired;
-                    f.hdr.state = 8;
-                } else {
-                    f.pending_res = rv;
-                    f.hdr.state = 4;
-                }
-            },
-            4 => {
-                const l: *const abi.TkyLayer = @ptrCast(@alignCast(f.layer.payload.obj.?));
-                const e = &l.entriesConstPtr()[f.idx];
-                const res_arg = [_]abi.TkyVal{f.pending_res};
-                if (tky_coro_from_closure(e.make_fn, 1, &res_arg)) |child| {
-                    return tky_coro_push_frame(ctx, child, 5, &f.hdr);
-                }
-                var make_out: abi.TkyOutcome = .{};
-                rs = rc.tky_closure_call(ctx, rc.tky_shared_env_ptr(f.hdr.owned_env), e.make_fn, 1, &res_arg, &make_out);
-                rv = make_out.value;
-                f.hdr.state = 5;
-            },
-            5 => {
-                const l: *const abi.TkyLayer = @ptrCast(@alignCast(f.layer.payload.obj.?));
-                const e = &l.entriesConstPtr()[f.idx];
-                if (rs != abi.TKY_DONE_OK) {
-                    f.saved_status = rs;
-                    f.saved_val = rv;
-                    f.hdr.state = 10;
-                } else {
-                    f.built_vtables.?[f.idx] = rv;
-                    f.acquired_res.?[f.idx] = f.pending_res;
-                    f.pending_res = abi.tkyUnit();
-                    f.acquired_rel.?[f.idx] = rc.retain(e.release_fn);
-                    layerProvideSetCap(f, e.cap_slot, rv);
-                    env = rc.tky_shared_env_ptr(f.hdr.owned_env);
-                    f.idx += 1;
-                    f.acquired = f.idx;
-                    f.hdr.state = 1;
-                }
-            },
-            6 => {
-                if (tky_coro_from_closure(f.body_thunk, 1, &unit_arg)) |child| {
-                    return tky_coro_push_frame(ctx, child, 7, &f.hdr);
-                }
-                var body_out: abi.TkyOutcome = .{};
-                rs = rc.tky_closure_call(ctx, rc.tky_shared_env_ptr(f.hdr.owned_env), f.body_thunk, 1, &unit_arg, &body_out);
-                rv = body_out.value;
-                f.hdr.state = 7;
-            },
-            7 => {
-                f.saved_status = rs;
-                f.saved_val = rv;
-                f.unwind_idx = f.acquired;
-                f.hdr.state = 8;
-            },
-            8 => {
-                if (f.unwind_idx == 0) {
-                    out_st.?.* = f.saved_status;
-                    out_val.?.value = f.saved_val;
-                    f.saved_val = abi.tkyUnit();
-                    return abi.TKY_CORO_READY;
-                }
-                const l: *const abi.TkyLayer = @ptrCast(@alignCast(f.layer.payload.obj.?));
-                const k = f.unwind_idx - 1;
-                const slot = l.entriesConstPtr()[k].cap_slot;
-                layerProvideSetCap(f, slot, f.prev_caps.?[k]);
-                if (f.acquired_rel.?[k].tag != abi.TKY_TAG_UNIT) {
-                    if (!f.masked) {
-                        ctx.cancel_mask_depth += 1;
-                        f.masked = true;
-                        f.mask_ctx = ctx;
-                    }
-                    const res_arg = [_]abi.TkyVal{f.acquired_res.?[k]};
-                    if (tky_coro_from_closure(f.acquired_rel.?[k], 1, &res_arg)) |child| {
-                        return tky_coro_push_frame(ctx, child, 9, &f.hdr);
-                    }
-                    var rel_out: abi.TkyOutcome = .{};
-                    _ = rc.tky_closure_call(ctx, rc.tky_shared_env_ptr(f.hdr.owned_env), f.acquired_rel.?[k], 1, &res_arg, &rel_out);
-                    rv = rel_out.value;
-                    f.hdr.state = 9;
-                } else {
-                    f.unwind_idx = k;
-                }
-            },
-            9 => {
-                rc.release(rv);
-                if (f.masked) {
-                    if (ctx.cancel_mask_depth > 0) ctx.cancel_mask_depth -= 1;
-                    f.masked = false;
-                    f.mask_ctx = null;
-                }
-                f.unwind_idx -= 1;
-                f.hdr.state = 8;
-            },
-            10 => {
-                const l: *const abi.TkyLayer = @ptrCast(@alignCast(f.layer.payload.obj.?));
-                const e = &l.entriesConstPtr()[f.idx];
-                if (!f.masked) {
-                    ctx.cancel_mask_depth += 1;
-                    f.masked = true;
-                    f.mask_ctx = ctx;
-                }
-                const res_arg = [_]abi.TkyVal{f.pending_res};
-                if (tky_coro_from_closure(e.release_fn, 1, &res_arg)) |child| {
-                    return tky_coro_push_frame(ctx, child, 11, &f.hdr);
-                }
-                var rel_out: abi.TkyOutcome = .{};
-                _ = rc.tky_closure_call(ctx, rc.tky_shared_env_ptr(f.hdr.owned_env), e.release_fn, 1, &res_arg, &rel_out);
-                rv = rel_out.value;
-                f.hdr.state = 11;
-            },
-            11 => {
-                rc.release(rv);
-                if (f.masked) {
-                    if (ctx.cancel_mask_depth > 0) ctx.cancel_mask_depth -= 1;
-                    f.masked = false;
-                    f.mask_ctx = null;
-                }
-                rc.release(f.pending_res);
-                f.pending_res = abi.tkyUnit();
-                f.unwind_idx = f.acquired;
-                f.hdr.state = 8;
-            },
-            else => lc.wAbort(),
-        }
-    }
-}
-
-pub export fn tky_coro_new_layer_provide(env: ?*const abi.TkyEnv, layer: abi.TkyVal, body_thunk: abi.TkyVal) callconv(.c) *abi.TkyCoroFrame {
-    const f = allocCoroFrame(TkyLayerProvideFrame, layerProvideResume, layerProvideDrop);
-    f.hdr.owned_env = rc.sharedEnvFromRaw(env);
-    f.layer = rc.retain(layer);
-    f.body_thunk = rc.retain(body_thunk);
-    return &f.hdr;
-}
-
-const TkySemWithPermitsFrame = extern struct {
-    hdr: abi.TkyCoroFrame = undefined,
-    sem: abi.TkyVal = .{},
-    permits: i64 = 0,
-    thunk: abi.TkyVal = .{},
-};
-
-fn semWithPermitsDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-    const f: *TkySemWithPermitsFrame = @ptrCast(@alignCast(raw.?));
-    rc.release(f.sem);
-    rc.release(f.thunk);
-    rc.tky_shared_env_unref(f.hdr.owned_env);
-    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkySemWithPermitsFrame));
-}
-
-fn semWithPermitsResume(ctx_o: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, r_st: c_int, r_val: abi.TkyVal, out_st: ?*c_int, out_val: ?*abi.TkyOutcome) callconv(.c) c_int {
-    const f: *TkySemWithPermitsFrame = @ptrCast(@alignCast(raw.?));
-    const s_opt: ?*TkySemaphore = if (abi.tkyValAsObj(f.sem, abi.TKY_OBJ_SEMAPHORE)) |o| @ptrCast(@alignCast(o)) else null;
-    if (f.hdr.state == 0) {
-        rc.release(r_val);
-        if (s_opt) |s| s.permits -= f.permits;
-        var st: c_int = abi.TKY_DONE_OK;
-        var res: abi.TkyOutcome = .{};
-        const p = pushThunkOrFallback(ctx_o.?, env, f.thunk, 0, null, 1, &f.hdr, &st, &res);
-        if (p != abi.TKY_CORO_READY) return p;
-        if (s_opt) |s| s.permits += f.permits;
-        out_st.?.* = st;
-        out_val.?.* = res;
-        return abi.TKY_CORO_READY;
-    }
-    if (s_opt) |s| s.permits += f.permits;
-    out_st.?.* = r_st;
-    out_val.?.* = .{ .value = r_val };
-    return abi.TKY_CORO_READY;
-}
-
-pub export fn tky_coro_new_sem_with_permits(env: ?*const abi.TkyEnv, sem: abi.TkyVal, permits: i64, thunk: abi.TkyVal) callconv(.c) *abi.TkyCoroFrame {
-    const f = allocCoroFrame(TkySemWithPermitsFrame, semWithPermitsResume, semWithPermitsDrop);
-    f.hdr.owned_env = rc.sharedEnvFromRaw(env);
-    f.sem = rc.retain(sem);
-    f.permits = permits;
-    f.thunk = rc.retain(thunk);
-    return &f.hdr;
-}
-
-// ============================================================================
 // Safepoint & Synchronous / Cooperative Public Fiber API
 // ============================================================================
 
 pub export fn tky_safepoint_slow(ctx: *abi.TkyFiberCtx) callconv(.c) c_int {
+    if (ctx.fiber) |fp| {
+        checkDeadline(ctx, @ptrCast(@alignCast(fp)));
+    }
     if (abi.isCancelled(ctx)) {
         ctx.fuel = -1;
         return abi.TKY_DONE_CANCELLED;
@@ -1502,12 +881,18 @@ pub export fn tky_safepoint_slow(ctx: *abi.TkyFiberCtx) callconv(.c) c_int {
 
 pub export fn tky_yield_from_safepoint(ctx: ?*abi.TkyFiberCtx) callconv(.c) c_int {
     if (ctx) |c| {
+        if (c.fiber) |fp| {
+            checkDeadline(c, @ptrCast(@alignCast(fp)));
+        }
         if (abi.isCancelled(c)) return abi.TKY_DONE_CANCELLED;
     }
     return abi.TKY_DONE_OK;
 }
 
 pub export fn tky_rt_safepoint(ctx: *abi.TkyFiberCtx) callconv(.c) c_int {
+    if (ctx.fiber) |fp| {
+        checkDeadline(ctx, @ptrCast(@alignCast(fp)));
+    }
     if (abi.isCancelled(ctx)) return abi.TKY_DONE_CANCELLED;
     ctx.reductions -= 1;
     if (ctx.reductions <= 0) ctx.reductions = abi.REDUCTION_BUDGET;
@@ -1520,6 +905,20 @@ pub export fn tky_fiber_yield_now(ctx: *abi.TkyFiberCtx) callconv(.c) c_int {
 
 pub export fn tky_fiber_worker_id(_: *abi.TkyFiberCtx) callconv(.c) i64 {
     return 0;
+}
+
+pub export fn tky_rt_current_fiber_id() callconv(.c) i64 {
+    return @bitCast(g_current_fiber_id);
+}
+
+pub export fn tky_fiber_current_id(ctx: ?*abi.TkyFiberCtx) callconv(.c) i64 {
+    if (ctx) |c| {
+        if (c.fiber) |raw| {
+            const f: *const WasmFiber = @ptrCast(@alignCast(raw));
+            if (f.id != 0) return @bitCast(f.id);
+        }
+    }
+    return @bitCast(g_current_fiber_id);
 }
 
 pub export fn tky_clock_sleep_ms(ctx: *abi.TkyFiberCtx, _: i64) callconv(.c) c_int {
@@ -1536,12 +935,14 @@ pub export fn tky_fiber_fork(
     if (abi.tkyValAsObj(thunk, abi.TKY_OBJ_CLOSURE)) |obj| {
         const c: *const abi.TkyClosure = @ptrCast(@alignCast(obj));
         if (c.coro_create_fn != null) {
-            if (tky_coro_from_closure(thunk, 0, null)) |frame| {
+            const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
+            if (tky_coro_from_closure(thunk, 1, &unit_arg)) |frame| {
                 const wf: *WasmFiber = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(WasmFiber), "WasmFiber").?));
                 wf.* = .{
                     .top_frame = frame,
                     .shared_env = rc.sharedEnvFromRaw(env),
                     .refs = 1,
+                    .id = allocFiberId(),
                 };
                 g_stackless_spawned += 1;
                 readyPush(wf);
@@ -1551,8 +952,9 @@ pub export fn tky_fiber_fork(
             }
         }
     }
+    const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
     var child_out: abi.TkyOutcome = .{};
-    const st = rc.tky_closure_call(ctx, env, thunk, 0, null, &child_out);
+    const st = rc.tky_closure_call(ctx, env, thunk, 1, &unit_arg, &child_out);
     h.status = st;
     h.joined = false;
     h.value = child_out.value;
@@ -1566,19 +968,48 @@ pub export fn tky_fiber_join(
     fiber_val: abi.TkyVal,
     out: *abi.TkyOutcome,
 ) callconv(.c) c_int {
-    const h: *TkyFiberHandle = @ptrCast(@alignCast(fiber_val.payload.obj.?));
+    if (abi.isCancelled(ctx)) {
+        out.value = abi.tkyUnit();
+        return abi.TKY_DONE_CANCELLED;
+    }
+    const fobj = abi.tkyValAsObj(fiber_val, abi.TKY_OBJ_FIBER) orelse {
+        out.value = abi.tkyUnit();
+        return abi.TKY_DONE_CANCELLED;
+    };
+    const h: *TkyFiberHandle = @ptrCast(@alignCast(fobj));
     if (h.wasm_fiber) |wf| {
+        wasmFiberRetain(wf);
+        defer wasmFiberUnref(wf);
+        var stall: usize = 0;
         while (!wf.finished) {
+            if (abi.isCancelled(ctx)) {
+                out.value = abi.tkyUnit();
+                return abi.TKY_DONE_CANCELLED;
+            }
             if (readyPop()) |next| {
+                const saved_fib = ctx.fiber;
                 stepFiber(next);
-            } else {
+                wasmFiberUnref(next);
+                ctx.fiber = saved_fib;
+                stall = 0;
+            } else if (!sleepWakeEarliest()) {
+                stall += 1;
+                if (stall > 4096) {
+                    out.value = abi.tkyUnit();
+                    return abi.TKY_DONE_CANCELLED;
+                }
+                const saved_fib = ctx.fiber;
                 stepFiber(wf);
+                ctx.fiber = saved_fib;
+                if (!wf.finished and !wf.in_ready and !wf.in_sleep) {
+                    out.value = abi.tkyUnit();
+                    return abi.TKY_DONE_CANCELLED;
+                }
             }
         }
         out.value = rc.retain(wf.outcome.value);
         return wf.status;
     }
-    _ = ctx;
     out.value = rc.retain(h.value);
     return h.status;
 }
@@ -1609,10 +1040,11 @@ pub export fn tky_fiber_all_array(
     const raw = rc.xcalloc(n, @sizeOf(abi.TkyVal), "tky_fiber_all_array").?;
     const vals: [*]abi.TkyVal = @ptrCast(@alignCast(raw));
     defer lc.wFree(raw);
+    const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
     for (0..n) |i| {
         const th = collections.tky_array_get(thunk_arr, @intCast(i));
         var item_out: abi.TkyOutcome = .{};
-        const st = rc.tky_closure_call(ctx, env, th, 0, null, &item_out);
+        const st = rc.tky_closure_call(ctx, env, th, 1, &unit_arg, &item_out);
         rc.release(th);
         if (st != abi.TKY_DONE_OK) {
             for (0..i) |j| rc.release(vals[j]);
@@ -1637,7 +1069,8 @@ pub export fn tky_fiber_race(
     if (runCooperativeRace(ctx, env, left_thunk, right_thunk, &st, out)) {
         return st;
     }
-    return rc.tky_closure_call(ctx, env, left_thunk, 0, null, out);
+    const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
+    return rc.tky_closure_call(ctx, env, left_thunk, 1, &unit_arg, out);
 }
 
 pub export fn tky_scope_acquire_release(
@@ -1649,8 +1082,9 @@ pub export fn tky_scope_acquire_release(
     out: *abi.TkyOutcome,
 ) callconv(.c) c_int {
     const fib: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
+    const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
     var acq: abi.TkyOutcome = .{};
-    const st_a = rc.tky_closure_call(ctx, env, acquire_thunk, 0, null, &acq);
+    const st_a = rc.tky_closure_call(ctx, env, acquire_thunk, 1, &unit_arg, &acq);
     if (st_a != abi.TKY_DONE_OK) {
         out.value = acq.value;
         return st_a;
@@ -1674,10 +1108,11 @@ pub export fn tky_scope_ensuring(
     out: *abi.TkyOutcome,
 ) callconv(.c) c_int {
     const fib: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
-    const st = rc.tky_closure_call(ctx, env, body_thunk, 0, null, out);
+    const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
+    const st = rc.tky_closure_call(ctx, env, body_thunk, 1, &unit_arg, out);
     const saved = saveAndMaskCancel(ctx, fib);
     var fin_out: abi.TkyOutcome = .{};
-    _ = rc.tky_closure_call(ctx, env, finalizer_thunk, 0, null, &fin_out);
+    _ = rc.tky_closure_call(ctx, env, finalizer_thunk, 1, &unit_arg, &fin_out);
     rc.release(fin_out.value);
     restoreCancel(ctx, fib, saved);
     return st;
@@ -1691,11 +1126,12 @@ pub export fn tky_scope_on_interrupt(
     out: *abi.TkyOutcome,
 ) callconv(.c) c_int {
     const fib: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
-    const st = rc.tky_closure_call(ctx, env, body_thunk, 0, null, out);
+    const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
+    const st = rc.tky_closure_call(ctx, env, body_thunk, 1, &unit_arg, out);
     if (st == abi.TKY_DONE_CANCELLED) {
         const saved = saveAndMaskCancel(ctx, fib);
         var int_out: abi.TkyOutcome = .{};
-        _ = rc.tky_closure_call(ctx, env, interrupt_thunk, 0, null, &int_out);
+        _ = rc.tky_closure_call(ctx, env, interrupt_thunk, 1, &unit_arg, &int_out);
         rc.release(int_out.value);
         restoreCancel(ctx, fib, saved);
     }
@@ -1705,11 +1141,13 @@ pub export fn tky_scope_on_interrupt(
 pub export fn tky_clock_timeout(
     ctx: *abi.TkyFiberCtx,
     env: ?*const abi.TkyEnv,
-    _: i64,
+    ms: i64,
     thunk: abi.TkyVal,
     out: *abi.TkyOutcome,
 ) callconv(.c) c_int {
-    return rc.tky_closure_call(ctx, env, thunk, 0, null, out);
+    var st: c_int = abi.TKY_DONE_OK;
+    runTimeoutRace(ctx, env, ms, thunk, &st, out);
+    return st;
 }
 
 pub export fn tky_schedule_recurs(n: i64) callconv(.c) abi.TkyVal {
@@ -1756,10 +1194,11 @@ pub export fn tky_schedule_retry(
         const s: *const TkySchedule = @ptrCast(@alignCast(obj));
         max_r = s.max_retries;
     }
+    const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
     var attempt: i64 = 0;
     while (true) {
         var res: abi.TkyOutcome = .{};
-        const st = rc.tky_closure_call(ctx, env, thunk, 0, null, &res);
+        const st = rc.tky_closure_call(ctx, env, thunk, 1, &unit_arg, &res);
         if (st == abi.TKY_DONE_OK or attempt >= max_r or st == abi.TKY_DONE_CANCELLED) {
             out.value = res.value;
             return st;
@@ -1819,8 +1258,9 @@ pub export fn tky_queue_unbounded() callconv(.c) abi.TkyVal {
 pub export fn tky_queue_offer(_: *abi.TkyFiberCtx, qv: abi.TkyVal, v: abi.TkyVal) callconv(.c) c_int {
     const obj = abi.tkyValAsObj(qv, abi.TKY_OBJ_QUEUE) orelse return abi.TKY_DONE_OK;
     const q: *TkyQueue = @ptrCast(@alignCast(obj));
+    if (q.cap > 0 and q.len >= q.cap) return abi.TKY_DONE_CANCELLED;
     if (q.len == q.buf_cap) {
-        const ncap = q.buf_cap * 2;
+        const ncap = if (q.buf_cap == 0) 16 else (std.math.mul(usize, q.buf_cap, 2) catch rc.tky_oom_abort("tky_queue_offer"));
         const nitems: [*]abi.TkyVal = @ptrCast(@alignCast(rc.xcalloc(ncap, @sizeOf(abi.TkyVal), "tky_queue_offer").?));
         if (q.items) |old| {
             for (0..q.len) |i| nitems[i] = old[(q.head + i) % q.buf_cap];
@@ -1860,7 +1300,7 @@ pub export fn tky_queue_size(qv: abi.TkyVal) callconv(.c) i64 {
 
 pub export fn tky_semaphore_make(permits: i64) callconv(.c) abi.TkyVal {
     const s: *TkySemaphore = @ptrCast(@alignCast(rc.allocObj(@sizeOf(TkySemaphore), abi.TKY_OBJ_SEMAPHORE, 0, null)));
-    s.permits = permits;
+    s.permits = if (permits < 0) 0 else permits;
     return abi.tkyObj(&s.hdr);
 }
 
@@ -1872,10 +1312,20 @@ pub export fn tky_semaphore_with_permits(
     thunk: abi.TkyVal,
     out: *abi.TkyOutcome,
 ) callconv(.c) c_int {
+    const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
+    if (permits <= 0) {
+        return rc.tky_closure_call(ctx, env, thunk, 1, &unit_arg, out);
+    }
     const s_opt: ?*TkySemaphore = if (abi.tkyValAsObj(sem_val, abi.TKY_OBJ_SEMAPHORE)) |o| @ptrCast(@alignCast(o)) else null;
-    if (s_opt) |s| s.permits -= permits;
-    const st = rc.tky_closure_call(ctx, env, thunk, 0, null, out);
-    if (s_opt) |s| s.permits += permits;
+    if (s_opt) |s| {
+        if (s.permits < permits) {
+            out.value = abi.tkyUnit();
+            return abi.TKY_DONE_CANCELLED;
+        }
+        s.permits -= permits;
+    }
+    const st = rc.tky_closure_call(ctx, env, thunk, 1, &unit_arg, out);
+    if (s_opt) |s| s.permits = s.permits +| permits;
     return st;
 }
 
@@ -1919,11 +1369,11 @@ pub fn runParallelChunks(
 pub export fn tky_runtime_run(entry: abi.TkyMainFn) callconv(.c) c_int {
     os.initWasiArgsOnce();
     g_stackless_spawned = 0;
-    g_ready_head = null;
-    g_ready_tail = null;
+    clearSchedulerLists();
     const env: *abi.TkyEnv = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(abi.TkyEnv), "tky_runtime_run").?));
     defer lc.wFree(env);
     var root_fib: WasmFiber = .{ .is_root = true };
+    defer wasmFiberUnref(&root_fib);
     var ctx: abi.TkyFiberCtx = .{
         .reductions = abi.REDUCTION_BUDGET,
         .cancelled = 0,
@@ -1936,6 +1386,7 @@ pub export fn tky_runtime_run(entry: abi.TkyMainFn) callconv(.c) c_int {
     var out: abi.TkyOutcome = .{};
     const st = entry(&ctx, env, &out);
     rc.release(out.value);
+    clearSchedulerLists();
     const exit_code = os.tky_proc_get_exit_code();
     g_main_ok = (st == abi.TKY_DONE_OK and exit_code == 0);
     if (st == abi.TKY_DONE_EXIT) return exit_code;
@@ -1946,22 +1397,30 @@ pub export fn tky_runtime_run(entry: abi.TkyMainFn) callconv(.c) c_int {
 pub export fn tky_runtime_run_coro(entry_create: abi.TkyMainCoroCreateFn) callconv(.c) c_int {
     os.initWasiArgsOnce();
     g_stackless_spawned = 0;
-    g_ready_head = null;
-    g_ready_tail = null;
+    clearSchedulerLists();
     var root_fib: WasmFiber = .{ .is_root = true, .top_frame = entry_create() };
+    defer wasmFiberUnref(&root_fib);
     stepFiber(&root_fib);
+    var stall: usize = 0;
     while (!root_fib.finished) {
         if (readyPop()) |rf| {
             stepFiber(rf);
+            wasmFiberUnref(rf);
+            stall = 0;
         } else if (sleepWakeEarliest()) {
+            stall = 0;
             continue;
         } else {
+            stall += 1;
+            if (stall > 4096) break;
             stepFiber(&root_fib);
+            if (!root_fib.finished and !root_fib.in_ready and !root_fib.in_sleep) break;
         }
     }
     const st = root_fib.status;
     rc.release(root_fib.outcome.value);
     root_fib.outcome.value = abi.tkyUnit();
+    clearSchedulerLists();
     const exit_code = os.tky_proc_get_exit_code();
     g_main_ok = (st == abi.TKY_DONE_OK and exit_code == 0);
     if (st == abi.TKY_DONE_EXIT) return exit_code;
@@ -2152,4 +1611,21 @@ pub export fn tky_coro_new_hof(
         }
     }
     return &frame.hdr;
+}
+
+const fiber_wasm_combinators = @import("fiber_wasm_combinators.zig");
+pub const tky_coro_new_fiber_zip = fiber_wasm_combinators.tky_coro_new_fiber_zip;
+pub const tky_coro_new_fiber_all_array = fiber_wasm_combinators.tky_coro_new_fiber_all_array;
+pub const tky_coro_new_scope_acquire_release = fiber_wasm_combinators.tky_coro_new_scope_acquire_release;
+pub const tky_coro_new_scope_ensuring = fiber_wasm_combinators.tky_coro_new_scope_ensuring;
+pub const tky_coro_new_scope_on_interrupt = fiber_wasm_combinators.tky_coro_new_scope_on_interrupt;
+const runCooperativeRace = fiber_wasm_combinators.runCooperativeRace;
+const runTimeoutRace = fiber_wasm_combinators.runTimeoutRace;
+pub const tky_coro_new_fiber_race = fiber_wasm_combinators.tky_coro_new_fiber_race;
+pub const tky_coro_new_clock_timeout = fiber_wasm_combinators.tky_coro_new_clock_timeout;
+pub const tky_coro_new_schedule_retry = fiber_wasm_combinators.tky_coro_new_schedule_retry;
+pub const tky_coro_new_layer_provide = fiber_wasm_combinators.tky_coro_new_layer_provide;
+pub const tky_coro_new_sem_with_permits = fiber_wasm_combinators.tky_coro_new_sem_with_permits;
+comptime {
+    _ = @import("fiber_wasm_combinators.zig");
 }

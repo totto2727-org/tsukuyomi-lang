@@ -103,6 +103,8 @@ fn base_req(url: impl Into<String>, ca_pem: Option<String>) -> HttpSendRequest {
         ignore_env_proxy: true,
         pool_key: None,
         h2_config: None,
+        crl_pems: Vec::new(),
+        crl_only_end_entity: false,
     }
 }
 
@@ -452,6 +454,7 @@ fn security_and_tls_roots_validation() {
         ssl_cert_file: Some("unused".into()),
         ssl_cert_dir: Some("unused".into()),
         allow_http2: true,
+        ..Default::default()
     };
     assert_eq!(build_root_store(&opts).unwrap().len(), 1);
     assert!(build_server_config(&cert.cert_pem, "", true).is_err());
@@ -670,9 +673,12 @@ fn redirects_ssrf_body_limit_timeouts_and_proxy() {
     cred.insert("Authorization".into(), "Bearer secret".into());
     cred.insert("Cookie".into(), "sid=abc".into());
     cred.insert("Proxy-Authorization".into(), "Basic xyz".into());
+    cred.insert("cf-aig-authorization".into(), "Bearer cf".into());
+    cred.insert("x-api-key".into(), "key-123".into());
     cred.insert("X-Keep".into(), "yes".into());
+    cred.insert("Accept".into(), "application/json".into());
 
-    // Same-origin preserves credentials
+    // Same-origin preserves credentials and custom headers
     let same = execute_http_send_raw(HttpSendRequest {
         headers: cred.clone(),
         ..base_req(
@@ -685,8 +691,12 @@ fn redirects_ssrf_body_limit_timeouts_and_proxy() {
     let same_j: JsonValue = serde_json::from_slice(&same.body).unwrap();
     assert_eq!(same_j["authorization"], "Bearer secret");
     assert_eq!(same_j["cookie"], "sid=abc");
+    assert_eq!(same_j["cf-aig-authorization"], "Bearer cf");
+    assert_eq!(same_j["x-api-key"], "key-123");
+    assert_eq!(same_j["x-keep"], "yes");
+    assert_eq!(same_j["accept"], "application/json");
 
-    // Cross-origin strips Authorization, Cookie, Proxy-Authorization
+    // Cross-origin drops all non-allowlisted headers (including custom creds and X-Keep) while preserving Accept
     let cross = execute_http_send_raw(HttpSendRequest {
         headers: cred,
         ..base_req(
@@ -700,7 +710,24 @@ fn redirects_ssrf_body_limit_timeouts_and_proxy() {
     assert!(cross_j.get("authorization").is_none());
     assert!(cross_j.get("cookie").is_none());
     assert!(cross_j.get("proxy-authorization").is_none());
-    assert_eq!(cross_j["x-keep"], "yes");
+    assert!(cross_j.get("cf-aig-authorization").is_none());
+    assert!(cross_j.get("x-api-key").is_none());
+    assert!(cross_j.get("x-keep").is_none());
+    assert_eq!(cross_j["accept"], "application/json");
+
+    // max_redirects: 0 rejects a 302 redirect
+    assert_eq!(
+        execute_http_send_raw(HttpSendRequest {
+            max_redirects: 0,
+            ..base_req(
+                format!("{}/to-same", s1.base_url),
+                Some(certs.ca_pem.clone())
+            )
+        })
+        .unwrap_err()
+        .kind(),
+        ErrorKind::RedirectLimit
+    );
 
     // Redirect SSRF and loop limit
     assert_eq!(
@@ -1651,4 +1678,289 @@ fn h2_single_connection_c128_c256_and_slot_wait_backpressure() {
         "unexpected shutdown response: {shutdown_resp}"
     );
     stop_pump(&stop_wait, pump_wait);
+}
+
+static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct EnvRestore(Vec<(&'static str, Option<String>)>);
+
+impl EnvRestore {
+    fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+        let mut prev = Vec::with_capacity(vars.len());
+        for &(k, v) in vars {
+            prev.push((k, std::env::var(k).ok()));
+            unsafe {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        Self(prev)
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (k, v) in self.0.drain(..) {
+            unsafe {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn redirect_downgrade_plaintext_h1_env_isolation_and_crl_revocation() {
+    let certs = gen_test_certs("127.0.0.1");
+
+    // 1. Plaintext server with enable_h2=false rejects HTTP/2 client preface.
+    let h1_srv = start_loopback_server(ServerStartRequest {
+        bind_addr: "127.0.0.1".to_owned(),
+        port: 0,
+        workers: 1,
+        cert_pem: None,
+        key_pem: None,
+        enable_h2: false,
+        h2_config: None,
+    })
+    .unwrap();
+    {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", h1_srv.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        assert!(
+            buf.is_empty() || buf.starts_with(b"HTTP/1.1 400"),
+            "plaintext enable_h2=false must reject H2 preface, got {:?}",
+            String::from_utf8_lossy(&buf)
+        );
+        assert_eq!(server_stats(h1_srv.handle).unwrap().h2_requests, 0);
+    }
+    let h1_base = h1_srv.base_url.clone();
+
+    // 2. HTTPS-to-HTTP redirect downgrade is rejected as InvalidUrl.
+    let tls_srv = start_loopback_server(tls_srv_req(&certs, true, 1)).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let pump = spawn_worker_pump(tls_srv.handle, 1, Arc::clone(&stop), move |_, r| {
+        resp_ok(
+            r.request_id,
+            302,
+            vec![("location".into(), format!("{h1_base}/plain"))],
+            b"",
+        )
+    });
+    assert_eq!(
+        execute_http_send_raw(base_req(
+            format!("{}/down", tls_srv.base_url),
+            Some(certs.ca_pem.clone())
+        ))
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidUrl
+    );
+    stop_pump(&stop, pump);
+    close_loopback_server(tls_srv.handle).unwrap();
+    close_loopback_server(h1_srv.handle).unwrap();
+
+    // 3. Explicit ssl_cert_file ignores ambient SSL_CERT_DIR, and ignore_env_proxy ignores HTTP_PROXY.
+    {
+        let _lock = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("tky-env-iso-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let good_file = dir.join("good.pem");
+        let amb_dir = dir.join("amb");
+        std::fs::create_dir(&amb_dir).unwrap();
+        let c_good = gen_test_certs("localhost");
+        let c_amb = gen_test_certs("localhost");
+        std::fs::write(&good_file, &c_good.ca_pem).unwrap();
+        std::fs::write(amb_dir.join("amb.pem"), &c_amb.ca_pem).unwrap();
+        let _restore = EnvRestore::set(&[
+            ("SSL_CERT_DIR", Some(amb_dir.to_str().unwrap())),
+            ("SSL_CERT_FILE", None),
+        ]);
+        let store = build_root_store(&TlsClientOptions {
+            ssl_cert_file: Some(good_file.to_str().unwrap().to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            store.len(),
+            1,
+            "explicit ssl_cert_file must not mix ambient SSL_CERT_DIR"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    {
+        let _lock = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dead_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead_proxy.local_addr().unwrap().port();
+        drop(dead_proxy);
+        let proxy_url = format!("http://127.0.0.1:{dead_port}");
+        let _restore = EnvRestore::set(&[
+            ("HTTP_PROXY", Some(&proxy_url)),
+            ("http_proxy", Some(&proxy_url)),
+            ("ALL_PROXY", Some(&proxy_url)),
+            ("NO_PROXY", None),
+        ]);
+        let srv = start_loopback_server(ServerStartRequest {
+            bind_addr: "127.0.0.1".to_owned(),
+            port: 0,
+            workers: 1,
+            cert_pem: None,
+            key_pem: None,
+            enable_h2: false,
+            h2_config: None,
+        })
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let pump = spawn_worker_pump(srv.handle, 1, Arc::clone(&stop), |_, r| {
+            resp_ok(r.request_id, 200, Vec::new(), b"direct")
+        });
+        let resp = execute_http_send_raw(HttpSendRequest {
+            ignore_env_proxy: true,
+            pool_key: Some("ignore-env-px".into()),
+            ..base_req(format!("{}/ok", srv.base_url), None)
+        })
+        .unwrap();
+        assert_eq!(resp_body_str(&resp), "direct");
+        stop_pump(&stop, pump);
+        close_loopback_server(srv.handle).unwrap();
+    }
+
+    // 4. CRL revocation rejects revoked leaf cert and accepts unrevoked CRL.
+    let mut ca = CertificateParams::new(Vec::new()).unwrap();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.distinguished_name
+        .push(DnType::CommonName, "Tky CRL Test CA");
+    ca.key_usages.push(KeyUsagePurpose::KeyCertSign);
+    ca.key_usages.push(KeyUsagePurpose::CrlSign);
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca.self_signed(&ca_key).unwrap();
+
+    let serial = rcgen::SerialNumber::from(vec![0x01, 0x02, 0x03]);
+    let mut leaf = CertificateParams::new(Vec::new()).unwrap();
+    leaf.serial_number = Some(serial.clone());
+    leaf.distinguished_name
+        .push(DnType::CommonName, "127.0.0.1");
+    leaf.use_authority_key_identifier_extension = true;
+    leaf.key_usages.push(KeyUsagePurpose::DigitalSignature);
+    leaf.extended_key_usages
+        .push(ExtendedKeyUsagePurpose::ServerAuth);
+    leaf.subject_alt_names
+        .push(SanType::IpAddress(IpAddr::from([127, 0, 0, 1])));
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf_cert = leaf.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+    let empty_crl = rcgen::CertificateRevocationListParams {
+        this_update: rcgen::date_time_ymd(2024, 1, 1),
+        next_update: rcgen::date_time_ymd(2030, 1, 1),
+        crl_number: rcgen::SerialNumber::from(1u64),
+        issuing_distribution_point: None,
+        revoked_certs: Vec::new(),
+        key_identifier_method: rcgen::KeyIdMethod::Sha256,
+    }
+    .signed_by(&ca_cert, &ca_key)
+    .unwrap()
+    .pem()
+    .unwrap();
+
+    let revoked_crl = rcgen::CertificateRevocationListParams {
+        this_update: rcgen::date_time_ymd(2024, 1, 1),
+        next_update: rcgen::date_time_ymd(2030, 1, 1),
+        crl_number: rcgen::SerialNumber::from(2u64),
+        issuing_distribution_point: None,
+        revoked_certs: vec![rcgen::RevokedCertParams {
+            serial_number: serial,
+            revocation_time: rcgen::date_time_ymd(2025, 1, 1),
+            reason_code: Some(rcgen::RevocationReason::KeyCompromise),
+            invalidity_date: None,
+        }],
+        key_identifier_method: rcgen::KeyIdMethod::Sha256,
+    }
+    .signed_by(&ca_cert, &ca_key)
+    .unwrap()
+    .pem()
+    .unwrap();
+
+    let crl_srv = start_loopback_server(ServerStartRequest {
+        bind_addr: "127.0.0.1".to_owned(),
+        port: 0,
+        workers: 1,
+        cert_pem: Some(leaf_cert.pem()),
+        key_pem: Some(leaf_key.serialize_pem()),
+        enable_h2: true,
+        h2_config: None,
+    })
+    .unwrap();
+    let stop_crl = Arc::new(AtomicBool::new(false));
+    let pump_crl = spawn_worker_pump(crl_srv.handle, 1, Arc::clone(&stop_crl), |_, r| {
+        resp_ok(r.request_id, 200, Vec::new(), b"crl-ok")
+    });
+    let ok_resp = execute_http_send_raw(HttpSendRequest {
+        crl_pems: vec![empty_crl],
+        crl_only_end_entity: true,
+        pool_key: Some("crl-empty".into()),
+        ..base_req(format!("{}/ok", crl_srv.base_url), Some(ca_cert.pem()))
+    })
+    .unwrap();
+    assert_eq!(resp_body_str(&ok_resp), "crl-ok");
+    let rev_err = execute_http_send_raw(HttpSendRequest {
+        crl_pems: vec![revoked_crl],
+        crl_only_end_entity: true,
+        pool_key: Some("crl-revoked".into()),
+        ..base_req(format!("{}/rev", crl_srv.base_url), Some(ca_cert.pem()))
+    })
+    .unwrap_err();
+    assert_eq!(rev_err.kind(), ErrorKind::TlsError);
+    stop_pump(&stop_crl, pump_crl);
+    close_loopback_server(crl_srv.handle).unwrap();
+}
+
+#[test]
+fn decode_http_send_bin_supports_legacy_and_crl_flags() {
+    fn put_u32(out: &mut Vec<u8>, v: u32) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put_u64(out: &mut Vec<u8>, v: u64) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put_bytes(out: &mut Vec<u8>, s: &str) {
+        put_u32(out, s.len() as u32);
+        out.extend_from_slice(s.as_bytes());
+    }
+    fn base_frame(flags: u8) -> Vec<u8> {
+        let mut buf = vec![1u8, flags];
+        put_u64(&mut buf, 1000);
+        put_u64(&mut buf, 5000);
+        put_u32(&mut buf, 3);
+        put_u32(&mut buf, 65536);
+        put_bytes(&mut buf, "GET");
+        put_bytes(&mut buf, "https://example.test/");
+        put_bytes(&mut buf, "");
+        for _ in 0..7 {
+            put_bytes(&mut buf, "");
+        }
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf
+    }
+
+    let legacy = crate::decode_http_send_bin(&base_frame(0x01)).unwrap();
+    assert!(legacy.allow_http2);
+    assert!(!legacy.ignore_env_proxy);
+    assert!(!legacy.crl_only_end_entity);
+    assert!(legacy.crl_pems.is_empty());
+
+    let mut with_crl = base_frame(0x01 | 0x04 | 0x08);
+    with_crl.extend_from_slice(&2u16.to_le_bytes());
+    put_bytes(&mut with_crl, "-----BEGIN X509 CRL-----\na\n-----END X509 CRL-----");
+    put_bytes(&mut with_crl, "-----BEGIN X509 CRL-----\nb\n-----END X509 CRL-----");
+    let decoded = crate::decode_http_send_bin(&with_crl).unwrap();
+    assert!(decoded.crl_only_end_entity);
+    assert_eq!(decoded.crl_pems.len(), 2);
 }

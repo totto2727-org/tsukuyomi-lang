@@ -74,6 +74,10 @@ static inline bool tky_foreign_cancel_token_is_cancelled(const TkyForeignCancelT
     }
     TkyForeignCancelToken* mutable_token = (TkyForeignCancelToken*)token;
     pthread_mutex_lock(&mutable_token->mu);
+    if (atomic_load_explicit(&token->cancelled, memory_order_acquire)) {
+        pthread_mutex_unlock(&mutable_token->mu);
+        return true;
+    }
     TkyFiberCtx* ctx = mutable_token->fiber_ctx;
     bool fiber_cancelled = false;
     if (ctx != NULL) {
@@ -113,61 +117,82 @@ struct TkyForeignAwaiter {
     TkyVal result_val;
 };
 
+static inline void tky_foreign_awaiter_release(TkyForeignAwaiter* awaiter);
+
+static inline void tky_foreign_awaiter_arm_callback(TkyForeignAwaiter* awaiter) {
+    if (awaiter == NULL) {
+        return;
+    }
+    if (!atomic_exchange_explicit(&awaiter->callback_pending, true, memory_order_acq_rel)) {
+        atomic_fetch_add_explicit(&awaiter->refs, 1, memory_order_acq_rel);
+    }
+}
+
+static inline void tky_foreign_awaiter_finish_impl(
+    TkyForeignAwaiter* awaiter,
+    TkyStatus status,
+    uint32_t error_tag,
+    TkyVal value,
+    bool is_callback
+) {
+    if (awaiter == NULL) {
+        tky_release(value);
+        return;
+    }
+    // Keep the awaiter alive across mutex unlock, wakeup, and callback teardown.
+    atomic_fetch_add_explicit(&awaiter->refs, 1, memory_order_acq_rel);
+    pthread_mutex_lock(&awaiter->mu);
+    if (awaiter->has_result) {
+        pthread_mutex_unlock(&awaiter->mu);
+        tky_release(value);
+    } else {
+        if (status == TKY_DONE_CANCELLED) tky_foreign_cancel_token_cancel(awaiter->cancel_token);
+        tky_promote_shared_val(value);
+        awaiter->status = status;
+        awaiter->error_tag = error_tag;
+        awaiter->result_val = value;
+        awaiter->has_result = true;
+        if (awaiter->use_deferred) {
+            TkyVal deferred = tky_retain(awaiter->deferred);
+            pthread_mutex_unlock(&awaiter->mu);
+            (void)tky_deferred_succeed(deferred, tky_unit());
+            tky_release(deferred);
+        } else {
+            pthread_cond_broadcast(&awaiter->cv);
+            pthread_mutex_unlock(&awaiter->mu);
+        }
+    }
+    if (is_callback && atomic_exchange_explicit(&awaiter->callback_pending, false, memory_order_acq_rel)) {
+        tky_foreign_awaiter_release(awaiter);
+    }
+    tky_foreign_awaiter_release(awaiter);
+}
+
 static inline void tky_foreign_awaiter_finish(
     TkyForeignAwaiter* awaiter,
     TkyStatus status,
     uint32_t error_tag,
     TkyVal value
 ) {
-    if (awaiter == NULL) {
-        tky_release(value);
-        return;
-    }
-    pthread_mutex_lock(&awaiter->mu);
-    if (awaiter->has_result) {
-        pthread_mutex_unlock(&awaiter->mu);
-        tky_release(value);
-        return;
-    }
-    if (status == TKY_DONE_CANCELLED) tky_foreign_cancel_token_cancel(awaiter->cancel_token);
-    awaiter->status = status;
-    awaiter->error_tag = error_tag;
-    awaiter->result_val = value;
-    awaiter->has_result = true;
-    bool use_deferred = awaiter->use_deferred;
-    TkyVal deferred = awaiter->deferred;
-    pthread_mutex_unlock(&awaiter->mu);
-
-    if (use_deferred) {
-        (void)tky_deferred_succeed(deferred, tky_unit());
-    } else {
-        pthread_mutex_lock(&awaiter->mu);
-        pthread_cond_broadcast(&awaiter->cv);
-        pthread_mutex_unlock(&awaiter->mu);
-    }
+    tky_foreign_awaiter_finish_impl(awaiter, status, error_tag, value, false);
 }
 
-static inline void tky_foreign_awaiter_release(TkyForeignAwaiter* awaiter);
-
 static inline void tky_foreign_awaiter_callback_done(TkyForeignAwaiter* awaiter) {
-    if (awaiter != NULL && atomic_exchange(&awaiter->callback_pending, false)) {
+    if (awaiter != NULL && atomic_exchange_explicit(&awaiter->callback_pending, false, memory_order_acq_rel)) {
         tky_foreign_awaiter_release(awaiter);
     }
 }
 
 static inline void tky_foreign_awaiter_on_ok(void* user_data, TkyVal value) {
-    tky_foreign_awaiter_finish((TkyForeignAwaiter*)user_data, TKY_DONE_OK, 0U, value);
-    tky_foreign_awaiter_callback_done(user_data);
+    tky_foreign_awaiter_finish_impl((TkyForeignAwaiter*)user_data, TKY_DONE_OK, 0U, value, true);
 }
 
 static inline void tky_foreign_awaiter_on_err(void* user_data, uint32_t error_tag, TkyVal error_val) {
-    tky_foreign_awaiter_finish((TkyForeignAwaiter*)user_data, TKY_DONE_ERR, error_tag, error_val);
-    tky_foreign_awaiter_callback_done(user_data);
+    tky_foreign_awaiter_finish_impl((TkyForeignAwaiter*)user_data, TKY_DONE_ERR, error_tag, error_val, true);
 }
 
 static inline void tky_foreign_awaiter_on_cancel(void* user_data) {
-    tky_foreign_awaiter_finish((TkyForeignAwaiter*)user_data, TKY_DONE_CANCELLED, 0U, tky_unit());
-    tky_foreign_awaiter_callback_done(user_data);
+    tky_foreign_awaiter_finish_impl((TkyForeignAwaiter*)user_data, TKY_DONE_CANCELLED, 0U, tky_unit(), true);
 }
 
 static inline TkyForeignAwaiter* tky_foreign_awaiter_new(TkyFiberCtx* ctx) {
@@ -197,6 +222,9 @@ static inline TkyForeignAwaiter* tky_foreign_awaiter_new(TkyFiberCtx* ctx) {
     awaiter->fiber_ctx = ctx;
     awaiter->use_deferred = (ctx != NULL && ctx->fiber != NULL);
     awaiter->deferred = awaiter->use_deferred ? tky_deferred_make() : tky_unit();
+    if (awaiter->use_deferred) {
+        tky_promote_shared_val(awaiter->deferred);
+    }
     awaiter->has_result = false;
     awaiter->consumed = false;
     awaiter->status = TKY_DONE_CANCELLED;

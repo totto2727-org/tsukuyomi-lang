@@ -1058,4 +1058,112 @@ mod tests {
         assert!(tky_wasmtime_cache_clear() >= 1);
         Ok(())
     }
+
+    #[test]
+    fn stack_overflow_on_small_thread_traps_cleanly() -> Result<(), BridgeError> {
+        let _compilation = concurrent_compilation();
+        let engine = build_engine()?;
+        let cache = Mutex::new(ComponentCache::new());
+        let recurse_wat = format!(
+            r#"
+            (component
+              (core module $m
+                (memory (export "memory") 1)
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+                (func $rec (param $n i32) (result i32)
+                  (i32.add (local.get $n) (call $rec (i32.add (local.get $n) (i32.const 1)))))
+                (func (export "check") (param i32 i32 i32 i32 i32 i32) (result i32)
+                  (drop (call $rec (i32.const 1)))
+                  i32.const 0)
+              )
+              (core instance $i (instantiate $m))
+              {}
+              (func $check (param "input" $check-input) (result $diag-list)
+                (canon lift (core func $i "check") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))
+              (export "check" (func $check))
+            )
+            "#,
+            wit_types_wat()
+        );
+        let mut sess = plugin_sandbox::open_session_wat(&engine, &cache, &recurse_wat, 50_000_000)?;
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let err = plugin_sandbox::eval_session(&mut sess, b"a.tky", b"", b"")
+                    .err()
+                    .expect("unbounded recursion must trap");
+                assert_eq!(err.kind, ErrorKind::RuntimeTrap, "{err}");
+                let tainted = plugin_sandbox::eval_session(&mut sess, b"a.tky", b"", b"")
+                    .err()
+                    .expect("trapped session must be tainted");
+                assert_eq!(tainted.kind, ErrorKind::RuntimeTrap);
+                assert!(tainted.message.contains("tainted"));
+            })
+            .map_err(|e| BridgeError::runtime_trap(format!("spawn failed: {e}")))?;
+        handle
+            .join()
+            .map_err(|_| BridgeError::runtime_trap("stack overflow test thread panicked"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn aliased_string_lifting_is_bounded_by_hostcall_fuel() -> Result<(), BridgeError> {
+        let _compilation = concurrent_compilation();
+        let engine = build_engine()?;
+        let cache = Mutex::new(ComponentCache::new());
+        // 17 pages (~1.06 MiB): fill [16384 .. 16384+1_000_000) with 'a', then return
+        // 100 diagnostics aliasing that 1 MiB message slice (~100 MiB > 16 MiB hostcall fuel).
+        let aliased_wat = format!(
+            r#"
+            (component
+              (core module $m
+                (memory (export "memory") 17)
+                (data (i32.const 64) "W999")
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096)
+                (func (export "check") (param i32 i32 i32 i32 i32 i32) (result i32)
+                  (local $i i32)
+                  (local $off i32)
+                  (memory.fill (i32.const 16384) (i32.const 97) (i32.const 1000000))
+                  (local.set $i (i32.const 0))
+                  (block $done
+                    (loop $lp
+                      (br_if $done (i32.ge_u (local.get $i) (i32.const 100)))
+                      (local.set $off (i32.add (i32.const 512) (i32.mul (local.get $i) (i32.const 104))))
+                      (i64.store offset=0 (local.get $off) (i64.const 1))
+                      (i64.store offset=8 (local.get $off) (i64.const 1))
+                      (i64.store offset=16 (local.get $off) (i64.const 1))
+                      (i64.store offset=24 (local.get $off) (i64.const 1))
+                      (i32.store offset=32 (local.get $off) (i32.const 64))
+                      (i32.store offset=36 (local.get $off) (i32.const 4))
+                      (i32.store8 offset=40 (local.get $off) (i32.const 0))
+                      (i32.store offset=44 (local.get $off) (i32.const 16384))
+                      (i32.store offset=48 (local.get $off) (i32.const 1000000))
+                      (i32.store8 offset=56 (local.get $off) (i32.const 0))
+                      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                      (br $lp)))
+                  (i32.store offset=0 (i32.const 256) (i32.const 512))
+                  (i32.store offset=4 (i32.const 256) (i32.const 100))
+                  (i32.const 256))
+              )
+              (core instance $i (instantiate $m))
+              {}
+              (func $check (param "input" $check-input) (result $diag-list)
+                (canon lift (core func $i "check") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))
+              (export "check" (func $check))
+            )
+            "#,
+            wit_types_wat()
+        );
+        let mut sess = plugin_sandbox::open_session_wat(&engine, &cache, &aliased_wat, 50_000_000)?;
+        let err = plugin_sandbox::eval_session(&mut sess, b"a.tky", b"", b"")
+            .err()
+            .expect("aliased 100 MiB lifting must exhaust hostcall fuel");
+        assert_eq!(err.kind, ErrorKind::RuntimeTrap, "{err}");
+        let tainted = plugin_sandbox::eval_session(&mut sess, b"a.tky", b"", b"")
+            .err()
+            .expect("trapped session must be tainted");
+        assert_eq!(tainted.kind, ErrorKind::RuntimeTrap);
+        assert!(tainted.message.contains("tainted"));
+        Ok(())
+    }
 }

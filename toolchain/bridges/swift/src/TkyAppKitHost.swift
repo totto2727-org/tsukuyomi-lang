@@ -347,11 +347,15 @@ public enum TkyCanvasCGPlayer {
         ctx.setLineDash(phase: st.lineDashOffset, lengths: st.lineDash)
     }
 
+    private static let maxSaveDepth = 256
+    private static let maxShadowBlurPx: CGFloat = 64.0
+    private static let maxRenderDim = 8192
+
     private static func applyShadow(_ shadow: Shadow?, to ctx: CGContext) {
         if let sh = shadow {
             ctx.setShadow(
                 offset: CGSize(width: sh.offsetX, height: sh.offsetY),
-                blur: max(0.0, sh.blur),
+                blur: min(maxShadowBlurPx, max(0.0, sh.blur)),
                 color: sh.color.cgColor
             )
         } else {
@@ -527,13 +531,20 @@ public enum TkyCanvasCGPlayer {
         var currentPath = CGMutablePath()
 
         ctx.saveGState()
-        defer { ctx.restoreGState() }
+        defer {
+            for _ in 0...stateStack.count {
+                ctx.restoreGState()
+            }
+        }
         applyStrokeState(state, to: ctx)
 
         for _ in 0..<opCount {
             let op = try reader.u8()
             switch op {
             case 0x01: // Save
+                guard stateStack.count < maxSaveDepth else {
+                    throw TkyCanvasWireError.limitExceeded("save depth \(stateStack.count + 1)")
+                }
                 ctx.saveGState()
                 stateStack.append(state)
             case 0x02: // Restore
@@ -568,7 +579,7 @@ public enum TkyCanvasCGPlayer {
                 ctx.setAlpha(alpha)
             case 0x07: // SetShadow
                 let color = try reader.rgba()
-                let blur = max(0.0, try reader.num())
+                let blur = min(maxShadowBlurPx, max(0.0, try reader.num()))
                 let ox = try reader.num()
                 let oy = try reader.num()
                 let sh = Shadow(color: color, blur: blur, offsetX: ox, offsetY: oy)
@@ -795,14 +806,21 @@ public enum TkyCanvasCGPlayer {
         guard width > 0, height > 0, scale.isFinite, scale > 0.0 else {
             throw TkyCanvasWireError.invalidRenderDimensions
         }
-        let pxW = Int(ceil(Double(width) * scale))
-        let pxH = Int(ceil(Double(height) * scale))
-        guard pxW > 0, pxH > 0, pxW <= 8192, pxH <= 8192 else {
+        let rawW = ceil(Double(width) * scale)
+        let rawH = ceil(Double(height) * scale)
+        guard rawW.isFinite, rawH.isFinite,
+              rawW >= 1.0, rawH >= 1.0,
+              rawW <= Double(maxRenderDim), rawH <= Double(maxRenderDim) else {
             throw TkyCanvasWireError.invalidRenderDimensions
         }
-
-        let bytesPerRow = pxW * 4
-        var buffer = [UInt8](repeating: 0, count: pxH * bytesPerRow)
+        let pxW = Int(rawW)
+        let pxH = Int(rawH)
+        let (bytesPerRow, rowOverflow) = pxW.multipliedReportingOverflow(by: 4)
+        let (totalBytes, totalOverflow) = pxH.multipliedReportingOverflow(by: bytesPerRow)
+        guard !rowOverflow, !totalOverflow, totalBytes > 0 else {
+            throw TkyCanvasWireError.invalidRenderDimensions
+        }
+        var buffer = [UInt8](repeating: 0, count: totalBytes)
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
 
@@ -903,7 +921,13 @@ public final class TkyHostedNSView: NSView {
 
     public static func makeHiDpiNSImage(from raster: TkySvgRasterImage, logicalSize: NSSize) -> NSImage? {
         guard raster.width > 0, raster.height > 0,
-              raster.rgba.count == raster.width * raster.height * 4 else {
+              raster.width <= 8192, raster.height <= 8192 else {
+            return nil
+        }
+        let (bytesPerRow, rowOverflow) = raster.width.multipliedReportingOverflow(by: 4)
+        let (expectedBytes, totalOverflow) = raster.height.multipliedReportingOverflow(by: bytesPerRow)
+        guard !rowOverflow, !totalOverflow, expectedBytes > 0,
+              raster.rgba.count == expectedBytes else {
             return nil
         }
         var premul = raster.rgba
@@ -939,7 +963,8 @@ public final class TkyHostedNSView: NSView {
               ) else {
             return nil
         }
-        let size = (logicalSize.width > 0 && logicalSize.height > 0)
+        let size = (logicalSize.width.isFinite && logicalSize.height.isFinite
+            && logicalSize.width > 0 && logicalSize.height > 0)
             ? logicalSize
             : NSSize(width: raster.width, height: raster.height)
         return NSImage(cgImage: cgImage, size: size)
@@ -959,11 +984,17 @@ public final class TkyHostedNSView: NSView {
             iv.image = nil
             return
         }
-        let lw = max(1, Int(ceil(self.bounds.width)))
-        let lh = max(1, Int(ceil(self.bounds.height)))
+        let rawW = ceil(Double(self.bounds.width))
+        let rawH = ceil(Double(self.bounds.height))
+        guard rawW.isFinite, rawH.isFinite, rawW <= 8192.0, rawH <= 8192.0 else {
+            iv.image = nil
+            return
+        }
+        let lw = UInt32(max(1.0, rawW))
+        let lh = UInt32(max(1.0, rawH))
         let backingScale = svgScale ?? Double(self.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0)
         let safeScale = (backingScale.isFinite && backingScale > 0.0) ? backingScale : 1.0
-        guard let raster = rasterizer(markup, UInt32(lw), UInt32(lh), safeScale, svgFonts) else {
+        guard let raster = rasterizer(markup, lw, lh, safeScale, svgFonts) else {
             iv.image = nil
             return
         }
@@ -1085,8 +1116,16 @@ public final class TkyAppKitHost {
         rootView.addSubview(rootHosted)
     }
 
+    private static func sanitizeRect(x: Double, y: Double, width: Double, height: Double) -> NSRect {
+        let sx = x.isFinite ? x : 0.0
+        let sy = y.isFinite ? y : 0.0
+        let sw = (width.isFinite && width > 0.0) ? min(width, 8192.0) : 0.0
+        let sh = (height.isFinite && height > 0.0) ? min(height, 8192.0) : 0.0
+        return NSRect(x: sx, y: sy, width: sw, height: sh)
+    }
+
     private func buildView(for node: TkyViewNode) -> TkyHostedNSView {
-        let rect = NSRect(
+        let rect = Self.sanitizeRect(
             x: node.frame.x,
             y: node.frame.y,
             width: node.frame.width,
@@ -1151,7 +1190,7 @@ public final class TkyAppKitHost {
             guard let view = viewsById[frame.nodeId] else {
                 continue
             }
-            view.frame = NSRect(
+            view.frame = Self.sanitizeRect(
                 x: frame.x,
                 y: frame.y,
                 width: frame.width,
@@ -1161,19 +1200,22 @@ public final class TkyAppKitHost {
     }
 
     public func applyLayoutFrames(from slab: TkySwiftSlab) throws {
-        let buf = slab.int64Buffer
-        guard buf.count % 5 == 0 else {
-            throw TkyTypedError(
-                tag: TkyTypedError.swiftBridgeErrorTag,
-                message: "layout frame slab length must be a multiple of 5 (got \(buf.count))"
-            )
-        }
-        for i in stride(from: 0, to: buf.count, by: 5) {
-            let nodeId = UInt64(bitPattern: buf[i])
-            viewsById[nodeId]?.frame = NSRect(
-                x: Double(buf[i + 1]), y: Double(buf[i + 2]),
-                width: Double(buf[i + 3]), height: Double(buf[i + 4])
-            )
+        try slab.withUnsafeInt64Buffer { buf in
+            guard buf.count % 5 == 0 else {
+                throw TkyTypedError(
+                    tag: TkyTypedError.swiftBridgeErrorTag,
+                    message: "layout frame slab length must be a multiple of 5 (got \(buf.count))"
+                )
+            }
+            for i in stride(from: 0, to: buf.count, by: 5) {
+                let nodeId = UInt64(bitPattern: buf[i])
+                viewsById[nodeId]?.frame = Self.sanitizeRect(
+                    x: Double(buf[i + 1]),
+                    y: Double(buf[i + 2]),
+                    width: Double(buf[i + 3]),
+                    height: Double(buf[i + 4])
+                )
+            }
         }
     }
 

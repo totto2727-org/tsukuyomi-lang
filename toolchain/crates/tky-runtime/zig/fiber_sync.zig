@@ -1,0 +1,681 @@
+const std = @import("std");
+const abi = @import("abi.zig");
+const rc = @import("rc.zig");
+const fiber_module = @import("fiber.zig");
+const mutexInit = fiber_module.mutexInit;
+const mutexDestroy = fiber_module.mutexDestroy;
+const mutexLock = fiber_module.mutexLock;
+const mutexUnlock = fiber_module.mutexUnlock;
+const WaitWakeFn = fiber_module.WaitWakeFn;
+const TkyFiber = fiber_module.TkyFiber;
+const waitLock = fiber_module.waitLock;
+const fiberRetain = fiber_module.fiberRetain;
+const releaseWakeHook = fiber_module.releaseWakeHook;
+const schedEnqueueBatch = fiber_module.schedEnqueueBatch;
+const schedEnqueue = fiber_module.schedEnqueue;
+const appendBatch = fiber_module.appendBatch;
+const fiber_driver = @import("fiber_driver.zig");
+const fiberParkBlocking = fiber_driver.fiberParkBlocking;
+const allocCoroFrame = fiber_driver.allocCoroFrame;
+const tky_coro_from_closure = fiber_driver.tky_coro_from_closure;
+const tky_coro_push_frame = fiber_driver.tky_coro_push_frame;
+const tky_coro_replace_frame = fiber_driver.tky_coro_replace_frame;
+const fiber_blocking = @import("fiber_blocking.zig");
+const TkyBlockingTask = fiber_blocking.TkyBlockingTask;
+
+// ============================================================================
+// Fiber-Parking Waiter Helpers (O(1) head-indexed FIFO, race-free cancel)
+// ============================================================================
+
+inline fn fiberIsCancelledUnmasked(f: *const TkyFiber) bool {
+    return abi.isCancelled(&f.ctx);
+}
+
+// Returns false without installing the wake hook if f is already cancelled (unmasked),
+// closing the lost-wakeup race between fiberCancel and primitive park commit.
+fn fiberWaitSetIfNotCancelled(f: *TkyFiber, wake_fn: WaitWakeFn, obj: *abi.TkyObjHeader) bool {
+    const wl = waitLock(f);
+    mutexLock(wl);
+    if (fiberIsCancelledUnmasked(f)) {
+        mutexUnlock(wl);
+        return false;
+    }
+    const old_kind = f.wait_wake_kind;
+    const old_ptr = f.wait_wake_ptr;
+    f.wait_wake_fn = wake_fn;
+    f.wait_wake_kind = .obj;
+    f.wait_wake_ptr = @ptrCast(rc.retainObj(obj));
+    mutexUnlock(wl);
+    releaseWakeHook(old_kind, old_ptr);
+    return true;
+}
+
+pub fn fiberWaitSetTaskIfNotCancelled(f: *TkyFiber, wake_fn: WaitWakeFn, task: *TkyBlockingTask) bool {
+    const wl = waitLock(f);
+    mutexLock(wl);
+    if (fiberIsCancelledUnmasked(f)) {
+        mutexUnlock(wl);
+        return false;
+    }
+    const old_kind = f.wait_wake_kind;
+    const old_ptr = f.wait_wake_ptr;
+    f.wait_wake_fn = wake_fn;
+    f.wait_wake_kind = .task;
+    _ = @atomicRmw(u32, &task.refs, .Add, 1, .monotonic);
+    f.wait_wake_ptr = @ptrCast(task);
+    mutexUnlock(wl);
+    releaseWakeHook(old_kind, old_ptr);
+    return true;
+}
+
+pub fn fiberWaitSetFiberIfNotCancelled(f: *TkyFiber, wake_fn: WaitWakeFn, target: *TkyFiber) bool {
+    const wl = waitLock(f);
+    mutexLock(wl);
+    if (fiberIsCancelledUnmasked(f)) {
+        mutexUnlock(wl);
+        return false;
+    }
+    const old_kind = f.wait_wake_kind;
+    const old_ptr = f.wait_wake_ptr;
+    f.wait_wake_fn = wake_fn;
+    f.wait_wake_kind = .fiber;
+    f.wait_wake_ptr = @ptrCast(fiberRetain(target));
+    mutexUnlock(wl);
+    releaseWakeHook(old_kind, old_ptr);
+    return true;
+}
+
+pub fn fiberWaitClear(f: *TkyFiber) void {
+    const wl = waitLock(f);
+    mutexLock(wl);
+    const old_kind = f.wait_wake_kind;
+    const old_ptr = f.wait_wake_ptr;
+    f.wait_wake_fn = null;
+    f.wait_wake_kind = .none;
+    f.wait_wake_ptr = null;
+    mutexUnlock(wl);
+    releaseWakeHook(old_kind, old_ptr);
+}
+
+const TkyWaitList = struct {
+    data: ?[*]*TkyFiber = null,
+    head: usize = 0,
+    len: usize = 0,
+    cap: usize = 0,
+};
+
+fn waitlistPush(wl: *TkyWaitList, f: *TkyFiber) void {
+    if (wl.len == wl.cap) {
+        if (wl.head > 0) {
+            const live = wl.len - wl.head;
+            const data = wl.data.?;
+            if (live > 0) {
+                std.mem.copyForwards(*TkyFiber, data[0..live], data[wl.head..wl.len]);
+            }
+            wl.head = 0;
+            wl.len = live;
+        } else {
+            const nc: usize = if (wl.cap == 0) 4 else wl.cap * 2;
+            const raw = rc.xreallocArray(
+                if (wl.data) |p| @ptrCast(p) else null,
+                nc,
+                @sizeOf(*TkyFiber),
+                "waitlist_push",
+            );
+            wl.data = @ptrCast(@alignCast(raw));
+            wl.cap = nc;
+        }
+    }
+    wl.data.?[wl.len] = f;
+    wl.len += 1;
+}
+
+pub fn waitlistPopFront(wl: *TkyWaitList) ?*TkyFiber {
+    if (wl.head >= wl.len) return null;
+    const f = wl.data.?[wl.head];
+    wl.head += 1;
+    if (wl.head == wl.len) {
+        wl.head = 0;
+        wl.len = 0;
+    }
+    return f;
+}
+
+fn waitlistRemove(wl: *TkyWaitList, f: *TkyFiber) bool {
+    const data = wl.data orelse return false;
+    var i = wl.head;
+    while (i < wl.len) : (i += 1) {
+        if (data[i] == f) {
+            wl.len -= 1;
+            if (i < wl.len) {
+                std.mem.copyForwards(*TkyFiber, data[i..wl.len], data[i + 1 .. wl.len + 1]);
+            }
+            if (wl.head == wl.len) {
+                wl.head = 0;
+                wl.len = 0;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+fn waitlistDrainLocked(wl: *TkyWaitList) struct { head: ?*TkyFiber, tail: ?*TkyFiber, count: u32 } {
+    const data = wl.data orelse return .{ .head = null, .tail = null, .count = 0 };
+    const start = wl.head;
+    const end = wl.len;
+    wl.* = .{};
+    var head: ?*TkyFiber = null;
+    var tail: ?*TkyFiber = null;
+    var count: u32 = 0;
+    for (start..end) |i| {
+        fiberWaitClear(data[i]);
+        appendBatch(&head, &tail, &count, data[i]);
+    }
+    std.c.free(@ptrCast(data));
+    return .{ .head = head, .tail = tail, .count = count };
+}
+
+// ============================================================================
+// Deferred a
+// ============================================================================
+
+pub const TkyDeferred = struct {
+    hdr: abi.TkyObjHeader = .{},
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    completed: bool = false,
+    value: abi.TkyVal = .{},
+    waiters: TkyWaitList = .{},
+};
+
+fn deferredDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
+    const hdr = obj orelse return;
+    const d: *TkyDeferred = @ptrCast(@alignCast(hdr));
+    rc.release(d.value);
+    if (d.waiters.data) |data| std.c.free(@ptrCast(data));
+    mutexDestroy(&d.mu);
+}
+
+pub export fn tky_deferred_make() callconv(.c) abi.TkyVal {
+    const d: *TkyDeferred = @ptrCast(@alignCast(rc.allocObj(
+        @sizeOf(TkyDeferred),
+        abi.TKY_OBJ_DEFERRED,
+        0,
+        deferredDrop,
+    )));
+    mutexInit(&d.mu);
+    d.completed = false;
+    d.value = abi.tkyUnit();
+    d.waiters = .{};
+    rc.tky_promote_shared_obj(&d.hdr);
+    return abi.tkyObj(&d.hdr);
+}
+
+fn deferredCancelWake(f: *TkyFiber, arg: ?*anyopaque) void {
+    const d: *TkyDeferred = @ptrCast(@alignCast(arg.?));
+    mutexLock(&d.mu);
+    const removed = waitlistRemove(&d.waiters, f);
+    mutexUnlock(&d.mu);
+    if (removed) schedEnqueue(f);
+}
+
+pub fn deferredParkCommit(f: *TkyFiber, arg: ?*anyopaque) void {
+    const d: *TkyDeferred = @ptrCast(@alignCast(arg.?));
+    mutexLock(&d.mu);
+    if (d.completed or !fiberWaitSetIfNotCancelled(f, deferredCancelWake, &d.hdr)) {
+        mutexUnlock(&d.mu);
+        schedEnqueue(f);
+        return;
+    }
+    waitlistPush(&d.waiters, f);
+    mutexUnlock(&d.mu);
+}
+
+pub export fn tky_deferred_succeed(dv: abi.TkyVal, v: abi.TkyVal) callconv(.c) bool {
+    rc.tky_promote_shared_val(v);
+    const d: *TkyDeferred = @ptrCast(@alignCast(dv.payload.obj.?));
+    mutexLock(&d.mu);
+    if (d.completed) {
+        mutexUnlock(&d.mu);
+        return false;
+    }
+    d.completed = true;
+    d.value = rc.retain(v);
+    const batch = waitlistDrainLocked(&d.waiters);
+    mutexUnlock(&d.mu);
+    if (batch.head) |h| {
+        schedEnqueueBatch(h, batch.tail.?, batch.count);
+    }
+    return true;
+}
+
+pub export fn tky_deferred_await(
+    ctx: *abi.TkyFiberCtx,
+    dv: abi.TkyVal,
+    out: *abi.TkyOutcome,
+) callconv(.c) c_int {
+    const d: *TkyDeferred = @ptrCast(@alignCast(dv.payload.obj.?));
+    const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
+    while (true) {
+        mutexLock(&d.mu);
+        if (d.completed) {
+            out.value = rc.retain(d.value);
+            mutexUnlock(&d.mu);
+            return abi.TKY_DONE_OK;
+        }
+        const cancelled = fiberIsCancelledUnmasked(self);
+        mutexUnlock(&d.mu);
+        if (cancelled) {
+            out.value = abi.tkyUnit();
+            return abi.TKY_DONE_CANCELLED;
+        }
+        self.park_commit_fn = deferredParkCommit;
+        self.park_arg = .{ .commit_arg = @ptrCast(d) };
+        fiberParkBlocking(self, .wait);
+    }
+}
+
+// ============================================================================
+// Queue a (Bounded + Unbounded)
+// ============================================================================
+
+pub const TkyQueue = struct {
+    hdr: abi.TkyObjHeader = .{},
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    bounded: bool = false,
+    max_cap: usize = 0,
+    items: ?[*]abi.TkyVal = null,
+    buf_cap: usize = 0,
+    head: usize = 0,
+    len: usize = 0,
+    take_waiters: TkyWaitList = .{},
+    offer_waiters: TkyWaitList = .{},
+};
+
+fn queueDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
+    const hdr = obj orelse return;
+    const q: *TkyQueue = @ptrCast(@alignCast(hdr));
+    if (q.items) |items| {
+        for (0..q.len) |i| {
+            const idx = (q.head + i) % q.buf_cap;
+            rc.release(items[idx]);
+        }
+        std.c.free(@ptrCast(items));
+    }
+    if (q.take_waiters.data) |data| std.c.free(@ptrCast(data));
+    if (q.offer_waiters.data) |data| std.c.free(@ptrCast(data));
+    mutexDestroy(&q.mu);
+}
+
+fn queueNew(bounded: bool, cap: i64) abi.TkyVal {
+    const q: *TkyQueue = @ptrCast(@alignCast(rc.allocObj(
+        @sizeOf(TkyQueue),
+        abi.TKY_OBJ_QUEUE,
+        0,
+        queueDrop,
+    )));
+    mutexInit(&q.mu);
+    q.bounded = bounded;
+    q.max_cap = if (bounded) @intCast(if (cap < 1) @as(i64, 1) else cap) else 0;
+    q.buf_cap = if (bounded) q.max_cap else 8;
+    const items: [*]abi.TkyVal = @ptrCast(@alignCast(rc.xcalloc(q.buf_cap, @sizeOf(abi.TkyVal), "tky_queue_new").?));
+    q.items = items;
+    q.head = 0;
+    q.len = 0;
+    q.take_waiters = .{};
+    q.offer_waiters = .{};
+    rc.tky_promote_shared_obj(&q.hdr);
+    return abi.tkyObj(&q.hdr);
+}
+
+pub export fn tky_queue_bounded(cap: i64) callconv(.c) abi.TkyVal {
+    return queueNew(true, cap);
+}
+
+pub export fn tky_queue_unbounded() callconv(.c) abi.TkyVal {
+    return queueNew(false, 0);
+}
+
+pub fn queuePushLocked(q: *TkyQueue, v: abi.TkyVal) void {
+    if (!q.bounded and q.len == q.buf_cap) {
+        const new_cap = q.buf_cap * 2;
+        const next: [*]abi.TkyVal = @ptrCast(@alignCast(rc.xcalloc(new_cap, @sizeOf(abi.TkyVal), "tky_queue_offer").?));
+        const old_items = q.items.?;
+        for (0..q.len) |i| {
+            next[i] = old_items[(q.head + i) % q.buf_cap];
+        }
+        std.c.free(@ptrCast(old_items));
+        q.items = next;
+        q.head = 0;
+        q.buf_cap = new_cap;
+    }
+    const tail = (q.head + q.len) % q.buf_cap;
+    q.items.?[tail] = rc.retain(v);
+    q.len += 1;
+}
+
+fn queueOfferCancelWake(f: *TkyFiber, arg: ?*anyopaque) void {
+    const q: *TkyQueue = @ptrCast(@alignCast(arg.?));
+    mutexLock(&q.mu);
+    const removed = waitlistRemove(&q.offer_waiters, f);
+    mutexUnlock(&q.mu);
+    if (removed) schedEnqueue(f);
+}
+
+fn queueTakeCancelWake(f: *TkyFiber, arg: ?*anyopaque) void {
+    const q: *TkyQueue = @ptrCast(@alignCast(arg.?));
+    mutexLock(&q.mu);
+    const removed = waitlistRemove(&q.take_waiters, f);
+    mutexUnlock(&q.mu);
+    if (removed) schedEnqueue(f);
+}
+
+pub fn queueOfferParkCommit(f: *TkyFiber, arg: ?*anyopaque) void {
+    const q: *TkyQueue = @ptrCast(@alignCast(arg.?));
+    mutexLock(&q.mu);
+    if (!q.bounded or q.len < q.max_cap or !fiberWaitSetIfNotCancelled(f, queueOfferCancelWake, &q.hdr)) {
+        mutexUnlock(&q.mu);
+        schedEnqueue(f);
+        return;
+    }
+    waitlistPush(&q.offer_waiters, f);
+    mutexUnlock(&q.mu);
+}
+
+pub fn queueTakeParkCommit(f: *TkyFiber, arg: ?*anyopaque) void {
+    const q: *TkyQueue = @ptrCast(@alignCast(arg.?));
+    mutexLock(&q.mu);
+    if (q.len > 0 or !fiberWaitSetIfNotCancelled(f, queueTakeCancelWake, &q.hdr)) {
+        mutexUnlock(&q.mu);
+        schedEnqueue(f);
+        return;
+    }
+    waitlistPush(&q.take_waiters, f);
+    mutexUnlock(&q.mu);
+}
+
+pub export fn tky_queue_offer(ctx: *abi.TkyFiberCtx, qv: abi.TkyVal, v: abi.TkyVal) callconv(.c) c_int {
+    rc.tky_promote_shared_val(v);
+    const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
+    const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
+    while (true) {
+        mutexLock(&q.mu);
+        if (!q.bounded or q.len < q.max_cap) {
+            queuePushLocked(q, v);
+            const taker = waitlistPopFront(&q.take_waiters);
+            if (taker) |tf| fiberWaitClear(tf);
+            mutexUnlock(&q.mu);
+            if (taker) |tf| schedEnqueue(tf);
+            return abi.TKY_DONE_OK;
+        }
+        const cancelled = fiberIsCancelledUnmasked(self);
+        mutexUnlock(&q.mu);
+        if (cancelled) return abi.TKY_DONE_CANCELLED;
+        self.park_commit_fn = queueOfferParkCommit;
+        self.park_arg = .{ .commit_arg = @ptrCast(q) };
+        fiberParkBlocking(self, .wait);
+    }
+}
+
+pub export fn tky_queue_take(
+    ctx: *abi.TkyFiberCtx,
+    qv: abi.TkyVal,
+    out: *abi.TkyOutcome,
+) callconv(.c) c_int {
+    const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
+    const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
+    while (true) {
+        mutexLock(&q.mu);
+        if (q.len > 0) {
+            const items = q.items.?;
+            const item = items[q.head];
+            items[q.head] = abi.tkyUnit();
+            q.head = (q.head + 1) % q.buf_cap;
+            q.len -= 1;
+            const offerer = waitlistPopFront(&q.offer_waiters);
+            if (offerer) |of| fiberWaitClear(of);
+            mutexUnlock(&q.mu);
+            if (offerer) |of| schedEnqueue(of);
+            out.value = item;
+            return abi.TKY_DONE_OK;
+        }
+        const cancelled = fiberIsCancelledUnmasked(self);
+        mutexUnlock(&q.mu);
+        if (cancelled) {
+            out.value = abi.tkyUnit();
+            return abi.TKY_DONE_CANCELLED;
+        }
+        self.park_commit_fn = queueTakeParkCommit;
+        self.park_arg = .{ .commit_arg = @ptrCast(q) };
+        fiberParkBlocking(self, .wait);
+    }
+}
+
+pub export fn tky_queue_size(qv: abi.TkyVal) callconv(.c) i64 {
+    const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
+    mutexLock(&q.mu);
+    const n: i64 = @intCast(q.len);
+    mutexUnlock(&q.mu);
+    return n;
+}
+
+// ============================================================================
+// Semaphore (stackless + legacy stackful)
+// ============================================================================
+
+const TkySemaphore = struct {
+    hdr: abi.TkyObjHeader = .{},
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    available: i64 = 0,
+    waiters: TkyWaitList = .{},
+};
+
+const TkySemWaitReq = struct {
+    sem: *TkySemaphore,
+    need: i64,
+};
+
+fn semaphoreDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
+    const hdr = obj orelse return;
+    const s: *TkySemaphore = @ptrCast(@alignCast(hdr));
+    if (s.waiters.data) |data| std.c.free(@ptrCast(data));
+    mutexDestroy(&s.mu);
+}
+
+pub export fn tky_semaphore_make(permits: i64) callconv(.c) abi.TkyVal {
+    const s: *TkySemaphore = @ptrCast(@alignCast(rc.allocObj(
+        @sizeOf(TkySemaphore),
+        abi.TKY_OBJ_SEMAPHORE,
+        0,
+        semaphoreDrop,
+    )));
+    mutexInit(&s.mu);
+    s.available = if (permits < 0) 0 else permits;
+    s.waiters = .{};
+    rc.tky_promote_shared_obj(&s.hdr);
+    return abi.tkyObj(&s.hdr);
+}
+
+fn semCancelWake(f: *TkyFiber, arg: ?*anyopaque) void {
+    const s: *TkySemaphore = @ptrCast(@alignCast(arg.?));
+    mutexLock(&s.mu);
+    const removed = waitlistRemove(&s.waiters, f);
+    mutexUnlock(&s.mu);
+    if (removed) schedEnqueue(f);
+}
+
+fn semParkCommit(f: *TkyFiber, arg: ?*anyopaque) void {
+    const req: *TkySemWaitReq = @ptrCast(@alignCast(arg.?));
+    const s = req.sem;
+    mutexLock(&s.mu);
+    if (s.available >= req.need or !fiberWaitSetIfNotCancelled(f, semCancelWake, &s.hdr)) {
+        mutexUnlock(&s.mu);
+        schedEnqueue(f);
+        return;
+    }
+    waitlistPush(&s.waiters, f);
+    mutexUnlock(&s.mu);
+}
+
+fn semReleasePermits(ctx: *abi.TkyFiberCtx, s: *TkySemaphore, permits: i64) void {
+    _ = @atomicRmw(u32, &ctx.cancel_mask_depth, .Add, 1, .acq_rel);
+    mutexLock(&s.mu);
+    s.available += permits;
+    const batch = waitlistDrainLocked(&s.waiters);
+    mutexUnlock(&s.mu);
+    if (batch.head) |h| {
+        schedEnqueueBatch(h, batch.tail.?, batch.count);
+    }
+    _ = @atomicRmw(u32, &ctx.cancel_mask_depth, .Sub, 1, .acq_rel);
+}
+
+const TkySemWithPermitsFrame = struct {
+    hdr: abi.TkyCoroFrame,
+    sem: abi.TkyVal = .{},
+    thunk: abi.TkyVal = .{},
+    permits: i64 = 0,
+    req: TkySemWaitReq = undefined,
+    held_ctx: ?*abi.TkyFiberCtx = null,
+    held: bool = false,
+};
+
+fn semWithPermitsResume(
+    ctx_opt: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    raw_frame: ?*abi.TkyCoroFrame,
+    resume_status: c_int,
+    resume_val: abi.TkyVal,
+    out_status: ?*c_int,
+    out_val: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const ctx = ctx_opt.?;
+    const f: *TkySemWithPermitsFrame = @ptrCast(@alignCast(raw_frame.?));
+    const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
+    if (f.hdr.state == 0) {
+        if (f.permits <= 0) {
+            if (tky_coro_from_closure(f.thunk, 1, &unit_arg)) |child| {
+                return tky_coro_replace_frame(ctx, child, &f.hdr);
+            }
+            out_status.?.* = rc.tky_closure_call(ctx, env, f.thunk, 1, &unit_arg, out_val);
+            return abi.TKY_CORO_READY;
+        }
+        const s: *TkySemaphore = @ptrCast(@alignCast(f.sem.payload.obj.?));
+        mutexLock(&s.mu);
+        if (s.available >= f.permits) {
+            s.available -= f.permits;
+            mutexUnlock(&s.mu);
+            f.held = true;
+            f.held_ctx = ctx;
+            f.hdr.state = 1;
+        } else {
+            const cancelled = abi.isCancelled(ctx);
+            mutexUnlock(&s.mu);
+            if (cancelled) {
+                out_status.?.* = abi.TKY_DONE_CANCELLED;
+                out_val.?.value = abi.tkyUnit();
+                return abi.TKY_CORO_READY;
+            }
+            f.req = .{ .sem = s, .need = f.permits };
+            const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
+            self.park_commit_fn = semParkCommit;
+            self.park_arg = .{ .commit_arg = @ptrCast(&f.req) };
+            self.park_kind = .wait;
+            return abi.TKY_CORO_SUSPENDED;
+        }
+    }
+    if (f.hdr.state == 1) {
+        if (tky_coro_from_closure(f.thunk, 1, &unit_arg)) |child| {
+            return tky_coro_push_frame(ctx, child, 2, &f.hdr);
+        }
+        var body_out: abi.TkyOutcome = .{};
+        const body_st = rc.tky_closure_call(ctx, env, f.thunk, 1, &unit_arg, &body_out);
+        if (f.held) {
+            const s: *TkySemaphore = @ptrCast(@alignCast(f.sem.payload.obj.?));
+            semReleasePermits(ctx, s, f.permits);
+            f.held = false;
+            f.held_ctx = null;
+        }
+        out_status.?.* = body_st;
+        out_val.?.* = body_out;
+        return abi.TKY_CORO_READY;
+    }
+    if (f.held) {
+        const s: *TkySemaphore = @ptrCast(@alignCast(f.sem.payload.obj.?));
+        semReleasePermits(ctx, s, f.permits);
+        f.held = false;
+        f.held_ctx = null;
+    }
+    out_status.?.* = resume_status;
+    out_val.?.value = resume_val;
+    return abi.TKY_CORO_READY;
+}
+
+fn semWithPermitsDrop(raw_frame: ?*abi.TkyCoroFrame) callconv(.c) void {
+    const f: *TkySemWithPermitsFrame = @ptrCast(@alignCast(raw_frame.?));
+    if (f.held) {
+        if (f.held_ctx) |hc| {
+            const s: *TkySemaphore = @ptrCast(@alignCast(f.sem.payload.obj.?));
+            semReleasePermits(hc, s, f.permits);
+        }
+        f.held = false;
+    }
+    rc.release(f.sem);
+    rc.release(f.thunk);
+    rc.tky_shared_env_unref(f.hdr.owned_env);
+    rc.tky_coro_free(@ptrCast(f), @sizeOf(TkySemWithPermitsFrame));
+}
+
+pub export fn tky_coro_new_sem_with_permits(
+    env: ?*const abi.TkyEnv,
+    sem: abi.TkyVal,
+    permits: i64,
+    thunk: abi.TkyVal,
+) callconv(.c) *abi.TkyCoroFrame {
+    const frame = allocCoroFrame(TkySemWithPermitsFrame, semWithPermitsResume, semWithPermitsDrop);
+    frame.hdr.owned_env = rc.sharedEnvFromRaw(env);
+    frame.sem = rc.retain(sem);
+    frame.permits = permits;
+    frame.thunk = rc.retain(thunk);
+    return &frame.hdr;
+}
+
+pub export fn tky_semaphore_with_permits(
+    ctx: *abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    sem_val: abi.TkyVal,
+    permits: i64,
+    thunk: abi.TkyVal,
+    out: *abi.TkyOutcome,
+) callconv(.c) c_int {
+    const unit_arg = [_]abi.TkyVal{abi.tkyUnit()};
+    if (permits <= 0) {
+        return rc.tky_closure_call(ctx, env, thunk, 1, &unit_arg, out);
+    }
+    const s: *TkySemaphore = @ptrCast(@alignCast(sem_val.payload.obj.?));
+    const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
+
+    while (true) {
+        mutexLock(&s.mu);
+        if (s.available >= permits) {
+            s.available -= permits;
+            mutexUnlock(&s.mu);
+            break;
+        }
+        const cancelled = fiberIsCancelledUnmasked(self);
+        mutexUnlock(&s.mu);
+        if (cancelled) {
+            out.value = abi.tkyUnit();
+            return abi.TKY_DONE_CANCELLED;
+        }
+        var req: TkySemWaitReq = .{ .sem = s, .need = permits };
+        self.park_commit_fn = semParkCommit;
+        self.park_arg = .{ .commit_arg = @ptrCast(&req) };
+        fiberParkBlocking(self, .wait);
+    }
+
+    var body_out: abi.TkyOutcome = .{};
+    const body_st = rc.tky_closure_call(ctx, env, thunk, 1, &unit_arg, &body_out);
+    semReleasePermits(ctx, s, permits);
+    out.* = body_out;
+    return body_st;
+}

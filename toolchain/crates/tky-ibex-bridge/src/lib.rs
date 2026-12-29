@@ -1,6 +1,6 @@
-use core::cell::Cell;
 use core::ffi::{CStr, c_char, c_void};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ibex_compile::{AdmitPolicy, CompileOptions, compile_source};
 use ibex_heap::{CellKind, EPT_KIND_BUFFER, TypedArrayCell, TypedArrayKind};
@@ -9,6 +9,7 @@ use ibex_seam::views::as_str_cow;
 use ibex_value::Value;
 use ibex_vm::bigint::read_bigint;
 use ibex_vm::host::{HostClock, HostEnv, alloc_external_native_method, register_external_native};
+use ibex_vm::interrupt::InterruptHandle;
 use ibex_vm::object::{array_get, array_len, get_prop_result};
 use ibex_vm::typed_array::{
     alloc_native_array_buffer, alloc_typed_array_view, is_typed_array_detached,
@@ -18,6 +19,14 @@ use ibex_vm::{Vm, VmConfig};
 
 const TKY_DONE_OK: u32 = 0;
 const TKY_DONE_ERR: u32 = 1;
+const TKY_DONE_CANCELLED: u32 = 2;
+const TKY_DONE_EXIT: u32 = 3;
+
+const MAX_SLAB_ELEMENTS: usize = 1 << 20;
+const MAX_USER_CAP_OPS: usize = 4_096;
+const IBEX_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
+const IBEX_MAX_FRAMES: usize = 1_024;
+const IBEX_FUEL_BUDGET: u64 = 100_000_000;
 
 const TKY_TAG_UNIT: u32 = 0;
 const TKY_TAG_INT: u32 = 1;
@@ -39,8 +48,8 @@ const TKY_IBEX_CAP_USER: u32 = 0;
 const TKY_IBEX_CAP_CLOCK: u32 = 1;
 const TKY_IBEX_CAP_IO: u32 = 2;
 
-const OP_BUILTIN_CLOCK_NOW_MS: u16 = 0x7FFE;
-const OP_BUILTIN_IO_PRINTLN: u16 = 0x7FFD;
+const OP_BUILTIN_CLOCK_NOW_MS: u16 = 0x0001;
+const OP_BUILTIN_IO_PRINTLN: u16 = 0x0002;
 
 #[repr(C)]
 pub struct TkyObjHeader {
@@ -220,26 +229,111 @@ struct ActiveCallCtx {
     ctx: *mut TkyFiberCtx,
     env: *const TkyEnv,
     ops: Vec<RegisteredCapOp>,
+    granted_clock: bool,
+    granted_io: bool,
+    interrupt: InterruptHandle,
+    terminal: Mutex<Option<(u32, TkyVal)>>,
+    #[cfg(test)]
+    owner_thread: std::thread::ThreadId,
 }
 
-thread_local! {
-    static ACTIVE_CALL: Cell<*const ActiveCallCtx> = const { Cell::new(core::ptr::null()) };
+// SAFETY: Each ActiveCallCtx is keyed strictly by its heap-allocated Box<Vm> address
+// and only accessed synchronously while that Vm executes on its owning fiber.
+unsafe impl Send for ActiveCallCtx {}
+unsafe impl Sync for ActiveCallCtx {}
+
+impl ActiveCallCtx {
+    fn new(
+        ctx: *mut TkyFiberCtx,
+        env: *const TkyEnv,
+        ops: Vec<RegisteredCapOp>,
+        granted_clock: bool,
+        granted_io: bool,
+        interrupt: InterruptHandle,
+    ) -> Self {
+        Self {
+            ctx,
+            env,
+            ops,
+            granted_clock,
+            granted_io,
+            interrupt,
+            terminal: Mutex::new(None),
+            #[cfg(test)]
+            owner_thread: std::thread::current().id(),
+        }
+    }
+
+    fn latch_terminal(&self, status: u32, value: TkyVal) {
+        self.interrupt.request_abort();
+        let mut slot = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some((status, value));
+        } else {
+            drop(slot);
+            unsafe { tky_release(value) };
+        }
+    }
+
+    fn is_terminated(&self) -> bool {
+        self.terminal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn take_terminal(&self) -> Option<(u32, TkyVal)> {
+        self.terminal.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+impl Drop for ActiveCallCtx {
+    fn drop(&mut self) {
+        if let Some((_, value)) = self.terminal.get_mut().ok().and_then(Option::take) {
+            unsafe { tky_release(value) };
+        }
+    }
+}
+
+static ACTIVE_CALLS: OnceLock<Mutex<HashMap<usize, Arc<ActiveCallCtx>>>> = OnceLock::new();
+
+fn active_calls() -> &'static Mutex<HashMap<usize, Arc<ActiveCallCtx>>> {
+    ACTIVE_CALLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn vm_call_key(vm: &Vm) -> usize {
+    core::ptr::from_ref(vm) as usize
+}
+
+fn lookup_active_call(vm: &Vm) -> Option<Arc<ActiveCallCtx>> {
+    let key = vm_call_key(vm);
+    active_calls()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
 }
 
 struct ActiveCallGuard {
-    prev: *const ActiveCallCtx,
+    key: usize,
 }
 
 impl ActiveCallGuard {
-    fn enter(current: &ActiveCallCtx) -> Self {
-        let prev = ACTIVE_CALL.with(|cell| cell.replace(current));
-        Self { prev }
+    fn enter(key: usize, current: Arc<ActiveCallCtx>) -> Self {
+        active_calls()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, current);
+        Self { key }
     }
 }
 
 impl Drop for ActiveCallGuard {
     fn drop(&mut self) {
-        ACTIVE_CALL.with(|cell| cell.set(self.prev));
+        active_calls()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
     }
 }
 
@@ -261,10 +355,9 @@ fn js_val_to_i64(vm: &Vm, val: Value) -> Result<i64, String> {
         && let Some(ptr) = val.as_ptr()
     {
         let bi = read_bigint(vm, ptr);
-        let s = bi.to_radix_string(10);
-        return s
-            .parse::<i64>()
-            .map_err(|_| format!("BigInt `{s}` out of i64 range"));
+        return bi
+            .to_i64_exact()
+            .ok_or_else(|| "BigInt value out of i64 range".to_string());
     }
     Err("expected integer number or BigInt".to_string())
 }
@@ -277,7 +370,10 @@ fn js_val_to_tky(
 ) -> Result<TkyVal, String> {
     match ty {
         TKY_IBEX_TY_INT => Ok(tky_int(js_val_to_i64(vm, val)?)),
-        TKY_IBEX_TY_BOOL => Ok(tky_bool(val.as_bool().unwrap_or(false))),
+        TKY_IBEX_TY_BOOL => val
+            .as_bool()
+            .map(tky_bool)
+            .ok_or_else(|| "expected boolean return value from TypeScript".to_string()),
         TKY_IBEX_TY_STRING => {
             let s = as_str_cow(vm, val)
                 .ok_or_else(|| "expected string return value from TypeScript".to_string())?;
@@ -285,15 +381,24 @@ fn js_val_to_tky(
         }
         TKY_IBEX_TY_UNIT => Ok(tky_unit()),
         TKY_IBEX_TY_SLAB_INT => js_val_to_tky_slab(vm, val, input_slabs),
-        _ => Ok(tky_unit()),
+        _ => Err(format!("unsupported TypeScript FFI type tag {ty}")),
     }
 }
 
 // Both IBSL and BigInt64Array expose little-endian, potentially unaligned words.
-fn copy_slab_words(words: &[[u8; 8]]) -> TkyVal {
-    let values: Vec<_> = words.iter().copied().map(i64::from_le_bytes).collect();
+fn copy_slab_words(words: &[[u8; 8]]) -> Result<TkyVal, String> {
+    if words.len() > MAX_SLAB_ELEMENTS {
+        return Err("Slab Int buffer exceeds the element limit".to_string());
+    }
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(words.len())
+        .map_err(|_| "cannot allocate Slab Int buffer".to_string())?;
+    for w in words {
+        values.push(i64::from_le_bytes(*w));
+    }
     // The runtime copies the slice before returning.
-    unsafe { tky_slab_from_i64_slice(values.as_ptr(), values.len() as u64) }
+    Ok(unsafe { tky_slab_from_i64_slice(values.as_ptr(), values.len() as u64) })
 }
 
 fn js_val_to_tky_slab(
@@ -351,7 +456,7 @@ fn js_val_to_tky_slab(
                             }
                         }
                     }
-                    return Ok(copy_slab_words(payload.as_chunks::<8>().0));
+                    return copy_slab_words(payload.as_chunks::<8>().0);
                 }
 
                 // BigInt64Array payload
@@ -359,7 +464,7 @@ fn js_val_to_tky_slab(
                     if !slice.len().is_multiple_of(8) {
                         return Err("BigInt64Array byte length is not a multiple of 8".to_string());
                     }
-                    return Ok(copy_slab_words(slice.as_chunks::<8>().0));
+                    return copy_slab_words(slice.as_chunks::<8>().0);
                 }
 
                 return Err(format!(
@@ -369,8 +474,7 @@ fn js_val_to_tky_slab(
             Some(CellKind::Array) => {
                 let len = array_len(vm, ptr) as usize;
                 // A sparse array's logical length can far exceed its storage.
-                const MAX_ARRAY_ELEMENTS: usize = 1 << 20;
-                if len > MAX_ARRAY_ELEMENTS {
+                if len > MAX_SLAB_ELEMENTS {
                     return Err("Slab Int array exceeds the element limit".to_string());
                 }
                 let mut elems = Vec::new();
@@ -394,9 +498,22 @@ fn js_val_to_tky_slab(
 
 fn tky_val_to_js(vm: &mut Vm, val: TkyVal, ty: u32) -> Result<Value, String> {
     match ty {
-        TKY_IBEX_TY_INT => Ok(Value::from_f64(unsafe { val.payload.i64_val } as f64)),
-        TKY_IBEX_TY_BOOL => Ok(Value::from_bool(unsafe { val.payload.bool_val })),
+        TKY_IBEX_TY_INT => {
+            if val.tag != TKY_TAG_INT {
+                return Err(format!("expected TkyVal Int tag, got {}", val.tag));
+            }
+            Ok(Value::from_f64(unsafe { val.payload.i64_val } as f64))
+        }
+        TKY_IBEX_TY_BOOL => {
+            if val.tag != TKY_TAG_BOOL {
+                return Err(format!("expected TkyVal Bool tag, got {}", val.tag));
+            }
+            Ok(Value::from_bool(unsafe { val.payload.bool_val }))
+        }
         TKY_IBEX_TY_STRING => {
+            if val.tag != TKY_TAG_OBJ {
+                return Err(format!("expected TkyVal String object tag, got {}", val.tag));
+            }
             let ptr = unsafe { tky_str_cstr(val) };
             let len = unsafe { tky_str_len(val) };
             let bytes = if ptr.is_null() || len == 0 {
@@ -410,43 +527,85 @@ fn tky_val_to_js(vm: &mut Vm, val: TkyVal, ty: u32) -> Result<Value, String> {
                 .map_err(|_| "Ibex VM OOM while allocating string".to_string())?;
             Ok(Value::from_string(s_ptr))
         }
-        TKY_IBEX_TY_UNIT => Ok(Value::UNDEFINED),
-        _ => Ok(Value::UNDEFINED),
+        TKY_IBEX_TY_UNIT => {
+            if val.tag != TKY_TAG_UNIT {
+                return Err(format!("expected TkyVal Unit tag, got {}", val.tag));
+            }
+            Ok(Value::UNDEFINED)
+        }
+        _ => Err(format!("unsupported TypeScript FFI type tag {ty}")),
     }
 }
 
-fn dispatch_tky_cap_op(
+fn dispatch_tky_builtin_op(
     vm: &mut Vm,
     _this: Value,
     args: &[Value],
     op_id: u16,
 ) -> Result<Value, Value> {
-    if op_id == OP_BUILTIN_CLOCK_NOW_MS {
-        let now = unsafe { tky_clock_now_ms() };
-        return Ok(Value::from_f64(now as f64));
+    let Some(active) = lookup_active_call(vm) else {
+        return Err(throw_js_error(
+            vm,
+            "CapSec violation: builtin capability invoked outside active .tky call",
+        ));
+    };
+    if active.is_terminated() {
+        active.interrupt.request_abort();
+        return Err(throw_js_error(vm, "execution terminated"));
     }
-    if op_id == OP_BUILTIN_IO_PRINTLN {
-        let msg = args
-            .first()
-            .and_then(|v| as_str_cow(vm, *v))
-            .map(|c| c.into_owned())
-            .unwrap_or_default();
-        unsafe {
-            let s = tky_make_str(&msg);
-            tky_io_println(s);
-            tky_release(s);
+    match op_id {
+        OP_BUILTIN_CLOCK_NOW_MS => {
+            if !active.granted_clock {
+                return Err(throw_js_error(
+                    vm,
+                    "CapSec violation: Clock capability not granted",
+                ));
+            }
+            let now = unsafe { tky_clock_now_ms() };
+            Ok(Value::from_f64(now as f64))
         }
-        return Ok(Value::UNDEFINED);
+        OP_BUILTIN_IO_PRINTLN => {
+            if !active.granted_io {
+                return Err(throw_js_error(
+                    vm,
+                    "CapSec violation: Io capability not granted",
+                ));
+            }
+            let msg = args
+                .first()
+                .and_then(|v| as_str_cow(vm, *v))
+                .map(|c| c.into_owned())
+                .unwrap_or_default();
+            unsafe {
+                let s = tky_make_str(&msg);
+                tky_io_println(s);
+                tky_release(s);
+            }
+            Ok(Value::UNDEFINED)
+        }
+        _ => Err(throw_js_error(
+            vm,
+            "CapSec violation: unknown builtin capability operation",
+        )),
     }
+}
 
-    let ctx_ptr = ACTIVE_CALL.with(Cell::get);
-    if ctx_ptr.is_null() {
+fn dispatch_tky_user_op(
+    vm: &mut Vm,
+    _this: Value,
+    args: &[Value],
+    op_id: u16,
+) -> Result<Value, Value> {
+    let Some(active) = lookup_active_call(vm) else {
         return Err(throw_js_error(
             vm,
             "CapSec violation: capability callback invoked outside active .tky call",
         ));
+    };
+    if active.is_terminated() {
+        active.interrupt.request_abort();
+        return Err(throw_js_error(vm, "execution terminated"));
     }
-    let active = unsafe { &*ctx_ptr };
     let Some(op) = active.ops.get(op_id as usize) else {
         return Err(throw_js_error(
             vm,
@@ -492,6 +651,13 @@ fn dispatch_tky_cap_op(
         unsafe { tky_release(v) };
     }
 
+    if status == TKY_DONE_CANCELLED || status == TKY_DONE_EXIT {
+        active.latch_terminal(status, out.value);
+        return Err(throw_js_error(
+            vm,
+            "Tsukuyomi fiber terminated during capability call",
+        ));
+    }
     if status != TKY_DONE_OK {
         unsafe { tky_release(out.value) };
         return Err(throw_js_error(
@@ -506,27 +672,48 @@ fn dispatch_tky_cap_op(
 }
 
 fn get_prop_by_name(vm: &mut Vm, obj: Value, key: &str) -> Option<Value> {
-    let atom = vm.try_intern_atom(key).ok()?;
-    get_prop_result(vm, obj, atom, None).ok()
+    let saved = vm.push_root(obj);
+    let result = match vm.try_intern_atom(key) {
+        Ok(atom) => {
+            let live_obj = vm.root_at(saved);
+            get_prop_result(vm, live_obj, atom, None).ok()
+        }
+        Err(_) => None,
+    };
+    vm.pop_roots(saved);
+    result
 }
 
 fn format_ibex_exception(vm: &mut Vm, exc: Value) -> String {
-    if let Some(s) = as_str_cow(vm, exc) {
-        return s.into_owned();
-    }
-    if exc.is_object() {
-        let name = get_prop_by_name(vm, exc, "name")
-            .and_then(|v| as_str_cow(vm, v).map(|c| c.into_owned()));
-        let msg = get_prop_by_name(vm, exc, "message")
-            .and_then(|v| as_str_cow(vm, v).map(|c| c.into_owned()));
-        match (name, msg) {
-            (Some(n), Some(m)) if !m.is_empty() => return format!("{n}: {m}"),
-            (Some(n), _) => return n,
-            (None, Some(m)) => return m,
-            (None, None) => {}
+    let saved_exc = vm.push_root(exc);
+    let out = {
+        let live_exc = vm.root_at(saved_exc);
+        if let Some(s) = as_str_cow(vm, live_exc) {
+            s.into_owned()
+        } else if live_exc.is_object() {
+            let name = get_prop_by_name(vm, live_exc, "name")
+                .and_then(|v| as_str_cow(vm, v).map(|c| c.into_owned()));
+            let live_after_name = vm.root_at(saved_exc);
+            let msg = get_prop_by_name(vm, live_after_name, "message")
+                .and_then(|v| as_str_cow(vm, v).map(|c| c.into_owned()));
+            match (name, msg) {
+                (Some(n), Some(m)) if !m.is_empty() => format!("{n}: {m}"),
+                (Some(n), _) => n,
+                (None, Some(m)) => m,
+                (None, None) => format!("JS exception (raw=0x{:x})", vm.root_at(saved_exc).raw()),
+            }
+        } else {
+            format!("JS exception (raw=0x{:x})", live_exc.raw())
         }
-    }
-    format!("JS exception (raw=0x{:x})", exc.raw())
+    };
+    vm.pop_roots(saved_exc);
+    out
+}
+
+enum IbexCallOutcome {
+    Ok(TkyVal),
+    Err(String),
+    Terminal(u32, TkyVal),
 }
 
 struct IbexCallRequest<'a> {
@@ -541,7 +728,14 @@ struct IbexCallRequest<'a> {
     caps: &'a [TkyIbexCapDesc],
 }
 
-fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
+fn run_ibex_call(req: &IbexCallRequest<'_>) -> IbexCallOutcome {
+    match run_ibex_call_inner(req) {
+        Ok(outcome) => outcome,
+        Err(msg) => IbexCallOutcome::Err(msg),
+    }
+}
+
+fn run_ibex_call_inner(req: &IbexCallRequest<'_>) -> Result<IbexCallOutcome, String> {
     let ctx = req.ctx;
     let env = req.env;
     let filename = req.filename;
@@ -552,6 +746,7 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
     let ret_ty = req.ret_ty;
     let caps = req.caps;
     let has_clock = caps.iter().any(|c| c.kind == TKY_IBEX_CAP_CLOCK);
+    let has_io = caps.iter().any(|c| c.kind == TKY_IBEX_CAP_IO);
 
     // 1. Static Ibex CapSec admission + TypeScript -> .ibc compilation
     let mut admit = AdmitPolicy::strict_app();
@@ -572,21 +767,27 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
     )
     .map_err(|e| format!("Ibex CapSec/compile error: {e}"))?;
 
-    // 2. Locked-down Ibex VM with zero ambient authority
+    // 2. Locked-down Ibex VM with explicit resource bounds and zero ambient authority
     let mut host_env = HostEnv::sandboxed(0);
     if has_clock {
         host_env.clock = HostClock::Callback(Arc::new(|| unsafe { tky_clock_now_ms() }));
     }
     let cfg = VmConfig {
+        max_heap_bytes: IBEX_MAX_HEAP_BYTES,
+        max_frames: IBEX_MAX_FRAMES,
+        fuel_budget: IBEX_FUEL_BUDGET,
         lockdown: true,
         allow_eval: false,
         host_env,
         ..Default::default()
     };
-    let mut vm = Vm::new(cfg).map_err(|e| format!("Ibex VM init error: {e}"))?;
+    let mut vm = Box::new(Vm::new(cfg).map_err(|e| format!("Ibex VM init error: {e}"))?);
+    let interrupt = InterruptHandle::new();
+    vm.set_interrupt_handle(Some(interrupt.clone()));
 
-    // 3. Register ONLY capabilities explicitly declared in the .tky `with { ... }` clause
-    let mod_id = register_external_native(&mut vm, dispatch_tky_cap_op);
+    // 3. Register builtin and user capability dispatchers under separate native modules
+    let builtin_mod_id = register_external_native(&mut vm, dispatch_tky_builtin_op);
+    let user_mod_id = register_external_native(&mut vm, dispatch_tky_user_op);
     let mut registered_ops = Vec::new();
 
     for cap in caps {
@@ -597,20 +798,36 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
 
         match cap.kind {
             TKY_IBEX_CAP_CLOCK => {
-                let fn_ptr =
-                    alloc_external_native_method(&mut vm, "nowMs", mod_id, OP_BUILTIN_CLOCK_NOW_MS)
-                        .map_err(|_| "Ibex VM OOM allocating Clock.nowMs".to_string())?;
+                let fn_ptr = alloc_external_native_method(
+                    &mut vm,
+                    "nowMs",
+                    builtin_mod_id,
+                    OP_BUILTIN_CLOCK_NOW_MS,
+                )
+                .map_err(|_| "Ibex VM OOM allocating Clock.nowMs".to_string())?;
+                let saved_fn = vm.push_root(Value::from_object(fn_ptr));
                 let cap_live = vm.root_at(saved_cap);
-                set_plain_prop(&mut vm, cap_live, "nowMs", Value::from_object(fn_ptr))
-                    .map_err(|e| format!("failed to attach Clock.nowMs: {e}"))?;
+                let fn_live = vm.root_at(saved_fn);
+                let res = set_plain_prop(&mut vm, cap_live, "nowMs", fn_live)
+                    .map_err(|e| format!("failed to attach Clock.nowMs: {e}"));
+                vm.pop_roots(saved_fn);
+                res?;
             }
             TKY_IBEX_CAP_IO => {
-                let fn_ptr =
-                    alloc_external_native_method(&mut vm, "println", mod_id, OP_BUILTIN_IO_PRINTLN)
-                        .map_err(|_| "Ibex VM OOM allocating Io.println".to_string())?;
+                let fn_ptr = alloc_external_native_method(
+                    &mut vm,
+                    "println",
+                    builtin_mod_id,
+                    OP_BUILTIN_IO_PRINTLN,
+                )
+                .map_err(|_| "Ibex VM OOM allocating Io.println".to_string())?;
+                let saved_fn = vm.push_root(Value::from_object(fn_ptr));
                 let cap_live = vm.root_at(saved_cap);
-                set_plain_prop(&mut vm, cap_live, "println", Value::from_object(fn_ptr))
-                    .map_err(|e| format!("failed to attach Io.println: {e}"))?;
+                let fn_live = vm.root_at(saved_fn);
+                let res = set_plain_prop(&mut vm, cap_live, "println", fn_live)
+                    .map_err(|e| format!("failed to attach Io.println: {e}"));
+                vm.pop_roots(saved_fn);
+                res?;
             }
             TKY_IBEX_CAP_USER => {
                 let op_slice = if cap.ops.is_null() || cap.op_count == 0 {
@@ -619,6 +836,15 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
                     unsafe { core::slice::from_raw_parts(cap.ops, cap.op_count as usize) }
                 };
                 for op in op_slice {
+                    if registered_ops.len() >= MAX_USER_CAP_OPS {
+                        vm.pop_roots(saved_cap);
+                        return Err(format!(
+                            "user capability operation count exceeds limit ({MAX_USER_CAP_OPS})"
+                        ));
+                    }
+                    let dispatch_id = u16::try_from(registered_ops.len()).map_err(|_| {
+                        "user capability operation ID overflows u16".to_string()
+                    })?;
                     let op_name = unsafe { cstr_to_str(op.name) };
                     let param_tys = if op.param_tys.is_null() || op.param_count == 0 {
                         Vec::new()
@@ -628,7 +854,6 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
                         }
                         .to_vec()
                     };
-                    let dispatch_id = registered_ops.len() as u16;
                     registered_ops.push(RegisteredCapOp {
                         cap_slot: cap.cap_slot,
                         op_idx: op.op_idx,
@@ -636,11 +861,15 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
                         ret_ty: op.ret_ty,
                     });
                     let fn_ptr =
-                        alloc_external_native_method(&mut vm, op_name, mod_id, dispatch_id)
+                        alloc_external_native_method(&mut vm, op_name, user_mod_id, dispatch_id)
                             .map_err(|_| format!("Ibex VM OOM allocating {cap_name}.{op_name}"))?;
+                    let saved_fn = vm.push_root(Value::from_object(fn_ptr));
                     let cap_live = vm.root_at(saved_cap);
-                    set_plain_prop(&mut vm, cap_live, op_name, Value::from_object(fn_ptr))
-                        .map_err(|e| format!("failed to attach {cap_name}.{op_name}: {e}"))?;
+                    let fn_live = vm.root_at(saved_fn);
+                    let res = set_plain_prop(&mut vm, cap_live, op_name, fn_live)
+                        .map_err(|e| format!("failed to attach {cap_name}.{op_name}: {e}"));
+                    vm.pop_roots(saved_fn);
+                    res?;
                 }
             }
             _ => {}
@@ -652,17 +881,22 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
         vm.pop_roots(saved_cap);
     }
 
-    let active_ctx = ActiveCallCtx {
+    let active_ctx = Arc::new(ActiveCallCtx::new(
         ctx,
         env,
-        ops: registered_ops,
-    };
-    let _guard = ActiveCallGuard::enter(&active_ctx);
+        registered_ops,
+        has_clock,
+        has_io,
+        interrupt,
+    ));
+    let _guard = ActiveCallGuard::enter(vm_call_key(&vm), Arc::clone(&active_ctx));
 
     // 4. Execute module body to obtain exports namespace
-    let ns_val = vm
-        .run_module(ibc)
-        .map_err(|e| format!("Ibex module evaluation error: {e}"))?;
+    let run_res = vm.run_module(ibc);
+    if let Some((term_status, term_val)) = active_ctx.take_terminal() {
+        return Ok(IbexCallOutcome::Terminal(term_status, term_val));
+    }
+    let ns_val = run_res.map_err(|e| format!("Ibex module evaluation error: {e}"))?;
     let saved_ns = vm.push_root(ns_val);
 
     // 5. Look up exported function on module namespace (fallback to globalThis)
@@ -674,6 +908,7 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
             get_prop_by_name(&mut vm, g, export_name).filter(|v| !v.is_undefined() && !v.is_null())
         })
         .ok_or_else(|| {
+            vm.pop_roots(saved_ns);
             format!("exported TypeScript function `{export_name}` not found in `{filename}`")
         })?;
     let saved_fn = vm.push_root(func_val);
@@ -724,18 +959,25 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
                         .map_err(|_| "Ibex VM OOM creating native ArrayBuffer".to_string())?;
                 native_tokens.push(token);
                 let ab_val = Value::from_object(ab_ptr);
+                let saved_ab = scope.vm().push_root(ab_val);
                 scope.track_array_buffer(ab_val);
-                let ta_ptr = alloc_typed_array_view(
+                let ab_live_ptr = scope
+                    .vm()
+                    .root_at(saved_ab)
+                    .as_ptr()
+                    .ok_or_else(|| "rooted ArrayBuffer missing pointer".to_string())?;
+                let ta_res = alloc_typed_array_view(
                     scope.vm(),
                     TypedArrayKind::Uint8,
-                    ab_ptr,
+                    ab_live_ptr,
                     0,
                     total_bytes,
                 )
                 .map_err(|_| {
                     "Ibex VM OOM creating Uint8Array view over IBSL v1 Slab".to_string()
-                })?;
-                Value::from_object(ta_ptr)
+                });
+                scope.vm().pop_roots(saved_ab);
+                Value::from_object(ta_res?)
             } else {
                 tky_val_to_js(scope.vm(), arg_val, arg_ty)?
             };
@@ -752,9 +994,15 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
             .vm()
             .call_value(func_live, Value::UNDEFINED, &live_args);
 
-        let converted = match call_res {
-            Ok(ret_val) => js_val_to_tky(scope.vm(), ret_val, ret_ty, &input_slabs),
-            Err(exc) => Err(format_ibex_exception(scope.vm(), exc)),
+        let converted = if let Some((term_status, term_val)) = active_ctx.take_terminal() {
+            Ok(IbexCallOutcome::Terminal(term_status, term_val))
+        } else {
+            match call_res {
+                Ok(ret_val) => {
+                    js_val_to_tky(scope.vm(), ret_val, ret_ty, &input_slabs).map(IbexCallOutcome::Ok)
+                }
+                Err(exc) => Ok(IbexCallOutcome::Err(format_ibex_exception(scope.vm(), exc))),
+            }
         };
 
         if let Some(&first_root) = rooted_args.first() {
@@ -826,13 +1074,19 @@ pub unsafe extern "C" fn tky_ibex_call(
     };
 
     match run_ibex_call(&req) {
-        Ok(val) => {
+        IbexCallOutcome::Ok(val) => {
             unsafe {
                 (*out).value = val;
             }
             TKY_DONE_OK
         }
-        Err(msg) => {
+        IbexCallOutcome::Terminal(status, val) => {
+            unsafe {
+                (*out).value = val;
+            }
+            status
+        }
+        IbexCallOutcome::Err(msg) => {
             unsafe {
                 (*out).value = tky_make_ts_error(ts_eval_error_tag, &msg);
             }
@@ -849,16 +1103,44 @@ mod tests {
         fn tky_live_allocations() -> i64;
     }
 
+    fn expect_ok(outcome: IbexCallOutcome) -> TkyVal {
+        match outcome {
+            IbexCallOutcome::Ok(v) => v,
+            IbexCallOutcome::Err(e) => panic!("expected ok, got err: {e}"),
+            IbexCallOutcome::Terminal(s, v) => {
+                unsafe { tky_release(v) };
+                panic!("expected ok, got terminal status {s}");
+            }
+        }
+    }
+
+    fn expect_err(outcome: IbexCallOutcome) -> String {
+        match outcome {
+            IbexCallOutcome::Err(e) => e,
+            IbexCallOutcome::Ok(v) => {
+                unsafe { tky_release(v) };
+                panic!("expected err, got ok");
+            }
+            IbexCallOutcome::Terminal(s, v) => {
+                unsafe { tky_release(v) };
+                panic!("expected err, got terminal status {s}");
+            }
+        }
+    }
+
     #[test]
     fn nested_calls_restore_the_outer_capabilities_on_error() {
-        let outer = ActiveCallCtx {
-            ctx: null_mut(),
-            env: null(),
-            ops: vec![],
-        };
-        assert!(ACTIVE_CALL.with(Cell::get).is_null());
+        let outer = Arc::new(ActiveCallCtx::new(
+            null_mut(),
+            null(),
+            vec![],
+            false,
+            false,
+            InterruptHandle::new(),
+        ));
+        let outer_key = 0xdead_beef_usize;
         {
-            let _guard = ActiveCallGuard::enter(&outer);
+            let _guard = ActiveCallGuard::enter(outer_key, Arc::clone(&outer));
             let result = run_ibex_call(&IbexCallRequest {
                 ctx: null_mut(),
                 env: null(),
@@ -870,10 +1152,11 @@ mod tests {
                 ret_ty: TKY_IBEX_TY_UNIT,
                 caps: &[],
             });
-            assert!(result.is_err_and(|msg| msg.contains("nested")));
-            assert!(std::ptr::eq(ACTIVE_CALL.with(Cell::get), &outer));
+            assert!(expect_err(result).contains("nested"));
+            let guard = active_calls().lock().unwrap();
+            assert!(Arc::ptr_eq(guard.get(&outer_key).unwrap(), &outer));
         }
-        assert!(ACTIVE_CALL.with(Cell::get).is_null());
+        assert!(!active_calls().lock().unwrap().contains_key(&outer_key));
     }
 
     #[test]
@@ -891,18 +1174,16 @@ mod tests {
                 caps: &[],
             })
         };
-        let result = call(
+        let result = expect_ok(call(
             "export function convert(n, b, u) { return b && u === undefined ? n : 0; }",
             TKY_IBEX_TY_INT,
-        )
-        .expect("integer");
+        ));
         assert_eq!(result.tag, TKY_TAG_INT);
         assert_eq!(unsafe { result.payload.i64_val }, -42);
-        let result = call(
+        let result = expect_ok(call(
             "export function convert(n, b) { return b && n < 0; }",
             TKY_IBEX_TY_BOOL,
-        )
-        .expect("boolean");
+        ));
         assert_eq!(result.tag, TKY_TAG_BOOL);
         assert!(unsafe { result.payload.bool_val });
         for (source, ty, error) in [
@@ -915,6 +1196,21 @@ mod tests {
                 "export function convert() { return 9223372036854775808n; }",
                 TKY_IBEX_TY_INT,
                 "out of i64 range",
+            ),
+            (
+                "export function convert() { return 1n << 100000n; }",
+                TKY_IBEX_TY_INT,
+                "out of i64 range",
+            ),
+            (
+                "export function convert() { return 1; }",
+                TKY_IBEX_TY_BOOL,
+                "expected boolean",
+            ),
+            (
+                "export function convert() { return 1; }",
+                99,
+                "unsupported TypeScript FFI type tag",
             ),
             (
                 "export function convert() { return false; }",
@@ -932,9 +1228,55 @@ mod tests {
                 "compile error",
             ),
         ] {
-            let message = call(source, ty).err().expect("conversion must fail");
+            let message = expect_err(call(source, ty));
             assert!(message.contains(error), "{message}");
         }
+    }
+
+    #[test]
+    fn enforces_user_cap_op_limit_and_allocating_exception_getter() {
+        let mut op_descs = Vec::with_capacity(MAX_USER_CAP_OPS + 1);
+        for i in 0..=MAX_USER_CAP_OPS {
+            op_descs.push(TkyIbexCapOpDesc {
+                name: c"noop".as_ptr(),
+                op_idx: i as u32,
+                param_count: 0,
+                param_tys: null(),
+                ret_ty: TKY_IBEX_TY_UNIT,
+            });
+        }
+        let cap = TkyIbexCapDesc {
+            name: c"Flood".as_ptr(),
+            kind: TKY_IBEX_CAP_USER,
+            cap_slot: 0,
+            op_count: op_descs.len() as u32,
+            ops: op_descs.as_ptr(),
+        };
+        let err = expect_err(run_ibex_call(&IbexCallRequest {
+            ctx: null_mut(),
+            env: null(),
+            filename: "cap_limit.ts",
+            ts_source: "export function f() { return 0; }",
+            export_name: "f",
+            args: &[],
+            arg_tys: &[],
+            ret_ty: TKY_IBEX_TY_INT,
+            caps: &[cap],
+        }));
+        assert!(err.contains("limit"), "{err}");
+
+        let getter_err = expect_err(run_ibex_call(&IbexCallRequest {
+            ctx: null_mut(),
+            env: null(),
+            filename: "exc_getter.ts",
+            ts_source: "export function f() { throw { get name() { let a = []; for (let i = 0; i < 200; i++) a.push({i}); return 'Boom'; }, get message() { return 'gc'; } }; }",
+            export_name: "f",
+            args: &[],
+            arg_tys: &[],
+            ret_ty: TKY_IBEX_TY_UNIT,
+            caps: &[],
+        }));
+        assert!(getter_err.contains("Boom"), "{getter_err}");
     }
 
     #[test]
@@ -976,7 +1318,13 @@ mod tests {
         assert_eq!(status, TKY_DONE_OK);
         assert_eq!(out.value.tag, TKY_TAG_BOOL);
         assert!(unsafe { out.value.payload.bool_val });
-        assert!(ACTIVE_CALL.with(Cell::get).is_null());
+        let current_thread = std::thread::current().id();
+        assert!(ACTIVE_CALLS.get().is_none_or(|m| {
+            m.lock()
+                .unwrap()
+                .values()
+                .all(|ctx| ctx.owner_thread != current_thread)
+        }));
     }
 
     #[test]
@@ -992,10 +1340,12 @@ mod tests {
             ret_ty: TKY_IBEX_TY_SLAB_INT,
             caps: &[],
         });
-        assert_eq!(
-            result.err().as_deref(),
-            Some("Slab Int array exceeds the element limit")
-        );
+        match result {
+            IbexCallOutcome::Err(msg) => {
+                assert_eq!(msg, "Slab Int array exceeds the element limit");
+            }
+            _ => panic!("expected error for sparse array"),
+        }
     }
 
     #[test]

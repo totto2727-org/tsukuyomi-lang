@@ -2,9 +2,20 @@ use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
+
+const MAX_LANGUAGE_BYTES: usize = 64;
+const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+const MAX_SPANS: usize = 65_536;
+const MAX_SCOPE_DEPTH: usize = 64;
+const MAX_INJECTIONS: usize = 128;
+const MAX_EVENTS: usize = 512_000;
+const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HIGHLIGHT_DURATION: Duration = Duration::from_secs(2);
 
 thread_local! {
     static LAST_JSON: RefCell<CString> = RefCell::new(CString::default());
@@ -416,6 +427,16 @@ pub fn highlight_source(
     language: &str,
     source: &str,
 ) -> Result<(&'static str, Vec<Span>), HighlightError> {
+    if language.len() > MAX_LANGUAGE_BYTES {
+        return Err(HighlightError::InvalidInput(format!(
+            "language exceeds {MAX_LANGUAGE_BYTES} bytes"
+        )));
+    }
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(HighlightError::InvalidInput(format!(
+            "source exceeds {MAX_SOURCE_BYTES} bytes"
+        )));
+    }
     let id = LanguageId::from_alias(language)
         .filter(|lang| *lang != LanguageId::MarkdownInline)
         .ok_or_else(|| {
@@ -429,22 +450,52 @@ pub fn highlight_source(
     let config = config_for(id).map_err(HighlightError::ParseFailed)?;
     let bytes = source.as_bytes();
     let src_len = bytes.len();
+    let cancel_flag = AtomicUsize::new(0);
+    let deadline = Instant::now() + MAX_HIGHLIGHT_DURATION;
+    let mut injection_count: usize = 0;
     let spans = HIGHLIGHTER.with(|cell| {
         let mut highlighter = cell.borrow_mut();
         let events = highlighter
-            .highlight(config, bytes, None, None, |injected_name| {
+            .highlight(config, bytes, None, Some(&cancel_flag), |injected_name| {
                 let inj_id = LanguageId::from_alias(injected_name)?;
+                if inj_id == id {
+                    return None;
+                }
+                if injection_count >= MAX_INJECTIONS || Instant::now() >= deadline {
+                    cancel_flag.store(1, Ordering::Relaxed);
+                    return None;
+                }
+                injection_count += 1;
                 config_for(inj_id).ok()
             })
             .map_err(|e| HighlightError::ParseFailed(format!("highlight failed: {e}")))?;
         let mut scope_stack: Vec<&'static str> = Vec::new();
         let mut out: Vec<Span> = Vec::new();
         let mut last_end: usize = 0;
+        let mut events_seen: usize = 0;
         for event in events {
+            events_seen += 1;
+            if events_seen > MAX_EVENTS {
+                cancel_flag.store(1, Ordering::Relaxed);
+                return Err(HighlightError::ParseFailed(format!(
+                    "highlight event count exceeded {MAX_EVENTS}"
+                )));
+            }
+            if events_seen.is_multiple_of(256) && Instant::now() >= deadline {
+                cancel_flag.store(1, Ordering::Relaxed);
+                return Err(HighlightError::ParseFailed(
+                    "highlight time budget exceeded".to_string(),
+                ));
+            }
             match event
                 .map_err(|e| HighlightError::ParseFailed(format!("highlight event failed: {e}")))?
             {
                 HighlightEvent::HighlightStart(h) => {
+                    if scope_stack.len() >= MAX_SCOPE_DEPTH {
+                        return Err(HighlightError::ParseFailed(format!(
+                            "highlight scope depth exceeded {MAX_SCOPE_DEPTH}"
+                        )));
+                    }
                     let scope = HIGHLIGHT_NAMES.get(h.0).copied().unwrap_or("plain");
                     scope_stack.push(scope);
                 }
@@ -460,6 +511,11 @@ pub fn highlight_source(
                     }
                     if !source.is_char_boundary(start) || !source.is_char_boundary(end) {
                         continue;
+                    }
+                    if out.len() >= MAX_SPANS {
+                        return Err(HighlightError::ParseFailed(format!(
+                            "highlight span count exceeded {MAX_SPANS}"
+                        )));
                     }
                     out.push(Span { start, end, scope });
                     last_end = end;
@@ -531,11 +587,20 @@ pub unsafe extern "C" fn tky_treesitter_highlight(
             }
         };
         match highlight_source(language, source) {
-            Ok((canonical, spans)) => serialize_json(&HighlightOkResponse {
-                ok: true,
-                language: canonical,
-                spans: &spans,
-            }),
+            Ok((canonical, spans)) => {
+                let json = serialize_json(&HighlightOkResponse {
+                    ok: true,
+                    language: canonical,
+                    spans: &spans,
+                });
+                if json.len() > MAX_JSON_BYTES {
+                    error_json(&HighlightError::ParseFailed(format!(
+                        "highlight JSON output exceeded {MAX_JSON_BYTES} bytes"
+                    )))
+                } else {
+                    json
+                }
+            }
             Err(err) => error_json(&err),
         }
     }));
@@ -718,5 +783,32 @@ mod tests {
         assert!(tsx_spans.iter().any(|s| s.scope == "tag"));
         assert!(tsx_spans.iter().any(|s| s.scope == "keyword"));
         assert!(tsx_spans.iter().any(|s| s.scope == "string"));
+    }
+
+    #[test]
+    fn enforces_input_and_injection_limits() {
+        let long_lang = "r".repeat(MAX_LANGUAGE_BYTES + 1);
+        assert!(matches!(
+            highlight_source(&long_lang, "fn a() {}"),
+            Err(HighlightError::InvalidInput(_))
+        ));
+
+        let long_src = "a".repeat(MAX_SOURCE_BYTES + 1);
+        assert!(matches!(
+            highlight_source("rust", &long_src),
+            Err(HighlightError::InvalidInput(_))
+        ));
+
+        // Self-recursive markdown fenced block does not recurse into markdown infinitely.
+        let mut nested = String::new();
+        for _ in 0..40 {
+            nested.push_str("```markdown\n");
+        }
+        nested.push_str("# hi\n");
+        for _ in 0..40 {
+            nested.push_str("```\n");
+        }
+        let (lang, _spans) = highlight_source("markdown", &nested).expect("bounded markdown");
+        assert_eq!(lang, "markdown");
     }
 }

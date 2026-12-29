@@ -171,25 +171,56 @@ fn read_frame(bytes: &[u8]) -> Result<BinReader<'_>, BridgeError> {
 fn decode_http_send_bin(bytes: &[u8]) -> Result<HttpSendRequest, BridgeError> {
     let mut r = read_frame(bytes)?;
     let flags = r.read_u8()?;
+    let allow_http2 = (flags & 1) != 0;
+    let ignore_env_proxy = (flags & 2) != 0;
+    let crl_only_end_entity = (flags & 4) != 0;
+    let has_crls = (flags & 8) != 0;
+    let connect_timeout_ms = r.read_u64()?;
+    let total_timeout_ms = r.read_u64()?;
+    let max_redirects = r.read_u32()?;
+    let max_response_body_bytes = r.read_u32()? as usize;
+    let method = r.read_str_u32()?;
+    let url = r.read_str_u32()?;
+    let body = r.read_str_u32()?;
+    let ca_cert_pem = r.read_opt_str_u32()?;
+    let ssl_cert_file = r.read_opt_str_u32()?;
+    let ssl_cert_dir = r.read_opt_str_u32()?;
+    let http_proxy = r.read_opt_str_u32()?;
+    let https_proxy = r.read_opt_str_u32()?;
+    let no_proxy = r.read_opt_str_u32()?;
+    let pool_key = r.read_opt_str_u32()?;
+    let headers = r.read_headers()?;
+    let crl_pems = if has_crls {
+        let count = r.read_u16()?;
+        let mut out = Vec::with_capacity(usize::from(count).min(64));
+        for _ in 0..count {
+            out.push(r.read_str_u32()?);
+        }
+        out
+    } else {
+        Vec::new()
+    };
     Ok(HttpSendRequest {
-        allow_http2: (flags & 1) != 0,
-        ignore_env_proxy: (flags & 2) != 0,
-        connect_timeout_ms: r.read_u64()?,
-        total_timeout_ms: r.read_u64()?,
-        max_redirects: r.read_u32()?,
-        max_response_body_bytes: r.read_u32()? as usize,
-        method: r.read_str_u32()?,
-        url: r.read_str_u32()?,
-        body: r.read_str_u32()?,
-        ca_cert_pem: r.read_opt_str_u32()?,
-        ssl_cert_file: r.read_opt_str_u32()?,
-        ssl_cert_dir: r.read_opt_str_u32()?,
-        http_proxy: r.read_opt_str_u32()?,
-        https_proxy: r.read_opt_str_u32()?,
-        no_proxy: r.read_opt_str_u32()?,
-        pool_key: r.read_opt_str_u32()?,
-        headers: r.read_headers()?,
+        allow_http2,
+        ignore_env_proxy,
+        connect_timeout_ms,
+        total_timeout_ms,
+        max_redirects,
+        max_response_body_bytes,
+        method,
+        url,
+        body,
+        ca_cert_pem,
+        ssl_cert_file,
+        ssl_cert_dir,
+        http_proxy,
+        https_proxy,
+        no_proxy,
+        pool_key,
+        headers,
         h2_config: None,
+        crl_pems,
+        crl_only_end_entity,
     })
 }
 

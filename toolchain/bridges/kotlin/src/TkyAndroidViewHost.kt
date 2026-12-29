@@ -222,27 +222,27 @@ class TkyAndroidViewHost(
      * `[nodeId, x, y, width, height]`.
      */
     fun applyLayoutFrames(slab: TkySlabView): Int {
-        check(!slab.isClosed) { "IBSL v1 layout slab is already closed" }
         require(slab.length % FRAME_RECORD_STRIDE == 0) {
             "IBSL v1 layout slab length (${slab.length}) must be a multiple of $FRAME_RECORD_STRIDE"
         }
-        val buf = slab.longBuffer
-        var updated = 0
-        var offset = 0
-        while (offset < slab.length) {
-            val nodeId = buf.get(offset)
-            val x = buf.get(offset + 1).toInt()
-            val y = buf.get(offset + 2).toInt()
-            val w = buf.get(offset + 3).toInt()
-            val h = buf.get(offset + 4).toInt()
-            val view = viewsById[nodeId]
-            if (view != null) {
-                view.layout(x, y, x + w, y + h)
-                updated += 1
+        return slab.withLongBuffer { buf ->
+            var updated = 0
+            var offset = 0
+            while (offset < slab.length) {
+                val nodeId = buf.get(offset)
+                val x = buf.get(offset + 1).toInt()
+                val y = buf.get(offset + 2).toInt()
+                val w = buf.get(offset + 3).toInt()
+                val h = buf.get(offset + 4).toInt()
+                val view = viewsById[nodeId]
+                if (view != null) {
+                    view.layout(x, y, x + w, y + h)
+                    updated += 1
+                }
+                offset += FRAME_RECORD_STRIDE
             }
-            offset += FRAME_RECORD_STRIDE
+            updated
         }
-        return updated
     }
 
     fun findViewById(nodeId: Long): TkyPlatformView? {

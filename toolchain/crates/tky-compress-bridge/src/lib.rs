@@ -21,6 +21,18 @@ const BROTLI_BUF_SIZE: usize = 4096;
 const BROTLI_QUALITY: u32 = 6;
 const BROTLI_LGWIN: u32 = 22;
 const ZSTD_LEVEL: i32 = 3;
+const ZSTD_MIN_WINDOW_LOG: u32 = 10;
+const ZSTD_MAX_WINDOW_LOG: u32 = 26;
+
+fn zstd_window_log_max(max_bytes: usize) -> u32 {
+    let min_win = 1usize << ZSTD_MIN_WINDOW_LOG;
+    let max_win = 1usize << ZSTD_MAX_WINDOW_LOG;
+    let capped = max_bytes.clamp(min_win, max_win);
+    capped
+        .next_power_of_two()
+        .trailing_zeros()
+        .clamp(ZSTD_MIN_WINDOW_LOG, ZSTD_MAX_WINDOW_LOG)
+}
 
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +134,12 @@ fn classify_deflate_raw_io_error(err: &io::Error) -> CompressStatus {
 
 fn classify_zstd_io_error(err: &io::Error) -> CompressStatus {
     let msg = err.to_string().to_ascii_lowercase();
-    if msg.contains("checksum") || msg.contains("data corruption") {
+    if msg.contains("window")
+        || msg.contains("too much memory")
+        || msg.contains("memory allocation")
+    {
+        CompressStatus::LimitExceeded
+    } else if msg.contains("checksum") || msg.contains("data corruption") {
         CompressStatus::ChecksumMismatch
     } else if msg.contains("content size") || msg.contains("length") {
         CompressStatus::LengthMismatch
@@ -331,6 +348,8 @@ fn zstd_decompress(input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> 
     }
     let mut dec =
         zstd::stream::read::Decoder::new(input).map_err(|e| classify_zstd_io_error(&e))?;
+    dec.window_log_max(zstd_window_log_max(max_bytes))
+        .map_err(|e| classify_zstd_io_error(&e))?;
     let out = match read_bounded(&mut dec, max_bytes) {
         Ok(v) => v,
         Err(ReadBoundedError::LimitExceeded) => return Err(CompressStatus::LimitExceeded),
@@ -362,6 +381,15 @@ fn brotli_decompress(input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus
         Err(ReadBoundedError::LimitExceeded) => return Err(CompressStatus::LimitExceeded),
         Err(ReadBoundedError::Io(e)) => return Err(classify_brotli_io_error(&e)),
     };
+    let mut trailing_probe = [0u8; 1];
+    match dec.read(&mut trailing_probe) {
+        Ok(0) => {}
+        Ok(_) => return Err(CompressStatus::LimitExceeded),
+        Err(_) => return Err(CompressStatus::CorruptStream),
+    }
+    if !dec.into_inner().is_empty() {
+        return Err(CompressStatus::CorruptStream);
+    }
     Ok(out)
 }
 
@@ -743,5 +771,36 @@ mod tests {
             tky_compress_free(ptr, len);
             tky_compress_free(std::ptr::null_mut(), 0);
         }
+    }
+
+    #[test]
+    fn zstd_window_log_cap_and_brotli_trailing_bytes_rejected() {
+        // Minimal zstd frame header declaring Window_Descriptor 0x88 (windowLog = 27 -> 128 MiB).
+        let huge_win_frame: &[u8] = &[
+            0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x88, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            dispatch(OP_ZSTD_DECOMPRESS, huge_win_frame, 64 * 1024 * 1024),
+            Err(CompressStatus::LimitExceeded)
+        );
+        assert_eq!(
+            dispatch(OP_ZSTD_DECOMPRESS, huge_win_frame, 1024),
+            Err(CompressStatus::LimitExceeded)
+        );
+
+        let payload = b"brotli trailing bytes test payload";
+        let br = dispatch(OP_BROTLI_COMPRESS, payload, 0).expect("brotli compress");
+        let mut with_one = br.clone();
+        with_one.push(0x42);
+        assert_eq!(
+            dispatch(OP_BROTLI_DECOMPRESS, &with_one, 1024),
+            Err(CompressStatus::CorruptStream)
+        );
+        let mut with_many = br;
+        with_many.extend(std::iter::repeat_n(0x55u8, 8192));
+        assert_eq!(
+            dispatch(OP_BROTLI_DECOMPRESS, &with_many, 1024),
+            Err(CompressStatus::CorruptStream)
+        );
     }
 }

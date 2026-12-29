@@ -28,14 +28,18 @@ inline fn truncateU8(val: i64) u8 {
     return @truncate(@as(u64, @bitCast(val)));
 }
 
-inline fn allocAligned64(size: usize, ctx: [*:0]const u8) ?[*]u8 {
+inline fn tryAllocAligned64(size: usize) ?[*]u8 {
     if (size == 0) return null;
     var raw: ?*anyopaque = null;
     if (sys.posix_memalign(&raw, abi.SIMD_ALIGN, size) != 0) {
-        rc.tky_oom_abort(ctx);
+        return null;
     }
-    const ptr = raw orelse rc.tky_oom_abort(ctx);
-    return @ptrCast(ptr);
+    return @ptrCast(raw orelse return null);
+}
+
+inline fn allocAligned64(size: usize, ctx: [*:0]const u8) ?[*]u8 {
+    if (size == 0) return null;
+    return tryAllocAligned64(size) orelse rc.tky_oom_abort(ctx);
 }
 
 inline fn allocAligned64PreHeader(payload_total: usize, ctx: [*:0]const u8) [*]u8 {
@@ -81,7 +85,19 @@ fn checkSlabI64Len(len: u64, ctx: [*:0]const u8) void {
     }
 }
 
+pub fn tryBufAlloc(cap: usize) ?*abi.TkyBuf {
+    if (@as(u64, cap) > abi.MAX_CONTAINER_LEN) return null;
+    const data: ?[*]u8 = if (cap == 0) null else (tryAllocAligned64(cap) orelse return null);
+    const hdr = rc.allocObj(@sizeOf(abi.TkyBuf), abi.TKY_OBJ_MUT_BUF, 0, bufDrop);
+    const b: *abi.TkyBuf = @ptrCast(@alignCast(hdr));
+    b.len = 0;
+    b.cap = cap;
+    b.data = data;
+    return b;
+}
+
 pub fn bufAlloc(cap: usize) *abi.TkyBuf {
+    if (@as(u64, cap) > abi.MAX_CONTAINER_LEN) rc.tky_oom_abort("tky_buf_alloc");
     const hdr = rc.allocObj(@sizeOf(abi.TkyBuf), abi.TKY_OBJ_MUT_BUF, 0, bufDrop);
     const b: *abi.TkyBuf = @ptrCast(@alignCast(hdr));
     b.len = 0;
@@ -90,12 +106,13 @@ pub fn bufAlloc(cap: usize) *abi.TkyBuf {
     return b;
 }
 
-pub fn bufReserve(b: *abi.TkyBuf, extra: usize) void {
+pub fn tryBufReserve(b: *abi.TkyBuf, extra: usize) bool {
     if (extra > max_usize - b.len) {
-        rc.tky_oom_abort("tky_buf_reserve");
+        return false;
     }
     const needed = b.len + extra;
-    if (needed <= b.cap) return;
+    if (@as(u64, needed) > abi.MAX_CONTAINER_LEN) return false;
+    if (needed <= b.cap) return true;
     var ncap: usize = if (b.cap == 0) 64 else b.cap;
     while (ncap < needed) {
         if (ncap > max_usize / 2) {
@@ -104,13 +121,20 @@ pub fn bufReserve(b: *abi.TkyBuf, extra: usize) void {
         }
         ncap *= 2;
     }
-    const ndata = allocAligned64(ncap, "tky_buf_reserve") orelse rc.tky_oom_abort("tky_buf_reserve");
+    const ndata = tryAllocAligned64(ncap) orelse return false;
     if (b.data) |old| {
         if (b.len > 0) @memcpy(ndata[0..b.len], old[0..b.len]);
         sys.free(@ptrCast(old));
     }
     b.data = ndata;
     b.cap = ncap;
+    return true;
+}
+
+pub fn bufReserve(b: *abi.TkyBuf, extra: usize) void {
+    if (!tryBufReserve(b, extra)) {
+        rc.tky_oom_abort("tky_buf_reserve");
+    }
 }
 
 pub fn bufDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
@@ -591,7 +615,7 @@ pub export fn tky_simd_to_array(in_bytes: ?*const anyopaque, elem: u8, lanes: u1
 }
 
 pub export fn tky_simd_check_bounds(byte_off: i64, width: i64, total_bytes: i64, aligned: bool) callconv(.c) void {
-    const align_req: i64 = if (width <= 64) width else 64;
+    const align_req: i64 = if (width <= 0) 0 else if (width <= 16) 16 else if (width <= 64) width else 64;
     if (byte_off < 0 or width < 0 or total_bytes < width or byte_off > total_bytes - width) {
         rc.stderrPrint(
             "tky_rt: simd access out of bounds (off={d}, width={d}, len={d})\n",
@@ -648,78 +672,44 @@ pub export fn tky_simd_store_slab(
 // ============================================================================
 
 const TKY_ATOMIC_INT_ARRAY_MAX_LEN: i64 = 16777216;
-const TKY_ATOMIC_INT_ARRAY_MAGIC: i64 = 0x544B5941544D4152;
-
-const TkyAtomicIntArrayData = extern struct {
-    len: i64,
-    data: ?[*]u64,
-};
 
 fn tky_atomic_int_array_drop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     const o = obj orelse return;
-    if (o.kind != abi.TKY_OBJ_RECORD) return;
-    const b: *abi.TkyBox = @ptrCast(@alignCast(o));
-    const fields = b.fieldsConstPtr();
-    if (b.len != 2 or
-        fields[0].tag != abi.TKY_TAG_INT or
-        fields[1].tag != abi.TKY_TAG_INT or
-        fields[1].payload.i64_val != TKY_ATOMIC_INT_ARRAY_MAGIC)
-    {
-        return;
-    }
-    const raw_ptr = fields[0].payload.i64_val;
-    if (raw_ptr <= 0) return;
-    const st: *TkyAtomicIntArrayData = @ptrFromInt(@as(usize, @intCast(raw_ptr)));
-    if (st.data) |d| {
+    if (o.kind != abi.TKY_OBJ_ATOMIC_INT_ARRAY) return;
+    const arr: *abi.TkyAtomicIntArray = @ptrCast(@alignCast(o));
+    if (arr.data) |d| {
         sys.free(@ptrCast(d));
+        arr.data = null;
     }
-    sys.free(@ptrCast(st));
+    arr.len = 0;
 }
 
-fn atomicIntArrayUnpack(handle: abi.TkyVal) ?*TkyAtomicIntArrayData {
-    if (handle.tag != abi.TKY_TAG_OBJ) return null;
-    const o = handle.payload.obj orelse return null;
-    if (o.kind != abi.TKY_OBJ_RECORD or o.tag != 0) return null;
-    const b: *const abi.TkyBox = @ptrCast(@alignCast(o));
-    const fields = b.fieldsConstPtr();
-    if (b.len != 2 or
-        fields[0].tag != abi.TKY_TAG_INT or
-        fields[1].tag != abi.TKY_TAG_INT or
-        fields[1].payload.i64_val != TKY_ATOMIC_INT_ARRAY_MAGIC)
-    {
-        return null;
-    }
-    const raw_ptr = fields[0].payload.i64_val;
-    if (raw_ptr <= 0) return null;
-    return @ptrFromInt(@as(usize, @intCast(raw_ptr)));
+fn atomicIntArrayUnpack(handle: abi.TkyVal) ?*abi.TkyAtomicIntArray {
+    const o = abi.tkyValAsObj(handle, abi.TKY_OBJ_ATOMIC_INT_ARRAY) orelse return null;
+    return @ptrCast(@alignCast(o));
 }
 
 pub export fn tky_atomic_int_array_new(len_in: i64, init_val: i64) callconv(.c) abi.TkyVal {
     const len: i64 = if (len_in < 0) 0 else if (len_in > TKY_ATOMIC_INT_ARRAY_MAX_LEN) TKY_ATOMIC_INT_ARRAY_MAX_LEN else len_in;
-    const raw_st = sys.malloc(@sizeOf(TkyAtomicIntArrayData)) orelse rc.tky_oom_abort("tky_atomic_int_array_new");
-    const st: *TkyAtomicIntArrayData = @ptrCast(@alignCast(raw_st));
-    st.len = len;
-    st.data = null;
+    const hdr = rc.allocObj(@sizeOf(abi.TkyAtomicIntArray), abi.TKY_OBJ_ATOMIC_INT_ARRAY, 0, tky_atomic_int_array_drop);
+    const arr: *abi.TkyAtomicIntArray = @ptrCast(@alignCast(hdr));
+    arr.len = len;
+    arr.data = null;
     if (len > 0) {
         const count: usize = @intCast(len);
-        const raw_bytes = count * @sizeOf(u64);
-        const padded = (raw_bytes + 63) & ~@as(usize, 63);
+        const raw_bytes = std.math.mul(usize, count, @sizeOf(u64)) catch rc.tky_oom_abort("tky_atomic_int_array_new");
+        const padded_add = std.math.add(usize, raw_bytes, 63) catch rc.tky_oom_abort("tky_atomic_int_array_new");
+        const padded = padded_add & ~@as(usize, 63);
         const raw_data = allocAligned64(padded, "tky_atomic_int_array_new") orelse rc.tky_oom_abort("tky_atomic_int_array_new");
         const data: [*]u64 = @ptrCast(@alignCast(raw_data));
         const init_u64: u64 = @bitCast(init_val);
         for (0..count) |i| {
             data[i] = init_u64;
         }
-        st.data = data;
+        arr.data = data;
     }
-    const fields = [_]abi.TkyVal{
-        abi.tkyInt(@intCast(@intFromPtr(st))),
-        abi.tkyInt(TKY_ATOMIC_INT_ARRAY_MAGIC),
-    };
-    const obj = rc.tky_box_new_obj(abi.TKY_OBJ_RECORD, 0, 2, &fields);
-    obj.drop_fn = tky_atomic_int_array_drop;
-    rc.tky_promote_shared_obj(obj);
-    return abi.tkyObj(obj);
+    rc.tky_promote_shared_obj(&arr.hdr);
+    return abi.tkyObj(&arr.hdr);
 }
 
 pub export fn tky_atomic_int_array_len(handle: abi.TkyVal) callconv(.c) i64 {

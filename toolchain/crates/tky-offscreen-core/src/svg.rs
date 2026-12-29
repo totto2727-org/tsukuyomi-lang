@@ -32,6 +32,58 @@ pub(crate) fn build_font_options(fonts: &[&[u8]]) -> (fontdb::Database, Options)
     (db, options)
 }
 
+pub(crate) struct CachedFontResolver {
+    resolver: FontdbResolver,
+    options: Options,
+}
+
+impl CachedFontResolver {
+    pub(crate) fn new(fonts: &[&[u8]]) -> Self {
+        let (db, options) = build_font_options(fonts);
+        let resolver = FontdbResolver::new(move || db);
+        Self { resolver, options }
+    }
+}
+
+pub(crate) fn render_svg_rgba_cached(
+    svg: &str,
+    width: u32,
+    height: u32,
+    cached: &CachedFontResolver,
+) -> Result<RgbaImage, OffscreenError> {
+    if svg.trim().is_empty() {
+        return Err(OffscreenError::new(
+            ErrorKind::SvgParseFailed,
+            "SVG input is empty",
+        ));
+    }
+    let dims = Dimensions::new(width, height)?;
+    let resolvers = Resolvers {
+        image_href: ImageHrefResolver {
+            resolve_data: ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(|_, _, _| None),
+        },
+        font: &cached.resolver,
+    };
+    let tree = Tree::from_str(svg, &cached.options, &resolvers)
+        .map_err(|e| OffscreenError::new(ErrorKind::SvgParseFailed, e.to_string()))?;
+    let svg_size = tree.size();
+    let svg_w = svg_size.width();
+    let svg_h = svg_size.height();
+    if !svg_w.is_finite() || !svg_h.is_finite() || svg_w <= 0.0 || svg_h <= 0.0 {
+        return Err(OffscreenError::new(
+            ErrorKind::InvalidDimensions,
+            "SVG intrinsic size must be positive and finite",
+        ));
+    }
+    let mut pixmap = Pixmap::new(dims.width(), dims.height())
+        .ok_or_else(|| OffscreenError::new(ErrorKind::RenderFailed, "failed to allocate pixmap"))?;
+    let sx = dims.width() as f32 / svg_w;
+    let sy = dims.height() as f32 / svg_h;
+    resvg::render(&tree, Transform::from_scale(sx, sy), &mut pixmap.as_mut());
+    rgba_from_pixmap(&pixmap)
+}
+
 /// Render sanitized SVG XML at explicit `(width, height)` or intrinsic size `(0, 0)`
 /// with finite positive `scale` and caller-supplied font byte slices only.
 pub fn render_svg_rgba_scaled(

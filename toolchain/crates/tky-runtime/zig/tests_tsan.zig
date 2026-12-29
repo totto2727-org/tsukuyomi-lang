@@ -4,6 +4,7 @@ const rc = @import("rc.zig");
 const fiber = @import("fiber.zig");
 const collections = @import("collections.zig");
 const string = @import("string.zig");
+const os = @import("os.zig");
 
 const c = std.c;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -791,5 +792,130 @@ test "tsan_sysmon_ffi_handoff: concurrent FFI enter/exit and spare worker handof
     defer _ = unsetenv("TKY_FFI_HANDOFF_MS");
     const exit_rc = fiber.tky_runtime_run(tsanSysmonMain);
     try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+fn tsanAwaitFreshDeferred(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    caps: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const st = fiber.tky_deferred_await(ctx.?, caps.?[0], out.?);
+    return st;
+}
+
+fn tsanTakeFreshQueue(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    caps: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    return fiber.tky_queue_take(ctx.?, caps.?[0], out.?);
+}
+
+fn tsanSemNoop(
+    _: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn tsanSemFreshWait(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    caps: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const noop = rc.tky_closure_new(tsanSemNoop, 0, null);
+    const st = fiber.tky_semaphore_with_permits(ctx.?, env, caps.?[0], 1, noop, out.?);
+    rc.release(noop);
+    return st;
+}
+
+fn tsanCancelSyncPrimitivesMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    var round: usize = 0;
+    while (round < 24) : (round += 1) {
+        const d = fiber.tky_deferred_make();
+        const q = fiber.tky_queue_bounded(1);
+        const s = fiber.tky_semaphore_make(0);
+
+        const td = rc.tky_closure_new(tsanAwaitFreshDeferred, 1, &.{d});
+        const tq = rc.tky_closure_new(tsanTakeFreshQueue, 1, &.{q});
+        const ts = rc.tky_closure_new(tsanSemFreshWait, 1, &.{s});
+
+        const thunks = [_]abi.TkyVal{ td, tq, ts };
+        for (thunks) |th| {
+            var tout: abi.TkyOutcome = .{};
+            const st = fiber.tky_clock_timeout(ctx.?, env, 5, th, &tout);
+            std.debug.assert(st == abi.TKY_DONE_ERR);
+            rc.release(tout.value);
+        }
+        rc.release(ts);
+        rc.release(tq);
+        rc.release(td);
+        rc.release(s);
+        rc.release(q);
+        rc.release(d);
+    }
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+test "tsan_sync_cancel: concurrent cancel on freshly created Deferred, Queue, and Semaphore" {
+    _ = c.pthread_mutex_lock(&g_tsan_mu);
+    defer _ = c.pthread_mutex_unlock(&g_tsan_mu);
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "4", 1);
+    const exit_rc = fiber.tky_runtime_run(tsanCancelSyncPrimitivesMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+fn tsanCovHitThread(_: ?*anyopaque) callconv(.c) ?*anyopaque {
+    var i: i64 = 0;
+    while (i < 5000) : (i += 1) {
+        os.tky_cov_hit(@mod(i, 64));
+    }
+    return null;
+}
+
+fn tsanCovChurnThread(_: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const empty = string.tky_str_from_cstr("");
+    defer rc.release(empty);
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        os.tky_cov_init(64);
+        os.tky_cov_hit(3);
+        os.tky_cov_dump(empty);
+    }
+    return null;
+}
+
+test "tsan_cov: concurrent tky_cov_init, tky_cov_hit, and tky_cov_dump are race-free" {
+    _ = c.pthread_mutex_lock(&g_tsan_mu);
+    defer _ = c.pthread_mutex_unlock(&g_tsan_mu);
+    const base = rc.tky_live_allocations();
+    os.tky_cov_init(64);
+    var threads: [4]c.pthread_t = undefined;
+    try std.testing.expectEqual(c.E.SUCCESS, c.pthread_create(&threads[0], null, tsanCovHitThread, null));
+    try std.testing.expectEqual(c.E.SUCCESS, c.pthread_create(&threads[1], null, tsanCovHitThread, null));
+    try std.testing.expectEqual(c.E.SUCCESS, c.pthread_create(&threads[2], null, tsanCovChurnThread, null));
+    try std.testing.expectEqual(c.E.SUCCESS, c.pthread_create(&threads[3], null, tsanCovHitThread, null));
+    for (threads) |t| _ = c.pthread_join(t, null);
+    const empty = string.tky_str_from_cstr("");
+    os.tky_cov_dump(empty);
+    rc.release(empty);
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }

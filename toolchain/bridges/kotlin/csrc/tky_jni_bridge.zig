@@ -381,6 +381,7 @@ extern "c" fn tky_slab_from_i64_slice(data: ?[*]const i64, len: u64) TkyVal;
 extern "c" fn tky_deferred_make() TkyVal;
 extern "c" fn tky_deferred_succeed(deferred: TkyVal, val: TkyVal) bool;
 extern "c" fn tky_deferred_await(ctx: ?*TkyFiberCtx, deferred: TkyVal, out: *TkyOutcome) TkyStatus;
+extern "c" fn tky_promote_shared_val(v: TkyVal) void;
 
 extern "c" fn pthread_mutex_init(mu: *std.c.pthread_mutex_t, attr: ?*const anyopaque) c_int;
 extern "c" fn pthread_cond_init(cv: *std.c.pthread_cond_t, attr: ?*const anyopaque) c_int;
@@ -688,10 +689,10 @@ fn cancelTokenInit(ctx: ?*TkyFiberCtx) ?*TkyForeignCancelToken {
 
 fn cancelTokenDetachFiber(token: ?*TkyForeignCancelToken, mark_cancelled: bool) void {
     const tok = token orelse return;
+    _ = std.c.pthread_mutex_lock(&tok.mu);
     if (mark_cancelled) {
         tok.cancelled.store(true, .release);
     }
-    _ = std.c.pthread_mutex_lock(&tok.mu);
     tok.fiber_ctx = null;
     _ = std.c.pthread_mutex_unlock(&tok.mu);
 }
@@ -701,6 +702,11 @@ fn awaiterFinish(awaiter: ?*TkyForeignAwaiter, status: TkyStatus, error_tag: u32
         tkyRelease(value);
         return;
     };
+    _ = aw.refs.fetchAdd(1, .monotonic);
+    defer awaiterRelease(aw);
+
+    tky_promote_shared_val(value);
+
     _ = std.c.pthread_mutex_lock(&aw.mu);
     if (aw.has_result) {
         _ = std.c.pthread_mutex_unlock(&aw.mu);
@@ -715,13 +721,12 @@ fn awaiterFinish(awaiter: ?*TkyForeignAwaiter, status: TkyStatus, error_tag: u32
     aw.result_val = value;
     aw.has_result = true;
     const use_deferred = aw.use_deferred;
-    const deferred = aw.deferred;
-    _ = std.c.pthread_mutex_unlock(&aw.mu);
-
     if (use_deferred) {
+        const deferred = tkyRetain(aw.deferred);
+        _ = std.c.pthread_mutex_unlock(&aw.mu);
         _ = tky_deferred_succeed(deferred, tkyUnit());
+        tkyRelease(deferred);
     } else {
-        _ = std.c.pthread_mutex_lock(&aw.mu);
         _ = std.c.pthread_cond_broadcast(&aw.cv);
         _ = std.c.pthread_mutex_unlock(&aw.mu);
     }
@@ -833,6 +838,10 @@ pub export fn tky_jni_cancel_token_is_cancelled(token: ?*const TkyForeignCancelT
     if (tok.cancelled.load(.acquire)) return true;
     const mut_tok: *TkyForeignCancelToken = @constCast(tok);
     _ = std.c.pthread_mutex_lock(&mut_tok.mu);
+    if (mut_tok.cancelled.load(.acquire)) {
+        _ = std.c.pthread_mutex_unlock(&mut_tok.mu);
+        return true;
+    }
     const ctx = mut_tok.fiber_ctx;
     var fiber_cancelled = false;
     if (ctx) |c| {
@@ -875,7 +884,13 @@ pub export fn tky_jni_awaiter_new(ctx: ?*TkyFiberCtx) callconv(.c) ?*TkyForeignA
     aw.fiber_ctx = ctx;
     const use_deferred = if (ctx) |c| c.fiber != null else false;
     aw.use_deferred = use_deferred;
-    aw.deferred = if (use_deferred) tky_deferred_make() else tkyUnit();
+    if (use_deferred) {
+        const d = tky_deferred_make();
+        tky_promote_shared_val(d);
+        aw.deferred = d;
+    } else {
+        aw.deferred = tkyUnit();
+    }
     aw.has_result = false;
     aw.consumed = false;
     aw.status = .cancelled;
@@ -927,6 +942,8 @@ pub export fn tky_jni_awaiter_wait(awaiter: ?*TkyForeignAwaiter, out: ?*TkyOutco
 
 pub export fn tky_jni_awaiter_cancel(awaiter: ?*TkyForeignAwaiter) callconv(.c) void {
     const aw = awaiter orelse return;
+    _ = aw.refs.fetchAdd(1, .monotonic);
+    defer awaiterRelease(aw);
     tky_jni_cancel_token_cancel(aw.cancel_token);
     awaiterFinish(aw, .cancelled, 0, tkyUnit());
 }
@@ -953,6 +970,35 @@ pub export fn tky_jni_awaiter_continuation(awaiter: ?*TkyForeignAwaiter) callcon
 
 // ---- C -> Kotlin Callback Adapter ----
 
+const CbRegistryNode = struct {
+    token: usize,
+    box: *TkyJniCbBox,
+    next: ?*CbRegistryNode,
+};
+
+var g_cb_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_cb_reg_head: ?*CbRegistryNode = null;
+var g_cb_next_id: usize = 1;
+
+fn cbRegister(box: *TkyJniCbBox) ?usize {
+    const raw = cMalloc(@sizeOf(CbRegistryNode)) orelse return null;
+    const node: *CbRegistryNode = @ptrCast(@alignCast(raw));
+    _ = std.c.pthread_mutex_lock(&g_cb_reg_mu);
+    var id = g_cb_next_id;
+    g_cb_next_id +%= 1;
+    if (g_cb_next_id == 0) g_cb_next_id = 1;
+    if (id == 0) id = 1;
+    const token = (id << 1) | 1;
+    node.* = .{
+        .token = token,
+        .box = box,
+        .next = g_cb_reg_head,
+    };
+    g_cb_reg_head = node;
+    _ = std.c.pthread_mutex_unlock(&g_cb_reg_mu);
+    return token;
+}
+
 pub fn cbBoxDispose(box: ?*TkyJniCbBox, env: ?*JNIEnv) void {
     const b = box orelse return;
     if (env) |e| {
@@ -970,6 +1016,29 @@ pub fn cbBoxDispose(box: ?*TkyJniCbBox, env: ?*JNIEnv) void {
 
 pub fn cbClaim(user_data: ?*anyopaque) ?*TkyJniCbBox {
     const p = user_data orelse return null;
+    const addr = @intFromPtr(p);
+    if ((addr & 1) == 1) {
+        _ = std.c.pthread_mutex_lock(&g_cb_reg_mu);
+        var prev: ?*CbRegistryNode = null;
+        var cur = g_cb_reg_head;
+        while (cur) |node| {
+            if (node.token == addr) {
+                if (prev) |pr| {
+                    pr.next = node.next;
+                } else {
+                    g_cb_reg_head = node.next;
+                }
+                const box = node.box;
+                _ = std.c.pthread_mutex_unlock(&g_cb_reg_mu);
+                std.c.free(node);
+                return box;
+            }
+            prev = node;
+            cur = node.next;
+        }
+        _ = std.c.pthread_mutex_unlock(&g_cb_reg_mu);
+        return null;
+    }
     const box: *TkyJniCbBox = @ptrCast(@alignCast(p));
     if (box.completed.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
         return null;
@@ -1028,6 +1097,11 @@ pub fn cbOnOk(user_data: ?*anyopaque, value: TkyVal) callconv(.c) void {
                         const args = [_]jvalue{.{ .l = jstr }};
                         env.*.CallVoidMethodA.?(env, box.callback_global, g_cb_on_ok_string, &args);
                         env.*.DeleteLocalRef.?(env, jstr);
+                    } else {
+                        if (env.*.ExceptionCheck.?(env) != JNI_FALSE) {
+                            env.*.ExceptionClear.?(env);
+                        }
+                        callVoidError(env, box.callback_global, TKY_BUILTIN_KOTLIN_BRIDGE_ERROR_TAG, "failed to convert UTF-8 string");
                     }
                     tkyRelease(value);
                 } else if (obj.kind == @intFromEnum(TkyObjKind.slab)) {
@@ -1111,6 +1185,12 @@ pub fn cbOnErr(user_data: ?*anyopaque, error_tag: u32, error_val: TkyVal) callco
         const args = [_]jvalue{ .{ .i = @bitCast(error_tag) }, .{ .l = jmsg } };
         env.*.CallVoidMethodA.?(env, box.callback_global, g_cb_on_error, &args);
         env.*.DeleteLocalRef.?(env, jmsg);
+    } else {
+        if (env.*.ExceptionCheck.?(env) != JNI_FALSE) {
+            env.*.ExceptionClear.?(env);
+        }
+        const resolved_tag = if (error_tag != 0) error_tag else TKY_BUILTIN_KOTLIN_BRIDGE_ERROR_TAG;
+        callVoidError(env, box.callback_global, resolved_tag, "failed to convert UTF-8 error string");
     }
     if (env.*.ExceptionCheck.?(env) != JNI_FALSE) {
         env.*.ExceptionClear.?(env);
@@ -1177,8 +1257,17 @@ pub export fn tky_jni_attach_callback(
     if (cancel_token) |tok| {
         tky_jni_cancel_token_retain(tok);
     }
+    const token = cbRegister(box) orelse {
+        if (cancel_token) |tok| {
+            tky_jni_cancel_token_free(tok);
+        }
+        e.*.DeleteGlobalRef.?(e, global_ref);
+        std.c.free(box);
+        throwException(e, "java/lang/OutOfMemoryError", "failed to register TkyJniCbBox");
+        return .{};
+    };
     return .{
-        .user_data = box,
+        .user_data = @ptrFromInt(token),
         .on_ok = cbOnOk,
         .on_err = cbOnErr,
         .on_cancel = cbOnCancel,
@@ -1556,4 +1645,45 @@ test "TkyJni ABI layouts, JNI vtable offsets, tokens, and cont handle" {
     try std.testing.expectEqual(@as(?*TkyJniContHandle, null), claimContHandle(id));
     try std.testing.expectEqual(JNI_TRUE, Java_dev_tsukuyomi_bridge_TkyNative_nativeIsContinuationCancelled(null, null, id));
     try std.testing.expect(tky_jni_awaiter_continuation(null).user_data == null);
+}
+
+test "TkyJni cbClaim token registry prevents UAF on duplicate claim and detach sets cancelled" {
+    const raw = std.c.calloc(1, @sizeOf(TkyJniCbBox)) orelse return error.OutOfMemory;
+    const box: *TkyJniCbBox = @ptrCast(@alignCast(raw));
+    box.* = .{ .completed = .init(false) };
+    const token = cbRegister(box) orelse {
+        std.c.free(box);
+        return error.OutOfMemory;
+    };
+    const claimed = cbClaim(@ptrFromInt(token));
+    try std.testing.expectEqual(@as(?*TkyJniCbBox, box), claimed);
+    cbBoxDispose(claimed, null);
+    try std.testing.expectEqual(@as(?*TkyJniCbBox, null), cbClaim(@ptrFromInt(token)));
+
+    var ctx: TkyFiberCtx = .{};
+    const tok = tky_jni_cancel_token_from_fiber(&ctx) orelse return error.OutOfMemory;
+    defer tky_jni_cancel_token_free(tok);
+    try std.testing.expect(!tky_jni_cancel_token_is_cancelled(tok));
+    cancelTokenDetachFiber(tok, true);
+    try std.testing.expect(tky_jni_cancel_token_is_cancelled(tok));
+}
+
+fn jniAwaiterCancelWorker(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const aw: *TkyForeignAwaiter = @ptrCast(@alignCast(arg.?));
+    tky_jni_awaiter_cancel(aw);
+    return null;
+}
+
+test "TkyJni awaiter cancel race with wait and free stays valid" {
+    var i: usize = 0;
+    while (i < 128) : (i += 1) {
+        const aw = tky_jni_awaiter_new(null) orelse return error.OutOfMemory;
+        var thread: std.c.pthread_t = undefined;
+        try std.testing.expectEqual(std.c.E.SUCCESS, std.c.pthread_create(&thread, null, jniAwaiterCancelWorker, aw));
+        var out: TkyOutcome = .{};
+        try std.testing.expectEqual(TkyStatus.cancelled, tky_jni_awaiter_wait(aw, &out));
+        tkyRelease(out.value);
+        try std.testing.expectEqual(std.c.E.SUCCESS, std.c.pthread_join(thread, null));
+        tky_jni_awaiter_free(aw);
+    }
 }

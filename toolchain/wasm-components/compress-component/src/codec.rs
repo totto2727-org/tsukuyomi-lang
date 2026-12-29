@@ -183,20 +183,6 @@ fn classify_deflate_raw_io_error(err: &io::Error) -> ErrorKind {
     }
 }
 
-fn classify_brotli_io_error(err: &io::Error) -> ErrorKind {
-    let msg = err.to_string().to_ascii_lowercase();
-    if err.kind() == IoErrorKind::UnexpectedEof
-        || msg.contains("eof")
-        || msg.contains("truncated")
-        || msg.contains("incomplete")
-        || msg.contains("needs more input")
-    {
-        ErrorKind::UnexpectedEof
-    } else {
-        ErrorKind::CorruptStream
-    }
-}
-
 fn classify_zstd_error(err: ZstdError) -> CompressError {
     let kind = match err {
         ZstdError::UnexpectedEof | ZstdError::EmptyInput => ErrorKind::UnexpectedEof,
@@ -430,17 +416,55 @@ fn brotli_decompress(input: &[u8], max_bytes: u64) -> Result<Vec<u8>, CompressEr
     if input.is_empty() {
         return Err(err_default(ErrorKind::UnexpectedEof));
     }
-    let mut dec = brotli::Decompressor::new(input, BROTLI_BUF_SIZE);
-    let out = match read_bounded(&mut dec, limit) {
-        Ok(v) => v,
-        Err(ReadBoundedError::LimitExceeded) => {
-            return Err(err_default(ErrorKind::LimitExceeded));
+    let mut state = brotli::BrotliState::new(
+        brotli::reader::StandardAlloc::default(),
+        brotli::reader::StandardAlloc::default(),
+        brotli::reader::StandardAlloc::default(),
+    );
+    let mut avail_in = input.len();
+    let mut input_offset = 0usize;
+    let mut total_out = 0usize;
+    let mut chunk = vec![0u8; BROTLI_BUF_SIZE];
+    let mut out = Vec::new();
+    loop {
+        let mut avail_out = chunk.len();
+        let mut output_offset = 0usize;
+        let res = brotli::BrotliDecompressStream(
+            &mut avail_in,
+            &mut input_offset,
+            input,
+            &mut avail_out,
+            &mut output_offset,
+            &mut chunk,
+            &mut total_out,
+            &mut state,
+        );
+        if output_offset > 0 {
+            let next_len = match out.len().checked_add(output_offset) {
+                Some(v) => v,
+                None => return Err(err_default(ErrorKind::LimitExceeded)),
+            };
+            if next_len > limit {
+                return Err(err_default(ErrorKind::LimitExceeded));
+            }
+            out.extend_from_slice(&chunk[..output_offset]);
         }
-        Err(ReadBoundedError::Io(e)) => {
-            return Err(err_default(classify_brotli_io_error(&e)));
+        match res {
+            brotli::BrotliResult::NeedsMoreOutput => continue,
+            brotli::BrotliResult::NeedsMoreInput => {
+                return Err(err_default(ErrorKind::UnexpectedEof));
+            }
+            brotli::BrotliResult::ResultFailure => {
+                return Err(err_default(ErrorKind::CorruptStream));
+            }
+            brotli::BrotliResult::ResultSuccess => {
+                if avail_in != 0 || input_offset != input.len() {
+                    return Err(err_default(ErrorKind::CorruptStream));
+                }
+                return Ok(out);
+            }
         }
-    };
-    Ok(out)
+    }
 }
 
 pub fn compress(alg: Algorithm, input: &[u8]) -> Result<Vec<u8>, CompressError> {
@@ -702,5 +726,13 @@ mod tests {
         bad_br[0] ^= 0xff;
         assert!(decompress(Algorithm::Brotli, &bad_br, 1024).is_err());
         assert!(decompress(Algorithm::Brotli, &br[..br.len() - 2], 1024).is_err());
+        let mut br_trail = br.clone();
+        br_trail.push(0);
+        assert_eq!(
+            decompress(Algorithm::Brotli, &br_trail, 1024)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::CorruptStream
+        );
     }
 }

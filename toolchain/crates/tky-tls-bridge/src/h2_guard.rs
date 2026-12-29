@@ -68,19 +68,29 @@ impl Http2HardeningConfig {
                 return Err(BridgeError::new(ErrorKind::InvalidInput, msg));
             }
         }
+        if self.max_dynamic_table_size != DEFAULT_MAX_DYNAMIC_TABLE_SIZE {
+            return Err(BridgeError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "max_dynamic_table_size ({}) cannot be enforced by the active HTTP/2 transport (expected {DEFAULT_MAX_DYNAMIC_TABLE_SIZE})",
+                    self.max_dynamic_table_size
+                ),
+            ));
+        }
         Ok(())
     }
 
     pub fn cache_key(&self) -> String {
         format!(
-            "{}:{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}:{}",
             self.max_concurrent_streams,
             self.max_reset_streams_per_window,
             self.reset_window_ms,
             self.max_continuation_frames,
             self.max_header_list_size,
             self.max_header_count,
-            self.max_dynamic_table_size
+            self.max_dynamic_table_size,
+            self.max_decoded_header_bytes
         )
     }
 }
@@ -120,14 +130,23 @@ mod tests {
     }
 
     #[test]
-    fn disabling_hpack_changes_the_pool_key() {
+    fn non_default_dynamic_table_size_is_rejected_and_decoded_cap_changes_key() {
         let config = Http2HardeningConfig {
             max_dynamic_table_size: 0,
             ..Default::default()
         };
-        assert!(config.validate().is_ok());
+        assert!(config.validate().is_err());
         assert_ne!(
             config.cache_key(),
+            Http2HardeningConfig::default().cache_key()
+        );
+        let decoded_cfg = Http2HardeningConfig {
+            max_decoded_header_bytes: DEFAULT_MAX_DECODED_HEADER_BYTES + 1,
+            ..Default::default()
+        };
+        assert!(decoded_cfg.validate().is_ok());
+        assert_ne!(
+            decoded_cfg.cache_key(),
             Http2HardeningConfig::default().cache_key()
         );
     }

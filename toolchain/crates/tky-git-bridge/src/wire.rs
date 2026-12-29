@@ -258,14 +258,53 @@ impl<'a> Reader<'a> {
     }
 }
 
-#[derive(Default)]
 pub struct Writer {
     buf: Vec<u8>,
+    max_bytes: usize,
+    overflowed: bool,
+}
+
+impl Default for Writer {
+    fn default() -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes: MAX_FRAME_BYTES,
+            overflowed: false,
+        }
+    }
 }
 
 impl Writer {
     pub fn clear(&mut self) {
         self.buf.clear();
+        self.overflowed = false;
+    }
+
+    pub fn shrink_if_oversized(&mut self, max_cap: usize) {
+        if self.buf.capacity() > max_cap {
+            self.buf = Vec::new();
+        }
+    }
+
+    pub fn reserve(&mut self, additional: usize) -> Result<(), BridgeError> {
+        if self.overflowed {
+            return Err(BridgeError::io("git response exceeds maximum frame size"));
+        }
+        match self.buf.len().checked_add(additional) {
+            Some(total) if total <= self.max_bytes => Ok(()),
+            _ => {
+                self.overflowed = true;
+                Err(BridgeError::io("git response exceeds maximum frame size"))
+            }
+        }
+    }
+
+    pub fn finish(&self) -> Result<(), BridgeError> {
+        if self.overflowed || self.buf.len() > self.max_bytes {
+            Err(BridgeError::io("git response exceeds maximum frame size"))
+        } else {
+            Ok(())
+        }
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -277,19 +316,25 @@ impl Writer {
     }
 
     pub fn write_u8(&mut self, value: u8) {
-        self.buf.push(value);
+        if self.reserve(1).is_ok() {
+            self.buf.push(value);
+        }
     }
 
     pub fn write_bool(&mut self, value: bool) {
-        self.buf.push(u8::from(value));
+        self.write_u8(u8::from(value));
     }
 
     pub fn write_u32(&mut self, value: u32) {
-        self.buf.extend_from_slice(&value.to_le_bytes());
+        if self.reserve(4).is_ok() {
+            self.buf.extend_from_slice(&value.to_le_bytes());
+        }
     }
 
     pub fn write_u64(&mut self, value: u64) {
-        self.buf.extend_from_slice(&value.to_le_bytes());
+        if self.reserve(8).is_ok() {
+            self.buf.extend_from_slice(&value.to_le_bytes());
+        }
     }
 
     pub fn write_i64_signed(&mut self, value: i64) {
@@ -305,7 +350,8 @@ impl Writer {
     pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), BridgeError> {
         let len = u32::try_from(bytes.len())
             .map_err(|_| BridgeError::io("response field exceeds u32 byte limit"))?;
-        self.write_u32(len);
+        self.reserve(4usize.saturating_add(bytes.len()))?;
+        self.buf.extend_from_slice(&len.to_le_bytes());
         self.buf.extend_from_slice(bytes);
         Ok(())
     }
@@ -317,11 +363,13 @@ impl Writer {
     pub fn write_opt_str(&mut self, value: Option<&str>) -> Result<(), BridgeError> {
         match value {
             Some(s) => {
-                self.write_u8(1);
+                self.reserve(1)?;
+                self.buf.push(1);
                 self.write_str(s)
             }
             None => {
-                self.write_u8(0);
+                self.reserve(1)?;
+                self.buf.push(0);
                 Ok(())
             }
         }
@@ -329,18 +377,20 @@ impl Writer {
 
     pub fn write_err(&mut self, err: &BridgeError) {
         self.clear();
-        self.write_u8(0);
-        self.write_u8(err.kind as u8);
-        let msg = err.message.as_bytes();
-        let capped = &msg[..msg.len().min(65_535)];
-        self.write_u32(capped.len() as u32);
+        self.shrink_if_oversized(1024 * 1024);
+        self.buf.push(0);
+        self.buf.push(err.kind as u8);
+        let end = err.message.floor_char_boundary(65_535);
+        let capped = &err.message.as_bytes()[..end];
+        self.buf.extend_from_slice(&(capped.len() as u32).to_le_bytes());
         self.buf.extend_from_slice(capped);
     }
 
     pub fn write_len(&mut self, len: usize) -> Result<(), BridgeError> {
         let n =
             u32::try_from(len).map_err(|_| BridgeError::io("response list exceeds u32 limit"))?;
-        self.write_u32(n);
+        self.reserve(4)?;
+        self.buf.extend_from_slice(&n.to_le_bytes());
         Ok(())
     }
 }

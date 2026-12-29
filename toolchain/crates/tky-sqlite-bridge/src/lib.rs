@@ -2,10 +2,34 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
+use rusqlite::config::DbConfig;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::limits::Limit;
 use rusqlite::types::{Value as SqlValue, ValueRef};
-use rusqlite::{Connection, params_from_iter};
+use rusqlite::{Connection, OpenFlags, params_from_iter};
 use serde::{Deserialize, Serialize};
+
+const MAX_OPEN_CONNECTIONS: usize = 1_024;
+const MAX_PATH_BYTES: usize = 4_096;
+const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_QUERY_ROWS: usize = 100_000;
+const MAX_QUERY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+const SQLITE_MAX_LENGTH: i32 = 16 * 1024 * 1024;
+const SQLITE_MAX_SQL_LENGTH: i32 = 4 * 1024 * 1024;
+const SQLITE_MAX_COLUMN: i32 = 1_000;
+const SQLITE_MAX_EXPR_DEPTH: i32 = 256;
+const SQLITE_MAX_COMPOUND_SELECT: i32 = 128;
+const SQLITE_MAX_VDBE_OP: i32 = 10_000_000;
+const SQLITE_MAX_LIKE_PATTERN_LENGTH: i32 = 4_096;
+const SQLITE_MAX_VARIABLE_NUMBER: i32 = 10_000;
+const SQLITE_MAX_TRIGGER_DEPTH: i32 = 64;
+
+const PROGRESS_STEP_INTERVAL: i32 = 10_000;
+const MAX_PROGRESS_TICKS: u64 = 5_000;
+const MAX_STMT_DURATION: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ConnectionHandle(i64);
@@ -27,9 +51,37 @@ impl TryFrom<i64> for ConnectionHandle {
     }
 }
 
+struct ManagedConn {
+    conn: Connection,
+    tx_owner: i64,
+}
+
+impl ManagedConn {
+    fn new(conn: Connection) -> Self {
+        Self { conn, tx_owner: 0 }
+    }
+
+    fn sync_autocommit(&mut self) {
+        if self.conn.is_autocommit() {
+            self.tx_owner = 0;
+        }
+    }
+
+    fn check_owner(&mut self, fiber_id: i64) -> Result<(), String> {
+        self.sync_autocommit();
+        if self.tx_owner != 0 && self.tx_owner != fiber_id {
+            return Err(format!(
+                "SQLite connection has active transaction owned by fiber {}",
+                self.tx_owner
+            ));
+        }
+        Ok(())
+    }
+}
+
 struct HandleRegistry {
     next_id: i64,
-    conns: HashMap<i64, Arc<Mutex<Connection>>>,
+    conns: HashMap<i64, Arc<Mutex<ManagedConn>>>,
 }
 
 impl HandleRegistry {
@@ -41,21 +93,27 @@ impl HandleRegistry {
     }
 
     fn insert(&mut self, conn: Connection) -> Result<ConnectionHandle, String> {
+        if self.conns.len() >= MAX_OPEN_CONNECTIONS {
+            return Err(format!(
+                "SQLite open connection limit exceeded ({MAX_OPEN_CONNECTIONS})"
+            ));
+        }
         let id = self.next_id;
         let handle = ConnectionHandle::try_from(id)?;
         let next = id
             .checked_add(1)
             .ok_or_else(|| "SQLite connection handle space exhausted".to_string())?;
         self.next_id = next;
-        self.conns.insert(handle.id(), Arc::new(Mutex::new(conn)));
+        self.conns
+            .insert(handle.id(), Arc::new(Mutex::new(ManagedConn::new(conn))));
         Ok(handle)
     }
 
-    fn get(&self, handle: ConnectionHandle) -> Option<Arc<Mutex<Connection>>> {
+    fn get(&self, handle: ConnectionHandle) -> Option<Arc<Mutex<ManagedConn>>> {
         self.conns.get(&handle.id()).cloned()
     }
 
-    fn remove(&mut self, handle: ConnectionHandle) -> Option<Arc<Mutex<Connection>>> {
+    fn remove(&mut self, handle: ConnectionHandle) -> Option<Arc<Mutex<ManagedConn>>> {
         self.conns.remove(&handle.id())
     }
 }
@@ -76,7 +134,7 @@ fn lock_or_err<'a, T>(mutex: &'a Mutex<T>, label: &str) -> Result<MutexGuard<'a,
         .map_err(|_| format!("{label} mutex is poisoned"))
 }
 
-fn get_connection(raw_handle: i64) -> Result<Arc<Mutex<Connection>>, String> {
+fn get_connection(raw_handle: i64) -> Result<Arc<Mutex<ManagedConn>>, String> {
     let handle = ConnectionHandle::try_from(raw_handle)?;
     let reg = lock_or_err(registry(), "SQLite registry")?;
     reg.get(handle)
@@ -183,13 +241,103 @@ fn decode_params(params_json: &str) -> Result<Vec<SqlValue>, String> {
     Ok(decoded.into_iter().map(SqlValue::from).collect())
 }
 
+struct ProgressGuard<'a> {
+    conn: &'a mut Connection,
+}
+
+impl<'a> ProgressGuard<'a> {
+    fn install(conn: &'a mut Connection) -> Result<Self, String> {
+        let started = Instant::now();
+        let mut ticks: u64 = 0;
+        conn.progress_handler(
+            PROGRESS_STEP_INTERVAL,
+            Some(move || {
+                ticks = ticks.saturating_add(1);
+                ticks > MAX_PROGRESS_TICKS || started.elapsed() >= MAX_STMT_DURATION
+            }),
+        )
+        .map_err(|e| format!("SQLite progress handler error: {e}"))?;
+        Ok(Self { conn })
+    }
+
+    fn conn(&mut self) -> &mut Connection {
+        self.conn
+    }
+}
+
+impl Drop for ProgressGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
+    }
+}
+
+fn configure_connection(conn: &mut Connection) -> Result<(), String> {
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        .map_err(|e| format!("SQLite defensive config error: {e}"))?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
+        .map_err(|e| format!("SQLite trusted_schema config error: {e}"))?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA, false)
+        .map_err(|e| format!("SQLite writable_schema config error: {e}"))?;
+
+    for (limit, value) in [
+        (Limit::SQLITE_LIMIT_LENGTH, SQLITE_MAX_LENGTH),
+        (Limit::SQLITE_LIMIT_SQL_LENGTH, SQLITE_MAX_SQL_LENGTH),
+        (Limit::SQLITE_LIMIT_COLUMN, SQLITE_MAX_COLUMN),
+        (Limit::SQLITE_LIMIT_EXPR_DEPTH, SQLITE_MAX_EXPR_DEPTH),
+        (
+            Limit::SQLITE_LIMIT_COMPOUND_SELECT,
+            SQLITE_MAX_COMPOUND_SELECT,
+        ),
+        (Limit::SQLITE_LIMIT_VDBE_OP, SQLITE_MAX_VDBE_OP),
+        (
+            Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH,
+            SQLITE_MAX_LIKE_PATTERN_LENGTH,
+        ),
+        (
+            Limit::SQLITE_LIMIT_VARIABLE_NUMBER,
+            SQLITE_MAX_VARIABLE_NUMBER,
+        ),
+        (Limit::SQLITE_LIMIT_TRIGGER_DEPTH, SQLITE_MAX_TRIGGER_DEPTH),
+        (Limit::SQLITE_LIMIT_ATTACHED, 0),
+    ] {
+        conn.set_limit(limit, value)
+            .map_err(|e| format!("SQLite limit configuration error ({limit:?}): {e}"))?;
+    }
+
+    conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+        AuthAction::Pragma { pragma_name, .. }
+            if pragma_name.eq_ignore_ascii_case("writable_schema")
+                || pragma_name.eq_ignore_ascii_case("temp_store_directory")
+                || pragma_name.eq_ignore_ascii_case("data_store_directory") =>
+        {
+            Authorization::Deny
+        }
+        AuthAction::Function { function_name }
+            if function_name.eq_ignore_ascii_case("load_extension") =>
+        {
+            Authorization::Deny
+        }
+        _ => Authorization::Allow,
+    }))
+    .map_err(|e| format!("SQLite authorizer setup error: {e}"))?;
+    Ok(())
+}
+
 fn open_inner(path: &str) -> Result<ConnectionHandle, String> {
-    let conn = if path == ":memory:" {
-        Connection::open_in_memory()
+    if path.trim().is_empty() {
+        return Err("SQLite path must not be empty".to_string());
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut conn = if path == ":memory:" {
+        Connection::open_in_memory_with_flags(flags)
     } else {
-        Connection::open(path)
+        Connection::open_with_flags(path, flags)
     }
     .map_err(|e| format!("SQLite open error: {e}"))?;
+    configure_connection(&mut conn)?;
     let mut reg = lock_or_err(registry(), "SQLite registry")?;
     reg.insert(conn)
 }
@@ -209,15 +357,28 @@ fn close_inner(raw_handle: i64) -> Result<(), String> {
     }
 }
 
-fn exec_inner(raw_handle: i64, sql: &str, params_json: &str) -> Result<ExecResponse, String> {
+fn exec_inner_for(
+    raw_handle: i64,
+    fiber_id: i64,
+    sql: &str,
+    params_json: &str,
+) -> Result<ExecResponse, String> {
     let params = decode_params(params_json)?;
     let conn_arc = get_connection(raw_handle)?;
-    let conn = lock_or_err(&conn_arc, "SQLite connection")?;
-    let affected = conn
+    let mut managed = lock_or_err(&conn_arc, "SQLite connection")?;
+    managed.check_owner(fiber_id)?;
+    let guard = ProgressGuard::install(&mut managed.conn)?;
+    let affected = guard
+        .conn
         .execute(sql, params_from_iter(params))
         .map_err(|e| format!("SQLite execute error: {e}"))?;
     let rows_affected = i64::try_from(affected).unwrap_or(i64::MAX);
-    let last_insert_id = conn.last_insert_rowid();
+    let last_insert_id = guard.conn.last_insert_rowid();
+    drop(guard);
+    managed.sync_autocommit();
+    if !managed.conn.is_autocommit() && managed.tx_owner == 0 && fiber_id > 0 {
+        managed.tx_owner = fiber_id;
+    }
     Ok(ExecResponse {
         ok: true,
         rows_affected,
@@ -225,14 +386,45 @@ fn exec_inner(raw_handle: i64, sql: &str, params_json: &str) -> Result<ExecRespo
     })
 }
 
-fn query_inner(raw_handle: i64, sql: &str, params_json: &str) -> Result<QueryResponse, String> {
+fn exec_inner(raw_handle: i64, sql: &str, params_json: &str) -> Result<ExecResponse, String> {
+    exec_inner_for(raw_handle, 0, sql, params_json)
+}
+
+fn projected_cell_bytes(value: ValueRef<'_>) -> usize {
+    match value {
+        ValueRef::Null => 12,
+        ValueRef::Integer(_) => 28,
+        ValueRef::Real(_) => 32,
+        ValueRef::Text(bytes) => bytes.len().saturating_add(18),
+        ValueRef::Blob(bytes) => bytes.len().saturating_mul(2).saturating_add(18),
+    }
+}
+
+fn query_inner_for(
+    raw_handle: i64,
+    fiber_id: i64,
+    sql: &str,
+    params_json: &str,
+) -> Result<QueryResponse, String> {
     let params = decode_params(params_json)?;
     let conn_arc = get_connection(raw_handle)?;
-    let conn = lock_or_err(&conn_arc, "SQLite connection")?;
-    let mut stmt = conn
+    let mut managed = lock_or_err(&conn_arc, "SQLite connection")?;
+    managed.check_owner(fiber_id)?;
+    let mut guard = ProgressGuard::install(&mut managed.conn)?;
+    let mut stmt = guard
+        .conn()
         .prepare(sql)
         .map_err(|e| format!("SQLite prepare error: {e}"))?;
     let columns: Vec<String> = stmt.column_names().map(ToOwned::to_owned).collect();
+    let mut total_bytes: usize = 64;
+    for col in &columns {
+        total_bytes = total_bytes.saturating_add(col.len().saturating_add(3));
+    }
+    if total_bytes > MAX_QUERY_RESPONSE_BYTES {
+        return Err(format!(
+            "SQLite query response exceeds limit ({MAX_QUERY_RESPONSE_BYTES} bytes)"
+        ));
+    }
     let col_count = columns.len();
     let mut rows_iter = stmt
         .query(params_from_iter(params))
@@ -242,15 +434,30 @@ fn query_inner(raw_handle: i64, sql: &str, params_json: &str) -> Result<QueryRes
         .next()
         .map_err(|e| format!("SQLite row fetch error: {e}"))?
     {
+        if rows.len() >= MAX_QUERY_ROWS {
+            return Err(format!(
+                "SQLite query exceeded maximum row count ({MAX_QUERY_ROWS})"
+            ));
+        }
         let mut cells = Vec::with_capacity(col_count);
         for idx in 0..col_count {
             let value_ref = row
                 .get_ref(idx)
                 .map_err(|e| format!("SQLite column {idx} read error: {e}"))?;
+            total_bytes = total_bytes.saturating_add(projected_cell_bytes(value_ref));
+            if total_bytes > MAX_QUERY_RESPONSE_BYTES {
+                return Err(format!(
+                    "SQLite query response exceeds limit ({MAX_QUERY_RESPONSE_BYTES} bytes)"
+                ));
+            }
             cells.push(SqlCell::from(value_ref));
         }
         rows.push(cells);
     }
+    drop(rows_iter);
+    drop(stmt);
+    drop(guard);
+    managed.sync_autocommit();
     Ok(QueryResponse {
         ok: true,
         columns,
@@ -258,21 +465,94 @@ fn query_inner(raw_handle: i64, sql: &str, params_json: &str) -> Result<QueryRes
     })
 }
 
-fn tx_exec_inner(raw_handle: i64, sql: &'static str) -> Result<(), String> {
-    let conn_arc = get_connection(raw_handle)?;
-    let conn = lock_or_err(&conn_arc, "SQLite connection")?;
-    conn.execute(sql, [])
-        .map(|_| ())
-        .map_err(|e| format!("SQLite transaction error ({sql}): {e}"))
+fn query_inner(raw_handle: i64, sql: &str, params_json: &str) -> Result<QueryResponse, String> {
+    query_inner_for(raw_handle, 0, sql, params_json)
 }
 
-unsafe fn cstr_to_str<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, String> {
+fn tx_owner_inner(raw_handle: i64) -> i64 {
+    let Ok(conn_arc) = get_connection(raw_handle) else {
+        return 0;
+    };
+    let Ok(mut managed) = lock_or_err(&conn_arc, "SQLite connection") else {
+        return 0;
+    };
+    managed.sync_autocommit();
+    managed.tx_owner
+}
+
+fn tx_exec_inner(raw_handle: i64, sql: &'static str) -> Result<(), String> {
+    let conn_arc = get_connection(raw_handle)?;
+    let mut managed = lock_or_err(&conn_arc, "SQLite connection")?;
+    managed.check_owner(0)?;
+    let guard = ProgressGuard::install(&mut managed.conn)?;
+    guard
+        .conn
+        .execute(sql, [])
+        .map(|_| ())
+        .map_err(|e| format!("SQLite transaction error ({sql}): {e}"))?;
+    drop(guard);
+    managed.sync_autocommit();
+    Ok(())
+}
+
+fn tx_begin_fiber_inner(raw_handle: i64, fiber_id: i64) -> Result<(), String> {
+    if fiber_id <= 0 {
+        return Err("SQLite transaction fiber_id must be positive".to_string());
+    }
+    let conn_arc = get_connection(raw_handle)?;
+    let mut managed = lock_or_err(&conn_arc, "SQLite connection")?;
+    managed.check_owner(fiber_id)?;
+    if managed.tx_owner == fiber_id {
+        return Err("SQLite transaction is already active on this fiber".to_string());
+    }
+    let guard = ProgressGuard::install(&mut managed.conn)?;
+    guard
+        .conn
+        .execute("BEGIN IMMEDIATE", [])
+        .map(|_| ())
+        .map_err(|e| format!("SQLite transaction error (BEGIN IMMEDIATE): {e}"))?;
+    drop(guard);
+    managed.tx_owner = fiber_id;
+    Ok(())
+}
+
+fn tx_end_fiber_inner(raw_handle: i64, fiber_id: i64, sql: &'static str) -> Result<(), String> {
+    if fiber_id <= 0 {
+        return Err("SQLite transaction fiber_id must be positive".to_string());
+    }
+    let conn_arc = get_connection(raw_handle)?;
+    let mut managed = lock_or_err(&conn_arc, "SQLite connection")?;
+    managed.sync_autocommit();
+    if managed.tx_owner != fiber_id {
+        return Err(format!(
+            "SQLite transaction ({sql}) rejected: owned by fiber {}, caller is fiber {fiber_id}",
+            managed.tx_owner
+        ));
+    }
+    let guard = ProgressGuard::install(&mut managed.conn)?;
+    let res = guard
+        .conn
+        .execute(sql, [])
+        .map(|_| ())
+        .map_err(|e| format!("SQLite transaction error ({sql}): {e}"));
+    drop(guard);
+    managed.sync_autocommit();
+    res
+}
+
+unsafe fn cstr_to_str<'a>(
+    ptr: *const c_char,
+    name: &str,
+    max_bytes: usize,
+) -> Result<&'a str, String> {
     if ptr.is_null() {
         return Err(format!("{name} pointer is null"));
     }
-    unsafe { CStr::from_ptr(ptr) }
-        .to_str()
-        .map_err(|e| format!("{name} is not valid UTF-8: {e}"))
+    let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();
+    if bytes.len() > max_bytes {
+        return Err(format!("{name} exceeds maximum length ({max_bytes} bytes)"));
+    }
+    std::str::from_utf8(bytes).map_err(|e| format!("{name} is not valid UTF-8: {e}"))
 }
 
 fn json_to_cstring(json: String) -> CString {
@@ -305,8 +585,8 @@ unsafe fn statement<T: Serialize>(
     params_json: *const c_char,
     run: impl FnOnce(&str, &str) -> Result<T, String>,
 ) -> Result<String, String> {
-    let sql = unsafe { cstr_to_str(sql, "sql") }?;
-    let params = unsafe { cstr_to_str(params_json, "params_json") }?;
+    let sql = unsafe { cstr_to_str(sql, "sql", MAX_INPUT_BYTES) }?;
+    let params = unsafe { cstr_to_str(params_json, "params_json", MAX_INPUT_BYTES) }?;
     run(sql, params).map(|response| serialize_json(&response))
 }
 
@@ -317,7 +597,7 @@ unsafe fn statement<T: Serialize>(
 /// thread-local buffer and stays valid until the next TLS-envelope call on the same thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_sqlite_open(path: *const c_char) -> *const c_char {
-    let result = unsafe { cstr_to_str(path, "path") }.and_then(open_inner);
+    let result = unsafe { cstr_to_str(path, "path", MAX_PATH_BYTES) }.and_then(open_inner);
     match result {
         Ok(handle) => store_tls_json(serialize_json(&OpenResponse {
             ok: true,
@@ -405,6 +685,68 @@ pub unsafe extern "C" fn tky_sqlite_commit(handle: i64) -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_sqlite_rollback(handle: i64) -> *const c_char {
     finish_unit_tls(tx_exec_inner(handle, "ROLLBACK"))
+}
+
+/// Return the fiber ID owning the active transaction on `handle`, or `0` if none.
+#[unsafe(no_mangle)]
+pub extern "C" fn tky_sqlite_tx_owner(handle: i64) -> i64 {
+    tx_owner_inner(handle)
+}
+
+/// Execute a non-query SQL statement scoped to `fiber_id` (TLS-envelope API).
+///
+/// # Safety
+/// `sql` and `params_json` must be null or valid NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_sqlite_exec_fiber(
+    handle: i64,
+    fiber_id: i64,
+    sql: *const c_char,
+    params_json: *const c_char,
+) -> *const c_char {
+    let result = unsafe {
+        statement(sql, params_json, |sql, params| {
+            exec_inner_for(handle, fiber_id, sql, params)
+        })
+    };
+    store_tls_json(result.unwrap_or_else(|msg| error_json(&msg)))
+}
+
+/// Execute a query SQL statement scoped to `fiber_id` (TLS-envelope API).
+///
+/// # Safety
+/// `sql` and `params_json` must be null or valid NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_sqlite_query_fiber(
+    handle: i64,
+    fiber_id: i64,
+    sql: *const c_char,
+    params_json: *const c_char,
+) -> *const c_char {
+    let result = unsafe {
+        statement(sql, params_json, |sql, params| {
+            query_inner_for(handle, fiber_id, sql, params)
+        })
+    };
+    store_tls_json(result.unwrap_or_else(|msg| error_json(&msg)))
+}
+
+/// Begin an exclusive `BEGIN IMMEDIATE` transaction owned by `fiber_id`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tky_sqlite_begin_immediate_fiber(handle: i64, fiber_id: i64) -> *const c_char {
+    finish_unit_tls(tx_begin_fiber_inner(handle, fiber_id))
+}
+
+/// Commit the active transaction owned by `fiber_id`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tky_sqlite_commit_fiber(handle: i64, fiber_id: i64) -> *const c_char {
+    finish_unit_tls(tx_end_fiber_inner(handle, fiber_id, "COMMIT"))
+}
+
+/// Roll back the active transaction owned by `fiber_id`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tky_sqlite_rollback_fiber(handle: i64, fiber_id: i64) -> *const c_char {
+    finish_unit_tls(tx_end_fiber_inner(handle, fiber_id, "ROLLBACK"))
 }
 
 #[cfg(test)]
@@ -792,5 +1134,88 @@ mod tests {
     #[test]
     fn json_to_cstring_escapes_embedded_nuls() {
         assert_eq!(json_to_cstring("x\0y".into()).to_bytes(), br"x\u0000y");
+    }
+
+    #[test]
+    fn enforces_open_authorizer_limits_and_progress_bounds() -> Result<(), String> {
+        assert!(open_inner("").is_err());
+        assert!(open_inner("   ").is_err());
+        assert!(open_inner("/nonexistent_dir_tky/file:escape?mode=memory").is_err());
+
+        let handle = open_inner(":memory:")?;
+        let target = std::env::temp_dir().join(format!(
+            "tky_sqlite_blocked_escape_{}_{}.sqlite3",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&target);
+        let target_str = target.to_str().ok_or("non-utf8 temp path")?;
+
+        let attach_sql = format!("ATTACH DATABASE '{target_str}' AS ext");
+        assert!(exec_inner(handle.id(), &attach_sql, "[]").is_err());
+        assert!(!target.exists());
+
+        let vacuum_sql = format!("VACUUM INTO '{target_str}'");
+        assert!(exec_inner(handle.id(), &vacuum_sql, "[]").is_err());
+        assert!(!target.exists());
+
+        assert!(exec_inner(handle.id(), "PRAGMA writable_schema = ON", "[]").is_err());
+
+        let loop_sql = "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt) SELECT count(*) FROM cnt";
+        assert!(query_inner(handle.id(), loop_sql, "[]").is_err());
+
+        assert!(query_inner(handle.id(), "SELECT zeroblob(33554432)", "[]").is_err());
+        assert!(query_inner(handle.id(), "SELECT zeroblob(10000000)", "[]").is_err());
+
+        let too_many_rows = format!(
+            "WITH RECURSIVE r(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM r WHERE x < {}) SELECT x FROM r",
+            MAX_QUERY_ROWS + 2
+        );
+        let row_err = query_inner(handle.id(), &too_many_rows, "[]")
+            .err()
+            .ok_or("expected row cap error")?;
+        assert!(row_err.contains("row count"), "got {row_err}");
+
+        let overlong_path = cstr(&"a".repeat(MAX_PATH_BYTES + 1))?;
+        let overlong_resp = parse_tls_ptr(unsafe { tky_sqlite_open(overlong_path.as_ptr()) })?;
+        assert_eq!(overlong_resp["ok"], json!(false));
+
+        close_inner(handle.id())?;
+        Ok(())
+    }
+
+    #[test]
+    fn fiber_transaction_ownership_blocks_cross_fiber_interleaving() -> Result<(), String> {
+        let h = open_inner(":memory:")?;
+        exec_inner_for(h.id(), 10, "CREATE TABLE t (v INT)", "[]")?;
+        assert_eq!(tx_owner_inner(h.id()), 0);
+        tx_begin_fiber_inner(h.id(), 10)?;
+        assert_eq!(tx_owner_inner(h.id()), 10);
+
+        // Other fiber and legacy ownerless calls must be rejected while fiber 10 owns the tx.
+        assert!(exec_inner_for(h.id(), 20, "INSERT INTO t VALUES (2)", "[]").is_err());
+        assert!(query_inner_for(h.id(), 20, "SELECT v FROM t", "[]").is_err());
+        assert!(exec_inner(h.id(), "INSERT INTO t VALUES (3)", "[]").is_err());
+        assert!(tx_begin_fiber_inner(h.id(), 20).is_err());
+        assert!(tx_end_fiber_inner(h.id(), 20, "COMMIT").is_err());
+        assert!(tx_end_fiber_inner(h.id(), 20, "ROLLBACK").is_err());
+        assert!(tx_begin_fiber_inner(h.id(), 10).is_err());
+
+        // Owning fiber can execute and commit, releasing ownership.
+        exec_inner_for(h.id(), 10, "INSERT INTO t VALUES (1)", "[]")?;
+        tx_end_fiber_inner(h.id(), 10, "COMMIT")?;
+        assert_eq!(tx_owner_inner(h.id()), 0);
+
+        // Another fiber can now transact and roll back cleanly.
+        tx_begin_fiber_inner(h.id(), 20)?;
+        assert_eq!(tx_owner_inner(h.id()), 20);
+        exec_inner_for(h.id(), 20, "INSERT INTO t VALUES (2)", "[]")?;
+        tx_end_fiber_inner(h.id(), 20, "ROLLBACK")?;
+        assert_eq!(tx_owner_inner(h.id()), 0);
+
+        let q = query_inner_for(h.id(), 20, "SELECT count(*) AS c FROM t", "[]")?;
+        assert_eq!(serde_json::to_value(q).unwrap()["rows"][0][0]["v"], json!(1));
+        close_inner(h.id())?;
+        Ok(())
     }
 }

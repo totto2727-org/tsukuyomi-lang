@@ -82,7 +82,7 @@ fn parseIntChecked(bytes: []const u8) ?i64 {
 
 fn appendSplitPart(elems: *?[*]TkyVal, count: *usize, cap: *usize, part: TkyVal) void {
     if (count.* == cap.*) {
-        if (cap.* > std.math.maxInt(usize) / 2) rc.tky_oom_abort("tky_str_split_array");
+        if (@as(u64, cap.*) > abi.MAX_CONTAINER_LEN / 2 or cap.* > std.math.maxInt(usize) / 2) rc.tky_oom_abort("tky_str_split_array");
         cap.* *= 2;
         elems.* = @ptrCast(@alignCast(rc.xreallocArray(elems.*, cap.*, @sizeOf(TkyVal), "tky_str_split_array")));
     }
@@ -203,7 +203,7 @@ pub export fn tky_int_wrapping_shr(a: TkyVal, shift: i64, mode: i64) callconv(.c
 // ============================================================================
 
 pub export fn tky_str_new(data: ?[*]const u8, len: usize) callconv(.c) TkyVal {
-    if (len > std.math.maxInt(usize) - @sizeOf(TkyString) - 1) {
+    if (@as(u64, len) > abi.MAX_CONTAINER_LEN or len > std.math.maxInt(usize) - @sizeOf(TkyString) - 1) {
         rc.tky_oom_abort("tky_str_new");
     }
     const hdr = rc.allocObjUninit(@sizeOf(TkyString) + len + 1, abi.TKY_OBJ_STRING, 0, null);
@@ -230,6 +230,20 @@ pub export fn tky_str_cstr(v: TkyVal) callconv(.c) [*:0]const u8 {
     return "";
 }
 
+pub export fn tky_str_cstr_nonul(v: TkyVal) callconv(.c) [*:0]const u8 {
+    if (abi.tkyValAsString(v) == null) return "";
+    return strAsCstrNoNul(v) orelse {
+        rc.stderrWrite("tky_rt: foreign C string argument contains embedded NUL byte\n");
+        sys.abort();
+    };
+}
+
+pub fn strAsCstrNoNul(v: TkyVal) ?[*:0]const u8 {
+    const s = abi.tkyValAsString(v) orelse return null;
+    if (std.mem.indexOfScalar(u8, s.slice(), 0) != null) return null;
+    return @ptrCast(s.dataConstPtr());
+}
+
 pub export fn tky_str_len(v: TkyVal) callconv(.c) usize {
     if (abi.tkyValAsString(v)) |s| return s.len;
     return 0;
@@ -240,7 +254,7 @@ pub export fn tky_str_concat(a: TkyVal, b: TkyVal) callconv(.c) TkyVal {
     const sb = strSliceOf(b);
     if (sa.len > std.math.maxInt(usize) - sb.len) rc.tky_oom_abort("tky_str_concat");
     const total = sa.len + sb.len;
-    if (total > std.math.maxInt(usize) - @sizeOf(TkyString) - 1) rc.tky_oom_abort("tky_str_concat");
+    if (@as(u64, total) > abi.MAX_CONTAINER_LEN or total > std.math.maxInt(usize) - @sizeOf(TkyString) - 1) rc.tky_oom_abort("tky_str_concat");
     const hdr = rc.allocObjUninit(@sizeOf(TkyString) + total + 1, abi.TKY_OBJ_STRING, 0, null);
     const out: *TkyString = @ptrCast(@alignCast(hdr));
     out.len = total;
@@ -443,19 +457,40 @@ fn floatToJsonString(comptime T: type, x: T) TkyVal {
     }
 }
 
-fn floatParseChecked(comptime T: type, data: [*]const u8, len: usize) ?T {
-    const bytes = data[0..len];
-    if (len > 0 and std.mem.indexOfScalar(u8, bytes, 0) != null) return null;
+fn isExplicitInfLiteral(s: []const u8) bool {
+    var i: usize = 0;
+    if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+    const rest = s[i..];
+    return std.ascii.eqlIgnoreCase(rest, "inf") or std.ascii.eqlIgnoreCase(rest, "infinity");
+}
+
+pub fn floatParseWasmChecked(comptime T: type, bytes: []const u8) ?T {
+    if (bytes.len > 0 and std.mem.indexOfScalar(u8, bytes, 0) != null) return null;
     var start: usize = 0;
-    while (start < len and isAsciiWs(bytes[start])) : (start += 1) {}
-    var end: usize = len;
+    while (start < bytes.len and isAsciiWs(bytes[start])) : (start += 1) {}
+    var end: usize = bytes.len;
     while (end > start and isAsciiWs(bytes[end - 1])) : (end -= 1) {}
     if (start == end) return null;
-    if (bytes[start] == 0x0b or bytes[start] == 0x0c) return null;
+    const trimmed = bytes[start..end];
+    if (trimmed[0] == 0x0b or trimmed[0] == 0x0c) return null;
+    if (std.mem.indexOfScalar(u8, trimmed, '_') != null) return null;
+    const v = std.fmt.parseFloat(T, trimmed) catch return null;
+    if (std.math.isInf(v) and !isExplicitInfLiteral(trimmed)) return null;
+    return v;
+}
 
+fn floatParseChecked(comptime T: type, data: [*]const u8, len: usize) ?T {
+    const bytes = data[0..len];
     if (comptime is_wasm) {
-        return std.fmt.parseFloat(T, bytes[start..end]) catch null;
+        return floatParseWasmChecked(T, bytes);
     } else {
+        if (len > 0 and std.mem.indexOfScalar(u8, bytes, 0) != null) return null;
+        var start: usize = 0;
+        while (start < len and isAsciiWs(bytes[start])) : (start += 1) {}
+        var end: usize = len;
+        while (end > start and isAsciiWs(bytes[end - 1])) : (end -= 1) {}
+        if (start == end) return null;
+        if (bytes[start] == 0x0b or bytes[start] == 0x0c) return null;
         const start_ptr: [*:0]const u8 = @ptrCast(data + start);
         const expected_end: [*:0]const u8 = @ptrCast(data + end);
         std.c._errno().* = 0;
@@ -531,4 +566,34 @@ pub export fn tky_f32_unsafe_parse(s: TkyVal) callconv(.c) f32 {
     const str = abi.tkyValAsString(s) orelse rc.tky_parse_trap("F32", "", 0);
     return floatParseChecked(f32, str.dataConstPtr(), str.len) orelse
         rc.tky_parse_trap("F32", @ptrCast(str.dataConstPtr()), str.len);
+}
+
+test "floatParseWasmChecked and strAsCstrNoNul enforce strict boundaries" {
+    const base = rc.tky_live_allocations();
+    try std.testing.expect(floatParseWasmChecked(f64, "1_000.0") == null);
+    try std.testing.expect(floatParseWasmChecked(f64, "1e400") == null);
+    try std.testing.expect(floatParseWasmChecked(f32, "1e40") == null);
+    try std.testing.expect(floatParseWasmChecked(f64, "\x0b1.0") == null);
+    try std.testing.expect(floatParseWasmChecked(f64, "\x0c1.0") == null);
+    try std.testing.expect(floatParseWasmChecked(f64, "1.0\x002.0") == null);
+    try std.testing.expect(std.math.isInf(floatParseWasmChecked(f64, "inf").?));
+    try std.testing.expect(std.math.isInf(floatParseWasmChecked(f64, "-Infinity").?));
+    try std.testing.expect(std.math.isInf(floatParseWasmChecked(f32, " +INF ").?));
+    try std.testing.expectEqual(@as(f64, 3.5), floatParseWasmChecked(f64, " 3.5 ").?);
+
+    const clean = tky_str_new("abc", 3);
+    try std.testing.expect(strAsCstrNoNul(clean) != null);
+    try std.testing.expectEqual(@as(u8, 'a'), tky_str_cstr_nonul(clean)[0]);
+    try std.testing.expectEqual(@as(u8, 0), tky_str_cstr_nonul(abi.tkyUnit())[0]);
+    rc.release(clean);
+
+    const nul_raw = "a\x00b";
+    const with_nul = tky_str_new(nul_raw.ptr, nul_raw.len);
+    try std.testing.expect(strAsCstrNoNul(with_nul) == null);
+    // Keep tky_str_cstr ABI compatible for callers reading exact slice length.
+    try std.testing.expectEqual(@as(u8, 'a'), tky_str_cstr(with_nul)[0]);
+    try std.testing.expectEqual(@as(usize, 3), tky_str_len(with_nul));
+    rc.release(with_nul);
+
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
 }

@@ -48,6 +48,7 @@ pub const TkyObjKind = enum(u32) {
     mut_set = 24,
     mut_buf = 25,
     simd = 26,
+    atomic_int_array = 27,
 };
 
 pub const TkySimdElem = enum(u8) {
@@ -74,6 +75,7 @@ pub const SHARED_IMMORTAL: u8 = 2;
 pub const ADT_UNIT_SINGLETON_COUNT: u32 = 64;
 
 pub const MAX_CAPS: usize = 256;
+pub const MAX_CONTAINER_LEN: u64 = 100_000_000_000;
 pub const REDUCTION_BUDGET: i32 = 2048;
 pub const FUEL_BUDGET: i32 = 4096;
 pub const SINGLE_FIBER_FUEL_BUDGET: i32 = 1048576;
@@ -114,6 +116,7 @@ pub const TKY_OBJ_MUT_MAP: u32 = @intFromEnum(TkyObjKind.mut_map);
 pub const TKY_OBJ_MUT_SET: u32 = @intFromEnum(TkyObjKind.mut_set);
 pub const TKY_OBJ_MUT_BUF: u32 = @intFromEnum(TkyObjKind.mut_buf);
 pub const TKY_OBJ_SIMD: u32 = @intFromEnum(TkyObjKind.simd);
+pub const TKY_OBJ_ATOMIC_INT_ARRAY: u32 = @intFromEnum(TkyObjKind.atomic_int_array);
 
 pub const TKY_ARRAY_LAYOUT_VAL: u32 = 0;
 pub const TKY_ARRAY_LAYOUT_I64: u32 = 1;
@@ -408,6 +411,12 @@ pub const TkyRef = extern struct {
     val: i64 = 0,
 };
 
+pub const TkyAtomicIntArray = extern struct {
+    hdr: TkyObjHeader = .{},
+    len: i64 = 0,
+    data: ?[*]u64 = null,
+};
+
 const is_wasm32 = @sizeOf(usize) == 4;
 
 comptime {
@@ -489,6 +498,9 @@ comptime {
     std.debug.assert(@offsetOf(TkyLayer, "count") == 24);
     std.debug.assert(@sizeOf(TkyLayer) == 32);
     std.debug.assert(@sizeOf(TkyRef) == 32);
+    std.debug.assert(@offsetOf(TkyAtomicIntArray, "len") == 24);
+    std.debug.assert(@offsetOf(TkyAtomicIntArray, "data") == 32);
+    std.debug.assert(@sizeOf(TkyAtomicIntArray) == 40);
 
     // TkyAosDesc (pointer-only / void / i32 callbacks for Zig/C/Wasm32 ABI parity)
     std.debug.assert(@offsetOf(TkyAosDesc, "layout_hash") == 0);

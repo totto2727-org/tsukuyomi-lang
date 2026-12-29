@@ -8,7 +8,7 @@
 use std::alloc::{Layout, alloc as rust_alloc, dealloc as rust_dealloc};
 
 use tky_offscreen_core::{
-    ErrorKind, ImageFormatKind, OffscreenError, OutputFormat, RgbaImage, canvas, codec,
+    Dimensions, ErrorKind, ImageFormatKind, OffscreenError, OutputFormat, RgbaImage, canvas, codec,
     envelope::unpack_fonts_table, format_rgba_output, svg,
 };
 
@@ -53,18 +53,18 @@ unsafe fn dealloc_bytes(ptr: *mut u8, len: usize) {
     }
 }
 
-fn into_owned_raw(mut data: Vec<u8>) -> (u32, u32) {
+fn into_owned_raw(mut data: Vec<u8>) -> Result<(u32, u32), ()> {
     if data.is_empty() {
-        return (0, 0);
+        return Ok((0, 0));
     }
     let len = data.len();
     let ptr = alloc_bytes(len);
     if ptr.is_null() {
-        return (0, 0);
+        return Err(());
     }
     unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr, len) };
     data.clear();
-    (ptr as usize as u32, len as u32)
+    Ok((ptr as usize as u32, len as u32))
 }
 
 unsafe fn write_hdr(out_hdr_ptr: u32, status: u32, out_ptr: u32, out_len: u32, w: u32, h: u32) {
@@ -82,15 +82,20 @@ unsafe fn write_hdr(out_hdr_ptr: u32, status: u32, out_ptr: u32, out_len: u32, w
 }
 
 unsafe fn write_result(out_hdr_ptr: u32, res: Result<(u32, u32, Vec<u8>), OffscreenError>) {
+    if out_hdr_ptr == 0 {
+        return;
+    }
     match res {
-        Ok((w, h, bytes)) => {
-            let (p, n) = into_owned_raw(bytes);
-            unsafe { write_hdr(out_hdr_ptr, STATUS_OK, p, n, w, h) };
-        }
+        Ok((w, h, bytes)) => match into_owned_raw(bytes) {
+            Ok((p, n)) => unsafe { write_hdr(out_hdr_ptr, STATUS_OK, p, n, w, h) },
+            Err(()) => unsafe { write_hdr(out_hdr_ptr, STATUS_INTERNAL_ERROR, 0, 0, 0, 0) },
+        },
         Err(err) => {
             let st = status_for_error(&err);
-            let (p, n) = into_owned_raw(err.message().as_bytes().to_vec());
-            unsafe { write_hdr(out_hdr_ptr, st, p, n, 0, 0) };
+            match into_owned_raw(err.message().as_bytes().to_vec()) {
+                Ok((p, n)) => unsafe { write_hdr(out_hdr_ptr, st, p, n, 0, 0) },
+                Err(()) => unsafe { write_hdr(out_hdr_ptr, STATUS_INTERNAL_ERROR, 0, 0, 0, 0) },
+            }
         }
     }
 }
@@ -207,6 +212,58 @@ pub unsafe extern "C" fn decode_image(in_ptr: u32, in_len: u32, out_hdr_ptr: u32
     unsafe { write_result(out_hdr_ptr, res) };
 }
 
+fn rgba_from_checked_slice(
+    width: u32,
+    height: u32,
+    input: &[u8],
+) -> Result<RgbaImage, OffscreenError> {
+    let dims = Dimensions::new(width, height)?;
+    let expected = dims.byte_len()?;
+    if input.len() != expected {
+        return Err(OffscreenError::new(
+            ErrorKind::InvalidBufferLength,
+            "RGBA pixel buffer length does not match width * height * 4",
+        ));
+    }
+    RgbaImage::new(width, height, input.to_vec())
+}
+
+fn encode_image_impl(
+    input: &[u8],
+    width: u32,
+    height: u32,
+    src_fmt: OutputFormat,
+    dst_fmt: OutputFormat,
+) -> Result<(u32, u32, Vec<u8>), OffscreenError> {
+    let img = match src_fmt {
+        OutputFormat::Rgba8 => rgba_from_checked_slice(width, height, input)?,
+        OutputFormat::Png => codec::decode(input)?,
+    };
+    let (out_w, out_h) = (img.width(), img.height());
+    let out = match dst_fmt {
+        OutputFormat::Rgba8 => img.into_parts().2,
+        OutputFormat::Png => codec::encode(&img, ImageFormatKind::Png)?,
+    };
+    Ok((out_w, out_h, out))
+}
+
+fn resize_image_impl(
+    input: &[u8],
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+    fmt: OutputFormat,
+) -> Result<(u32, u32, Vec<u8>), OffscreenError> {
+    let src = match fmt {
+        OutputFormat::Rgba8 => rgba_from_checked_slice(src_width, src_height, input)?,
+        OutputFormat::Png => codec::decode(input)?,
+    };
+    let resized = codec::resize_rgba(&src, dst_width, dst_height)?;
+    let out = format_rgba_output(&resized, fmt)?;
+    Ok((resized.width(), resized.height(), out))
+}
+
 /// # Safety
 /// Input range must be valid in linear memory; `out_hdr_ptr` must be writable for 20 bytes.
 #[unsafe(no_mangle)]
@@ -221,20 +278,29 @@ pub unsafe extern "C" fn encode_image(
     let res = (|| -> Result<(u32, u32, Vec<u8>), OffscreenError> {
         let fmt = OutputFormat::from_code(format_code)?;
         let input = unsafe { read_bytes(in_ptr, in_len)? };
-        let expected_rgba = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4);
-        let img = if input.starts_with(b"\x89PNG\r\n\x1a\n") && input.len() != expected_rgba {
-            codec::decode(input)?
-        } else {
-            RgbaImage::new(width, height, input.to_vec())?
-        };
-        let (out_w, out_h) = (img.width(), img.height());
-        let out = match fmt {
-            OutputFormat::Rgba8 => img.into_parts().2,
-            OutputFormat::Png => codec::encode(&img, ImageFormatKind::Png)?,
-        };
-        Ok((out_w, out_h, out))
+        encode_image_impl(input, width, height, OutputFormat::Rgba8, fmt)
+    })();
+    unsafe { write_result(out_hdr_ptr, res) };
+}
+
+/// # Safety
+/// Input range must be valid in linear memory; `out_hdr_ptr` must be writable for 20 bytes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn encode_image_with_src_format(
+    in_ptr: u32,
+    in_len: u32,
+    width: u32,
+    height: u32,
+    src_format_code: u32,
+    format_code: u32,
+    out_hdr_ptr: u32,
+) {
+    let res = (|| -> Result<(u32, u32, Vec<u8>), OffscreenError> {
+        let src_fmt = OutputFormat::from_code(src_format_code)?;
+        let dst_fmt = OutputFormat::from_code(format_code)?;
+        let input = unsafe { read_bytes(in_ptr, in_len)? };
+        encode_image_impl(input, width, height, src_fmt, dst_fmt)
     })();
     unsafe { write_result(out_hdr_ptr, res) };
 }
@@ -256,14 +322,7 @@ pub unsafe extern "C" fn resize_image(
     let res = (|| -> Result<(u32, u32, Vec<u8>), OffscreenError> {
         let fmt = OutputFormat::from_code(format_code)?;
         let input = unsafe { read_bytes(in_ptr, in_len)? };
-        let src = if input.starts_with(b"\x89PNG\r\n\x1a\n") {
-            codec::decode(input)?
-        } else {
-            RgbaImage::new(src_width, src_height, input.to_vec())?
-        };
-        let resized = codec::resize_rgba(&src, dst_width, dst_height)?;
-        let out = format_rgba_output(&resized, fmt)?;
-        Ok((resized.width(), resized.height(), out))
+        resize_image_impl(input, src_width, src_height, dst_width, dst_height, fmt)
     })();
     unsafe { write_result(out_hdr_ptr, res) };
 }
@@ -363,6 +422,32 @@ pub unsafe extern "C" fn tky_offscreen_encode_image(
 }
 
 /// # Safety
+/// Same safety contract as [`encode_image_with_src_format`].
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tky_offscreen_encode_image_with_src_format(
+    in_ptr: u32,
+    in_len: u32,
+    width: u32,
+    height: u32,
+    src_format_code: u32,
+    format_code: u32,
+    out_hdr_ptr: u32,
+) {
+    unsafe {
+        encode_image_with_src_format(
+            in_ptr,
+            in_len,
+            width,
+            height,
+            src_format_code,
+            format_code,
+            out_hdr_ptr,
+        );
+    }
+}
+
+/// # Safety
 /// Same safety contract as [`resize_image`].
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -387,5 +472,31 @@ pub unsafe extern "C" fn tky_offscreen_resize_image(
             format_code,
             out_hdr_ptr,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_and_encode_reject_mismatched_png_magic_for_rgba() {
+        let png_magic_8 = b"\x89PNG\r\n\x1a\n";
+        let err = resize_image_impl(png_magic_8, 1, 1, 1, 1, OutputFormat::Rgba8)
+            .expect_err("must not sniff PNG magic when format is Rgba8");
+        assert_eq!(err.kind(), ErrorKind::InvalidBufferLength);
+
+        let err2 = encode_image_impl(png_magic_8, 1, 1, OutputFormat::Rgba8, OutputFormat::Png)
+            .expect_err("must not sniff PNG magic when src_fmt is Rgba8");
+        assert_eq!(err2.kind(), ErrorKind::InvalidBufferLength);
+
+        let err3 = rgba_from_checked_slice(0, 1, &[])
+            .expect_err("must reject invalid dims before allocation");
+        assert_eq!(err3.kind(), ErrorKind::InvalidDimensions);
+    }
+
+    #[test]
+    fn write_result_zero_header_is_noop() {
+        unsafe { write_result(0, Ok((1, 1, vec![1, 2, 3, 4]))) };
     }
 }

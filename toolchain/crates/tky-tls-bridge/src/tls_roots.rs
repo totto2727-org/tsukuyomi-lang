@@ -3,8 +3,9 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::aws_lc_rs::default_provider;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
 use crate::security::{BridgeError, ErrorKind};
@@ -15,6 +16,8 @@ pub struct TlsClientOptions {
     pub ssl_cert_file: Option<String>,
     pub ssl_cert_dir: Option<String>,
     pub allow_http2: bool,
+    pub crl_pems: Vec<String>,
+    pub crl_only_end_entity: bool,
 }
 
 static DEFAULT_ROOTS: OnceLock<RootCertStore> = OnceLock::new();
@@ -100,13 +103,25 @@ fn add_certs(
     Ok(())
 }
 
+fn parse_pem_crls_bytes(
+    bytes: &[u8],
+    label: &str,
+) -> Result<Vec<CertificateRevocationListDer<'static>>, BridgeError> {
+    let mut reader = BufReader::new(bytes);
+    rustls_pemfile::crls(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| tls_err(format!("failed parsing PEM CRL from {label}: {e}")))
+}
+
 fn default_root_store() -> &'static RootCertStore {
     DEFAULT_ROOTS.get_or_init(|| {
         let mut store = RootCertStore::empty();
         for cert in rustls_native_certs::load_native_certs().certs {
             let _ = store.add(cert);
         }
-        store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if store.is_empty() {
+            store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
         store
     })
 }
@@ -122,12 +137,20 @@ pub(crate) fn build_root_store(opts: &TlsClientOptions) -> Result<RootCertStore,
         return Ok(store);
     }
 
-    let env_file = std::env::var("SSL_CERT_FILE")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let env_dir = std::env::var("SSL_CERT_DIR").ok().filter(|s| !s.is_empty());
-    let file = non_empty_opt(&opts.ssl_cert_file).or(env_file.as_deref());
-    let dir = non_empty_opt(&opts.ssl_cert_dir).or(env_dir.as_deref());
+    let explicit_file = non_empty_opt(&opts.ssl_cert_file);
+    let explicit_dir = non_empty_opt(&opts.ssl_cert_dir);
+    let (env_file, env_dir) = if explicit_file.is_none() && explicit_dir.is_none() {
+        (
+            std::env::var("SSL_CERT_FILE")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            std::env::var("SSL_CERT_DIR").ok().filter(|s| !s.is_empty()),
+        )
+    } else {
+        (None, None)
+    };
+    let file = explicit_file.or(env_file.as_deref());
+    let dir = explicit_dir.or(env_dir.as_deref());
     if file.is_some() || dir.is_some() {
         let mut store = RootCertStore::empty();
         if let Some(p) = file {
@@ -171,11 +194,33 @@ pub(crate) fn build_client_config(
     opts: &TlsClientOptions,
     roots: RootCertStore,
 ) -> Result<ClientConfig, BridgeError> {
-    let mut cfg = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+    let provider = Arc::new(default_provider());
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .map_err(|e| tls_err(format!("TLS versions error: {e}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .map_err(|e| tls_err(format!("TLS versions error: {e}")))?;
+    let mut cfg = if opts.crl_pems.is_empty() {
+        builder.with_root_certificates(roots).with_no_client_auth()
+    } else {
+        let mut crls = Vec::new();
+        for (idx, pem) in opts.crl_pems.iter().enumerate() {
+            let parsed = parse_pem_crls_bytes(pem.as_bytes(), &format!("crl_pems[{idx}]"))?;
+            if parsed.is_empty() {
+                return Err(tls_err(format!(
+                    "crl_pems[{idx}] contained no valid CRL entries"
+                )));
+            }
+            crls.extend(parsed);
+        }
+        let mut verifier_builder =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider).with_crls(crls);
+        if opts.crl_only_end_entity {
+            verifier_builder = verifier_builder.only_check_end_entity_revocation();
+        }
+        let verifier = verifier_builder
+            .build()
+            .map_err(|e| tls_err(format!("failed building CRL server verifier: {e}")))?;
+        builder.with_webpki_verifier(verifier).with_no_client_auth()
+    };
     cfg.alpn_protocols = alpn_protocols(opts.allow_http2);
     Ok(cfg)
 }

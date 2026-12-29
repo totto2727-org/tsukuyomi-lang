@@ -21,37 +21,49 @@ const FreeNode = extern struct {
 };
 
 var g_buckets: [NUM_BUCKETS]?*FreeNode = @splat(null);
+var g_buckets_64: [NUM_BUCKETS]?*FreeNode = @splat(null);
 var g_large_free: ?*BlockHdr = null;
 var g_brk_cur: usize = 0;
 var g_brk_end: usize = 0;
 
+fn isValidAlign(align_req: usize) bool {
+    return align_req != 0 and (align_req & (align_req - 1)) == 0;
+}
+
 fn growPages(need_bytes: usize) bool {
-    const pages = (need_bytes + PAGE_BYTES - 1) / PAGE_BYTES;
+    const padded = std.math.add(usize, need_bytes, PAGE_BYTES - 1) catch return false;
+    const pages = padded / PAGE_BYTES;
     const prev = @wasmMemoryGrow(0, pages);
     if (prev < 0) return false;
-    const start: usize = @intCast(prev * @as(isize, PAGE_BYTES));
+    const grow_bytes = std.math.mul(usize, pages, PAGE_BYTES) catch return false;
+    const start = std.math.mul(usize, @as(usize, @intCast(prev)), PAGE_BYTES) catch return false;
+    const end = std.math.add(usize, start, grow_bytes) catch return false;
     if (g_brk_cur == g_brk_end or g_brk_cur == 0) {
         g_brk_cur = start;
-        g_brk_end = start + pages * PAGE_BYTES;
+        g_brk_end = end;
     } else if (start == g_brk_end) {
-        g_brk_end += pages * PAGE_BYTES;
+        g_brk_end = end;
     } else {
         g_brk_cur = start;
-        g_brk_end = start + pages * PAGE_BYTES;
+        g_brk_end = end;
     }
     return true;
 }
 
 fn brkAlloc(size: usize, align_req: usize) ?usize {
+    if (!isValidAlign(align_req)) return null;
     const mask = align_req - 1;
-    var aligned = (g_brk_cur + mask) & ~mask;
-    if (aligned + size > g_brk_end) {
-        const need = (size + align_req) + PAGE_BYTES;
+    var aligned = (std.math.add(usize, g_brk_cur, mask) catch return null) & ~mask;
+    var next_cur = std.math.add(usize, aligned, size) catch return null;
+    if (next_cur > g_brk_end) {
+        const s_plus_a = std.math.add(usize, size, align_req) catch return null;
+        const need = std.math.add(usize, s_plus_a, PAGE_BYTES) catch return null;
         if (!growPages(need)) return null;
-        aligned = (g_brk_cur + mask) & ~mask;
-        if (aligned + size > g_brk_end) return null;
+        aligned = (std.math.add(usize, g_brk_cur, mask) catch return null) & ~mask;
+        next_cur = std.math.add(usize, aligned, size) catch return null;
+        if (next_cur > g_brk_end) return null;
     }
-    g_brk_cur = aligned + size;
+    g_brk_cur = next_cur;
     return aligned;
 }
 
@@ -67,6 +79,7 @@ fn bucketCap(b: u32) usize {
 }
 
 pub fn wMallocAligned(size: usize, align_req: usize) ?*anyopaque {
+    if (!isValidAlign(align_req)) return null;
     const eff_size = if (size == 0) 1 else size;
     const eff_align: usize = if (align_req < 16) 16 else align_req;
     const hdr_size = @sizeOf(BlockHdr);
@@ -83,7 +96,7 @@ pub fn wMallocAligned(size: usize, align_req: usize) ?*anyopaque {
                 return @ptrFromInt(ret_addr);
             }
             const cap = bucketCap(b);
-            const total = hdr_size + cap;
+            const total = std.math.add(usize, hdr_size, cap) catch return null;
             const base = brkAlloc(total, 16) orelse return null;
             const hdr: *BlockHdr = @ptrFromInt(base);
             hdr.* = .{
@@ -94,27 +107,58 @@ pub fn wMallocAligned(size: usize, align_req: usize) ?*anyopaque {
             };
             return @ptrFromInt(base + hdr_size);
         }
+    } else if (eff_align == 64) {
+        const b = sizeToBucket(eff_size);
+        if (b < NUM_BUCKETS) {
+            const bid: u32 = @intCast(NUM_BUCKETS + b);
+            if (g_buckets_64[b]) |node| {
+                g_buckets_64[b] = node.next;
+                const ret_addr = @intFromPtr(node);
+                const hdr: *BlockHdr = @ptrFromInt(ret_addr - hdr_size);
+                hdr.usable_size = bucketCap(b);
+                hdr.bucket = bid;
+                return @ptrFromInt(ret_addr);
+            }
+            const cap = bucketCap(b);
+            const overhead = std.math.add(usize, hdr_size, 64) catch return null;
+            const total = std.math.add(usize, cap, overhead) catch return null;
+            const raw_base = brkAlloc(total, 16) orelse return null;
+            const ret_addr = (std.math.add(usize, raw_base + hdr_size, 63) catch return null) & ~@as(usize, 63);
+            const hdr: *BlockHdr = @ptrFromInt(ret_addr - hdr_size);
+            hdr.* = .{
+                .alloc_base = ret_addr,
+                .total_size = total,
+                .usable_size = cap,
+                .bucket = bid,
+            };
+            return @ptrFromInt(ret_addr);
+        }
     }
 
-    // Large or over-aligned (>16B, e.g. 64B SIMD slab) allocation: reuse matching free node or bump.
+    // Large or unusual over-aligned (>16B) allocation: bounded scan of g_large_free or bump.
     var prev_ptr: *?*BlockHdr = &g_large_free;
     var cur = g_large_free;
+    var scanned: usize = 0;
     while (cur) |node| {
+        scanned += 1;
+        if (scanned > 64) break;
         const ret_addr = node.alloc_base;
         const next_opt: ?*BlockHdr = if (node.total_size == 0) null else @ptrFromInt(node.total_size);
         if (node.usable_size >= eff_size and (ret_addr & (eff_align - 1)) == 0) {
             prev_ptr.* = next_opt;
             node.bucket = 0xFFFF_FFFF;
-            node.total_size = node.usable_size + hdr_size;
+            node.total_size = std.math.add(usize, node.usable_size, hdr_size) catch return null;
             return @ptrFromInt(ret_addr);
         }
         prev_ptr = @ptrCast(&node.total_size);
         cur = next_opt;
     }
 
-    const total = eff_size + hdr_size + eff_align;
+    const with_hdr = std.math.add(usize, eff_size, hdr_size) catch return null;
+    const total = std.math.add(usize, with_hdr, eff_align) catch return null;
     const raw_base = brkAlloc(total, 16) orelse return null;
-    const ret_addr = (raw_base + hdr_size + eff_align - 1) & ~(eff_align - 1);
+    const align_base = std.math.add(usize, raw_base, hdr_size) catch return null;
+    const ret_addr = (std.math.add(usize, align_base, eff_align - 1) catch return null) & ~(eff_align - 1);
     const hdr: *BlockHdr = @ptrFromInt(ret_addr - hdr_size);
     hdr.* = .{
         .alloc_base = ret_addr,
@@ -146,6 +190,11 @@ pub fn wFree(ptr_opt: ?*anyopaque) void {
         const node: *FreeNode = @ptrFromInt(ret_addr);
         node.next = g_buckets[hdr.bucket];
         g_buckets[hdr.bucket] = node;
+    } else if (hdr.bucket < NUM_BUCKETS * 2) {
+        const b = hdr.bucket - NUM_BUCKETS;
+        const node: *FreeNode = @ptrFromInt(ret_addr);
+        node.next = g_buckets_64[b];
+        g_buckets_64[b] = node;
     } else {
         // Store intrusive next pointer in total_size while in g_large_free.
         hdr.alloc_base = ret_addr;
@@ -172,6 +221,7 @@ pub fn wRealloc(ptr_opt: ?*anyopaque, new_size: usize) ?*anyopaque {
 }
 
 pub fn wPosixMemalign(memptr: *?*anyopaque, alignment: usize, size: usize) c_int {
+    if (alignment < @sizeOf(?*anyopaque) or !isValidAlign(alignment)) return 22; // EINVAL
     const ptr = wMallocAligned(size, alignment) orelse return 12; // ENOMEM
     memptr.* = ptr;
     return 0;
@@ -267,9 +317,16 @@ pub fn wStrlen(s: [*:0]const u8) usize {
     return i;
 }
 
-pub fn wStrtoll(s: [*:0]const u8) i64 {
+fn digitVal(c: u8) ?u32 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'z') return 10 + (c - 'a');
+    if (c >= 'A' and c <= 'Z') return 10 + (c - 'A');
+    return null;
+}
+
+fn wStrtollImpl(s: [*:0]const u8, endptr: ?*[*:0]u8, base_in: c_int) i64 {
     var i: usize = 0;
-    while (s[i] == ' ' or s[i] == '\t' or s[i] == '\n' or s[i] == '\r') : (i += 1) {}
+    while (s[i] == ' ' or s[i] == '\t' or s[i] == '\n' or s[i] == '\r' or s[i] == 0x0b or s[i] == 0x0c) : (i += 1) {}
     var neg = false;
     if (s[i] == '-') {
         neg = true;
@@ -277,11 +334,51 @@ pub fn wStrtoll(s: [*:0]const u8) i64 {
     } else if (s[i] == '+') {
         i += 1;
     }
-    var acc: u64 = 0;
-    while (s[i] >= '0' and s[i] <= '9') : (i += 1) {
-        acc = acc *% 10 +% (s[i] - '0');
+    var base: u32 = if (base_in == 0) 0 else if (base_in >= 2 and base_in <= 36) @intCast(base_in) else {
+        if (endptr) |ep| ep.* = @constCast(s);
+        return 0;
+    };
+    if ((base == 0 or base == 16) and s[i] == '0' and (s[i + 1] == 'x' or s[i + 1] == 'X')) {
+        if (digitVal(s[i + 2])) |d| {
+            if (d < 16) {
+                base = 16;
+                i += 2;
+            }
+        }
     }
-    return if (neg) -@as(i64, @bitCast(acc)) else @bitCast(acc);
+    if (base == 0) {
+        base = if (s[i] == '0') 8 else 10;
+    }
+    const max_pos: u64 = @intCast(std.math.maxInt(i64));
+    const max_neg: u64 = max_pos + 1;
+    const limit: u64 = if (neg) max_neg else max_pos;
+    var acc: u64 = 0;
+    var any = false;
+    var overflow = false;
+    const base_u64: u64 = base;
+    while (digitVal(s[i])) |d| : (i += 1) {
+        if (d >= base) break;
+        any = true;
+        if (!overflow) {
+            if (acc > (limit - d) / base_u64) {
+                overflow = true;
+            } else {
+                acc = acc * base_u64 + d;
+            }
+        }
+    }
+    if (endptr) |ep| ep.* = @constCast(if (any) s + i else s);
+    if (!any) return 0;
+    if (overflow) return if (neg) std.math.minInt(i64) else std.math.maxInt(i64);
+    if (neg) {
+        if (acc == max_neg) return std.math.minInt(i64);
+        return @bitCast(@as(u64, 0) -% acc);
+    }
+    return @intCast(acc);
+}
+
+pub fn wStrtoll(s: [*:0]const u8) i64 {
+    return wStrtollImpl(s, null, 10);
 }
 
 // Export C-named allocator and memory primitives required by LLVM/Zig lowered code.
@@ -509,8 +606,41 @@ pub export fn __modti3(out: *[2]u64, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64)
     out.* = abi.sdivmod128Limbs(a_lo, a_hi, b_lo, b_hi).r;
 }
 
-pub fn strtoll(s: [*:0]const u8, _: ?*[*:0]u8, _: c_int) c_longlong {
-    return @intCast(wStrtoll(s));
+pub fn strtoll(s: [*:0]const u8, endptr: ?*[*:0]u8, base: c_int) c_longlong {
+    return @intCast(wStrtollImpl(s, endptr, base));
+}
+
+fn qsortSwap(bytes: [*]u8, a: usize, b: usize, size: usize, tmp: [*]u8) void {
+    if (a == b) return;
+    @memcpy(tmp[0..size], bytes[a * size .. (a + 1) * size]);
+    @memcpy(bytes[a * size .. (a + 1) * size], bytes[b * size .. (b + 1) * size]);
+    @memcpy(bytes[b * size .. (b + 1) * size], tmp[0..size]);
+}
+
+fn qsortSiftDown(
+    bytes: [*]u8,
+    root_in: usize,
+    end: usize,
+    size: usize,
+    tmp: [*]u8,
+    compar: *const fn (*const anyopaque, *const anyopaque) callconv(.c) c_int,
+) void {
+    var root = root_in;
+    while (true) {
+        if (root > (end - 1) / 2) return;
+        const left = root * 2 + 1;
+        var swap = root;
+        if (compar(@ptrCast(bytes + swap * size), @ptrCast(bytes + left * size)) < 0) {
+            swap = left;
+        }
+        const right = left + 1;
+        if (right < end and compar(@ptrCast(bytes + swap * size), @ptrCast(bytes + right * size)) < 0) {
+            swap = right;
+        }
+        if (swap == root) return;
+        qsortSwap(bytes, root, swap, size, tmp);
+        root = swap;
+    }
 }
 
 pub fn qsort(
@@ -529,13 +659,16 @@ pub fn qsort(
         break :blk @ptrCast(p);
     };
     defer if (tmp_heap) |p| wFree(@ptrCast(p));
-    var i: usize = 1;
-    while (i < nmemb) : (i += 1) {
-        @memcpy(tmp[0..size], bytes[i * size .. (i + 1) * size]);
-        var j: usize = i;
-        while (j > 0 and compar(@ptrCast(bytes + (j - 1) * size), @ptrCast(tmp)) > 0) : (j -= 1) {
-            @memcpy(bytes[j * size .. (j + 1) * size], bytes[(j - 1) * size .. j * size]);
-        }
-        @memcpy(bytes[j * size .. (j + 1) * size], tmp[0..size]);
+    // Iterative heapsort: guaranteed O(n log n) worst case and O(1) auxiliary space.
+    var start: usize = nmemb / 2;
+    while (start > 0) {
+        start -= 1;
+        qsortSiftDown(bytes, start, nmemb, size, tmp, compar);
+    }
+    var end: usize = nmemb;
+    while (end > 1) {
+        end -= 1;
+        qsortSwap(bytes, 0, end, size, tmp);
+        qsortSiftDown(bytes, 0, end, size, tmp, compar);
     }
 }

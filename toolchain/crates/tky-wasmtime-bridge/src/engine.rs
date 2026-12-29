@@ -7,6 +7,7 @@ use wasmtime::{Config, Engine};
 use crate::plugin_sandbox::PluginHostState;
 
 pub const DEFAULT_PLUGIN_FUEL_LIMIT: u64 = 100_000_000;
+pub const PLUGIN_MAX_WASM_STACK_BYTES: usize = 512 * 1024;
 pub const MAX_CACHED_COMPONENTS: usize = 32;
 
 #[repr(u8)]
@@ -93,9 +94,9 @@ pub fn build_engine() -> Result<Engine, BridgeError> {
     config.wasm_bulk_memory(true);
     config.wasm_component_model(true);
     config.consume_fuel(true);
-    config.max_wasm_stack(16 * 1024 * 1024);
+    config.max_wasm_stack(PLUGIN_MAX_WASM_STACK_BYTES);
     // Wasmtime 51 checks `max_wasm_stack <= async_stack_size` even without the `async` feature.
-    config.async_stack_size(16 * 1024 * 1024);
+    config.async_stack_size(PLUGIN_MAX_WASM_STACK_BYTES);
     Engine::new(&config).map_err(|e| BridgeError::compile_error(format!("engine init failed: {e}")))
 }
 

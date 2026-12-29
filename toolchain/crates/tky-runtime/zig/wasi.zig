@@ -56,6 +56,7 @@ pub const OFLAGS_DIR: u16 = 1 << 1;
 pub const OFLAGS_TRUNC: u16 = 1 << 3;
 
 pub const FDFLAGS_APPEND: u16 = 1 << 0;
+pub const FDFLAGS_NONBLOCK: u16 = 1 << 2;
 
 pub const LOOKUPFLAGS_SYMLINK_FOLLOW: u32 = 1 << 0;
 
@@ -108,22 +109,29 @@ pub extern "wasi_snapshot_preview1" fn proc_exit(rval: u32) callconv(.c) noretur
 pub fn writeAll(fd: i32, bytes: []const u8) isize {
     var off: usize = 0;
     while (off < bytes.len) {
-        const ciov = Ciovec{ .buf = bytes.ptr + off, .buf_len = bytes.len - off };
+        const remaining = bytes.len - off;
+        const ciov = Ciovec{ .buf = bytes.ptr + off, .buf_len = remaining };
         var written: usize = 0;
         const err = fd_write(fd, @ptrCast(&ciov), 1, &written);
-        if (err != ERRNO_SUCCESS) return if (off == 0) -1 else @intCast(off);
-        if (written == 0) break;
+        if (err == ERRNO_INTR) continue;
+        if (err != ERRNO_SUCCESS) return -1;
+        if (written == 0 or written > remaining) return -1;
         off += written;
     }
     return @intCast(off);
 }
 
 pub fn readSome(fd: i32, buf: []u8) isize {
-    const iov = Iovec{ .buf = buf.ptr, .buf_len = buf.len };
-    var nread: usize = 0;
-    const err = fd_read(fd, @ptrCast(&iov), 1, &nread);
-    if (err != ERRNO_SUCCESS) return -1;
-    return @intCast(nread);
+    if (buf.len == 0) return 0;
+    while (true) {
+        const iov = Iovec{ .buf = buf.ptr, .buf_len = buf.len };
+        var nread: usize = 0;
+        const err = fd_read(fd, @ptrCast(&iov), 1, &nread);
+        if (err == ERRNO_INTR) continue;
+        if (err != ERRNO_SUCCESS) return -1;
+        if (nread > buf.len) return -1;
+        return @intCast(nread);
+    }
 }
 
 pub fn nowNs(clock_id: u32) u64 {

@@ -1,6 +1,17 @@
 //! Thin `wit-bindgen` WebAssembly Component wrapper over `tky-offscreen-core`.
 //! Strictly zero imports and zero duplicated rendering/codec logic.
 
+#[cfg(any(target_arch = "wasm32", test))]
+const MAX_FONTS: usize = 64;
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn validate_font_count(count: usize) -> Result<(), &'static str> {
+    if count > MAX_FONTS {
+        return Err("font count exceeds limit");
+    }
+    Ok(())
+}
+
 pub fn core_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
@@ -107,6 +118,10 @@ mod wit_export {
             height: u32,
             fonts: Vec<Vec<u8>>,
         ) -> Result<RgbaImage, ImageError> {
+            super::validate_font_count(fonts.len()).map_err(|msg| ImageError {
+                kind: ErrorKind::InvalidWire,
+                message: msg.to_string(),
+            })?;
             let refs: Vec<&[u8]> = fonts.iter().map(Vec::as_slice).collect();
             svg::render_svg_rgba(&svg_markup, width, height, &refs)
                 .map(from_domain_rgba)
@@ -119,6 +134,10 @@ mod wit_export {
             height: u32,
             fonts: Vec<Vec<u8>>,
         ) -> Result<Vec<u8>, ImageError> {
+            super::validate_font_count(fonts.len()).map_err(|msg| ImageError {
+                kind: ErrorKind::InvalidWire,
+                message: msg.to_string(),
+            })?;
             let refs: Vec<&[u8]> = fonts.iter().map(Vec::as_slice).collect();
             svg::render_svg_png(&svg_markup, width, height, &refs).map_err(map_error)
         }
@@ -150,4 +169,16 @@ mod wit_export {
     }
 
     export!(Component);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_font_count_enforces_max_fonts() {
+        assert!(validate_font_count(0).is_ok());
+        assert!(validate_font_count(MAX_FONTS).is_ok());
+        assert!(validate_font_count(MAX_FONTS + 1).is_err());
+    }
 }

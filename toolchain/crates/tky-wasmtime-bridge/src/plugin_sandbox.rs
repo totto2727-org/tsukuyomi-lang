@@ -21,6 +21,8 @@ const CORE_WASM_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x0
 const COMPONENT_WASM_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
 
 pub const MAX_PLUGIN_WASM_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_PLUGIN_HOSTCALL_FUEL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PLUGIN_COMPONENT_HANDLES: usize = 1_024;
 const INSTANTIATION_FUEL_LIMIT: u64 = 10_000_000;
 const LIVE_ALLOCS_FUEL_LIMIT: u64 = 1_000_000;
 const MAX_TYPE_DEPTH: usize = 64;
@@ -267,6 +269,8 @@ fn instantiate_session(
 ) -> Result<PluginSession, BridgeError> {
     let mut store = Store::new(engine, PluginHostState::new());
     store.limiter(|state| state);
+    store.set_hostcall_fuel(MAX_PLUGIN_HOSTCALL_FUEL_BYTES);
+    store.set_max_component_handles(MAX_PLUGIN_COMPONENT_HANDLES);
     store
         .set_fuel(INSTANTIATION_FUEL_LIMIT)
         .map_err(|e| BridgeError::runtime_trap(format!("set_fuel failed: {e}")))?;
@@ -346,6 +350,9 @@ pub fn eval_session(
         .store
         .set_fuel(session.fuel_limit)
         .map_err(|e| BridgeError::runtime_trap(format!("set_fuel failed: {e}")))?;
+    session
+        .store
+        .set_hostcall_fuel(MAX_PLUGIN_HOSTCALL_FUEL_BYTES);
     let input = CheckInput {
         file: file_str,
         source,

@@ -1,0 +1,601 @@
+const strEqBytes = shared_state.strEqBytes;
+const shared_state = @import("tests_runtime.zig");
+const c = shared_state.c;
+const string = @import("string.zig");
+const collections = @import("collections.zig");
+const buffer = @import("buffer.zig");
+const rc = @import("rc.zig");
+const abi = @import("abi.zig");
+const std = @import("std");
+
+test "byte slab rejects elem_size == 1 indexed reads" {
+    _ = c.pthread_mutex_lock(&shared_state.g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&shared_state.g_rt_test_mu);
+
+    const base = rc.tky_live_allocations();
+
+    const sb = buffer.tky_slab_alloc_bytes(16);
+    const opt = buffer.tky_slab_get_opt(sb, 0);
+    try std.testing.expectEqual(@as(u32, 0), rc.tky_box_tag(opt));
+
+    rc.release(opt);
+    rc.release(sb);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+test "buffer slice and search safely handle oversized i64 bounds" {
+    _ = c.pthread_mutex_lock(&shared_state.g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&shared_state.g_rt_test_mu);
+
+    const base = rc.tky_live_allocations();
+
+    const src = buffer.tky_mut_buf_new();
+    const dst = buffer.tky_mut_buf_new();
+    const text = string.tky_str_new("abcdef", 6);
+    buffer.tky_mut_buf_push_str(src, text);
+    buffer.tky_mut_buf_push_buf_slice(dst, src, 2, @as(i64, 1) << 33);
+    try std.testing.expectEqual(@as(i64, 4), buffer.tky_mut_buf_len(dst));
+    const out1 = buffer.tky_mut_buf_to_string(dst);
+    try std.testing.expect(strEqBytes(out1, "cdef"));
+    rc.release(out1);
+
+    buffer.tky_mut_buf_push_buf_slice(dst, src, 1, std.math.maxInt(i64));
+    const out2 = buffer.tky_mut_buf_to_string(dst);
+    try std.testing.expect(strEqBytes(out2, "cdefbcdef"));
+    rc.release(out2);
+
+    try std.testing.expectEqual(@as(i64, -1), buffer.tky_mut_buf_index_of_byte(src, 'a', @as(i64, 1) << 33));
+    try std.testing.expectEqual(@as(i64, 3), buffer.tky_mut_buf_index_of_byte(src, 'd', 0));
+
+    rc.release(text);
+    rc.release(dst);
+    rc.release(src);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+test "mul128Limbs matches wrapping u128 multiplication across edge cases" {
+    const cases = [_]struct { a: u128, b: u128 }{
+        .{ .a = 0, .b = 0 },
+        .{ .a = 1, .b = 1 },
+        .{ .a = 0xffff_ffff, .b = 0xffff_ffff },
+        .{ .a = 0x1_0000_0000, .b = 0x1_0000_0000 },
+        .{ .a = std.math.maxInt(u64), .b = std.math.maxInt(u64) },
+        .{ .a = std.math.maxInt(u128), .b = std.math.maxInt(u128) },
+        .{ .a = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, .b = 0xf0e1_d2c3_b4a5_9687_7869_5a4b_3c2d_1e0f },
+        .{ .a = (@as(u128, 0xffff_ffff_0000_0001) << 64) | 0xffff_ffff_ffff_ffff, .b = (@as(u128, 0x0000_0001_ffff_ffff) << 64) | 0x8000_0000_0000_0001 },
+    };
+    for (cases) |tc| {
+        const expected = tc.a *% tc.b;
+        const got = abi.mul128Limbs(@truncate(tc.a), @truncate(tc.a >> 64), @truncate(tc.b), @truncate(tc.b >> 64));
+        try std.testing.expectEqual(@as(u64, @truncate(expected)), got[0]);
+        try std.testing.expectEqual(@as(u64, @truncate(expected >> 64)), got[1]);
+    }
+}
+
+test "narrow packed arrays (1B/2B/4B/U64): constructors, sign/zero ext, COW, slice, concat, eq/cmp/hash, ensure_layout" {
+    const base = rc.tky_live_allocations();
+
+    // 1. All integer/bool layouts (1B/2B/4B/8B) via push, get, slice, concat, clone, eq, cmp, hash, pop, clear
+    const int_cases = [_]struct {
+        layout: u32,
+        elem_size: usize,
+        v0: i64,
+        v1: i64,
+        v2: i64,
+        exp_tag: u32,
+        exp0: i64,
+        exp1: i64,
+    }{
+        .{ .layout = abi.TKY_ARRAY_LAYOUT_I8, .elem_size = 1, .v0 = -128, .v1 = 127, .v2 = -1, .exp_tag = abi.TKY_TAG_INT, .exp0 = -128, .exp1 = 127 },
+        .{ .layout = abi.TKY_ARRAY_LAYOUT_U8, .elem_size = 1, .v0 = 0, .v1 = 255, .v2 = 42, .exp_tag = abi.TKY_TAG_UINT, .exp0 = 0, .exp1 = 255 },
+        .{ .layout = abi.TKY_ARRAY_LAYOUT_BOOL, .elem_size = 1, .v0 = 0, .v1 = 1, .v2 = 1, .exp_tag = abi.TKY_TAG_BOOL, .exp0 = 0, .exp1 = 1 },
+        .{ .layout = abi.TKY_ARRAY_LAYOUT_I16, .elem_size = 2, .v0 = -32768, .v1 = 32767, .v2 = -77, .exp_tag = abi.TKY_TAG_INT, .exp0 = -32768, .exp1 = 32767 },
+        .{ .layout = abi.TKY_ARRAY_LAYOUT_U16, .elem_size = 2, .v0 = 0, .v1 = 65535, .v2 = 1234, .exp_tag = abi.TKY_TAG_UINT, .exp0 = 0, .exp1 = 65535 },
+        .{ .layout = abi.TKY_ARRAY_LAYOUT_I32, .elem_size = 4, .v0 = -2147483648, .v1 = 2147483647, .v2 = -99999, .exp_tag = abi.TKY_TAG_INT, .exp0 = -2147483648, .exp1 = 2147483647 },
+        .{ .layout = abi.TKY_ARRAY_LAYOUT_U32, .elem_size = 4, .v0 = 0, .v1 = 4294967295, .v2 = 77777, .exp_tag = abi.TKY_TAG_UINT, .exp0 = 0, .exp1 = 4294967295 },
+        .{ .layout = abi.TKY_ARRAY_LAYOUT_U64, .elem_size = 8, .v0 = 0, .v1 = -1, .v2 = 999, .exp_tag = abi.TKY_TAG_UINT, .exp0 = 0, .exp1 = -1 },
+    };
+
+    for (int_cases) |tc| {
+        try std.testing.expectEqual(tc.elem_size, collections.vecElemSize(tc.layout));
+        var a = collections.tky_array_empty_layout(tc.layout);
+        try std.testing.expectEqual(tc.layout, a.payload.obj.?.tag);
+
+        const a1 = collections.tky_array_push_i64_layout(a, tc.v0, tc.layout);
+        rc.release(a);
+        a = a1;
+        const a2 = collections.tky_array_push_i64_layout(a, tc.v1, tc.layout);
+        rc.release(a);
+        a = a2;
+        const a3 = collections.tky_array_push_i64_layout(a, tc.v2, tc.layout);
+        rc.release(a);
+        a = a3;
+        try std.testing.expectEqual(tc.layout, a.payload.obj.?.tag);
+        try std.testing.expectEqual(@as(i64, 3), collections.tky_array_len(a));
+
+        const g0 = collections.tky_array_get(a, 0);
+        const g1 = collections.tky_array_get(a, 1);
+        try std.testing.expectEqual(tc.exp_tag, g0.tag);
+        try std.testing.expectEqual(tc.exp_tag, g1.tag);
+        if (tc.exp_tag == abi.TKY_TAG_BOOL) {
+            try std.testing.expectEqual(tc.exp0 != 0, g0.payload.b_val);
+            try std.testing.expectEqual(tc.exp1 != 0, g1.payload.b_val);
+        } else if (tc.exp_tag == abi.TKY_TAG_UINT) {
+            try std.testing.expectEqual(@as(u64, @bitCast(tc.exp0)), g0.payload.u64_val);
+            try std.testing.expectEqual(@as(u64, @bitCast(tc.exp1)), g1.payload.u64_val);
+        } else {
+            try std.testing.expectEqual(tc.exp0, g0.payload.i64_val);
+            try std.testing.expectEqual(tc.exp1, g1.payload.i64_val);
+        }
+
+        // Shared COW set keeps original unmodified
+        const keep = rc.retain(a);
+        const shared_set = collections.tky_array_unsafe_set_i64_layout(a, 0, tc.v2, tc.layout);
+        rc.release(keep);
+        try std.testing.expectEqual(tc.layout, shared_set.payload.obj.?.tag);
+        try std.testing.expect(!rc.tky_val_eq(a, shared_set));
+        try std.testing.expectEqual(g0.payload.u64_val, collections.tky_array_get(a, 0).payload.u64_val);
+
+        // Slice (non-empty and empty preserve layout)
+        const sl = collections.tky_array_slice_clamped(a, 1, 3);
+        try std.testing.expectEqual(tc.layout, sl.payload.obj.?.tag);
+        try std.testing.expectEqual(@as(i64, 2), collections.tky_array_len(sl));
+        const sl_empty = collections.tky_array_slice_clamped(a, 2, 2);
+        try std.testing.expectEqual(tc.layout, sl_empty.payload.obj.?.tag);
+        try std.testing.expectEqual(@as(i64, 0), collections.tky_array_len(sl_empty));
+
+        // Concat preserves layout (retain a so concat copies instead of mutating a in place)
+        const keep_cat = rc.retain(a);
+        const cat = collections.tky_array_concat(a, sl);
+        rc.release(keep_cat);
+        try std.testing.expectEqual(tc.layout, cat.payload.obj.?.tag);
+        try std.testing.expectEqual(@as(i64, 5), collections.tky_array_len(cat));
+        const chunks_in = [_]abi.TkyVal{ a, sl };
+        const carr = collections.tky_array_new(2, &chunks_in);
+        const cc = collections.tky_array_concat_chunks(carr);
+        try std.testing.expectEqual(tc.layout, cc.payload.obj.?.tag);
+        try std.testing.expect(rc.tky_val_eq(cat, cc));
+        try std.testing.expectEqual(@as(c_int, 0), rc.valCmpImpl(cat, cc));
+        try std.testing.expectEqual(rc.valHashU32(cat), rc.valHashU32(cc));
+
+        // Round-trip through VAL16 array -> new_layout -> eq/cmp/hash
+        const alen: usize = @intCast(collections.tky_array_len(a));
+        var box_elems: [8]abi.TkyVal = undefined;
+        for (0..alen) |bi| box_elems[bi] = collections.tky_array_get(a, @intCast(bi));
+        const boxed_arr = collections.tky_array_new(@intCast(alen), &box_elems);
+        for (0..alen) |bi| rc.release(box_elems[bi]);
+        try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, boxed_arr.payload.obj.?.tag);
+        try std.testing.expect(rc.tky_val_eq(a, boxed_arr));
+        try std.testing.expectEqual(@as(c_int, 0), rc.valCmpImpl(a, boxed_arr));
+        try std.testing.expectEqual(rc.valHashU32(a), rc.valHashU32(boxed_arr));
+
+        const from_l = collections.tky_array_new_layout(@intCast(alen), &box_elems, tc.layout);
+        try std.testing.expectEqual(tc.layout, from_l.payload.obj.?.tag);
+        try std.testing.expect(rc.tky_val_eq(a, from_l));
+
+        // ensure_layout on shared VAL16 array returns new narrow array without corrupting source
+        const keep_b = rc.retain(boxed_arr);
+        const norm_shared = collections.tky_array_ensure_layout(boxed_arr, tc.layout);
+        rc.release(keep_b);
+        try std.testing.expectEqual(tc.layout, norm_shared.payload.obj.?.tag);
+        try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, boxed_arr.payload.obj.?.tag);
+        try std.testing.expect(norm_shared.payload.obj != boxed_arr.payload.obj);
+        try std.testing.expect(rc.tky_val_eq(a, norm_shared));
+        rc.release(norm_shared);
+
+        // ensure_layout on unique VAL16 array packs in place
+        const norm_uniq = collections.tky_array_ensure_layout(boxed_arr, tc.layout);
+        try std.testing.expectEqual(tc.layout, norm_uniq.payload.obj.?.tag);
+        try std.testing.expect(rc.tky_val_eq(a, norm_uniq));
+        rc.release(boxed_arr);
+        rc.release(norm_uniq);
+
+        // MutableArray ensure_layout_inplace preserves box pointer identity
+        const box_for_mut = collections.tky_array_new(@intCast(alen), &box_elems);
+        const mut_box = collections.tky_mut_array_from_array(box_for_mut);
+        rc.release(box_for_mut);
+        const orig_ptr = mut_box.payload.obj;
+        collections.tky_mut_array_ensure_layout_obj_inplace(orig_ptr, tc.layout);
+        try std.testing.expectEqual(orig_ptr, mut_box.payload.obj);
+        try std.testing.expectEqual(tc.layout, mut_box.payload.obj.?.tag);
+        const mut_v: *abi.TkyVec = @ptrCast(@alignCast(orig_ptr.?));
+        collections.tky_mut_array_push_i64_layout_slow(mut_v, tc.v0, tc.layout);
+        const set_opt = collections.tky_mut_array_set_opt(mut_box, 0, abi.tkyInt(tc.v1));
+        rc.release(set_opt);
+        try std.testing.expectEqual(@as(usize, 4), mut_v.len);
+        const mut_empty = collections.tky_mut_array_with_capacity(8);
+        const empty_ptr = mut_empty.payload.obj;
+        collections.tky_mut_array_ensure_layout_obj_inplace(empty_ptr, tc.layout);
+        try std.testing.expectEqual(empty_ptr, mut_empty.payload.obj);
+        try std.testing.expectEqual(tc.layout, mut_empty.payload.obj.?.tag);
+        const mut_fl = collections.tky_mut_array_from_array_layout(a, tc.layout);
+        try std.testing.expectEqual(tc.layout, mut_fl.payload.obj.?.tag);
+        rc.release(mut_fl);
+        rc.release(mut_empty);
+        rc.release(mut_box);
+
+        // Demotion on mismatched element type
+        const mut_d = collections.tky_mut_array_new_layout(tc.layout);
+        const mut_dv: *abi.TkyVec = @ptrCast(@alignCast(mut_d.payload.obj.?));
+        collections.tky_mut_array_push_i64_layout_slow(mut_dv, tc.v0, tc.layout);
+        collections.tky_mut_array_push(mut_d, abi.tkyF64(1.5));
+        try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, mut_dv.hdr.tag);
+        rc.release(mut_d);
+
+        rc.release(from_l);
+        rc.release(cc);
+        rc.release(carr);
+        rc.release(cat);
+        rc.release(sl_empty);
+        rc.release(sl);
+        rc.release(shared_set);
+        rc.release(a);
+    }
+
+    // 2. F32 array: IEEE-754 NaN != NaN and -0.0 == +0.0, COW, concat, ensure_layout
+    var fa = collections.tky_array_empty_layout(abi.TKY_ARRAY_LAYOUT_F32);
+    const fa1 = collections.tky_array_push_f32(fa, -0.0);
+    rc.release(fa);
+    fa = fa1;
+    const fa2 = collections.tky_array_push_f32(fa, 1.5);
+    rc.release(fa);
+    fa = fa2;
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_F32, fa.payload.obj.?.tag);
+    try std.testing.expectEqual(@as(usize, 4), collections.vecElemSize(abi.TKY_ARRAY_LAYOUT_F32));
+
+    const fb = collections.tky_array_unsafe_set_f32(fa, 0, 0.0);
+    try std.testing.expect(rc.tky_val_eq(fa, fb)); // -0.0 == +0.0
+    const fnan = collections.tky_array_unsafe_set_f32(fa, 1, std.math.nan(f32));
+    try std.testing.expect(!rc.tky_val_eq(fnan, fnan)); // NaN != NaN even with self!
+    const fcat = collections.tky_array_concat(fa, fb);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_F32, fcat.payload.obj.?.tag);
+    try std.testing.expectEqual(@as(i64, 4), collections.tky_array_len(fcat));
+
+    const felems = [_]abi.TkyVal{ abi.tkyF32(-0.0), abi.tkyF32(1.5) };
+    const fboxed = collections.tky_array_new(2, &felems);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, fboxed.payload.obj.?.tag);
+    try std.testing.expect(rc.tky_val_eq(fa, fboxed));
+    const fnorm = collections.tky_array_ensure_layout(fboxed, abi.TKY_ARRAY_LAYOUT_F32);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_F32, fnorm.payload.obj.?.tag);
+    try std.testing.expect(rc.tky_val_eq(fa, fnorm));
+    const fboxed2 = collections.tky_array_new(2, &felems);
+    const fmut = collections.tky_mut_array_from_array(fboxed2);
+    rc.release(fboxed2);
+    const fmut_ptr = fmut.payload.obj;
+    collections.tky_mut_array_ensure_layout_obj_inplace(fmut_ptr, abi.TKY_ARRAY_LAYOUT_F32);
+    try std.testing.expectEqual(fmut_ptr, fmut.payload.obj);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_F32, fmut.payload.obj.?.tag);
+
+    rc.release(fmut);
+    rc.release(fnorm);
+    rc.release(fboxed);
+    rc.release(fcat);
+    rc.release(fnan);
+    rc.release(fb);
+    rc.release(fa);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+test "AoS arrays (POD and low-RC): push, get, set, self-overwrite, COW, slice, concat, pop, clear, eq/hash/cmp, ensure_layout, demotion" {
+    _ = c.pthread_mutex_lock(&shared_state.g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&shared_state.g_rt_test_mu);
+
+    const base = rc.tky_live_allocations();
+
+    // 1. POD AoS struct: { f64 x, i64 y } (16B)
+    const PodElem = extern struct { x: f64, y: i64 };
+    const pod_cbs = struct {
+        fn box(elem: ?*const anyopaque, out: *abi.TkyVal) callconv(.c) void {
+            const e: *const PodElem = @ptrCast(@alignCast(elem.?));
+            const fs = [_]abi.TkyVal{ abi.tkyF64(e.x), abi.tkyInt(e.y) };
+            out.* = rc.tky_box_new(abi.TKY_OBJ_RECORD, 0, 2, &fs);
+        }
+        fn unbox(val: *const abi.TkyVal, out_elem: ?*anyopaque) callconv(.c) i32 {
+            const o = abi.tkyValAsObj(val.*, abi.TKY_OBJ_RECORD) orelse return 0;
+            const b: *const abi.TkyBox = @ptrCast(@alignCast(o));
+            if (b.len != 2) return 0;
+            const fs = b.fieldsConstPtr();
+            if (fs[0].tag != abi.TKY_TAG_F64 or fs[1].tag != abi.TKY_TAG_INT) return 0;
+            const dst: *PodElem = @ptrCast(@alignCast(out_elem.?));
+            dst.* = .{ .x = fs[0].payload.f64_val, .y = fs[1].payload.i64_val };
+            return 1;
+        }
+        fn eq(a: ?*const anyopaque, b: ?*const anyopaque) callconv(.c) i32 {
+            const ea: *const PodElem = @ptrCast(@alignCast(a.?));
+            const eb: *const PodElem = @ptrCast(@alignCast(b.?));
+            return @intFromBool((ea.x == eb.x) and (ea.y == eb.y));
+        }
+    };
+    const pod_desc: abi.TkyAosDesc = .{
+        .layout_hash = 0x1111_2222_3333_4444,
+        .elem_size = @sizeOf(PodElem),
+        .elem_align = @alignOf(PodElem),
+        .flags = 0,
+        .box_elem = pod_cbs.box,
+        .unbox_elem = pod_cbs.unbox,
+        .eq_elem = pod_cbs.eq,
+    };
+
+    var p0: PodElem = .{ .x = -0.0, .y = 10 };
+    var p1: PodElem = .{ .x = 2.5, .y = 20 };
+    var pa = collections.tky_array_empty_aos(&pod_desc);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, pa.payload.obj.?.tag);
+    const pa1 = collections.tky_array_push_aos(pa, &p0, &pod_desc);
+    rc.release(pa);
+    pa = pa1;
+    const pa2 = collections.tky_array_push_aos(pa, &p1, &pod_desc);
+    rc.release(pa);
+    pa = pa2;
+    try std.testing.expectEqual(@as(i64, 2), collections.tky_array_len(pa));
+
+    const pg0 = collections.tky_array_get(pa, 0);
+    try std.testing.expectEqual(@as(i64, 10), rc.tky_box_get(pg0, 1).payload.i64_val);
+    rc.release(pg0);
+
+    var out_p: PodElem = .{ .x = 0.0, .y = 0 };
+    try std.testing.expectEqual(@as(i32, 1), collections.tky_vec_get_aos_slow_obj(pa.payload.obj, 1, &out_p, &pod_desc));
+    try std.testing.expectEqual(@as(i64, 20), out_p.y);
+
+    // -0.0 == +0.0 & round-trip through VAL16 + tky_vec_read_val_obj_out + tky_set_from_array
+    var p0_pos: PodElem = .{ .x = 0.0, .y = 10 };
+    const pb = collections.tky_array_unsafe_set_aos(pa, 0, &p0_pos, &pod_desc);
+    try std.testing.expect(rc.tky_val_eq(pa, pb));
+    try std.testing.expectEqual(rc.valHashU32(pa), rc.valHashU32(pb));
+    var out_v: abi.TkyVal = abi.tkyUnit();
+    collections.tky_vec_read_val_obj_out(pa.payload.obj, 1, &out_v);
+    try std.testing.expectEqual(@as(i64, 20), rc.tky_box_get(out_v, 1).payload.i64_val);
+    rc.release(out_v);
+    const pset = collections.tky_set_from_array(pa);
+    try std.testing.expectEqual(@as(i64, 2), collections.tky_set_len(pset));
+    const p0_box = collections.tky_array_get(pa, 0);
+    const p1_box = collections.tky_array_get(pa, 1);
+    const pvals = [_]abi.TkyVal{ p0_box, p1_box };
+    const pboxed = collections.tky_array_new(2, &pvals);
+    rc.release(p0_box);
+    rc.release(p1_box);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, pboxed.payload.obj.?.tag);
+    try std.testing.expect(rc.tky_val_eq(pa, pboxed));
+    try std.testing.expectEqual(@as(c_int, 0), rc.valCmpImpl(pa, pboxed));
+    try std.testing.expectEqual(rc.valHashU32(pa), rc.valHashU32(pboxed));
+    const pens = collections.tky_array_ensure_layout_aos(pboxed, &pod_desc);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, pens.payload.obj.?.tag);
+    try std.testing.expect(rc.tky_val_eq(pa, pens));
+    const pma = collections.tky_mut_array_from_array_aos(pboxed, &pod_desc);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, pma.payload.obj.?.tag);
+    const psl = collections.tky_array_slice_clamped(pa, 0, 1);
+    const pcat = collections.tky_array_concat(pa, psl);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, pcat.payload.obj.?.tag);
+    try std.testing.expectEqual(@as(i64, 3), collections.tky_array_len(pcat));
+    rc.release(pcat);
+    rc.release(psl);
+    rc.release(pma);
+    rc.release(pens);
+    rc.release(pboxed);
+    rc.release(pset);
+    rc.release(pb);
+    rc.release(pa);
+
+    // 2. Low-RC AoS struct: { ?*TkyObjHeader s, i64 k }
+    const RcElem = extern struct { s: ?*abi.TkyObjHeader, k: i64 };
+    const rc_cbs = struct {
+        fn drop(elem: ?*anyopaque) callconv(.c) void {
+            const e: *RcElem = @ptrCast(@alignCast(elem.?));
+            rc.releaseObj(e.s);
+        }
+        fn retain(elem: ?*const anyopaque) callconv(.c) void {
+            const e: *const RcElem = @ptrCast(@alignCast(elem.?));
+            rc.retainObjVoid(e.s);
+        }
+        fn promote(elem: ?*anyopaque) callconv(.c) void {
+            const e: *RcElem = @ptrCast(@alignCast(elem.?));
+            rc.tky_promote_shared_obj(e.s);
+        }
+        fn box(elem: ?*const anyopaque, out: *abi.TkyVal) callconv(.c) void {
+            const e: *const RcElem = @ptrCast(@alignCast(elem.?));
+            const fs = [_]abi.TkyVal{ abi.tkyObj(e.s), abi.tkyInt(e.k) };
+            out.* = rc.tky_box_new(abi.TKY_OBJ_RECORD, 0, 2, &fs);
+        }
+        fn unbox(val: *const abi.TkyVal, out_elem: ?*anyopaque) callconv(.c) i32 {
+            const o = abi.tkyValAsObj(val.*, abi.TKY_OBJ_RECORD) orelse return 0;
+            const b: *const abi.TkyBox = @ptrCast(@alignCast(o));
+            if (b.len != 2) return 0;
+            const fs = b.fieldsConstPtr();
+            if (fs[0].tag != abi.TKY_TAG_OBJ or fs[1].tag != abi.TKY_TAG_INT) return 0;
+            rc.retainObjVoid(fs[0].payload.obj);
+            const dst: *RcElem = @ptrCast(@alignCast(out_elem.?));
+            dst.* = .{ .s = fs[0].payload.obj, .k = fs[1].payload.i64_val };
+            return 1;
+        }
+        fn eq(a: ?*const anyopaque, b: ?*const anyopaque) callconv(.c) i32 {
+            const ea: *const RcElem = @ptrCast(@alignCast(a.?));
+            const eb: *const RcElem = @ptrCast(@alignCast(b.?));
+            if (ea.k != eb.k) return 0;
+            return @intFromBool(rc.tky_val_eq(abi.tkyObj(ea.s), abi.tkyObj(eb.s)));
+        }
+    };
+    const rc_desc: abi.TkyAosDesc = .{
+        .layout_hash = 0x5555_6666_7777_8888,
+        .elem_size = @sizeOf(RcElem),
+        .elem_align = @alignOf(RcElem),
+        .flags = abi.TKY_AOS_FLAG_HAS_RC,
+        .drop_elem = rc_cbs.drop,
+        .retain_elem = rc_cbs.retain,
+        .promote_elem = rc_cbs.promote,
+        .box_elem = rc_cbs.box,
+        .unbox_elem = rc_cbs.unbox,
+        .eq_elem = rc_cbs.eq,
+    };
+
+    const s1 = string.tky_str_from_cstr("alpha-rc");
+    const s2 = string.tky_str_from_cstr("beta-rc");
+    var r0: RcElem = .{ .s = s1.payload.obj, .k = 1 };
+    var r1: RcElem = .{ .s = s2.payload.obj, .k = 2 };
+    const ma = collections.tky_mut_array_new_aos(&rc_desc);
+    const mv: *abi.TkyVec = @ptrCast(@alignCast(ma.payload.obj.?));
+    collections.tky_mut_array_push_aos_slow(mv, &r0, &rc_desc);
+    collections.tky_mut_array_push_aos_slow(mv, &r1, &rc_desc);
+    var out_rc: abi.TkyVal = abi.tkyUnit();
+    collections.tky_vec_read_val_obj_out(ma.payload.obj, 1, &out_rc);
+    try std.testing.expectEqual(@as(i64, 2), rc.tky_box_get(out_rc, 1).payload.i64_val);
+    rc.release(out_rc);
+    // Self-overwrite aliasing slot 0 into slot 0 and pushing slot 0!
+    const slot0_ptr: *const anyopaque = @as([*]const u8, @ptrCast(mv.data.?));
+    collections.tky_mut_array_set_aos_slow(mv, 0, slot0_ptr, &rc_desc);
+    collections.tky_mut_array_push_aos_slow(mv, slot0_ptr, &rc_desc);
+    try std.testing.expectEqual(@as(usize, 3), mv.len);
+    const popped = collections.tky_mut_array_pop(ma);
+    rc.release(popped);
+    try std.testing.expectEqual(@as(usize, 2), mv.len);
+    // Polymorphic push with wrong type demotes cleanly and preserves RC
+    collections.tky_mut_array_push(ma, abi.tkyInt(99));
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, mv.hdr.tag);
+    try std.testing.expectEqual(@as(usize, 3), mv.len);
+    collections.tky_mut_array_clear(ma);
+    collections.tky_mut_array_ensure_layout_aos_inplace(ma, &rc_desc);
+    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, mv.hdr.tag);
+    collections.tky_mut_array_push_aos_slow(mv, &r0, &rc_desc);
+    rc.tky_promote_shared_val(ma);
+    try std.testing.expectEqual(abi.SHARED_ATOMIC, abi.objMeta(s1.payload.obj.?).shared);
+    rc.release(ma);
+    rc.release(s2);
+    rc.release(s1);
+
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+test "wasm round and roundf IEEE-754 edge cases" {
+    const neg_zero64: f64 = -0.0;
+    const pos_zero64: f64 = 0.0;
+    const below_half64: f64 = @bitCast(@as(u64, 0x3fdf_ffff_ffff_ffff));
+    const neg_below_half64: f64 = -below_half64;
+    const two52: f64 = 4503599627370496.0;
+    try std.testing.expect(std.math.isNan(abi.roundF64Impl(std.math.nan(f64))));
+    try std.testing.expectEqual(@as(u64, @bitCast(pos_zero64)), @as(u64, @bitCast(abi.roundF64Impl(pos_zero64))));
+    try std.testing.expectEqual(@as(u64, @bitCast(neg_zero64)), @as(u64, @bitCast(abi.roundF64Impl(neg_zero64))));
+    try std.testing.expectEqual(std.math.inf(f64), abi.roundF64Impl(std.math.inf(f64)));
+    try std.testing.expectEqual(-std.math.inf(f64), abi.roundF64Impl(-std.math.inf(f64)));
+    try std.testing.expectEqual(@as(f64, 1.0), abi.roundF64Impl(0.5));
+    try std.testing.expectEqual(@as(f64, -1.0), abi.roundF64Impl(-0.5));
+    try std.testing.expectEqual(@as(f64, 2.0), abi.roundF64Impl(1.5));
+    try std.testing.expectEqual(@as(f64, -2.0), abi.roundF64Impl(-1.5));
+    try std.testing.expectEqual(@as(f64, 3.0), abi.roundF64Impl(2.5));
+    try std.testing.expectEqual(@as(f64, -3.0), abi.roundF64Impl(-2.5));
+    try std.testing.expectEqual(@as(u64, @bitCast(pos_zero64)), @as(u64, @bitCast(abi.roundF64Impl(below_half64))));
+    try std.testing.expectEqual(@as(u64, @bitCast(neg_zero64)), @as(u64, @bitCast(abi.roundF64Impl(neg_below_half64))));
+    try std.testing.expectEqual(two52, abi.roundF64Impl(two52 - 0.5));
+    try std.testing.expectEqual(-two52, abi.roundF64Impl(-(two52 - 0.5)));
+    try std.testing.expectEqual(two52, abi.roundF64Impl(two52));
+    try std.testing.expectEqual(-two52, abi.roundF64Impl(-two52));
+
+    const neg_zero32: f32 = -0.0;
+    const pos_zero32: f32 = 0.0;
+    const below_half32: f32 = @bitCast(@as(u32, 0x3eff_ffff));
+    const neg_below_half32: f32 = -below_half32;
+    const two23: f32 = 8388608.0;
+    try std.testing.expect(std.math.isNan(abi.roundF32Impl(std.math.nan(f32))));
+    try std.testing.expectEqual(@as(u32, @bitCast(pos_zero32)), @as(u32, @bitCast(abi.roundF32Impl(pos_zero32))));
+    try std.testing.expectEqual(@as(u32, @bitCast(neg_zero32)), @as(u32, @bitCast(abi.roundF32Impl(neg_zero32))));
+    try std.testing.expectEqual(std.math.inf(f32), abi.roundF32Impl(std.math.inf(f32)));
+    try std.testing.expectEqual(-std.math.inf(f32), abi.roundF32Impl(-std.math.inf(f32)));
+    try std.testing.expectEqual(@as(f32, 1.0), abi.roundF32Impl(0.5));
+    try std.testing.expectEqual(@as(f32, -1.0), abi.roundF32Impl(-0.5));
+    try std.testing.expectEqual(@as(f32, 2.0), abi.roundF32Impl(1.5));
+    try std.testing.expectEqual(@as(f32, -2.0), abi.roundF32Impl(-1.5));
+    try std.testing.expectEqual(@as(f32, 3.0), abi.roundF32Impl(2.5));
+    try std.testing.expectEqual(@as(f32, -3.0), abi.roundF32Impl(-2.5));
+    try std.testing.expectEqual(@as(u32, @bitCast(pos_zero32)), @as(u32, @bitCast(abi.roundF32Impl(below_half32))));
+    try std.testing.expectEqual(@as(u32, @bitCast(neg_zero32)), @as(u32, @bitCast(abi.roundF32Impl(neg_below_half32))));
+    try std.testing.expectEqual(two23, abi.roundF32Impl(two23 - 0.5));
+    try std.testing.expectEqual(-two23, abi.roundF32Impl(-(two23 - 0.5)));
+    try std.testing.expectEqual(two23, abi.roundF32Impl(two23));
+    try std.testing.expectEqual(-two23, abi.roundF32Impl(-two23));
+}
+
+test "wasm udivmod128Limbs and sdivmod128Limbs compiler-rt edge cases" {
+    const max64: u64 = std.math.maxInt(u64);
+    const highBit: u64 = @as(u64, 1) << 63;
+
+    // 64-bit fast path
+    const f1 = abi.udivmod128Limbs(100, 0, 7, 0);
+    try std.testing.expectEqual([2]u64{ 14, 0 }, f1.q);
+    try std.testing.expectEqual([2]u64{ 2, 0 }, f1.r);
+
+    // 128-bit by 64-bit: (1<<64) / 3 and maxInt(u128) / 10
+    const p1 = abi.udivmod128Limbs(0, 1, 3, 0);
+    try std.testing.expectEqual([2]u64{ 0x5555_5555_5555_5555, 0 }, p1.q);
+    try std.testing.expectEqual([2]u64{ 1, 0 }, p1.r);
+    const p2 = abi.udivmod128Limbs(max64, max64, 10, 0);
+    const max128_q: u128 = std.math.maxInt(u128) / 10;
+    const max128_r: u128 = std.math.maxInt(u128) % 10;
+    try std.testing.expectEqual([2]u64{ @truncate(max128_q), @truncate(max128_q >> 64) }, p2.q);
+    try std.testing.expectEqual([2]u64{ @truncate(max128_r), @truncate(max128_r >> 64) }, p2.r);
+
+    // 128-bit by d >= 2^127 (exercises r_carry)
+    const big1 = abi.udivmod128Limbs(100, highBit, 3, highBit);
+    try std.testing.expectEqual([2]u64{ 1, 0 }, big1.q);
+    try std.testing.expectEqual([2]u64{ 97, 0 }, big1.r);
+    const big2 = abi.udivmod128Limbs(max64, max64, 1, highBit);
+    try std.testing.expectEqual([2]u64{ 1, 0 }, big2.q);
+    try std.testing.expectEqual([2]u64{ max64 - 1, highBit - 1 }, big2.r);
+
+    // n < d and n == d
+    const lt = abi.udivmod128Limbs(5, 2, 6, 2);
+    try std.testing.expectEqual([2]u64{ 0, 0 }, lt.q);
+    try std.testing.expectEqual([2]u64{ 5, 2 }, lt.r);
+    const eq = abi.udivmod128Limbs(5, 2, 5, 2);
+    try std.testing.expectEqual([2]u64{ 1, 0 }, eq.q);
+    try std.testing.expectEqual([2]u64{ 0, 0 }, eq.r);
+
+    // Signed: all 4 sign combinations + minInt(i128) / 2
+    const m7 = abi.neg128Limbs(7, 0);
+    const m3 = abi.neg128Limbs(3, 0);
+    const m2 = abi.neg128Limbs(2, 0);
+    const m1 = abi.neg128Limbs(1, 0);
+    const s1 = abi.sdivmod128Limbs(m7[0], m7[1], 3, 0);
+    try std.testing.expectEqual(m2, s1.q);
+    try std.testing.expectEqual(m1, s1.r);
+    const s2 = abi.sdivmod128Limbs(7, 0, m3[0], m3[1]);
+    try std.testing.expectEqual(m2, s2.q);
+    try std.testing.expectEqual([2]u64{ 1, 0 }, s2.r);
+    const s3 = abi.sdivmod128Limbs(m7[0], m7[1], m3[0], m3[1]);
+    try std.testing.expectEqual([2]u64{ 2, 0 }, s3.q);
+    try std.testing.expectEqual(m1, s3.r);
+    const s4 = abi.sdivmod128Limbs(0, highBit, 2, 0);
+    try std.testing.expectEqual([2]u64{ 0, @as(u64, 0xc000_0000_0000_0000) }, s4.q);
+    try std.testing.expectEqual([2]u64{ 0, 0 }, s4.r);
+}
+
+test "tky_box_new_move_obj transfers ownership with leak-0 drop and sizeToBucket formula matches power-of-two buckets" {
+    _ = c.pthread_mutex_lock(&shared_state.g_rt_test_mu);
+    defer _ = c.pthread_mutex_unlock(&shared_state.g_rt_test_mu);
+
+    const base = rc.tky_live_allocations();
+    const s = string.tky_str_from_cstr("moved-into-box");
+    const fields = [_]abi.TkyVal{ abi.tkyInt(77), s };
+    const hdr = rc.tky_box_new_move_obj(abi.TKY_OBJ_ADT, 1, 2, &fields);
+    try std.testing.expectEqual(@as(u64, 1), hdr.rc);
+    try std.testing.expectEqual(@as(i64, 77), rc.tky_box_get(abi.tkyObj(hdr), 0).payload.i64_val);
+    const got = rc.tky_box_get(abi.tkyObj(hdr), 1);
+    try std.testing.expect(strEqBytes(got, "moved-into-box"));
+    rc.release(got);
+    rc.tky_obj_drop_slow(hdr);
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+
+    // Mirror libc_wasm32.zig:sizeToBucket (MIN_CLASS_SHIFT = 5, NUM_BUCKETS = 20).
+    const min_cap: usize = 1 << 5;
+    const calcBucket = struct {
+        fn f(size: usize) u32 {
+            if (size <= min_cap) return 0;
+            const b: u32 = @intCast((@bitSizeOf(usize) - @clz(size - 1)) - 5);
+            return if (b < 20) b else 0xFFFF_FFFF;
+        }
+    }.f;
+    try std.testing.expectEqual(@as(u32, 0), calcBucket(0));
+    try std.testing.expectEqual(@as(u32, 0), calcBucket(1));
+    try std.testing.expectEqual(@as(u32, 0), calcBucket(32));
+    try std.testing.expectEqual(@as(u32, 1), calcBucket(33));
+    try std.testing.expectEqual(@as(u32, 1), calcBucket(64));
+    try std.testing.expectEqual(@as(u32, 2), calcBucket(65));
+    try std.testing.expectEqual(@as(u32, 19), calcBucket(1 << 24));
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), calcBucket((1 << 24) + 1));
+}

@@ -1,6 +1,7 @@
 package dev.tsukuyomi.bridge
 
 import java.lang.ref.Cleaner
+import java.lang.ref.Reference
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.LongBuffer
@@ -82,10 +83,13 @@ private val TKY_BRIDGE_CLEANER: Cleaner = Cleaner.create()
 private class SlabReleaseAction(
     private val handle: Long,
     private val released: AtomicBoolean,
+    private val lock: ReentrantLock,
 ) : Runnable {
     override fun run() {
-        if (released.compareAndSet(false, true)) {
-            TkyNative.nativeSlabRelease(handle)
+        lock.withLock {
+            if (released.compareAndSet(false, true)) {
+                TkyNative.nativeSlabRelease(handle)
+            }
         }
     }
 }
@@ -93,10 +97,13 @@ private class SlabReleaseAction(
 private class CancelTokenFreeAction(
     private val handle: Long,
     private val freed: AtomicBoolean,
+    private val lock: ReentrantLock,
 ) : Runnable {
     override fun run() {
-        if (freed.compareAndSet(false, true)) {
-            TkyNative.nativeCancelTokenFree(handle)
+        lock.withLock {
+            if (freed.compareAndSet(false, true)) {
+                TkyNative.nativeCancelTokenFree(handle)
+            }
         }
     }
 }
@@ -104,15 +111,16 @@ private class CancelTokenFreeAction(
 class TkySlabView private constructor(
     val rawHandle: Long,
 ) : AutoCloseable {
+    private val lock = ReentrantLock()
     private val released = AtomicBoolean(false)
     private val cleanable: Cleaner.Cleanable
 
     val length: Int
     val headerAddress: Long = rawHandle
     val dataAddress: Long
-    val byteBuffer: ByteBuffer
-    val longBuffer: LongBuffer
-    val headerBuffer: ByteBuffer
+    private val byteBuffer: ByteBuffer
+    private val longBuffer: LongBuffer
+    private val headerBuffer: ByteBuffer
 
     init {
         require(rawHandle != 0L) { "IBSL v1 slab handle must be non-zero" }
@@ -125,16 +133,22 @@ class TkySlabView private constructor(
         byteBuffer = TkyNative.nativeSlabDirectBuffer(rawHandle).order(ByteOrder.nativeOrder())
         longBuffer = byteBuffer.duplicate().order(ByteOrder.nativeOrder()).asLongBuffer()
         headerBuffer = TkyNative.nativeSlabHeaderDirectBuffer(rawHandle).order(ByteOrder.nativeOrder())
-        cleanable = TKY_BRIDGE_CLEANER.register(this, SlabReleaseAction(rawHandle, released))
+        cleanable = TKY_BRIDGE_CLEANER.register(this, SlabReleaseAction(rawHandle, released, lock))
     }
 
     val isClosed: Boolean
-        get() = released.get()
+        get() = lock.withLock { released.get() }
 
     val retainCount: Long
-        get() = if (released.get()) 0L else TkyNative.nativeSlabRc(rawHandle)
+        get() = lock.withLock {
+            try {
+                if (released.get()) 0L else TkyNative.nativeSlabRc(rawHandle)
+            } finally {
+                Reference.reachabilityFence(this)
+            }
+        }
 
-    private fun checkOpen() {
+    private fun checkOpenLocked() {
         check(!released.get()) { "TkySlabView is already closed" }
     }
 
@@ -144,26 +158,76 @@ class TkySlabView private constructor(
         }
     }
 
-    operator fun get(index: Int): Long {
-        checkOpen()
-        checkIndex(index)
-        return longBuffer.get(index)
+    fun <R> withByteBuffer(block: (ByteBuffer) -> R): R = lock.withLock {
+        try {
+            checkOpenLocked()
+            block(byteBuffer.duplicate().order(ByteOrder.nativeOrder()))
+        } finally {
+            Reference.reachabilityFence(this)
+        }
     }
 
-    operator fun set(index: Int, value: Long) {
-        checkOpen()
-        checkIndex(index)
-        longBuffer.put(index, value)
+    fun <R> withLongBuffer(block: (LongBuffer) -> R): R = lock.withLock {
+        try {
+            checkOpenLocked()
+            block(longBuffer.duplicate())
+        } finally {
+            Reference.reachabilityFence(this)
+        }
     }
 
-    fun retain(): Long {
-        checkOpen()
-        TkyNative.nativeSlabRetain(rawHandle)
-        return TkyNative.nativeSlabRc(rawHandle)
+    fun <R> withHeaderBuffer(block: (ByteBuffer) -> R): R = lock.withLock {
+        try {
+            checkOpenLocked()
+            block(headerBuffer.duplicate().order(ByteOrder.nativeOrder()))
+        } finally {
+            Reference.reachabilityFence(this)
+        }
+    }
+
+    internal fun <R> withRawHandle(block: (Long) -> R): R = lock.withLock {
+        try {
+            checkOpenLocked()
+            block(rawHandle)
+        } finally {
+            Reference.reachabilityFence(this)
+        }
+    }
+
+    operator fun get(index: Int): Long = lock.withLock {
+        try {
+            checkOpenLocked()
+            checkIndex(index)
+            longBuffer.get(index)
+        } finally {
+            Reference.reachabilityFence(this)
+        }
+    }
+
+    operator fun set(index: Int, value: Long) = lock.withLock {
+        try {
+            checkOpenLocked()
+            checkIndex(index)
+            longBuffer.put(index, value)
+        } finally {
+            Reference.reachabilityFence(this)
+        }
+    }
+
+    fun retain(): Long = lock.withLock {
+        try {
+            checkOpenLocked()
+            TkyNative.nativeSlabRetain(rawHandle)
+            TkyNative.nativeSlabRc(rawHandle)
+        } finally {
+            Reference.reachabilityFence(this)
+        }
     }
 
     override fun close() {
-        cleanable.clean()
+        lock.withLock {
+            cleanable.clean()
+        }
     }
 
     companion object {
@@ -198,28 +262,52 @@ class TkySlabView private constructor(
 
 class TkyCancelToken : AutoCloseable {
     val rawHandle: Long = TkyNative.nativeCancelTokenNew()
+    private val lock = ReentrantLock()
     private val freed = AtomicBoolean(false)
     private val cleanable: Cleaner.Cleanable
 
     init {
         require(rawHandle != 0L) { "failed to allocate TkyCancelToken" }
-        cleanable = TKY_BRIDGE_CLEANER.register(this, CancelTokenFreeAction(rawHandle, freed))
+        cleanable = TKY_BRIDGE_CLEANER.register(this, CancelTokenFreeAction(rawHandle, freed, lock))
     }
 
     val isClosed: Boolean
-        get() = freed.get()
+        get() = lock.withLock { freed.get() }
 
     val isCancelled: Boolean
-        get() = freed.get() || TkyNative.nativeCancelTokenIsCancelled(rawHandle)
+        get() = lock.withLock {
+            try {
+                freed.get() || TkyNative.nativeCancelTokenIsCancelled(rawHandle)
+            } finally {
+                Reference.reachabilityFence(this)
+            }
+        }
+
+    internal fun <R> withRawHandle(block: (Long) -> R): R = lock.withLock {
+        try {
+            check(!freed.get()) { "TkyCancelToken is already closed" }
+            block(rawHandle)
+        } finally {
+            Reference.reachabilityFence(this)
+        }
+    }
 
     fun cancel() {
-        if (!freed.get()) {
-            TkyNative.nativeCancelTokenCancel(rawHandle)
+        lock.withLock {
+            try {
+                if (!freed.get()) {
+                    TkyNative.nativeCancelTokenCancel(rawHandle)
+                }
+            } finally {
+                Reference.reachabilityFence(this)
+            }
         }
     }
 
     override fun close() {
-        cleanable.clean()
+        lock.withLock {
+            cleanable.clean()
+        }
     }
 }
 
@@ -365,22 +453,24 @@ fun dispatchSuspendToC(
                         }
                         is TkyReturnValue.SlabVal -> {
                             val slab = value.slab
-                            if (slab.isClosed) {
+                            try {
+                                slab.use {
+                                    it.withRawHandle { handle ->
+                                        finish {
+                                            TkyNative.nativeCompleteContinuationOkSlab(
+                                                contHandle,
+                                                handle,
+                                            )
+                                        }
+                                    }
+                                }
+                            } catch (_: IllegalStateException) {
                                 finish {
                                     TkyNative.nativeCompleteContinuationErr(
                                         contHandle,
                                         TkyErrorTags.KOTLIN_BRIDGE_ERROR,
                                         "returned TkySlabView is already closed",
                                     )
-                                }
-                            } else {
-                                slab.use {
-                                    finish {
-                                        TkyNative.nativeCompleteContinuationOkSlab(
-                                            contHandle,
-                                            it.rawHandle,
-                                        )
-                                    }
                                 }
                             }
                         }
@@ -418,9 +508,14 @@ suspend fun awaitCAsync(
 ): TkyReturnValue {
     return suspendCoroutine { continuation ->
         val bridge = TkyCallbackBridge(continuation)
-        val tokenHandle = cancelToken?.rawHandle ?: 0L
         try {
-            invoke(bridge, tokenHandle)
+            if (cancelToken != null) {
+                cancelToken.withRawHandle { tokenHandle ->
+                    invoke(bridge, tokenHandle)
+                }
+            } else {
+                invoke(bridge, 0L)
+            }
         } catch (ex: Throwable) {
             when (ex) {
                 is TkyTypedException -> bridge.onError(ex.errorTag, ex.errorMessage)

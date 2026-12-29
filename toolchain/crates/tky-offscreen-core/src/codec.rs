@@ -31,11 +31,20 @@ pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Offsc
     Ok(out)
 }
 
+const MAX_DECODE_INPUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DECODE_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
+
 pub fn decode(input: &[u8]) -> Result<RgbaImage, OffscreenError> {
     if input.is_empty() {
         return Err(OffscreenError::new(
             ErrorKind::DecodeFailed,
             "image input is empty",
+        ));
+    }
+    if input.len() > MAX_DECODE_INPUT_BYTES {
+        return Err(OffscreenError::new(
+            ErrorKind::DecodeFailed,
+            "image input exceeds maximum allowed byte size",
         ));
     }
     let mut reader = ImageReader::new(Cursor::new(input))
@@ -44,6 +53,7 @@ pub fn decode(input: &[u8]) -> Result<RgbaImage, OffscreenError> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DIM);
     limits.max_image_height = Some(MAX_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
     reader.limits(limits);
     let decoder = reader
         .into_decoder()

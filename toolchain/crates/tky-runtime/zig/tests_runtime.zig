@@ -8,10 +8,10 @@ const collections = @import("collections.zig");
 const string = @import("string.zig");
 const os = @import("os.zig");
 
-const c = std.c;
+pub const c = std.c;
 
 // Serializes tests that assert exact process-wide live allocation deltas or exit code.
-var g_rt_test_mu: c.pthread_mutex_t = c.PTHREAD_MUTEX_INITIALIZER;
+pub var g_rt_test_mu: c.pthread_mutex_t = c.PTHREAD_MUTEX_INITIALIZER;
 
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
@@ -62,7 +62,7 @@ fn readRawFile(allocator: std.mem.Allocator, path: [*:0]const u8) ![]u8 {
     return out;
 }
 
-fn strEqBytes(v: abi.TkyVal, expected: []const u8) bool {
+pub fn strEqBytes(v: abi.TkyVal, expected: []const u8) bool {
     const str = abi.tkyValAsString(v) orelse return false;
     return std.mem.eql(u8, str.slice(), expected);
 }
@@ -466,10 +466,12 @@ test "cli_foundation_rt: string search/slice, fs lstat/readdir/binary, csprng/re
     rc.release(out.value);
 
     const st_file = os.tky_fs_lstat(fp);
-    try std.testing.expectEqual(@as(i64, 9), collections.tky_array_len(st_file));
+    try std.testing.expectEqual(@as(i64, 12), collections.tky_array_len(st_file));
     try std.testing.expectEqual(@as(i64, 1), collections.tky_array_get(st_file, 0).payload.i64_val);
     try std.testing.expectEqual(@as(i64, 1), collections.tky_array_get(st_file, 1).payload.i64_val);
     try std.testing.expectEqual(@as(i64, raw_bytes.len), collections.tky_array_get(st_file, 2).payload.i64_val);
+    try std.testing.expect(collections.tky_array_get(st_file, 9).payload.i64_val > 0);
+    try std.testing.expectEqual(collections.tky_array_get(st_file, 11).payload.i64_val, collections.tky_array_get(st_file, 10).payload.i64_val);
 
     const st_dir = os.tky_fs_lstat(dp);
     try std.testing.expectEqual(@as(i64, 2), collections.tky_array_get(st_dir, 1).payload.i64_val);
@@ -723,8 +725,8 @@ test "cache_atomic: atomic write, content sig memoization, tmp/rename/copy/stats
 // ============================================================================
 // Phase O1-B Runtime Regression & Performance Tests
 // ============================================================================
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+pub extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+pub extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 test "L1-C7: MutableMap tombstone compaction keeps capacity bounded and float total order" {
     _ = c.pthread_mutex_lock(&g_rt_test_mu);
@@ -998,555 +1000,6 @@ test "L1-C10: concurrent tky_proc_capture across 8 parallel fibers" {
     _ = setenv("TKY_WORKERS", "8", 1);
     const exit_rc = fiber.tky_runtime_run(procCaptureMain);
     try std.testing.expectEqual(@as(c_int, 0), exit_rc);
-    try std.testing.expectEqual(base, rc.tky_live_allocations());
-}
-
-// ============================================================================
-// Hybrid Stackless + Pooled Stackful Runtime Tests
-// ============================================================================
-
-const SleepAndAddFrame = struct {
-    hdr: abi.TkyCoroFrame,
-    ms: i64 = 0,
-    val: i64 = 0,
-    acc: abi.TkyVal = .{},
-};
-
-fn sleepAndAddResume(
-    ctx: ?*abi.TkyFiberCtx,
-    _: ?*const abi.TkyEnv,
-    raw: ?*abi.TkyCoroFrame,
-    resume_status: c_int,
-    _: abi.TkyVal,
-    out_status: ?*c_int,
-    out_val: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    const f: *SleepAndAddFrame = @ptrCast(@alignCast(raw.?));
-    if (f.hdr.state == 0) {
-        return fiber.tky_coro_park_sleep_ms(ctx.?, f.ms, 1, &f.hdr, out_status.?, out_val.?);
-    }
-    if (resume_status != abi.TKY_DONE_OK) {
-        out_status.?.* = resume_status;
-        out_val.?.value = abi.tkyUnit();
-        return abi.TKY_CORO_READY;
-    }
-    if (f.acc.tag == abi.TKY_TAG_OBJ) {
-        _ = rc.tky_ref_inc(f.acc);
-    }
-    out_status.?.* = abi.TKY_DONE_OK;
-    out_val.?.value = abi.tkyInt(f.val);
-    return abi.TKY_CORO_READY;
-}
-
-fn sleepAndAddDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-    const f: *SleepAndAddFrame = @ptrCast(@alignCast(raw.?));
-    rc.release(f.acc);
-    rc.tky_shared_env_unref(f.hdr.owned_env);
-    rc.tky_coro_free(@ptrCast(f), @sizeOf(SleepAndAddFrame));
-}
-
-fn sleepAndAddCreate(captures: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
-    const f: *SleepAndAddFrame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(SleepAndAddFrame)).?));
-    f.* = .{
-        .hdr = .{ .resume_fn = sleepAndAddResume, .drop_fn = sleepAndAddDrop },
-        .ms = captures.?[0].payload.i64_val,
-        .val = captures.?[1].payload.i64_val,
-        .acc = rc.retain(captures.?[2]),
-    };
-    return &f.hdr;
-}
-
-fn sleepAndAddLegacy(
-    ctx: ?*abi.TkyFiberCtx,
-    _: ?*const abi.TkyEnv,
-    captures: ?[*]const abi.TkyVal,
-    _: u32,
-    _: ?[*]const abi.TkyVal,
-    out: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    const st = fiber.tky_clock_sleep_ms(ctx.?, captures.?[0].payload.i64_val);
-    if (st != abi.TKY_DONE_OK) {
-        out.?.value = abi.tkyUnit();
-        return st;
-    }
-    if (captures.?[2].tag == abi.TKY_TAG_OBJ) _ = rc.tky_ref_inc(captures.?[2]);
-    out.?.value = abi.tkyInt(captures.?[1].payload.i64_val);
-    return abi.TKY_DONE_OK;
-}
-
-const DeferredWaitFrame = struct {
-    hdr: abi.TkyCoroFrame,
-    deferred: abi.TkyVal = .{},
-};
-
-fn deferredWaitResume(
-    ctx: ?*abi.TkyFiberCtx,
-    _: ?*const abi.TkyEnv,
-    raw: ?*abi.TkyCoroFrame,
-    _: c_int,
-    _: abi.TkyVal,
-    out_status: ?*c_int,
-    out_val: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    const f: *DeferredWaitFrame = @ptrCast(@alignCast(raw.?));
-    return fiber.tky_coro_park_deferred_await(ctx.?, f.deferred, 1, &f.hdr, out_status.?, out_val.?);
-}
-
-fn deferredWaitDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-    const f: *DeferredWaitFrame = @ptrCast(@alignCast(raw.?));
-    rc.release(f.deferred);
-    rc.tky_shared_env_unref(f.hdr.owned_env);
-    rc.tky_coro_free(@ptrCast(f), @sizeOf(DeferredWaitFrame));
-}
-
-fn deferredWaitCreate(captures: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
-    const f: *DeferredWaitFrame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(DeferredWaitFrame)).?));
-    f.* = .{
-        .hdr = .{ .resume_fn = deferredWaitResume, .drop_fn = deferredWaitDrop },
-        .deferred = rc.retain(captures.?[0]),
-    };
-    return &f.hdr;
-}
-
-const QueueOfferFrame = struct {
-    hdr: abi.TkyCoroFrame,
-    queue: abi.TkyVal = .{},
-    val: abi.TkyVal = .{},
-};
-
-fn queueOfferResume(
-    ctx: ?*abi.TkyFiberCtx,
-    _: ?*const abi.TkyEnv,
-    raw: ?*abi.TkyCoroFrame,
-    _: c_int,
-    _: abi.TkyVal,
-    out_status: ?*c_int,
-    out_val: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    const f: *QueueOfferFrame = @ptrCast(@alignCast(raw.?));
-    return fiber.tky_coro_park_queue_offer(ctx.?, f.queue, f.val, 1, &f.hdr, out_status.?, out_val.?);
-}
-
-fn queueOfferDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-    const f: *QueueOfferFrame = @ptrCast(@alignCast(raw.?));
-    rc.release(f.queue);
-    rc.release(f.val);
-    rc.tky_shared_env_unref(f.hdr.owned_env);
-    rc.tky_coro_free(@ptrCast(f), @sizeOf(QueueOfferFrame));
-}
-
-fn queueOfferCreate(captures: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
-    const f: *QueueOfferFrame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(QueueOfferFrame)).?));
-    f.* = .{
-        .hdr = .{ .resume_fn = queueOfferResume, .drop_fn = queueOfferDrop },
-        .queue = rc.retain(captures.?[0]),
-        .val = rc.retain(captures.?[1]),
-    };
-    return &f.hdr;
-}
-
-const QueueTakeFrame = struct {
-    hdr: abi.TkyCoroFrame,
-    queue: abi.TkyVal = .{},
-};
-
-fn queueTakeResume(
-    ctx: ?*abi.TkyFiberCtx,
-    _: ?*const abi.TkyEnv,
-    raw: ?*abi.TkyCoroFrame,
-    _: c_int,
-    _: abi.TkyVal,
-    out_status: ?*c_int,
-    out_val: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    const f: *QueueTakeFrame = @ptrCast(@alignCast(raw.?));
-    return fiber.tky_coro_park_queue_take(ctx.?, f.queue, 1, &f.hdr, out_status.?, out_val.?);
-}
-
-fn queueTakeDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-    const f: *QueueTakeFrame = @ptrCast(@alignCast(raw.?));
-    rc.release(f.queue);
-    rc.tky_shared_env_unref(f.hdr.owned_env);
-    rc.tky_coro_free(@ptrCast(f), @sizeOf(QueueTakeFrame));
-}
-
-fn queueTakeCreate(captures: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
-    const f: *QueueTakeFrame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(QueueTakeFrame)).?));
-    f.* = .{
-        .hdr = .{ .resume_fn = queueTakeResume, .drop_fn = queueTakeDrop },
-        .queue = rc.retain(captures.?[0]),
-    };
-    return &f.hdr;
-}
-
-const YieldAndCheckMaskFrame = struct {
-    hdr: abi.TkyCoroFrame,
-    log: abi.TkyVal = .{},
-    id: i64 = 0,
-    expect_masked: bool = false,
-};
-
-fn yieldMaskResume(
-    ctx: ?*abi.TkyFiberCtx,
-    _: ?*const abi.TkyEnv,
-    raw: ?*abi.TkyCoroFrame,
-    _: c_int,
-    _: abi.TkyVal,
-    out_status: ?*c_int,
-    out_val: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    const f: *YieldAndCheckMaskFrame = @ptrCast(@alignCast(raw.?));
-    if (f.hdr.state == 0) {
-        if (f.expect_masked) {
-            std.debug.assert(@atomicLoad(u32, &ctx.?.cancel_mask_depth, .acquire) > 0);
-        }
-        return fiber.tky_coro_park_yield(ctx.?, 1, &f.hdr);
-    }
-    if (f.expect_masked) {
-        std.debug.assert(@atomicLoad(u32, &ctx.?.cancel_mask_depth, .acquire) > 0);
-    }
-    const prev = rc.tky_ref_get(f.log);
-    rc.tky_ref_set(f.log, prev * 10 + f.id);
-    out_status.?.* = abi.TKY_DONE_OK;
-    out_val.?.value = abi.tkyUnit();
-    return abi.TKY_CORO_READY;
-}
-
-fn yieldMaskDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-    const f: *YieldAndCheckMaskFrame = @ptrCast(@alignCast(raw.?));
-    rc.release(f.log);
-    rc.tky_shared_env_unref(f.hdr.owned_env);
-    rc.tky_coro_free(@ptrCast(f), @sizeOf(YieldAndCheckMaskFrame));
-}
-
-fn yieldMaskCreate(captures: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
-    const f: *YieldAndCheckMaskFrame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(YieldAndCheckMaskFrame)).?));
-    f.* = .{
-        .hdr = .{ .resume_fn = yieldMaskResume, .drop_fn = yieldMaskDrop },
-        .log = rc.retain(captures.?[0]),
-        .id = captures.?[1].payload.i64_val,
-        .expect_masked = captures.?[2].payload.b_val,
-    };
-    return &f.hdr;
-}
-
-fn dummyLegacy(
-    _: ?*abi.TkyFiberCtx,
-    _: ?*const abi.TkyEnv,
-    _: ?[*]const abi.TkyVal,
-    _: u32,
-    _: ?[*]const abi.TkyVal,
-    out: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    out.?.value = abi.tkyUnit();
-    return abi.TKY_DONE_OK;
-}
-
-fn failErrCreate(_: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
-    const S = struct {
-        fn res(_: ?*abi.TkyFiberCtx, _: ?*const abi.TkyEnv, _: ?*abi.TkyCoroFrame, _: c_int, _: abi.TkyVal, out_status: ?*c_int, out_val: ?*abi.TkyOutcome) callconv(.c) c_int {
-            out_status.?.* = abi.TKY_DONE_ERR;
-            out_val.?.value = abi.tkyInt(-42);
-            return abi.TKY_CORO_READY;
-        }
-        fn drp(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-            rc.tky_coro_free(@ptrCast(raw.?), @sizeOf(abi.TkyCoroFrame));
-        }
-    };
-    const f: *abi.TkyCoroFrame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(abi.TkyCoroFrame)).?));
-    f.* = .{ .resume_fn = S.res, .drop_fn = S.drp };
-    return f;
-}
-
-fn failAfterSleepCreate(captures: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
-    const S = struct {
-        const Frame = struct { hdr: abi.TkyCoroFrame, ms: i64 };
-        fn res(ctx: ?*abi.TkyFiberCtx, _: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, _: c_int, _: abi.TkyVal, out_status: ?*c_int, out_val: ?*abi.TkyOutcome) callconv(.c) c_int {
-            const f: *Frame = @ptrCast(@alignCast(raw.?));
-            if (f.hdr.state == 0) {
-                return fiber.tky_coro_park_sleep_ms(ctx.?, f.ms, 1, &f.hdr, out_status.?, out_val.?);
-            }
-            out_status.?.* = abi.TKY_DONE_ERR;
-            out_val.?.value = abi.tkyInt(-7);
-            return abi.TKY_CORO_READY;
-        }
-        fn drp(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-            rc.tky_coro_free(@ptrCast(raw.?), @sizeOf(Frame));
-        }
-    };
-    const f: *S.Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(S.Frame)).?));
-    f.* = .{ .hdr = .{ .resume_fn = S.res, .drop_fn = S.drp }, .ms = captures.?[0].payload.i64_val };
-    return &f.hdr;
-}
-
-fn syncSafeFn(
-    _: ?*abi.TkyFiberCtx,
-    env: ?*const abi.TkyEnv,
-    captures: ?[*]const abi.TkyVal,
-    argc: u32,
-    argv: ?[*]const abi.TkyVal,
-    out: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    _ = argc;
-    const cap_bonus: i64 = if (env) |e| (if (e.caps[2].tag == abi.TKY_TAG_INT) e.caps[2].payload.i64_val else 0) else 0;
-    out.?.value = abi.tkyInt(captures.?[0].payload.i64_val + argv.?[0].payload.i64_val + cap_bonus);
-    return abi.TKY_DONE_OK;
-}
-
-fn hybridMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
-    const sl0 = fiber.tky_rt_stackless_fibers_spawned();
-
-    // 1. Stackless fiber_zip + sleep + SYNC_SAFE
-    const ref_cnt = rc.tky_ref_new(0);
-    const l_caps = [_]abi.TkyVal{ abi.tkyInt(2), abi.tkyInt(10), ref_cnt };
-    const r_caps = [_]abi.TkyVal{ abi.tkyInt(2), abi.tkyInt(20), ref_cnt };
-    const l_thunk = rc.tky_closure_new_coro(sleepAndAddLegacy, sleepAndAddCreate, abi.TKY_CLOS_FLAG_NONE, 3, &l_caps);
-    const r_thunk = rc.tky_closure_new_coro(sleepAndAddLegacy, sleepAndAddCreate, abi.TKY_CLOS_FLAG_NONE, 3, &r_caps);
-    const zip_frame = fiber.tky_coro_new_fiber_zip(env, l_thunk, r_thunk);
-    var res: abi.TkyOutcome = .{};
-    var st = fiber.tky_coro_drive_sync(ctx.?, env, zip_frame, &res);
-    std.debug.assert(st == abi.TKY_DONE_OK);
-    std.debug.assert(rc.tky_box_get(res.value, 0).payload.i64_val == 10);
-    std.debug.assert(rc.tky_box_get(res.value, 1).payload.i64_val == 20);
-    std.debug.assert(rc.tky_ref_get(ref_cnt) == 2);
-    rc.release(res.value);
-    rc.release(l_thunk);
-    rc.release(r_thunk);
-    std.debug.assert(fiber.tky_rt_stackless_fibers_spawned() >= sl0 + 2);
-
-    // 2. Stackless fiber_all error priority (ERR > CANCELLED)
-    const sleep_long_caps = [_]abi.TkyVal{ abi.tkyInt(5000), abi.tkyInt(1), ref_cnt };
-    const err_delay_caps = [_]abi.TkyVal{abi.tkyInt(5)};
-    const t0 = rc.tky_closure_new_coro(sleepAndAddLegacy, sleepAndAddCreate, abi.TKY_CLOS_FLAG_NONE, 3, &sleep_long_caps);
-    const t1 = rc.tky_closure_new_coro(dummyLegacy, failAfterSleepCreate, abi.TKY_CLOS_FLAG_NONE, 1, &err_delay_caps);
-    const all_arr = [_]abi.TkyVal{ t0, t1 };
-    const all_list = collections.tky_array_new(2, &all_arr);
-    const all_frame = fiber.tky_coro_new_fiber_all_array(env, all_list);
-    st = fiber.tky_coro_drive_sync(ctx.?, env, all_frame, &res);
-    std.debug.assert(st == abi.TKY_DONE_ERR);
-    std.debug.assert(res.value.payload.i64_val == -7);
-    rc.release(all_list);
-    rc.release(t0);
-    rc.release(t1);
-
-    // 3. Stackless fiber_race + timeout (loser cancelled, timer is stackless)
-    const fast_caps = [_]abi.TkyVal{ abi.tkyInt(1), abi.tkyInt(55), ref_cnt };
-    const fast = rc.tky_closure_new_coro(sleepAndAddLegacy, sleepAndAddCreate, abi.TKY_CLOS_FLAG_NONE, 3, &fast_caps);
-    const slow = rc.tky_closure_new_coro(sleepAndAddLegacy, sleepAndAddCreate, abi.TKY_CLOS_FLAG_NONE, 3, &sleep_long_caps);
-    const race_frame = fiber.tky_coro_new_fiber_race(env, fast, slow);
-    st = fiber.tky_coro_drive_sync(ctx.?, env, race_frame, &res);
-    std.debug.assert(st == abi.TKY_DONE_OK and res.value.payload.i64_val == 55);
-    const to_frame = fiber.tky_coro_new_clock_timeout(env, 10, slow);
-    st = fiber.tky_coro_drive_sync(ctx.?, env, to_frame, &res);
-    std.debug.assert(st == abi.TKY_DONE_ERR and rc.tky_box_tag(res.value) == abi.BUILTIN_TIMEOUT_ERROR_TAG);
-    rc.release(res.value);
-    rc.release(fast);
-    rc.release(slow);
-
-    // 4. Stackless deferred, bounded queue, semaphore
-    const d = fiber.tky_deferred_make();
-    const d_caps = [_]abi.TkyVal{d};
-    const d_waiter = rc.tky_closure_new_coro(dummyLegacy, deferredWaitCreate, abi.TKY_CLOS_FLAG_NONE, 1, &d_caps);
-    var fh_out: abi.TkyOutcome = .{};
-    st = fiber.tky_fiber_fork(ctx.?, env, d_waiter, &fh_out);
-    std.debug.assert(st == abi.TKY_DONE_OK);
-    _ = fiber.tky_clock_sleep_ms(ctx.?, 3);
-    std.debug.assert(fiber.tky_deferred_succeed(d, abi.tkyInt(123)));
-    st = fiber.tky_fiber_join(ctx.?, fh_out.value, &res);
-    std.debug.assert(st == abi.TKY_DONE_OK and res.value.payload.i64_val == 123);
-    rc.release(fh_out.value);
-    rc.release(d_waiter);
-    rc.release(d);
-
-    const q = fiber.tky_queue_bounded(1);
-    const q_caps1 = [_]abi.TkyVal{ q, abi.tkyInt(10) };
-    const q_caps2 = [_]abi.TkyVal{ q, abi.tkyInt(20) };
-    const q_q = [_]abi.TkyVal{q};
-    const q_off1 = rc.tky_closure_new_coro(dummyLegacy, queueOfferCreate, abi.TKY_CLOS_FLAG_NONE, 2, &q_caps1);
-    const q_off2 = rc.tky_closure_new_coro(dummyLegacy, queueOfferCreate, abi.TKY_CLOS_FLAG_NONE, 2, &q_caps2);
-    const q_tak1 = rc.tky_closure_new_coro(dummyLegacy, queueTakeCreate, abi.TKY_CLOS_FLAG_NONE, 1, &q_q);
-    const q_tak2 = rc.tky_closure_new_coro(dummyLegacy, queueTakeCreate, abi.TKY_CLOS_FLAG_NONE, 1, &q_q);
-    const q_list_arr = [_]abi.TkyVal{ q_off1, q_off2, q_tak1, q_tak2 };
-    const q_list = collections.tky_array_new(4, &q_list_arr);
-    st = fiber.tky_coro_drive_sync(ctx.?, env, fiber.tky_coro_new_fiber_all_array(env, q_list), &res);
-    std.debug.assert(st == abi.TKY_DONE_OK);
-    std.debug.assert(fiber.tky_queue_size(q) == 0);
-    rc.release(res.value);
-    rc.release(q_list);
-    for (q_list_arr) |v| rc.release(v);
-    rc.release(q);
-
-    const sem = fiber.tky_semaphore_make(1);
-    const sem_in_use = rc.tky_ref_new(0);
-    const sem_max = rc.tky_ref_new(0);
-    const SemBody = struct {
-        const Frame = struct { hdr: abi.TkyCoroFrame, cur: abi.TkyVal, max: abi.TkyVal };
-        fn r(c2: ?*abi.TkyFiberCtx, _: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, _: c_int, _: abi.TkyVal, os2: ?*c_int, ov2: ?*abi.TkyOutcome) callconv(.c) c_int {
-            const f: *Frame = @ptrCast(@alignCast(raw.?));
-            if (f.hdr.state == 0) {
-                const now = rc.tky_ref_inc(f.cur);
-                if (now > rc.tky_ref_get(f.max)) rc.tky_ref_set(f.max, now);
-                return fiber.tky_coro_park_sleep_ms(c2.?, 2, 1, &f.hdr, os2.?, ov2.?);
-            }
-            rc.tky_ref_set(f.cur, rc.tky_ref_get(f.cur) - 1);
-            os2.?.* = abi.TKY_DONE_OK;
-            ov2.?.value = abi.tkyUnit();
-            return abi.TKY_CORO_READY;
-        }
-        fn drp(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-            const f: *Frame = @ptrCast(@alignCast(raw.?));
-            rc.release(f.cur);
-            rc.release(f.max);
-            rc.tky_coro_free(@ptrCast(f), @sizeOf(Frame));
-        }
-        fn mk(caps: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
-            const f: *Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(Frame)).?));
-            f.* = .{ .hdr = .{ .resume_fn = r, .drop_fn = drp }, .cur = rc.retain(caps.?[0]), .max = rc.retain(caps.?[1]) };
-            return &f.hdr;
-        }
-    };
-    const sb_caps = [_]abi.TkyVal{ sem_in_use, sem_max };
-    const sem_body = rc.tky_closure_new_coro(dummyLegacy, SemBody.mk, abi.TKY_CLOS_FLAG_NONE, 2, &sb_caps);
-    const sem_wrap_mk = struct {
-        const Frame = struct { hdr: abi.TkyCoroFrame, sem: abi.TkyVal, body: abi.TkyVal };
-        fn r(c2: ?*abi.TkyFiberCtx, e2: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, _: c_int, _: abi.TkyVal, _: ?*c_int, _: ?*abi.TkyOutcome) callconv(.c) c_int {
-            const f: *Frame = @ptrCast(@alignCast(raw.?));
-            return fiber.tky_coro_replace_frame(c2.?, fiber.tky_coro_new_sem_with_permits(e2, f.sem, 1, f.body), &f.hdr);
-        }
-        fn drp(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-            const f: *Frame = @ptrCast(@alignCast(raw.?));
-            rc.release(f.sem);
-            rc.release(f.body);
-            rc.tky_coro_free(@ptrCast(f), @sizeOf(Frame));
-        }
-        fn mk(caps: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
-            const f: *Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(Frame)).?));
-            f.* = .{ .hdr = .{ .resume_fn = r, .drop_fn = drp }, .sem = rc.retain(caps.?[0]), .body = rc.retain(caps.?[1]) };
-            return &f.hdr;
-        }
-    }.mk;
-    const sw_caps = [_]abi.TkyVal{ sem, sem_body };
-    const sw = rc.tky_closure_new_coro(dummyLegacy, sem_wrap_mk, abi.TKY_CLOS_FLAG_NONE, 2, &sw_caps);
-    const sw_arr = [_]abi.TkyVal{ sw, sw, sw, sw };
-    const sw_list = collections.tky_array_new(4, &sw_arr);
-    st = fiber.tky_coro_drive_sync(ctx.?, env, fiber.tky_coro_new_fiber_all_array(env, sw_list), &res);
-    std.debug.assert(st == abi.TKY_DONE_OK and rc.tky_ref_get(sem_max) == 1);
-    rc.release(res.value);
-    rc.release(sw_list);
-    rc.release(sw);
-    rc.release(sem_body);
-    rc.release(sem_max);
-    rc.release(sem_in_use);
-    rc.release(sem);
-
-    // 5. Stackless scope_acquire_release + ensuring + on_interrupt with suspending masked finalizers
-    const log = rc.tky_ref_new(0);
-    const acq_caps = [_]abi.TkyVal{ log, abi.tkyInt(1), abi.tkyBool(false) };
-    const fin_caps = [_]abi.TkyVal{ log, abi.tkyInt(2), abi.tkyBool(true) };
-    const int_caps = [_]abi.TkyVal{ log, abi.tkyInt(3), abi.tkyBool(true) };
-    const acq_fn = rc.tky_closure_new_coro(dummyLegacy, yieldMaskCreate, abi.TKY_CLOS_FLAG_NONE, 3, &acq_caps);
-    const fin_fn = rc.tky_closure_new_coro(dummyLegacy, yieldMaskCreate, abi.TKY_CLOS_FLAG_NONE, 3, &fin_caps);
-    const int_fn = rc.tky_closure_new_coro(dummyLegacy, yieldMaskCreate, abi.TKY_CLOS_FLAG_NONE, 3, &int_caps);
-    const err_body = rc.tky_closure_new_coro(dummyLegacy, failErrCreate, abi.TKY_CLOS_FLAG_NONE, 0, null);
-    st = fiber.tky_coro_drive_sync(ctx.?, env, fiber.tky_coro_new_scope_ensuring(env, err_body, fin_fn), &res);
-    std.debug.assert(st == abi.TKY_DONE_ERR and rc.tky_ref_get(log) == 2);
-    std.debug.assert(@atomicLoad(u32, &ctx.?.cancel_mask_depth, .acquire) == 0);
-    st = fiber.tky_coro_drive_sync(ctx.?, env, fiber.tky_coro_new_scope_acquire_release(env, acq_fn, fin_fn, err_body), &res);
-    std.debug.assert(st == abi.TKY_DONE_ERR and rc.tky_ref_get(log) == 212);
-    std.debug.assert(@atomicLoad(u32, &ctx.?.cancel_mask_depth, .acquire) == 0);
-    st = fiber.tky_coro_drive_sync(ctx.?, env, fiber.tky_coro_new_scope_on_interrupt(env, err_body, int_fn), &res);
-    std.debug.assert(st == abi.TKY_DONE_ERR and rc.tky_ref_get(log) == 212); // not cancelled, hook skipped
-    rc.release(err_body);
-    rc.release(int_fn);
-    rc.release(fin_fn);
-    rc.release(acq_fn);
-    rc.release(log);
-
-    // 6. Layer provide (pure) + non-coro SYNC_SAFE closure runs inline (no coro frame)
-    const sync_cap = abi.tkyInt(100);
-    const sync_cls = rc.tky_closure_new_coro(syncSafeFn, null, abi.TKY_CLOS_FLAG_SYNC_SAFE, 1, @ptrCast(&sync_cap));
-    const one_arg = [_]abi.TkyVal{abi.tkyInt(5)};
-    std.debug.assert(fiber.tky_coro_from_closure(sync_cls, 1, &one_arg) == null);
-    const layer = rc.tky_layer_single(2, abi.tkyInt(7));
-    const BodyWrap = struct {
-        const Frame = struct { hdr: abi.TkyCoroFrame, cls: abi.TkyVal };
-        fn r(c2: ?*abi.TkyFiberCtx, e2: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, _: c_int, _: abi.TkyVal, os2: ?*c_int, ov2: ?*abi.TkyOutcome) callconv(.c) c_int {
-            const f: *Frame = @ptrCast(@alignCast(raw.?));
-            const arg = [_]abi.TkyVal{abi.tkyInt(5)};
-            os2.?.* = rc.tky_closure_call(c2, e2, f.cls, 1, &arg, ov2);
-            return abi.TKY_CORO_READY;
-        }
-        fn drp(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-            const f: *Frame = @ptrCast(@alignCast(raw.?));
-            rc.release(f.cls);
-            rc.tky_coro_free(@ptrCast(f), @sizeOf(Frame));
-        }
-        fn mk(caps: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
-            const f: *Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(Frame)).?));
-            f.* = .{ .hdr = .{ .resume_fn = r, .drop_fn = drp }, .cls = rc.retain(caps.?[0]) };
-            return &f.hdr;
-        }
-    };
-    const bw = rc.tky_closure_new_coro(dummyLegacy, BodyWrap.mk, abi.TKY_CLOS_FLAG_NONE, 1, @ptrCast(&sync_cls));
-    st = rc.tky_closure_call(ctx, env, sync_cls, 1, &one_arg, &res);
-    std.debug.assert(st == abi.TKY_DONE_OK and res.value.payload.i64_val == 105);
-    st = fiber.tky_coro_drive_sync(ctx.?, env, fiber.tky_coro_new_layer_provide(env, layer, bw), &res);
-    std.debug.assert(st == abi.TKY_DONE_OK and res.value.payload.i64_val == 112);
-    rc.release(bw);
-    rc.release(layer);
-    rc.release(sync_cls);
-    rc.release(ref_cnt);
-
-    // 8. schedule_retry with stackless body
-    const retry_cnt = rc.tky_ref_new(0);
-    const RetryBody = struct {
-        const Frame = struct { hdr: abi.TkyCoroFrame, cnt: abi.TkyVal };
-        fn r(_: ?*abi.TkyFiberCtx, _: ?*const abi.TkyEnv, raw: ?*abi.TkyCoroFrame, _: c_int, _: abi.TkyVal, os2: ?*c_int, ov2: ?*abi.TkyOutcome) callconv(.c) c_int {
-            const f: *Frame = @ptrCast(@alignCast(raw.?));
-            const n = rc.tky_ref_inc(f.cnt);
-            if (n < 3) {
-                os2.?.* = abi.TKY_DONE_ERR;
-                ov2.?.value = abi.tkyInt(-1);
-            } else {
-                os2.?.* = abi.TKY_DONE_OK;
-                ov2.?.value = abi.tkyInt(n);
-            }
-            return abi.TKY_CORO_READY;
-        }
-        fn drp(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-            const f: *Frame = @ptrCast(@alignCast(raw.?));
-            rc.release(f.cnt);
-            rc.tky_coro_free(@ptrCast(f), @sizeOf(Frame));
-        }
-        fn mk(caps: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
-            const f: *Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(Frame)).?));
-            f.* = .{ .hdr = .{ .resume_fn = r, .drop_fn = drp }, .cnt = rc.retain(caps.?[0]) };
-            return &f.hdr;
-        }
-    };
-    const rbody = rc.tky_closure_new_coro(dummyLegacy, RetryBody.mk, abi.TKY_CLOS_FLAG_NONE, 1, @ptrCast(&retry_cnt));
-    const sched = fiber.tky_schedule_recurs(4);
-    st = fiber.tky_coro_drive_sync(ctx.?, env, fiber.tky_coro_new_schedule_retry(env, sched, rbody), &res);
-    std.debug.assert(st == abi.TKY_DONE_OK and res.value.payload.i64_val == 3);
-    rc.release(sched);
-    rc.release(rbody);
-    rc.release(retry_cnt);
-
-    out.?.value = abi.tkyUnit();
-    return abi.TKY_DONE_OK;
-}
-
-test "stackless_runtime: compact sizes, stackless combinators, inline sync closures, zero leaks" {
-    _ = c.pthread_mutex_lock(&g_rt_test_mu);
-    defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
-
-    try std.testing.expect(@sizeOf(fiber.TkyFiber) <= 160);
-    try std.testing.expectEqual(@as(usize, 40), @sizeOf(abi.TkyCoroFrame));
-    try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.TkyClosure));
-
-    const base = rc.tky_live_allocations();
-    _ = setenv("TKY_WORKERS", "4", 1);
-    try std.testing.expectEqual(@as(c_int, 0), fiber.tky_runtime_run(hybridMain));
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
 
@@ -1862,7 +1315,7 @@ test "flat_array: alloc/drop, COW, cross-layout eq/hash, NaN/-0.0, demotion, sim
     try std.testing.expectEqual(mf.payload.obj, frozen_f.payload.obj);
     try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_F64, frozen_f.payload.obj.?.tag);
     var out_f64: [4]f64 = @splat(0.0);
-    buffer.tky_simd_from_array(frozen_f, @intFromEnum(abi.TkySimdElem.f64), 4, &out_f64);
+    buffer.tky_simd_from_array(frozen_f, @backingInt(abi.TkySimdElem.f64), 4, &out_f64);
     try std.testing.expectEqualSlices(f64, &expected_f64, &out_f64);
     rc.tky_promote_shared_val(frozen_f);
     try std.testing.expectEqual(abi.SHARED_ATOMIC, abi.objMeta(frozen_f.payload.obj.?).shared);
@@ -1876,7 +1329,7 @@ test "flat_array: alloc/drop, COW, cross-layout eq/hash, NaN/-0.0, demotion, sim
     for (expected_i64) |x| collections.tky_mut_array_push_i64_slow(mi2_v, x);
     const frozen_i = collections.tky_mut_array_to_array(mi2);
     var out_i64: [4]i64 = @splat(0);
-    buffer.tky_simd_from_array(frozen_i, @intFromEnum(abi.TkySimdElem.i64), 4, &out_i64);
+    buffer.tky_simd_from_array(frozen_i, @backingInt(abi.TkySimdElem.i64), 4, &out_i64);
     try std.testing.expectEqualSlices(i64, &expected_i64, &out_i64);
     rc.release(mi2);
     rc.release(frozen_i);
@@ -2131,921 +1584,338 @@ test "fiber join supports sequential double join and concurrent multi-waiter ret
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
 
-test "byte slab rejects elem_size == 1 indexed reads" {
+const tests_coro = @import("tests_coro.zig");
+const dummyLegacy = tests_coro.dummyLegacy;
+test {
+    _ = @import("tests_coro.zig");
+}
+test {
+    _ = @import("tests_values.zig");
+}
+
+test "security regressions: atomic_int_array, collection hashing, os nofollow/symlink/nul/tmp/umask/cov" {
     _ = c.pthread_mutex_lock(&g_rt_test_mu);
     defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
-
     const base = rc.tky_live_allocations();
 
-    const sb = buffer.tky_slab_alloc_bytes(16);
-    const opt = buffer.tky_slab_get_opt(sb, 0);
-    try std.testing.expectEqual(@as(u32, 0), rc.tky_box_tag(opt));
+    // 1. AtomicIntArray rejects forged TKY_OBJ_RECORD handles
+    const arr = buffer.tky_atomic_int_array_new(4, 10);
+    try std.testing.expectEqual(@as(i64, 4), buffer.tky_atomic_int_array_len(arr));
+    try std.testing.expectEqual(@as(i64, 10), buffer.tky_atomic_int_array_load(arr, 1, 0));
+    try std.testing.expect(buffer.tky_atomic_int_array_store(arr, 1, 20, 0));
+    try std.testing.expectEqual(@as(i64, 20), buffer.tky_atomic_int_array_fetch_add(arr, 1, 5, 0));
+    try std.testing.expectEqual(@as(i64, 25), buffer.tky_atomic_int_array_fetch_sub(arr, 1, 3, 0));
+    try std.testing.expect(buffer.tky_atomic_int_array_cas(arr, 1, 22, 99, 0));
+    try std.testing.expectEqual(@as(i64, 99), buffer.tky_atomic_int_array_load(arr, 1, 0));
+    rc.release(arr);
 
-    rc.release(opt);
-    rc.release(sb);
-    try std.testing.expectEqual(base, rc.tky_live_allocations());
-}
-
-test "buffer slice and search safely handle oversized i64 bounds" {
-    _ = c.pthread_mutex_lock(&g_rt_test_mu);
-    defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
-
-    const base = rc.tky_live_allocations();
-
-    const src = buffer.tky_mut_buf_new();
-    const dst = buffer.tky_mut_buf_new();
-    const text = string.tky_str_new("abcdef", 6);
-    buffer.tky_mut_buf_push_str(src, text);
-    buffer.tky_mut_buf_push_buf_slice(dst, src, 2, @as(i64, 1) << 33);
-    try std.testing.expectEqual(@as(i64, 4), buffer.tky_mut_buf_len(dst));
-    const out1 = buffer.tky_mut_buf_to_string(dst);
-    try std.testing.expect(strEqBytes(out1, "cdef"));
-    rc.release(out1);
-
-    buffer.tky_mut_buf_push_buf_slice(dst, src, 1, std.math.maxInt(i64));
-    const out2 = buffer.tky_mut_buf_to_string(dst);
-    try std.testing.expect(strEqBytes(out2, "cdefbcdef"));
-    rc.release(out2);
-
-    try std.testing.expectEqual(@as(i64, -1), buffer.tky_mut_buf_index_of_byte(src, 'a', @as(i64, 1) << 33));
-    try std.testing.expectEqual(@as(i64, 3), buffer.tky_mut_buf_index_of_byte(src, 'd', 0));
-
-    rc.release(text);
-    rc.release(dst);
-    rc.release(src);
-    try std.testing.expectEqual(base, rc.tky_live_allocations());
-}
-
-test "mul128Limbs matches wrapping u128 multiplication across edge cases" {
-    const cases = [_]struct { a: u128, b: u128 }{
-        .{ .a = 0, .b = 0 },
-        .{ .a = 1, .b = 1 },
-        .{ .a = 0xffff_ffff, .b = 0xffff_ffff },
-        .{ .a = 0x1_0000_0000, .b = 0x1_0000_0000 },
-        .{ .a = std.math.maxInt(u64), .b = std.math.maxInt(u64) },
-        .{ .a = std.math.maxInt(u128), .b = std.math.maxInt(u128) },
-        .{ .a = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, .b = 0xf0e1_d2c3_b4a5_9687_7869_5a4b_3c2d_1e0f },
-        .{ .a = (@as(u128, 0xffff_ffff_0000_0001) << 64) | 0xffff_ffff_ffff_ffff, .b = (@as(u128, 0x0000_0001_ffff_ffff) << 64) | 0x8000_0000_0000_0001 },
+    const forged_fields = [_]abi.TkyVal{
+        abi.tkyInt(0x544B5941544D4152),
+        abi.tkyInt(16),
+        abi.tkyInt(0x1000),
     };
-    for (cases) |tc| {
-        const expected = tc.a *% tc.b;
-        const got = abi.mul128Limbs(@truncate(tc.a), @truncate(tc.a >> 64), @truncate(tc.b), @truncate(tc.b >> 64));
-        try std.testing.expectEqual(@as(u64, @truncate(expected)), got[0]);
-        try std.testing.expectEqual(@as(u64, @truncate(expected >> 64)), got[1]);
-    }
-}
+    const forged = rc.tky_box_new(abi.TKY_OBJ_RECORD, 0, 3, &forged_fields);
+    try std.testing.expectEqual(@as(i64, 0), buffer.tky_atomic_int_array_len(forged));
+    try std.testing.expectEqual(@as(i64, 0), buffer.tky_atomic_int_array_load(forged, 0, 0));
+    try std.testing.expect(!buffer.tky_atomic_int_array_store(forged, 0, 1, 0));
+    try std.testing.expectEqual(@as(i64, 0), buffer.tky_atomic_int_array_fetch_add(forged, 0, 1, 0));
+    try std.testing.expectEqual(@as(i64, 0), buffer.tky_atomic_int_array_fetch_sub(forged, 0, 1, 0));
+    try std.testing.expect(!buffer.tky_atomic_int_array_cas(forged, 0, 0, 1, 0));
+    rc.release(forged);
 
-test "narrow packed arrays (1B/2B/4B/U64): constructors, sign/zero ext, COW, slice, concat, eq/cmp/hash, ensure_layout" {
-    const base = rc.tky_live_allocations();
+    // 2. Order-independent deterministic hashing for IMAP and SET
+    const ka = string.tky_str_from_cstr("alpha");
+    const kb = string.tky_str_from_cstr("beta");
+    const m0 = collections.tky_imap_empty();
+    const m1a = collections.tky_imap_set(m0, ka, abi.tkyInt(1));
+    const m1 = collections.tky_imap_set(m1a, kb, abi.tkyInt(2));
+    const m2a = collections.tky_imap_set(m0, kb, abi.tkyInt(2));
+    const m2 = collections.tky_imap_set(m2a, ka, abi.tkyInt(1));
+    try std.testing.expect(rc.tky_val_eq(m1, m2));
+    try std.testing.expectEqual(rc.tky_val_hash_i64(m1), rc.tky_val_hash_i64(m2));
+    try std.testing.expectEqual(rc.valHashKeyedU32(m1), rc.valHashKeyedU32(m2));
+    rc.release(m2);
+    rc.release(m2a);
+    rc.release(m1);
+    rc.release(m1a);
+    rc.release(m0);
 
-    // 1. All integer/bool layouts (1B/2B/4B/8B) via push, get, slice, concat, clone, eq, cmp, hash, pop, clear
-    const int_cases = [_]struct {
-        layout: u32,
-        elem_size: usize,
-        v0: i64,
-        v1: i64,
-        v2: i64,
-        exp_tag: u32,
-        exp0: i64,
-        exp1: i64,
-    }{
-        .{ .layout = abi.TKY_ARRAY_LAYOUT_I8, .elem_size = 1, .v0 = -128, .v1 = 127, .v2 = -1, .exp_tag = abi.TKY_TAG_INT, .exp0 = -128, .exp1 = 127 },
-        .{ .layout = abi.TKY_ARRAY_LAYOUT_U8, .elem_size = 1, .v0 = 0, .v1 = 255, .v2 = 42, .exp_tag = abi.TKY_TAG_UINT, .exp0 = 0, .exp1 = 255 },
-        .{ .layout = abi.TKY_ARRAY_LAYOUT_BOOL, .elem_size = 1, .v0 = 0, .v1 = 1, .v2 = 1, .exp_tag = abi.TKY_TAG_BOOL, .exp0 = 0, .exp1 = 1 },
-        .{ .layout = abi.TKY_ARRAY_LAYOUT_I16, .elem_size = 2, .v0 = -32768, .v1 = 32767, .v2 = -77, .exp_tag = abi.TKY_TAG_INT, .exp0 = -32768, .exp1 = 32767 },
-        .{ .layout = abi.TKY_ARRAY_LAYOUT_U16, .elem_size = 2, .v0 = 0, .v1 = 65535, .v2 = 1234, .exp_tag = abi.TKY_TAG_UINT, .exp0 = 0, .exp1 = 65535 },
-        .{ .layout = abi.TKY_ARRAY_LAYOUT_I32, .elem_size = 4, .v0 = -2147483648, .v1 = 2147483647, .v2 = -99999, .exp_tag = abi.TKY_TAG_INT, .exp0 = -2147483648, .exp1 = 2147483647 },
-        .{ .layout = abi.TKY_ARRAY_LAYOUT_U32, .elem_size = 4, .v0 = 0, .v1 = 4294967295, .v2 = 77777, .exp_tag = abi.TKY_TAG_UINT, .exp0 = 0, .exp1 = 4294967295 },
-        .{ .layout = abi.TKY_ARRAY_LAYOUT_U64, .elem_size = 8, .v0 = 0, .v1 = -1, .v2 = 999, .exp_tag = abi.TKY_TAG_UINT, .exp0 = 0, .exp1 = -1 },
-    };
-
-    for (int_cases) |tc| {
-        try std.testing.expectEqual(tc.elem_size, collections.vecElemSize(tc.layout));
-        var a = collections.tky_array_empty_layout(tc.layout);
-        try std.testing.expectEqual(tc.layout, a.payload.obj.?.tag);
-
-        const a1 = collections.tky_array_push_i64_layout(a, tc.v0, tc.layout);
-        rc.release(a);
-        a = a1;
-        const a2 = collections.tky_array_push_i64_layout(a, tc.v1, tc.layout);
-        rc.release(a);
-        a = a2;
-        const a3 = collections.tky_array_push_i64_layout(a, tc.v2, tc.layout);
-        rc.release(a);
-        a = a3;
-        try std.testing.expectEqual(tc.layout, a.payload.obj.?.tag);
-        try std.testing.expectEqual(@as(i64, 3), collections.tky_array_len(a));
-
-        const g0 = collections.tky_array_get(a, 0);
-        const g1 = collections.tky_array_get(a, 1);
-        try std.testing.expectEqual(tc.exp_tag, g0.tag);
-        try std.testing.expectEqual(tc.exp_tag, g1.tag);
-        if (tc.exp_tag == abi.TKY_TAG_BOOL) {
-            try std.testing.expectEqual(tc.exp0 != 0, g0.payload.b_val);
-            try std.testing.expectEqual(tc.exp1 != 0, g1.payload.b_val);
-        } else if (tc.exp_tag == abi.TKY_TAG_UINT) {
-            try std.testing.expectEqual(@as(u64, @bitCast(tc.exp0)), g0.payload.u64_val);
-            try std.testing.expectEqual(@as(u64, @bitCast(tc.exp1)), g1.payload.u64_val);
-        } else {
-            try std.testing.expectEqual(tc.exp0, g0.payload.i64_val);
-            try std.testing.expectEqual(tc.exp1, g1.payload.i64_val);
-        }
-
-        // Shared COW set keeps original unmodified
-        const keep = rc.retain(a);
-        const shared_set = collections.tky_array_unsafe_set_i64_layout(a, 0, tc.v2, tc.layout);
-        rc.release(keep);
-        try std.testing.expectEqual(tc.layout, shared_set.payload.obj.?.tag);
-        try std.testing.expect(!rc.tky_val_eq(a, shared_set));
-        try std.testing.expectEqual(g0.payload.u64_val, collections.tky_array_get(a, 0).payload.u64_val);
-
-        // Slice (non-empty and empty preserve layout)
-        const sl = collections.tky_array_slice_clamped(a, 1, 3);
-        try std.testing.expectEqual(tc.layout, sl.payload.obj.?.tag);
-        try std.testing.expectEqual(@as(i64, 2), collections.tky_array_len(sl));
-        const sl_empty = collections.tky_array_slice_clamped(a, 2, 2);
-        try std.testing.expectEqual(tc.layout, sl_empty.payload.obj.?.tag);
-        try std.testing.expectEqual(@as(i64, 0), collections.tky_array_len(sl_empty));
-
-        // Concat preserves layout (retain a so concat copies instead of mutating a in place)
-        const keep_cat = rc.retain(a);
-        const cat = collections.tky_array_concat(a, sl);
-        rc.release(keep_cat);
-        try std.testing.expectEqual(tc.layout, cat.payload.obj.?.tag);
-        try std.testing.expectEqual(@as(i64, 5), collections.tky_array_len(cat));
-        const chunks_in = [_]abi.TkyVal{ a, sl };
-        const carr = collections.tky_array_new(2, &chunks_in);
-        const cc = collections.tky_array_concat_chunks(carr);
-        try std.testing.expectEqual(tc.layout, cc.payload.obj.?.tag);
-        try std.testing.expect(rc.tky_val_eq(cat, cc));
-        try std.testing.expectEqual(@as(c_int, 0), rc.valCmpImpl(cat, cc));
-        try std.testing.expectEqual(rc.valHashU32(cat), rc.valHashU32(cc));
-
-        // Round-trip through VAL16 array -> new_layout -> eq/cmp/hash
-        const alen: usize = @intCast(collections.tky_array_len(a));
-        var box_elems: [8]abi.TkyVal = undefined;
-        for (0..alen) |bi| box_elems[bi] = collections.tky_array_get(a, @intCast(bi));
-        const boxed_arr = collections.tky_array_new(@intCast(alen), &box_elems);
-        for (0..alen) |bi| rc.release(box_elems[bi]);
-        try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, boxed_arr.payload.obj.?.tag);
-        try std.testing.expect(rc.tky_val_eq(a, boxed_arr));
-        try std.testing.expectEqual(@as(c_int, 0), rc.valCmpImpl(a, boxed_arr));
-        try std.testing.expectEqual(rc.valHashU32(a), rc.valHashU32(boxed_arr));
-
-        const from_l = collections.tky_array_new_layout(@intCast(alen), &box_elems, tc.layout);
-        try std.testing.expectEqual(tc.layout, from_l.payload.obj.?.tag);
-        try std.testing.expect(rc.tky_val_eq(a, from_l));
-
-        // ensure_layout on shared VAL16 array returns new narrow array without corrupting source
-        const keep_b = rc.retain(boxed_arr);
-        const norm_shared = collections.tky_array_ensure_layout(boxed_arr, tc.layout);
-        rc.release(keep_b);
-        try std.testing.expectEqual(tc.layout, norm_shared.payload.obj.?.tag);
-        try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, boxed_arr.payload.obj.?.tag);
-        try std.testing.expect(norm_shared.payload.obj != boxed_arr.payload.obj);
-        try std.testing.expect(rc.tky_val_eq(a, norm_shared));
-        rc.release(norm_shared);
-
-        // ensure_layout on unique VAL16 array packs in place
-        const norm_uniq = collections.tky_array_ensure_layout(boxed_arr, tc.layout);
-        try std.testing.expectEqual(tc.layout, norm_uniq.payload.obj.?.tag);
-        try std.testing.expect(rc.tky_val_eq(a, norm_uniq));
-        rc.release(boxed_arr);
-        rc.release(norm_uniq);
-
-        // MutableArray ensure_layout_inplace preserves box pointer identity
-        const box_for_mut = collections.tky_array_new(@intCast(alen), &box_elems);
-        const mut_box = collections.tky_mut_array_from_array(box_for_mut);
-        rc.release(box_for_mut);
-        const orig_ptr = mut_box.payload.obj;
-        collections.tky_mut_array_ensure_layout_obj_inplace(orig_ptr, tc.layout);
-        try std.testing.expectEqual(orig_ptr, mut_box.payload.obj);
-        try std.testing.expectEqual(tc.layout, mut_box.payload.obj.?.tag);
-        const mut_v: *abi.TkyVec = @ptrCast(@alignCast(orig_ptr.?));
-        collections.tky_mut_array_push_i64_layout_slow(mut_v, tc.v0, tc.layout);
-        const set_opt = collections.tky_mut_array_set_opt(mut_box, 0, abi.tkyInt(tc.v1));
-        rc.release(set_opt);
-        try std.testing.expectEqual(@as(usize, 4), mut_v.len);
-        const mut_empty = collections.tky_mut_array_with_capacity(8);
-        const empty_ptr = mut_empty.payload.obj;
-        collections.tky_mut_array_ensure_layout_obj_inplace(empty_ptr, tc.layout);
-        try std.testing.expectEqual(empty_ptr, mut_empty.payload.obj);
-        try std.testing.expectEqual(tc.layout, mut_empty.payload.obj.?.tag);
-        const mut_fl = collections.tky_mut_array_from_array_layout(a, tc.layout);
-        try std.testing.expectEqual(tc.layout, mut_fl.payload.obj.?.tag);
-        rc.release(mut_fl);
-        rc.release(mut_empty);
-        rc.release(mut_box);
-
-        // Demotion on mismatched element type
-        const mut_d = collections.tky_mut_array_new_layout(tc.layout);
-        const mut_dv: *abi.TkyVec = @ptrCast(@alignCast(mut_d.payload.obj.?));
-        collections.tky_mut_array_push_i64_layout_slow(mut_dv, tc.v0, tc.layout);
-        collections.tky_mut_array_push(mut_d, abi.tkyF64(1.5));
-        try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, mut_dv.hdr.tag);
-        rc.release(mut_d);
-
-        rc.release(from_l);
-        rc.release(cc);
-        rc.release(carr);
-        rc.release(cat);
-        rc.release(sl_empty);
-        rc.release(sl);
-        rc.release(shared_set);
-        rc.release(a);
-    }
-
-    // 2. F32 array: IEEE-754 NaN != NaN and -0.0 == +0.0, COW, concat, ensure_layout
-    var fa = collections.tky_array_empty_layout(abi.TKY_ARRAY_LAYOUT_F32);
-    const fa1 = collections.tky_array_push_f32(fa, -0.0);
-    rc.release(fa);
-    fa = fa1;
-    const fa2 = collections.tky_array_push_f32(fa, 1.5);
-    rc.release(fa);
-    fa = fa2;
-    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_F32, fa.payload.obj.?.tag);
-    try std.testing.expectEqual(@as(usize, 4), collections.vecElemSize(abi.TKY_ARRAY_LAYOUT_F32));
-
-    const fb = collections.tky_array_unsafe_set_f32(fa, 0, 0.0);
-    try std.testing.expect(rc.tky_val_eq(fa, fb)); // -0.0 == +0.0
-    const fnan = collections.tky_array_unsafe_set_f32(fa, 1, std.math.nan(f32));
-    try std.testing.expect(!rc.tky_val_eq(fnan, fnan)); // NaN != NaN even with self!
-    const fcat = collections.tky_array_concat(fa, fb);
-    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_F32, fcat.payload.obj.?.tag);
-    try std.testing.expectEqual(@as(i64, 4), collections.tky_array_len(fcat));
-
-    const felems = [_]abi.TkyVal{ abi.tkyF32(-0.0), abi.tkyF32(1.5) };
-    const fboxed = collections.tky_array_new(2, &felems);
-    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, fboxed.payload.obj.?.tag);
-    try std.testing.expect(rc.tky_val_eq(fa, fboxed));
-    const fnorm = collections.tky_array_ensure_layout(fboxed, abi.TKY_ARRAY_LAYOUT_F32);
-    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_F32, fnorm.payload.obj.?.tag);
-    try std.testing.expect(rc.tky_val_eq(fa, fnorm));
-    const fboxed2 = collections.tky_array_new(2, &felems);
-    const fmut = collections.tky_mut_array_from_array(fboxed2);
-    rc.release(fboxed2);
-    const fmut_ptr = fmut.payload.obj;
-    collections.tky_mut_array_ensure_layout_obj_inplace(fmut_ptr, abi.TKY_ARRAY_LAYOUT_F32);
-    try std.testing.expectEqual(fmut_ptr, fmut.payload.obj);
-    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_F32, fmut.payload.obj.?.tag);
-
-    rc.release(fmut);
-    rc.release(fnorm);
-    rc.release(fboxed);
-    rc.release(fcat);
-    rc.release(fnan);
-    rc.release(fb);
-    rc.release(fa);
-    try std.testing.expectEqual(base, rc.tky_live_allocations());
-}
-
-fn blockingSleepOk(
-    _: ?*abi.TkyFiberCtx,
-    _: ?*const abi.TkyEnv,
-    _: ?[*]const abi.TkyVal,
-    _: u32,
-    _: ?[*]const abi.TkyVal,
-    out: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    var req: std.c.timespec = .{ .sec = 0, .nsec = 25 * 1_000_000 };
-    _ = std.c.nanosleep(&req, null);
-    out.?.value = abi.tkyInt(42);
-    return abi.TKY_DONE_OK;
-}
-
-fn blockingFailErr(
-    _: ?*abi.TkyFiberCtx,
-    _: ?*const abi.TkyEnv,
-    _: ?[*]const abi.TkyVal,
-    _: u32,
-    _: ?[*]const abi.TkyVal,
-    out: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    out.?.value = string.tky_str_from_cstr("blk-err");
-    return abi.TKY_DONE_ERR;
-}
-
-var g_blk_peer_ran: i64 = 0;
-
-fn blockingPeerWorker(
-    _: ?*abi.TkyFiberCtx,
-    _: ?*const abi.TkyEnv,
-    _: ?[*]const abi.TkyVal,
-    _: u32,
-    _: ?[*]const abi.TkyVal,
-    out: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    @atomicStore(i64, &g_blk_peer_ran, fiber.tky_clock_now_ms(), .release);
-    out.?.value = abi.tkyInt(7);
-    return abi.TKY_DONE_OK;
-}
-
-fn blockingMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
-    @atomicStore(i64, &g_blk_peer_ran, 0, .monotonic);
-    const t0 = fiber.tky_clock_now_ms();
-    const blk_fn = rc.tky_closure_new_coro(blockingSleepOk, null, abi.TKY_CLOS_FLAG_SYNC_SAFE, 0, null);
-    const err_fn = rc.tky_closure_new_coro(blockingFailErr, null, abi.TKY_CLOS_FLAG_SYNC_SAFE, 0, null);
-    const peer_fn = rc.tky_closure_new_coro(blockingPeerWorker, null, abi.TKY_CLOS_FLAG_SYNC_SAFE, 0, null);
-
-    // Run blocking task on a forked stackless fiber while peer runs on TKY_WORKERS=1
-    const blk_frame = fiber.tky_coro_new_fiber_blocking(env, blk_fn);
-    var res1: abi.TkyOutcome = .{};
-    const st1 = fiber.tky_coro_drive_sync(ctx.?, env, blk_frame, &res1);
-    std.debug.assert(st1 == abi.TKY_DONE_OK);
-    std.debug.assert(res1.value.payload.i64_val == 42);
-    rc.release(res1.value);
-
-    // Run peer concurrently with blocking frame via fiber_zip on TKY_WORKERS=1
-    const Wrapper = struct {
-        fn call(fctx: ?*abi.TkyFiberCtx, e: ?*const abi.TkyEnv, caps: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal, o: ?*abi.TkyOutcome) callconv(.c) c_int {
-            return fiber.tky_fiber_blocking(fctx.?, e, caps.?[0], o.?);
-        }
-    };
-    const wrap = rc.tky_closure_new(Wrapper.call, 1, &.{blk_fn});
-    var z_out: abi.TkyOutcome = .{};
-    const z_st = fiber.tky_fiber_zip(ctx.?, env, wrap, peer_fn, &z_out);
-    std.debug.assert(z_st == abi.TKY_DONE_OK);
-    std.debug.assert(rc.tky_box_get(z_out.value, 0).payload.i64_val == 42);
-    std.debug.assert(rc.tky_box_get(z_out.value, 1).payload.i64_val == 7);
-    std.debug.assert(@atomicLoad(i64, &g_blk_peer_ran, .acquire) - t0 < 100);
-    rc.release(z_out.value);
-    rc.release(wrap);
-
-    var res_err: abi.TkyOutcome = .{};
-    const st_err = fiber.tky_fiber_blocking(ctx.?, env, err_fn, &res_err);
-    std.debug.assert(st_err == abi.TKY_DONE_ERR);
-    rc.release(res_err.value);
-
-    rc.release(blk_fn);
-    rc.release(err_fn);
-    rc.release(peer_fn);
-    out.?.value = abi.tkyUnit();
-    return abi.TKY_DONE_OK;
-}
-
-test "fiber.blocking runs off-worker concurrently on TKY_WORKERS=1, propagates error, zero leaks" {
-    const base = rc.tky_live_allocations();
-    _ = setenv("TKY_WORKERS", "1", 1);
-    const exit_rc = fiber.tky_runtime_run(blockingMain);
-    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
-    try std.testing.expectEqual(base, rc.tky_live_allocations());
-}
-
-var g_handoff_peer_ms: i64 = 0;
-
-fn sysmonStalledFfi(
-    _: ?*abi.TkyFiberCtx,
-    _: ?*const abi.TkyEnv,
-    _: ?[*]const abi.TkyVal,
-    _: u32,
-    _: ?[*]const abi.TkyVal,
-    out: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    fiber.enterFfiCurrent();
-    var req: c.timespec = .{ .sec = 0, .nsec = 40 * 1_000_000 };
-    _ = c.nanosleep(&req, null);
-    fiber.exitFfiCurrent();
-    out.?.value = abi.tkyInt(11);
-    return abi.TKY_DONE_OK;
-}
-
-fn sysmonPeerFast(
-    _: ?*abi.TkyFiberCtx,
-    _: ?*const abi.TkyEnv,
-    _: ?[*]const abi.TkyVal,
-    _: u32,
-    _: ?[*]const abi.TkyVal,
-    out: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    @atomicStore(i64, &g_handoff_peer_ms, fiber.tky_clock_now_ms(), .release);
-    out.?.value = abi.tkyInt(22);
-    return abi.TKY_DONE_OK;
-}
-
-fn sysmonHandoffMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
-    @atomicStore(i64, &g_handoff_peer_ms, 0, .monotonic);
-    const t0 = fiber.tky_clock_now_ms();
-    const h0 = fiber.tky_rt_ffi_handoffs();
-    const a_fn = rc.tky_closure_new(sysmonStalledFfi, 0, null);
-    const b_fn = rc.tky_closure_new(sysmonPeerFast, 0, null);
-    var fa_out: abi.TkyOutcome = .{};
-    var fb_out: abi.TkyOutcome = .{};
-    std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, a_fn, &fa_out) == abi.TKY_DONE_OK);
-    std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, b_fn, &fb_out) == abi.TKY_DONE_OK);
-    rc.release(a_fn);
-    rc.release(b_fn);
-    var ja: abi.TkyOutcome = .{};
-    var jb: abi.TkyOutcome = .{};
-    std.debug.assert(fiber.tky_fiber_join(ctx.?, fa_out.value, &ja) == abi.TKY_DONE_OK);
-    std.debug.assert(fiber.tky_fiber_join(ctx.?, fb_out.value, &jb) == abi.TKY_DONE_OK);
-    rc.release(fa_out.value);
-    rc.release(fb_out.value);
-    std.debug.assert(ja.value.payload.i64_val == 11);
-    std.debug.assert(jb.value.payload.i64_val == 22);
-    const peer_dt = @atomicLoad(i64, &g_handoff_peer_ms, .acquire) - t0;
-    std.debug.assert(peer_dt < 30);
-    std.debug.assert(fiber.tky_rt_ffi_handoffs() >= h0 + 1);
-    out.?.value = abi.tkyUnit();
-    return abi.TKY_DONE_OK;
-}
-
-test "sysmon hands off queued fibers to spare worker when FFI stalls beyond TKY_FFI_HANDOFF_MS" {
-    const base = rc.tky_live_allocations();
-    _ = setenv("TKY_WORKERS", "1", 1);
-    _ = setenv("TKY_FFI_HANDOFF_MS", "2", 1);
-    defer _ = unsetenv("TKY_FFI_HANDOFF_MS");
-    const exit_rc = fiber.tky_runtime_run(sysmonHandoffMain);
-    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
-    try std.testing.expectEqual(base, rc.tky_live_allocations());
-}
-
-const TestYieldMapFrame = struct {
-    hdr: abi.TkyCoroFrame,
-    val: i64 = 0,
-};
-
-fn testYieldMapResume(
-    ctx: ?*abi.TkyFiberCtx,
-    _: ?*const abi.TkyEnv,
-    raw: ?*abi.TkyCoroFrame,
-    _: c_int,
-    _: abi.TkyVal,
-    out_status: ?*c_int,
-    out_val: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    const f: *TestYieldMapFrame = @ptrCast(@alignCast(raw.?));
-    if (f.hdr.state == 0) {
-        return fiber.tky_coro_park_yield(ctx.?, 1, raw.?);
-    }
-    out_status.?.* = abi.TKY_DONE_OK;
-    out_val.?.value = abi.tkyInt(f.val * 3);
-    return abi.TKY_CORO_READY;
-}
-
-fn testYieldMapDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-    rc.tky_coro_free(raw, @sizeOf(TestYieldMapFrame));
-}
-
-fn testYieldMapCreate(_: ?[*]const abi.TkyVal, argc: u32, argv: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
-    const f: *TestYieldMapFrame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(TestYieldMapFrame)).?));
-    f.* = .{
-        .hdr = .{ .resume_fn = testYieldMapResume, .drop_fn = testYieldMapDrop },
-        .val = if (argc >= 1) argv.?[0].payload.i64_val else 0,
-    };
-    return &f.hdr;
-}
-
-fn testYieldMapSync(
-    _: ?*abi.TkyFiberCtx,
-    _: ?*const abi.TkyEnv,
-    _: ?[*]const abi.TkyVal,
-    argc: u32,
-    argv: ?[*]const abi.TkyVal,
-    out: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    out.?.value = abi.tkyInt((if (argc >= 1) argv.?[0].payload.i64_val else 0) * 3);
-    return abi.TKY_DONE_OK;
-}
-
-const TestMainCoroFrame = struct {
-    hdr: abi.TkyCoroFrame,
-};
-
-fn testMainCoroResume(
-    ctx: ?*abi.TkyFiberCtx,
-    env: ?*const abi.TkyEnv,
-    raw: ?*abi.TkyCoroFrame,
-    resume_status: c_int,
-    resume_val: abi.TkyVal,
-    out_status: ?*c_int,
-    out_val: ?*abi.TkyOutcome,
-) callconv(.c) c_int {
-    const f: *TestMainCoroFrame = @ptrCast(@alignCast(raw.?));
-    if (f.hdr.state == 0) {
-        const elems = [_]abi.TkyVal{ abi.tkyInt(1), abi.tkyInt(2), abi.tkyInt(3) };
-        const arr = collections.tky_array_new(3, &elems);
-        const fn_v = rc.tky_closure_new_coro(testYieldMapSync, testYieldMapCreate, 0, 0, null);
-        const args = [_]abi.TkyVal{ fn_v, arr };
-        const child = fiber.tky_coro_new_hof(env, 0, 2, &args);
-        rc.release(fn_v);
-        rc.release(arr);
-        return fiber.tky_coro_push_frame(ctx.?, child, 1, raw.?);
-    }
-    if (f.hdr.state == 1) {
-        std.debug.assert(resume_status == abi.TKY_DONE_OK);
-        std.debug.assert(collections.tky_array_len(resume_val) == 3);
-        const v0 = collections.tky_array_get(resume_val, 0);
-        const v2 = collections.tky_array_get(resume_val, 2);
-        std.debug.assert(v0.payload.i64_val == 3 and v2.payload.i64_val == 9);
-        rc.release(resume_val);
-
-        const fn_v = rc.tky_closure_new_coro(testYieldMapSync, testYieldMapCreate, 0, 0, null);
-        const child = fiber.tky_coro_new_array_parallel(env, 0, 64, 300, fn_v, abi.tkyUnit());
-        rc.release(fn_v);
-        return fiber.tky_coro_push_frame(ctx.?, child, 2, raw.?);
-    }
-    std.debug.assert(resume_status == abi.TKY_DONE_OK);
-    std.debug.assert(collections.tky_array_len(resume_val) == 300);
-    std.debug.assert(collections.tky_array_get(resume_val, 100).payload.i64_val == 300);
-    rc.release(resume_val);
-    out_status.?.* = abi.TKY_DONE_OK;
-    out_val.?.value = abi.tkyUnit();
-    return abi.TKY_CORO_READY;
-}
-
-fn testMainCoroDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-    rc.tky_coro_free(raw, @sizeOf(TestMainCoroFrame));
-}
-
-fn testMainCoroCreate() callconv(.c) ?*abi.TkyCoroFrame {
-    const f: *TestMainCoroFrame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(TestMainCoroFrame)).?));
-    f.* = .{ .hdr = .{ .resume_fn = testMainCoroResume, .drop_fn = testMainCoroDrop } };
-    return &f.hdr;
-}
-
-test "tky_runtime_run_coro runs main, array.map HOF, and parallel array 100% stacklessly" {
-    const base = rc.tky_live_allocations();
-    _ = setenv("TKY_WORKERS", "2", 1);
-    const exit_rc = fiber.tky_runtime_run_coro(testMainCoroCreate);
-    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
-    try std.testing.expectEqual(base, rc.tky_live_allocations());
-}
-
-test "AoS arrays (POD and low-RC): push, get, set, self-overwrite, COW, slice, concat, pop, clear, eq/hash/cmp, ensure_layout, demotion" {
-    _ = c.pthread_mutex_lock(&g_rt_test_mu);
-    defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
-
-    const base = rc.tky_live_allocations();
-
-    // 1. POD AoS struct: { f64 x, i64 y } (16B)
-    const PodElem = extern struct { x: f64, y: i64 };
-    const pod_cbs = struct {
-        fn box(elem: ?*const anyopaque, out: *abi.TkyVal) callconv(.c) void {
-            const e: *const PodElem = @ptrCast(@alignCast(elem.?));
-            const fs = [_]abi.TkyVal{ abi.tkyF64(e.x), abi.tkyInt(e.y) };
-            out.* = rc.tky_box_new(abi.TKY_OBJ_RECORD, 0, 2, &fs);
-        }
-        fn unbox(val: *const abi.TkyVal, out_elem: ?*anyopaque) callconv(.c) i32 {
-            const o = abi.tkyValAsObj(val.*, abi.TKY_OBJ_RECORD) orelse return 0;
-            const b: *const abi.TkyBox = @ptrCast(@alignCast(o));
-            if (b.len != 2) return 0;
-            const fs = b.fieldsConstPtr();
-            if (fs[0].tag != abi.TKY_TAG_F64 or fs[1].tag != abi.TKY_TAG_INT) return 0;
-            const dst: *PodElem = @ptrCast(@alignCast(out_elem.?));
-            dst.* = .{ .x = fs[0].payload.f64_val, .y = fs[1].payload.i64_val };
-            return 1;
-        }
-        fn eq(a: ?*const anyopaque, b: ?*const anyopaque) callconv(.c) i32 {
-            const ea: *const PodElem = @ptrCast(@alignCast(a.?));
-            const eb: *const PodElem = @ptrCast(@alignCast(b.?));
-            return @intFromBool((ea.x == eb.x) and (ea.y == eb.y));
-        }
-    };
-    const pod_desc: abi.TkyAosDesc = .{
-        .layout_hash = 0x1111_2222_3333_4444,
-        .elem_size = @sizeOf(PodElem),
-        .elem_align = @alignOf(PodElem),
-        .flags = 0,
-        .box_elem = pod_cbs.box,
-        .unbox_elem = pod_cbs.unbox,
-        .eq_elem = pod_cbs.eq,
-    };
-
-    var p0: PodElem = .{ .x = -0.0, .y = 10 };
-    var p1: PodElem = .{ .x = 2.5, .y = 20 };
-    var pa = collections.tky_array_empty_aos(&pod_desc);
-    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, pa.payload.obj.?.tag);
-    const pa1 = collections.tky_array_push_aos(pa, &p0, &pod_desc);
-    rc.release(pa);
-    pa = pa1;
-    const pa2 = collections.tky_array_push_aos(pa, &p1, &pod_desc);
-    rc.release(pa);
-    pa = pa2;
-    try std.testing.expectEqual(@as(i64, 2), collections.tky_array_len(pa));
-
-    const pg0 = collections.tky_array_get(pa, 0);
-    try std.testing.expectEqual(@as(i64, 10), rc.tky_box_get(pg0, 1).payload.i64_val);
-    rc.release(pg0);
-
-    var out_p: PodElem = .{ .x = 0.0, .y = 0 };
-    try std.testing.expectEqual(@as(i32, 1), collections.tky_vec_get_aos_slow_obj(pa.payload.obj, 1, &out_p, &pod_desc));
-    try std.testing.expectEqual(@as(i64, 20), out_p.y);
-
-    // -0.0 == +0.0 & round-trip through VAL16 + tky_vec_read_val_obj_out + tky_set_from_array
-    var p0_pos: PodElem = .{ .x = 0.0, .y = 10 };
-    const pb = collections.tky_array_unsafe_set_aos(pa, 0, &p0_pos, &pod_desc);
-    try std.testing.expect(rc.tky_val_eq(pa, pb));
-    try std.testing.expectEqual(rc.valHashU32(pa), rc.valHashU32(pb));
-    var out_v: abi.TkyVal = abi.tkyUnit();
-    collections.tky_vec_read_val_obj_out(pa.payload.obj, 1, &out_v);
-    try std.testing.expectEqual(@as(i64, 20), rc.tky_box_get(out_v, 1).payload.i64_val);
-    rc.release(out_v);
-    const pset = collections.tky_set_from_array(pa);
-    try std.testing.expectEqual(@as(i64, 2), collections.tky_set_len(pset));
-    const p0_box = collections.tky_array_get(pa, 0);
-    const p1_box = collections.tky_array_get(pa, 1);
-    const pvals = [_]abi.TkyVal{ p0_box, p1_box };
-    const pboxed = collections.tky_array_new(2, &pvals);
-    rc.release(p0_box);
-    rc.release(p1_box);
-    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, pboxed.payload.obj.?.tag);
-    try std.testing.expect(rc.tky_val_eq(pa, pboxed));
-    try std.testing.expectEqual(@as(c_int, 0), rc.valCmpImpl(pa, pboxed));
-    try std.testing.expectEqual(rc.valHashU32(pa), rc.valHashU32(pboxed));
-    const pens = collections.tky_array_ensure_layout_aos(pboxed, &pod_desc);
-    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, pens.payload.obj.?.tag);
-    try std.testing.expect(rc.tky_val_eq(pa, pens));
-    const pma = collections.tky_mut_array_from_array_aos(pboxed, &pod_desc);
-    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, pma.payload.obj.?.tag);
-    const psl = collections.tky_array_slice_clamped(pa, 0, 1);
-    const pcat = collections.tky_array_concat(pa, psl);
-    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, pcat.payload.obj.?.tag);
-    try std.testing.expectEqual(@as(i64, 3), collections.tky_array_len(pcat));
-    rc.release(pcat);
-    rc.release(psl);
-    rc.release(pma);
-    rc.release(pens);
-    rc.release(pboxed);
-    rc.release(pset);
-    rc.release(pb);
-    rc.release(pa);
-
-    // 2. Low-RC AoS struct: { ?*TkyObjHeader s, i64 k }
-    const RcElem = extern struct { s: ?*abi.TkyObjHeader, k: i64 };
-    const rc_cbs = struct {
-        fn drop(elem: ?*anyopaque) callconv(.c) void {
-            const e: *RcElem = @ptrCast(@alignCast(elem.?));
-            rc.releaseObj(e.s);
-        }
-        fn retain(elem: ?*const anyopaque) callconv(.c) void {
-            const e: *const RcElem = @ptrCast(@alignCast(elem.?));
-            rc.retainObjVoid(e.s);
-        }
-        fn promote(elem: ?*anyopaque) callconv(.c) void {
-            const e: *RcElem = @ptrCast(@alignCast(elem.?));
-            rc.tky_promote_shared_obj(e.s);
-        }
-        fn box(elem: ?*const anyopaque, out: *abi.TkyVal) callconv(.c) void {
-            const e: *const RcElem = @ptrCast(@alignCast(elem.?));
-            const fs = [_]abi.TkyVal{ abi.tkyObj(e.s), abi.tkyInt(e.k) };
-            out.* = rc.tky_box_new(abi.TKY_OBJ_RECORD, 0, 2, &fs);
-        }
-        fn unbox(val: *const abi.TkyVal, out_elem: ?*anyopaque) callconv(.c) i32 {
-            const o = abi.tkyValAsObj(val.*, abi.TKY_OBJ_RECORD) orelse return 0;
-            const b: *const abi.TkyBox = @ptrCast(@alignCast(o));
-            if (b.len != 2) return 0;
-            const fs = b.fieldsConstPtr();
-            if (fs[0].tag != abi.TKY_TAG_OBJ or fs[1].tag != abi.TKY_TAG_INT) return 0;
-            rc.retainObjVoid(fs[0].payload.obj);
-            const dst: *RcElem = @ptrCast(@alignCast(out_elem.?));
-            dst.* = .{ .s = fs[0].payload.obj, .k = fs[1].payload.i64_val };
-            return 1;
-        }
-        fn eq(a: ?*const anyopaque, b: ?*const anyopaque) callconv(.c) i32 {
-            const ea: *const RcElem = @ptrCast(@alignCast(a.?));
-            const eb: *const RcElem = @ptrCast(@alignCast(b.?));
-            if (ea.k != eb.k) return 0;
-            return @intFromBool(rc.tky_val_eq(abi.tkyObj(ea.s), abi.tkyObj(eb.s)));
-        }
-    };
-    const rc_desc: abi.TkyAosDesc = .{
-        .layout_hash = 0x5555_6666_7777_8888,
-        .elem_size = @sizeOf(RcElem),
-        .elem_align = @alignOf(RcElem),
-        .flags = abi.TKY_AOS_FLAG_HAS_RC,
-        .drop_elem = rc_cbs.drop,
-        .retain_elem = rc_cbs.retain,
-        .promote_elem = rc_cbs.promote,
-        .box_elem = rc_cbs.box,
-        .unbox_elem = rc_cbs.unbox,
-        .eq_elem = rc_cbs.eq,
-    };
-
-    const s1 = string.tky_str_from_cstr("alpha-rc");
-    const s2 = string.tky_str_from_cstr("beta-rc");
-    var r0: RcElem = .{ .s = s1.payload.obj, .k = 1 };
-    var r1: RcElem = .{ .s = s2.payload.obj, .k = 2 };
-    const ma = collections.tky_mut_array_new_aos(&rc_desc);
-    const mv: *abi.TkyVec = @ptrCast(@alignCast(ma.payload.obj.?));
-    collections.tky_mut_array_push_aos_slow(mv, &r0, &rc_desc);
-    collections.tky_mut_array_push_aos_slow(mv, &r1, &rc_desc);
-    var out_rc: abi.TkyVal = abi.tkyUnit();
-    collections.tky_vec_read_val_obj_out(ma.payload.obj, 1, &out_rc);
-    try std.testing.expectEqual(@as(i64, 2), rc.tky_box_get(out_rc, 1).payload.i64_val);
-    rc.release(out_rc);
-    // Self-overwrite aliasing slot 0 into slot 0 and pushing slot 0!
-    const slot0_ptr: *const anyopaque = @as([*]const u8, @ptrCast(mv.data.?));
-    collections.tky_mut_array_set_aos_slow(mv, 0, slot0_ptr, &rc_desc);
-    collections.tky_mut_array_push_aos_slow(mv, slot0_ptr, &rc_desc);
-    try std.testing.expectEqual(@as(usize, 3), mv.len);
-    const popped = collections.tky_mut_array_pop(ma);
-    rc.release(popped);
-    try std.testing.expectEqual(@as(usize, 2), mv.len);
-    // Polymorphic push with wrong type demotes cleanly and preserves RC
-    collections.tky_mut_array_push(ma, abi.tkyInt(99));
-    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_VAL, mv.hdr.tag);
-    try std.testing.expectEqual(@as(usize, 3), mv.len);
-    collections.tky_mut_array_clear(ma);
-    collections.tky_mut_array_ensure_layout_aos_inplace(ma, &rc_desc);
-    try std.testing.expectEqual(abi.TKY_ARRAY_LAYOUT_AOS, mv.hdr.tag);
-    collections.tky_mut_array_push_aos_slow(mv, &r0, &rc_desc);
-    rc.tky_promote_shared_val(ma);
-    try std.testing.expectEqual(abi.SHARED_ATOMIC, abi.objMeta(s1.payload.obj.?).shared);
-    rc.release(ma);
+    const s0 = collections.tky_set_empty();
+    const s1a = collections.tky_set_add(s0, ka);
+    const s1 = collections.tky_set_add(s1a, kb);
+    const s2a = collections.tky_set_add(s0, kb);
+    const s2 = collections.tky_set_add(s2a, ka);
+    try std.testing.expect(rc.tky_val_eq(s1, s2));
+    try std.testing.expectEqual(rc.tky_val_hash_i64(s1), rc.tky_val_hash_i64(s2));
+    try std.testing.expectEqual(rc.valHashKeyedU32(s1), rc.valHashKeyedU32(s2));
     rc.release(s2);
+    rc.release(s2a);
     rc.release(s1);
+    rc.release(s1a);
+    rc.release(s0);
+    rc.release(kb);
+    rc.release(ka);
 
-    try std.testing.expectEqual(base, rc.tky_live_allocations());
-}
+    // 3. Embedded NUL rejection, nofollow dir listing, symlink safety, tmp_path, umask, copy_atomic, cov_dump
+    var dir_buf: [256]u8 = undefined;
+    const root_dir = try makeTmpDir(&dir_buf, "sec");
+    const root_v = string.tky_str_new(root_dir.ptr, root_dir.len);
+    {
+        defer {
+            var rm_out: abi.TkyOutcome = .{};
+            _ = os.tky_fs_remove_all(root_v, &rm_out);
+            rc.release(rm_out.value);
+            rc.release(root_v);
+        }
 
-test "wasm round and roundf IEEE-754 edge cases" {
-    const neg_zero64: f64 = -0.0;
-    const pos_zero64: f64 = 0.0;
-    const below_half64: f64 = @bitCast(@as(u64, 0x3fdf_ffff_ffff_ffff));
-    const neg_below_half64: f64 = -below_half64;
-    const two52: f64 = 4503599627370496.0;
-    try std.testing.expect(std.math.isNan(abi.roundF64Impl(std.math.nan(f64))));
-    try std.testing.expectEqual(@as(u64, @bitCast(pos_zero64)), @as(u64, @bitCast(abi.roundF64Impl(pos_zero64))));
-    try std.testing.expectEqual(@as(u64, @bitCast(neg_zero64)), @as(u64, @bitCast(abi.roundF64Impl(neg_zero64))));
-    try std.testing.expectEqual(std.math.inf(f64), abi.roundF64Impl(std.math.inf(f64)));
-    try std.testing.expectEqual(-std.math.inf(f64), abi.roundF64Impl(-std.math.inf(f64)));
-    try std.testing.expectEqual(@as(f64, 1.0), abi.roundF64Impl(0.5));
-    try std.testing.expectEqual(@as(f64, -1.0), abi.roundF64Impl(-0.5));
-    try std.testing.expectEqual(@as(f64, 2.0), abi.roundF64Impl(1.5));
-    try std.testing.expectEqual(@as(f64, -2.0), abi.roundF64Impl(-1.5));
-    try std.testing.expectEqual(@as(f64, 3.0), abi.roundF64Impl(2.5));
-    try std.testing.expectEqual(@as(f64, -3.0), abi.roundF64Impl(-2.5));
-    try std.testing.expectEqual(@as(u64, @bitCast(pos_zero64)), @as(u64, @bitCast(abi.roundF64Impl(below_half64))));
-    try std.testing.expectEqual(@as(u64, @bitCast(neg_zero64)), @as(u64, @bitCast(abi.roundF64Impl(neg_below_half64))));
-    try std.testing.expectEqual(two52, abi.roundF64Impl(two52 - 0.5));
-    try std.testing.expectEqual(-two52, abi.roundF64Impl(-(two52 - 0.5)));
-    try std.testing.expectEqual(two52, abi.roundF64Impl(two52));
-    try std.testing.expectEqual(-two52, abi.roundF64Impl(-two52));
+        var p1: [512]u8 = undefined;
+        var p2: [512]u8 = undefined;
+        var p3: [512]u8 = undefined;
+        var p4: [512]u8 = undefined;
+        const real_dir = try bufPrintZ(&p1, "{s}/real_dir", .{root_dir});
+        const link_dir = try bufPrintZ(&p2, "{s}/link_dir", .{root_dir});
+        const victim = try bufPrintZ(&p3, "{s}/victim.txt", .{root_dir});
+        const link_file = try bufPrintZ(&p4, "{s}/link_file", .{root_dir});
+        try std.testing.expectEqual(@as(c_int, 0), c.mkdir(real_dir.ptr, 0o700));
+        try writeRawFile(victim.ptr, "keep-secret");
+        try std.testing.expectEqual(@as(c_int, 0), c.chmod(victim.ptr, 0o666));
+        try std.testing.expectEqual(@as(c_int, 0), symlink(real_dir.ptr, link_dir.ptr));
+        try std.testing.expectEqual(@as(c_int, 0), symlink(victim.ptr, link_file.ptr));
 
-    const neg_zero32: f32 = -0.0;
-    const pos_zero32: f32 = 0.0;
-    const below_half32: f32 = @bitCast(@as(u32, 0x3eff_ffff));
-    const neg_below_half32: f32 = -below_half32;
-    const two23: f32 = 8388608.0;
-    try std.testing.expect(std.math.isNan(abi.roundF32Impl(std.math.nan(f32))));
-    try std.testing.expectEqual(@as(u32, @bitCast(pos_zero32)), @as(u32, @bitCast(abi.roundF32Impl(pos_zero32))));
-    try std.testing.expectEqual(@as(u32, @bitCast(neg_zero32)), @as(u32, @bitCast(abi.roundF32Impl(neg_zero32))));
-    try std.testing.expectEqual(std.math.inf(f32), abi.roundF32Impl(std.math.inf(f32)));
-    try std.testing.expectEqual(-std.math.inf(f32), abi.roundF32Impl(-std.math.inf(f32)));
-    try std.testing.expectEqual(@as(f32, 1.0), abi.roundF32Impl(0.5));
-    try std.testing.expectEqual(@as(f32, -1.0), abi.roundF32Impl(-0.5));
-    try std.testing.expectEqual(@as(f32, 2.0), abi.roundF32Impl(1.5));
-    try std.testing.expectEqual(@as(f32, -2.0), abi.roundF32Impl(-1.5));
-    try std.testing.expectEqual(@as(f32, 3.0), abi.roundF32Impl(2.5));
-    try std.testing.expectEqual(@as(f32, -3.0), abi.roundF32Impl(-2.5));
-    try std.testing.expectEqual(@as(u32, @bitCast(pos_zero32)), @as(u32, @bitCast(abi.roundF32Impl(below_half32))));
-    try std.testing.expectEqual(@as(u32, @bitCast(neg_zero32)), @as(u32, @bitCast(abi.roundF32Impl(neg_below_half32))));
-    try std.testing.expectEqual(two23, abi.roundF32Impl(two23 - 0.5));
-    try std.testing.expectEqual(-two23, abi.roundF32Impl(-(two23 - 0.5)));
-    try std.testing.expectEqual(two23, abi.roundF32Impl(two23));
-    try std.testing.expectEqual(-two23, abi.roundF32Impl(-two23));
-}
+        const nul_raw = "/tmp/x\x00evil";
+        const nul_v = string.tky_str_new(nul_raw.ptr, nul_raw.len);
+        try std.testing.expect(!os.tky_fs_exists(nul_v));
+        var out: abi.TkyOutcome = .{};
+        try std.testing.expect(os.tky_fs_read_file(nul_v, &out) != .ok);
+        rc.release(out.value);
+        try std.testing.expect(os.tky_fs_list_dir_types_nofollow(nul_v, &out) != .ok);
+        rc.release(out.value);
+        rc.release(nul_v);
 
-test "wasm udivmod128Limbs and sdivmod128Limbs compiler-rt edge cases" {
-    const max64: u64 = std.math.maxInt(u64);
-    const highBit: u64 = @as(u64, 1) << 63;
+        const real_dir_v = string.tky_str_new(real_dir.ptr, real_dir.len);
+        const link_dir_v = string.tky_str_new(link_dir.ptr, link_dir.len);
+        try std.testing.expectEqual(@as(abi.TkyStatus, .ok), os.tky_fs_list_dir_types_nofollow(real_dir_v, &out));
+        rc.release(out.value);
+        try std.testing.expectEqual(@as(abi.TkyStatus, .ok), os.tky_fs_list_dir_lstat_nofollow(real_dir_v, &out));
+        rc.release(out.value);
+        try std.testing.expect(os.tky_fs_list_dir_types_nofollow(link_dir_v, &out) != .ok);
+        rc.release(out.value);
+        try std.testing.expect(os.tky_fs_list_dir_lstat_nofollow(link_dir_v, &out) != .ok);
+        rc.release(out.value);
+        try std.testing.expectEqual(@as(abi.TkyStatus, .ok), os.tky_fs_list_dir_types(link_dir_v, &out));
+        rc.release(out.value);
+        rc.release(real_dir_v);
+        rc.release(link_dir_v);
 
-    // 64-bit fast path
-    const f1 = abi.udivmod128Limbs(100, 0, 7, 0);
-    try std.testing.expectEqual([2]u64{ 14, 0 }, f1.q);
-    try std.testing.expectEqual([2]u64{ 2, 0 }, f1.r);
+        // No-follow dirfd traversal and atomic bounded regular-file read
+        var sub_buf: [512]u8 = undefined;
+        const sub_dir = try bufPrintZ(&sub_buf, "{s}/real_dir/sub", .{root_dir});
+        try std.testing.expectEqual(@as(c_int, 0), c.mkdir(sub_dir.ptr, 0o700));
+        var sub_link_buf: [512]u8 = undefined;
+        const sub_link = try bufPrintZ(&sub_link_buf, "{s}/real_dir/sub_lnk", .{root_dir});
+        try std.testing.expectEqual(@as(c_int, 0), symlink(sub_dir.ptr, sub_link.ptr));
+        var ig_buf: [512]u8 = undefined;
+        const ig_file = try bufPrintZ(&ig_buf, "{s}/real_dir/sub/ig.txt", .{root_dir});
+        try writeRawFile(ig_file.ptr, "hello-ig");
 
-    // 128-bit by 64-bit: (1<<64) / 3 and maxInt(u128) / 10
-    const p1 = abi.udivmod128Limbs(0, 1, 3, 0);
-    try std.testing.expectEqual([2]u64{ 0x5555_5555_5555_5555, 0 }, p1.q);
-    try std.testing.expectEqual([2]u64{ 1, 0 }, p1.r);
-    const p2 = abi.udivmod128Limbs(max64, max64, 10, 0);
-    const max128_q: u128 = std.math.maxInt(u128) / 10;
-    const max128_r: u128 = std.math.maxInt(u128) % 10;
-    try std.testing.expectEqual([2]u64{ @truncate(max128_q), @truncate(max128_q >> 64) }, p2.q);
-    try std.testing.expectEqual([2]u64{ @truncate(max128_r), @truncate(max128_r >> 64) }, p2.r);
+        const ok_under = os.tky_fs_list_dir_types_nofollow_under(real_dir.ptr, "sub");
+        try std.testing.expectEqual(@as(i64, 0), rc.tky_box_get(ok_under, 0).payload.i64_val);
+        rc.release(ok_under);
+        const bad_under_final = os.tky_fs_list_dir_types_nofollow_under(real_dir.ptr, "sub_lnk");
+        try std.testing.expectEqual(@as(i64, 1), rc.tky_box_get(bad_under_final, 0).payload.i64_val);
+        rc.release(bad_under_final);
+        const bad_under_mid = os.tky_fs_list_dir_types_nofollow_under(root_dir.ptr, "link_dir/sub");
+        try std.testing.expectEqual(@as(i64, 1), rc.tky_box_get(bad_under_mid, 0).payload.i64_val);
+        rc.release(bad_under_mid);
 
-    // 128-bit by d >= 2^127 (exercises r_carry)
-    const big1 = abi.udivmod128Limbs(100, highBit, 3, highBit);
-    try std.testing.expectEqual([2]u64{ 1, 0 }, big1.q);
-    try std.testing.expectEqual([2]u64{ 97, 0 }, big1.r);
-    const big2 = abi.udivmod128Limbs(max64, max64, 1, highBit);
-    try std.testing.expectEqual([2]u64{ 1, 0 }, big2.q);
-    try std.testing.expectEqual([2]u64{ max64 - 1, highBit - 1 }, big2.r);
+        const ok_lstat = os.tky_fs_list_dir_lstat_nofollow_res(real_dir.ptr);
+        try std.testing.expectEqual(@as(i64, 0), rc.tky_box_get(ok_lstat, 0).payload.i64_val);
+        rc.release(ok_lstat);
+        const bad_lstat = os.tky_fs_list_dir_lstat_nofollow_res(link_dir.ptr);
+        try std.testing.expectEqual(@as(i64, 1), rc.tky_box_get(bad_lstat, 0).payload.i64_val);
+        rc.release(bad_lstat);
 
-    // n < d and n == d
-    const lt = abi.udivmod128Limbs(5, 2, 6, 2);
-    try std.testing.expectEqual([2]u64{ 0, 0 }, lt.q);
-    try std.testing.expectEqual([2]u64{ 5, 2 }, lt.r);
-    const eq = abi.udivmod128Limbs(5, 2, 5, 2);
-    try std.testing.expectEqual([2]u64{ 1, 0 }, eq.q);
-    try std.testing.expectEqual([2]u64{ 0, 0 }, eq.r);
+        const ok_read = os.tky_fs_read_regular_limited_nofollow(real_dir.ptr, "sub/ig.txt", 16, 1);
+        try std.testing.expectEqual(@as(i64, 0), rc.tky_box_get(ok_read, 0).payload.i64_val);
+        const ok_read_payload = rc.tky_box_get(ok_read, 1);
+        try std.testing.expect(strEqBytes(ok_read_payload, "hello-ig"));
+        rc.release(ok_read_payload);
+        rc.release(ok_read);
 
-    // Signed: all 4 sign combinations + minInt(i128) / 2
-    const m7 = abi.neg128Limbs(7, 0);
-    const m3 = abi.neg128Limbs(3, 0);
-    const m2 = abi.neg128Limbs(2, 0);
-    const m1 = abi.neg128Limbs(1, 0);
-    const s1 = abi.sdivmod128Limbs(m7[0], m7[1], 3, 0);
-    try std.testing.expectEqual(m2, s1.q);
-    try std.testing.expectEqual(m1, s1.r);
-    const s2 = abi.sdivmod128Limbs(7, 0, m3[0], m3[1]);
-    try std.testing.expectEqual(m2, s2.q);
-    try std.testing.expectEqual([2]u64{ 1, 0 }, s2.r);
-    const s3 = abi.sdivmod128Limbs(m7[0], m7[1], m3[0], m3[1]);
-    try std.testing.expectEqual([2]u64{ 2, 0 }, s3.q);
-    try std.testing.expectEqual(m1, s3.r);
-    const s4 = abi.sdivmod128Limbs(0, highBit, 2, 0);
-    try std.testing.expectEqual([2]u64{ 0, @as(u64, 0xc000_0000_0000_0000) }, s4.q);
-    try std.testing.expectEqual([2]u64{ 0, 0 }, s4.r);
-}
+        const over_read = os.tky_fs_read_regular_limited_nofollow(real_dir.ptr, "sub/ig.txt", 4, 1);
+        try std.testing.expectEqual(@as(i64, 2), rc.tky_box_get(over_read, 0).payload.i64_val);
+        rc.release(over_read);
 
-fn singleFiberTailFuelRefillCreate() callconv(.c) ?*abi.TkyCoroFrame {
-    const S = struct {
-        const Frame = struct {
-            hdr: abi.TkyCoroFrame,
-            steps: i32,
-            saw_negative: bool,
-            saw_refill: bool,
+        const dir_read = os.tky_fs_read_regular_limited_nofollow(real_dir.ptr, "sub", 16, 0);
+        try std.testing.expectEqual(@as(i64, 1), rc.tky_box_get(dir_read, 0).payload.i64_val);
+        rc.release(dir_read);
+
+        const sym_read = os.tky_fs_read_regular_limited_nofollow(root_dir.ptr, "link_file", 64, 0);
+        try std.testing.expectEqual(@as(i64, 1), rc.tky_box_get(sym_read, 0).payload.i64_val);
+        rc.release(sym_read);
+
+        try std.testing.expect(fiber.tky_rt_current_fiber_id() >= 1);
+
+        // Cache root symlink rejection
+        const stats_s = std.mem.span(os.tky_rt_dir_stats(link_dir.ptr));
+        try std.testing.expectEqualStrings("0:0", stats_s);
+        const prune_s = std.mem.span(os.tky_rt_prune_cache(link_dir.ptr, 0, 0, 0));
+        try std.testing.expectEqualStrings("0:0", prune_s);
+        try std.testing.expectEqual(@as(i64, 0), os.tky_rt_maybe_auto_prune(link_dir.ptr, 0, 0, 0));
+
+        // fs_write_file replaces symlink without writing through or inheriting 0o666 mode
+        const link_file_v = string.tky_str_new(link_file.ptr, link_file.len);
+        const new_content = string.tky_str_from_cstr("fresh");
+        try std.testing.expectEqual(@as(abi.TkyStatus, .ok), os.tky_fs_write_file(link_file_v, new_content, &out));
+        rc.release(out.value);
+        rc.release(new_content);
+        rc.release(link_file_v);
+        const victim_v = string.tky_str_new(victim.ptr, victim.len);
+        try std.testing.expectEqual(@as(abi.TkyStatus, .ok), os.tky_fs_read_file(victim_v, &out));
+        try std.testing.expect(strEqBytes(out.value, "keep-secret"));
+        rc.release(out.value);
+        rc.release(victim_v);
+
+        // cov_dump refuses symlink target without truncating victim
+        var p5: [512]u8 = undefined;
+        const cov_link = try bufPrintZ(&p5, "{s}/cov_link.json", .{root_dir});
+        try std.testing.expectEqual(@as(c_int, 0), symlink(victim.ptr, cov_link.ptr));
+        const cov_link_v = string.tky_str_new(cov_link.ptr, cov_link.len);
+        os.tky_cov_init(4);
+        os.tky_cov_hit(1);
+        os.tky_cov_dump(cov_link_v);
+        rc.release(cov_link_v);
+        const victim_v2 = string.tky_str_new(victim.ptr, victim.len);
+        try std.testing.expectEqual(@as(abi.TkyStatus, .ok), os.tky_fs_read_file(victim_v2, &out));
+        try std.testing.expect(strEqBytes(out.value, "keep-secret"));
+        rc.release(out.value);
+        rc.release(victim_v2);
+
+        // tky_rt_tmp_path uniqueness and truncation rejection
+        var tmp1: [512]u8 = undefined;
+        const tp1 = os.tky_rt_tmp_path(victim.ptr);
+        const tp1_span = std.mem.span(tp1);
+        try std.testing.expect(tp1_span.len > victim.len);
+        @memcpy(tmp1[0..tp1_span.len], tp1_span);
+        const tp2 = std.mem.span(os.tky_rt_tmp_path(victim.ptr));
+        try std.testing.expect(!std.mem.eql(u8, tmp1[0..tp1_span.len], tp2));
+        var huge_path: [4200]u8 = @splat('a');
+        huge_path[4199] = 0;
+        try std.testing.expectEqual(@as(usize, 0), std.mem.len(os.tky_rt_tmp_path(@ptrCast(&huge_path))));
+
+        // tky_rt_copy_atomic preserves mode and rejects directory source
+        var p6: [512]u8 = undefined;
+        const copied = try bufPrintZ(&p6, "{s}/copied.txt", .{root_dir});
+        try std.testing.expectEqual(@as(c_int, 0), c.chmod(victim.ptr, 0o600));
+        try std.testing.expectEqual(@as(i64, 0), os.tky_rt_copy_atomic(victim.ptr, copied.ptr));
+        try std.testing.expectEqual(@as(u32, 0o600), try fileMode(copied.ptr));
+        try std.testing.expectEqual(@as(i64, -1), os.tky_rt_copy_atomic(real_dir.ptr, copied.ptr));
+
+        // tky_sys_umask stability
+        const um1 = os.tky_sys_umask();
+        const um2 = os.tky_sys_umask();
+        try std.testing.expectEqual(um1, um2);
+        try std.testing.expect(um1 >= 0 and um1 <= 0o777);
+
+        // 4. Timeout interrupts structured zip children and blocked join waiters
+        const TimeoutCtx = struct {
+            fn slowSleep(
+                ctx: ?*abi.TkyFiberCtx,
+                _: ?*const abi.TkyEnv,
+                _: ?[*]const abi.TkyVal,
+                _: u32,
+                _: ?[*]const abi.TkyVal,
+                res: ?*abi.TkyOutcome,
+            ) callconv(.c) c_int {
+                const st = fiber.tky_clock_sleep_ms(ctx.?, 500);
+                res.?.value = abi.tkyUnit();
+                return st;
+            }
+            fn zipSlow(
+                ctx: ?*abi.TkyFiberCtx,
+                env: ?*const abi.TkyEnv,
+                _: ?[*]const abi.TkyVal,
+                _: u32,
+                _: ?[*]const abi.TkyVal,
+                res: ?*abi.TkyOutcome,
+            ) callconv(.c) c_int {
+                const left = rc.tky_closure_new(slowSleep, 0, null);
+                const right = rc.tky_closure_new(slowSleep, 0, null);
+                const st = fiber.tky_fiber_zip(ctx.?, env, left, right, res.?);
+                rc.release(right);
+                rc.release(left);
+                return st;
+            }
+            fn awaitGate(
+                ctx: ?*abi.TkyFiberCtx,
+                _: ?*const abi.TkyEnv,
+                caps: ?[*]const abi.TkyVal,
+                _: u32,
+                _: ?[*]const abi.TkyVal,
+                res: ?*abi.TkyOutcome,
+            ) callconv(.c) c_int {
+                return fiber.tky_deferred_await(ctx.?, caps.?[0], res.?);
+            }
+            fn joinHandle(
+                ctx: ?*abi.TkyFiberCtx,
+                _: ?*const abi.TkyEnv,
+                caps: ?[*]const abi.TkyVal,
+                _: u32,
+                _: ?[*]const abi.TkyVal,
+                res: ?*abi.TkyOutcome,
+            ) callconv(.c) c_int {
+                return fiber.tky_fiber_join(ctx.?, caps.?[0], res.?);
+            }
+            fn runMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, res: ?*abi.TkyOutcome) callconv(.c) c_int {
+                // (a) Structured zip children cancelled on timeout
+                const zip_th = rc.tky_closure_new(zipSlow, 0, null);
+                const st_a = fiber.tky_clock_timeout(ctx.?, env, 25, zip_th, res.?);
+                rc.release(zip_th);
+                std.debug.assert(st_a == abi.TKY_DONE_ERR);
+                std.debug.assert(res.?.value.tag == abi.TKY_TAG_OBJ);
+                std.debug.assert(res.?.value.payload.obj.?.kind == abi.TKY_OBJ_ERROR);
+                std.debug.assert(res.?.value.payload.obj.?.tag == abi.BUILTIN_TIMEOUT_ERROR_TAG);
+                rc.release(res.?.value);
+                res.?.value = abi.tkyUnit();
+
+                // (b) Blocked join waiter woken on timeout; drain child cleanly afterwards
+                const gate = fiber.tky_deferred_make();
+                const child_fn = rc.tky_closure_new(awaitGate, 1, &.{gate});
+                var fh: abi.TkyOutcome = .{};
+                const st_f = fiber.tky_fiber_fork(ctx.?, env, child_fn, &fh);
+                rc.release(child_fn);
+                std.debug.assert(st_f == abi.TKY_DONE_OK);
+
+                const join_th = rc.tky_closure_new(joinHandle, 1, &.{fh.value});
+                const st_b = fiber.tky_clock_timeout(ctx.?, env, 25, join_th, res.?);
+                rc.release(join_th);
+                std.debug.assert(st_b == abi.TKY_DONE_ERR);
+                std.debug.assert(res.?.value.tag == abi.TKY_TAG_OBJ);
+                std.debug.assert(res.?.value.payload.obj.?.kind == abi.TKY_OBJ_ERROR);
+                std.debug.assert(res.?.value.payload.obj.?.tag == abi.BUILTIN_TIMEOUT_ERROR_TAG);
+                rc.release(res.?.value);
+                res.?.value = abi.tkyUnit();
+
+                _ = fiber.tky_deferred_succeed(gate, abi.tkyUnit());
+                var j_out: abi.TkyOutcome = .{};
+                const st_j = fiber.tky_fiber_join(ctx.?, fh.value, &j_out);
+                std.debug.assert(st_j == abi.TKY_DONE_OK);
+                rc.release(j_out.value);
+                rc.release(fh.value);
+                rc.release(gate);
+                return abi.TKY_DONE_OK;
+            }
         };
-        fn res(
-            ctx: ?*abi.TkyFiberCtx,
-            _: ?*const abi.TkyEnv,
-            raw: ?*abi.TkyCoroFrame,
-            _: c_int,
-            _: abi.TkyVal,
-            out_st: ?*c_int,
-            out_val: ?*abi.TkyOutcome,
-        ) callconv(.c) c_int {
-            const f: *Frame = @ptrCast(@alignCast(raw.?));
-            const fctx = ctx.?;
-            if (fctx.fuel < 0) f.saw_negative = true;
-            if (f.steps == 0) {
-                fctx.fuel = 1;
-                f.steps = 1;
-                return abi.TKY_CORO_TAIL_CALL;
-            }
-            if (f.steps == 1) {
-                if (fctx.fuel == abi.SINGLE_FIBER_FUEL_BUDGET) f.saw_refill = true;
-                f.steps = 2;
-                return abi.TKY_CORO_TAIL_CALL;
-            }
-            out_st.?.* = if (!f.saw_negative and f.saw_refill) abi.TKY_DONE_OK else abi.TKY_DONE_ERR;
-            out_val.?.value = abi.tkyUnit();
-            return abi.TKY_CORO_READY;
-        }
-        fn drp(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
-            rc.tky_coro_free(@ptrCast(raw.?), @sizeOf(Frame));
-        }
-    };
-    const f: *S.Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(S.Frame)).?));
-    f.* = .{
-        .hdr = .{ .resume_fn = S.res, .drop_fn = S.drp },
-        .steps = 0,
-        .saw_negative = false,
-        .saw_refill = false,
-    };
-    return &f.hdr;
-}
+        try std.testing.expectEqual(@as(c_int, 0), fiber.tky_runtime_run(TimeoutCtx.runMain));
+    }
 
-test "single-fiber tail_call refills fuel instead of underflowing negative" {
-    const base = rc.tky_live_allocations();
-    const exit_rc = fiber.tky_runtime_run_coro(singleFiberTailFuelRefillCreate);
-    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
 
-test "tky_box_new_move_obj transfers ownership with leak-0 drop and sizeToBucket formula matches power-of-two buckets" {
-    _ = c.pthread_mutex_lock(&g_rt_test_mu);
-    defer _ = c.pthread_mutex_unlock(&g_rt_test_mu);
-
-    const base = rc.tky_live_allocations();
-    const s = string.tky_str_from_cstr("moved-into-box");
-    const fields = [_]abi.TkyVal{ abi.tkyInt(77), s };
-    const hdr = rc.tky_box_new_move_obj(abi.TKY_OBJ_ADT, 1, 2, &fields);
-    try std.testing.expectEqual(@as(u64, 1), hdr.rc);
-    try std.testing.expectEqual(@as(i64, 77), rc.tky_box_get(abi.tkyObj(hdr), 0).payload.i64_val);
-    const got = rc.tky_box_get(abi.tkyObj(hdr), 1);
-    try std.testing.expect(strEqBytes(got, "moved-into-box"));
-    rc.release(got);
-    rc.tky_obj_drop_slow(hdr);
-    try std.testing.expectEqual(base, rc.tky_live_allocations());
-
-    // Mirror libc_wasm32.zig:sizeToBucket (MIN_CLASS_SHIFT = 5, NUM_BUCKETS = 20).
-    const min_cap: usize = 1 << 5;
-    const calcBucket = struct {
-        fn f(size: usize) u32 {
-            if (size <= min_cap) return 0;
-            const b: u32 = @intCast((@bitSizeOf(usize) - @clz(size - 1)) - 5);
-            return if (b < 20) b else 0xFFFF_FFFF;
-        }
-    }.f;
-    try std.testing.expectEqual(@as(u32, 0), calcBucket(0));
-    try std.testing.expectEqual(@as(u32, 0), calcBucket(1));
-    try std.testing.expectEqual(@as(u32, 0), calcBucket(32));
-    try std.testing.expectEqual(@as(u32, 1), calcBucket(33));
-    try std.testing.expectEqual(@as(u32, 1), calcBucket(64));
-    try std.testing.expectEqual(@as(u32, 2), calcBucket(65));
-    try std.testing.expectEqual(@as(u32, 19), calcBucket(1 << 24));
-    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), calcBucket((1 << 24) + 1));
+test "container allocation cap rejects requests exceeding MAX_CONTAINER_LEN" {
+    try std.testing.expectEqual(@as(u64, 100_000_000_000), abi.MAX_CONTAINER_LEN);
+    const over: u64 = abi.MAX_CONTAINER_LEN + 1;
+    if (std.math.cast(usize, over)) |over_sz| {
+        try std.testing.expect(buffer.tryBufAlloc(over_sz) == null);
+    }
 }

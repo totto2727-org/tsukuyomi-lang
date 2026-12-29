@@ -41,6 +41,7 @@ pub const rc = struct {
     pub extern fn tky_div_zero_trap() callconv(.c) noreturn;
     pub extern fn tky_oom_abort(context: ?[*:0]const u8) callconv(.c) noreturn;
     pub extern fn tky_parse_trap(kind: ?[*:0]const u8, raw: ?[*]const u8, len: usize) callconv(.c) noreturn;
+    pub extern fn tky_crypto_unsupported_trap(op: i64) callconv(.c) void;
     pub extern fn tky_box_drop(obj: ?*TkyObjHeader) callconv(.c) void;
     pub extern fn tky_adt_unit_obj(tag: u32) callconv(.c) *TkyObjHeader;
     pub extern fn tky_option_none() callconv(.c) TkyVal;
@@ -82,6 +83,8 @@ pub const fiber = struct {
     pub extern fn tky_rt_safepoint(ctx: *TkyFiberCtx) callconv(.c) c_int;
     pub extern fn tky_fiber_yield_now(ctx: *TkyFiberCtx) callconv(.c) c_int;
     pub extern fn tky_fiber_worker_id(ctx: *TkyFiberCtx) callconv(.c) i64;
+    pub extern fn tky_fiber_current_id(ctx: ?*TkyFiberCtx) callconv(.c) i64;
+    pub extern fn tky_rt_current_fiber_id() callconv(.c) i64;
     pub extern fn tky_clock_sleep_ms(ctx: *TkyFiberCtx, ms: i64) callconv(.c) c_int;
     pub extern fn tky_fiber_fork(ctx: *TkyFiberCtx, env: ?*const TkyEnv, thunk: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
     pub extern fn tky_fiber_join(ctx: *TkyFiberCtx, fiber_val: TkyVal, out: *TkyOutcome) callconv(.c) c_int;
@@ -175,6 +178,13 @@ pub const buffer = struct {
     pub extern fn tky_simd_to_array(in_bytes: ?*const anyopaque, elem: u8, lanes: u16) callconv(.c) TkyVal;
     pub extern fn tky_simd_check_bounds(byte_off: i64, width: i64, total_bytes: i64, aligned: bool) callconv(.c) void;
     pub extern fn tky_simd_store_slab(slab: TkyVal, byte_off: i64, in_bytes: ?*const anyopaque, byte_len: u16, aligned: bool) callconv(.c) TkyVal;
+    pub extern fn tky_atomic_int_array_new(len: i64, init_val: i64) callconv(.c) TkyVal;
+    pub extern fn tky_atomic_int_array_len(handle: TkyVal) callconv(.c) i64;
+    pub extern fn tky_atomic_int_array_load(handle: TkyVal, idx: i64, ord: i64) callconv(.c) i64;
+    pub extern fn tky_atomic_int_array_store(handle: TkyVal, idx: i64, val: i64, ord: i64) callconv(.c) bool;
+    pub extern fn tky_atomic_int_array_fetch_add(handle: TkyVal, idx: i64, delta: i64, ord: i64) callconv(.c) i64;
+    pub extern fn tky_atomic_int_array_fetch_sub(handle: TkyVal, idx: i64, delta: i64, ord: i64) callconv(.c) i64;
+    pub extern fn tky_atomic_int_array_cas(handle: TkyVal, idx: i64, expected: i64, desired: i64, ord: i64) callconv(.c) bool;
 };
 
 pub const collections = struct {
@@ -330,6 +340,7 @@ pub const string = struct {
     pub extern fn tky_str_new(data: ?[*]const u8, len: usize) callconv(.c) TkyVal;
     pub extern fn tky_str_from_cstr(cstr: ?[*:0]const u8) callconv(.c) TkyVal;
     pub extern fn tky_str_cstr(v: TkyVal) callconv(.c) [*:0]const u8;
+    pub extern fn tky_str_cstr_nonul(v: TkyVal) callconv(.c) [*:0]const u8;
     pub extern fn tky_str_len(v: TkyVal) callconv(.c) usize;
     pub extern fn tky_str_concat(a: TkyVal, b: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_int_to_string(x: i64) callconv(.c) TkyVal;
@@ -374,6 +385,11 @@ pub const os = struct {
     pub extern fn tky_fs_stat(path: TkyVal) callconv(.c) TkyVal;
     pub extern fn tky_fs_list_dir_types(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus;
     pub extern fn tky_fs_list_dir_lstat(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus;
+    pub extern fn tky_fs_list_dir_types_nofollow(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus;
+    pub extern fn tky_fs_list_dir_lstat_nofollow(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus;
+    pub extern fn tky_fs_list_dir_types_nofollow_under(root: ?[*:0]const u8, rel: ?[*:0]const u8) callconv(.c) TkyVal;
+    pub extern fn tky_fs_list_dir_lstat_nofollow_res(path: ?[*:0]const u8) callconv(.c) TkyVal;
+    pub extern fn tky_fs_read_regular_limited_nofollow(root: ?[*:0]const u8, rel: ?[*:0]const u8, max_bytes: i64, require_owner: i64) callconv(.c) TkyVal;
     pub extern fn tky_fs_read_bytes(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus;
     pub extern fn tky_fs_write_bytes(path: TkyVal, buf: TkyVal) callconv(.c) bool;
     pub extern fn tky_fs_append_bytes(path: TkyVal, buf: TkyVal) callconv(.c) bool;

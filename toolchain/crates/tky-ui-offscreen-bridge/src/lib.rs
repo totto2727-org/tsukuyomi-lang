@@ -196,6 +196,10 @@ fn slab_to_rgba(w: i64, h: i64, rgba_slab: *const TkyUiSlabHeader) -> Option<Rgb
 }
 
 fn temp_sibling_path(target: &Path) -> PathBuf {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -206,16 +210,38 @@ fn temp_sibling_path(target: &Path) -> PathBuf {
         .unwrap_or("output.png");
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    parent.join(format!(".{file_name}.tmp.{pid}.{seq}"))
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let rand = RandomState::new().hash_one((pid, seq, nanos));
+    parent.join(format!(".{file_name}.tmp.{pid}.{seq}.{rand:016x}"))
 }
 
-fn write_atomic(target: &Path, bytes: &[u8]) -> Option<()> {
-    let tmp_path = temp_sibling_path(target);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .ok()?;
+const MAX_TEMP_CREATE_ATTEMPTS: usize = 16;
+
+fn write_atomic_with_candidate(
+    target: &Path,
+    bytes: &[u8],
+    mut next_tmp: impl FnMut(&Path) -> PathBuf,
+) -> Option<()> {
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+        let tmp_path = next_tmp(target);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    let (tmp_path, mut file) = created?;
     let write_res = file.write_all(bytes).and_then(|()| file.flush());
     drop(file);
     if write_res.is_err() {
@@ -227,6 +253,10 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Option<()> {
         return None;
     }
     Some(())
+}
+
+fn write_atomic(target: &Path, bytes: &[u8]) -> Option<()> {
+    write_atomic_with_candidate(target, bytes, temp_sibling_path)
 }
 
 fn wrap_envelope(f: impl FnOnce() -> Result<String, String>) -> *const c_char {
@@ -910,5 +940,37 @@ mod tests {
             );
             assert!(out_rgba.is_null() && out_len == 0 && out_pw == 0 && out_ph == 0);
         }
+    }
+
+    #[test]
+    fn write_atomic_retries_on_existing_temp_file_and_randomizes_suffix() {
+        let dir = std::env::temp_dir().join(format!(
+            "tky-ui-offscreen-atomic-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let target = dir.join("out.png");
+        let collide = dir.join(".out.png.collide");
+        fs::write(&collide, b"occupied").expect("seed collision");
+
+        let p1 = temp_sibling_path(&target);
+        let p2 = temp_sibling_path(&target);
+        assert_ne!(p1, p2);
+
+        let mut attempt = 0usize;
+        let ok = write_atomic_with_candidate(&target, b"payload", |t| {
+            attempt += 1;
+            if attempt == 1 {
+                collide.clone()
+            } else {
+                temp_sibling_path(t)
+            }
+        });
+        assert!(ok.is_some());
+        assert_eq!(attempt, 2);
+        assert_eq!(fs::read(&target).expect("read"), b"payload");
+        assert_eq!(fs::read(&collide).expect("read collide"), b"occupied");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,14 +1,13 @@
-use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
-use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
-use http::Version;
+use http::{HeaderMap, HeaderName, Method, Version};
 use reqwest::{Client, NoProxy, Proxy, redirect};
 use rustls::pki_types::TrustAnchor;
 use tokio::runtime::Runtime;
+use url::Url;
 
 use crate::h2_guard::Http2HardeningConfig;
 use crate::security::{
@@ -33,30 +32,9 @@ const PROXY_SIG_KEYS: &[&str] = &[
     "no_proxy",
 ];
 
-tokio::task_local! {
-    static REDIRECT_COUNT: Cell<u32>;
-}
-
 fn err(kind: ErrorKind, msg: impl Into<String>) -> BridgeError {
     BridgeError::new(kind, msg)
 }
-
-#[derive(Debug)]
-enum RedirectError {
-    InvalidScheme(String),
-    LimitExceeded { status: u16, max: u32 },
-}
-
-impl fmt::Display for RedirectError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidScheme(s) => write!(f, "disallowed redirect URL scheme: {s}"),
-            Self::LimitExceeded { max, .. } => write!(f, "exceeded max_redirects ({max})"),
-        }
-    }
-}
-
-impl std::error::Error for RedirectError {}
 
 #[derive(Debug, Clone)]
 pub struct HttpSendRequest {
@@ -78,6 +56,8 @@ pub struct HttpSendRequest {
     pub ignore_env_proxy: bool,
     pub pool_key: Option<String>,
     pub h2_config: Option<Http2HardeningConfig>,
+    pub crl_pems: Vec<String>,
+    pub crl_only_end_entity: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -139,8 +119,9 @@ impl ProxySpec {
         &self,
         mut builder: reqwest::ClientBuilder,
     ) -> Result<reqwest::ClientBuilder, BridgeError> {
+        builder = builder.no_proxy();
         if self.disable_proxy {
-            return Ok(builder.no_proxy());
+            return Ok(builder);
         }
         for (url, is_https) in [(&self.http_url, false), (&self.https_url, true)] {
             if let Some(u) = url.as_deref() {
@@ -155,7 +136,6 @@ struct ShardTemplate {
     tls_cfg: Arc<rustls::ClientConfig>,
     allow_http2: bool,
     connect_timeout_ms: u64,
-    max_redirects: u32,
     h2_max_header_count: usize,
     h2_max_header_list_size: u32,
     proxy: ProxySpec,
@@ -175,7 +155,7 @@ impl ShardTemplate {
             .http2_initial_stream_window_size(Some(H2_INITIAL_STREAM_WINDOW_BYTES))
             .http2_initial_connection_window_size(Some(H2_INITIAL_CONN_WINDOW_BYTES))
             .http2_adaptive_window(true)
-            .redirect(build_redirect_policy(self.max_redirects));
+            .redirect(redirect::Policy::none());
         if !self.allow_http2 {
             builder = builder.http1_only();
         }
@@ -285,7 +265,6 @@ struct ClientKey {
     ignore_env_proxy: bool,
     env_proxy_sig: Option<String>,
     connect_timeout_ms: u64,
-    max_redirects: u32,
     h2: String,
     pool_key: Option<String>,
     max_shards: usize,
@@ -414,24 +393,56 @@ fn build_proxy(url: &str, is_https: bool, no_proxy: Option<NoProxy>) -> Result<P
     Ok(proxy.no_proxy(no_proxy))
 }
 
-fn build_redirect_policy(max_redirects: u32) -> redirect::Policy {
-    let limit = max_redirects as usize;
-    redirect::Policy::custom(move |attempt| {
-        if !is_valid_http_url(attempt.url()) {
-            let scheme = attempt.url().scheme().to_owned();
-            return attempt.error(RedirectError::InvalidScheme(scheme));
+fn is_same_origin(a: &Url, b: &Url) -> bool {
+    if a.scheme() != b.scheme() || a.port_or_known_default() != b.port_or_known_default() {
+        return false;
+    }
+    match (a.host_str(), b.host_str()) {
+        (Some(ha), Some(hb)) => ha.eq_ignore_ascii_case(hb),
+        _ => false,
+    }
+}
+
+fn is_cross_origin_safe_header(name: &HeaderName, has_body: bool) -> bool {
+    let lower = name.as_str();
+    matches!(
+        lower,
+        "accept"
+            | "accept-encoding"
+            | "accept-language"
+            | "cache-control"
+            | "if-modified-since"
+            | "if-none-match"
+            | "pragma"
+            | "range"
+            | "user-agent"
+    ) || (has_body && matches!(lower, "content-type" | "content-encoding"))
+}
+
+fn rebuild_redirect_headers(
+    prev: &HeaderMap,
+    same_origin: bool,
+    body_cleared: bool,
+    has_body: bool,
+) -> HeaderMap {
+    let mut next = HeaderMap::new();
+    for (name, value) in prev {
+        let lower = name.as_str();
+        let keep = if same_origin {
+            lower != "host"
+                && (!body_cleared
+                    || !matches!(
+                        lower,
+                        "content-length" | "content-type" | "content-encoding" | "transfer-encoding"
+                    ))
+        } else {
+            is_cross_origin_safe_header(name, has_body)
+        };
+        if keep {
+            next.append(name.clone(), value.clone());
         }
-        let hops = attempt.previous().len();
-        if hops > limit {
-            let status = attempt.status().as_u16();
-            return attempt.error(RedirectError::LimitExceeded {
-                status,
-                max: max_redirects,
-            });
-        }
-        let _ = REDIRECT_COUNT.try_with(|c| c.set(hops as u32));
-        attempt.follow()
-    })
+    }
+    next
 }
 
 fn make_client_key(
@@ -449,7 +460,6 @@ fn make_client_key(
         ignore_env_proxy: req.ignore_env_proxy,
         env_proxy_sig: (!req.ignore_env_proxy).then(env_proxy_signature),
         connect_timeout_ms: req.connect_timeout_ms,
-        max_redirects: req.max_redirects,
         h2: h2_cfg.cache_key(),
         pool_key: req.pool_key.clone(),
         max_shards,
@@ -480,7 +490,6 @@ fn get_or_build_client_with_sharding(
         tls_cfg: Arc::new(build_client_config(tls_opts, roots.clone())?),
         allow_http2: tls_opts.allow_http2,
         connect_timeout_ms: req.connect_timeout_ms,
-        max_redirects: req.max_redirects,
         h2_max_header_count: h2_cfg.max_header_count as usize,
         h2_max_header_list_size: h2_cfg.max_header_list_size,
         proxy: ProxySpec::from_request(req)?,
@@ -501,14 +510,6 @@ fn classify_reqwest_error(err_val: &reqwest::Error) -> BridgeError {
     let mut parts = vec![err_val.to_string()];
     let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err_val);
     while let Some(e) = cur {
-        if let Some(re) = e.downcast_ref::<RedirectError>() {
-            return match re {
-                RedirectError::InvalidScheme(_) => err(ErrorKind::InvalidUrl, re.to_string()),
-                RedirectError::LimitExceeded { status, .. } => {
-                    BridgeError::with_status(ErrorKind::RedirectLimit, *status, re.to_string())
-                }
-            };
-        }
         parts.push(e.to_string());
         cur = e.source();
     }
@@ -577,69 +578,118 @@ fn execute_http_send_with_sharding(
         ssl_cert_file: req.ssl_cert_file.clone(),
         ssl_cert_dir: req.ssl_cert_dir.clone(),
         allow_http2: req.allow_http2,
+        crl_pems: req.crl_pems.clone(),
+        crl_only_end_entity: req.crl_only_end_entity,
     };
     let pool_entry =
         get_or_build_client_with_sharding(&req, &tls_opts, &h2_cfg, max_shards, streams_per_shard)?;
     let (max_body, max_redirects) = (req.max_response_body_bytes, req.max_redirects);
-    let (total_timeout, body) = (Duration::from_millis(req.total_timeout_ms), req.body);
+    let (total_timeout, mut current_body) = (Duration::from_millis(req.total_timeout_ms), req.body);
+    let (mut current_method, mut current_url, mut current_headers) = (method, url, headers);
     shared_runtime()?.block_on(async move {
         let (client, _guard) = pool_entry.acquire_shard()?;
-        let fut = REDIRECT_COUNT.scope(Cell::new(0), async move {
-            let mut rb = client.request(method, url).headers(headers);
-            if !body.is_empty() {
-                rb = rb.body(body);
-            }
-            let mut resp = rb.send().await.map_err(|e| classify_reqwest_error(&e))?;
-            let status = resp.status();
-            let final_url = resp.url().as_str().to_owned();
-            // tower-http's FollowRedirect skips URIs without authority (e.g. file:///etc/passwd).
-            if max_redirects > 0
-                && matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
-                && let Some(loc) = resp
-                    .headers()
-                    .get(http::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                && let Ok(base) = url::Url::parse(&final_url)
-                && let Ok(next) = base.join(loc.trim())
-                && !is_valid_http_url(&next)
-            {
-                return Err(BridgeError::with_status(
-                    ErrorKind::InvalidUrl,
-                    status.as_u16(),
-                    format!("disallowed redirect URL scheme: {}", next.scheme()),
-                ));
-            }
-            let resp_headers = crate::collect_headers(
-                resp.headers()
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_bytes())),
-                false,
-            );
-            let mut collected = Vec::new();
-            while let Some(chunk) = resp.chunk().await.map_err(|e| {
-                err(
-                    ErrorKind::BadResponse,
-                    format!("failed reading response body chunk: {e}"),
-                )
-            })? {
-                if collected.len().saturating_add(chunk.len()) > max_body {
-                    return Err(BridgeError::with_status(
-                        ErrorKind::BodyTooLarge,
-                        status.as_u16(),
-                        format!("response body exceeded max_response_body_bytes ({max_body})"),
-                    ));
+        let fut = async move {
+            let mut redirect_count: u32 = 0;
+            loop {
+                let mut rb = client
+                    .request(current_method.clone(), current_url.clone())
+                    .headers(current_headers.clone());
+                if !current_body.is_empty() {
+                    rb = rb.body(current_body.clone());
                 }
-                collected.extend_from_slice(&chunk);
+                let mut resp = rb.send().await.map_err(|e| classify_reqwest_error(&e))?;
+                let status = resp.status();
+                if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+                    && let Some(loc_hdr) = resp.headers().get(http::header::LOCATION)
+                {
+                    let loc = loc_hdr.to_str().map_err(|_| {
+                        BridgeError::with_status(
+                            ErrorKind::InvalidUrl,
+                            status.as_u16(),
+                            "redirect Location header is not valid ASCII",
+                        )
+                    })?;
+                    let next_url = current_url.join(loc.trim()).map_err(|e| {
+                        BridgeError::with_status(
+                            ErrorKind::InvalidUrl,
+                            status.as_u16(),
+                            format!("invalid redirect URL: {e}"),
+                        )
+                    })?;
+                    if !is_valid_http_url(&next_url) {
+                        return Err(BridgeError::with_status(
+                            ErrorKind::InvalidUrl,
+                            status.as_u16(),
+                            format!("disallowed redirect URL scheme: {}", next_url.scheme()),
+                        ));
+                    }
+                    if current_url.scheme() == "https" && next_url.scheme() == "http" {
+                        return Err(BridgeError::with_status(
+                            ErrorKind::InvalidUrl,
+                            status.as_u16(),
+                            "disallowed HTTPS-to-HTTP redirect downgrade",
+                        ));
+                    }
+                    if redirect_count >= max_redirects {
+                        return Err(BridgeError::with_status(
+                            ErrorKind::RedirectLimit,
+                            status.as_u16(),
+                            format!("exceeded max_redirects ({max_redirects})"),
+                        ));
+                    }
+                    let same_origin = is_same_origin(&current_url, &next_url);
+                    let had_body = !current_body.is_empty();
+                    let switch_to_get = status.as_u16() == 303
+                        || (matches!(status.as_u16(), 301 | 302) && current_method == Method::POST);
+                    if switch_to_get {
+                        current_method = Method::GET;
+                        current_body.clear();
+                    }
+                    let body_cleared = had_body && current_body.is_empty();
+                    current_headers = rebuild_redirect_headers(
+                        &current_headers,
+                        same_origin,
+                        body_cleared,
+                        !current_body.is_empty(),
+                    );
+                    redirect_count = redirect_count.saturating_add(1);
+                    current_url = next_url;
+                    drop(resp);
+                    continue;
+                }
+                let final_url = current_url.as_str().to_owned();
+                let resp_headers = crate::collect_headers(
+                    resp.headers()
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_bytes())),
+                    false,
+                );
+                let mut collected = Vec::new();
+                while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                    err(
+                        ErrorKind::BadResponse,
+                        format!("failed reading response body chunk: {e}"),
+                    )
+                })? {
+                    if collected.len().saturating_add(chunk.len()) > max_body {
+                        return Err(BridgeError::with_status(
+                            ErrorKind::BodyTooLarge,
+                            status.as_u16(),
+                            format!("response body exceeded max_response_body_bytes ({max_body})"),
+                        ));
+                    }
+                    collected.extend_from_slice(&chunk);
+                }
+                return Ok(RawHttpSendResponse {
+                    status: status.as_u16(),
+                    http_version_code: http_version_code(resp.version()),
+                    final_url,
+                    redirect_count,
+                    headers: resp_headers,
+                    body: collected,
+                });
             }
-            Ok(RawHttpSendResponse {
-                status: status.as_u16(),
-                http_version_code: http_version_code(resp.version()),
-                final_url,
-                redirect_count: REDIRECT_COUNT.try_with(Cell::get).unwrap_or(0),
-                headers: resp_headers,
-                body: collected,
-            })
-        });
+        };
         tokio::time::timeout(total_timeout, fut)
             .await
             .map_err(|_| err(ErrorKind::Timeout, "total HTTP request timeout exceeded"))?
@@ -702,13 +752,14 @@ pub(crate) fn test_pool_clear_ignores_late_publish() {
         ignore_env_proxy: true,
         pool_key: None,
         h2_config: None,
+        crl_pems: Vec::new(),
+        crl_only_end_entity: false,
     };
     let key = make_client_key(&req, &tls_opts, &Http2HardeningConfig::default(), 1, 32);
     let template = ShardTemplate {
         tls_cfg,
         allow_http2: true,
         connect_timeout_ms: 1000,
-        max_redirects: 0,
         h2_max_header_count: 100,
         h2_max_header_list_size: 65_536,
         proxy: ProxySpec::from_request(&req).unwrap(),

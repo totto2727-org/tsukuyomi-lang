@@ -97,6 +97,7 @@ let
         mkdir -p include
         ${lib.optionalString (header != null) "cp ${header} include/${baseNameOf header}"}
         cp ${../toolchain/crates/tky-runtime/csrc/tky_rt.h} include/tky_rt.h
+        cp ${../toolchain/crates/tky-runtime/csrc/tky_rt_inline.h} include/tky_rt_inline.h
         cp ${../toolchain/crates/tky-runtime/csrc/tky_ibsl.h} include/tky_ibsl.h
         cp ${../toolchain/crates/tky-runtime/csrc/tky_foreign.h} include/tky_foreign.h
         $CC -std=c11 -O2 -fPIC -ffunction-sections -fdata-sections -Iinclude -c ${source} -o ${name}.o
@@ -132,9 +133,10 @@ let
         export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
         mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR" include
         cp ${header} include/${baseNameOf header}
-        cp ${source} impl.zig
+        cp ${source} ${name}.zig
         ${lib.optionalString includeTkyRt ''
           cp ${../toolchain/crates/tky-runtime/csrc/tky_rt.h} include/tky_rt.h
+          cp ${../toolchain/crates/tky-runtime/csrc/tky_rt_inline.h} include/tky_rt_inline.h
           cp ${../toolchain/crates/tky-runtime/csrc/tky_ibsl.h} include/tky_ibsl.h
           cp ${../toolchain/crates/tky-runtime/csrc/tky_foreign.h} include/tky_foreign.h
           cat > abi_check.h <<'EOF'
@@ -158,10 +160,10 @@ let
             impl.assertCAbi(c_abi);
         }
         EOF
-        zig build-obj -j1 -target ${zigTarget} -mcpu=baseline -O ReleaseSmall -fno-unwind-tables -fstrip -ffunction-sections -fdata-sections -fPIC -lc -fno-stack-check \
+        zig build-obj -j1 -target ${zigTarget} -mcpu=baseline -O ReleaseSmall -fno-unwind-tables -fstrip -ffunction-sections -fdata-sections -fPIC -lc \
           --dep impl --dep c_abi \
           -Mroot=abi_entry.zig \
-          -Mimpl=impl.zig \
+          -Mimpl=${name}.zig \
           -Mc_abi=c_abi.zig \
           -femit-bin=${name}.o
       '';
@@ -193,7 +195,7 @@ let
         ${lib.optionalString (header != null) "cp ${header} include/${baseNameOf header}"}
         cp ${source} ${name}.zig
         unset NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS
-        zig build-obj -j1 -O ReleaseSmall -fno-unwind-tables -fstrip -ffunction-sections -fdata-sections -fPIC -lc -mcpu=baseline -fno-stack-check \
+        zig build-obj -j1 -O ReleaseSmall -fno-unwind-tables -fstrip -ffunction-sections -fdata-sections -fPIC -lc -mcpu=baseline \
           ${lib.optionalString darwin "-target ${zigTarget}"} \
           ${name}.zig -femit-bin=${name}.o
       '';
@@ -227,7 +229,7 @@ let
       export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
       mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR"
       unset NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS
-      zig build-obj -O ReleaseFast -mcpu=baseline -lc -fPIC -fno-stack-check -fno-unwind-tables -fstrip -ffunction-sections -fdata-sections \
+      zig build-obj -O ReleaseFast -mcpu=baseline -lc -fPIC -fno-unwind-tables -fstrip -ffunction-sections -fdata-sections \
         ${lib.optionalString stdenv.hostPlatform.isDarwin "-target ${zigTarget}"} \
         -j"''${NIX_BUILD_CORES:-1}" \
         --name tky_rt -femit-llvm-bc=libtky_rt.raw.bc -fno-emit-bin zig/root.zig

@@ -202,6 +202,7 @@ impl WorkerQueue {
 
 struct SharedServerState {
     h2_cfg: Http2HardeningConfig,
+    enable_h2: bool,
     workers: Vec<WorkerQueue>,
     next_req_seq: AtomicU64,
     closed: AtomicBool,
@@ -407,9 +408,10 @@ async fn handle_request(
             }
         }
     };
-    let body = match read_body_limited(&mut req).await {
-        Ok(b) => b,
-        Err(status) => return Ok(Response::new(status)),
+    let body = match tokio::time::timeout(REQUEST_TIMEOUT, read_body_limited(&mut req)).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(status)) => return Ok(Response::new(status)),
+        Err(_) => return Ok(Response::new(StatusCode::REQUEST_TIMEOUT)),
     };
     let method = req.method().as_str().to_owned();
     let raw_path = match req.uri().query() {
@@ -480,6 +482,8 @@ fn build_shared_cfg(h2_cfg: &Http2HardeningConfig) -> SharedCfg {
             HttpServiceConfig::new()
                 .set_max_headers(h2_cfg.max_header_count.min(u16::MAX as u32) as u16)
                 .set_max_buf_size(h2_cfg.max_decoded_header_bytes as usize)
+                .set_headers_read_rate(Seconds(5), Seconds(15), 256)
+                .set_payload_read_rate(Seconds(5), Seconds(REQUEST_TIMEOUT.as_secs() as u16), 256)
                 .set_keepalive(KeepAlive::Timeout(Seconds(60))),
         )
         .add(
@@ -540,6 +544,19 @@ macro_rules! make_http_service {
     }};
 }
 
+macro_rules! make_h1_service {
+    ($worker_id:expr, $state:expr) => {{
+        let (svc_st, h1_st) = (Arc::clone($state), Arc::clone($state));
+        HttpService::h1(move |req: Request| {
+            let st = Arc::clone(&svc_st);
+            async move { handle_request(req, $worker_id, st).await }
+        })
+        .control(move |ctl| {
+            std::future::ready(Ok::<_, Infallible>(record_h1_control(ctl, &h1_st)))
+        })
+    }};
+}
+
 enum WorkerAccept {
     Listener(std::net::TcpListener),
     #[cfg(not(target_os = "linux"))]
@@ -579,15 +596,54 @@ impl WorkerAccept {
     }
 }
 
-impl AsyncAccept {
-    async fn next(&mut self) -> Option<std::net::TcpStream> {
-        match self {
-            Self::Listener(listener) => loop {
-                let (tcp, _) = listener.accept().await.ok()?;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const OS_ENOTSOCK: i32 = 38;
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+const OS_ENOTSOCK: i32 = 88;
+
+async fn accept_with_retry(listener: &TcpListener) -> Option<std::net::TcpStream> {
+    loop {
+        match listener.accept().await {
+            Ok((tcp, _)) => {
                 if let Ok(std_tcp) = tcp.into_std() {
                     return Some(std_tcp);
                 }
+            }
+            Err(e) => match e.kind() {
+                std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::WouldBlock => continue,
+                _ => {
+                    if matches!(e.raw_os_error(), Some(9 | 22 | OS_ENOTSOCK)) {
+                        return None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
             },
+        }
+    }
+}
+
+impl AsyncAccept {
+    async fn next(&mut self) -> Option<std::net::TcpStream> {
+        match self {
+            Self::Listener(listener) => accept_with_retry(listener).await,
             #[cfg(not(target_os = "linux"))]
             Self::Master {
                 listener,
@@ -596,10 +652,7 @@ impl AsyncAccept {
             } => {
                 let total = peers.len() + 1;
                 loop {
-                    let (tcp, _) = listener.accept().await.ok()?;
-                    let Ok(std_tcp) = tcp.into_std() else {
-                        continue;
-                    };
+                    let std_tcp = accept_with_retry(listener).await?;
                     let target = *next % total;
                     *next = next.wrapping_add(1);
                     if target == 0 {
@@ -631,9 +684,10 @@ fn run_worker(
             return;
         };
         let conns = Arc::new(Semaphore::new(MAX_CONNECTIONS_PER_WORKER));
-        let plain_pipe = tls_cfg
-            .is_none()
+        let plain_pipe = (tls_cfg.is_none() && state.enable_h2)
             .then(|| Rc::new(Pipeline::new((), make_http_service!(worker_id, &state))));
+        let plain_h1_pipe = (tls_cfg.is_none() && !state.enable_h2)
+            .then(|| Rc::new(Pipeline::new((), make_h1_service!(worker_id, &state))));
         let tls_pipe = tls_cfg.map(|c| {
             Rc::new(Pipeline::new(
                 (),
@@ -665,6 +719,12 @@ fn run_worker(
                     let _ = p.call(io).await;
                 });
             } else if let Some(ref p) = plain_pipe {
+                let p = Rc::clone(p);
+                spawn_detached(async move {
+                    let _permit = permit;
+                    let _ = p.call(io).await;
+                });
+            } else if let Some(ref p) = plain_h1_pipe {
                 let p = Rc::clone(p);
                 spawn_detached(async move {
                     let _permit = permit;
@@ -751,6 +811,7 @@ pub fn start_loopback_server(req: ServerStartRequest) -> Result<ServerStartRespo
     let (shutdown_tx, _) = watch::channel(false);
     let state = Arc::new(SharedServerState {
         h2_cfg,
+        enable_h2: req.enable_h2,
         workers: (0..num_workers).map(|_| WorkerQueue::new(limits)).collect(),
         next_req_seq: AtomicU64::new(1),
         closed: AtomicBool::new(false),

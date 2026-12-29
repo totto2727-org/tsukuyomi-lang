@@ -10,13 +10,18 @@ pub const STATUS_OK: i32 = 0;
 pub const STATUS_INVALID_ARG: i32 = 1;
 pub const STATUS_PANIC: i32 = 2;
 
+const TLS_OUT_MAX_RETAINED_CAP: usize = 1024 * 1024;
+
 thread_local! {
     static TLS_OUT: RefCell<Writer> = RefCell::new(Writer::default());
 }
 
 fn dispatch_into(req: &[u8], out: &mut Writer) {
     out.clear();
-    let res = Reader::new(req).and_then(|mut reader| ops::dispatch(&mut reader, out));
+    out.shrink_if_oversized(TLS_OUT_MAX_RETAINED_CAP);
+    let res = Reader::new(req)
+        .and_then(|mut reader| ops::dispatch(&mut reader, out))
+        .and_then(|()| out.finish());
     if let Err(err) = res {
         out.write_err(&err);
     }
@@ -114,11 +119,10 @@ pub unsafe extern "C" fn tky_git_dispatch_alloc(
         };
         let mut writer = Writer::default();
         dispatch_into(req, &mut writer);
-        let mut boxed = writer.into_vec().into_boxed_slice();
+        let boxed = writer.into_vec().into_boxed_slice();
         let len = boxed.len();
         if len > 0 {
-            let ptr = boxed.as_mut_ptr();
-            std::mem::forget(boxed);
+            let ptr = Box::into_raw(boxed) as *mut u8;
             unsafe {
                 *out_ptr = ptr;
                 *out_len = len;
@@ -1108,5 +1112,129 @@ mod tests {
                 "unexpected object directory written: {name}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_dot_git_variants_and_handles_unicode_error_truncation() {
+        for bad in [
+            ".GIT/config",
+            ".Git/config",
+            ".git./config",
+            ".git /config",
+            "sub/git~1/config",
+            ".\u{200c}git/config",
+            ".git::$DATA/config",
+        ] {
+            let dir = TempDir::new("dotgit-variant");
+            let git_dir = init_normal_repo(&dir);
+            let (kind, _) = expect_err(&Req::new(Op::Unstage).str(&git_dir).str_list(&[bad]).send());
+            assert_eq!(kind, ErrorKind::InvalidRef as u8, "expected reject for {bad:?}");
+        }
+
+        let mut msg = "a".repeat(65_534);
+        msg.push('é'); // 2 bytes spanning 65_534..65_536
+        let mut w = Writer::default();
+        w.write_err(&BridgeError::io(msg));
+        let slice = w.as_slice();
+        assert_eq!(slice[0], 0);
+        let len = u32::from_le_bytes([slice[2], slice[3], slice[4], slice[5]]) as usize;
+        assert!(std::str::from_utf8(&slice[6..6 + len]).is_ok());
+        assert!(len <= 65_535);
+    }
+
+    #[test]
+    fn rejects_core_worktree_redirect_and_strips_filter_config() {
+        let dir = TempDir::new("sec-config-repo");
+        let outside = TempDir::new("sec-config-outside");
+        let git_dir = init_normal_repo(&dir);
+        let marker = outside.path().join("pwned");
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, b"OUTSIDE_SECRET").expect("write secret");
+
+        let cfg_path = Path::new(&git_dir).join("config");
+        let mut cfg = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+        cfg.push_str(&format!(
+            "\n[filter \"evil\"]\n\tclean = touch {}\n\tsmudge = cat\n",
+            marker.display()
+        ));
+        std::fs::write(&cfg_path, &cfg).expect("write filter config");
+        std::fs::write(dir.path().join(".gitattributes"), b"*.txt filter=evil\n")
+            .expect("write gitattributes");
+        std::fs::write(dir.path().join("hello.txt"), b"changed content\n").expect("write hello");
+        let _ = Req::new(Op::Stage)
+            .str(&git_dir)
+            .str_list(&["hello.txt"])
+            .send();
+        std::fs::write(dir.path().join("hello.txt"), b"modifiedcontent\n").expect("modify hello");
+        let _ = Req::new(Op::Status).str(&git_dir).send();
+        assert!(!marker.exists(), "filter clean driver must not execute");
+
+        let wt_cfg = format!(
+            "{cfg}\n[core]\n\tbare = false\n\tworktree = {}\n",
+            outside.path().display()
+        );
+        std::fs::write(&cfg_path, wt_cfg).expect("write worktree redirect config");
+        let (kind, _) = expect_err(&Req::new(Op::Status).str(&git_dir).send());
+        assert_eq!(kind, ErrorKind::Unsupported as u8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_rejects_fifo_and_worktrees_ignores_symlinked_locked_file() {
+        let dir = TempDir::new("sec-fifo-lock");
+        let outside = TempDir::new("sec-lock-outside");
+        let git_dir = init_normal_repo(&dir);
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, b"LOCK_SECRET_SENTINEL").expect("write secret");
+
+        // Create FIFO via libc mkfifo
+        unsafe extern "C" {
+            fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
+        }
+        let fifo_path = dir.path().join("pipe");
+        let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let (kind, _) = expect_err(
+            &Req::new(Op::Stage)
+                .str(&git_dir)
+                .str_list(&["pipe"])
+                .send(),
+        );
+        assert_eq!(kind, ErrorKind::Unsupported as u8);
+
+        // Symlinked .git/worktrees/wt/locked must not expose external file bytes.
+        let wt_dir = Path::new(&git_dir).join("worktrees").join("wt");
+        std::fs::create_dir_all(&wt_dir).expect("create wt dir");
+        std::fs::write(wt_dir.join("gitdir"), format!("{}/.git\n", outside.path().display()))
+            .expect("write gitdir");
+        std::os::unix::fs::symlink(&secret, wt_dir.join("locked")).expect("symlink locked");
+        let resp = Req::new(Op::Worktrees).str(&git_dir).send();
+        assert!(!String::from_utf8_lossy(&resp).contains("LOCK_SECRET_SENTINEL"));
+    }
+
+    #[test]
+    fn dispatch_alloc_and_tls_shrink_roundtrip() {
+        let dir = TempDir::new("alloc-tls");
+        let git_dir = init_normal_repo(&dir);
+        let req_builder = Req::new(Op::Open).str(&git_dir);
+        let req = req_builder.w.as_slice();
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len: usize = 0;
+        let rc = unsafe { tky_git_dispatch_alloc(req.as_ptr(), req.len(), &mut ptr, &mut len) };
+        assert_eq!(rc, STATUS_OK);
+        assert!(!ptr.is_null() && len > 0);
+        let resp = unsafe { std::slice::from_raw_parts(ptr, len) };
+        assert_eq!(resp[0], 1);
+        unsafe { tky_git_free(ptr, len) };
+
+        TLS_OUT.with(|cell| {
+            let mut w = cell.borrow_mut();
+            w.reserve(2 * 1024 * 1024).unwrap();
+            let _ = w.write_bytes(&vec![0u8; 2 * 1024 * 1024]);
+        });
+        let _ = Req::new(Op::Open).str(&git_dir).send();
+        TLS_OUT.with(|cell| {
+            assert!(cell.borrow().as_slice().len() < 1024 * 1024);
+        });
     }
 }
