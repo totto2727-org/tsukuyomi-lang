@@ -11,6 +11,7 @@ export function createJsHost(host) {
     "render_svg",
     "decode_image",
     "encode_image",
+    "encode_image_with_src_format",
     "resize_image",
   ];
   const HEADER_BYTES = 20;
@@ -208,12 +209,22 @@ export function createJsHost(host) {
         return host.allocString(formatErr(err));
       }
     }),
-    encode_image_hex: new WebAssembly.Suspending(async (_ctx, w, h, _sf, df, hexPtr) => {
+    encode_image_hex: new WebAssembly.Suspending(async (_ctx, w, h, sf, df, hexPtr) => {
       try {
         const core = await loadCore();
         const inBytes = hexToBytes(host.readString(hexPtr));
         const out = core.withBytes(inBytes, (p, n) =>
-          core.invokeWithHeader((hdr) => core.exports.encode_image(p, n, Number(w) >>> 0, Number(h) >>> 0, Number(df) >>> 0, hdr))
+          core.invokeWithHeader((hdr) =>
+            core.exports.encode_image_with_src_format(
+              p,
+              n,
+              Number(w) >>> 0,
+              Number(h) >>> 0,
+              Number(sf) >>> 0,
+              Number(df) >>> 0,
+              hdr
+            )
+          )
         );
         return host.allocString(out);
       } catch (err) {

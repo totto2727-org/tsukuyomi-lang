@@ -69,8 +69,48 @@ fn isDirectoryEntry : Array Int -> Bool
 fn isDirectoryEntry meta =
   @array.len meta >= 9 && @array.getOr meta 0 0 != 0 && @array.getOr meta 1 0 == 2
 
+fn nativeReadRegularFileLimited : String -> Int -> String ! [@platform.PlatformError] with { Fs }
+fn nativeReadRegularFileLimited path maxBytes =
+  if maxBytes < 0 then
+    raise (@platform.PlatformError {
+      kind = @platform.InvalidInput,
+      message = "negative file size limit"
+    })
+  else if @str.contains path "\x00" then
+    raise (@platform.PlatformError {
+      kind = @platform.InvalidInput,
+      message = "path contains NUL byte"
+    })
+  else
+    let meta = @fs.lstat path
+    if @array.len meta < 9 || @array.getOr meta 0 0 == 0 then
+      raise (@platform.PlatformError {
+        kind = @platform.NotFound,
+        message = "file not found: " ++ path
+      })
+    else if @array.getOr meta 1 0 != 1 then
+      raise (@platform.PlatformError {
+        kind = @platform.PermissionDenied,
+        message = "path is not a regular file: " ++ path
+      })
+    else if @array.getOr meta 2 0 > maxBytes then
+      raise (@platform.PlatformError {
+        kind = @platform.InvalidInput,
+        message = "file exceeds maximum size limit: " ++ path
+      })
+    else
+      let content = nativeReadFile path
+      if @str.len content > maxBytes then
+        raise (@platform.PlatformError {
+          kind = @platform.InvalidInput,
+          message = "file exceeds maximum size limit: " ++ path
+        })
+      else
+        content
+
 pub layer NativeFileSystem : @platform.FileSystem with { Fs } = {
   readFile = \path -> nativeReadFile path,
+  readRegularFileLimited = \path maxBytes -> nativeReadRegularFileLimited path maxBytes,
   writeFile = \path content -> nativeWriteFile path content,
   exists = \path -> @fs.exists path,
   isDir = \path -> isDirectoryEntry (@fs.lstat path),
@@ -221,34 +261,84 @@ fn hexDecode s =
         let _ = @mutableBuffer.clear buf
         None)
 
-fn fileKvKeyPath : String -> String -> String
+fn assertNoNul : String -> Unit ! [@platform.PlatformError]
+fn assertNoNul path =
+  if @str.contains path "\x00" then
+    raise (@platform.PlatformError {
+      kind = @platform.InvalidInput,
+      message = "path contains NUL byte"
+    })
+  else ()
+
+fn assertNotSymlinkIfExists : String -> Unit ! [@platform.PlatformError] with { Fs }
+fn assertNotSymlinkIfExists path =
+  let meta = @fs.lstat path
+  if @array.len meta >= 9 && @array.getOr meta 0 0 != 0 && @array.getOr meta 1 0 == 3 then
+    raise (@platform.PlatformError {
+      kind = @platform.PermissionDenied,
+      message = "refusing symlink path: " ++ path
+    })
+  else ()
+
+fn ensurePrivateDir : String -> Unit ! [@platform.PlatformError] with { Fs }
+fn ensurePrivateDir dir =
+  let _ = assertNoNul dir
+  let _ = assertNotSymlinkIfExists dir
+  let _ = nativeMkdirAll dir
+  let _ = assertNotSymlinkIfExists dir
+  let _ = @fs.chmod dir 448 |> catch | IoError { message = _ } -> ()
+  ()
+
+fn fileKvKeyPath : String -> String -> String ! [@platform.PlatformError]
 fn fileKvKeyPath dir key =
+  let _ = assertNoNul dir
   @platform.pathJoin dir (hexEncode key ++ ".kv")
 
 pub fn fileKvGet : String -> String -> Option String ! [@platform.PlatformError] with { Fs }
 pub fn fileKvGet dir key =
+  let _ = assertNotSymlinkIfExists dir
   let p = fileKvKeyPath dir key
-  if not (@fs.exists p) then
+  let meta = @fs.lstat p
+  if @array.len meta < 9 || @array.getOr meta 0 0 == 0 then
     None
+  else if @array.getOr meta 1 0 != 1 then
+    raise (@platform.PlatformError {
+      kind = @platform.PermissionDenied,
+      message = "KV entry is not a regular file: " ++ p
+    })
   else
     Some (nativeReadFile p)
 
 pub fn fileKvSet : String -> String -> String -> Unit ! [@platform.PlatformError] with { Fs }
 pub fn fileKvSet dir key value =
-  let _ = nativeMkdirAll dir
-  nativeWriteFile (fileKvKeyPath dir key) value
+  let _ = ensurePrivateDir dir
+  let p = fileKvKeyPath dir key
+  let _ = assertNotSymlinkIfExists p
+  let _ = nativeWriteFile p value
+  let _ = @fs.chmod p 384 |> catch | IoError { message = _ } -> ()
+  ()
 
 pub fn fileKvRemove : String -> String -> Unit ! [@platform.PlatformError] with { Fs }
 pub fn fileKvRemove dir key =
+  let _ = assertNotSymlinkIfExists dir
   let p = fileKvKeyPath dir key
-  if @fs.exists p then
-    nativeRemove p
-  else
+  let meta = @fs.lstat p
+  if @array.len meta < 9 || @array.getOr meta 0 0 == 0 then
     ()
+  else if @array.getOr meta 1 0 != 1 then
+    raise (@platform.PlatformError {
+      kind = @platform.PermissionDenied,
+      message = "refusing to remove non-regular KV entry: " ++ p
+    })
+  else
+    nativeRemove p
 
 pub fn fileKvHas : String -> String -> Bool ! [@platform.PlatformError] with { Fs }
 pub fn fileKvHas dir key =
-  @fs.exists (fileKvKeyPath dir key)
+  let _ = assertNotSymlinkIfExists dir
+  let p = fileKvKeyPath dir key
+  let meta = @fs.lstat p
+  @array.len meta >= 9 && @array.getOr meta 0 0 != 0 && @array.getOr meta 1 0 == 1
 
 fn collectFileKvKeys : Array String -> Int -> Int -> MutableArray String -> Unit with { Mut }
 fn collectFileKvKeys entries i n out =
@@ -268,6 +358,8 @@ fn collectFileKvKeys entries i n out =
 
 pub fn fileKvKeys : String -> Array String ! [@platform.PlatformError] with { Fs }
 pub fn fileKvKeys dir =
+  let _ = assertNoNul dir
+  let _ = assertNotSymlinkIfExists dir
   if not (@fs.exists dir) then
     @array.empty ()
   else
@@ -282,8 +374,31 @@ pub fn fileKvKeys dir =
       let _ = @mutableArray.clear out
       arr)
 
+fn acquireFileKvDir : Unit -> String with { Env, Fs }
+fn acquireFileKvDir () =
+  let explicit = @env.getOr "TKY_KV_DIR" ""
+  let dir =
+    if @str.len explicit > 0 then explicit
+    else
+      let xdgData = @env.getOr "XDG_DATA_HOME" ""
+      if @str.len xdgData > 0 then
+        @platform.pathJoin xdgData "tky-kv-store"
+      else
+        let home = @env.getOr "HOME" ""
+        if @str.len home > 0 then
+          @platform.pathJoin home ".local/share/tky-kv-store"
+        else
+          @fs.mkdtemp "/tmp/tky-kv-store-XXXXXX" |> catch | IoError { message = _ } -> ""
+  let _ =
+    if @str.len dir > 0 then
+      let _ = @fs.mkdirAll dir |> catch | IoError { message = _ } -> ()
+      let _ = @fs.chmod dir 448 |> catch | IoError { message = _ } -> ()
+      ()
+    else ()
+  dir
+
 pub scoped layer FileKeyValueStore : @platform.KeyValueStore with { Fs, Env } = {
-  acquire = @env.getOr "TKY_KV_DIR" "/tmp/tky-kv-store",
+  acquire = acquireFileKvDir (),
   release = \_ -> (),
   make = \dir -> {
     get = \key -> fileKvGet dir key,
@@ -430,6 +545,10 @@ fn nativeHttpSend req =
 
 pub layer NativeHttpClient : @platform.HttpClient with { Ffi } = {
   send = \req -> nativeHttpSend req
+}
+
+pub layer NativeConfiguredHttpClient : @platform.ConfiguredHttpClient with { Ffi } = {
+  sendWithOptions = \req opts -> nativeHttpSend (@platform.httpRequestWithOptions req opts)
 }
 
 pub type MockHttpRegistry =

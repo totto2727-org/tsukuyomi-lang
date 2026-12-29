@@ -22,6 +22,21 @@ pub fn emptyGitignoreRules : Unit -> GitignoreRules
 pub fn emptyGitignoreRules () =
   GitignoreRules { rules = @array.empty () }
 
+pub fn gitignoreRuleCount : GitignoreRules -> Int
+pub fn gitignoreRuleCount ruleset =
+  @array.len ruleset.rules
+
+fn gitignoreAltCountLoop : Array GitignoreRule -> Int -> Int -> Int -> Int
+fn gitignoreAltCountLoop rules i n acc =
+  if i < 0 || i >= n || i >= @array.len rules then acc
+  else
+    let r = @array.at rules i
+    gitignoreAltCountLoop rules (i + 1) n (acc + @array.len r.pattern.plans)
+
+pub fn gitignoreAlternativeCount : GitignoreRules -> Int
+pub fn gitignoreAlternativeCount ruleset =
+  gitignoreAltCountLoop ruleset.rules 0 (@array.len ruleset.rules) 0
+
 fn stripCr : String -> String
 fn stripCr line =
   let n = @str.len line
@@ -96,22 +111,43 @@ fn parseGitignoreLine rawLine =
             pattern = compiled
           })
 
-fn parseGitignoreLines : Array String -> Int -> Int -> MutableArray GitignoreRule -> GitignoreRules ! [GlobError] with { Mut }
-fn parseGitignoreLines lines i n out =
+fn maxGitignoreRules : Unit -> Int
+fn maxGitignoreRules () = 4096
+
+fn maxGitignoreAlternatives : Unit -> Int
+fn maxGitignoreAlternatives () = 16384
+
+fn parseGitignoreLines : Array String -> Int -> Int -> Int -> MutableArray GitignoreRule -> GitignoreRules ! [GlobError] with { Mut }
+fn parseGitignoreLines lines i n altCount out =
   if i < 0 || i >= n || i >= @array.len lines then
     GitignoreRules { rules = @mutableArray.toArray out }
   else
     let ruleOpt = parseGitignoreLine (@array.at lines i)
-    let _ =
+    let nextAlts =
       match ruleOpt with
-        | Some r -> @mutableArray.push out r
-        | None -> ()
-    parseGitignoreLines lines (i + 1) n out
+        | Some r ->
+          let alts = @array.len r.pattern.plans
+          if @mutableArray.len out >= maxGitignoreRules () then
+            raise (GlobError {
+              kind = BraceExpansionLimit (maxGitignoreRules ()),
+              message = "gitignore rule count exceeded limit of 4096"
+            })
+          else if altCount + alts > maxGitignoreAlternatives () then
+            raise (GlobError {
+              kind = BraceExpansionLimit (maxGitignoreAlternatives ()),
+              message = "gitignore compiled alternative count exceeded limit of 16384"
+            })
+          else (
+            let _ = @mutableArray.push out r
+            altCount + alts
+          )
+        | None -> altCount
+    parseGitignoreLines lines (i + 1) n nextAlts out
 
 pub fn parseGitignore : String -> GitignoreRules ! [GlobError]
 pub fn parseGitignore content =
   let lines = @str.split content "\n"
-  @mut.withLocalMut (\() -> parseGitignoreLines lines 0 (@array.len lines) (@mutableArray.new ()))
+  @mut.withLocalMut (\() -> parseGitignoreLines lines 0 (@array.len lines) 0 (@mutableArray.new ()))
 
 fn stripLeadingDotSlash : String -> String
 fn stripLeadingDotSlash p =
@@ -130,23 +166,33 @@ fn stripTrailingSlash p =
   else
     p
 
-fn matchesAnyAncestorDir : CompiledGlob -> String -> Int -> Int -> Bool
-fn matchesAnyAncestorDir pat path i n =
-  if i >= n then false
+fn matchesAnyAncestorDirOutcome : CompiledGlob -> String -> Int -> Int -> Bool -> MatchOutcome
+fn matchesAnyAncestorDirOutcome pat path i n sawExceeded =
+  if i >= n then
+    if sawExceeded then MatchBudgetExceeded else MatchNo
   else if @str.byteAtOr path i (-1) == 47 then
-    if matchesPrefix pat path i then true
-    else matchesAnyAncestorDir pat path (i + 1) n
+    match matchesPrefixOutcome pat path i with
+      | MatchYes -> MatchYes
+      | MatchBudgetExceeded -> matchesAnyAncestorDirOutcome pat path (i + 1) n true
+      | MatchNo -> matchesAnyAncestorDirOutcome pat path (i + 1) n sawExceeded
   else
-    matchesAnyAncestorDir pat path (i + 1) n
+    matchesAnyAncestorDirOutcome pat path (i + 1) n sawExceeded
 
-fn ruleMatchesPath : GitignoreRule -> String -> Bool -> Bool
-fn ruleMatchesPath rule cleanPath isDir =
-  if rule.dirOnly then
-    (isDir && matches rule.pattern cleanPath) ||
-      matchesAnyAncestorDir rule.pattern cleanPath 0 (@str.len cleanPath)
-  else
-    matches rule.pattern cleanPath ||
-      matchesAnyAncestorDir rule.pattern cleanPath 0 (@str.len cleanPath)
+fn ruleMatchesPathOutcome : GitignoreRule -> String -> Bool -> MatchOutcome
+fn ruleMatchesPathOutcome rule cleanPath isDir =
+  let selfOut =
+    if rule.dirOnly then
+      if isDir then matchesOutcome rule.pattern cleanPath else MatchNo
+    else
+      matchesOutcome rule.pattern cleanPath
+  match selfOut with
+    | MatchYes -> MatchYes
+    | MatchBudgetExceeded ->
+      match matchesAnyAncestorDirOutcome rule.pattern cleanPath 0 (@str.len cleanPath) false with
+        | MatchYes -> MatchYes
+        | _ -> MatchBudgetExceeded
+    | MatchNo ->
+      matchesAnyAncestorDirOutcome rule.pattern cleanPath 0 (@str.len cleanPath) false
 
 fn evalGitignoreLoop : Array GitignoreRule -> String -> Bool -> Int -> Int -> IgnoreDecision -> IgnoreDecision
 fn evalGitignoreLoop rules cleanPath isDir i n decision =
@@ -154,10 +200,10 @@ fn evalGitignoreLoop rules cleanPath isDir i n decision =
   else
     let rule = @array.at rules i
     let nextDec =
-      if ruleMatchesPath rule cleanPath isDir then
-        if rule.negated then Unignored i else Ignored i
-      else
-        decision
+      match ruleMatchesPathOutcome rule cleanPath isDir with
+        | MatchYes -> if rule.negated then Unignored i else Ignored i
+        | MatchBudgetExceeded -> if rule.negated then decision else Ignored i
+        | MatchNo -> decision
     evalGitignoreLoop rules cleanPath isDir (i + 1) n nextDec
 
 pub fn evaluateGitignore : GitignoreRules -> String -> Bool -> IgnoreDecision
@@ -181,17 +227,34 @@ fn evalGitignoreDirectLoop rules cleanPath isDir i n decision =
   if i < 0 || i >= n || i >= @array.len rules then decision
   else
     let rule = @array.at rules i
-    let matched =
+    let out =
       if rule.dirOnly then
-        isDir && matches rule.pattern cleanPath
+        if isDir then matchesOutcome rule.pattern cleanPath else MatchNo
       else
-        matches rule.pattern cleanPath
+        matchesOutcome rule.pattern cleanPath
     let nextDec =
-      if matched then
-        if rule.negated then Unignored i else Ignored i
-      else
-        decision
+      match out with
+        | MatchYes -> if rule.negated then Unignored i else Ignored i
+        | MatchBudgetExceeded -> if rule.negated then decision else Ignored i
+        | MatchNo -> decision
     evalGitignoreDirectLoop rules cleanPath isDir (i + 1) n nextDec
+
+fn evalIncludeDirectLoop : Array GitignoreRule -> String -> Bool -> Int -> Int -> IgnoreDecision -> IgnoreDecision
+fn evalIncludeDirectLoop rules cleanPath isDir i n decision =
+  if i < 0 || i >= n || i >= @array.len rules then decision
+  else
+    let rule = @array.at rules i
+    let out =
+      if rule.dirOnly then
+        if isDir then matchesOutcome rule.pattern cleanPath else MatchNo
+      else
+        matchesOutcome rule.pattern cleanPath
+    let nextDec =
+      match out with
+        | MatchYes -> if rule.negated then Unignored i else Ignored i
+        | MatchBudgetExceeded -> if rule.negated then Unignored i else decision
+        | MatchNo -> decision
+    evalIncludeDirectLoop rules cleanPath isDir (i + 1) n nextDec
 
 pub(all) record IncludeGlobFilter {
   rules : GitignoreRules,
@@ -241,8 +304,10 @@ pub fn includeGlobAllows : IncludeGlobFilter -> String -> Bool -> Bool
 pub fn includeGlobAllows filter relPath isDir =
   if not filter.active then
     true
+  else if @str.len relPath == 0 then
+    not filter.hasPositive
   else
-    match evaluateGitignoreDirect filter.rules relPath isDir with
+    match evalIncludeDirectLoop filter.rules.rules relPath isDir 0 (@array.len filter.rules.rules) NoMatch with
       | Ignored _ -> true
       | Unignored _ -> false
       | NoMatch -> not filter.hasPositive

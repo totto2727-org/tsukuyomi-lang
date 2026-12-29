@@ -4,11 +4,12 @@ export function createWebExtHost(api = globalThis.chrome, Effect) {
   let next = 1
   let closed = false
   const json = value => JSON.stringify(value ?? null)
-  function subscribe(event, port) {
+  function subscribe(event, port, filter = null) {
     if (closed) throw new Error('WebExt host closed')
     const id = next++
     const queue = []
-    const receive = value => {
+    const receive = (value, ...rest) => {
+      if (filter && !filter(value, ...rest)) return
       if (queue.length === 256) queue.shift()
       queue.push(json(value))
     }
@@ -55,7 +56,12 @@ export function createWebExtHost(api = globalThis.chrome, Effect) {
       },
       listen(name) {
         switch (name) {
-          case 'runtime.onMessage': return subscribe(api.runtime.onMessage)
+          case 'runtime.onMessage':
+            return subscribe(
+              api.runtime.onMessage,
+              undefined,
+              (_value, sender) => Boolean(api.runtime?.id && sender?.id === api.runtime.id),
+            )
           case 'alarms.onAlarm': return subscribe(api.alarms.onAlarm)
           case 'contextMenus.onClicked': return subscribe(api.contextMenus.onClicked)
           case 'action.onClicked': return subscribe(api.action.onClicked)

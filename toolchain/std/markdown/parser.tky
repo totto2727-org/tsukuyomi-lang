@@ -216,11 +216,12 @@ fn parseLinkRefDef line =
     else
       let label = normalizeRefLabel (@str.sliceClamped line (lead + 1) closeBr)
       let rest = @str.trim (@str.sliceClamped line (closeBr + 2) n)
-      if @str.len label == 0 || @str.len rest == 0 then None
+      if @str.len label == 0 || @str.len label > 256 || @str.len rest == 0 then None
       else
         let sp = findByteFrom rest 32 0 (@str.len rest)
         if sp < 0 then
-          Some (label, rest, "")
+          if @str.len rest > 2048 then None
+          else Some (label, rest, "")
         else
           let dest = @str.sliceClamped rest 0 sp
           let titleRaw = @str.trim (@str.sliceClamped rest (sp + 1) (@str.len rest))
@@ -229,7 +230,8 @@ fn parseLinkRefDef line =
             if tn >= 2 && ((@str.at titleRaw 0 == 34 && @str.at titleRaw (tn - 1) == 34) || (@str.at titleRaw 0 == 39 && @str.at titleRaw (tn - 1) == 39)) then
               @str.sliceClamped titleRaw 1 (tn - 1)
             else ""
-          Some (label, dest, title)
+          if @str.len dest > 2048 || @str.len title > 1024 then None
+          else Some (label, dest, title)
 
 -- ---- GFM Table Helpers ----
 
@@ -284,7 +286,7 @@ fn parseTableDelimiterRow line =
   else
     let cells = splitTableCells line
     let n = @array.len cells
-    if n == 0 then None
+    if n == 0 || n > 256 then None
     else @mut.withLocalMut (\() -> parseAlignCellsLoop cells 0 n (@mutableArray.new ()))
 
 fn parseAlignCellsLoop : Array String -> Int -> Int -> MutableArray Align -> Option (Array Align) with { Mut }
@@ -319,16 +321,92 @@ type OpenBlock =
   | ObTable (Array Align) (Array String) (Array (Array String))
   | ObHtml (Array String)
 
+fn maxOpenBlockLines : Unit -> Int
+fn maxOpenBlockLines () = 8192
+
+fn maxOpenBlockBytes : Unit -> Int
+fn maxOpenBlockBytes () = 1048576
+
+fn maxRefDefs : Unit -> Int
+fn maxRefDefs () = 4096
+
+fn maxRefBytes : Unit -> Int
+fn maxRefBytes () = 262144
+
 pub(all) record StreamParser {
   flavor : Flavor,
   maxDepth : Int,
   lineNo : Int,
-  pending : String,
+  pendingParts : Array String,
+  pendingLen : Int,
   refs : Map String (String, String),
+  refBytes : Int,
   openBlock : OpenBlock,
+  openBlockBytes : Int,
   finished : Bool,
   depth : Int
 }
+
+fn withOpenBlock : StreamParser -> OpenBlock -> Int -> Int -> StreamParser
+fn withOpenBlock st block blockBytes nextLine =
+  StreamParser {
+    flavor = st.flavor,
+    maxDepth = st.maxDepth,
+    lineNo = nextLine,
+    pendingParts = st.pendingParts,
+    pendingLen = st.pendingLen,
+    refs = st.refs,
+    refBytes = st.refBytes,
+    openBlock = block,
+    openBlockBytes = blockBytes,
+    finished = st.finished,
+    depth = st.depth
+  }
+
+fn checkOpenBlockAppend : StreamParser -> Int -> Int -> Int ! [MarkdownError]
+fn checkOpenBlockAppend st curLines addBytes =
+  let maxLines = maxOpenBlockLines ()
+  let maxBytes = maxOpenBlockBytes ()
+  if curLines >= maxLines then
+    mdErr DepthLimitExceeded st.lineNo "Markdown open block exceeds 8192 lines"
+  else if addBytes > maxBytes - st.openBlockBytes then
+    mdErr DepthLimitExceeded st.lineNo "Markdown open block exceeds 1048576 bytes"
+  else
+    st.openBlockBytes + addBytes
+
+fn appendPendingPartLoop : Array String -> Int -> String -> Array String
+fn appendPendingPartLoop parts len carry =
+  if len <= 0 || len > @array.len parts then
+    [carry]
+  else
+    let top = @array.at parts (len - 1)
+    if @str.len top <= @str.len carry then
+      appendPendingPartLoop parts (len - 1) (top ++ carry)
+    else
+      @array.push (@array.sliceClamped parts 0 len) carry
+
+fn appendPendingPart : Array String -> String -> Array String
+fn appendPendingPart parts chunk =
+  if @str.len chunk == 0 then parts
+  else appendPendingPartLoop parts (@array.len parts) chunk
+
+fn pushPartsToBuf : Array String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn pushPartsToBuf parts i n buf =
+  if i < 0 || i >= n || i >= @array.len parts then ()
+  else
+    let _ = @mutableBuffer.pushStr buf (@array.at parts i)
+    pushPartsToBuf parts (i + 1) n buf
+
+fn flattenPendingParts : Array String -> String
+fn flattenPendingParts parts =
+  let n = @array.len parts
+  if n == 0 then ""
+  else if n == 1 then @array.at parts 0
+  else
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.new ()
+      let _ = pushPartsToBuf parts 0 n buf
+      @mutableBuffer.toString buf)
 
 fn joinArrayLines : Array String -> String
 fn joinArrayLines arr =
@@ -441,6 +519,10 @@ fn flushOpenBlock st out =
         @mutableArray.push out (List (ListBlock { kind = kind, tight = tight, items = items }))
       | ObTable aligns headerCells bodyRows ->
         let colCount = @array.len aligns
+        let _ =
+          if colCount > 256 || (colCount > 0 && (@array.len bodyRows + 1) > 65536 / colCount) then
+            mdErr InvalidTable st.lineNo "Markdown table exceeds 65536 cells"
+          else ()
         let headInlines = parseRowCellsInlines flavor refs headerCells colCount 0 (@mutableArray.new ())
         let bodyInlines = parseTableBodyRows flavor refs bodyRows colCount 0 (@array.len bodyRows) (@mutableArray.new ())
         @mutableArray.push out (Table (TableBlock { aligns = aligns, header = headInlines, rows = bodyInlines }))
@@ -451,9 +533,12 @@ fn flushOpenBlock st out =
     flavor = st.flavor,
     maxDepth = st.maxDepth,
     lineNo = st.lineNo,
-    pending = st.pending,
+    pendingParts = st.pendingParts,
+    pendingLen = st.pendingLen,
     refs = st.refs,
+    refBytes = st.refBytes,
     openBlock = ObNone,
+    openBlockBytes = 0,
     finished = st.finished,
     depth = st.depth
   }
@@ -462,136 +547,65 @@ fn startFreshLine : StreamParser -> String -> MutableArray Block -> StreamParser
 fn startFreshLine st line out =
   let nextLine = st.lineNo + 1
   if isBlankMdLine line then
-    StreamParser {
-      flavor = st.flavor,
-      maxDepth = st.maxDepth,
-      lineNo = nextLine,
-      pending = st.pending,
-      refs = st.refs,
-      openBlock = ObNone,
-      finished = st.finished,
-      depth = st.depth
-    }
+    withOpenBlock st ObNone 0 nextLine
   else
     match parseFenceOpen line with
       | Some f ->
         let (ch, len, info) = f
-        StreamParser {
-          flavor = st.flavor,
-          maxDepth = st.maxDepth,
-          lineNo = nextLine,
-          pending = st.pending,
-          refs = st.refs,
-          openBlock = ObFence ch len info (@array.empty ()),
-          finished = st.finished,
-          depth = st.depth
-        }
+        withOpenBlock st (ObFence ch len info (@array.empty ())) 0 nextLine
       | None ->
         if countLeadSpaces line 0 (@str.len line) >= 4 then
-          StreamParser {
-            flavor = st.flavor,
-            maxDepth = st.maxDepth,
-            lineNo = nextLine,
-            pending = st.pending,
-            refs = st.refs,
-            openBlock = ObIndentedCode [stripUpToSpaces line 4],
-            finished = st.finished,
-            depth = st.depth
-          }
+          let stripped = stripUpToSpaces line 4
+          withOpenBlock st (ObIndentedCode [stripped]) (@str.len stripped) nextLine
         else
           match parseAtxHeading line with
             | Some h ->
               let (level, content) = h
               let _ = @mutableArray.push out (Heading level (parseInlinesWithRefs st.flavor st.refs content))
-              StreamParser {
-                flavor = st.flavor,
-                maxDepth = st.maxDepth,
-                lineNo = nextLine,
-                pending = st.pending,
-                refs = st.refs,
-                openBlock = ObNone,
-                finished = st.finished,
-                depth = st.depth
-              }
+              withOpenBlock st ObNone 0 nextLine
             | None ->
               if isThematicBreak line then
                 let _ = @mutableArray.push out ThematicBreak
-                StreamParser {
-                  flavor = st.flavor,
-                  maxDepth = st.maxDepth,
-                  lineNo = nextLine,
-                  pending = st.pending,
-                  refs = st.refs,
-                  openBlock = ObNone,
-                  finished = st.finished,
-                  depth = st.depth
-                }
+                withOpenBlock st ObNone 0 nextLine
               else if isBlockquoteLine line then
                 let inner = stripBlockquotePrefix line
-                StreamParser {
-                  flavor = st.flavor,
-                  maxDepth = st.maxDepth,
-                  lineNo = nextLine,
-                  pending = st.pending,
-                  refs = st.refs,
-                  openBlock = ObQuote [inner],
-                  finished = st.finished,
-                  depth = st.depth
-                }
+                withOpenBlock st (ObQuote [inner]) (@str.len inner) nextLine
               else
                 match parseListMarker line with
                   | Some lm ->
                     let (kind, _) = lm
-                    StreamParser {
-                      flavor = st.flavor,
-                      maxDepth = st.maxDepth,
-                      lineNo = nextLine,
-                      pending = st.pending,
-                      refs = st.refs,
-                      openBlock = ObList kind [line],
-                      finished = st.finished,
-                      depth = st.depth
-                    }
+                    withOpenBlock st (ObList kind [line]) (@str.len line) nextLine
                   | None ->
                     if isHtmlBlockStart line then
-                      StreamParser {
-                        flavor = st.flavor,
-                        maxDepth = st.maxDepth,
-                        lineNo = nextLine,
-                        pending = st.pending,
-                        refs = st.refs,
-                        openBlock = ObHtml [line],
-                        finished = st.finished,
-                        depth = st.depth
-                      }
+                      withOpenBlock st (ObHtml [line]) (@str.len line) nextLine
                     else
                       match parseLinkRefDef line with
                         | Some def ->
                           let (label, dest, title) = def
-                          let nextRefs =
-                            if @map.has st.refs label then st.refs
-                            else @map.set st.refs label (dest, title)
-                          StreamParser {
-                            flavor = st.flavor,
-                            maxDepth = st.maxDepth,
-                            lineNo = nextLine,
-                            pending = st.pending,
-                            refs = nextRefs,
-                            openBlock = ObNone,
-                            finished = st.finished,
-                            depth = st.depth
-                          }
+                          if @map.has st.refs label then
+                            withOpenBlock st ObNone 0 nextLine
+                          else
+                            let entryBytes = @str.len label + @str.len dest + @str.len title
+                            if @map.len st.refs >= maxRefDefs () then
+                              mdErr DepthLimitExceeded nextLine "Markdown link reference count exceeds 4096"
+                            else if entryBytes > maxRefBytes () - st.refBytes then
+                              mdErr DepthLimitExceeded nextLine "Markdown link references exceed 262144 bytes"
+                            else
+                              StreamParser {
+                                flavor = st.flavor,
+                                maxDepth = st.maxDepth,
+                                lineNo = nextLine,
+                                pendingParts = st.pendingParts,
+                                pendingLen = st.pendingLen,
+                                refs = @map.set st.refs label (dest, title),
+                                refBytes = st.refBytes + entryBytes,
+                                openBlock = ObNone,
+                                openBlockBytes = 0,
+                                finished = st.finished,
+                                depth = st.depth
+                              }
                         | None ->
-                          StreamParser {
-                            flavor = st.flavor,
-                            maxDepth = st.maxDepth,
-                            lineNo = nextLine,
-                            pending = st.pending,
-                            refs = st.refs,
-                            openBlock = ObParagraph [line],
-                            finished = st.finished,
-                            depth = st.depth
-                          }
+                          withOpenBlock st (ObParagraph [line]) (@str.len line) nextLine
 
 fn stepLine : StreamParser -> String -> MutableArray Block -> StreamParser ! [MarkdownError] with { Mut }
 fn stepLine st line out =
@@ -602,111 +616,47 @@ fn stepLine st line out =
       if isFenceClose line ch len then
         let text = if @array.len ls == 0 then "" else joinArrayLines ls ++ "\n"
         let _ = @mutableArray.push out (Code (CodeBlock { info = info, text = text, fenced = true }))
-        StreamParser {
-          flavor = st.flavor,
-          maxDepth = st.maxDepth,
-          lineNo = nextLine,
-          pending = st.pending,
-          refs = st.refs,
-          openBlock = ObNone,
-          finished = st.finished,
-          depth = st.depth
-        }
+        withOpenBlock st ObNone 0 nextLine
       else
-        StreamParser {
-          flavor = st.flavor,
-          maxDepth = st.maxDepth,
-          lineNo = nextLine,
-          pending = st.pending,
-          refs = st.refs,
-          openBlock = ObFence ch len info (@array.push ls line),
-          finished = st.finished,
-          depth = st.depth
-        }
+        let nextBytes = checkOpenBlockAppend st (@array.len ls) (@str.len line)
+        withOpenBlock st (ObFence ch len info (@array.push ls line)) nextBytes nextLine
     | ObIndentedCode ls ->
       if isBlankMdLine line then
-        StreamParser {
-          flavor = st.flavor,
-          maxDepth = st.maxDepth,
-          lineNo = nextLine,
-          pending = st.pending,
-          refs = st.refs,
-          openBlock = ObIndentedCode (@array.push ls ""),
-          finished = st.finished,
-          depth = st.depth
-        }
+        let nextBytes = checkOpenBlockAppend st (@array.len ls) 0
+        withOpenBlock st (ObIndentedCode (@array.push ls "")) nextBytes nextLine
       else if countLeadSpaces line 0 (@str.len line) >= 4 then
-        StreamParser {
-          flavor = st.flavor,
-          maxDepth = st.maxDepth,
-          lineNo = nextLine,
-          pending = st.pending,
-          refs = st.refs,
-          openBlock = ObIndentedCode (@array.push ls (stripUpToSpaces line 4)),
-          finished = st.finished,
-          depth = st.depth
-        }
+        let stripped = stripUpToSpaces line 4
+        let nextBytes = checkOpenBlockAppend st (@array.len ls) (@str.len stripped)
+        withOpenBlock st (ObIndentedCode (@array.push ls stripped)) nextBytes nextLine
       else
         let flushed = flushOpenBlock st out
         startFreshLine flushed line out
     | ObQuote ls ->
       if isBlockquoteLine line then
-        StreamParser {
-          flavor = st.flavor,
-          maxDepth = st.maxDepth,
-          lineNo = nextLine,
-          pending = st.pending,
-          refs = st.refs,
-          openBlock = ObQuote (@array.push ls (stripBlockquotePrefix line)),
-          finished = st.finished,
-          depth = st.depth
-        }
+        let stripped = stripBlockquotePrefix line
+        let nextBytes = checkOpenBlockAppend st (@array.len ls) (@str.len stripped)
+        withOpenBlock st (ObQuote (@array.push ls stripped)) nextBytes nextLine
       else
         let flushed = flushOpenBlock st out
         startFreshLine flushed line out
     | ObList kind ls ->
       if isBlankMdLine line then
         let flushed = flushOpenBlock st out
-        StreamParser {
-          flavor = flushed.flavor,
-          maxDepth = flushed.maxDepth,
-          lineNo = nextLine,
-          pending = flushed.pending,
-          refs = flushed.refs,
-          openBlock = ObNone,
-          finished = flushed.finished,
-          depth = flushed.depth
-        }
+        withOpenBlock flushed ObNone 0 nextLine
       else
         match parseListMarker line with
           | Some lm ->
             let (newKind, _) = lm
             if sameListKind kind newKind then
-              StreamParser {
-                flavor = st.flavor,
-                maxDepth = st.maxDepth,
-                lineNo = nextLine,
-                pending = st.pending,
-                refs = st.refs,
-                openBlock = ObList kind (@array.push ls line),
-                finished = st.finished,
-                depth = st.depth
-              }
+              let nextBytes = checkOpenBlockAppend st (@array.len ls) (@str.len line)
+              withOpenBlock st (ObList kind (@array.push ls line)) nextBytes nextLine
             else
               let flushed = flushOpenBlock st out
               startFreshLine flushed line out
           | None ->
             if countLeadSpaces line 0 (@str.len line) >= 2 then
-              StreamParser {
-                flavor = st.flavor,
-                maxDepth = st.maxDepth,
-                lineNo = nextLine,
-                pending = st.pending,
-                refs = st.refs,
-                openBlock = ObList kind (@array.push ls line),
-                finished = st.finished,
-                depth = st.depth
-              }
+              let nextBytes = checkOpenBlockAppend st (@array.len ls) (@str.len line)
+              withOpenBlock st (ObList kind (@array.push ls line)) nextBytes nextLine
             else
               let flushed = flushOpenBlock st out
               startFreshLine flushed line out
@@ -715,85 +665,42 @@ fn stepLine st line out =
         let flushed = flushOpenBlock st out
         startFreshLine flushed line out
       else
-        let rowCells = splitTableCells line
-        StreamParser {
-          flavor = st.flavor,
-          maxDepth = st.maxDepth,
-          lineNo = nextLine,
-          pending = st.pending,
-          refs = st.refs,
-          openBlock = ObTable aligns headerCells (@array.push bodyRows rowCells),
-          finished = st.finished,
-          depth = st.depth
-        }
+        let colCount = @array.len aligns
+        let nextRows = @array.len bodyRows + 2
+        if colCount > 256 || (colCount > 0 && nextRows > 65536 / colCount) then
+          mdErr InvalidTable nextLine "Markdown table exceeds 65536 cells"
+        else
+          let nextBytes = checkOpenBlockAppend st (@array.len bodyRows + 1) (@str.len line)
+          let rowCells = splitTableCells line
+          withOpenBlock st (ObTable aligns headerCells (@array.push bodyRows rowCells)) nextBytes nextLine
     | ObHtml ls ->
       if isBlankMdLine line then
         let flushed = flushOpenBlock st out
-        StreamParser {
-          flavor = flushed.flavor,
-          maxDepth = flushed.maxDepth,
-          lineNo = nextLine,
-          pending = flushed.pending,
-          refs = flushed.refs,
-          openBlock = ObNone,
-          finished = flushed.finished,
-          depth = flushed.depth
-        }
+        withOpenBlock flushed ObNone 0 nextLine
       else
-        StreamParser {
-          flavor = st.flavor,
-          maxDepth = st.maxDepth,
-          lineNo = nextLine,
-          pending = st.pending,
-          refs = st.refs,
-          openBlock = ObHtml (@array.push ls line),
-          finished = st.finished,
-          depth = st.depth
-        }
+        let nextBytes = checkOpenBlockAppend st (@array.len ls) (@str.len line)
+        withOpenBlock st (ObHtml (@array.push ls line)) nextBytes nextLine
     | ObParagraph ls ->
       if isBlankMdLine line then
         let flushed = flushOpenBlock st out
-        StreamParser {
-          flavor = flushed.flavor,
-          maxDepth = flushed.maxDepth,
-          lineNo = nextLine,
-          pending = flushed.pending,
-          refs = flushed.refs,
-          openBlock = ObNone,
-          finished = flushed.finished,
-          depth = flushed.depth
-        }
+        withOpenBlock flushed ObNone 0 nextLine
       else
         let setextLvl = parseSetextUnderline line
         if setextLvl > 0 then
           let text = @str.trim (joinArrayLines ls)
           let _ = @mutableArray.push out (Heading setextLvl (parseInlinesWithRefs st.flavor st.refs text))
-          StreamParser {
-            flavor = st.flavor,
-            maxDepth = st.maxDepth,
-            lineNo = nextLine,
-            pending = st.pending,
-            refs = st.refs,
-            openBlock = ObNone,
-            finished = st.finished,
-            depth = st.depth
-          }
+          withOpenBlock st ObNone 0 nextLine
         else if st.flavor.tables && @array.len ls == 1 then
           let headerLine = @array.at ls 0
           if @str.contains headerLine "|" then
             match parseTableDelimiterRow line with
               | Some aligns ->
                 let hCells = splitTableCells headerLine
-                StreamParser {
-                  flavor = st.flavor,
-                  maxDepth = st.maxDepth,
-                  lineNo = nextLine,
-                  pending = st.pending,
-                  refs = st.refs,
-                  openBlock = ObTable aligns hCells (@array.empty ()),
-                  finished = st.finished,
-                  depth = st.depth
-                }
+                let colCount = @array.len aligns
+                if @array.len hCells != colCount || colCount > 256 || colCount > 65536 then
+                  continueOrInterruptParagraph st ls line out
+                else
+                  withOpenBlock st (ObTable aligns hCells (@array.empty ())) (@str.len headerLine) nextLine
               | None ->
                 continueOrInterruptParagraph st ls line out
           else
@@ -818,16 +725,8 @@ fn continueOrInterruptParagraph st ls line out =
     let flushed = flushOpenBlock st out
     startFreshLine flushed line out
   else
-    StreamParser {
-      flavor = st.flavor,
-      maxDepth = st.maxDepth,
-      lineNo = st.lineNo + 1,
-      pending = st.pending,
-      refs = st.refs,
-      openBlock = ObParagraph (@array.push ls line),
-      finished = st.finished,
-      depth = st.depth
-    }
+    let nextBytes = checkOpenBlockAppend st (@array.len ls) (@str.len line)
+    withOpenBlock st (ObParagraph (@array.push ls line)) nextBytes (st.lineNo + 1)
 
 fn parseLinesWithDepth :
   Flavor -> Int -> Map String (String, String) -> Array String -> Int -> Array Block ! [MarkdownError]
@@ -836,9 +735,12 @@ fn parseLinesWithDepth flavor maxDepth refs lines depth =
     flavor = flavor,
     maxDepth = maxDepth,
     lineNo = 0,
-    pending = "",
+    pendingParts = @array.empty (),
+    pendingLen = 0,
     refs = refs,
+    refBytes = 0,
     openBlock = ObNone,
+    openBlockBytes = 0,
     finished = false,
     depth = depth
   }
@@ -864,9 +766,12 @@ pub fn streamNewWithDepth flavor maxDepth =
     flavor = flavor,
     maxDepth = if maxDepth < 1 then 1 else maxDepth,
     lineNo = 0,
-    pending = "",
+    pendingParts = @array.empty (),
+    pendingLen = 0,
     refs = @map.empty (),
+    refBytes = 0,
     openBlock = ObNone,
+    openBlockBytes = 0,
     finished = false,
     depth = 0
   }
@@ -893,23 +798,57 @@ pub fn streamFeed : StreamParser -> String -> (StreamParser, Array Block) ! [Mar
 pub fn streamFeed st chunk =
   if st.finished then
     mdErr AlreadyFinished st.lineNo "cannot feed Markdown streaming parser after finish"
+  else if @str.len chunk == 0 then
+    (st, @array.empty ())
   else
-    let combined = st.pending ++ chunk
-    @mut.withLocalMut (\() ->
-      let out = @mutableArray.new ()
-      let (afterLines, remPos) = consumeCompleteLines st combined 0 (@str.len st.pending) (@str.len combined) out
-      let rem = @str.sliceClamped combined remPos (@str.len combined)
-      let nextSt = StreamParser {
-        flavor = afterLines.flavor,
-        maxDepth = afterLines.maxDepth,
-        lineNo = afterLines.lineNo,
-        pending = rem,
-        refs = afterLines.refs,
-        openBlock = afterLines.openBlock,
-        finished = false,
-        depth = afterLines.depth
-      }
-      (nextSt, @mutableArray.toArray out))
+    let cn = @str.len chunk
+    let firstNl = findByteFrom chunk 10 0 cn
+    if firstNl < 0 then
+      if cn > 65536 - st.pendingLen then
+        mdErr DepthLimitExceeded st.lineNo "Markdown line exceeds 65536 bytes"
+      else
+        let nextSt = StreamParser {
+          flavor = st.flavor,
+          maxDepth = st.maxDepth,
+          lineNo = st.lineNo,
+          pendingParts = appendPendingPart st.pendingParts chunk,
+          pendingLen = st.pendingLen + cn,
+          refs = st.refs,
+          refBytes = st.refBytes,
+          openBlock = st.openBlock,
+          openBlockBytes = st.openBlockBytes,
+          finished = false,
+          depth = st.depth
+        }
+        (nextSt, @array.empty ())
+    else if firstNl > 65536 - st.pendingLen then
+      mdErr DepthLimitExceeded st.lineNo "Markdown line exceeds 65536 bytes"
+    else
+      @mut.withLocalMut (\() ->
+        let out = @mutableArray.new ()
+        let firstRaw =
+          if st.pendingLen == 0 then @str.sliceClamped chunk 0 firstNl
+          else flattenPendingParts st.pendingParts ++ @str.sliceClamped chunk 0 firstNl
+        let fl = @str.len firstRaw
+        let firstLine = if fl > 0 && @str.at firstRaw (fl - 1) == 13 then @str.sliceClamped firstRaw 0 (fl - 1) else firstRaw
+        let afterFirst = stepLine st firstLine out
+        let (afterLines, remPos) = consumeCompleteLines afterFirst chunk (firstNl + 1) (firstNl + 1) cn out
+        let rem = @str.sliceClamped chunk remPos cn
+        let remLen = @str.len rem
+        let nextSt = StreamParser {
+          flavor = afterLines.flavor,
+          maxDepth = afterLines.maxDepth,
+          lineNo = afterLines.lineNo,
+          pendingParts = if remLen > 0 then [rem] else @array.empty (),
+          pendingLen = remLen,
+          refs = afterLines.refs,
+          refBytes = afterLines.refBytes,
+          openBlock = afterLines.openBlock,
+          openBlockBytes = afterLines.openBlockBytes,
+          finished = false,
+          depth = afterLines.depth
+        }
+        (nextSt, @mutableArray.toArray out))
 
 pub fn streamFinish : StreamParser -> (StreamParser, Array Block) ! [MarkdownError]
 pub fn streamFinish st =
@@ -919,9 +858,10 @@ pub fn streamFinish st =
     @mut.withLocalMut (\() ->
       let out = @mutableArray.new ()
       let afterPending =
-        if @str.len st.pending > 0 then
-          let pl = @str.len st.pending
-          let lastLine = if @str.at st.pending (pl - 1) == 13 then @str.sliceAt st.pending 0 (pl - 1) else st.pending
+        if st.pendingLen > 0 then
+          let pend = flattenPendingParts st.pendingParts
+          let pl = @str.len pend
+          let lastLine = if pl > 0 && @str.at pend (pl - 1) == 13 then @str.sliceAt pend 0 (pl - 1) else pend
           stepLine st lastLine out
         else st
       let flushed = flushOpenBlock afterPending out
@@ -929,9 +869,12 @@ pub fn streamFinish st =
         flavor = flushed.flavor,
         maxDepth = flushed.maxDepth,
         lineNo = flushed.lineNo,
-        pending = "",
+        pendingParts = @array.empty (),
+        pendingLen = 0,
         refs = flushed.refs,
+        refBytes = flushed.refBytes,
         openBlock = ObNone,
+        openBlockBytes = 0,
         finished = true,
         depth = flushed.depth
       }
@@ -939,19 +882,26 @@ pub fn streamFinish st =
 
 -- ---- Public Batch Parser API ----
 
-fn collectRefsLoop : Array String -> Int -> Int -> MutableMap String (String, String) -> Map String (String, String) with { Mut }
-fn collectRefsLoop lines i n out =
+fn collectRefsLoop : Array String -> Int -> Int -> MutableMap String (String, String) -> Int -> Map String (String, String) ! [MarkdownError] with { Mut }
+fn collectRefsLoop lines i n out usedBytes =
   if i < 0 || i >= n || i >= @array.len lines then @mutableMap.toMap out
   else
-    let _ =
+    let nextBytes =
       match parseLinkRefDef (@array.at lines i) with
         | Some def ->
           let (label, dest, title) = def
-          if not (@mutableMap.has out label) then
-            @mutableMap.set out label (dest, title)
-          else ()
-        | None -> ()
-    collectRefsLoop lines (i + 1) n out
+          if @mutableMap.has out label then usedBytes
+          else
+            let entryBytes = @str.len label + @str.len dest + @str.len title
+            if @mutableMap.len out >= maxRefDefs () then
+              mdErr DepthLimitExceeded (i + 1) "Markdown link reference count exceeds 4096"
+            else if entryBytes > maxRefBytes () - usedBytes then
+              mdErr DepthLimitExceeded (i + 1) "Markdown link references exceed 262144 bytes"
+            else
+              let _ = @mutableMap.set out label (dest, title)
+              usedBytes + entryBytes
+        | None -> usedBytes
+    collectRefsLoop lines (i + 1) n out nextBytes
 
 fn normalizeMdNewlines : String -> Int -> Int -> MutableBuffer -> String with { Mut }
 fn normalizeMdNewlines s i n buf =
@@ -968,11 +918,20 @@ fn normalizeMdNewlines s i n buf =
       let _ = @mutableBuffer.pushByte buf b
       normalizeMdNewlines s (i + 1) n buf
 
+fn checkLineLengthsLoop : Array String -> Int -> Int -> Unit ! [MarkdownError]
+fn checkLineLengthsLoop lines i n =
+  if i < 0 || i >= n || i >= @array.len lines then ()
+  else if @str.len (@array.at lines i) > 65536 then
+    mdErr DepthLimitExceeded i "Markdown line exceeds 65536 bytes"
+  else
+    checkLineLengthsLoop lines (i + 1) n
+
 pub fn parseWithDepth : Flavor -> Int -> String -> Document ! [MarkdownError]
 pub fn parseWithDepth flavor maxDepth input =
   let norm = @mut.withLocalMut (\() -> normalizeMdNewlines input 0 (@str.len input) (@mutableBuffer.new ()))
   let lines = (@str.split norm "\n")
-  let refs = @mut.withLocalMut (\() -> collectRefsLoop lines 0 (@array.len lines) (@mutableMap.new ()))
+  let _ = checkLineLengthsLoop lines 0 (@array.len lines)
+  let refs = @mut.withLocalMut (\() -> collectRefsLoop lines 0 (@array.len lines) (@mutableMap.new ()) 0)
   let blocks = parseLinesWithDepth flavor (if maxDepth < 1 then 1 else maxDepth) refs lines 0
   Document { flavor = flavor, blocks = blocks }
 

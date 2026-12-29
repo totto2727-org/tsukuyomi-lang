@@ -19,6 +19,10 @@ OpenAPI 3.1.0 projection, and in-memory testing live in `std/http`.
 - `LoopbackHttpServerLayer`, `DefaultLoopbackServerConfigLayer`, `LoopbackServerConfigProvider`, `serveLoopback` (`workers = 0` scales to logical core count; one non-blocking poller fiber per `ntex` worker forks parallel handler fibers per request).
 - `proxyForwardWithTls`, `proxyHandlerWithTls`.
 
+## Certificate Revocation Posture
+
+By default, `defaultClientConfig ()` validates the server certificate chain, hostname, and validity window against configured trust roots without fetching OCSP responses or remote CRLs over the network. Applications that require CRL enforcement can supply PEM-encoded CRLs via `ClientConfig.crlPems` and optionally restrict checking to leaf certificates via `ClientConfig.crlOnlyEndEntity`.
+
 ## Co-located Proofs & Tests
 
 - `http_client_security_guard.fsl` / `http_client_security_guard.testplan.json`: Formal security-guard state machine and testplan covering timeout, redirect, and body-limit invariants (synced via `tky prove`).

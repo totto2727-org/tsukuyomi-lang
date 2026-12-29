@@ -496,18 +496,81 @@ fn drainChunksArr chunks i n carry out =
       | Some err -> Some err
       | None -> drainChunksArr chunks (i + 1) n carry out
 
-fn ndjsonStreamStep : String -> @stream.StreamStep String String -> @stream.StreamStep Doc String
-fn ndjsonStreamStep carryStr step =
+record NdjsonCarry {
+  parts : Array String,
+  totalLen : Int
+}
+
+fn emptyNdjsonCarry : Unit -> NdjsonCarry
+fn emptyNdjsonCarry () =
+  NdjsonCarry { parts = @array.empty (), totalLen = 0 }
+
+fn mergeCarryParts : Array String -> String -> Array String
+fn mergeCarryParts parts cur =
+  let n = @array.len parts
+  if n == 0 then [cur]
+  else
+    let top = @array.at parts (n - 1)
+    if @str.len top <= @str.len cur then
+      mergeCarryParts (@array.sliceClamped parts 0 (n - 1)) (top ++ cur)
+    else
+      @array.push parts cur
+
+fn pushCarryPartsLoop : Array String -> Int -> Int -> NdjsonCarry -> Option NdjsonCarry
+fn pushCarryPartsLoop chunks i n carry =
+  if i < 0 || i >= n || i >= @array.len chunks then Some carry
+  else
+    let ch = @array.at chunks i
+    let clen = @str.len ch
+    if clen == 0 then pushCarryPartsLoop chunks (i + 1) n carry
+    else if clen > 1048576 - carry.totalLen then None
+    else
+      let next = NdjsonCarry {
+        parts = mergeCarryParts carry.parts ch,
+        totalLen = carry.totalLen + clen
+      }
+      pushCarryPartsLoop chunks (i + 1) n next
+
+fn chunksHaveNewline : Array String -> Int -> Int -> Bool
+fn chunksHaveNewline chunks i n =
+  if i < 0 || i >= n || i >= @array.len chunks then false
+  else
+    let ch = @array.at chunks i
+    if findNewline ch 0 (@str.len ch) >= 0 then true
+    else chunksHaveNewline chunks (i + 1) n
+
+fn pushPartsIntoBuf : Array String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn pushPartsIntoBuf parts i n buf =
+  if i < 0 || i >= n || i >= @array.len parts then ()
+  else
+    let _ = @mutableBuffer.pushStr buf (@array.at parts i)
+    pushPartsIntoBuf parts (i + 1) n buf
+
+fn materializeCarryParts : NdjsonCarry -> String
+fn materializeCarryParts carry =
+  if carry.totalLen == 0 then ""
+  else if @array.len carry.parts == 1 then @array.getOr carry.parts 0 ""
+  else
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.withCapacity carry.totalLen
+      let _ = pushPartsIntoBuf carry.parts 0 (@array.len carry.parts) buf
+      let out = @mutableBuffer.toString buf
+      let _ = @mutableBuffer.clear buf
+      out)
+
+fn ndjsonStreamStep : NdjsonCarry -> @stream.StreamStep String String -> @stream.StreamStep Doc String
+fn ndjsonStreamStep carryState step =
   match step with
     | @stream.Fail e -> @stream.Fail e
     | @stream.Done ->
-      if @str.len carryStr == 0 then
+      if carryState.totalLen == 0 then
         @stream.Done
       else
+        let tailStr = materializeCarryParts carryState
         let tailRes =
           @mut.withLocalMut (\() ->
             let out = @mutableArray.new ()
-            match parseNdjsonLineInto carryStr out with
+            match parseNdjsonLineInto tailStr out with
               | Some err -> Err err
               | None -> Ok (@mutableArray.toArray out))
         match tailRes with
@@ -516,28 +579,40 @@ fn ndjsonStreamStep carryStr step =
             if @array.len docs == 0 then @stream.Done
             else @stream.Emit docs (\() -> @stream.Done)
     | @stream.Emit chunk next ->
-      let chunkRes =
-        @mut.withLocalMut (\() ->
-          let carry = @mutableBuffer.new ()
-          let _ = if @str.len carryStr > 0 then @mutableBuffer.pushStr carry carryStr else ()
-          let out = @mutableArray.new ()
-          match drainChunksArr chunk 0 (@array.len chunk) carry out with
-            | Some err -> Err err
-            | None -> Ok (@mutableArray.toArray out, @mutableBuffer.toString carry))
-      match chunkRes with
-        | Err err -> @stream.Fail err
-        | Ok pair ->
-          let (docs, nextCarry) = pair
-          if @array.len docs == 0 then
-            ndjsonStreamStep nextCarry (next ())
-          else
-            @stream.Emit docs (\() -> ndjsonStreamStep nextCarry (next ()))
+      if not (chunksHaveNewline chunk 0 (@array.len chunk)) then
+        match pushCarryPartsLoop chunk 0 (@array.len chunk) carryState with
+          | None -> @stream.Fail "NDJSON line exceeds 1048576 bytes"
+          | Some nextCarry -> ndjsonStreamStep nextCarry (next ())
+      else
+        let chunkRes =
+          @mut.withLocalMut (\() ->
+            let carry = @mutableBuffer.withCapacity carryState.totalLen
+            let _ = pushPartsIntoBuf carryState.parts 0 (@array.len carryState.parts) carry
+            let out = @mutableArray.new ()
+            let errOpt = drainChunksArr chunk 0 (@array.len chunk) carry out
+            let remStr = @mutableBuffer.toString carry
+            let _ = @mutableBuffer.clear carry
+            match errOpt with
+              | Some err -> Err err
+              | None -> Ok (@mutableArray.toArray out, remStr))
+        match chunkRes with
+          | Err err -> @stream.Fail err
+          | Ok pair ->
+            let (docs, remStr) = pair
+            let remLen = @str.len remStr
+            let nextCarry =
+              if remLen == 0 then emptyNdjsonCarry ()
+              else NdjsonCarry { parts = [remStr], totalLen = remLen }
+            if @array.len docs == 0 then
+              ndjsonStreamStep nextCarry (next ())
+            else
+              @stream.Emit docs (\() -> ndjsonStreamStep nextCarry (next ()))
 
 pub fn streamNdjsonDocs : @stream.Stream String String r -> @stream.Stream Doc String r
 pub fn streamNdjsonDocs src =
   match src with
     | @stream.Stream pull ->
-      @stream.Stream (\() -> ndjsonStreamStep "" (pull ()))
+      @stream.Stream (\() -> ndjsonStreamStep (emptyNdjsonCarry ()) (pull ()))
 
 pub fn hasOnlyIntegers : Doc -> Bool
 pub fn hasOnlyIntegers doc =

@@ -134,6 +134,7 @@ let
         mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR" include
         cp ${header} include/${baseNameOf header}
         cp ${source} ${name}.zig
+        ${lib.optionalString (name == "guest_sys") "cp ${../toolchain/std/sandbox_guest_driver/guest_request.zig} guest_request.zig"}
         ${lib.optionalString includeTkyRt ''
           cp ${../toolchain/crates/tky-runtime/csrc/tky_rt.h} include/tky_rt.h
           cp ${../toolchain/crates/tky-runtime/csrc/tky_rt_inline.h} include/tky_rt_inline.h

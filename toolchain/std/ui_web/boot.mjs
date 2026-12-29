@@ -9,7 +9,13 @@ function schedule(root) {
     observer?.disconnect();
     pending ??= (async () => {
       const url = new URL(root.dataset.tkyModule, document.baseURI);
-      if (url.origin !== location.origin) throw new Error("Cross-origin island module");
+      if (
+        location.origin === "null" ||
+        (url.protocol !== "http:" && url.protocol !== "https:") ||
+        url.origin !== location.origin
+      ) {
+        throw new Error("Cross-origin island module");
+      }
       const module = await import(url.href);
       const client = await (root.dataset.tkyMode === "mount" ? module.mount : module.hydrate)(root, context);
       listeners.abort();

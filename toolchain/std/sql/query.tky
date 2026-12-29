@@ -1379,7 +1379,21 @@ pub fn runExec dialect schema extraPolicies plan rlsCaptures =
 
 fn isIdentChar : Int -> Bool
 fn isIdentChar b =
-  (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+  (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 36 || b >= 128
+
+fn isSafeRawPunct : Int -> Bool
+fn isSafeRawPunct b =
+  b == 32 || b == 9 || b == 10 || b == 13 ||
+  b == 61 || b == 60 || b == 62 || b == 33 ||
+  b == 43 || b == 42 || b == 37 || b == 63 || b == 124
+
+fn scanDigitsEnd : String -> Int -> Int -> Int
+fn scanDigitsEnd s i n =
+  if i >= n then n
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b >= 48 && b <= 57 then scanDigitsEnd s (i + 1) n
+    else i
 
 fn toLowerAscii : String -> String
 fn toLowerAscii s =
@@ -1410,12 +1424,20 @@ fn tokenizeRawSql s i n out =
   if i >= n then ()
   else
     let b = @str.byteAtOr s i (-1)
-    if b == 45 || b == 47 || b == 96 || b == 91 || b == 0 then
+    if b == 45 || b == 47 || b == 96 || b == 91 || b == 0 || b == 92 then
       raise (SqlError { message = "unsupported raw SQL syntax" })
     else if b == 59 then
       raise (SqlError { message = "rawQueryValidated rejects multi-statement `;` token" })
+    else if b == 36 then
+      let endIdx = scanDigitsEnd s (i + 1) n
+      if endIdx == i + 1 || (endIdx < n && isIdentChar (@str.byteAtOr s endIdx (-1))) then
+        raise (SqlError { message = "unsupported raw SQL syntax" })
+      else
+        let _ = @mutableArray.push out (@str.sliceClamped s i endIdx)
+        tokenizeRawSql s endIdx n out
     else if b == 39 then
       let next = skipSingleQuoted s (i + 1) n
+      let _ = if next < 0 then raise (SqlError { message = "unsupported or unterminated string literal" }) else ()
       let _ = @mutableArray.push out "'"
       tokenizeRawSql s next n out
     else if b == 34 then
@@ -1425,22 +1447,32 @@ fn tokenizeRawSql s i n out =
       tokenizeRawSql s (endIdx + 1) n out
     else if isIdentChar b then
       let endIdx = scanIdentEnd s i n
-      let _ = @mutableArray.push out (@str.sliceClamped s i endIdx)
+      let tok = @str.sliceClamped s i endIdx
+      let _ =
+        if (tok == "E" || tok == "e") && endIdx < n && @str.byteAtOr s endIdx (-1) == 39 then
+          raise (SqlError { message = "unsupported raw SQL syntax" })
+        else ()
+      let _ = @mutableArray.push out tok
       tokenizeRawSql s endIdx n out
     else if b == 46 || b == 44 || b == 40 || b == 41 then
       let _ = @mutableArray.push out (@str.sliceClamped s i (i + 1))
       tokenizeRawSql s (i + 1) n out
-    else
+    else if isSafeRawPunct b then
       tokenizeRawSql s (i + 1) n out
+    else
+      raise (SqlError { message = "unsupported raw SQL syntax" })
 
 fn skipSingleQuoted : String -> Int -> Int -> Int
 fn skipSingleQuoted s i n =
-  if i >= n then n
-  else if @str.byteAtOr s i (-1) == 39 then
-    if i + 1 < n && @str.byteAtOr s (i + 1) (-1) == 39 then skipSingleQuoted s (i + 2) n
-    else i + 1
+  if i >= n then -1
   else
-    skipSingleQuoted s (i + 1) n
+    let b = @str.byteAtOr s i (-1)
+    if b == 92 then -1
+    else if b == 39 then
+      if i + 1 < n && @str.byteAtOr s (i + 1) (-1) == 39 then skipSingleQuoted s (i + 2) n
+      else i + 1
+    else
+      skipSingleQuoted s (i + 1) n
 
 fn findClosingByte : String -> Int -> Int -> Int -> Int
 fn findClosingByte s target i n =
@@ -1454,11 +1486,22 @@ fn scanIdentEnd s i n =
   else if isIdentChar (@str.byteAtOr s i (-1)) then scanIdentEnd s (i + 1) n
   else i
 
+fn tableHasPolicy : Array SecurityPolicy -> String -> Int -> Bool
+fn tableHasPolicy policies tableName i =
+  if i < 0 || i >= @array.len policies then false
+  else
+    let p : SecurityPolicy = @array.at policies i
+    if p.table == tableName then true
+    else tableHasPolicy policies tableName (i + 1)
+
 fn checkTableToken : DbSchema -> String -> Unit ! [SqlError]
 fn checkTableToken schema raw =
   let name = stripQuotes raw
   match findTable schema name with
-    | Some _ -> ()
+    | Some _ ->
+      if tableHasPolicy schema.policies name 0 then
+        raise (SqlError { message = "rawQueryValidated rejected RLS-protected table `" ++ name ++ "`; use compiled query plans to enforce RLS" })
+      else ()
     | None -> raise (SqlError { message = "rawQueryValidated rejected unknown table `" ++ name ++ "`" })
 
 fn checkRawTokensLoop : DbSchema -> Array String -> Int -> Int -> Bool -> Unit ! [SqlError]
@@ -1467,7 +1510,7 @@ fn checkRawTokensLoop schema toks i n inFrom =
   else
     let t = @array.at toks i
     let tl = toLowerAscii t
-    let tableNext = tl == "from" || tl == "join" || tl == "into" || tl == "update"
+    let tableNext = tl == "from" || tl == "join" || tl == "into" || tl == "update" || tl == "table"
     let _ =
       if inFrom && t == "," then
         raise (SqlError { message = "use explicit JOIN in validated SQL" })
@@ -1479,9 +1522,12 @@ fn checkRawTokensLoop schema toks i n inFrom =
         let colName = stripQuotes (@array.at toks (i + 1))
         match findTable schema tblName with
           | Some td ->
-            match findColumn td colName with
-              | Some _ -> ()
-              | None -> raise (SqlError { message = "rawQueryValidated rejected unknown column `" ++ tblName ++ "." ++ colName ++ "`" })
+            if tableHasPolicy schema.policies tblName 0 then
+              raise (SqlError { message = "rawQueryValidated rejected RLS-protected table `" ++ tblName ++ "`; use compiled query plans to enforce RLS" })
+            else
+              match findColumn td colName with
+                | Some _ -> ()
+                | None -> raise (SqlError { message = "rawQueryValidated rejected unknown column `" ++ tblName ++ "." ++ colName ++ "`" })
           | None ->
             raise (SqlError { message = "rawQueryValidated rejected unknown table qualifier `" ++ tblName ++ "`" })
       else ()

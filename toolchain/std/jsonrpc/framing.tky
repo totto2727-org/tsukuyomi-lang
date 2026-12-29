@@ -4,21 +4,64 @@ pub(all) type FramePhase =
   | ReadingHeaders
   | ReadingBody Int
 
+type BodyChunks =
+  | BcNil
+  | BcCons String BodyChunks
+
 pub(all) record FrameDecoder {
   buffer : String,
   phase : FramePhase,
-  maxFrameBytes : Int
+  maxFrameBytes : Int,
+  bodyChunks : BodyChunks,
+  bodyBytes : Int
 }
+
+fn bcCollect : BodyChunks -> MutableArray String -> Unit with { Mut }
+fn bcCollect cur out =
+  match cur with
+    | BcNil -> ()
+    | BcCons s rest ->
+      let _ = @mutableArray.push out s
+      bcCollect rest out
+
+fn bcWriteRev : MutableArray String -> Int -> MutableBuffer -> Unit with { Mut }
+fn bcWriteRev rev i buf =
+  if i < 0 || i >= @mutableArray.len rev then ()
+  else
+    let _ = @mutableBuffer.pushStr buf (@mutableArray.at rev i)
+    bcWriteRev rev (i - 1) buf
+
+fn bcMaterializeWith : BodyChunks -> String -> Int -> String with { Mut }
+fn bcMaterializeWith chunks tail totalLen =
+  match chunks with
+    | BcNil -> tail
+    | _ ->
+      let rev = @mutableArray.new ()
+      let _ = bcCollect chunks rev
+      let buf = @mutableBuffer.withCapacity totalLen
+      let _ = bcWriteRev rev (@mutableArray.len rev - 1) buf
+      let _ = if @str.len tail > 0 then @mutableBuffer.pushStr buf tail else ()
+      let out = @mutableBuffer.toString buf
+      let _ = @mutableBuffer.clear buf
+      out
 
 pub fn defaultMaxFrameBytes : Unit -> Int
 pub fn defaultMaxFrameBytes () = 16777216
+
+pub fn defaultMaxStreamMessages : Unit -> Int
+pub fn defaultMaxStreamMessages () = 10000
+
+pub fn defaultMaxStreamTotalBytes : Unit -> Int
+pub fn defaultMaxStreamTotalBytes () = 67108864
 
 pub fn newDecoder : Unit -> FrameDecoder
 pub fn newDecoder () =
   FrameDecoder {
     buffer = "",
     phase = ReadingHeaders,
-    maxFrameBytes = defaultMaxFrameBytes ()
+    maxFrameBytes = defaultMaxFrameBytes (),
+    bodyChunks = BcNil,
+    bodyBytes = 0
   }
 
 pub fn newDecoderWithLimit : Int -> FrameDecoder
@@ -27,12 +70,14 @@ pub fn newDecoderWithLimit limit =
   FrameDecoder {
     buffer = "",
     phase = ReadingHeaders,
-    maxFrameBytes = safeLimit
+    maxFrameBytes = safeLimit,
+    bodyChunks = BcNil,
+    bodyBytes = 0
   }
 
 pub fn pendingBytes : FrameDecoder -> Int
 pub fn pendingBytes dec =
-  @str.len dec.buffer
+  @str.len dec.buffer + dec.bodyBytes
 
 pub fn framePayload : String -> String
 pub fn framePayload payload =
@@ -161,7 +206,7 @@ fn drainDecoder buf pos n phase maxFrameBytes scanFrom out =
         raise (JsonRpcError { kind = FrameTooLarge, code = codeInvalidRequest (), message = "header exceeds 8192 bytes", detail = "" })
       else if headerEnd < 0 then
         let rem = if pos >= n then "" else if pos == 0 then buf else @str.sliceClamped buf pos n
-        (FrameDecoder { buffer = rem, phase = ReadingHeaders, maxFrameBytes = maxFrameBytes }, @mutableArray.toArray out)
+        (FrameDecoder { buffer = rem, phase = ReadingHeaders, maxFrameBytes = maxFrameBytes, bodyChunks = BcNil, bodyBytes = 0 }, @mutableArray.toArray out)
       else
         let headerBlock = @str.sliceClamped buf pos headerEnd
         let lines = @str.split headerBlock "\n"
@@ -171,7 +216,11 @@ fn drainDecoder buf pos n phase maxFrameBytes scanFrom out =
     | ReadingBody contentLen ->
       if n - pos < contentLen then
         let rem = if pos >= n then "" else if pos == 0 then buf else @str.sliceClamped buf pos n
-        (FrameDecoder { buffer = rem, phase = ReadingBody contentLen, maxFrameBytes = maxFrameBytes }, @mutableArray.toArray out)
+        let remLen = @str.len rem
+        if remLen == 0 then
+          (FrameDecoder { buffer = "", phase = ReadingBody contentLen, maxFrameBytes = maxFrameBytes, bodyChunks = BcNil, bodyBytes = 0 }, @mutableArray.toArray out)
+        else
+          (FrameDecoder { buffer = "", phase = ReadingBody contentLen, maxFrameBytes = maxFrameBytes, bodyChunks = BcCons rem BcNil, bodyBytes = remLen }, @mutableArray.toArray out)
       else
         let nextPos = pos + contentLen
         let payload = @str.sliceClamped buf pos nextPos
@@ -180,25 +229,49 @@ fn drainDecoder buf pos n phase maxFrameBytes scanFrom out =
 
 pub fn feedChunk : FrameDecoder -> String -> (FrameDecoder, Array String) ! [JsonRpcError]
 pub fn feedChunk dec chunk =
-  -- Only the last three buffered bytes can begin a split delimiter.
-  let buffered = @str.len dec.buffer
-  let scanFrom = if buffered > 3 then buffered - 3 else 0
-  let _ =
-    match dec.phase with
-      | ReadingBody _ -> ()
-      | ReadingHeaders ->
-        if buffered + @str.len chunk <= 8196 then ()
+  let chunkLen = @str.len chunk
+  match dec.phase with
+    | ReadingBody expected ->
+      if dec.bodyBytes + chunkLen < expected then
+        if chunkLen == 0 then
+          (dec, @array.empty ())
+        else
+          let nextChunks = BcCons chunk dec.bodyChunks
+          let nextBytes = dec.bodyBytes + chunkLen
+          (FrameDecoder {
+            buffer = "",
+            phase = ReadingBody expected,
+            maxFrameBytes = dec.maxFrameBytes,
+            bodyChunks = nextChunks,
+            bodyBytes = nextBytes
+          }, @array.empty ())
+      else
+        @mut.withLocalMut (\() ->
+          let buf =
+            if dec.bodyBytes == 0 then
+              if @str.len dec.buffer == 0 then chunk else dec.buffer ++ chunk
+            else
+              bcMaterializeWith dec.bodyChunks chunk (dec.bodyBytes + chunkLen)
+          let n = @str.len buf
+          let out = @mutableArray.new ()
+          drainDecoder buf 0 n dec.phase dec.maxFrameBytes 0 out)
+    | ReadingHeaders ->
+      -- Only the last three buffered bytes can begin a split delimiter.
+      let buffered = @str.len dec.buffer
+      let scanFrom = if buffered > 3 then buffered - 3 else 0
+      let _ =
+        if buffered + chunkLen <= 8196 then ()
         else
           let prefix = dec.buffer ++ @str.sliceClamped chunk 0 (8196 - buffered)
           let (finish, _) = findHeaderEnd prefix scanFrom 8196
           if finish < 0 || finish > 8192 then
             raise (JsonRpcError { kind = FrameTooLarge, code = codeInvalidRequest (), message = "header exceeds 8192 bytes", detail = "" })
           else ()
-  let buf = if buffered == 0 then chunk else dec.buffer ++ chunk
-  let n = @str.len buf
-  @mut.withLocalMut (\() ->
-    let out = @mutableArray.new ()
-    drainDecoder buf 0 n dec.phase dec.maxFrameBytes scanFrom out)
+      let buf = if buffered == 0 then chunk else dec.buffer ++ chunk
+      let n = @str.len buf
+      @mut.withLocalMut (\() ->
+        let out = @mutableArray.new ()
+        drainDecoder buf 0 n dec.phase dec.maxFrameBytes scanFrom out)
 
 fn decodeMessagesLoop : Array String -> Int -> Int -> MutableArray Message -> Array Message ! [JsonRpcError] with { Mut }
 fn decodeMessagesLoop payloads i n out =
@@ -232,12 +305,13 @@ pub fn feedPackets dec chunk =
 
 pub fn finishDecoder : FrameDecoder -> Unit ! [JsonRpcError]
 pub fn finishDecoder dec =
+  let pending = pendingBytes dec
   match dec.phase with
     | ReadingBody expected ->
-      raise (JsonRpcError { kind = IncompleteFrame, code = codeParseError (), message = "truncated JSON-RPC frame body", detail = "expected " ++ @int.toString expected ++ " bytes, got " ++ @int.toString (@str.len dec.buffer) })
+      raise (JsonRpcError { kind = IncompleteFrame, code = codeParseError (), message = "truncated JSON-RPC frame body", detail = "expected " ++ @int.toString expected ++ " bytes, got " ++ @int.toString pending })
     | ReadingHeaders ->
-      if @str.len dec.buffer > 0 then
-        raise (JsonRpcError { kind = IncompleteFrame, code = codeParseError (), message = "trailing incomplete JSON-RPC header bytes", detail = @int.toString (@str.len dec.buffer) })
+      if pending > 0 then
+        raise (JsonRpcError { kind = IncompleteFrame, code = codeParseError (), message = "trailing incomplete JSON-RPC header bytes", detail = @int.toString pending })
       else
         ()
 
@@ -348,11 +422,61 @@ pub fn encodeMessageStream : @stream.Stream Message RpcErrorPayload Unit -> @str
 pub fn encodeMessageStream input =
   @stream.map (\m -> encodeFrame m) input
 
+fn countDecodedStreamStep :
+  Int -> Int -> Int -> Int -> MutableArray Message ->
+  @stream.StreamStep String RpcErrorPayload ->
+  Result (Array Message) RpcErrorPayload with { Mut }
+fn countDecodedStreamStep maxMsgs maxBytes seenMsgs seenBytes out step =
+  match step with
+    | @stream.Done -> Ok (@mutableArray.toArray out)
+    | @stream.Fail rpcErr -> Err rpcErr
+    | @stream.Emit payloads nextFn ->
+      let n = @array.len payloads
+      let res = collectBoundedPayloads payloads 0 n maxMsgs maxBytes seenMsgs seenBytes out
+      match res with
+        | Err rpcErr -> Err rpcErr
+        | Ok (nextMsgs, nextBytes) ->
+          countDecodedStreamStep maxMsgs maxBytes nextMsgs nextBytes out (nextFn ())
+
+fn collectBoundedPayloads :
+  Array String -> Int -> Int -> Int -> Int -> Int -> Int -> MutableArray Message ->
+  Result (Int, Int) RpcErrorPayload with { Mut }
+fn collectBoundedPayloads payloads i n maxMsgs maxBytes seenMsgs seenBytes out =
+  if i < 0 || i >= n || i >= @array.len payloads then Ok (seenMsgs, seenBytes)
+  else
+    let p = @array.at payloads i
+    let pLen = @str.len p
+    if seenMsgs >= maxMsgs then
+      Err (makeErrorPayload FrameTooLarge (codeInvalidRequest ()) "JSON-RPC stream exceeds max message limit" (@int.toString maxMsgs))
+    else if seenBytes > maxBytes - pLen then
+      Err (makeErrorPayload FrameTooLarge (codeInvalidRequest ()) "JSON-RPC stream exceeds max total bytes limit" (@int.toString maxBytes))
+    else
+      let parsed =
+        (Ok (parseMessage p))
+          |> catch
+            | JsonRpcError { kind, code, message, detail } ->
+              Err (makeErrorPayload kind code message detail)
+      match parsed with
+        | Err rpcErr -> Err rpcErr
+        | Ok msg ->
+          let _ = @mutableArray.push out msg
+          collectBoundedPayloads payloads (i + 1) n maxMsgs maxBytes (seenMsgs + 1) (seenBytes + pLen) out
+
+pub fn decodeStreamStrictWithLimits : Int -> Int -> @stream.Stream String RpcErrorPayload Unit -> Array Message ! [JsonRpcError] with {}
+pub fn decodeStreamStrictWithLimits maxMsgs maxBytes input =
+  let safeMsgs = if maxMsgs < 1 then 1 else maxMsgs
+  let safeBytes = if maxBytes < 1 then 1 else maxBytes
+  match frameChunkStream input with
+    | @stream.Stream pull ->
+      let res = @mut.withLocalMut (\() ->
+        countDecodedStreamStep safeMsgs safeBytes 0 0 (@mutableArray.new ()) (pull ()))
+      match res with
+        | Ok msgs -> msgs
+        | Err rpcErr -> raiseError rpcErr
+
 pub fn decodeStreamStrict : @stream.Stream String RpcErrorPayload Unit -> Array Message ! [JsonRpcError] with {}
 pub fn decodeStreamStrict input =
-  match @stream.runCollect (decodeMessageStream input) with
-    | Ok msgs -> msgs
-    | Err rpcErr -> raiseError rpcErr
+  decodeStreamStrictWithLimits (defaultMaxStreamMessages ()) (defaultMaxStreamTotalBytes ()) input
 
 pub fn encodeMessagesToStream : Array Message -> @stream.Stream String RpcErrorPayload Unit
 pub fn encodeMessagesToStream msgs =

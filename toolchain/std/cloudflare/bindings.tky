@@ -653,22 +653,27 @@ fn r2ChunkStringLoop s pos n chunkSize out =
     let _ = @mutableArray.push out [piece]
     r2ChunkStringLoop s (pos + take) n chunkSize out
 
-fn r2DrainStreamStep : @stream.StreamStep String CfError -> MutableBuffer -> Unit ! [CfError] with { Mut }
-fn r2DrainStreamStep step buf =
+fn r2DrainStreamStep : String -> @stream.StreamStep String CfError -> MutableBuffer -> Int -> Int -> Unit ! [CfError] with { Mut }
+fn r2DrainStreamStep key step buf totalBytes maxBytes =
   match step with
     | @stream.Done -> ()
     | @stream.Fail cfErr -> raise cfErr
     | @stream.Emit chunk nextThunk ->
       let n = @array.len chunk
-      let _ = r2PushChunkStrings chunk 0 n buf
-      r2DrainStreamStep (nextThunk ()) buf
+      let nextTotal = r2PushChunkStrings key chunk 0 n buf totalBytes maxBytes
+      r2DrainStreamStep key (nextThunk ()) buf nextTotal maxBytes
 
-fn r2PushChunkStrings : Array String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
-fn r2PushChunkStrings chunk i n buf =
-  if i < 0 || i >= n || i >= @array.len chunk then ()
+fn r2PushChunkStrings : String -> Array String -> Int -> Int -> MutableBuffer -> Int -> Int -> Int ! [CfError] with { Mut }
+fn r2PushChunkStrings key chunk i n buf totalBytes maxBytes =
+  if i < 0 || i >= n || i >= @array.len chunk then totalBytes
   else
-    let _ = @mutableBuffer.pushStr buf (@array.at chunk i)
-    r2PushChunkStrings chunk (i + 1) n buf
+    let s = @array.at chunk i
+    let slen = @str.len s
+    if slen > maxBytes - totalBytes then
+      raise (makeError R2Error key "R2 stream exceeds maximum allowed size")
+    else
+      let _ = @mutableBuffer.pushStr buf s
+      r2PushChunkStrings key chunk (i + 1) n buf (totalBytes + slen) maxBytes
 
 fn r2CollectListLoop : MutableMap String R2Object -> Array String -> Int -> Int -> String -> MutableArray R2ObjectMeta -> Unit with { Mut }
 fn r2CollectListLoop objs ks i n prefix out =
@@ -750,7 +755,7 @@ fn memR2PutStream st key streamVal contentType =
   let buf = @mutableBuffer.new ()
   let _ =
     match streamVal with
-      | @stream.Stream runFn -> r2DrainStreamStep (runFn ()) buf
+      | @stream.Stream runFn -> r2DrainStreamStep key (runFn ()) buf 0 16777216
   let body = @mutableBuffer.toString buf
   memR2Put st key body contentType
 
@@ -952,21 +957,33 @@ record MemQueueState {
   seq : Ref
 }
 
-fn qDrainLoop : MutableArray QueueMessage -> Array QueueMessage -> Int -> Int -> (QueueMessage -> Bool ! [CfError]) -> MutableArray QueueMessage -> Int -> Int -> Int -> QueueBatchOutcome ! [CfError] with { Mut }
+fn qDrainLoop : MutableArray QueueMessage -> Array QueueMessage -> Int -> Int -> (QueueMessage -> Bool ! [CfError]) -> MutableArray QueueMessage -> Int -> Int -> Int -> Result QueueBatchOutcome (CfError, Int) with { Mut }
 fn qDrainLoop dead items i n handler keep retAck retRetry retDlq =
   if i < 0 || i >= n || i >= @array.len items then
-    QueueBatchOutcome { acked = retAck, retried = retRetry, deadLettered = retDlq }
+    Ok (QueueBatchOutcome { acked = retAck, retried = retRetry, deadLettered = retDlq })
   else
     let msg = @array.at items i
-    let acked = handler msg
-    if acked then
-      qDrainLoop dead items (i + 1) n handler keep (retAck + 1) retRetry retDlq
-    else if msg.attempts >= 3 then
-      let _ = @mutableArray.push dead (QueueMessage { id = msg.id, body = msg.body, attempts = msg.attempts + 1, enqueuedAtMs = msg.enqueuedAtMs })
-      qDrainLoop dead items (i + 1) n handler keep retAck retRetry (retDlq + 1)
-    else
-      let _ = @mutableArray.push keep (QueueMessage { id = msg.id, body = msg.body, attempts = msg.attempts + 1, enqueuedAtMs = msg.enqueuedAtMs })
-      qDrainLoop dead items (i + 1) n handler keep retAck (retRetry + 1) retDlq
+    let callRes =
+      (Ok (handler msg))
+        |> catch
+          | CfError { kind, code, binding, message, status } ->
+            Err (CfError { kind = kind, code = code, binding = binding, message = message, status = status })
+    match callRes with
+      | Err cfErr ->
+        let bumped = QueueMessage { id = msg.id, body = msg.body, attempts = msg.attempts + 1, enqueuedAtMs = msg.enqueuedAtMs }
+        let _ =
+          if msg.attempts >= 3 then @mutableArray.push dead bumped
+          else @mutableArray.push keep bumped
+        Err (cfErr, i + 1)
+      | Ok acked ->
+        if acked then
+          qDrainLoop dead items (i + 1) n handler keep (retAck + 1) retRetry retDlq
+        else if msg.attempts >= 3 then
+          let _ = @mutableArray.push dead (QueueMessage { id = msg.id, body = msg.body, attempts = msg.attempts + 1, enqueuedAtMs = msg.enqueuedAtMs })
+          qDrainLoop dead items (i + 1) n handler keep retAck retRetry (retDlq + 1)
+        else
+          let _ = @mutableArray.push keep (QueueMessage { id = msg.id, body = msg.body, attempts = msg.attempts + 1, enqueuedAtMs = msg.enqueuedAtMs })
+          qDrainLoop dead items (i + 1) n handler keep retAck (retRetry + 1) retDlq
 
 fn qCopyBack : MutableArray QueueMessage -> MutableArray QueueMessage -> Int -> Int -> Unit with { Mut }
 fn qCopyBack dst src i n =
@@ -1038,21 +1055,24 @@ fn memQueueConsumeBatch st maxItems handler =
   let (batch, rest) = batchAndRest
   let keep = @mutableArray.new ()
   let dead = @mutableArray.new ()
-  let outcome =
-    qDrainLoop dead batch 0 (@array.len batch) handler keep 0 0 0
-      |> catch
-        | CfError { kind, code, binding, message, status } ->
-          let _ = @semaphore.withPermits st.mu 1 (\() ->
-            let _ = qPushArray st.pending batch 0 (@array.len batch)
-            qPushArray st.pending rest 0 (@array.len rest))
-          raise (CfError { kind = kind, code = code, binding = binding, message = message, status = status })
-  let _ =
-    @semaphore.withPermits st.mu 1 (\() ->
-      let _ = qCopyBack st.pending keep 0 (@mutableArray.len keep)
-      let _ = qCopyBack st.dlq dead 0 (@mutableArray.len dead)
-      qPushArray st.pending rest 0 (@array.len rest)
-    )
-  outcome
+  let drainRes = qDrainLoop dead batch 0 (@array.len batch) handler keep 0 0 0
+  match drainRes with
+    | Err (cfErr, nextIdx) ->
+      let _ =
+        @semaphore.withPermits st.mu 1 (\() ->
+          let _ = qCopyBack st.pending keep 0 (@mutableArray.len keep)
+          let _ = qCopyBack st.dlq dead 0 (@mutableArray.len dead)
+          let _ = qPushArray st.pending batch nextIdx (@array.len batch)
+          qPushArray st.pending rest 0 (@array.len rest))
+      raise cfErr
+    | Ok outcome ->
+      let _ =
+        @semaphore.withPermits st.mu 1 (\() ->
+          let _ = qCopyBack st.pending keep 0 (@mutableArray.len keep)
+          let _ = qCopyBack st.dlq dead 0 (@mutableArray.len dead)
+          qPushArray st.pending rest 0 (@array.len rest)
+        )
+      outcome
 
 pub scoped layer CfQueueMemoryLayer : CfQueue with { Clock, Async, Mut } = {
   acquire = MemQueueState {
@@ -1224,24 +1244,29 @@ fn memDoWakeWs st sessionId =
 
 fn memDoSendWs : MemDoState -> String -> String -> DoWebSocketSession ! [CfError] with { Async, Mut }
 fn memDoSendWs st sessionId payload =
-  @semaphore.withPermits st.mu 1 (\() ->
-    match @mutableMap.getOpt st.sockets sessionId with
-      | None -> raise (makeError DurableObjectError sessionId "WebSocket session not found")
-      | Some s ->
-        if not s.isOpen then
-          raise (makeError DurableObjectError sessionId "cannot send on closed WebSocket")
-        else
-          let updated = DoWebSocketSession {
-            sessionId = s.sessionId,
-            tag = s.tag,
-            hibernated = false,
-            isOpen = true,
-            attachments = s.attachments,
-            outboundMessages = @array.push s.outboundMessages payload
-          }
-          let _ = @mutableMap.set st.sockets sessionId updated
-          updated
-  )
+  if @str.len payload > 1048576 then
+    raise (makeError DurableObjectError sessionId "WebSocket outbound payload exceeds maximum size")
+  else
+    @semaphore.withPermits st.mu 1 (\() ->
+      match @mutableMap.getOpt st.sockets sessionId with
+        | None -> raise (makeError DurableObjectError sessionId "WebSocket session not found")
+        | Some s ->
+          if not s.isOpen then
+            raise (makeError DurableObjectError sessionId "cannot send on closed WebSocket")
+          else if @array.len s.outboundMessages >= 256 then
+            raise (makeError DurableObjectError sessionId "WebSocket outbound queue limit reached")
+          else
+            let updated = DoWebSocketSession {
+              sessionId = s.sessionId,
+              tag = s.tag,
+              hibernated = false,
+              isOpen = true,
+              attachments = s.attachments,
+              outboundMessages = @array.push s.outboundMessages payload
+            }
+            let _ = @mutableMap.set st.sockets sessionId updated
+            updated
+    )
 
 fn memDoCloseWs : MemDoState -> String -> Unit with { Async, Mut }
 fn memDoCloseWs st sessionId =

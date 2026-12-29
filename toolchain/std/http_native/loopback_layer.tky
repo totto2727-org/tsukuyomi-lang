@@ -44,8 +44,15 @@ pub capability LoopbackHttpServer {
 record LoopbackRuntimeState {
   slot : @http.RouterSlot,
   serverHandle : LoopbackServerHandle,
-  permits : Semaphore
+  permits : Queue Unit
 }
+
+fn fillPermitQueue : Queue Unit -> Int -> Unit with { Async }
+fn fillPermitQueue q remaining =
+  if remaining <= 0 then ()
+  else
+    let _ = @queue.offer q ()
+    fillPermitQueue q (remaining - 1)
 
 fn acquireLoopbackState : LoopbackTransportConfig -> LoopbackRuntimeState ! [@http.HttpServerError] with { Async, Mut, Ffi }
 fn acquireLoopbackState cfg =
@@ -78,10 +85,12 @@ fn acquireLoopbackState cfg =
     else if cfg.h2.maxConcurrentStreams > 64 then cfg.h2.maxConcurrentStreams
     else 64
   let limit = if scaled > h2Floor then scaled else h2Floor
+  let permits = @queue.bounded limit
+  let _ = fillPermitQueue permits limit
   LoopbackRuntimeState {
     slot = @http.routerSlotNew (),
     serverHandle = srvHandle,
-    permits = @semaphore.make limit
+    permits = permits
   }
 
 fn releaseLoopbackState : LoopbackRuntimeState -> Unit with { Async, Mut, Ffi }
@@ -131,20 +140,33 @@ fn loopbackPollWorker st workerId timeoutMs =
         else
           None
 
-fn loopbackRequestOf : LoopbackPolledRequest -> @http.Request
-fn loopbackRequestOf polled =
+fn loopbackRequestOf : LoopbackServerHandle -> LoopbackPolledRequest -> Result @http.Request @http.HttpServerError
+fn loopbackRequestOf srvHandle polled =
   match @http.parseMethod polled.method with
-    | Ok m -> @http.makeRequest m polled.rawPath polled.headers polled.body
-    | Err _ -> @http.makeRequest @http.GET polled.rawPath polled.headers polled.body
+    | Err _ ->
+      Err (@http.makeError @http.BadRequest ("unsupported HTTP method: " ++ polled.method))
+    | Ok m ->
+      let LoopbackServerHandle { serverHandle = _, bindAddr = _, port = _, workers = _, scheme, baseUrl = _ } = srvHandle
+      let peerIp =
+        match @http.headerGet polled.headers "x-peer-ip" with
+          | Some ip -> ip
+          | None -> "127.0.0.1"
+      let cleanHeaders = @http.headerRemove polled.headers "x-peer-ip"
+      let baseReq = @http.makeRequest m polled.rawPath cleanHeaders polled.body
+      Ok (@http.withTransport baseReq peerIp (scheme == "https"))
 
 fn loopbackReply : LoopbackServerHandle -> @http.RouterSlot -> @http.Router -> LoopbackPolledRequest -> Unit with { Async, Mut, Ffi, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
 fn loopbackReply srvHandle slot router polled =
-  let req = loopbackRequestOf polled
   let resp =
-    @http.routerServe router req
-      |> catch
-        | @http.HttpServerError { kind = _, status, message } ->
-          @http.responseText status message
+    match loopbackRequestOf srvHandle polled with
+      | Err err ->
+        let info = @http.toErrorInfo err
+        @http.responseText info.status info.message
+      | Ok req ->
+        @http.routerServe router req
+          |> catch
+            | @http.HttpServerError { kind = _, status, message } ->
+              @http.responseText status message
   let replyHeaders = @http.headerSet resp.headers "x-tky-http-version" polled.httpVersion
   let _ = @http.routerSlotIncrement slot
   let _ =
@@ -153,29 +175,47 @@ fn loopbackReply srvHandle slot router polled =
         | @platform.HttpError { kind = _, status = _, message = _ } -> ()
   ()
 
--- Poll one worker's dedicated queue (fast non-blocking spins while active,
--- then a short condvar wait woken immediately on request or close) and fork
--- each incoming request onto its own fiber.
+-- Poll one worker's dedicated queue after acquiring a concurrency permit so
+-- accepted requests and spawned fibers remain strictly bounded.
 fn loopbackWorkerLoop : LoopbackRuntimeState -> Int -> Int -> Unit ! [@http.HttpServerError] with { Async, Mut, Ffi, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
 fn loopbackWorkerLoop st workerId idleSpins =
+  let permits = st.permits
+  let _ = @queue.take permits
   let timeoutMs = if idleSpins < 4 then 0 else 2
-  match loopbackPollWorker st workerId timeoutMs with
-    | None -> ()
-    | Some polled ->
+  let pollRes =
+    (Ok (loopbackPollWorker st workerId timeoutMs))
+      |> catch
+        | @http.HttpServerError { kind, status, message } ->
+          let _ = @queue.offer permits ()
+          Err (@http.HttpServerError { kind = kind, status = status, message = message })
+  match pollRes with
+    | Err err -> raise err
+    | Ok None ->
+      let _ = @queue.offer permits ()
+      ()
+    | Ok (Some polled) ->
       if not polled.hasRequest then
+        let _ = @queue.offer permits ()
         let _ = @fiber.yieldNow ()
         loopbackWorkerLoop st workerId (if idleSpins < 4 then idleSpins + 1 else 4)
       else
         match @http.routerSlotSnapshotOpt st.slot with
-          | None -> ()
+          | None ->
+            let _ = @queue.offer permits ()
+            ()
           | Some router ->
             let srvHandle = st.serverHandle
             let slot = st.slot
-            let permits = st.permits
             let _ =
               @fiber.fork (\() ->
-                @semaphore.withPermits permits 1 (\() ->
-                  loopbackReply srvHandle slot router polled))
+                @scope.onInterrupt
+                  (\() ->
+                    let _ = loopbackReply srvHandle slot router polled
+                    let _ = @queue.offer permits ()
+                    ())
+                  (\() ->
+                    let _ = @queue.offer permits ()
+                    ()))
             loopbackWorkerLoop st workerId 0
 
 fn loopbackServeRange : LoopbackRuntimeState -> Int -> Int -> Unit ! [@http.HttpServerError] with { Async, Mut, Ffi, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }

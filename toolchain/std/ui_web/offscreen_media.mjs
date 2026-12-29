@@ -10,6 +10,7 @@ export const REQUIRED_IMAGE_CORE_EXPORTS = [
   "render_svg",
   "decode_image",
   "encode_image",
+  "encode_image_with_src_format",
   "resize_image",
 ];
 
@@ -237,16 +238,17 @@ export async function loadImageCoreWasm(source) {
       }
     },
 
-    encodeImageHex(width, height, _srcFmt, dstFmt, inputHex) {
+    encodeImageHex(width, height, srcFmt, dstFmt, inputHex) {
       try {
         const inBytes = hexToBytes(inputHex);
         return withBytes(inBytes, (inPtr, inLen) =>
           invokeWithHeader((hdrPtr) =>
-            exports.encode_image(
+            exports.encode_image_with_src_format(
               inPtr,
               inLen,
               Number(width) >>> 0,
               Number(height) >>> 0,
+              Number(srcFmt) >>> 0,
               Number(dstFmt) >>> 0,
               hdrPtr
             )

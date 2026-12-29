@@ -4,11 +4,13 @@
 
 foreign rust "tky_sqlite_open" fn rtSqliteOpen : String -> String with { Ffi }
 foreign rust "tky_sqlite_close" fn rtSqliteClose : Int -> String with { Ffi }
-foreign rust "tky_sqlite_exec" fn rtSqliteExec : Int -> String -> String -> String with { Ffi }
-foreign rust "tky_sqlite_query" fn rtSqliteQuery : Int -> String -> String -> String with { Ffi }
-foreign rust "tky_sqlite_begin_immediate" fn rtSqliteBeginImmediate : Int -> String with { Ffi }
-foreign rust "tky_sqlite_commit" fn rtSqliteCommit : Int -> String with { Ffi }
-foreign rust "tky_sqlite_rollback" fn rtSqliteRollback : Int -> String with { Ffi }
+foreign c "tky_rt_current_fiber_id" fn rtCurrentFiberId : Unit -> Int with { Ffi }
+foreign rust "tky_sqlite_tx_owner" fn rtSqliteTxOwner : Int -> Int with { Ffi }
+foreign rust "tky_sqlite_exec_fiber" fn rtSqliteExecFiber : Int -> Int -> String -> String -> String with { Ffi }
+foreign rust "tky_sqlite_query_fiber" fn rtSqliteQueryFiber : Int -> Int -> String -> String -> String with { Ffi }
+foreign rust "tky_sqlite_begin_immediate_fiber" fn rtSqliteBeginImmediateFiber : Int -> Int -> String with { Ffi }
+foreign rust "tky_sqlite_commit_fiber" fn rtSqliteCommitFiber : Int -> Int -> String with { Ffi }
+foreign rust "tky_sqlite_rollback_fiber" fn rtSqliteRollbackFiber : Int -> Int -> String with { Ffi }
 
 pub capability SqliteConfig {
   dbPath : Unit -> String ! Never
@@ -20,7 +22,8 @@ pub layer SqliteMemoryPathConfig : SqliteConfig = {
 
 record SqliteNativeHandle {
   connId : Int,
-  mu : Semaphore
+  mu : Semaphore,
+  txLock : Queue Int
 }
 
 fn openNative : String -> SqliteNativeHandle ! [@sql.SqlError] with { Async, Ffi }
@@ -28,7 +31,9 @@ fn openNative path =
   let resp = rtSqliteOpen path
   let connId = decodeOpenResponse resp
   let mu = @semaphore.make 1
-  SqliteNativeHandle { connId = connId, mu = mu }
+  let txLock = @queue.bounded 1
+  let _ = @queue.offer txLock 1
+  SqliteNativeHandle { connId = connId, mu = mu, txLock = txLock }
 
 fn closeNative : SqliteNativeHandle -> Unit with { Async, Ffi }
 fn closeNative h =
@@ -38,37 +43,132 @@ fn closeNative h =
       |> catch
         | @sql.SqlError { message = _ } -> ())
 
+fn execWithMu : SqliteNativeHandle -> Int -> String -> String -> Result @sql.ExecResult String with { Async, Ffi }
+fn execWithMu h fid sql paramsJson =
+  @semaphore.withPermits h.mu 1 (\() ->
+    (Ok (decodeExecResponse (rtSqliteExecFiber h.connId fid sql paramsJson)))
+      |> catch
+        | @sql.SqlError { message } -> Err message)
+
+fn queryWithMu : SqliteNativeHandle -> Int -> String -> String -> Result (Array @sql.SqlRow) String with { Async, Ffi }
+fn queryWithMu h fid sql paramsJson =
+  @semaphore.withPermits h.mu 1 (\() ->
+    (Ok (decodeQueryResponse (rtSqliteQueryFiber h.connId fid sql paramsJson)))
+      |> catch
+        | @sql.SqlError { message } -> Err message)
+
+fn beginWithMu : SqliteNativeHandle -> Int -> Result Unit String with { Async, Ffi }
+fn beginWithMu h fid =
+  @semaphore.withPermits h.mu 1 (\() ->
+    (Ok (decodeOkResponse (rtSqliteBeginImmediateFiber h.connId fid)))
+      |> catch
+        | @sql.SqlError { message } -> Err message)
+
+fn commitWithMu : SqliteNativeHandle -> Int -> Result Unit String with { Async, Ffi }
+fn commitWithMu h fid =
+  @semaphore.withPermits h.mu 1 (\() ->
+    (Ok (decodeOkResponse (rtSqliteCommitFiber h.connId fid)))
+      |> catch
+        | @sql.SqlError { message } -> Err message)
+
+fn rollbackWithMu : SqliteNativeHandle -> Int -> Result Unit String with { Async, Ffi }
+fn rollbackWithMu h fid =
+  @semaphore.withPermits h.mu 1 (\() ->
+    (Ok (decodeOkResponse (rtSqliteRollbackFiber h.connId fid)))
+      |> catch
+        | @sql.SqlError { message } -> Err message)
+
 fn execNative : SqliteNativeHandle -> String -> Array @sql.SqlParam -> @sql.ExecResult ! [@sql.SqlError] with { Async, Ffi }
 fn execNative h sql params =
   let paramsJson = encodeParamsJson params
-  @semaphore.withPermits h.mu 1 (\() ->
-    let resp = rtSqliteExec h.connId sql paramsJson
-    decodeExecResponse resp)
+  let fid = rtCurrentFiberId ()
+  let res =
+    if rtSqliteTxOwner h.connId == fid then
+      let r = execWithMu h fid sql paramsJson
+      let _ = if rtSqliteTxOwner h.connId == 0 then @queue.offer h.txLock 1 else ()
+      r
+    else
+      let _ = @queue.take h.txLock
+      @scope.onInterrupt
+        (\() ->
+          let r = execWithMu h fid sql paramsJson
+          let _ = if rtSqliteTxOwner h.connId != fid then @queue.offer h.txLock 1 else ()
+          r)
+        (\() ->
+          if rtSqliteTxOwner h.connId != fid then @queue.offer h.txLock 1 else ())
+  match res with
+    | Ok v -> v
+    | Err msg -> raise (@sql.SqlError { message = msg })
 
 fn queryNative : SqliteNativeHandle -> String -> Array @sql.SqlParam -> Array @sql.SqlRow ! [@sql.SqlError] with { Async, Ffi }
 fn queryNative h sql params =
   let paramsJson = encodeParamsJson params
-  @semaphore.withPermits h.mu 1 (\() ->
-    let resp = rtSqliteQuery h.connId sql paramsJson
-    decodeQueryResponse resp)
+  let fid = rtCurrentFiberId ()
+  let res =
+    if rtSqliteTxOwner h.connId == fid then
+      let r = queryWithMu h fid sql paramsJson
+      let _ = if rtSqliteTxOwner h.connId == 0 then @queue.offer h.txLock 1 else ()
+      r
+    else
+      let _ = @queue.take h.txLock
+      @scope.onInterrupt
+        (\() ->
+          let r = queryWithMu h fid sql paramsJson
+          let _ = if rtSqliteTxOwner h.connId != fid then @queue.offer h.txLock 1 else ()
+          r)
+        (\() ->
+          if rtSqliteTxOwner h.connId != fid then @queue.offer h.txLock 1 else ())
+  match res with
+    | Ok v -> v
+    | Err msg -> raise (@sql.SqlError { message = msg })
 
 fn beginTxNative : SqliteNativeHandle -> Unit ! [@sql.SqlError] with { Async, Ffi }
 fn beginTxNative h =
-  @semaphore.withPermits h.mu 1 (\() ->
-    let resp = rtSqliteBeginImmediate h.connId
-    decodeOkResponse resp)
+  let fid = rtCurrentFiberId ()
+  let res =
+    if rtSqliteTxOwner h.connId == fid then
+      beginWithMu h fid
+    else
+      let _ = @queue.take h.txLock
+      @scope.onInterrupt
+        (\() ->
+          let r = beginWithMu h fid
+          let _ =
+            match r with
+              | Ok () -> ()
+              | Err _ -> @queue.offer h.txLock 1
+          r)
+        (\() ->
+          let _ =
+            if rtSqliteTxOwner h.connId == fid then
+              @semaphore.withPermits h.mu 1 (\() ->
+                let _ = rtSqliteRollbackFiber h.connId fid
+                ())
+            else ()
+          @queue.offer h.txLock 1)
+  match res with
+    | Ok () -> ()
+    | Err msg -> raise (@sql.SqlError { message = msg })
 
 fn commitTxNative : SqliteNativeHandle -> Unit ! [@sql.SqlError] with { Async, Ffi }
 fn commitTxNative h =
-  @semaphore.withPermits h.mu 1 (\() ->
-    let resp = rtSqliteCommit h.connId
-    decodeOkResponse resp)
+  let fid = rtCurrentFiberId ()
+  let wasOwner = rtSqliteTxOwner h.connId == fid
+  let res = commitWithMu h fid
+  let _ = if wasOwner && rtSqliteTxOwner h.connId == 0 then @queue.offer h.txLock 1 else ()
+  match res with
+    | Ok () -> ()
+    | Err msg -> raise (@sql.SqlError { message = msg })
 
 fn rollbackTxNative : SqliteNativeHandle -> Unit ! [@sql.SqlError] with { Async, Ffi }
 fn rollbackTxNative h =
-  @semaphore.withPermits h.mu 1 (\() ->
-    let resp = rtSqliteRollback h.connId
-    decodeOkResponse resp)
+  let fid = rtCurrentFiberId ()
+  let wasOwner = rtSqliteTxOwner h.connId == fid
+  let res = rollbackWithMu h fid
+  let _ = if wasOwner && rtSqliteTxOwner h.connId == 0 then @queue.offer h.txLock 1 else ()
+  match res with
+    | Ok () -> ()
+    | Err msg -> raise (@sql.SqlError { message = msg })
 
 pub scoped layer LayerNative : @sql.SqlClient ! [@sql.SqlError] with { SqliteConfig, Async, Ffi } = {
   acquire = openNative (SqliteConfig.dbPath ()),

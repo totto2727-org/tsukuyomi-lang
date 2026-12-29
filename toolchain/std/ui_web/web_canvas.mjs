@@ -5,8 +5,40 @@ import { hexToBytes, replayCanvasOps } from "./canvas_2d.mjs";
 
 const FORMAT_RGBA8 = 0;
 const FORMAT_PNG = 1;
+const MAX_DIM = 8192;
+const MAX_PIXELS = 4 * 1024 * 1024;
+const MAX_OUTPUT_BYTES = MAX_PIXELS * 4;
+
+function validateDimensions(w, h, label) {
+  if (!Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0) {
+    throw new RangeError(`${label} dimensions must be positive integers`);
+  }
+  if (w > MAX_DIM || h > MAX_DIM || w * h > MAX_PIXELS) {
+    throw new RangeError(`${label} dimensions exceed pixel budget (${MAX_DIM} max dim, ${MAX_PIXELS} max pixels)`);
+  }
+}
+
+function computeScaledDims(width, height, scaleMilli, label) {
+  const w = Number(width);
+  const h = Number(height);
+  const sm = Number(scaleMilli);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    throw new RangeError(`${label} dimensions must be positive`);
+  }
+  if (!Number.isFinite(sm) || sm <= 0) {
+    throw new RangeError(`${label} scale must be finite and positive`);
+  }
+  const scale = Math.max(0.001, sm / 1000);
+  const pxW = Math.ceil(w * scale);
+  const pxH = Math.ceil(h * scale);
+  validateDimensions(pxW, pxH, label);
+  return { pxW, pxH, scale };
+}
 
 function bytesToHex(bytes) {
+  if (bytes.length > MAX_OUTPUT_BYTES) {
+    throw new RangeError(`Output payload exceeds byte limit (${MAX_OUTPUT_BYTES})`);
+  }
   let out = "";
   for (let i = 0; i < bytes.length; i += 1) {
     out += bytes[i].toString(16).padStart(2, "0");
@@ -90,12 +122,7 @@ export function createWebCanvasService(options = {}) {
   return {
     async renderCanvasHex(width, height, scaleMilli, formatCode, opsHex, slotsCsv) {
       try {
-        const w = Number(width);
-        const h = Number(height);
-        const scale = Math.max(0.001, Number(scaleMilli) / 1000);
-        if (w <= 0 || h <= 0) return formatErr("Canvas dimensions must be positive");
-        const pxW = Math.ceil(w * scale);
-        const pxH = Math.ceil(h * scale);
+        const { pxW, pxH, scale } = computeScaledDims(width, height, scaleMilli, "Canvas");
         const canvas = createCanvas(pxW, pxH);
         const ctx = canvas.getContext("2d");
         if (!ctx) return formatErr("2D context unavailable");
@@ -109,15 +136,10 @@ export function createWebCanvasService(options = {}) {
 
     async renderSvgHex(width, height, scaleMilli, formatCode, svgMarkup) {
       try {
-        const w = Number(width);
-        const h = Number(height);
-        const scale = Math.max(0.001, Number(scaleMilli) / 1000);
-        if (w <= 0 || h <= 0) return formatErr("SVG dimensions must be positive");
+        const { pxW, pxH, scale } = computeScaledDims(width, height, scaleMilli, "SVG");
         if (typeof svgMarkup !== "string" || !svgMarkup.includes("<svg")) {
           return formatErr("Expected sanitized inline SVG markup");
         }
-        const pxW = Math.ceil(w * scale);
-        const pxH = Math.ceil(h * scale);
         const canvas = createCanvas(pxW, pxH);
         const ctx = canvas.getContext("2d");
         if (!ctx) return formatErr("2D context unavailable");
@@ -145,11 +167,13 @@ export function createWebCanvasService(options = {}) {
         const bytes = hexToBytes(inputHex);
         if (options.decodeImage) {
           const res = await options.decodeImage(bytes);
+          validateDimensions(res.width, res.height, "Image");
           return formatOk(res.width, res.height, res.bytes);
         }
         if (typeof Blob === "function" && typeof createImageBitmap === "function") {
           const bmp = await createImageBitmap(new Blob([bytes]));
           try {
+            validateDimensions(bmp.width, bmp.height, "Image");
             const canvas = createCanvas(bmp.width, bmp.height);
             const ctx = canvas.getContext("2d");
             ctx.drawImage(bmp, 0, 0);
@@ -169,6 +193,7 @@ export function createWebCanvasService(options = {}) {
       try {
         const w = Number(width);
         const h = Number(height);
+        validateDimensions(w, h, "Encode");
         const bytes = hexToBytes(inputHex);
         if (Number(dstFmt) === FORMAT_RGBA8) return formatOk(w, h, bytes);
         if (Number(srcFmt) === FORMAT_PNG && Number(dstFmt) === FORMAT_PNG) return formatOk(w, h, bytes);
@@ -187,17 +212,20 @@ export function createWebCanvasService(options = {}) {
 
     async resizeImageHex(srcW, srcH, dstW, dstH, formatCode, inputHex) {
       try {
+        const sw = Number(srcW);
+        const sh = Number(srcH);
         const dw = Number(dstW);
         const dh = Number(dstH);
+        validateDimensions(sw, sh, "Source resize");
+        validateDimensions(dw, dh, "Target resize");
         const bytes = hexToBytes(inputHex);
-        if (dw <= 0 || dh <= 0) return formatErr("Target resize dimensions must be positive");
         if (options.resizeImage) {
-          const res = await options.resizeImage(Number(srcW), Number(srcH), dw, dh, Number(formatCode), bytes);
+          const res = await options.resizeImage(sw, sh, dw, dh, Number(formatCode), bytes);
           return formatOk(dw, dh, res.bytes);
         }
-        const srcCanvas = createCanvas(Number(srcW), Number(srcH));
+        const srcCanvas = createCanvas(sw, sh);
         const sCtx = srcCanvas.getContext("2d");
-        sCtx.putImageData(new ImageData(new Uint8ClampedArray(bytes), Number(srcW), Number(srcH)), 0, 0);
+        sCtx.putImageData(new ImageData(new Uint8ClampedArray(bytes), sw, sh), 0, 0);
         const dstCanvas = createCanvas(dw, dh);
         const dCtx = dstCanvas.getContext("2d");
         dCtx.drawImage(srcCanvas, 0, 0, dw, dh);

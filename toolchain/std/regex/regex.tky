@@ -914,6 +914,8 @@ fn compileWithCi pat ci limits =
           else if size * (8 + 3 * slots) + rangeCells > cells - ps.len * 16 then
             regErr ps MemoryLimitExceeded "VM storage limit exceeded"
           else
+            let vmCells = ps.len * 16 + size * (8 + 3 * slots) + rangeCells
+            let budget = DfaBudget { remCells = @ref.new (cells - vmCells) }
             let out = @mutableArray.withCapacity size
             -- Unanchored leftmost-first prefix: 0: split 3, 1; 1: scan; 2: jmp 0; 3: save 0
             let _ = emitInst out (ISplit 3 1)
@@ -928,14 +930,14 @@ fn compileWithCi pat ci limits =
                 | Some IStart -> 3
                 | _ -> 0
             let insts = @mutableArray.toArray out
-            let bytes = byteProgram insts startPc false
+            let bytes = byteProgramBudgeted insts startPc false budget
             let dfa =
               match bytes with
-                | Some nfa -> dfaBuildProgram nfa false
+                | Some nfa -> dfaBuildProgramBudgeted nfa false budget
                 | None -> None
             let backward =
               match dfa with
-                | Some _ -> reverseProgram ast
+                | Some _ -> reverseProgramBudgeted ast budget
                 | None -> None
             let lazyNfa =
               match dfa with
@@ -949,8 +951,14 @@ fn compileWithCi pat ci limits =
                 match dfa with
                   | None -> None
                   | Some _ ->
-                    match byteProgram insts 3 false with
-                      | Some anfa -> dfaBuildProgram anfa false
+                    match byteProgramBudgeted insts 3 false budget with
+                      | Some anfa ->
+                        let byteCost = anfa.size * 5 + 256
+                        match dfaBuildProgramBudgeted anfa false budget with
+                          | Some ad -> Some ad
+                          | None ->
+                            let _ = refundBudget budget byteCost
+                            None
                       | None -> None
             let afterSinglePrefixOff =
               if @str.len filter.singlePrefix == 0 then -1
@@ -1614,77 +1622,15 @@ fn finishScalarScan c s limit firstStart prev out =
   let _ = runAllLoop ctx visitedA ownerA visitedB ownerB 1 clist nlist firstStart
   @ref.get state.excess
 
-fn findFirstPikeMatch : Array Inst -> MutableArray Thread -> Int -> Int -> Option (Array Int) with { Mut }
-fn findFirstPikeMatch insts clist i cn =
-  if i < 0 || i >= cn || i >= @mutableArray.len clist then
-    None
-  else
-    let th = @mutableArray.at clist i
-    if th.pc < 0 || th.pc >= @array.len insts then
-      findFirstPikeMatch insts clist (i + 1) cn
-    else
-      match @array.at insts th.pc with
-        | IMatch -> Some th.slots
-        | _ -> findFirstPikeMatch insts clist (i + 1) cn
-
-fn pikeFixedEndLoop : Array Inst -> String -> Int -> Int -> Int -> MutableArray Thread -> MutableArray Thread -> MutableArray Int -> Int -> Option (Array Int) with { Mut }
-fn pikeFixedEndLoop insts s pos me slen clist nlist visited gen =
-  if pos > me then None
-  else if pos == me then
-    findFirstPikeMatch insts clist 0 (@mutableArray.len clist)
-  else
-    let packed = scalarPacked s pos
-    let ch = packed / 8
-    let nextPos = pos + packed % 8
-    if nextPos > me then
-      None
-    else
-      let nextGen = gen + 1
-      let _ = @mutableArray.clear nlist
-      let _ =
-        stepPikeThreads insts s pos slen ch nextPos clist 0 (@mutableArray.len clist) nlist visited nextGen false
-      if @mutableArray.len nlist == 0 then
-        None
-      else
-        pikeFixedEndLoop insts s nextPos me slen nlist clist visited nextGen
-
-fn capturesAtKnownEnd : CompiledRegex -> String -> Int -> Int -> Option Captures
-fn capturesAtKnownEnd c s startPos endPos =
-  let slen = @str.len s
-  if startPos < 0 || endPos < startPos || endPos > slen then
-    None
-  else
-    @mut.withLocalMut (\() ->
-      let m = @array.len c.insts
-      let numSlots = (c.numGroups + 1) * 2
-      let clist = @mutableArray.withCapacity m
-      let nlist = @mutableArray.withCapacity m
-      let visited = makeIntArray m 0
-      let _ = addPikeThread c.insts s c.entryPc (emptySlots numSlots) startPos slen clist visited 1
-      match pikeFixedEndLoop c.insts s startPos endPos slen clist nlist visited 1 with
-        | Some slots -> Some (buildCaptures s c.numGroups slots)
-        | None -> None)
-
-fn extractCapturesLoop : CompiledRegex -> String -> Array (Int, Int) -> Int -> Int -> MutableArray Captures -> Unit with { Mut }
-fn extractCapturesLoop c s ranges i n out =
-  if i < 0 || i >= n || i >= @array.len ranges then
-    ()
-  else
-    let (ms, me) = @array.at ranges i
-    let _ =
-      match capturesAtKnownEnd c s ms me with
-        | Some cap -> @mutableArray.push out cap
-        | None -> ()
-    extractCapturesLoop c s ranges (i + 1) n out
-
 pub fn capturesAll : Regex -> String -> Array Captures
 pub fn capturesAll re s =
   match re with
     | Regex c ->
       let scanned = scanAllRanges c s (-1)
       @mut.withLocalMut (\() ->
+        let scratch = newCaptureScratch c
         let out = @mutableArray.withCapacity (@array.len scanned.ranges)
-        let _ = extractCapturesLoop c s scanned.ranges 0 (@array.len scanned.ranges) out
+        let _ = extractCapturesLoop c s scanned.ranges 0 (@array.len scanned.ranges) scratch out
         @mutableArray.toArray out)
 
 fn buildMatchLoop : String -> Array (Int, Int) -> Int -> Int -> MutableArray Match -> Unit with { Mut }
@@ -1766,8 +1712,8 @@ fn replaceFirstLoop re s repl limit buf =
       else if not (expandTemplateLoop repl 0 cap buf limit) then outputError buf
       else finishOutput s end buf limit
 
-fn replaceRangesLoop : CompiledRegex -> String -> String -> Array (Int, Int) -> Int -> Int -> Int -> Int -> Int -> MutableBuffer -> Option RegexError with { Mut }
-fn replaceRangesLoop c s repl ranges i n cursor limit excess buf =
+fn replaceRangesLoop : CompiledRegex -> String -> String -> Array (Int, Int) -> Int -> Int -> Int -> Int -> Int -> CaptureScratch -> MutableBuffer -> Option RegexError with { Mut }
+fn replaceRangesLoop c s repl ranges i n cursor limit excess scratch buf =
   if i < 0 || i >= n || i >= @array.len ranges then
     if excess >= 0 then
       Some (streamError excess "stream match limit exceeded")
@@ -1778,13 +1724,13 @@ fn replaceRangesLoop c s repl ranges i n cursor limit excess buf =
     if not (appendSpan s cursor ms buf limit) then outputError buf
     else if not (@str.contains repl "$") && canAppend buf limit (@str.len repl) then
       let _ = @mutableBuffer.pushStr buf repl
-      replaceRangesLoop c s repl ranges (i + 1) n me limit excess buf
+      replaceRangesLoop c s repl ranges (i + 1) n me limit excess scratch buf
     else
-      match capturesAtKnownEnd c s ms me with
+      match capturesAtKnownEndScratch c s ms me scratch with
         | None -> outputError buf
         | Some cap ->
           if not (expandTemplateLoop repl 0 cap buf limit) then outputError buf
-          else replaceRangesLoop c s repl ranges (i + 1) n me limit excess buf
+          else replaceRangesLoop c s repl ranges (i + 1) n me limit excess scratch buf
 
 fn replaceAllChecked : Regex -> String -> String -> Int -> Int -> Result String RegexError
 fn replaceAllChecked re s repl limit remaining =
@@ -1793,9 +1739,10 @@ fn replaceAllChecked re s repl limit remaining =
       let scanLimit = if remaining < 0 then -1 else remaining
       let scanned = scanAllRanges c s scanLimit
       @mut.withLocalMut (\() ->
+        let scratch = newCaptureScratch c
         let buf = @mutableBuffer.new ()
         let n = @array.len scanned.ranges
-        match replaceRangesLoop c s repl scanned.ranges 0 n 0 limit scanned.excess buf with
+        match replaceRangesLoop c s repl scanned.ranges 0 n 0 limit scanned.excess scratch buf with
           | None -> Ok (@mutableBuffer.toString buf)
           | Some err -> Err err)
 
@@ -1834,9 +1781,10 @@ pub fn replaceAll re s repl =
     | Regex c ->
       let scanned = scanAllRanges c s (-1)
       @mut.withLocalMut (\() ->
+        let scratch = newCaptureScratch c
         let buf = @mutableBuffer.new ()
         let n = @array.len scanned.ranges
-        let _ = replaceRangesLoop c s repl scanned.ranges 0 n 0 (-1) (-1) buf
+        let _ = replaceRangesLoop c s repl scanned.ranges 0 n 0 (-1) (-1) scratch buf
         @mutableBuffer.toString buf)
 
 fn splitRangesLoop : String -> Array (Int, Int) -> Int -> Int -> Int -> MutableArray String -> Unit with { Mut }
@@ -1916,8 +1864,9 @@ fn recordCaptures re line limits =
         Err (streamError scanned.excess "stream match limit exceeded")
       else
         @mut.withLocalMut (\() ->
+          let scratch = newCaptureScratch c
           let out = @mutableArray.withCapacity (@array.len scanned.ranges)
-          let _ = extractCapturesLoop c line scanned.ranges 0 (@array.len scanned.ranges) out
+          let _ = extractCapturesLoop c line scanned.ranges 0 (@array.len scanned.ranges) scratch out
           Ok (@mutableArray.toArray out))
 
 pub fn streamCapturesWithLimits : Regex -> StreamLimits -> @stream.Stream String e r -> @stream.Stream Captures (StreamError e) r

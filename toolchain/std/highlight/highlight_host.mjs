@@ -98,11 +98,21 @@ export function createJsHost(host) {
     return entry
   }
 
-  function capturesToSpans(src, captures) {
-    const byteOffsets = encoder.encode(src)
-    const maxLen = byteOffsets.byteLength
+  const DEFAULT_MAX_SOURCE_BYTES = 524288
+  const DEFAULT_TIMEOUT_MICROS = 250000
+  const DEFAULT_MATCH_LIMIT = 4096
+  const DEFAULT_MAX_START_DEPTH = 64
+  const DEFAULT_MAX_SPANS = 65536
+
+  function boundedLimit(val, fallback, ceiling) {
+    if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return fallback
+    return Math.min(Math.floor(val), ceiling)
+  }
+
+  function capturesToSpans(maxLen, captures, maxSpans) {
     const raw = []
     for (const capture of captures) {
+      if (raw.length >= maxSpans) break
       const node = capture.node
       if (!node || typeof node.startIndex !== 'number' || typeof node.endIndex !== 'number') continue
       if (node.startIndex < 0 || node.startIndex >= node.endIndex || node.endIndex > maxLen) continue
@@ -142,6 +152,15 @@ export function createJsHost(host) {
         'web-tree-sitter is not configured (set globalThis.__tkyTreeSitterConfig or __tkyHighlightHost)',
       )
     }
+    const maxSourceBytes = boundedLimit(cfg.maxSourceBytes, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_MAX_SOURCE_BYTES)
+    const srcByteLen = encoder.encode(src).byteLength
+    if (srcByteLen > maxSourceBytes) {
+      return errorEnvelope('invalid_input', `highlight source exceeds ${maxSourceBytes} bytes`)
+    }
+    const timeoutMicros = boundedLimit(cfg.timeoutMicros, DEFAULT_TIMEOUT_MICROS, DEFAULT_TIMEOUT_MICROS)
+    const matchLimit = boundedLimit(cfg.matchLimit, DEFAULT_MATCH_LIMIT, DEFAULT_MATCH_LIMIT)
+    const maxStartDepth = boundedLimit(cfg.maxStartDepth, DEFAULT_MAX_START_DEPTH, DEFAULT_MAX_START_DEPTH)
+    const maxSpans = boundedLimit(cfg.maxSpans, DEFAULT_MAX_SPANS, DEFAULT_MAX_SPANS)
     try {
       const { ParserCtor } = await ensureWebTreeSitter(cfg)
       const grammar = await loadGrammar(cfg, canonical)
@@ -152,9 +171,13 @@ export function createJsHost(host) {
       let tree = null
       try {
         parser.setLanguage(grammar.language)
+        if (typeof parser.setTimeoutMicros === 'function') parser.setTimeoutMicros(timeoutMicros)
         tree = parser.parse(src)
-        const captures = grammar.query && tree ? grammar.query.captures(tree.rootNode) : []
-        return JSON.stringify({ ok: true, language: canonical, spans: capturesToSpans(src, captures) })
+        if (!tree) {
+          return errorEnvelope('parse_failed', 'tree-sitter parse timed out or failed')
+        }
+        const captures = grammar.query ? grammar.query.captures(tree.rootNode, { matchLimit, maxStartDepth }) : []
+        return JSON.stringify({ ok: true, language: canonical, spans: capturesToSpans(srcByteLen, captures, maxSpans) })
       } finally {
         if (tree && typeof tree.delete === 'function') tree.delete()
         if (typeof parser.delete === 'function') parser.delete()

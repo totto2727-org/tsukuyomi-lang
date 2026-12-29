@@ -102,6 +102,16 @@ pub fn mountOnHttpServer rpcRouter =
       |> (\r -> @http.routerUse r (@http.metricsMiddleware "http"))
       |> (\r -> @http.routerUse r (@http.tracingMiddleware "rpc-http"))
       |> (\r -> @http.routerMount r "" (httpRouter "/rpc" rpcRouter))
+  @http.HttpServer.mount mountedRouter
+
+pub fn mountOnHttpServerWithMetrics : Router -> Unit ! [@http.HttpServerError] with { @http.HttpServer }
+pub fn mountOnHttpServerWithMetrics rpcRouter =
+  let mountedRouter =
+    @http.routerEmpty ()
+      |> (\r -> @http.routerUse r (@http.errorMappingMiddleware ()))
+      |> (\r -> @http.routerUse r (@http.metricsMiddleware "http"))
+      |> (\r -> @http.routerUse r (@http.tracingMiddleware "rpc-http"))
+      |> (\r -> @http.routerMount r "" (httpRouter "/rpc" rpcRouter))
       |> (\r -> @http.routerGet r "/metrics" (@http.prometheusMetricsHandler ()))
   @http.HttpServer.mount mountedRouter
 
@@ -279,9 +289,63 @@ pub fn call ep reqId input headers =
             | @schema.DecodeError { path, message } ->
               raise (makeError ResponseDecodeFailed ("failed to decode response at " ++ path ++ ": " ++ message))
 
+fn validateBatchIdsLoop : Array Request -> Array Response -> Int -> Int -> Unit ! [RpcError]
+fn validateBatchIdsLoop reqs resps i n =
+  if i < 0 || i >= n || i >= @array.len reqs || i >= @array.len resps then ()
+  else
+    let expectedId = (@array.at reqs i).id
+    let gotId = (@array.at resps i).id
+    if gotId != expectedId then
+      raise (makeError ProtocolError ("RPC batch response id mismatch at index " ++ @int.toString i ++ ": expected " ++ expectedId ++ ", got " ++ gotId))
+    else
+      validateBatchIdsLoop reqs resps (i + 1) n
+
+fn validateBatchCorrelation : BatchRequest -> BatchResponse -> BatchResponse ! [RpcError]
+fn validateBatchCorrelation batch resp =
+  let reqCount = @array.len batch.requests
+  let respCount = @array.len resp.responses
+  if respCount != reqCount then
+    raise (makeError ProtocolError ("RPC batch response count mismatch: expected " ++ @int.toString reqCount ++ ", got " ++ @int.toString respCount))
+  else
+    let _ = validateBatchIdsLoop batch.requests resp.responses 0 reqCount
+    resp
+
+fn streamFrameId : StreamFrame -> String
+fn streamFrameId frame =
+  match frame with
+    | FrameChunk rid _ _ -> rid
+    | FrameEnd rid _ -> rid
+    | FrameError rid _ -> rid
+
+fn checkFrameIdsLoop : String -> Array StreamFrame -> Int -> Int -> Option RpcError
+fn checkFrameIdsLoop expectedId frames i n =
+  if i < 0 || i >= n || i >= @array.len frames then None
+  else
+    let gotId = streamFrameId (@array.at frames i)
+    if gotId != expectedId then
+      Some (makeError ProtocolError ("RPC stream frame id mismatch: expected " ++ expectedId ++ ", got " ++ gotId))
+    else
+      checkFrameIdsLoop expectedId frames (i + 1) n
+
+fn verifyStreamStepIds : String -> @stream.StreamStep StreamFrame RpcError -> @stream.StreamStep StreamFrame RpcError
+fn verifyStreamStepIds expectedId step =
+  match step with
+    | @stream.Done -> @stream.Done
+    | @stream.Fail e -> @stream.Fail e
+    | @stream.Emit chunk next ->
+      match checkFrameIdsLoop expectedId chunk 0 (@array.len chunk) with
+        | Some err -> @stream.Fail err
+        | None -> @stream.Emit chunk (\() -> verifyStreamStepIds expectedId (next ()))
+
+fn verifyStreamFrameIds : String -> @stream.Stream StreamFrame RpcError Unit -> @stream.Stream StreamFrame RpcError Unit
+fn verifyStreamFrameIds expectedId s =
+  match s with
+    | @stream.Stream pull ->
+      @stream.Stream (\() -> verifyStreamStepIds expectedId (pull ()))
+
 pub fn callBatch : BatchRequest -> BatchResponse ! [RpcError] with { RpcTransport }
 pub fn callBatch batch =
-  RpcTransport.sendBatch batch
+  validateBatchCorrelation batch (RpcTransport.sendBatch batch)
 
 pub fn callStream :
   StreamEndpoint req chunk -> String -> req -> Map String String ->
@@ -295,7 +359,7 @@ pub fn callStream ep reqId input headers =
     payload = reqEnc input,
     headers = headers
   }
-  RpcTransport.sendStream rpcReq
+  verifyStreamFrameIds reqId (RpcTransport.sendStream rpcReq)
 
 pub fn collectStreamFrames : @stream.Stream StreamFrame RpcError Unit -> Array StreamFrame ! [RpcError]
 pub fn collectStreamFrames s =

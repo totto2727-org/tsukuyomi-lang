@@ -480,47 +480,83 @@ fn extractUnknownFieldKey m path message =
     else ""
   else ""
 
-fn decodeAllowUnknownLoop :
-  (@json.JsonValue -> a ! [DecodeError]) -> Map String @json.JsonValue -> Int -> a ! [DecodeError]
-fn decodeAllowUnknownLoop dec m remaining =
-  (dec (@json.JObject m))
-    |> catch
-      | DecodeError { path, message } ->
-        let k = extractUnknownFieldKey m path message
-        if k != "" && remaining > 0 then
-          decodeAllowUnknownLoop dec (@map.remove m k) (remaining - 1)
-        else raise (DecodeError { path = path, message = message })
-
 fn collectUnknownKeysFromErrs :
-  Map String @json.JsonValue -> Array DecodeError -> Int -> Int -> MutableArray String -> Unit with { Mut }
+  Map String @json.JsonValue -> Array DecodeError -> Int -> Int -> MutableSet String -> Unit with { Mut }
 fn collectUnknownKeysFromErrs m errs i n out =
   if i < 0 || i >= n || i >= @array.len errs then ()
   else
     let (p, msg) = decodeErrorParts (@array.at errs i)
     let k = extractUnknownFieldKey m p msg
-    let _ = if k != "" then @mutableArray.push out k else ()
+    let _ = if k != "" then @mutableSet.add out k else ()
     collectUnknownKeysFromErrs m errs (i + 1) n out
 
-fn removeKeysLoop : Map String @json.JsonValue -> Array String -> Int -> Int -> Map String @json.JsonValue
-fn removeKeysLoop m ks i n =
-  if i < 0 || i >= n || i >= @array.len ks then m
-  else removeKeysLoop (@map.remove m (@array.at ks i)) ks (i + 1) n
-
-fn collectAllowUnknownLoop :
-  Schema a -> Map String @json.JsonValue -> Int -> Int -> Result a (Array DecodeError)
-fn collectAllowUnknownLoop inner m limit remaining =
-  match decodeAll inner (@json.JObject m) 100 with
-    | Ok v -> Ok v
-    | Err errs ->
-      let badKeys = @mut.withLocalMut (\() ->
-        let out = @mutableArray.new ()
-        let _ = collectUnknownKeysFromErrs m errs 0 (@array.len errs) out
-        @mutableArray.toArray out)
-      if @array.len badKeys > 0 && remaining > 0 then
-        let nextMap = removeKeysLoop m badKeys 0 (@array.len badKeys)
-        collectAllowUnknownLoop inner nextMap limit (remaining - 1)
+fn partitionKnownExtra :
+  Map String @json.JsonValue -> Map String @json.JsonValue -> Array String -> Int -> Int ->
+  MutableMap String @json.JsonValue -> MutableArray String -> Unit with { Mut }
+fn partitionKnownExtra m knownProps ks i n baseObj extraKeys =
+  if i < 0 || i >= n || i >= @array.len ks then ()
+  else
+    let k = @array.at ks i
+    let _ =
+      if @map.has knownProps k then
+        @mutableMap.set baseObj k (@map.getOr m k @json.JNull)
       else
-        Err (clampTakeErrors errs limit)
+        @mutableArray.push extraKeys k
+    partitionKnownExtra m knownProps ks (i + 1) n baseObj extraKeys
+
+fn buildProbeBatch :
+  Map String @json.JsonValue -> Array String -> Int -> Int -> MutableMap String @json.JsonValue -> Unit with { Mut }
+fn buildProbeBatch m extraKeys i endIdx probe =
+  if i < 0 || i >= endIdx || i >= @array.len extraKeys then ()
+  else
+    let k = @array.at extraKeys i
+    let _ = @mutableMap.set probe k (@map.getOr m k @json.JNull)
+    buildProbeBatch m extraKeys (i + 1) endIdx probe
+
+fn keepNonUnknownBatch :
+  Map String @json.JsonValue -> Array String -> Int -> Int -> MutableSet String ->
+  MutableMap String @json.JsonValue -> Unit with { Mut }
+fn keepNonUnknownBatch m extraKeys i endIdx unknownSet kept =
+  if i < 0 || i >= endIdx || i >= @array.len extraKeys then ()
+  else
+    let k = @array.at extraKeys i
+    let _ =
+      if @mutableSet.has unknownSet k then ()
+      else @mutableMap.set kept k (@map.getOr m k @json.JNull)
+    keepNonUnknownBatch m extraKeys (i + 1) endIdx unknownSet kept
+
+fn filterExtraKeysBatched :
+  Schema a -> Map String @json.JsonValue -> Array String -> Int -> Int ->
+  MutableMap String @json.JsonValue -> Unit with { Mut }
+fn filterExtraKeysBatched inner m extraKeys start total kept =
+  if start >= total then ()
+  else
+    let endIdx = if total - start > 64 then start + 64 else total
+    let probe = @mutableMap.new ()
+    let _ = buildProbeBatch m extraKeys start endIdx probe
+    let probeMap = @mutableMap.toMap probe
+    let _ =
+      match decodeAll inner (@json.JObject probeMap) 100 with
+        | Ok _ -> keepNonUnknownBatch m extraKeys start endIdx (@mutableSet.new ()) kept
+        | Err errs ->
+          let unknownSet = @mutableSet.new ()
+          let _ = collectUnknownKeysFromErrs probeMap errs 0 (@array.len errs) unknownSet
+          keepNonUnknownBatch m extraKeys start endIdx unknownSet kept
+    filterExtraKeysBatched inner m extraKeys endIdx total kept
+
+fn stripUnknownFieldsObj :
+  Schema a -> Map String @json.JsonValue -> Map String @json.JsonValue -> Bool -> Map String @json.JsonValue
+fn stripUnknownFieldsObj inner m knownProps hasProps =
+  if not hasProps then m
+  else
+    @mut.withLocalMut (\() ->
+      let ks = @map.keys m
+      let kept = @mutableMap.new ()
+      let extraKeys = @mutableArray.new ()
+      let _ = partitionKnownExtra m knownProps ks 0 (@array.len ks) kept extraKeys
+      let extras = @mutableArray.toArray extraKeys
+      let _ = filterExtraKeysBatched inner m extras 0 (@array.len extras) kept
+      @mutableMap.toMap kept)
 
 fn setAdditionalPropsSchema : @json.JsonValue -> Bool -> @json.JsonValue
 fn setAdditionalPropsSchema js allow =
@@ -535,19 +571,27 @@ fn setAdditionalPropsSchema js allow =
 
 pub fn allowUnknownFields : Schema a -> Schema a
 pub fn allowUnknownFields inner =
-  let dec = inner.decodeJson
-  Schema {
-    decodeJson = \j ->
-      let m = expectObject j
-      decodeAllowUnknownLoop dec m (@map.len m),
-    encodeJson = inner.encodeJson,
-    jsonSchema = setAdditionalPropsSchema inner.jsonSchema true,
-    collect = \j limit ->
-      (
+  if jsonSchemaAllowsUnknown inner.jsonSchema then inner
+  else
+    let (hasProps, knownProps) =
+      match jsonSchemaObjProps inner.jsonSchema with
+        | Some props -> (true, props)
+        | None -> (false, @map.empty ())
+    let dec = inner.decodeJson
+    Schema {
+      decodeJson = \j ->
         let m = expectObject j
-        collectAllowUnknownLoop inner m limit (@map.len m)
-      ) |> catch | DecodeError { path, message } -> Err [DecodeError { path = path, message = message }]
-  }
+        let filtered = stripUnknownFieldsObj inner m knownProps hasProps
+        dec (@json.JObject filtered),
+      encodeJson = inner.encodeJson,
+      jsonSchema = setAdditionalPropsSchema inner.jsonSchema true,
+      collect = \j limit ->
+        (
+          let m = expectObject j
+          let filtered = stripUnknownFieldsObj inner m knownProps hasProps
+          decodeAll inner (@json.JObject filtered) limit
+        ) |> catch | DecodeError { path, message } -> Err [DecodeError { path = path, message = message }]
+    }
 
 -- ---- 3. rejectUnknownFields ----
 

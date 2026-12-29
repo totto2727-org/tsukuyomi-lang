@@ -22,6 +22,7 @@ type GlobPlan =
 
 record CompiledPlan {
   tokCount : Int,
+  workWeight : Int,
   plan : GlobPlan
 }
 
@@ -30,6 +31,17 @@ pub record CompiledGlob {
   alternatives : Array (Array GlobToken),
   plans : Array CompiledPlan
 }
+
+type MatchOutcome =
+  | MatchYes
+  | MatchNo
+  | MatchBudgetExceeded
+
+fn maxPatternBytes : Unit -> Int
+fn maxPatternBytes () = 4096
+
+fn maxClassRanges : Unit -> Int
+fn maxClassRanges () = 256
 
 pub fn raw : CompiledGlob -> String
 pub fn raw g = g.raw
@@ -155,10 +167,17 @@ fn pushExpandedBranch prefix branch suffixExps j m out =
         kind = BraceExpansionLimit (maxBraceExpansions ()),
         message = "glob brace expansion exceeded limit of 256"
       })
-    else (
-      let _ = @mutableArray.push out (prefix ++ branch ++ @array.at suffixExps j)
-      pushExpandedBranch prefix branch suffixExps (j + 1) m out
-    )
+    else
+      let expanded = prefix ++ branch ++ @array.at suffixExps j
+      if @str.len expanded > maxPatternBytes () then
+        raise (GlobError {
+          kind = BraceExpansionLimit (maxPatternBytes ()),
+          message = "glob pattern exceeds 4096 bytes"
+        })
+      else (
+        let _ = @mutableArray.push out expanded
+        pushExpandedBranch prefix branch suffixExps (j + 1) m out
+      )
 
 fn expandBranchesLoop : Int -> String -> Array String -> Int -> Int -> Array String -> MutableArray String -> Unit ! [GlobError] with { Mut }
 fn expandBranchesLoop depth prefix branches i n suffixExps out =
@@ -222,6 +241,11 @@ fn parseCharClassLoop s i n openPos neg ranges =
     })
   else if @str.byteAtOr s i (-1) == 93 && @mutableArray.len ranges > 0 then
     (i + 1, TokClass neg (@mutableArray.toArray ranges))
+  else if @mutableArray.len ranges >= maxClassRanges () then
+    raise (GlobError {
+      kind = BraceExpansionLimit (maxClassRanges ()),
+      message = "glob character class exceeded limit of 256 ranges"
+    })
   else
     let (lo, nextI) = parseClassByte s i n
     if nextI + 1 < n && @str.byteAtOr s nextI (-1) == 45 && @str.byteAtOr s (nextI + 1) (-1) != 93 then
@@ -351,9 +375,20 @@ fn isGlobStarOrSlash tok =
     | TokGlobStarSlash -> true
     | _ -> false
 
+fn tokWorkWeight : Array GlobToken -> Int -> Int -> Int -> Int
+fn tokWorkWeight toks i n acc =
+  if i < 0 || i >= n || i >= @array.len toks then acc
+  else
+    let w =
+      match @array.at toks i with
+        | TokClass _ ranges -> 1 + @array.len ranges
+        | _ -> 1
+    tokWorkWeight toks (i + 1) n (acc + w)
+
 fn buildPlanForToks : Array GlobToken -> CompiledPlan with { Mut }
 fn buildPlanForToks toks =
   let pLen = @array.len toks
+  let workWeight = tokWorkWeight toks 0 pLen 0
   let preLen = leadingLitEnd toks 0 pLen
   let prefix = litRangeToStr toks 0 preLen
   let plan =
@@ -374,7 +409,7 @@ fn buildPlanForToks toks =
         PlanGlobStar prefix suffix
       else
         PlanGeneral prefix suffix (@array.sliceClamped toks preLen sufStart)
-  CompiledPlan { tokCount = pLen, plan = plan }
+  CompiledPlan { tokCount = pLen, workWeight = workWeight, plan = plan }
 
 fn buildPlansLoop : Array (Array GlobToken) -> Int -> Int -> MutableArray CompiledPlan -> Array CompiledPlan with { Mut }
 fn buildPlansLoop alts i n out =
@@ -397,6 +432,11 @@ pub fn compile pattern =
     raise (GlobError {
       kind = EmptyPattern,
       message = "glob pattern must not be empty"
+    })
+  else if @str.len pattern > maxPatternBytes () then
+    raise (GlobError {
+      kind = BraceExpansionLimit (maxPatternBytes ()),
+      message = "glob pattern exceeds 4096 bytes"
     })
   else
     let (alts, plans) =
@@ -582,27 +622,61 @@ fn matchPlan plan text tLen =
         && (pLen == 0 || matchStrBytesFwd text 0 pre 0 pLen)
         && matchTokensDpSlice mid mLen text pLen (midEnd - pLen)
 
-fn matchCompiledPlan : CompiledPlan -> String -> Int -> Bool
-fn matchCompiledPlan cp text tLen =
-  let pLen = cp.tokCount
-  if tLen < 0 || pLen >= 4194304 || tLen >= 4194304 || (pLen + 1) * (tLen + 1) > 4194304 then false
-  else matchPlan cp.plan text tLen
+fn matchCompiledPlanBudgeted : CompiledPlan -> String -> Int -> Int -> (MatchOutcome, Int)
+fn matchCompiledPlanBudgeted cp text tLen remBudget =
+  let w = cp.workWeight
+  if tLen < 0 || w >= 4194304 || tLen >= 4194304 then
+    (MatchBudgetExceeded, 0)
+  else
+    let cost = (w + 1) * (tLen + 1)
+    if cost > remBudget then
+      (MatchBudgetExceeded, 0)
+    else if matchPlan cp.plan text tLen then
+      (MatchYes, remBudget - cost)
+    else
+      (MatchNo, remBudget - cost)
 
-fn matchesAnyPlan : Array CompiledPlan -> String -> Int -> Int -> Int -> Bool
-fn matchesAnyPlan plans text tLen i n =
-  if i < 0 || i >= n || i >= @array.len plans then false
-  else if matchCompiledPlan (@array.at plans i) text tLen then true
-  else matchesAnyPlan plans text tLen (i + 1) n
+fn matchesAnyPlanOutcome : Array CompiledPlan -> String -> Int -> Int -> Int -> Int -> Bool -> MatchOutcome
+fn matchesAnyPlanOutcome plans text tLen i n remBudget sawExceeded =
+  if i < 0 || i >= n || i >= @array.len plans then
+    if sawExceeded then MatchBudgetExceeded else MatchNo
+  else
+    let (res, nextBudget) = matchCompiledPlanBudgeted (@array.at plans i) text tLen remBudget
+    match res with
+      | MatchYes -> MatchYes
+      | MatchBudgetExceeded -> MatchBudgetExceeded
+      | MatchNo -> matchesAnyPlanOutcome plans text tLen (i + 1) n nextBudget sawExceeded
 
-fn matchesPrefix : CompiledGlob -> String -> Int -> Bool
-fn matchesPrefix compiled text endLen =
+fn matchesPrefixOutcome : CompiledGlob -> String -> Int -> MatchOutcome
+fn matchesPrefixOutcome compiled text endLen =
   let plans = compiled.plans
   if endLen <= 0 then
-    matchesAnyPlan plans text 0 0 (@array.len plans)
+    matchesAnyPlanOutcome plans text 0 0 (@array.len plans) 4194304 false
   else
     let textLen = @str.len text
     let clampedEnd = if endLen > textLen then textLen else endLen
-    matchesAnyPlan plans text clampedEnd 0 (@array.len plans)
+    matchesAnyPlanOutcome plans text clampedEnd 0 (@array.len plans) 4194304 false
+
+fn matchesOutcome : CompiledGlob -> String -> MatchOutcome
+fn matchesOutcome compiled text =
+  matchesPrefixOutcome compiled text (@str.len text)
+
+pub fn tryMatches : CompiledGlob -> String -> Result Bool GlobError
+pub fn tryMatches compiled text =
+  match matchesOutcome compiled text with
+    | MatchYes -> Ok true
+    | MatchNo -> Ok false
+    | MatchBudgetExceeded ->
+      Err (GlobError {
+        kind = BraceExpansionLimit 4194304,
+        message = "glob match work budget exceeded"
+      })
+
+fn matchesPrefix : CompiledGlob -> String -> Int -> Bool
+fn matchesPrefix compiled text endLen =
+  match matchesPrefixOutcome compiled text endLen with
+    | MatchYes -> true
+    | _ -> false
 
 pub fn matches : CompiledGlob -> String -> Bool
 pub fn matches compiled text =

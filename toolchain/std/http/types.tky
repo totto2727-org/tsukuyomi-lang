@@ -495,42 +495,84 @@ fn findSubstrFrom s needle pos n =
   else if @str.sliceClamped s pos (pos + nl) == needle then pos
   else findSubstrFrom s needle (pos + 1) n
 
+fn isSingletonHeader : String -> Bool
+fn isSingletonHeader name =
+  name == "host" || name == "content-length" || name == "authorization"
+    || name == "content-type" || name == "transfer-encoding" || name == "cookie"
+    || name == "origin" || name == "sec-websocket-key" || name == "sec-websocket-version"
+
+fn hasObsFoldOrBadCrLoop : String -> Int -> Int -> Bool -> Bool
+fn hasObsFoldOrBadCrLoop s i n isLfMode =
+  if i >= n then false
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 13 then
+      if isLfMode || i + 1 >= n || @str.byteAtOr s (i + 1) (-1) != 10 then true
+      else hasObsFoldOrBadCrLoop s (i + 2) n isLfMode
+    else if b == 10 then
+      if not isLfMode then true
+      else hasObsFoldOrBadCrLoop s (i + 1) n isLfMode
+    else
+      hasObsFoldOrBadCrLoop s (i + 1) n isLfMode
+
 fn parseHeaderLines : Array String -> Int -> Int -> MutableMap String String -> Result (Map String String) HttpServerError with { Mut }
 fn parseHeaderLines lines i n out =
   if i < 0 || i >= n || i >= @array.len lines then
     Ok (@mutableMap.toMap out)
   else
-    let line = @array.at lines i
+    let rawLine = @array.at lines i
+    let line =
+      let ln = @str.len rawLine
+      if ln > 0 && @str.byteAtOr rawLine (ln - 1) (-1) == 13 then
+        @str.sliceClamped rawLine 0 (ln - 1)
+      else rawLine
     if @str.len line == 0 then
       parseHeaderLines lines (i + 1) n out
     else
-      let colon = findByteInStr line 58 0 (@str.len line)
-      if colon <= 0 then
-        Err (makeError WireParseError ("malformed HTTP header line: " ++ line))
+      let firstB = @str.byteAtOr line 0 (-1)
+      if firstB == 32 || firstB == 9 then
+        Err (makeError WireParseError "obs-fold continuation header is rejected")
       else
-        let name = asciiLower (@str.trim (@str.sliceClamped line 0 colon))
-        let val = @str.trim (@str.sliceClamped line (colon + 1) (@str.len line))
-        if @str.len name == 0 then
-          Err (makeError WireParseError "empty HTTP header name")
+        let colon = findByteInStr line 58 0 (@str.len line)
+        if colon <= 0 then
+          Err (makeError WireParseError ("malformed HTTP header line: " ++ line))
         else
-          let _ = @mutableMap.set out name val
-          parseHeaderLines lines (i + 1) n out
+          let rawName = @str.sliceClamped line 0 colon
+          if ckHasInvalidNameByte rawName 0 (@str.len rawName) then
+            Err (makeError WireParseError ("invalid HTTP header name: " ++ rawName))
+          else
+            let name = asciiLower rawName
+            let val = @str.trim (@str.sliceClamped line (colon + 1) (@str.len line))
+            if hasCrLfOrNull val then
+              Err (makeError WireParseError "invalid control byte in HTTP header value")
+            else
+              match @mutableMap.getOpt out name with
+                | None ->
+                  let _ = @mutableMap.set out name val
+                  parseHeaderLines lines (i + 1) n out
+                | Some existing ->
+                  if isSingletonHeader name then
+                    Err (makeError WireParseError ("duplicate singleton HTTP header: " ++ name))
+                  else
+                    let _ = @mutableMap.set out name (existing ++ ", " ++ val)
+                    parseHeaderLines lines (i + 1) n out
 
 pub fn parseHttp1Request : String -> Result Request HttpServerError
 pub fn parseHttp1Request raw =
   let n = @str.len raw
   let sepCrlf = findSubstrFrom raw "\r\n\r\n" 0 n
-  let (headPart, bodyPart) =
-    if sepCrlf >= 0 then
-      (@str.sliceClamped raw 0 sepCrlf, @str.sliceClamped raw (sepCrlf + 4) n)
+  let sepLf = findSubstrFrom raw "\n\n" 0 n
+  let (headPart, bodyPart, isLfMode) =
+    if sepCrlf >= 0 && (sepLf < 0 || sepCrlf < sepLf) then
+      (@str.sliceClamped raw 0 sepCrlf, @str.sliceClamped raw (sepCrlf + 4) n, false)
+    else if sepLf >= 0 then
+      (@str.sliceClamped raw 0 sepLf, @str.sliceClamped raw (sepLf + 2) n, true)
     else
-      let sepLf = findSubstrFrom raw "\n\n" 0 n
-      if sepLf >= 0 then
-        (@str.sliceClamped raw 0 sepLf, @str.sliceClamped raw (sepLf + 2) n)
-      else
-        ("", "")
+      ("", "", false)
   if @str.len headPart == 0 then
     Err (makeError WireParseError "missing HTTP header terminator")
+  else if hasObsFoldOrBadCrLoop headPart 0 (@str.len headPart) isLfMode then
+    Err (makeError WireParseError "mixed or bare line endings in HTTP request headers")
   else
     let rawLines = @str.split headPart "\n"
     if @array.len rawLines == 0 then
@@ -552,20 +594,11 @@ pub fn parseHttp1Request raw =
             | Ok method ->
               let hdrsRes =
                 @mut.withLocalMut (\() ->
-                  let headerLines = trimLinesCrlf rawLines 1 (@array.len rawLines) (@mutableArray.new ())
-                  parseHeaderLines headerLines 0 (@array.len headerLines) (@mutableMap.new ()))
+                  parseHeaderLines rawLines 1 (@array.len rawLines) (@mutableMap.new ()))
               match hdrsRes with
                 | Err err -> Err err
                 | Ok hdrs ->
                   Ok (makeRequest method rawTarget hdrs bodyPart)
-
-fn trimLinesCrlf : Array String -> Int -> Int -> MutableArray String -> Array String with { Mut }
-fn trimLinesCrlf lines i n out =
-  if i < 0 || i >= n || i >= @array.len lines then @mutableArray.toArray out
-  else
-    let trimmed = @str.trim (@array.at lines i)
-    let _ = if @str.len trimmed > 0 then @mutableArray.push out trimmed else ()
-    trimLinesCrlf lines (i + 1) n out
 
 fn safeWireHeaders : Map String String -> Map String String
 fn safeWireHeaders headers =

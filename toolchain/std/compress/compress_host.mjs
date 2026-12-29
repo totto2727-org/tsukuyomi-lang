@@ -80,13 +80,32 @@ export function createJsHost(host) {
       return statusResult(7, null);
     }
     const zlib = process.getBuiltinModule("zlib");
+    const opts = { maxOutputLength: Math.max(1, maxBytes) };
     try {
+      if (meta.format === "gzip") {
+        if (!meta.decompress) return statusResult(0, new Uint8Array(zlib.gzipSync(input)));
+        const out = zlib.gunzipSync(input, opts);
+        if (out.byteLength > maxBytes) return statusResult(6, null);
+        return statusResult(0, new Uint8Array(out));
+      }
+      if (meta.format === "deflate") {
+        if (!meta.decompress) return statusResult(0, new Uint8Array(zlib.deflateSync(input)));
+        const out = zlib.inflateSync(input, opts);
+        if (out.byteLength > maxBytes) return statusResult(6, null);
+        return statusResult(0, new Uint8Array(out));
+      }
+      if (meta.format === "deflate-raw") {
+        if (!meta.decompress) return statusResult(0, new Uint8Array(zlib.deflateRawSync(input)));
+        const out = zlib.inflateRawSync(input, opts);
+        if (out.byteLength > maxBytes) return statusResult(6, null);
+        return statusResult(0, new Uint8Array(out));
+      }
       if (meta.format === "brotli") {
         if (typeof zlib.brotliCompressSync !== "function" || typeof zlib.brotliDecompressSync !== "function") {
           return statusResult(7, null);
         }
         if (!meta.decompress) return statusResult(0, new Uint8Array(zlib.brotliCompressSync(input)));
-        const out = zlib.brotliDecompressSync(input, { maxOutputLength: Math.max(1, maxBytes) });
+        const out = zlib.brotliDecompressSync(input, opts);
         if (out.byteLength > maxBytes) return statusResult(6, null);
         return statusResult(0, new Uint8Array(out));
       }
@@ -95,12 +114,12 @@ export function createJsHost(host) {
           return statusResult(7, null);
         }
         if (!meta.decompress) {
-          const opts = zlib.constants?.ZSTD_c_checksumFlag !== undefined
+          const zopts = zlib.constants?.ZSTD_c_checksumFlag !== undefined
             ? { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } }
             : undefined;
-          return statusResult(0, new Uint8Array(zlib.zstdCompressSync(input, opts)));
+          return statusResult(0, new Uint8Array(zlib.zstdCompressSync(input, zopts)));
         }
-        const out = zlib.zstdDecompressSync(input, { maxOutputLength: Math.max(1, maxBytes) });
+        const out = zlib.zstdDecompressSync(input, opts);
         if (out.byteLength > maxBytes) return statusResult(6, null);
         return statusResult(0, new Uint8Array(out));
       }
@@ -123,6 +142,9 @@ export function createJsHost(host) {
       if (custom instanceof Uint8Array) return custom;
       return statusResult(9, null);
     }
+    if (host.isNode && typeof process !== "undefined" && process.versions?.node && typeof process.getBuiltinModule === "function") {
+      return nodeFallback(meta, input, maxBytes);
+    }
     const StreamCtor = meta.decompress ? globalThis.DecompressionStream : globalThis.CompressionStream;
     let stream;
     if (typeof StreamCtor === "function") {
@@ -139,10 +161,15 @@ export function createJsHost(host) {
     const reader = stream.readable.getReader();
     let limitExceeded = false;
     let writeErr = null;
+    const writeSliceBytes = 4096;
     const writeDone = (async () => {
       try {
-        if (input.byteLength > 0) await writer.write(input);
-        await writer.close();
+        for (let off = 0; off < input.byteLength; off += writeSliceBytes) {
+          if (limitExceeded) return;
+          const end = Math.min(input.byteLength, off + writeSliceBytes);
+          await writer.write(input.subarray(off, end));
+        }
+        if (!limitExceeded) await writer.close();
       } catch (err) {
         if (!limitExceeded) writeErr = err;
       }
@@ -157,8 +184,8 @@ export function createJsHost(host) {
         total += chunk.byteLength;
         if (meta.decompress && total > maxBytes) {
           limitExceeded = true;
-          await reader.cancel("decompression output limit exceeded").catch(() => {});
-          await writeDone;
+          writer.abort("decompression output limit exceeded").catch(() => {});
+          reader.cancel("decompression output limit exceeded").catch(() => {});
           return statusResult(6, null);
         }
         chunks.push(chunk);
@@ -167,8 +194,8 @@ export function createJsHost(host) {
       if (writeErr) return statusResult(mapErrStatus(meta.format, writeErr), null);
       return statusResult(0, concatChunks(chunks, total));
     } catch (err) {
-      await writeDone;
       if (limitExceeded) return statusResult(6, null);
+      await writeDone;
       return statusResult(mapErrStatus(meta.format, err), null);
     }
   }

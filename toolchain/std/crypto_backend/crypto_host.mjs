@@ -59,6 +59,7 @@ export function createJsHost(host) {
         }
       }
       case 12n: {
+        if (a.length !== 32 || n < 0n || n > 0xffffffffn) return [];
         const iv = Buffer.alloc(16);
         iv.writeUInt32LE(Number(n));
         const cipher = crypto.createCipheriv("chacha20", a, iv);

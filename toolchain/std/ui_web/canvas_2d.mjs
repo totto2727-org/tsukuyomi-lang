@@ -38,6 +38,134 @@ const HTML_TAGS = new Map([
   ["image", "img"],
 ]);
 
+const SAFE_HTML_TAGS = new Set([
+  "div", "span", "button", "input", "select", "dialog", "menu", "img", "canvas",
+  "section", "article", "aside", "main", "nav", "header", "footer",
+  "h1", "h2", "h3", "h4", "h5", "h6",
+  "p", "a", "ul", "ol", "li", "label", "option", "textarea",
+  "table", "thead", "tbody", "tr", "th", "td",
+  "strong", "em", "pre", "code", "form",
+]);
+
+const SAFE_SVG_TAGS = new Set([
+  "svg", "text", "path", "circle", "ellipse", "rect", "line", "polyline",
+  "polygon", "g", "defs", "linearGradient", "radialGradient", "stop",
+  "tspan", "clipPath", "use",
+]);
+
+const URL_BEARING_ATTRS = new Set([
+  "href", "src", "action", "formaction", "srcset", "data",
+  "poster", "cite", "background", "ping", "xlink:href",
+]);
+
+function hasCtrlByte(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
+function compactLowerStr(s) {
+  let out = "";
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code <= 32 || code === 127) continue;
+    out += s[i].toLowerCase();
+  }
+  return out;
+}
+
+function isSafeHtmlUrlValue(raw, allowMailto) {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed || hasCtrlByte(trimmed)) return false;
+  if (trimmed.startsWith("//") || trimmed.startsWith("\\\\") || trimmed.startsWith("/\\") || trimmed.startsWith("\\/")) {
+    return false;
+  }
+  const compact = compactLowerStr(trimmed);
+  if (
+    compact.startsWith("javascript:") ||
+    compact.startsWith("vbscript:") ||
+    compact.startsWith("data:") ||
+    compact.startsWith("file:") ||
+    compact.startsWith("blob:")
+  ) {
+    return false;
+  }
+  if (compact.startsWith("http://") || compact.startsWith("https://")) return true;
+  if (allowMailto && compact.startsWith("mailto:")) return true;
+  if (allowMailto && trimmed.startsWith("#")) return true;
+  if (
+    trimmed.startsWith("/") &&
+    !trimmed.startsWith("//") &&
+    !trimmed.startsWith("/\\") &&
+    !compact.startsWith("//") &&
+    !compact.startsWith("/\\")
+  ) {
+    return true;
+  }
+  return trimmed.startsWith("./") || trimmed.startsWith("../");
+}
+
+function hasDangerousSvgToken(compact) {
+  return (
+    compact.includes("javascript:") ||
+    compact.includes("vbscript:") ||
+    compact.includes("data:") ||
+    compact.includes("expression(") ||
+    compact.includes("@import")
+  );
+}
+
+function isSafeLocalSvgRef(raw) {
+  return /^#[A-Za-z_][A-Za-z0-9_.:-]*$/.test(raw);
+}
+
+function isSafeDomAttrName(name) {
+  if (typeof name !== "string" || !/^[A-Za-z][A-Za-z0-9_-]*$/.test(name)) return false;
+  const lower = name.toLowerCase();
+  if (lower.startsWith("on") || lower === "style" || lower === "srcdoc") return false;
+  return true;
+}
+
+function isSafeDomAttrValue(el, name, val) {
+  if (typeof val !== "string") return false;
+  const lower = name.toLowerCase();
+  const isSvg = el?.namespaceURI === SVG_NS;
+  if (isSvg) {
+    if (hasCtrlByte(val)) return false;
+    if (lower !== "aria-label" && val.includes("\\")) return false;
+    const compact = compactLowerStr(val);
+    if (hasDangerousSvgToken(compact)) return false;
+    if (lower === "href" || lower === "xlink:href") return isSafeLocalSvgRef(val.trim());
+    if (lower === "xmlns") return val === SVG_NS;
+    if (compact.includes("url(")) {
+      const re = /url\(([^)]*)\)/gi;
+      let match;
+      let found = false;
+      while ((match = re.exec(val)) !== null) {
+        found = true;
+        const inner = match[1].trim().replace(/^(['"])(.*)\1$/, "$2").trim();
+        if (hasDangerousSvgToken(compactLowerStr(inner)) || !isSafeLocalSvgRef(inner)) return false;
+      }
+      if (!found) return false;
+    }
+    return true;
+  }
+  if (!URL_BEARING_ATTRS.has(lower)) return true;
+  if (lower === "href") return isSafeHtmlUrlValue(val, true);
+  if (lower === "srcset") {
+    const parts = val.split(",").map((p) => p.trim()).filter(Boolean);
+    return parts.length > 0 && parts.every((p) => isSafeHtmlUrlValue(p.split(/\s+/)[0] ?? "", false));
+  }
+  if (lower === "ping") {
+    const parts = val.split(/\s+/).filter(Boolean);
+    return parts.length > 0 && parts.every((p) => isSafeHtmlUrlValue(p, false));
+  }
+  return isSafeHtmlUrlValue(val, false);
+}
+
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 
 export function hexToBytes(hex) {
@@ -371,11 +499,11 @@ export function applyDomOpBatch(doc, root, nodes, ops, strings, options = {}) {
 
     if (op === 10) continue; // OpBatchCommit
     if (op === 0) {
-      // arg1 === 1 signals SVG namespace (createElementNS); arg2 holds namespace URI string index.
+      // arg1 === 1 signals SVG namespace (createElementNS).
       const el =
         a === 1
-          ? doc.createElementNS(strings[b] || SVG_NS, text || "g")
-          : doc.createElement(HTML_TAGS.get(text) || text || "div");
+          ? doc.createElementNS(SVG_NS, SAFE_SVG_TAGS.has(text) ? text : "g")
+          : doc.createElement(HTML_TAGS.get(text) ?? (SAFE_HTML_TAGS.has(text) ? text : "div"));
       if (a !== 1 && (text === "checkbox" || text === "switch")) el.type = "checkbox";
       nodes.set(id, el);
       continue;
@@ -394,6 +522,7 @@ export function applyDomOpBatch(doc, root, nodes, ops, strings, options = {}) {
       case 4: el.textContent = text; break;
       case 5: {
         const val = strings[a] ?? "";
+        if (!isSafeDomAttrName(text) || !isSafeDomAttrValue(el, text, val)) break;
         if (text === "value" && "value" in el) {
           if (el.value !== val) el.value = val;
         } else {

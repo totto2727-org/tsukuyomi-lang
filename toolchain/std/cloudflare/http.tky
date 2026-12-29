@@ -27,15 +27,18 @@ fn extractUrlPathLoop s i n =
 
 fn extractSchemeEnd : String -> Int
 fn extractSchemeEnd url =
-  if @str.startsWith url "https://" then 8
-  else if @str.startsWith url "http://" then 7
+  let head = toLowerAsciiStr (@str.sliceClamped url 0 8)
+  if @str.startsWith head "https://" then 8
+  else if @str.startsWith head "http://" then 7
   else 0
 
 fn findSlashFrom : String -> Int -> Int -> Int
 fn findSlashFrom s i n =
   if i >= n then n
-  else if @str.byteAtOr s i (-1) == 47 then i
-  else findSlashFrom s (i + 1) n
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 47 || b == 63 || b == 35 then i
+    else findSlashFrom s (i + 1) n
 
 fn urlToPath : String -> String
 fn urlToPath url =
@@ -156,17 +159,43 @@ fn safeHeaderBytes value i =
     let c = @str.byteAtOr value i 0
     c != 0 && c != 10 && c != 13 && safeHeaderBytes value (i + 1)
 
-fn safeResponseHeaders : Map String String -> Array String -> Int -> Bool
-fn safeResponseHeaders headers keys i =
-  if i < 0 || i >= @array.len keys then true
+fn isTokenHeaderByte : Int -> Bool
+fn isTokenHeaderByte b =
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+    || b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42
+    || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+
+fn isValidHeaderNameLoop : String -> Int -> Int -> Bool
+fn isValidHeaderNameLoop name i n =
+  if i >= n then n > 0
+  else if isTokenHeaderByte (@str.byteAtOr name i (-1)) then
+    isValidHeaderNameLoop name (i + 1) n
+  else false
+
+fn isValidHeaderName : String -> Bool
+fn isValidHeaderName name =
+  let n = @str.len name
+  n > 0 && isValidHeaderNameLoop name 0 n
+
+fn filterSafeResponseHeaders : Map String String -> Array String -> Int -> Int -> Map String String -> Map String String
+fn filterSafeResponseHeaders src ks i n acc =
+  if i < 0 || i >= n || i >= @array.len ks then acc
   else
-    let key = @array.at keys i
-    safeHeaderText key && safeHeaderText (@map.getOr headers key "") && safeResponseHeaders headers keys (i + 1)
+    let k = @array.at ks i
+    let v = @map.getOr src k ""
+    let lk = toLowerAsciiStr k
+    let nextAcc =
+      if lk != "content-type" && isValidHeaderName k && safeHeaderText v then
+        @map.set acc lk v
+      else
+        acc
+    filterSafeResponseHeaders src ks (i + 1) n nextAcc
 
 pub fn htmlResponse : Int -> String -> Map String String -> Response
 pub fn htmlResponse status html extraHeaders =
-  let checked = if safeResponseHeaders extraHeaders (@map.keys extraHeaders) 0 then extraHeaders else @map.empty ()
-  let base = @map.set checked "content-type" "text/html; charset=utf-8"
+  let ks = @map.keys extraHeaders
+  let filtered = filterSafeResponseHeaders extraHeaders ks 0 (@array.len ks) (@map.empty ())
+  let base = @map.set filtered "content-type" "text/html; charset=utf-8"
   Response {
     status = status,
     headers = base,
@@ -181,9 +210,40 @@ pub fn redirectResponse status location =
     body = ""
   }
 
+fn isSensitiveCfErrorKind : CfErrorKind -> Bool
+fn isSensitiveCfErrorKind kind =
+  match kind with
+    | MissingSecret -> true
+    | InvalidConfig -> true
+    | _ -> false
+
+fn isAuthUnauthorizedKind : CfErrorKind -> Bool
+fn isAuthUnauthorizedKind kind =
+  match kind with
+    | AuthUnauthorized -> true
+    | _ -> false
+
 pub fn errorResponse : CfError -> Response
 pub fn errorResponse cfErr =
-  let payload = errorToPayload cfErr
+  let raw = errorToPayload cfErr
+  let isSensitiveInternal = raw.status >= 500 || isSensitiveCfErrorKind raw.kind
+  let payload =
+    if isSensitiveInternal then
+      CfErrorPayload {
+        kind = raw.kind,
+        code = raw.code,
+        binding = "",
+        message = "internal server error",
+        status = raw.status
+      }
+    else
+      CfErrorPayload {
+        kind = raw.kind,
+        code = raw.code,
+        binding = if isAuthUnauthorizedKind raw.kind then "" else raw.binding,
+        message = raw.message,
+        status = raw.status
+      }
   jsonResponse payload.status (@schema.encodeString CfErrorPayload.schema payload)
 
 -- ---- Static immutable route table (shared across all requests; contains zero env/secrets) ----
@@ -228,21 +288,9 @@ pub fn routerMatch router req =
 
 -- ---- Cross-cutting HttpMiddleware composition ----
 
-fn constantTimeEqLoop : String -> String -> Int -> Int -> Int -> Bool
-fn constantTimeEqLoop a b i n diff =
-  if i >= n then diff == 0
-  else
-    let ba = @str.byteAtOr a i (-1)
-    let bb = @str.byteAtOr b i (-1)
-    let nextDiff = if ba == bb then diff else diff + 1
-    constantTimeEqLoop a b (i + 1) n nextDiff
-
 fn constantTimeEq : String -> String -> Bool
 fn constantTimeEq a b =
-  let na = @str.len a
-  let nb = @str.len b
-  -- Compare a fixed bearer-token window and reject longer credentials.
-  constantTimeEqLoop a b 0 8192 (if na == nb && na <= 8192 then 0 else 1)
+  @str.len a <= 8192 && @str.len b <= 8192 && @crypto.timingSafeEqualStrings a b
 
 fn containsStringLoop : Array String -> Int -> Int -> String -> Bool
 fn containsStringLoop xs i n target =
@@ -256,18 +304,19 @@ pub fn authGuard secretKey req =
   let bearerHeader = headerGet req "authorization"
   match bearerHeader with
     | None ->
-      raise (makeError AuthUnauthorized secretKey "missing Authorization bearer header")
+      raise (makeError AuthUnauthorized "" "missing Authorization bearer header")
     | Some raw ->
       if @str.startsWith raw "Bearer " then
         let token = @str.sliceClamped raw 7 (@str.len raw)
         if constantTimeEq token expected then ()
-        else raise (makeError AuthUnauthorized secretKey "invalid bearer token")
+        else raise (makeError AuthUnauthorized "" "invalid bearer token")
       else
-        raise (makeError AuthUnauthorized secretKey "Authorization header must use Bearer scheme")
+        raise (makeError AuthUnauthorized "" "Authorization header must use Bearer scheme")
 
 pub fn accountGuard : Array String -> Request -> Unit ! [CfError]
 pub fn accountGuard allowedAccounts req =
-  if @array.len allowedAccounts == 0 then ()
+  if @array.len allowedAccounts == 0 then
+    raise (makeError AccountForbidden "account" "no allowed accounts configured")
   else
     match req.accountId with
       | None ->
@@ -275,6 +324,11 @@ pub fn accountGuard allowedAccounts req =
       | Some accId ->
         if containsStringLoop allowedAccounts 0 (@array.len allowedAccounts) accId then ()
         else raise (makeError AccountForbidden accId ("account not permitted: " ++ accId))
+
+pub fn accountGuardOptional : Array String -> Request -> Unit ! [CfError]
+pub fn accountGuardOptional allowedAccounts req =
+  if @array.len allowedAccounts == 0 then ()
+  else accountGuard allowedAccounts req
 
 pub fn errorMappingMiddleware : (Request -> Response ! [CfError]) -> Request -> Response
 pub fn errorMappingMiddleware next req =

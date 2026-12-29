@@ -3,12 +3,12 @@
 //! `std.Io.Writer.Allocating`, `std.fmt`, `std.mem`).
 const std = @import("std");
 const builtin = @import("builtin");
-const c = std.c;
-const linux = std.os.linux;
-const mem = std.mem;
-const math = std.math;
-const json = std.json;
-const Allocator = mem.Allocator;
+pub const c = std.c;
+pub const linux = std.os.linux;
+pub const mem = std.mem;
+pub const math = std.math;
+pub const json = std.json;
+pub const Allocator = mem.Allocator;
 
 fn tkyBridgeAbortPanic(msg: []const u8, _: ?usize) noreturn {
     @branchHint(.cold);
@@ -20,7 +20,7 @@ fn tkyBridgeAbortPanic(msg: []const u8, _: ?usize) noreturn {
 }
 pub const panic = std.debug.FullPanic(tkyBridgeAbortPanic);
 
-const is_linux = builtin.os.tag == .linux;
+pub const is_linux = builtin.os.tag == .linux;
 const is_darwin = builtin.os.tag.isDarwin();
 const gpa = std.heap.c_allocator;
 
@@ -31,6 +31,8 @@ const post_exit_drain_ns: i64 = 200_000_000;
 const ns_per_sec: i64 = 1_000_000_000;
 const oom_envelope: [*:0]const u8 = "{\"ok\":false,\"error\":\"out of memory\",\"observation\":null}";
 const ok_null_json: [*:0]const u8 = "{\"ok\":true,\"value\":null}";
+const max_snapshot_file_bytes: usize = 8 * 1024 * 1024;
+const max_capture_bytes: usize = 8 * 1024 * 1024;
 const path_max: usize = 4096;
 
 pub const GuestTermios = extern struct {
@@ -132,8 +134,8 @@ extern "c" fn grantpt(fd: c.fd_t) c_int;
 extern "c" fn unlockpt(fd: c.fd_t) c_int;
 extern "c" fn ptsname(fd: c.fd_t) ?[*:0]const u8;
 extern "c" fn tcsetpgrp(fd: c.fd_t, pgrp: c.pid_t) c_int;
-extern "c" fn cfgetispeed(t: *const c.termios) c_ulong;
-extern "c" fn cfgetospeed(t: *const c.termios) c_ulong;
+pub extern "c" fn cfgetispeed(t: *const c.termios) c_ulong;
+pub extern "c" fn cfgetospeed(t: *const c.termios) c_ulong;
 extern "c" fn lstat(path: [*:0]const u8, buf: *c.Stat) c_int;
 extern "c" fn fstat(fd: c.fd_t, buf: *c.Stat) c_int;
 extern "c" fn stat(path: [*:0]const u8, buf: *c.Stat) c_int;
@@ -167,18 +169,18 @@ extern "c" fn dup2(old_fd: c.fd_t, new_fd: c.fd_t) c_int;
 extern "c" fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
 extern "c" fn fork() c.pid_t;
 
-const sys_eintr: c_int = @intFromEnum(c.E.INTR);
-const sys_enoent: c_int = @intFromEnum(c.E.NOENT);
-const sys_eagain: c_int = @intFromEnum(c.E.AGAIN);
-const sys_ewouldblock: c_int = if (@hasField(c.E, "WOULDBLOCK")) @intFromEnum(c.E.WOULDBLOCK) else sys_eagain;
-const sys_eexist: c_int = @intFromEnum(c.E.EXIST);
-const sys_esrch: c_int = @intFromEnum(c.E.SRCH);
-const sys_eacces: c_int = @intFromEnum(c.E.ACCES);
-const sys_eperm: c_int = @intFromEnum(c.E.PERM);
-const sys_econnrefused: c_int = @intFromEnum(c.E.CONNREFUSED);
-const sys_enomem: c_int = @intFromEnum(c.E.NOMEM);
-const sys_eio: c_int = @intFromEnum(c.E.IO);
-const sys_enoexec: c_int = @intFromEnum(c.E.NOEXEC);
+const sys_eintr: c_int = @backingInt(c.E.INTR);
+const sys_enoent: c_int = @backingInt(c.E.NOENT);
+const sys_eagain: c_int = @backingInt(c.E.AGAIN);
+const sys_ewouldblock: c_int = if (@hasField(c.E, "WOULDBLOCK")) @backingInt(c.E.WOULDBLOCK) else sys_eagain;
+const sys_eexist: c_int = @backingInt(c.E.EXIST);
+const sys_esrch: c_int = @backingInt(c.E.SRCH);
+const sys_eacces: c_int = @backingInt(c.E.ACCES);
+const sys_eperm: c_int = @backingInt(c.E.PERM);
+const sys_econnrefused: c_int = @backingInt(c.E.CONNREFUSED);
+const sys_enomem: c_int = @backingInt(c.E.NOMEM);
+const sys_eio: c_int = @backingInt(c.E.IO);
+const sys_enoexec: c_int = @backingInt(c.E.NOEXEC);
 
 const linux_fionread: c_ulong = if (is_linux) linux.T.FIONREAD else 0;
 const linux_tiocswinsz: c_ulong = if (is_linux) linux.T.IOCSWINSZ else 0;
@@ -228,11 +230,11 @@ fn tlsReturnErr(msg: []const u8) [*:0]const u8 {
     return tlsReturnSlice(w.written());
 }
 
-fn writeJsonStr(w: *std.Io.Writer, s: []const u8) !void {
+pub fn writeJsonStr(w: *std.Io.Writer, s: []const u8) !void {
     try json.Stringify.encodeJsonString(s, .{}, w);
 }
 
-fn writeJsonBytes(w: *std.Io.Writer, bytes: []const u8) !void {
+pub fn writeJsonBytes(w: *std.Io.Writer, bytes: []const u8) !void {
     try w.writeByte('[');
     for (bytes, 0..) |b, i| {
         if (i > 0) try w.writeByte(',');
@@ -245,162 +247,6 @@ fn writeErrEnvelope(w: *std.Io.Writer, msg: []const u8, newline: bool) !void {
     try w.writeAll("{\"ok\":false,\"error\":");
     try writeJsonStr(w, msg);
     try w.writeAll(if (newline) ",\"observation\":null}\n" else ",\"observation\":null}");
-}
-
-// ============================================================================
-// 3. Strict RFC 8259 JSON Validation & Parsing (via std.json)
-// ============================================================================
-
-fn validateJsonDepth(alloc: Allocator, raw: []const u8, max_depth: usize) !void {
-    var scanner = json.Scanner.initCompleteInput(alloc, raw);
-    defer scanner.deinit();
-    var depth: usize = 0;
-    while (true) {
-        const tok = try scanner.next();
-        switch (tok) {
-            .object_begin, .array_begin => {
-                depth += 1;
-                if (depth > max_depth) return error.JsonTooDeep;
-            },
-            .object_end, .array_end => depth -= 1,
-            .end_of_document => return,
-            else => {},
-        }
-    }
-}
-
-fn parseStrictJson(alloc: Allocator, raw: []const u8, err_buf: []u8) ?json.Parsed(json.Value) {
-    validateJsonDepth(alloc, raw, GUEST_MAX_JSON_DEPTH) catch |e| {
-        const msg = switch (e) {
-            error.JsonTooDeep => "JSON nesting too deep",
-            error.OutOfMemory => "out of memory",
-            else => "invalid JSON input",
-        };
-        _ = writeErrBuf(err_buf, "{s}", .{msg});
-        return null;
-    };
-    return json.parseFromSlice(json.Value, alloc, raw, .{
-        .duplicate_field_behavior = .@"error",
-        .parse_numbers = false,
-    }) catch |e| {
-        const msg = switch (e) {
-            error.DuplicateField => "duplicate key in JSON object",
-            error.OutOfMemory => "out of memory",
-            else => "invalid JSON input",
-        };
-        _ = writeErrBuf(err_buf, "{s}", .{msg});
-        return null;
-    };
-}
-
-fn writeErrBuf(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
-    if (buf.len == 0) return buf[0..0];
-    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args) catch {
-        const fallback = "error message truncated";
-        const n = @min(fallback.len, buf.len - 1);
-        @memcpy(buf[0..n], fallback[0..n]);
-        buf[n] = 0;
-        return buf[0..n];
-    };
-    buf[s.len] = 0;
-    return s;
-}
-
-fn parseJsonInt(v: json.Value) ?i64 {
-    return switch (v) {
-        .integer => |i| i,
-        .number_string => |s| blk: {
-            if (mem.findAny(u8, s, ".eE") != null) break :blk null;
-            break :blk std.fmt.parseInt(i64, s, 10) catch null;
-        },
-        else => null,
-    };
-}
-
-fn parseJsonFiniteFloat(v: json.Value) ?f64 {
-    const f: f64 = switch (v) {
-        .integer => |i| @floatFromInt(i),
-        .float => |fl| fl,
-        .number_string => |s| std.fmt.parseFloat(f64, s) catch return null,
-        else => return null,
-    };
-    return if (math.isFinite(f)) f else null;
-}
-
-fn parseJsonByteArray(alloc: Allocator, opt_v: ?json.Value, require_nonempty: bool, err_buf: []u8) ?[]u8 {
-    const v = opt_v orelse {
-        _ = writeErrBuf(err_buf, "expected byte array", .{});
-        return null;
-    };
-    const arr = switch (v) {
-        .array => |a| a,
-        else => {
-            _ = writeErrBuf(err_buf, "expected byte array", .{});
-            return null;
-        },
-    };
-    if (require_nonempty and arr.items.len == 0) {
-        _ = writeErrBuf(err_buf, "expected nonempty byte array", .{});
-        return null;
-    }
-    const out = alloc.alloc(u8, arr.items.len) catch {
-        _ = writeErrBuf(err_buf, "out of memory", .{});
-        return null;
-    };
-    for (arr.items, 0..) |el, i| {
-        const iv = parseJsonInt(el) orelse {
-            alloc.free(out);
-            _ = writeErrBuf(err_buf, "byte array element must be an integer in 0..255", .{});
-            return null;
-        };
-        if (iv < 0 or iv > 255) {
-            alloc.free(out);
-            _ = writeErrBuf(err_buf, "byte array element must be an integer in 0..255", .{});
-            return null;
-        }
-        out[i] = @intCast(iv);
-    }
-    return out;
-}
-
-fn parseJsonDim(opt_v: ?json.Value, name: []const u8, err_buf: []u8) ?u16 {
-    const v = opt_v orelse {
-        _ = writeErrBuf(err_buf, "{s} must be an integer in 1..65535", .{name});
-        return null;
-    };
-    const iv = parseJsonInt(v) orelse {
-        _ = writeErrBuf(err_buf, "{s} must be an integer in 1..65535", .{name});
-        return null;
-    };
-    if (iv < 1 or iv > 65535) {
-        _ = writeErrBuf(err_buf, "{s} must be an integer in 1..65535", .{name});
-        return null;
-    }
-    return @intCast(iv);
-}
-
-fn parseJsonTimeout(opt_v: ?json.Value, name: []const u8, max_sec: f64, enforce_max: bool, err_buf: []u8) ?f64 {
-    const v = opt_v orelse {
-        _ = writeErrBuf(err_buf, "{s} must be a finite positive number", .{name});
-        return null;
-    };
-    const d = parseJsonFiniteFloat(v) orelse {
-        _ = writeErrBuf(err_buf, "{s} must be a finite positive number", .{name});
-        return null;
-    };
-    if (d <= 0.0 or (enforce_max and d > max_sec)) {
-        if (enforce_max) {
-            _ = writeErrBuf(err_buf, "{s} must be finite in (0, {d}]", .{ name, max_sec });
-        } else {
-            _ = writeErrBuf(err_buf, "{s} must be finite and > 0", .{name});
-        }
-        return null;
-    }
-    return d;
-}
-
-fn hasNul(s: []const u8) bool {
-    return mem.findScalar(u8, s, 0) != null;
 }
 
 // ============================================================================
@@ -477,7 +323,7 @@ fn makeUnixStreamCloexec() c.fd_t {
         const sock_cloexec: u32 = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
         const rc = linux.socket(linux.AF.UNIX, sock_cloexec, 0);
         if (linux.errno(rc) != .SUCCESS) {
-            c._errno().* = @intFromEnum(linux.errno(rc));
+            c._errno().* = @backingInt(linux.errno(rc));
             return -1;
         }
         return @intCast(rc);
@@ -509,7 +355,7 @@ fn resetSigpipe(ignore: bool) void {
     var sa = mem.zeroes(c.Sigaction);
     sa.handler = .{ .handler = handler };
     _ = sigemptyset(&sa.mask);
-    _ = sigaction(@intFromEnum(c.SIG.PIPE), &sa, null);
+    _ = sigaction(@backingInt(c.SIG.PIPE), &sa, null);
 }
 
 fn readSelfExe(alloc: Allocator) ![]u8 {
@@ -542,22 +388,23 @@ fn readSelfExe(alloc: Allocator) ![]u8 {
 const FileMeta = struct {
     mode: u32,
     uid: u32,
+    size: u64 = 0,
 };
 
 fn lstatMeta(path_z: [*:0]const u8) ?FileMeta {
     if (is_linux) {
         var sx = mem.zeroes(linux.Statx);
-        const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true };
+        const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true, .SIZE = true };
         const rc = linux.statx(linux.AT.FDCWD, path_z, linux.AT.SYMLINK_NOFOLLOW, mask, &sx);
         if (linux.errno(rc) != .SUCCESS) {
-            c._errno().* = @intFromEnum(linux.errno(rc));
+            c._errno().* = @backingInt(linux.errno(rc));
             return null;
         }
-        return .{ .mode = sx.mode, .uid = sx.uid };
+        return .{ .mode = sx.mode, .uid = sx.uid, .size = sx.size };
     } else {
         var st: c.Stat = undefined;
         if (lstat(path_z, &st) != 0) return null;
-        return .{ .mode = st.mode, .uid = st.uid };
+        return .{ .mode = st.mode, .uid = st.uid, .size = @intCast(@max(0, st.size)) };
     }
 }
 
@@ -566,7 +413,7 @@ fn statIsNonDir(path_z: [*:0]const u8) bool {
         var sx = mem.zeroes(linux.Statx);
         const rc = linux.statx(linux.AT.FDCWD, path_z, 0, .{ .TYPE = true }, &sx);
         if (linux.errno(rc) != .SUCCESS) {
-            c._errno().* = @intFromEnum(linux.errno(rc));
+            c._errno().* = @backingInt(linux.errno(rc));
             return false;
         }
         return (sx.mode & linux.S.IFMT) != linux.S.IFDIR;
@@ -582,7 +429,7 @@ fn fstatIsReg(fd: c.fd_t) bool {
         var sx = mem.zeroes(linux.Statx);
         const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &sx);
         if (linux.errno(rc) != .SUCCESS) {
-            c._errno().* = @intFromEnum(linux.errno(rc));
+            c._errno().* = @backingInt(linux.errno(rc));
             return false;
         }
         return (sx.mode & linux.S.IFMT) == linux.S.IFREG;
@@ -699,215 +546,6 @@ fn resolveExecutable(alloc: Allocator, prog: [:0]const u8, err_out: *c_int) ?[:0
 }
 
 // ============================================================================
-// 5. Normalized Termios Snapshot & JSON Encoding
-// ============================================================================
-
-fn captureTermios(fd: c.fd_t, out: *GuestTermios) bool {
-    out.* = .{};
-    if (is_linux) {
-        var t = mem.zeroes(linux.termios);
-        if (linux.errno(linux.tcgetattr(fd, &t)) != .SUCCESS) return false;
-        const iflag: u32 = @bitCast(t.iflag);
-        const oflag: u32 = @bitCast(t.oflag);
-        var cflag: u32 = @bitCast(t.cflag);
-        var lflag_s = t.lflag;
-        lflag_s.PENDIN = false;
-        const lflag: u32 = @bitCast(lflag_s);
-        const cbaud: u32 = 0o010017;
-        const bother: u32 = 0o010000;
-        const ibshift: u5 = 16;
-        const cibaud: u32 = cbaud << ibshift;
-        const out_baud = cflag & cbaud;
-        const in_baud = (cflag & cibaud) >> ibshift;
-        if (in_baud == out_baud and out_baud != bother) cflag &= ~cibaud;
-        out.iflag = iflag;
-        out.oflag = oflag;
-        out.cflag = cflag;
-        out.lflag = lflag;
-        out.ispeed = if (in_baud == 0 and out_baud != bother) out_baud else in_baud;
-        out.ospeed = out_baud;
-        const n = @min(t.cc.len, 32);
-        @memcpy(out.cc[0..n], t.cc[0..n]);
-        return true;
-    } else {
-        var t = mem.zeroes(c.termios);
-        if (c.tcgetattr(fd, &t) != 0) return false;
-        var lflag_s = t.lflag;
-        if (@hasField(@TypeOf(lflag_s), "PENDIN")) lflag_s.PENDIN = false;
-        out.iflag = @as(u64, @intCast(@as(u64, @bitCast(t.iflag))));
-        out.oflag = @as(u64, @intCast(@as(u64, @bitCast(t.oflag))));
-        out.cflag = @as(u64, @intCast(@as(u64, @bitCast(t.cflag))));
-        out.lflag = @as(u64, @intCast(@as(u64, @bitCast(lflag_s))));
-        out.ispeed = cfgetispeed(&t);
-        out.ospeed = cfgetospeed(&t);
-        const n = @min(t.cc.len, 32);
-        @memcpy(out.cc[0..n], t.cc[0..n]);
-        return true;
-    }
-}
-
-fn termiosEq(a: *const GuestTermios, b: *const GuestTermios) bool {
-    return a.iflag == b.iflag and a.oflag == b.oflag and a.cflag == b.cflag and
-        a.lflag == b.lflag and a.ispeed == b.ispeed and a.ospeed == b.ospeed and
-        mem.eql(u8, &a.cc, &b.cc);
-}
-
-fn writeTermiosJson(w: *std.Io.Writer, t: *const GuestTermios) !void {
-    try w.print("[{d},{d},{d},{d},{d},{d},", .{ t.iflag, t.oflag, t.cflag, t.lflag, t.ispeed, t.ospeed });
-    try writeJsonBytes(w, &t.cc);
-    try w.writeByte(']');
-}
-
-// ============================================================================
-// 6. Start / Serve Request Parsing & Serialization
-// ============================================================================
-
-const StartReq = struct {
-    dir: ?[:0]u8 = null,
-    argv: [][:0]u8 = &.{},
-    argv_filled: usize = 0,
-    argv_ptrs: [*:null]?[*:0]const u8 = undefined,
-    argv_store: []?[*:0]const u8 = &.{},
-    rows: u16 = 0,
-    cols: u16 = 0,
-    has_input: bool = false,
-    input: []u8 = &.{},
-    timeout_sec: f64 = 0,
-
-    fn deinit(self: *StartReq, alloc: Allocator) void {
-        if (self.dir) |d| alloc.free(d);
-        for (self.argv[0..self.argv_filled]) |a| alloc.free(a);
-        if (self.argv.len > 0) alloc.free(self.argv);
-        if (self.argv_store.len > 0) alloc.free(self.argv_store);
-        if (self.input.len > 0) alloc.free(self.input);
-        self.* = .{};
-    }
-};
-
-fn parseStartReq(alloc: Allocator, raw: []const u8, expect_dir: bool, err_buf: []u8) ?StartReq {
-    var parsed = parseStrictJson(alloc, raw, err_buf) orelse return null;
-    defer parsed.deinit();
-    const obj = switch (parsed.value) {
-        .object => |o| o,
-        else => {
-            _ = writeErrBuf(err_buf, "expected JSON object", .{});
-            return null;
-        },
-    };
-    var it = obj.iterator();
-    while (it.next()) |entry| {
-        const k = entry.key_ptr.*;
-        const known = mem.eql(u8, k, "argv") or mem.eql(u8, k, "rows") or
-            mem.eql(u8, k, "columns") or mem.eql(u8, k, "input") or
-            mem.eql(u8, k, "timeout") or (expect_dir and mem.eql(u8, k, "dir"));
-        if (!known) {
-            _ = writeErrBuf(err_buf, "unknown request field: {s}", .{k});
-            return null;
-        }
-    }
-    var req: StartReq = .{};
-    var committed = false;
-    defer if (!committed) req.deinit(alloc);
-
-    if (expect_dir) {
-        const dv = obj.get("dir") orelse {
-            _ = writeErrBuf(err_buf, "dir must be a nonempty NUL-free string", .{});
-            return null;
-        };
-        const ds = switch (dv) {
-            .string => |s| s,
-            else => {
-                _ = writeErrBuf(err_buf, "dir must be a nonempty NUL-free string", .{});
-                return null;
-            },
-        };
-        if (ds.len == 0 or hasNul(ds)) {
-            _ = writeErrBuf(err_buf, "dir must be a nonempty NUL-free string", .{});
-            return null;
-        }
-        req.dir = alloc.dupeSentinel(u8, ds, 0) catch {
-            _ = writeErrBuf(err_buf, "out of memory", .{});
-            return null;
-        };
-    }
-
-    const av = switch (obj.get("argv") orelse {
-        _ = writeErrBuf(err_buf, "argv must be a nonempty array of strings", .{});
-        return null;
-    }) {
-        .array => |a| a,
-        else => {
-            _ = writeErrBuf(err_buf, "argv must be a nonempty array of strings", .{});
-            return null;
-        },
-    };
-    if (av.items.len == 0) {
-        _ = writeErrBuf(err_buf, "argv must be a nonempty array of strings", .{});
-        return null;
-    }
-    req.argv = alloc.alloc([:0]u8, av.items.len) catch {
-        _ = writeErrBuf(err_buf, "out of memory", .{});
-        return null;
-    };
-    req.argv_store = alloc.alloc(?[*:0]const u8, av.items.len + 1) catch {
-        _ = writeErrBuf(err_buf, "out of memory", .{});
-        return null;
-    };
-    for (av.items, 0..) |el, i| {
-        const s = switch (el) {
-            .string => |str| str,
-            else => {
-                _ = writeErrBuf(err_buf, "argv entries must be NUL-free strings", .{});
-                return null;
-            },
-        };
-        if (hasNul(s)) {
-            _ = writeErrBuf(err_buf, "argv entries must be NUL-free strings", .{});
-            return null;
-        }
-        if (i == 0 and s.len == 0) {
-            _ = writeErrBuf(err_buf, "argv[0] must not be empty", .{});
-            return null;
-        }
-        const dup = alloc.dupeSentinel(u8, s, 0) catch {
-            _ = writeErrBuf(err_buf, "out of memory", .{});
-            return null;
-        };
-        req.argv[i] = dup;
-        req.argv_store[i] = dup.ptr;
-        req.argv_filled = i + 1;
-    }
-    req.argv_store[av.items.len] = null;
-    req.argv_ptrs = @ptrCast(req.argv_store.ptr);
-
-    req.rows = parseJsonDim(obj.get("rows"), "rows", err_buf) orelse return null;
-    req.cols = parseJsonDim(obj.get("columns"), "columns", err_buf) orelse return null;
-    req.timeout_sec = parseJsonTimeout(obj.get("timeout"), "timeout", 60.0, true, err_buf) orelse return null;
-
-    if (obj.get("input")) |iv| {
-        if (iv != .null) {
-            req.has_input = true;
-            req.input = parseJsonByteArray(alloc, iv, false, err_buf) orelse return null;
-        }
-    }
-    committed = true;
-    return req;
-}
-
-fn serializeServeReq(w: *std.Io.Writer, req: *const StartReq, dir: []const u8) !void {
-    try w.writeAll("{\"dir\":");
-    try writeJsonStr(w, dir);
-    try w.writeAll(",\"argv\":[");
-    for (req.argv, 0..) |a, i| {
-        if (i > 0) try w.writeByte(',');
-        try writeJsonStr(w, a);
-    }
-    try w.print("],\"rows\":{d},\"columns\":{d},\"input\":", .{ req.rows, req.cols });
-    if (req.has_input) try writeJsonBytes(w, req.input) else try w.writeAll("null");
-    try w.print(",\"timeout\":{d}}}", .{req.timeout_sec});
-}
-
-// ============================================================================
 // 7. Exported: Self Exe & Physical lstat Snapshot Entry
 // ============================================================================
 
@@ -948,6 +586,9 @@ pub export fn tky_guest_lstat_entry(raw_path: ?[*:0]const u8) callconv(.c) [*:0]
             const reason = if (e != 0) errnoMsg(e) else "not a regular file";
             return tlsReturnSlice(writeErrBuf(&msg_buf, "ERR:file changed or unsupported during read {s}: {s}", .{ path, reason }));
         }
+        if (meta.size > max_snapshot_file_bytes) {
+            return tlsReturnSlice(writeErrBuf(&msg_buf, "ERR:snapshot file exceeds maximum size: {s}", .{path}));
+        }
         var data: std.ArrayList(u8) = .empty;
         defer data.deinit(gpa);
         var chunk: [16384]u8 = undefined;
@@ -958,7 +599,11 @@ pub export fn tky_guest_lstat_entry(raw_path: ?[*:0]const u8) callconv(.c) [*:0]
                 return tlsReturnSlice(writeErrBuf(&msg_buf, "ERR:read {s}: {s}", .{ path, errnoMsg(curErrno()) }));
             }
             if (n == 0) break;
-            data.appendSlice(gpa, chunk[0..@intCast(n)]) catch return tlsReturnSlice("ERR:out of memory reading file");
+            const got: usize = @intCast(n);
+            if (data.items.len + got > max_snapshot_file_bytes) {
+                return tlsReturnSlice(writeErrBuf(&msg_buf, "ERR:snapshot file exceeds maximum size: {s}", .{path}));
+            }
+            data.appendSlice(gpa, chunk[0..got]) catch return tlsReturnSlice("ERR:out of memory reading file");
         }
         out.writer.writeAll("OK:{\"path\":") catch return tlsReturnSlice("ERR:out of memory");
         writeJsonStr(&out.writer, path) catch return tlsReturnSlice("ERR:out of memory");
@@ -1026,7 +671,7 @@ fn spawnServeProcess(self_exe: [:0]const u8, serve_json: [:0]const u8, devnull: 
         const rc = linux.fork();
         const err = linux.errno(rc);
         if (err != .SUCCESS) {
-            _ = writeErrBuf(err_buf, "fork serve: {s}", .{errnoMsg(@intFromEnum(err))});
+            _ = writeErrBuf(err_buf, "fork serve: {s}", .{errnoMsg(@backingInt(err))});
             return null;
         }
         if (rc == 0) {
@@ -1144,8 +789,8 @@ pub export fn tky_guest_pty_start(req_ptr: ?[*:0]const u8) callconv(.c) [*:0]con
     _ = close(ready_pipe[0]);
 
     if (timed_out) {
-        _ = kill(-pid, @intFromEnum(c.SIG.KILL));
-        _ = kill(pid, @intFromEnum(c.SIG.KILL));
+        _ = kill(-pid, @backingInt(c.SIG.KILL));
+        _ = kill(pid, @backingInt(c.SIG.KILL));
         var st: c_int = 0;
         while (waitpid(pid, &st, 0) < 0 and curErrno() == sys_eintr) {}
         return tlsReturnErr("timed out waiting for PTY session server readiness");
@@ -1286,7 +931,7 @@ const ServeState = struct {
                 self.exit_code = c.W.EXITSTATUS(uw);
             } else if (c.W.IFSIGNALED(uw)) {
                 self.signaled = true;
-                self.term_signal = @intCast(@intFromEnum(c.W.TERMSIG(uw)));
+                self.term_signal = @intCast(@backingInt(c.W.TERMSIG(uw)));
             } else {
                 self.signaled = false;
                 self.exit_code = 0;
@@ -1366,23 +1011,120 @@ const ServeState = struct {
         self.setReply(false, true, w.written());
     }
 
+    fn killDescendantTree(root_pid: c.pid_t, sig: c_int) void {
+        if (comptime !is_linux) return;
+        if (root_pid <= 0) return;
+        const ProcEntry = struct { pid: c.pid_t, ppid: c.pid_t };
+        var entries: std.ArrayList(ProcEntry) = .empty;
+        defer entries.deinit(gpa);
+        const dir_rc = linux.openat(linux.AT.FDCWD, "/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(dir_rc) != .SUCCESS) return;
+        const dir_fd: c.fd_t = @intCast(dir_rc);
+        defer _ = linux.close(dir_fd);
+        const name_off = @offsetOf(linux.dirent64, "name");
+        var dent_buf: [8192]u8 align(@alignOf(linux.dirent64)) = undefined;
+        while (true) {
+            const nread_rc = linux.getdents64(dir_fd, &dent_buf, dent_buf.len);
+            if (linux.errno(nread_rc) != .SUCCESS) break;
+            const nread: usize = nread_rc;
+            if (nread == 0) break;
+            var pos: usize = 0;
+            while (pos + name_off <= nread) {
+                const dent: *const linux.dirent64 = @ptrCast(@alignCast(&dent_buf[pos]));
+                if (dent.reclen < name_off or pos + dent.reclen > nread) break;
+                const raw_name = dent_buf[pos + name_off .. pos + dent.reclen];
+                const nul = mem.findScalar(u8, raw_name, 0) orelse raw_name.len;
+                const name = raw_name[0..nul];
+                pos += dent.reclen;
+                const pid = std.fmt.parseInt(c.pid_t, name, 10) catch continue;
+                if (pid <= 0) continue;
+                var stat_path_buf: [64]u8 = undefined;
+                const stat_path = std.fmt.bufPrint(stat_path_buf[0 .. stat_path_buf.len - 1], "/proc/{d}/stat", .{pid}) catch continue;
+                stat_path_buf[stat_path.len] = 0;
+                const stat_path_z: [*:0]const u8 = stat_path_buf[0..stat_path.len :0].ptr;
+                const stat_rc = linux.openat(linux.AT.FDCWD, stat_path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+                if (linux.errno(stat_rc) != .SUCCESS) continue;
+                const stat_fd: c.fd_t = @intCast(stat_rc);
+                defer _ = linux.close(stat_fd);
+                var buf: [512]u8 = undefined;
+                const rd_rc = linux.read(stat_fd, &buf, buf.len);
+                if (linux.errno(rd_rc) != .SUCCESS or rd_rc == 0) continue;
+                const slice = buf[0..rd_rc];
+                const rparen = mem.findScalarLast(u8, slice, ')') orelse continue;
+                if (rparen + 2 >= slice.len) continue;
+                var fields = mem.tokenizeScalar(u8, slice[rparen + 2 ..], ' ');
+                _ = fields.next() orelse continue; // state
+                const ppid_str = fields.next() orelse continue;
+                const ppid = std.fmt.parseInt(c.pid_t, ppid_str, 10) catch continue;
+                entries.append(gpa, .{ .pid = pid, .ppid = ppid }) catch {};
+            }
+        }
+        var to_kill: std.ArrayList(c.pid_t) = .empty;
+        defer to_kill.deinit(gpa);
+        const self_pid = c.getpid();
+        to_kill.append(gpa, self_pid) catch return;
+        if (root_pid > 0 and root_pid != self_pid) {
+            to_kill.append(gpa, root_pid) catch return;
+        }
+        var idx: usize = 0;
+        while (idx < to_kill.items.len) : (idx += 1) {
+            const parent = to_kill.items[idx];
+            for (entries.items) |e| {
+                if (e.ppid == parent and e.pid != parent) {
+                    var seen = false;
+                    for (to_kill.items) |k| {
+                        if (k == e.pid) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) to_kill.append(gpa, e.pid) catch {};
+                }
+            }
+        }
+        var i: usize = to_kill.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (to_kill.items[i] != self_pid) {
+                _ = kill(to_kill.items[i], sig);
+            }
+        }
+    }
+
+    fn reapAdoptedChildren() void {
+        if (comptime !is_linux) return;
+        while (true) {
+            var wst: c_int = 0;
+            const r = waitpid(-1, &wst, 1); // WNOHANG = 1 on Linux
+            if (r <= 0) break;
+        }
+    }
+
     fn terminateAndReap(self: *ServeState) void {
-        if (self.child_exited or self.child_pid <= 0) return;
-        if (kill(-self.child_pid, @intFromEnum(c.SIG.TERM)) == 0 or curErrno() != sys_esrch) {
-            for (0..50) |_| {
-                self.reapChild();
-                if (self.child_exited) return;
-                sleepMs(10);
+        if (self.child_pid <= 0) return;
+        if (!self.child_exited) {
+            killDescendantTree(self.child_pid, @backingInt(c.SIG.TERM));
+            if (kill(-self.child_pid, @backingInt(c.SIG.TERM)) == 0 or curErrno() != sys_esrch) {
+                for (0..50) |_| {
+                    self.reapChild();
+                    if (self.child_exited) break;
+                    sleepMs(10);
+                }
             }
         }
         self.reapChild();
-        if (self.child_exited) return;
-        _ = kill(-self.child_pid, @intFromEnum(c.SIG.KILL));
-        for (0..100) |_| {
-            self.reapChild();
-            if (self.child_exited) return;
-            sleepMs(10);
+        if (!self.child_exited) {
+            killDescendantTree(self.child_pid, @backingInt(c.SIG.KILL));
+            _ = kill(-self.child_pid, @backingInt(c.SIG.KILL));
+            for (0..100) |_| {
+                self.reapChild();
+                if (self.child_exited) break;
+                sleepMs(10);
+            }
+        } else {
+            killDescendantTree(self.child_pid, @backingInt(c.SIG.KILL));
         }
+        reapAdoptedChildren();
     }
 
     fn pumpSend(self: *ServeState) void {
@@ -1534,7 +1276,7 @@ const ServeState = struct {
                 self.setReply(false, true, writeErrBuf(&err_buf, "resize TIOCSWINSZ: {s}", .{errnoMsg(curErrno())}));
                 return;
             }
-            if (!self.child_exited and kill(-self.child_pid, @intFromEnum(c.SIG.WINCH)) != 0 and curErrno() != sys_esrch) {
+            if (!self.child_exited and kill(-self.child_pid, @backingInt(c.SIG.WINCH)) != 0 and curErrno() != sys_esrch) {
                 self.setReply(false, true, writeErrBuf(&err_buf, "resize SIGWINCH: {s}", .{errnoMsg(curErrno())}));
                 return;
             }
@@ -1586,13 +1328,13 @@ const ServeState = struct {
 };
 
 fn parseSignalName(name: []const u8) ?c_int {
-    if (mem.eql(u8, name, "SIGINT")) return @intFromEnum(c.SIG.INT);
-    if (mem.eql(u8, name, "SIGTERM")) return @intFromEnum(c.SIG.TERM);
-    if (mem.eql(u8, name, "SIGHUP")) return @intFromEnum(c.SIG.HUP);
-    if (mem.eql(u8, name, "SIGQUIT")) return @intFromEnum(c.SIG.QUIT);
-    if (mem.eql(u8, name, "SIGKILL")) return @intFromEnum(c.SIG.KILL);
-    if (mem.eql(u8, name, "SIGUSR1")) return @intFromEnum(c.SIG.USR1);
-    if (mem.eql(u8, name, "SIGUSR2")) return @intFromEnum(c.SIG.USR2);
+    if (mem.eql(u8, name, "SIGINT")) return @backingInt(c.SIG.INT);
+    if (mem.eql(u8, name, "SIGTERM")) return @backingInt(c.SIG.TERM);
+    if (mem.eql(u8, name, "SIGHUP")) return @backingInt(c.SIG.HUP);
+    if (mem.eql(u8, name, "SIGQUIT")) return @backingInt(c.SIG.QUIT);
+    if (mem.eql(u8, name, "SIGKILL")) return @backingInt(c.SIG.KILL);
+    if (mem.eql(u8, name, "SIGUSR1")) return @backingInt(c.SIG.USR1);
+    if (mem.eql(u8, name, "SIGUSR2")) return @backingInt(c.SIG.USR2);
     return null;
 }
 
@@ -1602,7 +1344,11 @@ fn drainFd(fd_ptr: *c.fd_t, dst: *std.ArrayList(u8)) void {
     while (true) {
         const n = read(fd_ptr.*, &chunk, chunk.len);
         if (n > 0) {
-            dst.appendSlice(gpa, chunk[0..@intCast(n)]) catch {};
+            if (dst.items.len < max_capture_bytes) {
+                const avail = max_capture_bytes - dst.items.len;
+                const take = @min(@as(usize, @intCast(n)), avail);
+                dst.appendSlice(gpa, chunk[0..take]) catch {};
+            }
             continue;
         }
         if (n == 0) {
@@ -1755,6 +1501,9 @@ pub export fn tky_guest_pty_serve(req_ptr: ?[*:0]const u8) callconv(.c) [*:0]con
         return tlsReturnErr(msg);
     }
 
+    if (comptime is_linux) {
+        _ = linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0);
+    }
     st.watchdog_ns = nowMonoNs() + secToNsClamped(req.timeout_sec);
     const child_pid = fork();
     if (child_pid < 0) {
@@ -1879,7 +1628,8 @@ pub export fn tky_guest_pty_serve(req_ptr: ?[*:0]const u8) callconv(.c) [*:0]con
         const now = nowMonoNs();
         if (!st.child_exited and !st.watchdog_fired and now >= st.watchdog_ns) {
             st.watchdog_fired = true;
-            _ = kill(-st.child_pid, @intFromEnum(c.SIG.KILL));
+            ServeState.killDescendantTree(st.child_pid, @backingInt(c.SIG.KILL));
+            _ = kill(-st.child_pid, @backingInt(c.SIG.KILL));
         }
         if (st.child_exited and !st.io_drained) {
             if ((st.stdout_fd < 0 and st.master_fd < 0) or (st.drain_timer_set and now >= st.drain_deadline_ns)) {
@@ -2203,4 +1953,21 @@ test "private directory validation, termios equality, self exe, lstat, and reque
     try std.testing.expectEqualStrings("{\"ok\":true,\"value\":null}", mem.span(tky_guest_pty_request("{\"path\":\"/tmp/no-such-tky-sock\",\"operation\":\"close\"}")));
     try std.testing.expect(mem.startsWith(u8, mem.span(tky_guest_pty_request("{\"path\":\"/tmp/no-such-tky-sock\",\"operation\":\"observe\"}")), "{\"ok\":false,"));
     try std.testing.expect(mem.startsWith(u8, mem.span(tky_guest_pty_request("{bad")), "{\"ok\":false,"));
+}
+
+const guest_request = @import("guest_request.zig");
+const validateJsonDepth = guest_request.validateJsonDepth;
+const parseStrictJson = guest_request.parseStrictJson;
+const writeErrBuf = guest_request.writeErrBuf;
+const parseJsonByteArray = guest_request.parseJsonByteArray;
+const parseJsonDim = guest_request.parseJsonDim;
+const parseJsonTimeout = guest_request.parseJsonTimeout;
+const hasNul = guest_request.hasNul;
+const captureTermios = guest_request.captureTermios;
+const termiosEq = guest_request.termiosEq;
+const writeTermiosJson = guest_request.writeTermiosJson;
+const parseStartReq = guest_request.parseStartReq;
+const serializeServeReq = guest_request.serializeServeReq;
+comptime {
+    _ = @import("guest_request.zig");
 }

@@ -10,61 +10,116 @@ type LookupAction v e =
   | ActWait (Deferred (Option (Result v e)))
   | ActLoad Int (Deferred (Option (Result v e)))
 
+type CacheLruNode k =
+  | LruNode k Int
+
+type CacheExpNode k =
+  | ExpNode k Int
+
 pub type Cache k v e =
-  | Cache Int Int Semaphore (MutableMap k (CacheEntry v e)) Ref (k -> Result v e with { Async, Clock, Mut })
+  | Cache Int Int Semaphore (MutableMap k (CacheEntry v e)) Ref (MutableArray (CacheLruNode k)) Ref (MutableArray (CacheExpNode k)) Ref (k -> Result v e with { Async, Clock, Mut })
 
-fn purgeExpired : MutableMap k (CacheEntry v e) -> Array k -> Int -> Int -> Int -> Unit with { Mut }
-fn purgeExpired entries ks i n now =
-  if i < 0 || i >= n || i >= @array.len ks then
+fn compactCacheLru : MutableArray (CacheLruNode k) -> Ref -> Int -> Int -> MutableArray (CacheLruNode k) -> Unit with { Mut }
+fn compactCacheLru q headRef i n tmp =
+  if i < 0 || i >= n || i >= @mutableArray.len q then
+    let _ = @mutableArray.clear q
+    let _ = copyCacheLruTmp tmp 0 (@mutableArray.len tmp) q
+    @ref.set headRef 0
+  else
+    let _ = @mutableArray.push tmp (@mutableArray.at q i)
+    compactCacheLru q headRef (i + 1) n tmp
+
+fn copyCacheLruTmp : MutableArray (CacheLruNode k) -> Int -> Int -> MutableArray (CacheLruNode k) -> Unit with { Mut }
+fn copyCacheLruTmp src i n dst =
+  if i < 0 || i >= n || i >= @mutableArray.len src then ()
+  else
+    let _ = @mutableArray.push dst (@mutableArray.at src i)
+    copyCacheLruTmp src (i + 1) n dst
+
+fn compactCacheExp : MutableArray (CacheExpNode k) -> Ref -> Int -> Int -> MutableArray (CacheExpNode k) -> Unit with { Mut }
+fn compactCacheExp q headRef i n tmp =
+  if i < 0 || i >= n || i >= @mutableArray.len q then
+    let _ = @mutableArray.clear q
+    let _ = copyCacheExpTmp tmp 0 (@mutableArray.len tmp) q
+    @ref.set headRef 0
+  else
+    let _ = @mutableArray.push tmp (@mutableArray.at q i)
+    compactCacheExp q headRef (i + 1) n tmp
+
+fn copyCacheExpTmp : MutableArray (CacheExpNode k) -> Int -> Int -> MutableArray (CacheExpNode k) -> Unit with { Mut }
+fn copyCacheExpTmp src i n dst =
+  if i < 0 || i >= n || i >= @mutableArray.len src then ()
+  else
+    let _ = @mutableArray.push dst (@mutableArray.at src i)
+    copyCacheExpTmp src (i + 1) n dst
+
+fn pushCacheExp : MutableArray (CacheExpNode k) -> Ref -> k -> Int -> Unit with { Mut }
+fn pushCacheExp q headRef key exp =
+  let _ = @mutableArray.push q (ExpNode key exp)
+  let h = @ref.get headRef
+  let n = @mutableArray.len q
+  if h >= 64 && h * 2 >= n then
+    compactCacheExp q headRef h n (@mutableArray.withCapacity (n - h))
+  else
     ()
-  else
-    let k = @array.at ks i
-    let _ =
-      match @mutableMap.getOpt entries k with
-        | Some entry ->
-          match entry with
-            | EntryReady _ exp _ ->
-              if now >= exp then @mutableMap.remove entries k else ()
-            | EntryInFlight _ _ -> ()
-        | None -> ()
-    purgeExpired entries ks (i + 1) n now
 
-fn findEvictKey : MutableMap k (CacheEntry v e) -> k -> Array k -> Int -> Int -> Option k -> Int -> Option k with { Mut }
-fn findEvictKey entries skipKey ks i n bestKey bestSeq =
-  if i < 0 || i >= n || i >= @array.len ks then
-    bestKey
+fn purgeExpiredFromHead : MutableMap k (CacheEntry v e) -> MutableArray (CacheExpNode k) -> Ref -> Int -> Unit with { Mut }
+fn purgeExpiredFromHead entries expQ expHeadRef now =
+  let h = @ref.get expHeadRef
+  let n = @mutableArray.len expQ
+  if h < 0 || h >= n then ()
   else
-    let k = @array.at ks i
-    if k == skipKey then
-      findEvictKey entries skipKey ks (i + 1) n bestKey bestSeq
-    else
-      match @mutableMap.getOpt entries k with
-        | Some entry ->
-          match entry with
-            | EntryReady _ _ seq ->
-              match bestKey with
-                | None ->
-                  findEvictKey entries skipKey ks (i + 1) n (Some k) seq
-                | Some _ ->
-                  if seq < bestSeq then
-                    findEvictKey entries skipKey ks (i + 1) n (Some k) seq
-                  else
-                    findEvictKey entries skipKey ks (i + 1) n bestKey bestSeq
-            | EntryInFlight _ _ ->
-              findEvictKey entries skipKey ks (i + 1) n bestKey bestSeq
-        | None ->
-          findEvictKey entries skipKey ks (i + 1) n bestKey bestSeq
+    match @mutableArray.at expQ h with
+      | ExpNode ek eExp ->
+        if eExp > now then ()
+        else
+          let _ = @ref.set expHeadRef (h + 1)
+          let _ =
+            match @mutableMap.getOpt entries ek with
+              | Some (EntryReady _ curExp _) ->
+                if curExp <= now then @mutableMap.remove entries ek else ()
+              | _ -> ()
+          purgeExpiredFromHead entries expQ expHeadRef now
 
-fn evictToFit : MutableMap k (CacheEntry v e) -> k -> Int -> Unit with { Mut }
-fn evictToFit entries key cap =
+fn pushCacheLru : MutableArray (CacheLruNode k) -> Ref -> k -> Int -> Unit with { Mut }
+fn pushCacheLru q headRef key seq =
+  let _ = @mutableArray.push q (LruNode key seq)
+  let h = @ref.get headRef
+  let n = @mutableArray.len q
+  if h >= 64 && h * 2 >= n then
+    compactCacheLru q headRef h n (@mutableArray.withCapacity (n - h))
+  else
+    ()
+
+fn popEvictOne : MutableMap k (CacheEntry v e) -> MutableArray (CacheLruNode k) -> Ref -> k -> Bool with { Mut }
+fn popEvictOne entries q headRef skipKey =
+  let h = @ref.get headRef
+  let n = @mutableArray.len q
+  if h < 0 || h >= n then false
+  else
+    match @mutableArray.at q h with
+      | LruNode k nodeSeq ->
+        let _ = @ref.set headRef (h + 1)
+        if k == skipKey then
+          popEvictOne entries q headRef skipKey
+        else
+          match @mutableMap.getOpt entries k with
+            | Some (EntryReady _ _ curSeq) ->
+              if curSeq == nodeSeq then
+                let _ = @mutableMap.remove entries k
+                true
+              else
+                popEvictOne entries q headRef skipKey
+            | _ ->
+              popEvictOne entries q headRef skipKey
+
+fn evictToFit : MutableMap k (CacheEntry v e) -> MutableArray (CacheLruNode k) -> Ref -> k -> Int -> Unit with { Mut }
+fn evictToFit entries q headRef key cap =
   let projected = if @mutableMap.has entries key then @mutableMap.len entries else @mutableMap.len entries + 1
   if projected > cap then
-    let remKeys = @mutableMap.keys entries
-    match findEvictKey entries key remKeys 0 (@array.len remKeys) None 0 with
-      | Some victim ->
-        let _ = @mutableMap.remove entries victim
-        evictToFit entries key cap
-      | None -> ()
+    if popEvictOne entries q headRef key then
+      evictToFit entries q headRef key cap
+    else ()
   else
     ()
 
@@ -73,12 +128,12 @@ pub fn make capacity ttl loader =
   let cap = if capacity < 1 then 1 else capacity
   let rawTtl = @duration.toMillis ttl
   let ttlMs = if rawTtl < 0 then 0 else rawTtl
-  Cache cap ttlMs (@semaphore.make 1) (@mutableMap.new ()) (@ref.new 0) loader
+  Cache cap ttlMs (@semaphore.make 1) (@mutableMap.new ()) (@ref.new 0) (@mutableArray.new ()) (@ref.new 0) (@mutableArray.new ()) (@ref.new 0) loader
 
 pub fn get : Cache k v e -> k -> Result v e ! Never with { Async, Clock, Mut }
 pub fn get cache key =
   match cache with
-    | Cache cap ttlMs mu entries seqRef loader ->
+    | Cache cap ttlMs mu entries seqRef lruQ headRef expQ expHeadRef loader ->
       let action =
         @semaphore.withPermits mu 1 (\() ->
           let now = @clock.nowMs ()
@@ -89,6 +144,7 @@ pub fn get cache key =
                   if now < exp then
                     let nextSeq = @ref.inc seqRef
                     let _ = @mutableMap.set entries key (EntryReady val exp nextSeq)
+                    let _ = pushCacheLru lruQ headRef key nextSeq
                     ActHit val
                   else
                     let d = @deferred.make ()
@@ -97,7 +153,8 @@ pub fn get cache key =
                     ActLoad id d
                 | EntryInFlight _ d -> ActWait d
             | None ->
-              let _ = evictToFit entries key cap
+              let _ = purgeExpiredFromHead entries expQ expHeadRef now
+              let _ = evictToFit entries lruQ headRef key cap
               if @mutableMap.len entries >= cap then ActBypass
               else
                 let d = @deferred.make ()
@@ -124,11 +181,13 @@ pub fn get cache key =
                         match res with
                           | Ok val ->
                             let now2 = @clock.nowMs ()
-                            let allKeys = @mutableMap.keys entries
-                            let _ = purgeExpired entries allKeys 0 (@array.len allKeys) now2
-                            let _ = evictToFit entries key cap
+                            let _ = purgeExpiredFromHead entries expQ expHeadRef now2
+                            let _ = evictToFit entries lruQ headRef key cap
                             let seq = @ref.inc seqRef
-                            @mutableMap.set entries key (EntryReady val (now2 + ttlMs) seq)
+                            let exp2 = now2 + ttlMs
+                            let _ = @mutableMap.set entries key (EntryReady val exp2 seq)
+                            let _ = pushCacheLru lruQ headRef key seq
+                            pushCacheExp expQ expHeadRef key exp2
                           | Err _ ->
                             @mutableMap.remove entries key
                 | _ -> ())
@@ -144,17 +203,22 @@ pub fn get cache key =
 pub fn invalidate : Cache k v e -> k -> Unit with { Async, Mut }
 pub fn invalidate cache key =
   match cache with
-    | Cache _ _ mu entries _ _ ->
+    | Cache _ _ mu entries _ _ _ _ _ _ ->
       @semaphore.withPermits mu 1 (\() -> @mutableMap.remove entries key)
 
 pub fn invalidateAll : Cache k v e -> Unit with { Async, Mut }
 pub fn invalidateAll cache =
   match cache with
-    | Cache _ _ mu entries _ _ ->
-      @semaphore.withPermits mu 1 (\() -> @mutableMap.clear entries)
+    | Cache _ _ mu entries _ lruQ headRef expQ expHeadRef _ ->
+      @semaphore.withPermits mu 1 (\() ->
+        let _ = @mutableMap.clear entries
+        let _ = @mutableArray.clear lruQ
+        let _ = @ref.set headRef 0
+        let _ = @mutableArray.clear expQ
+        @ref.set expHeadRef 0)
 
 pub fn size : Cache k v e -> Int with { Async, Mut }
 pub fn size cache =
   match cache with
-    | Cache _ _ mu entries _ _ ->
+    | Cache _ _ mu entries _ _ _ _ _ _ ->
       @semaphore.withPermits mu 1 (\() -> @mutableMap.len entries)

@@ -241,8 +241,37 @@ fn dfaHasWordBoundary insts i =
           | IWordBoundary _ -> true
           | _ -> dfaHasWordBoundary insts (i + 1)
 
+record DfaBudget {
+  remCells : Ref
+}
+
+fn newUnboundedDfaBudget : Unit -> DfaBudget with { Mut }
+fn newUnboundedDfaBudget () =
+  DfaBudget { remCells = @ref.new (dfaMaxCells () * 16) }
+
+fn budgetCap : DfaBudget -> Int -> Int -> Int with { Mut }
+fn budgetCap budget div ceiling =
+  let rem = @ref.get budget.remCells
+  if rem <= 0 then 0
+  else
+    let scaled = if div <= 1 then rem else rem / div
+    if scaled > ceiling then ceiling else scaled
+
+fn chargeBudget : DfaBudget -> Int -> Bool with { Mut }
+fn chargeBudget budget cost =
+  let rem = @ref.get budget.remCells
+  if cost < 0 || cost > rem then false
+  else
+    let _ = @ref.set budget.remCells (rem - cost)
+    true
+
+fn refundBudget : DfaBudget -> Int -> Unit with { Mut }
+fn refundBudget budget cost =
+  if cost > 0 then @ref.set budget.remCells (@ref.get budget.remCells + cost) else ()
+
 record ByteBuild {
   reverse : Bool,
+  maxInsts : Int,
   bk : MutableArray Int,
   ba : MutableArray Int,
   bb : MutableArray Int,
@@ -266,7 +295,7 @@ fn bbLen bb = @mutableArray.len bb.bk
 
 fn bbPushSingle : ByteBuild -> Int -> Int -> Int with { Mut }
 fn bbPushSingle bb k a =
-  if bbLen bb + 1 > dfaMaxByteInsts () then
+  if bbLen bb + 1 > bb.maxInsts then
     let _ = @ref.set bb.fail 1
     -1
   else (
@@ -329,7 +358,7 @@ fn dfaEmitScalarPaths bb paths nextPc =
     let sumL = dfaSumPathLens paths 0 count 0
     let total = sumL + count - 1
     let base = bbLen bb
-    if base + total > dfaMaxByteInsts () then
+    if base + total > bb.maxInsts then
       let _ = @ref.set bb.fail 1
       -1
     else (
@@ -368,7 +397,7 @@ fn dfaBuildBnfLoop bb insts i =
               let _ = bbPushSingle bb 3 (-(target + 2))
               startLen
             | ISplit a b ->
-              if bbLen bb + 1 > dfaMaxByteInsts () then (
+              if bbLen bb + 1 > bb.maxInsts then (
                 let _ = @ref.set bb.fail 1
                 -1
               ) else (
@@ -584,6 +613,7 @@ fn dfaFillReps cls reps b num =
 
 record DfaBuild {
   longest : Bool,
+  maxCells : Int,
   accepting : MutableArray Int,
   nfa : ByteNfa,
   items : MutableArray (Array Int),
@@ -762,7 +792,7 @@ fn dfaInternState db items =
       else
         let id = @mutableArray.len db.items
         let c = db.nfa.numClasses
-        if id >= dfaMaxStates () || (id + 1) * c > dfaMaxCells () then (
+        if id >= dfaMaxStates () || (id + 1) * c > db.maxCells then (
           let _ = @ref.set db.failed 1
           -1
         ) else
@@ -851,7 +881,7 @@ fn dfaProcessStates db cur =
   else (
     let c = db.nfa.numClasses
     let _ =
-      if @mutableArray.len db.trans + c > dfaMaxCells () then (
+      if @mutableArray.len db.trans + c > db.maxCells then (
         let _ = @ref.set db.failed 1
         ()
       ) else dfaPushFilled db.trans c (-1)
@@ -862,8 +892,8 @@ fn dfaProcessStates db cur =
     )
   )
 
-fn dfaScratch : ByteNfa -> Bool -> DfaBuild with { Mut }
-fn dfaScratch bnf longest =
+fn dfaScratchWithMax : ByteNfa -> Bool -> Int -> DfaBuild with { Mut }
+fn dfaScratchWithMax bnf longest maxCells =
   let c = bnf.numClasses
   let items : MutableArray (Array Int) = @mutableArray.new ()
   let _ = @mutableArray.push items (@array.empty ())
@@ -883,6 +913,7 @@ fn dfaScratch bnf longest =
   let itemBuf = makeIntArray (bnf.size + 1) (-1)
   DfaBuild {
     longest = longest,
+    maxCells = maxCells,
     accepting = makeIntArray 1 1,
     nfa = bnf,
     items = items,
@@ -899,6 +930,10 @@ fn dfaScratch bnf longest =
     work = @ref.new 0,
     failed = @ref.new 0
   }
+
+fn dfaScratch : ByteNfa -> Bool -> DfaBuild with { Mut }
+fn dfaScratch bnf longest =
+  dfaScratchWithMax bnf longest (dfaMaxCells ())
 
 fn buildClassOfU8Loop : Array Int -> Int -> Int -> MutableArray U8 -> Array U8 with { Mut }
 fn buildClassOfU8Loop src i n out =
@@ -932,64 +967,76 @@ fn buildFlagsU8Loop bnd accEnd acc i n out =
     let _ = @mutableArray.push out b
     buildFlagsU8Loop bnd accEnd acc (i + 1) n out
 
-fn dfaBuildProgram : ByteNfa -> Bool -> Option DfaProgram with { Mut }
-fn dfaBuildProgram bnf longest =
-  let db = dfaScratch bnf longest
-  let _ = if bnf.size <= 0 then @ref.set db.failed 1 else ()
-  let _ =
-    if @ref.get db.failed == 1 then ()
-    else (
-      let _ = mset db.seeds 0 bnf.startEntry
-      ()
-    )
-  let startState =
-    if @ref.get db.failed == 1 then -1 else dfaMakeStateFromSeeds db 1 false
-  let startStateBol =
-    if @ref.get db.failed == 1 then -1 else (
-      let _ = mset db.seeds 0 bnf.startEntry
-      dfaMakeStateFromSeeds db 1 true
-    )
-  let _ = if @ref.get db.failed == 0 then dfaProcessStates db 1 else ()
-  if @ref.get db.failed == 1 then None
+fn dfaBuildProgramBudgeted : ByteNfa -> Bool -> DfaBudget -> Option DfaProgram with { Mut }
+fn dfaBuildProgramBudgeted bnf longest budget =
+  let avail = @ref.get budget.remCells - 256
+  let maxCells = if avail <= 0 then 0 else if avail > dfaMaxCells () then dfaMaxCells () else avail
+  if maxCells <= 0 || bnf.numClasses > maxCells then None
   else
-    let bolAcc =
-      if startStateBol < 0 then 0
-      else if startStateBol == 0 then 1
-      else
-        let sItems = @mutableArray.getOr db.items startStateBol (@array.empty ())
-        dfaEndAcceptForItems db sItems true
+    let db = dfaScratchWithMax bnf longest maxCells
+    let _ = if bnf.size <= 0 then @ref.set db.failed 1 else ()
+    let _ =
+      if @ref.get db.failed == 1 then ()
+      else (
+        let _ = mset db.seeds 0 bnf.startEntry
+        ()
+      )
+    let startState =
+      if @ref.get db.failed == 1 then -1 else dfaMakeStateFromSeeds db 1 false
+    let startStateBol =
+      if @ref.get db.failed == 1 then -1 else (
+        let _ = mset db.seeds 0 bnf.startEntry
+        dfaMakeStateFromSeeds db 1 true
+      )
+    let _ = if @ref.get db.failed == 0 then dfaProcessStates db 1 else ()
     if @ref.get db.failed == 1 then None
     else
-      let transitions = @mutableArray.toArray db.trans
-      let accepting = @mutableArray.toArray db.accepting
-      let acceptEnd = @mutableArray.toArray db.accEnd
-      let boundary = @mutableArray.toArray db.bounds
-      let numClasses = bnf.numClasses
-      let nStates = @array.len accepting
-      let nTrans = @array.len transitions
-      let classOfU8 = buildClassOfU8Loop db.nfa.classOf 0 256 (@mutableArray.withCapacity 256)
-      let matchTrans = buildMatchTransLoop transitions accepting numClasses 0 nTrans (@mutableArray.withCapacity nTrans)
-      let flagsU8 = buildFlagsU8Loop boundary acceptEnd accepting 0 nStates (@mutableArray.withCapacity nStates)
-      Some (DfaProgram {
-        classOf = db.nfa.classOf,
-        numClasses = numClasses,
-        transitions = transitions,
-        accepting = accepting,
-        acceptEnd = acceptEnd,
-        boundary = boundary,
-        startState = startState,
-        startStateBol = startStateBol,
-        bolAcceptEnd = bolAcc,
-        classOfU8 = classOfU8,
-        matchTrans = matchTrans,
-        flagsU8 = flagsU8
-      })
+      let bolAcc =
+        if startStateBol < 0 then 0
+        else if startStateBol == 0 then 1
+        else
+          let sItems = @mutableArray.getOr db.items startStateBol (@array.empty ())
+          dfaEndAcceptForItems db sItems true
+      if @ref.get db.failed == 1 then None
+      else
+        let transitions = @mutableArray.toArray db.trans
+        let accepting = @mutableArray.toArray db.accepting
+        let acceptEnd = @mutableArray.toArray db.accEnd
+        let boundary = @mutableArray.toArray db.bounds
+        let numClasses = bnf.numClasses
+        let nStates = @array.len accepting
+        let nTrans = @array.len transitions
+        let cost = nTrans + nStates * 3 + 256
+        if not (chargeBudget budget cost) then None
+        else
+          let classOfU8 = buildClassOfU8Loop db.nfa.classOf 0 256 (@mutableArray.withCapacity 256)
+          let matchTrans = buildMatchTransLoop transitions accepting numClasses 0 nTrans (@mutableArray.withCapacity nTrans)
+          let flagsU8 = buildFlagsU8Loop boundary acceptEnd accepting 0 nStates (@mutableArray.withCapacity nStates)
+          Some (DfaProgram {
+            classOf = db.nfa.classOf,
+            numClasses = numClasses,
+            transitions = transitions,
+            accepting = accepting,
+            acceptEnd = acceptEnd,
+            boundary = boundary,
+            startState = startState,
+            startStateBol = startStateBol,
+            bolAcceptEnd = bolAcc,
+            classOfU8 = classOfU8,
+            matchTrans = matchTrans,
+            flagsU8 = flagsU8
+          })
+
+fn dfaBuildProgram : ByteNfa -> Bool -> Option DfaProgram with { Mut }
+fn dfaBuildProgram bnf longest =
+  dfaBuildProgramBudgeted bnf longest (newUnboundedDfaBudget ())
 
 -- ---- DFA construction entry point ----
 
-fn byteProgram : Array Inst -> Int -> Bool -> Option ByteNfa with { Mut }
-fn byteProgram insts startPc reverse =
-  if dfaHasWordBoundary insts 0 then None
+fn byteProgramBudgeted : Array Inst -> Int -> Bool -> DfaBudget -> Option ByteNfa with { Mut }
+fn byteProgramBudgeted insts startPc reverse budget =
+  let maxInsts = budgetCap budget 5 (dfaMaxByteInsts ())
+  if maxInsts <= 0 || dfaHasWordBoundary insts 0 then None
   else
     let m = @array.len insts
     if m <= 0 || startPc < 0 || startPc >= m then None
@@ -997,6 +1044,7 @@ fn byteProgram insts startPc reverse =
       let entry = makeIntArray m (-1)
       let bb = ByteBuild {
         reverse = reverse,
+        maxInsts = maxInsts,
         bk = @mutableArray.new (),
         ba = @mutableArray.new (),
         bb = @mutableArray.new (),
@@ -1011,7 +1059,8 @@ fn byteProgram insts startPc reverse =
       else
         let size = @mutableArray.len bb.bk
         let startEntry = @mutableArray.getOr bb.entry startPc (-1)
-        if size <= 0 || size > dfaMaxByteInsts () || startEntry < 0 then None
+        if size <= 0 || size > maxInsts || startEntry < 0 then None
+        else if not (chargeBudget budget (size * 5 + 256)) then None
         else
           let kinds = @mutableArray.toArray bb.bk
           let aa = @mutableArray.toArray bb.ba
@@ -1033,6 +1082,10 @@ fn byteProgram insts startPc reverse =
           }
           Some bnf
     )
+
+fn byteProgram : Array Inst -> Int -> Bool -> Option ByteNfa with { Mut }
+fn byteProgram insts startPc reverse =
+  byteProgramBudgeted insts startPc reverse (newUnboundedDfaBudget ())
 
 -- ---- Runtime search (no allocation) ----
 

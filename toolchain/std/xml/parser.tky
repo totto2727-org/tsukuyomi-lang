@@ -629,43 +629,196 @@ pub fn parseSvg input = parseWith (svgOptions ()) input
 
 -- ---- Streaming Tokenizer State Machine ----
 
+type PendingTokState =
+  | PtReady
+  | PtInComment
+  | PtInCData
+  | PtInPi
+  | PtInDecl
+  | PtInCloseTag
+  | PtInOpenTag Int
+
 pub(all) record StreamTokenizer {
   opts : Options,
-  buffer : String,
+  parts : Array String,
+  bufLen : Int,
+  pendingState : PendingTokState,
   offset : Int,
   finished : Bool
 }
 
+fn appendXmlPartLoop : Array String -> Int -> String -> Array String
+fn appendXmlPartLoop parts len carry =
+  if len <= 0 || len > @array.len parts then
+    [carry]
+  else
+    let top = @array.at parts (len - 1)
+    if @str.len top <= @str.len carry then
+      appendXmlPartLoop parts (len - 1) (top ++ carry)
+    else
+      @array.push (@array.sliceClamped parts 0 len) carry
+
+fn appendXmlPart : Array String -> String -> Array String
+fn appendXmlPart parts chunk =
+  if @str.len chunk == 0 then parts
+  else appendXmlPartLoop parts (@array.len parts) chunk
+
+fn pushXmlPartsLoop : Array String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn pushXmlPartsLoop parts i n buf =
+  if i < 0 || i >= n || i >= @array.len parts then ()
+  else
+    let _ = @mutableBuffer.pushStr buf (@array.at parts i)
+    pushXmlPartsLoop parts (i + 1) n buf
+
+fn flattenXmlParts : Array String -> String
+fn flattenXmlParts parts =
+  let n = @array.len parts
+  if n == 0 then ""
+  else if n == 1 then @array.at parts 0
+  else
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.new ()
+      let _ = pushXmlPartsLoop parts 0 n buf
+      @mutableBuffer.toString buf)
+
+fn lastBytesXmlParts : Array String -> Int -> String
+fn lastBytesXmlParts parts want =
+  let n = @array.len parts
+  if n == 0 || want <= 0 then ""
+  else
+    let last = @array.at parts (n - 1)
+    let ln = @str.len last
+    if ln >= want then @str.sliceClamped last (ln - want) ln
+    else if n == 1 then last
+    else
+      let prev = @array.at parts (n - 2)
+      let pn = @str.len prev
+      let need = want - ln
+      let take = if pn >= need then @str.sliceClamped prev (pn - need) pn else prev
+      take ++ last
+
+fn pendingHasCloser : PendingTokState -> Array String -> String -> (Bool, PendingTokState)
+fn pendingHasCloser state parts chunk =
+  let cn = @str.len chunk
+  match state with
+    | PtReady -> (true, PtReady)
+    | PtInComment ->
+      let tail = lastBytesXmlParts parts 2
+      let head = @str.sliceClamped chunk 0 (if cn < 2 then cn else 2)
+      let closes = @str.contains (tail ++ head) "-->" || @str.contains chunk "-->"
+      (closes, if closes then PtReady else PtInComment)
+    | PtInCData ->
+      let tail = lastBytesXmlParts parts 2
+      let head = @str.sliceClamped chunk 0 (if cn < 2 then cn else 2)
+      let closes = @str.contains (tail ++ head) "]]>" || @str.contains chunk "]]>"
+      (closes, if closes then PtReady else PtInCData)
+    | PtInPi ->
+      let tail = lastBytesXmlParts parts 1
+      let head = @str.sliceClamped chunk 0 (if cn < 1 then cn else 1)
+      let closes = @str.contains (tail ++ head) "?>" || @str.contains chunk "?>"
+      (closes, if closes then PtReady else PtInPi)
+    | PtInDecl ->
+      let closes = @str.contains chunk ">"
+      (closes, if closes then PtReady else PtInDecl)
+    | PtInCloseTag ->
+      let closes = @str.contains chunk ">"
+      (closes, if closes then PtReady else PtInCloseTag)
+    | PtInOpenTag quote ->
+      let (closes, nextQ) = scanOpenTagCloseState chunk 0 cn quote
+      (closes, if closes then PtReady else PtInOpenTag nextQ)
+
+fn scanOpenTagCloseState : String -> Int -> Int -> Int -> (Bool, Int)
+fn scanOpenTagCloseState s i n quote =
+  if i >= n then (false, quote)
+  else
+    let b = @str.byteAtOr s i (-1)
+    if quote != 0 then
+      if b == quote then scanOpenTagCloseState s (i + 1) n 0
+      else scanOpenTagCloseState s (i + 1) n quote
+    else if b == 34 || b == 39 then
+      scanOpenTagCloseState s (i + 1) n b
+    else if b == 62 then (true, 0)
+    else scanOpenTagCloseState s (i + 1) n 0
+
+fn classifyPendingXml : String -> PendingTokState
+fn classifyPendingXml rem =
+  let n = @str.len rem
+  if n < 2 || @str.byteAtOr rem 0 (-1) != 60 then PtReady
+  else
+    let b1 = @str.byteAtOr rem 1 (-1)
+    if b1 == 47 then PtInCloseTag
+    else if b1 == 63 then PtInPi
+    else if b1 == 33 then
+      if n >= 4 && matchBytesAtXml rem 0 "<!--" 0 4 then PtInComment
+      else if n >= 9 && matchBytesAtXml rem 0 "<![CDATA[" 0 9 then PtInCData
+      else if n < 4 && @str.startsWith "<!--" rem then PtReady
+      else if n < 9 && @str.startsWith "<![CDATA[" rem then PtReady
+      else PtInDecl
+    else
+      let (_, q) = scanOpenTagCloseState rem 1 n 0
+      PtInOpenTag q
+
 pub fn streamNew : Options -> StreamTokenizer
 pub fn streamNew opts =
-  StreamTokenizer { opts = opts, buffer = "", offset = 0, finished = false }
+  StreamTokenizer {
+    opts = opts,
+    parts = @array.empty (),
+    bufLen = 0,
+    pendingState = PtReady,
+    offset = 0,
+    finished = false
+  }
 
 pub fn streamFeed : StreamTokenizer -> String -> (StreamTokenizer, Array Token) ! [XmlError]
 pub fn streamFeed st chunk =
   if st.finished then
     xmlErr UnexpectedEof st.offset "cannot feed XML streaming tokenizer after finish"
+  else if @str.len chunk == 0 then
+    (st, @array.empty ())
   else
-    let combined = st.buffer ++ chunk
-    let (consumed, toks) = @mut.withLocalMut (\() -> tokenizeLoop st.opts combined 0 (@str.len combined) st.offset true (@mutableArray.new ()))
-    let rem = @str.sliceClamped combined consumed (@str.len combined)
-    let _ = if @str.len rem > 65536 then xmlErr MalformedTag st.offset "incomplete token exceeds 65536 bytes" else ()
-    let nextSt = StreamTokenizer {
-      opts = st.opts,
-      buffer = rem,
-      offset = st.offset + consumed,
-      finished = false
-    }
-    (nextSt, toks)
+    let cn = @str.len chunk
+    let (ready, nextPending) = pendingHasCloser st.pendingState st.parts chunk
+    if not ready then
+      if cn > 65536 - st.bufLen then
+        xmlErr MalformedTag st.offset "incomplete token exceeds 65536 bytes"
+      else
+        let nextSt = StreamTokenizer {
+          opts = st.opts,
+          parts = appendXmlPart st.parts chunk,
+          bufLen = st.bufLen + cn,
+          pendingState = nextPending,
+          offset = st.offset,
+          finished = false
+        }
+        (nextSt, @array.empty ())
+    else
+      let combined = if st.bufLen == 0 then chunk else flattenXmlParts st.parts ++ chunk
+      let (consumed, toks) = @mut.withLocalMut (\() -> tokenizeLoop st.opts combined 0 (@str.len combined) st.offset true (@mutableArray.new ()))
+      let rem = @str.sliceClamped combined consumed (@str.len combined)
+      let remLen = @str.len rem
+      let _ = if remLen > 65536 then xmlErr MalformedTag st.offset "incomplete token exceeds 65536 bytes" else ()
+      let nextSt = StreamTokenizer {
+        opts = st.opts,
+        parts = if remLen > 0 then [rem] else @array.empty (),
+        bufLen = remLen,
+        pendingState = classifyPendingXml rem,
+        offset = st.offset + consumed,
+        finished = false
+      }
+      (nextSt, toks)
 
 pub fn streamFinish : StreamTokenizer -> (StreamTokenizer, Array Token) ! [XmlError]
 pub fn streamFinish st =
   if st.finished then
     (st, @array.empty ())
   else
-    let (consumed, toks) = @mut.withLocalMut (\() -> tokenizeLoop st.opts st.buffer 0 (@str.len st.buffer) st.offset false (@mutableArray.new ()))
+    let buf = flattenXmlParts st.parts
+    let (consumed, toks) = @mut.withLocalMut (\() -> tokenizeLoop st.opts buf 0 (@str.len buf) st.offset false (@mutableArray.new ()))
     let nextSt = StreamTokenizer {
       opts = st.opts,
-      buffer = "",
+      parts = @array.empty (),
+      bufLen = 0,
+      pendingState = PtReady,
       offset = st.offset + consumed,
       finished = true
     }

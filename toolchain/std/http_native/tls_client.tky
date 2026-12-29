@@ -75,7 +75,12 @@ fn encodeSendRequestBin req cfg =
   let effMethod = if @str.len method == 0 then "GET" else method
   let b = @mutableBuffer.withCapacity (128 + @str.len url + @str.len body)
   let _ = @mutableBuffer.pushByte b 1
-  let flags = (if cfg.allowHttp2 then 1 else 0) + (if cfg.ignoreEnvProxy then 2 else 0)
+  let hasCrls = @array.len cfg.crlPems > 0
+  let flags =
+    (if cfg.allowHttp2 then 1 else 0)
+      + (if cfg.ignoreEnvProxy then 2 else 0)
+      + (if cfg.crlOnlyEndEntity then 4 else 0)
+      + (if hasCrls then 8 else 0)
   let _ = @mutableBuffer.pushByte b flags
   -- A connect attempt cannot outlive the total request deadline.
   let connectMs = if cfg.connectTimeoutMs > cfg.totalTimeoutMs then cfg.totalTimeoutMs else cfg.connectTimeoutMs
@@ -96,7 +101,20 @@ fn encodeSendRequestBin req cfg =
   let _ = binPutBytesU32 b (@str.trim cfg.noProxy)
   let _ = binPutBytesU32 b cfg.poolKey
   let _ = binWriteHeaders b headers
+  let _ =
+    if hasCrls then
+      let count = @array.len cfg.crlPems
+      let _ = binPutU16 b count
+      binWriteCrlPemsLoop b cfg.crlPems 0 count
+    else ()
   b
+
+fn binWriteCrlPemsLoop : MutableBuffer -> Array String -> Int -> Int -> Unit with { Mut }
+fn binWriteCrlPemsLoop b pems i n =
+  if i < 0 || i >= n || i >= @array.len pems then ()
+  else
+    let _ = binPutBytesU32 b (@array.at pems i)
+    binWriteCrlPemsLoop b pems (i + 1) n
 
 fn binPutU16 : MutableBuffer -> Int -> Unit with { Mut }
 fn binPutU16 b v =
@@ -261,12 +279,37 @@ fn decodeSendResponseBin b =
             body = body
           }
 
+fn applyRequestOptions : ClientConfig -> @platform.HttpRequestOptions -> ClientConfig
+fn applyRequestOptions cfg opts =
+  let effMaxRedir = if opts.followRedirects then cfg.maxRedirects else 0
+  let effTotalMs = if opts.timeoutMs > 0 then opts.timeoutMs else cfg.totalTimeoutMs
+  let effConnectMs = if cfg.connectTimeoutMs > effTotalMs then effTotalMs else cfg.connectTimeoutMs
+  ClientConfig {
+    connectTimeoutMs = effConnectMs,
+    totalTimeoutMs = effTotalMs,
+    maxRedirects = effMaxRedir,
+    maxResponseBodyBytes = cfg.maxResponseBodyBytes,
+    allowHttp2 = cfg.allowHttp2,
+    caCertPem = cfg.caCertPem,
+    sslCertFile = cfg.sslCertFile,
+    sslCertDir = cfg.sslCertDir,
+    httpProxy = cfg.httpProxy,
+    httpsProxy = cfg.httpsProxy,
+    noProxy = cfg.noProxy,
+    ignoreEnvProxy = cfg.ignoreEnvProxy,
+    poolKey = cfg.poolKey,
+    crlPems = cfg.crlPems,
+    crlOnlyEndEntity = cfg.crlOnlyEndEntity
+  }
+
 pub fn sendDetailedWithConfig : ClientConfig -> @platform.HttpRequest -> DetailedResponse ! [@platform.HttpError] with { Ffi }
 pub fn sendDetailedWithConfig cfg req =
-  match validateClientConfig cfg with
+  let (cleanReq, reqOpts) = @platform.httpRequestExtractOptions req
+  let effCfg = applyRequestOptions cfg reqOpts
+  match validateClientConfig effCfg with
     | Err err -> raise err
     | Ok () ->
-      let @platform.HttpRequest { headers, body = _body, method = _method, url } = req
+      let @platform.HttpRequest { headers, body = _body, method = _method, url } = cleanReq
       if not (isAllowedScheme url) then
         raise (@platform.HttpError {
           kind = @platform.InvalidUrl,
@@ -282,10 +325,19 @@ pub fn sendDetailedWithConfig cfg req =
               message = msg
             })
           | Ok () ->
-            @mut.withLocalMut (\() ->
-              let payload = encodeSendRequestBin req cfg
-              let rawResp = rtTlsHttpSendBin payload
-              decodeSendResponseBin rawResp)
+            let detailed =
+              @mut.withLocalMut (\() ->
+                let payload = encodeSendRequestBin cleanReq effCfg
+                let rawResp = rtTlsHttpSendBin payload
+                decodeSendResponseBin rawResp)
+            if not reqOpts.followRedirects && detailed.redirectCount > 0 then
+              raise (@platform.HttpError {
+                kind = @platform.BadResponse,
+                status = detailed.status,
+                message = "unexpected HTTP redirect followed when followRedirects is disabled"
+              })
+            else
+              detailed
 
 pub fn sendWithConfig : ClientConfig -> @platform.HttpRequest -> @platform.HttpResponse ! [@platform.HttpError] with { Ffi }
 pub fn sendWithConfig cfg req =
@@ -307,6 +359,10 @@ pub fn clearClientPool () =
 
 pub layer RustlsHttpClientLayer : @platform.HttpClient with { Ffi } = {
   send = \req -> sendDefault req
+}
+
+pub layer NativeConfiguredHttpClientLayer : @platform.ConfiguredHttpClient with { Ffi } = {
+  sendWithOptions = \req opts -> sendWithConfig (defaultClientConfig ()) (@platform.httpRequestWithOptions req opts)
 }
 
 pub layer ConfiguredRustlsHttpClientLayer : @platform.HttpClient with { HttpClientConfigProvider, Ffi } = {

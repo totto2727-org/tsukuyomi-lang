@@ -341,38 +341,103 @@ pub fn defaultResponseCacheConfig () =
     ttlMs = 60000
   }
 
-fn perfCacheControlDisallowsStoreLoop : Array String -> Int -> Int -> Bool
-fn perfCacheControlDisallowsStoreLoop directives i n =
-  if i < 0 || i >= n || i >= @array.len directives then false
+fn perfParsePositiveAgeDirective : String -> String -> Option Int
+fn perfParsePositiveAgeDirective tok prefix =
+  if not (@str.startsWith tok prefix) then None
+  else
+    let rest = @str.trim (@str.sliceClamped tok (@str.len prefix) (@str.len tok))
+    match @str.parseInt rest with
+      | Some secs -> Some secs
+      | None -> Some 0
+
+fn perfCacheControlEvalLoop : Array String -> Int -> Int -> Bool -> Option Int -> (Bool, Option Int)
+fn perfCacheControlEvalLoop directives i n allowStore minTtlOpt =
+  if not allowStore then (false, None)
+  else if i < 0 || i >= n || i >= @array.len directives then (true, minTtlOpt)
   else
     let tok = asciiLower (@str.trim (@array.at directives i))
-    if tok == "no-store" || tok == "private" || @str.startsWith tok "private=" then
-      true
+    if tok == "no-store" || tok == "no-cache" || @str.startsWith tok "no-cache=" || tok == "private" || @str.startsWith tok "private=" then
+      (false, None)
     else
-      perfCacheControlDisallowsStoreLoop directives (i + 1) n
+      let ageOpt =
+        match perfParsePositiveAgeDirective tok "s-maxage=" with
+          | Some v -> Some v
+          | None -> perfParsePositiveAgeDirective tok "max-age="
+      match ageOpt with
+        | None -> perfCacheControlEvalLoop directives (i + 1) n true minTtlOpt
+        | Some secs ->
+          if secs <= 0 then (false, None)
+          else
+            let ms = if secs > 9223372036854775 then 9223372036854775807 else secs * 1000
+            let nextMin =
+              match minTtlOpt with
+                | None -> Some ms
+                | Some prev -> Some (if ms < prev then ms else prev)
+            perfCacheControlEvalLoop directives (i + 1) n true nextMin
 
-fn perfIsResponseCacheable : Response -> Bool
-fn perfIsResponseCacheable resp =
+fn perfResponseCacheTtlMs : Response -> Int -> Option Int
+fn perfResponseCacheTtlMs resp cfgTtlMs =
   if resp.status != 200 || headerGet resp.headers "set-cookie" != None || headerGet resp.headers "vary" != None then
-    false
+    None
   else
-    match headerGet resp.headers "cache-control" with
-      | None -> true
-      | Some cc ->
-        let directives = @str.split cc ","
-        not (perfCacheControlDisallowsStoreLoop directives 0 (@array.len directives))
+    let pragmaNoCache =
+      match headerGet resp.headers "pragma" with
+        | Some p -> @str.contains (asciiLower p) "no-cache"
+        | None -> false
+    if pragmaNoCache then
+      None
+    else
+      match headerGet resp.headers "cache-control" with
+        | None -> Some cfgTtlMs
+        | Some cc ->
+          let directives = @str.split cc ","
+          let (ok, respTtlOpt) = perfCacheControlEvalLoop directives 0 (@array.len directives) true None
+          if not ok then None
+          else
+            match respTtlOpt with
+              | None -> Some cfgTtlMs
+              | Some rMs -> Some (if rMs < cfgTtlMs then rMs else cfgTtlMs)
 
-fn perfResponseCacheHandle : Option (@cache.WeightedCache String Response) -> Handler -> Request -> Response ! [HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
-fn perfResponseCacheHandle cacheOpt next req =
-  if not (perfIsMethodGet req.method) || headerGet req.headers "authorization" != None || headerGet req.headers "cookie" != None then
+fn perfIsUnsafeMethod : Method -> Bool
+fn perfIsUnsafeMethod m =
+  match m with
+    | POST -> true
+    | PUT -> true
+    | PATCH -> true
+    | DELETE -> true
+    | _ -> false
+
+fn perfKeyMatchesInvalidation : String -> String -> String -> Bool
+fn perfKeyMatchesInvalidation cacheKey hostPrefix path =
+  if not (@str.startsWith cacheKey hostPrefix) then false
+  else
+    let rest = @str.sliceClamped cacheKey (@str.len hostPrefix) (@str.len cacheKey)
+    rest == path || @str.startsWith rest (path ++ "?") || @str.startsWith rest (path ++ "/")
+
+fn perfResponseCacheHandle : Option (@cache.WeightedCache String Response) -> Int -> Handler -> Request -> Response ! [HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn perfResponseCacheHandle cacheOpt cfgTtlMs next req =
+  let host = @map.getOr req.headers "host" ""
+  let hostPrefix = @int.toString (@str.len host) ++ ":" ++ host
+  if perfIsUnsafeMethod req.method then
+    let resp = runHandler next req
+    let _ =
+      if resp.status >= 200 && resp.status < 400 then
+        match cacheOpt with
+          | Some cache ->
+            let nowMs = @otel.TimeSource.nowMs ()
+            let _ = @cache.weightedInvalidateWhereAt cache (\k -> perfKeyMatchesInvalidation k hostPrefix req.path) nowMs
+            ()
+          | None -> ()
+      else ()
+    resp
+  else if not (perfIsMethodGet req.method) || headerGet req.headers "authorization" != None || headerGet req.headers "cookie" != None then
     runHandler next req
   else
     match cacheOpt with
       | None ->
         runHandler next req
       | Some cache ->
-        let host = @map.getOr req.headers "host" ""
-        let key = @int.toString (@str.len host) ++ ":" ++ host ++ req.rawPath
+        let key = hostPrefix ++ req.rawPath
         let nowMs = @otel.TimeSource.nowMs ()
         match @cache.weightedGetOptAt cache key nowMs with
           | Some cached ->
@@ -380,17 +445,18 @@ fn perfResponseCacheHandle cacheOpt next req =
           | None ->
             let resp = runHandler next req
             let _ =
-              if perfIsResponseCacheable resp then
-                let _ = @cache.weightedPutAt cache key resp nowMs
-                ()
-              else ()
+              match perfResponseCacheTtlMs resp cfgTtlMs with
+                | Some effTtlMs ->
+                  let _ = @cache.weightedPutWithTtlAt cache key resp nowMs effTtlMs
+                  ()
+                | None -> ()
             responseWithHeader resp "x-cache" "MISS"
 
 fn perfWeighResponse : Response -> Int
 fn perfWeighResponse resp = @str.len resp.body
 
-pub fn responseCacheMiddleware : ResponseCacheConfig -> Middleware with { Async, Mut }
-pub fn responseCacheMiddleware cfg =
+pub fn responseCacheMiddlewareWithInvalidator : ResponseCacheConfig -> (Middleware, (String -> String -> Unit with { Async, Mut, @otel.TimeSource })) with { Async, Mut }
+pub fn responseCacheMiddlewareWithInvalidator cfg =
   let maxEntries = if cfg.maxEntries < 1 then 1 else cfg.maxEntries
   let maxBytes = if cfg.maxBytes < 1 then 1 else cfg.maxBytes
   let ttlMs = perfClampNonNeg cfg.ttlMs
@@ -398,6 +464,20 @@ pub fn responseCacheMiddleware cfg =
     match @cache.makeWeighted maxEntries maxBytes (@duration.millis ttlMs) perfWeighResponse with
       | Ok c -> Some c
       | Err _ -> None
-  middlewareMake "response-cache" (\next ->
-    Handler (\req -> perfResponseCacheHandle cacheOpt next req)
-  )
+  let mw =
+    middlewareMake "response-cache" (\next ->
+      Handler (\req -> perfResponseCacheHandle cacheOpt ttlMs next req)
+    )
+  let inv = \host path ->
+    match cacheOpt with
+      | None -> ()
+      | Some cache ->
+        let hp = @int.toString (@str.len host) ++ ":" ++ host
+        let _ = @cache.weightedInvalidateWhereAt cache (\k -> perfKeyMatchesInvalidation k hp path) (@otel.TimeSource.nowMs ())
+        ()
+  (mw, inv)
+
+pub fn responseCacheMiddleware : ResponseCacheConfig -> Middleware with { Async, Mut }
+pub fn responseCacheMiddleware cfg =
+  let (mw, _) = responseCacheMiddlewareWithInvalidator cfg
+  mw

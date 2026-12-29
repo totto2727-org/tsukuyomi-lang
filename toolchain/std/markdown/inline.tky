@@ -61,24 +61,17 @@ fn findClosingRun s target runLen i n =
   else
     findClosingRun s target runLen (i + 1) n
 
-fn findClosingRunWm : String -> Int -> Int -> Int -> Int -> Bool -> (Int, Bool)
-fn findClosingRunWm s target runLen i n sawAny =
-  if i >= n then (-1, sawAny)
-  else if @str.byteAtOr s i (-1) == target then
-    let found = countByteRun s target i n
-    if found == runLen then (i, true)
-    else findClosingRunWm s target runLen (i + found) n true
-  else
-    findClosingRunWm s target runLen (i + 1) n sawAny
-
 -- Absent-delimiter watermarks for a single string s (0 = unknown):
 -- 0: "**", 1: "*", 2: "__", 3: "_", 4: "~~" (flag: 1 = absent),
 -- 5: ">", 6: "]" (position: start + 1 = absent at >= start),
 -- 7: "`" (flag: 1 = no backtick byte remains),
--- 8: '"', 9: "'", 10: ")" (position: start + 1 = absent at >= start).
+-- 8: '"', 9: "'", 10: ")" (position: start + 1 = absent at >= start),
+-- 11: bareFailStart + 1, 12: bareFailEnd + 1 (whitespace-stopped failure span).
 fn newWatermarks : Unit -> MutableArray Int with { Mut }
 fn newWatermarks () =
-  let wm = @mutableArray.withCapacity 11
+  let wm = @mutableArray.withCapacity 13
+  let _ = @mutableArray.push wm 0
+  let _ = @mutableArray.push wm 0
   let _ = @mutableArray.push wm 0
   let _ = @mutableArray.push wm 0
   let _ = @mutableArray.push wm 0
@@ -91,6 +84,87 @@ fn newWatermarks () =
   let _ = @mutableArray.push wm 0
   let _ = @mutableArray.push wm 0
   wm
+
+record TickIndex {
+  built : Ref,
+  byLen : MutableMap Int (MutableArray Int),
+  cursor : MutableMap Int Int
+}
+
+fn newTickIndex : Unit -> TickIndex with { Mut }
+fn newTickIndex () =
+  TickIndex {
+    built = @ref.new 0,
+    byLen = @mutableMap.new (),
+    cursor = @mutableMap.new ()
+  }
+
+fn clearTickArrays : MutableMap Int (MutableArray Int) -> Array Int -> Int -> Int -> Unit with { Mut }
+fn clearTickArrays m keys i n =
+  if i < 0 || i >= n || i >= @array.len keys then ()
+  else
+    let k = @array.at keys i
+    let _ =
+      match @mutableMap.getOpt m k with
+        | Some arr -> @mutableArray.clear arr
+        | None -> ()
+    clearTickArrays m keys (i + 1) n
+
+fn clearTickIndex : TickIndex -> Unit with { Mut }
+fn clearTickIndex idx =
+  let keys = @mutableMap.keys idx.byLen
+  let _ = clearTickArrays idx.byLen keys 0 (@array.len keys)
+  let _ = @mutableMap.clear idx.byLen
+  @mutableMap.clear idx.cursor
+
+fn buildTickIndexLoop : String -> Int -> Int -> TickIndex -> Unit with { Mut }
+fn buildTickIndexLoop s i n idx =
+  if i >= n then ()
+  else if @str.byteAtOr s i (-1) == 96 then
+    let runLen = countByteRun s 96 i n
+    let _ =
+      match @mutableMap.getOpt idx.byLen runLen with
+        | Some arr -> @mutableArray.push arr i
+        | None ->
+          let arr = @mutableArray.new ()
+          let _ = @mutableArray.push arr i
+          let _ = @mutableMap.set idx.byLen runLen arr
+          @mutableMap.set idx.cursor runLen 0
+    buildTickIndexLoop s (i + runLen) n idx
+  else
+    buildTickIndexLoop s (i + 1) n idx
+
+fn ensureTickIndex : TickIndex -> String -> Int -> Unit with { Mut }
+fn ensureTickIndex idx s n =
+  if @ref.get idx.built != 0 then ()
+  else
+    let _ = @ref.set idx.built 1
+    buildTickIndexLoop s 0 n idx
+
+fn advanceTickCursor : MutableArray Int -> Int -> Int -> Int -> Int with { Mut }
+fn advanceTickCursor arr ci n minPos =
+  if ci < 0 || ci >= n || ci >= @mutableArray.len arr then -1
+  else
+    let pos = @mutableArray.at arr ci
+    if pos >= minPos then ci
+    else advanceTickCursor arr (ci + 1) n minPos
+
+fn findClosingRunIdx : TickIndex -> String -> Int -> Int -> Int -> Int with { Mut }
+fn findClosingRunIdx idx s runLen minPos n =
+  let _ = ensureTickIndex idx s n
+  match @mutableMap.getOpt idx.byLen runLen with
+    | None -> -1
+    | Some arr ->
+      let c0 = @mutableMap.getOr idx.cursor runLen 0
+      let an = @mutableArray.len arr
+      let nextC = advanceTickCursor arr c0 an minPos
+      if nextC < 0 || nextC >= @mutableArray.len arr then
+        let _ = @mutableMap.set idx.cursor runLen an
+        -1
+      else
+        let pos = @mutableArray.at arr nextC
+        let _ = @mutableMap.set idx.cursor runLen nextC
+        pos
 
 fn wmFlagAbsent : MutableArray Int -> Int -> Bool with { Mut }
 fn wmFlagAbsent wm slot =
@@ -115,27 +189,40 @@ fn wmMarkPos wm slot startPos =
     if prev == 0 || next < prev then @mutableArray.setAt wm slot next else ()
   else ()
 
-fn scanBareDestWm : String -> Int -> Int -> Int -> MutableBuffer -> Bool -> (String, Int, Bool) with { Mut }
-fn scanBareDestWm s i n parenDepth buf sawCloseParen =
-  if i >= n then (@mutableBuffer.toString buf, -1, sawCloseParen)
+fn scanBareDestWm : String -> Int -> Int -> Int -> MutableBuffer -> Bool -> Bool -> (String, Int, Bool, Bool, Bool) with { Mut }
+fn scanBareDestWm s i n parenDepth buf sawCloseParen sawEscape =
+  if i >= n then (@mutableBuffer.toString buf, -1, sawCloseParen, sawEscape, false)
   else
     let b = @str.byteAtOr s i (-1)
     if b == 92 && i + 1 < n then
       let _ = @mutableBuffer.pushByte buf (@str.byteAtOr s (i + 1) (-1))
-      scanBareDestWm s (i + 2) n parenDepth buf sawCloseParen
+      scanBareDestWm s (i + 2) n parenDepth buf sawCloseParen true
     else if b == 40 then
       let _ = @mutableBuffer.pushByte buf b
-      scanBareDestWm s (i + 1) n (parenDepth + 1) buf sawCloseParen
+      scanBareDestWm s (i + 1) n (parenDepth + 1) buf sawCloseParen sawEscape
     else if b == 41 then
-      if parenDepth == 0 then (@mutableBuffer.toString buf, i, true)
+      if parenDepth == 0 then (@mutableBuffer.toString buf, i, true, sawEscape, false)
       else
         let _ = @mutableBuffer.pushByte buf b
-        scanBareDestWm s (i + 1) n (parenDepth - 1) buf true
+        scanBareDestWm s (i + 1) n (parenDepth - 1) buf true sawEscape
     else if b == 32 || b == 9 || b == 10 then
-      (@mutableBuffer.toString buf, i, sawCloseParen)
+      (@mutableBuffer.toString buf, i, sawCloseParen, sawEscape, false)
     else
       let _ = @mutableBuffer.pushByte buf b
-      scanBareDestWm s (i + 1) n parenDepth buf sawCloseParen
+      scanBareDestWm s (i + 1) n parenDepth buf sawCloseParen sawEscape
+
+fn wmBareFailHit : MutableArray Int -> Int -> Bool with { Mut }
+fn wmBareFailHit wm pos =
+  let fs = @mutableArray.getOr wm 11 0
+  let fe = @mutableArray.getOr wm 12 0
+  fs > 0 && fe > fs && pos >= fs - 1 && pos < fe - 1
+
+fn wmRecordBareFail : MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn wmRecordBareFail wm startPos endPos =
+  if startPos >= 0 && endPos > startPos && @mutableArray.len wm > 12 then
+    let _ = @mutableArray.setAt wm 11 (startPos + 1)
+    @mutableArray.setAt wm 12 (endPos + 1)
+  else ()
 
 fn parseLinkTargetWm : String -> Int -> Int -> MutableArray Int -> Option (Int, String, String) with { Mut }
 fn parseLinkTargetWm s pos n wm =
@@ -144,20 +231,22 @@ fn parseLinkTargetWm s pos n wm =
     let p = skipInlineSpaces s (pos + 1) n
     if p >= n then None
     else
-      let (dest, afterDest) =
+      let (dest, afterDest, bareFailEnd) =
         if @str.byteAtOr s p (-1) == 60 then
-          if wmPosAbsent wm 5 (p + 1) then ("", -1)
+          if wmPosAbsent wm 5 (p + 1) then ("", -1, -1)
           else
             let gt = findByteFrom s 62 (p + 1) n
             if gt < 0 then
               let _ = wmMarkPos wm 5 (p + 1)
-              ("", -1)
-            else (@str.sliceClamped s (p + 1) gt, gt + 1)
-        else if wmPosAbsent wm 10 p then ("", -1)
+              ("", -1, -1)
+            else (@str.sliceClamped s (p + 1) gt, gt + 1, -1)
+        else if wmPosAbsent wm 10 p || wmBareFailHit wm p then ("", -1, -1)
         else
-          let (d, ad, sawClose) = scanBareDestWm s p n 0 (@mutableBuffer.new ()) false
-          let _ = if ad < 0 && not sawClose then wmMarkPos wm 10 p else ()
-          (d, ad)
+          let bareLim = if n - p > 4096 then p + 4096 else n
+          let (d, ad, sawClose, sawEsc, _) = scanBareDestWm s p bareLim 0 (@mutableBuffer.new ()) false false
+          let _ = if ad < 0 && bareLim == n && not sawClose then wmMarkPos wm 10 p else ()
+          let failEnd = if ad >= 0 && not sawClose && not sawEsc then ad else -1
+          (d, ad, failEnd)
       if afterDest < 0 then None
       else
         let p2 = skipInlineSpaces s afterDest n
@@ -166,19 +255,26 @@ fn parseLinkTargetWm s pos n wm =
         else if p2 < n && (@str.byteAtOr s p2 (-1) == 34 || @str.byteAtOr s p2 (-1) == 39) then
           let q = @str.byteAtOr s p2 (-1)
           let qSlot = if q == 34 then 8 else 9
-          if wmPosAbsent wm qSlot (p2 + 1) then None
+          if wmPosAbsent wm qSlot (p2 + 1) then
+            let _ = if bareFailEnd > p then wmRecordBareFail wm p bareFailEnd else ()
+            None
           else
             let qEnd = findByteFrom s q (p2 + 1) n
             if qEnd < 0 then
               let _ = wmMarkPos wm qSlot (p2 + 1)
+              let _ = if bareFailEnd > p then wmRecordBareFail wm p bareFailEnd else ()
               None
             else
               let title = @str.sliceClamped s (p2 + 1) qEnd
               let p3 = skipInlineSpaces s (qEnd + 1) n
               if p3 < n && @str.byteAtOr s p3 (-1) == 41 then
                 Some (p3 + 1, dest, title)
-              else None
-        else None
+              else
+                let _ = if bareFailEnd > p then wmRecordBareFail wm p bareFailEnd else ()
+                None
+        else
+          let _ = if bareFailEnd > p then wmRecordBareFail wm p bareFailEnd else ()
+          None
 
 fn findClosingDelim : String -> String -> Int -> Int -> Int
 fn findClosingDelim s delim i n =
@@ -371,8 +467,8 @@ fn normalizeRefLabel s = mdLower (@str.trim s)
 
 fn parseInlinesLoop :
   Flavor -> Map String (String, String) -> String -> Int -> Int ->
-  MutableBuffer -> MutableArray Inline -> MutableArray Int -> Unit with { Mut }
-fn parseInlinesLoop flavor refs s pos n textBuf out wm =
+  MutableBuffer -> MutableArray Inline -> MutableArray Int -> TickIndex -> Unit with { Mut }
+fn parseInlinesLoop flavor refs s pos n textBuf out wm ticks =
   if pos >= n then
     flushTextBuf textBuf out
   else
@@ -382,13 +478,13 @@ fn parseInlinesLoop flavor refs s pos n textBuf out wm =
       if nxt == 10 then
         let _ = flushTextBuf textBuf out
         let _ = @mutableArray.push out (Break HardBreak)
-        parseInlinesLoop flavor refs s (pos + 2) n textBuf out wm
+        parseInlinesLoop flavor refs s (pos + 2) n textBuf out wm ticks
       else if isAsciiPunct nxt then
         let _ = @mutableBuffer.pushByte textBuf nxt
-        parseInlinesLoop flavor refs s (pos + 2) n textBuf out wm
+        parseInlinesLoop flavor refs s (pos + 2) n textBuf out wm ticks
       else
         let _ = @mutableBuffer.pushByte textBuf b
-        parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm
+        parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm ticks
     else if b == 10 then
       let curLen = @mutableBuffer.len textBuf
       let isHard =
@@ -405,23 +501,20 @@ fn parseInlinesLoop flavor refs s pos n textBuf out wm =
         else
           let _ = flushTextBuf textBuf out
           @mutableArray.push out (Break SoftBreak)
-      parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm
+      parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm ticks
     else if b == 96 then
       let runLen = countByteRun s 96 pos n
       let closePos =
         if wmFlagAbsent wm 7 then -1
-        else
-          let (found, sawAny) = findClosingRunWm s 96 runLen (pos + runLen) n false
-          let _ = if found < 0 && not sawAny then wmSetFlag wm 7 else ()
-          found
+        else findClosingRunIdx ticks s runLen (pos + runLen) n
       if closePos >= 0 then
         let _ = flushTextBuf textBuf out
         let rawCode = @str.sliceClamped s (pos + runLen) closePos
         let _ = @mutableArray.push out (CodeSpan (@str.trim rawCode))
-        parseInlinesLoop flavor refs s (closePos + runLen) n textBuf out wm
+        parseInlinesLoop flavor refs s (closePos + runLen) n textBuf out wm ticks
       else
         let _ = @mutableBuffer.pushStr textBuf (@str.sliceClamped s pos (pos + runLen))
-        parseInlinesLoop flavor refs s (pos + runLen) n textBuf out wm
+        parseInlinesLoop flavor refs s (pos + runLen) n textBuf out wm ticks
     else if b == 42 || b == 95 then
       let isStar = b == 42
       let s2 = if isStar then 0 else 2
@@ -438,10 +531,10 @@ fn parseInlinesLoop flavor refs s pos n textBuf out wm =
           let _ = flushTextBuf textBuf out
           let inner = @str.sliceClamped s (pos + 2) closePos
           let _ = @mutableArray.push out (Strong (parseInlinesWithRefs flavor refs inner))
-          parseInlinesLoop flavor refs s (closePos + 2) n textBuf out wm
+          parseInlinesLoop flavor refs s (closePos + 2) n textBuf out wm ticks
         else
           let _ = @mutableBuffer.pushByte textBuf b
-          parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm
+          parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm ticks
       else
         let closePos =
           if wmFlagAbsent wm s1 then -1
@@ -458,10 +551,10 @@ fn parseInlinesLoop flavor refs s pos n textBuf out wm =
           let _ = flushTextBuf textBuf out
           let inner = @str.sliceClamped s (pos + 1) closePos
           let _ = @mutableArray.push out (Emphasis (parseInlinesWithRefs flavor refs inner))
-          parseInlinesLoop flavor refs s (closePos + 1) n textBuf out wm
+          parseInlinesLoop flavor refs s (closePos + 1) n textBuf out wm ticks
         else
           let _ = @mutableBuffer.pushByte textBuf b
-          parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm
+          parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm ticks
     else if flavor.strikethrough && b == 126 && pos + 1 < n && @str.byteAtOr s (pos + 1) (-1) == 126 then
       let closePos =
         if wmFlagAbsent wm 4 then -1
@@ -473,10 +566,10 @@ fn parseInlinesLoop flavor refs s pos n textBuf out wm =
         let _ = flushTextBuf textBuf out
         let inner = @str.sliceClamped s (pos + 2) closePos
         let _ = @mutableArray.push out (Strike (parseInlinesWithRefs flavor refs inner))
-        parseInlinesLoop flavor refs s (closePos + 2) n textBuf out wm
+        parseInlinesLoop flavor refs s (closePos + 2) n textBuf out wm ticks
       else
         let _ = @mutableBuffer.pushStr textBuf "~~"
-        parseInlinesLoop flavor refs s (pos + 2) n textBuf out wm
+        parseInlinesLoop flavor refs s (pos + 2) n textBuf out wm ticks
     else if b == 33 && pos + 1 < n && @str.byteAtOr s (pos + 1) (-1) == 91 then
       let closeBr = findMatchingBracket s (pos + 1) n 0
       if closeBr >= 0 then
@@ -487,13 +580,13 @@ fn parseInlinesLoop flavor refs s pos n textBuf out wm =
             let _ = flushTextBuf textBuf out
             let ld = LinkData { dest = dest, title = title, label = parseInlinesWithRefs flavor refs altText }
             let _ = @mutableArray.push out (Image ld)
-            parseInlinesLoop flavor refs s afterPos n textBuf out wm
+            parseInlinesLoop flavor refs s afterPos n textBuf out wm ticks
           | None ->
             let _ = @mutableBuffer.pushByte textBuf b
-            parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm
+            parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm ticks
       else
         let _ = @mutableBuffer.pushByte textBuf b
-        parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm
+        parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm ticks
     else if b == 91 then
       let closeBr = findMatchingBracket s pos n 0
       if closeBr >= 0 then
@@ -505,7 +598,7 @@ fn parseInlinesLoop flavor refs s pos n textBuf out wm =
             let _ = flushTextBuf textBuf out
             let ld = LinkData { dest = dest, title = title, label = parseInlinesWithRefs flavor refs labelText }
             let _ = @mutableArray.push out (Link ld)
-            parseInlinesLoop flavor refs s afterPos n textBuf out wm
+            parseInlinesLoop flavor refs s afterPos n textBuf out wm ticks
           | None ->
             if closeBr + 1 < n && @str.byteAtOr s (closeBr + 1) (-1) == 91 then
               let refEnd =
@@ -522,13 +615,13 @@ fn parseInlinesLoop flavor refs s pos n textBuf out wm =
                   let _ = flushTextBuf textBuf out
                   let ld = LinkData { dest = dest, title = title, label = parseInlinesWithRefs flavor refs labelText }
                   let _ = @mutableArray.push out (Link ld)
-                  parseInlinesLoop flavor refs s (refEnd + 1) n textBuf out wm
+                  parseInlinesLoop flavor refs s (refEnd + 1) n textBuf out wm ticks
                 else
                   let _ = @mutableBuffer.pushByte textBuf b
-                  parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm
+                  parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm ticks
               else
                 let _ = @mutableBuffer.pushByte textBuf b
-                parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm
+                parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm ticks
             else
               let key = normalizeRefLabel labelText
               if @map.has refs key then
@@ -536,34 +629,34 @@ fn parseInlinesLoop flavor refs s pos n textBuf out wm =
                 let _ = flushTextBuf textBuf out
                 let ld = LinkData { dest = dest, title = title, label = parseInlinesWithRefs flavor refs labelText }
                 let _ = @mutableArray.push out (Link ld)
-                parseInlinesLoop flavor refs s (closeBr + 1) n textBuf out wm
+                parseInlinesLoop flavor refs s (closeBr + 1) n textBuf out wm ticks
               else
                 let _ = @mutableBuffer.pushByte textBuf b
-                parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm
+                parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm ticks
       else
         let _ = @mutableBuffer.pushByte textBuf b
-        parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm
+        parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm ticks
     else if b == 60 then
       match tryParseAngleAutolink s pos n with
         | Some auto ->
           let (afterPos, linkNode) = auto
           let _ = flushTextBuf textBuf out
           let _ = @mutableArray.push out linkNode
-          parseInlinesLoop flavor refs s afterPos n textBuf out wm
+          parseInlinesLoop flavor refs s afterPos n textBuf out wm ticks
         | None ->
           if isRawHtmlStart s pos n && not (wmPosAbsent wm 5 (pos + 1)) then
             let gt = findByteFrom s 62 (pos + 1) n
             if gt > pos + 1 then
               let _ = flushTextBuf textBuf out
               let _ = @mutableArray.push out (RawHtml (@str.sliceClamped s pos (gt + 1)))
-              parseInlinesLoop flavor refs s (gt + 1) n textBuf out wm
+              parseInlinesLoop flavor refs s (gt + 1) n textBuf out wm ticks
             else
               let _ = if gt < 0 then wmMarkPos wm 5 (pos + 1) else ()
               let _ = @mutableBuffer.pushByte textBuf b
-              parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm
+              parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm ticks
           else
             let _ = @mutableBuffer.pushByte textBuf b
-            parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm
+            parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm ticks
     else if flavor.autolinks && (pos == 0 || not (isAlphaNum (@str.byteAtOr s (pos - 1) (-1)))) &&
       ((pos + 8 <= n && @str.sliceClamped s pos (pos + 8) == "https://") ||
         (pos + 7 <= n && @str.sliceClamped s pos (pos + 7) == "http://") ||
@@ -575,22 +668,22 @@ fn parseInlinesLoop flavor refs s pos n textBuf out wm =
         let _ = flushTextBuf textBuf out
         let ld = LinkData { dest = dest, title = "", label = [Text urlRaw] }
         let _ = @mutableArray.push out (Link ld)
-        parseInlinesLoop flavor refs s endU n textBuf out wm
+        parseInlinesLoop flavor refs s endU n textBuf out wm ticks
       else
         let _ = @mutableBuffer.pushByte textBuf b
-        parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm
+        parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm ticks
     else if b == 38 then
       match tryDecodeMdEntity s pos n with
         | Some decoded ->
           let (afterPos, cp) = decoded
           let _ = mdPushUtf8 textBuf cp
-          parseInlinesLoop flavor refs s afterPos n textBuf out wm
+          parseInlinesLoop flavor refs s afterPos n textBuf out wm ticks
         | None ->
           let _ = @mutableBuffer.pushByte textBuf b
-          parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm
+          parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm ticks
     else
       let _ = @mutableBuffer.pushByte textBuf b
-      parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm
+      parseInlinesLoop flavor refs s (pos + 1) n textBuf out wm ticks
 
 fn isAlphaNum : Int -> Bool
 fn isAlphaNum b =
@@ -609,7 +702,9 @@ pub fn parseInlinesWithRefs flavor refs text =
     let textBuf = @mutableBuffer.new ()
     let out = @mutableArray.new ()
     let wm = newWatermarks ()
-    let _ = parseInlinesLoop flavor refs text 0 (@str.len text) textBuf out wm
+    let ticks = newTickIndex ()
+    let _ = parseInlinesLoop flavor refs text 0 (@str.len text) textBuf out wm ticks
+    let _ = clearTickIndex ticks
     @mutableArray.toArray out)
 
 pub fn parseInlines : Flavor -> String -> Array Inline

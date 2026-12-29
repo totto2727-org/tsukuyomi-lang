@@ -260,6 +260,8 @@ fn parseDoubleQuotedLoop s pos n lineNo buf =
           let cp = parseHexN s (pos + 2) n 4 0
           if cp < 0 then
             yamlErr InvalidEscape lineNo (pos + 1) "invalid \\uXXXX escape"
+          else if cp >= 55296 && cp <= 57343 then
+            yamlErr InvalidEscape lineNo (pos + 1) "UTF-16 surrogate codepoint is not allowed in \\uXXXX escape"
           else
             let _ = pushUtf8 buf cp
             parseDoubleQuotedLoop s (pos + 6) n lineNo buf
@@ -771,6 +773,34 @@ fn parseFlowSeq st s pos n depth lineNo acc =
       else
         yamlErr UnexpectedChar lineNo (p2 + 1) "expected ',' or ']' in flow sequence"
 
+fn parseFlowKey : YState -> String -> Int -> Int -> Int -> Int -> (Int, Value, Bool) ! [YamlError] with { Mut }
+fn parseFlowKey st s pos n depth lineNo =
+  if depth > st.opts.maxDepth then
+    yamlErr DepthLimitExceeded lineNo (pos + 1) "maximum YAML nesting depth exceeded"
+  else
+    let p = skipFlowWs s pos n
+    if p >= n then
+      yamlErr UnexpectedEof lineNo (p + 1) "unexpected end of flow mapping key"
+    else
+      let (anchor, tag, p1) = parseProps s p n lineNo
+      let p2 = skipFlowWs s p1 n
+      let b = if p2 < n then @str.byteAtOr s p2 (-1) else -1
+      let keyQuoted = b == 34 || b == 39 || @str.len tag > 0
+      let _ =
+        if @str.len anchor > 0 then
+          if @mutableSet.has st.defining anchor then
+            yamlErr AliasCycle lineNo (p + 1) ("anchor '&" ++ anchor ++ "' is already being defined")
+          else
+            @mutableSet.add st.defining anchor
+        else ()
+      let (nextP, val) = parseFlowAtom st s p2 n depth lineNo tag
+      let _ =
+        if @str.len anchor > 0 then
+          let _ = @mutableSet.remove st.defining anchor
+          @mutableMap.set st.anchors anchor val
+        else ()
+      (nextP, val, keyQuoted)
+
 fn parseFlowMap :
   YState -> String -> Int -> Int -> Int -> Int -> MapBuilder -> MutableArray Value ->
   (Int, Value) ! [YamlError] with { Mut }
@@ -781,7 +811,7 @@ fn parseFlowMap st s pos n depth lineNo entries merges =
   else if @str.byteAtOr s p (-1) == 125 then
     (p + 1, finalizeMergedMap entries merges lineNo)
   else
-    let (pk, keyVal) = parseFlowValue st s p n depth lineNo
+    let (pk, keyVal, keyQuoted) = parseFlowKey st s p n depth lineNo
     let keyStr = scalarToKey keyVal
     let p1 = skipFlowWs s pk n
     if p1 >= n || @str.byteAtOr s p1 (-1) != 58 then
@@ -789,7 +819,7 @@ fn parseFlowMap st s pos n depth lineNo entries merges =
     else
       let (pv, val) = parseFlowValue st s (p1 + 1) n depth lineNo
       let _ =
-        if keyStr == "<<" then
+        if not keyQuoted && keyStr == "<<" then
           @mutableArray.push merges val
         else
           insertMapEntry st.opts.duplicateKeys entries keyStr val lineNo
@@ -1031,23 +1061,28 @@ fn nextContentLine st idx =
     else
       idx
 
-fn parseKeyText : String -> Int -> Int -> String ! [YamlError]
-fn parseKeyText raw lineNo col =
+fn parseKeyInfo : String -> Int -> Int -> (String, Bool) ! [YamlError]
+fn parseKeyInfo raw lineNo col =
   let s = @str.trim raw
   let n = @str.len s
-  if n == 0 then ""
+  if n == 0 then ("", false)
   else
     let b0 = @str.at s 0
     if b0 == 34 then
       let (_, k) = parseDoubleQuoted s 0 lineNo
-      k
+      (k, true)
     else if b0 == 39 then
       let (_, k) = parseSingleQuoted s 0 lineNo
-      k
+      (k, true)
     else if b0 == 38 || b0 == 33 then
-      let (_, _, restPos) = parseProps s 0 n lineNo
-      parseKeyText (@str.sliceClamped s restPos n) lineNo (col + restPos)
-    else s
+      let (_, tag, restPos) = parseProps s 0 n lineNo
+      let (k, innerQuoted) = parseKeyInfo (@str.sliceClamped s restPos n) lineNo (col + restPos)
+      (k, innerQuoted || @str.len tag > 0)
+    else (s, false)
+
+fn isPlainMergeKey : String -> Bool -> Bool
+fn isPlainMergeKey keyStr keyQuoted =
+  not keyQuoted && keyStr == "<<"
 
 -- ---- Recursive Block Parser ----
 
@@ -1207,13 +1242,13 @@ fn parseBlockSeq st idx seqIndent depth acc =
               if colonIdx >= 0 then
                 -- Compact mapping inside sequence: `- key: val`
                 let keyRaw = @str.sliceClamped cleanItem 0 colonIdx
-                let keyStr = parseKeyText keyRaw (cur + 1) (itemIndent + 1)
+                let (keyStr, keyQuoted) = parseKeyInfo keyRaw (cur + 1) (itemIndent + 1)
                 let valRest = @str.sliceClamped cleanItem (colonIdx + 1) (@str.len cleanItem)
                 let (afterFirst, firstVal) = parseInlineOrNested st valRest cur itemIndent (depth + 1) (cur + 1) (itemIndent + colonIdx + 2)
                 let entries = newMapBuilder ()
                 let merges = @mutableArray.new ()
                 let _ =
-                  if keyStr == "<<" then
+                  if isPlainMergeKey keyStr keyQuoted then
                     @mutableArray.push merges firstVal
                   else
                     insertMapEntry st.opts.duplicateKeys entries keyStr firstVal (cur + 1)
@@ -1258,11 +1293,11 @@ fn parseBlockMap st idx mapIndent depth entries merges =
           yamlErr UnexpectedChar (cur + 1) (ind + 1) "expected ':' in block mapping"
         else
           let keyRaw = @str.sliceClamped rest 0 colonIdx
-          let keyStr = parseKeyText keyRaw (cur + 1) (ind + 1)
+          let (keyStr, keyQuoted) = parseKeyInfo keyRaw (cur + 1) (ind + 1)
           let valRest = @str.sliceClamped rest (colonIdx + 1) (@str.len rest)
           let (nextIdx, val) = parseInlineOrNested st valRest cur mapIndent depth (cur + 1) (ind + colonIdx + 2)
           let _ =
-            if keyStr == "<<" then
+            if isPlainMergeKey keyStr keyQuoted then
               @mutableArray.push merges val
             else
               insertMapEntry st.opts.duplicateKeys entries keyStr val (cur + 1)

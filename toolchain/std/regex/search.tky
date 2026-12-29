@@ -18,14 +18,24 @@ fn reverseNode node =
     | RAlt xs -> RAlt (reverseNodes xs (@array.len xs - 1) (@mutableArray.new ()))
     | _ -> node
 
-fn reverseProgram : RNode -> Option DfaProgram with { Mut }
-fn reverseProgram ast =
+fn reverseProgramBudgeted : RNode -> DfaBudget -> Option DfaProgram with { Mut }
+fn reverseProgramBudgeted ast budget =
   let out = @mutableArray.new ()
   let _ = compileNode (reverseNode ast) out
   let _ = emitInst out IMatch
-  match byteProgram (@mutableArray.toArray out) 0 true with
-    | Some nfa -> dfaBuildProgram nfa true
+  match byteProgramBudgeted (@mutableArray.toArray out) 0 true budget with
+    | Some nfa ->
+      let byteCost = nfa.size * 5 + 256
+      match dfaBuildProgramBudgeted nfa true budget with
+        | Some rev -> Some rev
+        | None ->
+          let _ = refundBudget budget byteCost
+          None
     | None -> None
+
+fn reverseProgram : RNode -> Option DfaProgram with { Mut }
+fn reverseProgram ast =
+  reverseProgramBudgeted ast (newUnboundedDfaBudget ())
 
 fn dfaStart : DfaProgram -> Bool -> Int
 fn dfaStart d bol = if bol then d.startStateBol else d.startState
@@ -177,3 +187,101 @@ fn scanAllRanges c s limit =
               | None -> finishScalarScan c s limit st (-1) out
               | Some rev -> denseRanges c d rev s slen st (-1) limit out
     MatchRanges { ranges = @mutableArray.toArray out, excess = excess })
+
+-- ---- Reusable capture extraction scratch ----
+
+record CaptureScratch {
+  clist : MutableArray Thread,
+  nlist : MutableArray Thread,
+  visited : MutableArray Int,
+  gen : Ref
+}
+
+fn newCaptureScratch : CompiledRegex -> CaptureScratch with { Mut }
+fn newCaptureScratch c =
+  let m = @array.len c.insts
+  CaptureScratch {
+    clist = @mutableArray.withCapacity m,
+    nlist = @mutableArray.withCapacity m,
+    visited = makeIntArray m 0,
+    gen = @ref.new 0
+  }
+
+fn findFirstPikeMatch : Array Inst -> MutableArray Thread -> Int -> Int -> Option (Array Int) with { Mut }
+fn findFirstPikeMatch insts clist i cn =
+  if i < 0 || i >= cn || i >= @mutableArray.len clist then
+    None
+  else
+    let th = @mutableArray.at clist i
+    if th.pc < 0 || th.pc >= @array.len insts then
+      findFirstPikeMatch insts clist (i + 1) cn
+    else
+      match @array.at insts th.pc with
+        | IMatch -> Some th.slots
+        | _ -> findFirstPikeMatch insts clist (i + 1) cn
+
+fn pikeFixedEndLoop : Array Inst -> String -> Int -> Int -> Int -> MutableArray Thread -> MutableArray Thread -> MutableArray Int -> Int -> Option (Array Int) with { Mut }
+fn pikeFixedEndLoop insts s pos me slen clist nlist visited gen =
+  if pos > me then None
+  else if pos == me then
+    findFirstPikeMatch insts clist 0 (@mutableArray.len clist)
+  else
+    let packed = scalarPacked s pos
+    let ch = packed / 8
+    let nextPos = pos + packed % 8
+    if nextPos > me then
+      None
+    else
+      let nextGen = gen + 1
+      let _ = @mutableArray.clear nlist
+      let _ =
+        stepPikeThreads insts s pos slen ch nextPos clist 0 (@mutableArray.len clist) nlist visited nextGen false
+      if @mutableArray.len nlist == 0 then
+        None
+      else
+        pikeFixedEndLoop insts s nextPos me slen nlist clist visited nextGen
+
+fn capturesAtKnownEndScratch : CompiledRegex -> String -> Int -> Int -> CaptureScratch -> Option Captures with { Mut }
+fn capturesAtKnownEndScratch c s startPos endPos scratch =
+  let slen = @str.len s
+  if startPos < 0 || endPos < startPos || endPos > slen then
+    None
+  else if c.numGroups == 0 then
+    Some (Captures { full = spanMatch s startPos endPos, groups = @array.empty () })
+  else
+    let numSlots = (c.numGroups + 1) * 2
+    let gen0 = @ref.get scratch.gen + 1
+    let _ = @mutableArray.clear scratch.clist
+    let _ = @mutableArray.clear scratch.nlist
+    let _ = addPikeThread c.insts s c.entryPc (emptySlots numSlots) startPos slen scratch.clist scratch.visited gen0
+    match pikeFixedEndLoop c.insts s startPos endPos slen scratch.clist scratch.nlist scratch.visited gen0 with
+      | Some slots ->
+        let _ = @ref.set scratch.gen (gen0 + (endPos - startPos) + 2)
+        Some (buildCaptures s c.numGroups slots)
+      | None ->
+        let _ = @ref.set scratch.gen (gen0 + (endPos - startPos) + 2)
+        None
+
+fn capturesAtKnownEnd : CompiledRegex -> String -> Int -> Int -> Option Captures
+fn capturesAtKnownEnd c s startPos endPos =
+  let slen = @str.len s
+  if startPos < 0 || endPos < startPos || endPos > slen then
+    None
+  else if c.numGroups == 0 then
+    Some (Captures { full = spanMatch s startPos endPos, groups = @array.empty () })
+  else
+    @mut.withLocalMut (\() ->
+      let scratch = newCaptureScratch c
+      capturesAtKnownEndScratch c s startPos endPos scratch)
+
+fn extractCapturesLoop : CompiledRegex -> String -> Array (Int, Int) -> Int -> Int -> CaptureScratch -> MutableArray Captures -> Unit with { Mut }
+fn extractCapturesLoop c s ranges i n scratch out =
+  if i < 0 || i >= n || i >= @array.len ranges then
+    ()
+  else
+    let (ms, me) = @array.at ranges i
+    let _ =
+      match capturesAtKnownEndScratch c s ms me scratch with
+        | Some cap -> @mutableArray.push out cap
+        | None -> ()
+    extractCapturesLoop c s ranges (i + 1) n scratch out

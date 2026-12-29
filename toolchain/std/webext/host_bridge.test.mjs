@@ -7,7 +7,7 @@ function event() {
   return {
     addListener: fn => listeners.add(fn),
     removeListener: fn => listeners.delete(fn),
-    emit: value => listeners.forEach(fn => fn(value)),
+    emit: (value, sender) => listeners.forEach(fn => fn(value, sender)),
     listeners,
   }
 }
@@ -16,14 +16,17 @@ const immediate = {promise: thunk => thunk()}
 test('Port and listener close in reverse acquisition order', async () => {
   const onMessage = event()
   const disconnected = []
-  const runtime = {onMessage, connect: ({name}) => ({
+  const runtime = {id: 'ext-self', onMessage, connect: ({name}) => ({
     onMessage: event(), onDisconnect: event(),
     disconnect: () => disconnected.push(name),
   })}
   const host = createWebExtHost({runtime}, immediate)
   const service = host.services.WebExtRuntime
   const listener = await service.listen('runtime.onMessage')
-  onMessage.emit({ok: true})
+  onMessage.emit({ok: false}, {id: 'ext-other'})
+  onMessage.emit({ok: false}, undefined)
+  assert.equal(await service.pollJson(listener), '')
+  onMessage.emit({ok: true}, {id: 'ext-self'})
   assert.equal(await service.pollJson(listener), '{"ok":true}')
   assert.equal(await service.pollJson(listener), '')
   await service.connect('first')

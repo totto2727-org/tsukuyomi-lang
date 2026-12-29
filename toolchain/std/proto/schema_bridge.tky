@@ -115,9 +115,9 @@ fn finishPacked specs i packed out =
         | Some values -> @mutableMap.set out spec.jsonName (@json.JArray (@mutableArray.toArray values))
     finishPacked specs (i + 1) packed out
 
-fn applyFieldToMap :
-  FieldSpec -> WireValue -> Int -> Int -> MutableMap String @json.JsonValue -> MutableMap String (MutableArray @json.JsonValue) -> Unit ! [ProtoError] with { Mut }
-fn applyFieldToMap spec val depth maxDepth out packed =
+fn applyFieldToMapWithBudget :
+  FieldSpec -> WireValue -> Int -> Int -> MutableArray Int -> MutableMap String @json.JsonValue -> MutableMap String (MutableArray @json.JsonValue) -> Unit ! [ProtoError] with { Mut }
+fn applyFieldToMapWithBudget spec val depth maxDepth budgetBox out packed =
   match spec.kind with
     | PfInt32 ->
       match val with
@@ -157,7 +157,12 @@ fn applyFieldToMap spec val depth maxDepth out packed =
         | _ -> fail WireTypeMismatch 0 spec.fieldNumber "expected fixed64"
     | PfString ->
       match val with
-        | WBytes bs -> @mutableMap.set out spec.jsonName (@json.JString (@binary.bytesToString bs))
+        | WBytes bs ->
+          let s = @binary.bytesToString bs
+          if not (@unicode.isValidUtf8 s) then
+            fail InvalidUtf8 0 spec.fieldNumber "protobuf string field contains invalid UTF-8"
+          else
+            @mutableMap.set out spec.jsonName (@json.JString s)
         | _ -> fail WireTypeMismatch 0 spec.fieldNumber "expected length-delimited string"
     | PfBytes ->
       match val with
@@ -190,50 +195,100 @@ fn applyFieldToMap spec val depth maxDepth out packed =
     | PfSubmessage subDesc ->
       match val with
         | WBytes bs ->
-          let subDecoded = decodeToJsonAtDepth subDesc bs (depth + 1) maxDepth
+          let subDecoded = decodeRangeToJson subDesc (decoderWithMaxDepth bs maxDepth) (depth + 1) maxDepth budgetBox
           @mutableMap.set out spec.jsonName subDecoded.json
         | _ -> fail WireTypeMismatch 0 spec.fieldNumber "expected length-delimited submessage"
 
-fn decodeToJsonAtDepth : Descriptor -> Array Int -> Int -> Int -> DecodedWithUnknown ! [ProtoError]
-fn decodeToJsonAtDepth desc bytes depth maxDepth =
+fn applyFieldToMap :
+  FieldSpec -> WireValue -> Int -> Int -> MutableMap String @json.JsonValue -> MutableMap String (MutableArray @json.JsonValue) -> Unit ! [ProtoError] with { Mut }
+fn applyFieldToMap spec val depth maxDepth out packed =
+  applyFieldToMapWithBudget spec val depth maxDepth (makeDecodeBudget 65536) out packed
+
+fn makeDecodeBudget : Int -> MutableArray Int with { Mut }
+fn makeDecodeBudget initial =
+  let box = @mutableArray.new ()
+  let _ = @mutableArray.push box initial
+  box
+
+fn consumeDecodeBudget : MutableArray Int -> Int -> Int -> Unit ! [ProtoError] with { Mut }
+fn consumeDecodeBudget budgetBox cost fieldNumber =
+  if @mutableArray.len budgetBox == 0 then
+    fail InvalidLength 0 fieldNumber "protobuf decode budget exceeded"
+  else
+    let rem = @mutableArray.at budgetBox 0
+    if cost < 0 || cost > rem then
+      fail InvalidLength 0 fieldNumber "protobuf decode budget exceeded"
+    else
+      let _ = @mutableArray.set budgetBox 0 (rem - cost)
+      ()
+
+fn decodeRangeFieldsLoop :
+  Descriptor -> Decoder -> Int -> Int -> MutableArray Int ->
+  MutableMap String @json.JsonValue -> MutableArray UnknownField -> MutableMap String (MutableArray @json.JsonValue) -> Unit ! [ProtoError] with { Mut }
+fn decodeRangeFieldsLoop desc dec depth maxDepth budgetBox outMap unknowns packed =
+  if decoderIsEof dec then ()
+  else
+    let _ = consumeDecodeBudget budgetBox 1 0
+    let (tag, d1) = readTag dec
+    let nextDec =
+      match findSpecByNumber desc.fields tag.fieldNumber 0 (@array.len desc.fields) with
+        | Some spec ->
+          match (spec.kind, tag.wireType) with
+            | (PfSubmessage subDesc, WireLengthDelimited) ->
+              let pos = @binary.readerPos d1.reader
+              let (subLen, d2) = readVarint d1 tag.fieldNumber
+              if subLen < 0 then
+                fail InvalidLength pos tag.fieldNumber "negative protobuf submessage length"
+              else if subLen > @binary.readerRemaining d2.reader then
+                fail UnexpectedEof (@binary.readerPos d2.reader) tag.fieldNumber "submessage exceeds remaining bytes"
+              else
+                let _ = consumeDecodeBudget budgetBox subLen tag.fieldNumber
+                let startPos = @binary.readerPos d2.reader
+                let endPos = startPos + subLen
+                let subReader = @binary.Reader { source = d2.reader.source, pos = startPos, limit = endPos }
+                let subDec = Decoder { reader = subReader, maxDepth = maxDepth }
+                let subDecoded = decodeRangeToJson subDesc subDec (depth + 1) maxDepth budgetBox
+                let _ = @mutableMap.set outMap spec.jsonName subDecoded.json
+                let afterReader = @binary.Reader { source = d2.reader.source, pos = endPos, limit = d2.reader.limit }
+                Decoder { reader = afterReader, maxDepth = maxDepth }
+            | _ ->
+              let (val, d2) = readFieldValue d1 tag
+              let _ = applyFieldToMapWithBudget spec val depth maxDepth budgetBox outMap packed
+              d2
+        | None ->
+          let (val, d2) = readFieldValue d1 tag
+          let _ = @mutableArray.push unknowns (UnknownField {
+            fieldNumber = tag.fieldNumber,
+            wireType = tag.wireType,
+            value = val
+          })
+          d2
+    decodeRangeFieldsLoop desc nextDec depth maxDepth budgetBox outMap unknowns packed
+
+fn decodeRangeToJson : Descriptor -> Decoder -> Int -> Int -> MutableArray Int -> DecodedWithUnknown ! [ProtoError] with { Mut }
+fn decodeRangeToJson desc dec depth maxDepth budgetBox =
   if depth > maxDepth then
     fail RecursionLimitExceeded 0 0 ("protobuf submessage recursion exceeded max depth " ++ @int.toString maxDepth)
   else
-    let rawMsg = decodeRawMessageWithDepth bytes maxDepth
-    @mut.withLocalMut (\() ->
-      let outMap = @mutableMap.new ()
-      let _ = initDefaultMap desc.fields 0 (@array.len desc.fields) outMap
-      let packed = @mutableMap.new ()
-      let unknowns = @mutableArray.new ()
-      let _ = applyRawFieldsLoop desc rawMsg.fields 0 (@array.len rawMsg.fields) depth maxDepth outMap unknowns packed
-      let _ = finishPacked desc.fields 0 packed outMap
-      DecodedWithUnknown {
-        json = @json.JObject (@mutableMap.toMap outMap),
-        unknowns = @mutableArray.toArray unknowns
-      })
-
-fn applyRawFieldsLoop :
-  Descriptor -> Array RawField -> Int -> Int -> Int -> Int ->
-  MutableMap String @json.JsonValue -> MutableArray UnknownField -> MutableMap String (MutableArray @json.JsonValue) -> Unit ! [ProtoError] with { Mut }
-fn applyRawFieldsLoop desc rfs i n depth maxDepth outMap unknowns packed =
-  if i < 0 || i >= n || i >= @array.len rfs then ()
-  else
-    let rf = @array.at rfs i
-    let _ =
-      match findSpecByNumber desc.fields rf.fieldNumber 0 (@array.len desc.fields) with
-        | Some spec ->
-          applyFieldToMap spec rf.value depth maxDepth outMap packed
-        | None ->
-          @mutableArray.push unknowns (UnknownField {
-            fieldNumber = rf.fieldNumber,
-            wireType = rf.wireType,
-            value = rf.value
-          })
-    applyRawFieldsLoop desc rfs (i + 1) n depth maxDepth outMap unknowns packed
+    let outMap = @mutableMap.new ()
+    let _ = initDefaultMap desc.fields 0 (@array.len desc.fields) outMap
+    let packed = @mutableMap.new ()
+    let unknowns = @mutableArray.new ()
+    let _ = decodeRangeFieldsLoop desc dec depth maxDepth budgetBox outMap unknowns packed
+    let _ = finishPacked desc.fields 0 packed outMap
+    DecodedWithUnknown {
+      json = @json.JObject (@mutableMap.toMap outMap),
+      unknowns = @mutableArray.toArray unknowns
+    }
 
 pub fn decodeToJsonWithUnknown : Descriptor -> Array Int -> Int -> DecodedWithUnknown ! [ProtoError]
 pub fn decodeToJsonWithUnknown desc bytes maxDepth =
-  decodeToJsonAtDepth desc bytes 0 (if maxDepth < 1 then 1 else maxDepth)
+  let safeDepth = if maxDepth < 1 then 1 else maxDepth
+  let byteLen = @array.len bytes
+  let budget = if byteLen > 16384 then byteLen * 4 else 65536
+  let d0 = decoderWithMaxDepth bytes safeDepth
+  @mut.withLocalMut (\() ->
+    decodeRangeToJson desc d0 0 safeDepth (makeDecodeBudget budget))
 
 -- ---- JSON -> Protobuf Wire Encoder (with Unknown-Field Preservation) ----
 
