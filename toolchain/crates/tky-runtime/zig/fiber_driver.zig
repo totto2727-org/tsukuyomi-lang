@@ -22,6 +22,9 @@ const TkyWorker = shared_state.TkyWorker;
 const currentWorker = shared_state.currentWorker;
 const monotonicNowNs = shared_state.monotonicNowNs;
 const zipGroupUnref = shared_state.zipGroupUnref;
+const fiberFinished = shared_state.fiberFinished;
+const fiberDestroy = shared_state.fiberDestroy;
+const fiberMarkFinishedAndUnrefLocked = shared_state.fiberMarkFinishedAndUnrefLocked;
 const fiberUnref = shared_state.fiberUnref;
 const workerPushBatchLocal = shared_state.workerPushBatchLocal;
 const workerPopLocal = shared_state.workerPopLocal;
@@ -32,8 +35,6 @@ const schedEnqueue = shared_state.schedEnqueue;
 const schedParkTimer = shared_state.schedParkTimer;
 const fiberCancel = shared_state.fiberCancel;
 const spawnSpareWorkerLocked = shared_state.spawnSpareWorkerLocked;
-const fiber_combinators = @import("fiber_combinators.zig");
-const fiberFinished = fiber_combinators.fiberFinished;
 const fiber_sync = @import("fiber_sync.zig");
 const fiberWaitSetFiberIfNotCancelled = fiber_sync.fiberWaitSetFiberIfNotCancelled;
 const fiberWaitClear = fiber_sync.fiberWaitClear;
@@ -563,21 +564,34 @@ pub fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
                 commit(f, carg);
             },
             .done => {
+                const is_main = f.is_main;
+                const rem_live = @atomicRmw(i32, &shared_state.g_sched.live_fibers, .Sub, 1, .acq_rel) - 1;
+                if (rem_live <= 1 and @atomicLoad(u32, &shared_state.g_tky_ffi_monitor, .monotonic) != 0) {
+                    @atomicStore(u32, &shared_state.g_tky_ffi_monitor, 0, .release);
+                }
+
                 const jl = joinLock(f);
                 mutexLock(jl);
-                @atomicStore(bool, &f.finished, true, .release);
                 var cur = f.waiter;
                 f.waiter = null;
+                var w_clear = cur;
+                while (w_clear) |wf| {
+                    fiberWaitClear(wf);
+                    w_clear = wf.next;
+                }
+                const worker_was_last = fiberMarkFinishedAndUnrefLocked(f);
                 mutexUnlock(jl);
 
+                if (worker_was_last) {
+                    fiberDestroy(f);
+                }
                 while (cur) |wf| {
                     const nxt = wf.next;
                     wf.next = null;
-                    fiberWaitClear(wf);
                     schedEnqueue(wf);
                     cur = nxt;
                 }
-                if (f.is_main) {
+                if (is_main) {
                     mutexLock(&shared_state.g_sched.run_mu);
                     @atomicStore(u8, &shared_state.g_sched.shutdown, 1, .release);
                     condBroadcast(&shared_state.g_sched.run_cv);
@@ -591,11 +605,6 @@ pub fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
                     condBroadcast(&shared_state.g_sched.blk_cv);
                     mutexUnlock(&shared_state.g_sched.blk_mu);
                 }
-                const rem_live = @atomicRmw(i32, &shared_state.g_sched.live_fibers, .Sub, 1, .acq_rel) - 1;
-                if (rem_live <= 1 and @atomicLoad(u32, &shared_state.g_tky_ffi_monitor, .monotonic) != 0) {
-                    @atomicStore(u32, &shared_state.g_tky_ffi_monitor, 0, .release);
-                }
-                fiberUnref(f);
             },
             .none => {},
         }
@@ -811,14 +820,14 @@ pub export fn tky_coro_park_join(
 ) callconv(.c) c_int {
     const h: *TkyFiberHandle = @ptrCast(@alignCast(fiber_val.payload.obj.?));
     const target = h.fiber.?;
-    if (@atomicLoad(bool, &target.finished, .acquire)) {
+    if (fiberFinished(target)) {
         out_val.value = rc.retain(target.outcome.value);
         out_status.* = target.status;
         return abi.TKY_CORO_READY;
     }
     const jl = joinLock(target);
     mutexLock(jl);
-    if (@atomicLoad(bool, &target.finished, .acquire)) {
+    if (fiberFinished(target)) {
         out_val.value = rc.retain(target.outcome.value);
         out_status.* = target.status;
         mutexUnlock(jl);
@@ -1048,7 +1057,7 @@ fn parkJoinCommit(f: *TkyFiber, target: *TkyFiber, interruptible: bool) void {
     f.park_arg.join_target = null;
     const jl = joinLock(target);
     mutexLock(jl);
-    if (@atomicLoad(bool, &target.finished, .acquire) or (interruptible and !fiberWaitSetFiberIfNotCancelled(f, joinCancelWake, target))) {
+    if (fiberFinished(target) or (interruptible and !fiberWaitSetFiberIfNotCancelled(f, joinCancelWake, target))) {
         mutexUnlock(jl);
         schedEnqueue(f);
         return;
@@ -1138,13 +1147,13 @@ pub export fn tky_fiber_join(
     const h: *TkyFiberHandle = @ptrCast(@alignCast(fiber_val.payload.obj.?));
     const target = h.fiber.?;
     fiberJoinRaw(ctx, target);
-    if (@atomicLoad(bool, &target.finished, .acquire)) {
+    if (fiberFinished(target)) {
         out.value = rc.retain(target.outcome.value);
         return target.status;
     }
     const jl = joinLock(target);
     mutexLock(jl);
-    if (!@atomicLoad(bool, &target.finished, .acquire)) {
+    if (!fiberFinished(target)) {
         mutexUnlock(jl);
         out.value = abi.tkyUnit();
         return abi.TKY_DONE_CANCELLED;

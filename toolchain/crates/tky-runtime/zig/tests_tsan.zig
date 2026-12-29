@@ -919,3 +919,208 @@ test "tsan_cov: concurrent tky_cov_init, tky_cov_hit, and tky_cov_dump are race-
     rc.release(empty);
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+// ============================================================================
+// Regression Test: .done completion notification vs worker fiberUnref race
+// ============================================================================
+var g_done_unref_detached: i64 = 0;
+
+fn doneUnrefFastFn(
+    _: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    out.?.value = abi.tkyInt(1);
+    return abi.TKY_DONE_OK;
+}
+
+fn doneUnrefYieldStrFn(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    _ = fiber.tky_fiber_yield_now(ctx.?);
+    out.?.value = string.tky_str_from_cstr("done-unref-payload");
+    return abi.TKY_DONE_OK;
+}
+
+fn doneUnrefDetachedFn(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    _ = fiber.tky_fiber_yield_now(ctx.?);
+    out.?.value = abi.tkyUnit();
+    _ = @atomicRmw(i64, &g_done_unref_detached, .Add, 1, .release);
+    return abi.TKY_DONE_OK;
+}
+
+fn doneUnrefParMapFn(
+    _: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    _: ?[*]const abi.TkyVal,
+    _: u32,
+    argv: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    out.?.value = abi.tkyInt(argv.?[0].payload.i64_val * 7 - 5);
+    return abi.TKY_DONE_OK;
+}
+
+fn doneUnrefJoinWaiterFn(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    caps: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    return fiber.tky_fiber_join(ctx.?, caps.?[0], out.?);
+}
+
+fn doneUnrefJoinCoroCreate(captures: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal) callconv(.c) ?*abi.TkyCoroFrame {
+    const S = struct {
+        const Frame = struct { hdr: abi.TkyCoroFrame, handle: abi.TkyVal };
+        fn res(
+            c2: ?*abi.TkyFiberCtx,
+            _: ?*const abi.TkyEnv,
+            raw: ?*abi.TkyCoroFrame,
+            _: c_int,
+            _: abi.TkyVal,
+            os2: ?*c_int,
+            ov2: ?*abi.TkyOutcome,
+        ) callconv(.c) c_int {
+            const f: *Frame = @ptrCast(@alignCast(raw.?));
+            return fiber.tky_coro_park_join(c2.?, f.handle, 1, &f.hdr, os2.?, ov2.?);
+        }
+        fn drp(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
+            const f: *Frame = @ptrCast(@alignCast(raw.?));
+            rc.release(f.handle);
+            rc.tky_coro_free(@ptrCast(f), @sizeOf(Frame));
+        }
+    };
+    const f: *S.Frame = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(S.Frame)).?));
+    f.* = .{
+        .hdr = .{ .resume_fn = S.res, .drop_fn = S.drp },
+        .handle = rc.retain(captures.?[0]),
+    };
+    return &f.hdr;
+}
+
+fn doneUnrefRaceMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    const fast = rc.tky_closure_new(doneUnrefFastFn, 0, null);
+    const yield_str = rc.tky_closure_new(doneUnrefYieldStrFn, 0, null);
+    const par_fn = rc.tky_closure_new(doneUnrefParMapFn, 0, null);
+    var all_thunks: [16]abi.TkyVal = undefined;
+    for (&all_thunks) |*t| t.* = rc.retain(fast);
+    const all_arr = collections.tky_array_new(16, &all_thunks);
+    for (all_thunks) |t| rc.release(t);
+
+    var xs_elems: [300]abi.TkyVal = undefined;
+    for (&xs_elems, 0..) |*e, idx| e.* = abi.tkyInt(@intCast(idx));
+    const xs = collections.tky_array_new(300, &xs_elems);
+
+    // 1. Structured combinators must expose zero transient +1 live_allocations delta on return.
+    for (0..64) |_| {
+        const before_zip = rc.tky_live_allocations();
+        var zout: abi.TkyOutcome = .{};
+        std.debug.assert(fiber.tky_fiber_zip(ctx.?, env, fast, fast, &zout) == abi.TKY_DONE_OK);
+        rc.release(zout.value);
+        std.debug.assert(rc.tky_live_allocations() == before_zip);
+
+        const before_all = rc.tky_live_allocations();
+        var aout: abi.TkyOutcome = .{};
+        std.debug.assert(fiber.tky_fiber_all_array(ctx.?, env, all_arr, &aout) == abi.TKY_DONE_OK);
+        rc.release(aout.value);
+        std.debug.assert(rc.tky_live_allocations() == before_all);
+
+        const before_par = rc.tky_live_allocations();
+        var pout: abi.TkyOutcome = .{};
+        const pframe = fiber.tky_coro_new_array_parallel(env, 1, 0, 0, par_fn, xs);
+        std.debug.assert(fiber.tky_coro_drive_sync(ctx.?, env, pframe, &pout) == abi.TKY_DONE_OK);
+        rc.release(pout.value);
+        std.debug.assert(rc.tky_live_allocations() == before_par);
+    }
+
+    // 2. Sync and stackless fork+join followed by immediate handle drop must hit live_allocations == before.
+    for (0..64) |i| {
+        const thunk = if ((i & 1) == 0) fast else yield_str;
+        const before_sync = rc.tky_live_allocations();
+        var fh: abi.TkyOutcome = .{};
+        std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, thunk, &fh) == abi.TKY_DONE_OK);
+        var jout: abi.TkyOutcome = .{};
+        std.debug.assert(fiber.tky_fiber_join(ctx.?, fh.value, &jout) == abi.TKY_DONE_OK);
+        rc.release(jout.value);
+        rc.release(fh.value);
+        std.debug.assert(rc.tky_live_allocations() == before_sync);
+
+        const before_coro = rc.tky_live_allocations();
+        var cfh: abi.TkyOutcome = .{};
+        std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, thunk, &cfh) == abi.TKY_DONE_OK);
+        var cjout: abi.TkyOutcome = .{};
+        const jframe = doneUnrefJoinCoroCreate(@ptrCast(&cfh.value), 1, null).?;
+        std.debug.assert(fiber.tky_coro_drive_sync(ctx.?, env, jframe, &cjout) == abi.TKY_DONE_OK);
+        rc.release(cjout.value);
+        rc.release(cfh.value);
+        std.debug.assert(rc.tky_live_allocations() == before_coro);
+    }
+
+    // 3. Concurrent multi-waiter join + timeout-cancellation racing .done.
+    for (0..24) |_| {
+        const before = rc.tky_live_allocations();
+        var fh: abi.TkyOutcome = .{};
+        std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, yield_str, &fh) == abi.TKY_DONE_OK);
+        const waiter = rc.tky_closure_new(doneUnrefJoinWaiterFn, 1, @ptrCast(&fh.value));
+        var tout: abi.TkyOutcome = .{};
+        _ = fiber.tky_clock_timeout(ctx.?, env, 1, waiter, &tout);
+        rc.release(tout.value);
+        rc.release(waiter);
+        var jout: abi.TkyOutcome = .{};
+        std.debug.assert(fiber.tky_fiber_join(ctx.?, fh.value, &jout) == abi.TKY_DONE_OK);
+        rc.release(jout.value);
+        rc.release(fh.value);
+        std.debug.assert(rc.tky_live_allocations() == before);
+    }
+
+    rc.release(xs);
+    rc.release(all_arr);
+    rc.release(par_fn);
+    rc.release(yield_str);
+    rc.release(fast);
+
+    // 4. Detached fork handle drop racing .done (exercises both worker_was_last branches).
+    for (0..64) |_| {
+        const dfn = rc.tky_closure_new(doneUnrefDetachedFn, 0, null);
+        var fh: abi.TkyOutcome = .{};
+        std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, dfn, &fh) == abi.TKY_DONE_OK);
+        rc.release(fh.value);
+        rc.release(dfn);
+    }
+    while (@atomicLoad(i64, &g_done_unref_detached, .acquire) < 64) {
+        _ = fiber.tky_clock_sleep_ms(ctx.?, 1);
+    }
+
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+test "tsan_done_unref_race: immediate live_allocations == base after join, parallel, and detached drop" {
+    _ = c.pthread_mutex_lock(&g_tsan_mu);
+    defer _ = c.pthread_mutex_unlock(&g_tsan_mu);
+    @atomicStore(i64, &g_done_unref_detached, 0, .seq_cst);
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "6", 1);
+    const exit_rc = fiber.tky_runtime_run(doneUnrefRaceMain);
+    try std.testing.expectEqual(@as(c_int, 0), exit_rc);
+    try std.testing.expectEqual(@as(i64, 64), @atomicLoad(i64, &g_done_unref_detached, .seq_cst));
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}

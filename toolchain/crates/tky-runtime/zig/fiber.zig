@@ -162,12 +162,13 @@ pub const TkyFiber = struct {
     next: ?*TkyFiber = null,
     id: u64 = 0,
     status: c_int = abi.TKY_DONE_OK,
+    // Bit 31 (FIBER_FINISHED_BIT) marks completion; bits 0..30 hold the refcount (FIBER_REF_MASK).
+    // Published together with releasing the worker reference under joinLock(f).
     refs: u32 = 0,
     jobs: u16 = 0,
     park_kind: ParkKind = .none,
     wait_wake_kind: WaitWakeKind = .none,
     is_main: bool = false,
-    finished: bool = false,
 };
 
 comptime {
@@ -384,6 +385,13 @@ fn dropCoroStack(top: ?*abi.TkyCoroFrame) void {
     }
 }
 
+pub const FIBER_FINISHED_BIT: u32 = 0x8000_0000;
+pub const FIBER_REF_MASK: u32 = 0x7fff_ffff;
+
+pub inline fn fiberFinished(target: *const TkyFiber) bool {
+    return (@atomicLoad(u32, &target.refs, .acquire) & FIBER_FINISHED_BIT) != 0;
+}
+
 pub fn fiberRetain(f: *TkyFiber) *TkyFiber {
     _ = @atomicRmw(u32, &f.refs, .Add, 1, .monotonic);
     return f;
@@ -399,29 +407,44 @@ pub fn releaseWakeHook(kind: WaitWakeKind, ptr: ?*anyopaque) void {
     }
 }
 
+pub fn fiberDestroy(f: *TkyFiber) void {
+    if (f.top_frame) |top| {
+        f.top_frame = null;
+        dropCoroStack(top);
+    }
+    if (f.shared_env) |se| {
+        f.shared_env = null;
+        rc.tky_shared_env_unref(se);
+    }
+    rc.release(f.outcome.value);
+    f.outcome.value = abi.tkyUnit();
+    const wk = f.wait_wake_kind;
+    const wp = f.wait_wake_ptr;
+    f.wait_wake_kind = .none;
+    f.wait_wake_ptr = null;
+    releaseWakeHook(wk, wp);
+    if (f.is_main) {
+        std.c.free(@ptrCast(f));
+    } else {
+        rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyFiber));
+    }
+}
+
+// Atomically sets FIBER_FINISHED_BIT and decrements the worker's ref in one RMW
+// while holding joinLock(f). Returns true iff the worker held the final reference
+// and must call fiberDestroy(f) after releasing joinLock(f).
+pub fn fiberMarkFinishedAndUnrefLocked(f: *TkyFiber) bool {
+    const prev = @atomicRmw(u32, &f.refs, .Add, FIBER_FINISHED_BIT -% 1, .acq_rel);
+    std.debug.assert((prev & FIBER_FINISHED_BIT) == 0);
+    std.debug.assert((prev & FIBER_REF_MASK) >= 1);
+    return (prev & FIBER_REF_MASK) == 1;
+}
+
 pub fn fiberUnref(f_opt: ?*TkyFiber) void {
     const f = f_opt orelse return;
-    if (@atomicRmw(u32, &f.refs, .Sub, 1, .acq_rel) == 1) {
-        if (f.top_frame) |top| {
-            f.top_frame = null;
-            dropCoroStack(top);
-        }
-        if (f.shared_env) |se| {
-            f.shared_env = null;
-            rc.tky_shared_env_unref(se);
-        }
-        rc.release(f.outcome.value);
-        f.outcome.value = abi.tkyUnit();
-        const wk = f.wait_wake_kind;
-        const wp = f.wait_wake_ptr;
-        f.wait_wake_kind = .none;
-        f.wait_wake_ptr = null;
-        releaseWakeHook(wk, wp);
-        if (f.is_main) {
-            std.c.free(@ptrCast(f));
-        } else {
-            rc.tky_coro_free(@ptrCast(f), @sizeOf(TkyFiber));
-        }
+    const prev = @atomicRmw(u32, &f.refs, .Sub, 1, .acq_rel);
+    if ((prev & FIBER_REF_MASK) == 1) {
+        fiberDestroy(f);
     }
 }
 

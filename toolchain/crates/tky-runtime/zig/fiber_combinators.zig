@@ -10,6 +10,7 @@ const TkyZipGroup = fiber_module.TkyZipGroup;
 const TkyFiber = fiber_module.TkyFiber;
 const joinLock = fiber_module.joinLock;
 const zipGroupUnref = fiber_module.zipGroupUnref;
+const fiberFinished = fiber_module.fiberFinished;
 const fiberUnref = fiber_module.fiberUnref;
 const schedEnqueueBatch = fiber_module.schedEnqueueBatch;
 const fiberCancel = fiber_module.fiberCancel;
@@ -95,10 +96,6 @@ fn spawnPairGroup(
     right.next = null;
     schedEnqueueBatch(left, right, 2);
     return .{ .left = left, .right = right, .group = group };
-}
-
-pub fn fiberFinished(target: *const TkyFiber) bool {
-    return @atomicLoad(bool, &target.finished, .acquire);
 }
 
 const TkyFiberZipFrame = struct {
