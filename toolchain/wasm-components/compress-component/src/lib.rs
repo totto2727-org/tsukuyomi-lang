@@ -33,6 +33,7 @@ mod wit_export {
             codec::ErrorKind::UnsupportedAlgorithm => ErrorKind::UnsupportedAlgorithm,
             codec::ErrorKind::CorruptStream => ErrorKind::CorruptStream,
             codec::ErrorKind::BackendFailure => ErrorKind::BackendFailure,
+            codec::ErrorKind::InvalidLevel => ErrorKind::UnsupportedAlgorithm,
         };
         CompressError {
             kind,

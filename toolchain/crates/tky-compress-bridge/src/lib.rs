@@ -47,6 +47,7 @@ pub enum CompressStatus {
     UnsupportedAlgorithm = 7,
     CorruptStream = 8,
     BackendFailure = 9,
+    InvalidLevel = 10,
 }
 
 #[derive(Debug)]
@@ -181,8 +182,34 @@ fn is_zstd_magic(input: &[u8]) -> bool {
     (0x50..=0x5f).contains(&input[0]) && input[1..4] == [0x2a, 0x4d, 0x18]
 }
 
-fn gzip_compress(input: &[u8]) -> Result<Vec<u8>, CompressStatus> {
-    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+fn parse_compress_level(op: i64, param: i64) -> Result<Option<i32>, CompressStatus> {
+    if param < 0 {
+        return Err(CompressStatus::InvalidLevel);
+    }
+    if param == 0 {
+        return Ok(None);
+    }
+    let level = i32::try_from(param - 1).map_err(|_| CompressStatus::InvalidLevel)?;
+    let valid = match op {
+        OP_GZIP_COMPRESS | OP_DEFLATE_COMPRESS | OP_DEFLATE_RAW_COMPRESS => {
+            (1..=9).contains(&level)
+        }
+        OP_BROTLI_COMPRESS => (0..=11).contains(&level),
+        OP_ZSTD_COMPRESS => (1..=22).contains(&level),
+        _ => return Err(CompressStatus::UnsupportedAlgorithm),
+    };
+    if !valid {
+        return Err(CompressStatus::InvalidLevel);
+    }
+    Ok(Some(level))
+}
+
+fn gzip_compress(input: &[u8], level: Option<i32>) -> Result<Vec<u8>, CompressStatus> {
+    let comp = match level {
+        Some(l) => Compression::new(l as u32),
+        None => Compression::default(),
+    };
+    let mut enc = GzEncoder::new(Vec::new(), comp);
     enc.write_all(input)
         .map_err(|_| CompressStatus::BackendFailure)?;
     enc.finish().map_err(|_| CompressStatus::BackendFailure)
@@ -237,8 +264,12 @@ fn gzip_decompress(input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> 
     Ok(out)
 }
 
-fn zlib_compress(input: &[u8]) -> Result<Vec<u8>, CompressStatus> {
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+fn zlib_compress(input: &[u8], level: Option<i32>) -> Result<Vec<u8>, CompressStatus> {
+    let comp = match level {
+        Some(l) => Compression::new(l as u32),
+        None => Compression::default(),
+    };
+    let mut enc = ZlibEncoder::new(Vec::new(), comp);
     enc.write_all(input)
         .map_err(|_| CompressStatus::BackendFailure)?;
     enc.finish().map_err(|_| CompressStatus::BackendFailure)
@@ -302,8 +333,12 @@ fn zlib_decompress(input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> 
     Ok(out)
 }
 
-fn deflate_raw_compress(input: &[u8]) -> Result<Vec<u8>, CompressStatus> {
-    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+fn deflate_raw_compress(input: &[u8], level: Option<i32>) -> Result<Vec<u8>, CompressStatus> {
+    let comp = match level {
+        Some(l) => Compression::new(l as u32),
+        None => Compression::default(),
+    };
+    let mut enc = DeflateEncoder::new(Vec::new(), comp);
     enc.write_all(input)
         .map_err(|_| CompressStatus::BackendFailure)?;
     enc.finish().map_err(|_| CompressStatus::BackendFailure)
@@ -326,8 +361,8 @@ fn deflate_raw_decompress(input: &[u8], limit: i64) -> Result<Vec<u8>, CompressS
     Ok(out)
 }
 
-fn zstd_compress(input: &[u8]) -> Result<Vec<u8>, CompressStatus> {
-    let mut enc = zstd::stream::write::Encoder::new(Vec::new(), ZSTD_LEVEL)
+fn zstd_compress(input: &[u8], level: Option<i32>) -> Result<Vec<u8>, CompressStatus> {
+    let mut enc = zstd::stream::write::Encoder::new(Vec::new(), level.unwrap_or(ZSTD_LEVEL))
         .map_err(|_| CompressStatus::BackendFailure)?;
     enc.include_checksum(true)
         .map_err(|_| CompressStatus::BackendFailure)?;
@@ -358,11 +393,12 @@ fn zstd_decompress(input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> 
     Ok(out)
 }
 
-fn brotli_compress(input: &[u8]) -> Result<Vec<u8>, CompressStatus> {
+fn brotli_compress(input: &[u8], level: Option<i32>) -> Result<Vec<u8>, CompressStatus> {
+    let quality = level.map_or(BROTLI_QUALITY, |l| l as u32);
     let mut out = Vec::new();
     {
         let mut enc =
-            brotli::CompressorWriter::new(&mut out, BROTLI_BUF_SIZE, BROTLI_QUALITY, BROTLI_LGWIN);
+            brotli::CompressorWriter::new(&mut out, BROTLI_BUF_SIZE, quality, BROTLI_LGWIN);
         enc.write_all(input)
             .map_err(|_| CompressStatus::BackendFailure)?;
         enc.flush().map_err(|_| CompressStatus::BackendFailure)?;
@@ -396,15 +432,15 @@ fn brotli_decompress(input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus
 /// Shared by native C-ABI and Wasmtime hosts.
 pub fn dispatch(op: i64, input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> {
     match op {
-        OP_GZIP_COMPRESS => gzip_compress(input),
+        OP_GZIP_COMPRESS => gzip_compress(input, parse_compress_level(op, limit)?),
         OP_GZIP_DECOMPRESS => gzip_decompress(input, limit),
-        OP_DEFLATE_COMPRESS => zlib_compress(input),
+        OP_DEFLATE_COMPRESS => zlib_compress(input, parse_compress_level(op, limit)?),
         OP_DEFLATE_DECOMPRESS => zlib_decompress(input, limit),
-        OP_DEFLATE_RAW_COMPRESS => deflate_raw_compress(input),
+        OP_DEFLATE_RAW_COMPRESS => deflate_raw_compress(input, parse_compress_level(op, limit)?),
         OP_DEFLATE_RAW_DECOMPRESS => deflate_raw_decompress(input, limit),
-        OP_ZSTD_COMPRESS => zstd_compress(input),
+        OP_ZSTD_COMPRESS => zstd_compress(input, parse_compress_level(op, limit)?),
         OP_ZSTD_DECOMPRESS => zstd_decompress(input, limit),
-        OP_BROTLI_COMPRESS => brotli_compress(input),
+        OP_BROTLI_COMPRESS => brotli_compress(input, parse_compress_level(op, limit)?),
         OP_BROTLI_DECOMPRESS => brotli_decompress(input, limit),
         _ => Err(CompressStatus::UnsupportedAlgorithm),
     }
@@ -802,5 +838,107 @@ mod tests {
             dispatch(OP_BROTLI_DECOMPRESS, &with_many, 1024),
             Err(CompressStatus::CorruptStream)
         );
+    }
+
+    #[test]
+    fn explicit_compression_levels_validate_and_roundtrip() {
+        let payload = large_payload();
+        // Out-of-range levels and negative params return InvalidLevel (10).
+        for op in [
+            OP_GZIP_COMPRESS,
+            OP_DEFLATE_COMPRESS,
+            OP_DEFLATE_RAW_COMPRESS,
+        ] {
+            assert_eq!(
+                dispatch(op, &payload, -1),
+                Err(CompressStatus::InvalidLevel)
+            );
+            assert_eq!(dispatch(op, &payload, 1), Err(CompressStatus::InvalidLevel)); // level 0
+            assert_eq!(
+                dispatch(op, &payload, 11),
+                Err(CompressStatus::InvalidLevel)
+            ); // level 10
+        }
+        assert_eq!(
+            dispatch(OP_BROTLI_COMPRESS, &payload, -1),
+            Err(CompressStatus::InvalidLevel)
+        );
+        assert_eq!(
+            dispatch(OP_BROTLI_COMPRESS, &payload, 13),
+            Err(CompressStatus::InvalidLevel)
+        ); // level 12
+        assert_eq!(
+            dispatch(OP_ZSTD_COMPRESS, &payload, -1),
+            Err(CompressStatus::InvalidLevel)
+        );
+        assert_eq!(
+            dispatch(OP_ZSTD_COMPRESS, &payload, 1),
+            Err(CompressStatus::InvalidLevel)
+        ); // level 0
+        assert_eq!(
+            dispatch(OP_ZSTD_COMPRESS, &payload, 24),
+            Err(CompressStatus::InvalidLevel)
+        ); // level 23
+
+        // Gzip 1..=9 roundtrip and ratio sanity.
+        let gz1 = dispatch(OP_GZIP_COMPRESS, &payload, 2).expect("gzip L1");
+        let gz9 = dispatch(OP_GZIP_COMPRESS, &payload, 10).expect("gzip L9");
+        assert!(gz9.len() <= gz1.len(), "gzip L9 should be <= L1");
+        assert_eq!(
+            dispatch(OP_GZIP_DECOMPRESS, &gz9, 1_000_000).expect("gzip L9 dec"),
+            payload
+        );
+
+        // Deflate and DeflateRaw 1..=9.
+        for (enc, dec) in [
+            (OP_DEFLATE_COMPRESS, OP_DEFLATE_DECOMPRESS),
+            (OP_DEFLATE_RAW_COMPRESS, OP_DEFLATE_RAW_DECOMPRESS),
+        ] {
+            for level in 1..=9i64 {
+                let c = dispatch(enc, b"hello level test! hello level test!", level + 1)
+                    .expect("deflate level");
+                assert_eq!(
+                    dispatch(dec, &c, 1024).expect("deflate dec"),
+                    b"hello level test! hello level test!"
+                );
+            }
+        }
+
+        // Brotli 0..=11 roundtrip and ratio sanity.
+        let br0 = dispatch(OP_BROTLI_COMPRESS, &payload, 1).expect("brotli L0");
+        let br11 = dispatch(OP_BROTLI_COMPRESS, &payload, 12).expect("brotli L11");
+        assert!(br11.len() < br0.len(), "brotli L11 should be < L0");
+        assert_eq!(
+            dispatch(OP_BROTLI_DECOMPRESS, &br11, 1_000_000).expect("brotli L11 dec"),
+            payload
+        );
+
+        // Zstd 1..=22 roundtrip and ratio sanity.
+        let z1 = dispatch(OP_ZSTD_COMPRESS, &payload, 2).expect("zstd L1");
+        let z19 = dispatch(OP_ZSTD_COMPRESS, &payload, 20).expect("zstd L19");
+        let z22 = dispatch(OP_ZSTD_COMPRESS, &payload, 23).expect("zstd L22");
+        assert!(z19.len() <= z1.len(), "zstd L19 should be <= L1");
+        assert_eq!(
+            dispatch(OP_ZSTD_DECOMPRESS, &z22, 1_000_000).expect("zstd L22 dec"),
+            payload
+        );
+
+        // C-ABI check for InvalidLevel (10).
+        unsafe {
+            let mut out_ptr: *mut u8 = std::ptr::null_mut();
+            let mut out_len: usize = 0;
+            assert_eq!(
+                tky_compress_dispatch_raw(
+                    OP_GZIP_COMPRESS,
+                    payload.as_ptr(),
+                    payload.len(),
+                    11,
+                    &mut out_ptr,
+                    &mut out_len
+                ),
+                CompressStatus::InvalidLevel as i32
+            );
+            assert!(out_ptr.is_null() && out_len == 0);
+        }
     }
 }

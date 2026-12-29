@@ -75,7 +75,17 @@ export function createJsHost(host) {
     return err instanceof TypeError || String(err?.name ?? "") === "TypeError";
   }
 
-  function nodeFallback(meta, input, maxBytes) {
+  function parseLevelParam(meta, limitBig) {
+    if (meta.decompress) return { ok: true, level: null };
+    if (limitBig < 0n) return { ok: false, status: 10 };
+    if (limitBig === 0n) return { ok: true, level: null };
+    const maxParam = meta.format === "brotli" ? 12n : meta.format === "zstd" ? 23n : 10n;
+    const minParam = meta.format === "brotli" ? 1n : 2n;
+    if (limitBig < minParam || limitBig > maxParam) return { ok: false, status: 10 };
+    return { ok: true, level: Number(limitBig - 1n) };
+  }
+
+  function nodeFallback(meta, input, maxBytes, level) {
     if (!(host.isNode && typeof process !== "undefined" && process.versions?.node && typeof process.getBuiltinModule === "function")) {
       return statusResult(7, null);
     }
@@ -83,19 +93,28 @@ export function createJsHost(host) {
     const opts = { maxOutputLength: Math.max(1, maxBytes) };
     try {
       if (meta.format === "gzip") {
-        if (!meta.decompress) return statusResult(0, new Uint8Array(zlib.gzipSync(input)));
+        if (!meta.decompress) {
+          const zopts = level === null ? undefined : { level };
+          return statusResult(0, new Uint8Array(zlib.gzipSync(input, zopts)));
+        }
         const out = zlib.gunzipSync(input, opts);
         if (out.byteLength > maxBytes) return statusResult(6, null);
         return statusResult(0, new Uint8Array(out));
       }
       if (meta.format === "deflate") {
-        if (!meta.decompress) return statusResult(0, new Uint8Array(zlib.deflateSync(input)));
+        if (!meta.decompress) {
+          const zopts = level === null ? undefined : { level };
+          return statusResult(0, new Uint8Array(zlib.deflateSync(input, zopts)));
+        }
         const out = zlib.inflateSync(input, opts);
         if (out.byteLength > maxBytes) return statusResult(6, null);
         return statusResult(0, new Uint8Array(out));
       }
       if (meta.format === "deflate-raw") {
-        if (!meta.decompress) return statusResult(0, new Uint8Array(zlib.deflateRawSync(input)));
+        if (!meta.decompress) {
+          const zopts = level === null ? undefined : { level };
+          return statusResult(0, new Uint8Array(zlib.deflateRawSync(input, zopts)));
+        }
         const out = zlib.inflateRawSync(input, opts);
         if (out.byteLength > maxBytes) return statusResult(6, null);
         return statusResult(0, new Uint8Array(out));
@@ -104,7 +123,12 @@ export function createJsHost(host) {
         if (typeof zlib.brotliCompressSync !== "function" || typeof zlib.brotliDecompressSync !== "function") {
           return statusResult(7, null);
         }
-        if (!meta.decompress) return statusResult(0, new Uint8Array(zlib.brotliCompressSync(input)));
+        if (!meta.decompress) {
+          const bopts = level === null || zlib.constants?.BROTLI_PARAM_QUALITY === undefined
+            ? undefined
+            : { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: level } };
+          return statusResult(0, new Uint8Array(zlib.brotliCompressSync(input, bopts)));
+        }
         const out = zlib.brotliDecompressSync(input, opts);
         if (out.byteLength > maxBytes) return statusResult(6, null);
         return statusResult(0, new Uint8Array(out));
@@ -114,9 +138,12 @@ export function createJsHost(host) {
           return statusResult(7, null);
         }
         if (!meta.decompress) {
-          const zopts = zlib.constants?.ZSTD_c_checksumFlag !== undefined
-            ? { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } }
-            : undefined;
+          const params = {};
+          if (zlib.constants?.ZSTD_c_checksumFlag !== undefined) params[zlib.constants.ZSTD_c_checksumFlag] = 1;
+          if (level !== null && zlib.constants?.ZSTD_c_compressionLevel !== undefined) {
+            params[zlib.constants.ZSTD_c_compressionLevel] = level;
+          }
+          const zopts = Object.keys(params).length > 0 ? { params } : undefined;
           return statusResult(0, new Uint8Array(zlib.zstdCompressSync(input, zopts)));
         }
         const out = zlib.zstdDecompressSync(input, opts);
@@ -134,28 +161,32 @@ export function createJsHost(host) {
     if (!meta) return statusResult(7, null);
     const bad = validateInput(meta, input, limitBig);
     if (bad !== 0) return statusResult(bad, null);
+    const parsedLevel = parseLevelParam(meta, limitBig);
+    if (!parsedLevel.ok) return statusResult(parsedLevel.status, null);
+    const level = parsedLevel.level;
     const maxBytes = meta.decompress
       ? Number(limitBig > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(Number.MAX_SAFE_INTEGER) : limitBig)
       : Infinity;
     if (typeof globalThis.__tkyCompressHost === "function") {
-      const custom = await globalThis.__tkyCompressHost(Number(op), input, maxBytes);
+      const custom = await globalThis.__tkyCompressHost(Number(op), input, meta.decompress ? maxBytes : Number(limitBig));
       if (custom instanceof Uint8Array) return custom;
       return statusResult(9, null);
     }
     if (host.isNode && typeof process !== "undefined" && process.versions?.node && typeof process.getBuiltinModule === "function") {
-      return nodeFallback(meta, input, maxBytes);
+      return nodeFallback(meta, input, maxBytes, level);
     }
+    if (!meta.decompress && level !== null) return statusResult(7, null);
     const StreamCtor = meta.decompress ? globalThis.DecompressionStream : globalThis.CompressionStream;
     let stream;
     if (typeof StreamCtor === "function") {
       try {
         stream = new StreamCtor(meta.format);
       } catch (err) {
-        if (isUnsupportedStreamErr(err)) return nodeFallback(meta, input, maxBytes);
+        if (isUnsupportedStreamErr(err)) return nodeFallback(meta, input, maxBytes, level);
         return statusResult(9, null);
       }
     } else {
-      return nodeFallback(meta, input, maxBytes);
+      return nodeFallback(meta, input, maxBytes, level);
     }
     const writer = stream.writable.getWriter();
     const reader = stream.readable.getReader();

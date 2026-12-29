@@ -359,6 +359,10 @@ pub export fn tky_clock_now_ms() callconv(.c) i64 {
     return @divTrunc(monotonicNowNs(), 1_000_000);
 }
 
+pub export fn tky_clock_mono_ns() callconv(.c) i64 {
+    return monotonicNowNs();
+}
+
 pub export var g_tky_ffi_monitor: u32 = 0;
 
 pub export fn tky_rt_ffi_handoffs() callconv(.c) i64 {

@@ -1735,6 +1735,26 @@ pub const tky_fs_remove_all = os_process_fs.tky_fs_remove_all;
 pub const tky_fs_readlink = os_process_fs.tky_fs_readlink;
 pub const tky_fs_chmod = os_process_fs.tky_fs_chmod;
 pub const tky_fs_mkdtemp = os_process_fs.tky_fs_mkdtemp;
+const os_script_apis = @import("os_script_apis.zig");
+pub const tky_fs_mkdir = os_script_apis.tky_fs_mkdir;
+pub const tky_fs_cwd = os_script_apis.tky_fs_cwd;
+pub const tky_fs_rename = os_script_apis.tky_fs_rename;
+pub const tky_sys_pid = os_script_apis.tky_sys_pid;
+pub const tky_sys_is_pid_alive = os_script_apis.tky_sys_is_pid_alive;
+pub const tky_sys_kill = os_script_apis.tky_sys_kill;
+pub const tky_sys_trap_signals = os_script_apis.tky_sys_trap_signals;
+pub const tky_sys_untrap_signals = os_script_apis.tky_sys_untrap_signals;
+pub const tky_sys_take_signal = os_script_apis.tky_sys_take_signal;
+pub const tky_sys_wait_signal = os_script_apis.tky_sys_wait_signal;
+pub const tky_sys_os = os_script_apis.tky_sys_os;
+pub const tky_sys_arch = os_script_apis.tky_sys_arch;
+pub const tky_sys_hostname = os_script_apis.tky_sys_hostname;
+pub const tky_proc_exec = os_script_apis.tky_proc_exec;
+pub const tky_proc_spawn = os_script_apis.tky_proc_spawn;
+pub const tky_proc_wait = os_script_apis.tky_proc_wait;
+pub const tky_proc_kill = os_script_apis.tky_proc_kill;
+pub const tky_proc_pipe = os_script_apis.tky_proc_pipe;
 comptime {
     _ = @import("os_process_fs.zig");
+    _ = @import("os_script_apis.zig");
 }

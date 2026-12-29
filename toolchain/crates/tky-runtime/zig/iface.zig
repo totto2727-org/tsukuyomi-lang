@@ -78,6 +78,7 @@ pub const rc = struct {
 
 pub const fiber = struct {
     pub extern fn tky_clock_now_ms() callconv(.c) i64;
+    pub extern fn tky_clock_mono_ns() callconv(.c) i64;
     pub extern fn tky_safepoint_slow(ctx: *TkyFiberCtx) callconv(.c) c_int;
     pub extern fn tky_yield_from_safepoint(ctx: *TkyFiberCtx) callconv(.c) c_int;
     pub extern fn tky_rt_safepoint(ctx: *TkyFiberCtx) callconv(.c) c_int;
@@ -378,6 +379,24 @@ pub const os = struct {
     pub extern fn tky_sys_exit(code: i64) callconv(.c) TkyStatus;
     pub extern fn tky_proc_run(prog: TkyVal, args_list: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus;
     pub extern fn tky_proc_capture(prog: TkyVal, args_list: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus;
+    pub extern fn tky_proc_exec(prog: TkyVal, args_list: TkyVal, opts: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus;
+    pub extern fn tky_proc_spawn(prog: TkyVal, args_list: TkyVal, opts: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus;
+    pub extern fn tky_proc_wait(pid: i64, out: *TkyOutcome) callconv(.c) TkyStatus;
+    pub extern fn tky_proc_kill(pid: i64, sig: i64, out: *TkyOutcome) callconv(.c) TkyStatus;
+    pub extern fn tky_proc_pipe(lhs: TkyVal, rhs: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus;
+    pub extern fn tky_sys_pid() callconv(.c) i64;
+    pub extern fn tky_sys_is_pid_alive(pid: i64) callconv(.c) bool;
+    pub extern fn tky_sys_kill(pid: i64, sig: i64, out: *TkyOutcome) callconv(.c) TkyStatus;
+    pub extern fn tky_sys_trap_signals(out: *TkyOutcome) callconv(.c) TkyStatus;
+    pub extern fn tky_sys_untrap_signals() callconv(.c) void;
+    pub extern fn tky_sys_take_signal() callconv(.c) TkyVal;
+    pub extern fn tky_sys_wait_signal(timeout_ms: i64, out: *TkyOutcome) callconv(.c) TkyStatus;
+    pub extern fn tky_sys_os() callconv(.c) TkyVal;
+    pub extern fn tky_sys_arch() callconv(.c) TkyVal;
+    pub extern fn tky_sys_hostname(out: *TkyOutcome) callconv(.c) TkyStatus;
+    pub extern fn tky_fs_mkdir(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus;
+    pub extern fn tky_fs_cwd(out: *TkyOutcome) callconv(.c) TkyStatus;
+    pub extern fn tky_fs_rename(src: TkyVal, dst: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus;
     pub extern fn tky_fs_read_file(path: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus;
     pub extern fn tky_fs_write_file(path: TkyVal, content: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus;
     pub extern fn tky_fs_write_buffer(path: TkyVal, buf: TkyVal, out: *TkyOutcome) callconv(.c) TkyStatus;

@@ -147,7 +147,7 @@ fn normalizePath(path: []const u8, out: []u8) ?NormalizedPath {
     return .{ .is_abs = is_abs, .len = pos };
 }
 
-fn resolveWasiPath(path: []const u8, out_buf: *[4096]u8) ?ResolvedPath {
+pub fn resolveWasiPath(path: []const u8, out_buf: *[4096]u8) ?ResolvedPath {
     initPreopensOnce();
     if (g_preopen_count == 0) return null;
     const np = normalizePath(path, out_buf) orelse return null;
@@ -193,8 +193,8 @@ fn resolveWasiPath(path: []const u8, out_buf: *[4096]u8) ?ResolvedPath {
     return .{ .dir_fd = best_fd, .rel = rel };
 }
 
-fn setIoErr(out: *TkyOutcome, msg: []const u8) TkyStatus {
-    return @enumFromInt(rc.makeIoError(msg, out));
+pub fn setIoErr(out: *TkyOutcome, msg: []const u8) TkyStatus {
+    return @fromBackingInt(@intCast(rc.makeIoError(msg, out)));
 }
 
 fn strOf(v: TkyVal) []const u8 {
@@ -1620,4 +1620,27 @@ pub export fn tky_wasm_free_raw(ptr: ?*anyopaque) callconv(.c) void {
 pub export fn tky_wasm_release(tag: u32, payload: u64) callconv(.c) void {
     const v = TkyVal{ .tag = tag, ._pad = 0, .payload = .{ .u64_val = payload } };
     rc.release(v);
+}
+
+const os_wasm32_script_apis = @import("os_wasm32_script_apis.zig");
+pub const tky_fs_mkdir = os_wasm32_script_apis.tky_fs_mkdir;
+pub const tky_fs_cwd = os_wasm32_script_apis.tky_fs_cwd;
+pub const tky_fs_rename = os_wasm32_script_apis.tky_fs_rename;
+pub const tky_sys_pid = os_wasm32_script_apis.tky_sys_pid;
+pub const tky_sys_is_pid_alive = os_wasm32_script_apis.tky_sys_is_pid_alive;
+pub const tky_sys_kill = os_wasm32_script_apis.tky_sys_kill;
+pub const tky_sys_trap_signals = os_wasm32_script_apis.tky_sys_trap_signals;
+pub const tky_sys_untrap_signals = os_wasm32_script_apis.tky_sys_untrap_signals;
+pub const tky_sys_take_signal = os_wasm32_script_apis.tky_sys_take_signal;
+pub const tky_sys_wait_signal = os_wasm32_script_apis.tky_sys_wait_signal;
+pub const tky_sys_os = os_wasm32_script_apis.tky_sys_os;
+pub const tky_sys_arch = os_wasm32_script_apis.tky_sys_arch;
+pub const tky_sys_hostname = os_wasm32_script_apis.tky_sys_hostname;
+pub const tky_proc_exec = os_wasm32_script_apis.tky_proc_exec;
+pub const tky_proc_spawn = os_wasm32_script_apis.tky_proc_spawn;
+pub const tky_proc_wait = os_wasm32_script_apis.tky_proc_wait;
+pub const tky_proc_kill = os_wasm32_script_apis.tky_proc_kill;
+pub const tky_proc_pipe = os_wasm32_script_apis.tky_proc_pipe;
+comptime {
+    _ = @import("os_wasm32_script_apis.zig");
 }

@@ -36,6 +36,7 @@ pub enum ErrorKind {
     UnsupportedAlgorithm,
     CorruptStream,
     BackendFailure,
+    InvalidLevel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +148,7 @@ fn err_default(kind: ErrorKind) -> CompressError {
         ErrorKind::UnsupportedAlgorithm => "compression algorithm unsupported on this target",
         ErrorKind::CorruptStream => "corrupt compressed stream",
         ErrorKind::BackendFailure => "compression backend operation failed",
+        ErrorKind::InvalidLevel => "compression level out of valid range",
     };
     CompressError::new(kind, msg)
 }
@@ -467,6 +469,69 @@ fn brotli_decompress(input: &[u8], max_bytes: u64) -> Result<Vec<u8>, CompressEr
     }
 }
 
+pub fn compress_with_level(
+    alg: Algorithm,
+    input: &[u8],
+    level: i32,
+) -> Result<Vec<u8>, CompressError> {
+    match alg {
+        Algorithm::Gzip => {
+            if !(1..=9).contains(&level) {
+                return Err(err_default(ErrorKind::InvalidLevel));
+            }
+            let mut enc = GzEncoder::new(Vec::new(), Compression::new(level as u32));
+            enc.write_all(input)
+                .map_err(|_| err_default(ErrorKind::BackendFailure))?;
+            enc.finish()
+                .map_err(|_| err_default(ErrorKind::BackendFailure))
+        }
+        Algorithm::Deflate => {
+            if !(1..=9).contains(&level) {
+                return Err(err_default(ErrorKind::InvalidLevel));
+            }
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(level as u32));
+            enc.write_all(input)
+                .map_err(|_| err_default(ErrorKind::BackendFailure))?;
+            enc.finish()
+                .map_err(|_| err_default(ErrorKind::BackendFailure))
+        }
+        Algorithm::DeflateRaw => {
+            if !(1..=9).contains(&level) {
+                return Err(err_default(ErrorKind::InvalidLevel));
+            }
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(level as u32));
+            enc.write_all(input)
+                .map_err(|_| err_default(ErrorKind::BackendFailure))?;
+            enc.finish()
+                .map_err(|_| err_default(ErrorKind::BackendFailure))
+        }
+        Algorithm::Zstd => {
+            let zlevel = ZstdCompressionLevel::try_from(level)
+                .map_err(|_| err_default(ErrorKind::InvalidLevel))?;
+            compress_zstd_with_level(input, zlevel)
+        }
+        Algorithm::Brotli => {
+            if !(0..=11).contains(&level) {
+                return Err(err_default(ErrorKind::InvalidLevel));
+            }
+            let mut out = Vec::new();
+            {
+                let mut enc = brotli::CompressorWriter::new(
+                    &mut out,
+                    BROTLI_BUF_SIZE,
+                    level as u32,
+                    BROTLI_LGWIN,
+                );
+                enc.write_all(input)
+                    .map_err(|_| err_default(ErrorKind::BackendFailure))?;
+                enc.flush()
+                    .map_err(|_| err_default(ErrorKind::BackendFailure))?;
+            }
+            Ok(out)
+        }
+    }
+}
+
 pub fn compress(alg: Algorithm, input: &[u8]) -> Result<Vec<u8>, CompressError> {
     match alg {
         Algorithm::Gzip => gzip_compress(input),
@@ -733,6 +798,66 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             ErrorKind::CorruptStream
+        );
+    }
+
+    #[test]
+    fn compress_with_level_validates_and_roundtrips() {
+        let payload = large_payload();
+        assert_eq!(
+            compress_with_level(Algorithm::Gzip, &payload, 0)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidLevel
+        );
+        assert_eq!(
+            compress_with_level(Algorithm::Gzip, &payload, 10)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidLevel
+        );
+        assert_eq!(
+            compress_with_level(Algorithm::Brotli, &payload, -1)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidLevel
+        );
+        assert_eq!(
+            compress_with_level(Algorithm::Brotli, &payload, 12)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidLevel
+        );
+        assert_eq!(
+            compress_with_level(Algorithm::Zstd, &payload, 0)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidLevel
+        );
+        assert_eq!(
+            compress_with_level(Algorithm::Zstd, &payload, 23)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidLevel
+        );
+        let gz1 = compress_with_level(Algorithm::Gzip, &payload, 1).expect("gzip L1");
+        let gz9 = compress_with_level(Algorithm::Gzip, &payload, 9).expect("gzip L9");
+        assert!(gz9.len() <= gz1.len());
+        assert_eq!(
+            decompress(Algorithm::Gzip, &gz9, 1_000_000).expect("gzip L9 dec"),
+            payload
+        );
+        let br0 = compress_with_level(Algorithm::Brotli, &payload, 0).expect("brotli L0");
+        let br11 = compress_with_level(Algorithm::Brotli, &payload, 11).expect("brotli L11");
+        assert!(br11.len() < br0.len());
+        assert_eq!(
+            decompress(Algorithm::Brotli, &br11, 1_000_000).expect("brotli L11 dec"),
+            payload
+        );
+        let z19 = compress_with_level(Algorithm::Zstd, &payload, 19).expect("zstd L19");
+        assert_eq!(
+            decompress(Algorithm::Zstd, &z19, 1_000_000).expect("zstd L19 dec"),
+            payload
         );
     }
 }

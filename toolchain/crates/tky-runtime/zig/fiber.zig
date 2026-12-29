@@ -362,6 +362,10 @@ pub export fn tky_clock_now_ms() callconv(.c) i64 {
     return @divTrunc(monotonicNowNs(), 1_000_000);
 }
 
+pub export fn tky_clock_mono_ns() callconv(.c) i64 {
+    return monotonicNowNs();
+}
+
 pub fn zipGroupUnref(g_opt: ?*TkyZipGroup) void {
     const g = g_opt orelse return;
     if (@atomicRmw(u32, &g.refs, .Sub, 1, .acq_rel) == 1) {

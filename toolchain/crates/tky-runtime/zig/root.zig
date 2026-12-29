@@ -55,6 +55,7 @@ test {
         _ = string;
         _ = os;
         _ = @import("tests_runtime.zig");
+        _ = @import("tests_script_apis.zig");
         _ = @import("tests_conformance.zig");
         _ = @import("tests_tsan.zig");
     }
