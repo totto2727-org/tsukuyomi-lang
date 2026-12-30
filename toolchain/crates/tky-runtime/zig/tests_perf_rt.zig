@@ -486,3 +486,33 @@ test "rt3_immortal_empty_array_and_par_chunk_worker" {
     try std.testing.expectEqual(@as(c_int, 0), fiber.tky_runtime_run(rt3ArrayMain));
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+// ============================================================================
+// Rt-4: Slab Chunk Reclamation & Cross-Size-Class Reuse
+// ============================================================================
+
+test "rt4_slab_reclamation_and_cross_class_reuse" {
+    _ = c.pthread_mutex_lock(&g_perf_test_mu);
+    defer _ = c.pthread_mutex_unlock(&g_perf_test_mu);
+    const base = rc.tky_live_allocations();
+    const rec0 = rc.slabChunksReclaimed();
+    const reuse0 = rc.slabChunksReused();
+
+    const n: usize = 8000;
+    const ptrs = std.heap.c_allocator.alloc(?*anyopaque, n) catch unreachable;
+    defer std.heap.c_allocator.free(ptrs);
+
+    // Cycle across size classes 2 (<=64B), 3 (<=80B), and 4 (<=96B) via coro_alloc (16B meta + req).
+    for ([_]usize{ 48, 64, 80 }) |sz| {
+        for (0..n) |i| {
+            ptrs[i] = rc.tky_coro_alloc(sz);
+            try std.testing.expect(ptrs[i] != null);
+        }
+        for (0..n) |i| {
+            rc.tky_coro_free(ptrs[i], sz);
+        }
+    }
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+    try std.testing.expect(rc.slabChunksReclaimed() > rec0);
+    try std.testing.expect(rc.slabChunksReused() > reuse0);
+}

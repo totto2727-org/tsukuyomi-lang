@@ -1308,3 +1308,60 @@ test "tsan_rt2_strategy_queue_and_semaphore_fast_path" {
     try std.testing.expectEqual(@as(c_int, 0), fiber.tky_runtime_run(tsanRt2SemMain));
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+// ============================================================================
+// Rt-4: TSan Cross-Thread Cross-Class Slab Reclamation Stress
+// ============================================================================
+
+fn tsanRt4WorkerFn(
+    _: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    caps: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const id: usize = @intCast(caps.?[0].payload.i64_val);
+    const sizes = [_]usize{ 32, 48, 64, 80, 112, 160 };
+    var ptrs: [1024]?*anyopaque = undefined;
+    for (0..4) |round| {
+        const sz = sizes[(id + round) % sizes.len];
+        for (0..ptrs.len) |i| {
+            ptrs[i] = rc.tky_coro_alloc(sz);
+        }
+        for (0..ptrs.len) |i| {
+            rc.tky_coro_free(ptrs[i], sz);
+        }
+    }
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn tsanRt4Main(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    var handles: [6]abi.TkyVal = undefined;
+    for (0..6) |i| {
+        const id_val = [_]abi.TkyVal{abi.tkyInt(@intCast(i))};
+        const clo = rc.tky_closure_new(tsanRt4WorkerFn, 1, &id_val);
+        var fh: abi.TkyOutcome = .{};
+        std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, clo, &fh) == abi.TKY_DONE_OK);
+        handles[i] = fh.value;
+        rc.release(clo);
+    }
+    for (0..6) |i| {
+        var jout: abi.TkyOutcome = .{};
+        std.debug.assert(fiber.tky_fiber_join(ctx.?, handles[i], &jout) == abi.TKY_DONE_OK);
+        rc.release(jout.value);
+        rc.release(handles[i]);
+    }
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+test "tsan_rt4_slab_reclamation_cross_class" {
+    _ = c.pthread_mutex_lock(&g_tsan_mu);
+    defer _ = c.pthread_mutex_unlock(&g_tsan_mu);
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "6", 1);
+    try std.testing.expectEqual(@as(c_int, 0), fiber.tky_runtime_run(tsanRt4Main));
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
