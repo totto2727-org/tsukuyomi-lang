@@ -2,11 +2,24 @@
 -- MIR inliner (zero std/ or HOF special-cases). Performs direct parameter and
 -- return-local substitution so MNumCast round-trip folding sees direct chains.
 
+fn ciDefaultMaxCost : Unit -> Int
+fn ciDefaultMaxCost () = 40
+
+fn ciLoopMaxCost : Unit -> Int
+fn ciLoopMaxCost () = 128
+
+fn ciLoopBudgetCap : Unit -> Int
+fn ciLoopBudgetCap () = 256
+
+fn ciLoopMaxLocals : Unit -> Int
+fn ciLoopMaxLocals () = 512
+
 record CiCand {
   fnDef : @mir.MirFn,
   meta : @mir.MirFnFastMeta,
   paramAlias : Array Int,
-  directRetIdx : Int
+  directRetIdx : Int,
+  cost : Int
 }
 
 fn ciDummyFastMeta : String -> @mir.MirFnFastMeta
@@ -22,7 +35,7 @@ fn ciDummyFn () =
 
 fn ciDummyCand : Unit -> CiCand
 fn ciDummyCand () =
-  CiCand { fnDef = ciDummyFn (), meta = ciDummyFastMeta "", paramAlias = [], directRetIdx = -1 }
+  CiCand { fnDef = ciDummyFn (), meta = ciDummyFastMeta "", paramAlias = [], directRetIdx = -1, cost = 0 }
 
 fn ciIsNonRcValTy : @mir.MirValTy -> Bool
 fn ciIsNonRcValTy vt =
@@ -150,8 +163,8 @@ fn ciCollectDefsArms arms i defs =
     let _ = ciCollectDefsStmts (@array.at arms i).body 0 defs
     ciCollectDefsArms arms (i + 1) defs
 
-fn ciCollectTopParamAliases : Array @mir.MirStmt -> Int -> Int -> MutableArray Int -> MutableArray Int -> Unit with { Mut }
-fn ciCollectTopParamAliases stmts i paramCount defs aliases =
+fn ciCollectParamAliases : Array @mir.MirStmt -> Int -> Int -> MutableArray Int -> MutableArray Int -> Unit with { Mut }
+fn ciCollectParamAliases stmts i paramCount defs aliases =
   if i < 0 || i >= @array.len stmts then ()
   else
     let _ =
@@ -162,8 +175,20 @@ fn ciCollectTopParamAliases stmts i paramCount defs aliases =
               @mutableArray.setAt aliases d p
             else ()
           else ()
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = ciCollectParamAliases tb 0 paramCount defs aliases
+          ciCollectParamAliases eb 0 paramCount defs aliases
+        | @mir.MMatch _ arms _ ->
+          ciCollectParamAliasesArms arms 0 paramCount defs aliases
         | _ -> ()
-    ciCollectTopParamAliases stmts (i + 1) paramCount defs aliases
+    ciCollectParamAliases stmts (i + 1) paramCount defs aliases
+
+fn ciCollectParamAliasesArms : Array @mir.MirMatchArm -> Int -> Int -> MutableArray Int -> MutableArray Int -> Unit with { Mut }
+fn ciCollectParamAliasesArms arms i paramCount defs aliases =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let _ = ciCollectParamAliases (@array.at arms i).body 0 paramCount defs aliases
+    ciCollectParamAliasesArms arms (i + 1) paramCount defs aliases
 
 fn ciLocalNonRcOrAlias : Int -> Array @mir.MirValTy -> MutableArray Int -> Bool with { Mut }
 fn ciLocalNonRcOrAlias id ltys aliases =
@@ -215,14 +240,14 @@ fn ciBuiltinArgsOk name args ltys aliases =
 
 fn ciCountCostStmts : Array @mir.MirStmt -> Int -> Int -> Array @mir.MirValTy -> MutableArray Int -> Int with { Mut }
 fn ciCountCostStmts stmts i acc ltys aliases =
-  if acc > 40 || i < 0 || i >= @array.len stmts then acc
+  if acc > ciLoopMaxCost () || i < 0 || i >= @array.len stmts then acc
   else
     let c = ciCountCostStmt (@array.at stmts i) acc ltys aliases
     ciCountCostStmts stmts (i + 1) c ltys aliases
 
 fn ciCountCostArms : Array @mir.MirMatchArm -> Int -> Int -> Array @mir.MirValTy -> MutableArray Int -> Int with { Mut }
 fn ciCountCostArms arms i acc ltys aliases =
-  if acc > 40 || i < 0 || i >= @array.len arms then acc
+  if acc > ciLoopMaxCost () || i < 0 || i >= @array.len arms then acc
   else
     let arm = @array.at arms i
     let condOk =
@@ -416,11 +441,11 @@ fn ciTryBuildCand f fastFns excluded =
       let defs = @mir_facts.initFilledIntArray f.localsCount 0 (@mutableArray.new ())
       let _ = ciCollectDefsStmts f.body 0 defs
       let aliases = @mir_facts.initFilledIntArray f.localsCount (-1) (@mutableArray.new ())
-      let _ = ciCollectTopParamAliases f.body 0 f.paramCount defs aliases
+      let _ = ciCollectParamAliases f.body 0 f.paramCount defs aliases
       if not (ciCheckLocalsOk 0 f.localsCount fm.localTys fm.borrowedParam aliases) then None
       else
         let cost = ciCountCostStmts f.body 0 0 fm.localTys aliases
-        if cost <= 0 || cost > 40 then None
+        if cost <= 0 || cost > ciLoopMaxCost () then None
         else
           let lastIdx = ciLastEffectfulIdx f.body (@array.len f.body - 1)
           let directRetIdx =
@@ -438,7 +463,8 @@ fn ciTryBuildCand f fastFns excluded =
             fnDef = f,
             meta = fm,
             paramAlias = @mutableArray.toArray aliases,
-            directRetIdx = directRetIdx
+            directRetIdx = directRetIdx,
+            cost = cost
           })
 
 fn ciCollectCandsFromFns : Array @mir.MirFn -> Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String CiCand -> Unit with { Mut }
@@ -475,12 +501,12 @@ fn ciMapList locMap xs i out =
     let _ = @mutableArray.push out (ciMapLoc locMap (@array.at xs i))
     ciMapList locMap xs (i + 1) out
 
-fn ciRemapStmts : Array @mir.MirStmt -> Int -> Array Int -> Array Int -> Array Int -> Bool -> MutableArray @mir.MirStmt -> Unit with { Mut }
-fn ciRemapStmts stmts i locMap paramAlias args isTop out =
+fn ciRemapStmts : Array @mir.MirStmt -> Int -> Array Int -> Array Int -> Array Int -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn ciRemapStmts stmts i locMap paramAlias args out =
   if i < 0 || i >= @array.len stmts then ()
   else
-    let _ = ciRemapStmt (@array.at stmts i) locMap paramAlias args isTop out
-    ciRemapStmts stmts (i + 1) locMap paramAlias args isTop out
+    let _ = ciRemapStmt (@array.at stmts i) locMap paramAlias args out
+    ciRemapStmts stmts (i + 1) locMap paramAlias args out
 
 fn ciRemapArms : Array @mir.MirMatchArm -> Int -> Array Int -> Array Int -> Array Int -> MutableArray @mir.MirMatchArm -> Array @mir.MirMatchArm with { Mut }
 fn ciRemapArms arms i locMap paramAlias args out =
@@ -488,7 +514,7 @@ fn ciRemapArms arms i locMap paramAlias args out =
   else
     let arm = @array.at arms i
     let bOut = @mutableArray.new ()
-    let _ = ciRemapStmts arm.body 0 locMap paramAlias args false bOut
+    let _ = ciRemapStmts arm.body 0 locMap paramAlias args bOut
     let _ = @mutableArray.push out (@mir.MirMatchArm {
       cond = arm.cond,
       binds = [],
@@ -497,13 +523,13 @@ fn ciRemapArms arms i locMap paramAlias args out =
     })
     ciRemapArms arms (i + 1) locMap paramAlias args out
 
-fn ciRemapStmt : @mir.MirStmt -> Array Int -> Array Int -> Array Int -> Bool -> MutableArray @mir.MirStmt -> Unit with { Mut }
-fn ciRemapStmt stmt locMap paramAlias args isTop out =
+fn ciRemapStmt : @mir.MirStmt -> Array Int -> Array Int -> Array Int -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn ciRemapStmt stmt locMap paramAlias args out =
   match stmt with
     | @mir.MSafepoint -> ()
     | @mir.MRelease _ -> ()
     | @mir.MAssignCopy d (@mir.PParam p) ->
-      if isTop && d >= 0 && d < @array.len paramAlias && @array.at paramAlias d == p then ()
+      if d >= 0 && d < @array.len paramAlias && @array.at paramAlias d == p then ()
       else if p >= 0 && p < @array.len args then
         @mutableArray.push out (@mir.MAssignCopy (ciMapLoc locMap d) (@mir.PLocal (@array.at args p)))
       else ()
@@ -543,8 +569,8 @@ fn ciRemapStmt stmt locMap paramAlias args isTop out =
     | @mir.MIf c tb eb d tv ev ->
       let tbOut = @mutableArray.new ()
       let ebOut = @mutableArray.new ()
-      let _ = ciRemapStmts tb 0 locMap paramAlias args false tbOut
-      let _ = ciRemapStmts eb 0 locMap paramAlias args false ebOut
+      let _ = ciRemapStmts tb 0 locMap paramAlias args tbOut
+      let _ = ciRemapStmts eb 0 locMap paramAlias args ebOut
       @mutableArray.push out (@mir.MIf (ciMapLoc locMap c) (@mutableArray.toArray tbOut) (@mutableArray.toArray ebOut) (ciMapLoc locMap d) (ciMapLoc locMap tv) (ciMapLoc locMap ev))
     | @mir.MMatch s arms d ->
       let newArms = ciRemapArms arms 0 locMap paramAlias args (@mutableArray.new ())
@@ -606,11 +632,46 @@ fn ciPadMetaArrays target ltys bp =
     ciPadMetaArrays target ltys bp
   else ()
 
+fn ciFindTailIdx : Array @mir.MirStmt -> Int -> Int -> (Int, Int)
+fn ciFindTailIdx stmts i target =
+  if i < 0 || i >= @array.len stmts then (-1, target)
+  else
+    match @array.at stmts i with
+      | @mir.MRelease _ -> ciFindTailIdx stmts (i - 1) target
+      | @mir.MSafepoint -> ciFindTailIdx stmts (i - 1) target
+      | @mir.MAssignCopy dst (@mir.PLocal src) ->
+        if dst == target then ciFindTailIdx stmts (i - 1) src
+        else ciFindTailIdx stmts (i - 1) target
+      | _ -> (i, target)
+
+fn ciArmsHaveSelfTail : String -> Array @mir.MirMatchArm -> Int -> Bool
+fn ciArmsHaveSelfTail fnSym arms i =
+  if i < 0 || i >= @array.len arms then false
+  else
+    let a = @array.at arms i
+    if ciHasSelfTail fnSym a.body a.resultVal then true
+    else ciArmsHaveSelfTail fnSym arms (i + 1)
+
+fn ciHasSelfTail : String -> Array @mir.MirStmt -> Int -> Bool
+fn ciHasSelfTail fnSym stmts targetLocal =
+  if @mir_facts.isOwnedArg0FnSym fnSym then false
+  else
+    let (tailIdx, effTarget) = ciFindTailIdx stmts (@array.len stmts - 1) targetLocal
+    if tailIdx < 0 || tailIdx >= @array.len stmts then false
+    else
+      match @array.at stmts tailIdx with
+        | @mir.MCallDirect dst sym _ envVar -> dst == effTarget && sym == fnSym && @str.len envVar == 0
+        | @mir.MIf _ tb eb dst tv ev ->
+          dst == effTarget && (ciHasSelfTail fnSym tb tv || ciHasSelfTail fnSym eb ev)
+        | @mir.MMatch _ arms dst ->
+          dst == effTarget && ciArmsHaveSelfTail fnSym arms 0
+        | _ -> false
+
 fn ciRewriteCallStmts :
-  MutableMap String CiCand -> String -> Array @mir.MirStmt -> Int ->
+  MutableMap String CiCand -> String -> Bool -> Ref -> Array @mir.MirStmt -> Int ->
   Ref -> MutableArray @mir.MirValTy -> MutableArray Int ->
   MutableArray (Array Int, @mir.MirFn) -> Ref -> MutableArray @mir.MirStmt -> Unit with { Mut }
-fn ciRewriteCallStmts cands selfSym stmts i nextLocal callerLtys callerBp simdLog changed out =
+fn ciRewriteCallStmts cands selfSym isSelfLoop loopBudget stmts i nextLocal callerLtys callerBp simdLog changed out =
   if i < 0 || i >= @array.len stmts then ()
   else
     let stmt = @array.at stmts i
@@ -622,7 +683,13 @@ fn ciRewriteCallStmts cands selfSym stmts i nextLocal callerLtys callerBp simdLo
             let callee = cand.fnDef
             let cfm = cand.meta
             let curLtys = @mutableArray.toArray callerLtys
-            if @array.len args == callee.paramCount &&
+            let isElevated = cand.cost > ciDefaultMaxCost ()
+            let costOk =
+              (not isElevated) ||
+                (isSelfLoop && cand.cost <= ciLoopMaxCost () &&
+                  @ref.get loopBudget >= cand.cost &&
+                  @ref.get nextLocal + callee.localsCount <= ciLoopMaxLocals ())
+            if costOk && @array.len args == callee.paramCount &&
               dst >= 0 && dst < @array.len curLtys &&
               ciValTyEq (@array.at curLtys dst) cfm.retTy &&
               ciArgTysMatch args curLtys cfm.paramTys 0
@@ -634,7 +701,7 @@ fn ciRewriteCallStmts cands selfSym stmts i nextLocal callerLtys callerBp simdLo
               let _ = if useDirectRet then ciSetDirectRetSlot locBuf callee.retLocal dst else ()
               let locMap = @mutableArray.toArray locBuf
               let _ = if @array.len callee.simdLocalTys > 0 then @mutableArray.push simdLog (locMap, callee) else ()
-              let _ = ciRemapStmts callee.body 0 locMap cand.paramAlias args true out
+              let _ = ciRemapStmts callee.body 0 locMap cand.paramAlias args out
               let _ =
                 if not useDirectRet then
                   let retMapped = ciMapLoc locMap callee.retLocal
@@ -642,6 +709,7 @@ fn ciRewriteCallStmts cands selfSym stmts i nextLocal callerLtys callerBp simdLo
                     @mutableArray.push out (@mir.MAssignCopy dst (@mir.PLocal retMapped))
                   else ()
                 else ()
+              let _ = if isElevated then @ref.set loopBudget (@ref.get loopBudget - cand.cost) else ()
               let _ = @ref.set changed 1
               ()
             else @mutableArray.push out stmt
@@ -649,58 +717,58 @@ fn ciRewriteCallStmts cands selfSym stmts i nextLocal callerLtys callerBp simdLo
         | @mir.MIf cond tb eb dst tv ev ->
           let tbOut = @mutableArray.new ()
           let ebOut = @mutableArray.new ()
-          let _ = ciRewriteCallStmts cands selfSym tb 0 nextLocal callerLtys callerBp simdLog changed tbOut
-          let _ = ciRewriteCallStmts cands selfSym eb 0 nextLocal callerLtys callerBp simdLog changed ebOut
+          let _ = ciRewriteCallStmts cands selfSym isSelfLoop loopBudget tb 0 nextLocal callerLtys callerBp simdLog changed tbOut
+          let _ = ciRewriteCallStmts cands selfSym isSelfLoop loopBudget eb 0 nextLocal callerLtys callerBp simdLog changed ebOut
           @mutableArray.push out (@mir.MIf cond (@mutableArray.toArray tbOut) (@mutableArray.toArray ebOut) dst tv ev)
         | @mir.MMatch scrut arms dst ->
-          let newArms = ciRewriteMatchArms cands selfSym arms 0 nextLocal callerLtys callerBp simdLog changed (@mutableArray.new ())
+          let newArms = ciRewriteMatchArms cands selfSym isSelfLoop loopBudget arms 0 nextLocal callerLtys callerBp simdLog changed (@mutableArray.new ())
           @mutableArray.push out (@mir.MMatch scrut newArms dst)
         | @mir.MCatch tb tv errLoc arms dst ->
           let tbOut = @mutableArray.new ()
-          let _ = ciRewriteCallStmts cands selfSym tb 0 nextLocal callerLtys callerBp simdLog changed tbOut
-          let newArms = ciRewriteCatchArms cands selfSym arms 0 nextLocal callerLtys callerBp simdLog changed (@mutableArray.new ())
+          let _ = ciRewriteCallStmts cands selfSym isSelfLoop loopBudget tb 0 nextLocal callerLtys callerBp simdLog changed tbOut
+          let newArms = ciRewriteCatchArms cands selfSym isSelfLoop loopBudget arms 0 nextLocal callerLtys callerBp simdLog changed (@mutableArray.new ())
           @mutableArray.push out (@mir.MCatch (@mutableArray.toArray tbOut) tv errLoc newArms dst)
         | @mir.MWithLayerEnv ev bv lv body ->
           let bOut = @mutableArray.new ()
-          let _ = ciRewriteCallStmts cands selfSym body 0 nextLocal callerLtys callerBp simdLog changed bOut
+          let _ = ciRewriteCallStmts cands selfSym isSelfLoop loopBudget body 0 nextLocal callerLtys callerBp simdLog changed bOut
           @mutableArray.push out (@mir.MWithLayerEnv ev bv lv (@mutableArray.toArray bOut))
         | @mir.MStripMinedLoop idxL loL hiL stepL accL body ->
           let bOut = @mutableArray.new ()
-          let _ = ciRewriteCallStmts cands selfSym body 0 nextLocal callerLtys callerBp simdLog changed bOut
+          let _ = ciRewriteCallStmts cands selfSym isSelfLoop loopBudget body 0 nextLocal callerLtys callerBp simdLog changed bOut
           @mutableArray.push out (@mir.MStripMinedLoop idxL loL hiL stepL accL (@mutableArray.toArray bOut))
         | _ -> @mutableArray.push out stmt
-    ciRewriteCallStmts cands selfSym stmts (i + 1) nextLocal callerLtys callerBp simdLog changed out
+    ciRewriteCallStmts cands selfSym isSelfLoop loopBudget stmts (i + 1) nextLocal callerLtys callerBp simdLog changed out
 
 fn ciRewriteMatchArms :
-  MutableMap String CiCand -> String -> Array @mir.MirMatchArm -> Int ->
+  MutableMap String CiCand -> String -> Bool -> Ref -> Array @mir.MirMatchArm -> Int ->
   Ref -> MutableArray @mir.MirValTy -> MutableArray Int ->
   MutableArray (Array Int, @mir.MirFn) -> Ref -> MutableArray @mir.MirMatchArm -> Array @mir.MirMatchArm with { Mut }
-fn ciRewriteMatchArms cands selfSym arms i nextLocal callerLtys callerBp simdLog changed out =
+fn ciRewriteMatchArms cands selfSym isSelfLoop loopBudget arms i nextLocal callerLtys callerBp simdLog changed out =
   if i < 0 || i >= @array.len arms then @mutableArray.toArray out
   else
     let arm = @array.at arms i
     let bOut = @mutableArray.new ()
-    let _ = ciRewriteCallStmts cands selfSym arm.body 0 nextLocal callerLtys callerBp simdLog changed bOut
+    let _ = ciRewriteCallStmts cands selfSym isSelfLoop loopBudget arm.body 0 nextLocal callerLtys callerBp simdLog changed bOut
     let _ = @mutableArray.push out (@mir.MirMatchArm {
       cond = arm.cond, binds = arm.binds, body = @mutableArray.toArray bOut, resultVal = arm.resultVal
     })
-    ciRewriteMatchArms cands selfSym arms (i + 1) nextLocal callerLtys callerBp simdLog changed out
+    ciRewriteMatchArms cands selfSym isSelfLoop loopBudget arms (i + 1) nextLocal callerLtys callerBp simdLog changed out
 
 fn ciRewriteCatchArms :
-  MutableMap String CiCand -> String -> Array @mir.MirCatchArm -> Int ->
+  MutableMap String CiCand -> String -> Bool -> Ref -> Array @mir.MirCatchArm -> Int ->
   Ref -> MutableArray @mir.MirValTy -> MutableArray Int ->
   MutableArray (Array Int, @mir.MirFn) -> Ref -> MutableArray @mir.MirCatchArm -> Array @mir.MirCatchArm with { Mut }
-fn ciRewriteCatchArms cands selfSym arms i nextLocal callerLtys callerBp simdLog changed out =
+fn ciRewriteCatchArms cands selfSym isSelfLoop loopBudget arms i nextLocal callerLtys callerBp simdLog changed out =
   if i < 0 || i >= @array.len arms then @mutableArray.toArray out
   else
     let arm = @array.at arms i
     let bOut = @mutableArray.new ()
-    let _ = ciRewriteCallStmts cands selfSym arm.body 0 nextLocal callerLtys callerBp simdLog changed bOut
+    let _ = ciRewriteCallStmts cands selfSym isSelfLoop loopBudget arm.body 0 nextLocal callerLtys callerBp simdLog changed bOut
     let _ = @mutableArray.push out (@mir.MirCatchArm {
       hasTag = arm.hasTag, errorTag = arm.errorTag, hasErrBind = arm.hasErrBind,
       errBind = arm.errBind, fieldBinds = arm.fieldBinds, body = @mutableArray.toArray bOut, resultVal = arm.resultVal
     })
-    ciRewriteCatchArms cands selfSym arms (i + 1) nextLocal callerLtys callerBp simdLog changed out
+    ciRewriteCatchArms cands selfSym isSelfLoop loopBudget arms (i + 1) nextLocal callerLtys callerBp simdLog changed out
 
 fn ciRewriteFnsLoop :
   Array @mir.MirFn -> Int -> MutableMap String CiCand ->
@@ -720,10 +788,12 @@ fn ciRewriteFnsLoop fns i cands fastFns excluded out anyChanged =
           let callerBp = @mutableArray.fromArray fm.borrowedParam
           let _ = ciPadMetaArrays f.localsCount callerLtys callerBp
           let nextLocal = @ref.new f.localsCount
+          let isSelfLoop = f.paramCount >= 2 && ciHasSelfTail f.symbol f.body f.retLocal
+          let loopBudget = @ref.new (if isSelfLoop then ciLoopBudgetCap () else 0)
           let simdLog = @mutableArray.new ()
           let changed = @ref.new 0
           let bOut = @mutableArray.new ()
-          let _ = ciRewriteCallStmts cands f.symbol f.body 0 nextLocal callerLtys callerBp simdLog changed bOut
+          let _ = ciRewriteCallStmts cands f.symbol isSelfLoop loopBudget f.body 0 nextLocal callerLtys callerBp simdLog changed bOut
           if @ref.get changed != 0 then
             let _ = @ref.set anyChanged 1
             let simdOut = @mutableArray.fromArray f.simdLocalTys
