@@ -28,6 +28,33 @@ const retiredSpecPatterns = [
   { label: "retired wasm-core target", re: /\bwasm-core\b/ },
 ];
 
+const internalNoisePatterns = [
+  { label: "examples/ path", re: /\bexamples\// },
+  { label: "pokedex demo ref", re: /pokedex/i },
+  { label: "toolchain/ internal path", re: /\btoolchain\// },
+  { label: "projects/cli internal path", re: /\bprojects\/cli\b/ },
+  { label: "projects/vscode internal path", re: /\bprojects\/vscode\b/ },
+  { label: "docs/COMPATIBILITY.md ref", re: /docs\/COMPATIBILITY\.md/ },
+  { label: "docs/DESIGN.md ref", re: /docs\/DESIGN\.md/ },
+  { label: "docs/site/ internal path", re: /\bdocs\/site\// },
+  { label: "std/internal/ path", re: /\bstd\/internal\// },
+  { label: "dev.tkyx ref", re: /\bdev\.tkyx\b/ },
+  { label: "scripts/dev.sh ref", re: /\bscripts\/dev\.sh\b/ },
+  { label: "synth_constraints cache path", re: /synth_constraints/ },
+  { label: "lexer.tky internal file", re: /\blexer\.tky\b/ },
+  { label: "headless_keys.tky internal file", re: /\bheadless_keys\.tky\b/ },
+  { label: "focus_overlay.fsl internal file", re: /\bfocus_overlay\.fsl\b/ },
+  { label: "TKY_SHARED_ internal macro", re: /\bTKY_SHARED_/ },
+  { label: "CoroFrame internal struct", re: /\bCoroFrame\b/ },
+  { label: "hermetic-llvm internal name", re: /\bhermetic-llvm\b/i },
+];
+
+function checkInternalNoise(label, text) {
+  for (const pat of internalNoisePatterns) {
+    check(!pat.re.test(text), `${label}: internal noise "${pat.label}" found`);
+  }
+}
+
 const failures = [];
 function check(cond, msg) {
   if (!cond) {
@@ -247,6 +274,14 @@ for (const [pageName, { locale, slug, html }] of pageMeta.entries()) {
   check(html.includes(`hreflang="${altLocale}"`), `${pageName}: missing language switcher link to ${altLocale}`);
   if (isLanding) {
     check(html.includes('role="tablist"') && html.includes('hidden="until-found"'), `${pageName}: missing accessible landing showcase tabs`);
+    check(
+      html.includes('href="https://github.com/totto2727-org/tsukuyomi-benchmarks"'),
+      `${pageName}: missing tsukuyomi-benchmarks GitHub link`,
+    );
+    check(
+      html.includes("openSession") && html.includes("closed ") && !html.includes("ledger-session"),
+      `${pageName}: expected updated scoped layer session example`,
+    );
   } else {
     check(html.includes('class="docs-sidebar"'), `${pageName}: missing left sidebar`);
     check(html.includes("sidebar-subgroup"), `${pageName}: missing multi-level sidebar subgroup markup`);
@@ -256,6 +291,7 @@ for (const [pageName, { locale, slug, html }] of pageMeta.entries()) {
     check(html.includes('aria-current="page"'), `${pageName}: missing active page highlight`);
   }
   checkRetiredSpecs(`_site/${pageName}`, html);
+  checkInternalNoise(`_site/${pageName}`, html);
 
   const base = path.dirname(path.join(siteDir, pageName));
   const hrefRegex = /href="([^"]+)"/g;
@@ -457,6 +493,27 @@ if (fs.existsSync(indexPath)) {
   }
 }
 
+// 6.5. Verify every <a> tag across all generated HTML pages has a non-empty href
+const allHtmlFiles = collectHtmlFiles(siteDir);
+let totalAnchors = 0;
+let missingHrefCount = 0;
+const anchorTagRegex = /<a(?:\s[^>]*)?>/gi;
+const nonEmptyHrefRegex = /\bhref="[^"]+"/i;
+for (const htmlFile of allHtmlFiles) {
+  const rel = path.relative(siteDir, htmlFile);
+  const html = fs.readFileSync(htmlFile, "utf8");
+  let am;
+  while ((am = anchorTagRegex.exec(html)) !== null) {
+    totalAnchors += 1;
+    const tag = am[0];
+    if (!nonEmptyHrefRegex.test(tag)) {
+      missingHrefCount += 1;
+      check(false, `${rel}: <a> tag missing non-empty href: ${tag}`);
+    }
+  }
+}
+check(totalAnchors > 0, "Expected at least one <a> tag in _site/");
+
 // 7. Markdown source & hygiene checks
 const allowToken = "all" + "ow(";
 const immutRegex = new RegExp("\\bread" + "only\\b|\\bRead" + "only\\w*");
@@ -470,6 +527,7 @@ for (const locale of ["en", "ja"]) {
     const md = fs.readFileSync(mdPath, "utf8");
     check(!md.includes(allowToken), `content/${locale}/${slug}.md: forbidden ${allowToken} found`);
     checkRetiredSpecs(`content/${locale}/${slug}.md`, md);
+    checkInternalNoise(`content/${locale}/${slug}.md`, md);
   }
 }
 
@@ -511,5 +569,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  `PASS: ${enSlugs.length} EN + ${jaSlugs.length} JA pages + 404.html, ${totalInternalLinks} internal links/anchors verified, API verified (${apiHtmlCount} HTML pages, ${apiSvgCount} pages with inline SVG, Re-exports=${apiHasExports}, Traits/Impls=${apiHasTraitsOrImpls}), unified search/CSP/retired-spec checks green.`,
+  `PASS: ${enSlugs.length} EN + ${jaSlugs.length} JA pages + 404.html, ${totalInternalLinks} internal links/anchors verified, ${totalAnchors} <a> tags checked (${missingHrefCount} missing href), API verified (${apiHtmlCount} HTML pages, ${apiSvgCount} pages with inline SVG, Re-exports=${apiHasExports}, Traits/Impls=${apiHasTraitsOrImpls}), unified search/CSP/retired-spec checks green.`,
 );

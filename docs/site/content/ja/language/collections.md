@@ -48,7 +48,7 @@ pub fn countTags tags =
 ## `Bytes` と `Slab`
 
 - **`Bytes`（`std/bytes`）**: 通信プロトコル・ハッシュ計算・シリアライズ向けのバイト列です。
-- **`Slab Int`（`std/slab`）**: 64 バイト境界に整列したバッファ（`IBSL v1`）です。C・Rust・Go・Swift・Kotlin・JS・Wasm の各言語と、データをコピーせずに受け渡せます。
+- **`Slab Int`（`std/slab`）**: 64 バイト境界に整列したバッファです。C・Rust・Go・Swift・Kotlin・JS・Wasm の各言語と、データをコピーせずに受け渡せます。
 - **`SlotSlab a`**: 純粋な Tsukuyomi コードで実装されたジェネリック Slab です。
 
 このほか、標準ライブラリには `std/deque`・`std/heap`・`std/graph` も含まれています。

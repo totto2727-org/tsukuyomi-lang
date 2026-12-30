@@ -1,6 +1,6 @@
 ---
-title: "標準ライブラリ一覧（全 123 パッケージ）"
-description: "toolchain/std/ の全 123 パッケージを 12 カテゴリ別に整理し、/api/ リファレンスへ案内します。"
+title: "標準ライブラリ一覧"
+description: "Tsukuyomi の std/ パッケージを 12 カテゴリ別に整理し、/api/ リファレンスへ案内します。"
 section: "リファレンス"
 sectionOrder: 4
 group: ""
@@ -9,13 +9,13 @@ order: 3
 slug: "reference/stdlib"
 ---
 
-# 標準ライブラリ一覧（全 123 パッケージ）
+# 標準ライブラリ一覧
 
-Tsukuyomi の `toolchain/std/` には、**123 個の標準ライブラリパッケージ**と、同じディレクトリに置かれた **67 個の `*.fsl` 形式モデル**が収録されています。各パッケージのシグネチャ・`trait`・`impl`・`pub export`・インライン FSL `<svg>` 図は [API リファレンス](/api/) で確認できます。
+Tsukuyomi の標準ライブラリを 12 カテゴリに分けて紹介します。各パッケージのシグネチャ・`trait`・`impl`・`pub export`・インライン FSL `<svg>` 図は [API リファレンス](/api/) で確認できます。
 
-## 1. コア・型・数値・メタプログラミング (16)
+## 1. コア・型・数値・メタプログラミング (15)
 
-`std/core`, `std/prelude`, `std/option`, `std/result`, `std/nullable`, `std/nullish`, `std/mut`, `std/float`, `std/num`, `std/internal/num_core`, `std/math`, `std/math/spatial`, `std/math/stats`, `std/simd`, `std/quote`, `std/semver`
+`std/core`, `std/prelude`, `std/option`, `std/result`, `std/nullable`, `std/nullish`, `std/mut`, `std/float`, `std/num`, `std/math`, `std/math/spatial`, `std/math/stats`, `std/simd`, `std/quote`, `std/semver`
 
 ## 2. コレクション・データ構造 (11)
 

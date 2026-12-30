@@ -8,4 +8,4 @@ Target-scoped compression and decompression (`CompressBackend` capability): nati
 - Metadata: `algorithmName`, `algorithmFromName`, `minLevel`, `maxLevel`, `defaultLevel`, `isValidLevel`
 - Operations: `compressOp`, `decompressOp`
 
-See [COMPRESS_HOST.md](COMPRESS_HOST.md) for host bridge details.
+See [COMPRESS_HOST.md](https://github.com/totto2727-org/tsukuyomi-lang/blob/main/toolchain/std/compress/COMPRESS_HOST.md) for host bridge details.

@@ -35,11 +35,6 @@ slug: "reference/manifest"
 | `snapshots { ... }` | Snapshot storage configuration (`store`, `dir`, `repo`, `branch`, `prefix`) |
 | `run_store { ... }` | Benchmark RunStore configuration (`backend`, `compare_mode`) |
 
-## Removed Directives
-
-- `c_sources` — rejected by the direct LLVM backend; link prebuilt archives via `native_libs`.
-- `binaryen` / `wasm-opt` manifest option — removed; optimize directly with `--release`.
-
 ## Complete Example
 
 ```tky.pkg
@@ -64,5 +59,5 @@ link {
 
 ## Next Steps
 
-- [Standard Library Directory](stdlib.md) — browse all 123 importable `std/` packages.
+- [Standard Library Directory](stdlib.md) — browse the importable `std/` packages.
 - [Diagnostics & Attributes Reference](diagnostics.md) — check manifest lint codes (`TKY-LINT-016`, `TKY-LINT-021`, `TKY-PKG-TARGET-002`).

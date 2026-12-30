@@ -11,31 +11,17 @@ slug: "getting-started/editor-setup"
 
 # エディタ・IDE 設定
 
-Tsukuyomi には、stdio で通信する LSP サーバー（`tky lsp`）、スクリプトやターミナルから同じ解析インデックスを引ける `tky ide` コマンド、そして公式 VS Code 拡張（`projects/vscode/`）が同梱されています。
-
-## VS Code 拡張
-
-VS Code 拡張は `.tky` / `.tkyx` / `tky.mod` / `tky.pkg` の各ファイルを認識し、TextMate 文法（`syntaxes/tsukuyomi.tmLanguage.json`）によるシンタックスハイライトと、stdio 経由の `tky lsp` 連携に対応しています。
-
-リポジトリからビルドする場合は次の手順を実行します。
-
-```sh
-cd projects/vscode
-npm install
-npm run compile
-```
-
-`tky` が `PATH` に含まれていない環境では、拡張機能の設定画面から `tky` バイナリのパスを指定してください。
+Tsukuyomi には、stdio で通信する LSP サーバー（`tky lsp`）と、スクリプトやターミナルから同じ解析インデックスを引ける `tky ide` コマンドが同梱されています。
 
 ## 任意のエディタから `tky lsp` を起動する
 
-Neovim・Helix・Zed・Emacs など、LSP に対応したエディタからならそのまま起動できます。
+VS Code・Neovim・Helix・Zed・Emacs など、LSP に対応したエディタからそのまま起動できます。
 
 ```sh
 tky lsp
 ```
 
-リアルタイム診断やホバー（エラー集合 `! [E]` や必要な Capability `with { R }` を含む型表示）に加え、定義ジャンプ・参照検索・リネーム・アウトライン表示・フォーマット・インレイヒントを利用できます。
+リアルタイム診断やホバー（エラー集合 `! [E]` や必要な Capability `with { R }` を含む型表示）に加え、定義ジャンプ・参照検索・リネーム・アウトライン表示・フォーマット・インレイヒントを利用できます。`tky` が `PATH` に含まれていない環境では、各エディタの LSP クライアント設定から `tky` バイナリのパスを指定してください。
 
 ## スクリプトから使うコード解析（`tky ide`）
 

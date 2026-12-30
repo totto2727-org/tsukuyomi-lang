@@ -17,9 +17,9 @@ Tsukuyomi manages memory automatically with zero garbage-collection pauses, zero
 
 Every heap allocation tracks an exact ownership count using three states:
 
-- **`TKY_SHARED_LOCAL`**: non-atomic reference count for values confined to a single fiber.
-- **`TKY_SHARED_ATOMIC`**: atomic reference count automatically promoted when values cross fiber boundaries.
-- **`TKY_SHARED_IMMORTAL`**: static constants and literals with zero runtime refcount traffic.
+- **Fiber-local**: non-atomic reference count for values confined to a single fiber.
+- **Shared (atomic)**: atomic reference count automatically promoted when values cross fiber boundaries.
+- **Immortal constants**: static constants and literals with zero runtime refcount traffic.
 
 Memory is freed deterministically the instant its final reference drops.
 
@@ -40,7 +40,7 @@ pub fn bumpFirst xs =
 
 ## Flat Value Layouts
 
-Four-stage monomorphization and layout lowering avoid unnecessary heap traffic:
+Monomorphization and layout lowering avoid unnecessary heap traffic:
 
 - Records `<= 48 B` and non-recursive enums `<= 24 B` live inline as flat values.
 - Fixed-width numeric arrays (`I8`–`I64`, `U8`–`U64`, `F32`, `F64`) pack at 1/2/4/8 bytes per element.

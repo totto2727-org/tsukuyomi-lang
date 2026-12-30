@@ -19,7 +19,7 @@ Every external call site carries `with { Ffi }` (or is wrapped inside a typed `c
 
 ## Zero-Copy Numeric Buffers (`Slab Int`)
 
-`std/slab` provides a 64-byte aligned buffer (`IBSL v1`) optimized for passing numeric arrays across language boundaries without copying:
+`std/slab` provides a 64-byte aligned buffer optimized for passing numeric arrays across language boundaries without copying:
 
 ```tky
 pub fn slabLength : Slab Int -> Int
@@ -41,8 +41,8 @@ tky build --emit-bindings .
 tky build --emit-link-args .
 ```
 
-> [!WARNING]
-> `c_sources` is rejected by the direct LLVM backend. Build external C/Rust/Go libraries into static archives or objects and pass them via `native_libs` inside `target native { ... }` in `tky.pkg`.
+> [!NOTE]
+> Build external C/Rust/Go libraries into static archives or objects and pass them via `native_libs` inside `target native { ... }` in `tky.pkg`.
 
 ## Common Pitfalls
 

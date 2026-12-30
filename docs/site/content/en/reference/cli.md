@@ -39,7 +39,7 @@ Tsukuyomi v0.3.0 exposes **24 top-level `tky` commands** (inspectable programmat
 | `tky check` | Unified fmt, typecheck, effect/proof check, lint, and plugins (`--fix`, `--target`, `--no-fmt`, `--no-lint`, `--no-plugins`, `--timings`) |
 | `tky fmt` | Format `.tky` source files (`--check`) |
 | `tky test` | Unit, snapshot, PBT, constraint synthesis, benchmark, mutation, sanitizer runner (`--e2e`, `--all`, `--bench`, `-k`/`--filter`, `--timeout-ms`, `--mutate`, `--max-mutants`, `--fail-fast`, `--enable-coverage`, `--gen`, `--no-sync`, `--check-sync`, `--pbt-runs`, `-u`/`--update-snapshots`, `--snapshot-upload`, `--record`, `--save-local`, `--save-remote`, `--prev`, `--compare-mode significant\|strict`, `--strict`, `--sanitize address\|thread`, `--report-md`) |
-| `tky compare` | Statistical RunStore comparison (3-tier Mann-Whitney U decisions) |
+| `tky compare` | Statistical benchmark comparison against saved baselines |
 | `tky prove` | Verify `*.fsl` formal models and contracts (`--no-sync`, `--check-sync`, `--init-fsl`) |
 | `tky clean` | Clean build and cache directories (`--global-cache`, `--plugin-cache`, `--all`, `--prune`, `--max-size-mb`, `--max-age-days`) |
 
@@ -74,4 +74,4 @@ Tsukuyomi v0.3.0 exposes **24 top-level `tky` commands** (inspectable programmat
 ## Next Steps
 
 - [Manifest Reference](manifest.md) — every `tky.mod` and `tky.pkg` directive.
-- [Standard Library Directory](stdlib.md) — all 123 packages by category.
+- [Standard Library Directory](stdlib.md) — browse the importable `std/` packages by category.

@@ -11,7 +11,7 @@ slug: "guides/formal-verification"
 
 # Formal Verification with FSL 5
 
-Tsukuyomi integrates **FSL 5** (`fslc` 5.5.0, `fsl-testgen` 0.2.1, and `fsl-testgen-target-tky`) directly into the `#tky` toolchain so formal specifications live right next to production packages.
+Tsukuyomi integrates **FSL 5** (`fslc` and `fsl-testgen`) directly into the `#tky` toolchain so formal specifications live right next to production packages.
 
 ## A Minimal Co-Located Model
 
@@ -36,18 +36,10 @@ model Door {
 ## Five-Step Workflow
 
 1. **Initialize a model**: `tky fsl init .` (or `tky prove --init-fsl .`).
-2. **Verify invariants & reachability**: `tky prove .` runs `TKY-SYNC` checking and `fslc 5.5.0`.
+2. **Verify invariants & reachability**: `tky prove .` checks model synchronization and runs `fslc`.
 3. **Sync generated conformance tests**: `tky fsl test sync .` emits `*_fsl_oracle_test.tky` and non-editable `*_fsl_adapter_test.tky`.
 4. **Run the conformance suite**: `tky test .` verifies your real implementation matches the verified model.
 5. **Inspect visual diagrams**: `tky doc build` renders co-located `*.fsl` models as inline `<svg>` state diagrams under `/api/`.
-
-## Architectural Integrity with AEL
-
-The `tsukuyomi-lang` repository itself uses **AEL** (`.ael/system.k` + `ael check`, bundled in `#tky`) to enforce architectural invariants and file hashes across compiler and test boundaries.
-
-## Scale in `std/`
-
-The standard library currently ships **67 co-located `*.fsl` models** covering HTTP, Markdown sanitization, reactive signal scopes, focus overlays, sandboxing, and more.
 
 ## Next Steps
 

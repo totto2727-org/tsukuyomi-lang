@@ -22,8 +22,6 @@ cd my_extension
 
 ## ビルド手順
 
-`TKY_STD_DIR` にコンパイラの `toolchain/std` の絶対パスを設定してからビルドします。
-
 ```sh
 tky app build --target webext
 ```
@@ -35,10 +33,6 @@ tky app build --target webext
 1. `chrome://extensions` を開きます。
 2. **デベロッパーモード** を有効にします。
 3. **パッケージ化されていない拡張機能を読み込む** をクリックし、`manifest.json` が出力されたディレクトリを選択します。
-
-## サンプル
-
-`examples/webext_demo/` に、background / content script / assets を備えた MV3 構成のサンプルがあります。
 
 ## 次に読むページ
 

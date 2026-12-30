@@ -11,7 +11,7 @@ slug: "guides/cli-apps"
 
 # Building CLI Tools
 
-Tsukuyomi excels at fast, self-contained CLI binaries compiled directly to native code with `hermetic-llvm 23.1.8` — zero GC warmup, zero runtime dependency, and declarative argument parsing via `std/cli`.
+Tsukuyomi excels at fast, self-contained CLI binaries compiled directly to native code with LLVM — zero GC warmup, zero runtime dependency, and declarative argument parsing via `std/cli`.
 
 ## Core CLI Packages
 
@@ -36,16 +36,6 @@ pub fn main () =
   let target = @array.getOr args 0 "."
   @io.println (formatStatus target 0)
 ```
-
-## Real-World Examples in the Repository
-
-Explore five full-featured CLI tools under `projects/cli/`:
-
-- `projects/cli/tawk` — field/record text processor
-- `projects/cli/tdu` — disk usage analyzer
-- `projects/cli/tfd` — fast file finder
-- `projects/cli/tgrep` — pattern search tool
-- `projects/cli/tjq` — JSON query and transform utility
 
 ## Building & Distributing
 

@@ -50,7 +50,7 @@ Keys must implement `Eq` and `Hash`, which intentionally prevents raw `F32`/`F64
 ## `Bytes` and `Slab`
 
 - **`Bytes` (`std/bytes`)**: compact byte sequences for network protocols, hashing, and serialization.
-- **`Slab Int` (`std/slab`)**: 64-byte aligned zero-copy buffer (`IBSL v1`) used to share large numeric buffers across C, Rust, Go, Swift, Kotlin, and JS/Wasm boundaries without copying.
+- **`Slab Int` (`std/slab`)**: 64-byte aligned zero-copy buffer used to share large numeric buffers across C, Rust, Go, Swift, Kotlin, and JS/Wasm boundaries without copying.
 - **`SlotSlab a`**: pure-Tsukuyomi generic slab container.
 
 ## Additional Data Structures

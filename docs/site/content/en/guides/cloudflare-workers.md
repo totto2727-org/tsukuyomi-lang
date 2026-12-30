@@ -11,7 +11,7 @@ slug: "guides/cloudflare-workers"
 
 # Cloudflare Workers
 
-Tsukuyomi targets Cloudflare Workers natively through **`tky platform cf`**, emitting **Build Output Specification v1** (`.cloudflare/output/v1/`), running locally on `miniflare` / `workerd`, and deploying with the pinned **`cf` CLI** — with zero `wrangler` or `vp` dependencies.
+Tsukuyomi targets Cloudflare Workers natively through **`tky platform cf`**, emitting **Build Output Specification v1** (`.cloudflare/output/v1/`), running locally on `miniflare` / `workerd`, and deploying with the **`cf` CLI**.
 
 ## Install the Edge Bundle
 
@@ -19,7 +19,7 @@ Tsukuyomi targets Cloudflare Workers natively through **`tky platform cf`**, emi
 nix profile install github:totto2727-org/tsukuyomi-lang#tky-cf
 ```
 
-`#tky-cf` bundles `tky`, `cf` 1.4.0, `miniflare`, `workerd`, and `nodejs`.
+`#tky-cf` bundles `tky`, `cf`, `miniflare`, `workerd`, and `nodejs`.
 
 ## Commands
 
@@ -43,11 +43,7 @@ Then publish after authenticating with `cf auth login`:
 cf deploy --prebuilt
 ```
 
-## Real-World Dogfooding
-
-This documentation site (`docs/site/`) ships as an Assets-only Build Output v1 Worker named `tsukuyomi-docs` served at `https://tsukuyomi.totto2727.dev` with `notFoundHandling: "404-page"`.
-
 ## Next Steps
 
-- [UI Architecture (`std/ui`)](ui-architecture.md) — render 1-pass SSR HTML with `std/ui_web` or hydrate islands.
+- [UI Architecture (`std/ui`)](ui-architecture.md) — render SSR HTML with `std/ui_web` or hydrate islands.
 - [Packaging, Hot Reload & Signing](app-packaging.md) — ship desktop, mobile, TUI, and OTA apps.

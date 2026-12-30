@@ -35,13 +35,6 @@ chmod +x greet.tkyx
 tkyx greet.tkyx tsukuyomi
 ```
 
-## Real-World Dogfooding in `tsukuyomi-lang`
-
-Tsukuyomi uses `.tkyx` for its own developer automation:
-
-- `dev.tkyx` — workspace build, test, lint, docs-build, and CI orchestrator (`scripts/dev.sh` wrapper).
-- `docs/compatibility/gen_compatibility_docs.tkyx` — generates `docs/COMPATIBILITY.md` from typed metadata.
-
 ## When to Graduate to a Package
 
 Move from `.tkyx` to a `tky.mod` + `tky.pkg` project once you want:

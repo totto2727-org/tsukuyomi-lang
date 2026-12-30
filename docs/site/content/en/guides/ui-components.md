@@ -27,17 +27,13 @@ Above the core `std/ui` primitives, Tsukuyomi provides accessible headless state
 
 ## Accessibility Primitives Built In
 
-`std/ui` ships headless helpers for keyboard navigation (`headless_keys.tky`), focus management (`headless_focus.tky`), overlay positioning (`headless_positioning.tky`), and selection state (`headless_selection.tky`), all verified alongside co-located FSL models such as `focus_overlay.fsl`.
+`std/ui` ships headless helpers for keyboard navigation, focus management, overlay positioning, and selection state.
 
 ## Testing Components Headlessly
 
 Use `std/ui_test` to drive clicks, keystrokes, and state updates without launching a browser or native window.
 
-## Exploring the Showcase
-
-Run or inspect `examples/ui_showcase_demo/` (including its `wasm_demo/` subpackage) to see layout, tokens, dialogs, and canvas widgets in action.
-
 ## Next Steps
 
 - [Packaging, Hot Reload & Signing](app-packaging.md) — iterate fast with `std/hot_reload` and ship signed binaries.
-- [Standard Library Directory](../reference/stdlib.md) — browse all 14 UI packages in one table.
+- [Standard Library Directory](../reference/stdlib.md) — browse all UI packages in one table.

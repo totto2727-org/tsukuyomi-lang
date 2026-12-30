@@ -1,6 +1,6 @@
 ---
 title: "各言語ブリッジ（C・Rust・Go・Swift・Kotlin・TS）"
-description: "C・Rust・Go・Swift・Kotlin・JS/TS ブリッジの接続手順、対応するエラー型、サンプルの場所を一覧にまとめています。"
+description: "C・Rust・Go・Swift・Kotlin・JS/TS ブリッジの接続手順と対応するエラー型を一覧にまとめています。"
 section: "実践ガイド"
 sectionOrder: 3
 group: "システム・FFI 連携"
@@ -13,14 +13,14 @@ slug: "guides/ffi-languages"
 
 Tsukuyomi は Native と WebAssembly の両方にわたり、6 言語向けのファーストパーティブリッジを備えています。
 
-| 言語 | 組み込みエラー型 | リンク / 連携方法 | サンプル |
-| --- | --- | --- | --- |
-| C | *(独自エラー・ラッパー)* | 事前ビルドしたアーカイブを `native_libs` でリンク + `--emit-header` | `examples/advanced_demo` |
-| Rust | *(独自エラー・ラッパー)* | `staticlib` を `native_libs` でリンク | `examples/advanced_demo/rust_helper` |
-| Go | `GoError` | `tky lang go archive` + `std/go_bridge` | `toolchain/tests/foreign_go_demo` |
-| Swift | `SwiftBridgeError` | macOS / iOS ネイティブブリッジ + `darwin_link_flags` | `examples/pokedex_app` |
-| Kotlin | `KotlinBridgeError` | Android ネイティブブリッジ | `std/ui_mobile` ホスト |
-| TypeScript / JS | `TsEvalError` | `target wasm-jspi { js_host [...] }` + `--emit-js` | `examples/wasm_jspi_demo` |
+| 言語 | 組み込みエラー型 | リンク / 連携方法 |
+| --- | --- | --- |
+| C | *(独自エラー・ラッパー)* | 事前ビルドしたアーカイブを `native_libs` でリンク + `--emit-header` |
+| Rust | *(独自エラー・ラッパー)* | `staticlib` を `native_libs` でリンク |
+| Go | `GoError` | `tky lang go archive` + `std/go_bridge` |
+| Swift | `SwiftBridgeError` | macOS / iOS ネイティブブリッジ + `darwin_link_flags` |
+| Kotlin | `KotlinBridgeError` | Android ネイティブブリッジ |
+| TypeScript / JS | `TsEvalError` | `target wasm-jspi { js_host [...] }` + `--emit-js` |
 
 ## Go アーカイブ生成
 

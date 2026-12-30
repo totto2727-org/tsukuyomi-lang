@@ -65,8 +65,8 @@ tky info --target wasm-jspi .
 tky info --target wasm-cm .
 ```
 
-> [!WARNING]
-> `c_sources` は現在の LLVM バックエンドでは受け付けられません。外部の C・Rust・Go コードは、あらかじめ静的アーカイブなどへビルドしたうえで `native_libs` で指定してください。
+> [!NOTE]
+> 外部の C・Rust・Go コードは、あらかじめオブジェクトファイルや静的アーカイブへビルドしたうえで `native_libs` で指定してください。
 
 ## 次に読むページ
 

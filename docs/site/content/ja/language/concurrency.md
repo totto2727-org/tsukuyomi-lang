@@ -1,6 +1,6 @@
 ---
 title: "スタックレス Fiber と Structured Concurrency"
-description: "Native と Wasm で共通の CoroFrame ベース M:N Fiber、@fiber.zip / all / race / fork / join / blocking、並列配列操作、Async Capability を解説します。"
+description: "Native と Wasm で共通のスタックレス M:N Fiber、@fiber.zip / all / race / fork / join / blocking、並列配列操作、Async Capability を解説します。"
 section: "言語ガイド"
 sectionOrder: 2
 group: "メモリと並行処理"
@@ -11,7 +11,7 @@ slug: "language/concurrency"
 
 # スタックレス Fiber と Structured Concurrency
 
-Tsukuyomi の M:N Fiber は、Native LLVM と WebAssembly のどちらでも **スタックレス継続フレーム（`CoroFrame`）** 上で動作します。アセンブリによるスタック切り替えやガードページに頼りません。
+Tsukuyomi の M:N Fiber は、Native LLVM と WebAssembly のどちらでも **スタックレス継続フレーム** 上で動作します。アセンブリによるスタック切り替えやガードページに頼りません。
 
 ## `with { Async }` による並行実行
 

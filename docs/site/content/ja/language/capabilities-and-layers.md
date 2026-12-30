@@ -47,10 +47,17 @@ pub capability Ledger {
   record : Int -> Unit ! Never
 }
 
+fn openSession : Unit -> String with { Io }
+fn openSession () =
+  let _ = @io.println "opened ledger session"
+  "ledger-1"
+
 pub scoped layer LiveLedger : Ledger with { Io } = {
-  acquire = "ledger-conn",
-  release = \_ -> @io.println "closed ledger",
-  make = \_ -> { record = \amt -> @io.println (@int.toString amt) }
+  acquire = openSession (),
+  release = \session -> @io.println ("closed " ++ session),
+  make = \session -> {
+    record = \amt -> @io.println (session ++ ": " ++ @int.toString amt)
+  }
 }
 ```
 
@@ -58,7 +65,7 @@ pub scoped layer LiveLedger : Ledger with { Io } = {
 
 ## Layer の合成と最適化
 
-複数の Layer を組み合わせるときは `Layer.provideMerge` を使います。`--release` ビルドでは、実装が 1 つに定まる Layer はコンパイル時に呼び出し先が解決（デバーチャライズ）され、インライン化されます。
+複数の Layer を組み合わせるときは `Layer.provideMerge` を使います。`--release` ビルドでは、実装が 1 つに定まる Layer はコンパイル時に呼び出し先が解決され、インライン化されます。
 
 ## 組み込みの 12 個の Capability
 

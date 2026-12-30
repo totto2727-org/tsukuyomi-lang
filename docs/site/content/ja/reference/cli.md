@@ -39,7 +39,7 @@ Tsukuyomi v0.3.0 には **24 個のトップレベル `tky` コマンド**（`tk
 | `tky check` | 整形・型・Effect・契約証明・lint・プラグインをまとめて検査（`--fix`, `--target`, `--no-fmt`, `--no-lint`, `--no-plugins`, `--timings`） |
 | `tky fmt` | `.tky` ソースの自動整形（`--check`） |
 | `tky test` | 単体・スナップショット・PBT・契約合成・ベンチマーク・Mutation テスト・Sanitizer の実行（`--e2e`, `--all`, `--bench`, `-k`/`--filter`, `--timeout-ms`, `--mutate`, `--max-mutants`, `--fail-fast`, `--enable-coverage`, `--gen`, `--no-sync`, `--check-sync`, `--pbt-runs`, `-u`/`--update-snapshots`, `--snapshot-upload`, `--record`, `--save-local`, `--save-remote`, `--prev`, `--compare-mode significant\|strict`, `--strict`, `--sanitize address\|thread`, `--report-md`） |
-| `tky compare` | RunStore の統計比較（3 段階 Mann-Whitney U 判定） |
+| `tky compare` | 保存済みベースラインとのベンチマーク統計比較 |
 | `tky prove` | `*.fsl` 形式モデルと契約の検証（`--no-sync`, `--check-sync`, `--init-fsl`） |
 | `tky clean` | ビルド成果物とキャッシュの削除（`--global-cache`, `--plugin-cache`, `--all`, `--prune`, `--max-size-mb`, `--max-age-days`） |
 
@@ -74,4 +74,4 @@ Tsukuyomi v0.3.0 には **24 個のトップレベル `tky` コマンド**（`tk
 ## 次に読むページ
 
 - [マニフェストリファレンス（tky.mod & tky.pkg）](manifest.md) — `tky.mod` / `tky.pkg` の全ディレクティブ一覧。
-- [標準ライブラリ一覧（全 123 パッケージ）](stdlib.md) — カテゴリ別の全 123 パッケージ案内。
+- [標準ライブラリ一覧](stdlib.md) — カテゴリ別に標準ライブラリを確認する。

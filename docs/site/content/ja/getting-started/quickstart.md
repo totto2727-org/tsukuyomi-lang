@@ -87,7 +87,7 @@ tky test .
 
 ## 5. リリースビルド
 
-本番向けのバイナリには `--release` を付けます。LLVM `-O2` ThinLTO が有効になるほか、`where` / `requires` / `ensures` 契約が静的に証明できているかどうかの検査が必須になります。
+本番向けのバイナリには `--release` を付けます。LLVM の最適化（LTO）が有効になるほか、`where` / `requires` / `ensures` 契約が静的に証明できているかどうかの検査が必須になります。
 
 ```sh
 tky build --release .

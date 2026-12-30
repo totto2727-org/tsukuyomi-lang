@@ -39,12 +39,6 @@ target wasm-cm {
 
 ビルド時に WIT インターフェースの整合性を検査し、`wac` でコンポーネントを合成します。
 
-## リポジトリ内のデモ
-
-- `examples/wasm_cm_demo/minimal_pure_app`: 純粋な計算コンポーネント
-- `examples/wasm_cm_demo/core_sync_app`: 同期 WASI コンポーネント
-- `examples/wasm_cm_demo/async_jspi_app`: 非同期コンポーネント連携
-
 ## 次に読むページ
 
 - [Chrome 拡張機能（`webext`）](webext.md) — `std/webext` で Manifest V3 拡張機能を作る

@@ -50,7 +50,7 @@ pub fn normalizeTag raw =
 
 ## Reserved and Contextual Keywords
 
-The lexer (`lexer.tky`) reserves 31 keywords:
+The lexer reserves 31 keywords:
 
 ```text
 pub  all  type  record  deriving  error  capability  layer  fn  test

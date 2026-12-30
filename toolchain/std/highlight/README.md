@@ -16,4 +16,4 @@ Stateless multi-language syntax highlighting backed by Tree-sitter with typed UT
 
 ## Target Dispatch
 
-See [HIGHLIGHT_HOST.md](HIGHLIGHT_HOST.md) and [highlight.wit](highlight.wit).
+See [HIGHLIGHT_HOST.md](https://github.com/totto2727-org/tsukuyomi-lang/blob/main/toolchain/std/highlight/HIGHLIGHT_HOST.md) and [highlight.wit](https://github.com/totto2727-org/tsukuyomi-lang/blob/main/toolchain/std/highlight/highlight.wit).

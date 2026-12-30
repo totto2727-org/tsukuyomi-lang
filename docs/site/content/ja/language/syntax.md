@@ -50,7 +50,7 @@ pub fn normalizeTag raw =
 
 ## 予約語と文脈キーワード
 
-字句解析器（`lexer.tky`）が予約しているキーワードは次の 31 語です。
+予約しているキーワードは次の 31 語です。
 
 ```text
 pub  all  type  record  deriving  error  capability  layer  fn  test

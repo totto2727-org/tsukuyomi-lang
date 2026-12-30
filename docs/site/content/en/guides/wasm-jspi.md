@@ -1,6 +1,6 @@
 ---
 title: "wasm-jspi & Effect-TS Interop"
-description: "Generate typed ES modules (.mjs) and TypeScript declarations (.d.ts) backed by effect@4.1.5, keeping sync calls fast and zero-overhead."
+description: "Generate typed ES modules (.mjs) and TypeScript declarations (.d.ts) backed by Effect TS, keeping sync calls fast and zero-overhead."
 section: "Guides"
 sectionOrder: 3
 group: "WebAssembly & Edge"
@@ -11,7 +11,7 @@ slug: "guides/wasm-jspi"
 
 # `wasm-jspi` & Effect-TS Interop
 
-The `wasm-jspi` target bridges Tsukuyomi cleanly into modern JavaScript and TypeScript stacks using WebAssembly JSPI and `effect@4.1.5`.
+The `wasm-jspi` target bridges Tsukuyomi cleanly into modern JavaScript and TypeScript stacks using WebAssembly JSPI and Effect TS.
 
 ## Building JS/TS Bindings
 
@@ -30,7 +30,7 @@ The compiler generates:
 ## Sync vs Effect Boundary
 
 - **Pure / synchronous functions** (`fn.*`) return plain JS values, `Option`, or `Result` with zero Promise/Effect wrapper overhead.
-- **Effectful or async functions** (`effects.*`) return typed `Effect<A, E, R>` values from `effect@4.1.5`.
+- **Effectful or async functions** (`effects.*`) return typed `Effect<A, E, R>` values from `effect`.
 
 ## Verifying Zero Leaks Across the JS Boundary
 
@@ -43,11 +43,6 @@ console.log("score:", score, "liveAllocations:", mod.liveAllocations());
 ```
 
 Always call `.release()` on opaque handles returned to JS (`Slab`, opaque records) and assert `mod.liveAllocations() === 0n` in tests.
-
-## See It in Action
-
-- `examples/wasm_jspi_demo` — multi-package JSPI app with TypeScript verification (`verify_types.mts`).
-- `docs/site/search/` — this documentation site's own `< 100 KiB` gzipped Wasm search island.
 
 ## Next Steps
 

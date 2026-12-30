@@ -33,11 +33,6 @@ pub fn view :
 - **型安全**: クォートした式は、展開される前に期待型 `t` で検査されます。
 - **マルチターゲット対応**: Native LLVM・`wasm-jspi`・`wasm-cm` のいずれのターゲットでも同じ挙動になります。
 
-## 関連デモ
-
-- `examples/lang_core_quote_demo`: 閉じた匿名レコード・`@quote.Expr`・`comptime`・`@simd`
-- `examples/quote_nondet_demo`: `Expr t` による純粋な非決定性探索
-
 ## 次に読むページ
 
 - [UI アーキテクチャ（std/ui）](../guides/ui-architecture.md) — `comptime @ui.view` による VDOM レスな描画。

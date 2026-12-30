@@ -45,7 +45,7 @@ pub fn runWithEnv value thunk =
 
 ## Why One-Shot Only?
 
-Single-shot continuations integrate directly with stackless `CoroFrame` fibers and Perceus RC without cloning arbitrary frames or risking double-free of linearly acquired resources (`Scope`). If you need non-deterministic branching, use `@quote.Expr` staging as shown in `examples/quote_nondet_demo`.
+Single-shot continuations integrate directly with stackless fibers and Perceus RC without cloning arbitrary frames or risking double-free of linearly acquired resources (`Scope`). If you need non-deterministic branching, use `@quote.Expr` staging.
 
 ## Common Pitfalls
 

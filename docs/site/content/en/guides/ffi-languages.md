@@ -13,14 +13,14 @@ slug: "guides/ffi-languages"
 
 Tsukuyomi supports six first-party foreign language bridges across native and WebAssembly targets:
 
-| Language | Error Type | Link / Integration Mechanism | Example |
-| --- | --- | --- | --- |
-| C | *(explicit error or wrapper)* | Prebuilt archive via `target native { native_libs [...] }` + `--emit-header` | `examples/advanced_demo` |
-| Rust | *(explicit error or wrapper)* | `staticlib` crate linked via `native_libs` | `examples/advanced_demo/rust_helper` |
-| Go | `GoError` | `tky lang go archive` + `std/go_bridge` | `toolchain/tests/foreign_go_demo` |
-| Swift | `SwiftBridgeError` | macOS/iOS native bridge + `darwin_link_flags` | `examples/pokedex_app` |
-| Kotlin | `KotlinBridgeError` | Android native bridge | `std/ui_mobile` hosts |
-| TypeScript / JS | `TsEvalError` | `target wasm-jspi { js_host [...] }` + `--emit-js` | `examples/wasm_jspi_demo` |
+| Language | Error Type | Link / Integration Mechanism |
+| --- | --- | --- |
+| C | *(explicit error or wrapper)* | Prebuilt archive via `target native { native_libs [...] }` + `--emit-header` |
+| Rust | *(explicit error or wrapper)* | `staticlib` crate linked via `native_libs` |
+| Go | `GoError` | `tky lang go archive` + `std/go_bridge` |
+| Swift | `SwiftBridgeError` | macOS/iOS native bridge + `darwin_link_flags` |
+| Kotlin | `KotlinBridgeError` | Android native bridge |
+| TypeScript / JS | `TsEvalError` | `target wasm-jspi { js_host [...] }` + `--emit-js` |
 
 ## Go Archive Workflow
 

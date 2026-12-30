@@ -87,7 +87,7 @@ tky test .
 
 ## 5. Build a Release Binary
 
-For production binaries, add `--release` to enable LLVM `-O2` ThinLTO and mandatory static proof checking for `where`/`requires`/`ensures` contracts:
+For production binaries, add `--release` to enable LLVM release optimizations (LTO) and mandatory static proof checking for `where`/`requires`/`ensures` contracts:
 
 ```sh
 tky build --release .

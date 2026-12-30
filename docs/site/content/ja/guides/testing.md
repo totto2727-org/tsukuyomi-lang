@@ -45,7 +45,7 @@ tky test --snapshot-upload .
 
 ## PBT と契約テストの自動合成
 
-`test_import` に `"std/pbt"` を追加すると、プロパティベーステスト（PBT）を記述できます。さらに `tky test` は、`where` / `requires` / `ensures` の制約を検証するテストを `_build/cache/synth_constraints/` へ自動生成します（既定値は `--pbt-runs 32`）。
+`test_import` に `"std/pbt"` を追加すると、プロパティベーステスト（PBT）を記述できます。さらに `tky test` は、`where` / `requires` / `ensures` の制約を検証するテストを自動生成します（既定値は `--pbt-runs 32`）。
 
 ## ベンチマーク（`tky test --bench` & `tky compare`）
 
@@ -54,8 +54,7 @@ tky test --bench --save-baseline .
 tky compare --baseline .
 ```
 
-> [!NOTE]
-> 以前あったベンチマーク専用のトップレベルコマンドは廃止され、`tky test --bench` と RunStore の統計比較を行う `tky compare` に統合されました。
+Go・MoonBit・Blood・Rust・Node.js (V8) を対象とした他言語比較ベンチマークは [tsukuyomi-benchmarks](https://github.com/totto2727-org/tsukuyomi-benchmarks) で公開しています。
 
 ## 次に読むページ
 

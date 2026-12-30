@@ -27,13 +27,9 @@ slug: "guides/ui-components"
 
 ## アクセシビリティと検証
 
-`std/ui` にはキーボード操作・フォーカス管理・オーバーレイ配置・選択状態のためのヘッドレスヘルパーがあり、`focus_overlay.fsl` などの FSL モデルと合わせて検証されています。`std/ui_test` を使えば、ブラウザやウィンドウを起動せずに操作テストを実行できます。
-
-## 関連デモ
-
-`examples/ui_showcase_demo/`（`wasm_demo/` サブパッケージを含む）で、レイアウト・トークン・ダイアログ・Canvas の実例を確認できます。
+`std/ui` にはキーボード操作・フォーカス管理・オーバーレイ配置・選択状態のためのヘッドレスヘルパーがあります。`std/ui_test` を使えば、ブラウザやウィンドウを起動せずに操作テストを実行できます。
 
 ## 次に読むページ
 
 - [パッケージング・ホットリロード・署名](app-packaging.md) — `std/hot_reload` と `tky app` / `tky sign`
-- [標準ライブラリ一覧（全 123 パッケージ）](../reference/stdlib.md) — 全 14 の UI パッケージ一覧
+- [標準ライブラリ一覧](../reference/stdlib.md) — UI パッケージ一覧

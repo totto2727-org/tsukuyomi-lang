@@ -1,6 +1,6 @@
 ---
 title: "Tsukuyomi Documentation"
-description: "Self-hosted functional language with typed effects, zero unsafe, Perceus RC, direct LLVM IR 23, WebAssembly, and zero-VDOM multi-target UI."
+description: "Functional language with typed effects, zero unsafe, Perceus RC, direct LLVM, WebAssembly, and multi-target UI."
 section: "Home"
 sectionOrder: 0
 group: ""
@@ -11,7 +11,6 @@ slug: "index"
 
 # Tsukuyomi (tky)
 
-Tsukuyomi is a self-hosted functional programming language combining typed effects, zero `unsafe` blocks, Perceus reference counting, stackless M:N fibers, refinement types with FSL 5 verification, and direct LLVM IR 23 / WebAssembly compilation.
+Tsukuyomi is a functional programming language combining typed effects, zero `unsafe` blocks, Perceus reference counting, stackless fibers, refinement types with FSL 5 verification, and direct LLVM / WebAssembly compilation.
 
-The landing page HTML is rendered directly by `toolchain/cmd/docs_site/landing.tky`.
 Start with [Installation](getting-started/installation.md), explore the [Language Guide](language/syntax.md), or jump to the [CLI Reference](reference/cli.md).

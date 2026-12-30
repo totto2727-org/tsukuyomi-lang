@@ -20,7 +20,7 @@ Tsukuyomi のソースコードには `unsafe` ブロックがありません。
 
 ## 64 バイト整列バッファ（`Slab Int`）
 
-`std/slab` の `Slab Int` は 64 バイト整列のバッファ（`IBSL v1`）で、大規模な数値データを言語境界の間でコピーせずに共有できます。
+`std/slab` の `Slab Int` は 64 バイト整列のバッファで、大規模な数値データを言語境界の間でコピーせずに共有できます。
 
 ```tky
 pub fn slabLength : Slab Int -> Int
@@ -38,8 +38,8 @@ tky build --emit-bindings .
 tky build --emit-link-args .
 ```
 
-> [!WARNING]
-> `c_sources` は現在の LLVM バックエンドでは受け付けません。外部コードはあらかじめ静的アーカイブやオブジェクトファイルへコンパイルし、`tky.pkg` の `target native { native_libs [...] }` に指定してください。
+> [!NOTE]
+> 外部の C / Rust / Go コードはあらかじめ静的アーカイブやオブジェクトファイルへコンパイルし、`tky.pkg` の `target native { native_libs [...] }` に指定してください。
 
 ## よくある落とし穴
 

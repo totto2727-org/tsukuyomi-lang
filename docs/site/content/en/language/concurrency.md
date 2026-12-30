@@ -1,6 +1,6 @@
 ---
 title: "Stackless Fibers & Structured Concurrency"
-description: "Run unified CoroFrame M:N fibers across Native and Wasm, use @fiber.zip/all/race/fork/join/blocking, and parallelize arrays with Async."
+description: "Run unified stackless M:N fibers across Native and Wasm, use @fiber.zip/all/race/fork/join/blocking, and parallelize arrays with Async."
 section: "Language Guide"
 sectionOrder: 2
 group: "Memory & Concurrency"
@@ -11,7 +11,7 @@ slug: "language/concurrency"
 
 # Stackless Fibers & Structured Concurrency
 
-Tsukuyomi executes lightweight M:N fibers using **unified stackless continuation frames (`CoroFrame`)** shared identically across Native LLVM and WebAssembly — no assembly context switches and no stack guard pages.
+Tsukuyomi executes lightweight M:N fibers using **stackless continuation frames** shared identically across Native LLVM and WebAssembly — no assembly context switches and no stack guard pages.
 
 ## Declaring `with { Async }`
 

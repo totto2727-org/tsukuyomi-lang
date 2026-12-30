@@ -46,7 +46,7 @@ Direct `DateRange { start = 10, end = 5 }` construction outside validated paths 
 
 ## Function Contracts (`requires` / `ensures`)
 
-Attach preconditions and postconditions directly to function signatures. Pure `Bool` helper functions are automatically inlined up to depth 4 during proving:
+Attach preconditions and postconditions directly to function signatures. Pure `Bool` helper functions are automatically inlined during proving:
 
 ```tky,ignore
 pub fn clampPercent : Int -> Int
@@ -58,7 +58,7 @@ pub fn clampPercent n =
 
 - In **dev builds**, the compiler inserts runtime guards.
 - In **`--release` builds**, obligations must be statically discharged; unproven sites fail with `TKY-PROVE-001` and print a counterexample.
-- In **`tky test`**, the toolchain synthesizes constraint tests under `_build/cache/synth_constraints/` (`--pbt-runs 32`).
+- In **`tky test`**, the toolchain synthesizes constraint tests automatically (`--pbt-runs 32`).
 
 ## Proof Tip: Guarding `@array.at`
 

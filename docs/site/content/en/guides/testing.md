@@ -48,19 +48,18 @@ Configure snapshot storage (`dir`, `repo`, `branch`, `prefix`) inside `tky.pkg` 
 
 ## Property-Based Testing & Constraint Synthesis
 
-Use `std/pbt` (declared under `test_import` in `tky.pkg`) for generative property tests. In addition, `tky test` automatically synthesizes property tests for `where` / `requires` / `ensures` contracts under `_build/cache/synth_constraints/` (`--pbt-runs 32` by default).
+Use `std/pbt` (declared under `test_import` in `tky.pkg`) for generative property tests. In addition, `tky test` automatically synthesizes property tests for `where` / `requires` / `ensures` contracts (`--pbt-runs 32` by default).
 
 ## Benchmarking (`tky test --bench` & `tky compare`)
 
-Benchmarks live inside the unified `tky test --bench` runner and persist results into RunStore for statistical comparisons with 3-tier Mann-Whitney U decisions:
+Benchmarks live inside the unified `tky test --bench` runner and persist results into RunStore for statistical comparisons with `tky compare`:
 
 ```sh
 tky test --bench --save-baseline .
 tky compare --baseline .
 ```
 
-> [!NOTE]
-> The former standalone benchmark top-level subcommand was retired and consolidated into `tky test --bench` and `tky compare`.
+For reproducible cross-language benchmarks comparing Tsukuyomi against Go, MoonBit, Blood, Rust, and Node.js (V8), see [tsukuyomi-benchmarks](https://github.com/totto2727-org/tsukuyomi-benchmarks).
 
 ## Next Steps
 

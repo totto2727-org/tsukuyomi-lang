@@ -67,7 +67,7 @@ prelude {
 }
 ```
 
-## Internal Packages (`std/internal/*`)
+## Internal Packages (`internal/`)
 
 Packages nested under `internal/` are restricted to their owning module tree and cannot be imported by external consumers.
 

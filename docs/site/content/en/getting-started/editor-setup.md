@@ -11,31 +11,17 @@ slug: "getting-started/editor-setup"
 
 # Editor & IDE Setup
 
-Tsukuyomi ships both a Language Server Protocol implementation (`tky lsp`) and scriptable code-intelligence commands (`tky ide`), plus a first-party VS Code extension under `projects/vscode/`.
-
-## VS Code Extension
-
-The extension registers `.tky`, `.tkyx`, `tky.mod`, and `tky.pkg` files, bundles a TextMate grammar (`syntaxes/tsukuyomi.tmLanguage.json`), and connects to `tky lsp` over stdio.
-
-Install or build it from the repository checkout:
-
-```sh
-cd projects/vscode
-npm install
-npm run compile
-```
-
-Then configure the extension to point to your `tky` binary if it is not already on `PATH`.
+Tsukuyomi ships a Language Server Protocol implementation (`tky lsp`) and scriptable code-intelligence commands (`tky ide`) for VS Code, Neovim, Helix, Zed, and Emacs.
 
 ## Running `tky lsp` in Any Editor
 
-Any editor with LSP support (Neovim, Helix, Zed, Emacs) can start the language server directly:
+Any editor with LSP support (VS Code, Neovim, Helix, Zed, Emacs) can start the language server directly:
 
 ```sh
 tky lsp
 ```
 
-The server provides live diagnostics, hover types (including `! [E]` errors and `with { R }` capabilities), go-to-definition, find-references, rename, document symbols, formatting, and inlay hints.
+The server provides live diagnostics, hover types (including `! [E]` errors and `with { R }` capabilities), go-to-definition, find-references, rename, document symbols, formatting, and inlay hints. Point your editor's LSP client to your `tky` binary if it is not already on `PATH`.
 
 ## Scriptable Code Intelligence (`tky ide`)
 

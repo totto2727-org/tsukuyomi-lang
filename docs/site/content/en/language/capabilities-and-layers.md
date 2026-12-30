@@ -47,10 +47,17 @@ pub capability Ledger {
   record : Int -> Unit ! Never
 }
 
+fn openSession : Unit -> String with { Io }
+fn openSession () =
+  let _ = @io.println "opened ledger session"
+  "ledger-1"
+
 pub scoped layer LiveLedger : Ledger with { Io } = {
-  acquire = "ledger-conn",
-  release = \_ -> @io.println "closed ledger",
-  make = \_ -> { record = \amt -> @io.println (@int.toString amt) }
+  acquire = openSession (),
+  release = \session -> @io.println ("closed " ++ session),
+  make = \session -> {
+    record = \amt -> @io.println (session ++ ": " ++ @int.toString amt)
+  }
 }
 ```
 
@@ -58,7 +65,7 @@ The compiler guarantees `release` executes in strict LIFO order when the providi
 
 ## Composing Layers
 
-Use `Layer.provideMerge` to combine layers cleanly without collapsing required capabilities. Under `--release`, single-implementation layers are statically devirtualized and inlined.
+Use `Layer.provideMerge` to combine layers cleanly without collapsing required capabilities. Under `--release`, single-implementation layers are statically resolved and inlined.
 
 ## The 12 Built-In Capabilities
 

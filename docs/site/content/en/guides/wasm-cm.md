@@ -41,12 +41,6 @@ target wasm-cm {
 
 At build time `tky` validates the WIT interface contract and composes the plug via `wac`.
 
-## Examples in the Repository
-
-- `examples/wasm_cm_demo/minimal_pure_app` — pure compute component
-- `examples/wasm_cm_demo/core_sync_app` — synchronous WASI component
-- `examples/wasm_cm_demo/async_jspi_app` — async component interoperability
-
 ## Next Steps
 
 - [Chrome Extensions (`webext`)](webext.md) — build Manifest V3 extensions with `std/webext`.

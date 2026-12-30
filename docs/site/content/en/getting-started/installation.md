@@ -19,12 +19,12 @@ Tsukuyomi distributes reproducible, self-contained toolchains through [Nix Flake
 
 | Flake Output | Included Tools | Best For |
 | --- | --- | --- |
-| `#tky` | `tky`, `tkyx`, `hermetic-llvm-noclang 23.1.8`, `wasmtime`, `wasm-tools`, `wac-cli`, `fslc`/`fslc-lsp` 5.5.0, `fsl-testgen` 0.2.1, `fsl-testgen-target-tky`, `ael` | CLI apps, native LLVM binaries, `wasm-cm`, formal verification |
-| `#tky-cf` | Everything in `#tky` plus `cf` 1.4.0, `miniflare`, `workerd`, and `nodejs` | Cloudflare Workers Build Output v1 builds and local edge dev |
-| `#tky-web` | Everything in `#tky` plus `rolldown`, `effect` 4.1.5, and `nodejs` | Browser apps, `wasm-jspi` JS/TS bundles, and Chrome extensions |
+| `#tky` | `tky`, `tkyx`, bundled LLVM toolchain, Wasm tools (`wasmtime`, `wasm-tools`, `wac-cli`), and FSL 5 verification tools (`fslc`, `fsl-testgen`) | CLI apps, native LLVM binaries, `wasm-cm`, formal verification |
+| `#tky-cf` | Everything in `#tky` plus `cf`, `miniflare`, `workerd`, and `nodejs` | Cloudflare Workers Build Output v1 builds and local edge dev |
+| `#tky-web` | Everything in `#tky` plus `rolldown`, `effect`, and `nodejs` | Browser apps, `wasm-jspi` JS/TS bundles, and Chrome extensions |
 
 > [!NOTE]
-> Native compilation uses `hermetic-llvm 23.1.8` directly with zero system C compiler required.
+> Native compilation uses the bundled LLVM toolchain directly with no system C compiler required.
 
 ## Install with `nix profile`
 
@@ -92,7 +92,6 @@ tky --schema | head -n 20
 
 - Use `github:totto2727-org/tsukuyomi-lang`, not `tsukuyomi`.
 - Do not reference `#default`: the flake explicitly requires `#tky`, `#tky-cf`, or `#tky-web`.
-- Run `nix develop` when contributing to `tsukuyomi-lang` itself so `dev.tkyx` and verification tools are on `PATH`.
 
 ## Next Steps
 

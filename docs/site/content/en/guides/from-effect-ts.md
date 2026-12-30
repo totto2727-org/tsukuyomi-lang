@@ -49,11 +49,7 @@ pub fn readHost () =
 
 ## Interoperating with TypeScript
 
-When compiling to `wasm-jspi` with `--emit-js`, pure functions return plain values while effectful functions return typed `effect@4.1.5` `Effect<A, E, R>` objects. See [`wasm-jspi` & Effect-TS Interop](wasm-jspi.md).
-
-## Full Compatibility Matrix
-
-For item-by-item API status (515 tracked entries), see `docs/COMPATIBILITY.md` in the repository root.
+When compiling to `wasm-jspi` with `--emit-js`, pure functions return plain values while effectful functions return typed Effect TS `Effect<A, E, R>` objects. See [`wasm-jspi` & Effect-TS Interop](wasm-jspi.md).
 
 ## Next Steps
 

@@ -76,6 +76,37 @@ function compactLowerStr(s) {
   return out;
 }
 
+function isSafeRelSegByte(code) {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 45 ||
+    code === 95 ||
+    code === 46 ||
+    code === 126 ||
+    code === 37 ||
+    code >= 128
+  );
+}
+
+function isSafeBareRelativeUrl(s) {
+  if (!s || hasCtrlByte(s) || s.includes("\\")) return false;
+  let stop = s.length;
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code === 47 || code === 63 || code === 35) {
+      stop = i;
+      break;
+    }
+  }
+  if (stop === 0) return s.charCodeAt(0) === 63;
+  for (let i = 0; i < stop; i += 1) {
+    if (!isSafeRelSegByte(s.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
 function isSafeHtmlUrlValue(raw, allowMailto) {
   if (typeof raw !== "string") return false;
   const trimmed = raw.trim();
@@ -105,7 +136,10 @@ function isSafeHtmlUrlValue(raw, allowMailto) {
   ) {
     return true;
   }
-  return trimmed.startsWith("./") || trimmed.startsWith("../");
+  if (trimmed.startsWith("./") || trimmed.startsWith("../")) {
+    return !trimmed.includes("\\");
+  }
+  return isSafeBareRelativeUrl(trimmed) && isSafeBareRelativeUrl(compact);
 }
 
 function hasDangerousSvgToken(compact) {

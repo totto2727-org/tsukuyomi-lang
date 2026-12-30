@@ -35,11 +35,6 @@ slug: "reference/manifest"
 | `snapshots { ... }` | スナップショット保存先の設定（`store`, `dir`, `repo`, `branch`, `prefix`） |
 | `run_store { ... }` | ベンチマーク RunStore の設定（`backend`, `compare_mode`） |
 
-## 廃止されたディレクティブ
-
-- `c_sources` — LLVM バックエンドではエラーとして拒否されます。事前ビルド済みのアーカイブを `native_libs` でリンクしてください。
-- `binaryen` / `wasm-opt` 用のマニフェスト設定 — 廃止されました。最適化は `--release` で行います。
-
 ## 設定例
 
 ```tky.pkg
@@ -64,5 +59,5 @@ link {
 
 ## 次に読むページ
 
-- [標準ライブラリ一覧（全 123 パッケージ）](stdlib.md) — `import` できる全 123 パッケージの分類。
+- [標準ライブラリ一覧](stdlib.md) — `import` できる標準パッケージの分類。
 - [診断コード・属性リファレンス](diagnostics.md) — マニフェスト関連の診断コード（`TKY-LINT-016`・`TKY-LINT-021`・`TKY-PKG-TARGET-002` など）。

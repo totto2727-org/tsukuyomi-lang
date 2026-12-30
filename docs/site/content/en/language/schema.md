@@ -41,10 +41,7 @@ JSON APIs often differentiate omitted keys from explicit `null` values. Tsukuyom
 
 ## Composing Schemas and Error Collection
 
-Use `std/schema` helpers (`@schema.array`, `@schema.decodeAll`, etc.) to validate collections and report **all** validation errors in one pass instead of failing on the first field.
-
-> [!WARNING]
-> Always use `Array` and `@schema.array` — legacy linked-list types and list-schema helpers have been completely removed.
+Use `Array` and `std/schema` helpers (`@schema.array`, `@schema.decodeAll`, etc.) to validate collections and report **all** validation errors in one pass instead of failing on the first field.
 
 ## Custom `impl @schema.Schema`
 

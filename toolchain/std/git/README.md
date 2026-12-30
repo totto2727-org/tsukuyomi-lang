@@ -15,4 +15,4 @@ Local Git repository inspection and staging backed by pure-Rust `gix` (`gitoxide
 - `LayerMemory` / `LayerMemoryShared`: pure `.tky` in-memory `Git` implementation with zero foreign imports.
 - `LayerJsHost` / `layerJsHost`: explicit JSON host adapter injection.
 
-See [GIT_HOST.md](GIT_HOST.md) and [git.wit](git.wit).
+See [GIT_HOST.md](https://github.com/totto2727-org/tsukuyomi-lang/blob/main/toolchain/std/git/GIT_HOST.md) and [git.wit](https://github.com/totto2727-org/tsukuyomi-lang/blob/main/toolchain/std/git/git.wit).

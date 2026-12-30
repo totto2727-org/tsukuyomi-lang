@@ -41,10 +41,7 @@ pub(all) record PatchUser {
 
 ## 複数エラー収集とカスタム実装
 
-`@schema.decodeAll` や `@schema.array` を使うと、最初の 1 件で止まらず、すべてのフィールドの検証エラーをまとめて収集できます。`std/semver` や `std/ip` のように独自の文字列表現を扱いたい場合は、`impl @schema.Schema for T` を自分で実装します。
-
-> [!WARNING]
-> 旧連結リスト型とリスト用の旧スキーマ関数は廃止されました。配列のスキーマには `Array` と `@schema.array` を使ってください。
+配列のスキーマには `Array` と `@schema.array` を使います。`@schema.decodeAll` と組み合わせると、最初の 1 件で止まらず、すべてのフィールドの検証エラーをまとめて収集できます。`std/semver` や `std/ip` のように独自の文字列表現を扱いたい場合は、`impl @schema.Schema for T` を自分で実装します。
 
 ## 次に読むページ
 

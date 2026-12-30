@@ -69,8 +69,8 @@ tky info --target wasm-jspi .
 tky info --target wasm-cm .
 ```
 
-> [!WARNING]
-> Do not use `c_sources` in `tky.pkg`: the direct LLVM backend rejects `c_sources`. Precompile external C/Rust/Go code to an object/archive and link it through `native_libs`.
+> [!NOTE]
+> Precompile external C, Rust, or Go code to an object file or static archive and link it through `native_libs`.
 
 ## Next Steps
 

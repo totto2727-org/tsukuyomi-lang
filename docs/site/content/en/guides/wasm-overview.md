@@ -17,7 +17,7 @@ Tsukuyomi supports **two explicit WebAssembly targets**. Passing ambiguous `--ta
 
 | Target | ABI & Host | Generated Artifacts | Typical Use Cases |
 | --- | --- | --- | --- |
-| `wasm-jspi` | JavaScript Promise Integration + `effect@4.1.5` | `.wasm`, `.mjs`, `.d.ts` (`--emit-js`) | Browsers, Node.js, `--target web`, `--target webext`, Cloudflare Workers |
+| `wasm-jspi` | JavaScript Promise Integration + Effect TS | `.wasm`, `.mjs`, `.d.ts` (`--emit-js`) | Browsers, Node.js, `--target web`, `--target webext`, Cloudflare Workers |
 | `wasm-cm` | WASI 0.2 Component Model | Component `.wasm`, `.wit` (`--emit-wit`), `wac` plugs | `wasmtime`, portable polyglot plugins, sandboxed server workloads |
 
 ## `link` Options in `tky.pkg`
@@ -35,12 +35,12 @@ link {
 }
 ```
 
-> [!WARNING]
-> External post-processing via `binaryen` (`wasm-opt`) has been removed. Emit optimized Wasm directly with `--release`.
+> [!TIP]
+> Pass `--release` to emit optimized WebAssembly directly via LLVM.
 
 ## Alias Targets for Web & Chrome Extensions
 
-- `--target web` compiles `wasm-jspi` bundled with `effect@4.1.5` via Rolldown (used by this docs site's search island in `docs/site/search/`).
+- `--target web` compiles `wasm-jspi` bundled with Effect TS via Rolldown.
 - `--target webext` (alias `chrome-ext`) packages Chrome Manifest V3 extensions.
 
 ## Next Steps

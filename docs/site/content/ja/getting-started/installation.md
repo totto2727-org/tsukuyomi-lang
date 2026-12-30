@@ -19,12 +19,12 @@ Tsukuyomi は [Nix Flakes](https://nixos.org/manual/nix/stable/command-ref/new-c
 
 | Flake 出力 | 同梱ツール | 主な用途 |
 | --- | --- | --- |
-| `#tky` | `tky`, `tkyx`, `hermetic-llvm-noclang 23.1.8`, `wasmtime`, `wasm-tools`, `wac-cli`, `fslc`/`fslc-lsp` 5.5.0, `fsl-testgen` 0.2.1, `fsl-testgen-target-tky`, `ael` | CLI アプリ、LLVM ネイティブバイナリ、`wasm-cm`、形式検証 |
-| `#tky-cf` | `#tky` 一式 + `cf` 1.4.0, `miniflare`, `workerd`, `nodejs` | Cloudflare Workers（Build Output v1）のビルドとローカルエッジ開発 |
-| `#tky-web` | `#tky` 一式 + `rolldown`, `effect` 4.1.5, `nodejs` | ブラウザアプリ、`wasm-jspi` による JS/TS バンドル、Chrome 拡張機能 |
+| `#tky` | `tky`, `tkyx`, 同梱 LLVM ツールチェーン、Wasm ツール（`wasmtime`, `wasm-tools`, `wac-cli`）、FSL 5 検証ツール（`fslc`, `fsl-testgen`） | CLI アプリ、LLVM ネイティブバイナリ、`wasm-cm`、形式検証 |
+| `#tky-cf` | `#tky` 一式 + `cf`, `miniflare`, `workerd`, `nodejs` | Cloudflare Workers（Build Output v1）のビルドとローカルエッジ開発 |
+| `#tky-web` | `#tky` 一式 + `rolldown`, `effect`, `nodejs` | ブラウザアプリ、`wasm-jspi` による JS/TS バンドル、Chrome 拡張機能 |
 
 > [!NOTE]
-> ネイティブコンパイルは同梱の `hermetic-llvm 23.1.8` で完結するため、ホスト側の C コンパイラは不要です。
+> ネイティブコンパイルは同梱の LLVM で完結するため、ホスト側の C コンパイラは不要です。
 
 ## `nix profile` で導入する
 
@@ -92,7 +92,6 @@ tky --schema | head -n 20
 
 - 指定するリポジトリは `github:totto2727-org/tsukuyomi-lang` です。末尾の `-lang` を落とさないよう注意してください。
 - `#default` は定義されていないため、`#tky`・`#tky-cf`・`#tky-web` のいずれかを指定してください。
-- `tsukuyomi-lang` 本体を開発するときは `nix develop` に入り、`dev.tkyx` や検証ツールに `PATH` を通した状態で作業します。
 
 ## 次に読むページ
 

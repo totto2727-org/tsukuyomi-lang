@@ -41,8 +41,10 @@ applications free of extra transitive packages.
 - Raw HTML tags and attribute delimiters (`&`, `<`, `>`, `"`, `'`) are escaped
   via `escapeMarkdownHtml`.
 - Link URLs pass through `sanitizeMarkdownUrl`, which strips leading/trailing
-  ASCII whitespace and control chars, rejects embedded control chars and
-  protocol-relative `//` URLs, and allowlists only `http://`, `https://`,
-  `mailto:`, `#`, `/`, `./`, and `../` (case-insensitive scheme matching).
+  ASCII whitespace and control chars, rejects embedded control chars,
+  backslashes, and protocol-relative `//` URLs, and allowlists `http://`,
+  `https://`, `mailto:`, `#`, `/`, `./`, `../` (case-insensitive scheme
+  matching), as well as safe schemeless relative paths (e.g. `guides/intro`,
+  `ja/`) without `:`, `\`, or `&` in the first segment.
 - External `http://` and `https://` links automatically receive
   `rel="noopener noreferrer"`.

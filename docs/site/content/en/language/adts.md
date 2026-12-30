@@ -51,7 +51,7 @@ pub fn hasData state =
 
 ## Recursive ADTs and Memory Layout
 
-You do not need manual `Box` wrappers for recursive enums in Tsukuyomi. The compiler applies 4-stage monomorphization and automatic layout optimization:
+You do not need manual `Box` wrappers for recursive enums in Tsukuyomi. The compiler optimizes enum layouts automatically:
 
 - Non-recursive enums `<= 24 B` stay inline with zero heap allocation.
 - Niche optimization packs `Option` of heap objects into a single pointer word.

@@ -33,8 +33,8 @@ pub fn counterView scope countSig =
 
 | パッケージ | 対象環境 |
 | --- | --- |
-| `std/ui_web` | 1 パス SSR HTML（`renderDocument`）、Strict-CSP 対応テーマ、Wasm アイランド（`boot.mjs`） |
-| `std/ui_desktop` | ネイティブデスクトップ（`examples/pokedex_app` の AppKit Swift 連携など） |
+| `std/ui_web` | SSR HTML（`renderDocument`）、Strict-CSP 対応テーマ、軽量 Wasm アイランド |
+| `std/ui_desktop` | ネイティブデスクトップ（macOS AppKit などの OS 連携） |
 | `std/ui_mobile` | iOS / Android のネイティブホスト |
 | `std/ui_tui` / `std/ui_term` | ターミナル UI |
 | `std/ui_canvas` / `std/ui/svg` | 2D Canvas 描画命令（`CanvasOp`）、`LayerOffscreen`、サニタイズ済み SVG |
@@ -43,7 +43,7 @@ pub fn counterView scope countSig =
 
 ## 組み込みトークンとコンテンツ処理
 
-デザイントークン（`@ui.defaultTokens` / `@ui.darkTokens`）、Markdown パーサ（`@ui.parseMarkdownWithToc`）、サニタイズ済み HTML レンダリング（`@ui.htmlDoc`）を標準ライブラリに含んでいます。このドキュメントサイトも `std/ui` と `std/ui_web` で生成しています。
+デザイントークン（`@ui.defaultTokens` / `@ui.darkTokens`）、Markdown パーサ（`@ui.parseMarkdownWithToc`）、サニタイズ済み HTML レンダリング（`@ui.htmlDoc`）を標準ライブラリに含んでいます。
 
 ## 次に読むページ
 

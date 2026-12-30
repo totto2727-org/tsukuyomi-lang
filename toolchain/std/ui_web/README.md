@@ -8,4 +8,4 @@ Web DOM, 1-pass SSR HTML document rendering, strict-CSP headers, theme scripts, 
 - Head elements: `HeadElement`, `ScriptMode`, `PreloadKind`, `DocumentDirection`
 - URL helpers: `UrlFormat` (`CleanUrl`, `HtmlUrl`, `SlashUrl`), `parseUrlFormat`, `pagePath`, `pageUrl`, `pagePrefix`, `validMountPrefix`
 
-See [documents.md](documents.md) and [islands.md](islands.md) for details.
+See [documents.md](https://github.com/totto2727-org/tsukuyomi-lang/blob/main/toolchain/std/ui_web/documents.md) and [islands.md](https://github.com/totto2727-org/tsukuyomi-lang/blob/main/toolchain/std/ui_web/islands.md) for details.

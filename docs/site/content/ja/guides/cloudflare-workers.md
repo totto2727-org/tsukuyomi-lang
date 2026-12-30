@@ -11,7 +11,7 @@ slug: "guides/cloudflare-workers"
 
 # Cloudflare Workers
 
-Tsukuyomi では `wrangler` や `vp` を使いません。`tky platform cf` から **Build Output Specification v1**（`.cloudflare/output/v1/`）を出力し、ローカルでは `miniflare` / `workerd` で動かし、デプロイにはバージョン固定の **`cf` CLI** を使います。
+Tsukuyomi では `tky platform cf` から **Build Output Specification v1**（`.cloudflare/output/v1/`）を出力し、ローカルでは `miniflare` / `workerd` で動かし、デプロイには **`cf` CLI** を使います。
 
 ## エッジ開発バンドルの導入
 
@@ -19,7 +19,7 @@ Tsukuyomi では `wrangler` や `vp` を使いません。`tky platform cf` か�
 nix profile install github:totto2727-org/tsukuyomi-lang#tky-cf
 ```
 
-`#tky-cf` には `tky`、`cf` 1.4.0、`miniflare`、`workerd`、`nodejs` が含まれています。
+`#tky-cf` には `tky`、`cf`、`miniflare`、`workerd`、`nodejs` が含まれています。
 
 ## コマンド一覧
 
@@ -43,11 +43,7 @@ cf deploy --prebuilt --dry-run
 cf deploy --prebuilt
 ```
 
-## 実運用の例
-
-このドキュメントサイト（`docs/site/`）自体も、`tsukuyomi-docs` という Assets-only の Build Output v1 Worker として `https://tsukuyomi.totto2727.dev`（`notFoundHandling: "404-page"`）で配信されています。
-
 ## 次に読むページ
 
-- [UI アーキテクチャ（`std/ui`）](ui-architecture.md) — `std/ui_web` による 1 パス SSR とアイランド配信
+- [UI アーキテクチャ（`std/ui`）](ui-architecture.md) — `std/ui_web` による SSR とアイランド配信
 - [パッケージング・ホットリロード・署名](app-packaging.md) — Desktop / Mobile / TUI / OTA 配信

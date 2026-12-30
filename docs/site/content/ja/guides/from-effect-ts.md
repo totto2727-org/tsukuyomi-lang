@@ -47,11 +47,7 @@ pub fn readHost () =
 
 ## TypeScript との連携
 
-`wasm-jspi`（`--emit-js`）でビルドすると、純粋関数は素の JS 値として、Effect 付き関数は `effect@4.1.5` の `Effect<A, E, R>` として出力されます。詳しくは [`wasm-jspi` と Effect TS 連携](wasm-jspi.md) を参照してください。
-
-## 互換性マトリクス
-
-515 項目の詳細な対応状況は、リポジトリ内の `docs/COMPATIBILITY.md` で自動管理しています。
+`wasm-jspi`（`--emit-js`）でビルドすると、純粋関数は素の JS 値として、Effect 付き関数は Effect TS の `Effect<A, E, R>` として出力されます。詳しくは [`wasm-jspi` と Effect TS 連携](wasm-jspi.md) を参照してください。
 
 ## 次に読むページ
 

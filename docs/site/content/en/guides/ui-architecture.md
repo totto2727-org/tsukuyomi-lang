@@ -35,8 +35,8 @@ The exact same view model targets multiple rendering backends:
 
 | Package | Target |
 | --- | --- |
-| `std/ui_web` | 1-pass SSR HTML (`renderDocument`), strict-CSP theme tokens, `< 100 KiB` Wasm islands (`boot.mjs`) |
-| `std/ui_desktop` | Native desktop shells (for example AppKit Swift bridge in `examples/pokedex_app`) |
+| `std/ui_web` | SSR HTML (`renderDocument`), strict-CSP theme tokens, and lightweight Wasm islands |
+| `std/ui_desktop` | Native desktop shells (macOS AppKit and platform desktop hosts) |
 | `std/ui_mobile` | iOS / Android native hosts |
 | `std/ui_tui` / `std/ui_term` | Terminal interfaces |
 | `std/ui_canvas` / `std/ui/svg` | 2D Canvas wire ops (`CanvasOp`), `LayerOffscreen`, and sanitized SVG |

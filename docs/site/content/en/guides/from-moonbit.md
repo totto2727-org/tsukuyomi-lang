@@ -20,22 +20,18 @@ MoonBit and Tsukuyomi share clean functional ML ergonomics, WebAssembly strength
 | Block syntax | Braces `{ ... }` | Offside rule (2-space indentation) |
 | Manifests | `moon.mod.json` / `moon.pkg.json` | `tky.mod` / `tky.pkg` |
 | Effects & DI | Checked errors (`raise`) | Typed errors (`! [E]`) + capabilities (`with { R }`) + `layer` / `Scope` |
-| Default sequence | `Array` (mutable by default) | `Array` (immutable with COW `rc == 1` reuse) + `Mutable*` builders |
+| Default sequence | `Array` (mutable by default) | `Array` (immutable with copy-on-write reuse) + `Mutable*` builders |
 | Memory model | Reference counting / GC per target | Unified Perceus RC + `@fiber_local` static isolation |
-| Native backend | C / LLVM backends | Single direct `hermetic-llvm 23.1.8` backend (no C compiler) |
-| Wasm targets | `wasm`, `wasm-gc`, `js` | Explicit `wasm-jspi` (`effect@4.1.5`) and `wasm-cm` (WASI 0.2/WIT) |
+| Native backend | C / LLVM backends | Direct LLVM backend (no C compiler) |
+| Wasm targets | `wasm`, `wasm-gc`, `js` | Explicit `wasm-jspi` (Effect TS) and `wasm-cm` (WASI 0.2/WIT) |
 | Verification | Unit / snapshot / quickcheck | Contracts (`requires`/`ensures` proofs), FSL 5 (`tky prove`), `std/oracle`, `--mutate`, ASan/TSan |
-| `std/webext` | *(third-party / custom)* | First-party implemented (`std/webext`, `--target webext`) |
+| `std/webext` | *(third-party / custom)* | `std/webext` (`--target webext`) |
 
 ## Key Habit Adjustments
 
 - **Immutable by default**: use `@array.set` (returns `Option (Array a)`) or `@mut.withLocalMut` for local scratch loops.
 - **No redundant import aliases**: write `"std/json"` instead of `"std/json" as @json` (`TKY-LINT-016`).
 - **Explicit target flags**: choose `wasm-jspi` or `wasm-cm`; `--target wasm` is rejected (`TKY-WASM-001`).
-
-## Full Compatibility Matrix
-
-See `docs/COMPATIBILITY.md` for the generated 515-item comparison matrix covering MoonBit, moonbitstack, and Effect TS concepts.
 
 ## Next Steps
 

@@ -1,6 +1,6 @@
 ---
 title: "CLI ツールの開発"
-description: "std/cli・std/term・std/fs_walk・std/glob を使い、LLVM 23 へ直接コンパイルして高速なネイティブ CLI ツールを開発する方法を解説します。"
+description: "std/cli・std/term・std/fs_walk・std/glob を使い、LLVM へ直接コンパイルして高速なネイティブ CLI ツールを開発する方法を解説します。"
 section: "実践ガイド"
 sectionOrder: 3
 group: "アプリ・CLI"
@@ -11,7 +11,7 @@ slug: "guides/cli-apps"
 
 # CLI ツールの開発
 
-Tsukuyomi は `hermetic-llvm 23.1.8` へ直接コンパイルするため、起動が速く単一バイナリで配布できる CLI ツールを作れます。
+Tsukuyomi は LLVM へ直接コンパイルするため、起動が速く単一バイナリで配布できる CLI ツールを作れます。
 
 ## 主要パッケージ
 
@@ -36,16 +36,6 @@ pub fn main () =
   let target = @array.getOr args 0 "."
   @io.println (formatStatus target 0)
 ```
-
-## リポジトリ内の実装例
-
-`projects/cli/` には、実用規模の CLI ツールが 5 本収録されています。
-
-- `projects/cli/tawk` — テキスト処理
-- `projects/cli/tdu` — ディスク使用量の集計
-- `projects/cli/tfd` — ファイル検索
-- `projects/cli/tgrep` — 文字列検索
-- `projects/cli/tjq` — JSON のクエリ・変換
 
 ## リリースビルド
 

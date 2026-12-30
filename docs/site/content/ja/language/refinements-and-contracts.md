@@ -44,7 +44,7 @@ pub fn makeRange s e =
 
 ## 関数契約（`requires` / `ensures`）
 
-純粋な `Bool` ヘルパー関数は、証明時に深さ 4 まで自動で展開されます。
+純粋な `Bool` ヘルパー関数は、証明時に自動で展開されます。
 
 ```tky,ignore
 pub fn clampPercent : Int -> Int
@@ -56,7 +56,7 @@ pub fn clampPercent n =
 
 - **dev ビルド**: 関数の入口で条件をチェックするガードコードを自動挿入します。
 - **`--release` ビルド**: 静的証明が必須です。証明できない場合は、反例とともに `TKY-PROVE-001` エラーになります。
-- **`tky test`**: `_build/cache/synth_constraints/` 配下に制約のプロパティベーステスト（PBT）を自動生成します（既定値は `--pbt-runs 32`）。
+- **`tky test`**: 制約のプロパティベーステスト（PBT）を自動生成します（既定値は `--pbt-runs 32`）。
 
 ## `@array.at` と証明のヒント
 

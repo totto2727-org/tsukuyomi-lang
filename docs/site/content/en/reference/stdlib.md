@@ -1,6 +1,6 @@
 ---
 title: "Standard Library Directory"
-description: "Complete directory of all 123 Tsukuyomi std/ packages organized into 12 functional categories with links to /api/."
+description: "Directory of Tsukuyomi std/ packages organized into 12 functional categories with links to /api/."
 section: "Reference"
 sectionOrder: 4
 group: ""
@@ -11,11 +11,11 @@ slug: "reference/stdlib"
 
 # Standard Library Directory
 
-Tsukuyomi ships **123 standard library packages** under `toolchain/std/` alongside **67 co-located `*.fsl` formal models**. Browse full signatures, traits, implementations, re-exports, and inline FSL `<svg>` diagrams in the [API Reference](/api/).
+Tsukuyomi ships standard library packages organized into 12 categories below. Browse full signatures, traits, implementations, re-exports, and inline FSL `<svg>` diagrams in the [API Reference](/api/).
 
-## 1. Core, Types, Numerics & Metaprogramming (16)
+## 1. Core, Types, Numerics & Metaprogramming (15)
 
-`std/core`, `std/prelude`, `std/option`, `std/result`, `std/nullable`, `std/nullish`, `std/mut`, `std/float`, `std/num`, `std/internal/num_core`, `std/math`, `std/math/spatial`, `std/math/stats`, `std/simd`, `std/quote`, `std/semver`
+`std/core`, `std/prelude`, `std/option`, `std/result`, `std/nullable`, `std/nullish`, `std/mut`, `std/float`, `std/num`, `std/math`, `std/math/spatial`, `std/math/stats`, `std/simd`, `std/quote`, `std/semver`
 
 ## 2. Collections & Data Structures (11)
 

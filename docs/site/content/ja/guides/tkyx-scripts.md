@@ -33,11 +33,6 @@ chmod +x greet.tkyx
 tkyx greet.tkyx tsukuyomi
 ```
 
-## リポジトリでの活用例
-
-- `dev.tkyx`: ビルド・テスト・lint・`docs-build`・CI をまとめるタスクランナー
-- `docs/compatibility/gen_compatibility_docs.tkyx`: `docs/COMPATIBILITY.md` を自動生成するジェネレータ
-
 ## パッケージへ昇格する目安
 
 次のいずれかに当てはまったら、`tky.mod` / `tky.pkg` を持つパッケージへ切り替えるタイミングです。

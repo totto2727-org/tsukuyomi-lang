@@ -33,13 +33,6 @@ pub fn view :
 - **Typed AST**: quoted fragments are checked against `t` before expansion.
 - **Multi-target parity**: the same staged code works on Native LLVM, `wasm-jspi`, and `wasm-cm`.
 
-## Exploring Examples
-
-Inspect these runnable repository demos for advanced staging patterns:
-
-- `examples/lang_core_quote_demo` — closed anonymous records, `@quote.Expr`, `comptime`, and `@simd`.
-- `examples/quote_nondet_demo` — pure non-deterministic search modeled via `Expr t`.
-
 ## Next Steps
 
 - [UI Architecture (`std/ui`)](../guides/ui-architecture.md) — see `comptime @ui.view` powering zero-VDOM rendering.
