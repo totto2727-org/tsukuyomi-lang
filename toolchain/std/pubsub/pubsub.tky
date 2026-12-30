@@ -16,13 +16,68 @@ pub(all) record PublishResult {
   dropped : Int
 }
 
--- Opaque Semaphore-guarded broadcast hub. Always bounded; never unbounded.
+-- Opaque Semaphore-guarded broadcast hub with optional bounded replay buffer. Always bounded; never unbounded.
+-- Fields: strategy, cap, mu, subs, nextSubId, droppedRef, replayCap, replayBuf, replayHeadRef, replayCountRef, closedRef
 pub type PubSub a =
-  | PubSub Strategy Int Semaphore (MutableMap Int (StrategyQueue a)) Ref Ref
+  | PubSub
+    Strategy
+    Int
+    Semaphore
+    (MutableMap Int (StrategyQueue a))
+    Ref
+    Ref
+    Int
+    (MutableArray (Option a))
+    Ref
+    Ref
+    Ref
 
 -- Opaque scoped subscriber handle backed by a bounded StrategyQueue.
 pub type Subscription a =
   | Subscription (StrategyQueue a)
+
+fn clampReplayCapacity : Int -> Int
+fn clampReplayCapacity replay =
+  if replay < 0 then 0
+  else if replay > 65536 then 65536
+  else replay
+
+fn ringSnapshotLoop : MutableArray (Option a) -> Int -> Int -> Int -> Int -> Int -> MutableArray a -> Unit with { Mut }
+fn ringSnapshotLoop buf head cap n i count out =
+  if i < 0 || i >= count || cap < 1 then ()
+  else
+    let idx = if n < cap then head + i else (head + i) % cap
+    let _ =
+      if 0 <= idx && idx < @mutableArray.len buf then
+        match @mutableArray.at buf idx with
+          | Some v -> @mutableArray.push out v
+          | None -> ()
+      else ()
+    ringSnapshotLoop buf head cap n (i + 1) count out
+
+fn ringSnapshotLocked : MutableArray (Option a) -> Ref -> Ref -> Int -> Array a with { Mut }
+fn ringSnapshotLocked buf headRef countRef cap =
+  let count = @ref.get countRef
+  if count <= 0 || cap < 1 then
+    @array.empty ()
+  else
+    let out = @mutableArray.withCapacity count
+    let _ = ringSnapshotLoop buf (@ref.get headRef) cap (@mutableArray.len buf) 0 count out
+    @mutableArray.toArray out
+
+fn seedQueueLoop : StrategyQueue a -> Array a -> Int -> Int -> Unit with { Async, Mut }
+fn seedQueueLoop q items i n =
+  if i < 0 || i >= n || i >= @array.len items then ()
+  else
+    let _ = sqTryOffer q (@array.at items i)
+    seedQueueLoop q items (i + 1) n
+
+fn closeAllQueuesLoop : Array (StrategyQueue a) -> Int -> Int -> Unit with { Async, Mut }
+fn closeAllQueuesLoop queues i n =
+  if i < 0 || i >= n || i >= @array.len queues then ()
+  else
+    let _ = sqClose (@array.at queues i)
+    closeAllQueuesLoop queues (i + 1) n
 
 fn collectQueues : MutableMap Int (StrategyQueue a) -> Array Int -> Int -> Int -> MutableArray (StrategyQueue a) -> Unit with { Mut }
 fn collectQueues subs ks i n out =
@@ -67,11 +122,28 @@ fn publishArrayLoop ps items i n del drop =
     let r = publishWithReport ps (@array.at items i)
     publishArrayLoop ps items (i + 1) n (del + r.delivered) (drop + r.dropped)
 
+-- Create a bounded PubSub with explicit strategy, capacity in [1, 65536], and replay window in [0, 65536].
+pub fn withStrategyAndReplay : Strategy -> Int -> Int -> PubSub a with { Async, Mut }
+pub fn withStrategyAndReplay strat cap replay =
+  let clamped = clampCapacity cap
+  let replayCap = clampReplayCapacity replay
+  PubSub
+    strat
+    clamped
+    (@semaphore.make 1)
+    (@mutableMap.new ())
+    (@ref.new 0)
+    (@ref.new 0)
+    replayCap
+    (@mutableArray.new ())
+    (@ref.new 0)
+    (@ref.new 0)
+    (@ref.new 0)
+
 -- Create a bounded PubSub with an explicit backpressure strategy and capacity in [1, 65536].
 pub fn withStrategy : Strategy -> Int -> PubSub a with { Async, Mut }
 pub fn withStrategy strat cap =
-  let clamped = clampCapacity cap
-  PubSub strat clamped (@semaphore.make 1) (@mutableMap.new ()) (@ref.new 0) (@ref.new 0)
+  withStrategyAndReplay strat cap 0
 
 -- Create a Bounded (blocking, zero-loss) PubSub with capacity clamped to [1, 65536].
 pub fn bounded : Int -> PubSub a with { Async, Mut }
@@ -82,6 +154,11 @@ pub fn bounded cap =
 pub fn sliding : Int -> PubSub a with { Async, Mut }
 pub fn sliding cap =
   withStrategy Sliding cap
+
+-- Create a Sliding PubSub with capacity in [1, 65536] and replay buffer in [0, 65536].
+pub fn slidingWithReplay : Int -> Int -> PubSub a with { Async, Mut }
+pub fn slidingWithReplay cap replay =
+  withStrategyAndReplay Sliding cap replay
 
 -- Create a Dropping (DropNewest, non-blocking, no HOL blocking) PubSub with capacity in [1, 65536].
 pub fn dropping : Int -> PubSub a with { Async, Mut }
@@ -96,24 +173,39 @@ pub fn make () =
 pub fn strategy : PubSub a -> Strategy
 pub fn strategy ps =
   match ps with
-    | PubSub strat _ _ _ _ _ -> strat
+    | PubSub strat _ _ _ _ _ _ _ _ _ _ -> strat
 
 pub fn capacity : PubSub a -> Int
 pub fn capacity ps =
   match ps with
-    | PubSub _ cap _ _ _ _ -> cap
+    | PubSub _ cap _ _ _ _ _ _ _ _ _ -> cap
+
+pub fn replayCapacity : PubSub a -> Int
+pub fn replayCapacity ps =
+  match ps with
+    | PubSub _ _ _ _ _ _ replayCap _ _ _ _ -> replayCap
 
 -- Publish one item and return both accepted deliveries and total drops across subscribers.
 pub fn publishWithReport : PubSub a -> a -> PublishResult with { Async, Mut }
 pub fn publishWithReport ps msg =
   match ps with
-    | PubSub _ _ mu subs _ droppedRef ->
+    | PubSub _ _ mu subs _ droppedRef replayCap replayBuf replayHeadRef replayCountRef closedRef ->
       let queues =
         @semaphore.withPermits mu 1 (\() ->
-          let ks = @mutableMap.keys subs
-          let snap = @mutableArray.new ()
-          let _ = collectQueues subs ks 0 (@array.len ks) snap
-          @mutableArray.toArray snap)
+          if @ref.get closedRef != 0 then
+            @array.empty ()
+          else
+            let _ =
+              if replayCap > 0 then
+                if @ref.get replayCountRef < replayCap then
+                  ringPushLocked replayBuf replayHeadRef replayCountRef replayCap msg
+                else
+                  ringSlideOverwriteLocked replayBuf replayHeadRef replayCap msg
+              else ()
+            let ks = @mutableMap.keys subs
+            let snap = @mutableArray.new ()
+            let _ = collectQueues subs ks 0 (@array.len ks) snap
+            @mutableArray.toArray snap)
       let res = offerAll queues msg 0 (@array.len queues) (@parallelism.jobs ())
       let _ =
         if res.dropped > 0 then
@@ -137,33 +229,82 @@ pub fn publishAll : PubSub a -> Array a -> Int with { Async, Mut }
 pub fn publishAll ps items =
   (publishAllWithReport ps items).delivered
 
+fn acquireSubscription :
+  PubSub a -> Strategy -> Int -> (Int, StrategyQueue a) with { Async, Mut }
+fn acquireSubscription ps strat cap =
+  let clamped = clampCapacity cap
+  match ps with
+    | PubSub _ _ mu subs nextSubId _ replayCap replayBuf replayHeadRef replayCountRef closedRef ->
+      let (id, q, replayItems) =
+        @semaphore.withPermits mu 1 (\() ->
+          let q = sqNew strat clamped
+          if @ref.get closedRef != 0 then
+            (-1, q, @array.empty ())
+          else
+            let id = @ref.inc nextSubId
+            let snap =
+              if replayCap > 0 then
+                ringSnapshotLocked replayBuf replayHeadRef replayCountRef replayCap
+              else
+                @array.empty ()
+            let _ = @mutableMap.set subs id q
+            (id, q, snap))
+      let _ =
+        if id < 0 then
+          sqClose q
+        else if @array.len replayItems > 0 then
+          let n = @array.len replayItems
+          let startIdx =
+            match strat with
+              | Dropping -> 0
+              | _ -> if n > clamped then n - clamped else 0
+          seedQueueLoop q replayItems startIdx n
+        else ()
+      (id, q)
+
+fn releaseSubscription : PubSub a -> (Int, StrategyQueue a) -> Unit with { Async, Mut }
+fn releaseSubscription ps pair =
+  let (id, q) = pair
+  let _ =
+    match ps with
+      | PubSub _ _ mu subs _ _ _ _ _ _ _ ->
+        if id >= 0 then
+          @semaphore.withPermits mu 1 (\() -> @mutableMap.remove subs id)
+        else ()
+  sqClose q
+
 -- Subscribe with an explicit strategy and capacity clamped to [1, 65536].
+-- Replays up to replayCapacity recent items without blocking.
 -- On normal scope exit or cancellation, the subscriber is unregistered and its queue is closed,
 -- releasing buffered elements and unblocking any waiting Bounded publishers.
 pub fn subscribeWith : PubSub a -> Strategy -> Int -> (Subscription a -> b with { Async, Mut }) -> b with { Async, Mut }
 pub fn subscribeWith ps strat cap use =
-  let clamped = clampCapacity cap
-  match ps with
-    | PubSub _ _ mu subs nextSubId _ ->
-      @scope.acquireRelease
-        (\() ->
-          @semaphore.withPermits mu 1 (\() ->
-            let id = @ref.inc nextSubId
-            let q = sqNew strat clamped
-            let _ = @mutableMap.set subs id q
-            (id, q)))
-        (\pair ->
-          let (id, q) = pair
-          let _ = @semaphore.withPermits mu 1 (\() -> @mutableMap.remove subs id)
-          sqClose q)
-        (\pair ->
-          let (_, q) = pair
-          use (Subscription q))
+  @scope.acquireRelease
+    (\() -> acquireSubscription ps strat cap)
+    (\pair -> releaseSubscription ps pair)
+    (\pair ->
+      let (_, q) = pair
+      use (Subscription q))
+
+-- Subscribe with Clock capability enabled (for PullStream consumers inside the scope).
+pub fn subscribeWithClock : PubSub a -> Strategy -> Int -> (Subscription a -> b with { Async, Clock, Mut }) -> b with { Async, Clock, Mut }
+pub fn subscribeWithClock ps strat cap use =
+  @scope.acquireRelease
+    (\() -> acquireSubscription ps strat cap)
+    (\pair -> releaseSubscription ps pair)
+    (\pair ->
+      let (_, q) = pair
+      use (Subscription q))
 
 -- Subscribe using the PubSub default strategy and capacity.
 pub fn subscribe : PubSub a -> (Subscription a -> b with { Async, Mut }) -> b with { Async, Mut }
 pub fn subscribe ps use =
   subscribeWith ps (strategy ps) (capacity ps) use
+
+-- Subscribe using the PubSub default strategy and capacity with Clock capability enabled.
+pub fn subscribeClock : PubSub a -> (Subscription a -> b with { Async, Clock, Mut }) -> b with { Async, Clock, Mut }
+pub fn subscribeClock ps use =
+  subscribeWithClock ps (strategy ps) (capacity ps) use
 
 -- Subscribe with Bounded (Block, zero-loss) backpressure and capacity clamped to [1, 65536].
 pub fn subscribeBounded : PubSub a -> Int -> (Subscription a -> b with { Async, Mut }) -> b with { Async, Mut }
@@ -183,21 +324,51 @@ pub fn subscribeDropping ps cap use =
 pub fn subscriberCount : PubSub a -> Int with { Async, Mut }
 pub fn subscriberCount ps =
   match ps with
-    | PubSub _ _ mu subs _ _ ->
+    | PubSub _ _ mu subs _ _ _ _ _ _ _ ->
       @semaphore.withPermits mu 1 (\() -> @mutableMap.len subs)
 
 -- Total dropped messages accumulated across all publishes on this PubSub.
 pub fn droppedCount : PubSub a -> Int with { Async, Mut }
 pub fn droppedCount ps =
   match ps with
-    | PubSub _ _ mu _ _ droppedRef ->
+    | PubSub _ _ mu _ _ droppedRef _ _ _ _ _ ->
       @semaphore.withPermits mu 1 (\() -> @ref.get droppedRef)
+
+-- Shut down the PubSub, clearing replay state and closing all active subscriber queues.
+pub fn shutdown : PubSub a -> Unit with { Async, Mut }
+pub fn shutdown ps =
+  match ps with
+    | PubSub _ _ mu subs _ _ _ replayBuf replayHeadRef replayCountRef closedRef ->
+      let queues =
+        @semaphore.withPermits mu 1 (\() ->
+          let _ = @ref.set closedRef 1
+          let _ = @mutableArray.clear replayBuf
+          let _ = @ref.set replayHeadRef 0
+          let _ = @ref.set replayCountRef 0
+          let ks = @mutableMap.keys subs
+          let snap = @mutableArray.new ()
+          let _ = collectQueues subs ks 0 (@array.len ks) snap
+          let _ = @mutableMap.clear subs
+          @mutableArray.toArray snap)
+      closeAllQueuesLoop queues 0 (@array.len queues)
+
+pub fn isShutdown : PubSub a -> Bool with { Async, Mut }
+pub fn isShutdown ps =
+  match ps with
+    | PubSub _ _ mu _ _ _ _ _ _ _ closedRef ->
+      @semaphore.withPermits mu 1 (\() -> @ref.get closedRef != 0)
 
 -- Wait for and remove the next item from a subscription in FIFO order.
 pub fn take : Subscription a -> a with { Async, Mut }
 pub fn take sub =
   match sub with
     | Subscription q -> sqTake q
+
+-- Wait for and remove the next item from a subscription, returning None once closed.
+pub fn takeOption : Subscription a -> Option a with { Async, Mut }
+pub fn takeOption sub =
+  match sub with
+    | Subscription q -> sqTakeOption q
 
 -- Non-blocking take from a subscription; returns None when empty or closed.
 pub fn poll : Subscription a -> Option a with { Async, Mut }

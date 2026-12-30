@@ -1,0 +1,469 @@
+-- Binary Apple Property List (bplist00) strict parser with DoS and duplicate-key guards (@plist)
+
+fn isValidSizeWidth : Int -> Bool
+fn isValidSizeWidth w =
+  w == 1 || w == 2 || w == 4 || w == 8
+
+fn readByte : Array Int -> Int -> Result Int PlistError
+fn readByte bytes idx =
+  if idx < 0 || idx >= @array.len bytes then
+    plistErr TruncatedInput idx "unexpected end of binary plist"
+  else
+    let b = @array.at bytes idx
+    if b < 0 || b > 255 then
+      plistErr InvalidTrailer idx "binary plist byte value out of range 0..255"
+    else
+      Ok b
+
+fn readUIntBELoop : Array Int -> Int -> Int -> Int -> Result Int PlistError
+fn readUIntBELoop bytes idx rem acc =
+  if rem <= 0 then Ok acc
+  else
+    match readByte bytes idx with
+      | Err e -> Err e
+      | Ok b -> readUIntBELoop bytes (idx + 1) (rem - 1) (acc * 256 + b)
+
+fn readU64BE : Array Int -> Int -> Int -> Result Int PlistError
+fn readU64BE bytes idx width =
+  if width == 8 then
+    match readUIntBELoop bytes idx 4 0 with
+      | Err e -> Err e
+      | Ok hi ->
+        if hi >= 2147483648 then
+          plistErr InvalidTrailer idx "64-bit unsigned field exceeds signed Int range"
+        else
+          match readUIntBELoop bytes (idx + 4) 4 0 with
+            | Err e -> Err e
+            | Ok lo -> Ok (hi * 4294967296 + lo)
+  else if width == 1 || width == 2 || width == 4 then
+    readUIntBELoop bytes idx width 0
+  else
+    plistErr InvalidTrailer idx ("invalid binary plist integer width " ++ @int.toString width)
+
+fn readI64BE : Array Int -> Int -> Result Int PlistError
+fn readI64BE bytes idx =
+  match readUIntBELoop bytes idx 4 0 with
+    | Err e -> Err e
+    | Ok hi ->
+      match readUIntBELoop bytes (idx + 4) 4 0 with
+        | Err e -> Err e
+        | Ok lo ->
+          let intMin = (-9223372036854775807) - 1
+          if hi >= 2147483648 then
+            Ok (((hi - 2147483648) * 4294967296 + lo) + intMin)
+          else
+            Ok (hi * 4294967296 + lo)
+
+fn hasMagicBytes : Array Int -> String -> Int -> Bool
+fn hasMagicBytes bytes magic i =
+  if i < 0 then false
+  else if i >= @str.len magic then true
+  else if i >= @array.len bytes then false
+  else if @array.at bytes i != @str.byteAtOr magic i (-1) then false
+  else hasMagicBytes bytes magic (i + 1)
+
+record BinaryCtx {
+  bytes : Array Int,
+  offsetIntSize : Int,
+  objectRefSize : Int,
+  numObjects : Int,
+  offsetTableOffset : Int,
+  visitedCount : Ref,
+  visiting : MutableSet Int
+}
+
+fn readObjectOffset : BinaryCtx -> Int -> Result Int PlistError with { Mut }
+fn readObjectOffset ctx objRef =
+  if objRef < 0 || objRef >= ctx.numObjects then
+    plistErr InvalidObjectRef 0 ("object reference out of bounds: " ++ @int.toString objRef)
+  else
+    let entryOff = ctx.offsetTableOffset + objRef * ctx.offsetIntSize
+    match readU64BE ctx.bytes entryOff ctx.offsetIntSize with
+      | Err e -> Err e
+      | Ok off ->
+        if off < 8 || off >= ctx.offsetTableOffset then
+          plistErr InvalidOffsetTable entryOff ("object offset out of bounds: " ++ @int.toString off)
+        else
+          Ok off
+
+fn readLength : BinaryCtx -> Int -> Int -> Result (Int, Int) PlistError with { Mut }
+fn readLength ctx objOff lowNibble =
+  if lowNibble < 15 then
+    Ok (lowNibble, objOff + 1)
+  else
+    let lenOff = objOff + 1
+    if lenOff >= ctx.offsetTableOffset then
+      plistErr TruncatedInput lenOff "truncated extended length marker"
+    else
+      match readByte ctx.bytes lenOff with
+        | Err e -> Err e
+        | Ok lenMarker ->
+          let hi = lenMarker / 16
+          let exp = lenMarker % 16
+          if hi != 1 || exp > 3 then
+            plistErr InvalidTrailer lenOff "extended length must be a 1/2/4/8-byte integer"
+          else
+            let width =
+              if exp == 0 then 1
+              else if exp == 1 then 2
+              else if exp == 2 then 4
+              else 8
+            let valStart = lenOff + 1
+            if width > ctx.offsetTableOffset - valStart then
+              plistErr TruncatedInput valStart "truncated extended length value"
+            else
+              match readU64BE ctx.bytes valStart width with
+                | Err e -> Err e
+                | Ok lenVal -> Ok (lenVal, valStart + width)
+
+fn readDataSlice : Array Int -> Int -> Int -> MutableArray Int -> Result (Array Int) PlistError with { Mut }
+fn readDataSlice bytes i rem out =
+  if rem <= 0 then Ok (@mutableArray.toArray out)
+  else
+    match readByte bytes i with
+      | Err e -> Err e
+      | Ok b ->
+        let _ = @mutableArray.push out b
+        readDataSlice bytes (i + 1) (rem - 1) out
+
+fn readAsciiSlice : Array Int -> Int -> Int -> MutableBuffer -> Result String PlistError with { Mut }
+fn readAsciiSlice bytes i rem buf =
+  if rem <= 0 then Ok (@mutableBuffer.toString buf)
+  else
+    match readByte bytes i with
+      | Err e -> Err e
+      | Ok b ->
+        if b >= 128 then
+          plistErr InvalidUtf8 i ("non-ASCII byte in bplist ASCII string at offset " ++ @int.toString i)
+        else
+          let _ = @mutableBuffer.pushByte buf b
+          readAsciiSlice bytes (i + 1) (rem - 1) buf
+
+fn readUtf8Slice : Array Int -> Int -> Int -> MutableBuffer -> Result String PlistError with { Mut }
+fn readUtf8Slice bytes i rem buf =
+  if rem <= 0 then
+    let s = @mutableBuffer.toString buf
+    if @encoding.isValidUtf8 s then Ok s
+    else plistErr InvalidUtf8 i "invalid UTF-8 sequence in bplist string"
+  else
+    match readByte bytes i with
+      | Err e -> Err e
+      | Ok b ->
+        let _ = @mutableBuffer.pushByte buf b
+        readUtf8Slice bytes (i + 1) (rem - 1) buf
+
+fn readUtf16Codepoints : Array Int -> Int -> Int -> MutableArray Int -> Result (Array Int) PlistError with { Mut }
+fn readUtf16Codepoints bytes i unitsLeft out =
+  if unitsLeft <= 0 then Ok (@mutableArray.toArray out)
+  else
+    match readUIntBELoop bytes i 2 0 with
+      | Err e -> Err e
+      | Ok unit1 ->
+        if unit1 >= 55296 && unit1 <= 56319 then
+          if unitsLeft < 2 then
+            plistErr InvalidUtf16 i "unpaired high surrogate at end of bplist UTF-16 string"
+          else
+            match readUIntBELoop bytes (i + 2) 2 0 with
+              | Err e -> Err e
+              | Ok unit2 ->
+                if unit2 < 56320 || unit2 > 57343 then
+                  plistErr InvalidUtf16 (i + 2) "high surrogate not followed by low surrogate in bplist UTF-16 string"
+                else
+                  let cp = 65536 + (unit1 - 55296) * 1024 + (unit2 - 56320)
+                  let _ = @mutableArray.push out cp
+                  readUtf16Codepoints bytes (i + 4) (unitsLeft - 2) out
+        else if unit1 >= 56320 && unit1 <= 57343 then
+          plistErr InvalidUtf16 i "unpaired low surrogate in bplist UTF-16 string"
+        else
+          let _ = @mutableArray.push out unit1
+          readUtf16Codepoints bytes (i + 2) (unitsLeft - 1) out
+
+fn decodeArrayRefs : BinaryCtx -> Int -> Int -> Int -> Int -> MutableArray PlistValue -> Result (Array PlistValue) PlistError with { Mut }
+fn decodeArrayRefs ctx depth start i count out =
+  if i >= count then Ok (@mutableArray.toArray out)
+  else
+    let refOff = start + i * ctx.objectRefSize
+    match readU64BE ctx.bytes refOff ctx.objectRefSize with
+      | Err e -> Err e
+      | Ok elemRef ->
+        match decodeObject ctx (depth + 1) elemRef with
+          | Err e -> Err e
+          | Ok val ->
+            let _ = @mutableArray.push out val
+            decodeArrayRefs ctx depth start (i + 1) count out
+
+fn decodeDictRefs : BinaryCtx -> Int -> Int -> Int -> Int -> Int -> Map String PlistValue -> Result PlistValue PlistError with { Mut }
+fn decodeDictRefs ctx depth keyBase valBase i count acc =
+  if i >= count then Ok (PDict acc)
+  else
+    let keyRefOff = keyBase + i * ctx.objectRefSize
+    let valRefOff = valBase + i * ctx.objectRefSize
+    match readU64BE ctx.bytes keyRefOff ctx.objectRefSize with
+      | Err e -> Err e
+      | Ok keyRef ->
+        match decodeObject ctx (depth + 1) keyRef with
+          | Err e -> Err e
+          | Ok keyVal ->
+            match keyVal with
+              | PString key ->
+                if @map.has acc key then
+                  plistErr DuplicateKey keyRefOff ("duplicate binary plist dictionary key '" ++ key ++ "'")
+                else
+                  match readU64BE ctx.bytes valRefOff ctx.objectRefSize with
+                    | Err e -> Err e
+                    | Ok valRef ->
+                      match decodeObject ctx (depth + 1) valRef with
+                        | Err e -> Err e
+                        | Ok val ->
+                          decodeDictRefs ctx depth keyBase valBase (i + 1) count (@map.set acc key val)
+              | _ ->
+                plistErr InvalidDictKey keyRefOff "binary plist dictionary key must be a string"
+
+fn decodeObjectAt : BinaryCtx -> Int -> Int -> Result PlistValue PlistError with { Mut }
+fn decodeObjectAt ctx depth off =
+  match readByte ctx.bytes off with
+    | Err e -> Err e
+    | Ok marker ->
+      let kind = marker / 16
+      let info = marker % 16
+      if kind == 0 then
+        if info == 8 then Ok (PBool false)
+        else if info == 9 then Ok (PBool true)
+        else plistErr UnsupportedMarker off ("unsupported bplist simple marker 0x0" ++ @int.toString info)
+      else if kind == 1 then
+        let start = off + 1
+        if info == 0 then
+          if 1 > ctx.offsetTableOffset - start then plistErr TruncatedInput start "truncated 1-byte int"
+          else
+            match readByte ctx.bytes start with
+              | Err e -> Err e
+              | Ok v -> Ok (PInt v)
+        else if info == 1 then
+          if 2 > ctx.offsetTableOffset - start then plistErr TruncatedInput start "truncated 2-byte int"
+          else
+            match readUIntBELoop ctx.bytes start 2 0 with
+              | Err e -> Err e
+              | Ok v -> Ok (PInt v)
+        else if info == 2 then
+          if 4 > ctx.offsetTableOffset - start then plistErr TruncatedInput start "truncated 4-byte int"
+          else
+            match readUIntBELoop ctx.bytes start 4 0 with
+              | Err e -> Err e
+              | Ok v -> Ok (PInt v)
+        else if info == 3 then
+          if 8 > ctx.offsetTableOffset - start then plistErr TruncatedInput start "truncated 8-byte int"
+          else
+            match readI64BE ctx.bytes start with
+              | Err e -> Err e
+              | Ok v -> Ok (PInt v)
+        else if info == 4 then
+          if 16 > ctx.offsetTableOffset - start then plistErr TruncatedInput start "truncated 16-byte int"
+          else
+            match readI64BE ctx.bytes start with
+              | Err e -> Err e
+              | Ok hi64 ->
+                match readI64BE ctx.bytes (start + 8) with
+                  | Err e -> Err e
+                  | Ok lo64 ->
+                    if (lo64 >= 0 && hi64 == 0) || (lo64 < 0 && hi64 == -1) then
+                      Ok (PInt lo64)
+                    else
+                      plistErr InvalidNumber off "16-byte bplist integer exceeds signed 64-bit Int"
+        else
+          plistErr UnsupportedMarker off "unsupported bplist integer size"
+      else if kind == 2 then
+        let start = off + 1
+        if info == 2 then
+          if 4 > ctx.offsetTableOffset - start then plistErr TruncatedInput start "truncated 4-byte real"
+          else
+            match readUIntBELoop ctx.bytes start 4 0 with
+              | Err e -> Err e
+              | Ok bits -> Ok (PReal (@float.fromF32 (@float.f32FromBits bits)))
+        else if info == 3 then
+          if 8 > ctx.offsetTableOffset - start then plistErr TruncatedInput start "truncated 8-byte real"
+          else
+            match readI64BE ctx.bytes start with
+              | Err e -> Err e
+              | Ok bits -> Ok (PReal (@float.fromBits bits))
+        else
+          plistErr UnsupportedMarker off "unsupported bplist real size"
+      else if kind == 3 then
+        let start = off + 1
+        if info == 3 then
+          if 8 > ctx.offsetTableOffset - start then plistErr TruncatedInput start "truncated bplist date"
+          else
+            match readI64BE ctx.bytes start with
+              | Err e -> Err e
+              | Ok bits ->
+                let appleSec = @float.fromBits bits
+                if not (@float.isFinite appleSec) then
+                  plistErr InvalidDate off "binary plist date must be finite"
+                else
+                  let unixSec = appleSec + 978307200.0
+                  if unixSec < -62135596800.0 || unixSec > 253402300799.0 then
+                    plistErr InvalidDate off "binary plist date out of supported range"
+                  else
+                    let unixMs = 978307200000 + @float.toInt (@float.round (appleSec * 1000.0))
+                    Ok (PDate (formatUtcDate (@datetime.fromEpochMillis unixMs)))
+        else
+          plistErr UnsupportedMarker off "unsupported bplist date marker"
+      else if kind == 4 then
+        match readLength ctx off info with
+          | Err e -> Err e
+          | Ok pair ->
+            let (byteLen, start) = pair
+            if byteLen > ctx.offsetTableOffset - start then
+              plistErr TruncatedInput start "bplist data object extends past offset table"
+            else
+              match readDataSlice ctx.bytes start byteLen (@mutableArray.withCapacity byteLen) with
+                | Err e -> Err e
+                | Ok bs -> Ok (PData bs)
+      else if kind == 5 then
+        match readLength ctx off info with
+          | Err e -> Err e
+          | Ok pair ->
+            let (byteLen, start) = pair
+            if byteLen > ctx.offsetTableOffset - start then
+              plistErr TruncatedInput start "bplist ASCII string extends past offset table"
+            else
+              match readAsciiSlice ctx.bytes start byteLen (@mutableBuffer.withCapacity byteLen) with
+                | Err e -> Err e
+                | Ok s -> Ok (PString s)
+      else if kind == 6 then
+        match readLength ctx off info with
+          | Err e -> Err e
+          | Ok pair ->
+            let (unitCount, start) = pair
+            if unitCount > (ctx.offsetTableOffset - start) / 2 then
+              plistErr TruncatedInput start "bplist UTF-16 string extends past offset table"
+            else
+              match readUtf16Codepoints ctx.bytes start unitCount (@mutableArray.withCapacity unitCount) with
+                | Err e -> Err e
+                | Ok cps ->
+                  match @encoding.utf8EncodeCodepointsToString cps with
+                    | Err _ -> plistErr InvalidUtf16 start "failed to encode UTF-16 codepoints as UTF-8"
+                    | Ok s -> Ok (PString s)
+      else if kind == 7 then
+        match readLength ctx off info with
+          | Err e -> Err e
+          | Ok pair ->
+            let (byteLen, start) = pair
+            if byteLen > ctx.offsetTableOffset - start then
+              plistErr TruncatedInput start "bplist UTF-8 string extends past offset table"
+            else
+              match readUtf8Slice ctx.bytes start byteLen (@mutableBuffer.withCapacity byteLen) with
+                | Err e -> Err e
+                | Ok s -> Ok (PString s)
+      else if kind == 10 then
+        match readLength ctx off info with
+          | Err e -> Err e
+          | Ok pair ->
+            let (count, start) = pair
+            let refSize = ctx.objectRefSize
+            if count < 0 || count > maxBinaryObjects () then
+              plistErr ObjectLimitExceeded off "binary plist array exceeds object limit"
+            else if refSize < 1 || refSize > 8 then
+              plistErr InvalidTrailer off "invalid binary plist objectRefSize"
+            else if start < 0 || start > ctx.offsetTableOffset || count * refSize > ctx.offsetTableOffset - start then
+              plistErr TruncatedInput start "bplist array refs extend past offset table"
+            else
+              match decodeArrayRefs ctx depth start 0 count (@mutableArray.withCapacity count) with
+                | Err e -> Err e
+                | Ok items -> Ok (PArray items)
+      else if kind == 13 then
+        match readLength ctx off info with
+          | Err e -> Err e
+          | Ok pair ->
+            let (count, start) = pair
+            let refSize = ctx.objectRefSize
+            if count < 0 || count > maxBinaryObjects () then
+              plistErr ObjectLimitExceeded off "binary plist dict exceeds object limit"
+            else if refSize < 1 || refSize > 8 then
+              plistErr InvalidTrailer off "invalid binary plist objectRefSize"
+            else if start < 0 || start > ctx.offsetTableOffset || count * (2 * refSize) > ctx.offsetTableOffset - start then
+              plistErr TruncatedInput start "bplist dict refs extend past offset table"
+            else
+              let valBase = start + count * refSize
+              decodeDictRefs ctx depth start valBase 0 count (@map.empty ())
+      else
+        plistErr UnsupportedMarker off ("unsupported bplist marker " ++ @int.toString marker)
+
+fn decodeObject : BinaryCtx -> Int -> Int -> Result PlistValue PlistError with { Mut }
+fn decodeObject ctx depth objRef =
+  if depth > maxDepth () then
+    plistErr DepthLimitExceeded 0 "maximum binary plist nesting depth exceeded"
+  else if @mutableSet.has ctx.visiting objRef then
+    plistErr CyclicReference 0 ("cyclic object reference detected at object " ++ @int.toString objRef)
+  else
+    let expanded = @ref.inc ctx.visitedCount
+    if expanded > maxExpandedNodes () then
+      plistErr ObjectLimitExceeded 0 "binary plist expansion exceeded maximum node limit"
+    else
+      match readObjectOffset ctx objRef with
+        | Err e -> Err e
+        | Ok off ->
+          let _ = @mutableSet.add ctx.visiting objRef
+          let res = decodeObjectAt ctx depth off
+          let _ = @mutableSet.remove ctx.visiting objRef
+          res
+
+pub fn parseBinaryBytes : Array Int -> Result PlistValue PlistError
+pub fn parseBinaryBytes bytes =
+  let total = @array.len bytes
+  if total < 40 then
+    plistErr TruncatedInput 0 "binary plist must be at least 40 bytes"
+  else if not (hasMagicBytes bytes "bplist00" 0) then
+    plistErr InvalidMagic 0 "binary plist must start with 'bplist00'"
+  else
+    let trailerOff = total - 32
+    match readByte bytes (trailerOff + 6) with
+      | Err e -> Err e
+      | Ok offsetIntSize ->
+        match readByte bytes (trailerOff + 7) with
+          | Err e -> Err e
+          | Ok objectRefSize ->
+            if not (isValidSizeWidth offsetIntSize) || not (isValidSizeWidth objectRefSize) then
+              plistErr InvalidTrailer trailerOff "invalid offsetIntSize or objectRefSize in bplist trailer"
+            else
+              match readU64BE bytes (trailerOff + 8) 8 with
+                | Err e -> Err e
+                | Ok numObjects ->
+                  if numObjects == 0 then
+                    plistErr InvalidTrailer trailerOff "bplist trailer numObjects must be positive"
+                  else if numObjects > maxBinaryObjects () then
+                    plistErr ObjectLimitExceeded trailerOff "bplist numObjects exceeds limit"
+                  else
+                    match readU64BE bytes (trailerOff + 16) 8 with
+                      | Err e -> Err e
+                      | Ok topObject ->
+                        if topObject >= numObjects then
+                          plistErr InvalidObjectRef trailerOff "bplist topObject out of bounds"
+                        else
+                          match readU64BE bytes (trailerOff + 24) 8 with
+                            | Err e -> Err e
+                            | Ok offsetTableOffset ->
+                              if offsetTableOffset < 8 || offsetTableOffset >= trailerOff then
+                                plistErr InvalidOffsetTable trailerOff "bplist offsetTableOffset out of bounds"
+                              else if numObjects * offsetIntSize > trailerOff - offsetTableOffset then
+                                plistErr InvalidOffsetTable trailerOff "bplist offset table extends into trailer"
+                              else
+                                @mut.withLocalMut (\() ->
+                                  let ctx = BinaryCtx {
+                                    bytes = bytes,
+                                    offsetIntSize = offsetIntSize,
+                                    objectRefSize = objectRefSize,
+                                    numObjects = numObjects,
+                                    offsetTableOffset = offsetTableOffset,
+                                    visitedCount = @ref.new 0,
+                                    visiting = @mutableSet.new ()
+                                  }
+                                  decodeObject ctx 0 topObject)
+
+pub fn parseBinaryBytesOrRaise : Array Int -> PlistValue ! [PlistError]
+pub fn parseBinaryBytesOrRaise bytes = unwrapOrRaise (parseBinaryBytes bytes)
+
+pub fn parseBinary : String -> Result PlistValue PlistError
+pub fn parseBinary input = parseBinaryBytes (@encoding.stringToBytes input)
+
+pub fn parseBinaryOrRaise : String -> PlistValue ! [PlistError]
+pub fn parseBinaryOrRaise input = unwrapOrRaise (parseBinary input)

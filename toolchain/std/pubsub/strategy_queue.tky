@@ -32,7 +32,7 @@ pub fn clampCapacity capacity =
   else if capacity > 65536 then 65536
   else capacity
 
-record OfferOutcome {
+pub(all) record OfferOutcome {
   accepted : Bool,
   dropped : Int
 }
@@ -59,7 +59,7 @@ type TakeStep a =
 -- strategy, cap, mu, buf, headRef, countRef,
 -- takeWaiters, takeHeadRef, offerWaiters, offerHeadRef,
 -- nextWaiterId, droppedRef, closedRef
-type StrategyQueue a =
+pub type StrategyQueue a =
   | StrategyQueue
     Strategy
     Int
@@ -640,3 +640,209 @@ fn sqClose sq =
           let _ = @ref.set offerHeadRef 0
           @mutableArray.toArray wakeBuf)
       succeedAll wakes 0 (@array.len wakes)
+
+fn sqTryOffer : StrategyQueue a -> a -> OfferOutcome with { Async, Mut }
+fn sqTryOffer sq msg =
+  match sq with
+    | StrategyQueue strat cap mu buf headRef countRef takeWaiters takeHeadRef _ _ _ droppedRef closedRef ->
+      let step =
+        @semaphore.withPermits mu 1 (\() ->
+          if @ref.get closedRef != 0 then
+            OfferDone (OfferOutcome { accepted = false, dropped = 0 })
+          else
+            match popLiveTakeWaiterLocked takeWaiters takeHeadRef with
+              | Some (TakeWaiter _ ready slot stRef) ->
+                let _ = @mutableArray.push slot msg
+                let _ = @ref.set stRef 1
+                OfferWakeTake ready (OfferOutcome { accepted = true, dropped = 0 })
+              | None ->
+                if @ref.get countRef < cap then
+                  let _ = ringPushLocked buf headRef countRef cap msg
+                  OfferDone (OfferOutcome { accepted = true, dropped = 0 })
+                else
+                  match strat with
+                    | Sliding ->
+                      let _ = ringSlideOverwriteLocked buf headRef cap msg
+                      let _ = @ref.inc droppedRef
+                      OfferDone (OfferOutcome { accepted = true, dropped = 1 })
+                    | Dropping ->
+                      let _ = @ref.inc droppedRef
+                      OfferDone (OfferOutcome { accepted = false, dropped = 1 })
+                    | Bounded ->
+                      OfferDone (OfferOutcome { accepted = false, dropped = 0 }))
+      match step with
+        | OfferDone out -> out
+        | OfferWakeTake ready out ->
+          let _ = @deferred.succeed ready ()
+          out
+        | OfferWait _ ->
+          OfferOutcome { accepted = false, dropped = 0 }
+
+fn sqTakeOption : StrategyQueue a -> Option a with { Async, Mut }
+fn sqTakeOption sq =
+  match sq with
+    | StrategyQueue _ cap mu buf headRef countRef takeWaiters takeHeadRef offerWaiters offerHeadRef nextWaiterId droppedRef closedRef ->
+      let step =
+        @semaphore.withPermits mu 1 (\() ->
+          if @ref.get countRef > 0 then
+            match ringPopLocked buf headRef countRef cap with
+              | Some item ->
+                match promoteOneOfferWaiterLocked cap buf headRef countRef offerWaiters offerHeadRef with
+                  | Some oReady -> TakeGotAndWakeOffer item oReady
+                  | None -> TakeGot item
+              | None ->
+                if @ref.get closedRef != 0 then TakeClosed
+                else
+                  let wid = @ref.inc nextWaiterId
+                  let ready = @deferred.make ()
+                  let slot = @mutableArray.withCapacity 1
+                  let stRef = @ref.new 0
+                  let w = TakeWaiter wid ready slot stRef
+                  let _ = @mutableArray.push takeWaiters (Some w)
+                  TakeWait w
+          else if @ref.get closedRef != 0 then
+            TakeClosed
+          else
+            let wid = @ref.inc nextWaiterId
+            let ready = @deferred.make ()
+            let slot = @mutableArray.withCapacity 1
+            let stRef = @ref.new 0
+            let w = TakeWaiter wid ready slot stRef
+            let _ = @mutableArray.push takeWaiters (Some w)
+            TakeWait w)
+      match step with
+        | TakeGot item -> Some item
+        | TakeGotAndWakeOffer item oReady ->
+          let _ = @deferred.succeed oReady ()
+          Some item
+        | TakeClosed -> None
+        | TakeWait (TakeWaiter wid ready slot stRef) ->
+          let gotOpt =
+            @scope.onInterrupt
+              (\() ->
+                let _ = @deferred.await ready
+                @semaphore.withPermits mu 1 (\() ->
+                  if @ref.get stRef == 1 then
+                    let res = @mutableArray.pop slot
+                    let _ = @ref.set stRef 2
+                    res
+                  else
+                    None))
+              (\() ->
+                let wakeNext =
+                  @semaphore.withPermits mu 1 (\() ->
+                    let prev = @ref.get stRef
+                    let _ = @ref.set stRef 2
+                    let _ = removeTakeWaiterLocked takeWaiters takeHeadRef wid
+                    if prev == 1 then
+                      let rescued = @mutableArray.pop slot
+                      let _ = @mutableArray.clear slot
+                      match rescued with
+                        | None -> None
+                        | Some item ->
+                          if @ref.get closedRef != 0 then None
+                          else
+                            match popLiveTakeWaiterLocked takeWaiters takeHeadRef with
+                              | Some (TakeWaiter _ nextReady nextSlot nextStRef) ->
+                                let _ = @mutableArray.push nextSlot item
+                                let _ = @ref.set nextStRef 1
+                                Some nextReady
+                              | None ->
+                                if @ref.get countRef < cap then
+                                  let _ = ringPushFrontLocked buf headRef countRef cap item
+                                  None
+                                else
+                                  let _ = @ref.inc droppedRef
+                                  None
+                    else
+                      let _ = @mutableArray.clear slot
+                      None)
+                match wakeNext with
+                  | Some nextReady ->
+                    let _ = @deferred.succeed nextReady ()
+                    ()
+                  | None -> ())
+          match gotOpt with
+            | Some item -> Some item
+            | None ->
+              let isClosed = @semaphore.withPermits mu 1 (\() -> @ref.get closedRef != 0)
+              if isClosed then None
+              else sqTakeOption sq
+
+fn sqClear : StrategyQueue a -> Int with { Async, Mut }
+fn sqClear sq =
+  match sq with
+    | StrategyQueue _ cap mu buf headRef countRef _ _ offerWaiters offerHeadRef _ _ closedRef ->
+      let (cleared, wakes) =
+        @semaphore.withPermits mu 1 (\() ->
+          if @ref.get closedRef != 0 then
+            (0, [])
+          else
+            let count = @ref.get countRef
+            let _ = @mutableArray.clear buf
+            let _ = @ref.set headRef 0
+            let _ = @ref.set countRef 0
+            let wakeBuf = @mutableArray.new ()
+            let _ = promoteOffersLoopLocked cap buf headRef countRef offerWaiters offerHeadRef wakeBuf
+            (count, @mutableArray.toArray wakeBuf))
+      let _ = succeedAll wakes 0 (@array.len wakes)
+      cleared
+
+fn sqIsShutdown : StrategyQueue a -> Bool with { Async, Mut }
+fn sqIsShutdown sq =
+  match sq with
+    | StrategyQueue _ _ mu _ _ _ _ _ _ _ _ _ closedRef ->
+      @semaphore.withPermits mu 1 (\() -> @ref.get closedRef != 0)
+
+-- ---- Public bounded StrategyQueue API ----
+
+pub fn queueWithStrategy : Strategy -> Int -> StrategyQueue a with { Async, Mut }
+pub fn queueWithStrategy strat capacity = sqNew strat capacity
+
+pub fn queueBounded : Int -> StrategyQueue a with { Async, Mut }
+pub fn queueBounded capacity = sqNew Bounded capacity
+
+pub fn queueSliding : Int -> StrategyQueue a with { Async, Mut }
+pub fn queueSliding capacity = sqNew Sliding capacity
+
+pub fn queueDropping : Int -> StrategyQueue a with { Async, Mut }
+pub fn queueDropping capacity = sqNew Dropping capacity
+
+pub fn queueOffer : StrategyQueue a -> a -> OfferOutcome with { Async, Mut }
+pub fn queueOffer sq msg = sqOffer sq msg
+
+pub fn queueTryOffer : StrategyQueue a -> a -> OfferOutcome with { Async, Mut }
+pub fn queueTryOffer sq msg = sqTryOffer sq msg
+
+pub fn queueTake : StrategyQueue a -> a with { Async, Mut }
+pub fn queueTake sq = sqTake sq
+
+pub fn queueTakeOption : StrategyQueue a -> Option a with { Async, Mut }
+pub fn queueTakeOption sq = sqTakeOption sq
+
+pub fn queuePoll : StrategyQueue a -> Option a with { Async, Mut }
+pub fn queuePoll sq = sqPoll sq
+
+pub fn queueTakeAll : StrategyQueue a -> Array a with { Async, Mut }
+pub fn queueTakeAll sq = sqTakeAll sq
+
+pub fn queueClear : StrategyQueue a -> Int with { Async, Mut }
+pub fn queueClear sq = sqClear sq
+
+pub fn queueShutdown : StrategyQueue a -> Unit with { Async, Mut }
+pub fn queueShutdown sq = sqClose sq
+
+pub fn queueIsShutdown : StrategyQueue a -> Bool with { Async, Mut }
+pub fn queueIsShutdown sq = sqIsShutdown sq
+
+pub fn queueSize : StrategyQueue a -> Int with { Async, Mut }
+pub fn queueSize sq = sqSize sq
+
+pub fn queueCapacity : StrategyQueue a -> Int
+pub fn queueCapacity sq = sqCapacity sq
+
+pub fn queueStrategy : StrategyQueue a -> Strategy
+pub fn queueStrategy sq = sqStrategy sq
+
+pub fn queueDroppedCount : StrategyQueue a -> Int with { Async, Mut }
+pub fn queueDroppedCount sq = sqDroppedCount sq

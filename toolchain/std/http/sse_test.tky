@@ -1,0 +1,126 @@
+-- Unit tests for incremental chunk-fed SSE decoder (@http)
+
+fn feedAllChunks : @http.SseDecoder -> Array String -> Int -> Result (@http.SseDecoder, Array @http.SseEvent) @http.SseError
+fn feedAllChunks dec chunks i =
+  if i < 0 || i >= @array.len chunks then
+    @http.finish dec
+  else
+    match @http.feed dec (@array.at chunks i) with
+      | Err e -> Err e
+      | Ok pair ->
+        let (nextDec, evs) = pair
+        match feedAllChunks nextDec chunks (i + 1) with
+          | Err e -> Err e
+          | Ok tailPair ->
+            let (finalDec, rest) = tailPair
+            Ok (finalDec, @array.concat evs rest)
+
+fn splitBytesChunks : String -> Int -> MutableArray String -> Array String with { Mut }
+fn splitBytesChunks s i out =
+  if i >= @str.len s then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (@str.sliceClamped s i (i + 1))
+    splitBytesChunks s (i + 1) out
+
+test "SseDecoder handles CRLF splits, multi-line data, comments, fields, and finish" =
+  let _ = @test.assertEq (@http.defaultSseMaxFrameBytes ()) 1048576
+  let _ = @test.assertEq (@http.sseDecoderMaxFrameBytes (@http.sseDecoder ())) 1048576
+  let _ = @test.assertEq (@http.sseDecoderMaxFrameBytes (@http.sseDecoderWithMaxBytes 0)) 1
+  let raw =
+    ":keepalive\r\n\r\n" ++
+    "id: 1\r\n" ++
+    "id: 2\r\n" ++
+    "event: delta\r\n" ++
+    "retry: bad\r\n" ++
+    "retry: -5\r\n" ++
+    "retry: 250\r\n" ++
+    "data:  two leading spaces\r\n" ++
+    "data: line2\r\n\r\n" ++
+    "event: done\ndata: [DONE]"
+  let expected = @http.parseSseFrames raw
+  let _ = @test.assertEq (@array.len expected) 2
+  -- Feed 1-byte at a time to stress every CR/LF split boundary
+  let oneByteChunks = @mut.withLocalMut (\() -> splitBytesChunks raw 0 (@mutableArray.new ()))
+  let _ =
+    match feedAllChunks (@http.sseDecoder ()) oneByteChunks 0 with
+      | Err _ -> @test.assertTrue false
+      | Ok pair ->
+        let (finalDec, got) = pair
+        let _ = @test.assertEq got expected
+        let ev0 = @oracle.expectSome (@array.get got 0)
+        let _ = @test.assertEq ev0.id (Some "2")
+        let _ = @test.assertEq ev0.event (Some "delta")
+        let _ = @test.assertEq ev0.retryMs (Some 250)
+        let _ = @test.assertEq ev0.data " two leading spaces\nline2"
+        let ev1 = @oracle.expectSome (@array.get got 1)
+        let _ = @test.assertEq ev1.event (Some "done")
+        let _ = @test.assertEq ev1.data "[DONE]"
+        -- Second finish is idempotent and yields empty
+        match @http.finish finalDec with
+          | Ok pair2 ->
+            let (_, more) = pair2
+            @test.assertEq (@array.len more) 0
+          | Err _ -> @test.assertTrue false
+  -- Split explicitly inside \r\n and between \r\n and \r\n
+  let splitChunks = [
+    "data: a\r",
+    "\n\r",
+    "\n",
+    "",
+    "event: b\r",
+    "\ndata: c\r\n",
+    "\r\n"
+  ]
+  match feedAllChunks (@http.sseDecoder ()) splitChunks 0 with
+    | Err _ -> @test.assertTrue false
+    | Ok pair ->
+      let (_, got) = pair
+      @test.assertEq got (@http.parseSseFrames "data: a\r\n\r\nevent: b\r\ndata: c\r\n\r\n")
+
+test "SseDecoder enforces maxFrameBytes across chunks including repeated CR bytes" =
+  let dec0 = @http.sseDecoderWithMaxBytes 12
+  -- Exactly 12 bytes before closing \n succeeds and resets counter
+  let _ =
+    match @http.feed dec0 "data: 12345\n" with
+      | Err _ -> @test.assertTrue false
+      | Ok pair ->
+        let (dec1, evs1) = pair
+        let _ = @test.assertEq (@array.len evs1) 0
+        match @http.feed dec1 "\ndata: ok\n\n" with
+          | Err _ -> @test.assertTrue false
+          | Ok pair2 ->
+            let (_, evs2) = pair2
+            @test.assertEq (@array.len evs2) 2
+  -- Frame exceeding 12 bytes fails immediately with FrameTooLarge
+  let _ =
+    match feedAllChunks (@http.sseDecoderWithMaxBytes 12) ["data: 12345", "67"] 0 with
+      | Ok _ -> @test.assertTrue false
+      | Err e ->
+        let info = @http.sseErrorInfo e
+        let _ = @test.assertEq info.kind @http.FrameTooLarge
+        let _ = @test.assertEq info.limit 12
+        @test.assertTrue (info.observed > 12)
+  -- Repeated bare \r bytes cannot bypass frame byte limit
+  match @http.feed (@http.sseDecoderWithMaxBytes 8) "\r\r\r\r\r\r\r\r\r" with
+    | Ok _ -> @test.assertTrue false
+    | Err e ->
+      let info = @http.sseErrorInfo e
+      let _ = @test.assertEq info.kind @http.FrameTooLarge
+      @test.assertEq info.limit 8
+
+test "SseDecoder feedOrRaise and finishOrRaise work on valid frames and raise on overflow" =
+  let okRes =
+    (
+      let (d1, e1) = @http.feedOrRaise (@http.sseDecoder ()) "data: hi\n\n"
+      let (_, e2) = @http.finishOrRaise d1
+      @array.len e1 == 1 && @array.len e2 == 0
+    )
+      |> catch | @http.SseError _ -> false
+  let _ = @test.assertTrue okRes
+  let errRes =
+    (
+      let _ = @http.feedOrRaise (@http.sseDecoderWithMaxBytes 4) "data: too-long\n\n"
+      false
+    )
+      |> catch | @http.SseError { kind, limit = _, observed = _, message = _ } -> kind == @http.FrameTooLarge
+  @test.assertTrue errRes

@@ -220,3 +220,145 @@ pub fn sseStreamToResponse s =
 pub fn sseStreamFromResponse : Response -> @stream.Stream SseEvent HttpServerError r
 pub fn sseStreamFromResponse resp =
   @stream.fromArray (parseSseFrames resp.body)
+
+-- ---- Incremental Chunk-Fed SSE Decoder ----
+
+pub fn defaultSseMaxFrameBytes : Unit -> Int
+pub fn defaultSseMaxFrameBytes () = 1048576
+
+pub(all) type SseErrorKind =
+  | FrameTooLarge
+  deriving (Schema)
+
+pub error SseError {
+  kind : SseErrorKind,
+  limit : Int,
+  observed : Int,
+  message : String
+}
+
+pub(all) record SseErrorInfo {
+  kind : SseErrorKind,
+  limit : Int,
+  observed : Int,
+  message : String
+} deriving (Schema)
+
+pub fn sseErrorInfo : SseError -> SseErrorInfo
+pub fn sseErrorInfo err =
+  (
+    let _ = raise err
+    SseErrorInfo { kind = FrameTooLarge, limit = 0, observed = 0, message = "" }
+  )
+    |> catch
+      | SseError { kind, limit, observed, message } ->
+        SseErrorInfo { kind = kind, limit = limit, observed = observed, message = message }
+
+fn sseFrameOverflow : Int -> Int -> Result a SseError
+fn sseFrameOverflow limit observed =
+  Err (SseError {
+    kind = FrameTooLarge,
+    limit = limit,
+    observed = observed,
+    message = "SSE frame exceeded maximum size of " ++ @int.toString limit ++ " bytes"
+  })
+
+-- Fields: maxFrameBytes, pending, rawFrameBytes, pendingCr, prevWasNl
+pub type SseDecoder =
+  | SseDecoder Int String Int Bool Bool
+
+pub fn sseDecoderWithMaxBytes : Int -> SseDecoder
+pub fn sseDecoderWithMaxBytes limit =
+  let clamped = if limit < 1 then 1 else limit
+  SseDecoder clamped "" 0 false false
+
+pub fn sseDecoder : Unit -> SseDecoder
+pub fn sseDecoder () =
+  sseDecoderWithMaxBytes (defaultSseMaxFrameBytes ())
+
+pub fn sseDecoderMaxFrameBytes : SseDecoder -> Int
+pub fn sseDecoderMaxFrameBytes dec =
+  match dec with
+    | SseDecoder maxBytes _ _ _ _ -> maxBytes
+
+fn feedBytesLoop :
+  String -> Int -> Int -> Int -> MutableBuffer -> MutableArray SseEvent ->
+  Int -> Bool -> Bool -> Result (Int, Bool, Bool) SseError with { Mut }
+fn feedBytesLoop chunk i n maxBytes buf events rawBytes pendingCr prevWasNl =
+  if i >= n then
+    Ok (rawBytes, pendingCr, prevWasNl)
+  else
+    let b = @str.byteAtOr chunk i (-1)
+    if b == 13 then
+      let nextRaw = rawBytes + 1
+      if nextRaw > maxBytes then
+        sseFrameOverflow maxBytes nextRaw
+      else
+        feedBytesLoop chunk (i + 1) n maxBytes buf events nextRaw true prevWasNl
+    else if b == 10 then
+      if prevWasNl then
+        let block = @mutableBuffer.toString buf
+        let _ = @mutableBuffer.clear buf
+        let _ =
+          match parseSingleSseBlock block with
+            | None -> ()
+            | Some ev -> @mutableArray.push events ev
+        feedBytesLoop chunk (i + 1) n maxBytes buf events 0 false false
+      else
+        let nextRaw = rawBytes + 1
+        if nextRaw > maxBytes then
+          sseFrameOverflow maxBytes nextRaw
+        else
+          let _ = @mutableBuffer.pushByte buf 10
+          feedBytesLoop chunk (i + 1) n maxBytes buf events nextRaw false true
+    else
+      let nextRaw = rawBytes + 1
+      if nextRaw > maxBytes then
+        sseFrameOverflow maxBytes nextRaw
+      else
+        let _ = @mutableBuffer.pushByte buf b
+        feedBytesLoop chunk (i + 1) n maxBytes buf events nextRaw false false
+
+pub fn feed : SseDecoder -> String -> Result (SseDecoder, Array SseEvent) SseError
+pub fn feed dec chunk =
+  match dec with
+    | SseDecoder maxBytes pending rawBytes pendingCr prevWasNl ->
+      let n = @str.len chunk
+      if n == 0 then
+        Ok (dec, @array.empty ())
+      else
+        @mut.withLocalMut (\() ->
+          let buf = @mutableBuffer.withCapacity (@str.len pending + (if n < 256 then n else 256))
+          let _ = if @str.len pending > 0 then @mutableBuffer.pushStr buf pending else ()
+          let events = @mutableArray.new ()
+          match feedBytesLoop chunk 0 n maxBytes buf events rawBytes pendingCr prevWasNl with
+            | Err e -> Err e
+            | Ok st ->
+              let (nextRaw, nextCr, nextNl) = st
+              let nextPending = @mutableBuffer.toString buf
+              let nextDec = SseDecoder maxBytes nextPending nextRaw nextCr nextNl
+              Ok (nextDec, @mutableArray.toArray events))
+
+pub fn finish : SseDecoder -> Result (SseDecoder, Array SseEvent) SseError
+pub fn finish dec =
+  match dec with
+    | SseDecoder maxBytes pending _ _ _ ->
+      let resetDec = SseDecoder maxBytes "" 0 false false
+      if @str.len pending == 0 then
+        Ok (resetDec, @array.empty ())
+      else
+        match parseSingleSseBlock pending with
+          | None -> Ok (resetDec, @array.empty ())
+          | Some ev -> Ok (resetDec, [ev])
+
+pub fn feedOrRaise : SseDecoder -> String -> (SseDecoder, Array SseEvent) ! [SseError]
+pub fn feedOrRaise dec chunk =
+  match feed dec chunk with
+    | Ok pair -> pair
+    | Err e -> raise e
+
+pub fn finishOrRaise : SseDecoder -> (SseDecoder, Array SseEvent) ! [SseError]
+pub fn finishOrRaise dec =
+  match finish dec with
+    | Ok pair -> pair
+    | Err e -> raise e

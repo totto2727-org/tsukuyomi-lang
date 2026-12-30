@@ -1,0 +1,509 @@
+-- Apple Property List XML 1.0 parser and deterministic encoder (@plist)
+
+fn isAsciiWs : Int -> Bool
+fn isAsciiWs b =
+  b == 32 || b == 9 || b == 10 || b == 13
+
+fn isAllAsciiWsLoop : String -> Int -> Int -> Bool
+fn isAllAsciiWsLoop s i n =
+  if i >= n then true
+  else if isAsciiWs (@str.byteAtOr s i (-1)) then isAllAsciiWsLoop s (i + 1) n
+  else false
+
+fn isAllAsciiWs : String -> Bool
+fn isAllAsciiWs s = isAllAsciiWsLoop s 0 (@str.len s)
+
+fn lowerAsciiByte : Int -> Int
+fn lowerAsciiByte b =
+  if b >= 65 && b <= 90 then b + 32 else b
+
+fn lowerAsciiLoop : String -> Int -> Int -> MutableBuffer -> String with { Mut }
+fn lowerAsciiLoop s i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let _ = @mutableBuffer.pushByte buf (lowerAsciiByte (@str.byteAtOr s i (-1)))
+    lowerAsciiLoop s (i + 1) n buf
+
+fn lowerAscii : String -> String
+fn lowerAscii s =
+  @mut.withLocalMut (\() ->
+    lowerAsciiLoop s 0 (@str.len s) (@mutableBuffer.withCapacity (@str.len s)))
+
+fn validateDoctype : String -> Result Unit PlistError
+fn validateDoctype dt =
+  if @str.contains dt "[" then
+    plistErr InvalidXml 0 "plist DOCTYPE must not contain an internal DTD subset"
+  else
+    let trimmed = @str.trim dt
+    let low = lowerAscii trimmed
+    if not (@str.startsWith low "doctype") then
+      plistErr InvalidXml 0 "unsupported XML declaration before plist root"
+    else
+      let n = @str.len low
+      if n <= 7 || not (isAsciiWs (@str.byteAtOr low 7 (-1))) then
+        plistErr InvalidXml 0 "malformed plist DOCTYPE declaration"
+      else
+        let afterKw = @str.trimStart (@str.sliceClamped low 7 n)
+        if not (@str.startsWith afterKw "plist") then
+          plistErr InvalidXml 0 "DOCTYPE root element must be 'plist'"
+        else
+          let an = @str.len afterKw
+          if an > 5 && not (isAsciiWs (@str.byteAtOr afterKw 5 (-1))) then
+            plistErr InvalidXml 0 "DOCTYPE root element must be 'plist'"
+          else
+            Ok ()
+
+fn findPlistRootLoop : Array @xml.Node -> Int -> Int -> Option @xml.Element -> Result @xml.Element PlistError
+fn findPlistRootLoop nodes i n found =
+  if i < 0 || i >= n || i >= @array.len nodes then
+    match found with
+      | Some el -> Ok el
+      | None -> plistErr InvalidXml 0 "missing <plist> root element"
+  else
+    match @array.at nodes i with
+      | @xml.NodePi _ _ -> findPlistRootLoop nodes (i + 1) n found
+      | @xml.NodeComment _ -> findPlistRootLoop nodes (i + 1) n found
+      | @xml.NodeDoctype dt ->
+        match validateDoctype dt with
+          | Err e -> Err e
+          | Ok _ -> findPlistRootLoop nodes (i + 1) n found
+      | @xml.NodeText t ->
+        if isAllAsciiWs t then findPlistRootLoop nodes (i + 1) n found
+        else plistErr InvalidXml 0 "unexpected text outside <plist> root element"
+      | @xml.NodeCData _ ->
+        plistErr InvalidXml 0 "unexpected CDATA outside <plist> root element"
+      | @xml.NodeElement el ->
+        if el.name != "plist" then
+          plistErr UnexpectedTag 0 ("expected root element <plist>, got <" ++ el.name ++ ">")
+        else
+          match found with
+            | Some _ -> plistErr InvalidXml 0 "multiple <plist> root elements"
+            | None -> findPlistRootLoop nodes (i + 1) n (Some el)
+
+fn collectElementChildrenLoop : Array @xml.Node -> Int -> Int -> MutableArray @xml.Element -> Result Unit PlistError with { Mut }
+fn collectElementChildrenLoop nodes i n out =
+  if i < 0 || i >= n || i >= @array.len nodes then Ok ()
+  else
+    match @array.at nodes i with
+      | @xml.NodeElement el ->
+        let _ = @mutableArray.push out el
+        collectElementChildrenLoop nodes (i + 1) n out
+      | @xml.NodeComment _ -> collectElementChildrenLoop nodes (i + 1) n out
+      | @xml.NodePi _ _ -> collectElementChildrenLoop nodes (i + 1) n out
+      | @xml.NodeText t ->
+        if isAllAsciiWs t then collectElementChildrenLoop nodes (i + 1) n out
+        else plistErr InvalidXml 0 "unexpected text inside plist container element"
+      | @xml.NodeCData _ ->
+        plistErr InvalidXml 0 "unexpected CDATA inside plist container element"
+      | @xml.NodeDoctype _ ->
+        plistErr InvalidXml 0 "unexpected DOCTYPE inside plist container element"
+
+fn collectElementChildren : Array @xml.Node -> Result (Array @xml.Element) PlistError
+fn collectElementChildren nodes =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    match collectElementChildrenLoop nodes 0 (@array.len nodes) out with
+      | Err e -> Err e
+      | Ok _ -> Ok (@mutableArray.toArray out))
+
+fn collectTextLoop : Array @xml.Node -> Int -> Int -> String -> MutableBuffer -> Result String PlistError with { Mut }
+fn collectTextLoop nodes i n tagName buf =
+  if i < 0 || i >= n || i >= @array.len nodes then Ok (@mutableBuffer.toString buf)
+  else
+    match @array.at nodes i with
+      | @xml.NodeText t ->
+        let _ = @mutableBuffer.pushStr buf t
+        collectTextLoop nodes (i + 1) n tagName buf
+      | @xml.NodeCData d ->
+        let _ = @mutableBuffer.pushStr buf d
+        collectTextLoop nodes (i + 1) n tagName buf
+      | @xml.NodeComment _ ->
+        collectTextLoop nodes (i + 1) n tagName buf
+      | @xml.NodePi _ _ ->
+        collectTextLoop nodes (i + 1) n tagName buf
+      | @xml.NodeElement el ->
+        plistErr UnexpectedTag 0 ("unexpected nested element <" ++ el.name ++ "> inside <" ++ tagName ++ ">")
+      | @xml.NodeDoctype _ ->
+        plistErr InvalidXml 0 ("unexpected DOCTYPE inside <" ++ tagName ++ ">")
+
+fn extractText : @xml.Element -> Result String PlistError
+fn extractText el =
+  @mut.withLocalMut (\() ->
+    collectTextLoop el.children 0 (@array.len el.children) el.name (@mutableBuffer.new ()))
+
+fn ensureEmptyElement : @xml.Element -> Result Unit PlistError
+fn ensureEmptyElement el =
+  match collectElementChildren el.children with
+    | Err e -> Err e
+    | Ok kids ->
+      if @array.len kids > 0 then
+        plistErr InvalidXml 0 ("<" ++ el.name ++ "/> must be empty")
+      else
+        Ok ()
+
+fn hexDigitVal : Int -> Int
+fn hexDigitVal b =
+  if b >= 48 && b <= 57 then b - 48
+  else if b >= 65 && b <= 70 then b - 65 + 10
+  else if b >= 97 && b <= 102 then b - 97 + 10
+  else -1
+
+fn parseDecNegLoop : String -> Int -> Int -> Int -> Result Int PlistError
+fn parseDecNegLoop s i n acc =
+  if i >= n then Ok acc
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b < 48 || b > 57 then
+      plistErr InvalidNumber 0 ("invalid plist integer '" ++ s ++ "'")
+    else
+      let d = b - 48
+      if acc < -922337203685477580 || (acc == -922337203685477580 && d > 8) then
+        plistErr InvalidNumber 0 "plist integer overflows signed 64-bit Int"
+      else
+        parseDecNegLoop s (i + 1) n (acc * 10 - d)
+
+fn parseDecPosLoop : String -> Int -> Int -> Int -> Result Int PlistError
+fn parseDecPosLoop s i n acc =
+  if i >= n then Ok acc
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b < 48 || b > 57 then
+      plistErr InvalidNumber 0 ("invalid plist integer '" ++ s ++ "'")
+    else
+      let d = b - 48
+      if acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) then
+        plistErr InvalidNumber 0 "plist integer overflows signed 64-bit Int"
+      else
+        parseDecPosLoop s (i + 1) n (acc * 10 + d)
+
+fn parseHexNegLoop : String -> Int -> Int -> Int -> Result Int PlistError
+fn parseHexNegLoop s i n acc =
+  if i >= n then Ok acc
+  else
+    let d = hexDigitVal (@str.byteAtOr s i (-1))
+    if d < 0 then
+      plistErr InvalidNumber 0 ("invalid plist hex integer '" ++ s ++ "'")
+    else if acc < -576460752303423488 || (acc == -576460752303423488 && d > 0) then
+      plistErr InvalidNumber 0 "plist integer overflows signed 64-bit Int"
+    else
+      parseHexNegLoop s (i + 1) n (acc * 16 - d)
+
+fn parseHexPosLoop : String -> Int -> Int -> Int -> Result Int PlistError
+fn parseHexPosLoop s i n acc =
+  if i >= n then Ok acc
+  else
+    let d = hexDigitVal (@str.byteAtOr s i (-1))
+    if d < 0 then
+      plistErr InvalidNumber 0 ("invalid plist hex integer '" ++ s ++ "'")
+    else if acc > 576460752303423487 || (acc == 576460752303423487 && d > 15) then
+      plistErr InvalidNumber 0 "plist integer overflows signed 64-bit Int"
+    else
+      parseHexPosLoop s (i + 1) n (acc * 16 + d)
+
+fn parsePlistInt : String -> Result Int PlistError
+fn parsePlistInt raw =
+  let s = @str.trim raw
+  let n = @str.len s
+  if n == 0 then
+    plistErr InvalidNumber 0 "empty plist <integer>"
+  else
+    let first = @str.byteAtOr s 0 (-1)
+    let (neg, start) =
+      if first == 45 then (true, 1)
+      else if first == 43 then (false, 1)
+      else (false, 0)
+    if start >= n then
+      plistErr InvalidNumber 0 ("invalid plist integer '" ++ s ++ "'")
+    else if start + 2 <= n && @str.byteAtOr s start (-1) == 48 &&
+      (@str.byteAtOr s (start + 1) (-1) == 120 || @str.byteAtOr s (start + 1) (-1) == 88) then
+      if start + 2 >= n then
+        plistErr InvalidNumber 0 ("invalid plist hex integer '" ++ s ++ "'")
+      else if neg then
+        parseHexNegLoop s (start + 2) n 0
+      else
+        parseHexPosLoop s (start + 2) n 0
+    else if neg then
+      parseDecNegLoop s start n 0
+    else
+      parseDecPosLoop s start n 0
+
+fn parsePlistReal : String -> Result F64 PlistError
+fn parsePlistReal raw =
+  let s = @str.trim raw
+  if @str.len s == 0 then
+    plistErr InvalidNumber 0 "empty plist <real>"
+  else
+    let low = lowerAscii s
+    if low == "nan" || low == "+nan" || low == "-nan" then
+      Ok @float.nan
+    else if low == "inf" || low == "+inf" || low == "infinity" || low == "+infinity" then
+      Ok @float.infinity
+    else if low == "-inf" || low == "-infinity" then
+      Ok @float.negInfinity
+    else
+      match @float.parse s with
+        | Some f -> Ok f
+        | None -> plistErr InvalidNumber 0 ("invalid plist real '" ++ s ++ "'")
+
+fn stripAsciiWsLoop : String -> Int -> Int -> MutableBuffer -> String with { Mut }
+fn stripAsciiWsLoop s i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let b = @str.byteAtOr s i (-1)
+    let _ = if isAsciiWs b then () else @mutableBuffer.pushByte buf b
+    stripAsciiWsLoop s (i + 1) n buf
+
+fn stripAsciiWs : String -> String
+fn stripAsciiWs s =
+  @mut.withLocalMut (\() ->
+    stripAsciiWsLoop s 0 (@str.len s) (@mutableBuffer.withCapacity (@str.len s)))
+
+fn decodeDictLoop : Int -> Array @xml.Element -> Int -> Int -> Map String PlistValue -> Result PlistValue PlistError
+fn decodeDictLoop depth kids i n acc =
+  if i < 0 || i >= n || i >= @array.len kids then
+    Ok (PDict acc)
+  else
+    let keyEl = @array.at kids i
+    if keyEl.name != "key" then
+      plistErr MalformedDict 0 ("expected <key> in <dict>, got <" ++ keyEl.name ++ ">")
+    else
+      match extractText keyEl with
+        | Err e -> Err e
+        | Ok key ->
+          if @map.has acc key then
+            plistErr DuplicateKey 0 ("duplicate plist dictionary key '" ++ key ++ "'")
+          else if i + 1 >= n || i + 1 >= @array.len kids then
+            plistErr MalformedDict 0 ("missing value for plist dictionary key '" ++ key ++ "'")
+          else
+            let valEl = @array.at kids (i + 1)
+            if valEl.name == "key" then
+              plistErr MalformedDict 0 ("unexpected <key> where value was expected for key '" ++ key ++ "'")
+            else
+              match decodeElement (depth + 1) valEl with
+                | Err e -> Err e
+                | Ok val ->
+                  decodeDictLoop depth kids (i + 2) n (@map.set acc key val)
+
+fn decodeArrayLoop : Int -> Array @xml.Element -> Int -> Int -> MutableArray PlistValue -> Result (Array PlistValue) PlistError with { Mut }
+fn decodeArrayLoop depth kids i n out =
+  if i < 0 || i >= n || i >= @array.len kids then Ok (@mutableArray.toArray out)
+  else
+    match decodeElement (depth + 1) (@array.at kids i) with
+      | Err e -> Err e
+      | Ok val ->
+        let _ = @mutableArray.push out val
+        decodeArrayLoop depth kids (i + 1) n out
+
+fn decodeElement : Int -> @xml.Element -> Result PlistValue PlistError
+fn decodeElement depth el =
+  if depth > maxDepth () then
+    plistErr DepthLimitExceeded 0 "maximum plist nesting depth exceeded"
+  else
+    let tag = el.name
+    if tag == "dict" then
+      match collectElementChildren el.children with
+        | Err e -> Err e
+        | Ok kids ->
+          let n = @array.len kids
+          if (n % 2) != 0 then
+            plistErr MalformedDict 0 "plist <dict> must contain an even number of <key>/<value> elements"
+          else
+            decodeDictLoop depth kids 0 n (@map.empty ())
+    else if tag == "array" then
+      match collectElementChildren el.children with
+        | Err e -> Err e
+        | Ok kids ->
+          @mut.withLocalMut (\() ->
+            match decodeArrayLoop depth kids 0 (@array.len kids) (@mutableArray.withCapacity (@array.len kids)) with
+              | Err e -> Err e
+              | Ok items -> Ok (PArray items))
+    else if tag == "string" then
+      match extractText el with
+        | Err e -> Err e
+        | Ok s -> Ok (PString s)
+    else if tag == "integer" then
+      match extractText el with
+        | Err e -> Err e
+        | Ok txt ->
+          match parsePlistInt txt with
+            | Err e -> Err e
+            | Ok n -> Ok (PInt n)
+    else if tag == "real" then
+      match extractText el with
+        | Err e -> Err e
+        | Ok txt ->
+          match parsePlistReal txt with
+            | Err e -> Err e
+            | Ok f -> Ok (PReal f)
+    else if tag == "true" then
+      match ensureEmptyElement el with
+        | Err e -> Err e
+        | Ok _ -> Ok (PBool true)
+    else if tag == "false" then
+      match ensureEmptyElement el with
+        | Err e -> Err e
+        | Ok _ -> Ok (PBool false)
+    else if tag == "data" then
+      match extractText el with
+        | Err e -> Err e
+        | Ok txt ->
+          let cleaned = stripAsciiWs txt
+          match @encoding.base64DecodeBytes cleaned with
+            | Err err ->
+              let info = @encoding.toErrorInfo err
+              plistErr InvalidBase64 info.offset ("invalid plist <data> base64: " ++ info.message)
+            | Ok bs -> Ok (PData bs)
+    else if tag == "date" then
+      match extractText el with
+        | Err e -> Err e
+        | Ok txt ->
+          let trimmed = @str.trim txt
+          match @datetime.parseIso8601 trimmed with
+            | Err err ->
+              let msg =
+                (
+                  let _ = raise err
+                  ""
+                ) |> catch | @datetime.DateTimeError { message } -> message
+              plistErr InvalidDate 0 ("invalid plist <date>: " ++ msg)
+            | Ok dt -> Ok (PDate (formatUtcDate dt))
+    else
+      plistErr UnexpectedTag 0 ("unexpected plist element <" ++ tag ++ ">")
+
+pub fn parseXml : String -> Result PlistValue PlistError
+pub fn parseXml input =
+  if not (@encoding.isValidUtf8 input) then
+    plistErr InvalidUtf8 0 "XML plist input contains invalid UTF-8"
+  else
+    let docRes =
+      (Ok (@xml.parse input))
+        |> catch
+          | @xml.XmlError { kind = _, offset, message } ->
+            plistErr InvalidXml offset message
+    match docRes with
+      | Err e -> Err e
+      | Ok doc ->
+        match findPlistRootLoop doc.nodes 0 (@array.len doc.nodes) None with
+          | Err e -> Err e
+          | Ok rootEl ->
+            match collectElementChildren rootEl.children with
+              | Err e -> Err e
+              | Ok kids ->
+                if @array.len kids != 1 then
+                  plistErr InvalidXml 0 "<plist> element must contain exactly one value"
+                else
+                  decodeElement 0 (@array.at kids 0)
+
+pub fn parseXmlOrRaise : String -> PlistValue ! [PlistError]
+pub fn parseXmlOrRaise input = unwrapOrRaise (parseXml input)
+
+-- ---- Deterministic XML Encoder ----
+
+fn writeIndent : MutableBuffer -> Int -> Unit with { Mut }
+fn writeIndent buf depth =
+  if depth <= 0 then ()
+  else
+    let _ = @mutableBuffer.pushByte buf 9
+    writeIndent buf (depth - 1)
+
+fn escapeXmlLoop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn escapeXmlLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr s i (-1)
+    let _ =
+      if b == 38 then @mutableBuffer.pushStr buf "&amp;"
+      else if b == 60 then @mutableBuffer.pushStr buf "&lt;"
+      else if b == 62 then @mutableBuffer.pushStr buf "&gt;"
+      else if b == 13 then @mutableBuffer.pushStr buf "&#13;"
+      else @mutableBuffer.pushByte buf b
+    escapeXmlLoop s (i + 1) n buf
+
+fn escapeXml : String -> String
+fn escapeXml s =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity (@str.len s)
+    let _ = escapeXmlLoop s 0 (@str.len s) buf
+    @mutableBuffer.toString buf)
+
+fn formatPlistReal : F64 -> String
+fn formatPlistReal f =
+  if @float.isNaN f then "nan"
+  else if @float.isInfinite f then
+    if f < 0.0 then "-inf" else "inf"
+  else
+    @float.toString f
+
+fn writeDictEntries : MutableBuffer -> Map String PlistValue -> Array String -> Int -> Int -> Int -> Unit with { Mut }
+fn writeDictEntries buf m keys i n depth =
+  if i < 0 || i >= n || i >= @array.len keys then ()
+  else
+    let k = @array.at keys i
+    let _ = writeIndent buf depth
+    let _ = @mutableBuffer.pushStr buf ("<key>" ++ escapeXml k ++ "</key>\n")
+    let _ =
+      match @map.getOpt m k with
+        | Some v -> writeXmlValue buf v depth
+        | None -> ()
+    writeDictEntries buf m keys (i + 1) n depth
+
+fn writeArrayItems : MutableBuffer -> Array PlistValue -> Int -> Int -> Int -> Unit with { Mut }
+fn writeArrayItems buf items i n depth =
+  if i < 0 || i >= n || i >= @array.len items then ()
+  else
+    let _ = writeXmlValue buf (@array.at items i) depth
+    writeArrayItems buf items (i + 1) n depth
+
+fn writeXmlValue : MutableBuffer -> PlistValue -> Int -> Unit with { Mut }
+fn writeXmlValue buf val depth =
+  match val with
+    | PString s ->
+      let _ = writeIndent buf depth
+      @mutableBuffer.pushStr buf ("<string>" ++ escapeXml s ++ "</string>\n")
+    | PInt n ->
+      let _ = writeIndent buf depth
+      @mutableBuffer.pushStr buf ("<integer>" ++ @int.toString n ++ "</integer>\n")
+    | PReal f ->
+      let _ = writeIndent buf depth
+      @mutableBuffer.pushStr buf ("<real>" ++ formatPlistReal f ++ "</real>\n")
+    | PBool b ->
+      let _ = writeIndent buf depth
+      @mutableBuffer.pushStr buf (if b then "<true/>\n" else "<false/>\n")
+    | PData bs ->
+      let _ = writeIndent buf depth
+      @mutableBuffer.pushStr buf ("<data>" ++ @encoding.base64EncodeBytes bs ++ "</data>\n")
+    | PDate d ->
+      let _ = writeIndent buf depth
+      @mutableBuffer.pushStr buf ("<date>" ++ escapeXml d ++ "</date>\n")
+    | PArray items ->
+      if @array.len items == 0 then
+        let _ = writeIndent buf depth
+        @mutableBuffer.pushStr buf "<array/>\n"
+      else
+        let _ = writeIndent buf depth
+        let _ = @mutableBuffer.pushStr buf "<array>\n"
+        let _ = writeArrayItems buf items 0 (@array.len items) (depth + 1)
+        let _ = writeIndent buf depth
+        @mutableBuffer.pushStr buf "</array>\n"
+    | PDict m ->
+      let keys = @array.sort (@map.keys m)
+      if @array.len keys == 0 then
+        let _ = writeIndent buf depth
+        @mutableBuffer.pushStr buf "<dict/>\n"
+      else
+        let _ = writeIndent buf depth
+        let _ = @mutableBuffer.pushStr buf "<dict>\n"
+        let _ = writeDictEntries buf m keys 0 (@array.len keys) (depth + 1)
+        let _ = writeIndent buf depth
+        @mutableBuffer.pushStr buf "</dict>\n"
+
+pub fn encodeXml : PlistValue -> String
+pub fn encodeXml val =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    let _ = @mutableBuffer.pushStr buf "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+    let _ = @mutableBuffer.pushStr buf "<plist version=\"1.0\">\n"
+    let _ = writeXmlValue buf val 0
+    let _ = @mutableBuffer.pushStr buf "</plist>\n"
+    @mutableBuffer.toString buf)

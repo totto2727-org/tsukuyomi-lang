@@ -465,3 +465,336 @@ pub fn runCollectPull : PullStream a e -> Result (Array a) e with { Async, Clock
 pub fn runCollectPull s =
   match s with
     | PullStream pull -> runCollectPullStep (@mutableArray.new ()) (pull ())
+
+-- ---- Pure Stream Combinators: concat, takeUntil, mapAccum, unwrap ----
+
+fn concatStep : StreamStep a e -> (Unit -> StreamStep a e) -> StreamStep a e
+fn concatStep step rightPull =
+  match step with
+    | Done -> rightPull ()
+    | Fail e -> Fail e
+    | Emit chunk next ->
+      Emit chunk (\() -> concatStep (next ()) rightPull)
+
+pub fn concat : Stream a e r -> Stream a e r -> Stream a e r
+pub fn concat left right =
+  match left with
+    | Stream lp ->
+      match right with
+        | Stream rp -> Stream (\() -> concatStep (lp ()) rp)
+
+fn takeUntilChunkLoop : (a -> Bool) -> Array a -> Int -> Int -> MutableArray a -> (Array a, Bool) with { Mut }
+fn takeUntilChunkLoop pred chunk i n out =
+  if i < 0 || i >= n || i >= @array.len chunk then (@mutableArray.toArray out, false)
+  else
+    let item = @array.at chunk i
+    let _ = @mutableArray.push out item
+    if pred item then (@mutableArray.toArray out, true)
+    else takeUntilChunkLoop pred chunk (i + 1) n out
+
+fn takeUntilStep : (a -> Bool) -> StreamStep a e -> StreamStep a e
+fn takeUntilStep pred step =
+  match step with
+    | Done -> Done
+    | Fail e -> Fail e
+    | Emit chunk next ->
+      let n = @array.len chunk
+      if n == 0 then
+        takeUntilStep pred (next ())
+      else
+        let (taken, stopped) =
+          @mut.withLocalMut (\() -> takeUntilChunkLoop pred chunk 0 n (@mutableArray.withCapacity n))
+        if stopped then
+          Emit taken (\() -> Done)
+        else
+          Emit taken (\() -> takeUntilStep pred (next ()))
+
+-- Inclusive takeUntil: emits items up to and including the first element matching pred.
+pub fn takeUntil : (a -> Bool) -> Stream a e r -> Stream a e r
+pub fn takeUntil pred s =
+  match s with
+    | Stream pull -> Stream (\() -> takeUntilStep pred (pull ()))
+
+fn mapAccumChunk : (s -> a -> (s, b)) -> s -> Array a -> Int -> Int -> MutableArray b -> (s, Array b) with { Mut }
+fn mapAccumChunk f state chunk i n out =
+  if i < 0 || i >= n || i >= @array.len chunk then (state, @mutableArray.toArray out)
+  else
+    let (nextState, mapped) = f state (@array.at chunk i)
+    let _ = @mutableArray.push out mapped
+    mapAccumChunk f nextState chunk (i + 1) n out
+
+fn mapAccumStep : (s -> a -> (s, b)) -> s -> StreamStep a e -> StreamStep b e
+fn mapAccumStep f state step =
+  match step with
+    | Done -> Done
+    | Fail e -> Fail e
+    | Emit chunk next ->
+      let n = @array.len chunk
+      if n == 0 then
+        mapAccumStep f state (next ())
+      else
+        let (nextState, mapped) =
+          @mut.withLocalMut (\() -> mapAccumChunk f state chunk 0 n (@mutableArray.withCapacity n))
+        Emit mapped (\() -> mapAccumStep f nextState (next ()))
+
+pub fn mapAccum : s -> (s -> a -> (s, b)) -> Stream a e r -> Stream b e r
+pub fn mapAccum init f s =
+  match s with
+    | Stream pull -> Stream (\() -> mapAccumStep f init (pull ()))
+
+fn mapAccumResultChunk :
+  (s -> a -> Result (s, b) e) -> s -> Array a -> Int -> Int -> MutableArray b ->
+  Result (s, Array b) (Array b, e) with { Mut }
+fn mapAccumResultChunk f state chunk i n out =
+  if i < 0 || i >= n || i >= @array.len chunk then Ok (state, @mutableArray.toArray out)
+  else
+    match f state (@array.at chunk i) with
+      | Err err -> Err (@mutableArray.toArray out, err)
+      | Ok pair ->
+        let (nextState, mapped) = pair
+        let _ = @mutableArray.push out mapped
+        mapAccumResultChunk f nextState chunk (i + 1) n out
+
+fn mapAccumResultStep : (s -> a -> Result (s, b) e) -> s -> StreamStep a e -> StreamStep b e
+fn mapAccumResultStep f state step =
+  match step with
+    | Done -> Done
+    | Fail e -> Fail e
+    | Emit chunk next ->
+      let n = @array.len chunk
+      if n == 0 then
+        mapAccumResultStep f state (next ())
+      else
+        let res =
+          @mut.withLocalMut (\() -> mapAccumResultChunk f state chunk 0 n (@mutableArray.withCapacity n))
+        match res with
+          | Ok pair ->
+            let (nextState, mapped) = pair
+            Emit mapped (\() -> mapAccumResultStep f nextState (next ()))
+          | Err failPair ->
+            let (prefix, err) = failPair
+            if @array.len prefix > 0 then
+              Emit prefix (\() -> Fail err)
+            else
+              Fail err
+
+pub fn mapAccumResult : s -> (s -> a -> Result (s, b) e) -> Stream a e r -> Stream b e r
+pub fn mapAccumResult init f s =
+  match s with
+    | Stream pull -> Stream (\() -> mapAccumResultStep f init (pull ()))
+
+pub fn unwrap : (Unit -> Stream a e r) -> Stream a e r
+pub fn unwrap make =
+  Stream (\() ->
+    match make () with
+      | Stream pull -> pull ())
+
+-- ---- PullStream Combinators & Queue/Subscription Sources ----
+
+fn concatPullStep : PullStreamStep a e -> (Unit -> PullStreamStep a e with { Async, Clock, Mut }) -> PullStreamStep a e with { Async, Clock, Mut }
+fn concatPullStep step rightPull =
+  match step with
+    | PullDone -> rightPull ()
+    | PullFail e -> PullFail e
+    | PullEmit chunk next ->
+      PullEmit chunk (\() -> concatPullStep (next ()) rightPull)
+
+pub fn concatPull : PullStream a e -> PullStream a e -> PullStream a e
+pub fn concatPull left right =
+  match left with
+    | PullStream lp ->
+      match right with
+        | PullStream rp -> PullStream (\() -> concatPullStep (lp ()) rp)
+
+fn takeUntilPullStep : (a -> Bool) -> PullStreamStep a e -> PullStreamStep a e with { Async, Clock, Mut }
+fn takeUntilPullStep pred step =
+  match step with
+    | PullDone -> PullDone
+    | PullFail e -> PullFail e
+    | PullEmit chunk next ->
+      let n = @array.len chunk
+      if n == 0 then
+        takeUntilPullStep pred (next ())
+      else
+        let (taken, stopped) =
+          @mut.withLocalMut (\() -> takeUntilChunkLoop pred chunk 0 n (@mutableArray.withCapacity n))
+        if stopped then
+          PullEmit taken (\() -> PullDone)
+        else
+          PullEmit taken (\() -> takeUntilPullStep pred (next ()))
+
+pub fn takeUntilPull : (a -> Bool) -> PullStream a e -> PullStream a e
+pub fn takeUntilPull pred s =
+  match s with
+    | PullStream pull -> PullStream (\() -> takeUntilPullStep pred (pull ()))
+
+fn mapPullStep : (a -> b) -> PullStreamStep a e -> PullStreamStep b e with { Async, Clock, Mut }
+fn mapPullStep f step =
+  match step with
+    | PullDone -> PullDone
+    | PullFail e -> PullFail e
+    | PullEmit chunk next ->
+      PullEmit (@array.map f chunk) (\() -> mapPullStep f (next ()))
+
+pub fn mapPull : (a -> b) -> PullStream a e -> PullStream b e
+pub fn mapPull f s =
+  match s with
+    | PullStream pull -> PullStream (\() -> mapPullStep f (pull ()))
+
+fn filterPullStep : (a -> Bool) -> PullStreamStep a e -> PullStreamStep a e with { Async, Clock, Mut }
+fn filterPullStep pred step =
+  match step with
+    | PullDone -> PullDone
+    | PullFail e -> PullFail e
+    | PullEmit chunk next ->
+      let kept = @array.filter pred chunk
+      if @array.len kept == 0 then
+        filterPullStep pred (next ())
+      else
+        PullEmit kept (\() -> filterPullStep pred (next ()))
+
+pub fn filterPull : (a -> Bool) -> PullStream a e -> PullStream a e
+pub fn filterPull pred s =
+  match s with
+    | PullStream pull -> PullStream (\() -> filterPullStep pred (pull ()))
+
+fn mapAccumPullStep : (s -> a -> (s, b)) -> s -> PullStreamStep a e -> PullStreamStep b e with { Async, Clock, Mut }
+fn mapAccumPullStep f state step =
+  match step with
+    | PullDone -> PullDone
+    | PullFail e -> PullFail e
+    | PullEmit chunk next ->
+      let n = @array.len chunk
+      if n == 0 then
+        mapAccumPullStep f state (next ())
+      else
+        let (nextState, mapped) =
+          @mut.withLocalMut (\() -> mapAccumChunk f state chunk 0 n (@mutableArray.withCapacity n))
+        PullEmit mapped (\() -> mapAccumPullStep f nextState (next ()))
+
+pub fn mapAccumPull : s -> (s -> a -> (s, b)) -> PullStream a e -> PullStream b e
+pub fn mapAccumPull init f s =
+  match s with
+    | PullStream pull -> PullStream (\() -> mapAccumPullStep f init (pull ()))
+
+fn mapAccumPullResultStep : (s -> a -> Result (s, b) e) -> s -> PullStreamStep a e -> PullStreamStep b e with { Async, Clock, Mut }
+fn mapAccumPullResultStep f state step =
+  match step with
+    | PullDone -> PullDone
+    | PullFail e -> PullFail e
+    | PullEmit chunk next ->
+      let n = @array.len chunk
+      if n == 0 then
+        mapAccumPullResultStep f state (next ())
+      else
+        let res =
+          @mut.withLocalMut (\() -> mapAccumResultChunk f state chunk 0 n (@mutableArray.withCapacity n))
+        match res with
+          | Ok pair ->
+            let (nextState, mapped) = pair
+            PullEmit mapped (\() -> mapAccumPullResultStep f nextState (next ()))
+          | Err failPair ->
+            let (prefix, err) = failPair
+            if @array.len prefix > 0 then
+              PullEmit prefix (\() -> PullFail err)
+            else
+              PullFail err
+
+pub fn mapAccumPullResult : s -> (s -> a -> Result (s, b) e) -> PullStream a e -> PullStream b e
+pub fn mapAccumPullResult init f s =
+  match s with
+    | PullStream pull -> PullStream (\() -> mapAccumPullResultStep f init (pull ()))
+
+pub fn unwrapPull : (Unit -> PullStream a e with { Async, Clock, Mut }) -> PullStream a e
+pub fn unwrapPull make =
+  PullStream (\() ->
+    match make () with
+      | PullStream pull -> pull ())
+
+pub fn unwrapResultPull : (Unit -> Result (PullStream a e) e with { Async, Clock, Mut }) -> PullStream a e
+pub fn unwrapResultPull make =
+  PullStream (\() ->
+    match make () with
+      | Err e -> PullFail e
+      | Ok inner ->
+        match inner with
+          | PullStream pull -> pull ())
+
+fn runFoldPullStep : (b -> a -> b) -> b -> PullStreamStep a e -> Result b e with { Async, Clock, Mut }
+fn runFoldPullStep f acc step =
+  match step with
+    | PullDone -> Ok acc
+    | PullFail e -> Err e
+    | PullEmit chunk next ->
+      runFoldPullStep f (foldChunk f acc chunk 0 (@array.len chunk)) (next ())
+
+pub fn runFoldPull : (b -> a -> b) -> b -> PullStream a e -> Result b e with { Async, Clock, Mut }
+pub fn runFoldPull f init s =
+  match s with
+    | PullStream pull -> runFoldPullStep f init (pull ())
+
+fn fromQueueLoop : @pubsub.StrategyQueue a -> PullStreamStep a e with { Async, Clock, Mut }
+fn fromQueueLoop q =
+  match @pubsub.queueTakeOption q with
+    | None -> PullDone
+    | Some item -> PullEmit ([item]) (\() -> fromQueueLoop q)
+
+pub fn fromQueue : @pubsub.StrategyQueue a -> PullStream a e
+pub fn fromQueue q =
+  PullStream (\() -> fromQueueLoop q)
+
+fn fromBuiltinQueueLoop : Queue a -> PullStreamStep a e with { Async, Clock, Mut }
+fn fromBuiltinQueueLoop q =
+  let item = @queue.take q
+  PullEmit ([item]) (\() -> fromBuiltinQueueLoop q)
+
+pub fn fromBuiltinQueue : Queue a -> PullStream a e
+pub fn fromBuiltinQueue q =
+  PullStream (\() -> fromBuiltinQueueLoop q)
+
+fn fromSubscriptionLoop : @pubsub.Subscription a -> PullStreamStep a e with { Async, Clock, Mut }
+fn fromSubscriptionLoop sub =
+  match @pubsub.takeOption sub with
+    | None -> PullDone
+    | Some item -> PullEmit ([item]) (\() -> fromSubscriptionLoop sub)
+
+pub fn fromSubscription : @pubsub.Subscription a -> PullStream a e
+pub fn fromSubscription sub =
+  PullStream (\() -> fromSubscriptionLoop sub)
+
+type SwitchRace a b =
+  | SwNext a
+  | SwEmit b
+
+fn switchMapRun : @pubsub.StrategyQueue a -> (a -> b with { Async, Clock, Mut }) -> a -> PullStreamStep b e with { Async, Clock, Mut }
+fn switchMapRun q f cur =
+  let closedDuringWork = @ref.new 0
+  let outcome =
+    @fiber.race
+      (\() ->
+        match @pubsub.queueTakeOption q with
+          | Some next -> SwNext next
+          | None ->
+            let _ = @ref.set closedDuringWork 1
+            let never : Deferred (SwitchRace a b) = @deferred.make ()
+            @deferred.await never)
+      (\() -> SwEmit (f cur))
+  match outcome with
+    | SwNext next -> switchMapRun q f next
+    | SwEmit val ->
+      if @ref.get closedDuringWork != 0 then
+        PullEmit ([val]) (\() -> PullDone)
+      else
+        PullEmit ([val]) (\() -> switchMapStart q f)
+
+fn switchMapStart : @pubsub.StrategyQueue a -> (a -> b with { Async, Clock, Mut }) -> PullStreamStep b e with { Async, Clock, Mut }
+fn switchMapStart q f =
+  match @pubsub.queueTakeOption q with
+    | None -> PullDone
+    | Some cur -> switchMapRun q f cur
+
+-- Cancellation-aware latest-wins stream over a bounded StrategyQueue.
+-- When a newer item arrives while f is executing, the in-flight work is interrupted cleanly.
+pub fn switchMap : @pubsub.StrategyQueue a -> (a -> b with { Async, Clock, Mut }) -> PullStream b e
+pub fn switchMap q f =
+  PullStream (\() -> switchMapStart q f)
