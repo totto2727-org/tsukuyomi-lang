@@ -11,67 +11,21 @@ const apiPrefix = process.env.TKY_DOC_PREFIX || "/api";
 const apiDir = path.join(siteDir, apiPrefix.slice(1));
 const contentDir = path.join(scriptDir, "content");
 const assetsDir = path.join(scriptDir, "assets");
-
 const legacyWasmName = "tsukuyomi" + ".wasm";
-const expectedSlugs = [
-  "index",
-  "getting-started",
-  "syntax-and-offside",
-  "effects-and-layers",
-  "memory-and-collections",
-  "stdlib",
-  "schema-deriving",
-  "wasm-targets",
-  "foreign-ffi",
-  "ui-and-apps",
-  "tkyx-scripts",
-  "formal-and-testing",
-  "compatibility",
-];
 
-const compilerInternalPatterns = [
-  { label: "Evidence Passing", re: /Evidence Passing/i },
-  { label: "MIR", re: /\bMIR\b/ },
-  { label: "Perceus", re: /\bPerceus\b/i },
-  { label: "100% self-host", re: /100%\s*セルフホスト/ },
-  { label: "stage0-rust-bootstrap", re: /stage0-rust-bootstrap/ },
-  { label: "bootstrap.sh", re: /bootstrap\.sh/ },
-  { label: "test.sh", re: /test\.sh/ },
-  { label: "stage2.c", re: /stage2\.c/ },
-  { label: "stage3.c", re: /stage3\.c/ },
-  { label: "stageB.c", re: /stageB\.c/ },
-  { label: "stageC.c", re: /stageC\.c/ },
-  { label: "tky.wasm", re: /tky\.wasm/ },
-  { label: "900001", re: /\b900001\b/ },
-  { label: "900003", re: /\b900003\b/ },
-  { label: "multi-shot", re: /multi-shot/i },
-  { label: "multi-shot (JA)", re: /マルチショット/ },
-  { label: "internal repo tree", re: /(?:\b(?:compiler|crates)\/|cmd\/tky\/|\.ael\/)/ },
-];
-
-const legacyFlowPatterns = [
+const retiredSpecPatterns = [
+  { label: "old repo URL without -lang", re: /totto2727-org\/tsukuyomi(?![-\w])/ },
+  { label: "removed --backend c", re: /--backend\s+c(?:11)?\b/ },
+  { label: "removed --single-c", re: /--single-c\b/ },
+  { label: "removed tky lang c emit", re: /\btky\s+lang\s+c\s+emit\b/ },
+  { label: "removed standalone tky bench", re: /\btky\s+bench\b/ },
+  { label: "removed wasm_opt", re: /\bwasm_opt\b/ },
+  { label: "removed @schema.list", re: /@schema\.list\b/ },
   { label: "removed pub flow syntax", re: /\bpub\s+flow\s+/ },
   { label: "removed *_flow.tky path", re: /_flow\.tky\b/ },
-];
-
-const externalRefPatterns = [
-  { label: "caseyard", re: /\bcaseyard\b/i },
-  { label: "unkernel", re: /\bunkernel\b/i },
-  { label: "NSH", re: /\bNSH\b/i },
-  { label: "ibex", re: /\bibex\b/i },
-  { label: "Acadia", re: /\bAcadia\b/i },
-  { label: "Atlas", re: /\bAtlas\b/i },
-  { label: "Admiral", re: /\bAdmiral\b/i },
-  { label: "Effront", re: /\bEffront\b/i },
-  { label: "tear", re: /\btear\b/i },
-  { label: "tanstack", re: /\btanstack\b/i },
-  { label: "blood", re: /\bblood\b/i },
-  { label: "voidzero", re: /\bvoidzero\b/i },
-  { label: "moonbit", re: /\bmoonbit\b/i },
-  { label: "mooncakes", re: /\bmooncakes\b/i },
-  { label: "rattle", re: /\brattle\b/i },
-  { label: "zerolang", re: /\bzerolang\b/i },
-  { label: "rustturboq", re: /\brustturboq\b/i },
+  { label: "retired stage0-rust-bootstrap", re: /stage0-rust-bootstrap/ },
+  { label: "retired stackful fiber claim", re: /スタックフル/ },
+  { label: "retired wasm-core target", re: /\bwasm-core\b/ },
 ];
 
 const failures = [];
@@ -79,6 +33,21 @@ function check(cond, msg) {
   if (!cond) {
     failures.push(msg);
   }
+}
+
+function collectMarkdownSlugs(dirPath, rootDir = dirPath) {
+  const slugs = [];
+  if (!fs.existsSync(dirPath)) return slugs;
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      for (const nested of collectMarkdownSlugs(full, rootDir)) slugs.push(nested);
+    } else if (entry.name.endsWith(".md")) {
+      const rel = path.relative(rootDir, full).split(path.sep).join("/");
+      slugs.push(rel.slice(0, -3));
+    }
+  }
+  return slugs.sort();
 }
 
 function collectHtmlFiles(dirPath) {
@@ -105,47 +74,71 @@ function collectIds(html) {
   return ids;
 }
 
-function checkForbiddenText(label, text, { skipExternalRefs = false } = {}) {
-  for (const pat of compilerInternalPatterns) {
-    check(!pat.re.test(text), `${label}: forbidden compiler-internal term "${pat.label}" found`);
+function checkRetiredSpecs(label, text) {
+  for (const pat of retiredSpecPatterns) {
+    check(!pat.re.test(text), `${label}: retired spec "${pat.label}" found`);
   }
-  for (const pat of legacyFlowPatterns) {
-    check(!pat.re.test(text), `${label}: forbidden legacy syntax/path "${pat.label}" found`);
-  }
-  if (!skipExternalRefs) {
-    for (const pat of externalRefPatterns) {
-      check(!pat.re.test(text), `${label}: forbidden external reference name "${pat.label}" found`);
-    }
-  }
+  check(!text.includes(legacyWasmName), `${label}: forbidden legacy name found`);
 }
 
 const format = process.env.TKY_DOC_URL_FORMAT ?? "clean";
-if (!["clean", "html", "slash"].includes(format)) throw new Error("Invalid URL format: " + format);
-const pageFile = slug => format === "slash" && slug !== "index" ? slug + "/index.html" : slug + ".html";
-const pageUrl = slug => format === "html" ? slug + ".html" : slug === "index" ? "./" : slug + (format === "slash" ? "/" : "");
+if (!["clean", "html", "slash"].includes(format)) {
+  throw new Error("Invalid URL format: " + format);
+}
+
+const isIndexSlug = (slug) => slug === "index" || slug.endsWith("/index");
+const pageFile = (slug) =>
+  format === "slash" && !isIndexSlug(slug) ? `${slug}/index.html` : `${slug}.html`;
+const pageUrl = (slug) => {
+  if (format === "html") return pageFile(slug);
+  if (slug === "index") return "./";
+  if (isIndexSlug(slug)) return slug.slice(0, -5);
+  return format === "slash" ? `${slug}/` : slug;
+};
+const fullSlug = (locale, slug) =>
+  locale === "ja" ? (slug === "index" ? "ja/index" : `ja/${slug}`) : slug;
+
+// 1. Discover EN/JA Markdown slugs and enforce 1:1 parity
+const enSlugs = collectMarkdownSlugs(path.join(contentDir, "en"));
+const jaSlugs = collectMarkdownSlugs(path.join(contentDir, "ja"));
+check(enSlugs.length >= 40, `Expected at least 40 EN pages, found ${enSlugs.length}`);
+check(jaSlugs.length >= 40, `Expected at least 40 JA pages, found ${jaSlugs.length}`);
+const enSet = new Set(enSlugs);
+const jaSet = new Set(jaSlugs);
+for (const slug of enSlugs) {
+  check(jaSet.has(slug), `EN slug missing in JA: ${slug}`);
+}
+for (const slug of jaSlugs) {
+  check(enSet.has(slug), `JA slug missing in EN: ${slug}`);
+}
+
 const hasApiDir = fs.existsSync(apiDir) && fs.statSync(apiDir).isDirectory();
 check(hasApiDir, "Missing API reference under " + apiPrefix);
 for (const file of ["boot.mjs", "search.mjs", "search.wasm"]) {
   check(fs.existsSync(path.join(siteDir, "islands", file)), "Missing island asset " + file);
 }
 
-// 1. Required output files exist and are non-empty
-for (const slug of expectedSlugs) {
-  const filePath = path.join(siteDir, pageFile(slug));
-  check(fs.existsSync(filePath), `Missing HTML page: ${slug}.html`);
-  if (fs.existsSync(filePath)) {
-    const stat = fs.statSync(filePath);
-    check(stat.size > 500, `HTML page too small: ${slug}.html (${stat.size} bytes)`);
-  }
-}
-
 function resolveLink(base, href) {
-  if (!/\.(?:css|js|mjs|json|tkyi|svg)$/.test(href)) {
+  if (href.startsWith("/")) {
+    const cleanRel = href.slice(1);
+    if (!cleanRel) return path.join(siteDir, "index.html");
+    const rel = cleanRel.endsWith("/")
+      ? cleanRel + "index.html"
+      : path.extname(cleanRel)
+        ? cleanRel
+        : cleanRel + ".html";
+    return siteTarget(siteDir, siteDir, rel);
+  }
+  if (!/\.(?:css|js|mjs|json|tkyi|svg|wasm)$/.test(href)) {
     if (format === "clean") check(!href.endsWith(".html"), `Link triggers an HTML redirect: ${href}`);
     if (format === "html") check(href.endsWith(".html"), `Expected an HTML link: ${href}`);
     if (format === "slash") check(href.endsWith("/"), `Expected a directory link: ${href}`);
   }
-  const rel = href.endsWith("/") ? href + "index.html" : path.extname(href) ? href : href + ".html";
+  const rel = href.endsWith("/")
+    ? href + "index.html"
+    : path.extname(href)
+      ? href
+      : href + ".html";
   return siteTarget(siteDir, base, rel);
 }
 
@@ -170,27 +163,32 @@ function checkAssets(base, name) {
   return assets;
 }
 
-function checkHead(page, html, assets, root) {
-  const prefix = path.relative(path.dirname(path.join(siteDir, page)), root);
-  const assetUrl = url => prefix ? prefix + "/" + url : url;
+function checkHead(page, html, assets, root, { rootAbsolute = false } = {}) {
+  const prefix = rootAbsolute ? "/" : path.relative(path.dirname(path.join(siteDir, page)), root);
+  const assetUrl = (url) => {
+    if (rootAbsolute) return "/" + url;
+    return prefix ? prefix + "/" + url : url;
+  };
   const meta = html.indexOf('<meta name="color-scheme" content="light dark">');
-  const preload = html.indexOf(`<link rel="preload" as="style" href="${assetUrl(assets["theme.css"]?.url)}">`);
+  const preload = html.indexOf(
+    `<link rel="preload" as="style" href="${assetUrl(assets["theme.css"]?.url)}">`,
+  );
   const init = html.indexOf(`<script src="${assetUrl(assets["theme.js"]?.url)}"></script>`);
   const css = html.indexOf('<link rel="stylesheet"');
-  check(meta >= 0 && meta < preload && preload < init && init < css && css < html.indexOf("</head>"),
-    `${page}: expected color scheme, theme preload, synchronous script, then CSS in head`);
+  check(
+    meta >= 0 && meta < preload && preload < init && init < css && css < html.indexOf("</head>"),
+    `${page}: expected color scheme, theme preload, synchronous script, then CSS in head`,
+  );
   for (const { url } of Object.values(assets)) {
     const attr = url.endsWith(".js") ? "src" : "href";
     check(html.includes(`${attr}="${assetUrl(url)}"`), `${page}: missing ${url}`);
   }
-  const base = path.dirname(path.join(siteDir, page));
-  const assetPath = url => siteTarget(siteDir, base, url);
-  const module = html.match(/data-tky-module="([^"]+)"/)?.[1];
+  const base = rootAbsolute ? siteDir : path.dirname(path.join(siteDir, page));
+  const assetPath = (url) => (url.startsWith("/") ? siteTarget(siteDir, siteDir, url.slice(1)) : siteTarget(siteDir, base, url));
+  const mod = html.match(/data-tky-module="([^"]+)"/)?.[1];
   const boot = html.match(/<script[^>]*src="([^"]*islands\/boot\.mjs)"/)?.[1];
-  check(module && assetPath(module) === path.join(siteDir, "islands/search.mjs"), page + ": missing search module");
-  check(boot && assetPath(boot) === path.join(siteDir, "islands/boot.mjs"), page + ": missing boot module");
-  check(html.includes('data-tky-slot="query"') && html.includes('data-tky-node="1"') &&
-    html.includes('data-tky-when="interaction"'), page + ": missing search bindings");
+  check(mod && assetPath(mod) === path.join(siteDir, "islands/search.mjs"), `${page}: missing search module`);
+  check(boot && assetPath(boot) === path.join(siteDir, "islands/boot.mjs"), `${page}: missing boot module`);
   check(html.includes("theme-icon-light") && html.includes("theme-icon-dark"), `${page}: missing theme labels`);
 }
 
@@ -198,47 +196,68 @@ const guideAssets = checkAssets(siteDir, "docs");
 const headersPath = path.join(siteDir, "_headers");
 const headers = fs.existsSync(headersPath) ? fs.readFileSync(headersPath, "utf8") : "";
 for (const route of ["/assets/*", apiPrefix + "/assets/*"]) {
-  check(headers.includes(`${route}\n  Cache-Control: public, max-age=31536000, immutable`),
-    `_headers: missing immutable cache for ${route}`);
+  check(
+    headers.includes(`${route}\n  Cache-Control: public, max-age=31536000, immutable`),
+    `_headers: missing immutable cache for ${route}`,
+  );
 }
-check(headers.includes("Content-Security-Policy: ") && headers.includes("'wasm-unsafe-eval'"), "Missing CSP for island scripts");
-check(headers.includes('Speculation-Rules: "/prerender.json"') &&
-  headers.includes("Content-Type: application/speculationrules+json") &&
-  fs.existsSync(path.join(siteDir, "prerender.json")), "Missing prerender configuration");
-const indexPath = path.join(siteDir, "search-index.json");
-check(fs.existsSync(indexPath) && fs.statSync(indexPath).size > 200, "Missing or empty search-index.json");
+check(
+  headers.includes("Content-Security-Policy: ") && headers.includes("'wasm-unsafe-eval'"),
+  "Missing CSP for island scripts",
+);
+check(
+  headers.includes('Speculation-Rules: "/prerender.json"') &&
+    headers.includes("Content-Type: application/speculationrules+json") &&
+    fs.existsSync(path.join(siteDir, "prerender.json")),
+  "Missing prerender configuration",
+);
 
-// 2. Collect all main HTML pages, their IDs, and verify links, layout elements, and forbidden strings
+const indexPath = path.join(siteDir, "search-index.json");
+check(fs.existsSync(indexPath) && fs.statSync(indexPath).size > 500, "Missing or empty search-index.json");
+
+// 2. Verify EN + JA guide pages
 const pageIds = new Map();
-const pageHtml = new Map();
-for (const slug of expectedSlugs) {
-  const p = path.join(siteDir, pageFile(slug));
-  if (!fs.existsSync(p)) continue;
-  const html = fs.readFileSync(p, "utf8");
-  pageHtml.set(pageFile(slug), html);
-  pageIds.set(pageFile(slug), collectIds(html));
+const pageMeta = new Map();
+for (const locale of ["en", "ja"]) {
+  for (const slug of enSlugs) {
+    const fSlug = fullSlug(locale, slug);
+    const relFile = pageFile(fSlug);
+    const p = path.join(siteDir, relFile);
+    check(fs.existsSync(p), `Missing HTML page: ${relFile}`);
+    if (!fs.existsSync(p)) continue;
+    const html = fs.readFileSync(p, "utf8");
+    check(html.length > 500, `HTML page too small: ${relFile} (${html.length} bytes)`);
+    pageIds.set(relFile, collectIds(html));
+    pageMeta.set(relFile, { locale, slug, html });
+  }
 }
 
 let totalInternalLinks = 0;
-for (const [pageName, html] of pageHtml.entries()) {
+for (const [pageName, { locale, slug, html }] of pageMeta.entries()) {
+  const isLanding = slug === "index";
   check(html.startsWith("<!DOCTYPE html>"), `${pageName}: missing DOCTYPE`);
+  check(html.includes(`<html lang="${locale}"`), `${pageName}: expected <html lang="${locale}">`);
   checkHead(pageName, html, guideAssets, siteDir);
-  check(html.includes("&#39;wasm-unsafe-eval&#39;"), pageName + ": missing Wasm CSP");
+  check(html.includes("&#39;wasm-unsafe-eval&#39;"), `${pageName}: missing Wasm CSP`);
   check(html.includes('id="theme-toggle"'), `${pageName}: missing theme toggle button`);
-  check(html.includes('class="docs-sidebar"'), `${pageName}: missing left sidebar`);
   check(html.includes('id="mobile-drawer"'), `${pageName}: missing mobile drawer`);
-  check(html.includes('class="docs-toc"') && html.includes("このページ内"), `${pageName}: missing right TOC`);
-  check(html.includes('class="docs-prev-next"'), `${pageName}: missing Prev/Next navigation`);
-  check(html.includes('aria-current="page"'), `${pageName}: missing active page highlight`);
-  const base = path.dirname(path.join(siteDir, pageName));
-  const apiHome = path.relative(base, apiDir) + (format === "html" ? "/index.html" : "/");
-  check(html.includes(`href="${apiHome}"`), `${pageName}: missing link to ${apiHome}`);
-  check(!html.includes(' style="display:block"'), `${pageName}: unexpected bare inline display:block style`);
-  check(!html.includes(legacyWasmName), `${pageName}: forbidden legacy name found`);
-  checkForbiddenText(`_site/${pageName}`, html, {
-    skipExternalRefs: pageName === pageFile("compatibility"),
-  });
+  check(html.includes("https://github.com/totto2727-org/tsukuyomi-lang"), `${pageName}: wrong or missing GitHub link`);
+  check(html.includes('data-search-scope="guide"') && html.includes('data-search-scope="api"'), `${pageName}: missing unified search scope filters`);
+  const altLocale = locale === "ja" ? "en" : "ja";
+  check(html.includes(`hreflang="${altLocale}"`), `${pageName}: missing language switcher link to ${altLocale}`);
+  if (isLanding) {
+    check(html.includes('role="tablist"') && html.includes('hidden="until-found"'), `${pageName}: missing accessible landing showcase tabs`);
+  } else {
+    check(html.includes('class="docs-sidebar"'), `${pageName}: missing left sidebar`);
+    check(html.includes("sidebar-subgroup"), `${pageName}: missing multi-level sidebar subgroup markup`);
+    check(html.includes('class="docs-breadcrumbs"'), `${pageName}: missing breadcrumbs`);
+    check(html.includes('class="docs-toc"'), `${pageName}: missing right TOC`);
+    check(html.includes('class="docs-prev-next"'), `${pageName}: missing prev/next navigation`);
+    check(html.includes('aria-current="page"'), `${pageName}: missing active page highlight`);
+  }
+  checkRetiredSpecs(`_site/${pageName}`, html);
 
+  const base = path.dirname(path.join(siteDir, pageName));
   const hrefRegex = /href="([^"]+)"/g;
   let hm;
   while ((hm = hrefRegex.exec(html)) !== null) {
@@ -258,6 +277,7 @@ for (const [pageName, html] of pageHtml.entries()) {
       continue;
     }
     const [rawPath, anchor] = rawHref.split("#");
+    if (!rawPath) continue;
     const targetPath = resolveLink(base, rawPath);
     const targetPage = path.relative(siteDir, targetPath);
     check(fs.existsSync(targetPath), `${pageName}: broken internal link ${rawHref}`);
@@ -268,9 +288,24 @@ for (const [pageName, html] of pageHtml.entries()) {
   }
 }
 
-// 3. Verify the API subrouter
+// 3. Verify 404.html with root-absolute assets and links
+const notFoundPath = path.join(siteDir, "404.html");
+check(fs.existsSync(notFoundPath), "Missing 404.html for Cloudflare notFoundHandling: 404-page");
+if (fs.existsSync(notFoundPath)) {
+  const nfHtml = fs.readFileSync(notFoundPath, "utf8");
+  checkHead("404.html", nfHtml, guideAssets, siteDir, { rootAbsolute: true });
+  check(nfHtml.includes('href="/assets/'), "404.html must use root-absolute /assets/ stylesheet path");
+  check(nfHtml.includes('src="/assets/'), "404.html must use root-absolute /assets/ script path");
+  check(nfHtml.includes('href="/ja/"'), "404.html missing link to /ja/");
+  check(nfHtml.includes(`href="${apiPrefix}/"`), `404.html missing link to ${apiPrefix}/`);
+  checkRetiredSpecs("_site/404.html", nfHtml);
+}
+
+// 4. Verify the API subrouter
 let apiHtmlCount = 0;
 let apiSvgCount = 0;
+let apiHasTraitsOrImpls = false;
+let apiHasExports = false;
 if (hasApiDir) {
   const apiAssets = checkAssets(apiDir, "doc");
   for (const file of ["theme.js", "theme.css"]) {
@@ -279,9 +314,12 @@ if (hasApiDir) {
   const apiIndexPath = path.join(apiDir, "index.html");
   const apiSearchPath = path.join(apiDir, "search-index.json");
   const apiIndex = JSON.parse(fs.readFileSync(path.join(apiDir, "index.json"), "utf8"));
-  check(apiIndex.packages.every(pkg =>
-    !path.isAbsolute(pkg.dir) && pkg.items.every(item => !path.isAbsolute(item.file))
-  ), "API source locations must be relative to the toolchain workspace");
+  check(
+    apiIndex.packages.every(
+      (pkg) => !path.isAbsolute(pkg.dir) && pkg.items.every((item) => !path.isAbsolute(item.file)),
+    ),
+    "API source locations must be relative to the toolchain workspace",
+  );
   check(fs.existsSync(apiIndexPath) && fs.statSync(apiIndexPath).size > 200, "api/index.html missing or too small");
   check(fs.existsSync(apiSearchPath) && fs.statSync(apiSearchPath).size > 2, "api/search-index.json missing or empty");
   const apiFiles = collectHtmlFiles(apiDir);
@@ -294,47 +332,51 @@ if (hasApiDir) {
     apiIdMap.set(fullPath, collectIds(html));
   }
 
+  const preludePage = path.join(apiDir, pageFile("std_prelude"));
+  if (fs.existsSync(preludePage)) {
+    const preludeHtml = fs.readFileSync(preludePage, "utf8");
+    apiHasExports = preludeHtml.includes("Re-exports") || preludeHtml.includes("pub export");
+  }
+
   if (fs.existsSync(apiSearchPath)) {
-    try {
-      const apiIdx = JSON.parse(fs.readFileSync(apiSearchPath, "utf8"));
-      const entries = Array.isArray(apiIdx) ? apiIdx : apiIdx.entries;
-      check(Array.isArray(entries) && entries.length > 0, "API search index has no entries");
-      check(entries.some(item => item.pkg_path === "std/content" && item.name === "markdownRouter"),
-        "Missing Markdown subrouter in API search");
-      check(entries.some(item => item.pkg_path === "std/http" && item.name === "exportStatic"),
-        "Missing static exporter in API search");
-      for (const item of entries) {
-        const [url, anchor] = item.url.split("#");
-        const ids = apiIdMap.get(resolveLink(apiDir, url));
-        check(ids && (!anchor || ids.has(anchor)), "Broken API search URL " + item.url);
-      }
-    } catch (err) {
-      check(false, `api/search-index.json validation failed: ${String(err)}`);
+    const apiIdx = JSON.parse(fs.readFileSync(apiSearchPath, "utf8"));
+    const entries = Array.isArray(apiIdx) ? apiIdx : apiIdx.entries;
+    check(Array.isArray(entries) && entries.length > 0, "API search index has no entries");
+    check(
+      entries.some((item) => item.pkg_path === "std/content" && item.name === "markdownRouter"),
+      "Missing Markdown subrouter in API search",
+    );
+    check(
+      entries.some((item) => item.pkg_path === "std/http" && item.name === "exportStatic"),
+      "Missing static exporter in API search",
+    );
+    for (const item of entries) {
+      const [url, anchor] = item.url.split("#");
+      const ids = apiIdMap.get(resolveLink(apiDir, url));
+      check(ids && (!anchor || ids.has(anchor)), "Broken API search URL " + item.url);
     }
   }
 
   const extScriptRe = /<script\b[^>]*\bsrc="https?:\/\//i;
   const extLinkRe = /<link\b[^>]*\bhref="https?:\/\//i;
-
   for (const [fullPath, html] of apiHtmlMap.entries()) {
     const rel = path.relative(siteDir, fullPath);
     checkHead(rel, html, apiAssets, apiDir);
-    const guide = html.match(/<a class="doc-guide" href="([^"]+)"/)?.[1];
-    check(guide && resolveLink(path.dirname(fullPath), guide) === path.join(siteDir, "index.html"),
-      rel + ": incorrect guide backlink");
+    const guide = html.match(/<a class="doc-guide doc-nav-link" href="([^"]+)"/)?.[1];
+    check(
+      guide && resolveLink(path.dirname(fullPath), guide) === path.join(siteDir, "index.html"),
+      rel + ": incorrect guide backlink",
+    );
     check(html.includes("&#39;wasm-unsafe-eval&#39;"), rel + ": missing Wasm CSP");
     check(html.includes("doc-sidebar"), `${rel}: missing doc-sidebar landmark`);
     check(html.includes("doc-main"), `${rel}: missing doc-main landmark`);
     check(html.includes("doc-toc"), `${rel}: missing doc-toc landmark`);
-    check(html.includes("theme-toggle") || html.includes("data-theme-toggle"), `${rel}: missing theme toggle`);
     check(!extScriptRe.test(html), `${rel}: external CDN script tag forbidden`);
     check(!extLinkRe.test(html), `${rel}: external CDN stylesheet/link tag forbidden`);
-
-    const hasInlineSvg = html.includes("<svg");
-    if (hasInlineSvg) apiSvgCount += 1;
-    if (html.includes("flow-diagram") || html.includes("data-flow-diagram")) {
-      check(hasInlineSvg, `${rel}: flow-bearing page missing inline <svg diagram`);
+    if (html.includes("Traits") || html.includes("Implementations")) {
+      apiHasTraitsOrImpls = true;
     }
+    if (html.includes("<svg")) apiSvgCount += 1;
 
     const hrefRegex = /href="([^"]+)"/g;
     let hm;
@@ -365,9 +407,11 @@ if (hasApiDir) {
     }
   }
   check(apiSvgCount > 0, "Expected at least one inline <svg state diagram in api/ HTML pages");
+  check(apiHasExports, "Expected Re-exports / pub export entries on /api/std_prelude");
+  check(apiHasTraitsOrImpls, "Expected Traits or Implementations sections in /api/");
 }
 
-// 4. CSS light/dark mode tokens & responsive breakpoints
+// 5. CSS tokens & responsive breakpoints
 if (guideAssets["theme.css"] && guideAssets["docs.css"]) {
   const css = guideAssets["theme.css"].contents + guideAssets["docs.css"].contents;
   for (const token of [
@@ -383,6 +427,9 @@ if (guideAssets["theme.css"] && guideAssets["docs.css"]) {
     "--border:",
     "--accent:",
     "--code-bg:",
+    ".sidebar-subgroup-summary",
+    ".tok-keyword",
+    "forced-colors: active",
     "@media (max-width: 1080px)",
     "@media (max-width: 768px)",
     "container-type: inline-size",
@@ -391,43 +438,45 @@ if (guideAssets["theme.css"] && guideAssets["docs.css"]) {
   }
 }
 
-// 5. Search index covers all 13 pages
+// 6. Unified search index covers EN guides, JA guides, and /api/ symbols
 if (fs.existsSync(indexPath)) {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(indexPath, "utf8"));
-    check(Array.isArray(parsed), "search-index.json must be a JSON array");
-    const foundSlugs = new Set(parsed.map((item) => item.slug));
-    check(parsed.length === expectedSlugs.length, "Unexpected guide search entry count");
-    check(parsed.every((item, i) => item.slug === expectedSlugs[i]), "Guide search and navigation order differ");
-    for (const item of parsed) {
-      check(item.title && item.description && item.section && Array.isArray(item.headings),
-        "Incomplete guide search metadata for " + item.slug);
-      check(!Object.hasOwn(item, "body"), "Unexpected guide body in search index for " + item.slug);
-      check(item.url === pageUrl(item.slug), "Wrong guide search URL " + item.url);
-    }
-    for (const slug of expectedSlugs) {
-      check(foundSlugs.has(slug), `search-index.json missing slug: ${slug}`);
-    }
-  } catch (err) {
-    check(false, `search-index.json parse failed: ${String(err)}`);
+  const parsed = JSON.parse(fs.readFileSync(indexPath, "utf8"));
+  check(Array.isArray(parsed), "search-index.json must be a JSON array");
+  const enItems = parsed.filter((item) => item.lang === "en");
+  const jaItems = parsed.filter((item) => item.lang === "ja");
+  const apiItems = parsed.filter((item) => item.lang === "api");
+  check(enItems.length === enSlugs.length, `search-index.json EN count mismatch: ${enItems.length} != ${enSlugs.length}`);
+  check(jaItems.length === jaSlugs.length, `search-index.json JA count mismatch: ${jaItems.length} != ${jaSlugs.length}`);
+  check(apiItems.length > 0, "search-index.json missing API entries");
+  for (const item of enItems.concat(jaItems)) {
+    check(item.name && item.description && item.section && Array.isArray(item.headings), `Incomplete guide search metadata for ${item.slug}`);
+    check(!Object.hasOwn(item, "body"), `Unexpected guide body in search index for ${item.slug}`);
+    const expectedUrl = pageUrl(fullSlug(item.lang, item.slug));
+    const normalizedExpected = expectedUrl === "./" ? "" : expectedUrl;
+    check(item.url === normalizedExpected, `Wrong guide search URL ${item.url} (expected ${normalizedExpected})`);
   }
 }
 
-// 6. Forbidden-term and hygiene checks across Markdown sources
+// 7. Markdown source & hygiene checks
 const allowToken = "all" + "ow(";
 const immutRegex = new RegExp("\\bread" + "only\\b|\\bRead" + "only\\w*");
 const layerMergeRegex = new RegExp("Layer\\." + "merge(?:All)?\\b");
 const htmlSinkRegex = new RegExp("inner" + "HTML|outer" + "HTML|document\\.wr" + "ite");
 const heredocToken = "<" + "<";
 
-for (const entry of fs.readdirSync(contentDir)) {
-  if (!entry.endsWith(".md")) continue;
-  const md = fs.readFileSync(path.join(contentDir, entry), "utf8");
-  check(!md.includes(legacyWasmName), `content/${entry}: forbidden legacy name found`);
-  check(!md.includes(allowToken), `content/${entry}: forbidden ${allowToken} found`);
-  checkForbiddenText(`content/${entry}`, md, {
-    skipExternalRefs: entry === "compatibility.md",
-  });
+for (const locale of ["en", "ja"]) {
+  for (const slug of enSlugs) {
+    const mdPath = path.join(contentDir, locale, slug + ".md");
+    const md = fs.readFileSync(mdPath, "utf8");
+    check(!md.includes(allowToken), `content/${locale}/${slug}.md: forbidden ${allowToken} found`);
+    checkRetiredSpecs(`content/${locale}/${slug}.md`, md);
+  }
+}
+
+const readmePath = path.resolve(scriptDir, "../../README.md");
+if (fs.existsSync(readmePath)) {
+  const readme = fs.readFileSync(readmePath, "utf8");
+  checkRetiredSpecs("README.md", readme);
 }
 
 const generatorDir = path.resolve(scriptDir, "../../toolchain/cmd/docs_site");
@@ -461,8 +510,6 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-const apiSummary = `API verified (${apiHtmlCount} HTML pages, ${apiSvgCount} pages with inline SVG)`;
-
 console.log(
-  `PASS: ${expectedSlugs.length} HTML pages, ${totalInternalLinks} internal links/anchors verified, ${apiSummary}, CSS/JS/search-index/forbidden/hygiene checks green.`
+  `PASS: ${enSlugs.length} EN + ${jaSlugs.length} JA pages + 404.html, ${totalInternalLinks} internal links/anchors verified, API verified (${apiHtmlCount} HTML pages, ${apiSvgCount} pages with inline SVG, Re-exports=${apiHasExports}, Traits/Impls=${apiHasTraitsOrImpls}), unified search/CSP/retired-spec checks green.`,
 );

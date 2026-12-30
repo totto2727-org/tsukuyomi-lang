@@ -1,221 +1,164 @@
 # Tsukuyomi
 
-Tsukuyomi (`tky`) is a statically typed, self-hosted functional language with typed effects and capabilities (`A ! E with R`), deterministic LIFO `Scope` finalizers, Perceus atomic reference counting, native formal verification (`tky prove`), and M:N parallel fibers.
+Tsukuyomi (`tky`) is a self-hosted functional programming language with typed effects and capabilities (`A ! E with R`), zero `unsafe` blocks, Perceus reference counting, stackless M:N fibers, refinement types with FSL 5 verification, direct LLVM IR 23 compilation, WebAssembly targets, and zero-VDOM multi-target UI.
+
+- **Documentation**: [https://tsukuyomi.totto2727.dev](https://tsukuyomi.totto2727.dev) (English `/` and Japanese `/ja/`)
+- **API Reference**: [https://tsukuyomi.totto2727.dev/api/](https://tsukuyomi.totto2727.dev/api/)
+
+```tky
+pub error BalanceError { reason : String }
+
+pub capability Ledger {
+  record : Int -> Unit ! Never
+}
+
+pub fn charge : Int -> Int -> Int ! [BalanceError] with { Ledger }
+pub fn charge balance amount =
+  if amount > balance then raise (BalanceError { reason = "insufficient" })
+  else
+    let _ = Ledger.record amount
+    balance - amount
+```
 
 ## Usage
 
-Run the language-core and quoting demo to verify closed anonymous records (`{ id = u.id, name = u.name }`), expected-type pure `@quote.Expr` auto-quoting, `comptime` folding, and `@simd` parity:
+Install the core toolchain with Nix Flakes, scaffold a project, and run it:
 
-```bash
-tky run examples/lang_core_quote_demo
+```sh
+nix profile install github:totto2727-org/tsukuyomi-lang#tky
+tky new --app hello_tky
+cd hello_tky
+tky run .
 ```
 
-Expected result:
+Run unified formatting, type checking, effect checking, proof verification, lint, and tests:
 
-```text
-LANG_CORE_QUOTE_DEMO_OK
-```
-
-Run unified formatting, lint, and type verification across a workspace (or pass `--fix` to format files in place):
-
-```bash
+```sh
 tky check .
 tky check --fix .
+tky test .
 ```
 
-Expected result:
+Build optimized artifacts across native LLVM and explicit WebAssembly targets:
 
-```text
-0 errors
+```sh
+tky build --release .
+tky build --target wasm-jspi --emit-js --release .
+tky build --target wasm-cm --emit-wit --release .
 ```
 
-The Nix toolchain includes [FSL 5.5.0](https://gitlab.com/fsl-lang/fsl/-/releases/v5.5.0). For other installations, put `fslc` on `PATH` or set `TKY_FSLC` to the executable path. An explicit `TKY_FSLC` takes precedence. If the compiler is missing, proofs for FSL models and oracle generation fail with `TKY-FSL-002`. A test cache hit needs no compiler.
+Run standalone typed scripts with `tkyx`:
 
-To validate the external target, run `fsl-testgen plugin-check fsl-testgen-target-tky`. The Nix bundle provides both [fsl-testgen 0.2.1](https://github.com/ymm-oss/fsl-testgen/releases/tag/v0.2.1) and the target plugin.
-
-Verify refinement types (`where`), contracts (`requires` / `ensures`), and existing co-located FSL 5 specifications (`*.fsl`). Creating a brand-new `*.fsl` is explicit opt-in via `tky fsl init <dir>` (`--init-fsl` alias). By default `tky prove` (and `tky fsl sync`) updates only packages that already have `*.fsl`, preserving handwritten `action`/`invariant`/`reachable`, then runs `fslc check`/`verify`; `--no-sync` (alias `--check-sync`) is read-only for CI (`TKY-FSL-001` on drift). `tky check` and `tky build` never rewrite `*.fsl` or test files.
-
-```bash
-tky fsl init my_stateful_pkg
-tky prove examples/advanced_demo
-tky fsl sync examples/advanced_demo
-tky prove --no-sync examples/advanced_demo
-```
-
-Use `tky test` for unit tests. Use `tky test --e2e` to run only live scenarios or `tky test --all` to run both sets once. See [test selection and runner auditing](nix/README.md#test-selection).
-
-Sync split `@oracle` conformance suites from `*.fsl` (`*_fsl_oracle_test.tky` overwritten on hash change, `*_fsl_adapter_test.tky` created once with `todo` and never overwritten). Default `tky test` refreshes existing oracle suites via a SHA-256 hash-cached no-op fast path AND synthesizes `where`/`requires`/`ensures` tests inside `_build/cache/synth_constraints/` (boundary-first + deterministic seeded PRNG default `--pbt-runs 32`, excluded from coverage denominator); `--no-sync` (`--check-sync`) fails closed with `TKY-FSL-003` in CI:
-
-```bash
-tky fsl test sync examples/advanced_demo
-tky test --no-sync .
-```
-
-Expected result:
-
-```text
-proved
-```
-
-Generate `@oracle` and constraint-based test skeletons from `.tky` signatures and `fsl-testgen` output:
-
-```bash
-tky test --gen examples/advanced_demo
-```
-
-Use polymorphic pure `todo` / `todo "reason"` placeholders while writing signatures and specs first: dev/check emits `TKY-TODO-001` warning, dev execution traps with `<file>:<line>: <reason>`, and `tky build --release` fails closed with `TKY-TODO-001` across native and Wasm targets.
-
-Recommended 5-step workflow (pure functions without state machines take `1 -> 4 -> 5`):
-
-1. Write `.tky` types, signatures, `where` / `requires` / `ensures`, and `todo` placeholders.
-2. Create a new spec with `tky fsl init` when stateful, and run `tky prove` (or `tky fsl sync`) to refresh existing `TKY-SYNC` blocks (`--no-sync` / `--check-sync` for read-only CI).
-3. Write `action` / `invariant` / `reachable` rules outside `TKY-SYNC` blocks and verify with `fslc check` / `verify`.
-4. Run `tky fsl test sync` for split `@oracle` suites (`*_fsl_oracle_test.tky` overwritten, `*_fsl_adapter_test.tky` write-once `todo`). Pure `where`/`requires`/`ensures` tests synthesize automatically in `_build/cache/synth_constraints/` during `tky test` (`--pbt-runs 32`).
-5. Implement bodies and adapter bridges (removing every `todo`), run `tky check --fix`, `tky prove`, `tky test`, and reach 100% coverage.
-
-Build a WebAssembly module for V8 JSPI environments with an `effect@4.1.5` `.mjs` / `.d.ts` wrapper:
-
-```bash
-tky build --target wasm-jspi --emit-js examples/wasm_jspi_demo
-```
-
-Expected result:
-
-```text
-examples/wasm_jspi_demo/_build/wasm/wasm_jspi_demo.wasm
-examples/wasm_jspi_demo/_build/wasm/wasm_jspi_demo.mjs
-examples/wasm_jspi_demo/_build/wasm/wasm_jspi_demo.d.ts
-```
-
-Run the Wasmtime self-host test from a development checkout.
-
-```bash
-(cd toolchain && tky test --e2e --no-sync cmd/tky_wasm)
-```
-
-Expected result:
-
-```text
-PASS: tky.wasm compiled & executed multi-package project via Wasmtime with guest RC checks
+```sh
+tkyx script.tkyx
 ```
 
 ## Key features
 
-- **Effect, Layer, and Scope model**: Row-polymorphic typed errors and capabilities (`A ! E with R`), `capability`, one-shot and tail-resumptive `handle`, `effect layer`, `scoped layer`, `Layer.provideMerge` pipelines, and uninterruptible LIFO `@scope.acquireRelease` finalizers on an M:N stackful fiber runtime.
-- **Perceus RC/COW and 4+1 PGO**: Atomic Perceus reference counting with `rc == 1` copy-on-write reuse for immutable-default `Array`, `Map`, and `Set` values, paired with worker/wrapper unboxed fast paths, inline safepoint fuel, portable 128-bit `@simd` auto-vectorization, and fail-closed proof-guided MIR optimization. Unproven, aliased, or budget-exceeded sites keep full runtime checks.
-- **Closed anonymous records, `@quote`, and `comptime`**: Structural closed anonymous records (`{ id = u.id, name = u.name }`), expected-type pure `@quote.Expr` auto-quoting with static-skeleton and capture-slot separation, and mandatory `comptime` folding for typed `@sql` queries and VDOM-free Signal `TemplatePlan` views in `@ui`.
-- **Native C11 and two Wasm targets**. Use `wasm-jspi` for synchronous functions and JSPI effects on Node.js 26, or `wasm-cm` for components on upstream Wasmtime. The `web` profile bundles Effect 4.1.5 with Rolldown. The compiler emits Core Wasm internally for check plugins.
-- **Multi-language foreign ABIs**: Supports `foreign c`, `rust`, `ts` (embedded capability-sandboxed TypeScript runtime), `swift`, `kotlin`, and `go` (single unified `c-archive` plus `--emit-go`) with zero-copy `IBSL v1` `Slab` buffers. Optional native bridges link selectively only when imported.
-- **Unified tooling and compatibility**: Ships `tky check [--fix]` (no separate `lint` subcommand), single-file `tkyx` scripts, `tky prove`, `tky platform cf` with local `workerd` planning, declarative `tky db` migrations, `tky ide` / `tky info` / `tky explain` / `tky lsp`, and the [compatibility matrix](docs/COMPATIBILITY.md).
+- **Typed effects, layers, and strict LIFO `Scope`**: Express return types, errors, and capabilities in `A ! [E] with { R }`, wire dependencies via `layer` / `scoped layer` / `Layer.provideMerge`, and handle one-shot effects with `handle`.
+- **Zero `unsafe`, Perceus RC, and COW reuse**: Reference counting with `rc == 1` in-place updates, flat AoS layouts, zero GC pauses, and `@fiber_local` static isolation blocking non-shareable mutable state from crossing fiber boundaries.
+- **Stackless M:N fibers**: Unified `CoroFrame` concurrency across Native LLVM and WebAssembly (`@fiber.zip`, `all`, `race`, `fork`, `join`, `@fiber.blocking`) plus parallel array helpers under `with { Async }`.
+- **Direct LLVM IR 23 and explicit Wasm targets**: Clang-free `hermetic-llvm 23.1.8` ThinLTO native builds, `wasm-jspi` (`effect@4.1.5` `.mjs`/`.d.ts`), `wasm-cm` (WASI 0.2/WIT + `wac`), Chrome MV3 (`webext`), and Cloudflare Workers Build Output v1 (`tky platform cf`).
+- **Refinements, contracts, and FSL 5 verification**: `where` / `record ... where` / `requires` / `ensures` release proofs (`TKY-PROVE-001`), `deriving (Schema)` JSON codecs, `tky prove`, `std/oracle` deterministic concurrency testing, `tky test --mutate`, and LLVM ASan/TSan (`--sanitize=address|thread`).
+- **Zero-VDOM multi-target UI and 123 `std/` packages**: Reactive `Signal` / `ReactiveScope` and `comptime @ui.view` across Web, Desktop, Mobile, TUI, Canvas, and SVG, plus `std/hot_reload`, `std/mcp`, `std/ai`, `std/sql`, `std/http`, and `std/webext`.
 
 ## Prerequisites
 
-- **Nix flake route**: Nix with flakes enabled (`packages.<system>.tky` core, optional `tky-cf` / `tky-web`, `overlays.tky`).
-- **Source build route**: `hermetic-llvm 23.1.8` (clang-free `llvm-as`/`opt`/`llc`/`ld.lld`/`ld64.lld`/`wasm-ld`), `rustc`/`cargo`, `zig 0.17.1`, and `git` (plus `wasmtime` and `wasm-tools` for WebAssembly targets; no `binaryen`/`wasm-opt`, `vp`, or `wrangler`).
-- **Optional target toolchains**: `go` for `foreign go` unified `c-archive` builds, Swift 6.3 or JDK/Kotlin for native host bridges, `packages.<system>.tky-cf` (`miniflare` + `workerd`) for local Cloudflare dev, and `packages.<system>.tky-web` (`rolldown` + `effect` + `nodejs`) for web bundling.
+- **Nix Flakes** (recommended): provides reproducible, self-contained packages with `hermetic-llvm 23.1.8`, `wasmtime`, `wasm-tools`, `wac-cli`, `fslc` 5.5.0, `fsl-testgen` 0.2.1, and `ael`.
+- No system C compiler, `binaryen`, `wrangler`, or `vp` is required.
 
 ## Setup
 
-### Work on the compiler
+Choose one of the explicit flake outputs (there is intentionally no ambiguous `default` package):
 
-From a checkout, run `nix develop` and then `bash scripts/dev.sh dev`. The shell provides dependencies and adds `toolchain/_build/bin` to PATH. The script builds the current sources with the local compiler and reuses its cache. See [the development guide](nix/README.md) for the first CLI, isolated caches and checks.
+| Flake Output | Included Tools |
+| --- | --- |
+| `github:totto2727-org/tsukuyomi-lang#tky` | `tky`, `tkyx`, `hermetic-llvm-noclang 23.1.8`, `wasmtime`, `wasm-tools`, `wac-cli`, `fslc`/`fslc-lsp` 5.5.0, `fsl-testgen` 0.2.1, `ael` |
+| `github:totto2727-org/tsukuyomi-lang#tky-cf` | `#tky` plus `cf` 1.4.0, `miniflare`, `workerd`, `nodejs` |
+| `github:totto2727-org/tsukuyomi-lang#tky-web` | `#tky` plus `rolldown`, `effect` 4.1.5, `nodejs` |
 
-### Run the distribution without installing
+Install into your profile:
 
-```bash
-nix run github:totto2727-org/tsukuyomi-lang#tky -- --help
-nix run github:totto2727-org/tsukuyomi-lang#tkyx -- --help
-```
-
-### Install
-
-```bash
+```sh
 nix profile install github:totto2727-org/tsukuyomi-lang#tky
 ```
 
-`packages.<system>.tky` includes only core tools (`tky`, `tkyx`, `hermetic-llvm-noclang`, `wasmtime`, `wasm-tools`, `wac-cli`, `fslc`, `fslc-lsp`, `fsl-testgen`, `fsl-testgen-target-tky`, and `ael`). Optional bundles `packages.<system>.tky-cf` (`miniflare` + `workerd`, zero `vp`/`wrangler`) and `packages.<system>.tky-web` (`rolldown` + `effect` + `nodejs`) stay separate. There is no ambiguous `packages.<system>.default`. See the [task reference](nix/README.md) for CI, JavaScript checks (`oxfmt` + `oxlint`), and documentation builds.
+Or run without installing:
 
-### Nix flake
+```sh
+nix run github:totto2727-org/tsukuyomi-lang#tky -- --help
+```
+
+Or add `overlays.tky` in a project `flake.nix`:
 
 ```nix
 {
   inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     tsukuyomi.url = "github:totto2727-org/tsukuyomi-lang";
   };
 
-  outputs = { self, tsukuyomi, ... }: {
-    # Add tsukuyomi.overlays.tky to nixpkgs overlays or use tsukuyomi.packages.<system>.tky (plus optional tky-cf / tky-web).
-    # Nix fetches the SHA-256-pinned Wasm seed before the sandbox build.
-  };
+  outputs = { nixpkgs, tsukuyomi, ... }:
+    let
+      system = "aarch64-darwin";
+      pkgs = import nixpkgs {
+        inherit system;
+        overlays = [ tsukuyomi.overlays.tky ];
+      };
+    in {
+      devShells.${system}.default = pkgs.mkShell {
+        packages = [ pkgs.tky ];
+      };
+    };
 }
 ```
 
-### Native bridge builds
-
-Run `nix build .#tky.bridgeBundle --out-link toolchain/_build/bridges` to prepare the host runtime, bridge archives, objects, headers and helper binaries. The flake dev shell and installed compiler set the corresponding paths. See [the native build instructions](nix/README.md) for the binding and linking steps.
+For Wasm bootstrapping seeds, see `https://tsukuyomi-wasm.totto2727.dev`.
 
 ## API
 
-### `tky`
+### Core Commands (`tky` — 24 top-level commands)
 
-Core compiler, verifier, formatter, and build CLI. Run `tky build`, `tky run`, `tky check [--fix]`, `tky fmt`, `tky test`, `tky prove`, `tky lsp`, `tky lang c emit`, `tky lang go archive --emit-go`, `tky app build|dev`, `tky doc build|dev`, `tky sign keygen|certify|artifact|verify|revoke`, or `tky --schema` for the JSON CLI schema.
+| Area | Commands |
+| --- | --- |
+| Build & Run | `new`, `init`, `build`, `run`, `check`, `fmt`, `test` (`--bench`, `--mutate`, `--sanitize`, `-u`), `compare`, `prove`, `clean` |
+| Intelligence & Docs | `lsp`, `ide` (`hover`, `hints`, `outline`, `ir`, `ir-diff`, ...), `info`, `explain`, `coverage`, `doc` (`build`, `dev`), `shell-completion` |
+| Domain Namespaces | `fsl`, `work`, `platform cf`, `db`, `lang` (`llvm emit`, `go archive`), `app`, `sign` |
 
-```bash
-tky build --backend c .
-tky build --release .
-tky build --target wasm-jspi --emit-js examples/wasm_cm_demo/async_jspi_app
-tky build --target wasm-cm --emit-wit examples/wasm_cm_demo/core_sync_app
+Inspect the full machine-readable CLI schema anytime:
+
+```sh
+tky --schema
 ```
 
-Native builds accept `--backend c` and `--backend c11`. Development builds and tests use `-O0 -DTKY_RT_STATS=1` without LTO. Test batches reuse cached dependency objects and isolate test-specific code, including white-box tests.
+### Target Matrix
 
-By default, `tky build --release` compiles separate package objects and links them with ThinLTO (`-O3 -flto=thin -DTKY_RT_STATS=0`). Use `tky build --release --single-c .` to compile one C file at `-O3` without LTO. Currently `--single-c` aliases `--no-cache`.
+| Target | Command | Output |
+| --- | --- | --- |
+| Native LLVM | `tky build --release .` | Direct `hermetic-llvm 23.1.8` ThinLTO binary (`--no-lto`, `--emit-llvm`, `--emit-shared`, `--sanitize=address\|thread`) |
+| `wasm-jspi` | `tky build --target wasm-jspi --emit-js .` | `.wasm`, `.mjs`, `.d.ts` (`effect@4.1.5`) |
+| `wasm-cm` | `tky build --target wasm-cm --emit-wit .` | WASI 0.2 component `.wasm` + `.wit` (`wac` composition) |
+| Web / Chrome MV3 | `tky build --target web` / `tky app build --target webext` | Rolldown-bundled browser app or Chrome Manifest V3 extension |
+| Cloudflare Workers | `tky platform cf build` / `cf deploy --prebuilt` | Build Output Specification v1 (`.cloudflare/output/v1/`) |
 
-Linux host builds and tests use mold for the final link. Install `ld.mold` on `PATH` outside Nix or select another linker with `CC="clang -fuse-ld=lld"`. macOS keeps the Apple linker. See [native toolchain requirements](nix/README.md).
+Full documentation and generated standard library API docs:
 
-### `tkyx`
-
-Single-file script and tool runner using `#!/usr/bin/env tkyx` and `---` frontmatter (`import`, `deps`, `link`, `native_libs`).
-
-```bash
-tkyx --help
-```
-
-### `tky platform cf`
-
-Declarative Cloudflare Workers Build Output v1 bundling, direct `miniflare` + `workerd` local dev (zero `vp`, zero `wrangler`), and static resource-graph extraction (`build`, `dev`, `resources`). Deploy or verify prebuilt bundles externally with `cf deploy --prebuilt`, `cf previews deploy --prebuilt`, or `cf workers check --prebuilt`.
-
-```bash
-tky platform cf dev --host 127.0.0.1 --port 0
-```
-
-### `tky db`
-
-Declarative schema inspection, diffing, checksum verification, destructive-change linting, and transactional migrations (`schema`, `migrate`).
-
-```bash
-tky db migrate lint --dialect sqlite --migrations-dir migrations
-```
-
-### `tky ide`
-
-Semantic code intelligence and workspace commands (`tky ide`, `tky info`, `tky explain`, `tky doc build|dev`, `tky coverage`, `tky bench`, `tky work init|use|sync|tree|metadata`, `tky app build|dev|manifest|targets|icons|ota`, `tky lang c emit|go archive`, `tky sign keygen|certify|artifact|verify|revoke`).
-
-```bash
-tky ide --help
-tky explain --help
-```
-
-For standard library and ecosystem coverage, see [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+- [Documentation site](https://tsukuyomi.totto2727.dev)
+- [Standard library API Reference (123 packages)](https://tsukuyomi.totto2727.dev/api/)
+- [Compatibility Matrix (`docs/COMPATIBILITY.md`)](docs/COMPATIBILITY.md)
 
 ## Development
 
-For repository layout, contributor workflows, `bash scripts/dev.sh ci`, and architectural invariants, see [AGENTS.md](AGENTS.md). For Wasm seed verification, the Stage B/C fixed point, and seed promotion, see [BOOTSTRAP.md](toolchain/BOOTSTRAP.md). For recorded architecture decisions and deferred roadmap items, see [docs/DECISIONS.md](docs/DECISIONS.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+Contributor and internal architecture guides live in the repository:
+
+- [AGENTS.md](AGENTS.md) — repository rules and workflow
+- [docs/DESIGN.md](docs/DESIGN.md) — authoritative language, runtime, and toolchain specification
+- [nix/README.md](nix/README.md) — Nix tasks, `docs-build`, test selection, and development setup
+- [toolchain/BOOTSTRAP.md](toolchain/BOOTSTRAP.md) — Wasm seed verification and fixed-point bootstrap
+- [THREAT-MODEL.md](THREAT-MODEL.md) — security model and trust boundaries
 
 ## License
 
 Tsukuyomi is licensed under the [MIT License](LICENSE) (`Copyright (c) 2026 totto2727`).
 
-Third-party licenses and attribution notices for statically linked runtime bridges, WebAssembly components, embedded sources, and bundled toolchain binaries are listed in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
-
-_This README was generated from the [write-readme skill](https://github.com/totto2727-org/agent/blob/main/plugins/totto2727-documentation/skills/write-readme/SKILL.md) and [README template](https://github.com/totto2727-org/agent/blob/main/plugins/totto2727-documentation/skills/write-readme/assets/template.md.jinja)._
+Third-party licenses and attribution notices for linked runtime bridges, WebAssembly components, embedded sources, and bundled toolchain binaries are listed in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

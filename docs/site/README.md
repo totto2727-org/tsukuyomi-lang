@@ -1,31 +1,30 @@
 # Tsukuyomi Documentation Site
 
-The [site entry point](../../toolchain/cmd/docs_site/main.tky) exports one HTTP router as a static multi-page site.
-The [guide collection](../../toolchain/cmd/docs_site/ssg.tky) supplies the Markdown pages, sidebar, adjacent links, and search metadata.
-The same router mounts the [API reference](../../toolchain/compiler/docgen/routes.tky) and serves the search island and theme assets.
+The [site entry point](../../toolchain/cmd/docs_site/main.tky) exports one bilingual HTTP router (`en` at `/` and `ja` at `/ja/`) as a static multi-page site plus `/404.html`.
+The [composition layer](../../toolchain/cmd/docs_site/ssg.tky) enforces 1:1 EN/JA slug parity, builds the multi-level sidebar, generates the dedicated landing page (`/` and `/ja/`), and emits a unified `/search-index.json` covering guides and `/api/` symbols.
+The same router mounts the [highlighted API reference](../../toolchain/compiler/docgen/highlight_md.tky) and serves the Wasm search island and theme assets.
 
 ## Usage
 
-Run the following command from the repository root. The flake supplies the compiler, runtime, Node.js and Effect.
+Run the following command from the repository root. The flake supplies the compiler, runtime, Node.js, and Effect.
 
 ```sh
 nix run .#docs-build
 ```
 
-The build replaces `docs/site/_site`. It generates 13 guides and places the standard library API reference under `api/`.
-It also compiles the [search island](search/main.tky), checks its Node bindings and gzip size, and verifies the generated links.
+The build replaces `docs/site/_site` and runs:
 
-Serve the output at the site root with clean HTML routes. For example, `/getting-started` resolves to `getting-started.html`.
-Keep `_headers` with the site. Only the content-addressed files under `assets/` and `api/assets/` receive immutable cache headers.
-The guide uses `{theme,docs}.<hash>.{css,js}`. The API uses `{theme,doc}.<hash>.{css,js}`.
+1. `tky build --target web --emit-js docs/site/search` — builds the `< 100 KiB` gzipped Wasm search island.
+2. `tky run cmd/docs_site -- ../docs/site` — exports 46 EN pages, 46 JA pages, `404.html`, unified `search-index.json`, Build Output v1, and `/api/`.
+3. `tky run cmd/docs_site -- --check-snippets ../docs/site` — extracts and verifies all `tky`, `tky,compile_fail`, `tky.pkg`, and `tky.mod` code blocks across EN docs, JA docs, and root `README.md`.
+4. `node docs/site/search/verify.mjs` — verifies Wasm search island bindings, gzip size (`< 100 KiB`), and zero Perceus leaks.
+5. `node docs/site/verify_docs_site.mjs` — verifies EN/JA parity, `404.html`, internal links/anchors, CSP, `_headers`, unified search index, `/api/` traits/impls/exports/SVG, and retired-spec guards.
 
-Each guide needs a YAML header with `title`, `description`, `section`, `order`, and `slug`.
-Set `order` to an integer. Match `slug` to the file path under `content/` without the `.md` extension.
-Guide search uses titles, descriptions, sections, and headings.
+To verify code snippets independently inside `nix develop`:
 
-The browser loads `/islands/boot.mjs` on each page. Focus the search input to load `search.mjs` and `search.wasm`.
-Both search forms use the same ranking function. The JavaScript fallback also works while Wasm loads.
-Serve Wasm with the `application/wasm` MIME type. The CSP permits Wasm compilation with `'wasm-unsafe-eval'`.
+```sh
+cd toolchain && TKY_STD_DIR="$PWD/std" tky run cmd/docs_site -- --check-snippets ../docs/site
+```
 
 To regenerate only the API reference:
 
@@ -33,50 +32,43 @@ To regenerate only the API reference:
 nix run .#docs-api
 ```
 
+## Content Structure & Frontmatter
+
+Pages live symmetrically under `content/en/` and `content/ja/` (exact 1:1 slug parity enforced at build time):
+
+```yaml
+---
+title: "Page Title"
+description: "Short summary for meta tags and search."
+section: "Language Guide"
+sectionOrder: 2
+group: "Effects & Error Handling"
+groupOrder: 4
+order: 2
+slug: "language/capabilities-and-layers"
+---
+```
+
+Use nested `<details>` subgroups via `group` and `groupOrder` (leave `group: ""` for ungrouped sections such as Getting Started or Reference).
+
+Code block verification annotations:
+
+- ```` ```tky ```` — must pass `tky check --no-fmt`
+- ```` ```tky,compile_fail ```` — must fail `tky check --no-fmt`
+- ```` ```tky,ignore ```` — syntax-highlighted only (fragments/signatures)
+- ```` ```tky.pkg ```` / ```` ```tky.mod ```` — validated via `compiler/pkg` parsers
+
 ## URL format and API mount
 
-The site reads `TKY_DOC_URL_FORMAT` and `TKY_DOC_PREFIX` once for both subrouters.
-The defaults are `clean` and `/api`. The API mount must be a non-root path without a trailing slash.
+The site reads `TKY_DOC_URL_FORMAT` (`clean`, `html`, `slash`; default `clean`) and `TKY_DOC_PREFIX` (default `/api`) once for both subrouters.
 
 | Format | Guide link | Output path |
 | --- | --- | --- |
-| `clean` | `/stdlib` | `stdlib.html` |
-| `html` | `/stdlib.html` | `stdlib.html` |
-| `slash` | `/stdlib/` | `stdlib/index.html` |
+| `clean` | `/language/syntax` | `language/syntax.html` |
+| `html` | `/language/syntax.html` | `language/syntax.html` |
+| `slash` | `/language/syntax/` | `language/syntax/index.html` |
 
-For example, build directory links and mount the API at `/reference/v1` with this command.
-
-```sh
-TKY_DOC_URL_FORMAT=slash TKY_DOC_PREFIX=/reference/v1 nix run .#docs-build
-```
-
-The verifier checks the generated files, navigation, Markdown links, search results and API backlinks.
-Only the site composition layer imports the compiler package. The search island keeps a separate Wasm module.
-The site accepts its directory as the first argument. Set `TKY_DOC_WORKSPACE` to the source workspace for API discovery and the island loader.
-It defaults to the current directory.
-
-The [docgen route group](../../toolchain/compiler/docgen/README.md) also serves individual documents and assets in memory.
-Hosts can supply `@ui_web.UrlFormat` to `pageUrl`, `pagePath` and `pagePrefix` independently of the build command.
-
-## Browser test
-
-After `nix run .#docs-build`, enter `nix develop` and run these commands from the repository root.
-The test uses a separate output directory so the fixture stays out of the deployment.
-
-```sh
-tky build --target web --emit-js docs/site/search/mirror
-mkdir -p _build/browser/islands
-cp docs/site/search/browser.html docs/site/search/browser.mjs _build/browser/
-cp toolchain/std/ui_web/boot.mjs docs/site/search/_build/wasm/search.mjs docs/site/search/_build/wasm/search.wasm _build/browser/islands/
-cp docs/site/search/mirror/_build/wasm/mirror.mjs docs/site/search/mirror/_build/wasm/mirror.wasm _build/browser/islands/
-tky doc dev --search-island --bind 127.0.0.1 --port 8080 --out _build/browser docs/site/search
-```
-
-Open <http://127.0.0.1:8080/browser.html>. The fixture shows `PASS` after the shared and separate Wasm instances release all allocations.
-
-## API
-
-See the [island bridge](../../toolchain/std/ui_web/islands.md) for the browser hooks and context format.
+`404.html` always uses root-absolute `/assets/...` paths so Cloudflare Workers `notFoundHandling: "404-page"` renders cleanly at any missing URL depth.
 
 ## Deploy
 
@@ -87,7 +79,13 @@ Configured for Cloudflare Workers Static Assets via Build Output Specification v
 - Fallback `workers.dev` URL: `https://tsukuyomi-docs.totto2727.workers.dev`
 - Static assets directory: `./_site` copied into `.cloudflare/output/v1/workers/default/assets/` (`notFoundHandling: "404-page"`)
 
-The deploy app builds `docs/site/.cloudflare/output/v1/` and runs the pinned `cf` CLI (`cf deploy --prebuilt`). Authenticate with `cf auth login` before publishing. To validate without publishing, run `nix run .#docs-deploy -- --dry-run`.
+Validate without publishing:
+
+```sh
+nix run .#docs-deploy -- --dry-run
+```
+
+Publish after authenticating with `cf auth login`:
 
 ```sh
 nix run .#docs-deploy

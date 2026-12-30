@@ -2,7 +2,7 @@
 
 Pure check-plugin ABI types, diagnostic builders, and canonical `TKAR` v1
 `ast-arena` encoder/accessors matching
-[`toolchain/wit/check-plugin.wit`](../../wit/check-plugin.wit).
+`toolchain/wit/check-plugin.wit`.
 
 ## `TKAR` v1 Binary Format
 
@@ -59,4 +59,4 @@ pub fn check input =
 
 - `check_plugin_test.tky`: tests `TKAR` v1 roundtrip, lazy `O(1)` accessors,
   adversarial bounds safety, diagnostic builders, and closed parity against
-  [`toolchain/wit/check-plugin.wit`](../../wit/check-plugin.wit).
+  `toolchain/wit/check-plugin.wit`.

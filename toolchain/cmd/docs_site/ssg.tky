@@ -1,39 +1,40 @@
--- Only this composition layer needs the toolchain. The guide layout and
--- collection use the standard library, and take all source paths as inputs.
-record Guide {
-  title : String,
-  description : String,
-  section : String,
-  order : Int,
-  slug : String
-} deriving (Schema)
+-- Site composition layer: loads EN (`content/en`) and JA (`content/ja`) collections,
+-- enforces 1:1 slug parity, builds multi-level navigation, mounts /api with Tree-sitter
+-- highlighting, mounts /404.html, and emits the unified /search-index.json.
 
-fn guideNav : @content.Entry Guide -> @content_nav.NavItem
-fn guideNav entry =
-  let meta = entry.frontmatter
-  @content_nav.NavItem {
-    slug = entry.slug,
-    title = meta.title,
-    section = meta.section,
-    description = meta.description
-  }
+fn loadLocaleGuides : String -> String -> @content.Collection Guide ! [IoError] with { Fs, Mut }
+fn loadLocaleGuides base locale =
+  let dir = docsJoinPath base ("content/" ++ locale)
+  let guides = @content.load Guide.schema (@content.source dir)
+  let conflicts = @content.list guides mismatchedSlug
+  let _ =
+    if @array.len conflicts > 0 then
+      let entry = @array.at conflicts 0
+      raise (IoError { message = dir ++ "/" ++ entry.slug ++ ".md:1: slug must match the file path and contain only lowercase letters, digits, hyphens, and slashes" })
+    else
+      match @content.get guides "index" with
+        | None -> raise (IoError { message = "missing guide index in " ++ dir })
+        | Some _ -> ()
+  guides
 
-fn guideBefore : @content.Entry Guide -> @content.Entry Guide -> Bool
-fn guideBefore a b = a.frontmatter.order < b.frontmatter.order
+fn entryHasSlug : String -> @content.Entry Guide -> Bool
+fn entryHasSlug target other = other.slug == target
 
-fn guideEntries : @content.Collection Guide -> Array (@content.Entry Guide)
-fn guideEntries guides =
-  @content.sort guideBefore (@content.list guides (\_ -> true))
+fn entryMissingIn : Array (@content.Entry Guide) -> @content.Entry Guide -> Bool
+fn entryMissingIn toEntries e =
+  @array.len (@array.filter (\other -> entryHasSlug e.slug other) toEntries) == 0
 
-fn validGuideSlug : String -> Int -> Bool
-fn validGuideSlug s i =
-  if i < 0 || i >= @str.len s then i > 0
-  else
-    let b = @str.at s i
-    ((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45) && validGuideSlug s (i + 1)
+fn joinMissingSlugs : String -> @content.Entry Guide -> String
+fn joinMissingSlugs acc e =
+  if acc == "" then e.slug else acc ++ ", " ++ e.slug
 
-fn mismatchedSlug : @content.Entry Guide -> Bool
-fn mismatchedSlug entry = entry.slug != entry.frontmatter.slug || not (validGuideSlug entry.slug 0)
+fn checkSlugParity : String -> String -> Array (@content.Entry Guide) -> Array (@content.Entry Guide) -> Unit ! [IoError]
+fn checkSlugParity fromLabel toLabel fromEntries toEntries =
+  let missing = @array.filter (\e -> entryMissingIn toEntries e) fromEntries
+  if @array.len missing > 0 then
+    let slugs = @array.fold joinMissingSlugs "" missing
+    raise (IoError { message = "EN/JA slug parity mismatch: present in " ++ fromLabel ++ " but missing in " ++ toLabel ++ ": " ++ slugs })
+  else ()
 
 fn docsJoinPath : String -> String -> String ! [IoError]
 fn docsJoinPath base rel =
@@ -73,21 +74,20 @@ fn readRegularFileNoSymlink root rel =
     else
       @fs.readFile full
 
-fn guideRouter : SiteRoutes -> String -> @http.Router ! [IoError] with { Fs, Mut }
-fn guideRouter site base =
-  let guides = @content.load Guide.schema (@content.source (docsJoinPath base "content"))
-  let entries = guideEntries guides
-  let conflicts = @content.list guides mismatchedSlug
-  let _ =
-    if @array.len conflicts > 0 then
-      let entry = @array.at conflicts 0
-      raise (IoError { message = base ++ "/content/" ++ entry.slug ++ ".md:1: slug must match the file path and contain only lowercase letters, digits and hyphens" })
-    else
-      match @content.get guides "index" with
-        | None -> raise (IoError { message = "missing guide index in " ++ base ++ "/content" })
-        | Some _ -> ()
-  let nav = @content_nav.menu guideNav entries
-  let index = @content.searchIndex site.format guideNav entries
+fn guideRouter :
+  SiteRoutes -> String -> @docgen.DocSite -> @http.Router ! [IoError] with { Fs, Mut }
+fn guideRouter site base api =
+  let enGuides = loadLocaleGuides base "en"
+  let jaGuides = loadLocaleGuides base "ja"
+  let enEntries = @content.sort guideEntryBefore (@content.list enGuides (\_ -> true))
+  let jaEntries = @content.sort guideEntryBefore (@content.list jaGuides (\_ -> true))
+  let _ = checkSlugParity "en" "ja" enEntries jaEntries
+  let _ = checkSlugParity "ja" "en" jaEntries enEntries
+  let enNavSections = buildNavTree enEntries
+  let enFlatNav = flattenNonIndex enEntries
+  let jaNavSections = buildNavTree jaEntries
+  let jaFlatNav = flattenNonIndex jaEntries
+  let indexJson = buildUnifiedSearchIndex site enEntries jaEntries api
   let themeJs = @ui_web.documentThemeScript ()
   let themeCss = @ui_web.documentThemeCss ()
   let docsJs = readRegularFileNoSymlink base "assets/docs.js"
@@ -98,13 +98,76 @@ fn guideRouter site base =
     docsJs = @http.hashedAssetPath "docs" "js" docsJs,
     docsCss = @http.hashedAssetPath "docs" "css" docsCss
   }
-  let pages = @content.markdownRouter guides site.format (\page -> renderGuide site paths nav page)
+  let enPages =
+    @content.markdownRouter enGuides site.format (\page ->
+      renderGuide site "en" paths enNavSections enFlatNav page
+        |> Effect.provide @highlight.LayerLive)
+  let jaPages =
+    @content.markdownRouter jaGuides site.format (\page ->
+      renderGuide site "ja" paths jaNavSections jaFlatNav page
+        |> Effect.provide @highlight.LayerLive)
+  let notFoundHtml = renderNotFoundPage site paths enNavSections
   let r1 = @http.routerAsset (@http.routerEmpty ()) ("/" ++ paths.themeJs) "text/javascript" themeJs
   let r2 = @http.routerAsset r1 ("/" ++ paths.themeCss) "text/css" themeCss
   let r3 = @http.routerAsset r2 ("/" ++ paths.docsJs) "text/javascript" docsJs
   let r4 = @http.routerAsset r3 ("/" ++ paths.docsCss) "text/css" docsCss
-  let assets = @http.routerAsset r4 "/search-index.json" "application/json" index
-  @http.routerMount assets "/" pages
+  let r5 = @http.routerAsset r4 "/search-index.json" "application/json" indexJson
+  let r6 = @http.routerAsset r5 "/404.html" "text/html; charset=utf-8" notFoundHtml
+  let withJa = @http.routerMount r6 "/ja" jaPages
+  @http.routerMount withJa "/" enPages
+
+fn relativizeFilePath : String -> String
+fn relativizeFilePath raw =
+  if not (@str.startsWith raw "/") then raw
+  else
+    let tcIdx = @str.indexOf raw "/toolchain/"
+    if tcIdx >= 0 then
+      @str.sliceClamped raw (tcIdx + 11) (@str.len raw)
+    else
+      let stdIdx = @str.indexOf raw "/std/"
+      if stdIdx >= 0 then
+        @str.sliceClamped raw (stdIdx + 1) (@str.len raw)
+      else raw
+
+fn relativizeDocItem : @docgen.DocItem -> @docgen.DocItem
+fn relativizeDocItem it =
+  @docgen.DocItem {
+    kind = it.kind,
+    vis = it.vis,
+    name = it.name,
+    pkgPath = it.pkgPath,
+    file = relativizeFilePath it.file,
+    line = it.line,
+    docComment = it.docComment,
+    signature = it.signature,
+    typeParams = it.typeParams,
+    effectErrors = it.effectErrors,
+    effectCaps = it.effectCaps,
+    members = it.members,
+    isFiberLocal = it.isFiberLocal,
+    requiresExprs = it.requiresExprs,
+    ensuresExprs = it.ensuresExprs,
+    wherePredicate = it.wherePredicate,
+    modelSpec = it.modelSpec
+  }
+
+fn relativizePkgDoc : @docgen.PackageDoc -> @docgen.PackageDoc
+fn relativizePkgDoc p =
+  @docgen.PackageDoc {
+    pkgPath = p.pkgPath,
+    dir = if @str.startsWith p.dir "/" then p.pkgPath else p.dir,
+    moduleDoc = p.moduleDoc,
+    readmeMarkdown = p.readmeMarkdown,
+    items = @array.map relativizeDocItem p.items
+  }
+
+fn relativizeDocSite : @docgen.DocSite -> @docgen.DocSite
+fn relativizeDocSite site =
+  @docgen.DocSite {
+    moduleName = site.moduleName,
+    packages = @array.map relativizePkgDoc site.packages,
+    totalItems = site.totalItems
+  }
 
 fn siteRouter : SiteRoutes -> String -> String -> @http.Router ! [IoError] with { Fs, Env, Mut, Async }
 fn siteRouter site base workspace =
@@ -112,8 +175,11 @@ fn siteRouter site base workspace =
     if site.apiMount == "/" || not (@ui_web.validMountPrefix site.apiMount) then
       raise (IoError { message = "TKY_DOC_PREFIX must be a non-root absolute mount path without a trailing slash" })
     else ()
-  let api = @docgen.loadDocSite workspace true "std/"
+  let api = relativizeDocSite (@docgen.loadDocSite workspace true "std/")
   let options = @docgen.DocWebOptions { mountPrefix = site.apiMount, urlFormat = site.format, searchIsland = true }
+  let apiRouter =
+    @docgen.docRouterHighlighted options api
+      |> Effect.provide @highlight.LayerLive
   let boot = readRegularFileNoSymlink workspace "std/ui_web/boot.mjs"
   let js = readRegularFileNoSymlink base "search/_build/wasm/search.mjs"
   let wasm = readRegularFileNoSymlink base "search/_build/wasm/search.wasm"
@@ -122,5 +188,5 @@ fn siteRouter site base workspace =
   let r2 = @http.routerAsset r1 "/islands/boot.mjs" "text/javascript" boot
   let r3 = @http.routerAsset r2 "/islands/search.mjs" "text/javascript" js
   let r4 = @http.routerAsset r3 "/islands/search.wasm" "application/wasm" wasm
-  let reference = @http.routerMount r4 site.apiMount (@docgen.docRouter options api)
-  @http.routerMount reference "/" (guideRouter site base)
+  let reference = @http.routerMount r4 site.apiMount apiRouter
+  @http.routerMount reference "/" (guideRouter site base api)
