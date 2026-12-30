@@ -16,6 +16,8 @@ pub enum ErrorKind {
     BodyTooLarge,
     InvalidInput,
     ServerError,
+    Aborted,
+    IoError,
 }
 
 impl ErrorKind {
@@ -32,6 +34,8 @@ impl ErrorKind {
             Self::BodyTooLarge => "body_too_large",
             Self::InvalidInput => "invalid_input",
             Self::ServerError => "server_error",
+            Self::Aborted => "aborted",
+            Self::IoError => "io_error",
         }
     }
 }
@@ -110,6 +114,17 @@ pub fn validate_url(raw: &str) -> Result<Url, BridgeError> {
     }
     if !is_valid_http_url(&parsed) {
         return Err(err(ErrorKind::InvalidUrl, "URL is missing host"));
+    }
+    Ok(parsed)
+}
+
+pub fn validate_url_with_policy(raw: &str, https_only: bool) -> Result<Url, BridgeError> {
+    let parsed = validate_url(raw)?;
+    if https_only && parsed.scheme() != "https" {
+        return Err(err(
+            ErrorKind::InvalidUrl,
+            format!("disallowed non-HTTPS URL scheme under https_only policy: {}", parsed.scheme()),
+        ));
     }
     Ok(parsed)
 }

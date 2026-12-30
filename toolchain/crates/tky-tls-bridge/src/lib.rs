@@ -1,7 +1,9 @@
 pub mod client;
+pub mod download;
 pub mod h2_guard;
 pub mod security;
 pub mod server;
+pub mod stream;
 pub mod tls_roots;
 
 use std::cell::RefCell;
@@ -9,11 +11,19 @@ use std::ffi::{CStr, CString, c_char};
 
 use serde::Serialize;
 
-use crate::client::{HttpSendRequest, clear_client_pool, execute_http_send_raw};
+use crate::client::{
+    HttpSendRequest, RedirectPolicy, cancel_free, cancel_new, cancel_trigger, clear_client_pool,
+    execute_http_send_raw,
+};
+use crate::download::{DownloadRequest, execute_download_raw};
 use crate::security::{BridgeError, ErrorKind};
 use crate::server::{
     RawServerRespond, ServerStartRequest, close_loopback_server, poll_server_request_raw,
     respond_server_request_raw, server_stats, start_loopback_server,
+};
+use crate::stream::{
+    StreamOpenRequest, abort_http_stream, close_http_stream, open_http_stream_raw,
+    read_http_stream_chunk_raw,
 };
 
 const STATUS_OK: i32 = 0;
@@ -239,6 +249,129 @@ fn decode_server_respond_bin(bytes: &[u8]) -> Result<RawServerRespond, BridgeErr
     })
 }
 
+fn read_opt_crl_pems(r: &mut BinReader<'_>, has_crls: bool) -> Result<Vec<String>, BridgeError> {
+    if !has_crls {
+        return Ok(Vec::new());
+    }
+    let count = r.read_u16()?;
+    let mut out = Vec::with_capacity(usize::from(count).min(64));
+    for _ in 0..count {
+        out.push(r.read_str_u32()?);
+    }
+    Ok(out)
+}
+
+fn decode_cancel_handle(raw: u64) -> Result<i64, BridgeError> {
+    i64::try_from(raw).map_err(|_| inv("cancel handle overflows signed 64-bit integer"))
+}
+
+fn decode_stream_open_bin(bytes: &[u8]) -> Result<StreamOpenRequest, BridgeError> {
+    let mut r = read_frame(bytes)?;
+    let flags = r.read_u8()?;
+    let allow_http2 = (flags & 1) != 0;
+    let ignore_env_proxy = (flags & 2) != 0;
+    let crl_only_end_entity = (flags & 4) != 0;
+    let has_crls = (flags & 8) != 0;
+    let https_only = (flags & 16) != 0;
+    let redirect_policy = RedirectPolicy::from_wire_u8(r.read_u8()?)?;
+    let connect_timeout_ms = r.read_u64()?;
+    let idle_timeout_ms = r.read_u64()?;
+    let max_redirects = r.read_u32()?;
+    let cancel_handle = decode_cancel_handle(r.read_u64()?)?;
+    let method = r.read_str_u32()?;
+    let url = r.read_str_u32()?;
+    let body_len = r.read_u32()? as usize;
+    let body = r.read_bytes(body_len)?.to_vec();
+    let ca_cert_pem = r.read_opt_str_u32()?;
+    let ssl_cert_file = r.read_opt_str_u32()?;
+    let ssl_cert_dir = r.read_opt_str_u32()?;
+    let http_proxy = r.read_opt_str_u32()?;
+    let https_proxy = r.read_opt_str_u32()?;
+    let no_proxy = r.read_opt_str_u32()?;
+    let pool_key = r.read_opt_str_u32()?;
+    let headers = r.read_headers()?;
+    let crl_pems = read_opt_crl_pems(&mut r, has_crls)?;
+    Ok(StreamOpenRequest {
+        method,
+        url,
+        headers,
+        body,
+        connect_timeout_ms,
+        idle_timeout_ms,
+        redirect_policy,
+        max_redirects,
+        https_only,
+        cancel_handle,
+        allow_http2,
+        ca_cert_pem,
+        ssl_cert_file,
+        ssl_cert_dir,
+        http_proxy,
+        https_proxy,
+        no_proxy,
+        ignore_env_proxy,
+        pool_key,
+        h2_config: None,
+        crl_pems,
+        crl_only_end_entity,
+    })
+}
+
+fn decode_download_bin(bytes: &[u8]) -> Result<DownloadRequest, BridgeError> {
+    let mut r = read_frame(bytes)?;
+    let flags = r.read_u8()?;
+    let allow_http2 = (flags & 1) != 0;
+    let ignore_env_proxy = (flags & 2) != 0;
+    let crl_only_end_entity = (flags & 4) != 0;
+    let has_crls = (flags & 8) != 0;
+    let https_only = (flags & 16) != 0;
+    let resume = (flags & 32) != 0;
+    let accept_encoding_identity = (flags & 64) != 0;
+    let redirect_policy = RedirectPolicy::from_wire_u8(r.read_u8()?)?;
+    let connect_timeout_ms = r.read_u64()?;
+    let idle_timeout_ms = r.read_u64()?;
+    let max_redirects = r.read_u32()?;
+    let max_bytes = r.read_u64()?;
+    let cancel_handle = decode_cancel_handle(r.read_u64()?)?;
+    let url = r.read_str_u32()?;
+    let dest_path = r.read_str_u32()?;
+    let ca_cert_pem = r.read_opt_str_u32()?;
+    let ssl_cert_file = r.read_opt_str_u32()?;
+    let ssl_cert_dir = r.read_opt_str_u32()?;
+    let http_proxy = r.read_opt_str_u32()?;
+    let https_proxy = r.read_opt_str_u32()?;
+    let no_proxy = r.read_opt_str_u32()?;
+    let pool_key = r.read_opt_str_u32()?;
+    let headers = r.read_headers()?;
+    let crl_pems = read_opt_crl_pems(&mut r, has_crls)?;
+    Ok(DownloadRequest {
+        url,
+        dest_path,
+        headers,
+        connect_timeout_ms,
+        idle_timeout_ms,
+        redirect_policy,
+        max_redirects,
+        max_bytes,
+        https_only,
+        resume,
+        accept_encoding_identity,
+        cancel_handle,
+        allow_http2,
+        ca_cert_pem,
+        ssl_cert_file,
+        ssl_cert_dir,
+        http_proxy,
+        https_proxy,
+        no_proxy,
+        ignore_env_proxy,
+        pool_key,
+        h2_config: None,
+        crl_pems,
+        crl_only_end_entity,
+    })
+}
+
 unsafe fn decode_bin<T>(
     ptr: *const u8,
     len: usize,
@@ -460,6 +593,137 @@ pub unsafe extern "C" fn tky_tls_server_close(handle: i64) -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_tls_client_pool_clear() -> *const c_char {
     finish_tls(clear_client_pool().map(|()| OkResponse { ok: true }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tky_tls_cancel_new() -> i64 {
+    cancel_new()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tky_tls_cancel_trigger(cancel_handle: i64) -> i64 {
+    cancel_trigger(cancel_handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tky_tls_cancel_free(cancel_handle: i64) -> i64 {
+    cancel_free(cancel_handle)
+}
+
+/// # Safety
+/// `in_ptr` must be readable for `in_len` bytes when `in_len > 0`. `out_ptr` and `out_len` must be
+/// valid writable pointers. Returned slice stays valid until the next `*_bin` call on this thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_tls_stream_open_bin(
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
+    unsafe {
+        binary_call(
+            out_ptr,
+            out_len,
+            || {
+                decode_bin(
+                    in_ptr,
+                    in_len,
+                    "binary stream_open request exceeds maximum length",
+                    decode_stream_open_bin,
+                )
+                .and_then(open_http_stream_raw)
+            },
+            |buf, resp| {
+                buf.extend_from_slice(&(resp.handle as u64).to_le_bytes());
+                buf.extend_from_slice(&resp.status.to_le_bytes());
+                buf.extend_from_slice(&resp.redirect_count.to_le_bytes());
+                buf.push(resp.http_version_code);
+                bin_put_bytes_u32(buf, resp.final_url.as_bytes());
+                bin_write_headers(buf, &resp.headers);
+            },
+        )
+    }
+}
+
+/// # Safety
+/// `out_ptr` and `out_len` must be valid writable pointers. Returned slice stays valid until the
+/// next `*_bin` call on this thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_tls_stream_read_chunk_bin(
+    handle: i64,
+    max_bytes: i64,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
+    unsafe {
+        binary_call(
+            out_ptr,
+            out_len,
+            || read_http_stream_chunk_raw(handle, max_bytes),
+            |buf, chunk| {
+                buf.push(u8::from(chunk.eof));
+                bin_put_bytes_u32(buf, &chunk.data);
+            },
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tky_tls_stream_close(handle: i64) -> i64 {
+    close_http_stream(handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tky_tls_stream_abort(handle: i64) -> i64 {
+    abort_http_stream(handle)
+}
+
+/// # Safety
+/// `in_ptr` must be readable for `in_len` bytes when `in_len > 0`. `out_ptr` and `out_len` must be
+/// valid writable pointers. Returned slice stays valid until the next `*_bin` call on this thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_tls_download_bin(
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
+    unsafe {
+        binary_call(
+            out_ptr,
+            out_len,
+            || {
+                decode_bin(
+                    in_ptr,
+                    in_len,
+                    "binary download request exceeds maximum length",
+                    decode_download_bin,
+                )
+                .and_then(execute_download_raw)
+            },
+            |buf, resp| {
+                buf.push(resp.outcome as u8);
+                buf.extend_from_slice(&resp.status.to_le_bytes());
+                buf.extend_from_slice(&resp.redirect_count.to_le_bytes());
+                buf.push(resp.http_version_code);
+                buf.extend_from_slice(&resp.resumed_from_bytes.to_le_bytes());
+                buf.extend_from_slice(&resp.bytes_written.to_le_bytes());
+                buf.extend_from_slice(&resp.total_file_bytes.to_le_bytes());
+                match resp.content_range_total {
+                    Some(total) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&total.to_le_bytes());
+                    }
+                    None => {
+                        buf.push(0);
+                        buf.extend_from_slice(&0u64.to_le_bytes());
+                    }
+                }
+                bin_put_bytes_u32(buf, resp.final_url.as_bytes());
+                bin_write_headers(buf, &resp.headers);
+            },
+        )
+    }
 }
 
 #[cfg(test)]

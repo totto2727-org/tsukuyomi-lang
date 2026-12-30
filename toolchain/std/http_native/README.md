@@ -10,6 +10,9 @@ OpenAPI 3.1.0 projection, and in-memory testing live in `std/http`.
 ## Key Client APIs
 
 - `ClientConfig`, `defaultClientConfig`, `sendDetailedWithConfig`, `sendWithConfig`, `sendDefault`, `clearClientPool`.
+- `RedirectPolicy`, `CancelToken`, `noCancelToken`, `cancelTokenNew`, `cancelTokenTrigger`, `cancelTokenFree`.
+- `StreamConfig`, `StreamResponse`, `StreamChunk`, `maxStreamChunkBytes`, `defaultStreamConfig`, `validateStreamConfig`, `openStream`, `openStreamWithCancel`, `readStreamChunk`, `closeStream`, `abortStream` (bounded chunks up to `1 MiB`, zero full-body RAM buffering).
+- `DownloadOutcome`, `DownloadConfig`, `DownloadResult`, `defaultDownloadConfig`, `validateDownloadConfig`, `downloadToFile`, `downloadToFileWithCancel`, `downloadResume`, `downloadResumeWithCancel` (streams to disk, `httpsOnly` enforced across redirects, `Accept-Encoding: identity`, `Range` resume with `206`/`200`/`416` outcomes, mode `0o600` for new files).
 - `RustlsHttpClientLayer`, `ConfiguredRustlsHttpClientLayer`, `RustlsDetailedHttpClientLayer`, `MockTlsHttpClientLayer`.
 - Pure SSRF, scheme allowlist, header-injection (CR/LF/NUL), cross-origin redirect credential stripping, timeout, and streaming body-size guards.
 

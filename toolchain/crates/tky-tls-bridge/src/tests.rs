@@ -1964,3 +1964,724 @@ fn decode_http_send_bin_supports_legacy_and_crl_flags() {
     assert!(decoded.crl_only_end_entity);
     assert_eq!(decoded.crl_pems.len(), 2);
 }
+
+#[test]
+fn content_range_parser_handles_valid_and_malformed_headers() {
+    use crate::download::parse_content_range;
+    assert_eq!(parse_content_range("bytes 10-99/100"), Some((Some(10), Some(100))));
+    assert_eq!(parse_content_range("Bytes 0-0/1"), Some((Some(0), Some(1))));
+    assert_eq!(parse_content_range("bytes 50-99/*"), Some((Some(50), None)));
+    assert_eq!(parse_content_range("bytes */256"), Some((None, Some(256))));
+    assert_eq!(parse_content_range("bytes */*"), Some((None, None)));
+    assert_eq!(parse_content_range("items 0-1/2"), None);
+    assert_eq!(parse_content_range("bytes 10-5/100"), None);
+    assert_eq!(parse_content_range("bytes 0-100/100"), None);
+    assert_eq!(parse_content_range("bytes abc-def/100"), None);
+    assert_eq!(parse_content_range("bytes 0-1/bad"), None);
+}
+
+fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "tky-tls-bridge-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn base_stream_req(url: impl Into<String>, ca_pem: Option<String>) -> crate::stream::StreamOpenRequest {
+    crate::stream::StreamOpenRequest {
+        method: "GET".to_owned(),
+        url: url.into(),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+        connect_timeout_ms: 5000,
+        idle_timeout_ms: 5000,
+        redirect_policy: crate::client::RedirectPolicy::Follow,
+        max_redirects: 5,
+        https_only: false,
+        cancel_handle: 0,
+        allow_http2: false,
+        ca_cert_pem: ca_pem,
+        ssl_cert_file: None,
+        ssl_cert_dir: None,
+        http_proxy: None,
+        https_proxy: None,
+        no_proxy: None,
+        ignore_env_proxy: true,
+        pool_key: None,
+        h2_config: None,
+        crl_pems: Vec::new(),
+        crl_only_end_entity: false,
+    }
+}
+
+fn base_download_req(
+    url: impl Into<String>,
+    dest_path: &std::path::Path,
+    ca_pem: Option<String>,
+) -> crate::download::DownloadRequest {
+    crate::download::DownloadRequest {
+        url: url.into(),
+        dest_path: dest_path.to_str().unwrap().to_owned(),
+        headers: BTreeMap::new(),
+        connect_timeout_ms: 5000,
+        idle_timeout_ms: 5000,
+        redirect_policy: crate::client::RedirectPolicy::Follow,
+        max_redirects: 5,
+        max_bytes: 0,
+        https_only: true,
+        resume: false,
+        accept_encoding_identity: true,
+        cancel_handle: 0,
+        allow_http2: false,
+        ca_cert_pem: ca_pem,
+        ssl_cert_file: None,
+        ssl_cert_dir: None,
+        http_proxy: None,
+        https_proxy: None,
+        no_proxy: None,
+        ignore_env_proxy: true,
+        pool_key: None,
+        h2_config: None,
+        crl_pems: Vec::new(),
+        crl_only_end_entity: false,
+    }
+}
+
+#[test]
+fn stream_chunked_sse_bounded_reads_and_idempotent_close() {
+    let gate = Arc::new(Notify::new());
+    let gate_srv = Arc::clone(&gate);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut req_buf = [0u8; 4096];
+        let _ = sock.read(&mut req_buf).unwrap();
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        sock.write_all(hdr.as_bytes()).unwrap();
+        let first = "data: first-event\n\n";
+        write!(sock, "{:x}\r\n{first}\r\n", first.len()).unwrap();
+        sock.flush().unwrap();
+        shared_runtime().unwrap().block_on(gate_srv.notified());
+        let second = "data: second-event-payload\n\n";
+        write!(sock, "{:x}\r\n{second}\r\n0\r\n\r\n", second.len()).unwrap();
+        sock.flush().unwrap();
+    });
+
+    let mut req = base_stream_req(format!("http://{addr}/sse"), None);
+    req.pool_key = Some("test-stream-sse".into());
+    let opened = crate::stream::open_http_stream_raw(req).unwrap();
+    assert_eq!(opened.status, 200);
+    // Open returned before the second chunk was sent; read the first chunk in small slices.
+    let mut got = Vec::new();
+    let c1 = crate::stream::read_http_stream_chunk_raw(opened.handle, 8).unwrap();
+    assert!(!c1.eof);
+    assert_eq!(c1.data.len(), 8);
+    got.extend_from_slice(&c1.data);
+    let c2 = crate::stream::read_http_stream_chunk_raw(opened.handle, 16).unwrap();
+    assert!(!c2.eof);
+    got.extend_from_slice(&c2.data);
+    assert_eq!(String::from_utf8(got.clone()).unwrap(), "data: first-event\n\n");
+
+    gate.notify_one();
+    loop {
+        let c = crate::stream::read_http_stream_chunk_raw(
+            opened.handle,
+            (crate::stream::MAX_STREAM_CHUNK_BYTES as i64) + 1024,
+        )
+        .unwrap();
+        if c.eof {
+            break;
+        }
+        got.extend_from_slice(&c.data);
+    }
+    assert_eq!(
+        String::from_utf8(got).unwrap(),
+        "data: first-event\n\ndata: second-event-payload\n\n"
+    );
+    assert_eq!(crate::stream::close_http_stream(opened.handle), 0);
+    assert_eq!(crate::stream::close_http_stream(opened.handle), 0);
+    assert_eq!(
+        crate::stream::read_http_stream_chunk_raw(opened.handle, 64)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn stream_mid_abort_cancel_and_idle_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_srv);
+    let server = std::thread::spawn(move || {
+        let mut conns = Vec::new();
+        while !stop_flag.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    let stop_inner = Arc::clone(&stop_flag);
+                    conns.push(std::thread::spawn(move || {
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut req_buf = [0u8; 4096];
+                        let _ = sock.read(&mut req_buf);
+                        let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(hdr.as_bytes());
+                        let _ = sock.flush();
+                        while !stop_inner.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        for c in conns {
+            let _ = c.join();
+        }
+    });
+
+    // 1. Mid-stream abort wakes blocked readChunk.
+    let mut req1 = base_stream_req(format!("http://{addr}/stall1"), None);
+    req1.idle_timeout_ms = 5000;
+    let open1 = crate::stream::open_http_stream_raw(req1).unwrap();
+    let h1 = open1.handle;
+    let aborter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(crate::stream::abort_http_stream(h1), 0);
+        assert_eq!(crate::stream::abort_http_stream(h1), 0);
+    });
+    let err1 = crate::stream::read_http_stream_chunk_raw(open1.handle, 1024).unwrap_err();
+    aborter.join().unwrap();
+    assert_eq!(err1.kind(), ErrorKind::Aborted);
+
+    // 2. Cooperative CancelToken aborts blocked readChunk.
+    let cancel_id = crate::client::cancel_new();
+    let mut req2 = base_stream_req(format!("http://{addr}/stall2"), None);
+    req2.idle_timeout_ms = 5000;
+    req2.cancel_handle = cancel_id;
+    let open2 = crate::stream::open_http_stream_raw(req2).unwrap();
+    let triggerer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(crate::client::cancel_trigger(cancel_id), 0);
+        assert_eq!(crate::client::cancel_trigger(cancel_id), 0);
+    });
+    let err2 = crate::stream::read_http_stream_chunk_raw(open2.handle, 1024).unwrap_err();
+    triggerer.join().unwrap();
+    assert_eq!(err2.kind(), ErrorKind::Aborted);
+    assert_eq!(crate::stream::close_http_stream(open2.handle), 0);
+    assert_eq!(crate::client::cancel_free(cancel_id), 0);
+
+    // 3. Idle timeout triggers when server stalls.
+    let mut req3 = base_stream_req(format!("http://{addr}/stall3"), None);
+    req3.idle_timeout_ms = 120;
+    let open3 = crate::stream::open_http_stream_raw(req3).unwrap();
+    let err3 = crate::stream::read_http_stream_chunk_raw(open3.handle, 1024).unwrap_err();
+    assert_eq!(err3.kind(), ErrorKind::Timeout);
+    assert_eq!(crate::stream::close_http_stream(open3.handle), 0);
+
+    stop_srv.store(true, Ordering::Release);
+    server.join().unwrap();
+}
+
+#[test]
+fn stream_redirect_policies_and_https_downgrade_rejection() {
+    let certs = gen_test_certs("127.0.0.1");
+    let http_hits = Arc::new(AtomicU64::new(0));
+    let http_hits_srv = Arc::clone(&http_hits);
+    let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    http_listener.set_nonblocking(true).unwrap();
+    let stop_http = Arc::new(AtomicBool::new(false));
+    let stop_http_srv = Arc::clone(&stop_http);
+    let http_srv = std::thread::spawn(move || {
+        while !stop_http_srv.load(Ordering::Acquire) {
+            if let Ok((mut s, _)) = http_listener.accept() {
+                http_hits_srv.fetch_add(1, Ordering::Relaxed);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let srv = start_loopback_server(tls_srv_req(&certs, false, 1)).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let base = srv.base_url.clone();
+    let downgrade_target = format!("http://{http_addr}/target");
+    let threads = spawn_worker_pump(srv.handle, srv.workers, Arc::clone(&stop), move |_worker, req| {
+        let (status, loc, body) = match req.raw_path.as_str() {
+            "/redir" => (302, format!("{base}/final"), ""),
+            "/hop1" => (302, format!("{base}/hop2"), ""),
+            "/hop2" => (302, format!("{base}/final"), ""),
+            "/downgrade" => (302, downgrade_target.clone(), ""),
+            "/final" => (200, String::new(), "reached"),
+            _ => (404, String::new(), "missing"),
+        };
+        let mut headers = Vec::new();
+        if !loc.is_empty() {
+            headers.push(("location".to_owned(), loc));
+        }
+        RawServerRespond {
+            request_id: req.request_id,
+            status,
+            headers,
+            body: body.as_bytes().to_vec(),
+        }
+    });
+
+    let mut err_req = base_stream_req(format!("{}/redir", srv.base_url), Some(certs.ca_pem.clone()));
+    err_req.redirect_policy = crate::client::RedirectPolicy::Error;
+    assert_eq!(
+        crate::stream::open_http_stream_raw(err_req).unwrap_err().kind(),
+        ErrorKind::RedirectLimit
+    );
+
+    let mut none_req = base_stream_req(format!("{}/redir", srv.base_url), Some(certs.ca_pem.clone()));
+    none_req.redirect_policy = crate::client::RedirectPolicy::None;
+    let none_resp = crate::stream::open_http_stream_raw(none_req).unwrap();
+    assert_eq!(none_resp.status, 302);
+    assert_eq!(crate::stream::close_http_stream(none_resp.handle), 0);
+
+    let mut follow_req = base_stream_req(format!("{}/redir", srv.base_url), Some(certs.ca_pem.clone()));
+    follow_req.redirect_policy = crate::client::RedirectPolicy::Follow;
+    follow_req.max_redirects = 2;
+    let follow_resp = crate::stream::open_http_stream_raw(follow_req).unwrap();
+    assert_eq!(follow_resp.status, 200);
+    assert_eq!(follow_resp.redirect_count, 1);
+    let chunk = crate::stream::read_http_stream_chunk_raw(follow_resp.handle, 64).unwrap();
+    assert_eq!(chunk.data, b"reached");
+    assert_eq!(crate::stream::close_http_stream(follow_resp.handle), 0);
+
+    let mut max_req = base_stream_req(format!("{}/hop1", srv.base_url), Some(certs.ca_pem.clone()));
+    max_req.max_redirects = 1;
+    assert_eq!(
+        crate::stream::open_http_stream_raw(max_req).unwrap_err().kind(),
+        ErrorKind::RedirectLimit
+    );
+
+    let down_req = base_stream_req(format!("{}/downgrade", srv.base_url), Some(certs.ca_pem.clone()));
+    assert_eq!(
+        crate::stream::open_http_stream_raw(down_req).unwrap_err().kind(),
+        ErrorKind::InvalidUrl
+    );
+    assert_eq!(http_hits.load(Ordering::Relaxed), 0);
+
+    stop.store(true, Ordering::Release);
+    stop_http.store(true, Ordering::Release);
+    for t in threads {
+        t.join().unwrap();
+    }
+    http_srv.join().unwrap();
+    close_loopback_server(srv.handle).unwrap();
+}
+
+#[test]
+fn download_fresh_resume_restart_416_https_only_mode_and_safety() {
+    let dir = temp_test_dir("download");
+    let certs = gen_test_certs("127.0.0.1");
+    let payload: Vec<u8> = (0..(262_144 + 137)).map(|i| (i % 251) as u8).collect();
+    let payload_srv = payload.clone();
+    let saw_identity = Arc::new(AtomicBool::new(false));
+    let saw_identity_srv = Arc::clone(&saw_identity);
+
+    let http_hits = Arc::new(AtomicU64::new(0));
+    let http_hits_srv = Arc::clone(&http_hits);
+    let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    http_listener.set_nonblocking(true).unwrap();
+    let stop_http = Arc::new(AtomicBool::new(false));
+    let stop_http_srv = Arc::clone(&stop_http);
+    let http_srv = std::thread::spawn(move || {
+        while !stop_http_srv.load(Ordering::Acquire) {
+            if let Ok((mut s, _)) = http_listener.accept() {
+                http_hits_srv.fetch_add(1, Ordering::Relaxed);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno");
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let srv = start_loopback_server(tls_srv_req(&certs, false, 1)).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let base = srv.base_url.clone();
+    let downgrade_target = format!("http://{http_addr}/file");
+    let threads = spawn_worker_pump(srv.handle, srv.workers, Arc::clone(&stop), move |_worker, req| {
+        if let Some((_, ae)) = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+            && ae == "identity"
+        {
+            saw_identity_srv.store(true, Ordering::Release);
+        }
+        let range_hdr = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("range"))
+            .map(|(_, v)| v.as_str());
+        match req.raw_path.as_str() {
+            "/file" => {
+                if let Some(r) = range_hdr
+                    && let Some(off_s) = r.strip_prefix("bytes=").and_then(|s| s.strip_suffix('-'))
+                    && let Ok(off) = off_s.parse::<usize>()
+                {
+                    if off < payload_srv.len() {
+                        let end = payload_srv.len() - 1;
+                        return RawServerRespond {
+                            request_id: req.request_id,
+                            status: 206,
+                            headers: vec![(
+                                "content-range".into(),
+                                format!("bytes {off}-{end}/{}", payload_srv.len()),
+                            )],
+                            body: payload_srv[off..].to_vec(),
+                        };
+                    }
+                    return RawServerRespond {
+                        request_id: req.request_id,
+                        status: 416,
+                        headers: vec![(
+                            "content-range".into(),
+                            format!("bytes */{}", payload_srv.len()),
+                        )],
+                        body: Vec::new(),
+                    };
+                }
+                RawServerRespond {
+                    request_id: req.request_id,
+                    status: 200,
+                    headers: Vec::new(),
+                    body: payload_srv.clone(),
+                }
+            }
+            "/restart" => RawServerRespond {
+                request_id: req.request_id,
+                status: 200,
+                headers: Vec::new(),
+                body: b"fresh-restart-body".to_vec(),
+            },
+            "/redir-https" => RawServerRespond {
+                request_id: req.request_id,
+                status: 302,
+                headers: vec![("location".into(), format!("{base}/file"))],
+                body: Vec::new(),
+            },
+            "/redir-http" => RawServerRespond {
+                request_id: req.request_id,
+                status: 302,
+                headers: vec![("location".into(), downgrade_target.clone())],
+                body: Vec::new(),
+            },
+            _ => RawServerRespond {
+                request_id: req.request_id,
+                status: 404,
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+        }
+    });
+
+    // 1. Fresh download creates 0o600 file and sends Accept-Encoding: identity.
+    let fresh_path = dir.join("fresh.bin");
+    let fresh_res = crate::download::execute_download_raw(base_download_req(
+        format!("{}/file", srv.base_url),
+        &fresh_path,
+        Some(certs.ca_pem.clone()),
+    ))
+    .unwrap();
+    assert_eq!(fresh_res.outcome, crate::download::DownloadOutcome::Downloaded);
+    assert_eq!(fresh_res.status, 200);
+    assert_eq!(fresh_res.total_file_bytes, payload.len() as u64);
+    assert!(saw_identity.load(Ordering::Acquire));
+    assert_eq!(std::fs::read(&fresh_path).unwrap(), payload);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&fresh_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 2. Resume (206) over HTTPS->HTTPS redirect appends remaining bytes cleanly.
+    let part_path = dir.join("resume.bin");
+    std::fs::write(&part_path, &payload[..100_000]).unwrap();
+    let mut resume_req = base_download_req(
+        format!("{}/redir-https", srv.base_url),
+        &part_path,
+        Some(certs.ca_pem.clone()),
+    );
+    resume_req.resume = true;
+    let resume_res = crate::download::execute_download_raw(resume_req).unwrap();
+    assert_eq!(resume_res.outcome, crate::download::DownloadOutcome::Resumed);
+    assert_eq!(resume_res.status, 206);
+    assert_eq!(resume_res.redirect_count, 1);
+    assert_eq!(resume_res.resumed_from_bytes, 100_000);
+    assert_eq!(resume_res.bytes_written, (payload.len() - 100_000) as u64);
+    assert_eq!(resume_res.total_file_bytes, payload.len() as u64);
+    assert_eq!(resume_res.content_range_total, Some(payload.len() as u64));
+    assert_eq!(std::fs::read(&part_path).unwrap(), payload);
+
+    // 3. 416 Range Not Satisfiable leaves file untouched and reports total.
+    let mut sat_req = base_download_req(
+        format!("{}/file", srv.base_url),
+        &part_path,
+        Some(certs.ca_pem.clone()),
+    );
+    sat_req.resume = true;
+    let sat_res = crate::download::execute_download_raw(sat_req).unwrap();
+    assert_eq!(
+        sat_res.outcome,
+        crate::download::DownloadOutcome::RangeNotSatisfiable
+    );
+    assert_eq!(sat_res.status, 416);
+    assert_eq!(sat_res.bytes_written, 0);
+    assert_eq!(sat_res.content_range_total, Some(payload.len() as u64));
+    assert_eq!(std::fs::read(&part_path).unwrap(), payload);
+
+    // 4. 200 OK on resume truncates and restarts cleanly.
+    let restart_path = dir.join("restart.bin");
+    std::fs::write(&restart_path, vec![0xAAu8; 50_000]).unwrap();
+    let mut restart_req = base_download_req(
+        format!("{}/restart", srv.base_url),
+        &restart_path,
+        Some(certs.ca_pem.clone()),
+    );
+    restart_req.resume = true;
+    let restart_res = crate::download::execute_download_raw(restart_req).unwrap();
+    assert_eq!(restart_res.outcome, crate::download::DownloadOutcome::Restarted);
+    assert_eq!(restart_res.status, 200);
+    assert_eq!(std::fs::read(&restart_path).unwrap(), b"fresh-restart-body");
+
+    // 5. httpsOnly rejects initial http:// URL and HTTPS->HTTP redirect hop.
+    let blocked_path = dir.join("blocked.bin");
+    let http_err = crate::download::execute_download_raw(base_download_req(
+        format!("http://{http_addr}/file"),
+        &blocked_path,
+        Some(certs.ca_pem.clone()),
+    ))
+    .unwrap_err();
+    assert_eq!(http_err.kind(), ErrorKind::InvalidUrl);
+    let downgrade_err = crate::download::execute_download_raw(base_download_req(
+        format!("{}/redir-http", srv.base_url),
+        &blocked_path,
+        Some(certs.ca_pem.clone()),
+    ))
+    .unwrap_err();
+    assert_eq!(downgrade_err.kind(), ErrorKind::InvalidUrl);
+    assert!(!blocked_path.exists());
+    assert_eq!(http_hits.load(Ordering::Relaxed), 0);
+
+    // 6. Reject directory and symlink destinations.
+    let dir_err = crate::download::execute_download_raw(base_download_req(
+        format!("{}/file", srv.base_url),
+        &dir,
+        Some(certs.ca_pem.clone()),
+    ))
+    .unwrap_err();
+    assert_eq!(dir_err.kind(), ErrorKind::IoError);
+    #[cfg(unix)]
+    {
+        let link = dir.join("link.bin");
+        std::os::unix::fs::symlink(&fresh_path, &link).unwrap();
+        let sym_err = crate::download::execute_download_raw(base_download_req(
+            format!("{}/file", srv.base_url),
+            &link,
+            Some(certs.ca_pem.clone()),
+        ))
+        .unwrap_err();
+        assert_eq!(sym_err.kind(), ErrorKind::IoError);
+    }
+
+    stop.store(true, Ordering::Release);
+    stop_http.store(true, Ordering::Release);
+    for t in threads {
+        t.join().unwrap();
+    }
+    http_srv.join().unwrap();
+    close_loopback_server(srv.handle).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_mid_stream_cancel_preserves_partial_bytes() {
+    let dir = temp_test_dir("download-cancel");
+    let dest = dir.join("partial.bin");
+    let certs = gen_test_certs("127.0.0.1");
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_srv);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut conns = Vec::new();
+        while !stop_flag.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    let stop_inner = Arc::clone(&stop_flag);
+                    conns.push(std::thread::spawn(move || {
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut req_buf = [0u8; 4096];
+                        let _ = sock.read(&mut req_buf);
+                        let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(hdr.as_bytes());
+                        let first = b"partial-prefix";
+                        let _ = write!(sock, "{:x}\r\n", first.len());
+                        let _ = sock.write_all(first);
+                        let _ = sock.write_all(b"\r\n");
+                        let _ = sock.flush();
+                        while !stop_inner.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        for c in conns {
+            let _ = c.join();
+        }
+    });
+
+    let cancel_id = crate::client::cancel_new();
+    let mut req = base_download_req(format!("http://{addr}/slow"), &dest, Some(certs.ca_pem));
+    req.https_only = false;
+    req.cancel_handle = cancel_id;
+    let dest_watch = dest.clone();
+    let triggerer = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if std::fs::read(&dest_watch).ok().as_deref() == Some(b"partial-prefix") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(crate::client::cancel_trigger(cancel_id), 0);
+    });
+    let res = crate::download::execute_download_raw(req);
+    stop_srv.store(true, Ordering::Release);
+    triggerer.join().unwrap();
+    server.join().unwrap();
+    assert_eq!(res.unwrap_err().kind(), ErrorKind::Aborted);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"partial-prefix");
+    assert_eq!(crate::client::cancel_free(cancel_id), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c_abi_stream_download_and_cancel_roundtrip() {
+    let dir = temp_test_dir("cabi-stream-dl");
+    let dest = dir.join("out.bin");
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_srv);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut req_buf = [0u8; 4096];
+                    let _ = sock.read(&mut req_buf);
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                    );
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let url = format!("http://{addr}/hello");
+    let mut stream_frame = vec![BIN_WIRE_VERSION, 2, 2];
+    stream_frame.extend_from_slice(&5000u64.to_le_bytes());
+    stream_frame.extend_from_slice(&5000u64.to_le_bytes());
+    stream_frame.extend_from_slice(&3u32.to_le_bytes());
+    stream_frame.extend_from_slice(&0u64.to_le_bytes());
+    bin_put_bytes_u32(&mut stream_frame, b"GET");
+    bin_put_bytes_u32(&mut stream_frame, url.as_bytes());
+    bin_put_bytes_u32(&mut stream_frame, b"");
+    for _ in 0..7 {
+        bin_put_bytes_u32(&mut stream_frame, b"");
+    }
+    bin_write_headers(&mut stream_frame, &[]);
+
+    let mut out_ptr: *const u8 = std::ptr::null();
+    let mut out_len: usize = 0;
+    assert_eq!(
+        unsafe {
+            crate::tky_tls_stream_open_bin(
+                stream_frame.as_ptr(),
+                stream_frame.len(),
+                &mut out_ptr,
+                &mut out_len,
+            )
+        },
+        STATUS_OK
+    );
+    let open_bytes = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+    assert_eq!(open_bytes[0], 1);
+    let handle = u64::from_le_bytes(open_bytes[1..9].try_into().unwrap()) as i64;
+    let status = u16::from_le_bytes(open_bytes[9..11].try_into().unwrap());
+    assert_eq!(status, 200);
+
+    assert_eq!(
+        unsafe { crate::tky_tls_stream_read_chunk_bin(handle, 16, &mut out_ptr, &mut out_len) },
+        STATUS_OK
+    );
+    let chunk_bytes = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+    assert_eq!(chunk_bytes[0], 1);
+    assert_eq!(chunk_bytes[1], 0);
+    assert_eq!(&chunk_bytes[6..], b"hello");
+    assert_eq!(crate::tky_tls_stream_close(handle), 0);
+
+    let mut dl_frame = vec![BIN_WIRE_VERSION, 2 | 64, 2];
+    dl_frame.extend_from_slice(&5000u64.to_le_bytes());
+    dl_frame.extend_from_slice(&5000u64.to_le_bytes());
+    dl_frame.extend_from_slice(&3u32.to_le_bytes());
+    dl_frame.extend_from_slice(&0u64.to_le_bytes());
+    dl_frame.extend_from_slice(&0u64.to_le_bytes());
+    bin_put_bytes_u32(&mut dl_frame, url.as_bytes());
+    bin_put_bytes_u32(&mut dl_frame, dest.to_str().unwrap().as_bytes());
+    for _ in 0..7 {
+        bin_put_bytes_u32(&mut dl_frame, b"");
+    }
+    bin_write_headers(&mut dl_frame, &[]);
+    assert_eq!(
+        unsafe {
+            crate::tky_tls_download_bin(dl_frame.as_ptr(), dl_frame.len(), &mut out_ptr, &mut out_len)
+        },
+        STATUS_OK
+    );
+    let dl_bytes = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+    assert_eq!(dl_bytes[0], 1);
+    assert_eq!(dl_bytes[1], crate::download::DownloadOutcome::Downloaded as u8);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+
+    let c = crate::tky_tls_cancel_new();
+    assert!(c > 0);
+    assert_eq!(crate::tky_tls_cancel_trigger(c), 0);
+    assert_eq!(crate::tky_tls_cancel_free(c), 0);
+
+    stop_srv.store(true, Ordering::Release);
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

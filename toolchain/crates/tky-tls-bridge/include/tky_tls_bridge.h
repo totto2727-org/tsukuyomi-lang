@@ -41,6 +41,35 @@ int32_t tky_tls_server_respond_bin(
     size_t* out_len
 );
 
+/* Cooperative cancellation handles for streaming HTTP and file downloads. */
+int64_t tky_tls_cancel_new(void);
+int64_t tky_tls_cancel_trigger(int64_t cancel_handle);
+int64_t tky_tls_cancel_free(int64_t cancel_handle);
+
+/* Streaming HTTP response handles (zero full-body RAM buffering). */
+int32_t tky_tls_stream_open_bin(
+    const uint8_t* in_ptr,
+    size_t in_len,
+    const uint8_t** out_ptr,
+    size_t* out_len
+);
+int32_t tky_tls_stream_read_chunk_bin(
+    int64_t handle,
+    int64_t max_bytes,
+    const uint8_t** out_ptr,
+    size_t* out_len
+);
+int64_t tky_tls_stream_close(int64_t handle);
+int64_t tky_tls_stream_abort(int64_t handle);
+
+/* Streaming resumable HTTP/HTTPS file download (zero full-file RAM buffering). */
+int32_t tky_tls_download_bin(
+    const uint8_t* in_ptr,
+    size_t in_len,
+    const uint8_t** out_ptr,
+    size_t* out_len
+);
+
 #ifdef __cplusplus
 }
 #endif

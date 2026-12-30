@@ -2,7 +2,7 @@
 
 `std/crypto_backend` owns its target-specific crypto backends through `tky.pkg`:
 
-- `native`: `backend_native.tky` binds `tky_crypto_dispatch` and `tky_rt_file_content_sig` from `libtky_crypto_bridge.a`.
+- `native`: `backend_native.tky` binds `tky_crypto_dispatch`, `tky_rt_file_content_sig`, and streaming `tky_crypto_sha256_file_bin` (backed by 64 KiB `aws-lc-rs` `tky_crypto_file_digest`) from `libtky_crypto_bridge.a`.
 - `wasm-jspi`: `backend_wasm_jspi.tky` declares `foreign wasm pure async "tky_crypto" "dispatch"`, and `target wasm-jspi { js_host [...] }` attaches `crypto_host.mjs`.
 - `wasm-cm`: `backend_wasm_cm.tky` provides pure Tsukuyomi SHA-256 (op 1), HMAC-SHA256 (op 3), timing-safe comparison (op 5), HKDF-SHA256 Expand (op 9), and ChaCha20 block (op 12) with zero external Wasm imports, preserving the WASI 0.2 17-import invariant. Unsupported ops fail closed via the statically linked `tky_crypto_unsupported_trap` runtime trap.
 

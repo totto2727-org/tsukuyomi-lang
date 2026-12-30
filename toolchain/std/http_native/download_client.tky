@@ -1,0 +1,235 @@
+-- Selective-link resumable HTTPS/HTTP file download client backed by crates/tky-tls-bridge.
+-- Streams response bytes directly to disk (zero full-file heap buffering).
+
+foreign rust "tky_tls_download_bin" fn rtTlsDownloadBin : MutableBuffer -> MutableBuffer with { Ffi, Fs }
+
+pub(all) type DownloadOutcome =
+  | Downloaded
+  | Resumed
+  | Restarted
+  | RangeNotSatisfiable
+
+pub(all) record DownloadConfig {
+  connectTimeoutMs : Int,
+  idleTimeoutMs : Int,
+  redirectPolicy : RedirectPolicy,
+  maxRedirects : Int,
+  maxBytes : Int,
+  httpsOnly : Bool,
+  acceptEncodingIdentity : Bool,
+  allowHttp2 : Bool,
+  caCertPem : String,
+  sslCertFile : String,
+  sslCertDir : String,
+  httpProxy : String,
+  httpsProxy : String,
+  noProxy : String,
+  ignoreEnvProxy : Bool,
+  poolKey : String,
+  crlPems : Array String,
+  crlOnlyEndEntity : Bool
+}
+
+pub(all) record DownloadResult {
+  outcome : DownloadOutcome,
+  status : Int,
+  httpVersion : String,
+  finalUrl : String,
+  redirectCount : Int,
+  resumedFromBytes : Int,
+  bytesWritten : Int,
+  totalFileBytes : Int,
+  contentRangeTotal : Option Int,
+  headers : Map String String
+}
+
+pub fn defaultDownloadConfig : Unit -> DownloadConfig
+pub fn defaultDownloadConfig () =
+  DownloadConfig {
+    connectTimeoutMs = 15000,
+    idleTimeoutMs = 60000,
+    redirectPolicy = RedirectFollow,
+    maxRedirects = 5,
+    maxBytes = 0,
+    httpsOnly = true,
+    acceptEncodingIdentity = true,
+    allowHttp2 = true,
+    caCertPem = "",
+    sslCertFile = "",
+    sslCertDir = "",
+    httpProxy = "",
+    httpsProxy = "",
+    noProxy = "",
+    ignoreEnvProxy = false,
+    poolKey = "",
+    crlPems = [],
+    crlOnlyEndEntity = false
+  }
+
+pub fn validateDownloadConfig : DownloadConfig -> Result Unit @platform.HttpError
+pub fn validateDownloadConfig cfg =
+  if cfg.connectTimeoutMs <= 0 || cfg.idleTimeoutMs <= 0 then
+    Err (@platform.HttpError {
+      kind = @platform.InvalidUrl,
+      status = 0,
+      message = "HTTP download timeouts must be positive milliseconds"
+    })
+  else if cfg.maxRedirects < 0 || cfg.maxRedirects > 4294967295 then
+    Err (@platform.HttpError {
+      kind = @platform.InvalidUrl,
+      status = 0,
+      message = "maxRedirects must fit an unsigned 32-bit integer"
+    })
+  else if cfg.maxBytes < 0 then
+    Err (@platform.HttpError {
+      kind = @platform.InvalidUrl,
+      status = 0,
+      message = "maxBytes must be non-negative"
+    })
+  else if @array.len cfg.crlPems > 65535 then
+    Err (@platform.HttpError {
+      kind = @platform.InvalidUrl,
+      status = 0,
+      message = "too many CRL PEM entries for the binary wire"
+    })
+  else
+    validateCrlPemsLoop cfg.crlPems 0 (@array.len cfg.crlPems)
+
+fn encodeDownloadBin : DownloadConfig -> CancelToken -> String -> String -> Bool -> MutableBuffer with { Mut }
+fn encodeDownloadBin cfg token url destPath resume =
+  let b = @mutableBuffer.withCapacity (160 + @str.len url + @str.len destPath)
+  let _ = @mutableBuffer.pushByte b 1
+  let hasCrls = @array.len cfg.crlPems > 0
+  let flags =
+    (if cfg.allowHttp2 then 1 else 0)
+      + (if cfg.ignoreEnvProxy then 2 else 0)
+      + (if cfg.crlOnlyEndEntity then 4 else 0)
+      + (if hasCrls then 8 else 0)
+      + (if cfg.httpsOnly then 16 else 0)
+      + (if resume then 32 else 0)
+      + (if cfg.acceptEncodingIdentity then 64 else 0)
+  let _ = @mutableBuffer.pushByte b flags
+  let _ = @mutableBuffer.pushByte b (redirectPolicyCode cfg.redirectPolicy)
+  let connectMs = if cfg.connectTimeoutMs > cfg.idleTimeoutMs then cfg.idleTimeoutMs else cfg.connectTimeoutMs
+  let _ = binPutU64 b connectMs
+  let _ = binPutU64 b cfg.idleTimeoutMs
+  let _ = binPutU32 b cfg.maxRedirects
+  let _ = binPutU64 b cfg.maxBytes
+  let _ = binPutU64 b (if token.cancelHandle > 0 then token.cancelHandle else 0)
+  let _ = binPutBytesU32 b url
+  let _ = binPutBytesU32 b destPath
+  let _ = binPutBytesU32 b cfg.caCertPem
+  let pemOnly = @str.len cfg.caCertPem > 0
+  let _ = binPutBytesU32 b (if pemOnly then "" else cfg.sslCertFile)
+  let _ = binPutBytesU32 b (if pemOnly then "" else cfg.sslCertDir)
+  let _ = binPutBytesU32 b (@str.trim cfg.httpProxy)
+  let _ = binPutBytesU32 b (@str.trim cfg.httpsProxy)
+  let _ = binPutBytesU32 b (@str.trim cfg.noProxy)
+  let _ = binPutBytesU32 b cfg.poolKey
+  let _ = binPutU16 b 0
+  let _ =
+    if hasCrls then
+      let count = @array.len cfg.crlPems
+      let _ = binPutU16 b count
+      binWriteCrlPemsLoop b cfg.crlPems 0 count
+    else ()
+  b
+
+fn decodeDownloadOutcome : Int -> DownloadOutcome ! [@platform.HttpError]
+fn decodeDownloadOutcome code =
+  if code == 0 then Downloaded
+  else if code == 1 then Resumed
+  else if code == 2 then Restarted
+  else if code == 3 then RangeNotSatisfiable
+  else
+    raise (@platform.HttpError {
+      kind = @platform.BadResponse,
+      status = 0,
+      message = "unknown download outcome code from TLS bridge"
+    })
+
+fn decodeDownloadBin : MutableBuffer -> DownloadResult ! [@platform.HttpError] with { Mut }
+fn decodeDownloadBin b =
+  let total = @mutableBuffer.len b
+  if total < 1 then
+    raise (@platform.HttpError { kind = @platform.BadResponse, status = 0, message = "empty TLS bridge download response" })
+  else if @mutableBuffer.at b 0 == 0 then
+    binRaiseErr b total "TLS HTTP download failed"
+  else if total < 48 then
+    raise (@platform.HttpError { kind = @platform.BadResponse, status = 0, message = "truncated TLS bridge download response" })
+  else
+    let ver = binVersionFromCode (@mutableBuffer.at b 8)
+    let hasCrTotal = @mutableBuffer.at b 33 != 0
+    let outcome = decodeDownloadOutcome (@mutableBuffer.at b 1)
+    let status = binReadU16 b 2
+    let redir = binReadU32 b 4
+    let resumedFrom = binReadU64 b 9
+    let bytesWritten = binReadU64 b 17
+    let totalFileBytes = binReadU64 b 25
+    let crTotal = if hasCrTotal then Some (binReadU64 b 34) else None
+    let flen = binReadU32 b 42
+    let fp = 46
+    let fend = fp + flen
+    if fend + 2 > total then
+      raise (@platform.HttpError { kind = @platform.BadResponse, status = status, message = "truncated final_url in download response" })
+    else
+      let finalUrl = if flen == 0 then "" else @mutableBuffer.sliceClamped b fp fend
+      let hcount = binReadU16 b fend
+      let (hdrs, hp) =
+        if hcount == 0 then (@map.empty (), fend + 2)
+        else binReadHeadersLoop b (fend + 2) hcount total (@mutableMap.new ())
+      if hp < 0 then
+        raise (@platform.HttpError { kind = @platform.BadResponse, status = status, message = "truncated headers in download response" })
+      else
+        DownloadResult {
+          outcome = outcome,
+          status = status,
+          httpVersion = ver,
+          finalUrl = finalUrl,
+          redirectCount = redir,
+          resumedFromBytes = resumedFrom,
+          bytesWritten = bytesWritten,
+          totalFileBytes = totalFileBytes,
+          contentRangeTotal = crTotal,
+          headers = hdrs
+        }
+
+fn executeDownload : DownloadConfig -> CancelToken -> String -> String -> Bool -> DownloadResult ! [@platform.HttpError] with { Ffi, Fs }
+fn executeDownload cfg token url destPath resume =
+  match validateDownloadConfig cfg with
+    | Err err -> raise err
+    | Ok () ->
+      let urlOk = if cfg.httpsOnly then isAllowedHttpsScheme url else isAllowedScheme url
+      if not urlOk then
+        raise (@platform.HttpError {
+          kind = @platform.InvalidUrl,
+          status = 0,
+          message = "disallowed or invalid download URL: " ++ url
+        })
+      else if @str.len destPath == 0 || hasNulByteLoop destPath 0 (@str.len destPath) then
+        raise (@platform.HttpError {
+          kind = @platform.InvalidUrl,
+          status = 0,
+          message = "invalid download destination path"
+        })
+      else
+        @mut.withLocalMut (\() ->
+          let payload = encodeDownloadBin cfg token url destPath resume
+          let rawResp = rtTlsDownloadBin payload
+          decodeDownloadBin rawResp)
+
+pub fn downloadToFileWithCancel : DownloadConfig -> CancelToken -> String -> String -> DownloadResult ! [@platform.HttpError] with { Ffi, Fs }
+pub fn downloadToFileWithCancel cfg token url destPath =
+  executeDownload cfg token url destPath false
+
+pub fn downloadToFile : DownloadConfig -> String -> String -> DownloadResult ! [@platform.HttpError] with { Ffi, Fs }
+pub fn downloadToFile cfg url destPath =
+  downloadToFileWithCancel cfg (noCancelToken ()) url destPath
+
+pub fn downloadResumeWithCancel : DownloadConfig -> CancelToken -> String -> String -> DownloadResult ! [@platform.HttpError] with { Ffi, Fs }
+pub fn downloadResumeWithCancel cfg token url destPath =
+  executeDownload cfg token url destPath true
+
+pub fn downloadResume : DownloadConfig -> String -> String -> DownloadResult ! [@platform.HttpError] with { Ffi, Fs }
+pub fn downloadResume cfg url destPath =
+  downloadResumeWithCancel cfg (noCancelToken ()) url destPath

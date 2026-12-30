@@ -1,0 +1,280 @@
+-- Selective-link streaming HTTP/1.1 + HTTP/2 client backed by crates/tky-tls-bridge.
+-- Foreign rust declarations are package-private so MIR DCE strips them when unused.
+
+foreign rust "tky_tls_cancel_new" fn rtTlsCancelNew : Unit -> Int with { Ffi }
+foreign rust "tky_tls_cancel_trigger" fn rtTlsCancelTrigger : Int -> Int with { Ffi }
+foreign rust "tky_tls_cancel_free" fn rtTlsCancelFree : Int -> Int with { Ffi }
+foreign rust "tky_tls_stream_open_bin" fn rtTlsStreamOpenBin : MutableBuffer -> MutableBuffer with { Ffi }
+foreign rust "tky_tls_stream_read_chunk_bin" fn rtTlsStreamReadChunkBin : Int -> Int -> MutableBuffer with { Ffi }
+foreign rust "tky_tls_stream_close" fn rtTlsStreamClose : Int -> Int with { Ffi }
+foreign rust "tky_tls_stream_abort" fn rtTlsStreamAbort : Int -> Int with { Ffi }
+
+pub(all) type RedirectPolicy =
+  | RedirectError
+  | RedirectNone
+  | RedirectFollow
+
+pub(all) record CancelToken {
+  cancelHandle : Int
+}
+
+pub(all) record StreamConfig {
+  connectTimeoutMs : Int,
+  idleTimeoutMs : Int,
+  redirectPolicy : RedirectPolicy,
+  maxRedirects : Int,
+  httpsOnly : Bool,
+  allowHttp2 : Bool,
+  caCertPem : String,
+  sslCertFile : String,
+  sslCertDir : String,
+  httpProxy : String,
+  httpsProxy : String,
+  noProxy : String,
+  ignoreEnvProxy : Bool,
+  poolKey : String,
+  crlPems : Array String,
+  crlOnlyEndEntity : Bool
+}
+
+pub(all) record StreamResponse {
+  streamHandle : Int,
+  status : Int,
+  httpVersion : String,
+  finalUrl : String,
+  redirectCount : Int,
+  headers : Map String String
+}
+
+pub(all) record StreamChunk {
+  eof : Bool,
+  data : String
+}
+
+pub fn maxStreamChunkBytes : Unit -> Int
+pub fn maxStreamChunkBytes () = 1048576
+
+pub fn noCancelToken : Unit -> CancelToken
+pub fn noCancelToken () = CancelToken { cancelHandle = 0 }
+
+pub fn cancelTokenNew : Unit -> CancelToken with { Ffi }
+pub fn cancelTokenNew () = CancelToken { cancelHandle = rtTlsCancelNew () }
+
+pub fn cancelTokenTrigger : CancelToken -> Unit with { Ffi }
+pub fn cancelTokenTrigger token =
+  let _ = rtTlsCancelTrigger token.cancelHandle
+  ()
+
+pub fn cancelTokenFree : CancelToken -> Unit with { Ffi }
+pub fn cancelTokenFree token =
+  let _ = rtTlsCancelFree token.cancelHandle
+  ()
+
+pub fn defaultStreamConfig : Unit -> StreamConfig
+pub fn defaultStreamConfig () =
+  StreamConfig {
+    connectTimeoutMs = 15000,
+    idleTimeoutMs = 30000,
+    redirectPolicy = RedirectFollow,
+    maxRedirects = 5,
+    httpsOnly = false,
+    allowHttp2 = true,
+    caCertPem = "",
+    sslCertFile = "",
+    sslCertDir = "",
+    httpProxy = "",
+    httpsProxy = "",
+    noProxy = "",
+    ignoreEnvProxy = false,
+    poolKey = "",
+    crlPems = [],
+    crlOnlyEndEntity = false
+  }
+
+pub fn validateStreamConfig : StreamConfig -> Result Unit @platform.HttpError
+pub fn validateStreamConfig cfg =
+  if cfg.connectTimeoutMs <= 0 || cfg.idleTimeoutMs <= 0 then
+    Err (@platform.HttpError {
+      kind = @platform.InvalidUrl,
+      status = 0,
+      message = "HTTP stream timeouts must be positive milliseconds"
+    })
+  else if cfg.maxRedirects < 0 || cfg.maxRedirects > 4294967295 then
+    Err (@platform.HttpError {
+      kind = @platform.InvalidUrl,
+      status = 0,
+      message = "maxRedirects must fit an unsigned 32-bit integer"
+    })
+  else if @array.len cfg.crlPems > 65535 then
+    Err (@platform.HttpError {
+      kind = @platform.InvalidUrl,
+      status = 0,
+      message = "too many CRL PEM entries for the binary wire"
+    })
+  else
+    validateCrlPemsLoop cfg.crlPems 0 (@array.len cfg.crlPems)
+
+fn redirectPolicyCode : RedirectPolicy -> Int
+fn redirectPolicyCode policy =
+  match policy with
+    | RedirectError -> 0
+    | RedirectNone -> 1
+    | RedirectFollow -> 2
+
+fn encodeStreamOpenBin : @platform.HttpRequest -> StreamConfig -> CancelToken -> MutableBuffer with { Mut }
+fn encodeStreamOpenBin req cfg token =
+  let @platform.HttpRequest { headers, body, method, url } = req
+  let effMethod = if @str.len method == 0 then "GET" else method
+  let b = @mutableBuffer.withCapacity (160 + @str.len url + @str.len body)
+  let _ = @mutableBuffer.pushByte b 1
+  let hasCrls = @array.len cfg.crlPems > 0
+  let flags =
+    (if cfg.allowHttp2 then 1 else 0)
+      + (if cfg.ignoreEnvProxy then 2 else 0)
+      + (if cfg.crlOnlyEndEntity then 4 else 0)
+      + (if hasCrls then 8 else 0)
+      + (if cfg.httpsOnly then 16 else 0)
+  let _ = @mutableBuffer.pushByte b flags
+  let _ = @mutableBuffer.pushByte b (redirectPolicyCode cfg.redirectPolicy)
+  let connectMs = if cfg.connectTimeoutMs > cfg.idleTimeoutMs then cfg.idleTimeoutMs else cfg.connectTimeoutMs
+  let _ = binPutU64 b connectMs
+  let _ = binPutU64 b cfg.idleTimeoutMs
+  let _ = binPutU32 b cfg.maxRedirects
+  let _ = binPutU64 b (if token.cancelHandle > 0 then token.cancelHandle else 0)
+  let _ = binPutBytesU32 b effMethod
+  let _ = binPutBytesU32 b url
+  let _ = binPutBytesU32 b body
+  let _ = binPutBytesU32 b cfg.caCertPem
+  let pemOnly = @str.len cfg.caCertPem > 0
+  let _ = binPutBytesU32 b (if pemOnly then "" else cfg.sslCertFile)
+  let _ = binPutBytesU32 b (if pemOnly then "" else cfg.sslCertDir)
+  let _ = binPutBytesU32 b (@str.trim cfg.httpProxy)
+  let _ = binPutBytesU32 b (@str.trim cfg.httpsProxy)
+  let _ = binPutBytesU32 b (@str.trim cfg.noProxy)
+  let _ = binPutBytesU32 b cfg.poolKey
+  let _ = binWriteHeaders b headers
+  let _ =
+    if hasCrls then
+      let count = @array.len cfg.crlPems
+      let _ = binPutU16 b count
+      binWriteCrlPemsLoop b cfg.crlPems 0 count
+    else ()
+  b
+
+fn decodeStreamOpenBin : MutableBuffer -> StreamResponse ! [@platform.HttpError] with { Mut }
+fn decodeStreamOpenBin b =
+  let total = @mutableBuffer.len b
+  if total < 1 then
+    raise (@platform.HttpError { kind = @platform.BadResponse, status = 0, message = "empty TLS bridge stream_open response" })
+  else if @mutableBuffer.at b 0 == 0 then
+    binRaiseErr b total "TLS HTTP stream open failed"
+  else if total < 22 then
+    raise (@platform.HttpError { kind = @platform.BadResponse, status = 0, message = "truncated TLS bridge stream_open response" })
+  else
+    let ver = binVersionFromCode (@mutableBuffer.at b 15)
+    let streamId = binReadU64 b 1
+    let status = binReadU16 b 9
+    let redir = binReadU32 b 11
+    let flen = binReadU32 b 16
+    let fp = 20
+    let fend = fp + flen
+    if fend + 2 > total then
+      raise (@platform.HttpError { kind = @platform.BadResponse, status = status, message = "truncated final_url in stream_open response" })
+    else
+      let finalUrl = if flen == 0 then "" else @mutableBuffer.sliceClamped b fp fend
+      let hcount = binReadU16 b fend
+      let (hdrs, hp) =
+        if hcount == 0 then (@map.empty (), fend + 2)
+        else binReadHeadersLoop b (fend + 2) hcount total (@mutableMap.new ())
+      if hp < 0 then
+        raise (@platform.HttpError { kind = @platform.BadResponse, status = status, message = "truncated headers in stream_open response" })
+      else
+        StreamResponse {
+          streamHandle = streamId,
+          status = status,
+          httpVersion = ver,
+          finalUrl = finalUrl,
+          redirectCount = redir,
+          headers = hdrs
+        }
+
+fn decodeStreamChunkBin : MutableBuffer -> StreamChunk ! [@platform.HttpError] with { Mut }
+fn decodeStreamChunkBin b =
+  let total = @mutableBuffer.len b
+  if total < 1 then
+    raise (@platform.HttpError { kind = @platform.BadResponse, status = 0, message = "empty TLS bridge stream_read_chunk response" })
+  else if @mutableBuffer.at b 0 == 0 then
+    binRaiseErr b total "TLS HTTP stream read failed"
+  else if total < 6 then
+    raise (@platform.HttpError { kind = @platform.BadResponse, status = 0, message = "truncated TLS bridge stream_read_chunk response" })
+  else
+    let eof = @mutableBuffer.at b 1 != 0
+    let clen = binReadU32 b 2
+    let cp = 6
+    let cend = cp + clen
+    if cend > total then
+      raise (@platform.HttpError { kind = @platform.BadResponse, status = 0, message = "truncated chunk payload in stream_read_chunk response" })
+    else
+      let data = if clen == 0 then "" else @mutableBuffer.sliceClamped b cp cend
+      StreamChunk { eof = eof, data = data }
+
+pub fn openStreamWithCancel : StreamConfig -> CancelToken -> @platform.HttpRequest -> StreamResponse ! [@platform.HttpError] with { Ffi }
+pub fn openStreamWithCancel cfg token req =
+  match validateStreamConfig cfg with
+    | Err err -> raise err
+    | Ok () ->
+      let @platform.HttpRequest { headers, body = _body, method = _method, url } = req
+      let urlOk = if cfg.httpsOnly then isAllowedHttpsScheme url else isAllowedScheme url
+      if not urlOk then
+        raise (@platform.HttpError {
+          kind = @platform.InvalidUrl,
+          status = 0,
+          message = "disallowed or invalid HTTP stream URL: " ++ url
+        })
+      else
+        match validateRequestHeaders headers with
+          | Err msg ->
+            raise (@platform.HttpError {
+              kind = @platform.InvalidUrl,
+              status = 0,
+              message = msg
+            })
+          | Ok () ->
+            @mut.withLocalMut (\() ->
+              let payload = encodeStreamOpenBin req cfg token
+              let rawResp = rtTlsStreamOpenBin payload
+              decodeStreamOpenBin rawResp)
+
+pub fn openStream : StreamConfig -> @platform.HttpRequest -> StreamResponse ! [@platform.HttpError] with { Ffi }
+pub fn openStream cfg req =
+  openStreamWithCancel cfg (noCancelToken ()) req
+
+pub fn readStreamChunk : StreamResponse -> Int -> StreamChunk ! [@platform.HttpError] with { Ffi }
+pub fn readStreamChunk resp maxBytes =
+  if resp.streamHandle <= 0 then
+    raise (@platform.HttpError {
+      kind = @platform.InvalidUrl,
+      status = 0,
+      message = "invalid stream handle"
+    })
+  else if maxBytes <= 0 then
+    raise (@platform.HttpError {
+      kind = @platform.InvalidUrl,
+      status = 0,
+      message = "maxBytes must be positive"
+    })
+  else
+    let capped = if maxBytes > 1048576 then 1048576 else maxBytes
+    @mut.withLocalMut (\() ->
+      let rawResp = rtTlsStreamReadChunkBin resp.streamHandle capped
+      decodeStreamChunkBin rawResp)
+
+pub fn closeStream : StreamResponse -> Unit with { Ffi }
+pub fn closeStream resp =
+  let _ = rtTlsStreamClose resp.streamHandle
+  ()
+
+pub fn abortStream : StreamResponse -> Unit with { Ffi }
+pub fn abortStream resp =
+  let _ = rtTlsStreamAbort resp.streamHandle
+  ()
