@@ -1,10 +1,12 @@
 -- Canonical 32-way CHAMP persistent map backing @map.* (zero unsafe, seedWasm-compatible).
+-- Small maps (1..8 entries) use a flat sorted CLeaf(ks, vs) to avoid branch allocations.
 -- Internal keyHash/keyEq/keyCmp are lowered directly by compiler/mir_lower_ext/lower_containers.tky.
 
 pub(all) type ChampNode k v =
   | CBranch Int Int (Array k) (Array v) (Array (ChampNode k v))
   | CCollision Int (Array k) (Array v)
   | CEmpty
+  | CLeaf (Array k) (Array v)
 
 pub(all) record MapData k v {
   root : ChampNode k v,
@@ -101,10 +103,54 @@ fn mkPairNode k1 v1 h1 k2 v2 h2 shift =
     else
       CBranch (@int.bitOr (@int.shl 1 f1) (@int.shl 1 f2)) 0 [k2, k1] [v2, v1] []
 
+fn findSortedInsertPos : Array k -> k -> Int -> Int -> Int
+fn findSortedInsertPos ks k lo hi =
+  if lo >= hi then lo
+  else
+    let mid = lo + (hi - lo) / 2
+    if mid >= 0 && mid < @array.len ks then
+      if keyCmp (@array.at ks mid) k < 0 then findSortedInsertPos ks k (mid + 1) hi
+      else findSortedInsertPos ks k lo mid
+    else lo
+
+fn promoteLeafLoop : Array k -> Array v -> Int -> Int -> ChampNode k v -> ChampNode k v
+fn promoteLeafLoop ks vs i n acc =
+  if i >= 0 && i < n && i < @array.len ks && i < @array.len vs then
+    let ek = @array.at ks i
+    let ev = @array.at vs i
+    let eh = mixHash (keyHash ek)
+    let (acc2, _) = insertNode acc ek ev eh 0
+    promoteLeafLoop ks vs (i + 1) n acc2
+  else acc
+
+fn demoteSplitLoop : MutableArray (k, v) -> Int -> Int -> MutableArray k -> MutableArray v -> Unit with { Mut }
+fn demoteSplitLoop buf i n ks vs =
+  if i >= 0 && i < n && i < @mutableArray.len buf then
+    let (k, v) = @mutableArray.at buf i
+    let _ = @mutableArray.push ks k
+    let _ = @mutableArray.push vs v
+    demoteSplitLoop buf (i + 1) n ks vs
+  else ()
+
+fn demoteToLeaf : ChampNode k v -> Int -> ChampNode k v
+fn demoteToLeaf node sz =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableArray.withCapacity sz
+    let _ = collectPairs node buf
+    let n = @mutableArray.len buf
+    let _ = sortPairsInPlace buf n
+    let ks = @mutableArray.withCapacity n
+    let vs = @mutableArray.withCapacity n
+    let _ = demoteSplitLoop buf 0 n ks vs
+    CLeaf (@mutableArray.toArray ks) (@mutableArray.toArray vs))
+
 fn insertNode : ChampNode k v -> k -> v -> Int -> Int -> (ChampNode k v, Int)
 fn insertNode node k v h shift =
   match node with
     | CEmpty -> (CBranch (@int.shl 1 (@int.bitAnd (@int.ushr h shift) 31)) 0 [k] [v] [], 1)
+    | CLeaf ks vs ->
+      let promoted = promoteLeafLoop ks vs 0 (@array.len ks) CEmpty
+      insertNode promoted k v h shift
     | CCollision ch ks vs ->
       let idx = findColIdx ks k 0
       if idx >= 0 && idx < @array.len vs then
@@ -152,6 +198,7 @@ fn isSingleNode : ChampNode k v -> Bool
 fn isSingleNode node =
   match node with
     | CEmpty -> false
+    | CLeaf ks _ -> @array.len ks == 1
     | CCollision _ ks _ -> @array.len ks == 1
     | CBranch dm nm ks _ _ -> nm == 0 && @array.len ks == 1 && popcount32 dm == 1
 
@@ -159,6 +206,7 @@ fn isEmptyNode : ChampNode k v -> Bool
 fn isEmptyNode node =
   match node with
     | CEmpty -> true
+    | CLeaf ks _ -> @array.len ks == 0
     | CCollision _ ks _ -> @array.len ks == 0
     | CBranch dm nm _ _ _ -> dm == 0 && nm == 0
 
@@ -166,6 +214,8 @@ fn extractSingleEntry : ChampNode k v -> Option (k, v)
 fn extractSingleEntry node =
   match node with
     | CEmpty -> None
+    | CLeaf cks cvs ->
+      if @array.len cks >= 1 && @array.len cvs >= 1 then Some (@array.at cks 0, @array.at cvs 0) else None
     | CBranch _ _ cks cvs _ ->
       if @array.len cks >= 1 && @array.len cvs >= 1 then Some (@array.at cks 0, @array.at cvs 0) else None
     | CCollision _ cks cvs ->
@@ -175,6 +225,13 @@ fn removeNode : ChampNode k v -> k -> Int -> Int -> (ChampNode k v, Int)
 fn removeNode node k h shift =
   match node with
     | CEmpty -> (CEmpty, 0)
+    | CLeaf ks vs ->
+      let idx = findColIdx ks k 0
+      if idx < 0 then (CLeaf ks vs, 0)
+      else
+        let ks2 = arrRemoveAt ks idx
+        let vs2 = arrRemoveAt vs idx
+        if @array.len ks2 == 0 then (CEmpty, 1) else (CLeaf ks2 vs2, 1)
     | CCollision ch ks vs ->
       let idx = findColIdx ks k 0
       if idx < 0 then (CCollision ch ks vs, 0)
@@ -227,6 +284,9 @@ fn findInNode : ChampNode k v -> k -> Int -> Int -> Option v
 fn findInNode node k h shift =
   match node with
     | CEmpty -> None
+    | CLeaf ks vs ->
+      let idx = findColIdx ks k 0
+      if idx >= 0 && idx < @array.len vs then Some (@array.at vs idx) else None
     | CCollision _ ks vs ->
       let idx = findColIdx ks k 0
       if idx >= 0 && idx < @array.len vs then Some (@array.at vs idx) else None
@@ -250,6 +310,7 @@ fn hasInNode : ChampNode k v -> k -> Int -> Int -> Bool
 fn hasInNode node k h shift =
   match node with
     | CEmpty -> false
+    | CLeaf ks _ -> findColIdx ks k 0 >= 0
     | CCollision _ ks _ -> findColIdx ks k 0 >= 0
     | CBranch dmap nmap ks _ ns ->
       let frag = @int.bitAnd (@int.ushr h shift) 31
@@ -269,6 +330,9 @@ fn getOrInNode : ChampNode k v -> k -> v -> Int -> Int -> v
 fn getOrInNode node k defv h shift =
   match node with
     | CEmpty -> defv
+    | CLeaf ks vs ->
+      let idx = findColIdx ks k 0
+      if idx >= 0 && idx < @array.len vs then @array.at vs idx else defv
     | CCollision _ ks vs ->
       let idx = findColIdx ks k 0
       if idx >= 0 && idx < @array.len vs then @array.at vs idx else defv
@@ -306,6 +370,7 @@ fn collectPairs : ChampNode k v -> MutableArray (k, v) -> Unit with { Mut }
 fn collectPairs node out =
   match node with
     | CEmpty -> ()
+    | CLeaf ks vs -> collectDataLoop ks vs 0 out
     | CCollision _ ks vs -> collectDataLoop ks vs 0 out
     | CBranch _ _ ks vs ns ->
       let _ = collectDataLoop ks vs 0 out
@@ -329,97 +394,289 @@ fn collectKeys : ChampNode k v -> MutableArray k -> Unit with { Mut }
 fn collectKeys node out =
   match node with
     | CEmpty -> ()
+    | CLeaf ks _ -> collectKeysLoop ks 0 out
     | CCollision _ ks _ -> collectKeysLoop ks 0 out
     | CBranch _ _ ks _ ns ->
       let _ = collectKeysLoop ks 0 out
       collectKeyNodesLoop ns 0 out
 
-fn mergeSortedKeys : Array k -> Int -> Array k -> Int -> MutableArray k -> Array k with { Mut }
-fn mergeSortedKeys a i b j out =
-  if i >= 0 && i < @array.len a && j >= 0 && j < @array.len b then
-    let ka = @array.at a i
-    let kb = @array.at b j
-    if keyCmp ka kb <= 0 then
-      let _ = @mutableArray.push out ka
-      mergeSortedKeys a (i + 1) b j out
+fn intLog2 : Int -> Int -> Int
+fn intLog2 n acc =
+  if n <= 1 then acc else intLog2 (n / 2) (acc + 1)
+
+-- In-place Introsort on MutableArray k (insertion sort <= 16, heapsort fallback).
+fn swapKeys : MutableArray k -> Int -> Int -> Unit with { Mut }
+fn swapKeys arr i j =
+  if i != j && i >= 0 && j >= 0 && i < @mutableArray.len arr && j < @mutableArray.len arr then
+    let a = @mutableArray.at arr i
+    let b = @mutableArray.at arr j
+    let _ = @mutableArray.setAt arr i b
+    @mutableArray.setAt arr j a
+  else ()
+
+fn insertKeyShift : MutableArray k -> Int -> Int -> k -> Unit with { Mut }
+fn insertKeyShift arr lo j val =
+  let prev = j - 1
+  if j > lo && prev >= 0 && j >= 0 && j < @mutableArray.len arr && prev < @mutableArray.len arr then
+    let pval = @mutableArray.at arr prev
+    if keyCmp pval val > 0 then
+      let _ = @mutableArray.setAt arr j pval
+      insertKeyShift arr lo prev val
     else
-      let _ = @mutableArray.push out kb
-      mergeSortedKeys a i b (j + 1) out
-  else if i >= 0 && i < @array.len a then
-    let _ = @mutableArray.push out (@array.at a i)
-    mergeSortedKeys a (i + 1) b j out
-  else if j >= 0 && j < @array.len b then
-    let _ = @mutableArray.push out (@array.at b j)
-    mergeSortedKeys a i b (j + 1) out
-  else @mutableArray.toArray out
+      @mutableArray.setAt arr j val
+  else if j >= 0 && j < @mutableArray.len arr then
+    @mutableArray.setAt arr j val
+  else ()
 
-fn sortKeysRange : Array k -> Int -> Int -> Array k with { Mut }
-fn sortKeysRange src lo hi =
-  let len = hi - lo
-  if len <= 0 then []
-  else if len == 1 then
-    if lo >= 0 && lo < @array.len src then [@array.at src lo] else []
-  else if len == 2 then
-    if lo >= 0 && lo + 1 > lo && lo + 1 < @array.len src then
-      let k0 = @array.at src lo
-      let k1 = @array.at src (lo + 1)
-      if keyCmp k0 k1 <= 0 then [k0, k1] else [k1, k0]
-    else []
+fn insertionSortKeysLoop : MutableArray k -> Int -> Int -> Int -> Unit with { Mut }
+fn insertionSortKeysLoop arr lo i hi =
+  if i < hi && i >= 0 && i < @mutableArray.len arr then
+    let val = @mutableArray.at arr i
+    let _ = insertKeyShift arr lo i val
+    insertionSortKeysLoop arr lo (i + 1) hi
+  else ()
+
+fn siftDownKeys : MutableArray k -> Int -> Int -> Int -> Unit with { Mut }
+fn siftDownKeys arr base idx count =
+  let lRel = idx * 2 + 1
+  if lRel >= count then ()
   else
-    let mid = lo + len / 2
-    let left = sortKeysRange src lo mid
-    let right = sortKeysRange src mid hi
-    let out = @mutableArray.withCapacity len
-    mergeSortedKeys left 0 right 0 out
+    let rRel = lRel + 1
+    let iIdx = base + idx
+    let lIdx = base + lRel
+    let rIdx = base + rRel
+    if iIdx >= 0 && lIdx >= 0 && iIdx < @mutableArray.len arr && lIdx < @mutableArray.len arr then
+      let cRel0 = if keyCmp (@mutableArray.at arr lIdx) (@mutableArray.at arr iIdx) > 0 then lRel else idx
+      let cRel =
+        if rRel < count && rIdx >= 0 && rIdx < @mutableArray.len arr then
+          let cIdx0 = base + cRel0
+          if cIdx0 >= 0 && cIdx0 < @mutableArray.len arr && keyCmp (@mutableArray.at arr rIdx) (@mutableArray.at arr cIdx0) > 0 then rRel
+          else cRel0
+        else cRel0
+      if cRel != idx then
+        let _ = swapKeys arr iIdx (base + cRel)
+        siftDownKeys arr base cRel count
+      else ()
+    else ()
 
-fn mergeSortedPairs : Array (k, v) -> Int -> Array (k, v) -> Int -> MutableArray (k, v) -> Array (k, v) with { Mut }
-fn mergeSortedPairs a i b j out =
-  if i >= 0 && i < @array.len a && j >= 0 && j < @array.len b then
-    let pa = @array.at a i
-    let pb = @array.at b j
-    let (ka, _) = pa
-    let (kb, _) = pb
-    if keyCmp ka kb <= 0 then
-      let _ = @mutableArray.push out pa
-      mergeSortedPairs a (i + 1) b j out
+fn heapifyKeysLoop : MutableArray k -> Int -> Int -> Int -> Unit with { Mut }
+fn heapifyKeysLoop arr base idx count =
+  if idx < 0 then ()
+  else
+    let _ = siftDownKeys arr base idx count
+    heapifyKeysLoop arr base (idx - 1) count
+
+fn heapDrainKeysLoop : MutableArray k -> Int -> Int -> Unit with { Mut }
+fn heapDrainKeysLoop arr base endRel =
+  if endRel <= 0 then ()
+  else
+    let _ = swapKeys arr base (base + endRel)
+    let _ = siftDownKeys arr base 0 endRel
+    heapDrainKeysLoop arr base (endRel - 1)
+
+fn heapsortKeys : MutableArray k -> Int -> Int -> Unit with { Mut }
+fn heapsortKeys arr lo hi =
+  let count = hi - lo
+  if count <= 1 then ()
+  else
+    let _ = heapifyKeysLoop arr lo (count / 2 - 1) count
+    heapDrainKeysLoop arr lo (count - 1)
+
+fn partitionKeysLoop : MutableArray k -> k -> Int -> Int -> Int -> Int with { Mut }
+fn partitionKeysLoop arr pivot store j last =
+  if j >= last then
+    let _ = swapKeys arr store last
+    store
+  else if j >= 0 && j < @mutableArray.len arr then
+    if keyCmp (@mutableArray.at arr j) pivot < 0 then
+      let _ = swapKeys arr store j
+      partitionKeysLoop arr pivot (store + 1) (j + 1) last
     else
-      let _ = @mutableArray.push out pb
-      mergeSortedPairs a i b (j + 1) out
-  else if i >= 0 && i < @array.len a then
-    let _ = @mutableArray.push out (@array.at a i)
-    mergeSortedPairs a (i + 1) b j out
-  else if j >= 0 && j < @array.len b then
-    let _ = @mutableArray.push out (@array.at b j)
-    mergeSortedPairs a i b (j + 1) out
-  else @mutableArray.toArray out
+      partitionKeysLoop arr pivot store (j + 1) last
+  else store
 
-fn sortPairsRange : Array (k, v) -> Int -> Int -> Array (k, v) with { Mut }
-fn sortPairsRange src lo hi =
+fn partitionKeysMed3 : MutableArray k -> Int -> Int -> Int with { Mut }
+fn partitionKeysMed3 arr lo hi =
+  let mid = lo + (hi - lo) / 2
+  let last = hi - 1
+  if lo >= 0 && mid >= 0 && last >= 0 && lo < @mutableArray.len arr && mid < @mutableArray.len arr && last < @mutableArray.len arr then
+    let _ = if keyCmp (@mutableArray.at arr mid) (@mutableArray.at arr lo) < 0 then swapKeys arr lo mid else ()
+    let _ =
+      if lo >= 0 && last >= 0 && lo < @mutableArray.len arr && last < @mutableArray.len arr
+        && keyCmp (@mutableArray.at arr last) (@mutableArray.at arr lo) < 0 then swapKeys arr lo last
+      else ()
+    let _ =
+      if mid >= 0 && last >= 0 && mid < @mutableArray.len arr && last < @mutableArray.len arr
+        && keyCmp (@mutableArray.at arr mid) (@mutableArray.at arr last) < 0 then swapKeys arr mid last
+      else ()
+    if last >= 0 && last < @mutableArray.len arr then
+      let pivot = @mutableArray.at arr last
+      partitionKeysLoop arr pivot lo lo last
+    else lo
+  else lo
+
+fn introsortKeysRange : MutableArray k -> Int -> Int -> Int -> Unit with { Mut }
+fn introsortKeysRange arr lo hi depth =
   let len = hi - lo
-  if len <= 0 then []
-  else if len == 1 then
-    if lo >= 0 && lo < @array.len src then [@array.at src lo] else []
-  else if len == 2 then
-    if lo >= 0 && lo + 1 > lo && lo + 1 < @array.len src then
-      let p0 = @array.at src lo
-      let p1 = @array.at src (lo + 1)
-      let (k0, _) = p0
-      let (k1, _) = p1
-      if keyCmp k0 k1 <= 0 then [p0, p1] else [p1, p0]
-    else []
+  if len <= 16 then
+    if len > 1 then insertionSortKeysLoop arr lo (lo + 1) hi else ()
+  else if depth <= 0 then
+    heapsortKeys arr lo hi
   else
-    let mid = lo + len / 2
-    let left = sortPairsRange src lo mid
-    let right = sortPairsRange src mid hi
-    let out = @mutableArray.withCapacity len
-    mergeSortedPairs left 0 right 0 out
+    let p = partitionKeysMed3 arr lo hi
+    let _ = introsortKeysRange arr lo p (depth - 1)
+    introsortKeysRange arr (p + 1) hi (depth - 1)
 
-fn projectVals : Array (k, v) -> Int -> MutableArray v -> Array v with { Mut }
-fn projectVals ps i out =
-  if i >= 0 && i < @array.len ps then
-    let (_, v) = @array.at ps i
+fn sortKeysInPlace : MutableArray k -> Int -> Unit with { Mut }
+fn sortKeysInPlace arr n =
+  if n <= 1 then () else introsortKeysRange arr 0 n (intLog2 n 0 * 2)
+
+-- In-place Introsort on MutableArray (k, v) (insertion sort <= 16, heapsort fallback).
+fn swapPairs : MutableArray (k, v) -> Int -> Int -> Unit with { Mut }
+fn swapPairs arr i j =
+  if i != j && i >= 0 && j >= 0 && i < @mutableArray.len arr && j < @mutableArray.len arr then
+    let a = @mutableArray.at arr i
+    let b = @mutableArray.at arr j
+    let _ = @mutableArray.setAt arr i b
+    @mutableArray.setAt arr j a
+  else ()
+
+fn pairKeyCmp : (k, v) -> (k, v) -> Int
+fn pairKeyCmp pa pb =
+  let (ka, _) = pa
+  let (kb, _) = pb
+  keyCmp ka kb
+
+fn insertPairShift : MutableArray (k, v) -> Int -> Int -> (k, v) -> Unit with { Mut }
+fn insertPairShift arr lo j val =
+  let prev = j - 1
+  if j > lo && prev >= 0 && j >= 0 && j < @mutableArray.len arr && prev < @mutableArray.len arr then
+    let pval = @mutableArray.at arr prev
+    if pairKeyCmp pval val > 0 then
+      let _ = @mutableArray.setAt arr j pval
+      insertPairShift arr lo prev val
+    else
+      @mutableArray.setAt arr j val
+  else if j >= 0 && j < @mutableArray.len arr then
+    @mutableArray.setAt arr j val
+  else ()
+
+fn insertionSortPairsLoop : MutableArray (k, v) -> Int -> Int -> Int -> Unit with { Mut }
+fn insertionSortPairsLoop arr lo i hi =
+  if i < hi && i >= 0 && i < @mutableArray.len arr then
+    let val = @mutableArray.at arr i
+    let _ = insertPairShift arr lo i val
+    insertionSortPairsLoop arr lo (i + 1) hi
+  else ()
+
+fn siftDownPairs : MutableArray (k, v) -> Int -> Int -> Int -> Unit with { Mut }
+fn siftDownPairs arr base idx count =
+  let lRel = idx * 2 + 1
+  if lRel >= count then ()
+  else
+    let rRel = lRel + 1
+    let iIdx = base + idx
+    let lIdx = base + lRel
+    let rIdx = base + rRel
+    if iIdx >= 0 && lIdx >= 0 && iIdx < @mutableArray.len arr && lIdx < @mutableArray.len arr then
+      let cRel0 = if pairKeyCmp (@mutableArray.at arr lIdx) (@mutableArray.at arr iIdx) > 0 then lRel else idx
+      let cRel =
+        if rRel < count && rIdx >= 0 && rIdx < @mutableArray.len arr then
+          let cIdx0 = base + cRel0
+          if cIdx0 >= 0 && cIdx0 < @mutableArray.len arr && pairKeyCmp (@mutableArray.at arr rIdx) (@mutableArray.at arr cIdx0) > 0 then rRel
+          else cRel0
+        else cRel0
+      if cRel != idx then
+        let _ = swapPairs arr iIdx (base + cRel)
+        siftDownPairs arr base cRel count
+      else ()
+    else ()
+
+fn heapifyPairsLoop : MutableArray (k, v) -> Int -> Int -> Int -> Unit with { Mut }
+fn heapifyPairsLoop arr base idx count =
+  if idx < 0 then ()
+  else
+    let _ = siftDownPairs arr base idx count
+    heapifyPairsLoop arr base (idx - 1) count
+
+fn heapDrainPairsLoop : MutableArray (k, v) -> Int -> Int -> Unit with { Mut }
+fn heapDrainPairsLoop arr base endRel =
+  if endRel <= 0 then ()
+  else
+    let _ = swapPairs arr base (base + endRel)
+    let _ = siftDownPairs arr base 0 endRel
+    heapDrainPairsLoop arr base (endRel - 1)
+
+fn heapsortPairs : MutableArray (k, v) -> Int -> Int -> Unit with { Mut }
+fn heapsortPairs arr lo hi =
+  let count = hi - lo
+  if count <= 1 then ()
+  else
+    let _ = heapifyPairsLoop arr lo (count / 2 - 1) count
+    heapDrainPairsLoop arr lo (count - 1)
+
+fn partitionPairsLoop : MutableArray (k, v) -> (k, v) -> Int -> Int -> Int -> Int with { Mut }
+fn partitionPairsLoop arr pivot store j last =
+  if j >= last then
+    let _ = swapPairs arr store last
+    store
+  else if j >= 0 && j < @mutableArray.len arr then
+    if pairKeyCmp (@mutableArray.at arr j) pivot < 0 then
+      let _ = swapPairs arr store j
+      partitionPairsLoop arr pivot (store + 1) (j + 1) last
+    else
+      partitionPairsLoop arr pivot store (j + 1) last
+  else store
+
+fn partitionPairsMed3 : MutableArray (k, v) -> Int -> Int -> Int with { Mut }
+fn partitionPairsMed3 arr lo hi =
+  let mid = lo + (hi - lo) / 2
+  let last = hi - 1
+  if lo >= 0 && mid >= 0 && last >= 0 && lo < @mutableArray.len arr && mid < @mutableArray.len arr && last < @mutableArray.len arr then
+    let _ = if pairKeyCmp (@mutableArray.at arr mid) (@mutableArray.at arr lo) < 0 then swapPairs arr lo mid else ()
+    let _ =
+      if lo >= 0 && last >= 0 && lo < @mutableArray.len arr && last < @mutableArray.len arr
+        && pairKeyCmp (@mutableArray.at arr last) (@mutableArray.at arr lo) < 0 then swapPairs arr lo last
+      else ()
+    let _ =
+      if mid >= 0 && last >= 0 && mid < @mutableArray.len arr && last < @mutableArray.len arr
+        && pairKeyCmp (@mutableArray.at arr mid) (@mutableArray.at arr last) < 0 then swapPairs arr mid last
+      else ()
+    if last >= 0 && last < @mutableArray.len arr then
+      let pivot = @mutableArray.at arr last
+      partitionPairsLoop arr pivot lo lo last
+    else lo
+  else lo
+
+fn introsortPairsRange : MutableArray (k, v) -> Int -> Int -> Int -> Unit with { Mut }
+fn introsortPairsRange arr lo hi depth =
+  let len = hi - lo
+  if len <= 16 then
+    if len > 1 then insertionSortPairsLoop arr lo (lo + 1) hi else ()
+  else if depth <= 0 then
+    heapsortPairs arr lo hi
+  else
+    let p = partitionPairsMed3 arr lo hi
+    let _ = introsortPairsRange arr lo p (depth - 1)
+    introsortPairsRange arr (p + 1) hi (depth - 1)
+
+fn sortPairsInPlace : MutableArray (k, v) -> Int -> Unit with { Mut }
+fn sortPairsInPlace arr n =
+  if n <= 1 then () else introsortPairsRange arr 0 n (intLog2 n 0 * 2)
+
+fn zipLeafLoop : Array k -> Array v -> Int -> Int -> MutableArray (k, v) -> Unit with { Mut }
+fn zipLeafLoop ks vs i n out =
+  if i >= 0 && i < n && i < @array.len ks && i < @array.len vs then
+    let _ = @mutableArray.push out (@array.at ks i, @array.at vs i)
+    zipLeafLoop ks vs (i + 1) n out
+  else ()
+
+fn projectValsMut : MutableArray (k, v) -> Int -> Int -> MutableArray v -> Array v with { Mut }
+fn projectValsMut ps i n out =
+  if i >= 0 && i < n && i < @mutableArray.len ps then
+    let (_, v) = @mutableArray.at ps i
     let _ = @mutableArray.push out v
-    projectVals ps (i + 1) out
+    projectValsMut ps (i + 1) n out
   else @mutableArray.toArray out
 
 fn fromArrayLoop : Array (k, v) -> Int -> MapData k v -> MapData k v
@@ -438,12 +695,22 @@ pub fn len m = m.size
 pub fn has : MapData k v -> k -> Bool
 pub fn has m k =
   if m.size == 0 then false
-  else hasInNode m.root k (mixHash (keyHash k)) 0
+  else
+    match m.root with
+      | CEmpty -> false
+      | CLeaf ks _ -> findColIdx ks k 0 >= 0
+      | _ -> hasInNode m.root k (mixHash (keyHash k)) 0
 
 pub fn get : MapData k v -> k -> Option v
 pub fn get m k =
   if m.size == 0 then None
-  else findInNode m.root k (mixHash (keyHash k)) 0
+  else
+    match m.root with
+      | CEmpty -> None
+      | CLeaf ks vs ->
+        let idx = findColIdx ks k 0
+        if idx >= 0 && idx < @array.len vs then Some (@array.at vs idx) else None
+      | _ -> findInNode m.root k (mixHash (keyHash k)) 0
 
 pub fn getOpt : MapData k v -> k -> Option v
 pub fn getOpt m k = get m k
@@ -451,35 +718,78 @@ pub fn getOpt m k = get m k
 pub fn getOr : MapData k v -> k -> v -> v
 pub fn getOr m k defv =
   if m.size == 0 then defv
-  else getOrInNode m.root k defv (mixHash (keyHash k)) 0
+  else
+    match m.root with
+      | CEmpty -> defv
+      | CLeaf ks vs ->
+        let idx = findColIdx ks k 0
+        if idx >= 0 && idx < @array.len vs then @array.at vs idx else defv
+      | _ -> getOrInNode m.root k defv (mixHash (keyHash k)) 0
 
 pub fn set : MapData k v -> k -> v -> MapData k v
 pub fn set m k v =
   let root = m.root
   let sz = m.size
-  let h = mixHash (keyHash k)
-  let (root2, added) = insertNode root k v h 0
-  MapData { root = root2, size = sz + added }
+  match root with
+    | CEmpty -> MapData { root = CLeaf [k] [v], size = 1 }
+    | CLeaf ks vs ->
+      let idx = findColIdx ks k 0
+      if idx >= 0 && idx < @array.len vs then
+        MapData { root = CLeaf ks (@array.setAt vs idx v), size = sz }
+      else if @array.len ks < 8 then
+        let pos = findSortedInsertPos ks k 0 (@array.len ks)
+        MapData { root = CLeaf (arrInsertAt ks pos k) (arrInsertAt vs pos v), size = sz + 1 }
+      else
+        let promoted = promoteLeafLoop ks vs 0 (@array.len ks) CEmpty
+        let h = mixHash (keyHash k)
+        let (root2, added) = insertNode promoted k v h 0
+        MapData { root = root2, size = sz + added }
+    | _ ->
+      let h = mixHash (keyHash k)
+      let (root2, added) = insertNode root k v h 0
+      MapData { root = root2, size = sz + added }
 
 pub fn remove : MapData k v -> k -> MapData k v
 pub fn remove m k =
   let root = m.root
   let sz = m.size
-  if sz == 0 then MapData { root = root, size = 0 }
+  if sz == 0 then MapData { root = CEmpty, size = 0 }
   else
-    let h = mixHash (keyHash k)
-    let (root2, removed) = removeNode root k h 0
-    MapData { root = root2, size = sz - removed }
+    match root with
+      | CEmpty -> MapData { root = CEmpty, size = 0 }
+      | CLeaf ks vs ->
+        let idx = findColIdx ks k 0
+        if idx < 0 then MapData { root = CLeaf ks vs, size = sz }
+        else if @array.len ks <= 1 then MapData { root = CEmpty, size = 0 }
+        else MapData { root = CLeaf (arrRemoveAt ks idx) (arrRemoveAt vs idx), size = sz - 1 }
+      | _ ->
+        let h = mixHash (keyHash k)
+        let (root2, removed) = removeNode root k h 0
+        if removed == 0 then MapData { root = root2, size = sz }
+        else
+          let sz2 = sz - removed
+          if sz2 <= 0 then MapData { root = CEmpty, size = 0 }
+          else if sz2 <= 8 then MapData { root = demoteToLeaf root2 sz2, size = sz2 }
+          else MapData { root = root2, size = sz2 }
 
 pub fn entries : MapData k v -> Array (k, v)
 pub fn entries m =
   if m.size == 0 then []
   else
-    @mut.withLocalMut (\() ->
-      let buf = @mutableArray.withCapacity m.size
-      let _ = collectPairs m.root buf
-      let raw = @mutableArray.toArray buf
-      sortPairsRange raw 0 (@array.len raw))
+    match m.root with
+      | CEmpty -> []
+      | CLeaf ks vs ->
+        @mut.withLocalMut (\() ->
+          let n = @array.len ks
+          let buf = @mutableArray.withCapacity n
+          let _ = zipLeafLoop ks vs 0 n buf
+          @mutableArray.toArray buf)
+      | _ ->
+        @mut.withLocalMut (\() ->
+          let buf = @mutableArray.withCapacity m.size
+          let _ = collectPairs m.root buf
+          let _ = sortPairsInPlace buf (@mutableArray.len buf)
+          @mutableArray.toArray buf)
 
 pub fn toArray : MapData k v -> Array (k, v)
 pub fn toArray m = entries m
@@ -488,25 +798,30 @@ pub fn keys : MapData k v -> Array k
 pub fn keys m =
   if m.size == 0 then []
   else
-    @mut.withLocalMut (\() ->
-      let buf = @mutableArray.withCapacity m.size
-      let _ = collectKeys m.root buf
-      let raw = @mutableArray.toArray buf
-      let n = @array.len raw
-      if n == 1 then [@array.at raw 0]
-      else sortKeysRange raw 0 n)
+    match m.root with
+      | CEmpty -> []
+      | CLeaf ks _ -> ks
+      | _ ->
+        @mut.withLocalMut (\() ->
+          let buf = @mutableArray.withCapacity m.size
+          let _ = collectKeys m.root buf
+          let _ = sortKeysInPlace buf (@mutableArray.len buf)
+          @mutableArray.toArray buf)
 
 pub fn values : MapData k v -> Array v
 pub fn values m =
   if m.size == 0 then []
   else
-    let ps = entries m
-    if @array.len ps == 1 then
-      let (_, v) = @array.at ps 0
-      [v]
-    else
-      @mut.withLocalMut (\() ->
-        projectVals ps 0 (@mutableArray.withCapacity (@array.len ps)))
+    match m.root with
+      | CEmpty -> []
+      | CLeaf _ vs -> vs
+      | _ ->
+        @mut.withLocalMut (\() ->
+          let buf = @mutableArray.withCapacity m.size
+          let _ = collectPairs m.root buf
+          let n = @mutableArray.len buf
+          let _ = sortPairsInPlace buf n
+          projectValsMut buf 0 n (@mutableArray.withCapacity n))
 
 pub fn fromArray : Array (k, v) -> MapData k v
 pub fn fromArray ps = fromArrayLoop ps 0 (empty ())

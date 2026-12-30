@@ -1,0 +1,446 @@
+-- Value-passed cursor, catch-free Unicode escape decoder, string and key parsers for @toml.
+-- Keeps all parsing helpers free of raise/catch so the entire TOML parser stays in .fast ABI.
+
+type PosRes =
+  | PrOk Int
+  | PrErr TomlError
+
+type StrRes =
+  | SrOk String Int
+  | SrErr TomlError
+
+type KeysRes =
+  | KrOk (Array String) Int
+  | KrErr TomlError
+
+fn lineColAtLoop : String -> Int -> Int -> Int -> Int -> (Int, Int)
+fn lineColAtLoop s i target ln cl =
+  if i < 0 || i >= target || i >= @str.len s then (ln, cl)
+  else if @str.at s i == 10 then lineColAtLoop s (i + 1) target (ln + 1) 1
+  else lineColAtLoop s (i + 1) target ln (cl + 1)
+
+fn lineColAt : String -> Int -> (Int, Int)
+fn lineColAt s target = lineColAtLoop s 0 target 1 1
+
+fn tomlErr : TomlErrorKind -> Int -> Int -> String -> Result a TomlError
+fn tomlErr kind ln cl msg =
+  Err (TomlError { kind = kind, line = ln, col = cl, message = msg })
+
+fn posErrAt : String -> Int -> TomlErrorKind -> String -> PosRes
+fn posErrAt src pos kind msg =
+  let (ln, cl) = lineColAt src pos
+  PrErr (TomlError { kind = kind, line = ln, col = cl, message = msg })
+
+fn strErrAt : String -> Int -> TomlErrorKind -> String -> StrRes
+fn strErrAt src pos kind msg =
+  let (ln, cl) = lineColAt src pos
+  SrErr (TomlError { kind = kind, line = ln, col = cl, message = msg })
+
+fn keysErrAt : String -> Int -> TomlErrorKind -> String -> KeysRes
+fn keysErrAt src pos kind msg =
+  let (ln, cl) = lineColAt src pos
+  KrErr (TomlError { kind = kind, line = ln, col = cl, message = msg })
+
+-- ---- Cursor Helpers (pos passed by value) ----
+
+fn byteAt : String -> Int -> Int -> Int
+fn byteAt src len idx =
+  if idx < 0 || idx >= len || idx >= @str.len src then -1
+  else @str.at src idx
+
+fn skipHorizWsIdx : String -> Int -> Int -> Int
+fn skipHorizWsIdx s i n =
+  if i >= 0 && i < n && i < @str.len s then
+    let b = @str.at s i
+    if b == 32 || b == 9 then skipHorizWsIdx s (i + 1) n else i
+  else i
+
+fn skipCommentIdx : String -> Int -> Int -> Int
+fn skipCommentIdx s i n =
+  if i >= 0 && i < n && i < @str.len s then
+    let b = @str.at s i
+    if b == 10 || b == 13 then i else skipCommentIdx s (i + 1) n
+  else i
+
+fn skipWsCommentsIdx : String -> Int -> Int -> Int
+fn skipWsCommentsIdx s i n =
+  if i >= 0 && i < n && i < @str.len s then
+    let b = @str.at s i
+    if b == 32 || b == 9 || b == 10 || b == 13 then skipWsCommentsIdx s (i + 1) n
+    else if b == 35 then skipWsCommentsIdx s (skipCommentIdx s (i + 1) n) n
+    else i
+  else i
+
+fn consumeNewlinePos : String -> Int -> Int -> PosRes
+fn consumeNewlinePos src len pos =
+  let b = byteAt src len pos
+  if b == 10 then
+    PrOk (pos + 1)
+  else if b == 13 then
+    if byteAt src len (pos + 1) == 10 then
+      PrOk (pos + 2)
+    else
+      posErrAt src pos InvalidControlChar "bare CR is not allowed in TOML"
+  else
+    posErrAt src pos InvalidSyntax "expected newline"
+
+fn expectLineEndPos : String -> Int -> Int -> PosRes
+fn expectLineEndPos src len pos0 =
+  let pos = skipHorizWsIdx src pos0 len
+  let b = byteAt src len pos
+  if b < 0 then
+    PrOk pos
+  else if b == 35 then
+    let afterComment = skipCommentIdx src (pos + 1) len
+    if afterComment >= len then PrOk afterComment else consumeNewlinePos src len afterComment
+  else if b == 10 || b == 13 then
+    consumeNewlinePos src len pos
+  else
+    posErrAt src pos InvalidSyntax "expected end of line or '#'"
+
+-- ---- Character Classification ----
+
+fn isDigit : Int -> Bool
+fn isDigit b = b >= 48 && b <= 57
+
+fn isAlpha : Int -> Bool
+fn isAlpha b = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+fn isBareKeyChar : Int -> Bool
+fn isBareKeyChar b = isAlpha b || isDigit b || b == 45 || b == 95
+
+fn isHexDigit : Int -> Bool
+fn isHexDigit b = isDigit b || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+
+fn hexVal : Int -> Int
+fn hexVal b =
+  if b >= 48 && b <= 57 then b - 48
+  else if b >= 65 && b <= 70 then b - 65 + 10
+  else if b >= 97 && b <= 102 then b - 97 + 10
+  else -1
+
+fn isControlBad : Int -> Bool
+fn isControlBad b =
+  (b >= 0 && b <= 8) || (b >= 10 && b <= 31) || b == 127
+
+fn isScalarStop : Int -> Bool
+fn isScalarStop b =
+  b < 0 || b == 32 || b == 9 || b == 10 || b == 13 || b == 44 || b == 93 || b == 125 || b == 35
+
+-- ---- Catch-Free Unicode Escape & String Parsing ----
+
+fn pushUnicodeScalarUtf8 : String -> Int -> Int -> MutableBuffer -> PosRes with { Mut }
+fn pushUnicodeScalarUtf8 src pos cp buf =
+  if cp < 0 then
+    posErrAt src pos InvalidUnicodeScalar ("negative Unicode codepoint: " ++ @int.toString cp)
+  else if cp > 1114111 then
+    posErrAt src pos InvalidUnicodeScalar ("Unicode codepoint exceeds U+10FFFF: " ++ @int.toString cp)
+  else if cp >= 55296 && cp <= 57343 then
+    posErrAt src pos InvalidUnicodeScalar ("UTF-16 surrogate codepoint rejected: " ++ @int.toString cp)
+  else if cp <= 127 then
+    let _ = @mutableBuffer.pushByte buf cp
+    PrOk pos
+  else if cp <= 2047 then
+    let _ = @mutableBuffer.pushByte buf (192 + (cp / 64))
+    let _ = @mutableBuffer.pushByte buf (128 + (cp % 64))
+    PrOk pos
+  else if cp <= 65535 then
+    let _ = @mutableBuffer.pushByte buf (224 + (cp / 4096))
+    let _ = @mutableBuffer.pushByte buf (128 + ((cp / 64) % 64))
+    let _ = @mutableBuffer.pushByte buf (128 + (cp % 64))
+    PrOk pos
+  else
+    let _ = @mutableBuffer.pushByte buf (240 + (cp / 262144))
+    let _ = @mutableBuffer.pushByte buf (128 + ((cp / 4096) % 64))
+    let _ = @mutableBuffer.pushByte buf (128 + ((cp / 64) % 64))
+    let _ = @mutableBuffer.pushByte buf (128 + (cp % 64))
+    PrOk pos
+
+fn parseUnicodeLoop : String -> Int -> Int -> Int -> Int -> MutableBuffer -> PosRes with { Mut }
+fn parseUnicodeLoop src len pos rem acc buf =
+  if rem <= 0 then
+    pushUnicodeScalarUtf8 src pos acc buf
+  else
+    let b = byteAt src len pos
+    let hv = hexVal b
+    if hv < 0 then
+      posErrAt src (if b < 0 then pos else pos + 1) InvalidUnicodeScalar "invalid hex digit in Unicode escape"
+    else
+      parseUnicodeLoop src len (pos + 1) (rem - 1) (acc * 16 + hv) buf
+
+fn parseBasicEscape : String -> Int -> Int -> MutableBuffer -> PosRes with { Mut }
+fn parseBasicEscape src len pos buf =
+  let esc = byteAt src len pos
+  if esc < 0 then
+    posErrAt src pos UnterminatedString "unterminated escape sequence"
+  else if esc == 98 then
+    let _ = @mutableBuffer.pushByte buf 8
+    PrOk (pos + 1)
+  else if esc == 116 then
+    let _ = @mutableBuffer.pushByte buf 9
+    PrOk (pos + 1)
+  else if esc == 110 then
+    let _ = @mutableBuffer.pushByte buf 10
+    PrOk (pos + 1)
+  else if esc == 102 then
+    let _ = @mutableBuffer.pushByte buf 12
+    PrOk (pos + 1)
+  else if esc == 114 then
+    let _ = @mutableBuffer.pushByte buf 13
+    PrOk (pos + 1)
+  else if esc == 34 then
+    let _ = @mutableBuffer.pushByte buf 34
+    PrOk (pos + 1)
+  else if esc == 92 then
+    let _ = @mutableBuffer.pushByte buf 92
+    PrOk (pos + 1)
+  else if esc == 117 then
+    parseUnicodeLoop src len (pos + 1) 4 0 buf
+  else if esc == 85 then
+    parseUnicodeLoop src len (pos + 1) 8 0 buf
+  else
+    posErrAt src (pos + 1) InvalidEscape "invalid escape sequence in TOML basic string"
+
+fn parseBasicStringLoop : String -> Int -> Int -> MutableBuffer -> StrRes with { Mut }
+fn parseBasicStringLoop src len pos buf =
+  let b = byteAt src len pos
+  if b < 0 then
+    strErrAt src pos UnterminatedString "unterminated TOML basic string"
+  else if b == 34 then
+    SrOk (@mutableBuffer.toString buf) (pos + 1)
+  else if b == 92 then
+    match parseBasicEscape src len (pos + 1) buf with
+      | PrOk nextPos -> parseBasicStringLoop src len nextPos buf
+      | PrErr e -> SrErr e
+  else if isControlBad b then
+    strErrAt src pos InvalidControlChar "unescaped control character in TOML basic string"
+  else
+    let _ = @mutableBuffer.pushByte buf b
+    parseBasicStringLoop src len (pos + 1) buf
+
+fn scanBasicStringEnd : String -> Int -> Int -> (Int, Int)
+fn scanBasicStringEnd s i n =
+  if i >= 0 && i < n && i < @str.len s then
+    let b = @str.at s i
+    if b == 34 then (i, 0)
+    else if b == 92 then (i, 1)
+    else if isControlBad b then (i, 2)
+    else scanBasicStringEnd s (i + 1) n
+  else (i, 3)
+
+fn parseBasicString : String -> Int -> Int -> StrRes with { Mut }
+fn parseBasicString src len pos =
+  let start = pos + 1
+  let (end, code) = scanBasicStringEnd src start len
+  if code == 0 then
+    SrOk (@str.sliceClamped src start end) (end + 1)
+  else if code == 1 then
+    let buf = @mutableBuffer.withCapacity (end - start + 16)
+    let _ = if end > start then @mutableBuffer.pushStrSlice buf src start end else ()
+    parseBasicStringLoop src len end buf
+  else if code == 2 then
+    strErrAt src end InvalidControlChar "unescaped control character in TOML basic string"
+  else
+    strErrAt src end UnterminatedString "unterminated TOML basic string"
+
+fn skipTrimmedBackslashWs : String -> Int -> Int -> PosRes
+fn skipTrimmedBackslashWs src len pos =
+  let b = byteAt src len pos
+  if b == 32 || b == 9 || b == 10 || b == 13 then
+    if b == 13 && byteAt src len (pos + 1) != 10 then
+      posErrAt src pos InvalidControlChar "bare CR after line-ending backslash"
+    else
+      skipTrimmedBackslashWs src len (pos + 1)
+  else
+    PrOk pos
+
+fn checkBackslashTrimLoop : String -> Int -> Int -> Bool -> PosRes
+fn checkBackslashTrimLoop src len pos sawNl =
+  let b = byteAt src len pos
+  if b == 32 || b == 9 then
+    checkBackslashTrimLoop src len (pos + 1) sawNl
+  else if b == 10 then
+    skipTrimmedBackslashWs src len (pos + 1)
+  else if b == 13 && byteAt src len (pos + 1) == 10 then
+    skipTrimmedBackslashWs src len (pos + 2)
+  else if sawNl then
+    skipTrimmedBackslashWs src len pos
+  else
+    posErrAt src pos InvalidEscape "expected newline after line-ending backslash"
+
+fn countLeadingByte : String -> Int -> Int -> Int -> Int -> Int
+fn countLeadingByte src len pos target cnt =
+  if byteAt src len (pos + cnt) == target then
+    countLeadingByte src len pos target (cnt + 1)
+  else
+    cnt
+
+fn pushRepeatedByte : MutableBuffer -> Int -> Int -> Unit with { Mut }
+fn pushRepeatedByte buf b cnt =
+  if cnt <= 0 then
+    ()
+  else
+    let _ = @mutableBuffer.pushByte buf b
+    pushRepeatedByte buf b (cnt - 1)
+
+fn parseMultilineBasicLoop : String -> Int -> Int -> MutableBuffer -> StrRes with { Mut }
+fn parseMultilineBasicLoop src len pos buf =
+  let b = byteAt src len pos
+  if b < 0 then
+    strErrAt src pos UnterminatedString "unterminated TOML multiline basic string"
+  else if b == 34 then
+    let qCount = countLeadingByte src len pos 34 0
+    if qCount < 3 then
+      let _ = pushRepeatedByte buf 34 qCount
+      parseMultilineBasicLoop src len (pos + qCount) buf
+    else if qCount <= 5 then
+      let _ = pushRepeatedByte buf 34 (qCount - 3)
+      SrOk (@mutableBuffer.toString buf) (pos + qCount)
+    else
+      strErrAt src pos InvalidSyntax "too many consecutive quotes at end of multiline basic string"
+  else if b == 92 then
+    let p1 = pos + 1
+    let nb = byteAt src len p1
+    if nb == 32 || nb == 9 || nb == 10 || nb == 13 then
+      match checkBackslashTrimLoop src len p1 false with
+        | PrOk nextPos -> parseMultilineBasicLoop src len nextPos buf
+        | PrErr e -> SrErr e
+    else
+      match parseBasicEscape src len p1 buf with
+        | PrOk nextPos -> parseMultilineBasicLoop src len nextPos buf
+        | PrErr e -> SrErr e
+  else if b == 13 then
+    if byteAt src len (pos + 1) == 10 then
+      let _ = @mutableBuffer.pushByte buf 10
+      parseMultilineBasicLoop src len (pos + 2) buf
+    else
+      strErrAt src pos InvalidControlChar "bare CR in TOML multiline basic string"
+  else if b == 10 then
+    let _ = @mutableBuffer.pushByte buf 10
+    parseMultilineBasicLoop src len (pos + 1) buf
+  else if isControlBad b then
+    strErrAt src pos InvalidControlChar "unescaped control character in TOML multiline basic string"
+  else
+    let _ = @mutableBuffer.pushByte buf b
+    parseMultilineBasicLoop src len (pos + 1) buf
+
+fn parseMultilineBasic : String -> Int -> Int -> StrRes with { Mut }
+fn parseMultilineBasic src len pos0 =
+  let p1 = pos0 + 3
+  let start =
+    if byteAt src len p1 == 10 then p1 + 1
+    else if byteAt src len p1 == 13 && byteAt src len (p1 + 1) == 10 then p1 + 2
+    else p1
+  parseMultilineBasicLoop src len start (@mutableBuffer.new ())
+
+fn scanLiteralStringEnd : String -> Int -> Int -> (Int, Int)
+fn scanLiteralStringEnd s i n =
+  if i >= 0 && i < n && i < @str.len s then
+    let b = @str.at s i
+    if b == 39 then (i, 0)
+    else if isControlBad b then (i, 2)
+    else scanLiteralStringEnd s (i + 1) n
+  else (i, 3)
+
+fn parseLiteralString : String -> Int -> Int -> StrRes
+fn parseLiteralString src len pos =
+  let start = pos + 1
+  let (end, code) = scanLiteralStringEnd src start len
+  if code == 0 then
+    SrOk (@str.sliceClamped src start end) (end + 1)
+  else if code == 2 then
+    strErrAt src end InvalidControlChar "unescaped control character in TOML literal string"
+  else
+    strErrAt src end UnterminatedString "unterminated TOML literal string"
+
+fn parseMultilineLiteralLoop : String -> Int -> Int -> MutableBuffer -> StrRes with { Mut }
+fn parseMultilineLiteralLoop src len pos buf =
+  let b = byteAt src len pos
+  if b < 0 then
+    strErrAt src pos UnterminatedString "unterminated TOML multiline literal string"
+  else if b == 39 then
+    let qCount = countLeadingByte src len pos 39 0
+    if qCount < 3 then
+      let _ = pushRepeatedByte buf 39 qCount
+      parseMultilineLiteralLoop src len (pos + qCount) buf
+    else if qCount <= 5 then
+      let _ = pushRepeatedByte buf 39 (qCount - 3)
+      SrOk (@mutableBuffer.toString buf) (pos + qCount)
+    else
+      strErrAt src pos InvalidSyntax "too many consecutive apostrophes at end of multiline literal string"
+  else if b == 13 then
+    if byteAt src len (pos + 1) == 10 then
+      let _ = @mutableBuffer.pushByte buf 10
+      parseMultilineLiteralLoop src len (pos + 2) buf
+    else
+      strErrAt src pos InvalidControlChar "bare CR in TOML multiline literal string"
+  else if b == 10 then
+    let _ = @mutableBuffer.pushByte buf 10
+    parseMultilineLiteralLoop src len (pos + 1) buf
+  else if isControlBad b then
+    strErrAt src pos InvalidControlChar "unescaped control character in TOML multiline literal string"
+  else
+    let _ = @mutableBuffer.pushByte buf b
+    parseMultilineLiteralLoop src len (pos + 1) buf
+
+fn parseMultilineLiteral : String -> Int -> Int -> StrRes with { Mut }
+fn parseMultilineLiteral src len pos0 =
+  let p1 = pos0 + 3
+  let start =
+    if byteAt src len p1 == 10 then p1 + 1
+    else if byteAt src len p1 == 13 && byteAt src len (p1 + 1) == 10 then p1 + 2
+    else p1
+  parseMultilineLiteralLoop src len start (@mutableBuffer.new ())
+
+-- ---- Key Parsing ----
+
+fn scanBareKeyEnd : String -> Int -> Int -> Int
+fn scanBareKeyEnd s i n =
+  if i >= 0 && i < n && i < @str.len s && isBareKeyChar (@str.at s i) then
+    scanBareKeyEnd s (i + 1) n
+  else i
+
+fn parseSimpleKey : String -> Int -> Int -> StrRes with { Mut }
+fn parseSimpleKey src len pos =
+  let b = byteAt src len pos
+  if b == 34 then
+    if byteAt src len (pos + 1) == 34 && byteAt src len (pos + 2) == 34 then
+      strErrAt src pos InvalidKey "multiline strings are not allowed as TOML keys"
+    else
+      parseBasicString src len pos
+  else if b == 39 then
+    if byteAt src len (pos + 1) == 39 && byteAt src len (pos + 2) == 39 then
+      strErrAt src pos InvalidKey "multiline literal strings are not allowed as TOML keys"
+    else
+      parseLiteralString src len pos
+  else if isBareKeyChar b then
+    let end = scanBareKeyEnd src pos len
+    SrOk (@str.sliceClamped src pos end) end
+  else
+    strErrAt src pos InvalidKey "expected TOML key"
+
+fn parseKeyPathLoop : String -> Int -> Int -> MutableArray String -> KeysRes with { Mut }
+fn parseKeyPathLoop src len pos0 out =
+  let pos = skipHorizWsIdx src pos0 len
+  if @mutableArray.len out >= 128 then
+    keysErrAt src pos InvalidSyntax "TOML key path exceeds nesting limit"
+  else
+    match parseSimpleKey src len pos with
+      | SrErr e -> KrErr e
+      | SrOk seg nextPos ->
+        let _ = @mutableArray.push out seg
+        let pAfter = skipHorizWsIdx src nextPos len
+        if byteAt src len pAfter == 46 then
+          parseKeyPathLoop src len (pAfter + 1) out
+        else
+          KrOk (@mutableArray.toArray out) pAfter
+
+fn parseKeyPathRest : String -> Int -> Int -> String -> KeysRes with { Mut }
+fn parseKeyPathRest src len pos firstSeg =
+  let out = @mutableArray.withCapacity 4
+  let _ = @mutableArray.push out firstSeg
+  parseKeyPathLoop src len pos out
+
+fn parseKeyPath : String -> Int -> Int -> KeysRes with { Mut }
+fn parseKeyPath src len pos =
+  parseKeyPathLoop src len pos (@mutableArray.withCapacity 2)
