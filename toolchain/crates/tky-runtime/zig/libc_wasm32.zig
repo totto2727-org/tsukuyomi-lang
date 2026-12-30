@@ -30,6 +30,42 @@ fn isValidAlign(align_req: usize) bool {
     return align_req != 0 and (align_req & (align_req - 1)) == 0;
 }
 
+fn salvageBrkRemainder(start_in: usize, end: usize) void {
+    const hdr_size = @sizeOf(BlockHdr);
+    const min_cap = bucketCap(0);
+    var cur = (std.math.add(usize, start_in, 15) catch return) & ~@as(usize, 15);
+    while (cur < end and end - cur >= hdr_size + min_cap) {
+        const avail = end - cur - hdr_size;
+        var b: u32 = NUM_BUCKETS;
+        while (b > 0) {
+            b -= 1;
+            const cap = bucketCap(b);
+            if (cap <= avail) {
+                const total = hdr_size + cap;
+                const hdr: *BlockHdr = @ptrFromInt(cur);
+                hdr.* = .{
+                    .alloc_base = cur,
+                    .total_size = total,
+                    .usable_size = cap,
+                    .bucket = b,
+                };
+                const node: *FreeNode = @ptrFromInt(cur + hdr_size);
+                node.next = g_buckets[b];
+                g_buckets[b] = node;
+                cur += total;
+                break;
+            }
+        }
+    }
+}
+
+pub fn wAllocSlabPage() ?*anyopaque {
+    const prev = @wasmMemoryGrow(0, 1);
+    if (prev < 0) return null;
+    const addr = std.math.mul(usize, @as(usize, @intCast(prev)), PAGE_BYTES) catch return null;
+    return @ptrFromInt(addr);
+}
+
 fn growPages(need_bytes: usize) bool {
     const padded = std.math.add(usize, need_bytes, PAGE_BYTES - 1) catch return false;
     const pages = padded / PAGE_BYTES;
@@ -44,6 +80,7 @@ fn growPages(need_bytes: usize) bool {
     } else if (start == g_brk_end) {
         g_brk_end = end;
     } else {
+        salvageBrkRemainder(g_brk_cur, g_brk_end);
         g_brk_cur = start;
         g_brk_end = end;
     }
@@ -57,8 +94,7 @@ fn brkAlloc(size: usize, align_req: usize) ?usize {
     var next_cur = std.math.add(usize, aligned, size) catch return null;
     if (next_cur > g_brk_end) {
         const s_plus_a = std.math.add(usize, size, align_req) catch return null;
-        const need = std.math.add(usize, s_plus_a, PAGE_BYTES) catch return null;
-        if (!growPages(need)) return null;
+        if (!growPages(s_plus_a)) return null;
         aligned = (std.math.add(usize, g_brk_cur, mask) catch return null) & ~mask;
         next_cur = std.math.add(usize, aligned, size) catch return null;
         if (next_cur > g_brk_end) return null;

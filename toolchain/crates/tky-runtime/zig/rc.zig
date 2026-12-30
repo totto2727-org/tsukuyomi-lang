@@ -272,13 +272,36 @@ pub export fn tky_tls_load_raw() callconv(.c) ?*TkyTlsState {
     }
 }
 
+const SlabReclaimList = if (is_wasm) struct {
+    fn push(_: *@This(), _: *TkySlabChunk) void {}
+    fn drain(_: *@This()) void {}
+} else struct {
+    head: ?*TkySlabChunk = null,
+    fn push(self: *@This(), ch: *TkySlabChunk) void {
+        ch.prev = null;
+        ch.next = self.head;
+        self.head = ch;
+    }
+    fn drain(self: *@This()) void {
+        var cur = self.head;
+        self.head = null;
+        while (cur) |ch| {
+            const nxt = ch.next;
+            if (comptime builtin.os.tag == .linux) {
+                _ = native_madvise.madvise(@ptrCast(ch), TKY_SLAB_CHUNK_BYTES, MADV_DONTNEED);
+            }
+            sys.free(@ptrCast(ch));
+            cur = nxt;
+        }
+    }
+};
+
 fn centralPushChain(pc: u8, head: *TkyFreeNode, _: *TkyFreeNode, count: u32) void {
     if (count == 0) return;
-    var to_free: ?*TkySlabChunk = null;
+    var reclaim_list: SlabReclaimList = .{};
     const chunks = centralChunks();
     const empty_head = emptyChunks();
     const empty_cnt = emptyChunksCount();
-    const reclaimed = reclaimedCount();
 
     centralPoolLock();
     var cur: ?*TkyFreeNode = head;
@@ -303,30 +326,26 @@ fn centralPushChain(pc: u8, head: *TkyFreeNode, _: *TkyFreeNode, count: u32) voi
             chunk.total_slots = 0;
             chunk.bump_next = 0;
             chunk.pool_class = 0;
-            if (empty_cnt.* < MAX_CACHED_EMPTY_CHUNKS) {
+            if (comptime is_wasm) {
+                chunk.prev = null;
+                chunk.next = empty_head.*;
+                empty_head.* = chunk;
+                empty_cnt.* += 1;
+            } else if (empty_cnt.* < MAX_CACHED_EMPTY_CHUNKS) {
                 chunk.prev = null;
                 chunk.next = empty_head.*;
                 empty_head.* = chunk;
                 empty_cnt.* += 1;
             } else {
-                chunk.prev = null;
-                chunk.next = to_free;
-                to_free = chunk;
-                reclaimed.* += 1;
+                reclaim_list.push(chunk);
+                reclaimedCount().* += 1;
             }
         }
     }
     centralPoolUnlock();
 
     // Release memory outside g_central_pool_mu.
-    while (to_free) |ch| {
-        const nxt = ch.next;
-        if (comptime !is_wasm and builtin.os.tag == .linux) {
-            _ = native_madvise.madvise(@ptrCast(ch), TKY_SLAB_CHUNK_BYTES, MADV_DONTNEED);
-        }
-        sys.free(@ptrCast(ch));
-        to_free = nxt;
-    }
+    reclaim_list.drain();
 }
 
 fn centralPopBatch(pc: u8, max_n: u32) CentralBatch {
@@ -586,12 +605,20 @@ fn slabRefill(tls: *TkyTlsState, pc: u8) [*]u8 {
     centralPoolUnlock();
 
     const chunk: *TkySlabChunk = chunk_opt orelse blk: {
-        var raw: ?*anyopaque = null;
-        if (sys.posix_memalign(&raw, TKY_SLAB_CHUNK_BYTES, TKY_SLAB_CHUNK_BYTES) != 0 or raw == null) {
-            stderrPrint("tky_rt: out of memory allocating {d}-byte slab chunk\n", .{TKY_SLAB_CHUNK_BYTES});
-            sys.abort();
+        if (comptime is_wasm) {
+            const raw = sys.wAllocSlabPage() orelse {
+                stderrPrint("tky_rt: out of memory allocating {d}-byte slab chunk\n", .{TKY_SLAB_CHUNK_BYTES});
+                sys.abort();
+            };
+            break :blk @ptrCast(@alignCast(raw));
+        } else {
+            var raw: ?*anyopaque = null;
+            if (sys.posix_memalign(&raw, TKY_SLAB_CHUNK_BYTES, TKY_SLAB_CHUNK_BYTES) != 0 or raw == null) {
+                stderrPrint("tky_rt: out of memory allocating {d}-byte slab chunk\n", .{TKY_SLAB_CHUNK_BYTES});
+                sys.abort();
+            }
+            break :blk @ptrCast(@alignCast(raw.?));
         }
-        break :blk @ptrCast(@alignCast(raw.?));
     };
     chunk.* = .{
         .prev = null,
