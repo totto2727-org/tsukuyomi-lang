@@ -1,0 +1,278 @@
+-- E2E tests for release frontend (.rel.iface), MIR (.release.mir), and fullHit caching,
+-- including differential equivalence (native & wasm-cm) and soundness negative checks.
+
+fn rcRunWithCache : String -> String -> Array String -> (Int, String, String) ! [IoError] with { Proc, Mut }
+fn rcRunWithCache tkyBin cacheDir args =
+  let cmdArgs = @mutableArray.fromArray [
+    "-c",
+    "cdir=\"$1\"; bin=\"$2\"; shift 2; TKY_CACHE_DIR=\"$cdir\" TKY_PHASE_PROFILE=1 exec \"$bin\" \"$@\"",
+    "_",
+    cacheDir,
+    tkyBin
+  ]
+  let _ = @cli_driver_util.appendStrings args 0 (@array.len args) cmdArgs
+  @proc.capture "/bin/sh" (@mutableArray.toArray cmdArgs)
+
+fn rcRunWithCacheAndEnv : String -> String -> String -> String -> Array String -> (Int, String, String) ! [IoError] with { Proc, Mut }
+fn rcRunWithCacheAndEnv tkyBin cacheDir envKey envVal args =
+  let cmdArgs = @mutableArray.fromArray [
+    "-c",
+    "cdir=\"$1\"; k=\"$2\"; v=\"$3\"; bin=\"$4\"; shift 4; export TKY_CACHE_DIR=\"$cdir\"; export TKY_PHASE_PROFILE=1; export \"$k=$v\"; exec \"$bin\" \"$@\"",
+    "_",
+    cacheDir,
+    envKey,
+    envVal,
+    tkyBin
+  ]
+  let _ = @cli_driver_util.appendStrings args 0 (@array.len args) cmdArgs
+  @proc.capture "/bin/sh" (@mutableArray.toArray cmdArgs)
+
+fn writeRichReleaseFixture : String -> String -> String -> String -> String -> Unit ! [IoError] with { Fs }
+fn writeRichReleaseFixture dir basePrivBody baseReqExpr baseEnsExpr appBody =
+  let _ = @fs.mkdirAll (dir ++ "/base")
+  let _ = @fs.mkdirAll (dir ++ "/mid")
+  let _ = @fs.mkdirAll (dir ++ "/app")
+  let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"relcache_e2e\"\nversion \"0.1.0\"\n"
+  let _ = @fs.writeFile (dir ++ "/base/tky.pkg") "is_main false\n"
+  let _ = @fs.writeFile (dir ++ "/base/base.tky") (
+    "pub type Pos = Int where self > 0\n" ++
+    "pub(all) record NonNegBox { n : Int } where self.n >= 0\n" ++
+    "pub(all) record BoxedVal { n : Int }\n" ++
+    "pub capability Adder { addBase : Int -> Int }\n" ++
+    "pub layer LiveAdder : Adder = { addBase = \\x -> x + 10 }\n" ++
+    "fn privScale : Int -> Int\n" ++
+    "  requires x > 0 && x < 1000\n" ++
+    "  ensures result >= x\n" ++
+    "fn privScale x = " ++ basePrivBody ++ "\n" ++
+    "pub fn idGen : a -> a\n" ++
+    "pub fn idGen v = v\n" ++
+    "pub fn baseVal : Int -> Int\n" ++
+    "  requires " ++ baseReqExpr ++ "\n" ++
+    "  ensures " ++ baseEnsExpr ++ "\n" ++
+    "pub fn baseVal x = privScale x\n"
+  )
+  let _ = @fs.writeFile (dir ++ "/mid/tky.pkg") "is_main false\nimport {\n  \"relcache_e2e/base\" as @base\n}\n"
+  let _ = @fs.writeFile (dir ++ "/mid/mid.tky") (
+    "pub fn compute : Int -> Int with { @base.Adder }\n" ++
+    "  requires n > 0 && n < 1000\n" ++
+    "pub fn compute n =\n" ++
+    "  let f = \\k -> @base.idGen k\n" ++
+    "  let b = @base.BoxedVal { n = @base.baseVal n }\n" ++
+    "  @base.Adder.addBase (f b.n)\n"
+  )
+  let _ = @fs.writeFile (dir ++ "/app/tky.pkg") "is_main true\nimport {\n  \"relcache_e2e/base\" as @base\n  \"relcache_e2e/mid\" as @mid\n}\n"
+  @fs.writeFile (dir ++ "/app/main.tky") appBody
+
+fn defaultAppBody : Unit -> String
+fn defaultAppBody () =
+  "pub fn main () =\n" ++
+  "  let res = (@mid.compute 5) |> Effect.provide @base.LiveAdder\n" ++
+  "  @io.println (@int.toString res)\n"
+
+test "release build hits fullHit on unchanged rebuild and cuts off private body edits" =
+  (
+    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+    let base = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-relcache-e2e-XXXXXX")
+    let cache = base ++ "/cache"
+    let ws = base ++ "/ws"
+    let outBin = base ++ "/app_rel"
+    let noCacheBin = base ++ "/app_rel_nocache"
+    let _ = writeRichReleaseFixture ws "x + x" "x > 0 && x < 1000" "result >= x" (defaultAppBody ())
+
+    -- 1. Cold --release build
+    let (rc1, _out1, err1) = rcRunWithCache bin cache ["build", "--release", "-o", outBin, "--build-stats", "--json", ws]
+    let _ = if rc1 != 0 then @io.eprintln err1 else ()
+    let _ = @test.assertEq rc1 0
+    let (r1, s1, _) = @proc.capture outBin []
+    let _ = @test.assertEq (r1, @str.trim s1) (0, "20")
+
+    -- 2. Warm unchanged --release build -> fullHit
+    let (rc2, out2, err2) = rcRunWithCache bin cache ["build", "--release", "-o", outBin, "--build-stats", "--json", ws]
+    let _ = if rc2 != 0 then @io.eprintln err2 else ()
+    let _ = @test.assertEq rc2 0
+    let _ = @test.assertTrue (@str.contains out2 "\"packagesCompiled\":0")
+    let _ = @test.assertTrue (@str.contains out2 "\"codegen_skipped\":true")
+    let _ = @test.assertTrue (@str.contains out2 "\"link_skipped\":true")
+    let _ = @test.assertTrue (@str.contains err2 "[profile:build]")
+    let _ = @test.assertTrue (@str.contains err2 "compiled=0")
+    let (r2, s2, _) = @proc.capture outBin []
+    let _ = @test.assertEq (r2, @str.trim s2) (0, "20")
+
+    -- 3. Differential equivalence vs --release --no-cache
+    let (rcNc, _, errNc) = rcRunWithCache bin cache ["build", "--release", "--no-cache", "-o", noCacheBin, ws]
+    let _ = if rcNc != 0 then @io.eprintln errNc else ()
+    let _ = @test.assertEq rcNc 0
+    let (rNc, sNc, _) = @proc.capture noCacheBin []
+    let _ = @test.assertEq (rNc, @str.trim sNc) (r2, @str.trim s2)
+
+    -- 4. Edit only app body -> base and mid hit cache (packagesCached > 0, packagesCompiled < packagesTotal)
+    let _ = @fs.writeFile (ws ++ "/app/main.tky") (
+      "pub fn main () =\n" ++
+      "  let res = (@mid.compute 6) |> Effect.provide @base.LiveAdder\n" ++
+      "  @io.println (@int.toString res)\n"
+    )
+    let (rc3, out3, err3) = rcRunWithCache bin cache ["build", "--release", "-o", outBin, "--build-stats", "--json", ws]
+    let _ = if rc3 != 0 then @io.eprintln err3 else ()
+    let _ = @test.assertEq rc3 0
+    let _ = @test.assertTrue (@str.contains out3 "\"codegen_skipped\":false")
+    let _ = @test.assertTrue (not (@str.contains out3 "\"packagesCached\":0"))
+    let (r3, s3, _) = @proc.capture outBin []
+    let _ = @test.assertEq (r3, @str.trim s3) (0, "22")
+
+    -- 5. Edit base private helper body (same pub sig & contract) -> semantic cutoff updates runtime output
+    let _ = writeRichReleaseFixture ws "x + x + x" "x > 0 && x < 1000" "result >= x" (
+      "pub fn main () =\n" ++
+      "  let res = (@mid.compute 6) |> Effect.provide @base.LiveAdder\n" ++
+      "  @io.println (@int.toString res)\n"
+    )
+    let (rc4, out4, err4) = rcRunWithCache bin cache ["build", "--release", "-o", outBin, "--build-stats", "--json", ws]
+    let _ = if rc4 != 0 then @io.eprintln err4 else ()
+    let _ = @test.assertEq rc4 0
+    let _ = @test.assertTrue (not (@str.contains out4 "\"packagesCached\":0"))
+    let (r4, s4, _) = @proc.capture outBin []
+    let _ = @test.assertEq (r4, @str.trim s4) (0, "28")
+
+    @fs.removeAll base
+  ) |> catch | IoError { message } -> @test.assertEq message ""
+
+test "release cache rejects violating requires, tightened requires, weakened ensures, and todo without poisoning" =
+  (
+    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+    let base = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-relcache-neg-XXXXXX")
+    let cache = base ++ "/cache"
+    let ws = base ++ "/ws"
+    let outBin = base ++ "/app_rel"
+    let _ = writeRichReleaseFixture ws "x + x" "x > 0 && x < 1000" "result >= x" (defaultAppBody ())
+
+    -- Warm valid cache
+    let (rc0, _, err0) = rcRunWithCache bin cache ["build", "--release", "-o", outBin, ws]
+    let _ = if rc0 != 0 then @io.eprintln err0 else ()
+    let _ = @test.assertEq rc0 0
+
+    -- 1. Violating requires call in app while base is cached
+    let _ = @fs.writeFile (ws ++ "/app/main.tky") (
+      "pub fn main () =\n" ++
+      "  let res = (@mid.compute 0) |> Effect.provide @base.LiveAdder\n" ++
+      "  @io.println (@int.toString res)\n"
+    )
+    let (rcV, outV, errV) = rcRunWithCache bin cache ["build", "--release", "-o", outBin, ws]
+    let _ = @test.assertTrue (rcV != 0)
+    let _ = @test.assertTrue (@str.contains (outV ++ errV) "TKY-PROVE-001")
+
+    -- 2. Re-running valid app succeeds cleanly (failed build did not poison cache)
+    let _ = @fs.writeFile (ws ++ "/app/main.tky") (defaultAppBody ())
+    let (rcOk1, _, errOk1) = rcRunWithCache bin cache ["build", "--release", "-o", outBin, ws]
+    let _ = if rcOk1 != 0 then @io.eprintln errOk1 else ()
+    let _ = @test.assertEq rcOk1 0
+
+    -- 3. Tightening base's requires invalidates callers' cached proof & MIR
+    let _ = writeRichReleaseFixture ws "x + x" "x > 10 && x < 1000" "result >= x" (defaultAppBody ())
+    let (rcTight, outTight, errTight) = rcRunWithCache bin cache ["build", "--release", "-o", outBin, ws]
+    let _ = @test.assertTrue (rcTight != 0)
+    let _ = @test.assertTrue (@str.contains (outTight ++ errTight) "TKY-PROVE-001")
+
+    -- 4. Weakening base's ensures invalidates callers' postcondition proof
+    let _ = writeRichReleaseFixture ws "x + x" "x > 0 && x < 1000" "result >= 0" (
+      "pub fn checkPost : Int -> Int\n" ++
+      "  requires n > 0 && n < 1000\n" ++
+      "  ensures result >= n\n" ++
+      "pub fn checkPost n = @base.baseVal n\n" ++
+      "pub fn main () =\n" ++
+      "  let v = (@mid.compute 5) |> Effect.provide @base.LiveAdder\n" ++
+      "  @io.println (@int.toString (checkPost 5 + v))\n"
+    )
+    let (rcWeak, outWeak, errWeak) = rcRunWithCache bin cache ["build", "--release", "-o", outBin, ws]
+    let _ = @test.assertTrue (rcWeak != 0)
+    let _ = @test.assertTrue (@str.contains (outWeak ++ errWeak) "TKY-PROVE-002")
+
+    -- 5. Adding a reachable todo fails --release even after warm cache & dev build
+    let _ = writeRichReleaseFixture ws "x + x" "x > 0 && x < 1000" "result >= x" (
+      "pub fn main () =\n" ++
+      "  let _ = (@mid.compute 5) |> Effect.provide @base.LiveAdder\n" ++
+      "  let _ = todo \"unfinished\"\n" ++
+      "  ()\n"
+    )
+    let (rcDev, _, _) = rcRunWithCache bin cache ["build", "-o", outBin, ws]
+    let _ = @test.assertEq rcDev 0
+    let (rcTodo, outTodo, errTodo) = rcRunWithCache bin cache ["build", "--release", "-o", outBin, ws]
+    let _ = @test.assertTrue (rcTodo != 0)
+    let _ = @test.assertTrue (@str.contains (outTodo ++ errTodo) "TKY-TODO-001")
+
+    -- 6. Restoring valid source still succeeds after failed todo build
+    let _ = writeRichReleaseFixture ws "x + x" "x > 0 && x < 1000" "result >= x" (defaultAppBody ())
+    let (rcOk2, _, errOk2) = rcRunWithCache bin cache ["build", "--release", "-o", outBin, ws]
+    let _ = if rcOk2 != 0 then @io.eprintln errOk2 else ()
+    let _ = @test.assertEq rcOk2 0
+
+    @fs.removeAll base
+  ) |> catch | IoError { message } -> @test.assertEq message ""
+
+test "release fullHit invalidates on opt level, --no-lto, and removed output binary" =
+  (
+    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+    let base = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-relcache-inv-XXXXXX")
+    let cache = base ++ "/cache"
+    let ws = base ++ "/ws"
+    let outBin = base ++ "/app_rel"
+    let _ = writeRichReleaseFixture ws "x + x" "x > 0 && x < 1000" "result >= x" (defaultAppBody ())
+
+    -- 1. Cold build (-O2, LTO)
+    let (rc1, _, err1) = rcRunWithCache bin cache ["build", "--release", "-o", outBin, ws]
+    let _ = if rc1 != 0 then @io.eprintln err1 else ()
+    let _ = @test.assertEq rc1 0
+
+    -- 2. Changing TKY_LLVM_OPT_LEVEL must NOT return fullHit
+    let (rcOpt, outOpt, errOpt) = rcRunWithCacheAndEnv bin cache "TKY_LLVM_OPT_LEVEL" "-O3" ["build", "--release", "-o", outBin, "--build-stats", "--json", ws]
+    let _ = if rcOpt != 0 then @io.eprintln errOpt else ()
+    let _ = @test.assertEq rcOpt 0
+    let _ = @test.assertTrue (@str.contains outOpt "\"codegen_skipped\":false")
+
+    -- 3. Passing --no-lto must NOT return fullHit
+    let (rcLto, outLto, errLto) = rcRunWithCache bin cache ["build", "--release", "--no-lto", "-o", outBin, "--build-stats", "--json", ws]
+    let _ = if rcLto != 0 then @io.eprintln errLto else ()
+    let _ = @test.assertEq rcLto 0
+    let _ = @test.assertTrue (@str.contains outLto "\"codegen_skipped\":false")
+
+    -- 4. Removing output binary must NOT return fullHit
+    let _ = @fs.removeAll outBin
+    let (rcRm, outRm, errRm) = rcRunWithCache bin cache ["build", "--release", "--no-lto", "-o", outBin, "--build-stats", "--json", ws]
+    let _ = if rcRm != 0 then @io.eprintln errRm else ()
+    let _ = @test.assertEq rcRm 0
+    let _ = @test.assertTrue (@str.contains outRm "\"link_skipped\":false")
+    let _ = @test.assertTrue (@fs.exists outBin)
+
+    -- 5. Enabling --sanitize=address must NOT return fullHit, and warm rerun hits fullHit
+    let sanOut = base ++ "/app_rel_asan"
+    let (rcSan1, outSan1, errSan1) = rcRunWithCache bin cache ["build", "--release", "--sanitize=address", "-o", sanOut, "--build-stats", "--json", ws]
+    let _ = if rcSan1 != 0 then @io.eprintln errSan1 else ()
+    let _ = @test.assertEq rcSan1 0
+    let _ = @test.assertTrue (@str.contains outSan1 "\"codegen_skipped\":false")
+    let _ = @test.assertTrue (@str.contains outSan1 "\"link_skipped\":false")
+    let (rcSan2, outSan2, errSan2) = rcRunWithCache bin cache ["build", "--release", "--sanitize=address", "-o", sanOut, "--build-stats", "--json", ws]
+    let _ = if rcSan2 != 0 then @io.eprintln errSan2 else ()
+    let _ = @test.assertEq rcSan2 0
+    let _ = @test.assertTrue (@str.contains outSan2 "\"codegen_skipped\":true")
+    let _ = @test.assertTrue (@str.contains outSan2 "\"link_skipped\":true")
+
+    -- 6. Changing --target to wasm-cm produces identical output vs --no-cache and does not return native fullHit
+    let wasmOut = base ++ "/app_rel.wasm"
+    let wasmNcOut = base ++ "/app_rel_nc.wasm"
+    let (rcW1, outW1, errW1) = rcRunWithCache bin cache ["build", "--target", "wasm-cm", "--release", "-o", wasmOut, "--build-stats", "--json", ws]
+    let _ = if rcW1 != 0 then @io.eprintln errW1 else ()
+    let _ = @test.assertEq rcW1 0
+    let _ = @test.assertTrue (@str.contains outW1 "\"link_skipped\":false")
+    let (rcW2, outW2, errW2) = rcRunWithCache bin cache ["build", "--target", "wasm-cm", "--release", "-o", wasmOut, "--build-stats", "--json", ws]
+    let _ = if rcW2 != 0 then @io.eprintln errW2 else ()
+    let _ = @test.assertEq rcW2 0
+    let _ = @test.assertTrue (@str.contains outW2 "\"codegen_skipped\":true")
+    let _ = @test.assertTrue (@str.contains outW2 "\"link_skipped\":true")
+    let (rcWNc, _, errWNc) = rcRunWithCache bin cache ["build", "--target", "wasm-cm", "--release", "--no-cache", "-o", wasmNcOut, ws]
+    let _ = if rcWNc != 0 then @io.eprintln errWNc else ()
+    let _ = @test.assertEq rcWNc 0
+    let (wr1, ws1, _) = @proc.capture "wasmtime" ["run", wasmOut]
+    let (wr2, ws2, _) = @proc.capture "wasmtime" ["run", wasmNcOut]
+    let _ = @test.assertEq (wr1, @str.trim ws1) (0, "20")
+    let _ = @test.assertEq (wr2, @str.trim ws2) (0, "20")
+
+    @fs.removeAll base
+  ) |> catch | IoError { message } -> @test.assertEq message ""

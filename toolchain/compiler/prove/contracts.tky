@@ -300,26 +300,147 @@ fn scanRefinementCalls ws pkg i escaped =
     let _ = scanEscapedExpr ws pkg.pkgId info.predicate shadow escaped
     scanRefinementCalls ws pkg (i + 1) escaped
 
+fn scanEscapedOnePkg : @types.CheckedWorkspace -> @types.CheckedPkg -> MutableMap String Int -> Unit with { Mut }
+fn scanEscapedOnePkg ws pkg escaped =
+  let _ = @array.fold (\_ name ->
+    let rec = @map.getOr pkg.records name (dummyRecordInfo ())
+    match rec.whereClause with
+      | None -> ()
+      | Some w ->
+        let shadow = @mutableMap.new ()
+        let _ = @mutableMap.set shadow "#predicate" 1
+        let _ = @mutableMap.set shadow "self" 1
+        scanEscapedExpr ws pkg.pkgId w.predicate shadow escaped
+  ) () (@map.keys pkg.records)
+  let _ = scanRefinementCalls ws pkg 0 escaped
+  let _ = scanEscapedImpls ws pkg 0 0 escaped
+  let _ = scanEscapedPkgFns ws pkg pkg.fnNames 0 (@array.len pkg.fnNames) escaped
+  scanEscapedPkgLayers ws pkg pkg.layerNames 0 (@array.len pkg.layerNames) escaped
+
 fn scanEscapedWs : @types.CheckedWorkspace -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
 fn scanEscapedWs ws i n escaped =
   if i < 0 || i >= n || i >= @array.len ws.packages then ()
   else
-    let pkg = @array.at ws.packages i
-    let _ = @array.fold (\_ name ->
-      let rec = @map.getOr pkg.records name (dummyRecordInfo ())
-      match rec.whereClause with
-        | None -> ()
-        | Some w ->
-          let shadow = @mutableMap.new ()
-          let _ = @mutableMap.set shadow "#predicate" 1
-          let _ = @mutableMap.set shadow "self" 1
-          scanEscapedExpr ws pkg.pkgId w.predicate shadow escaped
-    ) () (@map.keys pkg.records)
-    let _ = scanRefinementCalls ws pkg 0 escaped
-    let _ = scanEscapedImpls ws pkg 0 0 escaped
-    let _ = scanEscapedPkgFns ws pkg pkg.fnNames 0 (@array.len pkg.fnNames) escaped
-    let _ = scanEscapedPkgLayers ws pkg pkg.layerNames 0 (@array.len pkg.layerNames) escaped
+    let _ = scanEscapedOnePkg ws (@array.at ws.packages i) escaped
     scanEscapedWs ws (i + 1) n escaped
+
+fn sortStrsLex : Array String -> Array String
+fn sortStrsLex xs =
+  if @array.len xs <= 1 then xs
+  else @arrays.stableSortBy (\a b -> if a < b then -1 else if a > b then 1 else 0) xs
+
+fn collectPkgElideCandidates : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> MutableArray String -> Unit with { Mut }
+fn collectPkgElideCandidates ws pkg names i out =
+  if i < 0 || i >= @array.len names then ()
+  else
+    let fname = @array.at names i
+    let finfo = @map.getOr pkg.fns fname (dummyFn ())
+    let _ =
+      if @array.len finfo.reqExprs > 0 && fname != "main" && isVisPrivateContract finfo.vis && allReqExprsLia ws pkg.pkgId finfo.reqExprs 0 (@array.len finfo.reqExprs) [] then
+        @mutableArray.push out (contractFnSym pkg.pkgId fname)
+      else ()
+    collectPkgElideCandidates ws pkg names (i + 1) out
+
+fn collectEscapedSymsNoUnknown : Array String -> Int -> MutableArray String -> Unit with { Mut }
+fn collectEscapedSymsNoUnknown ks i out =
+  if i < 0 || i >= @array.len ks then ()
+  else
+    let k = @array.at ks i
+    let _ = if k != "#unknown" then @mutableArray.push out k else ()
+    collectEscapedSymsNoUnknown ks (i + 1) out
+
+-- Verify totality first (catching SIMD bounds even when hasCheckedFns is false),
+-- then verify full contracts for package index `pkgIdx`, and summarize escape/elide sets.
+pub fn analyzePackageReleaseContracts : @types.CheckedWorkspace -> Int -> (Array ContractProofResult, @types.PkgContractSummary) with { Mut, Async }
+pub fn analyzePackageReleaseContracts ws pkgIdx =
+  if pkgIdx < 0 || pkgIdx >= @array.len ws.packages then ([], @types.emptyContractSummary ())
+  else
+    let pkg = @array.at ws.packages pkgIdx
+    let totWork = @mutableArray.new ()
+    let _ = verifyPkgsContracts ws pkgIdx (pkgIdx + 1) true true true totWork
+    let totFrozen = @mutableArray.toArray totWork
+    let totRes = solveAllContracts totFrozen
+    let totFailsVec = @mutableArray.new ()
+    let _ = filterFailedContracts totRes 0 (@array.len totRes) totFailsVec
+    if @mutableArray.len totFailsVec > 0 then
+      (@mutableArray.toArray totFailsVec, @types.emptyContractSummary ())
+    else
+      let (hasCheckedFns, hasAnyEnsures) = scanWorkspaceContractFlags ws.packages 0 (pkgIdx + 1) false false
+      let fullWork = @mutableArray.new ()
+      let _ = verifyPkgsContracts ws pkgIdx (pkgIdx + 1) false hasCheckedFns hasAnyEnsures fullWork
+      let fullFrozen = @mutableArray.toArray fullWork
+      let fullRes = solveAllContracts fullFrozen
+      let fullFailsVec = @mutableArray.new ()
+      let _ = filterFailedContracts fullRes 0 (@array.len fullRes) fullFailsVec
+      if @mutableArray.len fullFailsVec > 0 then
+        (@mutableArray.toArray fullFailsVec, @types.emptyContractSummary ())
+      else
+        let hasReq = pkgHasRequiresLoop pkg pkg.fnNames 0 (@array.len pkg.fnNames)
+        let escapedMap = @mutableMap.new ()
+        let _ = scanEscapedOnePkg ws pkg escapedMap
+        let hasUnknown = @mutableMap.has escapedMap "#unknown"
+        let escVec = @mutableArray.new ()
+        let _ = collectEscapedSymsNoUnknown (@mutableMap.keys escapedMap) 0 escVec
+        let elideVec = @mutableArray.new ()
+        let _ = collectPkgElideCandidates ws pkg pkg.fnNames 0 elideVec
+        let summary = @types.PkgContractSummary {
+          totalityVerified = true,
+          contractsVerified = true,
+          hasRequires = hasReq,
+          hasUnknownEscape = hasUnknown,
+          escapedSyms = sortStrsLex (@mutableArray.toArray escVec),
+          elideCandidateSyms = sortStrsLex (@mutableArray.toArray elideVec)
+        }
+        ([], summary)
+
+fn addStrsToMap : Array String -> Int -> MutableMap String Int -> Unit with { Mut }
+fn addStrsToMap xs i out =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = @mutableMap.set out (@array.at xs i) 1
+    addStrsToMap xs (i + 1) out
+
+fn scanSummariesFlags : Array @types.PkgContractSummary -> Int -> Bool -> Bool -> (Bool, Bool)
+fn scanSummariesFlags summaries i anyReq anyUnknown =
+  if i < 0 || i >= @array.len summaries then (anyReq, anyUnknown)
+  else
+    let s = @array.at summaries i
+    scanSummariesFlags summaries (i + 1) (anyReq || s.hasRequires) (anyUnknown || s.hasUnknownEscape)
+
+fn unionSummaryEscaped : Array @types.PkgContractSummary -> Int -> MutableMap String Int -> Unit with { Mut }
+fn unionSummaryEscaped summaries i out =
+  if i < 0 || i >= @array.len summaries then ()
+  else
+    let _ = addStrsToMap (@array.at summaries i).escapedSyms 0 out
+    unionSummaryEscaped summaries (i + 1) out
+
+-- elideCandidateSyms only contains VisPrivate functions, which are never external boundary exports.
+fn combineElidePkgLoop :
+  Array @types.PkgContractSummary -> Int ->
+  MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn combineElidePkgLoop summaries i allEscaped out =
+  if i < 0 || i >= @array.len summaries then ()
+  else
+    let s = @array.at summaries i
+    let _ = @array.fold (\_ sym ->
+      if @mutableMap.has allEscaped sym then ()
+      else @mutableMap.set out sym 1) () s.elideCandidateSyms
+    combineElidePkgLoop summaries (i + 1) allEscaped out
+
+pub fn combineReleaseContractElide :
+  Array @types.CheckedPkg -> Array @types.PkgContractSummary ->
+  Bool -> Bool -> MutableMap String Int -> Bool -> MutableMap String Int with { Mut }
+pub fn combineReleaseContractElide _pkgs summaries _exportsPublicBoundary _hasMain _mainDirectImports hasTests =
+  let elide = @mutableMap.new ()
+  if hasTests then elide
+  else
+    let (anyReq, anyUnknown) = scanSummariesFlags summaries 0 false false
+    if (not anyReq) || anyUnknown then elide
+    else
+      let allEscaped = @mutableMap.new ()
+      let _ = unionSummaryEscaped summaries 0 allEscaped
+      let _ = combineElidePkgLoop summaries 0 allEscaped elide
+      elide
 
 fn allReqExprsLia : @types.CheckedWorkspace -> Int -> Array @syntax.Expr -> Int -> Int -> Array Prop -> Bool with { Mut }
 fn allReqExprsLia ws pkgId reqs i n hyps =
