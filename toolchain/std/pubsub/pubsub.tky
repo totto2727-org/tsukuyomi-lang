@@ -132,28 +132,15 @@ fn rebuildSnapshotLocked subs snapCell =
       @mutableArray.toArray snap
   setSnapLocked snapCell next
 
-fn isNonBlockingQueue : StrategyQueue a -> Bool
-fn isNonBlockingQueue q =
-  match sqStrategy q with
-    | Bounded -> false
-    | Sliding -> true
-    | Dropping -> true
-
-fn allQueuesNonBlocking : Array (StrategyQueue a) -> Int -> Int -> Bool
-fn allQueuesNonBlocking queues i n =
-  if i < 0 || i >= n || i >= @array.len queues then true
-  else if isNonBlockingQueue (@array.at queues i) then
-    allQueuesNonBlocking queues (i + 1) n
-  else false
-
 fn offerAllSeq : Array (StrategyQueue a) -> a -> Int -> Int -> Int -> Int -> PublishResult with { Async, Mut }
 fn offerAllSeq queues msg i n del drop =
   if i < 0 || i >= n || i >= @array.len queues then
     PublishResult { delivered = del, dropped = drop }
   else
-    let out = sqOffer (@array.at queues i) msg
-    let nextDel = if out.accepted then del + 1 else del
-    offerAllSeq queues msg (i + 1) n nextDel (drop + out.dropped)
+    let code = sqOfferCode (@array.at queues i) msg
+    let nextDel = if code > 0 then del + 1 else del
+    let nextDrop = if code == 2 || code == -1 then drop + 1 else drop
+    offerAllSeq queues msg (i + 1) n nextDel nextDrop
 
 fn offerAll : Array (StrategyQueue a) -> a -> Int -> Int -> Int -> PublishResult with { Async, Mut }
 fn offerAll queues msg i n budget =
@@ -169,43 +156,31 @@ fn offerAll queues msg i n budget =
   else
     offerAllSeq queues msg i n 0 0
 
-fn offerBatchQueuesSeq : Array (StrategyQueue a) -> Array a -> Int -> Int -> Int -> Int -> PublishResult with { Async, Mut }
-fn offerBatchQueuesSeq queues items i n del drop =
-  if i < 0 || i >= n || i >= @array.len queues then
+fn offerBatchSingle : StrategyQueue a -> Array a -> Int -> Int -> Int -> Int -> PublishResult with { Async, Mut }
+fn offerBatchSingle q items i n del drop =
+  if i < 0 || i >= n || i >= @array.len items then
     PublishResult { delivered = del, dropped = drop }
   else
-    let (d, dr) = sqOfferBatch (@array.at queues i) items
-    offerBatchQueuesSeq queues items (i + 1) n (del + d) (drop + dr)
+    let code = sqOfferCode q (@array.at items i)
+    let nextDel = if code > 0 then del + 1 else del
+    let nextDrop = if code == 2 || code == -1 then drop + 1 else drop
+    offerBatchSingle q items (i + 1) n nextDel nextDrop
 
-fn offerBatchQueuesPar : Array (StrategyQueue a) -> Array a -> Int -> Int -> Int -> PublishResult with { Async, Mut }
-fn offerBatchQueuesPar queues items i n budget =
-  if i < 0 || i >= n || i >= @array.len queues then
-    PublishResult { delivered = 0, dropped = 0 }
-  else if n - i >= 64 && budget > 1 then
-    let mid = i + (n - i) / 2
-    let (left, right) =
-      @fiber.zip
-        (\() -> offerBatchQueuesPar queues items i mid (budget / 2))
-        (\() -> offerBatchQueuesPar queues items mid n (budget - budget / 2))
-    PublishResult { delivered = left.delivered + right.delivered, dropped = left.dropped + right.dropped }
-  else
-    offerBatchQueuesSeq queues items i n 0 0
-
-fn offerBatchItemsSeq : Array (StrategyQueue a) -> Array a -> Int -> Int -> Int -> Int -> Int -> PublishResult with { Async, Mut }
-fn offerBatchItemsSeq queues items i nItems nQueues del drop =
+fn offerBatchSeq : Array (StrategyQueue a) -> Array a -> Int -> Int -> Int -> Int -> Int -> PublishResult with { Async, Mut }
+fn offerBatchSeq queues items i nItems nQueues del drop =
   if i < 0 || i >= nItems || i >= @array.len items then
     PublishResult { delivered = del, dropped = drop }
   else
     let r = offerAllSeq queues (@array.at items i) 0 nQueues del drop
-    offerBatchItemsSeq queues items (i + 1) nItems nQueues r.delivered r.dropped
+    offerBatchSeq queues items (i + 1) nItems nQueues r.delivered r.dropped
 
-fn offerBatchItemsPar : Array (StrategyQueue a) -> Array a -> Int -> Int -> Int -> Int -> Int -> Int -> PublishResult with { Async, Mut }
-fn offerBatchItemsPar queues items i nItems nQueues budget del drop =
+fn offerBatchPar : Array (StrategyQueue a) -> Array a -> Int -> Int -> Int -> Int -> Int -> Int -> PublishResult with { Async, Mut }
+fn offerBatchPar queues items i nItems nQueues budget del drop =
   if i < 0 || i >= nItems || i >= @array.len items then
     PublishResult { delivered = del, dropped = drop }
   else
     let r = offerAll queues (@array.at items i) 0 nQueues budget
-    offerBatchItemsPar queues items (i + 1) nItems nQueues budget (del + r.delivered) (drop + r.dropped)
+    offerBatchPar queues items (i + 1) nItems nQueues budget (del + r.delivered) (drop + r.dropped)
 
 -- Create a bounded PubSub with explicit strategy, capacity in [1, 65536], and replay window in [0, 65536].
 pub fn withStrategyAndReplay : Strategy -> Int -> Int -> PubSub a with { Async, Mut }
@@ -300,10 +275,10 @@ pub fn publishWithReport ps msg =
       let res =
         if n == 0 then PublishResult { delivered = 0, dropped = 0 }
         else if n == 1 then
-          let out = sqOffer (@array.at queues 0) msg
+          let code = sqOfferCode (@array.at queues 0) msg
           PublishResult {
-            delivered = if out.accepted then 1 else 0,
-            dropped = out.dropped
+            delivered = if code > 0 then 1 else 0,
+            dropped = if code == 2 || code == -1 then 1 else 0
           }
         else if n < 64 then
           offerAllSeq queues msg 0 n 0 0
@@ -344,17 +319,11 @@ pub fn publishAllWithReport ps items =
         let res =
           if nQueues == 0 then PublishResult { delivered = 0, dropped = 0 }
           else if nQueues == 1 then
-            let (del, drop) = sqOfferBatch (@array.at queues 0) items
-            PublishResult { delivered = del, dropped = drop }
-          else if allQueuesNonBlocking queues 0 nQueues then
-            if nQueues < 64 then
-              offerBatchQueuesSeq queues items 0 nQueues 0 0
-            else
-              offerBatchQueuesPar queues items 0 nQueues (@parallelism.jobs ())
+            offerBatchSingle (@array.at queues 0) items 0 nItems 0 0
           else if nQueues < 64 then
-            offerBatchItemsSeq queues items 0 nItems nQueues 0 0
+            offerBatchSeq queues items 0 nItems nQueues 0 0
           else
-            offerBatchItemsPar queues items 0 nItems nQueues (@parallelism.jobs ()) 0 0
+            offerBatchPar queues items 0 nItems nQueues (@parallelism.jobs ()) 0 0
         let _ =
           if res.dropped > 0 then
             @semaphore.withPermits mu 1 (\() ->
