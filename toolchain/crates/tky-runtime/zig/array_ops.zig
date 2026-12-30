@@ -53,8 +53,38 @@ const tky_mut_array_ensure_layout_obj_inplace = packed_arrays.tky_mut_array_ensu
 // Immutable Array (29 C ABI exports)
 // ============================================================================
 
+const TkyImmortalEmptyArray = extern struct {
+    meta: abi.TkyObjMeta,
+    vec: abi.TkyVec,
+};
+
+comptime {
+    std.debug.assert(@offsetOf(TkyImmortalEmptyArray, "vec") == @sizeOf(abi.TkyObjMeta));
+}
+
+var k_empty_array: TkyImmortalEmptyArray = .{
+    .meta = .{
+        .shared = abi.SHARED_IMMORTAL,
+        .pool_class = 0,
+        .base_offset = @intCast(@sizeOf(abi.TkyObjMeta)),
+        ._meta_pad = 0,
+        ._meta_pad2 = 0,
+    },
+    .vec = .{
+        .hdr = .{
+            .rc = @as(u64, 1) << 60,
+            .kind = abi.TKY_OBJ_ARRAY,
+            .tag = abi.TKY_ARRAY_LAYOUT_VAL,
+            .drop_fn = null,
+        },
+        .len = 0,
+        .cap = 0,
+        .data = null,
+    },
+};
+
 pub export fn tky_array_empty() callconv(.c) abi.TkyVal {
-    return abi.tkyObj(&arrAlloc(abi.TKY_OBJ_ARRAY, 0).hdr);
+    return abi.tkyObj(&k_empty_array.vec.hdr);
 }
 
 pub export fn tky_array_new(len: u32, elems: ?[*]const abi.TkyVal) callconv(.c) abi.TkyVal {
@@ -567,6 +597,49 @@ pub export fn tky_array_map_with_index(
     return abi.TKY_DONE_OK;
 }
 
+const PAR_SAFEPOINT_STRIDE: usize = 64;
+
+inline fn parSafepointBatch(ctx: ?*abi.TkyFiberCtx) c_int {
+    const c = ctx orelse return abi.TKY_DONE_OK;
+    if (abi.isCancelled(c)) return abi.TKY_DONE_CANCELLED;
+    c.reductions -= @intCast(PAR_SAFEPOINT_STRIDE);
+    if (c.reductions <= 0) {
+        c.reductions = abi.REDUCTION_BUDGET;
+        return fiber.tky_safepoint_slow(c);
+    }
+    return abi.TKY_DONE_OK;
+}
+
+inline fn parEvalOne(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    task: *ParChunkTask,
+    src: ?*abi.TkyVec,
+    i: usize,
+    item_out: *abi.TkyOutcome,
+) c_int {
+    return switch (task.mode) {
+        @backingInt(ParMode.fill) => blk: {
+            const args = [_]abi.TkyVal{abi.tkyInt(@intCast(i))};
+            break :blk rc.tky_closure_call(ctx, env, task.fn_val, 1, &args, item_out);
+        },
+        @backingInt(ParMode.map) => blk: {
+            const elem = vecReadVal(src.?, i);
+            const args = [_]abi.TkyVal{elem};
+            const call_st = rc.tky_closure_call(ctx, env, task.fn_val, 1, &args, item_out);
+            rc.release(elem);
+            break :blk call_st;
+        },
+        else => blk: {
+            const elem = vecReadVal(src.?, i);
+            const args = [_]abi.TkyVal{ abi.tkyInt(@intCast(i)), elem };
+            const call_st = rc.tky_closure_call(ctx, env, task.fn_val, 2, &args, item_out);
+            rc.release(elem);
+            break :blk call_st;
+        },
+    };
+}
+
 pub fn parChunkWorker(
     ctx: ?*abi.TkyFiberCtx,
     env: ?*const abi.TkyEnv,
@@ -577,44 +650,75 @@ pub fn parChunkWorker(
     const out_ptr = out orelse return abi.TKY_DONE_OK;
     const start = task.start;
     const end = task.end;
-    const chunk = arrAlloc(abi.TKY_OBJ_ARRAY, end - start);
+    if (start >= end) {
+        out_ptr.value = tky_array_empty();
+        return abi.TKY_DONE_OK;
+    }
     const src: ?*abi.TkyVec = if (task.mode != @backingInt(ParMode.fill))
         vecAs(task.src_arr, abi.TKY_OBJ_ARRAY)
     else
         null;
-    for (start..end) |i| {
-        const sp = safepoint(ctx);
-        if (sp != abi.TKY_DONE_OK) {
-            rc.release(abi.tkyObj(&chunk.hdr));
-            return sp;
+
+    const first_sp = parSafepointBatch(ctx);
+    if (first_sp != abi.TKY_DONE_OK) return first_sp;
+
+    var first_out: abi.TkyOutcome = .{ .value = abi.tkyUnit() };
+    const first_st = parEvalOne(ctx, env, task, src, start, &first_out);
+    if (first_st != abi.TKY_DONE_OK) {
+        out_ptr.* = first_out;
+        return first_st;
+    }
+
+    const total = end - start;
+    const chunk = if (first_out.value.tag == abi.TKY_TAG_INT) blk: {
+        const v = arrAllocLayout(abi.TKY_OBJ_ARRAY, abi.TKY_ARRAY_LAYOUT_I64, total);
+        collections.vecI64Data(v)[0] = first_out.value.payload.i64_val;
+        v.len = 1;
+        break :blk v;
+    } else if (first_out.value.tag == abi.TKY_TAG_F64) blk: {
+        const v = arrAllocLayout(abi.TKY_OBJ_ARRAY, abi.TKY_ARRAY_LAYOUT_F64, total);
+        collections.vecF64Data(v)[0] = first_out.value.payload.f64_val;
+        v.len = 1;
+        break :blk v;
+    } else blk: {
+        const v = arrAlloc(abi.TKY_OBJ_ARRAY, total);
+        v.data.?[0] = first_out.value;
+        v.len = 1;
+        break :blk v;
+    };
+
+    for (start + 1..end) |i| {
+        if (((i - start) & (PAR_SAFEPOINT_STRIDE - 1)) == 0) {
+            const sp = parSafepointBatch(ctx);
+            if (sp != abi.TKY_DONE_OK) {
+                rc.release(abi.tkyObj(&chunk.hdr));
+                return sp;
+            }
         }
         var item_out: abi.TkyOutcome = .{ .value = abi.tkyUnit() };
-        const st: c_int = switch (task.mode) {
-            @backingInt(ParMode.fill) => blk: {
-                const args = [_]abi.TkyVal{abi.tkyInt(@intCast(i))};
-                break :blk rc.tky_closure_call(ctx, env, task.fn_val, 1, &args, &item_out);
-            },
-            @backingInt(ParMode.map) => blk: {
-                const elem = vecReadVal(src.?, i);
-                const args = [_]abi.TkyVal{elem};
-                const call_st = rc.tky_closure_call(ctx, env, task.fn_val, 1, &args, &item_out);
-                rc.release(elem);
-                break :blk call_st;
-            },
-            else => blk: {
-                const elem = vecReadVal(src.?, i);
-                const args = [_]abi.TkyVal{ abi.tkyInt(@intCast(i)), elem };
-                const call_st = rc.tky_closure_call(ctx, env, task.fn_val, 2, &args, &item_out);
-                rc.release(elem);
-                break :blk call_st;
-            },
-        };
+        const st = parEvalOne(ctx, env, task, src, i, &item_out);
         if (st != abi.TKY_DONE_OK) {
             rc.release(abi.tkyObj(&chunk.hdr));
             out_ptr.* = item_out;
             return st;
         }
-        chunk.data.?[chunk.len] = item_out.value;
+        if (chunk.hdr.tag == abi.TKY_ARRAY_LAYOUT_I64) {
+            if (item_out.value.tag == abi.TKY_TAG_INT) {
+                collections.vecI64Data(chunk)[chunk.len] = item_out.value.payload.i64_val;
+            } else {
+                vecPromoteToBoxed(chunk);
+                chunk.data.?[chunk.len] = item_out.value;
+            }
+        } else if (chunk.hdr.tag == abi.TKY_ARRAY_LAYOUT_F64) {
+            if (item_out.value.tag == abi.TKY_TAG_F64) {
+                collections.vecF64Data(chunk)[chunk.len] = item_out.value.payload.f64_val;
+            } else {
+                vecPromoteToBoxed(chunk);
+                chunk.data.?[chunk.len] = item_out.value;
+            }
+        } else {
+            chunk.data.?[chunk.len] = item_out.value;
+        }
         chunk.len += 1;
     }
     out_ptr.value = abi.tkyObj(&chunk.hdr);
@@ -717,7 +821,7 @@ pub fn prepareParallelChunks(
     } else {
         chunk_sz = std.math.cast(usize, chunk_size_opt) orelse count;
         if (count <= chunk_sz) return .{ .use_seq = true };
-        const max_fibers = @min(nw, max_par_fibers);
+        const max_fibers = @min(@max(nw * 4, 4), max_par_fibers);
         num_chunks = ceilDiv(count, chunk_sz);
         if (num_chunks > max_fibers) {
             chunk_sz = ceilDiv(count, max_fibers);

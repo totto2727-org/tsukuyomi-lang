@@ -159,6 +159,7 @@ pub const SyncParkWait = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
     ready: bool = false,
+    is_main_thread: bool = false,
 };
 
 // Compact fiber descriptor (<= 160 bytes on 64-bit).
@@ -273,10 +274,15 @@ const TkyScheduler = struct {
     main_head: ?*TkyMainThreadTask = null,
     main_tail: ?*TkyMainThreadTask = null,
     main_loop_active: u8 = 0,
+    main_ran_task: bool = false,
     main_tid: std.c.pthread_t = undefined,
     main_tid_valid: u8 = 0,
 
     shutdown: u8 = 0,
+    pool_started: u8 = 0,
+    pool_timer_started: bool = false,
+    pool_start_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    timer_tid: std.c.pthread_t = undefined,
     live_fibers: i32 = 0,
     num_workers: c_int = 0,
 };
@@ -303,8 +309,9 @@ pub export fn tky_rt_ffi_handoffs() callconv(.c) i64 {
 }
 
 fn enterFfiSlot(wid: u32) void {
-    const slots = g_ffi_slots orelse return;
-    if (wid == 0 or wid >= g_ffi_slots_cap) return;
+    const slots = @atomicLoad(?[*]abi.TkyFfiSlot, &g_ffi_slots, .acquire) orelse return;
+    const cap = @atomicLoad(usize, &g_ffi_slots_cap, .monotonic);
+    if (wid == 0 or wid >= cap) return;
     const s = &slots[wid];
     const prev = s.depth;
     s.depth = prev +% 1;
@@ -315,8 +322,9 @@ fn enterFfiSlot(wid: u32) void {
 }
 
 fn exitFfiSlot(wid: u32) void {
-    const slots = g_ffi_slots orelse return;
-    if (wid == 0 or wid >= g_ffi_slots_cap) return;
+    const slots = @atomicLoad(?[*]abi.TkyFfiSlot, &g_ffi_slots, .acquire) orelse return;
+    const cap = @atomicLoad(usize, &g_ffi_slots_cap, .monotonic);
+    if (wid == 0 or wid >= cap) return;
     const s = &slots[wid];
     if (s.depth == 0) return;
     const next = s.depth - 1;
@@ -522,10 +530,11 @@ pub fn workerPopLocal(w: *TkyWorker) ?*TkyFiber {
 
 pub fn workerStealFromOthers(self: *TkyWorker, nw: usize, seq_cst_check: bool) ?*TkyFiber {
     if (nw <= 1) return null;
-    const start: usize = @as(usize, @intCast(self.id)) % nw;
+    const start: usize = @as(usize, @intCast(self.id - 1)) % nw;
     var offset: usize = 1;
     while (offset < nw) : (offset += 1) {
         const other = g_sched.all_workers[(start + offset) % nw] orelse continue;
+        if (other == self) continue;
         const len_est = if (seq_cst_check)
             @atomicLoad(u32, &other.local_len, .seq_cst)
         else
@@ -583,6 +592,12 @@ pub fn workerStealFromOthers(self: *TkyWorker, nw: usize, seq_cst_check: bool) ?
     return null;
 }
 
+pub fn globalPopBatchWant(cur_len: u32, nw: usize) u32 {
+    const nw_u32 = @max(@as(u32, @intCast(nw)), 1);
+    if (cur_len <= 2 * nw_u32) return 1;
+    return @min(@max(cur_len / nw_u32, 1), @as(u32, STEAL_BATCH_MAX));
+}
+
 pub fn globalPop(w: *TkyWorker, nw: usize) ?*TkyFiber {
     if (@atomicLoad(u32, &g_sched.global_len, .acquire) == 0) return null;
     mutexLock(&g_sched.run_mu);
@@ -591,7 +606,7 @@ pub fn globalPop(w: *TkyWorker, nw: usize) ?*TkyFiber {
         return null;
     };
     const cur_len = @atomicLoad(u32, &g_sched.global_len, .monotonic);
-    const want: u32 = @min(@max(cur_len / @max(@as(u32, @intCast(nw)), 1), 1), @as(u32, STEAL_BATCH_MAX));
+    const want: u32 = globalPopBatchWant(cur_len, nw);
     var extra_head: ?*TkyFiber = null;
     var extra_tail: ?*TkyFiber = null;
     var extra_count: u32 = 0;
@@ -624,6 +639,13 @@ pub fn globalPop(w: *TkyWorker, nw: usize) ?*TkyFiber {
 
 fn wakeSyncWaiterIfPresent(f: *TkyFiber) bool {
     const sw = @atomicLoad(?*SyncParkWait, &f.sync_wait, .acquire) orelse return false;
+    if (sw.is_main_thread) {
+        mutexLock(&g_sched.main_mu);
+        sw.ready = true;
+        condBroadcast(&g_sched.main_cv);
+        mutexUnlock(&g_sched.main_mu);
+        return true;
+    }
     mutexLock(&sw.mu);
     sw.ready = true;
     condSignal(&sw.cv);
@@ -759,6 +781,7 @@ fn timerHeapPopLocked() TkyTimerItem {
 }
 
 pub fn schedParkTimer(f: *TkyFiber, wake_ns: i64) void {
+    ensurePoolStarted();
     mutexLock(&g_sched.timer_mu);
     if (@atomicLoad(u8, &g_sched.shutdown, .acquire) != 0) {
         @atomicStore(u32, &f.ctx.cancelled, 1, .release);
@@ -852,11 +875,12 @@ fn sysmonCheckFfiStalls(
 ) void {
     const active_nw = @atomicLoad(usize, &g_sched.active_worker_slots, .acquire);
     const threshold_ns = if (g_sched.ffi_handoff_ns > 0) g_sched.ffi_handoff_ns else 5_000_000;
-    const slots = g_ffi_slots orelse return;
+    const slots = @atomicLoad(?[*]abi.TkyFfiSlot, &g_ffi_slots, .acquire) orelse return;
+    const slots_cap = @atomicLoad(usize, &g_ffi_slots_cap, .monotonic);
     for (0..active_nw) |i| {
         const w = g_sched.all_workers[i] orelse continue;
         const wid: usize = @intCast(w.id);
-        if (wid == 0 or wid >= g_ffi_slots_cap) continue;
+        if (wid == 0 or wid >= slots_cap) continue;
         const s = &slots[wid];
         const seq = @atomicLoad(u64, &s.seq, .monotonic);
         if ((seq & 1) == 0) {
@@ -1072,6 +1096,12 @@ pub export fn tky_rt_is_os_main_thread() callconv(.c) bool {
 pub export fn tky_rt_run_on_main_thread(func_opt: ?TkyMainThreadFn, arg: ?*anyopaque) callconv(.c) c_int {
     const func = func_opt orelse return -1;
     if (tky_rt_is_os_main_thread()) {
+        if (isPoolStarted()) {
+            enterFfiCurrent();
+            defer exitFfiCurrent();
+            func(arg);
+            return 0;
+        }
         func(arg);
         return 0;
     }
@@ -1119,76 +1149,29 @@ pub export fn tky_runtime_run_coro(entry_create: abi.TkyMainCoroCreateFn) callco
     return runtimeRunImpl(null, entry_create);
 }
 
-fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn) c_int {
-    if (builtin.target.os.tag != .windows) {
-        _ = signal(@backingInt(std.c.SIG.PIPE), SIG_IGN);
-    }
-    os.resetRuntimeExitState();
-    g_worker_key_once.call(initWorkerKey);
+pub fn isPoolStarted() bool {
+    return @atomicLoad(u8, &g_sched.pool_started, .acquire) != 0;
+}
+
+fn startPoolLocked() void {
     g_striped_locks_once.call(initStripedLocks);
 
-    g_sched = .{};
-    @atomicStore(u8, &g_sched.shutdown, 0, .monotonic);
-    @atomicStore(i32, &g_sched.live_fibers, 0, .monotonic);
-    @atomicStore(u32, &g_sched.global_len, 0, .monotonic);
-    @atomicStore(u32, &g_sched.idle_workers, 0, .monotonic);
-    @atomicStore(u64, &g_sched.timer_cancel_gen, 0, .monotonic);
-    mutexInit(&g_sched.run_mu);
-    condInit(&g_sched.run_cv);
-    mutexInit(&g_sched.timer_mu);
-    condInit(&g_sched.timer_cv);
-    mutexInit(&g_sched.blk_mu);
-    condInit(&g_sched.blk_cv);
-    mutexInit(&g_sched.spare_mu);
-    mutexInit(&g_sched.main_mu);
-    condInit(&g_sched.main_cv);
-    g_sched.main_head = null;
-    g_sched.main_tail = null;
-    g_sched.main_tid = std.c.pthread_self();
-    @atomicStore(u8, &g_sched.main_tid_valid, 1, .release);
-    @atomicStore(u8, &g_sched.main_loop_active, 1, .release);
-    g_sched.blk_head = null;
-    g_sched.blk_tail = null;
-    g_sched.blk_total_threads = 0;
-    g_sched.blk_idle_threads = 0;
-
-    @atomicStore(u32, &g_sync_waiters, 0, .monotonic);
-    @atomicStore(u32, &g_tky_ffi_monitor, 0, .monotonic);
-    g_sched.num_workers = detectWorkerCount();
-    const handoff_ms_raw = parseEnvLong("TKY_FFI_HANDOFF_MS") orelse 5;
-    const handoff_ms = std.math.clamp(handoff_ms_raw, 2, 10);
-    g_sched.ffi_handoff_ns = handoff_ms * 1_000_000;
-
     const nw: usize = @intCast(g_sched.num_workers);
-    const max_spares: usize = @min(MAX_WORKERS - nw, @as(usize, 16));
-    const cap_workers: usize = nw + max_spares;
-    const slots: [*]abi.TkyFfiSlot = @ptrCast(@alignCast(rc.xcalloc(cap_workers + 1, @sizeOf(abi.TkyFfiSlot), "tky_ffi_slots").?));
-    g_ffi_slots = slots;
-    g_ffi_slots_cap = cap_workers + 1;
-    const workers: [*]TkyWorker = @ptrCast(@alignCast(rc.xcalloc(cap_workers, @sizeOf(TkyWorker), "tky_runtime_run").?));
-    const tids: [*]std.c.pthread_t = @ptrCast(@alignCast(rc.xcalloc(cap_workers, @sizeOf(std.c.pthread_t), "tky_runtime_run").?));
-    g_sched.workers_buf = workers;
-    g_sched.tids_buf = tids;
-    g_sched.worker_cap = cap_workers;
+    const cap_workers = g_sched.worker_cap;
+    const workers = g_sched.workers_buf.?;
+    const tids = g_sched.tids_buf.?;
 
-    for (0..cap_workers) |i| {
-        workers[i] = .{ .id = @intCast(i + 1) };
+    const slots: [*]abi.TkyFfiSlot = @ptrCast(@alignCast(rc.xcalloc(cap_workers + 1, @sizeOf(abi.TkyFfiSlot), "tky_ffi_slots").?));
+    @atomicStore(usize, &g_ffi_slots_cap, cap_workers + 1, .monotonic);
+    @atomicStore(?[*]abi.TkyFfiSlot, &g_ffi_slots, slots, .release);
+
+    for (1..cap_workers) |i| {
         mutexInit(&workers[i].local_mu);
     }
-    for (0..nw) |i| {
+    for (1..nw) |i| {
         g_sched.all_workers[i] = &workers[i];
     }
     @atomicStore(usize, &g_sched.active_worker_slots, nw, .release);
-
-    const main_frame = if (entry_create) |create_fn|
-        create_fn().?
-    else blk: {
-        const mf: *TkySyncMainFrame = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(TkySyncMainFrame), "TkySyncMainFrame").?));
-        mf.* = .{ .hdr = .{ .resume_fn = syncMainResume, .drop_fn = syncMainDrop }, .entry = entry.? };
-        break :blk &mf.hdr;
-    };
-    const main_fiber = fiberCreateStacklessFromFrame(true, main_frame, null, null, null);
-    schedEnqueue(main_fiber);
 
     const WORKER_MIN_STACK_BYTES: usize = 8 * 1024 * 1024;
     g_page_size_once.call(initPageSize);
@@ -1206,42 +1189,62 @@ fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn)
         ((raw_worker_stack + g_fiber_page_size - 1) / g_fiber_page_size) * g_fiber_page_size;
     g_sched.worker_stack_size = worker_stack_size;
 
-    var timer_tid: std.c.pthread_t = undefined;
-    if (std.c.pthread_create(&timer_tid, null, timerThreadMain, null) != .SUCCESS) {
+    if (std.c.pthread_create(&g_sched.timer_tid, null, timerThreadMain, null) != .SUCCESS) {
         fatalWrite("tky_rt: failed to create timer thread\n");
     }
+    g_sched.pool_timer_started = true;
 
-    var worker_attr: std.c.pthread_attr_t = undefined;
-    const attr_inited = std.c.pthread_attr_init(&worker_attr) == .SUCCESS;
-    var chosen_stack = worker_stack_size;
-    var have_worker_attr = false;
-    if (attr_inited) {
-        const fallbacks = [_]usize{ worker_stack_size, 64 * 1024 * 1024, 32 * 1024 * 1024, 16 * 1024 * 1024, 8 * 1024 * 1024 };
-        for (fallbacks) |cand| {
-            if (cand <= worker_stack_size and std.c.pthread_attr_setstacksize(&worker_attr, cand) == .SUCCESS) {
-                chosen_stack = cand;
-                have_worker_attr = true;
-                break;
+    if (nw > 1) {
+        var worker_attr: std.c.pthread_attr_t = undefined;
+        const attr_inited = std.c.pthread_attr_init(&worker_attr) == .SUCCESS;
+        var chosen_stack = worker_stack_size;
+        var have_worker_attr = false;
+        if (attr_inited) {
+            const fallbacks = [_]usize{ worker_stack_size, 64 * 1024 * 1024, 32 * 1024 * 1024, 16 * 1024 * 1024, 8 * 1024 * 1024 };
+            for (fallbacks) |cand| {
+                if (cand <= worker_stack_size and std.c.pthread_attr_setstacksize(&worker_attr, cand) == .SUCCESS) {
+                    chosen_stack = cand;
+                    have_worker_attr = true;
+                    break;
+                }
             }
         }
-    }
-    g_sched.worker_stack_size = chosen_stack;
-    for (0..nw) |i| {
-        if (std.c.pthread_create(
-            &tids[i],
-            if (have_worker_attr) &worker_attr else null,
-            workerThreadMain,
-            @ptrCast(&workers[i]),
-        ) != .SUCCESS) {
-            fatalWrite("tky_rt: failed to create worker thread\n");
+        g_sched.worker_stack_size = chosen_stack;
+        for (1..nw) |i| {
+            if (std.c.pthread_create(
+                &tids[i],
+                if (have_worker_attr) &worker_attr else null,
+                workerThreadMain,
+                @ptrCast(&workers[i]),
+            ) != .SUCCESS) {
+                fatalWrite("tky_rt: failed to create worker thread\n");
+            }
+        }
+        if (attr_inited) {
+            _ = std.c.pthread_attr_destroy(&worker_attr);
         }
     }
-    if (attr_inited) {
-        _ = std.c.pthread_attr_destroy(&worker_attr);
-    }
+}
 
-    // Service OS thread-0 callbacks until the main fiber triggers shutdown.
-    var ran_main_task = false;
+fn drainMainThreadTasksNonBlocking() void {
+    mutexLock(&g_sched.main_mu);
+    while (g_sched.main_head) |task| {
+        g_sched.main_head = task.next;
+        if (g_sched.main_head == null) {
+            g_sched.main_tail = null;
+        }
+        task.next = null;
+        mutexUnlock(&g_sched.main_mu);
+        g_sched.main_ran_task = true;
+        task.func(task.arg);
+        mutexLock(&g_sched.main_mu);
+        task.done = true;
+        condSignal(&task.cv);
+    }
+    mutexUnlock(&g_sched.main_mu);
+}
+
+pub fn waitSyncParkOnMainThread(sw: *SyncParkWait) void {
     mutexLock(&g_sched.main_mu);
     while (true) {
         if (g_sched.main_head) |task| {
@@ -1251,7 +1254,33 @@ fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn)
             }
             task.next = null;
             mutexUnlock(&g_sched.main_mu);
-            ran_main_task = true;
+            g_sched.main_ran_task = true;
+            task.func(task.arg);
+            mutexLock(&g_sched.main_mu);
+            task.done = true;
+            condSignal(&task.cv);
+            continue;
+        }
+        if (sw.ready) {
+            break;
+        }
+        condWait(&g_sched.main_cv, &g_sched.main_mu);
+    }
+    mutexUnlock(&g_sched.main_mu);
+}
+
+fn runMainThreadServiceLoop() void {
+    // Service OS thread-0 callbacks until the main fiber triggers shutdown.
+    mutexLock(&g_sched.main_mu);
+    while (true) {
+        if (g_sched.main_head) |task| {
+            g_sched.main_head = task.next;
+            if (g_sched.main_head == null) {
+                g_sched.main_tail = null;
+            }
+            task.next = null;
+            mutexUnlock(&g_sched.main_mu);
+            g_sched.main_ran_task = true;
             task.func(task.arg);
             mutexLock(&g_sched.main_mu);
             task.done = true;
@@ -1273,20 +1302,166 @@ fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn)
     }
     g_sched.main_tail = null;
     mutexUnlock(&g_sched.main_mu);
-    if (ran_main_task) {
+}
+
+fn finishMainThreadLoop() void {
+    mutexLock(&g_sched.main_mu);
+    @atomicStore(u8, &g_sched.main_loop_active, 0, .release);
+    while (g_sched.main_head) |aborted_task| {
+        g_sched.main_head = aborted_task.next;
+        aborted_task.next = null;
+        aborted_task.aborted = true;
+        aborted_task.done = true;
+        condSignal(&aborted_task.cv);
+    }
+    g_sched.main_tail = null;
+    mutexUnlock(&g_sched.main_mu);
+}
+
+fn spawnWorkerZeroThread() void {
+    const workers = g_sched.workers_buf.?;
+    const tids = g_sched.tids_buf.?;
+    var worker_attr: std.c.pthread_attr_t = undefined;
+    const attr_inited = std.c.pthread_attr_init(&worker_attr) == .SUCCESS;
+    const have_worker_attr = attr_inited and
+        std.c.pthread_attr_setstacksize(&worker_attr, g_sched.worker_stack_size) == .SUCCESS;
+    const rc_thr = std.c.pthread_create(
+        &tids[0],
+        if (have_worker_attr) &worker_attr else null,
+        workerThreadMain,
+        @ptrCast(&workers[0]),
+    );
+    if (attr_inited) _ = std.c.pthread_attr_destroy(&worker_attr);
+    if (rc_thr != .SUCCESS) {
+        fatalWrite("tky_rt: failed to create worker thread\n");
+    }
+}
+
+pub fn ensurePoolStarted() void {
+    if (@atomicLoad(u8, &g_sched.pool_started, .acquire) != 0) return;
+    mutexLock(&g_sched.pool_start_mu);
+    defer mutexUnlock(&g_sched.pool_start_mu);
+    if (@atomicLoad(u8, &g_sched.pool_started, .monotonic) != 0) return;
+    startPoolLocked();
+    @atomicStore(u8, &g_sched.pool_started, 1, .release);
+}
+
+fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn) c_int {
+    if (builtin.target.os.tag != .windows) {
+        _ = signal(@backingInt(std.c.SIG.PIPE), SIG_IGN);
+    }
+    os.resetRuntimeExitState();
+    g_worker_key_once.call(initWorkerKey);
+
+    g_sched = .{};
+    @atomicStore(u8, &g_sched.shutdown, 0, .monotonic);
+    @atomicStore(u8, &g_sched.pool_started, 0, .monotonic);
+    @atomicStore(i32, &g_sched.live_fibers, 0, .monotonic);
+    @atomicStore(u32, &g_sched.global_len, 0, .monotonic);
+    @atomicStore(u32, &g_sched.idle_workers, 0, .monotonic);
+    @atomicStore(u64, &g_sched.timer_cancel_gen, 0, .monotonic);
+    mutexInit(&g_sched.run_mu);
+    condInit(&g_sched.run_cv);
+    mutexInit(&g_sched.timer_mu);
+    condInit(&g_sched.timer_cv);
+    mutexInit(&g_sched.blk_mu);
+    condInit(&g_sched.blk_cv);
+    mutexInit(&g_sched.spare_mu);
+    mutexInit(&g_sched.pool_start_mu);
+    mutexInit(&g_sched.main_mu);
+    condInit(&g_sched.main_cv);
+    g_sched.main_head = null;
+    g_sched.main_tail = null;
+    g_sched.main_ran_task = false;
+    g_sched.main_tid = std.c.pthread_self();
+    @atomicStore(u8, &g_sched.main_tid_valid, 1, .release);
+    @atomicStore(u8, &g_sched.main_loop_active, 1, .release);
+    g_sched.blk_head = null;
+    g_sched.blk_tail = null;
+    g_sched.blk_total_threads = 0;
+    g_sched.blk_idle_threads = 0;
+
+    @atomicStore(u32, &g_sync_waiters, 0, .monotonic);
+    @atomicStore(u32, &g_tky_ffi_monitor, 0, .monotonic);
+    g_sched.num_workers = detectWorkerCount();
+    const handoff_ms_raw = parseEnvLong("TKY_FFI_HANDOFF_MS") orelse 5;
+    const handoff_ms = std.math.clamp(handoff_ms_raw, 2, 10);
+    g_sched.ffi_handoff_ns = handoff_ms * 1_000_000;
+
+    const nw: usize = @intCast(g_sched.num_workers);
+    const max_spares: usize = @min(MAX_WORKERS - nw, @as(usize, 16));
+    const cap_workers: usize = nw + max_spares;
+    const workers: [*]TkyWorker = @ptrCast(@alignCast(rc.xcalloc(cap_workers, @sizeOf(TkyWorker), "tky_runtime_run").?));
+    const tids: [*]std.c.pthread_t = @ptrCast(@alignCast(rc.xcalloc(cap_workers, @sizeOf(std.c.pthread_t), "tky_runtime_run").?));
+    g_sched.workers_buf = workers;
+    g_sched.tids_buf = tids;
+    g_sched.worker_cap = cap_workers;
+
+    for (0..cap_workers) |i| {
+        workers[i] = .{ .id = @intCast(i + 1) };
+    }
+    mutexInit(&workers[0].local_mu);
+    g_sched.all_workers[0] = &workers[0];
+    @atomicStore(usize, &g_sched.active_worker_slots, 1, .release);
+
+    const main_frame = if (entry_create) |create_fn|
+        create_fn().?
+    else blk: {
+        const mf: *TkySyncMainFrame = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(TkySyncMainFrame), "TkySyncMainFrame").?));
+        mf.* = .{ .hdr = .{ .resume_fn = syncMainResume, .drop_fn = syncMainDrop }, .entry = entry.? };
+        break :blk &mf.hdr;
+    };
+    const main_fiber = fiberCreateStacklessFromFrame(true, main_frame, null, null, null);
+
+    // Run main_fiber directly on the OS main thread (worker slot 0) with 0 background threads
+    // until it finishes or triggers lazy pool startup (spawn, timer, parallel, blocking/wait).
+    _ = std.c.pthread_setspecific(g_worker_key, @ptrCast(&workers[0]));
+    var os_main_handed_off = false;
+    while (true) {
+        stepStacklessFiber(&workers[0], main_fiber);
+        workers[0].current = null;
+        if (isPoolStarted()) {
+            drainMainThreadTasksNonBlocking();
+        }
+        const pk = main_fiber.park_kind;
+        if (pk == .done) {
+            handleFiberPark(main_fiber);
+            break;
+        }
+        if (!isPoolStarted() and (pk == .requeue or pk == .preempt)) {
+            continue;
+        }
+        ensurePoolStarted();
+        handleFiberPark(main_fiber);
+        _ = std.c.pthread_setspecific(g_worker_key, null);
+        spawnWorkerZeroThread();
+        os_main_handed_off = true;
+        runMainThreadServiceLoop();
+        break;
+    }
+    if (!os_main_handed_off) {
+        finishMainThreadLoop();
+        _ = std.c.pthread_setspecific(g_worker_key, null);
+    }
+    if (g_sched.main_ran_task) {
         rc.tlsCleanupCurrentThread();
     }
 
-    // Join sysmon FIRST, then loop under spare_mu until all spawned workers have been joined.
-    _ = std.c.pthread_join(timer_tid, null);
-    var joined: usize = 0;
-    while (true) {
-        mutexLock(&g_sched.spare_mu);
-        const cur_nw = @atomicLoad(usize, &g_sched.active_worker_slots, .acquire);
-        mutexUnlock(&g_sched.spare_mu);
-        if (joined >= cur_nw) break;
-        while (joined < cur_nw) : (joined += 1) {
-            _ = std.c.pthread_join(tids[joined], null);
+    const pool_was_started = isPoolStarted();
+    if (pool_was_started) {
+        // Join sysmon FIRST, then loop under spare_mu until all spawned workers have been joined.
+        if (g_sched.pool_timer_started) {
+            _ = std.c.pthread_join(g_sched.timer_tid, null);
+        }
+        var joined: usize = if (os_main_handed_off) 0 else 1;
+        while (true) {
+            mutexLock(&g_sched.spare_mu);
+            const cur_nw = @atomicLoad(usize, &g_sched.active_worker_slots, .acquire);
+            mutexUnlock(&g_sched.spare_mu);
+            if (joined >= cur_nw) break;
+            while (joined < cur_nw) : (joined += 1) {
+                _ = std.c.pthread_join(tids[joined], null);
+            }
         }
     }
     mutexLock(&g_sched.blk_mu);
@@ -1297,7 +1472,8 @@ fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn)
         _ = std.c.pthread_join(g_sched.blk_tids[i], null);
     }
 
-    for (0..cap_workers) |i| {
+    const destroy_end: usize = if (pool_was_started) cap_workers else 1;
+    for (0..destroy_end) |i| {
         g_sched.all_workers[i] = null;
         mutexDestroy(&workers[i].local_mu);
     }
@@ -1311,10 +1487,10 @@ fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn)
 
     std.c.free(@ptrCast(workers));
     std.c.free(@ptrCast(tids));
-    if (g_ffi_slots) |sl| {
+    if (@atomicLoad(?[*]abi.TkyFfiSlot, &g_ffi_slots, .acquire)) |sl| {
         std.c.free(@ptrCast(sl));
-        g_ffi_slots = null;
-        g_ffi_slots_cap = 0;
+        @atomicStore(?[*]abi.TkyFfiSlot, &g_ffi_slots, null, .release);
+        @atomicStore(usize, &g_ffi_slots_cap, 0, .release);
     }
     @atomicStore(u32, &g_sync_waiters, 0, .monotonic);
     @atomicStore(u32, &g_tky_ffi_monitor, 0, .monotonic);
@@ -1323,6 +1499,7 @@ fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn)
     @atomicStore(u8, &g_sched.main_tid_valid, 0, .release);
     mutexDestroy(&g_sched.main_mu);
     condDestroy(&g_sched.main_cv);
+    mutexDestroy(&g_sched.pool_start_mu);
     mutexDestroy(&g_sched.spare_mu);
     mutexDestroy(&g_sched.blk_mu);
     condDestroy(&g_sched.blk_cv);
@@ -1439,6 +1616,9 @@ pub fn runParallelChunks(
 
 const fiber_driver = @import("fiber_driver.zig");
 const fiberCreateStacklessFromFrame = fiber_driver.fiberCreateStacklessFromFrame;
+const stepStacklessFiber = fiber_driver.stepStacklessFiber;
+const handleFiberPark = fiber_driver.handleFiberPark;
+const runWorkerLoop = fiber_driver.runWorkerLoop;
 const workerThreadMain = fiber_driver.workerThreadMain;
 const allocCoroFrame = fiber_driver.allocCoroFrame;
 const TkySyncMainFrame = fiber_driver.TkySyncMainFrame;
@@ -1456,7 +1636,9 @@ pub const tky_coro_park_sleep_ms = fiber_driver.tky_coro_park_sleep_ms;
 pub const tky_coro_park_join = fiber_driver.tky_coro_park_join;
 pub const tky_coro_park_deferred_await = fiber_driver.tky_coro_park_deferred_await;
 pub const tky_coro_park_queue_offer = fiber_driver.tky_coro_park_queue_offer;
+pub const tky_coro_park_queue_offer_ex = fiber_driver.tky_coro_park_queue_offer_ex;
 pub const tky_coro_park_queue_take = fiber_driver.tky_coro_park_queue_take;
+pub const tky_coro_park_queue_take_opt = fiber_driver.tky_coro_park_queue_take_opt;
 pub const tky_safepoint_slow = fiber_driver.tky_safepoint_slow;
 pub const tky_yield_from_safepoint = fiber_driver.tky_yield_from_safepoint;
 pub const tky_rt_safepoint = fiber_driver.tky_rt_safepoint;
@@ -1496,10 +1678,29 @@ pub const tky_deferred_make = fiber_sync.tky_deferred_make;
 pub const tky_deferred_succeed = fiber_sync.tky_deferred_succeed;
 pub const tky_deferred_await = fiber_sync.tky_deferred_await;
 const TkyQueue = fiber_sync.TkyQueue;
+pub const QueueStrategy = fiber_sync.QueueStrategy;
+pub const QUEUE_STRATEGY_MAX_CAP = fiber_sync.QUEUE_STRATEGY_MAX_CAP;
+pub const QUEUE_OFFER_WOULD_BLOCK = fiber_sync.QUEUE_OFFER_WOULD_BLOCK;
+pub const QUEUE_OFFER_DROPPED = fiber_sync.QUEUE_OFFER_DROPPED;
+pub const QUEUE_OFFER_CLOSED = fiber_sync.QUEUE_OFFER_CLOSED;
+pub const QUEUE_OFFER_ACCEPTED = fiber_sync.QUEUE_OFFER_ACCEPTED;
+pub const QUEUE_OFFER_SLID = fiber_sync.QUEUE_OFFER_SLID;
 pub const tky_queue_bounded = fiber_sync.tky_queue_bounded;
 pub const tky_queue_unbounded = fiber_sync.tky_queue_unbounded;
+pub const tky_queue_with_strategy = fiber_sync.tky_queue_with_strategy;
 pub const tky_queue_offer = fiber_sync.tky_queue_offer;
+pub const tky_queue_offer_ex = fiber_sync.tky_queue_offer_ex;
+pub const tky_queue_try_offer = fiber_sync.tky_queue_try_offer;
 pub const tky_queue_take = fiber_sync.tky_queue_take;
+pub const tky_queue_take_opt = fiber_sync.tky_queue_take_opt;
+pub const tky_queue_poll = fiber_sync.tky_queue_poll;
+pub const tky_queue_take_all = fiber_sync.tky_queue_take_all;
+pub const tky_queue_clear = fiber_sync.tky_queue_clear;
+pub const tky_queue_close = fiber_sync.tky_queue_close;
+pub const tky_queue_is_closed = fiber_sync.tky_queue_is_closed;
+pub const tky_queue_capacity = fiber_sync.tky_queue_capacity;
+pub const tky_queue_strategy = fiber_sync.tky_queue_strategy;
+pub const tky_queue_dropped_count = fiber_sync.tky_queue_dropped_count;
 pub const tky_queue_size = fiber_sync.tky_queue_size;
 pub const tky_semaphore_make = fiber_sync.tky_semaphore_make;
 pub const tky_coro_new_sem_with_permits = fiber_sync.tky_coro_new_sem_with_permits;

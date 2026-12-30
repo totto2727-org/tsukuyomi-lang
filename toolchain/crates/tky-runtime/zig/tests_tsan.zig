@@ -430,7 +430,8 @@ test "tsan_o1b_pools: central slab overflow, fiber pool reuse, atomic join_state
     _ = setenv("TKY_WORKERS", "6", 1);
     const exit_rc = fiber.tky_runtime_run(o1bPoolsMain);
     try std.testing.expectEqual(@as(c_int, 0), exit_rc);
-    try std.testing.expectEqual(cow_before + 4 * 16 * 25, rc.tky_cow_reuses());
+    // First push allocates off immortal empty singleton; remaining 24 reuse in place.
+    try std.testing.expectEqual(cow_before + 4 * 16 * 24, rc.tky_cow_reuses());
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
 
@@ -1122,5 +1123,188 @@ test "tsan_done_unref_race: immediate live_allocations == base after join, paral
     const exit_rc = fiber.tky_runtime_run(doneUnrefRaceMain);
     try std.testing.expectEqual(@as(c_int, 0), exit_rc);
     try std.testing.expectEqual(@as(i64, 64), @atomicLoad(i64, &g_done_unref_detached, .seq_cst));
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+// ============================================================================
+// Rt-2: TSan Stress for Strategy TkyQueue & Lock-Free TkySemaphore
+// ============================================================================
+
+var g_tsan_rt2_shared: i64 = 0;
+
+fn tsanRt2QueueWorkerFn(
+    ctx: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    caps: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const cv = caps.?;
+    const q = cv[0];
+    const mode = cv[1].payload.i64_val;
+    if (mode == 0) {
+        // Producer: offer heap strings until closed or done.
+        for (0..128) |i| {
+            var buf: [32]u8 = undefined;
+            const txt = std.fmt.bufPrint(&buf, "item-{d}", .{i}) catch "item";
+            const s = rc.makeStr(txt);
+            var offer_out: abi.TkyOutcome = .{};
+            const st = fiber.tky_queue_offer_ex(ctx.?, q, s, &offer_out);
+            rc.release(s);
+            if (st != abi.TKY_DONE_OK or offer_out.value.payload.i64_val == fiber.QUEUE_OFFER_CLOSED) break;
+        }
+    } else if (mode == 1) {
+        // Consumer: drain via take_opt until closed.
+        while (true) {
+            var tout: abi.TkyOutcome = .{};
+            const st = fiber.tky_queue_take_opt(ctx.?, q, &tout);
+            if (st != abi.TKY_DONE_OK) break;
+            const is_none = tout.value.payload.obj.?.tag == 0;
+            rc.release(tout.value);
+            if (is_none) break;
+        }
+    } else if (mode == 2) {
+        // Sliding/Dropping producer with heap strings.
+        for (0..256) |i| {
+            var buf: [32]u8 = undefined;
+            const txt = std.fmt.bufPrint(&buf, "sd-{d}", .{i}) catch "sd";
+            const s = rc.makeStr(txt);
+            _ = fiber.tky_queue_try_offer(q, s);
+            rc.release(s);
+        }
+    } else {
+        // Polling / take_all / clear drainer.
+        for (0..64) |i| {
+            if ((i & 3) == 0) {
+                const a = fiber.tky_queue_take_all(q);
+                rc.release(a);
+            } else if ((i & 3) == 1) {
+                _ = fiber.tky_queue_clear(q);
+            } else {
+                const p = fiber.tky_queue_poll(q);
+                rc.release(p);
+            }
+        }
+    }
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn tsanRt2QueueMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    // 1. Bounded queue with concurrent producers/consumers racing close.
+    const qb = fiber.tky_queue_with_strategy(0, 4);
+    var handles: [6]abi.TkyVal = undefined;
+    for (0..6) |i| {
+        const mode: i64 = if (i < 3) 0 else 1;
+        const caps = [_]abi.TkyVal{ qb, abi.tkyInt(mode) };
+        const clo = rc.tky_closure_new(tsanRt2QueueWorkerFn, 2, &caps);
+        var fh: abi.TkyOutcome = .{};
+        std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, clo, &fh) == abi.TKY_DONE_OK);
+        handles[i] = fh.value;
+        rc.release(clo);
+    }
+    _ = fiber.tky_clock_sleep_ms(ctx.?, 2);
+    fiber.tky_queue_close(qb);
+    for (0..6) |i| {
+        var jout: abi.TkyOutcome = .{};
+        _ = fiber.tky_fiber_join(ctx.?, handles[i], &jout);
+        rc.release(jout.value);
+        rc.release(handles[i]);
+    }
+    rc.release(qb);
+
+    // 2. Sliding and Dropping queues with concurrent heap-string producers + poll/take_all/clear.
+    for ([_]i64{ 1, 2 }) |strat| {
+        const qs = fiber.tky_queue_with_strategy(strat, 8);
+        var sh: [6]abi.TkyVal = undefined;
+        for (0..6) |i| {
+            const mode: i64 = if (i < 4) 2 else 3;
+            const caps = [_]abi.TkyVal{ qs, abi.tkyInt(mode) };
+            const clo = rc.tky_closure_new(tsanRt2QueueWorkerFn, 2, &caps);
+            var fh: abi.TkyOutcome = .{};
+            std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, clo, &fh) == abi.TKY_DONE_OK);
+            sh[i] = fh.value;
+            rc.release(clo);
+        }
+        for (0..6) |i| {
+            var jout: abi.TkyOutcome = .{};
+            std.debug.assert(fiber.tky_fiber_join(ctx.?, sh[i], &jout) == abi.TKY_DONE_OK);
+            rc.release(jout.value);
+            rc.release(sh[i]);
+        }
+        rc.release(qs);
+    }
+
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn tsanRt2SemCritFn(_: ?*abi.TkyFiberCtx, _: ?*const abi.TkyEnv, _: ?[*]const abi.TkyVal, _: u32, _: ?[*]const abi.TkyVal, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    // Non-atomic read-modify-write MUST be race-free under binary semaphore!
+    const v = g_tsan_rt2_shared;
+    g_tsan_rt2_shared = v + 1;
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn tsanRt2SemWorkerFn(
+    ctx: ?*abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    caps: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const cv = caps.?;
+    const sem = cv[0];
+    const crit = cv[1];
+    for (0..64) |i| {
+        var rout: abi.TkyOutcome = .{};
+        if ((i & 7) == 0) {
+            const sframe = fiber.tky_coro_new_sem_with_permits(env, sem, 1, crit);
+            _ = fiber.tky_coro_drive_sync(ctx.?, env, sframe, &rout);
+        } else {
+            _ = fiber.tky_semaphore_with_permits(ctx.?, env, sem, 1, crit, &rout);
+        }
+        rc.release(rout.value);
+    }
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn tsanRt2SemMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    g_tsan_rt2_shared = 0;
+    const sem = fiber.tky_semaphore_make(1);
+    const crit = rc.tky_closure_new(tsanRt2SemCritFn, 0, null);
+    var handles: [6]abi.TkyVal = undefined;
+    for (0..6) |i| {
+        const caps = [_]abi.TkyVal{ sem, crit };
+        const clo = rc.tky_closure_new(tsanRt2SemWorkerFn, 2, &caps);
+        var fh: abi.TkyOutcome = .{};
+        std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, clo, &fh) == abi.TKY_DONE_OK);
+        handles[i] = fh.value;
+        rc.release(clo);
+    }
+    for (0..6) |i| {
+        var jout: abi.TkyOutcome = .{};
+        std.debug.assert(fiber.tky_fiber_join(ctx.?, handles[i], &jout) == abi.TKY_DONE_OK);
+        rc.release(jout.value);
+        rc.release(handles[i]);
+    }
+    std.debug.assert(g_tsan_rt2_shared == 6 * 64);
+    rc.release(crit);
+    rc.release(sem);
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+test "tsan_rt2_strategy_queue_and_semaphore_fast_path" {
+    _ = c.pthread_mutex_lock(&g_tsan_mu);
+    defer _ = c.pthread_mutex_unlock(&g_tsan_mu);
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "6", 1);
+    try std.testing.expectEqual(@as(c_int, 0), fiber.tky_runtime_run(tsanRt2QueueMain));
+    try std.testing.expectEqual(@as(c_int, 0), fiber.tky_runtime_run(tsanRt2SemMain));
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }

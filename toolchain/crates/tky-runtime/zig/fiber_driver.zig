@@ -30,6 +30,7 @@ const workerPushBatchLocal = shared_state.workerPushBatchLocal;
 const workerPopLocal = shared_state.workerPopLocal;
 const workerStealFromOthers = shared_state.workerStealFromOthers;
 const globalPop = shared_state.globalPop;
+const globalPopBatchWant = shared_state.globalPopBatchWant;
 const schedEnqueueBatch = shared_state.schedEnqueueBatch;
 const schedEnqueue = shared_state.schedEnqueue;
 const schedParkTimer = shared_state.schedParkTimer;
@@ -42,9 +43,10 @@ const waitlistPopFront = fiber_sync.waitlistPopFront;
 const TkyDeferred = fiber_sync.TkyDeferred;
 const deferredParkCommit = fiber_sync.deferredParkCommit;
 const TkyQueue = fiber_sync.TkyQueue;
-const queuePushLocked = fiber_sync.queuePushLocked;
+const queueTryOfferLocked = fiber_sync.queueTryOfferLocked;
 const queueOfferParkCommit = fiber_sync.queueOfferParkCommit;
 const queueTakeParkCommit = fiber_sync.queueTakeParkCommit;
+const queueTakeOptParkCommit = fiber_sync.queueTakeOptParkCommit;
 
 // ============================================================================
 // Fiber Creation (Pure Stackless CoroFrame)
@@ -98,6 +100,9 @@ pub fn fiberCreateStacklessFromFrame(
     parent_shared_env: ?*abi.TkySharedEnv,
     parent_ctx: ?*abi.TkyFiberCtx,
 ) *TkyFiber {
+    if (!is_main) {
+        shared_state.ensurePoolStarted();
+    }
     const jobs: u16 = blk: {
         if (parent_ctx) |pctx| {
             if (pctx.fiber) |pf_raw| {
@@ -201,12 +206,15 @@ pub fn fiberParkBlocking(f: *TkyFiber, kind: ParkKind) void {
     }
 
     var sw: SyncParkWait = .{};
+    const on_main = shared_state.tky_rt_is_os_main_thread();
+    sw.is_main_thread = on_main;
     mutexInit(&sw.mu);
     condInit(&sw.cv);
     defer {
         condDestroy(&sw.cv);
         mutexDestroy(&sw.mu);
     }
+    shared_state.ensurePoolStarted();
     _ = @atomicRmw(u32, &shared_state.g_sync_waiters, .Add, 1, .seq_cst);
     @atomicStore(?*SyncParkWait, &f.sync_wait, &sw, .release);
 
@@ -226,7 +234,9 @@ pub fn fiberParkBlocking(f: *TkyFiber, kind: ParkKind) void {
         }
         mutexLock(&shared_state.g_sched.spare_mu);
         if (@atomicLoad(u8, &shared_state.g_sched.shutdown, .acquire) == 0 and
-            @atomicLoad(u32, &shared_state.g_sched.idle_workers, .acquire) == 0)
+            @atomicLoad(u32, &shared_state.g_sched.idle_workers, .acquire) == 0 and
+            (@atomicLoad(i32, &shared_state.g_sched.live_fibers, .acquire) > 1 or
+                @atomicLoad(u32, &shared_state.g_sched.global_len, .acquire) > 0))
         {
             const cur_slots = @atomicLoad(usize, &shared_state.g_sched.active_worker_slots, .monotonic);
             _ = spawnSpareWorkerLocked(cur_slots);
@@ -248,11 +258,15 @@ pub fn fiberParkBlocking(f: *TkyFiber, kind: ParkKind) void {
         else => schedEnqueue(f),
     }
 
-    mutexLock(&sw.mu);
-    while (!sw.ready) {
-        condWait(&sw.cv, &sw.mu);
+    if (on_main) {
+        shared_state.waitSyncParkOnMainThread(&sw);
+    } else {
+        mutexLock(&sw.mu);
+        while (!sw.ready) {
+            condWait(&sw.cv, &sw.mu);
+        }
+        mutexUnlock(&sw.mu);
     }
-    mutexUnlock(&sw.mu);
     @atomicStore(?*SyncParkWait, &f.sync_wait, null, .release);
     _ = @atomicRmw(u32, &shared_state.g_sync_waiters, .Sub, 1, .release);
 }
@@ -376,7 +390,7 @@ fn driveCoroSync(f: *TkyFiber, base_env: *const abi.TkyEnv, out: *abi.TkyOutcome
     return abi.TKY_DONE_OK;
 }
 
-fn stepStacklessFiber(w: *TkyWorker, f: *TkyFiber) void {
+pub fn stepStacklessFiber(w: *TkyWorker, f: *TkyFiber) void {
     w.current = f;
     f.ctx.worker_id = w.id;
     f.ctx.reductions = abi.REDUCTION_BUDGET;
@@ -471,10 +485,79 @@ fn stepStacklessFiber(w: *TkyWorker, f: *TkyFiber) void {
     f.park_kind = .done;
 }
 
-pub fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
-    const w: *TkyWorker = @ptrCast(@alignCast(arg.?));
-    _ = std.c.pthread_setspecific(shared_state.g_worker_key, @ptrCast(w));
+pub fn handleFiberPark(f: *TkyFiber) void {
+    switch (f.park_kind) {
+        .requeue, .preempt => schedEnqueue(f),
+        .timer => schedParkTimer(f, f.park_arg.wake_ns),
+        .join => {
+            const target = f.park_arg.join_target.?;
+            f.park_arg.join_target = null;
+            parkJoinCommit(f, target, true);
+        },
+        .join_uninterruptible => {
+            const target = f.park_arg.join_target.?;
+            f.park_arg.join_target = null;
+            parkJoinCommit(f, target, false);
+        },
+        .wait => {
+            const commit = f.park_commit_fn.?;
+            const carg = f.park_arg.commit_arg;
+            f.park_commit_fn = null;
+            f.park_arg.commit_arg = null;
+            commit(f, carg);
+        },
+        .done => {
+            const is_main = f.is_main;
+            const rem_live = @atomicRmw(i32, &shared_state.g_sched.live_fibers, .Sub, 1, .acq_rel) - 1;
+            if (rem_live <= 1 and @atomicLoad(u32, &shared_state.g_tky_ffi_monitor, .monotonic) != 0) {
+                @atomicStore(u32, &shared_state.g_tky_ffi_monitor, 0, .release);
+            }
 
+            const jl = joinLock(f);
+            mutexLock(jl);
+            var cur = f.waiter;
+            f.waiter = null;
+            var w_clear = cur;
+            while (w_clear) |wf| {
+                fiberWaitClear(wf);
+                w_clear = wf.next;
+            }
+            const worker_was_last = fiberMarkFinishedAndUnrefLocked(f);
+            mutexUnlock(jl);
+
+            if (worker_was_last) {
+                fiberDestroy(f);
+            }
+            while (cur) |wf| {
+                const nxt = wf.next;
+                wf.next = null;
+                schedEnqueue(wf);
+                cur = nxt;
+            }
+            if (is_main) {
+                mutexLock(&shared_state.g_sched.run_mu);
+                @atomicStore(u8, &shared_state.g_sched.shutdown, 1, .release);
+                condBroadcast(&shared_state.g_sched.run_cv);
+                mutexUnlock(&shared_state.g_sched.run_mu);
+
+                mutexLock(&shared_state.g_sched.main_mu);
+                condBroadcast(&shared_state.g_sched.main_cv);
+                mutexUnlock(&shared_state.g_sched.main_mu);
+
+                mutexLock(&shared_state.g_sched.timer_mu);
+                condBroadcast(&shared_state.g_sched.timer_cv);
+                mutexUnlock(&shared_state.g_sched.timer_mu);
+
+                mutexLock(&shared_state.g_sched.blk_mu);
+                condBroadcast(&shared_state.g_sched.blk_cv);
+                mutexUnlock(&shared_state.g_sched.blk_mu);
+            }
+        },
+        .none => {},
+    }
+}
+
+pub fn runWorkerLoop(w: *TkyWorker) void {
     while (true) {
         const nw = @atomicLoad(usize, &shared_state.g_sched.active_worker_slots, .acquire);
         var f_opt = workerPopLocal(w);
@@ -490,7 +573,7 @@ pub fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
                 const nw_wait = @atomicLoad(usize, &shared_state.g_sched.active_worker_slots, .acquire);
                 if (shared_state.g_sched.run_head) |gf| {
                     const cur_len = @atomicLoad(u32, &shared_state.g_sched.global_len, .monotonic);
-                    const want: u32 = @min(@max(cur_len / @max(@as(u32, @intCast(nw_wait)), 1), 1), 32);
+                    const want: u32 = globalPopBatchWant(cur_len, nw_wait);
                     var cur = gf.next;
                     gf.next = null;
                     var taken: u32 = 1;
@@ -538,81 +621,16 @@ pub fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
         const f = f_opt.?;
         stepStacklessFiber(w, f);
 
-        w.current = null;
-
         // Back on worker's scheduler stack: safe to expose `f` to other workers.
         w.current = null;
-
-        switch (f.park_kind) {
-            .requeue, .preempt => schedEnqueue(f),
-            .timer => schedParkTimer(f, f.park_arg.wake_ns),
-            .join => {
-                const target = f.park_arg.join_target.?;
-                f.park_arg.join_target = null;
-                parkJoinCommit(f, target, true);
-            },
-            .join_uninterruptible => {
-                const target = f.park_arg.join_target.?;
-                f.park_arg.join_target = null;
-                parkJoinCommit(f, target, false);
-            },
-            .wait => {
-                const commit = f.park_commit_fn.?;
-                const carg = f.park_arg.commit_arg;
-                f.park_commit_fn = null;
-                f.park_arg.commit_arg = null;
-                commit(f, carg);
-            },
-            .done => {
-                const is_main = f.is_main;
-                const rem_live = @atomicRmw(i32, &shared_state.g_sched.live_fibers, .Sub, 1, .acq_rel) - 1;
-                if (rem_live <= 1 and @atomicLoad(u32, &shared_state.g_tky_ffi_monitor, .monotonic) != 0) {
-                    @atomicStore(u32, &shared_state.g_tky_ffi_monitor, 0, .release);
-                }
-
-                const jl = joinLock(f);
-                mutexLock(jl);
-                var cur = f.waiter;
-                f.waiter = null;
-                var w_clear = cur;
-                while (w_clear) |wf| {
-                    fiberWaitClear(wf);
-                    w_clear = wf.next;
-                }
-                const worker_was_last = fiberMarkFinishedAndUnrefLocked(f);
-                mutexUnlock(jl);
-
-                if (worker_was_last) {
-                    fiberDestroy(f);
-                }
-                while (cur) |wf| {
-                    const nxt = wf.next;
-                    wf.next = null;
-                    schedEnqueue(wf);
-                    cur = nxt;
-                }
-                if (is_main) {
-                    mutexLock(&shared_state.g_sched.run_mu);
-                    @atomicStore(u8, &shared_state.g_sched.shutdown, 1, .release);
-                    condBroadcast(&shared_state.g_sched.run_cv);
-                    mutexUnlock(&shared_state.g_sched.run_mu);
-
-                    mutexLock(&shared_state.g_sched.main_mu);
-                    condBroadcast(&shared_state.g_sched.main_cv);
-                    mutexUnlock(&shared_state.g_sched.main_mu);
-
-                    mutexLock(&shared_state.g_sched.timer_mu);
-                    condBroadcast(&shared_state.g_sched.timer_cv);
-                    mutexUnlock(&shared_state.g_sched.timer_mu);
-
-                    mutexLock(&shared_state.g_sched.blk_mu);
-                    condBroadcast(&shared_state.g_sched.blk_cv);
-                    mutexUnlock(&shared_state.g_sched.blk_mu);
-                }
-            },
-            .none => {},
-        }
+        handleFiberPark(f);
     }
+}
+
+pub fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const w: *TkyWorker = @ptrCast(@alignCast(arg.?));
+    _ = std.c.pthread_setspecific(shared_state.g_worker_key, @ptrCast(w));
+    runWorkerLoop(w);
     rc.tlsCleanupCurrentThread();
     return null;
 }
@@ -891,18 +909,50 @@ pub export fn tky_coro_park_queue_offer(
     rc.tky_promote_shared_val(v);
     const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
     mutexLock(&q.mu);
-    if (!q.bounded or q.len < q.max_cap) {
-        queuePushLocked(q, v);
-        const taker = waitlistPopFront(&q.take_waiters);
-        if (taker) |tf| fiberWaitClear(tf);
-        mutexUnlock(&q.mu);
-        if (taker) |tf| schedEnqueue(tf);
+    const res = queueTryOfferLocked(q, v);
+    const cancelled = if (res.must_wait) abi.isCancelled(ctx) else false;
+    mutexUnlock(&q.mu);
+    if (res.evicted.tag == abi.TKY_TAG_OBJ) rc.release(res.evicted);
+    if (res.wake_taker) |tf| schedEnqueue(tf);
+    if (!res.must_wait) {
         out_status.* = abi.TKY_DONE_OK;
         out_val.value = abi.tkyUnit();
         return abi.TKY_CORO_READY;
     }
-    const cancelled = abi.isCancelled(ctx);
+    if (cancelled) {
+        out_status.* = abi.TKY_DONE_CANCELLED;
+        out_val.value = abi.tkyUnit();
+        return abi.TKY_CORO_READY;
+    }
+    const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
+    self.park_commit_fn = queueOfferParkCommit;
+    self.park_arg = .{ .commit_arg = @ptrCast(q) };
+    self.park_kind = .wait;
+    return abi.TKY_CORO_SUSPENDED;
+}
+
+pub export fn tky_coro_park_queue_offer_ex(
+    ctx: *abi.TkyFiberCtx,
+    qv: abi.TkyVal,
+    v: abi.TkyVal,
+    _: i32,
+    _: *abi.TkyCoroFrame,
+    out_status: *c_int,
+    out_val: *abi.TkyOutcome,
+) callconv(.c) c_int {
+    rc.tky_promote_shared_val(v);
+    const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
+    mutexLock(&q.mu);
+    const res = queueTryOfferLocked(q, v);
+    const cancelled = if (res.must_wait) abi.isCancelled(ctx) else false;
     mutexUnlock(&q.mu);
+    if (res.evicted.tag == abi.TKY_TAG_OBJ) rc.release(res.evicted);
+    if (res.wake_taker) |tf| schedEnqueue(tf);
+    if (!res.must_wait) {
+        out_status.* = abi.TKY_DONE_OK;
+        out_val.value = abi.tkyInt(res.outcome);
+        return abi.TKY_CORO_READY;
+    }
     if (cancelled) {
         out_status.* = abi.TKY_DONE_CANCELLED;
         out_val.value = abi.tkyUnit();
@@ -948,6 +998,51 @@ pub export fn tky_coro_park_queue_take(
     }
     const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
     self.park_commit_fn = queueTakeParkCommit;
+    self.park_arg = .{ .commit_arg = @ptrCast(q) };
+    self.park_kind = .wait;
+    return abi.TKY_CORO_SUSPENDED;
+}
+
+pub export fn tky_coro_park_queue_take_opt(
+    ctx: *abi.TkyFiberCtx,
+    qv: abi.TkyVal,
+    _: i32,
+    _: *abi.TkyCoroFrame,
+    out_status: *c_int,
+    out_val: *abi.TkyOutcome,
+) callconv(.c) c_int {
+    const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
+    mutexLock(&q.mu);
+    if (q.len > 0) {
+        const items = q.items.?;
+        const item = items[q.head];
+        items[q.head] = abi.tkyUnit();
+        q.head = (q.head + 1) % q.buf_cap;
+        q.len -= 1;
+        const offerer = waitlistPopFront(&q.offer_waiters);
+        if (offerer) |of| fiberWaitClear(of);
+        mutexUnlock(&q.mu);
+        if (offerer) |of| schedEnqueue(of);
+        out_status.* = abi.TKY_DONE_OK;
+        out_val.value = rc.tky_option_some(item);
+        rc.release(item);
+        return abi.TKY_CORO_READY;
+    }
+    if (q.closed) {
+        mutexUnlock(&q.mu);
+        out_status.* = abi.TKY_DONE_OK;
+        out_val.value = rc.tky_option_none();
+        return abi.TKY_CORO_READY;
+    }
+    const cancelled = abi.isCancelled(ctx);
+    mutexUnlock(&q.mu);
+    if (cancelled) {
+        out_status.* = abi.TKY_DONE_CANCELLED;
+        out_val.value = abi.tkyUnit();
+        return abi.TKY_CORO_READY;
+    }
+    const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
+    self.park_commit_fn = queueTakeOptParkCommit;
     self.park_arg = .{ .commit_arg = @ptrCast(q) };
     self.park_kind = .wait;
     return abi.TKY_CORO_SUSPENDED;

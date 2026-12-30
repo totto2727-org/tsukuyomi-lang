@@ -167,20 +167,21 @@ test "collections_cow: perceus rc==1 in-place reuse and shared persistence zero 
 
     const base_allocs = rc.tky_live_allocations();
 
-    // 1. Array
+    // 1. Array (immortal empty singleton: first push allocates, subsequent unique pushes reuse in place)
     const c0 = rc.tky_cow_reuses();
     const a0 = collections.tky_array_empty();
-    const p0 = a0.payload.obj;
+    try std.testing.expect(!rc.isUnique(a0));
     const a1 = collections.tky_array_push(a0, abi.tkyInt(10));
-    try std.testing.expectEqual(p0, a1.payload.obj);
+    try std.testing.expect(a1.payload.obj != a0.payload.obj);
+    const p1 = a1.payload.obj;
     rc.release(a0);
     const a2 = collections.tky_array_push(a1, abi.tkyInt(20));
-    try std.testing.expectEqual(p0, a2.payload.obj);
+    try std.testing.expectEqual(p1, a2.payload.obj);
     rc.release(a1);
     const a3 = collections.tky_array_set(a2, 0, abi.tkyInt(99));
-    try std.testing.expectEqual(p0, a3.payload.obj);
+    try std.testing.expectEqual(p1, a3.payload.obj);
     rc.release(a2);
-    try std.testing.expect(rc.tky_cow_reuses() >= c0 + 3);
+    try std.testing.expect(rc.tky_cow_reuses() >= c0 + 2);
 
     const shared = rc.retain(a3);
     const a4 = collections.tky_array_push(a3, abi.tkyInt(30));
@@ -923,7 +924,8 @@ test "L1-C5: TLS cow_reuses accurate across parallel workers and worker exit" {
     _ = setenv("TKY_WORKERS", "4", 1);
     const exit_rc = fiber.tky_runtime_run(cowMain);
     try std.testing.expectEqual(@as(c_int, 0), exit_rc);
-    try std.testing.expectEqual(cow_before + 800, rc.tky_cow_reuses());
+    // First push allocates off immortal empty singleton; remaining 99 reuse in place.
+    try std.testing.expectEqual(cow_before + 8 * 99, rc.tky_cow_reuses());
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
 
@@ -1029,8 +1031,14 @@ test "flat_array: alloc/drop, COW, cross-layout eq/hash, NaN/-0.0, demotion, sim
     rc.release(ef);
     rc.release(eb);
 
-    // 2. Empty unique boxed upgrade on push_i64_obj / push_f64_obj; non-empty stays boxed
-    const empty_to_i = collections.tky_array_empty();
+    // 2. Empty unique boxed upgrade on push_i64_obj / push_f64_obj; immortal empty clones; non-empty stays boxed
+    const imm_empty = collections.tky_array_empty();
+    const imm_upgraded_i = collections.tky_array_push_i64_obj(imm_empty.payload.obj, 42);
+    try std.testing.expect(imm_upgraded_i != imm_empty.payload.obj);
+    rc.release(imm_empty);
+    rc.releaseObj(imm_upgraded_i);
+
+    const empty_to_i = collections.tky_array_new(0, null);
     const empty_to_i_ptr = empty_to_i.payload.obj;
     const upgraded_i = collections.tky_array_push_i64_obj(empty_to_i_ptr, 42);
     try std.testing.expectEqual(empty_to_i_ptr, upgraded_i);
@@ -1038,7 +1046,7 @@ test "flat_array: alloc/drop, COW, cross-layout eq/hash, NaN/-0.0, demotion, sim
     rc.release(empty_to_i);
     rc.releaseObj(upgraded_i);
 
-    const empty_to_f = collections.tky_array_empty();
+    const empty_to_f = collections.tky_array_new(0, null);
     const empty_to_f_ptr = empty_to_f.payload.obj;
     const upgraded_f = collections.tky_array_push_f64_obj(empty_to_f_ptr, 3.5);
     try std.testing.expectEqual(empty_to_f_ptr, upgraded_f);
@@ -1975,6 +1983,7 @@ test "tky_rt_run_on_main_thread executes on OS thread 0 with concurrency and re-
             _: ?[*]const abi.TkyVal,
             res: ?*abi.TkyOutcome,
         ) callconv(.c) c_int {
+            worker_saw_main.store(fiber.tky_rt_is_os_main_thread(), .release);
             var spins: usize = 0;
             while (!main_waiting.load(.acquire) and spins < 2000) : (spins += 1) {
                 var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
@@ -2000,8 +2009,6 @@ test "tky_rt_run_on_main_thread executes on OS thread 0 with concurrency and re-
         }
 
         fn runMain(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, res: ?*abi.TkyOutcome) callconv(.c) c_int {
-            worker_saw_main.store(fiber.tky_rt_is_os_main_thread(), .release);
-
             const bg_fn = rc.tky_closure_new(bgFiber, 0, null);
             var bg_handle: abi.TkyOutcome = .{};
             const bg_st = fiber.tky_fiber_fork(ctx.?, env, bg_fn, &bg_handle);
@@ -2057,4 +2064,8 @@ test "tky_rt_run_on_main_thread executes on OS thread 0 with concurrency and re-
     try std.testing.expect(MainThreadTestCtx.fanout_all_main.load(.acquire));
     try std.testing.expectEqual(@as(c_int, -1), fiber.tky_rt_run_on_main_thread(null, null));
     try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+comptime {
+    _ = @import("tests_perf_rt.zig");
 }

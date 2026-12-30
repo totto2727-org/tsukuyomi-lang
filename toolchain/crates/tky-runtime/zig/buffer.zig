@@ -9,6 +9,15 @@ const sys = if (is_wasm) @import("libc_wasm32.zig") else std.c;
 const max_usize: usize = std.math.maxInt(usize);
 const slab_overhead: usize = abi.SIMD_ALIGN + @sizeOf(abi.TkySlab);
 const simd_header_bytes: usize = 32;
+pub const BUF_TAG_ALIGNED64: u32 = 0;
+pub const BUF_TAG_STR_PREFIX: u32 = 1;
+const STR_PREFIX_BYTES: usize = @sizeOf(abi.TkyObjMeta) + abi.TkyString.data_offset;
+const INTO_STR_WASTE_GUARD_CAP: usize = 4096;
+
+comptime {
+    std.debug.assert(@offsetOf(abi.TkyString, "hdr") == 0);
+    std.debug.assert(STR_PREFIX_BYTES == (if (@sizeOf(usize) == 4) 44 else 48));
+}
 
 // ============================================================================
 // Internal Helpers (shared with os.zig and collections.zig)
@@ -85,10 +94,24 @@ fn checkSlabI64Len(len: u64, ctx: [*:0]const u8) void {
     }
 }
 
+inline fn tryAllocStrPrefix(cap: usize) ?[*]u8 {
+    if (cap == 0) return null;
+    if (@as(u64, cap) > abi.MAX_CONTAINER_LEN) return null;
+    const with_prefix = std.math.add(usize, STR_PREFIX_BYTES, cap) catch return null;
+    const total = std.math.add(usize, with_prefix, 1) catch return null;
+    const raw = sys.malloc(total) orelse return null;
+    return @as([*]u8, @ptrCast(raw)) + STR_PREFIX_BYTES;
+}
+
+inline fn allocStrPrefix(cap: usize, ctx: [*:0]const u8) ?[*]u8 {
+    if (cap == 0) return null;
+    return tryAllocStrPrefix(cap) orelse rc.tky_oom_abort(ctx);
+}
+
 pub fn tryBufAlloc(cap: usize) ?*abi.TkyBuf {
     if (@as(u64, cap) > abi.MAX_CONTAINER_LEN) return null;
-    const data: ?[*]u8 = if (cap == 0) null else (tryAllocAligned64(cap) orelse return null);
-    const hdr = rc.allocObj(@sizeOf(abi.TkyBuf), abi.TKY_OBJ_MUT_BUF, 0, bufDrop);
+    const data: ?[*]u8 = if (cap == 0) null else (tryAllocStrPrefix(cap) orelse return null);
+    const hdr = rc.allocObj(@sizeOf(abi.TkyBuf), abi.TKY_OBJ_MUT_BUF, BUF_TAG_STR_PREFIX, bufDrop);
     const b: *abi.TkyBuf = @ptrCast(@alignCast(hdr));
     b.len = 0;
     b.cap = cap;
@@ -98,11 +121,11 @@ pub fn tryBufAlloc(cap: usize) ?*abi.TkyBuf {
 
 pub fn bufAlloc(cap: usize) *abi.TkyBuf {
     if (@as(u64, cap) > abi.MAX_CONTAINER_LEN) rc.tky_oom_abort("tky_buf_alloc");
-    const hdr = rc.allocObj(@sizeOf(abi.TkyBuf), abi.TKY_OBJ_MUT_BUF, 0, bufDrop);
+    const hdr = rc.allocObj(@sizeOf(abi.TkyBuf), abi.TKY_OBJ_MUT_BUF, BUF_TAG_STR_PREFIX, bufDrop);
     const b: *abi.TkyBuf = @ptrCast(@alignCast(hdr));
     b.len = 0;
     b.cap = cap;
-    b.data = allocAligned64(cap, "tky_alloc_aligned64");
+    b.data = allocStrPrefix(cap, "tky_buf_alloc");
     return b;
 }
 
@@ -121,13 +144,23 @@ pub fn tryBufReserve(b: *abi.TkyBuf, extra: usize) bool {
         }
         ncap *= 2;
     }
-    const ndata = tryAllocAligned64(ncap) orelse return false;
-    if (b.data) |old| {
-        if (b.len > 0) @memcpy(ndata[0..b.len], old[0..b.len]);
-        sys.free(@ptrCast(old));
+    if (b.hdr.tag == BUF_TAG_ALIGNED64) {
+        const ndata = tryAllocAligned64(ncap) orelse return false;
+        if (b.data) |old| {
+            if (b.len > 0) @memcpy(ndata[0..b.len], old[0..b.len]);
+            sys.free(@ptrCast(old));
+        }
+        b.data = ndata;
+        b.cap = ncap;
+        return true;
     }
-    b.data = ndata;
+    const with_prefix = std.math.add(usize, STR_PREFIX_BYTES, ncap) catch return false;
+    const alloc_bytes = std.math.add(usize, with_prefix, 1) catch return false;
+    const old_raw: ?*anyopaque = if (b.data) |d| @ptrCast(d - STR_PREFIX_BYTES) else null;
+    const new_raw = sys.realloc(old_raw, alloc_bytes) orelse return false;
+    b.data = @as([*]u8, @ptrCast(new_raw)) + STR_PREFIX_BYTES;
     b.cap = ncap;
+    b.hdr.tag = BUF_TAG_STR_PREFIX;
     return true;
 }
 
@@ -140,7 +173,13 @@ pub fn bufReserve(b: *abi.TkyBuf, extra: usize) void {
 pub fn bufDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     const hdr = obj orelse return;
     const b: *abi.TkyBuf = @ptrCast(@alignCast(hdr));
-    if (b.data) |data| sys.free(@ptrCast(data));
+    if (b.data) |data| {
+        if (b.hdr.tag == BUF_TAG_STR_PREFIX) {
+            sys.free(@ptrCast(data - STR_PREFIX_BYTES));
+        } else {
+            sys.free(@ptrCast(data));
+        }
+    }
     b.data = null;
     b.len = 0;
     b.cap = 0;
@@ -324,9 +363,61 @@ pub export fn tky_mut_buf_to_string(buf: abi.TkyVal) callconv(.c) abi.TkyVal {
     return bufSliceBytes(b, 0, b.len);
 }
 
+pub export fn tky_mut_buf_into_string(buf: abi.TkyVal) callconv(.c) abi.TkyVal {
+    const b = bufAs(buf) orelse return rc.makeStr("");
+    if (b.len == 0 or b.data == null) {
+        b.len = 0;
+        return rc.makeStr("");
+    }
+    if (b.hdr.tag == BUF_TAG_STR_PREFIX and (b.cap <= INTO_STR_WASTE_GUARD_CAP or b.len * 2 >= b.cap)) {
+        const len = b.len;
+        const data = b.data.?;
+        data[len] = 0;
+        const raw = data - STR_PREFIX_BYTES;
+        const meta: *abi.TkyObjMeta = @ptrCast(@alignCast(raw));
+        meta.* = .{
+            .shared = abi.SHARED_LOCAL,
+            .pool_class = 0,
+            .base_offset = @intCast(@sizeOf(abi.TkyObjMeta)),
+            ._meta_pad = 0,
+            ._meta_pad2 = 0,
+        };
+        const str: *abi.TkyString = @ptrCast(@alignCast(raw + @sizeOf(abi.TkyObjMeta)));
+        str.* = .{
+            .hdr = .{
+                .rc = 1,
+                .kind = abi.TKY_OBJ_STRING,
+                .tag = 0,
+                .drop_fn = null,
+            },
+            .len = len,
+        };
+        rc.tlsAddLive(1);
+        b.data = null;
+        b.len = 0;
+        b.cap = 0;
+        b.hdr.tag = BUF_TAG_STR_PREFIX;
+        return abi.tkyObj(&str.hdr);
+    }
+    const s = bufSliceBytes(b, 0, b.len);
+    b.len = 0;
+    return s;
+}
+
 pub export fn tky_mut_buf_bytes_ptr(buf: abi.TkyVal) callconv(.c) ?[*]u8 {
     const b = bufAs(buf) orelse return null;
-    return b.data;
+    if (b.data) |old| {
+        if (b.hdr.tag != BUF_TAG_ALIGNED64) {
+            const aligned = allocAligned64(b.cap, "tky_mut_buf_bytes_ptr").?;
+            if (b.len > 0) @memcpy(aligned[0..b.len], old[0..b.len]);
+            sys.free(@ptrCast(old - STR_PREFIX_BYTES));
+            b.data = aligned;
+            b.hdr.tag = BUF_TAG_ALIGNED64;
+            return aligned;
+        }
+        return old;
+    }
+    return null;
 }
 
 pub export fn tky_mut_buf_resize_zero(buf: abi.TkyVal, new_len: i64) callconv(.c) void {

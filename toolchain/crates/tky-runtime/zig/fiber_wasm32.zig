@@ -286,14 +286,101 @@ const TkyDeferred = extern struct {
     value: abi.TkyVal = .{},
 };
 
+pub const QueueStrategy = enum(u8) {
+    bounded = 0,
+    sliding = 1,
+    dropping = 2,
+};
+
+pub const QUEUE_STRATEGY_MAX_CAP: usize = 65536;
+pub const QUEUE_OFFER_WOULD_BLOCK: i64 = -2;
+pub const QUEUE_OFFER_DROPPED: i64 = -1;
+pub const QUEUE_OFFER_CLOSED: i64 = 0;
+pub const QUEUE_OFFER_ACCEPTED: i64 = 1;
+pub const QUEUE_OFFER_SLID: i64 = 2;
+
 const TkyQueue = extern struct {
     hdr: abi.TkyObjHeader = .{},
+    bounded: bool = false,
+    strategy: QueueStrategy = .bounded,
+    closed: bool = false,
+    _pad: [5]u8 = @splat(0),
     cap: usize = 0,
     head: usize = 0,
     len: usize = 0,
     buf_cap: usize = 0,
+    dropped_count: u64 = 0,
     items: ?[*]abi.TkyVal = null,
 };
+
+const QueueOfferResultWasm = struct {
+    outcome: i64,
+    must_wait: bool = false,
+};
+
+fn queueNewWasm(bounded: bool, strategy: QueueStrategy, cap: i64, clamp_max: bool) abi.TkyVal {
+    const q: *TkyQueue = @ptrCast(@alignCast(rc.allocObj(@sizeOf(TkyQueue), abi.TKY_OBJ_QUEUE, 0, queueDrop)));
+    q.bounded = bounded;
+    q.strategy = strategy;
+    q.closed = false;
+    q.cap = if (bounded) blk: {
+        if (cap < 1) break :blk 1;
+        if (clamp_max and cap > @as(i64, QUEUE_STRATEGY_MAX_CAP)) break :blk QUEUE_STRATEGY_MAX_CAP;
+        break :blk std.math.cast(usize, cap) orelse rc.tky_oom_abort("Queue.bounded");
+    } else 0;
+    q.buf_cap = if (bounded) @min(q.cap, @as(usize, 64)) else 16;
+    q.head = 0;
+    q.len = 0;
+    q.dropped_count = 0;
+    q.items = @ptrCast(@alignCast(rc.xcalloc(q.buf_cap, @sizeOf(abi.TkyVal), "tky_queue_new").?));
+    return abi.tkyObj(&q.hdr);
+}
+
+fn queuePushWasm(q: *TkyQueue, v: abi.TkyVal) void {
+    if (q.items == null) {
+        const init_cap: usize = if (q.bounded) @min(q.cap, @as(usize, 64)) else 16;
+        q.items = @ptrCast(@alignCast(rc.xcalloc(init_cap, @sizeOf(abi.TkyVal), "tky_queue_offer").?));
+        q.buf_cap = init_cap;
+        q.head = 0;
+    } else if (q.len == q.buf_cap and (!q.bounded or q.buf_cap < q.cap)) {
+        const doubled = std.math.mul(usize, q.buf_cap, 2) catch rc.tky_oom_abort("tky_queue_offer");
+        const ncap = if (q.bounded) @min(doubled, q.cap) else doubled;
+        const nitems: [*]abi.TkyVal = @ptrCast(@alignCast(rc.xcalloc(ncap, @sizeOf(abi.TkyVal), "tky_queue_offer").?));
+        const old = q.items.?;
+        for (0..q.len) |i| nitems[i] = old[(q.head + i) % q.buf_cap];
+        lc.wFree(old);
+        q.items = nitems;
+        q.head = 0;
+        q.buf_cap = ncap;
+    }
+    _ = rc.retain(v);
+    q.items.?[(q.head + q.len) % q.buf_cap] = v;
+    q.len += 1;
+}
+
+fn queueTryOfferWasm(q: *TkyQueue, v: abi.TkyVal) QueueOfferResultWasm {
+    if (q.closed) return .{ .outcome = QUEUE_OFFER_CLOSED };
+    if (!q.bounded or q.len < q.cap) {
+        queuePushWasm(q, v);
+        return .{ .outcome = QUEUE_OFFER_ACCEPTED };
+    }
+    return switch (q.strategy) {
+        .sliding => blk: {
+            const items = q.items.?;
+            const evicted = items[q.head];
+            items[q.head] = rc.retain(v);
+            q.head = (q.head + 1) % q.buf_cap;
+            q.dropped_count += 1;
+            rc.release(evicted);
+            break :blk .{ .outcome = QUEUE_OFFER_SLID };
+        },
+        .dropping => blk: {
+            q.dropped_count += 1;
+            break :blk .{ .outcome = QUEUE_OFFER_DROPPED };
+        },
+        .bounded => .{ .outcome = QUEUE_OFFER_WOULD_BLOCK, .must_wait = true },
+    };
+}
 
 pub const TkySemaphore = extern struct {
     hdr: abi.TkyObjHeader = .{},
@@ -831,9 +918,41 @@ pub export fn tky_coro_park_queue_offer(
         return abi.TKY_CORO_READY;
     };
     const q: *TkyQueue = @ptrCast(@alignCast(obj));
-    if (q.cap == 0 or q.len < q.cap) {
-        out_status.* = tky_queue_offer(ctx, qv, v);
+    const res = queueTryOfferWasm(q, v);
+    if (!res.must_wait) {
+        out_status.* = abi.TKY_DONE_OK;
         out_val.value = abi.tkyUnit();
+        return abi.TKY_CORO_READY;
+    }
+    if (abi.isCancelled(ctx) or checkParkStall()) {
+        out_val.value = abi.tkyUnit();
+        out_status.* = abi.TKY_DONE_CANCELLED;
+        return abi.TKY_CORO_READY;
+    }
+    const self: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
+    self.park_kind = .requeue;
+    return abi.TKY_CORO_SUSPENDED;
+}
+
+pub export fn tky_coro_park_queue_offer_ex(
+    ctx: *abi.TkyFiberCtx,
+    qv: abi.TkyVal,
+    v: abi.TkyVal,
+    _: i32,
+    _: *abi.TkyCoroFrame,
+    out_status: *c_int,
+    out_val: *abi.TkyOutcome,
+) callconv(.c) c_int {
+    const obj = abi.tkyValAsObj(qv, abi.TKY_OBJ_QUEUE) orelse {
+        out_val.value = abi.tkyInt(QUEUE_OFFER_CLOSED);
+        out_status.* = abi.TKY_DONE_OK;
+        return abi.TKY_CORO_READY;
+    };
+    const q: *TkyQueue = @ptrCast(@alignCast(obj));
+    const res = queueTryOfferWasm(q, v);
+    if (!res.must_wait) {
+        out_status.* = abi.TKY_DONE_OK;
+        out_val.value = abi.tkyInt(res.outcome);
         return abi.TKY_CORO_READY;
     }
     if (abi.isCancelled(ctx) or checkParkStall()) {
@@ -862,6 +981,34 @@ pub export fn tky_coro_park_queue_take(
     const q: *TkyQueue = @ptrCast(@alignCast(obj));
     if (q.len > 0) {
         out_status.* = tky_queue_take(ctx, qv, out_val);
+        return abi.TKY_CORO_READY;
+    }
+    if (abi.isCancelled(ctx) or checkParkStall()) {
+        out_val.value = abi.tkyUnit();
+        out_status.* = abi.TKY_DONE_CANCELLED;
+        return abi.TKY_CORO_READY;
+    }
+    const self: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
+    self.park_kind = .requeue;
+    return abi.TKY_CORO_SUSPENDED;
+}
+
+pub export fn tky_coro_park_queue_take_opt(
+    ctx: *abi.TkyFiberCtx,
+    qv: abi.TkyVal,
+    _: i32,
+    _: *abi.TkyCoroFrame,
+    out_status: *c_int,
+    out_val: *abi.TkyOutcome,
+) callconv(.c) c_int {
+    const obj = abi.tkyValAsObj(qv, abi.TKY_OBJ_QUEUE) orelse {
+        out_val.value = rc.tky_option_none();
+        out_status.* = abi.TKY_DONE_OK;
+        return abi.TKY_CORO_READY;
+    };
+    const q: *TkyQueue = @ptrCast(@alignCast(obj));
+    if (q.len > 0 or q.closed) {
+        out_status.* = tky_queue_take_opt(ctx, qv, out_val);
         return abi.TKY_CORO_READY;
     }
     if (abi.isCancelled(ctx) or checkParkStall()) {
@@ -1251,40 +1398,48 @@ pub export fn tky_deferred_await(_: *abi.TkyFiberCtx, dv: abi.TkyVal, out: *abi.
 }
 
 pub export fn tky_queue_bounded(cap: i64) callconv(.c) abi.TkyVal {
-    const q: *TkyQueue = @ptrCast(@alignCast(rc.allocObj(@sizeOf(TkyQueue), abi.TKY_OBJ_QUEUE, 0, queueDrop)));
-    q.cap = if (cap <= 0) 1 else (std.math.cast(usize, cap) orelse rc.tky_oom_abort("Queue.bounded"));
-    q.buf_cap = q.cap;
-    q.items = @ptrCast(@alignCast(rc.xcalloc(q.buf_cap, @sizeOf(abi.TkyVal), "tky_queue_bounded").?));
-    return abi.tkyObj(&q.hdr);
+    return queueNewWasm(true, .bounded, cap, false);
 }
 
 pub export fn tky_queue_unbounded() callconv(.c) abi.TkyVal {
-    const q: *TkyQueue = @ptrCast(@alignCast(rc.allocObj(@sizeOf(TkyQueue), abi.TKY_OBJ_QUEUE, 0, queueDrop)));
-    q.cap = 0;
-    q.buf_cap = 16;
-    q.items = @ptrCast(@alignCast(rc.xcalloc(q.buf_cap, @sizeOf(abi.TkyVal), "tky_queue_unbounded").?));
-    return abi.tkyObj(&q.hdr);
+    return queueNewWasm(false, .bounded, 0, false);
+}
+
+pub export fn tky_queue_with_strategy(strategy: i64, cap: i64) callconv(.c) abi.TkyVal {
+    const strat: QueueStrategy = switch (strategy) {
+        1 => .sliding,
+        2 => .dropping,
+        else => .bounded,
+    };
+    return queueNewWasm(true, strat, cap, true);
 }
 
 pub export fn tky_queue_offer(_: *abi.TkyFiberCtx, qv: abi.TkyVal, v: abi.TkyVal) callconv(.c) c_int {
     const obj = abi.tkyValAsObj(qv, abi.TKY_OBJ_QUEUE) orelse return abi.TKY_DONE_OK;
     const q: *TkyQueue = @ptrCast(@alignCast(obj));
-    if (q.cap > 0 and q.len >= q.cap) return abi.TKY_DONE_CANCELLED;
-    if (q.len == q.buf_cap) {
-        const ncap = if (q.buf_cap == 0) 16 else (std.math.mul(usize, q.buf_cap, 2) catch rc.tky_oom_abort("tky_queue_offer"));
-        const nitems: [*]abi.TkyVal = @ptrCast(@alignCast(rc.xcalloc(ncap, @sizeOf(abi.TkyVal), "tky_queue_offer").?));
-        if (q.items) |old| {
-            for (0..q.len) |i| nitems[i] = old[(q.head + i) % q.buf_cap];
-            lc.wFree(old);
-        }
-        q.items = nitems;
-        q.head = 0;
-        q.buf_cap = ncap;
+    const res = queueTryOfferWasm(q, v);
+    return if (res.must_wait) abi.TKY_DONE_CANCELLED else abi.TKY_DONE_OK;
+}
+
+pub export fn tky_queue_offer_ex(_: *abi.TkyFiberCtx, qv: abi.TkyVal, v: abi.TkyVal, out: *abi.TkyOutcome) callconv(.c) c_int {
+    const obj = abi.tkyValAsObj(qv, abi.TKY_OBJ_QUEUE) orelse {
+        out.value = abi.tkyInt(QUEUE_OFFER_CLOSED);
+        return abi.TKY_DONE_OK;
+    };
+    const q: *TkyQueue = @ptrCast(@alignCast(obj));
+    const res = queueTryOfferWasm(q, v);
+    if (res.must_wait) {
+        out.value = abi.tkyUnit();
+        return abi.TKY_DONE_CANCELLED;
     }
-    _ = rc.retain(v);
-    q.items.?[(q.head + q.len) % q.buf_cap] = v;
-    q.len += 1;
+    out.value = abi.tkyInt(res.outcome);
     return abi.TKY_DONE_OK;
+}
+
+pub export fn tky_queue_try_offer(qv: abi.TkyVal, v: abi.TkyVal) callconv(.c) i64 {
+    const obj = abi.tkyValAsObj(qv, abi.TKY_OBJ_QUEUE) orelse return QUEUE_OFFER_CLOSED;
+    const q: *TkyQueue = @ptrCast(@alignCast(obj));
+    return queueTryOfferWasm(q, v).outcome;
 }
 
 pub export fn tky_queue_take(_: *abi.TkyFiberCtx, qv: abi.TkyVal, out: *abi.TkyOutcome) callconv(.c) c_int {
@@ -1297,10 +1452,126 @@ pub export fn tky_queue_take(_: *abi.TkyFiberCtx, qv: abi.TkyVal, out: *abi.TkyO
         out.value = abi.tkyUnit();
         return abi.TKY_DONE_CANCELLED;
     }
-    out.value = q.items.?[q.head];
+    const items = q.items.?;
+    out.value = items[q.head];
+    items[q.head] = abi.tkyUnit();
     q.head = (q.head + 1) % q.buf_cap;
     q.len -= 1;
     return abi.TKY_DONE_OK;
+}
+
+pub export fn tky_queue_take_opt(_: *abi.TkyFiberCtx, qv: abi.TkyVal, out: *abi.TkyOutcome) callconv(.c) c_int {
+    const obj = abi.tkyValAsObj(qv, abi.TKY_OBJ_QUEUE) orelse {
+        out.value = rc.tky_option_none();
+        return abi.TKY_DONE_OK;
+    };
+    const q: *TkyQueue = @ptrCast(@alignCast(obj));
+    if (q.len > 0) {
+        const items = q.items.?;
+        const item = items[q.head];
+        items[q.head] = abi.tkyUnit();
+        q.head = (q.head + 1) % q.buf_cap;
+        q.len -= 1;
+        out.value = rc.tky_option_some(item);
+        rc.release(item);
+        return abi.TKY_DONE_OK;
+    }
+    if (q.closed) {
+        out.value = rc.tky_option_none();
+        return abi.TKY_DONE_OK;
+    }
+    out.value = abi.tkyUnit();
+    return abi.TKY_DONE_CANCELLED;
+}
+
+pub export fn tky_queue_poll(qv: abi.TkyVal) callconv(.c) abi.TkyVal {
+    const obj = abi.tkyValAsObj(qv, abi.TKY_OBJ_QUEUE) orelse return rc.tky_option_none();
+    const q: *TkyQueue = @ptrCast(@alignCast(obj));
+    if (q.closed or q.len == 0) return rc.tky_option_none();
+    const items = q.items.?;
+    const item = items[q.head];
+    items[q.head] = abi.tkyUnit();
+    q.head = (q.head + 1) % q.buf_cap;
+    q.len -= 1;
+    const opt = rc.tky_option_some(item);
+    rc.release(item);
+    return opt;
+}
+
+pub export fn tky_queue_take_all(qv: abi.TkyVal) callconv(.c) abi.TkyVal {
+    const obj = abi.tkyValAsObj(qv, abi.TKY_OBJ_QUEUE) orelse return collections.tky_array_empty();
+    const q: *TkyQueue = @ptrCast(@alignCast(obj));
+    if (q.closed or q.len == 0) return collections.tky_array_empty();
+    const n = q.len;
+    const arr = collections.arrAlloc(abi.TKY_OBJ_ARRAY, n);
+    const dst = arr.data.?;
+    const items = q.items.?;
+    for (0..n) |i| {
+        const idx = (q.head + i) % q.buf_cap;
+        dst[i] = items[idx];
+        items[idx] = abi.tkyUnit();
+    }
+    arr.len = n;
+    q.head = 0;
+    q.len = 0;
+    return abi.tkyObj(&arr.hdr);
+}
+
+pub export fn tky_queue_clear(qv: abi.TkyVal) callconv(.c) i64 {
+    const obj = abi.tkyValAsObj(qv, abi.TKY_OBJ_QUEUE) orelse return 0;
+    const q: *TkyQueue = @ptrCast(@alignCast(obj));
+    if (q.closed or q.len == 0) return 0;
+    const cleared = q.len;
+    const items = q.items.?;
+    for (0..cleared) |i| {
+        const idx = (q.head + i) % q.buf_cap;
+        rc.release(items[idx]);
+        items[idx] = abi.tkyUnit();
+    }
+    q.head = 0;
+    q.len = 0;
+    return @intCast(cleared);
+}
+
+pub export fn tky_queue_close(qv: abi.TkyVal) callconv(.c) void {
+    const obj = abi.tkyValAsObj(qv, abi.TKY_OBJ_QUEUE) orelse return;
+    const q: *TkyQueue = @ptrCast(@alignCast(obj));
+    q.closed = true;
+    if (q.items) |items| {
+        for (0..q.len) |i| {
+            rc.release(items[(q.head + i) % q.buf_cap]);
+        }
+        lc.wFree(items);
+        q.items = null;
+    }
+    q.head = 0;
+    q.len = 0;
+    q.buf_cap = 0;
+}
+
+pub export fn tky_queue_is_closed(qv: abi.TkyVal) callconv(.c) bool {
+    const obj = abi.tkyValAsObj(qv, abi.TKY_OBJ_QUEUE) orelse return true;
+    const q: *const TkyQueue = @ptrCast(@alignCast(obj));
+    return q.closed;
+}
+
+pub export fn tky_queue_capacity(qv: abi.TkyVal) callconv(.c) i64 {
+    const obj = abi.tkyValAsObj(qv, abi.TKY_OBJ_QUEUE) orelse return 0;
+    const q: *const TkyQueue = @ptrCast(@alignCast(obj));
+    return @intCast(q.cap);
+}
+
+pub export fn tky_queue_strategy(qv: abi.TkyVal) callconv(.c) i64 {
+    const obj = abi.tkyValAsObj(qv, abi.TKY_OBJ_QUEUE) orelse return -1;
+    const q: *const TkyQueue = @ptrCast(@alignCast(obj));
+    if (!q.bounded) return -1;
+    return @intCast(@backingInt(q.strategy));
+}
+
+pub export fn tky_queue_dropped_count(qv: abi.TkyVal) callconv(.c) i64 {
+    const obj = abi.tkyValAsObj(qv, abi.TKY_OBJ_QUEUE) orelse return 0;
+    const q: *const TkyQueue = @ptrCast(@alignCast(obj));
+    return @intCast(q.dropped_count);
 }
 
 pub export fn tky_queue_size(qv: abi.TkyVal) callconv(.c) i64 {
