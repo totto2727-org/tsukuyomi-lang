@@ -1,5 +1,10 @@
 import AppKit
 
+nonisolated private func verifyNonisolatedEntrypoints() {
+    let _ = TkyLiveAppKitController.runAppKitMainLoop
+    TkyLiveAppKitController.postHideWindow()
+}
+
 @main
 struct HostReplay {
     @MainActor static func main() throws {
@@ -92,5 +97,96 @@ struct HostReplay {
             precondition(clicks == Int(fields[2]))
             host.teardown()
         }
+
+        // GAP-11 & GAP-12 headless verification
+        let norm = TkyHotkeyManager.normalizeShortcut("Ctrl+Super+KeyJ")
+        precondition(norm?.canonical == "cmd+ctrl+j")
+        precondition(TkyHotkeyManager.normalizeShortcut("Option+Command+Digit5")?.canonical == "cmd+alt+5")
+        precondition(TkyHotkeyManager.normalizeShortcut("invalid") == nil)
+
+        let hkMgr = TkyHotkeyManager(useSystemCarbon: false)
+        var firedHotkeys: [(String, String)] = []
+        hkMgr.onHotkey = { id, shortcut in
+            firedHotkeys.append((id, shortcut))
+        }
+        let lease1 = try hkMgr.register(id: "popup", shortcut: "Ctrl+Super+KeyJ")
+        do {
+            _ = try hkMgr.register(id: "dup", shortcut: "cmd+ctrl+j")
+            fatalError("duplicate hotkey accepted")
+        } catch TkyHotkeyError.duplicateShortcut {}
+        precondition(hkMgr.simulateHotkey(shortcut: "cmd+ctrl+j"))
+        precondition(firedHotkeys.count == 1 && firedHotkeys[0].0 == "popup" && firedHotkeys[0].1 == "cmd+ctrl+j")
+        precondition(!hkMgr.unregister(leaseToken: lease1 + 99))
+        precondition(hkMgr.unregister(leaseToken: lease1))
+        precondition(hkMgr.activeCount == 0)
+
+        let md = TkyMarkdownAttributedRenderer.render(
+            "# Heading\n**Bold** *Italic* `code` <script>alert(1)</script> [bad](javascript:alert(1)) [ok](https://example.com)\n```tky\nlet x = 1"
+        )
+        let rendered = md.string
+        precondition(rendered.contains("Heading"))
+        precondition(rendered.contains("Bold"))
+        precondition(rendered.contains("Italic"))
+        precondition(rendered.contains("<script>alert(1)</script>"))
+        precondition(rendered.contains("let x = 1"))
+        var foundBadLink = false
+        var foundOkLink = false
+        md.enumerateAttribute(.link, in: NSRange(location: 0, length: md.length)) { val, _, _ in
+            if let url = val as? URL {
+                if url.scheme == "javascript" { foundBadLink = true }
+                if url.absoluteString == "https://example.com" { foundOkLink = true }
+            }
+        }
+        precondition(!foundBadLink && foundOkLink)
+
+        let snapJson = """
+        {"title":"GlossShift","toggleId":"plain_mode","toggleLabel":"Plain text","toggleOn":false,"statusText":"Ready","isError":false,"leftPane":{"id":"source","title":"Source","content":"Hello","mode":"plain","copyButtonId":"copy_source","copyButtonTitle":"Copy"},"rightPane":{"id":"translation","title":"Translation","content":"# Hi\\n**World**","mode":"markdown","copyButtonId":"copy_translation","copyButtonTitle":"Copy"},"actions":[{"id":"cancel","title":"Cancel","isEnabled":true,"isPrimary":false},{"id":"hide","title":"Hide","isEnabled":true,"isPrimary":false},{"id":"quit","title":"Quit","isEnabled":true,"isPrimary":true}]}
+        """
+        let snap = try TkyDesktopPanelSnapshot.fromJsonString(snapJson)
+        let panel = TkyInteractivePanelView(frame: NSRect(x: 0, y: 0, width: 720, height: 440))
+        var panelEvents: [TkyDesktopEvent] = []
+        panel.onEvent = { ev in panelEvents.append(ev) }
+        panel.applySnapshot(snap)
+        precondition(panel.titleLabel.stringValue == "GlossShift")
+        precondition(panel.statusLabel.stringValue == "Ready")
+        precondition(panel.leftTextView.isSelectable && !panel.leftTextView.isEditable)
+        precondition(panel.rightTextView.isSelectable && !panel.rightTextView.isEditable)
+        precondition(panel.leftTextView.string == "Hello")
+        precondition(panel.rightTextView.string.contains("World"))
+        panel.simulateToggle(isOn: true)
+        precondition(panel.simulateButtonClick(id: "copy_translation"))
+        precondition(panel.simulateButtonClick(id: "cancel"))
+        precondition(panel.simulateButtonClick(id: "hide"))
+        precondition(panel.simulateButtonClick(id: "quit"))
+        precondition(panelEvents == [
+            .toggleChanged(id: "plain_mode", isOn: true),
+            .buttonClicked(id: "copy_translation"),
+            .buttonClicked(id: "cancel"),
+            .buttonClicked(id: "hide"),
+            .buttonClicked(id: "quit"),
+        ])
+
+        final class Collector: TkyDesktopEventSink, @unchecked Sendable {
+            let lock = NSLock()
+            var items: [TkyDesktopEvent] = []
+            func emit(_ event: TkyDesktopEvent) {
+                lock.lock()
+                items.append(event)
+                lock.unlock()
+            }
+        }
+        let collector = Collector()
+        let controller = TkyLiveAppKitController(useSystemCarbon: false, sink: collector)
+        controller.configureWindow(TkyDesktopWindowConfig(title: "Test", defaultVisible: false, hideOnClose: true))
+        precondition(!controller.isWindowVisible)
+        let closeResult = controller.windowShouldClose(controller.window!)
+        precondition(!closeResult && !controller.isWindowVisible)
+        let t1 = controller.installTray(TkyStatusTrayConfig(tooltip: "T1", title: "T1"))
+        let t2 = controller.installTray(TkyStatusTrayConfig(tooltip: "T2", title: "T2"))
+        precondition(!controller.removeTray(leaseToken: t1))
+        precondition(controller.removeTray(leaseToken: t2))
+        controller.teardown()
+        precondition(collector.items.contains(.windowClosed))
+        verifyNonisolatedEntrypoints()
     }
 }

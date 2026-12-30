@@ -11,7 +11,23 @@ const collections = @import("collections.zig");
 
 extern "c" fn pthread_mutex_init(mutex: *std.c.pthread_mutex_t, attr: ?*const anyopaque) callconv(.c) c_int;
 extern "c" fn pthread_cond_init(cond: *std.c.pthread_cond_t, attr: ?*const anyopaque) callconv(.c) c_int;
+extern "c" fn pthread_equal(t1: std.c.pthread_t, t2: std.c.pthread_t) callconv(.c) c_int;
 extern "c" fn signal(sig: c_int, handler: usize) callconv(.c) usize;
+
+const darwin_main_np = if (builtin.os.tag.isDarwin()) struct {
+    extern "c" fn pthread_main_np() callconv(.c) c_int;
+} else struct {};
+
+pub const TkyMainThreadFn = *const fn (?*anyopaque) callconv(.c) void;
+
+const TkyMainThreadTask = struct {
+    func: TkyMainThreadFn,
+    arg: ?*anyopaque,
+    done: bool = false,
+    aborted: bool = false,
+    cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+    next: ?*TkyMainThreadTask = null,
+};
 
 const SIG_IGN: usize = 1;
 const MAX_WORKERS: usize = 128;
@@ -250,6 +266,15 @@ const TkyScheduler = struct {
     blk_total_threads: u32 = 0,
     blk_idle_threads: u32 = 0,
     blk_tids: [MAX_BLOCKING_THREADS]std.c.pthread_t = undefined,
+
+    // OS thread-0 service loop for GUI/AppKit main-thread trampolines
+    main_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    main_cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+    main_head: ?*TkyMainThreadTask = null,
+    main_tail: ?*TkyMainThreadTask = null,
+    main_loop_active: u8 = 0,
+    main_tid: std.c.pthread_t = undefined,
+    main_tid_valid: u8 = 0,
 
     shutdown: u8 = 0,
     live_fibers: i32 = 0,
@@ -1034,6 +1059,58 @@ pub export fn tky_proc_set_jobs(requested: i64) callconv(.c) void {
     }
 }
 
+pub export fn tky_rt_is_os_main_thread() callconv(.c) bool {
+    if (@atomicLoad(u8, &g_sched.main_tid_valid, .acquire) != 0) {
+        return pthread_equal(std.c.pthread_self(), g_sched.main_tid) != 0;
+    }
+    if (comptime builtin.os.tag.isDarwin()) {
+        return darwin_main_np.pthread_main_np() != 0;
+    }
+    return false;
+}
+
+pub export fn tky_rt_run_on_main_thread(func_opt: ?TkyMainThreadFn, arg: ?*anyopaque) callconv(.c) c_int {
+    const func = func_opt orelse return -1;
+    if (tky_rt_is_os_main_thread()) {
+        func(arg);
+        return 0;
+    }
+    if (@atomicLoad(u8, &g_sched.main_loop_active, .acquire) == 0) {
+        return -1;
+    }
+
+    enterFfiCurrent();
+    defer exitFfiCurrent();
+
+    var task: TkyMainThreadTask = .{
+        .func = func,
+        .arg = arg,
+    };
+    condInit(&task.cv);
+    defer condDestroy(&task.cv);
+
+    mutexLock(&g_sched.main_mu);
+    if (@atomicLoad(u8, &g_sched.main_loop_active, .acquire) == 0 or
+        @atomicLoad(u8, &g_sched.shutdown, .acquire) != 0)
+    {
+        mutexUnlock(&g_sched.main_mu);
+        return -1;
+    }
+    if (g_sched.main_tail) |tail| {
+        tail.next = &task;
+    } else {
+        g_sched.main_head = &task;
+    }
+    g_sched.main_tail = &task;
+    condSignal(&g_sched.main_cv);
+    while (!task.done) {
+        condWait(&task.cv, &g_sched.main_mu);
+    }
+    const aborted = task.aborted;
+    mutexUnlock(&g_sched.main_mu);
+    return if (aborted) -1 else 0;
+}
+
 pub export fn tky_runtime_run(entry: abi.TkyMainFn) callconv(.c) c_int {
     return runtimeRunImpl(entry, null);
 }
@@ -1063,6 +1140,13 @@ fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn)
     mutexInit(&g_sched.blk_mu);
     condInit(&g_sched.blk_cv);
     mutexInit(&g_sched.spare_mu);
+    mutexInit(&g_sched.main_mu);
+    condInit(&g_sched.main_cv);
+    g_sched.main_head = null;
+    g_sched.main_tail = null;
+    g_sched.main_tid = std.c.pthread_self();
+    @atomicStore(u8, &g_sched.main_tid_valid, 1, .release);
+    @atomicStore(u8, &g_sched.main_loop_active, 1, .release);
     g_sched.blk_head = null;
     g_sched.blk_tail = null;
     g_sched.blk_total_threads = 0;
@@ -1156,6 +1240,43 @@ fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn)
         _ = std.c.pthread_attr_destroy(&worker_attr);
     }
 
+    // Service OS thread-0 callbacks until the main fiber triggers shutdown.
+    var ran_main_task = false;
+    mutexLock(&g_sched.main_mu);
+    while (true) {
+        if (g_sched.main_head) |task| {
+            g_sched.main_head = task.next;
+            if (g_sched.main_head == null) {
+                g_sched.main_tail = null;
+            }
+            task.next = null;
+            mutexUnlock(&g_sched.main_mu);
+            ran_main_task = true;
+            task.func(task.arg);
+            mutexLock(&g_sched.main_mu);
+            task.done = true;
+            condSignal(&task.cv);
+            continue;
+        }
+        if (@atomicLoad(u8, &g_sched.shutdown, .acquire) != 0) {
+            @atomicStore(u8, &g_sched.main_loop_active, 0, .release);
+            break;
+        }
+        condWait(&g_sched.main_cv, &g_sched.main_mu);
+    }
+    while (g_sched.main_head) |aborted_task| {
+        g_sched.main_head = aborted_task.next;
+        aborted_task.next = null;
+        aborted_task.aborted = true;
+        aborted_task.done = true;
+        condSignal(&aborted_task.cv);
+    }
+    g_sched.main_tail = null;
+    mutexUnlock(&g_sched.main_mu);
+    if (ran_main_task) {
+        rc.tlsCleanupCurrentThread();
+    }
+
     // Join sysmon FIRST, then loop under spare_mu until all spawned workers have been joined.
     _ = std.c.pthread_join(timer_tid, null);
     var joined: usize = 0;
@@ -1198,6 +1319,10 @@ fn runtimeRunImpl(entry: ?abi.TkyMainFn, entry_create: ?abi.TkyMainCoroCreateFn)
     @atomicStore(u32, &g_sync_waiters, 0, .monotonic);
     @atomicStore(u32, &g_tky_ffi_monitor, 0, .monotonic);
     if (g_sched.timers) |timers| std.c.free(@ptrCast(timers));
+    @atomicStore(u8, &g_sched.main_loop_active, 0, .release);
+    @atomicStore(u8, &g_sched.main_tid_valid, 0, .release);
+    mutexDestroy(&g_sched.main_mu);
+    condDestroy(&g_sched.main_cv);
     mutexDestroy(&g_sched.spare_mu);
     mutexDestroy(&g_sched.blk_mu);
     condDestroy(&g_sched.blk_cv);

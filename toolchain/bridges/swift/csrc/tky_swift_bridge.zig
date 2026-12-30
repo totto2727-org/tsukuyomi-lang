@@ -220,6 +220,9 @@ extern "c" fn tky_deferred_make() TkyVal;
 extern "c" fn tky_deferred_succeed(deferred: TkyVal, val: TkyVal) bool;
 extern "c" fn tky_deferred_await(ctx: ?*TkyFiberCtx, deferred: TkyVal, out: *TkyOutcome) TkyStatus;
 extern "c" fn tky_promote_shared_val(v: TkyVal) void;
+pub const TkySwiftMainThreadFn = *const fn (?*anyopaque) callconv(.c) void;
+extern "c" fn tky_rt_run_on_main_thread(func: ?TkySwiftMainThreadFn, arg: ?*anyopaque) c_int;
+extern "c" fn tky_rt_is_os_main_thread() bool;
 
 extern "c" fn pthread_mutex_init(mu: *std.c.pthread_mutex_t, attr: ?*const anyopaque) c_int;
 extern "c" fn pthread_cond_init(cv: *std.c.pthread_cond_t, attr: ?*const anyopaque) c_int;
@@ -728,6 +731,16 @@ pub export fn tky_swift_awaiter_continuation(awaiter: ?*TkyForeignAwaiter) callc
         .on_cancel = foreignAwaiterOnCancel,
         .cancel_token = if (awaiter) |aw| aw.cancel_token else null,
     };
+}
+
+// ---- OS Thread-0 Main-Thread Trampoline ----
+
+pub export fn tky_swift_run_on_main_thread(func: ?TkySwiftMainThreadFn, arg: ?*anyopaque) callconv(.c) c_int {
+    return tky_rt_run_on_main_thread(func, arg);
+}
+
+pub export fn tky_swift_is_main_thread() callconv(.c) bool {
+    return tky_rt_is_os_main_thread();
 }
 
 test "TkySwift ABI layouts, values, cancel token, and IBSL helpers" {

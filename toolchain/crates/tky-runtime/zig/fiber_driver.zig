@@ -597,6 +597,10 @@ pub fn workerThreadMain(arg: ?*anyopaque) callconv(.c) ?*anyopaque {
                     condBroadcast(&shared_state.g_sched.run_cv);
                     mutexUnlock(&shared_state.g_sched.run_mu);
 
+                    mutexLock(&shared_state.g_sched.main_mu);
+                    condBroadcast(&shared_state.g_sched.main_cv);
+                    mutexUnlock(&shared_state.g_sched.main_mu);
+
                     mutexLock(&shared_state.g_sched.timer_mu);
                     condBroadcast(&shared_state.g_sched.timer_cv);
                     mutexUnlock(&shared_state.g_sched.timer_mu);

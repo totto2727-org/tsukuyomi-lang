@@ -171,7 +171,7 @@ fn tryCompileMacOsAppKitHost dir incDir wrapperSwift stageDir outBin =
       "-Xcc", "-I" ++ incDir,
       "-import-objc-header", @cli_driver_util.joinPath swiftBridgeInc "tky_swift_bridge.h",
       swiftBridgeSrc, appkitHostSrc, wrapperSwift, bridgeObj, rtLib,
-      "-framework", "AppKit", "-framework", "Foundation", "-lpthread",
+      "-framework", "AppKit", "-framework", "Foundation", "-framework", "Carbon", "-lpthread",
       "-o", outBin
     ])
     if srcRc != 0 then raise (IoError { message = "failed compiling TkyAppKitHost wrapper: " ++ srcErr })
@@ -201,43 +201,137 @@ fn collectRasterizedWebIcons srcPath specs i stageDir acc =
     let next = if rc > 0 && @fs.exists dst then @map.set acc sp.relPath (@fs.readFile dst) else acc
     collectRasterizedWebIcons srcPath specs (i + 1) stageDir next
 
-fn finalizeMacOsAppBundle : GlobalOpts -> AppBuildOpts -> @app_cli.ExtendedAppManifest -> String -> String -> String -> String -> Int -> String ! [IoError] with { IconRasterizer, Io, Fs, Env, Proc, @cache.CacheOs, Mut }
-fn finalizeMacOsAppBundle g opts manifest stem primaryOut outRoot buildDir mask =
+fn resolveOrBuildSwiftBridgeObj : String -> String -> String -> String ! [IoError] with { Fs, Env, Proc, Mut }
+fn resolveOrBuildSwiftBridgeObj bridgesRoot stageDir arch =
+  let nativeLibDir = @env.getOr "TKY_NATIVE_LIB_DIR" ""
+  let prebuiltBridgeObj = @cli_driver_util.joinPath nativeLibDir "tky_swift_bridge.o"
+  if @str.len nativeLibDir > 0 && @cli_driver_util.isRegularLinkFree prebuiltBridgeObj then
+    prebuiltBridgeObj
+  else
+    let swiftBridgeZig = @cli_driver_util.joinPath bridgesRoot "bridges/swift/csrc/tky_swift_bridge.zig"
+    if not (@cli_driver_util.isRegularLinkFree swiftBridgeZig) then
+      raise (IoError { message = "missing tky_swift_bridge.o and tky_swift_bridge.zig: " ++ swiftBridgeZig })
+    else
+      let outObj = @cli_driver_util.joinPath stageDir "tky_swift_bridge.o"
+      let zigArch = if arch == "arm64" then "aarch64" else arch
+      let envZig = @str.trim (@env.getOr "TKY_ZIG" "")
+      let envZig2 = @str.trim (@env.getOr "TKY_ZIG_BIN" "")
+      let zigBin =
+        if @str.len envZig > 0 then envZig
+        else if @str.len envZig2 > 0 then envZig2
+        else "zig"
+      let gCache = @cli_driver_util.joinPath stageDir "zig-global-cache"
+      let lCache = @cli_driver_util.joinPath stageDir "zig-local-cache"
+      let _ = @fs.mkdirAll gCache
+      let _ = @fs.mkdirAll lCache
+      let (zrc, _, zerr) = @proc.capture "/usr/bin/env" (macOsHostArgs [
+        "ZIG_GLOBAL_CACHE_DIR=" ++ gCache,
+        "ZIG_LOCAL_CACHE_DIR=" ++ lCache,
+        zigBin, "build-obj", "-j1", "-O", "ReleaseSafe", "-fPIC", "-lc",
+        "-target", zigArch ++ "-macos.14.0",
+        swiftBridgeZig, "-femit-bin=" ++ outObj
+      ])
+      if zrc != 0 then raise (IoError { message = "failed compiling tky_swift_bridge.zig: " ++ zerr })
+      else outObj
+
+fn compileInProcessMacOsSwiftObjects : @cli_driver_foreign.SwiftAppBindings -> String -> Array String ! [IoError] with { Fs, Env, Proc, Mut }
+fn compileInProcessMacOsSwiftObjects bindings stageDir =
+  let swiftBridgeInc = @cli_driver_util.joinPath bindings.bridgesRoot "bridges/swift/include"
+  let swiftBridgeSrc = @cli_driver_util.joinPath bindings.bridgesRoot "bridges/swift/src/TkySwiftBridge.swift"
+  let appkitHostSrc = @cli_driver_util.joinPath bindings.bridgesRoot "bridges/swift/src/TkyAppKitHost.swift"
+  let _ = @fs.mkdirAll stageDir
+  let (archRc, archOut, _) = @proc.capture "/usr/bin/uname" ["-m"]
+  let arch = if archRc == 0 && @str.len (@str.trim archOut) > 0 then @str.trim archOut else "arm64"
+  let bridgeObj = resolveOrBuildSwiftBridgeObj bindings.bridgesRoot stageDir arch
+  let glueObj = @cli_driver_util.joinPath stageDir "glue.o"
+  let swiftObj = @cli_driver_util.joinPath stageDir "swift.o"
+  let incFlags = ["-I" ++ bindings.rtIncDir, "-I" ++ swiftBridgeInc]
+  let envCc = @str.trim (@env.getOr "CC" "")
+  let ccBase = @array.concat (["-std=c11", "-fPIC"]) (@array.concat incFlags ["-c", bindings.glueCPath, "-o", glueObj])
+  let (crc, _, cerr) =
+    if @str.len envCc > 0 && envCc != "/usr/bin/clang" then
+      @proc.capture envCc ccBase
+    else
+      @proc.capture "/usr/bin/env" (macOsHostArgs (@array.concat ["/usr/bin/clang"] ccBase))
+  let _ = if crc != 0 then raise (IoError { message = "failed compiling tky_swift_glue.c: " ++ cerr }) else ()
+  let swiftLibDir = @str.trim (@env.getOr "TKY_SWIFT_LIB_DIR" "")
+  let useNixSwift = @str.startsWith swiftLibDir "/nix/store/"
+  let swiftcBin =
+    if useNixSwift then "swiftc"
+    else if @fs.exists "/usr/bin/swiftc" then "/usr/bin/swiftc"
+    else "swiftc"
+  let minRaw = @str.trim (@env.getOr "TKY_MACOS_MIN_VER" "")
+  let envMin = if @str.len minRaw > 0 then minRaw else @str.trim (@env.getOr "MACOSX_DEPLOYMENT_TARGET" "")
+  let macosMin = if @str.len envMin > 0 then envMin else "14.0"
+  let swiftHead = @mutableArray.fromArray [
+    "-swift-version", "6", "-O", "-parse-as-library", "-emit-object", "-whole-module-optimization",
+    "-target", arch ++ "-apple-macosx" ++ macosMin
+  ]
+  let _ = @cli_driver_util.appendStrings incFlags 0 (@array.len incFlags) swiftHead
+  let _ = @cli_driver_util.appendStrings ["-import-objc-header", bindings.headerPath, swiftBridgeSrc, appkitHostSrc] 0 4 swiftHead
+  let _ = @cli_driver_util.appendStrings bindings.userSwiftFiles 0 (@array.len bindings.userSwiftFiles) swiftHead
+  let _ = @cli_driver_util.appendStrings [bindings.generatedSwiftPath, "-o", swiftObj] 0 3 swiftHead
+  let swiftArgs = @mutableArray.toArray swiftHead
+  let (srcRc, _, srcErr) =
+    if swiftcBin == "/usr/bin/swiftc" then
+      @proc.capture "/usr/bin/env" (macOsHostArgs (@array.concat [swiftcBin] swiftArgs))
+    else
+      @proc.capture swiftcBin swiftArgs
+  let _ = if srcRc != 0 then raise (IoError { message = "failed compiling in-process Swift sources: " ++ srcErr }) else ()
+  [bridgeObj, glueObj, swiftObj]
+
+fn joinStagedLines : Array String -> Int -> MutableBuffer -> Unit with { Mut }
+fn joinStagedLines xs i buf =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = @mutableBuffer.pushStr buf (@array.at xs i ++ "\n")
+    joinStagedLines xs (i + 1) buf
+
+fn finalizeMacOsAppBundle : GlobalOpts -> AppBuildOpts -> @app_cli.ExtendedAppManifest -> String -> String -> String -> String -> Int -> Bool -> String ! [IoError] with { IconRasterizer, Io, Fs, Env, Proc, @cache.CacheOs, Mut }
+fn finalizeMacOsAppBundle g opts manifest stem primaryOut outRoot buildDir mask inProcessSwift =
   let _ = @cli_driver_util.requireLinkFree "build directory" buildDir
   let _ = @cli_driver_util.requireLinkFree "output root" outRoot
   let assets = readManifestAssets opts.dir manifest.base.assets 0 (@array.len manifest.base.assets) (@map.empty ())
-  let resolvedMac =
-    match @app_cli.parseTarget "macos" with
-      | @app_cli.TargetOk r -> r
-      | @app_cli.TargetErr msg -> raise (IoError { message = msg })
-  let req = @app_cli.PackageRequest {
-    manifest = manifest, target = resolvedMac,
-    outputRoot = outRoot, binaryBytes = "", wasmBytes = "", mjsWrapper = "", nativeLibBytes = "", assetContents = assets
-  }
-  let plan = @app_cli.planBundle req
-  let _ = @app_cli.writeBundle plan
   let stageDir = @cli_driver_util.joinPath buildDir "app_stage/macos"
   let _ = @cli_driver_util.requireLinkFree "macOS stage directory" stageDir
   let _ = @fs.mkdirAll stageDir
-  let wrapperSwift = @cli_driver_util.joinPath stageDir "TkyAppMain.swift"
-  let _ = @cli_driver_util.atomicWriteSafe wrapperSwift (@app_cli.renderMacOsAppKitWrapperSwift manifest stem)
   let iconSrc = resolveAppIconSource opts.dir manifest opts.iconPath stageDir
+  let plan =
+    if inProcessSwift then
+      let (okPlan, p, errPlan) = @app_cli.planMacOsInProcessSwiftBundleChecked manifest outRoot assets false
+      if okPlan then p else raise (IoError { message = errPlan })
+    else
+      let resolvedMac =
+        match @app_cli.parseTarget "macos" with
+          | @app_cli.TargetOk r -> r
+          | @app_cli.TargetErr msg -> raise (IoError { message = msg })
+      @app_cli.planBundle (@app_cli.PackageRequest {
+        manifest = manifest, target = resolvedMac,
+        outputRoot = outRoot, binaryBytes = "", wasmBytes = "", mjsWrapper = "", nativeLibBytes = "", assetContents = assets
+      })
+  let _ = @app_cli.writeBundle plan
   let hasIcon = tryCompileMacOsIconIcns iconSrc stageDir (@cli_driver_util.joinPath plan.bundleRoot "Contents/Resources/AppIcon.icns")
   let (okPlist, plistXml, plistErr) = @app_cli.buildAppleInfoPlistWithIcon manifest "macos" stem hasIcon
   let _ =
     if okPlist then @cli_driver_util.atomicWriteSafe (@cli_driver_util.joinPath plan.bundleRoot "Contents/Info.plist") plistXml
     else raise (IoError { message = plistErr })
-  let incDir = @cli_driver_util.findRtIncDir opts.dir
-  let hostBuilt =
-    if @fs.exists "/System/Library/CoreServices/SystemVersion.plist" then
-      tryCompileMacOsAppKitHost opts.dir incDir wrapperSwift stageDir (@cli_driver_util.joinPath3 plan.bundleRoot "Contents/MacOS" stem)
-    else false
   let _ =
-    if hostBuilt then
-      if @fs.exists primaryOut then copyExecBinary mask primaryOut (@cli_driver_util.joinPath3 plan.bundleRoot "Contents/MacOS" (stem ++ "-core")) else ()
-    else if @fs.exists primaryOut then
-      copyExecBinary mask primaryOut (@cli_driver_util.joinPath3 plan.bundleRoot "Contents/MacOS" stem)
-    else ()
+    if inProcessSwift then
+      if @fs.exists primaryOut then copyExecBinary mask primaryOut (@cli_driver_util.joinPath3 plan.bundleRoot "Contents/MacOS" stem)
+      else raise (IoError { message = "missing compiled in-process Swift macOS binary: " ++ primaryOut })
+    else
+      let wrapperSwift = @cli_driver_util.joinPath stageDir "TkyAppMain.swift"
+      let _ = @cli_driver_util.atomicWriteSafe wrapperSwift (@app_cli.renderMacOsAppKitWrapperSwift manifest stem)
+      let incDir = @cli_driver_util.findRtIncDir opts.dir
+      let hostBuilt =
+        if @fs.exists "/System/Library/CoreServices/SystemVersion.plist" then
+          tryCompileMacOsAppKitHost opts.dir incDir wrapperSwift stageDir (@cli_driver_util.joinPath3 plan.bundleRoot "Contents/MacOS" stem)
+        else false
+      if hostBuilt then
+        if @fs.exists primaryOut then copyExecBinary mask primaryOut (@cli_driver_util.joinPath3 plan.bundleRoot "Contents/MacOS" (stem ++ "-core")) else ()
+      else if @fs.exists primaryOut then
+        copyExecBinary mask primaryOut (@cli_driver_util.joinPath3 plan.bundleRoot "Contents/MacOS" stem)
+      else ()
   let entPath =
     if @str.len opts.entitlements > 0 then opts.entitlements
     else if @map.len manifest.macos.entitlements > 0 then
@@ -328,9 +422,39 @@ fn execSingleAppBuild g opts =
       timings = false,
       sanitize = SanitizeNone
     }
-    let (primaryOut, secondaryOut, _, _) = runBuildWithCache g bOpts (resolved.canonicalName == "web")
-    if resolved.canonicalName == "macos" then
-      finalizeMacOsAppBundle g opts manifest stem primaryOut outRoot buildDir mask
+    let isMacOs = resolved.canonicalName == "macos"
+    let macStageDir = @cli_driver_util.joinPath buildDir "app_stage/macos"
+    let envBuildDir = @str.trim (@env.getOr "TKY_BUILD_DIR" "")
+    let stagedBuildDir = if @str.len envBuildDir > 0 then envBuildDir else @cli_driver_util.joinPath opts.dir "_build"
+    let stagedLibsFile = @cli_driver_util.joinPath stagedBuildDir "app_stage/macos/swift_inproc_libs.txt"
+    let (inProcessSwift, wroteStagedLibs) =
+      if isMacOs then
+        let bindDir = @cli_driver_util.joinPath macStageDir "bindings"
+        let bindings = @cli_driver_foreign.prepareSwiftBindingsForMacOsApp opts.dir bindDir stem
+        if bindings.hasSwiftForeign then
+          let wrote =
+            if (not bindings.hasPrebuiltSwiftGlue) && @fs.exists "/System/Library/CoreServices/SystemVersion.plist" then
+              let objs = compileInProcessMacOsSwiftObjects bindings (@cli_driver_util.joinPath macStageDir "swift_objs")
+              let buf = @mutableBuffer.new ()
+              let _ = joinStagedLines objs 0 buf
+              let _ = @fs.mkdirAll (@cli_driver_util.dirNamePath stagedLibsFile)
+              let _ = @cli_driver_util.atomicWriteSafe stagedLibsFile (@mutableBuffer.toString buf)
+              true
+            else false
+          (true, wrote)
+        else (false, false)
+      else (false, false)
+    let buildRes =
+      (Ok (runBuildWithCache g bOpts (resolved.canonicalName == "web")))
+        |> catch
+          | IoError { message } -> Err message
+    let _ = if wroteStagedLibs then @cache.unlinkFile stagedLibsFile else false
+    let (primaryOut, secondaryOut, _, _) =
+      match buildRes with
+        | Ok v -> v
+        | Err msg -> raise (IoError { message = msg })
+    if isMacOs then
+      finalizeMacOsAppBundle g opts manifest stem primaryOut outRoot buildDir mask inProcessSwift
     else if resolved.canonicalName == "web" then
       let wasmBytes = if @fs.exists primaryOut then @fs.readFile primaryOut else ""
       let mjsWrapper = if @fs.exists secondaryOut then @fs.readFile secondaryOut else ""

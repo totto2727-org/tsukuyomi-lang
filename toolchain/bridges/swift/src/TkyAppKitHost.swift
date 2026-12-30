@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreGraphics
 import CoreText
 import Foundation
@@ -1263,6 +1264,1443 @@ public final class TkyAppKitHost {
         viewsById.removeAll()
         for subview in rootView.subviews {
             subview.removeFromSuperview()
+        }
+    }
+}
+
+// MARK: - GAP-11: Live macOS AppKit Host Primitives
+
+public enum TkyDesktopEvent: Equatable, Sendable {
+    case windowClosed
+    case windowFocused
+    case trayClicked
+    case menuAction(id: String)
+    case hotkeyTriggered(id: String, shortcut: String)
+    case toggleChanged(id: String, isOn: Bool)
+    case buttonClicked(id: String)
+    case appWillTerminate
+
+    public var kind: String {
+        switch self {
+        case .windowClosed: return "window_closed"
+        case .windowFocused: return "window_focused"
+        case .trayClicked: return "tray_clicked"
+        case .menuAction: return "menu_action"
+        case .hotkeyTriggered: return "hotkey_triggered"
+        case .toggleChanged: return "toggle_changed"
+        case .buttonClicked: return "button_clicked"
+        case .appWillTerminate: return "app_will_terminate"
+        }
+    }
+
+    public var identifier: String {
+        switch self {
+        case .menuAction(let id): return id
+        case .hotkeyTriggered(let id, _): return id
+        case .toggleChanged(let id, _): return id
+        case .buttonClicked(let id): return id
+        default: return ""
+        }
+    }
+
+    public var payload: String {
+        switch self {
+        case .hotkeyTriggered(_, let shortcut): return shortcut
+        case .toggleChanged(_, let isOn): return isOn ? "true" : "false"
+        default: return ""
+        }
+    }
+}
+
+public protocol TkyDesktopEventSink: Sendable {
+    func emit(_ event: TkyDesktopEvent)
+}
+
+public final class TkyClosureEventSink: TkyDesktopEventSink, @unchecked Sendable {
+    private let handler: @Sendable (TkyDesktopEvent) -> Void
+
+    public init(_ handler: @escaping @Sendable (TkyDesktopEvent) -> Void) {
+        self.handler = handler
+    }
+
+    public func emit(_ event: TkyDesktopEvent) {
+        handler(event)
+    }
+}
+
+public final class TkyDesktopEventPump: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "dev.tsukuyomi.appkit.event-pump")
+    private let lock = NSLock()
+    private var sink: (any TkyDesktopEventSink)?
+    private var stopped = false
+
+    public init(sink: (any TkyDesktopEventSink)? = nil) {
+        self.sink = sink
+    }
+
+    public func setSink(_ sink: (any TkyDesktopEventSink)?) {
+        lock.lock()
+        self.sink = sink
+        self.stopped = false
+        lock.unlock()
+    }
+
+    public func enqueue(_ event: TkyDesktopEvent) {
+        lock.lock()
+        guard !stopped, let currentSink = sink else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        queue.async {
+            currentSink.emit(event)
+        }
+    }
+
+    public func stopAndDrain() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+        queue.sync {}
+        lock.lock()
+        sink = nil
+        lock.unlock()
+    }
+}
+
+public enum TkyDesktopActivationPolicy: String, Equatable, Sendable, Codable {
+    case regular
+    case accessory
+    case prohibited
+
+    @MainActor
+    public var nsPolicy: NSApplication.ActivationPolicy {
+        switch self {
+        case .regular: return .regular
+        case .accessory: return .accessory
+        case .prohibited: return .prohibited
+        }
+    }
+}
+
+public struct TkyWindowBounds: Equatable, Sendable, Codable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+}
+
+public struct TkyDesktopWindowConfig: Equatable, Sendable, Codable {
+    public let title: String
+    public let width: Double
+    public let height: Double
+    public let minWidth: Double
+    public let minHeight: Double
+    public let defaultVisible: Bool
+    public let hideOnClose: Bool
+    public let bounds: TkyWindowBounds?
+
+    public init(
+        title: String = "Tsukuyomi",
+        width: Double = 720,
+        height: Double = 440,
+        minWidth: Double = 480,
+        minHeight: Double = 300,
+        defaultVisible: Bool = false,
+        hideOnClose: Bool = true,
+        bounds: TkyWindowBounds? = nil
+    ) {
+        self.title = title
+        self.width = width
+        self.height = height
+        self.minWidth = minWidth
+        self.minHeight = minHeight
+        self.defaultVisible = defaultVisible
+        self.hideOnClose = hideOnClose
+        self.bounds = bounds
+    }
+}
+
+public struct TkyDesktopAppConfig: Equatable, Sendable, Codable {
+    public let appName: String
+    public let activationPolicy: TkyDesktopActivationPolicy
+    public let backgroundLaunch: Bool
+    public let window: TkyDesktopWindowConfig
+
+    public init(
+        appName: String = "Tsukuyomi",
+        activationPolicy: TkyDesktopActivationPolicy = .regular,
+        backgroundLaunch: Bool = false,
+        window: TkyDesktopWindowConfig = TkyDesktopWindowConfig()
+    ) {
+        self.appName = appName
+        self.activationPolicy = activationPolicy
+        self.backgroundLaunch = backgroundLaunch
+        self.window = window
+    }
+
+    public static func fromJsonString(_ json: String) throws -> TkyDesktopAppConfig {
+        guard let data = json.data(using: .utf8) else {
+            throw TkyTypedError(tag: TkyTypedError.swiftBridgeErrorTag, message: "invalid UTF-8 app config JSON")
+        }
+        return try JSONDecoder().decode(TkyDesktopAppConfig.self, from: data)
+    }
+}
+
+public struct TkyMenuItemSpec: Equatable, Sendable, Codable {
+    public let id: String
+    public let title: String
+    public let keyEquivalent: String
+    public let modifiers: [String]
+    public let isSeparator: Bool
+
+    public init(
+        id: String,
+        title: String,
+        keyEquivalent: String = "",
+        modifiers: [String] = [],
+        isSeparator: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.keyEquivalent = keyEquivalent
+        self.modifiers = modifiers
+        self.isSeparator = isSeparator
+    }
+
+    public static func separator() -> TkyMenuItemSpec {
+        return TkyMenuItemSpec(id: "", title: "", isSeparator: true)
+    }
+
+    @MainActor
+    public var nsModifierMask: NSEvent.ModifierFlags {
+        var mask: NSEvent.ModifierFlags = []
+        for raw in modifiers {
+            switch raw.lowercased() {
+            case "cmd", "command", "meta", "super", "mod": mask.insert(.command)
+            case "ctrl", "control": mask.insert(.control)
+            case "alt", "opt", "option": mask.insert(.option)
+            case "shift": mask.insert(.shift)
+            default: break
+            }
+        }
+        return mask
+    }
+
+    public static func defaults(appName: String) -> [TkyMenuItemSpec] {
+        return [
+            TkyMenuItemSpec(id: "copy_translation", title: "Copy", keyEquivalent: "c", modifiers: ["cmd"]),
+            TkyMenuItemSpec(id: "copy_source", title: "Copy Source", keyEquivalent: "c", modifiers: ["cmd", "shift"]),
+            TkyMenuItemSpec(id: "close_window", title: "Close Window", keyEquivalent: "w", modifiers: ["cmd"]),
+            TkyMenuItemSpec.separator(),
+            TkyMenuItemSpec(id: "quit", title: "Quit \(appName)", keyEquivalent: "q", modifiers: ["cmd"]),
+        ]
+    }
+}
+
+public struct TkyStatusTrayConfig: Equatable, Sendable, Codable {
+    public let tooltip: String
+    public let title: String
+    public let iconPath: String?
+    public let symbolName: String?
+    public let isTemplate: Bool
+    public let menuItems: [TkyMenuItemSpec]
+
+    public init(
+        tooltip: String = "",
+        title: String = "",
+        iconPath: String? = nil,
+        symbolName: String? = nil,
+        isTemplate: Bool = true,
+        menuItems: [TkyMenuItemSpec] = []
+    ) {
+        self.tooltip = tooltip
+        self.title = title
+        self.iconPath = iconPath
+        self.symbolName = symbolName
+        self.isTemplate = isTemplate
+        self.menuItems = menuItems
+    }
+
+    public static func fromJsonString(_ json: String) throws -> TkyStatusTrayConfig {
+        guard let data = json.data(using: .utf8) else {
+            throw TkyTypedError(tag: TkyTypedError.swiftBridgeErrorTag, message: "invalid UTF-8 tray config JSON")
+        }
+        return try JSONDecoder().decode(TkyStatusTrayConfig.self, from: data)
+    }
+}
+
+public struct TkyNormalizedShortcut: Equatable, Sendable {
+    public let canonical: String
+    public let modifiers: [String]
+    public let key: String
+    public let carbonModifiers: UInt32
+    public let carbonKeyCode: UInt32
+}
+
+public enum TkyHotkeyError: Error, Equatable, Sendable {
+    case invalidShortcut(String)
+    case duplicateShortcut(String)
+    case duplicateId(String)
+    case carbonRegisterFailed(OSStatus)
+}
+
+@MainActor
+public final class TkyHotkeyManager {
+    private static let hotkeySignature: OSType = 0x544B5948 // "TKYH"
+
+    private struct Registration {
+        let leaseToken: UInt64
+        let id: String
+        let canonical: String
+        let hotKeyId: UInt32
+        let hotKeyRef: EventHotKeyRef?
+    }
+
+    private let useSystemCarbon: Bool
+    private var nextLeaseToken: UInt64 = 1
+    private var nextHotKeyId: UInt32 = 1
+    private var registrationsByLease: [UInt64: Registration] = [:]
+    private var leaseByCanonical: [String: UInt64] = [:]
+    private var leaseById: [String: UInt64] = [:]
+    private var leaseByHotKeyId: [UInt32: UInt64] = [:]
+    private var eventHandlerRef: EventHandlerRef?
+    public var onHotkey: ((String, String) -> Void)?
+
+    public init(useSystemCarbon: Bool = true) {
+        self.useSystemCarbon = useSystemCarbon
+    }
+
+    public var activeCount: Int {
+        return registrationsByLease.count
+    }
+
+    public static func normalizeShortcut(_ raw: String) -> TkyNormalizedShortcut? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(separator: "+", omittingEmptySubsequences: false).map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        guard parts.count >= 2 else { return nil }
+        var mods = Set<String>()
+        var keyToken: String? = nil
+
+        for part in parts {
+            guard !part.isEmpty else { return nil }
+            switch part {
+            case "cmd", "cmdorctrl", "command", "meta", "mod", "super", "win":
+                mods.insert("cmd")
+            case "ctrl", "control":
+                mods.insert("ctrl")
+            case "alt", "opt", "option":
+                mods.insert("alt")
+            case "shift":
+                mods.insert("shift")
+            default:
+                guard keyToken == nil else { return nil }
+                keyToken = normalizeKeyToken(part)
+                guard keyToken != nil else { return nil }
+            }
+        }
+        guard !mods.isEmpty, let key = keyToken, let keyCode = carbonKeyCode(for: key) else {
+            return nil
+        }
+
+        let orderedMods = ["alt", "cmd", "ctrl", "shift"].filter { mods.contains($0) }
+        // Keep canonical ordering matching GlossShift contract: cmd, ctrl, alt, shift + key.
+        let canonicalOrder = ["cmd", "ctrl", "alt", "shift"].filter { mods.contains($0) }
+        var carbonMods: UInt32 = 0
+        for m in orderedMods {
+            switch m {
+            case "cmd": carbonMods |= UInt32(cmdKey)
+            case "ctrl": carbonMods |= UInt32(controlKey)
+            case "alt": carbonMods |= UInt32(optionKey)
+            case "shift": carbonMods |= UInt32(shiftKey)
+            default: break
+            }
+        }
+        let canonical = (canonicalOrder + [key]).joined(separator: "+")
+        return TkyNormalizedShortcut(
+            canonical: canonical,
+            modifiers: canonicalOrder,
+            key: key,
+            carbonModifiers: carbonMods,
+            carbonKeyCode: keyCode
+        )
+    }
+
+    private static func normalizeKeyToken(_ raw: String) -> String? {
+        if raw.count == 1, let ch = raw.utf8.first {
+            if (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) {
+                return raw
+            }
+            switch raw {
+            case "-", "=", "[", "]", "\\", ";", "'", ",", ".", "/", "`":
+                return raw
+            default:
+                return nil
+            }
+        }
+        if raw.hasPrefix("key"), raw.count == 4, let ch = raw.utf8.last, ch >= 97 && ch <= 122 {
+            return String(UnicodeScalar(ch))
+        }
+        if raw.hasPrefix("digit"), raw.count == 6, let ch = raw.utf8.last, ch >= 48 && ch <= 57 {
+            return String(UnicodeScalar(ch))
+        }
+        switch raw {
+        case "space": return "space"
+        case "enter", "return": return "enter"
+        case "tab": return "tab"
+        case "escape", "esc": return "escape"
+        case "backspace": return "backspace"
+        case "delete": return "delete"
+        case "minus": return "-"
+        case "equal": return "="
+        case "bracketleft": return "["
+        case "bracketright": return "]"
+        case "backslash": return "\\"
+        case "semicolon": return ";"
+        case "quote": return "'"
+        case "comma": return ","
+        case "period": return "."
+        case "slash": return "/"
+        case "backquote": return "`"
+        default: return nil
+        }
+    }
+
+    private static func carbonKeyCode(for key: String) -> UInt32? {
+        let map: [String: Int] = [
+            "a": kVK_ANSI_A, "b": kVK_ANSI_B, "c": kVK_ANSI_C, "d": kVK_ANSI_D,
+            "e": kVK_ANSI_E, "f": kVK_ANSI_F, "g": kVK_ANSI_G, "h": kVK_ANSI_H,
+            "i": kVK_ANSI_I, "j": kVK_ANSI_J, "k": kVK_ANSI_K, "l": kVK_ANSI_L,
+            "m": kVK_ANSI_M, "n": kVK_ANSI_N, "o": kVK_ANSI_O, "p": kVK_ANSI_P,
+            "q": kVK_ANSI_Q, "r": kVK_ANSI_R, "s": kVK_ANSI_S, "t": kVK_ANSI_T,
+            "u": kVK_ANSI_U, "v": kVK_ANSI_V, "w": kVK_ANSI_W, "x": kVK_ANSI_X,
+            "y": kVK_ANSI_Y, "z": kVK_ANSI_Z,
+            "0": kVK_ANSI_0, "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3,
+            "4": kVK_ANSI_4, "5": kVK_ANSI_5, "6": kVK_ANSI_6, "7": kVK_ANSI_7,
+            "8": kVK_ANSI_8, "9": kVK_ANSI_9,
+            "-": kVK_ANSI_Minus, "=": kVK_ANSI_Equal, "[": kVK_ANSI_LeftBracket,
+            "]": kVK_ANSI_RightBracket, "\\": kVK_ANSI_Backslash, ";": kVK_ANSI_Semicolon,
+            "'": kVK_ANSI_Quote, ",": kVK_ANSI_Comma, ".": kVK_ANSI_Period,
+            "/": kVK_ANSI_Slash, "`": kVK_ANSI_Grave,
+            "space": kVK_Space, "enter": kVK_Return, "tab": kVK_Tab,
+            "escape": kVK_Escape, "backspace": kVK_Delete, "delete": kVK_ForwardDelete,
+        ]
+        guard let code = map[key] else { return nil }
+        return UInt32(code)
+    }
+
+    private func installEventHandlerIfNeeded() throws {
+        guard useSystemCarbon, eventHandlerRef == nil else { return }
+        var spec = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        var handlerRef: EventHandlerRef? = nil
+        let status = InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, event, userData in
+                guard let event, let userData else { return OSStatus(eventNotHandledErr) }
+                var hotKeyId = EventHotKeyID()
+                let paramStatus = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hotKeyId
+                )
+                guard paramStatus == noErr,
+                      hotKeyId.signature == TkyHotkeyManager.hotkeySignature else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                let hkId = hotKeyId.id
+                let handled = MainActor.assumeIsolated {
+                    let mgr = Unmanaged<TkyHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
+                    return mgr.fire(hotKeyId: hkId)
+                }
+                return handled ? noErr : OSStatus(eventNotHandledErr)
+            },
+            1,
+            &spec,
+            selfPtr,
+            &handlerRef
+        )
+        guard status == noErr else {
+            throw TkyHotkeyError.carbonRegisterFailed(status)
+        }
+        eventHandlerRef = handlerRef
+    }
+
+    private func fire(hotKeyId: UInt32) -> Bool {
+        guard let lease = leaseByHotKeyId[hotKeyId],
+              let reg = registrationsByLease[lease] else {
+            return false
+        }
+        onHotkey?(reg.id, reg.canonical)
+        return true
+    }
+
+    public func register(id: String, shortcut: String) throws -> UInt64 {
+        guard !id.isEmpty, let norm = Self.normalizeShortcut(shortcut) else {
+            throw TkyHotkeyError.invalidShortcut(shortcut)
+        }
+        if leaseByCanonical[norm.canonical] != nil {
+            throw TkyHotkeyError.duplicateShortcut(norm.canonical)
+        }
+        if leaseById[id] != nil {
+            throw TkyHotkeyError.duplicateId(id)
+        }
+
+        try installEventHandlerIfNeeded()
+
+        let lease = nextLeaseToken
+        nextLeaseToken &+= 1
+        if nextLeaseToken == 0 { nextLeaseToken = 1 }
+
+        let hkId = nextHotKeyId
+        nextHotKeyId &+= 1
+        if nextHotKeyId == 0 { nextHotKeyId = 1 }
+
+        var ref: EventHotKeyRef? = nil
+        if useSystemCarbon {
+            let carbonId = EventHotKeyID(signature: Self.hotkeySignature, id: hkId)
+            let status = RegisterEventHotKey(
+                norm.carbonKeyCode,
+                norm.carbonModifiers,
+                carbonId,
+                GetApplicationEventTarget(),
+                0,
+                &ref
+            )
+            guard status == noErr else {
+                throw TkyHotkeyError.carbonRegisterFailed(status)
+            }
+        }
+
+        let reg = Registration(
+            leaseToken: lease,
+            id: id,
+            canonical: norm.canonical,
+            hotKeyId: hkId,
+            hotKeyRef: ref
+        )
+        registrationsByLease[lease] = reg
+        leaseByCanonical[norm.canonical] = lease
+        leaseById[id] = lease
+        leaseByHotKeyId[hkId] = lease
+        return lease
+    }
+
+    @discardableResult
+    public func unregister(leaseToken: UInt64) -> Bool {
+        guard let reg = registrationsByLease.removeValue(forKey: leaseToken) else {
+            return false
+        }
+        leaseByCanonical.removeValue(forKey: reg.canonical)
+        leaseById.removeValue(forKey: reg.id)
+        leaseByHotKeyId.removeValue(forKey: reg.hotKeyId)
+        if let ref = reg.hotKeyRef {
+            UnregisterEventHotKey(ref)
+        }
+        return true
+    }
+
+    public func unregisterAll() {
+        let leases = Array(registrationsByLease.keys)
+        for lease in leases {
+            _ = unregister(leaseToken: lease)
+        }
+        if let handler = eventHandlerRef {
+            RemoveEventHandler(handler)
+            eventHandlerRef = nil
+        }
+    }
+
+    @discardableResult
+    public func simulateHotkey(shortcut: String) -> Bool {
+        guard let norm = Self.normalizeShortcut(shortcut),
+              let lease = leaseByCanonical[norm.canonical],
+              let reg = registrationsByLease[lease] else {
+            return false
+        }
+        onHotkey?(reg.id, reg.canonical)
+        return true
+    }
+}
+
+// MARK: - GAP-12: Interactive AppKit Widget Backing
+
+public enum TkyPaneRenderMode: String, Equatable, Sendable, Codable {
+    case plain
+    case markdown
+}
+
+public struct TkyActionButtonSpec: Equatable, Sendable, Codable {
+    public let id: String
+    public let title: String
+    public let isEnabled: Bool
+    public let isPrimary: Bool
+
+    public init(id: String, title: String, isEnabled: Bool = true, isPrimary: Bool = false) {
+        self.id = id
+        self.title = title
+        self.isEnabled = isEnabled
+        self.isPrimary = isPrimary
+    }
+}
+
+public struct TkyPaneSnapshot: Equatable, Sendable, Codable {
+    public let id: String
+    public let title: String
+    public let content: String
+    public let mode: TkyPaneRenderMode
+    public let copyButtonId: String
+    public let copyButtonTitle: String
+
+    public init(
+        id: String,
+        title: String,
+        content: String,
+        mode: TkyPaneRenderMode = .plain,
+        copyButtonId: String = "",
+        copyButtonTitle: String = "Copy"
+    ) {
+        self.id = id
+        self.title = title
+        self.content = content
+        self.mode = mode
+        self.copyButtonId = copyButtonId
+        self.copyButtonTitle = copyButtonTitle
+    }
+}
+
+public struct TkyDesktopPanelSnapshot: Equatable, Sendable, Codable {
+    public let title: String
+    public let toggleId: String
+    public let toggleLabel: String
+    public let toggleOn: Bool
+    public let statusText: String
+    public let isError: Bool
+    public let leftPane: TkyPaneSnapshot
+    public let rightPane: TkyPaneSnapshot
+    public let actions: [TkyActionButtonSpec]
+
+    public init(
+        title: String,
+        toggleId: String = "plain_mode",
+        toggleLabel: String = "Plain text",
+        toggleOn: Bool = false,
+        statusText: String = "",
+        isError: Bool = false,
+        leftPane: TkyPaneSnapshot,
+        rightPane: TkyPaneSnapshot,
+        actions: [TkyActionButtonSpec] = []
+    ) {
+        self.title = title
+        self.toggleId = toggleId
+        self.toggleLabel = toggleLabel
+        self.toggleOn = toggleOn
+        self.statusText = statusText
+        self.isError = isError
+        self.leftPane = leftPane
+        self.rightPane = rightPane
+        self.actions = actions
+    }
+
+    public static func fromJsonString(_ json: String) throws -> TkyDesktopPanelSnapshot {
+        guard let data = json.data(using: .utf8) else {
+            throw TkyTypedError(tag: TkyTypedError.swiftBridgeErrorTag, message: "invalid UTF-8 panel snapshot JSON")
+        }
+        return try JSONDecoder().decode(TkyDesktopPanelSnapshot.self, from: data)
+    }
+}
+
+/// XSS-safe pure-AppKit Markdown -> NSAttributedString renderer.
+/// Raw HTML and math are disabled (html=false, math=false); links are restricted to http/https.
+public enum TkyMarkdownAttributedRenderer {
+    public static func isAllowedLinkURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              url.host != nil else {
+            return nil
+        }
+        return url
+    }
+
+    public static func render(
+        _ markdown: String,
+        baseFontSize: CGFloat = 13,
+        textColor: NSColor = .labelColor
+    ) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let baseFont = NSFont.systemFont(ofSize: baseFontSize)
+        let codeFont = NSFont.monospacedSystemFont(ofSize: max(11, baseFontSize - 1), weight: .regular)
+        let lines = markdown.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+
+        var inFence = false
+        var fenceLines: [String] = []
+
+        func appendNewlineIfNeeded() {
+            if out.length > 0 {
+                out.append(NSAttributedString(string: "\n", attributes: [.font: baseFont, .foregroundColor: textColor]))
+            }
+        }
+
+        func flushFence() {
+            let block = fenceLines.joined(separator: "\n")
+            fenceLines.removeAll()
+            appendNewlineIfNeeded()
+            out.append(NSAttributedString(string: block, attributes: [
+                .font: codeFont,
+                .foregroundColor: textColor,
+                .backgroundColor: NSColor.quaternaryLabelColor,
+            ]))
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if inFence {
+                    flushFence()
+                    inFence = false
+                } else {
+                    inFence = true
+                }
+                continue
+            }
+            if inFence {
+                fenceLines.append(line)
+                continue
+            }
+            appendNewlineIfNeeded()
+
+            if trimmed.hasPrefix("### ") {
+                out.append(renderInline(String(trimmed.dropFirst(4)), size: baseFontSize + 1, weight: .semibold, color: textColor))
+            } else if trimmed.hasPrefix("## ") {
+                out.append(renderInline(String(trimmed.dropFirst(3)), size: baseFontSize + 2.5, weight: .semibold, color: textColor))
+            } else if trimmed.hasPrefix("# ") {
+                out.append(renderInline(String(trimmed.dropFirst(2)), size: baseFontSize + 4, weight: .bold, color: textColor))
+            } else if trimmed.hasPrefix("> ") {
+                out.append(NSAttributedString(string: "│ ", attributes: [.font: baseFont, .foregroundColor: NSColor.secondaryLabelColor]))
+                out.append(renderInline(String(trimmed.dropFirst(2)), size: baseFontSize, weight: .regular, color: .secondaryLabelColor))
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                out.append(NSAttributedString(string: "• ", attributes: [.font: baseFont, .foregroundColor: textColor]))
+                out.append(renderInline(String(trimmed.dropFirst(2)), size: baseFontSize, weight: .regular, color: textColor))
+            } else {
+                out.append(renderInline(line, size: baseFontSize, weight: .regular, color: textColor))
+            }
+        }
+        // Tolerate unclosed streaming code fences without dropping content.
+        if inFence && !fenceLines.isEmpty {
+            flushFence()
+        }
+        return out
+    }
+
+    private static func renderInline(
+        _ line: String,
+        size: CGFloat,
+        weight: NSFont.Weight,
+        color: NSColor
+    ) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let baseFont = NSFont.systemFont(ofSize: size, weight: weight)
+        let boldFont = NSFont.systemFont(ofSize: size, weight: .bold)
+        let italicFont = NSFontManager.shared.convert(baseFont, toHaveTrait: .italicFontMask)
+        let codeFont = NSFont.monospacedSystemFont(ofSize: max(11, size - 1), weight: .regular)
+
+        let chars = Array(line)
+        var i = 0
+        var plainBuf = ""
+
+        func flushPlain() {
+            if !plainBuf.isEmpty {
+                out.append(NSAttributedString(string: plainBuf, attributes: [.font: baseFont, .foregroundColor: color]))
+                plainBuf.removeAll(keepingCapacity: true)
+            }
+        }
+
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "`" {
+                if let end = chars[(i + 1)...].firstIndex(of: "`") {
+                    flushPlain()
+                    let code = String(chars[(i + 1)..<end])
+                    out.append(NSAttributedString(string: code, attributes: [
+                        .font: codeFont,
+                        .foregroundColor: color,
+                        .backgroundColor: NSColor.quaternaryLabelColor,
+                    ]))
+                    i = end + 1
+                    continue
+                }
+            }
+            if ch == "*", i + 1 < chars.count, chars[i + 1] == "*" {
+                var end: Int? = nil
+                var j = i + 2
+                while j + 1 < chars.count {
+                    if chars[j] == "*" && chars[j + 1] == "*" { end = j; break }
+                    j += 1
+                }
+                if let close = end {
+                    flushPlain()
+                    let inner = String(chars[(i + 2)..<close])
+                    out.append(NSAttributedString(string: inner, attributes: [.font: boldFont, .foregroundColor: color]))
+                    i = close + 2
+                    continue
+                }
+            }
+            if ch == "*" {
+                if let end = chars[(i + 1)...].firstIndex(of: "*"), end > i + 1 {
+                    flushPlain()
+                    let inner = String(chars[(i + 1)..<end])
+                    out.append(NSAttributedString(string: inner, attributes: [.font: italicFont, .foregroundColor: color]))
+                    i = end + 1
+                    continue
+                }
+            }
+            if ch == "[", let closeBracket = chars[(i + 1)...].firstIndex(of: "]"),
+               closeBracket + 1 < chars.count, chars[closeBracket + 1] == "(",
+               let closeParen = chars[(closeBracket + 2)...].firstIndex(of: ")") {
+                let label = String(chars[(i + 1)..<closeBracket])
+                let rawUrl = String(chars[(closeBracket + 2)..<closeParen])
+                flushPlain()
+                if let safeUrl = isAllowedLinkURL(rawUrl) {
+                    out.append(NSAttributedString(string: label, attributes: [
+                        .font: baseFont,
+                        .foregroundColor: NSColor.linkColor,
+                        .link: safeUrl,
+                    ]))
+                } else {
+                    out.append(NSAttributedString(string: label, attributes: [.font: baseFont, .foregroundColor: color]))
+                }
+                i = closeParen + 1
+                continue
+            }
+            plainBuf.append(ch)
+            i += 1
+        }
+        flushPlain()
+        return out
+    }
+}
+
+@MainActor
+public final class TkyInteractivePanelView: NSView {
+    public let titleLabel = NSTextField(labelWithString: "")
+    public let toggleLabel = NSTextField(labelWithString: "Plain text")
+    public let modeSwitch = NSSwitch()
+    public let statusLabel = NSTextField(labelWithString: "")
+
+    public let leftPaneTitle = NSTextField(labelWithString: "Source")
+    public let leftCopyButton = NSButton(title: "Copy", target: nil, action: nil)
+    public let leftScrollView = NSScrollView()
+    public let leftTextView = NSTextView()
+
+    public let rightPaneTitle = NSTextField(labelWithString: "Translation")
+    public let rightCopyButton = NSButton(title: "Copy", target: nil, action: nil)
+    public let rightScrollView = NSScrollView()
+    public let rightTextView = NSTextView()
+
+    public let actionsStack = NSStackView()
+    public private(set) var actionButtons: [String: NSButton] = [:]
+    public private(set) var currentSnapshot: TkyDesktopPanelSnapshot?
+    public var onEvent: ((TkyDesktopEvent) -> Void)?
+
+    private var currentToggleId: String = "plain_mode"
+    private var leftCopyId: String = ""
+    private var rightCopyId: String = ""
+    private var buttonIdsByObject: [ObjectIdentifier: String] = [:]
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupLayout()
+    }
+
+    public required init?(coder: NSCoder) {
+        return nil
+    }
+
+    private static func configureTextView(_ tv: NSTextView, in scrollView: NSScrollView) {
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.isRichText = true
+        tv.importsGraphics = false
+        tv.isAutomaticLinkDetectionEnabled = false
+        tv.allowsUndo = false
+        tv.textContainerInset = NSSize(width: 8, height: 8)
+        tv.autoresizingMask = [.width]
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.textContainer?.widthTracksTextView = true
+
+        scrollView.documentView = tv
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.borderType = .bezelBorder
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    private func setupLayout() {
+        translatesAutoresizingMaskIntoConstraints = false
+
+        titleLabel.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        toggleLabel.font = NSFont.systemFont(ofSize: 12)
+        toggleLabel.textColor = .secondaryLabelColor
+        statusLabel.font = NSFont.systemFont(ofSize: 12)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.lineBreakMode = .byTruncatingTail
+
+        modeSwitch.target = self
+        modeSwitch.action = #selector(handleSwitchChanged(_:))
+
+        leftCopyButton.target = self
+        leftCopyButton.action = #selector(handleButtonAction(_:))
+        rightCopyButton.target = self
+        rightCopyButton.action = #selector(handleButtonAction(_:))
+
+        Self.configureTextView(leftTextView, in: leftScrollView)
+        Self.configureTextView(rightTextView, in: rightScrollView)
+
+        let headerSpacer = NSView()
+        headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let headerRow = NSStackView(views: [titleLabel, headerSpacer, toggleLabel, modeSwitch])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 8
+
+        let leftHeaderSpacer = NSView()
+        leftHeaderSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let leftHeader = NSStackView(views: [leftPaneTitle, leftHeaderSpacer, leftCopyButton])
+        leftHeader.orientation = .horizontal
+        leftHeader.alignment = .centerY
+        leftPaneTitle.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        let leftCol = NSStackView(views: [leftHeader, leftScrollView])
+        leftCol.orientation = .vertical
+        leftCol.alignment = .leading
+        leftCol.spacing = 4
+
+        let rightHeaderSpacer = NSView()
+        rightHeaderSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let rightHeader = NSStackView(views: [rightPaneTitle, rightHeaderSpacer, rightCopyButton])
+        rightHeader.orientation = .horizontal
+        rightHeader.alignment = .centerY
+        rightPaneTitle.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        let rightCol = NSStackView(views: [rightHeader, rightScrollView])
+        rightCol.orientation = .vertical
+        rightCol.alignment = .leading
+        rightCol.spacing = 4
+
+        let panesRow = NSStackView(views: [leftCol, rightCol])
+        panesRow.orientation = .horizontal
+        panesRow.distribution = .fillEqually
+        panesRow.spacing = 12
+
+        actionsStack.orientation = .horizontal
+        actionsStack.alignment = .centerY
+        actionsStack.spacing = 8
+
+        let footerSpacer = NSView()
+        footerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let footerRow = NSStackView(views: [footerSpacer, actionsStack])
+        footerRow.orientation = .horizontal
+        footerRow.alignment = .centerY
+
+        let rootStack = NSStackView(views: [headerRow, statusLabel, panesRow, footerRow])
+        rootStack.orientation = .vertical
+        rootStack.alignment = .leading
+        rootStack.spacing = 8
+        rootStack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(rootStack)
+
+        NSLayoutConstraint.activate([
+            rootStack.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            rootStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
+            rootStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            rootStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            headerRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            statusLabel.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            panesRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            panesRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
+            leftHeader.widthAnchor.constraint(equalTo: leftCol.widthAnchor),
+            leftScrollView.widthAnchor.constraint(equalTo: leftCol.widthAnchor),
+            rightHeader.widthAnchor.constraint(equalTo: rightCol.widthAnchor),
+            rightScrollView.widthAnchor.constraint(equalTo: rightCol.widthAnchor),
+            footerRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+        ])
+    }
+
+    public func applySnapshot(_ snapshot: TkyDesktopPanelSnapshot) {
+        currentSnapshot = snapshot
+        titleLabel.stringValue = snapshot.title
+        currentToggleId = snapshot.toggleId
+        toggleLabel.stringValue = snapshot.toggleLabel
+        modeSwitch.state = snapshot.toggleOn ? .on : .off
+        statusLabel.stringValue = snapshot.statusText
+        statusLabel.textColor = snapshot.isError ? .systemRed : .secondaryLabelColor
+
+        buttonIdsByObject.removeAll()
+        leftPaneTitle.stringValue = snapshot.leftPane.title
+        leftCopyButton.title = snapshot.leftPane.copyButtonTitle
+        leftCopyButton.isHidden = snapshot.leftPane.copyButtonId.isEmpty
+        leftCopyId = snapshot.leftPane.copyButtonId
+        if !leftCopyId.isEmpty {
+            buttonIdsByObject[ObjectIdentifier(leftCopyButton)] = leftCopyId
+        }
+        Self.applyPaneContent(snapshot.leftPane, to: leftTextView)
+
+        rightPaneTitle.stringValue = snapshot.rightPane.title
+        rightCopyButton.title = snapshot.rightPane.copyButtonTitle
+        rightCopyButton.isHidden = snapshot.rightPane.copyButtonId.isEmpty
+        rightCopyId = snapshot.rightPane.copyButtonId
+        if !rightCopyId.isEmpty {
+            buttonIdsByObject[ObjectIdentifier(rightCopyButton)] = rightCopyId
+        }
+        Self.applyPaneContent(snapshot.rightPane, to: rightTextView)
+
+        for arranged in actionsStack.arrangedSubviews {
+            actionsStack.removeArrangedSubview(arranged)
+            arranged.removeFromSuperview()
+        }
+        actionButtons.removeAll()
+        for spec in snapshot.actions {
+            let btn = NSButton(title: spec.title, target: self, action: #selector(handleButtonAction(_:)))
+            btn.isEnabled = spec.isEnabled
+            if spec.isPrimary {
+                btn.keyEquivalent = "\r"
+            }
+            actionsStack.addArrangedSubview(btn)
+            actionButtons[spec.id] = btn
+            buttonIdsByObject[ObjectIdentifier(btn)] = spec.id
+        }
+    }
+
+    private static func applyPaneContent(_ pane: TkyPaneSnapshot, to textView: NSTextView) {
+        guard let storage = textView.textStorage else { return }
+        switch pane.mode {
+        case .plain:
+            let attr = NSAttributedString(
+                string: pane.content,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 13),
+                    .foregroundColor: NSColor.labelColor,
+                ]
+            )
+            storage.setAttributedString(attr)
+        case .markdown:
+            storage.setAttributedString(TkyMarkdownAttributedRenderer.render(pane.content))
+        }
+    }
+
+    @objc private func handleSwitchChanged(_ sender: NSSwitch) {
+        onEvent?(.toggleChanged(id: currentToggleId, isOn: sender.state == .on))
+    }
+
+    @objc private func handleButtonAction(_ sender: NSButton) {
+        guard let id = buttonIdsByObject[ObjectIdentifier(sender)] else { return }
+        onEvent?(.buttonClicked(id: id))
+    }
+
+    public func simulateToggle(isOn: Bool) {
+        modeSwitch.state = isOn ? .on : .off
+        handleSwitchChanged(modeSwitch)
+    }
+
+    @discardableResult
+    public func simulateButtonClick(id: String) -> Bool {
+        if id == leftCopyId && !leftCopyId.isEmpty {
+            onEvent?(.buttonClicked(id: id))
+            return true
+        }
+        if id == rightCopyId && !rightCopyId.isEmpty {
+            onEvent?(.buttonClicked(id: id))
+            return true
+        }
+        guard let btn = actionButtons[id], btn.isEnabled else {
+            return false
+        }
+        onEvent?(.buttonClicked(id: id))
+        return true
+    }
+}
+
+@MainActor
+public final class TkyLiveAppKitController: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private static let activeLock = NSLock()
+    nonisolated(unsafe) private static var activeController: TkyLiveAppKitController?
+
+    public let panelView: TkyInteractivePanelView
+    public let hotkeyManager: TkyHotkeyManager
+    public let eventPump: TkyDesktopEventPump
+    public private(set) var window: NSWindow?
+    public private(set) var windowConfig: TkyDesktopWindowConfig = TkyDesktopWindowConfig()
+    public private(set) var statusItem: NSStatusItem?
+    public private(set) var activeTrayLeaseToken: UInt64 = 0
+    public private(set) var isWindowVisible: Bool = false
+
+    private var trayLeaseSeq: UInt64 = 1
+    private var trayMenu: NSMenu?
+    private var menuActionIdsByItem: [ObjectIdentifier: String] = [:]
+    private var trayActionIdsByItem: [ObjectIdentifier: String] = [:]
+    private var isStopping: Bool = false
+
+    public init(useSystemCarbon: Bool = true, sink: (any TkyDesktopEventSink)? = nil) {
+        self.panelView = TkyInteractivePanelView(frame: NSRect(x: 0, y: 0, width: 720, height: 440))
+        self.hotkeyManager = TkyHotkeyManager(useSystemCarbon: useSystemCarbon)
+        self.eventPump = TkyDesktopEventPump(sink: sink)
+        super.init()
+        self.panelView.onEvent = { [weak self] ev in
+            self?.eventPump.enqueue(ev)
+        }
+        self.hotkeyManager.onHotkey = { [weak self] id, shortcut in
+            self?.eventPump.enqueue(.hotkeyTriggered(id: id, shortcut: shortcut))
+        }
+    }
+
+    public static func currentActive() -> TkyLiveAppKitController? {
+        activeLock.lock()
+        defer { activeLock.unlock() }
+        return activeController
+    }
+
+    private static func setActive(_ controller: TkyLiveAppKitController?) {
+        activeLock.lock()
+        activeController = controller
+        activeLock.unlock()
+    }
+
+    nonisolated public static func postSnapshot(_ snapshot: TkyDesktopPanelSnapshot) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                currentActive()?.panelView.applySnapshot(snapshot)
+            }
+        }
+    }
+
+    nonisolated public static func postSnapshotJson(_ json: String) throws {
+        let snapshot = try TkyDesktopPanelSnapshot.fromJsonString(json)
+        postSnapshot(snapshot)
+    }
+
+    nonisolated public static func postRevealWindow() {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                currentActive()?.revealAndFocusWindow()
+            }
+        }
+    }
+
+    nonisolated public static func postHideWindow() {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                currentActive()?.hideWindow()
+            }
+        }
+    }
+
+    nonisolated public static func postSetWindowTitle(_ title: String) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                currentActive()?.setWindowTitle(title)
+            }
+        }
+    }
+
+    nonisolated public static func postStopMainLoop() {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                currentActive()?.stopMainLoop()
+            }
+        }
+    }
+
+    public func configureWindow(_ config: TkyDesktopWindowConfig) {
+        self.windowConfig = config
+        let win = window ?? NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: max(1, config.width), height: max(1, config.height)),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = config.title
+        win.minSize = NSSize(width: max(0, config.minWidth), height: max(0, config.minHeight))
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        win.contentView = panelView
+        if let bounds = config.bounds {
+            win.setFrame(NSRect(x: bounds.x, y: bounds.y, width: max(1, bounds.width), height: max(1, bounds.height)), display: false)
+        } else {
+            win.center()
+        }
+        window = win
+    }
+
+    public func setWindowBounds(_ bounds: TkyWindowBounds) {
+        window?.setFrame(
+            NSRect(x: bounds.x, y: bounds.y, width: max(1, bounds.width), height: max(1, bounds.height)),
+            display: isWindowVisible
+        )
+    }
+
+    public func setWindowTitle(_ title: String) {
+        window?.title = title
+    }
+
+    public func revealAndFocusWindow() {
+        guard let win = window else { return }
+        win.makeKeyAndOrderFront(nil)
+        NSApp?.activate(ignoringOtherApps: true)
+        isWindowVisible = true
+        eventPump.enqueue(.windowFocused)
+    }
+
+    public func hideWindow() {
+        window?.orderOut(nil)
+        isWindowVisible = false
+    }
+
+    public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if windowConfig.hideOnClose {
+            sender.orderOut(nil)
+            isWindowVisible = false
+            eventPump.enqueue(.windowClosed)
+            return false
+        }
+        isWindowVisible = false
+        eventPump.enqueue(.windowClosed)
+        return true
+    }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        eventPump.enqueue(.appWillTerminate)
+        hotkeyManager.unregisterAll()
+    }
+
+    public func installAppMenu(appName: String, items: [TkyMenuItemSpec]? = nil) {
+        let specs = items ?? TkyMenuItemSpec.defaults(appName: appName)
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: appName)
+        menuActionIdsByItem.removeAll()
+        for spec in specs {
+            if spec.isSeparator {
+                appMenu.addItem(.separator())
+                continue
+            }
+            let item = NSMenuItem(
+                title: spec.title,
+                action: #selector(handleAppMenuItem(_:)),
+                keyEquivalent: spec.keyEquivalent
+            )
+            item.keyEquivalentModifierMask = spec.nsModifierMask
+            item.target = self
+            appMenu.addItem(item)
+            menuActionIdsByItem[ObjectIdentifier(item)] = spec.id
+        }
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+        NSApp?.mainMenu = mainMenu
+    }
+
+    @objc private func handleAppMenuItem(_ sender: NSMenuItem) {
+        guard let id = menuActionIdsByItem[ObjectIdentifier(sender)] else { return }
+        eventPump.enqueue(.menuAction(id: id))
+    }
+
+    @discardableResult
+    public func installTray(_ config: TkyStatusTrayConfig) -> UInt64 {
+        if let existing = statusItem {
+            NSStatusBar.system.removeStatusItem(existing)
+            statusItem = nil
+        }
+        trayLeaseSeq &+= 1
+        if trayLeaseSeq == 0 { trayLeaseSeq = 1 }
+        let lease = trayLeaseSeq
+        activeTrayLeaseToken = lease
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            var loadedImage: NSImage? = nil
+            if let path = config.iconPath, !path.isEmpty {
+                loadedImage = NSImage(contentsOfFile: path)
+            } else if let symbol = config.symbolName, !symbol.isEmpty {
+                loadedImage = NSImage(systemSymbolName: symbol, accessibilityDescription: config.tooltip)
+            }
+            if let img = loadedImage {
+                img.isTemplate = config.isTemplate
+                button.image = img
+            } else {
+                button.title = config.title
+            }
+            button.toolTip = config.tooltip
+            button.target = self
+            button.action = #selector(handleTrayClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+
+        trayActionIdsByItem.removeAll()
+        if config.menuItems.isEmpty {
+            trayMenu = nil
+        } else {
+            let menu = NSMenu()
+            for spec in config.menuItems {
+                if spec.isSeparator {
+                    menu.addItem(.separator())
+                    continue
+                }
+                let mItem = NSMenuItem(
+                    title: spec.title,
+                    action: #selector(handleTrayMenuItem(_:)),
+                    keyEquivalent: spec.keyEquivalent
+                )
+                mItem.keyEquivalentModifierMask = spec.nsModifierMask
+                mItem.target = self
+                menu.addItem(mItem)
+                trayActionIdsByItem[ObjectIdentifier(mItem)] = spec.id
+            }
+            trayMenu = menu
+        }
+        statusItem = item
+        return lease
+    }
+
+    @discardableResult
+    public func removeTray(leaseToken: UInt64) -> Bool {
+        guard activeTrayLeaseToken != 0, leaseToken == activeTrayLeaseToken else {
+            return false
+        }
+        if let existing = statusItem {
+            NSStatusBar.system.removeStatusItem(existing)
+            statusItem = nil
+        }
+        trayMenu = nil
+        trayActionIdsByItem.removeAll()
+        activeTrayLeaseToken = 0
+        return true
+    }
+
+    @objc private func handleTrayClick(_ sender: NSStatusBarButton) {
+        let isRightClick = NSApp?.currentEvent?.type == .rightMouseUp
+        if isRightClick, let menu = trayMenu, let item = statusItem {
+            item.menu = menu
+            sender.performClick(nil)
+            item.menu = nil
+        } else {
+            eventPump.enqueue(.trayClicked)
+        }
+    }
+
+    @objc private func handleTrayMenuItem(_ sender: NSMenuItem) {
+        guard let id = trayActionIdsByItem[ObjectIdentifier(sender)] else { return }
+        eventPump.enqueue(.menuAction(id: id))
+    }
+
+    public func registerHotkey(id: String, shortcut: String) throws -> UInt64 {
+        return try hotkeyManager.register(id: id, shortcut: shortcut)
+    }
+
+    @discardableResult
+    public func unregisterHotkey(leaseToken: UInt64) -> Bool {
+        return hotkeyManager.unregister(leaseToken: leaseToken)
+    }
+
+    public func stopMainLoop() {
+        guard !isStopping else { return }
+        isStopping = true
+        NSApp?.stop(nil)
+        if let ev = NSEvent.otherEvent(
+            with: .applicationDefined,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            subtype: 0,
+            data1: 0,
+            data2: 0
+        ) {
+            NSApp?.postEvent(ev, atStart: true)
+        }
+    }
+
+    public func teardown() {
+        hotkeyManager.unregisterAll()
+        if activeTrayLeaseToken != 0 {
+            _ = removeTray(leaseToken: activeTrayLeaseToken)
+        }
+        panelView.onEvent = nil
+        window?.delegate = nil
+        window?.orderOut(nil)
+        window = nil
+        isWindowVisible = false
+        eventPump.stopAndDrain()
+        if Self.currentActive() === self {
+            Self.setActive(nil)
+        }
+    }
+
+    nonisolated public static func runAppKitMainLoop(
+        config: TkyDesktopAppConfig,
+        useSystemCarbon: Bool = true,
+        sink: (any TkyDesktopEventSink)? = nil,
+        onReady: (@MainActor @Sendable (TkyLiveAppKitController) -> Void)? = nil
+    ) throws {
+        try tkyRunOnMainThread {
+            let controller = TkyLiveAppKitController(useSystemCarbon: useSystemCarbon, sink: sink)
+            controller.runPreparedMainLoopOnMainThread(config: config, sink: sink, onReady: onReady)
+        }
+    }
+
+    private func runPreparedMainLoopOnMainThread(
+        config: TkyDesktopAppConfig,
+        sink: (any TkyDesktopEventSink)?,
+        onReady: (@MainActor @Sendable (TkyLiveAppKitController) -> Void)?
+    ) {
+        let app = NSApplication.shared
+        app.setActivationPolicy(config.activationPolicy.nsPolicy)
+        isStopping = false
+        eventPump.setSink(sink)
+        configureWindow(config.window)
+        installAppMenu(appName: config.appName)
+        app.delegate = self
+        Self.setActive(self)
+
+        let bg = config.backgroundLaunch || CommandLine.arguments.contains("--background")
+        if !bg && config.window.defaultVisible {
+            revealAndFocusWindow()
+        } else {
+            hideWindow()
+        }
+        onReady?(self)
+        app.run()
+        teardown()
+    }
+
+    public func runMainLoop(
+        config: TkyDesktopAppConfig,
+        sink: (any TkyDesktopEventSink)? = nil,
+        onReady: (@MainActor @Sendable (TkyLiveAppKitController) -> Void)? = nil
+    ) throws {
+        let controller = self
+        try tkyRunOnMainThread {
+            controller.runPreparedMainLoopOnMainThread(config: config, sink: sink, onReady: onReady)
         }
     }
 }

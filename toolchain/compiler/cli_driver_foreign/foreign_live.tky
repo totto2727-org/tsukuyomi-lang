@@ -21,11 +21,11 @@ fn indexNativeOwners pkgs i symbols owners =
   if i < 0 || i >= @array.len pkgs then ()
   else
     let p = @array.at pkgs i
-    -- A main manifest may supply archives for imported declarations only
-    -- even when there is no local foreign declaration to own them.
+    -- A main manifest may supply archives for imported declarations even when
+    -- it also owns local declarations.
     let decls = @map.values p.foreignFns
     let _ =
-      if (p.isMain && @array.len decls == 0) || ownsLiveNativeSymbol p.path decls 0 symbols then @mutableMap.set owners p.path true
+      if (p.isMain && (@array.len decls == 0 || @mutableMap.len symbols > 0)) || ownsLiveNativeSymbol p.path decls 0 symbols then @mutableMap.set owners p.path true
       else ()
     indexNativeOwners pkgs (i + 1) symbols owners
 
@@ -45,38 +45,60 @@ fn nativePathSegments parts i stack =
       else @mutableArray.push stack part
     nativePathSegments parts (i + 1) stack
 
-fn addLiveInputPaths : String -> Array String -> Int -> MutableMap String Bool -> MutableArray String -> Unit with { Mut }
-fn addLiveInputPaths dir paths i seen out =
+fn resolveLiveLibPath : String -> String -> String -> String with { Fs }
+fn resolveLiveLibPath pkgDir nativeEnvDir path =
+  if @str.startsWith path "/" then path
+  else
+    let pkgPath = @cli_driver_util.joinPath pkgDir path
+    if @cli_driver_util.isRegularLinkFree pkgPath then pkgPath
+    else if @str.len nativeEnvDir > 0 && @cli_driver_util.safeRelativePath path && not (@str.contains path "/") then
+      let envPath = @cli_driver_util.joinPath nativeEnvDir path
+      if @cli_driver_util.isRegularLinkFree envPath then envPath else pkgPath
+    else pkgPath
+
+fn pushCanonicalInputPath : String -> MutableMap String Bool -> MutableArray String -> Unit with { Mut }
+fn pushCanonicalInputPath full seen out =
+  let stack = @mutableArray.new ()
+  let _ = nativePathSegments (@str.split full "/") 0 stack
+  let buf = @mutableBuffer.new ()
+  let _ = if @str.startsWith full "/" then @mutableBuffer.pushStr buf "/" else ()
+  let _ = @cli_driver_util.joinListLoop (@mutableArray.toArray stack) 0 (@mutableArray.len stack) "/" buf
+  let key = @mutableBuffer.toString buf
+  if @mutableMap.has seen key then ()
+  else
+    let _ = @mutableMap.set seen key true
+    @mutableArray.push out full
+
+pub fn addLiveInputPaths : String -> Array String -> Int -> MutableMap String Bool -> MutableArray String -> Unit with { Mut }
+pub fn addLiveInputPaths dir paths i seen out =
   if i < 0 || i >= @array.len paths then ()
   else
     let path = @array.at paths i
     let full = if @str.startsWith path "/" then path else @cli_driver_util.joinPath dir path
-    let stack = @mutableArray.new ()
-    let _ = nativePathSegments (@str.split full "/") 0 stack
-    let buf = @mutableBuffer.new ()
-    let _ = if @str.startsWith full "/" then @mutableBuffer.pushStr buf "/" else ()
-    let _ = @cli_driver_util.joinListLoop (@mutableArray.toArray stack) 0 (@mutableArray.len stack) "/" buf
-    let key = @mutableBuffer.toString buf
-    let _ =
-      if @mutableMap.has seen key then ()
-      else
-        let _ = @mutableMap.set seen key true
-        @mutableArray.push out full
+    let _ = pushCanonicalInputPath full seen out
     addLiveInputPaths dir paths (i + 1) seen out
 
-fn collectLiveLibraries : Array @pkg.PackageInfo -> Int -> MutableMap String Bool -> MutableMap String Bool -> MutableArray (String, String) -> Unit with { Mut }
-fn collectLiveLibraries pkgs i owners seen pairs =
+fn addResolvedLiveInputPaths : String -> String -> Array String -> Int -> MutableMap String Bool -> MutableArray String -> Unit with { Fs, Mut }
+fn addResolvedLiveInputPaths dir nativeEnvDir paths i seen out =
+  if i < 0 || i >= @array.len paths then ()
+  else
+    let full = resolveLiveLibPath dir nativeEnvDir (@array.at paths i)
+    let _ = pushCanonicalInputPath full seen out
+    addResolvedLiveInputPaths dir nativeEnvDir paths (i + 1) seen out
+
+fn collectLiveLibraries : Array @pkg.PackageInfo -> Int -> String -> MutableMap String Bool -> MutableMap String Bool -> MutableArray (String, String) -> Unit with { Fs, Mut }
+fn collectLiveLibraries pkgs i nativeEnvDir owners seen pairs =
   if i < 0 || i >= @array.len pkgs then ()
   else
     let p = @array.at pkgs i
     let _ =
       if @mutableMap.has owners p.path then
         let tmp = @mutableArray.new ()
-        let _ = addLiveInputPaths p.dir p.nativeLibs 0 seen tmp
+        let _ = addResolvedLiveInputPaths p.dir nativeEnvDir p.nativeLibs 0 seen tmp
         let arr = @mutableArray.toArray tmp
         @array.fold (\_ full -> @mutableArray.push pairs (p.dir, full)) () arr
       else ()
-    collectLiveLibraries pkgs (i + 1) owners seen pairs
+    collectLiveLibraries pkgs (i + 1) nativeEnvDir owners seen pairs
 
 fn indexLiveHostSymbols : @mir.MirProgram -> Int -> MutableMap String Int -> Unit with { Mut }
 fn indexLiveHostSymbols prog i symbols =
@@ -156,31 +178,53 @@ fn collectLiveLinkFlags pkgs i owners darwin seen out =
       else ()
     collectLiveLinkFlags pkgs (i + 1) owners darwin seen out
 
+fn hasArtifactNamed : Array String -> String -> Int -> Bool
+fn hasArtifactNamed libs name i =
+  if i < 0 || i >= @array.len libs then false
+  else
+    let item = @array.at libs i
+    if item == name || @str.endsWith item ("/" ++ name) then true
+    else hasArtifactNamed libs name (i + 1)
+
+pub fn checkForeignGlueCount : Bool -> Bool -> Bool -> Int -> Unit ! [IoError]
+pub fn checkForeignGlueCount swift kotlin go artifactCount =
+  if (swift || kotlin || go) && artifactCount == 0 then
+    raise (IoError { message = "missing foreign glue: run tky build --emit-bindings DIR, compile the bindings externally and set TKY_NATIVE_LIBS (or provide prebuilt .a/.o via tky.pkg native_libs)" })
+  else ()
+
 pub fn nativeLinkLibraries : NativeInputs -> @pkg.WorkspaceGraph -> @types.CheckedWorkspace -> @mir.MirProgram -> String -> Bool -> Array String ! [IoError] with { Fs, Env, Mut }
 pub fn nativeLinkLibraries inputs graph checked prog triple appKit =
   let _ =
     if @array.len prog.wasmForeignDecls > 0 then
       raise (IoError { message = "[TKY-WASM-HOST-003] native target cannot link live `foreign wasm` declarations" })
     else ()
+  let nativeEnvDir = @env.getOr "TKY_NATIVE_LIB_DIR" ""
   let symbols = @mutableMap.new ()
   let _ = indexLiveForeignSyms prog.foreignDecls 0 (@array.len prog.foreignDecls) symbols
   let _ = indexLiveHostSymbols prog 0 symbols
   let owners = @mutableMap.new ()
   let _ = indexNativeOwners checked.packages 0 symbols owners
   let libPairs = @mutableArray.new ()
-  let _ = collectLiveLibraries graph.packages 0 owners (@mutableMap.new ()) libPairs
+  let _ = collectLiveLibraries graph.packages 0 nativeEnvDir owners (@mutableMap.new ()) libPairs
   let libs = @mutableArray.new ()
-  let _ = validateLiveLibraries (@mutableArray.toArray libPairs) 0 (@env.getOr "TKY_NATIVE_LIB_DIR" "") libs
-  let darwin = @cache.isDarwinTriple triple
-  let _ = collectLiveLinkFlags graph.packages 0 owners darwin (@mutableMap.new ()) libs
+  let _ = validateLiveLibraries (@mutableArray.toArray libPairs) 0 nativeEnvDir libs
   let _ = @cli_driver_util.appendStrings inputs.extras 0 (@array.len inputs.extras) libs
+  let artifactCount = @mutableArray.len libs
   let swift = @array.len prog.swiftForeignDecls > 0
   let kotlin = @array.len prog.kotlinForeignDecls > 0
   let go = @array.len (collectLiveGoDecls checked prog) > 0
+  let _ = checkForeignGlueCount swift kotlin go artifactCount
   let _ =
-    if (swift || kotlin || go) && @mutableArray.len libs == 0 then
-      raise (IoError { message = "missing foreign glue: run tky build --emit-bindings DIR, compile the bindings externally and set TKY_NATIVE_LIBS" })
+    if swift && @str.len nativeEnvDir > 0 then
+      let bridgeObj = @cli_driver_util.joinPath nativeEnvDir "tky_swift_bridge.o"
+      let curLibs = @mutableArray.toArray libs
+      if @cli_driver_util.isRegularLinkFree bridgeObj && not (hasArtifactNamed curLibs "tky_swift_bridge.o" 0) then
+        @mutableArray.push libs bridgeObj
+      else ()
     else ()
+  let darwin = @cache.isDarwinTriple triple
+  let seenFlags = @mutableMap.new ()
+  let _ = collectLiveLinkFlags graph.packages 0 owners darwin seenFlags libs
   let _ =
     if @array.len prog.tsForeignDecls > 0 then
       let _ = @mutableArray.push libs (requiredIbexLib ())
@@ -190,14 +234,40 @@ pub fn nativeLinkLibraries inputs graph checked prog triple appKit =
   let _ =
     if go then
       let flags = @foreign_go.platformLinkFlags (if darwin then "darwin" else "linux")
-      @cli_driver_util.appendStrings flags 0 (@array.len flags) libs
+      pushUniqueFlags flags 0 seenFlags libs
     else ()
   let _ =
     if swift then
-      let swiftDir = @env.getOr "TKY_SWIFT_LIB_DIR" ""
-      let _ = if swiftDir != "" then @mutableArray.push libs ("-L" ++ swiftDir) else ()
-      let _ = if darwin then @cli_driver_util.appendStrings ["-Wl,-rpath,/usr/lib/swift", "-framework", "Foundation"] 0 3 libs else ()
-      if appKit then @cli_driver_util.appendStrings ["-framework", "AppKit"] 0 2 libs else ()
+      let swiftDir = @str.trim (@env.getOr "TKY_SWIFT_LIB_DIR" "")
+      let _ = if @str.len swiftDir > 0 then pushUniqueFlags ["-L" ++ swiftDir] 0 seenFlags libs else ()
+      let needsAppKit = appKit || @mutableMap.has seenFlags "-framework:AppKit"
+      let _ =
+        if darwin then
+          let useNixSwift = @str.startsWith swiftDir "/nix/store/"
+          let appleSdk = @str.trim (@env.getOr "TKY_APPLE_SDK" "")
+          let appleSdkSwift = if @str.len appleSdk > 0 then @cli_driver_util.joinPath appleSdk "usr/lib/swift" else ""
+          let sdkRoot = @str.trim (@env.getOr "SDKROOT" "")
+          let sdkSwift = if @str.len sdkRoot > 0 then @cli_driver_util.joinPath sdkRoot "usr/lib/swift" else ""
+          let cltSwift = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/lib/swift"
+          let xcodeSwift = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib/swift"
+          let _ =
+            if useNixSwift then
+              if @str.len sdkSwift > 0 && @fs.exists sdkSwift then pushUniqueFlags ["-L" ++ sdkSwift] 0 seenFlags libs else ()
+            else
+              let _ =
+                if @str.len appleSdkSwift > 0 && @fs.exists appleSdkSwift then
+                  pushUniqueFlags ["-L" ++ appleSdkSwift] 0 seenFlags libs
+                else ()
+              if @fs.exists cltSwift then pushUniqueFlags ["-L" ++ cltSwift] 0 seenFlags libs
+              else if @fs.exists xcodeSwift then pushUniqueFlags ["-L" ++ xcodeSwift] 0 seenFlags libs
+              else if @str.len sdkSwift > 0 && @fs.exists sdkSwift then pushUniqueFlags ["-L" ++ sdkSwift] 0 seenFlags libs
+              else ()
+          let _ = pushUniqueFlags ["-Wl,-rpath,/usr/lib/swift", "-framework", "Foundation"] 0 seenFlags libs
+          if needsAppKit then
+            pushUniqueFlags ["-framework", "AppKit", "-framework", "Carbon", "-framework", "CoreGraphics", "-lswiftCoreGraphics"] 0 seenFlags libs
+          else ()
+        else ()
+      ()
     else ()
   let _ =
     if kotlin then

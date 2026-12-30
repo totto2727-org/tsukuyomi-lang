@@ -115,15 +115,126 @@ fn validateBridgeSources packages =
             raise (IoError { message = "invalid bridge module path" })
           else ()) () (@map.keys pkg.foreignFns)) () packages
 
-fn emitSwiftBridgeText : @mir.MirProgram -> @types.CheckedWorkspace -> String -> String -> String -> String -> Bool -> Unit ! [IoError] with { Fs, Mut }
-fn emitSwiftBridgeText mirProg checked repoRoot buildDir incDir stem enableAppKitHost =
+pub(all) record SwiftAppBindings {
+  hasSwiftForeign : Bool,
+  hasPrebuiltSwiftGlue : Bool,
+  headerPath : String,
+  glueCPath : String,
+  generatedSwiftPath : String,
+  userSwiftFiles : Array String,
+  bridgesRoot : String,
+  rtIncDir : String
+}
+
+fn matchesSwiftDeclPath : String -> String -> String -> Bool
+fn matchesSwiftDeclPath pkgDir infoPath declPath =
+  let rel = if @str.startsWith infoPath "./" then @str.sliceClamped infoPath 2 (@str.len infoPath) else infoPath
+  infoPath == declPath
+    || @cli_driver_util.joinPath pkgDir infoPath == declPath
+    || @cli_driver_util.joinPath pkgDir rel == declPath
+
+fn findSwiftDeclPkgDirInKeys : @types.CheckedPkg -> Array String -> Int -> String -> String -> Bool -> String
+fn findSwiftDeclPkgDirInKeys pkg keys i modulePath exportName matchExport =
+  if i < 0 || i >= @array.len keys then ""
+  else
+    let key = @array.at keys i
+    let hit =
+      match @map.getOpt pkg.foreignFns key with
+        | None -> false
+        | Some info ->
+          match info.abi with
+            | @syntax.AbiSwift ->
+              matchesSwiftDeclPath pkg.dir info.modulePath modulePath && (not matchExport || info.symbol == exportName)
+            | _ -> false
+    if hit then pkg.dir
+    else findSwiftDeclPkgDirInKeys pkg keys (i + 1) modulePath exportName matchExport
+
+fn findSwiftDeclPkgDir : Array @types.CheckedPkg -> Int -> String -> String -> Bool -> String
+fn findSwiftDeclPkgDir pkgs i modulePath exportName matchExport =
+  if i < 0 || i >= @array.len pkgs then ""
+  else
+    let pkg = @array.at pkgs i
+    let found = findSwiftDeclPkgDirInKeys pkg (@map.keys pkg.foreignFns) 0 modulePath exportName matchExport
+    if @str.len found > 0 then found
+    else findSwiftDeclPkgDir pkgs (i + 1) modulePath exportName matchExport
+
+fn collectResolvedSwiftUserFilesLoop :
+  Array @types.CheckedPkg -> Array @mir.MirSwiftForeignDecl -> Int -> String ->
+  MutableMap String Int -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn collectResolvedSwiftUserFilesLoop pkgs ds i fallbackDir seen out =
+  if i < 0 || i >= @array.len ds then ()
+  else
+    let d = @array.at ds i
+    let full =
+      if @str.startsWith d.modulePath "/" then
+        let exactDir = findSwiftDeclPkgDir pkgs 0 d.modulePath d.exportName true
+        let byModDir = if @str.len exactDir > 0 then exactDir else findSwiftDeclPkgDir pkgs 0 d.modulePath d.exportName false
+        if @str.len byModDir == 0 || @cli_driver_util.hasUnitNul d.modulePath 0 || @str.contains d.modulePath "/../" || @str.endsWith d.modulePath "/.." then
+          raise (IoError { message = "invalid bridge module path: " ++ d.modulePath })
+        else d.modulePath
+      else if not (@cli_driver_util.safeRelativePath d.modulePath) then
+        raise (IoError { message = "invalid bridge module path: " ++ d.modulePath })
+      else
+        let exactDir = findSwiftDeclPkgDir pkgs 0 d.modulePath d.exportName true
+        let modDir =
+          if @str.len exactDir > 0 then exactDir
+          else
+            let byMod = findSwiftDeclPkgDir pkgs 0 d.modulePath d.exportName false
+            if @str.len byMod > 0 then byMod else fallbackDir
+        @cli_driver_util.joinPath modDir d.modulePath
+    let _ =
+      if not (@cli_driver_util.isRegularLinkFree full) then
+        raise (IoError { message = "missing or non-regular Swift foreign source: " ++ full })
+      else ()
+    let _ = @cli_driver_util.pushUniqueStr seen out full
+    collectResolvedSwiftUserFilesLoop pkgs ds (i + 1) fallbackDir seen out
+
+pub fn collectResolvedSwiftUserFiles : @types.CheckedWorkspace -> @mir.MirProgram -> String -> Array String ! [IoError] with { Fs, Mut }
+pub fn collectResolvedSwiftUserFiles checked mirProg fallbackDir =
+  let seen = @mutableMap.new ()
+  let out = @mutableArray.new ()
+  let _ = collectResolvedSwiftUserFilesLoop checked.packages mirProg.swiftForeignDecls 0 fallbackDir seen out
+  @mutableArray.toArray out
+
+fn joinLinesBuf : Array String -> Int -> MutableBuffer -> Unit with { Mut }
+fn joinLinesBuf xs i buf =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = @mutableBuffer.pushStr buf (@array.at xs i ++ "\n")
+    joinLinesBuf xs (i + 1) buf
+
+fn pkgHasSwiftForeignOwner : @types.CheckedPkg -> Array @mir.MirSwiftForeignDecl -> Int -> Bool
+fn pkgHasSwiftForeignOwner pkg ds i =
+  if i < 0 || i >= @array.len ds then false
+  else
+    let d = @array.at ds i
+    if findSwiftDeclPkgDirInKeys pkg (@map.keys pkg.foreignFns) 0 d.modulePath d.exportName true != "" then true
+    else pkgHasSwiftForeignOwner pkg ds (i + 1)
+
+fn hasNonStdSwiftNativeLibs : Array @types.CheckedPkg -> Array @mir.MirSwiftForeignDecl -> Int -> Bool
+fn hasNonStdSwiftNativeLibs pkgs ds i =
+  if i < 0 || i >= @array.len pkgs then false
+  else
+    let p = @array.at pkgs i
+    let isStd = p.isStd || @str.startsWith p.path "std/"
+    let relevant = (not isStd) && (p.isMain || pkgHasSwiftForeignOwner p ds 0)
+    if relevant && @array.len p.nativeLibs > 0 then true
+    else hasNonStdSwiftNativeLibs pkgs ds (i + 1)
+
+fn emitSwiftBridgeTextResolved :
+  @mir.MirProgram -> @types.CheckedWorkspace -> String -> String -> String -> String -> Bool -> String ->
+  (String, String, String, Array String) ! [IoError] with { Fs, Mut }
+fn emitSwiftBridgeTextResolved mirProg checked repoRoot buildDir incDir stem enableAppKitHost fallbackDir =
   let swiftDir = @cli_driver_util.joinPath buildDir "swift"
   let _ = @fs.mkdirAll swiftDir
   let declsVec = @mutableArray.new ()
   let seenFiles = @mutableMap.new ()
   let _ = validateBridgeSources checked.packages
-  let filesVec = @mutableArray.new ()
-  let _ = convertSwiftDeclsLoop mirProg.swiftForeignDecls 0 (@array.len mirProg.swiftForeignDecls) declsVec seenFiles filesVec
+  let rawFilesVec = @mutableArray.new ()
+  let _ = convertSwiftDeclsLoop mirProg.swiftForeignDecls 0 (@array.len mirProg.swiftForeignDecls) declsVec seenFiles rawFilesVec
+  let resolvedFiles =
+    if @str.len fallbackDir > 0 then collectResolvedSwiftUserFiles checked mirProg fallbackDir
+    else @mutableArray.toArray rawFilesVec
   let errMeta = collectErrorMeta checked
   let cfg = @foreign_emit.SwiftBuildConfig {
     rtIncDir = incDir,
@@ -133,16 +244,64 @@ fn emitSwiftBridgeText mirProg checked repoRoot buildDir incDir stem enableAppKi
     stem = stem,
     enableAppKitHost = enableAppKitHost,
     swiftOwnsMain = false,
-    userSwiftFiles = @mutableArray.toArray filesVec,
+    userSwiftFiles = resolvedFiles,
     outputBin = ""
   }
   let sOut = @foreign_emit.emitSwiftBridge cfg (@mutableArray.toArray declsVec) errMeta
   let hdrPath = @cli_driver_util.joinPath swiftDir "tky_swift_combined.h"
   let gluePath = @cli_driver_util.joinPath swiftDir "tky_swift_glue.c"
   let genSwiftPath = @cli_driver_util.joinPath buildDir sOut.generatedSwiftRelPath
+  let srcListPath = @cli_driver_util.joinPath swiftDir "swift_sources.txt"
+  let srcBuf = @mutableBuffer.new ()
+  let _ = joinLinesBuf resolvedFiles 0 srcBuf
+  let glueText =
+    if @str.startsWith sOut.cCallerGlue "#include <stdio.h>" then sOut.cCallerGlue
+    else "#include <stdio.h>\n" ++ sOut.cCallerGlue
   let _ = @fs.writeFile hdrPath sOut.cHeaderDecls
-  let _ = @fs.writeFile gluePath sOut.cCallerGlue
-  @fs.writeFile genSwiftPath sOut.swiftWrapper
+  let _ = @fs.writeFile gluePath glueText
+  let _ = @fs.writeFile srcListPath (@mutableBuffer.toString srcBuf)
+  let _ = @fs.writeFile genSwiftPath sOut.swiftWrapper
+  (hdrPath, gluePath, genSwiftPath, resolvedFiles)
+
+fn emitSwiftBridgeText : @mir.MirProgram -> @types.CheckedWorkspace -> String -> String -> String -> String -> Bool -> Unit ! [IoError] with { Fs, Mut }
+fn emitSwiftBridgeText mirProg checked repoRoot buildDir incDir stem enableAppKitHost =
+  let _ = emitSwiftBridgeTextResolved mirProg checked repoRoot buildDir incDir stem enableAppKitHost ""
+  ()
+
+pub fn prepareSwiftBindingsForMacOsApp : String -> String -> String -> SwiftAppBindings ! [IoError] with { Fs, Env, Mut, Async }
+pub fn prepareSwiftBindingsForMacOsApp dir outDir stem =
+  let (checked, prog) = @cli_driver_frontend.compileWorkspace dir @types.ModeNormal @mir.ModeMain
+  let hasSwift = @array.len prog.swiftForeignDecls > 0
+  if not hasSwift then
+    SwiftAppBindings {
+      hasSwiftForeign = false,
+      hasPrebuiltSwiftGlue = false,
+      headerPath = "",
+      glueCPath = "",
+      generatedSwiftPath = "",
+      userSwiftFiles = [],
+      bridgesRoot = "",
+      rtIncDir = ""
+    }
+  else
+    let inc = @cli_driver_util.findRtIncDir dir
+    let repo = @cli_driver_util.findBridgesRoot dir inc
+    let effStem = if @str.len stem > 0 then stem else @cli_driver_util.moduleStem prog.moduleName
+    let _ = @fs.mkdirAll outDir
+    let (hdrPath, gluePath, genSwiftPath, userFiles) =
+      emitSwiftBridgeTextResolved prog checked repo outDir inc effStem true dir
+    let envNative = @str.trim (@env.getOr "TKY_NATIVE_LIBS" "")
+    let hasPrebuilt = @str.len envNative > 0 || hasNonStdSwiftNativeLibs checked.packages prog.swiftForeignDecls 0
+    SwiftAppBindings {
+      hasSwiftForeign = true,
+      hasPrebuiltSwiftGlue = hasPrebuilt,
+      headerPath = hdrPath,
+      glueCPath = gluePath,
+      generatedSwiftPath = genSwiftPath,
+      userSwiftFiles = userFiles,
+      bridgesRoot = repo,
+      rtIncDir = inc
+    }
 
 fn emitKotlinBridgeText : @mir.MirProgram -> @types.CheckedWorkspace -> String -> String -> String -> String -> String -> Unit ! [IoError] with { Fs, Mut }
 fn emitKotlinBridgeText mirProg checked repoRoot buildDir incDir stem targetOs =

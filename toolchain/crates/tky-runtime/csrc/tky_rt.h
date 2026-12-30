@@ -1469,6 +1469,9 @@ typedef TkyStatus (*TkyMainFn)(TkyFiberCtx* ctx, const TkyEnv* env, TkyOutcome* 
 typedef TkyCoroFrame* (*TkyMainCoroCreateFn)(void);
 int tky_runtime_run(TkyMainFn entry);
 int tky_runtime_run_coro(TkyMainCoroCreateFn entry_create);
+typedef void (*TkyMainThreadFn)(void* arg);
+int tky_rt_run_on_main_thread(TkyMainThreadFn func, void* arg);
+bool tky_rt_is_os_main_thread(void);
 
 TkyVal tky_simd_box(uint8_t elem, uint16_t lanes, const void* data, uint16_t byte_len);
 const uint8_t* tky_simd_unbox_ptr(TkyVal v, uint8_t elem, uint16_t lanes, uint16_t byte_len);

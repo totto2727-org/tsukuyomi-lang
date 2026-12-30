@@ -82,6 +82,12 @@ TkyStatus tky_swift_awaiter_wait(TkySwiftAwaiter* awaiter, TkyOutcome* out);
 void tky_swift_awaiter_cancel(TkySwiftAwaiter* awaiter);
 void tky_swift_awaiter_free(TkySwiftAwaiter* awaiter);
 
+/* ---- OS Thread-0 Main-Thread Trampoline ---- */
+
+typedef void (*TkySwiftMainThreadFn)(void* arg);
+int tky_swift_run_on_main_thread(TkySwiftMainThreadFn func, void* arg);
+bool tky_swift_is_main_thread(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -573,3 +573,64 @@ public func tkyAwaitCAsync(
         box.triggerCancel()
     }
 }
+
+// MARK: - OS Thread-0 Main-Thread Trampoline
+
+private class TkyMainThreadThunk: @unchecked Sendable {
+    func executeOnMainThread() {}
+}
+
+private final class TkyMainThreadBox<T: Sendable>: TkyMainThreadThunk, @unchecked Sendable {
+    let body: @MainActor @Sendable () throws -> T
+    var result: Result<T, Error>?
+
+    init(_ body: @escaping @MainActor @Sendable () throws -> T) {
+        self.body = body
+    }
+
+    override func executeOnMainThread() {
+        result = Result {
+            try MainActor.assumeIsolated {
+                try body()
+            }
+        }
+    }
+}
+
+private func tkyInvokeMainThreadThunk(_ rawArg: UnsafeMutableRawPointer?) {
+    guard let rawArg else { return }
+    let inner = Unmanaged<TkyMainThreadThunk>.fromOpaque(rawArg).takeUnretainedValue()
+    inner.executeOnMainThread()
+}
+
+public func tkyIsMainThread() -> Bool {
+    return Thread.isMainThread || tky_swift_is_main_thread()
+}
+
+public func tkyRunOnMainThread<T: Sendable>(
+    _ body: @escaping @MainActor @Sendable () throws -> T
+) throws -> T {
+    if tkyIsMainThread() {
+        return try MainActor.assumeIsolated {
+            try body()
+        }
+    }
+    let box = TkyMainThreadBox<T>(body)
+    let rc: Int32 = withExtendedLifetime(box) {
+        let opaque = Unmanaged<TkyMainThreadThunk>.passUnretained(box).toOpaque()
+        return tky_swift_run_on_main_thread(tkyInvokeMainThreadThunk, opaque)
+    }
+    guard rc == 0 else {
+        throw TkyTypedError(
+            tag: TkyTypedError.swiftBridgeErrorTag,
+            message: "tky_swift_run_on_main_thread unavailable or aborted (rc=\(rc))"
+        )
+    }
+    guard let result = box.result else {
+        throw TkyTypedError(
+            tag: TkyTypedError.swiftBridgeErrorTag,
+            message: "tky_swift_run_on_main_thread returned without result"
+        )
+    }
+    return try result.get()
+}

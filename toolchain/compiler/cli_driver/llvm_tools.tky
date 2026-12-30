@@ -333,12 +333,51 @@ fn validateUnwrappedLinkerTokens toks i =
     else
       raise (IoError { message = "rejected disallowed linker flag: " ++ t })
 
+fn isSafeSwiftDirBytes : String -> Int -> Int -> Bool
+fn isSafeSwiftDirBytes s i n =
+  if i >= n then n > 0
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b >= 32 && b < 127 && b != 92 then isSafeSwiftDirBytes s (i + 1) n
+    else false
+
+fn hasUnsafePathSegment : Array String -> Int -> Bool
+fn hasUnsafePathSegment parts i =
+  if i < 0 || i >= @array.len parts then false
+  else
+    let p = @array.at parts i
+    if p == ".." || p == "." then true
+    else hasUnsafePathSegment parts (i + 1)
+
+fn isAllowedSwiftLibDirFlag : String -> Bool
+fn isAllowedSwiftLibDirFlag tok =
+  if not (@str.startsWith tok "-L") || @str.len tok <= 2 then false
+  else
+    let dir = @str.sliceClamped tok 2 (@str.len tok)
+    if not (isSafeSwiftDirBytes dir 0 (@str.len dir)) || @cli_driver_util.hasUnitNul dir 0 then false
+    else if hasUnsafePathSegment (@str.split dir "/") 0 then false
+    else if dir == "/usr/lib/swift" then true
+    else
+      let okPrefix =
+        @str.startsWith dir "/nix/store/"
+          || @str.startsWith dir "/Library/Developer/"
+          || @str.startsWith dir "/Applications/Xcode"
+      let okSuffix =
+        @str.endsWith dir "/lib/swift/macosx"
+          || @str.endsWith dir "/lib/swift/linux"
+          || @str.endsWith dir "/usr/lib/swift"
+      okPrefix && okSuffix
+
 pub fn validateLinkerArgs : Array String -> Int -> Unit ! [IoError]
 pub fn validateLinkerArgs xs i =
   if i < 0 || i >= @array.len xs then ()
   else
     let a = @array.at xs i
     if a == "-lpthread" then
+      validateLinkerArgs xs (i + 1)
+    else if a == "-Wl,-rpath,/usr/lib/swift" then
+      validateLinkerArgs xs (i + 1)
+    else if isAllowedSwiftLibDirFlag a then
       validateLinkerArgs xs (i + 1)
     else if @str.startsWith a "-Wl," then
       let parts = @str.split (@str.sliceClamped a 4 (@str.len a)) ","
@@ -392,6 +431,13 @@ fn appendUnwrappedWlFlags xs i out =
   else
     let a = @array.at xs i
     if a == "-lpthread" then
+      appendUnwrappedWlFlags xs (i + 1) out
+    else if a == "-Wl,-rpath,/usr/lib/swift" then
+      let _ = @mutableArray.push out "-rpath"
+      let _ = @mutableArray.push out "/usr/lib/swift"
+      appendUnwrappedWlFlags xs (i + 1) out
+    else if isAllowedSwiftLibDirFlag a then
+      let _ = @mutableArray.push out a
       appendUnwrappedWlFlags xs (i + 1) out
     else if @str.startsWith a "-Wl," then
       let parts = @str.split (@str.sliceClamped a 4 (@str.len a)) ","
@@ -1139,3 +1185,48 @@ pub fn expandLinkLibsForNonLto :
   LlvmDirectToolchain -> String -> String -> Bool -> String -> Array String -> Array String ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut, Async }
 pub fn expandLinkLibsForNonLto dt globalV1 normTriple isWasm optLevel libs =
   expandLinkLibsForNonLtoWithSanitizer dt globalV1 normTriple isWasm optLevel libs SanitizeNone
+
+test "swift linker allowlist accepts trusted Swift paths and rejects traversal or chained rpath" =
+  let okArgs = [
+    "-Wl,-rpath,/usr/lib/swift",
+    "-L/nix/store/abc-swift-6.4.0/lib/swift/macosx",
+    "-L/nix/store/abc-swift-6.4.0/lib/swift/linux",
+    "-L/nix/store/abc-apple-sdk/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib/swift",
+    "-L/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/lib/swift",
+    "-L/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib/swift",
+    "-L/usr/lib/swift"
+  ]
+  let okRes =
+    (
+      let _ = validateLinkerArgs okArgs 0
+      true
+    ) |> catch | IoError { message = _ } -> false
+  let _ = @test.assertTrue okRes
+  let unwrapped = @mutableArray.new ()
+  let _ = appendUnwrappedWlFlags okArgs 0 unwrapped
+  let unwrappedArr = @mutableArray.toArray unwrapped
+  let _ = @test.assertEq unwrappedArr [
+    "-rpath",
+    "/usr/lib/swift",
+    "-L/nix/store/abc-swift-6.4.0/lib/swift/macosx",
+    "-L/nix/store/abc-swift-6.4.0/lib/swift/linux",
+    "-L/nix/store/abc-apple-sdk/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib/swift",
+    "-L/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/lib/swift",
+    "-L/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib/swift",
+    "-L/usr/lib/swift"
+  ]
+  let rejectFlag = \args ->
+    (
+      let _ = validateLinkerArgs args 0
+      false
+    ) |> catch | IoError { message = _ } -> true
+  let _ = @test.assertTrue (rejectFlag ["-Wl,-rpath,/evil"])
+  let _ = @test.assertTrue (rejectFlag ["-Wl,-rpath,/usr/lib/swift,-rpath,/evil"])
+  let _ = @test.assertTrue (rejectFlag ["-Wl,-rpath,/usr/lib/swift,--plugin"])
+  let _ = @test.assertTrue (rejectFlag ["-Wl,-L/nix/store/abc/lib/swift/macosx"])
+  let _ = @test.assertTrue (rejectFlag ["-L/tmp/evil/lib/swift/macosx"])
+  let _ = @test.assertTrue (rejectFlag ["-L/nix/store/abc/lib"])
+  let _ = @test.assertTrue (rejectFlag ["-L/nix/store/abc/../../tmp/lib/swift/macosx"])
+  let _ = @test.assertTrue (rejectFlag ["-L/Library/Developer/./SDKs/usr/lib/swift"])
+  let _ = @test.assertTrue (rejectFlag ["-L/nix/store/abc/lib/swift/macosx\n-L/evil"])
+  @test.assertTrue (rejectFlag ["-L/nix/store/abc\\def/lib/swift/macosx"])

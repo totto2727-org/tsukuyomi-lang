@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 public func transformSlabWithAudit(
     _ slab: TkySwiftSlab,
@@ -30,7 +33,7 @@ public func transformSlabWithAudit(
             message: "expected 4 elements, got \(slab.count)"
         )
     }
-    let magic = Array(slab.rawBytes[24..<28])
+    let magic = slab.withUnsafeRawBytes { Array($0[24..<28]) }
     guard magic == Array("IBSL".utf8) else {
         throw TkyTypedError(
             tag: TkyTypedError.swiftBridgeErrorTag,
@@ -75,4 +78,21 @@ public func failOnNegative(
         )
     }
     return x * 2
+}
+
+public func zzProbeMainThreadOnOsThread0(
+    isCancelled: () -> Bool
+) async throws -> Int64 {
+    if isCancelled() {
+        throw CancellationError()
+    }
+    return try tkyRunOnMainThread {
+        let isMain = Thread.isMainThread ? Int64(1) : Int64(0)
+        #if canImport(Darwin)
+        let np = pthread_main_np() == 1 ? Int64(1) : Int64(0)
+        return (isMain == 1 && np == 1) ? 1 : 0
+        #else
+        return isMain
+        #endif
+    }
 }
