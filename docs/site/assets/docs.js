@@ -105,14 +105,25 @@
           var panel = tabPanels[j];
           if (panel.id === panelId) {
             panel.removeAttribute("hidden");
+            panel.setAttribute("tabindex", "0");
           } else {
             panel.setAttribute("hidden", "until-found");
+            panel.removeAttribute("tabindex");
           }
         }
         if (shouldFocus) {
           targetTab.focus();
         }
       };
+
+      var initialTab = tabButtons[0];
+      for (var ii = 0; ii < tabButtons.length; ii += 1) {
+        if (tabButtons[ii].getAttribute("aria-selected") === "true") {
+          initialTab = tabButtons[ii];
+          break;
+        }
+      }
+      activateTab(initialTab, false);
 
       for (var ti = 0; ti < tabButtons.length; ti += 1) {
         (function (idx, btn) {
