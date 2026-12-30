@@ -58,6 +58,11 @@ if [[ ${1:-} == bootstrap-tkyx ]]; then
   "$TKY_BIN" build cmd/tkyx -o _build/dev/tools/tkyx
   cp _build/dev/tools/tkyx "$stage_dir/tkyx"
   mv -f "$stage_dir/tkyx" _build/bin/tkyx
+  if [[ ! -x _build/bin/fsl-testgen-target-tky ]]; then
+    "$TKY_BIN" build cmd/fsl_testgen_target_tky -o _build/dev/tools/fsl-testgen-target-tky
+    cp _build/dev/tools/fsl-testgen-target-tky "$stage_dir/fsl-testgen-target-tky"
+    mv -f "$stage_dir/fsl-testgen-target-tky" _build/bin/fsl-testgen-target-tky
+  fi
   exit 0
 fi
 "$initial" build cmd/tkyx -o "$stage_dir/bin/tkyx"

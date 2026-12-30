@@ -1,12 +1,6 @@
 name: CI
 
 on:
-  workflow_dispatch:
-    inputs:
-      e2e:
-        description: Run the release test matrix with live E2E cases
-        type: boolean
-        default: false
   pull_request:
   push:
     branches:
@@ -22,34 +16,206 @@ permissions:
 
 jobs:
   plan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
+      run_build: ${{ steps.select.outputs.run_build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: totto2727-org/monorepo/.github/actions/setup-nix@861558b6b4e6d636e67ad5c8827c7bf5f6fd3afe # main
-        with:
-          prepare-dev-shell: 'false'
       - id: select
         env:
-          E2E: ${{ inputs.e2e }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: |
+          set -euo pipefail
           case "$GITHUB_EVENT_NAME" in
             pull_request) mode=affected ;;
             push|merge_group) mode=integration ;;
-            workflow_dispatch)
-              mode=integration
-              if [[ $E2E = true ]]; then mode=release; fi ;;
             *) exit 2 ;;
           esac
-          matrix=$(bash scripts/dev.sh plan --mode "$mode" --base "$BASE" --matrix)
+
+          add_unique() {
+            local -n arr_ref="$1"
+            local item="$2"
+            local existing
+            for existing in "${arr_ref[@]+"${arr_ref[@]}"}"; do
+              if [[ "$existing" == "$item" ]]; then
+                return 0
+              fi
+            done
+            arr_ref+=("$item")
+          }
+
+          has_gate() {
+            local -n arr_ref="$1"
+            local needle="$2"
+            local existing
+            for existing in "${arr_ref[@]+"${arr_ref[@]}"}"; do
+              if [[ "$existing" == "$needle" ]]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          classify_path() {
+            local path="$1"
+            path_gates=()
+            path_native=true
+            case "$path" in
+              *.nix|examples/advanced_demo/rust_helper/*)
+                path_gates=(ci)
+                path_native=true
+                ;;
+              docs/site/*.mjs|docs/site/*.css)
+                path_gates=(check-js test-compat)
+                path_native=false
+                ;;
+              docs/site/*|toolchain/cmd/docs_site/*|docs/compatibility/gen_compatibility_docs.tkyx)
+                path_gates=(ci)
+                path_native=true
+                ;;
+              docs/COMPATIBILITY.md|docs/compatibility/*)
+                path_gates=(check-js test-compat)
+                path_native=false
+                ;;
+              .ael/*)
+                path_gates=(check-ael check-js)
+                path_native=false
+                ;;
+              .security-audit/*|docs/*.md|.agents/*.md)
+                path_gates=(check-js)
+                path_native=false
+                ;;
+              *.md)
+                if [[ "$path" != */* ]]; then
+                  path_gates=(check-js)
+                  path_native=false
+                else
+                  path_gates=(ci)
+                  path_native=true
+                fi
+                ;;
+              projects/vscode/*)
+                path_gates=(check-js test-tky)
+                path_native=true
+                ;;
+              toolchain/compiler/*.tky|toolchain/compiler/*.tkyx|toolchain/compiler/*.fsl|toolchain/compiler/*.pkg|toolchain/compiler/*.mod|\
+              toolchain/std/*.tky|toolchain/std/*.tkyx|toolchain/std/*.fsl|toolchain/std/*.pkg|toolchain/std/*.mod|\
+              toolchain/cmd/*.tky|toolchain/cmd/*.tkyx|toolchain/cmd/*.fsl|toolchain/cmd/*.pkg|toolchain/cmd/*.mod|\
+              toolchain/tests/*.tky|toolchain/tests/*.tkyx|toolchain/tests/*.fsl|toolchain/tests/*.pkg|toolchain/tests/*.mod|\
+              examples/*.tky|examples/*.tkyx|examples/*.fsl|examples/*.pkg|examples/*.mod|\
+              projects/cli/*.tky|projects/cli/*.tkyx|projects/cli/*.fsl|projects/cli/*.pkg|projects/cli/*.mod)
+                path_gates=(ci-tky)
+                case "$path" in
+                  toolchain/compiler/syntax/*.tky|toolchain/compiler/syntax/*.fsl|\
+                  toolchain/compiler/types/*.tky|toolchain/compiler/types/*.fsl|\
+                  toolchain/compiler/diag/*.tky|toolchain/compiler/diag/*.fsl|\
+                  toolchain/compiler/fmt/*.tky|toolchain/compiler/fmt/*.fsl|\
+                  toolchain/compiler/explain/*.tky|toolchain/compiler/explain/*.fsl|\
+                  toolchain/compiler/check_lint/*.tky|toolchain/compiler/check_lint/*.fsl)
+                    path_native=false
+                    ;;
+                  *)
+                    path_native=true
+                    ;;
+                esac
+                ;;
+              *)
+                path_gates=(ci)
+                path_native=true
+                ;;
+            esac
+          }
+
+          format_build_targets() {
+            local -n gates_ref="$1"
+            if has_gate gates_ref ci; then
+              printf '%s' "ci"
+            elif has_gate gates_ref ci-tky; then
+              printf '%s' "ci-tky"
+            else
+              local out=""
+              if has_gate gates_ref test-compat; then
+                out="test-compat"
+              fi
+              if has_gate gates_ref test-tky; then
+                out="${out:+$out }test-tky"
+              fi
+              printf '%s' "$out"
+            fi
+          }
+
+          paths=()
+          if [[ -n "$BASE" && "$BASE" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            while IFS= read -r -d '' p; do
+              paths+=("$p")
+            done < <(git diff --no-renames --no-ext-diff --name-only -z --end-of-options "$BASE" --)
+          fi
+
+          linux_gates=()
+          mac_gates=()
+          if [[ "${#paths[@]}" -eq 0 ]]; then
+            linux_gates=(ci)
+            mac_gates=(ci)
+          else
+            for p in "${paths[@]}"; do
+              classify_path "$p"
+              for g in "${path_gates[@]}"; do
+                add_unique linux_gates "$g"
+                if [[ "$path_native" == true ]]; then
+                  add_unique mac_gates "$g"
+                fi
+              done
+            done
+            if [[ "$mode" == integration ]]; then
+              if has_gate linux_gates ci || has_gate linux_gates ci-tky || has_gate linux_gates test-tky; then
+                add_unique linux_gates ci
+              fi
+            fi
+          fi
+
+          linux_targets="$(format_build_targets linux_gates)"
+          mac_targets="$(format_build_targets mac_gates)"
+          matrix="$(jq -cn --arg lt "$linux_targets" --arg mt "$mac_targets" '
+            {
+              include: (
+                (if $lt != "" then [{os: "ubuntu-latest", targets: $lt}] else [] end)
+                + (if $mt != "" then [{os: "macos-latest", targets: $mt}] else [] end)
+              )
+            }
+          ')"
+          if [[ -n "$linux_targets" || -n "$mac_targets" ]]; then
+            run_build=true
+          else
+            run_build=false
+          fi
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "run_build=$run_build" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode changed=${#paths[@]} run_build=$run_build matrix=$matrix"
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # TODO: Wire nix-cache-ci.totto2727.dev cache inputs here once the monorepo setup-nix PR and item 351 land.
+      - uses: totto2727-org/monorepo/.github/actions/setup-nix@861558b6b4e6d636e67ad5c8827c7bf5f6fd3afe # main
+        with:
+          prepare-dev-shell: 'false'
+      - name: Run JS format, lint, Node tests, and AEL checks
+        run: |
+          nix develop --no-update-lock-file .#tools --command bash -euo pipefail -c '
+            oxfmt --check
+            oxlint --deny-warnings
+            node --test docs/site/site_target.test.mjs toolchain/std/vscode/launch_policy.test.mjs
+            AEL_NO_DAEMON=1 ael check
+          '
 
   build:
-    needs: plan
+    needs: [plan, lint]
+    if: needs.plan.outputs.run_build == 'true'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -60,22 +226,55 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      # TODO: Wire nix-cache-ci.totto2727.dev cache inputs here once the monorepo setup-nix PR and item 351 land.
       - uses: totto2727-org/monorepo/.github/actions/setup-nix@861558b6b4e6d636e67ad5c8827c7bf5f6fd3afe # main
         with:
           prepare-dev-shell: 'false'
+      - name: Cache Cargo registry and bridge build artifacts
+        if: matrix.targets == 'ci'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            toolchain/_build/cargo-target/
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('flake.lock', 'nix/bridges.nix') }}-${{ hashFiles('toolchain/crates/**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('flake.lock', 'nix/bridges.nix') }}-
       - name: Run workspace checks and tests with Nix dependencies
         env:
           TARGETS: ${{ matrix.targets }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/toolchain/_build/cargo-target
+          CARGO_INCREMENTAL: '0'
         run: |
-          read -ra targets <<< "$TARGETS"
-          bash scripts/dev.sh verify "${targets[@]}"
+          read -ra raw_targets <<< "$TARGETS"
+          expanded=()
+          for t in "${raw_targets[@]}"; do
+            case "$t" in
+              ci) expanded+=(check-rust check-tky check-prove test-compat test-rust test-tky) ;;
+              ci-tky) expanded+=(test-compat check-prove test-tky) ;;
+              *) expanded+=("$t") ;;
+            esac
+          done
+          nix develop --no-update-lock-file .#default --command bash scripts/dev.sh verify "${expanded[@]}"
 
   check:
-    needs: [plan, build]
+    needs: [plan, lint, build]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
-      - run: test "$PLAN" = success && test "$BUILD" = success
+      - run: |
+          if [[ "$PLAN" != success || "$LINT" != success ]]; then
+            exit 1
+          fi
+          if [[ "$RUN_BUILD" == true ]]; then
+            test "$BUILD" = success
+          else
+            test "$BUILD" = skipped
+          fi
         env:
           PLAN: ${{ needs.plan.result }}
+          LINT: ${{ needs.lint.result }}
           BUILD: ${{ needs.build.result }}
+          RUN_BUILD: ${{ needs.plan.outputs.run_build }}
