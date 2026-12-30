@@ -1,0 +1,220 @@
+-- Sound bottom-up fixpoint pass that strips MSafepoint (and clears needsCtx
+-- in cross-unit mode) for provably non-recursive, loop-free pure leaf functions.
+
+fn lsDummyFastMeta : String -> @mir.MirFnFastMeta
+fn lsDummyFastMeta sym =
+  @mir.MirFnFastMeta {
+    fallible = true, needsCtx = true, symbol = sym, paramTys = [], retTy = @mir.MvVal,
+    localTys = [], invariantObjParams = [], borrowedParam = []
+  }
+
+fn lsStmtsCtxFree :
+  String -> Array @mir.MirStmt -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> Bool -> Bool with { Mut }
+fn lsStmtsCtxFree selfSym stmts i fastFns definedSyms ctxFreeSet excluded allowUpstreamFast =
+  if i < 0 || i >= @array.len stmts then true
+  else
+    let ok =
+      match @array.at stmts i with
+        | @mir.MCallDirect _ sym _ envVar ->
+          if @str.len envVar > 0 || sym == selfSym || @mutableMap.has excluded sym then false
+          else if @mutableMap.has ctxFreeSet sym then true
+          else if allowUpstreamFast && not (@mutableMap.has definedSyms sym) && @mutableMap.has fastFns sym then
+            let cfm = @mutableMap.getOr fastFns sym (lsDummyFastMeta sym)
+            (not cfm.needsCtx) && (not cfm.fallible)
+          else false
+        | @mir.MCallBuiltin _ name _ envVar ->
+          @str.len envVar == 0 && (not (@mir_facts.builtinNeedsCtx name)) && (not (@mir_facts.isCallBuiltin name))
+        | @mir.MCallBuiltinUnchecked _ name _ envVar ->
+          @str.len envVar == 0 && (not (@mir_facts.builtinNeedsCtx name)) && (not (@mir_facts.isCallBuiltin name))
+        | @mir.MCallClosure _ _ _ _ -> false
+        | @mir.MCapGetOp _ _ _ _ -> false
+        | @mir.MCallForeign _ _ _ _ -> false
+        | @mir.MCallForeignTs _ _ _ _ _ -> false
+        | @mir.MCallForeignSwift _ _ _ _ _ -> false
+        | @mir.MCallForeignKotlin _ _ _ _ _ -> false
+        | @mir.MCallForeignWasm _ _ _ _ -> false
+        | @mir.MRaise _ -> false
+        | @mir.MCatch _ _ _ _ _ -> false
+        | @mir.MWithLayerEnv _ _ _ _ -> false
+        | @mir.MStripMinedLoop _ _ _ _ _ _ -> false
+        | @mir.MIf _ tb eb _ _ _ ->
+          lsStmtsCtxFree selfSym tb 0 fastFns definedSyms ctxFreeSet excluded allowUpstreamFast &&
+            lsStmtsCtxFree selfSym eb 0 fastFns definedSyms ctxFreeSet excluded allowUpstreamFast
+        | @mir.MMatch _ arms _ ->
+          lsArmsCtxFree selfSym arms 0 fastFns definedSyms ctxFreeSet excluded allowUpstreamFast
+        | _ -> true
+    if ok then lsStmtsCtxFree selfSym stmts (i + 1) fastFns definedSyms ctxFreeSet excluded allowUpstreamFast
+    else false
+
+fn lsArmsCtxFree :
+  String -> Array @mir.MirMatchArm -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> Bool -> Bool with { Mut }
+fn lsArmsCtxFree selfSym arms i fastFns definedSyms ctxFreeSet excluded allowUpstreamFast =
+  if i < 0 || i >= @array.len arms then true
+  else
+    let body = (@array.at arms i).body
+    if lsStmtsCtxFree selfSym body 0 fastFns definedSyms ctxFreeSet excluded allowUpstreamFast then
+      lsArmsCtxFree selfSym arms (i + 1) fastFns definedSyms ctxFreeSet excluded allowUpstreamFast
+    else false
+
+fn lsIndexDefined : Array @mir.MirFn -> Int -> MutableMap String Int -> Unit with { Mut }
+fn lsIndexDefined fns i out =
+  if i < 0 || i >= @array.len fns then ()
+  else
+    let _ = @mutableMap.set out (@array.at fns i).symbol 1
+    lsIndexDefined fns (i + 1) out
+
+fn lsMarkRound :
+  Array @mir.MirFn -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int -> Bool -> Bool -> Bool with { Mut }
+fn lsMarkRound fns i fastFns definedSyms ctxFreeSet excluded allowUpstreamFast changed =
+  if i < 0 || i >= @array.len fns then changed
+  else
+    let f = @array.at fns i
+    let sym = f.symbol
+    let c1 =
+      if @mutableMap.has ctxFreeSet sym || @mutableMap.has excluded sym ||
+        @str.startsWith sym "tky_test_" || not (@mutableMap.has fastFns sym)
+      then changed
+      else
+        let fm = @mutableMap.getOr fastFns sym (lsDummyFastMeta sym)
+        if fm.fallible then changed
+        else if lsStmtsCtxFree sym f.body 0 fastFns definedSyms ctxFreeSet excluded allowUpstreamFast then
+          let _ = @mutableMap.set ctxFreeSet sym 1
+          true
+        else changed
+    lsMarkRound fns (i + 1) fastFns definedSyms ctxFreeSet excluded allowUpstreamFast c1
+
+fn lsMarkFixpoint :
+  Array @mir.MirFn -> MutableMap String @mir.MirFnFastMeta ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  Bool -> Int -> Unit with { Mut }
+fn lsMarkFixpoint fns fastFns definedSyms ctxFreeSet excluded allowUpstreamFast fuel =
+  if fuel <= 0 then ()
+  else if lsMarkRound fns 0 fastFns definedSyms ctxFreeSet excluded allowUpstreamFast false then
+    lsMarkFixpoint fns fastFns definedSyms ctxFreeSet excluded allowUpstreamFast (fuel - 1)
+  else ()
+
+fn lsStripStmts : Array @mir.MirStmt -> Int -> MutableArray @mir.MirStmt -> Ref -> Unit with { Mut }
+fn lsStripStmts stmts i out stripped =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let s = @array.at stmts i
+    let _ =
+      match s with
+        | @mir.MSafepoint -> @ref.set stripped 1
+        | @mir.MIf c tb eb d tv ev ->
+          let tbOut = @mutableArray.new ()
+          let ebOut = @mutableArray.new ()
+          let _ = lsStripStmts tb 0 tbOut stripped
+          let _ = lsStripStmts eb 0 ebOut stripped
+          @mutableArray.push out (@mir.MIf c (@mutableArray.toArray tbOut) (@mutableArray.toArray ebOut) d tv ev)
+        | @mir.MMatch scr arms d ->
+          let newArms = lsStripArms arms 0 (@mutableArray.new ()) stripped
+          @mutableArray.push out (@mir.MMatch scr newArms d)
+        | _ -> @mutableArray.push out s
+    lsStripStmts stmts (i + 1) out stripped
+
+fn lsStripArms : Array @mir.MirMatchArm -> Int -> MutableArray @mir.MirMatchArm -> Ref -> Array @mir.MirMatchArm with { Mut }
+fn lsStripArms arms i out stripped =
+  if i < 0 || i >= @array.len arms then @mutableArray.toArray out
+  else
+    let a = @array.at arms i
+    let bOut = @mutableArray.new ()
+    let _ = lsStripStmts a.body 0 bOut stripped
+    let _ = @mutableArray.push out (@mir.MirMatchArm {
+      cond = a.cond, binds = a.binds, body = @mutableArray.toArray bOut, resultVal = a.resultVal
+    })
+    lsStripArms arms (i + 1) out stripped
+
+fn lsRewriteFns :
+  Array @mir.MirFn -> Int -> MutableMap String Int ->
+  MutableMap String @mir.MirFnFastMeta -> Bool ->
+  MutableArray @mir.MirFn -> Ref -> Unit with { Mut }
+fn lsRewriteFns fns i ctxFreeSet fastFns updateFastMeta out anyChanged =
+  if i < 0 || i >= @array.len fns then ()
+  else
+    let f = @array.at fns i
+    let nextFn =
+      if not (@mutableMap.has ctxFreeSet f.symbol) then f
+      else
+        let stripped = @ref.new 0
+        let bOut = @mutableArray.new ()
+        let _ = lsStripStmts f.body 0 bOut stripped
+        let _ =
+          if updateFastMeta && @mutableMap.has fastFns f.symbol then
+            let fm = @mutableMap.getOr fastFns f.symbol (lsDummyFastMeta f.symbol)
+            if fm.needsCtx then
+              let _ = @ref.set anyChanged 1
+              @mutableMap.set fastFns f.symbol (@mir.MirFnFastMeta {
+                fallible = fm.fallible,
+                needsCtx = false,
+                symbol = fm.symbol,
+                paramTys = fm.paramTys,
+                retTy = fm.retTy,
+                localTys = fm.localTys,
+                invariantObjParams = fm.invariantObjParams,
+                borrowedParam = fm.borrowedParam
+              })
+            else ()
+          else ()
+        if @ref.get stripped != 0 then
+          let _ = @ref.set anyChanged 1
+          @mir.MirFn {
+            symbol = f.symbol,
+            paramCount = f.paramCount,
+            localsCount = f.localsCount,
+            body = @mutableArray.toArray bOut,
+            retLocal = f.retLocal,
+            simdLocalTys = f.simdLocalTys
+          }
+        else f
+    let _ = @mutableArray.push out nextFn
+    lsRewriteFns fns (i + 1) ctxFreeSet fastFns updateFastMeta out anyChanged
+
+pub fn elideLeafSafepointsProg : @mir.MirProgram -> MutableMap String @mir.MirFnFastMeta -> @mir.MirProgram with { Mut }
+pub fn elideLeafSafepointsProg prog fastFns =
+  let excluded = @mutableMap.new ()
+  let _ = if @str.len prog.entryFn > 0 then @mutableMap.set excluded prog.entryFn 1 else ()
+  let defined = @mutableMap.new ()
+  let _ = lsIndexDefined prog.functions 0 defined
+  let ctxFree = @mutableMap.new ()
+  let _ = lsMarkFixpoint prog.functions fastFns defined ctxFree excluded true 16
+  if @mutableMap.len ctxFree == 0 then prog
+  else
+    let out = @mutableArray.new ()
+    let changed = @ref.new 0
+    let _ = lsRewriteFns prog.functions 0 ctxFree fastFns false out changed
+    @mir.MirProgram {
+      moduleName = prog.moduleName,
+      functions = @mutableArray.toArray out,
+      closures = prog.closures,
+      foreignDecls = prog.foreignDecls,
+      tsForeignDecls = prog.tsForeignDecls,
+      swiftForeignDecls = prog.swiftForeignDecls,
+      kotlinForeignDecls = prog.kotlinForeignDecls,
+      wasmForeignDecls = prog.wasmForeignDecls,
+      exports = prog.exports,
+      cSources = prog.cSources,
+      nativeLibs = prog.nativeLibs,
+      entryFn = prog.entryFn
+    }
+
+pub fn elideLeafSafepointsCrossUnits :
+  Array @mir.MirFn -> MutableMap String @mir.MirFnFastMeta ->
+  MutableMap String Int -> (Array @mir.MirFn, Bool) with { Mut }
+pub fn elideLeafSafepointsCrossUnits allFns fastFns excluded =
+  let defined = @mutableMap.new ()
+  let _ = lsIndexDefined allFns 0 defined
+  let ctxFree = @mutableMap.new ()
+  let _ = lsMarkFixpoint allFns fastFns defined ctxFree excluded false 16
+  if @mutableMap.len ctxFree == 0 then (allFns, false)
+  else
+    let out = @mutableArray.new ()
+    let changed = @ref.new 0
+    let _ = lsRewriteFns allFns 0 ctxFree fastFns true out changed
+    (@mutableArray.toArray out, @ref.get changed != 0)

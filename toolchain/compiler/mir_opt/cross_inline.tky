@@ -1,0 +1,781 @@
+-- General post-Perceus cross-unit & intra-unit pure leaf and small POD record
+-- MIR inliner (zero std/ or HOF special-cases). Performs direct parameter and
+-- return-local substitution so MNumCast round-trip folding sees direct chains.
+
+record CiCand {
+  fnDef : @mir.MirFn,
+  meta : @mir.MirFnFastMeta,
+  paramAlias : Array Int,
+  directRetIdx : Int
+}
+
+fn ciDummyFastMeta : String -> @mir.MirFnFastMeta
+fn ciDummyFastMeta sym =
+  @mir.MirFnFastMeta {
+    fallible = true, needsCtx = true, symbol = sym, paramTys = [], retTy = @mir.MvVal,
+    localTys = [], invariantObjParams = [], borrowedParam = []
+  }
+
+fn ciDummyFn : Unit -> @mir.MirFn
+fn ciDummyFn () =
+  @mir.MirFn { symbol = "", paramCount = 0, localsCount = 0, body = [], retLocal = 0, simdLocalTys = [] }
+
+fn ciDummyCand : Unit -> CiCand
+fn ciDummyCand () =
+  CiCand { fnDef = ciDummyFn (), meta = ciDummyFastMeta "", paramAlias = [], directRetIdx = -1 }
+
+fn ciIsNonRcValTy : @mir.MirValTy -> Bool
+fn ciIsNonRcValTy vt =
+  match vt with
+    | @mir.MvInt -> true
+    | @mir.MvBool -> true
+    | @mir.MvUnit -> true
+    | @mir.MvI8 -> true
+    | @mir.MvI16 -> true
+    | @mir.MvI32 -> true
+    | @mir.MvU8 -> true
+    | @mir.MvU16 -> true
+    | @mir.MvU32 -> true
+    | @mir.MvU64 -> true
+    | @mir.MvF32 -> true
+    | @mir.MvF64 -> true
+    | @mir.MvSimd _ -> true
+    | @mir.MvFlatLayout key -> @mir_facts.isFlatLayoutPodKey key
+    | _ -> false
+
+fn ciIsPodFlatTy : @mir.MirValTy -> Bool
+fn ciIsPodFlatTy vt =
+  match vt with
+    | @mir.MvFlatLayout key -> @mir_facts.isFlatLayoutPodKey key
+    | _ -> false
+
+fn ciIsObjTy : @mir.MirValTy -> Bool
+fn ciIsObjTy vt =
+  match vt with
+    | @mir.MvObj -> true
+    | _ -> false
+
+fn ciValTyEq : @mir.MirValTy -> @mir.MirValTy -> Bool
+fn ciValTyEq a b =
+  match (a, b) with
+    | (@mir.MvFlatLayout ka, @mir.MvFlatLayout kb) -> ka == kb
+    | (@mir.MvFlatLayout _, _) -> false
+    | (_, @mir.MvFlatLayout _) -> false
+    | (@mir.MvFlatBox _ _, _) -> false
+    | (_, @mir.MvFlatBox _ _) -> false
+    | _ -> @mir.mirValTyToCode a == @mir.mirValTyToCode b
+
+fn ciIsFlatArrLeafBuiltin : String -> Bool
+fn ciIsFlatArrLeafBuiltin name =
+  let (fop, _) = @mir_facts.splitFlatArrayBuiltin name
+  let base = if @str.len fop > 0 then fop else name
+  base == "array.getOr" || base == "array.unsafeGet" ||
+    base == "mutableArray.getOr" || base == "mutableArray.unsafeGet" ||
+    base == "mutableArray.setVoid" || base == "mutableArray.unsafeSet"
+
+fn ciIsAllowedBuiltin : String -> Bool
+fn ciIsAllowedBuiltin name =
+  (@mir_facts.isPureTotalBuiltin name && not (@mir_facts.builtinNeedsCtx name) && not (@mir_facts.isCowBuiltin name)) ||
+    ciIsFlatArrLeafBuiltin name
+
+fn ciBumpDef : MutableArray Int -> Int -> Unit with { Mut }
+fn ciBumpDef defs id =
+  if id >= 0 && id < @mutableArray.len defs then
+    @mutableArray.setAt defs id (@mutableArray.at defs id + 1)
+  else ()
+
+fn ciCollectDefsStmts : Array @mir.MirStmt -> Int -> MutableArray Int -> Unit with { Mut }
+fn ciCollectDefsStmts stmts i defs =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let _ =
+      match @array.at stmts i with
+        | @mir.MAssignCopy d _ -> ciBumpDef defs d
+        | @mir.MConstInt d _ -> ciBumpDef defs d
+        | @mir.MConstNum d _ _ -> ciBumpDef defs d
+        | @mir.MNumUnary d _ _ _ -> ciBumpDef defs d
+        | @mir.MNumBinary d _ _ _ _ -> ciBumpDef defs d
+        | @mir.MNumCast d _ _ _ -> ciBumpDef defs d
+        | @mir.MConstBool d _ -> ciBumpDef defs d
+        | @mir.MConstStr d _ -> ciBumpDef defs d
+        | @mir.MConstUnit d -> ciBumpDef defs d
+        | @mir.MUnary d _ _ -> ciBumpDef defs d
+        | @mir.MBinary d _ _ _ -> ciBumpDef defs d
+        | @mir.MBinarySafe d _ _ _ -> ciBumpDef defs d
+        | @mir.MMakeBox d _ _ _ -> ciBumpDef defs d
+        | @mir.MBoxGet d _ _ -> ciBumpDef defs d
+        | @mir.MBoxTag d _ -> ciBumpDef defs d
+        | @mir.MMakeArray d _ _ -> ciBumpDef defs d
+        | @mir.MMakeClosure d _ _ -> ciBumpDef defs d
+        | @mir.MCallDirect d _ _ _ -> ciBumpDef defs d
+        | @mir.MCallClosure d _ _ _ -> ciBumpDef defs d
+        | @mir.MCallBuiltin d _ _ _ -> ciBumpDef defs d
+        | @mir.MCallBuiltinUnchecked d _ _ _ -> ciBumpDef defs d
+        | @mir.MSimdSplat d _ _ -> ciBumpDef defs d
+        | @mir.MSimdZero d _ -> ciBumpDef defs d
+        | @mir.MSimdFromLanes d _ _ -> ciBumpDef defs d
+        | @mir.MSimdFromArray d _ _ -> ciBumpDef defs d
+        | @mir.MSimdToArray d _ _ -> ciBumpDef defs d
+        | @mir.MSimdUnary d _ _ _ -> ciBumpDef defs d
+        | @mir.MSimdBinary d _ _ _ _ -> ciBumpDef defs d
+        | @mir.MSimdFma d _ _ _ _ -> ciBumpDef defs d
+        | @mir.MSimdShift d _ _ _ _ -> ciBumpDef defs d
+        | @mir.MSimdBitselect d _ _ _ _ -> ciBumpDef defs d
+        | @mir.MSimdCmp d _ _ _ _ -> ciBumpDef defs d
+        | @mir.MSimdTest d _ _ _ -> ciBumpDef defs d
+        | @mir.MSimdShuffle d _ _ _ _ -> ciBumpDef defs d
+        | @mir.MSimdLoad d _ _ _ _ _ -> ciBumpDef defs d
+        | @mir.MSimdExtractLane d _ _ _ -> ciBumpDef defs d
+        | @mir.MSimdExtractLaneDyn d _ _ _ -> ciBumpDef defs d
+        | @mir.MSimdInsertLane d _ _ _ _ -> ciBumpDef defs d
+        | @mir.MSimdInsertLaneDyn d _ _ _ _ -> ciBumpDef defs d
+        | @mir.MSimdReduce d _ _ _ _ -> ciBumpDef defs d
+        | @mir.MSimdConvert d _ _ _ _ _ -> ciBumpDef defs d
+        | @mir.MSimdBox d _ _ -> ciBumpDef defs d
+        | @mir.MSimdUnbox d _ _ -> ciBumpDef defs d
+        | @mir.MIf _ tb eb d _ _ ->
+          let _ = ciBumpDef defs d
+          let _ = ciCollectDefsStmts tb 0 defs
+          ciCollectDefsStmts eb 0 defs
+        | @mir.MMatch _ arms d ->
+          let _ = ciBumpDef defs d
+          ciCollectDefsArms arms 0 defs
+        | _ -> ()
+    ciCollectDefsStmts stmts (i + 1) defs
+
+fn ciCollectDefsArms : Array @mir.MirMatchArm -> Int -> MutableArray Int -> Unit with { Mut }
+fn ciCollectDefsArms arms i defs =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let _ = ciCollectDefsStmts (@array.at arms i).body 0 defs
+    ciCollectDefsArms arms (i + 1) defs
+
+fn ciCollectTopParamAliases : Array @mir.MirStmt -> Int -> Int -> MutableArray Int -> MutableArray Int -> Unit with { Mut }
+fn ciCollectTopParamAliases stmts i paramCount defs aliases =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let _ =
+      match @array.at stmts i with
+        | @mir.MAssignCopy d (@mir.PParam p) ->
+          if d >= 0 && d < @mutableArray.len defs && d < @mutableArray.len aliases then
+            if @mutableArray.at defs d == 1 && p >= 0 && p < paramCount then
+              @mutableArray.setAt aliases d p
+            else ()
+          else ()
+        | _ -> ()
+    ciCollectTopParamAliases stmts (i + 1) paramCount defs aliases
+
+fn ciLocalNonRcOrAlias : Int -> Array @mir.MirValTy -> MutableArray Int -> Bool with { Mut }
+fn ciLocalNonRcOrAlias id ltys aliases =
+  if id < 0 || id >= @array.len ltys then false
+  else
+    ciIsNonRcValTy (@array.at ltys id) ||
+      (id < @mutableArray.len aliases && @mutableArray.at aliases id >= 0)
+
+fn ciAllNonRc : Array Int -> Int -> Array @mir.MirValTy -> Bool
+fn ciAllNonRc xs i ltys =
+  if i < 0 || i >= @array.len xs then true
+  else
+    let id = @array.at xs i
+    if id >= 0 && id < @array.len ltys && ciIsNonRcValTy (@array.at ltys id) then
+      ciAllNonRc xs (i + 1) ltys
+    else false
+
+fn ciAllNonRcOrAlias : Array Int -> Int -> Array @mir.MirValTy -> MutableArray Int -> Bool with { Mut }
+fn ciAllNonRcOrAlias xs i ltys aliases =
+  if i < 0 || i >= @array.len xs then true
+  else if ciLocalNonRcOrAlias (@array.at xs i) ltys aliases then
+    ciAllNonRcOrAlias xs (i + 1) ltys aliases
+  else false
+
+fn ciCheckLocalsOk : Int -> Int -> Array @mir.MirValTy -> Array Int -> MutableArray Int -> Bool with { Mut }
+fn ciCheckLocalsOk j n ltys borrowed aliases =
+  if j < 0 || j >= n || j >= @array.len ltys then j >= n
+  else
+    let vt = @array.at ltys j
+    let aliasOk =
+      if j < @mutableArray.len aliases then
+        let p = @mutableArray.at aliases j
+        p >= 0 && @array.getOr borrowed j (-1) == p
+      else false
+    let ok = ciIsNonRcValTy vt || (ciIsObjTy vt && aliasOk)
+    if ok then ciCheckLocalsOk (j + 1) n ltys borrowed aliases
+    else false
+
+fn ciBuiltinArgsOk : String -> Array Int -> Array @mir.MirValTy -> MutableArray Int -> Bool with { Mut }
+fn ciBuiltinArgsOk name args ltys aliases =
+  if ciIsFlatArrLeafBuiltin name then
+    if @array.len args < 2 then false
+    else
+      let a0 = @array.at args 0
+      a0 >= 0 && a0 < @mutableArray.len aliases && @mutableArray.at aliases a0 >= 0 &&
+        ciAllNonRcOrAlias args 1 ltys aliases
+  else
+    ciAllNonRcOrAlias args 0 ltys aliases
+
+fn ciCountCostStmts : Array @mir.MirStmt -> Int -> Int -> Array @mir.MirValTy -> MutableArray Int -> Int with { Mut }
+fn ciCountCostStmts stmts i acc ltys aliases =
+  if acc > 40 || i < 0 || i >= @array.len stmts then acc
+  else
+    let c = ciCountCostStmt (@array.at stmts i) acc ltys aliases
+    ciCountCostStmts stmts (i + 1) c ltys aliases
+
+fn ciCountCostArms : Array @mir.MirMatchArm -> Int -> Int -> Array @mir.MirValTy -> MutableArray Int -> Int with { Mut }
+fn ciCountCostArms arms i acc ltys aliases =
+  if acc > 40 || i < 0 || i >= @array.len arms then acc
+  else
+    let arm = @array.at arms i
+    let condOk =
+      match arm.cond with
+        | @mir.CondAlways -> true
+        | @mir.CondIntEq _ -> true
+        | @mir.CondBoolEq _ -> true
+        | _ -> false
+    if not condOk || @array.len arm.binds > 0 then 999
+    else
+      let c = ciCountCostStmts arm.body 0 (acc + 1) ltys aliases
+      ciCountCostArms arms (i + 1) c ltys aliases
+
+fn ciCountCostStmt : @mir.MirStmt -> Int -> Array @mir.MirValTy -> MutableArray Int -> Int with { Mut }
+fn ciCountCostStmt stmt acc ltys aliases =
+  match stmt with
+    | @mir.MSafepoint -> acc
+    | @mir.MRelease id -> if ciLocalNonRcOrAlias id ltys aliases then acc else 999
+    | @mir.MAssignCopy _ (@mir.PCapture _) -> 999
+    | @mir.MAssignCopy _ _ -> acc + 1
+    | @mir.MConstInt _ _ -> acc + 1
+    | @mir.MConstNum _ _ _ -> acc + 1
+    | @mir.MNumUnary _ _ _ _ -> acc + 1
+    | @mir.MNumBinary _ _ _ _ _ -> acc + 1
+    | @mir.MNumCast _ _ _ _ -> acc + 1
+    | @mir.MConstBool _ _ -> acc + 1
+    | @mir.MConstUnit _ -> acc + 1
+    | @mir.MUnary _ _ _ -> acc + 1
+    | @mir.MBinary _ _ _ _ -> acc + 1
+    | @mir.MBinarySafe _ _ _ _ -> acc + 1
+    | @mir.MBoxTag _ s ->
+      if s >= 0 && s < @array.len ltys && ciIsNonRcValTy (@array.at ltys s) then acc + 1 else 999
+    | @mir.MBoxGet d s _ ->
+      if d >= 0 && d < @array.len ltys && s >= 0 && s < @array.len ltys &&
+        ciIsPodFlatTy (@array.at ltys s) && ciIsNonRcValTy (@array.at ltys d)
+      then acc + 1
+      else 999
+    | @mir.MMakeBox d kind _ fs ->
+      if (kind == 2 || kind == 4) && @array.len fs <= 8 &&
+        d >= 0 && d < @array.len ltys && ciIsPodFlatTy (@array.at ltys d) &&
+        ciAllNonRc fs 0 ltys
+      then acc + 1
+      else 999
+    | @mir.MCallBuiltin d name args envVar ->
+      if @str.len envVar == 0 && d >= 0 && d < @array.len ltys &&
+        ciIsNonRcValTy (@array.at ltys d) && ciIsAllowedBuiltin name &&
+        ciBuiltinArgsOk name args ltys aliases
+      then acc + 1
+      else 999
+    | @mir.MCallBuiltinUnchecked d name args envVar ->
+      if @str.len envVar == 0 && d >= 0 && d < @array.len ltys &&
+        ciIsNonRcValTy (@array.at ltys d) && ciIsAllowedBuiltin name &&
+        ciBuiltinArgsOk name args ltys aliases
+      then acc + 1
+      else 999
+    | @mir.MSimdSplat _ _ _ -> acc + 1
+    | @mir.MSimdZero _ _ -> acc + 1
+    | @mir.MSimdFromLanes _ _ ls -> acc + @array.len ls
+    | @mir.MSimdUnary _ _ _ _ -> acc + 1
+    | @mir.MSimdBinary _ _ _ _ _ -> acc + 1
+    | @mir.MSimdFma _ _ _ _ _ -> acc + 1
+    | @mir.MSimdShift _ _ _ _ _ -> acc + 1
+    | @mir.MSimdBitselect _ _ _ _ _ -> acc + 1
+    | @mir.MSimdCmp _ _ _ _ _ -> acc + 1
+    | @mir.MSimdTest _ _ _ _ -> acc + 1
+    | @mir.MSimdShuffle _ _ _ _ _ -> acc + 1
+    | @mir.MSimdExtractLane _ _ _ _ -> acc + 1
+    | @mir.MSimdInsertLane _ _ _ _ _ -> acc + 1
+    | @mir.MSimdReduce _ _ _ _ _ -> acc + 1
+    | @mir.MSimdConvert _ _ _ _ _ _ -> acc + 1
+    | @mir.MIf _ tb eb _ _ _ ->
+      let c1 = ciCountCostStmts tb 0 (acc + 1) ltys aliases
+      ciCountCostStmts eb 0 c1 ltys aliases
+    | @mir.MMatch _ arms _ -> ciCountCostArms arms 0 (acc + 1) ltys aliases
+    | _ -> 999
+
+fn ciLastEffectfulIdx : Array @mir.MirStmt -> Int -> Int
+fn ciLastEffectfulIdx stmts i =
+  if i < 0 || i >= @array.len stmts then -1
+  else
+    match @array.at stmts i with
+      | @mir.MSafepoint -> ciLastEffectfulIdx stmts (i - 1)
+      | @mir.MRelease _ -> ciLastEffectfulIdx stmts (i - 1)
+      | _ -> i
+
+fn ciStmtDefDst : @mir.MirStmt -> Int
+fn ciStmtDefDst stmt =
+  match stmt with
+    | @mir.MAssignCopy d _ -> d
+    | @mir.MConstInt d _ -> d
+    | @mir.MConstNum d _ _ -> d
+    | @mir.MNumUnary d _ _ _ -> d
+    | @mir.MNumBinary d _ _ _ _ -> d
+    | @mir.MNumCast d _ _ _ -> d
+    | @mir.MConstBool d _ -> d
+    | @mir.MConstUnit d -> d
+    | @mir.MUnary d _ _ -> d
+    | @mir.MBinary d _ _ _ -> d
+    | @mir.MBinarySafe d _ _ _ -> d
+    | @mir.MMakeBox d _ _ _ -> d
+    | @mir.MBoxGet d _ _ -> d
+    | @mir.MBoxTag d _ -> d
+    | @mir.MCallBuiltin d _ _ _ -> d
+    | @mir.MCallBuiltinUnchecked d _ _ _ -> d
+    | @mir.MSimdSplat d _ _ -> d
+    | @mir.MSimdZero d _ -> d
+    | @mir.MSimdFromLanes d _ _ -> d
+    | @mir.MSimdUnary d _ _ _ -> d
+    | @mir.MSimdBinary d _ _ _ _ -> d
+    | @mir.MSimdFma d _ _ _ _ -> d
+    | @mir.MSimdShift d _ _ _ _ -> d
+    | @mir.MSimdBitselect d _ _ _ _ -> d
+    | @mir.MSimdCmp d _ _ _ _ -> d
+    | @mir.MSimdTest d _ _ _ -> d
+    | @mir.MSimdShuffle d _ _ _ _ -> d
+    | @mir.MSimdExtractLane d _ _ _ -> d
+    | @mir.MSimdInsertLane d _ _ _ _ -> d
+    | @mir.MSimdReduce d _ _ _ _ -> d
+    | @mir.MSimdConvert d _ _ _ _ _ -> d
+    | @mir.MIf _ _ _ d _ _ -> d
+    | @mir.MMatch _ _ d -> d
+    | _ -> -1
+
+fn ciListContains : Array Int -> Int -> Int -> Bool
+fn ciListContains xs i target =
+  if i < 0 || i >= @array.len xs then false
+  else if @array.at xs i == target then true
+  else ciListContains xs (i + 1) target
+
+fn ciStmtsReadLocal : Array @mir.MirStmt -> Int -> Int -> Int -> Bool
+fn ciStmtsReadLocal stmts i limit target =
+  if i < 0 || i >= limit || i >= @array.len stmts then false
+  else if ciStmtReadsLocal (@array.at stmts i) target then true
+  else ciStmtsReadLocal stmts (i + 1) limit target
+
+fn ciArmsReadLocal : Array @mir.MirMatchArm -> Int -> Int -> Bool
+fn ciArmsReadLocal arms i target =
+  if i < 0 || i >= @array.len arms then false
+  else
+    let arm = @array.at arms i
+    if arm.resultVal == target || ciStmtsReadLocal arm.body 0 (@array.len arm.body) target then true
+    else ciArmsReadLocal arms (i + 1) target
+
+fn ciStmtReadsLocal : @mir.MirStmt -> Int -> Bool
+fn ciStmtReadsLocal stmt target =
+  match stmt with
+    | @mir.MAssignCopy _ (@mir.PLocal id) -> id == target
+    | @mir.MNumUnary _ _ _ a -> a == target
+    | @mir.MNumBinary _ _ _ a b -> a == target || b == target
+    | @mir.MNumCast _ _ _ a -> a == target
+    | @mir.MUnary _ _ a -> a == target
+    | @mir.MBinary _ _ a b -> a == target || b == target
+    | @mir.MBinarySafe _ _ a b -> a == target || b == target
+    | @mir.MBoxTag _ s -> s == target
+    | @mir.MBoxGet _ s _ -> s == target
+    | @mir.MMakeBox _ _ _ fs -> ciListContains fs 0 target
+    | @mir.MCallBuiltin _ _ args _ -> ciListContains args 0 target
+    | @mir.MCallBuiltinUnchecked _ _ args _ -> ciListContains args 0 target
+    | @mir.MSimdSplat _ _ s -> s == target
+    | @mir.MSimdFromLanes _ _ ls -> ciListContains ls 0 target
+    | @mir.MSimdUnary _ _ _ a -> a == target
+    | @mir.MSimdBinary _ _ _ a b -> a == target || b == target
+    | @mir.MSimdFma _ _ a b c -> a == target || b == target || c == target
+    | @mir.MSimdShift _ _ _ a b -> a == target || b == target
+    | @mir.MSimdBitselect _ _ m t f -> m == target || t == target || f == target
+    | @mir.MSimdCmp _ _ _ a b -> a == target || b == target
+    | @mir.MSimdTest _ _ _ a -> a == target
+    | @mir.MSimdShuffle _ _ a b idx -> a == target || b == target || idx == target
+    | @mir.MSimdExtractLane _ _ v _ -> v == target
+    | @mir.MSimdInsertLane _ _ v _ x -> v == target || x == target
+    | @mir.MSimdReduce _ _ _ l r -> l == target || r == target
+    | @mir.MSimdConvert _ _ _ _ l r -> l == target || r == target
+    | @mir.MIf c tb eb _ tv ev ->
+      c == target || tv == target || ev == target ||
+        ciStmtsReadLocal tb 0 (@array.len tb) target ||
+        ciStmtsReadLocal eb 0 (@array.len eb) target
+    | @mir.MMatch s arms _ -> s == target || ciArmsReadLocal arms 0 target
+    | _ -> false
+
+fn ciTryBuildCand : @mir.MirFn -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> Option CiCand with { Mut }
+fn ciTryBuildCand f fastFns excluded =
+  if @mutableMap.has excluded f.symbol || @mir_facts.isOwnedArg0FnSym f.symbol ||
+    not (@mutableMap.has fastFns f.symbol) || f.localsCount < 0
+  then None
+  else
+    let fm = @mutableMap.getOr fastFns f.symbol (ciDummyFastMeta f.symbol)
+    if fm.fallible || not (ciIsNonRcValTy fm.retTy) || @array.len fm.localTys < f.localsCount ||
+      @array.len fm.paramTys != f.paramCount
+    then None
+    else
+      let defs = @mir_facts.initFilledIntArray f.localsCount 0 (@mutableArray.new ())
+      let _ = ciCollectDefsStmts f.body 0 defs
+      let aliases = @mir_facts.initFilledIntArray f.localsCount (-1) (@mutableArray.new ())
+      let _ = ciCollectTopParamAliases f.body 0 f.paramCount defs aliases
+      if not (ciCheckLocalsOk 0 f.localsCount fm.localTys fm.borrowedParam aliases) then None
+      else
+        let cost = ciCountCostStmts f.body 0 0 fm.localTys aliases
+        if cost <= 0 || cost > 40 then None
+        else
+          let lastIdx = ciLastEffectfulIdx f.body (@array.len f.body - 1)
+          let directRetIdx =
+            if lastIdx >= 0 && lastIdx < @array.len f.body &&
+              f.retLocal >= 0 && f.retLocal < @mutableArray.len defs && f.retLocal < @mutableArray.len aliases
+            then
+              if @mutableArray.at defs f.retLocal == 1 && @mutableArray.at aliases f.retLocal < 0 &&
+                ciStmtDefDst (@array.at f.body lastIdx) == f.retLocal &&
+                not (ciStmtsReadLocal f.body 0 lastIdx f.retLocal) &&
+                not (ciStmtReadsLocal (@array.at f.body lastIdx) f.retLocal)
+              then lastIdx
+              else -1
+            else -1
+          Some (CiCand {
+            fnDef = f,
+            meta = fm,
+            paramAlias = @mutableArray.toArray aliases,
+            directRetIdx = directRetIdx
+          })
+
+fn ciCollectCandsFromFns : Array @mir.MirFn -> Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String CiCand -> Unit with { Mut }
+fn ciCollectCandsFromFns fns i fastFns excluded out =
+  if i < 0 || i >= @array.len fns then ()
+  else
+    let f = @array.at fns i
+    let _ =
+      match ciTryBuildCand f fastFns excluded with
+        | Some c -> @mutableMap.set out f.symbol c
+        | None -> ()
+    ciCollectCandsFromFns fns (i + 1) fastFns excluded out
+
+fn ciCollectCandsFromUnits : Array @mir.PkgMirUnit -> Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String CiCand -> Unit with { Mut }
+fn ciCollectCandsFromUnits units i fastFns excluded out =
+  if i < 0 || i >= @array.len units then ()
+  else
+    let u = @array.at units i
+    let _ = ciCollectCandsFromFns u.functions 0 fastFns excluded out
+    ciCollectCandsFromUnits units (i + 1) fastFns excluded out
+
+fn ciMapLoc : Array Int -> Int -> Int
+fn ciMapLoc locMap id =
+  if id >= 0 && id < @array.len locMap then @array.at locMap id else id
+
+fn ciMapOptLoc : Array Int -> Int -> Int
+fn ciMapOptLoc locMap id =
+  if id >= 0 then ciMapLoc locMap id else (-1)
+
+fn ciMapList : Array Int -> Array Int -> Int -> MutableArray Int -> Array Int with { Mut }
+fn ciMapList locMap xs i out =
+  if i < 0 || i >= @array.len xs then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (ciMapLoc locMap (@array.at xs i))
+    ciMapList locMap xs (i + 1) out
+
+fn ciRemapStmts : Array @mir.MirStmt -> Int -> Array Int -> Array Int -> Array Int -> Bool -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn ciRemapStmts stmts i locMap paramAlias args isTop out =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let _ = ciRemapStmt (@array.at stmts i) locMap paramAlias args isTop out
+    ciRemapStmts stmts (i + 1) locMap paramAlias args isTop out
+
+fn ciRemapArms : Array @mir.MirMatchArm -> Int -> Array Int -> Array Int -> Array Int -> MutableArray @mir.MirMatchArm -> Array @mir.MirMatchArm with { Mut }
+fn ciRemapArms arms i locMap paramAlias args out =
+  if i < 0 || i >= @array.len arms then @mutableArray.toArray out
+  else
+    let arm = @array.at arms i
+    let bOut = @mutableArray.new ()
+    let _ = ciRemapStmts arm.body 0 locMap paramAlias args false bOut
+    let _ = @mutableArray.push out (@mir.MirMatchArm {
+      cond = arm.cond,
+      binds = [],
+      body = @mutableArray.toArray bOut,
+      resultVal = ciMapLoc locMap arm.resultVal
+    })
+    ciRemapArms arms (i + 1) locMap paramAlias args out
+
+fn ciRemapStmt : @mir.MirStmt -> Array Int -> Array Int -> Array Int -> Bool -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn ciRemapStmt stmt locMap paramAlias args isTop out =
+  match stmt with
+    | @mir.MSafepoint -> ()
+    | @mir.MRelease _ -> ()
+    | @mir.MAssignCopy d (@mir.PParam p) ->
+      if isTop && d >= 0 && d < @array.len paramAlias && @array.at paramAlias d == p then ()
+      else if p >= 0 && p < @array.len args then
+        @mutableArray.push out (@mir.MAssignCopy (ciMapLoc locMap d) (@mir.PLocal (@array.at args p)))
+      else ()
+    | @mir.MAssignCopy d (@mir.PLocal src) ->
+      @mutableArray.push out (@mir.MAssignCopy (ciMapLoc locMap d) (@mir.PLocal (ciMapLoc locMap src)))
+    | @mir.MConstInt d v -> @mutableArray.push out (@mir.MConstInt (ciMapLoc locMap d) v)
+    | @mir.MConstNum d nt v -> @mutableArray.push out (@mir.MConstNum (ciMapLoc locMap d) nt v)
+    | @mir.MNumUnary d nt op a -> @mutableArray.push out (@mir.MNumUnary (ciMapLoc locMap d) nt op (ciMapLoc locMap a))
+    | @mir.MNumBinary d nt op a b -> @mutableArray.push out (@mir.MNumBinary (ciMapLoc locMap d) nt op (ciMapLoc locMap a) (ciMapLoc locMap b))
+    | @mir.MNumCast d s nt a -> @mutableArray.push out (@mir.MNumCast (ciMapLoc locMap d) s nt (ciMapLoc locMap a))
+    | @mir.MConstBool d v -> @mutableArray.push out (@mir.MConstBool (ciMapLoc locMap d) v)
+    | @mir.MConstUnit d -> @mutableArray.push out (@mir.MConstUnit (ciMapLoc locMap d))
+    | @mir.MUnary d op a -> @mutableArray.push out (@mir.MUnary (ciMapLoc locMap d) op (ciMapLoc locMap a))
+    | @mir.MBinary d op a b -> @mutableArray.push out (@mir.MBinary (ciMapLoc locMap d) op (ciMapLoc locMap a) (ciMapLoc locMap b))
+    | @mir.MBinarySafe d op a b -> @mutableArray.push out (@mir.MBinarySafe (ciMapLoc locMap d) op (ciMapLoc locMap a) (ciMapLoc locMap b))
+    | @mir.MBoxTag d s -> @mutableArray.push out (@mir.MBoxTag (ciMapLoc locMap d) (ciMapLoc locMap s))
+    | @mir.MBoxGet d s idx -> @mutableArray.push out (@mir.MBoxGet (ciMapLoc locMap d) (ciMapLoc locMap s) idx)
+    | @mir.MMakeBox d k t fs -> @mutableArray.push out (@mir.MMakeBox (ciMapLoc locMap d) k t (ciMapList locMap fs 0 (@mutableArray.new ())))
+    | @mir.MCallBuiltin d name args env -> @mutableArray.push out (@mir.MCallBuiltin (ciMapLoc locMap d) name (ciMapList locMap args 0 (@mutableArray.new ())) env)
+    | @mir.MCallBuiltinUnchecked d name args env -> @mutableArray.push out (@mir.MCallBuiltinUnchecked (ciMapLoc locMap d) name (ciMapList locMap args 0 (@mutableArray.new ())) env)
+    | @mir.MSimdSplat d ty s -> @mutableArray.push out (@mir.MSimdSplat (ciMapLoc locMap d) ty (ciMapLoc locMap s))
+    | @mir.MSimdZero d ty -> @mutableArray.push out (@mir.MSimdZero (ciMapLoc locMap d) ty)
+    | @mir.MSimdFromLanes d ty ls -> @mutableArray.push out (@mir.MSimdFromLanes (ciMapLoc locMap d) ty (ciMapList locMap ls 0 (@mutableArray.new ())))
+    | @mir.MSimdUnary d ty op a -> @mutableArray.push out (@mir.MSimdUnary (ciMapLoc locMap d) ty op (ciMapLoc locMap a))
+    | @mir.MSimdBinary d ty op a b -> @mutableArray.push out (@mir.MSimdBinary (ciMapLoc locMap d) ty op (ciMapLoc locMap a) (ciMapLoc locMap b))
+    | @mir.MSimdFma d ty a b c -> @mutableArray.push out (@mir.MSimdFma (ciMapLoc locMap d) ty (ciMapLoc locMap a) (ciMapLoc locMap b) (ciMapLoc locMap c))
+    | @mir.MSimdShift d ty op a sh -> @mutableArray.push out (@mir.MSimdShift (ciMapLoc locMap d) ty op (ciMapLoc locMap a) (ciMapLoc locMap sh))
+    | @mir.MSimdBitselect d ty m t f -> @mutableArray.push out (@mir.MSimdBitselect (ciMapLoc locMap d) ty (ciMapLoc locMap m) (ciMapLoc locMap t) (ciMapLoc locMap f))
+    | @mir.MSimdCmp d ty op a b -> @mutableArray.push out (@mir.MSimdCmp (ciMapLoc locMap d) ty op (ciMapLoc locMap a) (ciMapLoc locMap b))
+    | @mir.MSimdTest d ty op a -> @mutableArray.push out (@mir.MSimdTest (ciMapLoc locMap d) ty op (ciMapLoc locMap a))
+    | @mir.MSimdShuffle d ty a b idx -> @mutableArray.push out (@mir.MSimdShuffle (ciMapLoc locMap d) ty (ciMapLoc locMap a) (ciMapLoc locMap b) (ciMapLoc locMap idx))
+    | @mir.MSimdExtractLane d ty v lane -> @mutableArray.push out (@mir.MSimdExtractLane (ciMapLoc locMap d) ty (ciMapLoc locMap v) lane)
+    | @mir.MSimdExtractLaneDyn _ _ _ _ -> ()
+    | @mir.MSimdInsertLane d ty v lane x -> @mutableArray.push out (@mir.MSimdInsertLane (ciMapLoc locMap d) ty (ciMapLoc locMap v) lane (ciMapLoc locMap x))
+    | @mir.MSimdReduce d ty op l r -> @mutableArray.push out (@mir.MSimdReduce (ciMapLoc locMap d) ty op (ciMapLoc locMap l) (ciMapOptLoc locMap r))
+    | @mir.MSimdConvert d sTy dTy op l r -> @mutableArray.push out (@mir.MSimdConvert (ciMapLoc locMap d) sTy dTy op (ciMapLoc locMap l) (ciMapOptLoc locMap r))
+    | @mir.MIf c tb eb d tv ev ->
+      let tbOut = @mutableArray.new ()
+      let ebOut = @mutableArray.new ()
+      let _ = ciRemapStmts tb 0 locMap paramAlias args false tbOut
+      let _ = ciRemapStmts eb 0 locMap paramAlias args false ebOut
+      @mutableArray.push out (@mir.MIf (ciMapLoc locMap c) (@mutableArray.toArray tbOut) (@mutableArray.toArray ebOut) (ciMapLoc locMap d) (ciMapLoc locMap tv) (ciMapLoc locMap ev))
+    | @mir.MMatch s arms d ->
+      let newArms = ciRemapArms arms 0 locMap paramAlias args (@mutableArray.new ())
+      @mutableArray.push out (@mir.MMatch (ciMapLoc locMap s) newArms (ciMapLoc locMap d))
+    | _ -> ()
+
+fn ciRemapSimdPairs : Array (Int, a) -> Int -> Array Int -> MutableArray (Int, a) -> Unit with { Mut }
+fn ciRemapSimdPairs pairs i locMap out =
+  if i < 0 || i >= @array.len pairs then ()
+  else
+    let (id, ty) = @array.at pairs i
+    let mapped = ciMapLoc locMap id
+    let _ = if mapped >= 0 then @mutableArray.push out (mapped, ty) else ()
+    ciRemapSimdPairs pairs (i + 1) locMap out
+
+fn ciArgTysMatch : Array Int -> Array @mir.MirValTy -> Array @mir.MirValTy -> Int -> Bool
+fn ciArgTysMatch args callerLtys calleePtys i =
+  if i < 0 then false
+  else if i >= @array.len args then true
+  else
+    let aid = @array.at args i
+    if aid >= 0 && aid < @array.len callerLtys && i < @array.len calleePtys &&
+      ciValTyEq (@array.at callerLtys aid) (@array.at calleePtys i)
+    then ciArgTysMatch args callerLtys calleePtys (i + 1)
+    else false
+
+fn ciBuildLocMap :
+  Int -> Int -> Array Int -> Array Int -> Int -> Array @mir.MirValTy ->
+  Ref -> MutableArray @mir.MirValTy -> MutableArray Int -> MutableArray Int -> Unit with { Mut }
+fn ciBuildLocMap j n paramAlias args directRetDst calleeLtys nextLocal callerLtysOut callerBpOut out =
+  if j < 0 || j >= n then ()
+  else
+    let p = @array.getOr paramAlias j (-1)
+    let mapped =
+      if p >= 0 && p < @array.len args then @array.at args p
+      else if j == directRetDst then (-1)
+      else
+        let id = @ref.get nextLocal
+        let _ = @ref.set nextLocal (id + 1)
+        let _ = if j < @array.len calleeLtys then @mutableArray.push callerLtysOut (@array.at calleeLtys j) else ()
+        let _ = @mutableArray.push callerBpOut (-1)
+        id
+    let _ = @mutableArray.push out mapped
+    ciBuildLocMap (j + 1) n paramAlias args directRetDst calleeLtys nextLocal callerLtysOut callerBpOut out
+
+fn ciSetDirectRetSlot : MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn ciSetDirectRetSlot locMap retLocal dst =
+  if retLocal >= 0 && retLocal < @mutableArray.len locMap then
+    @mutableArray.setAt locMap retLocal dst
+  else ()
+
+fn ciPadMetaArrays : Int -> MutableArray @mir.MirValTy -> MutableArray Int -> Unit with { Mut }
+fn ciPadMetaArrays target ltys bp =
+  if @mutableArray.len ltys < target then
+    let _ = @mutableArray.push ltys @mir.MvVal
+    ciPadMetaArrays target ltys bp
+  else if @mutableArray.len bp < target then
+    let _ = @mutableArray.push bp (-1)
+    ciPadMetaArrays target ltys bp
+  else ()
+
+fn ciRewriteCallStmts :
+  MutableMap String CiCand -> String -> Array @mir.MirStmt -> Int ->
+  Ref -> MutableArray @mir.MirValTy -> MutableArray Int ->
+  MutableArray (Array Int, @mir.MirFn) -> Ref -> MutableArray @mir.MirStmt -> Unit with { Mut }
+fn ciRewriteCallStmts cands selfSym stmts i nextLocal callerLtys callerBp simdLog changed out =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let stmt = @array.at stmts i
+    let _ =
+      match stmt with
+        | @mir.MCallDirect dst sym args envVar ->
+          if @str.len envVar == 0 && sym != selfSym && @mutableMap.has cands sym then
+            let cand = @mutableMap.getOr cands sym (ciDummyCand ())
+            let callee = cand.fnDef
+            let cfm = cand.meta
+            let curLtys = @mutableArray.toArray callerLtys
+            if @array.len args == callee.paramCount &&
+              dst >= 0 && dst < @array.len curLtys &&
+              ciValTyEq (@array.at curLtys dst) cfm.retTy &&
+              ciArgTysMatch args curLtys cfm.paramTys 0
+            then
+              let useDirectRet = cand.directRetIdx >= 0 && not (ciListContains args 0 dst)
+              let directRetLocal = if useDirectRet then callee.retLocal else (-1)
+              let locBuf = @mutableArray.new ()
+              let _ = ciBuildLocMap 0 callee.localsCount cand.paramAlias args directRetLocal cfm.localTys nextLocal callerLtys callerBp locBuf
+              let _ = if useDirectRet then ciSetDirectRetSlot locBuf callee.retLocal dst else ()
+              let locMap = @mutableArray.toArray locBuf
+              let _ = if @array.len callee.simdLocalTys > 0 then @mutableArray.push simdLog (locMap, callee) else ()
+              let _ = ciRemapStmts callee.body 0 locMap cand.paramAlias args true out
+              let _ =
+                if not useDirectRet then
+                  let retMapped = ciMapLoc locMap callee.retLocal
+                  if retMapped != dst then
+                    @mutableArray.push out (@mir.MAssignCopy dst (@mir.PLocal retMapped))
+                  else ()
+                else ()
+              let _ = @ref.set changed 1
+              ()
+            else @mutableArray.push out stmt
+          else @mutableArray.push out stmt
+        | @mir.MIf cond tb eb dst tv ev ->
+          let tbOut = @mutableArray.new ()
+          let ebOut = @mutableArray.new ()
+          let _ = ciRewriteCallStmts cands selfSym tb 0 nextLocal callerLtys callerBp simdLog changed tbOut
+          let _ = ciRewriteCallStmts cands selfSym eb 0 nextLocal callerLtys callerBp simdLog changed ebOut
+          @mutableArray.push out (@mir.MIf cond (@mutableArray.toArray tbOut) (@mutableArray.toArray ebOut) dst tv ev)
+        | @mir.MMatch scrut arms dst ->
+          let newArms = ciRewriteMatchArms cands selfSym arms 0 nextLocal callerLtys callerBp simdLog changed (@mutableArray.new ())
+          @mutableArray.push out (@mir.MMatch scrut newArms dst)
+        | @mir.MCatch tb tv errLoc arms dst ->
+          let tbOut = @mutableArray.new ()
+          let _ = ciRewriteCallStmts cands selfSym tb 0 nextLocal callerLtys callerBp simdLog changed tbOut
+          let newArms = ciRewriteCatchArms cands selfSym arms 0 nextLocal callerLtys callerBp simdLog changed (@mutableArray.new ())
+          @mutableArray.push out (@mir.MCatch (@mutableArray.toArray tbOut) tv errLoc newArms dst)
+        | @mir.MWithLayerEnv ev bv lv body ->
+          let bOut = @mutableArray.new ()
+          let _ = ciRewriteCallStmts cands selfSym body 0 nextLocal callerLtys callerBp simdLog changed bOut
+          @mutableArray.push out (@mir.MWithLayerEnv ev bv lv (@mutableArray.toArray bOut))
+        | @mir.MStripMinedLoop idxL loL hiL stepL accL body ->
+          let bOut = @mutableArray.new ()
+          let _ = ciRewriteCallStmts cands selfSym body 0 nextLocal callerLtys callerBp simdLog changed bOut
+          @mutableArray.push out (@mir.MStripMinedLoop idxL loL hiL stepL accL (@mutableArray.toArray bOut))
+        | _ -> @mutableArray.push out stmt
+    ciRewriteCallStmts cands selfSym stmts (i + 1) nextLocal callerLtys callerBp simdLog changed out
+
+fn ciRewriteMatchArms :
+  MutableMap String CiCand -> String -> Array @mir.MirMatchArm -> Int ->
+  Ref -> MutableArray @mir.MirValTy -> MutableArray Int ->
+  MutableArray (Array Int, @mir.MirFn) -> Ref -> MutableArray @mir.MirMatchArm -> Array @mir.MirMatchArm with { Mut }
+fn ciRewriteMatchArms cands selfSym arms i nextLocal callerLtys callerBp simdLog changed out =
+  if i < 0 || i >= @array.len arms then @mutableArray.toArray out
+  else
+    let arm = @array.at arms i
+    let bOut = @mutableArray.new ()
+    let _ = ciRewriteCallStmts cands selfSym arm.body 0 nextLocal callerLtys callerBp simdLog changed bOut
+    let _ = @mutableArray.push out (@mir.MirMatchArm {
+      cond = arm.cond, binds = arm.binds, body = @mutableArray.toArray bOut, resultVal = arm.resultVal
+    })
+    ciRewriteMatchArms cands selfSym arms (i + 1) nextLocal callerLtys callerBp simdLog changed out
+
+fn ciRewriteCatchArms :
+  MutableMap String CiCand -> String -> Array @mir.MirCatchArm -> Int ->
+  Ref -> MutableArray @mir.MirValTy -> MutableArray Int ->
+  MutableArray (Array Int, @mir.MirFn) -> Ref -> MutableArray @mir.MirCatchArm -> Array @mir.MirCatchArm with { Mut }
+fn ciRewriteCatchArms cands selfSym arms i nextLocal callerLtys callerBp simdLog changed out =
+  if i < 0 || i >= @array.len arms then @mutableArray.toArray out
+  else
+    let arm = @array.at arms i
+    let bOut = @mutableArray.new ()
+    let _ = ciRewriteCallStmts cands selfSym arm.body 0 nextLocal callerLtys callerBp simdLog changed bOut
+    let _ = @mutableArray.push out (@mir.MirCatchArm {
+      hasTag = arm.hasTag, errorTag = arm.errorTag, hasErrBind = arm.hasErrBind,
+      errBind = arm.errBind, fieldBinds = arm.fieldBinds, body = @mutableArray.toArray bOut, resultVal = arm.resultVal
+    })
+    ciRewriteCatchArms cands selfSym arms (i + 1) nextLocal callerLtys callerBp simdLog changed out
+
+fn ciRewriteFnsLoop :
+  Array @mir.MirFn -> Int -> MutableMap String CiCand ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableArray @mir.MirFn -> Ref -> Unit with { Mut }
+fn ciRewriteFnsLoop fns i cands fastFns excluded out anyChanged =
+  if i < 0 || i >= @array.len fns then ()
+  else
+    let f = @array.at fns i
+    let updated =
+      if @mutableMap.has excluded f.symbol || not (@mutableMap.has fastFns f.symbol) then f
+      else
+        let fm = @mutableMap.getOr fastFns f.symbol (ciDummyFastMeta f.symbol)
+        if fm.fallible then f
+        else
+          let callerLtys = @mutableArray.fromArray fm.localTys
+          let callerBp = @mutableArray.fromArray fm.borrowedParam
+          let _ = ciPadMetaArrays f.localsCount callerLtys callerBp
+          let nextLocal = @ref.new f.localsCount
+          let simdLog = @mutableArray.new ()
+          let changed = @ref.new 0
+          let bOut = @mutableArray.new ()
+          let _ = ciRewriteCallStmts cands f.symbol f.body 0 nextLocal callerLtys callerBp simdLog changed bOut
+          if @ref.get changed != 0 then
+            let _ = @ref.set anyChanged 1
+            let simdOut = @mutableArray.fromArray f.simdLocalTys
+            let _ = @array.fold (\_ item ->
+              let (lmap, rawCfn) = item
+              let cfn : @mir.MirFn = rawCfn
+              ciRemapSimdPairs cfn.simdLocalTys 0 lmap simdOut) () (@mutableArray.toArray simdLog)
+            let _ = @mutableMap.set fastFns f.symbol (@mir.MirFnFastMeta {
+              fallible = fm.fallible,
+              needsCtx = fm.needsCtx,
+              symbol = fm.symbol,
+              paramTys = fm.paramTys,
+              retTy = fm.retTy,
+              localTys = @mutableArray.toArray callerLtys,
+              invariantObjParams = fm.invariantObjParams,
+              borrowedParam = @mutableArray.toArray callerBp
+            })
+            @mir.MirFn {
+              symbol = f.symbol,
+              paramCount = f.paramCount,
+              localsCount = @ref.get nextLocal,
+              body = @mutableArray.toArray bOut,
+              retLocal = f.retLocal,
+              simdLocalTys = @mutableArray.toArray simdOut
+            }
+          else f
+    let _ = @mutableArray.push out updated
+    ciRewriteFnsLoop fns (i + 1) cands fastFns excluded out anyChanged
+
+pub fn crossInlineMirFns :
+  Array @mir.MirFn -> Array @mir.MirFn ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> (Array @mir.MirFn, Bool) with { Mut }
+pub fn crossInlineMirFns candFns targetFns fastFns excluded =
+  let cands = @mutableMap.new ()
+  let _ = ciCollectCandsFromFns candFns 0 fastFns excluded cands
+  if @mutableMap.len cands == 0 then (targetFns, false)
+  else
+    let out = @mutableArray.new ()
+    let changed = @ref.new 0
+    let _ = ciRewriteFnsLoop targetFns 0 cands fastFns excluded out changed
+    (@mutableArray.toArray out, @ref.get changed != 0)
+
+pub fn crossInlineUnitsOnce :
+  Array @mir.PkgMirUnit -> Array @mir.MirFn ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> (Array @mir.MirFn, Bool) with { Mut }
+pub fn crossInlineUnitsOnce candUnits targetFns fastFns excluded =
+  let cands = @mutableMap.new ()
+  let _ = ciCollectCandsFromUnits candUnits 0 fastFns excluded cands
+  let _ = ciCollectCandsFromFns targetFns 0 fastFns excluded cands
+  if @mutableMap.len cands == 0 then (targetFns, false)
+  else
+    let out = @mutableArray.new ()
+    let changed = @ref.new 0
+    let _ = ciRewriteFnsLoop targetFns 0 cands fastFns excluded out changed
+    (@mutableArray.toArray out, @ref.get changed != 0)

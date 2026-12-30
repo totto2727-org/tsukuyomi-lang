@@ -1,0 +1,265 @@
+-- Whitebox regression tests for Lane A: cross-unit pure leaf/POD inlining,
+-- leaf safepoint/ctx elision, and read-only String compare borrowing.
+
+fn laMkFastMeta : Bool -> Bool -> Array @mir.MirValTy -> @mir.MirValTy -> Array @mir.MirValTy -> Array Bool -> Array Int -> String -> @mir.MirFnFastMeta
+fn laMkFastMeta fallible needsCtx ptys retTy ltys inv bp sym =
+  @mir.MirFnFastMeta {
+    fallible = fallible,
+    needsCtx = needsCtx,
+    symbol = sym,
+    paramTys = ptys,
+    retTy = retTy,
+    localTys = ltys,
+    invariantObjParams = inv,
+    borrowedParam = bp
+  }
+
+fn laCountCalls : Array @mir.MirStmt -> Int
+fn laCountCalls stmts = laCountCallsLoop stmts 0
+
+fn laCountCallsLoop : Array @mir.MirStmt -> Int -> Int
+fn laCountCallsLoop stmts i =
+  if i < 0 || i >= @array.len stmts then 0
+  else
+    let here =
+      match @array.at stmts i with
+        | @mir.MCallDirect _ _ _ _ -> 1
+        | @mir.MIf _ tb eb _ _ _ -> laCountCalls tb + laCountCalls eb
+        | @mir.MMatch _ arms _ -> laCountCallsArms arms 0
+        | _ -> 0
+    here + laCountCallsLoop stmts (i + 1)
+
+fn laCountCallsArms : Array @mir.MirMatchArm -> Int -> Int
+fn laCountCallsArms arms i =
+  if i < 0 || i >= @array.len arms then 0
+  else laCountCalls (@array.at arms i).body + laCountCallsArms arms (i + 1)
+
+fn laCountCopies : Array @mir.MirStmt -> Int
+fn laCountCopies stmts = laCountCopiesLoop stmts 0
+
+fn laCountCopiesLoop : Array @mir.MirStmt -> Int -> Int
+fn laCountCopiesLoop stmts i =
+  if i < 0 || i >= @array.len stmts then 0
+  else
+    let here =
+      match @array.at stmts i with
+        | @mir.MAssignCopy _ _ -> 1
+        | _ -> 0
+    here + laCountCopiesLoop stmts (i + 1)
+
+fn laCountSafepoints : Array @mir.MirStmt -> Int
+fn laCountSafepoints stmts = laCountSafepointsLoop stmts 0
+
+fn laCountSafepointsLoop : Array @mir.MirStmt -> Int -> Int
+fn laCountSafepointsLoop stmts i =
+  if i < 0 || i >= @array.len stmts then 0
+  else
+    let here =
+      match @array.at stmts i with
+        | @mir.MSafepoint -> 1
+        | @mir.MIf _ tb eb _ _ _ -> laCountSafepoints tb + laCountSafepoints eb
+        | @mir.MMatch _ arms _ -> laCountSafepointsArms arms 0
+        | _ -> 0
+    here + laCountSafepointsLoop stmts (i + 1)
+
+fn laCountSafepointsArms : Array @mir.MirMatchArm -> Int -> Int
+fn laCountSafepointsArms arms i =
+  if i < 0 || i >= @array.len arms then 0
+  else laCountSafepoints (@array.at arms i).body + laCountSafepointsArms arms (i + 1)
+
+test "crossInlineMirFns substitutes param and return locals directly for MNumCast chains" =
+  let fromU8 = @mir.MirFn {
+    symbol = "tky_leaf_from_u8",
+    paramCount = 1,
+    localsCount = 2,
+    body = [
+      @mir.MSafepoint,
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MNumCast 1 @mir.MnU8 @mir.MnF64 0
+    ],
+    retLocal = 1,
+    simdLocalTys = []
+  }
+  let toInt = @mir.MirFn {
+    symbol = "tky_leaf_to_int",
+    paramCount = 1,
+    localsCount = 2,
+    body = [
+      @mir.MSafepoint,
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MNumCast 1 @mir.MnF64 @mir.MnI64 0
+    ],
+    retLocal = 1,
+    simdLocalTys = []
+  }
+  let caller = @mir.MirFn {
+    symbol = "tky_caller_roundtrip",
+    paramCount = 1,
+    localsCount = 3,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MCallDirect 1 "tky_leaf_from_u8" [0] "",
+      @mir.MCallDirect 2 "tky_leaf_to_int" [1] ""
+    ],
+    retLocal = 2,
+    simdLocalTys = []
+  }
+  let fastFns = @mutableMap.new ()
+  let _ = @mutableMap.set fastFns fromU8.symbol (laMkFastMeta false false [@mir.MvU8] @mir.MvF64 [@mir.MvU8, @mir.MvF64] [false] [-1, -1] fromU8.symbol)
+  let _ = @mutableMap.set fastFns toInt.symbol (laMkFastMeta false false [@mir.MvF64] @mir.MvInt [@mir.MvF64, @mir.MvInt] [false] [-1, -1] toInt.symbol)
+  let _ = @mutableMap.set fastFns caller.symbol (laMkFastMeta false true [@mir.MvU8] @mir.MvInt [@mir.MvU8, @mir.MvF64, @mir.MvInt] [false] [-1, -1, -1] caller.symbol)
+  let (out, changed) = crossInlineMirFns [fromU8, toInt] [caller] fastFns (@mutableMap.new ())
+  let _ = @test.assertTrue changed
+  let c2 = @oracle.expectSome (@array.get out 0)
+  let _ = @test.assertEq (laCountCalls c2.body) 0
+  let _ = @test.assertEq (laCountSafepoints c2.body) 0
+  -- Only the caller's initial PParam copy remains; zero intervening MAssignCopy between the two MNumCasts.
+  let _ = @test.assertEq (laCountCopies c2.body) 1
+  let isDirectChain =
+    if @array.len c2.body == 3 then
+      match (@array.at c2.body 1, @array.at c2.body 2) with
+        | (@mir.MNumCast d1 @mir.MnU8 @mir.MnF64 s1, @mir.MNumCast d2 @mir.MnF64 @mir.MnI64 s2) ->
+          s1 == 0 && d1 == 1 && s2 == 1 && d2 == 2
+        | _ -> false
+    else false
+  @test.assertTrue isDirectChain
+
+test "crossInlineMirFns inlines POD flat-record helpers and skips fallible or recursive callees" =
+  let podKey = "R2_dd"
+  let podTy = @mir.MvFlatLayout podKey
+  let stepFn = @mir.MirFn {
+    symbol = "tky_pod_step",
+    paramCount = 1,
+    localsCount = 4,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MBoxGet 1 0 0,
+      @mir.MBoxGet 2 0 1,
+      @mir.MMakeBox 3 2 0 [2, 1]
+    ],
+    retLocal = 3,
+    simdLocalTys = []
+  }
+  let badFallible = @mir.MirFn {
+    symbol = "tky_bad_fallible",
+    paramCount = 1,
+    localsCount = 2,
+    body = [@mir.MAssignCopy 0 (@mir.PParam 0), @mir.MConstInt 1 1],
+    retLocal = 1,
+    simdLocalTys = []
+  }
+  let caller = @mir.MirFn {
+    symbol = "tky_pod_caller",
+    paramCount = 1,
+    localsCount = 3,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MCallDirect 1 "tky_pod_step" [0] "",
+      @mir.MCallDirect 2 "tky_bad_fallible" [1] ""
+    ],
+    retLocal = 2,
+    simdLocalTys = []
+  }
+  let fastFns = @mutableMap.new ()
+  let _ = @mutableMap.set fastFns stepFn.symbol (laMkFastMeta false false [podTy] podTy [podTy, @mir.MvF64, @mir.MvF64, podTy] [false] [-1, -1, -1, -1] stepFn.symbol)
+  let _ = @mutableMap.set fastFns badFallible.symbol (laMkFastMeta true false [podTy] @mir.MvInt [podTy, @mir.MvInt] [false] [-1, -1] badFallible.symbol)
+  let _ = @mutableMap.set fastFns caller.symbol (laMkFastMeta false true [podTy] @mir.MvInt [podTy, podTy, @mir.MvInt] [false] [-1, -1, -1] caller.symbol)
+  let (out, changed) = crossInlineMirFns [stepFn, badFallible] [caller] fastFns (@mutableMap.new ())
+  let _ = @test.assertTrue changed
+  let c2 = @oracle.expectSome (@array.get out 0)
+  @test.assertEq (laCountCalls c2.body) 1
+
+test "elideLeafSafepointsCrossUnits strips safepoints and clears needsCtx on acyclic leaves only" =
+  let leaf = @mir.MirFn {
+    symbol = "tky_sp_leaf",
+    paramCount = 1, localsCount = 1,
+    body = [@mir.MSafepoint, @mir.MAssignCopy 0 (@mir.PParam 0)],
+    retLocal = 0, simdLocalTys = []
+  }
+  let dagCaller = @mir.MirFn {
+    symbol = "tky_sp_dag",
+    paramCount = 1, localsCount = 2,
+    body = [@mir.MSafepoint, @mir.MAssignCopy 0 (@mir.PParam 0), @mir.MCallDirect 1 "tky_sp_leaf" [0] ""],
+    retLocal = 1, simdLocalTys = []
+  }
+  let selfRec = @mir.MirFn {
+    symbol = "tky_sp_self",
+    paramCount = 1, localsCount = 2,
+    body = [@mir.MSafepoint, @mir.MAssignCopy 0 (@mir.PParam 0), @mir.MCallDirect 1 "tky_sp_self" [0] ""],
+    retLocal = 1, simdLocalTys = []
+  }
+  let mutA = @mir.MirFn {
+    symbol = "tky_sp_mut_a",
+    paramCount = 1, localsCount = 2,
+    body = [@mir.MSafepoint, @mir.MAssignCopy 0 (@mir.PParam 0), @mir.MCallDirect 1 "tky_sp_mut_b" [0] ""],
+    retLocal = 1, simdLocalTys = []
+  }
+  let mutB = @mir.MirFn {
+    symbol = "tky_sp_mut_b",
+    paramCount = 1, localsCount = 2,
+    body = [@mir.MSafepoint, @mir.MAssignCopy 0 (@mir.PParam 0), @mir.MCallDirect 1 "tky_sp_mut_a" [0] ""],
+    retLocal = 1, simdLocalTys = []
+  }
+  let stripLoop = @mir.MirFn {
+    symbol = "tky_sp_loop",
+    paramCount = 1, localsCount = 3,
+    body = [@mir.MSafepoint, @mir.MStripMinedLoop 0 0 1 1 2 []],
+    retLocal = 2, simdLocalTys = []
+  }
+  let fastFns = @mutableMap.new ()
+  let mk = \sym -> @mutableMap.set fastFns sym (laMkFastMeta false true [@mir.MvInt] @mir.MvInt [@mir.MvInt, @mir.MvInt, @mir.MvInt] [false] [-1, -1, -1] sym)
+  let _ = mk leaf.symbol
+  let _ = mk dagCaller.symbol
+  let _ = mk selfRec.symbol
+  let _ = mk mutA.symbol
+  let _ = mk mutB.symbol
+  let _ = mk stripLoop.symbol
+  let (out, changed) = elideLeafSafepointsCrossUnits [leaf, dagCaller, selfRec, mutA, mutB, stripLoop] fastFns (@mutableMap.new ())
+  let _ = @test.assertTrue changed
+  let _ = @test.assertEq (laCountSafepoints (@oracle.expectSome (@array.get out 0)).body) 0
+  let _ = @test.assertEq (laCountSafepoints (@oracle.expectSome (@array.get out 1)).body) 0
+  let _ = @test.assertEq (laCountSafepoints (@oracle.expectSome (@array.get out 2)).body) 1
+  let _ = @test.assertEq (laCountSafepoints (@oracle.expectSome (@array.get out 3)).body) 1
+  let _ = @test.assertEq (laCountSafepoints (@oracle.expectSome (@array.get out 4)).body) 1
+  let _ = @test.assertEq (laCountSafepoints (@oracle.expectSome (@array.get out 5)).body) 1
+  let dummy = laMkFastMeta true true [] @mir.MvVal [] [] [] ""
+  let _ = @test.assertTrue (not (@mutableMap.getOr fastFns leaf.symbol dummy).needsCtx)
+  let _ = @test.assertTrue (not (@mutableMap.getOr fastFns dagCaller.symbol dummy).needsCtx)
+  let _ = @test.assertTrue (@mutableMap.getOr fastFns selfRec.symbol dummy).needsCtx
+  let _ = @test.assertTrue (@mutableMap.getOr fastFns mutA.symbol dummy).needsCtx
+  let _ = @test.assertTrue (@mutableMap.getOr fastFns mutB.symbol dummy).needsCtx
+  @test.assertTrue (@mutableMap.getOr fastFns stripLoop.symbol dummy).needsCtx
+
+test "refineAndBorrowFlatLayouts borrows String params for read-only str.compare" =
+  let keyCmp = @mir.MirFn {
+    symbol = "tky_key_cmp_str",
+    paramCount = 2,
+    localsCount = 3,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MAssignCopy 1 (@mir.PParam 1),
+      @mir.MCallBuiltin 2 "str.compare" [0, 1] ""
+    ],
+    retLocal = 2,
+    simdLocalTys = []
+  }
+  let prog = @mir.MirProgram {
+    moduleName = "lane_a_wb",
+    functions = [keyCmp],
+    closures = [],
+    foreignDecls = [],
+    tsForeignDecls = [],
+    swiftForeignDecls = [],
+    kotlinForeignDecls = [],
+    wasmForeignDecls = [],
+    exports = [],
+    cSources = [],
+    nativeLibs = [],
+    entryFn = ""
+  }
+  let fastFns = @mutableMap.new ()
+  let _ = @mutableMap.set fastFns keyCmp.symbol (laMkFastMeta false false [@mir.MvObj, @mir.MvObj] @mir.MvInt [@mir.MvObj, @mir.MvObj, @mir.MvInt] [true, true] [-1, -1, -1] keyCmp.symbol)
+  let _ = refineAndBorrowFlatLayouts prog fastFns
+  let dummy = laMkFastMeta true true [] @mir.MvVal [] [] [] ""
+  let fm = @mutableMap.getOr fastFns keyCmp.symbol dummy
+  @test.assertEq fm.borrowedParam [0, 1, -1]
