@@ -498,7 +498,7 @@ test "rt4_slab_reclamation_and_cross_class_reuse" {
     const rec0 = rc.slabChunksReclaimed();
     const reuse0 = rc.slabChunksReused();
 
-    const n: usize = 8000;
+    const n: usize = 24000;
     const ptrs = std.heap.c_allocator.alloc(?*anyopaque, n) catch unreachable;
     defer std.heap.c_allocator.free(ptrs);
 
@@ -515,4 +515,107 @@ test "rt4_slab_reclamation_and_cross_class_reuse" {
     try std.testing.expectEqual(base, rc.tky_live_allocations());
     try std.testing.expect(rc.slabChunksReclaimed() > rec0);
     try std.testing.expect(rc.slabChunksReused() > reuse0);
+}
+
+test "rt4_bump_carve_and_hysteresis_no_thrash" {
+    _ = c.pthread_mutex_lock(&g_perf_test_mu);
+    defer _ = c.pthread_mutex_unlock(&g_perf_test_mu);
+    const base = rc.tky_live_allocations();
+
+    // Warm up one pass to settle any partially-free chunks left by earlier tests,
+    // then verify steady-state hot cycles (<= TKY_POOL_BATCH) do not trigger
+    // reclaim/madvise thrashing.
+    var small_ptrs: [256]?*anyopaque = undefined;
+    for ([_]usize{ 48, 64 }) |sz| {
+        for (0..small_ptrs.len) |i| {
+            small_ptrs[i] = rc.tky_coro_alloc(sz);
+            try std.testing.expect(small_ptrs[i] != null);
+        }
+        for (0..small_ptrs.len) |i| {
+            rc.tky_coro_free(small_ptrs[i], sz);
+        }
+    }
+    const rec0 = rc.slabChunksReclaimed();
+    for (0..4) |_| {
+        for ([_]usize{ 48, 64 }) |sz| {
+            for (0..small_ptrs.len) |i| {
+                small_ptrs[i] = rc.tky_coro_alloc(sz);
+                try std.testing.expect(small_ptrs[i] != null);
+            }
+            for (0..small_ptrs.len) |i| {
+                rc.tky_coro_free(small_ptrs[i], sz);
+            }
+        }
+    }
+    try std.testing.expectEqual(rec0, rc.slabChunksReclaimed());
+
+    // A burst exceeding MAX_CACHED_EMPTY_CHUNKS across size classes reclaims and reuses chunks.
+    const reuse0 = rc.slabChunksReused();
+    const n: usize = 24000;
+    const ptrs = std.heap.c_allocator.alloc(?*anyopaque, n) catch unreachable;
+    defer std.heap.c_allocator.free(ptrs);
+    for ([_]usize{ 48, 64, 80 }) |sz| {
+        for (0..n) |i| {
+            ptrs[i] = rc.tky_coro_alloc(sz);
+            try std.testing.expect(ptrs[i] != null);
+        }
+        for (0..n) |i| {
+            rc.tky_coro_free(ptrs[i], sz);
+        }
+    }
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+    try std.testing.expect(rc.slabChunksReclaimed() > rec0);
+    try std.testing.expect(rc.slabChunksReused() > reuse0);
+}
+
+test "rt3_buffer_slab_prefix_grow_into_string_and_promote" {
+    _ = c.pthread_mutex_lock(&g_perf_test_mu);
+    defer _ = c.pthread_mutex_unlock(&g_perf_test_mu);
+    const base = rc.tky_live_allocations();
+
+    // Small STR_PREFIX buffer (cap=64, total=113 <= 192) is slab-backed and transfers cleanly via into_string.
+    const b1v = buffer.tky_mut_buf_with_capacity(64);
+    const b1: *abi.TkyBuf = @ptrCast(@alignCast(b1v.payload.obj.?));
+    const m1: *const abi.TkyObjMeta = @ptrCast(@alignCast(b1.data.? - (@sizeOf(abi.TkyObjMeta) + abi.TkyString.data_offset)));
+    try std.testing.expect(m1.pool_class > 0);
+    const hello = rc.makeStr("slab-backed-str-prefix");
+    buffer.tky_mut_buf_push_str(b1v, hello);
+    rc.release(hello);
+    const s1 = buffer.tky_mut_buf_into_string(b1v);
+    try std.testing.expectEqualStrings("slab-backed-str-prefix", abi.tkyValAsString(s1).?.slice());
+    rc.release(s1);
+    rc.release(b1v);
+
+    // Growing a slab-backed STR_PREFIX buffer past 192B copies cleanly to heap without realloc on slab memory.
+    const b2v = buffer.tky_mut_buf_with_capacity(64);
+    const chunk = rc.makeStr("0123456789abcdef0123456789abcdef"); // 32B
+    for (0..10) |_| {
+        buffer.tky_mut_buf_push_str(b2v, chunk); // 320B total > 256B
+    }
+    rc.release(chunk);
+    const b2: *abi.TkyBuf = @ptrCast(@alignCast(b2v.payload.obj.?));
+    try std.testing.expectEqual(@as(usize, 320), b2.len);
+    const m2: *const abi.TkyObjMeta = @ptrCast(@alignCast(b2.data.? - (@sizeOf(abi.TkyObjMeta) + abi.TkyString.data_offset)));
+    try std.testing.expectEqual(@as(u8, 0), m2.pool_class);
+    const s2 = buffer.tky_mut_buf_into_string(b2v);
+    const s2_slice = abi.tkyValAsString(s2).?.slice();
+    try std.testing.expectEqual(@as(usize, 320), s2_slice.len);
+    try std.testing.expectEqualStrings("0123456789abcdef", s2_slice[0..16]);
+    try std.testing.expectEqualStrings("0123456789abcdef", s2_slice[304..320]);
+    rc.release(s2);
+    rc.release(b2v);
+
+    // Promoting a slab-backed STR_PREFIX buffer via tky_mut_buf_bytes_ptr yields 64B-aligned bytes and frees slab cleanly.
+    const b3v = buffer.tky_mut_buf_with_capacity(32);
+    const p_in = rc.makeStr("align-me-64!");
+    buffer.tky_mut_buf_push_str(b3v, p_in);
+    rc.release(p_in);
+    const raw3 = buffer.tky_mut_buf_bytes_ptr(b3v).?;
+    const b3: *abi.TkyBuf = @ptrCast(@alignCast(b3v.payload.obj.?));
+    try std.testing.expectEqual(buffer.BUF_TAG_ALIGNED64, b3.hdr.tag);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(raw3) % abi.SIMD_ALIGN);
+    try std.testing.expectEqualStrings("align-me-64!", raw3[0..b3.len]);
+    rc.release(b3v);
+
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
 }

@@ -99,8 +99,23 @@ inline fn tryAllocStrPrefix(cap: usize) ?[*]u8 {
     if (@as(u64, cap) > abi.MAX_CONTAINER_LEN) return null;
     const with_prefix = std.math.add(usize, STR_PREFIX_BYTES, cap) catch return null;
     const total = std.math.add(usize, with_prefix, 1) catch return null;
-    const raw = sys.malloc(total) orelse return null;
-    return @as([*]u8, @ptrCast(raw)) + STR_PREFIX_BYTES;
+    const res = rc.allocPoolRaw(total);
+    const raw = res.base orelse return null;
+    const meta: *abi.TkyObjMeta = @ptrCast(@alignCast(raw));
+    meta.* = .{
+        .shared = abi.SHARED_LOCAL,
+        .pool_class = res.pc,
+        .base_offset = @intCast(@sizeOf(abi.TkyObjMeta)),
+        ._meta_pad = res.from_slab,
+        ._meta_pad2 = 0,
+    };
+    return raw + STR_PREFIX_BYTES;
+}
+
+inline fn freeStrPrefix(data: [*]u8) void {
+    const raw = data - STR_PREFIX_BYTES;
+    const meta: *const abi.TkyObjMeta = @ptrCast(@alignCast(raw));
+    rc.freePoolRaw(raw, meta.pool_class, @truncate(meta._meta_pad & 1));
 }
 
 inline fn allocStrPrefix(cap: usize, ctx: [*:0]const u8) ?[*]u8 {
@@ -111,7 +126,7 @@ inline fn allocStrPrefix(cap: usize, ctx: [*:0]const u8) ?[*]u8 {
 pub fn tryBufAlloc(cap: usize) ?*abi.TkyBuf {
     if (@as(u64, cap) > abi.MAX_CONTAINER_LEN) return null;
     const data: ?[*]u8 = if (cap == 0) null else (tryAllocStrPrefix(cap) orelse return null);
-    const hdr = rc.allocObj(@sizeOf(abi.TkyBuf), abi.TKY_OBJ_MUT_BUF, BUF_TAG_STR_PREFIX, bufDrop);
+    const hdr = rc.allocObjUninit(@sizeOf(abi.TkyBuf), abi.TKY_OBJ_MUT_BUF, BUF_TAG_STR_PREFIX, bufDrop);
     const b: *abi.TkyBuf = @ptrCast(@alignCast(hdr));
     b.len = 0;
     b.cap = cap;
@@ -121,7 +136,7 @@ pub fn tryBufAlloc(cap: usize) ?*abi.TkyBuf {
 
 pub fn bufAlloc(cap: usize) *abi.TkyBuf {
     if (@as(u64, cap) > abi.MAX_CONTAINER_LEN) rc.tky_oom_abort("tky_buf_alloc");
-    const hdr = rc.allocObj(@sizeOf(abi.TkyBuf), abi.TKY_OBJ_MUT_BUF, BUF_TAG_STR_PREFIX, bufDrop);
+    const hdr = rc.allocObjUninit(@sizeOf(abi.TkyBuf), abi.TKY_OBJ_MUT_BUF, BUF_TAG_STR_PREFIX, bufDrop);
     const b: *abi.TkyBuf = @ptrCast(@alignCast(hdr));
     b.len = 0;
     b.cap = cap;
@@ -154,10 +169,31 @@ pub fn tryBufReserve(b: *abi.TkyBuf, extra: usize) bool {
         b.cap = ncap;
         return true;
     }
+    const old = b.data orelse {
+        b.data = tryAllocStrPrefix(ncap) orelse return false;
+        b.cap = ncap;
+        b.hdr.tag = BUF_TAG_STR_PREFIX;
+        return true;
+    };
+    const old_raw = old - STR_PREFIX_BYTES;
+    const old_meta: *const abi.TkyObjMeta = @ptrCast(@alignCast(old_raw));
+    if (old_meta.pool_class > 0) {
+        const old_pc = old_meta.pool_class;
+        const old_from: u8 = @truncate(old_meta._meta_pad & 1);
+        const ndata = tryAllocStrPrefix(ncap) orelse return false;
+        if (b.len > 0) @memcpy(ndata[0..b.len], old[0..b.len]);
+        rc.freePoolRaw(old_raw, old_pc, old_from);
+        b.data = ndata;
+        b.cap = ncap;
+        b.hdr.tag = BUF_TAG_STR_PREFIX;
+        return true;
+    }
     const with_prefix = std.math.add(usize, STR_PREFIX_BYTES, ncap) catch return false;
     const alloc_bytes = std.math.add(usize, with_prefix, 1) catch return false;
-    const old_raw: ?*anyopaque = if (b.data) |d| @ptrCast(d - STR_PREFIX_BYTES) else null;
-    const new_raw = sys.realloc(old_raw, alloc_bytes) orelse return false;
+    const new_raw = sys.realloc(@ptrCast(old_raw), alloc_bytes) orelse return false;
+    const new_meta: *abi.TkyObjMeta = @ptrCast(@alignCast(new_raw));
+    new_meta.pool_class = 0;
+    new_meta._meta_pad = 0;
     b.data = @as([*]u8, @ptrCast(new_raw)) + STR_PREFIX_BYTES;
     b.cap = ncap;
     b.hdr.tag = BUF_TAG_STR_PREFIX;
@@ -175,7 +211,7 @@ pub fn bufDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     const b: *abi.TkyBuf = @ptrCast(@alignCast(hdr));
     if (b.data) |data| {
         if (b.hdr.tag == BUF_TAG_STR_PREFIX) {
-            sys.free(@ptrCast(data - STR_PREFIX_BYTES));
+            freeStrPrefix(data);
         } else {
             sys.free(@ptrCast(data));
         }
@@ -375,11 +411,13 @@ pub export fn tky_mut_buf_into_string(buf: abi.TkyVal) callconv(.c) abi.TkyVal {
         data[len] = 0;
         const raw = data - STR_PREFIX_BYTES;
         const meta: *abi.TkyObjMeta = @ptrCast(@alignCast(raw));
+        const old_pc = meta.pool_class;
+        const old_from = meta._meta_pad;
         meta.* = .{
             .shared = abi.SHARED_LOCAL,
-            .pool_class = 0,
+            .pool_class = old_pc,
             .base_offset = @intCast(@sizeOf(abi.TkyObjMeta)),
-            ._meta_pad = 0,
+            ._meta_pad = old_from,
             ._meta_pad2 = 0,
         };
         const str: *abi.TkyString = @ptrCast(@alignCast(raw + @sizeOf(abi.TkyObjMeta)));
@@ -410,7 +448,7 @@ pub export fn tky_mut_buf_bytes_ptr(buf: abi.TkyVal) callconv(.c) ?[*]u8 {
         if (b.hdr.tag != BUF_TAG_ALIGNED64) {
             const aligned = allocAligned64(b.cap, "tky_mut_buf_bytes_ptr").?;
             if (b.len > 0) @memcpy(aligned[0..b.len], old[0..b.len]);
-            sys.free(@ptrCast(old - STR_PREFIX_BYTES));
+            freeStrPrefix(old);
             b.data = aligned;
             b.hdr.tag = BUF_TAG_ALIGNED64;
             return aligned;

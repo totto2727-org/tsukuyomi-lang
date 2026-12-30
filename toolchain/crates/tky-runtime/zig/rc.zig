@@ -22,10 +22,10 @@ const native_qsort = if (is_wasm) struct {} else struct {
 // ============================================================================
 
 const TKY_POOL_CLASSES: usize = 7; // 0 = heap, 1..6 = small object size classes
-const TKY_POOL_MAX_PER_CLASS: u32 = 512;
-const TKY_POOL_BATCH: u32 = 256;
+const TKY_POOL_MAX_PER_CLASS: u32 = 1024;
+const TKY_POOL_BATCH: u32 = 512;
 const TKY_SLAB_CHUNK_BYTES: usize = 65536;
-const MAX_CACHED_EMPTY_CHUNKS: u32 = 2;
+const MAX_CACHED_EMPTY_CHUNKS: u32 = 24;
 const MADV_DONTNEED: c_int = 4;
 
 const native_madvise = if (is_wasm or builtin.os.tag != .linux) struct {} else struct {
@@ -45,8 +45,9 @@ const TkySlabChunk = extern struct {
     freelist: ?*TkyFreeNode = null,
     free_count: u32 = 0,
     total_slots: u32 = 0,
+    bump_next: u32 = 0,
     pool_class: u8 = 0,
-    _pad: [64 - 3 * @sizeOf(?*TkySlabChunk) - 9]u8 = @splat(0),
+    _pad: [64 - 3 * @sizeOf(?*TkySlabChunk) - 13]u8 = @splat(0),
 };
 
 comptime {
@@ -300,6 +301,7 @@ fn centralPushChain(pc: u8, head: *TkyFreeNode, _: *TkyFreeNode, count: u32) voi
             chunk.freelist = null;
             chunk.free_count = 0;
             chunk.total_slots = 0;
+            chunk.bump_next = 0;
             chunk.pool_class = 0;
             if (empty_cnt.* < MAX_CACHED_EMPTY_CHUNKS) {
                 chunk.prev = null;
@@ -329,26 +331,45 @@ fn centralPushChain(pc: u8, head: *TkyFreeNode, _: *TkyFreeNode, count: u32) voi
 
 fn centralPopBatch(pc: u8, max_n: u32) CentralBatch {
     if (max_n == 0) return .{};
+    const stride = k_pool_class_sizes[pc];
     const chunks = centralChunks();
     var out_head: ?*TkyFreeNode = null;
     var out_count: u32 = 0;
     centralPoolLock();
     while (out_count < max_n) {
         const chunk = chunks[pc] orelse break;
-        const n = chunk.freelist orelse {
+        if (chunk.freelist) |n| {
+            chunk.freelist = n.next;
+            chunk.free_count -= 1;
+            if (chunk.free_count == 0) {
+                unlinkChunk(&chunks[pc], chunk);
+            }
+            n.next = out_head;
+            n.from_slab = 1;
+            out_head = n;
+            out_count += 1;
+        } else if (chunk.bump_next < chunk.total_slots) {
+            const start: [*]u8 = @as([*]u8, @ptrCast(chunk)) + @sizeOf(TkySlabChunk);
+            const avail = chunk.total_slots - chunk.bump_next;
+            const k = @min(avail, max_n - out_count);
+            var idx: u32 = chunk.bump_next + k;
+            while (idx > chunk.bump_next) {
+                idx -= 1;
+                const n: *TkyFreeNode = @ptrCast(@alignCast(start + @as(usize, idx) * stride));
+                n.next = out_head;
+                n.from_slab = 1;
+                out_head = n;
+            }
+            chunk.bump_next += k;
+            chunk.free_count -= k;
+            out_count += k;
+            if (chunk.free_count == 0) {
+                unlinkChunk(&chunks[pc], chunk);
+            }
+        } else {
             unlinkChunk(&chunks[pc], chunk);
             chunk.free_count = 0;
-            continue;
-        };
-        chunk.freelist = n.next;
-        chunk.free_count -= 1;
-        if (chunk.free_count == 0) {
-            unlinkChunk(&chunks[pc], chunk);
         }
-        n.next = out_head;
-        n.from_slab = 1;
-        out_head = n;
-        out_count += 1;
     }
     centralPoolUnlock();
     return .{ .head = out_head, .count = out_count };
@@ -551,7 +572,9 @@ pub export fn tky_cow_reuses() callconv(.c) i64 {
 fn slabRefill(tls: *TkyTlsState, pc: u8) [*]u8 {
     const stride = k_pool_class_sizes[pc];
     const usable = TKY_SLAB_CHUNK_BYTES - @sizeOf(TkySlabChunk);
-    const count = usable / stride;
+    const count: u32 = @intCast(usable / stride);
+    const take: u32 = @min(count, TKY_POOL_BATCH);
+    const rem: u32 = count - take;
     var chunk_opt: ?*TkySlabChunk = null;
     centralPoolLock();
     if (emptyChunks().*) |ec| {
@@ -574,14 +597,15 @@ fn slabRefill(tls: *TkyTlsState, pc: u8) [*]u8 {
         .prev = null,
         .next = null,
         .freelist = null,
-        .free_count = 0,
-        .total_slots = @intCast(count),
+        .free_count = rem,
+        .total_slots = count,
+        .bump_next = take,
         .pool_class = pc,
     };
 
     const start: [*]u8 = @as([*]u8, @ptrCast(chunk)) + @sizeOf(TkySlabChunk);
     var head = tls.freelists[pc];
-    var i: usize = count;
+    var i: usize = take;
     while (i > 1) {
         i -= 1;
         const node: *TkyFreeNode = @ptrCast(@alignCast(start + i * stride));
@@ -590,8 +614,34 @@ fn slabRefill(tls: *TkyTlsState, pc: u8) [*]u8 {
         head = node;
     }
     tls.freelists[pc] = head;
-    tls.freelist_counts[pc] += @intCast(count - 1);
+    tls.freelist_counts[pc] += take - 1;
+    // Publish uncarved tail only after local initialization so TSan sees no race.
+    if (rem > 0) {
+        centralPoolLock();
+        pushChunkHead(&centralChunks()[pc], chunk);
+        centralPoolUnlock();
+    }
     return start;
+}
+
+pub fn allocPoolRaw(total: usize) struct { base: ?[*]u8, pc: u8, from_slab: u8 } {
+    const pc = sizeToPoolClass(total);
+    if (pc > 0) {
+        const tls = tlsGet();
+        if (tls.freelists[pc]) |node| {
+            tls.freelists[pc] = node.next;
+            tls.freelist_counts[pc] -= 1;
+            return .{ .base = @ptrCast(node), .pc = pc, .from_slab = node.from_slab };
+        }
+        const slow = allocObjSlow(tls, total, 0, pc, false);
+        return .{ .base = slow.base, .pc = pc, .from_slab = slow.from_slab };
+    }
+    const raw = sys.malloc(total) orelse return .{ .base = null, .pc = 0, .from_slab = 0 };
+    return .{ .base = @ptrCast(raw), .pc = 0, .from_slab = 0 };
+}
+
+pub fn freePoolRaw(base: [*]u8, pc: u8, from_slab: u8) void {
+    poolFreeBase(tlsGet(), base, pc, from_slab);
 }
 
 noinline fn allocObjSlow(tls: *TkyTlsState, total: usize, size: usize, pc: u8, zero_body: bool) struct { base: [*]u8, from_slab: u8 } {
