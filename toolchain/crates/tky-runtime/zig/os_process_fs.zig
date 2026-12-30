@@ -1188,3 +1188,235 @@ pub export fn tky_fs_mkdtemp(prefix: TkyVal, out: *TkyOutcome) callconv(.c) TkyS
     out.value = string.tky_str_from_cstr(tmpl_z);
     return .ok;
 }
+
+// ============================================================================
+// Additive Atomic Filesystem Primitives (GAP-08)
+// Canonical error codes:
+//   0 = Ok
+//   1 = NotFound (ENOENT)
+//   2 = AlreadyExists (EEXIST / symlink on O_EXCL|O_NOFOLLOW)
+//   3 = PermissionDenied (EACCES / EPERM)
+//   4 = IsDir (EISDIR)
+//   5 = NotDir (ENOTDIR)
+//   6 = CrossDevice (EXDEV)
+//   7 = InvalidInput (EINVAL / ENAMETOOLONG / ELOOP / bad args)
+//   9 = Other
+// ============================================================================
+
+extern "c" fn link(oldpath: [*:0]const u8, newpath: [*:0]const u8) callconv(.c) c_int;
+extern "c" fn realpath(path: [*:0]const u8, resolved_path: ?[*]u8) callconv(.c) ?[*:0]u8;
+
+fn fsErrnoCode(err: c_int) i64 {
+    if (err == @backingInt(std.c.E.NOENT)) return 1;
+    if (err == @backingInt(std.c.E.EXIST)) return 2;
+    if (err == @backingInt(std.c.E.ACCES) or err == @backingInt(std.c.E.PERM)) return 3;
+    if (err == @backingInt(std.c.E.ISDIR)) return 4;
+    if (err == @backingInt(std.c.E.NOTDIR)) return 5;
+    if (err == @backingInt(std.c.E.XDEV)) return 6;
+    if (err == @backingInt(std.c.E.INVAL) or err == @backingInt(std.c.E.NAMETOOLONG) or err == @backingInt(std.c.E.LOOP)) return 7;
+    return 9;
+}
+
+fn makeTupleIntStr(code: i64, msg: []const u8) TkyVal {
+    const s = string.tky_str_new(if (msg.len > 0) msg.ptr else "", msg.len);
+    return makeTupleIntVal(code, s);
+}
+
+fn fmtSlice(buf: *[512]u8, raw_len: c_int, fallback: []const u8) []const u8 {
+    if (raw_len <= 0) return fallback;
+    const n: usize = @min(@as(usize, @intCast(raw_len)), buf.len - 1);
+    return buf[0..n];
+}
+
+fn writeAllFdLoop(fd: std.c.fd_t, data: [*]const u8, len: usize) bool {
+    var off: usize = 0;
+    while (off < len) {
+        const n = std.c.write(fd, data + off, len - off);
+        if (n < 0) {
+            if (std.c._errno().* == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += @intCast(n);
+    }
+    return true;
+}
+
+pub export fn tky_fs_stat_ex(path: ?[*:0]const u8, follow: bool) callconv(.c) TkyVal {
+    const p = path orelse return makeTupleIntVal(7, collections.tky_array_empty());
+    if (p[0] == 0) return makeTupleIntVal(7, collections.tky_array_empty());
+    var st: FsStat = undefined;
+    const rc_val = if (follow) statPath(p, &st) else lstatPath(p, &st);
+    if (rc_val != 0) {
+        return makeTupleIntVal(fsErrnoCode(std.c._errno().*), collections.tky_array_empty());
+    }
+    return makeTupleIntVal(0, statToArray(&st, 0));
+}
+
+pub export fn tky_fs_link(src: ?[*:0]const u8, dst: ?[*:0]const u8) callconv(.c) TkyVal {
+    const s = src orelse return makeTupleIntStr(7, "link path must not be empty");
+    const d = dst orelse return makeTupleIntStr(7, "link path must not be empty");
+    if (s[0] == 0 or d[0] == 0) return makeTupleIntStr(7, "link path must not be empty");
+    if (link(s, d) == 0) return makeTupleIntStr(0, "");
+    const err = std.c._errno().*;
+    var msg: [512]u8 = undefined;
+    const n = snprintf(&msg, msg.len, "link '%s' -> '%s' failed: %s", s, d, strerror(err));
+    return makeTupleIntStr(fsErrnoCode(err), fmtSlice(&msg, n, "link failed"));
+}
+
+pub export fn tky_fs_realpath(path: ?[*:0]const u8) callconv(.c) TkyVal {
+    const p = path orelse return makeTupleIntStr(7, "realpath path must not be empty");
+    if (p[0] == 0) return makeTupleIntStr(7, "realpath path must not be empty");
+    const resolved = realpath(p, null) orelse {
+        const err = std.c._errno().*;
+        var msg: [512]u8 = undefined;
+        const n = snprintf(&msg, msg.len, "realpath '%s' failed: %s", p, strerror(err));
+        return makeTupleIntStr(fsErrnoCode(err), fmtSlice(&msg, n, "realpath failed"));
+    };
+    defer std.c.free(@ptrCast(resolved));
+    return makeTupleIntStr(0, std.mem.span(resolved));
+}
+
+pub export fn tky_fs_write_file_exclusive(path: ?[*:0]const u8, data: ?[*]const u8, len: usize, mode: i64) callconv(.c) TkyVal {
+    const p = path orelse return makeTupleIntStr(7, "writeFileExclusive path must not be empty");
+    if (p[0] == 0) return makeTupleIntStr(7, "writeFileExclusive path must not be empty");
+    if (mode < 0 or mode > 0o777) return makeTupleIntStr(7, "invalid file mode");
+
+    const open_mode: c_int = @intCast(mode & 0o600);
+    const fd = std.c.open(
+        p,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
+        open_mode,
+    );
+    if (fd < 0) {
+        const err = std.c._errno().*;
+        var code = fsErrnoCode(err);
+        if (err == @backingInt(std.c.E.LOOP)) {
+            var st: FsStat = undefined;
+            if (lstatPath(p, &st) == 0 and std.c.S.ISLNK(statModeU32(&st))) {
+                code = 2;
+            }
+        }
+        var msg: [512]u8 = undefined;
+        const n = snprintf(&msg, msg.len, "writeFileExclusive '%s' failed: %s", p, strerror(err));
+        return makeTupleIntStr(code, fmtSlice(&msg, n, "writeFileExclusive failed"));
+    }
+
+    if (len > 0) {
+        if (data) |ptr| {
+            if (!writeAllFdLoop(fd, ptr, len)) {
+                const err = std.c._errno().*;
+                _ = std.c.close(fd);
+                _ = std.c.unlink(p);
+                var msg: [512]u8 = undefined;
+                const n = snprintf(&msg, msg.len, "write failed for '%s': %s", p, strerror(err));
+                return makeTupleIntStr(fsErrnoCode(err), fmtSlice(&msg, n, "write failed"));
+            }
+        }
+    }
+
+    if (std.c.fchmod(fd, @intCast(mode)) != 0) {
+        const err = std.c._errno().*;
+        _ = std.c.close(fd);
+        _ = std.c.unlink(p);
+        var msg: [512]u8 = undefined;
+        const n = snprintf(&msg, msg.len, "fchmod failed for '%s': %s", p, strerror(err));
+        return makeTupleIntStr(fsErrnoCode(err), fmtSlice(&msg, n, "fchmod failed"));
+    }
+
+    if (std.c.close(fd) != 0) {
+        const err = std.c._errno().*;
+        _ = std.c.unlink(p);
+        var msg: [512]u8 = undefined;
+        const n = snprintf(&msg, msg.len, "close failed for '%s': %s", p, strerror(err));
+        return makeTupleIntStr(fsErrnoCode(err), fmtSlice(&msg, n, "close failed"));
+    }
+
+    return makeTupleIntStr(0, "");
+}
+
+pub export fn tky_fs_mkstemp(dir: ?[*:0]const u8, prefix: ?[*:0]const u8, mode: i64) callconv(.c) TkyVal {
+    const d = dir orelse return makeTupleIntStr(7, "mkstemp directory must not be empty");
+    const pf = prefix orelse return makeTupleIntStr(7, "mkstemp prefix must not be null");
+    const dir_s = std.mem.span(d);
+    const pref_s = std.mem.span(pf);
+    if (dir_s.len == 0) return makeTupleIntStr(7, "mkstemp directory must not be empty");
+    if (std.mem.indexOfScalar(u8, pref_s, '/') != null or
+        std.mem.indexOfScalar(u8, pref_s, '\\') != null or
+        std.mem.eql(u8, pref_s, ".") or
+        std.mem.eql(u8, pref_s, ".."))
+    {
+        return makeTupleIntStr(7, "mkstemp prefix must be a plain filename segment");
+    }
+    if (mode < 0 or mode > 0o777) return makeTupleIntStr(7, "invalid file mode");
+
+    const need_slash = dir_s[dir_s.len - 1] != '/';
+    const base_len = dir_s.len + @as(usize, @intFromBool(need_slash)) + pref_s.len;
+    const total_len = std.math.add(usize, base_len, 17) catch return makeTupleIntStr(7, "mkstemp path length overflow");
+    const cand_raw = std.c.malloc(total_len) orelse return makeTupleIntStr(9, "out of memory in mkstemp");
+    defer std.c.free(cand_raw);
+    const cand: [*]u8 = @ptrCast(cand_raw);
+    @memcpy(cand[0..dir_s.len], dir_s);
+    var pos: usize = dir_s.len;
+    if (need_slash) {
+        cand[pos] = '/';
+        pos += 1;
+    }
+    if (pref_s.len > 0) {
+        @memcpy(cand[pos .. pos + pref_s.len], pref_s);
+        pos += pref_s.len;
+    }
+
+    const hex_chars = "0123456789abcdef";
+    const open_mode: c_int = @intCast(mode & 0o600);
+    var attempt: u32 = 0;
+    while (attempt < 64) : (attempt += 1) {
+        var rnd: [8]u8 = undefined;
+        if (fillOsCsprng(&rnd, rnd.len) != 0) {
+            return makeTupleIntStr(9, "OS CSPRNG failed in mkstemp");
+        }
+        for (0..8) |i| {
+            cand[pos + i * 2] = hex_chars[rnd[i] >> 4];
+            cand[pos + i * 2 + 1] = hex_chars[rnd[i] & 0x0f];
+        }
+        cand[pos + 16] = 0;
+        const cand_z: [*:0]const u8 = @ptrCast(cand);
+        const fd = std.c.open(
+            cand_z,
+            .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
+            open_mode,
+        );
+        if (fd >= 0) {
+            if (std.c.fchmod(fd, @intCast(mode)) != 0) {
+                const err = std.c._errno().*;
+                _ = std.c.close(fd);
+                _ = std.c.unlink(cand_z);
+                var msg: [512]u8 = undefined;
+                const n = snprintf(&msg, msg.len, "fchmod failed for '%s': %s", cand_z, strerror(err));
+                return makeTupleIntStr(fsErrnoCode(err), fmtSlice(&msg, n, "fchmod failed"));
+            }
+            if (std.c.close(fd) != 0) {
+                const err = std.c._errno().*;
+                _ = std.c.unlink(cand_z);
+                var msg: [512]u8 = undefined;
+                const n = snprintf(&msg, msg.len, "close failed for '%s': %s", cand_z, strerror(err));
+                return makeTupleIntStr(fsErrnoCode(err), fmtSlice(&msg, n, "close failed"));
+            }
+            return makeTupleIntStr(0, cand[0 .. pos + 16]);
+        }
+        const err = std.c._errno().*;
+        if (err == EEXIST) continue;
+        var msg: [512]u8 = undefined;
+        const n = snprintf(&msg, msg.len, "mkstemp in '%s' failed: %s", d, strerror(err));
+        return makeTupleIntStr(fsErrnoCode(err), fmtSlice(&msg, n, "mkstemp failed"));
+    }
+    return makeTupleIntStr(2, "mkstemp exhausted retries");
+}
+
+comptime {
+    _ = &tky_fs_stat_ex;
+    _ = &tky_fs_link;
+    _ = &tky_fs_realpath;
+    _ = &tky_fs_write_file_exclusive;
+    _ = &tky_fs_mkstemp;
+}

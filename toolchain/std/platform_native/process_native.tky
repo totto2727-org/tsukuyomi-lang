@@ -1,0 +1,274 @@
+-- Native and mock implementations of @platform.Process (@platform_native)
+
+foreign c "tky_proc_spawn_piped" fn rtProcSpawnPiped : String -> String -> Array String -> Array (String, String) -> Bool -> (Int, Int, Int, String) with { Proc }
+foreign c "tky_proc_read_stdout" fn rtProcReadStdout : Int -> Int -> (Int, String) with { Proc }
+foreign c "tky_proc_read_stderr" fn rtProcReadStderr : Int -> Int -> (Int, String) with { Proc }
+foreign c "tky_proc_try_wait" fn rtProcTryWait : Int -> (Int, Int, Int) with { Proc }
+foreign c "tky_proc_terminate" fn rtProcTerminate : Int -> Int -> (Int, Int, Int) with { Proc }
+
+fn validateArgsNoNul : Array String -> Int -> Int -> Unit ! [@platform.PlatformError]
+fn validateArgsNoNul args i n =
+  if i < 0 || i >= n || i >= @array.len args then ()
+  else
+    let _ = assertNoNul (@array.at args i)
+    validateArgsNoNul args (i + 1) n
+
+fn validateEnvEntries : Array (String, String) -> Int -> Int -> Unit ! [@platform.PlatformError]
+fn validateEnvEntries env i n =
+  if i < 0 || i >= n || i >= @array.len env then ()
+  else
+    let (k, v) = @array.at env i
+    let _ = assertNoNul k
+    let _ = assertNoNul v
+    if @str.len k == 0 then
+      raise (@platform.PlatformError {
+        kind = @platform.InvalidInput,
+        message = "env key must not be empty"
+      })
+    else if @str.contains k "=" then
+      raise (@platform.PlatformError {
+        kind = @platform.InvalidInput,
+        message = "env key must not contain '=': " ++ k
+      })
+    else
+      validateEnvEntries env (i + 1) n
+
+fn decodeProcessStatus : Int -> Int -> @platform.ProcessStatus
+fn decodeProcessStatus kind val =
+  if kind == 0 then @platform.Running
+  else if kind == 2 then @platform.Signaled val
+  else @platform.Exited val
+
+fn nativeSpawnPiped : String -> Array String -> @platform.ProcessSpawnOptions -> @platform.PipedProcess ! [@platform.PlatformError] with { Proc }
+fn nativeSpawnPiped prog args opts =
+  let _ = assertNoNul prog
+  if @str.len prog == 0 then
+    raise (@platform.PlatformError {
+      kind = @platform.InvalidInput,
+      message = "program path must not be empty"
+    })
+  else
+    let cwdStr =
+      match opts.cwd with
+        | Some c ->
+          let _ = assertNoNul c
+          c
+        | None -> ""
+    let _ = validateArgsNoNul args 0 (@array.len args)
+    let _ = validateEnvEntries opts.env 0 (@array.len opts.env)
+    let (code, handleId, pid, msg) = rtProcSpawnPiped prog cwdStr args opts.env opts.inheritEnv
+    if code == 0 then
+      @platform.PipedProcess { id = handleId, pid = pid }
+    else
+      raise (codeToPlatformError code msg)
+
+fn nativeReadStdout : @platform.PipedProcess -> Int -> String ! [@platform.PlatformError] with { Proc }
+fn nativeReadStdout proc maxBytes =
+  let (code, data) = rtProcReadStdout proc.id maxBytes
+  if code == 0 then data
+  else raise (codeToPlatformError code data)
+
+fn nativeReadStderr : @platform.PipedProcess -> Int -> String ! [@platform.PlatformError] with { Proc }
+fn nativeReadStderr proc maxBytes =
+  let (code, data) = rtProcReadStderr proc.id maxBytes
+  if code == 0 then data
+  else raise (codeToPlatformError code data)
+
+fn nativeTryWait : @platform.PipedProcess -> @platform.ProcessStatus ! [@platform.PlatformError] with { Proc }
+fn nativeTryWait proc =
+  let (code, kind, val) = rtProcTryWait proc.id
+  if code == 0 then decodeProcessStatus kind val
+  else raise (codeToPlatformError code "tryWait failed")
+
+fn nativeTerminate : @platform.PipedProcess -> Int -> @platform.ProcessStatus ! [@platform.PlatformError] with { Proc }
+fn nativeTerminate proc graceMs =
+  let (code, kind, val) = rtProcTerminate proc.id graceMs
+  if code == 0 then decodeProcessStatus kind val
+  else raise (codeToPlatformError code "terminate failed")
+
+pub layer NativeProcess : @platform.Process with { Proc } = {
+  spawnPiped = \prog args opts -> nativeSpawnPiped prog args opts,
+  readStdout = \proc maxBytes -> nativeReadStdout proc maxBytes,
+  readStderr = \proc maxBytes -> nativeReadStderr proc maxBytes,
+  tryWait = \proc -> nativeTryWait proc,
+  terminate = \proc graceMs -> nativeTerminate proc graceMs
+}
+
+-- ---- In-memory mockable layer (MockProcess) ----
+
+pub(all) record MockProcessSpec {
+  stdoutChunks : Array String,
+  stderrChunks : Array String,
+  exitStatus : @platform.ProcessStatus,
+  ignoreTerm : Bool
+}
+
+record MockProcInstance {
+  stdoutChunks : Array String,
+  stderrChunks : Array String,
+  stdoutIdx : Int,
+  stderrIdx : Int,
+  exitStatus : @platform.ProcessStatus,
+  ignoreTerm : Bool,
+  terminated : Bool,
+  termStatus : @platform.ProcessStatus
+}
+
+pub type MockProcessRegistry =
+  | MockProcessRegistry Semaphore (MutableMap String MockProcessSpec) (MutableMap Int MockProcInstance) Ref
+
+pub fn makeMockProcess : Unit -> MockProcessRegistry with { Async, Mut }
+pub fn makeMockProcess () =
+  MockProcessRegistry (@semaphore.make 1) (@mutableMap.new ()) (@mutableMap.new ()) (@ref.new 1)
+
+pub fn clearMockProcess : MockProcessRegistry -> Unit with { Async, Mut }
+pub fn clearMockProcess reg =
+  match reg with
+    | MockProcessRegistry sem specs instances _ ->
+      @semaphore.withPermits sem 1 (\() ->
+        let _ = @mutableMap.clear specs
+        @mutableMap.clear instances)
+
+pub fn mockProcessRegister : MockProcessRegistry -> String -> MockProcessSpec -> Unit with { Async, Mut }
+pub fn mockProcessRegister reg prog spec =
+  match reg with
+    | MockProcessRegistry sem specs _ _ ->
+      @semaphore.withPermits sem 1 (\() -> @mutableMap.set specs prog spec)
+
+fn mockSpawnPiped : MockProcessRegistry -> String -> Array String -> @platform.ProcessSpawnOptions -> @platform.PipedProcess ! [@platform.PlatformError] with { Async, Mut }
+fn mockSpawnPiped reg prog _args _opts =
+  match reg with
+    | MockProcessRegistry sem specs instances nextId ->
+      let res = @semaphore.withPermits sem 1 (\() ->
+        match @mutableMap.getOpt specs prog with
+          | None ->
+            Err (@platform.PlatformError {
+              kind = @platform.NotFound,
+              message = "unregistered mock process: " ++ prog
+            })
+          | Some spec ->
+            let id = @ref.get nextId
+            let _ = @ref.set nextId (id + 1)
+            let _ = @mutableMap.set instances id (MockProcInstance {
+              stdoutChunks = spec.stdoutChunks,
+              stderrChunks = spec.stderrChunks,
+              stdoutIdx = 0,
+              stderrIdx = 0,
+              exitStatus = spec.exitStatus,
+              ignoreTerm = spec.ignoreTerm,
+              terminated = false,
+              termStatus = @platform.Running
+            })
+            Ok (@platform.PipedProcess { id = id, pid = 10000 + id }))
+      match res with
+        | Ok proc -> proc
+        | Err e -> raise e
+
+fn mockReadStream : MockProcessRegistry -> @platform.PipedProcess -> Int -> Bool -> String ! [@platform.PlatformError] with { Async, Mut }
+fn mockReadStream reg proc maxBytes isStderr =
+  if maxBytes <= 0 then
+    raise (@platform.PlatformError { kind = @platform.InvalidInput, message = "maxBytes must be positive" })
+  else
+    match reg with
+      | MockProcessRegistry sem _ instances _ ->
+        let res = @semaphore.withPermits sem 1 (\() ->
+          match @mutableMap.getOpt instances proc.id with
+            | None ->
+              Err (@platform.PlatformError { kind = @platform.InvalidInput, message = "invalid process handle" })
+            | Some inst ->
+              if inst.terminated then
+                Ok ""
+              else if isStderr then
+                if inst.stderrIdx < 0 || inst.stderrIdx >= @array.len inst.stderrChunks then Ok ""
+                else
+                  let chunk = @array.at inst.stderrChunks inst.stderrIdx
+                  let _ = @mutableMap.set instances proc.id (MockProcInstance {
+                    stdoutChunks = inst.stdoutChunks,
+                    stderrChunks = inst.stderrChunks,
+                    stdoutIdx = inst.stdoutIdx,
+                    stderrIdx = inst.stderrIdx + 1,
+                    exitStatus = inst.exitStatus,
+                    ignoreTerm = inst.ignoreTerm,
+                    terminated = inst.terminated,
+                    termStatus = inst.termStatus
+                  })
+                  Ok chunk
+              else
+                if inst.stdoutIdx < 0 || inst.stdoutIdx >= @array.len inst.stdoutChunks then Ok ""
+                else
+                  let chunk = @array.at inst.stdoutChunks inst.stdoutIdx
+                  let _ = @mutableMap.set instances proc.id (MockProcInstance {
+                    stdoutChunks = inst.stdoutChunks,
+                    stderrChunks = inst.stderrChunks,
+                    stdoutIdx = inst.stdoutIdx + 1,
+                    stderrIdx = inst.stderrIdx,
+                    exitStatus = inst.exitStatus,
+                    ignoreTerm = inst.ignoreTerm,
+                    terminated = inst.terminated,
+                    termStatus = inst.termStatus
+                  })
+                  Ok chunk)
+        match res with
+          | Ok data -> data
+          | Err e -> raise e
+
+fn mockTryWait : MockProcessRegistry -> @platform.PipedProcess -> @platform.ProcessStatus ! [@platform.PlatformError] with { Async, Mut }
+fn mockTryWait reg proc =
+  match reg with
+    | MockProcessRegistry sem _ instances _ ->
+      let res = @semaphore.withPermits sem 1 (\() ->
+        match @mutableMap.getOpt instances proc.id with
+          | None ->
+            Err (@platform.PlatformError { kind = @platform.InvalidInput, message = "invalid process handle" })
+          | Some inst ->
+            if inst.terminated then Ok inst.termStatus
+            else if inst.stdoutIdx < @array.len inst.stdoutChunks || inst.stderrIdx < @array.len inst.stderrChunks then
+              Ok @platform.Running
+            else
+              Ok inst.exitStatus)
+      match res with
+        | Ok st -> st
+        | Err e -> raise e
+
+fn mockTerminate : MockProcessRegistry -> @platform.PipedProcess -> Int -> @platform.ProcessStatus ! [@platform.PlatformError] with { Async, Mut }
+fn mockTerminate reg proc _graceMs =
+  match reg with
+    | MockProcessRegistry sem _ instances _ ->
+      let res = @semaphore.withPermits sem 1 (\() ->
+        match @mutableMap.getOpt instances proc.id with
+          | None ->
+            Err (@platform.PlatformError { kind = @platform.InvalidInput, message = "invalid process handle" })
+          | Some inst ->
+            if inst.terminated then Ok inst.termStatus
+            else
+              let finalSt =
+                if @platform.isProcessRunning inst.exitStatus then
+                  if inst.ignoreTerm then @platform.Signaled 9 else @platform.Signaled 15
+                else
+                  inst.exitStatus
+              let _ = @mutableMap.set instances proc.id (MockProcInstance {
+                stdoutChunks = inst.stdoutChunks,
+                stderrChunks = inst.stderrChunks,
+                stdoutIdx = inst.stdoutIdx,
+                stderrIdx = inst.stderrIdx,
+                exitStatus = inst.exitStatus,
+                ignoreTerm = inst.ignoreTerm,
+                terminated = true,
+                termStatus = finalSt
+              })
+              Ok finalSt)
+      match res with
+        | Ok st -> st
+        | Err e -> raise e
+
+pub scoped layer MockProcess : @platform.Process with { Async, Mut } = {
+  acquire = makeMockProcess (),
+  release = \reg -> clearMockProcess reg,
+  make = \reg -> {
+    spawnPiped = \prog args opts -> mockSpawnPiped reg prog args opts,
+    readStdout = \proc maxBytes -> mockReadStream reg proc maxBytes false,
+    readStderr = \proc maxBytes -> mockReadStream reg proc maxBytes true,
+    tryWait = \proc -> mockTryWait reg proc,
+    terminate = \proc graceMs -> mockTerminate reg proc graceMs
+  }
+}

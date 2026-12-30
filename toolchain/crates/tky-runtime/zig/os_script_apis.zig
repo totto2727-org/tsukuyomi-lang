@@ -1930,3 +1930,771 @@ pub export fn tky_proc_pipe(lhs: TkyVal, rhs: TkyVal, out: *TkyOutcome) callconv
     rc.release(r_out_v);
     return .ok;
 }
+
+// ============================================================================
+// Additive Piped Long-Lived Child Process Support (GAP-09)
+// Canonical error codes:
+//   0 = Ok
+//   1 = NotFound (ENOENT)
+//   2 = AlreadyExists (EEXIST)
+//   3 = PermissionDenied (EACCES / EPERM)
+//   4 = IsDir (EISDIR)
+//   5 = NotDir (ENOTDIR)
+//   7 = InvalidInput
+//   8 = ExecutionFailed
+// ProcessStatus codes:
+//   0 = Running
+//   1 = Exited(exitCode)
+//   2 = Signaled(signal)
+// ============================================================================
+
+const SIG_KILL: c_int = @backingInt(std.c.SIG.KILL);
+const ECHILD: c_int = @backingInt(std.c.E.CHILD);
+const ESRCH: c_int = @backingInt(std.c.E.SRCH);
+
+fn procErrnoCode(err: c_int) i64 {
+    if (err == @backingInt(std.c.E.NOENT)) return 1;
+    if (err == @backingInt(std.c.E.EXIST)) return 2;
+    if (err == @backingInt(std.c.E.ACCES) or err == @backingInt(std.c.E.PERM)) return 3;
+    if (err == @backingInt(std.c.E.ISDIR)) return 4;
+    if (err == @backingInt(std.c.E.NOTDIR)) return 5;
+    if (err == @backingInt(std.c.E.INVAL) or err == @backingInt(std.c.E.NAMETOOLONG) or err == @backingInt(std.c.E.LOOP)) return 7;
+    return 8;
+}
+
+fn fmtProcSlice(buf: *[512]u8, raw_len: c_int, fallback: []const u8) []const u8 {
+    if (raw_len <= 0) return fallback;
+    const n: usize = @min(@as(usize, @intCast(raw_len)), buf.len - 1);
+    return buf[0..n];
+}
+
+fn makeTuple2(a: i64, b: TkyVal) TkyVal {
+    const fields = [_]TkyVal{ abi.tkyInt(a), b };
+    const tup = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 2, &fields);
+    rc.release(b);
+    return tup;
+}
+
+fn makeTuple2Str(a: i64, msg: []const u8) TkyVal {
+    const s = string.tky_str_new(if (msg.len > 0) msg.ptr else "", msg.len);
+    return makeTuple2(a, s);
+}
+
+fn makeTuple3Int(a: i64, b: i64, c: i64) TkyVal {
+    const fields = [_]TkyVal{ abi.tkyInt(a), abi.tkyInt(b), abi.tkyInt(c) };
+    return rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 3, &fields);
+}
+
+fn makeTuple4Spawn(code: i64, handle: i64, pid: i64, msg: []const u8) TkyVal {
+    const s = string.tky_str_new(if (msg.len > 0) msg.ptr else "", msg.len);
+    const fields = [_]TkyVal{ abi.tkyInt(code), abi.tkyInt(handle), abi.tkyInt(pid), s };
+    const tup = rc.tky_box_new(abi.TKY_OBJ_TUPLE, 0, 4, &fields);
+    rc.release(s);
+    return tup;
+}
+
+fn decodeWaitStatus(status: c_int) struct { kind: i64, val: i64 } {
+    const raw: u32 = @bitCast(status);
+    if (std.c.W.IFEXITED(raw)) {
+        return .{ .kind = 1, .val = @intCast(std.c.W.EXITSTATUS(raw)) };
+    }
+    if (std.c.W.IFSIGNALED(raw)) {
+        return .{ .kind = 2, .val = @intCast(@backingInt(std.c.W.TERMSIG(raw))) };
+    }
+    return .{ .kind = 1, .val = @intCast(waitExitCode(status)) };
+}
+
+fn buildPipedArgv(prog_z: [*:0]const u8, args_list: TkyVal, err_code: *i64, err_buf: *[512]u8) ?OwnedArgv {
+    var argc_extra = collections.tky_array_len(args_list);
+    if (argc_extra < 0) argc_extra = 0;
+    const extra_n: usize = @intCast(argc_extra);
+    if (extra_n > std.math.maxInt(usize) - 2) rc.tky_oom_abort("buildPipedArgv");
+    const total = extra_n + 2;
+    const argv: [*:null]?[*:0]const u8 = @ptrCast(@alignCast(rc.xcalloc(total, @sizeOf(?[*:0]const u8), "buildPipedArgv").?));
+    const retained: ?[*]TkyVal = if (extra_n > 0)
+        @ptrCast(@alignCast(rc.xcalloc(extra_n, @sizeOf(TkyVal), "buildPipedArgv")))
+    else
+        null;
+    argv[0] = prog_z;
+    for (0..extra_n) |i| {
+        const val = collections.tky_array_get(args_list, @intCast(i));
+        retained.?[i] = val;
+        argv[i + 1] = string.strAsCstrNoNul(val) orelse {
+            for (0..i + 1) |j| rc.release(retained.?[j]);
+            std.c.free(retained);
+            std.c.free(@ptrCast(argv));
+            err_code.* = 7;
+            _ = snprintf(err_buf, err_buf.len, "process argument contains embedded NUL byte");
+            return null;
+        };
+    }
+    argv[extra_n + 1] = null;
+    return .{ .argv = argv, .retained = retained, .extra_n = extra_n };
+}
+
+fn buildPipedEnv(env_arr: TkyVal, inherit_env: bool, err_code: *i64, err_buf: *[512]u8) ?OwnedEnv {
+    const raw_len = collections.tky_array_len(env_arr);
+    const n_over: usize = if (raw_len > 0) @intCast(raw_len) else 0;
+
+    var over_items: ?[*]EnvEntry = null;
+    var over_len: usize = 0;
+    defer {
+        if (over_items) |items| {
+            for (0..over_len) |i| std.c.free(items[i].entry_z);
+            std.c.free(@ptrCast(items));
+        }
+    }
+
+    if (n_over > 0) {
+        over_items = @ptrCast(@alignCast(rc.xcalloc(n_over, @sizeOf(EnvEntry), "buildPipedEnv").?));
+        for (0..n_over) |i| {
+            const pair = collections.tky_array_get(env_arr, @intCast(i));
+            defer rc.release(pair);
+            const k_val = rc.tky_box_get(pair, 0);
+            defer rc.release(k_val);
+            const v_val = rc.tky_box_get(pair, 1);
+            defer rc.release(v_val);
+            const k_z = string.strAsCstrNoNul(k_val) orelse {
+                err_code.* = 7;
+                _ = snprintf(err_buf, err_buf.len, "env key contains embedded NUL byte");
+                return null;
+            };
+            const v_z = string.strAsCstrNoNul(v_val) orelse {
+                err_code.* = 7;
+                _ = snprintf(err_buf, err_buf.len, "env value contains embedded NUL byte");
+                return null;
+            };
+            const k_slice = std.mem.span(k_z);
+            const v_slice = std.mem.span(v_z);
+            if (k_slice.len == 0) {
+                err_code.* = 7;
+                _ = snprintf(err_buf, err_buf.len, "env key must not be empty");
+                return null;
+            }
+            if (std.mem.indexOfScalar(u8, k_slice, '=') != null) {
+                err_code.* = 7;
+                _ = snprintf(err_buf, err_buf.len, "env key must not contain '='");
+                return null;
+            }
+            const total_len = k_slice.len + 1 + v_slice.len + 1;
+            const entry_raw = std.c.malloc(total_len) orelse rc.tky_oom_abort("buildPipedEnv");
+            const entry_buf: [*]u8 = @ptrCast(entry_raw);
+            @memcpy(entry_buf[0..k_slice.len], k_slice);
+            entry_buf[k_slice.len] = '=';
+            @memcpy(entry_buf[k_slice.len + 1 .. k_slice.len + 1 + v_slice.len], v_slice);
+            entry_buf[total_len - 1] = 0;
+            const entry_z: [*:0]u8 = @ptrCast(entry_buf);
+            var replaced = false;
+            for (0..over_len) |j| {
+                if (std.mem.eql(u8, over_items.?[j].key, k_slice)) {
+                    std.c.free(over_items.?[j].entry_z);
+                    over_items.?[j] = .{ .key = entry_buf[0..k_slice.len], .entry_z = entry_z };
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                over_items.?[over_len] = .{ .key = entry_buf[0..k_slice.len], .entry_z = entry_z };
+                over_len += 1;
+            }
+        }
+    }
+
+    var parent_count: usize = 0;
+    const parent = if (inherit_env) getEnviron() else null;
+    if (parent) |ep| {
+        while (ep[parent_count] != null) : (parent_count += 1) {}
+    }
+    const max_total = parent_count + over_len + 1;
+    const envp: [*:null]?[*:0]const u8 = @ptrCast(@alignCast(rc.xcalloc(max_total, @sizeOf(?[*:0]const u8), "buildPipedEnv").?));
+    const transferred = over_len;
+    const allocated: ?[*][*:0]u8 = if (transferred > 0)
+        @ptrCast(@alignCast(rc.xcalloc(transferred, @sizeOf([*:0]u8), "buildPipedEnv")))
+    else
+        null;
+
+    var pos: usize = 0;
+    if (parent) |ep| {
+        for (0..parent_count) |i| {
+            const ent = ep[i] orelse continue;
+            var shadowed = false;
+            for (0..transferred) |j| {
+                if (keyMatchesEnvEntry(ent, over_items.?[j].key)) {
+                    shadowed = true;
+                    break;
+                }
+            }
+            if (!shadowed) {
+                envp[pos] = ent;
+                pos += 1;
+            }
+        }
+    }
+    for (0..transferred) |j| {
+        envp[pos] = over_items.?[j].entry_z;
+        allocated.?[j] = over_items.?[j].entry_z;
+        pos += 1;
+    }
+    envp[pos] = null;
+    if (over_items) |items| {
+        std.c.free(@ptrCast(items));
+        over_items = null;
+        over_len = 0;
+    }
+    return .{ .envp = envp, .allocated = allocated, .alloc_len = transferred };
+}
+
+fn spawnPipedChildPosix(
+    prog_z: [*:0]const u8,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]const u8,
+    cwd_z: ?[*:0]const u8,
+    stdin_fd: std.c.fd_t,
+    stdout_fd: std.c.fd_t,
+    stderr_fd: std.c.fd_t,
+) struct { pid: std.c.pid_t, err: c_int } {
+    var pid: std.c.pid_t = 0;
+    var spawn_rc: c_int = 0;
+    if (comptime is_darwin) {
+        var attr: std.c.posix_spawnattr_t = undefined;
+        const attr_rc = std.c.posix_spawnattr_init(&attr);
+        defer if (attr_rc == 0) {
+            _ = std.c.posix_spawnattr_destroy(&attr);
+        };
+        if (attr_rc == 0) {
+            _ = std.c.posix_spawnattr_setflags(&attr, .{ .CLOEXEC_DEFAULT = true });
+        }
+        var actions: SpawnFileActions = undefined;
+        const act_rc = posix_spawn_file_actions_init(&actions);
+        defer if (act_rc == 0) {
+            _ = posix_spawn_file_actions_destroy(&actions);
+        };
+        if (attr_rc == 0 and act_rc == 0) {
+            spawn_rc = posix_spawn_file_actions_adddup2(&actions, stdin_fd, STDIN_FILENO);
+            if (spawn_rc == 0) spawn_rc = posix_spawn_file_actions_adddup2(&actions, stdout_fd, STDOUT_FILENO);
+            if (spawn_rc == 0) spawn_rc = posix_spawn_file_actions_adddup2(&actions, stderr_fd, STDERR_FILENO);
+            if (spawn_rc == 0) {
+                if (cwd_z) |c| spawn_rc = posix_spawn_file_actions_addchdir_np(&actions, c);
+            }
+            if (spawn_rc == 0) {
+                spawn_rc = posix_spawnp(&pid, prog_z, &actions, @ptrCast(&attr), argv, envp);
+            }
+        } else {
+            spawn_rc = if (attr_rc != 0) attr_rc else act_rc;
+        }
+    } else {
+        var actions: SpawnFileActions = .{};
+        const act_rc = posix_spawn_file_actions_init(&actions);
+        defer if (act_rc == 0) {
+            _ = posix_spawn_file_actions_destroy(&actions);
+        };
+        if (act_rc == 0) {
+            addLinuxCloseExcept(&actions, stdin_fd, stdout_fd, stderr_fd);
+            spawn_rc = posix_spawn_file_actions_adddup2(&actions, stdin_fd, STDIN_FILENO);
+            if (spawn_rc == 0) spawn_rc = posix_spawn_file_actions_adddup2(&actions, stdout_fd, STDOUT_FILENO);
+            if (spawn_rc == 0) spawn_rc = posix_spawn_file_actions_adddup2(&actions, stderr_fd, STDERR_FILENO);
+            if (spawn_rc == 0) {
+                if (stdin_fd >= 3 and stdin_fd != stdout_fd and stdin_fd != stderr_fd) {
+                    _ = posix_spawn_file_actions_addclose(&actions, stdin_fd);
+                }
+                if (stdout_fd >= 3 and stdout_fd != stderr_fd) {
+                    _ = posix_spawn_file_actions_addclose(&actions, stdout_fd);
+                }
+                if (stderr_fd >= 3) {
+                    _ = posix_spawn_file_actions_addclose(&actions, stderr_fd);
+                }
+            }
+            if (spawn_rc == 0) {
+                if (cwd_z) |c| spawn_rc = posix_spawn_file_actions_addchdir_np(&actions, c);
+            }
+            if (spawn_rc == 0) {
+                spawn_rc = posix_spawnp(&pid, prog_z, &actions, null, argv, envp);
+            }
+        } else {
+            spawn_rc = act_rc;
+        }
+    }
+    return .{ .pid = pid, .err = spawn_rc };
+}
+
+const PipedProc = struct {
+    handle_id: i64 = 0,
+    refs: u32 = 1,
+    closed: bool = false,
+    pid: std.c.pid_t = 0,
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    stdout_read_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    stderr_read_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    stdout_fd: std.c.fd_t = -1,
+    stderr_fd: std.c.fd_t = -1,
+    stdout_eof: bool = false,
+    stderr_eof: bool = false,
+    reaped: bool = false,
+    exit_kind: i64 = 0,
+    exit_val: i64 = 0,
+};
+
+const PipedDoneEntry = struct {
+    handle_id: i64 = 0,
+    exit_kind: i64 = 0,
+    exit_val: i64 = 0,
+};
+
+var g_piped_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_piped_next_id: i64 = 1;
+var g_piped_table: [512]?*PipedProc = @splat(null);
+var g_piped_done: [128]PipedDoneEntry = @splat(.{});
+var g_piped_done_idx: usize = 0;
+
+fn pipedAcquire(handle: i64) ?*PipedProc {
+    _ = std.c.pthread_mutex_lock(&g_piped_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_piped_mu);
+    for (g_piped_table) |slot| {
+        if (slot) |p| {
+            if (p.handle_id == handle) {
+                _ = @atomicRmw(u32, &p.refs, .Add, 1, .monotonic);
+                return p;
+            }
+        }
+    }
+    return null;
+}
+
+fn pipedDetach(handle: i64) ?*PipedProc {
+    _ = std.c.pthread_mutex_lock(&g_piped_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_piped_mu);
+    for (&g_piped_table) |*slot| {
+        if (slot.*) |p| {
+            if (p.handle_id == handle) {
+                slot.* = null;
+                return p;
+            }
+        }
+    }
+    return null;
+}
+
+fn pipedRelease(p: *PipedProc) void {
+    const prev = @atomicRmw(u32, &p.refs, .Sub, 1, .acq_rel);
+    if (prev == 1) {
+        closeFd(&p.stdout_fd);
+        closeFd(&p.stderr_fd);
+        std.c.free(@ptrCast(p));
+    }
+}
+
+fn pipedRecordDone(handle_id: i64, exit_kind: i64, exit_val: i64) void {
+    _ = std.c.pthread_mutex_lock(&g_piped_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_piped_mu);
+    const idx = g_piped_done_idx % g_piped_done.len;
+    g_piped_done[idx] = .{
+        .handle_id = handle_id,
+        .exit_kind = exit_kind,
+        .exit_val = exit_val,
+    };
+    g_piped_done_idx +%= 1;
+}
+
+fn pipedLookupDone(handle_id: i64) ?PipedDoneEntry {
+    _ = std.c.pthread_mutex_lock(&g_piped_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_piped_mu);
+    for (g_piped_done) |ent| {
+        if (ent.handle_id == handle_id) return ent;
+    }
+    return null;
+}
+
+pub export fn tky_proc_spawn_piped(
+    prog: ?[*:0]const u8,
+    cwd: ?[*:0]const u8,
+    args_list: TkyVal,
+    env_arr: TkyVal,
+    inherit_env: bool,
+) callconv(.c) TkyVal {
+    const prog_z = prog orelse return makeTuple4Spawn(7, 0, 0, "program path must not be empty");
+    if (prog_z[0] == 0) return makeTuple4Spawn(7, 0, 0, "program path must not be empty");
+    const cwd_z: ?[*:0]const u8 = if (cwd) |c| (if (c[0] != 0) c else null) else null;
+
+    var err_code: i64 = 7;
+    var err_buf: [512]u8 = @splat(0);
+
+    var argv = buildPipedArgv(prog_z, args_list, &err_code, &err_buf) orelse {
+        return makeTuple4Spawn(err_code, 0, 0, std.mem.sliceTo(&err_buf, 0));
+    };
+    defer argv.deinit();
+
+    var env = buildPipedEnv(env_arr, inherit_env, &err_code, &err_buf) orelse {
+        return makeTuple4Spawn(err_code, 0, 0, std.mem.sliceTo(&err_buf, 0));
+    };
+    defer env.deinit();
+
+    fiber.enterFfiCurrent();
+    defer fiber.exitFfiCurrent();
+
+    var devnull_fd: std.c.fd_t = -1;
+    var stdout_pipe: [2]std.c.fd_t = .{ -1, -1 };
+    var stderr_pipe: [2]std.c.fd_t = .{ -1, -1 };
+    defer {
+        closeFd(&devnull_fd);
+        closeFd(&stdout_pipe[1]);
+        closeFd(&stderr_pipe[1]);
+    }
+
+    devnull_fd = openDevNullRead();
+    if (devnull_fd < 0) {
+        return makeTuple4Spawn(8, 0, 0, "failed to open /dev/null");
+    }
+    if (capturePipe(&stdout_pipe) != 0) {
+        return makeTuple4Spawn(8, 0, 0, "failed to create stdout pipe");
+    }
+    if (capturePipe(&stderr_pipe) != 0) {
+        closeFd(&stdout_pipe[0]);
+        return makeTuple4Spawn(8, 0, 0, "failed to create stderr pipe");
+    }
+    if (!moveFdAboveStdio(&stdout_pipe[0]) or
+        !moveFdAboveStdio(&stdout_pipe[1]) or
+        !moveFdAboveStdio(&stderr_pipe[0]) or
+        !moveFdAboveStdio(&stderr_pipe[1]))
+    {
+        closeFd(&stdout_pipe[0]);
+        closeFd(&stderr_pipe[0]);
+        return makeTuple4Spawn(8, 0, 0, "failed to relocate pipe descriptors");
+    }
+
+    const res = spawnPipedChildPosix(
+        prog_z,
+        argv.argv,
+        env.envp,
+        cwd_z,
+        devnull_fd,
+        stdout_pipe[1],
+        stderr_pipe[1],
+    );
+    closeFd(&devnull_fd);
+    closeFd(&stdout_pipe[1]);
+    closeFd(&stderr_pipe[1]);
+
+    if (res.err != 0) {
+        closeFd(&stdout_pipe[0]);
+        closeFd(&stderr_pipe[0]);
+        var msg: [512]u8 = undefined;
+        const n = snprintf(&msg, msg.len, "failed to spawn '%s': %s", prog_z, strerror(res.err));
+        return makeTuple4Spawn(procErrnoCode(res.err), 0, 0, fmtProcSlice(&msg, n, "failed to spawn process"));
+    }
+
+    const raw_proc = std.c.calloc(1, @sizeOf(PipedProc)) orelse {
+        _ = kill(res.pid, SIG_KILL);
+        var st: c_int = 0;
+        while (std.c.waitpid(res.pid, &st, 0) < 0 and std.c._errno().* == EINTR) {}
+        closeFd(&stdout_pipe[0]);
+        closeFd(&stderr_pipe[0]);
+        return makeTuple4Spawn(8, 0, 0, "out of memory allocating process handle");
+    };
+    const proc: *PipedProc = @ptrCast(@alignCast(raw_proc));
+    proc.* = .{
+        .pid = res.pid,
+        .stdout_fd = stdout_pipe[0],
+        .stderr_fd = stderr_pipe[0],
+    };
+
+    var assigned_id: i64 = 0;
+    {
+        _ = std.c.pthread_mutex_lock(&g_piped_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_piped_mu);
+        for (&g_piped_table) |*slot| {
+            if (slot.* == null) {
+                assigned_id = g_piped_next_id;
+                g_piped_next_id +%= 1;
+                if (g_piped_next_id <= 0) g_piped_next_id = 1;
+                proc.handle_id = assigned_id;
+                slot.* = proc;
+                break;
+            }
+        }
+    }
+    if (assigned_id == 0) {
+        _ = kill(res.pid, SIG_KILL);
+        var st: c_int = 0;
+        while (std.c.waitpid(res.pid, &st, 0) < 0 and std.c._errno().* == EINTR) {}
+        closeFd(&proc.stdout_fd);
+        closeFd(&proc.stderr_fd);
+        std.c.free(@ptrCast(proc));
+        return makeTuple4Spawn(8, 0, 0, "too many active piped processes");
+    }
+
+    return makeTuple4Spawn(0, assigned_id, @intCast(res.pid), "");
+}
+
+fn readPipedStream(handle: i64, max_bytes: i64, is_stderr: bool) TkyVal {
+    if (handle <= 0) return makeTuple2Str(7, "invalid process handle");
+    if (max_bytes <= 0) return makeTuple2Str(7, "maxBytes must be positive");
+    const cap: usize = @min(@as(usize, @intCast(max_bytes)), 1024 * 1024);
+
+    const p = pipedAcquire(handle) orelse {
+        if (pipedLookupDone(handle) != null) return makeTuple2Str(0, "");
+        return makeTuple2Str(7, "invalid process handle");
+    };
+    defer pipedRelease(p);
+
+    fiber.enterFfiCurrent();
+    defer fiber.exitFfiCurrent();
+
+    const read_mu = if (is_stderr) &p.stderr_read_mu else &p.stdout_read_mu;
+    _ = std.c.pthread_mutex_lock(read_mu);
+    defer _ = std.c.pthread_mutex_unlock(read_mu);
+
+    var fd: std.c.fd_t = -1;
+    {
+        _ = std.c.pthread_mutex_lock(&p.mu);
+        defer _ = std.c.pthread_mutex_unlock(&p.mu);
+        const eof = if (is_stderr) p.stderr_eof else p.stdout_eof;
+        fd = if (is_stderr) p.stderr_fd else p.stdout_fd;
+        if (eof or fd < 0) return makeTuple2Str(0, "");
+    }
+
+    var stack_buf: [16384]u8 = undefined;
+    var heap_buf: ?[*]u8 = null;
+    defer if (heap_buf) |hb| std.c.free(hb);
+    const buf_ptr: [*]u8 = if (cap <= stack_buf.len)
+        &stack_buf
+    else blk: {
+        const raw = std.c.malloc(cap) orelse return makeTuple2Str(8, "out of memory allocating read buffer");
+        heap_buf = @ptrCast(raw);
+        break :blk heap_buf.?;
+    };
+
+    const ready_mask: i16 = std.c.POLL.IN | std.c.POLL.HUP | std.c.POLL.ERR | std.c.POLL.NVAL;
+    while (true) {
+        if (@atomicLoad(bool, &p.closed, .acquire)) return makeTuple2Str(0, "");
+        var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+        const prc = std.c.poll(&pfd, 1, 50);
+        if (prc == 0) continue;
+        if (prc < 0) {
+            const err = std.c._errno().*;
+            if (err == EINTR) continue;
+            var msg: [512]u8 = undefined;
+            const n = snprintf(&msg, msg.len, "poll failed reading child pipe: %s", strerror(err));
+            return makeTuple2Str(8, fmtProcSlice(&msg, n, "poll failed"));
+        }
+        if ((pfd[0].revents & ready_mask) == 0) continue;
+        if ((pfd[0].revents & std.c.POLL.NVAL) != 0) {
+            return makeTuple2Str(0, "");
+        }
+        const nr = std.c.read(fd, buf_ptr, cap);
+        if (nr > 0) {
+            return makeTuple2Str(0, buf_ptr[0..@intCast(nr)]);
+        }
+        if (nr == 0) {
+            _ = std.c.pthread_mutex_lock(&p.mu);
+            if (is_stderr) {
+                p.stderr_eof = true;
+            } else {
+                p.stdout_eof = true;
+            }
+            _ = std.c.pthread_mutex_unlock(&p.mu);
+            return makeTuple2Str(0, "");
+        }
+        const err = std.c._errno().*;
+        if (err == EINTR or err == EAGAIN) continue;
+        var msg: [512]u8 = undefined;
+        const n = snprintf(&msg, msg.len, "read failed on child pipe: %s", strerror(err));
+        return makeTuple2Str(8, fmtProcSlice(&msg, n, "read failed"));
+    }
+}
+
+pub export fn tky_proc_read_stdout(handle: i64, max_bytes: i64) callconv(.c) TkyVal {
+    return readPipedStream(handle, max_bytes, false);
+}
+
+pub export fn tky_proc_read_stderr(handle: i64, max_bytes: i64) callconv(.c) TkyVal {
+    return readPipedStream(handle, max_bytes, true);
+}
+
+pub export fn tky_proc_try_wait(handle: i64) callconv(.c) TkyVal {
+    if (handle <= 0) return makeTuple3Int(7, 0, 0);
+    const p = pipedAcquire(handle) orelse {
+        if (pipedLookupDone(handle)) |d| return makeTuple3Int(0, d.exit_kind, d.exit_val);
+        return makeTuple3Int(7, 0, 0);
+    };
+    defer pipedRelease(p);
+
+    _ = std.c.pthread_mutex_lock(&p.mu);
+    defer _ = std.c.pthread_mutex_unlock(&p.mu);
+    if (p.reaped) return makeTuple3Int(0, p.exit_kind, p.exit_val);
+
+    var status: c_int = 0;
+    while (true) {
+        const w = std.c.waitpid(p.pid, &status, std.c.W.NOHANG);
+        if (w == 0) return makeTuple3Int(0, 0, 0);
+        if (w == p.pid) {
+            const dec = decodeWaitStatus(status);
+            p.reaped = true;
+            p.exit_kind = dec.kind;
+            p.exit_val = dec.val;
+            return makeTuple3Int(0, dec.kind, dec.val);
+        }
+        const err = std.c._errno().*;
+        if (err == EINTR) continue;
+        if (err == ECHILD) {
+            p.reaped = true;
+            p.exit_kind = 1;
+            p.exit_val = -1;
+            return makeTuple3Int(0, 1, -1);
+        }
+        return makeTuple3Int(8, 0, 0);
+    }
+}
+
+pub export fn tky_proc_terminate(handle: i64, grace_ms: i64) callconv(.c) TkyVal {
+    if (handle <= 0) return makeTuple3Int(7, 0, 0);
+    const p = pipedDetach(handle) orelse {
+        if (pipedLookupDone(handle)) |d| return makeTuple3Int(0, d.exit_kind, d.exit_val);
+        return makeTuple3Int(7, 0, 0);
+    };
+    defer pipedRelease(p);
+
+    @atomicStore(bool, &p.closed, true, .release);
+
+    fiber.enterFfiCurrent();
+    defer fiber.exitFfiCurrent();
+
+    var reaped = false;
+    var exit_kind: i64 = 0;
+    var exit_val: i64 = 0;
+
+    {
+        _ = std.c.pthread_mutex_lock(&p.mu);
+        defer _ = std.c.pthread_mutex_unlock(&p.mu);
+        if (p.reaped) {
+            reaped = true;
+            exit_kind = p.exit_kind;
+            exit_val = p.exit_val;
+        } else {
+            var status: c_int = 0;
+            while (true) {
+                const w = std.c.waitpid(p.pid, &status, std.c.W.NOHANG);
+                if (w == p.pid) {
+                    const dec = decodeWaitStatus(status);
+                    p.reaped = true;
+                    p.exit_kind = dec.kind;
+                    p.exit_val = dec.val;
+                    reaped = true;
+                    exit_kind = dec.kind;
+                    exit_val = dec.val;
+                    break;
+                }
+                if (w == 0) break;
+                const err = std.c._errno().*;
+                if (err == EINTR) continue;
+                if (err == ECHILD) {
+                    p.reaped = true;
+                    p.exit_kind = 1;
+                    p.exit_val = -1;
+                    reaped = true;
+                    exit_kind = 1;
+                    exit_val = -1;
+                }
+                break;
+            }
+        }
+    }
+
+    if (!reaped) {
+        const krc = kill(p.pid, SIG_TERM);
+        if (krc != 0 and std.c._errno().* == ESRCH) {
+            var status: c_int = 0;
+            while (true) {
+                const w = std.c.waitpid(p.pid, &status, std.c.W.NOHANG);
+                if (w == p.pid) {
+                    const dec = decodeWaitStatus(status);
+                    exit_kind = dec.kind;
+                    exit_val = dec.val;
+                    break;
+                }
+                if (w < 0 and std.c._errno().* == EINTR) continue;
+                exit_kind = 2;
+                exit_val = @intCast(SIG_TERM);
+                break;
+            }
+            reaped = true;
+            _ = std.c.pthread_mutex_lock(&p.mu);
+            p.reaped = true;
+            p.exit_kind = exit_kind;
+            p.exit_val = exit_val;
+            _ = std.c.pthread_mutex_unlock(&p.mu);
+        } else {
+            const clamped_grace: i64 = if (grace_ms < 0) 0 else @min(grace_ms, 60_000);
+            const deadline_ns = fiber.monotonicNowNs() + clamped_grace * 1_000_000;
+            while (!reaped) {
+                {
+                    _ = std.c.pthread_mutex_lock(&p.mu);
+                    defer _ = std.c.pthread_mutex_unlock(&p.mu);
+                    var status: c_int = 0;
+                    while (true) {
+                        const w = std.c.waitpid(p.pid, &status, std.c.W.NOHANG);
+                        if (w == p.pid) {
+                            const dec = decodeWaitStatus(status);
+                            p.reaped = true;
+                            p.exit_kind = dec.kind;
+                            p.exit_val = dec.val;
+                            reaped = true;
+                            exit_kind = dec.kind;
+                            exit_val = dec.val;
+                            break;
+                        }
+                        if (w == 0) break;
+                        const err = std.c._errno().*;
+                        if (err == EINTR) continue;
+                        if (err == ECHILD) {
+                            p.reaped = true;
+                            p.exit_kind = 1;
+                            p.exit_val = -1;
+                            reaped = true;
+                            exit_kind = 1;
+                            exit_val = -1;
+                        }
+                        break;
+                    }
+                }
+                if (reaped or fiber.monotonicNowNs() >= deadline_ns) break;
+                const req: std.c.timespec = .{ .sec = 0, .nsec = 10_000_000 };
+                _ = std.c.nanosleep(&req, null);
+            }
+
+            if (!reaped) {
+                _ = kill(p.pid, SIG_KILL);
+                var status: c_int = 0;
+                while (true) {
+                    const w = std.c.waitpid(p.pid, &status, 0);
+                    if (w == p.pid) {
+                        const dec = decodeWaitStatus(status);
+                        exit_kind = dec.kind;
+                        exit_val = dec.val;
+                        break;
+                    }
+                    const err = std.c._errno().*;
+                    if (err == EINTR) continue;
+                    exit_kind = 2;
+                    exit_val = @intCast(SIG_KILL);
+                    break;
+                }
+                _ = std.c.pthread_mutex_lock(&p.mu);
+                p.reaped = true;
+                p.exit_kind = exit_kind;
+                p.exit_val = exit_val;
+                _ = std.c.pthread_mutex_unlock(&p.mu);
+            }
+        }
+    }
+
+    pipedRecordDone(p.handle_id, exit_kind, exit_val);
+    return makeTuple3Int(0, exit_kind, exit_val);
+}
+
+comptime {
+    _ = &tky_proc_spawn_piped;
+    _ = &tky_proc_read_stdout;
+    _ = &tky_proc_read_stderr;
+    _ = &tky_proc_try_wait;
+    _ = &tky_proc_terminate;
+}

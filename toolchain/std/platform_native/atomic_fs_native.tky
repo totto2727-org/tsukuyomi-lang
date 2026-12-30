@@ -1,0 +1,663 @@
+-- Native and in-memory implementations of @platform.AtomicFileSystem (@platform_native)
+
+foreign c "tky_fs_stat_ex" fn rtFsStatEx : String -> Bool -> (Int, Array Int) with { Fs }
+foreign c "tky_fs_link" fn rtFsLink : String -> String -> (Int, String) with { Fs }
+foreign c "tky_fs_realpath" fn rtFsRealpath : String -> (Int, String) with { Fs }
+foreign c "tky_fs_write_file_exclusive" fn rtFsWriteFileExclusive : String -> MutableBuffer -> Int -> (Int, String) with { Fs }
+foreign c "tky_fs_mkstemp" fn rtFsMkstemp : String -> String -> Int -> (Int, String) with { Fs }
+
+fn fileKindFromCode : Int -> @platform.FileKind
+fn fileKindFromCode code =
+  if code == 1 then @platform.RegularFile
+  else if code == 2 then @platform.Directory
+  else if code == 3 then @platform.Symlink
+  else @platform.OtherFile
+
+fn fileStatFromArray : Array Int -> String -> @platform.FileStat ! [@platform.PlatformError]
+fn fileStatFromArray meta path =
+  if @array.len meta < 12 || @array.getOr meta 0 0 == 0 then
+    raise (@platform.PlatformError {
+      kind = @platform.Other,
+      message = "incomplete stat metadata for: " ++ path
+    })
+  else
+    @platform.FileStat {
+      kind = fileKindFromCode (@array.getOr meta 1 0),
+      size = @array.getOr meta 2 0,
+      diskBytes = @array.getOr meta 3 0,
+      dev = @array.getOr meta 4 0,
+      ino = @array.getOr meta 5 0,
+      nlink = @array.getOr meta 6 0,
+      mode = @array.getOr meta 7 0,
+      mtimeMs = @array.getOr meta 8 0,
+      ctimeMs = @array.getOr meta 9 0,
+      uid = @array.getOr meta 10 0,
+      euid = @array.getOr meta 11 0
+    }
+
+fn assertValidTempPrefix : String -> Unit ! [@platform.PlatformError]
+fn assertValidTempPrefix prefix =
+  let _ = assertNoNul prefix
+  if @str.contains prefix "/" || @str.contains prefix "\\" || prefix == "." || prefix == ".." then
+    raise (@platform.PlatformError {
+      kind = @platform.InvalidInput,
+      message = "temp prefix must be a plain filename segment: " ++ prefix
+    })
+  else
+    ()
+
+fn nativeStatImpl : String -> Bool -> @platform.FileStat ! [@platform.PlatformError] with { Fs }
+fn nativeStatImpl path follow =
+  let _ = assertNoNul path
+  let (code, meta) = rtFsStatEx path follow
+  if code == 0 then
+    fileStatFromArray meta path
+  else
+    let label = if follow then "stat" else "lstat"
+    raise (codeToPlatformError code (label ++ " failed for: " ++ path))
+
+fn nativeRealPath : String -> String ! [@platform.PlatformError] with { Fs }
+fn nativeRealPath path =
+  let _ = assertNoNul path
+  let (code, out) = rtFsRealpath path
+  if code == 0 then out
+  else raise (codeToPlatformError code out)
+
+fn nativeLink : String -> String -> Unit ! [@platform.PlatformError] with { Fs }
+fn nativeLink src dst =
+  let _ = assertNoNul src
+  let _ = assertNoNul dst
+  let (code, msg) = rtFsLink src dst
+  if code == 0 then ()
+  else raise (codeToPlatformError code msg)
+
+fn nativeRename : String -> String -> Unit ! [@platform.PlatformError] with { Fs }
+fn nativeRename src dst =
+  let _ = assertNoNul src
+  let _ = assertNoNul dst
+  @fs.rename src dst
+    |> catch | IoError { message } -> raise (ioToPlatformError message)
+
+fn nativeChmod : String -> Int -> Unit ! [@platform.PlatformError] with { Fs }
+fn nativeChmod path mode =
+  let _ = assertNoNul path
+  if mode < 0 || mode > 4095 then
+    raise (@platform.PlatformError {
+      kind = @platform.InvalidInput,
+      message = "invalid chmod mode: " ++ @int.toString mode
+    })
+  else
+    @fs.chmod path mode
+      |> catch | IoError { message } -> raise (ioToPlatformError message)
+
+fn nativeReadLink : String -> String ! [@platform.PlatformError] with { Fs }
+fn nativeReadLink path =
+  let _ = assertNoNul path
+  @fs.readlink path
+    |> catch | IoError { message } -> raise (ioToPlatformError message)
+
+fn nativeWriteFileExclusive : String -> String -> Int -> Unit ! [@platform.PlatformError] with { Fs }
+fn nativeWriteFileExclusive path content mode =
+  let _ = assertNoNul path
+  let (code, msg) =
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.withCapacity (@str.len content)
+      let _ = @mutableBuffer.pushStr buf content
+      let res = rtFsWriteFileExclusive path buf mode
+      let _ = @mutableBuffer.clear buf
+      res)
+  if code == 0 then ()
+  else raise (codeToPlatformError code msg)
+
+fn nativeMakeTempFile : String -> String -> Int -> String ! [@platform.PlatformError] with { Fs }
+fn nativeMakeTempFile dir prefix mode =
+  let _ = assertNoNul dir
+  let _ = assertValidTempPrefix prefix
+  let (code, out) = rtFsMkstemp dir prefix mode
+  if code == 0 then out
+  else raise (codeToPlatformError code out)
+
+fn nativeMakeTempDir : String -> String -> String ! [@platform.PlatformError] with { Fs }
+fn nativeMakeTempDir dir prefix =
+  let _ = assertNoNul dir
+  let _ = assertValidTempPrefix prefix
+  let (code, meta) = rtFsStatEx dir true
+  if code != 0 then
+    raise (codeToPlatformError code ("temp dir parent failed for: " ++ dir))
+  else if @array.len meta < 12 || @array.getOr meta 0 0 == 0 || @array.getOr meta 1 0 != 2 then
+    raise (@platform.PlatformError {
+      kind = @platform.NotDir,
+      message = "temp dir parent is not a directory: " ++ dir
+    })
+  else
+    let tmpl = @platform.pathJoin dir (prefix ++ "XXXXXX")
+    @fs.mkdtemp tmpl
+      |> catch | IoError { message } -> raise (ioToPlatformError message)
+
+pub layer NativeAtomicFileSystem : @platform.AtomicFileSystem with { Fs } = {
+  stat = \path -> nativeStatImpl path true,
+  lstat = \path -> nativeStatImpl path false,
+  realPath = \path -> nativeRealPath path,
+  link = \src dst -> nativeLink src dst,
+  rename = \src dst -> nativeRename src dst,
+  chmod = \path mode -> nativeChmod path mode,
+  readLink = \path -> nativeReadLink path,
+  writeFileExclusive = \path content mode -> nativeWriteFileExclusive path content mode,
+  makeTempFile = \dir prefix mode -> nativeMakeTempFile dir prefix mode,
+  makeTempDir = \dir prefix -> nativeMakeTempDir dir prefix,
+  remove = \path -> nativeRemove path
+}
+
+-- ---- In-memory mockable layer (MemoryAtomicFileSystem) ----
+
+record MemInode {
+  ino : Int,
+  kind : @platform.FileKind,
+  content : String,
+  target : String,
+  mode : Int,
+  nlink : Int
+}
+
+pub type MemoryAtomicFs =
+  | MemoryAtomicFs Semaphore (MutableMap String Int) (MutableMap Int MemInode) Ref Ref
+
+pub fn makeMemoryAtomicFs : Unit -> MemoryAtomicFs with { Async, Mut }
+pub fn makeMemoryAtomicFs () =
+  let paths = @mutableMap.new ()
+  let inodes = @mutableMap.new ()
+  let rootIno = 1
+  let _ = @mutableMap.set inodes rootIno (MemInode {
+    ino = rootIno,
+    kind = @platform.Directory,
+    content = "",
+    target = "",
+    mode = 16877,
+    nlink = 1
+  })
+  let _ = @mutableMap.set paths "/" rootIno
+  MemoryAtomicFs (@semaphore.make 1) paths inodes (@ref.new 2) (@ref.new 1)
+
+pub fn clearMemoryAtomicFs : MemoryAtomicFs -> Unit with { Async, Mut }
+pub fn clearMemoryAtomicFs fs =
+  match fs with
+    | MemoryAtomicFs sem paths inodes _ _ ->
+      @semaphore.withPermits sem 1 (\() ->
+        let _ = @mutableMap.clear paths
+        @mutableMap.clear inodes)
+
+fn memNormPath : String -> String ! [@platform.PlatformError]
+fn memNormPath path =
+  let _ = assertNoNul path
+  if @str.len path == 0 then
+    raise (@platform.PlatformError { kind = @platform.InvalidInput, message = "empty path" })
+  else if @platform.pathIsAbsolute path then
+    @platform.pathNormalize path
+  else
+    @platform.pathNormalize (@platform.pathJoin "/" path)
+
+fn memMakeStat : MemInode -> @platform.FileStat
+fn memMakeStat node =
+  let sz =
+    match node.kind with
+      | @platform.RegularFile -> @str.len node.content
+      | @platform.Symlink -> @str.len node.target
+      | _ -> 0
+  @platform.FileStat {
+    kind = node.kind,
+    size = sz,
+    diskBytes = sz,
+    dev = 1,
+    ino = node.ino,
+    nlink = node.nlink,
+    mode = node.mode,
+    mtimeMs = 0,
+    ctimeMs = 0,
+    uid = 0,
+    euid = 0
+  }
+
+fn memResolveChainLocked : MutableMap String Int -> MutableMap Int MemInode -> String -> Int -> Result (String, MemInode) @platform.PlatformError with { Mut }
+fn memResolveChainLocked paths inodes path depth =
+  if depth > 32 then
+    Err (@platform.PlatformError { kind = @platform.InvalidInput, message = "too many symlink levels: " ++ path })
+  else
+    match @mutableMap.getOpt paths path with
+      | None ->
+        Err (@platform.PlatformError { kind = @platform.NotFound, message = "No such file or directory: " ++ path })
+      | Some ino ->
+        match @mutableMap.getOpt inodes ino with
+          | None ->
+            Err (@platform.PlatformError { kind = @platform.NotFound, message = "No such file or directory: " ++ path })
+          | Some node ->
+            match node.kind with
+              | @platform.Symlink ->
+                let nextPath =
+                  if @platform.pathIsAbsolute node.target then
+                    @platform.pathNormalize node.target
+                  else
+                    @platform.pathJoin (@platform.pathDirname path) node.target
+                memResolveChainLocked paths inodes nextPath (depth + 1)
+              | _ -> Ok (path, node)
+
+fn memAssertParentDirLocked : MutableMap String Int -> MutableMap Int MemInode -> String -> Result Unit @platform.PlatformError with { Mut }
+fn memAssertParentDirLocked paths inodes path =
+  let parent = @platform.pathDirname path
+  match memResolveChainLocked paths inodes parent 0 with
+    | Err e -> Err e
+    | Ok (_, node) ->
+      match node.kind with
+        | @platform.Directory -> Ok ()
+        | _ -> Err (@platform.PlatformError { kind = @platform.NotDir, message = "Not a directory: " ++ parent })
+
+fn memMkdirAllLocked : MutableMap String Int -> MutableMap Int MemInode -> Ref -> String -> Result Unit @platform.PlatformError with { Mut }
+fn memMkdirAllLocked paths inodes nextIno dir =
+  if dir == "/" then Ok ()
+  else
+    match @mutableMap.getOpt paths dir with
+      | Some ino ->
+        match @mutableMap.getOpt inodes ino with
+          | Some node ->
+            match node.kind with
+              | @platform.Directory -> Ok ()
+              | _ -> Err (@platform.PlatformError { kind = @platform.NotDir, message = "Not a directory: " ++ dir })
+          | None -> Err (@platform.PlatformError { kind = @platform.NotFound, message = "missing inode: " ++ dir })
+      | None ->
+        let parent = @platform.pathDirname dir
+        match memMkdirAllLocked paths inodes nextIno parent with
+          | Err e -> Err e
+          | Ok () ->
+            let ino = @ref.get nextIno
+            let _ = @ref.set nextIno (ino + 1)
+            let _ = @mutableMap.set inodes ino (MemInode {
+              ino = ino,
+              kind = @platform.Directory,
+              content = "",
+              target = "",
+              mode = 16877,
+              nlink = 1
+            })
+            let _ = @mutableMap.set paths dir ino
+            Ok ()
+
+fn memDecNlinkLocked : MutableMap Int MemInode -> Int -> Unit with { Mut }
+fn memDecNlinkLocked inodes ino =
+  match @mutableMap.getOpt inodes ino with
+    | None -> ()
+    | Some node ->
+      if node.nlink <= 1 then
+        @mutableMap.remove inodes ino
+      else
+        @mutableMap.set inodes ino (MemInode {
+          ino = node.ino,
+          kind = node.kind,
+          content = node.content,
+          target = node.target,
+          mode = node.mode,
+          nlink = node.nlink - 1
+        })
+
+fn memRemovePrefixLoop : MutableMap String Int -> MutableMap Int MemInode -> Array String -> Int -> Int -> String -> Unit with { Mut }
+fn memRemovePrefixLoop paths inodes ks i n prefix =
+  if i < 0 || i >= n || i >= @array.len ks then ()
+  else
+    let k = @array.at ks i
+    let _ =
+      if k == prefix || @str.startsWith k (prefix ++ "/") then
+        match @mutableMap.getOpt paths k with
+          | Some ino ->
+            let _ = @mutableMap.remove paths k
+            memDecNlinkLocked inodes ino
+          | None -> ()
+      else
+        ()
+    memRemovePrefixLoop paths inodes ks (i + 1) n prefix
+
+pub fn memoryAtomicFsSeedDir : MemoryAtomicFs -> String -> Unit ! [@platform.PlatformError] with { Async, Mut }
+pub fn memoryAtomicFsSeedDir fs path =
+  let norm = memNormPath path
+  match fs with
+    | MemoryAtomicFs sem paths inodes nextIno _ ->
+      let res = @semaphore.withPermits sem 1 (\() -> memMkdirAllLocked paths inodes nextIno norm)
+      match res with
+        | Ok () -> ()
+        | Err e -> raise e
+
+pub fn memoryAtomicFsSeedFile : MemoryAtomicFs -> String -> String -> Int -> Unit ! [@platform.PlatformError] with { Async, Mut }
+pub fn memoryAtomicFsSeedFile fs path content mode =
+  let norm = memNormPath path
+  match fs with
+    | MemoryAtomicFs sem paths inodes nextIno _ ->
+      let res = @semaphore.withPermits sem 1 (\() ->
+        match memMkdirAllLocked paths inodes nextIno (@platform.pathDirname norm) with
+          | Err e -> Err e
+          | Ok () ->
+            let _ =
+              match @mutableMap.getOpt paths norm with
+                | Some oldIno -> memDecNlinkLocked inodes oldIno
+                | None -> ()
+            let ino = @ref.get nextIno
+            let _ = @ref.set nextIno (ino + 1)
+            let _ = @mutableMap.set inodes ino (MemInode {
+              ino = ino,
+              kind = @platform.RegularFile,
+              content = content,
+              target = "",
+              mode = 32768 + (mode % 512),
+              nlink = 1
+            })
+            let _ = @mutableMap.set paths norm ino
+            Ok ())
+      match res with
+        | Ok () -> ()
+        | Err e -> raise e
+
+pub fn memoryAtomicFsSeedSymlink : MemoryAtomicFs -> String -> String -> Unit ! [@platform.PlatformError] with { Async, Mut }
+pub fn memoryAtomicFsSeedSymlink fs path target =
+  let norm = memNormPath path
+  let _ = assertNoNul target
+  match fs with
+    | MemoryAtomicFs sem paths inodes nextIno _ ->
+      let res = @semaphore.withPermits sem 1 (\() ->
+        match memMkdirAllLocked paths inodes nextIno (@platform.pathDirname norm) with
+          | Err e -> Err e
+          | Ok () ->
+            let _ =
+              match @mutableMap.getOpt paths norm with
+                | Some oldIno -> memDecNlinkLocked inodes oldIno
+                | None -> ()
+            let ino = @ref.get nextIno
+            let _ = @ref.set nextIno (ino + 1)
+            let _ = @mutableMap.set inodes ino (MemInode {
+              ino = ino,
+              kind = @platform.Symlink,
+              content = "",
+              target = target,
+              mode = 41453,
+              nlink = 1
+            })
+            let _ = @mutableMap.set paths norm ino
+            Ok ())
+      match res with
+        | Ok () -> ()
+        | Err e -> raise e
+
+pub fn memoryAtomicFsReadContent : MemoryAtomicFs -> String -> Option String ! [@platform.PlatformError] with { Async, Mut }
+pub fn memoryAtomicFsReadContent fs path =
+  let norm = memNormPath path
+  match fs with
+    | MemoryAtomicFs sem paths inodes _ _ ->
+      @semaphore.withPermits sem 1 (\() ->
+        match memResolveChainLocked paths inodes norm 0 with
+          | Ok (_, node) ->
+            match node.kind with
+              | @platform.RegularFile -> Some node.content
+              | _ -> None
+          | Err _ -> None)
+
+fn memStatImpl : MemoryAtomicFs -> String -> Bool -> @platform.FileStat ! [@platform.PlatformError] with { Async, Mut }
+fn memStatImpl fs path follow =
+  let norm = memNormPath path
+  match fs with
+    | MemoryAtomicFs sem paths inodes _ _ ->
+      let res = @semaphore.withPermits sem 1 (\() ->
+        if follow then
+          match memResolveChainLocked paths inodes norm 0 with
+            | Ok (_, node) -> Ok (memMakeStat node)
+            | Err e -> Err e
+        else
+          match @mutableMap.getOpt paths norm with
+            | None -> Err (@platform.PlatformError { kind = @platform.NotFound, message = "No such file or directory: " ++ norm })
+            | Some ino ->
+              match @mutableMap.getOpt inodes ino with
+                | None -> Err (@platform.PlatformError { kind = @platform.NotFound, message = "No such file or directory: " ++ norm })
+                | Some node -> Ok (memMakeStat node))
+      match res with
+        | Ok st -> st
+        | Err e -> raise e
+
+fn memRealPath : MemoryAtomicFs -> String -> String ! [@platform.PlatformError] with { Async, Mut }
+fn memRealPath fs path =
+  let norm = memNormPath path
+  match fs with
+    | MemoryAtomicFs sem paths inodes _ _ ->
+      let res = @semaphore.withPermits sem 1 (\() ->
+        match memResolveChainLocked paths inodes norm 0 with
+          | Ok (resolved, _) -> Ok resolved
+          | Err e -> Err e)
+      match res with
+        | Ok resolved -> resolved
+        | Err e -> raise e
+
+fn memLink : MemoryAtomicFs -> String -> String -> Unit ! [@platform.PlatformError] with { Async, Mut }
+fn memLink fs src dst =
+  let nSrc = memNormPath src
+  let nDst = memNormPath dst
+  match fs with
+    | MemoryAtomicFs sem paths inodes _ _ ->
+      let res = @semaphore.withPermits sem 1 (\() ->
+        match @mutableMap.getOpt paths nSrc with
+          | None -> Err (@platform.PlatformError { kind = @platform.NotFound, message = "No such file or directory: " ++ nSrc })
+          | Some ino ->
+            match @mutableMap.getOpt inodes ino with
+              | None -> Err (@platform.PlatformError { kind = @platform.NotFound, message = "No such file or directory: " ++ nSrc })
+              | Some node ->
+                match node.kind with
+                  | @platform.Directory -> Err (@platform.PlatformError { kind = @platform.PermissionDenied, message = "cannot hardlink directory: " ++ nSrc })
+                  | _ ->
+                    if @mutableMap.has paths nDst then
+                      Err (@platform.PlatformError { kind = @platform.AlreadyExists, message = "File exists: " ++ nDst })
+                    else
+                      match memAssertParentDirLocked paths inodes nDst with
+                        | Err e -> Err e
+                        | Ok () ->
+                          let _ = @mutableMap.set inodes ino (MemInode {
+                            ino = node.ino,
+                            kind = node.kind,
+                            content = node.content,
+                            target = node.target,
+                            mode = node.mode,
+                            nlink = node.nlink + 1
+                          })
+                          let _ = @mutableMap.set paths nDst ino
+                          Ok ())
+      match res with
+        | Ok () -> ()
+        | Err e -> raise e
+
+fn memRename : MemoryAtomicFs -> String -> String -> Unit ! [@platform.PlatformError] with { Async, Mut }
+fn memRename fs src dst =
+  let nSrc = memNormPath src
+  let nDst = memNormPath dst
+  match fs with
+    | MemoryAtomicFs sem paths inodes _ _ ->
+      let res = @semaphore.withPermits sem 1 (\() ->
+        match @mutableMap.getOpt paths nSrc with
+          | None -> Err (@platform.PlatformError { kind = @platform.NotFound, message = "No such file or directory: " ++ nSrc })
+          | Some ino ->
+            match memAssertParentDirLocked paths inodes nDst with
+              | Err e -> Err e
+              | Ok () ->
+                let _ =
+                  match @mutableMap.getOpt paths nDst with
+                    | Some oldIno -> if oldIno != ino then memDecNlinkLocked inodes oldIno else ()
+                    | None -> ()
+                let _ = @mutableMap.set paths nDst ino
+                let _ = @mutableMap.remove paths nSrc
+                Ok ())
+      match res with
+        | Ok () -> ()
+        | Err e -> raise e
+
+fn memChmod : MemoryAtomicFs -> String -> Int -> Unit ! [@platform.PlatformError] with { Async, Mut }
+fn memChmod fs path mode =
+  let norm = memNormPath path
+  if mode < 0 || mode > 4095 then
+    raise (@platform.PlatformError { kind = @platform.InvalidInput, message = "invalid chmod mode" })
+  else
+    match fs with
+      | MemoryAtomicFs sem paths inodes _ _ ->
+        let res = @semaphore.withPermits sem 1 (\() ->
+          match memResolveChainLocked paths inodes norm 0 with
+            | Err e -> Err e
+            | Ok (_, node) ->
+              let typeBits = (node.mode / 4096) * 4096
+              let _ = @mutableMap.set inodes node.ino (MemInode {
+                ino = node.ino,
+                kind = node.kind,
+                content = node.content,
+                target = node.target,
+                mode = typeBits + mode,
+                nlink = node.nlink
+              })
+              Ok ())
+        match res with
+          | Ok () -> ()
+          | Err e -> raise e
+
+fn memReadLink : MemoryAtomicFs -> String -> String ! [@platform.PlatformError] with { Async, Mut }
+fn memReadLink fs path =
+  let norm = memNormPath path
+  match fs with
+    | MemoryAtomicFs sem paths inodes _ _ ->
+      let res = @semaphore.withPermits sem 1 (\() ->
+        match @mutableMap.getOpt paths norm with
+          | None -> Err (@platform.PlatformError { kind = @platform.NotFound, message = "No such file or directory: " ++ norm })
+          | Some ino ->
+            match @mutableMap.getOpt inodes ino with
+              | None -> Err (@platform.PlatformError { kind = @platform.NotFound, message = "No such file or directory: " ++ norm })
+              | Some node ->
+                match node.kind with
+                  | @platform.Symlink -> Ok node.target
+                  | _ -> Err (@platform.PlatformError { kind = @platform.InvalidInput, message = "not a symlink: " ++ norm }))
+      match res with
+        | Ok target -> target
+        | Err e -> raise e
+
+fn memWriteFileExclusive : MemoryAtomicFs -> String -> String -> Int -> Unit ! [@platform.PlatformError] with { Async, Mut }
+fn memWriteFileExclusive fs path content mode =
+  let norm = memNormPath path
+  if mode < 0 || mode > 511 then
+    raise (@platform.PlatformError { kind = @platform.InvalidInput, message = "invalid file mode" })
+  else
+    match fs with
+      | MemoryAtomicFs sem paths inodes nextIno _ ->
+        let res = @semaphore.withPermits sem 1 (\() ->
+          if @mutableMap.has paths norm then
+            Err (@platform.PlatformError { kind = @platform.AlreadyExists, message = "File exists: " ++ norm })
+          else
+            match memAssertParentDirLocked paths inodes norm with
+              | Err e -> Err e
+              | Ok () ->
+                let ino = @ref.get nextIno
+                let _ = @ref.set nextIno (ino + 1)
+                let _ = @mutableMap.set inodes ino (MemInode {
+                  ino = ino,
+                  kind = @platform.RegularFile,
+                  content = content,
+                  target = "",
+                  mode = 32768 + mode,
+                  nlink = 1
+                })
+                let _ = @mutableMap.set paths norm ino
+                Ok ())
+        match res with
+          | Ok () -> ()
+          | Err e -> raise e
+
+fn memMakeTempFile : MemoryAtomicFs -> String -> String -> Int -> String ! [@platform.PlatformError] with { Async, Mut }
+fn memMakeTempFile fs dir prefix mode =
+  let normDir = memNormPath dir
+  let _ = assertValidTempPrefix prefix
+  if mode < 0 || mode > 511 then
+    raise (@platform.PlatformError { kind = @platform.InvalidInput, message = "invalid file mode" })
+  else
+    match fs with
+      | MemoryAtomicFs sem paths inodes nextIno nextTmp ->
+        let res = @semaphore.withPermits sem 1 (\() ->
+          match memResolveChainLocked paths inodes normDir 0 with
+            | Err e -> Err e
+            | Ok (resolvedDir, dNode) ->
+              match dNode.kind with
+                | @platform.Directory ->
+                  let seq = @ref.get nextTmp
+                  let _ = @ref.set nextTmp (seq + 1)
+                  let tmpPath = @platform.pathJoin resolvedDir (prefix ++ @int.toString seq)
+                  let ino = @ref.get nextIno
+                  let _ = @ref.set nextIno (ino + 1)
+                  let _ = @mutableMap.set inodes ino (MemInode {
+                    ino = ino,
+                    kind = @platform.RegularFile,
+                    content = "",
+                    target = "",
+                    mode = 32768 + mode,
+                    nlink = 1
+                  })
+                  let _ = @mutableMap.set paths tmpPath ino
+                  Ok tmpPath
+                | _ -> Err (@platform.PlatformError { kind = @platform.NotDir, message = "Not a directory: " ++ normDir }))
+        match res with
+          | Ok p -> p
+          | Err e -> raise e
+
+fn memMakeTempDir : MemoryAtomicFs -> String -> String -> String ! [@platform.PlatformError] with { Async, Mut }
+fn memMakeTempDir fs dir prefix =
+  let normDir = memNormPath dir
+  let _ = assertValidTempPrefix prefix
+  match fs with
+    | MemoryAtomicFs sem paths inodes nextIno nextTmp ->
+      let res = @semaphore.withPermits sem 1 (\() ->
+        match memResolveChainLocked paths inodes normDir 0 with
+          | Err e -> Err e
+          | Ok (resolvedDir, dNode) ->
+            match dNode.kind with
+              | @platform.Directory ->
+                let seq = @ref.get nextTmp
+                let _ = @ref.set nextTmp (seq + 1)
+                let tmpPath = @platform.pathJoin resolvedDir (prefix ++ @int.toString seq)
+                let ino = @ref.get nextIno
+                let _ = @ref.set nextIno (ino + 1)
+                let _ = @mutableMap.set inodes ino (MemInode {
+                  ino = ino,
+                  kind = @platform.Directory,
+                  content = "",
+                  target = "",
+                  mode = 16832,
+                  nlink = 1
+                })
+                let _ = @mutableMap.set paths tmpPath ino
+                Ok tmpPath
+              | _ -> Err (@platform.PlatformError { kind = @platform.NotDir, message = "Not a directory: " ++ normDir }))
+      match res with
+        | Ok p -> p
+        | Err e -> raise e
+
+fn memRemove : MemoryAtomicFs -> String -> Unit ! [@platform.PlatformError] with { Async, Mut }
+fn memRemove fs path =
+  let norm = memNormPath path
+  if norm == "/" then
+    raise (@platform.PlatformError { kind = @platform.InvalidInput, message = "refusing to remove root path" })
+  else
+    match fs with
+      | MemoryAtomicFs sem paths inodes _ _ ->
+        @semaphore.withPermits sem 1 (\() ->
+          let ks = @mutableMap.keys paths
+          memRemovePrefixLoop paths inodes ks 0 (@array.len ks) norm)
+
+pub scoped layer MemoryAtomicFileSystem : @platform.AtomicFileSystem with { Async, Mut } = {
+  acquire = makeMemoryAtomicFs (),
+  release = \fs -> clearMemoryAtomicFs fs,
+  make = \fs -> {
+    stat = \path -> memStatImpl fs path true,
+    lstat = \path -> memStatImpl fs path false,
+    realPath = \path -> memRealPath fs path,
+    link = \src dst -> memLink fs src dst,
+    rename = \src dst -> memRename fs src dst,
+    chmod = \path mode -> memChmod fs path mode,
+    readLink = \path -> memReadLink fs path,
+    writeFileExclusive = \path content mode -> memWriteFileExclusive fs path content mode,
+    makeTempFile = \dir prefix mode -> memMakeTempFile fs dir prefix mode,
+    makeTempDir = \dir prefix -> memMakeTempDir fs dir prefix,
+    remove = \path -> memRemove fs path
+  }
+}
