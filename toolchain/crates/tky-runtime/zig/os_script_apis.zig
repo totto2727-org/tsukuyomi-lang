@@ -1487,7 +1487,7 @@ pub export fn tky_proc_exec(prog: TkyVal, args_list: TkyVal, opts: TkyVal, out: 
             kinds[nfds] = 2;
             nfds += 1;
         }
-        const prc = std.c.poll(&pfds, nfds, -1);
+        const prc = std.c.poll(&pfds, @intCast(nfds), -1);
         if (prc < 0) {
             if (std.c._errno().* == EINTR) continue;
             _ = kill(pid, SIG_TERM);
@@ -1835,7 +1835,7 @@ pub export fn tky_proc_pipe(lhs: TkyVal, rhs: TkyVal, out: *TkyOutcome) callconv
             nfds += 1;
         }
 
-        const prc = std.c.poll(&pfds, nfds, -1);
+        const prc = std.c.poll(&pfds, @intCast(nfds), -1);
         if (prc < 0) {
             if (std.c._errno().* == EINTR) continue;
             _ = kill(l_pid, SIG_TERM);
