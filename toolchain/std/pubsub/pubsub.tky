@@ -16,14 +16,16 @@ pub(all) record PublishResult {
   dropped : Int
 }
 
--- Opaque Semaphore-guarded broadcast hub with optional bounded replay buffer. Always bounded; never unbounded.
--- Fields: strategy, cap, mu, subs, nextSubId, droppedRef, replayCap, replayBuf, replayHeadRef, replayCountRef, closedRef
+-- Opaque Semaphore-guarded broadcast hub with cached immutable subscriber snapshot (COW on
+-- subscribe/unsubscribe) and optional bounded replay buffer. Always bounded; never unbounded.
+-- Fields: strategy, cap, mu, subs, snapCell, nextSubId, droppedRef, replayCap, replayBuf, replayHeadRef, replayCountRef, closedRef
 pub type PubSub a =
   | PubSub
     Strategy
     Int
     Semaphore
     (MutableMap Int (StrategyQueue a))
+    (MutableArray (Array (StrategyQueue a)))
     Ref
     Ref
     Int
@@ -65,6 +67,24 @@ fn ringSnapshotLocked buf headRef countRef cap =
     let _ = ringSnapshotLoop buf (@ref.get headRef) cap (@mutableArray.len buf) 0 count out
     @mutableArray.toArray out
 
+fn replayBatchLoop : MutableArray (Option a) -> Ref -> Ref -> Int -> Array a -> Int -> Int -> Unit with { Mut }
+fn replayBatchLoop buf headRef countRef replayCap items i n =
+  if i < 0 || i >= n || i >= @array.len items then ()
+  else
+    let msg = @array.at items i
+    let _ =
+      if @ref.get countRef < replayCap then
+        ringPushLocked buf headRef countRef replayCap msg
+      else
+        ringSlideOverwriteLocked buf headRef replayCap msg
+    replayBatchLoop buf headRef countRef replayCap items (i + 1) n
+
+fn replayBatchLocked : MutableArray (Option a) -> Ref -> Ref -> Int -> Array a -> Unit with { Mut }
+fn replayBatchLocked buf headRef countRef replayCap items =
+  let n = @array.len items
+  let start = if n > replayCap then n - replayCap else 0
+  replayBatchLoop buf headRef countRef replayCap items start n
+
 fn seedQueueLoop : StrategyQueue a -> Array a -> Int -> Int -> Unit with { Async, Mut }
 fn seedQueueLoop q items i n =
   if i < 0 || i >= n || i >= @array.len items then ()
@@ -91,6 +111,41 @@ fn collectQueues subs ks i n out =
         | None -> ()
     collectQueues subs ks (i + 1) n out
 
+fn getSnapLocked : MutableArray (Array (StrategyQueue a)) -> Array (StrategyQueue a) with { Mut }
+fn getSnapLocked snapCell =
+  if @mutableArray.len snapCell > 0 then @mutableArray.at snapCell 0 else @array.empty ()
+
+fn setSnapLocked : MutableArray (Array (StrategyQueue a)) -> Array (StrategyQueue a) -> Unit with { Mut }
+fn setSnapLocked snapCell next =
+  if @mutableArray.len snapCell > 0 then @mutableArray.setAt snapCell 0 next
+  else @mutableArray.push snapCell next
+
+fn rebuildSnapshotLocked : MutableMap Int (StrategyQueue a) -> MutableArray (Array (StrategyQueue a)) -> Unit with { Mut }
+fn rebuildSnapshotLocked subs snapCell =
+  let n = @mutableMap.len subs
+  let next =
+    if n == 0 then @array.empty ()
+    else
+      let ks = @mutableMap.keys subs
+      let snap = @mutableArray.withCapacity n
+      let _ = collectQueues subs ks 0 (@array.len ks) snap
+      @mutableArray.toArray snap
+  setSnapLocked snapCell next
+
+fn isNonBlockingQueue : StrategyQueue a -> Bool
+fn isNonBlockingQueue q =
+  match sqStrategy q with
+    | Bounded -> false
+    | Sliding -> true
+    | Dropping -> true
+
+fn allQueuesNonBlocking : Array (StrategyQueue a) -> Int -> Int -> Bool
+fn allQueuesNonBlocking queues i n =
+  if i < 0 || i >= n || i >= @array.len queues then true
+  else if isNonBlockingQueue (@array.at queues i) then
+    allQueuesNonBlocking queues (i + 1) n
+  else false
+
 fn offerAllSeq : Array (StrategyQueue a) -> a -> Int -> Int -> Int -> Int -> PublishResult with { Async, Mut }
 fn offerAllSeq queues msg i n del drop =
   if i < 0 || i >= n || i >= @array.len queues then
@@ -114,28 +169,66 @@ fn offerAll queues msg i n budget =
   else
     offerAllSeq queues msg i n 0 0
 
-fn publishArrayLoop : PubSub a -> Array a -> Int -> Int -> Int -> Int -> PublishResult with { Async, Mut }
-fn publishArrayLoop ps items i n del drop =
-  if i < 0 || i >= n || i >= @array.len items then
+fn offerBatchQueuesSeq : Array (StrategyQueue a) -> Array a -> Int -> Int -> Int -> Int -> PublishResult with { Async, Mut }
+fn offerBatchQueuesSeq queues items i n del drop =
+  if i < 0 || i >= n || i >= @array.len queues then
     PublishResult { delivered = del, dropped = drop }
   else
-    let r = publishWithReport ps (@array.at items i)
-    publishArrayLoop ps items (i + 1) n (del + r.delivered) (drop + r.dropped)
+    let (d, dr) = sqOfferBatch (@array.at queues i) items
+    offerBatchQueuesSeq queues items (i + 1) n (del + d) (drop + dr)
+
+fn offerBatchQueuesPar : Array (StrategyQueue a) -> Array a -> Int -> Int -> Int -> PublishResult with { Async, Mut }
+fn offerBatchQueuesPar queues items i n budget =
+  if i < 0 || i >= n || i >= @array.len queues then
+    PublishResult { delivered = 0, dropped = 0 }
+  else if n - i >= 64 && budget > 1 then
+    let mid = i + (n - i) / 2
+    let (left, right) =
+      @fiber.zip
+        (\() -> offerBatchQueuesPar queues items i mid (budget / 2))
+        (\() -> offerBatchQueuesPar queues items mid n (budget - budget / 2))
+    PublishResult { delivered = left.delivered + right.delivered, dropped = left.dropped + right.dropped }
+  else
+    offerBatchQueuesSeq queues items i n 0 0
+
+fn offerBatchItemsSeq : Array (StrategyQueue a) -> Array a -> Int -> Int -> Int -> Int -> Int -> PublishResult with { Async, Mut }
+fn offerBatchItemsSeq queues items i nItems nQueues del drop =
+  if i < 0 || i >= nItems || i >= @array.len items then
+    PublishResult { delivered = del, dropped = drop }
+  else
+    let r = offerAllSeq queues (@array.at items i) 0 nQueues del drop
+    offerBatchItemsSeq queues items (i + 1) nItems nQueues r.delivered r.dropped
+
+fn offerBatchItemsPar : Array (StrategyQueue a) -> Array a -> Int -> Int -> Int -> Int -> Int -> Int -> PublishResult with { Async, Mut }
+fn offerBatchItemsPar queues items i nItems nQueues budget del drop =
+  if i < 0 || i >= nItems || i >= @array.len items then
+    PublishResult { delivered = del, dropped = drop }
+  else
+    let r = offerAll queues (@array.at items i) 0 nQueues budget
+    offerBatchItemsPar queues items (i + 1) nItems nQueues budget (del + r.delivered) (drop + r.dropped)
 
 -- Create a bounded PubSub with explicit strategy, capacity in [1, 65536], and replay window in [0, 65536].
 pub fn withStrategyAndReplay : Strategy -> Int -> Int -> PubSub a with { Async, Mut }
 pub fn withStrategyAndReplay strat cap replay =
   let clamped = clampCapacity cap
   let replayCap = clampReplayCapacity replay
+  let snapCell = @mutableArray.withCapacity 1
+  let _ = @mutableArray.push snapCell (@array.empty ())
+  let replayBuf =
+    if replayCap > 0 then
+      @mutableArray.withCapacity (if replayCap < 64 then replayCap else 64)
+    else
+      @mutableArray.new ()
   PubSub
     strat
     clamped
     (@semaphore.make 1)
     (@mutableMap.new ())
+    snapCell
     (@ref.new 0)
     (@ref.new 0)
     replayCap
-    (@mutableArray.new ())
+    replayBuf
     (@ref.new 0)
     (@ref.new 0)
     (@ref.new 0)
@@ -173,23 +266,23 @@ pub fn make () =
 pub fn strategy : PubSub a -> Strategy
 pub fn strategy ps =
   match ps with
-    | PubSub strat _ _ _ _ _ _ _ _ _ _ -> strat
+    | PubSub strat _ _ _ _ _ _ _ _ _ _ _ -> strat
 
 pub fn capacity : PubSub a -> Int
 pub fn capacity ps =
   match ps with
-    | PubSub _ cap _ _ _ _ _ _ _ _ _ -> cap
+    | PubSub _ cap _ _ _ _ _ _ _ _ _ _ -> cap
 
 pub fn replayCapacity : PubSub a -> Int
 pub fn replayCapacity ps =
   match ps with
-    | PubSub _ _ _ _ _ _ replayCap _ _ _ _ -> replayCap
+    | PubSub _ _ _ _ _ _ _ replayCap _ _ _ _ -> replayCap
 
 -- Publish one item and return both accepted deliveries and total drops across subscribers.
 pub fn publishWithReport : PubSub a -> a -> PublishResult with { Async, Mut }
 pub fn publishWithReport ps msg =
   match ps with
-    | PubSub _ _ mu subs _ droppedRef replayCap replayBuf replayHeadRef replayCountRef closedRef ->
+    | PubSub _ _ mu _ snapCell _ droppedRef replayCap replayBuf replayHeadRef replayCountRef closedRef ->
       let queues =
         @semaphore.withPermits mu 1 (\() ->
           if @ref.get closedRef != 0 then
@@ -202,11 +295,20 @@ pub fn publishWithReport ps msg =
                 else
                   ringSlideOverwriteLocked replayBuf replayHeadRef replayCap msg
               else ()
-            let ks = @mutableMap.keys subs
-            let snap = @mutableArray.new ()
-            let _ = collectQueues subs ks 0 (@array.len ks) snap
-            @mutableArray.toArray snap)
-      let res = offerAll queues msg 0 (@array.len queues) (@parallelism.jobs ())
+            getSnapLocked snapCell)
+      let n = @array.len queues
+      let res =
+        if n == 0 then PublishResult { delivered = 0, dropped = 0 }
+        else if n == 1 then
+          let out = sqOffer (@array.at queues 0) msg
+          PublishResult {
+            delivered = if out.accepted then 1 else 0,
+            dropped = out.dropped
+          }
+        else if n < 64 then
+          offerAllSeq queues msg 0 n 0 0
+        else
+          offerAll queues msg 0 n (@parallelism.jobs ())
       let _ =
         if res.dropped > 0 then
           @semaphore.withPermits mu 1 (\() ->
@@ -219,10 +321,46 @@ pub fn publish : PubSub a -> a -> Int with { Async, Mut }
 pub fn publish ps msg =
   (publishWithReport ps msg).delivered
 
--- Publish each item in order and return cumulative accepted deliveries and drops.
+-- Publish each item in order (acquiring hub lock and snapshotting subscribers once for the batch)
+-- and return cumulative accepted deliveries and drops.
 pub fn publishAllWithReport : PubSub a -> Array a -> PublishResult with { Async, Mut }
 pub fn publishAllWithReport ps items =
-  publishArrayLoop ps items 0 (@array.len items) 0 0
+  let nItems = @array.len items
+  if nItems == 0 then PublishResult { delivered = 0, dropped = 0 }
+  else
+    match ps with
+      | PubSub _ _ mu _ snapCell _ droppedRef replayCap replayBuf replayHeadRef replayCountRef closedRef ->
+        let queues =
+          @semaphore.withPermits mu 1 (\() ->
+            if @ref.get closedRef != 0 then
+              @array.empty ()
+            else
+              let _ =
+                if replayCap > 0 then
+                  replayBatchLocked replayBuf replayHeadRef replayCountRef replayCap items
+                else ()
+              getSnapLocked snapCell)
+        let nQueues = @array.len queues
+        let res =
+          if nQueues == 0 then PublishResult { delivered = 0, dropped = 0 }
+          else if nQueues == 1 then
+            let (del, drop) = sqOfferBatch (@array.at queues 0) items
+            PublishResult { delivered = del, dropped = drop }
+          else if allQueuesNonBlocking queues 0 nQueues then
+            if nQueues < 64 then
+              offerBatchQueuesSeq queues items 0 nQueues 0 0
+            else
+              offerBatchQueuesPar queues items 0 nQueues (@parallelism.jobs ())
+          else if nQueues < 64 then
+            offerBatchItemsSeq queues items 0 nItems nQueues 0 0
+          else
+            offerBatchItemsPar queues items 0 nItems nQueues (@parallelism.jobs ()) 0 0
+        let _ =
+          if res.dropped > 0 then
+            @semaphore.withPermits mu 1 (\() ->
+              @ref.set droppedRef (@ref.get droppedRef + res.dropped))
+          else ()
+        res
 
 -- Publish each item in order and return the total number of accepted deliveries.
 pub fn publishAll : PubSub a -> Array a -> Int with { Async, Mut }
@@ -234,7 +372,7 @@ fn acquireSubscription :
 fn acquireSubscription ps strat cap =
   let clamped = clampCapacity cap
   match ps with
-    | PubSub _ _ mu subs nextSubId _ replayCap replayBuf replayHeadRef replayCountRef closedRef ->
+    | PubSub _ _ mu subs snapCell nextSubId _ replayCap replayBuf replayHeadRef replayCountRef closedRef ->
       let (id, q, replayItems) =
         @semaphore.withPermits mu 1 (\() ->
           let q = sqNew strat clamped
@@ -248,6 +386,8 @@ fn acquireSubscription ps strat cap =
               else
                 @array.empty ()
             let _ = @mutableMap.set subs id q
+            let prev = getSnapLocked snapCell
+            let _ = setSnapLocked snapCell (@array.push prev q)
             (id, q, snap))
       let _ =
         if id < 0 then
@@ -267,9 +407,11 @@ fn releaseSubscription ps pair =
   let (id, q) = pair
   let _ =
     match ps with
-      | PubSub _ _ mu subs _ _ _ _ _ _ _ ->
+      | PubSub _ _ mu subs snapCell _ _ _ _ _ _ _ ->
         if id >= 0 then
-          @semaphore.withPermits mu 1 (\() -> @mutableMap.remove subs id)
+          @semaphore.withPermits mu 1 (\() ->
+            let _ = @mutableMap.remove subs id
+            rebuildSnapshotLocked subs snapCell)
         else ()
   sqClose q
 
@@ -324,38 +466,40 @@ pub fn subscribeDropping ps cap use =
 pub fn subscriberCount : PubSub a -> Int with { Async, Mut }
 pub fn subscriberCount ps =
   match ps with
-    | PubSub _ _ mu subs _ _ _ _ _ _ _ ->
+    | PubSub _ _ mu subs _ _ _ _ _ _ _ _ ->
       @semaphore.withPermits mu 1 (\() -> @mutableMap.len subs)
 
 -- Total dropped messages accumulated across all publishes on this PubSub.
 pub fn droppedCount : PubSub a -> Int with { Async, Mut }
 pub fn droppedCount ps =
   match ps with
-    | PubSub _ _ mu _ _ droppedRef _ _ _ _ _ ->
+    | PubSub _ _ mu _ _ _ droppedRef _ _ _ _ _ ->
       @semaphore.withPermits mu 1 (\() -> @ref.get droppedRef)
 
 -- Shut down the PubSub, clearing replay state and closing all active subscriber queues.
 pub fn shutdown : PubSub a -> Unit with { Async, Mut }
 pub fn shutdown ps =
   match ps with
-    | PubSub _ _ mu subs _ _ _ replayBuf replayHeadRef replayCountRef closedRef ->
+    | PubSub _ _ mu subs snapCell _ _ _ replayBuf replayHeadRef replayCountRef closedRef ->
       let queues =
         @semaphore.withPermits mu 1 (\() ->
           let _ = @ref.set closedRef 1
-          let _ = @mutableArray.clear replayBuf
+          let _ =
+            if @mutableArray.len replayBuf > 0 then
+              @mutableArray.clear replayBuf
+            else ()
           let _ = @ref.set replayHeadRef 0
           let _ = @ref.set replayCountRef 0
-          let ks = @mutableMap.keys subs
-          let snap = @mutableArray.new ()
-          let _ = collectQueues subs ks 0 (@array.len ks) snap
+          let queues = getSnapLocked snapCell
           let _ = @mutableMap.clear subs
-          @mutableArray.toArray snap)
+          let _ = setSnapLocked snapCell (@array.empty ())
+          queues)
       closeAllQueuesLoop queues 0 (@array.len queues)
 
 pub fn isShutdown : PubSub a -> Bool with { Async, Mut }
 pub fn isShutdown ps =
   match ps with
-    | PubSub _ _ mu _ _ _ _ _ _ _ closedRef ->
+    | PubSub _ _ mu _ _ _ _ _ _ _ _ closedRef ->
       @semaphore.withPermits mu 1 (\() -> @ref.get closedRef != 0)
 
 -- Wait for and remove the next item from a subscription in FIFO order.

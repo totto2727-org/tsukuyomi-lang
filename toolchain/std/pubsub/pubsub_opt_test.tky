@@ -1,0 +1,178 @@
+-- Blackbox tests for seed-compatible batch publishAll, COW snapshots, and StrategyQueue batching.
+
+fn makeRange : Int -> Int -> MutableArray Int -> Array Int with { Mut }
+fn makeRange i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out i
+    makeRange (i + 1) n out
+
+fn makeStrings : Int -> Int -> MutableArray String -> Array String with { Mut }
+fn makeStrings i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out ("msg-" ++ @int.toString i)
+    makeStrings (i + 1) n out
+
+fn drainTakeN : @pubsub.Subscription Int -> Int -> Int -> MutableArray Int -> Array Int with { Async, Mut }
+fn drainTakeN sub i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (@pubsub.take sub)
+    drainTakeN sub (i + 1) n out
+
+fn subscribeManyBatchSliding :
+  @pubsub.PubSub Int -> Int -> Deferred Unit -> Ref -> Deferred Unit -> Ref -> Unit with { Async, Mut }
+fn subscribeManyBatchSliding ps remaining go readyRef readyDone okRef =
+  if remaining <= 0 then
+    @deferred.await go
+  else
+    @pubsub.subscribe ps (\sub ->
+      let c = @ref.inc readyRef
+      let _ =
+        if c == 70 then
+          let _ = @deferred.succeed readyDone ()
+          ()
+        else ()
+      let _ = subscribeManyBatchSliding ps (remaining - 1) go readyRef readyDone okRef
+      let got = @pubsub.takeAll sub
+      if got == [100, 101] then
+        let _ = @ref.inc okRef
+        ()
+      else ())
+
+fn exerciseStringBatchCycle : Array String -> Bool with { Async, Mut }
+fn exerciseStringBatchCycle items =
+  let psS = @pubsub.sliding 3
+  let (rS, gotS) =
+    @pubsub.subscribe psS (\sub ->
+      let r = @pubsub.publishAllWithReport psS items
+      let got = @pubsub.takeAll sub
+      (r, got))
+  let psD = @pubsub.dropping 3
+  let (rD, gotD) =
+    @pubsub.subscribe psD (\sub ->
+      let r = @pubsub.publishAllWithReport psD items
+      let got = @pubsub.takeAll sub
+      (r, got))
+  let _ = @pubsub.shutdown psS
+  let _ = @pubsub.shutdown psD
+  rS.delivered == 200 && rS.dropped == 197 && gotS == ["msg-197", "msg-198", "msg-199"] &&
+    rD.delivered == 3 && rD.dropped == 197 && gotD == ["msg-0", "msg-1", "msg-2"]
+
+test "publishAllWithReport batches single, empty, mixed, replay, and shutdown cases" =
+  let psEmpty = @pubsub.sliding 4
+  let emptyRep = @pubsub.publishAllWithReport psEmpty []
+  let _ = @test.assertEq (emptyRep.delivered, emptyRep.dropped) (0, 0)
+  -- Single subscriber fast path (Bounded) with concurrent drain
+  let psB = @pubsub.bounded 16
+  let ready = @deferred.make ()
+  let batch = makeRange 0 200 (@mutableArray.new ())
+  let (gotB, repB) =
+    @fiber.zip
+      (\() ->
+        @pubsub.subscribe psB (\sub ->
+          let _ = @deferred.succeed ready ()
+          drainTakeN sub 0 200 (@mutableArray.new ())))
+      (\() ->
+        let _ = @deferred.await ready
+        @pubsub.publishAllWithReport psB batch)
+  let _ = @test.assertEq (@array.len gotB) 200
+  let _ = @test.assertEq (@array.getOr gotB 0 (-1)) 0
+  let _ = @test.assertEq (@array.getOr gotB 199 (-1)) 199
+  let _ = @test.assertEq (repB.delivered, repB.dropped) (200, 0)
+  -- Sliding + replay batch coalescing
+  let psR1 = @pubsub.slidingWithReplay 1 1
+  let _ = @pubsub.publishAllWithReport psR1 [10, 20, 30, 40]
+  let snap1 = @pubsub.subscribe psR1 (\sub -> @pubsub.takeAll sub)
+  let _ = @test.assertEq snap1 [40]
+  let psR3 = @pubsub.slidingWithReplay 3 3
+  let _ = @pubsub.publishAllWithReport psR3 [1, 2, 3, 4, 5]
+  let snap3 = @pubsub.subscribe psR3 (\sub -> @pubsub.takeAll sub)
+  let _ = @test.assertEq snap3 [3, 4, 5]
+  let _ = @pubsub.publishAllWithReport psR3 [6, 7]
+  let snap3b = @pubsub.subscribe psR3 (\sub -> @pubsub.takeAll sub)
+  let _ = @test.assertEq snap3b [5, 6, 7]
+  -- Mixed strategies in one batch (all non-blocking per-queue batch path)
+  let psM = @pubsub.bounded 2
+  let (mS, mD, mRep) =
+    @pubsub.subscribeSliding psM 2 (\sSub ->
+      @pubsub.subscribeDropping psM 2 (\dSub ->
+        let r = @pubsub.publishAllWithReport psM [1, 2, 3, 4, 5]
+        (@pubsub.takeAll sSub, @pubsub.takeAll dSub, r)))
+  let _ = @test.assertEq mS [4, 5]
+  let _ = @test.assertEq mD [1, 2]
+  let _ = @test.assertEq (mRep.delivered, mRep.dropped) (7, 6)
+  let _ = @test.assertEq (@pubsub.droppedCount psM) 6
+  -- Shutdown stops future batch publishes
+  let _ = @pubsub.shutdown psR3
+  let afterRep = @pubsub.publishAllWithReport psR3 [8, 9]
+  @test.assertEq (afterRep.delivered, afterRep.dropped) (0, 0)
+
+test "COW subscriber snapshot handles 70-subscriber parallel batch and unsubscribe rebuild" =
+  let ps = @pubsub.sliding 2
+  let go = @deferred.make ()
+  let readyRef = @ref.new 0
+  let readyDone = @deferred.make ()
+  let okRef = @ref.new 0
+  let (_, rep) =
+    @fiber.zip
+      (\() -> subscribeManyBatchSliding ps 70 go readyRef readyDone okRef)
+      (\() ->
+        let _ = @deferred.await readyDone
+        let items = makeRange 0 102 (@mutableArray.new ())
+        let r = @pubsub.publishAllWithReport ps items
+        let _ = @deferred.succeed go ()
+        r)
+  let _ = @test.assertEq rep.delivered 7140
+  let _ = @test.assertEq rep.dropped 7000
+  let _ = @test.assertEq (@ref.get okRef) 70
+  let _ = @test.assertEq (@pubsub.subscriberCount ps) 0
+  -- After unsubscribe rebuild, publishing delivers 0
+  let post = @pubsub.publishAllWithReport ps [1, 2, 3]
+  @test.assertEq (post.delivered, post.dropped) (0, 0)
+
+test "multi-subscriber Bounded batch stays deadlock-free, non-blocking batch skips cleanly, and subscribeClock closes" =
+  -- Multi-subscriber Bounded cap=1 lockstep batch (uses item-by-item fanout to avoid deadlock)
+  let psB = @pubsub.bounded 1
+  let r1 = @deferred.make ()
+  let r2 = @deferred.make ()
+  let items = makeRange 0 20 (@mutableArray.new ())
+  let ((g1, g2), rep) =
+    @fiber.zip
+      (\() ->
+        @fiber.zip
+          (\() ->
+            @pubsub.subscribe psB (\sub ->
+              let _ = @deferred.succeed r1 ()
+              drainTakeN sub 0 20 (@mutableArray.new ())))
+          (\() ->
+            @pubsub.subscribe psB (\sub ->
+              let _ = @deferred.succeed r2 ()
+              drainTakeN sub 0 20 (@mutableArray.new ()))))
+      (\() ->
+        let _ = @deferred.await r1
+        let _ = @deferred.await r2
+        @pubsub.publishAllWithReport psB items)
+  let _ = @test.assertEq g1 items
+  let _ = @test.assertEq g2 items
+  let _ = @test.assertEq (rep.delivered, rep.dropped) (40, 0)
+  -- Sliding skip (> cap) and Dropping O(1) fast paths with heap Strings and zero RC leaks
+  let strs = makeStrings 0 200 (@mutableArray.new ())
+  let _ = @test.assertTrue (exerciseStringBatchCycle strs)
+  let a0 = @rt.liveAllocations ()
+  let okCycle = exerciseStringBatchCycle strs
+  let a1 = @rt.liveAllocations ()
+  let _ = @test.assertEq (@array.len strs) 200
+  let _ = @test.assertTrue okCycle
+  let _ = @test.assertEq a1 a0
+  -- W1-A subscribeClock + takeOption returns None after shutdown
+  let psC = @pubsub.sliding 2
+  let (gotOpt, _) =
+    @fiber.zip
+      (\() -> @pubsub.subscribeClock psC (\sub -> @pubsub.takeOption sub))
+      (\() ->
+        let _ = @clock.sleepMs 20
+        @pubsub.shutdown psC)
+  let _ = @test.assertEq gotOpt None
+  @test.assertTrue (@pubsub.isShutdown psC)
