@@ -1,6 +1,6 @@
 ---
 title: "コレクション（Array・Map・Set・Bytes・Slab）"
-description: "単一シーケンス Array、CHAMP トライの Map/Set、Bytes、ゼロコピー Slab と全域 API の使い方を学びます。"
+description: "基本のシーケンス型 Array を中心に、CHAMP トライ実装の Map・Set、Bytes、コピーなしで受け渡せる Slab の使い方を解説します。"
 section: "言語ガイド"
 sectionOrder: 2
 group: "メモリと並行処理"
@@ -11,14 +11,14 @@ slug: "language/collections"
 
 # コレクション（`Array`・`Map`・`Set`・`Bytes`・`Slab`）
 
-Tsukuyomi は既定シーケンスを `Array a` に一本化しています。不変データ構造を標準とし、システム／FFI 用途に `Bytes` とゼロコピー `Slab` を備えます。
+Tsukuyomi の標準シーケンス型は `Array a` に一本化されています。コレクションは不変データ構造が基本で、システムプログラミングや FFI の境界向けに `Bytes` とゼロコピーの `Slab` を用意しています。
 
 ## `Array a` と安全なインデックス参照
 
-- `@array.get arr idx` — `Option a` を返す
-- `@array.set arr idx value` — `Option (Array a)` を返す
-- `@array.getOr arr idx fallback` — 範囲外なら `fallback` を返す
-- `@array.at arr idx` — `0 <= idx && idx < @array.len arr` の証明が必須（未証明時は `TKY-PROVE-001`）
+- `@array.get arr idx` — `Option a` を返します
+- `@array.set arr idx value` — `Option (Array a)` を返します
+- `@array.getOr arr idx fallback` — 範囲外なら `fallback` を返します
+- `@array.at arr idx` — `0 <= idx && idx < @array.len arr` を静的に証明できる場合のみ呼び出せます（証明できない場合は `TKY-PROVE-001`）
 
 ```tky
 pub fn sumHeadTail : Array Int -> Int
@@ -32,7 +32,7 @@ pub fn sumHeadTail xs =
 
 ## 不変 `Map` と `Set`
 
-`std/map` と `std/set` は純粋 Tsukuyomi 実装の 32-way CHAMP トライです。
+`std/map` と `std/set` は、純粋な Tsukuyomi コードで実装された 32-way CHAMP トライです。
 
 ```tky
 pub fn countTags : Array String -> Map String Int
@@ -43,17 +43,17 @@ pub fn countTags tags =
   ) (@map.empty ()) tags
 ```
 
-キー型は `Eq` と `Hash` を満たす必要があり、生の `F32` / `F64` はキーにできません。
+キーの型は `Eq` と `Hash` を実装している必要があります。生の `F32` / `F64` はキーにできません。
 
 ## `Bytes` と `Slab`
 
-- **`Bytes`（`std/bytes`）**: 通信プロトコル・ハッシュ・シリアライズ向けバイト列。
-- **`Slab Int`（`std/slab`）**: 64 バイト整列のゼロコピーバッファ（`IBSL v1`）。C/Rust/Go/Swift/Kotlin/JS/Wasm 間でコピーせずに受け渡せます。
-- **`SlotSlab a`**: 純粋 Tsukuyomi 実装のジェネリック Slab。
+- **`Bytes`（`std/bytes`）**: 通信プロトコル・ハッシュ計算・シリアライズ向けのバイト列です。
+- **`Slab Int`（`std/slab`）**: 64 バイト境界に整列したバッファ（`IBSL v1`）です。C・Rust・Go・Swift・Kotlin・JS・Wasm の各言語と、データをコピーせずに受け渡せます。
+- **`SlotSlab a`**: 純粋な Tsukuyomi コードで実装されたジェネリック Slab です。
 
-ほかにも `std/deque`、`std/heap`、`std/graph` を提供しています。
+このほか、標準ライブラリには `std/deque`・`std/heap`・`std/graph` も含まれています。
 
 ## 次に読むページ
 
-- [制御された可変性（`Mut`）](mutability.md) — 可変ビルダーの安全な使い方と freeze/thaw。
-- [FFI 概要と `Slab`](../guides/ffi-overview.md) — ゼロコピー境界設計。
+- [Mut による可変性の制御](mutability.md) — 可変ビルダーの安全な使い方と freeze / thaw。
+- [FFI 概要とゼロコピー Slab](../guides/ffi-overview.md) — コピーを避ける FFI 境界の設計。

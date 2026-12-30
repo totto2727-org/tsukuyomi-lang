@@ -1,6 +1,6 @@
 ---
 title: "標準ライブラリ一覧（全 123 パッケージ）"
-description: "toolchain/std/ の全 123 パッケージを 12 カテゴリに分類し、/api/ リファレンスへ案内します。"
+description: "toolchain/std/ の全 123 パッケージを 12 カテゴリ別に整理し、/api/ リファレンスへ案内します。"
 section: "リファレンス"
 sectionOrder: 4
 group: ""
@@ -11,7 +11,7 @@ slug: "reference/stdlib"
 
 # 標準ライブラリ一覧（全 123 パッケージ）
 
-`toolchain/std/` には **123 パッケージ** と **67 個の隣接 `*.fsl` モデル** が収録されています。各パッケージの詳細シグネチャ・`trait`・`impl`・`pub export`・インライン FSL `<svg>` 図は [API リファレンス](/api/) で閲覧できます。
+Tsukuyomi の `toolchain/std/` には、**123 個の標準ライブラリパッケージ**と、同じディレクトリに置かれた **67 個の `*.fsl` 形式モデル**が収録されています。各パッケージのシグネチャ・`trait`・`impl`・`pub export`・インライン FSL `<svg>` 図は [API リファレンス](/api/) で確認できます。
 
 ## 1. コア・型・数値・メタプログラミング (16)
 
@@ -25,7 +25,7 @@ slug: "reference/stdlib"
 
 `std/str`, `std/unicode`, `std/regex`, `std/i18n`, `std/markdown`, `std/binary`, `std/encoding`, `std/varint`, `std/json`, `std/toml`, `std/yaml`, `std/xml`, `std/csv`, `std/proto`, `std/schema`, `std/validation`
 
-## 4. 並行性・ストリーム・レジリエンス・動的更新 (9)
+## 4. 並行性・ストリーム・レジリエンス・ホットリロード (9)
 
 `std/concurrent`, `std/parallelism`, `std/event_loop`, `std/stream`, `std/pubsub`, `std/pool`, `std/cache`, `std/resilience`, `std/hot_reload`
 
@@ -63,8 +63,8 @@ slug: "reference/stdlib"
 
 ## 詳細 API の検索
 
-統合検索モーダル（`Cmd+K` または `/`）からガイドと `std/` シンボルを横断検索できます。
+統合検索モーダル（`Cmd+K` または `/`）を使うか、[API リファレンス](/api/) を開くと、ガイドと `std/` の各シンボル・`trait`・実装・再エクスポート・FSL 状態図をまとめて検索できます。
 
 ## 次に読むページ
 
-- [診断コード・属性リファレンス](diagnostics.md) — 主要な `TKY-*` コードと属性一覧。
+- [診断コード・属性リファレンス](diagnostics.md) — `TKY-*` 診断コードと組み込み lint ルールの一覧。

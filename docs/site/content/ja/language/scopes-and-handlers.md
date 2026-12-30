@@ -1,6 +1,6 @@
 ---
-title: "リソース安全（Scope）と代数的ハンドラ"
-description: "Scope による厳密 LIFO 解放（acquireRelease / ensuring / onInterrupt）とワンショット handle を解説します。"
+title: "リソース管理（Scope）と Effect Handler"
+description: "Scope による LIFO 順での確実な解放（acquireRelease / ensuring / onInterrupt）と、ワンショット Effect Handler（handle）を解説します。"
 section: "言語ガイド"
 sectionOrder: 2
 group: "Effect とエラー処理"
@@ -9,13 +9,13 @@ order: 3
 slug: "language/scopes-and-handlers"
 ---
 
-# リソース安全（`Scope`）と代数的ハンドラ
+# リソース管理（`Scope`）と Effect Handler
 
-長時間稼働するアプリでは、エラー送出や Fiber 中断が起きても確実にリソースを解放する必要があります。Tsukuyomi は構造化 `Scope` とワンショット代数的エフェクトハンドラ（`handle`）でこれを保証します。
+長時間稼働するアプリケーションでは、エラーの発生や Fiber の中断が起きても、確保したリソースを確実に解放する必要があります。Tsukuyomi では、`Scope` によるリソース管理とワンショット Effect Handler（`handle`）でこれを安全に扱います。
 
-## `Scope` による厳密 LIFO 解放
+## `Scope` による LIFO 順での確実な解放
 
-`scoped layer` は内部で `Scope`（`@scope.acquireRelease`、`ensuring`、`onInterrupt`）を使用しています。正常終了・`raise`・中断のいずれの経路でも、取得と逆順（LIFO）にファイナライザが必ず実行されます。
+`scoped layer` は内部で `Scope`（`@scope.acquireRelease`・`ensuring`・`onInterrupt`）を使っています。正常終了・`raise`・中断のいずれの経路でスコープを抜けても、ファイナライザが取得とは逆の順（LIFO）で必ず実行されます。
 
 ```tky,ignore
 pub fn withTempWorkspace : (String -> a ! [IoError] with { Fs }) -> a ! [IoError] with { Fs }
@@ -26,9 +26,9 @@ pub fn withTempWorkspace action =
     (\() -> (@fs.removeAll dir) |> catch | IoError { message = _ } -> ())
 ```
 
-## ワンショット代数的ハンドラ（`handle`）
+## ワンショット Effect Handler（`handle`）
 
-Tsukuyomi の `handle` は **ワンショット／末尾再開継続のみ** を許可します。同じ継続を 2 回以上再開するコードは `TKY-EFF-004` で静的に拒否されます。
+Tsukuyomi の `handle` で扱えるのは、**1 回だけ再開できる継続（ワンショット／末尾再開継続）のみ**です。同じ継続を 2 回以上再開しようとすると、コンパイル時に `TKY-EFF-004` エラーになります。
 
 ```tky,ignore
 pub effect Ask a {
@@ -41,16 +41,16 @@ pub fn runWithEnv value thunk =
     | Ask.ask () resume -> resume value
 ```
 
-## なぜワンショット限定なのか
+## 継続の再開を 1 回に制限する理由
 
-ワンショット継続はスタックレス `CoroFrame` および Perceus RC と完全に整合し、フレーム複製によるコストや `Scope` リソースの二重解放を防ぎます。非決定性継続が必要な場合は `examples/quote_nondet_demo` のように `@quote.Expr` を利用します。
+ワンショット継続はスタックレスな `CoroFrame` や Perceus 参照カウントと無理なく噛み合い、フレームの複製コストや `Scope` リソースの二重解放を避けられます。複数回再開するような非決定性計算が必要な場合は、`examples/quote_nondet_demo` のように `@quote.Expr` を活用してください。
 
 ## よくある落とし穴
 
-- `resume` をコレクションに保存したり複数回呼んだりすることはできません（`TKY-EFF-004`）。
-- 日常の依存性注入には `capability` + `layer` を使い、局所インタプリタや制御フロー介入に `handle` を使ってください。
+- `resume` をコレクションに保存したり、複数回呼んだりすることはできません（`TKY-EFF-004`）。
+- 普段の依存性注入には `capability` と `layer` を使い、`handle` は局所的なインタプリタや制御フローの差し替えに使ってください。
 
 ## 次に読むページ
 
-- [Perceus RC と Copy-on-Write](memory-model.md) — GC なしの決定論的メモリ管理。
-- [スタックレス Fiber と並行性](concurrency.md) — `Scope` と連動する構造化並行処理。
+- [Perceus RC と Copy-on-Write](memory-model.md) — GC を使わない決定論的なメモリ管理。
+- [スタックレス Fiber と Structured Concurrency](concurrency.md) — `Scope` と連動する Structured Concurrency。

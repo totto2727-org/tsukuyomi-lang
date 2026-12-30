@@ -1,6 +1,6 @@
 ---
-title: "型付きエラー（raise/catch と Option/Result）"
-description: "値レベルの Option/Result と型付きエラーチャネル（! [E]）の使い分け、raise/catch、組み込み 7 エラー型を解説します。"
+title: "型付きエラー（raise / catch と Option / Result）"
+description: "値として返す Option / Result とエラーチャネル（! [E]）の使い分け、raise / catch、組み込みの 7 つのエラー型を解説します。"
 section: "言語ガイド"
 sectionOrder: 2
 group: "Effect とエラー処理"
@@ -9,13 +9,13 @@ order: 1
 slug: "language/errors"
 ---
 
-# 型付きエラー（`raise`/`catch` と `Option`/`Result`）
+# 型付きエラー（`raise` / `catch` と `Option` / `Result`）
 
-Tsukuyomi では、通常の「値がない／パース失敗」を表す `Option` / `Result` と、早期リターンを型で追跡するエラーチャネル（`! [E]`）を使い分けます。
+Tsukuyomi では、「値がない」「パースに失敗した」といった日常的な結果を `Option` / `Result` で表し、早期リターンを伴う失敗は型付きのエラーチャネル（`! [E]`）で追跡します。
 
-## 値レベル: `Option` と `Result`
+## 値で返すエラー: `Option` と `Result`
 
-どちらも `std/prelude` で無修飾公開されています。
+`Option` と `Result` はどちらも `std/prelude` に含まれており、モジュール修飾なしで使えます。
 
 ```tky
 pub fn divideSafe : Int -> Int -> Result Int String
@@ -25,9 +25,9 @@ pub fn divideSafe a b =
   else Ok (a / b)
 ```
 
-## 効果レベル: `error` / `raise` / `catch`
+## エラーチャネル: `error` / `raise` / `catch`
 
-`pub error` でエラー型を宣言し、シグネチャの `! [E]` で列挙します。
+`pub error` でエラー型を宣言し、関数シグネチャの `! [E]` に発生しうるエラーを列挙します。
 
 ```tky
 pub error NotFoundError { key : String }
@@ -50,30 +50,30 @@ pub fn portOrDefault raw =
       | ValidationError { reason = _ } -> 8080
 ```
 
-すべてのエラー型を `catch` で処理すると、エラー集合は空（`! Never`）に消去されます。
+列挙されたすべてのエラー型を `catch` で処理すると、エラー集合は空（`! Never`）になります。
 
-## ゼロコストなコンパイル
+## 例外テーブルを使わないコンパイル
 
-ケーパビリティを持たない失敗関数は、LLVM バックエンドで非ボックス多値返却にコンパイルされ、例外オブジェクトのヒープ確保やスタック巻き戻しテーブルを必要としません。
+Capability を要求しない失敗可能な関数は、LLVM バックエンドでボックス化しない多値返却（unboxed multi-value return）へとコンパイルされます。例外オブジェクトのヒープ確保や、スタック巻き戻し用のテーブルは不要です。
 
-## 組み込み 7 エラー型
+## 組み込みの 7 つのエラー型
 
 | エラー型 | 主な用途 |
 | --- | --- |
-| `IoError` | FS / ネットワーク / プロセス等の入出力失敗 |
-| `RefinementError` | `where` / `record ... where` の `<Type>.decode` 失敗 |
+| `IoError` | ファイルシステム・ネットワーク・プロセスなどの入出力エラー |
+| `RefinementError` | `where` / `record ... where` の `<Type>.decode` による検証失敗 |
 | `TimeoutError` | タイムアウト |
-| `TsEvalError` | JS/TS ブリッジ評価失敗 |
-| `SwiftBridgeError` | macOS/iOS Swift ブリッジ失敗 |
-| `KotlinBridgeError` | Android Kotlin ブリッジ失敗 |
-| `GoError` | Go ブリッジ失敗 |
+| `TsEvalError` | JS/TS ブリッジでの評価失敗 |
+| `SwiftBridgeError` | macOS/iOS の Swift ブリッジでの失敗 |
+| `KotlinBridgeError` | Android の Kotlin ブリッジでの失敗 |
+| `GoError` | Go ブリッジでの失敗 |
 
 ## よくある落とし穴
 
-- `catch` 内の `when` ガード付きアームはエラーを型から消去できません。
-- 復旧できない境界で `IoError` を握りつぶさず、上位レイヤーへ型付きのまま伝播させてください。
+- `catch` 内で `when` ガードを付けた分岐は、そのエラー型を網羅したとはみなされないため、エラー集合から取り除けません。
+- その場で復旧できない `IoError` は握りつぶさず、型付きエラーのまま呼び出し元へ伝播させてください。
 
 ## 次に読むページ
 
 - [Capability と Layer](capabilities-and-layers.md) — `with { R }` による依存性注入。
-- [リソース安全（`Scope`）と代数的ハンドラ](scopes-and-handlers.md) — 失敗・中断時も解放漏れを防ぐ。
+- [リソース管理（Scope）と Effect Handler](scopes-and-handlers.md) — 失敗や中断が起きてもリソースを確実に解放する。

@@ -1,6 +1,6 @@
 ---
-title: "制御された可変性（Mut と Mutable*）"
-description: "Mut ケーパビリティによる可変操作の追跡、@mut.withLocalMut での純粋化、Mutable* の O(1) freeze/thaw を解説します。"
+title: "Mut による可変性の制御"
+description: "Mut Capability による可変操作の追跡、@mut.withLocalMut での局所化、Mutable* の O(1) freeze / thaw を解説します。"
 section: "言語ガイド"
 sectionOrder: 2
 group: "メモリと並行処理"
@@ -9,13 +9,13 @@ order: 3
 slug: "language/mutability"
 ---
 
-# 制御された可変性（`Mut` と `Mutable*`）
+# `Mut` による可変性の制御
 
-不変データは推論しやすい一方、文字列や配列を組み立てるループでは可変ビルダーが効率的です。Tsukuyomi は外部観測可能な可変性を `Mut` ケーパビリティで追跡し、局所スコープに閉じた可変操作は `@mut.withLocalMut` で純粋関数へ戻せます。
+不変データは挙動を追いやすい一方で、文字列や配列を繰り返し組み立てる処理では可変ビルダーを使う方が効率的です。Tsukuyomi では、外部から観測できる可変操作を `Mut` Capability で追跡しつつ、関数内部に閉じた可変操作は `@mut.withLocalMut` で純粋なシグネチャに収められます。
 
 ## `with { Mut }` を伴うヘルパー
 
-`MutableArray`、`MutableBuffer`、`MutableMap`、`MutableSet`、`Ref` を操作する関数は `with { Mut }` を宣言します。
+`MutableArray`・`MutableBuffer`・`MutableMap`・`MutableSet`・`Ref` を操作する関数は、`with { Mut }` を宣言します。
 
 ```tky
 pub fn pushRangeLoop : Int -> Int -> MutableArray Int -> Unit with { Mut }
@@ -26,9 +26,9 @@ pub fn pushRangeLoop i n out =
     pushRangeLoop (i + 1) n out
 ```
 
-## `@mut.withLocalMut` で純粋関数に戻す
+## `@mut.withLocalMut` で純粋なシグネチャに戻す
 
-可変状態が外へ漏れない場合、`@mut.withLocalMut` で囲むことで公開シグネチャを純粋にできます。
+可変状態が外へ漏れない場合、`@mut.withLocalMut` で囲めば公開シグネチャを純粋なまま保てます。
 
 ```tky
 pub fn joinDash : Array String -> String
@@ -43,18 +43,18 @@ pub fn joinDash parts =
     @mutableBuffer.toString buf)
 ```
 
-可変ハンドルをスコープ外へ返したり、別 Fiber へ渡そうとするとコンパイル時に拒否されます。
+可変ハンドルをスコープ外へ返したり、別の Fiber へ渡したりしようとするとコンパイルエラーになります。
 
-## O(1) freeze / thaw
+## O(1) の freeze / thaw
 
-構築済みの `MutableArray` / `MutableMap` / `MutableSet` は、非共有状態であればコピーなしで O(1) に不変版へ変換できます。
+組み立て終えた `MutableArray`・`MutableMap`・`MutableSet` は、他から共有されていなければコピーせずに O(1) で不変版へ変換できます。
 
 ## ベストプラクティス
 
 - 可変ビルダーはヘルパー関数内に閉じ込め、公開 API では不変型を返してください。
-- 並列処理と組み合わせる際は、`@fiber_local` の制約に従ってイミュータブルな値だけを受け渡してください。
+- 並列処理と組み合わせる際は、`@fiber_local` の制約に沿って不変な値だけを受け渡してください。
 
 ## 次に読むページ
 
-- [スタックレス Fiber と並行性](concurrency.md) — `Async` と構造化並行処理。
-- [Perceus RC と Copy-on-Write](memory-model.md) — `@fiber_local` によるデータ競合防止。
+- [スタックレス Fiber と Structured Concurrency](concurrency.md) — `Async` と Structured Concurrency。
+- [Perceus RC と Copy-on-Write](memory-model.md) — `@fiber_local` によるデータ競合の防止。

@@ -1,9 +1,9 @@
 ---
 title: "Quoting（Expr t）と comptime"
-description: "ホスト実行 proc_macro を使わず、型指向の @quote.Expr と段階的 comptime 評価で安全なメタプログラミングを行います。"
+description: "ホスト側でコードを実行する proc_macro を使わず、型情報に基づく @quote.Expr と comptime 評価で安全なメタプログラミングを行います。"
 section: "言語ガイド"
 sectionOrder: 2
-group: "精化型とメタプログラミング"
+group: "篩型とメタプログラミング"
 groupOrder: 6
 order: 3
 slug: "language/quoting-and-comptime"
@@ -11,11 +11,11 @@ slug: "language/quoting-and-comptime"
 
 # Quoting（`Expr t`）と `comptime`
 
-コンパイル時に FS やネットワークへ触れるホスト proc_macro の代わりに、Tsukuyomi は型付き **Quoting（`@quote.Expr t`）** と **段階的 `comptime` 評価** を採用しています。
+コンパイル時にファイルシステムやネットワークへアクセスできるホスト実行の `proc_macro` とは異なり、Tsukuyomi では型付きの **Quoting（`@quote.Expr t`）** と **`comptime` 評価** でメタプログラミングを行います。
 
-## 型指向の自動クォート
+## 型情報に基づく自動クォート
 
-引数型が `comptime @quote.Expr t` の場合、呼び出し元の式をコンパイル時に型検証済み AST として捕捉します。
+引数の型が `comptime @quote.Expr t` の場合、呼び出し側の式をコンパイル時に型検査済みの AST として受け取れます。
 
 ```tky,ignore
 pub fn view :
@@ -25,13 +25,13 @@ pub fn view :
   @ui.TemplatePlan
 ```
 
-`std/ui` の `@ui.view` はこの仕組みでビューの静的骨格をコンパイル時に抽出し、非静的な構造をランタイムフォールバックなしでコンパイルエラーにします。
+`std/ui` の `@ui.view` はこの仕組みを使って、ビューの静的な骨格をコンパイル時に抽出します。実行時フォールバックは持たず、静的に解決できない構造はコンパイルエラーとして検出されます。
 
-## proc_macro を採らない理由
+## `proc_macro` を採用しない理由
 
-- **再現性**: コンパイルが純粋・決定的・キャッシュ可能のまま保たれる。
-- **型安全**: クォート対象が展開前に期待型 `t` で検査される。
-- **マルチターゲット共通**: Native LLVM / `wasm-jspi` / `wasm-cm` で同一動作する。
+- **再現性**: コンパイル処理が純粋かつ決定論的に保たれ、結果のキャッシュも安全に効きます。
+- **型安全**: クォートした式は、展開される前に期待型 `t` で検査されます。
+- **マルチターゲット対応**: Native LLVM・`wasm-jspi`・`wasm-cm` のいずれのターゲットでも同じ挙動になります。
 
 ## 関連デモ
 
@@ -40,5 +40,5 @@ pub fn view :
 
 ## 次に読むページ
 
-- [UI アーキテクチャ（`std/ui`）](../guides/ui-architecture.md) — `comptime @ui.view` によるゼロ VDOM 描画。
+- [UI アーキテクチャ（std/ui）](../guides/ui-architecture.md) — `comptime @ui.view` による VDOM レスな描画。
 - [CLI アプリ開発](../guides/cli-apps.md) — 実践ガイドへ進む。

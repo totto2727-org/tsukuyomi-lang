@@ -1,6 +1,6 @@
 ---
 title: "Import・prelude・pub export"
-description: "既定エイリアス規則、TKY-LINT-016、std/prelude、カスタム prelude パッケージ、pub export の仕様を解説します。"
+description: "既定のエイリアス規則、TKY-LINT-016、std/prelude、カスタム prelude パッケージ、pub export の仕様を解説します。"
 section: "言語ガイド"
 sectionOrder: 2
 group: "モジュールとパッケージ"
@@ -9,13 +9,13 @@ order: 2
 slug: "language/imports-and-prelude"
 ---
 
-# Import・`prelude`・`pub export`
+# Import・prelude・pub export
 
-Tsukuyomi には暗黙のワイルドカード import がありません。外部シンボルは `@alias.sym` で明示修飾するか、`prelude` パッケージ経由で `pub export` されたものだけが無修飾で使えます。
+Tsukuyomi には暗黙のワイルドカード import がありません。外部のシンボルは `@alias.sym` と明示的に修飾するか、`prelude` パッケージ経由で `pub export` されたものだけが無修飾で使えます。
 
 ## 既定エイリアスと `TKY-LINT-016`
 
-`"std/http"` を import すると既定エイリアスは末尾セグメントの `@http` になります。`as @custom` は名前衝突を回避するときだけ指定します。
+`"std/http"` を import すると、末尾のセグメントがそのまま既定エイリアス `@http` になります。`as @custom` は、名前が衝突するときだけ指定してください。
 
 ```tky.pkg
 import {
@@ -26,22 +26,22 @@ import {
 }
 ```
 
-`"std/json" as @json` のような冗長エイリアスは `TKY-LINT-016`（`no-redundant-alias`）として警告されます。
+`"std/json" as @json` のように既定と同じ名前を書き直すと、冗長なエイリアスとして `TKY-LINT-016`（`no-redundant-alias`）警告が出ます。
 
 ## 既定の `std/prelude`
 
-すべてのパッケージは暗黙に `std/prelude` を受け取ります。
+すべてのパッケージでは、`std/prelude` が暗黙に有効になります。
 
 - `Option`, `None`, `Some`（`std/option`）
 - `Result`, `Ok`, `Err`（`std/result`）
 - `Nullable`, `Null`, `Value`（`std/nullable`）
 - `Nullish`, `Present`（`std/nullish`）
 
-`prelude { ... }` に `"std/prelude"` を重複記述すると `TKY-LINT-021` 警告が出ます。
+`prelude { ... }` に `"std/prelude"` を重ねて書くと、`TKY-LINT-021` 警告が出ます。
 
 ## `pub export` による再公開
 
-`using` / `pub using` は採用していません。再公開は `pub export @alias { ... }` のみで行います。
+`using` や `pub using` は用意されていません。シンボルの再公開は `pub export @alias { ... }` でのみ行えます。
 
 ```tky,ignore
 pub export @option {
@@ -51,15 +51,15 @@ pub export @option {
 }
 ```
 
-`tky doc` は `pub export` を `/api/` の **Re-exports** セクションに出力します。
+`tky doc` は `pub export` の内容を `/api/` の **Re-exports** セクションに出力します。
 
 ## カスタム `prelude` パッケージ
 
-独自 prelude を定義する際の制約は以下のとおりです。
+独自の prelude を定義するときは、次のルールを守ってください。
 
-1. パッケージパス末尾が `prelude` であること（例: `acme/core/prelude`）。
-2. 中身は `pub export @pkg { ... }` のみ（直接 `pub` 定義を置かない）。
-3. `prelude { ... }` 内で `import` / `test_import` や `as @alias` を書かない。
+1. パッケージパスの末尾を `prelude` にする（例: `acme/core/prelude`）。
+2. パッケージ内に置くのは `pub export @pkg { ... }` だけにする（`pub` 定義を直接書かない）。
+3. `prelude { ... }` の中に `import` / `test_import` や `as @alias` を書かない。
 
 ```tky.pkg
 prelude {
@@ -69,9 +69,9 @@ prelude {
 
 ## `internal/` パッケージ
 
-`std/internal/*` などの `internal/` 配下パッケージは所属モジュール内部専用で、外部からは import できません。
+`std/internal/*` など `internal/` 配下のパッケージは、そのモジュール内部専用です。外部のモジュールからは import できません。
 
 ## 次に読むページ
 
-- [ターゲット別条件コンパイル](target-compilation.md) — Native と Wasm 実装を `tky.pkg` で安全に分岐する。
-- [マニフェストリファレンス](../reference/manifest.md) — 全ディレクティブの仕様。
+- [ターゲット別の条件コンパイル](target-compilation.md) — Native と Wasm の実装を `tky.pkg` で安全に切り替える。
+- [マニフェストリファレンス（tky.mod & tky.pkg）](../reference/manifest.md) — 全ディレクティブの仕様。

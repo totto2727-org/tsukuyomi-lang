@@ -1,6 +1,6 @@
 ---
 title: "CLI リファレンス"
-description: "tky 全 24 トップレベルコマンド、グローバルフラグ、および tkyx スクリプトランナーの網羅リファレンス。"
+description: "tky の全 24 トップレベルコマンド、グローバルフラグ、単一ファイルスクリプトランナー tkyx のリファレンス。"
 section: "リファレンス"
 sectionOrder: 4
 group: ""
@@ -11,49 +11,49 @@ slug: "reference/cli"
 
 # CLI リファレンス
 
-Tsukuyomi v0.3.0 は **全 24 個のトップレベル `tky` コマンド**（`tky --schema` で機械可読出力可能）と単一ファイル実行器 `tkyx` を提供します。
+Tsukuyomi v0.3.0 には **24 個のトップレベル `tky` コマンド**（`tky --schema` で機械可読なスキーマを出力できます）と、単一ファイルスクリプトランナーの `tkyx` が含まれています。
 
 ## グローバルオプション
 
 | フラグ | 説明 |
 | --- | --- |
 | `-C`, `--directory <dir>` | 実行前に作業ディレクトリを移動 |
-| `--target-dir <dir>` | 出力ディレクトリ（既定 `_build`） |
-| `--output-json`, `--json` | 構造化 JSON 出力 |
+| `--target-dir <dir>` | プロジェクトルートからの出力先ディレクトリ（既定 `_build`） |
+| `--output-json`, `--json` | 構造化 JSON 形式で出力 |
 | `-q`, `--quiet` | 不要な出力を抑制 |
-| `-v`, `--verbose` | 詳細ログを出力 |
-| `--dry-run` | ファイル変更や外部実行を行わずに計画表示 |
-| `-j`, `--jobs <n>` | 並列ジョブ数（`0` = 自動） |
-| `--deny-warn` | 警告をエラー扱い |
-| `--frozen` | ロックファイル／依存関係変更を禁止 |
+| `-v`, `--verbose` | 詳細な診断ログを出力 |
+| `--dry-run` | ファイルを書き換えたり外部コマンドを実行したりせず、実行計画のみ表示 |
+| `-j`, `--jobs <n>` | 並列ジョブ数（`0` は自動） |
+| `--deny-warn` | 警告をエラーとして扱う |
+| `--frozen` | ロックファイルと依存関係の変更を禁止 |
 | `--schema` | 宣言的 CLI JSON スキーマを出力して終了 |
 
 ## 日常・コア開発（10 コマンド）
 
 | コマンド | 概要・主なフラグ |
 | --- | --- |
-| `tky new` | 新規プロジェクト作成（`--app`, `--lib`, `--ui`, `--webext`, `--force`） |
-| `tky init` | 既存ディレクトリ初期化（`--app`, `--lib`, `--ui`, `--webext`, `--force`） |
-| `tky build` | Native/Wasm ビルド（`--target`, `--triple`, `--release`, `--no-lto`, `--no-cache`, `--emit-header`, `--emit-js`, `--emit-wit`, `--emit-go`, `--emit-shared`, `--emit-llvm`, `--llvm-ir-format ll\|bc`, `--emit-bindings`, `--emit-link-args`, `--out-dir`, `--sanitize address\|thread`, `--build-stats`, `--timings`, `-o`） |
-| `tky run` | ビルドと実行（`--target`, `--invoke`, `--release`, `--no-lto`, `--sanitize`, `--timings`, `-- <args>`） |
-| `tky check` | 整形・型・Effect・証明・lint・プラグイン一括検査（`--fix`, `--target`, `--no-fmt`, `--no-lint`, `--no-plugins`, `--timings`） |
-| `tky fmt` | `.tky` 自動整形（`--check`） |
-| `tky test` | 単体・スナップショット・PBT・契約合成・ベンチ・変異・サニタイザ（`--e2e`, `--all`, `--bench`, `-k`/`--filter`, `--timeout-ms`, `--mutate`, `--max-mutants`, `--fail-fast`, `--enable-coverage`, `--gen`, `--no-sync`, `--check-sync`, `--pbt-runs`, `-u`/`--update-snapshots`, `--snapshot-upload`, `--record`, `--save-local`, `--save-remote`, `--prev`, `--compare-mode significant\|strict`, `--strict`, `--sanitize address\|thread`, `--report-md`） |
-| `tky compare` | RunStore 統計比較（3 層 Mann-Whitney U 判定） |
-| `tky prove` | `*.fsl` モデルと契約の検証（`--no-sync`, `--check-sync`, `--init-fsl`） |
-| `tky clean` | キャッシュ削除（`--global-cache`, `--plugin-cache`, `--all`, `--prune`, `--max-size-mb`, `--max-age-days`） |
+| `tky new` | 新規プロジェクトのひな形を作成（`--app`, `--lib`, `--ui`, `--webext`, `--force`） |
+| `tky init` | 既存ディレクトリにマニフェストを初期化（`--app`, `--lib`, `--ui`, `--webext`, `--force`） |
+| `tky build` | Native・Wasm 成果物のビルド（`--target`, `--triple`, `--release`, `--no-lto`, `--no-cache`, `--emit-header`, `--emit-js`, `--emit-wit`, `--emit-go`, `--emit-shared`, `--emit-llvm`, `--llvm-ir-format ll\|bc`, `--emit-bindings`, `--emit-link-args`, `--out-dir`, `--sanitize address\|thread`, `--build-stats`, `--timings`, `-o`） |
+| `tky run` | ビルドして実行（`--target`, `--invoke`, `--release`, `--no-lto`, `--sanitize`, `--timings`, `-- <args>`） |
+| `tky check` | 整形・型・Effect・契約証明・lint・プラグインをまとめて検査（`--fix`, `--target`, `--no-fmt`, `--no-lint`, `--no-plugins`, `--timings`） |
+| `tky fmt` | `.tky` ソースの自動整形（`--check`） |
+| `tky test` | 単体・スナップショット・PBT・契約合成・ベンチマーク・Mutation テスト・Sanitizer の実行（`--e2e`, `--all`, `--bench`, `-k`/`--filter`, `--timeout-ms`, `--mutate`, `--max-mutants`, `--fail-fast`, `--enable-coverage`, `--gen`, `--no-sync`, `--check-sync`, `--pbt-runs`, `-u`/`--update-snapshots`, `--snapshot-upload`, `--record`, `--save-local`, `--save-remote`, `--prev`, `--compare-mode significant\|strict`, `--strict`, `--sanitize address\|thread`, `--report-md`） |
+| `tky compare` | RunStore の統計比較（3 段階 Mann-Whitney U 判定） |
+| `tky prove` | `*.fsl` 形式モデルと契約の検証（`--no-sync`, `--check-sync`, `--init-fsl`） |
+| `tky clean` | ビルド成果物とキャッシュの削除（`--global-cache`, `--plugin-cache`, `--all`, `--prune`, `--max-size-mb`, `--max-age-days`） |
 
-## コード知能・ドキュメント・補完（7 コマンド）
+## コード解析・ドキュメント・補完（7 コマンド）
 
 | コマンド | サブコマンド / 概要 |
 | --- | --- |
-| `tky lsp` | stdio LSP サーバ起動 |
+| `tky lsp` | stdio 通信の LSP サーバーを起動 |
 | `tky ide` | `peek-def`, `find-references`, `hints`, `hover`, `rename`, `outline`, `doc`, `workspace-symbols`, `analyze`, `codelens`, `gen-symbols`, `ir`, `ir-diff` |
-| `tky info` | `.tkyi` インタフェース情報・ターゲット差分出力 |
-| `tky explain` | `TKY-*` 診断コードと属性の解説 |
+| `tky info` | `.tkyi` インタフェース情報とターゲット間の差分を表示 |
+| `tky explain` | `TKY-*` 診断コードと属性の解説・修正方法を表示 |
 | `tky coverage` | `analyze`, `report`, `clean` |
-| `tky doc` | `build`, `dev` — API HTML / `.tkyi` / 検索インデックス / FSL SVG 生成 |
-| `tky shell-completion` | `bash`, `zsh`, `fish`, `pwsh`, `elvish` 補完生成 |
+| `tky doc` | `build`, `dev` — API ドキュメント・`.tkyi`・検索インデックス・インライン FSL `<svg>` 図を生成 |
+| `tky shell-completion` | `bash`, `zsh`, `fish`, `pwsh`, `elvish` 向けの補完スクリプトを生成 |
 
 ## ドメイン別名前空間（7 コマンド）
 
@@ -67,11 +67,11 @@ Tsukuyomi v0.3.0 は **全 24 個のトップレベル `tky` コマンド**（`t
 | `tky app` | `build`, `dev`, `manifest`, `targets`, `icons`, `ota generate\|verify` |
 | `tky sign` | `keygen`, `certify`, `artifact`, `verify`, `revoke` |
 
-## 単一ファイルスクリプト実行器
+## 単一ファイルスクリプトランナー
 
-- **`tkyx`**: `.tkyx` スクリプトを直接実行します（`#!/usr/bin/env tkyx`）。
+- **`tkyx`**: 単一ファイルの `.tkyx` スクリプトをそのまま実行します（shebang: `#!/usr/bin/env tkyx`）。
 
 ## 次に読むページ
 
-- [マニフェストリファレンス](manifest.md) — `tky.mod` / `tky.pkg` の全ディレクティブ。
-- [標準ライブラリ一覧](stdlib.md) — 全 123 パッケージ機能別マップ。
+- [マニフェストリファレンス（tky.mod & tky.pkg）](manifest.md) — `tky.mod` / `tky.pkg` の全ディレクティブ一覧。
+- [標準ライブラリ一覧（全 123 パッケージ）](stdlib.md) — カテゴリ別の全 123 パッケージ案内。

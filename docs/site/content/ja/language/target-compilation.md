@@ -1,6 +1,6 @@
 ---
-title: "ターゲット別条件コンパイル"
-description: "supported_targets・targets・target <name> ブロックを使って Native / wasm-jspi / wasm-cm の実装を分離します。"
+title: "ターゲット別の条件コンパイル"
+description: "supported_targets・targets・target <name> ブロックを使って、Native・wasm-jspi・wasm-cm の実装を切り分けます。"
 section: "言語ガイド"
 sectionOrder: 2
 group: "モジュールとパッケージ"
@@ -9,23 +9,23 @@ order: 3
 slug: "language/target-compilation"
 ---
 
-# ターゲット別条件コンパイル
+# ターゲット別の条件コンパイル
 
-Tsukuyomi は `native`・`wasm-jspi`・`wasm-cm` の各ターゲットへ同一言語からコンパイルします。ソースコード内に `#ifdef` を散らすのではなく、`tky.pkg` で宣言的に分岐します。
+Tsukuyomi は、同じソースコードから `native`・`wasm-jspi`・`wasm-cm` の各ターゲットへコンパイルできます。コードの中に `#ifdef` を散りばめるのではなく、`tky.pkg` でターゲットごとの差分を宣言的に管理します。
 
 ## 対応ターゲットの制限（`supported_targets`）
 
-既定は `["native", "wasm-jspi", "wasm-cm"]` です。ネイティブ限定パッケージは明示的に制限します。
+既定値は `["native", "wasm-jspi", "wasm-cm"]` です。ネイティブ環境でのみ動作するパッケージは、対応ターゲットを明示的に絞ります。
 
 ```tky.pkg
 supported_targets ["native"]
 ```
 
-非対応ターゲットでビルド・import しようとすると `TKY-PKG-TARGET-002` で即座に失敗します。
+対応していないターゲットでビルドまたは import しようとすると、`TKY-PKG-TARGET-002` エラーになります。
 
 ## ファイル単位の切替（`targets`）
 
-公開シグネチャを共通ファイルに置き、実装ファイルだけを切り替えます。
+公開シグネチャは共通のファイルに置き、実装ファイルだけをターゲットごとに切り替えます。
 
 ```tky.pkg
 targets {
@@ -35,7 +35,7 @@ targets {
 }
 ```
 
-`targets` に書かれていないファイルは `supported_targets` 全体でコンパイルされます。
+`targets` に記載されていないファイルは、`supported_targets` に含まれるすべてのターゲットでコンパイルされます。
 
 ## ターゲット別の依存・リンク・ホスト設定（`target <name>`）
 
@@ -66,9 +66,9 @@ tky info --target wasm-cm .
 ```
 
 > [!WARNING]
-> `c_sources` は現行 LLVM バックエンドで明示的に拒否されます。外部 C/Rust/Go コードは静的アーカイブ等にビルドして `native_libs` で渡してください。
+> `c_sources` は現在の LLVM バックエンドでは受け付けられません。外部の C・Rust・Go コードは、あらかじめ静的アーカイブなどへビルドしたうえで `native_libs` で指定してください。
 
 ## 次に読むページ
 
 - [WebAssembly 概要とターゲット選択](../guides/wasm-overview.md) — `wasm-jspi` と `wasm-cm` の使い分け。
-- [FFI 概要と `Slab`](../guides/ffi-overview.md) — ネイティブ／JS ホスト境界の安全な設計。
+- [FFI 概要とゼロコピー Slab](../guides/ffi-overview.md) — ネイティブや JS ホストとの境界を安全に設計する。

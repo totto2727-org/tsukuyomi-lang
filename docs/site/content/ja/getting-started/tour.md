@@ -1,7 +1,7 @@
 ---
 title: "5 分ツアー"
-description: "値・レコード・ADT・パイプライン・Option・型付き Effect・精化型・テストを短いコードで通して体験します。"
-section: "導入ガイド"
+description: "値・レコード・Enum・パターンマッチ・Option・型付き Effect・篩型（Refinement Types）・テストを短いコードで順に見ていきます。"
+section: "はじめに"
 sectionOrder: 1
 group: ""
 groupOrder: 0
@@ -11,11 +11,11 @@ slug: "getting-started/tour"
 
 # 5 分ツアー
 
-細分化された言語ガイドへ進む前に、日常的に書く Tsukuyomi コードの雰囲気を短い例で一通り確認します。
+各論の言語ガイドに進む前に、普段書く Tsukuyomi のコードがどのような見た目と書き心地になるかを短い例でざっと確認しましょう。
 
 ## 1. 値・レコード・関数
 
-Tsukuyomi はインデントベース（オフサイドルール）で、既定は不変束縛です。
+Tsukuyomi はインデントベースのブロック構文（Off-side rule）を採用しており、束縛は既定で不変です。レコードの定義もシンプルに書けます。
 
 ```tky
 pub(all) record Point {
@@ -30,9 +30,9 @@ pub fn manhattan a b =
   dx + dy
 ```
 
-## 2. 代数的データ型とパターンマッチ
+## 2. Enum（代数的データ型）とパターンマッチ
 
-`match` は網羅性検査が必須で、`when` ガードで条件を追加できます。
+`match` 式には網羅性検査がかかります。分岐に条件を足したいときは `when` ガードを使います。
 
 ```tky
 pub(all) type Shape =
@@ -49,7 +49,7 @@ pub fn describeShape shape =
 
 ## 3. パイプラインと安全なコレクション
 
-`Array` は既定で不変です。`@array.get` は `Option` を返すため、範囲外アクセスが暗黙にクラッシュすることはありません。
+`Array` は既定で不変です。`@array.get` のような安全な参照は `std/prelude` 由来の `Option` を返すため、範囲外アクセスが気づかないうちにクラッシュすることはありません。
 
 ```tky
 pub fn firstLabel : Array String -> String
@@ -59,9 +59,9 @@ pub fn firstLabel items =
     | None -> "untitled"
 ```
 
-## 4. 型付きエラーとケーパビリティ
+## 4. 型付きエラーと Capability
 
-関数シグネチャには「戻り値・エラー集合（`! [E]`）・必要ケーパビリティ（`with { R }`）」の 3 軸が明記されます。
+関数シグネチャには「戻り値の型」「起こり得るエラー集合（`! [E]`）」「必要な Capability（`with { R }`）」の 3 つが明示されます。
 
 ```tky
 pub error AuthError { message : String }
@@ -79,9 +79,9 @@ pub fn requireFresh issuedAt maxAge =
     now
 ```
 
-## 5. 精化型と同一ファイルテスト
+## 5. 篩型（Refinement Types）と同一ファイルテスト
 
-精化型を使うと、不正な値の構築そのものを型と契約で排除できます。
+篩型（Refinement Types）を使うと、制約を満たさない値がそもそも生成できないよう型と契約で防げます。
 
 ```tky
 pub type Percentage = Int where self >= 0 && self <= 100
@@ -97,6 +97,6 @@ test "halfPercent divides valid percentages" =
 
 ## 次に読むページ
 
-- [構文とオフサイドルール](../language/syntax.md) — 言語ガイドを基礎から読む。
-- [Capability と Layer](../language/capabilities-and-layers.md) — 本番とテストの依存を型安全に差し替える。
-- [精化型と契約](../language/refinements-and-contracts.md) — 実行時チェックをリリース時の静的証明へ引き上げる。
+- [基本構文とインデント](../language/syntax.md) — 言語ガイドを基礎から読み進める。
+- [Capability と Layer](../language/capabilities-and-layers.md) — 本番用とテスト用の依存を型安全に差し替える。
+- [篩型（Refinement Types）と契約](../language/refinements-and-contracts.md) — 実行時の不変条件をリリースビルド時の静的証明へ引き上げる。

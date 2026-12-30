@@ -1,6 +1,6 @@
 ---
 title: "レコードと匿名レコード"
-description: "可視性を制御した名前付きレコード、不変更新、分配束縛、閉じた匿名レコードの使い方を学びます。"
+description: "可視性を制御した名前付きレコード、不変更新、分割代入、閉じた匿名レコードの使い方を解説します。"
 section: "言語ガイド"
 sectionOrder: 2
 group: "型システム"
@@ -11,11 +11,11 @@ slug: "language/records"
 
 # レコードと匿名レコード
 
-レコードは名前付きフィールドを束ねる直積型です。48 バイト以下の値構造体はヒープ確保なしにフラットなレイアウトで扱われます。
+レコードは、名前付きフィールドをひとまとめにする直積型です。48 バイト以下の値構造体はヒープ確保を伴わず、フラットなメモリレイアウトで配置されます。
 
 ## 名前付きレコードと可視性
 
-パッケージ外からフィールド参照・構築を許す場合は `pub(all) record`、型名のみ公開して不変条件を守りたい場合は `pub record` を使います。
+パッケージ外からフィールドの参照や構築を許可するときは `pub(all) record` を、型名だけを公開して不変条件を守りたいときは `pub record` を使います。
 
 ```tky
 pub(all) record User {
@@ -35,7 +35,7 @@ pub fn displayName u =
 
 ## 不変更新
 
-レコードは不変です。変更のないフィールドを引き継いで新しい値を構築します。
+レコードは不変です。一部のフィールドだけを変更したい場合は、残りのフィールドを引き継いで新しいレコードを作ります。
 
 ```tky,ignore
 pub fn deactivate : User -> User
@@ -43,7 +43,7 @@ pub fn deactivate u =
   User { id = u.id, name = u.name, active = false }
 ```
 
-## 分配束縛
+## 分割代入
 
 ```tky,ignore
 pub fn userId : User -> Int
@@ -54,7 +54,7 @@ pub fn userId u =
 
 ## 閉じた匿名レコード
 
-局所的な戻り値などにわざわざ型名を付けたくない場合は、閉じた匿名レコード（オープン行多相なし）を使えます。
+関数の戻り値など、局所的な用途でわざわざ型名を定義したくない場合は、閉じた匿名レコードが使えます（オープンな行多相には対応していません）。
 
 ```tky
 pub fn splitName : String -> { first : String, length : Int }
@@ -64,9 +64,9 @@ pub fn splitName name =
 
 ## 制約付きレコード（`record ... where`）
 
-フィールド間の不変条件を構築時に強制したい場合は `where` 句を付けます。詳細は [精化型と契約](refinements-and-contracts.md) を参照してください。
+フィールド間の不変条件を構築時に強制したい場合は `where` 句を記述します。詳しくは [篩型（Refinement Types）と契約](refinements-and-contracts.md) を参照してください。
 
 ## 次に読むページ
 
-- [代数的データ型（Enum）](adts.md) — 排他的な状態やバリエーションを表現する。
-- [Schema と `deriving (Schema)`](schema.md) — レコードを安全に JSON と相互変換する。
+- [Enum（代数的データ型）](adts.md) — 排他的な状態やバリエーションを表現する。
+- [Schema と deriving (Schema)](schema.md) — レコードを安全に JSON と相互変換する。
