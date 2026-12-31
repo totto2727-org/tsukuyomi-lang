@@ -1,0 +1,133 @@
+-- E2E tests for compiler/pkg_fetch (subprocess symlink NAR hashing, Git fetch verification, and transitive resolution).
+
+fn pftRun : String -> Array String -> (Int, String, String) with { Proc }
+fn pftRun prog args =
+  (@proc.capture prog args) |> catch | IoError { message = m } -> (1, "", m)
+
+fn pftCheck : String -> Array String -> String -> String ! [IoError] with { Proc }
+fn pftCheck prog args label =
+  let (rc, out, err) = pftRun prog args
+  if rc != 0 then
+    raise (IoError { message = label ++ " failed (exit " ++ @int.toString rc ++ "): " ++ out ++ " " ++ err })
+  else
+    out
+
+fn pftInitCommitBareRepo : String -> String -> String ! [IoError] with { Fs, Proc }
+fn pftInitCommitBareRepo workDir bareDir =
+  let _ = @fs.mkdirAll workDir
+  let _ = pftCheck "git" ["init", "-q", "-b", "main", workDir] "git init work"
+  let _ = pftCheck "git" ["-C", workDir, "add", "-A"] "git add"
+  let _ = pftCheck "git" ["-C", workDir, "-c", "commit.gpgsign=false", "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init"] "git commit"
+  let rev = @str.trim (pftCheck "git" ["-C", workDir, "rev-parse", "HEAD"] "git rev-parse")
+  let _ = pftCheck "git" ["clone", "-q", "--bare", workDir, bareDir] "git clone bare"
+  rev
+
+test "computeNarSha256Sri hashes symlinks deterministically" =
+  (
+    let tmp = @fs.mkdtemp (@pkg_fetch.joinPath (@env.getOr "TMPDIR" "/tmp") "pkg-fetch-nar-e2e-XXXXXX")
+    let d = @pkg_fetch.joinPath tmp "tree"
+    let _ = @fs.mkdirAll d
+    let hello = @pkg_fetch.joinPath d "hello.txt"
+    let _ = @fs.writeFile hello "hi\n"
+    let _ = @fs.chmod hello 420
+    let hBase =
+      match @pkg_fetch.computeNarSha256Sri d with
+        | Ok s -> s
+        | Err m -> raise (IoError { message = m })
+    let _ = pftCheck "ln" ["-s", "hello.txt", @pkg_fetch.joinPath d "link"] "ln symlink"
+    let hLink1 =
+      match @pkg_fetch.computeNarSha256Sri d with
+        | Ok s -> s
+        | Err m -> raise (IoError { message = m })
+    let hLink2 =
+      match @pkg_fetch.computeNarSha256Sri d with
+        | Ok s -> s
+        | Err m -> raise (IoError { message = m })
+    let _ = @fs.removeAll tmp
+    let _ = @test.assertTrue (@str.startsWith hBase "sha256-")
+    let _ = @test.assertTrue (hLink1 != hBase)
+    @test.assertEq hLink1 hLink2
+  ) |> catch
+    | IoError { message } -> @test.fail message
+
+test "fetchGitRepoToCache verifies cache hits, rejects mismatches, and resolves transitive deps" =
+  (
+    let tmp = @fs.mkdtemp (@pkg_fetch.joinPath (@env.getOr "TMPDIR" "/tmp") "pkg-fetch-git-XXXXXX")
+    let cacheRoot = @pkg_fetch.joinPath tmp "cache"
+    let repoBWork = @pkg_fetch.joinPath tmp "repo-b-work"
+    let repoBBare = @pkg_fetch.joinPath tmp "repo-b.git"
+    let repoBPkg = @pkg_fetch.joinPath repoBWork "packages/b"
+    let _ = @fs.mkdirAll repoBPkg
+    let _ = @fs.writeFile (@pkg_fetch.joinPath repoBPkg "tky.mod") "module \"ext/b\"\nversion \"0.1.0\"\n"
+    let _ = @fs.writeFile (@pkg_fetch.joinPath repoBPkg "tky.pkg") "is_main false\n"
+    let _ = @fs.writeFile (@pkg_fetch.joinPath repoBPkg "b.tky") "pub fn val : Unit -> Int\npub fn val () = 42\n"
+    let revB = pftInitCommitBareRepo repoBWork repoBBare
+    let repoAWork = @pkg_fetch.joinPath tmp "repo-a-work"
+    let repoABare = @pkg_fetch.joinPath tmp "repo-a.git"
+    let _ = @fs.mkdirAll repoAWork
+    let _ = @fs.writeFile (@pkg_fetch.joinPath repoAWork "tky.mod") (
+      "module \"ext/a\"\nversion \"0.1.0\"\nrequire {\n" ++
+      "  \"ext/b\" { git = \"file://" ++ repoBBare ++ "\", rev = \"" ++ revB ++ "\", subdir = \"packages/b\" }\n" ++
+      "}\n"
+    )
+    let _ = @fs.writeFile (@pkg_fetch.joinPath repoAWork "tky.pkg") "is_main false\nimport {\n  \"ext/b\"\n}\n"
+    let _ = @fs.writeFile (@pkg_fetch.joinPath repoAWork "a.tky") "pub fn get : Unit -> Int\npub fn get () = @b.val ()\n"
+    let revA = pftInitCommitBareRepo repoAWork repoABare
+    let urlA = "file://" ++ repoABare
+    let urlB = "file://" ++ repoBBare
+    let keyA = @pkg_fetch.canonicalRepoKey urlA
+    -- Offline miss fails with TKY-SYNC-001
+    let offlineMiss =
+      match @pkg_fetch.fetchGitRepoToCache cacheRoot urlA "main" keyA "" true false with
+        | Ok _ -> ""
+        | Err m -> m
+    let _ = @test.assertTrue (@str.contains offlineMiss "[TKY-SYNC-001]")
+    -- Fresh fetch resolves exact 40-char SHA and computes NAR hash
+    let fetched =
+      match @pkg_fetch.fetchGitRepoToCache cacheRoot urlA "main" keyA "" false false with
+        | Ok f -> f
+        | Err m -> raise (IoError { message = m })
+    let _ = @test.assertEq fetched.rev revA
+    let _ = @test.assertTrue (@pkg_fetch.isHex40 fetched.rev)
+    let _ = @test.assertTrue (@pkg_fetch.isValidSriHash fetched.hash)
+    -- Hash mismatch fails closed with TKY-HASH-001
+    let mismatchErr =
+      match @pkg_fetch.fetchGitRepoToCache cacheRoot urlA revA keyA "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" false false with
+        | Ok _ -> ""
+        | Err m -> m
+    let _ = @test.assertTrue (@str.contains mismatchErr "[TKY-HASH-001]")
+    -- Offline cache hit succeeds when valid
+    let hitRes = @pkg_fetch.fetchGitRepoToCache cacheRoot urlA revA keyA fetched.hash true false
+    let _ =
+      match hitRes with
+        | Ok f2 -> @test.assertEq f2.dir fetched.dir
+        | Err m -> raise (IoError { message = m })
+    -- Transitive resolveRequires resolves both ext/a and ext/b
+    let reqs = [@pkg.RequireSpec { moduleName = "ext/a", gitUrl = urlA, rev = revA, subdir = "", localPath = "" }]
+    let _ =
+      match @pkg_fetch.resolveRequires tmp cacheRoot false false None reqs with
+        | Err m -> raise (IoError { message = m })
+        | Ok rr ->
+          let _ = @test.assertEq (@array.len (@map.keys rr.repos)) 2
+          let _ = @test.assertEq (@array.len (@map.keys rr.modules)) 2
+          @test.assertTrue (@map.has rr.moduleDirs "ext/b")
+    -- Conflicting rev fails with TKY-LOCK-001
+    let conflictReqs = [
+      @pkg.RequireSpec { moduleName = "ext/b", gitUrl = urlB, rev = revB, subdir = "packages/b", localPath = "" },
+      @pkg.RequireSpec { moduleName = "ext/b2", gitUrl = urlB, rev = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", subdir = "packages/b", localPath = "" }
+    ]
+    let conflictErr =
+      match @pkg_fetch.resolveRequires tmp cacheRoot false false None conflictReqs with
+        | Ok _ -> ""
+        | Err m -> m
+    let _ = @test.assertTrue (@str.contains conflictErr "[TKY-LOCK-001]")
+    -- Corrupted cache directory fails closed with TKY-HASH-001
+    let _ = @fs.writeFile (@pkg_fetch.joinPath fetched.dir "a.tky") "pub fn get : Unit -> Int\npub fn get () = 999\n"
+    let corruptErr =
+      match @pkg_fetch.fetchGitRepoToCache cacheRoot urlA revA keyA fetched.hash true false with
+        | Ok _ -> ""
+        | Err m -> m
+    let _ = @fs.removeAll tmp
+    @test.assertTrue (@str.contains corruptErr "[TKY-HASH-001]")
+  ) |> catch
+    | IoError { message } -> @test.fail message
