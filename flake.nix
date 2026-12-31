@@ -2,7 +2,7 @@
   description = "Tsukuyomi (tky) self-hosted compiler, runtime bridges, and optional platform toolchains";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
   };
 
   outputs =

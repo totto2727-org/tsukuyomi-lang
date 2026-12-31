@@ -2,7 +2,7 @@
   description = "Tsukuyomi standard library optional native bridges and zero-import Wasm components";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
   };
 
   outputs =
@@ -16,12 +16,7 @@
         "aarch64-linux"
         "x86_64-linux"
       ];
-      forAllSystems =
-        f:
-        nixpkgs.lib.genAttrs systems (
-          system:
-          f (import nixpkgs { inherit system; })
-        );
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));
     in
     {
       legacyPackages = forAllSystems (
