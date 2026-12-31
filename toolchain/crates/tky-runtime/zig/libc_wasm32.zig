@@ -30,7 +30,8 @@ fn isValidAlign(align_req: usize) bool {
     return align_req != 0 and (align_req & (align_req - 1)) == 0;
 }
 
-fn salvageBrkRemainder(start_in: usize, end: usize) void {
+noinline fn salvageBrkRemainder(start_in: usize, end: usize) void {
+    @branchHint(.cold);
     const hdr_size = @sizeOf(BlockHdr);
     const min_cap = bucketCap(0);
     var cur = (std.math.add(usize, start_in, 15) catch return) & ~@as(usize, 15);
@@ -275,7 +276,7 @@ pub fn wAbort() noreturn {
     @trap();
 }
 
-fn fmtDecU64(out: *[24]u8, val: u64) []const u8 {
+pub fn fmtDecU64(out: *[24]u8, val: u64) []const u8 {
     var tmp: [24]u8 = undefined;
     var n: usize = 0;
     var v = val;
@@ -295,7 +296,7 @@ fn fmtDecU64(out: *[24]u8, val: u64) []const u8 {
     return out[0..n];
 }
 
-fn fmtDecI64(out: *[24]u8, val: i64) []const u8 {
+pub fn fmtDecI64(out: *[24]u8, val: i64) []const u8 {
     if (val >= 0) return fmtDecU64(out, @intCast(val));
     var tmp: [24]u8 = undefined;
     const mag: u64 = @as(u64, 0) -% @as(u64, @bitCast(val));
@@ -305,15 +306,39 @@ fn fmtDecI64(out: *[24]u8, val: i64) []const u8 {
     return out[0 .. 1 + digits.len];
 }
 
-pub fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
+noinline fn stderrWriteSlice(s: []const u8) void {
+    @branchHint(.cold);
+    if (s.len > 0) tky_wasm_stderr_write(s.ptr, s.len);
+}
+
+noinline fn stderrWriteCStr(s: [*:0]const u8) void {
+    @branchHint(.cold);
+    const len = wStrlen(s);
+    if (len > 0) tky_wasm_stderr_write(s, len);
+}
+
+noinline fn stderrWriteU64(val: u64) void {
+    @branchHint(.cold);
+    var numbuf: [24]u8 = undefined;
+    const s = fmtDecU64(&numbuf, val);
+    tky_wasm_stderr_write(s.ptr, s.len);
+}
+
+noinline fn stderrWriteI64(val: i64) void {
+    @branchHint(.cold);
+    var numbuf: [24]u8 = undefined;
+    const s = fmtDecI64(&numbuf, val);
+    tky_wasm_stderr_write(s.ptr, s.len);
+}
+
+pub inline fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
     const field_names = @typeInfo(@TypeOf(args)).@"struct".field_names;
     comptime var pos: usize = 0;
     comptime var arg_i: usize = 0;
     inline while (pos < fmt.len) {
         const next_brace = comptime std.mem.indexOfScalarPos(u8, fmt, pos, '{') orelse fmt.len;
         if (next_brace > pos) {
-            const lit = fmt[pos..next_brace];
-            tky_wasm_stderr_write(lit.ptr, lit.len);
+            stderrWriteSlice(fmt[pos..next_brace]);
         }
         if (next_brace == fmt.len) break;
         const close_brace = comptime std.mem.indexOfScalarPos(u8, fmt, next_brace, '}') orelse @compileError("unclosed format brace");
@@ -321,19 +346,16 @@ pub fn stderrPrint(comptime fmt: []const u8, args: anytype) void {
         if (arg_i < field_names.len) {
             const val = @field(args, field_names[arg_i]);
             if (comptime std.mem.eql(u8, spec, "s")) {
-                const s: []const u8 = switch (@typeInfo(@TypeOf(val))) {
-                    .pointer => |pi| if (pi.size == .many and pi.sentinel() == 0) std.mem.span(val) else val,
-                    else => val,
-                };
-                if (s.len > 0) tky_wasm_stderr_write(s.ptr, s.len);
+                switch (@typeInfo(@TypeOf(val))) {
+                    .pointer => |pi| if (pi.size == .many and pi.sentinel() == 0) stderrWriteCStr(val) else stderrWriteSlice(val),
+                    else => stderrWriteSlice(val),
+                }
             } else if (comptime std.mem.eql(u8, spec, "d")) {
-                var numbuf: [24]u8 = undefined;
-                const s = switch (@typeInfo(@TypeOf(val))) {
-                    .int => |info| if (info.signedness == .signed) fmtDecI64(&numbuf, @intCast(val)) else fmtDecU64(&numbuf, @intCast(val)),
-                    .comptime_int => if (val < 0) fmtDecI64(&numbuf, @intCast(val)) else fmtDecU64(&numbuf, @intCast(val)),
+                switch (@typeInfo(@TypeOf(val))) {
+                    .int => |info| if (info.signedness == .signed) stderrWriteI64(@intCast(val)) else stderrWriteU64(@intCast(val)),
+                    .comptime_int => if (val < 0) stderrWriteI64(@intCast(val)) else stderrWriteU64(@intCast(val)),
                     else => @compileError("unsupported {d} arg type"),
-                };
-                tky_wasm_stderr_write(s.ptr, s.len);
+                }
             } else {
                 @compileError("unsupported wasm stderrPrint specifier");
             }

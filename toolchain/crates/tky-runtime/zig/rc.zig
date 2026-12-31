@@ -634,6 +634,32 @@ pub export fn tky_live_allocations() callconv(.c) i64 {
     }
 }
 
+pub export fn tky_rt_report_leaks(leaks: i64) callconv(.c) void {
+    @branchHint(.cold);
+    var buf: [96]u8 = undefined;
+    const msg = if (comptime is_wasm) blk: {
+        const pfx = "PERCEUS RC LEAK live_allocations=";
+        var numbuf: [24]u8 = undefined;
+        const num = sys.fmtDecI64(&numbuf, leaks);
+        @memcpy(buf[0..pfx.len], pfx);
+        @memcpy(buf[pfx.len .. pfx.len + num.len], num);
+        buf[pfx.len + num.len] = '\n';
+        break :blk buf[0 .. pfx.len + num.len + 1];
+    } else std.fmt.bufPrint(&buf, "PERCEUS RC LEAK DETECTED: {d} live allocations remaining\n", .{leaks}) catch "PERCEUS RC LEAK DETECTED\n";
+    // Write directly to fd 2 via WASI on wasm32 so wasm-cm's no-op override of
+    // weak tky_wasm_stderr_write never suppresses leak reports.
+    if (comptime is_wasm) {
+        _ = wasi.writeAll(2, msg);
+    } else {
+        var written: usize = 0;
+        while (written < msg.len) {
+            const wr = std.c.write(2, msg.ptr + written, msg.len - written);
+            if (wr <= 0) break;
+            written += @intCast(wr);
+        }
+    }
+}
+
 pub export fn tky_cow_reuses() callconv(.c) i64 {
     if (comptime is_wasm) {
         return g_cow_reuses + g_tls_single.cow_reuses;
@@ -773,6 +799,10 @@ noinline fn allocObjSlow(tls: *TkyTlsState, total: usize, size: usize, pc: u8, z
     return .{ .base = @ptrCast(raw), .from_slab = 0 };
 }
 
+const wasm_drop_hook = if (!is_wasm) struct {} else struct {
+    var g_worklist_drop: ?*const fn (*abi.TkyObjHeader) void = null;
+};
+
 inline fn allocObjInner(size: usize, kind: u32, tag: u32, drop_fn: abi.DropFn, zero_body: bool) *abi.TkyObjHeader {
     if (size > std.math.maxInt(usize) - @sizeOf(abi.TkyObjMeta)) {
         stderrWrite("tky_rt: object allocation size overflow\n");
@@ -821,6 +851,11 @@ inline fn allocObjInner(size: usize, kind: u32, tag: u32, drop_fn: abi.DropFn, z
         .tag = tag,
         .drop_fn = drop_fn,
     };
+    if (comptime is_wasm) {
+        if (drop_fn != null) {
+            wasm_drop_hook.g_worklist_drop = rc_values.dropObjWorklistSlow;
+        }
+    }
 
     const cur = if (comptime is_wasm) tls.live_delta else @atomicLoad(i64, &tls.live_delta, .monotonic);
     if (comptime is_wasm) {
@@ -943,6 +978,12 @@ pub export fn tky_obj_drop_slow(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     const first = obj orelse return;
     if (first.drop_fn == null) {
         freeObjHeader(first, tlsGet());
+        return;
+    }
+    if (comptime is_wasm) {
+        if (wasm_drop_hook.g_worklist_drop) |drop_fn_ptr| {
+            drop_fn_ptr(first);
+        }
         return;
     }
     rc_values.dropObjWorklistSlow(first);

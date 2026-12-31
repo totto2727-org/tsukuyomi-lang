@@ -64,11 +64,15 @@ var g_ready_tail: ?*WasmFiber = null;
 var g_sleep_head: ?*WasmFiber = null;
 var g_virtual_ms: i64 = 0;
 
+var g_sched_cleanup: ?*const fn () void = null;
+var g_fiber_cleanup: ?*const fn (*WasmFiber) void = null;
+
 pub fn wasmFiberRetain(f: *WasmFiber) void {
     f.refs += 1;
 }
 
 fn setJoinTarget(self: *WasmFiber, target: ?*WasmFiber) void {
+    g_fiber_cleanup = wasmFiberUnref;
     if (self.join_target == target) return;
     if (target) |t| wasmFiberRetain(t);
     const old = self.join_target;
@@ -101,6 +105,8 @@ pub fn makeTimeoutError(ms: i64) abi.TkyVal {
 
 fn sleepPush(f: *WasmFiber) void {
     if (f.in_sleep or f.finished) return;
+    g_sched_cleanup = clearSchedulerLists;
+    g_fiber_cleanup = wasmFiberUnref;
     wasmFiberRetain(f);
     f.in_sleep = true;
     f.next_sleep = g_sleep_head;
@@ -178,6 +184,8 @@ pub fn sleepWakeEarliest() bool {
 
 pub fn readyPush(f: *WasmFiber) void {
     if (f.in_ready or f.finished) return;
+    g_sched_cleanup = clearSchedulerLists;
+    g_fiber_cleanup = wasmFiberUnref;
     wasmFiberRetain(f);
     f.in_ready = true;
     f.next_ready = null;
@@ -761,6 +769,7 @@ pub export fn tky_coro_push_frame(
     resume_state: i32,
     parent: *abi.TkyCoroFrame,
 ) callconv(.c) c_int {
+    g_fiber_cleanup = wasmFiberUnref;
     parent.state = resume_state;
     child.parent = parent;
     const f: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
@@ -773,6 +782,7 @@ pub export fn tky_coro_replace_frame(
     next: *abi.TkyCoroFrame,
     current: *abi.TkyCoroFrame,
 ) callconv(.c) c_int {
+    g_fiber_cleanup = wasmFiberUnref;
     next.parent = current.parent;
     if (next.owned_env == null and current.owned_env != null) {
         next.owned_env = current.owned_env;
@@ -790,6 +800,7 @@ pub export fn tky_coro_drive_sync(
     root: *abi.TkyCoroFrame,
     out: *abi.TkyOutcome,
 ) callconv(.c) c_int {
+    g_fiber_cleanup = wasmFiberUnref;
     const f: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
     const saved_top = f.top_frame;
     root.parent = saved_top;
@@ -1649,13 +1660,12 @@ pub fn runParallelChunks(
 }
 
 pub export fn tky_runtime_run(entry: abi.TkyMainFn) callconv(.c) c_int {
-    os.initWasiArgsOnce();
     g_stackless_spawned = 0;
-    clearSchedulerLists();
-    const env: *abi.TkyEnv = @ptrCast(@alignCast(rc.xcalloc(1, @sizeOf(abi.TkyEnv), "tky_runtime_run").?));
-    defer lc.wFree(env);
+    if (g_sched_cleanup) |fn_ptr| fn_ptr();
+    var env: abi.TkyEnv = undefined;
+    @memset(std.mem.asBytes(&env), 0);
     var root_fib: WasmFiber = .{ .is_root = true };
-    defer wasmFiberUnref(&root_fib);
+    defer if (g_fiber_cleanup) |fn_ptr| fn_ptr(&root_fib);
     var ctx: abi.TkyFiberCtx = .{
         .reductions = abi.REDUCTION_BUDGET,
         .cancelled = 0,
@@ -1666,9 +1676,9 @@ pub export fn tky_runtime_run(entry: abi.TkyMainFn) callconv(.c) c_int {
         ._fuel_pad = 0,
     };
     var out: abi.TkyOutcome = .{};
-    const st = entry(&ctx, env, &out);
+    const st = entry(&ctx, &env, &out);
     rc.release(out.value);
-    clearSchedulerLists();
+    if (g_sched_cleanup) |fn_ptr| fn_ptr();
     const exit_code = os.tky_proc_get_exit_code();
     g_main_ok = (st == abi.TKY_DONE_OK and exit_code == 0);
     if (st == abi.TKY_DONE_EXIT) return exit_code;
@@ -1677,8 +1687,9 @@ pub export fn tky_runtime_run(entry: abi.TkyMainFn) callconv(.c) c_int {
 }
 
 pub export fn tky_runtime_run_coro(entry_create: abi.TkyMainCoroCreateFn) callconv(.c) c_int {
-    os.initWasiArgsOnce();
     g_stackless_spawned = 0;
+    g_sched_cleanup = clearSchedulerLists;
+    g_fiber_cleanup = wasmFiberUnref;
     clearSchedulerLists();
     var root_fib: WasmFiber = .{ .is_root = true, .top_frame = entry_create() };
     defer wasmFiberUnref(&root_fib);

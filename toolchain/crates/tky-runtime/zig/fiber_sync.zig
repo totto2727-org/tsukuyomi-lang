@@ -293,9 +293,49 @@ pub const QUEUE_OFFER_CLOSED: i64 = 0;
 pub const QUEUE_OFFER_ACCEPTED: i64 = 1;
 pub const QUEUE_OFFER_SLID: i64 = 2;
 
+pub const QueueLock = struct {
+    state: u32 = 0,
+
+    pub inline fn lock(self: *QueueLock) void {
+        if (@cmpxchgWeak(u32, &self.state, 0, 1, .acquire, .monotonic) == null) return;
+        self.lockSlow();
+    }
+
+    noinline fn lockSlow(self: *QueueLock) void {
+        @branchHint(.cold);
+        var spins: u32 = 0;
+        while (true) {
+            while (@atomicLoad(u32, &self.state, .monotonic) != 0) {
+                spins += 1;
+                if (spins >= 64) {
+                    spins = 0;
+                    _ = std.c.sched_yield();
+                } else {
+                    std.atomic.spinLoopHint();
+                }
+            }
+            if (@cmpxchgWeak(u32, &self.state, 0, 1, .acquire, .monotonic) == null) return;
+        }
+    }
+
+    pub inline fn unlock(self: *QueueLock) void {
+        @atomicStore(u32, &self.state, 0, .release);
+    }
+};
+
+pub inline fn incWrap(idx: usize, cap: usize) usize {
+    const next = idx + 1;
+    return if (next >= cap) 0 else next;
+}
+
+pub inline fn wrapAdd(idx: usize, offset: usize, cap: usize) usize {
+    const rem = cap - idx;
+    return if (offset >= rem) offset - rem else idx + offset;
+}
+
 pub const TkyQueue = struct {
     hdr: abi.TkyObjHeader = .{},
-    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    mu: QueueLock = .{},
     bounded: bool = false,
     strategy: QueueStrategy = .bounded,
     closed: bool = false,
@@ -321,14 +361,13 @@ fn queueDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     const q: *TkyQueue = @ptrCast(@alignCast(hdr));
     if (q.items) |items| {
         for (0..q.len) |i| {
-            const idx = (q.head + i) % q.buf_cap;
+            const idx = wrapAdd(q.head, i, q.buf_cap);
             rc.release(items[idx]);
         }
         std.c.free(@ptrCast(items));
     }
     if (q.take_waiters.data) |data| std.c.free(@ptrCast(data));
     if (q.offer_waiters.data) |data| std.c.free(@ptrCast(data));
-    mutexDestroy(&q.mu);
 }
 
 fn queueNewStrategy(bounded: bool, strategy: QueueStrategy, cap: i64, clamp_max: bool) abi.TkyVal {
@@ -338,7 +377,7 @@ fn queueNewStrategy(bounded: bool, strategy: QueueStrategy, cap: i64, clamp_max:
         0,
         queueDrop,
     )));
-    mutexInit(&q.mu);
+    q.mu = .{};
     q.bounded = bounded;
     q.strategy = strategy;
     q.closed = false;
@@ -348,7 +387,8 @@ fn queueNewStrategy(bounded: bool, strategy: QueueStrategy, cap: i64, clamp_max:
         break :blk @intCast(cap);
     } else 0;
     q.buf_cap = if (bounded) @min(q.max_cap, @as(usize, 64)) else 8;
-    const items: [*]abi.TkyVal = @ptrCast(@alignCast(rc.xcalloc(q.buf_cap, @sizeOf(abi.TkyVal), "tky_queue_new").?));
+    const items_bytes = std.math.mul(usize, q.buf_cap, @sizeOf(abi.TkyVal)) catch rc.tky_oom_abort("tky_queue_new");
+    const items: [*]abi.TkyVal = @ptrCast(@alignCast(rc.xmalloc(items_bytes, "tky_queue_new")));
     q.items = items;
     q.head = 0;
     q.len = 0;
@@ -383,24 +423,26 @@ pub export fn tky_queue_with_strategy(strategy: i64, cap: i64) callconv(.c) abi.
 pub fn queuePushLocked(q: *TkyQueue, v: abi.TkyVal) void {
     if (q.items == null) {
         const init_cap: usize = if (q.bounded) @min(q.max_cap, @as(usize, 64)) else 8;
-        q.items = @ptrCast(@alignCast(rc.xcalloc(init_cap, @sizeOf(abi.TkyVal), "tky_queue_offer").?));
+        const init_bytes = std.math.mul(usize, init_cap, @sizeOf(abi.TkyVal)) catch rc.tky_oom_abort("tky_queue_offer");
+        q.items = @ptrCast(@alignCast(rc.xmalloc(init_bytes, "tky_queue_offer")));
         q.buf_cap = init_cap;
         q.head = 0;
     } else if (q.len == q.buf_cap and (!q.bounded or q.buf_cap < q.max_cap)) {
         const doubled = q.buf_cap * 2;
         const new_cap = if (q.bounded) @min(doubled, q.max_cap) else doubled;
-        const next: [*]abi.TkyVal = @ptrCast(@alignCast(rc.xcalloc(new_cap, @sizeOf(abi.TkyVal), "tky_queue_offer").?));
+        const new_bytes = std.math.mul(usize, new_cap, @sizeOf(abi.TkyVal)) catch rc.tky_oom_abort("tky_queue_offer");
+        const next: [*]abi.TkyVal = @ptrCast(@alignCast(rc.xmalloc(new_bytes, "tky_queue_offer")));
         const old_items = q.items.?;
         for (0..q.len) |i| {
-            next[i] = old_items[(q.head + i) % q.buf_cap];
+            next[i] = old_items[wrapAdd(q.head, i, q.buf_cap)];
         }
         std.c.free(@ptrCast(old_items));
         q.items = next;
         q.head = 0;
         q.buf_cap = new_cap;
     }
-    const tail = (q.head + q.len) % q.buf_cap;
-    q.items.?[tail] = rc.retain(v);
+    const tail = wrapAdd(q.head, q.len, q.buf_cap);
+    q.items.?[tail] = if (v.tag == abi.TKY_TAG_OBJ) rc.retain(v) else v;
     q.len += 1;
 }
 
@@ -410,7 +452,7 @@ pub fn queueTryOfferLocked(q: *TkyQueue, v: abi.TkyVal) QueueOfferResult {
     }
     if (!q.bounded or q.len < q.max_cap) {
         queuePushLocked(q, v);
-        const taker = waitlistPopFront(&q.take_waiters);
+        const taker = if (q.take_waiters.head < q.take_waiters.len) waitlistPopFront(&q.take_waiters) else null;
         if (taker) |tf| fiberWaitClear(tf);
         return .{ .outcome = QUEUE_OFFER_ACCEPTED, .wake_taker = taker, .evicted = abi.tkyUnit() };
     }
@@ -418,10 +460,10 @@ pub fn queueTryOfferLocked(q: *TkyQueue, v: abi.TkyVal) QueueOfferResult {
         .sliding => {
             const items = q.items.?;
             const evicted = items[q.head];
-            items[q.head] = rc.retain(v);
-            q.head = (q.head + 1) % q.buf_cap;
+            items[q.head] = if (v.tag == abi.TKY_TAG_OBJ) rc.retain(v) else v;
+            q.head = incWrap(q.head, q.buf_cap);
             q.dropped_count += 1;
-            const taker = waitlistPopFront(&q.take_waiters);
+            const taker = if (q.take_waiters.head < q.take_waiters.len) waitlistPopFront(&q.take_waiters) else null;
             if (taker) |tf| fiberWaitClear(tf);
             return .{ .outcome = QUEUE_OFFER_SLID, .wake_taker = taker, .evicted = evicted };
         },
@@ -437,65 +479,65 @@ pub fn queueTryOfferLocked(q: *TkyQueue, v: abi.TkyVal) QueueOfferResult {
 
 fn queueOfferCancelWake(f: *TkyFiber, arg: ?*anyopaque) void {
     const q: *TkyQueue = @ptrCast(@alignCast(arg.?));
-    mutexLock(&q.mu);
+    q.mu.lock();
     const removed = waitlistRemove(&q.offer_waiters, f);
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
     if (removed) schedEnqueue(f);
 }
 
 fn queueTakeCancelWake(f: *TkyFiber, arg: ?*anyopaque) void {
     const q: *TkyQueue = @ptrCast(@alignCast(arg.?));
-    mutexLock(&q.mu);
+    q.mu.lock();
     const removed = waitlistRemove(&q.take_waiters, f);
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
     if (removed) schedEnqueue(f);
 }
 
 pub fn queueOfferParkCommit(f: *TkyFiber, arg: ?*anyopaque) void {
     const q: *TkyQueue = @ptrCast(@alignCast(arg.?));
-    mutexLock(&q.mu);
+    q.mu.lock();
     if (q.closed or !q.bounded or q.strategy != .bounded or q.len < q.max_cap or !fiberWaitSetIfNotCancelled(f, queueOfferCancelWake, &q.hdr)) {
-        mutexUnlock(&q.mu);
+        q.mu.unlock();
         schedEnqueue(f);
         return;
     }
     waitlistPush(&q.offer_waiters, f);
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
 }
 
 pub fn queueTakeParkCommit(f: *TkyFiber, arg: ?*anyopaque) void {
     const q: *TkyQueue = @ptrCast(@alignCast(arg.?));
-    mutexLock(&q.mu);
+    q.mu.lock();
     if (q.len > 0 or !fiberWaitSetIfNotCancelled(f, queueTakeCancelWake, &q.hdr)) {
-        mutexUnlock(&q.mu);
+        q.mu.unlock();
         schedEnqueue(f);
         return;
     }
     waitlistPush(&q.take_waiters, f);
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
 }
 
 pub fn queueTakeOptParkCommit(f: *TkyFiber, arg: ?*anyopaque) void {
     const q: *TkyQueue = @ptrCast(@alignCast(arg.?));
-    mutexLock(&q.mu);
+    q.mu.lock();
     if (q.closed or q.len > 0 or !fiberWaitSetIfNotCancelled(f, queueTakeCancelWake, &q.hdr)) {
-        mutexUnlock(&q.mu);
+        q.mu.unlock();
         schedEnqueue(f);
         return;
     }
     waitlistPush(&q.take_waiters, f);
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
 }
 
 pub export fn tky_queue_offer(ctx: *abi.TkyFiberCtx, qv: abi.TkyVal, v: abi.TkyVal) callconv(.c) c_int {
-    rc.tky_promote_shared_val(v);
+    if (v.tag == abi.TKY_TAG_OBJ) rc.tky_promote_shared_val(v);
     const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
     const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
     while (true) {
-        mutexLock(&q.mu);
+        q.mu.lock();
         const res = queueTryOfferLocked(q, v);
         const cancelled = if (res.must_wait) fiberIsCancelledUnmasked(self) else false;
-        mutexUnlock(&q.mu);
+        q.mu.unlock();
         if (res.evicted.tag == abi.TKY_TAG_OBJ) rc.release(res.evicted);
         if (res.wake_taker) |tf| schedEnqueue(tf);
         if (!res.must_wait) return abi.TKY_DONE_OK;
@@ -512,14 +554,14 @@ pub export fn tky_queue_offer_ex(
     v: abi.TkyVal,
     out: *abi.TkyOutcome,
 ) callconv(.c) c_int {
-    rc.tky_promote_shared_val(v);
+    if (v.tag == abi.TKY_TAG_OBJ) rc.tky_promote_shared_val(v);
     const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
     const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
     while (true) {
-        mutexLock(&q.mu);
+        q.mu.lock();
         const res = queueTryOfferLocked(q, v);
         const cancelled = if (res.must_wait) fiberIsCancelledUnmasked(self) else false;
-        mutexUnlock(&q.mu);
+        q.mu.unlock();
         if (res.evicted.tag == abi.TKY_TAG_OBJ) rc.release(res.evicted);
         if (res.wake_taker) |tf| schedEnqueue(tf);
         if (!res.must_wait) {
@@ -537,11 +579,11 @@ pub export fn tky_queue_offer_ex(
 }
 
 pub export fn tky_queue_try_offer(qv: abi.TkyVal, v: abi.TkyVal) callconv(.c) i64 {
-    rc.tky_promote_shared_val(v);
+    if (v.tag == abi.TKY_TAG_OBJ) rc.tky_promote_shared_val(v);
     const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
-    mutexLock(&q.mu);
+    q.mu.lock();
     const res = queueTryOfferLocked(q, v);
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
     if (res.evicted.tag == abi.TKY_TAG_OBJ) rc.release(res.evicted);
     if (res.wake_taker) |tf| schedEnqueue(tf);
     return res.outcome;
@@ -555,22 +597,21 @@ pub export fn tky_queue_take(
     const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
     const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
     while (true) {
-        mutexLock(&q.mu);
+        q.mu.lock();
         if (q.len > 0) {
             const items = q.items.?;
             const item = items[q.head];
-            items[q.head] = abi.tkyUnit();
-            q.head = (q.head + 1) % q.buf_cap;
+            q.head = incWrap(q.head, q.buf_cap);
             q.len -= 1;
-            const offerer = waitlistPopFront(&q.offer_waiters);
+            const offerer = if (q.offer_waiters.head < q.offer_waiters.len) waitlistPopFront(&q.offer_waiters) else null;
             if (offerer) |of| fiberWaitClear(of);
-            mutexUnlock(&q.mu);
+            q.mu.unlock();
             if (offerer) |of| schedEnqueue(of);
             out.value = item;
             return abi.TKY_DONE_OK;
         }
         const cancelled = fiberIsCancelledUnmasked(self);
-        mutexUnlock(&q.mu);
+        q.mu.unlock();
         if (cancelled) {
             out.value = abi.tkyUnit();
             return abi.TKY_DONE_CANCELLED;
@@ -589,28 +630,27 @@ pub export fn tky_queue_take_opt(
     const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
     const self: *TkyFiber = @ptrCast(@alignCast(ctx.fiber.?));
     while (true) {
-        mutexLock(&q.mu);
+        q.mu.lock();
         if (q.len > 0) {
             const items = q.items.?;
             const item = items[q.head];
-            items[q.head] = abi.tkyUnit();
-            q.head = (q.head + 1) % q.buf_cap;
+            q.head = incWrap(q.head, q.buf_cap);
             q.len -= 1;
-            const offerer = waitlistPopFront(&q.offer_waiters);
+            const offerer = if (q.offer_waiters.head < q.offer_waiters.len) waitlistPopFront(&q.offer_waiters) else null;
             if (offerer) |of| fiberWaitClear(of);
-            mutexUnlock(&q.mu);
+            q.mu.unlock();
             if (offerer) |of| schedEnqueue(of);
             out.value = rc.tky_option_some(item);
             rc.release(item);
             return abi.TKY_DONE_OK;
         }
         if (q.closed) {
-            mutexUnlock(&q.mu);
+            q.mu.unlock();
             out.value = rc.tky_option_none();
             return abi.TKY_DONE_OK;
         }
         const cancelled = fiberIsCancelledUnmasked(self);
-        mutexUnlock(&q.mu);
+        q.mu.unlock();
         if (cancelled) {
             out.value = abi.tkyUnit();
             return abi.TKY_DONE_CANCELLED;
@@ -623,19 +663,18 @@ pub export fn tky_queue_take_opt(
 
 pub export fn tky_queue_poll(qv: abi.TkyVal) callconv(.c) abi.TkyVal {
     const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
-    mutexLock(&q.mu);
+    q.mu.lock();
     if (q.closed or q.len == 0) {
-        mutexUnlock(&q.mu);
+        q.mu.unlock();
         return rc.tky_option_none();
     }
     const items = q.items.?;
     const item = items[q.head];
-    items[q.head] = abi.tkyUnit();
-    q.head = (q.head + 1) % q.buf_cap;
+    q.head = incWrap(q.head, q.buf_cap);
     q.len -= 1;
-    const offerer = waitlistPopFront(&q.offer_waiters);
+    const offerer = if (q.offer_waiters.head < q.offer_waiters.len) waitlistPopFront(&q.offer_waiters) else null;
     if (offerer) |of| fiberWaitClear(of);
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
     if (offerer) |of| schedEnqueue(of);
     const opt = rc.tky_option_some(item);
     rc.release(item);
@@ -644,9 +683,9 @@ pub export fn tky_queue_poll(qv: abi.TkyVal) callconv(.c) abi.TkyVal {
 
 pub export fn tky_queue_take_all(qv: abi.TkyVal) callconv(.c) abi.TkyVal {
     const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
-    mutexLock(&q.mu);
+    q.mu.lock();
     if (q.closed or q.len == 0) {
-        mutexUnlock(&q.mu);
+        q.mu.unlock();
         return collections.tky_array_empty();
     }
     const n = q.len;
@@ -654,15 +693,13 @@ pub export fn tky_queue_take_all(qv: abi.TkyVal) callconv(.c) abi.TkyVal {
     const dst = arr.data.?;
     const items = q.items.?;
     for (0..n) |i| {
-        const idx = (q.head + i) % q.buf_cap;
-        dst[i] = items[idx];
-        items[idx] = abi.tkyUnit();
+        dst[i] = items[wrapAdd(q.head, i, q.buf_cap)];
     }
     arr.len = n;
     q.head = 0;
     q.len = 0;
     const batch = waitlistDrainLocked(&q.offer_waiters);
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
     if (batch.head) |h| schedEnqueueBatch(h, batch.tail.?, batch.count);
     return abi.tkyObj(&arr.hdr);
 }
@@ -676,18 +713,16 @@ pub export fn tky_queue_clear(qv: abi.TkyVal) callconv(.c) i64 {
     var old_len: usize = 0;
     var old_cap: usize = 0;
 
-    mutexLock(&q.mu);
+    q.mu.lock();
     if (q.closed or q.len == 0) {
-        mutexUnlock(&q.mu);
+        q.mu.unlock();
         return 0;
     }
     const cleared = q.len;
     if (cleared <= stack_tmp.len) {
         const items = q.items.?;
         for (0..cleared) |i| {
-            const idx = (q.head + i) % q.buf_cap;
-            stack_tmp[i] = items[idx];
-            items[idx] = abi.tkyUnit();
+            stack_tmp[i] = items[wrapAdd(q.head, i, q.buf_cap)];
         }
         stack_len = cleared;
         q.head = 0;
@@ -703,12 +738,12 @@ pub export fn tky_queue_clear(qv: abi.TkyVal) callconv(.c) i64 {
         q.buf_cap = 0;
     }
     const batch = waitlistDrainLocked(&q.offer_waiters);
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
 
     for (0..stack_len) |i| rc.release(stack_tmp[i]);
     if (old_items) |items| {
         for (0..old_len) |i| {
-            rc.release(items[(old_head + i) % old_cap]);
+            rc.release(items[wrapAdd(old_head, i, old_cap)]);
         }
         std.c.free(@ptrCast(items));
     }
@@ -718,7 +753,7 @@ pub export fn tky_queue_clear(qv: abi.TkyVal) callconv(.c) i64 {
 
 pub export fn tky_queue_close(qv: abi.TkyVal) callconv(.c) void {
     const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
-    mutexLock(&q.mu);
+    q.mu.lock();
     q.closed = true;
     const old_items = q.items;
     const old_head = q.head;
@@ -730,11 +765,11 @@ pub export fn tky_queue_close(qv: abi.TkyVal) callconv(.c) void {
     q.buf_cap = 0;
     const take_batch = waitlistDrainLocked(&q.take_waiters);
     const offer_batch = waitlistDrainLocked(&q.offer_waiters);
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
 
     if (old_items) |items| {
         for (0..old_len) |i| {
-            rc.release(items[(old_head + i) % old_cap]);
+            rc.release(items[wrapAdd(old_head, i, old_cap)]);
         }
         std.c.free(@ptrCast(items));
     }
@@ -744,9 +779,9 @@ pub export fn tky_queue_close(qv: abi.TkyVal) callconv(.c) void {
 
 pub export fn tky_queue_is_closed(qv: abi.TkyVal) callconv(.c) bool {
     const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
-    mutexLock(&q.mu);
+    q.mu.lock();
     const closed = q.closed;
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
     return closed;
 }
 
@@ -763,17 +798,17 @@ pub export fn tky_queue_strategy(qv: abi.TkyVal) callconv(.c) i64 {
 
 pub export fn tky_queue_dropped_count(qv: abi.TkyVal) callconv(.c) i64 {
     const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
-    mutexLock(&q.mu);
+    q.mu.lock();
     const dropped: i64 = @intCast(q.dropped_count);
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
     return dropped;
 }
 
 pub export fn tky_queue_size(qv: abi.TkyVal) callconv(.c) i64 {
     const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
-    mutexLock(&q.mu);
+    q.mu.lock();
     const n: i64 = @intCast(q.len);
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
     return n;
 }
 

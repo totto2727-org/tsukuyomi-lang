@@ -28,6 +28,7 @@ const TkyFileDigest = abi.TkyFileDigest;
 pub const rc = struct {
     pub extern fn tky_tls_load_raw() callconv(.c) ?*anyopaque;
     pub extern fn tky_live_allocations() callconv(.c) i64;
+    pub extern fn tky_rt_report_leaks(leaks: i64) callconv(.c) void;
     pub extern fn tky_cow_reuses() callconv(.c) i64;
     pub extern fn tky_obj_drop_slow(obj: ?*TkyObjHeader) callconv(.c) void;
     pub extern fn tky_rt_retain_obj_shared(obj: ?*TkyObjHeader) callconv(.c) void;

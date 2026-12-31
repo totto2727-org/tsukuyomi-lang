@@ -59,6 +59,34 @@ int32_t tky_compress_dispatch_raw(
     size_t* out_len
 );
 
+/* Split codec-family entrypoints enabling linker GC of unused codecs. */
+int32_t tky_compress_flate_raw(
+    int64_t op,
+    const uint8_t* input,
+    size_t input_len,
+    int64_t limit,
+    uint8_t** out_ptr,
+    size_t* out_len
+);
+
+int32_t tky_compress_zstd_raw(
+    int64_t op,
+    const uint8_t* input,
+    size_t input_len,
+    int64_t limit,
+    uint8_t** out_ptr,
+    size_t* out_len
+);
+
+int32_t tky_compress_brotli_raw(
+    int64_t op,
+    const uint8_t* input,
+    size_t input_len,
+    int64_t limit,
+    uint8_t** out_ptr,
+    size_t* out_len
+);
+
 /* Release a buffer returned by tky_compress_dispatch_raw. NULL / len 0 is a no-op. */
 void tky_compress_free(uint8_t* ptr, size_t len);
 

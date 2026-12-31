@@ -486,6 +486,7 @@ static inline bool tky_is_unique(TkyVal v) {
 }
 
 int64_t tky_live_allocations(void);
+void tky_rt_report_leaks(int64_t leaks);
 int64_t tky_cow_reuses(void);
 
 /* ---- Safepoint & Cooperative Yield ---- */

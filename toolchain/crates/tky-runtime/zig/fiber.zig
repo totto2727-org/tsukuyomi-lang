@@ -1526,13 +1526,13 @@ pub fn promoteDeferred(obj: *abi.TkyObjHeader) void {
 
 pub fn promoteQueue(obj: *abi.TkyObjHeader) void {
     const q: *TkyQueue = @ptrCast(@alignCast(obj));
-    mutexLock(&q.mu);
+    q.mu.lock();
     if (q.items) |items| {
         for (0..q.len) |i| {
-            rc.tky_promote_shared_val(items[(q.head + i) % q.buf_cap]);
+            rc.tky_promote_shared_val(items[fiber_sync.wrapAdd(q.head, i, q.buf_cap)]);
         }
     }
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
 }
 
 pub fn runParallelChunks(

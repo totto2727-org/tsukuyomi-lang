@@ -43,6 +43,7 @@ const waitlistPopFront = fiber_sync.waitlistPopFront;
 const TkyDeferred = fiber_sync.TkyDeferred;
 const deferredParkCommit = fiber_sync.deferredParkCommit;
 const TkyQueue = fiber_sync.TkyQueue;
+const incWrap = fiber_sync.incWrap;
 const queueTryOfferLocked = fiber_sync.queueTryOfferLocked;
 const queueOfferParkCommit = fiber_sync.queueOfferParkCommit;
 const queueTakeParkCommit = fiber_sync.queueTakeParkCommit;
@@ -906,12 +907,12 @@ pub export fn tky_coro_park_queue_offer(
     out_status: *c_int,
     out_val: *abi.TkyOutcome,
 ) callconv(.c) c_int {
-    rc.tky_promote_shared_val(v);
+    if (v.tag == abi.TKY_TAG_OBJ) rc.tky_promote_shared_val(v);
     const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
-    mutexLock(&q.mu);
+    q.mu.lock();
     const res = queueTryOfferLocked(q, v);
     const cancelled = if (res.must_wait) abi.isCancelled(ctx) else false;
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
     if (res.evicted.tag == abi.TKY_TAG_OBJ) rc.release(res.evicted);
     if (res.wake_taker) |tf| schedEnqueue(tf);
     if (!res.must_wait) {
@@ -940,12 +941,12 @@ pub export fn tky_coro_park_queue_offer_ex(
     out_status: *c_int,
     out_val: *abi.TkyOutcome,
 ) callconv(.c) c_int {
-    rc.tky_promote_shared_val(v);
+    if (v.tag == abi.TKY_TAG_OBJ) rc.tky_promote_shared_val(v);
     const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
-    mutexLock(&q.mu);
+    q.mu.lock();
     const res = queueTryOfferLocked(q, v);
     const cancelled = if (res.must_wait) abi.isCancelled(ctx) else false;
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
     if (res.evicted.tag == abi.TKY_TAG_OBJ) rc.release(res.evicted);
     if (res.wake_taker) |tf| schedEnqueue(tf);
     if (!res.must_wait) {
@@ -974,23 +975,22 @@ pub export fn tky_coro_park_queue_take(
     out_val: *abi.TkyOutcome,
 ) callconv(.c) c_int {
     const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
-    mutexLock(&q.mu);
+    q.mu.lock();
     if (q.len > 0) {
         const items = q.items.?;
         const item = items[q.head];
-        items[q.head] = abi.tkyUnit();
-        q.head = (q.head + 1) % q.buf_cap;
+        q.head = incWrap(q.head, q.buf_cap);
         q.len -= 1;
-        const offerer = waitlistPopFront(&q.offer_waiters);
+        const offerer = if (q.offer_waiters.head < q.offer_waiters.len) waitlistPopFront(&q.offer_waiters) else null;
         if (offerer) |of| fiberWaitClear(of);
-        mutexUnlock(&q.mu);
+        q.mu.unlock();
         if (offerer) |of| schedEnqueue(of);
         out_status.* = abi.TKY_DONE_OK;
         out_val.value = item;
         return abi.TKY_CORO_READY;
     }
     const cancelled = abi.isCancelled(ctx);
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
     if (cancelled) {
         out_status.* = abi.TKY_DONE_CANCELLED;
         out_val.value = abi.tkyUnit();
@@ -1012,16 +1012,15 @@ pub export fn tky_coro_park_queue_take_opt(
     out_val: *abi.TkyOutcome,
 ) callconv(.c) c_int {
     const q: *TkyQueue = @ptrCast(@alignCast(qv.payload.obj.?));
-    mutexLock(&q.mu);
+    q.mu.lock();
     if (q.len > 0) {
         const items = q.items.?;
         const item = items[q.head];
-        items[q.head] = abi.tkyUnit();
-        q.head = (q.head + 1) % q.buf_cap;
+        q.head = incWrap(q.head, q.buf_cap);
         q.len -= 1;
-        const offerer = waitlistPopFront(&q.offer_waiters);
+        const offerer = if (q.offer_waiters.head < q.offer_waiters.len) waitlistPopFront(&q.offer_waiters) else null;
         if (offerer) |of| fiberWaitClear(of);
-        mutexUnlock(&q.mu);
+        q.mu.unlock();
         if (offerer) |of| schedEnqueue(of);
         out_status.* = abi.TKY_DONE_OK;
         out_val.value = rc.tky_option_some(item);
@@ -1029,13 +1028,13 @@ pub export fn tky_coro_park_queue_take_opt(
         return abi.TKY_CORO_READY;
     }
     if (q.closed) {
-        mutexUnlock(&q.mu);
+        q.mu.unlock();
         out_status.* = abi.TKY_DONE_OK;
         out_val.value = rc.tky_option_none();
         return abi.TKY_CORO_READY;
     }
     const cancelled = abi.isCancelled(ctx);
-    mutexUnlock(&q.mu);
+    q.mu.unlock();
     if (cancelled) {
         out_status.* = abi.TKY_DONE_CANCELLED;
         out_val.value = abi.tkyUnit();

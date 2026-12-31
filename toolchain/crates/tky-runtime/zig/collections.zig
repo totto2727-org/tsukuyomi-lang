@@ -305,7 +305,7 @@ pub fn arrAllocAos(kind: u32, desc: *const abi.TkyAosDesc, cap: usize) *abi.TkyV
     v.len = 0;
     v.cap = cap;
     if (cap > 0) {
-        const mem = sys.calloc(cap, elem_size) orelse {
+        const mem = sys.malloc(cap * elem_size) orelse {
             rc.stderrPrint("tky_rt: out of memory allocating AoS array ({d} elements)\n", .{cap});
             sys.abort();
         };
@@ -335,7 +335,10 @@ pub fn arrAllocLayout(kind: u32, layout: u32, cap: usize) *abi.TkyVec {
     v.len = 0;
     v.cap = cap;
     if (cap > 0) {
-        const mem = sys.calloc(cap, elem_size) orelse {
+        const mem = (if (layout == abi.TKY_ARRAY_LAYOUT_VAL)
+            sys.calloc(cap, elem_size)
+        else
+            sys.malloc(cap * elem_size)) orelse {
             rc.stderrPrint("tky_rt: out of memory allocating array ({d} elements)\n", .{cap});
             sys.abort();
         };

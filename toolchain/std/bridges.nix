@@ -73,6 +73,10 @@ let
         export CARGO_PROFILE_RELEASE_LTO=false
         export RUSTFLAGS="''${RUSTFLAGS:+$RUSTFLAGS }-C linker-plugin-lto -C embed-bitcode=yes"
       ''
+      + lib.optionalString (name == "tky-crypto-bridge" || name == "tky-compress-bridge") ''
+        export CARGO_PROFILE_RELEASE_PANIC=abort
+        export CFLAGS="''${CFLAGS:+$CFLAGS }-ffunction-sections -fdata-sections"
+      ''
       + lib.optionalString awsLc "unset AWS_LC_SYS_USE_SYSTEM\n"
       + lib.optionalString (name == "tky-sqlite-bridge") "unset LIBSQLITE3_SYS_USE_PKG_CONFIG\n"
       + lib.optionalString (name == "tky-compress-bridge") "unset ZSTD_SYS_USE_PKG_CONFIG\n";

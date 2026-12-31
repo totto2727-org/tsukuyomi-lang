@@ -429,8 +429,52 @@ fn brotli_decompress(input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus
     Ok(out)
 }
 
-/// Shared by native C-ABI and Wasmtime hosts.
-pub fn dispatch(op: i64, input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> {
+#[cfg(feature = "c-abi")]
+unsafe fn run_c_abi<F>(
+    input: *const u8,
+    input_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+    f: F,
+) -> i32
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, CompressStatus>,
+{
+    if out_ptr.is_null() || out_len.is_null() {
+        return CompressStatus::BackendFailure as i32;
+    }
+    unsafe {
+        *out_ptr = std::ptr::null_mut();
+        *out_len = 0;
+    }
+    if input_len > 0 && input.is_null() {
+        return CompressStatus::BackendFailure as i32;
+    }
+    let slice = if input_len == 0 {
+        &[]
+    } else {
+        // SAFETY: caller guarantees `input` is valid for `input_len` readable bytes.
+        unsafe { std::slice::from_raw_parts(input, input_len) }
+    };
+    match f(slice) {
+        Ok(bytes) => {
+            if !bytes.is_empty() {
+                let mut boxed = bytes.into_boxed_slice();
+                let len = boxed.len();
+                let ptr = boxed.as_mut_ptr();
+                std::mem::forget(boxed);
+                unsafe {
+                    *out_ptr = ptr;
+                    *out_len = len;
+                }
+            }
+            CompressStatus::Ok as i32
+        }
+        Err(status) => status as i32,
+    }
+}
+
+fn dispatch_flate(op: i64, input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> {
     match op {
         OP_GZIP_COMPRESS => gzip_compress(input, parse_compress_level(op, limit)?),
         OP_GZIP_DECOMPRESS => gzip_decompress(input, limit),
@@ -438,12 +482,84 @@ pub fn dispatch(op: i64, input: &[u8], limit: i64) -> Result<Vec<u8>, CompressSt
         OP_DEFLATE_DECOMPRESS => zlib_decompress(input, limit),
         OP_DEFLATE_RAW_COMPRESS => deflate_raw_compress(input, parse_compress_level(op, limit)?),
         OP_DEFLATE_RAW_DECOMPRESS => deflate_raw_decompress(input, limit),
+        _ => Err(CompressStatus::UnsupportedAlgorithm),
+    }
+}
+
+fn dispatch_zstd(op: i64, input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> {
+    match op {
         OP_ZSTD_COMPRESS => zstd_compress(input, parse_compress_level(op, limit)?),
         OP_ZSTD_DECOMPRESS => zstd_decompress(input, limit),
+        _ => Err(CompressStatus::UnsupportedAlgorithm),
+    }
+}
+
+fn dispatch_brotli(op: i64, input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> {
+    match op {
         OP_BROTLI_COMPRESS => brotli_compress(input, parse_compress_level(op, limit)?),
         OP_BROTLI_DECOMPRESS => brotli_decompress(input, limit),
         _ => Err(CompressStatus::UnsupportedAlgorithm),
     }
+}
+
+/// Shared by native C-ABI and Wasmtime hosts.
+pub fn dispatch(op: i64, input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> {
+    match op {
+        OP_GZIP_COMPRESS..=OP_DEFLATE_RAW_DECOMPRESS => dispatch_flate(op, input, limit),
+        OP_ZSTD_COMPRESS..=OP_ZSTD_DECOMPRESS => dispatch_zstd(op, input, limit),
+        OP_BROTLI_COMPRESS..=OP_BROTLI_DECOMPRESS => dispatch_brotli(op, input, limit),
+        _ => Err(CompressStatus::UnsupportedAlgorithm),
+    }
+}
+
+/// # Safety
+/// `out_ptr` and `out_len` must be valid, writable, non-aliasing pointers.
+/// When `input_len > 0`, `input` must point to `input_len` readable bytes.
+/// Any non-null `*out_ptr` returned on status `0` must be freed via `tky_compress_free`.
+#[cfg(feature = "c-abi")]
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_compress_flate_raw(
+    op: i64,
+    input: *const u8,
+    input_len: usize,
+    limit: i64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    unsafe { run_c_abi(input, input_len, out_ptr, out_len, |s| dispatch_flate(op, s, limit)) }
+}
+
+/// # Safety
+/// Same contract as `tky_compress_flate_raw`; accepts only Zstd ops (7..=8).
+#[cfg(feature = "c-abi")]
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_compress_zstd_raw(
+    op: i64,
+    input: *const u8,
+    input_len: usize,
+    limit: i64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    unsafe { run_c_abi(input, input_len, out_ptr, out_len, |s| dispatch_zstd(op, s, limit)) }
+}
+
+/// # Safety
+/// Same contract as `tky_compress_flate_raw`; accepts only Brotli ops (9..=10).
+#[cfg(feature = "c-abi")]
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_compress_brotli_raw(
+    op: i64,
+    input: *const u8,
+    input_len: usize,
+    limit: i64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    unsafe { run_c_abi(input, input_len, out_ptr, out_len, |s| dispatch_brotli(op, s, limit)) }
 }
 
 /// # Safety
@@ -460,42 +576,21 @@ pub unsafe extern "C" fn tky_compress_dispatch_raw(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-    if out_ptr.is_null() || out_len.is_null() {
-        return CompressStatus::BackendFailure as i32;
-    }
-    unsafe {
-        *out_ptr = std::ptr::null_mut();
-        *out_len = 0;
-    }
-    if input_len > 0 && input.is_null() {
-        return CompressStatus::BackendFailure as i32;
-    }
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        let slice = if input_len == 0 {
-            &[]
-        } else {
-            // SAFETY: caller guarantees `input` is valid for `input_len` readable bytes.
-            unsafe { std::slice::from_raw_parts(input, input_len) }
-        };
-        dispatch(op, slice, limit)
-    }));
-    match res {
-        Ok(Ok(bytes)) => {
-            if !bytes.is_empty() {
-                let mut boxed = bytes.into_boxed_slice();
-                let len = boxed.len();
-                let ptr = boxed.as_mut_ptr();
-                std::mem::forget(boxed);
-                unsafe {
-                    *out_ptr = ptr;
-                    *out_len = len;
-                }
-            }
-            CompressStatus::Ok as i32
-        }
-        Ok(Err(status)) => status as i32,
-        Err(_) => CompressStatus::BackendFailure as i32,
+    match op {
+        OP_GZIP_COMPRESS..=OP_DEFLATE_RAW_DECOMPRESS => unsafe {
+            tky_compress_flate_raw(op, input, input_len, limit, out_ptr, out_len)
+        },
+        OP_ZSTD_COMPRESS..=OP_ZSTD_DECOMPRESS => unsafe {
+            tky_compress_zstd_raw(op, input, input_len, limit, out_ptr, out_len)
+        },
+        OP_BROTLI_COMPRESS..=OP_BROTLI_DECOMPRESS => unsafe {
+            tky_compress_brotli_raw(op, input, input_len, limit, out_ptr, out_len)
+        },
+        _ => unsafe {
+            run_c_abi(input, input_len, out_ptr, out_len, |_| {
+                Err(CompressStatus::UnsupportedAlgorithm)
+            })
+        },
     }
 }
 
@@ -505,13 +600,12 @@ pub unsafe extern "C" fn tky_compress_dispatch_raw(
 #[cfg(feature = "c-abi")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_compress_free(ptr: *mut u8, len: usize) {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
     if ptr.is_null() || len == 0 {
         return;
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+    unsafe {
         drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)));
-    }));
+    }
 }
 
 #[cfg(test)]
@@ -939,6 +1033,123 @@ mod tests {
                 CompressStatus::InvalidLevel as i32
             );
             assert!(out_ptr.is_null() && out_len == 0);
+        }
+    }
+
+    #[test]
+    fn split_c_abi_entrypoints_isolate_codec_families() {
+        let payload = b"split-entrypoint-payload-0123456789-repeat-repeat-repeat";
+        unsafe {
+            let call = |f: unsafe extern "C" fn(
+                i64,
+                *const u8,
+                usize,
+                i64,
+                *mut *mut u8,
+                *mut usize,
+            ) -> i32,
+                        op: i64,
+                        data: &[u8],
+                        limit: i64|
+             -> Result<Vec<u8>, i32> {
+                let mut out_ptr: *mut u8 = std::ptr::null_mut();
+                let mut out_len: usize = 0;
+                let st = f(
+                    op,
+                    data.as_ptr(),
+                    data.len(),
+                    limit,
+                    &mut out_ptr,
+                    &mut out_len,
+                );
+                if st != CompressStatus::Ok as i32 {
+                    assert!(out_ptr.is_null() && out_len == 0);
+                    return Err(st);
+                }
+                if out_len == 0 {
+                    assert!(out_ptr.is_null());
+                    return Ok(Vec::new());
+                }
+                let out = std::slice::from_raw_parts(out_ptr, out_len).to_vec();
+                tky_compress_free(out_ptr, out_len);
+                Ok(out)
+            };
+
+            // Cross-family ops must return UnsupportedAlgorithm (7).
+            assert_eq!(
+                call(tky_compress_flate_raw, OP_ZSTD_COMPRESS, payload, 0),
+                Err(CompressStatus::UnsupportedAlgorithm as i32)
+            );
+            assert_eq!(
+                call(tky_compress_flate_raw, OP_BROTLI_COMPRESS, payload, 0),
+                Err(CompressStatus::UnsupportedAlgorithm as i32)
+            );
+            assert_eq!(
+                call(tky_compress_zstd_raw, OP_GZIP_COMPRESS, payload, 0),
+                Err(CompressStatus::UnsupportedAlgorithm as i32)
+            );
+            assert_eq!(
+                call(tky_compress_zstd_raw, OP_BROTLI_COMPRESS, payload, 0),
+                Err(CompressStatus::UnsupportedAlgorithm as i32)
+            );
+            assert_eq!(
+                call(tky_compress_brotli_raw, OP_GZIP_COMPRESS, payload, 0),
+                Err(CompressStatus::UnsupportedAlgorithm as i32)
+            );
+            assert_eq!(
+                call(tky_compress_brotli_raw, OP_ZSTD_COMPRESS, payload, 0),
+                Err(CompressStatus::UnsupportedAlgorithm as i32)
+            );
+
+            // Each split family roundtrips its own ops and enforces limits/levels.
+            for (enc, dec) in [
+                (OP_GZIP_COMPRESS, OP_GZIP_DECOMPRESS),
+                (OP_DEFLATE_COMPRESS, OP_DEFLATE_DECOMPRESS),
+                (OP_DEFLATE_RAW_COMPRESS, OP_DEFLATE_RAW_DECOMPRESS),
+            ] {
+                let c = call(tky_compress_flate_raw, enc, payload, 7).expect("flate enc");
+                assert_eq!(
+                    call(tky_compress_flate_raw, dec, &c, 1024).expect("flate dec"),
+                    payload
+                );
+                assert_eq!(
+                    call(tky_compress_flate_raw, dec, &c, 4),
+                    Err(CompressStatus::LimitExceeded as i32)
+                );
+                assert_eq!(
+                    call(tky_compress_flate_raw, enc, payload, 11),
+                    Err(CompressStatus::InvalidLevel as i32)
+                );
+            }
+
+            let zc = call(tky_compress_zstd_raw, OP_ZSTD_COMPRESS, payload, 4).expect("zstd enc");
+            assert_eq!(
+                call(tky_compress_zstd_raw, OP_ZSTD_DECOMPRESS, &zc, 1024).expect("zstd dec"),
+                payload
+            );
+            assert_eq!(
+                call(tky_compress_zstd_raw, OP_ZSTD_DECOMPRESS, &zc, 4),
+                Err(CompressStatus::LimitExceeded as i32)
+            );
+            assert_eq!(
+                call(tky_compress_zstd_raw, OP_ZSTD_COMPRESS, payload, 24),
+                Err(CompressStatus::InvalidLevel as i32)
+            );
+
+            let bc =
+                call(tky_compress_brotli_raw, OP_BROTLI_COMPRESS, payload, 5).expect("brotli enc");
+            assert_eq!(
+                call(tky_compress_brotli_raw, OP_BROTLI_DECOMPRESS, &bc, 1024).expect("brotli dec"),
+                payload
+            );
+            assert_eq!(
+                call(tky_compress_brotli_raw, OP_BROTLI_DECOMPRESS, &bc, 4),
+                Err(CompressStatus::LimitExceeded as i32)
+            );
+            assert_eq!(
+                call(tky_compress_brotli_raw, OP_BROTLI_COMPRESS, payload, 13),
+                Err(CompressStatus::InvalidLevel as i32)
+            );
         }
     }
 }

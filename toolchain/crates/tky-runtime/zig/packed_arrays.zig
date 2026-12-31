@@ -701,14 +701,45 @@ pub export fn tky_mut_array_push_aos_slow(v: *abi.TkyVec, elem: ?*const anyopaqu
     const elem_size: usize = desc.elem_size;
     if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_VAL and v.len == 0) {
         if (v.data) |old| {
-            sys.free(@ptrCast(old));
-            v.data = null;
-            v.cap = 0;
+            const cap_hint = v.cap;
+            if (cap_hint > 0 and elem_size > 0) {
+                const ncap = @min(cap_hint, max_usize / elem_size);
+                if (ncap > 0) {
+                    const need_bytes = ncap * elem_size;
+                    const old_bytes = cap_hint * @sizeOf(abi.TkyVal);
+                    if (need_bytes != old_bytes) {
+                        const raw = sys.realloc(@ptrCast(old), need_bytes) orelse rc.tky_oom_abort("tky_mut_array_push_aos_slow");
+                        v.data = @ptrCast(@alignCast(raw));
+                    }
+                    v.cap = ncap;
+                } else {
+                    sys.free(@ptrCast(old));
+                    v.data = null;
+                    v.cap = 0;
+                }
+            } else {
+                sys.free(@ptrCast(old));
+                v.data = null;
+                v.cap = 0;
+            }
         }
         v.hdr.tag = abi.TKY_ARRAY_LAYOUT_AOS;
         abi.setVecAosDesc(&v.hdr, desc);
     }
     if (v.hdr.tag == abi.TKY_ARRAY_LAYOUT_AOS and abi.aosDescMatches(abi.vecAosDesc(&v.hdr), desc)) {
+        if (v.len < v.cap) {
+            const base_addr = @intFromPtr(v.data.?);
+            const src_addr = @intFromPtr(src);
+            const cap_bytes = v.cap * elem_size;
+            if (src_addr < base_addr or src_addr >= base_addr + cap_bytes) {
+                const dst = aosElemPtrMut(v, desc, v.len);
+                @memcpy(dst[0..elem_size], src[0..elem_size]);
+                aosRetainElem(desc, dst);
+                if (abi.objMeta(&v.hdr).shared != abi.SHARED_LOCAL) aosPromoteElem(desc, dst);
+                v.len += 1;
+                return;
+            }
+        }
         var stack_buf: [max_aos_stack_bytes]u8 align(16) = undefined;
         const tmp = aosTempAlloc(elem_size, &stack_buf);
         defer aosTempFree(tmp.ptr, tmp.heap);

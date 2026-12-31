@@ -22,6 +22,7 @@ var g_exit_code: c_int = 0;
 var g_args_inited: bool = false;
 var g_argc: usize = 0;
 var g_argv: ?[*][*]u8 = null;
+var g_c_argv: ?[*]?[*:0]u8 = null;
 var g_env_inited: bool = false;
 var g_envc: usize = 0;
 var g_envp: ?[*][*]u8 = null;
@@ -239,26 +240,25 @@ fn statToArray(st: *const wasi.Filestat, ok: bool) TkyVal {
 }
 
 pub export fn tky_set_args(argc: c_int, argv: ?[*]?[*:0]u8) callconv(.c) void {
+    @branchHint(.cold);
     if (argc <= 0 or argv == null) return;
     g_args_inited = true;
     g_argc = @intCast(argc);
-    const ptrs_raw = lc.wCalloc(g_argc, @sizeOf([*]u8)) orelse return;
-    const ptrs: [*][*]u8 = @ptrCast(@alignCast(ptrs_raw));
-    for (0..g_argc) |i| {
-        ptrs[i] = if (argv.?[i]) |p| @ptrCast(p) else @constCast("");
-    }
-    g_argv = ptrs;
+    g_c_argv = argv;
 }
 
 pub export fn tky_env_args_array() callconv(.c) TkyVal {
     initWasiArgsOnce();
-    if (g_argc <= 1 or g_argv == null) return collections.tky_array_empty();
+    if (g_argc <= 1 or (g_c_argv == null and g_argv == null)) return collections.tky_array_empty();
     const n = g_argc - 1;
     const arr_obj = collections.arrAlloc(abi.TKY_OBJ_ARRAY, n);
     arr_obj.len = n;
     if (arr_obj.data) |dst| {
         for (0..n) |i| {
-            const s: [*:0]const u8 = @ptrCast(g_argv.?[i + 1]);
+            const s: [*:0]const u8 = if (g_c_argv) |ca|
+                (ca[i + 1] orelse "")
+            else
+                @ptrCast(g_argv.?[i + 1]);
             dst[i] = string.tky_str_from_cstr(s);
         }
     }
