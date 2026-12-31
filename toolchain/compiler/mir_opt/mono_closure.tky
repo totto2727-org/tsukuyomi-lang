@@ -644,18 +644,18 @@ fn ensureDirectSynthesized ctx tgt =
           synthesizeDirectFn cfn dsym ctx.seenDirect ctx.directFns
         else ()
 
-fn getOrEnqueueSpec : SpecCtx -> String -> Array SpecBinding -> String with { Mut }
-fn getOrEnqueueSpec ctx baseSym rawBindings =
+fn getOrEnqueueSpec : SpecCtx -> String -> Array SpecBinding -> Bool -> String with { Mut }
+fn getOrEnqueueSpec ctx baseSym rawBindings allowOverCap =
   let bindings = sortBindings rawBindings
   if @array.len bindings == 0 then baseSym
   else
     let key = specKey baseSym bindings
     if @mutableMap.has ctx.specMap key then
       @mutableMap.getOr ctx.specMap key baseSym
-    else if @mutableArray.len ctx.queue >= 256 then baseSym
+    else if (not allowOverCap) && @mutableArray.len ctx.queue >= 256 then baseSym
     else
       let curCnt = @mutableMap.getOr ctx.perFnCount baseSym 0
-      if curCnt >= 16 then baseSym
+      if (not allowOverCap) && curCnt >= 16 then baseSym
       else
         let specSym = baseSym ++ "_cl_" ++ @int.toString curCnt
         let _ = @mutableMap.set ctx.perFnCount baseSym (curCnt + 1)
@@ -814,14 +814,33 @@ fn rewriteDirectCallArgs ctx calleeSym args envVar paramOf curBindings capLocals
     let newArgs = @mutableArray.new ()
     let extraCaps = @mutableArray.new ()
     let anySpec = @ref.new 0
-    let _ = rewriteDirectArgsLoop ctx facts args 0 (@array.len args) paramOf curBindings capLocalsByParam localClos newBindings newArgs extraCaps anySpec
+    let hasForwardedBound = @ref.new 0
+    let _ = rewriteDirectArgsLoop ctx facts args 0 (@array.len args) paramOf curBindings capLocalsByParam localClos false newBindings newArgs extraCaps anySpec hasForwardedBound
     if @ref.get anySpec == 0 then (calleeSym, args, false)
     else
       let bs = @mutableArray.toArray newBindings
-      let targetSym = getOrEnqueueSpec ctx calleeSym bs
-      let _ = appendInts newArgs (@mutableArray.toArray extraCaps) 0 (@mutableArray.len extraCaps)
-      let _ = recordSpecCapArgTys ctx targetSym extraCaps callerLocalTys
-      (targetSym, @mutableArray.toArray newArgs, true)
+      let targetSym = getOrEnqueueSpec ctx calleeSym bs false
+      if targetSym != calleeSym then
+        let _ = appendInts newArgs (@mutableArray.toArray extraCaps) 0 (@mutableArray.len extraCaps)
+        let _ = recordSpecCapArgTys ctx targetSym extraCaps callerLocalTys
+        (targetSym, @mutableArray.toArray newArgs, true)
+      else if @ref.get hasForwardedBound == 0 then
+        -- Specialization cap hit without erased forwarded params: keep the original unspecialized call intact.
+        (calleeSym, args, false)
+      else
+        -- Caller already erased a forwarded closure param; keep only forwarded bindings and bypass cap for soundness.
+        let fbBindings = @mutableArray.new ()
+        let fbArgs = @mutableArray.new ()
+        let fbCaps = @mutableArray.new ()
+        let fbAny = @ref.new 0
+        let fbHas = @ref.new 0
+        let _ = rewriteDirectArgsLoop ctx facts args 0 (@array.len args) paramOf curBindings capLocalsByParam localClos true fbBindings fbArgs fbCaps fbAny fbHas
+        if @ref.get fbAny == 0 then (calleeSym, args, false)
+        else
+          let forcedSym = getOrEnqueueSpec ctx calleeSym (@mutableArray.toArray fbBindings) true
+          let _ = appendInts fbArgs (@mutableArray.toArray fbCaps) 0 (@mutableArray.len fbCaps)
+          let _ = recordSpecCapArgTys ctx forcedSym fbCaps callerLocalTys
+          (forcedSym, @mutableArray.toArray fbArgs, true)
 
 fn recordSpecCapArgTys : SpecCtx -> String -> MutableArray Int -> Array @mir.MirValTy -> Unit with { Mut }
 fn recordSpecCapArgTys ctx specSym extraCaps callerLocalTys =
@@ -851,8 +870,8 @@ fn recordSpecCapArgTysLoop arr extraCaps callerLocalTys i n =
       else ()
     recordSpecCapArgTysLoop arr extraCaps callerLocalTys (i + 1) n
 
-fn rewriteDirectArgsLoop : SpecCtx -> FnParamFacts -> Array Int -> Int -> Int -> MutableArray Int -> Array SpecBinding -> MutableMap String (Array Int) -> MutableMap String LocalClos -> MutableArray SpecBinding -> MutableArray Int -> MutableArray Int -> Ref -> Unit with { Mut }
-fn rewriteDirectArgsLoop ctx facts args i n paramOf curBindings capLocalsByParam localClos newBindings newArgs extraCaps anySpec =
+fn rewriteDirectArgsLoop : SpecCtx -> FnParamFacts -> Array Int -> Int -> Int -> MutableArray Int -> Array SpecBinding -> MutableMap String (Array Int) -> MutableMap String LocalClos -> Bool -> MutableArray SpecBinding -> MutableArray Int -> MutableArray Int -> Ref -> Ref -> Unit with { Mut }
+fn rewriteDirectArgsLoop ctx facts args i n paramOf curBindings capLocalsByParam localClos onlyForwarded newBindings newArgs extraCaps anySpec hasForwardedBound =
   if i < 0 || i >= n || i >= @array.len args then ()
   else
     let a = @array.at args i
@@ -866,8 +885,9 @@ fn rewriteDirectArgsLoop ctx facts args i n paramOf curBindings capLocalsByParam
         let _ = @mutableArray.push newBindings (SpecBinding { paramIdx = i, target = boundTgt })
         let clCaps = @mutableMap.getOr capLocalsByParam (@int.toString pAlias) []
         let _ = appendInts extraCaps clCaps 0 (@array.len clCaps)
+        let _ = @ref.set hasForwardedBound 1
         @ref.set anySpec 1
-      else if canSpecParam && @mutableMap.has localClos ak then
+      else if (not onlyForwarded) && canSpecParam && @mutableMap.has localClos ak then
         let lc = @mutableMap.getOr localClos ak (emptyLocalClos ())
         if reqA < 0 || reqA == lc.elig.paramCount then
           let _ = @mutableArray.push newBindings (SpecBinding { paramIdx = i, target = lc.elig.target })
@@ -876,7 +896,7 @@ fn rewriteDirectArgsLoop ctx facts args i n paramOf curBindings capLocalsByParam
         else @mutableArray.push newArgs a
       else
         @mutableArray.push newArgs a
-    rewriteDirectArgsLoop ctx facts args (i + 1) n paramOf curBindings capLocalsByParam localClos newBindings newArgs extraCaps anySpec
+    rewriteDirectArgsLoop ctx facts args (i + 1) n paramOf curBindings capLocalsByParam localClos onlyForwarded newBindings newArgs extraCaps anySpec hasForwardedBound
 
 fn rewriteBodyStmts : SpecCtx -> Array @mir.MirStmt -> Int -> Int -> MutableArray Int -> MutableArray Int -> Array SpecBinding -> MutableMap String (Array Int) -> MutableMap String LocalClos -> Array @mir.MirValTy -> Ref -> MutableArray @mir.MirStmt -> Unit with { Mut }
 fn rewriteBodyStmts ctx stmts i n paramRemap paramOf curBindings capLocalsByParam localClos callerLocalTys changed out =
