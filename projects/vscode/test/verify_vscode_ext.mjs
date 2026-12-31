@@ -260,7 +260,31 @@ const cfgEnv = JSON.parse(
 )
 assert.equal(cfgEnv.tkyBin, tkyBin)
 assert.equal(cfgEnv.tkyxBin, '/env/tkyx')
-assert.equal(cfgEnv.stdDir, path.join(repoRoot, 'std'))
+assert.equal(cfgEnv.stdDir, '')
+
+const cfgNoLocalExec = JSON.parse(
+  await Effect.runPromise(
+    mod.effects.resolveConfigJson(repoRoot).pipe(
+      Effect.provide(
+        buildTestLayer(
+          {
+            folders: [repoRoot],
+            activeFile: path.join(extDir, 'core.tky'),
+            config: {},
+            env: {},
+          },
+          0,
+          'OK',
+          '',
+          true,
+        ),
+      ),
+    ),
+  ),
+)
+assert.equal(cfgNoLocalExec.tkyBin, 'tky')
+assert.equal(cfgNoLocalExec.tkyxBin, 'tkyx')
+assert.equal(cfgNoLocalExec.stdDir, '')
 
 const cfgDefault = JSON.parse(
   await Effect.runPromise(mod.effects.resolveConfigJson('/nowhere').pipe(Effect.provide(emptyLayer))),

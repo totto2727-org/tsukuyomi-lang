@@ -72,6 +72,7 @@ let
       TKY_HOST_TRIPLE = pkgs.stdenv.hostPlatform.config;
       TKY_FSLC = "${pkgs.fsl}/bin/fslc";
       TKY_ROLLDOWN = "${js.rolldownCli}/bin/rolldown";
+      TKY_VSCODE_NODE_MODULES = "${js.vscodeClient}/node_modules";
       TKY_LLVM_BIN_DIR = "${hermeticLlvm}/bin";
       TKY_LLVM_SANITIZER_RT_DIR = hermeticLlvm.passthru.sanitizerRtDir;
       TKY_WASM_TOOLS = "${pkgs.wasm-tools}/bin/wasm-tools";
@@ -117,6 +118,7 @@ let
           go
           coreutils
           gzip
+          zip
           zstd.bin
         ]);
     }

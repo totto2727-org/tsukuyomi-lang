@@ -198,6 +198,31 @@ in
 {
   inherit rolldownCli;
   effect = runCommand "effect-4.1.5" { } (unpackEffectTo "$out");
+  vscodeClient = runCommand "vscode-languageclient-9.0.1" { } (
+    unpack "vscode-languageclient" "9.0.1"
+      "sha512-JZiimVdvimEuHh5olxhxkht09m3JzUGwggb5eRUkzzJhZ2KjCN0nh55VfiED9oez9DyF8/fz1g1iBV3h+0Z2EA=="
+    +
+      unpack "vscode-languageserver-protocol" "3.17.5"
+        "sha512-mb1bvRJN8SVznADSGWM9u/b07H7Ecg0I3OgXDuLdn307rl/J3A9YD6/eYOssqhecL27hK1IPZAsaqh00i/Jljg=="
+    +
+      unpack "vscode-languageserver-types" "3.17.5"
+        "sha512-Ld1VelNuX9pdF39h2Hgaeb5hEZM2Z3jUrrMgWQAu82jMtZp7p3vJT3BzToKtZI7NgQssZje5o0zryOrhQvzQAg=="
+    +
+      unpack "vscode-jsonrpc" "8.2.0"
+        "sha512-C+r0eKJUIfiDIfwJhria30+TYWPtuHJXHtI7J0YlOmKAo7ogxP20T0zxB7HZQIFhIyvoBPwWskjxrvAtfjyZfA=="
+    +
+      unpack "semver" "7.8.6"
+        "sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw=="
+    +
+      unpack "minimatch" "5.1.9"
+        "sha512-7o1wEA2RyMP7Iu7GNba9vc0RWWGACJOCZBJX2GJWip0ikV+wcOsgVuY9uE8CPiyQhkGFSlhuSkZPavN7u1c2Fw=="
+    +
+      unpack "brace-expansion" "2.1.8"
+        "sha512-BnlDzDYQoplTsZSvPi86CNzmbcb07X8ufR8fk1zivaiEJlXJkiq1MQyDCVmlWcsWbj6aWXqHnrwwevbrm/Saig=="
+    +
+      unpack "balanced-match" "1.0.2"
+        "sha512-3oSeUO0TMV67hN1AmbXsK4yaqU7tjiHlbxRDZOpH0KW9+CeX4bRAaX0Anxt0tx2MrpRpWwQaPwIlISEJhYU5Pw=="
+  );
   cf = stdenv.mkDerivation (
     linuxNativeAttrs
     // {

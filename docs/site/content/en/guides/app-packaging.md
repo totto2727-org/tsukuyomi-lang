@@ -21,7 +21,7 @@ Once your app runs locally, `tky app`, `std/hot_reload`, and `tky sign` cover de
 | `tky app manifest` | Generate or inspect platform manifests (Web, MV3, Desktop, Mobile) |
 | `tky app icons` | Generate resized icon assets from a master icon |
 | `tky app dev` | Start the interactive development loop with hot reload |
-| `tky app build` | Package release bundles for the chosen target |
+| `tky app build` | Package release bundles for the chosen target (`web`, `webext`, `vscode`, desktop, mobile, `tui`, `headless`) |
 | `tky app ota generate` / `verify` | Produce and verify over-the-air update bundles |
 
 ## Host-Boundary Hot Reload (`std/hot_reload`)

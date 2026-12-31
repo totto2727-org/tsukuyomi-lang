@@ -17,7 +17,7 @@ Tsukuyomi supports **two explicit WebAssembly targets**. Passing ambiguous `--ta
 
 | Target | ABI & Host | Generated Artifacts | Typical Use Cases |
 | --- | --- | --- | --- |
-| `wasm-jspi` | JavaScript Promise Integration + Effect TS | `.wasm`, `.mjs`, `.d.ts` (`--emit-js`) | Browsers, Node.js, `--target web`, `--target webext`, Cloudflare Workers |
+| `wasm-jspi` | JavaScript Promise Integration + Effect TS | `.wasm`, `.mjs`, `.d.ts` (`--emit-js`) | Browsers, Node.js, `--target web`, `--target webext`, `--target vscode`, Cloudflare Workers |
 | `wasm-cm` | WASI 0.2 Component Model | Component `.wasm`, `.wit` (`--emit-wit`), `wac` plugs | `wasmtime`, portable polyglot plugins, sandboxed server workloads |
 
 ## `link` Options in `tky.pkg`
@@ -42,9 +42,11 @@ link {
 
 - `--target web` compiles `wasm-jspi` bundled with Effect TS via Rolldown.
 - `--target webext` (alias `chrome-ext`) packages Chrome Manifest V3 extensions.
+- `--target vscode` (aliases `vscode-ext`, `vsix`) packages VS Code extensions as `.vsix`.
 
 ## Next Steps
 
 - [`wasm-jspi` & Effect-TS Interop](wasm-jspi.md) — ship typed `.mjs` / `.d.ts` bindings to JS/TS.
 - [`wasm-cm` (WASI 0.2, WIT & `wac`)](wasm-cm.md) — build composable WASI components.
 - [Chrome Extensions (`webext`)](webext.md) — target Manifest V3 cleanly.
+- [VS Code Extensions (`vscode`)](vscode.md) — build installable `.vsix` packages offline.

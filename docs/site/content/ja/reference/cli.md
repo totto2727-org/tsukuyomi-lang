@@ -32,8 +32,8 @@ Tsukuyomi v0.3.0 には **24 個のトップレベル `tky` コマンド**（`tk
 
 | コマンド | 概要・主なフラグ |
 | --- | --- |
-| `tky new` | 新規プロジェクトのひな形を作成（`--app`, `--lib`, `--ui`, `--webext`, `--force`） |
-| `tky init` | 既存ディレクトリにマニフェストを初期化（`--app`, `--lib`, `--ui`, `--webext`, `--force`） |
+| `tky new` | 新規プロジェクトのひな形を作成（`--app`, `--lib`, `--ui`, `--webext`, `--vscode`, `--force`） |
+| `tky init` | 既存ディレクトリにマニフェストを初期化（`--app`, `--lib`, `--ui`, `--webext`, `--vscode`, `--force`） |
 | `tky build` | Native・Wasm 成果物のビルド（`--target`, `--triple`, `--release`, `--no-lto`, `--no-cache`, `--emit-header`, `--emit-js`, `--emit-wit`, `--emit-go`, `--emit-shared`, `--emit-llvm`, `--llvm-ir-format ll\|bc`, `--emit-bindings`, `--emit-link-args`, `--out-dir`, `--sanitize address\|thread`, `--build-stats`, `--timings`, `-o`） |
 | `tky run` | ビルドして実行（`--target`, `--invoke`, `--release`, `--no-lto`, `--sanitize`, `--timings`, `-- <args>`） |
 | `tky check` | 整形・型・Effect・契約証明・lint・プラグインをまとめて検査（`--fix`, `--target`, `--no-fmt`, `--no-lint`, `--no-plugins`, `--timings`） |

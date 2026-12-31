@@ -32,8 +32,8 @@ Tsukuyomi v0.3.0 exposes **24 top-level `tky` commands** (inspectable programmat
 
 | Command | Summary & Key Flags |
 | --- | --- |
-| `tky new` | Scaffold a new project (`--app`, `--lib`, `--ui`, `--webext`, `--force`) |
-| `tky init` | Initialize manifests in an existing directory (`--app`, `--lib`, `--ui`, `--webext`, `--force`) |
+| `tky new` | Scaffold a new project (`--app`, `--lib`, `--ui`, `--webext`, `--vscode`, `--force`) |
+| `tky init` | Initialize manifests in an existing directory (`--app`, `--lib`, `--ui`, `--webext`, `--vscode`, `--force`) |
 | `tky build` | Compile Native/Wasm artifacts (`--target`, `--triple`, `--release`, `--no-lto`, `--no-cache`, `--emit-header`, `--emit-js`, `--emit-wit`, `--emit-go`, `--emit-shared`, `--emit-llvm`, `--llvm-ir-format ll\|bc`, `--emit-bindings`, `--emit-link-args`, `--out-dir`, `--sanitize address\|thread`, `--build-stats`, `--timings`, `-o`) |
 | `tky run` | Build and run (`--target`, `--invoke`, `--release`, `--no-lto`, `--sanitize`, `--timings`, `-- <args>`) |
 | `tky check` | Unified fmt, typecheck, effect/proof check, lint, and plugins (`--fix`, `--target`, `--no-fmt`, `--no-lint`, `--no-plugins`, `--timings`) |

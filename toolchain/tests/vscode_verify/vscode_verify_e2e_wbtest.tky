@@ -1,0 +1,269 @@
+test "packaged projects/vscode produces valid VSIX and runs isolated CJS with live LSP handshake" =
+  let wasmTools =
+    let wt = @str.trim (@env.getOr "TKY_WASM_TOOLS" "")
+    if @str.len wt > 0 then wt else "wasm-tools"
+  let nodeBin =
+    let nb = @str.trim (@env.getOr "TKY_NODE" "")
+    if @str.len nb > 0 then nb else "node"
+  let tkyBin =
+    let tb = @str.trim (@env.getOr "TKY_BIN" "")
+    if @str.len tb > 0 then tb else "tky"
+  let ok =
+    (
+      let extSrc = vsFindProjectsVscodeDir ()
+      if @str.len extSrc == 0 then raise (IoError { message = "cannot locate projects/vscode" })
+      else
+        let tmp = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-vscode-verify-XXXXXX")
+        let res =
+          (
+            let vsixOut = tmp ++ "/tsukuyomi.vsix"
+            let unpacked = tmp ++ "/tsukuyomi"
+            let (brc, bOut, bErr) = @proc.capture tkyBin ["app", "build", "--target", "vscode", "-o", vsixOut, extSrc]
+            let _ =
+              if brc != 0 then
+                raise (IoError { message = "tky app build --target vscode failed: " ++ bOut ++ bErr })
+              else ()
+            let _ = vsAsset tmp "tsukuyomi.vsix"
+            let _ = vsAsset unpacked "[Content_Types].xml"
+            let _ = vsAsset unpacked "extension.vsixmanifest"
+            let _ = vsAsset unpacked "extension/extension.cjs"
+            let _ = vsAsset unpacked "extension/syntaxes/tsukuyomi.tmLanguage.json"
+            let _ = vsAsset unpacked "extension/language-configuration.json"
+            let wasmPath = vsAsset unpacked "extension/tsukuyomi_vscode.wasm"
+            let _ = vsValidateWasm wasmTools wasmPath
+            let pkgPath = vsAsset unpacked "extension/package.json"
+            let pkg =
+              match @json.parse (@fs.readFile pkgPath) with
+                | Err msg -> raise (IoError { message = "invalid packaged package.json: " ++ msg })
+                | Ok v -> v
+            let _ =
+              if vsJsonStr (vsJsonField pkg "main") != "./extension.cjs" then
+                raise (IoError { message = "packaged package.json main != ./extension.cjs" })
+              else ()
+            let _ =
+              if vsHasField pkg "type" || vsHasField pkg "dependencies" || vsHasField pkg "devDependencies" || vsHasField pkg "scripts" then
+                raise (IoError { message = "packaged package.json retained dev/module/dependency fields" })
+              else ()
+            let untrusted = vsJsonField (vsJsonField (vsJsonField pkg "capabilities") "untrustedWorkspaces") "supported"
+            let _ =
+              if vsJsonBool untrusted true then
+                raise (IoError { message = "untrustedWorkspaces.supported must remain false" })
+              else ()
+            let props = vsJsonField (vsJsonField (vsJsonField pkg "contributes") "configuration") "properties"
+            let _ =
+              if vsJsonStr (vsJsonField (vsJsonField props "tsukuyomi.tkyPath") "scope") != "machine"
+                || vsJsonStr (vsJsonField (vsJsonField props "tsukuyomi.tkyxPath") "scope") != "machine"
+                || vsJsonStr (vsJsonField (vsJsonField props "tsukuyomi.stdDir") "scope") != "machine" then
+                raise (IoError { message = "CLI path settings must remain machine-scoped" })
+              else ()
+            let cjsSrc = @fs.readFile (vsAsset unpacked "extension/extension.cjs")
+            let _ =
+              if @str.contains cjsSrc "../../toolchain/" then
+                raise (IoError { message = "extension.cjs contains out-of-tree toolchain path" })
+              else ()
+            let filesMut = @mutableArray.new ()
+            let _ = vsListFilesRec unpacked "" filesMut
+            let sortedFiles = vsSortStrings (@mutableArray.toArray filesMut)
+            let _ = vsCheckNoForbiddenEntries sortedFiles 0
+            let _ = vsVerifyVsixZip unpacked vsixOut sortedFiles
+            let isoDir = tmp ++ "/isolated_ext"
+            let _ = vsCopyDirRec (unpacked ++ "/extension") isoDir
+            let cjsCheck =
+              "const assert = require('node:assert/strict');"
+                ++ "const Module = require('node:module');"
+                ++ "const { spawnSync } = require('node:child_process');"
+                ++ "const path = require('node:path');"
+                ++ "const [extDir, tkyBin, wsDir] = process.argv.slice(1);"
+                ++ "function makeMockVscode(folders, activeFile) {"
+                ++ "  const cmds = new Map();"
+                ++ "  const events = [];"
+                ++ "  return {"
+                ++ "    events, cmds,"
+                ++ "    window: {"
+                ++ "      activeTextEditor: activeFile ? { document: { uri: { fsPath: activeFile } } } : undefined,"
+                ++ "      showInformationMessage: (m) => events.push({ k: 'info', m }),"
+                ++ "      showWarningMessage: (m) => events.push({ k: 'warn', m }),"
+                ++ "      showErrorMessage: (m) => events.push({ k: 'err', m }),"
+                ++ "      showQuickPick: async (items) => items[0],"
+                ++ "      showInputBox: async () => undefined,"
+                ++ "      createOutputChannel: (name) => ({ name, appendLine: (l) => events.push({ k: 'out', l }), dispose: () => events.push({ k: 'dispOut', name }) }),"
+                ++ "      createStatusBarItem: () => ({ text: '', show() {}, dispose: () => events.push({ k: 'dispStatus' }) }),"
+                ++ "      createWebviewPanel: () => ({ webview: { postMessage: async () => true }, dispose: () => events.push({ k: 'dispWebview' }) }),"
+                ++ "    },"
+                ++ "    workspace: {"
+                ++ "      workspaceFolders: folders.map((p) => ({ uri: { fsPath: p } })),"
+                ++ "      getConfiguration: () => ({ get: () => undefined, inspect: () => ({}) }),"
+                ++ "      createFileSystemWatcher: () => ({ dispose: () => events.push({ k: 'dispWatch' }) }),"
+                ++ "      findFiles: async () => [],"
+                ++ "      applyEdit: async () => true,"
+                ++ "    },"
+                ++ "    commands: {"
+                ++ "      registerCommand: (id, fn) => { cmds.set(id, fn); return { dispose: () => { cmds.delete(id); events.push({ k: 'dispCmd', id }); } }; },"
+                ++ "      executeCommand: async (id, ...args) => cmds.get(id)(...args),"
+                ++ "    },"
+                ++ "    env: { clipboard: { readText: async () => '', writeText: async () => {} }, openExternal: async () => true },"
+                ++ "    Uri: { file: (p) => ({ fsPath: p }), parse: (u) => ({ fsPath: u }) },"
+                ++ "    EventEmitter: class { constructor() { this.event = () => ({ dispose() {} }); } fire() {} dispose() {} },"
+                ++ "    Disposable: class { constructor(fn) { this._fn = fn; } dispose() { this._fn?.(); } },"
+                ++ "    CallHierarchyItem: class {}, CodeLens: class {}, CompletionItem: class {},"
+                ++ "    DocumentLink: class {}, InlayHint: class {}, SymbolInformation: class {},"
+                ++ "    TypeHierarchyItem: class {}, CodeAction: class {}, Diagnostic: class {},"
+                ++ "    CancellationError: class extends Error {},"
+                ++ "    ExtensionMode: { Production: 1, Development: 2, Test: 3 },"
+                ++ "    languages: { createDiagnosticCollection: () => ({ set() {}, delete() {}, clear() {}, dispose() {} }) },"
+                ++ "  };"
+                ++ "}"
+                ++ "let activeMockVscode = makeMockVscode([], '');"
+                ++ "const origLoad = Module._load;"
+                ++ "Module._load = function(request, parent, isMain) {"
+                ++ "  if (request === 'vscode') return activeMockVscode;"
+                ++ "  return origLoad.call(this, request, parent, isMain);"
+                ++ "};"
+                ++ "(async () => {"
+                ++ "  const ext = require(path.join(extDir, 'extension.cjs'));"
+                ++ "  const ctx1 = { subscriptions: [] };"
+                ++ "  const res1 = await ext.activate(ctx1);"
+                ++ "  assert.equal(res1.activation.status, 'standby');"
+                ++ "  assert.equal(res1.state.mod.liveAllocations(), 0n);"
+                ++ "  const dec1 = await ext.deactivate();"
+                ++ "  assert.equal(dec1.status, 'stopped');"
+                ++ "  assert.equal(res1.state.mod.liveAllocations(), 0n);"
+                ++ "  const lcEvents = [];"
+                ++ "  class MockLC {"
+                ++ "    constructor(id, _name, serverOptions) { this.id = id; assert.equal(serverOptions.transport, undefined); assert.deepEqual(serverOptions.args, ['lsp']); }"
+                ++ "    async start() { lcEvents.push('start'); }"
+                ++ "    async stop() { lcEvents.push('stop'); }"
+                ++ "  }"
+                ++ "  const mock2 = makeMockVscode([wsDir], path.join(wsDir, 'package.json'));"
+                ++ "  mock2.workspace.getConfiguration = () => ({"
+                ++ "    get: () => undefined,"
+                ++ "    inspect: (k) => k === 'tkyPath' ? { globalValue: path.resolve(tkyBin) } : {},"
+                ++ "  });"
+                ++ "  const ctx2 = { subscriptions: [] };"
+                ++ "  const res2 = await ext.activateWithHost(ctx2, {"
+                ++ "    vscodeApi: mock2,"
+                ++ "    languageClientModule: { LanguageClient: MockLC, TransportKind: { stdio: 0 } },"
+                ++ "    envSource: { ...process.env, TKY_BIN: path.resolve(tkyBin) },"
+                ++ "  });"
+                ++ "  assert.equal(res2.activation.status, 'active');"
+                ++ "  assert.equal(res2.activation.lspRunning, true);"
+                ++ "  const rawInput = res2.state.mod.fn.buildLspHandshakeInput();"
+                ++ "  const lspInput = rawInput._tag === 'Success' ? rawInput.success : rawInput;"
+                ++ "  const lsp = spawnSync(path.resolve(tkyBin), ['lsp'], { cwd: wsDir, input: lspInput, env: process.env });"
+                ++ "  assert.equal(lsp.status, 0, lsp.stderr.toString('utf8'));"
+                ++ "  const rawVerify = res2.state.mod.fn.verifyLspHandshakeStdout(lsp.stdout.toString('utf8'));"
+                ++ "  const checked = JSON.parse(rawVerify._tag === 'Success' ? rawVerify.success : rawVerify);"
+                ++ "  assert.equal(checked.ok, true);"
+                ++ "  assert.equal(checked.hoverProvider, true);"
+                ++ "  const dec2 = await ext.deactivate();"
+                ++ "  assert.equal(dec2.status, 'stopped');"
+                ++ "  assert.equal(dec2.disposalOrder[0].kind, 'languageClient');"
+                ++ "  assert.equal(res2.state.mod.liveAllocations(), 0n);"
+                ++ "})().catch((err) => { console.error(err); process.exit(1); });"
+            let (nrc, nOut, nErr) = @proc.capture nodeBin ["-e", cjsCheck, "--", isoDir, tkyBin, extSrc]
+            if nrc != 0 then
+              raise (IoError { message = "isolated CJS verification failed: " ++ nOut ++ nErr })
+            else true
+          ) |> catch
+            | IoError { message } ->
+              let _ = vsCleanup tmp
+              let _ = @test.fail message
+              false
+        let _ = vsCleanup tmp
+        res
+    ) |> catch
+      | IoError { message } ->
+        let _ = @test.fail message
+        false
+  @test.assertTrue ok
+
+test "tky new --vscode builds offline into valid VSIX and activates cleanly in isolated CJS" =
+  let wasmTools =
+    let wt = @str.trim (@env.getOr "TKY_WASM_TOOLS" "")
+    if @str.len wt > 0 then wt else "wasm-tools"
+  let nodeBin =
+    let nb = @str.trim (@env.getOr "TKY_NODE" "")
+    if @str.len nb > 0 then nb else "node"
+  let tkyBin =
+    let tb = @str.trim (@env.getOr "TKY_BIN" "")
+    if @str.len tb > 0 then tb else "tky"
+  let ok =
+    (
+      let tmp = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-vscode-scaffold-XXXXXX")
+      let res =
+        (
+          let (src, sOut, sErr) = @proc.capture tkyBin ["new", "--vscode", "sample_ext", tmp]
+          let _ =
+            if src != 0 then
+              raise (IoError { message = "tky new --vscode failed: " ++ sOut ++ sErr })
+            else ()
+          let proj = tmp ++ "/sample_ext"
+          let vsixOut = tmp ++ "/sample.vsix"
+          let unpacked = tmp ++ "/sample"
+          let (brc, bOut, bErr) = @proc.capture tkyBin ["app", "build", "--target", "vscode", "-o", vsixOut, proj]
+          let _ =
+            if brc != 0 then
+              raise (IoError { message = "offline scaffold build failed: " ++ bOut ++ bErr })
+            else ()
+          let _ = vsAsset tmp "sample.vsix"
+          let _ = vsAsset unpacked "[Content_Types].xml"
+          let _ = vsAsset unpacked "extension.vsixmanifest"
+          let wasmPath = vsAsset unpacked "extension/sample_ext.wasm"
+          let _ = vsValidateWasm wasmTools wasmPath
+          let iconBuf = @fs.readBytes (vsAsset unpacked "extension/icon.png")
+          let _ =
+            if not (vsIsPng128 iconBuf) then
+              raise (IoError { message = "scaffolded icon.png is not a 128x128 PNG" })
+            else ()
+          let filesMut = @mutableArray.new ()
+          let _ = vsListFilesRec unpacked "" filesMut
+          let sortedFiles = vsSortStrings (@mutableArray.toArray filesMut)
+          let _ = vsCheckNoForbiddenEntries sortedFiles 0
+          let _ = vsVerifyVsixZip unpacked vsixOut sortedFiles
+          let isoDir = tmp ++ "/isolated_sample"
+          let _ = vsCopyDirRec (unpacked ++ "/extension") isoDir
+          let cjsCheck =
+            "const assert = require('node:assert/strict');"
+              ++ "const Module = require('node:module');"
+              ++ "const path = require('node:path');"
+              ++ "const [extDir] = process.argv.slice(1);"
+              ++ "const msgs = []; const cmds = new Map();"
+              ++ "const mockVscode = {"
+              ++ "  window: { showInformationMessage: (m) => msgs.push(m) },"
+              ++ "  commands: { registerCommand: (id, fn) => { cmds.set(id, fn); return { dispose: () => cmds.delete(id) }; } },"
+              ++ "};"
+              ++ "const origLoad = Module._load;"
+              ++ "Module._load = function(request, parent, isMain) {"
+              ++ "  if (request === 'vscode') return mockVscode;"
+              ++ "  return origLoad.call(this, request, parent, isMain);"
+              ++ "};"
+              ++ "(async () => {"
+              ++ "  const ext = require(path.join(extDir, 'extension.cjs'));"
+              ++ "  const ctx = { subscriptions: [] };"
+              ++ "  const act = await ext.activate(ctx);"
+              ++ "  assert.equal(act.status, 'active');"
+              ++ "  assert.equal(act.liveAllocations, 0n);"
+              ++ "  const hello = await cmds.get('sample_ext.hello')();"
+              ++ "  assert.ok(hello.includes('sample_ext'));"
+              ++ "  assert.ok(msgs.some((m) => m.includes('Hello from sample_ext')));"
+              ++ "  const dec = await ext.deactivate();"
+              ++ "  assert.equal(dec.status, 'stopped');"
+              ++ "  assert.equal(dec.liveAllocations, 0n);"
+              ++ "  assert.equal(dec.disposalOrder[0].kind, 'command');"
+              ++ "})().catch((err) => { console.error(err); process.exit(1); });"
+          let (nrc, nOut, nErr) = @proc.capture nodeBin ["-e", cjsCheck, "--", isoDir]
+          if nrc != 0 then
+            raise (IoError { message = "scaffold isolated CJS verification failed: " ++ nOut ++ nErr })
+          else true
+        ) |> catch
+          | IoError { message } ->
+            let _ = vsCleanup tmp
+            let _ = @test.fail message
+            false
+      let _ = vsCleanup tmp
+      res
+    ) |> catch
+      | IoError { message } ->
+        let _ = @test.fail message
+        false
+  @test.assertTrue ok

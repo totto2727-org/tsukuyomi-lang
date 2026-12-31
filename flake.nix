@@ -183,6 +183,7 @@
               final.tky
               js.rolldownCli
               final.nodejs
+              final.zip
             ];
             nativeBuildInputs = [ final.makeWrapper ];
             postBuild = ''
@@ -192,18 +193,22 @@
                   --set-default TKY_BIN "$out/bin/tky" \
                   --set-default TKY_ROLLDOWN "${js.rolldownCli}/bin/rolldown" \
                   --set-default TKY_EFFECT_ENTRY "${js.effect}/node_modules/effect/dist/index.js" \
+                  --set-default TKY_VSCODE_NODE_MODULES "${js.vscodeClient}/node_modules" \
                   --set-default TKY_NODE "${final.nodejs}/bin/node" \
                   --prefix PATH : "${
                     final.lib.makeBinPath [
                       js.rolldownCli
                       final.nodejs
+                      final.zip
                     ]
                   }"
               done
               test -x "$out/bin/rolldown"
+              test -x "$out/bin/zip"
+              test -d "${js.vscodeClient}/node_modules/vscode-languageclient"
             '';
             meta = {
-              description = "Tsukuyomi toolchain with Rolldown, Effect, and Node.js for web bundling";
+              description = "Tsukuyomi toolchain with Rolldown, Effect, Node.js, and zip for web and VS Code extension bundling";
               mainProgram = "tky";
             };
           };

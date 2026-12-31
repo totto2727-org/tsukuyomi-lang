@@ -1,0 +1,211 @@
+-- E2E verification helpers for packaged VS Code extension (.vsix) artifacts and ZIP parity.
+
+pub fn vsCleanup : String -> Unit with { Fs }
+pub fn vsCleanup dir =
+  (@fs.removeAll dir)
+    |> catch
+      | IoError { message = _ } -> ()
+
+fn vsBufToIntArrayLoop : MutableBuffer -> MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn vsBufToIntArrayLoop buf out i n =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@mutableBuffer.byteAtOr buf i 0)
+    vsBufToIntArrayLoop buf out (i + 1) n
+
+fn vsBufToIntArray : MutableBuffer -> Array Int with { Mut }
+fn vsBufToIntArray buf =
+  let n = @mutableBuffer.len buf
+  let out = @mutableArray.withCapacity n
+  let _ = vsBufToIntArrayLoop buf out 0 n
+  @mutableArray.toArray out
+
+fn vsBuffersEqArrayLoop : MutableBuffer -> Array Int -> Int -> Bool with { Mut }
+fn vsBuffersEqArrayLoop buf arr i =
+  match @array.getOpt arr i with
+    | None -> true
+    | Some expected ->
+      if @mutableBuffer.byteAtOr buf i (-1) != expected then false
+      else vsBuffersEqArrayLoop buf arr (i + 1)
+
+fn vsBuffersEqArray : MutableBuffer -> Array Int -> Bool with { Mut }
+fn vsBuffersEqArray buf arr =
+  let n = @mutableBuffer.len buf
+  if n != @array.len arr then false
+  else vsBuffersEqArrayLoop buf arr 0
+
+fn vsReadU32BE : MutableBuffer -> Int -> Int with { Mut }
+fn vsReadU32BE buf off =
+  let b0 = @mutableBuffer.byteAtOr buf off 0
+  let b1 = @mutableBuffer.byteAtOr buf (off + 1) 0
+  let b2 = @mutableBuffer.byteAtOr buf (off + 2) 0
+  let b3 = @mutableBuffer.byteAtOr buf (off + 3) 0
+  b0 * 16777216 + b1 * 65536 + b2 * 256 + b3
+
+pub fn vsIsPng128 : MutableBuffer -> Bool with { Mut }
+pub fn vsIsPng128 buf =
+  @mutableBuffer.len buf >= 24
+    && @mutableBuffer.byteAtOr buf 0 0 == 137
+    && @mutableBuffer.byteAtOr buf 1 0 == 80
+    && @mutableBuffer.byteAtOr buf 2 0 == 78
+    && @mutableBuffer.byteAtOr buf 3 0 == 71
+    && @mutableBuffer.byteAtOr buf 4 0 == 13
+    && @mutableBuffer.byteAtOr buf 5 0 == 10
+    && @mutableBuffer.byteAtOr buf 6 0 == 26
+    && @mutableBuffer.byteAtOr buf 7 0 == 10
+    && vsReadU32BE buf 16 == 128
+    && vsReadU32BE buf 20 == 128
+
+pub fn vsJoin : String -> String -> String ! [IoError]
+pub fn vsJoin base child =
+  @glob.join base child
+    |> catch | @glob.GlobError { kind = _, message } -> raise (IoError { message = message })
+
+pub fn vsAsset : String -> String -> String ! [IoError] with { Fs }
+pub fn vsAsset root rel =
+  let full = vsJoin root rel
+  if not (@fs.exists full) || @fs.isDir full then raise (IoError { message = "missing artifact file: " ++ rel })
+  else full
+
+pub fn vsFindProjectsVscodeDir : Unit -> String with { Fs }
+pub fn vsFindProjectsVscodeDir () =
+  if @fs.exists "projects/vscode/package.json" then "projects/vscode"
+  else if @fs.exists "../projects/vscode/package.json" then "../projects/vscode"
+  else if @fs.exists "../../projects/vscode/package.json" then "../../projects/vscode"
+  else if @fs.exists "../../../projects/vscode/package.json" then "../../../projects/vscode"
+  else ""
+
+fn vsStrCmp : String -> String -> Int
+fn vsStrCmp a b =
+  if a < b then -1 else if a > b then 1 else 0
+
+pub fn vsSortStrings : Array String -> Array String
+pub fn vsSortStrings xs =
+  @array.sortBy (\a b -> vsStrCmp a b) xs
+
+fn vsListFilesLoop : String -> String -> Array String -> Int -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn vsListFilesLoop root rel names i out =
+  match @array.getOpt names i with
+    | None -> ()
+    | Some name ->
+      let nextRel = if @str.len rel == 0 then name else rel ++ "/" ++ name
+      let full = vsJoin root nextRel
+      let _ =
+        if name == "." || name == ".." then ()
+        else if @fs.isDir full then vsListFilesRec root nextRel out
+        else @mutableArray.push out nextRel
+      vsListFilesLoop root rel names (i + 1) out
+
+pub fn vsListFilesRec : String -> String -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+pub fn vsListFilesRec root rel out =
+  let dir = if @str.len rel == 0 then root else vsJoin root rel
+  let names = vsSortStrings (@fs.listDir dir)
+  vsListFilesLoop root rel names 0 out
+
+fn vsIndexZipEntries : Array @archive.Entry -> Int -> MutableMap String (Array Int) -> MutableArray String -> Unit with { Mut }
+fn vsIndexZipEntries entries i entryMap names =
+  match @array.getOpt entries i with
+    | None -> ()
+    | Some e ->
+      let p = @archive.entryPath e
+      let _ = @mutableArray.push names p
+      let _ = @mutableMap.set entryMap p (@archive.entryData e)
+      vsIndexZipEntries entries (i + 1) entryMap names
+
+fn vsListsEq : Array String -> Array String -> Int -> Bool
+fn vsListsEq a b i =
+  match (@array.getOpt a i, @array.getOpt b i) with
+    | (None, None) -> true
+    | (Some sa, Some sb) -> if sa != sb then false else vsListsEq a b (i + 1)
+    | _ -> false
+
+fn vsCompareZipBytes : String -> Array String -> Int -> MutableMap String (Array Int) -> Unit ! [IoError] with { Fs, Mut }
+fn vsCompareZipBytes root files i entryMap =
+  match @array.getOpt files i with
+    | None -> ()
+    | Some rel ->
+      let disk = @fs.readBytes (vsAsset root rel)
+      let archived = @mutableMap.getOr entryMap rel (@array.empty ())
+      if not (vsBuffersEqArray disk archived) then
+        raise (IoError { message = "VSIX content mismatch for " ++ rel })
+      else vsCompareZipBytes root files (i + 1) entryMap
+
+pub fn vsVerifyVsixZip : String -> String -> Array String -> Unit ! [IoError] with { Fs, Mut }
+pub fn vsVerifyVsixZip unpackedRoot vsixPath sortedFiles =
+  let zipBytes = vsBufToIntArray (@fs.readBytes vsixPath)
+  match @archive.zipRead zipBytes with
+    | Err e -> raise (IoError { message = "zipRead failed: " ++ @archive.errorMessage e })
+    | Ok entries ->
+      let entryMap = @mutableMap.new ()
+      let names = @mutableArray.new ()
+      let _ = vsIndexZipEntries entries 0 entryMap names
+      let sortedZip = vsSortStrings (@mutableArray.toArray names)
+      if not (vsListsEq sortedZip sortedFiles 0) then
+        raise (IoError { message = "VSIX ZIP entries differ from unpacked directory" })
+      else vsCompareZipBytes unpackedRoot sortedFiles 0 entryMap
+
+pub fn vsCheckNoForbiddenEntries : Array String -> Int -> Unit ! [IoError]
+pub fn vsCheckNoForbiddenEntries files i =
+  match @array.getOpt files i with
+    | None -> ()
+    | Some rel ->
+      if @str.endsWith rel ".tky"
+        || @str.endsWith rel ".tkyx"
+        || @str.endsWith rel ".fsl"
+        || @str.endsWith rel ".vsix"
+        || @str.contains rel "node_modules/"
+        || @str.startsWith rel "extension/test/"
+        || @str.startsWith rel "extension/tests/"
+        || @str.contains rel ".tky-stage" then
+        raise (IoError { message = "forbidden file leaked into VSIX: " ++ rel })
+      else vsCheckNoForbiddenEntries files (i + 1)
+
+pub fn vsCopyDirRec : String -> String -> Unit ! [IoError] with { Fs }
+pub fn vsCopyDirRec src dst =
+  let _ = @fs.mkdirAll dst
+  let names = vsSortStrings (@fs.listDir src)
+  vsCopyDirLoop src dst names 0
+
+fn vsCopyDirLoop : String -> String -> Array String -> Int -> Unit ! [IoError] with { Fs }
+fn vsCopyDirLoop src dst names i =
+  match @array.getOpt names i with
+    | None -> ()
+    | Some name ->
+      let _ =
+        if name == "." || name == ".." then ()
+        else
+          let s = vsJoin src name
+          let d = vsJoin dst name
+          if @fs.isDir s then vsCopyDirRec s d
+          else @fs.writeBuffer d (@fs.readBytes s)
+      vsCopyDirLoop src dst names (i + 1)
+
+pub fn vsJsonField : @json.JsonValue -> String -> @json.JsonValue
+pub fn vsJsonField val key =
+  match val with
+    | @json.JObject m -> @map.getOr m key @json.JNull
+    | _ -> @json.JNull
+
+pub fn vsJsonStr : @json.JsonValue -> String
+pub fn vsJsonStr val =
+  match val with
+    | @json.JString s -> s
+    | _ -> ""
+
+pub fn vsJsonBool : @json.JsonValue -> Bool -> Bool
+pub fn vsJsonBool val fallback =
+  match val with
+    | @json.JBool b -> b
+    | _ -> fallback
+
+pub fn vsHasField : @json.JsonValue -> String -> Bool
+pub fn vsHasField val key =
+  match val with
+    | @json.JObject m -> @map.has m key
+    | _ -> false
+
+pub fn vsValidateWasm : String -> String -> Unit ! [IoError] with { Proc }
+pub fn vsValidateWasm wasmTools wasmPath =
+  let (rc, _, err) = @proc.capture wasmTools ["validate", wasmPath]
+  if rc != 0 then raise (IoError { message = "wasm-tools validate failed for " ++ wasmPath ++ ": " ++ err })
+  else ()

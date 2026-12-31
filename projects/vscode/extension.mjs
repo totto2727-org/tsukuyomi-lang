@@ -22,6 +22,8 @@ const BUILD_TARGET_OPTIONS = [
   'wasm-jspi',
   'wasm-cm',
   'web',
+  'webext',
+  'vscode',
   'macos',
   'linux',
   'ios',
@@ -151,8 +153,10 @@ export async function activateWithHost(context, deps) {
 }
 
 export async function activate(context) {
-  const vscodeApi = await import('vscode')
-  const languageClientModule = await import('vscode-languageclient/node')
+  const rawVscode = await import('vscode')
+  const vscodeApi = rawVscode?.window ? rawVscode : (rawVscode?.default ?? rawVscode)
+  const rawLc = await import('vscode-languageclient/node')
+  const languageClientModule = rawLc?.LanguageClient ? rawLc : (rawLc?.default ?? rawLc)
   return activateWithHost(context, { vscodeApi, languageClientModule })
 }
 

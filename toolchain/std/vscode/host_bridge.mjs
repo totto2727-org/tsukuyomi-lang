@@ -357,7 +357,10 @@ export function createVscodeLanguageClientLayer(
   onState = null,
   vscodeApi = null,
 ) {
-  const { LanguageClient, TransportKind } = languageClientModule
+  const lc = languageClientModule?.LanguageClient
+    ? languageClientModule
+    : (languageClientModule?.default ?? languageClientModule)
+  const { LanguageClient } = lc
   const clients = new Map()
 
   return Layer.succeed(VscodeLanguageClient, {
@@ -365,10 +368,11 @@ export function createVscodeLanguageClientLayer(
       try {
         const spec = JSON.parse(specJson)
         const launch = serverLaunch(spec, vscodeApi?.workspace?.getConfiguration?.('tsukuyomi'), envSource)
+        // Omit `transport`: vscode-languageclient appends `--stdio` when TransportKind.stdio
+        // is set explicitly, whereas undefined uses stdio streams directly without extra flags.
         const serverOptions = {
           command: launch.command,
           args: spec.args ?? [],
-          transport: TransportKind?.stdio ?? 0,
           options: {
             cwd: spec.cwd || undefined,
             env: launch.env,

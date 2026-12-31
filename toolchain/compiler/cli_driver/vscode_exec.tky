@@ -1,0 +1,108 @@
+-- The native layer owns PNG resizing, Rolldown bundling, and VSIX zip creation.
+pub capability VscodeExtWriter {
+  write : String -> String -> String -> String -> String -> Unit ! [IoError]
+}
+
+pub layer UnavailableVscodeExtWriter : VscodeExtWriter = {
+  write = \_root _out _bridge _policy _script -> raise (IoError { message = "vscode requires the native compiler" })
+}
+
+fn vsTrimTrailingSlash : String -> String
+fn vsTrimTrailingSlash p =
+  let n = @str.len p
+  if n > 1 && @str.endsWith p "/" then vsTrimTrailingSlash (@str.sliceClamped p 0 (n - 1))
+  else p
+
+fn vsBaseName : String -> String
+fn vsBaseName p =
+  let idx = @cli_driver_util.lastSlashIdx p 0 (-1)
+  if idx < 0 then p
+  else @str.sliceClamped p (idx + 1) (@str.len p)
+
+fn resolveVscodeOutputs : GlobalOpts -> String -> String -> (String, String) ! [IoError] with { Fs }
+fn resolveVscodeOutputs g root requested =
+  let req = vsTrimTrailingSlash (@str.trim requested)
+  if req == "" then
+    let out = @cli_driver_util.joinPath (resolveSafeBuildDir g root) "packages/vscode"
+    (out, out ++ ".vsix")
+  else if @str.endsWith req ".vsix" then
+    let unpacked = @str.sliceClamped req 0 (@str.len req - 5)
+    if @str.len unpacked == 0 || @str.endsWith unpacked "/" then
+      raise (IoError { message = "invalid .vsix output path: " ++ requested })
+    else
+      (unpacked, req)
+  else
+    (req, req ++ ".vsix")
+
+fn compileVscodeBundleInputs : GlobalOpts -> String -> String -> Bool -> Bool -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+fn compileVscodeBundleInputs g root stage noCache release =
+  let opts = BuildOpts {
+    dir = root, target = "wasm-jspi",
+    triple = "", outPath = "", emitHeader = None,
+    emitJs = Some true, emitWit = None, emitGo = false, emitShared = false,
+    emitLlvm = false, llvmIrFormat = "", release = release,
+    noLto = false, noCache = noCache, buildStats = false, timings = false, locked = false, offline = false,
+    sanitize = SanitizeNone
+  }
+  let (wasmPath, wrapperPath, _, _) = runBuildWithCache g opts true
+  let stageInputs = @cli_driver_util.joinPath stage ".tky-stage"
+  let _ = @fs.mkdirAll stageInputs
+  let wasmDst = @cli_driver_util.joinPath stageInputs (vsBaseName wasmPath)
+  let wrapperDst = @cli_driver_util.joinPath stageInputs (vsBaseName wrapperPath)
+  let _ = @fs.writeBuffer wasmDst (@cli_driver_util.readBytesAsBuffer wasmPath)
+  @fs.writeFile wrapperDst (@fs.readFile wrapperPath)
+
+fn buildVscodeExtensionMode : GlobalOpts -> String -> String -> Bool -> Bool -> Bool -> String ! [IoError] with { VscodeExtWriter, Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+fn buildVscodeExtensionMode g root requested noCache release replaceExisting =
+  let _ = validateManifestTargetIfPresent root "vscode"
+  let (out, vsix) = resolveVscodeOutputs g root requested
+  let _ = @cli_driver_util.requireLinkFree "vscode output" out
+  let _ = @cli_driver_util.requireLinkFree "vscode vsix" vsix
+  if g.dryRun then (
+    let _ = @io.println ("[dry-run] vscode -> " ++ out ++ " (" ++ vsix ++ ")")
+    out
+  ) else (
+    let std = @str.trim (@env.getOr "TKY_STD_DIR" "")
+    let _ = if std == "" then raise (IoError { message = "Set TKY_STD_DIR to the compiler toolchain/std directory" }) else ()
+    let _ = @cli_driver_util.requireLinkFree "TKY_STD_DIR" std
+    let bridge = @cli_driver_util.joinPath std "vscode/host_bridge.mjs"
+    let policy = @cli_driver_util.joinPath std "vscode/launch_policy.mjs"
+    let script = @cli_driver_util.joinPath std "../compiler/app_cli/vscode_bundler.mjs"
+    let _ = if not (@cli_driver_util.isRegularLinkFree bridge) then raise (IoError { message = "invalid or symlinked vscode host bridge: " ++ bridge }) else ()
+    let _ = if not (@cli_driver_util.isRegularLinkFree policy) then raise (IoError { message = "invalid or symlinked vscode launch policy: " ++ policy }) else ()
+    let _ = if not (@cli_driver_util.isRegularLinkFree script) then raise (IoError { message = "invalid or symlinked vscode bundler script: " ++ script }) else ()
+    let rootNorm = vsTrimTrailingSlash root
+    let _ =
+      if @str.startsWith rootNorm "/" && (std == rootNorm || @str.startsWith std (rootNorm ++ "/")) then
+        raise (IoError { message = "refusing TKY_STD_DIR inside target workspace: " ++ std })
+      else ()
+    let bridgeSrc = @fs.readFile bridge
+    let policySrc = @fs.readFile policy
+    let scriptSrc = @fs.readFile script
+    let _ = @cli_driver_util.requireLinkFree "vscode root" root
+    let guard = "const fs=require('node:fs'),path=require('node:path');const isSysAlias=d=>{if(d!=='/tmp'&&d!=='/var')return false;const t=fs.readlinkSync(d);return t==='private'+d||t==='/private'+d};const [r,o,v,s,...rest]=process.argv.slice(1);for(const raw of [r,o,v,s,...rest]){let dir=path.resolve(raw);while(dir!==path.dirname(dir)){if(fs.lstatSync(dir,{throwIfNoEntry:false})?.isSymbolicLink()&&!isSysAlias(dir))throw Error('Symlink in path: '+dir);dir=path.dirname(dir)}}const rr=fs.realpathSync(r),rs=fs.realpathSync(s);if(rs===rr||rs.startsWith(rr+path.sep))throw Error('TKY_STD_DIR inside target workspace: '+rs)"
+    let checked = @proc.run "node" ["-e", guard, "--", root, out, vsix, std, bridge, policy, script]
+    let _ = if checked != 0 then raise (IoError { message = "Invalid vscode source or destination path" }) else ()
+    let _ = if replaceExisting then @cli_driver_util.removeDirQuiet out else ()
+    let _ = if replaceExisting then @cli_driver_util.removeDirQuiet vsix else ()
+    let _ = @fs.mkdirAll (@cli_driver_util.dirNamePath out)
+    let stage = @fs.mkdtemp (out ++ ".stage-XXXXXX")
+    let _ = (
+      let _ = compileVscodeBundleInputs g root stage noCache release
+      let _ = VscodeExtWriter.write root stage bridgeSrc policySrc scriptSrc
+      let publish = "const fs=require('node:fs'),[s,d,v]=process.argv.slice(1);for(const p of [d,v]){try{fs.lstatSync(p)}catch(e){if(e.code==='ENOENT')continue;throw e}throw Error('Output already exists: '+p)}fs.renameSync(s,d);try{fs.renameSync(s+'.vsix',v)}catch(e){fs.renameSync(d,s);throw e}"
+      let rc = @proc.run "node" ["-e", publish, "--", stage, out, vsix]
+      if rc != 0 then raise (IoError { message = "Cannot publish vscode bundle. Choose a fresh output path." }) else ()
+    ) |> catch
+      | IoError { message } -> (
+        let _ = @cli_driver_util.removeDirQuiet stage
+        let _ = @cli_driver_util.removeDirQuiet (stage ++ ".vsix")
+        raise (IoError { message = message })
+      )
+    let _ = if g.quiet then () else @io.println ("Packaged vscode: " ++ out ++ " and " ++ vsix)
+    out
+  )
+
+fn buildVscodeExtension : GlobalOpts -> String -> String -> Bool -> Bool -> String ! [IoError] with { VscodeExtWriter, Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+fn buildVscodeExtension g root requested noCache release =
+  buildVscodeExtensionMode g root requested noCache release false

@@ -21,7 +21,7 @@ slug: "guides/app-packaging"
 | `tky app manifest` | プラットフォーム別のマニフェストを生成・検査する |
 | `tky app icons` | アイコン一式を自動生成する |
 | `tky app dev` | ホットリロード付きの開発サーバを起動する |
-| `tky app build` | リリースバンドルを生成する |
+| `tky app build` | ターゲット別のリリースバンドルを生成する（`web`・`webext`・`vscode`・デスクトップ・モバイル・`tui`・`headless`） |
 | `tky app ota generate` / `verify` | OTA 更新パッケージの生成と検証を行う |
 
 ## ホスト境界ホットリロード（`std/hot_reload`）
