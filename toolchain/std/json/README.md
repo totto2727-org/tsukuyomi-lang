@@ -1,11 +1,15 @@
 # `std/json` (`@json`)
 
-RFC 8259 JSON codec with UTF-8 surrogate-pair decoding, pretty printing,
-insertion-order- and float-lexeme-preserving `Doc`, streaming NDJSON framing
-via `@stream`, RFC 6901 JSON Pointer (`pointer.tky`), typed object-property path
-traversal with 3-state `optional`/`nullable`/`nullish` presence (`lens.tky`),
-non-destructive atomic `JsonBuilder` (`builder.tky`), and aggregate check-only
-`validate` (`validate.tky`).
+RFC 8259 JSON codec with UTF-8 surrogate-pair decoding, unordered fast default
+serialization (`stringify`, `stringifyPretty`, `stringifyPretty2`), explicit
+deterministic canonical serialization (`stringifyCanonical`,
+`stringifyPrettyCanonical`, `stringifyPretty2Canonical`), order-independent
+`JsonValue` `PartialEq`/`Eq`, insertion-order- and float-lexeme-preserving
+`Doc`, streaming NDJSON framing via `@stream`, RFC 6901 JSON Pointer
+(`pointer.tky`), typed object-property path traversal with 3-state
+`optional`/`nullable`/`nullish` presence (`lens.tky`), non-destructive atomic
+`JsonBuilder` (`builder.tky`), and aggregate check-only `validate`
+(`validate.tky`).
 
 ## Custom Codecs Without Import Cycles
 
