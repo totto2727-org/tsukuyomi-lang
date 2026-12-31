@@ -17,9 +17,9 @@ Tsukuyomi の標準ライブラリを 12 カテゴリに分けて紹介します
 
 `std/core`, `std/prelude`, `std/option`, `std/result`, `std/nullable`, `std/nullish`, `std/mut`, `std/float`, `std/num`, `std/math`, `std/math/spatial`, `std/math/stats`, `std/simd`, `std/quote`, `std/semver`
 
-## 2. コレクション・データ構造 (11)
+## 2. コレクション・データ構造 (12)
 
-`std/array`, `std/map`, `std/set`, `std/mutable_buffer`, `std/mutable_map`, `std/mutable_set`, `std/slab`, `std/deque`, `std/heap`, `std/graph`, `std/bytes`
+`std/array`, `std/map`, `std/sorted_map`, `std/set`, `std/mutable_buffer`, `std/mutable_map`, `std/mutable_set`, `std/slab`, `std/deque`, `std/heap`, `std/graph`, `std/bytes`
 
 ## 3. テキスト・エンコーディング・シリアライズ・検証 (16)
 

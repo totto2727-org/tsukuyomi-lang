@@ -17,9 +17,9 @@ Tsukuyomi ships standard library packages organized into 12 categories below. Br
 
 `std/core`, `std/prelude`, `std/option`, `std/result`, `std/nullable`, `std/nullish`, `std/mut`, `std/float`, `std/num`, `std/math`, `std/math/spatial`, `std/math/stats`, `std/simd`, `std/quote`, `std/semver`
 
-## 2. Collections & Data Structures (11)
+## 2. Collections & Data Structures (12)
 
-`std/array`, `std/map`, `std/set`, `std/mutable_buffer`, `std/mutable_map`, `std/mutable_set`, `std/slab`, `std/deque`, `std/heap`, `std/graph`, `std/bytes`
+`std/array`, `std/map`, `std/sorted_map`, `std/set`, `std/mutable_buffer`, `std/mutable_map`, `std/mutable_set`, `std/slab`, `std/deque`, `std/heap`, `std/graph`, `std/bytes`
 
 ## 3. Text, Encoding, Serialization & Validation (16)
 
