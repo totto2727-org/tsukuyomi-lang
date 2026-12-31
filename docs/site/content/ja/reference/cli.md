@@ -37,7 +37,7 @@ Tsukuyomi v0.3.0 には **24 個のトップレベル `tky` コマンド**（`tk
 | `tky build` | Native・Wasm 成果物のビルド（`--target`, `--triple`, `--release`, `--no-lto`, `--no-cache`, `--emit-header`, `--emit-js`, `--emit-wit`, `--emit-go`, `--emit-shared`, `--emit-llvm`, `--llvm-ir-format ll\|bc`, `--emit-bindings`, `--emit-link-args`, `--out-dir`, `--sanitize address\|thread`, `--build-stats`, `--timings`, `-o`） |
 | `tky run` | ビルドして実行（`--target`, `--invoke`, `--release`, `--no-lto`, `--sanitize`, `--timings`, `-- <args>`） |
 | `tky check` | 整形・型・Effect・契約証明・lint・プラグインをまとめて検査（`--fix`, `--target`, `--no-fmt`, `--no-lint`, `--no-plugins`, `--timings`） |
-| `tky fmt` | `.tky` ソースの自動整形（`--check`） |
+| `tky fmt` | `.tky` / `.tkyx` ソースの自動整形（`--check`） |
 | `tky test` | 単体・スナップショット・PBT・契約合成・ベンチマーク・Mutation テスト・Sanitizer の実行（`--e2e`, `--all`, `--bench`, `-k`/`--filter`, `--timeout-ms`, `--mutate`, `--max-mutants`, `--fail-fast`, `--enable-coverage`, `--gen`, `--no-sync`, `--check-sync`, `--pbt-runs`, `-u`/`--update-snapshots`, `--snapshot-upload`, `--record`, `--save-local`, `--save-remote`, `--prev`, `--compare-mode significant\|strict`, `--strict`, `--sanitize address\|thread`, `--report-md`） |
 | `tky compare` | 保存済みベースラインとのベンチマーク統計比較 |
 | `tky prove` | `*.fsl` 形式モデルと契約の検証（`--no-sync`, `--check-sync`, `--init-fsl`） |
@@ -69,7 +69,7 @@ Tsukuyomi v0.3.0 には **24 個のトップレベル `tky` コマンド**（`tk
 
 ## 単一ファイルスクリプトランナー
 
-- **`tkyx`**: 単一ファイルの `.tkyx` スクリプトをそのまま実行します（shebang: `#!/usr/bin/env tkyx`）。
+- **`tkyx`**: 単一ファイルの `.tkyx` スクリプトをそのまま実行します（shebang: `#!/usr/bin/env tkyx`）。スクリプトパスの前に `--no-cache`、`--build-stats`、`--release`、`--target <native|wasm-jspi>`、`--locked`、`--frozen`、`--offline`、`--no-lock-write`、`--lock`、`--check-lock`、`--update-lock` を指定できます。
 
 ## 次に読むページ
 

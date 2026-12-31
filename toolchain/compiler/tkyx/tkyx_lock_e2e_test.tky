@@ -1,0 +1,456 @@
+-- E2E tests for tkyx inline frontmatter hash pinning, transitive lock blocks, CLI lock flags, safety guards, LocalPkgDir tky.lock, and tky fmt .tkyx.
+
+fn tlRun : String -> Array String -> (Int, String, String) with { Proc }
+fn tlRun prog args =
+  (@proc.capture prog args) |> catch | IoError { message = m } -> (1, "", m)
+
+fn tlCheck : String -> Array String -> String -> String ! [IoError] with { Proc }
+fn tlCheck prog args label =
+  let (rc, out, err) = tlRun prog args
+  if rc != 0 then
+    raise (IoError { message = label ++ " failed (exit " ++ @int.toString rc ++ "): " ++ out ++ " " ++ err })
+  else
+    out
+
+fn tlInitBareRepo : String -> String -> String ! [IoError] with { Fs, Proc }
+fn tlInitBareRepo workDir bareDir =
+  let _ = @fs.mkdirAll workDir
+  let _ = tlCheck "git" ["init", "-q", "-b", "main", workDir] "git init work"
+  let _ = tlCheck "git" ["-C", workDir, "add", "-A"] "git add"
+  let _ = tlCheck "git" ["-C", workDir, "-c", "commit.gpgsign=false", "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init"] "git commit"
+  let rev = @str.trim (tlCheck "git" ["-C", workDir, "rev-parse", "HEAD"] "git rev-parse")
+  let _ = tlCheck "git" ["clone", "-q", "--bare", workDir, bareDir] "git clone bare"
+  rev
+
+fn tlPushUpdate : String -> String -> String -> String ! [IoError] with { Proc }
+fn tlPushUpdate workDir bareDir msg =
+  let _ = tlCheck "git" ["-C", workDir, "add", "-A"] "git add update"
+  let _ = tlCheck "git" ["-C", workDir, "-c", "commit.gpgsign=false", "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", msg] "git commit update"
+  let rev = @str.trim (tlCheck "git" ["-C", workDir, "rev-parse", "HEAD"] "git rev-parse update")
+  let _ = tlCheck "git" ["-C", workDir, "push", "-q", bareDir, "main:main"] "git push update"
+  rev
+
+fn tlBaseArgs : String -> @tkyx.RunnerArgs
+fn tlBaseArgs script =
+  @tkyx.RunnerArgs {
+    noCache = false,
+    buildStats = false,
+    release = false,
+    target = "native",
+    locked = false,
+    frozen = false,
+    offline = false,
+    noLockWrite = false,
+    lockOnly = false,
+    checkLock = false,
+    updateLock = false,
+    spec = script,
+    scriptArgs = []
+  }
+
+fn tlWithFlags : String -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> @tkyx.RunnerArgs
+fn tlWithFlags script locked frozen offline noLockWrite lockOnly checkLock updateLock =
+  @tkyx.RunnerArgs {
+    noCache = false,
+    buildStats = false,
+    release = false,
+    target = "native",
+    locked = locked,
+    frozen = frozen,
+    offline = offline,
+    noLockWrite = noLockWrite,
+    lockOnly = lockOnly,
+    checkLock = checkLock,
+    updateLock = updateLock,
+    spec = script,
+    scriptArgs = []
+  }
+
+fn tlBaseCfg : String -> String -> String -> @tkyx.RunConfig
+fn tlBaseCfg cacheDir pkgCacheDir tkyBin =
+  @tkyx.RunConfig {
+    selfDir = "",
+    cacheRootOverride = cacheDir,
+    pkgCacheRootOverride = pkgCacheDir,
+    tkyBinOverride = tkyBin,
+    nodeBinOverride = "",
+    fetcher = None,
+    allowFileGitForTest = true,
+    captureOutput = true
+  }
+
+fn tlRepoRoot : Unit -> String ! [IoError] with { Proc }
+fn tlRepoRoot () =
+  @str.trim (tlCheck "pwd" ["-P"] "pwd -P")
+
+test "tkyx auto-pins direct git dep inline (+x, 0-line shift), hits cache read-only, and fails closed on corruption" =
+  (
+    let repoRoot = tlRepoRoot ()
+    let tkyBin = repoRoot ++ "/_build/bin/tky"
+    let tmp = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tkyx-pin-e2e-XXXXXX")
+    let cacheDir = tmp ++ "/tkyx-cache"
+    let pkgCacheDir = tmp ++ "/pkg-cache"
+    let scriptDir = tmp ++ "/scripts"
+    let workA = tmp ++ "/repo-a-work"
+    let bareA = tmp ++ "/repo-a.git"
+    let _ = @fs.mkdirAll scriptDir
+    let _ = @fs.mkdirAll (workA ++ "/packages/sub")
+    let _ = @fs.writeFile (workA ++ "/packages/sub/tky.mod") "module \"ext/sub\"\nversion \"0.1.0\"\n"
+    let _ = @fs.writeFile (workA ++ "/packages/sub/tky.pkg") "is_main false\n"
+    let _ = @fs.writeFile (workA ++ "/packages/sub/sub.tky") "pub fn greet : String -> String\npub fn greet s = \"hi-\" ++ s\n"
+    let revA = tlInitBareRepo workA bareA
+    let script = scriptDir ++ "/run.tkyx"
+    let origSrc =
+      "#!/usr/bin/env tkyx\n"
+        ++ "---\n"
+        ++ "deps {\n"
+        ++ "  \"ext/sub\" = { git = \"file://" ++ bareA ++ "\", branch = \"main\", subdir = \"packages/sub\" } -- inline note\n"
+        ++ "}\n"
+        ++ "import {\n"
+        ++ "  \"ext/sub\"\n"
+        ++ "}\n"
+        ++ "---\n"
+        ++ "pub fn main () = @io.println (@sub.greet \"world\")\n"
+    let _ = @fs.writeFile script origSrc
+    let _ = @fs.chmod script 493
+    let cfg = tlBaseCfg cacheDir pkgCacheDir tkyBin
+    -- Run 1: auto-pins rev + hash inline, executes, preserves +x and line count
+    let r1 = @tkyx.runTkyxWithConfig (tlBaseArgs script) cfg
+    let pinnedSrc = @fs.readFile script
+    let st1 = @fs.lstat script
+    let _ = (
+      match r1 with
+        | @tkyx.RunErr m -> raise (IoError { message = "run1 failed: " ++ m })
+        | @tkyx.RunOk rep ->
+          let _ = @test.assertEq rep.exitCode 0
+          @test.assertEq (@str.trim rep.stdout) "hi-world"
+    )
+    let _ = @test.assertEq (@array.len (@str.split pinnedSrc "\n")) (@array.len (@str.split origSrc "\n"))
+    let _ = @test.assertTrue (@int.bitAnd (@array.getOr st1 7 0) 64 != 0)
+    let _ = @test.assertTrue (@str.contains pinnedSrc ("rev = \"" ++ revA ++ "\""))
+    let _ = @test.assertTrue (@str.contains pinnedSrc "subdir = \"packages/sub\"")
+    let _ = @test.assertTrue (@str.contains pinnedSrc "hash = \"sha256-")
+    let _ = @test.assertTrue (@str.contains pinnedSrc "-- inline note")
+    let _ = @test.assertTrue (not (@str.contains pinnedSrc "lock {"))
+    -- Run 2 on read-only script + read-only dir with --locked --offline hits cache with 0 writes
+    let _ = @fs.chmod script 365
+    let _ = @fs.chmod scriptDir 365
+    let r2 = @tkyx.runTkyxWithConfig (tlWithFlags script true false true false false false false) cfg
+    let _ = @fs.chmod scriptDir 493
+    let _ = @fs.chmod script 493
+    let _ = (
+      match r2 with
+        | @tkyx.RunErr m -> raise (IoError { message = "run2 ro failed: " ++ m })
+        | @tkyx.RunOk rep ->
+          let _ = @test.assertEq rep.exitCode 0
+          let _ = @test.assertEq (@str.trim rep.stdout) "hi-world"
+          let _ = @test.assertEq rep.stats.cacheHit true
+          @test.assertEq rep.stats.compileMs 0
+    )
+    -- Hash mismatch in frontmatter fails closed with [TKY-HASH-001]
+    let badSrc =
+      "#!/usr/bin/env tkyx\n"
+        ++ "---\n"
+        ++ "deps {\n"
+        ++ "  \"ext/sub\" = { git = \"file://" ++ bareA ++ "\", rev = \"" ++ revA ++ "\", subdir = \"packages/sub\", hash = \"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\" }\n"
+        ++ "}\n"
+        ++ "import {\n"
+        ++ "  \"ext/sub\"\n"
+        ++ "}\n"
+        ++ "---\n"
+        ++ "pub fn main () = @io.println (@sub.greet \"world\")\n"
+    let badScript = scriptDir ++ "/bad.tkyx"
+    let _ = @fs.writeFile badScript badSrc
+    let badRes = @tkyx.runTkyxWithConfig (tlBaseArgs badScript) cfg
+    let _ = (
+      match badRes with
+        | @tkyx.RunOk _ -> @test.fail "expected hash mismatch error"
+        | @tkyx.RunErr m -> @test.assertTrue (@str.contains m "[TKY-HASH-001]")
+    )
+    -- Tamper cached repo file -> fails closed with [TKY-HASH-001]
+    let modRoot = pkgCacheDir ++ "/modules"
+    let entries = @fs.listDir modRoot
+    let firstMod = @array.getOr entries 0 ""
+    let _ = @fs.writeFile (modRoot ++ "/" ++ firstMod ++ "/packages/sub/sub.tky") "pub fn greet : String -> String\npub fn greet _ = \"tampered\"\n"
+    let corruptRes = @tkyx.runTkyxWithConfig (tlWithFlags script true false true false false false false) cfg
+    let _ = @fs.removeAll tmp
+    match corruptRes with
+      | @tkyx.RunOk _ -> @test.fail "expected corrupted cache error"
+      | @tkyx.RunErr m -> @test.assertTrue (@str.contains m "[TKY-HASH-001]")
+  ) |> catch
+    | IoError { message } -> @test.fail message
+
+test "tkyx manages transitive lock blocks, updates and removes stale block on --update-lock" =
+  (
+    let repoRoot = tlRepoRoot ()
+    let tkyBin = repoRoot ++ "/_build/bin/tky"
+    let tmp = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tkyx-trans-e2e-XXXXXX")
+    let cacheDir = tmp ++ "/tkyx-cache"
+    let pkgCacheDir = tmp ++ "/pkg-cache"
+    let workB = tmp ++ "/repo-b-work"
+    let bareB = tmp ++ "/repo-b.git"
+    let _ = @fs.mkdirAll (workB ++ "/packages/b")
+    let _ = @fs.writeFile (workB ++ "/packages/b/tky.mod") "module \"ext/b\"\nversion \"0.1.0\"\n"
+    let _ = @fs.writeFile (workB ++ "/packages/b/tky.pkg") "is_main false\n"
+    let _ = @fs.writeFile (workB ++ "/packages/b/b.tky") "pub fn num : Unit -> Int\npub fn num () = 42\n"
+    let revB = tlInitBareRepo workB bareB
+    let workA = tmp ++ "/repo-a-work"
+    let bareA = tmp ++ "/repo-a.git"
+    let _ = @fs.mkdirAll workA
+    let _ = @fs.writeFile (workA ++ "/tky.mod") (
+      "module \"ext/a\"\nversion \"0.1.0\"\nrequire {\n"
+        ++ "  \"ext/b\" { git = \"file://" ++ bareB ++ "\", rev = \"" ++ revB ++ "\", subdir = \"packages/b\" }\n"
+        ++ "}\n"
+    )
+    let _ = @fs.writeFile (workA ++ "/tky.pkg") "is_main false\nimport {\n  \"ext/b\"\n}\n"
+    let _ = @fs.writeFile (workA ++ "/a.tky") "pub fn answer : Unit -> Int\npub fn answer () = @b.num ()\n"
+    let revA1 = tlInitBareRepo workA bareA
+    let script = tmp ++ "/app.tkyx"
+    let _ = @fs.writeFile script (
+      "#!/usr/bin/env tkyx\n"
+        ++ "---\n"
+        ++ "deps {\n"
+        ++ "  \"ext/a\" = { git = \"file://" ++ bareA ++ "\", branch = \"main\" }\n"
+        ++ "}\n"
+        ++ "import {\n"
+        ++ "  \"ext/a\"\n"
+        ++ "}\n"
+        ++ "---\n"
+        ++ "pub fn main () = @io.println (@int.toString (@a.answer ()))\n"
+    )
+    let cfg = tlBaseCfg cacheDir pkgCacheDir tkyBin
+    let r1 = @tkyx.runTkyxWithConfig (tlBaseArgs script) cfg
+    let after1 = @fs.readFile script
+    let _ = (
+      match r1 with
+        | @tkyx.RunErr m -> raise (IoError { message = "trans run1 failed: " ++ m })
+        | @tkyx.RunOk rep ->
+          let _ = @test.assertEq rep.exitCode 0
+          @test.assertEq (@str.trim rep.stdout) "42"
+    )
+    let _ = @test.assertTrue (@str.contains after1 ("rev = \"" ++ revA1 ++ "\""))
+    let _ = @test.assertTrue (@str.contains after1 "lock {\n  repos {\n")
+    let _ = @test.assertTrue (@str.contains after1 "\"ext/b\" = { repo = \"")
+    -- Run 2 with --locked --offline hits cache
+    let r2 = @tkyx.runTkyxWithConfig (tlWithFlags script true false true false false false false) cfg
+    let _ = (
+      match r2 with
+        | @tkyx.RunErr m -> raise (IoError { message = "trans run2 failed: " ++ m })
+        | @tkyx.RunOk rep ->
+          let _ = @test.assertEq rep.exitCode 0
+          @test.assertEq rep.stats.cacheHit true
+    )
+    -- Push new commit dropping ext/b, point script at branch = "main", run --update-lock -> lock block removed!
+    let _ = @fs.writeFile (workA ++ "/tky.mod") "module \"ext/a\"\nversion \"0.2.0\"\n"
+    let _ = @fs.writeFile (workA ++ "/tky.pkg") "is_main false\n"
+    let _ = @fs.writeFile (workA ++ "/a.tky") "pub fn answer : Unit -> Int\npub fn answer () = 99\n"
+    let revA2 = tlPushUpdate workA bareA "drop ext/b"
+    let sentinel = tmp ++ "/should-not-run"
+    let updatedRefSrc =
+      "#!/usr/bin/env tkyx\n"
+        ++ "---\n"
+        ++ "deps {\n"
+        ++ "  \"ext/a\" = { git = \"file://" ++ bareA ++ "\", branch = \"main\" }\n"
+        ++ "}\n"
+        ++ "import {\n"
+        ++ "  \"ext/a\"\n"
+        ++ "}\n"
+        ++ "---\n"
+        ++ "pub fn main () =\n"
+        ++ "  let _ = (@fs.writeFile \"" ++ sentinel ++ "\" \"ran\") |> catch | IoError { message = _ } -> ()\n"
+        ++ "  @io.println (@int.toString (@a.answer ()))\n"
+    let _ = @fs.writeFile script updatedRefSrc
+    let _ = (
+      match @tkyx.runTkyxWithConfig (tlWithFlags script false false false false false false true) cfg with
+        | @tkyx.RunErr m -> raise (IoError { message = "update-lock failed: " ++ m })
+        | @tkyx.RunOk rep -> @test.assertEq rep.exitCode 0
+    )
+    let afterUpdate = @fs.readFile script
+    let _ = @test.assertTrue (@str.contains afterUpdate ("rev = \"" ++ revA2 ++ "\""))
+    let _ = @test.assertTrue (not (@str.contains afterUpdate "lock {"))
+    let _ = @test.assertTrue (not (@fs.exists sentinel))
+    let r3 = @tkyx.runTkyxWithConfig (tlWithFlags script true false false false false false false) cfg
+    let _ = @fs.removeAll tmp
+    match r3 with
+      | @tkyx.RunErr m -> @test.fail m
+      | @tkyx.RunOk rep -> @test.assertEq (@str.trim rep.stdout) "99"
+  ) |> catch
+    | IoError { message } -> @test.fail message
+
+test "tkyx safety guards reject symlinks and RO dirs, honor all lock flags, preserve LocalPkgDir tky.lock, and keep local deps untouched" =
+  (
+    let repoRoot = tlRepoRoot ()
+    let tkyBin = repoRoot ++ "/_build/bin/tky"
+    let tkyxBin = repoRoot ++ "/_build/bin/tkyx"
+    let tmp = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tkyx-guards-e2e-XXXXXX")
+    let cacheDir = tmp ++ "/tkyx-cache"
+    let pkgCacheDir = tmp ++ "/pkg-cache"
+    let workG = tmp ++ "/repo-g-work"
+    let bareG = tmp ++ "/repo-g.git"
+    let _ = @fs.mkdirAll workG
+    let _ = @fs.writeFile (workG ++ "/tky.mod") "module \"ext/g\"\nversion \"0.1.0\"\n"
+    let _ = @fs.writeFile (workG ++ "/tky.pkg") "is_main false\n"
+    let _ = @fs.writeFile (workG ++ "/g.tky") "pub fn msg : Unit -> String\npub fn msg () = \"g-ok\"\n"
+    let revG = tlInitBareRepo workG bareG
+    let cfg = tlBaseCfg cacheDir pkgCacheDir tkyBin
+    -- 1. Symlink refusal + --no-lock-write success
+    let sentinel = tmp ++ "/side-effect"
+    let realTarget = tmp ++ "/target.tkyx"
+    let linkPath = tmp ++ "/link.tkyx"
+    let unlockedSrc =
+      "#!/usr/bin/env tkyx\n"
+        ++ "---\n"
+        ++ "deps {\n"
+        ++ "  \"ext/g\" = { git = \"file://" ++ bareG ++ "\", branch = \"main\" }\n"
+        ++ "}\n"
+        ++ "import {\n"
+        ++ "  \"ext/g\"\n"
+        ++ "}\n"
+        ++ "---\n"
+        ++ "pub fn main () =\n"
+        ++ "  let _ = (@fs.writeFile \"" ++ sentinel ++ "\" \"ran\") |> catch | IoError { message = _ } -> ()\n"
+        ++ "  @io.println (@g.msg ())\n"
+    let _ = @fs.writeFile realTarget unlockedSrc
+    let _ = tlCheck "ln" ["-s", realTarget, linkPath] "ln -s script"
+    let symErr =
+      match @tkyx.runTkyxWithConfig (tlBaseArgs linkPath) cfg with
+        | @tkyx.RunOk _ -> ""
+        | @tkyx.RunErr m -> m
+    let _ = @test.assertTrue (@str.contains symErr "[TKY-LOCK-003]")
+    let _ = @test.assertEq (@array.getOr (@fs.lstat linkPath) 1 0) 3
+    let _ = (
+      match @tkyx.runTkyxWithConfig (tlWithFlags linkPath false false false true false false false) cfg with
+        | @tkyx.RunErr m -> raise (IoError { message = "symlink --no-lock-write failed: " ++ m })
+        | @tkyx.RunOk rep -> @test.assertEq (@str.trim rep.stdout) "g-ok"
+    )
+    let _ = @test.assertEq (@fs.readFile realTarget) unlockedSrc
+    let _ = (@fs.removeAll sentinel) |> catch | IoError { message = _ } -> ()
+    -- 2. Read-only directory refusal + --no-lock-write success
+    let roDir = tmp ++ "/ro-dir"
+    let roScript = roDir ++ "/ro.tkyx"
+    let _ = @fs.mkdirAll roDir
+    let _ = @fs.writeFile roScript unlockedSrc
+    let _ = @fs.chmod roDir 365
+    let roErr =
+      match @tkyx.runTkyxWithConfig (tlBaseArgs roScript) cfg with
+        | @tkyx.RunOk _ -> ""
+        | @tkyx.RunErr m -> m
+    let _ = @test.assertTrue (@str.contains roErr "[TKY-LOCK-003]")
+    let _ = @test.assertEq (@fs.readFile roScript) unlockedSrc
+    let roNoWrite = @tkyx.runTkyxWithConfig (tlWithFlags roScript false false false true false false false) cfg
+    let _ = @fs.chmod roDir 493
+    let _ = (
+      match roNoWrite with
+        | @tkyx.RunErr m -> raise (IoError { message = "ro --no-lock-write failed: " ++ m })
+        | @tkyx.RunOk rep -> @test.assertEq (@str.trim rep.stdout) "g-ok"
+    )
+    -- 3. --locked, --frozen, --check-lock reject unlocked; --lock pins WITHOUT executing; --check-lock passes after
+    let _ = (@fs.removeAll sentinel) |> catch | IoError { message = _ } -> ()
+    let _ = (
+      match @tkyx.runTkyxWithConfig (tlWithFlags realTarget true false false false false false false) cfg with
+        | @tkyx.RunOk _ -> @test.fail "expected --locked failure"
+        | @tkyx.RunErr m -> @test.assertTrue (@str.contains m "[TKY-LOCK-002]")
+    )
+    let _ = (
+      match @tkyx.runTkyxWithConfig (tlWithFlags realTarget false true false false false false false) cfg with
+        | @tkyx.RunOk _ -> @test.fail "expected --frozen failure"
+        | @tkyx.RunErr m -> @test.assertTrue (@str.contains m "[TKY-LOCK-002]")
+    )
+    let _ = (
+      match @tkyx.runTkyxWithConfig (tlWithFlags realTarget false false false false false true false) cfg with
+        | @tkyx.RunOk _ -> @test.fail "expected --check-lock failure"
+        | @tkyx.RunErr m -> @test.assertTrue (@str.contains m "[TKY-LOCK-002]")
+    )
+    let _ = @test.assertEq (@fs.readFile realTarget) unlockedSrc
+    let _ = (
+      match @tkyx.runTkyxWithConfig (tlWithFlags realTarget false false false false true false false) cfg with
+        | @tkyx.RunErr m -> raise (IoError { message = "--lock failed: " ++ m })
+        | @tkyx.RunOk rep -> @test.assertEq rep.exitCode 0
+    )
+    let _ = @test.assertTrue (not (@fs.exists sentinel))
+    let _ = @test.assertTrue (@str.contains (@fs.readFile realTarget) ("rev = \"" ++ revG ++ "\""))
+    let _ = (
+      match @tkyx.runTkyxWithConfig (tlWithFlags realTarget false false false false false true false) cfg with
+        | @tkyx.RunErr m -> raise (IoError { message = "--check-lock after --lock failed: " ++ m })
+        | @tkyx.RunOk rep -> @test.assertEq rep.exitCode 0
+    )
+    let _ = @test.assertTrue (not (@fs.exists sentinel))
+    -- 4. Offline miss on empty pkg cache fails closed
+    let emptyPkgCache = tmp ++ "/empty-pkg-cache"
+    let _ = @fs.mkdirAll emptyPkgCache
+    let offlineErr =
+      match @tkyx.runTkyxWithConfig (tlWithFlags realTarget true false true false false false false) (tlBaseCfg cacheDir emptyPkgCache tkyBin) with
+        | @tkyx.RunOk _ -> ""
+        | @tkyx.RunErr m -> m
+    let _ = @test.assertTrue (@str.contains offlineErr "[TKY-SYNC-001]")
+    -- 5. LocalPkgDir preserves tky.lock during materialization
+    let pkgDir = tmp ++ "/local-pkg"
+    let _ = @fs.mkdirAll pkgDir
+    let _ = @fs.writeFile (pkgDir ++ "/tky.mod") (
+      "module \"demo/localpkg\"\nversion \"0.1.0\"\nrequire {\n"
+        ++ "  \"ext/g\" { git = \"file://" ++ bareG ++ "\", rev = \"" ++ revG ++ "\" }\n"
+        ++ "}\n"
+    )
+    let _ = @fs.writeFile (pkgDir ++ "/tky.pkg") "is_main true\nimport {\n  \"ext/g\"\n}\n"
+    let _ = @fs.writeFile (pkgDir ++ "/main.tky") "pub fn main () = @io.println (\"pkg-\" ++ @g.msg ())\n"
+    let _ = tlCheck "env" ["TKY_CACHE_DIR=" ++ pkgCacheDir, tkyBin, "pkg", "sync", "--lock-only", pkgDir] "pkg sync localpkg"
+    let _ = (
+      match @tkyx.runTkyxWithConfig (tlBaseArgs pkgDir) cfg with
+        | @tkyx.RunErr m -> raise (IoError { message = "LocalPkgDir tky.lock failed: " ++ m })
+        | @tkyx.RunOk rep -> @test.assertEq (@str.trim rep.stdout) "pkg-g-ok"
+    )
+    -- 6. Zero mutation on local-path scripts
+    let locDir = tmp ++ "/loc-script"
+    let _ = @fs.mkdirAll (locDir ++ "/helper")
+    let _ = @fs.writeFile (locDir ++ "/helper/tky.pkg") "is_main false\n"
+    let _ = @fs.writeFile (locDir ++ "/helper/helper.tky") "pub fn v : Unit -> String\npub fn v () = \"loc\"\n"
+    let locScript = locDir ++ "/run.tkyx"
+    let locSrc =
+      "#!/usr/bin/env tkyx\n---\ndeps {\n  \"my/helper\" = { path = \"./helper\" }\n}\nimport {\n  \"my/helper\"\n}\n---\npub fn main () = @io.println (@helper.v ())\n"
+    let _ = @fs.writeFile locScript locSrc
+    let _ = (
+      match @tkyx.runTkyxWithConfig (tlBaseArgs locScript) cfg with
+        | @tkyx.RunErr m -> raise (IoError { message = "local script failed: " ++ m })
+        | @tkyx.RunOk rep -> @test.assertEq (@str.trim rep.stdout) "loc"
+    )
+    let _ = (
+      match @tkyx.runTkyxWithConfig (tlWithFlags locScript false false false false true false false) cfg with
+        | @tkyx.RunErr m -> raise (IoError { message = "local --lock failed: " ++ m })
+        | @tkyx.RunOk _ -> ()
+    )
+    let _ = @test.assertEq (@fs.readFile locScript) locSrc
+    -- 7. Live cmd/tkyx exit-code propagation & env flags (TKY_LOCKED, TKYX_LOCKED, TKY_OFFLINE)
+    let exitScript = tmp ++ "/exit7.tkyx"
+    let _ = @fs.writeFile exitScript "#!/usr/bin/env tkyx\npub fn main () = @sys.exit 7\n"
+    let (exitRc, _, _) = tlRun "env" ["TKY_BIN=" ++ tkyBin, "TKYX_CACHE_DIR=" ++ cacheDir, tkyxBin, exitScript]
+    let _ = @test.assertEq exitRc 7
+    let unlockedHttps = tmp ++ "/unlocked_https.tkyx"
+    let _ = @fs.writeFile unlockedHttps "#!/usr/bin/env tkyx\n---\ndeps {\n  \"ext/h\" = { git = \"https://example.com/h.git\", branch = \"main\" }\n}\nimport {\n  \"ext/h\"\n}\n---\npub fn main () = ()\n"
+    let (envLockedRc, _, envLockedErr) = tlRun "env" ["TKY_BIN=" ++ tkyBin, "TKYX_CACHE_DIR=" ++ cacheDir, "TKY_LOCKED=1", tkyxBin, unlockedHttps]
+    let _ = @test.assertTrue (envLockedRc != 0)
+    let _ = @test.assertTrue (@str.contains envLockedErr "[TKY-LOCK-002]")
+    let (envXLockedRc, _, envXLockedErr) = tlRun "env" ["TKY_BIN=" ++ tkyBin, "TKYX_CACHE_DIR=" ++ cacheDir, "TKYX_LOCKED=1", tkyxBin, unlockedHttps]
+    let _ = @test.assertTrue (envXLockedRc != 0)
+    let _ = @test.assertTrue (@str.contains envXLockedErr "[TKY-LOCK-002]")
+    let (envOffRc, _, envOffErr) = tlRun "env" ["TKY_BIN=" ++ tkyBin, "TKYX_CACHE_DIR=" ++ cacheDir, "TKY_CACHE_DIR=" ++ emptyPkgCache, "TKY_OFFLINE=1", tkyxBin, "--no-lock-write", unlockedHttps]
+    let _ = @test.assertTrue (envOffRc != 0)
+    let _ = @test.assertTrue (@str.contains envOffErr "[TKY-SYNC-001]")
+    let (fileUrlRc, _, fileUrlErr) = tlRun "env" ["TKY_BIN=" ++ tkyBin, "TKYX_CACHE_DIR=" ++ cacheDir, tkyxBin, realTarget]
+    let _ = @test.assertTrue (fileUrlRc != 0)
+    let _ = @test.assertTrue (@str.contains fileUrlErr "https://")
+    -- 8. tky fmt supports .tkyx files preserving shebang, frontmatter, and +x
+    let fmtScript = tmp ++ "/messy.tkyx"
+    let _ = @fs.writeFile fmtScript "#!/usr/bin/env tkyx\n---\ndeps {\n  \"my/helper\"   \"./helper\"\n}\n---\npub fn main ()=  @io.println  \"hi\"\n"
+    let _ = @fs.chmod fmtScript 493
+    let (chkBefore, _, _) = tlRun tkyBin ["fmt", "--check", fmtScript]
+    let _ = @test.assertTrue (chkBefore != 0)
+    let _ = tlCheck tkyBin ["fmt", fmtScript] "tky fmt .tkyx"
+    let fmtAfter = @fs.readFile fmtScript
+    let _ = @test.assertTrue (@str.contains fmtAfter "\"my/helper\"   \"./helper\"\n")
+    let _ = @test.assertTrue (@str.contains fmtAfter "pub fn main () = @io.println \"hi\"\n")
+    let _ = @test.assertTrue (@int.bitAnd (@array.getOr (@fs.lstat fmtScript) 7 0) 64 != 0)
+    let _ = tlCheck tkyBin ["fmt", "--check", fmtScript] "tky fmt --check .tkyx"
+    let _ = @fs.removeAll tmp
+    ()
+  ) |> catch
+    | IoError { message } -> @test.fail message

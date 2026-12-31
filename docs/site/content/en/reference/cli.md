@@ -37,7 +37,7 @@ Tsukuyomi v0.3.0 exposes **24 top-level `tky` commands** (inspectable programmat
 | `tky build` | Compile Native/Wasm artifacts (`--target`, `--triple`, `--release`, `--no-lto`, `--no-cache`, `--emit-header`, `--emit-js`, `--emit-wit`, `--emit-go`, `--emit-shared`, `--emit-llvm`, `--llvm-ir-format ll\|bc`, `--emit-bindings`, `--emit-link-args`, `--out-dir`, `--sanitize address\|thread`, `--build-stats`, `--timings`, `-o`) |
 | `tky run` | Build and run (`--target`, `--invoke`, `--release`, `--no-lto`, `--sanitize`, `--timings`, `-- <args>`) |
 | `tky check` | Unified fmt, typecheck, effect/proof check, lint, and plugins (`--fix`, `--target`, `--no-fmt`, `--no-lint`, `--no-plugins`, `--timings`) |
-| `tky fmt` | Format `.tky` source files (`--check`) |
+| `tky fmt` | Format `.tky` and `.tkyx` source files (`--check`) |
 | `tky test` | Unit, snapshot, PBT, constraint synthesis, benchmark, mutation, sanitizer runner (`--e2e`, `--all`, `--bench`, `-k`/`--filter`, `--timeout-ms`, `--mutate`, `--max-mutants`, `--fail-fast`, `--enable-coverage`, `--gen`, `--no-sync`, `--check-sync`, `--pbt-runs`, `-u`/`--update-snapshots`, `--snapshot-upload`, `--record`, `--save-local`, `--save-remote`, `--prev`, `--compare-mode significant\|strict`, `--strict`, `--sanitize address\|thread`, `--report-md`) |
 | `tky compare` | Statistical benchmark comparison against saved baselines |
 | `tky prove` | Verify `*.fsl` formal models and contracts (`--no-sync`, `--check-sync`, `--init-fsl`) |
@@ -69,7 +69,7 @@ Tsukuyomi v0.3.0 exposes **24 top-level `tky` commands** (inspectable programmat
 
 ## Standalone Script Runner
 
-- **`tkyx`**: executes single-file `.tkyx` scripts directly (`#!/usr/bin/env tkyx`).
+- **`tkyx`**: executes single-file `.tkyx` scripts directly (`#!/usr/bin/env tkyx`). Supports `--no-cache`, `--build-stats`, `--release`, `--target <native|wasm-jspi>`, `--locked`, `--frozen`, `--offline`, `--no-lock-write`, `--lock`, `--check-lock`, and `--update-lock` before the target script path.
 
 ## Next Steps
 

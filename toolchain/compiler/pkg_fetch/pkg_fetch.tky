@@ -1,0 +1,493 @@
+-- Shared pure-.tky Nix NAR SHA-256 SRI hasher, Git repo fetcher, and transitive tky.mod resolver.
+
+pub(all) record FetchedRepo {
+  git : String,
+  rev : String,
+  hash : String,
+  dir : String
+}
+
+pub(all) record ResolveRequiresResult {
+  repos : Map String @pkg.LockRepo,
+  modules : Map String @pkg.LockModule,
+  moduleDirs : Map String String
+}
+
+pub fn joinPath : String -> String -> String
+pub fn joinPath base child =
+  if @str.len base == 0 || base == "." then child
+  else if @str.len child == 0 || child == "." then base
+  else if @str.startsWith child "/" then child
+  else if @str.endsWith base "/" then base ++ child
+  else base ++ "/" ++ child
+
+pub fn sortStringsAsc : Array String -> Array String
+pub fn sortStringsAsc xs =
+  @array.sortBy (\a b -> if a < b then -1 else if a > b then 1 else 0) xs
+
+fn isLowerHexByte : Int -> Bool
+fn isLowerHexByte b =
+  (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+
+fn isBase64Byte : Int -> Bool
+fn isBase64Byte b =
+  (b >= 65 && b <= 90)
+    || (b >= 97 && b <= 122)
+    || (b >= 48 && b <= 57)
+    || b == 43
+    || b == 47
+    || b == 61
+
+fn allBytes : String -> Int -> (Int -> Bool) -> Bool
+fn allBytes s i pred =
+  if i >= @str.len s then true
+  else if pred (@str.byteAtOr s i (-1)) then allBytes s (i + 1) pred
+  else false
+
+pub fn isHex40 : String -> Bool
+pub fn isHex40 s =
+  @str.len s == 40 && allBytes s 0 isLowerHexByte
+
+pub fn isValidSriHash : String -> Bool
+pub fn isValidSriHash s =
+  let prefix = "sha256-"
+  if not (@str.startsWith s prefix) then false
+  else
+    let rest = @str.sliceClamped s (@str.len prefix) (@str.len s)
+    @str.len rest > 0 && allBytes rest 0 isBase64Byte
+
+-- ---- Base64 & Nix NAR (nix-archive-1) SHA-256 SRI ----
+
+fn pfB64Char : Int -> Int
+fn pfB64Char idx =
+  if idx < 26 then 65 + idx
+  else if idx < 52 then 97 + (idx - 26)
+  else if idx < 62 then 48 + (idx - 52)
+  else if idx == 62 then 43
+  else 47
+
+fn pfB64Loop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn pfB64Loop raw i n buf =
+  if i >= n then ()
+  else
+    let b0 = @int.bitAnd (@str.byteAtOr raw i 0) 255
+    let has1 = i + 1 < n
+    let has2 = i + 2 < n
+    let b1 = if has1 then @int.bitAnd (@str.byteAtOr raw (i + 1) 0) 255 else 0
+    let b2 = if has2 then @int.bitAnd (@str.byteAtOr raw (i + 2) 0) 255 else 0
+    let _ = @mutableBuffer.pushByte buf (pfB64Char (b0 / 4))
+    let _ = @mutableBuffer.pushByte buf (pfB64Char (((b0 % 4) * 16) + (b1 / 16)))
+    let _ =
+      if has1 then
+        @mutableBuffer.pushByte buf (pfB64Char (((b1 % 16) * 4) + (b2 / 64)))
+      else
+        @mutableBuffer.pushByte buf 61
+    let _ =
+      if has2 then
+        @mutableBuffer.pushByte buf (pfB64Char (b2 % 64))
+      else
+        @mutableBuffer.pushByte buf 61
+    pfB64Loop raw (i + 3) n buf
+
+fn pfBase64EncodeRaw : String -> String
+fn pfBase64EncodeRaw raw =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = pfB64Loop raw 0 (@str.len raw) buf
+    @mutableBuffer.toString buf)
+
+fn narPushU64Le : MutableBuffer -> Int -> Int -> Unit with { Mut }
+fn narPushU64Le buf v k =
+  if k >= 8 then ()
+  else
+    let _ = @mutableBuffer.pushByte buf (v % 256)
+    narPushU64Le buf (v / 256) (k + 1)
+
+fn narPushZeros : MutableBuffer -> Int -> Unit with { Mut }
+fn narPushZeros buf count =
+  if count <= 0 then ()
+  else
+    let _ = @mutableBuffer.pushByte buf 0
+    narPushZeros buf (count - 1)
+
+fn narPushStr : MutableBuffer -> String -> Unit with { Mut }
+fn narPushStr buf s =
+  let n = @str.len s
+  let _ = narPushU64Le buf n 0
+  let _ = @mutableBuffer.pushStr buf s
+  let rem = n % 8
+  if rem == 0 then () else narPushZeros buf (8 - rem)
+
+fn narFilterGit : Array String -> Int -> MutableArray String -> Array String with { Mut }
+fn narFilterGit xs i out =
+  if i < 0 || i >= @array.len xs then sortStringsAsc (@mutableArray.toArray out)
+  else
+    let name = @array.at xs i
+    let _ = if name == ".git" then () else @mutableArray.push out name
+    narFilterGit xs (i + 1) out
+
+fn narDumpEntries : String -> Array String -> Int -> MutableBuffer -> Result Unit String with { Fs, Mut }
+fn narDumpEntries dir names i buf =
+  if i < 0 || i >= @array.len names then Ok ()
+  else
+    let name = @array.at names i
+    let full = joinPath dir name
+    let _ = narPushStr buf "entry"
+    let _ = narPushStr buf "("
+    let _ = narPushStr buf "name"
+    let _ = narPushStr buf name
+    let _ = narPushStr buf "node"
+    match narDumpNode full buf with
+      | Err msg -> Err msg
+      | Ok _ ->
+        let _ = narPushStr buf ")"
+        narDumpEntries dir names (i + 1) buf
+
+fn narDumpNode : String -> MutableBuffer -> Result Unit String with { Fs, Mut }
+fn narDumpNode path buf =
+  let st = @fs.lstat path
+  if @array.len st < 8 || @array.at st 0 == 0 then
+    Err ("cannot lstat path for NAR hash: " ++ path)
+  else
+    let kind = @array.at st 1
+    let mode = @array.at st 7
+    let _ = narPushStr buf "("
+    if kind == 1 then
+      let readRes = (Ok (@fs.readFile path)) |> catch | IoError { message } -> Err ("cannot read file for NAR hash '" ++ path ++ "': " ++ message)
+      match readRes with
+        | Err msg -> Err msg
+        | Ok bytes ->
+          let _ = narPushStr buf "type"
+          let _ = narPushStr buf "regular"
+          let _ =
+            if @int.bitAnd mode 64 != 0 then
+              let _ = narPushStr buf "executable"
+              narPushStr buf ""
+            else ()
+          let _ = narPushStr buf "contents"
+          let _ = narPushStr buf bytes
+          let _ = narPushStr buf ")"
+          Ok ()
+    else if kind == 3 then
+      let linkRes = (Ok (@fs.readlink path)) |> catch | IoError { message } -> Err ("cannot read symlink for NAR hash '" ++ path ++ "': " ++ message)
+      match linkRes with
+        | Err msg -> Err msg
+        | Ok target ->
+          let _ = narPushStr buf "type"
+          let _ = narPushStr buf "symlink"
+          let _ = narPushStr buf "target"
+          let _ = narPushStr buf target
+          let _ = narPushStr buf ")"
+          Ok ()
+    else if kind == 2 then
+      let listRes = (Ok (@fs.listDir path)) |> catch | IoError { message } -> Err ("cannot list directory for NAR hash '" ++ path ++ "': " ++ message)
+      match listRes with
+        | Err msg -> Err msg
+        | Ok rawEntries ->
+          let _ = narPushStr buf "type"
+          let _ = narPushStr buf "directory"
+          let names = narFilterGit rawEntries 0 (@mutableArray.new ())
+          match narDumpEntries path names 0 buf with
+            | Err msg -> Err msg
+            | Ok _ ->
+              let _ = narPushStr buf ")"
+              Ok ()
+    else
+      Err ("unsupported filesystem entry type in NAR hash: " ++ path)
+
+pub fn computeNarSha256Sri : String -> Result String String with { Fs }
+pub fn computeNarSha256Sri path =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = narPushStr buf "nix-archive-1"
+    match narDumpNode path buf with
+      | Err msg -> Err msg
+      | Ok _ ->
+        let rawDigest = @crypto_backend.dispatchRaw 1 (@mutableBuffer.toString buf) "" "" 0
+        if @str.len rawDigest != 32 then Err "sha256 backend returned invalid digest length"
+        else Ok ("sha256-" ++ pfBase64EncodeRaw rawDigest))
+
+pub fn verifyCachedRepoHash : String -> String -> Result Unit String with { Fs }
+pub fn verifyCachedRepoHash dir expectedHash =
+  if @str.len dir == 0 || not (@fs.exists dir) || not (@fs.isDir dir) then
+    Err ("[TKY-HASH-001] cached repository directory is missing: '" ++ dir ++ "'")
+  else
+    match computeNarSha256Sri dir with
+      | Err msg -> Err ("[TKY-HASH-001] " ++ msg)
+      | Ok actual ->
+        if actual != expectedHash then
+          Err ("[TKY-HASH-001] integrity check failed for cached repository '" ++ dir ++ "': expected " ++ expectedHash ++ ", got " ++ actual)
+        else
+          Ok ()
+
+-- ---- Repo Keying & Git Cache Fetching ----
+
+pub fn canonicalRepoKey : String -> String
+pub fn canonicalRepoKey gitUrl =
+  let trimmed = @str.trim gitUrl
+  let noScheme =
+    if @str.startsWith trimmed "https://" then @str.sliceClamped trimmed 8 (@str.len trimmed)
+    else if @str.startsWith trimmed "http://" then @str.sliceClamped trimmed 7 (@str.len trimmed)
+    else if @str.startsWith trimmed "git://" then @str.sliceClamped trimmed 6 (@str.len trimmed)
+    else if @str.startsWith trimmed "file://" then @str.sliceClamped trimmed 7 (@str.len trimmed)
+    else trimmed
+  let noGit = if @str.endsWith noScheme ".git" then @str.sliceClamped noScheme 0 (@str.len noScheme - 4) else noScheme
+  @pkg.sanitizeIdent noGit
+
+pub fn findCachedRepoByUrlRev : Option @pkg.Lockfile -> String -> String -> String
+pub fn findCachedRepoByUrlRev lockOpt gitUrl rev =
+  match lockOpt with
+    | None -> ""
+    | Some lf ->
+      let keys = @map.keys lf.repos
+      @array.fold (\acc k ->
+        if @str.len acc > 0 then acc
+        else
+          match @map.getOpt lf.repos k with
+            | Some lr -> if lr.git == gitUrl && lr.rev == rev then lr.hash else ""
+            | None -> "") "" keys
+
+pub fn fetchGitRepoToCache : String -> String -> String -> String -> String -> Bool -> Bool -> Result FetchedRepo String ! [IoError] with { Fs, Proc }
+pub fn fetchGitRepoToCache cacheRoot gitUrl rev repoKey expectedHash offline forceRefresh =
+  let modCacheBase = joinPath cacheRoot "modules"
+  let _ = (@fs.mkdirAll modCacheBase) |> catch | IoError { message = _ } -> ()
+  let knownDir =
+    if (not forceRefresh) && @str.len expectedHash > 0 then
+      joinPath modCacheBase (@pkg.repoHashDirName expectedHash)
+    else
+      ""
+  if @str.len knownDir > 0 && @fs.exists knownDir && @fs.isDir knownDir then
+    match verifyCachedRepoHash knownDir expectedHash with
+      | Err msg -> Err msg
+      | Ok _ ->
+        Ok (FetchedRepo { git = gitUrl, rev = rev, hash = expectedHash, dir = knownDir })
+  else if offline then
+    Err ("[TKY-SYNC-001] missing cached git repository `" ++ gitUrl ++ "` @ " ++ rev ++ " with --offline")
+  else
+    let tmpDir = @fs.mkdtemp (modCacheBase ++ "/tmp-sync-XXXXXX")
+    let (rc1, _, err1) = @proc.capture "git" ["-C", tmpDir, "init", "-q"]
+    let (rc2, _, err2) =
+      if rc1 == 0 then @proc.capture "git" ["-C", tmpDir, "fetch", "-q", "--depth", "1", gitUrl, rev]
+      else (rc1, "", err1)
+    let (rc3, _, err3) =
+      if rc2 == 0 then @proc.capture "git" ["-C", tmpDir, "checkout", "-q", "--detach", "FETCH_HEAD"]
+      else (rc2, "", err2)
+    if rc3 != 0 then
+      let _ = (@fs.removeAll tmpDir) |> catch | IoError { message = _ } -> ()
+      Err ("[TKY-SYNC-001] git fetch failed for `" ++ gitUrl ++ "` @ " ++ rev ++ " (" ++ repoKey ++ "): " ++ @str.trim err3)
+    else
+      let (rc4, revOut, err4) = @proc.capture "git" ["-C", tmpDir, "rev-parse", "HEAD"]
+      if rc4 != 0 then
+        let _ = (@fs.removeAll tmpDir) |> catch | IoError { message = _ } -> ()
+        Err ("[TKY-SYNC-001] git rev-parse HEAD failed for `" ++ gitUrl ++ "` @ " ++ rev ++ ": " ++ @str.trim err4)
+      else
+        let resolvedRev = @str.trim revOut
+        match computeNarSha256Sri tmpDir with
+          | Err msg ->
+            let _ = (@fs.removeAll tmpDir) |> catch | IoError { message = _ } -> ()
+            Err msg
+          | Ok sri ->
+            if (not forceRefresh) && @str.len expectedHash > 0 && sri != expectedHash then
+              let _ = (@fs.removeAll tmpDir) |> catch | IoError { message = _ } -> ()
+              Err ("[TKY-HASH-001] hash mismatch for `" ++ gitUrl ++ "` @ " ++ rev ++ ": expected " ++ expectedHash ++ ", got " ++ sri)
+            else
+              let dstDir = joinPath modCacheBase (@pkg.repoHashDirName sri)
+              if @fs.exists dstDir then
+                let _ = (@fs.removeAll tmpDir) |> catch | IoError { message = _ } -> ()
+                match verifyCachedRepoHash dstDir sri with
+                  | Err msg -> Err msg
+                  | Ok _ ->
+                    Ok (FetchedRepo { git = gitUrl, rev = resolvedRev, hash = sri, dir = dstDir })
+              else
+                let _ = (@fs.removeAll (tmpDir ++ "/.git")) |> catch | IoError { message = _ } -> ()
+                let (rmRc, _, rmErr) = @proc.capture "mv" [tmpDir, dstDir]
+                if rmRc != 0 then
+                  let _ = (@fs.removeAll tmpDir) |> catch | IoError { message = _ } -> ()
+                  if @fs.exists dstDir && @fs.isDir dstDir then
+                    match verifyCachedRepoHash dstDir sri with
+                      | Err msg -> Err msg
+                      | Ok _ ->
+                        Ok (FetchedRepo { git = gitUrl, rev = resolvedRev, hash = sri, dir = dstDir })
+                  else
+                    Err ("[TKY-SYNC-001] failed to move fetched repository into cache `" ++ dstDir ++ "`: " ++ @str.trim rmErr)
+                else
+                  Ok (FetchedRepo { git = gitUrl, rev = resolvedRev, hash = sri, dir = dstDir })
+
+-- ---- Transitive `tky.mod` Resolver ----
+
+fn seedReposMap : MutableMap String @pkg.LockRepo -> Map String @pkg.LockRepo -> Unit with { Mut }
+fn seedReposMap dst src =
+  let _ = @array.fold (\_ k ->
+    match @map.getOpt src k with
+      | Some v -> @mutableMap.set dst k v
+      | None -> ()) () (@map.keys src)
+  ()
+
+fn seedStrMap : MutableMap String String -> Map String String -> Unit with { Mut }
+fn seedStrMap dst src =
+  let _ = @array.fold (\_ k ->
+    match @map.getOpt src k with
+      | Some v -> @mutableMap.set dst k v
+      | None -> ()) () (@map.keys src)
+  ()
+
+fn seedModsMap : MutableMap String @pkg.LockModule -> Map String @pkg.LockModule -> Unit with { Mut }
+fn seedModsMap dst src =
+  let _ = @array.fold (\_ k ->
+    match @map.getOpt src k with
+      | Some v -> @mutableMap.set dst k v
+      | None -> ()) () (@map.keys src)
+  ()
+
+fn seedIntMap : MutableMap String Int -> Map String Int -> Unit with { Mut }
+fn seedIntMap dst src =
+  let _ = @array.fold (\_ k ->
+    match @map.getOpt src k with
+      | Some v -> @mutableMap.set dst k v
+      | None -> ()) () (@map.keys src)
+  ()
+
+fn checkRepoRevConflict : String -> String -> String -> String -> Result Unit String
+fn checkRepoRevConflict url prevReq prevResolved nextReq =
+  if @str.len prevReq == 0 then Ok ()
+  else if prevReq == nextReq || (@str.len prevResolved > 0 && prevResolved == nextReq) then Ok ()
+  else
+    Err ("[TKY-LOCK-001] conflicting rev for repository `" ++ url ++ "`: " ++ prevReq ++ " vs " ++ nextReq)
+
+fn resolveOneReqLoop :
+  String -> String -> String -> String -> Bool -> Bool ->
+  (String -> String -> Bool) -> Option @pkg.Lockfile -> Array @pkg.RequireSpec -> Int ->
+  MutableMap String @pkg.LockRepo -> MutableMap String String -> MutableMap String @pkg.LockModule ->
+  MutableMap String String -> MutableMap String Int -> Result Unit String ! [IoError] with { Fs, Proc, Mut }
+fn resolveOneReqLoop baseDir enclosingRepoRoot enclosingRepoKey cacheRoot offline forceRefresh urlValidator prevLock reqs i reposByKey revByUrl modsOut modDirs visited =
+  if i < 0 || i >= @array.len reqs then Ok ()
+  else
+    let req = @array.at reqs i
+    if @mutableMap.has visited req.moduleName then
+      resolveOneReqLoop baseDir enclosingRepoRoot enclosingRepoKey cacheRoot offline forceRefresh urlValidator prevLock reqs (i + 1) reposByKey revByUrl modsOut modDirs visited
+    else
+      let _ = @mutableMap.set visited req.moduleName 1
+      let stepRes =
+        if @str.len req.localPath > 0 then
+          let resolvedDir = @pkg.resolveRelativePathNorm baseDir req.localPath
+          if @str.len enclosingRepoRoot > 0 then
+            let rootNorm = @pkg.normDirPath enclosingRepoRoot
+            let resNorm = @pkg.normDirPath resolvedDir
+            if resNorm == rootNorm then
+              let _ = @mutableMap.set modsOut req.moduleName (@pkg.LockModule { repo = enclosingRepoKey, subdir = "", path = "" })
+              let _ = @mutableMap.set modDirs req.moduleName resNorm
+              Ok (resNorm, enclosingRepoRoot, enclosingRepoKey)
+            else if @str.startsWith resNorm (rootNorm ++ "/") then
+              let relSub = @str.sliceClamped resNorm (@str.len rootNorm + 1) (@str.len resNorm)
+              let _ = @mutableMap.set modsOut req.moduleName (@pkg.LockModule { repo = enclosingRepoKey, subdir = relSub, path = "" })
+              let _ = @mutableMap.set modDirs req.moduleName resNorm
+              Ok (resNorm, enclosingRepoRoot, enclosingRepoKey)
+            else
+              Err ("[TKY-LOCK-001] remote module '" ++ req.moduleName ++ "' local path '" ++ req.localPath ++ "' escapes enclosing repository '" ++ enclosingRepoKey ++ "'")
+          else
+            let _ = @mutableMap.set modsOut req.moduleName (@pkg.LockModule { repo = "", subdir = "", path = req.localPath })
+            let _ = @mutableMap.set modDirs req.moduleName resolvedDir
+            Ok (resolvedDir, "", "")
+        else
+          let url = req.gitUrl
+          if not (urlValidator url req.rev) then
+            Err ("[TKY-SYNC-001] disallowed git repository URL or revision for module '" ++ req.moduleName ++ "': " ++ url ++ " @ " ++ req.rev)
+          else
+            let repoKey = canonicalRepoKey url
+            let existingRepoOpt = @mutableMap.getOpt reposByKey repoKey
+            let prevResolved =
+              match existingRepoOpt with
+                | Some lr -> lr.rev
+                | None -> ""
+            let prevUrlMismatch =
+              match existingRepoOpt with
+                | Some lr -> lr.git != url
+                | None -> false
+            if prevUrlMismatch then
+              Err ("[TKY-LOCK-001] repository key collision for '" ++ repoKey ++ "'")
+            else
+              match checkRepoRevConflict url (@mutableMap.getOr revByUrl url "") prevResolved req.rev with
+                | Err msg -> Err msg
+                | Ok _ ->
+                  let fetchRes =
+                    match existingRepoOpt with
+                      | Some lr ->
+                        let repoDir = joinPath (joinPath cacheRoot "modules") (@pkg.repoHashDirName lr.hash)
+                        match verifyCachedRepoHash repoDir lr.hash with
+                          | Err msg -> Err msg
+                          | Ok _ ->
+                            Ok (FetchedRepo { git = lr.git, rev = lr.rev, hash = lr.hash, dir = repoDir })
+                      | None ->
+                        let expectedHash =
+                          if forceRefresh then ""
+                          else findCachedRepoByUrlRev prevLock url req.rev
+                        fetchGitRepoToCache cacheRoot url req.rev repoKey expectedHash offline forceRefresh
+                  match fetchRes with
+                    | Err msg -> Err msg
+                    | Ok fetched ->
+                      let _ = @mutableMap.set revByUrl url fetched.rev
+                      let _ = @mutableMap.set reposByKey repoKey (@pkg.LockRepo { git = fetched.git, rev = fetched.rev, hash = fetched.hash })
+                      let _ = @mutableMap.set modsOut req.moduleName (@pkg.LockModule { repo = repoKey, subdir = req.subdir, path = "" })
+                      let modDir = if @str.len req.subdir > 0 then joinPath fetched.dir req.subdir else fetched.dir
+                      let _ = @mutableMap.set modDirs req.moduleName modDir
+                      Ok (modDir, fetched.dir, repoKey)
+      match stepRes with
+        | Err msg -> Err msg
+        | Ok triple ->
+          let (subDir, nextRepoRoot, nextRepoKey) = triple
+          let subModPath = joinPath subDir "tky.mod"
+          let subRes =
+            if @fs.exists subModPath && not (@fs.isDir subModPath) then
+              let subReadRes = (Ok (@fs.readFile subModPath)) |> catch | IoError { message } -> Err ("cannot read " ++ subModPath ++ ": " ++ message)
+              match subReadRes with
+                | Err msg -> Err msg
+                | Ok subSrc ->
+                  match @pkg.parseModManifest subModPath subSrc with
+                    | Ok sm ->
+                      if @array.len sm.reqSpecs > 0 then
+                        resolveOneReqLoop subDir nextRepoRoot nextRepoKey cacheRoot offline forceRefresh urlValidator prevLock sm.reqSpecs 0 reposByKey revByUrl modsOut modDirs visited
+                      else Ok ()
+                    | Err msg -> Err msg
+            else Ok ()
+          match subRes with
+            | Err msg -> Err msg
+            | Ok _ ->
+              resolveOneReqLoop baseDir enclosingRepoRoot enclosingRepoKey cacheRoot offline forceRefresh urlValidator prevLock reqs (i + 1) reposByKey revByUrl modsOut modDirs visited
+
+pub fn resolveRequiresInRepo :
+  String -> String -> String -> String -> Bool -> Bool -> (String -> String -> Bool) -> Option @pkg.Lockfile -> Array @pkg.RequireSpec ->
+  Map String @pkg.LockRepo -> Map String String -> Map String @pkg.LockModule -> Map String String -> Map String Int ->
+  Result ResolveRequiresResult String ! [IoError] with { Fs, Proc }
+pub fn resolveRequiresInRepo baseDir enclosingRepoRoot enclosingRepoKey cacheRoot offline forceRefresh urlValidator prevLock reqs seedRepos seedRevByUrl seedMods seedModDirs seedVisited =
+  @mut.withLocalMut (\() ->
+    let reposByKey = @mutableMap.new ()
+    let revByUrl = @mutableMap.new ()
+    let modsOut = @mutableMap.new ()
+    let modDirs = @mutableMap.new ()
+    let visited = @mutableMap.new ()
+    let _ = seedReposMap reposByKey seedRepos
+    let _ = seedStrMap revByUrl seedRevByUrl
+    let _ = seedModsMap modsOut seedMods
+    let _ = seedStrMap modDirs seedModDirs
+    let _ = seedIntMap visited seedVisited
+    match resolveOneReqLoop baseDir enclosingRepoRoot enclosingRepoKey cacheRoot offline forceRefresh urlValidator prevLock reqs 0 reposByKey revByUrl modsOut modDirs visited with
+      | Err msg -> Err msg
+      | Ok _ ->
+        Ok (ResolveRequiresResult {
+          repos = @mutableMap.toMap reposByKey,
+          modules = @mutableMap.toMap modsOut,
+          moduleDirs = @mutableMap.toMap modDirs
+        }))
+
+pub fn resolveRequiresWithSeed :
+  String -> String -> Bool -> Bool -> (String -> String -> Bool) -> Option @pkg.Lockfile -> Array @pkg.RequireSpec ->
+  Map String @pkg.LockRepo -> Map String String -> Map String @pkg.LockModule -> Map String String -> Map String Int ->
+  Result ResolveRequiresResult String ! [IoError] with { Fs, Proc }
+pub fn resolveRequiresWithSeed baseDir cacheRoot offline forceRefresh urlValidator prevLock reqs seedRepos seedRevByUrl seedMods seedModDirs seedVisited =
+  resolveRequiresInRepo baseDir "" "" cacheRoot offline forceRefresh urlValidator prevLock reqs seedRepos seedRevByUrl seedMods seedModDirs seedVisited
+
+pub fn resolveRequires :
+  String -> String -> Bool -> Bool -> Option @pkg.Lockfile -> Array @pkg.RequireSpec ->
+  Result ResolveRequiresResult String ! [IoError] with { Fs, Proc }
+pub fn resolveRequires baseDir cacheRoot offline forceRefresh prevLock reqs =
+  resolveRequiresWithSeed baseDir cacheRoot offline forceRefresh (\_ _ -> true) prevLock reqs (@map.empty ()) (@map.empty ()) (@map.empty ()) (@map.empty ()) (@map.empty ())

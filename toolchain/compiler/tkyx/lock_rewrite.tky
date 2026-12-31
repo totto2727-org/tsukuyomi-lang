@@ -1,0 +1,436 @@
+-- Deterministic byte-span rewriter for inline `.tkyx` frontmatter dependency hashes and transitive `lock { ... }` blocks.
+
+pub(all) record PinnedDirectDep {
+  name : String,
+  isGit : Bool,
+  git : String,
+  rev : String,
+  subdir : String,
+  version : String,
+  hash : String
+}
+
+record SpanTok {
+  kind : FmTokKind,
+  startByte : Int,
+  endByte : Int
+}
+
+record ByteEdit {
+  startByte : Int,
+  endByte : Int,
+  replacement : String
+}
+
+fn lrPushJsonEscaped : MutableBuffer -> String -> Int -> Int -> Unit with { Mut }
+fn lrPushJsonEscaped buf s i n =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr s i (-1)
+    let _ =
+      if b == 34 then @mutableBuffer.pushStr buf "\\\""
+      else if b == 92 then @mutableBuffer.pushStr buf "\\\\"
+      else if b == 10 then @mutableBuffer.pushStr buf "\\n"
+      else if b == 13 then @mutableBuffer.pushStr buf "\\r"
+      else if b == 9 then @mutableBuffer.pushStr buf "\\t"
+      else @mutableBuffer.pushByte buf b
+    lrPushJsonEscaped buf s (i + 1) n
+
+fn lrPushQuoted : MutableBuffer -> String -> Unit with { Mut }
+fn lrPushQuoted buf s =
+  let _ = @mutableBuffer.pushByte buf 34
+  let _ = lrPushJsonEscaped buf s 0 (@str.len s)
+  @mutableBuffer.pushByte buf 34
+
+pub fn renderDirectDepValue : PinnedDirectDep -> String
+pub fn renderDirectDepValue pin =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    if pin.isGit then
+      let _ = @mutableBuffer.pushStr buf "= { git = "
+      let _ = lrPushQuoted buf pin.git
+      let _ = @mutableBuffer.pushStr buf ", rev = "
+      let _ = lrPushQuoted buf pin.rev
+      let _ =
+        if @str.len pin.subdir > 0 then
+          let _ = @mutableBuffer.pushStr buf ", subdir = "
+          lrPushQuoted buf pin.subdir
+        else ()
+      let _ = @mutableBuffer.pushStr buf ", hash = "
+      let _ = lrPushQuoted buf pin.hash
+      let _ = @mutableBuffer.pushStr buf " }"
+      @mutableBuffer.toString buf
+    else
+      let _ = @mutableBuffer.pushStr buf "= { version = "
+      let _ = lrPushQuoted buf pin.version
+      let _ = @mutableBuffer.pushStr buf ", hash = "
+      let _ = lrPushQuoted buf pin.hash
+      let _ = @mutableBuffer.pushStr buf " }"
+      @mutableBuffer.toString buf)
+
+fn lrRenderLockWithEol : InlineLock -> String -> String
+fn lrRenderLockWithEol lk eol =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf ("lock {" ++ eol)
+    let repoKeys = @pkg_fetch.sortStringsAsc (@map.keys lk.repos)
+    let _ =
+      if @array.len repoKeys > 0 then
+        let _ = @mutableBuffer.pushStr buf ("  repos {" ++ eol)
+        let _ =
+          @array.fold (\_ k ->
+            match @map.getOpt lk.repos k with
+              | None -> ()
+              | Some lr ->
+                let _ = @mutableBuffer.pushStr buf "    "
+                let _ = lrPushQuoted buf k
+                let _ = @mutableBuffer.pushStr buf " = { git = "
+                let _ = lrPushQuoted buf lr.git
+                let _ = @mutableBuffer.pushStr buf ", rev = "
+                let _ = lrPushQuoted buf lr.rev
+                let _ = @mutableBuffer.pushStr buf ", hash = "
+                let _ = lrPushQuoted buf lr.hash
+                let _ = @mutableBuffer.pushStr buf (" }" ++ eol)
+                ()) () repoKeys
+        @mutableBuffer.pushStr buf ("  }" ++ eol)
+      else ()
+    let modKeys = @pkg_fetch.sortStringsAsc (@map.keys lk.modules)
+    let _ =
+      if @array.len modKeys > 0 then
+        let _ = @mutableBuffer.pushStr buf ("  modules {" ++ eol)
+        let _ =
+          @array.fold (\_ k ->
+            match @map.getOpt lk.modules k with
+              | None -> ()
+              | Some lm ->
+                let _ = @mutableBuffer.pushStr buf "    "
+                let _ = lrPushQuoted buf k
+                let _ = @mutableBuffer.pushStr buf " = { repo = "
+                let _ = lrPushQuoted buf lm.repo
+                let _ =
+                  if @str.len lm.subdir > 0 then
+                    let _ = @mutableBuffer.pushStr buf ", subdir = "
+                    lrPushQuoted buf lm.subdir
+                  else ()
+                let _ = @mutableBuffer.pushStr buf (" }" ++ eol)
+                ()) () modKeys
+        @mutableBuffer.pushStr buf ("  }" ++ eol)
+      else ()
+    let _ = @mutableBuffer.pushStr buf ("}" ++ eol)
+    @mutableBuffer.toString buf)
+
+pub fn renderInlineLockBlock : InlineLock -> String
+pub fn renderInlineLockBlock lk =
+  lrRenderLockWithEol lk "\n"
+
+-- ---- Frontmatter Byte-Offset Scanner ----
+
+fn lrFindLineEnd : String -> Int -> Int -> Int
+fn lrFindLineEnd s i n =
+  if i >= n then n
+  else if @str.byteAtOr s i (-1) == 10 then i + 1
+  else lrFindLineEnd s (i + 1) n
+
+fn lrLineStartBefore : String -> Int -> Int -> Int
+fn lrLineStartBefore s pos minPos =
+  if pos <= minPos then minPos
+  else if @str.byteAtOr s (pos - 1) (-1) == 10 then pos
+  else lrLineStartBefore s (pos - 1) minPos
+
+fn lrTrimmedLineEq : String -> Int -> Int -> String -> Bool
+fn lrTrimmedLineEq s start endIdx expected =
+  @str.trim (@str.sliceClamped s start endIdx) == expected
+
+fn lrFindClosingFenceByte : String -> Int -> Int -> Int
+fn lrFindClosingFenceByte s pos n =
+  if pos >= n then -1
+  else
+    let lineEnd = lrFindLineEnd s pos n
+    if lrTrimmedLineEq s pos lineEnd "---" then pos
+    else lrFindClosingFenceByte s lineEnd n
+
+fn lrSkipToLineEnd : String -> Int -> Int -> Int
+fn lrSkipToLineEnd s i n =
+  if i >= n then n
+  else if @str.byteAtOr s i (-1) == 10 then i
+  else lrSkipToLineEnd s (i + 1) n
+
+fn lrScanStrLit : String -> Int -> Int -> MutableBuffer -> (Bool, String, Int) with { Mut }
+fn lrScanStrLit s i n buf =
+  if i >= n then (false, "", n)
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 34 then (true, @mutableBuffer.toString buf, i + 1)
+    else if b == 92 && i + 1 < n then
+      let nb = @str.byteAtOr s (i + 1) (-1)
+      let outB =
+        if nb == 110 then 10
+        else if nb == 116 then 9
+        else if nb == 114 then 13
+        else nb
+      let _ = @mutableBuffer.pushByte buf outB
+      lrScanStrLit s (i + 2) n buf
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      lrScanStrLit s (i + 1) n buf
+
+fn lrScanWordEnd : String -> Int -> Int -> Int
+fn lrScanWordEnd s i n =
+  if i >= n then i
+  else
+    let b = @str.byteAtOr s i (-1)
+    if fmIsWs b || b == 10 || fmIsDelim b then i
+    else if b == 45 && i + 1 < n && @str.byteAtOr s (i + 1) (-1) == 45 then i
+    else lrScanWordEnd s (i + 1) n
+
+fn lrLexSpan : String -> Int -> Int -> MutableArray SpanTok -> Result (Array SpanTok) String with { Mut }
+fn lrLexSpan s i n out =
+  if i >= n then Ok (@mutableArray.toArray out)
+  else
+    let b = @str.byteAtOr s i (-1)
+    if fmIsWs b || b == 10 then
+      lrLexSpan s (i + 1) n out
+    else if b == 45 && i + 1 < n && @str.byteAtOr s (i + 1) (-1) == 45 then
+      lrLexSpan s (lrSkipToLineEnd s (i + 2) n) n out
+    else if b == 123 then
+      let _ = @mutableArray.push out (SpanTok { kind = FmLBrace, startByte = i, endByte = i + 1 })
+      lrLexSpan s (i + 1) n out
+    else if b == 125 then
+      let _ = @mutableArray.push out (SpanTok { kind = FmRBrace, startByte = i, endByte = i + 1 })
+      lrLexSpan s (i + 1) n out
+    else if b == 91 then
+      let _ = @mutableArray.push out (SpanTok { kind = FmLBracket, startByte = i, endByte = i + 1 })
+      lrLexSpan s (i + 1) n out
+    else if b == 93 then
+      let _ = @mutableArray.push out (SpanTok { kind = FmRBracket, startByte = i, endByte = i + 1 })
+      lrLexSpan s (i + 1) n out
+    else if b == 61 then
+      let _ = @mutableArray.push out (SpanTok { kind = FmEq, startByte = i, endByte = i + 1 })
+      lrLexSpan s (i + 1) n out
+    else if b == 44 then
+      let _ = @mutableArray.push out (SpanTok { kind = FmComma, startByte = i, endByte = i + 1 })
+      lrLexSpan s (i + 1) n out
+    else if b == 64 then
+      let endI = fmScanIdentEnd s (i + 1) n
+      let alias = @str.sliceClamped s (i + 1) endI
+      let _ = @mutableArray.push out (SpanTok { kind = FmAt alias, startByte = i, endByte = endI })
+      lrLexSpan s endI n out
+    else if b == 34 then
+      let buf = @mutableBuffer.new ()
+      let (ok, strVal, nextI) = lrScanStrLit s (i + 1) n buf
+      if not ok then Err "unclosed string literal in frontmatter"
+      else
+        let _ = @mutableArray.push out (SpanTok { kind = FmStr strVal, startByte = i, endByte = nextI })
+        lrLexSpan s nextI n out
+    else
+      let endI = lrScanWordEnd s i n
+      let word = @str.sliceClamped s i endI
+      let _ = @mutableArray.push out (SpanTok { kind = FmWord word, startByte = i, endByte = endI })
+      lrLexSpan s endI n out
+
+fn lrSkipBalanced : Array SpanTok -> Int -> Int -> Int -> FmTokKind -> FmTokKind -> Result Int String
+fn lrSkipBalanced toks i n depth openK closeK =
+  if i < 0 || i >= n || i >= @array.len toks then Err "unclosed block in frontmatter"
+  else
+    let k = (@array.at toks i).kind
+    let isOpen =
+      match (k, openK) with
+        | (FmLBrace, FmLBrace) -> true
+        | (FmLBracket, FmLBracket) -> true
+        | _ -> false
+    let isClose =
+      match (k, closeK) with
+        | (FmRBrace, FmRBrace) -> true
+        | (FmRBracket, FmRBracket) -> true
+        | _ -> false
+    if isOpen then lrSkipBalanced toks (i + 1) n (depth + 1) openK closeK
+    else if isClose then
+      let nextD = depth - 1
+      if nextD <= 0 then Ok (i + 1)
+      else lrSkipBalanced toks (i + 1) n nextD openK closeK
+    else
+      lrSkipBalanced toks (i + 1) n depth openK closeK
+
+fn lrCollectDepEdits :
+  Array SpanTok -> Int -> Int -> Map String PinnedDirectDep -> MutableArray ByteEdit -> Result Int String with { Mut }
+fn lrCollectDepEdits toks i n pinned edits =
+  if i < 0 || i >= n || i >= @array.len toks then Err "unclosed 'deps { ... }' block in frontmatter"
+  else
+    let tok = @array.at toks i
+    match tok.kind with
+      | FmRBrace -> Ok (i + 1)
+      | FmComma -> lrCollectDepEdits toks (i + 1) n pinned edits
+      | FmStr depName ->
+        if i + 1 < 0 || i + 1 >= n || i + 1 >= @array.len toks then Err ("expected dependency value after '" ++ depName ++ "'")
+        else
+          let nextTok = @array.at toks (i + 1)
+          match nextTok.kind with
+            | FmStr _ ->
+              -- Concise local path dependency: never rewrite.
+              lrCollectDepEdits toks (i + 2) n pinned edits
+            | FmEq ->
+              if i + 2 < 0 || i + 2 >= n || i + 2 >= @array.len toks then Err ("expected value after '=' for dependency '" ++ depName ++ "'")
+              else
+                let rhsTok = @array.at toks (i + 2)
+                match rhsTok.kind with
+                  | FmStr _ ->
+                    let _ =
+                      match @map.getOpt pinned depName with
+                        | Some pin ->
+                          @mutableArray.push edits (ByteEdit {
+                            startByte = nextTok.startByte,
+                            endByte = rhsTok.endByte,
+                            replacement = renderDirectDepValue pin
+                          })
+                        | None -> ()
+                    lrCollectDepEdits toks (i + 3) n pinned edits
+                  | FmLBrace ->
+                    match lrSkipBalanced toks (i + 3) n 1 FmLBrace FmRBrace with
+                      | Err msg -> Err msg
+                      | Ok afterIdx ->
+                        if afterIdx - 1 < 0 || afterIdx - 1 >= @array.len toks then Err "unclosed dependency table in frontmatter"
+                        else
+                          let closeTok = @array.at toks (afterIdx - 1)
+                          let _ =
+                            match @map.getOpt pinned depName with
+                              | Some pin ->
+                                @mutableArray.push edits (ByteEdit {
+                                  startByte = nextTok.startByte,
+                                  endByte = closeTok.endByte,
+                                  replacement = renderDirectDepValue pin
+                                })
+                              | None -> ()
+                          lrCollectDepEdits toks afterIdx n pinned edits
+                  | _ -> Err ("unexpected token in deps value for '" ++ depName ++ "'")
+            | _ -> Err ("unexpected token after dependency name '" ++ depName ++ "'")
+      | _ -> Err "unexpected token inside 'deps' block"
+
+fn lrCollectTopEdits :
+  String -> Int -> Int -> Array SpanTok -> Int -> Int ->
+  Map String PinnedDirectDep -> Option InlineLock -> String ->
+  Bool -> MutableArray ByteEdit -> Result Bool String with { Mut }
+fn lrCollectTopEdits src fmStart fmEnd toks i n pinned desiredLock eol sawLock edits =
+  if i < 0 || i >= n || i >= @array.len toks then Ok sawLock
+  else
+    let tok = @array.at toks i
+    match tok.kind with
+      | FmWord w ->
+        if w == "deps" then
+          if i + 1 < 0 || i + 1 >= n || i + 1 >= @array.len toks then Err "expected '{' after 'deps'"
+          else
+            match (@array.at toks (i + 1)).kind with
+              | FmLBrace ->
+                match lrCollectDepEdits toks (i + 2) n pinned edits with
+                  | Err msg -> Err msg
+                  | Ok nextIdx -> lrCollectTopEdits src fmStart fmEnd toks nextIdx n pinned desiredLock eol sawLock edits
+              | _ -> Err "expected '{' after 'deps'"
+        else if w == "lock" then
+          if i + 1 < 0 || i + 1 >= n || i + 1 >= @array.len toks then Err "expected '{' after 'lock'"
+          else
+            match (@array.at toks (i + 1)).kind with
+              | FmLBrace ->
+                match lrSkipBalanced toks (i + 2) n 1 FmLBrace FmRBrace with
+                  | Err msg -> Err msg
+                  | Ok nextIdx ->
+                    if nextIdx - 1 < 0 || nextIdx - 1 >= @array.len toks then Err "unclosed 'lock { ... }' block in frontmatter"
+                    else
+                      let closeTok = @array.at toks (nextIdx - 1)
+                      let blockStart = lrLineStartBefore src tok.startByte fmStart
+                      let lineEnd = lrFindLineEnd src closeTok.endByte fmEnd
+                      let repl =
+                        match desiredLock with
+                          | None -> ""
+                          | Some lk -> lrRenderLockWithEol lk eol
+                      let _ = @mutableArray.push edits (ByteEdit {
+                        startByte = blockStart,
+                        endByte = lineEnd,
+                        replacement = repl
+                      })
+                      lrCollectTopEdits src fmStart fmEnd toks nextIdx n pinned desiredLock eol true edits
+              | _ -> Err "expected '{' after 'lock'"
+        else if w == "import" || w == "link" then
+          if i + 1 < 0 || i + 1 >= n || i + 1 >= @array.len toks then Err ("expected '{' after '" ++ w ++ "'")
+          else
+            match (@array.at toks (i + 1)).kind with
+              | FmLBrace ->
+                match lrSkipBalanced toks (i + 2) n 1 FmLBrace FmRBrace with
+                  | Err msg -> Err msg
+                  | Ok nextIdx -> lrCollectTopEdits src fmStart fmEnd toks nextIdx n pinned desiredLock eol sawLock edits
+              | _ -> Err ("expected '{' after '" ++ w ++ "'")
+        else if w == "c_sources" || w == "native_libs" || w == "static_libs" || w == "rust_libs" then
+          let k =
+            if i + 1 >= 0 && i + 1 < n && i + 1 < @array.len toks then
+              match (@array.at toks (i + 1)).kind with
+                | FmEq -> i + 2
+                | _ -> i + 1
+            else i + 1
+          if k < 0 || k >= n || k >= @array.len toks then Err ("expected '[' after '" ++ w ++ "'")
+          else
+            match (@array.at toks k).kind with
+              | FmLBracket ->
+                match lrSkipBalanced toks (k + 1) n 1 FmLBracket FmRBracket with
+                  | Err msg -> Err msg
+                  | Ok nextIdx -> lrCollectTopEdits src fmStart fmEnd toks nextIdx n pinned desiredLock eol sawLock edits
+              | _ -> Err ("expected '[' after '" ++ w ++ "'")
+        else if w == "is_main" then
+          lrCollectTopEdits src fmStart fmEnd toks (i + 2) n pinned desiredLock eol sawLock edits
+        else
+          Err ("unexpected frontmatter directive '" ++ w ++ "'")
+      | _ -> Err "unexpected token in frontmatter"
+
+fn lrCompareEdits : ByteEdit -> ByteEdit -> Int
+fn lrCompareEdits a b =
+  if a.startByte == b.startByte then a.endByte - b.endByte
+  else a.startByte - b.startByte
+
+fn lrApplyEdits : String -> Array ByteEdit -> Int -> Int -> MutableBuffer -> Result String String with { Mut }
+fn lrApplyEdits src edits i cursor buf =
+  if i < 0 || i >= @array.len edits then
+    let _ = @mutableBuffer.pushStr buf (@str.sliceClamped src cursor (@str.len src))
+    Ok (@mutableBuffer.toString buf)
+  else
+    let e = @array.at edits i
+    if e.startByte < cursor then Err "overlapping frontmatter lock edits"
+    else
+      let _ = @mutableBuffer.pushStr buf (@str.sliceClamped src cursor e.startByte)
+      let _ = @mutableBuffer.pushStr buf e.replacement
+      lrApplyEdits src edits (i + 1) e.endByte buf
+
+pub fn rewriteFrontmatterLocks : String -> Map String PinnedDirectDep -> Option InlineLock -> Result String String
+pub fn rewriteFrontmatterLocks rawSrc pinnedDirect desiredLock =
+  let n = @str.len rawSrc
+  let hasShebang = @str.startsWith rawSrc "#!"
+  let afterShebang = if hasShebang then lrFindLineEnd rawSrc 0 n else 0
+  if afterShebang >= n then Ok rawSrc
+  else
+    let openLineEnd = lrFindLineEnd rawSrc afterShebang n
+    if not (lrTrimmedLineEq rawSrc afterShebang openLineEnd "---") then
+      Ok rawSrc
+    else
+      let closeLineStart = lrFindClosingFenceByte rawSrc openLineEnd n
+      if closeLineStart < 0 then
+        Err "unclosed '---' frontmatter block"
+      else
+        let eol = if @str.contains (@str.sliceClamped rawSrc 0 closeLineStart) "\r\n" then "\r\n" else "\n"
+        @mut.withLocalMut (\() ->
+          match lrLexSpan rawSrc openLineEnd closeLineStart (@mutableArray.new ()) with
+            | Err msg -> Err msg
+            | Ok toks ->
+              let edits : MutableArray ByteEdit = @mutableArray.new ()
+              match lrCollectTopEdits rawSrc openLineEnd closeLineStart toks 0 (@array.len toks) pinnedDirect desiredLock eol false edits with
+                | Err msg -> Err msg
+                | Ok sawLock ->
+                  let _ =
+                    if not sawLock then
+                      match desiredLock with
+                        | Some lk ->
+                          @mutableArray.push edits (ByteEdit {
+                            startByte = closeLineStart,
+                            endByte = closeLineStart,
+                            replacement = lrRenderLockWithEol lk eol
+                          })
+                        | None -> ()
+                    else ()
+                  let sorted = @arrays.stableSortBy lrCompareEdits (@mutableArray.toArray edits)
+                  if @array.len sorted == 0 then Ok rawSrc
+                  else lrApplyEdits rawSrc sorted 0 0 (@mutableBuffer.withCapacity (n + 128)))

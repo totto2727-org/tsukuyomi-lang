@@ -17,8 +17,8 @@ pub(all) type ClassifyResult =
   | ClassifyErr ResolveError
 
 pub(all) type FetchRequest =
-  | FetchRegistry String String String
-  | FetchGit String String
+  | FetchRegistry String String String String
+  | FetchGit String String String String
 
 pub(all) type FetchResult =
   | FetchOk String
@@ -48,6 +48,38 @@ pub(all) record MaterializedDep {
 pub(all) type ResolveDepsResult =
   | ResolveDepsOk (Array MaterializedDep)
   | ResolveDepsErr ResolveError
+
+pub(all) record RemoteResolveConfig {
+  pkgCacheRoot : String,
+  tkyxCacheRoot : String,
+  fetcher : Option PackageFetcher,
+  allowFileGit : Bool,
+  offline : Bool,
+  forceUpdate : Bool,
+  requireLocked : Bool
+}
+
+pub(all) record ResolvedRemoteState {
+  pinnedDirect : Map String PinnedDirectDep,
+  desiredInlineLock : Option InlineLock,
+  fullLockfile : @pkg.Lockfile,
+  moduleDirs : Map String String,
+  directRequires : Array @pkg.RequireSpec,
+  mockModulePaths : Map String String,
+  depFingerprints : Array (String, String),
+  hasRemote : Bool
+}
+
+pub(all) type ResolveRemoteResult =
+  | ResolveRemoteOk ResolvedRemoteState
+  | ResolveRemoteErr ResolveError
+
+record PendingTransitive {
+  baseDir : String,
+  enclosingRepoRoot : String,
+  enclosingRepoKey : String,
+  reqSpecs : Array @pkg.RequireSpec
+}
 
 -- ---- Path Helpers ----
 
@@ -145,8 +177,8 @@ pub fn defaultNoRemoteFetcher () =
     fetch = \req _destDir ->
       let desc =
         match req with
-          | FetchRegistry org pkg ver -> org ++ "/" ++ pkg ++ "@" ++ ver
-          | FetchGit url rev -> url ++ "#" ++ rev
+          | FetchRegistry org pkg ver _ -> org ++ "/" ++ pkg ++ "@" ++ ver
+          | FetchGit url rev _ _ -> url ++ "#" ++ rev
       FetchErr ("no remote PackageFetcher is configured for '" ++ desc ++ "'")
   }
 
@@ -222,7 +254,7 @@ pub fn classifyTarget rawSpec =
       kind = "empty_target",
       target = rawSpec,
       message = "missing target script, package directory, or org/pkg spec",
-      hint = "usage: tkyx [--no-cache] [--build-stats] [--release] [--target <native|wasm-jspi>] <target> [-- args...]"
+      hint = "usage: tkyx [--no-cache] [--build-stats] [--release] [--target <native|wasm-jspi>] [--locked] [--frozen] [--offline] [--no-lock-write] [--lock|--check-lock|--update-lock] <target> [-- args...]"
     })
   else if @str.endsWith spec ".tkyx" then
     ClassifyOk (ScriptFile spec)
@@ -325,7 +357,7 @@ pub fn resolveTarget rawSpec cacheRoot optFetcher =
               else
                 let key = sha256Hex ("remote|" ++ org ++ "|" ++ pkg ++ "|" ++ ver)
                 let destDir = tcJoinPathAll [cacheRoot, "remote", key]
-                trFetchInto fetcher (FetchRegistry org pkg ver) destDir label
+                trFetchInto fetcher (FetchRegistry org pkg ver "") destDir label
 
 fn trSplitDepName : String -> (String, String)
 fn trSplitDepName depName =
@@ -370,6 +402,12 @@ fn trCheckNoSymlinkChain base parts i =
       if @array.getOr st 0 0 != 1 || @array.getOr st 1 0 != 2 then false
       else trCheckNoSymlinkChain next parts (i + 1)
 
+fn trVerifyAndFingerprintDepDir : String -> String -> Result String String with { Fs, Proc }
+fn trVerifyAndFingerprintDepDir depName dir =
+  (Ok (fingerprintDirFiles dir))
+    |> catch
+      | IoError { message } -> Err ("dependency '" ++ depName ++ "' rejected: " ++ message)
+
 fn trResolveOneDep :
   String -> DepSpec -> Int -> String -> Option PackageFetcher ->
   (Bool, MaterializedDep, ResolveError) ! [IoError] with { Fs, Proc }
@@ -411,7 +449,7 @@ fn trResolveOneDep scriptDir dep idx cacheRoot optFetcher =
               virtualPkgPath = virtualPkgPath,
               fingerprint = fp
             }, emptyErr)
-      | DepRegistry ver ->
+      | DepRegistry ver hash ->
         if not (trIsSafeSpecSeg ver && trSafeSegments dep.name) then
           (false, emptyDep, ResolveError { kind = "invalid_dependency", target = dep.name, message = "invalid remote dependency", hint = "check URL and version" })
         else
@@ -429,7 +467,7 @@ fn trResolveOneDep scriptDir dep idx cacheRoot optFetcher =
               let destDir = tcJoinPathAll [cacheRoot, "deps", key]
               let _ = @fs.mkdirAll destDir
               let f = fetcher.fetch
-              match f (FetchRegistry org pkgName ver) destDir with
+              match f (FetchRegistry org pkgName ver hash) destDir with
                 | FetchOk localDir ->
                   if @fs.exists localDir && @fs.isDir localDir then
                     let fp = fingerprintDirFiles localDir
@@ -454,7 +492,7 @@ fn trResolveOneDep scriptDir dep idx cacheRoot optFetcher =
                     message = "line " ++ @int.toString dep.line ++ ": failed to fetch registry dependency '" ++ dep.name ++ "'@" ++ ver ++ ": " ++ msg,
                     hint = "check dependency name/version or configure a remote PackageFetcher"
                   })
-      | DepGit url rev ->
+      | DepGit url rev subdir hash ->
         if not (trSafeGit url rev) then
           (false, emptyDep, ResolveError { kind = "invalid_dependency", target = dep.name, message = "invalid remote dependency", hint = "check URL and version" })
         else
@@ -471,13 +509,14 @@ fn trResolveOneDep scriptDir dep idx cacheRoot optFetcher =
               let destDir = tcJoinPathAll [cacheRoot, "deps", key]
               let _ = @fs.mkdirAll destDir
               let f = fetcher.fetch
-              match f (FetchGit url rev) destDir with
+              match f (FetchGit url rev subdir hash) destDir with
                 | FetchOk localDir ->
-                  if @fs.exists localDir && @fs.isDir localDir then
-                    let fp = fingerprintDirFiles localDir
+                  let modDir = if @str.len subdir > 0 then @pkg_fetch.joinPath localDir subdir else localDir
+                  if @fs.exists modDir && @fs.isDir modDir then
+                    let fp = fingerprintDirFiles modDir
                     (true, MaterializedDep {
                       name = dep.name,
-                      localDir = localDir,
+                      localDir = modDir,
                       virtualRelDir = virtualRelDir,
                       virtualPkgPath = virtualPkgPath,
                       fingerprint = fp
@@ -486,7 +525,7 @@ fn trResolveOneDep scriptDir dep idx cacheRoot optFetcher =
                     (false, emptyDep, ResolveError {
                       kind = "fetcher_missing_dir",
                       target = dep.name,
-                      message = "line " ++ @int.toString dep.line ++ ": fetcher returned missing dir '" ++ localDir ++ "' for git dependency '" ++ dep.name ++ "'",
+                      message = "line " ++ @int.toString dep.line ++ ": fetcher returned missing dir '" ++ modDir ++ "' for git dependency '" ++ dep.name ++ "'",
                       hint = "ensure PackageFetcher writes package files before returning FetchOk"
                     })
                 | FetchErr msg ->
@@ -516,6 +555,32 @@ pub fn resolveScriptDeps scriptPath deps cacheRoot _unusedTag optFetcher =
   let scriptDir = dirName scriptPath
   @mut.withLocalMut (\() -> trResolveDepsLoop scriptDir deps 0 (@array.len deps) cacheRoot optFetcher (@mutableArray.new ()))
 
+fn trResolveLocalOnlyLoop :
+  String -> Array DepSpec -> Int -> Int -> Int -> MutableArray MaterializedDep ->
+  ResolveDepsResult ! [IoError] with { Fs, Proc, Mut }
+fn trResolveLocalOnlyLoop scriptDir deps i localIdx n out =
+  if i < 0 || i >= n || i >= @array.len deps then
+    ResolveDepsOk (@mutableArray.toArray out)
+  else
+    let dep = @array.at deps i
+    match dep.source with
+      | DepLocalPath _ ->
+        let (ok, matDep, diag) = trResolveOneDep scriptDir dep localIdx "" None
+        if not ok then
+          ResolveDepsErr diag
+        else
+          let _ = @mutableArray.push out matDep
+          trResolveLocalOnlyLoop scriptDir deps (i + 1) (localIdx + 1) n out
+      | _ ->
+        trResolveLocalOnlyLoop scriptDir deps (i + 1) localIdx n out
+
+pub fn resolveLocalDeps : String -> Array DepSpec -> ResolveDepsResult ! [IoError] with { Fs, Proc }
+pub fn resolveLocalDeps scriptPath deps =
+  let scriptDir = dirName scriptPath
+  @mut.withLocalMut (\() -> trResolveLocalOnlyLoop scriptDir deps 0 0 (@array.len deps) (@mutableArray.new ()))
+
+-- ---- Remote Git & Transitive Dependency Resolution ----
+
 fn trSafeSegments : String -> Bool
 fn trSafeSegments s =
   let parts = @str.split s "/"
@@ -529,3 +594,393 @@ fn trSafeParts parts i =
 fn trSafeGit : String -> String -> Bool
 fn trSafeGit url rev =
   @str.startsWith url "https://" && trSafeSegments (@str.sliceClamped url 8 (@str.len url)) && trSafeSegments rev
+
+fn trSafeGitWithMode : Bool -> String -> String -> Bool
+fn trSafeGitWithMode allowFileGit url rev =
+  if trSafeGit url rev then true
+  else if allowFileGit && @str.startsWith url "file:///" then
+    match @pkg.validateSnapshotRepoUrl "tkyx" url with
+      | Err _ -> false
+      | Ok _ ->
+        match @pkg.validateRequireRev "tkyx" rev with
+          | Err _ -> false
+          | Ok _ -> true
+  else
+    false
+
+fn trEnqueueSubMod :
+  String -> String -> String -> String ->
+  MutableMap String @pkg.LockModule -> MutableMap String String ->
+  MutableMap String Int -> MutableMap String Int ->
+  MutableArray @pkg.RequireSpec -> MutableArray PendingTransitive ->
+  String -> String -> Result Unit String with { Fs, Mut }
+fn trEnqueueSubMod depName modDir repoRoot repoKey fullMods fullModDirs selfAliasNames visited directReqs pending url rev =
+  let subModPath = @pkg_fetch.joinPath modDir "tky.mod"
+  if not (@fs.exists subModPath) || @fs.isDir subModPath then Ok ()
+  else
+    let readRes = (Ok (@fs.readFile subModPath)) |> catch | IoError { message } -> Err ("cannot read " ++ subModPath ++ ": " ++ message)
+    match readRes with
+      | Err msg -> Err msg
+      | Ok subSrc ->
+        match @pkg.parseModManifest subModPath subSrc with
+          | Err msg -> Err msg
+          | Ok sm ->
+            let subdir =
+              let rn = @pkg.normDirPath repoRoot
+              let mn = @pkg.normDirPath modDir
+              if mn == rn then ""
+              else if @str.startsWith mn (rn ++ "/") then @str.sliceClamped mn (@str.len rn + 1) (@str.len mn)
+              else ""
+            let _ =
+              if @str.len sm.moduleName > 0 && sm.moduleName != depName && not (@mutableMap.has fullMods sm.moduleName) then
+                let _ = @mutableMap.set fullMods sm.moduleName (@pkg.LockModule { repo = repoKey, subdir = subdir, path = "" })
+                let _ = @mutableMap.set fullModDirs sm.moduleName modDir
+                let _ = @mutableMap.set selfAliasNames sm.moduleName 1
+                let _ = @mutableMap.set visited sm.moduleName 1
+                let _ = @mutableArray.push directReqs (@pkg.RequireSpec { moduleName = sm.moduleName, gitUrl = url, rev = rev, subdir = subdir, localPath = "" })
+                ()
+              else ()
+            let _ =
+              if @array.len sm.reqSpecs > 0 then
+                @mutableArray.push pending (PendingTransitive {
+                  baseDir = modDir,
+                  enclosingRepoRoot = repoRoot,
+                  enclosingRepoKey = repoKey,
+                  reqSpecs = sm.reqSpecs
+                })
+              else ()
+            Ok ()
+
+fn trResolveDirectRemoteLoop :
+  Array DepSpec -> Int -> RemoteResolveConfig ->
+  MutableMap String PinnedDirectDep ->
+  MutableMap String @pkg.LockRepo ->
+  MutableMap String String ->
+  MutableMap String @pkg.LockModule ->
+  MutableMap String String ->
+  MutableMap String Int ->
+  MutableMap String Int ->
+  MutableMap String Int ->
+  MutableArray @pkg.RequireSpec ->
+  MutableMap String String ->
+  MutableArray PendingTransitive ->
+  Option ResolveError ! [IoError] with { Fs, Proc, Mut }
+fn trResolveDirectRemoteLoop deps i cfg pinnedOut fullRepos revByUrl fullMods fullModDirs directModNames selfAliasNames visited directReqs mockPaths pending =
+  if i < 0 || i >= @array.len deps then None
+  else
+    let dep = @array.at deps i
+    match dep.source with
+      | DepLocalPath _ ->
+        trResolveDirectRemoteLoop deps (i + 1) cfg pinnedOut fullRepos revByUrl fullMods fullModDirs directModNames selfAliasNames visited directReqs mockPaths pending
+      | DepRegistry ver hash ->
+        if not (trIsSafeSpecSeg ver && trSafeSegments dep.name) then
+          Some (ResolveError { kind = "invalid_dependency", target = dep.name, message = "line " ++ @int.toString dep.line ++ ": invalid registry dependency", hint = "check dependency name and version" })
+        else
+          match cfg.fetcher with
+            | None ->
+              Some (ResolveError {
+                kind = "remote_fetcher_unconfigured",
+                target = dep.name,
+                message = "line " ++ @int.toString dep.line ++ ": registry dependency '" ++ dep.name ++ "' = \"" ++ ver ++ "\" requires a configured PackageFetcher",
+                hint = "use a git dependency (`{ git = \"https://...\", rev = \"...\" }`) or a local path dependency"
+              })
+            | Some fetcher ->
+              if fetcher.name == "none" then
+                Some (ResolveError {
+                  kind = "remote_fetcher_unconfigured",
+                  target = dep.name,
+                  message = "line " ++ @int.toString dep.line ++ ": registry dependency '" ++ dep.name ++ "' = \"" ++ ver ++ "\" requires a configured PackageFetcher",
+                  hint = "use a git dependency (`{ git = \"https://...\", rev = \"...\" }`) or a local path dependency"
+                })
+              else if cfg.requireLocked && (not cfg.forceUpdate) && not (@pkg_fetch.isValidSriHash hash) then
+                Some (ResolveError {
+                  kind = "unlocked_dependency",
+                  target = dep.name,
+                  message = "[TKY-LOCK-002] line " ++ @int.toString dep.line ++ ": registry dependency '" ++ dep.name ++ "' is missing a pinned hash",
+                  hint = "run 'tkyx --lock <script>' or remove --locked/--frozen"
+                })
+              else
+                let (org, pkgName) = trSplitDepName dep.name
+                let key = sha256Hex ("dep-reg|" ++ dep.name ++ "|" ++ ver)
+                let destDir = tcJoinPathAll [cfg.tkyxCacheRoot, "deps", key]
+                let _ = @fs.mkdirAll destDir
+                let f = fetcher.fetch
+                let expHash = if cfg.forceUpdate then "" else hash
+                match f (FetchRegistry org pkgName ver expHash) destDir with
+                  | FetchErr msg ->
+                    Some (ResolveError { kind = "fetch_failed", target = dep.name, message = "line " ++ @int.toString dep.line ++ ": failed to fetch registry dependency '" ++ dep.name ++ "'@" ++ ver ++ ": " ++ msg, hint = "check dependency name/version" })
+                  | FetchOk localDir ->
+                    match @pkg_fetch.computeNarSha256Sri localDir with
+                      | Err msg ->
+                        Some (ResolveError { kind = "hash_failed", target = dep.name, message = "[TKY-HASH-001] " ++ msg, hint = "verify fetched dependency directory is readable" })
+                      | Ok actualSri ->
+                        if (not cfg.forceUpdate) && @str.len hash > 0 && actualSri != hash then
+                          Some (ResolveError { kind = "hash_mismatch", target = dep.name, message = "[TKY-HASH-001] hash mismatch for registry dependency '" ++ dep.name ++ "': expected " ++ hash ++ ", got " ++ actualSri, hint = "run 'tkyx --update-lock <script>' if the update is intentional" })
+                        else
+                          match trVerifyAndFingerprintDepDir dep.name localDir with
+                            | Err msg ->
+                              Some (ResolveError { kind = "invalid_dependency", target = dep.name, message = msg, hint = "cached script dependencies cannot contain native inputs" })
+                            | Ok _ ->
+                              let _ = @mutableMap.set pinnedOut dep.name (PinnedDirectDep { name = dep.name, isGit = false, git = "", rev = "", subdir = "", version = ver, hash = actualSri })
+                              let _ = @mutableMap.set fullModDirs dep.name localDir
+                              let _ = @mutableMap.set mockPaths dep.name localDir
+                              let _ = @mutableMap.set directModNames dep.name 1
+                              let _ = @mutableMap.set visited dep.name 1
+                              trResolveDirectRemoteLoop deps (i + 1) cfg pinnedOut fullRepos revByUrl fullMods fullModDirs directModNames selfAliasNames visited directReqs mockPaths pending
+      | DepGit url rev subdir hash ->
+        if not (trSafeSegments dep.name) || not (trSafeGitWithMode cfg.allowFileGit url rev) then
+          Some (ResolveError { kind = "invalid_dependency", target = dep.name, message = "line " ++ @int.toString dep.line ++ ": invalid git dependency '" ++ dep.name ++ "' (" ++ url ++ " @ " ++ rev ++ ")", hint = "use an https:// git URL and a valid rev/tag/branch" })
+        else if cfg.requireLocked && (not cfg.forceUpdate) && not (@pkg_fetch.isHex40 rev && @pkg_fetch.isValidSriHash hash) then
+          Some (ResolveError {
+            kind = "unlocked_dependency",
+            target = dep.name,
+            message = "[TKY-LOCK-002] line " ++ @int.toString dep.line ++ ": git dependency '" ++ dep.name ++ "' must be pinned to a 40-char commit SHA and sha256 SRI hash under --locked/--frozen/--check-lock",
+            hint = "run 'tkyx --lock <script>' to pin dependencies before running in locked mode"
+          })
+        else
+          let repoKey = @pkg_fetch.canonicalRepoKey url
+          let existingOpt = @mutableMap.getOpt fullRepos repoKey
+          let urlConflict =
+            match existingOpt with
+              | Some lr -> lr.git != url
+              | None -> false
+          let revConflict =
+            let prevReq = @mutableMap.getOr revByUrl url ""
+            let prevRes =
+              match existingOpt with
+                | Some lr -> lr.rev
+                | None -> ""
+            @str.len prevReq > 0 && prevReq != rev && (@str.len prevRes == 0 || prevRes != rev)
+          if urlConflict then
+            Some (ResolveError { kind = "repo_key_collision", target = dep.name, message = "[TKY-LOCK-001] repository key collision for '" ++ repoKey ++ "'", hint = "use distinct repository URLs" })
+          else if revConflict then
+            Some (ResolveError { kind = "rev_conflict", target = dep.name, message = "[TKY-LOCK-001] conflicting rev for repository '" ++ url ++ "'", hint = "align all dependencies from the same repository to one revision" })
+          else
+            let fetchRes =
+              match cfg.fetcher with
+                | Some fetcher ->
+                  if fetcher.name == "none" then
+                    Err "remote_fetcher_unconfigured: no PackageFetcher is configured"
+                  else
+                    let key = sha256Hex ("dep-git|" ++ url ++ "|" ++ rev)
+                    let destDir = tcJoinPathAll [cfg.tkyxCacheRoot, "deps", key]
+                    let _ = @fs.mkdirAll destDir
+                    let f = fetcher.fetch
+                    let expHash = if cfg.forceUpdate then "" else hash
+                    match f (FetchGit url rev subdir expHash) destDir with
+                      | FetchErr msg -> Err msg
+                      | FetchOk localDir ->
+                        match @pkg_fetch.computeNarSha256Sri localDir with
+                          | Err msg -> Err ("[TKY-HASH-001] " ++ msg)
+                          | Ok sri ->
+                            if (not cfg.forceUpdate) && @str.len hash > 0 && sri != hash then
+                              Err ("[TKY-HASH-001] hash mismatch for '" ++ url ++ "' @ " ++ rev ++ ": expected " ++ hash ++ ", got " ++ sri)
+                            else
+                              Ok (@pkg_fetch.FetchedRepo { git = url, rev = rev, hash = sri, dir = localDir }, true)
+                | None ->
+                  match existingOpt with
+                    | Some lr ->
+                      let repoDir = @pkg_fetch.joinPath (@pkg_fetch.joinPath cfg.pkgCacheRoot "modules") (@pkg.repoHashDirName lr.hash)
+                      match @pkg_fetch.verifyCachedRepoHash repoDir lr.hash with
+                        | Err msg -> Err msg
+                        | Ok _ -> Ok (@pkg_fetch.FetchedRepo { git = lr.git, rev = lr.rev, hash = lr.hash, dir = repoDir }, false)
+                    | None ->
+                      let expHash = if cfg.forceUpdate then "" else hash
+                      match @pkg_fetch.fetchGitRepoToCache cfg.pkgCacheRoot url rev repoKey expHash cfg.offline cfg.forceUpdate with
+                        | Err msg -> Err msg
+                        | Ok fetched -> Ok (fetched, false)
+            match fetchRes with
+              | Err msg ->
+                let errKind =
+                  if @str.contains msg "[TKY-HASH-001]" then "hash_mismatch"
+                  else if @str.contains msg "[TKY-SYNC-001]" then "offline_or_fetch_failed"
+                  else "fetch_failed"
+                Some (ResolveError {
+                  kind = errKind,
+                  target = dep.name,
+                  message = "line " ++ @int.toString dep.line ++ ": " ++ msg,
+                  hint = "verify network access, repository URL/rev, and cached hash integrity"
+                })
+              | Ok pair ->
+                let (fetched, usedMock) = pair
+                let modDir = if @str.len subdir > 0 then @pkg_fetch.joinPath fetched.dir subdir else fetched.dir
+                if not (@fs.exists modDir && @fs.isDir modDir) then
+                  Some (ResolveError {
+                    kind = "missing_subdir",
+                    target = dep.name,
+                    message = "line " ++ @int.toString dep.line ++ ": subdirectory '" ++ subdir ++ "' does not exist in fetched repository '" ++ url ++ "'",
+                    hint = "check the 'subdir' value in deps { ... }"
+                  })
+                else
+                  match trVerifyAndFingerprintDepDir dep.name modDir with
+                    | Err msg ->
+                      Some (ResolveError { kind = "invalid_dependency", target = dep.name, message = msg, hint = "cached script dependencies cannot contain native inputs" })
+                    | Ok _ ->
+                      let _ = @mutableMap.set pinnedOut dep.name (PinnedDirectDep { name = dep.name, isGit = true, git = url, rev = fetched.rev, subdir = subdir, version = "", hash = fetched.hash })
+                      let _ = @mutableMap.set revByUrl url fetched.rev
+                      let _ = @mutableMap.set fullRepos repoKey (@pkg.LockRepo { git = url, rev = fetched.rev, hash = fetched.hash })
+                      let _ = @mutableMap.set fullMods dep.name (@pkg.LockModule { repo = repoKey, subdir = subdir, path = "" })
+                      let _ = @mutableMap.set fullModDirs dep.name modDir
+                      let _ = @mutableMap.set directModNames dep.name 1
+                      let _ = @mutableMap.set visited dep.name 1
+                      let _ = @mutableArray.push directReqs (@pkg.RequireSpec { moduleName = dep.name, gitUrl = url, rev = fetched.rev, subdir = subdir, localPath = "" })
+                      let _ = if usedMock then @mutableMap.set mockPaths dep.name modDir else ()
+                      match trEnqueueSubMod dep.name modDir fetched.dir repoKey fullMods fullModDirs selfAliasNames visited directReqs pending url fetched.rev with
+                        | Err msg ->
+                          Some (ResolveError { kind = "invalid_dep_mod", target = dep.name, message = msg, hint = "verify tky.mod inside the dependency repository" })
+                        | Ok _ ->
+                          trResolveDirectRemoteLoop deps (i + 1) cfg pinnedOut fullRepos revByUrl fullMods fullModDirs directModNames selfAliasNames visited directReqs mockPaths pending
+
+fn trResolveTransitivesLoop :
+  Array PendingTransitive -> Int -> RemoteResolveConfig -> Option @pkg.Lockfile ->
+  Map String @pkg.LockRepo -> Map String String -> Map String @pkg.LockModule ->
+  Map String String -> Map String Int ->
+  Result (Map String @pkg.LockRepo, Map String @pkg.LockModule, Map String String) ResolveError ! [IoError] with { Fs, Proc }
+fn trResolveTransitivesLoop pending i cfg prevLockOpt curRepos curRevByUrl curMods curModDirs curVisited =
+  if i < 0 || i >= @array.len pending then
+    Ok (curRepos, curMods, curModDirs)
+  else
+    let p = @array.at pending i
+    let validator = \u r -> trSafeGitWithMode cfg.allowFileGit u r
+    match @pkg_fetch.resolveRequiresInRepo p.baseDir p.enclosingRepoRoot p.enclosingRepoKey cfg.pkgCacheRoot cfg.offline cfg.forceUpdate validator prevLockOpt p.reqSpecs curRepos curRevByUrl curMods curModDirs curVisited with
+      | Err msg ->
+        Err (ResolveError {
+          kind = "transitive_resolve_failed",
+          target = p.enclosingRepoKey,
+          message = msg,
+          hint = "verify transitive require declarations in dependency tky.mod files"
+        })
+      | Ok rr ->
+        let nextVisited =
+          @mut.withLocalMut (\() ->
+            let m = @mutableMap.new ()
+            let _ = @array.fold (\_ k -> @mutableMap.set m k 1) () (@map.keys curVisited)
+            let _ = @array.fold (\_ k -> @mutableMap.set m k 1) () (@map.keys rr.modules)
+            @mutableMap.toMap m)
+        let nextRevByUrl =
+          @mut.withLocalMut (\() ->
+            let m = @mutableMap.new ()
+            let _ = @array.fold (\_ k ->
+              match @map.getOpt curRevByUrl k with
+                | Some v -> @mutableMap.set m k v
+                | None -> ()) () (@map.keys curRevByUrl)
+            let _ = @array.fold (\_ k ->
+              match @map.getOpt rr.repos k with
+                | Some lr -> @mutableMap.set m lr.git lr.rev
+                | None -> ()) () (@map.keys rr.repos)
+            @mutableMap.toMap m)
+        trResolveTransitivesLoop pending (i + 1) cfg prevLockOpt rr.repos nextRevByUrl rr.modules rr.moduleDirs nextVisited
+
+fn trBuildDesiredInlineLock :
+  Map String @pkg.LockRepo -> Map String @pkg.LockModule ->
+  Map String Int -> Map String Int -> Option InlineLock
+fn trBuildDesiredInlineLock fullRepos fullMods directModNames selfAliasNames =
+  let modKeys = @pkg_fetch.sortStringsAsc (@map.keys fullMods)
+  @mut.withLocalMut (\() ->
+    let transMods = @mutableMap.new ()
+    let transRepos = @mutableMap.new ()
+    let _ =
+      @array.fold (\_ k ->
+        if @map.has directModNames k || @map.has selfAliasNames k then ()
+        else
+          match @map.getOpt fullMods k with
+            | None -> ()
+            | Some lm ->
+              let _ = @mutableMap.set transMods k lm
+              if @str.len lm.repo > 0 then
+                match @map.getOpt fullRepos lm.repo with
+                  | Some lr -> @mutableMap.set transRepos lm.repo lr
+                  | None -> ()
+              else ()) () modKeys
+    let tm = @mutableMap.toMap transMods
+    if @array.len (@map.keys tm) == 0 then None
+    else Some (InlineLock { repos = @mutableMap.toMap transRepos, modules = tm }))
+
+fn trCheckTransitiveNoNative : Map String String -> Array String -> Int -> Option ResolveError with { Fs, Proc }
+fn trCheckTransitiveNoNative modDirs keys i =
+  if i < 0 || i >= @array.len keys then None
+  else
+    let k = @array.at keys i
+    match @map.getOpt modDirs k with
+      | None -> trCheckTransitiveNoNative modDirs keys (i + 1)
+      | Some dir ->
+        match trVerifyAndFingerprintDepDir k dir with
+          | Err msg ->
+            Some (ResolveError { kind = "invalid_dependency", target = k, message = msg, hint = "cached script dependencies cannot contain native inputs" })
+          | Ok _ -> trCheckTransitiveNoNative modDirs keys (i + 1)
+
+fn trBuildRemoteFingerprints : Map String @pkg.LockRepo -> Map String @pkg.LockModule -> Map String String -> Array (String, String)
+fn trBuildRemoteFingerprints fullRepos fullMods modDirs =
+  let keys = @pkg_fetch.sortStringsAsc (@map.keys modDirs)
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ =
+      @array.fold (\_ k ->
+        let fp =
+          match @map.getOpt fullMods k with
+            | Some lm ->
+              match @map.getOpt fullRepos lm.repo with
+                | Some lr -> lm.repo ++ ":" ++ lr.hash
+                | None -> k
+            | None -> k
+        @mutableArray.push out (k, fp)) () keys
+    @mutableArray.toArray out)
+
+pub fn resolveRemoteDeps :
+  Array DepSpec -> Option InlineLock -> RemoteResolveConfig ->
+  ResolveRemoteResult ! [IoError] with { Fs, Proc }
+pub fn resolveRemoteDeps deps inlineLockOpt cfg =
+  let emptyRes = ResolvedRemoteState {
+    pinnedDirect = @map.empty (),
+    desiredInlineLock = None,
+    fullLockfile = @pkg.emptyLockfile (),
+    moduleDirs = @map.empty (),
+    directRequires = [],
+    mockModulePaths = @map.empty (),
+    depFingerprints = [],
+    hasRemote = false
+  }
+  let prevLockOpt =
+    match inlineLockOpt with
+      | None -> None
+      | Some lk -> Some (@pkg.Lockfile { version = 1, repos = lk.repos, modules = lk.modules, artifacts = @map.empty () })
+  @mut.withLocalMut (\() ->
+    let pinnedOut : MutableMap String PinnedDirectDep = @mutableMap.new ()
+    let fullRepos : MutableMap String @pkg.LockRepo = @mutableMap.new ()
+    let revByUrl : MutableMap String String = @mutableMap.new ()
+    let fullMods : MutableMap String @pkg.LockModule = @mutableMap.new ()
+    let fullModDirs : MutableMap String String = @mutableMap.new ()
+    let directModNames : MutableMap String Int = @mutableMap.new ()
+    let selfAliasNames : MutableMap String Int = @mutableMap.new ()
+    let visited : MutableMap String Int = @mutableMap.new ()
+    let directReqs : MutableArray @pkg.RequireSpec = @mutableArray.new ()
+    let mockPaths : MutableMap String String = @mutableMap.new ()
+    let pending : MutableArray PendingTransitive = @mutableArray.new ()
+    match trResolveDirectRemoteLoop deps 0 cfg pinnedOut fullRepos revByUrl fullMods fullModDirs directModNames selfAliasNames visited directReqs mockPaths pending with
+      | Some err -> ResolveRemoteErr err
+      | None ->
+        let pinnedMap = @mutableMap.toMap pinnedOut
+        if @array.len (@map.keys pinnedMap) == 0 then
+          ResolveRemoteOk emptyRes
+        else
+          let pendingArr = @mutableArray.toArray pending
+          match trResolveTransitivesLoop pendingArr 0 cfg prevLockOpt (@mutableMap.toMap fullRepos) (@mutableMap.toMap revByUrl) (@mutableMap.toMap fullMods) (@mutableMap.toMap fullModDirs) (@mutableMap.toMap visited) with
+            | Err err -> ResolveRemoteErr err
+            | Ok triple ->
+              let (finalRepos, finalMods, finalModDirs) = triple
+              match trCheckTransitiveNoNative finalModDirs (@map.keys finalModDirs) 0 with
+                | Some err -> ResolveRemoteErr err
+                | None ->
+                  let desiredInline = trBuildDesiredInlineLock finalRepos finalMods (@mutableMap.toMap directModNames) (@mutableMap.toMap selfAliasNames)
+                  let fullLf = @pkg.Lockfile { version = 1, repos = finalRepos, modules = finalMods, artifacts = @map.empty () }
+                  let fps = trBuildRemoteFingerprints finalRepos finalMods finalModDirs
+                  ResolveRemoteOk (ResolvedRemoteState {
+                    pinnedDirect = pinnedMap,
+                    desiredInlineLock = desiredInline,
+                    fullLockfile = fullLf,
+                    moduleDirs = finalModDirs,
+                    directRequires = @mutableArray.toArray directReqs,
+                    mockModulePaths = @mutableMap.toMap mockPaths,
+                    depFingerprints = fps,
+                    hasRemote = true
+                  }))
