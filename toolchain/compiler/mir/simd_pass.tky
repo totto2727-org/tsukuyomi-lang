@@ -145,28 +145,65 @@ fn dropInnerSafepoints stmts i n out =
         | _ -> @mutableArray.push out s
     dropInnerSafepoints stmts (i + 1) n out
 
+fn intArrContains : Array Int -> Int -> Int -> Bool
+fn intArrContains xs target i =
+  if i < 0 || i >= @array.len xs then false
+  else if @array.at xs i == target then true
+  else intArrContains xs target (i + 1)
+
+fn invalidateArrLitDstLoop : MutableMap Int (Array Int) -> Array Int -> Int -> Int -> Unit with { Mut }
+fn invalidateArrLitDstLoop arrLits keys i dst =
+  if i < 0 || i >= @array.len keys then ()
+  else
+    let k = @array.at keys i
+    let elems = @mutableMap.getOr arrLits k []
+    let _ = if k == dst || intArrContains elems dst 0 then @mutableMap.remove arrLits k else ()
+    invalidateArrLitDstLoop arrLits keys (i + 1) dst
+
+fn invalidateArrLitDst : MutableMap Int (Array Int) -> Int -> Unit with { Mut }
+fn invalidateArrLitDst arrLits dst =
+  if dst < 0 || @mutableMap.len arrLits == 0 then ()
+  else
+    let keys = @mutableMap.keys arrLits
+    invalidateArrLitDstLoop arrLits keys 0 dst
+
 fn optimizeSimdStmts : Array MirStmt -> Int -> Int -> MutableArray MirStmt -> Array MirStmt with { Mut }
 fn optimizeSimdStmts stmts i n out =
+  optimizeSimdStmtsWithLits stmts i n (@mutableMap.new ()) out
+
+fn optimizeSimdStmtsWithLits : Array MirStmt -> Int -> Int -> MutableMap Int (Array Int) -> MutableArray MirStmt -> Array MirStmt with { Mut }
+fn optimizeSimdStmtsWithLits stmts i n arrLits out =
   if i < 0 || i >= n || i >= @array.len stmts then @mutableArray.toArray out
   else
     let s = @array.at stmts i
     let nextS =
       match s with
+        | MMakeArray dst _ elems ->
+          let _ = invalidateArrLitDst arrLits dst
+          let _ = @mutableMap.set arrLits dst elems
+          s
+        | MAssignCopy dst (PLocal src) ->
+          let had = @mutableMap.has arrLits src
+          let elems = if had then @mutableMap.getOr arrLits src [] else []
+          let _ = invalidateArrLitDst arrLits dst
+          let _ = if had && not (intArrContains elems dst 0) then @mutableMap.set arrLits dst elems else ()
+          s
+        | MSimdFromArray dst ty arr ->
+          let fused =
+            if @mutableMap.has arrLits arr then
+              let elems = @mutableMap.getOr arrLits arr []
+              if @array.len elems == ty.lanes then MSimdFromLanes dst ty elems else s
+            else s
+          let _ = invalidateArrLitDst arrLits dst
+          fused
         | MStripMinedLoop idxL startL endL step reqChunk body ->
+          let _ = @mutableMap.clear arrLits
           let hasUnsafe = stripMineBlockHasUnsafeCall body 0 (@array.len body)
           let dummyBuf = @simd_opt.LoopBufRef { bufId = 0, kind = @simd_opt.BufSlab, aliasGroup = 1, isAligned64 = true, byteOffset = 0 }
           let loopDesc = @simd_opt.CountedLoop {
-            loopId = idxL,
-            elemTy = @simd_opt.mkSimdTy @simd_opt.SeI64 2,
-            startIdx = 0,
-            endIdx = 0,
-            step = step,
-            hasInnerSafepoint = false,
-            hasSideEffects = hasUnsafe,
-            op = @simd_opt.SLFill 0,
-            inputs = [dummyBuf],
-            hasOutput = false,
-            output = dummyBuf
+            loopId = idxL, elemTy = @simd_opt.mkSimdTy @simd_opt.SeI64 2, startIdx = 0, endIdx = 0,
+            step = step, hasInnerSafepoint = false, hasSideEffects = hasUnsafe, op = @simd_opt.SLFill 0,
+            inputs = [dummyBuf], hasOutput = false, output = dummyBuf
           }
           match analyzeLoopForSimd loopDesc reqChunk with
             | @simd_opt.VecOk plan ->
@@ -176,21 +213,28 @@ fn optimizeSimdStmts stmts i n out =
               -- Fail closed: preserve original loop body unchanged.
               s
         | MWithLayerEnv ename penv layL body ->
+          let _ = @mutableMap.clear arrLits
           MWithLayerEnv ename penv layL (optimizeSimdStmts body 0 (@array.len body) (@mutableArray.new ()))
         | MIf c tb eb dst tv ev ->
+          let _ = @mutableMap.clear arrLits
           let tb2 = optimizeSimdStmts tb 0 (@array.len tb) (@mutableArray.new ())
           let eb2 = optimizeSimdStmts eb 0 (@array.len eb) (@mutableArray.new ())
           MIf c tb2 eb2 dst tv ev
         | MCatch tb tv errL arms dst ->
+          let _ = @mutableMap.clear arrLits
           let tb2 = optimizeSimdStmts tb 0 (@array.len tb) (@mutableArray.new ())
           let arms2 = optimizeSimdCatchArms arms 0 (@array.len arms) (@mutableArray.new ())
           MCatch tb2 tv errL arms2 dst
         | MMatch scr arms dst ->
+          let _ = @mutableMap.clear arrLits
           let arms2 = optimizeSimdMatchArms arms 0 (@array.len arms) (@mutableArray.new ())
           MMatch scr arms2 dst
-        | _ -> s
+        | _ ->
+          let (_, defLocal, _) = lvSimpleInfo s
+          let _ = invalidateArrLitDst arrLits defLocal
+          s
     let _ = @mutableArray.push out nextS
-    optimizeSimdStmts stmts (i + 1) n out
+    optimizeSimdStmtsWithLits stmts (i + 1) n arrLits out
 
 fn optimizeSimdCatchArms : Array MirCatchArm -> Int -> Int -> MutableArray MirCatchArm -> Array MirCatchArm with { Mut }
 fn optimizeSimdCatchArms arms i n out =
@@ -199,13 +243,8 @@ fn optimizeSimdCatchArms arms i n out =
     let a = @array.at arms i
     let b2 = optimizeSimdStmts a.body 0 (@array.len a.body) (@mutableArray.new ())
     let _ = @mutableArray.push out (MirCatchArm {
-      hasTag = a.hasTag,
-      errorTag = a.errorTag,
-      hasErrBind = a.hasErrBind,
-      errBind = a.errBind,
-      fieldBinds = a.fieldBinds,
-      body = b2,
-      resultVal = a.resultVal
+      hasTag = a.hasTag, errorTag = a.errorTag, hasErrBind = a.hasErrBind, errBind = a.errBind,
+      fieldBinds = a.fieldBinds, body = b2, resultVal = a.resultVal
     })
     optimizeSimdCatchArms arms (i + 1) n out
 
@@ -215,12 +254,7 @@ fn optimizeSimdMatchArms arms i n out =
   else
     let a = @array.at arms i
     let b2 = optimizeSimdStmts a.body 0 (@array.len a.body) (@mutableArray.new ())
-    let _ = @mutableArray.push out (MirMatchArm {
-      cond = a.cond,
-      binds = a.binds,
-      body = b2,
-      resultVal = a.resultVal
-    })
+    let _ = @mutableArray.push out (MirMatchArm { cond = a.cond, binds = a.binds, body = b2, resultVal = a.resultVal })
     optimizeSimdMatchArms arms (i + 1) n out
 
 fn optimizeSimdFns : Array MirFn -> Int -> Int -> MutableArray MirFn -> Array MirFn with { Mut }
@@ -230,12 +264,8 @@ fn optimizeSimdFns fns i n out =
     let f = @array.at fns i
     let b2 = optimizeSimdStmts f.body 0 (@array.len f.body) (@mutableArray.new ())
     let _ = @mutableArray.push out (MirFn {
-      symbol = f.symbol,
-      paramCount = f.paramCount,
-      localsCount = f.localsCount,
-      body = b2,
-      retLocal = f.retLocal,
-      simdLocalTys = f.simdLocalTys
+      symbol = f.symbol, paramCount = f.paramCount, localsCount = f.localsCount,
+      body = b2, retLocal = f.retLocal, simdLocalTys = f.simdLocalTys
     })
     optimizeSimdFns fns (i + 1) n out
 
@@ -246,13 +276,8 @@ fn optimizeSimdClosures cs i n out =
     let c = @array.at cs i
     let b2 = optimizeSimdStmts c.body 0 (@array.len c.body) (@mutableArray.new ())
     let _ = @mutableArray.push out (MirClosureFn {
-      symbol = c.symbol,
-      captureCount = c.captureCount,
-      paramCount = c.paramCount,
-      localsCount = c.localsCount,
-      body = b2,
-      retLocal = c.retLocal,
-      simdLocalTys = c.simdLocalTys
+      symbol = c.symbol, captureCount = c.captureCount, paramCount = c.paramCount,
+      localsCount = c.localsCount, body = b2, retLocal = c.retLocal, simdLocalTys = c.simdLocalTys
     })
     optimizeSimdClosures cs (i + 1) n out
 
@@ -265,13 +290,8 @@ pub fn optimizeSimdMir prog =
         moduleName = prog.moduleName,
         functions = optimizeSimdFns prog.functions 0 (@array.len prog.functions) (@mutableArray.new ()),
         closures = optimizeSimdClosures prog.closures 0 (@array.len prog.closures) (@mutableArray.new ()),
-        foreignDecls = prog.foreignDecls,
-        tsForeignDecls = prog.tsForeignDecls,
-        swiftForeignDecls = prog.swiftForeignDecls,
-        kotlinForeignDecls = prog.kotlinForeignDecls,
-        wasmForeignDecls = prog.wasmForeignDecls,
-        exports = prog.exports,
-        cSources = prog.cSources,
-        nativeLibs = prog.nativeLibs,
-        entryFn = prog.entryFn
+        foreignDecls = prog.foreignDecls, tsForeignDecls = prog.tsForeignDecls,
+        swiftForeignDecls = prog.swiftForeignDecls, kotlinForeignDecls = prog.kotlinForeignDecls,
+        wasmForeignDecls = prog.wasmForeignDecls, exports = prog.exports,
+        cSources = prog.cSources, nativeLibs = prog.nativeLibs, entryFn = prog.entryFn
       })

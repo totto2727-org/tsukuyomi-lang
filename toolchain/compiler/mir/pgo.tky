@@ -15,6 +15,64 @@ record PgoCtx {
   fnMap : MutableMap String MirFn
 }
 
+fn isNonResizingBuiltin : String -> Bool
+fn isNonResizingBuiltin name =
+  if @mir_facts.isSafeReadBuiltin name then true
+  else
+    let (fop, _) = @mir_facts.splitFlatArrayBuiltin name
+    if @str.len fop > 0 then
+      fop == "array.get" || fop == "array.getOr" || fop == "array.unsafeGet" || fop == "mutableArray.get" || fop == "mutableArray.getOr" || fop == "mutableArray.unsafeGet" || fop == "mutableArray.set" || fop == "mutableArray.setVoid" || fop == "mutableArray.unsafeSet"
+    else
+      name == "int.bitAnd" || name == "int.bitOr" || name == "int.bitXor" || name == "int.bitNot" || name == "int.shl" || name == "int.shr" || name == "int.ushr" || @str.startsWith name "bool." || @str.startsWith name "f32." || @str.startsWith name "f64." || @str.startsWith name "float." || @str.startsWith name "i8." || @str.startsWith name "i16." || @str.startsWith name "i32." || @str.startsWith name "i64." || @str.startsWith name "u8." || @str.startsWith name "u16." || @str.startsWith name "u32." || @str.startsWith name "u64." || name == "str.byteAtOr" || name == "str.sliceClamped" || name == "str.unsafeSlice" || name == "str.compare" || name == "str.startsWith" || name == "str.endsWith" || name == "str.fromByte" || name == "array.getOr" || name == "array.get" || name == "slab.getOr" || name == "mutableArray.getOr" || name == "mutableArray.get" || name == "mutableArray.set" || name == "mutableArray.setVoid" || name == "mutableBuffer.byteAtOr" || name == "mutableBuffer.indexOfByte"
+
+fn applyBuiltinFacts : @mir_facts.PgoState -> Int -> String -> Array Int -> String -> Bool -> @mir_facts.PgoState with { Mut }
+fn applyBuiltinFacts st dst name args srcLv addLenGe0 =
+  let _ =
+    if @mir_facts.isMutContainerCtor name then @mir_facts.markMutLenVar st dst
+    else if @mir_facts.isMutContainerBuiltin name && @array.len args >= 1 then @mir_facts.markMutLenVar st (@array.at args 0)
+    else ()
+  let _ =
+    if @mir_facts.isLenBuiltin name && @array.len args == 1 then
+      let lv = @mir_facts.rootLenVar st (@array.at args 0)
+      let _ = if @mir_facts.isMutLenBuiltin name then @mutableMap.set st.mutLenVars lv 1 else ()
+      let _ = @mutableMap.set st.linEnv (@int.toString dst) (@prove.linVar lv)
+      @mutableMap.set st.lenOfLocal (@int.toString dst) lv
+    else if @mir_facts.isMutResizeBuiltin name && @array.len args >= 1 then
+      let _ = @mir_facts.invalidateMutLen st (@array.at args 0)
+      @mir_facts.invalidateAllMutLenVars st
+    else if not (isNonResizingBuiltin name) then
+      let _ = @mir_facts.invalidateIfMutList st args 0 (@array.len args)
+      @mir_facts.invalidateAllMutLenVars st
+    else ()
+  if addLenGe0 && @mir_facts.isLenBuiltin name && @array.len args == 1 then
+    let lv = @mutableMap.getOr st.lenOfLocal (@int.toString dst) ""
+    if @str.len lv > 0 then @mir_facts.addProp st (@prove.PGe (@prove.linVar lv) (@prove.linConst 0)) else st
+  else if @str.len srcLv > 0 then
+    @mir_facts.addProp st (@prove.PEq (@prove.linVar (@mir_facts.rootLenVar st dst)) (@prove.linVar srcLv))
+  else st
+
+fn isFromImmContainerBuiltin : String -> Bool
+fn isFromImmContainerBuiltin name =
+  let (fop, _) = @mir_facts.splitFlatArrayBuiltin name
+  if @str.len fop > 0 then fop == "mutableArray.fromArray"
+  else name == "mutableBuffer.fromString" || name == "mutableArray.fromArray"
+
+fn seedStaticLen : @mir_facts.PgoState -> Int -> Int -> @mir_facts.PgoState with { Mut }
+fn seedStaticLen st dst n =
+  if @mir_facts.isSafePgoConst n then
+    let lv = @mir_facts.rootLenVar st dst
+    @mir_facts.addProp st (@prove.PEq (@prove.linVar lv) (@prove.linConst n))
+  else st
+
+fn lookupImmSrcLenVar : @mir_facts.PgoState -> Int -> String with { Mut }
+fn lookupImmSrcLenVar st src =
+  let sk = @int.toString src
+  if @mutableMap.has st.lenVars sk then
+    let lv = @mutableMap.getOr st.lenVars sk ""
+    if @str.len lv > 0 && not (@mutableMap.has st.mutLenVars lv) && not (@mutableMap.has st.invalidatedLenVars lv) then lv
+    else ""
+  else ""
+
 fn collectExcludedSyms : MirProgram -> MutableMap String Int with { Mut }
 fn collectExcludedSyms prog =
   let excl = @mutableMap.new ()
@@ -152,6 +210,12 @@ fn scanOneStmtCallSite callerSym s i st callMap =
       let _ = @mutableMap.set st.constInts dk v
       let _ = if @mir_facts.isSafePgoConst v then @mutableMap.set st.linEnv dk (@prove.linConst v) else ()
       st
+    | MConstStr dst s ->
+      let _ = @mir_facts.clearLocalFacts st dst
+      seedStaticLen st dst (@str.len s)
+    | MMakeArray dst _ elems ->
+      let _ = @mir_facts.clearLocalFacts st dst
+      seedStaticLen st dst (@array.len elems)
     | MConstNum dst _ _ ->
       let _ = @mir_facts.clearLocalFacts st dst
       st
@@ -181,27 +245,9 @@ fn scanOneStmtCallSite callerSym s i st callMap =
       @mir_facts.updateStateForUnary st dst op x
     | MCallBuiltinUnchecked dst name args envVar -> scanOneStmtCallSite callerSym (MCallBuiltin dst name args envVar) i st callMap
     | MCallBuiltin dst name args _ ->
+      let srcLv = if isFromImmContainerBuiltin name && @array.len args == 1 then lookupImmSrcLenVar st (@array.at args 0) else ""
       let _ = @mir_facts.clearLocalFacts st dst
-      let _ =
-        if @mir_facts.isMutContainerCtor name then
-          @mir_facts.markMutLenVar st dst
-        else if @mir_facts.isMutContainerBuiltin name && @array.len args >= 1 then
-          @mir_facts.markMutLenVar st (@array.at args 0)
-        else ()
-      let _ =
-        if @mir_facts.isLenBuiltin name && @array.len args == 1 then
-          let lv = @mir_facts.rootLenVar st (@array.at args 0)
-          let _ = if @mir_facts.isMutLenBuiltin name then @mutableMap.set st.mutLenVars lv 1 else ()
-          let _ = @mutableMap.set st.linEnv (@int.toString dst) (@prove.linVar lv)
-          @mutableMap.set st.lenOfLocal (@int.toString dst) lv
-        else if @mir_facts.isMutResizeBuiltin name && @array.len args >= 1 then
-          let _ = @mir_facts.invalidateMutLen st (@array.at args 0)
-          @mir_facts.invalidateAllMutLenVars st
-        else if not (@mir_facts.isSafeReadBuiltin name) then
-          let _ = @mir_facts.invalidateIfMutList st args 0 (@array.len args)
-          @mir_facts.invalidateAllMutLenVars st
-        else ()
-      st
+      applyBuiltinFacts st dst name args srcLv false
     | MCallDirect dst sym args _ ->
       let _ = @mir_facts.recordCallSite callMap sym callerSym args i st
       let _ = @mir_facts.invalidateIfMutList st args 0 (@array.len args)
@@ -529,6 +575,14 @@ fn rewriteOneStmt pctx s st out =
       let _ = @mutableMap.set st.boolProps dk (if b then @prove.PTrue else @prove.PFalse)
       let _ = @mutableArray.push out s
       st
+    | MConstStr dst strLit ->
+      let _ = @mir_facts.clearLocalFacts st dst
+      let _ = @mutableArray.push out s
+      seedStaticLen st dst (@str.len strLit)
+    | MMakeArray dst _ elems ->
+      let _ = @mir_facts.clearLocalFacts st dst
+      let _ = @mutableArray.push out s
+      seedStaticLen st dst (@array.len elems)
     | MUnary dst op x ->
       let _ = @mir_facts.clearLocalFacts st dst
       let _ = @mutableArray.push out s
@@ -569,38 +623,13 @@ fn rewriteOneStmt pctx s st out =
       let _ = @mutableArray.push out s
       st
     | MCallBuiltin dst name args envVar ->
+      let srcLv = if isFromImmContainerBuiltin name && @array.len args == 1 then lookupImmSrcLenVar st (@array.at args 0) else ""
       let _ = @mir_facts.clearLocalFacts st dst
-      let _ =
-        if @mir_facts.isMutContainerCtor name then
-          @mir_facts.markMutLenVar st dst
-        else if @mir_facts.isMutContainerBuiltin name && @array.len args >= 1 then
-          @mir_facts.markMutLenVar st (@array.at args 0)
-        else ()
       let _ =
         if @mir_facts.isBoundsCheckedBuiltin name && @array.len args >= 2 && @mir_facts.checkBoundsProved st (@array.at args 0) (@array.at args 1) then
           @mutableArray.push out (MCallBuiltinUnchecked dst name args envVar)
-        else
-          @mutableArray.push out s
-      let _ =
-        if @mir_facts.isLenBuiltin name && @array.len args == 1 then
-          let lv = @mir_facts.rootLenVar st (@array.at args 0)
-          let _ = if @mir_facts.isMutLenBuiltin name then @mutableMap.set st.mutLenVars lv 1 else ()
-          let _ = @mutableMap.set st.linEnv (@int.toString dst) (@prove.linVar lv)
-          let _ = @mutableMap.set st.lenOfLocal (@int.toString dst) lv
-          ()
-        else if @mir_facts.isMutResizeBuiltin name && @array.len args >= 1 then
-          let _ = @mir_facts.invalidateMutLen st (@array.at args 0)
-          @mir_facts.invalidateAllMutLenVars st
-        else if not (@mir_facts.isSafeReadBuiltin name) then
-          let _ = @mir_facts.invalidateIfMutList st args 0 (@array.len args)
-          @mir_facts.invalidateAllMutLenVars st
-        else ()
-      if @mir_facts.isLenBuiltin name && @array.len args == 1 then
-        let dk = @int.toString dst
-        let lv = @mutableMap.getOr st.lenOfLocal dk ""
-        if @str.len lv > 0 then @mir_facts.addProp st (@prove.PGe (@prove.linVar lv) (@prove.linConst 0))
-        else st
-      else st
+        else @mutableArray.push out s
+      applyBuiltinFacts st dst name args srcLv true
     | MCallBuiltinUnchecked dst name args envVar -> rewriteOneStmt pctx (MCallBuiltin dst name args envVar) st out
     | MCallDirect dst sym args _ ->
       let _ = @mir_facts.clearLocalFacts st dst
@@ -929,12 +958,8 @@ fn optimizeFnsRange pctx fns lo hi out =
     let (body2, _) = rewriteStmts pctx f.body initSt
     let body3 = sinkSafepointsStmts body2
     @mutableArray.push out (MirFn {
-      symbol = f.symbol,
-      paramCount = f.paramCount,
-      localsCount = f.localsCount,
-      body = body3,
-      retLocal = f.retLocal,
-      simdLocalTys = f.simdLocalTys
+      symbol = f.symbol, paramCount = f.paramCount, localsCount = f.localsCount,
+      body = body3, retLocal = f.retLocal, simdLocalTys = f.simdLocalTys
     })
   else
     let mid = lo + (hi - lo) / 2
@@ -949,13 +974,8 @@ fn optimizeClosuresRange pctx cs lo hi out =
     let (body2, _) = rewriteStmts pctx c.body (@mir_facts.newPgoState ())
     let body3 = sinkSafepointsStmts body2
     @mutableArray.push out (MirClosureFn {
-      symbol = c.symbol,
-      captureCount = c.captureCount,
-      paramCount = c.paramCount,
-      localsCount = c.localsCount,
-      body = body3,
-      retLocal = c.retLocal,
-      simdLocalTys = c.simdLocalTys
+      symbol = c.symbol, captureCount = c.captureCount, paramCount = c.paramCount,
+      localsCount = c.localsCount, body = body3, retLocal = c.retLocal, simdLocalTys = c.simdLocalTys
     })
   else
     let mid = lo + (hi - lo) / 2
@@ -982,12 +1002,7 @@ pub fn optimizeMirWithProofsMode prog fnProofs refiDecoders inferCallSites =
   let _ = @mir_facts.seedPrivateProofs fnProofs keys 0 (@array.len keys) excl baseProofs
   let initial = @mutableMap.new ()
   let _ = @mir_facts.seedPrivateProofs fnProofs keys 0 (@array.len keys) excl initial
-  let pctx = PgoCtx {
-    fnProofs = initial,
-    decoderMap = decoderMap,
-    inferredLenPairs = @mutableMap.new (),
-    fnMap = fnMap
-  }
+  let pctx = PgoCtx { fnProofs = initial, decoderMap = decoderMap, inferredLenPairs = @mutableMap.new (), fnMap = fnMap }
   let _ =
     if inferCallSites then
       let callMap1 = @mutableMap.new ()
@@ -1004,18 +1019,10 @@ pub fn optimizeMirWithProofsMode prog fnProofs refiDecoders inferCallSites =
   let closOut = @mutableArray.new ()
   let _ = optimizeClosuresRange pctx prog.closures 0 (@array.len prog.closures) closOut
   MirProgram {
-    moduleName = prog.moduleName,
-    functions = @mutableArray.toArray fnsOut,
-    closures = @mutableArray.toArray closOut,
-    foreignDecls = prog.foreignDecls,
-    tsForeignDecls = prog.tsForeignDecls,
-    swiftForeignDecls = prog.swiftForeignDecls,
-    kotlinForeignDecls = prog.kotlinForeignDecls,
-    wasmForeignDecls = prog.wasmForeignDecls,
-    exports = prog.exports,
-    cSources = prog.cSources,
-    nativeLibs = prog.nativeLibs,
-    entryFn = prog.entryFn
+    moduleName = prog.moduleName, functions = @mutableArray.toArray fnsOut, closures = @mutableArray.toArray closOut,
+    foreignDecls = prog.foreignDecls, tsForeignDecls = prog.tsForeignDecls, swiftForeignDecls = prog.swiftForeignDecls,
+    kotlinForeignDecls = prog.kotlinForeignDecls, wasmForeignDecls = prog.wasmForeignDecls, exports = prog.exports,
+    cSources = prog.cSources, nativeLibs = prog.nativeLibs, entryFn = prog.entryFn
   }
 
 pub fn optimizeMirWithProofs : MirProgram -> MutableMap String @mir_facts.MirFnProofMeta -> Array @mir_facts.MirRefiDecoderInfo -> MirProgram with { Mut }
