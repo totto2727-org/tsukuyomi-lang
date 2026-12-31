@@ -82,7 +82,7 @@ Zero-VDOM, zero-WebView fine-grained Signal UI-inspired UI stack: fine-grained S
 
 #### Constraints and Differences
 
-- Verified by examples/pokedex_app macOS GUI build.
+- Verified by native macOS AppKit host and layout test suite.
 
 ### `std/ui_mobile` (`implemented`)
 
@@ -118,7 +118,7 @@ Zero-VDOM, zero-WebView fine-grained Signal UI-inspired UI stack: fine-grained S
 
 #### Constraints and Differences
 
-- Powers examples/pokedex_app/tui.
+- Shares UiNode tree and Taffy cell layout across TUI and graphical hosts.
 
 ### `std/ui_media` (`implemented`)
 

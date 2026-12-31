@@ -18,7 +18,7 @@ On native targets, stackful Fibers also expose subtle compiler optimization haza
 
 ## Decision
 
-The core runtime restricts algebraic effect handlers (`handle`) to one-shot and tail-resumptive continuations only. Double resumption raises `TKY-EFF-004` statically where detectable and traps at runtime via a consumed flag. Multi-shot continuations are removed from core; userland backtracking and non-determinism use the pure `Expr t` CPS DSL in `std/quote` (demonstrated in `examples/quote_nondet_demo`).
+The core runtime restricts algebraic effect handlers (`handle`) to one-shot and tail-resumptive continuations only. Double resumption raises `TKY-EFF-004` statically where detectable and traps at runtime via a consumed flag. Multi-shot continuations are removed from core; userland backtracking and non-determinism use the pure userland `Expr t` CPS DSL in `std/quote`.
 
 Native Fibers execute on a work-sharing M:N scheduler (`crates/tky-runtime/csrc/tky_rt.c`) formally verified by `specs/mn_scheduler_wakeup.tla` and `specs/runtime_fiber_lifecycle.fsl`. Each Fiber allocates a fixed anonymous `mmap` stack (`64 MiB` default main stack via `TKY_MAIN_STACK_MB`, `2 MiB` default worker stack via `TKY_FIBER_STACK_KB`) protected by a bottom `PROT_NONE` guard page via `mprotect` so overflows fault deterministically. Generated code passes an explicit `TkyFiberCtx*` carrying `cancelled`, `_Atomic uint32_t cancel_mask_depth` (masking cancellation inside uninterruptible `Scope` finalizers), `worker_id`, `fuel`, and `reductions`.
 
