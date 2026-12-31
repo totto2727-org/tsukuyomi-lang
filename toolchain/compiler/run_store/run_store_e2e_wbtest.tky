@@ -1,0 +1,82 @@
+-- Whitebox E2E tests for RunStore git-backed immutable multi-run, dirty baseline guard, pin lookup, and ancestor fallback.
+
+fn rsE2eExpectStoreOk : Result a RunStoreError -> a with { Test }
+fn rsE2eExpectStoreOk res =
+  match res with
+    | Ok v -> v
+    | Err e -> @test.fail ("unexpected store error [" ++ e.code ++ "]: " ++ e.message)
+
+fn rsE2eTestProv : String -> String -> String -> Bool -> RunProvenance
+fn rsE2eTestProv runId sha br dirty =
+  RunProvenance {
+    runId = runId, commitSha = sha, branch = br, treeDirty = dirty,
+    worktreeDigest = if dirty then "dirty-abc" else "clean",
+    toolchainDigest = "tky-test",
+    host = RunHostInfo { os = "linux", arch = "x86_64", cpuModel = "EPYC Test", cpuSlug = "x86_64-epyc-test", cores = 8 },
+    timestampUtc = "2026-12-29T00:00:00Z"
+  }
+
+fn rsE2eRunGit : Array String -> Int with { Proc }
+fn rsE2eRunGit args =
+  let (rc, _, _) = @proc.capture "git" args |> catch | IoError { message = _ } -> (127, "", "")
+  rc
+
+fn rsE2eGitOut : Array String -> String with { Proc }
+fn rsE2eGitOut args =
+  let (_, out, _) = @proc.capture "git" args |> catch | IoError { message = _ } -> (127, "", "")
+  @str.trim out
+
+test "immutable multi-run, dirty baseline guard, pin lookup, and ancestor fallback" =
+  let ok = (
+    let _ = @fs.mkdirAll "/tmp/tky-snapshot-tests"
+    let root = @fs.mkdtemp "/tmp/tky-snapshot-tests/rs-unit-XXXXXX"
+    let repo = rsJoin root "repo"
+    let storeDir = rsJoin root "store"
+    let _ = @fs.mkdirAll repo
+    let _ = @test.assertEq (rsE2eRunGit ["-C", repo, "init", "-b", "main"]) 0
+    let _ = @test.assertEq (rsE2eRunGit ["-C", repo, "config", "commit.gpgsign", "false"]) 0
+    let _ = @test.assertEq (rsE2eRunGit ["-C", repo, "config", "user.name", "Tky Test"]) 0
+    let _ = @test.assertEq (rsE2eRunGit ["-C", repo, "config", "user.email", "t@t.local"]) 0
+    let _ = @fs.writeFile (rsJoin repo "a.txt") "v1"
+    let _ = @test.assertEq (rsE2eRunGit ["-C", repo, "add", "."]) 0
+    let _ = @test.assertEq (rsE2eRunGit ["-C", repo, "commit", "-m", "c1"]) 0
+    let sha1 = rsE2eGitOut ["-C", repo, "rev-parse", "HEAD"]
+    let cfg = RunStoreConfig {
+      backend = StoreLocal, repoDir = repo, storeDir = storeDir, repoUrl = "",
+      branch = "main", prefix = "ci", cacheDir = "", cacheRepoDir = "",
+      offline = false, noSync = false, upload = false
+    }
+    let part = RunPartition { kind = KindTestUnit, targetProfile = "native-dev", scope = "demo", hostCpu = "cpuA" }
+    let r1 = emptyRunRecord part (rsE2eTestProv "run_clean_1" sha1 "main" false)
+    let rDirty = emptyRunRecord part (rsE2eTestProv "run_dirty_2" sha1 "main" true)
+    let _ = (
+      let w1 = rsE2eExpectStoreOk (RunStore.writeRun cfg r1 "# clean\n")
+      let _ = @test.assertTrue w1.updatedBaseline
+      let w2 = rsE2eExpectStoreOk (RunStore.writeRun cfg rDirty "# dirty\n")
+      let _ = @test.assertTrue (not w2.updatedBaseline)
+      let dup = RunStore.writeRun cfg r1 ""
+      let dupOk =
+        match dup with
+          | Err _ -> true
+          | Ok _ -> false
+      let _ = @test.assertTrue dupOk
+      let bClean = rsE2eExpectStoreOk (RunStore.resolveRef cfg part sha1 "" false repo)
+      let _ = @test.assertEq bClean.runId "run_clean_1"
+      let _ = @test.assertTrue (not bClean.treeDirty)
+      let bPin = rsE2eExpectStoreOk (RunStore.resolveRef cfg part (sha1 ++ "#run_dirty_2") "" false repo)
+      let _ = @test.assertEq bPin.runId "run_dirty_2"
+      let _ = @test.assertEq bPin.source "exact-pin"
+      let _ = @fs.writeFile (rsJoin repo "a.txt") "v2"
+      let _ = @test.assertEq (rsE2eRunGit ["-C", repo, "add", "."]) 0
+      let _ = @test.assertEq (rsE2eRunGit ["-C", repo, "commit", "-m", "c2"]) 0
+      let bAnc = rsE2eExpectStoreOk (RunStore.resolveRef cfg part "auto" "" false repo)
+      let _ = @test.assertEq bAnc.source "ancestor"
+      @test.assertEq bAnc.commitSha sha1
+    ) |> Effect.provide DefaultRunStoreLayer
+    let _ = @fs.removeAll root
+    true
+  ) |> catch | IoError { message } -> (
+    let _ = @io.eprintln message
+    false
+  )
+  @test.assertTrue ok
