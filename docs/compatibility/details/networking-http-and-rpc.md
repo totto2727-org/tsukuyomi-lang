@@ -79,7 +79,7 @@ URL/URI, IP/CIDR, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.0 (in
 - Effect signature: ! [HttpError] with { HttpClient } / ! [HttpServerError] with { LoopbackHttpServer }
 - Layer / Scope / Stream contract: Selective-link native tokio/reqwest/rustls HTTP/1.1 & HTTP/2 client, ntex SO_REUSEPORT loopback server, and TLS proxy with SSRF/redirect/header security guards and zero curl subprocess dependency.
 - FSL spec: `std/http_native/http_client_security_guard.fsl`
-- Tests: `std/http_native/http_tls_test.tky`, `std/http_native/http_tls_integration_e2e_test.tky`, `std/http_native/transport_test.tky`, `std/http_native/loopback_router_integration_e2e_test.tky`, `std/http_native/fullstack_e2e_test.tky`, `std/http_native/http_client_security_guard.testplan.json`, `std/http/http2_frame_dos_guard.testplan.json`
+- Tests: `std/http_native/http_tls_test.tky`, `std/http_native/http_tls_integration_e2e_test.tky`, `std/http_native/transport_e2e_test.tky`, `std/http_native/loopback_router_integration_e2e_test.tky`, `std/http_native/fullstack_e2e_test.tky`, `std/http_native/http_client_security_guard.testplan.json`, `std/http/http2_frame_dos_guard.testplan.json`
 
 #### Key APIs
 

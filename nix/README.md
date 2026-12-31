@@ -57,7 +57,7 @@ The first package command runs unit cases. The second runs only files that end i
 
 The `ci`, `ci-tky`, `test`, `workspace-test` and `packages` tasks run without live scenarios. Use `test-compat` to test the slug validator directly. Run `bash scripts/dev.sh check-compat` explicitly to compare generated files with their inputs. Use `test-e2e` for the same document check, the invalid-slug CLI diagnostic, toolchain cases, external projects, host bridges, demos and editor integration. It can run commands, use the network and access the clipboard. Select the E2E input on a manual CI run for the release matrix. Pull requests, pushes and merge queues do not select it. Keep the [distribution checks](../toolchain/BOOTSTRAP.md) separate.
 
-The combined `ci workspace-test` run selects the slug package and the toolchain root once, then adds the `examples/parallel_demo` directory. The E2E task selects the toolchain root and the external CLI packages (`projects/cli/tdu` and `projects/cli/tfd`). When adding an external E2E package, update the list in `dev.tkyx` and run `(cd toolchain && tky test --no-sync --e2e tests/repo_verify)`.
+The combined `ci workspace-test` run selects the slug package and the toolchain root once, then adds the `examples/parallel_demo` directory. The E2E task selects the toolchain root and the standalone E2E test suites (`tests/repo_verify`, `tests/bridge_replay`, and FFI demo tests). When adding an external E2E package, update the list in `dev.tkyx` and run `(cd toolchain && tky test --no-sync --e2e tests/repo_verify)`.
 
 For an isolated VM snapshot test, set `CASEYARD_UNKERNEL_EROFS` to the guest image and run `bash scripts/dev.sh test-e2e-snapshot` on a VM-capable host. The separate `test-e2e-vm` task runs defensive QA.
 

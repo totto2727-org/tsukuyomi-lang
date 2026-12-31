@@ -32,7 +32,6 @@ const internalNoisePatterns = [
   { label: "examples/ path", re: /\bexamples\// },
   { label: "pokedex demo ref", re: /pokedex/i },
   { label: "toolchain/ internal path", re: /\btoolchain\// },
-  { label: "projects/cli internal path", re: /\bprojects\/cli\b/ },
   { label: "projects/vscode internal path", re: /\bprojects\/vscode\b/ },
   { label: "docs/COMPATIBILITY.md ref", re: /docs\/COMPATIBILITY\.md/ },
   { label: "docs/DESIGN.md ref", re: /docs\/DESIGN\.md/ },
