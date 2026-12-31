@@ -1,0 +1,252 @@
+-- Preseed and graph-reordering helpers for eliminating duplicate non-test DAG compilation under `tky check`.
+
+pub(all) record PreseededPkgState {
+  checked : @types.CheckedPkg,
+  unit : @mir.PkgMirUnit,
+  semHash : String
+}
+
+pub(all) record NormalCheckSnapshot {
+  pkgs : Array @pkg.PackageInfo,
+  checkedPkgs : Array @types.CheckedPkg,
+  units : Array @mir.PkgMirUnit,
+  semHashesByPath : Map String String
+}
+
+pub fn makeNormalCheckSnapshot : @pkg.WorkspaceGraph -> IncFrontendMirResult -> NormalCheckSnapshot with { Mut }
+pub fn makeNormalCheckSnapshot normalGraph normalRes =
+  NormalCheckSnapshot {
+    pkgs = normalGraph.packages,
+    checkedPkgs = normalRes.checked.packages,
+    units = normalRes.units,
+    semHashesByPath = @mutableMap.toMap normalRes.semHashesByPath
+  }
+
+fn clonePkgWithId : @pkg.PackageInfo -> Int -> @pkg.PackageInfo
+fn clonePkgWithId p pid =
+  @pkg.PackageInfo {
+    pkgId = pid,
+    path = p.path,
+    dir = p.dir,
+    isMain = p.isMain,
+    isStd = p.isStd,
+    supportedTargets = p.supportedTargets,
+    activeTarget = p.activeTarget,
+    imports = p.imports,
+    testImports = p.testImports,
+    preludes = p.preludes,
+    redundantStdPreludeLine = p.redundantStdPreludeLine,
+    cSources = p.cSources,
+    nativeLibs = p.nativeLibs,
+    linkFlags = p.linkFlags,
+    darwinLinkFlags = p.darwinLinkFlags,
+    linuxLinkFlags = p.linuxLinkFlags,
+    e2eForeign = p.e2eForeign,
+    jsHosts = p.jsHosts,
+    witPlugs = p.witPlugs,
+    bridges = p.bridges,
+    snapshots = p.snapshots,
+    runStore = p.runStore,
+    sourceFiles = p.sourceFiles,
+    wbtestFiles = p.wbtestFiles,
+    bbtestFiles = p.bbtestFiles
+  }
+
+fn markDepsTainted :
+  Array @pkg.PackageInfo -> Bool -> MutableMap String Bool ->
+  Int -> Bool -> Bool with { Mut }
+fn markDepsTainted pkgs testImpCheck tainted i changed =
+  if i < 0 || i >= @array.len pkgs then changed
+  else
+    let p = @array.at pkgs i
+    if @mutableMap.has tainted p.path then
+      markDepsTainted pkgs testImpCheck tainted (i + 1) changed
+    else
+      let hitImp = @array.fold (\acc spec -> acc || @mutableMap.has tainted (spec : @pkg.ImportSpec).path) false p.imports
+      let hitTestImp =
+        if testImpCheck then @array.fold (\acc spec -> acc || @mutableMap.has tainted (spec : @pkg.ImportSpec).path) false p.testImports
+        else false
+      let hitPre = @array.fold (\acc pre -> acc || @mutableMap.has tainted pre) false p.preludes
+      if hitImp || hitTestImp || hitPre then
+        let _ = @mutableMap.set tainted p.path true
+        markDepsTainted pkgs testImpCheck tainted (i + 1) true
+      else
+        markDepsTainted pkgs testImpCheck tainted (i + 1) changed
+
+fn closeTaintedFixpoint : Array @pkg.PackageInfo -> Bool -> MutableMap String Bool -> Unit with { Mut }
+fn closeTaintedFixpoint pkgs testImpCheck tainted =
+  if markDepsTainted pkgs testImpCheck tainted 0 false then
+    closeTaintedFixpoint pkgs testImpCheck tainted
+  else ()
+
+fn pushBucketLoop : Array @pkg.PackageInfo -> Int -> MutableMap String Bool -> MutableArray @pkg.PackageInfo -> MutableArray @pkg.PackageInfo -> MutableArray @pkg.PackageInfo -> Unit with { Mut }
+fn pushBucketLoop pkgs i testTainted stdVec cleanVec dirtyVec =
+  if i < 0 || i >= @array.len pkgs then ()
+  else
+    let p = @array.at pkgs i
+    let _ =
+      if p.isStd then @mutableArray.push stdVec p
+      else if @mutableMap.has testTainted p.path then @mutableArray.push dirtyVec p
+      else @mutableArray.push cleanVec p
+    pushBucketLoop pkgs (i + 1) testTainted stdVec cleanVec dirtyVec
+
+fn appendReindexed : MutableArray @pkg.PackageInfo -> Int -> MutableArray @pkg.PackageInfo -> MutableMap String Int -> Int -> Int with { Mut }
+fn appendReindexed src i dst byPath nextId =
+  if i < 0 || i >= @mutableArray.len src then nextId
+  else
+    let p = clonePkgWithId (@mutableArray.at src i) nextId
+    let _ = @mutableArray.push dst p
+    let _ = @mutableMap.set byPath p.path nextId
+    appendReindexed src (i + 1) dst byPath (nextId + 1)
+
+pub fn orderCheckNormalGraph : @pkg.WorkspaceGraph -> @pkg.WorkspaceGraph with { Mut }
+pub fn orderCheckNormalGraph graph =
+  let testTainted = @mutableMap.new ()
+  let _ = @array.fold (\_ item ->
+    let p : @pkg.PackageInfo = item
+    if pkgIsTestHolder p then @mutableMap.set testTainted p.path true else ()) () graph.packages
+  let _ = closeTaintedFixpoint graph.packages false testTainted
+  let stdVec = @mutableArray.new ()
+  let cleanVec = @mutableArray.new ()
+  let dirtyVec = @mutableArray.new ()
+  let _ = pushBucketLoop graph.packages 0 testTainted stdVec cleanVec dirtyVec
+  let ordered = @mutableArray.new ()
+  let byPath = @mutableMap.new ()
+  let id1 = appendReindexed stdVec 0 ordered byPath 0
+  let id2 = appendReindexed cleanVec 0 ordered byPath id1
+  let _ = appendReindexed dirtyVec 0 ordered byPath id2
+  @pkg.WorkspaceGraph {
+    moduleName = graph.moduleName,
+    rootDir = graph.rootDir,
+    packages = @mutableArray.toArray ordered,
+    byPath = byPath,
+    reqSpecs = graph.reqSpecs,
+    moduleDirs = graph.moduleDirs
+  }
+
+fn sameStrArr : Array String -> Array String -> Int -> Bool
+fn sameStrArr a b i =
+  if @array.len a != @array.len b then false
+  else if i < 0 || i >= @array.len a then true
+  else if @array.at a i != @array.at b i then false
+  else sameStrArr a b (i + 1)
+
+fn sameImportArr : Array @pkg.ImportSpec -> Array @pkg.ImportSpec -> Int -> Bool
+fn sameImportArr a b i =
+  if @array.len a != @array.len b then false
+  else if i < 0 || i >= @array.len a then true
+  else
+    let ia = @array.at a i
+    let ib = @array.at b i
+    if ia.path != ib.path || ia.alias != ib.alias then false
+    else sameImportArr a b (i + 1)
+
+fn sameNormalPkgShape : @pkg.PackageInfo -> @pkg.PackageInfo -> Bool
+fn sameNormalPkgShape a b =
+  a.isMain == b.isMain
+    && a.isStd == b.isStd
+    && a.activeTarget == b.activeTarget
+    && sameStrArr a.sourceFiles b.sourceFiles 0
+    && sameImportArr a.imports b.imports 0
+    && sameStrArr a.preludes b.preludes 0
+
+fn takeCleanPrefix :
+  Array @pkg.PackageInfo -> Int -> MutableMap String @pkg.PackageInfo -> MutableMap String Bool ->
+  MutableMap String @types.CheckedPkg -> MutableMap Int @mir.PkgMirUnit -> MutableMap String String ->
+  MutableArray @pkg.PackageInfo -> MutableMap String Bool -> MutableMap Int PreseededPkgState -> Unit with { Mut }
+fn takeCleanPrefix normPkgs i testByPath tainted normCheckedByPath normUnitsById semHashes prefixVec inPrefix preseedOut =
+  if i < 0 || i >= @array.len normPkgs then ()
+  else
+    let np = @array.at normPkgs i
+    if not (@mutableMap.has testByPath np.path) || @mutableMap.has tainted np.path then ()
+    else
+      match @mutableMap.getOpt normCheckedByPath np.path with
+        | None -> ()
+        | Some cp ->
+          match @mutableMap.getOpt normUnitsById np.pkgId with
+            | None -> ()
+            | Some unit ->
+              match @mutableMap.getOpt semHashes np.path with
+                | None -> ()
+                | Some sh ->
+                  let _ = @mutableArray.push prefixVec np
+                  let _ = @mutableMap.set inPrefix np.path true
+                  let _ = @mutableMap.set preseedOut np.pkgId (PreseededPkgState { checked = cp, unit = unit, semHash = sh })
+                  takeCleanPrefix normPkgs (i + 1) testByPath tainted normCheckedByPath normUnitsById semHashes prefixVec inPrefix preseedOut
+
+pub fn buildTestReuseGraphAndPreseed :
+  NormalCheckSnapshot -> @pkg.WorkspaceGraph ->
+  (@pkg.WorkspaceGraph, Map Int PreseededPkgState, Map String Bool) with { Mut }
+pub fn buildTestReuseGraphAndPreseed normSnap testGraph =
+  let normByPath = @mutableMap.new ()
+  let _ = @array.fold (\_ item ->
+    let p : @pkg.PackageInfo = item
+    @mutableMap.set normByPath p.path p) () normSnap.pkgs
+  let testByPath = @mutableMap.new ()
+  let _ = @array.fold (\_ item ->
+    let p : @pkg.PackageInfo = item
+    @mutableMap.set testByPath p.path p) () testGraph.packages
+  let normCheckedByPath = @mutableMap.new ()
+  let _ = @array.fold (\_ item ->
+    let cp : @types.CheckedPkg = item
+    @mutableMap.set normCheckedByPath cp.path cp) () normSnap.checkedPkgs
+  let normUnitsById = @mutableMap.new ()
+  let _ = @array.fold (\_ item ->
+    let u : @mir.PkgMirUnit = item
+    @mutableMap.set normUnitsById u.pkgId u) () normSnap.units
+  let semHashesMut = @mutableMap.fromMap normSnap.semHashesByPath
+  let tainted = @mutableMap.new ()
+  let testHolderTainted = @mutableMap.new ()
+  let _ = @array.fold (\_ item ->
+    let p : @pkg.PackageInfo = item
+    let isHolder = pkgIsTestHolder p
+    let _ = if isHolder then @mutableMap.set testHolderTainted p.path true else ()
+    match @mutableMap.getOpt normByPath p.path with
+      | None -> @mutableMap.set tainted p.path true
+      | Some np ->
+        if isHolder || (not (sameNormalPkgShape p np)) || (not (@mutableMap.has normCheckedByPath p.path)) || (not (@mutableMap.has normUnitsById np.pkgId)) || (not (@mutableMap.has semHashesMut p.path)) then
+          @mutableMap.set tainted p.path true
+        else ()) () testGraph.packages
+  let _ = closeTaintedFixpoint testGraph.packages true tainted
+  let _ = closeTaintedFixpoint testGraph.packages true testHolderTainted
+  let prefixVec = @mutableArray.new ()
+  let inPrefix = @mutableMap.new ()
+  let preseedMut = @mutableMap.new ()
+  let _ = takeCleanPrefix normSnap.pkgs 0 testByPath tainted normCheckedByPath normUnitsById semHashesMut prefixVec inPrefix preseedMut
+  let suffixVec = @mutableArray.new ()
+  let isolated = @mutableMap.new ()
+  let _ = @array.fold (\_ item ->
+    let p : @pkg.PackageInfo = item
+    if @mutableMap.has inPrefix p.path then ()
+    else
+      let _ = @mutableArray.push suffixVec p
+      if pkgIsTestHolder p || @mutableMap.has testHolderTainted p.path || ((not p.isStd) && not (@mutableMap.has normByPath p.path)) then
+        @mutableMap.set isolated p.path true
+      else ()) () testGraph.packages
+  let ordered = @mutableArray.new ()
+  let byPath = @mutableMap.new ()
+  let id1 = appendReindexed prefixVec 0 ordered byPath 0
+  let _ = appendReindexed suffixVec 0 ordered byPath id1
+  let reuseGraph = @pkg.WorkspaceGraph {
+    moduleName = testGraph.moduleName,
+    rootDir = testGraph.rootDir,
+    packages = @mutableArray.toArray ordered,
+    byPath = byPath,
+    reqSpecs = testGraph.reqSpecs,
+    moduleDirs = testGraph.moduleDirs
+  }
+  (reuseGraph, @mutableMap.toMap preseedMut, @mutableMap.toMap isolated)
+
+pub fn isolateTestCacheEntries : Array @cache.PkgCacheEntry -> Map String Bool -> String -> Array @cache.PkgCacheEntry
+pub fn isolateTestCacheEntries entries isolatedPaths modeTag =
+  @array.map (\item ->
+    let e : @cache.PkgCacheEntry = item
+    if @map.has isolatedPaths e.pkgPath then
+      @cache.PkgCacheEntry {
+        pkgPath = e.pkgPath,
+        ownKey = @cache.hashString (e.ownKey ++ "|" ++ modeTag),
+        pkgHash = e.pkgHash,
+        cacheFile = e.cacheFile,
+        hit = false
+      }
+    else e) entries

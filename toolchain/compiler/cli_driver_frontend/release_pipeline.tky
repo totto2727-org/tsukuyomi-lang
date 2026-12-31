@@ -4,15 +4,10 @@
 -- On a Stage 2 miss after a Stage 1 .rel.iface hit, the single package is re-inferred on demand to recover full function bodies.
 
 record PendingRelIface {
-  base : String,
-  pkg : @pkg.PackageInfo,
-  entry : @cache.PkgCacheEntry,
-  feSemKey : String,
-  layoutKey : String,
-  checkedPkg : @types.CheckedPkg,
-  idCounts : @types.WavePkgIds,
-  feSemHash : String,
-  summary : @types.PkgContractSummary
+  metaPath : String,
+  ifacePath : String,
+  rawIface : String,
+  metaRaw : String
 }
 
 record PendingRelMir {
@@ -64,31 +59,68 @@ fn computeBridgesDigest bridgesOpt =
 
 fn publishRelIface : PendingRelIface -> Unit ! [IoError] with { Fs, Mut, @cache.CacheOs }
 fn publishRelIface item =
-  let safe = @pkg.sanitizeIdent item.pkg.path
-  let metaDir = @cli_driver_util.joinPath item.base "meta"
-  let ifaceDir = @cli_driver_util.joinPath item.base "ifaces"
-  let _ = @fs.mkdirAll metaDir
-  let _ = @fs.mkdirAll ifaceDir
-  let metaPath = @cli_driver_util.joinPath metaDir (safe ++ "_" ++ item.entry.ownKey ++ "_p" ++ @int.toString item.pkg.pkgId ++ ".meta")
-  let ifacePath = @cli_driver_util.joinPath ifaceDir (safe ++ "_" ++ item.feSemKey ++ "_p" ++ @int.toString item.pkg.pkgId ++ ".rel.iface")
-  let rawIface = @types.serializePkgIfaceFull item.checkedPkg item.layoutKey item.feSemHash [] [] item.summary
-  let _ = @cli_driver_util.publishCacheFile ifacePath rawIface
-  @cli_driver_util.publishCacheFile metaPath (@int.toString item.idCounts.errors ++ ":" ++ @int.toString item.idCounts.caps)
+  let _ = @fs.mkdirAll (@cli_driver_util.dirNamePath item.metaPath)
+  let _ = @fs.mkdirAll (@cli_driver_util.dirNamePath item.ifacePath)
+  let _ = @cli_driver_util.publishCacheFile item.ifacePath item.rawIface
+  @cli_driver_util.publishCacheFile item.metaPath item.metaRaw
 
-fn flushRelIfaces : Array PendingRelIface -> Int -> Unit ! [IoError] with { Fs, Mut, @cache.CacheOs }
+fn forkFlushRelIfaces : Array PendingRelIface -> Int -> Queue String -> Array (Fiber Unit) -> Array (Fiber Unit) with { Fs, Mut, Async, @cache.CacheOs }
+fn forkFlushRelIfaces items i errQ acc =
+  if i < 0 || i >= @array.len items then acc
+  else
+    let item = @array.at items i
+    let f = @fiber.fork (\() ->
+      let msg =
+        (
+          let _ = publishRelIface item
+          ""
+        ) |> catch | IoError { message } -> message
+      @queue.offer errQ msg)
+    forkFlushRelIfaces items (i + 1) errQ (@array.concat [f] acc)
+
+fn flushRelIfaces : Array PendingRelIface -> Int -> Unit ! [IoError] with { Fs, Mut, Async, @cache.CacheOs }
 fn flushRelIfaces items i =
-  if i < 0 || i >= @array.len items then ()
+  if i == 0 && @array.len items > 1 && @parallelism.jobs () > 1 then
+    let errQ = @queue.unbounded ()
+    let fibers = forkFlushRelIfaces items 0 errQ []
+    let _ = joinAllFibersList fibers 0
+    let errMsg = drainFlushErrs errQ (@array.len items) ""
+    if @str.len errMsg > 0 then raise (IoError { message = errMsg }) else ()
+  else if i < 0 || i >= @array.len items then ()
   else
     let _ = publishRelIface (@array.at items i)
     flushRelIfaces items (i + 1)
 
-fn flushRelMirs : Array PendingRelMir -> Int -> Unit ! [IoError] with { Fs, Mut, @cache.CacheOs }
-fn flushRelMirs items i =
-  if i < 0 || i >= @array.len items then ()
+fn publishRelMir : PendingRelMir -> Unit ! [IoError] with { Fs, Mut, @cache.CacheOs }
+fn publishRelMir item =
+  let _ = @fs.mkdirAll (@cli_driver_util.dirNamePath item.mirPath)
+  @cli_driver_util.publishCacheFile item.mirPath item.rawMir
+
+fn forkFlushRelMirs : Array PendingRelMir -> Int -> Queue String -> Array (Fiber Unit) -> Array (Fiber Unit) with { Fs, Mut, Async, @cache.CacheOs }
+fn forkFlushRelMirs items i errQ acc =
+  if i < 0 || i >= @array.len items then acc
   else
     let item = @array.at items i
-    let _ = @fs.mkdirAll (@cli_driver_util.dirNamePath item.mirPath)
-    let _ = @cli_driver_util.publishCacheFile item.mirPath item.rawMir
+    let f = @fiber.fork (\() ->
+      let msg =
+        (
+          let _ = publishRelMir item
+          ""
+        ) |> catch | IoError { message } -> message
+      @queue.offer errQ msg)
+    forkFlushRelMirs items (i + 1) errQ (@array.concat [f] acc)
+
+fn flushRelMirs : Array PendingRelMir -> Int -> Unit ! [IoError] with { Fs, Mut, Async, @cache.CacheOs }
+fn flushRelMirs items i =
+  if i == 0 && @array.len items > 1 && @parallelism.jobs () > 1 then
+    let errQ = @queue.unbounded ()
+    let fibers = forkFlushRelMirs items 0 errQ []
+    let _ = joinAllFibersList fibers 0
+    let errMsg = drainFlushErrs errQ (@array.len items) ""
+    if @str.len errMsg > 0 then raise (IoError { message = errMsg }) else ()
+  else if i < 0 || i >= @array.len items then ()
+  else
+    let _ = publishRelMir (@array.at items i)
     flushRelMirs items (i + 1)
 
 fn prependRelIfaceImm : PendingRelIface -> Array PendingRelIface -> Array PendingRelIface
@@ -241,10 +273,14 @@ fn runRelFeWorker modName pkgs allImports p imps mode e base feSemKey layoutKey 
               let feSemHash = computeStrictCutoffFeSemHashWithDeps inferRes.pkg depFePairs
               let pendingOpt =
                 if cacheEligible && @array.len inferRes.diags == 0 && @types.isPkgInterfaceCacheable inferRes.pkg then
+                  let safe = @pkg.sanitizeIdent p.path
+                  let rwMetaPath = @cli_driver_util.joinPath3 base "meta" (safe ++ "_" ++ e.ownKey ++ "_p" ++ @int.toString p.pkgId ++ ".meta")
+                  let rwIfacePath = @cli_driver_util.joinPath3 base "ifaces" (safe ++ "_" ++ feSemKey ++ "_p" ++ @int.toString p.pkgId ++ ".rel.iface")
+                  let idCounts = @types.countDeclIds prep.decls
+                  let rawIface = @types.serializePkgIfaceFull inferRes.pkg layoutKey feSemHash [] [] summary
+                  let metaRaw = @int.toString idCounts.errors ++ ":" ++ @int.toString idCounts.caps
                   Some (PendingRelIface {
-                    base = base, pkg = p, entry = e, feSemKey = feSemKey, layoutKey = layoutKey,
-                    checkedPkg = inferRes.pkg, idCounts = @types.countDeclIds prep.decls,
-                    feSemHash = feSemHash, summary = summary
+                    metaPath = rwMetaPath, ifacePath = rwIfacePath, rawIface = rawIface, metaRaw = metaRaw
                   })
                 else None
               RelFeCompiled p.pkgId inferRes prep feSemHash summary ioMs parseMs tcTotalMs pendingOpt
@@ -716,6 +752,7 @@ fn runDagReleaseReuse modName rootDir pkgs byPathMap mode entryByPathMap globalV
     IncFrontendMirResult {
       checked = ws, units = [], accumFastFns = @mutableMap.new (), allArities = @mutableMap.new (),
       diags = sortedDiags, totalityErr = "", sources = allSourcesMut, semKeysByPath = @mutableMap.fromMap feSt.feSemKeys,
+      semHashesByPath = @mutableMap.new (),
       packagesCached = 0, packagesCompiled = @array.len pkgs, packagesCutoff = 0,
       ifaceIoMs = @ref.get feSt.ifaceIoMs, parseMs = @ref.get feSt.parseMs, typecheckMs = @ref.get feSt.tcMs,
       mirIoMs = 0, mirLowerMs = 0
@@ -766,6 +803,7 @@ fn runDagReleaseReuse modName rootDir pkgs byPathMap mode entryByPathMap globalV
       totalityErr = "",
       sources = allSourcesMut,
       semKeysByPath = @mutableMap.fromMap feSt.feSemKeys,
+      semHashesByPath = @mutableMap.new (),
       packagesCached = @ref.get mirSt.cached,
       packagesCompiled = @ref.get mirSt.compiled,
       packagesCutoff = @ref.get mirSt.cutoff,
@@ -985,6 +1023,7 @@ fn runIncReleaseReuse modName rootDir pkgs byPathMap mode entryByPathMap globalV
     IncFrontendMirResult {
       checked = ws, units = [], accumFastFns = @mutableMap.new (), allArities = @mutableMap.new (),
       diags = sortedDiags, totalityErr = "", sources = allSources, semKeysByPath = feSemKeys,
+      semHashesByPath = @mutableMap.new (),
       packagesCached = 0, packagesCompiled = @array.len pkgs, packagesCutoff = 0,
       ifaceIoMs = @ref.get ifaceIoMs, parseMs = @ref.get parseMs, typecheckMs = @ref.get tcMs,
       mirIoMs = 0, mirLowerMs = 0
@@ -1019,7 +1058,8 @@ fn runIncReleaseReuse modName rootDir pkgs byPathMap mode entryByPathMap globalV
     }
     let acc = runSeqRelMirLoop modName pkgs allImports 0 wsPkgsImm errMapImm capMapImm mode entryByPathMap globalV1 stdCacheDir wsHasMain mainDirectMap skipTestPkgs narrowArrays bridgesOpt bridgesDigest elideMapImm fcImm stdPaths idsImm layoutsImm prepsImm feSemKeysImm ifaceHitImm checkedImm acc0 mirIoMs tcExtraMs mirLowMs cached compiled cutoff
     let tPub0 = @clock.nowMs ()
-    let _ = flushRelIfaces (@mutableArray.toArray pendingIfaces) 0
+    let pendIfacesImm = @mutableArray.toArray pendingIfaces
+    let _ = flushRelIfaces pendIfacesImm 0
     let _ = flushRelMirs acc.pendingMirs 0
     let pubMs = @clock.nowMs () - tPub0
     IncFrontendMirResult {
@@ -1029,6 +1069,7 @@ fn runIncReleaseReuse modName rootDir pkgs byPathMap mode entryByPathMap globalV
       allArities = @mutableMap.fromMap acc.allArities,
       diags = sortedDiags, totalityErr = "",
       sources = allSources, semKeysByPath = feSemKeys,
+      semHashesByPath = @mutableMap.new (),
       packagesCached = @ref.get cached, packagesCompiled = @ref.get compiled, packagesCutoff = @ref.get cutoff,
       ifaceIoMs = @ref.get ifaceIoMs, parseMs = @ref.get parseMs, typecheckMs = @ref.get tcMs + @ref.get tcExtraMs,
       mirIoMs = @ref.get mirIoMs + pubMs, mirLowerMs = @ref.get mirLowMs

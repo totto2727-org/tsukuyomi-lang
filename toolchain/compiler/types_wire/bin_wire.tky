@@ -1,0 +1,606 @@
+-- Compact binary wire codec, string table, span recorder, and syntactic contract-inline predicates (.iface v18).
+
+pub(all) record IfaceWriter {
+  buf : MutableBuffer,
+  binMode : Bool,
+  strs : MutableArray String,
+  strMap : MutableMap String Int,
+  recordSpans : Ref,
+  recordedSpans : MutableMap String Int
+}
+
+pub fn newAsciiIfaceWriter : MutableBuffer -> IfaceWriter with { Mut }
+pub fn newAsciiIfaceWriter b =
+  IfaceWriter {
+    buf = b,
+    binMode = false,
+    strs = @mutableArray.new (),
+    strMap = @mutableMap.new (),
+    recordSpans = @ref.new 0,
+    recordedSpans = @mutableMap.new ()
+  }
+
+pub fn newBinIfaceWriter : Unit -> IfaceWriter with { Mut }
+pub fn newBinIfaceWriter () =
+  IfaceWriter {
+    buf = @mutableBuffer.new (),
+    binMode = true,
+    strs = @mutableArray.new (),
+    strMap = @mutableMap.new (),
+    recordSpans = @ref.new 0,
+    recordedSpans = @mutableMap.new ()
+  }
+
+pub fn setIfaceWriterRecordSpans : IfaceWriter -> Bool -> Unit with { Mut }
+pub fn setIfaceWriterRecordSpans w enabled =
+  @ref.set w.recordSpans (if enabled then 1 else 0)
+
+pub fn ifaceWriterRecordedSpans : IfaceWriter -> MutableMap String Int
+pub fn ifaceWriterRecordedSpans w = w.recordedSpans
+
+pub fn hasBit : Int -> Int -> Bool
+pub fn hasBit mask bit =
+  if bit <= 0 then false else ((mask / bit) % 2) != 0
+
+fn bwPushU16Le : MutableBuffer -> Int -> Unit with { Mut }
+fn bwPushU16Le b v =
+  let _ = @mutableBuffer.pushByte b (v % 256)
+  @mutableBuffer.pushByte b ((v / 256) % 256)
+
+fn bwPushU32Le : MutableBuffer -> Int -> Unit with { Mut }
+fn bwPushU32Le b v =
+  let _ = @mutableBuffer.pushByte b (v % 256)
+  let _ = @mutableBuffer.pushByte b ((v / 256) % 256)
+  let _ = @mutableBuffer.pushByte b ((v / 65536) % 256)
+  @mutableBuffer.pushByte b ((v / 16777216) % 256)
+
+fn bwPushU64Le : MutableBuffer -> Int -> Unit with { Mut }
+fn bwPushU64Le b v =
+  let lo = v % 4294967296
+  let hi = v / 4294967296
+  let _ = bwPushU32Le b lo
+  bwPushU32Le b hi
+
+-- Signed 64-bit tag-encoded integer (pure arithmetic, no -INT64_MIN overflow):
+--   0..119          : 1B  [v]
+--   -8..-1          : 1B  [120 + (-1 - v)]  (120..127)
+--   120..16503      : 2B  [128 + d/256, d%256]  (128..191)
+--   16504..3686519  : 3B  [192 + d/65536, (d/256)%256, d%256]  (192..247)
+--   248             : +u32 LE (3686520..4294967295)
+--   249             : -u16 LE (-65535..-9)
+--   250             : -u32 LE (-4294967295..-65536)
+--   251             : +u64 LE (> 4294967295)
+--   252             : -u64 LE (< -4294967295 && > INT64_MIN)
+--   253             : literal INT64_MIN
+--   254..255        : invalid
+pub fn bwIntRaw : MutableBuffer -> Int -> Unit with { Mut }
+pub fn bwIntRaw b v =
+  let i64Min = (-9223372036854775807) - 1
+  if v >= 0 && v <= 119 then
+    @mutableBuffer.pushByte b v
+  else if v >= -8 && v <= -1 then
+    @mutableBuffer.pushByte b (120 + (-1 - v))
+  else if v >= 120 && v <= 16503 then
+    let d = v - 120
+    let _ = @mutableBuffer.pushByte b (128 + d / 256)
+    @mutableBuffer.pushByte b (d % 256)
+  else if v >= 16504 && v <= 3686519 then
+    let d = v - 16504
+    let _ = @mutableBuffer.pushByte b (192 + d / 65536)
+    let _ = @mutableBuffer.pushByte b ((d / 256) % 256)
+    @mutableBuffer.pushByte b (d % 256)
+  else if v > 3686519 && v <= 4294967295 then
+    let _ = @mutableBuffer.pushByte b 248
+    bwPushU32Le b v
+  else if v == i64Min then
+    @mutableBuffer.pushByte b 253
+  else if v > 4294967295 then
+    let _ = @mutableBuffer.pushByte b 251
+    bwPushU64Le b v
+  else
+    let mag = -v
+    if mag <= 65535 then
+      let _ = @mutableBuffer.pushByte b 249
+      bwPushU16Le b mag
+    else if mag <= 4294967295 then
+      let _ = @mutableBuffer.pushByte b 250
+      bwPushU32Le b mag
+    else
+      let _ = @mutableBuffer.pushByte b 252
+      bwPushU64Le b mag
+
+fn brByte : IfaceReader -> Int with { Mut }
+fn brByte r =
+  if not (irOk r) then 0
+  else
+    let p = @ref.get r.pos
+    if p < 0 || p >= r.len then
+      let _ = irFail r
+      0
+    else
+      let b = @str.byteAtOr r.src p (-1)
+      if b < 0 then
+        let _ = irFail r
+        0
+      else
+        let _ = @ref.set r.pos (p + 1)
+        b
+
+fn brReadU16Le : IfaceReader -> Int with { Mut }
+fn brReadU16Le r =
+  let p = @ref.get r.pos
+  if not (irOk r) || p < 0 || r.len - p < 2 then
+    let _ = irFail r
+    0
+  else
+    let b0 = @str.byteAtOr r.src p (-1)
+    let b1 = @str.byteAtOr r.src (p + 1) (-1)
+    let _ = @ref.set r.pos (p + 2)
+    b0 + b1 * 256
+
+fn brReadU32Le : IfaceReader -> Int with { Mut }
+fn brReadU32Le r =
+  let p = @ref.get r.pos
+  if not (irOk r) || p < 0 || r.len - p < 4 then
+    let _ = irFail r
+    0
+  else
+    let b0 = @str.byteAtOr r.src p (-1)
+    let b1 = @str.byteAtOr r.src (p + 1) (-1)
+    let b2 = @str.byteAtOr r.src (p + 2) (-1)
+    let b3 = @str.byteAtOr r.src (p + 3) (-1)
+    let _ = @ref.set r.pos (p + 4)
+    b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+
+fn brReadNonNegI64Le : IfaceReader -> Int with { Mut }
+fn brReadNonNegI64Le r =
+  let p = @ref.get r.pos
+  if not (irOk r) || p < 0 || r.len - p < 8 then
+    let _ = irFail r
+    0
+  else
+    let b7 = @str.byteAtOr r.src (p + 7) (-1)
+    if b7 < 0 || b7 > 127 then
+      let _ = irFail r
+      0
+    else
+      let lo = brReadU32Le r
+      let hi = brReadU32Le r
+      lo + hi * 4294967296
+
+pub fn brIntRaw : IfaceReader -> Int with { Mut }
+pub fn brIntRaw r =
+  if not (irOk r) then 0
+  else
+    let tag = brByte r
+    if not (irOk r) then 0
+    else if tag <= 119 then tag
+    else if tag <= 127 then -1 - (tag - 120)
+    else if tag <= 191 then
+      let b1 = brByte r
+      120 + (tag - 128) * 256 + b1
+    else if tag <= 247 then
+      let b1 = brByte r
+      let b2 = brByte r
+      16504 + (tag - 192) * 65536 + b1 * 256 + b2
+    else if tag == 248 then brReadU32Le r
+    else if tag == 249 then -(brReadU16Le r)
+    else if tag == 250 then -(brReadU32Le r)
+    else if tag == 251 then brReadNonNegI64Le r
+    else if tag == 252 then -(brReadNonNegI64Le r)
+    else if tag == 253 then (-9223372036854775807) - 1
+    else
+      let _ = irFail r
+      0
+
+pub fn bwBoolRaw : MutableBuffer -> Bool -> Unit with { Mut }
+pub fn bwBoolRaw b v = @mutableBuffer.pushByte b (if v then 1 else 0)
+
+pub fn brBoolRaw : IfaceReader -> Bool with { Mut }
+pub fn brBoolRaw r =
+  let b = brByte r
+  if not (irOk r) then false
+  else if b == 0 then false
+  else if b == 1 then true
+  else
+    let _ = irFail r
+    false
+
+pub fn brStrFromIdx : IfaceReader -> Int -> String with { Mut }
+pub fn brStrFromIdx r idx =
+  if not (irOk r) then ""
+  else if idx == -1 then ""
+  else if idx < 0 || idx >= @mutableArray.len r.strs then
+    let _ = irFail r
+    ""
+  else @mutableArray.at r.strs idx
+
+pub fn brStrTable : IfaceReader -> String with { Mut }
+pub fn brStrTable r =
+  let idx = brIntRaw r
+  brStrFromIdx r idx
+
+fn internStrIdx : IfaceWriter -> String -> Int with { Mut }
+fn internStrIdx w s =
+  if @str.len s == 0 then -1
+  else
+    match @mutableMap.getOpt w.strMap s with
+      | Some idx -> idx
+      | None ->
+        let idx = @mutableArray.len w.strs
+        let _ = @mutableArray.push w.strs s
+        let _ = @mutableMap.set w.strMap s idx
+        idx
+
+pub fn finishBinIface : IfaceWriter -> String -> String with { Mut }
+pub fn finishBinIface w ver =
+  let out = @mutableBuffer.new ()
+  let _ = iwStr out ver
+  let n = @mutableArray.len w.strs
+  let _ = bwIntRaw out n
+  let _ = pushStrTable out w.strs 0 n
+  let _ = @mutableBuffer.pushStr out (@mutableBuffer.toString w.buf)
+  @mutableBuffer.toString out
+
+fn pushStrTable : MutableBuffer -> MutableArray String -> Int -> Int -> Unit with { Mut }
+fn pushStrTable out strs i n =
+  if i < 0 || i >= n || i >= @mutableArray.len strs then ()
+  else
+    let s = @mutableArray.at strs i
+    let _ = bwIntRaw out (@str.len s)
+    let _ = @mutableBuffer.pushStr out s
+    pushStrTable out strs (i + 1) n
+
+fn readStrTable : IfaceReader -> Int -> Bool with { Mut }
+fn readStrTable r rem =
+  if rem <= 0 then irOk r
+  else if not (irOk r) then false
+  else
+    let slen = brIntRaw r
+    if not (irOk r) || slen < 0 then
+      let _ = irFail r
+      false
+    else
+      let p = @ref.get r.pos
+      if p < 0 || p > r.len || slen > r.len - p then
+        let _ = irFail r
+        false
+      else
+        let _ = @mutableArray.push r.strs (@str.sliceClamped r.src p (p + slen))
+        let _ = @ref.set r.pos (p + slen)
+        readStrTable r (rem - 1)
+
+pub fn irInitBinV18 : String -> String -> Option IfaceReader with { Mut }
+pub fn irInitBinV18 raw expectVer =
+  let r = newIfaceReader raw
+  let ver = irStr r
+  if not (irOk r) || ver != expectVer then None
+  else
+    let n = brIntRaw r
+    if not (irOk r) || n < 0 || n > r.len then None
+    else if not (readStrTable r n) then None
+    else
+      let _ = @ref.set r.binMode 1
+      Some r
+
+-- ---- Unified ASCII / binary writers ----
+
+pub fn wwInt : IfaceWriter -> Int -> Unit with { Mut }
+pub fn wwInt w v = if w.binMode then bwIntRaw w.buf v else iwInt w.buf v
+
+pub fn wwBool : IfaceWriter -> Bool -> Unit with { Mut }
+pub fn wwBool w v = if w.binMode then bwBoolRaw w.buf v else iwBool w.buf v
+
+pub fn wwStr : IfaceWriter -> String -> Unit with { Mut }
+pub fn wwStr w s =
+  if w.binMode then bwIntRaw w.buf (internStrIdx w s)
+  else iwStr w.buf s
+
+pub fn wwVis : IfaceWriter -> @syntax.Vis -> Unit with { Mut }
+pub fn wwVis w v =
+  match v with
+    | @syntax.VisPrivate -> wwInt w 0
+    | @syntax.VisPub -> wwInt w 1
+    | @syntax.VisPubAll -> wwInt w 2
+
+pub fn wwStrList : IfaceWriter -> Array String -> Int -> Int -> Unit with { Mut }
+pub fn wwStrList w xs i n =
+  if i < 0 || i >= n || i >= @array.len xs then ()
+  else
+    let _ = wwStr w (@array.at xs i)
+    wwStrList w xs (i + 1) n
+
+pub fn wwStrListLen : IfaceWriter -> Array String -> Unit with { Mut }
+pub fn wwStrListLen w xs =
+  let n = @array.len xs
+  let _ = wwInt w n
+  wwStrList w xs 0 n
+
+pub fn wwIntList : IfaceWriter -> Array Int -> Int -> Int -> Unit with { Mut }
+pub fn wwIntList w xs i n =
+  if i < 0 || i >= n || i >= @array.len xs then ()
+  else
+    let _ = wwInt w (@array.at xs i)
+    wwIntList w xs (i + 1) n
+
+pub fn wwIntListLen : IfaceWriter -> Array Int -> Unit with { Mut }
+pub fn wwIntListLen w xs =
+  let n = @array.len xs
+  let _ = wwInt w n
+  wwIntList w xs 0 n
+
+pub fn wwForeignAbi : IfaceWriter -> @syntax.ForeignAbi -> Unit with { Mut }
+pub fn wwForeignAbi w abi =
+  match abi with
+    | @syntax.AbiC -> wwInt w 0
+    | @syntax.AbiRust -> wwInt w 1
+    | @syntax.AbiTs -> wwInt w 2
+    | @syntax.AbiSwift -> wwInt w 3
+    | @syntax.AbiKotlin -> wwInt w 4
+    | @syntax.AbiGo -> wwInt w 5
+    | @syntax.AbiWasm -> wwInt w 6
+
+pub fn wwArities : IfaceWriter -> Array (String, Int) -> Int -> Int -> Unit with { Mut }
+pub fn wwArities w xs i n =
+  if i < 0 || i >= n || i >= @array.len xs then ()
+  else
+    let (sym, arity) = @array.at xs i
+    let _ = wwStr w sym
+    let _ = wwInt w arity
+    wwArities w xs (i + 1) n
+
+pub fn isDummySpan : @syntax.Span -> Bool
+pub fn isDummySpan sp = @str.len sp.file == 0 && sp.line == 0 && sp.col == 0
+
+pub fn wwSpan : IfaceWriter -> @syntax.Span -> Unit with { Mut }
+pub fn wwSpan w sp =
+  if w.binMode then
+    if isDummySpan sp then
+      bwIntRaw w.buf (-2)
+    else
+      let _ =
+        if @ref.get w.recordSpans != 0 then
+          @mutableMap.set w.recordedSpans (sp.file ++ ":" ++ @int.toString sp.line ++ ":" ++ @int.toString sp.col) 1
+        else ()
+      let _ = wwStr w sp.file
+      let _ = bwIntRaw w.buf sp.line
+      bwIntRaw w.buf sp.col
+  else
+    let _ = iwStr w.buf sp.file
+    let _ = iwInt w.buf sp.line
+    iwInt w.buf sp.col
+
+pub fn wwPolyLitRaw : IfaceWriter -> Array (String, Bool, Bool, String, String, @syntax.Span) -> Int -> Int -> Unit with { Mut }
+pub fn wwPolyLitRaw w xs i n =
+  if i < 0 || i >= n || i >= @array.len xs then ()
+  else
+    let (pn, isF, isN, rd, rs, sp) = @array.at xs i
+    let _ = wwStr w pn
+    let _ = wwBool w isF
+    let _ = wwBool w isN
+    let _ = wwStr w rd
+    let _ = wwStr w rs
+    let _ = wwSpan w sp
+    wwPolyLitRaw w xs (i + 1) n
+
+pub fn wwSchemaAliasRaw : IfaceWriter -> Array (String, Array String) -> Int -> Int -> Unit with { Mut }
+pub fn wwSchemaAliasRaw w xs i n =
+  if i < 0 || i >= n || i >= @array.len xs then ()
+  else
+    let (src, names) = @array.at xs i
+    let _ = wwStr w src
+    let _ = wwStrListLen w names
+    wwSchemaAliasRaw w xs (i + 1) n
+
+fn findLastColon : String -> Int -> Int
+fn findLastColon s i =
+  if i < 0 then -1
+  else if @str.byteAtOr s i (-1) == 58 then i
+  else findLastColon s (i - 1)
+
+fn parseDecNonNeg : String -> Int -> Int -> Int -> (Bool, Int)
+fn parseDecNonNeg s i hi acc =
+  if i >= hi then (true, acc)
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b < 48 || b > 57 then (false, 0)
+    else
+      let d = b - 48
+      if acc > 214748364 || (acc == 214748364 && d > 7) then (false, 0)
+      else parseDecNonNeg s (i + 1) hi (acc * 10 + d)
+
+fn parseStrictLocInt : String -> Int -> Int -> (Bool, Int)
+fn parseStrictLocInt s lo hi =
+  let n = hi - lo
+  if n <= 0 then (false, 0)
+  else if n > 1 && @str.byteAtOr s lo (-1) == 48 then (false, 0)
+  else parseDecNonNeg s lo hi 0
+
+pub fn wwLocKey : IfaceWriter -> String -> Unit with { Mut }
+pub fn wwLocKey w k =
+  if not w.binMode then iwStr w.buf k
+  else
+    let n = @str.len k
+    let c2 = findLastColon k (n - 1)
+    let c1 = if c2 > 0 then findLastColon k (c2 - 1) else -1
+    if c1 < 0 || c2 <= c1 + 1 || c2 + 1 >= n then
+      let _ = bwIntRaw w.buf (-2)
+      wwStr w k
+    else
+      let (okL, line) = parseStrictLocInt k (c1 + 1) c2
+      let (okC, col) = parseStrictLocInt k (c2 + 1) n
+      if okL && okC then
+        let file = @str.sliceClamped k 0 c1
+        let _ = wwStr w file
+        let _ = bwIntRaw w.buf line
+        bwIntRaw w.buf col
+      else
+        let _ = bwIntRaw w.buf (-2)
+        wwStr w k
+
+pub fn irLocKey : IfaceReader -> String with { Mut }
+pub fn irLocKey r =
+  if @ref.get r.binMode == 0 then irStr r
+  else
+    let tag = brIntRaw r
+    if tag == -2 then irStr r
+    else
+      let f = brStrFromIdx r tag
+      let l = brIntRaw r
+      let c = brIntRaw r
+      f ++ ":" ++ @int.toString l ++ ":" ++ @int.toString c
+
+-- ---- Conservative syntactic LIA / Prop inline checks mirroring prove/contracts_prop.tky ----
+
+fn isLenContractAlias : String -> Bool
+fn isLenContractAlias a =
+  a == "slab" || a == "array" || a == "mutableArray" || a == "mutableBuffer" || a == "str"
+
+fn isImmutablePathExpr : @syntax.Expr -> Bool
+fn isImmutablePathExpr e =
+  match e with
+    | @syntax.EAnn inner _ _ -> isImmutablePathExpr inner
+    | @syntax.EVar q -> @str.len q.alias == 0
+    | @syntax.EField target _ _ -> isImmutablePathExpr target
+    | _ -> false
+
+fn isPureUnitSyn : @syntax.Expr -> Bool
+fn isPureUnitSyn e =
+  match e with
+    | @syntax.EUnit _ -> true
+    | @syntax.EAnn inner _ _ -> isPureUnitSyn inner
+    | _ -> false
+
+fn allLinExprs : Array @syntax.Expr -> Int -> Int -> (String -> Bool with { Mut }) -> Bool with { Mut }
+fn allLinExprs xs i depth canCallLocal =
+  if i < 0 || i >= @array.len xs then true
+  else if not (exprIsContractInlinableLin (@array.at xs i) depth canCallLocal) then false
+  else allLinExprs xs (i + 1) depth canCallLocal
+
+fn blockIsLin : Array @syntax.Stmt -> Int -> Int -> (String -> Bool with { Mut }) -> Bool with { Mut }
+fn blockIsLin stmts i depth canCallLocal =
+  let n = @array.len stmts
+  if i < 0 || i >= n then false
+  else
+    let isLast = i + 1 == n
+    match @array.at stmts i with
+      | @syntax.StmtLet pat val ->
+        if isLast then false
+        else
+          match pat with
+            | @syntax.PatVar _ _ ->
+              exprIsContractInlinableLin val depth canCallLocal && blockIsLin stmts (i + 1) depth canCallLocal
+            | _ -> false
+      | @syntax.StmtExpr e ->
+        if isLast then exprIsContractInlinableLin e depth canCallLocal else false
+
+pub fn exprIsContractInlinableLin : @syntax.Expr -> Int -> (String -> Bool with { Mut }) -> Bool with { Mut }
+pub fn exprIsContractInlinableLin e depth canCallLocal =
+  if depth > 4 then false
+  else
+    match e with
+      | @syntax.EInt _ _ -> true
+      | @syntax.EAnn inner _ _ -> exprIsContractInlinableLin inner depth canCallLocal
+      | @syntax.EField _ _ _ -> isImmutablePathExpr e
+      | @syntax.EVar q -> @str.len q.alias == 0
+      | @syntax.EUnary op inner _ ->
+        match op with
+          | @syntax.OpNeg -> exprIsContractInlinableLin inner depth canCallLocal
+          | _ -> false
+      | @syntax.EBinary op lhs rhs _ ->
+        match op with
+          | @syntax.OpAdd -> exprIsContractInlinableLin lhs depth canCallLocal && exprIsContractInlinableLin rhs depth canCallLocal
+          | @syntax.OpSub -> exprIsContractInlinableLin lhs depth canCallLocal && exprIsContractInlinableLin rhs depth canCallLocal
+          | @syntax.OpMul -> exprIsContractInlinableLin lhs depth canCallLocal && exprIsContractInlinableLin rhs depth canCallLocal
+          | @syntax.OpDiv -> exprIsContractInlinableLin lhs depth canCallLocal && exprIsContractInlinableLin rhs depth canCallLocal
+          | @syntax.OpMod -> exprIsContractInlinableLin lhs depth canCallLocal && exprIsContractInlinableLin rhs depth canCallLocal
+          | _ -> false
+      | @syntax.EBlock stmts _ -> blockIsLin stmts 0 depth canCallLocal
+      | @syntax.EApp callee args _ ->
+        match callee with
+          | @syntax.EVar q ->
+            if (q.alias == "simd" || q.alias == "simdrt") && q.name == "lanes" && @array.len args == 1 then true
+            else if isLenContractAlias q.alias && q.name == "len" && @array.len args == 1 then
+              let a0 = @array.at args 0
+              match a0 with
+                | @syntax.EStr _ _ -> true
+                | @syntax.EList _ _ -> true
+                | _ -> isImmutablePathExpr a0 || exprIsContractInlinableLin a0 (depth + 1) canCallLocal
+            else if depth < 4 && (@array.len args == 0 || (@array.len args == 1 && isPureUnitSyn (@array.at args 0))) then
+              if @str.len q.alias == 0 then canCallLocal q.name else true
+            else false
+          | _ -> false
+      | _ -> false
+
+fn blockIsProp : Array @syntax.Stmt -> Int -> Int -> (String -> Bool with { Mut }) -> Bool with { Mut }
+fn blockIsProp stmts i depth canCallLocal =
+  let n = @array.len stmts
+  if i < 0 || i >= n then false
+  else
+    let isLast = i + 1 == n
+    match @array.at stmts i with
+      | @syntax.StmtLet pat val ->
+        if isLast then false
+        else
+          match pat with
+            | @syntax.PatVar _ _ ->
+              exprIsContractInlinableLin val depth canCallLocal && blockIsProp stmts (i + 1) depth canCallLocal
+            | _ -> false
+      | @syntax.StmtExpr e ->
+        if isLast then exprIsContractInlinableProp e depth canCallLocal else false
+
+fn matchArmsAreProp : Array @syntax.MatchArm -> Int -> Int -> (String -> Bool with { Mut }) -> Bool with { Mut }
+fn matchArmsAreProp arms i depth canCallLocal =
+  if i < 0 || i >= @array.len arms then true
+  else
+    let arm = @array.at arms i
+    let okPat =
+      match arm.pat with
+        | @syntax.PatWild _ -> true
+        | @syntax.PatVar _ _ -> true
+        | @syntax.PatInt _ _ -> true
+        | _ -> false
+    if not okPat then false
+    else if arm.hasGuard && not (exprIsContractInlinableProp arm.guard depth canCallLocal) then false
+    else if not (exprIsContractInlinableProp arm.body depth canCallLocal) then false
+    else matchArmsAreProp arms (i + 1) depth canCallLocal
+
+pub fn exprIsContractInlinableProp : @syntax.Expr -> Int -> (String -> Bool with { Mut }) -> Bool with { Mut }
+pub fn exprIsContractInlinableProp e depth canCallLocal =
+  if depth > 4 then false
+  else
+    match e with
+      | @syntax.EBool _ _ -> true
+      | @syntax.EAnn inner _ _ -> exprIsContractInlinableProp inner depth canCallLocal
+      | @syntax.EUnary op inner _ ->
+        match op with
+          | @syntax.OpNot -> exprIsContractInlinableProp inner depth canCallLocal
+          | _ -> false
+      | @syntax.EBinary op lhs rhs _ ->
+        match op with
+          | @syntax.OpAnd -> exprIsContractInlinableProp lhs depth canCallLocal && exprIsContractInlinableProp rhs depth canCallLocal
+          | @syntax.OpOr -> exprIsContractInlinableProp lhs depth canCallLocal && exprIsContractInlinableProp rhs depth canCallLocal
+          | @syntax.OpLt -> exprIsContractInlinableLin lhs depth canCallLocal && exprIsContractInlinableLin rhs depth canCallLocal
+          | @syntax.OpLe -> exprIsContractInlinableLin lhs depth canCallLocal && exprIsContractInlinableLin rhs depth canCallLocal
+          | @syntax.OpGt -> exprIsContractInlinableLin lhs depth canCallLocal && exprIsContractInlinableLin rhs depth canCallLocal
+          | @syntax.OpGe -> exprIsContractInlinableLin lhs depth canCallLocal && exprIsContractInlinableLin rhs depth canCallLocal
+          | @syntax.OpEq -> exprIsContractInlinableLin lhs depth canCallLocal && exprIsContractInlinableLin rhs depth canCallLocal
+          | @syntax.OpNeq -> exprIsContractInlinableLin lhs depth canCallLocal && exprIsContractInlinableLin rhs depth canCallLocal
+          | _ -> false
+      | @syntax.EIf c t f _ ->
+        exprIsContractInlinableProp c depth canCallLocal
+          && exprIsContractInlinableProp t depth canCallLocal
+          && exprIsContractInlinableProp f depth canCallLocal
+      | @syntax.EBlock stmts _ -> blockIsProp stmts 0 depth canCallLocal
+      | @syntax.EMatch scrut arms _ ->
+        exprIsContractInlinableLin scrut depth canCallLocal && matchArmsAreProp arms 0 depth canCallLocal
+      | @syntax.EApp callee args _ ->
+        if depth >= 4 then false
+        else
+          match callee with
+            | @syntax.EVar q ->
+              if not (allLinExprs args 0 depth canCallLocal) then false
+              else if @str.len q.alias == 0 then canCallLocal q.name
+              else true
+            | _ -> false
+      | _ -> false
