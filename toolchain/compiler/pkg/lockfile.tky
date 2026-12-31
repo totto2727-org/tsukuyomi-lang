@@ -1,0 +1,536 @@
+-- Deterministic JSON v1 `tky.lock` model, parser, formatter, and module path env helper.
+-- Zero extra package dependencies: self-contained JSON reader/writer inside `compiler/pkg`.
+
+pub(all) record LockRepo {
+  git : String,
+  rev : String,
+  hash : String
+}
+
+pub(all) record LockModule {
+  repo : String,
+  subdir : String,
+  path : String
+}
+
+pub(all) record LockArtifact {
+  key : String,
+  repo : String,
+  flakeDir : String,
+  attr : String,
+  kind : String,
+  file : String,
+  targets : Array String
+}
+
+pub(all) record Lockfile {
+  version : Int,
+  repos : Map String LockRepo,
+  modules : Map String LockModule,
+  artifacts : Map String LockArtifact
+}
+
+pub fn emptyLockfile : Unit -> Lockfile
+pub fn emptyLockfile () =
+  Lockfile {
+    version = 1,
+    repos = @map.empty (),
+    modules = @map.empty (),
+    artifacts = @map.empty ()
+  }
+
+pub fn repoHashDirName : String -> String
+pub fn repoHashDirName hash =
+  sanitizeIdent (@str.trim hash)
+
+pub fn resolvePkgCacheRoot : String -> String with { Fs, Env }
+pub fn resolvePkgCacheRoot workspaceRoot =
+  let c = @str.trim (@env.getOr "TKY_CACHE_DIR" "")
+  if @str.len c > 0 then normDirPath c
+  else
+    let xdg = @str.trim (@env.getOr "XDG_CACHE_HOME" "")
+    if @str.len xdg > 0 then pkgJoinPath (normDirPath xdg) "tsukuyomi"
+    else
+      let home = @str.trim (@env.getOr "HOME" "")
+      if @str.len home > 0 then
+        let mac = pkgJoinPath home "Library/Caches"
+        if entryKind mac == 2 then pkgJoinPath mac "tsukuyomi"
+        else pkgJoinPath home ".cache/tsukuyomi"
+      else
+        pkgJoinPath (normDirPath workspaceRoot) "_build/cache"
+
+-- ---- Minimal Strict JSON Value Reader/Writer ----
+
+type LkJson =
+  | LkNull
+  | LkInt Int
+  | LkStr String
+  | LkArr (Array LkJson)
+  | LkObj (Map String LkJson)
+
+fn lkIsWs : Int -> Bool
+fn lkIsWs b = b == 32 || b == 9 || b == 10 || b == 13
+
+fn lkSkipWs : String -> Int -> Int -> Int
+fn lkSkipWs s i n =
+  if i < n && lkIsWs (@str.byteAtOr s i (-1)) then lkSkipWs s (i + 1) n else i
+
+fn lkHexVal : Int -> Int
+fn lkHexVal b =
+  if b >= 48 && b <= 57 then b - 48
+  else if b >= 97 && b <= 102 then 10 + (b - 97)
+  else if b >= 65 && b <= 70 then 10 + (b - 65)
+  else -1
+
+fn lkParseStrLoop : String -> Int -> Int -> MutableBuffer -> Result (String, Int) String with { Mut }
+fn lkParseStrLoop s i n buf =
+  if i >= n then Err "unterminated JSON string"
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 34 then Ok (@mutableBuffer.toString buf, i + 1)
+    else if b == 92 then
+      if i + 1 >= n then Err "unterminated JSON escape"
+      else
+        let e = @str.byteAtOr s (i + 1) (-1)
+        if e == 34 || e == 92 || e == 47 then
+          let _ = @mutableBuffer.pushByte buf e
+          lkParseStrLoop s (i + 2) n buf
+        else if e == 110 then
+          let _ = @mutableBuffer.pushByte buf 10
+          lkParseStrLoop s (i + 2) n buf
+        else if e == 114 then
+          let _ = @mutableBuffer.pushByte buf 13
+          lkParseStrLoop s (i + 2) n buf
+        else if e == 116 then
+          let _ = @mutableBuffer.pushByte buf 9
+          lkParseStrLoop s (i + 2) n buf
+        else if e == 117 && i + 5 < n then
+          let h0 = lkHexVal (@str.byteAtOr s (i + 2) (-1))
+          let h1 = lkHexVal (@str.byteAtOr s (i + 3) (-1))
+          let h2 = lkHexVal (@str.byteAtOr s (i + 4) (-1))
+          let h3 = lkHexVal (@str.byteAtOr s (i + 5) (-1))
+          if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 then Err "invalid \\u escape in JSON"
+          else
+            let cp = ((h0 * 16 + h1) * 16 + h2) * 16 + h3
+            let _ = if cp < 128 then @mutableBuffer.pushByte buf cp else @mutableBuffer.pushByte buf 63
+            lkParseStrLoop s (i + 6) n buf
+        else Err "unsupported escape sequence in JSON string"
+    else if b < 32 then Err "unescaped control byte in JSON string"
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      lkParseStrLoop s (i + 1) n buf
+
+fn lkParseIntLoop : String -> Int -> Int -> Int -> Result (Int, Int) String
+fn lkParseIntLoop s i n acc =
+  if i >= n then Ok (acc, i)
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b >= 48 && b <= 57 then lkParseIntLoop s (i + 1) n (acc * 10 + (b - 48))
+    else Ok (acc, i)
+
+fn lkParseArrLoop : String -> Int -> Int -> Int -> MutableArray LkJson -> Result (LkJson, Int) String with { Mut }
+fn lkParseArrLoop s i n depth out =
+  let j = lkSkipWs s i n
+  if j >= n then Err "unclosed JSON array"
+  else if @str.byteAtOr s j (-1) == 93 then Ok (LkArr (@mutableArray.toArray out), j + 1)
+  else
+    match lkParseVal s j n (depth + 1) with
+      | Err msg -> Err msg
+      | Ok pair ->
+        let (v, nextI) = pair
+        let _ = @mutableArray.push out v
+        let k = lkSkipWs s nextI n
+        if k >= n then Err "unclosed JSON array"
+        else
+          let sep = @str.byteAtOr s k (-1)
+          if sep == 44 then lkParseArrLoop s (k + 1) n depth out
+          else if sep == 93 then Ok (LkArr (@mutableArray.toArray out), k + 1)
+          else Err "expected ',' or ']' in JSON array"
+
+fn lkParseObjLoop : String -> Int -> Int -> Int -> MutableMap String LkJson -> Result (LkJson, Int) String with { Mut }
+fn lkParseObjLoop s i n depth out =
+  let j = lkSkipWs s i n
+  if j >= n then Err "unclosed JSON object"
+  else if @str.byteAtOr s j (-1) == 125 then Ok (LkObj (@mutableMap.toMap out), j + 1)
+  else if @str.byteAtOr s j (-1) != 34 then Err "expected string key in JSON object"
+  else
+    match lkParseStrLoop s (j + 1) n (@mutableBuffer.new ()) with
+      | Err msg -> Err msg
+      | Ok kpair ->
+        let (key, afterKey) = kpair
+        let c = lkSkipWs s afterKey n
+        if c >= n || @str.byteAtOr s c (-1) != 58 then Err "expected ':' after JSON object key"
+        else
+          match lkParseVal s (c + 1) n (depth + 1) with
+            | Err msg -> Err msg
+            | Ok vpair ->
+              let (val, nextI) = vpair
+              let _ = @mutableMap.set out key val
+              let k = lkSkipWs s nextI n
+              if k >= n then Err "unclosed JSON object"
+              else
+                let sep = @str.byteAtOr s k (-1)
+                if sep == 44 then lkParseObjLoop s (k + 1) n depth out
+                else if sep == 125 then Ok (LkObj (@mutableMap.toMap out), k + 1)
+                else Err "expected ',' or '}' in JSON object"
+
+fn lkParseVal : String -> Int -> Int -> Int -> Result (LkJson, Int) String with { Mut }
+fn lkParseVal s i n depth =
+  if depth > 32 then Err "JSON nesting depth exceeded"
+  else
+    let j = lkSkipWs s i n
+    if j >= n then Err "unexpected end of JSON"
+    else
+      let b = @str.byteAtOr s j (-1)
+      if b == 34 then
+        match lkParseStrLoop s (j + 1) n (@mutableBuffer.new ()) with
+          | Err msg -> Err msg
+          | Ok pair ->
+            let (str, nextI) = pair
+            Ok (LkStr str, nextI)
+      else if b == 123 then lkParseObjLoop s (j + 1) n depth (@mutableMap.new ())
+      else if b == 91 then lkParseArrLoop s (j + 1) n depth (@mutableArray.new ())
+      else if b >= 48 && b <= 57 then
+        match lkParseIntLoop s j n 0 with
+          | Err msg -> Err msg
+          | Ok pair ->
+            let (num, nextI) = pair
+            Ok (LkInt num, nextI)
+      else if @str.startsWith (@str.sliceClamped s j n) "null" then Ok (LkNull, j + 4)
+      else Err "unexpected token in JSON"
+
+fn lkParseRootObj : String -> Result (Map String LkJson) String
+fn lkParseRootObj raw =
+  @mut.withLocalMut (\() ->
+    let n = @str.len raw
+    match lkParseVal raw 0 n 0 with
+      | Err msg -> Err msg
+      | Ok pair ->
+        let (v, endIdx) = pair
+        let tail = lkSkipWs raw endIdx n
+        if tail != n then Err "trailing data after JSON root"
+        else
+          match v with
+            | LkObj m -> Ok m
+            | _ -> Err "expected JSON object at root")
+
+fn lkObjStr : Map String LkJson -> String -> String
+fn lkObjStr m k =
+  match @map.getOpt m k with
+    | Some (LkStr s) -> s
+    | _ -> ""
+
+fn lkObjInt : Map String LkJson -> String -> Int -> Int
+fn lkObjInt m k defVal =
+  match @map.getOpt m k with
+    | Some (LkInt v) -> v
+    | _ -> defVal
+
+fn lkExtractStrList : Array LkJson -> Int -> MutableArray String -> Result (Array String) String with { Mut }
+fn lkExtractStrList xs i out =
+  if i < 0 || i >= @array.len xs then Ok (@mutableArray.toArray out)
+  else
+    match @array.at xs i with
+      | LkStr s ->
+        let _ = @mutableArray.push out s
+        lkExtractStrList xs (i + 1) out
+      | _ -> Err "expected string in targets array"
+
+fn lkParseReposMap : Map String LkJson -> Array String -> Int -> MutableMap String LockRepo -> Result (Map String LockRepo) String with { Mut }
+fn lkParseReposMap m keys i out =
+  if i < 0 || i >= @array.len keys then Ok (@mutableMap.toMap out)
+  else
+    let k = @array.at keys i
+    match @map.getOpt m k with
+      | Some (LkObj rm) ->
+        let git = lkObjStr rm "git"
+        let rev = lkObjStr rm "rev"
+        let hash = lkObjStr rm "hash"
+        if @str.len git == 0 || @str.len rev == 0 || @str.len hash == 0 then
+          Err ("[TKY-PKG-LOCK-001] tky.lock repo '" ++ k ++ "' requires git, rev, and hash")
+        else
+          let _ = @mutableMap.set out k (LockRepo { git = git, rev = rev, hash = hash })
+          lkParseReposMap m keys (i + 1) out
+      | _ -> Err ("[TKY-PKG-LOCK-001] tky.lock repo '" ++ k ++ "' must be an object")
+
+fn lkParseModulesMap : Map String LkJson -> Array String -> Int -> MutableMap String LockModule -> Result (Map String LockModule) String with { Mut }
+fn lkParseModulesMap m keys i out =
+  if i < 0 || i >= @array.len keys then Ok (@mutableMap.toMap out)
+  else
+    let k = @array.at keys i
+    match @map.getOpt m k with
+      | Some (LkObj mm) ->
+        let repo = lkObjStr mm "repo"
+        let subdir = lkObjStr mm "subdir"
+        let path = lkObjStr mm "path"
+        if @str.len repo == 0 && @str.len path == 0 then
+          Err ("[TKY-PKG-LOCK-001] tky.lock module '" ++ k ++ "' requires repo or path")
+        else
+          let _ = @mutableMap.set out k (LockModule { repo = repo, subdir = subdir, path = path })
+          lkParseModulesMap m keys (i + 1) out
+      | _ -> Err ("[TKY-PKG-LOCK-001] tky.lock module '" ++ k ++ "' must be an object")
+
+fn lkParseArtifactsMap : Map String LkJson -> Array String -> Int -> MutableMap String LockArtifact -> Result (Map String LockArtifact) String with { Mut }
+fn lkParseArtifactsMap m keys i out =
+  if i < 0 || i >= @array.len keys then Ok (@mutableMap.toMap out)
+  else
+    let k = @array.at keys i
+    match @map.getOpt m k with
+      | Some (LkObj am) ->
+        let repo = lkObjStr am "repo"
+        let flakeDir = lkObjStr am "flakeDir"
+        let attr = lkObjStr am "attr"
+        let kind = lkObjStr am "kind"
+        let file = lkObjStr am "file"
+        if @str.len repo == 0 || @str.len attr == 0 || @str.len file == 0 then
+          Err ("[TKY-PKG-LOCK-001] tky.lock artifact '" ++ k ++ "' requires repo, attr, and file")
+        else if kind != "native_lib" && kind != "wasm_component" then
+          Err ("[TKY-PKG-LOCK-001] tky.lock artifact '" ++ k ++ "' has invalid kind '" ++ kind ++ "'")
+        else
+          let tsRes =
+            match @map.getOpt am "targets" with
+              | Some (LkArr arr) -> lkExtractStrList arr 0 (@mutableArray.new ())
+              | _ -> Ok ["native"]
+          match tsRes with
+            | Err msg -> Err ("[TKY-PKG-LOCK-001] " ++ msg)
+            | Ok ts ->
+              let _ = @mutableMap.set out k (LockArtifact {
+                key = k, repo = repo, flakeDir = flakeDir, attr = attr, kind = kind, file = file, targets = ts
+              })
+              lkParseArtifactsMap m keys (i + 1) out
+      | _ -> Err ("[TKY-PKG-LOCK-001] tky.lock artifact '" ++ k ++ "' must be an object")
+
+pub fn parseLockfileJson : String -> Result Lockfile String
+pub fn parseLockfileJson raw =
+  match lkParseRootObj raw with
+    | Err msg -> Err ("[TKY-PKG-LOCK-001] invalid tky.lock: " ++ msg)
+    | Ok root ->
+      let ver = lkObjInt root "version" 0
+      if ver != 1 then
+        Err ("[TKY-PKG-LOCK-001] unsupported tky.lock version (expected 1)")
+      else
+        @mut.withLocalMut (\() ->
+          let reposRes =
+            match @map.getOpt root "repos" with
+              | Some (LkObj rm) -> lkParseReposMap rm (@map.keys rm) 0 (@mutableMap.new ())
+              | None -> Ok (@map.empty ())
+              | _ -> Err "[TKY-PKG-LOCK-001] tky.lock 'repos' must be an object"
+          match reposRes with
+            | Err msg -> Err msg
+            | Ok repos ->
+              let modsRes =
+                match @map.getOpt root "modules" with
+                  | Some (LkObj mm) -> lkParseModulesMap mm (@map.keys mm) 0 (@mutableMap.new ())
+                  | None -> Ok (@map.empty ())
+                  | _ -> Err "[TKY-PKG-LOCK-001] tky.lock 'modules' must be an object"
+              match modsRes with
+                | Err msg -> Err msg
+                | Ok mods ->
+                  let artsRes =
+                    match @map.getOpt root "artifacts" with
+                      | Some (LkObj am) -> lkParseArtifactsMap am (@map.keys am) 0 (@mutableMap.new ())
+                      | None -> Ok (@map.empty ())
+                      | _ -> Err "[TKY-PKG-LOCK-001] tky.lock 'artifacts' must be an object"
+                  match artsRes with
+                    | Err msg -> Err msg
+                    | Ok arts ->
+                      Ok (Lockfile { version = 1, repos = repos, modules = mods, artifacts = arts }))
+
+fn lkWriteJsonStr : MutableBuffer -> String -> Unit with { Mut }
+fn lkWriteJsonStr buf s =
+  let _ = @mutableBuffer.pushByte buf 34
+  let _ = lkEscapeLoop buf s 0 (@str.len s)
+  @mutableBuffer.pushByte buf 34
+
+fn lkEscapeLoop : MutableBuffer -> String -> Int -> Int -> Unit with { Mut }
+fn lkEscapeLoop buf s i n =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr s i (-1)
+    let _ =
+      if b == 34 then @mutableBuffer.pushStr buf "\\\""
+      else if b == 92 then @mutableBuffer.pushStr buf "\\\\"
+      else if b == 10 then @mutableBuffer.pushStr buf "\\n"
+      else if b == 13 then @mutableBuffer.pushStr buf "\\r"
+      else if b == 9 then @mutableBuffer.pushStr buf "\\t"
+      else @mutableBuffer.pushByte buf b
+    lkEscapeLoop buf s (i + 1) n
+
+fn lkSortStrs : Array String -> Array String
+fn lkSortStrs xs =
+  @array.sortBy (\a b -> if a < b then -1 else if a > b then 1 else 0) xs
+
+fn lkWriteStrArray : MutableBuffer -> Array String -> Unit with { Mut }
+fn lkWriteStrArray buf xs =
+  let sorted = lkSortStrs xs
+  let _ = @mutableBuffer.pushByte buf 91
+  let _ =
+    @array.fold (\i s ->
+      let _ = if i > 0 then @mutableBuffer.pushStr buf ", " else ()
+      let _ = lkWriteJsonStr buf s
+      i + 1) 0 sorted
+  @mutableBuffer.pushByte buf 93
+
+fn lkWriteRepos : MutableBuffer -> Map String LockRepo -> Unit with { Mut }
+fn lkWriteRepos buf repos =
+  let ks = lkSortStrs (@map.keys repos)
+  let _ = @mutableBuffer.pushStr buf "  \"repos\": {"
+  let _ =
+    if @array.len ks > 0 then
+      let _ = @mutableBuffer.pushByte buf 10
+      let _ =
+        @array.fold (\i k ->
+          let r = @map.getOr repos k (LockRepo { git = "", rev = "", hash = "" })
+          let _ = @mutableBuffer.pushStr buf "    "
+          let _ = lkWriteJsonStr buf k
+          let _ = @mutableBuffer.pushStr buf ": {\n      \"git\": "
+          let _ = lkWriteJsonStr buf r.git
+          let _ = @mutableBuffer.pushStr buf ",\n      \"rev\": "
+          let _ = lkWriteJsonStr buf r.rev
+          let _ = @mutableBuffer.pushStr buf ",\n      \"hash\": "
+          let _ = lkWriteJsonStr buf r.hash
+          let _ = @mutableBuffer.pushStr buf (if i + 1 < @array.len ks then "\n    },\n" else "\n    }\n")
+          i + 1) 0 ks
+      @mutableBuffer.pushStr buf "  }"
+    else
+      @mutableBuffer.pushByte buf 125
+  ()
+
+fn lkWriteModules : MutableBuffer -> Map String LockModule -> Unit with { Mut }
+fn lkWriteModules buf mods =
+  let ks = lkSortStrs (@map.keys mods)
+  let _ = @mutableBuffer.pushStr buf "  \"modules\": {"
+  let _ =
+    if @array.len ks > 0 then
+      let _ = @mutableBuffer.pushByte buf 10
+      let _ =
+        @array.fold (\i k ->
+          let m = @map.getOr mods k (LockModule { repo = "", subdir = "", path = "" })
+          let _ = @mutableBuffer.pushStr buf "    "
+          let _ = lkWriteJsonStr buf k
+          let _ = @mutableBuffer.pushStr buf ": {\n"
+          let _ =
+            if @str.len m.path > 0 then
+              let _ = @mutableBuffer.pushStr buf "      \"path\": "
+              lkWriteJsonStr buf m.path
+            else
+              let _ = @mutableBuffer.pushStr buf "      \"repo\": "
+              let _ = lkWriteJsonStr buf m.repo
+              if @str.len m.subdir > 0 then
+                let _ = @mutableBuffer.pushStr buf ",\n      \"subdir\": "
+                lkWriteJsonStr buf m.subdir
+              else ()
+          let _ = @mutableBuffer.pushStr buf (if i + 1 < @array.len ks then "\n    },\n" else "\n    }\n")
+          i + 1) 0 ks
+      @mutableBuffer.pushStr buf "  }"
+    else
+      @mutableBuffer.pushByte buf 125
+  ()
+
+fn lkWriteArtifacts : MutableBuffer -> Map String LockArtifact -> Unit with { Mut }
+fn lkWriteArtifacts buf arts =
+  let ks = lkSortStrs (@map.keys arts)
+  let _ = @mutableBuffer.pushStr buf "  \"artifacts\": {"
+  let _ =
+    if @array.len ks > 0 then
+      let _ = @mutableBuffer.pushByte buf 10
+      let _ =
+        @array.fold (\i k ->
+          let a = @map.getOr arts k (LockArtifact { key = "", repo = "", flakeDir = "", attr = "", kind = "", file = "", targets = [] })
+          let _ = @mutableBuffer.pushStr buf "    "
+          let _ = lkWriteJsonStr buf k
+          let _ = @mutableBuffer.pushStr buf ": {\n      \"attr\": "
+          let _ = lkWriteJsonStr buf a.attr
+          let _ = @mutableBuffer.pushStr buf ",\n      \"file\": "
+          let _ = lkWriteJsonStr buf a.file
+          let _ =
+            if @str.len a.flakeDir > 0 then
+              let _ = @mutableBuffer.pushStr buf ",\n      \"flakeDir\": "
+              lkWriteJsonStr buf a.flakeDir
+            else ()
+          let _ = @mutableBuffer.pushStr buf ",\n      \"kind\": "
+          let _ = lkWriteJsonStr buf a.kind
+          let _ = @mutableBuffer.pushStr buf ",\n      \"repo\": "
+          let _ = lkWriteJsonStr buf a.repo
+          let _ = @mutableBuffer.pushStr buf ",\n      \"targets\": "
+          let _ = lkWriteStrArray buf a.targets
+          let _ = @mutableBuffer.pushStr buf (if i + 1 < @array.len ks then "\n    },\n" else "\n    }\n")
+          i + 1) 0 ks
+      @mutableBuffer.pushStr buf "  }"
+    else
+      @mutableBuffer.pushByte buf 125
+  ()
+
+pub fn formatLockfileJson : Lockfile -> String
+pub fn formatLockfileJson lf =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf "{\n  \"version\": 1,\n"
+    let _ = lkWriteRepos buf lf.repos
+    let _ = @mutableBuffer.pushStr buf ",\n"
+    let _ = lkWriteModules buf lf.modules
+    let _ = @mutableBuffer.pushStr buf ",\n"
+    let _ = lkWriteArtifacts buf lf.artifacts
+    let _ = @mutableBuffer.pushStr buf "\n}\n"
+    @mutableBuffer.toString buf)
+
+pub fn loadWorkspaceLockfile : String -> Result (Option Lockfile) String ! [IoError] with { Fs }
+pub fn loadWorkspaceLockfile rootDir =
+  let lockPath = pkgJoinPath rootDir "tky.lock"
+  if entryKind lockPath != 1 then Ok None
+  else
+    match parseLockfileJson (@fs.readFile lockPath) with
+      | Err msg -> Err msg
+      | Ok lf -> Ok (Some lf)
+
+pub fn parseStringMapFlexible : String -> Map String String ! [IoError] with { Fs }
+pub fn parseStringMapFlexible rawVal =
+  let trimmed = @str.trim rawVal
+  if @str.len trimmed == 0 then @map.empty ()
+  else
+    let jsonText =
+      if @str.startsWith trimmed "{" then trimmed
+      else if entryKind trimmed == 1 then @fs.readFile trimmed
+      else ""
+    if @str.len jsonText > 0 then
+      match lkParseRootObj jsonText with
+        | Err _ -> @map.empty ()
+        | Ok obj ->
+          @mut.withLocalMut (\() ->
+            let out = @mutableMap.new ()
+            let _ =
+              @array.fold (\_ k ->
+                let v = lkObjStr obj k
+                if @str.len v > 0 then @mutableMap.set out k v else ()) () (@map.keys obj)
+            @mutableMap.toMap out)
+    else
+      @mut.withLocalMut (\() ->
+        let out = @mutableMap.new ()
+        let norm = lkReplaceSemiWithNl trimmed 0 (@mutableBuffer.new ())
+        let lines = @str.split norm "\n"
+        let _ = lkParseKvEntries lines 0 out
+        @mutableMap.toMap out)
+
+fn lkReplaceSemiWithNl : String -> Int -> MutableBuffer -> String with { Mut }
+fn lkReplaceSemiWithNl s i buf =
+  if i >= @str.len s then @mutableBuffer.toString buf
+  else
+    let b = @str.byteAtOr s i (-1)
+    let _ = @mutableBuffer.pushByte buf (if b == 59 then 10 else b)
+    lkReplaceSemiWithNl s (i + 1) buf
+
+fn lkParseKvEntries : Array String -> Int -> MutableMap String String -> Unit with { Mut }
+fn lkParseKvEntries lines i out =
+  if i < 0 || i >= @array.len lines then ()
+  else
+    let line = @str.trim (@array.at lines i)
+    let _ =
+      if @str.len line > 0 then
+        let eq = findByte line 61 0 (@str.len line)
+        if eq > 0 then
+          let k = @str.trim (@str.sliceClamped line 0 eq)
+          let v = @str.trim (@str.sliceClamped line (eq + 1) (@str.len line))
+          if @str.len k > 0 && @str.len v > 0 then @mutableMap.set out k v else ()
+        else ()
+      else ()
+    lkParseKvEntries lines (i + 1) out

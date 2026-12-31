@@ -34,6 +34,18 @@
       overlays.tky = final: prev:
         let
           js = final.callPackage ./nix/javascript.nix { };
+          tkyCoreBridges = final.callPackage ./nix/bridges.nix {
+            hermeticLlvm = final.hermetic-llvm-noclang;
+          };
+          tkyStdBridges = final.callPackage ./toolchain/std/bridges.nix {
+            hermeticLlvm = final.hermetic-llvm-noclang;
+            tkyRuntimeHeaders = ./toolchain/crates/tky-runtime/csrc;
+          };
+          wasmComponents = final.callPackage ./toolchain/std/wasm-components.nix { };
+          tkyLib = final.callPackage ./nix/tky-lib.nix {
+            inherit (final) tky wasmComponents;
+            inherit tkyCoreBridges tkyStdBridges;
+          };
         in
         {
           # Cranelift in 50.0.1 and 51.0.2 can panic linking large AArch64 calls.
@@ -45,12 +57,15 @@
           fsl = final.callPackage ./nix/packages/fsl.nix { };
           fsl-testgen = final.callPackage ./nix/packages/fsl-testgen.nix { };
           ael = final.callPackage ./nix/packages/ael.nix { };
-          wasmComponents = final.callPackage ./nix/wasm-components.nix { };
+          inherit tkyCoreBridges tkyStdBridges wasmComponents;
           hermetic-llvm-noclang = final.callPackage ./nix/packages/hermetic-llvm-noclang.nix { };
           wasiCommandAdapter = final.callPackage ./nix/packages/wasi-preview1-adapter.nix { };
           tsukuyomi = final.callPackage ./toolchain/package.nix {
             hermeticLlvm = final.hermetic-llvm-noclang;
-            inherit (final) wasmComponents wac-cli wasiCommandAdapter;
+            coreBridges = tkyCoreBridges;
+            stdBridges = tkyStdBridges;
+            inherit wasmComponents;
+            inherit (final) wac-cli wasiCommandAdapter;
           };
           tky = final.buildEnv {
             name = "tky-toolchain";
@@ -87,8 +102,17 @@
                 stageA
                 fixedPointCheck
                 nativeTools
-                bridgeBundle
+                coreRuntimeBundle
+                compilerBuildBridges
+                coreBridges
+                stdBridges
+                bridges
                 seedWasm
+                ;
+              inherit (tkyLib)
+                buildPackage
+                mkShell
+                resolveLockInputs
                 ;
             };
             meta = {
@@ -152,6 +176,12 @@
 
       packages = forAllSystems (pkgs: {
         inherit (pkgs) tky tky-cf tky-web;
+      });
+
+      legacyPackages = forAllSystems (pkgs: {
+        bridges = pkgs.tkyCoreBridges;
+        stdBridges = pkgs.tkyStdBridges;
+        wasmComponents = pkgs.wasmComponents;
       });
 
       apps = forAllSystems (

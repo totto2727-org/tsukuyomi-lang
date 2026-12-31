@@ -24,7 +24,7 @@ mod wit_export {
     };
 
     wit_bindgen::generate!({
-        path: "../../wit/image.wit",
+        path: "../../ui_media/image.wit",
         world: "image-provider",
     });
 

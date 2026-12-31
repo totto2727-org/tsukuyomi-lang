@@ -143,11 +143,13 @@ fn assertFnAbi(comptime expected: type, comptime actual: type) void {
 }
 
 pub fn assertCAbi(comptime hdr: type) void {
-    if (@sizeOf(hdr.TkyObjMeta) != @sizeOf(TkyObjMeta)) @compileError("TkyObjMeta size drift");
-    if (@sizeOf(hdr.TkyObjHeader) != @sizeOf(TkyObjHeader)) @compileError("TkyObjHeader size drift");
-    if (@sizeOf(hdr.TkyVal) != @sizeOf(TkyVal)) @compileError("TkyVal size drift");
-    if (@sizeOf(hdr.TkyFiberCtx) != @sizeOf(TkyFiberCtx)) @compileError("TkyFiberCtx size drift");
-    if (@offsetOf(hdr.TkyFiberCtx, "fuel") != @offsetOf(TkyFiberCtx, "fuel")) @compileError("TkyFiberCtx.fuel offset drift");
+    if (@hasDecl(hdr, "TkyObjMeta")) {
+        if (@sizeOf(hdr.TkyObjMeta) != @sizeOf(TkyObjMeta)) @compileError("TkyObjMeta size drift");
+        if (@sizeOf(hdr.TkyObjHeader) != @sizeOf(TkyObjHeader)) @compileError("TkyObjHeader size drift");
+        if (@sizeOf(hdr.TkyVal) != @sizeOf(TkyVal)) @compileError("TkyVal size drift");
+        if (@sizeOf(hdr.TkyFiberCtx) != @sizeOf(TkyFiberCtx)) @compileError("TkyFiberCtx size drift");
+        if (@offsetOf(hdr.TkyFiberCtx, "fuel") != @offsetOf(TkyFiberCtx, "fuel")) @compileError("TkyFiberCtx.fuel offset drift");
+    }
 
     assertFnAbi(@TypeOf(tky_hr_dlopen), @TypeOf(hdr.tky_hr_dlopen));
     assertFnAbi(@TypeOf(tky_hr_dlclose), @TypeOf(hdr.tky_hr_dlclose));

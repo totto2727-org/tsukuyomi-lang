@@ -192,8 +192,90 @@ pub fn checkForeignGlueCount swift kotlin go artifactCount =
     raise (IoError { message = "missing foreign glue: run tky build --emit-bindings DIR, compile the bindings externally and set TKY_NATIVE_LIBS (or provide prebuilt .a/.o via tky.pkg native_libs)" })
   else ()
 
-pub fn nativeLinkLibraries : NativeInputs -> @pkg.WorkspaceGraph -> @types.CheckedWorkspace -> @mir.MirProgram -> String -> Bool -> Array String ! [IoError] with { Fs, Env, Mut }
-pub fn nativeLinkLibraries inputs graph checked prog triple appKit =
+fn collectPkgBridgeReqs : @pkg.PackageInfo -> Array @pkg.BridgeSpec -> Int -> MutableArray ArtifactRequest -> Unit with { Mut }
+fn collectPkgBridgeReqs p bridges i out =
+  if i < 0 || i >= @array.len bridges then ()
+  else
+    let br = @array.at bridges i
+    let _ =
+      if @str.len br.nix > 0 then
+        @mutableArray.push out (ArtifactRequest {
+          key = p.path ++ "#" ++ br.name,
+          kind = "native_lib",
+          file = br.lib,
+          nixAttr = br.nix,
+          pkgIsStd = p.isStd,
+          pkgDir = p.dir
+        })
+      else ()
+    collectPkgBridgeReqs p bridges (i + 1) out
+
+fn collectBridgeReqsForOwners :
+  Array @pkg.PackageInfo -> Int -> MutableMap String Bool -> Bool -> MutableArray ArtifactRequest -> Unit with { Mut }
+fn collectBridgeReqsForOwners pkgs i owners hasTs out =
+  if i < 0 || i >= @array.len pkgs then
+    if hasTs then
+      @mutableArray.push out (ArtifactRequest {
+        key = "tky/core#ibex",
+        kind = "native_lib",
+        file = "libtky_ibex.a",
+        nixAttr = ".#bridges.ibex",
+        pkgIsStd = false,
+        pkgDir = ""
+      })
+    else ()
+  else
+    let p = @array.at pkgs i
+    let _ = if @mutableMap.has owners p.path then collectPkgBridgeReqs p p.bridges 0 out else ()
+    collectBridgeReqsForOwners pkgs (i + 1) owners hasTs out
+
+pub fn resolveLiveBridgesForPlan :
+  ArtifactResolveOpts -> @pkg.WorkspaceGraph -> @types.CheckedWorkspace -> @mir.MirProgram ->
+  Result (Map String String) String ! [IoError] with { Fs, Env, Proc, Mut }
+pub fn resolveLiveBridgesForPlan opts graph checked prog =
+  let symbols = @mutableMap.new ()
+  let _ = indexLiveForeignSyms prog.foreignDecls 0 (@array.len prog.foreignDecls) symbols
+  let _ = indexLiveHostSymbols prog 0 symbols
+  let owners = @mutableMap.new ()
+  let _ = indexNativeOwners checked.packages 0 symbols owners
+  let reqVec = @mutableArray.new ()
+  let _ = collectBridgeReqsForOwners graph.packages 0 owners (@array.len prog.tsForeignDecls > 0) reqVec
+  resolveArtifactsBatch opts (@mutableArray.toArray reqVec)
+
+fn appendOnePkgResolvedBridges :
+  @pkg.PackageInfo -> Array @pkg.BridgeSpec -> Int -> Map String String ->
+  MutableMap String Bool -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn appendOnePkgResolvedBridges p bridges i resolvedMap seen out =
+  if i < 0 || i >= @array.len bridges then ()
+  else
+    let br = @array.at bridges i
+    let _ =
+      if @str.len br.nix > 0 then
+        let key = p.path ++ "#" ++ br.name
+        let path = @map.getOr resolvedMap key ""
+        if @str.len path == 0 then
+          raise (IoError { message = "[TKY-BRIDGE-001] missing resolved artifact for bridge `" ++ key ++ "` (" ++ br.lib ++ ")" })
+        else
+          let _ = @cli_driver_util.checkNativeArtifact ("bridge " ++ key) path
+          pushCanonicalInputPath path seen out
+      else ()
+    appendOnePkgResolvedBridges p bridges (i + 1) resolvedMap seen out
+
+fn appendResolvedBridgesForOwners :
+  Array @pkg.PackageInfo -> Int -> MutableMap String Bool -> Map String String ->
+  MutableMap String Bool -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn appendResolvedBridgesForOwners pkgs i owners resolvedMap seen out =
+  if i < 0 || i >= @array.len pkgs then ()
+  else
+    let p = @array.at pkgs i
+    let _ = if @mutableMap.has owners p.path then appendOnePkgResolvedBridges p p.bridges 0 resolvedMap seen out else ()
+    appendResolvedBridgesForOwners pkgs (i + 1) owners resolvedMap seen out
+
+pub fn nativeLinkLibrariesWithResolved :
+  NativeInputs -> @pkg.WorkspaceGraph -> @types.CheckedWorkspace -> @mir.MirProgram ->
+  String -> Bool -> ArtifactResolveOpts -> Option (Map String String) ->
+  Array String ! [IoError] with { Fs, Env, Proc, Mut }
+pub fn nativeLinkLibrariesWithResolved inputs graph checked prog triple appKit resolveOpts preResolved =
   let _ =
     if @array.len prog.wasmForeignDecls > 0 then
       raise (IoError { message = "[TKY-WASM-HOST-003] native target cannot link live `foreign wasm` declarations" })
@@ -206,8 +288,20 @@ pub fn nativeLinkLibraries inputs graph checked prog triple appKit =
   let _ = indexNativeOwners checked.packages 0 symbols owners
   let libPairs = @mutableArray.new ()
   let _ = collectLiveLibraries graph.packages 0 nativeEnvDir owners (@mutableMap.new ()) libPairs
+  let bridgeReqs = @mutableArray.new ()
+  let _ = collectBridgeReqsForOwners graph.packages 0 owners (@array.len prog.tsForeignDecls > 0) bridgeReqs
+  let resolvedMap =
+    if @mutableArray.len bridgeReqs == 0 then @map.empty ()
+    else
+      match preResolved with
+        | Some m -> m
+        | None ->
+          match resolveArtifactsBatch resolveOpts (@mutableArray.toArray bridgeReqs) with
+            | Ok m -> m
+            | Err msg -> raise (IoError { message = msg })
   let libs = @mutableArray.new ()
   let _ = validateLiveLibraries (@mutableArray.toArray libPairs) 0 nativeEnvDir libs
+  let _ = appendResolvedBridgesForOwners graph.packages 0 owners resolvedMap (@mutableMap.new ()) libs
   let _ = @cli_driver_util.appendStrings inputs.extras 0 (@array.len inputs.extras) libs
   let artifactCount = @mutableArray.len libs
   let swift = @array.len prog.swiftForeignDecls > 0
@@ -227,7 +321,13 @@ pub fn nativeLinkLibraries inputs graph checked prog triple appKit =
   let _ = collectLiveLinkFlags graph.packages 0 owners darwin seenFlags libs
   let _ =
     if @array.len prog.tsForeignDecls > 0 then
-      let _ = @mutableArray.push libs (requiredIbexLib ())
+      let ibexPath = @map.getOr resolvedMap "tky/core#ibex" ""
+      let effIbex =
+        if @str.len ibexPath > 0 then
+          let _ = @cli_driver_util.checkNativeArtifact "foreign ts (tky/core#ibex)" ibexPath
+          ibexPath
+        else requiredIbexLib ()
+      let _ = @mutableArray.push libs effIbex
       let _ = @mutableArray.push libs "-lm"
       if darwin then @mutableArray.push libs "-liconv" else ()
     else ()
@@ -275,3 +375,85 @@ pub fn nativeLinkLibraries inputs graph checked prog triple appKit =
       else @mutableArray.push libs "-shared"
     else ()
   @mutableArray.toArray libs
+
+pub fn nativeLinkLibraries : NativeInputs -> @pkg.WorkspaceGraph -> @types.CheckedWorkspace -> @mir.MirProgram -> String -> Bool -> Array String ! [IoError] with { Fs, Env, Proc, Mut }
+pub fn nativeLinkLibraries inputs graph checked prog triple appKit =
+  nativeLinkLibrariesWithResolved inputs graph checked prog triple appKit (defaultArtifactResolveOpts graph.rootDir triple) None
+
+fn extractDigitsPrefix : String -> Int -> MutableBuffer -> String with { Mut }
+fn extractDigitsPrefix s i buf =
+  if i >= @str.len s then @mutableBuffer.toString buf
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b >= 48 && b <= 57 then
+      let _ = @mutableBuffer.pushByte buf b
+      extractDigitsPrefix s (i + 1) buf
+    else @mutableBuffer.toString buf
+
+fn indexLiveTestPkgTags : Array @mir.MirFn -> Int -> MutableMap String Bool -> Unit with { Mut }
+fn indexLiveTestPkgTags fns i tags =
+  if i < 0 || i >= @array.len fns then ()
+  else
+    let sym = (@array.at fns i).symbol
+    let start =
+      if @str.startsWith sym "tky_p" then 5
+      else if @str.startsWith sym "p" then 1
+      else -1
+    let _ =
+      if start > 0 then
+        let digits = @mut.withLocalMut (\() -> extractDigitsPrefix sym start (@mutableBuffer.new ()))
+        if @str.len digits > 0 then @mutableMap.set tags ("p" ++ digits) true else ()
+      else ()
+    indexLiveTestPkgTags fns (i + 1) tags
+
+fn srcContainsAnyForeignSym : String -> Array @mir.MirForeignDecl -> Int -> Bool
+fn srcContainsAnyForeignSym src decls i =
+  if i < 0 || i >= @array.len decls then false
+  else
+    let sym = (@array.at decls i).cSymbol
+    if @str.len sym > 0 && @str.contains src sym then true
+    else srcContainsAnyForeignSym src decls (i + 1)
+
+fn filesContainAnySym : Array String -> Int -> Array @mir.MirForeignDecl -> Bool with { Fs }
+fn filesContainAnySym files i decls =
+  if i < 0 || i >= @array.len files then false
+  else
+    let src = (@fs.readFile (@array.at files i)) |> catch | IoError { message = _ } -> ""
+    if srcContainsAnyForeignSym src decls 0 then true else filesContainAnySym files (i + 1) decls
+
+fn collectLiveTestBridgeOwners : Array @pkg.PackageInfo -> Int -> MutableMap String Bool -> Array @mir.MirForeignDecl -> MutableMap String Bool -> Unit with { Fs, Mut }
+fn collectLiveTestBridgeOwners pkgs i tags decls owners =
+  if i < 0 || i >= @array.len pkgs then ()
+  else
+    let p = @array.at pkgs i
+    let _ =
+      if @array.len p.bridges > 0 then
+        let tag = "p" ++ @int.toString p.pkgId
+        if @mutableMap.has tags tag || filesContainAnySym p.sourceFiles 0 decls then
+          @mutableMap.set owners p.path true
+        else ()
+      else ()
+    collectLiveTestBridgeOwners pkgs (i + 1) tags decls owners
+
+pub fn resolveLiveTestBridges :
+  String -> Array @pkg.PackageInfo -> @mir.MirProgram -> String -> Bool -> Bool ->
+  Array String ! [IoError] with { Fs, Env, Proc, Mut }
+pub fn resolveLiveTestBridges dir pkgs prog triple locked offline =
+  if @array.len prog.foreignDecls == 0 then []
+  else
+    let tags = @mutableMap.new ()
+    let _ = indexLiveTestPkgTags prog.functions 0 tags
+    let owners = @mutableMap.new ()
+    let _ = collectLiveTestBridgeOwners pkgs 0 tags prog.foreignDecls owners
+    let reqVec = @mutableArray.new ()
+    let _ = collectBridgeReqsForOwners pkgs 0 owners false reqVec
+    if @mutableArray.len reqVec == 0 then []
+    else
+      let opts = ArtifactResolveOpts { wsRoot = dir, locked = locked, offline = offline, targetTriple = triple }
+      let resolvedMap =
+        match resolveArtifactsBatch opts (@mutableArray.toArray reqVec) with
+          | Ok m -> m
+          | Err msg -> raise (IoError { message = msg })
+      let out = @mutableArray.new ()
+      let _ = appendResolvedBridgesForOwners pkgs 0 owners resolvedMap (@mutableMap.new ()) out
+      @mutableArray.toArray out

@@ -1,0 +1,417 @@
+-- 3-step lazy artifact resolver for declarative bridges and WIT component plugs.
+-- Resolution order (strictly zero nix subprocess on Steps 1 and 2):
+--   1. TKY_ARTIFACT_MAP (JSON file or inline key=path map injected by Nix)
+--   2. Local symlink cache ($TKY_CACHE_DIR/bridges/<repoRev>_<triple>_<attr>)
+--   3. Single batched `nix build` + GC-root registration via `nix-store --add-root`
+--      (skipped when --locked, --offline, or TKY_NO_AUTO_NIX=1)
+
+pub(all) record ArtifactResolveOpts {
+  wsRoot : String,
+  locked : Bool,
+  offline : Bool,
+  targetTriple : String
+}
+
+pub(all) record ArtifactRequest {
+  key : String,
+  kind : String,
+  file : String,
+  nixAttr : String,
+  pkgIsStd : Bool,
+  pkgDir : String
+}
+
+pub fn defaultArtifactResolveOpts : String -> String -> ArtifactResolveOpts
+pub fn defaultArtifactResolveOpts wsRoot targetTriple =
+  ArtifactResolveOpts {
+    wsRoot = wsRoot,
+    locked = false,
+    offline = false,
+    targetTriple = targetTriple
+  }
+
+pub fn arStripFlakeAttrPrefix : String -> String
+pub fn arStripFlakeAttrPrefix raw =
+  let s = @str.trim raw
+  if @str.startsWith s ".#" then @str.sliceClamped s 2 (@str.len s)
+  else if @str.startsWith s "#" then @str.sliceClamped s 1 (@str.len s)
+  else
+    let parts = @str.split s "#"
+    if @array.len parts >= 2 then @array.at parts (@array.len parts - 1) else s
+
+fn arIsFileReadable : String -> Bool with { Fs }
+fn arIsFileReadable path =
+  @str.len path > 0 && @fs.exists path && not (@fs.isDir path)
+
+fn arPickArtifactFile : String -> String -> String -> String with { Fs }
+fn arPickArtifactFile base kind fileName =
+  if @str.len base == 0 then ""
+  else if not (@fs.exists base) then ""
+  else if not (@fs.isDir base) then
+    if @str.len fileName == 0 || @str.endsWith base ("/" ++ fileName) || base == fileName || @str.endsWith base ".a" || @str.endsWith base ".o" || @str.endsWith base ".wasm" then base
+    else ""
+  else if kind == "wasm_component" then
+    let direct = @cli_driver_util.joinPath base fileName
+    if arIsFileReadable direct then direct
+    else
+      let inLib = @cli_driver_util.joinPath (@cli_driver_util.joinPath base "lib") fileName
+      if arIsFileReadable inLib then inLib else ""
+  else
+    let inLib = @cli_driver_util.joinPath (@cli_driver_util.joinPath base "lib") fileName
+    if arIsFileReadable inLib then inLib
+    else
+      let direct = @cli_driver_util.joinPath base fileName
+      if arIsFileReadable direct then direct else ""
+
+fn arReadMapEnv : Unit -> Map String String ! [IoError] with { Fs, Env }
+fn arReadMapEnv () =
+  let raw = @str.trim (@env.getOr "TKY_ARTIFACT_MAP" "")
+  if @str.len raw == 0 then @map.empty ()
+  else @pkg.parseStringMapFlexible raw
+
+fn arLookupEnvMap : Map String String -> ArtifactRequest -> String with { Fs }
+fn arLookupEnvMap envMap req =
+  let c1 = @map.getOr envMap req.key ""
+  let p1 = arPickArtifactFile c1 req.kind req.file
+  if @str.len p1 > 0 then p1
+  else
+    let c2 = @map.getOr envMap req.file ""
+    let p2 = arPickArtifactFile c2 req.kind req.file
+    if @str.len p2 > 0 then p2
+    else
+      let c3 = @map.getOr envMap (arStripFlakeAttrPrefix req.nixAttr) ""
+      arPickArtifactFile c3 req.kind req.file
+
+fn arRepoRevForRequest : Option @pkg.Lockfile -> ArtifactRequest -> String with { Env }
+fn arRepoRevForRequest lockOpt req =
+  if req.key == "tky/core#ibex" then
+    let cr = @str.trim (@env.getOr "TKY_CORE_FLAKE_REF" "")
+    if @str.len cr > 0 then @pkg.sanitizeIdent cr else "core-local"
+  else if req.pkgIsStd then
+    let sr = @str.trim (@env.getOr "TKY_STD_FLAKE_REF" "")
+    if @str.len sr > 0 then @pkg.sanitizeIdent sr else "std-local"
+  else
+    match lockOpt with
+      | None -> "local"
+      | Some lf ->
+        match @map.getOpt lf.artifacts req.key with
+          | None -> "local"
+          | Some art ->
+            if art.repo == "std" then
+              let sr = @str.trim (@env.getOr "TKY_STD_FLAKE_REF" "")
+              if @str.len sr > 0 then @pkg.sanitizeIdent sr else "std-local"
+            else if art.repo == "core" then
+              let cr = @str.trim (@env.getOr "TKY_CORE_FLAKE_REF" "")
+              if @str.len cr > 0 then @pkg.sanitizeIdent cr else "core-local"
+            else
+              match @map.getOpt lf.repos art.repo with
+                | Some lr -> @pkg.sanitizeIdent lr.rev
+                | None -> "local"
+
+pub fn artifactCacheKey : Option @pkg.Lockfile -> ArtifactResolveOpts -> ArtifactRequest -> String with { Env }
+pub fn artifactCacheKey lockOpt opts req =
+  let rev = arRepoRevForRequest lockOpt req
+  let triple = if @str.len opts.targetTriple > 0 then @pkg.sanitizeIdent opts.targetTriple else "host"
+  let attr = @pkg.sanitizeIdent (arStripFlakeAttrPrefix req.nixAttr)
+  rev ++ "_" ++ triple ++ "_" ++ attr
+
+fn arCacheLinkPath : ArtifactResolveOpts -> Option @pkg.Lockfile -> ArtifactRequest -> String with { Fs, Env }
+fn arCacheLinkPath opts lockOpt req =
+  let root = @pkg.resolvePkgCacheRoot opts.wsRoot
+  @cli_driver_util.joinPath (@cli_driver_util.joinPath root "bridges") (artifactCacheKey lockOpt opts req)
+
+fn arLookupSymlinkCache : ArtifactResolveOpts -> Option @pkg.Lockfile -> ArtifactRequest -> String with { Fs, Env }
+fn arLookupSymlinkCache opts lockOpt req =
+  let linkDir = arCacheLinkPath opts lockOpt req
+  arPickArtifactFile linkDir req.kind req.file
+
+fn arWalkParent : String -> String
+fn arWalkParent p =
+  if @str.len p == 0 || p == "/" then ""
+  else
+    let parts = @str.split p "/"
+    let n = @array.len parts
+    if n <= 1 then ""
+    else
+      @mut.withLocalMut (\() ->
+        let buf = @mutableBuffer.new ()
+        let _ = @cli_driver_util.joinListLoop parts 0 (n - 1) "/" buf
+        let parent = @mutableBuffer.toString buf
+        if @str.len parent == 0 then (if @str.startsWith p "/" then "/" else "") else parent)
+
+fn arFindStdFlakeDir : String -> Int -> String with { Fs }
+fn arFindStdFlakeDir cur depth =
+  if @str.len cur == 0 || depth > 10 then ""
+  else
+    let direct = @cli_driver_util.joinPath cur "flake.nix"
+    let br = @cli_driver_util.joinPath cur "bridges.nix"
+    if @fs.exists direct && @fs.exists br then cur
+    else
+      let nested = @cli_driver_util.joinPath cur "toolchain/std"
+      if @fs.exists (@cli_driver_util.joinPath nested "flake.nix") && @fs.exists (@cli_driver_util.joinPath nested "bridges.nix") then nested
+      else
+        let p = arWalkParent cur
+        if p == cur then "" else arFindStdFlakeDir p (depth + 1)
+
+fn arFindCoreFlakeDir : String -> Int -> String with { Fs }
+fn arFindCoreFlakeDir cur depth =
+  if @str.len cur == 0 || depth > 10 then ""
+  else
+    let direct = @cli_driver_util.joinPath cur "flake.nix"
+    let br = @cli_driver_util.joinPath cur "nix/bridges.nix"
+    if @fs.exists direct && @fs.exists br then cur
+    else
+      let p = arWalkParent cur
+      if p == cur then "" else arFindCoreFlakeDir p (depth + 1)
+
+fn arFlakeRefForRequest : ArtifactResolveOpts -> Option @pkg.Lockfile -> ArtifactRequest -> Result String String with { Fs, Env }
+fn arFlakeRefForRequest opts lockOpt req =
+  let attr = arStripFlakeAttrPrefix req.nixAttr
+  if @str.len attr == 0 then
+    Err ("missing nix flake attribute for artifact `" ++ req.key ++ "`")
+  else if req.key == "tky/core#ibex" then
+    let envRef = @str.trim (@env.getOr "TKY_CORE_FLAKE_REF" "")
+    if @str.len envRef > 0 then Ok (envRef ++ "#" ++ attr)
+    else
+      let local = arFindCoreFlakeDir opts.wsRoot 0
+      if @str.len local > 0 then Ok ("path:" ++ local ++ "#" ++ attr)
+      else Ok ("github:totto2727-org/tsukuyomi-lang#" ++ attr)
+  else if req.pkgIsStd then
+    let envRef = @str.trim (@env.getOr "TKY_STD_FLAKE_REF" "")
+    if @str.len envRef > 0 then Ok (envRef ++ "#" ++ attr)
+    else
+      let local = arFindStdFlakeDir req.pkgDir 0
+      let local2 = if @str.len local > 0 then local else arFindStdFlakeDir opts.wsRoot 0
+      if @str.len local2 > 0 then Ok ("path:" ++ local2 ++ "#" ++ attr)
+      else Ok ("github:totto2727-org/tsukuyomi-lang?dir=toolchain/std#" ++ attr)
+  else
+    match lockOpt with
+      | Some lf ->
+        match @map.getOpt lf.artifacts req.key with
+          | Some art ->
+            if art.repo == "std" then
+              let envRef = @str.trim (@env.getOr "TKY_STD_FLAKE_REF" "")
+              if @str.len envRef > 0 then Ok (envRef ++ "#" ++ attr)
+              else Ok ("github:totto2727-org/tsukuyomi-lang?dir=toolchain/std#" ++ attr)
+            else if art.repo == "core" then
+              let envRef = @str.trim (@env.getOr "TKY_CORE_FLAKE_REF" "")
+              if @str.len envRef > 0 then Ok (envRef ++ "#" ++ attr)
+              else Ok ("github:totto2727-org/tsukuyomi-lang#" ++ attr)
+            else
+              match @map.getOpt lf.repos art.repo with
+                | Some lr ->
+                  let cacheRoot = @pkg.resolvePkgCacheRoot opts.wsRoot
+                  let modDir = @cli_driver_util.joinPath (@cli_driver_util.joinPath cacheRoot "modules") (@pkg.repoHashDirName lr.hash)
+                  let flakeDir = if @str.len art.flakeDir > 0 then @cli_driver_util.joinPath modDir art.flakeDir else modDir
+                  Ok ("path:" ++ flakeDir ++ "#" ++ attr)
+                | None -> Err ("artifact `" ++ req.key ++ "` references unknown repo `" ++ art.repo ++ "` in tky.lock")
+          | None ->
+            let localCore = arFindCoreFlakeDir req.pkgDir 0
+            if @str.len localCore > 0 then Ok ("path:" ++ localCore ++ "#" ++ attr)
+            else Err ("artifact `" ++ req.key ++ "` is not in tky.lock; run `tky pkg sync`")
+      | None ->
+        let localCore = arFindCoreFlakeDir req.pkgDir 0
+        if @str.len localCore > 0 then Ok ("path:" ++ localCore ++ "#" ++ attr)
+        else Err ("artifact `" ++ req.key ++ "` requires tky.lock or TKY_ARTIFACT_MAP; run `tky pkg sync` or enter `nix develop`")
+
+fn arFormatMissingKeys : Array ArtifactRequest -> Int -> MutableBuffer -> String with { Mut }
+fn arFormatMissingKeys reqs i buf =
+  if i < 0 || i >= @array.len reqs then @mutableBuffer.toString buf
+  else
+    let r = @array.at reqs i
+    let _ = if i > 0 then @mutableBuffer.pushStr buf ", " else ()
+    let _ = @mutableBuffer.pushStr buf (r.key ++ " (" ++ r.file ++ ")")
+    arFormatMissingKeys reqs (i + 1) buf
+
+fn arBuildBatchArgs : Array String -> Int -> MutableArray String -> Array String with { Mut }
+fn arBuildBatchArgs installables i out =
+  if i < 0 || i >= @array.len installables then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (@array.at installables i)
+    arBuildBatchArgs installables (i + 1) out
+
+fn arCollectInstallables : ArtifactResolveOpts -> Option @pkg.Lockfile -> Array ArtifactRequest -> Int -> MutableArray String -> Result (Array String) String with { Fs, Env, Mut }
+fn arCollectInstallables opts lockOpt missing i out =
+  if i < 0 || i >= @array.len missing then Ok (@mutableArray.toArray out)
+  else
+    match arFlakeRefForRequest opts lockOpt (@array.at missing i) with
+      | Err msg -> Err msg
+      | Ok ref ->
+        let _ = @mutableArray.push out ref
+        arCollectInstallables opts lockOpt missing (i + 1) out
+
+fn arRegisterBatchOutputs :
+  ArtifactResolveOpts -> Option @pkg.Lockfile -> Array ArtifactRequest -> Array String -> Int ->
+  MutableMap String String -> Result Unit String ! [IoError] with { Fs, Env, Proc, Mut }
+fn arRegisterBatchOutputs opts lockOpt missing storePaths i resolved =
+  if i < 0 || i >= @array.len missing then Ok ()
+  else if i >= @array.len storePaths then
+    Err "nix build returned fewer outputs than requested artifacts"
+  else
+    let req = @array.at missing i
+    let outPath = @str.trim (@array.at storePaths i)
+    let linkPath = arCacheLinkPath opts lockOpt req
+    let (rc, _, _) = @proc.capture "nix-store" ["--add-root", linkPath, "--indirect", "--realise", outPath]
+    let base = if rc == 0 && @fs.exists linkPath then linkPath else outPath
+    let picked = arPickArtifactFile base req.kind req.file
+    if @str.len picked == 0 then
+      Err ("resolved Nix output for `" ++ req.key ++ "` does not contain `" ++ req.file ++ "`: " ++ outPath)
+    else
+      let _ = @mutableMap.set resolved req.key picked
+      arRegisterBatchOutputs opts lockOpt missing storePaths (i + 1) resolved
+
+fn arSplitNonEmptyLines : Array String -> Int -> MutableArray String -> Array String with { Mut }
+fn arSplitNonEmptyLines lines i out =
+  if i < 0 || i >= @array.len lines then @mutableArray.toArray out
+  else
+    let t = @str.trim (@array.at lines i)
+    let _ = if @str.len t > 0 then @mutableArray.push out t else ()
+    arSplitNonEmptyLines lines (i + 1) out
+
+fn arRunNixBatch :
+  ArtifactResolveOpts -> Option @pkg.Lockfile -> Array ArtifactRequest -> MutableMap String String ->
+  Result Unit String ! [IoError] with { Fs, Env, Proc, Mut }
+fn arRunNixBatch opts lockOpt missing resolved =
+  let bridgesDir = @cli_driver_util.joinPath (@pkg.resolvePkgCacheRoot opts.wsRoot) "bridges"
+  let _ = (@fs.mkdirAll bridgesDir) |> catch | IoError { message = _ } -> ()
+  match arCollectInstallables opts lockOpt missing 0 (@mutableArray.new ()) with
+    | Err msg -> Err msg
+    | Ok installables ->
+      if @array.len missing == 1 && @array.len installables >= 1 then
+        let req = @array.at missing 0
+        let linkPath = arCacheLinkPath opts lockOpt req
+        let (rc, _out, err) = @proc.capture "nix" ["build", "--out-link", linkPath, @array.at installables 0]
+        if rc != 0 then
+          Err ("[TKY-BRIDGE-002] failed to resolve artifact `" ++ req.key ++ "` via nix build: " ++ @str.trim err ++ "\nFix via `tky pkg sync`, `nix develop`, or TKY_ARTIFACT_MAP.")
+        else
+          let picked = arPickArtifactFile linkPath req.kind req.file
+          if @str.len picked == 0 then
+            Err ("[TKY-BRIDGE-002] resolved Nix output for `" ++ req.key ++ "` does not contain `" ++ req.file ++ "`: " ++ linkPath)
+          else
+            let _ = @mutableMap.set resolved req.key picked
+            Ok ()
+      else
+        let prefix = @mutableArray.new ()
+        let _ = @mutableArray.push prefix "build"
+        let _ = @mutableArray.push prefix "--no-link"
+        let _ = @mutableArray.push prefix "--print-out-paths"
+        let args = arBuildBatchArgs installables 0 prefix
+        let (rc, out, err) = @proc.capture "nix" args
+        if rc != 0 then
+          let names = @mut.withLocalMut (\() -> arFormatMissingKeys missing 0 (@mutableBuffer.new ()))
+          Err ("[TKY-BRIDGE-002] failed to resolve artifacts [" ++ names ++ "] via nix build: " ++ @str.trim err ++ "\nFix via `tky pkg sync`, `nix develop`, or TKY_ARTIFACT_MAP.")
+        else
+          let storePaths = arSplitNonEmptyLines (@str.split out "\n") 0 (@mutableArray.new ())
+          arRegisterBatchOutputs opts lockOpt missing storePaths 0 resolved
+
+-- Read-only lookup (Steps 1 & 2 only — NEVER invokes nix).
+pub fn lookupCachedArtifactPath : ArtifactResolveOpts -> Option @pkg.Lockfile -> Map String String -> ArtifactRequest -> String with { Fs, Env }
+pub fn lookupCachedArtifactPath opts lockOpt envMap req =
+  let p1 = arLookupEnvMap envMap req
+  if @str.len p1 > 0 then p1
+  else arLookupSymlinkCache opts lockOpt req
+
+fn arDedupeAndCheckLoop :
+  ArtifactResolveOpts -> Option @pkg.Lockfile -> Map String String -> Array ArtifactRequest -> Int ->
+  MutableMap String Int -> MutableMap String String -> MutableArray ArtifactRequest -> Unit with { Fs, Env, Mut }
+fn arDedupeAndCheckLoop opts lockOpt envMap reqs i seen resolved missing =
+  if i < 0 || i >= @array.len reqs then ()
+  else
+    let req = @array.at reqs i
+    let _ =
+      if @mutableMap.has seen req.key then ()
+      else
+        let _ = @mutableMap.set seen req.key 1
+        let hit = lookupCachedArtifactPath opts lockOpt envMap req
+        if @str.len hit > 0 then
+          @mutableMap.set resolved req.key hit
+        else
+          @mutableArray.push missing req
+    arDedupeAndCheckLoop opts lockOpt envMap reqs (i + 1) seen resolved missing
+
+pub fn resolveArtifactsBatch : ArtifactResolveOpts -> Array ArtifactRequest -> Result (Map String String) String ! [IoError] with { Fs, Env, Proc, Mut }
+pub fn resolveArtifactsBatch opts reqs =
+  if @array.len reqs == 0 then Ok (@map.empty ())
+  else
+    let envMap = arReadMapEnv ()
+    let lockOpt =
+      match @pkg.loadWorkspaceLockfile opts.wsRoot with
+        | Ok opt -> opt
+        | Err msg -> raise (IoError { message = msg })
+    let resolved = @mutableMap.new ()
+    let missingVec = @mutableArray.new ()
+    let _ = arDedupeAndCheckLoop opts lockOpt envMap reqs 0 (@mutableMap.new ()) resolved missingVec
+    let missing = @mutableArray.toArray missingVec
+    if @array.len missing == 0 then
+      Ok (@mutableMap.toMap resolved)
+    else
+      let noAuto = opts.locked || opts.offline || @env.getOr "TKY_NO_AUTO_NIX" "" == "1"
+      if noAuto then
+        let reason =
+          if opts.locked then "--locked"
+          else if opts.offline then "--offline"
+          else "TKY_NO_AUTO_NIX=1"
+        let names = @mut.withLocalMut (\() -> arFormatMissingKeys missing 0 (@mutableBuffer.new ()))
+        Err ("[TKY-BRIDGE-001] missing bridge/component artifact(s) with " ++ reason ++ ": " ++ names ++ ". Run `tky pkg sync`, enter `nix develop`, or set TKY_ARTIFACT_MAP.")
+      else
+        match arRunNixBatch opts lockOpt missing resolved with
+          | Err msg -> Err msg
+          | Ok _ -> Ok (@mutableMap.toMap resolved)
+
+fn arDigestBridgeList :
+  ArtifactResolveOpts -> Option @pkg.Lockfile -> Map String String ->
+  @pkg.PackageInfo -> Array @pkg.BridgeSpec -> Int -> String -> MutableBuffer -> Unit with { Fs, Env, Mut, @cache.CacheOs }
+fn arDigestBridgeList opts lockOpt envMap p bridges i memoDir buf =
+  if i < 0 || i >= @array.len bridges then ()
+  else
+    let br = @array.at bridges i
+    let req = ArtifactRequest {
+      key = p.path ++ "#" ++ br.name,
+      kind = "native_lib",
+      file = br.lib,
+      nixAttr = br.nix,
+      pkgIsStd = p.isStd,
+      pkgDir = p.dir
+    }
+    let path = lookupCachedArtifactPath opts lockOpt envMap req
+    let _ =
+      if @str.len path > 0 then
+        let sig = @cache.fileContentSig path (@cache.immutableMemoDir path memoDir)
+        let _ = @mutableBuffer.pushStr buf ("|br:" ++ req.key ++ "=" ++ sig)
+        ()
+      else
+        let _ = @mutableBuffer.pushStr buf ("|br:" ++ req.key ++ "=missing")
+        ()
+    arDigestBridgeList opts lockOpt envMap p bridges (i + 1) memoDir buf
+
+fn arDigestPkgsLoop :
+  ArtifactResolveOpts -> Option @pkg.Lockfile -> Map String String ->
+  Array @pkg.PackageInfo -> Int -> String -> MutableBuffer -> Unit with { Fs, Env, Mut, @cache.CacheOs }
+fn arDigestPkgsLoop opts lockOpt envMap pkgs i memoDir buf =
+  if i < 0 || i >= @array.len pkgs then ()
+  else
+    let p = @array.at pkgs i
+    let _ = if @array.len p.bridges > 0 then arDigestBridgeList opts lockOpt envMap p p.bridges 0 memoDir buf else ()
+    arDigestPkgsLoop opts lockOpt envMap pkgs (i + 1) memoDir buf
+
+-- Read-only salt over already-cached resolved bridge contents (NEVER invokes nix).
+pub fn collectKnownBridgeDigestSalt : ArtifactResolveOpts -> Array @pkg.PackageInfo -> String -> String ! [IoError] with { Fs, Env, Mut, @cache.CacheOs }
+pub fn collectKnownBridgeDigestSalt opts pkgs memoDir =
+  let envMap = arReadMapEnv ()
+  let lockOpt =
+    match @pkg.loadWorkspaceLockfile opts.wsRoot with
+      | Ok opt -> opt
+      | Err _ -> None
+  let buf = @mutableBuffer.new ()
+  let _ = arDigestPkgsLoop opts lockOpt envMap pkgs 0 memoDir buf
+  @mutableBuffer.toString buf
+
+pub fn computeResolvedArtifactDigests : Array String -> String -> String with { Fs, Mut, @cache.CacheOs }
+pub fn computeResolvedArtifactDigests paths memoDir =
+  let sorted = @cli_driver_util.sortStringsAsc paths
+  let buf = @mutableBuffer.new ()
+  let _ =
+    @array.fold (\() path ->
+      let sig = @cache.fileContentSig path (@cache.immutableMemoDir path memoDir)
+      @mutableBuffer.pushStr buf ("|" ++ path ++ "=" ++ sig)) () sorted
+  @cache.hashString (@mutableBuffer.toString buf)

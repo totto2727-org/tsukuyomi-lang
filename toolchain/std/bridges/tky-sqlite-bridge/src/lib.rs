@@ -792,7 +792,7 @@ mod tests {
     #[test]
     fn ownership_plan_releases_each_connection_once() -> Result<(), String> {
         let plan: JsonValue =
-            serde_json::from_str(include_str!("../../../bridges/ownership/plan.json"))
+            serde_json::from_str(include_str!("../../../../bridges/ownership/plan.json"))
                 .map_err(|err| err.to_string())?;
         let cases = plan["cases"].as_array().ok_or("missing ownership cases")?;
         assert_eq!(cases.len(), 2);

@@ -1,11 +1,57 @@
 { pkgs, js }:
 let
   inherit (pkgs) lib;
-  bridges = pkgs.tsukuyomi.bridgeBundle;
+  coreBridges = pkgs.tkyCoreBridges;
+  stdBridges = pkgs.tkyStdBridges;
+  coreRuntime = coreBridges.coreRuntimeBundle;
   wasmComponents = pkgs.wasmComponents;
   hermeticLlvm = pkgs.hermetic-llvm-noclang;
   wasiAdapter = pkgs.wasiCommandAdapter;
   darwin = pkgs.stdenv.hostPlatform.isDarwin;
+  devArtifactMap = pkgs.writeText "tky-dev-artifact-map.json" (
+    builtins.toJSON {
+      "std/http_native#tky_tls" = "${stdBridges.tls}/lib/libtky_tls_bridge.a";
+      "libtky_tls_bridge.a" = "${stdBridges.tls}/lib/libtky_tls_bridge.a";
+      "std/sandbox_vm#tky_unkernel" = "${stdBridges.unkernel}/lib/libtky_unkernel_bridge.a";
+      "libtky_unkernel_bridge.a" = "${stdBridges.unkernel}/lib/libtky_unkernel_bridge.a";
+      "std/sandbox_vm#tky_crypto" = "${stdBridges.crypto}/lib/libtky_crypto_bridge.a";
+      "std/crypto_backend#tky_crypto" = "${stdBridges.crypto}/lib/libtky_crypto_bridge.a";
+      "libtky_crypto_bridge.a" = "${stdBridges.crypto}/lib/libtky_crypto_bridge.a";
+      "std/ui_desktop#tky_ui_offscreen" = "${stdBridges.ui_offscreen}/lib/libtky_ui_offscreen_bridge.a";
+      "std/ui_media#tky_ui_offscreen" = "${stdBridges.ui_offscreen}/lib/libtky_ui_offscreen_bridge.a";
+      "libtky_ui_offscreen_bridge.a" = "${stdBridges.ui_offscreen}/lib/libtky_ui_offscreen_bridge.a";
+      "std/ui_desktop#tky_ui_layout" = "${stdBridges.ui_layout}/lib/libtky_ui_layout_bridge.a";
+      "std/ui_media#tky_ui_layout" = "${stdBridges.ui_layout}/lib/libtky_ui_layout_bridge.a";
+      "std/ui_tui#tky_ui_layout" = "${stdBridges.ui_layout}/lib/libtky_ui_layout_bridge.a";
+      "std/ui_mobile#tky_ui_layout" = "${stdBridges.ui_layout}/lib/libtky_ui_layout_bridge.a";
+      "libtky_ui_layout_bridge.a" = "${stdBridges.ui_layout}/lib/libtky_ui_layout_bridge.a";
+      "std/git#tky_git" = "${stdBridges.git}/lib/libtky_git_bridge.a";
+      "libtky_git_bridge.a" = "${stdBridges.git}/lib/libtky_git_bridge.a";
+      "std/highlight#tky_treesitter" = "${stdBridges.treesitter}/lib/libtky_treesitter_bridge.a";
+      "libtky_treesitter_bridge.a" = "${stdBridges.treesitter}/lib/libtky_treesitter_bridge.a";
+      "std/compress#tky_compress" = "${stdBridges.compress}/lib/libtky_compress_bridge.a";
+      "libtky_compress_bridge.a" = "${stdBridges.compress}/lib/libtky_compress_bridge.a";
+      "std/sql_sqlite#tky_sqlite" = "${stdBridges.sqlite}/lib/libtky_sqlite_bridge.a";
+      "libtky_sqlite_bridge.a" = "${stdBridges.sqlite}/lib/libtky_sqlite_bridge.a";
+      "std/clipboard#tky_clipboard" = "${stdBridges.clipboard}/lib/libtky_clipboard_bridge.a";
+      "libtky_clipboard_bridge.a" = "${stdBridges.clipboard}/lib/libtky_clipboard_bridge.a";
+      "std/sandbox_guest_driver#guest_sys" = "${stdBridges.guest_sys}/lib/guest_sys.o";
+      "guest_sys.o" = "${stdBridges.guest_sys}/lib/guest_sys.o";
+      "std/hot_reload#hot_reload_native" = "${stdBridges.hot_reload}/lib/hot_reload_native.o";
+      "hot_reload_native.o" = "${stdBridges.hot_reload}/lib/hot_reload_native.o";
+      "tky/core#ibex" = "${coreBridges.ibex}/lib/libtky_ibex.a";
+      "libtky_ibex.a" = "${coreBridges.ibex}/lib/libtky_ibex.a";
+      "tsukuyomi/compiler/wasm_runner_native#wasmtime" = "${coreBridges.wasmtime}/lib/libtky_wasmtime_bridge.a";
+      "libtky_wasmtime_bridge.a" = "${coreBridges.wasmtime}/lib/libtky_wasmtime_bridge.a";
+      "preview.o" = "${coreBridges.preview}/lib/preview.o";
+      "std/compress#compress_component" = "${wasmComponents.compress}/compress.component.wasm";
+      "compress.component.wasm" = "${wasmComponents.compress}/compress.component.wasm";
+      "std/ui_media#image_component" = "${wasmComponents.image}/image.component.wasm";
+      "image.component.wasm" = "${wasmComponents.image}/image.component.wasm";
+      "std/ui_media#image_core" = "${wasmComponents.image_core}/image.core.wasm";
+      "image.core.wasm" = "${wasmComponents.image_core}/image.core.wasm";
+    }
+  );
   # The shell supplies inputs only. Never interpolate tsukuyomi, a demo or
   # the release bundle into a shell hook or a workspace launcher.
   common = {
@@ -31,14 +77,16 @@ let
       TKY_WASMTIME = "${pkgs.wasmtime}/bin/wasmtime";
       TKY_WAC = "${pkgs.wac-cli}/bin/wac";
       TKY_WASI_COMMAND_ADAPTER = "${wasiAdapter}";
-      TKY_WASM_COMPONENT_DIR = "${wasmComponents}";
-      TKY_WASM_COMPONENT_MANIFEST = "${wasmComponents}/manifest.sha256";
-      TKY_IBEX_BRIDGE_DIR = "${bridges}";
-      TKY_IBEX_SOURCE = "${bridges.ibexSource}";
-      TKY_NATIVE_LIB_DIR = "${bridges}/lib";
-      TKY_RT_INCLUDE_DIR = "${bridges}/include";
-      TKY_RT_LIB_PATH = "${bridges}/lib/libtky_rt.bc";
-      TKY_LLVM_WASM_RT_BC = "${bridges}/lib/libtky_rt_wasm32.bc";
+      TKY_WASM_COMPONENT_DIR = "${wasmComponents.all}";
+      TKY_WASM_COMPONENT_MANIFEST = "${wasmComponents.all}/manifest.sha256";
+      TKY_ARTIFACT_MAP = "${devArtifactMap}";
+      TKY_IBEX_BRIDGE_DIR = "${coreBridges.ibex}";
+      TKY_IBEX_SOURCE = "${coreBridges.ibexSource}";
+      TKY_NATIVE_LIB_DIR = "${coreRuntime}/lib";
+      TKY_RT_INCLUDE_DIR = "${coreRuntime}/include";
+      TKY_RT_LIB_PATH = "${coreRuntime}/lib/libtky_rt.bc";
+      TKY_LLVM_RT_BC = "${coreRuntime}/lib/libtky_rt.bc";
+      TKY_LLVM_WASM_RT_BC = "${coreRuntime}/lib/libtky_rt_wasm32.bc";
       TKY_GO_BIN = "${pkgs.go}/bin/go";
       TKY_OPENSSL = "${lib.getBin pkgs.openssl}/bin/openssl";
       shellHook = ''
@@ -49,7 +97,7 @@ let
       packages =
         common.packages
         ++ (with pkgs; [
-          bridges
+          coreRuntime
           hermeticLlvm
           libiconv
           rustc

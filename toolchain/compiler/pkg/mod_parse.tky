@@ -1,0 +1,362 @@
+-- Declarative `tky.mod` manifest parser including `require { ... }` blocks.
+
+pub(all) record RequireSpec {
+  moduleName : String,
+  gitUrl : String,
+  rev : String,
+  subdir : String,
+  localPath : String
+}
+
+pub(all) record ParsedModManifest {
+  moduleName : String,
+  version : String,
+  defaultMain : String,
+  reqSpecs : Array RequireSpec,
+  checkPlugins : Array (String, Int)
+}
+
+pub fn emptyParsedModManifest : String -> ParsedModManifest
+pub fn emptyParsedModManifest modName =
+  ParsedModManifest {
+    moduleName = modName,
+    version = "0.1.0",
+    defaultMain = "",
+    reqSpecs = [],
+    checkPlugins = []
+  }
+
+fn mpIsSafeRevByte : Int -> Bool
+fn mpIsSafeRevByte b =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    || b == 45 || b == 95 || b == 46 || b == 47
+
+pub fn validateRequireRev : String -> String -> Result Unit String
+pub fn validateRequireRev ctx rev =
+  let n = @str.len rev
+  if n == 0 || n > 128 then
+    Err ("[TKY-PKG-REQ-001] " ++ ctx ++ ": require 'rev' must be 1..128 bytes")
+  else if @str.startsWith rev "-" || @str.contains rev ".." || not (pmAllBytes rev 0 (\b -> mpIsSafeRevByte b)) then
+    Err ("[TKY-PKG-REQ-001] " ++ ctx ++ ": invalid require 'rev' value '" ++ rev ++ "'")
+  else
+    Ok ()
+
+pub fn validateRequireLocalPath : String -> String -> Result Unit String
+pub fn validateRequireLocalPath ctx p =
+  let n = @str.len p
+  if n == 0 || n > 4096 then
+    Err ("[TKY-PKG-REQ-001] " ++ ctx ++ ": require 'path' must be 1..4096 bytes")
+  else if pmHasControlByte p 0 || @str.startsWith p "/" || @str.contains p "\\" || @str.contains p ":" then
+    Err ("[TKY-PKG-REQ-001] " ++ ctx ++ ": require 'path' must be a relative POSIX path")
+  else
+    Ok ()
+
+fn mpParseFieldValue : String -> String -> Array LcTok -> Int -> Int -> Result (String, Int) String
+fn mpParseFieldValue label field toks i n =
+  let j0 =
+    if i >= 0 && i < n && i < @array.len toks then
+      match (@array.at toks i).kind with
+        | LcWord w -> if w == "=" then i + 1 else i
+        | _ -> i
+    else i
+  if j0 < 0 || j0 >= n || j0 >= @array.len toks then
+    Err ("[TKY-PKG-REQ-001] " ++ label ++ ": expected string value for '" ++ field ++ "'")
+  else
+    let tok = @array.at toks j0
+    match tok.kind with
+      | LcStr s -> Ok (s, j0 + 1)
+      | _ -> Err ("[TKY-PKG-REQ-001] " ++ lcFormatCtx label tok.line ++ ": expected string value for '" ++ field ++ "', got " ++ lcTokDesc tok.kind)
+
+fn mpParseRequireEntry :
+  String -> String -> Array LcTok -> Int -> Int ->
+  String -> String -> String -> String -> Result (RequireSpec, Int) String
+fn mpParseRequireEntry label modName toks i n gitUrl rev subdir localPath =
+  let j = pmSkipSep toks i n
+  if j < 0 || j >= n || j >= @array.len toks then
+    Err ("[TKY-PKG-REQ-001] " ++ label ++ ": unclosed '{' in require entry '" ++ modName ++ "'")
+  else
+    let tok = @array.at toks j
+    let ctx = lcFormatCtx label tok.line
+    match tok.kind with
+      | LcRBrace ->
+        let hasGit = @str.len gitUrl > 0 || @str.len rev > 0 || @str.len subdir > 0
+        let hasPath = @str.len localPath > 0
+        if hasPath && hasGit then
+          Err ("[TKY-PKG-REQ-001] " ++ ctx ++ ": require '" ++ modName ++ "' cannot specify both 'path' and 'git'/'rev'/'subdir'")
+        else if (not hasPath) && (@str.len gitUrl == 0 || @str.len rev == 0) then
+          Err ("[TKY-PKG-REQ-001] " ++ ctx ++ ": require '" ++ modName ++ "' must specify either 'path' or both 'git' and 'rev'")
+        else
+          Ok (RequireSpec {
+            moduleName = modName,
+            gitUrl = gitUrl,
+            rev = rev,
+            subdir = subdir,
+            localPath = localPath
+          }, j + 1)
+      | LcWord key ->
+        match mpParseFieldValue label ("require." ++ modName ++ "." ++ key) toks (j + 1) n with
+          | Err msg -> Err msg
+          | Ok pair ->
+            let (val, nextI) = pair
+            if key == "git" then
+              if @str.len gitUrl > 0 then
+                Err ("[TKY-PKG-REQ-001] " ++ ctx ++ ": duplicate 'git' in require '" ++ modName ++ "'")
+              else
+                match validateSnapshotRepoUrl ctx val with
+                  | Err msg -> Err ("[TKY-PKG-REQ-001] " ++ msg)
+                  | Ok _ -> mpParseRequireEntry label modName toks nextI n val rev subdir localPath
+            else if key == "rev" then
+              if @str.len rev > 0 then
+                Err ("[TKY-PKG-REQ-001] " ++ ctx ++ ": duplicate 'rev' in require '" ++ modName ++ "'")
+              else
+                match validateRequireRev ctx val with
+                  | Err msg -> Err msg
+                  | Ok _ -> mpParseRequireEntry label modName toks nextI n gitUrl val subdir localPath
+            else if key == "subdir" then
+              if @str.len subdir > 0 then
+                Err ("[TKY-PKG-REQ-001] " ++ ctx ++ ": duplicate 'subdir' in require '" ++ modName ++ "'")
+              else
+                match validateSafeRelPath ctx ("require." ++ modName ++ ".subdir") val with
+                  | Err msg -> Err ("[TKY-PKG-REQ-001] " ++ msg)
+                  | Ok _ -> mpParseRequireEntry label modName toks nextI n gitUrl rev val localPath
+            else if key == "path" then
+              if @str.len localPath > 0 then
+                Err ("[TKY-PKG-REQ-001] " ++ ctx ++ ": duplicate 'path' in require '" ++ modName ++ "'")
+              else
+                match validateRequireLocalPath ctx val with
+                  | Err msg -> Err msg
+                  | Ok _ -> mpParseRequireEntry label modName toks nextI n gitUrl rev subdir val
+            else
+              Err ("[TKY-PKG-REQ-001] " ++ ctx ++ ": unknown field '" ++ key ++ "' in require '" ++ modName ++ "' (expected git, rev, subdir, or path)")
+      | _ ->
+        Err ("[TKY-PKG-REQ-001] " ++ ctx ++ ": expected field name or '}' in require '" ++ modName ++ "', got " ++ lcTokDesc tok.kind)
+
+fn mpParseRequireBlock :
+  String -> Array LcTok -> Int -> Int ->
+  MutableMap String Int -> MutableArray RequireSpec -> Result Int String with { Mut }
+fn mpParseRequireBlock label toks i n seen out =
+  let j = pmSkipSep toks i n
+  if j < 0 || j >= n || j >= @array.len toks then
+    Err ("[TKY-PKG-REQ-001] " ++ label ++ ": unclosed 'require {' block")
+  else
+    let tok = @array.at toks j
+    let ctx = lcFormatCtx label tok.line
+    match tok.kind with
+      | LcRBrace -> Ok (j + 1)
+      | LcStr rawMod ->
+        match validateModName rawMod with
+          | Err msg -> Err (ctx ++ ": " ++ msg)
+          | Ok reqMod ->
+            if @mutableMap.has seen reqMod then
+              Err ("[TKY-PKG-REQ-001] " ++ ctx ++ ": duplicate require entry '" ++ reqMod ++ "'")
+            else
+              let k0 =
+                if j + 1 < n && j + 1 < @array.len toks then
+                  match (@array.at toks (j + 1)).kind with
+                    | LcWord eq -> if eq == "=" then j + 2 else j + 1
+                    | _ -> j + 1
+                else j + 1
+              let k = lcSkipNewlines toks k0 n
+              if k < 0 || k >= n || k >= @array.len toks then
+                Err ("[TKY-PKG-REQ-001] " ++ ctx ++ ": expected '{' after require '" ++ reqMod ++ "'")
+              else
+                let bt = @array.at toks k
+                match bt.kind with
+                  | LcLBrace ->
+                    match mpParseRequireEntry label reqMod toks (k + 1) n "" "" "" "" with
+                      | Err msg -> Err msg
+                      | Ok pair ->
+                        let (spec, nextI) = pair
+                        let _ = @mutableMap.set seen reqMod 1
+                        let _ = @mutableArray.push out spec
+                        mpParseRequireBlock label toks nextI n seen out
+                  | _ ->
+                    Err ("[TKY-PKG-REQ-001] " ++ lcFormatCtx label bt.line ++ ": expected '{' after require '" ++ reqMod ++ "'")
+      | _ ->
+        Err ("[TKY-PKG-REQ-001] " ++ ctx ++ ": expected module string or '}' in require block, got " ++ lcTokDesc tok.kind)
+
+fn mpParsePluginList :
+  String -> Array LcTok -> Int -> Int -> MutableArray (String, Int) -> Result Int String with { Mut }
+fn mpParsePluginList label toks i n out =
+  let j = pmSkipSep toks i n
+  if j < 0 || j >= n || j >= @array.len toks then
+    Err (label ++ ": unclosed '[' in check_plugins")
+  else
+    let tok = @array.at toks j
+    match tok.kind with
+      | LcRBracket -> Ok (j + 1)
+      | LcStr s ->
+        let _ = if @str.len s > 0 then @mutableArray.push out (s, tok.line) else ()
+        mpParsePluginList label toks (j + 1) n out
+      | _ ->
+        Err (lcFormatCtx label tok.line ++ ": expected string or ']' in check_plugins, got " ++ lcTokDesc tok.kind)
+
+fn mpParseModTopLevel :
+  String -> Array LcTok -> Int -> Int ->
+  String -> String -> String ->
+  MutableMap String Int -> MutableArray RequireSpec -> MutableArray (String, Int) ->
+  Result ParsedModManifest String with { Mut }
+fn mpParseModTopLevel label toks i n modName version defaultMain seenReqs reqs plugins =
+  let j = lcSkipNewlines toks i n
+  if j < 0 || j >= n || j >= @array.len toks then
+    let effName = if @str.len modName > 0 then modName else "app"
+    match validateModName effName with
+      | Err msg -> Err msg
+      | Ok validName ->
+        Ok (ParsedModManifest {
+          moduleName = validName,
+          version = if @str.len version > 0 then version else "0.1.0",
+          defaultMain = defaultMain,
+          reqSpecs = @mutableArray.toArray reqs,
+          checkPlugins = @mutableArray.toArray plugins
+        })
+  else
+    let tok = @array.at toks j
+    let ctx = lcFormatCtx label tok.line
+    match tok.kind with
+      | LcWord w ->
+        if w == "prelude" then
+          Err (label ++ ":" ++ @int.toString tok.line ++ ": 'prelude' is not allowed in tky.mod; declare custom preludes per package in tky.pkg")
+        else if w == "module" then
+          match mpParseFieldValue label "module" toks (j + 1) n with
+            | Err msg -> Err msg
+            | Ok pair ->
+              let (val, nextI) = pair
+              mpParseModTopLevel label toks nextI n val version defaultMain seenReqs reqs plugins
+        else if w == "version" then
+          match mpParseFieldValue label "version" toks (j + 1) n with
+            | Err msg -> Err msg
+            | Ok pair ->
+              let (val, nextI) = pair
+              mpParseModTopLevel label toks nextI n modName val defaultMain seenReqs reqs plugins
+        else if w == "default_main" then
+          match mpParseFieldValue label "default_main" toks (j + 1) n with
+            | Err msg -> Err msg
+            | Ok pair ->
+              let (dir, nextI) = pair
+              let validRel =
+                @str.len dir > 0 && @str.len dir <= 4096 && not (@str.startsWith dir "/") &&
+                (if dir == "." then true else
+                  let parts = @str.split dir "/"
+                  @array.len parts <= 128 && validPathParts parts 0)
+              if not validRel then
+                Err ("expected default_main \"<relative package directory>\" in tky.mod")
+              else
+                let keptDefault = if @str.len defaultMain > 0 then defaultMain else normDirPath dir
+                mpParseModTopLevel label toks nextI n modName version keptDefault seenReqs reqs plugins
+        else if w == "require" then
+          let k = lcSkipNewlines toks (j + 1) n
+          if k < 0 || k >= n || k >= @array.len toks then
+            Err ("[TKY-PKG-REQ-001] " ++ ctx ++ ": expected '{' after 'require'")
+          else
+            let bt = @array.at toks k
+            match bt.kind with
+              | LcLBrace ->
+                match mpParseRequireBlock label toks (k + 1) n seenReqs reqs with
+                  | Err msg -> Err msg
+                  | Ok nextI -> mpParseModTopLevel label toks nextI n modName version defaultMain seenReqs reqs plugins
+              | _ ->
+                Err ("[TKY-PKG-REQ-001] " ++ lcFormatCtx label bt.line ++ ": expected '{' after 'require'")
+        else if w == "check_plugins" then
+          let k0 =
+            if j + 1 < n && j + 1 < @array.len toks then
+              match (@array.at toks (j + 1)).kind with
+                | LcWord eq -> if eq == "=" then j + 2 else j + 1
+                | _ -> j + 1
+            else j + 1
+          let k = lcSkipNewlines toks k0 n
+          if k < 0 || k >= n || k >= @array.len toks then
+            Err (ctx ++ ": expected '[' after 'check_plugins'")
+          else
+            let bt = @array.at toks k
+            match bt.kind with
+              | LcLBracket ->
+                match mpParsePluginList label toks (k + 1) n plugins with
+                  | Err msg -> Err msg
+                  | Ok nextI -> mpParseModTopLevel label toks nextI n modName version defaultMain seenReqs reqs plugins
+              | _ ->
+                Err (lcFormatCtx label bt.line ++ ": expected '[' after 'check_plugins'")
+        else
+          Err (ctx ++ ": unexpected top-level directive '" ++ w ++ "' in tky.mod")
+      | _ ->
+        Err (ctx ++ ": unexpected token " ++ lcTokDesc tok.kind ++ " in tky.mod")
+
+fn mpIsModTopKeyword : String -> Bool
+fn mpIsModTopKeyword trimmed =
+  @str.startsWith trimmed "module " || @str.startsWith trimmed "module\t" || trimmed == "module"
+    || @str.startsWith trimmed "version " || @str.startsWith trimmed "version\t" || trimmed == "version"
+    || @str.startsWith trimmed "default_main " || @str.startsWith trimmed "default_main\t" || trimmed == "default_main"
+    || @str.startsWith trimmed "require"
+    || @str.startsWith trimmed "check_plugins"
+    || @str.startsWith trimmed "prelude"
+
+fn mpStripAppSections : Array String -> Int -> Int -> Bool -> MutableArray String -> Array String with { Mut }
+fn mpStripAppSections lines i n inApp out =
+  if i < 0 || i >= n || i >= @array.len lines then
+    @mutableArray.toArray out
+  else
+    let line = @array.at lines i
+    let trimmed = @str.trim line
+    if @str.startsWith trimmed "[" then
+      let _ = @mutableArray.push out ""
+      mpStripAppSections lines (i + 1) n true out
+    else if inApp then
+      if mpIsModTopKeyword trimmed then
+        let _ = @mutableArray.push out line
+        mpStripAppSections lines (i + 1) n false out
+      else
+        let _ = @mutableArray.push out ""
+        mpStripAppSections lines (i + 1) n true out
+    else
+      let _ = @mutableArray.push out line
+      mpStripAppSections lines (i + 1) n false out
+
+pub fn parseModManifest : String -> String -> Result ParsedModManifest String
+pub fn parseModManifest label content =
+  let effLabel = if @str.len (@str.trim label) == 0 then "tky.mod" else @str.trim label
+  let rawLines = @str.split content "\n"
+  @mut.withLocalMut (\() ->
+    let lines = mpStripAppSections rawLines 0 (@array.len rawLines) false (@mutableArray.new ())
+    match lcTokenizeLines effLabel lines 0 (@array.len lines) (@mutableArray.new ()) with
+      | LcLexErr msg -> Err msg
+      | LcLexOk toks ->
+        mpParseModTopLevel effLabel toks 0 (@array.len toks) "" "" "" (@mutableMap.new ()) (@mutableArray.new ()) (@mutableArray.new ()))
+
+fn mpNormalizeParts : Array String -> Int -> MutableArray String -> Unit with { Mut }
+fn mpNormalizeParts parts i stack =
+  if i < 0 || i >= @array.len parts then ()
+  else
+    let seg = @array.at parts i
+    let n = @mutableArray.len stack
+    let _ =
+      if @str.len seg == 0 || seg == "." then ()
+      else if seg == ".." then
+        if n > 0 && @mutableArray.at stack (n - 1) != ".." then
+          let _ = @mutableArray.pop stack
+          ()
+        else
+          @mutableArray.push stack seg
+      else
+        @mutableArray.push stack seg
+    mpNormalizeParts parts (i + 1) stack
+
+pub fn resolveRelativePathNorm : String -> String -> String
+pub fn resolveRelativePathNorm baseDir relPath =
+  let combined =
+    if @str.startsWith relPath "/" then relPath
+    else if @str.len baseDir == 0 || baseDir == "." then relPath
+    else pkgJoinPath baseDir relPath
+  let isAbs = @str.startsWith combined "/"
+  @mut.withLocalMut (\() ->
+    let stack = @mutableArray.new ()
+    let _ = mpNormalizeParts (@str.split combined "/") 0 stack
+    let arr = @mutableArray.toArray stack
+    let buf = @mutableBuffer.new ()
+    let _ = if isAbs then @mutableBuffer.pushByte buf 47 else ()
+    let _ =
+      @array.fold (\idx seg ->
+        let _ = if idx > 0 then @mutableBuffer.pushByte buf 47 else ()
+        let _ = @mutableBuffer.pushStr buf seg
+        idx + 1) 0 arr
+    let res = @mutableBuffer.toString buf
+    if @str.len res == 0 then (if isAbs then "/" else ".") else res)

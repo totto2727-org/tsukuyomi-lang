@@ -71,5 +71,5 @@ Signals: foreign, bridge, wasm, wasmtime, fuel, sandbox, guestenv, unkernel, sna
 
 Signals: tls, https, proxy, redirect, header, jwt, jwks, http2, csrf, csp, cors, ssrf, root, cert, body_limit, crypto, aws_lc_rs, webcrypto, cloudflare, secret
 
-- Crypto primitives delegate to audited backends (`toolchain/crates/tky-crypto-bridge` `aws-lc-rs`, WebCrypto, or host import); report any reintroduced custom crypto. Check TLS root validation, certificate revocation assumptions, cross-origin redirect header stripping, and HTTPS proxies never falling back to plaintext leaking `Proxy-Authorization`.
+- Crypto primitives delegate to audited backends (`toolchain/std/bridges/tky-crypto-bridge` `aws-lc-rs`, WebCrypto, or host import); report any reintroduced custom crypto. Check TLS root validation, certificate revocation assumptions, cross-origin redirect header stripping, and HTTPS proxies never falling back to plaintext leaking `Proxy-Authorization`.
 - Verify JWT algorithm-key/signature/clock checks, HTTP/2 hardening and 413 body limits, Cloudflare per-request `env` isolation and explicit secret-binding opt-in, and XSS-safe Markdown/docs output.

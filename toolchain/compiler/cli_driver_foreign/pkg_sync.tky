@@ -1,0 +1,541 @@
+-- Declarative `tky pkg sync` implementation and pure-.tky Nix NAR SHA-256 SRI hasher.
+
+fn psB64Char : Int -> Int
+fn psB64Char idx =
+  if idx < 26 then 65 + idx
+  else if idx < 52 then 97 + (idx - 26)
+  else if idx < 62 then 48 + (idx - 52)
+  else if idx == 62 then 43
+  else 47
+
+fn psB64Loop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn psB64Loop raw i n buf =
+  if i >= n then ()
+  else
+    let b0 = @int.bitAnd (@str.byteAtOr raw i 0) 255
+    let has1 = i + 1 < n
+    let has2 = i + 2 < n
+    let b1 = if has1 then @int.bitAnd (@str.byteAtOr raw (i + 1) 0) 255 else 0
+    let b2 = if has2 then @int.bitAnd (@str.byteAtOr raw (i + 2) 0) 255 else 0
+    let _ = @mutableBuffer.pushByte buf (psB64Char (b0 / 4))
+    let _ = @mutableBuffer.pushByte buf (psB64Char (((b0 % 4) * 16) + (b1 / 16)))
+    let _ =
+      if has1 then
+        @mutableBuffer.pushByte buf (psB64Char (((b1 % 16) * 4) + (b2 / 64)))
+      else
+        @mutableBuffer.pushByte buf 61
+    let _ =
+      if has2 then
+        @mutableBuffer.pushByte buf (psB64Char (b2 % 64))
+      else
+        @mutableBuffer.pushByte buf 61
+    psB64Loop raw (i + 3) n buf
+
+fn psBase64EncodeRaw : String -> String
+fn psBase64EncodeRaw raw =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = psB64Loop raw 0 (@str.len raw) buf
+    @mutableBuffer.toString buf)
+
+fn narPushU64Le : MutableBuffer -> Int -> Int -> Unit with { Mut }
+fn narPushU64Le buf v k =
+  if k >= 8 then ()
+  else
+    let _ = @mutableBuffer.pushByte buf (v % 256)
+    narPushU64Le buf (v / 256) (k + 1)
+
+fn narPushZeros : MutableBuffer -> Int -> Unit with { Mut }
+fn narPushZeros buf count =
+  if count <= 0 then ()
+  else
+    let _ = @mutableBuffer.pushByte buf 0
+    narPushZeros buf (count - 1)
+
+fn narPushStr : MutableBuffer -> String -> Unit with { Mut }
+fn narPushStr buf s =
+  let n = @str.len s
+  let _ = narPushU64Le buf n 0
+  let _ = @mutableBuffer.pushStr buf s
+  let rem = n % 8
+  if rem == 0 then () else narPushZeros buf (8 - rem)
+
+fn narFilterGit : Array String -> Int -> MutableArray String -> Array String with { Mut }
+fn narFilterGit xs i out =
+  if i < 0 || i >= @array.len xs then @cli_driver_util.sortStringsAsc (@mutableArray.toArray out)
+  else
+    let name = @array.at xs i
+    let _ = if name == ".git" then () else @mutableArray.push out name
+    narFilterGit xs (i + 1) out
+
+fn narDumpEntries : String -> Array String -> Int -> MutableBuffer -> Result Unit String with { Fs, Mut }
+fn narDumpEntries dir names i buf =
+  if i < 0 || i >= @array.len names then Ok ()
+  else
+    let name = @array.at names i
+    let full = @cli_driver_util.joinPath dir name
+    let _ = narPushStr buf "entry"
+    let _ = narPushStr buf "("
+    let _ = narPushStr buf "name"
+    let _ = narPushStr buf name
+    let _ = narPushStr buf "node"
+    match narDumpNode full buf with
+      | Err msg -> Err msg
+      | Ok _ ->
+        let _ = narPushStr buf ")"
+        narDumpEntries dir names (i + 1) buf
+
+fn narDumpNode : String -> MutableBuffer -> Result Unit String with { Fs, Mut }
+fn narDumpNode path buf =
+  let st = @fs.lstat path
+  if @array.len st < 8 || @array.at st 0 == 0 then
+    Err ("cannot lstat path for NAR hash: " ++ path)
+  else
+    let kind = @array.at st 1
+    let mode = @array.at st 7
+    let _ = narPushStr buf "("
+    if kind == 1 then
+      let _ = narPushStr buf "type"
+      let _ = narPushStr buf "regular"
+      let _ =
+        if @int.bitAnd mode 64 != 0 then
+          let _ = narPushStr buf "executable"
+          narPushStr buf ""
+        else ()
+      let _ = narPushStr buf "contents"
+      let bytes = (@fs.readFile path) |> catch | IoError { message = _ } -> ""
+      let _ = narPushStr buf bytes
+      let _ = narPushStr buf ")"
+      Ok ()
+    else if kind == 3 then
+      let _ = narPushStr buf "type"
+      let _ = narPushStr buf "symlink"
+      let _ = narPushStr buf "target"
+      let target = (@fs.readlink path) |> catch | IoError { message = _ } -> ""
+      let _ = narPushStr buf target
+      let _ = narPushStr buf ")"
+      Ok ()
+    else if kind == 2 then
+      let _ = narPushStr buf "type"
+      let _ = narPushStr buf "directory"
+      let rawEntries = (@fs.listDir path) |> catch | IoError { message = _ } -> []
+      let names = narFilterGit rawEntries 0 (@mutableArray.new ())
+      match narDumpEntries path names 0 buf with
+        | Err msg -> Err msg
+        | Ok _ ->
+          let _ = narPushStr buf ")"
+          Ok ()
+    else
+      Err ("unsupported filesystem entry type in NAR hash: " ++ path)
+
+pub fn computeNarSha256Sri : String -> Result String String with { Fs, Mut }
+pub fn computeNarSha256Sri path =
+  let buf = @mutableBuffer.new ()
+  let _ = narPushStr buf "nix-archive-1"
+  match narDumpNode path buf with
+    | Err msg -> Err msg
+    | Ok _ ->
+      let rawDigest = @crypto_backend.dispatchRaw 1 (@mutableBuffer.toString buf) "" "" 0
+      if @str.len rawDigest != 32 then Err "sha256 backend returned invalid digest length"
+      else Ok ("sha256-" ++ psBase64EncodeRaw rawDigest)
+
+fn psCanonicalRepoKey : String -> String
+fn psCanonicalRepoKey gitUrl =
+  let trimmed = @str.trim gitUrl
+  let noScheme =
+    if @str.startsWith trimmed "https://" then @str.sliceClamped trimmed 8 (@str.len trimmed)
+    else if @str.startsWith trimmed "http://" then @str.sliceClamped trimmed 7 (@str.len trimmed)
+    else if @str.startsWith trimmed "git://" then @str.sliceClamped trimmed 6 (@str.len trimmed)
+    else if @str.startsWith trimmed "file://" then @str.sliceClamped trimmed 7 (@str.len trimmed)
+    else trimmed
+  let noGit = if @str.endsWith noScheme ".git" then @str.sliceClamped noScheme 0 (@str.len noScheme - 4) else noScheme
+  @pkg.sanitizeIdent noGit
+
+fn psFindCachedRepoByUrlRev : Option @pkg.Lockfile -> String -> String -> String
+fn psFindCachedRepoByUrlRev lockOpt gitUrl rev =
+  match lockOpt with
+    | None -> ""
+    | Some lf ->
+      let keys = @map.keys lf.repos
+      @array.fold (\acc k ->
+        if @str.len acc > 0 then acc
+        else
+          match @map.getOpt lf.repos k with
+            | Some lr -> if lr.git == gitUrl && lr.rev == rev then lr.hash else ""
+            | None -> "") "" keys
+
+fn psFetchGitRepoToCache : String -> String -> String -> String -> Bool -> Option @pkg.Lockfile -> Result String String ! [IoError] with { Fs, Proc, Mut }
+fn psFetchGitRepoToCache cacheRoot gitUrl rev repoKey offline prevLock =
+  let modCacheBase = @cli_driver_util.joinPath cacheRoot "modules"
+  let _ = (@fs.mkdirAll modCacheBase) |> catch | IoError { message = _ } -> ()
+  let knownHash = psFindCachedRepoByUrlRev prevLock gitUrl rev
+  let knownDir = if @str.len knownHash > 0 then @cli_driver_util.joinPath modCacheBase (@pkg.repoHashDirName knownHash) else ""
+  if @str.len knownDir > 0 && @fs.exists knownDir && @fs.isDir knownDir then
+    Ok knownHash
+  else if offline then
+    Err ("[TKY-SYNC-001] missing cached git repository `" ++ gitUrl ++ "` @ " ++ rev ++ " with --offline")
+  else
+    let tmpDir = @fs.mkdtemp (modCacheBase ++ "/tmp-sync-XXXXXX")
+    let (rc1, _, err1) = @proc.capture "git" ["-C", tmpDir, "init", "-q"]
+    let (rc2, _, err2) =
+      if rc1 == 0 then @proc.capture "git" ["-C", tmpDir, "fetch", "-q", "--depth", "1", gitUrl, rev]
+      else (rc1, "", err1)
+    let (rc3, _, err3) =
+      if rc2 == 0 then @proc.capture "git" ["-C", tmpDir, "checkout", "-q", "--detach", "FETCH_HEAD"]
+      else (rc2, "", err2)
+    if rc3 != 0 then
+      let _ = (@fs.removeAll tmpDir) |> catch | IoError { message = _ } -> ()
+      Err ("[TKY-SYNC-001] git fetch failed for `" ++ gitUrl ++ "` @ " ++ rev ++ " (" ++ repoKey ++ "): " ++ @str.trim err3)
+    else
+      match computeNarSha256Sri tmpDir with
+        | Err msg ->
+          let _ = (@fs.removeAll tmpDir) |> catch | IoError { message = _ } -> ()
+          Err msg
+        | Ok sri ->
+          let dstDir = @cli_driver_util.joinPath modCacheBase (@pkg.repoHashDirName sri)
+          if @fs.exists dstDir then
+            let _ = (@fs.removeAll tmpDir) |> catch | IoError { message = _ } -> ()
+            Ok sri
+          else
+            let _ = (@fs.removeAll (tmpDir ++ "/.git")) |> catch | IoError { message = _ } -> ()
+            let (rmRc, _, rmErr) = @proc.capture "mv" [tmpDir, dstDir]
+            if rmRc != 0 && not (@fs.exists dstDir) then
+              let _ = (@fs.removeAll tmpDir) |> catch | IoError { message = _ } -> ()
+              Err ("[TKY-SYNC-001] failed to move fetched repository into cache `" ++ dstDir ++ "`: " ++ @str.trim rmErr)
+            else
+              Ok sri
+
+fn psResolveRequiresLoop :
+  String -> String -> Bool -> Option @pkg.Lockfile -> Array @pkg.RequireSpec -> Int ->
+  MutableMap String @pkg.LockRepo -> MutableMap String String -> MutableMap String @pkg.LockModule ->
+  MutableMap String String -> MutableMap String Int -> Result Unit String ! [IoError] with { Fs, Proc, Mut }
+fn psResolveRequiresLoop baseDir cacheRoot offline prevLock reqs i reposByKey revByUrl modsOut modDirs visited =
+  if i < 0 || i >= @array.len reqs then Ok ()
+  else
+    let req = @array.at reqs i
+    if @mutableMap.has visited req.moduleName then
+      psResolveRequiresLoop baseDir cacheRoot offline prevLock reqs (i + 1) reposByKey revByUrl modsOut modDirs visited
+    else
+      let _ = @mutableMap.set visited req.moduleName 1
+      let stepRes =
+        if @str.len req.localPath > 0 then
+          let resolvedDir = @pkg.resolveRelativePathNorm baseDir req.localPath
+          let _ = @mutableMap.set modsOut req.moduleName (@pkg.LockModule { repo = "", subdir = "", path = req.localPath })
+          let _ = @mutableMap.set modDirs req.moduleName resolvedDir
+          Ok resolvedDir
+        else
+          let url = req.gitUrl
+          if @mutableMap.has revByUrl url && @mutableMap.getOr revByUrl url "" != req.rev then
+            Err ("[TKY-LOCK-001] conflicting rev for repository `" ++ url ++ "`: " ++ @mutableMap.getOr revByUrl url "" ++ " vs " ++ req.rev)
+          else
+            let repoKey = psCanonicalRepoKey url
+            let _ = @mutableMap.set revByUrl url req.rev
+            match (
+              if @mutableMap.has reposByKey repoKey then
+                Ok (@mutableMap.getOr reposByKey repoKey (@pkg.LockRepo { git = url, rev = req.rev, hash = "" })).hash
+              else
+                match psFetchGitRepoToCache cacheRoot url req.rev repoKey offline prevLock with
+                  | Err msg -> Err msg
+                  | Ok h ->
+                    let _ = @mutableMap.set reposByKey repoKey (@pkg.LockRepo { git = url, rev = req.rev, hash = h })
+                    Ok h
+            ) with
+              | Err msg -> Err msg
+              | Ok hash ->
+                let _ = @mutableMap.set modsOut req.moduleName (@pkg.LockModule { repo = repoKey, subdir = req.subdir, path = "" })
+                let repoDir = @cli_driver_util.joinPath (@cli_driver_util.joinPath cacheRoot "modules") (@pkg.repoHashDirName hash)
+                let modDir = if @str.len req.subdir > 0 then @cli_driver_util.joinPath repoDir req.subdir else repoDir
+                let _ = @mutableMap.set modDirs req.moduleName modDir
+                Ok modDir
+      match stepRes with
+        | Err msg -> Err msg
+        | Ok subDir ->
+          let subModPath = @cli_driver_util.joinPath subDir "tky.mod"
+          let subRes =
+            if @fs.exists subModPath && not (@fs.isDir subModPath) then
+              let subSrc = (@fs.readFile subModPath) |> catch | IoError { message = _ } -> ""
+              match @pkg.parseModManifest subModPath subSrc with
+                | Ok sm ->
+                  if @array.len sm.reqSpecs > 0 then
+                    psResolveRequiresLoop subDir cacheRoot offline prevLock sm.reqSpecs 0 reposByKey revByUrl modsOut modDirs visited
+                  else Ok ()
+                | Err msg -> Err msg
+            else Ok ()
+          match subRes with
+            | Err msg -> Err msg
+            | Ok _ -> psResolveRequiresLoop baseDir cacheRoot offline prevLock reqs (i + 1) reposByKey revByUrl modsOut modDirs visited
+
+fn psHasStr : Array String -> Int -> String -> Bool
+fn psHasStr xs i target =
+  if i < 0 || i >= @array.len xs then false
+  else if @array.at xs i == target then true
+  else psHasStr xs (i + 1) target
+
+fn psIntersectTargets : Array String -> Array String -> Array String
+fn psIntersectTargets a b =
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ =
+      @array.fold (\idx t ->
+        let _ = if psHasStr b 0 t then @mutableArray.push out t else ()
+        idx + 1) 0 a
+    @mutableArray.toArray out)
+
+fn psTargetAllowed : Array String -> String -> Bool
+fn psTargetAllowed allowed blockName =
+  if blockName == "macos" || blockName == "linux" then
+    psHasStr allowed 0 "native" || psHasStr allowed 0 blockName
+  else
+    psHasStr allowed 0 blockName
+
+fn psCollectMains : Array @pkg.PackageInfo -> Int -> MutableArray @pkg.PackageInfo -> Unit with { Mut }
+fn psCollectMains pkgs i out =
+  if i < 0 || i >= @array.len pkgs then ()
+  else
+    let p = @array.at pkgs i
+    let _ = if p.isMain && not p.isStd then @mutableArray.push out p else ()
+    psCollectMains pkgs (i + 1) out
+
+fn psDetectRootTargets : Array @pkg.PackageInfo -> Array String
+fn psDetectRootTargets pkgs =
+  let mains =
+    @mut.withLocalMut (\() ->
+      let out = @mutableArray.new ()
+      let _ = psCollectMains pkgs 0 out
+      @mutableArray.toArray out)
+  if @array.len mains == 1 then
+    (@array.at mains 0).supportedTargets
+  else
+    ["native", "wasm-cm", "wasm-jspi", "web"]
+
+fn psRepoAndFlakeDirForPkg : @pkg.PackageInfo -> Map String @pkg.LockModule -> (String, String)
+fn psRepoAndFlakeDirForPkg p modsMap =
+  if p.isStd then ("std", "")
+  else
+    let modKeys = @map.keys modsMap
+    @array.fold (\acc k ->
+      let (curRepo, _) = acc
+      if curRepo != "local" then acc
+      else if p.path == k || @str.startsWith p.path (k ++ "/") then
+        match @map.getOpt modsMap k with
+          | Some lm -> if @str.len lm.repo > 0 then (lm.repo, lm.subdir) else acc
+          | None -> acc
+      else acc) ("local", "") modKeys
+
+fn psEmitBridges : String -> String -> String -> String -> Array @pkg.BridgeSpec -> Int -> MutableMap String @pkg.LockArtifact -> Unit with { Mut }
+fn psEmitBridges pkgPath repoName flakeDir tName bridges i artsOut =
+  if i < 0 || i >= @array.len bridges then ()
+  else
+    let br = @array.at bridges i
+    let _ =
+      if @str.len br.nix > 0 then
+        let key = pkgPath ++ "#" ++ br.name
+        let tgtArr = if tName == "macos" || tName == "linux" then [tName] else ["native"]
+        @mutableMap.set artsOut key (@pkg.LockArtifact {
+          key = key, repo = repoName, flakeDir = flakeDir,
+          attr = arStripFlakeAttrPrefix br.nix, kind = "native_lib",
+          file = br.lib, targets = tgtArr
+        })
+      else ()
+    psEmitBridges pkgPath repoName flakeDir tName bridges (i + 1) artsOut
+
+fn psEmitWitPlugs : String -> String -> String -> Array @pkg.WitPlugSpec -> Int -> MutableMap String @pkg.LockArtifact -> Unit with { Mut }
+fn psEmitWitPlugs pkgPath repoName flakeDir plugs i artsOut =
+  if i < 0 || i >= @array.len plugs then ()
+  else
+    let wp = @array.at plugs i
+    let _ =
+      if @str.len wp.nix > 0 then
+        let key = pkgPath ++ "#" ++ wp.componentPath
+        @mutableMap.set artsOut key (@pkg.LockArtifact {
+          key = key, repo = repoName, flakeDir = flakeDir,
+          attr = arStripFlakeAttrPrefix wp.nix, kind = "wasm_component",
+          file = wp.componentPath, targets = ["wasm-cm"]
+        })
+      else ()
+    psEmitWitPlugs pkgPath repoName flakeDir plugs (i + 1) artsOut
+
+fn psCollectPkgArtifacts :
+  @pkg.PackageInfo -> Array String -> Map String @pkg.LockModule -> MutableMap String @pkg.LockArtifact -> Unit ! [IoError] with { Fs, Mut }
+fn psCollectPkgArtifacts p wsTargets modsMap artsOut =
+  let effTargets = psIntersectTargets wsTargets p.supportedTargets
+  let (repoName, flakeDir) = psRepoAndFlakeDirForPkg p modsMap
+  let pkgManifest = @cli_driver_util.joinPath p.dir "tky.pkg"
+  if not (@fs.exists pkgManifest) || @fs.isDir pkgManifest then ()
+  else
+    let content = @fs.readFile pkgManifest
+    match @pkg.parsePkgManifestFull pkgManifest content with
+      | Err _ -> ()
+      | Ok parsed ->
+        let secKeys = @map.keys parsed.targetSections
+        let _ =
+          @array.fold (\idx tName ->
+            let _ =
+              if psTargetAllowed effTargets tName then
+                match @map.getOpt parsed.targetSections tName with
+                  | None -> ()
+                  | Some sec ->
+                    let (_, bridges) = @pkg.promoteBootstrapStdBridges p.isStd p.path (if tName == "native" then @pkg.concatLists parsed.nativeLibs sec.nativeLibs else sec.nativeLibs) sec.bridges
+                    let _ = psEmitBridges p.path repoName flakeDir tName bridges 0 artsOut
+                    let plugs = @pkg.promoteBootstrapStdWitPlugs p.isStd p.path sec.witPlugs
+                    let _ = psEmitWitPlugs p.path repoName flakeDir plugs 0 artsOut
+                    ()
+              else ()
+            idx + 1) 0 secKeys
+        ()
+
+fn psPkgHasForeignTs : @pkg.PackageInfo -> Bool with { Fs }
+fn psPkgHasForeignTs p =
+  @array.fold (\acc fp ->
+    if acc then true
+    else
+      let src = (@fs.readFile fp) |> catch | IoError { message = _ } -> ""
+      @str.contains src "foreign ts") false p.sourceFiles
+
+fn psIndexPkgsByPath : Array @pkg.PackageInfo -> Int -> MutableMap String @pkg.PackageInfo -> Unit with { Mut }
+fn psIndexPkgsByPath pkgs i m =
+  if i < 0 || i >= @array.len pkgs then ()
+  else
+    let p = @array.at pkgs i
+    let _ = @mutableMap.set m p.path p
+    psIndexPkgsByPath pkgs (i + 1) m
+
+fn psCollectActiveArtifactRequests : @pkg.Lockfile -> Array @pkg.PackageInfo -> String -> Array ArtifactRequest
+fn psCollectActiveArtifactRequests lf pkgs hostOs =
+  let keys = @cli_driver_util.sortStringsAsc (@map.keys lf.artifacts)
+  let pkgByPath = @mut.withLocalMut (\() ->
+    let m = @mutableMap.new ()
+    let _ = psIndexPkgsByPath pkgs 0 m
+    @mutableMap.toMap m)
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let _ =
+      @array.fold (\idx k ->
+        let _ =
+          match @map.getOpt lf.artifacts k with
+            | None -> ()
+            | Some art ->
+              let hostMatch = psHasStr art.targets 0 "native" || psHasStr art.targets 0 hostOs || psHasStr art.targets 0 "wasm-cm"
+              if hostMatch then
+                let pOpt =
+                  let hashParts = @str.split k "#"
+                  if @array.len hashParts >= 1 then @map.getOpt pkgByPath (@array.at hashParts 0) else None
+                let (isStd, pDir) =
+                  match pOpt with
+                    | Some p -> (p.isStd, p.dir)
+                    | None -> (art.repo == "std", "")
+                @mutableArray.push out (ArtifactRequest {
+                  key = k, kind = art.kind, file = art.file,
+                  nixAttr = ".#" ++ art.attr, pkgIsStd = isStd, pkgDir = pDir
+                })
+              else ()
+        idx + 1) 0 keys
+    @mutableArray.toArray out)
+
+fn psCollectAllPkgArtifacts : Array @pkg.PackageInfo -> Int -> Array String -> Map String @pkg.LockModule -> MutableMap String @pkg.LockArtifact -> Unit ! [IoError] with { Fs, Mut }
+fn psCollectAllPkgArtifacts pkgs i wsTargets modsMap artsOut =
+  if i < 0 || i >= @array.len pkgs then ()
+  else
+    let _ = psCollectPkgArtifacts (@array.at pkgs i) wsTargets modsMap artsOut
+    psCollectAllPkgArtifacts pkgs (i + 1) wsTargets modsMap artsOut
+
+fn psDiscoverUnionPackages : String -> Map String String -> Array String -> (Array @pkg.PackageInfo, Array String) ! [IoError] with { Fs, Env, Mut, Async }
+fn psDiscoverUnionPackages wsRoot extraModDirs candTargets =
+  let first = @pkg.discoverWorkspaceWithModuleOverrides wsRoot "native" @pkg.DiscoverAllTests extraModDirs
+  let wsTargets = psDetectRootTargets first.packages
+  let byPath = @mutableMap.new ()
+  let _ = psIndexPkgsByPath first.packages 0 byPath
+  let _ =
+    @array.fold (\idx t ->
+      let _ =
+        if t != "native" && psHasStr wsTargets 0 t && (t == "wasm-cm" || t == "wasm-jspi") then
+          let g = (@pkg.discoverWorkspaceWithModuleOverrides wsRoot t @pkg.DiscoverAllTests extraModDirs)
+            |> catch | IoError { message = _ } -> first
+          psIndexPkgsByPath g.packages 0 byPath
+        else ()
+      idx + 1) 0 candTargets
+  let ks = @cli_driver_util.sortStringsAsc (@mutableMap.keys byPath)
+  let out = @mutableArray.new ()
+  let _ =
+    @array.fold (\idx k ->
+      let _ =
+        match @mutableMap.getOpt byPath k with
+          | Some p -> @mutableArray.push out p
+          | None -> ()
+      idx + 1) 0 ks
+  (@mutableArray.toArray out, wsTargets)
+
+pub fn execPkgSync : String -> Bool -> Bool -> Bool -> Int ! [IoError] with { Fs, Env, Proc, Io, @cache.CacheOs, Mut, Async }
+pub fn execPkgSync rawDir lockOnly checkOnly offline =
+  let wsRoot = @pkg.findEnclosingModRoot (if @str.len rawDir > 0 then rawDir else ".")
+  if @str.len wsRoot == 0 then
+    let _ = @io.eprintln ("error: missing tky.mod starting from " ++ rawDir)
+    1
+  else
+    let modFile = @cli_driver_util.joinPath wsRoot "tky.mod"
+    let modSrc = @fs.readFile modFile
+    match @pkg.parseModManifest modFile modSrc with
+      | Err msg ->
+        let _ = @io.eprintln ("error: " ++ msg)
+        1
+      | Ok parsedMod ->
+        let prevLock =
+          match @pkg.loadWorkspaceLockfile wsRoot with
+            | Ok opt -> opt
+            | Err _ -> None
+        let cacheRoot = @pkg.resolvePkgCacheRoot wsRoot
+        let reposByKey = @mutableMap.new ()
+        let revByUrl = @mutableMap.new ()
+        let modsOut = @mutableMap.new ()
+        let modDirs = @mutableMap.new ()
+        match psResolveRequiresLoop wsRoot cacheRoot offline prevLock parsedMod.reqSpecs 0 reposByKey revByUrl modsOut modDirs (@mutableMap.new ()) with
+          | Err msg ->
+            let _ = @io.eprintln ("error: " ++ msg)
+            1
+          | Ok _ ->
+            let modsMap = @mutableMap.toMap modsOut
+            let (allPkgs, wsTargets) = psDiscoverUnionPackages wsRoot (@mutableMap.toMap modDirs) ["wasm-cm", "wasm-jspi"]
+            let artsOut = @mutableMap.new ()
+            let _ = psCollectAllPkgArtifacts allPkgs 0 wsTargets modsMap artsOut
+            let hasTs = @array.fold (\acc p -> acc || psPkgHasForeignTs p) false allPkgs
+            let _ =
+              if hasTs && psHasStr wsTargets 0 "native" then
+                @mutableMap.set artsOut "tky/core#ibex" (@pkg.LockArtifact {
+                  key = "tky/core#ibex", repo = "core", flakeDir = "",
+                  attr = "bridges.ibex", kind = "native_lib",
+                  file = "libtky_ibex.a", targets = ["native"]
+                })
+              else ()
+            let nextLock = @pkg.Lockfile {
+              version = 1,
+              repos = @mutableMap.toMap reposByKey,
+              modules = modsMap,
+              artifacts = @mutableMap.toMap artsOut
+            }
+            let nextJson = @pkg.formatLockfileJson nextLock
+            let lockPath = @cli_driver_util.joinPath wsRoot "tky.lock"
+            if checkOnly then
+              let curJson = if @fs.exists lockPath && not (@fs.isDir lockPath) then @fs.readFile lockPath else ""
+              if curJson == nextJson then 0
+              else
+                let _ = @io.eprintln "error: tky.lock is out of sync; run `tky pkg sync`"
+                1
+            else
+              let tmpPath = @cache.uniqueTmpPath lockPath
+              let _ = @fs.writeFile tmpPath nextJson
+              let _ =
+                if not (@cache.atomicRename tmpPath lockPath) then
+                  let _ = @cache.unlinkFile tmpPath
+                  raise (IoError { message = "failed to write tky.lock: " ++ lockPath })
+                else ()
+              let noAuto = lockOnly || offline || @env.getOr "TKY_NO_AUTO_NIX" "" == "1"
+              if noAuto then 0
+              else
+                let hostOs = @pkg.detectHostOs ()
+                let reqs = psCollectActiveArtifactRequests nextLock allPkgs hostOs
+                let opts = defaultArtifactResolveOpts wsRoot (if hostOs == "macos" then "arm64-apple-darwin" else "x86_64-unknown-linux-gnu")
+                match resolveArtifactsBatch opts reqs with
+                  | Ok _ -> 0
+                  | Err msg ->
+                    let _ = @io.eprintln ("error: " ++ msg)
+                    1

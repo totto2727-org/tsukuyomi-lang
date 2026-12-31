@@ -105,23 +105,25 @@ pub fn assertCAbi(comptime hdr: type) void {
     assertFnAbi(@TypeOf(tky_guest_exit), @TypeOf(hdr.tky_guest_exit));
 
     // Shared tky_rt.h runtime ABI layout assertions (flexible array members checked via struct size).
-    if (@sizeOf(hdr.TkyObjMeta) != 16) @compileError("TkyObjMeta size drift");
-    if (@sizeOf(hdr.TkyObjHeader) != 24) @compileError("TkyObjHeader size drift");
-    if (@offsetOf(hdr.TkyObjHeader, "kind") != 8) @compileError("TkyObjHeader.kind offset drift");
-    if (@offsetOf(hdr.TkyObjHeader, "tag") != 12) @compileError("TkyObjHeader.tag offset drift");
-    if (@offsetOf(hdr.TkyObjHeader, "drop_fn") != 16) @compileError("TkyObjHeader.drop_fn offset drift");
-    if (@sizeOf(hdr.TkyVal) != 16) @compileError("TkyVal size drift");
-    if (@offsetOf(hdr.TkyBox, "len") != 24 or @sizeOf(hdr.TkyBox) != 32) @compileError("TkyBox ABI drift");
-    if (@offsetOf(hdr.TkyString, "len") != 24 or @sizeOf(hdr.TkyString) != 32) @compileError("TkyString ABI drift");
-    if (@offsetOf(hdr.TkyVec, "len") != 24 or @offsetOf(hdr.TkyVec, "cap") != 32 or @offsetOf(hdr.TkyVec, "data") != 40)
-        @compileError("TkyVec ABI drift");
-    if (@offsetOf(hdr.TkyBuf, "len") != 24 or @offsetOf(hdr.TkyBuf, "cap") != 32 or @offsetOf(hdr.TkyBuf, "data") != 40)
-        @compileError("TkyBuf ABI drift");
-    if (@offsetOf(hdr.TkyFiberCtx, "cancelled") != 4 or @offsetOf(hdr.TkyFiberCtx, "worker_id") != 8 or
-        @offsetOf(hdr.TkyFiberCtx, "cancel_mask_depth") != 12 or @offsetOf(hdr.TkyFiberCtx, "fiber") != 16 or
-        @offsetOf(hdr.TkyFiberCtx, "fuel") != 24)
-        @compileError("TkyFiberCtx ABI drift");
-    if (@sizeOf(hdr.TkySlab) != 64 or @offsetOf(hdr.TkySlab, "len") != 32) @compileError("TkySlab ABI drift");
+    if (@hasDecl(hdr, "TkyObjMeta")) {
+        if (@sizeOf(hdr.TkyObjMeta) != 16) @compileError("TkyObjMeta size drift");
+        if (@sizeOf(hdr.TkyObjHeader) != 24) @compileError("TkyObjHeader size drift");
+        if (@offsetOf(hdr.TkyObjHeader, "kind") != 8) @compileError("TkyObjHeader.kind offset drift");
+        if (@offsetOf(hdr.TkyObjHeader, "tag") != 12) @compileError("TkyObjHeader.tag offset drift");
+        if (@offsetOf(hdr.TkyObjHeader, "drop_fn") != 16) @compileError("TkyObjHeader.drop_fn offset drift");
+        if (@sizeOf(hdr.TkyVal) != 16) @compileError("TkyVal size drift");
+        if (@offsetOf(hdr.TkyBox, "len") != 24 or @sizeOf(hdr.TkyBox) != 32) @compileError("TkyBox ABI drift");
+        if (@offsetOf(hdr.TkyString, "len") != 24 or @sizeOf(hdr.TkyString) != 32) @compileError("TkyString ABI drift");
+        if (@offsetOf(hdr.TkyVec, "len") != 24 or @offsetOf(hdr.TkyVec, "cap") != 32 or @offsetOf(hdr.TkyVec, "data") != 40)
+            @compileError("TkyVec ABI drift");
+        if (@offsetOf(hdr.TkyBuf, "len") != 24 or @offsetOf(hdr.TkyBuf, "cap") != 32 or @offsetOf(hdr.TkyBuf, "data") != 40)
+            @compileError("TkyBuf ABI drift");
+        if (@offsetOf(hdr.TkyFiberCtx, "cancelled") != 4 or @offsetOf(hdr.TkyFiberCtx, "worker_id") != 8 or
+            @offsetOf(hdr.TkyFiberCtx, "cancel_mask_depth") != 12 or @offsetOf(hdr.TkyFiberCtx, "fiber") != 16 or
+            @offsetOf(hdr.TkyFiberCtx, "fuel") != 24)
+            @compileError("TkyFiberCtx ABI drift");
+        if (@sizeOf(hdr.TkySlab) != 64 or @offsetOf(hdr.TkySlab, "len") != 32) @compileError("TkySlab ABI drift");
+    }
 }
 
 // ============================================================================

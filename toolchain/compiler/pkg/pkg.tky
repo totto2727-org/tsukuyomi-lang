@@ -11,11 +11,19 @@ pub(all) record JsHostSpec {
   dtsPath : String
 }
 
+pub(all) record BridgeSpec {
+  name : String,
+  lib : String,
+  nix : String,
+  targetScope : String
+}
+
 pub(all) record WitPlugSpec {
   witPath : String,
   componentPath : String,
   sha256 : String,
-  manifestPath : String
+  manifestPath : String,
+  nix : String
 }
 
 pub(all) record TargetSection {
@@ -28,7 +36,8 @@ pub(all) record TargetSection {
   linuxLinkFlags : Array String,
   e2eForeign : Array String,
   jsHosts : Array JsHostSpec,
-  witPlugs : Array WitPlugSpec
+  witPlugs : Array WitPlugSpec,
+  bridges : Array BridgeSpec
 }
 
 pub(all) record SnapshotManifestConfig {
@@ -134,6 +143,7 @@ pub(all) record PackageInfo {
   e2eForeign : Array String,
   jsHosts : Array JsHostSpec,
   witPlugs : Array WitPlugSpec,
+  bridges : Array BridgeSpec,
   snapshots : SnapshotManifestConfig,
   runStore : RunStoreManifestConfig,
   sourceFiles : Array String,
@@ -154,7 +164,9 @@ pub(all) record WorkspaceGraph {
   moduleName : String,
   rootDir : String,
   packages : Array PackageInfo,
-  byPath : MutableMap String Int
+  byPath : MutableMap String Int,
+  reqSpecs : Array RequireSpec,
+  moduleDirs : Map String String
 }
 
 pub fn isPreludeExcludedPath : String -> Bool
@@ -191,6 +203,8 @@ fn shouldSkipDir name =
     || name == "node_modules"
     || name == "std"
     || name == "crates"
+    || name == "bridges"
+    || name == "wasm-components"
     || name == "specs"
     || name == "scripts"
     || name == "rust_helper"
@@ -399,15 +413,96 @@ pub fn isTestTarget scope ownsStd p =
   if p.isStd then ownsStd && (inTestScope scope p.path || inTestScope scope p.dir)
   else inTestScope scope p.dir
 
-fn buildPackageInfoForTarget :
-  Map String Unit -> String -> DiscoverMode -> String -> String -> Bool -> String -> Array (String, @fs_walk.FileStat) -> PackageInfo ! [IoError] with { Fs, Mut }
-fn buildPackageInfoForTarget excluded activeTarget fileMode pkgPath dir isStd content entries =
+pub fn detectHostOs : Unit -> String with { Fs, Env }
+pub fn detectHostOs () =
+  let ov = @str.trim (@env.getOr "TKY_HOST_OS" "")
+  if ov == "macos" || ov == "darwin" then "macos"
+  else if ov == "linux" then "linux"
+  else
+    let osType = @str.trim (@env.getOr "OSTYPE" "")
+    if @str.startsWith osType "darwin" || @fs.exists "/System/Library/CoreServices/SystemVersion.plist" then "macos"
+    else "linux"
+
+fn bootstrapStdBridgeForLib : String -> String -> Option BridgeSpec
+fn bootstrapStdBridgeForLib pkgPath libName =
+  if pkgPath == "std/crypto_backend" && libName == "libtky_crypto_bridge.a" then
+    Some (BridgeSpec { name = "tky_crypto", lib = libName, nix = ".#bridges.crypto", targetScope = "native" })
+  else if pkgPath == "std/compress" && libName == "libtky_compress_bridge.a" then
+    Some (BridgeSpec { name = "tky_compress", lib = libName, nix = ".#bridges.compress", targetScope = "native" })
+  else if pkgPath == "std/sql_sqlite" && libName == "libtky_sqlite_bridge.a" then
+    Some (BridgeSpec { name = "tky_sqlite", lib = libName, nix = ".#bridges.sqlite", targetScope = "native" })
+  else if pkgPath == "std/hot_reload" && libName == "hot_reload_native.o" then
+    Some (BridgeSpec { name = "tky_hot_reload", lib = libName, nix = ".#bridges.hot_reload", targetScope = "native" })
+  else if pkgPath == "std/highlight" && libName == "libtky_treesitter_bridge.a" then
+    Some (BridgeSpec { name = "tky_treesitter", lib = libName, nix = ".#bridges.treesitter", targetScope = "native" })
+  else
+    None
+
+fn hasBridgeNamed : Array BridgeSpec -> Int -> String -> Bool
+fn hasBridgeNamed bridges i name =
+  if i < 0 || i >= @array.len bridges then false
+  else if (@array.at bridges i).name == name then true
+  else hasBridgeNamed bridges (i + 1) name
+
+fn promoteBootstrapStdLoop :
+  String -> Array String -> Int -> Array BridgeSpec ->
+  MutableArray String -> MutableArray BridgeSpec -> Unit with { Mut }
+fn promoteBootstrapStdLoop pkgPath rawLibs i existing remLibs outBridges =
+  if i < 0 || i >= @array.len rawLibs then ()
+  else
+    let libName = @array.at rawLibs i
+    let _ =
+      match bootstrapStdBridgeForLib pkgPath libName with
+        | Some b ->
+          if hasBridgeNamed existing 0 b.name then ()
+          else @mutableArray.push outBridges b
+        | None ->
+          @mutableArray.push remLibs libName
+    promoteBootstrapStdLoop pkgPath rawLibs (i + 1) existing remLibs outBridges
+
+-- Promote the 5 seedWasm-parsed std/* bare native_libs entries into declarative bridges
+-- and strip those bare filenames from nativeLibs so coreRuntimeBundle never needs to ship them.
+pub fn promoteBootstrapStdBridges : Bool -> String -> Array String -> Array BridgeSpec -> (Array String, Array BridgeSpec)
+pub fn promoteBootstrapStdBridges isStd pkgPath rawLibs rawBridges =
+  if not isStd then (rawLibs, rawBridges)
+  else
+    @mut.withLocalMut (\() ->
+      let remLibs = @mutableArray.new ()
+      let extraBridges = @mutableArray.new ()
+      let _ = promoteBootstrapStdLoop pkgPath rawLibs 0 rawBridges remLibs extraBridges
+      (@mutableArray.toArray remLibs, concatLists rawBridges (@mutableArray.toArray extraBridges)))
+
+fn promoteBootstrapWitPlugsLoop : String -> Array WitPlugSpec -> Int -> MutableArray WitPlugSpec -> Unit with { Mut }
+fn promoteBootstrapWitPlugsLoop pkgPath plugs i out =
+  if i < 0 || i >= @array.len plugs then ()
+  else
+    let wp = @array.at plugs i
+    let nextWp =
+      if pkgPath == "std/compress" && wp.componentPath == "compress.component.wasm" && @str.len wp.nix == 0 then
+        WitPlugSpec { witPath = wp.witPath, componentPath = wp.componentPath, sha256 = wp.sha256, manifestPath = wp.manifestPath, nix = ".#wasmComponents.compress" }
+      else
+        wp
+    let _ = @mutableArray.push out nextWp
+    promoteBootstrapWitPlugsLoop pkgPath plugs (i + 1) out
+
+pub fn promoteBootstrapStdWitPlugs : Bool -> String -> Array WitPlugSpec -> Array WitPlugSpec
+pub fn promoteBootstrapStdWitPlugs isStd pkgPath rawPlugs =
+  if not isStd || @array.len rawPlugs == 0 then rawPlugs
+  else
+    @mut.withLocalMut (\() ->
+      let out = @mutableArray.new ()
+      let _ = promoteBootstrapWitPlugsLoop pkgPath rawPlugs 0 out
+      @mutableArray.toArray out)
+
+fn buildPackageInfoForTargetOs :
+  Map String Unit -> String -> String -> DiscoverMode -> String -> String -> Bool -> String -> Array (String, @fs_walk.FileStat) -> PackageInfo ! [IoError] with { Fs, Mut }
+fn buildPackageInfoForTargetOs excluded activeTarget hostOs fileMode pkgPath dir isStd content entries =
   let label = pkgPath ++ " (" ++ dir ++ "/tky.pkg)"
   let manifest =
     match parsePkgManifestFull label content with
       | Ok m -> m
       | Err msg -> raise (IoError { message = msg })
-  let sec = @map.getOr manifest.targetSections activeTarget (pmEmptyTargetSection ())
+  let sec = selectTargetSectionForOs manifest activeTarget hostOs
   let imports = concatLists manifest.imports sec.imports
   let testImports = concatLists manifest.testImports sec.testImports
   let seenAliases = @mutableMap.new ()
@@ -418,6 +513,10 @@ fn buildPackageInfoForTarget excluded activeTarget fileMode pkgPath dir isStd co
   let isNative = activeTarget == "native"
   let isJspi = activeTarget == "wasm-jspi"
   let isCm = activeTarget == "wasm-cm"
+  let rawLibs = if isNative then concatLists manifest.nativeLibs sec.nativeLibs else []
+  let rawBridges = if isNative then sec.bridges else []
+  let (effLibs, effBridges) = promoteBootstrapStdBridges isStd pkgPath rawLibs rawBridges
+  let effPlugs = if isCm then promoteBootstrapStdWitPlugs isStd pkgPath sec.witPlugs else []
   PackageInfo {
     pkgId = 0,
     path = pkgPath,
@@ -431,13 +530,14 @@ fn buildPackageInfoForTarget excluded activeTarget fileMode pkgPath dir isStd co
     preludes = manifest.preludes,
     redundantStdPreludeLine = manifest.redundantStdPreludeLine,
     cSources = if isNative then concatLists manifest.cSources sec.cSources else [],
-    nativeLibs = if isNative then concatLists manifest.nativeLibs sec.nativeLibs else [],
+    nativeLibs = effLibs,
     linkFlags = if isNative then sec.linkFlags else [],
     darwinLinkFlags = if isNative then sec.darwinLinkFlags else [],
     linuxLinkFlags = if isNative then sec.linuxLinkFlags else [],
     e2eForeign = if isNative then sec.e2eForeign else [],
     jsHosts = if isJspi then sec.jsHosts else [],
-    witPlugs = if isCm then sec.witPlugs else [],
+    witPlugs = effPlugs,
+    bridges = effBridges,
     snapshots = manifest.snapshots,
     runStore = manifest.runStore,
     sourceFiles = srcFiles,
@@ -445,8 +545,13 @@ fn buildPackageInfoForTarget excluded activeTarget fileMode pkgPath dir isStd co
     bbtestFiles = bbFiles
   }
 
-fn scanDir : Map String Unit -> String -> TestScope -> DiscoverMode -> String -> String -> String -> Bool -> String -> MutableMap String @fs_walk.FileStat -> MutableMap String String -> MutableArray PackageInfo -> Unit ! [IoError] with { Fs, Mut }
-fn scanDir excluded activeTarget scope mode modName relPath dir isStd discoverCacheDir statByPath fileContents out =
+pub fn buildPackageInfoForTarget :
+  Map String Unit -> String -> DiscoverMode -> String -> String -> Bool -> String -> Array (String, @fs_walk.FileStat) -> PackageInfo ! [IoError] with { Fs, Mut }
+pub fn buildPackageInfoForTarget excluded activeTarget fileMode pkgPath dir isStd content entries =
+  buildPackageInfoForTargetOs excluded activeTarget "linux" fileMode pkgPath dir isStd content entries
+
+fn scanDir : Map String Unit -> String -> String -> TestScope -> DiscoverMode -> String -> String -> String -> Bool -> String -> MutableMap String @fs_walk.FileStat -> MutableMap String String -> MutableArray PackageInfo -> Unit ! [IoError] with { Fs, Mut }
+fn scanDir excluded activeTarget hostOs scope mode modName relPath dir isStd discoverCacheDir statByPath fileContents out =
   let entries = @fs_walk.listDirectoryStats dir
   let n = @array.len entries
   let pkgManifest = pkgJoinPath dir "tky.pkg"
@@ -466,13 +571,13 @@ fn scanDir excluded activeTarget scope mode modName relPath dir isStd discoverCa
         if (not isStd) && (pkgPath == "std" || @str.startsWith pkgPath "std/") then
           raise (IoError { message = "[TKY-PKG-MOD-001] non-standard package cannot claim reserved path: " ++ pkgPath })
         else ()
-      @mutableArray.push out (buildPackageInfoForTarget excluded activeTarget fileMode pkgPath dir isStd content entries)
+      @mutableArray.push out (buildPackageInfoForTargetOs excluded activeTarget hostOs fileMode pkgPath dir isStd content entries)
     else
       ()
-  scanSubdirs excluded activeTarget scope mode modName relPath dir isStd entries 0 n discoverCacheDir statByPath fileContents out
+  scanSubdirs excluded activeTarget hostOs scope mode modName relPath dir isStd entries 0 n discoverCacheDir statByPath fileContents out
 
-fn scanSubdirs : Map String Unit -> String -> TestScope -> DiscoverMode -> String -> String -> String -> Bool -> Array (String, @fs_walk.FileStat) -> Int -> Int -> String -> MutableMap String @fs_walk.FileStat -> MutableMap String String -> MutableArray PackageInfo -> Unit ! [IoError] with { Fs, Mut }
-fn scanSubdirs excluded activeTarget scope mode modName relPath dir isStd entries i n discoverCacheDir statByPath fileContents out =
+fn scanSubdirs : Map String Unit -> String -> String -> TestScope -> DiscoverMode -> String -> String -> String -> Bool -> Array (String, @fs_walk.FileStat) -> Int -> Int -> String -> MutableMap String @fs_walk.FileStat -> MutableMap String String -> MutableArray PackageInfo -> Unit ! [IoError] with { Fs, Mut }
+fn scanSubdirs excluded activeTarget hostOs scope mode modName relPath dir isStd entries i n discoverCacheDir statByPath fileContents out =
   if i < 0 || i >= n || i >= @array.len entries then
     ()
   else
@@ -481,10 +586,10 @@ fn scanSubdirs excluded activeTarget scope mode modName relPath dir isStd entrie
     let _ =
       if @fs_walk.shouldDescend shouldSkipDir name stat && validPathBytes name 0 && entryKind (pkgJoinPath full "tky.mod") == 0 then
         let nextRel = if @str.len relPath == 0 then name else pkgJoinPath relPath name
-        scanDir excluded activeTarget scope mode modName nextRel full isStd discoverCacheDir statByPath fileContents out
+        scanDir excluded activeTarget hostOs scope mode modName nextRel full isStd discoverCacheDir statByPath fileContents out
       else
         ()
-    scanSubdirs excluded activeTarget scope mode modName relPath dir isStd entries (i + 1) n discoverCacheDir statByPath fileContents out
+    scanSubdirs excluded activeTarget hostOs scope mode modName relPath dir isStd entries (i + 1) n discoverCacheDir statByPath fileContents out
 
 fn parentDir : String -> String
 fn parentDir p =
@@ -600,7 +705,7 @@ fn resolveWitPlugsLoop dir plugDir plugs i out =
       if @str.contains p.componentPath "/" || @fs.exists (pkgJoinPath dir p.componentPath) then p.componentPath
       else if @str.len plugDir > 0 && @fs.exists (pkgJoinPath plugDir p.componentPath) then pkgJoinPath plugDir p.componentPath
       else p.componentPath
-    let _ = @mutableArray.push out (WitPlugSpec { witPath = p.witPath, componentPath = comp, sha256 = p.sha256, manifestPath = p.manifestPath })
+    let _ = @mutableArray.push out (WitPlugSpec { witPath = p.witPath, componentPath = comp, sha256 = p.sha256, manifestPath = p.manifestPath, nix = p.nix })
     resolveWitPlugsLoop dir plugDir plugs (i + 1) out
 
 fn resolveWitPlugs : String -> Array WitPlugSpec -> Array WitPlugSpec ! [IoError] with { Fs, Env, Mut }
@@ -633,6 +738,7 @@ fn emptyPackageInfo activeTarget =
     e2eForeign = [],
     jsHosts = [],
     witPlugs = [],
+    bridges = [],
     snapshots = defaultSnapshotConfig (),
     runStore = defaultRunStoreConfig (),
     sourceFiles = [],
@@ -698,6 +804,7 @@ fn topoVisit activeTarget checkSupport visitTestDeps path byPathMap fileContents
         e2eForeign = pkg.e2eForeign,
         jsHosts = pkg.jsHosts,
         witPlugs = resolveWitPlugs pkg.dir pkg.witPlugs,
+        bridges = pkg.bridges,
         snapshots = pkg.snapshots,
         runStore = pkg.runStore,
         sourceFiles = pkg.sourceFiles,
@@ -1110,25 +1217,6 @@ fn enqueuePkgExplicitStdPaths paths i n seenStd queue =
     let _ = if @str.startsWith p "std/" then enqueueStdPath p seenStd queue else ()
     enqueuePkgExplicitStdPaths paths (i + 1) n seenStd queue
 
-fn isPreludeDirectiveLine : String -> Bool
-fn isPreludeDirectiveLine line =
-  if line == "prelude" then true
-  else if @str.startsWith line "prelude" && @str.len line > 7 then
-    let b = @str.byteAtOr line 7 (-1)
-    b == 32 || b == 9 || b == 123 || b == 61 || b == 91 || b == 34
-  else false
-
-fn validateModNoPreludeLoop : String -> Array String -> Int -> Int -> Unit ! [IoError]
-fn validateModNoPreludeLoop modFile lines i n =
-  if i < 0 || i >= n || i >= @array.len lines then ()
-  else
-    let line = stripComment (@array.at lines i)
-    let _ =
-      if isPreludeDirectiveLine line then
-        raise (IoError { message = modFile ++ ":" ++ @int.toString (i + 1) ++ ": 'prelude' is not allowed in tky.mod; declare custom preludes per package in tky.pkg" })
-      else ()
-    validateModNoPreludeLoop modFile lines (i + 1) n
-
 fn isTestDiscoverMode : DiscoverMode -> Bool
 fn isTestDiscoverMode m =
   match m with
@@ -1267,37 +1355,157 @@ fn collectAllWsPaths pkgs i n out =
     let _ = @mutableArray.push out (@array.at pkgs i).path
     collectAllWsPaths pkgs (i + 1) n out
 
+fn matchExternalModName : String -> Array String -> Int -> String
+fn matchExternalModName importPath modNames i =
+  if i < 0 || i >= @array.len modNames then ""
+  else
+    let m = @array.at modNames i
+    if importPath == m || @str.startsWith importPath (m ++ "/") then m
+    else matchExternalModName importPath modNames (i + 1)
+
+fn tryLoadExternalPkg :
+  String -> String -> String -> Map String String -> DiscoverMode -> String ->
+  MutableMap String PackageInfo -> MutableMap String @fs_walk.FileStat -> MutableMap String String ->
+  Bool ! [IoError] with { Fs, Mut }
+fn tryLoadExternalPkg activeTarget hostOs importPath moduleDirs mode discoverCacheDir wsMap statByPath fileContents =
+  if @mutableMap.has wsMap importPath then true
+  else
+    let modNames = @map.keys moduleDirs
+    let matched = matchExternalModName importPath modNames 0
+    if @str.len matched == 0 then false
+    else
+      let modDir = @map.getOr moduleDirs matched ""
+      let relSub = if importPath == matched then "" else @str.sliceClamped importPath (@str.len matched + 1) (@str.len importPath)
+      let pDir = if @str.len relSub == 0 then modDir else pkgJoinPath modDir relSub
+      let manifestPath = pkgJoinPath pDir "tky.pkg"
+      if @str.len modDir == 0 || entryKind manifestPath != 1 then false
+      else
+        let entries = @fs_walk.listDirectoryStats pDir
+        let _ = recordDirStats discoverCacheDir pDir entries statByPath
+        let content = readCachedFile manifestPath fileContents
+        let fileMode = if isBuildDiscoverMode mode then DiscoverBuild else mode
+        let info = buildPackageInfoForTargetOs (@map.empty ()) activeTarget hostOs fileMode importPath pDir false content entries
+        let _ = @mutableMap.set wsMap importPath info
+        true
+
+fn resolveSingleModuleDir : String -> String -> Map String String -> Option Lockfile -> RequireSpec -> String with { Fs, Env }
+fn resolveSingleModuleDir rootDir cacheRoot envMap lockOpt req =
+  match @map.getOpt envMap req.moduleName with
+    | Some envDir ->
+      if @str.len envDir > 0 && entryKind envDir == 2 then normDirPath envDir else ""
+    | None ->
+      if @str.len req.localPath > 0 then
+        let resolved = resolveRelativePathNorm rootDir req.localPath
+        if entryKind resolved == 2 then resolved else ""
+      else
+        match lockOpt with
+          | None -> ""
+          | Some lf ->
+            match @map.getOpt lf.modules req.moduleName with
+              | None -> ""
+              | Some lm ->
+                if @str.len lm.path > 0 then
+                  let resolved = resolveRelativePathNorm rootDir lm.path
+                  if entryKind resolved == 2 then resolved else ""
+                else
+                  match @map.getOpt lf.repos lm.repo with
+                    | None -> ""
+                    | Some lr ->
+                      let modRoot = pkgJoinPath (pkgJoinPath cacheRoot "modules") (repoHashDirName lr.hash)
+                      let full = if @str.len lm.subdir > 0 then pkgJoinPath modRoot lm.subdir else modRoot
+                      if entryKind full == 2 then full else ""
+
+fn resolveExtModsLoop :
+  String -> String -> Map String String -> Option Lockfile -> Array RequireSpec -> Int ->
+  MutableMap String Int -> MutableMap String String -> MutableMap String String -> Unit ! [IoError] with { Fs, Env, Mut }
+fn resolveExtModsLoop rootDir cacheRoot envMap lockOpt reqs i visited fileContents outDirs =
+  if i < 0 || i >= @array.len reqs then ()
+  else
+    let req = @array.at reqs i
+    let _ =
+      if @mutableMap.has visited req.moduleName then ()
+      else
+        let _ = @mutableMap.set visited req.moduleName 1
+        let d = resolveSingleModuleDir rootDir cacheRoot envMap lockOpt req
+        if @str.len d > 0 then
+          let _ = @mutableMap.set outDirs req.moduleName d
+          let subModFile = pkgJoinPath d "tky.mod"
+          if entryKind subModFile == 1 then
+            let subSrc = readCachedFile subModFile fileContents
+            match parseModManifest subModFile subSrc with
+              | Ok subParsed ->
+                if @array.len subParsed.reqSpecs > 0 then
+                  resolveExtModsLoop d cacheRoot envMap lockOpt subParsed.reqSpecs 0 visited fileContents outDirs
+                else ()
+              | Err _ -> ()
+          else ()
+        else ()
+    resolveExtModsLoop rootDir cacheRoot envMap lockOpt reqs (i + 1) visited fileContents outDirs
+
+pub fn resolveExternalModuleDirs : String -> Array RequireSpec -> MutableMap String String -> Map String String ! [IoError] with { Fs, Env, Mut }
+pub fn resolveExternalModuleDirs rootDir reqSpecs fileContents =
+  let rawEnv = @str.trim (@env.getOr "TKY_MODULE_PATHS" "")
+  let envMap = if @str.len rawEnv > 0 then parseStringMapFlexible rawEnv else @map.empty ()
+  if @array.len reqSpecs == 0 && @array.len (@map.keys envMap) == 0 then
+    @map.empty ()
+  else
+    let lockOpt =
+      match loadWorkspaceLockfile rootDir with
+        | Ok opt -> opt
+        | Err msg -> raise (IoError { message = msg })
+    let cacheRoot = resolvePkgCacheRoot rootDir
+    let outDirs = @mutableMap.new ()
+    let _ = resolveExtModsLoop rootDir cacheRoot envMap lockOpt reqSpecs 0 (@mutableMap.new ()) fileContents outDirs
+    let envKeys = @map.keys envMap
+    let _ =
+      @array.fold (\idx k ->
+        let _ =
+          if not (@mutableMap.has outDirs k) then
+            let v = @map.getOr envMap k ""
+            if @str.len v > 0 && entryKind v == 2 then @mutableMap.set outDirs k (normDirPath v) else ()
+          else ()
+        idx + 1) 0 envKeys
+    @mutableMap.toMap outDirs
+
 fn enqueueWsImports :
+  String -> String -> Map String String -> DiscoverMode -> String ->
+  MutableMap String @fs_walk.FileStat -> MutableMap String String ->
   Array ImportSpec -> Int -> Int -> MutableMap String PackageInfo ->
-  MutableMap String Int -> MutableArray String -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
-fn enqueueWsImports imps i n wsMap seenWs wsQueue seenStd stdQueue =
+  MutableMap String Int -> MutableArray String -> MutableMap String Int -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn enqueueWsImports activeTarget hostOs moduleDirs mode discoverCacheDir statByPath fileContents imps i n wsMap seenWs wsQueue seenStd stdQueue =
   if i < 0 || i >= n || i >= @array.len imps then ()
   else
     let imp = @array.at imps i
     let _ =
       if @str.startsWith imp.path "std/" then
         enqueueStdPath imp.path seenStd stdQueue
-      else if @mutableMap.has wsMap imp.path && not (@mutableMap.has seenWs imp.path) then
-        let _ = @mutableMap.set seenWs imp.path 1
-        @mutableArray.push wsQueue imp.path
-      else ()
-    enqueueWsImports imps (i + 1) n wsMap seenWs wsQueue seenStd stdQueue
+      else
+        let ok = if @mutableMap.has wsMap imp.path then true else tryLoadExternalPkg activeTarget hostOs imp.path moduleDirs mode discoverCacheDir wsMap statByPath fileContents
+        if ok && not (@mutableMap.has seenWs imp.path) then
+          let _ = @mutableMap.set seenWs imp.path 1
+          @mutableArray.push wsQueue imp.path
+        else ()
+    enqueueWsImports activeTarget hostOs moduleDirs mode discoverCacheDir statByPath fileContents imps (i + 1) n wsMap seenWs wsQueue seenStd stdQueue
 
 fn enqueueWsPaths :
+  String -> String -> Map String String -> DiscoverMode -> String ->
+  MutableMap String @fs_walk.FileStat -> MutableMap String String ->
   Array String -> Int -> Int -> MutableMap String PackageInfo ->
-  MutableMap String Int -> MutableArray String -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
-fn enqueueWsPaths paths i n wsMap seenWs wsQueue seenStd stdQueue =
+  MutableMap String Int -> MutableArray String -> MutableMap String Int -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn enqueueWsPaths activeTarget hostOs moduleDirs mode discoverCacheDir statByPath fileContents paths i n wsMap seenWs wsQueue seenStd stdQueue =
   if i < 0 || i >= n || i >= @array.len paths then ()
   else
     let path = @array.at paths i
     let _ =
       if @str.startsWith path "std/" then
         enqueueStdPath path seenStd stdQueue
-      else if @mutableMap.has wsMap path && not (@mutableMap.has seenWs path) then
-        let _ = @mutableMap.set seenWs path 1
-        @mutableArray.push wsQueue path
-      else ()
-    enqueueWsPaths paths (i + 1) n wsMap seenWs wsQueue seenStd stdQueue
+      else
+        let ok = if @mutableMap.has wsMap path then true else tryLoadExternalPkg activeTarget hostOs path moduleDirs mode discoverCacheDir wsMap statByPath fileContents
+        if ok && not (@mutableMap.has seenWs path) then
+          let _ = @mutableMap.set seenWs path 1
+          @mutableArray.push wsQueue path
+        else ()
+    enqueueWsPaths activeTarget hostOs moduleDirs mode discoverCacheDir statByPath fileContents paths (i + 1) n wsMap seenWs wsQueue seenStd stdQueue
 
 fn seedWsQueue : Array String -> Int -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
 fn seedWsQueue roots i n seenWs wsQueue =
@@ -1312,11 +1520,11 @@ fn seedWsQueue roots i n seenWs wsQueue =
     seedWsQueue roots (i + 1) n seenWs wsQueue
 
 fn bfsWorkspacePkgs :
-  String -> MutableMap String PackageInfo -> MutableArray String -> Int ->
+  String -> String -> Map String String -> MutableMap String PackageInfo -> MutableArray String -> Int ->
   MutableMap String Int -> MutableMap String PackageInfo ->
   MutableMap String Int -> MutableArray String ->
   String -> MutableMap String Int -> DiscoverMode -> String -> MutableMap String @fs_walk.FileStat -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut, Async }
-fn bfsWorkspacePkgs activeTarget wsMap wsQueue idx seenWs rawMap seenStd stdQueue stdDir availStd mode discoverCacheDir statByPath fileContents =
+fn bfsWorkspacePkgs activeTarget hostOs moduleDirs wsMap wsQueue idx seenWs rawMap seenStd stdQueue stdDir availStd mode discoverCacheDir statByPath fileContents =
   if idx < 0 || idx >= @mutableArray.len wsQueue then ()
   else
     let path = @mutableArray.at wsQueue idx
@@ -1333,12 +1541,12 @@ fn bfsWorkspacePkgs activeTarget wsMap wsQueue idx seenWs rawMap seenStd stdQueu
         raise (IoError { message = "[TKY-PKG-MOD-001] non-standard package cannot override standard package: " ++ p.path })
       else
         @mutableMap.set rawMap p.path p
-    let _ = enqueueWsImports p.imports 0 (@array.len p.imports) wsMap seenWs wsQueue seenStd stdQueue
+    let _ = enqueueWsImports activeTarget hostOs moduleDirs mode discoverCacheDir statByPath fileContents p.imports 0 (@array.len p.imports) wsMap seenWs wsQueue seenStd stdQueue
     let _ =
       if isTestDiscoverMode mode && (@array.len p.wbtestFiles > 0 || @array.len p.bbtestFiles > 0) then
-        enqueueWsImports p.testImports 0 (@array.len p.testImports) wsMap seenWs wsQueue seenStd stdQueue
+        enqueueWsImports activeTarget hostOs moduleDirs mode discoverCacheDir statByPath fileContents p.testImports 0 (@array.len p.testImports) wsMap seenWs wsQueue seenStd stdQueue
       else ()
-    let _ = enqueueWsPaths p.preludes 0 (@array.len p.preludes) wsMap seenWs wsQueue seenStd stdQueue
+    let _ = enqueueWsPaths activeTarget hostOs moduleDirs mode discoverCacheDir statByPath fileContents p.preludes 0 (@array.len p.preludes) wsMap seenWs wsQueue seenStd stdQueue
     let _ =
       if @str.len stdDir > 0 then
         let _ = enqueuePreludeIfAvail p.path seenStd availStd stdQueue
@@ -1353,7 +1561,7 @@ fn bfsWorkspacePkgs activeTarget wsMap wsQueue idx seenWs rawMap seenStd stdQueu
             scanFileListStdRefs p.bbtestFiles 0 (@array.len p.bbtestFiles) localAliases availStd seenStd stdQueue fileContents
           else ()
       else ()
-    bfsWorkspacePkgs activeTarget wsMap wsQueue (idx + 1) seenWs rawMap seenStd stdQueue stdDir availStd mode discoverCacheDir statByPath fileContents
+    bfsWorkspacePkgs activeTarget hostOs moduleDirs wsMap wsQueue (idx + 1) seenWs rawMap seenStd stdQueue stdDir availStd mode discoverCacheDir statByPath fileContents
 
 fn extractStdRelPathWithRoot : String -> String -> String -> String
 fn extractStdRelPathWithRoot singlePkgDir stdDir rootDir =
@@ -1370,10 +1578,10 @@ fn extractStdRelPathWithRoot singlePkgDir stdDir rootDir =
   else
     ""
 
-pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache :
-  String -> String -> DiscoverMode -> String -> MutableMap String String ->
+fn discoverWorkspaceCore :
+  String -> String -> DiscoverMode -> String -> Map String String -> MutableMap String String ->
   WorkspaceGraph ! [IoError] with { Fs, Env, Mut, Async }
-pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache dir rawTarget mode discoverCacheDir fileContents =
+fn discoverWorkspaceCore dir rawTarget mode discoverCacheDir extraModDirs fileContents =
   let activeTarget =
     match normalizePkgTarget rawTarget with
       | Ok t -> t
@@ -1388,14 +1596,19 @@ pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache dir rawTarget mode dis
     if entryKind modFile != 1 then
       raise (IoError { message = "missing or non-regular tky.mod: " ++ modFile })
     else ()
+  let hostOs = detectHostOs ()
   let modSrc = readCachedFile modFile fileContents
-  let excluded = pluginSources rootDir (checkPluginPaths modSrc) 0 (@mutableMap.new ())
-  let modLines = @str.split modSrc "\n"
-  let _ = validateModNoPreludeLoop modFile modLines 0 (@array.len modLines)
-  let modName =
-    match validateModName (parseModNameLines modLines 0 (@array.len modLines)) with
-      | Ok nm -> nm
+  let parsedMod =
+    match parseModManifest modFile modSrc with
+      | Ok pm -> pm
       | Err msg -> raise (IoError { message = msg })
+  let modName = parsedMod.moduleName
+  let reqSpecs = parsedMod.reqSpecs
+  let baseModDirs = resolveExternalModuleDirs rootDir reqSpecs fileContents
+  let moduleDirs =
+    @array.fold (\m k -> @map.set m k (@map.getOr extraModDirs k "")) baseModDirs (@map.keys extraModDirs)
+  let excluded = pluginSources rootDir parsedMod.checkPlugins 0 (@mutableMap.new ())
+  let modLines = @str.split modSrc "\n"
   let rawVec = @mutableArray.new ()
   let stdDir = findStdDir rootDir
   let rootStdDir = pkgJoinPath rootDir "std"
@@ -1414,7 +1627,7 @@ pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache dir rawTarget mode dis
   let statByPath = @mutableMap.new ()
   let _ =
     if ownsStd && isTestDiscoverMode mode && (singlePkgDir == "std" || singlePkgDir == pkgJoinPath rootDir "std") then
-      let _ = scanDir excluded activeTarget scope mode "std" "" singlePkgDir true discoverCacheDir statByPath fileContents rawVec
+      let _ = scanDir excluded activeTarget hostOs scope mode "std" "" singlePkgDir true discoverCacheDir statByPath fileContents rawVec
       let rawList = @mutableArray.toArray rawVec
       registerRawPkgs rawList 0 (@array.len rawList) rawMap
     else if isSingleStdTarget then
@@ -1429,7 +1642,7 @@ pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache dir rawTarget mode dis
         let entries = @fs_walk.listDirectoryStats pDir
         let _ = recordDirStats discoverCacheDir pDir entries statByPath
         let content = readCachedFile pkgManifest fileContents
-        let pInfo = buildPackageInfoForTarget excluded activeTarget mode stdPath pDir true content entries
+        let pInfo = buildPackageInfoForTargetOs excluded activeTarget hostOs mode stdPath pDir true content entries
         let _ = @mutableMap.set rawMap stdPath pInfo
         let availStd = @mutableMap.new ()
         let _ =
@@ -1456,17 +1669,17 @@ pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache dir rawTarget mode dis
             let _ = scanFileListStdRefs pInfo.sourceFiles 0 (@array.len pInfo.sourceFiles) localAliases availStd seenStd stdQueue fileContents
             let _ = scanFileListStdRefs pInfo.wbtestFiles 0 (@array.len pInfo.wbtestFiles) localAliases availStd seenStd stdQueue fileContents
             scanFileListStdRefs pInfo.bbtestFiles 0 (@array.len pInfo.bbtestFiles) localAliases availStd seenStd stdQueue fileContents
-        bfsStdFrontierFast activeTarget stdDir stdQueue 0 availStd seenStd rawMap discoverCacheDir statByPath fileContents
+        bfsStdFrontierFast activeTarget hostOs stdDir stdQueue 0 availStd seenStd rawMap discoverCacheDir statByPath fileContents
       else ()
     else if includeAllStd then
-      let _ = if @str.len stdDir > 0 then scanDir excluded activeTarget scope mode "std" "" stdDir true discoverCacheDir statByPath fileContents rawVec else ()
-      let _ = scanDir excluded activeTarget scope mode modName "" rootDir false discoverCacheDir statByPath fileContents rawVec
+      let _ = if @str.len stdDir > 0 then scanDir excluded activeTarget hostOs scope mode "std" "" stdDir true discoverCacheDir statByPath fileContents rawVec else ()
+      let _ = scanDir excluded activeTarget hostOs scope mode modName "" rootDir false discoverCacheDir statByPath fileContents rawVec
       let rawList = @mutableArray.toArray rawVec
       registerRawPkgs rawList 0 (@array.len rawList) rawMap
-    else if tryDiscoverTargetedWorkspace rootDir modName excluded activeTarget scope mode singlePkgDir modLines stdDir rawMap discoverCacheDir statByPath fileContents then
+    else if @array.len reqSpecs == 0 && @array.len (@map.keys moduleDirs) == 0 && tryDiscoverTargetedWorkspace rootDir modName excluded activeTarget hostOs scope mode singlePkgDir modLines stdDir rawMap discoverCacheDir statByPath fileContents then
       ()
     else
-      let _ = scanDir excluded activeTarget scope mode modName "" rootDir false discoverCacheDir statByPath fileContents rawVec
+      let _ = scanDir excluded activeTarget hostOs scope mode modName "" rootDir false discoverCacheDir statByPath fileContents rawVec
       let wsList = @mutableArray.toArray rawVec
       let wsMap = @mutableMap.new ()
       let _ = registerRawPkgs wsList 0 (@array.len wsList) wsMap
@@ -1503,9 +1716,9 @@ pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache dir rawTarget mode dis
       let _ = seedWsQueue (@mutableArray.toArray rootVec) 0 (@mutableArray.len rootVec) seenWs wsQueue
       let seenStd = @mutableMap.new ()
       let stdQueue = @mutableArray.new ()
-      let _ = bfsWorkspacePkgs activeTarget wsMap wsQueue 0 seenWs rawMap seenStd stdQueue stdDir availStd mode discoverCacheDir statByPath fileContents
+      let _ = bfsWorkspacePkgs activeTarget hostOs moduleDirs wsMap wsQueue 0 seenWs rawMap seenStd stdQueue stdDir availStd mode discoverCacheDir statByPath fileContents
       if @str.len stdDir > 0 then
-        bfsStdFrontierFast activeTarget stdDir stdQueue 0 availStd seenStd rawMap discoverCacheDir statByPath fileContents
+        bfsStdFrontierFast activeTarget hostOs stdDir stdQueue 0 availStd seenStd rawMap discoverCacheDir statByPath fileContents
       else ()
   let sortedKeys = @mutableMap.keys rawMap
   let state = @mutableMap.new ()
@@ -1528,12 +1741,26 @@ pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache dir rawTarget mode dis
     moduleName = modName,
     rootDir = rootDir,
     packages = ordered,
-    byPath = byPath
+    byPath = byPath,
+    reqSpecs = reqSpecs,
+    moduleDirs = moduleDirs
   }
+
+pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache :
+  String -> String -> DiscoverMode -> String -> MutableMap String String ->
+  WorkspaceGraph ! [IoError] with { Fs, Env, Mut, Async }
+pub fn discoverWorkspaceForTargetWithModeAndDiscoverCache dir rawTarget mode discoverCacheDir fileContents =
+  discoverWorkspaceCore dir rawTarget mode discoverCacheDir (@map.empty ()) fileContents
+
+pub fn discoverWorkspaceWithModuleOverrides :
+  String -> String -> DiscoverMode -> Map String String ->
+  WorkspaceGraph ! [IoError] with { Fs, Env, Mut, Async }
+pub fn discoverWorkspaceWithModuleOverrides dir rawTarget mode extraModDirs =
+  discoverWorkspaceCore dir rawTarget mode "" extraModDirs (@mutableMap.new ())
 
 pub fn discoverWorkspaceForTargetWithModeAndCache : String -> String -> DiscoverMode -> MutableMap String String -> WorkspaceGraph ! [IoError] with { Fs, Env, Mut, Async }
 pub fn discoverWorkspaceForTargetWithModeAndCache dir rawTarget mode fileContents =
-  discoverWorkspaceForTargetWithModeAndDiscoverCache dir rawTarget mode "" fileContents
+  discoverWorkspaceCore dir rawTarget mode "" (@map.empty ()) fileContents
 
 pub fn discoverWorkspaceForTargetWithMode : String -> String -> DiscoverMode -> WorkspaceGraph ! [IoError] with { Fs, Env, Mut, Async }
 pub fn discoverWorkspaceForTargetWithMode dir target mode =

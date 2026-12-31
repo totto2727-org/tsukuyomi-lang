@@ -187,7 +187,9 @@ pub fn runWasiComponent path invoke argv =
   else raise (IoError { message = "wasm-cm exited with code " ++ @int.toString rc })
 
 pub(all) record ResolvedWitPlug {
+  pkgPath : String,
   pkgDir : String,
+  isStd : Bool,
   spec : @pkg.WitPlugSpec,
   witFull : String
 }
@@ -202,22 +204,22 @@ pub fn collectWsWitPlugs pkgs i seen out =
   if i < 0 || i >= @array.len pkgs then ()
   else
     let pkg = @array.at pkgs i
-    let _ = collectPkgWitPlugs pkg.dir pkg.witPlugs 0 seen out
+    let _ = collectPkgWitPlugs pkg.path pkg.dir pkg.isStd pkg.witPlugs 0 seen out
     collectWsWitPlugs pkgs (i + 1) seen out
 
-fn collectPkgWitPlugs : String -> Array @pkg.WitPlugSpec -> Int -> MutableMap String Int -> MutableArray ResolvedWitPlug -> Unit with { Mut }
-fn collectPkgWitPlugs pkgDir plugs i seen out =
+fn collectPkgWitPlugs : String -> String -> Bool -> Array @pkg.WitPlugSpec -> Int -> MutableMap String Int -> MutableArray ResolvedWitPlug -> Unit with { Mut }
+fn collectPkgWitPlugs pkgPath pkgDir isStd plugs i seen out =
   if i < 0 || i >= @array.len plugs then ()
   else
     let p = @array.at plugs i
     let witFull = resolvePlugPath pkgDir p.witPath
-    let key = pkgDir ++ "\n" ++ p.componentPath ++ "\n" ++ witFull ++ "\n" ++ p.sha256 ++ "\n" ++ p.manifestPath
+    let key = pkgPath ++ "\n" ++ pkgDir ++ "\n" ++ p.componentPath ++ "\n" ++ witFull ++ "\n" ++ p.sha256 ++ "\n" ++ p.manifestPath ++ "\n" ++ p.nix
     let _ =
       if @mutableMap.has seen key then ()
       else
         let _ = @mutableMap.set seen key 1
-        @mutableArray.push out (ResolvedWitPlug { pkgDir = pkgDir, spec = p, witFull = witFull })
-    collectPkgWitPlugs pkgDir plugs (i + 1) seen out
+        @mutableArray.push out (ResolvedWitPlug { pkgPath = pkgPath, pkgDir = pkgDir, isStd = isStd, spec = p, witFull = witFull })
+    collectPkgWitPlugs pkgPath pkgDir isStd plugs (i + 1) seen out
 
 fn appendWitImportsLoop : Array String -> Int -> MutableBuffer -> Unit with { Mut }
 fn appendWitImportsLoop ifaces i out =
@@ -349,10 +351,66 @@ fn plugNeededByImports entry liveImports ifaceMap =
     let ifaceNames = @mutableMap.getOr ifaceMap entry.witFull (@array.empty ())
     anyIfaceImported ifaceNames 0 liveImports
 
+fn plugParentDir : String -> String
+fn plugParentDir p =
+  let parts = @str.split p "/"
+  let n = @array.len parts
+  if n <= 1 then ""
+  else
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.new ()
+      let _ = @cli_driver_util.joinListLoop parts 0 (n - 1) "/" buf
+      let out = @mutableBuffer.toString buf
+      if @str.len out == 0 then (if @str.startsWith p "/" then "/" else "") else out)
+
+fn stageVerifiedNixPlug : ResolvedWitPlug -> String -> String -> String ! [IoError] with { Fs, Mut }
+fn stageVerifiedNixPlug e resolvedPath stageDir =
+  let bytes = @cli_driver_util.readBytesAsBuffer resolvedPath
+  let actual = @wasm_cm.sha256HexBuffer bytes
+  let _ =
+    if @str.len e.spec.sha256 > 0 && actual != e.spec.sha256 then
+      raise (IoError { message = "[TKY-WIT-PLUG-002] wit_plug SHA-256 mismatch for `" ++ e.spec.componentPath ++ "`: expected " ++ e.spec.sha256 ++ ", got " ++ actual })
+    else if @str.len e.spec.sha256 == 0 then
+      let manPath = @cli_driver_util.joinPath (plugParentDir resolvedPath) "manifest.sha256"
+      if @fs.exists manPath && not (@fs.isDir manPath) then
+        let manMap = @wasm_cm.parseSha256Manifest (@fs.readFile manPath)
+        let baseName =
+          let parts = @str.split e.spec.componentPath "/"
+          if @array.len parts > 0 then @array.at parts (@array.len parts - 1) else e.spec.componentPath
+        let expected = @map.getOr manMap baseName ""
+        if @str.len expected > 0 && actual != expected then
+          raise (IoError { message = "[TKY-WIT-PLUG-002] wit_plug manifest SHA-256 mismatch for `" ++ baseName ++ "`: expected " ++ expected ++ ", got " ++ actual })
+        else ()
+      else ()
+    else ()
+  let staged = @cli_driver_util.joinPath stageDir (actual ++ ".wasm")
+  let _ = if not (@fs.exists staged) then @fs.writeBuffer staged bytes else ()
+  staged
+
+fn collectLiveNixPlugReqs :
+  Array ResolvedWitPlug -> Int -> Array String -> MutableMap String (Array String) ->
+  MutableArray @cli_driver_foreign.ArtifactRequest -> Unit with { Mut }
+fn collectLiveNixPlugReqs entries i liveImports ifaceMap out =
+  if i < 0 || i >= @array.len entries then ()
+  else
+    let e = @array.at entries i
+    let _ =
+      if plugNeededByImports e liveImports ifaceMap && @str.len e.spec.nix > 0 then
+        @mutableArray.push out (@cli_driver_foreign.ArtifactRequest {
+          key = e.pkgPath ++ "#" ++ e.spec.componentPath,
+          kind = "wasm_component",
+          file = e.spec.componentPath,
+          nixAttr = e.spec.nix,
+          pkgIsStd = e.isStd,
+          pkgDir = e.pkgDir
+        })
+      else ()
+    collectLiveNixPlugReqs entries (i + 1) liveImports ifaceMap out
+
 fn verifyNeededWitPlugs :
   Array ResolvedWitPlug -> Int -> Array String -> MutableMap String (Array String) -> String ->
-  MutableMap String Int -> MutableArray String -> Unit ! [IoError] with { Fs, Env, Mut }
-fn verifyNeededWitPlugs entries i liveImports ifaceMap stageDir seenPaths out =
+  Map String String -> MutableMap String Int -> MutableArray String -> Unit ! [IoError] with { Fs, Env, Mut }
+fn verifyNeededWitPlugs entries i liveImports ifaceMap stageDir nixMap seenPaths out =
   if i < 0 || i >= @array.len entries then ()
   else
     let e = @array.at entries i
@@ -360,17 +418,23 @@ fn verifyNeededWitPlugs entries i liveImports ifaceMap stageDir seenPaths out =
       if not (plugNeededByImports e liveImports ifaceMap) then ()
       else
         let resolved =
-          if @str.len e.spec.sha256 > 0 then
+          if @str.len e.spec.nix > 0 then
+            let key = e.pkgPath ++ "#" ++ e.spec.componentPath
+            let p = @map.getOr nixMap key ""
+            if @str.len p == 0 then
+              raise (IoError { message = "[TKY-WIT-PLUG-001] missing resolved Nix component for `" ++ key ++ "` (" ++ e.spec.componentPath ++ ")" })
+            else stageVerifiedNixPlug e p stageDir
+          else if @str.len e.spec.sha256 > 0 then
             @wasm_cm.verifyAndStageDirectPlugFile e.pkgDir e.spec.componentPath e.spec.sha256 stageDir
           else if @str.len e.spec.manifestPath > 0 then
             @wasm_cm.verifyAndStageManifestPlugFile e.pkgDir e.spec.componentPath e.spec.manifestPath stageDir
           else
-            raise (IoError { message = "[TKY-WIT-PLUG-001] wit_plug `" ++ e.spec.componentPath ++ "` must specify sha256 or manifest" })
+            raise (IoError { message = "[TKY-WIT-PLUG-001] wit_plug `" ++ e.spec.componentPath ++ "` must specify nix, sha256, or manifest" })
         if @mutableMap.has seenPaths resolved then ()
         else
           let _ = @mutableMap.set seenPaths resolved 1
           @mutableArray.push out resolved
-    verifyNeededWitPlugs entries (i + 1) liveImports ifaceMap stageDir seenPaths out
+    verifyNeededWitPlugs entries (i + 1) liveImports ifaceMap stageDir nixMap seenPaths out
 
 fn validateOrUnlinkTmp : String -> Unit ! [IoError] with { Fs, Env, Proc, @cache.CacheOs }
 fn validateOrUnlinkTmp tmpOut =
@@ -380,13 +444,22 @@ fn validateOrUnlinkTmp tmpOut =
         let _ = @cache.unlinkFile tmpOut
         raise (IoError { message = message })
 
-pub fn plugAndPublishComponent :
+pub fn plugAndPublishComponentWithOpts :
   MutableBuffer -> Array ResolvedWitPlug -> MutableMap String (Array String) ->
-  String -> String -> Bool -> Unit ! [IoError] with { Fs, Env, Proc, @cache.CacheOs, Mut }
-pub fn plugAndPublishComponent compBuf entries ifaceMap stageDir finalWasm validateCommand =
+  String -> String -> Bool -> @cli_driver_foreign.ArtifactResolveOpts ->
+  Unit ! [IoError] with { Fs, Env, Proc, @cache.CacheOs, Mut }
+pub fn plugAndPublishComponentWithOpts compBuf entries ifaceMap stageDir finalWasm validateCommand resolveOpts =
   let liveImports = @wasm_cm.scanComponentImports compBuf
+  let reqVec = @mutableArray.new ()
+  let _ = collectLiveNixPlugReqs entries 0 liveImports ifaceMap reqVec
+  let nixMap =
+    if @mutableArray.len reqVec == 0 then @map.empty ()
+    else
+      match @cli_driver_foreign.resolveArtifactsBatch resolveOpts (@mutableArray.toArray reqVec) with
+        | Ok m -> m
+        | Err msg -> raise (IoError { message = msg })
   let plugPathsVec = @mutableArray.new ()
-  let _ = verifyNeededWitPlugs entries 0 liveImports ifaceMap stageDir (@mutableMap.new ()) plugPathsVec
+  let _ = verifyNeededWitPlugs entries 0 liveImports ifaceMap stageDir nixMap (@mutableMap.new ()) plugPathsVec
   let plugPaths = @mutableArray.toArray plugPathsVec
   if @array.len plugPaths == 0 then
     let tmpOut = @cache.uniqueTmpPath finalWasm
@@ -418,3 +491,9 @@ pub fn plugAndPublishComponent compBuf entries ifaceMap stageDir finalWasm valid
       else
         let _ = @cache.unlinkFile tmpOut
         raise (IoError { message = "[TKY-WIT-PLUG-003] atomic rename failed publishing plugged component to " ++ finalWasm })
+
+pub fn plugAndPublishComponent :
+  MutableBuffer -> Array ResolvedWitPlug -> MutableMap String (Array String) ->
+  String -> String -> Bool -> Unit ! [IoError] with { Fs, Env, Proc, @cache.CacheOs, Mut }
+pub fn plugAndPublishComponent compBuf entries ifaceMap stageDir finalWasm validateCommand =
+  plugAndPublishComponentWithOpts compBuf entries ifaceMap stageDir finalWasm validateCommand (@cli_driver_foreign.defaultArtifactResolveOpts "" "wasm32-wasip2")

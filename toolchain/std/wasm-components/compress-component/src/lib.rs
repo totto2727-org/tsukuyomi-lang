@@ -5,7 +5,7 @@ mod wit_export {
     use crate::codec;
 
     wit_bindgen::generate!({
-        path: "../../wit/compress.wit",
+        path: "../../compress/compress.wit",
         world: "compress-provider",
     });
 

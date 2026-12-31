@@ -2,7 +2,7 @@
 
 `std/git` dispatches across targets exclusively through `tky.pkg` with zero compiler hardcoding:
 
-- **`native`**: `backend_native.tky` declares a private `foreign rust "tky_git_dispatch_bin"` binding (`with { Ffi, Fs }`, exposed under `LayerLive : Git with { Ffi, Fs }`) to `libtky_git_bridge.a` (`toolchain/crates/tky-git-bridge`), using a length-delimited binary protocol over `MutableBuffer` (zero `Array Int` round-trips, NUL-safe binary blobs). Programs that do not reference `LayerLive` link zero `gix` or `tky_git_*` symbols.
+- **`native`**: `backend_native.tky` declares a private `foreign rust "tky_git_dispatch_bin"` binding (`with { Ffi, Fs }`, exposed under `LayerLive : Git with { Ffi, Fs }`) to `libtky_git_bridge.a` (`toolchain/std/bridges/tky-git-bridge`), using a length-delimited binary protocol over `MutableBuffer` (zero `Array Int` round-trips, NUL-safe binary blobs). Programs that do not reference `LayerLive` link zero `gix` or `tky_git_*` symbols.
 - **`wasm-jspi`**: `backend_wasm_jspi.tky` declares `foreign wasm pure async "tky_git" "dispatch"` imports satisfied by `git_host.mjs`. Provide `globalThis.__tkyGitHost(request)` (or use `layerJsHost` in `.tky` / JS) to handle operations; when absent, calls fail closed with `GitError.HostUnavailable`.
 - **`wasm-cm`**: `git.wit` defines the `tsukuyomi:git/vcs@0.1.0` host contract. Without a plugged component, `backend_wasm_cm.tky` returns `GitError.HostUnavailable` with zero imports so `cmd/tky_wasm` keeps its minimal WASI 0.2 surface.
 

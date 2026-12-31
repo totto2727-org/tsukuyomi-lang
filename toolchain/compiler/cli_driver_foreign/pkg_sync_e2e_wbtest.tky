@@ -1,0 +1,233 @@
+-- E2E tests for declarative package management:
+--   - Multi-module same-repo unified single-hash in tky.lock + NAR hash parity with nix hash path
+--   - tky pkg sync --lock-only / --check / pruning
+--   - supported_targets ["wasm-cm"] pruning native bridges
+--   - 3-step resolver (TKY_ARTIFACT_MAP, $TKY_CACHE_DIR/bridges/, --locked/--offline/TKY_NO_AUTO_NIX=1)
+--   - tky check never invoking nix
+--   - linkSalt invalidation when resolved bridge bytes change
+--   - TKY_RO_CACHE_DIR read-only seed cache hit
+
+fn pseRun : String -> Array String -> (Int, String, String) with { Proc }
+fn pseRun prog args =
+  (@proc.capture prog args) |> catch | IoError { message = m } -> (1, "", m)
+
+fn pseCheck : String -> Array String -> String -> String ! [IoError] with { Proc }
+fn pseCheck prog args label =
+  let (rc, out, err) = pseRun prog args
+  if rc != 0 then
+    raise (IoError { message = label ++ " failed (exit " ++ @int.toString rc ++ ")\nstdout:\n" ++ out ++ "\nstderr:\n" ++ err })
+  else out
+
+fn pseFindTkyBin : Unit -> String with { Fs, Env }
+fn pseFindTkyBin () =
+  let envBin = @str.trim (@env.getOr "TKY_BIN" "")
+  if @str.len envBin > 0 && @fs.exists envBin then envBin
+  else if @fs.exists "_build/bin/tky" then "_build/bin/tky"
+  else if @fs.exists "../../_build/bin/tky" then "../../_build/bin/tky"
+  else "tky"
+
+fn pseWriteTrapNix : String -> Unit ! [IoError] with { Fs }
+fn pseWriteTrapNix trapDir =
+  let _ = @fs.mkdirAll trapDir
+  let script = "#!/bin/sh\necho \"$@\" >> \"" ++ trapDir ++ "/nix-called.log\"\nexit 99\n"
+  let p = trapDir ++ "/nix"
+  let _ = @fs.writeFile p script
+  @fs.chmod p 493
+
+fn pseWithTmp : String -> (String -> Bool ! [IoError] with { Io, Fs, Env, Proc, Mut }) -> Unit with { Io, Fs, Env, Proc, Mut, Test }
+fn pseWithTmp prefix body =
+  let ok =
+    (
+      let tmp = @fs.mkdtemp ("/tmp/" ++ prefix ++ "-XXXXXX")
+      let res =
+        (body tmp)
+          |> catch
+            | IoError { message } ->
+              let _ = @io.eprintln ("FAIL: " ++ message)
+              false
+      let _ = (@fs.removeAll tmp) |> catch | IoError { message = _ } -> ()
+      res
+    ) |> catch
+      | IoError { message } ->
+        let _ = @io.eprintln ("FAIL: " ++ message)
+        false
+  @test.assertTrue ok
+
+test "pkg sync unifies multi-module git repo into single lock entry and builds app" =
+  pseWithTmp "tky-pkgsync" (\tmp ->
+    let tkyBin = pseFindTkyBin ()
+    let srcRepo = tmp ++ "/src-repo"
+    let bareRepo = tmp ++ "/repo.git"
+    let appDir = tmp ++ "/app"
+    let cacheDir = tmp ++ "/cache"
+    let _ = @fs.mkdirAll (srcRepo ++ "/packages/a")
+    let _ = @fs.mkdirAll (srcRepo ++ "/packages/b")
+    let _ = @fs.mkdirAll appDir
+    let _ = @fs.mkdirAll cacheDir
+    let _ = @fs.writeFile (srcRepo ++ "/packages/a/tky.pkg") "is_main false\n"
+    let _ = @fs.writeFile (srcRepo ++ "/packages/a/a.tky") "pub fn valA () = 17\n"
+    let _ = @fs.writeFile (srcRepo ++ "/packages/b/tky.pkg") "is_main false\n"
+    let _ = @fs.writeFile (srcRepo ++ "/packages/b/b.tky") "pub fn valB () = 25\n"
+    let _ = pseCheck "git" ["-C", srcRepo, "init", "-q"] "git init"
+    let _ = pseCheck "git" ["-C", srcRepo, "config", "user.email", "test@tky.local"] "git email"
+    let _ = pseCheck "git" ["-C", srcRepo, "config", "user.name", "tky"] "git name"
+    let _ = pseCheck "git" ["-C", srcRepo, "add", "."] "git add"
+    let _ = pseCheck "git" ["-C", srcRepo, "commit", "-q", "-m", "init"] "git commit"
+    let rev = @str.trim (pseCheck "git" ["-C", srcRepo, "rev-parse", "HEAD"] "git rev-parse")
+    let _ = pseCheck "git" ["clone", "-q", "--bare", srcRepo, bareRepo] "git clone bare"
+    let mod1 =
+      "module \"demo/app\"\nversion \"0.1.0\"\nrequire {\n" ++
+      "  \"ext/a\" { git = \"file://" ++ bareRepo ++ "\", rev = \"" ++ rev ++ "\", subdir = \"packages/a\" }\n" ++
+      "  \"ext/b\" { git = \"file://" ++ bareRepo ++ "\", rev = \"" ++ rev ++ "\", subdir = \"packages/b\" }\n" ++
+      "}\n"
+    let _ = @fs.writeFile (appDir ++ "/tky.mod") mod1
+    let _ = @fs.writeFile (appDir ++ "/tky.pkg") "is_main true\nimport {\n  \"ext/a\"\n  \"ext/b\"\n}\n"
+    let _ = @fs.writeFile (appDir ++ "/main.tky") "pub fn main () = @io.println (@int.toString (@a.valA () + @b.valB ()))\n"
+    let _ = pseCheck "env" ["TKY_CACHE_DIR=" ++ cacheDir, tkyBin, "pkg", "sync", "--lock-only", appDir] "tky pkg sync --lock-only"
+    let lockText = @fs.readFile (appDir ++ "/tky.lock")
+    match @pkg.parseLockfileJson lockText with
+      | Err msg -> raise (IoError { message = "invalid tky.lock: " ++ msg })
+      | Ok lf ->
+        let repoKeys = @map.keys lf.repos
+        let _ = if @array.len repoKeys != 1 then raise (IoError { message = "expected 1 unified repo entry, got " ++ @int.toString (@array.len repoKeys) }) else ()
+        let firstKey = @array.getOr repoKeys 0 ""
+        let lr = @map.getOr lf.repos firstKey (@pkg.LockRepo { git = "", rev = "", hash = "" })
+        let _ = if not (@str.startsWith lr.hash "sha256-") then raise (IoError { message = "expected sha256 SRI hash, got " ++ lr.hash }) else ()
+        let cleanCopy = tmp ++ "/clean-repo"
+        let _ = pseCheck "cp" ["-R", srcRepo, cleanCopy] "cp clean-repo"
+        let _ = (@fs.removeAll (cleanCopy ++ "/.git")) |> catch | IoError { message = _ } -> ()
+        let (nixRc, nixOut, _) = pseRun "nix" ["hash", "path", cleanCopy]
+        let _ =
+          if nixRc == 0 then
+            let expected = @str.trim nixOut
+            if lr.hash != expected then
+              raise (IoError { message = "NAR hash mismatch: tky=" ++ lr.hash ++ " nix=" ++ expected })
+            else ()
+          else ()
+        let _ = pseCheck "env" ["TKY_CACHE_DIR=" ++ cacheDir, tkyBin, "pkg", "sync", "--check", "--offline", appDir] "tky pkg sync --check"
+        let outBin = tmp ++ "/app-bin"
+        let _ = pseCheck "env" ["TKY_CACHE_DIR=" ++ cacheDir, "TKY_NO_AUTO_NIX=1", tkyBin, "build", "--locked", appDir, "-o", outBin] "tky build multi-module"
+        let runOut = @str.trim (pseCheck outBin [] "run app-bin")
+        let _ = if runOut != "42" then raise (IoError { message = "expected 42, got " ++ runOut }) else ()
+        let mod2 =
+          "module \"demo/app\"\nversion \"0.1.0\"\nrequire {\n" ++
+          "  \"ext/a\" { git = \"file://" ++ bareRepo ++ "\", rev = \"" ++ rev ++ "\", subdir = \"packages/a\" }\n" ++
+          "}\n"
+        let _ = @fs.writeFile (appDir ++ "/tky.mod") mod2
+        let _ = @fs.writeFile (appDir ++ "/tky.pkg") "is_main true\nimport {\n  \"ext/a\"\n}\n"
+        let _ = @fs.writeFile (appDir ++ "/main.tky") "pub fn main () = @io.println (@int.toString (@a.valA ()))\n"
+        let (driftRc, _, _) = pseRun "env" ["TKY_CACHE_DIR=" ++ cacheDir, tkyBin, "pkg", "sync", "--check", "--offline", appDir]
+        let _ = if driftRc == 0 then raise (IoError { message = "expected --check to fail on stale lock" }) else ()
+        let _ = pseCheck "env" ["TKY_CACHE_DIR=" ++ cacheDir, tkyBin, "pkg", "sync", "--lock-only", "--offline", appDir] "tky pkg sync prune"
+        let pruned = @fs.readFile (appDir ++ "/tky.lock")
+        if @str.contains pruned "\"ext/b\"" then raise (IoError { message = "stale module ext/b was not pruned" }) else true)
+
+test "supported_targets wasm-cm prunes native bridges and resolver never runs nix on check or cache hit" =
+  pseWithTmp "tky-resolver" (\tmp ->
+    let tkyBin = pseFindTkyBin ()
+    let trapDir = tmp ++ "/trap"
+    let _ = pseWriteTrapNix trapDir
+    let sentinel = trapDir ++ "/nix-called.log"
+    let pathWithTrap = trapDir ++ ":" ++ @env.getOr "PATH" ""
+    let cacheDir = tmp ++ "/cache"
+    let appDir = tmp ++ "/wasm-app"
+    let _ = @fs.mkdirAll cacheDir
+    let _ = @fs.mkdirAll appDir
+    let _ = @fs.writeFile (appDir ++ "/tky.mod") "module \"demo/wasm\"\nversion \"0.1.0\"\n"
+    let _ = @fs.writeFile (appDir ++ "/tky.pkg") "is_main true\nsupported_targets [\"wasm-cm\"]\nimport {\n  \"std/compress\"\n}\n"
+    let _ = @fs.writeFile (appDir ++ "/main.tky") "pub fn main () = ()\n"
+    let _ = pseCheck "env" ["PATH=" ++ pathWithTrap, "TKY_CACHE_DIR=" ++ cacheDir, tkyBin, "pkg", "sync", "--lock-only", appDir] "wasm sync"
+    let lockText = @fs.readFile (appDir ++ "/tky.lock")
+    let _ = if @str.contains lockText "libtky_compress_bridge.a" then raise (IoError { message = "native bridge leaked into wasm-cm tky.lock" }) else ()
+    let _ = if @fs.exists sentinel then raise (IoError { message = "nix was invoked during --lock-only" }) else ()
+    let natDir = tmp ++ "/nat-app"
+    let _ = @fs.mkdirAll natDir
+    let _ = @fs.writeFile (natDir ++ "/tky.mod") "module \"demo/nat\"\nversion \"0.1.0\"\n"
+    let _ = @fs.writeFile (natDir ++ "/tky.pkg") "is_main true\ntarget native {\n  bridge \"fake_br\" {\n    lib = \"libfake_br.a\"\n    nix = \".#bridges.fake\"\n  }\n}\n"
+    let _ = @fs.writeFile (natDir ++ "/main.tky") "pub fn main () = @io.println \"ok\"\n"
+    let _ = pseCheck "env" ["PATH=" ++ pathWithTrap, "TKY_CACHE_DIR=" ++ cacheDir, "TKY_ARTIFACT_MAP=", tkyBin, "check", natDir] "tky check uncached bridge"
+    let _ = if @fs.exists sentinel then raise (IoError { message = "tky check invoked nix!" }) else ()
+    let (failRc, _, failErr) = pseRun "env" ["PATH=" ++ pathWithTrap, "TKY_CACHE_DIR=" ++ cacheDir, "TKY_ARTIFACT_MAP=", "TKY_NO_AUTO_NIX=1", tkyBin, "build", natDir, "-o", tmp ++ "/nat-out"]
+    let _ = if failRc == 0 then raise (IoError { message = "expected build to fail with missing bridge" }) else ()
+    let _ = if not (@str.contains failErr "libfake_br.a") then raise (IoError { message = "expected missing bridge name in error: " ++ failErr }) else ()
+    let _ = if @fs.exists sentinel then raise (IoError { message = "nix invoked with TKY_NO_AUTO_NIX=1" }) else ()
+    let cSrc = tmp ++ "/fake.c"
+    let fakeObj = tmp ++ "/fake.o"
+    let fakeLib = tmp ++ "/libfake_br.a"
+    let _ = @fs.writeFile cSrc "int tky_fake_sym(void) { return 7; }\n"
+    let cc = @str.trim (@env.getOr "CC" "")
+    let _ = if @str.len cc > 0 then pseCheck cc ["-c", cSrc, "-o", fakeObj] "cc fake.c" else pseCheck "cc" ["-c", cSrc, "-o", fakeObj] "cc fake.c"
+    let _ = pseCheck "llvm-ar" ["rcs", fakeLib, fakeObj] "llvm-ar fake"
+    let artMap = tmp ++ "/map.json"
+    let _ = @fs.writeFile artMap ("{\"demo/nat#fake_br\":\"" ++ fakeLib ++ "\"}")
+    let _ = pseCheck "env" ["PATH=" ++ pathWithTrap, "TKY_CACHE_DIR=" ++ cacheDir, "TKY_ARTIFACT_MAP=" ++ artMap, "TKY_NO_AUTO_NIX=1", tkyBin, "build", "--locked", natDir, "-o", tmp ++ "/nat-out1"] "build with TKY_ARTIFACT_MAP"
+    let _ = if @fs.exists sentinel then raise (IoError { message = "nix invoked on TKY_ARTIFACT_MAP hit" }) else ()
+    let osName = @str.trim (pseCheck "uname" ["-s"] "uname -s")
+    let archName = @str.trim (pseCheck "uname" ["-m"] "uname -m")
+    let hostTriple = @cache.hostTripleFromUname osName archName false
+    let fakeReq = ArtifactRequest { key = "demo/nat#fake_br", kind = "native_lib", file = "libfake_br.a", nixAttr = ".#bridges.fake", pkgIsStd = false, pkgDir = natDir }
+    let cacheLink = cacheDir ++ "/bridges/" ++ artifactCacheKey None (defaultArtifactResolveOpts natDir hostTriple) fakeReq
+    let _ = @fs.mkdirAll (cacheDir ++ "/bridges")
+    let fakeOutDir = tmp ++ "/fake-store/lib"
+    let _ = @fs.mkdirAll fakeOutDir
+    let _ = pseCheck "cp" [fakeLib, fakeOutDir ++ "/libfake_br.a"] "cp fakeLib"
+    let _ = pseCheck "ln" ["-sfn", tmp ++ "/fake-store", cacheLink] "ln symlink cache"
+    let _ = pseCheck "env" ["PATH=" ++ pathWithTrap, "TKY_CACHE_DIR=" ++ cacheDir, "TKY_ARTIFACT_MAP=", "TKY_NO_AUTO_NIX=1", tkyBin, "build", "--locked", natDir, "-o", tmp ++ "/nat-out2"] "build with symlink cache"
+    if @fs.exists sentinel then raise (IoError { message = "nix invoked on symlink cache hit" }) else true)
+
+test "linkSalt invalidates fullHit when resolved bridge archive bytes change" =
+  pseWithTmp "tky-linksalt" (\tmp ->
+    let tkyBin = pseFindTkyBin ()
+    let cacheDir = tmp ++ "/cache"
+    let appDir = tmp ++ "/app"
+    let _ = @fs.mkdirAll cacheDir
+    let _ = @fs.mkdirAll appDir
+    let _ = @fs.writeFile (appDir ++ "/tky.mod") "module \"demo/salt\"\nversion \"0.1.0\"\n"
+    let _ = @fs.writeFile (appDir ++ "/tky.pkg") "is_main true\ntarget native {\n  bridge \"fake_salt\" {\n    lib = \"libfake_salt.a\"\n    nix = \".#bridges.salt\"\n  }\n}\n"
+    let _ = @fs.writeFile (appDir ++ "/main.tky") "foreign c \"tky_salt_val\" fn saltVal : Unit -> Int with { Ffi }\npub fn main () = @io.println (@int.toString (saltVal ()))\n"
+    let cSrc = tmp ++ "/salt.c"
+    let obj = tmp ++ "/salt.o"
+    let lib = tmp ++ "/libfake_salt.a"
+    let cc = @str.trim (@env.getOr "CC" "")
+    let artMap = tmp ++ "/map.json"
+    let _ = @fs.writeFile artMap ("{\"demo/salt#fake_salt\":\"" ++ lib ++ "\"}")
+    let _ = @fs.writeFile cSrc "long long tky_salt_val(void) { return 11; }\n"
+    let _ = if @str.len cc > 0 then pseCheck cc ["-c", cSrc, "-o", obj] "cc v1" else pseCheck "cc" ["-c", cSrc, "-o", obj] "cc v1"
+    let _ = pseCheck "llvm-ar" ["rcs", lib, obj] "ar v1"
+    let outBin = tmp ++ "/salt-bin"
+    let _ = pseCheck "env" ["TKY_CACHE_DIR=" ++ cacheDir, "TKY_ARTIFACT_MAP=" ++ artMap, "TKY_NO_AUTO_NIX=1", tkyBin, "build", "--locked", appDir, "-o", outBin] "build v1"
+    let r1 = @str.trim (pseCheck outBin [] "run v1")
+    let _ = if r1 != "11" then raise (IoError { message = "expected 11, got " ++ r1 }) else ()
+    let _ = @fs.writeFile cSrc "long long tky_salt_val(void) { return 99; }\n"
+    let _ = if @str.len cc > 0 then pseCheck cc ["-c", cSrc, "-o", obj] "cc v2" else pseCheck "cc" ["-c", cSrc, "-o", obj] "cc v2"
+    let _ = (@fs.removeAll lib) |> catch | IoError { message = _ } -> ()
+    let _ = pseCheck "llvm-ar" ["rcs", lib, obj] "ar v2"
+    let _ = pseCheck "env" ["TKY_CACHE_DIR=" ++ cacheDir, "TKY_ARTIFACT_MAP=" ++ artMap, "TKY_NO_AUTO_NIX=1", tkyBin, "build", "--locked", appDir, "-o", outBin] "build v2"
+    let r2 = @str.trim (pseCheck outBin [] "run v2")
+    if r2 != "99" then raise (IoError { message = "linkSalt failed to relink: expected 99, got " ++ r2 }) else true)
+
+test "TKY_RO_CACHE_DIR serves cached artifacts without writing to read-only seed cache" =
+  pseWithTmp "tky-rocache" (\tmp ->
+    let roCache = tmp ++ "/ro-cache"
+    let rwCache = tmp ++ "/rw-cache"
+    let appDir = tmp ++ "/ro-app"
+    let tkyBin = pseFindTkyBin ()
+    let _ = @fs.mkdirAll roCache
+    let _ = @fs.mkdirAll rwCache
+    let _ = @fs.mkdirAll appDir
+    let _ = @fs.writeFile (appDir ++ "/tky.mod") "module \"demo/ro\"\nversion \"0.1.0\"\n"
+    let _ = @fs.writeFile (appDir ++ "/tky.pkg") "is_main true\n"
+    let _ = @fs.writeFile (appDir ++ "/main.tky") "pub fn main () = @io.println \"ro-ok\"\n"
+    let _ = pseCheck "env" ["TKY_CACHE_DIR=" ++ roCache, tkyBin, "build", appDir, "-o", tmp ++ "/b1"] "seed ro cache"
+    let _ = pseCheck "chmod" ["-R", "a-w", roCache] "chmod ro cache"
+    let res =
+      (
+        let _ = pseCheck "env" ["TKY_CACHE_DIR=" ++ rwCache, "TKY_RO_CACHE_DIR=" ++ roCache, tkyBin, "build", appDir, "-o", tmp ++ "/b2"] "build with TKY_RO_CACHE_DIR"
+        let out = @str.trim (pseCheck (tmp ++ "/b2") [] "run b2")
+        if out != "ro-ok" then raise (IoError { message = "unexpected output: " ++ out }) else true
+      ) |> catch
+        | IoError { message } ->
+          let _ = pseRun "chmod" ["-R", "u+w", roCache]
+          raise (IoError { message = message })
+    let _ = pseRun "chmod" ["-R", "u+w", roCache]
+    res)

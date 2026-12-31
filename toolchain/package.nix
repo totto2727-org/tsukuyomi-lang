@@ -12,9 +12,17 @@
   ael ? callPackage ../nix/packages/ael.nix { },
   wasm-tools,
   wac-cli,
+  runCommand,
   hermeticLlvm ? callPackage ../nix/packages/hermetic-llvm-noclang.nix { },
   wasiCommandAdapter ? callPackage ../nix/packages/wasi-preview1-adapter.nix { },
-  wasmComponents ? callPackage ../nix/wasm-components.nix { },
+  coreBridges ? callPackage ../nix/bridges.nix { inherit hermeticLlvm; },
+  stdBridges ? callPackage ./std/bridges.nix {
+    inherit hermeticLlvm;
+    tkyRuntimeHeaders = ./crates/tky-runtime/csrc;
+  },
+  wasmComponents ? callPackage ./std/wasm-components.nix { },
+  stdFlakeRef ? "github:totto2727-org/tsukuyomi-lang?dir=toolchain/std",
+  coreFlakeRef ? "github:totto2727-org/tsukuyomi-lang",
   zstd,
   seedWasm ? fetchurl {
     name = "tky-command.wasm.zst";
@@ -102,10 +110,33 @@ let
         || base == ".git"
         || base == ".ael"
         || base == "states"
+        || path == toString ./std/bridges
+        || lib.hasPrefix ((toString ./std/bridges) + "/") path
+        || path == toString ./std/wasm-components
+        || lib.hasPrefix ((toString ./std/wasm-components) + "/") path
+        || path == toString ./std/flake.nix
+        || path == toString ./std/flake.lock
+        || path == toString ./std/bridges.nix
+        || path == toString ./std/wasm-components.nix
       );
   };
 
-  bridgeBundle = callPackage ../nix/bridges.nix { inherit hermeticLlvm; };
+  coreRuntimeBundle = coreBridges.coreRuntimeBundle;
+  compilerBuildBridges = runCommand "tsukuyomi-compiler-build-bridges" { } ''
+    mkdir -p "$out/lib" "$out/include"
+    ${lib.concatMapStringsSep "\n" (p: ''
+      if [ -d "${p}/lib" ]; then cp -RL "${p}/lib/." "$out/lib/"; fi
+      if [ -d "${p}/include" ]; then cp -RL "${p}/include/." "$out/include/"; fi
+    '') [
+      coreRuntimeBundle
+      coreBridges.wasmtime
+      coreBridges.preview
+      stdBridges.crypto
+      stdBridges.compress
+      stdBridges.sqlite
+      stdBridges.hot_reload
+    ]}
+  '';
   isDarwin = stdenv.hostPlatform.isDarwin;
   isLinux = stdenv.hostPlatform.isLinux;
   darwinArch = if stdenv.hostPlatform.isAarch64 then "arm64" else "x86_64";
@@ -137,9 +168,8 @@ let
     export HOME="$TMPDIR" TKY_CACHE_DIR="$TMPDIR/tky-cache"
     unset CC CXX TKY_WASM_OPT || true
     export TKY_STD_DIR="$PWD/std"
-    export TKY_NATIVE_LIB_DIR="${bridgeBundle}/lib"
-    export TKY_IBEX_BRIDGE_DIR="${bridgeBundle}"
-    export TKY_RT_INCLUDE_DIR="${bridgeBundle}/include"
+    export TKY_NATIVE_LIB_DIR="${compilerBuildBridges}/lib"
+    export TKY_RT_INCLUDE_DIR="${compilerBuildBridges}/include"
     export TKY_RT_LIB_PATH="$TKY_NATIVE_LIB_DIR/libtky_rt.bc"
     export TKY_LLVM_RT_BC="$TKY_NATIVE_LIB_DIR/libtky_rt.bc"
     export TKY_LLVM_WASM_RT_BC="$TKY_NATIVE_LIB_DIR/libtky_rt_wasm32.bc"
@@ -286,13 +316,14 @@ let
       ${buildEnv}
       mkdir -p "$stage_dir/bin"
 
-      "${stageA}/bin/tky" build --no-cache "$PWD/cmd/tky" -o "$stage_dir/bin/tky-boot"
-      "$stage_dir/bin/tky-boot" build --no-cache --release "$PWD/cmd/tky" -o "$stage_dir/bin/tky.tmp"
+      TKY_CACHE_DIR="$TMPDIR/tky-cache-stageA" "${stageA}/bin/tky" build --no-cache "$PWD/cmd/tky" -o "$stage_dir/bin/tky-boot"
+      export TKY_CACHE_DIR="$TMPDIR/tky-cache-release"
+      "$stage_dir/bin/tky-boot" build --release "$PWD/cmd/tky" -o "$stage_dir/bin/tky.tmp"
       rm "$stage_dir/bin/tky-boot"
       mv "$stage_dir/bin/tky.tmp" "$stage_dir/bin/tky"
 
-      "$stage_dir/bin/tky" build --no-cache --release "$PWD/cmd/tkyx" -o "$stage_dir/bin/tkyx"
-      "$stage_dir/bin/tky" build --no-cache --release "$PWD/cmd/fsl_testgen_target_tky" -o "$stage_dir/bin/fsl-testgen-target-tky"
+      "$stage_dir/bin/tky" build --release "$PWD/cmd/tkyx" -o "$stage_dir/bin/tkyx"
+      "$stage_dir/bin/tky" build --release "$PWD/cmd/fsl_testgen_target_tky" -o "$stage_dir/bin/fsl-testgen-target-tky"
 
       runHook postBuild
     '';
@@ -363,7 +394,9 @@ stdenv.mkDerivation {
     mkdir -p "$stage_dir/bin" "$stage_dir/wasm"
 
     cp ${nativeTools}/bin/* "$stage_dir/bin/"
-    "$stage_dir/bin/tky" build --no-cache --release --target wasm-cm "$PWD/cmd/tky_wasm" -o "$stage_dir/wasm/tky.wasm"
+    TKY_WASM_COMPONENT_DIR="${wasmComponents.compress}" \
+    TKY_WASM_COMPONENT_MANIFEST="${wasmComponents.compress}/manifest.sha256" \
+      "$stage_dir/bin/tky" build --no-cache --release --target wasm-cm "$PWD/cmd/tky_wasm" -o "$stage_dir/wasm/tky.wasm"
     TKY_VERIFY_WASM_PATH="$stage_dir/wasm/tky.wasm" \
     TKY_VERIFY_WASM_PROJECT="${lib.cleanSource ../examples/wasm_cm_demo/core_sync_app}" \
       "$stage_dir/bin/tky" --target-dir "$stage_dir/verify-wasm-build" test --no-sync --e2e "$PWD/tests/wasm_command_verify"
@@ -398,20 +431,19 @@ stdenv.mkDerivation {
         --set-default TKY_WASMTIME "${wasmtime}/bin/wasmtime" \
         --set-default TKY_WASM_TOOLS "${wasm-tools}/bin/wasm-tools" \
         --set-default TKY_WAC "${wac-cli}/bin/wac" \
-        --set-default TKY_WASM_COMPONENT_DIR "${wasmComponents}" \
-        --set-default TKY_WASM_COMPONENT_MANIFEST "${wasmComponents}/manifest.sha256" \
         --set-default TKY_WASI_COMMAND_ADAPTER "${wasiCommandAdapter}" \
         --set-default TKY_LLVM_BIN_DIR "${hermeticLlvm}/bin" \
         --set-default TKY_LLVM_SANITIZER_RT_DIR "${hermeticLlvm.sanitizerRtDir}" \
         --set-default TKY_FSLC "${fsl}/bin/fslc" \
         --prefix PATH : "$out/bin:${toolPath}" \
         --set-default TKY_STD_DIR "$share/std" \
-        --set-default TKY_IBEX_BRIDGE_DIR "${bridgeBundle}" \
-        --set-default TKY_RT_INCLUDE_DIR "${bridgeBundle}/include" \
-        --set-default TKY_RT_LIB_PATH "${bridgeBundle}/lib/libtky_rt.bc" \
-        --set-default TKY_LLVM_RT_BC "${bridgeBundle}/lib/libtky_rt.bc" \
-        --set-default TKY_LLVM_WASM_RT_BC "${bridgeBundle}/lib/libtky_rt_wasm32.bc" \
-        --set-default TKY_NATIVE_LIB_DIR "${bridgeBundle}/lib" \
+        --set-default TKY_STD_FLAKE_REF "${stdFlakeRef}" \
+        --set-default TKY_CORE_FLAKE_REF "${coreFlakeRef}" \
+        --set-default TKY_RT_INCLUDE_DIR "${coreRuntimeBundle}/include" \
+        --set-default TKY_RT_LIB_PATH "${coreRuntimeBundle}/lib/libtky_rt.bc" \
+        --set-default TKY_LLVM_RT_BC "${coreRuntimeBundle}/lib/libtky_rt.bc" \
+        --set-default TKY_LLVM_WASM_RT_BC "${coreRuntimeBundle}/lib/libtky_rt_wasm32.bc" \
+        --set-default TKY_NATIVE_LIB_DIR "${coreRuntimeBundle}/lib" \
         ${lib.optionalString isDarwin ''--set-default TKY_APPLE_SDK "${hermeticLlvm.appleSdk}" --set-default TKY_MACOS_MIN_VER "${darwinMinVer}" --suffix NIX_LDFLAGS " " "-L${lib.getLib libiconv}/lib"''} \
         ${lib.optionalString isLinux ''--set-default TKY_LINUX_GLIBC_LIB_DIR "${hermeticLlvm.glibcLibDir}" --set-default TKY_LINUX_CRT_DIR "${hermeticLlvm.gccCrtDir}" --set-default TKY_LINUX_GCC_LIB_DIR "${hermeticLlvm.gccLibDir}" --set-default TKY_LINUX_DYNAMIC_LINKER "${hermeticLlvm.dynamicLinker}"''} \
         --set-default TKY_REPO_ROOT "$share"
@@ -422,7 +454,9 @@ stdenv.mkDerivation {
 
   passthru = {
     inherit
-      bridgeBundle
+      compilerBuildBridges
+      coreBridges
+      coreRuntimeBundle
       fixedPointCheck
       hermeticLlvm
       nativeTools
@@ -430,11 +464,12 @@ stdenv.mkDerivation {
       seedWasm
       seedWasmFile
       stageA
+      stdBridges
       wasiCommandAdapter
       wasmComponents
       ;
     rawWasmSha256 = expectedRawWasmSha256;
-    bridges = bridgeBundle.passthru;
+    bridges = coreBridges;
   };
   meta = {
     description = "Self-hosted functional language with typed effects, Perceus RC, formal proving, and M:N parallel fibers";
