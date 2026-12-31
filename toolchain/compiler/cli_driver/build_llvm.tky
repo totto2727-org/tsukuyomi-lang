@@ -231,7 +231,7 @@ fn llvmObjectSalt normTriple release noLto irFmt optLevel rtBc =
     else "dev-thinlto-" ++ optLevel
   let darwin = if @cache.isDarwinTriple normTriple then "-mno-outline" else ""
   let modeTag = if @llvm_inproc.isExternalForced () then "|ext" else "|inproc"
-  @cache.hashString ("llvm-v11-mono-s3-w1-sfunify1-o2bac6|" ++ normTriple ++ "|" ++ mode ++ darwin ++ "|" ++ irFmt ++ "|llvm-noclang" ++ modeTag ++ "|" ++ rtBc)
+  @cache.hashString ("llvm-v12-mono-s3-w1-sfunify1-o2bac6|" ++ normTriple ++ "|" ++ mode ++ darwin ++ "|" ++ irFmt ++ "|llvm-noclang" ++ modeTag ++ "|" ++ rtBc)
 
 fn llvmObjectSaltWithPolicy : String -> Bool -> Bool -> String -> String -> String -> LlvmPipelinePolicy -> String with { @cache.CacheOs, Env }
 fn llvmObjectSaltWithPolicy normTriple release noLto irFmt optLevel rtBc llvmPolicy =
@@ -381,106 +381,129 @@ fn writeLlvmAosSharedObjsLoop objDir normTriple salt isWasm release optSize keys
         else @mutableArray.push triplesOut (@llvm_inproc.InprocUnit { name = "aos_" ++ sym ++ ".ll", irText = aosIr, tmpOut = @cache.uniqueTmpPath aObj, finalOut = aObj })
     writeLlvmAosSharedObjsLoop objDir normTriple salt isWasm release optSize keys (i + 1) n objects triplesOut bytesRef
 
-fn emitUnitIrWorkerLoop :
-  Int -> Int -> Int ->
-  Array (MissedNativeUnit, Bool, Map String @mir_parity.MirFnAbi, Map String @mir_parity.MirClosureAbi, Array String) ->
-  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
-  MutableMap String @mir_facts.MirFnEscapeMeta -> @mir_coro.CoroProgramPlan ->
-  Array @mir.MirWasmForeignDecl -> @codegen_llvm_rt.LlvmEmitOpts -> Bool ->
-  MutableMap String Int -> MutableMap String Int -> String ->
-  MutableArray (Int, String, String, Array String) -> Unit with { Mut }
-fn emitUnitIrWorkerLoop idx step count expanded fastM aritiesM escM coroPlan wasmDecls opts closedWorld crossFastM crossSlowM salt out =
+fn workerCountCapped : Int -> Int with { Async }
+fn workerCountCapped count =
+  let jobs = @parallelism.jobs ()
+  let w0 = if jobs < count then jobs else count
+  if w0 > 16 then 16 else if w0 < 1 then 1 else w0
+
+fn probeChunksWorker :
+  Ref -> Array (MissedNativeUnit, Bool, Map String @mir_parity.MirFnAbi, Map String @mir_parity.MirClosureAbi, Array String) -> Int ->
+  Map String @mir.MirFnFastMeta -> Map String Int -> Map String @mir_facts.MirFnEscapeMeta ->
+  Map String Int -> Map String Int -> Map String Int -> Map String Int -> Map String Int ->
+  String -> String -> String -> String -> Bool -> Bool -> Bool -> String -> String -> String -> String -> String -> Bool ->
+  Array (Int, (Array String, Array String, Array String, Map String Int), String, Option @cli_driver_frontend.CgEmitCacheHit) with { Fs, Mut, Env }
+fn probeChunksWorker cursor expanded count fastSnap aritiesSnap escSnap canSuspFnsSnap canSuspClosSnap pureForSnap crossFastSnap crossSlowSnap salt objKind objDirName triple emitRelease optSize closedWorld wasmDeclsDig coroGlobalDig stdCacheDir roStdBase roCacheV1 noCache =
+  let fastM = @mutableMap.fromMap fastSnap
+  let aritiesM = @mutableMap.fromMap aritiesSnap
+  let escM = @mutableMap.fromMap escSnap
+  let crossFastM = @mutableMap.fromMap crossFastSnap
+  let crossSlowM = @mutableMap.fromMap crossSlowSnap
+  let canSuspFnsB = @mutableMap.new ()
+  let _ = markStrListTrueB (@map.keys canSuspFnsSnap) 0 canSuspFnsB
+  let analysis = @mir_coro.CoroAnalysis { canSuspendFns = @mutableMap.fromMap canSuspFnsSnap, canSuspendClosures = @mutableMap.fromMap canSuspClosSnap, pureForeignSyms = @mutableMap.fromMap pureForSnap }
+  let out = @mutableArray.new ()
+  let _ = probeChunksLoop cursor expanded count fastM aritiesM escM canSuspFnsB analysis crossFastM crossSlowM salt objKind objDirName triple emitRelease optSize closedWorld wasmDeclsDig coroGlobalDig stdCacheDir roStdBase roCacheV1 noCache out
+  @mutableArray.toArray out
+
+fn probeChunksLoop :
+  Ref -> Array (MissedNativeUnit, Bool, Map String @mir_parity.MirFnAbi, Map String @mir_parity.MirClosureAbi, Array String) -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String @mir_facts.MirFnEscapeMeta ->
+  MutableMap String Bool -> @mir_coro.CoroAnalysis -> MutableMap String Int -> MutableMap String Int ->
+  String -> String -> String -> String -> Bool -> Bool -> Bool -> String -> String -> String -> String -> String -> Bool ->
+  MutableArray (Int, (Array String, Array String, Array String, Map String Int), String, Option @cli_driver_frontend.CgEmitCacheHit) -> Unit with { Fs, Mut, Env }
+fn probeChunksLoop cursor expanded count fastM aritiesM escM exFnsB analysis crossFastM crossSlowM salt objKind objDirName triple emitRelease optSize closedWorld wasmDeclsDig coroGlobalDig stdCacheDir roStdBase roCacheV1 noCache out =
+  let idx = @ref.inc cursor - 1
   if idx < 0 || idx >= count || idx >= @array.len expanded then ()
   else
     let (u, isChunked, fnMap, closMap, privClos) = @array.at expanded idx
-    let linkScope = @codegen_llvm_rt.makeSplitLlvmLinkScopeL closedWorld crossFastM crossSlowM privClos
-    let (irCode, usedAos) = @codegen_llvm.generatePkgUnitLlvmWithAllForeignsAndAos u.fns u.closures u.foreignDecls wasmDecls u.ts u.swift u.kotlin u.entrySym fastM aritiesM (@mutableMap.fromMap fnMap) (@mutableMap.fromMap closMap) isChunked escM true coroPlan linkScope opts
-    let irHash = @cache.hashString (salt ++ irCode)
-    let _ = @mutableArray.push out (idx, irCode, irHash, usedAos)
-    emitUnitIrWorkerLoop (idx + step) step count expanded fastM aritiesM escM coroPlan wasmDecls opts closedWorld crossFastM crossSlowM salt out
+    let refs = @codegen_llvm_rt.analyzeLlvmUnitRefsL u.fns u.closures fastM exFnsB u.entrySym
+    let (rwMeta, hitOpt) =
+      if noCache then ("", None)
+      else
+        let key = @cli_driver_frontend.computeChunkEmitCacheKey salt objKind objDirName triple emitRelease optSize isChunked closedWorld true u.entrySym wasmDeclsDig coroGlobalDig u.pkgPath u.fns u.closures u.foreignDecls u.ts u.swift u.kotlin privClos fnMap closMap fastM aritiesM escM analysis crossFastM crossSlowM refs
+        let rwM = @cli_driver_util.joinPath3 u.pkgCacheBase "cgmeta" (u.safePath ++ objKind ++ key ++ ".cgmeta")
+        let roB = if u.pkgCacheBase == stdCacheDir then roStdBase else roCacheV1
+        let objDir = @cli_driver_util.joinPath u.pkgCacheBase objDirName
+        let h = (@cli_driver_frontend.loadChunkEmitMeta u.pkgCacheBase roB rwM objDir) |> catch | IoError { message = _ } -> None
+        (rwM, h)
+    let _ = @mutableArray.push out (idx, (refs.extFast, refs.extSlow, refs.extClos, @mutableMap.toMap refs.localSlowCalled), rwMeta, hitOpt)
+    probeChunksLoop cursor expanded count fastM aritiesM escM exFnsB analysis crossFastM crossSlowM salt objKind objDirName triple emitRelease optSize closedWorld wasmDeclsDig coroGlobalDig stdCacheDir roStdBase roCacheV1 noCache out
 
-fn flattenIrGroupItems :
-  Array (Int, String, String, Array String) -> Int -> MutableArray (String, String, Array String) -> Unit with { Mut }
-fn flattenIrGroupItems items i dst =
-  if i < 0 || i >= @array.len items then ()
-  else
-    let (idx, irCode, irHash, usedAos) = @array.at items i
-    let _ =
-      if idx >= 0 && idx < @mutableArray.len dst then
-        @mutableArray.setAt dst idx (irCode, irHash, usedAos)
-      else ()
-    flattenIrGroupItems items (i + 1) dst
-
-fn flattenIrGroups :
-  Array (Array (Int, String, String, Array String)) -> Int -> MutableArray (String, String, Array String) -> Unit with { Mut }
-fn flattenIrGroups groups i dst =
-  if i < 0 || i >= @array.len groups then ()
-  else
-    let _ = flattenIrGroupItems (@array.at groups i) 0 dst
-    flattenIrGroups groups (i + 1) dst
-
-fn makeEmptyIrSlots : Int -> MutableArray (String, String, Array String) -> Unit with { Mut }
-fn makeEmptyIrSlots rem out =
-  if rem <= 0 then ()
-  else
-    let _ = @mutableArray.push out ("", "", [])
-    makeEmptyIrSlots (rem - 1) out
-
-fn commitParallelUnitIrOrdered :
+fn emitMissedChunksWorker :
+  Ref -> Array Int ->
   Array (MissedNativeUnit, Bool, Map String @mir_parity.MirFnAbi, Map String @mir_parity.MirClosureAbi, Array String) ->
-  Array (String, String, Array String) -> Int -> Int -> String -> String ->
-  MutableArray String -> MutableArray @llvm_inproc.InprocUnit -> Ref ->
-  MutableMap String Int -> MutableArray String -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
-fn commitParallelUnitIrOrdered units results i n objKind objDirName objects triplesOut bytesRef aosSeen aosOrder =
-  if i < 0 || i >= n || i >= @array.len units || i >= @array.len results then ()
-  else
-    let (u, _, _, _, _) = @array.at units i
-    let (irCode, irHash, usedAos) = @array.at results i
-    let objDir = @cli_driver_util.joinPath u.pkgCacheBase objDirName
-    let _ = @fs.mkdirAll objDir
-    let _ = recordAosKeysLoop usedAos 0 aosSeen aosOrder
-    let _ = @ref.set bytesRef (@ref.get bytesRef + @str.len irCode)
-    let obj = @cli_driver_util.joinPath objDir (u.safePath ++ objKind ++ irHash ++ ".o")
-    let _ = @mutableArray.push objects obj
-    let _ =
-      if @fs.exists obj then ()
-      else @mutableArray.push triplesOut (@llvm_inproc.InprocUnit { name = u.safePath ++ ".ll", irText = irCode, tmpOut = @cache.uniqueTmpPath obj, finalOut = obj })
-    commitParallelUnitIrOrdered units results (i + 1) n objKind objDirName objects triplesOut bytesRef aosSeen aosOrder
-
-fn emitLlvmUnitSourcesParallelMaps :
-  Array (MissedNativeUnit, Bool, Map String @mir_parity.MirFnAbi, Map String @mir_parity.MirClosureAbi, Array String) -> Int ->
+  Array (Array String, Array String, Array String, Map String Int) ->
   Map String @mir.MirFnFastMeta -> Map String Int -> Map String @mir_facts.MirFnEscapeMeta ->
   Map String @mir_coro.CoroFn -> Map String @mir_coro.CoroFn ->
   Map String Int -> Map String Int -> Map String Int ->
   Array @mir.MirWasmForeignDecl -> @codegen_llvm_rt.LlvmEmitOpts -> Bool -> Map String Int -> Map String Int -> String ->
-  Array (String, String, Array String) with { Mut, Async }
-fn emitLlvmUnitSourcesParallelMaps expanded count fastSnap aritiesSnap escSnap coroFnsSnap coroClosSnap canSuspFnsSnap canSuspClosSnap pureForSnap wasmDecls opts closedWorld crossFastSnap crossSlowSnap salt =
-  let jobs = @parallelism.jobs ()
-  let w0 = if jobs < count then jobs else count
-  let workers = if w0 > 16 then 16 else w0
-  let work = \w ->
-    let fastM = @mutableMap.fromMap fastSnap
-    let aritiesM = @mutableMap.fromMap aritiesSnap
-    let escM = @mutableMap.fromMap escSnap
-    let crossFastM = @mutableMap.fromMap crossFastSnap
-    let crossSlowM = @mutableMap.fromMap crossSlowSnap
-    let localCoro = @mir_coro.CoroProgramPlan {
-      analysis = @mir_coro.CoroAnalysis {
-        canSuspendFns = @mutableMap.fromMap canSuspFnsSnap,
-        canSuspendClosures = @mutableMap.fromMap canSuspClosSnap,
-        pureForeignSyms = @mutableMap.fromMap pureForSnap
-      },
-      coroFns = @mutableMap.fromMap coroFnsSnap,
-      coroClosures = @mutableMap.fromMap coroClosSnap
-    }
-    let out = @mutableArray.new ()
-    let _ = emitUnitIrWorkerLoop w workers count expanded fastM aritiesM escM localCoro wasmDecls opts closedWorld crossFastM crossSlowM salt out
-    @mutableArray.toArray out
-  let groups = @array.parallelMapChunked 1 work (@parallelism.indices workers)
-  let slotBuf = @mutableArray.withCapacity count
-  let _ = makeEmptyIrSlots count slotBuf
-  let _ = flattenIrGroups groups 0 slotBuf
-  @mutableArray.toArray slotBuf
+  Array (Int, String, String, Array String) with { Mut }
+fn emitMissedChunksWorker cursor missIdxs expanded refsByIdx fastSnap aritiesSnap escSnap coroFnsSnap coroClosSnap canSuspFnsSnap canSuspClosSnap pureForSnap wasmDecls opts closedWorld crossFastSnap crossSlowSnap salt =
+  let fastM = @mutableMap.fromMap fastSnap
+  let aritiesM = @mutableMap.fromMap aritiesSnap
+  let escM = @mutableMap.fromMap escSnap
+  let crossFastM = @mutableMap.fromMap crossFastSnap
+  let crossSlowM = @mutableMap.fromMap crossSlowSnap
+  let exFnsB = @mutableMap.new ()
+  let _ = markStrListTrueB (@map.keys canSuspFnsSnap) 0 exFnsB
+  let _ = markStrListTrueB (@map.keys coroFnsSnap) 0 exFnsB
+  let coroPlan = @mir_coro.CoroProgramPlan {
+    analysis = @mir_coro.CoroAnalysis { canSuspendFns = @mutableMap.fromMap canSuspFnsSnap, canSuspendClosures = @mutableMap.fromMap canSuspClosSnap, pureForeignSyms = @mutableMap.fromMap pureForSnap },
+    coroFns = @mutableMap.fromMap coroFnsSnap, coroClosures = @mutableMap.fromMap coroClosSnap
+  }
+  let out = @mutableArray.new ()
+  let _ = emitMissedChunksLoop cursor missIdxs expanded refsByIdx fastM aritiesM escM coroPlan exFnsB wasmDecls opts closedWorld crossFastM crossSlowM salt out
+  @mutableArray.toArray out
+
+fn emitMissedChunksLoop :
+  Ref -> Array Int ->
+  Array (MissedNativeUnit, Bool, Map String @mir_parity.MirFnAbi, Map String @mir_parity.MirClosureAbi, Array String) ->
+  Array (Array String, Array String, Array String, Map String Int) ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String @mir_facts.MirFnEscapeMeta ->
+  @mir_coro.CoroProgramPlan -> MutableMap String Bool -> Array @mir.MirWasmForeignDecl -> @codegen_llvm_rt.LlvmEmitOpts -> Bool ->
+  MutableMap String Int -> MutableMap String Int -> String -> MutableArray (Int, String, String, Array String) -> Unit with { Mut }
+fn emitMissedChunksLoop cursor missIdxs expanded refsByIdx fastM aritiesM escM coroPlan exFnsB wasmDecls opts closedWorld crossFastM crossSlowM salt out =
+  let mi = @ref.inc cursor - 1
+  if mi < 0 || mi >= @array.len missIdxs then ()
+  else
+    let idx = @array.at missIdxs mi
+    let _ =
+      if idx >= 0 && idx < @array.len expanded && idx < @array.len refsByIdx then
+        let (u, isChunked, fnMap, closMap, privClos) = @array.at expanded idx
+        let (ef, es, ec, lsc) = @array.at refsByIdx idx
+        let refs = @codegen_llvm_rt.LlvmUnitRefSets { extFast = ef, extSlow = es, extClos = ec, localSlowCalled = @mutableMap.fromMap lsc }
+        let linkScope = @codegen_llvm_rt.makeSplitLlvmLinkScopeL closedWorld crossFastM crossSlowM privClos
+        let (irCode, usedAos) = @codegen_llvm.generatePkgUnitLlvmWithRefsAndAos u.fns u.closures u.foreignDecls wasmDecls u.ts u.swift u.kotlin u.entrySym fastM aritiesM (@mutableMap.fromMap fnMap) (@mutableMap.fromMap closMap) isChunked escM true coroPlan exFnsB refs linkScope opts
+        @mutableArray.push out (idx, irCode, @cache.hashString (salt ++ irCode), usedAos)
+      else ()
+    emitMissedChunksLoop cursor missIdxs expanded refsByIdx fastM aritiesM escM coroPlan exFnsB wasmDecls opts closedWorld crossFastM crossSlowM salt out
+
+fn buildLiveUnitsForCoro : Array MissedNativeUnit -> @mir.MirProgram -> Array @mir.PkgMirUnit with { Mut }
+fn buildLiveUnitsForCoro missedList raw =
+  let paths = @mutableArray.new ()
+  let fnLists = @mutableArray.new ()
+  let clLists = @mutableArray.new ()
+  let _ = @array.fold (\_ item ->
+    let u : MissedNativeUnit = item
+    let _ = @mutableArray.push paths u.pkgPath
+    let _ = @mutableArray.push fnLists u.fns
+    @mutableArray.push clLists u.closures) () missedList
+  @cli_driver_frontend.buildLivePkgUnitsForCoro (@mutableArray.toArray paths) (@mutableArray.toArray fnLists) (@mutableArray.toArray clLists) raw.swiftForeignDecls raw.kotlinForeignDecls raw.wasmForeignDecls
+
+fn crossInlineMissedUnitsPar :
+  Array MissedNativeUnit -> Map String @mir.MirFnFastMeta -> Map String Int -> Bool -> (Array MissedNativeUnit, Map String @mir.MirFnFastMeta) with { Mut, Async }
+fn crossInlineMissedUnitsPar missedList fastSnap exclSnap release =
+  let flat0 = @mutableArray.new ()
+  let _ = collectMissedFnsFlat missedList 0 flat0
+  let flatImm = @mutableArray.toArray flat0
+  let (fnsInlined, fastAfter) = @cli_driver_frontend.crossInlineUnitsParallel flatImm fastSnap exclSnap release
+  let fastWork = @mutableMap.fromMap fastAfter
+  let exclWork = @mutableMap.fromMap exclSnap
+  let (fnsFinal, _) = @mir_opt.elideLeafSafepointsCrossUnits fnsInlined fastWork exclWork
+  let out = @mutableArray.new ()
+  let _ = scatterMissedFns missedList 0 0 fnsFinal out
+  (@mutableArray.toArray out, @mutableMap.toMap fastWork)
 
 fn writeLlvmUnitSourcesWithExportsAndSanitizer :
   String -> Array MissedNativeUnit -> Int -> Int -> Array @mir.MirExport ->
@@ -801,7 +824,8 @@ pub fn buildLlvmSingle inputs graph dir buildDir outBinOverride globalV1 artOpts
     let tObj1 = @clock.nowMs ()
     let (primOut, secOut, outs) =
       if isWasm then
-        finalizeWasmTargetArtifacts dt llvmPolicy effChunk effGlobal checked mirProg buildDir outBin [objPath] artOpts forceEmitJs optLevel release effNoLto "" llvmDir
+        let ltoDir = if (not effNoLto) && @str.len globalV1 > 0 then @cli_driver_util.joinPath3 effGlobal (if release then "thinlto-llvm" else "thinlto-llvm-dev") effTriple else ""
+        finalizeWasmTargetArtifacts dt llvmPolicy effChunk effGlobal checked mirProg buildDir outBin [objPath] artOpts forceEmitJs optLevel release effNoLto ltoDir llvmDir
       else
         let hdrPath = @cli_driver_util.joinPath llvmDir (stem ++ "_abi.h")
         let staticLib = @cli_driver_util.joinPath llvmDir ("lib" ++ stem ++ ".a")
@@ -827,7 +851,8 @@ pub fn buildLlvmSingle inputs graph dir buildDir outBinOverride globalV1 artOpts
           else if @str.len mirProg.entryFn > 0 then
             let rtBc = @str.trim (@env.getOr "TKY_LLVM_RT_BC" "")
             let isSharedLib = hasSharedLibFlag linkLibs || @array.len mirProg.kotlinForeignDecls > 0
-            linkLlvmDirectNativeWithSanitizer dt llvmPolicy effChunk effGlobal effTriple [objPath] linkLibs rtLib rtBc outBin release effNoLto optLevel isSharedLib "" sanitize
+            let ltoDir = if (not effNoLto) && @str.len globalV1 > 0 then @cli_driver_util.joinPath3 effGlobal (if release then "thinlto-llvm" else "thinlto-llvm-dev") effTriple else ""
+            linkLlvmDirectNativeWithSanitizer dt llvmPolicy effChunk effGlobal effTriple [objPath] linkLibs rtLib rtBc outBin release effNoLto optLevel isSharedLib ltoDir sanitize
           else ()
         let outVec = @mutableArray.fromArray [if emitShared || @str.len mirProg.entryFn > 0 then outBin else irPath]
         let _ = if artOpts.emitHeader then @cli_driver_util.appendStrings [hdrPath, staticLib] 0 2 outVec else ()
@@ -968,46 +993,121 @@ pub fn tryBuildLlvmIncremental inputs enableAppKit modName rootDir pkgs byPathMa
           let helpersDir = if @str.len scratchDir > 0 then scratchDir else effGlobal
           let _ = writeLlvmHelpersObjWithSanitizer helpersDir effTriple salt isWasm (release || not sanOn) optSize sanitize linkObjs triples irBytesRef
           let escapeFns = @mir_opt.decodeUnitEscapeMetas unitList
-          let coroPlan = @mir_coro.lowerUnitsCoroPlan (withSynthesizedMainEntryUnits unitList) (Some checked)
-          let missedOpt = crossInlineMissedUnits unitList missedList accumFastFns coroPlan release
-          let _ =
-            if @array.len missedOpt >= 4 && @parallelism.jobs () > 1 then
-              let (exFns, exClos) = markCoroExcludedL coroPlan
-              let expandedBuf = @mutableArray.new ()
-              let _ = expandChunkedLlvmUnitsWithExports missedOpt 0 (@array.len missedOpt) raw.exports accumFastFns exFns exClos expandedBuf
-              let expanded = @mutableArray.toArray expandedBuf
-              let count = @array.len expanded
-              let closedWorld = release && not unitClosedWorld
-              let crossFast = @mutableMap.new ()
-              let crossSlow = @mutableMap.new ()
-              let _ = if closedWorld then collectAllCrossRefsLlvm expanded 0 count accumFastFns exFns crossFast crossSlow else ()
-              let emitRelease = release || not sanOn
-              let emitOpts = @codegen_llvm_rt.LlvmEmitOpts { release = emitRelease, optSize = optSize, sharedHelpers = true, triple = effTriple }
-              let aosSeen = @mutableMap.new ()
-              let aosOrder = @mutableArray.new ()
-              let objDirName = sanitizeObjDirName sanitize
-              let fastSnap = @mutableMap.toMap accumFastFns
-              let aritiesSnap = @mutableMap.toMap allArities
-              let escSnap = @mutableMap.toMap escapeFns
-              let coroFnsSnap = @mutableMap.toMap coroPlan.coroFns
-              let coroClosSnap = @mutableMap.toMap coroPlan.coroClosures
-              let canSuspFnsSnap = @mutableMap.toMap coroPlan.analysis.canSuspendFns
-              let canSuspClosSnap = @mutableMap.toMap coroPlan.analysis.canSuspendClosures
-              let pureForSnap = @mutableMap.toMap coroPlan.analysis.pureForeignSyms
-              let crossFastSnap = @mutableMap.toMap crossFast
-              let crossSlowSnap = @mutableMap.toMap crossSlow
-              let results =
-                emitLlvmUnitSourcesParallelMaps
-                  expanded count
-                  fastSnap aritiesSnap escSnap
-                  coroFnsSnap coroClosSnap
-                  canSuspFnsSnap canSuspClosSnap
-                  pureForSnap
-                  raw.wasmForeignDecls emitOpts closedWorld crossFastSnap crossSlowSnap salt
-              let _ = commitParallelUnitIrOrdered expanded results 0 count objKind objDirName linkObjs triples irBytesRef aosSeen aosOrder
-              writeLlvmAosSharedObjsWithSanitizer helpersDir effTriple salt (isWasm32LlvmTriple effTriple) emitRelease optSize sanitize (@mutableArray.toArray aosOrder) linkObjs triples irBytesRef
-            else
-              writeLlvmUnitSourcesWithExportsAndSanitizer helpersDir missedOpt 0 (@array.len missedOpt) raw.exports accumFastFns allArities escapeFns coroPlan raw.wasmForeignDecls effTriple salt objKind release optSize unitClosedWorld sanitize linkObjs triples irBytesRef
+          let livePkgUnits = withSynthesizedMainEntryUnits (buildLiveUnitsForCoro missedList raw)
+          let eagerCoro = noCache || incRes.packagesCached == 0
+          let coroPlan0 =
+            if eagerCoro then @mir_coro.lowerUnitsCoroPlan livePkgUnits (Some checked)
+            else @mir_coro.CoroProgramPlan { analysis = @mir_coro.analyzeUnitsCoro livePkgUnits (Some checked), coroFns = @mutableMap.new (), coroClosures = @mutableMap.new () }
+          let (missedOpt, accumFastFns) =
+            if release && @array.len missedList >= 4 && @parallelism.jobs () > 1 then
+              let exclMap = @mutableMap.toMap (buildCrossUnitExcludedSyms missedList coroPlan0)
+              let fastSnap0 = @mutableMap.toMap accumFastFns
+              let (mo, fa) = crossInlineMissedUnitsPar missedList fastSnap0 exclMap true
+              (mo, @mutableMap.fromMap fa)
+            else (crossInlineMissedUnits [] missedList accumFastFns coroPlan0 release, accumFastFns)
+          let (exFns, exClos) = markCoroExcludedL coroPlan0
+          let expandedBuf = @mutableArray.new ()
+          let _ = expandChunkedLlvmUnitsWithExports missedOpt 0 (@array.len missedOpt) raw.exports accumFastFns exFns exClos expandedBuf
+          let expanded = @mutableArray.toArray expandedBuf
+          let count = @array.len expanded
+          let closedWorld = release && not unitClosedWorld
+          let crossFast = @mutableMap.new ()
+          let crossSlow = @mutableMap.new ()
+          let _ = if closedWorld then collectAllCrossRefsLlvm expanded 0 count accumFastFns exFns crossFast crossSlow else ()
+          let emitRelease = release || not sanOn
+          let emitOpts = @codegen_llvm_rt.LlvmEmitOpts { release = emitRelease, optSize = optSize, sharedHelpers = true, triple = effTriple }
+          let aosSeen = @mutableMap.new ()
+          let aosOrder = @mutableArray.new ()
+          let objDirName = sanitizeObjDirName sanitize
+          let fastSnap = @mutableMap.toMap accumFastFns
+          let aritiesSnap = @mutableMap.toMap allArities
+          let escSnap = @mutableMap.toMap escapeFns
+          let canSuspFnsSnap = @mutableMap.toMap coroPlan0.analysis.canSuspendFns
+          let canSuspClosSnap = @mutableMap.toMap coroPlan0.analysis.canSuspendClosures
+          let pureForSnap = @mutableMap.toMap coroPlan0.analysis.pureForeignSyms
+          let crossFastSnap = @mutableMap.toMap crossFast
+          let crossSlowSnap = @mutableMap.toMap crossSlow
+          let wasmDeclsDig = if isWasm then @cli_driver_frontend.computeWasmDeclsDigest raw.wasmForeignDecls else ""
+          let coroGlobalDig = @cli_driver_frontend.computeCoroGlobalDigest coroPlan0.analysis
+          let roCacheV1 = @cache.resolveRoCacheV1 ()
+          let roStdBase = @cache.resolveRoStdCacheDir (@cli_driver_util.pathBaseName stdCacheDir)
+          let pCursor = @ref.new 0
+          let pWorkers = workerCountCapped count
+          let pGroups =
+            if count == 0 then []
+            else if pWorkers <= 1 then [probeChunksWorker pCursor expanded count fastSnap aritiesSnap escSnap canSuspFnsSnap canSuspClosSnap pureForSnap crossFastSnap crossSlowSnap salt objKind objDirName effTriple emitRelease optSize closedWorld wasmDeclsDig coroGlobalDig stdCacheDir roStdBase roCacheV1 noCache]
+            else @array.parallelFillChunked 1 pWorkers (\_ -> probeChunksWorker pCursor expanded count fastSnap aritiesSnap escSnap canSuspFnsSnap canSuspClosSnap pureForSnap crossFastSnap crossSlowSnap salt objKind objDirName effTriple emitRelease optSize closedWorld wasmDeclsDig coroGlobalDig stdCacheDir roStdBase roCacheV1 noCache)
+          let emptyRefTup = (([] : Array String), ([] : Array String), ([] : Array String), @map.empty ())
+          let refsSlot = @mutableArray.fromArray (@array.tabulate count (\_ -> emptyRefTup))
+          let metaSlot = @mutableArray.fromArray (@array.tabulate count (\_ -> ""))
+          let hitSlot = @mutableArray.fromArray (@array.tabulate count (\_ -> (None : Option @cli_driver_frontend.CgEmitCacheHit)))
+          let _ = @array.fold (\_ grp -> @array.fold (\_ item ->
+            let (idx, refTup, rwM, hOpt) = item
+            if idx >= 0 && idx < @mutableArray.len refsSlot && idx < @mutableArray.len metaSlot && idx < @mutableArray.len hitSlot then
+              let _ = @mutableArray.setAt refsSlot idx refTup
+              let _ = @mutableArray.setAt metaSlot idx rwM
+              @mutableArray.setAt hitSlot idx hOpt
+            else ()) () grp) () pGroups
+          let refsArr = @mutableArray.toArray refsSlot
+          let metaArr = @mutableArray.toArray metaSlot
+          let hitArr = @mutableArray.toArray hitSlot
+          let missIdxBuf = @mutableArray.new ()
+          let missPairsBuf = @mutableArray.new ()
+          let _ = @array.fold (\idx hOpt ->
+            let _ =
+              match hOpt with
+                | Some _ -> ()
+                | None ->
+                  if idx >= 0 && idx < @array.len expanded then
+                    let (u, _, _, _, _) = @array.at expanded idx
+                    let _ = @mutableArray.push missIdxBuf idx
+                    @mutableArray.push missPairsBuf (u.fns, u.closures)
+                  else ()
+            idx + 1) 0 hitArr
+          let missIdxs = @mutableArray.toArray missIdxBuf
+          let coroPlan =
+            if eagerCoro || not (@cli_driver_frontend.anyChunkHasSuspending (@mutableArray.toArray missPairsBuf) coroPlan0.analysis) then coroPlan0
+            else @mir_coro.lowerUnitsCoroPlan livePkgUnits (Some checked)
+          let coroFnsSnap = @mutableMap.toMap coroPlan.coroFns
+          let coroClosSnap = @mutableMap.toMap coroPlan.coroClosures
+          let mCount = @array.len missIdxs
+          let eCursor = @ref.new 0
+          let eWorkers = workerCountCapped mCount
+          let eGroups =
+            if mCount == 0 then []
+            else if eWorkers <= 1 then [emitMissedChunksWorker eCursor missIdxs expanded refsArr fastSnap aritiesSnap escSnap coroFnsSnap coroClosSnap canSuspFnsSnap canSuspClosSnap pureForSnap raw.wasmForeignDecls emitOpts closedWorld crossFastSnap crossSlowSnap salt]
+            else @array.parallelFillChunked 1 eWorkers (\_ -> emitMissedChunksWorker eCursor missIdxs expanded refsArr fastSnap aritiesSnap escSnap coroFnsSnap coroClosSnap canSuspFnsSnap canSuspClosSnap pureForSnap raw.wasmForeignDecls emitOpts closedWorld crossFastSnap crossSlowSnap salt)
+          let irSlot = @mutableArray.fromArray (@array.tabulate count (\_ -> ("", "", ([] : Array String))))
+          let _ = @array.fold (\_ grp -> @array.fold (\_ item ->
+            let (idx, irCode, irHash, usedAos) = item
+            if idx >= 0 && idx < @mutableArray.len irSlot then @mutableArray.setAt irSlot idx (irCode, irHash, usedAos) else ()) () grp) () eGroups
+          let pendingCgMetas = @mutableArray.new ()
+          let _ = @array.fold (\idx hOpt ->
+            let _ =
+              if idx >= 0 && idx < @array.len expanded then
+                let (u, _, _, _, _) = @array.at expanded idx
+                match hOpt with
+                  | Some rawHit ->
+                    let hit : @cli_driver_frontend.CgEmitCacheHit = rawHit
+                    let _ = @mutableArray.push linkObjs hit.objPath
+                    recordAosKeysLoop hit.usedAos 0 aosSeen aosOrder
+                  | None ->
+                    let (irCode, irHash, usedAos) = if idx < @mutableArray.len irSlot then @mutableArray.at irSlot idx else ("", "", ([] : Array String))
+                    let objDir = @cli_driver_util.joinPath u.pkgCacheBase objDirName
+                    let _ = @fs.mkdirAll objDir
+                    let _ = recordAosKeysLoop usedAos 0 aosSeen aosOrder
+                    let irLen = @str.len irCode
+                    let _ = @ref.set irBytesRef (@ref.get irBytesRef + irLen)
+                    let objFileName = u.safePath ++ objKind ++ irHash ++ ".o"
+                    let obj = @cli_driver_util.joinPath objDir objFileName
+                    let _ = @mutableArray.push linkObjs obj
+                    let _ = if @fs.exists obj then () else @mutableArray.push triples (@llvm_inproc.InprocUnit { name = u.safePath ++ ".ll", irText = irCode, tmpOut = @cache.uniqueTmpPath obj, finalOut = obj })
+                    if (not noCache) && idx < @array.len metaArr then
+                      @mutableArray.push pendingCgMetas (@cli_driver_frontend.PendingCgEmitMeta { metaPath = @array.at metaArr idx, objFileName = objFileName, irBytes = irLen, usedAos = usedAos })
+                    else ()
+              else ()
+            idx + 1) 0 hitArr
+          let _ = writeLlvmAosSharedObjsWithSanitizer helpersDir effTriple salt (isWasm32LlvmTriple effTriple) emitRelease optSize sanitize (@mutableArray.toArray aosOrder) linkObjs triples irBytesRef
           let tEmit1 = @clock.nowMs ()
           let tripleList = @mutableArray.toArray triples
           let _ =
@@ -1016,6 +1116,8 @@ pub fn tryBuildLlvmIncremental inputs enableAppKit modName rootDir pkgs byPathMa
             else ()
           let ltoDir = if (not effNoLto) && (not noCache) then @cli_driver_util.joinPath3 effGlobal (if release then "thinlto-llvm" else "thinlto-llvm-dev") effTriple else ""
           let llvmSt = compileLlvmDirectUnitsWithSanitizer dt effChunk tripleList 0 effTriple isWasm release optLevel sanitize
+          let pendingCgImm = @mutableArray.toArray pendingCgMetas
+          let _ = if not noCache then @cli_driver_frontend.flushPendingCgEmitMetas pendingCgImm else ()
           let tD1 = @clock.nowMs ()
           let (pOut, sOut, oList) =
             if isWasm then

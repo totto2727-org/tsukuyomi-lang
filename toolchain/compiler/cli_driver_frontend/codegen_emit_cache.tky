@@ -1,0 +1,603 @@
+-- Fail-closed per-chunk codegen_emit cache (.cgmeta), live-only coro unit builder,
+-- and deterministic parallel cross-unit MIR leaf inlining (@cli_driver_frontend).
+
+pub(all) record CgEmitCacheHit {
+  objPath : String,
+  irBytes : Int,
+  usedAos : Array String
+}
+
+pub(all) record PendingCgEmitMeta {
+  metaPath : String,
+  objFileName : String,
+  irBytes : Int,
+  usedAos : Array String
+}
+
+fn cgeDummyFastMeta : String -> @mir.MirFnFastMeta
+fn cgeDummyFastMeta sym =
+  @mir.MirFnFastMeta {
+    fallible = true, needsCtx = true, symbol = sym, paramTys = [], retTy = @mir.MvVal,
+    localTys = [], invariantObjParams = [], borrowedParam = []
+  }
+
+fn cgeValTy : @mir_wire.MirWriter -> @mir.MirValTy -> Unit with { Mut }
+fn cgeValTy w vt =
+  match vt with
+    | @mir.MvVal -> @mir_wire.wwInt w 0
+    | @mir.MvInt -> @mir_wire.wwInt w 1
+    | @mir.MvBool -> @mir_wire.wwInt w 2
+    | @mir.MvUnit -> @mir_wire.wwInt w 3
+    | @mir.MvObj -> @mir_wire.wwInt w 4
+    | @mir.MvI8 -> @mir_wire.wwInt w 5
+    | @mir.MvI16 -> @mir_wire.wwInt w 6
+    | @mir.MvI32 -> @mir_wire.wwInt w 7
+    | @mir.MvU8 -> @mir_wire.wwInt w 8
+    | @mir.MvU16 -> @mir_wire.wwInt w 9
+    | @mir.MvU32 -> @mir_wire.wwInt w 10
+    | @mir.MvU64 -> @mir_wire.wwInt w 11
+    | @mir.MvF32 -> @mir_wire.wwInt w 12
+    | @mir.MvF64 -> @mir_wire.wwInt w 13
+    | @mir.MvSimd ty ->
+      let _ = @mir_wire.wwInt w 14
+      @mir_wire.wwSimdTy w ty
+    | @mir.MvOptInt -> @mir_wire.wwInt w 15
+    | @mir.MvFlatBox k fs ->
+      let _ = @mir_wire.wwInt w 16
+      let _ = @mir_wire.wwInt w k
+      let _ = @mir_wire.wwInt w (@array.len fs)
+      cgeValTyList w fs 0
+    | @mir.MvFlatLayout key ->
+      let _ = @mir_wire.wwInt w 17
+      @mir_wire.wwStr w key
+
+fn cgeValTyList : @mir_wire.MirWriter -> Array @mir.MirValTy -> Int -> Unit with { Mut }
+fn cgeValTyList w xs i =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = cgeValTy w (@array.at xs i)
+    cgeValTyList w xs (i + 1)
+
+fn cgeForeignTy : @mir_wire.MirWriter -> @mir.ForeignTy -> Unit with { Mut }
+fn cgeForeignTy w ft =
+  match ft with
+    | @mir.FInt -> @mir_wire.wwInt w 0
+    | @mir.FBool -> @mir_wire.wwInt w 1
+    | @mir.FString -> @mir_wire.wwInt w 2
+    | @mir.FUnit -> @mir_wire.wwInt w 3
+    | @mir.FSlabInt -> @mir_wire.wwInt w 4
+    | @mir.FVal -> @mir_wire.wwInt w 5
+    | @mir.FMutBuf -> @mir_wire.wwInt w 6
+    | @mir.FF64 -> @mir_wire.wwInt w 7
+
+fn cgeForeignTyList : @mir_wire.MirWriter -> Array @mir.ForeignTy -> Int -> Unit with { Mut }
+fn cgeForeignTyList w xs i =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = cgeForeignTy w (@array.at xs i)
+    cgeForeignTyList w xs (i + 1)
+
+fn cgeTsCapOps : @mir_wire.MirWriter -> Array @mir.MirTsCapOpDesc -> Int -> Unit with { Mut }
+fn cgeTsCapOps w ops i =
+  if i < 0 || i >= @array.len ops then ()
+  else
+    let op = @array.at ops i
+    let _ = @mir_wire.wwStr w op.name
+    let _ = @mir_wire.wwInt w op.opIdx
+    let _ = @mir_wire.wwInt w (@array.len op.paramTys)
+    let _ = cgeForeignTyList w op.paramTys 0
+    let _ = cgeForeignTy w op.retTy
+    cgeTsCapOps w ops (i + 1)
+
+fn cgeTsCapDescs : @mir_wire.MirWriter -> Array @mir.MirTsCapDesc -> Int -> Unit with { Mut }
+fn cgeTsCapDescs w caps i =
+  if i < 0 || i >= @array.len caps then ()
+  else
+    let c = @array.at caps i
+    let _ = @mir_wire.wwStr w c.name
+    let _ =
+      match c.kind with
+        | @mir.TsCapUser id ops ->
+          let _ = @mir_wire.wwInt w 0
+          let _ = @mir_wire.wwInt w id
+          let _ = @mir_wire.wwInt w (@array.len ops)
+          cgeTsCapOps w ops 0
+        | @mir.TsCapClock -> @mir_wire.wwInt w 1
+        | @mir.TsCapIo -> @mir_wire.wwInt w 2
+    cgeTsCapDescs w caps (i + 1)
+
+fn cgeTsForeignDecls : @mir_wire.MirWriter -> Array @mir.MirTsForeignDecl -> Int -> Unit with { Mut }
+fn cgeTsForeignDecls w ds i =
+  if i < 0 || i >= @array.len ds then ()
+  else
+    let d = @array.at ds i
+    let _ = @mir_wire.wwInt w d.id
+    let _ = @mir_wire.wwStr w d.filename
+    let _ = @mir_wire.wwStr w d.tsSource
+    let _ = @mir_wire.wwStr w d.exportName
+    let _ = @mir_wire.wwInt w (@array.len d.params)
+    let _ = cgeForeignTyList w d.params 0
+    let _ = cgeForeignTy w d.ret
+    let _ = @mir_wire.wwInt w (@array.len d.allowedCaps)
+    let _ = cgeTsCapDescs w d.allowedCaps 0
+    let _ = @mir_wire.wwInt w d.tsEvalErrorTag
+    cgeTsForeignDecls w ds (i + 1)
+
+pub fn computeWasmDeclsDigest : Array @mir.MirWasmForeignDecl -> String
+pub fn computeWasmDeclsDigest ds =
+  if @array.len ds == 0 then ""
+  else
+    @mut.withLocalMut (\() ->
+      let w = @mir_wire.newBinMirWriter ()
+      let _ = @mir_wire.wwInt w (@array.len ds)
+      let _ = @array.fold (\_ raw ->
+        let d : @mir.MirWasmForeignDecl = raw
+        let _ = @mir_wire.wwInt w d.id
+        let _ = @mir_wire.wwStr w d.moduleName
+        let _ = @mir_wire.wwStr w d.symbol
+        let _ = @mir_wire.wwBool w d.isPure
+        let _ = @mir_wire.wwBool w d.isAsync
+        let _ = @mir_wire.wwBool w d.needsCtx
+        let _ = @mir_wire.wwInt w (@array.len d.params)
+        let _ = cgeForeignTyList w d.params 0
+        let _ = cgeForeignTy w d.ret
+        let _ = @mir_wire.wwInt w d.okTag
+        @mir_wire.wwInt w d.errTag) () ds
+      @cache.hashString (@mir_wire.finishBinMir w "tky-wasmdecls-v1"))
+
+pub fn computeCoroGlobalDigest : @mir_coro.CoroAnalysis -> String with { Mut }
+pub fn computeCoroGlobalDigest analysis =
+  let w = @mir_wire.newBinMirWriter ()
+  let fnKeys = @cli_driver_util.sortStringsAsc (@mutableMap.keys analysis.canSuspendFns)
+  let clKeys = @cli_driver_util.sortStringsAsc (@mutableMap.keys analysis.canSuspendClosures)
+  let pfKeys = @cli_driver_util.sortStringsAsc (@mutableMap.keys analysis.pureForeignSyms)
+  let _ = @mir_wire.wwStrListLen w fnKeys
+  let _ = @mir_wire.wwStrListLen w clKeys
+  let _ = @mir_wire.wwStrListLen w pfKeys
+  @cache.hashString (@mir_wire.finishBinMir w "tky-coro-an-v1")
+
+fn cgeWriteFastMeta : @mir_wire.MirWriter -> MutableMap String @mir.MirFnFastMeta -> String -> Bool -> Unit with { Mut }
+fn cgeWriteFastMeta w fastFns sym includeLocals =
+  if @mutableMap.has fastFns sym then
+    let fm = @mutableMap.getOr fastFns sym (cgeDummyFastMeta sym)
+    let _ = @mir_wire.wwBool w true
+    let _ = @mir_wire.wwBool w fm.fallible
+    let _ = @mir_wire.wwBool w fm.needsCtx
+    let _ = @mir_wire.wwInt w (@array.len fm.paramTys)
+    let _ = cgeValTyList w fm.paramTys 0
+    let _ = cgeValTy w fm.retTy
+    if includeLocals then
+      let _ = @mir_wire.wwInt w (@array.len fm.localTys)
+      let _ = cgeValTyList w fm.localTys 0
+      let _ = @mir_wire.wwBoolListLen w fm.invariantObjParams
+      @mir_wire.wwIntListLen w fm.borrowedParam
+    else ()
+  else
+    @mir_wire.wwBool w false
+
+fn cgeWriteFnAbi : @mir_wire.MirWriter -> Map String @mir_parity.MirFnAbi -> String -> Unit with { Mut }
+fn cgeWriteFnAbi w fnAbis sym =
+  match @map.getOpt fnAbis sym with
+    | None -> @mir_wire.wwBool w false
+    | Some fa ->
+      let _ = @mir_wire.wwBool w true
+      let _ = @mir_wire.wwBool w fa.isInternal
+      let _ = @mir_wire.wwBool w fa.needsCtx
+      @mir_wire.wwBool w fa.needsEnv
+
+fn cgeWriteClosAbi : @mir_wire.MirWriter -> Map String @mir_parity.MirClosureAbi -> String -> Unit with { Mut }
+fn cgeWriteClosAbi w closAbis sym =
+  match @map.getOpt closAbis sym with
+    | None -> @mir_wire.wwBool w false
+    | Some ca ->
+      let _ = @mir_wire.wwBool w true
+      let _ = @mir_wire.wwBool w ca.isDirect
+      let _ = @mir_wire.wwBool w ca.needsCtx
+      let _ = @mir_wire.wwBool w ca.needsEnv
+      let _ = @mir_wire.wwInt w ca.captureCount
+      @mir_wire.wwInt w ca.paramCount
+
+fn cgeWriteEscapeMeta : @mir_wire.MirWriter -> MutableMap String @mir_facts.MirFnEscapeMeta -> String -> Unit with { Mut }
+fn cgeWriteEscapeMeta w escapeFns sym =
+  if @mutableMap.has escapeFns sym then
+    let em = @mutableMap.getOr escapeFns sym (@mir_facts.emptyFnEscapeMeta sym)
+    let _ = @mir_wire.wwBool w true
+    let _ = @mir_wire.wwBoolListLen w em.nonEscapingParams
+    let _ = @mir_wire.wwInt w (@array.len em.stackBoxes)
+    let _ = @array.fold (\_ raw ->
+      let sb : @mir_facts.MirStackBoxSpec = raw
+      let _ = @mir_wire.wwInt w sb.localId
+      let _ = @mir_wire.wwInt w sb.kind
+      let _ = @mir_wire.wwInt w sb.tag
+      let _ = @mir_wire.wwInt w sb.fieldCount
+      @mir_wire.wwBool w sb.scalarOnly) () em.stackBoxes
+    let _ = @mir_wire.wwIntListLen w em.elideRcLocals
+    let _ = @mir_wire.wwInt w em.devirtClosureCount
+    @mir_wire.wwInt w em.sroaBoxCount
+  else
+    @mir_wire.wwBool w false
+
+fn cgeWritePrivClosSet : Array String -> MutableMap String Bool with { Mut }
+fn cgeWritePrivClosSet privClos =
+  let out = @mutableMap.new ()
+  let _ = @array.fold (\_ s -> @mutableMap.set out s true) () privClos
+  out
+
+pub fn computeChunkEmitCacheKey :
+  String -> String -> String -> String -> Bool -> Bool -> Bool -> Bool -> Bool -> String -> String -> String ->
+  String -> Array @mir.MirFn -> Array @mir.MirClosureFn -> Array @mir.MirForeignDecl ->
+  Array @mir.MirTsForeignDecl -> Array @mir.MirSwiftForeignDecl -> Array @mir.MirKotlinForeignDecl ->
+  Array String -> Map String @mir_parity.MirFnAbi -> Map String @mir_parity.MirClosureAbi ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableMap String @mir_facts.MirFnEscapeMeta -> @mir_coro.CoroAnalysis ->
+  MutableMap String Int -> MutableMap String Int -> @codegen_llvm_rt.LlvmUnitRefSets -> String with { Mut }
+pub fn computeChunkEmitCacheKey salt objKind objDirName triple emitRelease optSize isChunked closedWorld coroEnabled entrySym wasmDeclsDigest coroGlobalDigest pkgPath fns closures foreignDecls tsDecls swiftDecls kotlinDecls privClos fnAbis closAbis allFastFns allArities escapeFns coroAnalysis crossFast crossSlow refs =
+  let w = @mir_wire.newBinMirWriter ()
+  let _ = @mir_wire.wwStr w "tky-cgemit-v1"
+  let _ = @mir_wire.wwStr w salt
+  let _ = @mir_wire.wwStr w objKind
+  let _ = @mir_wire.wwStr w objDirName
+  let _ = @mir_wire.wwStr w triple
+  let _ = @mir_wire.wwBool w emitRelease
+  let _ = @mir_wire.wwBool w optSize
+  let _ = @mir_wire.wwBool w isChunked
+  let _ = @mir_wire.wwBool w closedWorld
+  let _ = @mir_wire.wwBool w coroEnabled
+  let _ = @mir_wire.wwBool w (@mutableMap.len coroAnalysis.canSuspendClosures > 0)
+  let _ = @mir_wire.wwStr w entrySym
+  let _ = @mir_wire.wwStr w wasmDeclsDigest
+  let _ = @mir_wire.wwStr w coroGlobalDigest
+  let synthUnit = @mir.PkgMirUnit {
+    pkgId = 0, pkgPath = pkgPath,
+    functions = fns, closures = closures,
+    foreignDecls = foreignDecls,
+    swiftForeignDecls = swiftDecls,
+    kotlinForeignDecls = kotlinDecls,
+    wasmForeignDecls = [], exports = [], cSources = [], nativeLibs = [],
+    fastMetas = [], escapeBlob = "", hasMain = false,
+    mainSymbol = entrySym, mainParamCount = 0, usesSpecialForeign = false
+  }
+  let _ = @mir_wire.wwStr w (@cache.hashString (@mir_codec.serializePkgMirUnit synthUnit))
+  let _ = @mir_wire.wwInt w (@array.len tsDecls)
+  let _ = cgeTsForeignDecls w tsDecls 0
+  let _ = @mir_wire.wwInt w (@array.len fns)
+  let _ = @array.fold (\_ raw ->
+    let f : @mir.MirFn = raw
+    let _ = @mir_wire.wwStr w f.symbol
+    let _ = cgeWriteFastMeta w allFastFns f.symbol true
+    let _ = cgeWriteFnAbi w fnAbis f.symbol
+    let _ = cgeWriteEscapeMeta w escapeFns f.symbol
+    let _ = @mir_wire.wwBool w (@mutableMap.has coroAnalysis.canSuspendFns f.symbol)
+    let _ = @mir_wire.wwBool w (@mutableMap.has crossFast f.symbol)
+    @mir_wire.wwBool w (@mutableMap.has crossSlow f.symbol)) () fns
+  let privMap = cgeWritePrivClosSet privClos
+  let _ = @mir_wire.wwInt w (@array.len closures)
+  let _ = @array.fold (\_ raw ->
+    let c : @mir.MirClosureFn = raw
+    let _ = @mir_wire.wwStr w c.symbol
+    let _ = cgeWriteClosAbi w closAbis c.symbol
+    let _ = @mir_wire.wwBool w (@mutableMap.has coroAnalysis.canSuspendClosures c.symbol)
+    @mir_wire.wwBool w (@mutableMap.has privMap c.symbol)) () closures
+  let _ = @mir_wire.wwInt w (@array.len refs.extFast)
+  let _ = @array.fold (\_ sym ->
+    let _ = @mir_wire.wwStr w sym
+    let _ = cgeWriteFastMeta w allFastFns sym false
+    @mir_wire.wwBool w (@mutableMap.has coroAnalysis.canSuspendFns sym)) () refs.extFast
+  let _ = @mir_wire.wwInt w (@array.len refs.extSlow)
+  let _ = @array.fold (\_ sym ->
+    let _ = @mir_wire.wwStr w sym
+    let _ = cgeWriteFnAbi w fnAbis sym
+    let hasFast = @mutableMap.has allFastFns sym
+    let arity =
+      if hasFast then @array.len (@mutableMap.getOr allFastFns sym (cgeDummyFastMeta sym)).paramTys
+      else @mutableMap.getOr allArities sym 0
+    let _ = @mir_wire.wwBool w hasFast
+    let _ = @mir_wire.wwInt w arity
+    @mir_wire.wwBool w (@mutableMap.has coroAnalysis.canSuspendFns sym)) () refs.extSlow
+  let _ = @mir_wire.wwInt w (@array.len refs.extClos)
+  let _ = @array.fold (\_ sym ->
+    let _ = @mir_wire.wwStr w sym
+    let _ = cgeWriteClosAbi w closAbis sym
+    @mir_wire.wwBool w (@mutableMap.has coroAnalysis.canSuspendClosures sym)) () refs.extClos
+  let _ = @mir_wire.wwInt w (@array.len foreignDecls)
+  let _ = @array.fold (\_ raw ->
+    let d : @mir.MirForeignDecl = raw
+    let _ = @mir_wire.wwStr w d.cSymbol
+    @mir_wire.wwBool w (@mutableMap.has coroAnalysis.pureForeignSyms d.cSymbol)) () foreignDecls
+  @cache.hashString (@mir_wire.finishBinMir w "tky-cgemit-v1")
+
+pub fn isSafeCgMetaObjName : String -> Bool
+pub fn isSafeCgMetaObjName name =
+  @str.len name > 0
+    && not (@str.contains name "/")
+    && not (@str.contains name "\\")
+    && not (@str.contains name "..")
+    && @str.endsWith name ".o"
+
+fn parseCgAosKeys : String -> Array String with { Mut }
+fn parseCgAosKeys raw =
+  if @str.len (@str.trim raw) == 0 then []
+  else
+    let parts = @str.split raw ","
+    let out = @mutableArray.new ()
+    let _ = @array.fold (\_ p ->
+      let t = @str.trim p
+      if @str.len t > 0 then @mutableArray.push out t else ()) () parts
+    @mutableArray.toArray out
+
+fn joinCgAosKeys : Array String -> String with { Mut }
+fn joinCgAosKeys keys =
+  let buf = @mutableBuffer.new ()
+  let _ = @array.fold (\i k ->
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let _ = @mutableBuffer.pushStr buf k
+    i + 1) 0 keys
+  @mutableBuffer.toString buf
+
+pub fn formatCgEmitMeta : String -> Int -> Array String -> String with { Mut }
+pub fn formatCgEmitMeta objFileName irBytes usedAos =
+  "tky-cgemit-v1\nobj:" ++ objFileName ++ "\nbytes:" ++ @int.toString irBytes ++ "\naos:" ++ joinCgAosKeys usedAos ++ "\n"
+
+pub fn loadChunkEmitMeta : String -> String -> String -> String -> Option CgEmitCacheHit ! [IoError] with { Fs, Mut, Env }
+pub fn loadChunkEmitMeta pkgCacheBase roBase rwMetaPath objDir =
+  let metaPath = @cli_driver_util.resolveRoReadablePath pkgCacheBase roBase rwMetaPath
+  if not (@cli_driver_util.isRegularLinkFree metaPath) then None
+  else
+    let raw = @fs.readFile metaPath
+    let lines = @str.split raw "\n"
+    if @array.len lines < 4 || @str.trim (@array.at lines 0) != "tky-cgemit-v1" then None
+    else
+      let objLine = @str.trim (@array.at lines 1)
+      let bytesLine = @str.trim (@array.at lines 2)
+      let aosLine = @str.trim (@array.at lines 3)
+      if not (@str.startsWith objLine "obj:")
+        || not (@str.startsWith bytesLine "bytes:")
+        || not (@str.startsWith aosLine "aos:")
+      then None
+      else
+        let objFileName = @str.sliceClamped objLine 4 (@str.len objLine)
+        let bytesStr = @str.sliceClamped bytesLine 6 (@str.len bytesLine)
+        let aosStr = @str.sliceClamped aosLine 4 (@str.len aosLine)
+        if not (isSafeCgMetaObjName objFileName) then None
+        else
+          let irBytes = @str.parseIntOr bytesStr (-1)
+          if irBytes < 0 then None
+          else
+            let rwObj = @cli_driver_util.joinPath objDir objFileName
+            let objPath = @cli_driver_util.resolveRoReadablePath pkgCacheBase roBase rwObj
+            if not (@cli_driver_util.isRegularLinkFree objPath) then None
+            else
+              Some (CgEmitCacheHit {
+                objPath = objPath,
+                irBytes = irBytes,
+                usedAos = parseCgAosKeys aosStr
+              })
+
+fn flushCgMetaWorker : Ref -> Array PendingCgEmitMeta -> Int -> String -> String with { Fs, @cache.CacheOs, Mut }
+fn flushCgMetaWorker cursor items n firstErr =
+  let idx = @ref.inc cursor - 1
+  if idx < 0 || idx >= n || idx >= @array.len items then firstErr
+  else
+    let item = @array.at items idx
+    let err =
+      (
+        let _ = @fs.mkdirAll (@cli_driver_util.dirNamePath item.metaPath)
+        let _ = @cli_driver_util.publishCacheFile item.metaPath (formatCgEmitMeta item.objFileName item.irBytes item.usedAos)
+        ""
+      ) |> catch | IoError { message } -> message
+    flushCgMetaWorker cursor items n (if @str.len firstErr == 0 then err else firstErr)
+
+pub fn flushPendingCgEmitMetas : Array PendingCgEmitMeta -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut, Async }
+pub fn flushPendingCgEmitMetas items =
+  let n = @array.len items
+  if n == 0 then ()
+  else if n == 1 || @parallelism.jobs () <= 1 then
+    let err = flushCgMetaWorker (@ref.new 0) items n ""
+    if @str.len err > 0 then raise (IoError { message = err }) else ()
+  else
+    let jobs = @parallelism.jobs ()
+    let w0 = if jobs < n then jobs else n
+    let workers = if w0 > 16 then 16 else w0
+    let cursor = @ref.new 0
+    let errs = @array.parallelFillChunked 1 workers (\_ -> flushCgMetaWorker cursor items n "")
+    let firstErr = @array.fold (\acc e -> if @str.len acc == 0 then e else acc) "" errs
+    if @str.len firstErr > 0 then raise (IoError { message = firstErr }) else ()
+
+pub fn buildLivePkgUnitsForCoro :
+  Array String -> Array (Array @mir.MirFn) -> Array (Array @mir.MirClosureFn) ->
+  Array @mir.MirSwiftForeignDecl -> Array @mir.MirKotlinForeignDecl -> Array @mir.MirWasmForeignDecl ->
+  Array @mir.PkgMirUnit with { Mut }
+pub fn buildLivePkgUnitsForCoro pkgPaths fnLists closLists swiftDecls kotlinDecls wasmDecls =
+  let n = @array.len pkgPaths
+  let out = @mutableArray.withCapacity n
+  let _ = buildLivePkgUnitsLoop pkgPaths fnLists closLists swiftDecls kotlinDecls wasmDecls 0 n out
+  @mutableArray.toArray out
+
+fn buildLivePkgUnitsLoop :
+  Array String -> Array (Array @mir.MirFn) -> Array (Array @mir.MirClosureFn) ->
+  Array @mir.MirSwiftForeignDecl -> Array @mir.MirKotlinForeignDecl -> Array @mir.MirWasmForeignDecl ->
+  Int -> Int -> MutableArray @mir.PkgMirUnit -> Unit with { Mut }
+fn buildLivePkgUnitsLoop pkgPaths fnLists closLists swiftDecls kotlinDecls wasmDecls i n out =
+  if i < 0 || i >= n || i >= @array.len pkgPaths || i >= @array.len fnLists || i >= @array.len closLists then ()
+  else
+    let attachForeigns = i == 0
+    let _ = @mutableArray.push out (@mir.PkgMirUnit {
+      pkgId = i,
+      pkgPath = @array.at pkgPaths i,
+      functions = @array.at fnLists i,
+      closures = @array.at closLists i,
+      foreignDecls = [],
+      swiftForeignDecls = if attachForeigns then swiftDecls else [],
+      kotlinForeignDecls = if attachForeigns then kotlinDecls else [],
+      wasmForeignDecls = if attachForeigns then wasmDecls else [],
+      exports = [], cSources = [], nativeLibs = [], fastMetas = [], escapeBlob = "",
+      hasMain = false, mainSymbol = "", mainParamCount = 0, usesSpecialForeign = false
+    })
+    buildLivePkgUnitsLoop pkgPaths fnLists closLists swiftDecls kotlinDecls wasmDecls (i + 1) n out
+
+pub fn anyChunkHasSuspending :
+  Array (Array @mir.MirFn, Array @mir.MirClosureFn) -> @mir_coro.CoroAnalysis -> Bool with { Mut }
+pub fn anyChunkHasSuspending chunks analysis =
+  anyChunkHasSuspendingLoop chunks 0 analysis
+
+fn anyChunkHasSuspendingLoop :
+  Array (Array @mir.MirFn, Array @mir.MirClosureFn) -> Int -> @mir_coro.CoroAnalysis -> Bool with { Mut }
+fn anyChunkHasSuspendingLoop chunks i analysis =
+  if i < 0 || i >= @array.len chunks then false
+  else
+    let (fns, cls) = @array.at chunks i
+    if anyFnSuspending fns 0 analysis.canSuspendFns || anyClosSuspending cls 0 analysis.canSuspendClosures then true
+    else anyChunkHasSuspendingLoop chunks (i + 1) analysis
+
+fn anyFnSuspending : Array @mir.MirFn -> Int -> MutableMap String Int -> Bool with { Mut }
+fn anyFnSuspending fns i m =
+  if i < 0 || i >= @array.len fns then false
+  else if @mutableMap.has m (@array.at fns i).symbol then true
+  else anyFnSuspending fns (i + 1) m
+
+fn anyClosSuspending : Array @mir.MirClosureFn -> Int -> MutableMap String Int -> Bool with { Mut }
+fn anyClosSuspending cls i m =
+  if i < 0 || i >= @array.len cls then false
+  else if @mutableMap.has m (@array.at cls i).symbol then true
+  else anyClosSuspending cls (i + 1) m
+
+fn sliceFnsRange : Array @mir.MirFn -> Int -> Int -> Array @mir.MirFn with { Mut }
+fn sliceFnsRange fns lo hi =
+  let out = @mutableArray.withCapacity (if hi > lo then hi - lo else 0)
+  let _ = sliceFnsRangeLoop fns lo hi out
+  @mutableArray.toArray out
+
+fn sliceFnsRangeLoop : Array @mir.MirFn -> Int -> Int -> MutableArray @mir.MirFn -> Unit with { Mut }
+fn sliceFnsRangeLoop fns i hi out =
+  if i < 0 || i >= hi || i >= @array.len fns then ()
+  else
+    let _ = @mutableArray.push out (@array.at fns i)
+    sliceFnsRangeLoop fns (i + 1) hi out
+
+fn collectUpdatedFastPairs : Array @mir.MirFn -> MutableMap String @mir.MirFnFastMeta -> Array (String, @mir.MirFnFastMeta) with { Mut }
+fn collectUpdatedFastPairs sliceFns fastM =
+  let out = @mutableArray.new ()
+  let _ = @array.fold (\_ raw ->
+    let f : @mir.MirFn = raw
+    if @mutableMap.has fastM f.symbol then
+      @mutableArray.push out (f.symbol, @mutableMap.getOr fastM f.symbol (cgeDummyFastMeta f.symbol))
+    else ()) () sliceFns
+  @mutableArray.toArray out
+
+fn cgeIsNonRcValTy : @mir.MirValTy -> Bool
+fn cgeIsNonRcValTy vt =
+  match vt with
+    | @mir.MvInt -> true
+    | @mir.MvBool -> true
+    | @mir.MvUnit -> true
+    | @mir.MvI8 -> true
+    | @mir.MvI16 -> true
+    | @mir.MvI32 -> true
+    | @mir.MvU8 -> true
+    | @mir.MvU16 -> true
+    | @mir.MvU32 -> true
+    | @mir.MvU64 -> true
+    | @mir.MvF32 -> true
+    | @mir.MvF64 -> true
+    | @mir.MvSimd _ -> true
+    | @mir.MvFlatLayout key -> @mir_facts.isFlatLayoutPodKey key
+    | _ -> false
+
+fn filterCrossInlineCands : Array @mir.MirFn -> Map String @mir.MirFnFastMeta -> Map String Int -> Array @mir.MirFn with { Mut }
+fn filterCrossInlineCands fns fastSnap exclSnap =
+  let out = @mutableArray.new ()
+  let _ = @array.fold (\_ raw ->
+    let f : @mir.MirFn = raw
+    if @map.has exclSnap f.symbol || @mir_facts.isOwnedArg0FnSym f.symbol || f.localsCount < 0 || @array.len f.body == 0 then ()
+    else
+      match @map.getOpt fastSnap f.symbol with
+        | Some fm ->
+          if not fm.fallible && cgeIsNonRcValTy fm.retTy && @array.len fm.localTys >= f.localsCount && @array.len fm.paramTys == f.paramCount then
+            @mutableArray.push out f
+          else ()
+        | None -> ()) () fns
+  @mutableArray.toArray out
+
+fn buildScopedFastAndExcl :
+  Array @mir.MirFn -> Array @mir.MirFn -> Map String @mir.MirFnFastMeta -> Map String Int ->
+  (MutableMap String @mir.MirFnFastMeta, MutableMap String Int) with { Mut }
+fn buildScopedFastAndExcl candFns sl fastSnap exclSnap =
+  let localFast = @mutableMap.new ()
+  let localExcl = @mutableMap.new ()
+  let _ = @array.fold (\_ raw ->
+    let f : @mir.MirFn = raw
+    match @map.getOpt fastSnap f.symbol with
+      | Some fm -> @mutableMap.set localFast f.symbol fm
+      | None -> ()) () candFns
+  let _ = @array.fold (\_ raw ->
+    let f : @mir.MirFn = raw
+    let _ =
+      match @map.getOpt fastSnap f.symbol with
+        | Some fm -> @mutableMap.set localFast f.symbol fm
+        | None -> ()
+    match @map.getOpt exclSnap f.symbol with
+      | Some v -> @mutableMap.set localExcl f.symbol v
+      | None -> ()) () sl
+  (localFast, localExcl)
+
+fn crossInlineRoundParallel :
+  Array @mir.MirFn -> Map String @mir.MirFnFastMeta -> Map String Int -> (Array @mir.MirFn, Map String @mir.MirFnFastMeta, Bool) with { Mut, Async }
+fn crossInlineRoundParallel fnsIn fastSnap exclSnap =
+  let n = @array.len fnsIn
+  let candFns = filterCrossInlineCands fnsIn fastSnap exclSnap
+  if @array.len candFns == 0 then (fnsIn, fastSnap, false)
+  else
+    let jobs = @parallelism.jobs ()
+    if n < 64 || jobs <= 1 then
+      let (localFast, localExcl) = buildScopedFastAndExcl candFns fnsIn fastSnap exclSnap
+      let (outFns, ch) = @mir_opt.crossInlineMirFns candFns fnsIn localFast localExcl
+      let accumFast = @mutableMap.fromMap fastSnap
+      let _ =
+        if ch then
+          let pairs = collectUpdatedFastPairs outFns localFast
+          @array.fold (\_ p ->
+            let (sym, fm) = p
+            @mutableMap.set accumFast sym fm) () pairs
+        else ()
+      (outFns, @mutableMap.toMap accumFast, ch)
+    else
+      let workers = if jobs > 8 then 8 else if jobs < 2 then 2 else jobs
+      let chunkSize = if workers > 0 && workers <= 8 then (n + workers - 1) / workers else n
+      let slices = @mutableArray.new ()
+      let _ = buildFnSlices fnsIn 0 n chunkSize slices
+      let sliceArr = @mutableArray.toArray slices
+      let results = @array.parallelMapChunked 1 (\sl ->
+        let (localFast, localExcl) = buildScopedFastAndExcl candFns sl fastSnap exclSnap
+        let (outFns, ch) = @mir_opt.crossInlineMirFns candFns sl localFast localExcl
+        let pairs = if ch then collectUpdatedFastPairs outFns localFast else []
+        (outFns, ch, pairs)) sliceArr
+      let merged = @mutableArray.withCapacity n
+      let accumFast = @mutableMap.fromMap fastSnap
+      let anyChanged = @ref.new 0
+      let _ = @array.fold (\_ r ->
+        let (outFns, ch, pairs) = r
+        let _ = if ch then @ref.set anyChanged 1 else ()
+        let _ = @array.fold (\_ f -> @mutableArray.push merged f) () outFns
+        @array.fold (\_ p ->
+          let (sym, fm) = p
+          @mutableMap.set accumFast sym fm) () pairs) () results
+      (@mutableArray.toArray merged, @mutableMap.toMap accumFast, @ref.get anyChanged != 0)
+
+fn buildFnSlices : Array @mir.MirFn -> Int -> Int -> Int -> MutableArray (Array @mir.MirFn) -> Unit with { Mut }
+fn buildFnSlices fns lo n chunkSize out =
+  if lo >= n then ()
+  else
+    let hi = if lo + chunkSize < n then lo + chunkSize else n
+    let _ = @mutableArray.push out (sliceFnsRange fns lo hi)
+    buildFnSlices fns hi n chunkSize out
+
+pub fn crossInlineUnitsParallel :
+  Array @mir.MirFn -> Map String @mir.MirFnFastMeta -> Map String Int -> Bool -> (Array @mir.MirFn, Map String @mir.MirFnFastMeta) with { Mut, Async }
+pub fn crossInlineUnitsParallel fns0 fastSnap exclSnap release =
+  if not release then (fns0, fastSnap)
+  else
+    let (fns1, fast1, ch1) = crossInlineRoundParallel fns0 fastSnap exclSnap
+    if ch1 then
+      let (fns2, fast2, _) = crossInlineRoundParallel fns1 fast1 exclSnap
+      (fns2, fast2)
+    else (fns1, fast1)

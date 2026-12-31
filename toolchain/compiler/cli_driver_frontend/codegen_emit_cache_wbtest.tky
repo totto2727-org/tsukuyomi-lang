@@ -1,0 +1,117 @@
+-- Whitebox tests for per-chunk codegen_emit cache (.cgmeta) and parallel cross-unit inlining.
+
+fn cgeWbMirFn : String -> Array @mir.MirStmt -> @mir.MirFn
+fn cgeWbMirFn sym body =
+  @mir.MirFn {
+    symbol = sym, paramCount = 1, localsCount = 1, body = body, retLocal = 0, simdLocalTys = []
+  }
+
+fn cgeWbFastMeta : String -> Bool -> Bool -> Array @mir.MirValTy -> @mir.MirValTy -> Array Int -> @mir.MirFnFastMeta
+fn cgeWbFastMeta sym fallible needsCtx paramTys retTy borrowed =
+  @mir.MirFnFastMeta {
+    fallible = fallible, needsCtx = needsCtx, symbol = sym, paramTys = paramTys,
+    retTy = retTy, localTys = [], invariantObjParams = [true], borrowedParam = borrowed
+  }
+
+test "computeChunkEmitCacheKey tracks salt, optSize, closedWorld, ABI, coro, and MIR body" =
+  let fn1 = cgeWbMirFn "tky_fn_p1_f" [@mir.MConstInt 0 1]
+  let fn2 = cgeWbMirFn "tky_fn_p1_f" [@mir.MConstInt 0 2]
+  let refs = @codegen_llvm_rt.LlvmUnitRefSets { extFast = [], extSlow = [], extClos = [], localSlowCalled = @mutableMap.new () }
+  let emptyAn = @mir_coro.CoroAnalysis { canSuspendFns = @mutableMap.new (), canSuspendClosures = @mutableMap.new (), pureForeignSyms = @mutableMap.new () }
+  let suspM = @mutableMap.new ()
+  let _ = @mutableMap.set suspM "tky_fn_p1_f" 1
+  let suspAn = @mir_coro.CoroAnalysis { canSuspendFns = suspM, canSuspendClosures = @mutableMap.new (), pureForeignSyms = @mutableMap.new () }
+  let abiA = @mutableMap.new ()
+  let _ = @mutableMap.set abiA "tky_fn_p1_f" (@mir_parity.MirFnAbi { symbol = "tky_fn_p1_f", isInternal = false, needsCtx = false, needsEnv = false })
+  let abiB = @mutableMap.new ()
+  let _ = @mutableMap.set abiB "tky_fn_p1_f" (@mir_parity.MirFnAbi { symbol = "tky_fn_p1_f", isInternal = false, needsCtx = true, needsEnv = false })
+  let fmM = @mutableMap.new ()
+  let _ = @mutableMap.set fmM "tky_fn_p1_f" (cgeWbFastMeta "tky_fn_p1_f" false false [@mir.MvInt] @mir.MvInt [])
+  let arM = @mutableMap.new ()
+  let _ = @mutableMap.set arM "tky_fn_p1_f" 1
+  let escM = @mutableMap.new ()
+  let mkKey = \salt optSize closedWorld fns abis an ->
+    computeChunkEmitCacheKey salt "_llvm_rel_thinlto_" "objs" "arm64-apple-macosx14.0.0" true optSize false closedWorld true "tky_fn_p1_f" "" (computeCoroGlobalDigest an) "app/mod" fns [] [] [] [] [] [] abis (@map.empty ()) fmM arM escM an (@mutableMap.new ()) (@mutableMap.new ()) refs
+  let k0 = mkKey "salt1" false true [fn1] (@mutableMap.toMap abiA) emptyAn
+  let k0b = mkKey "salt1" false true [fn1] (@mutableMap.toMap abiA) emptyAn
+  let kSalt = mkKey "salt2" false true [fn1] (@mutableMap.toMap abiA) emptyAn
+  let kOpt = mkKey "salt1" true true [fn1] (@mutableMap.toMap abiA) emptyAn
+  let kCw = mkKey "salt1" false false [fn1] (@mutableMap.toMap abiA) emptyAn
+  let kAbi = mkKey "salt1" false true [fn1] (@mutableMap.toMap abiB) emptyAn
+  let kCoro = mkKey "salt1" false true [fn1] (@mutableMap.toMap abiA) suspAn
+  let kBody = mkKey "salt1" false true [fn2] (@mutableMap.toMap abiA) emptyAn
+  @test.assertTrue (k0 == k0b && k0 != kSalt && k0 != kOpt && k0 != kCw && k0 != kAbi && k0 != kCoro && k0 != kBody)
+
+test "loadChunkEmitMeta validates obj existence and rejects unsafe object paths" =
+  let _ = @test.assertTrue (isSafeCgMetaObjName "pkg_abc123.o")
+  let _ = @test.assertTrue (not (isSafeCgMetaObjName ""))
+  let _ = @test.assertTrue (not (isSafeCgMetaObjName "../evil.o"))
+  let _ = @test.assertTrue (not (isSafeCgMetaObjName "sub/a.o"))
+  let _ = @test.assertTrue (not (isSafeCgMetaObjName "a\\b.o"))
+  let _ = @test.assertTrue (not (isSafeCgMetaObjName "pkg.bc"))
+  (
+    let tmp = @fs.mkdtemp (@cli_driver_util.joinPath (@env.getOr "TMPDIR" "/tmp") "tky-cgmeta-wb-XXXXXX")
+    let objDir = tmp ++ "/objs"
+    let metaPath = tmp ++ "/cgmeta/chunk.cgmeta"
+    let objPath = objDir ++ "/chunk_abc.o"
+    let _ = @fs.mkdirAll objDir
+    let _ = @fs.mkdirAll (tmp ++ "/cgmeta")
+    let _ = @fs.writeFile objPath "obj"
+    let _ = @fs.writeFile metaPath (formatCgEmitMeta "chunk_abc.o" 4096 ["L1", "L2"])
+    let hit = loadChunkEmitMeta tmp "" metaPath objDir
+    let hitOk =
+      match hit with
+        | Some rawH ->
+          let h : CgEmitCacheHit = rawH
+          h.objPath == objPath && h.irBytes == 4096 && h.usedAos == ["L1", "L2"]
+        | None -> false
+    let _ = @test.assertTrue hitOk
+    -- Deleting cached .o fails closed to miss.
+    let _ = @fs.removeAll objPath
+    let missObj = loadChunkEmitMeta tmp "" metaPath objDir
+    let _ = @test.assertTrue (match missObj with | None -> true | Some _ -> false)
+    -- Path traversal in obj: fails closed even when target exists.
+    let _ = @fs.writeFile (tmp ++ "/evil.o") "bad"
+    let _ = @fs.writeFile metaPath (formatCgEmitMeta "../evil.o" 10 [])
+    let missBad = loadChunkEmitMeta tmp "" metaPath objDir
+    let _ = @test.assertTrue (match missBad with | None -> true | Some _ -> false)
+    @fs.removeAll tmp
+  ) |> catch | IoError { message } -> @test.fail message
+
+fn cgeWbMkLeafAndCallers : Int -> Int -> MutableArray @mir.MirFn -> Array @mir.MirFn with { Mut }
+fn cgeWbMkLeafAndCallers i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let _ =
+      if i == 0 then
+        @mutableArray.push out (@mir.MirFn {
+          symbol = "tky_fn_p0_leaf", paramCount = 1, localsCount = 1,
+          body = [@mir.MConstInt 0 1], retLocal = 0, simdLocalTys = []
+        })
+      else
+        @mutableArray.push out (@mir.MirFn {
+          symbol = "tky_fn_p" ++ @int.toString i ++ "_caller", paramCount = 1, localsCount = 2,
+          body = [@mir.MCallDirect 1 "tky_fn_p0_leaf" [0] ""], retLocal = 1, simdLocalTys = []
+        })
+    cgeWbMkLeafAndCallers (i + 1) n out
+
+test "crossInlineUnitsParallel is deterministic in release and no-op in dev" =
+  let fns = cgeWbMkLeafAndCallers 0 70 (@mutableArray.new ())
+  let fmM = @mutableMap.new ()
+  let _ = @array.fold (\_ raw ->
+    let f : @mir.MirFn = raw
+    @mutableMap.set fmM f.symbol (cgeWbFastMeta f.symbol false false [@mir.MvInt] @mir.MvInt [])) () fns
+  let fastSnap = @mutableMap.toMap fmM
+  let (devOut, _) = crossInlineUnitsParallel fns fastSnap (@map.empty ()) false
+  let _ = @test.assertEq (@array.len devOut) 70
+  let (relA, _) = crossInlineUnitsParallel fns fastSnap (@map.empty ()) true
+  let (relB, _) = crossInlineUnitsParallel fns fastSnap (@map.empty ()) true
+  let _ = @test.assertEq (@array.len relA) 70
+  let _ = @test.assertEq (@array.len relB) 70
+  let same = @array.fold (\ok idx ->
+    if not ok || idx < 0 || idx >= @array.len relA || idx >= @array.len relB then ok
+    else
+      let a : @mir.MirFn = @array.at relA idx
+      let b : @mir.MirFn = @array.at relB idx
+      a.symbol == b.symbol && @array.len a.body == @array.len b.body) true (@array.tabulate 70 (\i -> i))
+  @test.assertTrue same
