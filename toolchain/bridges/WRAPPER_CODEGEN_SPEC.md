@@ -76,7 +76,7 @@ Reuse `compiler/mir/ir.tky`'s `ForeignTy` codes (`0..5`):
 | `FSlabInt` | `4` | `TkyVal` (`TKY_OBJ_SLAB`, IBSL v1) | `TkySwiftSlab` (zero-copy) | `TkySlabView` (`DirectByteBuffer`, zero-copy) | `J` (opaque `TkySlab*` handle) |
 | `FVal` | `5` | `TkyVal` | `TkyOwnedVal` (Perceus-owned) | `Long` (opaque handle / tagged wrapper) | `J` |
 
-`FUnit` parameters are elided from foreign call signatures just like `codegen_c.tky` does for `AbiC`/`AbiRust`/`AbiTs`.
+`FUnit` parameters are elided from foreign call signatures just like `codegen_llvm` does for `AbiC`/`AbiRust`/`AbiTs`.
 
 ### 1.5 IBSL v1 Zero-Copy Slab Binary Layout
 
