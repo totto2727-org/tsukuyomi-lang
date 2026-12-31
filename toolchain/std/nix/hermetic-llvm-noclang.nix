@@ -14,12 +14,15 @@
   glibc ? null,
   apple-sdk ? null,
   irTools ? llvmPackages_23.llvm,
+  libLlvm ? lib.getLib llvmPackages_23.libllvm,
 }:
 let
   sources = builtins.fromJSON (builtins.readFile ./hermetic-llvm-sources.json);
   system = stdenvNoCC.hostPlatform.system;
   isDarwin = stdenvNoCC.hostPlatform.isDarwin;
   isLinux = stdenvNoCC.hostPlatform.isLinux;
+  shlibExt = stdenvNoCC.hostPlatform.extensions.sharedLibrary;
+  libLlvmPath = "${libLlvm}/lib/libLLVM${shlibExt}";
 
   srcInfo =
     sources.hermeticLlvm.${system} or (throw "hermetic-llvm-noclang: unsupported platform '${system}'");
@@ -217,6 +220,22 @@ stdenvNoCC.mkDerivation {
       ln -s "${irTools}/bin/$tool" "$out/bin/$tool"
     done
 
+    # Link libLLVM shared libraries matching irTools (strictly clang-free).
+    mkdir -p "$out/lib"
+    test -e "${libLlvmPath}" || {
+      echo "hermetic-llvm-noclang: missing libLLVM at '${libLlvmPath}'" >&2
+      exit 1
+    }
+    for f in "${libLlvm}/lib"/libLLVM*${shlibExt}*; do
+      if [ -e "$f" ]; then
+        ln -s "$f" "$out/lib/$(basename "$f")"
+      fi
+    done
+    test -e "$out/lib/libLLVM${shlibExt}" || {
+      echo "hermetic-llvm-noclang: missing linked libLLVM${shlibExt}" >&2
+      exit 1
+    }
+
     # Link clang-free, python3-free ASan/TSan runtime libraries.
     mkdir -p "$out/lib/sanitizers"
     ${lib.concatMapStringsSep "\n" (f: ''
@@ -245,6 +264,8 @@ stdenvNoCC.mkDerivation {
       unwrapped
       irTools
       irToolsVersion
+      libLlvm
+      libLlvmPath
       appleSdk
       darwinMinVer
       glibcLibDir

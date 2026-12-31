@@ -621,6 +621,7 @@ impl.Bind(ref.invariant("wasmtime_sandbox_and_zero_leak")) {
 
 impl.Bind(ref.component("tky_compiler_core")) {
     owns = [
+        impl.glob("toolchain/compiler/llvm_inproc/**", "In-process libLLVM-23 dlopen bridge and ThinLTO summary helper"),
         impl.glob("toolchain/compiler/ide/hints.tky", "Scoped inferred type and effect hints"),
         impl.glob("toolchain/compiler/app_cli/webext_bundler.mjs", "Manifest V3 extension packaging and scoped browser services"),
         impl.glob("toolchain/compiler/app_cli/vscode_bundler.mjs", "VS Code extension VSIX packaging and CommonJS bundling"),

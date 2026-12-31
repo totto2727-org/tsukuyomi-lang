@@ -1,0 +1,385 @@
+-- Pure LLVM flag/arg builders and direct-unit compilation driver helpers (@llvm_inproc).
+-- Keeps text-IR -> in-process libLLVM routing, external llvm-as/opt/llc fallback,
+-- and parallel argv dispatch outside cli_driver (leaving cli_driver well under 10k lines).
+
+pub(all) record DirectToolBins {
+  llvmAs : String,
+  opt : String,
+  llc : String
+}
+
+pub(all) record DirectPlan {
+  needOpt : Bool,
+  needLlc : Bool,
+  optThinLto : Bool,
+  mcpu : String,
+  mattr : String,
+  pic : Bool,
+  cfg : InprocConfig
+}
+
+pub fn defaultWasmMattr : String
+pub fn defaultWasmMattr = "+tail-call,+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext"
+
+pub fn optLevelDigit : String -> String
+pub fn optLevelDigit optLevel =
+  match optLevel with
+    | "-O0" -> "0"
+    | "-Odev" -> "1"
+    | "-O1" -> "1"
+    | "-O2" -> "2"
+    | "-O3" -> "3"
+    | "-Os" -> "2"
+    | "-Oz" -> "2"
+    | _ -> "0"
+
+-- LLVM 23 opt removed default<Os>/default<Oz>; use default<O2> paired with optsize/minsize IR attributes emitted by codegen_llvm.
+pub fn optPassesSpec : String -> String
+pub fn optPassesSpec optLevel =
+  match optLevel with
+    | "-O0" -> "default<O0>"
+    | "-Odev" -> "cgscc(inline),function(sroa,early-cse,instcombine<no-verify-fixpoint>,simplifycfg)"
+    | "-O1" -> "default<O1>"
+    | "-O2" -> "default<O2>"
+    | "-O3" -> "default<O3>"
+    | "-Os" -> "default<O2>"
+    | "-Oz" -> "default<O2>"
+    | _ -> "default<O0>"
+
+pub fn sanitizeForceAttrInt : Int -> String
+pub fn sanitizeForceAttrInt sanitizeInt =
+  if sanitizeInt == 1 then "--force-attribute=sanitize_address"
+  else if sanitizeInt == 2 then "--force-attribute=sanitize_thread"
+  else ""
+
+pub fn sanitizeOptPassesInt : Int -> Bool -> String -> String
+pub fn sanitizeOptPassesInt sanitizeInt isPreOptBitcode optLevel =
+  if sanitizeInt == 1 then
+    if isPreOptBitcode || optLevel == "-O0" then "forceattrs,asan"
+    else optPassesSpec optLevel ++ ",forceattrs,asan"
+  else if sanitizeInt == 2 then
+    if isPreOptBitcode || optLevel == "-O0" then "forceattrs,tsan-module,function(tsan)"
+    else optPassesSpec optLevel ++ ",forceattrs,tsan-module,function(tsan)"
+  else optPassesSpec optLevel
+
+fn sanitizeInprocPassesInt : Int -> String -> String
+fn sanitizeInprocPassesInt sanitizeInt optLevel =
+  if sanitizeInt == 1 then
+    if optLevel == "-O0" then "asan" else optPassesSpec optLevel ++ ",asan"
+  else if sanitizeInt == 2 then
+    if optLevel == "-O0" then "tsan-module,function(tsan)" else optPassesSpec optLevel ++ ",tsan-module,function(tsan)"
+  else optPassesSpec optLevel
+
+pub fn buildLlvmAsArgs : String -> String -> Array String
+pub fn buildLlvmAsArgs llPath bcPath =
+  ["-o", bcPath, llPath]
+
+pub fn buildLlvmOptArgsInt : String -> String -> String -> String -> String -> Bool -> Int -> Array String with { Mut }
+pub fn buildLlvmOptArgsInt inPath outPath triple optLevel mattr thinLto sanitizeInt =
+  let sanOn = sanitizeInt != 0
+  let passes = if sanOn then sanitizeOptPassesInt sanitizeInt false optLevel else optPassesSpec optLevel
+  let out = @mutableArray.fromArray ["-passes=" ++ passes]
+  let _ = if sanOn then @mutableArray.push out (sanitizeForceAttrInt sanitizeInt) else ()
+  let _ = if (not sanOn) && thinLto then @mutableArray.push out "--thinlto-bc" else ()
+  let _ =
+    if (not sanOn) && optLevel == "-Odev" then
+      @cli_driver_util.appendStrings ["-inline-threshold=25", "-inlinehint-threshold=75"] 0 2 out
+    else ()
+  let _ = if @str.len triple > 0 then @mutableArray.push out ("-mtriple=" ++ triple) else ()
+  let _ = if @str.len mattr > 0 then @mutableArray.push out ("-mattr=" ++ mattr) else ()
+  let _ = @cli_driver_util.appendStrings ["-o", outPath, inPath] 0 3 out
+  @mutableArray.toArray out
+
+pub fn buildLlvmLlcArgsInt : String -> String -> String -> String -> String -> String -> Bool -> Int -> Array String with { Mut }
+pub fn buildLlvmLlcArgsInt inPath outPath triple optLevel mcpu mattr pic sanitizeInt =
+  let out = @mutableArray.fromArray [
+    "-filetype=obj",
+    "-O" ++ optLevelDigit optLevel,
+    "--function-sections",
+    "--data-sections"
+  ]
+  let _ = if sanitizeInt != 0 then @mutableArray.push out "--frame-pointer=all" else ()
+  let _ = if @str.len triple > 0 then @mutableArray.push out ("-mtriple=" ++ triple) else ()
+  let _ = if @str.len mcpu > 0 then @mutableArray.push out ("-mcpu=" ++ mcpu) else ()
+  let _ = if @str.len mattr > 0 then @mutableArray.push out ("-mattr=" ++ mattr) else ()
+  let _ = if pic then @mutableArray.push out "-relocation-model=pic" else ()
+  let _ = @cli_driver_util.appendStrings ["-o", outPath, inPath] 0 3 out
+  @mutableArray.toArray out
+
+-- chunkKind: 1=C1ObjNoLto, 2=C2BcThinLto, 3=C3BcFullLto, 4=C4ObjOptOnly
+pub fn buildDirectPlan : Int -> String -> Bool -> Bool -> String -> Int -> DirectPlan
+pub fn buildDirectPlan chunkKind normTriple isWasm release optLevel sanitizeInt =
+  let sanOn = sanitizeInt != 0
+  let mattr = if isWasm then defaultWasmMattr else ""
+  let isDarArm = (not isWasm) && @cache.isDarwinTriple normTriple && not (@str.startsWith normTriple "x86_64")
+  let mcpu = if isDarArm then "apple-m1" else ""
+  let pic = (not isWasm) && @cache.isLinuxTriple normTriple
+  let needOpt = sanOn || (not release && optLevel != "-O0") || chunkKind == 4 || chunkKind == 2 || (chunkKind == 3 && release)
+  let needLlc = sanOn || chunkKind == 1 || chunkKind == 4 || (chunkKind == 3 && not release) || (chunkKind != 2 && chunkKind != 3)
+  let optThinLto = (not sanOn) && chunkKind == 2
+  let emitMode = if needLlc then 0 else if optThinLto then 2 else 1
+  let passes = if not needOpt then "" else if sanOn then sanitizeInprocPassesInt sanitizeInt optLevel else optPassesSpec optLevel
+  let cfg = InprocConfig {
+    triple = normTriple,
+    mcpu = mcpu,
+    mattr = mattr,
+    passes = passes,
+    cgOptLevel = @str.parseIntOr (optLevelDigit optLevel) 0,
+    relocPic = pic,
+    emitMode = emitMode,
+    sanitizeMode = sanitizeInt,
+    inlineThreshold = if (not sanOn) && optLevel == "-Odev" then 25 else -1,
+    disableOutliner = isDarArm
+  }
+  DirectPlan {
+    needOpt = needOpt,
+    needLlc = needLlc,
+    optThinLto = optThinLto,
+    mcpu = mcpu,
+    mattr = mattr,
+    pic = pic,
+    cfg = cfg
+  }
+
+fn requireDirectTool : String -> String -> Unit ! [IoError]
+fn requireDirectTool name path =
+  if @str.len path == 0 then
+    raise (IoError { message = "missing required clang-free LLVM tool: " ++ name ++ " (set TKY_LLVM_BIN_DIR, TKY_LLVM_TOOLS_DIR, or per-tool override)" })
+  else ()
+
+fn cleanStageSource : String -> Unit with { Fs, @cache.CacheOs }
+fn cleanStageSource srcPath =
+  let _ = @cli_driver_util.cleanUnitSource srcPath
+  let dir = @cli_driver_util.dirNamePath srcPath
+  if @str.startsWith (@cli_driver_util.pathBaseName dir) ".tky-llvm-" then
+    @cli_driver_util.removeDirQuiet dir
+  else ()
+
+fn cleanStageTriples : Array (String, String, String) -> Int -> String -> String with { Fs, @cache.CacheOs }
+fn cleanStageTriples triples i errors =
+  if i < 0 || i >= @array.len triples then errors
+  else
+    let (src, tmp, _) = @array.at triples i
+    let _ = cleanStageSource src
+    let tmpError = @cli_driver_util.cleanUnitFile tmp
+    cleanStageTriples triples (i + 1) (errors ++ tmpError)
+
+fn runToolStageParallel : String -> Array (Array String) -> String -> Unit ! [IoError] with { Proc, Mut, Async }
+fn runToolStageParallel prog argvList label =
+  let n = @array.len argvList
+  if n == 0 then ()
+  else if n == 1 || @parallelism.jobs () <= 1 then
+    runToolStageSeq prog argvList 0 label
+  else
+    let jobs = argvList
+    let results = @parallelism.mapProcesses (\argv ->
+      (
+        let (rc, stdout, stderr) = @proc.capture prog argv
+        @cli_driver_util.unitCompilerResult rc stdout stderr
+      ) |> catch | IoError { message } -> (false, "IoError", message)) jobs
+    checkParallelToolResults results 0 label ""
+
+fn runToolStageSeq : String -> Array (Array String) -> Int -> String -> Unit ! [IoError] with { Proc }
+fn runToolStageSeq prog argvList i label =
+  if i < 0 || i >= @array.len argvList then ()
+  else
+    let (rc, stdout, stderr) = @proc.capture prog (@array.at argvList i)
+    if rc != 0 then
+      let detail = if @str.len (@str.trim stderr) > 0 then @str.trim stderr else @str.trim stdout
+      raise (IoError { message = label ++ " failed (exit " ++ @int.toString rc ++ "): " ++ detail })
+    else
+      runToolStageSeq prog argvList (i + 1) label
+
+fn checkParallelToolResults : Array (Bool, String, String) -> Int -> String -> String -> Unit ! [IoError]
+fn checkParallelToolResults results i label errs =
+  if i < 0 || i >= @array.len results then
+    if @str.len errs > 0 then raise (IoError { message = label ++ " failed:" ++ errs })
+    else ()
+  else
+    let (ok, reason, detail) = @array.at results i
+    let next = if ok then errs else errs ++ "\n" ++ reason ++ ": " ++ @str.trim detail
+    checkParallelToolResults results (i + 1) label next
+
+fn cleanUnitTmps : Array InprocUnit -> Int -> String -> String with { Fs, @cache.CacheOs }
+fn cleanUnitTmps units i errors =
+  if i < 0 || i >= @array.len units then errors
+  else cleanUnitTmps units (i + 1) (errors ++ @cli_driver_util.cleanUnitFile (@array.at units i).tmpOut)
+
+fn materializeUnits : Array InprocUnit -> Int -> MutableArray (String, String, String) -> Unit ! [IoError] with { Fs, Mut }
+fn materializeUnits units i out =
+  if i < 0 || i >= @array.len units then ()
+  else
+    let u = @array.at units i
+    let stage = @fs.mkdtemp (@cli_driver_util.joinPath (@cli_driver_util.dirNamePath u.finalOut) ".tky-llvm-XXXXXX")
+    let llPath = @cli_driver_util.joinPath stage u.name
+    let _ = @fs.writeFile llPath u.irText
+    let _ = @mutableArray.push out (llPath, u.tmpOut, u.finalOut)
+    materializeUnits units (i + 1) out
+
+fn commitUnits : Array InprocUnit -> Int -> Int -> Unit ! [IoError] with { @cache.CacheOs }
+fn commitUnits units i n =
+  if i < 0 || i >= n || i >= @array.len units then ()
+  else
+    let u = @array.at units i
+    if not (@cache.atomicRename u.tmpOut u.finalOut) then raise (IoError { message = "atomic rename failed for " ++ u.finalOut })
+    else commitUnits units (i + 1) n
+
+fn runReqSeq : Bool -> String -> String -> Array String -> Unit ! [IoError] with { Proc }
+fn runReqSeq cond name prog args =
+  if not cond then ()
+  else
+    let _ = requireDirectTool name prog
+    runToolStageSeq prog [args] 0 name
+
+fn runReqPar : Bool -> String -> String -> Array (Array String) -> Unit ! [IoError] with { Proc, Mut, Async }
+fn runReqPar cond name prog argList =
+  if not cond then ()
+  else
+    let _ = requireDirectTool name prog
+    runToolStageParallel prog argList name
+
+fn buildDirectStageArgs :
+  Array (String, String, String) -> Int -> Int -> String -> String -> String -> String -> Bool -> Bool -> Bool -> Bool -> Bool -> Int ->
+  MutableArray (Array String) -> MutableArray (Array String) -> MutableArray (Array String) -> Unit with { Mut }
+fn buildDirectStageArgs triples i n normTriple optLevel mcpu mattr pic needAs needOpt needLlc optThinLto sanitizeInt asArgs optArgs llcArgs =
+  if i < 0 || i >= n || i >= @array.len triples then ()
+  else
+    let (llPath, tmpOut, _) = @array.at triples i
+    let stage = @cli_driver_util.dirNamePath llPath
+    let rawBc = @cli_driver_util.joinPath stage "unit_raw.bc"
+    let optBc = @cli_driver_util.joinPath stage "unit_opt.bc"
+    let _ =
+      if needAs then
+        let asDst = if needOpt || needLlc then rawBc else tmpOut
+        @mutableArray.push asArgs (buildLlvmAsArgs llPath asDst)
+      else ()
+    let _ =
+      if needOpt then
+        let optSrc = if needAs then rawBc else llPath
+        let optDst = if needLlc then optBc else tmpOut
+        @mutableArray.push optArgs (buildLlvmOptArgsInt optSrc optDst normTriple optLevel mattr optThinLto sanitizeInt)
+      else ()
+    let _ =
+      if needLlc then
+        let llcSrc = if needOpt then optBc else if needAs then rawBc else llPath
+        @mutableArray.push llcArgs (buildLlvmLlcArgsInt llcSrc tmpOut normTriple optLevel mcpu mattr pic sanitizeInt)
+      else ()
+    buildDirectStageArgs triples (i + 1) n normTriple optLevel mcpu mattr pic needAs needOpt needLlc optThinLto sanitizeInt asArgs optArgs llcArgs
+
+pub fn compileDirectSingleUnit :
+  DirectToolBins -> Int -> InprocUnit -> String -> Bool -> Bool -> String -> Int -> LlvmStageTimings ! [IoError] with { Fs, Proc, Clock, @cache.CacheOs, Mut, Env, Ffi }
+pub fn compileDirectSingleUnit tools chunkKind u normTriple isWasm release optLevel sanitizeInt =
+  let plan = buildDirectPlan chunkKind normTriple isWasm release optLevel sanitizeInt
+  let inprocSt =
+    if canUseInproc plan.cfg.emitMode then
+      match compileSingleUnitInproc plan.cfg u with
+        | InprocOk st ->
+          let _ = commitUnits [u] 0 1
+          Some st
+        | InprocFallback _ ->
+          let _ = @cli_driver_util.cleanUnitFile u.tmpOut
+          None
+        | InprocFailed msg ->
+          let _ = @cli_driver_util.cleanUnitFile u.tmpOut
+          raise (IoError { message = msg })
+    else None
+  match inprocSt with
+    | Some st -> st
+    | None ->
+      let t0 = @clock.nowMs ()
+      let stage = @fs.mkdtemp (@cli_driver_util.joinPath (@cli_driver_util.dirNamePath u.finalOut) ".tky-llvm-XXXXXX")
+      let llPath = @cli_driver_util.joinPath stage u.name
+      let _ = @fs.writeFile llPath u.irText
+      let needAs = (not plan.needOpt) && (not plan.needLlc)
+      let rawBc = @cli_driver_util.joinPath stage "unit_raw.bc"
+      let optBc = @cli_driver_util.joinPath stage "unit_opt.bc"
+      let res =
+        (
+          let _ = runReqSeq needAs "llvm-as" tools.llvmAs (buildLlvmAsArgs llPath (if plan.needOpt || plan.needLlc then rawBc else u.tmpOut))
+          let _ = runReqSeq plan.needOpt "opt" tools.opt (buildLlvmOptArgsInt (if needAs then rawBc else llPath) (if plan.needLlc then optBc else u.tmpOut) normTriple optLevel plan.mattr plan.optThinLto sanitizeInt)
+          let _ = runReqSeq plan.needLlc "llc" tools.llc (buildLlvmLlcArgsInt (if plan.needOpt then optBc else if needAs then rawBc else llPath) u.tmpOut normTriple optLevel plan.mcpu plan.mattr plan.pic sanitizeInt)
+          let _ = commitUnits [u] 0 1
+          ""
+        ) |> catch | IoError { message } -> message
+      let _ = cleanStageSource llPath
+      let _ = @cli_driver_util.cleanUnitFile u.tmpOut
+      let _ = if @str.len res > 0 then raise (IoError { message = res }) else ()
+      externalStageTimings 1 (@clock.nowMs () - t0)
+
+pub fn compileDirectUnits :
+  DirectToolBins -> Int -> Array InprocUnit -> String -> Bool -> Bool -> String -> Int -> LlvmStageTimings ! [IoError] with { Fs, Proc, Clock, @cache.CacheOs, Mut, Async, Env, Ffi }
+pub fn compileDirectUnits tools chunkKind units normTriple isWasm release optLevel sanitizeInt =
+  let n = @array.len units
+  if n == 0 then emptyLlvmStageTimings (if isExternalForced () then "external" else "inproc")
+  else if n == 1 then compileDirectSingleUnit tools chunkKind (@array.at units 0) normTriple isWasm release optLevel sanitizeInt
+  else
+    let plan = buildDirectPlan chunkKind normTriple isWasm release optLevel sanitizeInt
+    let inprocSt =
+      if canUseInproc plan.cfg.emitMode then
+        match compileUnitsInproc plan.cfg units with
+          | InprocOk st ->
+            let _ = commitUnits units 0 n
+            Some st
+          | InprocFallback _ ->
+            let _ = cleanUnitTmps units 0 ""
+            None
+          | InprocFailed msg ->
+            let _ = cleanUnitTmps units 0 ""
+            raise (IoError { message = msg })
+      else None
+    match inprocSt with
+      | Some st -> st
+      | None ->
+        let t0 = @clock.nowMs ()
+        let triples = @mutableArray.new ()
+        let _ = materializeUnits units 0 triples
+        let tripleArr = @mutableArray.toArray triples
+        let needAs = (not plan.needOpt) && (not plan.needLlc)
+        let asArgs = @mutableArray.new ()
+        let optArgs = @mutableArray.new ()
+        let llcArgs = @mutableArray.new ()
+        let _ = buildDirectStageArgs tripleArr 0 n normTriple optLevel plan.mcpu plan.mattr plan.pic needAs plan.needOpt plan.needLlc plan.optThinLto sanitizeInt asArgs optArgs llcArgs
+        let asArgList = @mutableArray.toArray asArgs
+        let optArgList = @mutableArray.toArray optArgs
+        let llcArgList = @mutableArray.toArray llcArgs
+        let res =
+          (
+            let _ = runReqPar needAs "llvm-as" tools.llvmAs asArgList
+            let _ = runReqPar plan.needOpt "opt" tools.opt optArgList
+            let _ = runReqPar plan.needLlc "llc" tools.llc llcArgList
+            let _ = commitUnits units 0 n
+            ""
+          ) |> catch | IoError { message } -> message
+        let _ = cleanStageTriples tripleArr 0 ""
+        let _ = if @str.len res > 0 then raise (IoError { message = res }) else ()
+        externalStageTimings n (@clock.nowMs () - t0)
+
+pub fn compileBcFileWithFallback :
+  DirectToolBins -> String -> String -> String -> String -> String -> Bool -> String -> String -> String -> Int -> Unit ! [IoError] with { Proc, Mut, Env, Ffi, Fs }
+pub fn compileBcFileWithFallback tools inputPath tmpObj tmpSanBc normTriple optLevel isWasm mcpu mattr picOpt sanitizeInt =
+  let sanOn = sanitizeInt != 0
+  let sanPasses = if sanitizeInt == 1 then "asan" else if sanitizeInt == 2 then "tsan-module,function(tsan)" else ""
+  let inprocCfg = InprocConfig {
+    triple = normTriple,
+    mcpu = mcpu,
+    mattr = mattr,
+    passes = sanPasses,
+    cgOptLevel = @str.parseIntOr (optLevelDigit optLevel) 0,
+    relocPic = picOpt == "pic",
+    emitMode = 0,
+    sanitizeMode = sanitizeInt,
+    inlineThreshold = -1,
+    disableOutliner = (not isWasm) && @cache.isDarwinTriple normTriple && not (@str.startsWith normTriple "x86_64")
+  }
+  let inprocDone =
+    if canUseInproc 0 then
+      match compileBcFileInproc inputPath tmpObj inprocCfg with
+        | SingleOk _ -> "OK"
+        | SingleUnavailable _ -> "FB"
+        | SingleFailed msg -> raise (IoError { message = msg })
+    else "FB"
+  if inprocDone == "FB" then
+    let _ = runReqSeq sanOn "opt" tools.opt (buildLlvmOptArgsInt inputPath tmpSanBc normTriple "-O0" mattr false sanitizeInt)
+    let llcIn = if sanOn then tmpSanBc else inputPath
+    runReqSeq true "llc" tools.llc (buildLlvmLlcArgsInt llcIn tmpObj normTriple optLevel mcpu mattr (picOpt == "pic") sanitizeInt)
+  else ()

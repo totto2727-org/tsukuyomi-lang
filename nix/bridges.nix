@@ -8,6 +8,7 @@
   findutils,
   runCommand,
   callPackage,
+  llvmPackages_23,
   hermeticLlvm ? callPackage ./packages/hermetic-llvm-noclang.nix { },
 }:
 let
@@ -233,6 +234,34 @@ let
   kotlin = zigObject ../toolchain/bridges/kotlin/csrc/tky_jni_bridge.zig ../toolchain/bridges/kotlin/csrc/tky_jni_bridge.h;
   swift = zigObject ../toolchain/bridges/swift/csrc/tky_swift_bridge.zig ../toolchain/bridges/swift/include/tky_swift_bridge.h;
   preview = zigAbiObject ../toolchain/cmd/tky/preview.zig ../toolchain/cmd/tky/preview.h;
+  llvm_inproc = zigAbiObject ../toolchain/compiler/llvm_inproc/tky_llvm_inproc.zig ../toolchain/compiler/llvm_inproc/tky_llvm_inproc.h;
+  llvm_thinlto =
+    let
+      shlibExt = stdenv.hostPlatform.extensions.sharedLibrary;
+      llvmDev = lib.getDev llvmPackages_23.libllvm;
+      llvmLib = lib.getLib llvmPackages_23.libllvm;
+    in
+    stdenv.mkDerivation {
+      pname = "tky-llvm-thinlto";
+      version = "0.3.0";
+      dontUnpack = true;
+      dontConfigure = true;
+      buildPhase = ''
+        runHook preBuild
+        "$CXX" -std=c++17 -O2 -shared -fPIC \
+          -I"${llvmDev}/include" \
+          ${../toolchain/compiler/llvm_inproc/tky_llvm_thinlto.cpp} \
+          -L"${llvmLib}/lib" -Wl,-rpath,"${llvmLib}/lib" -lLLVM \
+          -o "libtky_llvm_thinlto${shlibExt}"
+        runHook postBuild
+      '';
+      installPhase = ''
+        runHook preInstall
+        mkdir -p "$out/lib"
+        install -m 0755 "libtky_llvm_thinlto${shlibExt}" "$out/lib/libtky_llvm_thinlto${shlibExt}"
+        runHook postInstall
+      '';
+    };
   wasmtime = rust "tky-wasmtime-bridge" "libtky_wasmtime_bridge.a";
   ibex = rust "tky-ibex-bridge" "libtky_ibex.a";
   coreRuntimeBundle = runCommand "tsukuyomi-core-runtime" { } ''
@@ -258,6 +287,8 @@ in
     kotlin
     swift
     preview
+    llvm_inproc
+    llvm_thinlto
     wasmtime
     ibex
     coreRuntimeBundle

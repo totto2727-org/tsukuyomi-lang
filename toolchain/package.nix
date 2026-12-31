@@ -134,6 +134,7 @@ let
         coreRuntimeBundle
         coreBridges.wasmtime
         coreBridges.preview
+        coreBridges.llvm_inproc
         stdBridges.crypto
         stdBridges.compress
         stdBridges.sqlite
@@ -142,6 +143,7 @@ let
     }
   '';
   isDarwin = stdenv.hostPlatform.isDarwin;
+  shlibExt = stdenv.hostPlatform.extensions.sharedLibrary;
   darwinArch = stdenv.hostPlatform.darwinArch;
   darwinMinVer = hermeticLlvm.darwinMinVer;
   linuxEmul = if stdenv.hostPlatform.isAarch64 then "aarch64linux" else "elf_x86_64";
@@ -167,6 +169,8 @@ let
     export TKY_LLVM_RT_BC="$TKY_NATIVE_LIB_DIR/libtky_rt.bc"
     export TKY_LLVM_WASM_RT_BC="$TKY_NATIVE_LIB_DIR/libtky_rt_wasm32.bc"
     export TKY_LLVM_BIN_DIR="${hermeticLlvm}/bin"
+    export TKY_LIBLLVM_PATH="${hermeticLlvm}/lib/libLLVM${shlibExt}"
+    export TKY_LLVM_THINLTO_PATH="${coreBridges.llvm_thinlto}/lib/libtky_llvm_thinlto${shlibExt}"
     export TKY_LLVM_SANITIZER_RT_DIR="${hermeticLlvm.sanitizerRtDir}"
     export TKY_WASM_TOOLS="${wasm-tools}/bin/wasm-tools"
     export TKY_WAC="${wac-cli}/bin/wac"
@@ -426,6 +430,8 @@ stdenv.mkDerivation {
         --set-default TKY_WAC "${wac-cli}/bin/wac" \
         --set-default TKY_WASI_COMMAND_ADAPTER "${wasiCommandAdapter}" \
         --set-default TKY_LLVM_BIN_DIR "${hermeticLlvm}/bin" \
+        --set-default TKY_LIBLLVM_PATH "${hermeticLlvm}/lib/libLLVM${shlibExt}" \
+        --set-default TKY_LLVM_THINLTO_PATH "${coreBridges.llvm_thinlto}/lib/libtky_llvm_thinlto${shlibExt}" \
         --set-default TKY_LLVM_SANITIZER_RT_DIR "${hermeticLlvm.sanitizerRtDir}" \
         --set-default TKY_FSLC "${fsl}/bin/fslc" \
         --prefix PATH : "$out/bin:${toolPath}" \

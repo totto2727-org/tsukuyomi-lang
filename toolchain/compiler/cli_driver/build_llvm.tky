@@ -113,170 +113,39 @@ fn jspiBaseExports prog =
   let _ = if @str.len envEx > 0 then @mutableArray.push xs envEx else ()
   joinStrListComma (@mutableArray.toArray xs) 0 (@mutableBuffer.new ())
 
-fn cleanLlvmStageSource : String -> Unit with { Fs, @cache.CacheOs }
-fn cleanLlvmStageSource srcPath =
-  let _ = @cli_driver_util.cleanUnitSource srcPath
-  let dir = @cli_driver_util.dirNamePath srcPath
-  if @str.startsWith (@cli_driver_util.pathBaseName dir) ".tky-llvm-" then
-    @cli_driver_util.removeDirQuiet dir
-  else ()
+fn directToolBins : LlvmDirectToolchain -> @llvm_inproc.DirectToolBins
+fn directToolBins dt =
+  @llvm_inproc.DirectToolBins { llvmAs = dt.llvmAs, opt = dt.opt, llc = dt.llc }
 
-fn cleanLlvmStageTriples : Array (String, String, String) -> Int -> String -> String with { Fs, @cache.CacheOs }
-fn cleanLlvmStageTriples triples i errors =
-  if i < 0 || i >= @array.len triples then errors
-  else
-    let (src, tmp, _) = @array.at triples i
-    let _ = cleanLlvmStageSource src
-    let tmpError = @cli_driver_util.cleanUnitFile tmp
-    cleanLlvmStageTriples triples (i + 1) (errors ++ tmpError)
+fn chunkKindInt : LlvmChunkPolicy -> Int
+fn chunkKindInt effChunk =
+  match effChunk with
+    | ChunkPolicyC1ObjNoLto -> 1
+    | ChunkPolicyC2BcThinLto -> 2
+    | ChunkPolicyC3BcFullLto -> 3
+    | ChunkPolicyC4ObjOptOnly -> 4
+    | _ -> 0
 
-fn runToolStageParallel : String -> Array (Array String) -> String -> Unit ! [IoError] with { Proc, Mut, Async }
-fn runToolStageParallel prog argvList label =
-  let n = @array.len argvList
-  if n == 0 then ()
-  else if n == 1 || @parallelism.jobs () <= 1 then
-    runToolStageSeq prog argvList 0 label
-  else
-    let jobs = argvList
-    let results = @parallelism.mapProcesses (\argv ->
-      (
-        let (rc, stdout, stderr) = @proc.capture prog argv
-        @cli_driver_util.unitCompilerResult rc stdout stderr
-      ) |> catch | IoError { message } -> (false, "IoError", message)) jobs
-    checkParallelToolResults results 0 label ""
+fn sanitizeModeInt : SanitizeMode -> Int
+fn sanitizeModeInt sanitize =
+  match sanitize with
+    | SanitizeAddress -> 1
+    | SanitizeThread -> 2
+    | SanitizeNone -> 0
 
-fn runToolStageSeq : String -> Array (Array String) -> Int -> String -> Unit ! [IoError] with { Proc }
-fn runToolStageSeq prog argvList i label =
-  if i < 0 || i >= @array.len argvList then ()
-  else
-    let (rc, stdout, stderr) = @proc.capture prog (@array.at argvList i)
-    if rc != 0 then
-      let detail = if @str.len (@str.trim stderr) > 0 then @str.trim stderr else @str.trim stdout
-      raise (IoError { message = label ++ " failed (exit " ++ @int.toString rc ++ "): " ++ detail })
-    else
-      runToolStageSeq prog argvList (i + 1) label
+fn compileLlvmDirectSingleUnitWithSanitizer :
+  LlvmDirectToolchain -> LlvmChunkPolicy -> @llvm_inproc.InprocUnit -> String -> Bool -> Bool -> String -> SanitizeMode -> @llvm_inproc.LlvmStageTimings ! [IoError] with { Fs, Proc, Clock, @cache.CacheOs, Mut, Env, Ffi }
+fn compileLlvmDirectSingleUnitWithSanitizer dt effChunk u normTriple isWasm release optLevel sanitize =
+  @llvm_inproc.compileDirectSingleUnit (directToolBins dt) (chunkKindInt effChunk) u normTriple isWasm release optLevel (sanitizeModeInt sanitize)
 
-fn checkParallelToolResults : Array (Bool, String, String) -> Int -> String -> String -> Unit ! [IoError]
-fn checkParallelToolResults results i label errs =
-  if i < 0 || i >= @array.len results then
-    if @str.len errs > 0 then raise (IoError { message = label ++ " failed:" ++ errs })
-    else ()
-  else
-    let (ok, reason, detail) = @array.at results i
-    let next = if ok then errs else errs ++ "\n" ++ reason ++ ": " ++ @str.trim detail
-    checkParallelToolResults results (i + 1) label next
-
-fn compileLlvmDirectTriplesWithSanitizer :
-  LlvmDirectToolchain -> LlvmChunkPolicy -> Array (String, String, String) -> Int -> String -> Bool -> Bool -> String -> SanitizeMode -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut, Async }
-fn compileLlvmDirectTriplesWithSanitizer dt effChunk triples _startIdx normTriple isWasm release optLevel sanitize =
-  let n = @array.len triples
-  if n == 0 then ()
-  else
-    let sanOn = isSanitizeEnabled sanitize
-    let mattr = if isWasm then defaultWasmMattr else ""
-    let mcpu = if (not isWasm) && @cache.isDarwinTriple normTriple && not (@str.startsWith normTriple "x86_64") then "apple-m1" else ""
-    let pic = (not isWasm) && @cache.isLinuxTriple normTriple
-    let needOpt =
-      if sanOn || (not release && optLevel != "-O0") then true
-      else
-        match effChunk with
-          | ChunkPolicyC4ObjOptOnly -> true
-          | ChunkPolicyC2BcThinLto -> true
-          | ChunkPolicyC3BcFullLto -> release
-          | _ -> false
-    let needLlc =
-      if sanOn then true
-      else
-        match effChunk with
-          | ChunkPolicyC1ObjNoLto -> true
-          | ChunkPolicyC4ObjOptOnly -> true
-          | ChunkPolicyC2BcThinLto -> false
-          | ChunkPolicyC3BcFullLto -> not release
-          | _ -> true
-    let needAs = (not needOpt) && (not needLlc)
-    let optThinLto =
-      if sanOn then false
-      else
-        match effChunk with
-          | ChunkPolicyC2BcThinLto -> true
-          | _ -> false
-    let asArgs = @mutableArray.new ()
-    let optArgs = @mutableArray.new ()
-    let llcArgs = @mutableArray.new ()
-    let _ = buildDirectStageArgs triples 0 n normTriple optLevel mcpu mattr pic needAs needOpt needLlc optThinLto sanitize asArgs optArgs llcArgs
-    let asArgList = @mutableArray.toArray asArgs
-    let optArgList = @mutableArray.toArray optArgs
-    let llcArgList = @mutableArray.toArray llcArgs
-    let res =
-      (
-        let _ =
-          if needAs then
-            let _ = requireDirectTool "llvm-as" dt.llvmAs
-            runToolStageParallel dt.llvmAs asArgList "llvm-as"
-          else ()
-        let _ =
-          if needOpt then
-            let _ = requireDirectTool "opt" dt.opt
-            runToolStageParallel dt.opt optArgList "opt"
-          else ()
-        let _ =
-          if needLlc then
-            let _ = requireDirectTool "llc" dt.llc
-            runToolStageParallel dt.llc llcArgList "llc"
-          else ()
-        let _ = commitDirectTriples triples 0 n
-        ""
-      ) |> catch
-        | IoError { message } -> message
-    let _ = cleanLlvmStageTriples triples 0 ""
-    if @str.len res > 0 then raise (IoError { message = res }) else ()
-
-fn compileLlvmDirectTriples :
-  LlvmDirectToolchain -> LlvmChunkPolicy -> Array (String, String, String) -> Int -> String -> Bool -> Bool -> String -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut, Async }
-fn compileLlvmDirectTriples dt effChunk triples startIdx normTriple isWasm release optLevel =
-  compileLlvmDirectTriplesWithSanitizer dt effChunk triples startIdx normTriple isWasm release optLevel SanitizeNone
-
-fn buildDirectStageArgs :
-  Array (String, String, String) -> Int -> Int -> String -> String -> String -> String -> Bool -> Bool -> Bool -> Bool -> Bool -> SanitizeMode ->
-  MutableArray (Array String) -> MutableArray (Array String) -> MutableArray (Array String) -> Unit with { Mut }
-fn buildDirectStageArgs triples i n normTriple optLevel mcpu mattr pic needAs needOpt needLlc optThinLto sanitize asArgs optArgs llcArgs =
-  if i < 0 || i >= n || i >= @array.len triples then ()
-  else
-    let (llPath, tmpOut, _) = @array.at triples i
-    let stage = @cli_driver_util.dirNamePath llPath
-    let rawBc = @cli_driver_util.joinPath stage "unit_raw.bc"
-    let optBc = @cli_driver_util.joinPath stage "unit_opt.bc"
-    let _ =
-      if needAs then
-        let asDst = if needOpt || needLlc then rawBc else tmpOut
-        @mutableArray.push asArgs (buildLlvmAsArgs llPath asDst)
-      else ()
-    let _ =
-      if needOpt then
-        let optSrc = if needAs then rawBc else llPath
-        let optDst = if needLlc then optBc else tmpOut
-        @mutableArray.push optArgs (buildLlvmOptArgsWithSanitizer optSrc optDst normTriple optLevel mattr optThinLto sanitize)
-      else ()
-    let _ =
-      if needLlc then
-        let llcSrc = if needOpt then optBc else if needAs then rawBc else llPath
-        @mutableArray.push llcArgs (buildLlvmLlcArgsWithSanitizer llcSrc tmpOut normTriple optLevel mcpu mattr pic sanitize)
-      else ()
-    buildDirectStageArgs triples (i + 1) n normTriple optLevel mcpu mattr pic needAs needOpt needLlc optThinLto sanitize asArgs optArgs llcArgs
-
-fn commitDirectTriples : Array (String, String, String) -> Int -> Int -> Unit ! [IoError] with { @cache.CacheOs }
-fn commitDirectTriples triples i n =
-  if i < 0 || i >= n || i >= @array.len triples then ()
-  else
-    let (_, tmpObj, objPath) = @array.at triples i
-    if not (@cache.atomicRename tmpObj objPath) then
-      raise (IoError { message = "atomic rename failed for " ++ objPath })
-    else
-      commitDirectTriples triples (i + 1) n
+fn compileLlvmDirectUnitsWithSanitizer :
+  LlvmDirectToolchain -> LlvmChunkPolicy -> Array @llvm_inproc.InprocUnit -> Int -> String -> Bool -> Bool -> String -> SanitizeMode -> @llvm_inproc.LlvmStageTimings ! [IoError] with { Fs, Proc, Clock, @cache.CacheOs, Mut, Async, Env, Ffi }
+fn compileLlvmDirectUnitsWithSanitizer dt effChunk units _startIdx normTriple isWasm release optLevel sanitize =
+  @llvm_inproc.compileDirectUnits (directToolBins dt) (chunkKindInt effChunk) units normTriple isWasm release optLevel (sanitizeModeInt sanitize)
 
 fn linkLlvmDirectNativeWithSanitizer :
   LlvmDirectToolchain -> LlvmPipelinePolicy -> LlvmChunkPolicy -> String -> String ->
-  Array String -> Array String -> String -> String -> String -> Bool -> Bool -> String -> Bool -> String -> SanitizeMode -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut, Async, Env }
+  Array String -> Array String -> String -> String -> String -> Bool -> Bool -> String -> Bool -> String -> SanitizeMode -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut, Async, Env, Ffi }
 fn linkLlvmDirectNativeWithSanitizer dt policy effChunk globalV1 triple rawObjs libs rtLib rtBc binPath release noLto optLevel isSharedLib ltoDir sanitize =
   let sanOn = isSanitizeEnabled sanitize
   let sanRt = resolveSanitizerRuntimeFiles dt triple sanitize
@@ -325,7 +194,7 @@ fn linkLlvmDirectNativeWithSanitizer dt policy effChunk globalV1 triple rawObjs 
 
 fn linkLlvmDirectWasm :
   LlvmDirectToolchain -> LlvmPipelinePolicy -> LlvmChunkPolicy -> String ->
-  Array String -> String -> String -> String -> Bool -> Bool -> String -> Bool -> String -> Unit ! [IoError] with { Fs, Env, Proc, @cache.CacheOs, Mut, Async }
+  Array String -> String -> String -> String -> Bool -> Bool -> String -> Bool -> String -> Unit ! [IoError] with { Fs, Env, Proc, @cache.CacheOs, Mut, Async, Ffi }
 fn linkLlvmDirectWasm dt policy effChunk globalV1 rawObjs rtBc wasmPath optLevel release noLto ltoDir allowUndef extraExports =
   let useLto = isThinOrFullLtoChunk release noLto effChunk
   let rawRt = if useLto then selectRtInputByPolicy policy release "" rtBc else rtBc
@@ -361,7 +230,8 @@ fn llvmObjectSalt normTriple release noLto irFmt optLevel rtBc =
     else if noLto then "dev-nolto-" ++ optLevel
     else "dev-thinlto-" ++ optLevel
   let darwin = if @cache.isDarwinTriple normTriple then "-mno-outline" else ""
-  @cache.hashString ("llvm-v11-mono-s3-w1-sfunify1-o2bac6|" ++ normTriple ++ "|" ++ mode ++ darwin ++ "|" ++ irFmt ++ "|llvm-noclang|" ++ rtBc)
+  let modeTag = if @llvm_inproc.isExternalForced () then "|ext" else "|inproc"
+  @cache.hashString ("llvm-v11-mono-s3-w1-sfunify1-o2bac6|" ++ normTriple ++ "|" ++ mode ++ darwin ++ "|" ++ irFmt ++ "|llvm-noclang" ++ modeTag ++ "|" ++ rtBc)
 
 fn llvmObjectSaltWithPolicy : String -> Bool -> Bool -> String -> String -> String -> LlvmPipelinePolicy -> String with { @cache.CacheOs, Env }
 fn llvmObjectSaltWithPolicy normTriple release noLto irFmt optLevel rtBc llvmPolicy =
@@ -426,7 +296,7 @@ fn appendLlvmChunkedUnitsForOneAbi u chunks i fnMap closMap out =
 
 fn writeLlvmHelpersObjWithSanitizer :
   String -> String -> String -> Bool -> Bool -> Bool -> SanitizeMode ->
-  MutableArray String -> MutableArray (String, String, String) -> Ref -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut, Env }
+  MutableArray String -> MutableArray @llvm_inproc.InprocUnit -> Ref -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut, Env }
 fn writeLlvmHelpersObjWithSanitizer globalCacheDir normTriple salt isWasm release optSize sanitize objects triplesOut bytesRef =
   let helpersIr = @codegen_llvm.generateLlvmHelpersModule normTriple release optSize
   let _ = @ref.set bytesRef (@ref.get bytesRef + @str.len helpersIr)
@@ -437,12 +307,7 @@ fn writeLlvmHelpersObjWithSanitizer globalCacheDir normTriple salt isWasm releas
   let effHObj = if @fs.exists hObj then hObj else if @str.len roHObj > 0 && @fs.exists roHObj then roHObj else hObj
   let _ = @mutableArray.push objects effHObj
   if @fs.exists effHObj then ()
-  else
-    let tmp = @cache.uniqueTmpPath hObj
-    let stage = @fs.mkdtemp (@cli_driver_util.joinPath objDir ".tky-llvm-XXXXXX")
-    let llPath = @cli_driver_util.joinPath stage "helpers.ll"
-    let _ = @fs.writeFile llPath helpersIr
-    @mutableArray.push triplesOut (llPath, tmp, hObj)
+  else @mutableArray.push triplesOut (@llvm_inproc.InprocUnit { name = "helpers.ll", irText = helpersIr, tmpOut = @cache.uniqueTmpPath hObj, finalOut = hObj })
 
 fn markCoroExcludedL : @mir_coro.CoroProgramPlan -> (MutableMap String Bool, MutableMap String Bool) with { Mut }
 fn markCoroExcludedL coroPlan =
@@ -486,7 +351,7 @@ fn recordAosKeysLoop keys i seen order =
 
 fn writeLlvmAosSharedObjsWithSanitizer :
   String -> String -> String -> Bool -> Bool -> Bool -> SanitizeMode ->
-  Array String -> MutableArray String -> MutableArray (String, String, String) -> Ref -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut, Env }
+  Array String -> MutableArray String -> MutableArray @llvm_inproc.InprocUnit -> Ref -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut, Env }
 fn writeLlvmAosSharedObjsWithSanitizer helpersBaseDir normTriple salt isWasm release optSize sanitize rawKeys objects triplesOut bytesRef =
   if @array.len rawKeys == 0 then ()
   else
@@ -497,7 +362,7 @@ fn writeLlvmAosSharedObjsWithSanitizer helpersBaseDir normTriple salt isWasm rel
 
 fn writeLlvmAosSharedObjsLoop :
   String -> String -> String -> Bool -> Bool -> Bool -> Array String -> Int -> Int ->
-  MutableArray String -> MutableArray (String, String, String) -> Ref -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut, Env }
+  MutableArray String -> MutableArray @llvm_inproc.InprocUnit -> Ref -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut, Env }
 fn writeLlvmAosSharedObjsLoop objDir normTriple salt isWasm release optSize keys i n objects triplesOut bytesRef =
   if i < 0 || i >= n || i >= @array.len keys then ()
   else
@@ -513,12 +378,7 @@ fn writeLlvmAosSharedObjsLoop objDir normTriple salt isWasm release optSize keys
         let effAObj = if @fs.exists aObj then aObj else if @str.len roAObj > 0 && @fs.exists roAObj then roAObj else aObj
         let _ = @mutableArray.push objects effAObj
         if @fs.exists effAObj then ()
-        else
-          let tmp = @cache.uniqueTmpPath aObj
-          let stage = @fs.mkdtemp (@cli_driver_util.joinPath objDir ".tky-llvm-XXXXXX")
-          let llPath = @cli_driver_util.joinPath stage ("aos_" ++ sym ++ ".ll")
-          let _ = @fs.writeFile llPath aosIr
-          @mutableArray.push triplesOut (llPath, tmp, aObj)
+        else @mutableArray.push triplesOut (@llvm_inproc.InprocUnit { name = "aos_" ++ sym ++ ".ll", irText = aosIr, tmpOut = @cache.uniqueTmpPath aObj, finalOut = aObj })
     writeLlvmAosSharedObjsLoop objDir normTriple salt isWasm release optSize keys (i + 1) n objects triplesOut bytesRef
 
 fn emitUnitIrWorkerLoop :
@@ -569,7 +429,7 @@ fn makeEmptyIrSlots rem out =
 fn commitParallelUnitIrOrdered :
   Array (MissedNativeUnit, Bool, Map String @mir_parity.MirFnAbi, Map String @mir_parity.MirClosureAbi, Array String) ->
   Array (String, String, Array String) -> Int -> Int -> String -> String ->
-  MutableArray String -> MutableArray (String, String, String) -> Ref ->
+  MutableArray String -> MutableArray @llvm_inproc.InprocUnit -> Ref ->
   MutableMap String Int -> MutableArray String -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
 fn commitParallelUnitIrOrdered units results i n objKind objDirName objects triplesOut bytesRef aosSeen aosOrder =
   if i < 0 || i >= n || i >= @array.len units || i >= @array.len results then ()
@@ -584,12 +444,7 @@ fn commitParallelUnitIrOrdered units results i n objKind objDirName objects trip
     let _ = @mutableArray.push objects obj
     let _ =
       if @fs.exists obj then ()
-      else
-        let tmp = @cache.uniqueTmpPath obj
-        let stage = @fs.mkdtemp (@cli_driver_util.joinPath objDir ".tky-llvm-XXXXXX")
-        let llPath = @cli_driver_util.joinPath stage (u.safePath ++ ".ll")
-        let _ = @fs.writeFile llPath irCode
-        @mutableArray.push triplesOut (llPath, tmp, obj)
+      else @mutableArray.push triplesOut (@llvm_inproc.InprocUnit { name = u.safePath ++ ".ll", irText = irCode, tmpOut = @cache.uniqueTmpPath obj, finalOut = obj })
     commitParallelUnitIrOrdered units results (i + 1) n objKind objDirName objects triplesOut bytesRef aosSeen aosOrder
 
 fn emitLlvmUnitSourcesParallelMaps :
@@ -632,7 +487,7 @@ fn writeLlvmUnitSourcesWithExportsAndSanitizer :
   MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
   MutableMap String @mir_facts.MirFnEscapeMeta -> @mir_coro.CoroProgramPlan ->
   Array @mir.MirWasmForeignDecl -> String -> String -> String -> Bool -> Bool -> Bool -> SanitizeMode ->
-  MutableArray String -> MutableArray (String, String, String) -> Ref -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut, Env }
+  MutableArray String -> MutableArray @llvm_inproc.InprocUnit -> Ref -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut, Env }
 fn writeLlvmUnitSourcesWithExportsAndSanitizer helpersBaseDir units i n exports accumFastFns allArities escapeFns coroPlan wasmDecls normTriple salt objKind release optSize isSharedLib sanitize objects triplesOut bytesRef =
   let (exFns, exClos) = markCoroExcludedL coroPlan
   let expandedBuf = @mutableArray.new ()
@@ -648,20 +503,15 @@ fn writeLlvmUnitSourcesWithExportsAndSanitizer helpersBaseDir units i n exports 
   let aosSeen = @mutableMap.new ()
   let aosOrder = @mutableArray.new ()
   let objDirName = sanitizeObjDirName sanitize
-  (
-    let _ = writeLlvmUnitSourcesOrdered expanded 0 count accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow salt objKind objDirName objects triplesOut bytesRef aosSeen aosOrder
-    writeLlvmAosSharedObjsWithSanitizer helpersBaseDir normTriple salt (isWasm32LlvmTriple normTriple) emitRelease optSize sanitize (@mutableArray.toArray aosOrder) objects triplesOut bytesRef
-  )
-    |> catch
-      | IoError { message } ->
-        raise (IoError { message = @cli_driver_util.cleanUnitTriples (@mutableArray.toArray triplesOut) 0 message })
+  let _ = writeLlvmUnitSourcesOrdered expanded 0 count accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow salt objKind objDirName objects triplesOut bytesRef aosSeen aosOrder
+  writeLlvmAosSharedObjsWithSanitizer helpersBaseDir normTriple salt (isWasm32LlvmTriple normTriple) emitRelease optSize sanitize (@mutableArray.toArray aosOrder) objects triplesOut bytesRef
 
 fn writeLlvmUnitSourcesOrdered :
   Array (MissedNativeUnit, Bool, Map String @mir_parity.MirFnAbi, Map String @mir_parity.MirClosureAbi, Array String) -> Int -> Int ->
   MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
   MutableMap String @mir_facts.MirFnEscapeMeta -> @mir_coro.CoroProgramPlan ->
   Array @mir.MirWasmForeignDecl -> @codegen_llvm_rt.LlvmEmitOpts -> Bool -> MutableMap String Int -> MutableMap String Int ->
-  String -> String -> String -> MutableArray String -> MutableArray (String, String, String) -> Ref ->
+  String -> String -> String -> MutableArray String -> MutableArray @llvm_inproc.InprocUnit -> Ref ->
   MutableMap String Int -> MutableArray String -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
 fn writeLlvmUnitSourcesOrdered units i n accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow salt objKind objDirName objects triplesOut bytesRef aosSeen aosOrder =
   if i < 0 || i >= n || i >= @array.len units then ()
@@ -677,12 +527,7 @@ fn writeLlvmUnitSourcesOrdered units i n accumFastFns allArities escapeFns coroP
     let _ = @mutableArray.push objects obj
     let _ =
       if @fs.exists obj then ()
-      else
-        let tmp = @cache.uniqueTmpPath obj
-        let stage = @fs.mkdtemp (@cli_driver_util.joinPath objDir ".tky-llvm-XXXXXX")
-        let llPath = @cli_driver_util.joinPath stage (u.safePath ++ ".ll")
-        let _ = @fs.writeFile llPath irCode
-        @mutableArray.push triplesOut (llPath, tmp, obj)
+      else @mutableArray.push triplesOut (@llvm_inproc.InprocUnit { name = u.safePath ++ ".ll", irText = irCode, tmpOut = @cache.uniqueTmpPath obj, finalOut = obj })
     writeLlvmUnitSourcesOrdered units (i + 1) n accumFastFns allArities escapeFns coroPlan wasmDecls opts closedWorld crossFast crossSlow salt objKind objDirName objects triplesOut bytesRef aosSeen aosOrder
 
 fn resolveWasmRuntimeBc : Unit -> String with { Fs, Env }
@@ -702,7 +547,7 @@ fn finalizeWasmTargetArtifacts :
   LlvmDirectToolchain -> LlvmPipelinePolicy -> LlvmChunkPolicy -> String ->
   @types.CheckedWorkspace -> @mir.MirProgram -> String -> String -> Array String ->
   @pkg.ResolvedArtifactOpts -> Bool -> String -> Bool -> Bool -> String -> String ->
-  (String, String, Array String) ! [IoError] with { Fs, Env, Proc, @cache.CacheOs, Mut, Async }
+  (String, String, Array String) ! [IoError] with { Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async, Ffi }
 fn finalizeWasmTargetArtifacts dt llvmPolicy effChunk globalV1 checked mirProg buildDir finalWasm baseObjs artOpts forceEmitJs optLevel release noLto ltoDir stageBase =
   let isCm = artOpts.target == "wasm-cm"
   let wantJs = (not isCm) && (artOpts.emitJs || forceEmitJs)
@@ -737,11 +582,8 @@ fn finalizeWasmTargetArtifacts dt llvmPolicy effChunk globalV1 checked mirProg b
             if @array.len mirProg.wasmForeignDecls > 0 && @array.len parsedWits > 0 then
               let cmImpIr = @wasm_glue.emitCmCommandImportsIr mirProg.wasmForeignDecls parsedWits
               if @str.len cmImpIr > 0 then
-                let impLl = @cli_driver_util.joinPath stageDir "cm_imports.ll"
                 let impObj = @cli_driver_util.joinPath stageDir "cm_imports.o"
-                let _ = @fs.writeFile impLl cmImpIr
-                let impTmp = @cache.uniqueTmpPath impObj
-                let _ = compileLlvmDirectTriples dt effChunk [(impLl, impTmp, impObj)] 0 "wasm32-unknown-unknown" true release optLevel
+                let _ = compileLlvmDirectSingleUnitWithSanitizer dt effChunk (@llvm_inproc.InprocUnit { name = "cm_imports.ll", irText = cmImpIr, tmpOut = @cache.uniqueTmpPath impObj, finalOut = impObj }) "wasm32-unknown-unknown" true release optLevel SanitizeNone
                 let allObjs = @mutableArray.fromArray baseObjs
                 let _ = @mutableArray.push allObjs impObj
                 @mutableArray.toArray allObjs
@@ -761,11 +603,8 @@ fn finalizeWasmTargetArtifacts dt llvmPolicy effChunk globalV1 checked mirProg b
             (finalWasm, "", [finalWasm])
         else
           let (cmIr, cmExports) = @wasm_glue.emitCmLibraryExportsIr mirProg checked
-          let cmLl = @cli_driver_util.joinPath stageDir "cm_exports.ll"
           let cmObj = @cli_driver_util.joinPath stageDir "cm_exports.o"
-          let _ = @fs.writeFile cmLl cmIr
-          let cmTmp = @cache.uniqueTmpPath cmObj
-          let _ = compileLlvmDirectTriples dt effChunk [(cmLl, cmTmp, cmObj)] 0 "wasm32-unknown-unknown" true release optLevel
+          let _ = compileLlvmDirectSingleUnitWithSanitizer dt effChunk (@llvm_inproc.InprocUnit { name = "cm_exports.ll", irText = cmIr, tmpOut = @cache.uniqueTmpPath cmObj, finalOut = cmObj }) "wasm32-unknown-unknown" true release optLevel SanitizeNone
           let allObjs = @mutableArray.fromArray baseObjs
           let _ = @mutableArray.push allObjs cmObj
           let coreWasm = @cli_driver_util.joinPath stageDir "cm_core.wasm"
@@ -847,7 +686,7 @@ fn emitHotReloadExportAliasesIr exps =
 pub fn buildLlvmSingle :
   @cli_driver_foreign.NativeInputs -> @pkg.WorkspaceGraph -> String -> String -> String -> String ->
   @pkg.ResolvedArtifactOpts -> Bool -> Bool -> Bool -> Bool -> Bool -> String -> Bool -> Bool -> Bool -> String -> Bool -> String -> SanitizeMode ->
-  (String, String, Array String, @cache.BuildTimings) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+  (String, String, Array String, @cache.BuildTimings) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async, Ffi }
 pub fn buildLlvmSingle inputs graph dir buildDir outBinOverride globalV1 artOpts forceEmitJs emitGo emitShared enableAppKit emitLlvm irFmtFlag release noLto quiet normTriple isCross rtLib sanitize =
   let tFe0 = @clock.nowMs ()
   let checked = @types.checkWorkspaceWithMode graph @types.ModeNormal
@@ -917,7 +756,15 @@ pub fn buildLlvmSingle inputs graph dir buildDir outBinOverride globalV1 artOpts
         if emitLlvm && @str.len outBinOverride > 0 then outBinOverride
         else @cli_driver_util.joinPath llvmDir (stem ++ ".bc")
       let _ = @cli_driver_util.requireLinkFree "bitcode output" bcOut
-      let _ = runLlvmAs dt llPath bcOut
+      let bcCfg = @llvm_inproc.makeBitcodeConfig effTriple (if isWasm then defaultWasmMattr else "")
+      let bcOk =
+        if @llvm_inproc.canUseInproc 1 then
+          match @llvm_inproc.compileSingleUnitInproc bcCfg (@llvm_inproc.InprocUnit { name = stem ++ ".ll", irText = irCode, tmpOut = bcOut, finalOut = bcOut }) with
+            | @llvm_inproc.InprocOk _ -> true
+            | @llvm_inproc.InprocFallback _ -> false
+            | @llvm_inproc.InprocFailed msg -> raise (IoError { message = msg })
+        else false
+      let _ = if not bcOk then runLlvmAs dt llPath bcOut else ()
       bcOut
     else llPath
   let _ =
@@ -950,11 +797,8 @@ pub fn buildLlvmSingle inputs graph dir buildDir outBinOverride globalV1 artOpts
     let objPath = @cli_driver_util.joinPath llvmDir (stem ++ sanitizeBackendSuffix sanitize ++ ".o")
     let _ = @cli_driver_util.requireLinkFree "object output" objPath
     let effChunk = effectiveChunkPolicyForMode llvmPolicy release effNoLto irFmt
-    let stage = @fs.mkdtemp (@cli_driver_util.joinPath llvmDir ".tky-llvm-s-XXXXXX")
-    let stageLl = @cli_driver_util.joinPath stage (stem ++ ".ll")
-    let _ = @fs.writeFile stageLl irCode
-    let objTmp = @cache.uniqueTmpPath objPath
-    let _ = compileLlvmDirectTriplesWithSanitizer dt effChunk [(stageLl, objTmp, objPath)] 0 effTriple isWasm release optLevel sanitize
+    let llvmSt = compileLlvmDirectSingleUnitWithSanitizer dt effChunk (@llvm_inproc.InprocUnit { name = stem ++ ".ll", irText = irCode, tmpOut = @cache.uniqueTmpPath objPath, finalOut = objPath }) effTriple isWasm release optLevel sanitize
+    let tObj1 = @clock.nowMs ()
     let (primOut, secOut, outs) =
       if isWasm then
         finalizeWasmTargetArtifacts dt llvmPolicy effChunk effGlobal checked mirProg buildDir outBin [objPath] artOpts forceEmitJs optLevel release effNoLto "" llvmDir
@@ -972,12 +816,8 @@ pub fn buildLlvmSingle inputs graph dir buildDir outBinOverride globalV1 artOpts
               entryFn = ""
             }
             let libIrCode = @codegen_llvm.generateLlvmWithCoroPlan libProg optMeta coroPlan opts
-            let libStage = @fs.mkdtemp (@cli_driver_util.joinPath llvmDir ".tky-llvm-lib-XXXXXX")
-            let libLl = @cli_driver_util.joinPath libStage (stem ++ "_lib.ll")
             let libObj = @cli_driver_util.joinPath llvmDir (stem ++ "_lib.o")
-            let _ = @fs.writeFile libLl libIrCode
-            let libObjTmp = @cache.uniqueTmpPath libObj
-            let _ = compileLlvmDirectTriplesWithSanitizer dt ChunkPolicyC4ObjOptOnly [(libLl, libObjTmp, libObj)] 0 effTriple false true "-O2" sanitize
+            let _ = compileLlvmDirectSingleUnitWithSanitizer dt ChunkPolicyC4ObjOptOnly (@llvm_inproc.InprocUnit { name = stem ++ "_lib.ll", irText = libIrCode, tmpOut = @cache.uniqueTmpPath libObj, finalOut = libObj }) effTriple false true "-O2" sanitize
             let _ = @cli_driver_util.requireLinkFree "static library output" staticLib
             runLlvmAr dt staticLib [libObj]
           else ()
@@ -996,6 +836,7 @@ pub fn buildLlvmSingle inputs graph dir buildDir outBinOverride globalV1 artOpts
         let _ = @cli_driver_util.appendStrings goOutFiles 0 (@array.len goOutFiles) outVec
         (outBin, "", @mutableArray.toArray outVec)
     let tLink1 = @clock.nowMs ()
+    let _ = @llvm_inproc.emitLlvmProfile (@llvm_inproc.withLlvmStageContext llvmSt 1 (@str.len irCode) (tCg1 - tMir1) (tLink1 - tObj1))
     (primOut, secOut, outs, @cache.BuildTimings {
       discoverCacheMs = 0, frontendMs = tFe1 - tFe0, mirOptMs = tMir1 - tFe1,
       codegenEmitMs = tCg1 - tMir1, linkMs = tLink1 - tCg1, totalMs = 0,
@@ -1006,7 +847,7 @@ pub fn tryBuildLlvmIncremental :
   @cli_driver_foreign.NativeInputs -> Bool ->
   String -> String -> Array @pkg.PackageInfo -> Map String Int -> @cache.CachePlan -> String -> String -> String -> String ->
   @pkg.ResolvedArtifactOpts -> Bool -> String -> Bool -> Bool -> Bool -> Bool -> String -> Bool -> String -> Map String String -> SanitizeMode ->
-  (Bool, String, String, Array String, @cache.BuildTimings, @cache.PhaseProfile) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
+  (Bool, String, String, Array String, @cache.BuildTimings, @cache.PhaseProfile) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async, Ffi }
 pub fn tryBuildLlvmIncremental inputs enableAppKit modName rootDir pkgs byPathMap plan dir buildDir outBinOverride globalV1 artOpts forceEmitJs irFmtFlag release noLto noCache quiet normTriple isCross rtLib fileContentsMap sanitize =
   let profOn = @cache.isPhaseProfileEnabled ()
   if not (@cli_driver_frontend.hasMainPkgInfo pkgs 0 (@array.len pkgs)) then
@@ -1145,31 +986,26 @@ pub fn tryBuildLlvmIncremental inputs enableAppKit modName rootDir pkgs byPathMa
               let aosSeen = @mutableMap.new ()
               let aosOrder = @mutableArray.new ()
               let objDirName = sanitizeObjDirName sanitize
-              (
-                let fastSnap = @mutableMap.toMap accumFastFns
-                let aritiesSnap = @mutableMap.toMap allArities
-                let escSnap = @mutableMap.toMap escapeFns
-                let coroFnsSnap = @mutableMap.toMap coroPlan.coroFns
-                let coroClosSnap = @mutableMap.toMap coroPlan.coroClosures
-                let canSuspFnsSnap = @mutableMap.toMap coroPlan.analysis.canSuspendFns
-                let canSuspClosSnap = @mutableMap.toMap coroPlan.analysis.canSuspendClosures
-                let pureForSnap = @mutableMap.toMap coroPlan.analysis.pureForeignSyms
-                let crossFastSnap = @mutableMap.toMap crossFast
-                let crossSlowSnap = @mutableMap.toMap crossSlow
-                let results =
-                  emitLlvmUnitSourcesParallelMaps
-                    expanded count
-                    fastSnap aritiesSnap escSnap
-                    coroFnsSnap coroClosSnap
-                    canSuspFnsSnap canSuspClosSnap
-                    pureForSnap
-                    raw.wasmForeignDecls emitOpts closedWorld crossFastSnap crossSlowSnap salt
-                let _ = commitParallelUnitIrOrdered expanded results 0 count objKind objDirName linkObjs triples irBytesRef aosSeen aosOrder
-                writeLlvmAosSharedObjsWithSanitizer helpersDir effTriple salt (isWasm32LlvmTriple effTriple) emitRelease optSize sanitize (@mutableArray.toArray aosOrder) linkObjs triples irBytesRef
-              )
-                |> catch
-                  | IoError { message } ->
-                    raise (IoError { message = @cli_driver_util.cleanUnitTriples (@mutableArray.toArray triples) 0 message })
+              let fastSnap = @mutableMap.toMap accumFastFns
+              let aritiesSnap = @mutableMap.toMap allArities
+              let escSnap = @mutableMap.toMap escapeFns
+              let coroFnsSnap = @mutableMap.toMap coroPlan.coroFns
+              let coroClosSnap = @mutableMap.toMap coroPlan.coroClosures
+              let canSuspFnsSnap = @mutableMap.toMap coroPlan.analysis.canSuspendFns
+              let canSuspClosSnap = @mutableMap.toMap coroPlan.analysis.canSuspendClosures
+              let pureForSnap = @mutableMap.toMap coroPlan.analysis.pureForeignSyms
+              let crossFastSnap = @mutableMap.toMap crossFast
+              let crossSlowSnap = @mutableMap.toMap crossSlow
+              let results =
+                emitLlvmUnitSourcesParallelMaps
+                  expanded count
+                  fastSnap aritiesSnap escSnap
+                  coroFnsSnap coroClosSnap
+                  canSuspFnsSnap canSuspClosSnap
+                  pureForSnap
+                  raw.wasmForeignDecls emitOpts closedWorld crossFastSnap crossSlowSnap salt
+              let _ = commitParallelUnitIrOrdered expanded results 0 count objKind objDirName linkObjs triples irBytesRef aosSeen aosOrder
+              writeLlvmAosSharedObjsWithSanitizer helpersDir effTriple salt (isWasm32LlvmTriple effTriple) emitRelease optSize sanitize (@mutableArray.toArray aosOrder) linkObjs triples irBytesRef
             else
               writeLlvmUnitSourcesWithExportsAndSanitizer helpersDir missedOpt 0 (@array.len missedOpt) raw.exports accumFastFns allArities escapeFns coroPlan raw.wasmForeignDecls effTriple salt objKind release optSize unitClosedWorld sanitize linkObjs triples irBytesRef
           let tEmit1 = @clock.nowMs ()
@@ -1179,7 +1015,7 @@ pub fn tryBuildLlvmIncremental inputs enableAppKit modName rootDir pkgs byPathMa
               @io.eprintln ("[llvm-stats] mode=inc chunks=" ++ @int.toString (@mutableArray.len linkObjs) ++ " ir_bytes=" ++ @int.toString (@ref.get irBytesRef) ++ " format=" ++ irFmt)
             else ()
           let ltoDir = if (not effNoLto) && (not noCache) then @cli_driver_util.joinPath3 effGlobal (if release then "thinlto-llvm" else "thinlto-llvm-dev") effTriple else ""
-          let _ = compileLlvmDirectTriplesWithSanitizer dt effChunk tripleList 0 effTriple isWasm release optLevel sanitize
+          let llvmSt = compileLlvmDirectUnitsWithSanitizer dt effChunk tripleList 0 effTriple isWasm release optLevel sanitize
           let tD1 = @clock.nowMs ()
           let (pOut, sOut, oList) =
             if isWasm then
@@ -1190,7 +1026,9 @@ pub fn tryBuildLlvmIncremental inputs enableAppKit modName rootDir pkgs byPathMa
             else
               let _ = linkLlvmDirectNativeWithSanitizer dt llvmPolicy effChunk effGlobal effTriple (@mutableArray.toArray linkObjs) linkLibs rtLib rtBc binPath release effNoLto optLevel isSharedLib ltoDir sanitize
               (binPath, "", [binPath])
-          (pOut, sOut, oList, tEmit1 - tCg0, tD1 - tEmit1, @clock.nowMs () - tD1)
+          let linkMs = @clock.nowMs () - tD1
+          let _ = @llvm_inproc.emitLlvmProfile (@llvm_inproc.withLlvmStageContext llvmSt (@array.len tripleList) (@ref.get irBytesRef) (tEmit1 - tCg0) linkMs)
+          (pOut, sOut, oList, tEmit1 - tCg0, tD1 - tEmit1, linkMs)
         ) |> catch
           | IoError { message } ->
             let _ = if @str.len scratchDir > 0 then @cli_driver_util.removeDirQuiet scratchDir else ()

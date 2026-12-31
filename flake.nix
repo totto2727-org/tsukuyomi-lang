@@ -107,6 +107,7 @@
               for tool in tky tkyx wasmtime wasm-tools wac llvm-as opt llc llvm-ar ld.lld ld64.lld wasm-ld fslc fslc-lsp fsl-testgen fsl-testgen-target-tky ael; do
                 test -x "$out/bin/$tool"
               done
+              test -e "$out/lib/libLLVM${final.stdenv.hostPlatform.extensions.sharedLibrary}"
               "$out/bin/tky" --version
               "$out/bin/fslc" --version
               "$out/bin/fsl-testgen" --version

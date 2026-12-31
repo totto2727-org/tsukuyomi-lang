@@ -1,0 +1,324 @@
+-- In-process libLLVM-23 compilation driver, result parser, and phase timing formatter (@llvm_inproc).
+
+pub(all) record InprocUnit {
+  name : String,
+  irText : String,
+  tmpOut : String,
+  finalOut : String
+}
+
+pub(all) record InprocConfig {
+  triple : String,
+  mcpu : String,
+  mattr : String,
+  passes : String,
+  cgOptLevel : Int,
+  relocPic : Bool,
+  emitMode : Int,
+  sanitizeMode : Int,
+  inlineThreshold : Int,
+  disableOutliner : Bool
+}
+
+pub(all) record LlvmStageTimings {
+  mode : String,
+  units : Int,
+  irBytes : Int,
+  irEmitMs : Int,
+  llvmWallMs : Int,
+  parseUs : Int,
+  passesUs : Int,
+  emitUs : Int,
+  linkMs : Int
+}
+
+pub(all) type InprocBatchOutcome =
+  | InprocOk LlvmStageTimings
+  | InprocFallback String
+  | InprocFailed String
+
+pub(all) type InprocSingleOutcome =
+  | SingleOk (Int, Int, Int)
+  | SingleUnavailable String
+  | SingleFailed String
+
+pub fn externalStageTimings : Int -> Int -> LlvmStageTimings
+pub fn externalStageTimings units wallMs =
+  LlvmStageTimings {
+    mode = "external",
+    units = units,
+    irBytes = 0,
+    irEmitMs = 0,
+    llvmWallMs = if wallMs < 0 then 0 else wallMs,
+    parseUs = 0,
+    passesUs = 0,
+    emitUs = 0,
+    linkMs = 0
+  }
+
+pub fn makeBitcodeConfig : String -> String -> InprocConfig
+pub fn makeBitcodeConfig triple mattr =
+  InprocConfig {
+    triple = triple,
+    mcpu = "",
+    mattr = mattr,
+    passes = "",
+    cgOptLevel = 0,
+    relocPic = false,
+    emitMode = 1,
+    sanitizeMode = 0,
+    inlineThreshold = -1,
+    disableOutliner = false
+  }
+
+pub fn emptyLlvmStageTimings : String -> LlvmStageTimings
+pub fn emptyLlvmStageTimings mode =
+  LlvmStageTimings {
+    mode = mode,
+    units = 0,
+    irBytes = 0,
+    irEmitMs = 0,
+    llvmWallMs = 0,
+    parseUs = 0,
+    passesUs = 0,
+    emitUs = 0,
+    linkMs = 0
+  }
+
+pub fn withLlvmStageContext : LlvmStageTimings -> Int -> Int -> Int -> Int -> LlvmStageTimings
+pub fn withLlvmStageContext st units irBytes irEmitMs linkMs =
+  LlvmStageTimings {
+    mode = st.mode,
+    units = units,
+    irBytes = irBytes,
+    irEmitMs = irEmitMs,
+    llvmWallMs = st.llvmWallMs,
+    parseUs = st.parseUs,
+    passesUs = st.passesUs,
+    emitUs = st.emitUs,
+    linkMs = linkMs
+  }
+
+pub fn isExternalForced : Unit -> Bool with { Env }
+pub fn isExternalForced () =
+  @str.trim (@env.getOr "TKY_LLVM_EXTERNAL" "") == "1"
+
+pub fn canUseInproc : Int -> Bool with { Env, Ffi }
+pub fn canUseInproc emitMode =
+  if isExternalForced () then false
+  else if not (nativeIsAvailable ()) then false
+  else emitMode != 2 || nativeHasThinLto ()
+
+pub fn parseInprocResult : String -> InprocSingleOutcome
+pub fn parseInprocResult raw =
+  if @str.startsWith raw "OK:" then
+    let rest = @str.sliceClamped raw 3 (@str.len raw)
+    let parts = @str.split rest ":"
+    if @array.len parts >= 3 then
+      let p = @str.parseIntOr (@array.at parts 0) 0
+      let pa = @str.parseIntOr (@array.at parts 1) 0
+      let e = @str.parseIntOr (@array.at parts 2) 0
+      SingleOk (
+        if p < 0 then 0 else p,
+        if pa < 0 then 0 else pa,
+        if e < 0 then 0 else e
+      )
+    else
+      SingleOk (0, 0, 0)
+  else if @str.startsWith raw "UNAVAILABLE:" then
+    SingleUnavailable (@str.sliceClamped raw 12 (@str.len raw))
+  else if @str.startsWith raw "ERR:" then
+    SingleFailed (@str.sliceClamped raw 4 (@str.len raw))
+  else
+    SingleFailed raw
+
+fn foldBatchResults : Array InprocSingleOutcome -> Int -> Int -> Int -> Int -> String -> String -> InprocBatchOutcome
+fn foldBatchResults xs i parseSum passesSum emitSum fallbackMsg errMsg =
+  if i < 0 || i >= @array.len xs then
+    if @str.len fallbackMsg > 0 then InprocFallback fallbackMsg
+    else if @str.len errMsg > 0 then InprocFailed errMsg
+    else
+      InprocOk (LlvmStageTimings {
+        mode = "inproc",
+        units = @array.len xs,
+        irBytes = 0,
+        irEmitMs = 0,
+        llvmWallMs = 0,
+        parseUs = parseSum,
+        passesUs = passesSum,
+        emitUs = emitSum,
+        linkMs = 0
+      })
+  else
+    match @array.at xs i with
+      | SingleOk (p, pa, e) ->
+        foldBatchResults xs (i + 1) (parseSum + p) (passesSum + pa) (emitSum + e) fallbackMsg errMsg
+      | SingleUnavailable msg ->
+        let nextFb = if @str.len fallbackMsg > 0 then fallbackMsg else msg
+        foldBatchResults xs (i + 1) parseSum passesSum emitSum nextFb errMsg
+      | SingleFailed msg ->
+        let nextErr = if @str.len errMsg > 0 then errMsg ++ "\n" ++ msg else msg
+        foldBatchResults xs (i + 1) parseSum passesSum emitSum fallbackMsg nextErr
+
+fn compileOneUnit : InprocConfig -> InprocUnit -> InprocSingleOutcome with { Ffi, Fs }
+fn compileOneUnit cfg u =
+  let raw =
+    nativeCompileIr
+      u.irText
+      (@str.len u.irText)
+      u.name
+      u.tmpOut
+      cfg.triple
+      cfg.mcpu
+      cfg.mattr
+      cfg.passes
+      cfg.cgOptLevel
+      (if cfg.relocPic then 1 else 0)
+      cfg.emitMode
+      cfg.sanitizeMode
+      cfg.inlineThreshold
+      (if cfg.disableOutliner then 1 else 0)
+  parseInprocResult raw
+
+fn drainInprocUnits : Ref -> InprocConfig -> Array InprocUnit -> Int -> MutableArray InprocSingleOutcome -> Array InprocSingleOutcome with { Ffi, Fs, Mut }
+fn drainInprocUnits cursor cfg units n acc =
+  let idx = @ref.inc cursor - 1
+  if idx < 0 || idx >= n || idx >= @array.len units then @mutableArray.toArray acc
+  else
+    let _ = @mutableArray.push acc (compileOneUnit cfg (@array.at units idx))
+    drainInprocUnits cursor cfg units n acc
+
+fn foldOutcomeBuckets : Array (Array InprocSingleOutcome) -> Int -> Int -> Int -> Int -> Int -> String -> String -> InprocBatchOutcome
+fn foldOutcomeBuckets buckets bi count parseSum passesSum emitSum fallbackMsg errMsg =
+  if bi < 0 || bi >= @array.len buckets then
+    if @str.len fallbackMsg > 0 then InprocFallback fallbackMsg
+    else if @str.len errMsg > 0 then InprocFailed errMsg
+    else
+      InprocOk (LlvmStageTimings {
+        mode = "inproc",
+        units = count,
+        irBytes = 0,
+        irEmitMs = 0,
+        llvmWallMs = 0,
+        parseUs = parseSum,
+        passesUs = passesSum,
+        emitUs = emitSum,
+        linkMs = 0
+      })
+  else
+    let b = @array.at buckets bi
+    match foldBatchResults b 0 parseSum passesSum emitSum fallbackMsg errMsg with
+      | InprocOk st ->
+        foldOutcomeBuckets buckets (bi + 1) count st.parseUs st.passesUs st.emitUs fallbackMsg errMsg
+      | InprocFallback msg ->
+        let nextFb = if @str.len fallbackMsg > 0 then fallbackMsg else msg
+        foldOutcomeBuckets buckets (bi + 1) count parseSum passesSum emitSum nextFb errMsg
+      | InprocFailed msg ->
+        let nextErr = if @str.len errMsg > 0 then errMsg ++ "\n" ++ msg else msg
+        foldOutcomeBuckets buckets (bi + 1) count parseSum passesSum emitSum fallbackMsg nextErr
+
+pub fn compileSingleUnitInproc : InprocConfig -> InprocUnit -> InprocBatchOutcome with { Clock, Ffi, Fs }
+pub fn compileSingleUnitInproc cfg u =
+  let t0 = @clock.nowMs ()
+  let outcome = compileOneUnit cfg u
+  let wallMs = @clock.nowMs () - t0
+  match outcome with
+    | SingleOk (p, pa, e) ->
+      InprocOk (LlvmStageTimings {
+        mode = "inproc",
+        units = 1,
+        irBytes = 0,
+        irEmitMs = 0,
+        llvmWallMs = if wallMs < 0 then 0 else wallMs,
+        parseUs = p,
+        passesUs = pa,
+        emitUs = e,
+        linkMs = 0
+      })
+    | SingleUnavailable msg -> InprocFallback msg
+    | SingleFailed msg -> InprocFailed msg
+
+pub fn compileUnitsInproc : InprocConfig -> Array InprocUnit -> InprocBatchOutcome with { Clock, Ffi, Fs, Mut, Async }
+pub fn compileUnitsInproc cfg units =
+  let n = @array.len units
+  if n == 0 then InprocOk (emptyLlvmStageTimings "inproc")
+  else
+    let t0 = @clock.nowMs ()
+    let jobs = @parallelism.jobs ()
+    let folded =
+      if n == 1 || jobs <= 1 then
+        let outcomes = @array.map (\u -> compileOneUnit cfg u) units
+        foldBatchResults outcomes 0 0 0 0 "" ""
+      else
+        let w0 = if jobs < n then jobs else n
+        let workers = if w0 > 64 then 64 else w0
+        let cursor = @ref.new 0
+        let buckets = @array.parallelFillChunked 1 workers (\_ -> drainInprocUnits cursor cfg units n (@mutableArray.new ()))
+        foldOutcomeBuckets buckets 0 n 0 0 0 "" ""
+    let wallMs = @clock.nowMs () - t0
+    match folded with
+      | InprocOk st ->
+        InprocOk (LlvmStageTimings {
+          mode = st.mode,
+          units = st.units,
+          irBytes = st.irBytes,
+          irEmitMs = st.irEmitMs,
+          llvmWallMs = if wallMs < 0 then 0 else wallMs,
+          parseUs = st.parseUs,
+          passesUs = st.passesUs,
+          emitUs = st.emitUs,
+          linkMs = st.linkMs
+        })
+      | other -> other
+
+pub fn compileBcFileInproc : String -> String -> InprocConfig -> InprocSingleOutcome with { Ffi, Fs }
+pub fn compileBcFileInproc inBcPath outPath cfg =
+  let raw =
+    nativeCompileBcFile
+      inBcPath
+      outPath
+      cfg.triple
+      cfg.mcpu
+      cfg.mattr
+      cfg.passes
+      cfg.cgOptLevel
+      (if cfg.relocPic then 1 else 0)
+      cfg.emitMode
+      cfg.sanitizeMode
+      (if cfg.disableOutliner then 1 else 0)
+  parseInprocResult raw
+
+fn nonNeg : Int -> Int
+fn nonNeg v = if v < 0 then 0 else v
+
+fn pushKv : MutableBuffer -> String -> Int -> String -> Unit with { Mut }
+fn pushKv buf k v suffix =
+  let _ = @mutableBuffer.pushStr buf k
+  let _ = @mutableBuffer.pushStr buf (@int.toString (nonNeg v))
+  @mutableBuffer.pushStr buf suffix
+
+pub fn formatLlvmProfileLine : LlvmStageTimings -> String
+pub fn formatLlvmProfileLine st =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf "[profile:llvm] mode="
+    let _ = @mutableBuffer.pushStr buf st.mode
+    let _ = @mutableBuffer.pushStr buf " "
+    let _ = pushKv buf "units=" st.units " "
+    let _ = pushKv buf "ir_bytes=" st.irBytes " "
+    let _ = pushKv buf "ir_emit=" st.irEmitMs "ms "
+    let _ = pushKv buf "llvm_wall=" st.llvmWallMs "ms "
+    let _ = pushKv buf "parse_cpu=" (nonNeg st.parseUs / 1000) "ms "
+    let _ = pushKv buf "passes_cpu=" (nonNeg st.passesUs / 1000) "ms "
+    let _ = pushKv buf "emit_cpu=" (nonNeg st.emitUs / 1000) "ms "
+    let _ = pushKv buf "parse_us=" st.parseUs " "
+    let _ = pushKv buf "passes_us=" st.passesUs " "
+    let _ = pushKv buf "emit_us=" st.emitUs " "
+    let _ = pushKv buf "link=" st.linkMs "ms"
+    @mutableBuffer.toString buf)
+
+pub fn emitLlvmProfile : LlvmStageTimings -> Unit with { Env, Io }
+pub fn emitLlvmProfile st =
+  if @cache.isPhaseProfileEnabled () then
+    @io.eprintln (formatLlvmProfileLine st)
+  else ()

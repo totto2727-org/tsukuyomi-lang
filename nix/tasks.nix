@@ -45,6 +45,8 @@ let
         "${coreBridges.wasmtime}/lib/libtky_wasmtime_bridge.a";
       "libtky_wasmtime_bridge.a" = "${coreBridges.wasmtime}/lib/libtky_wasmtime_bridge.a";
       "preview.o" = "${coreBridges.preview}/lib/preview.o";
+      "tsukuyomi/compiler/llvm_inproc#llvm_inproc" = "${coreBridges.llvm_inproc}/lib/tky_llvm_inproc.o";
+      "tky_llvm_inproc.o" = "${coreBridges.llvm_inproc}/lib/tky_llvm_inproc.o";
       "std/compress#compress_component" = "${wasmComponents.compress}/compress.component.wasm";
       "compress.component.wasm" = "${wasmComponents.compress}/compress.component.wasm";
       "std/ui_media#image_component" = "${wasmComponents.image}/image.component.wasm";
@@ -74,6 +76,8 @@ let
       TKY_ROLLDOWN = "${js.rolldownCli}/bin/rolldown";
       TKY_VSCODE_NODE_MODULES = "${js.vscodeClient}/node_modules";
       TKY_LLVM_BIN_DIR = "${hermeticLlvm}/bin";
+      TKY_LIBLLVM_PATH = "${hermeticLlvm}/lib/libLLVM${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
+      TKY_LLVM_THINLTO_PATH = "${coreBridges.llvm_thinlto}/lib/libtky_llvm_thinlto${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
       TKY_LLVM_SANITIZER_RT_DIR = hermeticLlvm.passthru.sanitizerRtDir;
       TKY_WASM_TOOLS = "${pkgs.wasm-tools}/bin/wasm-tools";
       TKY_WASMTIME = "${pkgs.wasmtime}/bin/wasmtime";
