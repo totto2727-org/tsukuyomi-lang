@@ -99,7 +99,7 @@ let
         runHook postInstall
       '';
     };
-  zigArch = if stdenv.hostPlatform.isAarch64 then "aarch64" else "x86_64";
+  zigArch = stdenv.hostPlatform.parsed.cpu.name;
   zigTarget =
     if stdenv.hostPlatform.isDarwin then
       "${zigArch}-macos.${stdenv.hostPlatform.darwinMinVersion or "14.0"}"
@@ -154,7 +154,6 @@ let
     source: header:
     let
       name = lib.removeSuffix ".zig" (baseNameOf source);
-      darwin = stdenv.hostPlatform.isDarwin;
     in
     stdenv.mkDerivation {
       pname = name;
@@ -173,7 +172,7 @@ let
         cp ${source} ${name}.zig
         unset NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS
         zig build-obj -j1 -O ReleaseSmall -fno-unwind-tables -fstrip -ffunction-sections -fdata-sections -fPIC -lc -mcpu=baseline \
-          ${lib.optionalString darwin "-target ${zigTarget}"} \
+          -target ${zigTarget} \
           ${name}.zig -femit-bin=${name}.o
       '';
       installPhase = ''
@@ -207,7 +206,7 @@ let
       mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR"
       unset NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS
       zig build-obj -O ReleaseFast -mcpu=baseline -lc -fPIC -fno-unwind-tables -fstrip -ffunction-sections -fdata-sections \
-        ${lib.optionalString stdenv.hostPlatform.isDarwin "-target ${zigTarget}"} \
+        -target ${zigTarget} \
         -j"''${NIX_BUILD_CORES:-1}" \
         --name tky_rt -femit-llvm-bc=libtky_rt.raw.bc -fno-emit-bin zig/root.zig
       "${hermeticLlvm}/bin/opt" -passes="default<O2>" --thinlto-bc libtky_rt.raw.bc -o libtky_rt.bc
@@ -238,10 +237,18 @@ let
   ibex = rust "tky-ibex-bridge" "libtky_ibex.a";
   coreRuntimeBundle = runCommand "tsukuyomi-core-runtime" { } ''
     mkdir -p "$out/lib" "$out/include"
-    ${lib.concatMapStringsSep "\n" (p: ''
-      if [ -d "${p}/lib" ]; then cp -RL "${p}/lib/." "$out/lib/"; fi
-      if [ -d "${p}/include" ]; then cp -RL "${p}/include/." "$out/include/"; fi
-    '') [ runtime go kotlin swift ]}
+    ${lib.concatMapStringsSep "\n"
+      (p: ''
+        if [ -d "${p}/lib" ]; then cp -RL "${p}/lib/." "$out/lib/"; fi
+        if [ -d "${p}/include" ]; then cp -RL "${p}/include/." "$out/include/"; fi
+      '')
+      [
+        runtime
+        go
+        kotlin
+        swift
+      ]
+    }
   '';
 in
 {

@@ -18,10 +18,8 @@ let
     in
     if target == "native" then
       builtins.elem "native" ts || builtins.elem hostOs ts
-    else if target == "macos" then
-      stdenv.hostPlatform.isDarwin && (builtins.elem "native" ts || builtins.elem "macos" ts)
-    else if target == "linux" then
-      stdenv.hostPlatform.isLinux && (builtins.elem "native" ts || builtins.elem "linux" ts)
+    else if target == "macos" || target == "linux" then
+      target == hostOs && (builtins.elem "native" ts || builtins.elem target ts)
     else
       builtins.elem target ts;
   resolveAttrPath =
@@ -69,9 +67,9 @@ let
           in
           if sub == "" then toString base else "${toString base}/${sub}"
       ) (lock.modules or { });
-      activeArtifacts = lib.filterAttrs (
-        _: art: lib.any (t: artifactMatchesTarget t art) targets
-      ) (lock.artifacts or { });
+      activeArtifacts = lib.filterAttrs (_: art: lib.any (t: artifactMatchesTarget t art) targets) (
+        lock.artifacts or { }
+      );
       artifactMap = lib.mapAttrs (
         key: art:
         if artifactOverrides ? ${key} then
@@ -176,8 +174,12 @@ let
           export HOME="$TMPDIR"
           export TKY_CACHE_DIR="$TMPDIR/tky-cache"
           mkdir -p "$TMPDIR/out"
-          ${lib.optionalString (resolved.artifactMapFile != null) ''export TKY_ARTIFACT_MAP="${resolved.artifactMapFile}"''}
-          ${lib.optionalString (resolved.modulePathsFile != null && resolved.modulePathMap != { }) ''export TKY_MODULE_PATHS="${resolved.modulePathsFile}"''}
+          ${lib.optionalString (
+            resolved.artifactMapFile != null
+          ) ''export TKY_ARTIFACT_MAP="${resolved.artifactMapFile}"''}
+          ${lib.optionalString (
+            resolved.modulePathsFile != null && resolved.modulePathMap != { }
+          ) ''export TKY_MODULE_PATHS="${resolved.modulePathsFile}"''}
           ${lib.optionalString (roCacheDir != null) ''export TKY_RO_CACHE_DIR="${roCacheDir}"''}
           tky build ${lib.optionalString release "--release"} --locked --target "${target}" ${lib.escapeShellArgs extraBuildFlags} "${package}" -o "$TMPDIR/out/${outName}${lib.optionalString isWasm ".wasm"}"
           runHook postBuild
@@ -249,20 +251,19 @@ let
         "artifactOverrides"
         "packages"
       ];
-      baseEnv =
-        {
-          TKY_NO_AUTO_NIX = "1";
-          packages = [ tky ] ++ packages;
-        }
-        // lib.optionalAttrs (resolved.artifactMapFile != null) {
-          TKY_ARTIFACT_MAP = "${resolved.artifactMapFile}";
-        }
-        // lib.optionalAttrs (resolved.modulePathsFile != null && resolved.modulePathMap != { }) {
-          TKY_MODULE_PATHS = "${resolved.modulePathsFile}";
-        }
-        // lib.optionalAttrs (roCacheDir != null) {
-          TKY_RO_CACHE_DIR = "${roCacheDir}";
-        };
+      baseEnv = {
+        TKY_NO_AUTO_NIX = "1";
+        packages = [ tky ] ++ packages;
+      }
+      // lib.optionalAttrs (resolved.artifactMapFile != null) {
+        TKY_ARTIFACT_MAP = "${resolved.artifactMapFile}";
+      }
+      // lib.optionalAttrs (resolved.modulePathsFile != null && resolved.modulePathMap != { }) {
+        TKY_MODULE_PATHS = "${resolved.modulePathsFile}";
+      }
+      // lib.optionalAttrs (roCacheDir != null) {
+        TKY_RO_CACHE_DIR = "${roCacheDir}";
+      };
       shell = mkShell (baseEnv // cleanArgs);
     in
     shell.overrideAttrs (old: {

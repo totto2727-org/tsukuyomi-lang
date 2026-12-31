@@ -41,7 +41,8 @@ let
       "hot_reload_native.o" = "${stdBridges.hot_reload}/lib/hot_reload_native.o";
       "tky/core#ibex" = "${coreBridges.ibex}/lib/libtky_ibex.a";
       "libtky_ibex.a" = "${coreBridges.ibex}/lib/libtky_ibex.a";
-      "tsukuyomi/compiler/wasm_runner_native#wasmtime" = "${coreBridges.wasmtime}/lib/libtky_wasmtime_bridge.a";
+      "tsukuyomi/compiler/wasm_runner_native#wasmtime" =
+        "${coreBridges.wasmtime}/lib/libtky_wasmtime_bridge.a";
       "libtky_wasmtime_bridge.a" = "${coreBridges.wasmtime}/lib/libtky_wasmtime_bridge.a";
       "preview.o" = "${coreBridges.preview}/lib/preview.o";
       "std/compress#compress_component" = "${wasmComponents.compress}/compress.component.wasm";
@@ -60,8 +61,8 @@ let
     AEL_NO_DAEMON = "1";
     packages = [
       pkgs.nodejs
-      js.oxfmt
-      js.oxlint
+      pkgs.oxfmt
+      pkgs.oxlint
       pkgs.ael
     ];
   };
@@ -119,15 +120,7 @@ let
           zstd.bin
         ]);
     }
-    // lib.optionalAttrs darwin {
-      TKY_APPLE_SDK = hermeticLlvm.passthru.appleSdk;
-    }
-    // lib.optionalAttrs (!darwin) {
-      TKY_LINUX_GLIBC_LIB_DIR = hermeticLlvm.passthru.glibcLibDir;
-      TKY_LINUX_CRT_DIR = hermeticLlvm.passthru.gccCrtDir;
-      TKY_LINUX_GCC_LIB_DIR = hermeticLlvm.passthru.gccLibDir;
-      TKY_LINUX_DYNAMIC_LINKER = hermeticLlvm.passthru.dynamicLinker;
-    };
+    // hermeticLlvm.passthru.linkerEnv;
   ci =
     native
     // {
@@ -212,8 +205,8 @@ in
         program = toString (
           pkgs.writeShellScript "tky-check-js" ''
             set -euo pipefail
-            ${js.oxfmt}/bin/oxfmt --check "$@"
-            ${js.oxlint}/bin/oxlint --deny-warnings "$@"
+            ${pkgs.oxfmt}/bin/oxfmt --check "$@"
+            ${pkgs.oxlint}/bin/oxlint --deny-warnings "$@"
             ${pkgs.nodejs}/bin/node --test docs/site/site_target.test.mjs toolchain/std/vscode/launch_policy.test.mjs
           ''
         );
@@ -224,8 +217,8 @@ in
         program = toString (
           pkgs.writeShellScript "tky-fix" ''
             set -euo pipefail
-            ${js.oxfmt}/bin/oxfmt --write "$@"
-            ${js.oxlint}/bin/oxlint --fix --deny-warnings "$@"
+            ${pkgs.oxfmt}/bin/oxfmt --write "$@"
+            ${pkgs.oxlint}/bin/oxlint --fix --deny-warnings "$@"
           ''
         );
       };
@@ -235,8 +228,8 @@ in
         program = toString (
           pkgs.writeShellScript "tky-fmt-js" ''
             set -euo pipefail
-            ${js.oxfmt}/bin/oxfmt --write "$@"
-            ${js.oxlint}/bin/oxlint --fix --deny-warnings "$@"
+            ${pkgs.oxfmt}/bin/oxfmt --write "$@"
+            ${pkgs.oxlint}/bin/oxlint --fix --deny-warnings "$@"
           ''
         );
       };

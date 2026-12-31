@@ -69,14 +69,13 @@ let
         pkg-config
       ];
       dontUseCmakeConfigure = true;
-      preBuild =
-        ''
-          export CARGO_PROFILE_RELEASE_LTO=false
-          export RUSTFLAGS="''${RUSTFLAGS:+$RUSTFLAGS }-C linker-plugin-lto -C embed-bitcode=yes"
-        ''
-        + lib.optionalString awsLc "unset AWS_LC_SYS_USE_SYSTEM\n"
-        + lib.optionalString (name == "tky-sqlite-bridge") "unset LIBSQLITE3_SYS_USE_PKG_CONFIG\n"
-        + lib.optionalString (name == "tky-compress-bridge") "unset ZSTD_SYS_USE_PKG_CONFIG\n";
+      preBuild = ''
+        export CARGO_PROFILE_RELEASE_LTO=false
+        export RUSTFLAGS="''${RUSTFLAGS:+$RUSTFLAGS }-C linker-plugin-lto -C embed-bitcode=yes"
+      ''
+      + lib.optionalString awsLc "unset AWS_LC_SYS_USE_SYSTEM\n"
+      + lib.optionalString (name == "tky-sqlite-bridge") "unset LIBSQLITE3_SYS_USE_PKG_CONFIG\n"
+      + lib.optionalString (name == "tky-compress-bridge") "unset ZSTD_SYS_USE_PKG_CONFIG\n";
       postPatch = lib.optionalString uiOffscreen ''
         cp -R ${lib.cleanSource ./bridges/tky-offscreen-core} ./tky-offscreen-core
         chmod -R u+w tky-offscreen-core
@@ -100,7 +99,7 @@ let
         runHook postInstall
       '';
     };
-  zigArch = if stdenv.hostPlatform.isAarch64 then "aarch64" else "x86_64";
+  zigArch = stdenv.hostPlatform.parsed.cpu.name;
   zigTarget =
     if stdenv.hostPlatform.isDarwin then
       "${zigArch}-macos.${stdenv.hostPlatform.darwinMinVersion or "14.0"}"
@@ -127,7 +126,9 @@ let
         mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR" include
         cp ${header} include/${baseNameOf header}
         cp ${source} ${name}.zig
-        ${lib.optionalString (name == "guest_sys") "cp ${./sandbox_guest_driver/guest_request.zig} guest_request.zig"}
+        ${lib.optionalString (
+          name == "guest_sys"
+        ) "cp ${./sandbox_guest_driver/guest_request.zig} guest_request.zig"}
         ${lib.optionalString withRtHeaders ''
           cp ${tkyRuntimeHeaders}/tky_rt.h include/tky_rt.h
           cp ${tkyRuntimeHeaders}/tky_rt_inline.h include/tky_rt_inline.h

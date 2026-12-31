@@ -10,14 +10,10 @@
   zstd,
   gnutar,
   llvmPackages_23,
-  autoPatchelfHook ? null,
   stdenv ? null,
   glibc ? null,
   apple-sdk ? null,
-  zlib ? null,
-  libxml2 ? null,
-  irTools ? null,
-  irToolsSource ? "nixpkgs",
+  irTools ? llvmPackages_23.llvm,
 }:
 let
   sources = builtins.fromJSON (builtins.readFile ./hermetic-llvm-sources.json);
@@ -26,8 +22,7 @@ let
   isLinux = stdenvNoCC.hostPlatform.isLinux;
 
   srcInfo =
-    sources.hermeticLlvm.${system}
-      or (throw "hermetic-llvm-noclang: unsupported platform '${system}'");
+    sources.hermeticLlvm.${system} or (throw "hermetic-llvm-noclang: unsupported platform '${system}'");
 
   unwrapped = stdenvNoCC.mkDerivation {
     pname = "hermetic-llvm-noclang-unwrapped";
@@ -72,79 +67,7 @@ let
     };
   };
 
-  upstreamIrInfo = sources.upstreamIrTools.${system} or null;
-
-  upstreamIrToolsDrv =
-    if upstreamIrInfo == null then
-      throw "hermetic-llvm-noclang: irToolsSource=\"upstream-23.1.8\" is unsupported on '${system}' (upstream ${sources.upstreamIrTools.releaseTag} omits macOS tarballs; use irToolsSource=\"nixpkgs\" or pass irTools)"
-    else if autoPatchelfHook == null || stdenv == null then
-      throw "hermetic-llvm-noclang: irToolsSource=\"upstream-23.1.8\" requires autoPatchelfHook and stdenv"
-    else
-      stdenvNoCC.mkDerivation {
-        pname = "llvm-ir-tools-upstream";
-        version = sources.upstreamIrTools.version;
-
-        src = fetchurl {
-          name = upstreamIrInfo.asset;
-          url = upstreamIrInfo.url;
-          hash = upstreamIrInfo.sri;
-        };
-
-        nativeBuildInputs = [
-          zstd
-          gnutar
-          autoPatchelfHook
-        ];
-
-        buildInputs = [
-          stdenv.cc.cc.lib
-        ]
-        ++ lib.optionals (zlib != null) [ zlib ]
-        ++ lib.optionals (libxml2 != null) [ libxml2 ];
-
-        dontUnpack = true;
-        dontConfigure = true;
-        dontBuild = true;
-
-        installPhase = ''
-          runHook preInstall
-          work="$(mktemp -d)"
-          zstd -dc "$src" | tar -xf - -C "$work" --wildcards \
-            '*/bin/llvm-as' '*/bin/opt' '*/bin/llc' '*/bin/llvm-link' '*/bin/llvm-size' \
-            '*/lib/libLLVM*.so*' '*/lib/libz*.so*' '*/lib/libxml2*.so*' || true
-          top="$(echo "$work"/LLVM-*)"
-          mkdir -p "$out/bin"
-          for tool in llvm-as opt llc llvm-link llvm-size; do
-            test -x "$top/bin/$tool" || { echo "missing upstream tool: $tool" >&2; exit 1; }
-            cp -L "$top/bin/$tool" "$out/bin/$tool"
-            chmod 755 "$out/bin/$tool"
-          done
-          if [ -d "$top/lib" ]; then
-            mkdir -p "$out/lib"
-            cp -a "$top/lib/." "$out/lib/"
-          fi
-          rm -rf "$work"
-          runHook postInstall
-        '';
-      };
-
-  resolvedIrTools =
-    if irTools != null then
-      irTools
-    else if irToolsSource == "nixpkgs" then
-      llvmPackages_23.llvm
-    else if irToolsSource == "upstream-23.1.8" then
-      upstreamIrToolsDrv
-    else
-      throw "hermetic-llvm-noclang: invalid irToolsSource '${irToolsSource}' (expected \"nixpkgs\" or \"upstream-23.1.8\")";
-
-  irToolsVersion =
-    if irTools != null then
-      irTools.version or "custom"
-    else if irToolsSource == "nixpkgs" then
-      llvmPackages_23.llvm.version
-    else
-      sources.upstreamIrTools.version;
+  irToolsVersion = irTools.version or "custom";
 
   # Copy the macOS SDK tree without nix-support/ so runtime closures do not pull
   # nixpkgs' cctools-binutils-darwin -> clang-21.1.8 chain through propagated inputs.
@@ -199,15 +122,22 @@ let
       null;
   gccCrtDir = if linuxCrtDrv != null then "${linuxCrtDrv}/lib" else "";
   gccLibDir = if isLinux && stdenv != null then "${stdenv.cc.cc.lib}/lib" else "";
-  dynamicLinker =
-    if isLinux && glibc != null then
-      if stdenvNoCC.hostPlatform.isAarch64 then
-        "${glibc}/lib/ld-linux-aarch64.so.1"
-      else
-        "${glibc}/lib/ld-linux-x86-64.so.2"
+  dynamicLinker = if isLinux && stdenv != null then stdenv.cc.bintools.dynamicLinker else "";
+  linuxSanArch = stdenvNoCC.hostPlatform.parsed.cpu.name;
+  darwinMinVer = stdenvNoCC.hostPlatform.darwinMinVersion or "14.0";
+  linkerEnv =
+    if isDarwin then
+      {
+        TKY_APPLE_SDK = appleSdk;
+        TKY_MACOS_MIN_VER = darwinMinVer;
+      }
     else
-      "";
-  linuxSanArch = if stdenvNoCC.hostPlatform.isAarch64 then "aarch64" else "x86_64";
+      {
+        TKY_LINUX_GLIBC_LIB_DIR = glibcLibDir;
+        TKY_LINUX_CRT_DIR = gccCrtDir;
+        TKY_LINUX_GCC_LIB_DIR = gccLibDir;
+        TKY_LINUX_DYNAMIC_LINKER = dynamicLinker;
+      };
   linuxSanitizerFiles = [
     "libclang_rt.asan-${linuxSanArch}.a"
     "libclang_rt.asan-${linuxSanArch}.a.syms"
@@ -280,11 +210,11 @@ stdenvNoCC.mkDerivation {
 
     # Link real IR / bitcode tools (never clang-backed shims or broken multicall symlinks).
     for tool in llvm-as opt llc llvm-link llvm-size; do
-      test -x "${resolvedIrTools}/bin/$tool" || {
-        echo "hermetic-llvm-noclang: missing required IR tool '${resolvedIrTools}/bin/$tool'" >&2
+      test -x "${irTools}/bin/$tool" || {
+        echo "hermetic-llvm-noclang: missing required IR tool '${irTools}/bin/$tool'" >&2
         exit 1
       }
-      ln -s "${resolvedIrTools}/bin/$tool" "$out/bin/$tool"
+      ln -s "${irTools}/bin/$tool" "$out/bin/$tool"
     done
 
     # Link clang-free, python3-free ASan/TSan runtime libraries.
@@ -313,16 +243,17 @@ stdenvNoCC.mkDerivation {
   passthru = {
     inherit
       unwrapped
-      irToolsSource
+      irTools
       irToolsVersion
       appleSdk
+      darwinMinVer
       glibcLibDir
       gccCrtDir
       gccLibDir
       dynamicLinker
+      linkerEnv
       sanitizerRtDir
       ;
-    irTools = resolvedIrTools;
     llvmVersion = sources.llvmVersion;
     clangFree = true;
   };

@@ -44,8 +44,7 @@ let
     lib.hasSuffix ".wasm.zst" (baseNameOf (toString seedWasm))
     || lib.any (u: lib.hasSuffix ".wasm.zst" (toString u)) seedUrls;
   validRawWasmSha256 =
-    builtins.isString rawWasmSha256
-    && builtins.match "^[0-9a-fA-F]{64}$" rawWasmSha256 != null;
+    builtins.isString rawWasmSha256 && builtins.match "^[0-9a-fA-F]{64}$" rawWasmSha256 != null;
   expectedRawWasmSha256 =
     if !seedIsZst then
       if rawWasmSha256 == null then
@@ -126,23 +125,25 @@ let
   coreRuntimeBundle = coreBridges.coreRuntimeBundle;
   compilerBuildBridges = runCommand "tsukuyomi-compiler-build-bridges" { } ''
     mkdir -p "$out/lib" "$out/include"
-    ${lib.concatMapStringsSep "\n" (p: ''
-      if [ -d "${p}/lib" ]; then cp -RL "${p}/lib/." "$out/lib/"; fi
-      if [ -d "${p}/include" ]; then cp -RL "${p}/include/." "$out/include/"; fi
-    '') [
-      coreRuntimeBundle
-      coreBridges.wasmtime
-      coreBridges.preview
-      stdBridges.crypto
-      stdBridges.compress
-      stdBridges.sqlite
-      stdBridges.hot_reload
-    ]}
+    ${lib.concatMapStringsSep "\n"
+      (p: ''
+        if [ -d "${p}/lib" ]; then cp -RL "${p}/lib/." "$out/lib/"; fi
+        if [ -d "${p}/include" ]; then cp -RL "${p}/include/." "$out/include/"; fi
+      '')
+      [
+        coreRuntimeBundle
+        coreBridges.wasmtime
+        coreBridges.preview
+        stdBridges.crypto
+        stdBridges.compress
+        stdBridges.sqlite
+        stdBridges.hot_reload
+      ]
+    }
   '';
   isDarwin = stdenv.hostPlatform.isDarwin;
-  isLinux = stdenv.hostPlatform.isLinux;
-  darwinArch = if stdenv.hostPlatform.isAarch64 then "arm64" else "x86_64";
-  darwinMinVer = stdenv.hostPlatform.darwinMinVersion or "14.0";
+  darwinArch = stdenv.hostPlatform.darwinArch;
+  darwinMinVer = hermeticLlvm.darwinMinVer;
   linuxEmul = if stdenv.hostPlatform.isAarch64 then "aarch64linux" else "elf_x86_64";
   toolPath = lib.makeBinPath [
     hermeticLlvm
@@ -153,19 +154,9 @@ let
     fsl-testgen
     ael
   ];
-  platformLlvmEnv =
-    if isDarwin then
-      ''
-        export TKY_APPLE_SDK="${hermeticLlvm.appleSdk}"
-        export TKY_MACOS_MIN_VER="${darwinMinVer}"
-      ''
-    else
-      ''
-        export TKY_LINUX_GLIBC_LIB_DIR="${hermeticLlvm.glibcLibDir}"
-        export TKY_LINUX_CRT_DIR="${hermeticLlvm.gccCrtDir}"
-        export TKY_LINUX_GCC_LIB_DIR="${hermeticLlvm.gccLibDir}"
-        export TKY_LINUX_DYNAMIC_LINKER="${hermeticLlvm.dynamicLinker}"
-      '';
+  platformLlvmEnv = lib.concatStringsSep "\n" (
+    lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}") hermeticLlvm.linkerEnv
+  );
   buildEnv = ''
     export HOME="$TMPDIR" TKY_CACHE_DIR="$TMPDIR/tky-cache"
     unset CC CXX TKY_WASM_OPT || true
@@ -236,7 +227,6 @@ let
       export stage_dir
       export LLVM_BIN="${hermeticLlvm}/bin"
       export HOST_TRIPLE="${stdenv.hostPlatform.config}"
-      export PIC_FLAG="${lib.optionalString isLinux "-relocation-model=pic"}"
       xargs -P "$TKY_JOBS" -I{} bash -c '
         ll="$1"
         [ -n "$ll" ] || exit 0
@@ -245,7 +235,7 @@ let
         bc="$stage_dir/objs/''${base}.bc"
         obj="$stage_dir/objs/''${base}.o"
         "$LLVM_BIN/llvm-as" -o "$bc" "$host_ll"
-        "$LLVM_BIN/llc" -filetype=obj -O0 $PIC_FLAG --function-sections --data-sections -mtriple="$HOST_TRIPLE" -o "$obj" "$bc"
+        "$LLVM_BIN/llc" -filetype=obj -O0 -relocation-model=pic --function-sections --data-sections -mtriple="$HOST_TRIPLE" -o "$obj" "$bc"
       ' _ {} < "$stage_dir/bin/units/units.list"
 
       objs=()
@@ -256,7 +246,7 @@ let
         objs+=("$stage_dir/objs/''${base}.o")
       done < "$stage_dir/bin/units/units.list"
 
-      "$LLVM_BIN/llc" -filetype=obj -O0 $PIC_FLAG --function-sections --data-sections -mtriple="$HOST_TRIPLE" -o "$stage_dir/objs/rt.o" "$stage_dir/bridge/lib/libtky_rt.bc"
+      "$LLVM_BIN/llc" -filetype=obj -O0 -relocation-model=pic --function-sections --data-sections -mtriple="$HOST_TRIPLE" -o "$stage_dir/objs/rt.o" "$stage_dir/bridge/lib/libtky_rt.bc"
 
       link_args=()
       while IFS= read -r arg || [[ -n "$arg" ]]; do
@@ -447,8 +437,12 @@ stdenv.mkDerivation {
         --set-default TKY_LLVM_RT_BC "${coreRuntimeBundle}/lib/libtky_rt.bc" \
         --set-default TKY_LLVM_WASM_RT_BC "${coreRuntimeBundle}/lib/libtky_rt_wasm32.bc" \
         --set-default TKY_NATIVE_LIB_DIR "${coreRuntimeBundle}/lib" \
-        ${lib.optionalString isDarwin ''--set-default TKY_APPLE_SDK "${hermeticLlvm.appleSdk}" --set-default TKY_MACOS_MIN_VER "${darwinMinVer}" --suffix NIX_LDFLAGS " " "-L${lib.getLib libiconv}/lib"''} \
-        ${lib.optionalString isLinux ''--set-default TKY_LINUX_GLIBC_LIB_DIR "${hermeticLlvm.glibcLibDir}" --set-default TKY_LINUX_CRT_DIR "${hermeticLlvm.gccCrtDir}" --set-default TKY_LINUX_GCC_LIB_DIR "${hermeticLlvm.gccLibDir}" --set-default TKY_LINUX_DYNAMIC_LINKER "${hermeticLlvm.dynamicLinker}"''} \
+        ${
+          lib.concatStringsSep " " (
+            lib.mapAttrsToList (k: v: "--set-default ${k} ${lib.escapeShellArg v}") hermeticLlvm.linkerEnv
+          )
+        } \
+        ${lib.optionalString isDarwin ''--suffix NIX_LDFLAGS " " "-L${lib.getLib libiconv}/lib"''} \
         --set-default TKY_REPO_ROOT "$share"
     done
 

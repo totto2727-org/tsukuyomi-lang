@@ -17,7 +17,12 @@
         "x86_64-linux"
       ];
       jsFor = pkgs: pkgs.callPackage ./nix/javascript.nix { };
-      tasksFor = pkgs: import ./nix/tasks.nix { inherit pkgs; js = jsFor pkgs; };
+      tasksFor =
+        pkgs:
+        import ./nix/tasks.nix {
+          inherit pkgs;
+          js = jsFor pkgs;
+        };
       forAllSystems =
         f:
         nixpkgs.lib.genAttrs systems (
@@ -31,7 +36,8 @@
         );
     in
     {
-      overlays.tky = final: prev:
+      overlays.tky =
+        final: prev:
         let
           js = final.callPackage ./nix/javascript.nix { };
           tkyCoreBridges = final.callPackage ./nix/bridges.nix {
@@ -48,12 +54,30 @@
           };
         in
         {
+          # Uniform cross-platform override until NixOS/nixpkgs#607501 (wasmtime 52.0.1) lands in nixpkgs;
           # Cranelift in 50.0.1 and 51.0.2 can panic linking large AArch64 calls.
-          wasmtime =
-            if final.stdenv.hostPlatform.system == "aarch64-linux" then
-              final.callPackage ./nix/packages/wasmtime-aarch64-linux.nix { }
-            else
-              prev.wasmtime;
+          wasmtime = prev.wasmtime.overrideAttrs (
+            finalAttrs: _prevAttrs:
+            let
+              version = "52.0.1";
+              src = final.fetchFromGitHub {
+                owner = "bytecodealliance";
+                repo = "wasmtime";
+                tag = "v${version}";
+                hash = "sha256-Y3qZ4e0EclQ4RSAVb4vCSmLzmRTLdIxovZt1c/P4kK4=";
+                fetchSubmodules = true;
+              };
+              cargoHash = "sha256-I3slbc7RhMEMhZeNnvJonhUYRo6FAaR3pwHpq3NztIo=";
+            in
+            {
+              inherit version src cargoHash;
+              cargoDeps = final.rustPlatform.fetchCargoVendor {
+                inherit (finalAttrs) pname;
+                inherit src version;
+                hash = cargoHash;
+              };
+            }
+          );
           fsl = final.callPackage ./nix/packages/fsl.nix { };
           fsl-testgen = final.callPackage ./nix/packages/fsl-testgen.nix { };
           ael = final.callPackage ./nix/packages/ael.nix { };
@@ -137,7 +161,13 @@
                   --set-default TKY_CF_RUNTIME_NODE_MODULES "${js.cfRuntime}/node_modules" \
                   --set-default TKY_WORKERD "${js.cfRuntime}/bin/workerd" \
                   --set-default TKY_NODE "${final.nodejs}/bin/node" \
-                  --prefix PATH : "${final.lib.makeBinPath [ js.cf js.cfRuntime final.nodejs ]}"
+                  --prefix PATH : "${
+                    final.lib.makeBinPath [
+                      js.cf
+                      js.cfRuntime
+                      final.nodejs
+                    ]
+                  }"
               done
               test -x "$out/bin/workerd"
               test -x "$out/bin/cf"
@@ -163,7 +193,12 @@
                   --set-default TKY_ROLLDOWN "${js.rolldownCli}/bin/rolldown" \
                   --set-default TKY_EFFECT_ENTRY "${js.effect}/node_modules/effect/dist/index.js" \
                   --set-default TKY_NODE "${final.nodejs}/bin/node" \
-                  --prefix PATH : "${final.lib.makeBinPath [ js.rolldownCli final.nodejs ]}"
+                  --prefix PATH : "${
+                    final.lib.makeBinPath [
+                      js.rolldownCli
+                      final.nodejs
+                    ]
+                  }"
               done
               test -x "$out/bin/rolldown"
             '';
