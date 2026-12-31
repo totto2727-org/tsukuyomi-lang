@@ -187,6 +187,36 @@ struct HostReplay {
         precondition(controller.removeTray(leaseToken: t2))
         controller.teardown()
         precondition(collector.items.contains(.windowClosed))
+
+        let defaultMenu = TkyMenuItemSpec.defaults(appName: "Demo")
+        precondition(defaultMenu.count == 4)
+        precondition(defaultMenu.map { $0.id } == ["copy", "close_window", "", "quit"])
+        let menuJson = """
+        [{"id":"copy","title":"Copy","keyEquivalent":"c","modifiers":["cmd"],"isSeparator":false},{"id":"","title":"","keyEquivalent":"","modifiers":[],"isSeparator":true},{"id":"quit","title":"Quit Demo","keyEquivalent":"q","modifiers":["cmd"],"isSeparator":false}]
+        """
+        let decodedMenu = try TkyMenuItemSpec.arrayFromJsonString(menuJson)
+        precondition(decodedMenu.count == 3 && decodedMenu[1].isSeparator && decodedMenu[2].id == "quit")
+        let trayJson = """
+        {"tooltip":"Demo","title":"D","iconPath":"tray-icon.svg","symbolName":null,"isTemplate":true,"menuItems":[]}
+        """
+        let decodedTray = try TkyStatusTrayConfig.fromJsonString(trayJson)
+        precondition(decodedTray.tooltip == "Demo" && decodedTray.iconPath == "tray-icon.svg" && decodedTray.isTemplate)
+        let hotkeysJson = """
+        [{"id":"capture","shortcut":"cmd+ctrl+j"},{"id":"toggle","shortcut":"cmd+shift+k"}]
+        """
+        let decodedHotkeys = try TkyHotkeyRegistrationSpec.arrayFromJsonString(hotkeysJson)
+        precondition(decodedHotkeys == [
+            TkyHotkeyRegistrationSpec(id: "capture", shortcut: "cmd+ctrl+j"),
+            TkyHotkeyRegistrationSpec(id: "toggle", shortcut: "cmd+shift+k"),
+        ])
+        precondition(TkyStatusTrayConfig.resolveTrayIconPath("") == nil)
+        precondition(tkyResolveBundleResourcePath(name: "", ext: "svg") == nil)
+        let axStatus = tkyCheckSystemPermissionStatus("accessibility")
+        precondition(axStatus == "granted" || axStatus == "denied")
+        precondition(tkyCheckSystemPermissionStatus("camera") == "unsupported")
+        precondition(tkyRequestSystemPermissionStatus("screen_recording") == "unsupported")
+        let onMain = try tkyCheckOsMainThread()
+        precondition(onMain == true)
         verifyNonisolatedEntrypoints()
     }
 }

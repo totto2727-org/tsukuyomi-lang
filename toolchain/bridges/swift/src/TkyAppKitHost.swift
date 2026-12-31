@@ -1,7 +1,9 @@
 import AppKit
+import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
 import CoreText
+import Darwin
 import Foundation
 
 public struct TkyLayoutFrame: Equatable, Sendable {
@@ -1316,6 +1318,10 @@ public protocol TkyDesktopEventSink: Sendable {
     func emit(_ event: TkyDesktopEvent)
 }
 
+public protocol TkyDesktopEventSinkCapProxy: Sendable {
+    func DesktopEventSink_onDesktopEvent(_ kind: String, _ id: String, _ payload: String) throws
+}
+
 public final class TkyClosureEventSink: TkyDesktopEventSink, @unchecked Sendable {
     private let handler: @Sendable (TkyDesktopEvent) -> Void
 
@@ -1496,12 +1502,18 @@ public struct TkyMenuItemSpec: Equatable, Sendable, Codable {
 
     public static func defaults(appName: String) -> [TkyMenuItemSpec] {
         return [
-            TkyMenuItemSpec(id: "copy_translation", title: "Copy", keyEquivalent: "c", modifiers: ["cmd"]),
-            TkyMenuItemSpec(id: "copy_source", title: "Copy Source", keyEquivalent: "c", modifiers: ["cmd", "shift"]),
+            TkyMenuItemSpec(id: "copy", title: "Copy", keyEquivalent: "c", modifiers: ["cmd"]),
             TkyMenuItemSpec(id: "close_window", title: "Close Window", keyEquivalent: "w", modifiers: ["cmd"]),
             TkyMenuItemSpec.separator(),
             TkyMenuItemSpec(id: "quit", title: "Quit \(appName)", keyEquivalent: "q", modifiers: ["cmd"]),
         ]
+    }
+
+    public static func arrayFromJsonString(_ json: String) throws -> [TkyMenuItemSpec] {
+        guard let data = json.data(using: .utf8) else {
+            throw TkyTypedError(tag: TkyTypedError.swiftBridgeErrorTag, message: "invalid UTF-8 menu items JSON")
+        }
+        return try JSONDecoder().decode([TkyMenuItemSpec].self, from: data)
     }
 }
 
@@ -1534,6 +1546,82 @@ public struct TkyStatusTrayConfig: Equatable, Sendable, Codable {
             throw TkyTypedError(tag: TkyTypedError.swiftBridgeErrorTag, message: "invalid UTF-8 tray config JSON")
         }
         return try JSONDecoder().decode(TkyStatusTrayConfig.self, from: data)
+    }
+
+    public static func resolveTrayIconPath(_ rawPath: String) -> String? {
+        guard !rawPath.isEmpty else { return nil }
+        if !rawPath.hasPrefix("/") {
+            let nsPath = rawPath as NSString
+            let dir = nsPath.deletingLastPathComponent
+            let fileName = nsPath.lastPathComponent
+            let ext = (fileName as NSString).pathExtension
+            let stem = (fileName as NSString).deletingPathExtension
+            if !stem.isEmpty {
+                let extArg: String? = ext.isEmpty ? nil : ext
+                let bundled: String? = dir.isEmpty
+                    ? Bundle.main.path(forResource: stem, ofType: extArg)
+                    : Bundle.main.path(forResource: stem, ofType: extArg, inDirectory: dir)
+                if let bundled, FileManager.default.fileExists(atPath: bundled) {
+                    return bundled
+                }
+            }
+        }
+        if FileManager.default.fileExists(atPath: rawPath) {
+            return rawPath
+        }
+        return nil
+    }
+}
+
+public struct TkyHotkeyRegistrationSpec: Equatable, Sendable, Codable {
+    public let id: String
+    public let shortcut: String
+
+    public init(id: String, shortcut: String) {
+        self.id = id
+        self.shortcut = shortcut
+    }
+
+    public static func arrayFromJsonString(_ json: String) throws -> [TkyHotkeyRegistrationSpec] {
+        guard let data = json.data(using: .utf8) else {
+            throw TkyTypedError(tag: TkyTypedError.swiftBridgeErrorTag, message: "invalid UTF-8 hotkeys JSON")
+        }
+        return try JSONDecoder().decode([TkyHotkeyRegistrationSpec].self, from: data)
+    }
+}
+
+public func tkyResolveBundleResourcePath(name: String, ext: String) -> String? {
+    guard !name.isEmpty else { return nil }
+    let extArg: String? = ext.isEmpty ? nil : ext
+    if let bundled = Bundle.main.path(forResource: name, ofType: extArg),
+       FileManager.default.fileExists(atPath: bundled) {
+        return bundled
+    }
+    return nil
+}
+
+public func tkyCheckSystemPermissionStatus(_ kindName: String) -> String {
+    switch kindName {
+    case "accessibility":
+        return AXIsProcessTrusted() ? "granted" : "denied"
+    default:
+        return "unsupported"
+    }
+}
+
+public func tkyRequestSystemPermissionStatus(_ kindName: String) -> String {
+    switch kindName {
+    case "accessibility":
+        let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        return AXIsProcessTrustedWithOptions(opts) ? "granted" : "denied"
+    default:
+        return "unsupported"
+    }
+}
+
+public func tkyCheckOsMainThread() throws -> Bool {
+    return try tkyRunOnMainThread { () -> Bool in
+        return pthread_main_np() == 1
     }
 }
 
@@ -2538,9 +2626,11 @@ public final class TkyLiveAppKitController: NSObject, NSApplicationDelegate, NSW
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             var loadedImage: NSImage? = nil
-            if let path = config.iconPath, !path.isEmpty {
-                loadedImage = NSImage(contentsOfFile: path)
-            } else if let symbol = config.symbolName, !symbol.isEmpty {
+            if let path = config.iconPath,
+               let resolvedPath = TkyStatusTrayConfig.resolveTrayIconPath(path) {
+                loadedImage = NSImage(contentsOfFile: resolvedPath)
+            }
+            if loadedImage == nil, let symbol = config.symbolName, !symbol.isEmpty {
                 loadedImage = NSImage(systemSymbolName: symbol, accessibilityDescription: config.tooltip)
             }
             if let img = loadedImage {
