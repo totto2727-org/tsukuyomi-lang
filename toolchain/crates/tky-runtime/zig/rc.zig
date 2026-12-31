@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const abi = @import("abi.zig");
+const slab_arena = @import("slab_arena.zig");
 pub const is_wasm = builtin.target.cpu.arch.isWasm();
 const sys = if (is_wasm) @import("libc_wasm32.zig") else std.c;
 const fiber = if (is_wasm) @import("fiber_wasm32.zig") else @import("fiber.zig");
@@ -24,13 +25,8 @@ const native_qsort = if (is_wasm) struct {} else struct {
 const TKY_POOL_CLASSES: usize = 7; // 0 = heap, 1..6 = small object size classes
 const TKY_POOL_MAX_PER_CLASS: u32 = 1024;
 const TKY_POOL_BATCH: u32 = 512;
-const TKY_SLAB_CHUNK_BYTES: usize = 65536;
+const TKY_SLAB_CHUNK_BYTES: usize = slab_arena.SLAB_CHUNK_BYTES;
 const MAX_CACHED_EMPTY_CHUNKS: u32 = 24;
-const MADV_DONTNEED: c_int = 4;
-
-const native_madvise = if (is_wasm or builtin.os.tag != .linux) struct {} else struct {
-    pub extern "c" fn madvise(addr: *anyopaque, len: usize, advice: c_int) callconv(.c) c_int;
-};
 
 const k_pool_class_sizes = [TKY_POOL_CLASSES]usize{ 0, 48, 64, 80, 96, 128, 192 };
 
@@ -43,11 +39,13 @@ const TkySlabChunk = extern struct {
     prev: ?*TkySlabChunk = null,
     next: ?*TkySlabChunk = null,
     freelist: ?*TkyFreeNode = null,
+    superblock: ?*anyopaque = null,
     free_count: u32 = 0,
     total_slots: u32 = 0,
     bump_next: u32 = 0,
     pool_class: u8 = 0,
-    _pad: [64 - 3 * @sizeOf(?*TkySlabChunk) - 13]u8 = @splat(0),
+    chunk_index: u8 = 0,
+    _pad: [64 - 4 * @sizeOf(?*anyopaque) - 14]u8 = @splat(0),
 };
 
 comptime {
@@ -202,6 +200,24 @@ pub fn slabChunksReused() u64 {
     return reusedCount().*;
 }
 
+pub fn slabSuperblocksMapped() u64 {
+    centralPoolLock();
+    defer centralPoolUnlock();
+    return slab_arena.superblocksMappedLocked();
+}
+
+pub fn slabSuperblocksUnmapped() u64 {
+    centralPoolLock();
+    defer centralPoolUnlock();
+    return slab_arena.superblocksUnmappedLocked();
+}
+
+pub fn slabChunksPurged() u64 {
+    centralPoolLock();
+    defer centralPoolUnlock();
+    return slab_arena.chunksPurgedLocked();
+}
+
 inline fn unlinkChunk(list: *?*TkySlabChunk, chunk: *TkySlabChunk) void {
     if (chunk.prev) |p| p.next = chunk.next else list.* = chunk.next;
     if (chunk.next) |n| n.prev = chunk.prev;
@@ -273,49 +289,89 @@ pub export fn tky_tls_load_raw() callconv(.c) ?*TkyTlsState {
 }
 
 const SlabReclaimList = if (is_wasm) struct {
-    fn push(_: *@This(), _: *TkySlabChunk) void {}
-    fn drain(_: *@This()) void {}
+    fn pushLocked(_: *@This(), _: *TkySlabChunk) void {}
+    fn drainOffLock(_: *@This()) void {}
 } else struct {
-    head: ?*TkySlabChunk = null,
-    fn push(self: *@This(), ch: *TkySlabChunk) void {
+    purge_head: ?*TkySlabChunk = null,
+    unmap_list: slab_arena.UnmapList = .{},
+
+    fn pushLocked(self: *@This(), ch: *TkySlabChunk) void {
+        const sb: *slab_arena.SlabSuperblock = @ptrCast(@alignCast(ch.superblock.?));
+        if (slab_arena.tryDirectUnmapChunkLocked(sb, ch.chunk_index, &self.unmap_list)) {
+            return;
+        }
         ch.prev = null;
-        ch.next = self.head;
-        self.head = ch;
+        ch.next = self.purge_head;
+        self.purge_head = ch;
     }
-    fn drain(self: *@This()) void {
-        var cur = self.head;
-        self.head = null;
+
+    fn drainOffLock(self: *@This()) void {
+        self.unmap_list.drainOffLock();
+        var cur = self.purge_head;
+        self.purge_head = null;
+        var batch: [64]slab_arena.PurgeEntry = undefined;
+        var batch_len: usize = 0;
         while (cur) |ch| {
+            // Read chunk metadata BEFORE madvise; never access ch afterwards.
             const nxt = ch.next;
-            if (comptime builtin.os.tag == .linux) {
-                _ = native_madvise.madvise(@ptrCast(ch), TKY_SLAB_CHUNK_BYTES, MADV_DONTNEED);
-            }
-            sys.free(@ptrCast(ch));
+            const sb: *slab_arena.SlabSuperblock = @ptrCast(@alignCast(ch.superblock.?));
+            const idx = ch.chunk_index;
+            slab_arena.purgeChunkPagesOffLock(@ptrCast(ch));
+            batch[batch_len] = .{ .sb = sb, .chunk_index = idx };
+            batch_len += 1;
             cur = nxt;
+            if (batch_len == batch.len or cur == null) {
+                var late_unmap: slab_arena.UnmapList = .{};
+                centralPoolLock();
+                slab_arena.finishPurgeBatchLocked(batch[0..batch_len], &late_unmap);
+                centralPoolUnlock();
+                late_unmap.drainOffLock();
+                batch_len = 0;
+            }
         }
     }
 };
 
-fn centralPushChain(pc: u8, head: *TkyFreeNode, _: *TkyFreeNode, count: u32) void {
-    if (count == 0) return;
+fn centralFlushList(pc: u8, head_ptr: *?*TkyFreeNode, max_nodes: u32) u32 {
+    if (max_nodes == 0) return 0;
+    var next_opt: ?*TkyFreeNode = head_ptr.* orelse return 0;
     var reclaim_list: SlabReclaimList = .{};
+    var heap_free_head: ?*TkyFreeNode = null;
     const chunks = centralChunks();
     const empty_head = emptyChunks();
     const empty_cnt = emptyChunksCount();
+    var detached: u32 = 0;
 
     centralPoolLock();
-    var cur: ?*TkyFreeNode = head;
-    var rem = count;
-    while (rem > 0) : (rem -= 1) {
-        const n = cur orelse break;
-        cur = n.next;
-        const chunk = slabChunkFromPtr(n);
+    while (detached < max_nodes) {
+        const run_head = next_opt orelse break;
+        if (run_head.from_slab == 0) {
+            next_opt = run_head.next;
+            run_head.next = heap_free_head;
+            heap_free_head = run_head;
+            detached += 1;
+            continue;
+        }
+        const chunk = slabChunkFromPtr(run_head);
         std.debug.assert(chunk.pool_class == pc);
+        var run_tail = run_head;
+        var run_count: u32 = 1;
+        var scan = run_head.next;
+        const limit = max_nodes - detached;
+        while (run_count < limit) {
+            const nx = scan orelse break;
+            if (nx.from_slab == 0 or slabChunkFromPtr(nx) != chunk) break;
+            run_tail = nx;
+            run_count += 1;
+            scan = nx.next;
+        }
+        next_opt = scan;
+        detached += run_count;
+
         const was_full = (chunk.free_count == 0);
-        n.next = chunk.freelist;
-        n.from_slab = 1;
-        chunk.freelist = n;
-        chunk.free_count += 1;
+        run_tail.next = chunk.freelist;
+        chunk.freelist = run_head;
+        chunk.free_count += run_count;
         if (was_full) {
             pushChunkHead(&chunks[pc], chunk);
         }
@@ -337,15 +393,21 @@ fn centralPushChain(pc: u8, head: *TkyFreeNode, _: *TkyFreeNode, count: u32) voi
                 empty_head.* = chunk;
                 empty_cnt.* += 1;
             } else {
-                reclaim_list.push(chunk);
+                reclaim_list.pushLocked(chunk);
                 reclaimedCount().* += 1;
             }
         }
     }
     centralPoolUnlock();
 
-    // Release memory outside g_central_pool_mu.
-    reclaim_list.drain();
+    head_ptr.* = next_opt;
+    while (heap_free_head) |hn| {
+        const nxt = hn.next;
+        sys.free(hn);
+        heap_free_head = nxt;
+    }
+    reclaim_list.drainOffLock();
+    return detached;
 }
 
 fn centralPopBatch(pc: u8, max_n: u32) CentralBatch {
@@ -357,16 +419,33 @@ fn centralPopBatch(pc: u8, max_n: u32) CentralBatch {
     centralPoolLock();
     while (out_count < max_n) {
         const chunk = chunks[pc] orelse break;
-        if (chunk.freelist) |n| {
-            chunk.freelist = n.next;
-            chunk.free_count -= 1;
+        if (chunk.freelist) |fl_head| {
+            const want = max_n - out_count;
+            const uncarved = chunk.total_slots - chunk.bump_next;
+            const fl_avail = chunk.free_count - uncarved;
+            std.debug.assert(fl_avail > 0);
+            if (out_head == null and fl_avail <= want) {
+                // O(1) transfer of the entire chunk freelist with zero node touches.
+                out_head = fl_head;
+                out_count = fl_avail;
+                chunk.freelist = null;
+                chunk.free_count -= fl_avail;
+            } else {
+                const take = @min(fl_avail, want);
+                var tail = fl_head;
+                var i: u32 = 1;
+                while (i < take) : (i += 1) {
+                    tail = tail.next.?;
+                }
+                chunk.freelist = tail.next;
+                tail.next = out_head;
+                out_head = fl_head;
+                chunk.free_count -= take;
+                out_count += take;
+            }
             if (chunk.free_count == 0) {
                 unlinkChunk(&chunks[pc], chunk);
             }
-            n.next = out_head;
-            n.from_slab = 1;
-            out_head = n;
-            out_count += 1;
         } else if (chunk.bump_next < chunk.total_slots) {
             const start: [*]u8 = @as([*]u8, @ptrCast(chunk)) + @sizeOf(TkySlabChunk);
             const avail = chunk.total_slots - chunk.bump_next;
@@ -396,26 +475,9 @@ fn centralPopBatch(pc: u8, max_n: u32) CentralBatch {
 
 fn tlsDrainFreelists(tls: *TkyTlsState) void {
     for (1..TKY_POOL_CLASSES) |cls| {
-        var slab_head: ?*TkyFreeNode = null;
-        var slab_tail: ?*TkyFreeNode = null;
-        var slab_count: u32 = 0;
-        var node = tls.freelists[cls];
-        while (node) |n| {
-            const next = n.next;
-            if (n.from_slab == 0) {
-                sys.free(n);
-            } else {
-                n.next = slab_head;
-                if (slab_tail == null) slab_tail = n;
-                slab_head = n;
-                slab_count += 1;
-            }
-            node = next;
-        }
-        tls.freelists[cls] = null;
-        tls.freelist_counts[cls] = 0;
-        if (slab_head) |sh| {
-            centralPushChain(@intCast(cls), sh, slab_tail.?, slab_count);
+        if (tls.freelists[cls] != null) {
+            _ = centralFlushList(@intCast(cls), &tls.freelists[cls], std.math.maxInt(u32));
+            tls.freelist_counts[cls] = 0;
         }
     }
 }
@@ -595,39 +657,56 @@ fn slabRefill(tls: *TkyTlsState, pc: u8) [*]u8 {
     const take: u32 = @min(count, TKY_POOL_BATCH);
     const rem: u32 = count - take;
     var chunk_opt: ?*TkySlabChunk = null;
+    var slot_opt: if (is_wasm) void else ?slab_arena.ChunkSlot = if (is_wasm) {} else null;
     centralPoolLock();
     if (emptyChunks().*) |ec| {
         emptyChunks().* = ec.next;
         emptyChunksCount().* -= 1;
         reusedCount().* += 1;
         chunk_opt = ec;
+    } else if (comptime !is_wasm) {
+        slot_opt = slab_arena.popAvailableChunkLocked();
     }
     centralPoolUnlock();
 
-    const chunk: *TkySlabChunk = chunk_opt orelse blk: {
-        if (comptime is_wasm) {
-            const raw = sys.wAllocSlabPage() orelse {
-                stderrPrint("tky_rt: out of memory allocating {d}-byte slab chunk\n", .{TKY_SLAB_CHUNK_BYTES});
-                sys.abort();
-            };
-            break :blk @ptrCast(@alignCast(raw));
-        } else {
-            var raw: ?*anyopaque = null;
-            if (sys.posix_memalign(&raw, TKY_SLAB_CHUNK_BYTES, TKY_SLAB_CHUNK_BYTES) != 0 or raw == null) {
-                stderrPrint("tky_rt: out of memory allocating {d}-byte slab chunk\n", .{TKY_SLAB_CHUNK_BYTES});
-                sys.abort();
-            }
-            break :blk @ptrCast(@alignCast(raw.?));
-        }
+    var chunk_sb: ?*anyopaque = null;
+    var chunk_idx: u8 = 0;
+    const chunk: *TkySlabChunk = if (chunk_opt) |ec| blk: {
+        chunk_sb = ec.superblock;
+        chunk_idx = ec.chunk_index;
+        break :blk ec;
+    } else if (comptime is_wasm) blk: {
+        const raw = sys.wAllocSlabPage() orelse {
+            stderrPrint("tky_rt: out of memory allocating {d}-byte slab chunk\n", .{TKY_SLAB_CHUNK_BYTES});
+            sys.abort();
+        };
+        break :blk @ptrCast(@alignCast(raw));
+    } else if (slot_opt) |slot| blk: {
+        chunk_sb = @ptrCast(slot.sb);
+        chunk_idx = slot.chunk_index;
+        break :blk @ptrCast(@alignCast(slot.ptr));
+    } else blk: {
+        const mapped = slab_arena.mapNewSuperblockOffLock() orelse {
+            stderrPrint("tky_rt: out of memory allocating {d}-byte slab superblock\n", .{slab_arena.SUPERBLOCK_RAW_BYTES});
+            sys.abort();
+        };
+        centralPoolLock();
+        slab_arena.registerNewSuperblockLocked(mapped.sb);
+        centralPoolUnlock();
+        chunk_sb = @ptrCast(mapped.sb);
+        chunk_idx = mapped.chunk_index;
+        break :blk @ptrCast(@alignCast(mapped.ptr));
     };
     chunk.* = .{
         .prev = null,
         .next = null,
         .freelist = null,
+        .superblock = chunk_sb,
         .free_count = rem,
         .total_slots = count,
         .bump_next = take,
         .pool_class = pc,
+        .chunk_index = chunk_idx,
     };
 
     const start: [*]u8 = @as([*]u8, @ptrCast(chunk)) + @sizeOf(TkySlabChunk);
@@ -871,30 +950,9 @@ pub export fn tky_obj_drop_slow(obj: ?*abi.TkyObjHeader) callconv(.c) void {
 
 noinline fn poolFlushOverflowSlow(tls: *TkyTlsState, pc: u8, node: *TkyFreeNode) void {
     @branchHint(.cold);
-    // Leave just-freed head intact (preserves LIFO reuse) and detach older tail batch.
-    var slab_head: ?*TkyFreeNode = null;
-    var slab_tail: ?*TkyFreeNode = null;
-    var slab_count: u32 = 0;
-    var cursor = node.next;
-    var detached: u32 = 0;
-    while (detached < TKY_POOL_BATCH) {
-        const n = cursor orelse break;
-        cursor = n.next;
-        detached += 1;
-        if (n.from_slab == 1) {
-            n.next = slab_head;
-            if (slab_tail == null) slab_tail = n;
-            slab_head = n;
-            slab_count += 1;
-        } else {
-            sys.free(n);
-        }
-    }
-    node.next = cursor;
+    // Leave just-freed head intact (preserves LIFO reuse) and flush next TKY_POOL_BATCH nodes in one pass.
+    const detached = centralFlushList(pc, &node.next, TKY_POOL_BATCH);
     tls.freelist_counts[pc] -= detached;
-    if (slab_head) |sh| {
-        centralPushChain(pc, sh, slab_tail.?, slab_count);
-    }
 }
 
 inline fn poolFreeBase(tls: *TkyTlsState, base: [*]u8, pc: u8, from_slab: u8) void {
@@ -1687,116 +1745,6 @@ test "equality, hashing, ordering, list, closure, layer, ref" {
     const simd_val = abi.tkyObj(simd_raw);
     try std.testing.expect(!tky_val_eq(simd_val, simd_val));
     try std.testing.expect(tky_val_hash_i64(simd_val) != 0);
-    _ = base;
-}
-
-test "scoped layer LIFO unwind and rollback on make failure" {
-    const base = tky_live_allocations();
-    const log = tky_ref_new(0);
-    defer release(log);
-
-    const fns = struct {
-        fn acq(
-            _: ?*abi.TkyFiberCtx,
-            _: ?*const abi.TkyEnv,
-            caps: ?[*]const abi.TkyVal,
-            _: u32,
-            _: ?[*]const abi.TkyVal,
-            out: ?*abi.TkyOutcome,
-        ) callconv(.c) c_int {
-            out.?.value = abi.tkyInt(caps.?[0].payload.i64_val);
-            return abi.TKY_DONE_OK;
-        }
-        fn rel(
-            _: ?*abi.TkyFiberCtx,
-            _: ?*const abi.TkyEnv,
-            caps: ?[*]const abi.TkyVal,
-            _: u32,
-            argv: ?[*]const abi.TkyVal,
-            out: ?*abi.TkyOutcome,
-        ) callconv(.c) c_int {
-            const ref_val = caps.?[0];
-            tky_ref_set(ref_val, tky_ref_get(ref_val) * 10 + argv.?[0].payload.i64_val);
-            out.?.value = abi.tkyUnit();
-            return abi.TKY_DONE_OK;
-        }
-        fn makeOk(
-            _: ?*abi.TkyFiberCtx,
-            _: ?*const abi.TkyEnv,
-            _: ?[*]const abi.TkyVal,
-            _: u32,
-            argv: ?[*]const abi.TkyVal,
-            out: ?*abi.TkyOutcome,
-        ) callconv(.c) c_int {
-            out.?.value = argv.?[0];
-            return abi.TKY_DONE_OK;
-        }
-        fn makeFail(
-            _: ?*abi.TkyFiberCtx,
-            _: ?*const abi.TkyEnv,
-            _: ?[*]const abi.TkyVal,
-            _: u32,
-            _: ?[*]const abi.TkyVal,
-            out: ?*abi.TkyOutcome,
-        ) callconv(.c) c_int {
-            out.?.value = abi.tkyInt(-99);
-            return abi.TKY_DONE_ERR;
-        }
-        fn bodyOk(
-            _: ?*abi.TkyFiberCtx,
-            env: ?*const abi.TkyEnv,
-            _: ?[*]const abi.TkyVal,
-            _: u32,
-            _: ?[*]const abi.TkyVal,
-            out: ?*abi.TkyOutcome,
-        ) callconv(.c) c_int {
-            out.?.value = abi.tkyInt(env.?.caps[1].payload.i64_val + env.?.caps[2].payload.i64_val);
-            return abi.TKY_DONE_OK;
-        }
-    };
-
-    const id1 = abi.tkyInt(1);
-    const id2 = abi.tkyInt(2);
-    const acq1 = tky_closure_new(fns.acq, 1, @ptrCast(&id1));
-    const acq2 = tky_closure_new(fns.acq, 1, @ptrCast(&id2));
-    const rel_fn = tky_closure_new(fns.rel, 1, @ptrCast(&log));
-    const mk_fn = tky_closure_new(fns.makeOk, 0, null);
-    const mk_fail = tky_closure_new(fns.makeFail, 0, null);
-    const body = tky_closure_new(fns.bodyOk, 0, null);
-    const l1 = tky_layer_scoped(1, acq1, rel_fn, mk_fn);
-    const l2 = tky_layer_scoped(2, acq2, rel_fn, mk_fn);
-    const merged = tky_layer_merge(l1, l2);
-    const l2_fail = tky_layer_scoped(2, acq2, rel_fn, mk_fail);
-    const merged_fail = tky_layer_merge(l1, l2_fail);
-    defer {
-        release(acq1);
-        release(acq2);
-        release(rel_fn);
-        release(mk_fn);
-        release(mk_fail);
-        release(body);
-        release(l1);
-        release(l2);
-        release(merged);
-        release(l2_fail);
-        release(merged_fail);
-    }
-
-    var ctx: abi.TkyFiberCtx = .{ .reductions = 100 };
-    const env: abi.TkyEnv = .{};
-    var out: abi.TkyOutcome = .{};
-    try std.testing.expectEqual(abi.TKY_DONE_OK, tky_layer_provide(&ctx, &env, merged, body, &out));
-    try std.testing.expectEqual(@as(i64, 3), out.value.payload.i64_val);
-    // Strict LIFO: layer 2 released before layer 1 -> 21
-    try std.testing.expectEqual(@as(i64, 21), tky_ref_get(log));
-
-    // When layer 2 make_fn fails, layer 2 releases immediately and layer 1 unwinds in LIFO order.
-    tky_ref_set(log, 0);
-    var fail_out: abi.TkyOutcome = .{};
-    try std.testing.expectEqual(abi.TKY_DONE_ERR, tky_layer_provide(&ctx, &env, merged_fail, body, &fail_out));
-    try std.testing.expectEqual(@as(i64, -99), fail_out.value.payload.i64_val);
-    try std.testing.expectEqual(@as(i64, 21), tky_ref_get(log));
-    try std.testing.expectEqual(@as(u32, 0), ctx.cancel_mask_depth);
     _ = base;
 }
 

@@ -1365,3 +1365,63 @@ test "tsan_rt4_slab_reclamation_cross_class" {
     try std.testing.expectEqual(@as(c_int, 0), fiber.tky_runtime_run(tsanRt4Main));
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+// ============================================================================
+// R1: TSan Concurrent 2 MiB Superblock Arena Purge & Unmap Stress
+// ============================================================================
+
+fn tsanR1WorkerFn(
+    _: ?*abi.TkyFiberCtx,
+    _: ?*const abi.TkyEnv,
+    caps: ?[*]const abi.TkyVal,
+    _: u32,
+    _: ?[*]const abi.TkyVal,
+    out: ?*abi.TkyOutcome,
+) callconv(.c) c_int {
+    const id: usize = @intCast(caps.?[0].payload.i64_val);
+    const sizes = [_]usize{ 48, 64, 80, 112 };
+    const n: usize = 12_000;
+    const ptrs = std.heap.c_allocator.alloc(?*anyopaque, n) catch unreachable;
+    defer std.heap.c_allocator.free(ptrs);
+
+    for (0..3) |wave| {
+        const sz = sizes[(id + wave) % sizes.len];
+        for (0..n) |i| {
+            ptrs[i] = rc.tky_coro_alloc(sz);
+        }
+        for (0..n) |i| {
+            rc.tky_coro_free(ptrs[i], sz);
+        }
+    }
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+fn tsanR1Main(ctx: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, out: ?*abi.TkyOutcome) callconv(.c) c_int {
+    var handles: [6]abi.TkyVal = undefined;
+    for (0..6) |i| {
+        const id_val = [_]abi.TkyVal{abi.tkyInt(@intCast(i))};
+        const clo = rc.tky_closure_new(tsanR1WorkerFn, 1, &id_val);
+        var fh: abi.TkyOutcome = .{};
+        std.debug.assert(fiber.tky_fiber_fork(ctx.?, env, clo, &fh) == abi.TKY_DONE_OK);
+        handles[i] = fh.value;
+        rc.release(clo);
+    }
+    for (0..6) |i| {
+        var jout: abi.TkyOutcome = .{};
+        std.debug.assert(fiber.tky_fiber_join(ctx.?, handles[i], &jout) == abi.TKY_DONE_OK);
+        rc.release(jout.value);
+        rc.release(handles[i]);
+    }
+    out.?.value = abi.tkyUnit();
+    return abi.TKY_DONE_OK;
+}
+
+test "tsan_r1_superblock_arena_concurrent_purge_unmap" {
+    _ = c.pthread_mutex_lock(&g_tsan_mu);
+    defer _ = c.pthread_mutex_unlock(&g_tsan_mu);
+    const base = rc.tky_live_allocations();
+    _ = setenv("TKY_WORKERS", "6", 1);
+    try std.testing.expectEqual(@as(c_int, 0), fiber.tky_runtime_run(tsanR1Main));
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}

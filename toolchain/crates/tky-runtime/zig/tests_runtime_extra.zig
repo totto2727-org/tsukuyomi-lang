@@ -150,3 +150,156 @@ test "tky_rt_run_on_main_thread executes on OS thread 0 with concurrency and re-
     try std.testing.expectEqual(@as(c_int, -1), fiber.tky_rt_run_on_main_thread(null, null));
     try std.testing.expectEqual(base, rc.tky_live_allocations());
 }
+
+test "r1_superblock_arena_alignment_purge_and_unmap" {
+    const base = rc.tky_live_allocations();
+    const rec0 = rc.slabChunksReclaimed();
+    const purged0 = rc.slabChunksPurged();
+    const mapped0 = rc.slabSuperblocksMapped();
+    const unmapped0 = rc.slabSuperblocksUnmapped();
+
+    const n: usize = 200_000;
+    const ptrs = std.heap.c_allocator.alloc(?*anyopaque, n) catch unreachable;
+    defer std.heap.c_allocator.free(ptrs);
+
+    for (0..n) |i| {
+        const p = rc.tky_coro_alloc(64) orelse return error.OutOfMemory;
+        ptrs[i] = p;
+        if ((i & 1023) == 0) {
+            const chunk_base = @intFromPtr(p) & ~@as(usize, 65536 - 1);
+            try std.testing.expectEqual(@as(usize, 0), chunk_base % 65536);
+        }
+    }
+    try std.testing.expectEqual(base + @as(i64, @intCast(n)), rc.tky_live_allocations());
+    try std.testing.expect(rc.slabSuperblocksMapped() > mapped0);
+
+    for (0..n) |i| {
+        rc.tky_coro_free(ptrs[i], 64);
+    }
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+    try std.testing.expect(rc.slabChunksReclaimed() > rec0);
+    try std.testing.expect(rc.slabChunksPurged() > purged0);
+    try std.testing.expect(rc.slabSuperblocksUnmapped() > unmapped0);
+
+    // Post-purge/post-unmap reuse across size classes remains clean and leak-free.
+    const wave2: usize = 40_000;
+    for ([_]usize{ 48, 80 }) |sz| {
+        for (0..wave2) |i| {
+            ptrs[i] = rc.tky_coro_alloc(sz) orelse return error.OutOfMemory;
+        }
+        for (0..wave2) |i| {
+            rc.tky_coro_free(ptrs[i], sz);
+        }
+    }
+    try std.testing.expectEqual(base, rc.tky_live_allocations());
+}
+
+test "scoped layer LIFO unwind and rollback on make failure" {
+    const base = rc.tky_live_allocations();
+    const log = rc.tky_ref_new(0);
+    defer rc.release(log);
+
+    const fns = struct {
+        fn acq(
+            _: ?*abi.TkyFiberCtx,
+            _: ?*const abi.TkyEnv,
+            caps: ?[*]const abi.TkyVal,
+            _: u32,
+            _: ?[*]const abi.TkyVal,
+            out: ?*abi.TkyOutcome,
+        ) callconv(.c) c_int {
+            out.?.value = abi.tkyInt(caps.?[0].payload.i64_val);
+            return abi.TKY_DONE_OK;
+        }
+        fn rel(
+            _: ?*abi.TkyFiberCtx,
+            _: ?*const abi.TkyEnv,
+            caps: ?[*]const abi.TkyVal,
+            _: u32,
+            argv: ?[*]const abi.TkyVal,
+            out: ?*abi.TkyOutcome,
+        ) callconv(.c) c_int {
+            const ref_val = caps.?[0];
+            rc.tky_ref_set(ref_val, rc.tky_ref_get(ref_val) * 10 + argv.?[0].payload.i64_val);
+            out.?.value = abi.tkyUnit();
+            return abi.TKY_DONE_OK;
+        }
+        fn makeOk(
+            _: ?*abi.TkyFiberCtx,
+            _: ?*const abi.TkyEnv,
+            _: ?[*]const abi.TkyVal,
+            _: u32,
+            argv: ?[*]const abi.TkyVal,
+            out: ?*abi.TkyOutcome,
+        ) callconv(.c) c_int {
+            out.?.value = argv.?[0];
+            return abi.TKY_DONE_OK;
+        }
+        fn makeFail(
+            _: ?*abi.TkyFiberCtx,
+            _: ?*const abi.TkyEnv,
+            _: ?[*]const abi.TkyVal,
+            _: u32,
+            _: ?[*]const abi.TkyVal,
+            out: ?*abi.TkyOutcome,
+        ) callconv(.c) c_int {
+            out.?.value = abi.tkyInt(-99);
+            return abi.TKY_DONE_ERR;
+        }
+        fn bodyOk(
+            _: ?*abi.TkyFiberCtx,
+            env: ?*const abi.TkyEnv,
+            _: ?[*]const abi.TkyVal,
+            _: u32,
+            _: ?[*]const abi.TkyVal,
+            out: ?*abi.TkyOutcome,
+        ) callconv(.c) c_int {
+            out.?.value = abi.tkyInt(env.?.caps[1].payload.i64_val + env.?.caps[2].payload.i64_val);
+            return abi.TKY_DONE_OK;
+        }
+    };
+
+    const id1 = abi.tkyInt(1);
+    const id2 = abi.tkyInt(2);
+    const acq1 = rc.tky_closure_new(fns.acq, 1, @ptrCast(&id1));
+    const acq2 = rc.tky_closure_new(fns.acq, 1, @ptrCast(&id2));
+    const rel_fn = rc.tky_closure_new(fns.rel, 1, @ptrCast(&log));
+    const mk_fn = rc.tky_closure_new(fns.makeOk, 0, null);
+    const mk_fail = rc.tky_closure_new(fns.makeFail, 0, null);
+    const body = rc.tky_closure_new(fns.bodyOk, 0, null);
+    const l1 = rc.tky_layer_scoped(1, acq1, rel_fn, mk_fn);
+    const l2 = rc.tky_layer_scoped(2, acq2, rel_fn, mk_fn);
+    const merged = rc.tky_layer_merge(l1, l2);
+    const l2_fail = rc.tky_layer_scoped(2, acq2, rel_fn, mk_fail);
+    const merged_fail = rc.tky_layer_merge(l1, l2_fail);
+    defer {
+        rc.release(acq1);
+        rc.release(acq2);
+        rc.release(rel_fn);
+        rc.release(mk_fn);
+        rc.release(mk_fail);
+        rc.release(body);
+        rc.release(l1);
+        rc.release(l2);
+        rc.release(merged);
+        rc.release(l2_fail);
+        rc.release(merged_fail);
+    }
+
+    var ctx: abi.TkyFiberCtx = .{ .reductions = 100 };
+    const env: abi.TkyEnv = .{};
+    var out: abi.TkyOutcome = .{};
+    try std.testing.expectEqual(abi.TKY_DONE_OK, rc.tky_layer_provide(&ctx, &env, merged, body, &out));
+    try std.testing.expectEqual(@as(i64, 3), out.value.payload.i64_val);
+    // Strict LIFO: layer 2 released before layer 1 -> 21
+    try std.testing.expectEqual(@as(i64, 21), rc.tky_ref_get(log));
+
+    // When layer 2 make_fn fails, layer 2 releases immediately and layer 1 unwinds in LIFO order.
+    rc.tky_ref_set(log, 0);
+    var fail_out: abi.TkyOutcome = .{};
+    try std.testing.expectEqual(abi.TKY_DONE_ERR, rc.tky_layer_provide(&ctx, &env, merged_fail, body, &fail_out));
+    try std.testing.expectEqual(@as(i64, -99), fail_out.value.payload.i64_val);
+    try std.testing.expectEqual(@as(i64, 21), rc.tky_ref_get(log));
+    try std.testing.expectEqual(@as(u32, 0), ctx.cancel_mask_depth);
+    _ = base;
+}

@@ -10,6 +10,7 @@ pub const is_wasi = builtin.target.os.tag == .wasi;
 pub const abi = @import("abi.zig");
 pub const wasi = if (is_wasm) @import("wasi.zig") else struct {};
 pub const lc = if (is_wasm) @import("libc_wasm32.zig") else struct {};
+pub const slab_arena = @import("slab_arena.zig");
 pub const rc = @import("rc.zig");
 pub const fiber = if (is_wasm) @import("fiber_wasm32.zig") else @import("fiber.zig");
 pub const buffer = @import("buffer.zig");
@@ -37,6 +38,7 @@ comptime {
         _ = wasi;
         _ = lc;
     }
+    _ = slab_arena;
     _ = rc;
     _ = fiber;
     _ = buffer;
@@ -48,6 +50,7 @@ comptime {
 test {
     if (!is_wasm) {
         _ = abi;
+        _ = slab_arena;
         _ = rc;
         _ = fiber;
         _ = buffer;
