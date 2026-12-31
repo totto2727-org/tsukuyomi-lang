@@ -1,0 +1,548 @@
+-- Order-independent Map, transitive-Map, PartialEq/Eq, and @test.assertEq MIR lowering.
+-- Keeps compiler/mir, compiler/types, and compiler/cli_driver under their 10,000-line ceilings
+-- and avoids any Zig runtime ABI changes or ADT tag hardcoding in rc_values.zig.
+
+pub fn isMapDataDefId : @types.CheckedWorkspace -> @types.DefId -> Bool
+pub fn isMapDataDefId ws d =
+  if d.pkg < 0 || d.pkg >= @array.len ws.packages then false
+  else
+    let p = @array.at ws.packages d.pkg
+    p.isStd && p.path == "std/map" && d.name == "MapData"
+
+pub fn unpackMapTy : @types.CheckedWorkspace -> @types.Ty -> (Bool, @types.Ty, @types.Ty)
+pub fn unpackMapTy ws ty =
+  match @mir_type.unwrapOrdTy ty with
+    | @types.TMap k v -> (true, k, v)
+    | @types.TApplied d args ->
+      if isMapDataDefId ws d && @array.len args == 2 then
+        (true, @array.at args 0, @array.at args 1)
+      else (false, @types.TUnit, @types.TUnit)
+    | _ -> (false, @types.TUnit, @types.TUnit)
+
+fn fillDefSubstMap : Array String -> Array @types.Ty -> Int -> MutableMap String @types.Ty -> Unit with { Mut }
+fn fillDefSubstMap tps args i out =
+  if i < 0 || i >= @array.len tps || i >= @array.len args then ()
+  else
+    let _ = @mutableMap.set out (@array.at tps i) (@array.at args i)
+    fillDefSubstMap tps args (i + 1) out
+
+fn substDefTypeArgs : Array String -> Array @types.Ty -> Array @types.Ty -> Array @types.Ty with { Mut }
+fn substDefTypeArgs tps args fieldTys =
+  if @array.len args > 0 && @array.len args == @array.len tps then
+    let env = @mutableMap.new ()
+    let _ = fillDefSubstMap tps args 0 env
+    @mir_type.substTypeEnvList env fieldTys 0 (@array.len fieldTys) (@mutableArray.new ())
+  else fieldTys
+
+fn tyListContainsMap : @types.CheckedWorkspace -> MutableMap String Int -> Array @types.Ty -> Int -> Int -> Bool with { Mut }
+fn tyListContainsMap ws visited xs i depth =
+  if i < 0 || i >= @array.len xs then false
+  else if tyContainsMapRec ws visited (@array.at xs i) depth then true
+  else tyListContainsMap ws visited xs (i + 1) depth
+
+fn anonFieldsContainMap : @types.CheckedWorkspace -> MutableMap String Int -> Array (String, @types.Ty) -> Int -> Int -> Bool with { Mut }
+fn anonFieldsContainMap ws visited fs i depth =
+  if i < 0 || i >= @array.len fs then false
+  else
+    let (_, ft) = @array.at fs i
+    if tyContainsMapRec ws visited ft depth then true
+    else anonFieldsContainMap ws visited fs (i + 1) depth
+
+fn variantsContainMap : @types.CheckedWorkspace -> MutableMap String Int -> Array String -> Array @types.Ty -> Array @types.VariantInfo -> Int -> Int -> Bool with { Mut }
+fn variantsContainMap ws visited tps args vs i depth =
+  if i < 0 || i >= @array.len vs then false
+  else
+    let v = @array.at vs i
+    let ftys = substDefTypeArgs tps args v.fieldTys
+    if tyListContainsMap ws visited ftys 0 depth then true
+    else variantsContainMap ws visited tps args vs (i + 1) depth
+
+fn defContainsMap : @types.CheckedWorkspace -> MutableMap String Int -> @types.DefId -> Array @types.Ty -> Int -> Bool with { Mut }
+fn defContainsMap ws visited d args depth =
+  if d.pkg < 0 || d.pkg >= @array.len ws.packages then false
+  else
+    let key =
+      if @array.len args == 0 then @types.defKey d
+      else @types.defKey d ++ ":" ++ @types.tyMangleKey (@types.TApplied d args)
+    if @mutableMap.has visited key then false
+    else
+      let _ = @mutableMap.set visited key 1
+      let pkg = @array.at ws.packages d.pkg
+      if @map.has pkg.records d.name then
+        let rec = @map.getOr pkg.records d.name (@mir_type.dummyRec ())
+        let ftys = substDefTypeArgs rec.typeParams args rec.fieldTys
+        tyListContainsMap ws visited ftys 0 depth
+      else if @map.has pkg.adts d.name then
+        let adt = @map.getOr pkg.adts d.name (@mir_type.dummyAdt ())
+        variantsContainMap ws visited adt.typeParams args adt.variants 0 depth
+      else if @map.has pkg.errors d.name then
+        let err = @map.getOr pkg.errors d.name (@mir_type.dummyErr ())
+        tyListContainsMap ws visited err.fieldTys 0 depth
+      else false
+
+fn tyContainsMapRec : @types.CheckedWorkspace -> MutableMap String Int -> @types.Ty -> Int -> Bool with { Mut }
+fn tyContainsMapRec ws visited rawTy depth =
+  if depth > 16 then false
+  else
+    let u = @mir_type.unwrapOrdTy rawTy
+    match u with
+      | @types.TMap _ _ -> true
+      | @types.TArray inner -> tyContainsMapRec ws visited inner (depth + 1)
+      | @types.TTuple xs -> tyListContainsMap ws visited xs 0 (depth + 1)
+      | @types.TAnonRecord fs -> anonFieldsContainMap ws visited fs 0 (depth + 1)
+      | @types.TNamed d -> defContainsMap ws visited d [] (depth + 1)
+      | @types.TApplied d args ->
+        if isMapDataDefId ws d then true
+        else defContainsMap ws visited d args (depth + 1)
+      | @types.TError d -> defContainsMap ws visited d [] (depth + 1)
+      | _ -> false
+
+pub fn tyContainsMap : @types.CheckedWorkspace -> @types.Ty -> Bool with { Mut }
+pub fn tyContainsMap ws ty =
+  tyContainsMapRec ws (@mutableMap.new ()) ty 0
+
+fn isBuiltinScalarOrBigNumTy : @types.Ty -> Bool
+fn isBuiltinScalarOrBigNumTy u =
+  if isCanonicalPrimitiveContainerKeyTy u then true
+  else
+    match u with
+      | @types.TF32 -> true
+      | @types.TF64 -> true
+      | @types.TBigInt -> true
+      | @types.TBigDecimal -> true
+      | _ -> false
+
+fn defPkgIdOfTy : @types.Ty -> Int
+fn defPkgIdOfTy u =
+  match u with
+    | @types.TNamed d -> d.pkg
+    | @types.TApplied d _ -> d.pkg
+    | _ -> -1
+
+fn findTraitMethodInDefPkgFirst : @mir_type.MirLowerEmit -> String -> @types.Ty -> String -> (Bool, String) with { Mut }
+fn findTraitMethodInDefPkgFirst em traitName u mname =
+  let key = @types.implKeyFor traitName u
+  let dpid = defPkgIdOfTy u
+  let (okDef, symDef) =
+    if dpid >= 0 && dpid < @array.len em.ws.packages then
+      let p = @array.at em.ws.packages dpid
+      if @map.has p.impls key then
+        let imp = @map.getOr p.impls key (@types.dummyImpl ())
+        @mir_type.findMethodSymLoop imp.methodNames imp.methodSyms mname 0 (@array.len imp.methodNames)
+      else findGenericImplMethodInPkg em p p.implNames traitName u mname 0
+    else (false, "")
+  if okDef then (true, symDef)
+  else
+    let (okExact, symExact) = findExactImplMethodAllPkgs em.ws.packages key mname 0
+    if okExact then (true, symExact)
+    else findGenericImplMethodAllPkgs em traitName u mname 0
+
+pub fn resolveEqImplAllPkgs : @mir_type.MirLowerEmit -> @types.Ty -> String -> (Bool, String) with { Mut }
+pub fn resolveEqImplAllPkgs em ty mname =
+  let u = @mir_type.unwrapOrdTy ty
+  let (isMap, _, _) = unpackMapTy em.ws u
+  if isMap || isBuiltinScalarOrBigNumTy u then (false, "")
+  else
+    let (okP, symP) = findTraitMethodInDefPkgFirst em "PartialEq" u mname
+    if okP then (true, symP)
+    else if mname == "eq" then findTraitMethodInDefPkgFirst em "Eq" u "eq"
+    else (false, "")
+
+fn findNumCoreSym : @types.CheckedWorkspace -> String -> (Bool, String)
+fn findNumCoreSym ws name =
+  let pid0 = @mir_type.findStdPkgId ws "std/internal/num_core"
+  let pid = if pid0 >= 0 then pid0 else @mir_type.findStdPkgId ws "std/num_core"
+  if pid < 0 then (false, "")
+  else (true, @mir_type.fnSymbol pid name)
+
+fn emitMapEqual : @mir_type.MirLowerEmit -> Int -> @types.Ty -> @types.Ty -> Int -> Int -> String -> Int with { Mut }
+fn emitMapEqual em st kTy vTy aL bL envVar =
+  let mapPid = @mir_type.findStdPkgId em.ws "std/map"
+  if mapPid < 0 || mapPid >= @array.len em.ws.packages || not (@map.has (@array.at em.ws.packages mapPid).fns "equal") then
+    let d = @mir_type.emAllocLocal em st
+    let _ = @mir_type.emBinary em st d @syntax.OpEq aL bL
+    d
+  else
+    let mapPkg = @array.at em.ws.packages mapPid
+    let eqInfo = @map.getOr mapPkg.fns "equal" (@mir_type.dummyFn ())
+    let mk = mapBuiltinContainerTyToData em.ws kTy
+    let mv = mapBuiltinContainerTyToData em.ws vTy
+    let mapDataTy = @types.TApplied (@types.DefId { pkg = mapPid, name = "MapData" }) [mk, mv]
+    let sym =
+      if @mir_type.tyIsFullyConcrete mk 0 && @mir_type.tyIsFullyConcrete mv 0 && eqInfo.span.line > 0 then
+        let (okMono, monoArgs) = @mir_type.extractConcreteMonoArgs eqInfo [mapDataTy, mapDataTy] @types.TBool
+        if okMono && monoArgsNeedCustomContainerTrait em.ws monoArgs && checkMonoTypeArgsDepth monoArgs 32 then
+          @mir_type.emEnqueueMonoCall em mapPid "equal" monoArgs
+        else if okMono && em.isRelease && @mir_type.emCanEnqueueGenericMono em mapPid "equal" monoArgs then
+          @mir_type.emEnqueueMonoCall em mapPid "equal" monoArgs
+        else @mir_type.fnSymbol mapPid "equal"
+      else @mir_type.fnSymbol mapPid "equal"
+    let d = @mir_type.emAllocLocal em st
+    let _ = @mir_type.emCallDirect em st d sym [aL, bL] envVar
+    d
+
+fn emitLeafEqForTy : @mir_type.MirLowerEmit -> Int -> @types.Ty -> Int -> Int -> String -> Int with { Mut }
+fn emitLeafEqForTy em st u aL bL envVar =
+  match u with
+    | @types.TBigInt ->
+      let (ok, sym) = findNumCoreSym em.ws "bigIntCompare"
+      if ok then
+        let cmpL = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emCallDirect em st cmpL sym [aL, bL] envVar
+        let zL = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emConstInt em st zL 0
+        let d = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emBinary em st d @syntax.OpEq cmpL zL
+        d
+      else
+        let d = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emBinary em st d @syntax.OpEq aL bL
+        d
+    | @types.TBigDecimal ->
+      let (ok, sym) = findNumCoreSym em.ws "decimalCompare"
+      if ok then
+        let cmpL = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emCallDirect em st cmpL sym [aL, bL] envVar
+        let zL = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emConstInt em st zL 0
+        let d = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emBinary em st d @syntax.OpEq cmpL zL
+        d
+      else
+        let d = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emBinary em st d @syntax.OpEq aL bL
+        d
+    | @types.TInt ->
+      let d = @mir_type.emAllocLocal em st
+      let _ = @mir_type.emBinary em st d @syntax.OpEq aL bL
+      d
+    | _ ->
+      let (isNum, elem) = @mir_type.typToSimdElem u
+      let d = @mir_type.emAllocLocal em st
+      let _ =
+        if isNum then @mir_type.emNumBinary em st d elem @syntax.OpEq aL bL
+        else @mir_type.emBinary em st d @syntax.OpEq aL bL
+      d
+
+fn emitConstBoolLocal : @mir_type.MirLowerEmit -> Int -> Bool -> Int with { Mut }
+fn emitConstBoolLocal em st val =
+  let d = @mir_type.emAllocLocal em st
+  let _ = @mir_type.emConstBool em st d val
+  d
+
+fn emitFieldPairEqChain :
+  @mir_type.MirLowerEmit -> Int -> Array Int -> Array Int -> Array @types.Ty -> Int -> MutableMap String String -> Int with { Mut }
+fn emitFieldPairEqChain em st aLs bLs fieldTys i memo =
+  let n = @array.len fieldTys
+  if i < 0 || i >= n || i >= @array.len aLs || i >= @array.len bLs then
+    emitConstBoolLocal em st true
+  else
+    let eqL = emitEqForTy em st (@array.at fieldTys i) (@array.at aLs i) (@array.at bLs i) memo ""
+    if i + 1 >= n then eqL
+    else
+      let tH = @mir_type.emNewSubBlock em st
+      let restL = emitFieldPairEqChain em tH aLs bLs fieldTys (i + 1) memo
+      let eH = @mir_type.emNewSubBlock em st
+      let falseL = emitConstBoolLocal em eH false
+      let dst = @mir_type.emAllocLocal em st
+      let _ = @mir_type.emIf em st eqL tH eH dst restL falseL
+      dst
+
+fn emitBoxFieldsEqChain :
+  @mir_type.MirLowerEmit -> Int -> Int -> Int -> Array @types.Ty -> Int -> MutableMap String String -> Int with { Mut }
+fn emitBoxFieldsEqChain em st boxA boxB fieldTys i memo =
+  let n = @array.len fieldTys
+  if i < 0 || i >= n then emitConstBoolLocal em st true
+  else
+    let fa = @mir_type.emAllocLocal em st
+    let _ = @mir_type.emBoxGet em st fa boxA i
+    let fb = @mir_type.emAllocLocal em st
+    let _ = @mir_type.emBoxGet em st fb boxB i
+    let eqL = emitEqForTy em st (@array.at fieldTys i) fa fb memo ""
+    if i + 1 >= n then eqL
+    else
+      let tH = @mir_type.emNewSubBlock em st
+      let restL = emitBoxFieldsEqChain em tH boxA boxB fieldTys (i + 1) memo
+      let eH = @mir_type.emNewSubBlock em st
+      let falseL = emitConstBoolLocal em eH false
+      let dst = @mir_type.emAllocLocal em st
+      let _ = @mir_type.emIf em st eqL tH eH dst restL falseL
+      dst
+
+fn emitArrayEqHelperBody :
+  @mir_type.MirLowerEmit -> Int -> Int -> Int -> @types.Ty -> MutableMap String String -> Int with { Mut }
+fn emitArrayEqHelperBody em fnH p0 p1 elemTy memo =
+  let loopSym = @mir_type.emFreshSym em fnH "tky_eq_arr_"
+  let loopH = @mir_type.emNewState em (@mir_type.emPkgId em fnH) false
+  let _ = @mir_type.emSafepoint em loopH
+  let la = @mir_type.emAllocLocal em loopH
+  let _ = @mir_type.emAssignParam em loopH la 0
+  let lb = @mir_type.emAllocLocal em loopH
+  let _ = @mir_type.emAssignParam em loopH lb 1
+  let li = @mir_type.emAllocLocal em loopH
+  let _ = @mir_type.emAssignParam em loopH li 2
+  let ln = @mir_type.emAllocLocal em loopH
+  let _ = @mir_type.emAssignParam em loopH ln 3
+  let zL = @mir_type.emAllocLocal em loopH
+  let _ = @mir_type.emConstInt em loopH zL 0
+  let ltZero = @mir_type.emAllocLocal em loopH
+  let _ = @mir_type.emBinary em loopH ltZero @syntax.OpLt li zL
+  let geN = @mir_type.emAllocLocal em loopH
+  let _ = @mir_type.emBinary em loopH geN @syntax.OpGe li ln
+  let doneL = @mir_type.emAllocLocal em loopH
+  let _ = @mir_type.emBinary em loopH doneL @syntax.OpOr ltZero geN
+  let thenH = @mir_type.emNewSubBlock em loopH
+  let doneTrue = emitConstBoolLocal em thenH true
+  let elseH = @mir_type.emNewSubBlock em loopH
+  let ea = @mir_type.emAllocLocal em elseH
+  let _ = @mir_type.emCallBuiltinUnchecked em elseH ea "array.unsafeGet" [la, li] ""
+  let eb = @mir_type.emAllocLocal em elseH
+  let _ = @mir_type.emCallBuiltinUnchecked em elseH eb "array.unsafeGet" [lb, li] ""
+  let eqE = emitEqForTy em elseH elemTy ea eb memo ""
+  let contH = @mir_type.emNewSubBlock em elseH
+  let oneL = @mir_type.emAllocLocal em contH
+  let _ = @mir_type.emConstInt em contH oneL 1
+  let nextI = @mir_type.emAllocLocal em contH
+  let _ = @mir_type.emBinary em contH nextI @syntax.OpAdd li oneL
+  let recRes = @mir_type.emAllocLocal em contH
+  let _ = @mir_type.emCallDirect em contH recRes loopSym [la, lb, nextI, ln] ""
+  let stopH = @mir_type.emNewSubBlock em elseH
+  let stopFalse = emitConstBoolLocal em stopH false
+  let elseRes = @mir_type.emAllocLocal em elseH
+  let _ = @mir_type.emIf em elseH eqE contH stopH elseRes recRes stopFalse
+  let loopRet = @mir_type.emAllocLocal em loopH
+  let _ = @mir_type.emIf em loopH doneL thenH elseH loopRet doneTrue elseRes
+  let _ = @mir_type.emFinishExtraFn em loopH loopSym 4 loopRet
+  let nA = @mir_type.emAllocLocal em fnH
+  let _ = @mir_type.emCallBuiltin em fnH nA "array.len" [p0] ""
+  let nB = @mir_type.emAllocLocal em fnH
+  let _ = @mir_type.emCallBuiltin em fnH nB "array.len" [p1] ""
+  let lenEq = @mir_type.emAllocLocal em fnH
+  let _ = @mir_type.emBinary em fnH lenEq @syntax.OpEq nA nB
+  let runH = @mir_type.emNewSubBlock em fnH
+  let zero0 = @mir_type.emAllocLocal em runH
+  let _ = @mir_type.emConstInt em runH zero0 0
+  let runRes = @mir_type.emAllocLocal em runH
+  let _ = @mir_type.emCallDirect em runH runRes loopSym [p0, p1, zero0, nA] ""
+  let missH = @mir_type.emNewSubBlock em fnH
+  let missFalse = emitConstBoolLocal em missH false
+  let res = @mir_type.emAllocLocal em fnH
+  let _ = @mir_type.emIf em fnH lenEq runH missH res runRes missFalse
+  res
+
+fn buildVariantPatBinds :
+  @mir_type.MirLowerEmit -> Int -> Int -> Int -> MutableArray @mir_type.EmitPatBind -> MutableArray Int -> (Array @mir_type.EmitPatBind, Array Int) with { Mut }
+fn buildVariantPatBinds em st j arity bindsOut localsOut =
+  if j >= arity then (@mutableArray.toArray bindsOut, @mutableArray.toArray localsOut)
+  else
+    let l = @mir_type.emAllocLocal em st
+    let _ = @mutableArray.push bindsOut (@mir_type.EmitPatBind { path = [j], local = l })
+    let _ = @mutableArray.push localsOut l
+    buildVariantPatBinds em st (j + 1) arity bindsOut localsOut
+
+fn buildAdtEqArms :
+  @mir_type.MirLowerEmit -> Int -> Int -> Array String -> Array @types.Ty -> Array @types.VariantInfo -> Int -> MutableMap String String -> MutableArray @mir_type.EmitMatchArm -> Array @mir_type.EmitMatchArm with { Mut }
+fn buildAdtEqArms em fnH p1 tps args vs i memo out =
+  if i < 0 || i >= @array.len vs then
+    let fbSt = @mir_type.emNewSubBlock em fnH
+    let fbFalse = emitConstBoolLocal em fbSt false
+    let _ = @mutableArray.push out (@mir_type.EmitMatchArm {
+      cond = @mir_type.ECondAlways,
+      binds = [],
+      bodySt = fbSt,
+      resultVal = fbFalse
+    })
+    @mutableArray.toArray out
+  else
+    let v = @array.at vs i
+    let subFieldTys = substDefTypeArgs tps args v.fieldTys
+    let armA = @mir_type.emNewSubBlock em fnH
+    let (bindsA, localsA) = buildVariantPatBinds em armA 0 v.arity (@mutableArray.new ()) (@mutableArray.new ())
+    let armMatchB = @mir_type.emNewSubBlock em armA
+    let (bindsB, localsB) = buildVariantPatBinds em armMatchB 0 v.arity (@mutableArray.new ()) (@mutableArray.new ())
+    let eqResB =
+      if v.arity == 0 then emitConstBoolLocal em armMatchB true
+      else emitFieldPairEqChain em armMatchB localsA localsB subFieldTys 0 memo
+    let armMissB = @mir_type.emNewSubBlock em armA
+    let missFalseB = emitConstBoolLocal em armMissB false
+    let innerDst = @mir_type.emAllocLocal em armA
+    let _ = @mir_type.emMatch em armA p1 [
+      @mir_type.EmitMatchArm {
+        cond = @mir_type.ECondTagEq v.tag,
+        binds = bindsB,
+        bodySt = armMatchB,
+        resultVal = eqResB
+      },
+      @mir_type.EmitMatchArm {
+        cond = @mir_type.ECondAlways,
+        binds = [],
+        bodySt = armMissB,
+        resultVal = missFalseB
+      }
+    ] innerDst
+    let _ = @mutableArray.push out (@mir_type.EmitMatchArm {
+      cond = @mir_type.ECondTagEq v.tag,
+      binds = bindsA,
+      bodySt = armA,
+      resultVal = innerDst
+    })
+    buildAdtEqArms em fnH p1 tps args vs (i + 1) memo out
+
+fn extractAnonSortedFieldTys : Array (String, @types.Ty) -> Int -> MutableArray @types.Ty -> Array @types.Ty with { Mut }
+fn extractAnonSortedFieldTys sorted i out =
+  if i < 0 || i >= @array.len sorted then @mutableArray.toArray out
+  else
+    let (_, t) = @array.at sorted i
+    let _ = @mutableArray.push out t
+    extractAnonSortedFieldTys sorted (i + 1) out
+
+fn emitDefEqHelperBody :
+  @mir_type.MirLowerEmit -> Int -> Int -> Int -> @types.DefId -> Array @types.Ty -> MutableMap String String -> Int with { Mut }
+fn emitDefEqHelperBody em fnH p0 p1 d args memo =
+  if d.pkg < 0 || d.pkg >= @array.len em.ws.packages then
+    let res = @mir_type.emAllocLocal em fnH
+    let _ = @mir_type.emBinary em fnH res @syntax.OpEq p0 p1
+    res
+  else
+    let pkg = @array.at em.ws.packages d.pkg
+    if @map.has pkg.records d.name then
+      let rec = @map.getOr pkg.records d.name (@mir_type.dummyRec ())
+      let ftys = substDefTypeArgs rec.typeParams args rec.fieldTys
+      emitBoxFieldsEqChain em fnH p0 p1 ftys 0 memo
+    else if @map.has pkg.adts d.name then
+      let adt = @map.getOr pkg.adts d.name (@mir_type.dummyAdt ())
+      let arms = buildAdtEqArms em fnH p1 adt.typeParams args adt.variants 0 memo (@mutableArray.new ())
+      let dst = @mir_type.emAllocLocal em fnH
+      let _ = @mir_type.emMatch em fnH p0 arms dst
+      dst
+    else if @map.has pkg.errors d.name then
+      let err = @map.getOr pkg.errors d.name (@mir_type.dummyErr ())
+      emitBoxFieldsEqChain em fnH p0 p1 err.fieldTys 0 memo
+    else
+      let res = @mir_type.emAllocLocal em fnH
+      let _ = @mir_type.emBinary em fnH res @syntax.OpEq p0 p1
+      res
+
+-- Intentionally omits emRegisterParamRetMeta so tky_eq_* stays in boxed TkyVal ABI
+-- and works uniformly across boxed, flat, niche (e.g. Option (Map k v)), and AoS layouts.
+pub fn emitEqForTy :
+  @mir_type.MirLowerEmit -> Int -> @types.Ty -> Int -> Int -> MutableMap String String -> String -> Int with { Mut }
+pub fn emitEqForTy em st ty aL bL memo envVar =
+  let u = @mir_type.unwrapOrdTy ty
+  let (isMap, kTy, vTy) = unpackMapTy em.ws u
+  if isMap then emitMapEqual em st kTy vTy aL bL envVar
+  else
+    let (hasImpl, implSym) = resolveEqImplAllPkgs em u "eq"
+    if hasImpl then
+      let lb = @mir_type.emEnsureBoxedSimd em st aL
+      let rb = @mir_type.emEnsureBoxedSimd em st bL
+      let d = @mir_type.emAllocLocal em st
+      let _ = @mir_type.emCallDirect em st d implSym [lb, rb] envVar
+      d
+    else if not (tyContainsMap em.ws u) then emitLeafEqForTy em st u aL bL envVar
+    else
+      let key = @types.tyMangleKey u
+      if @mutableMap.has memo key then
+        let sym = @mutableMap.getOr memo key ""
+        let d = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emCallDirect em st d sym [aL, bL] ""
+        d
+      else
+        let sym = @mir_type.emFreshSym em st "tky_eq_"
+        let _ = @mutableMap.set memo key sym
+        let fnH = @mir_type.emNewState em (@mir_type.emPkgId em st) false
+        let _ = @mir_type.emSafepoint em fnH
+        let p0 = @mir_type.emAllocLocal em fnH
+        let _ = @mir_type.emAssignParam em fnH p0 0
+        let p1 = @mir_type.emAllocLocal em fnH
+        let _ = @mir_type.emAssignParam em fnH p1 1
+        let retL =
+          match u with
+            | @types.TArray elemTy -> emitArrayEqHelperBody em fnH p0 p1 elemTy memo
+            | @types.TTuple elems -> emitBoxFieldsEqChain em fnH p0 p1 elems 0 memo
+            | @types.TAnonRecord fs ->
+              let sorted = @types.sortAnonTyFields fs
+              let ftys = extractAnonSortedFieldTys sorted 0 (@mutableArray.new ())
+              emitBoxFieldsEqChain em fnH p0 p1 ftys 0 memo
+            | @types.TNamed d -> emitDefEqHelperBody em fnH p0 p1 d [] memo
+            | @types.TApplied d args -> emitDefEqHelperBody em fnH p0 p1 d args memo
+            | @types.TError d -> emitDefEqHelperBody em fnH p0 p1 d [] memo
+            | _ ->
+              let r = @mir_type.emAllocLocal em fnH
+              let _ = @mir_type.emBinary em fnH r @syntax.OpEq p0 p1
+              r
+        let _ = @mir_type.emFinishExtraFn em fnH sym 2 retL
+        let d = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emCallDirect em st d sym [aL, bL] ""
+        d
+
+pub fn tryLowerCustomEqBinOp :
+  @mir_type.MirLowerEmit -> Int -> @syntax.BinOp -> @syntax.Span -> @types.Ty -> Int -> Int -> String -> (Bool, Int) with { Mut }
+pub fn tryLowerCustomEqBinOp em st op sp opTy l r envVar =
+  let isEq =
+    match op with
+      | @syntax.OpEq -> true
+      | @syntax.OpNeq -> true
+      | _ -> false
+  if not isEq then (false, 0)
+  else
+    let isNeq =
+      match op with
+        | @syntax.OpNeq -> true
+        | _ -> false
+    let u = @mir_type.unwrapOrdTy opTy
+    let (isMap, kTy, vTy) = unpackMapTy em.ws u
+    if isMap then
+      let eqL = emitMapEqual em st kTy vTy l r envVar
+      if isNeq then
+        let negL = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emUnary em st negL @syntax.OpNot eqL
+        (true, negL)
+      else (true, eqL)
+    else
+      let mname = if isNeq then "neq" else "eq"
+      let (hasLocalImpl, localSym) = resolveLowerOpImpl em st sp "PartialEq" opTy mname
+      if hasLocalImpl then
+        let lb = @mir_type.emEnsureBoxedSimd em st l
+        let rb = @mir_type.emEnsureBoxedSimd em st r
+        let d = @mir_type.emAllocLocal em st
+        let _ = @mir_type.emCallDirect em st d localSym [lb, rb] envVar
+        (true, d)
+      else
+        let (hasWsImpl, wsSym) = resolveEqImplAllPkgs em u mname
+        if hasWsImpl then
+          let lb = @mir_type.emEnsureBoxedSimd em st l
+          let rb = @mir_type.emEnsureBoxedSimd em st r
+          let d = @mir_type.emAllocLocal em st
+          let _ = @mir_type.emCallDirect em st d wsSym [lb, rb] envVar
+          (true, d)
+        else if isNeq then
+          let (hasWsEq, wsEqSym) = resolveEqImplAllPkgs em u "eq"
+          if hasWsEq then
+            let lb = @mir_type.emEnsureBoxedSimd em st l
+            let rb = @mir_type.emEnsureBoxedSimd em st r
+            let eqL = @mir_type.emAllocLocal em st
+            let _ = @mir_type.emCallDirect em st eqL wsEqSym [lb, rb] envVar
+            let negL = @mir_type.emAllocLocal em st
+            let _ = @mir_type.emUnary em st negL @syntax.OpNot eqL
+            (true, negL)
+          else if not (tyContainsMap em.ws u) then (false, 0)
+          else
+            let eqL = emitEqForTy em st u l r (@mutableMap.new ()) envVar
+            let negL = @mir_type.emAllocLocal em st
+            let _ = @mir_type.emUnary em st negL @syntax.OpNot eqL
+            (true, negL)
+        else if not (tyContainsMap em.ws u) then (false, 0)
+        else (true, emitEqForTy em st u l r (@mutableMap.new ()) envVar)
+
+pub fn needsCustomAssertEq : @mir_type.MirLowerEmit -> Int -> @types.Ty -> Bool with { Mut }
+pub fn needsCustomAssertEq em st opTy =
+  let u = @mir_type.unwrapOrdTy opTy
+  let (isMap, _, _) = unpackMapTy em.ws u
+  if isMap || tyContainsMap em.ws u then true
+  else
+    let (hasLocal, _) = resolveLowerOpImpl em st (@mir_type.dummySpan ()) "PartialEq" u "eq"
+    if hasLocal then true
+    else
+      let (hasWs, _) = resolveEqImplAllPkgs em u "eq"
+      hasWs
