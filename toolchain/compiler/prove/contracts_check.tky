@@ -366,10 +366,8 @@ fn solveContract work =
 
 fn solveAllContracts : Array ContractWork -> Array ContractProofResult with { Async }
 fn solveAllContracts work =
-  let results =
-    if @array.len work < 16 then @array.map solveContract work
-    else @parallelism.map solveContract work
-  results
+  if @array.len work < 4 || @parallelism.jobs () <= 1 then @array.map solveContract work
+  else @parallelism.mapCoarse solveContract work
 
 fn recordUnproven : ContractCtx -> String -> String -> String -> @syntax.Span -> @syntax.Span -> String -> String -> Unit with { Mut }
 fn recordUnproven ctx code calleeName kind callSp argSp contractExpr reason =
@@ -1205,6 +1203,8 @@ fn checkDivModTotality ctx op lhs rhs sp hyps env =
       if hasTy && shouldSkipDivModTotalityTy exprTy then ()
       else
         let opSym = opToStr op
+        let (okR, rhsLin) = exprToLinWs ctx.ws ctx.pkgId rhs env hyps
+        let rhsIsConst = okR && @array.len rhsLin.terms == 0
         let minBound =
           match unwrapDivModTy exprTy with
             | @types.TU8 -> 0
@@ -1216,26 +1216,28 @@ fn checkDivModTotality ctx op lhs rhs sp hyps env =
             | @types.TI32 -> -2147483648
             | _ -> (-9223372036854775807) - 1
         let _ =
-          if minBound == 0 then ()
+          if minBound == 0 || (rhsIsConst && rhsLin.constant != -1) then ()
           else
             let (lhsHyps, numerator) = evalArgToLinOrTmp ctx "numerator" lhs env hyps
-            let (bothHyps, denominator) = evalArgToLinOrTmp ctx "denominator" rhs env lhsHyps
-            let safeRhs = PNeq denominator (linConst (-1))
-            let safeLhs = PNeq numerator (linConst minBound)
-            let condition = formatSurfaceExpr rhs ++ " != -1 || " ++ formatSurfaceExpr lhs ++ " != MIN"
-            if @array.len denominator.terms == 0 && denominator.constant != -1 then ()
-            else if @array.len numerator.terms == 0 && numerator.constant != minBound then ()
-            else recordObligationFull ctx "TKY-PROVE-001" opSym "signed division overflow" sp (exprSpan lhs) condition bothHyps (POr safeRhs safeLhs) ctx.finfo.params env
-        let cExpr = formatSurfaceExpr rhs ++ " != 0"
+            if @array.len numerator.terms == 0 && numerator.constant != minBound then ()
+            else
+              let (bothHyps, denominator) =
+                if okR then (lhsHyps, rhsLin)
+                else
+                  let dv = linVar (freshTmpVar ctx "denominator")
+                  (assumeCallPost ctx rhs dv env lhsHyps, dv)
+              let safeRhs = PNeq denominator (linConst (-1))
+              let safeLhs = PNeq numerator (linConst minBound)
+              let condition = formatSurfaceExpr rhs ++ " != -1 || " ++ formatSurfaceExpr lhs ++ " != MIN"
+              recordObligationFull ctx "TKY-PROVE-001" opSym "signed division overflow" sp (exprSpan lhs) condition bothHyps (POr safeRhs safeLhs) ctx.finfo.params env
         let litClass = classifyLiteralDivisor rhs
-        if litClass == 1 then ()
-        else if litClass == -1 then
-          recordUnprovenTotality ctx opSym "divisor != 0" sp (exprSpan rhs) cExpr "COUNTEREXAMPLE { divisor = 0 }"
+        if litClass == 1 || (rhsIsConst && rhsLin.constant != 0) then ()
         else
-          let (okR, rhsLin) = exprToLinWs ctx.ws ctx.pkgId rhs env hyps
-          if okR && @array.len rhsLin.terms == 0 then
-            if rhsLin.constant != 0 then ()
-            else recordUnprovenTotality ctx opSym "divisor != 0" sp (exprSpan rhs) cExpr ("COUNTEREXAMPLE { " ++ formatSurfaceExpr rhs ++ " = 0 }")
+          let cExpr = formatSurfaceExpr rhs ++ " != 0"
+          if litClass == -1 then
+            recordUnprovenTotality ctx opSym "divisor != 0" sp (exprSpan rhs) cExpr "COUNTEREXAMPLE { divisor = 0 }"
+          else if rhsIsConst then
+            recordUnprovenTotality ctx opSym "divisor != 0" sp (exprSpan rhs) cExpr ("COUNTEREXAMPLE { " ++ formatSurfaceExpr rhs ++ " = 0 }")
           else if okR then
             recordObligationFull ctx "TKY-PROVE-001" opSym "divisor != 0" sp (exprSpan rhs) cExpr hyps (PNeq rhsLin (linConst 0)) ctx.finfo.params env
           else
@@ -1599,32 +1601,35 @@ fn scanWorkspaceContractFlags pkgs i n hasChecked hasEns =
     let (nextChecked, nextEns) = scanPkgContractFlags pkg pkg.fnNames 0 (@array.len pkg.fnNames) hasChecked hasEns
     scanWorkspaceContractFlags pkgs (i + 1) n nextChecked nextEns
 
-fn verifyPkgFns : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> Int -> Bool -> Bool -> Bool -> MutableArray ContractWork -> Unit with { Mut }
-fn verifyPkgFns ws pkg fnNames i n totalityOnly hasCheckedFns hasAnyEnsures out =
+fn verifyPkgFnsCone : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> Int -> Bool -> PkgContractCone -> MutableArray ContractWork -> Unit with { Mut }
+fn verifyPkgFnsCone ws pkg fnNames i n totalityOnly cone out =
   if i < 0 || i >= n || i >= @array.len fnNames then ()
   else
     let fname = @array.at fnNames i
     let finfo = @map.getOr pkg.fns fname (dummyFn ())
-    let ctx = ContractCtx {
-      ws = ws,
-      pkgId = pkg.pkgId,
-      finfo = finfo,
-      totalityOnly = totalityOnly,
-      hasCheckedFns = hasCheckedFns,
-      hasAnyEnsures = hasAnyEnsures,
-      nextTmp = @ref.new 0,
-      fnAliases = @mutableMap.new (),
-      results = out
-    }
-    let env = @mutableMap.new ()
-    let _ = bindProofParams pkg finfo.params 0 env
-    let _ = bindSimdParams finfo.params finfo.paramTys 0 env
-    let h2 = addReqHyps ws pkg.pkgId finfo.reqExprs 0 (@array.len finfo.reqExprs) env []
-    let _ = checkExprAsReturn ctx finfo.body h2 env
-    verifyPkgFns ws pkg fnNames (i + 1) n totalityOnly hasCheckedFns hasAnyEnsures out
+    let _ =
+      if fnMayEmitObligation finfo cone then
+        let ctx = ContractCtx {
+          ws = ws,
+          pkgId = pkg.pkgId,
+          finfo = finfo,
+          totalityOnly = totalityOnly,
+          hasCheckedFns = cone.hasCheckedFns,
+          hasAnyEnsures = cone.hasAnyEnsures,
+          nextTmp = @ref.new 0,
+          fnAliases = @mutableMap.new (),
+          results = out
+        }
+        let env = @mutableMap.new ()
+        let _ = bindProofParams pkg finfo.params 0 env
+        let _ = bindSimdParams finfo.params finfo.paramTys 0 env
+        let h2 = addReqHyps ws pkg.pkgId finfo.reqExprs 0 (@array.len finfo.reqExprs) env []
+        checkExprAsReturn ctx finfo.body h2 env
+      else ()
+    verifyPkgFnsCone ws pkg fnNames (i + 1) n totalityOnly cone out
 
-fn verifyImplMethodsLoop : @types.CheckedWorkspace -> @types.CheckedPkg -> @types.ImplInfo -> Int -> Int -> Bool -> Bool -> Bool -> MutableArray ContractWork -> Unit with { Mut }
-fn verifyImplMethodsLoop ws pkg imp i n totalityOnly hasCheckedFns hasAnyEnsures out =
+fn verifyImplMethodsCone : @types.CheckedWorkspace -> @types.CheckedPkg -> @types.ImplInfo -> Int -> Int -> Bool -> PkgContractCone -> MutableArray ContractWork -> Unit with { Mut }
+fn verifyImplMethodsCone ws pkg imp i n totalityOnly cone out =
   if i < 0 || i >= n || i >= @array.len imp.methodNames || i >= @array.len imp.methodBodies then ()
   else
     let mname = @array.at imp.methodNames i
@@ -1633,45 +1638,48 @@ fn verifyImplMethodsLoop ws pkg imp i n totalityOnly hasCheckedFns hasAnyEnsures
       match mbody with
         | @syntax.ELam lamPs lamInner _ -> (lamPs, lamInner)
         | _ -> ([], mbody)
-    let fStub = @types.FnInfo {
-      name = "impl " ++ imp.traitName ++ "." ++ mname,
-      vis = imp.vis,
-      params = ps,
-      paramTys = [],
-      retTy = @types.TUnit,
-      effects = @types.pureRow (),
-      hasExplicitSig = false,
-      reqExprs = [],
-      ensExprs = [],
-      body = innerBody,
-      span = imp.span,
-      traitBounds = imp.bounds,
-      polyLitObls = [],
-      isMonoTemplate = false
-    }
-    let ctx = ContractCtx {
-      ws = ws,
-      pkgId = pkg.pkgId,
-      finfo = fStub,
-      totalityOnly = totalityOnly,
-      hasCheckedFns = hasCheckedFns,
-      hasAnyEnsures = hasAnyEnsures,
-      nextTmp = @ref.new 0,
-      fnAliases = @mutableMap.new (),
-      results = out
-    }
-    let env = @mutableMap.new ()
-    let _ = bindProofParams pkg ps 0 env
-    let _ = checkExprCalls ctx innerBody [] env
-    verifyImplMethodsLoop ws pkg imp (i + 1) n totalityOnly hasCheckedFns hasAnyEnsures out
+    let _ =
+      if exprMayEmitObligation innerBody cone then
+        let fStub = @types.FnInfo {
+          name = "impl " ++ imp.traitName ++ "." ++ mname,
+          vis = imp.vis,
+          params = ps,
+          paramTys = [],
+          retTy = @types.TUnit,
+          effects = @types.pureRow (),
+          hasExplicitSig = false,
+          reqExprs = [],
+          ensExprs = [],
+          body = innerBody,
+          span = imp.span,
+          traitBounds = imp.bounds,
+          polyLitObls = [],
+          isMonoTemplate = false
+        }
+        let ctx = ContractCtx {
+          ws = ws,
+          pkgId = pkg.pkgId,
+          finfo = fStub,
+          totalityOnly = totalityOnly,
+          hasCheckedFns = cone.hasCheckedFns,
+          hasAnyEnsures = cone.hasAnyEnsures,
+          nextTmp = @ref.new 0,
+          fnAliases = @mutableMap.new (),
+          results = out
+        }
+        let env = @mutableMap.new ()
+        let _ = bindProofParams pkg ps 0 env
+        checkExprCalls ctx innerBody [] env
+      else ()
+    verifyImplMethodsCone ws pkg imp (i + 1) n totalityOnly cone out
 
-fn verifyPkgImpls : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> Int -> Bool -> Bool -> Bool -> MutableArray ContractWork -> Unit with { Mut }
-fn verifyPkgImpls ws pkg implNames i n totalityOnly hasCheckedFns hasAnyEnsures out =
+fn verifyPkgImplsCone : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> Int -> Bool -> PkgContractCone -> MutableArray ContractWork -> Unit with { Mut }
+fn verifyPkgImplsCone ws pkg implNames i n totalityOnly cone out =
   if i < 0 || i >= n || i >= @array.len implNames then ()
   else
     let imp = @map.getOr pkg.impls (@array.at implNames i) (@types.dummyImpl ())
-    let _ = verifyImplMethodsLoop ws pkg imp 0 (@array.len imp.methodNames) totalityOnly hasCheckedFns hasAnyEnsures out
-    verifyPkgImpls ws pkg implNames (i + 1) n totalityOnly hasCheckedFns hasAnyEnsures out
+    let _ = verifyImplMethodsCone ws pkg imp 0 (@array.len imp.methodNames) totalityOnly cone out
+    verifyPkgImplsCone ws pkg implNames (i + 1) n totalityOnly cone out
 
 fn dummyLayer : Unit -> @types.LayerInfo with { Mut }
 fn dummyLayer () =
@@ -1695,48 +1703,58 @@ fn verifyLayerOps ctx ops i n =
     let _ = checkExprCalls ctx (@array.at ops i).body [] (@mutableMap.new ())
     verifyLayerOps ctx ops (i + 1) n
 
-fn verifyPkgLayers : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> Int -> Bool -> Bool -> Bool -> MutableArray ContractWork -> Unit with { Mut }
-fn verifyPkgLayers ws pkg layerNames i n totalityOnly hasCheckedFns hasAnyEnsures out =
+fn layerMayEmitObligation : @types.LayerInfo -> PkgContractCone -> Bool
+fn layerMayEmitObligation linfo cone =
+  match linfo.kind with
+    | @syntax.LayerPure ops -> opTableMayEmitObligation ops 0 cone
+    | @syntax.LayerEffect e -> exprMayEmitObligation e cone
+    | @syntax.LayerScoped acq rel mk ->
+      exprMayEmitObligation acq cone || exprMayEmitObligation rel cone || exprMayEmitObligation mk cone
+
+fn verifyPkgLayersCone : @types.CheckedWorkspace -> @types.CheckedPkg -> Array String -> Int -> Int -> Bool -> PkgContractCone -> MutableArray ContractWork -> Unit with { Mut }
+fn verifyPkgLayersCone ws pkg layerNames i n totalityOnly cone out =
   if i < 0 || i >= n || i >= @array.len layerNames then ()
   else
     let lname = @array.at layerNames i
     let linfo = @map.getOr pkg.layers lname (dummyLayer ())
-    let fStub = @types.FnInfo {
-      name = "layer " ++ lname,
-      vis = linfo.vis,
-      params = [],
-      paramTys = [],
-      retTy = @types.TUnit,
-      effects = @types.pureRow (),
-      hasExplicitSig = false,
-      reqExprs = [],
-      ensExprs = [],
-      body = @syntax.EUnit linfo.span,
-      span = linfo.span,
-      traitBounds = [],
-      polyLitObls = [],
-      isMonoTemplate = false
-    }
-    let ctx = ContractCtx {
-      ws = ws,
-      pkgId = pkg.pkgId,
-      finfo = fStub,
-      totalityOnly = totalityOnly,
-      hasCheckedFns = hasCheckedFns,
-      hasAnyEnsures = hasAnyEnsures,
-      nextTmp = @ref.new 0,
-      fnAliases = @mutableMap.new (),
-      results = out
-    }
     let _ =
-      match linfo.kind with
-        | @syntax.LayerPure ops -> verifyLayerOps ctx ops 0 (@array.len ops)
-        | @syntax.LayerEffect e -> checkExprCalls ctx e [] (@mutableMap.new ())
-        | @syntax.LayerScoped acq rel mk ->
-          let _ = checkExprCalls ctx acq [] (@mutableMap.new ())
-          let _ = checkExprCalls ctx rel [] (@mutableMap.new ())
-          checkExprCalls ctx mk [] (@mutableMap.new ())
-    verifyPkgLayers ws pkg layerNames (i + 1) n totalityOnly hasCheckedFns hasAnyEnsures out
+      if layerMayEmitObligation linfo cone then
+        let fStub = @types.FnInfo {
+          name = "layer " ++ lname,
+          vis = linfo.vis,
+          params = [],
+          paramTys = [],
+          retTy = @types.TUnit,
+          effects = @types.pureRow (),
+          hasExplicitSig = false,
+          reqExprs = [],
+          ensExprs = [],
+          body = @syntax.EUnit linfo.span,
+          span = linfo.span,
+          traitBounds = [],
+          polyLitObls = [],
+          isMonoTemplate = false
+        }
+        let ctx = ContractCtx {
+          ws = ws,
+          pkgId = pkg.pkgId,
+          finfo = fStub,
+          totalityOnly = totalityOnly,
+          hasCheckedFns = cone.hasCheckedFns,
+          hasAnyEnsures = cone.hasAnyEnsures,
+          nextTmp = @ref.new 0,
+          fnAliases = @mutableMap.new (),
+          results = out
+        }
+        match linfo.kind with
+          | @syntax.LayerPure ops -> verifyLayerOps ctx ops 0 (@array.len ops)
+          | @syntax.LayerEffect e -> checkExprCalls ctx e [] (@mutableMap.new ())
+          | @syntax.LayerScoped acq rel mk ->
+            let _ = checkExprCalls ctx acq [] (@mutableMap.new ())
+            let _ = checkExprCalls ctx rel [] (@mutableMap.new ())
+            checkExprCalls ctx mk [] (@mutableMap.new ())
+      else ()
+    verifyPkgLayersCone ws pkg layerNames (i + 1) n totalityOnly cone out
 
 fn verifyWorkspaceTests : @types.CheckedWorkspace -> Array @types.CheckedTest -> Int -> Int -> Bool -> Bool -> Bool -> MutableArray ContractWork -> Unit with { Mut }
 fn verifyWorkspaceTests ws tests i n totalityOnly hasCheckedFns hasAnyEnsures out =
@@ -1777,35 +1795,44 @@ fn verifyWorkspaceTests ws tests i n totalityOnly hasCheckedFns hasAnyEnsures ou
       else ()
     verifyWorkspaceTests ws tests (i + 1) n totalityOnly hasCheckedFns hasAnyEnsures out
 
-fn verifyRecordPredicates : @types.CheckedWorkspace -> @types.CheckedPkg -> Bool -> Bool -> Bool -> MutableArray ContractWork -> Unit with { Mut }
-fn verifyRecordPredicates ws pkg totalityOnly hasCheckedFns hasAnyEnsures out =
+fn verifyRecordPredicatesCone : @types.CheckedWorkspace -> @types.CheckedPkg -> Bool -> PkgContractCone -> MutableArray ContractWork -> Unit with { Mut }
+fn verifyRecordPredicatesCone ws pkg totalityOnly cone out =
   @array.fold (\_ name ->
     let rec = @map.getOr pkg.records name (dummyRecordInfo ())
     match rec.whereClause with
       | None -> ()
       | Some w ->
-        let fnInfo = @types.FnInfo {
-          name = name ++ ".decode", vis = @syntax.VisPrivate,
-          params = ["self"], paramTys = [@types.recordInputTy rec],
-          retTy = @types.TBool, effects = @types.pureRow (), hasExplicitSig = true,
-          reqExprs = [], ensExprs = [], body = w.predicate, span = w.whereSpan,
-          traitBounds = [], polyLitObls = [], isMonoTemplate = false
-        }
-        let ctx = ContractCtx {
-          ws = ws, pkgId = pkg.pkgId, finfo = fnInfo, totalityOnly = totalityOnly,
-          hasCheckedFns = hasCheckedFns, hasAnyEnsures = hasAnyEnsures,
-          nextTmp = @ref.new 0, fnAliases = @mutableMap.new (), results = out
-        }
-        checkExprCalls ctx w.predicate [] (@mutableMap.new ())
+        if exprMayEmitObligation w.predicate cone then
+          let fnInfo = @types.FnInfo {
+            name = name ++ ".decode", vis = @syntax.VisPrivate,
+            params = ["self"], paramTys = [@types.recordInputTy rec],
+            retTy = @types.TBool, effects = @types.pureRow (), hasExplicitSig = true,
+            reqExprs = [], ensExprs = [], body = w.predicate, span = w.whereSpan,
+            traitBounds = [], polyLitObls = [], isMonoTemplate = false
+          }
+          let ctx = ContractCtx {
+            ws = ws, pkgId = pkg.pkgId, finfo = fnInfo, totalityOnly = totalityOnly,
+            hasCheckedFns = cone.hasCheckedFns, hasAnyEnsures = cone.hasAnyEnsures,
+            nextTmp = @ref.new 0, fnAliases = @mutableMap.new (), results = out
+          }
+          checkExprCalls ctx w.predicate [] (@mutableMap.new ())
+        else ()
   ) () (@map.keys pkg.records)
 
+fn verifyPkgsContractsWithCone : @types.CheckedWorkspace -> Int -> Bool -> PkgContractCone -> MutableArray ContractWork -> Unit with { Mut }
+fn verifyPkgsContractsWithCone ws pkgIdx totalityOnly cone out =
+  if pkgIdx < 0 || pkgIdx >= @array.len ws.packages then ()
+  else
+    let pkg = @array.at ws.packages pkgIdx
+    let _ = verifyRecordPredicatesCone ws pkg totalityOnly cone out
+    let _ = verifyPkgFnsCone ws pkg pkg.fnNames 0 (@array.len pkg.fnNames) totalityOnly cone out
+    let _ = verifyPkgImplsCone ws pkg pkg.implNames 0 (@array.len pkg.implNames) totalityOnly cone out
+    verifyPkgLayersCone ws pkg pkg.layerNames 0 (@array.len pkg.layerNames) totalityOnly cone out
+
 fn verifyPkgsContracts : @types.CheckedWorkspace -> Int -> Int -> Bool -> Bool -> Bool -> MutableArray ContractWork -> Unit with { Mut }
-fn verifyPkgsContracts ws i n totalityOnly hasCheckedFns hasAnyEnsures out =
+fn verifyPkgsContracts ws i n totalityOnly _hasCheckedFns _hasAnyEnsures out =
   if i < 0 || i >= n || i >= @array.len ws.packages then ()
   else
-    let pkg = @array.at ws.packages i
-    let _ = verifyRecordPredicates ws pkg totalityOnly hasCheckedFns hasAnyEnsures out
-    let _ = verifyPkgFns ws pkg pkg.fnNames 0 (@array.len pkg.fnNames) totalityOnly hasCheckedFns hasAnyEnsures out
-    let _ = verifyPkgImpls ws pkg pkg.implNames 0 (@array.len pkg.implNames) totalityOnly hasCheckedFns hasAnyEnsures out
-    let _ = verifyPkgLayers ws pkg pkg.layerNames 0 (@array.len pkg.layerNames) totalityOnly hasCheckedFns hasAnyEnsures out
-    verifyPkgsContracts ws (i + 1) n totalityOnly hasCheckedFns hasAnyEnsures out
+    let cone = buildPkgContractCone ws.packages i
+    let _ = verifyPkgsContractsWithCone ws i totalityOnly cone out
+    verifyPkgsContracts ws (i + 1) n totalityOnly cone.hasCheckedFns cone.hasAnyEnsures out

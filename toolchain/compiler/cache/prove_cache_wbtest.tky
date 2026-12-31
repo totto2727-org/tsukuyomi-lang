@@ -1,0 +1,105 @@
+-- Whitebox tests for dedicated `tky prove` caches (@cache).
+
+test "prove workspace cache key sensitivity, invalidation on 1B edit, add/delete, symlink swap, and corruption" =
+  let base = @fs.mkdtemp "/tmp/tky-prv-cache-wb-XXXXXX" |> catch | IoError { message } -> @test.fail message
+  let _ =
+    (
+      let ws = cacheJoinPath base "ws"
+      let cacheRoot = cacheJoinPath base "cache"
+      let _ = @fs.mkdirAll ws
+      let _ = @fs.mkdirAll cacheRoot
+      let srcFile = cacheJoinPath ws "lib.tky"
+      let _ = @fs.writeFile srcFile "pub fn f : Int -> Int\npub fn f x = x + 1\n"
+      let kBase = computeProveWsCacheKey "tky-prove-v1" "c1" "f1" ws "1:2" true false false "/std" "/root" "fslc"
+      let _ = @test.assertTrue (kBase != computeProveWsCacheKey "tky-prove-v2" "c1" "f1" ws "1:2" true false false "/std" "/root" "fslc")
+      let _ = @test.assertTrue (kBase != computeProveWsCacheKey "tky-prove-v1" "c2" "f1" ws "1:2" true false false "/std" "/root" "fslc")
+      let _ = @test.assertTrue (kBase != computeProveWsCacheKey "tky-prove-v1" "c1" "f2" ws "1:2" true false false "/std" "/root" "fslc")
+      let _ = @test.assertTrue (kBase != computeProveWsCacheKey "tky-prove-v1" "c1" "f1" ws "1:2" false false false "/std" "/root" "fslc")
+      let _ = @test.assertTrue (kBase != computeProveWsCacheKey "tky-prove-v1" "c1" "f1" ws "1:2" true true false "/std" "/root" "fslc")
+      let _ = @test.assertTrue (kBase != computeProveWsCacheKey "tky-prove-v1" "c1" "f1" ws "1:2" true false true "/std" "/root" "fslc")
+
+      let dDig =
+        match computeProveDirDigest ws with
+          | Some d -> d
+          | None -> @test.fail "expected dir digest"
+      let fSig = fileContentSig srcFile "" |> Effect.provide PureCacheOs
+      let dirs = [ProveWatchDir { path = ws, digest = dDig }]
+      let files = [ProveWatchFile { path = srcFile, sig = fSig }]
+      let _ = saveProveWsCache cacheRoot kBase dirs files "OK: proved 1\n" "" false |> Effect.provide PureCacheOs
+      let hit = tryReadProveWsCache cacheRoot kBase "" |> Effect.provide PureCacheOs
+      let _ =
+        match hit with
+          | Some h ->
+            let _ = @test.assertEq h.stdoutText "OK: proved 1\n"
+            let _ = @test.assertEq h.stderrText ""
+            @test.assertEq h.failed false
+          | None -> @test.fail "expected prove ws cache hit"
+      -- Truncation fails closed.
+      let wp = proveWsCachePath cacheRoot kBase
+      let origRaw = @fs.readFile wp
+      let _ = @fs.writeFile wp (@str.sliceClamped origRaw 0 8)
+      let _ =
+        match tryReadProveWsCache cacheRoot kBase "" |> Effect.provide PureCacheOs with
+          | None -> ()
+          | Some _ -> @test.fail "truncated prove ws cache must miss"
+      let _ = @fs.writeFile wp origRaw
+      -- 1-byte same-length edit invalidates (zero mtime trust).
+      let _ = @fs.writeFile srcFile "pub fn f : Int -> Int\npub fn f x = x + 2\n"
+      let _ =
+        match tryReadProveWsCache cacheRoot kBase "" |> Effect.provide PureCacheOs with
+          | None -> ()
+          | Some _ -> @test.fail "1-byte edit must invalidate prove ws cache"
+      let _ = @fs.writeFile srcFile "pub fn f : Int -> Int\npub fn f x = x + 1\n"
+      -- Adding a file invalidates directory digest.
+      let extraFile = cacheJoinPath ws "extra.tky"
+      let _ = @fs.writeFile extraFile "pub fn g () = 1\n"
+      let _ =
+        match tryReadProveWsCache cacheRoot kBase "" |> Effect.provide PureCacheOs with
+          | None -> ()
+          | Some _ -> @test.fail "added file must invalidate prove ws cache"
+      let _ = @fs.removeAll extraFile
+      -- Deleting watched file invalidates.
+      let _ = @fs.removeAll srcFile
+      let _ =
+        match tryReadProveWsCache cacheRoot kBase "" |> Effect.provide PureCacheOs with
+          | None -> ()
+          | Some _ -> @test.fail "deleted file must invalidate prove ws cache"
+      -- Per-package raw cache and per-.fsl cache roundtrip + corruption rejection.
+      let _ = writeProvePkgCacheRawAtomic cacheRoot "pkgk1" "payload-abc" |> Effect.provide PureCacheOs
+      let _ = @test.assertEq (readProvePkgCacheRaw cacheRoot "pkgk1") (Some "payload-abc")
+      let _ = @test.assertEq (readProvePkgCacheRaw cacheRoot "pkgk2") None
+      let pp = provePkgCachePath cacheRoot "pkgk1"
+      let _ = @fs.writeFile pp ((@fs.readFile pp) ++ "!")
+      let _ = @test.assertEq (readProvePkgCacheRaw cacheRoot "pkgk1") None
+      let fk = computeFslCheckCacheKey "tky-prove-v1" "fslc1" "sig1"
+      let _ = @test.assertTrue (fk != computeFslCheckCacheKey "tky-prove-v1" "fslc1" "sig2")
+      let _ = @test.assertTrue (not (hasFslCheckCacheHit cacheRoot fk))
+      let _ = saveFslCheckCacheHitAtomic cacheRoot fk |> Effect.provide PureCacheOs
+      let _ = @test.assertTrue (hasFslCheckCacheHit cacheRoot fk)
+      let fp = fslCheckCachePath cacheRoot fk
+      let _ = @fs.writeFile fp ((@fs.readFile fp) ++ "x")
+      @test.assertTrue (not (hasFslCheckCacheHit cacheRoot fk))
+    ) |> catch | IoError { message } -> @test.fail message
+  @fs.removeAll base |> catch | IoError { message = _ } -> ()
+
+test "prove pkg and fsl caches handle concurrent fiber writes safely" =
+  let base = @fs.mkdtemp "/tmp/tky-prv-conc-wb-XXXXXX" |> catch | IoError { message } -> @test.fail message
+  let _ =
+    (
+      let f1 = @fiber.fork (\() ->
+        writeProvePkgCacheRawAtomic base "shared" "val1" |> Effect.provide PureCacheOs)
+      let f2 = @fiber.fork (\() ->
+        writeProvePkgCacheRawAtomic base "shared" "val2" |> Effect.provide PureCacheOs)
+      let fk = computeFslCheckCacheKey "v1" "fslc" "content"
+      let f3 = @fiber.fork (\() ->
+        saveFslCheckCacheHitAtomic base fk |> Effect.provide PureCacheOs)
+      let _ = @fiber.join f1
+      let _ = @fiber.join f2
+      let _ = @fiber.join f3
+      let _ =
+        match readProvePkgCacheRaw base "shared" with
+          | Some v -> @test.assertTrue (v == "val1" || v == "val2")
+          | None -> @test.fail "expected valid concurrent pkg cache payload"
+      @test.assertTrue (hasFslCheckCacheHit base fk)
+    ) |> catch | IoError { message } -> @test.fail message
+  @fs.removeAll base |> catch | IoError { message = _ } -> ()

@@ -17,7 +17,7 @@ pub fn collectFmtTargets inputs i n out =
     let _ =
       if not (@cli_driver_util.linkFree p) then raise (IoError { message = "unsafe format path " ++ p })
       else if @fs.isDir p then
-        let entries = @fs.listDir p
+        let entries = @cli_driver_util.sortStringsAsc (@fs.listDir p)
         let depth = countPathSlashes p 0 (@str.len p) 0
         collectFmtDir p entries 0 (@array.len entries) depth out
       else if isFmtSourceFile p then
@@ -38,11 +38,11 @@ fn collectFmtDir dir entries i n depth out =
         let kind = if @array.len st >= 2 then @array.at st 1 else 0
         if kind == 3 then
           if @cli_driver_util.isAllowedDirAlias full && @fs.isDir full then
-            let sub = @fs.listDir full
+            let sub = @cli_driver_util.sortStringsAsc (@fs.listDir full)
             collectFmtDir full sub 0 (@array.len sub) (depth + 1) out
           else ()
         else if kind == 2 then
-          let sub = @fs.listDir full
+          let sub = @cli_driver_util.sortStringsAsc (@fs.listDir full)
           collectFmtDir full sub 0 (@array.len sub) (depth + 1) out
         else if kind == 1 && isFmtSourceFile name then
           @mutableArray.push out full
@@ -77,6 +77,160 @@ pub fn runFmtLoop files i n checkOnly unformatted updated =
   @mut.withLocalMut (\() ->
     let verifiedDirs = @mutableMap.new ()
     runFmtLoopCached files i n checkOnly unformatted updated verifiedDirs)
+
+type FmtFileOutcome =
+  | FmtCleanCached String
+  | FmtCleanFresh String
+  | FmtDirty String
+  | FmtErr String
+
+fn requireFmtLinksLoop : Array String -> Int -> MutableMap String Bool -> Unit ! [IoError] with { Fs, Mut }
+fn requireFmtLinksLoop files i verifiedDirs =
+  if i < 0 || i >= @array.len files then ()
+  else
+    let _ = @cli_driver_util.requireLinkFreeCached "format target" (@array.at files i) verifiedDirs
+    requireFmtLinksLoop files (i + 1) verifiedDirs
+
+fn formatOneTarget : String -> String -> Bool -> Map String Bool -> FmtFileOutcome ! [IoError] with { Fs }
+fn formatOneTarget fp sig useCache cleanMap =
+  if useCache && @cache.isStrongContentSig sig && @map.has cleanMap sig then
+    FmtCleanCached sig
+  else
+    let src = @fs.readFile fp
+    match @fmt.formatSource src with
+      | Err msg -> FmtErr msg
+      | Ok formatted ->
+        if formatted == src then FmtCleanFresh sig
+        else FmtDirty formatted
+
+fn commitFmtOutcomes :
+  Array String -> Array FmtFileOutcome -> Int -> Bool -> Bool -> Int -> Int ->
+  MutableArray String -> Ref -> (Int, Int) ! [IoError] with { Io, Fs, @cache.CacheOs, Mut }
+fn commitFmtOutcomes files outcomes i checkOnly useCache unfmt updated newClean sawNew =
+  if i < 0 || i >= @array.len files || i >= @array.len outcomes then (unfmt, updated)
+  else
+    let fp = @array.at files i
+    match @array.at outcomes i with
+      | FmtCleanCached _ ->
+        commitFmtOutcomes files outcomes (i + 1) checkOnly useCache unfmt updated newClean sawNew
+      | FmtCleanFresh sig ->
+        let _ =
+          if useCache && @cache.isStrongContentSig sig then
+            let _ = @mutableArray.push newClean sig
+            @ref.set sawNew 1
+          else ()
+        commitFmtOutcomes files outcomes (i + 1) checkOnly useCache unfmt updated newClean sawNew
+      | FmtDirty formatted ->
+        if checkOnly then
+          let _ = @io.eprintln ("unformatted: " ++ fp)
+          commitFmtOutcomes files outcomes (i + 1) checkOnly useCache (unfmt + 1) updated newClean sawNew
+        else
+          let _ = @cli_driver_util.requireLinkFree "format target" fp
+          let _ = @fs.writeFile fp formatted
+          let _ =
+            if useCache then
+              let afterSig = @cache.fileContentSig fp ""
+              if @cache.isStrongContentSig afterSig then
+                let _ = @mutableArray.push newClean afterSig
+                @ref.set sawNew 1
+              else ()
+            else ()
+          commitFmtOutcomes files outcomes (i + 1) checkOnly useCache unfmt (updated + 1) newClean sawNew
+      | FmtErr msg ->
+        if checkOnly then
+          let _ = @io.eprintln ("unformatted: " ++ fp)
+          commitFmtOutcomes files outcomes (i + 1) checkOnly useCache (unfmt + 1) updated newClean sawNew
+        else
+          raise (IoError { message = "fmt failed for " ++ fp ++ ": " ++ msg })
+
+fn makeEmptySigs : Int -> MutableArray String -> Array String with { Mut }
+fn makeEmptySigs rem out =
+  if rem <= 0 then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out ""
+    makeEmptySigs (rem - 1) out
+
+fn buildFmtWorkItems : Array String -> Array String -> Int -> MutableArray (String, String) -> Array (String, String) with { Mut }
+fn buildFmtWorkItems files sigs i out =
+  if i < 0 || i >= @array.len files then @mutableArray.toArray out
+  else
+    let sig = if i < @array.len sigs then @array.at sigs i else ""
+    let _ = @mutableArray.push out (@array.at files i, sig)
+    buildFmtWorkItems files sigs (i + 1) out
+
+pub fn runFmtParallelWithCache :
+  Array String -> Bool -> Bool -> String -> String -> String -> (Int, Int) ! [IoError] with { Io, Fs, @cache.CacheOs, Mut, Async }
+pub fn runFmtParallelWithCache files checkOnly noCache globalV1 compilerSig scopeKey =
+  let n = @array.len files
+  if n == 0 then (0, 0)
+  else
+    let verifiedDirs = @mutableMap.new ()
+    let _ = requireFmtLinksLoop files 0 verifiedDirs
+    let useCache = (not noCache) && @str.len compilerSig > 0 && @str.len globalV1 > 0
+    let optionsKey = if checkOnly then "check" else "write"
+    let fmtVer = @fmt.formatterVersion ()
+    let bucketKey = if useCache then @cache.computeFmtCacheBucketKey fmtVer compilerSig optionsKey scopeKey else ""
+    let cleanMap = if useCache then @cache.readFmtCleanSet globalV1 bucketKey fmtVer compilerSig optionsKey else @map.empty ()
+    let jobs = @parallelism.jobs ()
+    let sigs =
+      if useCache then
+        if n >= 2 && jobs > 1 then
+          @array.parallelMapChunked 1 (\fp -> @cache.fileContentSig fp "") files
+        else
+          @array.map (\fp -> @cache.fileContentSig fp "") files
+      else
+        makeEmptySigs n (@mutableArray.withCapacity n)
+    let work = buildFmtWorkItems files sigs 0 (@mutableArray.withCapacity n)
+    let outcomes =
+      if n >= 2 && jobs > 1 then
+        @array.parallelMapChunked 1 (\pair ->
+          let (fp, sig) = pair
+          formatOneTarget fp sig useCache cleanMap) work
+      else
+        @array.map (\pair ->
+          let (fp, sig) = pair
+          formatOneTarget fp sig useCache cleanMap) work
+    let newClean = @mutableArray.new ()
+    let sawNew = @ref.new 0
+    let res = commitFmtOutcomes files outcomes 0 checkOnly useCache 0 0 newClean sawNew
+    let _ =
+      if useCache && @ref.get sawNew != 0 then
+        let merged = @array.concat (@map.keys cleanMap) (@mutableArray.toArray newClean)
+        @cache.writeFmtCleanSetAtomic globalV1 bucketKey fmtVer compilerSig optionsKey merged
+      else ()
+    res
+
+fn buildFmtScopeKey : String -> Array String -> String
+fn buildFmtScopeKey dir rawInputs =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf dir
+    let _ = @mutableBuffer.pushByte buf 124
+    let _ = @cli_driver_util.joinListLoop rawInputs 0 (@array.len rawInputs) "|" buf
+    @mutableBuffer.toString buf)
+
+pub fn execFmtAccelerated :
+  Array String -> String -> Bool -> Bool -> Bool -> Bool -> Unit ! [IoError] with { Io, Fs, Env, @cache.CacheOs, Mut, Async }
+pub fn execFmtAccelerated rawInputs dir checkOnly noCache outputJson quiet =
+  let fileVec = @mutableArray.new ()
+  let _ = collectFmtTargets rawInputs 0 (@array.len rawInputs) fileVec
+  let files = @mutableArray.toArray fileVec
+  let globalV1 = if noCache then "" else @cli_driver_util.joinPath (@cache.resolveGlobalCacheRoot dir) "v1"
+  let memoDir = if noCache then "" else @cli_driver_util.joinPath globalV1 "tool_sigs"
+  let compilerSig = if noCache then "" else @cache.computeToolSigFast "" memoDir
+  let scopeKey = buildFmtScopeKey dir rawInputs
+  let (unfmt, updated) = runFmtParallelWithCache files checkOnly noCache globalV1 compilerSig scopeKey
+  let _ =
+    if outputJson then
+      let chkStr = if checkOnly then "true" else "false"
+      let msg = "{\"files\":" ++ @int.toString (@array.len files) ++ ",\"unformatted\":" ++ @int.toString unfmt ++ ",\"updated\":" ++ @int.toString updated ++ ",\"check_only\":" ++ chkStr ++ "}"
+      @io.println msg
+    else if not quiet then
+      @io.println ("fmt: " ++ @int.toString (@array.len files) ++ " file(s), " ++ @int.toString updated ++ " updated, " ++ @int.toString unfmt ++ " unformatted")
+    else ()
+  if checkOnly && unfmt > 0 then
+    raise (IoError { message = @int.toString unfmt ++ " file(s) need formatting" })
+  else ()
 
 pub fn appendStrList : Array String -> Int -> Int -> MutableArray String -> Unit with { Mut }
 pub fn appendStrList xs i n out =

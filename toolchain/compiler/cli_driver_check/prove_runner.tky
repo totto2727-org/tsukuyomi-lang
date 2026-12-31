@@ -1,0 +1,745 @@
+-- Accelerated parallel + fail-closed incremental runner for `tky prove` (@cli_driver_check).
+-- Combines parallel parsing/typechecking, precision cone pruning, per-package `.pkgprv`
+-- caching, per-`.fsl` `fslc` caching, and workspace-level `.prvcache` fast replay.
+
+fn isStdProveTarget : String -> Bool with { Fs }
+fn isStdProveTarget dir =
+  (dir == "std" || @str.endsWith dir "/std" || @str.startsWith dir "std/" || @str.contains dir "/std/")
+    && not (@fs.exists (@cli_driver_util.joinPath dir "tky.mod"))
+
+fn discoverWorkspaceForProve : String -> Bool -> MutableMap String String -> @pkg.WorkspaceGraph ! [IoError] with { Fs, Env, Mut, Async }
+fn discoverWorkspaceForProve dir noCache fileContents =
+  let isStd = isStdProveTarget dir
+  let targetRoot = if isStd then "." else dir
+  let mode = if isStd then @pkg.DiscoverAll else @pkg.DiscoverWorkspace
+  if noCache then
+    @pkg.discoverWorkspaceForTargetWithModeAndCache targetRoot "native" mode fileContents
+  else
+    let globalV1 = @cli_driver_util.joinPath (@cache.resolveGlobalCacheRoot dir) "v1"
+    let discoverDir = @cli_driver_util.joinPath globalV1 "discover"
+    @pkg.discoverWorkspaceForTargetWithModeAndDiscoverCache targetRoot "native" mode discoverDir fileContents
+
+fn collectUniqueProveSources : Array @pkg.PackageInfo -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn collectUniqueProveSources pkgs i seen out =
+  if i < 0 || i >= @array.len pkgs then ()
+  else
+    let _ = collectUniqueFileList (@array.at pkgs i).sourceFiles 0 seen out
+    collectUniqueProveSources pkgs (i + 1) seen out
+
+fn collectUniqueFileList : Array String -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn collectUniqueFileList files i seen out =
+  if i < 0 || i >= @array.len files then ()
+  else
+    let fp = @array.at files i
+    let _ =
+      if @str.len fp > 0 && not (@mutableMap.has seen fp) then
+        let _ = @mutableMap.set seen fp 1
+        @mutableArray.push out fp
+      else ()
+    collectUniqueFileList files (i + 1) seen out
+
+fn filterMissingProveFiles : Array String -> Int -> MutableMap String String -> MutableArray String -> Array String with { Fs, Mut }
+fn filterMissingProveFiles paths i fileContents out =
+  if i < 0 || i >= @array.len paths then @mutableArray.toArray out
+  else
+    let fp = @array.at paths i
+    let _ = if not (@mutableMap.has fileContents fp) && @fs.exists fp then @mutableArray.push out fp else ()
+    filterMissingProveFiles paths (i + 1) fileContents out
+
+fn storeProveReadFiles : Array String -> Array String -> Int -> MutableMap String String -> Unit with { Mut }
+fn storeProveReadFiles paths contents i out =
+  if i < 0 || i >= @array.len paths || i >= @array.len contents then ()
+  else
+    let _ = @mutableMap.set out (@array.at paths i) (@array.at contents i)
+    storeProveReadFiles paths contents (i + 1) out
+
+fn buildProvePkgInputs : Array @pkg.PackageInfo -> Int -> MutableMap String String -> MutableArray @types.PackageInput -> Array @types.PackageInput ! [IoError] with { Fs, Mut }
+fn buildProvePkgInputs pkgs i fileContents out =
+  if i < 0 || i >= @array.len pkgs then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (@types.makePackageInput (@array.at pkgs i) @types.ModeNormal fileContents)
+    buildProvePkgInputs pkgs (i + 1) fileContents out
+
+fn buildProveImportsList : @pkg.WorkspaceGraph -> Array @pkg.PackageInfo -> Int -> MutableArray (Map String Int) -> Array (Map String Int) ! [IoError] with { Mut }
+fn buildProveImportsList graph pkgs i out =
+  if i < 0 || i >= @array.len pkgs then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (@types.packageImportsForMode graph @types.ModeNormal (@array.at pkgs i))
+    buildProveImportsList graph pkgs (i + 1) out
+
+fn buildProvePrefixIds : Array @pkg.PackageInfo -> Array @types.PackagePreparation -> Int -> Int -> Int -> MutableArray @types.WavePkgIds -> Array @types.WavePkgIds with { Mut }
+fn buildProvePrefixIds pkgs preps i errAcc capAcc out =
+  if i < 0 || i >= @array.len pkgs || i >= @array.len preps then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (@types.WavePkgIds { errors = errAcc, caps = capAcc })
+    let c = @types.countDeclIds (@array.at preps i).decls
+    buildProvePrefixIds pkgs preps (i + 1) (errAcc + c.errors) (capAcc + c.caps) out
+
+fn initProveWaves : Int -> MutableArray (MutableArray Int) -> Unit with { Mut }
+fn initProveWaves rem out =
+  if rem < 0 then ()
+  else
+    let _ = @mutableArray.push out (@mutableArray.new ())
+    initProveWaves (rem - 1) out
+
+fn fillProveWaves : Array Int -> Int -> MutableArray (MutableArray Int) -> Unit with { Mut }
+fn fillProveWaves depths i waves =
+  if i < 0 || i >= @array.len depths then ()
+  else
+    let d = @array.at depths i
+    let _ = if d >= 0 && d < @mutableArray.len waves then @mutableArray.push (@mutableArray.at waves d) i else ()
+    fillProveWaves depths (i + 1) waves
+
+fn buildProveWaveSpecs :
+  Array @pkg.PackageInfo -> Array (Map String Int) -> Array @types.PackagePreparation -> Array @types.WavePkgIds ->
+  Array Int -> Int -> MutableArray (@pkg.PackageInfo, Map String Int, @types.PackagePreparation, @types.WavePkgIds) -> Unit with { Mut }
+fn buildProveWaveSpecs pkgs allImports preps idsImm idxs k out =
+  if k < 0 || k >= @array.len idxs then ()
+  else
+    let idx = @array.at idxs k
+    let _ =
+      if idx >= 0 && idx < @array.len pkgs && idx < @array.len allImports && idx < @array.len preps && idx < @array.len idsImm then
+        @mutableArray.push out (@array.at pkgs idx, @array.at allImports idx, @array.at preps idx, @array.at idsImm idx)
+      else ()
+    buildProveWaveSpecs pkgs allImports preps idsImm idxs (k + 1) out
+
+fn storeProveWaveResults :
+  Array @types.WaveInferResult -> Int -> MutableMap Int @types.CheckedPkg ->
+  MutableArray @types.CheckedTest -> MutableArray @diag.Diagnostic -> MutableMap String String -> Unit with { Mut }
+fn storeProveWaveResults rs i checkedById allTests allDiags allSources =
+  if i < 0 || i >= @array.len rs then ()
+  else
+    let r = @array.at rs i
+    let _ = @mutableMap.set checkedById r.pkg.pkgId r.pkg
+    let _ = @array.fold (\_ t -> @mutableArray.push allTests t) () r.tests
+    let _ = @array.fold (\_ d -> @mutableArray.push allDiags d) () r.diags
+    let _ = @array.fold (\_ pair ->
+      let (fp, src) = pair
+      @mutableMap.set allSources fp src) () r.files
+    storeProveWaveResults rs (i + 1) checkedById allTests allDiags allSources
+
+fn mergeProveWaveState :
+  Map Int @types.CheckedPkg -> Array @types.CheckedTest -> Array @diag.Diagnostic -> Map String String ->
+  Array @types.WaveInferResult ->
+  (Map Int @types.CheckedPkg, Array @types.CheckedTest, Array @diag.Diagnostic, Map String String) with { Mut }
+fn mergeProveWaveState checkedMap testsAcc diagsAcc sourcesMap rs =
+  let cMut = @mutableMap.fromMap checkedMap
+  let tMut = @mutableArray.fromArray testsAcc
+  let dMut = @mutableArray.fromArray diagsAcc
+  let sMut = @mutableMap.fromMap sourcesMap
+  let _ = storeProveWaveResults rs 0 cMut tMut dMut sMut
+  (@mutableMap.toMap cMut, @mutableArray.toArray tMut, @mutableArray.toArray dMut, @mutableMap.toMap sMut)
+
+fn inferProveWaves :
+  Array @pkg.PackageInfo -> Array (Map String Int) -> Array @types.PackagePreparation -> Array @types.WavePkgIds ->
+  Array (Array Int) -> Int -> Int -> Map Int @types.CheckedPkg ->
+  Array @types.CheckedTest -> Array @diag.Diagnostic -> Map String String ->
+  (Map Int @types.CheckedPkg, Array @types.CheckedTest, Array @diag.Diagnostic, Map String String) with { Mut, Async }
+fn inferProveWaves pkgs allImports preps idsImm waves w maxDepth checkedMap testsAcc diagsAcc sourcesMap =
+  if w > maxDepth || w < 0 || w >= @array.len waves then (checkedMap, testsAcc, diagsAcc, sourcesMap)
+  else
+    let idxs = @array.at waves w
+    let specsVec = @mutableArray.new ()
+    let _ = buildProveWaveSpecs pkgs allImports preps idsImm idxs 0 specsVec
+    let specsArr = @mutableArray.toArray specsVec
+    let rs =
+      if @array.len specsArr >= 2 && @parallelism.jobs () > 1 then
+        @parallelism.mapCoarse (\spec ->
+          let (info, imps, prep, ids) = spec
+          @types.inferSinglePackage checkedMap @types.ModeNormal info imps prep ids) specsArr
+      else
+        @array.map (\spec ->
+          let (info, imps, prep, ids) = spec
+          @types.inferSinglePackage checkedMap @types.ModeNormal info imps prep ids) specsArr
+    let (nextC, nextT, nextD, nextS) = mergeProveWaveState checkedMap testsAcc diagsAcc sourcesMap rs
+    inferProveWaves pkgs allImports preps idsImm waves (w + 1) maxDepth nextC nextT nextD nextS
+
+fn collectOrderedCheckedPkgs : Array @pkg.PackageInfo -> Map Int @types.CheckedPkg -> Int -> MutableArray @types.CheckedPkg -> Array @types.CheckedPkg with { Mut }
+fn collectOrderedCheckedPkgs pkgs checkedMap i out =
+  if i < 0 || i >= @array.len pkgs then @mutableArray.toArray out
+  else
+    let p = @array.at pkgs i
+    let _ =
+      match @map.getOpt checkedMap p.pkgId with
+        | Some cp -> @mutableArray.push out cp
+        | None -> ()
+    collectOrderedCheckedPkgs pkgs checkedMap (i + 1) out
+
+fn freezeWaves : Array (MutableArray Int) -> Int -> MutableArray (Array Int) -> Array (Array Int) with { Mut }
+fn freezeWaves ws i out =
+  if i < 0 || i >= @array.len ws then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (@mutableArray.toArray (@array.at ws i))
+    freezeWaves ws (i + 1) out
+
+fn prepareProvePkgsParallel : Array @pkg.PackageInfo -> Map String String -> (Array @types.PackagePreparation, Map String String) ! [IoError] with { Fs, Mut, Async }
+fn prepareProvePkgsParallel pkgs fcMap =
+  let fcMut = @mutableMap.fromMap fcMap
+  let uniqueVec = @mutableArray.new ()
+  let _ = collectUniqueProveSources pkgs 0 (@mutableMap.new ()) uniqueVec
+  let missing = filterMissingProveFiles (@mutableArray.toArray uniqueVec) 0 fcMut (@mutableArray.new ())
+  let _ =
+    if @array.len missing >= 2 then
+      let read = @parallelism.mapFiles (\p -> @fs.readFile p) missing
+      storeProveReadFiles missing read 0 fcMut
+    else ()
+  let inputs = buildProvePkgInputs pkgs 0 fcMut (@mutableArray.withCapacity (@array.len pkgs))
+  let chunks = @array.parallelMapChunked 1 (\inp -> @types.preparePackageFilesParallel [inp]) inputs
+  (@array.concatChunks chunks, @mutableMap.toMap fcMut)
+
+fn buildProveImportsListLocal :
+  String -> String -> Array @pkg.PackageInfo -> Map String Int -> Array (Map String Int) ! [IoError] with { Mut }
+fn buildProveImportsListLocal modName rootDir pkgs byPathMap =
+  let localGraph = @pkg.WorkspaceGraph {
+    moduleName = modName, rootDir = rootDir, packages = pkgs,
+    byPath = @mutableMap.fromMap byPathMap, reqSpecs = [], moduleDirs = @map.empty ()
+  }
+  buildProveImportsList localGraph pkgs 0 (@mutableArray.withCapacity (@array.len pkgs))
+
+fn finishCheckedWorkspaceLocal :
+  String -> String -> Array @pkg.PackageInfo -> Map String Int ->
+  Array @types.CheckedPkg -> Array @types.CheckedTest -> Array @diag.Diagnostic -> Map String String ->
+  @types.CheckedWorkspace ! [IoError] with { Fs, Mut, Async }
+fn finishCheckedWorkspaceLocal modName rootDir pkgs byPathMap orderedPkgs testsList diagsList sourcesMap =
+  let localGraph = @pkg.WorkspaceGraph {
+    moduleName = modName, rootDir = rootDir, packages = pkgs,
+    byPath = @mutableMap.fromMap byPathMap, reqSpecs = [], moduleDirs = @map.empty ()
+  }
+  let allSources = @mutableMap.fromMap sourcesMap
+  let (ws, sortedDiags) = @types.buildCheckedWorkspaceFinal localGraph orderedPkgs testsList diagsList allSources false
+  if @diag.hasErrorDiagnostics sortedDiags then
+    raise (IoError { message = @diag.renderDiagnostics sortedDiags allSources })
+  else ws
+
+fn checkWorkspaceSerialLocal :
+  String -> String -> Array @pkg.PackageInfo -> Map String Int -> @types.CheckedWorkspace ! [IoError] with { Fs, Mut, Async }
+fn checkWorkspaceSerialLocal modName rootDir pkgs byPathMap =
+  let localGraph = @pkg.WorkspaceGraph {
+    moduleName = modName, rootDir = rootDir, packages = pkgs,
+    byPath = @mutableMap.fromMap byPathMap, reqSpecs = [], moduleDirs = @map.empty ()
+  }
+  @types.checkWorkspaceWithMode localGraph @types.ModeNormal
+
+pub fn checkWorkspaceParallelForProve :
+  String -> String -> Array @pkg.PackageInfo -> Map String Int -> Map String String -> (@types.CheckedWorkspace, Map String String) ! [IoError] with { Fs, Mut, Async }
+pub fn checkWorkspaceParallelForProve modName rootDir pkgs byPathMap fcMap =
+  let n = @array.len pkgs
+  if n < 2 || @parallelism.jobs () <= 1 then
+    (checkWorkspaceSerialLocal modName rootDir pkgs byPathMap, fcMap)
+  else
+    let (preps, updatedFcMap) = prepareProvePkgsParallel pkgs fcMap
+    let allImports = buildProveImportsListLocal modName rootDir pkgs byPathMap
+    let (depths, maxDepth) = @types.computePkgDepDepths pkgs allImports
+    let idsImm = buildProvePrefixIds pkgs preps 0 0 0 (@mutableArray.withCapacity n)
+    let wavesMut = @mutableArray.new ()
+    let _ = initProveWaves maxDepth wavesMut
+    let _ = fillProveWaves depths 0 wavesMut
+    let waves = freezeWaves (@mutableArray.toArray wavesMut) 0 (@mutableArray.new ())
+    let (checkedMap, testsList, diagsList, sourcesMap) =
+      inferProveWaves pkgs allImports preps idsImm waves 0 maxDepth (@map.empty ()) [] [] (@map.empty ())
+    let orderedPkgs = collectOrderedCheckedPkgs pkgs checkedMap 0 (@mutableArray.withCapacity n)
+    (finishCheckedWorkspaceLocal modName rootDir pkgs byPathMap orderedPkgs testsList diagsList sourcesMap, updatedFcMap)
+
+-- ---- Workspace Watch Snapshot (zero mtime trust for writable files) ----
+
+fn shouldSkipProveDir : String -> Bool
+fn shouldSkipProveDir name =
+  name == ".git" || name == "_build" || name == "node_modules" || name == ".tky-cache" || name == "target"
+
+fn isProveWatchedFile : String -> Bool
+fn isProveWatchedFile name =
+  @str.endsWith name ".tky" || @str.endsWith name ".fsl" || name == "tky.pkg" || name == "tky.mod" || name == "tky.lock"
+
+fn recordProveFile : String -> MutableMap String Int -> MutableArray String -> Unit with { Fs, Mut }
+fn recordProveFile path seenFiles filesOut =
+  if @str.len path == 0 || @mutableMap.has seenFiles path then ()
+  else if @fs.exists path then
+    let _ = @mutableMap.set seenFiles path 1
+    @mutableArray.push filesOut path
+  else ()
+
+fn collectProveDirTree :
+  String -> MutableMap String Int -> MutableMap String Int ->
+  MutableArray String -> MutableArray String -> Bool -> Unit with { Fs, Mut }
+fn collectProveDirTree dirPath seenDirs seenFiles dirsOut filesOut recurse =
+  if @str.len dirPath == 0 || @mutableMap.has seenDirs dirPath then ()
+  else
+    let _ = @mutableMap.set seenDirs dirPath 1
+    let ok =
+      (
+        let entries = @fs.listDir dirPath
+        let _ = @mutableArray.push dirsOut dirPath
+        let _ = collectProveDirEntries dirPath entries 0 seenDirs seenFiles dirsOut filesOut recurse
+        true
+      ) |> catch | IoError { message = _ } -> false
+    if ok then () else ()
+
+fn collectProveDirEntries :
+  String -> Array String -> Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableArray String -> MutableArray String -> Bool -> Unit ! [IoError] with { Fs, Mut }
+fn collectProveDirEntries dirPath entries i seenDirs seenFiles dirsOut filesOut recurse =
+  if i < 0 || i >= @array.len entries then ()
+  else
+    let name = @array.at entries i
+    let full = @cli_driver_util.joinPath dirPath name
+    let st = @fs.lstat full
+    let kind = if @array.getOr st 0 0 == 1 then @array.getOr st 1 0 else 0
+    let _ =
+      if kind == 1 then
+        if isProveWatchedFile name then recordProveFile full seenFiles filesOut else ()
+      else if kind == 2 then
+        if recurse && not (shouldSkipProveDir name) then
+          collectProveDirTree full seenDirs seenFiles dirsOut filesOut true
+        else ()
+      else ()
+    collectProveDirEntries dirPath entries (i + 1) seenDirs seenFiles dirsOut filesOut recurse
+
+fn addProvePkgWatches :
+  Array @pkg.PackageInfo -> Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableArray String -> MutableArray String -> Unit with { Fs, Mut }
+fn addProvePkgWatches pkgs i seenDirs seenFiles dirsOut filesOut =
+  if i < 0 || i >= @array.len pkgs then ()
+  else
+    let p = @array.at pkgs i
+    let _ = collectProveDirTree p.dir seenDirs seenFiles dirsOut filesOut false
+    let _ = recordProveFile (@cli_driver_util.joinPath p.dir "tky.pkg") seenFiles filesOut
+    let _ = @array.fold (\_ fp -> recordProveFile fp seenFiles filesOut) () p.sourceFiles
+    addProvePkgWatches pkgs (i + 1) seenDirs seenFiles dirsOut filesOut
+
+fn buildWatchDirsFromOpts : Array String -> Array (Option String) -> Int -> MutableArray @cache.ProveWatchDir -> Option (Array @cache.ProveWatchDir) with { Mut }
+fn buildWatchDirsFromOpts paths opts i out =
+  if i < 0 || i >= @array.len paths || i >= @array.len opts then Some (@mutableArray.toArray out)
+  else
+    match @array.at opts i with
+      | None -> None
+      | Some dig ->
+        let _ = @mutableArray.push out (@cache.ProveWatchDir { path = @array.at paths i, digest = dig })
+        buildWatchDirsFromOpts paths opts (i + 1) out
+
+fn buildWatchFilesFromSigs : Array String -> Array String -> Int -> MutableArray @cache.ProveWatchFile -> Option (Array @cache.ProveWatchFile) with { Mut }
+fn buildWatchFilesFromSigs paths sigs i out =
+  if i < 0 || i >= @array.len paths || i >= @array.len sigs then Some (@mutableArray.toArray out)
+  else
+    let sig = @array.at sigs i
+    if @str.len sig == 0 then None
+    else
+      let _ = @mutableArray.push out (@cache.ProveWatchFile { path = @array.at paths i, sig = sig })
+      buildWatchFilesFromSigs paths sigs (i + 1) out
+
+fn dedupSortedProveStrings : Array String -> Int -> String -> MutableArray String -> Array String with { Mut }
+fn dedupSortedProveStrings sorted i prev out =
+  if i < 0 || i >= @array.len sorted then @mutableArray.toArray out
+  else
+    let s = @array.at sorted i
+    let _ = if @str.len s > 0 && (i == 0 || s != prev) then @mutableArray.push out s else ()
+    dedupSortedProveStrings sorted (i + 1) s out
+
+fn captureProveWatchSnapshot :
+  String -> String -> Array @pkg.PackageInfo -> String ->
+  Option (Array @cache.ProveWatchDir, Array @cache.ProveWatchFile) with { Fs, @cache.CacheOs, Mut, Async }
+fn captureProveWatchSnapshot dir rootDir pkgs memoDir =
+  let seenDirs = @mutableMap.new ()
+  let seenFiles = @mutableMap.new ()
+  let dirsVec = @mutableArray.new ()
+  let filesVec = @mutableArray.new ()
+  let _ = collectProveDirTree dir seenDirs seenFiles dirsVec filesVec true
+  let _ =
+    if @str.len rootDir > 0 && rootDir != dir then
+      let _ = collectProveDirTree rootDir seenDirs seenFiles dirsVec filesVec false
+      let _ = recordProveFile (@cli_driver_util.joinPath rootDir "tky.mod") seenFiles filesVec
+      recordProveFile (@cli_driver_util.joinPath rootDir "tky.lock") seenFiles filesVec
+    else ()
+  let _ = addProvePkgWatches pkgs 0 seenDirs seenFiles dirsVec filesVec
+  let sortedDirs = dedupSortedProveStrings (@cli_driver_util.sortStringsAsc (@mutableArray.toArray dirsVec)) 0 "" (@mutableArray.new ())
+  let sortedFiles = dedupSortedProveStrings (@cli_driver_util.sortStringsAsc (@mutableArray.toArray filesVec)) 0 "" (@mutableArray.new ())
+  let jobs = @parallelism.jobs ()
+  let dirDigs =
+    if @array.len sortedDirs >= 4 && jobs > 1 then
+      @array.parallelMapChunked 1 (\p -> @cache.computeProveDirDigest p) sortedDirs
+    else
+      @array.map (\p -> @cache.computeProveDirDigest p) sortedDirs
+  match buildWatchDirsFromOpts sortedDirs dirDigs 0 (@mutableArray.withCapacity (@array.len sortedDirs)) with
+    | None -> None
+    | Some watchDirs ->
+      let fileSigs =
+        if @array.len sortedFiles >= 4 && jobs > 1 then
+          @array.parallelMapChunked 1 (\p -> @cache.fileContentSig p (@cache.immutableMemoDir p memoDir)) sortedFiles
+        else
+          @array.map (\p -> @cache.fileContentSig p (@cache.immutableMemoDir p memoDir)) sortedFiles
+      match buildWatchFilesFromSigs sortedFiles fileSigs 0 (@mutableArray.withCapacity (@array.len sortedFiles)) with
+        | None -> None
+        | Some watchFiles -> Some (watchDirs, watchFiles)
+
+-- ---- Per-package & per-.fsl incremental prove ----
+
+fn findStdPreludeDigest : Array @types.CheckedPkg -> Array String -> Int -> String
+fn findStdPreludeDigest pkgs digests i =
+  if i < 0 || i >= @array.len pkgs || i >= @array.len digests then ""
+  else
+    let p = @array.at pkgs i
+    if p.isStd && (p.path == "std/prelude" || @str.endsWith p.path "/std/prelude") then
+      @array.at digests i
+    else findStdPreludeDigest pkgs digests (i + 1)
+
+fn appendProveFileHashes : MutableBuffer -> Array String -> Int -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut }
+fn appendProveFileHashes buf files i fileContents =
+  if i < 0 || i >= @array.len files then ()
+  else
+    let fp = @array.at files i
+    let content =
+      match @mutableMap.getOpt fileContents fp with
+        | Some s -> s
+        | None -> if @fs.exists fp then @fs.readFile fp else ""
+    let _ = @mutableBuffer.pushStr buf fp
+    let _ = @mutableBuffer.pushByte buf 58
+    let _ = @mutableBuffer.pushStr buf (@cache.hashString content)
+    let _ = @mutableBuffer.pushByte buf 10
+    appendProveFileHashes buf files (i + 1) fileContents
+
+fn computePkgProveKeys :
+  Array @pkg.PackageInfo -> Array @types.CheckedPkg -> Array String -> String -> String ->
+  MutableMap String String -> Int -> MutableArray String -> Array String ! [IoError] with { Fs, Mut }
+fn computePkgProveKeys pkgs checkedPkgs summaryDigests proverVer compilerSig fileContents i out =
+  if i < 0 || i >= @array.len pkgs || i >= @array.len checkedPkgs then @mutableArray.toArray out
+  else
+    let preludeDig = findStdPreludeDigest checkedPkgs summaryDigests 0
+    let p = @array.at pkgs i
+    let cp = @array.at checkedPkgs i
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf "tky-prv-pkg-key-v1\n"
+    let _ = @mutableBuffer.pushStr buf (proverVer ++ "\n" ++ compilerSig ++ "\n" ++ p.path ++ "\n" ++ @int.toString p.pkgId ++ "\n" ++ preludeDig ++ "\n")
+    let pkgFile = @cli_driver_util.joinPath p.dir "tky.pkg"
+    let _ = appendProveFileHashes buf (@cli_driver_util.sortStringsAsc p.sourceFiles) 0 fileContents
+    let _ = appendProveFileHashes buf [pkgFile] 0 fileContents
+    let aliases = @cli_driver_util.sortStringsAsc (@map.keys cp.imports)
+    let _ = @array.fold (\_ a ->
+      let pid = @map.getOr cp.imports a (-1)
+      let dig = if pid >= 0 && pid < @array.len summaryDigests then @array.at summaryDigests pid else ""
+      let _ = @mutableBuffer.pushStr buf (a ++ "=" ++ @int.toString pid ++ ":" ++ dig ++ "\n")
+      ()) () aliases
+    let _ = @array.fold (\_ pid ->
+      let dig = if pid >= 0 && pid < @array.len summaryDigests then @array.at summaryDigests pid else ""
+      let _ = @mutableBuffer.pushStr buf ("pre=" ++ @int.toString pid ++ ":" ++ dig ++ "\n")
+      ()) () cp.customPreludes
+    let _ = @mutableArray.push out (@cache.hashString (@mutableBuffer.toString buf))
+    computePkgProveKeys pkgs checkedPkgs summaryDigests proverVer compilerSig fileContents (i + 1) out
+
+fn allProveResultsPass : Array @prove.ContractProofResult -> Int -> Bool
+fn allProveResultsPass cs i =
+  if i < 0 || i >= @array.len cs then true
+  else if (@array.at cs i).passed then allProveResultsPass cs (i + 1)
+  else false
+
+fn buildSkipMaskAndHits :
+  Array (Option (Array @prove.ContractProofResult)) -> Int ->
+  MutableArray Bool -> MutableArray (Array @prove.ContractProofResult) -> Unit with { Mut }
+fn buildSkipMaskAndHits loaded i skipOut hitsOut =
+  if i < 0 || i >= @array.len loaded then ()
+  else
+    match @array.at loaded i with
+      | Some cs ->
+        let _ = @mutableArray.push skipOut true
+        let _ = @mutableArray.push hitsOut cs
+        buildSkipMaskAndHits loaded (i + 1) skipOut hitsOut
+      | None ->
+        let _ = @mutableArray.push skipOut false
+        let _ = @mutableArray.push hitsOut []
+        buildSkipMaskAndHits loaded (i + 1) skipOut hitsOut
+
+fn mergePkgContractResults :
+  Array Bool -> Array (Array @prove.ContractProofResult) -> Array (Array @prove.ContractProofResult) ->
+  Int -> MutableArray @prove.ContractProofResult -> Array @prove.ContractProofResult with { Mut }
+fn mergePkgContractResults skipMask cached fresh i out =
+  if i < 0 || i >= @array.len skipMask then @mutableArray.toArray out
+  else
+    let items =
+      if @array.at skipMask i then @array.getOr cached i []
+      else @array.getOr fresh i []
+    let _ = @array.fold (\_ c -> @mutableArray.push out c) () items
+    mergePkgContractResults skipMask cached fresh (i + 1) out
+
+fn collectPkgWrites :
+  Array Bool -> Array String -> Array (Array @prove.ContractProofResult) -> Int ->
+  MutableArray (String, String) -> Array (String, String) with { Mut }
+fn collectPkgWrites skipMask keys fresh i out =
+  if i < 0 || i >= @array.len skipMask || i >= @array.len keys || i >= @array.len fresh then @mutableArray.toArray out
+  else
+    let _ =
+      if not (@array.at skipMask i) then
+        let cs = @array.at fresh i
+        if allProveResultsPass cs 0 then
+          @mutableArray.push out (@array.at keys i, @prove.serializeContractResults cs)
+        else ()
+      else ()
+    collectPkgWrites skipMask keys fresh (i + 1) out
+
+fn checkFslResultsAllPass : Array @prove.FslCheckResult -> Int -> Bool -> Bool -> Bool
+fn checkFslResultsAllPass rs i sawChk sawVer =
+  if i < 0 || i >= @array.len rs then sawChk && sawVer
+  else
+    let r = @array.at rs i
+    if r.kind == "fslc-check" then
+      if r.passed then checkFslResultsAllPass rs (i + 1) true sawVer else false
+    else if r.kind == "fslc-verify" then
+      if r.passed then checkFslResultsAllPass rs (i + 1) sawChk true else false
+    else
+      checkFslResultsAllPass rs (i + 1) sawChk sawVer
+
+fn makeSyntheticFslHit : @prove.FslCheckResult -> Array @prove.FslCheckResult
+fn makeSyntheticFslHit drift =
+  [
+    drift,
+    @prove.FslCheckResult {
+      pkgPath = drift.pkgPath, fslPath = drift.fslPath,
+      kind = "fslc-check", passed = true, code = "", message = "ok"
+    },
+    @prove.FslCheckResult {
+      pkgPath = drift.pkgPath, fslPath = drift.fslPath,
+      kind = "fslc-verify", passed = true, code = "", message = "ok"
+    }
+  ]
+
+fn flattenFslParts : Array (Array @prove.FslCheckResult) -> Int -> MutableArray @prove.FslCheckResult -> Array @prove.FslCheckResult with { Mut }
+fn flattenFslParts parts i out =
+  if i < 0 || i >= @array.len parts then @mutableArray.toArray out
+  else
+    let _ = @array.fold (\_ r -> @mutableArray.push out r) () (@array.at parts i)
+    flattenFslParts parts (i + 1) out
+
+fn makeFalseMask : Int -> MutableArray Bool -> Array Bool with { Mut }
+fn makeFalseMask rem out =
+  if rem <= 0 then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out false
+    makeFalseMask (rem - 1) out
+
+fn makeEmptyPkgBuckets : Int -> MutableArray (Array @prove.ContractProofResult) -> Array (Array @prove.ContractProofResult) with { Mut }
+fn makeEmptyPkgBuckets rem out =
+  if rem <= 0 then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out []
+    makeEmptyPkgBuckets (rem - 1) out
+
+fn proveFslWithCache :
+  Array @prove.FslCheckResult -> String -> String -> String -> Bool ->
+  Array @prove.FslCheckResult ! [IoError] with { Fs, Proc, Env, @cache.CacheOs, Mut, Async }
+fn proveFslWithCache drifts globalV1 memoDir proverVer noCache =
+  let fslc = @prove.resolveFslcPath ()
+  let hasFslc = @fs.exists fslc
+  let useFslCache = hasFslc && (not noCache) && @str.len globalV1 > 0
+  let fslcSig = if useFslCache then @cache.fileContentSig fslc memoDir else ""
+  let canCacheFsl = useFslCache && @str.len fslcSig > 0
+  let nd = @array.len drifts
+  if nd == 0 then []
+  else
+    let fslKeys =
+      if canCacheFsl then
+        @array.map (\item ->
+          let d : @prove.FslCheckResult = item
+          if @prove.isRegularFslFilePub d.fslPath then
+            let fsig = @cache.fileContentSig d.fslPath ""
+            if @str.len fsig > 0 then @cache.computeFslCheckCacheKey proverVer fslcSig fsig else ""
+          else "") drifts
+      else
+        @array.map (\_ -> "") drifts
+    let hitFlags =
+      if canCacheFsl then
+        @array.map (\k -> @str.len k > 0 && @cache.hasFslCheckCacheHit globalV1 k) fslKeys
+      else
+        makeFalseMask nd (@mutableArray.withCapacity nd)
+    let missedVec = @mutableArray.new ()
+    let _ = collectMissedFslDrifts drifts hitFlags 0 missedVec
+    let missedDrifts = @mutableArray.toArray missedVec
+    let missedParts =
+      if @array.len missedDrifts == 0 then []
+      else if @array.len missedDrifts < 2 || not hasFslc then
+        @array.map (\d -> @prove.runFslcCheckSingle fslc hasFslc d) missedDrifts
+      else
+        @parallelism.mapProcesses (\d -> @prove.runFslcCheckSingle fslc hasFslc d) missedDrifts
+    let allParts = @mutableArray.withCapacity nd
+    let _ = mergeAndSaveFslParts drifts fslKeys hitFlags missedParts 0 0 globalV1 canCacheFsl allParts
+    flattenFslParts (@mutableArray.toArray allParts) 0 (@mutableArray.new ())
+
+fn collectMissedFslDrifts : Array @prove.FslCheckResult -> Array Bool -> Int -> MutableArray @prove.FslCheckResult -> Unit with { Mut }
+fn collectMissedFslDrifts drifts hitFlags i out =
+  if i < 0 || i >= @array.len drifts then ()
+  else
+    let _ = if i < @array.len hitFlags && @array.at hitFlags i then () else @mutableArray.push out (@array.at drifts i)
+    collectMissedFslDrifts drifts hitFlags (i + 1) out
+
+fn mergeAndSaveFslParts :
+  Array @prove.FslCheckResult -> Array String -> Array Bool -> Array (Array @prove.FslCheckResult) ->
+  Int -> Int -> String -> Bool -> MutableArray (Array @prove.FslCheckResult) -> Unit with { Fs, @cache.CacheOs, Mut }
+fn mergeAndSaveFslParts drifts fslKeys hitFlags missedParts i mi globalV1 canCacheFsl out =
+  if i < 0 || i >= @array.len drifts then ()
+  else if i < @array.len hitFlags && @array.at hitFlags i then
+    let _ = @mutableArray.push out (makeSyntheticFslHit (@array.at drifts i))
+    mergeAndSaveFslParts drifts fslKeys hitFlags missedParts (i + 1) mi globalV1 canCacheFsl out
+  else
+    let part = @array.getOr missedParts mi []
+    let key = @array.getOr fslKeys i ""
+    let _ =
+      if canCacheFsl && @str.len key > 0 && checkFslResultsAllPass part 0 false false then
+        @cache.saveFslCheckCacheHitAtomic globalV1 key
+      else ()
+    let _ = @mutableArray.push out part
+    mergeAndSaveFslParts drifts fslKeys hitFlags missedParts (i + 1) (mi + 1) globalV1 canCacheFsl out
+
+fn proveContractsIncrementalPkgs :
+  Array @pkg.PackageInfo -> Array @types.CheckedPkg -> Array String -> Map String String ->
+  String -> String -> Bool -> Array @prove.ContractProofResult ! [IoError] with { Fs, @cache.CacheOs, Mut, Async }
+fn proveContractsIncrementalPkgs pkgs checkedPkgs summaryDigests fcMap globalV1 compilerSig noCache =
+  let n = @array.len checkedPkgs
+  let proverVer = @prove.proverVersion ()
+  let usePkgCache = (not noCache) && @str.len compilerSig > 0 && @str.len globalV1 > 0 && n > 0
+  let pkgKeys =
+    if usePkgCache then
+      let fcMut = @mutableMap.fromMap fcMap
+      computePkgProveKeys pkgs checkedPkgs summaryDigests proverVer compilerSig fcMut 0 (@mutableArray.withCapacity n)
+    else []
+  let (skipMask, cachedBuckets) =
+    if usePkgCache then
+      let readOne = \k ->
+        match @cache.readProvePkgCacheRaw globalV1 k with
+          | None -> None
+          | Some raw -> @prove.deserializeContractResults raw
+      let loaded =
+        if n >= 2 && @parallelism.jobs () > 1 then
+          @array.parallelMapChunked 1 readOne pkgKeys
+        else
+          @array.map readOne pkgKeys
+      let sm = @mutableArray.withCapacity n
+      let cb = @mutableArray.withCapacity n
+      let _ = buildSkipMaskAndHits loaded 0 sm cb
+      (@mutableArray.toArray sm, @mutableArray.toArray cb)
+    else
+      (makeFalseMask n (@mutableArray.withCapacity n), makeEmptyPkgBuckets n (@mutableArray.withCapacity n))
+  let freshBuckets = @prove.verifyContractsForSelectedPkgs checkedPkgs skipMask
+  let _ =
+    if usePkgCache then
+      let writes = collectPkgWrites skipMask pkgKeys freshBuckets 0 (@mutableArray.new ())
+      if @array.len writes >= 2 && @parallelism.jobs () > 1 then
+        let _ = @array.parallelMapChunked 1 (\pair ->
+          let (k, payload) = pair
+          @cache.writeProvePkgCacheRawAtomic globalV1 k payload) writes
+        ()
+      else
+        @array.fold (\_ pair ->
+          let (k, payload) = pair
+          @cache.writeProvePkgCacheRawAtomic globalV1 k payload) () writes
+    else ()
+  mergePkgContractResults skipMask cachedBuckets freshBuckets 0 (@mutableArray.new ())
+
+fn proveWorkspaceIncremental :
+  Array @pkg.PackageInfo -> Array @types.CheckedPkg -> Array String -> Array @prove.FslCheckResult ->
+  Map String String -> String -> String -> String -> Bool -> @prove.ProofReport ! [IoError] with { Fs, Proc, Env, @cache.CacheOs, Mut, Async }
+fn proveWorkspaceIncremental pkgs checkedPkgs summaryDigests drifts fcMap globalV1 memoDir compilerSig noCache =
+  let proverVer = @prove.proverVersion ()
+  let contracts = proveContractsIncrementalPkgs pkgs checkedPkgs summaryDigests fcMap globalV1 compilerSig noCache
+  let fslChecks = proveFslWithCache drifts globalV1 memoDir proverVer noCache
+  @prove.ProofReport { contracts = contracts, fslChecks = fslChecks }
+
+fn loadProveContractSources : Array @prove.ContractProofResult -> Int -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut }
+fn loadProveContractSources cs i out =
+  if i < 0 || i >= @array.len cs then ()
+  else
+    let c = @array.at cs i
+    let _ =
+      if not c.passed then
+        let _ =
+          if @str.len c.file > 0 && not (@mutableMap.has out c.file) && @fs.exists c.file then
+            @mutableMap.set out c.file (@fs.readFile c.file)
+          else ()
+        if @str.len c.calleeFile > 0 && not (@mutableMap.has out c.calleeFile) && @fs.exists c.calleeFile then
+          @mutableMap.set out c.calleeFile (@fs.readFile c.calleeFile)
+        else ()
+      else ()
+    loadProveContractSources cs (i + 1) out
+
+fn printProveSyncResults : Array @prove.SyncFslResult -> Int -> Bool -> Bool ! [IoError] with { Io }
+fn printProveSyncResults rs i quiet =
+  if i < 0 || i >= @array.len rs then false
+  else
+    let r = @array.at rs i
+    let mutated = r.created || r.updated
+    let _ =
+      if mutated && not quiet then
+        let status = if r.created then "created" else "updated"
+        @io.println ("[sync-fsl] " ++ r.pkgPath ++ " -> " ++ r.fslPath ++ " (" ++ status ++ ")")
+      else ()
+    let rest = printProveSyncResults rs (i + 1) quiet
+    mutated || rest
+
+pub fn execProveAccelerated :
+  String -> Bool -> Bool -> Bool -> Bool -> Bool -> Unit ! [IoError] with { Io, Fs, Env, Proc, @cache.CacheOs, Mut, Async }
+pub fn execProveAccelerated dir noSync initFsl noCache dryRun quiet =
+  if dryRun then
+    let flag1 = if noSync then "--no-sync " else ""
+    let flag2 = if initFsl && not noSync then "--init-fsl " else ""
+    @io.println ("[dry-run] prove " ++ flag1 ++ flag2 ++ dir)
+  else
+    let isStd = isStdProveTarget dir
+    let dirId =
+      if noCache then ""
+      else if isStd then dirIdentityKey "." ++ "|" ++ dirIdentityKey dir
+      else dirIdentityKey dir
+    let globalV1 = if noCache then "" else @cli_driver_util.joinPath (@cache.resolveGlobalCacheRoot dir) "v1"
+    let memoDir = if noCache then "" else @cli_driver_util.joinPath globalV1 "tool_sigs"
+    let compilerSig = if noCache then "" else @cache.computeToolSigFast "" memoDir
+    let fslc = @prove.resolveFslcPath ()
+    let fslcSig = if (not noCache) && @fs.exists fslc then @cache.fileContentSig fslc memoDir else ""
+    let canCacheWs = (not noCache) && @str.len dirId > 0 && @str.len compilerSig > 0
+    let wsKey =
+      if canCacheWs then
+        let stdDir = @env.getOr "TKY_STD_DIR" ""
+        let repoRoot = @env.getOr "TKY_REPO_ROOT" ""
+        let fslcEnv = @env.getOr "TKY_FSLC" "" ++ "|" ++ @env.getOr "PATH" ""
+        @cache.computeProveWsCacheKey (@prove.proverVersion ()) compilerSig fslcSig dir dirId noSync initFsl quiet stdDir repoRoot fslcEnv
+      else ""
+    let wsHit = if canCacheWs then @cache.tryReadProveWsCache globalV1 wsKey memoDir else None
+    match wsHit with
+      | Some hit ->
+        let _ = if @str.len hit.stderrText > 0 then @io.eprintln hit.stderrText else ()
+        let _ = if @str.len hit.stdoutText > 0 then @io.print hit.stdoutText else ()
+        if hit.failed then raise (IoError { message = "" }) else ()
+      | None ->
+        let fileContents = @mutableMap.new ()
+        let graph = discoverWorkspaceForProve dir noCache fileContents
+        let modName = graph.moduleName
+        let rootDir = graph.rootDir
+        let pkgs = graph.packages
+        let byPathMap = @mutableMap.toMap graph.byPath
+        let fcMap = @mutableMap.toMap fileContents
+        let (checked, updatedFcMap) = checkWorkspaceParallelForProve modName rootDir pkgs byPathMap fcMap
+        let didMutateFsl =
+          if not noSync then
+            let synced =
+              if initFsl then @prove.syncWorkspaceFslForDir checked dir
+              else @prove.syncExistingWorkspaceFslForDir checked dir
+            printProveSyncResults synced 0 quiet
+          else false
+        let checkedPkgs = checked.packages
+        let usePkgCache = (not noCache) && @str.len compilerSig > 0 && @str.len globalV1 > 0 && @array.len checkedPkgs > 0
+        let summaryDigests = if usePkgCache then @prove.computeWorkspaceContractDigests checked else []
+        let drifts = @prove.collectWorkspaceFslDrifts checked dir
+        let report = proveWorkspaceIncremental pkgs checkedPkgs summaryDigests drifts updatedFcMap globalV1 memoDir compilerSig noCache
+        if @prove.allProofsPassed report then
+          let summaryLine =
+            if not quiet then
+              "OK: proved " ++ @int.toString (@array.len report.contracts) ++ " contract obligation(s) and " ++ @int.toString (@array.len report.fslChecks) ++ " fsl check(s) in " ++ dir ++ "\n"
+            else ""
+          let outText = @prove.formatProofReport report ++ summaryLine
+          let _ =
+            if canCacheWs && not didMutateFsl then
+              match captureProveWatchSnapshot dir rootDir pkgs memoDir with
+                | Some (wDirs, wFiles) -> @cache.saveProveWsCache globalV1 wsKey wDirs wFiles outText "" false
+                | None -> ()
+            else ()
+          @io.print outText
+        else
+          let sources = @mutableMap.new ()
+          let _ = loadProveContractSources report.contracts 0 sources
+          let rich = @prove.formatProofReportRich report sources
+          let trimmed = if @str.endsWith rich "\n" then @str.sliceClamped rich 0 (@str.len rich - 1) else rich
+          let _ = @io.eprintln trimmed
+          raise (IoError { message = "" })

@@ -506,29 +506,30 @@ pub fn analyzeReleaseContracts ws exportsPublicBoundary hasMain mainDirectImport
 
 -- All dependencies have been checked. Only the immutable package table
 -- is needed to resolve calls. Keep the mutable workspace maps worker-local.
-fn packageContracts : Array @types.CheckedPkg -> Bool -> Bool -> Bool -> Int -> Array ContractWork
-fn packageContracts packages totalityOnly hasCheckedFns hasAnyEnsures i =
+fn packageContractsWithCone : Array @types.CheckedPkg -> Bool -> Int -> Array ContractWork
+fn packageContractsWithCone packages totalityOnly i =
   @mut.withLocalMut (\() ->
     let local = @types.CheckedWorkspace {
       moduleName = "", packages = packages, tests = [],
       errorTags = @mutableMap.new (), capSlots = @mutableMap.new ()
     }
     let out = @mutableArray.new ()
-    let _ = verifyPkgsContracts local i (i + 1) totalityOnly hasCheckedFns hasAnyEnsures out
+    let cone = buildPkgContractCone packages i
+    let _ = verifyPkgsContractsWithCone local i totalityOnly cone out
     @mutableArray.toArray out)
 
-fn parallelContracts : Array @types.CheckedPkg -> Bool -> Bool -> Bool -> Array ContractWork with { Async }
-fn parallelContracts packages totalityOnly hasCheckedFns hasAnyEnsures =
-  let chunks = @parallelism.map (\i -> packageContracts packages totalityOnly hasCheckedFns hasAnyEnsures i) (@parallelism.indices (@array.len packages))
+fn parallelContracts : Array @types.CheckedPkg -> Bool -> Array ContractWork with { Async }
+fn parallelContracts packages totalityOnly =
+  let chunks = @parallelism.mapCoarse (\i -> packageContractsWithCone packages totalityOnly i) (@parallelism.indices (@array.len packages))
   @array.concatChunks chunks
 
 fn verifyWorkspaceContracts : @types.CheckedWorkspace -> Bool -> Array ContractProofResult with { Mut, Async }
 fn verifyWorkspaceContracts ws totalityOnly =
   let n = @array.len ws.packages
   let out = @mutableArray.new ()
-  if n < 4 || @parallelism.jobs () == 1 then
+  if n < 2 || @parallelism.jobs () <= 1 then
+    let _ = verifyPkgsContracts ws 0 n totalityOnly false false out
     let (hasCheckedFns, hasAnyEnsures) = scanWorkspaceContractFlags ws.packages 0 n false false
-    let _ = verifyPkgsContracts ws 0 n totalityOnly hasCheckedFns hasAnyEnsures out
     let _ = verifyWorkspaceTests ws ws.tests 0 (@array.len ws.tests) totalityOnly hasCheckedFns hasAnyEnsures out
     let frozen = @mutableArray.toArray out
     solveAllContracts frozen
@@ -536,13 +537,65 @@ fn verifyWorkspaceContracts ws totalityOnly =
     let snapshot = @mutableArray.new ()
     let _ = @array.fold (\_ pkg -> @mutableArray.push snapshot pkg) () ws.packages
     let packages = @mutableArray.toArray snapshot
-    let (hasCheckedFns, hasAnyEnsures) = scanWorkspaceContractFlags packages 0 (@array.len packages) false false
-    let work = parallelContracts packages totalityOnly hasCheckedFns hasAnyEnsures
+    let work = parallelContracts packages totalityOnly
     if @array.len ws.tests == 0 then solveAllContracts work
     else
+      let (hasCheckedFns, hasAnyEnsures) = scanWorkspaceContractFlags packages 0 (@array.len packages) false false
       let _ = verifyWorkspaceTests ws ws.tests 0 (@array.len ws.tests) totalityOnly hasCheckedFns hasAnyEnsures out
       let frozen = @array.concat work (@mutableArray.toArray out)
       solveAllContracts frozen
+
+fn collectUnskippedIndices : Array Bool -> Int -> Int -> MutableArray Int -> Array Int with { Mut }
+fn collectUnskippedIndices skipMask i n out =
+  if i < 0 || i >= n then @mutableArray.toArray out
+  else
+    let skip = i < @array.len skipMask && @array.at skipMask i
+    let _ = if skip then () else @mutableArray.push out i
+    collectUnskippedIndices skipMask (i + 1) n out
+
+fn flattenSelectedWork : Array (Int, Array ContractWork) -> Int -> MutableArray ContractWork -> Array ContractWork with { Mut }
+fn flattenSelectedWork pairs i out =
+  if i < 0 || i >= @array.len pairs then @mutableArray.toArray out
+  else
+    let (_, items) = @array.at pairs i
+    let _ = @array.fold (\_ w -> @mutableArray.push out w) () items
+    flattenSelectedWork pairs (i + 1) out
+
+fn initEmptyResultBuckets : Int -> Int -> MutableArray (Array ContractProofResult) -> Unit with { Mut }
+fn initEmptyResultBuckets i n out =
+  if i < 0 || i >= n then ()
+  else
+    let _ = @mutableArray.push out []
+    initEmptyResultBuckets (i + 1) n out
+
+fn scatterSolvedResults : Array (Int, Array ContractWork) -> Array ContractProofResult -> Int -> Int -> MutableArray (Array ContractProofResult) -> Unit with { Mut }
+fn scatterSolvedResults pairs solved i cursor buckets =
+  if i < 0 || i >= @array.len pairs then ()
+  else
+    let (pkgIdx, items) = @array.at pairs i
+    let count = @array.len items
+    let slice = @array.sliceClamped solved cursor (cursor + count)
+    let _ = if pkgIdx >= 0 && pkgIdx < @mutableArray.len buckets then @mutableArray.setAt buckets pkgIdx slice else ()
+    scatterSolvedResults pairs solved (i + 1) (cursor + count) buckets
+
+pub fn verifyContractsForSelectedPkgs : Array @types.CheckedPkg -> Array Bool -> Array (Array ContractProofResult) with { Mut, Async }
+pub fn verifyContractsForSelectedPkgs packages skipMask =
+  let n = @array.len packages
+  let buckets = @mutableArray.withCapacity n
+  let _ = initEmptyResultBuckets 0 n buckets
+  let idxs = collectUnskippedIndices skipMask 0 n (@mutableArray.new ())
+  if @array.len idxs == 0 then
+    @mutableArray.toArray buckets
+  else
+    let pairs =
+      if @array.len idxs >= 2 && @parallelism.jobs () > 1 then
+        @parallelism.mapCoarse (\i -> (i, packageContractsWithCone packages false i)) idxs
+      else
+        @array.map (\i -> (i, packageContractsWithCone packages false i)) idxs
+    let allWork = flattenSelectedWork pairs 0 (@mutableArray.new ())
+    let solved = solveAllContracts allWork
+    let _ = scatterSolvedResults pairs solved 0 0 buckets
+    @mutableArray.toArray buckets
 
 pub fn verifyTotalityContracts : @types.CheckedWorkspace -> Array ContractProofResult with { Mut, Async }
 pub fn verifyTotalityContracts ws =

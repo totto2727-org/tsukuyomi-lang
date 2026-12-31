@@ -1,0 +1,221 @@
+-- Dedicated content-addressed clean-file index cache for `tky fmt` (@cache).
+-- Kept strictly isolated from build/check cache keys and entries.
+
+fn encCacheStr : MutableBuffer -> String -> Unit with { Mut }
+fn encCacheStr buf s =
+  let _ = @mutableBuffer.pushStr buf (@int.toString (@str.len s))
+  let _ = @mutableBuffer.pushByte buf 58
+  let _ = @mutableBuffer.pushStr buf s
+  @mutableBuffer.pushByte buf 10
+
+fn encCacheInt : MutableBuffer -> Int -> Unit with { Mut }
+fn encCacheInt buf v =
+  encCacheStr buf (@int.toString v)
+
+fn findCacheColon : String -> Int -> Int -> Int
+fn findCacheColon s i n =
+  if i >= n then -1
+  else if @str.byteAtOr s i 0 == 58 then i
+  else findCacheColon s (i + 1) n
+
+fn decCacheStr : String -> Int -> Option (String, Int)
+fn decCacheStr s pos =
+  let n = @str.len s
+  if pos < 0 || pos >= n then None
+  else
+    let colon = findCacheColon s pos n
+    if colon <= pos then None
+    else
+      let lenStr = @str.sliceClamped s pos colon
+      match @str.parseInt lenStr with
+        | None -> None
+        | Some ln ->
+          let start = colon + 1
+          let end = start + ln
+          if ln < 0 || end >= n then None
+          else if @str.byteAtOr s end 0 != 10 then None
+          else Some (@str.sliceClamped s start end, end + 1)
+
+fn decCacheInt : String -> Int -> Option (Int, Int)
+fn decCacheInt s pos =
+  match decCacheStr s pos with
+    | None -> None
+    | Some (raw, next) ->
+      match @str.parseInt raw with
+        | None -> None
+        | Some v -> Some (v, next)
+
+fn cacheLastSlashIdx : String -> Int -> Int -> Int
+fn cacheLastSlashIdx s i best =
+  if i >= @str.len s then best
+  else
+    let nextBest = if @str.byteAtOr s i (-1) == 47 then i else best
+    cacheLastSlashIdx s (i + 1) nextBest
+
+fn cacheDirName : String -> String
+fn cacheDirName p =
+  let idx = cacheLastSlashIdx p 0 (-1)
+  if idx <= 0 then "." else @str.sliceClamped p 0 idx
+
+fn writeRawCacheFileAtomic : String -> String -> Unit with { Fs, CacheOs }
+fn writeRawCacheFileAtomic path content =
+  (
+    let dir = cacheDirName path
+    let _ = @fs.mkdirAll dir
+    let tmp = uniqueTmpPath path
+    let _ = @fs.writeFile tmp content
+    if atomicRename tmp path then ()
+    else
+      let _ = unlinkFile tmp
+      ()
+  ) |> catch | IoError { message = _ } -> ()
+
+fn pickFirstExistingTool : Array String -> Int -> String with { Fs }
+fn pickFirstExistingTool cands i =
+  if i < 0 || i >= @array.len cands then ""
+  else
+    let p = @array.at cands i
+    if @str.len p > 0 && @fs.exists p then p
+    else pickFirstExistingTool cands (i + 1)
+
+-- Fast memoized executable identity strictly for `fmt` and `prove` caches.
+-- Passes memoDir ONLY for the compiler/tool binary itself (never workspace files).
+pub fn computeToolSigFast : String -> String -> String ! [IoError] with { Fs, Env, CacheOs }
+pub fn computeToolSigFast hint memoDir =
+  let envId = @env.getOr "TKY_COMPILER_ID" ""
+  if @str.len envId > 0 then
+    hashString envId
+  else
+    let selfExe = selfExePath ()
+    if isValidCompilerDigest selfExe then
+      selfExe
+    else
+      let bin = pickFirstExistingTool [@env.getOr "TKY_BIN" "", hint, selfExe] 0
+      if @str.len bin == 0 then ""
+      else
+        let sig = fileContentSig bin memoDir
+        if @str.len sig == 0 then "" else sig
+
+fn isAsciiDigitsRange : String -> Int -> Int -> Bool
+fn isAsciiDigitsRange s i n =
+  if i >= n then n > 0
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b >= 48 && b <= 57 then isAsciiDigitsRange s (i + 1) n
+    else false
+
+-- Accepts strictly "<digits>:<64-lowercase-hex>" content signatures.
+pub fn isStrongContentSig : String -> Bool
+pub fn isStrongContentSig sig =
+  let n = @str.len sig
+  if n < 66 then false
+  else
+    let colon = findCacheColon sig 0 n
+    if colon <= 0 || n - colon - 1 != 64 then false
+    else isAsciiDigitsRange sig 0 colon && isLowerHexRange sig (colon + 1) n
+
+pub fn computeFmtCacheBucketKey : String -> String -> String -> String -> String
+pub fn computeFmtCacheBucketKey fmtVersion compilerSig optionsKey scopeKey =
+  @mut.withLocalMut (\() ->
+    let b = @mutableBuffer.new ()
+    let _ = encCacheStr b "tky-fmt-cache-v1"
+    let _ = encCacheStr b fmtVersion
+    let _ = encCacheStr b compilerSig
+    let _ = encCacheStr b optionsKey
+    let _ = encCacheStr b scopeKey
+    hashString (@mutableBuffer.toString b))
+
+pub fn fmtIndexCachePath : String -> String -> String
+pub fn fmtIndexCachePath globalV1 bucketKey =
+  cacheJoinPath (cacheJoinPath (cacheJoinPath globalV1 "fmt") "idx") (bucketKey ++ ".fmtidx")
+
+fn readFmtSigsLoop : String -> Int -> Int -> MutableMap String Bool -> Bool with { Mut }
+fn readFmtSigsLoop raw pos rem out =
+  if rem == 0 then pos == @str.len raw
+  else
+    match decCacheStr raw pos with
+      | None -> false
+      | Some (sig, next) ->
+        if not (isStrongContentSig sig) then false
+        else
+          let _ = @mutableMap.set out sig true
+          readFmtSigsLoop raw next (rem - 1) out
+
+pub fn readFmtCleanSet : String -> String -> String -> String -> String -> Map String Bool with { Fs, Mut }
+pub fn readFmtCleanSet globalV1 bucketKey fmtVersion compilerSig optionsKey =
+  let path = fmtIndexCachePath globalV1 bucketKey
+  if @str.len path == 0 || not (@fs.exists path) then @map.empty ()
+  else
+    let raw = @fs.readFile path |> catch | IoError { message = _ } -> ""
+    if @str.len raw == 0 then @map.empty ()
+    else
+      match decCacheStr raw 0 with
+        | Some (magic, p1) ->
+          if magic != "tky-fmt-idx-v1" then @map.empty ()
+          else
+            match decCacheStr raw p1 with
+              | Some (storedKey, p2) ->
+                if storedKey != bucketKey then @map.empty ()
+                else
+                  match decCacheStr raw p2 with
+                    | Some (storedFmtVer, p3) ->
+                      if storedFmtVer != fmtVersion then @map.empty ()
+                      else
+                        match decCacheStr raw p3 with
+                          | Some (storedCompSig, p4) ->
+                            if storedCompSig != compilerSig then @map.empty ()
+                            else
+                              match decCacheStr raw p4 with
+                                | Some (storedOpts, p5) ->
+                                  if storedOpts != optionsKey then @map.empty ()
+                                  else
+                                    match decCacheInt raw p5 with
+                                      | Some (cnt, p6) ->
+                                        if cnt < 0 || cnt > 65536 then @map.empty ()
+                                        else
+                                          let out = @mutableMap.new ()
+                                          if readFmtSigsLoop raw p6 cnt out then @mutableMap.toMap out
+                                          else @map.empty ()
+                                      | None -> @map.empty ()
+                                | None -> @map.empty ()
+                          | None -> @map.empty ()
+                    | None -> @map.empty ()
+              | None -> @map.empty ()
+        | None -> @map.empty ()
+
+fn collectCleanSigsDedup : Array String -> Int -> String -> MutableArray String -> Unit with { Mut }
+fn collectCleanSigsDedup sorted i prev out =
+  if i < 0 || i >= @array.len sorted || @mutableArray.len out >= 32768 then ()
+  else
+    let s = @array.at sorted i
+    let _ =
+      if isStrongContentSig s && (i == 0 || s != prev) then
+        @mutableArray.push out s
+      else ()
+    collectCleanSigsDedup sorted (i + 1) s out
+
+fn encFmtSigsLoop : MutableBuffer -> Array String -> Int -> Unit with { Mut }
+fn encFmtSigsLoop buf xs i =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = encCacheStr buf (@array.at xs i)
+    encFmtSigsLoop buf xs (i + 1)
+
+pub fn writeFmtCleanSetAtomic : String -> String -> String -> String -> String -> Array String -> Unit with { Fs, CacheOs, Mut }
+pub fn writeFmtCleanSetAtomic globalV1 bucketKey fmtVersion compilerSig optionsKey sigs =
+  let path = fmtIndexCachePath globalV1 bucketKey
+  if @str.len path == 0 then ()
+  else
+    let sorted = if @array.len sigs <= 1 then sigs else @arrays.sort sigs
+    let dedupVec = @mutableArray.new ()
+    let _ = collectCleanSigsDedup sorted 0 "" dedupVec
+    let dedup = @mutableArray.toArray dedupVec
+    let buf = @mutableBuffer.new ()
+    let _ = encCacheStr buf "tky-fmt-idx-v1"
+    let _ = encCacheStr buf bucketKey
+    let _ = encCacheStr buf fmtVersion
+    let _ = encCacheStr buf compilerSig
+    let _ = encCacheStr buf optionsKey
+    let _ = encCacheInt buf (@array.len dedup)
+    let _ = encFmtSigsLoop buf dedup 0
+    writeRawCacheFileAtomic path (@mutableBuffer.toString buf)

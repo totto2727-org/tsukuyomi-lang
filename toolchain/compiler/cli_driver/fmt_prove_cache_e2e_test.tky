@@ -1,0 +1,328 @@
+-- E2E tests for parallel/cached `tky fmt` and incremental/cone-pruned `tky prove`.
+
+fn fpJoin : String -> String -> String
+fn fpJoin a b =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf a
+    let _ = if @str.endsWith a "/" then () else @mutableBuffer.pushByte buf 47
+    let _ = @mutableBuffer.pushStr buf b
+    @mutableBuffer.toString buf)
+
+fn fpPushAll : MutableArray String -> Array String -> Int -> Unit with { Mut }
+fn fpPushAll dst src i =
+  if i < 0 || i >= @array.len src then ()
+  else
+    let _ = @mutableArray.push dst (@array.at src i)
+    fpPushAll dst src (i + 1)
+
+fn fpRun : String -> Array String -> (Int, String, String) ! [IoError] with { Env, Proc }
+fn fpRun cacheDir args =
+  let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+  let shArgs = @mut.withLocalMut (\() ->
+    let xs = @mutableArray.fromArray ["-c", "cdir=\"$1\"; bin=\"$2\"; shift 2; TKY_CACHE_DIR=\"$cdir\" exec \"$bin\" \"$@\"", "_", cacheDir, bin]
+    let _ = fpPushAll xs args 0
+    @mutableArray.toArray xs)
+  @proc.capture "/bin/sh" shArgs
+
+test "tky fmt parallel cache matches --no-cache byte-for-byte, invalidates on 1B edit/new file, and handles concurrency" =
+  let base = @fs.mkdtemp "/tmp/tky-fmt-e2e-XXXXXX" |> catch | IoError { message } -> @test.fail message
+  let _ =
+    (
+      let cacheDir = fpJoin base "cache"
+      let wsClean = fpJoin base "clean"
+      let wsDirty = fpJoin base "dirty"
+      let wsWriteA = fpJoin base "write_a"
+      let wsWriteB = fpJoin base "write_b"
+      let _ = @fs.mkdirAll cacheDir
+      let _ = @fs.chmod cacheDir 448
+      let _ = @fs.mkdirAll wsClean
+      let _ = @fs.mkdirAll wsDirty
+      let _ = @fs.mkdirAll wsWriteA
+      let _ = @fs.mkdirAll wsWriteB
+
+      let cleanA = "pub fn a : Int -> Int\npub fn a x = x + 1\n"
+      let cleanB = "pub fn b : Int -> Int\npub fn b x = x + 2\n"
+      let cleanC = "pub fn c : Int -> Int\npub fn c x = x + 3\n"
+      let cleanD = "pub fn d : Int -> Int\npub fn d x = x + 4\n"
+      let _ = @fs.writeFile (fpJoin wsClean "a.tky") cleanA
+      let _ = @fs.writeFile (fpJoin wsClean "b.tky") cleanB
+      let _ = @fs.writeFile (fpJoin wsClean "c.tky") cleanC
+      let _ = @fs.writeFile (fpJoin wsClean "d.tky") cleanD
+
+      -- 1. Cold vs warm vs --no-cache parity (text, JSON, quiet).
+      let (rc1, out1, err1) = fpRun cacheDir ["fmt", "--check", wsClean]
+      let _ = @test.assertEq rc1 0
+      let _ = @test.assertEq err1 ""
+      let (rc2, out2, err2) = fpRun cacheDir ["fmt", "--check", wsClean]
+      let _ = @test.assertEq rc2 0
+      let _ = @test.assertEq out2 out1
+      let _ = @test.assertEq err2 ""
+      let (rcNc, outNc, errNc) = fpRun cacheDir ["fmt", "--check", "--no-cache", wsClean]
+      let _ = @test.assertEq rcNc 0
+      let _ = @test.assertEq outNc out1
+      let _ = @test.assertEq errNc ""
+
+      let (jRc1, jOut1, jErr1) = fpRun cacheDir ["fmt", "--check", "--output-json", wsClean]
+      let (jRc2, jOut2, jErr2) = fpRun cacheDir ["fmt", "--check", "--output-json", wsClean]
+      let (jRcNc, jOutNc, jErrNc) = fpRun cacheDir ["fmt", "--check", "--output-json", "--no-cache", wsClean]
+      let _ = @test.assertEq jRc1 0
+      let _ = @test.assertEq jRc2 0
+      let _ = @test.assertEq jRcNc 0
+      let _ = @test.assertEq jOut2 jOut1
+      let _ = @test.assertEq jOutNc jOut1
+      let _ = @test.assertEq jErr1 ""
+      let _ = @test.assertEq jErr2 ""
+      let _ = @test.assertEq jErrNc ""
+
+      let (qRc, qOut, qErr) = fpRun cacheDir ["fmt", "--check", "--quiet", wsClean]
+      let _ = @test.assertEq qRc 0
+      let _ = @test.assertEq qOut ""
+      let _ = @test.assertEq qErr ""
+
+      -- 2. 1-byte same-length edit invalidates warm clean cache immediately.
+      let _ = @fs.writeFile (fpJoin wsClean "b.tky") "pub fn b : Int -> Int\npub fn b x = x+ 2\n"
+      let (dRc, dOut, dErr) = fpRun cacheDir ["fmt", "--check", wsClean]
+      let _ = @test.assertTrue (dRc != 0)
+      let _ = @test.assertTrue (@str.contains dErr "unformatted:")
+      let (dNcRc, dNcOut, dNcErr) = fpRun cacheDir ["fmt", "--check", "--no-cache", wsClean]
+      let _ = @test.assertEq dNcRc dRc
+      let _ = @test.assertEq dNcOut dOut
+      let _ = @test.assertEq dNcErr dErr
+      let _ = @fs.writeFile (fpJoin wsClean "b.tky") cleanB
+
+      -- 3. Adding an unformatted file invalidates warm check.
+      let added = fpJoin wsClean "e.tky"
+      let _ = @fs.writeFile added "pub fn e:Int->Int\npub fn e x=x\n"
+      let (aRc, _, aErr) = fpRun cacheDir ["fmt", "--check", wsClean]
+      let _ = @test.assertTrue (aRc != 0)
+      let _ = @test.assertTrue (@str.contains aErr "e.tky")
+      let _ = @fs.removeAll added
+
+      -- 4. Dirty + syntax-error deterministic ordering parity vs --no-cache.
+      let dirtyA = "pub fn a:Int->Int\npub fn a x=x+1\n"
+      let badB = "let s = \"unterminated\n"
+      let dirtyC = "pub fn c:Int->Int\npub fn c x=x+3\n"
+      let _ = @fs.writeFile (fpJoin wsDirty "a.tky") dirtyA
+      let _ = @fs.writeFile (fpJoin wsDirty "b.tky") badB
+      let _ = @fs.writeFile (fpJoin wsDirty "c.tky") dirtyC
+      let (dfRc1, dfOut1, dfErr1) = fpRun cacheDir ["fmt", "--check", wsDirty]
+      let (dfRc2, dfOut2, dfErr2) = fpRun cacheDir ["fmt", "--check", wsDirty]
+      let (dfRcNc, dfOutNc, dfErrNc) = fpRun cacheDir ["fmt", "--check", "--no-cache", wsDirty]
+      let _ = @test.assertTrue (dfRc1 != 0)
+      let _ = @test.assertEq dfRc2 dfRc1
+      let _ = @test.assertEq dfRcNc dfRc1
+      let _ = @test.assertEq dfOut2 dfOut1
+      let _ = @test.assertEq dfOutNc dfOut1
+      let _ = @test.assertEq dfErr2 dfErr1
+      let _ = @test.assertEq dfErrNc dfErr1
+
+      -- 5. Parallel write mode matches --no-cache byte-for-byte and warms write/check cleanly.
+      let _ = @fs.writeFile (fpJoin wsWriteA "a.tky") dirtyA
+      let _ = @fs.writeFile (fpJoin wsWriteA "c.tky") dirtyC
+      let _ = @fs.writeFile (fpJoin wsWriteB "a.tky") dirtyA
+      let _ = @fs.writeFile (fpJoin wsWriteB "c.tky") dirtyC
+      let (wRc1, wOut1, wErr1) = fpRun cacheDir ["fmt", wsWriteA]
+      let (wRcNc, wOutNc, wErrNc) = fpRun cacheDir ["fmt", "--no-cache", wsWriteB]
+      let _ = @test.assertEq wRc1 0
+      let _ = @test.assertEq wRcNc 0
+      let _ = @test.assertEq wOut1 wOutNc
+      let _ = @test.assertEq wErr1 wErrNc
+      let _ = @test.assertEq (@fs.readFile (fpJoin wsWriteA "a.tky")) (@fs.readFile (fpJoin wsWriteB "a.tky"))
+      let _ = @test.assertEq (@fs.readFile (fpJoin wsWriteA "c.tky")) (@fs.readFile (fpJoin wsWriteB "c.tky"))
+      let (wChkRc, _, _) = fpRun cacheDir ["fmt", "--check", wsWriteA]
+      let _ = @test.assertEq wChkRc 0
+
+      -- 6. Concurrent fmt --check processes sharing one cache dir.
+      let f1 = @fiber.fork (\() -> fpRun cacheDir ["fmt", "--check", wsClean])
+      let f2 = @fiber.fork (\() -> fpRun cacheDir ["fmt", "--check", wsClean])
+      let f3 = @fiber.fork (\() -> fpRun cacheDir ["fmt", "--check", wsClean])
+      let (cr1, co1, ce1) = @fiber.join f1
+      let (cr2, co2, ce2) = @fiber.join f2
+      let (cr3, co3, ce3) = @fiber.join f3
+      let _ = @test.assertEq cr1 0
+      let _ = @test.assertEq cr2 0
+      let _ = @test.assertEq cr3 0
+      let _ = @test.assertEq co2 co1
+      let _ = @test.assertEq co3 co1
+      let _ = @test.assertEq ce1 ""
+      let _ = @test.assertEq ce2 ""
+      @test.assertEq ce3 ""
+    ) |> catch | IoError { message } -> @test.fail message
+  @fs.removeAll base |> catch | IoError { message = _ } -> ()
+
+test "tky prove --no-sync cache matches --no-cache, invalidates upstream contracts, fails closed on broken proofs, and handles concurrency" =
+  let base = @fs.mkdtemp "/tmp/tky-prove-e2e-XXXXXX" |> catch | IoError { message } -> @test.fail message
+  let _ =
+    (
+      let cacheDir = fpJoin base "cache"
+      let ws = fpJoin base "ws"
+      let dep = fpJoin ws "dep"
+      let app = fpJoin ws "app"
+      let _ = @fs.mkdirAll cacheDir
+      let _ = @fs.chmod cacheDir 448
+      let _ = @fs.mkdirAll dep
+      let _ = @fs.mkdirAll app
+
+      let modSrc = "module \"prce2e\"\nversion \"0.1.0\"\n"
+      let depPkg = "is_main false\n"
+      let appPkg = "is_main true\nimport {\n  \"prce2e/dep\"\n}\n"
+      let depOk =
+        "pub fn incPos : Int -> Int\n"
+          ++ "  requires x > 0 && x < 1000000\n"
+          ++ "  ensures \\r -> r > 1\n"
+          ++ "pub fn incPos x = x + 1\n"
+          ++ "pub fn safeDiv : Int -> Int -> Int\n"
+          ++ "  requires d > 0\n"
+          ++ "pub fn safeDiv a d = a / d\n"
+          ++ "pub fn readFirst : Array Int -> Int\n"
+          ++ "  requires @array.len xs > 0\n"
+          ++ "pub fn readFirst xs = @array.at xs 0\n"
+      let appOk =
+        "pub fn runOk : Int -> Int\n"
+          ++ "  requires n > 0 && n < 1000000\n"
+          ++ "pub fn runOk n =\n"
+          ++ "  let v = @dep.incPos n\n"
+          ++ "  @dep.safeDiv v 2\n"
+          ++ "pub fn main : Unit -> Int\n"
+          ++ "pub fn main () = runOk 5\n"
+      let fslOk =
+        "fsl 5\n\n"
+          ++ "spec Counter {\n"
+          ++ "  state { count: 0..2 }\n"
+          ++ "  init { count = 0 }\n"
+          ++ "  action step() {\n"
+          ++ "    requires count < 2\n"
+          ++ "    count = count + 1\n"
+          ++ "  }\n"
+          ++ "}\n"
+
+      let _ = @fs.writeFile (fpJoin ws "tky.mod") modSrc
+      let _ = @fs.writeFile (fpJoin dep "tky.pkg") depPkg
+      let _ = @fs.writeFile (fpJoin app "tky.pkg") appPkg
+      let _ = @fs.writeFile (fpJoin dep "lib.tky") depOk
+      let _ = @fs.writeFile (fpJoin app "main.tky") appOk
+      let _ = @fs.writeFile (fpJoin dep "counter.fsl") fslOk
+
+      -- 1. Cold vs warm vs --no-cache exact byte-for-byte parity.
+      let (pRc1, pOut1, pErr1) = fpRun cacheDir ["prove", "--no-sync", ws]
+      let _ = @test.assertEq pRc1 0
+      let _ = @test.assertEq pErr1 ""
+      let (pRc2, pOut2, pErr2) = fpRun cacheDir ["prove", "--no-sync", ws]
+      let _ = @test.assertEq pRc2 0
+      let _ = @test.assertEq pOut2 pOut1
+      let _ = @test.assertEq pErr2 ""
+      let (pRcNc, pOutNc, pErrNc) = fpRun cacheDir ["prove", "--no-sync", "--no-cache", ws]
+      let _ = @test.assertEq pRcNc 0
+      let _ = @test.assertEq pOutNc pOut1
+      let _ = @test.assertEq pErrNc ""
+
+      -- 2. Soundness negative: break requires call site with warm cache.
+      let _ = @fs.writeFile (fpJoin app "main.tky") (
+        "pub fn runOk : Int -> Int\n"
+          ++ "  requires n > 0 && n < 1000000\n"
+          ++ "pub fn runOk n = @dep.incPos (n - 5)\n"
+          ++ "pub fn main : Unit -> Int\n"
+          ++ "pub fn main () = runOk 5\n"
+      )
+      let (reqRc, reqOut, reqErr) = fpRun cacheDir ["prove", "--no-sync", ws]
+      let _ = @test.assertTrue (reqRc != 0)
+      let _ = @test.assertTrue (@str.contains (reqOut ++ reqErr) "TKY-PROVE-001")
+
+      -- 3. Restore warm green cache, then break ensures return value.
+      let _ = @fs.writeFile (fpJoin app "main.tky") appOk
+      let (okR1, _, _) = fpRun cacheDir ["prove", "--no-sync", ws]
+      let _ = @test.assertEq okR1 0
+      let _ = @fs.writeFile (fpJoin dep "lib.tky") (
+        "pub fn incPos : Int -> Int\n"
+          ++ "  requires x > 0 && x < 1000000\n"
+          ++ "  ensures \\r -> r > 10\n"
+          ++ "pub fn incPos x = x + 1\n"
+          ++ "pub fn safeDiv : Int -> Int -> Int\n"
+          ++ "  requires d > 0\n"
+          ++ "pub fn safeDiv a d = a / d\n"
+          ++ "pub fn readFirst : Array Int -> Int\n"
+          ++ "  requires @array.len xs > 0\n"
+          ++ "pub fn readFirst xs = @array.at xs 0\n"
+      )
+      let (ensRc, ensOut, ensErr) = fpRun cacheDir ["prove", "--no-sync", ws]
+      let _ = @test.assertTrue (ensRc != 0)
+      let _ = @test.assertTrue (@str.contains (ensOut ++ ensErr) "TKY-PROVE-002")
+
+      -- 4. Upstream requires tightening invalidates downstream caller.
+      let _ = @fs.writeFile (fpJoin dep "lib.tky") (
+        "pub fn incPos : Int -> Int\n"
+          ++ "  requires x > 100 && x < 1000000\n"
+          ++ "  ensures \\r -> r > 1\n"
+          ++ "pub fn incPos x = x + 1\n"
+          ++ "pub fn safeDiv : Int -> Int -> Int\n"
+          ++ "  requires d > 0\n"
+          ++ "pub fn safeDiv a d = a / d\n"
+          ++ "pub fn readFirst : Array Int -> Int\n"
+          ++ "  requires @array.len xs > 0\n"
+          ++ "pub fn readFirst xs = @array.at xs 0\n"
+      )
+      let (upRc, upOut, upErr) = fpRun cacheDir ["prove", "--no-sync", ws]
+      let _ = @test.assertTrue (upRc != 0)
+      let _ = @test.assertTrue (@str.contains (upOut ++ upErr) "TKY-PROVE-001")
+
+      -- 5. Break divisor-by-zero / array bounds with warm cache.
+      let _ = @fs.writeFile (fpJoin dep "lib.tky") depOk
+      let (okR2, _, _) = fpRun cacheDir ["prove", "--no-sync", ws]
+      let _ = @test.assertEq okR2 0
+      let _ = @fs.writeFile (fpJoin app "main.tky") (
+        "pub fn badDiv : Int -> Int\n"
+          ++ "pub fn badDiv d = 10 / d\n"
+          ++ "pub fn main : Unit -> Int\n"
+          ++ "pub fn main () =\n"
+          ++ "  let _ = @dep.incPos 1\n"
+          ++ "  badDiv 1\n"
+      )
+      let (divRc, divOut, divErr) = fpRun cacheDir ["prove", "--no-sync", ws]
+      let _ = @test.assertTrue (divRc != 0)
+      let _ = @test.assertTrue (@str.contains (divOut ++ divErr) "TKY-PROVE-001")
+
+      let _ = @fs.writeFile (fpJoin app "main.tky") (
+        "pub fn badIdx : Array Int -> Int\n"
+          ++ "pub fn badIdx xs = @array.at xs 0\n"
+          ++ "pub fn main : Unit -> Int\n"
+          ++ "pub fn main () =\n"
+          ++ "  let _ = @dep.incPos 1\n"
+          ++ "  badIdx [1]\n"
+      )
+      let (bndRc, bndOut, bndErr) = fpRun cacheDir ["prove", "--no-sync", ws]
+      let _ = @test.assertTrue (bndRc != 0)
+      let _ = @test.assertTrue (@str.contains (bndOut ++ bndErr) "TKY-PROVE-001")
+
+      -- 6. Introduce .fsl drift with warm cache -> MUST fail with TKY-FSL-001.
+      let _ = @fs.writeFile (fpJoin app "main.tky") appOk
+      let (okR3, _, _) = fpRun cacheDir ["prove", "--no-sync", ws]
+      let _ = @test.assertEq okR3 0
+      let _ = @fs.writeFile (fpJoin dep "counter.fsl") (
+        "// === TKY-SYNC:BEGIN prce2e/dep ===\n// drifted\n// === TKY-SYNC:END ===\n" ++ fslOk
+      )
+      let (fslRc, fslOut, fslErr) = fpRun cacheDir ["prove", "--no-sync", ws]
+      let _ = @test.assertTrue (fslRc != 0)
+      let _ = @test.assertTrue (@str.contains (fslOut ++ fslErr) "TKY-FSL-001")
+      let _ = @fs.writeFile (fpJoin dep "counter.fsl") fslOk
+
+      -- 7. Concurrent prove --no-sync sharing one cache dir.
+      let (okR4, baseOut, _) = fpRun cacheDir ["prove", "--no-sync", ws]
+      let _ = @test.assertEq okR4 0
+      let f1 = @fiber.fork (\() -> fpRun cacheDir ["prove", "--no-sync", ws])
+      let f2 = @fiber.fork (\() -> fpRun cacheDir ["prove", "--no-sync", ws])
+      let f3 = @fiber.fork (\() -> fpRun cacheDir ["prove", "--no-sync", ws])
+      let (pr1, po1, pe1) = @fiber.join f1
+      let (pr2, po2, pe2) = @fiber.join f2
+      let (pr3, po3, pe3) = @fiber.join f3
+      let _ = @test.assertEq pr1 0
+      let _ = @test.assertEq pr2 0
+      let _ = @test.assertEq pr3 0
+      let _ = @test.assertEq po1 baseOut
+      let _ = @test.assertEq po2 baseOut
+      let _ = @test.assertEq po3 baseOut
+      let _ = @test.assertEq pe1 ""
+      let _ = @test.assertEq pe2 ""
+      @test.assertEq pe3 ""
+    ) |> catch | IoError { message } -> @test.fail message
+  @fs.removeAll base |> catch | IoError { message = _ } -> ()

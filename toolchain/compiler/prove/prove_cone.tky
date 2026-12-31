@@ -1,0 +1,812 @@
+-- Precision function-cone pruning, contract-relevant semantic digests,
+-- and lossless ContractProofResult serialization (@prove).
+
+pub fn proverVersion : Unit -> String
+pub fn proverVersion () = "tky-prove-v1"
+
+pub(all) record PkgContractCone {
+  hasCheckedFns : Bool,
+  hasAnyEnsures : Bool,
+  hasSimdPkg : Bool,
+  checkedFnNames : Map String Bool
+}
+
+fn addConePkgId : MutableMap Int Bool -> MutableArray Int -> Int -> Unit with { Mut }
+fn addConePkgId seen ids pid =
+  if pid < 0 || @mutableMap.has seen pid then ()
+  else
+    let _ = @mutableMap.set seen pid true
+    @mutableArray.push ids pid
+
+fn addConePkgIds : MutableMap Int Bool -> MutableArray Int -> Array Int -> Int -> Unit with { Mut }
+fn addConePkgIds seen ids xs i =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = addConePkgId seen ids (@array.at xs i)
+    addConePkgIds seen ids xs (i + 1)
+
+fn addStdPreludeIds : Array @types.CheckedPkg -> Int -> MutableMap Int Bool -> MutableArray Int -> Unit with { Mut }
+fn addStdPreludeIds pkgs i seen ids =
+  if i < 0 || i >= @array.len pkgs then ()
+  else
+    let p = @array.at pkgs i
+    let _ =
+      if p.isStd && (p.path == "std/prelude" || @str.endsWith p.path "/std/prelude") then
+        addConePkgId seen ids p.pkgId
+      else ()
+    addStdPreludeIds pkgs (i + 1) seen ids
+
+fn scanConePkgFns : @types.CheckedPkg -> Array String -> Int -> MutableMap String Bool -> (Bool, Bool) -> (Bool, Bool) with { Mut }
+fn scanConePkgFns pkg fnNames i checkedNames flags =
+  let (hasChecked, hasEns) = flags
+  if i < 0 || i >= @array.len fnNames then (hasChecked, hasEns)
+  else
+    let fname = @array.at fnNames i
+    let finfo = @map.getOr pkg.fns fname (dummyFn ())
+    let isChecked = @array.len finfo.reqExprs > 0 || hasRefinedParamTy finfo.paramTys 0
+    let _ = if isChecked then @mutableMap.set checkedNames fname true else ()
+    let nextChecked = hasChecked || isChecked
+    let nextEns = hasEns || @array.len finfo.ensExprs > 0
+    scanConePkgFns pkg fnNames (i + 1) checkedNames (nextChecked, nextEns)
+
+fn scanConePkgsLoop : Array @types.CheckedPkg -> Array Int -> Int -> MutableMap String Bool -> Bool -> Bool -> Bool -> PkgContractCone with { Mut }
+fn scanConePkgsLoop pkgs ids i checkedNames hasChecked hasEns hasSimd =
+  if i < 0 || i >= @array.len ids then
+    PkgContractCone {
+      hasCheckedFns = hasChecked,
+      hasAnyEnsures = hasEns,
+      hasSimdPkg = hasSimd,
+      checkedFnNames = @mutableMap.toMap checkedNames
+    }
+  else
+    let pid = @array.at ids i
+    if pid < 0 || pid >= @array.len pkgs then
+      scanConePkgsLoop pkgs ids (i + 1) checkedNames hasChecked hasEns hasSimd
+    else
+      let pkg = @array.at pkgs pid
+      let nextSimd = hasSimd || isStdSimdPkg pkg
+      let (nextChecked, nextEns) = scanConePkgFns pkg pkg.fnNames 0 checkedNames (hasChecked, hasEns)
+      scanConePkgsLoop pkgs ids (i + 1) checkedNames nextChecked nextEns nextSimd
+
+-- Builds a sound package-local contract scope cone covering the package itself,
+-- all direct imports, custom preludes, and std/prelude when present.
+fn buildPkgContractCone : Array @types.CheckedPkg -> Int -> PkgContractCone with { Mut }
+fn buildPkgContractCone pkgs pkgIdx =
+  if pkgIdx < 0 || pkgIdx >= @array.len pkgs then
+    PkgContractCone {
+      hasCheckedFns = false,
+      hasAnyEnsures = false,
+      hasSimdPkg = false,
+      checkedFnNames = @map.empty ()
+    }
+  else
+    let pkg = @array.at pkgs pkgIdx
+    let seen = @mutableMap.new ()
+    let idsVec = @mutableArray.new ()
+    let _ = addConePkgId seen idsVec pkg.pkgId
+    let _ = addConePkgIds seen idsVec (@map.values pkg.imports) 0
+    let _ = addConePkgIds seen idsVec pkg.customPreludes 0
+    let _ = addStdPreludeIds pkgs 0 seen idsVec
+    scanConePkgsLoop pkgs (@mutableArray.toArray idsVec) 0 (@mutableMap.new ()) false false false
+
+fn varMayEmitObligation : @syntax.QName -> PkgContractCone -> Bool
+fn varMayEmitObligation q cone =
+  if @str.len q.alias > 0 && @types.isBuiltinAliasName q.alias then
+    isTotalityOrSimdBuiltinRef q.alias q.name
+  else if cone.hasSimdPkg && (q.name == "fromArray" || q.name == "extractLaneAt" || q.name == "replaceLaneAt") then
+    true
+  else if cone.hasCheckedFns && @map.has cone.checkedFnNames q.name then
+    true
+  else
+    false
+
+fn exprsMayEmitObligation : Array @syntax.Expr -> Int -> PkgContractCone -> Bool
+fn exprsMayEmitObligation es i cone =
+  if i < 0 || i >= @array.len es then false
+  else if exprMayEmitObligation (@array.at es i) cone then true
+  else exprsMayEmitObligation es (i + 1) cone
+
+fn fieldsMayEmitObligation : Array @syntax.FieldInit -> Int -> PkgContractCone -> Bool
+fn fieldsMayEmitObligation fs i cone =
+  if i < 0 || i >= @array.len fs then false
+  else if exprMayEmitObligation (@array.at fs i).value cone then true
+  else fieldsMayEmitObligation fs (i + 1) cone
+
+fn stmtsMayEmitObligation : Array @syntax.Stmt -> Int -> PkgContractCone -> Bool
+fn stmtsMayEmitObligation stmts i cone =
+  if i < 0 || i >= @array.len stmts then false
+  else
+    let hit =
+      match @array.at stmts i with
+        | @syntax.StmtLet _ val -> exprMayEmitObligation val cone
+        | @syntax.StmtExpr e -> exprMayEmitObligation e cone
+    if hit then true else stmtsMayEmitObligation stmts (i + 1) cone
+
+fn matchArmsMayEmitObligation : Array @syntax.MatchArm -> Int -> PkgContractCone -> Bool
+fn matchArmsMayEmitObligation arms i cone =
+  if i < 0 || i >= @array.len arms then false
+  else
+    let arm = @array.at arms i
+    if (arm.hasGuard && exprMayEmitObligation arm.guard cone) || exprMayEmitObligation arm.body cone then true
+    else matchArmsMayEmitObligation arms (i + 1) cone
+
+fn handleArmsMayEmitObligation : Array @syntax.HandleOpArm -> Int -> PkgContractCone -> Bool
+fn handleArmsMayEmitObligation arms i cone =
+  if i < 0 || i >= @array.len arms then false
+  else if exprMayEmitObligation (@array.at arms i).body cone then true
+  else handleArmsMayEmitObligation arms (i + 1) cone
+
+fn opTableMayEmitObligation : Array @syntax.LayerOpDef -> Int -> PkgContractCone -> Bool
+fn opTableMayEmitObligation ops i cone =
+  if i < 0 || i >= @array.len ops then false
+  else if exprMayEmitObligation (@array.at ops i).body cone then true
+  else opTableMayEmitObligation ops (i + 1) cone
+
+-- Exhaustive, sound AST predicate: false proves zero contract/totality obligations
+-- can be emitted by contracts_check.tky for this expression.
+fn exprMayEmitObligation : @syntax.Expr -> PkgContractCone -> Bool
+fn exprMayEmitObligation e cone =
+  match e with
+    | @syntax.EVar q -> varMayEmitObligation q cone
+    | @syntax.EBinary op lhs rhs _ ->
+      match op with
+        | @syntax.OpDiv -> true
+        | @syntax.OpMod -> true
+        | _ -> exprMayEmitObligation lhs cone || exprMayEmitObligation rhs cone
+    | @syntax.EApp callee args _ ->
+      exprMayEmitObligation callee cone || exprsMayEmitObligation args 0 cone
+    | @syntax.EBlock stmts _ -> stmtsMayEmitObligation stmts 0 cone
+    | @syntax.EIf cond tb eb _ ->
+      exprMayEmitObligation cond cone || exprMayEmitObligation tb cone || exprMayEmitObligation eb cone
+    | @syntax.EUnary _ inner _ -> exprMayEmitObligation inner cone
+    | @syntax.ERaise inner _ -> exprMayEmitObligation inner cone
+    | @syntax.ELam _ body _ -> exprMayEmitObligation body cone
+    | @syntax.ETuple es _ -> exprsMayEmitObligation es 0 cone
+    | @syntax.EList es _ -> exprsMayEmitObligation es 0 cone
+    | @syntax.ERecordLit _ fs _ -> fieldsMayEmitObligation fs 0 cone
+    | @syntax.EAnonRecord fs _ -> fieldsMayEmitObligation fs 0 cone
+    | @syntax.EAnn inner _ _ -> exprMayEmitObligation inner cone
+    | @syntax.EField target _ _ -> exprMayEmitObligation target cone
+    | @syntax.EMatch scrut arms _ ->
+      exprMayEmitObligation scrut cone || matchArmsMayEmitObligation arms 0 cone
+    | @syntax.ECatch inner arms _ ->
+      exprMayEmitObligation inner cone || matchArmsMayEmitObligation arms 0 cone
+    | @syntax.EProvide lExpr body _ ->
+      exprMayEmitObligation lExpr cone || exprMayEmitObligation body cone
+    | @syntax.EProvideMerge base other _ ->
+      exprMayEmitObligation base cone || exprMayEmitObligation other cone
+    | @syntax.EHandle body arms hasRet _ retBody _ ->
+      exprMayEmitObligation body cone
+        || handleArmsMayEmitObligation arms 0 cone
+        || (hasRet && exprMayEmitObligation retBody cone)
+    | @syntax.EOpTable ops _ -> opTableMayEmitObligation ops 0 cone
+    | @syntax.ECapOp _ _ _ -> false
+    | @syntax.EInt _ _ -> false
+    | @syntax.EIntBig _ _ -> false
+    | @syntax.EFloat _ _ -> false
+    | @syntax.EBool _ _ -> false
+    | @syntax.EStr _ _ -> false
+    | @syntax.EUnit _ -> false
+    | @syntax.ETodo _ _ -> false
+    | @syntax.EError _ -> false
+
+fn fnMayEmitObligation : @types.FnInfo -> PkgContractCone -> Bool
+fn fnMayEmitObligation finfo cone =
+  if @array.len finfo.ensExprs > 0 then true
+  else
+    match finfo.retTy with
+      | @types.TRefined _ _ -> true
+      | _ -> exprMayEmitObligation finfo.body cone
+
+-- ---- Topological contract-relevant semantic summary digests ----
+
+fn encPrvStr : MutableBuffer -> String -> Unit with { Mut }
+fn encPrvStr buf s =
+  let _ = @mutableBuffer.pushStr buf (@int.toString (@str.len s))
+  let _ = @mutableBuffer.pushByte buf 58
+  let _ = @mutableBuffer.pushStr buf s
+  @mutableBuffer.pushByte buf 10
+
+fn encPrvInt : MutableBuffer -> Int -> Unit with { Mut }
+fn encPrvInt buf v =
+  encPrvStr buf (@int.toString v)
+
+fn encPrvSpan : MutableBuffer -> @syntax.Span -> Unit with { Mut }
+fn encPrvSpan buf sp =
+  let _ = encPrvStr buf sp.file
+  let _ = encPrvInt buf sp.line
+  encPrvInt buf sp.col
+
+fn findPrvColon : String -> Int -> Int -> Int
+fn findPrvColon s i n =
+  if i >= n then -1
+  else if @str.byteAtOr s i 0 == 58 then i
+  else findPrvColon s (i + 1) n
+
+fn decPrvStr : String -> Int -> Option (String, Int)
+fn decPrvStr s pos =
+  let n = @str.len s
+  if pos < 0 || pos >= n then None
+  else
+    let colon = findPrvColon s pos n
+    if colon <= pos then None
+    else
+      let lenStr = @str.sliceClamped s pos colon
+      match @str.parseInt lenStr with
+        | None -> None
+        | Some ln ->
+          let start = colon + 1
+          let end = start + ln
+          if ln < 0 || end >= n then None
+          else if @str.byteAtOr s end 0 != 10 then None
+          else Some (@str.sliceClamped s start end, end + 1)
+
+fn decPrvInt : String -> Int -> Option (Int, Int)
+fn decPrvInt s pos =
+  match decPrvStr s pos with
+    | None -> None
+    | Some (raw, next) ->
+      match @str.parseInt raw with
+        | None -> None
+        | Some v -> Some (v, next)
+
+fn hashPatFp : MutableBuffer -> @syntax.Pattern -> Unit with { Mut }
+fn hashPatFp buf pat =
+  match pat with
+    | @syntax.PatWild _ -> encPrvStr buf "_"
+    | @syntax.PatVar nm _ ->
+      let _ = encPrvStr buf "pv"
+      encPrvStr buf nm
+    | @syntax.PatInt n _ ->
+      let _ = encPrvStr buf "pi"
+      encPrvInt buf n
+    | @syntax.PatBool b _ -> encPrvStr buf (if b then "pt" else "pf")
+    | @syntax.PatStr s _ ->
+      let _ = encPrvStr buf "ps"
+      encPrvStr buf s
+    | @syntax.PatUnit _ -> encPrvStr buf "pu"
+    | @syntax.PatTuple ps _ ->
+      let _ = encPrvStr buf "ptup"
+      let _ = encPrvInt buf (@array.len ps)
+      hashPatsFp buf ps 0
+    | @syntax.PatCtor q ps _ ->
+      let _ = encPrvStr buf "pctor"
+      let _ = encPrvStr buf q.alias
+      let _ = encPrvStr buf q.name
+      let _ = encPrvInt buf (@array.len ps)
+      hashPatsFp buf ps 0
+    | @syntax.PatRecord q fps _ ->
+      let _ = encPrvStr buf "prec"
+      let _ = encPrvStr buf q.alias
+      let _ = encPrvStr buf q.name
+      let _ = encPrvInt buf (@array.len fps)
+      hashFieldPatsFp buf fps 0
+    | @syntax.PatAnonRecord fps _ ->
+      let _ = encPrvStr buf "parec"
+      let _ = encPrvInt buf (@array.len fps)
+      hashFieldPatsFp buf fps 0
+
+fn hashPatsFp : MutableBuffer -> Array @syntax.Pattern -> Int -> Unit with { Mut }
+fn hashPatsFp buf ps i =
+  if i < 0 || i >= @array.len ps then ()
+  else
+    let _ = hashPatFp buf (@array.at ps i)
+    hashPatsFp buf ps (i + 1)
+
+fn hashFieldPatsFp : MutableBuffer -> Array @syntax.FieldPat -> Int -> Unit with { Mut }
+fn hashFieldPatsFp buf fps i =
+  if i < 0 || i >= @array.len fps then ()
+  else
+    let fp = @array.at fps i
+    let _ = encPrvStr buf fp.name
+    let _ = if fp.hasSub then hashPatFp buf fp.sub else encPrvStr buf ""
+    hashFieldPatsFp buf fps (i + 1)
+
+fn hashExprFp : MutableBuffer -> @syntax.Expr -> Unit with { Mut }
+fn hashExprFp buf e =
+  match e with
+    | @syntax.EInt n _ ->
+      let _ = encPrvStr buf "i"
+      encPrvInt buf n
+    | @syntax.EIntBig raw _ ->
+      let _ = encPrvStr buf "ib"
+      encPrvStr buf raw
+    | @syntax.EFloat raw _ ->
+      let _ = encPrvStr buf "f"
+      encPrvStr buf raw
+    | @syntax.EBool b _ -> encPrvStr buf (if b then "t" else "fa")
+    | @syntax.EStr s _ ->
+      let _ = encPrvStr buf "s"
+      encPrvStr buf s
+    | @syntax.EUnit _ -> encPrvStr buf "u"
+    | @syntax.EVar q ->
+      let _ = encPrvStr buf "v"
+      let _ = encPrvStr buf q.alias
+      encPrvStr buf q.name
+    | @syntax.EUnary op inner _ ->
+      let _ = encPrvStr buf "un"
+      let _ =
+        match op with
+          | @syntax.OpNeg -> encPrvStr buf "-"
+          | @syntax.OpNot -> encPrvStr buf "!"
+      hashExprFp buf inner
+    | @syntax.EBinary op lhs rhs _ ->
+      let _ = encPrvStr buf "bin"
+      let _ = encPrvStr buf (opToStr op)
+      let _ = hashExprFp buf lhs
+      hashExprFp buf rhs
+    | @syntax.EApp callee args _ ->
+      let _ = encPrvStr buf "app"
+      let _ = hashExprFp buf callee
+      let _ = encPrvInt buf (@array.len args)
+      hashExprsFp buf args 0
+    | @syntax.EBlock stmts _ ->
+      let _ = encPrvStr buf "blk"
+      let _ = encPrvInt buf (@array.len stmts)
+      hashStmtsFp buf stmts 0
+    | @syntax.EIf c tb eb _ ->
+      let _ = encPrvStr buf "if"
+      let _ = hashExprFp buf c
+      let _ = hashExprFp buf tb
+      hashExprFp buf eb
+    | @syntax.EMatch scrut arms _ ->
+      let _ = encPrvStr buf "m"
+      let _ = hashExprFp buf scrut
+      let _ = encPrvInt buf (@array.len arms)
+      hashArmsFp buf arms 0
+    | @syntax.ELam ps body _ ->
+      let _ = encPrvStr buf "lam"
+      let _ = encPrvInt buf (@array.len ps)
+      let _ = hashStrsFp buf ps 0
+      hashExprFp buf body
+    | @syntax.EAnn inner _ _ ->
+      let _ = encPrvStr buf "ann"
+      hashExprFp buf inner
+    | @syntax.EField target field _ ->
+      let _ = encPrvStr buf "fld"
+      let _ = hashExprFp buf target
+      encPrvStr buf field
+    | @syntax.ETuple es _ ->
+      let _ = encPrvStr buf "tup"
+      let _ = encPrvInt buf (@array.len es)
+      hashExprsFp buf es 0
+    | @syntax.EList es _ ->
+      let _ = encPrvStr buf "lst"
+      let _ = encPrvInt buf (@array.len es)
+      hashExprsFp buf es 0
+    | @syntax.ERecordLit q fs _ ->
+      let _ = encPrvStr buf "rec"
+      let _ = encPrvStr buf q.alias
+      let _ = encPrvStr buf q.name
+      let _ = encPrvInt buf (@array.len fs)
+      hashFieldInitsFp buf fs 0
+    | @syntax.EAnonRecord fs _ ->
+      let _ = encPrvStr buf "arec"
+      let _ = encPrvInt buf (@array.len fs)
+      hashFieldInitsFp buf fs 0
+    | @syntax.ECapOp q op _ ->
+      let _ = encPrvStr buf "cap"
+      let _ = encPrvStr buf q.alias
+      let _ = encPrvStr buf q.name
+      encPrvStr buf op
+    | @syntax.ERaise inner _ ->
+      let _ = encPrvStr buf "raise"
+      hashExprFp buf inner
+    | @syntax.ECatch inner arms _ ->
+      let _ = encPrvStr buf "catch"
+      let _ = hashExprFp buf inner
+      let _ = encPrvInt buf (@array.len arms)
+      hashArmsFp buf arms 0
+    | @syntax.EProvide l body _ ->
+      let _ = encPrvStr buf "prov"
+      let _ = hashExprFp buf l
+      hashExprFp buf body
+    | @syntax.EProvideMerge a b _ ->
+      let _ = encPrvStr buf "provm"
+      let _ = hashExprFp buf a
+      hashExprFp buf b
+    | @syntax.EHandle body arms hasRet rv rb _ ->
+      let _ = encPrvStr buf "hdl"
+      let _ = hashExprFp buf body
+      let _ = encPrvInt buf (@array.len arms)
+      let _ = hashHandleArmsFp buf arms 0
+      let _ = encPrvStr buf (if hasRet then rv else "")
+      if hasRet then hashExprFp buf rb else ()
+    | @syntax.EOpTable ops _ ->
+      let _ = encPrvStr buf "optab"
+      let _ = encPrvInt buf (@array.len ops)
+      hashOpTableFp buf ops 0
+    | @syntax.ETodo msg _ ->
+      let _ = encPrvStr buf "todo"
+      encPrvStr buf msg
+    | @syntax.EError _ -> encPrvStr buf "err"
+
+fn hashStrsFp : MutableBuffer -> Array String -> Int -> Unit with { Mut }
+fn hashStrsFp buf xs i =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = encPrvStr buf (@array.at xs i)
+    hashStrsFp buf xs (i + 1)
+
+fn hashExprsFp : MutableBuffer -> Array @syntax.Expr -> Int -> Unit with { Mut }
+fn hashExprsFp buf es i =
+  if i < 0 || i >= @array.len es then ()
+  else
+    let _ = hashExprFp buf (@array.at es i)
+    hashExprsFp buf es (i + 1)
+
+fn hashFieldInitsFp : MutableBuffer -> Array @syntax.FieldInit -> Int -> Unit with { Mut }
+fn hashFieldInitsFp buf fs i =
+  if i < 0 || i >= @array.len fs then ()
+  else
+    let f = @array.at fs i
+    let _ = encPrvStr buf f.name
+    let _ = hashExprFp buf f.value
+    hashFieldInitsFp buf fs (i + 1)
+
+fn hashStmtsFp : MutableBuffer -> Array @syntax.Stmt -> Int -> Unit with { Mut }
+fn hashStmtsFp buf stmts i =
+  if i < 0 || i >= @array.len stmts then ()
+  else
+    let _ =
+      match @array.at stmts i with
+        | @syntax.StmtLet pat val ->
+          let _ = encPrvStr buf "let"
+          let _ = hashPatFp buf pat
+          hashExprFp buf val
+        | @syntax.StmtExpr e ->
+          let _ = encPrvStr buf "ex"
+          hashExprFp buf e
+    hashStmtsFp buf stmts (i + 1)
+
+fn hashHandleArmsFp : MutableBuffer -> Array @syntax.HandleOpArm -> Int -> Unit with { Mut }
+fn hashHandleArmsFp buf arms i =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let arm = @array.at arms i
+    let _ = encPrvStr buf arm.cap.alias
+    let _ = encPrvStr buf arm.cap.name
+    let _ = encPrvStr buf arm.op
+    let _ = encPrvInt buf (@array.len arm.params)
+    let _ = hashStrsFp buf arm.params 0
+    let _ = encPrvStr buf arm.kParam
+    let _ = hashExprFp buf arm.body
+    hashHandleArmsFp buf arms (i + 1)
+
+fn hashOpTableFp : MutableBuffer -> Array @syntax.LayerOpDef -> Int -> Unit with { Mut }
+fn hashOpTableFp buf ops i =
+  if i < 0 || i >= @array.len ops then ()
+  else
+    let op = @array.at ops i
+    let _ = encPrvStr buf op.name
+    let _ = hashExprFp buf op.body
+    hashOpTableFp buf ops (i + 1)
+
+fn hashArmsFp : MutableBuffer -> Array @syntax.MatchArm -> Int -> Unit with { Mut }
+fn hashArmsFp buf arms i =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let arm = @array.at arms i
+    let _ = hashPatFp buf arm.pat
+    let _ = encPrvStr buf (if arm.hasGuard then "g" else "")
+    let _ = if arm.hasGuard then hashExprFp buf arm.guard else ()
+    let _ = hashExprFp buf arm.body
+    hashArmsFp buf arms (i + 1)
+
+fn visCodePrv : @syntax.Vis -> String
+fn visCodePrv v =
+  match v with
+    | @syntax.VisPrivate -> "priv"
+    | @syntax.VisPub -> "pub"
+    | @syntax.VisPubAll -> "puball"
+
+fn hashTysList : MutableBuffer -> Array @types.Ty -> Int -> Unit with { Mut }
+fn hashTysList buf ts i =
+  if i < 0 || i >= @array.len ts then ()
+  else
+    let _ = encPrvStr buf (formatTy (@array.at ts i))
+    hashTysList buf ts (i + 1)
+
+fn hashExprSpansList : MutableBuffer -> Array @syntax.Expr -> Int -> Unit with { Mut }
+fn hashExprSpansList buf es i =
+  if i < 0 || i >= @array.len es then ()
+  else
+    let e = @array.at es i
+    let _ = encPrvStr buf (formatSurfaceExpr e)
+    let _ = encPrvSpan buf (exprSpan e)
+    let _ = hashExprFp buf e
+    hashExprSpansList buf es (i + 1)
+
+fn hashPkgFnContracts : MutableBuffer -> @types.CheckedPkg -> Array String -> Int -> Unit with { Mut }
+fn hashPkgFnContracts buf pkg names i =
+  if i < 0 || i >= @array.len names then ()
+  else
+    let nm = @array.at names i
+    let f = @map.getOr pkg.fns nm (dummyFn ())
+    let _ = encPrvStr buf nm
+    let _ = encPrvStr buf (visCodePrv f.vis)
+    let _ = encPrvInt buf (@array.len f.params)
+    let _ = hashStrsFp buf f.params 0
+    let _ = encPrvInt buf (@array.len f.paramTys)
+    let _ = hashTysList buf f.paramTys 0
+    let _ = encPrvStr buf (formatTy f.retTy)
+    let _ = encPrvStr buf (if f.effects.hasLinear then "L" else "P")
+    let eKeys = sortStrsLex (@map.keys f.effects.errors)
+    let _ = encPrvInt buf (@array.len eKeys)
+    let _ = hashStrsFp buf eKeys 0
+    let cKeys = sortStrsLex (@map.keys f.effects.caps)
+    let _ = encPrvInt buf (@array.len cKeys)
+    let _ = hashStrsFp buf cKeys 0
+    let _ = encPrvSpan buf f.span
+    let _ = encPrvInt buf (@array.len f.reqExprs)
+    let _ = hashExprSpansList buf f.reqExprs 0
+    let _ = encPrvInt buf (@array.len f.ensExprs)
+    let _ = hashExprSpansList buf f.ensExprs 0
+    let _ =
+      if isPureContractFn f && (isBoolContractTy f.retTy || isIntContractTy f.retTy) then
+        let _ = encPrvStr buf "helper"
+        hashExprFp buf f.body
+      else
+        encPrvStr buf "opaque"
+    hashPkgFnContracts buf pkg names (i + 1)
+
+fn hashPkgRefis : MutableBuffer -> @types.CheckedPkg -> Array String -> Int -> Unit with { Mut }
+fn hashPkgRefis buf pkg names i =
+  if i < 0 || i >= @array.len names then ()
+  else
+    let nm = @array.at names i
+    let r = @map.getOr pkg.refinements nm (dummyRefi ())
+    let _ = encPrvStr buf nm
+    let _ = encPrvStr buf (visCodePrv r.vis)
+    let _ = encPrvStr buf (formatTy r.baseTy)
+    let _ = encPrvSpan buf r.span
+    let _ = encPrvStr buf (formatSurfaceExpr r.predicate)
+    let _ = hashExprFp buf r.predicate
+    hashPkgRefis buf pkg names (i + 1)
+
+fn hashPkgRecords : MutableBuffer -> @types.CheckedPkg -> Array String -> Int -> Unit with { Mut }
+fn hashPkgRecords buf pkg names i =
+  if i < 0 || i >= @array.len names then ()
+  else
+    let nm = @array.at names i
+    let rec = @map.getOr pkg.records nm (dummyRecordInfo ())
+    let _ = encPrvStr buf nm
+    let _ =
+      match rec.whereClause with
+        | None -> encPrvStr buf ""
+        | Some w ->
+          let _ = encPrvStr buf (formatSurfaceExpr w.predicate)
+          let _ = encPrvSpan buf w.whereSpan
+          hashExprFp buf w.predicate
+    hashPkgRecords buf pkg names (i + 1)
+
+fn hashPkgAdtVariants : MutableBuffer -> Array @types.VariantInfo -> Int -> Unit with { Mut }
+fn hashPkgAdtVariants buf vs i =
+  if i < 0 || i >= @array.len vs then ()
+  else
+    let v = @array.at vs i
+    let _ = encPrvStr buf v.name
+    let _ = encPrvInt buf v.arity
+    hashPkgAdtVariants buf vs (i + 1)
+
+fn hashPkgAdts : MutableBuffer -> @types.CheckedPkg -> Array String -> Int -> Unit with { Mut }
+fn hashPkgAdts buf pkg names i =
+  if i < 0 || i >= @array.len names then ()
+  else
+    let nm = @array.at names i
+    let adt = @map.getOr pkg.adts nm (dummyAdtInfo ())
+    let _ = encPrvStr buf nm
+    let _ = encPrvInt buf (@array.len adt.variants)
+    let _ = hashPkgAdtVariants buf adt.variants 0
+    hashPkgAdts buf pkg names (i + 1)
+
+fn hashPkgImportsWithDigests : MutableBuffer -> @types.CheckedPkg -> Array String -> Int -> Array String -> Unit with { Mut }
+fn hashPkgImportsWithDigests buf pkg aliases i digests =
+  if i < 0 || i >= @array.len aliases then ()
+  else
+    let a = @array.at aliases i
+    let pid = @map.getOr pkg.imports a (-1)
+    let dig = if pid >= 0 && pid < @array.len digests then @array.at digests pid else ""
+    let _ = encPrvStr buf a
+    let _ = encPrvInt buf pid
+    let _ = encPrvStr buf dig
+    hashPkgImportsWithDigests buf pkg aliases (i + 1) digests
+
+fn hashPkgPreludesWithDigests : MutableBuffer -> Array Int -> Int -> Array String -> Unit with { Mut }
+fn hashPkgPreludesWithDigests buf preIds i digests =
+  if i < 0 || i >= @array.len preIds then ()
+  else
+    let pid = @array.at preIds i
+    let dig = if pid >= 0 && pid < @array.len digests then @array.at digests pid else ""
+    let _ = encPrvInt buf pid
+    let _ = encPrvStr buf dig
+    hashPkgPreludesWithDigests buf preIds (i + 1) digests
+
+pub fn computeWorkspaceContractDigests : @types.CheckedWorkspace -> Array String with { Mut }
+pub fn computeWorkspaceContractDigests ws =
+  let n = @array.len ws.packages
+  let out = @mutableArray.withCapacity n
+  let _ = computeWsContractDigestsLoop ws.packages 0 n out
+  @mutableArray.toArray out
+
+fn computeWsContractDigestsLoop : Array @types.CheckedPkg -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn computeWsContractDigestsLoop pkgs i n out =
+  if i < 0 || i >= n || i >= @array.len pkgs then ()
+  else
+    let pkg = @array.at pkgs i
+    let priorDigests = @mutableArray.toArray out
+    let buf = @mutableBuffer.new ()
+    let _ = encPrvStr buf (proverVersion ())
+    let _ = encPrvStr buf pkg.path
+    let _ = encPrvInt buf pkg.pkgId
+    let _ = encPrvStr buf pkg.dir
+    let impAliases = sortStrsLex (@map.keys pkg.imports)
+    let _ = encPrvInt buf (@array.len impAliases)
+    let _ = hashPkgImportsWithDigests buf pkg impAliases 0 priorDigests
+    let _ = encPrvInt buf (@array.len pkg.customPreludes)
+    let _ = hashPkgPreludesWithDigests buf pkg.customPreludes 0 priorDigests
+    let fnNames = sortStrsLex pkg.fnNames
+    let _ = encPrvInt buf (@array.len fnNames)
+    let _ = hashPkgFnContracts buf pkg fnNames 0
+    let refiNames = sortStrsLex pkg.refinementNames
+    let _ = encPrvInt buf (@array.len refiNames)
+    let _ = hashPkgRefis buf pkg refiNames 0
+    let recNames = sortStrsLex (@map.keys pkg.records)
+    let _ = encPrvInt buf (@array.len recNames)
+    let _ = hashPkgRecords buf pkg recNames 0
+    let adtNames = sortStrsLex (@map.keys pkg.adts)
+    let _ = encPrvInt buf (@array.len adtNames)
+    let _ = hashPkgAdts buf pkg adtNames 0
+    let _ = @mutableArray.push out (@crypto.sha256StringHex (@mutableBuffer.toString buf))
+    computeWsContractDigestsLoop pkgs (i + 1) n out
+
+-- ---- Lossless ContractProofResult codec ----
+
+fn encWitnessLoop : MutableBuffer -> Array (String, Int) -> Int -> Unit with { Mut }
+fn encWitnessLoop buf ws i =
+  if i < 0 || i >= @array.len ws then ()
+  else
+    let (k, v) = @array.at ws i
+    let _ = encPrvStr buf k
+    let _ = encPrvInt buf v
+    encWitnessLoop buf ws (i + 1)
+
+fn encContractResultsLoop : MutableBuffer -> Array ContractProofResult -> Int -> Unit with { Mut }
+fn encContractResultsLoop buf cs i =
+  if i < 0 || i >= @array.len cs then ()
+  else
+    let c = @array.at cs i
+    let _ = encPrvStr buf c.fnName
+    let _ = encPrvStr buf c.calleeName
+    let _ = encPrvStr buf c.code
+    let _ = encPrvStr buf c.kind
+    let _ = encPrvStr buf c.file
+    let _ = encPrvInt buf c.line
+    let _ = encPrvInt buf c.col
+    let _ = encPrvStr buf c.calleeFile
+    let _ = encPrvInt buf c.calleeLine
+    let _ = encPrvInt buf c.calleeCol
+    let _ = encPrvStr buf c.contractExpr
+    let _ = encPrvStr buf (if c.passed then "1" else "0")
+    let _ = encPrvStr buf c.outcome
+    let _ = encPrvInt buf (@array.len c.witness)
+    let _ = encWitnessLoop buf c.witness 0
+    encContractResultsLoop buf cs (i + 1)
+
+pub fn serializeContractResults : Array ContractProofResult -> String
+pub fn serializeContractResults cs =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = encPrvStr buf "tky-cpr-v1"
+    let _ = encPrvInt buf (@array.len cs)
+    let _ = encContractResultsLoop buf cs 0
+    @mutableBuffer.toString buf)
+
+fn decWitnessLoop : String -> Int -> Int -> MutableArray (String, Int) -> Option (Array (String, Int), Int) with { Mut }
+fn decWitnessLoop raw pos rem out =
+  if rem == 0 then Some (@mutableArray.toArray out, pos)
+  else
+    match decPrvStr raw pos with
+      | None -> None
+      | Some (k, p1) ->
+        match decPrvInt raw p1 with
+          | None -> None
+          | Some (v, p2) ->
+            let _ = @mutableArray.push out (k, v)
+            decWitnessLoop raw p2 (rem - 1) out
+
+fn decOneContractResult : String -> Int -> Option (ContractProofResult, Int) with { Mut }
+fn decOneContractResult raw p0 =
+  match decPrvStr raw p0 with
+    | None -> None
+    | Some (fnName, p1) ->
+      match decPrvStr raw p1 with
+        | None -> None
+        | Some (calleeName, p2) ->
+          match decPrvStr raw p2 with
+            | None -> None
+            | Some (code, p3) ->
+              match decPrvStr raw p3 with
+                | None -> None
+                | Some (kind, p4) ->
+                  match decPrvStr raw p4 with
+                    | None -> None
+                    | Some (file, p5) ->
+                      match decPrvInt raw p5 with
+                        | None -> None
+                        | Some (line, p6) ->
+                          match decPrvInt raw p6 with
+                            | None -> None
+                            | Some (col, p7) ->
+                              match decPrvStr raw p7 with
+                                | None -> None
+                                | Some (calleeFile, p8) ->
+                                  match decPrvInt raw p8 with
+                                    | None -> None
+                                    | Some (calleeLine, p9) ->
+                                      match decPrvInt raw p9 with
+                                        | None -> None
+                                        | Some (calleeCol, p10) ->
+                                          match decPrvStr raw p10 with
+                                            | None -> None
+                                            | Some (contractExpr, p11) ->
+                                              match decPrvStr raw p11 with
+                                                | None -> None
+                                                | Some (passedS, p12) ->
+                                                  if passedS != "0" && passedS != "1" then None
+                                                  else
+                                                    match decPrvStr raw p12 with
+                                                      | None -> None
+                                                      | Some (outcome, p13) ->
+                                                        match decPrvInt raw p13 with
+                                                          | None -> None
+                                                          | Some (wc, p14) ->
+                                                            if wc < 0 || wc > 4096 then None
+                                                            else
+                                                              match decWitnessLoop raw p14 wc (@mutableArray.withCapacity wc) with
+                                                                | None -> None
+                                                                | Some (witness, p15) ->
+                                                                  Some (ContractProofResult {
+                                                                    fnName = fnName,
+                                                                    calleeName = calleeName,
+                                                                    code = code,
+                                                                    kind = kind,
+                                                                    file = file,
+                                                                    line = line,
+                                                                    col = col,
+                                                                    calleeFile = calleeFile,
+                                                                    calleeLine = calleeLine,
+                                                                    calleeCol = calleeCol,
+                                                                    contractExpr = contractExpr,
+                                                                    passed = passedS == "1",
+                                                                    outcome = outcome,
+                                                                    witness = witness
+                                                                  }, p15)
+
+fn decContractResultsLoop : String -> Int -> Int -> MutableArray ContractProofResult -> Option (Array ContractProofResult, Int) with { Mut }
+fn decContractResultsLoop raw pos rem out =
+  if rem == 0 then Some (@mutableArray.toArray out, pos)
+  else
+    match decOneContractResult raw pos with
+      | None -> None
+      | Some (item, next) ->
+        let _ = @mutableArray.push out item
+        decContractResultsLoop raw next (rem - 1) out
+
+pub fn deserializeContractResults : String -> Option (Array ContractProofResult)
+pub fn deserializeContractResults raw =
+  @mut.withLocalMut (\() ->
+    match decPrvStr raw 0 with
+      | Some (magic, p1) ->
+        if magic != "tky-cpr-v1" then None
+        else
+          match decPrvInt raw p1 with
+            | Some (cnt, p2) ->
+              if cnt < 0 || cnt > 262144 then None
+              else
+                match decContractResultsLoop raw p2 cnt (@mutableArray.withCapacity cnt) with
+                  | Some (res, p3) ->
+                    if p3 == @str.len raw then Some res else None
+                  | None -> None
+            | None -> None
+      | None -> None)

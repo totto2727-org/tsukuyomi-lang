@@ -1,0 +1,173 @@
+-- Direct whitebox tests for cone pruning, unconstrained overflow fast path,
+-- contract summary digests, and lossless ContractProofResult serialization (@prove).
+
+test "overflow unconstrained-variable fast path fails closed on contradictory or #len_ premises" =
+  let x = linVar "x"
+  let l = linVar "#len_arr"
+  let _ = @test.assertTrue (hasUnconstrainedNonLenVar x [])
+  let _ = @test.assertTrue (hasUnconstrainedNonLenVar x [PEq (linVar "y") (linConst 5)])
+  let _ = @test.assertTrue (not (hasUnconstrainedNonLenVar x [PEq x (linConst 5)]))
+  let _ = @test.assertTrue (not (hasUnconstrainedNonLenVar l []))
+  -- Contradictory premises must NOT trigger fast path (must stay conservative).
+  let _ = @test.assertTrue (not (hasUnconstrainedNonLenVar x [PEq (linVar "y") (linConst 1), PEq (linVar "y") (linConst 2)]))
+  -- Invalid #len_ bound must NOT trigger fast path.
+  let _ = @test.assertTrue (not (hasUnconstrainedNonLenVar x [PEq l (linConst (-1))]))
+  -- Non-equality premise must NOT trigger fast path.
+  let _ = @test.assertTrue (not (hasUnconstrainedNonLenVar x [PGe x (linConst 0)]))
+  @test.assertTrue (not (linNegNoOverflow [] x))
+
+test "ContractProofResult codec roundtrips witnesses losslessly and rejects corruption" =
+  let items = [
+    ContractProofResult {
+      fnName = "caller",
+      calleeName = "callee",
+      code = "TKY-PROVE-001",
+      kind = "call `callee` requires #1",
+      file = "a.tky",
+      line = 10,
+      col = 3,
+      calleeFile = "b.tky",
+      calleeLine = 2,
+      calleeCol = 1,
+      contractExpr = "x > 0",
+      passed = false,
+      outcome = "COUNTEREXAMPLE { x = 0 }",
+      witness = [("x", 0), ("y", -7)]
+    },
+    ContractProofResult {
+      fnName = "okFn",
+      calleeName = "/",
+      code = "TKY-PROVE-001",
+      kind = "divisor != 0",
+      file = "a.tky",
+      line = 20,
+      col = 5,
+      calleeFile = "a.tky",
+      calleeLine = 20,
+      calleeCol = 7,
+      contractExpr = "d != 0",
+      passed = true,
+      outcome = "PROVED",
+      witness = []
+    }
+  ]
+  let enc = serializeContractResults items
+  let _ =
+    match deserializeContractResults enc with
+      | None -> @test.fail "expected valid ContractProofResult decode"
+      | Some dec ->
+        let _ = @test.assertEq (@array.len dec) 2
+        if @array.len dec != 2 then @test.fail "expected 2 decoded items"
+        else
+          let r0 = @array.at dec 0
+          let r1 = @array.at dec 1
+          let _ = @test.assertEq r0.fnName "caller"
+          let _ = @test.assertEq r0.calleeName "callee"
+          let _ = @test.assertEq r0.code "TKY-PROVE-001"
+          let _ = @test.assertEq r0.line 10
+          let _ = @test.assertEq r0.passed false
+          let _ = @test.assertEq (@array.len r0.witness) 2
+          let _ = @test.assertEq (@array.getOr r0.witness 1 ("", 0)) ("y", -7)
+          let _ = @test.assertEq r1.passed true
+          @test.assertEq r1.outcome "PROVED"
+  let _ = @test.assertEq (deserializeContractResults (@str.sliceClamped enc 0 10)) None
+  @test.assertEq (deserializeContractResults (enc ++ "z")) None
+
+fn findPkgIdxByPath : Array @types.CheckedPkg -> String -> Int -> Int
+fn findPkgIdxByPath pkgs target i =
+  if i < 0 || i >= @array.len pkgs then -1
+  else if (@array.at pkgs i).path == target then i
+  else findPkgIdxByPath pkgs target (i + 1)
+
+fn makeSkipMaskExcept : Int -> Int -> Int -> MutableArray Bool -> Array Bool with { Mut }
+fn makeSkipMaskExcept i n keepIdx out =
+  if i < 0 || i >= n then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (i != keepIdx)
+    makeSkipMaskExcept (i + 1) n keepIdx out
+
+fn makeAllFalseMask : Int -> Int -> MutableArray Bool -> Array Bool with { Mut }
+fn makeAllFalseMask i n out =
+  if i < 0 || i >= n then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out false
+    makeAllFalseMask (i + 1) n out
+
+test "cone pruning preserves exact results and summary digests track contracts and pure helpers" =
+  let ok =
+    (
+      let dir = @fs.mkdtemp "/tmp/tky-prv-cone-wb-XXXXXX"
+      let depDir = dir ++ "/dep"
+      let appDir = dir ++ "/app"
+      let _ = @fs.mkdirAll depDir
+      let _ = @fs.mkdirAll appDir
+      let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"cone_wb\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (depDir ++ "/tky.pkg") "is_main false\n"
+      let _ = @fs.writeFile (appDir ++ "/tky.pkg") "is_main true\nimport {\n  \"cone_wb/dep\"\n}\n"
+      let depBase =
+        "pub fn pureOk : Int -> Bool\npub fn pureOk x = x > 0\n"
+          ++ "pub fn guarded : Int -> Int\n  requires x > 0\npub fn guarded x = x + 1\n"
+          ++ "pub fn plain : Int -> Int\npub fn plain x = x * 2\n"
+      let appBase =
+        "pub fn helper : Int -> Int\npub fn helper x = x + 3\n"
+          ++ "pub fn badDiv : Int -> Int\npub fn badDiv d = 10 / d\n"
+          ++ "pub fn main : Unit -> Int\npub fn main () = @dep.guarded (@dep.plain 1)\n"
+      let _ = @fs.writeFile (depDir ++ "/lib.tky") depBase
+      let _ = @fs.writeFile (appDir ++ "/main.tky") appBase
+      let loadWs = \() ->
+        let g = @pkg.discoverWorkspace dir
+        @types.checkWorkspaceWithMode g @types.ModeNormal
+      let ws1 = loadWs ()
+      let d1 = computeWorkspaceContractDigests ws1
+      let pkgs1 = ws1.packages
+      let depIdx = findPkgIdxByPath pkgs1 "cone_wb/dep" 0
+      let appIdx = findPkgIdxByPath pkgs1 "cone_wb/app" 0
+      if depIdx < 0 || appIdx < 0 || depIdx >= @array.len pkgs1 || appIdx >= @array.len pkgs1 then @test.fail "expected dep and app packages"
+      else
+        let coneApp = buildPkgContractCone pkgs1 appIdx
+        let _ = @test.assertTrue coneApp.hasCheckedFns
+        let appPkg = @array.at pkgs1 appIdx
+        let _ = @test.assertTrue (not (fnMayEmitObligation (@map.getOr appPkg.fns "helper" (dummyFn ())) coneApp))
+        let _ = @test.assertTrue (fnMayEmitObligation (@map.getOr appPkg.fns "badDiv" (dummyFn ())) coneApp)
+        let _ = @test.assertTrue (fnMayEmitObligation (@map.getOr appPkg.fns "main" (dummyFn ())) coneApp)
+        -- verifyContractsForSelectedPkgs with skip except appIdx matches full verification of appIdx.
+        let skipMask = makeSkipMaskExcept 0 (@array.len pkgs1) appIdx (@mutableArray.new ())
+        let fullRes = verifyContractsForSelectedPkgs pkgs1 (makeAllFalseMask 0 (@array.len pkgs1) (@mutableArray.new ()))
+        let selRes = verifyContractsForSelectedPkgs pkgs1 skipMask
+        let _ = @test.assertEq (@array.len (@array.getOr selRes depIdx [])) 0
+        let _ = @test.assertTrue (@array.len (@array.getOr selRes appIdx []) >= 2)
+        let _ = @test.assertEq (@array.len (@array.getOr selRes appIdx [])) (@array.len (@array.getOr fullRes appIdx []))
+        -- Editing a non-contract String-returning body keeps summary digests stable.
+        let depStr = depBase ++ "pub fn msg : String -> String\npub fn msg s = s ++ \"a\"\n"
+        let _ = @fs.writeFile (depDir ++ "/lib.tky") depStr
+        let wsS1 = loadWs ()
+        let ds1 = computeWorkspaceContractDigests wsS1
+        let _ = @fs.writeFile (depDir ++ "/lib.tky") (depBase ++ "pub fn msg : String -> String\npub fn msg s = s ++ \"b\"\n")
+        let wsS2 = loadWs ()
+        let ds2 = computeWorkspaceContractDigests wsS2
+        let _ = @test.assertEq (@array.getOr ds1 depIdx "") (@array.getOr ds2 depIdx "")
+        let _ = @test.assertEq (@array.getOr ds1 appIdx "") (@array.getOr ds2 appIdx "")
+        -- Editing upstream pure Bool helper invalidates BOTH dep and downstream app digests.
+        let _ = @fs.writeFile (depDir ++ "/lib.tky") (
+          "pub fn pureOk : Int -> Bool\npub fn pureOk x = x > 1\n"
+            ++ "pub fn guarded : Int -> Int\n  requires x > 0\npub fn guarded x = x + 1\n"
+            ++ "pub fn plain : Int -> Int\npub fn plain x = x * 2\n"
+        )
+        let ws2 = loadWs ()
+        let d2 = computeWorkspaceContractDigests ws2
+        let _ = @test.assertTrue (@array.getOr d1 depIdx "" != @array.getOr d2 depIdx "")
+        let _ = @test.assertTrue (@array.getOr d1 appIdx "" != @array.getOr d2 appIdx "")
+        -- Editing upstream requires invalidates BOTH dep and downstream app digests.
+        let _ = @fs.writeFile (depDir ++ "/lib.tky") (
+          "pub fn pureOk : Int -> Bool\npub fn pureOk x = x > 0\n"
+            ++ "pub fn guarded : Int -> Int\n  requires x > 5\npub fn guarded x = x + 1\n"
+            ++ "pub fn plain : Int -> Int\npub fn plain x = x * 2\n"
+        )
+        let ws3 = loadWs ()
+        let d3 = computeWorkspaceContractDigests ws3
+        let _ = @test.assertTrue (@array.getOr d1 depIdx "" != @array.getOr d3 depIdx "")
+        let _ = @test.assertTrue (@array.getOr d1 appIdx "" != @array.getOr d3 appIdx "")
+        let _ = @fs.removeAll dir
+        true
+    ) |> catch | IoError { message = _ } -> false
+  @test.assertTrue ok

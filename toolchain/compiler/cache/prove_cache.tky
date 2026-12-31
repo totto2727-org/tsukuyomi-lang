@@ -1,0 +1,329 @@
+-- Dedicated fail-closed incremental caches for `tky prove` (@cache).
+-- Kept strictly isolated from build/check cache keys and entries.
+-- Writable workspace files ALWAYS verify raw content SHA-256 (zero mtime trust).
+
+pub(all) record ProveWsCacheHit {
+  stdoutText : String,
+  stderrText : String,
+  failed : Bool
+}
+
+pub(all) record ProveWatchDir {
+  path : String,
+  digest : String
+}
+
+pub(all) record ProveWatchFile {
+  path : String,
+  sig : String
+}
+
+fn proveDirKindCode : Int -> String
+fn proveDirKindCode kind =
+  if kind == 1 then "R"
+  else if kind == 2 then "D"
+  else if kind == 3 then "S"
+  else "O"
+
+fn buildProveDirLines : String -> Array String -> Int -> MutableArray String -> Bool ! [IoError] with { Fs, Mut }
+fn buildProveDirLines dirPath entries i out =
+  if i < 0 || i >= @array.len entries then true
+  else
+    let name = @array.at entries i
+    let full = cacheJoinPath dirPath name
+    if @str.len full == 0 then false
+    else
+      let st = @fs.lstat full
+      if @array.getOr st 0 0 != 1 then false
+      else
+        let _ = @mutableArray.push out (proveDirKindCode (@array.getOr st 1 0) ++ ":" ++ name)
+        buildProveDirLines dirPath entries (i + 1) out
+
+fn joinProveLines : MutableBuffer -> Array String -> Int -> Unit with { Mut }
+fn joinProveLines buf xs i =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = @mutableBuffer.pushStr buf (@array.at xs i)
+    let _ = @mutableBuffer.pushByte buf 10
+    joinProveLines buf xs (i + 1)
+
+pub fn computeProveDirDigest : String -> Option String with { Fs, Mut }
+pub fn computeProveDirDigest dirPath =
+  if @str.len dirPath == 0 then None
+  else
+    (
+      let entries = @fs.listDir dirPath
+      let linesVec = @mutableArray.withCapacity (@array.len entries)
+      if buildProveDirLines dirPath entries 0 linesVec then
+        let sorted = @arrays.sort (@mutableArray.toArray linesVec)
+        let buf = @mutableBuffer.new ()
+        let _ = joinProveLines buf sorted 0
+        Some (hashString (@mutableBuffer.toString buf))
+      else None
+    ) |> catch | IoError { message = _ } -> None
+
+pub fn computeProveWsCacheKey :
+  String -> String -> String -> String -> String -> Bool -> Bool -> Bool -> String -> String -> String -> String
+pub fn computeProveWsCacheKey proverVersion compilerSig fslcSig dir dirIdentity noSync initFsl quiet stdDir repoRoot fslcEnv =
+  @mut.withLocalMut (\() ->
+    let b = @mutableBuffer.new ()
+    let _ = encCacheStr b "tky-prove-ws-v1"
+    let _ = encCacheStr b proverVersion
+    let _ = encCacheStr b compilerSig
+    let _ = encCacheStr b fslcSig
+    let _ = encCacheStr b dir
+    let _ = encCacheStr b dirIdentity
+    let _ = encCacheStr b (if noSync then "1" else "0")
+    let _ = encCacheStr b (if initFsl then "1" else "0")
+    let _ = encCacheStr b (if quiet then "1" else "0")
+    let _ = encCacheStr b stdDir
+    let _ = encCacheStr b repoRoot
+    let _ = encCacheStr b fslcEnv
+    hashString (@mutableBuffer.toString b))
+
+pub fn proveWsCachePath : String -> String -> String
+pub fn proveWsCachePath globalV1 key =
+  cacheJoinPath (cacheJoinPath (cacheJoinPath globalV1 "prove") "ws") (key ++ ".prvcache")
+
+fn encProveDirsLoop : MutableBuffer -> Array ProveWatchDir -> Int -> Unit with { Mut }
+fn encProveDirsLoop buf dirs i =
+  if i < 0 || i >= @array.len dirs then ()
+  else
+    let d = @array.at dirs i
+    let _ = encCacheStr buf d.path
+    let _ = encCacheStr buf d.digest
+    encProveDirsLoop buf dirs (i + 1)
+
+fn encProveFilesLoop : MutableBuffer -> Array ProveWatchFile -> Int -> Unit with { Mut }
+fn encProveFilesLoop buf files i =
+  if i < 0 || i >= @array.len files then ()
+  else
+    let f = @array.at files i
+    let _ = encCacheStr buf f.path
+    let _ = encCacheStr buf f.sig
+    encProveFilesLoop buf files (i + 1)
+
+fn decProveDirsLoop : String -> Int -> Int -> MutableArray ProveWatchDir -> Option (Array ProveWatchDir, Int) with { Mut }
+fn decProveDirsLoop s pos rem out =
+  if rem == 0 then Some (@mutableArray.toArray out, pos)
+  else
+    match decCacheStr s pos with
+      | None -> None
+      | Some (p, p1) ->
+        match decCacheStr s p1 with
+          | None -> None
+          | Some (dig, p2) ->
+            let _ = @mutableArray.push out (ProveWatchDir { path = p, digest = dig })
+            decProveDirsLoop s p2 (rem - 1) out
+
+fn decProveFilesLoop : String -> Int -> Int -> MutableArray ProveWatchFile -> Option (Array ProveWatchFile, Int) with { Mut }
+fn decProveFilesLoop s pos rem out =
+  if rem == 0 then Some (@mutableArray.toArray out, pos)
+  else
+    match decCacheStr s pos with
+      | None -> None
+      | Some (p, p1) ->
+        match decCacheStr s p1 with
+          | None -> None
+          | Some (sig, p2) ->
+            let _ = @mutableArray.push out (ProveWatchFile { path = p, sig = sig })
+            decProveFilesLoop s p2 (rem - 1) out
+
+fn allTrueBools : Array Bool -> Int -> Bool
+fn allTrueBools xs i =
+  if i < 0 || i >= @array.len xs then true
+  else if @array.at xs i then allTrueBools xs (i + 1)
+  else false
+
+fn verifyOneProveDir : ProveWatchDir -> Bool with { Fs, Mut }
+fn verifyOneProveDir d =
+  match computeProveDirDigest d.path with
+    | None -> false
+    | Some dig -> dig == d.digest
+
+fn verifyProveDirsSerial : Array ProveWatchDir -> Int -> Bool with { Fs, Mut }
+fn verifyProveDirsSerial dirs i =
+  if i < 0 || i >= @array.len dirs then true
+  else if verifyOneProveDir (@array.at dirs i) then verifyProveDirsSerial dirs (i + 1)
+  else false
+
+fn verifyProveDirs : Array ProveWatchDir -> Bool with { Fs, Mut, Async }
+fn verifyProveDirs dirs =
+  if @array.len dirs >= 4 && @parallelism.jobs () > 1 then
+    let okFlags = @array.parallelMapChunked 1 (\d -> verifyOneProveDir d) dirs
+    allTrueBools okFlags 0
+  else
+    verifyProveDirsSerial dirs 0
+
+fn verifyOneProveFile : String -> ProveWatchFile -> Bool with { CacheOs }
+fn verifyOneProveFile memoDir f =
+  let sig = fileContentSig f.path (immutableMemoDir f.path memoDir)
+  @str.len sig > 0 && sig == f.sig
+
+fn verifyProveFilesSerial : Array ProveWatchFile -> String -> Int -> Bool with { CacheOs }
+fn verifyProveFilesSerial files memoDir i =
+  if i < 0 || i >= @array.len files then true
+  else if verifyOneProveFile memoDir (@array.at files i) then verifyProveFilesSerial files memoDir (i + 1)
+  else false
+
+fn verifyProveFiles : Array ProveWatchFile -> String -> Bool with { CacheOs, Async }
+fn verifyProveFiles files memoDir =
+  if @array.len files >= 4 && @parallelism.jobs () > 1 then
+    let okFlags = @array.parallelMapChunked 1 (\f -> verifyOneProveFile memoDir f) files
+    allTrueBools okFlags 0
+  else
+    verifyProveFilesSerial files memoDir 0
+
+pub fn tryReadProveWsCache : String -> String -> String -> Option ProveWsCacheHit with { Fs, CacheOs, Mut, Async }
+pub fn tryReadProveWsCache globalV1 key memoDir =
+  let path = proveWsCachePath globalV1 key
+  if @str.len path == 0 || not (@fs.exists path) then None
+  else
+    let raw = @fs.readFile path |> catch | IoError { message = _ } -> ""
+    if @str.len raw == 0 then None
+    else
+      match decCacheStr raw 0 with
+        | Some (magic, p1) ->
+          if magic != "tky-prove-ws-v1" then None
+          else
+            match decCacheStr raw p1 with
+              | Some (storedKey, p2) ->
+                if storedKey != key then None
+                else
+                  match decCacheStr raw p2 with
+                    | Some (failedS, p3) ->
+                      if failedS != "0" && failedS != "1" then None
+                      else
+                        match decCacheStr raw p3 with
+                          | Some (outText, p4) ->
+                            match decCacheStr raw p4 with
+                              | Some (errText, p5) ->
+                                match decCacheInt raw p5 with
+                                  | Some (dc, p6) ->
+                                    if dc < 0 || dc > 65536 then None
+                                    else
+                                      match decProveDirsLoop raw p6 dc (@mutableArray.withCapacity dc) with
+                                        | None -> None
+                                        | Some (dirs, p7) ->
+                                          match decCacheInt raw p7 with
+                                            | Some (fc, p8) ->
+                                              if fc < 0 || fc > 262144 then None
+                                              else
+                                                match decProveFilesLoop raw p8 fc (@mutableArray.withCapacity fc) with
+                                                  | None -> None
+                                                  | Some (files, p9) ->
+                                                    if p9 != @str.len raw then None
+                                                    else if not (verifyProveDirs dirs) then None
+                                                    else if not (verifyProveFiles files memoDir) then None
+                                                    else Some (ProveWsCacheHit { stdoutText = outText, stderrText = errText, failed = failedS == "1" })
+                                            | None -> None
+                                  | None -> None
+                              | None -> None
+                          | None -> None
+                    | None -> None
+              | None -> None
+        | None -> None
+
+pub fn saveProveWsCache :
+  String -> String -> Array ProveWatchDir -> Array ProveWatchFile -> String -> String -> Bool -> Unit with { Fs, CacheOs, Mut }
+pub fn saveProveWsCache globalV1 key dirs files stdoutText stderrText failed =
+  let path = proveWsCachePath globalV1 key
+  if @str.len path == 0 then ()
+  else
+    let buf = @mutableBuffer.new ()
+    let _ = encCacheStr buf "tky-prove-ws-v1"
+    let _ = encCacheStr buf key
+    let _ = encCacheStr buf (if failed then "1" else "0")
+    let _ = encCacheStr buf stdoutText
+    let _ = encCacheStr buf stderrText
+    let _ = encCacheInt buf (@array.len dirs)
+    let _ = encProveDirsLoop buf dirs 0
+    let _ = encCacheInt buf (@array.len files)
+    let _ = encProveFilesLoop buf files 0
+    writeRawCacheFileAtomic path (@mutableBuffer.toString buf)
+
+-- ---- Per-package contract proof raw cache ----
+
+pub fn provePkgCachePath : String -> String -> String
+pub fn provePkgCachePath globalV1 key =
+  cacheJoinPath (cacheJoinPath (cacheJoinPath globalV1 "prove") "pkg") (key ++ ".pkgprv")
+
+pub fn readProvePkgCacheRaw : String -> String -> Option String with { Fs }
+pub fn readProvePkgCacheRaw globalV1 key =
+  let path = provePkgCachePath globalV1 key
+  if @str.len path == 0 || not (@fs.exists path) then None
+  else
+    let raw = @fs.readFile path |> catch | IoError { message = _ } -> ""
+    if @str.len raw == 0 then None
+    else
+      match decCacheStr raw 0 with
+        | Some (magic, p1) ->
+          if magic != "tky-prove-pkg-v1" then None
+          else
+            match decCacheStr raw p1 with
+              | Some (storedKey, p2) ->
+                if storedKey != key then None
+                else
+                  match decCacheStr raw p2 with
+                    | Some (payload, p3) ->
+                      if p3 == @str.len raw then Some payload else None
+                    | None -> None
+              | None -> None
+        | None -> None
+
+pub fn writeProvePkgCacheRawAtomic : String -> String -> String -> Unit with { Fs, CacheOs }
+pub fn writeProvePkgCacheRawAtomic globalV1 key payload =
+  let path = provePkgCachePath globalV1 key
+  if @str.len path == 0 then ()
+  else
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.new ()
+      let _ = encCacheStr buf "tky-prove-pkg-v1"
+      let _ = encCacheStr buf key
+      let _ = encCacheStr buf payload
+      writeRawCacheFileAtomic path (@mutableBuffer.toString buf))
+
+-- ---- Per-.fsl `fslc` check+verify cache ----
+
+pub fn computeFslCheckCacheKey : String -> String -> String -> String
+pub fn computeFslCheckCacheKey proverVersion fslcSig fslContentSig =
+  @mut.withLocalMut (\() ->
+    let b = @mutableBuffer.new ()
+    let _ = encCacheStr b "tky-prove-fsl-v1"
+    let _ = encCacheStr b proverVersion
+    let _ = encCacheStr b fslcSig
+    let _ = encCacheStr b fslContentSig
+    hashString (@mutableBuffer.toString b))
+
+pub fn fslCheckCachePath : String -> String -> String
+pub fn fslCheckCachePath globalV1 key =
+  cacheJoinPath (cacheJoinPath (cacheJoinPath globalV1 "prove") "fsl") (key ++ ".fslok")
+
+pub fn hasFslCheckCacheHit : String -> String -> Bool with { Fs }
+pub fn hasFslCheckCacheHit globalV1 key =
+  let path = fslCheckCachePath globalV1 key
+  if @str.len path == 0 || not (@fs.exists path) then false
+  else
+    let raw = @fs.readFile path |> catch | IoError { message = _ } -> ""
+    if @str.len raw == 0 then false
+    else
+      match decCacheStr raw 0 with
+        | Some (magic, p1) ->
+          if magic != "tky-prove-fsl-v1" then false
+          else
+            match decCacheStr raw p1 with
+              | Some (storedKey, p2) ->
+                storedKey == key && p2 == @str.len raw
+              | None -> false
+        | None -> false
+
+pub fn saveFslCheckCacheHitAtomic : String -> String -> Unit with { Fs, CacheOs }
+pub fn saveFslCheckCacheHitAtomic globalV1 key =
+  let path = fslCheckCachePath globalV1 key
+  if @str.len path == 0 then ()
+  else
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.new ()
+      let _ = encCacheStr buf "tky-prove-fsl-v1"
+      let _ = encCacheStr buf key
+      writeRawCacheFileAtomic path (@mutableBuffer.toString buf))
