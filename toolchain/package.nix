@@ -114,6 +114,8 @@ let
         || lib.hasPrefix ((toString ./std/bridges) + "/") path
         || path == toString ./std/wasm-components
         || lib.hasPrefix ((toString ./std/wasm-components) + "/") path
+        || path == toString ./std/nix
+        || lib.hasPrefix ((toString ./std/nix) + "/") path
         || path == toString ./std/flake.nix
         || path == toString ./std/flake.lock
         || path == toString ./std/bridges.nix
@@ -182,6 +184,7 @@ let
     export TKY_FIBER_STACK_KB=65536
     export TKY_JOBS="''${TKY_JOBS:-''${NIX_BUILD_CORES:-1}}"
     export TKY_REPO_ROOT="$PWD"
+    export TKY_NO_AUTO_NIX=1
     ${platformLlvmEnv}
 
     stage_dir="$TMPDIR/tky-build"
@@ -226,7 +229,7 @@ let
         --dir "$PWD::/src" --dir "$stage_dir/bridge::/bridge" --dir "$stage_dir/bin::/out" \
         --env TKY_STD_DIR=/src/std --env TKY_REPO_ROOT=/src --env "TKY_TRIPLE=${stdenv.hostPlatform.config}" \
         --env TKY_NATIVE_LIB_DIR=/bridge/lib --env TKY_RT_INCLUDE_DIR=/bridge/include \
-        --env TKY_RT_LIB_PATH=/bridge/lib/libtky_rt.bc \
+        --env TKY_RT_LIB_PATH=/bridge/lib/libtky_rt.bc --env TKY_NO_AUTO_NIX=1 \
         "${seedWasmFile}" lang llvm emit --out-dir /out/units --triple "${stdenv.hostPlatform.config}" --emit-link-args /out/link.args /src/cmd/tky
       test -s "$stage_dir/bin/units/units.list"
 

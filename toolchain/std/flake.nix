@@ -27,18 +27,20 @@
       legacyPackages = forAllSystems (
         pkgs:
         let
-          bridges = pkgs.callPackage ./bridges.nix { };
+          hermeticLlvm = pkgs.callPackage ./nix/hermetic-llvm-noclang.nix { };
+          bridges = pkgs.callPackage ./bridges.nix { inherit hermeticLlvm; };
           wasmComponents = pkgs.callPackage ./wasm-components.nix { };
         in
         {
-          inherit bridges wasmComponents;
+          inherit hermeticLlvm bridges wasmComponents;
         }
       );
 
       packages = forAllSystems (
         pkgs:
         let
-          bridges = pkgs.callPackage ./bridges.nix { };
+          hermeticLlvm = pkgs.callPackage ./nix/hermetic-llvm-noclang.nix { };
+          bridges = pkgs.callPackage ./bridges.nix { inherit hermeticLlvm; };
           wasmComponents = pkgs.callPackage ./wasm-components.nix { };
         in
         {
