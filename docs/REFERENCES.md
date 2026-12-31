@@ -158,7 +158,7 @@ Local patch (no upstream repository): `tsukuyomi-extensions.patch` under `automa
 | `swiftc`                | `Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)`, `swift-driver 1.148.6` (`arm64-apple-macosx28.0`) |
 | `java` (JNI)            | `Zulu 21.0.13.1` (`build 21.0.13.1+2-LTS`)                                                                              |
 | `kotlinc-jvm`           | `2.5.0`                                                                                                                 |
-| `hermetic-llvm`         | `23.1.8` (`clang`-free `nix/packages/hermetic-llvm-noclang.nix` + `nix/packages/hermetic-llvm-sources.json`)            |
+| `hermetic-llvm`         | `23.1.8` (`clang`-free `toolchain/std/nix/hermetic-llvm-noclang.nix` + `toolchain/std/nix/hermetic-llvm-sources.json`, re-exported via `nix/packages/hermetic-llvm-noclang.nix`) |
 | `wasi-preview1-adapter` | `v50.0.1` (`nix/packages/wasi-preview1-adapter.nix`)                                                                    |
 | `oxfmt`                 | [0.83.0](https://www.npmjs.com/package/oxfmt/v/0.83.0) and tinypool 2.2.0 in [javascript.nix](../nix/javascript.nix)    |
 | `oxlint`                | [1.98.0](https://www.npmjs.com/package/oxlint/v/1.98.0) in [javascript.nix](../nix/javascript.nix)                      |
@@ -169,7 +169,17 @@ Local patch (no upstream repository): `tsukuyomi-extensions.patch` under `automa
 
 ## Wasm bootstrap seed
 
-### Current unified Array Command seed (`0.5.0-array.f087918431d7`)
+### Current package-management bridge Command seed (`0.6.0-pkg.cd1d648c4f09`)
+
+- Compiler source commit: `cd1d648c4f096a753dbd6913c8cff9667f79f199` (pre-pin bridge commit 1b: declarative package management, split `std` bridges, `dev` ThinLTO test cache alignment, shared `hermetic-llvm-noclang`, and `TKY_NATIVE_LIB_DIR` artifact lookup).
+- Seed version V is [0.6.0-pkg.cd1d648c4f09](https://tsukuyomi-wasm.totto2727.dev/v/0.6.0-pkg.cd1d648c4f09/tky.wasm.zst).
+- Distribution commit D in [tsukuyomi-wasm](https://github.com/totto2727-org/tsukuyomi-wasm/commit/ea10b22e249ef329f345fa46df56a6bb5c4c9d54) is `ea10b22e249ef329f345fa46df56a6bb5c4c9d54`.
+- The [pinned mirror](https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/ea10b22e249ef329f345fa46df56a6bb5c4c9d54/public/v/0.6.0-pkg.cd1d648c4f09/tky.wasm.zst) and versioned URL serve the same 7,791,158-byte `zstd` archive (`65,132,425` bytes raw WASI 0.2 Command, zero `wasm-opt`).
+- Raw Wasm SHA-256: `91e115bdf35c021b1828637d2eead163cb1889e7c1f7705e7da0e9f941ca2259`.
+- Compressed SHA-256: `5bebacd77e503e920d1077b5e238acec046a32f6e242e4b260a34f054be47463`.
+- Nix SRI: `sha256-W+us135QPpINEHe14jis7ARqMvbiQuSyYKNPBUvkdGM=`.
+
+### Previous unified Array Command seed (`0.5.0-array.f087918431d7`)
 
 - Compiler source commit: `f087918431d7375edfcd7f0c0641f3d258d71117` (pre-pin unified Array commit 2/2, rebased onto Item 508 Step 5 + Stage 2 + Item 521 + Item 527 + Item 530).
 - Seed version V is [0.5.0-array.f087918431d7](https://tsukuyomi-wasm.totto2727.dev/v/0.5.0-array.f087918431d7/tky.wasm.zst).

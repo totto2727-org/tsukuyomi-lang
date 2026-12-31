@@ -24,7 +24,7 @@ nix build --impure --expr '
 
 ## Native dependencies
 
-[The Nix bridge bundle](../nix/README.md) supplies `.bc`-only runtime and bridge archives (`libtky_rt.bc`, `libtky_rt_wasm32.bc`, and bitcode-embedded Rust `.a` archives) alongside headers. `hermetic-llvm 23.1.8` (`nix/packages/hermetic-llvm-noclang.nix`) provides `llvm-as`, `opt`, `llc`, `llvm-ar`, `ld.lld`, `ld64.lld`, and `wasm-ld` with zero `clang` or `binaryen` in runtime closures.
+[The Nix bridge bundle](../nix/README.md) supplies `.bc`-only runtime and bridge archives (`libtky_rt.bc`, `libtky_rt_wasm32.bc`, and bitcode-embedded Rust `.a` archives) alongside headers. `hermetic-llvm 23.1.8` (`toolchain/std/nix/hermetic-llvm-noclang.nix`, re-exported via `nix/packages/hermetic-llvm-noclang.nix`) provides `llvm-as`, `opt`, `llc`, `llvm-ar`, `ld.lld`, `ld64.lld`, and `wasm-ld` with zero `clang` or `binaryen` in runtime closures.
 
 ## First local build
 

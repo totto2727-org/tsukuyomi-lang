@@ -27,12 +27,12 @@
   seedWasm ? fetchurl {
     name = "tky-command.wasm.zst";
     urls = [
-      "https://tsukuyomi-wasm.totto2727.dev/v/0.6.0-queue.a5250737ea54/tky.wasm.zst"
-      "https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/aaebe039eb469ce16b7acc5d0c805b255bb3700d/public/v/0.6.0-queue.a5250737ea54/tky.wasm.zst"
+      "https://tsukuyomi-wasm.totto2727.dev/v/0.6.0-pkg.cd1d648c4f09/tky.wasm.zst"
+      "https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/ea10b22e249ef329f345fa46df56a6bb5c4c9d54/public/v/0.6.0-pkg.cd1d648c4f09/tky.wasm.zst"
     ];
-    hash = "sha256-LtHk7qtSEakYS3W++d8lV+fctkWphwN3f5T27ptxKNk=";
+    hash = "sha256-W+us135QPpINEHe14jis7ARqMvbiQuSyYKNPBUvkdGM=";
   },
-  rawWasmSha256 ? "c38427fc693b4ff58949494d28f91f6295b30ca5dc44f0ff319d8806ef693f13",
+  rawWasmSha256 ? "91e115bdf35c021b1828637d2eead163cb1889e7c1f7705e7da0e9f941ca2259",
 }:
 let
   seedUrls =
