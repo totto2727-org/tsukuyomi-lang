@@ -1,0 +1,334 @@
+-- Drop long zero runs from active core-wasm data segments.
+-- Wasm memory starts zeroed, so an active segment can omit a run of at least
+-- eight 0x00 bytes by splitting. Passive segments stay intact. Anything that
+-- is not a core module, uses a non-i32.const active offset, or carries a
+-- linking custom section is returned unchanged.
+
+type DataSegView =
+  | DataSegKeep Int
+  | DataSegSplit Int Int Int Int Int
+
+pub(all) record WasmSec {
+  id : Int,
+  start : Int,
+  payEnd : Int
+}
+
+fn isCoreWasm : MutableBuffer -> Bool with { Mut }
+fn isCoreWasm buf =
+  @mutableBuffer.len buf >= 8 &&
+    @mutableBuffer.byteAtOr buf 0 (-1) == 0 &&
+    @mutableBuffer.byteAtOr buf 1 (-1) == 97 &&
+    @mutableBuffer.byteAtOr buf 2 (-1) == 115 &&
+    @mutableBuffer.byteAtOr buf 3 (-1) == 109 &&
+    @mutableBuffer.byteAtOr buf 4 (-1) == 1 &&
+    @mutableBuffer.byteAtOr buf 5 (-1) == 0 &&
+    @mutableBuffer.byteAtOr buf 6 (-1) == 0 &&
+    @mutableBuffer.byteAtOr buf 7 (-1) == 0
+
+fn readUleb32 : MutableBuffer -> Int -> Int -> Int -> Int -> (Int, Int, Bool) with { Mut }
+fn readUleb32 buf pos limit shift acc =
+  if shift > 28 || pos < 0 || pos >= limit then (0, pos, false)
+  else
+    let b = @mutableBuffer.byteAtOr buf pos (-1)
+    if b < 0 then (0, pos, false)
+    else
+      let acc2 = acc + (@int.shl (@int.bitAnd b 127) shift)
+      if @int.bitAnd b 128 == 0 then
+        if shift == 28 && b > 15 then (0, pos, false) else (acc2, pos + 1, true)
+      else readUleb32 buf (pos + 1) limit (shift + 7) acc2
+
+fn readSleb32 : MutableBuffer -> Int -> Int -> Int -> Int -> (Int, Int, Bool) with { Mut }
+fn readSleb32 buf pos limit shift acc =
+  if shift > 28 || pos < 0 || pos >= limit then (0, pos, false)
+  else
+    let b = @mutableBuffer.byteAtOr buf pos (-1)
+    if b < 0 then (0, pos, false)
+    else
+      let acc2 = acc + (@int.shl (@int.bitAnd b 127) shift)
+      if @int.bitAnd b 128 == 0 then
+        let signed = if @int.bitAnd b 64 != 0 then acc2 - (@int.shl 1 (shift + 7)) else acc2
+        (signed, pos + 1, true)
+      else readSleb32 buf (pos + 1) limit (shift + 7) acc2
+
+fn pushUleb : MutableBuffer -> Int -> Unit with { Mut }
+fn pushUleb buf v =
+  if v < 0 then @mutableBuffer.pushByte buf 0
+  else if v < 128 then @mutableBuffer.pushByte buf v
+  else
+    let _ = @mutableBuffer.pushByte buf (@int.bitAnd v 127 + 128)
+    pushUleb buf (@int.ushr v 7)
+
+fn pushSlebPos : MutableBuffer -> Int -> Unit with { Mut }
+fn pushSlebPos buf v =
+  if v < 0 then @mutableBuffer.pushByte buf 0
+  else
+    let low7 = @int.bitAnd v 127
+    let rest = @int.ushr v 7
+    if rest == 0 && @int.bitAnd low7 64 == 0 then @mutableBuffer.pushByte buf low7
+    else
+      let _ = @mutableBuffer.pushByte buf (low7 + 128)
+      pushSlebPos buf rest
+
+fn parseSecs : MutableBuffer -> Int -> Int -> MutableArray WasmSec -> Bool with { Mut }
+fn parseSecs buf pos limit out =
+  if pos == limit then true
+  else if pos < 0 || pos > limit then false
+  else
+    let id = @mutableBuffer.byteAtOr buf pos (-1)
+    if id < 0 || id > 12 then false
+    else
+      let (sz, next, ok) = readUleb32 buf (pos + 1) limit 0 0
+      if not ok || sz < 0 || next + sz > limit then false
+      else
+        let _ = @mutableArray.push out (WasmSec { id = id, start = next, payEnd = next + sz })
+        parseSecs buf (next + sz) limit out
+
+fn countSecId : MutableArray WasmSec -> Int -> Int -> Int -> Int -> Int with { Mut }
+fn countSecId secs i n id acc =
+  if i < 0 || i >= n || i >= @mutableArray.len secs then acc
+  else
+    let sec = @mutableArray.at secs i
+    countSecId secs (i + 1) n id (if sec.id == id then acc + 1 else acc)
+
+fn findSec : MutableArray WasmSec -> Int -> Int -> Int -> Option WasmSec with { Mut }
+fn findSec secs i n id =
+  if i < 0 || i >= n || i >= @mutableArray.len secs then None
+  else
+    let sec = @mutableArray.at secs i
+    if sec.id == id then Some sec else findSec secs (i + 1) n id
+
+fn customName : MutableBuffer -> WasmSec -> String with { Mut }
+fn customName buf sec =
+  if sec.id != 0 then ""
+  else
+    let (nlen, p, ok) = readUleb32 buf sec.start sec.payEnd 0 0
+    if not ok || nlen < 0 || p + nlen > sec.payEnd then ""
+    else @mutableBuffer.sliceClamped buf p (p + nlen)
+
+fn hasLinking : MutableBuffer -> MutableArray WasmSec -> Int -> Int -> Bool with { Mut }
+fn hasLinking buf secs i n =
+  if i < 0 || i >= n || i >= @mutableArray.len secs then false
+  else if customName buf (@mutableArray.at secs i) == "linking" then true
+  else hasLinking buf secs (i + 1) n
+
+fn findNonZeroByte : MutableBuffer -> Int -> Int -> Int with { Mut }
+fn findNonZeroByte buf i end =
+  if i >= end then end
+  else if @mutableBuffer.byteAtOr buf i 1 != 0 then i
+  else findNonZeroByte buf (i + 1) end
+
+fn findNonZeroChunk : MutableBuffer -> Int -> Int -> Int -> Int with { Mut }
+fn findNonZeroChunk buf i end left =
+  if i >= end || left <= 0 then i
+  else if i + 8 <= end then
+    if @mutableBuffer.byteAtOr buf i 1 != 0 then i
+    else if @mutableBuffer.byteAtOr buf (i + 1) 1 != 0 then i + 1
+    else if @mutableBuffer.byteAtOr buf (i + 2) 1 != 0 then i + 2
+    else if @mutableBuffer.byteAtOr buf (i + 3) 1 != 0 then i + 3
+    else if @mutableBuffer.byteAtOr buf (i + 4) 1 != 0 then i + 4
+    else if @mutableBuffer.byteAtOr buf (i + 5) 1 != 0 then i + 5
+    else if @mutableBuffer.byteAtOr buf (i + 6) 1 != 0 then i + 6
+    else if @mutableBuffer.byteAtOr buf (i + 7) 1 != 0 then i + 7
+    else findNonZeroChunk buf (i + 8) end (left - 8)
+  else findNonZeroByte buf i end
+
+fn findNonZero : MutableBuffer -> Int -> Int -> Int with { Mut }
+fn findNonZero buf i end =
+  if i >= end then end
+  else
+    let hit = findNonZeroChunk buf i end 2048
+    if hit < end && hit < i + 2048 && @mutableBuffer.byteAtOr buf hit 1 != 0 then hit
+    else findNonZero buf hit end
+
+fn spanHasLongZero : MutableBuffer -> Int -> Int -> Bool with { Mut }
+fn spanHasLongZero buf i end =
+  if i >= end then false
+  else if @mutableBuffer.byteAtOr buf i 0 != 0 then
+    let z = @mutableBuffer.indexOfByte buf 0 (i + 1)
+    let n = if z < 0 || z >= end then end else z
+    spanHasLongZero buf n end
+  else
+    let nz = findNonZero buf i end
+    if nz - i >= 8 then true else spanHasLongZero buf nz end
+
+fn viewSeg : MutableBuffer -> Int -> Int -> Option DataSegView with { Mut }
+fn viewSeg buf pos end =
+  if pos < 0 || pos >= end then None
+  else
+    let (flags, p1, okF) = readUleb32 buf pos end 0 0
+    if not okF then None
+    else if flags == 1 then
+      let (len, p2, okL) = readUleb32 buf p1 end 0 0
+      if not okL || len < 0 || p2 + len > end then None
+      else Some (DataSegKeep (p2 + len))
+    else if flags == 0 || flags == 2 then
+      let (memIdx, pMem, okM) = if flags == 0 then (0, p1, true) else readUleb32 buf p1 end 0 0
+      if not okM || @mutableBuffer.byteAtOr buf pMem (-1) != 65 then None
+      else
+        let (off, pOff, okO) = readSleb32 buf (pMem + 1) end 0 0
+        if not okO || @mutableBuffer.byteAtOr buf pOff (-1) != 11 then None
+        else
+          let (len, pData, okD) = readUleb32 buf (pOff + 1) end 0 0
+          if not okD || len < 0 || off < 0 || off > 2147483647 || pData + len > end then None
+          else Some (DataSegSplit (pData + len) flags memIdx off pData)
+    else None
+
+fn pushActivePrefix : MutableBuffer -> Int -> Int -> Unit with { Mut }
+fn pushActivePrefix out flags memIdx =
+  if flags == 0 then @mutableBuffer.pushByte out 0
+  else
+    let _ = @mutableBuffer.pushByte out 2
+    pushUleb out memIdx
+
+fn emitOneActive : MutableBuffer -> Int -> Int -> Int -> MutableBuffer -> Int -> Int -> Bool with { Mut }
+fn emitOneActive out flags memIdx offset src a b =
+  if offset < 0 || offset > 2147483647 || b < a then false
+  else
+    let _ = pushActivePrefix out flags memIdx
+    let _ = @mutableBuffer.pushByte out 65
+    let _ = pushSlebPos out offset
+    let _ = @mutableBuffer.pushByte out 11
+    let _ = pushUleb out (b - a)
+    let _ = @mutableBuffer.pushStr out (@mutableBuffer.sliceClamped src a b)
+    true
+
+fn pieceEnd : MutableBuffer -> Int -> Int -> Int with { Mut }
+fn pieceEnd buf i end =
+  if i >= end then i
+  else if @mutableBuffer.byteAtOr buf i 0 != 0 then
+    let z = @mutableBuffer.indexOfByte buf 0 (i + 1)
+    let n = if z < 0 || z >= end then end else z
+    pieceEnd buf n end
+  else
+    let nz = findNonZero buf i end
+    if nz - i >= 8 then i else pieceEnd buf nz end
+
+fn emitSplits : MutableBuffer -> MutableBuffer -> Int -> Int -> Int -> Int -> Int -> Int -> Option Int with { Mut }
+fn emitSplits src out flags memIdx baseOff origin i end =
+  if i >= end then Some 0
+  else if @mutableBuffer.byteAtOr src i 0 == 0 then
+    let nz = findNonZero src i end
+    if nz - i >= 8 then emitSplits src out flags memIdx baseOff origin nz end
+    else emitPieceAt src out flags memIdx baseOff origin i end
+  else emitPieceAt src out flags memIdx baseOff origin i end
+
+fn emitPieceAt : MutableBuffer -> MutableBuffer -> Int -> Int -> Int -> Int -> Int -> Int -> Option Int with { Mut }
+fn emitPieceAt src out flags memIdx baseOff origin i end =
+  let stop = pieceEnd src i end
+  if stop <= i then None
+  else
+    let off = baseOff + (i - origin)
+    if not (emitOneActive out flags memIdx off src i stop) then None
+    else
+      match emitSplits src out flags memIdx baseOff origin stop end with
+        | None -> None
+        | Some n -> Some (n + 1)
+
+fn emitSegs : MutableBuffer -> Int -> Int -> Int -> MutableBuffer -> Int -> Bool -> Option (Int, Bool) with { Mut }
+fn emitSegs src pos end remain out emitted changed =
+  if remain == 0 then
+    if pos == end then Some (emitted, changed) else None
+  else
+    match viewSeg src pos end with
+      | None -> None
+      | Some (DataSegKeep next) ->
+        let _ = @mutableBuffer.pushStr out (@mutableBuffer.sliceClamped src pos next)
+        emitSegs src next end (remain - 1) out (emitted + 1) changed
+      | Some (DataSegSplit next flags memIdx off dataPos) ->
+        if not (spanHasLongZero src dataPos next) then
+          let _ = @mutableBuffer.pushStr out (@mutableBuffer.sliceClamped src pos next)
+          emitSegs src next end (remain - 1) out (emitted + 1) changed
+        else
+          let bodyAt = @mutableBuffer.len out
+          match emitSplits src out flags memIdx off dataPos dataPos next with
+            | None -> None
+            | Some nAdd ->
+              let grew = @mutableBuffer.len out > bodyAt || nAdd != 1
+              emitSegs src next end (remain - 1) out (emitted + nAdd) (changed || grew || nAdd != 1)
+
+fn rewriteDataPayload : MutableBuffer -> Int -> Int -> Option (MutableBuffer, Int, Bool) with { Mut }
+fn rewriteDataPayload src start end =
+  let (count, pos, ok) = readUleb32 src start end 0 0
+  if not ok || count < 0 then None
+  else
+    let body = @mutableBuffer.new ()
+    match emitSegs src pos end count body 0 false with
+      | None -> None
+      | Some (emitted, changed) ->
+        let pay = @mutableBuffer.new ()
+        let _ = pushUleb pay emitted
+        let _ = @mutableBuffer.pushStr pay (@mutableBuffer.sliceClamped body 0 (@mutableBuffer.len body))
+        Some (pay, emitted, changed)
+
+fn rewrittenDataCount : MutableBuffer -> MutableArray WasmSec -> Int -> Int -> Int -> Option (Option MutableBuffer) with { Mut }
+fn rewrittenDataCount buf secs i n newCount =
+  if i < 0 || i >= n || i >= @mutableArray.len secs then Some None
+  else
+    let sec = @mutableArray.at secs i
+    if sec.id != 12 then rewrittenDataCount buf secs (i + 1) n newCount
+    else
+      let (oldCount, p, ok) = readUleb32 buf sec.start sec.payEnd 0 0
+      if not ok || p != sec.payEnd || oldCount < 0 then None
+      else
+        let pay = @mutableBuffer.new ()
+        let _ = pushUleb pay newCount
+        Some (Some pay)
+
+fn copySec : MutableBuffer -> WasmSec -> MutableBuffer -> Unit with { Mut }
+fn copySec src sec out =
+  let _ = @mutableBuffer.pushByte out sec.id
+  let _ = pushUleb out (sec.payEnd - sec.start)
+  @mutableBuffer.pushStr out (@mutableBuffer.sliceClamped src sec.start sec.payEnd)
+
+fn writePay : Int -> MutableBuffer -> MutableBuffer -> Unit with { Mut }
+fn writePay id pay out =
+  let _ = @mutableBuffer.pushByte out id
+  let _ = pushUleb out (@mutableBuffer.len pay)
+  @mutableBuffer.pushStr out (@mutableBuffer.sliceClamped pay 0 (@mutableBuffer.len pay))
+
+fn rebuildSecs : MutableBuffer -> MutableArray WasmSec -> Int -> Int -> MutableBuffer -> Option MutableBuffer -> MutableBuffer -> Unit with { Mut }
+fn rebuildSecs src secs i n dataPay dcPay out =
+  if i < 0 || i >= n || i >= @mutableArray.len secs then ()
+  else
+    let sec = @mutableArray.at secs i
+    let _ =
+      if sec.id == 11 then writePay 11 dataPay out
+      else if sec.id == 12 then
+        match dcPay with
+          | Some pay -> writePay 12 pay out
+          | None -> copySec src sec out
+      else copySec src sec out
+    rebuildSecs src secs (i + 1) n dataPay dcPay out
+
+fn rebuildModule : MutableBuffer -> MutableArray WasmSec -> MutableBuffer -> Option MutableBuffer -> MutableBuffer with { Mut }
+fn rebuildModule src secs dataPay dcPay =
+  let out = @mutableBuffer.withCapacity (@mutableBuffer.len src)
+  let _ = @mutableBuffer.pushStr out (@mutableBuffer.sliceClamped src 0 8)
+  let _ = rebuildSecs src secs 0 (@mutableArray.len secs) dataPay dcPay out
+  out
+
+pub fn compactActiveDataZeros : MutableBuffer -> MutableBuffer with { Mut }
+pub fn compactActiveDataZeros buf =
+  if not (isCoreWasm buf) then buf
+  else
+    let secs = @mutableArray.new ()
+    let limit = @mutableBuffer.len buf
+    if not (parseSecs buf 8 limit secs) then buf
+    else if hasLinking buf secs 0 (@mutableArray.len secs) then buf
+    else if countSecId secs 0 (@mutableArray.len secs) 11 0 != 1 then buf
+    else if countSecId secs 0 (@mutableArray.len secs) 12 0 > 1 then buf
+    else
+      match findSec secs 0 (@mutableArray.len secs) 11 with
+        | None -> buf
+        | Some sec ->
+          match rewriteDataPayload buf sec.start sec.payEnd with
+            | None -> buf
+            | Some (pay, newCount, changed) ->
+              if not changed then buf
+              else
+                match rewrittenDataCount buf secs 0 (@mutableArray.len secs) newCount with
+                  | None -> buf
+                  | Some dcPay ->
+                    let out = rebuildModule buf secs pay dcPay
+                    if @mutableBuffer.len out >= limit then buf else out

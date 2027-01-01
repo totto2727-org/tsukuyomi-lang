@@ -219,6 +219,19 @@ let
         -mtriple=wasm32-unknown-unknown \
         -mattr=+tail-call,+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext \
         libtky_rt_wasm32.raw.bc -o libtky_rt_wasm32.bc
+      # ReleaseSmall keeps size-constrained bodies through opt. The hermetic LLVM
+      # has no llvm-dis, so round-trip with opt -S. Drop minsize/optsize and the
+      # single EnableSplitLTOUnit flag, then rebuild the ThinLTO summary so
+      # -O2 callers can inline the runtime.
+      "${hermeticLlvm}/bin/opt" -S -passes=verify libtky_rt_wasm32.bc -o libtky_rt_wasm32.ll
+      sed -E \
+        -e 's/(^|[^[:alnum:]_])minsize([^[:alnum:]_]|$)/\1\2/g' \
+        -e 's/(^|[^[:alnum:]_])optsize([^[:alnum:]_]|$)/\1\2/g' \
+        -e '/!"EnableSplitLTOUnit"/d' \
+        -e '/^!llvm.module.flags = !\{![0-9]+\}$/d' \
+        libtky_rt_wasm32.ll > libtky_rt_wasm32.nostamp.ll
+      "${hermeticLlvm}/bin/llvm-as" libtky_rt_wasm32.nostamp.ll -o libtky_rt_wasm32.plain.bc
+      "${hermeticLlvm}/bin/opt" --thinlto-bc libtky_rt_wasm32.plain.bc -o libtky_rt_wasm32.bc
       runHook postBuild
     '';
     installPhase = ''
