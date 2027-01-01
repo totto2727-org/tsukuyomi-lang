@@ -25,6 +25,7 @@ const ParkKind = enum(u8) {
     requeue = 1,
     join = 2,
     sleep = 3,
+    wait = 4,
 };
 
 pub const WasmFiber = struct {
@@ -32,6 +33,8 @@ pub const WasmFiber = struct {
     shared_env: ?*abi.TkySharedEnv = null,
     next_ready: ?*WasmFiber = null,
     next_sleep: ?*WasmFiber = null,
+    next_wait: ?*WasmFiber = null,
+    wait_head_ptr: ?*?*WasmFiber = null,
     wake_ms: i64 = 0,
     deadline_ns: i64 = 0,
     park_kind: ParkKind = .none,
@@ -39,6 +42,7 @@ pub const WasmFiber = struct {
     finished: bool = false,
     in_ready: bool = false,
     in_sleep: bool = false,
+    in_wait: bool = false,
     cancelled: u32 = 0,
     cancel_mask_depth: u32 = 0,
     status: c_int = abi.TKY_DONE_OK,
@@ -242,6 +246,81 @@ pub fn readyCount() usize {
     return n;
 }
 
+fn waitDetachNoUnref(f: *WasmFiber) void {
+    if (f.wait_head_ptr) |head_ptr| {
+        var prev: ?*WasmFiber = null;
+        var cur = head_ptr.*;
+        while (cur) |node| {
+            if (node == f) {
+                if (prev) |p| {
+                    p.next_wait = node.next_wait;
+                } else {
+                    head_ptr.* = node.next_wait;
+                }
+                break;
+            }
+            prev = node;
+            cur = node.next_wait;
+        }
+    }
+    f.next_wait = null;
+    f.in_wait = false;
+    f.wait_head_ptr = null;
+    if (f.park_kind == .wait) f.park_kind = .none;
+}
+
+pub fn waitUnlink(f: *WasmFiber) void {
+    if (!f.in_wait and f.wait_head_ptr == null) {
+        if (f.park_kind == .wait) f.park_kind = .none;
+        return;
+    }
+    waitDetachNoUnref(f);
+    wasmFiberUnref(f);
+}
+
+pub fn waitPark(f: *WasmFiber, head: *?*WasmFiber) void {
+    if (f.finished or f.in_wait) return;
+    if (f.in_ready) _ = readyRemove(f);
+    if (f.in_sleep) _ = sleepRemove(f);
+    wasmFiberRetain(f);
+    f.in_wait = true;
+    f.park_kind = .wait;
+    f.wait_head_ptr = head;
+    f.next_wait = head.*;
+    head.* = f;
+}
+
+pub fn waitWakeAll(head: *?*WasmFiber) void {
+    var cur = head.*;
+    head.* = null;
+    while (cur) |node| {
+        const next = node.next_wait;
+        node.next_wait = null;
+        node.in_wait = false;
+        node.wait_head_ptr = null;
+        if (node.park_kind == .wait) node.park_kind = .none;
+        if (!node.finished) readyPush(node);
+        wasmFiberUnref(node);
+        cur = next;
+    }
+}
+
+fn cancelWaiters(head: *?*WasmFiber) void {
+    var cur = head.*;
+    head.* = null;
+    while (cur) |node| {
+        const next = node.next_wait;
+        node.next_wait = null;
+        node.in_wait = false;
+        node.wait_head_ptr = null;
+        if (node.park_kind == .wait) node.park_kind = .none;
+        node.cancelled = 1;
+        if (!node.finished) readyPush(node);
+        wasmFiberUnref(node);
+        cur = next;
+    }
+}
+
 pub fn checkParkStall() bool {
     if (g_ready_head != null) return false;
     return !sleepWakeEarliest();
@@ -261,6 +340,7 @@ fn clearSchedulerLists() void {
 
 pub fn wasmFiberUnref(f: *WasmFiber) void {
     if (f.refs <= 1) {
+        waitDetachNoUnref(f);
         setJoinTarget(f, null);
         while (f.top_frame) |top| {
             f.top_frame = top.parent;
@@ -292,6 +372,7 @@ const TkyDeferred = extern struct {
     resolved: bool = false,
     _pad: [7]u8 = @splat(0),
     value: abi.TkyVal = .{},
+    wait_head: ?*WasmFiber = null,
 };
 
 pub const QueueStrategy = enum(u8) {
@@ -319,6 +400,7 @@ const TkyQueue = extern struct {
     buf_cap: usize = 0,
     dropped_count: u64 = 0,
     items: ?[*]abi.TkyVal = null,
+    wait_head: ?*WasmFiber = null,
 };
 
 const QueueOfferResultWasm = struct {
@@ -370,6 +452,7 @@ fn queueTryOfferWasm(q: *TkyQueue, v: abi.TkyVal) QueueOfferResultWasm {
     if (q.closed) return .{ .outcome = QUEUE_OFFER_CLOSED };
     if (!q.bounded or q.len < q.cap) {
         queuePushWasm(q, v);
+        waitWakeAll(&q.wait_head);
         return .{ .outcome = QUEUE_OFFER_ACCEPTED };
     }
     return switch (q.strategy) {
@@ -393,7 +476,14 @@ fn queueTryOfferWasm(q: *TkyQueue, v: abi.TkyVal) QueueOfferResultWasm {
 pub const TkySemaphore = extern struct {
     hdr: abi.TkyObjHeader = .{},
     permits: i64 = 0,
+    wait_head: ?*WasmFiber = null,
 };
+
+fn semaphoreDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
+    const o = obj orelse return;
+    const s: *TkySemaphore = @ptrCast(@alignCast(o));
+    cancelWaiters(&s.wait_head);
+}
 
 pub const TkySchedule = extern struct {
     hdr: abi.TkyObjHeader = .{},
@@ -409,6 +499,7 @@ fn fiberHandleDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     if (h.wasm_fiber) |wf| {
         if (!wf.finished) {
             wf.cancelled = 1;
+            if (wf.in_wait) waitUnlink(wf);
             if (wf.in_sleep) _ = sleepRemove(wf);
             if (wf.in_ready) _ = readyRemove(wf);
             var steps: usize = 0;
@@ -439,12 +530,14 @@ fn fiberHandleDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
 fn deferredDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     const o = obj orelse return;
     const d: *TkyDeferred = @ptrCast(@alignCast(o));
+    cancelWaiters(&d.wait_head);
     if (d.resolved) rc.release(d.value);
 }
 
 fn queueDrop(obj: ?*abi.TkyObjHeader) callconv(.c) void {
     const o = obj orelse return;
     const q: *TkyQueue = @ptrCast(@alignCast(o));
+    cancelWaiters(&q.wait_head);
     if (q.items) |items| {
         for (0..q.len) |i| {
             rc.release(items[(q.head + i) % q.buf_cap]);
@@ -457,12 +550,16 @@ pub fn monotonicNowNs() i64 {
     return @intCast(wasi.nowNs(wasi.CLOCK_MONOTONIC));
 }
 
+fn virtualSkipNs() i64 {
+    return std.math.mul(i64, g_virtual_ms, 1_000_000) catch std.math.maxInt(i64);
+}
+
 pub export fn tky_clock_now_ms() callconv(.c) i64 {
-    return @divTrunc(monotonicNowNs(), 1_000_000);
+    return @divTrunc(monotonicNowNs() +| virtualSkipNs(), 1_000_000);
 }
 
 pub export fn tky_clock_mono_ns() callconv(.c) i64 {
-    return monotonicNowNs();
+    return monotonicNowNs() +| virtualSkipNs();
 }
 
 pub export var g_tky_ffi_monitor: u32 = 0;
@@ -538,11 +635,13 @@ fn joinTargetCreatesCycle(self: *WasmFiber, target: *WasmFiber) bool {
 
 pub fn stepFiber(fib: *WasmFiber) void {
     if (fib.finished) return;
+    if (fib.in_wait and fib.cancelled == 0 and fib.park_kind == .wait) return;
     const prev_id = g_current_fiber_id;
     g_current_fiber_id = fib.id;
     defer g_current_fiber_id = prev_id;
     wasmFiberRetain(fib);
     defer wasmFiberUnref(fib);
+    if (fib.in_wait) waitUnlink(fib);
     if (fib.in_ready) _ = readyRemove(fib);
     if (fib.in_sleep) _ = sleepRemove(fib);
     if (fib.park_kind == .join) {
@@ -551,7 +650,7 @@ pub fn stepFiber(fib: *WasmFiber) void {
                 if (fib.cancelled != 0 and fib.cancel_mask_depth == 0) {
                     setJoinTarget(fib, null);
                     fib.park_kind = .none;
-                } else if (joinTargetCreatesCycle(fib, t) or (g_ready_head == null and g_sleep_head == null and !t.in_ready and !t.in_sleep)) {
+                } else if (joinTargetCreatesCycle(fib, t) or (g_ready_head == null and g_sleep_head == null and !t.in_ready and !t.in_sleep and !t.in_wait)) {
                     setJoinTarget(fib, null);
                     fib.park_kind = .none;
                 } else {
@@ -585,8 +684,12 @@ pub fn stepFiber(fib: *WasmFiber) void {
         if (budget == 0) {
             fib.cancelled |= ctx.cancelled;
             fib.cancel_mask_depth = ctx.cancel_mask_depth;
-            fib.park_kind = .requeue;
-            readyPush(fib);
+            if (fib.park_kind == .sleep) {
+                sleepPush(fib);
+            } else if (fib.park_kind != .wait) {
+                fib.park_kind = .requeue;
+                readyPush(fib);
+            }
             return;
         }
         budget -= 1;
@@ -609,7 +712,7 @@ pub fn stepFiber(fib: *WasmFiber) void {
             fib.cancel_mask_depth = ctx.cancel_mask_depth;
             if (fib.park_kind == .sleep) {
                 sleepPush(fib);
-            } else {
+            } else if (fib.park_kind != .wait) {
                 if (fib.park_kind == .none) fib.park_kind = .requeue;
                 readyPush(fib);
             }
@@ -675,6 +778,40 @@ fn driveFiberToFrame(ctx: *abi.TkyFiberCtx, env: *const abi.TkyEnv, fib: *WasmFi
                 }
                 if (target_wake > g_virtual_ms) g_virtual_ms = target_wake;
                 sleepWakeReady();
+            } else if (fib.park_kind == .wait or fib.in_wait) {
+                var stall_steps: usize = 0;
+                while (fib.in_wait and !fib.finished) {
+                    if (abi.isCancelled(ctx)) {
+                        waitUnlink(fib);
+                        if (ctx.cancel_mask_depth == 0) {
+                            fib.cancelled = 1;
+                            ctx.cancelled = 1;
+                        }
+                        break;
+                    }
+                    if (readyPop()) |next| {
+                        if (next == fib) {
+                            wasmFiberUnref(next);
+                            break;
+                        }
+                        const saved_fib = ctx.fiber;
+                        stepFiber(next);
+                        wasmFiberUnref(next);
+                        ctx.fiber = saved_fib;
+                        stall_steps = 0;
+                    } else if (!sleepWakeEarliest()) {
+                        stall_steps += 1;
+                        if (stall_steps > 4096) {
+                            waitUnlink(fib);
+                            if (ctx.cancel_mask_depth == 0) {
+                                fib.cancelled = 1;
+                                ctx.cancelled = 1;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (fib.in_ready) _ = readyRemove(fib);
             } else if (readyPop()) |other| {
                 const saved_fib = ctx.fiber;
                 stepFiber(other);
@@ -706,7 +843,7 @@ fn driveFiberToFrame(ctx: *abi.TkyFiberCtx, env: *const abi.TkyEnv, fib: *WasmFi
                             const saved_fib = ctx.fiber;
                             stepFiber(jt);
                             ctx.fiber = saved_fib;
-                            if (!jt.finished and !jt.in_ready and !jt.in_sleep) {
+                            if (!jt.finished and !jt.in_ready and !jt.in_sleep and !jt.in_wait) {
                                 join_stalled = true;
                                 break;
                             }
@@ -871,7 +1008,7 @@ pub export fn tky_coro_park_join(
             return abi.TKY_CORO_READY;
         }
         const self: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
-        if (joinTargetCreatesCycle(self, wf) or (!wf.in_ready and !wf.in_sleep and g_ready_head == null and g_sleep_head == null)) {
+        if (joinTargetCreatesCycle(self, wf) or (!wf.in_ready and !wf.in_sleep and !wf.in_wait and g_ready_head == null and g_sleep_head == null)) {
             out_val.value = abi.tkyUnit();
             out_status.* = abi.TKY_DONE_CANCELLED;
             return abi.TKY_CORO_READY;
@@ -910,7 +1047,7 @@ pub export fn tky_coro_park_deferred_await(
         return abi.TKY_CORO_READY;
     }
     const self: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
-    self.park_kind = .requeue;
+    waitPark(self, &d.wait_head);
     return abi.TKY_CORO_SUSPENDED;
 }
 
@@ -941,7 +1078,7 @@ pub export fn tky_coro_park_queue_offer(
         return abi.TKY_CORO_READY;
     }
     const self: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
-    self.park_kind = .requeue;
+    waitPark(self, &q.wait_head);
     return abi.TKY_CORO_SUSPENDED;
 }
 
@@ -972,7 +1109,7 @@ pub export fn tky_coro_park_queue_offer_ex(
         return abi.TKY_CORO_READY;
     }
     const self: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
-    self.park_kind = .requeue;
+    waitPark(self, &q.wait_head);
     return abi.TKY_CORO_SUSPENDED;
 }
 
@@ -1000,7 +1137,7 @@ pub export fn tky_coro_park_queue_take(
         return abi.TKY_CORO_READY;
     }
     const self: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
-    self.park_kind = .requeue;
+    waitPark(self, &q.wait_head);
     return abi.TKY_CORO_SUSPENDED;
 }
 
@@ -1028,7 +1165,7 @@ pub export fn tky_coro_park_queue_take_opt(
         return abi.TKY_CORO_READY;
     }
     const self: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
-    self.park_kind = .requeue;
+    waitPark(self, &q.wait_head);
     return abi.TKY_CORO_SUSPENDED;
 }
 
@@ -1170,7 +1307,7 @@ pub export fn tky_fiber_join(
                 const saved_fib = ctx.fiber;
                 stepFiber(wf);
                 ctx.fiber = saved_fib;
-                if (!wf.finished and !wf.in_ready and !wf.in_sleep) {
+                if (wf.in_wait or (!wf.finished and !wf.in_ready and !wf.in_sleep)) {
                     out.value = abi.tkyUnit();
                     return abi.TKY_DONE_CANCELLED;
                 }
@@ -1392,6 +1529,7 @@ pub export fn tky_deferred_succeed(dv: abi.TkyVal, v: abi.TkyVal) callconv(.c) b
     _ = rc.retain(v);
     d.value = v;
     d.resolved = true;
+    waitWakeAll(&d.wait_head);
     return true;
 }
 
@@ -1470,6 +1608,7 @@ pub export fn tky_queue_take(_: *abi.TkyFiberCtx, qv: abi.TkyVal, out: *abi.TkyO
     items[q.head] = abi.tkyUnit();
     q.head = (q.head + 1) % q.buf_cap;
     q.len -= 1;
+    waitWakeAll(&q.wait_head);
     return abi.TKY_DONE_OK;
 }
 
@@ -1487,6 +1626,7 @@ pub export fn tky_queue_take_opt(_: *abi.TkyFiberCtx, qv: abi.TkyVal, out: *abi.
         q.len -= 1;
         out.value = rc.tky_option_some(item);
         rc.release(item);
+        waitWakeAll(&q.wait_head);
         return abi.TKY_DONE_OK;
     }
     if (q.closed) {
@@ -1508,6 +1648,7 @@ pub export fn tky_queue_poll(qv: abi.TkyVal) callconv(.c) abi.TkyVal {
     q.len -= 1;
     const opt = rc.tky_option_some(item);
     rc.release(item);
+    waitWakeAll(&q.wait_head);
     return opt;
 }
 
@@ -1527,6 +1668,7 @@ pub export fn tky_queue_take_all(qv: abi.TkyVal) callconv(.c) abi.TkyVal {
     arr.len = n;
     q.head = 0;
     q.len = 0;
+    waitWakeAll(&q.wait_head);
     return abi.tkyObj(&arr.hdr);
 }
 
@@ -1543,6 +1685,7 @@ pub export fn tky_queue_clear(qv: abi.TkyVal) callconv(.c) i64 {
     }
     q.head = 0;
     q.len = 0;
+    waitWakeAll(&q.wait_head);
     return @intCast(cleared);
 }
 
@@ -1560,6 +1703,7 @@ pub export fn tky_queue_close(qv: abi.TkyVal) callconv(.c) void {
     q.head = 0;
     q.len = 0;
     q.buf_cap = 0;
+    waitWakeAll(&q.wait_head);
 }
 
 pub export fn tky_queue_is_closed(qv: abi.TkyVal) callconv(.c) bool {
@@ -1594,7 +1738,7 @@ pub export fn tky_queue_size(qv: abi.TkyVal) callconv(.c) i64 {
 }
 
 pub export fn tky_semaphore_make(permits: i64) callconv(.c) abi.TkyVal {
-    const s: *TkySemaphore = @ptrCast(@alignCast(rc.allocObj(@sizeOf(TkySemaphore), abi.TKY_OBJ_SEMAPHORE, 0, null)));
+    const s: *TkySemaphore = @ptrCast(@alignCast(rc.allocObj(@sizeOf(TkySemaphore), abi.TKY_OBJ_SEMAPHORE, 0, semaphoreDrop)));
     s.permits = if (permits < 0) 0 else permits;
     return abi.tkyObj(&s.hdr);
 }
@@ -1620,7 +1764,10 @@ pub export fn tky_semaphore_with_permits(
         s.permits -= permits;
     }
     const st = rc.tky_closure_call(ctx, env, thunk, 1, &unit_arg, out);
-    if (s_opt) |s| s.permits = s.permits +| permits;
+    if (s_opt) |s| {
+        s.permits = s.permits +| permits;
+        waitWakeAll(&s.wait_head);
+    }
     return st;
 }
 
@@ -1708,8 +1855,9 @@ pub export fn tky_runtime_run_coro(entry_create: abi.TkyMainCoroCreateFn) callco
         } else {
             stall += 1;
             if (stall > 4096) break;
+            if (root_fib.in_wait) break;
             stepFiber(&root_fib);
-            if (!root_fib.finished and !root_fib.in_ready and !root_fib.in_sleep) break;
+            if (!root_fib.finished and !root_fib.in_ready and !root_fib.in_sleep and !root_fib.in_wait) break;
         }
     }
     const st = root_fib.status;

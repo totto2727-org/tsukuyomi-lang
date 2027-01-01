@@ -12,6 +12,9 @@ const sleepWakeEarliest = shared_state.sleepWakeEarliest;
 const readyPush = shared_state.readyPush;
 const readyPop = shared_state.readyPop;
 const checkParkStall = shared_state.checkParkStall;
+const waitPark = shared_state.waitPark;
+const waitUnlink = shared_state.waitUnlink;
+const waitWakeAll = shared_state.waitWakeAll;
 const wasmFiberUnref = shared_state.wasmFiberUnref;
 const TkySemaphore = shared_state.TkySemaphore;
 const TkySchedule = shared_state.TkySchedule;
@@ -529,9 +532,9 @@ fn publishAllResults(children: [*]*WasmFiber, n: u32, out_st: *c_int, out_val: *
     lc.wFree(raw);
 }
 
-/// Run every thunk on its own fiber. After each ready-queue pass, wake the
-/// earliest sleeper: deferred awaiters requeue forever and would otherwise
-/// starve a loader parked in `@clock.sleepMs`.
+/// Run every thunk on its own fiber. Virtual time advances only when the
+/// ready queue is empty, so a sleeper is not fired while a sibling can still
+/// run. Deferred, semaphore, and queue waiters park off the ready queue.
 pub fn runCooperativeAll(
     ctx: *abi.TkyFiberCtx,
     env: ?*const abi.TkyEnv,
@@ -579,7 +582,7 @@ pub fn runCooperativeAll(
                 var nudged = false;
                 for (0..n_usize) |i| {
                     const child = children[i];
-                    if (!child.finished and !child.in_ready and !child.in_sleep) {
+                    if (!child.finished and !child.in_ready and !child.in_sleep and !child.in_wait) {
                         stepFiber(child);
                         nudged = true;
                         break;
@@ -600,7 +603,6 @@ pub fn runCooperativeAll(
                 stepFiber(next);
                 wasmFiberUnref(next);
             }
-            if (!allFibersFinished(children, n_usize)) _ = sleepWakeEarliest();
         }
     }
     for (0..n_usize) |i| {
@@ -614,6 +616,10 @@ pub fn runCooperativeAll(
 
 fn drainCancelledLoser(loser: *WasmFiber) void {
     loser.cancelled = 1;
+    if (loser.in_wait) {
+        waitUnlink(loser);
+        readyPush(loser);
+    }
     if (sleepRemove(loser)) {
         loser.park_kind = .none;
         readyPush(loser);
@@ -625,7 +631,7 @@ fn drainCancelledLoser(loser: *WasmFiber) void {
             wasmFiberUnref(next);
         } else if (!sleepWakeEarliest()) {
             stepFiber(loser);
-            if (!loser.finished and !loser.in_ready and !loser.in_sleep) break;
+            if (!loser.finished and !loser.in_ready and !loser.in_sleep and !loser.in_wait) break;
         }
     }
 }
@@ -1168,6 +1174,7 @@ fn semWithPermitsDrop(raw: ?*abi.TkyCoroFrame) callconv(.c) void {
         if (abi.tkyValAsObj(f.sem, abi.TKY_OBJ_SEMAPHORE)) |o| {
             const s: *TkySemaphore = @ptrCast(@alignCast(o));
             s.permits = s.permits +| f.permits;
+            waitWakeAll(&s.wait_head);
         }
         f.held = false;
     }
@@ -1193,7 +1200,7 @@ fn semWithPermitsResume(ctx_o: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, raw: 
                         return abi.TKY_CORO_READY;
                     }
                     const self: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
-                    self.park_kind = .requeue;
+                    waitPark(self, &s.wait_head);
                     return abi.TKY_CORO_SUSPENDED;
                 }
                 s.permits -= f.permits;
@@ -1205,7 +1212,10 @@ fn semWithPermitsResume(ctx_o: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, raw: 
         const p = pushThunkOrFallback(ctx, env, f.thunk, 1, &unit_arg, 1, &f.hdr, &st, &res);
         if (p != abi.TKY_CORO_READY) return p;
         if (f.held) {
-            if (s_opt) |s| s.permits = s.permits +| f.permits;
+            if (s_opt) |s| {
+                s.permits = s.permits +| f.permits;
+                waitWakeAll(&s.wait_head);
+            }
             f.held = false;
         }
         out_st.?.* = st;
@@ -1213,7 +1223,10 @@ fn semWithPermitsResume(ctx_o: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, raw: 
         return abi.TKY_CORO_READY;
     }
     if (f.held) {
-        if (s_opt) |s| s.permits = s.permits +| f.permits;
+        if (s_opt) |s| {
+            s.permits = s.permits +| f.permits;
+            waitWakeAll(&s.wait_head);
+        }
         f.held = false;
     }
     out_st.?.* = r_st;
