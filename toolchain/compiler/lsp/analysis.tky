@@ -24,6 +24,7 @@ pub(all) record WorkspaceCache {
 pub(all) record AnalyzerState {
   initialized : Ref,
   allowedRoots : MutableArray String,
+  readOnlyRoots : MutableArray String,
   overlays : MutableMap String String,
   totalOverlayBytes : Ref,
   caches : MutableMap String WorkspaceCache,
@@ -47,6 +48,7 @@ pub fn newAnalyzer () =
   AnalyzerState {
     initialized = @ref.new 0,
     allowedRoots = @mutableArray.new (),
+    readOnlyRoots = @mutableArray.new (),
     overlays = @mutableMap.new (),
     totalOverlayBytes = @ref.new 0,
     caches = @mutableMap.new (),
@@ -65,6 +67,7 @@ fn validRootDir p =
   @str.startsWith p "/"
     && not (@str.contains p "/../" || @str.contains p "/./" || @str.contains p "//" || @str.contains p "\\")
     && not (@str.endsWith p "/..")
+    && not (@str.endsWith p "/.")
     && validDocumentBytes p 0
     && safeComponents p 0 0
 
@@ -79,11 +82,62 @@ pub fn addAllowedRoot st rawRoot =
     @mutableArray.push st.allowedRoots root
   else ()
 
+pub fn addReadOnlyRoot : AnalyzerState -> String -> Unit with { Fs, Mut }
+pub fn addReadOnlyRoot st rawRoot =
+  let root = normalizeRootDir rawRoot
+  if @str.len root > 0 && root != "/" && validRootDir root && not (hasRootInArray st.readOnlyRoots root 0) then
+    @mutableArray.push st.readOnlyRoots root
+  else ()
+
 fn hasRootInArray : MutableArray String -> String -> Int -> Bool with { Mut }
 fn hasRootInArray roots target i =
   if i < 0 || i >= @mutableArray.len roots then false
   else if @mutableArray.at roots i == target then true
   else hasRootInArray roots target (i + 1)
+
+fn filterOutRootLoop : Array String -> Int -> Int -> String -> MutableArray String -> Unit with { Mut }
+fn filterOutRootLoop roots i n target out =
+  if i < 0 || i >= n || i >= @array.len roots then ()
+  else
+    let r = @array.at roots i
+    let _ = if r != target then @mutableArray.push out r else ()
+    filterOutRootLoop roots (i + 1) n target out
+
+fn cleanupRemovedOverlaysLoop : AnalyzerState -> Array String -> Int -> Int -> String -> Unit with { Mut }
+fn cleanupRemovedOverlaysLoop st keys i n root =
+  if i < 0 || i >= n || i >= @array.len keys then ()
+  else
+    let k = @array.at keys i
+    let _ =
+      if isUnderRoot k root && not (isUnderAnyAllowedRoot st.allowedRoots k 0) then
+        removeOverlay st k
+      else ()
+    cleanupRemovedOverlaysLoop st keys (i + 1) n root
+
+fn cleanupRemovedCachesLoop : AnalyzerState -> Array String -> Int -> Int -> String -> Unit with { Mut }
+fn cleanupRemovedCachesLoop st keys i n root =
+  if i < 0 || i >= n || i >= @array.len keys then ()
+  else
+    let k = @array.at keys i
+    let _ =
+      if isUnderRoot k root && not (isUnderAnyAllowedRoot st.allowedRoots k 0) && not (isUnderAnyAllowedRoot st.readOnlyRoots k 0) then
+        let _ = @mutableMap.remove st.caches k
+        @mutableMap.remove st.publishedFiles k
+      else ()
+    cleanupRemovedCachesLoop st keys (i + 1) n root
+
+pub fn removeAllowedRoot : AnalyzerState -> String -> Unit with { Mut }
+pub fn removeAllowedRoot st rawRoot =
+  let root = normalizeRootDir rawRoot
+  if @str.len root == 0 then ()
+  else
+    let existing = @mutableArray.toArray st.allowedRoots
+    let _ = @mutableArray.clear st.allowedRoots
+    let _ = filterOutRootLoop existing 0 (@array.len existing) root st.allowedRoots
+    let overlayKeys = @array.sort (@mutableMap.keys st.overlays)
+    let _ = cleanupRemovedOverlaysLoop st overlayKeys 0 (@array.len overlayKeys) root
+    let cacheKeys = @array.sort (@mutableMap.keys st.caches)
+    cleanupRemovedCachesLoop st cacheKeys 0 (@array.len cacheKeys) root
 
 fn rootUriToDir : String -> String with { Mut }
 fn rootUriToDir uri =
@@ -92,7 +146,7 @@ fn rootUriToDir uri =
     let stripped = @str.sliceClamped uri 7 (@str.len uri)
     normalizeRootDir (percentDecodeLoop stripped 0 (@str.len stripped) (@mutableBuffer.new ()))
 
-pub fn registerWorkspaceRoots : AnalyzerState -> @json.Json -> Unit with { Fs, Mut }
+pub fn registerWorkspaceRoots : AnalyzerState -> @json.Json -> Unit with { Fs, Env, Mut }
 pub fn registerWorkspaceRoots st params =
   let _ =
     if @json.objHas params "rootUri" then
@@ -103,7 +157,9 @@ pub fn registerWorkspaceRoots st params =
       addAllowedRoot st (@json.objGetStr params "rootPath" "")
     else ()
   let folders = @json.objGetArr params "workspaceFolders"
-  registerFoldersLoop st folders 0 (@array.len folders)
+  let _ = registerFoldersLoop st folders 0 (@array.len folders)
+  let stdDir = @str.trim (@env.getOr "TKY_STD_DIR" "")
+  if @str.len stdDir > 0 then addReadOnlyRoot st stdDir else ()
 
 fn registerFoldersLoop : AnalyzerState -> Array @json.Json -> Int -> Int -> Unit with { Fs, Mut }
 fn registerFoldersLoop st folders i n =
@@ -112,6 +168,22 @@ fn registerFoldersLoop st folders i n =
     let f = @array.at folders i
     let _ = addAllowedRoot st (rootUriToDir (@json.objGetStr f "uri" ""))
     registerFoldersLoop st folders (i + 1) n
+
+fn removeFoldersLoop : AnalyzerState -> Array @json.Json -> Int -> Int -> Unit with { Mut }
+fn removeFoldersLoop st folders i n =
+  if i < 0 || i >= n || i >= @array.len folders then ()
+  else
+    let f = @array.at folders i
+    let _ = removeAllowedRoot st (rootUriToDir (@json.objGetStr f "uri" ""))
+    removeFoldersLoop st folders (i + 1) n
+
+pub fn applyWorkspaceFolderChanges : AnalyzerState -> @json.Json -> Unit with { Fs, Mut }
+pub fn applyWorkspaceFolderChanges st params =
+  let event = @json.objGet params "event"
+  let removed = @json.objGetArr event "removed"
+  let _ = removeFoldersLoop st removed 0 (@array.len removed)
+  let added = @json.objGetArr event "added"
+  registerFoldersLoop st added 0 (@array.len added)
 
 fn isUnderRoot : String -> String -> Bool
 fn isUnderRoot path root =
@@ -131,9 +203,26 @@ pub fn isAllowedDocumentPath st path =
     && safeComponents path 0 0
     && isUnderAnyAllowedRoot st.allowedRoots path 0
 
+fn isReadOnlyStdPath : AnalyzerState -> String -> Bool with { Fs, Mut }
+fn isReadOnlyStdPath st path =
+  validWorkspaceFilePath path
+    && isTkySourcePath path
+    && not (hasBuildSegment path)
+    && safeComponents path 0 0
+    && isUnderAnyAllowedRoot st.readOnlyRoots path 0
+
+pub fn isAllowedReadPath : AnalyzerState -> String -> Bool with { Fs, Mut }
+pub fn isAllowedReadPath st path =
+  let inMutable = isUnderAnyAllowedRoot st.allowedRoots path 0
+  let inReadOnly = isTkySourcePath path && isUnderAnyAllowedRoot st.readOnlyRoots path 0
+  validDocumentPath path
+    && not (hasBuildSegment path)
+    && safeComponents path 0 0
+    && (inMutable || inReadOnly)
+
 pub fn setOverlay : AnalyzerState -> String -> String -> Bool with { Mut }
 pub fn setOverlay st path text =
-  if not (validDocumentPath path) || hasBuildSegment path then false
+  if not (validWorkspaceFilePath path) || not (isTkySourcePath path) || hasBuildSegment path then false
   else
     let hasPrev = @mutableMap.has st.overlays path
     let prevLen = if hasPrev then @str.len (@mutableMap.getOr st.overlays path "") else 0
@@ -241,10 +330,19 @@ pub fn findWorkspaceRoot filePath =
   let start = if @fs.isDir filePath then filePath else parentPath filePath
   findRootLoop start 0
 
+fn getOverlayText : AnalyzerState -> String -> String with { Mut }
+fn getOverlayText st path =
+  if @mutableMap.has st.overlays path then
+    @mutableMap.getOr st.overlays path ""
+  else
+    ""
+
 fn getDocText : AnalyzerState -> String -> String ! [IoError] with { Fs, Mut }
 fn getDocText st path =
   if @mutableMap.has st.overlays path then
     @mutableMap.getOr st.overlays path ""
+  else if isReadOnlyStdPath st path && pathKind path == 1 then
+    @fs.readFile path |> catch | IoError { message = _ } -> ""
   else
     ""
 
@@ -299,7 +397,7 @@ fn applyOverlaysLoop overlays ks i n realRoot shadowRoot =
       if @str.startsWith p prefix then
         let rel = @str.sliceClamped p (@str.len prefix) (@str.len p)
         let dst = lspJoinPathIo shadowRoot rel
-        if not (validDocumentPath p) || hasBuildSegment p || not (safeComponents p 0 0) || not (safeComponents dst 0 0) then
+        if not (validWorkspaceFilePath p) || not (isTkySourcePath p) || hasBuildSegment p || not (safeComponents p 0 0) || not (safeComponents dst 0 0) then
           raise (IoError { message = "refusing unsafe overlay path: " ++ p })
         else (
           let dstParent = parentPath dst
@@ -923,17 +1021,63 @@ fn formatLayerHover linfo =
   let eff = @types.EffectRow { errors = linfo.errors, caps = linfo.reqCaps, hasLinear = false }
   wrapCodeFence (formatVis linfo.vis ++ " " ++ kindPrefix ++ " " ++ linfo.name ++ " : " ++ capDisplayName linfo.provides ++ formatEffectRow eff)
 
+fn findCacheContainingFileLoop : MutableMap String WorkspaceCache -> Array String -> Int -> Int -> String -> WorkspaceCache with { Mut }
+fn findCacheContainingFileLoop caches keys i n filePath =
+  if i < 0 || i >= n || i >= @array.len keys then dummyCache ()
+  else
+    let k = @array.at keys i
+    let c = @mutableMap.getOr caches k (dummyCache ())
+    if c.valid && @mutableMap.has c.fileToPkg filePath then c
+    else findCacheContainingFileLoop caches keys (i + 1) n filePath
+
+fn analyzeReadOnlyStdPkg : AnalyzerState -> String -> WorkspaceCache with { Fs, Env, Mut, Async }
+fn analyzeReadOnlyStdPkg st pkgDir =
+  (
+    let stdModRoot = findWorkspaceRoot pkgDir
+    if @str.len stdModRoot == 0 || not (validRootDir stdModRoot) then
+      dummyCache ()
+    else
+      let graph = @pkg.discoverWorkspace pkgDir
+      let fileToPkg = @mutableMap.new ()
+      let allFilesVec = @mutableArray.new ()
+      let _ = indexPkgFiles graph.packages 0 (@array.len graph.packages) "" pkgDir fileToPkg allFilesVec
+      let feRes = @types.checkWorkspaceWithDiagnostics graph @types.ModeNormal
+      let _ = evictCachesIfFull st pkgDir
+      let cache = WorkspaceCache {
+        valid = true,
+        realRoot = pkgDir,
+        shadowRoot = "",
+        checked = feRes.inc.ws,
+        fileToPkg = fileToPkg
+      }
+      let _ = @mutableMap.set st.caches pkgDir cache
+      cache
+  ) |> catch | IoError { message = _ } -> dummyCache ()
+
 fn ensureCache : AnalyzerState -> String -> WorkspaceCache with { Fs, Env, Mut, Async }
 fn ensureCache st filePath =
-  let root = if @mutableMap.has st.overlays filePath && safeComponents filePath 0 0 then findWorkspaceRoot filePath else ""
-  if @str.len root == 0 then dummyCache ()
+  if @mutableMap.has st.overlays filePath && isTkySourcePath filePath && safeComponents filePath 0 0 then
+    let root = findWorkspaceRoot filePath
+    if @str.len root == 0 then dummyCache ()
+    else
+      let _ =
+        if not (@mutableMap.has st.caches root) then (
+          let _ = analyzeForFile st filePath
+          ()
+        ) else ()
+      @mutableMap.getOr st.caches root (dummyCache ())
+  else if isReadOnlyStdPath st filePath then
+    let existing = findCacheContainingFileLoop st.caches (@array.sort (@mutableMap.keys st.caches)) 0 (@array.len (@mutableMap.keys st.caches)) filePath
+    if existing.valid then existing
+    else
+      let pkgDir = parentPath filePath
+      if @mutableMap.has st.caches pkgDir then
+        @mutableMap.getOr st.caches pkgDir (dummyCache ())
+      else if @str.len pkgDir > 0 && isUnderAnyAllowedRoot st.readOnlyRoots pkgDir 0 && validRootDir pkgDir && @fs.exists (lspJoinPath pkgDir "tky.pkg") then
+        analyzeReadOnlyStdPkg st pkgDir
+      else dummyCache ()
   else
-    let _ =
-      if not (@mutableMap.has st.caches root) then (
-        let _ = analyzeForFile st filePath
-        ()
-      ) else ()
-    @mutableMap.getOr st.caches root (dummyCache ())
+    dummyCache ()
 
 fn resolveTargetPkg : WorkspaceCache -> String -> SymRef -> (Bool, @types.CheckedPkg) with { Mut }
 fn resolveTargetPkg cache filePath sym =
@@ -1045,102 +1189,104 @@ fn predicateSymbol pkg filePath text line col member =
 
 pub fn hoverAt : AnalyzerState -> String -> Int -> Int -> (Bool, String) ! [IoError] with { Fs, Env, Mut, Async }
 pub fn hoverAt st filePath line0 col0 =
-  let cache = ensureCache st filePath
-  let text = getDocText st filePath
-  let (hasSym, sym) = extractSymbolAt text line0 col0
-  if not hasSym then (false, "")
+  if not (isTkySourcePath filePath) then (false, "")
   else
-    let (okPkg, pkg) = resolveTargetPkg cache filePath sym
-    if not okPkg then (false, "")
-    else if sym.name == "self" && sym.alias == "" then
-      let (desc, _) = predicateSymbol pkg filePath text (line0 + 1) (col0 + 1) sym.member
-      if desc == "" then (false, "") else (true, wrapCodeFence desc)
-    else if @map.has pkg.fns sym.name then (
-      let dummyF = @types.FnInfo {
-        name = "", vis = @syntax.VisPrivate, params = [], paramTys = [], retTy = @types.TUnit,
-        effects = @types.pureRow (), hasExplicitSig = false, reqExprs = [], ensExprs = [],
-        body = @syntax.EUnit (dummySpan ()), span = dummySpan (),
-        traitBounds = [], polyLitObls = [], isMonoTemplate = false
-      }
-      let finfo = @map.getOr pkg.fns sym.name dummyF
-      let baseHover = formatFnHover cache.checked finfo
-      if @map.has pkg.uiViews sym.name then
+    let cache = ensureCache st filePath
+    let text = getDocText st filePath
+    let (hasSym, sym) = extractSymbolAt text line0 col0
+    if not hasSym then (false, "")
+    else
+      let (okPkg, pkg) = resolveTargetPkg cache filePath sym
+      if not okPkg then (false, "")
+      else if sym.name == "self" && sym.alias == "" then
+        let (desc, _) = predicateSymbol pkg filePath text (line0 + 1) (col0 + 1) sym.member
+        if desc == "" then (false, "") else (true, wrapCodeFence desc)
+      else if @map.has pkg.fns sym.name then (
+        let dummyF = @types.FnInfo {
+          name = "", vis = @syntax.VisPrivate, params = [], paramTys = [], retTy = @types.TUnit,
+          effects = @types.pureRow (), hasExplicitSig = false, reqExprs = [], ensExprs = [],
+          body = @syntax.EUnit (dummySpan ()), span = dummySpan (),
+          traitBounds = [], polyLitObls = [], isMonoTemplate = false
+        }
+        let finfo = @map.getOr pkg.fns sym.name dummyF
+        let baseHover = formatFnHover cache.checked finfo
+        if @map.has pkg.uiViews sym.name then
+          let uv = @map.getOr pkg.uiViews sym.name (dummyUiViewInfo ())
+          (true, baseHover ++ "\n\n" ++ @ui_plan.formatPlanSummary uv.plan)
+        else
+          (true, baseHover)
+      ) else if @map.has pkg.foreignFns sym.name then (
+        let dummyFf = @types.ForeignFnInfo {
+          id = dummyDef (), name = "", vis = @syntax.VisPrivate, abi = @syntax.AbiC, isPure = false,
+          isAsync = false, modulePath = "", symbol = "", paramTys = [], retTy = @types.TUnit,
+          effects = @types.pureRow (), span = dummySpan ()
+        }
+        let ff = @map.getOr pkg.foreignFns sym.name dummyFf
+        (true, formatForeignHover ff)
+      ) else if @map.has pkg.uiViews sym.name then (
         let uv = @map.getOr pkg.uiViews sym.name (dummyUiViewInfo ())
-        (true, baseHover ++ "\n\n" ++ @ui_plan.formatPlanSummary uv.plan)
-      else
-        (true, baseHover)
-    ) else if @map.has pkg.foreignFns sym.name then (
-      let dummyFf = @types.ForeignFnInfo {
-        id = dummyDef (), name = "", vis = @syntax.VisPrivate, abi = @syntax.AbiC, isPure = false,
-        isAsync = false, modulePath = "", symbol = "", paramTys = [], retTy = @types.TUnit,
-        effects = @types.pureRow (), span = dummySpan ()
-      }
-      let ff = @map.getOr pkg.foreignFns sym.name dummyFf
-      (true, formatForeignHover ff)
-    ) else if @map.has pkg.uiViews sym.name then (
-      let uv = @map.getOr pkg.uiViews sym.name (dummyUiViewInfo ())
-      (true, formatUiViewHover uv)
-    ) else if @str.len sym.alias == 0 && @types.builtinErrTag sym.name > 0 then (
-      let tag = @types.builtinErrTag sym.name
-      (true, "```tsukuyomi\npub(all) error " ++ sym.name ++ " { message : String } -- builtin tag " ++ @int.toString tag ++ "\n```")
-    ) else if @map.has pkg.layers sym.name then (
-      let dummyL = @types.LayerInfo {
-        id = dummyDef (), name = "", vis = @syntax.VisPrivate, provides = @types.CapBuiltin "",
-        capSlot = 0, errors = @map.empty (), reqCaps = @map.empty (), kind = @syntax.LayerPure [],
-        opNames = [], span = dummySpan ()
-      }
-      let linfo = @map.getOr pkg.layers sym.name dummyL
-      (true, formatLayerHover linfo)
-    ) else if @map.has pkg.refinements sym.name then (
-      let dummyR = @types.RefinementInfo {
-        id = dummyDef (), vis = @syntax.VisPrivate, baseTy = @types.TInt,
-        predicate = @syntax.EBool true (dummySpan ()), derivesSchema = false, isFiberLocal = false, span = dummySpan ()
-      }
-      let refi = @map.getOr pkg.refinements sym.name dummyR
-      let deriv = if refi.derivesSchema then " deriving (Schema)" else ""
-      (true, wrapCodeFence (formatVis refi.vis ++ " type " ++ refi.id.name ++ " = " ++ formatTyPretty refi.baseTy ++ " where " ++ formatExprBrief refi.predicate ++ deriv))
-    ) else if @map.has pkg.records sym.name then (
-      let dummyRec = @types.RecordInfo {
-        id = dummyDef (), name = "", vis = @syntax.VisPrivate, typeParams = [],
-        fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), whereClause = None, derivesSchema = false, schemaOpts = @types.emptySchemaDeriveOpts (), isFiberLocal = false, span = dummySpan ()
-      }
-      let rec = @map.getOr pkg.records sym.name dummyRec
-      let deriv = if rec.derivesSchema then " deriving (Schema)" else ""
-      let note =
-        match rec.vis with
-          | @syntax.VisPub -> "\n\n*(opaque `pub` record)*"
-          | _ -> ""
-      let title = @array.fold (\s param -> s ++ " " ++ param) rec.name rec.typeParams
-      let (pred, decoder) =
-        match rec.whereClause with
-          | Some w ->
-            if note != "" && sym.alias != "" then ("", "")
-            else (" where " ++ formatExprBrief w.predicate, "\n" ++ rec.name ++ ".decode : " ++ formatTyPretty (@types.recordInputTy rec) ++ " -> " ++ title ++ " ! [RefinementError] with {}")
-          | None -> ("", "")
-      (true, wrapCodeFence (formatVis rec.vis ++ " record " ++ title ++ pred ++ deriv ++ decoder) ++ note)
-    ) else if @map.has pkg.adts sym.name then (
-      let dummyA = @types.AdtInfo {
-        id = dummyDef (), vis = @syntax.VisPrivate, typeParams = [], variants = [], derivesSchema = false, schemaOpts = @types.emptySchemaDeriveOpts (), isFiberLocal = false, span = dummySpan ()
-      }
-      let adt = @map.getOr pkg.adts sym.name dummyA
-      let deriv = if adt.derivesSchema then " deriving (Schema)" else ""
-      (true, "```tsukuyomi\n" ++ formatVis adt.vis ++ " type " ++ adt.id.name ++ deriv ++ "\n```")
-    ) else if @map.has pkg.errors sym.name then (
-      let dummyE = @types.ErrorInfo {
-        id = dummyDef (), name = "", vis = @syntax.VisPrivate, tag = 0,
-        fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), span = dummySpan ()
-      }
-      let err = @map.getOr pkg.errors sym.name dummyE
-      (true, "```tsukuyomi\n" ++ formatVis err.vis ++ " error " ++ err.name ++ "\n```")
-    ) else if @map.has pkg.caps sym.name then (
-      let dummyC = @types.CapInfo {
-        id = dummyDef (), name = "", vis = @syntax.VisPrivate,
-        capSlot = 0, opNames = [], opTys = [], opIndex = @map.empty (), span = dummySpan ()
-      }
-      let cap = @map.getOr pkg.caps sym.name dummyC
-      (true, "```tsukuyomi\n" ++ formatVis cap.vis ++ " capability " ++ cap.name ++ "\n```")
-    ) else
-      (false, "")
+        (true, formatUiViewHover uv)
+      ) else if @str.len sym.alias == 0 && @types.builtinErrTag sym.name > 0 then (
+        let tag = @types.builtinErrTag sym.name
+        (true, "```tsukuyomi\npub(all) error " ++ sym.name ++ " { message : String } -- builtin tag " ++ @int.toString tag ++ "\n```")
+      ) else if @map.has pkg.layers sym.name then (
+        let dummyL = @types.LayerInfo {
+          id = dummyDef (), name = "", vis = @syntax.VisPrivate, provides = @types.CapBuiltin "",
+          capSlot = 0, errors = @map.empty (), reqCaps = @map.empty (), kind = @syntax.LayerPure [],
+          opNames = [], span = dummySpan ()
+        }
+        let linfo = @map.getOr pkg.layers sym.name dummyL
+        (true, formatLayerHover linfo)
+      ) else if @map.has pkg.refinements sym.name then (
+        let dummyR = @types.RefinementInfo {
+          id = dummyDef (), vis = @syntax.VisPrivate, baseTy = @types.TInt,
+          predicate = @syntax.EBool true (dummySpan ()), derivesSchema = false, isFiberLocal = false, span = dummySpan ()
+        }
+        let refi = @map.getOr pkg.refinements sym.name dummyR
+        let deriv = if refi.derivesSchema then " deriving (Schema)" else ""
+        (true, wrapCodeFence (formatVis refi.vis ++ " type " ++ refi.id.name ++ " = " ++ formatTyPretty refi.baseTy ++ " where " ++ formatExprBrief refi.predicate ++ deriv))
+      ) else if @map.has pkg.records sym.name then (
+        let dummyRec = @types.RecordInfo {
+          id = dummyDef (), name = "", vis = @syntax.VisPrivate, typeParams = [],
+          fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), whereClause = None, derivesSchema = false, schemaOpts = @types.emptySchemaDeriveOpts (), isFiberLocal = false, span = dummySpan ()
+        }
+        let rec = @map.getOr pkg.records sym.name dummyRec
+        let deriv = if rec.derivesSchema then " deriving (Schema)" else ""
+        let note =
+          match rec.vis with
+            | @syntax.VisPub -> "\n\n*(opaque `pub` record)*"
+            | _ -> ""
+        let title = @array.fold (\s param -> s ++ " " ++ param) rec.name rec.typeParams
+        let (pred, decoder) =
+          match rec.whereClause with
+            | Some w ->
+              if note != "" && sym.alias != "" then ("", "")
+              else (" where " ++ formatExprBrief w.predicate, "\n" ++ rec.name ++ ".decode : " ++ formatTyPretty (@types.recordInputTy rec) ++ " -> " ++ title ++ " ! [RefinementError] with {}")
+            | None -> ("", "")
+        (true, wrapCodeFence (formatVis rec.vis ++ " record " ++ title ++ pred ++ deriv ++ decoder) ++ note)
+      ) else if @map.has pkg.adts sym.name then (
+        let dummyA = @types.AdtInfo {
+          id = dummyDef (), vis = @syntax.VisPrivate, typeParams = [], variants = [], derivesSchema = false, schemaOpts = @types.emptySchemaDeriveOpts (), isFiberLocal = false, span = dummySpan ()
+        }
+        let adt = @map.getOr pkg.adts sym.name dummyA
+        let deriv = if adt.derivesSchema then " deriving (Schema)" else ""
+        (true, "```tsukuyomi\n" ++ formatVis adt.vis ++ " type " ++ adt.id.name ++ deriv ++ "\n```")
+      ) else if @map.has pkg.errors sym.name then (
+        let dummyE = @types.ErrorInfo {
+          id = dummyDef (), name = "", vis = @syntax.VisPrivate, tag = 0,
+          fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), span = dummySpan ()
+        }
+        let err = @map.getOr pkg.errors sym.name dummyE
+        (true, "```tsukuyomi\n" ++ formatVis err.vis ++ " error " ++ err.name ++ "\n```")
+      ) else if @map.has pkg.caps sym.name then (
+        let dummyC = @types.CapInfo {
+          id = dummyDef (), name = "", vis = @syntax.VisPrivate,
+          capSlot = 0, opNames = [], opTys = [], opIndex = @map.empty (), span = dummySpan ()
+        }
+        let cap = @map.getOr pkg.caps sym.name dummyC
+        (true, "```tsukuyomi\n" ++ formatVis cap.vis ++ " capability " ++ cap.name ++ "\n```")
+      ) else
+        (false, "")
 
 fn spanToDefLoc : @syntax.Span -> WorkspaceCache -> DefLoc
 fn spanToDefLoc sp cache =
@@ -1155,77 +1301,81 @@ fn spanToDefLoc sp cache =
 pub fn definitionAt : AnalyzerState -> String -> Int -> Int -> DefLoc ! [IoError] with { Fs, Env, Mut, Async }
 pub fn definitionAt st filePath line0 col0 =
   let noDef = DefLoc { found = false, file = "", line = 0, col = 0 }
-  let cache = ensureCache st filePath
-  let text = getDocText st filePath
-  let (hasSym, sym) = extractSymbolAt text line0 col0
-  if not hasSym then noDef
+  if not (isTkySourcePath filePath) then noDef
   else
-    let (okPkg, pkg) = resolveTargetPkg cache filePath sym
-    if not okPkg then noDef
-    else if sym.name == "self" && sym.alias == "" then
-      let (desc, sp) = predicateSymbol pkg filePath text (line0 + 1) (col0 + 1) sym.member
-      if desc == "" then noDef else spanToDefLoc sp cache
-    else if @map.has pkg.fns sym.name then (
-      let dummyF = @types.FnInfo {
-        name = "", vis = @syntax.VisPrivate, params = [], paramTys = [], retTy = @types.TUnit,
-        effects = @types.pureRow (), hasExplicitSig = false, reqExprs = [], ensExprs = [],
-        body = @syntax.EUnit (dummySpan ()), span = dummySpan (),
-        traitBounds = [], polyLitObls = [], isMonoTemplate = false
-      }
-      spanToDefLoc (@map.getOr pkg.fns sym.name dummyF).span cache
-    ) else if @map.has pkg.foreignFns sym.name then (
-      let dummyFf = @types.ForeignFnInfo {
-        id = dummyDef (), name = "", vis = @syntax.VisPrivate, abi = @syntax.AbiC, isPure = false,
-        isAsync = false, modulePath = "", symbol = "", paramTys = [], retTy = @types.TUnit,
-        effects = @types.pureRow (), span = dummySpan ()
-      }
-      spanToDefLoc (@map.getOr pkg.foreignFns sym.name dummyFf).span cache
-    ) else if @map.has pkg.uiViews sym.name then (
-      spanToDefLoc (@map.getOr pkg.uiViews sym.name (dummyUiViewInfo ())).span cache
-    ) else if @map.has pkg.layers sym.name then (
-      let dummyL = @types.LayerInfo {
-        id = dummyDef (), name = "", vis = @syntax.VisPrivate, provides = @types.CapBuiltin "",
-        capSlot = 0, errors = @map.empty (), reqCaps = @map.empty (), kind = @syntax.LayerPure [],
-        opNames = [], span = dummySpan ()
-      }
-      spanToDefLoc (@map.getOr pkg.layers sym.name dummyL).span cache
-    ) else if @map.has pkg.refinements sym.name then (
-      let dummyR = @types.RefinementInfo {
-        id = dummyDef (), vis = @syntax.VisPrivate, baseTy = @types.TInt,
-        predicate = @syntax.EBool true (dummySpan ()), derivesSchema = false, isFiberLocal = false, span = dummySpan ()
-      }
-      spanToDefLoc (@map.getOr pkg.refinements sym.name dummyR).span cache
-    ) else if @map.has pkg.records sym.name then (
-      let dummyRec = @types.RecordInfo {
-        id = dummyDef (), name = "", vis = @syntax.VisPrivate, typeParams = [],
-        fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), whereClause = None, derivesSchema = false, schemaOpts = @types.emptySchemaDeriveOpts (), isFiberLocal = false, span = dummySpan ()
-      }
-      spanToDefLoc (@map.getOr pkg.records sym.name dummyRec).span cache
-    ) else if @map.has pkg.adts sym.name then (
-      let dummyA = @types.AdtInfo {
-        id = dummyDef (), vis = @syntax.VisPrivate, typeParams = [], variants = [], derivesSchema = false, schemaOpts = @types.emptySchemaDeriveOpts (), isFiberLocal = false, span = dummySpan ()
-      }
-      spanToDefLoc (@map.getOr pkg.adts sym.name dummyA).span cache
-    ) else if @map.has pkg.errors sym.name then (
-      let dummyE = @types.ErrorInfo {
-        id = dummyDef (), name = "", vis = @syntax.VisPrivate, tag = 0,
-        fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), span = dummySpan ()
-      }
-      spanToDefLoc (@map.getOr pkg.errors sym.name dummyE).span cache
-    ) else if @map.has pkg.caps sym.name then (
-      let dummyC = @types.CapInfo {
-        id = dummyDef (), name = "", vis = @syntax.VisPrivate,
-        capSlot = 0, opNames = [], opTys = [], opIndex = @map.empty (), span = dummySpan ()
-      }
-      spanToDefLoc (@map.getOr pkg.caps sym.name dummyC).span cache
-    ) else
-      noDef
+    let cache = ensureCache st filePath
+    let text = getDocText st filePath
+    let (hasSym, sym) = extractSymbolAt text line0 col0
+    if not hasSym then noDef
+    else
+      let (okPkg, pkg) = resolveTargetPkg cache filePath sym
+      if not okPkg then noDef
+      else if sym.name == "self" && sym.alias == "" then
+        let (desc, sp) = predicateSymbol pkg filePath text (line0 + 1) (col0 + 1) sym.member
+        if desc == "" then noDef else spanToDefLoc sp cache
+      else if @map.has pkg.fns sym.name then (
+        let dummyF = @types.FnInfo {
+          name = "", vis = @syntax.VisPrivate, params = [], paramTys = [], retTy = @types.TUnit,
+          effects = @types.pureRow (), hasExplicitSig = false, reqExprs = [], ensExprs = [],
+          body = @syntax.EUnit (dummySpan ()), span = dummySpan (),
+          traitBounds = [], polyLitObls = [], isMonoTemplate = false
+        }
+        spanToDefLoc (@map.getOr pkg.fns sym.name dummyF).span cache
+      ) else if @map.has pkg.foreignFns sym.name then (
+        let dummyFf = @types.ForeignFnInfo {
+          id = dummyDef (), name = "", vis = @syntax.VisPrivate, abi = @syntax.AbiC, isPure = false,
+          isAsync = false, modulePath = "", symbol = "", paramTys = [], retTy = @types.TUnit,
+          effects = @types.pureRow (), span = dummySpan ()
+        }
+        spanToDefLoc (@map.getOr pkg.foreignFns sym.name dummyFf).span cache
+      ) else if @map.has pkg.uiViews sym.name then (
+        spanToDefLoc (@map.getOr pkg.uiViews sym.name (dummyUiViewInfo ())).span cache
+      ) else if @map.has pkg.layers sym.name then (
+        let dummyL = @types.LayerInfo {
+          id = dummyDef (), name = "", vis = @syntax.VisPrivate, provides = @types.CapBuiltin "",
+          capSlot = 0, errors = @map.empty (), reqCaps = @map.empty (), kind = @syntax.LayerPure [],
+          opNames = [], span = dummySpan ()
+        }
+        spanToDefLoc (@map.getOr pkg.layers sym.name dummyL).span cache
+      ) else if @map.has pkg.refinements sym.name then (
+        let dummyR = @types.RefinementInfo {
+          id = dummyDef (), vis = @syntax.VisPrivate, baseTy = @types.TInt,
+          predicate = @syntax.EBool true (dummySpan ()), derivesSchema = false, isFiberLocal = false, span = dummySpan ()
+        }
+        spanToDefLoc (@map.getOr pkg.refinements sym.name dummyR).span cache
+      ) else if @map.has pkg.records sym.name then (
+        let dummyRec = @types.RecordInfo {
+          id = dummyDef (), name = "", vis = @syntax.VisPrivate, typeParams = [],
+          fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), whereClause = None, derivesSchema = false, schemaOpts = @types.emptySchemaDeriveOpts (), isFiberLocal = false, span = dummySpan ()
+        }
+        spanToDefLoc (@map.getOr pkg.records sym.name dummyRec).span cache
+      ) else if @map.has pkg.adts sym.name then (
+        let dummyA = @types.AdtInfo {
+          id = dummyDef (), vis = @syntax.VisPrivate, typeParams = [], variants = [], derivesSchema = false, schemaOpts = @types.emptySchemaDeriveOpts (), isFiberLocal = false, span = dummySpan ()
+        }
+        spanToDefLoc (@map.getOr pkg.adts sym.name dummyA).span cache
+      ) else if @map.has pkg.errors sym.name then (
+        let dummyE = @types.ErrorInfo {
+          id = dummyDef (), name = "", vis = @syntax.VisPrivate, tag = 0,
+          fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), span = dummySpan ()
+        }
+        spanToDefLoc (@map.getOr pkg.errors sym.name dummyE).span cache
+      ) else if @map.has pkg.caps sym.name then (
+        let dummyC = @types.CapInfo {
+          id = dummyDef (), name = "", vis = @syntax.VisPrivate,
+          capSlot = 0, opNames = [], opTys = [], opIndex = @map.empty (), span = dummySpan ()
+        }
+        spanToDefLoc (@map.getOr pkg.caps sym.name dummyC).span cache
+      ) else
+        noDef
 
 pub fn formatDocument : AnalyzerState -> String -> Array @fmt.FormatEdit ! [IoError] with { Fs, Mut }
 pub fn formatDocument st filePath =
-  let text = getDocText st filePath
-  if @str.len text == 0 then []
+  if not (isTkySourcePath filePath) then []
   else
-    match @fmt.computeFormatEdits text with
-      | Ok arr -> arr
-      | Err _ -> []
+    let text = getOverlayText st filePath
+    if @str.len text == 0 then []
+    else
+      match @fmt.computeFormatEdits text with
+        | Ok arr -> arr
+        | Err _ -> []
