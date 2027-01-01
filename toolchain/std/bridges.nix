@@ -122,7 +122,8 @@ let
           tswork="$(mktemp -d)"
           mkdir -p "$tswork/objs"
           find target -path '*/release/libtky_ts_*.rlib' -type f > "$tswork/rlibs.txt"
-          find target -path '*/release/deps/libtree_sitter_*.rlib' -type f ! -name 'libtree_sitter_language-*.rlib' ! -name 'libtree_sitter_highlight-*.rlib' >> "$tswork/rlibs.txt"
+          # Cargo keeps dependency rlibs in release/deps or, with the newer build-dir layout, release/build/<crate>/<hash>/out.
+          find target -path '*/release/*' -name 'libtree_sitter_*.rlib' -type f ! -name 'libtree_sitter_language-*.rlib' ! -name 'libtree_sitter_highlight-*.rlib' | LC_ALL=C sort >> "$tswork/rlibs.txt"
           idx=0
           while IFS= read -r rlib; do
             [ -n "$rlib" ] || continue
