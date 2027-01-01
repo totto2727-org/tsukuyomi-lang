@@ -1,16 +1,14 @@
 -- Native rusqlite-backed SQLite driver for @sql_sqlite.
 -- All foreign rust declarations are private so MIR DCE strips every SQLite symbol
 -- from binaries that do not use LayerNative / LayerNativeMemory (including Wasm targets).
+--
+-- exec and query stay synchronous: they never call queue.take, semaphore.withPermits,
+-- or scope.onInterrupt. Only beginTx waits on the connection gate. A lexical call to
+-- those suspending builtins would make exec itself a coroutine and every caller with it.
 
-foreign rust "tky_sqlite_open" fn rtSqliteOpen : String -> String with { Ffi }
-foreign rust "tky_sqlite_close" fn rtSqliteClose : Int -> String with { Ffi }
+foreign rust "tky_sqlite_dispatch_bin" fn rtSqliteDispatch : MutableBuffer -> MutableBuffer with { Ffi }
+foreign rust "tky_sqlite_tx_owner" fn rtTxOwner : Int -> Int with { Ffi }
 foreign c "tky_rt_current_fiber_id" fn rtCurrentFiberId : Unit -> Int with { Ffi }
-foreign rust "tky_sqlite_tx_owner" fn rtSqliteTxOwner : Int -> Int with { Ffi }
-foreign rust "tky_sqlite_exec_fiber" fn rtSqliteExecFiber : Int -> Int -> String -> String -> String with { Ffi }
-foreign rust "tky_sqlite_query_fiber" fn rtSqliteQueryFiber : Int -> Int -> String -> String -> String with { Ffi }
-foreign rust "tky_sqlite_begin_immediate_fiber" fn rtSqliteBeginImmediateFiber : Int -> Int -> String with { Ffi }
-foreign rust "tky_sqlite_commit_fiber" fn rtSqliteCommitFiber : Int -> Int -> String with { Ffi }
-foreign rust "tky_sqlite_rollback_fiber" fn rtSqliteRollbackFiber : Int -> Int -> String with { Ffi }
 
 pub capability SqliteConfig {
   dbPath : Unit -> String ! Never
@@ -22,153 +20,161 @@ pub layer SqliteMemoryPathConfig : SqliteConfig = {
 
 record SqliteNativeHandle {
   connId : Int,
-  mu : Semaphore,
   txLock : Queue Int
 }
 
+fn sqlFail : String -> @sql.SqlError
+fn sqlFail message =
+  @sql.SqlError { message = message }
+
+fn raiseSql : Result a @sql.SqlError -> a ! [@sql.SqlError]
+fn raiseSql res =
+  match res with
+    | Ok v -> v
+    | Err err -> raise err
+
+fn callBin : MutableBuffer -> (MutableBuffer -> Int -> Result a @sql.SqlError with { Mut }) -> Result a @sql.SqlError with { Ffi, Mut }
+fn callBin req decode =
+  let resp = rtSqliteDispatch req
+  let _ = @mutableBuffer.clear req
+  let res =
+    if @mutableBuffer.len resp < 1 then
+      Err (sqlFail "empty sqlite bridge response")
+    else if @mutableBuffer.at resp 0 == 0 then
+      decode resp 1
+    else
+      match binReadStr resp 1 with
+        | Ok (msg, _) -> Err (sqlFail msg)
+        | Err err -> Err err
+  let _ = @mutableBuffer.clear resp
+  res
+
+fn dispatchOpen : String -> Result Int @sql.SqlError with { Ffi }
+fn dispatchOpen path =
+  @mut.withLocalMut (\() ->
+    let req = binStartReq 1 (16 + @str.len path)
+    let _ = binPutStr req path
+    callBin req decodeOpenPayload)
+
+fn dispatchClose : Int -> Result Unit @sql.SqlError with { Ffi }
+fn dispatchClose connId =
+  @mut.withLocalMut (\() ->
+    let req = binStartReq 2 16
+    let _ = binPutI64Signed req connId
+    callBin req (\_ _ -> Ok ()))
+
+fn dispatchExec : Int -> Int -> String -> Array @sql.SqlParam -> Result @sql.ExecResult @sql.SqlError with { Ffi }
+fn dispatchExec connId fid sql params =
+  @mut.withLocalMut (\() ->
+    let req = binStartReq 3 (32 + @str.len sql)
+    let _ = binPutI64Signed req connId
+    let _ = binPutI64Signed req fid
+    let _ = binPutStr req sql
+    let _ = encodeParamsInto req params
+    callBin req decodeExecPayload)
+
+fn dispatchQuery : Int -> Int -> String -> Array @sql.SqlParam -> Result (Array @sql.SqlRow) @sql.SqlError with { Ffi }
+fn dispatchQuery connId fid sql params =
+  @mut.withLocalMut (\() ->
+    let req = binStartReq 4 (32 + @str.len sql)
+    let _ = binPutI64Signed req connId
+    let _ = binPutI64Signed req fid
+    let _ = binPutStr req sql
+    let _ = encodeParamsInto req params
+    callBin req decodeQueryPayload)
+
+fn dispatchTx : Int -> Int -> Int -> Result Unit @sql.SqlError with { Ffi }
+fn dispatchTx op connId fid =
+  @mut.withLocalMut (\() ->
+    let req = binStartReq op 24
+    let _ = binPutI64Signed req connId
+    let _ = binPutI64Signed req fid
+    callBin req (\_ _ -> Ok ()))
+
+fn releaseToken : SqliteNativeHandle -> Unit with { Async }
+fn releaseToken h =
+  let _ = @queue.tryOffer h.txLock 1
+  ()
+
 fn openNative : String -> SqliteNativeHandle ! [@sql.SqlError] with { Async, Ffi }
 fn openNative path =
-  let resp = rtSqliteOpen path
-  let connId = decodeOpenResponse resp
-  let mu = @semaphore.make 1
+  let connId = raiseSql (dispatchOpen path)
   let txLock = @queue.bounded 1
-  let _ = @queue.offer txLock 1
-  SqliteNativeHandle { connId = connId, mu = mu, txLock = txLock }
+  let offered = @queue.tryOffer txLock 1
+  if offered == 1 then
+    SqliteNativeHandle { connId = connId, txLock = txLock }
+  else
+    let _ = dispatchClose connId
+    raise (sqlFail "SQLite connection gate init failed")
 
-fn closeNative : SqliteNativeHandle -> Unit with { Async, Ffi }
+fn closeNative : SqliteNativeHandle -> Unit with { Ffi }
 fn closeNative h =
-  @semaphore.withPermits h.mu 1 (\() ->
-    let resp = rtSqliteClose h.connId
-    decodeOkResponse resp
-      |> catch
-        | @sql.SqlError { message = _ } -> ())
+  match dispatchClose h.connId with
+    | Ok () -> ()
+    | Err _ -> ()
 
-fn execWithMu : SqliteNativeHandle -> Int -> String -> String -> Result @sql.ExecResult String with { Async, Ffi }
-fn execWithMu h fid sql paramsJson =
-  @semaphore.withPermits h.mu 1 (\() ->
-    (Ok (decodeExecResponse (rtSqliteExecFiber h.connId fid sql paramsJson)))
-      |> catch
-        | @sql.SqlError { message } -> Err message)
-
-fn queryWithMu : SqliteNativeHandle -> Int -> String -> String -> Result (Array @sql.SqlRow) String with { Async, Ffi }
-fn queryWithMu h fid sql paramsJson =
-  @semaphore.withPermits h.mu 1 (\() ->
-    (Ok (decodeQueryResponse (rtSqliteQueryFiber h.connId fid sql paramsJson)))
-      |> catch
-        | @sql.SqlError { message } -> Err message)
-
-fn beginWithMu : SqliteNativeHandle -> Int -> Result Unit String with { Async, Ffi }
-fn beginWithMu h fid =
-  @semaphore.withPermits h.mu 1 (\() ->
-    (Ok (decodeOkResponse (rtSqliteBeginImmediateFiber h.connId fid)))
-      |> catch
-        | @sql.SqlError { message } -> Err message)
-
-fn commitWithMu : SqliteNativeHandle -> Int -> Result Unit String with { Async, Ffi }
-fn commitWithMu h fid =
-  @semaphore.withPermits h.mu 1 (\() ->
-    (Ok (decodeOkResponse (rtSqliteCommitFiber h.connId fid)))
-      |> catch
-        | @sql.SqlError { message } -> Err message)
-
-fn rollbackWithMu : SqliteNativeHandle -> Int -> Result Unit String with { Async, Ffi }
-fn rollbackWithMu h fid =
-  @semaphore.withPermits h.mu 1 (\() ->
-    (Ok (decodeOkResponse (rtSqliteRollbackFiber h.connId fid)))
-      |> catch
-        | @sql.SqlError { message } -> Err message)
+fn ownsTx : SqliteNativeHandle -> Int -> Bool with { Ffi }
+fn ownsTx h fid =
+  fid != 0 && rtTxOwner h.connId == fid
 
 fn execNative : SqliteNativeHandle -> String -> Array @sql.SqlParam -> @sql.ExecResult ! [@sql.SqlError] with { Async, Ffi }
 fn execNative h sql params =
-  let paramsJson = encodeParamsJson params
   let fid = rtCurrentFiberId ()
-  let res =
-    if rtSqliteTxOwner h.connId == fid then
-      let r = execWithMu h fid sql paramsJson
-      let _ = if rtSqliteTxOwner h.connId == 0 then @queue.offer h.txLock 1 else ()
-      r
-    else
-      let _ = @queue.take h.txLock
-      @scope.onInterrupt
-        (\() ->
-          let r = execWithMu h fid sql paramsJson
-          let _ = if rtSqliteTxOwner h.connId != fid then @queue.offer h.txLock 1 else ()
-          r)
-        (\() ->
-          if rtSqliteTxOwner h.connId != fid then @queue.offer h.txLock 1 else ())
-  match res with
-    | Ok v -> v
-    | Err msg -> raise (@sql.SqlError { message = msg })
+  if ownsTx h fid then
+    raiseSql (dispatchExec h.connId fid sql params)
+  else
+    match @queue.poll h.txLock with
+      | None -> raise (sqlFail "SQLite connection is busy")
+      | Some _ ->
+        let res = dispatchExec h.connId fid sql params
+        let _ = if rtTxOwner h.connId == 0 then releaseToken h else ()
+        raiseSql res
 
 fn queryNative : SqliteNativeHandle -> String -> Array @sql.SqlParam -> Array @sql.SqlRow ! [@sql.SqlError] with { Async, Ffi }
 fn queryNative h sql params =
-  let paramsJson = encodeParamsJson params
   let fid = rtCurrentFiberId ()
-  let res =
-    if rtSqliteTxOwner h.connId == fid then
-      let r = queryWithMu h fid sql paramsJson
-      let _ = if rtSqliteTxOwner h.connId == 0 then @queue.offer h.txLock 1 else ()
-      r
-    else
-      let _ = @queue.take h.txLock
-      @scope.onInterrupt
-        (\() ->
-          let r = queryWithMu h fid sql paramsJson
-          let _ = if rtSqliteTxOwner h.connId != fid then @queue.offer h.txLock 1 else ()
-          r)
-        (\() ->
-          if rtSqliteTxOwner h.connId != fid then @queue.offer h.txLock 1 else ())
-  match res with
-    | Ok v -> v
-    | Err msg -> raise (@sql.SqlError { message = msg })
+  if ownsTx h fid then
+    raiseSql (dispatchQuery h.connId fid sql params)
+  else
+    match @queue.poll h.txLock with
+      | None -> raise (sqlFail "SQLite connection is busy")
+      | Some _ ->
+        let res = dispatchQuery h.connId fid sql params
+        let _ = if rtTxOwner h.connId == 0 then releaseToken h else ()
+        raiseSql res
 
 fn beginTxNative : SqliteNativeHandle -> Unit ! [@sql.SqlError] with { Async, Ffi }
 fn beginTxNative h =
   let fid = rtCurrentFiberId ()
-  let res =
-    if rtSqliteTxOwner h.connId == fid then
-      beginWithMu h fid
-    else
-      let _ = @queue.take h.txLock
-      @scope.onInterrupt
-        (\() ->
-          let r = beginWithMu h fid
-          let _ =
-            match r with
-              | Ok () -> ()
-              | Err _ -> @queue.offer h.txLock 1
-          r)
-        (\() ->
-          let _ =
-            if rtSqliteTxOwner h.connId == fid then
-              @semaphore.withPermits h.mu 1 (\() ->
-                let _ = rtSqliteRollbackFiber h.connId fid
-                ())
-            else ()
-          @queue.offer h.txLock 1)
-  match res with
-    | Ok () -> ()
-    | Err msg -> raise (@sql.SqlError { message = msg })
+  if ownsTx h fid then
+    raise (sqlFail "SQLite transaction is already active on this fiber")
+  else
+    let _ = @queue.take h.txLock
+    match dispatchTx 5 h.connId fid with
+      | Ok () -> ()
+      | Err err ->
+        let _ = releaseToken h
+        raise err
 
 fn commitTxNative : SqliteNativeHandle -> Unit ! [@sql.SqlError] with { Async, Ffi }
 fn commitTxNative h =
   let fid = rtCurrentFiberId ()
-  let wasOwner = rtSqliteTxOwner h.connId == fid
-  let res = commitWithMu h fid
-  let _ = if wasOwner && rtSqliteTxOwner h.connId == 0 then @queue.offer h.txLock 1 else ()
-  match res with
-    | Ok () -> ()
-    | Err msg -> raise (@sql.SqlError { message = msg })
+  if not (ownsTx h fid) then
+    raise (sqlFail "SQLite transaction (COMMIT) rejected: caller is not the owner")
+  else
+    match dispatchTx 6 h.connId fid with
+      | Ok () -> releaseToken h
+      | Err err -> raise err
 
 fn rollbackTxNative : SqliteNativeHandle -> Unit ! [@sql.SqlError] with { Async, Ffi }
 fn rollbackTxNative h =
   let fid = rtCurrentFiberId ()
-  let wasOwner = rtSqliteTxOwner h.connId == fid
-  let res = rollbackWithMu h fid
-  let _ = if wasOwner && rtSqliteTxOwner h.connId == 0 then @queue.offer h.txLock 1 else ()
-  match res with
-    | Ok () -> ()
-    | Err msg -> raise (@sql.SqlError { message = msg })
+  if not (ownsTx h fid) then
+    raise (sqlFail "SQLite transaction (ROLLBACK) rejected: caller is not the owner")
+  else
+    match dispatchTx 7 h.connId fid with
+      | Ok () -> releaseToken h
+      | Err err -> raise err
 
 pub scoped layer LayerNative : @sql.SqlClient ! [@sql.SqlError] with { SqliteConfig, Async, Ffi } = {
   acquire = openNative (SqliteConfig.dbPath ()),

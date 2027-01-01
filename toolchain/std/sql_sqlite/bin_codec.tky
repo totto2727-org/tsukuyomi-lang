@@ -1,0 +1,238 @@
+-- Length-delimited binary codec for the tky-sqlite-bridge protocol.
+-- Package-private. The public @sql_sqlite API stays the typed SqlClient surface.
+
+fn binPutU32 : MutableBuffer -> Int -> Unit with { Mut }
+fn binPutU32 b v =
+  let u0 = v % 256
+  let q0 = v / 256
+  let u1 = q0 % 256
+  let q1 = q0 / 256
+  let u2 = q1 % 256
+  let u3 = (q1 / 256) % 256
+  let _ = @mutableBuffer.pushByte b u0
+  let _ = @mutableBuffer.pushByte b u1
+  let _ = @mutableBuffer.pushByte b u2
+  @mutableBuffer.pushByte b u3
+
+fn binPutU64 : MutableBuffer -> Int -> Unit with { Mut }
+fn binPutU64 b v =
+  let lo = v % 4294967296
+  let hi = v / 4294967296
+  let _ = binPutU32 b lo
+  binPutU32 b hi
+
+fn binPutI64Signed : MutableBuffer -> Int -> Unit with { Mut }
+fn binPutI64Signed b v =
+  if v < 0 then
+    let _ = @mutableBuffer.pushByte b 1
+    binPutU64 b (0 - v)
+  else
+    let _ = @mutableBuffer.pushByte b 0
+    binPutU64 b v
+
+fn binPutStr : MutableBuffer -> String -> Unit with { Mut }
+fn binPutStr b s =
+  let n = @str.len s
+  let _ = binPutU32 b n
+  if n > 0 then @mutableBuffer.pushStr b s else ()
+
+fn binStartReq : Int -> Int -> MutableBuffer with { Mut }
+fn binStartReq op cap =
+  let b = @mutableBuffer.withCapacity cap
+  let _ = @mutableBuffer.pushByte b 1
+  let _ = @mutableBuffer.pushByte b op
+  b
+
+fn binFail : String -> Result a @sql.SqlError
+fn binFail message =
+  Err (@sql.SqlError { message = message })
+
+fn binReadU8 : MutableBuffer -> Int -> Result (Int, Int) @sql.SqlError with { Mut }
+fn binReadU8 b off =
+  if off < 0 || off >= @mutableBuffer.len b then
+    binFail "truncated sqlite bridge response"
+  else
+    Ok (@mutableBuffer.at b off, off + 1)
+
+fn binReadU32 : MutableBuffer -> Int -> Result (Int, Int) @sql.SqlError with { Mut }
+fn binReadU32 b off =
+  if off < 0 || off > @mutableBuffer.len b - 4 then
+    binFail "truncated sqlite bridge response"
+  else
+    let v =
+      @mutableBuffer.at b off +
+      @mutableBuffer.at b (off + 1) * 256 +
+      @mutableBuffer.at b (off + 2) * 65536 +
+      @mutableBuffer.at b (off + 3) * 16777216
+    Ok (v, off + 4)
+
+fn binReadU64Parts : MutableBuffer -> Int -> Result (Int, Int, Int) @sql.SqlError with { Mut }
+fn binReadU64Parts b off =
+  match binReadU32 b off with
+    | Err err -> Err err
+    | Ok (lo, p1) ->
+      match binReadU32 b p1 with
+        | Err err -> Err err
+        | Ok (hi, p2) -> Ok (lo, hi, p2)
+
+fn binReadI64Signed : MutableBuffer -> Int -> Result (Int, Int) @sql.SqlError with { Mut }
+fn binReadI64Signed b off =
+  match binReadU8 b off with
+    | Err err -> Err err
+    | Ok (sign, p0) ->
+      match binReadU64Parts b p0 with
+        | Err err -> Err err
+        | Ok (lo, hi, p1) ->
+          if sign == 1 && hi == 2147483648 && lo == 0 then
+            Ok (-9223372036854775808, p1)
+          else if sign == 1 then
+            Ok (0 - (lo + hi * 4294967296), p1)
+          else if sign == 0 then
+            Ok (lo + hi * 4294967296, p1)
+          else
+            binFail "invalid sqlite integer sign"
+
+fn binReadStr : MutableBuffer -> Int -> Result (String, Int) @sql.SqlError with { Mut }
+fn binReadStr b off =
+  match binReadU32 b off with
+    | Err err -> Err err
+    | Ok (len, p1) ->
+      if len < 0 || p1 + len > @mutableBuffer.len b then
+        binFail "truncated sqlite bridge string"
+      else if len == 0 then
+        Ok ("", p1)
+      else
+        Ok (@mutableBuffer.sliceClamped b p1 (p1 + len), p1 + len)
+
+fn binPutParam : MutableBuffer -> @sql.SqlParam -> Unit with { Mut }
+fn binPutParam b param =
+  match param with
+    | @sql.PNull -> @mutableBuffer.pushByte b 0
+    | @sql.PInt n ->
+      let _ = @mutableBuffer.pushByte b 1
+      binPutI64Signed b n
+    | @sql.PBool v ->
+      let _ = @mutableBuffer.pushByte b 2
+      @mutableBuffer.pushByte b (if v then 1 else 0)
+    | @sql.PString s ->
+      let _ = @mutableBuffer.pushByte b 3
+      binPutStr b s
+
+fn encodeParamsLoop : MutableBuffer -> Array @sql.SqlParam -> Int -> Int -> Unit with { Mut }
+fn encodeParamsLoop b params i n =
+  if i < 0 || i >= n || i >= @array.len params then
+    ()
+  else
+    let _ = binPutParam b (@array.at params i)
+    encodeParamsLoop b params (i + 1) n
+
+fn encodeParamsInto : MutableBuffer -> Array @sql.SqlParam -> Unit with { Mut }
+fn encodeParamsInto b params =
+  let n = @array.len params
+  let _ = binPutU32 b n
+  encodeParamsLoop b params 0 n
+
+fn decodeCell : MutableBuffer -> Int -> Result (@sql.SqlValue, Int) @sql.SqlError with { Mut }
+fn decodeCell b off =
+  match binReadU8 b off with
+    | Err err -> Err err
+    | Ok (tag, p0) ->
+      match tag with
+        | 0 -> Ok (@sql.VNull, p0)
+        | 1 ->
+          match binReadI64Signed b p0 with
+            | Err err -> Err err
+            | Ok (n, p1) -> Ok (@sql.VInt n, p1)
+        | 2 ->
+          match binReadU8 b p0 with
+            | Err err -> Err err
+            | Ok (v, p1) ->
+              if v == 0 then Ok (@sql.VBool false, p1)
+              else if v == 1 then Ok (@sql.VBool true, p1)
+              else binFail "invalid sqlite bool cell"
+        | 3 ->
+          match binReadStr b p0 with
+            | Err err -> Err err
+            | Ok (s, p1) -> Ok (@sql.VString s, p1)
+        | _ -> binFail "invalid sqlite cell tag"
+
+fn decodeColumnsLoop : MutableBuffer -> Int -> Int -> MutableArray String -> Result (Array String, Int) @sql.SqlError with { Mut }
+fn decodeColumnsLoop b rem pos out =
+  if rem <= 0 then
+    let cols = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    Ok (cols, pos)
+  else
+    match binReadStr b pos with
+      | Err err ->
+        let _ = @mutableArray.clear out
+        Err err
+      | Ok (name, p1) ->
+        let _ = @mutableArray.push out name
+        decodeColumnsLoop b (rem - 1) p1 out
+
+fn decodeRowCellsLoop : MutableBuffer -> Array String -> Int -> Int -> Int -> Map String @sql.SqlValue -> Result (Map String @sql.SqlValue, Int) @sql.SqlError with { Mut }
+fn decodeRowCellsLoop b cols i n pos acc =
+  if i < 0 || i >= n || i >= @array.len cols then
+    Ok (acc, pos)
+  else
+    match decodeCell b pos with
+      | Err err -> Err err
+      | Ok (cell, p1) ->
+        decodeRowCellsLoop b cols (i + 1) n p1 (@map.set acc (@array.at cols i) cell)
+
+fn decodeRowsLoop : MutableBuffer -> Array String -> Int -> Int -> MutableArray @sql.SqlRow -> Result (Array @sql.SqlRow) @sql.SqlError with { Mut }
+fn decodeRowsLoop b cols rem pos out =
+  if rem <= 0 then
+    let rows = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    Ok rows
+  else
+    match decodeRowCellsLoop b cols 0 (@array.len cols) pos (@map.empty ()) with
+      | Err err ->
+        let _ = @mutableArray.clear out
+        Err err
+      | Ok (rowMap, p1) ->
+        let _ = @mutableArray.push out (@sql.rowFromMap rowMap)
+        decodeRowsLoop b cols (rem - 1) p1 out
+
+fn decodeOpenPayload : MutableBuffer -> Int -> Result Int @sql.SqlError with { Mut }
+fn decodeOpenPayload b off =
+  match binReadI64Signed b off with
+    | Err err -> Err err
+    | Ok (connId, rest) ->
+      let _ = rest
+      if connId > 0 then Ok connId
+      else binFail "invalid SQLite handle"
+
+fn decodeExecPayload : MutableBuffer -> Int -> Result @sql.ExecResult @sql.SqlError with { Mut }
+fn decodeExecPayload b off =
+  match binReadI64Signed b off with
+    | Err err -> Err err
+    | Ok (rowsAffected, p1) ->
+      match binReadI64Signed b p1 with
+        | Err err -> Err err
+        | Ok (lastInsertId, rest) ->
+          let _ = rest
+          Ok (@sql.ExecResult { rowsAffected = rowsAffected, lastInsertId = lastInsertId })
+
+fn decodeQueryPayload : MutableBuffer -> Int -> Result (Array @sql.SqlRow) @sql.SqlError with { Mut }
+fn decodeQueryPayload b off =
+  match binReadU32 b off with
+    | Err err -> Err err
+    | Ok (colCount, p1) ->
+      if colCount < 0 || colCount > 1000 then
+        binFail "invalid sqlite column count"
+      else
+        let colBuf = @mutableArray.withCapacity colCount
+        match decodeColumnsLoop b colCount p1 colBuf with
+          | Err err -> Err err
+          | Ok (cols, p2) ->
+            match binReadU32 b p2 with
+              | Err err -> Err err
+              | Ok (rowCount, p3) ->
+                if rowCount < 0 then
+                  binFail "invalid sqlite row count"
+                else
+                  let out = @mutableArray.withCapacity rowCount
+                  decodeRowsLoop b cols rowCount p3 out
