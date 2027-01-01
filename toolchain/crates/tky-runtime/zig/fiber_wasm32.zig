@@ -35,7 +35,7 @@ pub const WasmFiber = struct {
     next_sleep: ?*WasmFiber = null,
     next_wait: ?*WasmFiber = null,
     wait_head_ptr: ?*?*WasmFiber = null,
-    wake_ms: i64 = 0,
+    wake_ns: i64 = 0,
     deadline_ns: i64 = 0,
     park_kind: ParkKind = .none,
     join_target: ?*WasmFiber = null,
@@ -66,7 +66,9 @@ pub fn allocFiberId() u64 {
 var g_ready_head: ?*WasmFiber = null;
 var g_ready_tail: ?*WasmFiber = null;
 var g_sleep_head: ?*WasmFiber = null;
-var g_virtual_ms: i64 = 0;
+/// Host monotonic time already includes real elapsed sleep. This is only the
+/// gap a virtual sleep fast-forwarded beyond that, so the two are not added.
+var g_skipped_ns: i64 = 0;
 
 var g_sched_cleanup: ?*const fn () void = null;
 var g_fiber_cleanup: ?*const fn (*WasmFiber) void = null;
@@ -140,12 +142,17 @@ pub fn sleepRemove(target: *WasmFiber) bool {
     return false;
 }
 
+fn logicalNowNs() i64 {
+    return monotonicNowNs() +| g_skipped_ns;
+}
+
 fn sleepWakeReady() void {
+    const now = logicalNowNs();
     var prev: ?*WasmFiber = null;
     var cur = g_sleep_head;
     while (cur) |node| {
         const next = node.next_sleep;
-        if (node.wake_ms <= g_virtual_ms or node.cancelled != 0) {
+        if (node.wake_ns <= now or node.cancelled != 0) {
             if (prev) |p| {
                 p.next_sleep = next;
             } else {
@@ -174,14 +181,33 @@ fn sleepWakeReady() void {
     }
 }
 
+/// Ready stays non-empty while a sibling yields. A sleeper whose deadline
+/// has already passed must still join that queue, without skipping time.
+pub fn sleepWakeDue() bool {
+    var cur = g_sleep_head orelse return false;
+    const now = logicalNowNs();
+    var due = false;
+    while (true) {
+        if (cur.wake_ns <= now or cur.cancelled != 0) {
+            due = true;
+            break;
+        }
+        cur = cur.next_sleep orelse break;
+    }
+    if (!due) return false;
+    sleepWakeReady();
+    return true;
+}
+
 pub fn sleepWakeEarliest() bool {
     var cur = g_sleep_head orelse return false;
-    var min_wake = cur.wake_ms;
+    var min_wake = cur.wake_ns;
     while (cur.next_sleep) |n| {
         cur = n;
-        if (cur.wake_ms < min_wake) min_wake = cur.wake_ms;
+        if (cur.wake_ns < min_wake) min_wake = cur.wake_ns;
     }
-    if (min_wake > g_virtual_ms) g_virtual_ms = min_wake;
+    const now = logicalNowNs();
+    if (min_wake > now) g_skipped_ns +|= min_wake -| now;
     sleepWakeReady();
     return true;
 }
@@ -550,16 +576,12 @@ pub fn monotonicNowNs() i64 {
     return @intCast(wasi.nowNs(wasi.CLOCK_MONOTONIC));
 }
 
-fn virtualSkipNs() i64 {
-    return std.math.mul(i64, g_virtual_ms, 1_000_000) catch std.math.maxInt(i64);
-}
-
 pub export fn tky_clock_now_ms() callconv(.c) i64 {
-    return @divTrunc(monotonicNowNs() +| virtualSkipNs(), 1_000_000);
+    return @divTrunc(logicalNowNs(), 1_000_000);
 }
 
 pub export fn tky_clock_mono_ns() callconv(.c) i64 {
-    return monotonicNowNs() +| virtualSkipNs();
+    return logicalNowNs();
 }
 
 pub export var g_tky_ffi_monitor: u32 = 0;
@@ -766,7 +788,8 @@ fn driveFiberToFrame(ctx: *abi.TkyFiberCtx, env: *const abi.TkyEnv, fib: *WasmFi
             fib.cancelled |= ctx.cancelled;
             fib.cancel_mask_depth = ctx.cancel_mask_depth;
             if (fib.park_kind == .sleep) {
-                const target_wake = fib.wake_ms;
+                const target_wake = fib.wake_ns;
+                _ = sleepWakeDue();
                 const snap = readyCount();
                 var i: usize = 0;
                 while (i < snap) : (i += 1) {
@@ -776,7 +799,8 @@ fn driveFiberToFrame(ctx: *abi.TkyFiberCtx, env: *const abi.TkyEnv, fib: *WasmFi
                     wasmFiberUnref(other);
                     ctx.fiber = saved_fib;
                 }
-                if (target_wake > g_virtual_ms) g_virtual_ms = target_wake;
+                const now = logicalNowNs();
+                if (target_wake > now) g_skipped_ns +|= target_wake -| now;
                 sleepWakeReady();
             } else if (fib.park_kind == .wait or fib.in_wait) {
                 var stall_steps: usize = 0;
@@ -789,6 +813,7 @@ fn driveFiberToFrame(ctx: *abi.TkyFiberCtx, env: *const abi.TkyEnv, fib: *WasmFi
                         }
                         break;
                     }
+                    _ = sleepWakeDue();
                     if (readyPop()) |next| {
                         if (next == fib) {
                             wasmFiberUnref(next);
@@ -812,11 +837,14 @@ fn driveFiberToFrame(ctx: *abi.TkyFiberCtx, env: *const abi.TkyEnv, fib: *WasmFi
                     }
                 }
                 if (fib.in_ready) _ = readyRemove(fib);
-            } else if (readyPop()) |other| {
-                const saved_fib = ctx.fiber;
-                stepFiber(other);
-                wasmFiberUnref(other);
-                ctx.fiber = saved_fib;
+            } else {
+                _ = sleepWakeDue();
+                if (readyPop()) |other| {
+                    const saved_fib = ctx.fiber;
+                    stepFiber(other);
+                    wasmFiberUnref(other);
+                    ctx.fiber = saved_fib;
+                }
             }
             if (fib.park_kind == .join) {
                 var join_stalled = false;
@@ -829,6 +857,7 @@ fn driveFiberToFrame(ctx: *abi.TkyFiberCtx, env: *const abi.TkyEnv, fib: *WasmFi
                             join_stalled = true;
                             break;
                         }
+                        _ = sleepWakeDue();
                         if (readyPop()) |next| {
                             const saved_fib = ctx.fiber;
                             stepFiber(next);
@@ -978,7 +1007,8 @@ pub export fn tky_coro_park_sleep_ms(
     const f: *WasmFiber = @ptrCast(@alignCast(ctx.fiber.?));
     frame.state = resume_state;
     f.park_kind = .sleep;
-    f.wake_ms = g_virtual_ms +| ms;
+    const span_ns = std.math.mul(i64, ms, 1_000_000) catch std.math.maxInt(i64);
+    f.wake_ns = logicalNowNs() +| span_ns;
     return abi.TKY_CORO_SUSPENDED;
 }
 
@@ -1292,6 +1322,7 @@ pub export fn tky_fiber_join(
                 out.value = abi.tkyUnit();
                 return abi.TKY_DONE_CANCELLED;
             }
+            _ = sleepWakeDue();
             if (readyPop()) |next| {
                 const saved_fib = ctx.fiber;
                 stepFiber(next);
@@ -1845,6 +1876,7 @@ pub export fn tky_runtime_run_coro(entry_create: abi.TkyMainCoroCreateFn) callco
     stepFiber(&root_fib);
     var stall: usize = 0;
     while (!root_fib.finished) {
+        _ = sleepWakeDue();
         if (readyPop()) |rf| {
             stepFiber(rf);
             wasmFiberUnref(rf);

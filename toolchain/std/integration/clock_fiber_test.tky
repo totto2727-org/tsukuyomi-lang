@@ -1,0 +1,154 @@
+-- Finite regressions for the wasm logical clock.
+-- nowMs and monoNs are the host monotonic clock plus only the part of a
+-- virtual sleep that real time has not already covered. A sleeper whose
+-- deadline has passed runs even while a sibling keeps yielding.
+
+fn yieldUntil : Int -> Int -> Int with { Async, Clock }
+fn yieldUntil deadline spins =
+  if spins >= 500000 then spins
+  else if @clock.nowMs () >= deadline then spins
+  else
+    let _ = @fiber.yieldNow ()
+    yieldUntil deadline (spins + 1)
+
+fn yieldN : Int -> Unit with { Async }
+fn yieldN n =
+  if n <= 0 then ()
+  else
+    let _ = @fiber.yieldNow ()
+    yieldN (n - 1)
+
+fn yieldUntilStarted : Ref -> Int -> Int with { Async, Mut }
+fn yieldUntilStarted started spins =
+  if spins >= 500000 then spins
+  else if @ref.get started != 0 then spins
+  else
+    let _ = @fiber.yieldNow ()
+    yieldUntilStarted started (spins + 1)
+
+fn sleepSpan : Int -> Int with { Async, Clock }
+fn sleepSpan ms =
+  let t0 = @clock.nowMs ()
+  let _ = @clock.sleepMs ms
+  @clock.nowMs () - t0
+
+fn pushImmediate : MutableArray (Unit -> Int ! Never with { Mut, RtStats }) -> Int -> Ref -> Unit with { Mut }
+fn pushImmediate buf left peak =
+  if left <= 0 then ()
+  else
+    let th : Unit -> Int ! Never with { Mut, RtStats } = \() ->
+      let live = @rt.liveAllocations ()
+      let _ = if live > @ref.get peak then @ref.set peak live else ()
+      1
+    let _ = @mutableArray.push buf th
+    pushImmediate buf (left - 1) peak
+
+fn buildImmediate : Int -> Ref -> Array (Unit -> Int ! Never with { Mut, RtStats }) with { Mut }
+fn buildImmediate n peak =
+  let buf : MutableArray (Unit -> Int ! Never with { Mut, RtStats }) = @mutableArray.new ()
+  let _ = pushImmediate buf n peak
+  @mutableArray.toArray buf
+
+fn measureAll : Int -> (Int, Int) with { Async, Mut, RtStats, Clock, Test, Io }
+fn measureAll n =
+  let peak = @ref.new 0
+  let base = @rt.liveAllocations ()
+  let thunks = buildImmediate n peak
+  let t0 = @clock.monoNs ()
+  let nGot =
+    let results = @fiber.all thunks
+    @array.len results
+  let elapsed = @clock.monoNs () - t0
+  let _ = @test.assertEq nGot n
+  let endDelta = @rt.liveAllocations () - base
+  let peakDelta = @ref.get peak - base
+  let _ = @io.println ("FIBER_ALL n=" ++ @int.toString n ++ " elapsed_ns=" ++ @int.toString elapsed ++ " end_delta=" ++ @int.toString endDelta ++ " peak_delta=" ++ @int.toString peakDelta)
+  (elapsed, endDelta)
+
+test "clock nowMs and monoNs stay on one logical clock" =
+  let _ = @clock.sleepMs 5
+  let ms = @clock.nowMs ()
+  let ns = @clock.monoNs ()
+  let ms2 = @clock.nowMs ()
+  let fromNs = ns / 1000000
+  let _ = @test.assertTrue (ms > 0)
+  let _ = @test.assertTrue (fromNs >= ms)
+  @test.assertTrue (fromNs <= ms2)
+
+test "idle sleep is not counted twice" =
+  let delta = sleepSpan 40
+  let _ = @io.println ("CLOCK_IDLE delta=" ++ @int.toString delta)
+  let _ = @test.assertTrue (delta >= 40)
+  @test.assertTrue (delta < 80)
+
+test "parallel sleeps share one deadline" =
+  let t0 = @clock.nowMs ()
+  let _ =
+    @fiber.all [
+      \() ->
+        let _ = @clock.sleepMs 40
+        0,
+      \() ->
+        let _ = @clock.sleepMs 40
+        0
+    ]
+  let delta = @clock.nowMs () - t0
+  let _ = @io.println ("CLOCK_PARALLEL delta=" ++ @int.toString delta)
+  let _ = @test.assertTrue (delta >= 40)
+  @test.assertTrue (delta < 80)
+
+test "due sleep runs while a sibling yields" =
+  let alone = sleepSpan 40
+  let started = @ref.new 0
+  let done = @ref.new 0
+  let t0 = @clock.nowMs ()
+  let _ =
+    @fiber.all [
+      \() ->
+        let _ = @ref.set started (@clock.nowMs ())
+        let _ = @clock.sleepMs 40
+        let _ = @ref.set done 1
+        0,
+      \() ->
+        let spinsStart = yieldUntilStarted started 0
+        let _ = @test.assertTrue (spinsStart < 500000)
+        let deadline = @ref.get started + 40
+        let spins = yieldUntil deadline 0
+        let extra = yieldUntil (deadline + 8) 0
+        let _ = @test.assertTrue (spins < 500000)
+        let _ = @test.assertTrue (extra < 500000)
+        let _ = @test.assertEq (@ref.get done) 1
+        0
+    ]
+  let overlap = @clock.nowMs () - t0
+  let _ = @io.println ("CLOCK_OVERLAP alone=" ++ @int.toString alone ++ " overlap=" ++ @int.toString overlap)
+  let _ = @test.assertTrue (overlap >= 40)
+  @test.assertTrue (overlap < alone + 36)
+
+test "short yield does not fire a future sleep" =
+  let done = @ref.new 0
+  let t0 = @clock.nowMs ()
+  let _ =
+    @fiber.all [
+      \() ->
+        let _ = @clock.sleepMs 80
+        let _ = @ref.set done 1
+        0,
+      \() ->
+        let _ = yieldN 4
+        let elapsed = @clock.nowMs () - t0
+        let _ = @test.assertTrue (elapsed < 80)
+        let _ = @test.assertEq (@ref.get done) 0
+        0
+    ]
+  @test.assertEq (@ref.get done) 1
+
+test "fiber.all 256 immediate thunks stay bounded" =
+  let (elapsed, endDelta) = measureAll 256
+  let _ = @test.assertEq endDelta 0
+  @test.assertTrue (elapsed >= 0 && elapsed < 5000000000)
+
+test "fiber.all 1024 immediate thunks stay bounded" =
+  let (elapsed, endDelta) = measureAll 1024
+  let _ = @test.assertEq endDelta 0
+  @test.assertTrue (elapsed >= 0 && elapsed < 5000000000)

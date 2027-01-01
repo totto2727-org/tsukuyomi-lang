@@ -9,6 +9,7 @@ const wasmFiberRetain = shared_state.wasmFiberRetain;
 const makeTimeoutError = shared_state.makeTimeoutError;
 const sleepRemove = shared_state.sleepRemove;
 const sleepWakeEarliest = shared_state.sleepWakeEarliest;
+const sleepWakeDue = shared_state.sleepWakeDue;
 const readyPush = shared_state.readyPush;
 const readyPop = shared_state.readyPop;
 const checkParkStall = shared_state.checkParkStall;
@@ -532,9 +533,10 @@ fn publishAllResults(children: [*]*WasmFiber, n: u32, out_st: *c_int, out_val: *
     lc.wFree(raw);
 }
 
-/// Run every thunk on its own fiber. Virtual time advances only when the
-/// ready queue is empty, so a sleeper is not fired while a sibling can still
-/// run. Deferred, semaphore, and queue waiters park off the ready queue.
+/// Run every thunk on its own fiber. Skipped time advances only when the
+/// ready queue is empty, so a sleeper is not fired early. A sleeper whose
+/// logical deadline has already passed is queued even while a sibling yields.
+/// Deferred, semaphore, and queue waiters park off the ready queue.
 pub fn runCooperativeAll(
     ctx: *abi.TkyFiberCtx,
     env: ?*const abi.TkyEnv,
@@ -571,6 +573,7 @@ pub fn runCooperativeAll(
             for (0..n_usize) |i| children[i].cancelled = 1;
             break;
         }
+        _ = shared_state.sleepWakeDue();
         const ready_n = shared_state.readyCount();
         if (ready_n == 0) {
             if (!sleepWakeEarliest()) {
@@ -626,6 +629,7 @@ fn drainCancelledLoser(loser: *WasmFiber) void {
     }
     var steps: usize = 0;
     while (!loser.finished and steps < 4096) : (steps += 1) {
+        _ = sleepWakeDue();
         if (readyPop()) |next| {
             stepFiber(next);
             wasmFiberUnref(next);
@@ -655,6 +659,7 @@ pub fn runCooperativeRace(
     readyPush(rf);
     var stall: usize = 0;
     while (!lf.finished and !rf.finished) {
+        _ = sleepWakeDue();
         if (readyPop()) |next| {
             stepFiber(next);
             wasmFiberUnref(next);
@@ -719,6 +724,7 @@ pub fn runTimeoutRace(
                 timer_f.cancelled = 1;
                 break;
             }
+            _ = sleepWakeDue();
             if (readyPop()) |next| {
                 stepFiber(next);
                 wasmFiberUnref(next);
