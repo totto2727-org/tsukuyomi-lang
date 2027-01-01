@@ -2,7 +2,7 @@
 
 `std/highlight` dispatches across targets exclusively through `tky.pkg` with zero compiler hardcoding:
 
-- **`native`**: `backend_native.tky` declares private `foreign rust pure` bindings to `libtky_treesitter_bridge.a` (`toolchain/std/bridges/tky-treesitter-bridge`). Programs that do not reference `LayerLive` link zero Tree-sitter symbols.
+- **`native`**: `backend_native.tky` declares private `foreign rust pure` bindings to `libtky_treesitter_bridge.a` (`toolchain/std/bridges/tky-treesitter-bridge`). Each grammar is a separate archive member. `c/grammar_link.c` loads an anchor with `dlsym`, which is not a linker reference. A constant language argument that reaches `tky_treesitter_highlight` emits a strong reference to that anchor, so only those grammars are linked. Programs that do not reference `LayerLive` link zero Tree-sitter symbols. A dynamic language string does not pull a grammar.
 - **`wasm-jspi`**: `backend_wasm_jspi.tky` declares `foreign wasm pure async "tky_highlight"` imports satisfied by `highlight_host.mjs`. The host module initializes `web-tree-sitter` lazily on first call and caches per-language `.wasm` grammars and queries. Configure via:
   - `globalThis.__tkyTreeSitterConfig`: `{ module?, initOptions?, languages?, loadLanguageWasm?, grammarUrls?, highlightQueries? }`.
   - `globalThis.__tkyHighlightHost(language, source)` and `globalThis.__tkyHighlightLanguages()` for custom hosts or tests.

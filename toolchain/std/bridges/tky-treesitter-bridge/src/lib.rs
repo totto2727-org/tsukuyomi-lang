@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
+use tree_sitter_language::LanguageFn;
 
 const MAX_LANGUAGE_BYTES: usize = 64;
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
@@ -207,215 +208,125 @@ fn build_config(
     Ok(cfg)
 }
 
-fn config_for(id: LanguageId) -> Result<&'static HighlightConfiguration, String> {
+/// C ABI shared with each grammar object. Field order is the link contract.
+#[repr(C)]
+struct TkyTsGrammar {
+    lang: unsafe extern "C" fn() -> *const (),
+    name: *const u8,
+    name_len: usize,
+    highlights: *const u8,
+    highlights_len: usize,
+    injections: *const u8,
+    injections_len: usize,
+    locals: *const u8,
+    locals_len: usize,
+}
+
+unsafe extern "C" {
+    safe fn tky_ts_load_bash() -> *const TkyTsGrammar;
+    safe fn tky_ts_load_css() -> *const TkyTsGrammar;
+    safe fn tky_ts_load_html() -> *const TkyTsGrammar;
+    safe fn tky_ts_load_javascript() -> *const TkyTsGrammar;
+    safe fn tky_ts_load_json() -> *const TkyTsGrammar;
+    safe fn tky_ts_load_markdown() -> *const TkyTsGrammar;
+    safe fn tky_ts_load_markdown_inline() -> *const TkyTsGrammar;
+    safe fn tky_ts_load_rust() -> *const TkyTsGrammar;
+    safe fn tky_ts_load_sql() -> *const TkyTsGrammar;
+    safe fn tky_ts_load_toml() -> *const TkyTsGrammar;
+    safe fn tky_ts_load_tsx() -> *const TkyTsGrammar;
+    safe fn tky_ts_load_typescript() -> *const TkyTsGrammar;
+    safe fn tky_ts_load_yaml() -> *const TkyTsGrammar;
+    safe fn tky_ts_load_zig() -> *const TkyTsGrammar;
+}
+
+fn linked_grammar(id: LanguageId) -> Option<&'static TkyTsGrammar> {
+    let ptr = match id {
+        LanguageId::Bash => tky_ts_load_bash(),
+        LanguageId::Css => tky_ts_load_css(),
+        LanguageId::Html => tky_ts_load_html(),
+        LanguageId::JavaScript => tky_ts_load_javascript(),
+        LanguageId::Json => tky_ts_load_json(),
+        LanguageId::Markdown => tky_ts_load_markdown(),
+        LanguageId::MarkdownInline => tky_ts_load_markdown_inline(),
+        LanguageId::Rust => tky_ts_load_rust(),
+        LanguageId::Sql => tky_ts_load_sql(),
+        LanguageId::Toml => tky_ts_load_toml(),
+        LanguageId::Tsx => tky_ts_load_tsx(),
+        LanguageId::TypeScript => tky_ts_load_typescript(),
+        LanguageId::Yaml => tky_ts_load_yaml(),
+        LanguageId::Zig => tky_ts_load_zig(),
+    };
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { &*ptr })
+    }
+}
+
+unsafe fn query_str(ptr: *const u8, len: usize) -> &'static str {
+    if len == 0 || ptr.is_null() {
+        ""
+    } else {
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }).unwrap_or("")
+    }
+}
+
+fn config_from_grammar(g: &'static TkyTsGrammar) -> Result<HighlightConfiguration, String> {
+    let name = unsafe { query_str(g.name, g.name_len) };
+    let highlights = unsafe { query_str(g.highlights, g.highlights_len) };
+    let injections = unsafe { query_str(g.injections, g.injections_len) };
+    let locals = unsafe { query_str(g.locals, g.locals_len) };
+    let language = unsafe { LanguageFn::from_raw(g.lang) }.into();
+    build_config(language, name, highlights, injections, locals)
+}
+
+const UNLINKED_GRAMMAR: &str = "highlight grammar is not linked: ";
+
+enum ConfigError {
+    Unlinked(&'static str),
+    Build(String),
+}
+
+fn load_config(id: LanguageId) -> Result<HighlightConfiguration, ConfigError> {
+    let Some(grammar) = linked_grammar(id) else {
+        return Err(ConfigError::Unlinked(id.canonical()));
+    };
+    config_from_grammar(grammar).map_err(ConfigError::Build)
+}
+
+fn config_slot(
+    id: LanguageId,
+    slot: &'static OnceLock<Result<HighlightConfiguration, ConfigError>>,
+) -> Result<&'static HighlightConfiguration, ConfigError> {
+    match slot.get_or_init(|| load_config(id)) {
+        Ok(cfg) => Ok(cfg),
+        Err(ConfigError::Unlinked(name)) => Err(ConfigError::Unlinked(*name)),
+        Err(ConfigError::Build(message)) => Err(ConfigError::Build((*message).clone())),
+    }
+}
+
+fn config_for(id: LanguageId) -> Result<&'static HighlightConfiguration, ConfigError> {
+    macro_rules! cached {
+        ($id:expr) => {{
+            static SLOT: OnceLock<Result<HighlightConfiguration, ConfigError>> = OnceLock::new();
+            config_slot($id, &SLOT)
+        }};
+    }
     match id {
-        LanguageId::Bash => {
-            static CFG: OnceLock<Result<HighlightConfiguration, String>> = OnceLock::new();
-            CFG.get_or_init(|| {
-                build_config(
-                    tree_sitter_bash::LANGUAGE.into(),
-                    "bash",
-                    tree_sitter_bash::HIGHLIGHT_QUERY,
-                    "",
-                    "",
-                )
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-        }
-        LanguageId::Css => {
-            static CFG: OnceLock<Result<HighlightConfiguration, String>> = OnceLock::new();
-            CFG.get_or_init(|| {
-                build_config(
-                    tree_sitter_css::LANGUAGE.into(),
-                    "css",
-                    tree_sitter_css::HIGHLIGHTS_QUERY,
-                    "",
-                    "",
-                )
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-        }
-        LanguageId::Html => {
-            static CFG: OnceLock<Result<HighlightConfiguration, String>> = OnceLock::new();
-            CFG.get_or_init(|| {
-                build_config(
-                    tree_sitter_html::LANGUAGE.into(),
-                    "html",
-                    tree_sitter_html::HIGHLIGHTS_QUERY,
-                    tree_sitter_html::INJECTIONS_QUERY,
-                    "",
-                )
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-        }
-        LanguageId::JavaScript => {
-            static CFG: OnceLock<Result<HighlightConfiguration, String>> = OnceLock::new();
-            CFG.get_or_init(|| {
-                let mut highlights = String::from(tree_sitter_javascript::HIGHLIGHT_QUERY);
-                highlights.push('\n');
-                highlights.push_str(tree_sitter_javascript::JSX_HIGHLIGHT_QUERY);
-                build_config(
-                    tree_sitter_javascript::LANGUAGE.into(),
-                    "javascript",
-                    &highlights,
-                    tree_sitter_javascript::INJECTIONS_QUERY,
-                    tree_sitter_javascript::LOCALS_QUERY,
-                )
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-        }
-        LanguageId::Json => {
-            static CFG: OnceLock<Result<HighlightConfiguration, String>> = OnceLock::new();
-            CFG.get_or_init(|| {
-                build_config(
-                    tree_sitter_json::LANGUAGE.into(),
-                    "json",
-                    tree_sitter_json::HIGHLIGHTS_QUERY,
-                    "",
-                    "",
-                )
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-        }
-        LanguageId::Markdown => {
-            static CFG: OnceLock<Result<HighlightConfiguration, String>> = OnceLock::new();
-            CFG.get_or_init(|| {
-                build_config(
-                    tree_sitter_md::LANGUAGE.into(),
-                    "markdown",
-                    tree_sitter_md::HIGHLIGHT_QUERY_BLOCK,
-                    tree_sitter_md::INJECTION_QUERY_BLOCK,
-                    "",
-                )
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-        }
-        LanguageId::MarkdownInline => {
-            static CFG: OnceLock<Result<HighlightConfiguration, String>> = OnceLock::new();
-            CFG.get_or_init(|| {
-                build_config(
-                    tree_sitter_md::INLINE_LANGUAGE.into(),
-                    "markdown_inline",
-                    tree_sitter_md::HIGHLIGHT_QUERY_INLINE,
-                    tree_sitter_md::INJECTION_QUERY_INLINE,
-                    "",
-                )
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-        }
-        LanguageId::Rust => {
-            static CFG: OnceLock<Result<HighlightConfiguration, String>> = OnceLock::new();
-            CFG.get_or_init(|| {
-                build_config(
-                    tree_sitter_rust::LANGUAGE.into(),
-                    "rust",
-                    tree_sitter_rust::HIGHLIGHTS_QUERY,
-                    tree_sitter_rust::INJECTIONS_QUERY,
-                    "",
-                )
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-        }
-        LanguageId::Sql => {
-            static CFG: OnceLock<Result<HighlightConfiguration, String>> = OnceLock::new();
-            CFG.get_or_init(|| {
-                build_config(
-                    tree_sitter_sequel::LANGUAGE.into(),
-                    "sql",
-                    tree_sitter_sequel::HIGHLIGHTS_QUERY,
-                    "",
-                    "",
-                )
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-        }
-        LanguageId::Toml => {
-            static CFG: OnceLock<Result<HighlightConfiguration, String>> = OnceLock::new();
-            CFG.get_or_init(|| {
-                build_config(
-                    tree_sitter_toml_ng::LANGUAGE.into(),
-                    "toml",
-                    tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
-                    "",
-                    "",
-                )
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-        }
-        LanguageId::Tsx => {
-            static CFG: OnceLock<Result<HighlightConfiguration, String>> = OnceLock::new();
-            CFG.get_or_init(|| {
-                let mut highlights = String::from(tree_sitter_javascript::HIGHLIGHT_QUERY);
-                highlights.push('\n');
-                highlights.push_str(tree_sitter_javascript::JSX_HIGHLIGHT_QUERY);
-                highlights.push('\n');
-                highlights.push_str(tree_sitter_typescript::HIGHLIGHTS_QUERY);
-                build_config(
-                    tree_sitter_typescript::LANGUAGE_TSX.into(),
-                    "tsx",
-                    &highlights,
-                    "",
-                    tree_sitter_typescript::LOCALS_QUERY,
-                )
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-        }
-        LanguageId::TypeScript => {
-            static CFG: OnceLock<Result<HighlightConfiguration, String>> = OnceLock::new();
-            CFG.get_or_init(|| {
-                let mut highlights = String::from(tree_sitter_javascript::HIGHLIGHT_QUERY);
-                highlights.push('\n');
-                highlights.push_str(tree_sitter_typescript::HIGHLIGHTS_QUERY);
-                build_config(
-                    tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-                    "typescript",
-                    &highlights,
-                    "",
-                    tree_sitter_typescript::LOCALS_QUERY,
-                )
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-        }
-        LanguageId::Yaml => {
-            static CFG: OnceLock<Result<HighlightConfiguration, String>> = OnceLock::new();
-            CFG.get_or_init(|| {
-                build_config(
-                    tree_sitter_yaml::LANGUAGE.into(),
-                    "yaml",
-                    tree_sitter_yaml::HIGHLIGHTS_QUERY,
-                    "",
-                    "",
-                )
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-        }
-        LanguageId::Zig => {
-            static CFG: OnceLock<Result<HighlightConfiguration, String>> = OnceLock::new();
-            CFG.get_or_init(|| {
-                build_config(
-                    tree_sitter_zig::LANGUAGE.into(),
-                    "zig",
-                    tree_sitter_zig::HIGHLIGHTS_QUERY,
-                    tree_sitter_zig::INJECTIONS_QUERY,
-                    "",
-                )
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-        }
+        LanguageId::Bash => cached!(LanguageId::Bash),
+        LanguageId::Css => cached!(LanguageId::Css),
+        LanguageId::Html => cached!(LanguageId::Html),
+        LanguageId::JavaScript => cached!(LanguageId::JavaScript),
+        LanguageId::Json => cached!(LanguageId::Json),
+        LanguageId::Markdown => cached!(LanguageId::Markdown),
+        LanguageId::MarkdownInline => cached!(LanguageId::MarkdownInline),
+        LanguageId::Rust => cached!(LanguageId::Rust),
+        LanguageId::Sql => cached!(LanguageId::Sql),
+        LanguageId::Toml => cached!(LanguageId::Toml),
+        LanguageId::Tsx => cached!(LanguageId::Tsx),
+        LanguageId::TypeScript => cached!(LanguageId::TypeScript),
+        LanguageId::Yaml => cached!(LanguageId::Yaml),
+        LanguageId::Zig => cached!(LanguageId::Zig),
     }
 }
 
@@ -447,7 +358,15 @@ pub fn highlight_source(
     if source.is_empty() {
         return Ok((id.canonical(), Vec::new()));
     }
-    let config = config_for(id).map_err(HighlightError::ParseFailed)?;
+    let config = match config_for(id) {
+        Ok(config) => config,
+        Err(ConfigError::Unlinked(name)) => {
+            return Err(HighlightError::UnsupportedLanguage(format!(
+                "{UNLINKED_GRAMMAR}{name}"
+            )));
+        }
+        Err(ConfigError::Build(message)) => return Err(HighlightError::ParseFailed(message)),
+    };
     let bytes = source.as_bytes();
     let src_len = bytes.len();
     let cancel_flag = AtomicUsize::new(0);
@@ -629,6 +548,50 @@ pub extern "C" fn tky_treesitter_languages() -> *const c_char {
 }
 
 #[cfg(test)]
+unsafe extern "C" {
+    safe fn tky_ts_anchor_bash() -> *const TkyTsGrammar;
+    safe fn tky_ts_anchor_css() -> *const TkyTsGrammar;
+    safe fn tky_ts_anchor_html() -> *const TkyTsGrammar;
+    safe fn tky_ts_anchor_javascript() -> *const TkyTsGrammar;
+    safe fn tky_ts_anchor_json() -> *const TkyTsGrammar;
+    safe fn tky_ts_anchor_markdown() -> *const TkyTsGrammar;
+    safe fn tky_ts_anchor_markdown_inline() -> *const TkyTsGrammar;
+    safe fn tky_ts_anchor_rust() -> *const TkyTsGrammar;
+    safe fn tky_ts_anchor_sql() -> *const TkyTsGrammar;
+    safe fn tky_ts_anchor_toml() -> *const TkyTsGrammar;
+    safe fn tky_ts_anchor_tsx() -> *const TkyTsGrammar;
+    safe fn tky_ts_anchor_typescript() -> *const TkyTsGrammar;
+    safe fn tky_ts_anchor_yaml() -> *const TkyTsGrammar;
+    safe fn tky_ts_anchor_zig() -> *const TkyTsGrammar;
+}
+
+#[cfg(test)]
+#[allow(unused_extern_crates)]
+extern crate tky_ts_bash;
+#[cfg(test)]
+extern crate tky_ts_css;
+#[cfg(test)]
+extern crate tky_ts_html;
+#[cfg(test)]
+extern crate tky_ts_javascript;
+#[cfg(test)]
+extern crate tky_ts_json;
+#[cfg(test)]
+extern crate tky_ts_markdown;
+#[cfg(test)]
+extern crate tky_ts_rust;
+#[cfg(test)]
+extern crate tky_ts_sql;
+#[cfg(test)]
+extern crate tky_ts_toml;
+#[cfg(test)]
+extern crate tky_ts_typescript;
+#[cfg(test)]
+extern crate tky_ts_yaml;
+#[cfg(test)]
+extern crate tky_ts_zig;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -636,6 +599,29 @@ mod tests {
         assert!(!ptr.is_null());
         let raw = unsafe { CStr::from_ptr(ptr) }.to_str().expect("utf8 json");
         serde_json::from_str(raw).expect("valid json")
+    }
+
+    #[test]
+    fn grammar_anchors_are_present_in_tests() {
+        let anchors = [
+            tky_ts_anchor_bash as unsafe extern "C" fn() -> *const TkyTsGrammar,
+            tky_ts_anchor_css,
+            tky_ts_anchor_html,
+            tky_ts_anchor_javascript,
+            tky_ts_anchor_json,
+            tky_ts_anchor_markdown,
+            tky_ts_anchor_markdown_inline,
+            tky_ts_anchor_rust,
+            tky_ts_anchor_sql,
+            tky_ts_anchor_toml,
+            tky_ts_anchor_tsx,
+            tky_ts_anchor_typescript,
+            tky_ts_anchor_yaml,
+            tky_ts_anchor_zig,
+        ];
+        for anchor in anchors {
+            assert!(!unsafe { anchor() }.is_null());
+        }
     }
 
     #[test]

@@ -79,7 +79,13 @@ let
       ''
       + lib.optionalString awsLc "unset AWS_LC_SYS_USE_SYSTEM\n"
       + lib.optionalString (name == "tky-sqlite-bridge") "unset LIBSQLITE3_SYS_USE_PKG_CONFIG\n"
-      + lib.optionalString (name == "tky-compress-bridge") "unset ZSTD_SYS_USE_PKG_CONFIG\n";
+      + lib.optionalString (name == "tky-compress-bridge") "unset ZSTD_SYS_USE_PKG_CONFIG\n"
+      + lib.optionalString (name == "tky-crypto-bridge") ''
+        export AWS_LC_SYS_CFLAGS="-ffunction-sections -fdata-sections"
+      ''
+      + lib.optionalString (name == "tky-treesitter-bridge") ''
+        export RUSTFLAGS="-C lto=off -C embed-bitcode=no -C codegen-units=1"
+      '';
       postPatch = lib.optionalString uiOffscreen ''
         cp -R ${lib.cleanSource ./bridges/tky-offscreen-core} ./tky-offscreen-core
         chmod -R u+w tky-offscreen-core
@@ -91,6 +97,19 @@ let
       cargoBuildFlags = [
         "-p"
         name
+      ] ++ lib.optionals (name == "tky-treesitter-bridge") [
+        "-p" "tky-ts-bash"
+        "-p" "tky-ts-css"
+        "-p" "tky-ts-html"
+        "-p" "tky-ts-javascript"
+        "-p" "tky-ts-json"
+        "-p" "tky-ts-markdown"
+        "-p" "tky-ts-rust"
+        "-p" "tky-ts-sql"
+        "-p" "tky-ts-toml"
+        "-p" "tky-ts-typescript"
+        "-p" "tky-ts-yaml"
+        "-p" "tky-ts-zig"
       ];
       doCheck = false;
       dontStrip = true;
@@ -99,6 +118,39 @@ let
         mkdir -p "$out/lib" "$out/include"
         install -m644 "$(find target -path '*/release/${archive}' -print -quit)" "$out/lib/${archive}"
         ${lib.optionalString (name != "tky-crypto-bridge") ''cp include/*.h "$out/include/"''}
+        ${lib.optionalString (name == "tky-treesitter-bridge") ''
+          tswork="$(mktemp -d)"
+          mkdir -p "$tswork/objs"
+          find target -path '*/release/libtky_ts_*.rlib' -type f > "$tswork/rlibs.txt"
+          find target -path '*/release/deps/libtree_sitter_*.rlib' -type f ! -name 'libtree_sitter_language-*.rlib' ! -name 'libtree_sitter_highlight-*.rlib' >> "$tswork/rlibs.txt"
+          idx=0
+          while IFS= read -r rlib; do
+            [ -n "$rlib" ] || continue
+            idx=$((idx + 1))
+            sub="$tswork/r$idx"
+            mkdir -p "$sub"
+            llvm-ar t "$rlib" > "$sub/members.txt"
+            : > "$sub/objs.txt"
+            while IFS= read -r member; do
+              case "$member" in
+                *.o) printf '%s\n' "$member" >> "$sub/objs.txt" ;;
+              esac
+            done < "$sub/members.txt"
+            if [ -s "$sub/objs.txt" ]; then
+              xargs -d '\n' -n 64 -r llvm-ar x --output="$sub" "$rlib" < "$sub/objs.txt"
+            fi
+            for obj in "$sub"/*.o; do
+              [ -f "$obj" ] || continue
+              base=''${obj##*/}
+              cp "$obj" "$tswork/objs/g''${idx}__$base"
+            done
+          done < "$tswork/rlibs.txt"
+          find "$tswork/objs" -maxdepth 1 -type f | LC_ALL=C sort > "$tswork/add.txt"
+          if [ -s "$tswork/add.txt" ]; then
+            xargs -d '\n' -n 64 -r llvm-ar r "$out/lib/${archive}" < "$tswork/add.txt"
+          fi
+          rm -rf "$tswork"
+        ''}
         ${stripArchive archive}
         runHook postInstall
       '';

@@ -633,6 +633,220 @@ pub unsafe extern "C" fn tky_crypto_rsa_raw(
     )
 }
 
+/// Tky value word. `lo` is the tag (3 = object) and `hi` is the payload.
+#[cfg(feature = "c-abi")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TkyVal {
+    lo: u64,
+    hi: u64,
+}
+
+#[cfg(all(feature = "c-abi", not(test)))]
+unsafe extern "C" {
+    fn tky_str_new(data: *const u8, len: usize) -> TkyVal;
+    fn tky_box_new_move_obj(kind: u32, tag: u32, nfields: u32, fields: *const TkyVal) -> *mut u8;
+}
+
+#[cfg(all(feature = "c-abi", test))]
+fn tky_str_new(data: *const u8, len: usize) -> TkyVal {
+    let _ = (data, len);
+    TkyVal { lo: 0, hi: 0 }
+}
+
+#[cfg(all(feature = "c-abi", test))]
+fn tky_box_new_move_obj(kind: u32, tag: u32, nfields: u32, fields: *const TkyVal) -> *mut u8 {
+    let _ = (kind, tag, nfields, fields);
+    std::ptr::null_mut()
+}
+
+#[cfg(feature = "c-abi")]
+fn tky_view(v: TkyVal) -> &'static [u8] {
+    let mut cur = v;
+    let mut depth = 0;
+    while depth < 8 {
+        if (cur.lo as u32) != 3 || cur.hi == 0 {
+            break;
+        }
+        let obj = cur.hi as *const u8;
+        // Object header: rc at 0, kind at 8. String and buffer lengths sit at 24.
+        let kind = unsafe { std::ptr::read_unaligned(obj.add(8) as *const u32) };
+        if kind == 1 {
+            let len = unsafe { std::ptr::read_unaligned(obj.add(24) as *const usize) };
+            if len == 0 {
+                return b"";
+            }
+            return unsafe { std::slice::from_raw_parts(obj.add(32), len) };
+        }
+        if kind == 25 {
+            let len = unsafe { std::ptr::read_unaligned(obj.add(24) as *const usize) };
+            let data = unsafe { std::ptr::read_unaligned(obj.add(40) as *const *const u8) };
+            if data.is_null() || len == 0 {
+                return b"";
+            }
+            return unsafe { std::slice::from_raw_parts(data, len) };
+        }
+        if kind == 2 {
+            let nfields = unsafe { std::ptr::read_unaligned(obj.add(24) as *const u32) };
+            if nfields < 1 {
+                break;
+            }
+            cur = unsafe { std::ptr::read_unaligned(obj.add(32) as *const TkyVal) };
+            depth += 1;
+            continue;
+        }
+        break;
+    }
+    b""
+}
+
+#[cfg(feature = "c-abi")]
+fn tky_raw_record(buf: &[u8], written: usize) -> TkyVal {
+    let len = if written > buf.len() { 0 } else { written };
+    let s = unsafe { tky_str_new(buf.as_ptr(), len) };
+    let fields = [s];
+    let obj = unsafe { tky_box_new_move_obj(2, 0, 1, fields.as_ptr()) };
+    TkyVal {
+        lo: 3,
+        hi: obj as u64,
+    }
+}
+
+#[cfg(feature = "c-abi")]
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_crypto_value_sha256(
+    _op: i64,
+    a: TkyVal,
+    _b: TkyVal,
+    _c: TkyVal,
+    _n: i64,
+) -> TkyVal {
+    let mut out = [0u8; 32];
+    let n = sha256_into(tky_view(a), &mut out);
+    tky_raw_record(&out, n)
+}
+
+#[cfg(feature = "c-abi")]
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_crypto_value_sha512(
+    _op: i64,
+    a: TkyVal,
+    _b: TkyVal,
+    _c: TkyVal,
+    _n: i64,
+) -> TkyVal {
+    let mut out = [0u8; 64];
+    let n = sha512_into(tky_view(a), &mut out);
+    tky_raw_record(&out, n)
+}
+
+#[cfg(feature = "c-abi")]
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_crypto_value_hmac(
+    op: i64,
+    a: TkyVal,
+    b: TkyVal,
+    _c: TkyVal,
+    _n: i64,
+) -> TkyVal {
+    let mut out = [0u8; 64];
+    let n = hmac_into(op, tky_view(a), tky_view(b), &mut out);
+    tky_raw_record(&out, n)
+}
+
+#[cfg(feature = "c-abi")]
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_crypto_value_ct_eq(
+    _op: i64,
+    a: TkyVal,
+    b: TkyVal,
+    _c: TkyVal,
+    _n: i64,
+) -> TkyVal {
+    let mut out = [0u8; 1];
+    let n = ct_eq_into(tky_view(a), tky_view(b), &mut out);
+    tky_raw_record(&out, n)
+}
+
+#[cfg(feature = "c-abi")]
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_crypto_value_ed25519(
+    op: i64,
+    a: TkyVal,
+    b: TkyVal,
+    c: TkyVal,
+    _n: i64,
+) -> TkyVal {
+    let mut out = [0u8; 64];
+    let n = ed25519_into(op, tky_view(a), tky_view(b), tky_view(c), &mut out);
+    tky_raw_record(&out, n)
+}
+
+#[cfg(feature = "c-abi")]
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_crypto_value_hkdf(
+    _op: i64,
+    a: TkyVal,
+    b: TkyVal,
+    _c: TkyVal,
+    nlen: i64,
+) -> TkyVal {
+    let mut out = [0u8; 8160];
+    let n = hkdf_into(tky_view(a), tky_view(b), nlen, &mut out);
+    tky_raw_record(&out, n)
+}
+
+#[cfg(feature = "c-abi")]
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_crypto_value_legacy(
+    op: i64,
+    a: TkyVal,
+    _b: TkyVal,
+    _c: TkyVal,
+    _n: i64,
+) -> TkyVal {
+    let mut out = [0u8; 20];
+    let n = legacy_hash_into(op, tky_view(a), &mut out);
+    tky_raw_record(&out, n)
+}
+
+#[cfg(feature = "c-abi")]
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_crypto_value_chacha20(
+    _op: i64,
+    a: TkyVal,
+    _b: TkyVal,
+    _c: TkyVal,
+    n: i64,
+) -> TkyVal {
+    let mut out = [0u8; 64];
+    let written = chacha20_into(tky_view(a), n, &mut out);
+    tky_raw_record(&out, written)
+}
+
+#[cfg(feature = "c-abi")]
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_crypto_value_rsa(
+    op: i64,
+    a: TkyVal,
+    b: TkyVal,
+    c: TkyVal,
+    _n: i64,
+) -> TkyVal {
+    let mut out = [0u8; 1024];
+    let n = rsa_into(op, tky_view(a), tky_view(b), tky_view(c), &mut out);
+    tky_raw_record(&out, n)
+}
+
 /// # Safety
 /// Inputs must point to readable buffers of the specified lengths, even for
 /// empty inputs. Output must have capacity for cap bytes and not alias inputs.

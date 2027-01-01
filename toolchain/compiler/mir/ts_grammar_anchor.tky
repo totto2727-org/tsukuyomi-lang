@@ -1,0 +1,682 @@
+-- Link only the Tree-sitter grammars a constant language argument can reach.
+-- Each grammar object exports tky_ts_anchor_<lang>. The bridge loads that symbol
+-- with dlsym, so a strong call emitted here is what pulls the archive member.
+-- Per-package MIR is cached before this pass. Incremental build and tky test
+-- must run it on the assembled live program, or the calls never reach codegen.
+
+record TsFacts {
+  defK : MutableMap String Int,
+  defX : MutableMap String Int,
+  defY : MutableMap String Int,
+  defS : MutableMap String String,
+  ident : MutableMap String String,
+  joins : MutableArray TsJoin
+}
+
+record TsJoin {
+  dst : Int,
+  locals : Array Int
+}
+
+record TsOpImpl {
+  slot : Int,
+  op : Int,
+  symbol : String
+}
+
+record TsBoxDef {
+  local : Int,
+  fields : Array Int
+}
+
+record TsCallee {
+  kind : Int,
+  slot : Int,
+  op : Int,
+  symbol : String
+}
+
+fn tsNewFacts : Unit -> TsFacts with { Mut }
+fn tsNewFacts () =
+  TsFacts {
+    defK = @mutableMap.new (),
+    defX = @mutableMap.new (),
+    defY = @mutableMap.new (),
+    defS = @mutableMap.new (),
+    ident = @mutableMap.new (),
+    joins = @mutableArray.new ()
+  }
+
+fn tsK : Int -> String
+fn tsK id = @int.toString id
+
+fn tsReachKey : String -> String -> Int -> String
+fn tsReachKey sym kind idx = sym ++ "#" ++ kind ++ "#" ++ @int.toString idx
+
+fn tsNote : TsFacts -> Int -> Int -> Int -> Int -> String -> String -> Unit with { Mut }
+fn tsNote facts local kind x y str ident =
+  let k = tsK local
+  let _ = @mutableMap.set facts.defK k kind
+  let _ = @mutableMap.set facts.defX k x
+  let _ = @mutableMap.set facts.defY k y
+  let _ = @mutableMap.set facts.defS k str
+  @mutableMap.set facts.ident k ident
+
+fn tsLowerByte : Int -> Int
+fn tsLowerByte b =
+  if b >= 65 && b <= 90 then b + 32 else b
+
+fn tsEqIgnoreLoop : String -> String -> Int -> Int -> Bool
+fn tsEqIgnoreLoop a b i n =
+  if i >= n then true
+  else if tsLowerByte (@str.byteAtOr a i (-1)) != tsLowerByte (@str.byteAtOr b i (-1)) then false
+  else tsEqIgnoreLoop a b (i + 1) n
+
+fn tsEqIgnore : String -> String -> Bool
+fn tsEqIgnore a b =
+  let n = @str.len a
+  if n != @str.len b then false else tsEqIgnoreLoop a b 0 n
+
+fn tsCanonical : String -> String
+fn tsCanonical raw =
+  let t = @str.trim raw
+  if tsEqIgnore t "bash" || tsEqIgnore t "sh" || tsEqIgnore t "zsh" || tsEqIgnore t "shell" || tsEqIgnore t "shellscript" then "bash"
+  else if tsEqIgnore t "css" || tsEqIgnore t "scss" then "css"
+  else if tsEqIgnore t "html" || tsEqIgnore t "htm" || tsEqIgnore t "xhtml" then "html"
+  else if tsEqIgnore t "javascript" || tsEqIgnore t "js" || tsEqIgnore t "mjs" || tsEqIgnore t "cjs" || tsEqIgnore t "jsx" then "javascript"
+  else if tsEqIgnore t "json" || tsEqIgnore t "jsonc" then "json"
+  else if tsEqIgnore t "markdown" || tsEqIgnore t "md" then "markdown"
+  else if tsEqIgnore t "markdown_inline" || tsEqIgnore t "markdown-inline" then "markdown_inline"
+  else if tsEqIgnore t "rust" || tsEqIgnore t "rs" then "rust"
+  else if tsEqIgnore t "sql" || tsEqIgnore t "pgsql" || tsEqIgnore t "postgres" || tsEqIgnore t "postgresql" || tsEqIgnore t "sqlite" then "sql"
+  else if tsEqIgnore t "toml" then "toml"
+  else if tsEqIgnore t "tsx" then "tsx"
+  else if tsEqIgnore t "typescript" || tsEqIgnore t "ts" || tsEqIgnore t "mts" || tsEqIgnore t "cts" then "typescript"
+  else if tsEqIgnore t "yaml" || tsEqIgnore t "yml" then "yaml"
+  else if tsEqIgnore t "zig" then "zig"
+  else ""
+
+fn tsScanStmt : MirStmt -> Bool
+fn tsScanStmt s =
+  match s with
+    | MCallForeign _ sym _ _ -> sym == "tky_treesitter_highlight"
+    | MIf _ tb eb _ _ _ ->
+      if tsScanStmts tb 0 (@array.len tb) then true else tsScanStmts eb 0 (@array.len eb)
+    | MMatch _ arms _ -> tsScanArms arms 0 (@array.len arms)
+    | MCatch tb _ _ arms _ ->
+      if tsScanStmts tb 0 (@array.len tb) then true else tsScanCatch arms 0 (@array.len arms)
+    | MWithLayerEnv _ _ _ body -> tsScanStmts body 0 (@array.len body)
+    | MStripMinedLoop _ _ _ _ _ body -> tsScanStmts body 0 (@array.len body)
+    | _ -> false
+
+fn tsScanStmts : Array MirStmt -> Int -> Int -> Bool
+fn tsScanStmts stmts lo hi =
+  if lo < 0 || lo >= hi || lo >= @array.len stmts then false
+  else if hi - lo == 1 then tsScanStmt (@array.at stmts lo)
+  else
+    let mid = lo + (hi - lo) / 2
+    if tsScanStmts stmts lo mid then true else tsScanStmts stmts mid hi
+
+fn tsScanArms : Array MirMatchArm -> Int -> Int -> Bool
+fn tsScanArms arms i n =
+  if i < 0 || i >= n || i >= @array.len arms then false
+  else if tsScanStmts (@array.at arms i).body 0 (@array.len (@array.at arms i).body) then true
+  else tsScanArms arms (i + 1) n
+
+fn tsScanCatch : Array MirCatchArm -> Int -> Int -> Bool
+fn tsScanCatch arms i n =
+  if i < 0 || i >= n || i >= @array.len arms then false
+  else if tsScanStmts (@array.at arms i).body 0 (@array.len (@array.at arms i).body) then true
+  else tsScanCatch arms (i + 1) n
+
+fn tsScanFns : Array MirFn -> Int -> Int -> Bool
+fn tsScanFns fns lo hi =
+  if lo < 0 || lo >= hi || lo >= @array.len fns then false
+  else if hi - lo == 1 then tsScanStmts (@array.at fns lo).body 0 (@array.len (@array.at fns lo).body)
+  else
+    let mid = lo + (hi - lo) / 2
+    if tsScanFns fns lo mid then true else tsScanFns fns mid hi
+
+fn tsScanClos : Array MirClosureFn -> Int -> Int -> Bool
+fn tsScanClos cs lo hi =
+  if lo < 0 || lo >= hi || lo >= @array.len cs then false
+  else if hi - lo == 1 then tsScanStmts (@array.at cs lo).body 0 (@array.len (@array.at cs lo).body)
+  else
+    let mid = lo + (hi - lo) / 2
+    if tsScanClos cs lo mid then true else tsScanClos cs mid hi
+
+fn tsProgHasHighlight : MirProgram -> Bool
+fn tsProgHasHighlight prog =
+  if tsScanFns prog.functions 0 (@array.len prog.functions) then true
+  else tsScanClos prog.closures 0 (@array.len prog.closures)
+
+fn tsArmResults : Array MirMatchArm -> Int -> Int -> MutableArray Int -> Array Int with { Mut }
+fn tsArmResults arms i n out =
+  if i < 0 || i >= n || i >= @array.len arms then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (@array.at arms i).resultVal
+    tsArmResults arms (i + 1) n out
+
+fn tsLearnArms : TsFacts -> Array MirMatchArm -> Int -> Int -> Unit with { Mut }
+fn tsLearnArms facts arms i n =
+  if i < 0 || i >= n || i >= @array.len arms then ()
+  else
+    let _ = tsLearnStmts facts (@array.at arms i).body 0 (@array.len (@array.at arms i).body)
+    tsLearnArms facts arms (i + 1) n
+
+fn tsLearnCatch : TsFacts -> Array MirCatchArm -> Int -> Int -> Unit with { Mut }
+fn tsLearnCatch facts arms i n =
+  if i < 0 || i >= n || i >= @array.len arms then ()
+  else
+    let _ = tsLearnStmts facts (@array.at arms i).body 0 (@array.len (@array.at arms i).body)
+    tsLearnCatch facts arms (i + 1) n
+
+fn tsLearnStmt : TsFacts -> MirStmt -> Unit with { Mut }
+fn tsLearnStmt facts s =
+  match s with
+    | MConstStr dst str -> tsNote facts dst 7 0 0 str ""
+    | MAssignCopy dst (PLocal src) ->
+      let _ = tsNote facts dst 1 src 0 "" (@mutableMap.getOr facts.ident (tsK src) "")
+      ()
+    | MAssignCopy dst (PParam p) -> tsNote facts dst 2 p 0 "" ""
+    | MAssignCopy dst (PCapture c) -> tsNote facts dst 3 c 0 "" ""
+    | MMakeClosure dst sym _ -> tsNote facts dst 9 0 0 sym "s"
+    | MCapGetOp dst slot op _ -> tsNote facts dst 8 slot op "" "a"
+    | MIf _ tb eb dst tv ev ->
+      let _ = tsLearnStmts facts tb 0 (@array.len tb)
+      let _ = tsLearnStmts facts eb 0 (@array.len eb)
+      let _ = tsNote facts dst 4 tv ev "" ""
+      @mutableArray.push facts.joins (TsJoin { dst = dst, locals = [tv, ev] })
+    | MMatch _ arms dst ->
+      let _ = tsLearnArms facts arms 0 (@array.len arms)
+      let locs = tsArmResults arms 0 (@array.len arms) (@mutableArray.new ())
+      let _ = tsNote facts dst 0 0 0 "" ""
+      @mutableArray.push facts.joins (TsJoin { dst = dst, locals = locs })
+    | MCatch tb _ _ arms _ ->
+      let _ = tsLearnStmts facts tb 0 (@array.len tb)
+      tsLearnCatch facts arms 0 (@array.len arms)
+    | MWithLayerEnv _ _ _ body -> tsLearnStmts facts body 0 (@array.len body)
+    | MStripMinedLoop _ _ _ _ _ body -> tsLearnStmts facts body 0 (@array.len body)
+    | _ ->
+      let (_, defId) = collectSimpleStmtUsesDef s
+      if defId >= 0 then tsNote facts defId 0 0 0 "" "" else ()
+
+fn tsLearnStmts : TsFacts -> Array MirStmt -> Int -> Int -> Unit with { Mut }
+fn tsLearnStmts facts stmts i n =
+  if i < 0 || i >= n || i >= @array.len stmts then ()
+  else
+    let _ = tsLearnStmt facts (@array.at stmts i)
+    tsLearnStmts facts stmts (i + 1) n
+
+fn tsAddLocal : MutableArray Int -> MutableMap String Int -> Int -> Unit with { Mut }
+fn tsAddLocal wl seen id =
+  if id < 0 then ()
+  else if @mutableMap.has seen (tsK id) then ()
+  else
+    let _ = @mutableMap.set seen (tsK id) 1
+    @mutableArray.push wl id
+
+fn tsAddLocals : MutableArray Int -> MutableMap String Int -> Array Int -> Int -> Unit with { Mut }
+fn tsAddLocals wl seen xs i =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let _ = tsAddLocal wl seen (@array.at xs i)
+    tsAddLocals wl seen xs (i + 1)
+
+fn tsMark : MutableMap String Int -> String -> Ref -> Unit with { Mut }
+fn tsMark reach key changed =
+  if @mutableMap.has reach key then ()
+  else
+    let _ = @mutableMap.set reach key 1
+    @ref.set changed 1
+
+fn tsChaseJoins : MutableArray TsJoin -> MutableArray Int -> MutableMap String Int -> Int -> Int -> Unit with { Mut }
+fn tsChaseJoins joins wl seen id i =
+  if i < 0 || i >= @mutableArray.len joins then ()
+  else
+    let j = @mutableArray.at joins i
+    let _ = if j.dst == id then tsAddLocals wl seen j.locals 0 else ()
+    tsChaseJoins joins wl seen id (i + 1)
+
+fn tsDrain : MutableArray Int -> Int -> TsFacts -> MutableMap String Int -> MutableMap String Int -> String -> Int -> Int -> Ref -> Unit with { Mut }
+fn tsDrain wl idx facts reach seen sym paramCount captureCount changed =
+  if idx < 0 || idx >= @mutableArray.len wl then ()
+  else
+    let id = @mutableArray.at wl idx
+    let k = tsK id
+    let kind = @mutableMap.getOr facts.defK k 0
+    let x = @mutableMap.getOr facts.defX k (-1)
+    let _ =
+      if kind == 1 then tsAddLocal wl seen x
+      else if kind == 2 then
+        if x >= 0 && x < paramCount then tsMark reach (tsReachKey sym "p" x) changed else ()
+      else if kind == 3 then
+        if x >= 0 && x < captureCount then tsMark reach (tsReachKey sym "c" x) changed else ()
+      else ()
+    let _ = tsChaseJoins facts.joins wl seen id 0
+    tsDrain wl (idx + 1) facts reach seen sym paramCount captureCount changed
+
+fn tsSeedIdx : String -> String -> Array Int -> MutableMap String Int -> MutableArray Int -> MutableMap String Int -> Int -> Unit with { Mut }
+fn tsSeedIdx sym kind args reach wl seen i =
+  if i < 0 || i >= @array.len args then ()
+  else
+    let _ =
+      if @mutableMap.has reach (tsReachKey sym kind i) then tsAddLocal wl seen (@array.at args i) else ()
+    tsSeedIdx sym kind args reach wl seen (i + 1)
+
+fn tsSeedCap : Int -> Int -> Array Int -> MutableMap String Int -> MutableArray TsOpImpl -> MutableArray Int -> MutableMap String Int -> Int -> Unit with { Mut }
+fn tsSeedCap slot op args reach ops wl seen i =
+  if i < 0 || i >= @mutableArray.len ops then ()
+  else
+    let impl = @mutableArray.at ops i
+    let _ =
+      if impl.slot == slot && impl.op == op then tsSeedIdx impl.symbol "p" args reach wl seen 0 else ()
+    tsSeedCap slot op args reach ops wl seen (i + 1)
+
+fn tsResolve : TsFacts -> Int -> Int -> TsCallee with { Mut }
+fn tsResolve facts local depth =
+  if depth > 12 || local < 0 then TsCallee { kind = 0, slot = 0, op = 0, symbol = "" }
+  else
+    let k = tsK local
+    let kind = @mutableMap.getOr facts.defK k 0
+    if kind == 9 then TsCallee { kind = 9, slot = 0, op = 0, symbol = @mutableMap.getOr facts.defS k "" }
+    else if kind == 8 then TsCallee { kind = 8, slot = @mutableMap.getOr facts.defX k 0, op = @mutableMap.getOr facts.defY k 0, symbol = "" }
+    else if kind == 1 then tsResolve facts (@mutableMap.getOr facts.defX k (-1)) (depth + 1)
+    else TsCallee { kind = 0, slot = 0, op = 0, symbol = "" }
+
+fn tsSeedClosure : TsFacts -> Int -> Array Int -> MutableMap String Int -> MutableArray TsOpImpl -> MutableArray Int -> MutableMap String Int -> Unit with { Mut }
+fn tsSeedClosure facts cl args reach ops wl seen =
+  let cal = tsResolve facts cl 0
+  if cal.kind == 9 then tsSeedIdx cal.symbol "p" args reach wl seen 0
+  else if cal.kind == 8 then tsSeedCap cal.slot cal.op args reach ops wl seen 0
+  else ()
+
+fn tsSeedStmt : String -> TsFacts -> MutableMap String Int -> MutableArray TsOpImpl -> MutableArray Int -> MutableMap String Int -> MirStmt -> Unit with { Mut }
+fn tsSeedStmt sym facts reach ops wl seen s =
+  match s with
+    | MCallForeign _ csym args _ ->
+      if csym == "tky_treesitter_highlight" && @array.len args > 0 then
+        tsAddLocal wl seen (@array.at args 0).local
+      else ()
+    | MCallDirect _ callee args _ -> tsSeedIdx callee "p" args reach wl seen 0
+    | MCallClosure _ cl args _ -> tsSeedClosure facts cl args reach ops wl seen
+    | MMakeClosure _ csym caps -> tsSeedIdx csym "c" caps reach wl seen 0
+    | MIf _ tb eb _ _ _ ->
+      let _ = tsSeedStmts sym facts reach ops wl seen tb 0 (@array.len tb)
+      tsSeedStmts sym facts reach ops wl seen eb 0 (@array.len eb)
+    | MMatch _ arms _ -> tsSeedArms sym facts reach ops wl seen arms 0 (@array.len arms)
+    | MCatch tb _ _ arms _ ->
+      let _ = tsSeedStmts sym facts reach ops wl seen tb 0 (@array.len tb)
+      tsSeedCatch sym facts reach ops wl seen arms 0 (@array.len arms)
+    | MWithLayerEnv _ _ _ body -> tsSeedStmts sym facts reach ops wl seen body 0 (@array.len body)
+    | MStripMinedLoop _ _ _ _ _ body -> tsSeedStmts sym facts reach ops wl seen body 0 (@array.len body)
+    | _ -> ()
+
+fn tsSeedStmts : String -> TsFacts -> MutableMap String Int -> MutableArray TsOpImpl -> MutableArray Int -> MutableMap String Int -> Array MirStmt -> Int -> Int -> Unit with { Mut }
+fn tsSeedStmts sym facts reach ops wl seen stmts i n =
+  if i < 0 || i >= n || i >= @array.len stmts then ()
+  else
+    let _ = tsSeedStmt sym facts reach ops wl seen (@array.at stmts i)
+    tsSeedStmts sym facts reach ops wl seen stmts (i + 1) n
+
+fn tsSeedArms : String -> TsFacts -> MutableMap String Int -> MutableArray TsOpImpl -> MutableArray Int -> MutableMap String Int -> Array MirMatchArm -> Int -> Int -> Unit with { Mut }
+fn tsSeedArms sym facts reach ops wl seen arms i n =
+  if i < 0 || i >= n || i >= @array.len arms then ()
+  else
+    let _ = tsSeedStmts sym facts reach ops wl seen (@array.at arms i).body 0 (@array.len (@array.at arms i).body)
+    tsSeedArms sym facts reach ops wl seen arms (i + 1) n
+
+fn tsSeedCatch : String -> TsFacts -> MutableMap String Int -> MutableArray TsOpImpl -> MutableArray Int -> MutableMap String Int -> Array MirCatchArm -> Int -> Int -> Unit with { Mut }
+fn tsSeedCatch sym facts reach ops wl seen arms i n =
+  if i < 0 || i >= n || i >= @array.len arms then ()
+  else
+    let _ = tsSeedStmts sym facts reach ops wl seen (@array.at arms i).body 0 (@array.len (@array.at arms i).body)
+    tsSeedCatch sym facts reach ops wl seen arms (i + 1) n
+
+fn tsPropagate : String -> Array MirStmt -> Int -> Int -> MutableMap String Int -> MutableArray TsOpImpl -> Ref -> Unit with { Mut }
+fn tsPropagate sym body paramCount captureCount reach ops changed =
+  let facts = tsNewFacts ()
+  let _ = tsLearnStmts facts body 0 (@array.len body)
+  let wl = @mutableArray.new ()
+  let seen = @mutableMap.new ()
+  let _ = tsSeedStmts sym facts reach ops wl seen body 0 (@array.len body)
+  tsDrain wl 0 facts reach seen sym paramCount captureCount changed
+
+fn tsFixFns : Array MirFn -> MutableMap String Int -> MutableArray TsOpImpl -> Ref -> Int -> Int -> Unit with { Mut }
+fn tsFixFns fns reach ops changed lo hi =
+  if lo < 0 || lo >= hi || lo >= @array.len fns then ()
+  else if hi - lo == 1 then
+    let f = @array.at fns lo
+    tsPropagate f.symbol f.body f.paramCount 0 reach ops changed
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = tsFixFns fns reach ops changed lo mid
+    tsFixFns fns reach ops changed mid hi
+
+fn tsFixClos : Array MirClosureFn -> MutableMap String Int -> MutableArray TsOpImpl -> Ref -> Int -> Int -> Unit with { Mut }
+fn tsFixClos cs reach ops changed lo hi =
+  if lo < 0 || lo >= hi || lo >= @array.len cs then ()
+  else if hi - lo == 1 then
+    let c = @array.at cs lo
+    tsPropagate c.symbol c.body c.paramCount c.captureCount reach ops changed
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = tsFixClos cs reach ops changed lo mid
+    tsFixClos cs reach ops changed mid hi
+
+fn tsFixpoint : MirProgram -> MutableMap String Int -> MutableArray TsOpImpl -> Int -> Unit with { Mut }
+fn tsFixpoint prog reach ops iter =
+  if iter >= 64 then ()
+  else
+    let changed = @ref.new 0
+    let _ = tsFixFns prog.functions reach ops changed 0 (@array.len prog.functions)
+    let _ = tsFixClos prog.closures reach ops changed 0 (@array.len prog.closures)
+    if @ref.get changed == 0 then () else tsFixpoint prog reach ops (iter + 1)
+
+fn tsBindFields : Int -> Array Int -> MutableMap String String -> MutableArray TsOpImpl -> Int -> Unit with { Mut }
+fn tsBindFields slot fields clos ops i =
+  if i < 0 || i >= @array.len fields then ()
+  else
+    let sym = @mutableMap.getOr clos (tsK (@array.at fields i)) ""
+    let _ =
+      if @str.len sym > 0 then
+        @mutableArray.push ops (TsOpImpl { slot = slot, op = i, symbol = sym })
+      else ()
+    tsBindFields slot fields clos ops (i + 1)
+
+fn tsChaseBox : MutableMap String Int -> Int -> Int -> Int with { Mut }
+fn tsChaseBox copies local depth =
+  if depth > 8 || local < 0 then local
+  else if @mutableMap.has copies (tsK local) then tsChaseBox copies (@mutableMap.getOr copies (tsK local) (-1)) (depth + 1)
+  else local
+
+fn tsBindLayer : Int -> Int -> MutableMap String String -> MutableArray TsBoxDef -> MutableArray TsOpImpl -> MutableMap String Int -> Int -> Unit with { Mut }
+fn tsBindLayer slot table clos boxes ops copies i =
+  if i < 0 || i >= @mutableArray.len boxes then ()
+  else
+    let b = @mutableArray.at boxes i
+    let _ =
+      if b.local == tsChaseBox copies table 0 then tsBindFields slot b.fields clos ops 0 else ()
+    tsBindLayer slot table clos boxes ops copies (i + 1)
+
+fn tsCollectStmt : MutableMap String String -> MutableArray TsBoxDef -> MutableArray TsOpImpl -> MutableMap String Int -> MirStmt -> Unit with { Mut }
+fn tsCollectStmt clos boxes ops copies s =
+  match s with
+    | MAssignCopy dst (PLocal src) -> @mutableMap.set copies (tsK dst) src
+    | MMakeClosure dst sym _ -> @mutableMap.set clos (tsK dst) sym
+    | MMakeBox dst _ _ fields -> @mutableArray.push boxes (TsBoxDef { local = dst, fields = fields })
+    | MMakeLayerSingle _ slot table -> tsBindLayer slot table clos boxes ops copies 0
+    | MIf _ tb eb _ _ _ ->
+      let _ = tsCollectStmts clos boxes ops copies tb 0 (@array.len tb)
+      tsCollectStmts clos boxes ops copies eb 0 (@array.len eb)
+    | MMatch _ arms _ -> tsCollectArms clos boxes ops copies arms 0 (@array.len arms)
+    | MCatch tb _ _ arms _ ->
+      let _ = tsCollectStmts clos boxes ops copies tb 0 (@array.len tb)
+      tsCollectCatch clos boxes ops copies arms 0 (@array.len arms)
+    | MWithLayerEnv _ _ _ body -> tsCollectStmts clos boxes ops copies body 0 (@array.len body)
+    | MStripMinedLoop _ _ _ _ _ body -> tsCollectStmts clos boxes ops copies body 0 (@array.len body)
+    | _ -> ()
+
+fn tsCollectStmts : MutableMap String String -> MutableArray TsBoxDef -> MutableArray TsOpImpl -> MutableMap String Int -> Array MirStmt -> Int -> Int -> Unit with { Mut }
+fn tsCollectStmts clos boxes ops copies stmts i n =
+  if i < 0 || i >= n || i >= @array.len stmts then ()
+  else
+    let _ = tsCollectStmt clos boxes ops copies (@array.at stmts i)
+    tsCollectStmts clos boxes ops copies stmts (i + 1) n
+
+fn tsCollectArms : MutableMap String String -> MutableArray TsBoxDef -> MutableArray TsOpImpl -> MutableMap String Int -> Array MirMatchArm -> Int -> Int -> Unit with { Mut }
+fn tsCollectArms clos boxes ops copies arms i n =
+  if i < 0 || i >= n || i >= @array.len arms then ()
+  else
+    let _ = tsCollectStmts clos boxes ops copies (@array.at arms i).body 0 (@array.len (@array.at arms i).body)
+    tsCollectArms clos boxes ops copies arms (i + 1) n
+
+fn tsCollectCatch : MutableMap String String -> MutableArray TsBoxDef -> MutableArray TsOpImpl -> MutableMap String Int -> Array MirCatchArm -> Int -> Int -> Unit with { Mut }
+fn tsCollectCatch clos boxes ops copies arms i n =
+  if i < 0 || i >= n || i >= @array.len arms then ()
+  else
+    let _ = tsCollectStmts clos boxes ops copies (@array.at arms i).body 0 (@array.len (@array.at arms i).body)
+    tsCollectCatch clos boxes ops copies arms (i + 1) n
+
+fn tsCollectBody : Array MirStmt -> MutableArray TsOpImpl -> Unit with { Mut }
+fn tsCollectBody body ops =
+  let clos = @mutableMap.new ()
+  let boxes = @mutableArray.new ()
+  let copies = @mutableMap.new ()
+  tsCollectStmts clos boxes ops copies body 0 (@array.len body)
+
+fn tsCollectFns : Array MirFn -> MutableArray TsOpImpl -> Int -> Int -> Unit with { Mut }
+fn tsCollectFns fns ops lo hi =
+  if lo < 0 || lo >= hi || lo >= @array.len fns then ()
+  else if hi - lo == 1 then tsCollectBody (@array.at fns lo).body ops
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = tsCollectFns fns ops lo mid
+    tsCollectFns fns ops mid hi
+
+fn tsFact : TsFacts -> Int -> Int -> String with { Mut }
+fn tsFact facts local depth =
+  if depth > 12 || local < 0 then ""
+  else
+    let k = tsK local
+    let kind = @mutableMap.getOr facts.defK k 0
+    if kind == 7 then tsCanonical (@mutableMap.getOr facts.defS k "")
+    else if kind == 1 then tsFact facts (@mutableMap.getOr facts.defX k (-1)) (depth + 1)
+    else if kind == 4 then
+      let a = tsFact facts (@mutableMap.getOr facts.defX k (-1)) (depth + 1)
+      let b = tsFact facts (@mutableMap.getOr facts.defY k (-1)) (depth + 1)
+      if @str.len a > 0 && a == b then a else ""
+    else ""
+
+fn tsWant : String -> MutableArray String -> MutableMap String Int -> Unit with { Mut }
+fn tsWant sym wanted seen =
+  if @mutableMap.has seen sym then ()
+  else
+    let _ = @mutableMap.set seen sym 1
+    @mutableArray.push wanted sym
+
+fn tsEmitAnchor : Int -> String -> MutableArray MirStmt -> MutableMap String Int -> MutableArray String -> MutableMap String Int -> Ref -> Unit with { Mut }
+fn tsEmitAnchor anchorLocal lang out emitted wanted seen count =
+  if @mutableMap.has emitted lang then ()
+  else
+    let sym = "tky_ts_anchor_" ++ lang
+    let _ = @mutableMap.set emitted lang 1
+    let _ = tsWant sym wanted seen
+    let _ = @mutableArray.push out (MCallForeign anchorLocal sym [] FInt)
+    @ref.set count (@ref.get count + 1)
+
+fn tsEmitIdx : String -> String -> Array Int -> TsFacts -> MutableMap String Int -> Int -> MutableArray MirStmt -> MutableMap String Int -> MutableArray String -> MutableMap String Int -> Ref -> Int -> Unit with { Mut }
+fn tsEmitIdx sym kind args facts reach anchorLocal out emitted wanted seen count i =
+  if i < 0 || i >= @array.len args then ()
+  else
+    let _ =
+      if @mutableMap.has reach (tsReachKey sym kind i) then
+        let lang = tsFact facts (@array.at args i) 0
+        if @str.len lang > 0 then tsEmitAnchor anchorLocal lang out emitted wanted seen count else ()
+      else ()
+    tsEmitIdx sym kind args facts reach anchorLocal out emitted wanted seen count (i + 1)
+
+fn tsEmitCap : Int -> Int -> Array Int -> TsFacts -> MutableMap String Int -> MutableArray TsOpImpl -> Int -> MutableArray MirStmt -> MutableMap String Int -> MutableArray String -> MutableMap String Int -> Ref -> Int -> Unit with { Mut }
+fn tsEmitCap slot op args facts reach ops anchorLocal out emitted wanted seen count i =
+  if i < 0 || i >= @mutableArray.len ops then ()
+  else
+    let impl = @mutableArray.at ops i
+    let _ =
+      if impl.slot == slot && impl.op == op then
+        tsEmitIdx impl.symbol "p" args facts reach anchorLocal out emitted wanted seen count 0
+      else ()
+    tsEmitCap slot op args facts reach ops anchorLocal out emitted wanted seen count (i + 1)
+
+fn tsEmitForStmt : TsFacts -> MutableMap String Int -> MutableArray TsOpImpl -> Int -> MutableArray MirStmt -> MutableMap String Int -> MutableArray String -> MutableMap String Int -> Ref -> MirStmt -> Unit with { Mut }
+fn tsEmitForStmt facts reach ops anchorLocal out emitted wanted seen count s =
+  match s with
+    | MCallDirect _ callee args _ ->
+      tsEmitIdx callee "p" args facts reach anchorLocal out emitted wanted seen count 0
+    | MMakeClosure _ csym caps ->
+      tsEmitIdx csym "c" caps facts reach anchorLocal out emitted wanted seen count 0
+    | MCallClosure _ cl args _ ->
+      let cal = tsResolve facts cl 0
+      if cal.kind == 9 then tsEmitIdx cal.symbol "p" args facts reach anchorLocal out emitted wanted seen count 0
+      else if cal.kind == 8 then tsEmitCap cal.slot cal.op args facts reach ops anchorLocal out emitted wanted seen count 0
+      else ()
+    | MCallForeign _ csym args _ ->
+      if csym == "tky_treesitter_highlight" && @array.len args > 0 then
+        let lang = tsFact facts (@array.at args 0).local 0
+        if @str.len lang > 0 then tsEmitAnchor anchorLocal lang out emitted wanted seen count else ()
+      else ()
+    | _ -> ()
+
+fn tsRewriteArms : String -> Array MirMatchArm -> Int -> TsFacts -> MutableMap String Int -> MutableArray TsOpImpl -> MutableMap String Int -> MutableArray String -> MutableMap String Int -> Ref -> MutableArray MirMatchArm -> Int -> Unit with { Mut }
+fn tsRewriteArms sym arms anchorLocal facts reach ops emitted wanted seen count out i =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let a = @array.at arms i
+    let body = tsRewriteStmts sym a.body anchorLocal facts reach ops emitted wanted seen count 0 (@array.len a.body) (@mutableArray.new ())
+    let _ = @mutableArray.push out (MirMatchArm { cond = a.cond, binds = a.binds, body = body, resultVal = a.resultVal })
+    tsRewriteArms sym arms anchorLocal facts reach ops emitted wanted seen count out (i + 1)
+
+fn tsRewriteCatch : String -> Array MirCatchArm -> Int -> TsFacts -> MutableMap String Int -> MutableArray TsOpImpl -> MutableMap String Int -> MutableArray String -> MutableMap String Int -> Ref -> MutableArray MirCatchArm -> Int -> Unit with { Mut }
+fn tsRewriteCatch sym arms anchorLocal facts reach ops emitted wanted seen count out i =
+  if i < 0 || i >= @array.len arms then ()
+  else
+    let a = @array.at arms i
+    let body = tsRewriteStmts sym a.body anchorLocal facts reach ops emitted wanted seen count 0 (@array.len a.body) (@mutableArray.new ())
+    let _ = @mutableArray.push out (MirCatchArm {
+      hasTag = a.hasTag, errorTag = a.errorTag, hasErrBind = a.hasErrBind, errBind = a.errBind,
+      fieldBinds = a.fieldBinds, body = body, resultVal = a.resultVal
+    })
+    tsRewriteCatch sym arms anchorLocal facts reach ops emitted wanted seen count out (i + 1)
+
+fn tsRewriteStmts : String -> Array MirStmt -> Int -> TsFacts -> MutableMap String Int -> MutableArray TsOpImpl -> MutableMap String Int -> MutableArray String -> MutableMap String Int -> Ref -> Int -> Int -> MutableArray MirStmt -> Array MirStmt with { Mut }
+fn tsRewriteStmts sym stmts anchorLocal facts reach ops emitted wanted seen count i n out =
+  if i < 0 || i >= n || i >= @array.len stmts then @mutableArray.toArray out
+  else
+    let s = @array.at stmts i
+    let _ = tsEmitForStmt facts reach ops anchorLocal out emitted wanted seen count s
+    let _ =
+      match s with
+        | MIf c tb eb d tv ev ->
+          let tb2 = tsRewriteStmts sym tb anchorLocal facts reach ops emitted wanted seen count 0 (@array.len tb) (@mutableArray.new ())
+          let eb2 = tsRewriteStmts sym eb anchorLocal facts reach ops emitted wanted seen count 0 (@array.len eb) (@mutableArray.new ())
+          @mutableArray.push out (MIf c tb2 eb2 d tv ev)
+        | MMatch scrut arms d ->
+          let arms2 = @mutableArray.new ()
+          let _ = tsRewriteArms sym arms anchorLocal facts reach ops emitted wanted seen count arms2 0
+          @mutableArray.push out (MMatch scrut (@mutableArray.toArray arms2) d)
+        | MCatch tb tv el arms d ->
+          let tb2 = tsRewriteStmts sym tb anchorLocal facts reach ops emitted wanted seen count 0 (@array.len tb) (@mutableArray.new ())
+          let arms2 = @mutableArray.new ()
+          let _ = tsRewriteCatch sym arms anchorLocal facts reach ops emitted wanted seen count arms2 0
+          @mutableArray.push out (MCatch tb2 tv el (@mutableArray.toArray arms2) d)
+        | MWithLayerEnv en pe ll body ->
+          let body2 = tsRewriteStmts sym body anchorLocal facts reach ops emitted wanted seen count 0 (@array.len body) (@mutableArray.new ())
+          @mutableArray.push out (MWithLayerEnv en pe ll body2)
+        | MStripMinedLoop a b c d e body ->
+          let body2 = tsRewriteStmts sym body anchorLocal facts reach ops emitted wanted seen count 0 (@array.len body) (@mutableArray.new ())
+          @mutableArray.push out (MStripMinedLoop a b c d e body2)
+        | _ -> @mutableArray.push out s
+    tsRewriteStmts sym stmts anchorLocal facts reach ops emitted wanted seen count (i + 1) n out
+
+fn tsRewriteFn : MirFn -> MutableMap String Int -> MutableArray TsOpImpl -> MutableArray String -> MutableMap String Int -> MirFn with { Mut }
+fn tsRewriteFn f reach ops wanted seen =
+  let facts = tsNewFacts ()
+  let _ = tsLearnStmts facts f.body 0 (@array.len f.body)
+  let emitted = @mutableMap.new ()
+  let count = @ref.new 0
+  let body = tsRewriteStmts f.symbol f.body f.localsCount facts reach ops emitted wanted seen count 0 (@array.len f.body) (@mutableArray.new ())
+  let nLocals = if @ref.get count > 0 then f.localsCount + 1 else f.localsCount
+  MirFn { symbol = f.symbol, paramCount = f.paramCount, localsCount = nLocals, body = body, retLocal = f.retLocal, simdLocalTys = f.simdLocalTys }
+
+fn tsRewriteClo : MirClosureFn -> MutableMap String Int -> MutableArray TsOpImpl -> MutableArray String -> MutableMap String Int -> MirClosureFn with { Mut }
+fn tsRewriteClo c reach ops wanted seen =
+  let facts = tsNewFacts ()
+  let _ = tsLearnStmts facts c.body 0 (@array.len c.body)
+  let emitted = @mutableMap.new ()
+  let count = @ref.new 0
+  let body = tsRewriteStmts c.symbol c.body c.localsCount facts reach ops emitted wanted seen count 0 (@array.len c.body) (@mutableArray.new ())
+  let nLocals = if @ref.get count > 0 then c.localsCount + 1 else c.localsCount
+  MirClosureFn {
+    symbol = c.symbol, captureCount = c.captureCount, paramCount = c.paramCount,
+    localsCount = nLocals, body = body, retLocal = c.retLocal, simdLocalTys = c.simdLocalTys
+  }
+
+fn tsRewriteFns : Array MirFn -> MutableMap String Int -> MutableArray TsOpImpl -> MutableArray String -> MutableMap String Int -> Int -> Int -> MutableArray MirFn -> Unit with { Mut }
+fn tsRewriteFns fns reach ops wanted seen lo hi out =
+  if lo < 0 || lo >= hi || lo >= @array.len fns then ()
+  else if hi - lo == 1 then
+    @mutableArray.push out (tsRewriteFn (@array.at fns lo) reach ops wanted seen)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = tsRewriteFns fns reach ops wanted seen lo mid out
+    tsRewriteFns fns reach ops wanted seen mid hi out
+
+fn tsRewriteClos : Array MirClosureFn -> MutableMap String Int -> MutableArray TsOpImpl -> MutableArray String -> MutableMap String Int -> Int -> Int -> MutableArray MirClosureFn -> Unit with { Mut }
+fn tsRewriteClos cs reach ops wanted seen lo hi out =
+  if lo < 0 || lo >= hi || lo >= @array.len cs then ()
+  else if hi - lo == 1 then
+    @mutableArray.push out (tsRewriteClo (@array.at cs lo) reach ops wanted seen)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = tsRewriteClos cs reach ops wanted seen lo mid out
+    tsRewriteClos cs reach ops wanted seen mid hi out
+
+fn tsDeclHas : Array MirForeignDecl -> String -> Int -> Bool
+fn tsDeclHas ds sym i =
+  if i < 0 || i >= @array.len ds then false
+  else if (@array.at ds i).cSymbol == sym then true else tsDeclHas ds sym (i + 1)
+
+fn tsCopyDecls : Array MirForeignDecl -> Int -> MutableArray MirForeignDecl -> Unit with { Mut }
+fn tsCopyDecls ds i out =
+  if i < 0 || i >= @array.len ds then ()
+  else
+    let _ = @mutableArray.push out (@array.at ds i)
+    tsCopyDecls ds (i + 1) out
+
+fn tsPushDecls : Array MirForeignDecl -> MutableArray String -> Int -> MutableArray MirForeignDecl -> Array MirForeignDecl with { Mut }
+fn tsPushDecls old wanted i out =
+  if i < 0 || i >= @mutableArray.len wanted then @mutableArray.toArray out
+  else
+    let sym = @mutableArray.at wanted i
+    let _ =
+      if tsDeclHas old sym 0 then ()
+      else @mutableArray.push out (MirForeignDecl { cSymbol = sym, params = [], ret = FInt })
+    tsPushDecls old wanted (i + 1) out
+
+fn tsAnchorDecls : Array MirForeignDecl -> MutableArray String -> Array MirForeignDecl with { Mut }
+fn tsAnchorDecls old wanted =
+  let out = @mutableArray.new ()
+  let _ = tsCopyDecls old 0 out
+  tsPushDecls old wanted 0 out
+
+pub fn anchorTreeSitterGrammars : MirProgram -> MirProgram
+pub fn anchorTreeSitterGrammars prog =
+  if not (tsProgHasHighlight prog) then prog
+  else
+    @mut.withLocalMut (\() ->
+      let reach = @mutableMap.new ()
+      let ops = @mutableArray.new ()
+      let wanted = @mutableArray.new ()
+      let seen = @mutableMap.new ()
+      let _ = tsCollectFns prog.functions ops 0 (@array.len prog.functions)
+      let _ = tsFixpoint prog reach ops 0
+      let fnBuf = @mutableArray.new ()
+      let clBuf = @mutableArray.new ()
+      let _ = tsRewriteFns prog.functions reach ops wanted seen 0 (@array.len prog.functions) fnBuf
+      let _ = tsRewriteClos prog.closures reach ops wanted seen 0 (@array.len prog.closures) clBuf
+      let fns = @mutableArray.toArray fnBuf
+      let cls = @mutableArray.toArray clBuf
+      let decls = tsAnchorDecls prog.foreignDecls wanted
+      MirProgram {
+        moduleName = prog.moduleName,
+        functions = fns,
+        closures = cls,
+        foreignDecls = decls,
+        tsForeignDecls = prog.tsForeignDecls,
+        swiftForeignDecls = prog.swiftForeignDecls,
+        kotlinForeignDecls = prog.kotlinForeignDecls,
+        wasmForeignDecls = prog.wasmForeignDecls,
+        exports = prog.exports,
+        cSources = prog.cSources,
+        nativeLibs = prog.nativeLibs,
+        entryFn = prog.entryFn
+      })
