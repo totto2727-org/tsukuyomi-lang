@@ -162,6 +162,11 @@ fn fiberAllArrayResume(ctx_o: ?*abi.TkyFiberCtx, env: ?*const abi.TkyEnv, raw: ?
             out_val.?.* = .{ .value = collections.tky_array_empty() };
             return abi.TKY_CORO_READY;
         }
+        // Overlap every thunk. Sequential resume hides EntryInFlight: Err is not
+        // cached, so each later get loads again. Ok hits still pass that schedule.
+        if (runCooperativeAll(ctx, env, f.thunk_list, f.count, out_st.?, out_val.?)) {
+            return abi.TKY_CORO_READY;
+        }
         const vs: [*]abi.TkyVal = @ptrCast(@alignCast(rc.tky_coro_alloc(@sizeOf(abi.TkyVal) * f.count).?));
         for (0..f.count) |i| vs[i] = abi.tkyUnit();
         f.vals = vs;
@@ -474,6 +479,137 @@ fn spawnCoroFiber(env: ?*const abi.TkyEnv, thunk: abi.TkyVal) ?*WasmFiber {
     };
     shared_state.g_stackless_spawned += 1;
     return wf;
+}
+
+fn allFibersFinished(children: [*]*WasmFiber, n: usize) bool {
+    for (0..n) |i| {
+        if (!children[i].finished) return false;
+    }
+    return true;
+}
+
+fn takeFiberOutcome(fib: *WasmFiber) abi.TkyVal {
+    const value = fib.outcome.value;
+    fib.outcome.value = abi.tkyUnit();
+    return value;
+}
+
+fn publishAllResults(children: [*]*WasmFiber, n: u32, out_st: *c_int, out_val: *abi.TkyOutcome) void {
+    const n_usize: usize = @intCast(n);
+    var final_status: c_int = abi.TKY_DONE_OK;
+    var err_val = abi.tkyUnit();
+    const raw = rc.xcalloc(n_usize, @sizeOf(abi.TkyVal), "tky_fiber_all_array").?;
+    const vals: [*]abi.TkyVal = @ptrCast(@alignCast(raw));
+    for (0..n_usize) |i| vals[i] = abi.tkyUnit();
+    for (0..n_usize) |i| {
+        const child = children[i];
+        const cs: c_int = if (child.finished) child.status else abi.TKY_DONE_CANCELLED;
+        const value = takeFiberOutcome(child);
+        if (cs == abi.TKY_DONE_ERR and final_status != abi.TKY_DONE_ERR) {
+            rc.release(err_val);
+            final_status = abi.TKY_DONE_ERR;
+            err_val = value;
+        } else if (final_status == abi.TKY_DONE_OK and cs != abi.TKY_DONE_OK) {
+            final_status = cs;
+            err_val = value;
+        } else if (cs == abi.TKY_DONE_OK and final_status == abi.TKY_DONE_OK) {
+            vals[i] = value;
+        } else {
+            rc.release(value);
+        }
+    }
+    if (final_status == abi.TKY_DONE_OK) {
+        out_val.* = .{ .value = collections.tky_array_new(n, vals) };
+        out_st.* = abi.TKY_DONE_OK;
+    } else {
+        out_val.* = .{ .value = err_val };
+        out_st.* = final_status;
+    }
+    for (0..n_usize) |i| rc.release(vals[i]);
+    lc.wFree(raw);
+}
+
+/// Run every thunk on its own fiber. After each ready-queue pass, wake the
+/// earliest sleeper: deferred awaiters requeue forever and would otherwise
+/// starve a loader parked in `@clock.sleepMs`.
+pub fn runCooperativeAll(
+    ctx: *abi.TkyFiberCtx,
+    env: ?*const abi.TkyEnv,
+    thunk_arr: abi.TkyVal,
+    n: u32,
+    out_st: *c_int,
+    out_val: *abi.TkyOutcome,
+) bool {
+    if (n == 0) {
+        out_st.* = abi.TKY_DONE_OK;
+        out_val.* = .{ .value = collections.tky_array_empty() };
+        return true;
+    }
+    const n_usize: usize = @intCast(n);
+    const raw = rc.xcalloc(n_usize, @sizeOf(*WasmFiber), "tky_fiber_all_array") orelse return false;
+    const children: [*]*WasmFiber = @ptrCast(@alignCast(raw));
+    for (0..n_usize) |i| {
+        const th = collections.tky_array_get(thunk_arr, @intCast(i));
+        const spawned = spawnCoroFiber(env, th);
+        rc.release(th);
+        if (spawned == null) {
+            for (0..i) |j| wasmFiberUnref(children[j]);
+            lc.wFree(raw);
+            return false;
+        }
+        children[i] = spawned.?;
+    }
+    const saved_fib = ctx.fiber;
+    defer ctx.fiber = saved_fib;
+    for (0..n_usize) |i| readyPush(children[i]);
+    var stall: usize = 0;
+    while (!allFibersFinished(children, n_usize)) {
+        if (abi.isCancelled(ctx)) {
+            for (0..n_usize) |i| children[i].cancelled = 1;
+            break;
+        }
+        const ready_n = shared_state.readyCount();
+        if (ready_n == 0) {
+            if (!sleepWakeEarliest()) {
+                stall += 1;
+                if (stall > 4096) {
+                    for (0..n_usize) |i| children[i].cancelled = 1;
+                    break;
+                }
+                var nudged = false;
+                for (0..n_usize) |i| {
+                    const child = children[i];
+                    if (!child.finished and !child.in_ready and !child.in_sleep) {
+                        stepFiber(child);
+                        nudged = true;
+                        break;
+                    }
+                }
+                if (!nudged) {
+                    for (0..n_usize) |i| children[i].cancelled = 1;
+                    break;
+                }
+            } else {
+                stall = 0;
+            }
+        } else {
+            stall = 0;
+            var i: usize = 0;
+            while (i < ready_n) : (i += 1) {
+                const next = readyPop() orelse break;
+                stepFiber(next);
+                wasmFiberUnref(next);
+            }
+            if (!allFibersFinished(children, n_usize)) _ = sleepWakeEarliest();
+        }
+    }
+    for (0..n_usize) |i| {
+        if (!children[i].finished) drainCancelledLoser(children[i]);
+    }
+    publishAllResults(children, n, out_st, out_val);
+    for (0..n_usize) |i| wasmFiberUnref(children[i]);
+    lc.wFree(raw);
+    return true;
 }
 
 fn drainCancelledLoser(loser: *WasmFiber) void {

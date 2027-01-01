@@ -233,7 +233,7 @@ pub fn readyPop() ?*WasmFiber {
     return f;
 }
 
-fn readyCount() usize {
+pub fn readyCount() usize {
     var n: usize = 0;
     var cur = g_ready_head;
     while (cur) |node| : (cur = node.next_ready) {
@@ -1206,6 +1206,8 @@ pub export fn tky_fiber_all_array(
         out.value = collections.tky_array_empty();
         return abi.TKY_DONE_OK;
     }
+    var coop_st: c_int = abi.TKY_DONE_OK;
+    if (runCooperativeAll(ctx, env, thunk_arr, n, &coop_st, out)) return coop_st;
     const raw = rc.xcalloc(n, @sizeOf(abi.TkyVal), "tky_fiber_all_array").?;
     const vals: [*]abi.TkyVal = @ptrCast(@alignCast(raw));
     defer lc.wFree(raw);
@@ -1913,6 +1915,7 @@ pub const tky_coro_new_scope_acquire_release = fiber_wasm_combinators.tky_coro_n
 pub const tky_coro_new_scope_ensuring = fiber_wasm_combinators.tky_coro_new_scope_ensuring;
 pub const tky_coro_new_scope_on_interrupt = fiber_wasm_combinators.tky_coro_new_scope_on_interrupt;
 const runCooperativeRace = fiber_wasm_combinators.runCooperativeRace;
+const runCooperativeAll = fiber_wasm_combinators.runCooperativeAll;
 const runTimeoutRace = fiber_wasm_combinators.runTimeoutRace;
 pub const tky_coro_new_fiber_race = fiber_wasm_combinators.tky_coro_new_fiber_race;
 pub const tky_coro_new_clock_timeout = fiber_wasm_combinators.tky_coro_new_clock_timeout;
