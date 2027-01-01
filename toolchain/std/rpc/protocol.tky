@@ -31,9 +31,480 @@ pub(all) type StreamFrame =
   | FrameError String RpcErrorInfo
   deriving (Schema)
 
+-- Derived `.schema` rebuilds nested encoder closures and JSON-schema maps on every call.
+-- These codecs write and read the same objects directly.
+
+fn rpcHex : Int -> Int
+fn rpcHex v =
+  if v < 10 then 48 + v else 97 + (v - 10)
+
+fn rpcFindEsc : String -> Int -> Int -> Int
+fn rpcFindEsc s i hi =
+  if i < 0 || i >= hi || i >= @str.len s then hi
+  else
+    let b = @str.at s i
+    if b == 34 || b == 92 || b < 32 then i
+    else rpcFindEsc s (i + 1) hi
+
+fn rpcPushHexEscape : MutableBuffer -> Int -> Unit with { Mut }
+fn rpcPushHexEscape buf b =
+  let _ = @mutableBuffer.pushStr buf "\\u00"
+  let _ = @mutableBuffer.pushByte buf (rpcHex (b / 16))
+  @mutableBuffer.pushByte buf (rpcHex (b % 16))
+
+fn rpcPushEscaped : MutableBuffer -> String -> Int -> Int -> Unit with { Mut }
+fn rpcPushEscaped buf s i hi =
+  if i >= hi then ()
+  else
+    let sp = rpcFindEsc s i hi
+    let _ = if i == 0 && sp == hi then @mutableBuffer.pushStr buf s else if sp > i then @mutableBuffer.pushStrSlice buf s i sp else ()
+    if sp < 0 || sp >= hi || sp >= @str.len s then ()
+    else
+      let b = @str.at s sp
+      let _ =
+        if b == 34 then @mutableBuffer.pushStr buf "\\\""
+        else if b == 92 then @mutableBuffer.pushStr buf "\\\\"
+        else if b == 8 then @mutableBuffer.pushStr buf "\\b"
+        else if b == 12 then @mutableBuffer.pushStr buf "\\f"
+        else if b == 10 then @mutableBuffer.pushStr buf "\\n"
+        else if b == 13 then @mutableBuffer.pushStr buf "\\r"
+        else if b == 9 then @mutableBuffer.pushStr buf "\\t"
+        else rpcPushHexEscape buf b
+      rpcPushEscaped buf s (sp + 1) hi
+
+fn rpcPushQuoted : MutableBuffer -> String -> Unit with { Mut }
+fn rpcPushQuoted buf s =
+  let _ = @mutableBuffer.pushByte buf 34
+  let _ = rpcPushEscaped buf s 0 (@str.len s)
+  @mutableBuffer.pushByte buf 34
+
+fn rpcPushJsonArray : MutableBuffer -> Array @json.JsonValue -> Int -> Int -> Unit with { Mut }
+fn rpcPushJsonArray buf items i n =
+  if i < 0 || i >= n || i >= @array.len items then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let _ = rpcPushJson buf (@array.at items i)
+    rpcPushJsonArray buf items (i + 1) n
+
+fn rpcPushJsonEntries : MutableBuffer -> Array (String, @json.JsonValue) -> Int -> Int -> Unit with { Mut }
+fn rpcPushJsonEntries buf entries i n =
+  if i < 0 || i >= n || i >= @array.len entries then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let (k, v) = @array.at entries i
+    let _ = rpcPushQuoted buf k
+    let _ = @mutableBuffer.pushByte buf 58
+    let _ = rpcPushJson buf v
+    rpcPushJsonEntries buf entries (i + 1) n
+
+fn rpcPushJson : MutableBuffer -> @json.JsonValue -> Unit with { Mut }
+fn rpcPushJson buf v =
+  match v with
+    | @json.JNull -> @mutableBuffer.pushStr buf "null"
+    | @json.JBool b -> if b then @mutableBuffer.pushStr buf "true" else @mutableBuffer.pushStr buf "false"
+    | @json.JInt n -> @mutableBuffer.pushInt buf n
+    | @json.JFloat raw -> @mutableBuffer.pushStr buf (@json.stringify (@json.JFloat raw))
+    | @json.JString s -> rpcPushQuoted buf s
+    | @json.JArray items ->
+      let n = @array.len items
+      let _ = @mutableBuffer.pushByte buf 91
+      let _ = rpcPushJsonArray buf items 0 n
+      @mutableBuffer.pushByte buf 93
+    | @json.JObject fields ->
+      let entries = @map.entries fields
+      let n = @array.len entries
+      let _ = @mutableBuffer.pushByte buf 123
+      let _ = rpcPushJsonEntries buf entries 0 n
+      @mutableBuffer.pushByte buf 125
+
+fn rpcKindName : RpcErrorKind -> String
+fn rpcKindName kind =
+  match kind with
+    | MethodNotFound -> "MethodNotFound"
+    | InvalidRequest -> "InvalidRequest"
+    | PayloadDecodeFailed -> "PayloadDecodeFailed"
+    | ResponseDecodeFailed -> "ResponseDecodeFailed"
+    | HandlerFailed -> "HandlerFailed"
+    | Unauthorized -> "Unauthorized"
+    | BatchEmpty -> "BatchEmpty"
+    | TransportFailed -> "TransportFailed"
+    | StreamFailed -> "StreamFailed"
+    | ProtocolError -> "ProtocolError"
+
+fn rpcWriteStringEntries : MutableBuffer -> Array (String, String) -> Int -> Int -> Unit with { Mut }
+fn rpcWriteStringEntries buf entries i n =
+  if i < 0 || i >= n || i >= @array.len entries then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let (k, v) = @array.at entries i
+    let _ = rpcPushQuoted buf k
+    let _ = @mutableBuffer.pushByte buf 58
+    let _ = rpcPushQuoted buf v
+    rpcWriteStringEntries buf entries (i + 1) n
+
+fn rpcWriteStringMap : MutableBuffer -> Map String String -> Unit with { Mut }
+fn rpcWriteStringMap buf m =
+  let entries = @map.entries m
+  let _ = @mutableBuffer.pushByte buf 123
+  let _ = rpcWriteStringEntries buf entries 0 (@array.len entries)
+  @mutableBuffer.pushByte buf 125
+
+fn rpcWriteErrorInfo : MutableBuffer -> RpcErrorInfo -> Unit with { Mut }
+fn rpcWriteErrorInfo buf info =
+  let _ = @mutableBuffer.pushStr buf "{\"kind\":"
+  let _ = rpcPushQuoted buf (rpcKindName info.kind)
+  let _ = @mutableBuffer.pushStr buf ",\"code\":"
+  let _ = @mutableBuffer.pushInt buf info.code
+  let _ = @mutableBuffer.pushStr buf ",\"message\":"
+  let _ = rpcPushQuoted buf info.message
+  @mutableBuffer.pushByte buf 125
+
+fn rpcWriteOutcome : MutableBuffer -> Outcome -> Unit with { Mut }
+fn rpcWriteOutcome buf outcome =
+  match outcome with
+    | RpcSuccess value ->
+      let _ = @mutableBuffer.pushStr buf "{\"_tag\":\"RpcSuccess\",\"value\":"
+      let _ = rpcPushJson buf value
+      @mutableBuffer.pushByte buf 125
+    | RpcFailure info ->
+      let _ = @mutableBuffer.pushStr buf "{\"_tag\":\"RpcFailure\",\"kind\":"
+      let _ = rpcPushQuoted buf (rpcKindName info.kind)
+      let _ = @mutableBuffer.pushStr buf ",\"code\":"
+      let _ = @mutableBuffer.pushInt buf info.code
+      let _ = @mutableBuffer.pushStr buf ",\"message\":"
+      let _ = rpcPushQuoted buf info.message
+      @mutableBuffer.pushByte buf 125
+
+fn rpcWriteRequestBody : MutableBuffer -> Request -> Unit with { Mut }
+fn rpcWriteRequestBody buf req =
+  let _ = @mutableBuffer.pushStr buf "{\"id\":"
+  let _ = rpcPushQuoted buf req.id
+  let _ = @mutableBuffer.pushStr buf ",\"tag\":"
+  let _ = rpcPushQuoted buf req.tag
+  let _ = @mutableBuffer.pushStr buf ",\"payload\":"
+  let _ = rpcPushJson buf req.payload
+  let _ = @mutableBuffer.pushStr buf ",\"headers\":"
+  let _ = rpcWriteStringMap buf req.headers
+  @mutableBuffer.pushByte buf 125
+
+fn rpcWriteResponseBody : MutableBuffer -> Response -> Unit with { Mut }
+fn rpcWriteResponseBody buf resp =
+  let _ = @mutableBuffer.pushStr buf "{\"id\":"
+  let _ = rpcPushQuoted buf resp.id
+  let _ = @mutableBuffer.pushStr buf ",\"outcome\":"
+  let _ = rpcWriteOutcome buf resp.outcome
+  @mutableBuffer.pushByte buf 125
+
+fn rpcWriteRequestList : MutableBuffer -> Array Request -> Int -> Int -> Unit with { Mut }
+fn rpcWriteRequestList buf reqs i n =
+  if i < 0 || i >= n || i >= @array.len reqs then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let _ = rpcWriteRequestBody buf (@array.at reqs i)
+    rpcWriteRequestList buf reqs (i + 1) n
+
+fn rpcWriteResponseList : MutableBuffer -> Array Response -> Int -> Int -> Unit with { Mut }
+fn rpcWriteResponseList buf resps i n =
+  if i < 0 || i >= n || i >= @array.len resps then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let _ = rpcWriteResponseBody buf (@array.at resps i)
+    rpcWriteResponseList buf resps (i + 1) n
+
+fn rpcWriteFrame : MutableBuffer -> StreamFrame -> Unit with { Mut }
+fn rpcWriteFrame buf frame =
+  match frame with
+    | FrameChunk rid seq payload ->
+      let _ = @mutableBuffer.pushStr buf "{\"_tag\":\"FrameChunk\",\"values\":["
+      let _ = rpcPushQuoted buf rid
+      let _ = @mutableBuffer.pushByte buf 44
+      let _ = @mutableBuffer.pushInt buf seq
+      let _ = @mutableBuffer.pushByte buf 44
+      let _ = rpcPushJson buf payload
+      @mutableBuffer.pushStr buf "]}"
+    | FrameEnd rid seq ->
+      let _ = @mutableBuffer.pushStr buf "{\"_tag\":\"FrameEnd\",\"values\":["
+      let _ = rpcPushQuoted buf rid
+      let _ = @mutableBuffer.pushByte buf 44
+      let _ = @mutableBuffer.pushInt buf seq
+      @mutableBuffer.pushStr buf "]}"
+    | FrameError rid info ->
+      let _ = @mutableBuffer.pushStr buf "{\"_tag\":\"FrameError\",\"values\":["
+      let _ = rpcPushQuoted buf rid
+      let _ = @mutableBuffer.pushByte buf 44
+      let _ = rpcWriteErrorInfo buf info
+      @mutableBuffer.pushStr buf "]}"
+
+fn rpcFinish : MutableBuffer -> String with { Mut }
+fn rpcFinish buf =
+  @mutableBuffer.toString buf
+
 pub fn encodeRequest : Request -> String
 pub fn encodeRequest req =
-  @schema.encodeString Request.schema req
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity 128
+    let _ = rpcWriteRequestBody buf req
+    rpcFinish buf)
+
+fn rpcFail : String -> String -> a ! [@schema.DecodeError]
+fn rpcFail path message =
+  raise (@schema.DecodeError { path = path, message = message })
+
+fn rpcUnknownLoop : String -> Array String -> String -> String -> String -> String -> Int -> Int -> Unit ! [@schema.DecodeError]
+fn rpcUnknownLoop base keys a b c d i n =
+  if i < 0 || i >= n || i >= @array.len keys then ()
+  else
+    let k = @array.at keys i
+    if k == a || k == b || k == c || k == d then rpcUnknownLoop base keys a b c d (i + 1) n
+    else rpcFail (base ++ "." ++ k) ("unknown field `" ++ k ++ "`")
+
+fn rpcReject : String -> Map String @json.JsonValue -> String -> String -> String -> String -> Unit ! [@schema.DecodeError]
+fn rpcReject base m a b c d =
+  let keys = @map.keys m
+  rpcUnknownLoop base keys a b c d 0 (@array.len keys)
+
+fn rpcReadString : String -> @json.JsonValue -> String ! [@schema.DecodeError]
+fn rpcReadString path j =
+  match j with
+    | @json.JString s -> s
+    | _ -> rpcFail path "expected string"
+
+fn rpcReadInt : String -> @json.JsonValue -> Int ! [@schema.DecodeError]
+fn rpcReadInt path j =
+  match j with
+    | @json.JInt n -> n
+    | @json.JFloat raw ->
+      if @json.isZeroJsonNumber raw then 0
+      else rpcFail path "expected integer"
+    | _ -> rpcFail path "expected integer"
+
+fn rpcReadKind : String -> @json.JsonValue -> RpcErrorKind ! [@schema.DecodeError]
+fn rpcReadKind path j =
+  match j with
+    | @json.JString s ->
+      if s == "MethodNotFound" then MethodNotFound
+      else if s == "InvalidRequest" then InvalidRequest
+      else if s == "PayloadDecodeFailed" then PayloadDecodeFailed
+      else if s == "ResponseDecodeFailed" then ResponseDecodeFailed
+      else if s == "HandlerFailed" then HandlerFailed
+      else if s == "Unauthorized" then Unauthorized
+      else if s == "BatchEmpty" then BatchEmpty
+      else if s == "TransportFailed" then TransportFailed
+      else if s == "StreamFailed" then StreamFailed
+      else if s == "ProtocolError" then ProtocolError
+      else rpcFail path ("unknown enum value `" ++ s ++ "`")
+    | _ -> rpcFail path "expected string"
+
+fn rpcField : String -> String -> Map String @json.JsonValue -> @json.JsonValue ! [@schema.DecodeError]
+fn rpcField base name m =
+  if @map.has m name then @map.getOr m name @json.JNull
+  else rpcFail (base ++ "." ++ name) "missing required field"
+
+fn rpcFillStringMap : String -> Map String @json.JsonValue -> Array String -> Int -> Int -> MutableMap String String -> Unit ! [@schema.DecodeError] with { Mut }
+fn rpcFillStringMap base m keys i n out =
+  if i < 0 || i >= n || i >= @array.len keys then ()
+  else
+    let k = @array.at keys i
+    let raw = @map.getOr m k @json.JNull
+    let _ =
+      match raw with
+        | @json.JString s -> @mutableMap.set out k s
+        | _ -> rpcFail (base ++ "." ++ k) "expected string"
+    rpcFillStringMap base m keys (i + 1) n out
+
+fn rpcReadStringMap : String -> @json.JsonValue -> Map String String ! [@schema.DecodeError]
+fn rpcReadStringMap base j =
+  match j with
+    | @json.JObject m ->
+      @mut.withLocalMut (\() ->
+        let out = @mutableMap.new ()
+        let keys = @map.keys m
+        let _ = rpcFillStringMap base m keys 0 (@array.len keys) out
+        @mutableMap.toMap out)
+    | _ -> rpcFail base "expected object"
+
+fn rpcReqString : String -> String -> Map String @json.JsonValue -> String ! [@schema.DecodeError]
+fn rpcReqString base name m =
+  if not (@map.has m name) then rpcFail (base ++ "." ++ name) "missing required field"
+  else
+    match @map.getOr m name @json.JNull with
+      | @json.JString s -> s
+      | _ -> rpcFail (base ++ "." ++ name) "expected string"
+
+fn rpcReqInt : String -> String -> Map String @json.JsonValue -> Int ! [@schema.DecodeError]
+fn rpcReqInt base name m =
+  if not (@map.has m name) then rpcFail (base ++ "." ++ name) "missing required field"
+  else rpcReadInt (base ++ "." ++ name) (@map.getOr m name @json.JNull)
+
+fn rpcReqKind : String -> String -> Map String @json.JsonValue -> RpcErrorKind ! [@schema.DecodeError]
+fn rpcReqKind base name m =
+  if not (@map.has m name) then rpcFail (base ++ "." ++ name) "missing required field"
+  else
+    match @map.getOr m name @json.JNull with
+      | @json.JString s ->
+        if s == "MethodNotFound" then MethodNotFound
+        else if s == "InvalidRequest" then InvalidRequest
+        else if s == "PayloadDecodeFailed" then PayloadDecodeFailed
+        else if s == "ResponseDecodeFailed" then ResponseDecodeFailed
+        else if s == "HandlerFailed" then HandlerFailed
+        else if s == "Unauthorized" then Unauthorized
+        else if s == "BatchEmpty" then BatchEmpty
+        else if s == "TransportFailed" then TransportFailed
+        else if s == "StreamFailed" then StreamFailed
+        else if s == "ProtocolError" then ProtocolError
+        else rpcFail (base ++ "." ++ name) ("unknown enum value `" ++ s ++ "`")
+      | _ -> rpcFail (base ++ "." ++ name) "expected string"
+
+fn rpcReadTag : String -> Map String @json.JsonValue -> String ! [@schema.DecodeError]
+fn rpcReadTag base m =
+  if not (@map.has m "_tag") then rpcFail (base ++ "._tag") "missing tag field"
+  else
+    match @map.getOr m "_tag" @json.JNull with
+      | @json.JString s -> s
+      | _ -> rpcFail (base ++ "._tag") "expected string tag"
+
+fn rpcReadErrorFields : String -> Map String @json.JsonValue -> RpcErrorInfo ! [@schema.DecodeError]
+fn rpcReadErrorFields base m =
+  RpcErrorInfo {
+    kind = rpcReqKind base "kind" m,
+    code = rpcReqInt base "code" m,
+    message = rpcReqString base "message" m
+  }
+
+fn rpcReadErrorInfo : String -> @json.JsonValue -> RpcErrorInfo ! [@schema.DecodeError]
+fn rpcReadErrorInfo base j =
+  match j with
+    | @json.JObject m ->
+      let _ = rpcReject base m "kind" "code" "message" "kind"
+      rpcReadErrorFields base m
+    | _ -> rpcFail base "expected object"
+
+fn rpcReadOutcome : String -> @json.JsonValue -> Outcome ! [@schema.DecodeError]
+fn rpcReadOutcome base j =
+  match j with
+    | @json.JObject m ->
+      let tag = rpcReadTag base m
+      if tag == "RpcSuccess" then
+        let _ = rpcReject base m "_tag" "value" "_tag" "_tag"
+        RpcSuccess (rpcField base "value" m)
+      else if tag == "RpcFailure" then
+        let stripped = @map.remove m "_tag"
+        let _ = rpcReject base stripped "kind" "code" "message" "kind"
+        RpcFailure (rpcReadErrorFields base stripped)
+      else rpcFail (base ++ "._tag") ("unknown variant `" ++ tag ++ "` for `Outcome`")
+    | _ -> rpcFail base "expected object"
+
+fn rpcReqHeaders : String -> String -> Map String @json.JsonValue -> Map String String ! [@schema.DecodeError]
+fn rpcReqHeaders base name m =
+  if not (@map.has m name) then rpcFail (base ++ "." ++ name) "missing required field"
+  else rpcReadStringMap (base ++ "." ++ name) (@map.getOr m name @json.JNull)
+
+fn rpcReadRequestAt : String -> @json.JsonValue -> Request ! [@schema.DecodeError]
+fn rpcReadRequestAt base j =
+  match j with
+    | @json.JObject m ->
+      let _ = rpcReject base m "id" "tag" "payload" "headers"
+      Request {
+        id = rpcReqString base "id" m,
+        tag = rpcReqString base "tag" m,
+        payload = rpcField base "payload" m,
+        headers = rpcReqHeaders base "headers" m
+      }
+    | _ -> rpcFail base "expected object"
+
+fn rpcFillRequests : String -> Array @json.JsonValue -> Int -> Int -> MutableArray Request -> Unit ! [@schema.DecodeError] with { Mut }
+fn rpcFillRequests base arr i n out =
+  if i < 0 || i >= n || i >= @array.len arr then ()
+  else
+    let _ = @mutableArray.push out (rpcReadRequestAt (base ++ "[" ++ @int.toString i ++ "]") (@array.at arr i))
+    rpcFillRequests base arr (i + 1) n out
+
+fn rpcReadRequestArray : String -> @json.JsonValue -> Array Request ! [@schema.DecodeError]
+fn rpcReadRequestArray base j =
+  match j with
+    | @json.JArray arr ->
+      @mut.withLocalMut (\() ->
+        let n = @array.len arr
+        let out = @mutableArray.withCapacity n
+        let _ = rpcFillRequests base arr 0 n out
+        @mutableArray.toArray out)
+    | _ -> rpcFail base "expected array"
+
+fn rpcReqOutcome : String -> String -> Map String @json.JsonValue -> Outcome ! [@schema.DecodeError]
+fn rpcReqOutcome base name m =
+  if not (@map.has m name) then rpcFail (base ++ "." ++ name) "missing required field"
+  else rpcReadOutcome (base ++ "." ++ name) (@map.getOr m name @json.JNull)
+
+fn rpcReadResponseAt : String -> @json.JsonValue -> Response ! [@schema.DecodeError]
+fn rpcReadResponseAt base j =
+  match j with
+    | @json.JObject m ->
+      let _ = rpcReject base m "id" "outcome" "id" "id"
+      Response {
+        id = rpcReqString base "id" m,
+        outcome = rpcReqOutcome base "outcome" m
+      }
+    | _ -> rpcFail base "expected object"
+
+fn rpcFillResponses : String -> Array @json.JsonValue -> Int -> Int -> MutableArray Response -> Unit ! [@schema.DecodeError] with { Mut }
+fn rpcFillResponses base arr i n out =
+  if i < 0 || i >= n || i >= @array.len arr then ()
+  else
+    let _ = @mutableArray.push out (rpcReadResponseAt (base ++ "[" ++ @int.toString i ++ "]") (@array.at arr i))
+    rpcFillResponses base arr (i + 1) n out
+
+fn rpcReadResponseArray : String -> @json.JsonValue -> Array Response ! [@schema.DecodeError]
+fn rpcReadResponseArray base j =
+  match j with
+    | @json.JArray arr ->
+      @mut.withLocalMut (\() ->
+        let n = @array.len arr
+        let out = @mutableArray.withCapacity n
+        let _ = rpcFillResponses base arr 0 n out
+        @mutableArray.toArray out)
+    | _ -> rpcFail base "expected array"
+
+fn rpcValues : String -> Map String @json.JsonValue -> Int -> Array @json.JsonValue ! [@schema.DecodeError]
+fn rpcValues base m expect =
+  if not (@map.has m "values") then rpcFail (base ++ ".values") "missing `values` field"
+  else
+    match @map.getOr m "values" @json.JNull with
+      | @json.JArray arr ->
+        let got = @array.len arr
+        if got == expect then arr
+        else rpcFail (base ++ ".values") ("expected " ++ @int.toString expect ++ " tuple elements, got " ++ @int.toString got)
+      | _ -> rpcFail (base ++ ".values") "expected array for `values`"
+
+fn rpcAt : Array @json.JsonValue -> Int -> @json.JsonValue ! [@schema.DecodeError]
+fn rpcAt arr idx =
+  if idx < 0 || idx >= @array.len arr then rpcFail "$.values" "tuple element is out of range"
+  else @array.at arr idx
+
+fn rpcReadFrame : @json.JsonValue -> StreamFrame ! [@schema.DecodeError]
+fn rpcReadFrame j =
+  match j with
+    | @json.JObject m ->
+      let tag = rpcReadTag "$" m
+      if tag == "FrameChunk" then
+        let _ = rpcReject "$" m "_tag" "values" "_tag" "_tag"
+        let vals = rpcValues "$" m 3
+        FrameChunk (rpcReadString "$.values[0]" (rpcAt vals 0)) (rpcReadInt "$.values[1]" (rpcAt vals 1)) (rpcAt vals 2)
+      else if tag == "FrameEnd" then
+        let _ = rpcReject "$" m "_tag" "values" "_tag" "_tag"
+        let vals = rpcValues "$" m 2
+        FrameEnd (rpcReadString "$.values[0]" (rpcAt vals 0)) (rpcReadInt "$.values[1]" (rpcAt vals 1))
+      else if tag == "FrameError" then
+        let _ = rpcReject "$" m "_tag" "values" "_tag" "_tag"
+        let vals = rpcValues "$" m 2
+        FrameError (rpcReadString "$.values[0]" (rpcAt vals 0)) (rpcReadErrorInfo "$.values[1]" (rpcAt vals 1))
+      else rpcFail "$._tag" ("unknown variant `" ++ tag ++ "` for `StreamFrame`")
+    | _ -> rpcFail "$" "expected object"
+
+fn rpcParse : String -> @json.JsonValue ! [@schema.DecodeError]
+fn rpcParse raw =
+  match @json.parse raw with
+    | Err err -> rpcFail "$" err
+    | Ok j -> j
 
 fn hasUnsafeRpcIdLoop : String -> Int -> Int -> Bool
 fn hasUnsafeRpcIdLoop s i n =
@@ -55,10 +526,26 @@ fn validateBatchReqIds reqs i n =
   else
     validateBatchReqIds reqs (i + 1) n
 
+fn rpcReadBatchRequest : @json.JsonValue -> BatchRequest ! [@schema.DecodeError]
+fn rpcReadBatchRequest j =
+  match j with
+    | @json.JObject m ->
+      let _ = rpcReject "$" m "requests" "requests" "requests" "requests"
+      BatchRequest { requests = rpcReadRequestArray "$.requests" (rpcField "$" "requests" m) }
+    | _ -> rpcFail "$" "expected object"
+
+fn rpcReadBatchResponse : @json.JsonValue -> BatchResponse ! [@schema.DecodeError]
+fn rpcReadBatchResponse j =
+  match j with
+    | @json.JObject m ->
+      let _ = rpcReject "$" m "responses" "responses" "responses" "responses"
+      BatchResponse { responses = rpcReadResponseArray "$.responses" (rpcField "$" "responses" m) }
+    | _ -> rpcFail "$" "expected object"
+
 pub fn decodeRequest : String -> Result Request RpcError
 pub fn decodeRequest raw =
   (
-    let req = @schema.decodeString Request.schema raw
+    let req = rpcReadRequestAt "$" (rpcParse raw)
     if hasUnsafeRpcId req.id then
       Err (makeError InvalidRequest "RPC request id must not contain CR, LF, or NUL")
     else
@@ -70,12 +557,15 @@ pub fn decodeRequest raw =
 
 pub fn encodeResponse : Response -> String
 pub fn encodeResponse resp =
-  @schema.encodeString Response.schema resp
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity 96
+    let _ = rpcWriteResponseBody buf resp
+    rpcFinish buf)
 
 pub fn decodeResponse : String -> Result Response RpcError
 pub fn decodeResponse raw =
   (
-    Ok (@schema.decodeString Response.schema raw)
+    Ok (rpcReadResponseAt "$" (rpcParse raw))
   )
     |> catch
       | @schema.DecodeError { path, message } ->
@@ -83,12 +573,18 @@ pub fn decodeResponse raw =
 
 pub fn encodeBatchRequest : BatchRequest -> String
 pub fn encodeBatchRequest batch =
-  @schema.encodeString BatchRequest.schema batch
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity 256
+    let reqs = batch.requests
+    let _ = @mutableBuffer.pushStr buf "{\"requests\":["
+    let _ = rpcWriteRequestList buf reqs 0 (@array.len reqs)
+    let _ = @mutableBuffer.pushStr buf "]}"
+    rpcFinish buf)
 
 pub fn decodeBatchRequest : String -> Result BatchRequest RpcError
 pub fn decodeBatchRequest raw =
   (
-    let batch = @schema.decodeString BatchRequest.schema raw
+    let batch = rpcReadBatchRequest (rpcParse raw)
     match validateBatchReqIds batch.requests 0 (@array.len batch.requests) with
       | Ok () -> Ok batch
       | Err err -> Err err
@@ -99,12 +595,18 @@ pub fn decodeBatchRequest raw =
 
 pub fn encodeBatchResponse : BatchResponse -> String
 pub fn encodeBatchResponse batch =
-  @schema.encodeString BatchResponse.schema batch
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity 256
+    let resps = batch.responses
+    let _ = @mutableBuffer.pushStr buf "{\"responses\":["
+    let _ = rpcWriteResponseList buf resps 0 (@array.len resps)
+    let _ = @mutableBuffer.pushStr buf "]}"
+    rpcFinish buf)
 
 pub fn decodeBatchResponse : String -> Result BatchResponse RpcError
 pub fn decodeBatchResponse raw =
   (
-    Ok (@schema.decodeString BatchResponse.schema raw)
+    Ok (rpcReadBatchResponse (rpcParse raw))
   )
     |> catch
       | @schema.DecodeError { path, message } ->
@@ -112,12 +614,15 @@ pub fn decodeBatchResponse raw =
 
 pub fn encodeStreamFrame : StreamFrame -> String
 pub fn encodeStreamFrame frame =
-  @schema.encodeString StreamFrame.schema frame
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity 96
+    let _ = rpcWriteFrame buf frame
+    rpcFinish buf)
 
 pub fn decodeStreamFrame : String -> Result StreamFrame RpcError
 pub fn decodeStreamFrame raw =
   (
-    Ok (@schema.decodeString StreamFrame.schema raw)
+    Ok (rpcReadFrame (rpcParse raw))
   )
     |> catch
       | @schema.DecodeError { path, message } ->
