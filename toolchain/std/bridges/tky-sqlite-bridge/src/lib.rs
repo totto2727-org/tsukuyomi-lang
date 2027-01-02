@@ -723,7 +723,7 @@ fn dispatch_into(req: &[u8], out: &mut Vec<u8>) {
 /// Fiber id that owns the open transaction, or 0 when the connection is idle or unknown.
 #[unsafe(no_mangle)]
 pub extern "C" fn tky_sqlite_tx_owner(raw_handle: i64) -> i64 {
-    tx_owner_inner(raw_handle)
+    catch_unwind(AssertUnwindSafe(|| tx_owner_inner(raw_handle))).unwrap_or(0)
 }
 
 /// Dispatch a length-delimited binary SQLite request into the thread-local response buffer.

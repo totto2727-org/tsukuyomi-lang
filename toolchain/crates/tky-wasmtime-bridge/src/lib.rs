@@ -4,6 +4,7 @@ mod plugin_sandbox;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -221,35 +222,64 @@ fn write_cache_stats_ok_frame(out: &mut Vec<u8>, stats: CacheStats) {
 unsafe fn finish_bin_frame<T>(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
-    result: Result<T, BridgeError>,
+    run: impl FnOnce() -> Result<T, BridgeError>,
     encode: impl FnOnce(&mut Vec<u8>, T) -> Result<(), BridgeError>,
 ) -> i32 {
     if out_ptr.is_null() || out_len.is_null() {
         return STATUS_INVALID_OUT;
     }
-    let mut status = STATUS_ERR;
-    LAST_BIN.with_borrow_mut(|buf| {
-        match result {
-            Ok(value) => match encode(buf, value) {
-                Ok(()) => {
-                    status = STATUS_OK;
-                }
+    unsafe {
+        out_ptr.write(std::ptr::null());
+        out_len.write(0);
+    }
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let result = run();
+        let mut status = STATUS_ERR;
+        LAST_BIN.with_borrow_mut(|buf| {
+            match result {
+                Ok(value) => match encode(buf, value) {
+                    Ok(()) => {
+                        status = STATUS_OK;
+                    }
+                    Err(err) => {
+                        write_err_frame(buf, &err);
+                        status = STATUS_ERR;
+                    }
+                },
                 Err(err) => {
                     write_err_frame(buf, &err);
                     status = STATUS_ERR;
                 }
-            },
-            Err(err) => {
-                write_err_frame(buf, &err);
-                status = STATUS_ERR;
             }
+            unsafe {
+                out_ptr.write(buf.as_ptr());
+                out_len.write(buf.len());
+            }
+        });
+        status
+    }));
+    match outcome {
+        Ok(status) => status,
+        Err(_) => {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                LAST_BIN.with(|cell| {
+                    if let Ok(mut buf) = cell.try_borrow_mut() {
+                        write_err_frame(
+                            &mut buf,
+                            &BridgeError::runtime_trap(
+                                "internal panic caught in tky-wasmtime-bridge",
+                            ),
+                        );
+                        unsafe {
+                            out_ptr.write(buf.as_ptr());
+                            out_len.write(buf.len());
+                        }
+                    }
+                });
+            }));
+            STATUS_ERR
         }
-        unsafe {
-            out_ptr.write(buf.as_ptr());
-            out_len.write(buf.len());
-        }
-    });
-    status
+    }
 }
 
 fn cache_stats() -> Result<CacheStats, BridgeError> {
@@ -279,19 +309,22 @@ pub unsafe extern "C" fn tky_wasmtime_plugin_open(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) -> i32 {
-    let result = (|| {
-        let path = unsafe { cstr_to_str(wasm_path, "wasm_path") }?;
-        let engine = global_engine()?;
-        let session = plugin_sandbox::open_session(engine, global_cache(), path, fuel_limit)?;
-        let cache_hit = session.cache_hit;
-        let sha256_hex = session.module_sha256.clone();
-        let handle = alloc_session_handle(session)?;
-        Ok((handle, cache_hit, sha256_hex))
-    })();
     unsafe {
-        finish_bin_frame(out_ptr, out_len, result, |buf, (handle, hit, sha)| {
-            write_open_ok_frame(buf, handle, hit, &sha)
-        })
+        finish_bin_frame(
+            out_ptr,
+            out_len,
+            || {
+                let path = cstr_to_str(wasm_path, "wasm_path")?;
+                let engine = global_engine()?;
+                let session =
+                    plugin_sandbox::open_session(engine, global_cache(), path, fuel_limit)?;
+                let cache_hit = session.cache_hit;
+                let sha256_hex = session.module_sha256.clone();
+                let handle = alloc_session_handle(session)?;
+                Ok((handle, cache_hit, sha256_hex))
+            },
+            |buf, (handle, hit, sha)| write_open_ok_frame(buf, handle, hit, &sha),
+        )
     }
 }
 
@@ -313,20 +346,22 @@ pub unsafe extern "C" fn tky_wasmtime_plugin_eval(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) -> i32 {
-    let result = (|| {
-        let file = unsafe { slice_from_raw(file_ptr, file_len, "file") }?;
-        let source = unsafe { slice_from_raw(source_ptr, source_len, "source") }?;
-        let ast_arena = unsafe { slice_from_raw(ast_arena_ptr, ast_arena_len, "ast_arena") }?;
-        let session_arc = get_session(session_handle)?;
-        let mut session = session_arc
-            .lock()
-            .map_err(|_| BridgeError::runtime_trap("plugin session mutex is poisoned"))?;
-        plugin_sandbox::eval_session(&mut session, file, source, ast_arena)
-    })();
     unsafe {
-        finish_bin_frame(out_ptr, out_len, result, |buf, resp| {
-            write_eval_ok_frame(buf, &resp)
-        })
+        finish_bin_frame(
+            out_ptr,
+            out_len,
+            || {
+                let file = slice_from_raw(file_ptr, file_len, "file")?;
+                let source = slice_from_raw(source_ptr, source_len, "source")?;
+                let ast_arena = slice_from_raw(ast_arena_ptr, ast_arena_len, "ast_arena")?;
+                let session_arc = get_session(session_handle)?;
+                let mut session = session_arc
+                    .lock()
+                    .map_err(|_| BridgeError::runtime_trap("plugin session mutex is poisoned"))?;
+                plugin_sandbox::eval_session(&mut session, file, source, ast_arena)
+            },
+            |buf, resp| write_eval_ok_frame(buf, &resp),
+        )
     }
 }
 
@@ -336,10 +371,11 @@ pub unsafe extern "C" fn tky_wasmtime_plugin_eval(
 /// poisoned.
 #[unsafe(no_mangle)]
 pub extern "C" fn tky_wasmtime_plugin_close(session_handle: i64) -> i64 {
-    match global_sessions().lock() {
+    catch_unwind(AssertUnwindSafe(|| match global_sessions().lock() {
         Ok(mut table) => i64::from(table.remove(&session_handle).is_some()),
         Err(_) => -1,
-    }
+    }))
+    .unwrap_or(-1)
 }
 
 /// Return hit/miss/entry statistics for the compiled component cache as a binary frame.
@@ -352,9 +388,8 @@ pub unsafe extern "C" fn tky_wasmtime_cache_stats_bin(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) -> i32 {
-    let result = cache_stats();
     unsafe {
-        finish_bin_frame(out_ptr, out_len, result, |buf, stats| {
+        finish_bin_frame(out_ptr, out_len, cache_stats, |buf, stats| {
             write_cache_stats_ok_frame(buf, stats);
             Ok(())
         })
@@ -364,9 +399,12 @@ pub unsafe extern "C" fn tky_wasmtime_cache_stats_bin(
 /// Clear the process-wide compiled component cache and return the number of evicted entries.
 #[unsafe(no_mangle)]
 pub extern "C" fn tky_wasmtime_cache_clear() -> i64 {
-    cache_clear()
-        .map(|n| i64::try_from(n).unwrap_or(i64::MAX))
-        .unwrap_or(-1)
+    catch_unwind(AssertUnwindSafe(|| {
+        cache_clear()
+            .map(|n| i64::try_from(n).unwrap_or(i64::MAX))
+            .unwrap_or(-1)
+    }))
+    .unwrap_or(-1)
 }
 
 #[cfg(test)]
@@ -1056,6 +1094,23 @@ mod tests {
         assert!(r.u64() >= 1);
         assert!(r.is_eof());
         assert!(tky_wasmtime_cache_clear() >= 1);
+
+        // Panic inside binary frame wrapper produces RuntimeTrap Err frame without unwinding.
+        let rc = unsafe {
+            finish_bin_frame::<()>(
+                &mut out_ptr,
+                &mut out_len,
+                || panic!("simulated wasmtime panic"),
+                |_, ()| Ok(()),
+            )
+        };
+        assert_eq!(rc, STATUS_ERR);
+        let frame = read_frame(out_ptr, out_len);
+        let mut r = FrameReader::new(&frame);
+        assert_eq!(r.u8(), 0);
+        assert_eq!(r.u8(), ErrorKind::RuntimeTrap.as_byte());
+        assert!(r.string().contains("internal panic caught in tky-wasmtime-bridge"));
+        assert!(r.is_eof());
         Ok(())
     }
 

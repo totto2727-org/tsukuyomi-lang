@@ -426,6 +426,22 @@ pub fn dispatch(op: i64, a: &[u8], b: &[u8], c: &[u8], n: i64) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "c-abi")]
+#[inline]
+unsafe fn crypto_raw_call(
+    out: *mut u8,
+    cap: usize,
+    f: impl FnOnce(&mut [u8]) -> usize,
+) -> usize {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f(unsafe { std::slice::from_raw_parts_mut(out, cap) })
+    }))
+    .unwrap_or(0)
+}
+
 /// # Safety
 /// `a` must be readable for `al` bytes when `al > 0`. `out` must be writable for `cap` bytes.
 #[cfg(feature = "c-abi")]
@@ -437,12 +453,7 @@ pub unsafe extern "C" fn tky_crypto_sha256_raw(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    if out.is_null() {
-        return 0;
-    }
-    sha256_into(unsafe { slice_from_raw(a, al) }, unsafe {
-        std::slice::from_raw_parts_mut(out, cap)
-    })
+    unsafe { crypto_raw_call(out, cap, |dst| sha256_into(slice_from_raw(a, al), dst)) }
 }
 
 /// # Safety
@@ -456,12 +467,7 @@ pub unsafe extern "C" fn tky_crypto_sha512_raw(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    if out.is_null() {
-        return 0;
-    }
-    sha512_into(unsafe { slice_from_raw(a, al) }, unsafe {
-        std::slice::from_raw_parts_mut(out, cap)
-    })
+    unsafe { crypto_raw_call(out, cap, |dst| sha512_into(slice_from_raw(a, al), dst)) }
 }
 
 /// # Safety
@@ -478,15 +484,11 @@ pub unsafe extern "C" fn tky_crypto_hmac_raw(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    if out.is_null() {
-        return 0;
+    unsafe {
+        crypto_raw_call(out, cap, |dst| {
+            hmac_into(op, slice_from_raw(key, kl), slice_from_raw(msg, ml), dst)
+        })
     }
-    hmac_into(
-        op,
-        unsafe { slice_from_raw(key, kl) },
-        unsafe { slice_from_raw(msg, ml) },
-        unsafe { std::slice::from_raw_parts_mut(out, cap) },
-    )
 }
 
 /// # Safety
@@ -502,14 +504,11 @@ pub unsafe extern "C" fn tky_crypto_ct_eq_raw(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    if out.is_null() {
-        return 0;
+    unsafe {
+        crypto_raw_call(out, cap, |dst| {
+            ct_eq_into(slice_from_raw(a, al), slice_from_raw(b, bl), dst)
+        })
     }
-    ct_eq_into(
-        unsafe { slice_from_raw(a, al) },
-        unsafe { slice_from_raw(b, bl) },
-        unsafe { std::slice::from_raw_parts_mut(out, cap) },
-    )
 }
 
 /// # Safety
@@ -528,16 +527,17 @@ pub unsafe extern "C" fn tky_crypto_ed25519_raw(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    if out.is_null() {
-        return 0;
+    unsafe {
+        crypto_raw_call(out, cap, |dst| {
+            ed25519_into(
+                op,
+                slice_from_raw(a, al),
+                slice_from_raw(b, bl),
+                slice_from_raw(c, cl),
+                dst,
+            )
+        })
     }
-    ed25519_into(
-        op,
-        unsafe { slice_from_raw(a, al) },
-        unsafe { slice_from_raw(b, bl) },
-        unsafe { slice_from_raw(c, cl) },
-        unsafe { std::slice::from_raw_parts_mut(out, cap) },
-    )
 }
 
 /// # Safety
@@ -554,15 +554,11 @@ pub unsafe extern "C" fn tky_crypto_hkdf_raw(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    if out.is_null() {
-        return 0;
+    unsafe {
+        crypto_raw_call(out, cap, |dst| {
+            hkdf_into(slice_from_raw(prk, pl), slice_from_raw(info, il), n, dst)
+        })
     }
-    hkdf_into(
-        unsafe { slice_from_raw(prk, pl) },
-        unsafe { slice_from_raw(info, il) },
-        n,
-        unsafe { std::slice::from_raw_parts_mut(out, cap) },
-    )
 }
 
 /// # Safety
@@ -577,12 +573,11 @@ pub unsafe extern "C" fn tky_crypto_legacy_hash_raw(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    if out.is_null() {
-        return 0;
+    unsafe {
+        crypto_raw_call(out, cap, |dst| {
+            legacy_hash_into(op, slice_from_raw(a, al), dst)
+        })
     }
-    legacy_hash_into(op, unsafe { slice_from_raw(a, al) }, unsafe {
-        std::slice::from_raw_parts_mut(out, cap)
-    })
 }
 
 /// # Safety
@@ -597,12 +592,11 @@ pub unsafe extern "C" fn tky_crypto_chacha20_raw(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    if out.is_null() {
-        return 0;
+    unsafe {
+        crypto_raw_call(out, cap, |dst| {
+            chacha20_into(slice_from_raw(key, kl), counter, dst)
+        })
     }
-    chacha20_into(unsafe { slice_from_raw(key, kl) }, counter, unsafe {
-        std::slice::from_raw_parts_mut(out, cap)
-    })
 }
 
 /// # Safety
@@ -621,16 +615,17 @@ pub unsafe extern "C" fn tky_crypto_rsa_raw(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    if out.is_null() {
-        return 0;
+    unsafe {
+        crypto_raw_call(out, cap, |dst| {
+            rsa_into(
+                op,
+                slice_from_raw(a, al),
+                slice_from_raw(b, bl),
+                slice_from_raw(c, cl),
+                dst,
+            )
+        })
     }
-    rsa_into(
-        op,
-        unsafe { slice_from_raw(a, al) },
-        unsafe { slice_from_raw(b, bl) },
-        unsafe { slice_from_raw(c, cl) },
-        unsafe { std::slice::from_raw_parts_mut(out, cap) },
-    )
 }
 
 /// Tky value word. `lo` is the tag (3 = object) and `hi` is the payload.
@@ -713,6 +708,17 @@ fn tky_raw_record(buf: &[u8], written: usize) -> TkyVal {
 }
 
 #[cfg(feature = "c-abi")]
+#[inline]
+fn crypto_value_call(f: impl FnOnce() -> TkyVal) -> TkyVal {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tky_raw_record(&EMPTY_BYTE, 0)
+        }))
+        .unwrap_or(TkyVal { lo: 0, hi: 0 })
+    })
+}
+
+#[cfg(feature = "c-abi")]
 #[inline(never)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_crypto_value_sha256(
@@ -722,9 +728,11 @@ pub unsafe extern "C" fn tky_crypto_value_sha256(
     _c: TkyVal,
     _n: i64,
 ) -> TkyVal {
-    let mut out = [0u8; 32];
-    let n = sha256_into(tky_view(a), &mut out);
-    tky_raw_record(&out, n)
+    crypto_value_call(|| {
+        let mut out = [0u8; 32];
+        let n = sha256_into(tky_view(a), &mut out);
+        tky_raw_record(&out, n)
+    })
 }
 
 #[cfg(feature = "c-abi")]
@@ -737,9 +745,11 @@ pub unsafe extern "C" fn tky_crypto_value_sha512(
     _c: TkyVal,
     _n: i64,
 ) -> TkyVal {
-    let mut out = [0u8; 64];
-    let n = sha512_into(tky_view(a), &mut out);
-    tky_raw_record(&out, n)
+    crypto_value_call(|| {
+        let mut out = [0u8; 64];
+        let n = sha512_into(tky_view(a), &mut out);
+        tky_raw_record(&out, n)
+    })
 }
 
 #[cfg(feature = "c-abi")]
@@ -752,9 +762,11 @@ pub unsafe extern "C" fn tky_crypto_value_hmac(
     _c: TkyVal,
     _n: i64,
 ) -> TkyVal {
-    let mut out = [0u8; 64];
-    let n = hmac_into(op, tky_view(a), tky_view(b), &mut out);
-    tky_raw_record(&out, n)
+    crypto_value_call(|| {
+        let mut out = [0u8; 64];
+        let n = hmac_into(op, tky_view(a), tky_view(b), &mut out);
+        tky_raw_record(&out, n)
+    })
 }
 
 #[cfg(feature = "c-abi")]
@@ -767,9 +779,11 @@ pub unsafe extern "C" fn tky_crypto_value_ct_eq(
     _c: TkyVal,
     _n: i64,
 ) -> TkyVal {
-    let mut out = [0u8; 1];
-    let n = ct_eq_into(tky_view(a), tky_view(b), &mut out);
-    tky_raw_record(&out, n)
+    crypto_value_call(|| {
+        let mut out = [0u8; 1];
+        let n = ct_eq_into(tky_view(a), tky_view(b), &mut out);
+        tky_raw_record(&out, n)
+    })
 }
 
 #[cfg(feature = "c-abi")]
@@ -782,9 +796,11 @@ pub unsafe extern "C" fn tky_crypto_value_ed25519(
     c: TkyVal,
     _n: i64,
 ) -> TkyVal {
-    let mut out = [0u8; 64];
-    let n = ed25519_into(op, tky_view(a), tky_view(b), tky_view(c), &mut out);
-    tky_raw_record(&out, n)
+    crypto_value_call(|| {
+        let mut out = [0u8; 64];
+        let n = ed25519_into(op, tky_view(a), tky_view(b), tky_view(c), &mut out);
+        tky_raw_record(&out, n)
+    })
 }
 
 #[cfg(feature = "c-abi")]
@@ -797,9 +813,11 @@ pub unsafe extern "C" fn tky_crypto_value_hkdf(
     _c: TkyVal,
     nlen: i64,
 ) -> TkyVal {
-    let mut out = [0u8; 8160];
-    let n = hkdf_into(tky_view(a), tky_view(b), nlen, &mut out);
-    tky_raw_record(&out, n)
+    crypto_value_call(|| {
+        let mut out = [0u8; 8160];
+        let n = hkdf_into(tky_view(a), tky_view(b), nlen, &mut out);
+        tky_raw_record(&out, n)
+    })
 }
 
 #[cfg(feature = "c-abi")]
@@ -812,9 +830,11 @@ pub unsafe extern "C" fn tky_crypto_value_legacy(
     _c: TkyVal,
     _n: i64,
 ) -> TkyVal {
-    let mut out = [0u8; 20];
-    let n = legacy_hash_into(op, tky_view(a), &mut out);
-    tky_raw_record(&out, n)
+    crypto_value_call(|| {
+        let mut out = [0u8; 20];
+        let n = legacy_hash_into(op, tky_view(a), &mut out);
+        tky_raw_record(&out, n)
+    })
 }
 
 #[cfg(feature = "c-abi")]
@@ -827,9 +847,11 @@ pub unsafe extern "C" fn tky_crypto_value_chacha20(
     _c: TkyVal,
     n: i64,
 ) -> TkyVal {
-    let mut out = [0u8; 64];
-    let written = chacha20_into(tky_view(a), n, &mut out);
-    tky_raw_record(&out, written)
+    crypto_value_call(|| {
+        let mut out = [0u8; 64];
+        let written = chacha20_into(tky_view(a), n, &mut out);
+        tky_raw_record(&out, written)
+    })
 }
 
 #[cfg(feature = "c-abi")]
@@ -842,9 +864,11 @@ pub unsafe extern "C" fn tky_crypto_value_rsa(
     c: TkyVal,
     _n: i64,
 ) -> TkyVal {
-    let mut out = [0u8; 1024];
-    let n = rsa_into(op, tky_view(a), tky_view(b), tky_view(c), &mut out);
-    tky_raw_record(&out, n)
+    crypto_value_call(|| {
+        let mut out = [0u8; 1024];
+        let n = rsa_into(op, tky_view(a), tky_view(b), tky_view(c), &mut out);
+        tky_raw_record(&out, n)
+    })
 }
 
 /// # Safety
@@ -864,7 +888,7 @@ pub unsafe extern "C" fn tky_crypto_bytes(
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    match op {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
         1 => unsafe { tky_crypto_sha256_raw(a, al, out, cap) },
         2 => unsafe { tky_crypto_sha512_raw(a, al, out, cap) },
         3 | 4 => unsafe { tky_crypto_hmac_raw(op, a, al, b, bl, out, cap) },
@@ -875,7 +899,8 @@ pub unsafe extern "C" fn tky_crypto_bytes(
         12 => unsafe { tky_crypto_chacha20_raw(a, al, n, out, cap) },
         13 | 14 => unsafe { tky_crypto_rsa_raw(op, a, al, b, bl, c, cl, out, cap) },
         _ => 0,
-    }
+    }))
+    .unwrap_or(0)
 }
 
 #[cfg(all(test, feature = "e2e"))]
@@ -1033,17 +1058,20 @@ pub unsafe extern "C" fn tky_crypto_file_digest(fd: i32, hash: *mut u8, total: *
     if fd < 0 || hash.is_null() || total.is_null() {
         return false;
     }
-    // SAFETY: the C runtime closes fd after this call.
-    let mut file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    let Ok((result, count)) = sha256_reader(&mut *file) else {
-        return false;
-    };
-    // SAFETY: fixed-size output buffers per caller contract.
-    unsafe {
-        std::ptr::copy_nonoverlapping(result.as_ptr(), hash, 32);
-        *total = count;
-    }
-    true
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: the C runtime closes fd after this call.
+        let mut file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+        let Ok((result, count)) = sha256_reader(&mut *file) else {
+            return false;
+        };
+        // SAFETY: fixed-size output buffers per caller contract.
+        unsafe {
+            std::ptr::copy_nonoverlapping(result.as_ptr(), hash, 32);
+            *total = count;
+        }
+        true
+    }))
+    .unwrap_or(false)
 }
 
 /// Binary wire ABI:
@@ -1065,45 +1093,70 @@ pub unsafe extern "C" fn tky_crypto_sha256_file_bin(
     if out_ptr.is_null() || out_len.is_null() {
         return STATUS_ERR;
     }
-    let result = if path_len > MAX_FILE_PATH_BYTES {
-        Err(FileDigestError::new(
-            FileDigestErrorKind::InvalidPath,
-            "file path exceeds maximum length",
-        ))
-    } else if path_len > 0 && path_ptr.is_null() {
-        Err(FileDigestError::new(
-            FileDigestErrorKind::InvalidPath,
-            "file path pointer is null",
-        ))
-    } else {
-        let bytes = if path_len == 0 {
-            &[]
+    unsafe {
+        out_ptr.write(std::ptr::null());
+        out_len.write(0);
+    }
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = if path_len > MAX_FILE_PATH_BYTES {
+            Err(FileDigestError::new(
+                FileDigestErrorKind::InvalidPath,
+                "file path exceeds maximum length",
+            ))
+        } else if path_len > 0 && path_ptr.is_null() {
+            Err(FileDigestError::new(
+                FileDigestErrorKind::InvalidPath,
+                "file path pointer is null",
+            ))
         } else {
-            // SAFETY: caller guarantees `path_ptr` is readable for `path_len` bytes.
-            unsafe { std::slice::from_raw_parts(path_ptr, path_len) }
+            let bytes = if path_len == 0 {
+                &[]
+            } else {
+                // SAFETY: caller guarantees `path_ptr` is readable for `path_len` bytes.
+                unsafe { std::slice::from_raw_parts(path_ptr, path_len) }
+            };
+            sha256_file_bytes(bytes)
         };
-        sha256_file_bytes(bytes)
-    };
-    LAST_FILE_DIGEST_BIN.with_borrow_mut(|buf| {
-        buf.clear();
-        match result {
-            Ok(hash) => {
-                buf.push(1);
-                buf.extend_from_slice(&hash);
+        LAST_FILE_DIGEST_BIN.with_borrow_mut(|buf| {
+            buf.clear();
+            match result {
+                Ok(hash) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&hash);
+                }
+                Err(err) => {
+                    buf.push(0);
+                    buf.push(err.kind() as u8);
+                    buf.extend_from_slice(err.message().as_bytes());
+                }
             }
-            Err(err) => {
-                buf.push(0);
-                buf.push(err.kind() as u8);
-                buf.extend_from_slice(err.message().as_bytes());
+            // SAFETY: checked non-null output pointers above.
+            unsafe {
+                out_ptr.write(buf.as_ptr());
+                out_len.write(buf.len());
             }
+        });
+    }));
+    match outcome {
+        Ok(()) => STATUS_OK,
+        Err(_) => {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                LAST_FILE_DIGEST_BIN.with(|cell| {
+                    if let Ok(mut buf) = cell.try_borrow_mut() {
+                        buf.clear();
+                        buf.push(0);
+                        buf.push(FileDigestErrorKind::IoError as u8);
+                        buf.extend_from_slice(b"internal panic caught in tky-crypto-bridge");
+                        unsafe {
+                            out_ptr.write(buf.as_ptr());
+                            out_len.write(buf.len());
+                        }
+                    }
+                });
+            }));
+            STATUS_ERR
         }
-        // SAFETY: checked non-null output pointers above.
-        unsafe {
-            out_ptr.write(buf.as_ptr());
-            out_len.write(buf.len());
-        }
-    });
-    STATUS_OK
+    }
 }
 
 #[cfg(test)]
@@ -1467,5 +1520,30 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[test]
+    fn c_abi_zero_cap_and_panic_guards() {
+        let mut out = [0u8; 64];
+        unsafe {
+            assert_eq!(tky_crypto_sha256_raw(b"abc".as_ptr(), 3, out.as_mut_ptr(), 0), 0);
+            assert_eq!(tky_crypto_sha512_raw(b"abc".as_ptr(), 3, out.as_mut_ptr(), 0), 0);
+            assert_eq!(tky_crypto_hmac_raw(3, b"k".as_ptr(), 1, b"m".as_ptr(), 1, out.as_mut_ptr(), 0), 0);
+            assert_eq!(tky_crypto_ct_eq_raw(b"a".as_ptr(), 1, b"a".as_ptr(), 1, out.as_mut_ptr(), 0), 0);
+            assert_eq!(tky_crypto_ed25519_raw(6, b"a".as_ptr(), 1, std::ptr::null(), 0, std::ptr::null(), 0, out.as_mut_ptr(), 0), 0);
+            assert_eq!(tky_crypto_hkdf_raw(b"p".as_ptr(), 1, b"i".as_ptr(), 1, 32, out.as_mut_ptr(), 0), 0);
+            assert_eq!(tky_crypto_legacy_hash_raw(10, b"a".as_ptr(), 1, out.as_mut_ptr(), 0), 0);
+            assert_eq!(tky_crypto_chacha20_raw(b"k".as_ptr(), 1, 0, out.as_mut_ptr(), 0), 0);
+            assert_eq!(tky_crypto_rsa_raw(13, b"k".as_ptr(), 1, b"m".as_ptr(), 1, std::ptr::null(), 0, out.as_mut_ptr(), 0), 0);
+            assert_eq!(
+                crypto_raw_call(out.as_mut_ptr(), out.len(), |_| {
+                    panic!("simulated crypto raw panic")
+                }),
+                0
+            );
+        }
+        let val = crypto_value_call(|| panic!("simulated crypto value panic"));
+        assert_eq!(val.lo, 3);
     }
 }

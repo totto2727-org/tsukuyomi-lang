@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use arboard::Clipboard;
 use serde::Serialize;
@@ -41,13 +42,27 @@ fn store_json(json: String) -> *const c_char {
     })
 }
 
+fn ffi_guard(f: impl FnOnce() -> *const c_char) -> *const c_char {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        catch_unwind(AssertUnwindSafe(|| {
+            store_json(serialize_json(&ErrResponse {
+                ok: false,
+                message: "internal panic caught in tky-clipboard-bridge",
+            }))
+        }))
+        .unwrap_or(
+            c"{\"ok\":false,\"message\":\"internal panic caught in tky-clipboard-bridge\"}".as_ptr(),
+        )
+    })
+}
+
 fn open_clipboard() -> Result<Clipboard, String> {
     Clipboard::new().map_err(|e| format!("failed to open clipboard: {e}"))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tky_clipboard_get_text() -> *const c_char {
-    read_response(open_clipboard().and_then(|mut cb| read_text(cb.get_text())))
+    ffi_guard(|| read_response(open_clipboard().and_then(|mut cb| read_text(cb.get_text()))))
 }
 
 fn read_text(result: Result<String, arboard::Error>) -> Result<String, String> {
@@ -76,13 +91,13 @@ fn read_response(result: Result<String, String>) -> *const c_char {
 /// `text_ptr` must either be null or point to a valid NUL-terminated C string. Invalid UTF-8 is rejected.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_clipboard_set_text(text_ptr: *const c_char) -> *const c_char {
-    unsafe {
+    ffi_guard(|| unsafe {
         write_response(text_ptr, |text| {
             open_clipboard()?
                 .set_text(text)
                 .map_err(|e| format!("failed to write clipboard text: {e}"))
         })
-    }
+    })
 }
 
 unsafe fn write_response(
@@ -206,6 +221,14 @@ mod tests {
         assert_eq!(parse(failed)["message"], "busy");
         let invalid = std::collections::BTreeMap::from([((1, 2), 0)]);
         assert!(serialize_json(&invalid).contains("serialization failed"));
+        let panicked = ffi_guard(|| panic!("simulated clipboard panic"));
+        assert_eq!(parse(panicked)["ok"], false);
+        assert!(
+            parse(panicked)["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("internal panic caught in tky-clipboard-bridge")
+        );
     }
 
     #[cfg(feature = "e2e")]

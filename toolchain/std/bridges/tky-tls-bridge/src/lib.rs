@@ -8,6 +8,7 @@ pub mod tls_roots;
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use serde::Serialize;
 
@@ -396,22 +397,51 @@ unsafe fn binary_call<T>(
     if out_ptr.is_null() || out_len.is_null() {
         return STATUS_ERR;
     }
-    let result = run();
-    LAST_BIN.with_borrow_mut(|buf| {
-        buf.clear();
-        match result {
-            Ok(val) => {
-                buf.push(1);
-                encode(buf, val);
+    unsafe {
+        out_ptr.write(std::ptr::null());
+        out_len.write(0);
+    }
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let result = run();
+        LAST_BIN.with_borrow_mut(|buf| {
+            buf.clear();
+            match result {
+                Ok(val) => {
+                    buf.push(1);
+                    encode(buf, val);
+                }
+                Err(err) => bin_write_err(buf, &err),
             }
-            Err(err) => bin_write_err(buf, &err),
+            unsafe {
+                out_ptr.write(buf.as_ptr());
+                out_len.write(buf.len());
+            }
+        });
+    }));
+    match outcome {
+        Ok(()) => STATUS_OK,
+        Err(_) => {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                LAST_BIN.with(|cell| {
+                    if let Ok(mut buf) = cell.try_borrow_mut() {
+                        buf.clear();
+                        bin_write_err(
+                            &mut buf,
+                            &BridgeError::new(
+                                ErrorKind::ServerError,
+                                "internal panic caught in tky-tls-bridge",
+                            ),
+                        );
+                        unsafe {
+                            out_ptr.write(buf.as_ptr());
+                            out_len.write(buf.len());
+                        }
+                    }
+                });
+            }));
+            STATUS_ERR
         }
-        unsafe {
-            out_ptr.write(buf.as_ptr());
-            out_len.write(buf.len());
-        }
-    });
-    STATUS_OK
+    }
 }
 
 /// # Safety
@@ -549,6 +579,25 @@ fn finish_tls<T: Serialize>(result: Result<T, BridgeError>) -> *const c_char {
     })
 }
 
+fn tls_json_call<T: Serialize>(run: impl FnOnce() -> Result<T, BridgeError>) -> *const c_char {
+    catch_unwind(AssertUnwindSafe(|| finish_tls(run()))).unwrap_or_else(|_| {
+        catch_unwind(AssertUnwindSafe(|| {
+            finish_tls::<OkResponse>(Err(BridgeError::new(
+                ErrorKind::ServerError,
+                "internal panic caught in tky-tls-bridge",
+            )))
+        }))
+        .unwrap_or(
+            c"{\"ok\":false,\"error_kind\":\"server_error\",\"status\":0,\"message\":\"internal panic caught in tky-tls-bridge\"}"
+                .as_ptr(),
+        )
+    })
+}
+
+fn ffi_guard_i64(f: impl FnOnce() -> i64) -> i64 {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(0)
+}
+
 unsafe fn cstr_to_str<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, BridgeError> {
     if ptr.is_null() {
         return Err(inv(format!("{name} pointer is null")));
@@ -566,48 +615,49 @@ unsafe fn cstr_to_str<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, Bri
 /// `cfg_json` must be null or a valid C string. Copy output before the next call on this thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_tls_server_start(cfg_json: *const c_char) -> *const c_char {
-    let res = unsafe { cstr_to_str(cfg_json, "cfg_json") }.and_then(|raw| {
-        let req: ServerStartRequest = serde_json::from_str(raw)
-            .map_err(|e| inv(format!("invalid server_start JSON: {e}")))?;
-        start_loopback_server(req)
-    });
-    finish_tls(res)
+    tls_json_call(|| {
+        unsafe { cstr_to_str(cfg_json, "cfg_json") }.and_then(|raw| {
+            let req: ServerStartRequest = serde_json::from_str(raw)
+                .map_err(|e| inv(format!("invalid server_start JSON: {e}")))?;
+            start_loopback_server(req)
+        })
+    })
 }
 
 /// # Safety
 /// Returned pointer stays valid until the next TLS-envelope call on the same thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_tls_server_stats(handle: i64) -> *const c_char {
-    finish_tls(server_stats(handle))
+    tls_json_call(|| server_stats(handle))
 }
 
 /// # Safety
 /// Returned pointer stays valid until the next TLS-envelope call on the same thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_tls_server_close(handle: i64) -> *const c_char {
-    finish_tls(close_loopback_server(handle).map(|()| OkResponse { ok: true }))
+    tls_json_call(|| close_loopback_server(handle).map(|()| OkResponse { ok: true }))
 }
 
 /// # Safety
 /// Returned pointer stays valid until the next TLS-envelope call on the same thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_tls_client_pool_clear() -> *const c_char {
-    finish_tls(clear_client_pool().map(|()| OkResponse { ok: true }))
+    tls_json_call(|| clear_client_pool().map(|()| OkResponse { ok: true }))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tky_tls_cancel_new() -> i64 {
-    cancel_new()
+    ffi_guard_i64(cancel_new)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tky_tls_cancel_trigger(cancel_handle: i64) -> i64 {
-    cancel_trigger(cancel_handle)
+    ffi_guard_i64(|| cancel_trigger(cancel_handle))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tky_tls_cancel_free(cancel_handle: i64) -> i64 {
-    cancel_free(cancel_handle)
+    ffi_guard_i64(|| cancel_free(cancel_handle))
 }
 
 /// # Safety
@@ -670,12 +720,12 @@ pub unsafe extern "C" fn tky_tls_stream_read_chunk_bin(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tky_tls_stream_close(handle: i64) -> i64 {
-    close_http_stream(handle)
+    ffi_guard_i64(|| close_http_stream(handle))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tky_tls_stream_abort(handle: i64) -> i64 {
-    abort_http_stream(handle)
+    ffi_guard_i64(|| abort_http_stream(handle))
 }
 
 /// # Safety
@@ -728,3 +778,48 @@ pub unsafe extern "C" fn tky_tls_download_bin(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod panic_guard_tests {
+    use super::*;
+
+    #[test]
+    fn binary_json_and_i64_wrappers_catch_panics() {
+        let mut out_ptr = std::ptr::null();
+        let mut out_len = 0usize;
+        let rc = unsafe {
+            binary_call::<()>(
+                &mut out_ptr,
+                &mut out_len,
+                || panic!("simulated tls bin panic"),
+                |_, ()| {},
+            )
+        };
+        assert_eq!(rc, STATUS_ERR);
+        assert!(!out_ptr.is_null());
+        let frame = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+        assert_eq!(frame[0], 0);
+        assert!(
+            std::str::from_utf8(&frame[1..])
+                .unwrap_or_default()
+                .contains("internal panic caught in tky-tls-bridge")
+        );
+
+        let json_ptr = tls_json_call::<OkResponse>(|| panic!("simulated tls json panic"));
+        assert!(!json_ptr.is_null());
+        let json = unsafe { CStr::from_ptr(json_ptr) }
+            .to_str()
+            .expect("valid json");
+        let parsed: serde_json::Value = serde_json::from_str(json).expect("json envelope");
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error_kind"], "server_error");
+        assert!(
+            parsed["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("internal panic caught in tky-tls-bridge")
+        );
+
+        assert_eq!(ffi_guard_i64(|| panic!("simulated tls i64 panic")), 0);
+    }
+}

@@ -450,28 +450,31 @@ where
     if input_len > 0 && input.is_null() {
         return CompressStatus::BackendFailure as i32;
     }
-    let slice = if input_len == 0 {
-        &[]
-    } else {
-        // SAFETY: caller guarantees `input` is valid for `input_len` readable bytes.
-        unsafe { std::slice::from_raw_parts(input, input_len) }
-    };
-    match f(slice) {
-        Ok(bytes) => {
-            if !bytes.is_empty() {
-                let mut boxed = bytes.into_boxed_slice();
-                let len = boxed.len();
-                let ptr = boxed.as_mut_ptr();
-                std::mem::forget(boxed);
-                unsafe {
-                    *out_ptr = ptr;
-                    *out_len = len;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let slice = if input_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller guarantees `input` is valid for `input_len` readable bytes.
+            unsafe { std::slice::from_raw_parts(input, input_len) }
+        };
+        match f(slice) {
+            Ok(bytes) => {
+                if !bytes.is_empty() {
+                    let mut boxed = bytes.into_boxed_slice();
+                    let len = boxed.len();
+                    let ptr = boxed.as_mut_ptr();
+                    std::mem::forget(boxed);
+                    unsafe {
+                        *out_ptr = ptr;
+                        *out_len = len;
+                    }
                 }
+                CompressStatus::Ok as i32
             }
-            CompressStatus::Ok as i32
+            Err(status) => status as i32,
         }
-        Err(status) => status as i32,
-    }
+    }))
+    .unwrap_or(CompressStatus::BackendFailure as i32)
 }
 
 fn dispatch_flate(op: i64, input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> {
@@ -603,9 +606,9 @@ pub unsafe extern "C" fn tky_compress_free(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
     }
-    unsafe {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)));
-    }
+    }));
 }
 
 #[cfg(test)]
@@ -1151,5 +1154,20 @@ mod tests {
                 Err(CompressStatus::InvalidLevel as i32)
             );
         }
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[test]
+    fn c_abi_wrapper_catches_panics() {
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let rc = unsafe {
+            run_c_abi(b"x".as_ptr(), 1, &mut out_ptr, &mut out_len, |_| {
+                panic!("simulated compress panic")
+            })
+        };
+        assert_eq!(rc, CompressStatus::BackendFailure as i32);
+        assert!(out_ptr.is_null());
+        assert_eq!(out_len, 0);
     }
 }

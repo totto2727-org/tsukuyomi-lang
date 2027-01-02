@@ -753,7 +753,9 @@ fn build_worker_accepts(
         // Darwin/BSD SO_REUSEPORT does not load-balance across sockets on the same
         // addr:port; worker 0 accepts on the SO_REUSEPORT listener and round-robins.
         let (actual_port, mut listeners) = bind_reuseport_listeners(bind_ip, port, 1)?;
-        let first = listeners.pop().expect("bound listener");
+        let first = listeners
+            .pop()
+            .ok_or_else(|| BridgeError::new(ErrorKind::ConnectionFailed, "no bound listener"))?;
         if num_workers <= 1 {
             return Ok((actual_port, vec![WorkerAccept::Listener(first)]));
         }

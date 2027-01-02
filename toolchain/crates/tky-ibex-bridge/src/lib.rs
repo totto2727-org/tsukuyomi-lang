@@ -1042,54 +1042,68 @@ pub unsafe extern "C" fn tky_ibex_call(
     if out.is_null() {
         return TKY_DONE_ERR;
     }
-    let fname = unsafe { cstr_to_str(filename) };
-    let source = unsafe { cstr_to_str(ts_source) };
-    let exp_name = unsafe { cstr_to_str(export_name) };
-    let args_slice = if argv.is_null() || argc == 0 {
-        &[]
-    } else {
-        unsafe { core::slice::from_raw_parts(argv, argc as usize) }
-    };
-    let tys_slice = if arg_tys.is_null() || argc == 0 {
-        &[]
-    } else {
-        unsafe { core::slice::from_raw_parts(arg_tys, argc as usize) }
-    };
-    let caps_slice = if caps.is_null() || cap_count == 0 {
-        &[]
-    } else {
-        unsafe { core::slice::from_raw_parts(caps, cap_count as usize) }
-    };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let fname = unsafe { cstr_to_str(filename) };
+        let source = unsafe { cstr_to_str(ts_source) };
+        let exp_name = unsafe { cstr_to_str(export_name) };
+        let args_slice = if argv.is_null() || argc == 0 {
+            &[]
+        } else {
+            unsafe { core::slice::from_raw_parts(argv, argc as usize) }
+        };
+        let tys_slice = if arg_tys.is_null() || argc == 0 {
+            &[]
+        } else {
+            unsafe { core::slice::from_raw_parts(arg_tys, argc as usize) }
+        };
+        let caps_slice = if caps.is_null() || cap_count == 0 {
+            &[]
+        } else {
+            unsafe { core::slice::from_raw_parts(caps, cap_count as usize) }
+        };
 
-    let req = IbexCallRequest {
-        ctx,
-        env,
-        filename: fname,
-        ts_source: source,
-        export_name: exp_name,
-        args: args_slice,
-        arg_tys: tys_slice,
-        ret_ty,
-        caps: caps_slice,
-    };
+        let req = IbexCallRequest {
+            ctx,
+            env,
+            filename: fname,
+            ts_source: source,
+            export_name: exp_name,
+            args: args_slice,
+            arg_tys: tys_slice,
+            ret_ty,
+            caps: caps_slice,
+        };
 
-    match run_ibex_call(&req) {
-        IbexCallOutcome::Ok(val) => {
-            unsafe {
-                (*out).value = val;
+        match run_ibex_call(&req) {
+            IbexCallOutcome::Ok(val) => {
+                unsafe {
+                    (*out).value = val;
+                }
+                TKY_DONE_OK
             }
-            TKY_DONE_OK
+            IbexCallOutcome::Terminal(status, val) => {
+                unsafe {
+                    (*out).value = val;
+                }
+                status
+            }
+            IbexCallOutcome::Err(msg) => {
+                unsafe {
+                    (*out).value = tky_make_ts_error(ts_eval_error_tag, &msg);
+                }
+                TKY_DONE_ERR
+            }
         }
-        IbexCallOutcome::Terminal(status, val) => {
-            unsafe {
-                (*out).value = val;
-            }
-            status
-        }
-        IbexCallOutcome::Err(msg) => {
-            unsafe {
-                (*out).value = tky_make_ts_error(ts_eval_error_tag, &msg);
-            }
+    }));
+    match outcome {
+        Ok(status) => status,
+        Err(_) => {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                (*out).value = tky_make_ts_error(
+                    ts_eval_error_tag,
+                    "internal panic caught in tky-ibex-bridge",
+                );
+            }));
             TKY_DONE_ERR
         }
     }
