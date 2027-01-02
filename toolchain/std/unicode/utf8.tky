@@ -61,33 +61,49 @@ pub fn encodeCodepoint cp =
       128 + (cp % 64)
     ]
 
-fn pushCodepointUtf8 : MutableBuffer -> Int -> Unit ! [UnicodeError] with { Mut }
+-- Writes the bytes directly, so encoding a string allocates only the output buffer.
+-- Returns false without writing when `cp` is not a Unicode scalar value.
+fn pushCodepointUtf8 : MutableBuffer -> Int -> Bool with { Mut }
 fn pushCodepointUtf8 buf cp =
-  let bs = encodeCodepoint cp
-  pushUtf8BytesLoop buf bs 0 (@array.len bs)
+  if cp >= 0 && cp <= 127 then
+    let _ = @mutableBuffer.pushByte buf cp
+    true
+  else if not (isValidScalar cp) then false
+  else if cp <= 2047 then
+    let _ = @mutableBuffer.pushByte buf (192 + (cp / 64))
+    let _ = @mutableBuffer.pushByte buf (128 + (cp % 64))
+    true
+  else if cp <= 65535 then
+    let _ = @mutableBuffer.pushByte buf (224 + (cp / 4096))
+    let _ = @mutableBuffer.pushByte buf (128 + ((cp / 64) % 64))
+    let _ = @mutableBuffer.pushByte buf (128 + (cp % 64))
+    true
+  else
+    let _ = @mutableBuffer.pushByte buf (240 + (cp / 262144))
+    let _ = @mutableBuffer.pushByte buf (128 + ((cp / 4096) % 64))
+    let _ = @mutableBuffer.pushByte buf (128 + ((cp / 64) % 64))
+    let _ = @mutableBuffer.pushByte buf (128 + (cp % 64))
+    true
 
-fn pushUtf8BytesLoop : MutableBuffer -> Array Int -> Int -> Int -> Unit with { Mut }
-fn pushUtf8BytesLoop buf bs i n =
-  if i < 0 || i >= n || i >= @array.len bs then ()
-  else (
-    let _ = @mutableBuffer.pushByte buf (@array.at bs i)
-    pushUtf8BytesLoop buf bs (i + 1) n
-  )
-
-fn encodeCpsLoop : MutableBuffer -> Array Int -> Int -> Int -> String ! [UnicodeError] with { Mut }
+-- Returns the index of the first invalid scalar, or `n` when every codepoint was written.
+fn encodeCpsLoop : MutableBuffer -> Array Int -> Int -> Int -> Int with { Mut }
 fn encodeCpsLoop buf cps i n =
-  if i < 0 || i >= n || i >= @array.len cps then
-    @mutableBuffer.toString buf
-  else (
-    let _ = pushCodepointUtf8 buf (@array.at cps i)
-    encodeCpsLoop buf cps (i + 1) n
-  )
+  if i < 0 || i >= n || i >= @array.len cps then n
+  else if pushCodepointUtf8 buf (@array.at cps i) then encodeCpsLoop buf cps (i + 1) n
+  else i
 
 pub fn encodeCodepoints : Array Int -> String ! [UnicodeError]
 pub fn encodeCodepoints cps =
-  @mut.withLocalMut (\() ->
-    let buf = @mutableBuffer.withCapacity (@array.len cps)
-    encodeCpsLoop buf cps 0 (@array.len cps))
+  let n = @array.len cps
+  let (stop, s) =
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.withCapacity n
+      let stop = encodeCpsLoop buf cps 0 n
+      (stop, @mutableBuffer.toString buf))
+  if stop >= n then s
+  else
+    let _ = encodeCodepoint (@array.getOr cps stop (-1))
+    s
 
 fn isCont : Int -> Bool
 fn isCont b = b >= 128 && b <= 191
@@ -188,39 +204,80 @@ pub fn decodeAt s pos =
     let b1 = if b0 >= 194 then @str.byteAtOr s (pos + 1) (-1) else 0
     let b2 = if b0 >= 224 then @str.byteAtOr s (pos + 2) (-1) else 0
     let b3 = if b0 >= 240 then @str.byteAtOr s (pos + 3) (-1) else 0
-    let cp = validateSeqAt total pos b0 b1 b2 b3
-    (cp, pos + utf8LeadingByteWidth b0)
+    let cp = decodeSeqAt total pos b0 b1 b2 b3
+    if cp >= 0 then (cp, pos + utf8LeadingByteWidth b0)
+    else (validateSeqAt total pos b0 b1 b2 b3, pos + utf8LeadingByteWidth b0)
 
-fn decodeStrLoop : String -> Int -> Int -> MutableArray Int -> Array Int ! [UnicodeError] with { Mut }
+-- Raises the diagnostic for the invalid sequence at `pos`, which the fast decoder has already rejected.
+fn raiseDecodeAt : Int -> Int -> Int -> Int -> Int -> Int -> Never ! [UnicodeError]
+fn raiseDecodeAt total pos b0 b1 b2 b3 =
+  let _ = validateSeqAt total pos b0 b1 b2 b3
+  raiseUni (InvalidUtf8Byte pos b0) ("invalid UTF-8 sequence at byte " ++ @int.toString pos)
+
+-- Returns the byte offset of the first invalid sequence, or `total` when the whole input decoded.
+fn decodeStrLoop : String -> Int -> Int -> MutableArray Int -> Int with { Mut }
 fn decodeStrLoop s pos total out =
-  if pos >= total then
-    @mutableArray.toArray out
+  if pos >= total then total
   else
-    let (cp, nextPos) = decodeAt s pos
-    let _ = @mutableArray.push out cp
-    decodeStrLoop s nextPos total out
+    let b0 = @str.byteAtOr s pos (-1)
+    if b0 >= 0 && b0 <= 127 then
+      let _ = @mutableArray.push out b0
+      decodeStrLoop s (pos + 1) total out
+    else
+      let b1 = if b0 >= 194 then @str.byteAtOr s (pos + 1) (-1) else 0
+      let b2 = if b0 >= 224 then @str.byteAtOr s (pos + 2) (-1) else 0
+      let b3 = if b0 >= 240 then @str.byteAtOr s (pos + 3) (-1) else 0
+      let cp = decodeSeqAt total pos b0 b1 b2 b3
+      if cp < 0 then pos
+      else
+        let _ = @mutableArray.push out cp
+        decodeStrLoop s (pos + utf8LeadingByteWidth b0) total out
 
 pub fn decodeCodepoints : String -> Array Int ! [UnicodeError]
 pub fn decodeCodepoints s =
-  @mut.withLocalMut (\() -> decodeStrLoop s 0 (@str.len s) (@mutableArray.new ()))
+  let total = @str.len s
+  let (stop, cps) =
+    @mut.withLocalMut (\() ->
+      let out = @mutableArray.withCapacity total
+      let stop = decodeStrLoop s 0 total out
+      (stop, @mutableArray.toArray out))
+  if stop >= total then cps
+  else
+    let b0 = @str.byteAtOr s stop (-1)
+    let b1 = if b0 >= 194 then @str.byteAtOr s (stop + 1) (-1) else 0
+    let b2 = if b0 >= 224 then @str.byteAtOr s (stop + 2) (-1) else 0
+    let b3 = if b0 >= 240 then @str.byteAtOr s (stop + 3) (-1) else 0
+    raiseDecodeAt total stop b0 b1 b2 b3
 
-fn decodeBytesLoop : Array Int -> Int -> Int -> MutableArray Int -> Array Int ! [UnicodeError] with { Mut }
+fn decodeBytesLoop : Array Int -> Int -> Int -> MutableArray Int -> Int with { Mut }
 fn decodeBytesLoop bs pos total out =
-  if pos >= total then
-    @mutableArray.toArray out
+  if pos >= total then total
   else
     let b0 = @array.getOr bs pos (-1)
     let b1 = if b0 >= 194 then @array.getOr bs (pos + 1) (-1) else 0
     let b2 = if b0 >= 224 then @array.getOr bs (pos + 2) (-1) else 0
     let b3 = if b0 >= 240 then @array.getOr bs (pos + 3) (-1) else 0
-    let cp = validateSeqAt total pos b0 b1 b2 b3
-    let nextPos = pos + utf8LeadingByteWidth b0
-    let _ = @mutableArray.push out cp
-    decodeBytesLoop bs nextPos total out
+    let cp = decodeSeqAt total pos b0 b1 b2 b3
+    if cp < 0 then pos
+    else
+      let _ = @mutableArray.push out cp
+      decodeBytesLoop bs (pos + utf8LeadingByteWidth b0) total out
 
 pub fn decodeBytes : Array Int -> Array Int ! [UnicodeError]
 pub fn decodeBytes bs =
-  @mut.withLocalMut (\() -> decodeBytesLoop bs 0 (@array.len bs) (@mutableArray.new ()))
+  let total = @array.len bs
+  let (stop, cps) =
+    @mut.withLocalMut (\() ->
+      let out = @mutableArray.withCapacity total
+      let stop = decodeBytesLoop bs 0 total out
+      (stop, @mutableArray.toArray out))
+  if stop >= total then cps
+  else
+    let b0 = @array.getOr bs stop (-1)
+    let b1 = if b0 >= 194 then @array.getOr bs (stop + 1) (-1) else 0
+    let b2 = if b0 >= 224 then @array.getOr bs (stop + 2) (-1) else 0
+    let b3 = if b0 >= 240 then @array.getOr bs (stop + 3) (-1) else 0
+    raiseDecodeAt total stop b0 b1 b2 b3
 
 pub fn isValidUtf8 : String -> Bool
 pub fn isValidUtf8 s =
