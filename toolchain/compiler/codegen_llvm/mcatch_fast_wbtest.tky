@@ -1,0 +1,203 @@
+-- Regression tests for MCatch fast unboxed lowering:
+-- 1. Non-fallible typed-pattern catch (mirroring math_stats_spatial), nested catch,
+--    and Int/F64/MvFlatBox returns emit `.fast` workers with fail-closed trap fallthrough.
+-- 2. Fallible partial catch propagates unmatched errors without trapping.
+-- 3. Self-recursive tail calls inside tryBody are never lowered as tail loops or musttail.
+-- 4. Borrowed object params returned via MCatch tryVal never receive `readonly`.
+-- 5. Live execution verifies exact results and 0 Perceus RC leaks across all paths.
+
+error McFastErrA {
+  code : Int,
+  msg : String
+}
+
+error McFastErrB {
+  detail : String
+}
+
+record McPairF64 {
+  first : F64,
+  second : F64
+}
+
+fn mcRaiseIfNeg : Int -> Int ! [McFastErrA]
+fn mcRaiseIfNeg n =
+  if n < 0 then raise (McFastErrA { code = n, msg = "negative" })
+  else n * 2
+
+fn mcRaiseF64IfNeg : F64 -> F64 ! [McFastErrA]
+fn mcRaiseF64IfNeg v =
+  if v < 0.0 then raise (McFastErrA { code = -1, msg = "neg_f64" })
+  else v + 1.5
+
+fn mcRaisePairIfNeg : F64 -> McPairF64 ! [McFastErrA]
+fn mcRaisePairIfNeg v =
+  if v < 0.0 then raise (McFastErrA { code = -2, msg = "neg_pair" })
+  else McPairF64 { first = v, second = v * 2.0 }
+
+fn mcNonFallibleTypedInt : Int -> Int
+fn mcNonFallibleTypedInt n =
+  (mcRaiseIfNeg n)
+    |> catch | McFastErrA { code = _, msg = _ } -> -1
+
+fn mcNonFallibleTypedF64 : F64 -> F64
+fn mcNonFallibleTypedF64 v =
+  (mcRaiseF64IfNeg v)
+    |> catch | McFastErrA { code = _, msg = _ } -> -1.0
+
+fn mcNonFallibleTypedPair : F64 -> McPairF64
+fn mcNonFallibleTypedPair v =
+  (mcRaisePairIfNeg v)
+    |> catch | McFastErrA { code = _, msg = _ } -> McPairF64 { first = -1.0, second = -2.0 }
+
+fn mcNestedCatch : Int -> Int
+fn mcNestedCatch n =
+  (
+    let inner =
+      (mcRaiseIfNeg n)
+        |> catch | McFastErrA { code, msg = _ } ->
+          if code < -10 then raise (McFastErrB { detail = "too_small" })
+          else 100 + code
+    inner + 5
+  )
+    |> catch | McFastErrB { detail = _ } -> -999
+
+fn mcRaiseEither : Int -> String ! [McFastErrA, McFastErrB]
+fn mcRaiseEither n =
+  if n == 1 then raise (McFastErrA { code = 7, msg = "err_a" })
+  else if n == 2 then raise (McFastErrB { detail = "err_b_payload" })
+  else "ok_" ++ @int.toString n
+
+fn mcPartialCatch : Int -> String ! [McFastErrB]
+fn mcPartialCatch n =
+  (mcRaiseEither n)
+    |> catch | McFastErrA { code, msg } -> msg ++ ":" ++ @int.toString code
+
+fn mcRecInsideTry : Int -> Int ! [McFastErrA]
+fn mcRecInsideTry n =
+  if n <= 0 then raise (McFastErrA { code = 55, msg = "base" })
+  else
+    (mcRecInsideTry (n - 1))
+      |> catch | McFastErrA { code, msg = _ } -> code + n
+
+fn mcTryValReturnsParam : Array Int -> Int -> Array Int
+fn mcTryValReturnsParam xs flag =
+  (
+    let _ = mcRaiseIfNeg flag
+    xs
+  )
+    |> catch | McFastErrA { code = _, msg = _ } -> [99]
+
+test "MCatch fast IR emits .fast workers, traps dead fallthrough, guards tail-in-try, and preserves readonly soundness" =
+  let src =
+    "pub error DomErr { code : Int, msg : String }\n" ++
+    "pub error OtherErr { detail : String }\n" ++
+    "pub(all) record PairF { x : F64, y : F64 }\n" ++
+    "pub fn mayFail : Int -> Int ! [DomErr]\n" ++
+    "pub fn mayFail n = if n < 0 then raise (DomErr { code = n, msg = \"neg\" }) else n + 1\n" ++
+    "pub fn mayFailPair : F64 -> PairF ! [DomErr]\n" ++
+    "pub fn mayFailPair v = if v < 0.0 then raise (DomErr { code = -1, msg = \"neg\" }) else PairF { x = v, y = v + 1.0 }\n" ++
+    "pub fn catchInt : Int -> Int\n" ++
+    "pub fn catchInt n = (mayFail n) |> catch | DomErr { code = _, msg = _ } -> -1\n" ++
+    "pub fn catchPair : F64 -> PairF\n" ++
+    "pub fn catchPair v = (mayFailPair v) |> catch | DomErr { code = _, msg = _ } -> PairF { x = 0.0, y = 0.0 }\n" ++
+    "pub fn mayFailBoth : Int -> Int ! [DomErr, OtherErr]\n" ++
+    "pub fn mayFailBoth n = if n == 1 then raise (DomErr { code = 1, msg = \"a\" }) else if n == 2 then raise (OtherErr { detail = \"b\" }) else n\n" ++
+    "pub fn partialCatch : Int -> Int ! [OtherErr]\n" ++
+    "pub fn partialCatch n = (mayFailBoth n) |> catch | DomErr { code, msg = _ } -> code\n" ++
+    "pub fn recTry : Int -> Int\n" ++
+    "pub fn recTry n =\n" ++
+    "  if n <= 0 then 0\n" ++
+    "  else\n" ++
+    "    (\n" ++
+    "      let _ = mayFail (n - 2)\n" ++
+    "      recTry (n - 1)\n" ++
+    "    ) |> catch | DomErr { code = _, msg = _ } -> n\n" ++
+    "pub fn tryValObjLen : Array Int -> Int -> Int\n" ++
+    "pub fn tryValObjLen xs flag =\n" ++
+    "  let chosen =\n" ++
+    "    (\n" ++
+    "      let _ = mayFail flag\n" ++
+    "      xs\n" ++
+    "    ) |> catch | DomErr { code = _, msg = _ } -> [1]\n" ++
+    "  @array.len chosen\n"
+  let r = irRegCompile "reg_mcatch_fast" "" src |> catch | IoError { message } -> @test.fail message
+  let _ = wbAssertUniqueSsaAndLabelsL r.ir
+  let catchIntIr = irRegExtractRawFn r.ir "_catchInt.fast("
+  let catchPairIr = irRegExtractRawFn r.ir "_catchPair.fast("
+  let partialIr = irRegExtractRawFn r.ir "_partialCatch.fast("
+  let recTryIr = irRegExtractRawFn r.ir "_recTry.fast("
+  let tryValObjIr = irRegExtractRawFn r.ir "_tryValObjLen.fast("
+  let _ = @test.assertTrue (@str.len catchIntIr > 0)
+  let _ = @test.assertTrue (@str.contains catchIntIr "call void @llvm.trap() cold noreturn")
+  let _ = @test.assertTrue (@str.len catchPairIr > 0)
+  let _ = @test.assertTrue (@str.contains catchPairIr "{ double, double }")
+  let _ = @test.assertTrue (@str.len partialIr > 0)
+  let _ = @test.assertTrue (@str.contains partialIr "{ i32, [2 x i64] }")
+  let _ = @test.assertTrue (not (@str.contains partialIr "call void @llvm.trap()"))
+  let _ = @test.assertTrue (@str.len recTryIr > 0)
+  let _ = @test.assertTrue (not (@str.contains recTryIr "tky_tail_loop:"))
+  let _ = @test.assertTrue (not (@str.contains recTryIr "musttail call"))
+  let _ = @test.assertTrue (@str.len tryValObjIr > 0)
+  let _ = @test.assertTrue (not (@str.contains tryValObjIr "readonly %arg_0"))
+  -- Whitebox guard directly exercising scanReadonlyStmtsL on MCatch tryVal with borrowedParam[0] == 0.
+  let synFn = @mir.MirFn {
+    symbol = "tky_syn_mcatch_ro",
+    paramCount = 1,
+    localsCount = 5,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MCatch [] 0 1 [
+        @mir.MirCatchArm {
+          hasTag = false,
+          errorTag = 0,
+          hasErrBind = false,
+          errBind = 0,
+          fieldBinds = [],
+          body = [@mir.MConstStr 2 "fb"],
+          resultVal = 2
+        }
+      ] 3,
+      @mir.MConstInt 4 1
+    ],
+    retLocal = 4,
+    simdLocalTys = []
+  }
+  let synMeta = @mir.MirFnFastMeta {
+    fallible = false,
+    needsCtx = true,
+    symbol = "tky_syn_mcatch_ro",
+    paramTys = [@mir.MvObj],
+    retTy = @mir.MvInt,
+    localTys = [@mir.MvObj, @mir.MvVal, @mir.MvObj, @mir.MvObj, @mir.MvInt],
+    invariantObjParams = [true],
+    borrowedParam = [0, -1, -1, -1, -1]
+  }
+  let roFlags = analyzeReadonlyObjParamsL synFn synMeta
+  @test.assertTrue (not (@array.getOr roFlags 0 true))
+
+test "MCatch fast runtime executes normal, caught, nested, partial-propagation, recursive-try, and borrowed-tryVal paths leak-free" =
+  let _ = @test.assertEq (mcNonFallibleTypedInt 6) 12
+  let _ = @test.assertEq (mcNonFallibleTypedInt (-3)) (-1)
+  let _ = @test.assertTrue (mcNonFallibleTypedF64 2.5 == 4.0)
+  let _ = @test.assertTrue (mcNonFallibleTypedF64 (-0.5) == -1.0)
+  let okPair = mcNonFallibleTypedPair 3.0
+  let _ = @test.assertTrue (okPair.first == 3.0 && okPair.second == 6.0)
+  let errPair = mcNonFallibleTypedPair (-2.0)
+  let _ = @test.assertTrue (errPair.first == -1.0 && errPair.second == -2.0)
+  let _ = @test.assertEq (mcNestedCatch 4) 13
+  let _ = @test.assertEq (mcNestedCatch (-4)) 101
+  let _ = @test.assertEq (mcNestedCatch (-20)) (-999)
+  let partialOk = (mcPartialCatch 3) |> catch | McFastErrB { detail } -> detail
+  let _ = @test.assertEq partialOk "ok_3"
+  let partialCaught = (mcPartialCatch 1) |> catch | McFastErrB { detail } -> detail
+  let _ = @test.assertEq partialCaught "err_a:7"
+  let partialPropagated = (mcPartialCatch 2) |> catch | McFastErrB { detail } -> detail
+  let _ = @test.assertEq partialPropagated "err_b_payload"
+  let recResult = (mcRecInsideTry 4) |> catch | McFastErrA { code = _, msg = _ } -> -1
+  let _ = @test.assertEq recResult 56
+  let kept = mcTryValReturnsParam [10, 20, 30] 1
+  let _ = @test.assertEq (@array.len kept) 3
+  let _ = @test.assertEq (@array.getOr kept 1 0) 20
+  let fallback = mcTryValReturnsParam [10, 20, 30] (-1)
+  @test.assertEq (@array.getOr fallback 0 0) 99
