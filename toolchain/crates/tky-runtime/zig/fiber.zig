@@ -310,7 +310,7 @@ pub export fn tky_rt_ffi_handoffs() callconv(.c) i64 {
 
 fn enterFfiSlot(wid: u32) void {
     const slots = @atomicLoad(?[*]abi.TkyFfiSlot, &g_ffi_slots, .acquire) orelse return;
-    const cap = @atomicLoad(usize, &g_ffi_slots_cap, .monotonic);
+    const cap = @atomicLoad(usize, &g_ffi_slots_cap, .acquire);
     if (wid == 0 or wid >= cap) return;
     const s = &slots[wid];
     const prev = s.depth;
@@ -323,7 +323,7 @@ fn enterFfiSlot(wid: u32) void {
 
 fn exitFfiSlot(wid: u32) void {
     const slots = @atomicLoad(?[*]abi.TkyFfiSlot, &g_ffi_slots, .acquire) orelse return;
-    const cap = @atomicLoad(usize, &g_ffi_slots_cap, .monotonic);
+    const cap = @atomicLoad(usize, &g_ffi_slots_cap, .acquire);
     if (wid == 0 or wid >= cap) return;
     const s = &slots[wid];
     if (s.depth == 0) return;
@@ -876,7 +876,7 @@ fn sysmonCheckFfiStalls(
     const active_nw = @atomicLoad(usize, &g_sched.active_worker_slots, .acquire);
     const threshold_ns = if (g_sched.ffi_handoff_ns > 0) g_sched.ffi_handoff_ns else 5_000_000;
     const slots = @atomicLoad(?[*]abi.TkyFfiSlot, &g_ffi_slots, .acquire) orelse return;
-    const slots_cap = @atomicLoad(usize, &g_ffi_slots_cap, .monotonic);
+    const slots_cap = @atomicLoad(usize, &g_ffi_slots_cap, .acquire);
     for (0..active_nw) |i| {
         const w = g_sched.all_workers[i] orelse continue;
         const wid: usize = @intCast(w.id);
@@ -922,7 +922,7 @@ fn sysmonCheckFfiStalls(
                 if (@atomicLoad(u8, &g_sched.shutdown, .acquire) == 0 and
                     @atomicLoad(u32, &g_sched.idle_workers, .acquire) == 0)
                 {
-                    const cur_slots = @atomicLoad(usize, &g_sched.active_worker_slots, .monotonic);
+                    const cur_slots = @atomicLoad(usize, &g_sched.active_worker_slots, .acquire);
                     _ = spawnSpareWorkerLocked(cur_slots);
                 }
                 mutexUnlock(&g_sched.spare_mu);
@@ -1162,7 +1162,7 @@ fn startPoolLocked() void {
     const tids = g_sched.tids_buf.?;
 
     const slots: [*]abi.TkyFfiSlot = @ptrCast(@alignCast(rc.xcalloc(cap_workers + 1, @sizeOf(abi.TkyFfiSlot), "tky_ffi_slots").?));
-    @atomicStore(usize, &g_ffi_slots_cap, cap_workers + 1, .monotonic);
+    @atomicStore(usize, &g_ffi_slots_cap, cap_workers + 1, .release);
     @atomicStore(?[*]abi.TkyFfiSlot, &g_ffi_slots, slots, .release);
 
     for (1..cap_workers) |i| {

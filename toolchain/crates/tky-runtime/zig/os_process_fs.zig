@@ -552,6 +552,19 @@ pub export fn tky_fs_stat(path: TkyVal) callconv(.c) TkyVal {
     return statToArray(&st, rc_val);
 }
 
+fn tryGrowValArray(v: *abi.TkyVec) bool {
+    const ncap: usize = if (v.cap == 0) 16 else std.math.mul(usize, v.cap, 2) catch return false;
+    const bytes = std.math.mul(usize, ncap, @sizeOf(TkyVal)) catch return false;
+    const ndata_raw = std.c.realloc(v.data, bytes) orelse return false;
+    v.data = @ptrCast(@alignCast(ndata_raw));
+    v.cap = ncap;
+    return true;
+}
+
+pub fn tryGrowValArrayForTest(v: *abi.TkyVec) bool {
+    return tryGrowValArray(v);
+}
+
 fn listDirTypesImpl(path: TkyVal, nofollow: bool, out: *TkyOutcome) TkyStatus {
     const p = string.strAsCstrNoNul(path) orelse return makeIoError("path contains embedded NUL byte", out);
     const d = openDirCloexec(p, nofollow) orelse {
@@ -579,21 +592,12 @@ fn listDirTypesImpl(path: TkyVal, nofollow: bool, out: *TkyOutcome) TkyStatus {
         dst[1 + name.len] = 0;
 
         if (v.len == v.cap) {
-            if (v.cap > (std.math.maxInt(usize) / @sizeOf(TkyVal)) / 2) {
+            if (!tryGrowValArray(v)) {
                 rc.releaseObj(&s.hdr);
                 rc.releaseObj(&v.hdr);
                 _ = std.c.closedir(d);
                 return makeIoError("out of memory in listDirTypes", out);
             }
-            const ncap: usize = if (v.cap == 0) 16 else v.cap * 2;
-            const ndata_raw = std.c.realloc(v.data, ncap * @sizeOf(TkyVal)) orelse {
-                rc.releaseObj(&s.hdr);
-                rc.releaseObj(&v.hdr);
-                _ = std.c.closedir(d);
-                return makeIoError("out of memory in listDirTypes", out);
-            };
-            v.data = @ptrCast(@alignCast(ndata_raw));
-            v.cap = ncap;
         }
         v.data.?[v.len] = abi.tkyObj(&s.hdr);
         v.len += 1;
@@ -772,21 +776,12 @@ pub export fn tky_fs_list_dir_types_nofollow_under(root: ?[*:0]const u8, rel: ?[
         if (name.len > 0) @memcpy(dst[1 .. 1 + name.len], name);
         dst[1 + name.len] = 0;
         if (v.len == v.cap) {
-            if (v.cap > (std.math.maxInt(usize) / @sizeOf(TkyVal)) / 2) {
+            if (!tryGrowValArray(v)) {
                 rc.releaseObj(&s.hdr);
                 rc.releaseObj(&v.hdr);
                 _ = std.c.closedir(d);
                 return makeTupleIntVal(1, makeStrErrArr("out of memory in listDirTypesNoFollowUnder"));
             }
-            const ncap: usize = if (v.cap == 0) 16 else v.cap * 2;
-            const ndata_raw = std.c.realloc(v.data, ncap * @sizeOf(TkyVal)) orelse {
-                rc.releaseObj(&s.hdr);
-                rc.releaseObj(&v.hdr);
-                _ = std.c.closedir(d);
-                return makeTupleIntVal(1, makeStrErrArr("out of memory in listDirTypesNoFollowUnder"));
-            };
-            v.data = @ptrCast(@alignCast(ndata_raw));
-            v.cap = ncap;
         }
         v.data.?[v.len] = abi.tkyObj(&s.hdr);
         v.len += 1;
@@ -1035,8 +1030,7 @@ pub export fn tky_fs_list_dir_array(path: TkyVal, out: *TkyOutcome) callconv(.c)
         const name = std.mem.sliceTo(&ent.name, 0);
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
         if (count == cap) {
-            if (cap > std.math.maxInt(usize) / 2) rc.tky_oom_abort("tky_fs_list_dir_array");
-            cap *= 2;
+            cap = std.math.mul(usize, cap, 2) catch rc.tky_oom_abort("tky_fs_list_dir_array");
             names = @ptrCast(@alignCast(rc.xreallocArray(@ptrCast(names), cap, @sizeOf([*:0]u8), "tky_fs_list_dir_array")));
         }
         const dup_raw = std.c.malloc(name.len + 1) orelse rc.tky_oom_abort("tky_fs_list_dir_array");
@@ -1171,8 +1165,10 @@ pub export fn tky_fs_mkdtemp(prefix: TkyVal, out: *TkyOutcome) callconv(.c) TkyS
     const p = string.strAsCstrNoNul(prefix) orelse return makeIoError("mkdtemp prefix contains embedded NUL byte", out);
     const ps = std.mem.span(p);
     const has_xs = std.mem.endsWith(u8, ps, "XXXXXX");
-    const total = ps.len + (if (has_xs) @as(usize, 0) else 6);
-    const tmpl_raw = std.c.malloc(total + 1) orelse return makeIoError("out of memory in mkdtemp", out);
+    const extra: usize = if (has_xs) 0 else 6;
+    const total = std.math.add(usize, ps.len, extra) catch return makeIoError("out of memory in mkdtemp", out);
+    const alloc_len = std.math.add(usize, total, 1) catch return makeIoError("out of memory in mkdtemp", out);
+    const tmpl_raw = std.c.malloc(alloc_len) orelse return makeIoError("out of memory in mkdtemp", out);
     defer std.c.free(tmpl_raw);
     const tmpl: [*]u8 = @ptrCast(tmpl_raw);
     @memcpy(tmpl[0..ps.len], ps);
@@ -1351,7 +1347,8 @@ pub export fn tky_fs_mkstemp(dir: ?[*:0]const u8, prefix: ?[*:0]const u8, mode: 
     if (mode < 0 or mode > 0o777) return makeTupleIntStr(7, "invalid file mode");
 
     const need_slash = dir_s[dir_s.len - 1] != '/';
-    const base_len = dir_s.len + @as(usize, @intFromBool(need_slash)) + pref_s.len;
+    const dir_with_slash = std.math.add(usize, dir_s.len, @as(usize, @intFromBool(need_slash))) catch return makeTupleIntStr(7, "mkstemp path length overflow");
+    const base_len = std.math.add(usize, dir_with_slash, pref_s.len) catch return makeTupleIntStr(7, "mkstemp path length overflow");
     const total_len = std.math.add(usize, base_len, 17) catch return makeTupleIntStr(7, "mkstemp path length overflow");
     const cand_raw = std.c.malloc(total_len) orelse return makeTupleIntStr(9, "out of memory in mkstemp");
     defer std.c.free(cand_raw);

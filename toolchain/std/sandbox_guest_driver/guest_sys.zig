@@ -1372,8 +1372,15 @@ fn failReadyPipe(ready_fd: c.fd_t, msg: []const u8) void {
     defer w.deinit();
     if (writeErrEnvelope(&w.writer, msg, true)) |_| {
         _ = writeAllFd(ready_fd, w.written());
-    } else |_| {}
-    _ = close(ready_fd);
+    } else |_| {
+        _ = writeAllFd(ready_fd, "{\"ok\":false,\"error\":\"out of memory\",\"observation\":null}\n");
+    }
+}
+
+fn writeReadyPayload(w: *std.Io.Writer, sock_path: []const u8) !void {
+    try w.writeAll("{\"ok\":true,\"value\":{\"path\":");
+    try writeJsonStr(w, sock_path);
+    try w.writeAll("}}\n");
 }
 
 fn openPtySlave(master_fd: c.fd_t, out: *[128]u8) ?[:0]const u8 {
@@ -1404,7 +1411,10 @@ fn fillSockaddrUn(addr: *c.sockaddr.un, path: []const u8) bool {
 }
 
 pub export fn tky_guest_pty_serve(req_ptr: ?[*:0]const u8) callconv(.c) [*:0]const u8 {
-    const ready_fd: c.fd_t = 3;
+    var ready_fd: c.fd_t = 3;
+    defer if (ready_fd >= 0) {
+        _ = close(ready_fd);
+    };
     _ = c.setsid();
     resetSigpipe(true);
 
@@ -1526,6 +1536,7 @@ pub export fn tky_guest_pty_serve(req_ptr: ?[*:0]const u8) callconv(.c) [*:0]con
         resetSigpipe(false);
         _ = close(master_fd);
         _ = close(ready_fd);
+        ready_fd = -1;
         _ = close(stdout_pipe[0]);
         if (stdin_pipe[1] >= 0) _ = close(stdin_pipe[1]);
         _ = close(exec_err_pipe[0]);
@@ -1618,11 +1629,14 @@ pub export fn tky_guest_pty_serve(req_ptr: ?[*:0]const u8) callconv(.c) [*:0]con
     {
         var ready_w: std.Io.Writer.Allocating = .init(gpa);
         defer ready_w.deinit();
-        ready_w.writer.writeAll("{\"ok\":true,\"value\":{\"path\":") catch {};
-        writeJsonStr(&ready_w.writer, sock_path) catch {};
-        ready_w.writer.writeAll("}}\n") catch {};
+        writeReadyPayload(&ready_w.writer, sock_path) catch {
+            st.terminateAndReap();
+            failReadyPipe(ready_fd, "out of memory");
+            return tlsReturnErr("out of memory");
+        };
         _ = writeAllFd(ready_fd, ready_w.written());
         _ = close(ready_fd);
+        ready_fd = -1;
     }
 
     while (true) {
@@ -1955,6 +1969,39 @@ test "private directory validation, termios equality, self exe, lstat, and reque
     try std.testing.expectEqualStrings("{\"ok\":true,\"value\":null}", mem.span(tky_guest_pty_request("{\"path\":\"/tmp/no-such-tky-sock\",\"operation\":\"close\"}")));
     try std.testing.expect(mem.startsWith(u8, mem.span(tky_guest_pty_request("{\"path\":\"/tmp/no-such-tky-sock\",\"operation\":\"observe\"}")), "{\"ok\":false,"));
     try std.testing.expect(mem.startsWith(u8, mem.span(tky_guest_pty_request("{bad")), "{\"ok\":false,"));
+}
+
+test "ready payload propagates OOM and failReadyPipe writes error without closing caller fd" {
+    var ok_w: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ok_w.deinit();
+    try writeReadyPayload(&ok_w.writer, "/tmp/sandbox-pty-test/socket");
+    try std.testing.expectEqualStrings("{\"ok\":true,\"value\":{\"path\":\"/tmp/sandbox-pty-test/socket\"}}\n", ok_w.written());
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var oom_w: std.Io.Writer.Allocating = .init(failing.allocator());
+    defer oom_w.deinit();
+    try std.testing.expectError(error.WriteFailed, writeReadyPayload(&oom_w.writer, "/tmp/sandbox-pty-test/socket"));
+
+    var pipe_fds = [2]c.fd_t{ -1, -1 };
+    try std.testing.expect(makePipeCloexec(&pipe_fds));
+    defer if (pipe_fds[0] >= 0) {
+        _ = close(pipe_fds[0]);
+    };
+    defer if (pipe_fds[1] >= 0) {
+        _ = close(pipe_fds[1]);
+    };
+
+    failReadyPipe(pipe_fds[1], "out of memory");
+    try std.testing.expectEqual(@as(c_int, 0), close(pipe_fds[1]));
+    pipe_fds[1] = -1;
+
+    var read_buf: [256]u8 = undefined;
+    const n = read(pipe_fds[0], &read_buf, read_buf.len);
+    try std.testing.expect(n > 0);
+    try std.testing.expectEqualStrings(
+        "{\"ok\":false,\"error\":\"out of memory\",\"observation\":null}\n",
+        read_buf[0..@intCast(n)],
+    );
 }
 
 const guest_request = @import("guest_request.zig");

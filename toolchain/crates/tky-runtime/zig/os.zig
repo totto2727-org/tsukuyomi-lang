@@ -426,7 +426,10 @@ pub fn fsWriteBytesAtomic(p: [*:0]const u8, data: ?[*]const u8, len: usize, errb
     }
 
     const plen = std.mem.len(p);
-    const tcap = plen + 96;
+    const tcap = std.math.add(usize, plen, 96) catch {
+        _ = snprintf(errbuf, errbuf.len, "path length overflow allocating temp path for '%s'", p);
+        return false;
+    };
     const tmp_raw = std.c.malloc(tcap) orelse {
         _ = snprintf(errbuf, errbuf.len, "out of memory allocating temp path for '%s'", p);
         return false;
@@ -945,8 +948,15 @@ const CacheFileList = struct {
 
     fn push(self: *CacheFileList, path: [*:0]u8, size: i64, msec: i64, mnsec: i64) void {
         if (self.len == self.cap) {
-            const next: usize = if (self.cap == 0) 64 else self.cap * 2;
-            const grown_raw = std.c.realloc(self.items, next * @sizeOf(CacheFileEnt)) orelse {
+            const next: usize = if (self.cap == 0) 64 else (std.math.mul(usize, self.cap, 2) catch {
+                std.c.free(path);
+                return;
+            });
+            const bytes = std.math.mul(usize, next, @sizeOf(CacheFileEnt)) catch {
+                std.c.free(path);
+                return;
+            };
+            const grown_raw = std.c.realloc(self.items, bytes) orelse {
                 std.c.free(path);
                 return;
             };
@@ -1155,20 +1165,22 @@ pub export fn tky_cov_init(num_probes: i64) callconv(.c) void {
     var new_tbl: ?*CovTable = null;
     if (num_probes > 0) {
         if (std.math.cast(usize, num_probes)) |n| {
-            const counts_raw = std.c.calloc(n, @sizeOf(u64));
-            const tbl_raw = std.c.malloc(@sizeOf(CovTable));
-            if (counts_raw != null and tbl_raw != null) {
-                const tbl: *CovTable = @ptrCast(@alignCast(tbl_raw));
-                tbl.* = .{
-                    .counts = @ptrCast(@alignCast(counts_raw)),
-                    .len = n,
-                    .next_retired = null,
-                };
-                new_tbl = tbl;
-            } else {
-                std.c.free(counts_raw);
-                std.c.free(tbl_raw);
-            }
+            if (std.math.mul(usize, n, @sizeOf(u64))) |_| {
+                const counts_raw = std.c.calloc(n, @sizeOf(u64));
+                const tbl_raw = std.c.malloc(@sizeOf(CovTable));
+                if (counts_raw != null and tbl_raw != null) {
+                    const tbl: *CovTable = @ptrCast(@alignCast(tbl_raw));
+                    tbl.* = .{
+                        .counts = @ptrCast(@alignCast(counts_raw)),
+                        .len = n,
+                        .next_retired = null,
+                    };
+                    new_tbl = tbl;
+                } else {
+                    std.c.free(counts_raw);
+                    std.c.free(tbl_raw);
+                }
+            } else |_| {}
         }
     }
     if (@atomicRmw(?*CovTable, &g_tky_cov_table, .Xchg, new_tbl, .acq_rel)) |prev| {
@@ -1308,8 +1320,9 @@ pub export fn tky_io_read_bytes(n: i64, out: *TkyOutcome) callconv(.c) TkyStatus
         return .ok;
     }
     const in = cStdin();
-    const target: usize = @intCast(n);
-    const buf_raw = std.c.malloc(target + 1) orelse return makeIoError("out of memory in readBytes", out);
+    const target = std.math.cast(usize, n) orelse return makeIoError("out of memory in readBytes", out);
+    const alloc_len = std.math.add(usize, target, 1) catch return makeIoError("out of memory in readBytes", out);
+    const buf_raw = std.c.malloc(alloc_len) orelse return makeIoError("out of memory in readBytes", out);
     defer std.c.free(buf_raw);
     const buf: [*]u8 = @ptrCast(buf_raw);
     var total: usize = 0;
@@ -1489,7 +1502,10 @@ pub export fn tky_rt_copy_atomic(src: ?[*:0]const u8, dst: ?[*:0]const u8) callc
     }
 
     const dlen = std.mem.len(d);
-    const tcap = dlen + 96;
+    const tcap = std.math.add(usize, dlen, 96) catch {
+        _ = std.c.close(in_fd);
+        return -1;
+    };
     const tmp_raw = std.c.malloc(tcap) orelse {
         _ = std.c.close(in_fd);
         return -1;
@@ -1679,7 +1695,7 @@ pub export fn tky_rt_maybe_auto_prune(
     } else {
         return 0;
     }
-    const cap = std.mem.len(r) + 32;
+    const cap = std.math.add(usize, std.mem.len(r), 32) catch return 0;
     const stamp_raw = std.c.malloc(cap) orelse return 0;
     defer std.c.free(stamp_raw);
     const stamp: [*:0]u8 = @ptrCast(stamp_raw);
@@ -1757,4 +1773,40 @@ pub const tky_proc_pipe = os_script_apis.tky_proc_pipe;
 comptime {
     _ = @import("os_process_fs.zig");
     _ = @import("os_script_apis.zig");
+}
+
+test "overflow guards reject realloc multiplication wrap in CacheFileList and os_process_fs" {
+    const max_half = (std.math.maxInt(usize) / 2) + 1;
+    const max_ent = (std.math.maxInt(usize) / @sizeOf(CacheFileEnt)) + 1;
+
+    var list_half: CacheFileList = .{ .items = null, .len = max_half, .cap = max_half };
+    const dup_half_raw = std.c.malloc(2) orelse return error.OutOfMemory;
+    const dup_half: [*]u8 = @ptrCast(dup_half_raw);
+    dup_half[0] = 'a';
+    dup_half[1] = 0;
+    list_half.push(@ptrCast(dup_half), 1, 0, 0);
+    try std.testing.expectEqual(max_half, list_half.len);
+    try std.testing.expectEqual(max_half, list_half.cap);
+    try std.testing.expect(list_half.items == null);
+
+    var list_ent: CacheFileList = .{ .items = null, .len = max_ent, .cap = max_ent };
+    const dup_ent_raw = std.c.malloc(2) orelse return error.OutOfMemory;
+    const dup_ent: [*]u8 = @ptrCast(dup_ent_raw);
+    dup_ent[0] = 'b';
+    dup_ent[1] = 0;
+    list_ent.push(@ptrCast(dup_ent), 1, 0, 0);
+    try std.testing.expectEqual(max_ent, list_ent.len);
+    try std.testing.expectEqual(max_ent, list_ent.cap);
+    try std.testing.expect(list_ent.items == null);
+
+    var vec_half: TkyVec = .{ .hdr = undefined, .data = null, .len = max_half, .cap = max_half };
+    try std.testing.expect(!os_process_fs.tryGrowValArrayForTest(&vec_half));
+    try std.testing.expectEqual(max_half, vec_half.cap);
+    try std.testing.expect(vec_half.data == null);
+
+    const max_val_cap = (std.math.maxInt(usize) / @sizeOf(TkyVal)) / 2 + 1;
+    var vec_mul: TkyVec = .{ .hdr = undefined, .data = null, .len = max_val_cap, .cap = max_val_cap };
+    try std.testing.expect(!os_process_fs.tryGrowValArrayForTest(&vec_mul));
+    try std.testing.expectEqual(max_val_cap, vec_mul.cap);
+    try std.testing.expect(vec_mul.data == null);
 }
