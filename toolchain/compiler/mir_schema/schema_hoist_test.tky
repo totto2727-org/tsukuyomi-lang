@@ -1,0 +1,214 @@
+-- End-to-end runtime regression tests for hoisted derived schemas,
+-- recursive ADTs, mutually recursive records, and zero RC leaks.
+
+record HoistedCfg {
+  name : String,
+  port : Int,
+  retries : Int,
+  note : Option String,
+  tag : Nullish Int
+} where self.port > 0 && self.retries >= 0 deriving (Schema(alias = { name = ["service_name"] }, unknownFields = "ignore"))
+
+type RecExpr =
+  | Lit Int
+  | Neg RecExpr
+  | Add RecExpr RecExpr
+  deriving (Schema)
+
+record ListNode {
+  head : Int,
+  tail : Option ListNode
+} deriving (Schema)
+
+record MutualA {
+  label : String,
+  nextB : Option MutualB
+} deriving (Schema)
+
+record MutualB {
+  count : Int,
+  nextA : Option MutualA
+} deriving (Schema)
+
+record TreePayload {
+  weight : Int,
+  child : Option FlatTree
+} deriving (Schema)
+
+type FlatTree =
+  | Leaf Int
+  | Branch TreePayload
+  deriving (Schema)
+
+type AdjRec =
+  | Done
+  | Wrap AdjRec
+  | Pair Int AdjRec
+  deriving (Schema(tag = "kind", content = "payload"))
+
+type UntaggedVal =
+  | UEmpty
+  | UText String
+  | UNum Int
+  | UPair Int String
+  deriving (Schema(untagged = true))
+
+record ExprHolder {
+  title : String,
+  expr : RecExpr
+} deriving (Schema)
+
+fn evalExpr : RecExpr -> Int
+fn evalExpr expr =
+  match expr with
+    | Lit n -> n
+    | Neg inner -> 0 - evalExpr inner
+    | Add left right -> evalExpr left + evalExpr right
+
+fn sumListNode : Option ListNode -> Int
+fn sumListNode node =
+  match node with
+    | None -> 0
+    | Some n -> n.head + sumListNode n.tail
+
+fn repeatHoistedCfg : @schema.Schema HoistedCfg -> String -> Int -> Int -> Int
+fn repeatHoistedCfg s raw remaining acc =
+  if remaining <= 0 then acc
+  else
+    let delta =
+      match @schema.decodeStringAll s raw 8 with
+        | Ok cfg ->
+          let encoded = @schema.encodeString s cfg
+          match @schema.decodeStringAll s encoded 8 with
+            | Ok again -> again.port + again.retries
+            | Err _ -> -1
+        | Err _ -> -1
+    repeatHoistedCfg s raw (remaining - 1) (acc + delta)
+
+test "hoisted derived record round-trips across repeated decode, encode, and collect with aliases and nullability" =
+  let s = HoistedCfg.schema
+  let raw = "{\"service_name\":\"api\",\"port\":8080,\"retries\":3,\"note\":\"ok\",\"tag\":null,\"extra\":true}"
+  let total = repeatHoistedCfg s raw 100 0
+  let _ = @test.assertEq total (100 * 8083)
+  let decodedOpt =
+    (Some (@schema.decodeString s raw))
+      |> catch
+        | @schema.DecodeError _ -> None
+  let _ =
+    match decodedOpt with
+      | Some decoded ->
+        let _ = @test.assertEq decoded.name "api"
+        let _ = @test.assertEq decoded.port 8080
+        let _ = @test.assertEq decoded.note (Some "ok")
+        match decoded.tag with
+          | Nullish -> @test.assertTrue true
+          | Present _ -> @test.fail "expected Nullish tag"
+      | None -> @test.fail "expected HoistedCfg decodeString to succeed"
+  let bad = @schema.decodeStringAll s "{\"name\":\"api\",\"port\":0,\"retries\":-1}" 8
+  match bad with
+    | Err errs -> @test.assertTrue (@array.len errs >= 1)
+    | Ok _ -> @test.fail "expected where-clause failure"
+
+test "recursive ADT derives Schema without init cycle and round-trips nested trees" =
+  let s = RecExpr.schema
+  let sample = Add (Lit 10) (Neg (Add (Lit 2) (Lit 3)))
+  let encoded = @schema.encodeString s sample
+  let decoded =
+    (@schema.decodeString s encoded)
+      |> catch
+        | @schema.DecodeError _ -> Lit 0
+  let _ = @test.assertEq (evalExpr decoded) 5
+  let collected = @schema.decodeStringAll s encoded 8
+  let _ =
+    match collected with
+      | Ok expr -> @test.assertEq (evalExpr expr) 5
+      | Err _ -> @test.fail "expected recursive ADT decodeStringAll to succeed"
+  let invalid = @schema.decodeStringAll s "{\"_tag\":\"Add\",\"values\":[{\"_tag\":\"Lit\",\"value\":\"oops\"},{\"_tag\":\"Lit\",\"value\":1}]}" 8
+  match invalid with
+    | Err errs -> @test.assertEq (@array.len errs) 1
+    | Ok _ -> @test.fail "expected malformed nested recursive ADT to fail"
+
+test "self-recursive record and mutually recursive records derive Schema cleanly" =
+  let listSchema = ListNode.schema
+  let _ =
+    match @json.getField listSchema.jsonSchema "type" with
+      | Some (@json.JString kind) -> @test.assertEq kind "object"
+      | _ -> @test.fail "expected ListNode jsonSchema to be object"
+  let chain = ListNode {
+    head = 1,
+    tail = Some (ListNode {
+      head = 2,
+      tail = Some (ListNode { head = 3, tail = None })
+    })
+  }
+  let listEncoded = @schema.encodeString listSchema chain
+  let listDecoded = @schema.decodeStringAll listSchema listEncoded 8
+  let _ =
+    match listDecoded with
+      | Ok node -> @test.assertEq (sumListNode (Some node)) 6
+      | Err _ -> @test.fail "expected recursive ListNode round-trip to succeed"
+  let schemaA = MutualA.schema
+  let schemaB = MutualB.schema
+  let mutual = MutualA {
+    label = "start",
+    nextB = Some (MutualB {
+      count = 7,
+      nextA = Some (MutualA {
+        label = "end",
+        nextB = None
+      })
+    })
+  }
+  let encodedA = @schema.encodeString schemaA mutual
+  let _ =
+    match @schema.decodeStringAll schemaA encodedA 8 with
+      | Ok backA ->
+        let _ = @test.assertEq backA.label "start"
+        match backA.nextB with
+          | Some b ->
+            let _ = @test.assertEq b.count 7
+            match b.nextA with
+              | Some innerA -> @test.assertEq innerA.label "end"
+              | None -> @test.fail "expected nested MutualA"
+          | None -> @test.fail "expected nested MutualB"
+      | Err _ -> @test.fail "expected MutualA round-trip to succeed"
+  let encodedB = @schema.encodeString schemaB (MutualB { count = 9, nextA = Some (MutualA { label = "leaf", nextB = None }) })
+  match @schema.decodeStringAll schemaB encodedB 8 with
+    | Ok backB -> @test.assertEq backB.count 9
+    | Err _ -> @test.fail "expected MutualB round-trip to succeed"
+
+test "recursive flattened ADT, adjacent ADT, untagged ADT, and non-recursive wrapper round-trip" =
+  let treeSchema = FlatTree.schema
+  let tree = Branch (TreePayload { weight = 5, child = Some (Leaf 42) })
+  let treeEnc = @schema.encodeString treeSchema tree
+  let _ =
+    match @schema.decodeStringAll treeSchema treeEnc 8 with
+      | Ok (Branch payload) ->
+        let _ = @test.assertEq payload.weight 5
+        match payload.child with
+          | Some (Leaf n) -> @test.assertEq n 42
+          | _ -> @test.fail "expected Leaf 42"
+      | _ -> @test.fail "expected FlatTree round-trip to succeed"
+  let adjSchema = AdjRec.schema
+  let adjVal = Pair 3 (Wrap Done)
+  let adjEnc = @schema.encodeString adjSchema adjVal
+  let _ =
+    match @schema.decodeStringAll adjSchema adjEnc 8 with
+      | Ok (Pair n (Wrap Done)) -> @test.assertEq n 3
+      | _ -> @test.fail "expected AdjRec round-trip to succeed"
+  let untaggedSchema = UntaggedVal.schema
+  let pairEnc = @schema.encodeString untaggedSchema (UPair 11 "hi")
+  let _ =
+    match @schema.decodeStringAll untaggedSchema pairEnc 8 with
+      | Ok (UPair n s) ->
+        let _ = @test.assertEq n 11
+        @test.assertEq s "hi"
+      | _ -> @test.fail "expected UntaggedVal pair round-trip to succeed"
+  let holderSchema = ExprHolder.schema
+  let holder = ExprHolder { title = "demo", expr = Add (Lit 4) (Lit 5) }
+  let holderEnc = @schema.encodeString holderSchema holder
+  match @schema.decodeStringAll holderSchema holderEnc 8 with
+    | Ok back ->
+      let _ = @test.assertEq back.title "demo"
+      @test.assertEq (evalExpr back.expr) 9
+    | Err _ -> @test.fail "expected ExprHolder round-trip to succeed"
