@@ -49,212 +49,40 @@ fn emitCheckResult g dir rawDiags sources fixedCount =
 -- Test checking is advisory here. Keep ordinary check diagnostics and exit
 -- status independent of any test-only type or lowering failure.
 
-fn checkGraphHasTests : Array @pkg.PackageInfo -> Int -> Bool
-fn checkGraphHasTests pkgs i =
-  if i < 0 || i >= @array.len pkgs then false
+fn runCheckE2ETestsFast :
+  String -> String -> String -> @pkg.WorkspaceGraph -> @types.CheckedWorkspace ->
+  Map String @types.CheckedPkg -> MutableMap String String -> MutableArray @check_lint.CheckDiag ->
+  Unit ! [IoError] with { Fs, Env, Mut, Async }
+fn runCheckE2ETestsFast dir effTarget discoverCacheDir normGraph normChecked normDepByPath normalFileContents pkgDiags =
+  let isRootDir = @pkg.normDirPath dir == @pkg.normDirPath normGraph.rootDir
+  if isRootDir && not (@cli_driver_check.graphHasE2eTests normGraph.packages) then ()
   else
-    let p = @array.at pkgs i
-    if @array.len p.wbtestFiles > 0 || @array.len p.bbtestFiles > 0 then true
-    else checkGraphHasTests pkgs (i + 1)
-
-fn isPreludeLintCode : String -> Bool
-fn isPreludeLintCode code =
-  code == "TKY-LINT-019" || code == "TKY-LINT-020" || code == "TKY-LINT-021"
-
-fn appendIncDiagsFiltered : Array @diag.Diagnostic -> Bool -> MutableArray @diag.Diagnostic -> Unit with { Mut }
-fn appendIncDiagsFiltered ds noLint out =
-  @array.fold (\_ item ->
-    let d : @diag.Diagnostic = item
-    if noLint && isPreludeLintCode d.code then () else @mutableArray.push out d) () ds
-
-fn buildPreludeFixMap : Array @types.CheckedPkg -> Map String (Array @check_lint.CheckDiag) with { Mut }
-fn buildPreludeFixMap pkgs =
-  let byFile = @mutableMap.new ()
-  let _ = @array.fold (\_ item ->
-    let cp : @types.CheckedPkg = item
-    @array.fold (\_ ritem ->
-      let (file, line, col, endCol, alias, name, preludePath) = ritem
-      if endCol > col then
-        let d = @check_lint.redundantPreludeQualToCheckDiag file line col endCol alias name preludePath
-        match @mutableMap.getOpt byFile file with
-          | Some vec -> @mutableArray.push vec d
-          | None ->
-            let vec = @mutableArray.new ()
-            let _ = @mutableArray.push vec d
-            @mutableMap.set byFile file vec
-      else ()) () (@types.redundantPreludeQualTuples cp)) () pkgs
-  let out = @mutableMap.new ()
-  let _ = @array.fold (\_ f ->
-    match @mutableMap.getOpt byFile f with
-      | Some vec -> @mutableMap.set out f (@mutableArray.toArray vec)
-      | None -> ()) () (@mutableMap.keys byFile)
-  @mutableMap.toMap out
-
-fn filterFixedPreludeDiags : Array @diag.Diagnostic -> MutableMap String Bool -> Array @diag.Diagnostic with { Mut }
-fn filterFixedPreludeDiags ds fixedFiles =
-  if @mutableMap.len fixedFiles == 0 then ds
-  else
-    let out = @mutableArray.new ()
-    let _ = @array.fold (\_ item ->
-      let d : @diag.Diagnostic = item
-      if d.code == "TKY-LINT-020" && @mutableMap.has fixedFiles d.span.file then ()
-      else @mutableArray.push out d) () ds
-    @mutableArray.toArray out
-
-fn indexCheckedPkgsByPath : Array @types.CheckedPkg -> Int -> MutableMap String @types.CheckedPkg -> Map String @types.CheckedPkg with { Mut }
-fn indexCheckedPkgsByPath pkgs i out =
-  if i < 0 || i >= @array.len pkgs then @mutableMap.toMap out
-  else
-    let cp = @array.at pkgs i
-    let _ = @mutableMap.set out cp.path cp
-    indexCheckedPkgsByPath pkgs (i + 1) out
-
-fn appendDedupTestDiags : Array @diag.Diagnostic -> Bool -> MutableArray @diag.Diagnostic -> Unit with { Mut }
-fn appendDedupTestDiags ds noLint out =
-  let seen = @mutableMap.new ()
-  let n0 = @mutableArray.len out
-  let _ = indexExistingDiags out 0 n0 seen
-  appendDedupTestDiagsLoop ds 0 (@array.len ds) noLint seen out
-
-fn diagDedupKey : @diag.Diagnostic -> String
-fn diagDedupKey d =
-  d.code ++ "|" ++ d.span.file ++ "|" ++ @int.toString d.span.startLine ++ "|" ++ @int.toString d.span.startCol ++ "|" ++ d.message
-
-fn indexExistingDiags : MutableArray @diag.Diagnostic -> Int -> Int -> MutableMap String Bool -> Unit with { Mut }
-fn indexExistingDiags out i n seen =
-  if i < 0 || i >= n || i >= @mutableArray.len out then ()
-  else
-    let _ = @mutableMap.set seen (diagDedupKey (@mutableArray.at out i)) true
-    indexExistingDiags out (i + 1) n seen
-
-fn appendDedupTestDiagsLoop : Array @diag.Diagnostic -> Int -> Int -> Bool -> MutableMap String Bool -> MutableArray @diag.Diagnostic -> Unit with { Mut }
-fn appendDedupTestDiagsLoop ds i n noLint seen out =
-  if i < 0 || i >= n || i >= @array.len ds then ()
-  else
-    let d : @diag.Diagnostic = @array.at ds i
-    let _ =
-      if noLint && isPreludeLintCode d.code then ()
+    let e2eFc = @mutableMap.fromMap (@mutableMap.toMap normalFileContents)
+    let rawGraph =
+      if @cli_driver_check.canReuseGraphForTestMode normGraph dir true e2eFc then
+        @cli_driver_check.filterGraphTestFiles normGraph true
       else
-        let k = diagDedupKey d
-        if @mutableMap.has seen k then ()
-        else
-          let _ = @mutableMap.set seen k true
-          @mutableArray.push out d
-    appendDedupTestDiagsLoop ds (i + 1) n noLint seen out
-
-fn runCheckOrdinaryTestsDag :
-  String -> String -> String -> String -> String -> String -> String ->
-  String -> Bool -> Bool -> @cli_driver_frontend.NormalCheckSnapshot ->
-  Map String String -> Bool -> @cache.JobArbiter -> MutableArray @check_lint.CheckDiag ->
-  MutableArray @diag.Diagnostic -> MutableMap String String ->
-  Unit ! [IoError] with { Fs, Env, Clock, @cache.CacheOs, Mut, Async }
-fn runCheckOrdinaryTestsDag dir effTarget globalV1 stdCacheDir discoverCacheDir pkgMarkerDir memoDir checkCid isWasmTgt hasSpecialNorm normSnap normalFcMap noLint arbiter pkgDiags unifiedVec allSources =
-  let fc = @mutableMap.fromMap normalFcMap
-  let rawGraph = @pkg.discoverWorkspaceForTargetWithModeAndDiscoverCache dir effTarget @pkg.DiscoverTest discoverCacheDir fc
-  if not (checkGraphHasTests rawGraph.packages 0) then ()
-  else
-    let hasSpecial = hasSpecialNorm || wsHasSpecialBridgeDecl rawGraph.packages 0 fc
-    let (graph, preseeded, isolated) =
-      if (not isWasmTgt) && (not hasSpecial) then
-        @cli_driver_frontend.buildTestReuseGraphAndPreseed normSnap rawGraph
-      else (rawGraph, @map.empty (), @map.empty ())
-    let (planCid, planLabel) =
-      if (not isWasmTgt) && (not hasSpecial) then (checkCid, "check")
-      else (@cache.hashString ("tky-check-v4-sfunify1-o2bac6|test|" ++ effTarget), "check-test")
-    let plan = @cache.planBuildCacheWithLinkInputsAsync dir pkgMarkerDir memoDir graph effTarget "" planLabel false planCid "" "" [] false fc
-    let effEntries = if @map.len isolated > 0 then @cli_driver_frontend.isolateTestCacheEntries plan.entries isolated ("check-test|" ++ effTarget) else plan.entries
-    let entryByPath = @mutableMap.new ()
-    let _ = @cli_driver_frontend.indexCacheEntries effEntries 0 (@array.len effEntries) entryByPath
-    let modName = graph.moduleName
-    let rootDir = graph.rootDir
-    let pkgs = graph.packages
-    let byPathMap = @mutableMap.toMap graph.byPath
-    let entryByPathMap = @mutableMap.toMap entryByPath
-    let fcMap = @mutableMap.toMap fc
-    let res =
-      @cli_driver_frontend.runIncrementalFrontendAndMirWithPreseed
-        modName rootDir pkgs byPathMap @types.ModeTest entryByPathMap
-        globalV1 stdCacheDir false (@map.empty ()) false false hasSpecial true true false fcMap arbiter preseeded
-    let _ = @cli_driver_check.copySourcesMap fc allSources
-    let _ = @cli_driver_check.copySourcesMap res.sources allSources
-    let _ = appendDedupTestDiags res.diags noLint unifiedVec
-    let ws = res.checked
-    if noLint || @diag.hasErrorDiagnostics res.diags || @array.len ws.tests == 0 then ()
+        @pkg.discoverWorkspaceForTargetWithModeAndDiscoverCache dir effTarget @pkg.DiscoverE2E discoverCacheDir e2eFc
+    if not (@cli_driver_check.graphHasAnyTests rawGraph.packages 0) then ()
     else
-      let bridges = @mir.collectNativeBridgeProgram ws
-      let errMap = @mutableMap.toMap ws.errorTags
-      let capMap = @mutableMap.toMap ws.capSlots
-      let bridgeIdMaps = (
-        @mutableMap.toMap bridges.tsIds,
-        @mutableMap.toMap bridges.swiftIds,
-        @mutableMap.toMap bridges.kotlinIds,
-        @mutableMap.toMap bridges.wasmIds
-      )
-      let covSnap = (false, "", 0, @map.empty (), @map.empty (), @map.empty (), @map.empty ())
-      let bProg = bridges.program
-      let cMod = ws.moduleName
-      let cPkgs = ws.packages
-      let cTests = ws.tests
-      let cUnits = res.units
-      let testCount = @array.len cTests
-      let rawBatches =
-        @mir.lowerTestBatchesIncremental
-          cMod cPkgs cTests errMap capMap cUnits bridgeIdMaps
-          bProg.tsForeignDecls bProg.swiftForeignDecls bProg.kotlinForeignDecls bProg.wasmForeignDecls
-          covSnap testCount
-      let escMap = @mir_opt.decodeUnitEscapeMetas cUnits
-      let o2aBatches = attachUnitEscapeMetas rawBatches 0 escMap (@mutableArray.new ())
-      let batches = @mir_parity.applyPostPerceusParityBatches o2aBatches
-      if @array.len batches > 0 then
-        let (program, _) = @array.at batches 0
-        @cli_driver_check.lintOrdinaryTestsChecked ws program pkgDiags
-      else ()
-
-fn runCheckE2ETestsDag :
-  String -> String -> String -> String -> String -> String -> String ->
-  String -> Bool -> Bool -> @cli_driver_frontend.NormalCheckSnapshot ->
-  Map String String -> @cache.JobArbiter -> MutableArray @check_lint.CheckDiag ->
-  Unit ! [IoError] with { Fs, Env, Clock, @cache.CacheOs, Mut, Async }
-fn runCheckE2ETestsDag dir effTarget globalV1 stdCacheDir discoverCacheDir pkgMarkerDir memoDir checkCid isWasmTgt hasSpecialNorm normSnap normalFcMap arbiter pkgDiags =
-  let fc = @mutableMap.fromMap normalFcMap
-  let rawGraph = @pkg.discoverWorkspaceForTargetWithModeAndDiscoverCache dir effTarget @pkg.DiscoverE2E discoverCacheDir fc
-  if not (checkGraphHasTests rawGraph.packages 0) then ()
-  else
-    let hasSpecial = hasSpecialNorm || wsHasSpecialBridgeDecl rawGraph.packages 0 fc
-    let (graph, preseeded, isolated) =
-      if (not isWasmTgt) && (not hasSpecial) then
-        @cli_driver_frontend.buildTestReuseGraphAndPreseed normSnap rawGraph
-      else (rawGraph, @map.empty (), @map.empty ())
-    let (planCid, planLabel) =
-      if (not isWasmTgt) && (not hasSpecial) then (checkCid, "check")
-      else (@cache.hashString ("tky-check-v4-sfunify1-o2bac6|e2e|" ++ effTarget), "check-e2e")
-    let plan = @cache.planBuildCacheWithLinkInputsAsync dir pkgMarkerDir memoDir graph effTarget "" planLabel false planCid "" "" [] false fc
-    let effEntries = if @map.len isolated > 0 then @cli_driver_frontend.isolateTestCacheEntries plan.entries isolated ("check-e2e|" ++ effTarget) else plan.entries
-    let entryByPath = @mutableMap.new ()
-    let _ = @cli_driver_frontend.indexCacheEntries effEntries 0 (@array.len effEntries) entryByPath
-    let modName = graph.moduleName
-    let rootDir = graph.rootDir
-    let pkgs = graph.packages
-    let byPathMap = @mutableMap.toMap graph.byPath
-    let entryByPathMap = @mutableMap.toMap entryByPath
-    let fcMap = @mutableMap.toMap fc
-    let res =
-      @cli_driver_frontend.runIncrementalFrontendAndMirWithPreseed
-        modName rootDir pkgs byPathMap @types.ModeTest entryByPathMap
-        globalV1 stdCacheDir false (@map.empty ()) false false hasSpecial true true false fcMap arbiter preseeded
-    if @diag.hasErrorDiagnostics res.diags then ()
-    else @check_lint.lintIsolatedTests res.checked pkgDiags
+      let normPkgs = normGraph.packages
+      let normCheckedPkgs = normChecked.packages
+      let rawModName = rawGraph.moduleName
+      let rawRootDir = rawGraph.rootDir
+      let rawPkgs = rawGraph.packages
+      let e2eFcMap = @mutableMap.toMap e2eFc
+      let res = @cli_driver_check.runCheckTestFrontendReuse normPkgs normCheckedPkgs normDepByPath rawModName rawRootDir rawPkgs e2eFcMap
+      if @diag.hasErrorDiagnostics res.diags then ()
+      else @check_lint.lintIsolatedTests res.checked pkgDiags
 
 pub fn execCheck : GlobalOpts -> CheckOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner, @cache.CacheOs, Mut, Async }
 pub fn execCheck g cOpts =
-  let t0 = @clock.nowMs ()
+  let startedMs = @clock.nowMs ()
   let dir = cOpts.dir
   let effTarget = if @str.len (@str.trim cOpts.target) == 0 then "native" else cOpts.target
   let globalV1 = @cli_driver_util.joinPath (@cache.resolveGlobalCacheRoot dir) "v1"
-  let stdCacheDir = @cli_driver_util.resolveStdCacheDir globalV1
   let discoverCacheDir = @cli_driver_util.joinPath globalV1 "discover"
   let memoDir = @cli_driver_util.joinPath globalV1 "tool_sigs"
-  let pkgMarkerDir = @cli_driver_util.joinPath globalV1 "pkgs"
   let dirId = if (not cOpts.fix) && (not g.dryRun) && (not cOpts.timings) then @cli_driver_check.dirIdentityKey dir else ""
   let canCacheCheck = @str.len dirId > 0
   let checkCacheKey =
@@ -270,52 +98,47 @@ pub fn execCheck g cOpts =
   match cachedHit with
     | Some hit -> replayCheckOutput hit.stdoutText hit.stderrText hit.failed
     | None ->
-      execCheckUncached g cOpts t0 dir effTarget globalV1 stdCacheDir discoverCacheDir memoDir pkgMarkerDir canCacheCheck checkCacheKey
+      execCheckUncached g cOpts startedMs dir effTarget globalV1 discoverCacheDir memoDir canCacheCheck checkCacheKey
 
-fn execCheckUncached : GlobalOpts -> CheckOpts -> Int -> String -> String -> String -> String -> String -> String -> String -> Bool -> String -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner, @cache.CacheOs, Mut, Async }
-fn execCheckUncached g cOpts t0 dir effTarget globalV1 stdCacheDir discoverCacheDir memoDir pkgMarkerDir canCacheCheck checkCacheKey =
+fn execCheckUncached : GlobalOpts -> CheckOpts -> Int -> String -> String -> String -> String -> String -> Bool -> String -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner, @cache.CacheOs, Mut, Async }
+fn execCheckUncached g cOpts startedMs dir effTarget globalV1 discoverCacheDir memoDir canCacheCheck checkCacheKey =
+  let profOn = @cache.isPhaseProfileEnabled ()
+  let preDiscMs = @clock.nowMs ()
   let fileContents = @mutableMap.new ()
   let rawGraph = @pkg.discoverWorkspaceForTargetWithModeAndDiscoverCache dir effTarget @pkg.DiscoverWorkspace discoverCacheDir fileContents
   let graph = @cli_driver_frontend.orderCheckNormalGraph rawGraph
   let linkErrs = @pkg.validateWorkspaceLinkConfigs graph
-  let tDisc1 = @clock.nowMs ()
+  let postDiscMs = @clock.nowMs ()
   if @array.len linkErrs > 0 then
     raise (IoError { message = @array.at linkErrs 0 })
   else
-    let tFe0 = @clock.nowMs ()
-    let checkCompilerId = @cache.hashString ("tky-check-v4-sfunify1-o2bac6|normal|" ++ effTarget)
-    let plan = @cache.planBuildCacheWithLinkInputsAsync dir pkgMarkerDir memoDir graph effTarget "" "check" false checkCompilerId "" "" [] false fileContents
-    let entryByPath = @mutableMap.new ()
-    let _ = @cli_driver_frontend.indexCacheEntries plan.entries 0 (@array.len plan.entries) entryByPath
-    let hasSpecial = wsHasSpecialBridgeDecl graph.packages 0 fileContents
+    let feStartMs = @clock.nowMs ()
+    let isWasmTgt = isWasmCompileTarget cOpts.target || cOpts.target == "webext" || cOpts.target == "vscode"
     let modName = graph.moduleName
     let rootDir = graph.rootDir
     let pkgs = graph.packages
     let byPathMap = @mutableMap.toMap graph.byPath
-    let entryByPathMap = @mutableMap.toMap entryByPath
     let fcMap = @mutableMap.toMap fileContents
-    let isWasmTgt = isWasmCompileTarget cOpts.target || cOpts.target == "webext" || cOpts.target == "vscode"
-    let arbiter = @cache.createArbiter (@parallelism.jobs ())
-    let incRes =
-      @cli_driver_frontend.runIncrementalFrontendAndMirWithArbiter
-        modName rootDir pkgs byPathMap @types.ModeNormal entryByPathMap
-        globalV1 stdCacheDir false (@map.empty ()) false isWasmTgt hasSpecial false false false fcMap arbiter
-    let tFe1 = @clock.nowMs ()
+    let checkRes = @cli_driver_check.runCheckNormalFrontendFast modName rootDir pkgs byPathMap fcMap
+    let feEndMs = @clock.nowMs ()
     let allSources = @mutableMap.new ()
     let _ = @cli_driver_check.copySourcesMap fileContents allSources
-    let _ = @cli_driver_check.copySourcesMap incRes.sources allSources
+    let _ = @cli_driver_check.copySourcesMap checkRes.sources allSources
     let unifiedVec = @mutableArray.new ()
-    let _ = appendIncDiagsFiltered incRes.diags cOpts.noLint unifiedVec
+    let _ = @cli_driver_check.appendIncDiagsFiltered checkRes.diags cOpts.noLint unifiedVec
     let srcVec = @mutableArray.new ()
     let _ = @cli_driver_check.collectNonStdSources graph.packages 0 (@array.len graph.packages) srcVec
     let files = @mutableArray.toArray srcVec
     let _ = @cli_driver_check.loadSourcesForFiles files 0 (@array.len files) allSources
-    if @diag.hasErrorDiagnostics incRes.diags then
+    if @diag.hasErrorDiagnostics checkRes.diags then
       emitCheckResult g dir (@mutableArray.toArray unifiedVec) allSources 0
     else
-      let checked = incRes.checked
-      let _ = if @str.len incRes.totalityErr > 0 then raise (IoError { message = incRes.totalityErr }) else ()
-      let tWasmMir0 = @clock.nowMs ()
+      let checked = checkRes.checked
+      let totStartMs = @clock.nowMs ()
+      let totalityErr = @cli_driver_frontend.totalityErrorMessage checked
+      let totEndMs = @clock.nowMs ()
+      let _ = if @str.len totalityErr > 0 then raise (IoError { message = totalityErr }) else ()
+      let wasmMirStartMs = @clock.nowMs ()
       let _ =
         if isWasmTgt then
           let (rawMirProg, checkMeta) = @mir.lowerWorkspaceWithModeAndMeta checked @mir.ModeCheck
@@ -323,22 +146,22 @@ fn execCheckUncached g cOpts t0 dir effTarget globalV1 stdCacheDir discoverCache
           let _ = @cli_driver_foreign.rejectForeignForWasm mirProg cOpts.target
           @cli_driver_foreign.rejectGoForeignForWasm checked mirProg cOpts.target
         else ()
-      let tMir1 = @clock.nowMs ()
+      let mirEndMs = @clock.nowMs ()
       let _ =
         if cOpts.timings then
-          let total = tMir1 - t0
-          let feMs = incRes.ifaceIoMs + incRes.parseMs + incRes.typecheckMs
-          let mirMs = incRes.mirIoMs + incRes.mirLowerMs + (if isWasmTgt then tMir1 - tWasmMir0 else 0)
+          let total = mirEndMs - startedMs
+          let feMs = feEndMs - feStartMs
+          let mirMs = if isWasmTgt then mirEndMs - wasmMirStartMs else 0
           @io.eprintln (@cache.formatBuildTimingsHuman (@cache.BuildTimings {
-            discoverCacheMs = tDisc1 - t0,
-            frontendMs = if feMs > 0 then feMs else tFe1 - tFe0,
+            discoverCacheMs = postDiscMs - startedMs,
+            frontendMs = feMs,
             mirOptMs = mirMs,
             codegenEmitMs = 0,
             linkMs = 0,
             totalMs = total,
             packagesTotal = @array.len graph.packages,
-            packagesCached = incRes.packagesCached,
-            packagesCompiled = incRes.packagesCompiled
+            packagesCached = 0,
+            packagesCompiled = checkRes.packagesCompiled
           }))
         else ()
       let modPath = @cli_driver_util.joinPath dir "tky.mod"
@@ -352,14 +175,28 @@ fn execCheckUncached g cOpts t0 dir effTarget globalV1 stdCacheDir discoverCache
       let doFix = cOpts.fix && not g.dryRun
       let pkgDiags = @mutableArray.new ()
       let extraFixesByFile =
-        if doFix && not cOpts.noLint then buildPreludeFixMap checked.packages
+        if doFix && not cOpts.noLint then @cli_driver_check.buildPreludeFixMap checked.packages
         else @map.empty ()
       let ownsStd = @pkg.hasRegularEntry graph.rootDir "std/option/tky.pkg" false
-      let normSnap = @cli_driver_frontend.makeNormalCheckSnapshot graph incRes
+      let depByPath = checkRes.depCheckedByPath
+      let normCheckedPkgs = checked.packages
+      let overlapOrdTest = not doFix && @array.len preps == 0 && @parallelism.jobs () > 1 && (not (@pkg.normDirPath dir == @pkg.normDirPath rootDir) || @cli_driver_check.graphHasOrdinaryTests pkgs)
+      let ordTestQ = @queue.unbounded ()
+      let noLintFlag = cOpts.noLint
+      let ordTestFiberOpt =
+        if overlapOrdTest then
+          let worker = @fiber.fork (\() ->
+            let out =
+              (@cli_driver_check.runCheckOrdinaryTestsCollect dir effTarget discoverCacheDir modName rootDir pkgs byPathMap normCheckedPkgs depByPath fcMap noLintFlag)
+                |> catch | IoError { message = _ } -> @cli_driver_check.OrdTestCheckOutput { pkgDiags = [], unifiedDiags = [], sources = @map.empty () }
+            @queue.offer ordTestQ out)
+          Some worker
+        else None
+      let pkgLintStartMs = @clock.nowMs ()
       let _ =
         if not cOpts.noLint then
           let pkgsArr = graph.packages
-          let checkedByPathMap = indexCheckedPkgsByPath checked.packages 0 (@mutableMap.new ())
+          let checkedByPathMap = @cli_driver_check.indexCheckedPkgsByPath checked.packages 0 (@mutableMap.new ())
           let sourcesMap = @mutableMap.toMap allSources
           let _ = @cli_driver_check.checkPkgsLintParallel pkgsArr checkedByPathMap sourcesMap pkgDiags allSources
           let _ =
@@ -371,14 +208,31 @@ fn execCheckUncached g cOpts t0 dir effTarget globalV1 stdCacheDir discoverCache
             else ()
           let _ = @check_lint.lintDuplicatePublicExportsWorkspace graph checked ownsStd sourcesMap pkgDiags
           let _ = @check_lint.lintWorkspaceSizeLimits graph dir false allSources pkgDiags
-          runCheckE2ETestsDag dir effTarget globalV1 stdCacheDir discoverCacheDir pkgMarkerDir memoDir checkCompilerId isWasmTgt hasSpecial normSnap fcMap arbiter pkgDiags |> catch | IoError { message = _ } -> ()
+          runCheckE2ETestsFast dir effTarget discoverCacheDir graph checked depByPath fileContents pkgDiags |> catch | IoError { message = _ } -> ()
         else ()
-      let _ = runCheckOrdinaryTestsDag dir effTarget globalV1 stdCacheDir discoverCacheDir pkgMarkerDir memoDir checkCompilerId isWasmTgt hasSpecial normSnap fcMap cOpts.noLint arbiter pkgDiags unifiedVec allSources |> catch | IoError { message = _ } -> ()
+      let ordTestStartMs = @clock.nowMs ()
+      let _ =
+        if overlapOrdTest then ()
+        else
+          let out =
+            (@cli_driver_check.runCheckOrdinaryTestsCollect dir effTarget discoverCacheDir modName rootDir pkgs byPathMap normCheckedPkgs depByPath fcMap noLintFlag)
+              |> catch | IoError { message = _ } -> @cli_driver_check.OrdTestCheckOutput { pkgDiags = [], unifiedDiags = [], sources = @map.empty () }
+          @cli_driver_check.mergeOrdTestOutputIntoUnified out noLintFlag unifiedVec allSources
+      let fileLintStartMs = @clock.nowMs ()
       let sourcesMapFinal = @mutableMap.toMap allSources
       let fixedPreludeFiles = @mutableMap.new ()
-      match @cli_driver_check.checkFilesWithSourcesAndFixes files sourcesMapFinal extraFixesByFile preps cOpts.noFmt cOpts.noLint doFix pkgDiags fixedPreludeFiles with
+      let fileCheckRes = @cli_driver_check.checkFilesWithSourcesAndFixes files sourcesMapFinal extraFixesByFile preps cOpts.noFmt cOpts.noLint doFix pkgDiags fixedPreludeFiles
+      let _ =
+        match ordTestFiberOpt with
+          | Some worker ->
+            let _ = @fiber.join worker
+            let out = @queue.take ordTestQ
+            @cli_driver_check.mergeOrdTestOutputIntoUnified out noLintFlag unifiedVec allSources
+          | None -> ()
+      match fileCheckRes with
         | Err msg -> raise (IoError { message = msg })
         | Ok pair ->
+          let emitStartMs = @clock.nowMs ()
           let (diags, fixedCount0) = pair
           let stdFixed =
             if doFix && ownsStd && not cOpts.noLint then
@@ -388,8 +242,22 @@ fn execCheckUncached g cOpts t0 dir effTarget globalV1 stdCacheDir discoverCache
           let _ = @cli_driver_check.loadSourcesForFiles files 0 (@array.len files) allSources
           let _ = @cli_driver_check.loadSourcesForCheckDiags diags 0 (@array.len diags) allSources
           let _ = @cli_driver_check.convertCheckDiagsToUnified diags 0 (@array.len diags) unifiedVec
-          let finalDiags = filterFixedPreludeDiags (@mutableArray.toArray unifiedVec) fixedPreludeFiles
-          emitCheckResultAndCache g dir graph.rootDir finalDiags allSources fixedCount canCacheCheck globalV1 checkCacheKey graph.packages preps memoDir
+          let finalDiags = @cli_driver_check.filterFixedPreludeDiags (@mutableArray.toArray unifiedVec) fixedPreludeFiles
+          let _ = emitCheckResultAndCache g dir graph.rootDir finalDiags allSources fixedCount canCacheCheck globalV1 checkCacheKey graph.packages preps memoDir
+          if profOn then
+            let doneMs = @clock.nowMs ()
+            @io.eprintln (
+              "[check_prof] cid=" ++ @int.toString (preDiscMs - startedMs)
+                ++ "ms disc=" ++ @int.toString (postDiscMs - preDiscMs)
+                ++ "ms fe=" ++ @int.toString (feEndMs - feStartMs)
+                ++ "ms tot=" ++ @int.toString (totEndMs - totStartMs)
+                ++ "ms pkglint=" ++ @int.toString (ordTestStartMs - pkgLintStartMs)
+                ++ "ms ordtest=" ++ @int.toString (fileLintStartMs - ordTestStartMs)
+                ++ "ms filelint=" ++ @int.toString (emitStartMs - fileLintStartMs)
+                ++ "ms emit_cache=" ++ @int.toString (doneMs - emitStartMs)
+                ++ "ms total=" ++ @int.toString (doneMs - startedMs) ++ "ms"
+            )
+          else ()
 
 -- ---- Format Subcommand ----
 

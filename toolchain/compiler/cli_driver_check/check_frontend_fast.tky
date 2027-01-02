@@ -1,0 +1,1050 @@
+-- Pure frontend fast-path, in-memory test-graph filtering, Pass 1 CheckedPkg reuse,
+-- and exact external-call candidate detection for `tky check` (@cli_driver_check).
+
+pub(all) record CheckFrontendResult {
+  checked : @types.CheckedWorkspace,
+  depCheckedByPath : Map String @types.CheckedPkg,
+  diags : Array @diag.Diagnostic,
+  sources : MutableMap String String,
+  packagesCompiled : Int
+}
+
+fn graphHasCustomPreludeOrRedundantStd : Array @pkg.PackageInfo -> Int -> Bool
+fn graphHasCustomPreludeOrRedundantStd pkgs idx =
+  if idx < 0 || idx >= @array.len pkgs then false
+  else
+    let pkg = @array.at pkgs idx
+    if @array.len pkg.preludes > 0 || pkg.redundantStdPreludeLine > 0 then true
+    else graphHasCustomPreludeOrRedundantStd pkgs (idx + 1)
+
+fn graphHasAnyBbTests : Array @pkg.PackageInfo -> Int -> Bool
+fn graphHasAnyBbTests pkgs idx =
+  if idx < 0 || idx >= @array.len pkgs then false
+  else if @array.len (@array.at pkgs idx).bbtestFiles > 0 then true
+  else graphHasAnyBbTests pkgs (idx + 1)
+
+fn pkgsHaveAnyForeignFns : Array @types.CheckedPkg -> Int -> Bool
+fn pkgsHaveAnyForeignFns pkgs idx =
+  if idx < 0 || idx >= @array.len pkgs then false
+  else if @array.len (@array.at pkgs idx).foreignFnNames > 0 then true
+  else pkgsHaveAnyForeignFns pkgs (idx + 1)
+
+fn registerAllPkgRuntimeIds : Array @types.CheckedPkg -> Int -> MutableMap String Int -> MutableMap String Int -> Unit with { Mut }
+fn registerAllPkgRuntimeIds pkgs idx errTags capSlots =
+  if idx < 0 || idx >= @array.len pkgs then ()
+  else
+    let _ = @types.registerPkgRuntimeIds (@array.at pkgs idx) errTags capSlots
+    registerAllPkgRuntimeIds pkgs (idx + 1) errTags capSlots
+
+fn finalizeCheckedWorkspaceFast :
+  @pkg.WorkspaceGraph -> Array @types.CheckedPkg -> Array @types.CheckedTest ->
+  Array @diag.Diagnostic -> MutableMap String String -> Bool ->
+  (@types.CheckedWorkspace, Array @diag.Diagnostic) ! [IoError] with { Fs, Mut, Async }
+fn finalizeCheckedWorkspaceFast graph orderedChecked testsArr diagsArr sourcesOut runBbTests =
+  let needBb = runBbTests && not (@diag.hasErrorDiagnostics diagsArr) && graphHasAnyBbTests graph.packages 0
+  let needForeign = pkgsHaveAnyForeignFns orderedChecked 0
+  if needBb || needForeign then
+    @types.buildCheckedWorkspaceFinal graph orderedChecked testsArr diagsArr sourcesOut runBbTests
+  else
+    let errTags = @mutableMap.new ()
+    let capSlots = @mutableMap.new ()
+    let _ = @types.seedBuiltinErrorTags errTags
+    let _ = registerAllPkgRuntimeIds orderedChecked 0 errTags capSlots
+    let ws = @types.CheckedWorkspace {
+      moduleName = graph.moduleName,
+      packages = orderedChecked,
+      tests = testsArr,
+      errorTags = errTags,
+      capSlots = capSlots
+    }
+    (ws, @diag.sortDiagnostics diagsArr)
+
+fn drainParseInputsWorker :
+  Ref -> Array @types.PackageInput -> Int -> Queue (Int, @types.PackagePreparation) -> Unit with { Mut, Async }
+fn drainParseInputsWorker cursor inputs total doneQ =
+  let idx = @ref.inc cursor - 1
+  if idx < 0 || idx >= total || idx >= @array.len inputs then ()
+  else
+    let parsed = @types.preparePackageFilesParallel [@array.at inputs idx]
+    let _ =
+      if @array.len parsed > 0 then @queue.offer doneQ (idx, @array.at parsed 0)
+      else ()
+    drainParseInputsWorker cursor inputs total doneQ
+
+fn spawnParseWorkers :
+  Int -> Ref -> Array @types.PackageInput -> Int -> Queue (Int, @types.PackagePreparation) ->
+  Array (Fiber Unit) -> Array (Fiber Unit) with { Mut, Async }
+fn spawnParseWorkers rem cursor inputs total doneQ acc =
+  if rem <= 0 then acc
+  else
+    let worker = @fiber.fork (\() -> drainParseInputsWorker cursor inputs total doneQ)
+    spawnParseWorkers (rem - 1) cursor inputs total doneQ (@array.push acc worker)
+
+fn joinWorkerFibers : Array (Fiber Unit) -> Int -> Unit with { Async }
+fn joinWorkerFibers fibers idx =
+  if idx < 0 || idx >= @array.len fibers then ()
+  else
+    let _ = @fiber.join (@array.at fibers idx)
+    joinWorkerFibers fibers (idx + 1)
+
+fn collectParsedByIdx :
+  Queue (Int, @types.PackagePreparation) -> Int -> MutableMap Int @types.PackagePreparation -> Unit with { Mut, Async }
+fn collectParsedByIdx doneQ rem out =
+  if rem <= 0 then ()
+  else
+    let (idx, prep) = @queue.take doneQ
+    let _ = @mutableMap.set out idx prep
+    collectParsedByIdx doneQ (rem - 1) out
+
+fn orderParsedByIdx :
+  MutableMap Int @types.PackagePreparation -> Int -> Int ->
+  MutableArray @types.PackagePreparation -> Array @types.PackagePreparation with { Mut }
+fn orderParsedByIdx byIdx idx total out =
+  if idx < 0 || idx >= total then @mutableArray.toArray out
+  else
+    let _ =
+      match @mutableMap.getOpt byIdx idx with
+        | Some prep -> @mutableArray.push out prep
+        | None -> ()
+    orderParsedByIdx byIdx (idx + 1) total out
+
+fn prepareInputsParallelFast : Array @types.PackageInput -> Array @types.PackagePreparation with { Mut, Async }
+fn prepareInputsParallelFast inputs =
+  let total = @array.len inputs
+  let jobs = @parallelism.jobs ()
+  if total <= 1 || jobs <= 1 then @types.preparePackageFilesParallel inputs
+  else
+    let workers = if jobs < total then jobs else total
+    let cursor = @ref.new 0
+    let doneQ = @queue.unbounded ()
+    let fibers = spawnParseWorkers workers cursor inputs total doneQ []
+    let byIdx = @mutableMap.new ()
+    let _ = collectParsedByIdx doneQ total byIdx
+    let _ = joinWorkerFibers fibers 0
+    orderParsedByIdx byIdx 0 total (@mutableArray.withCapacity total)
+
+fn buildAllInputsMode :
+  Array @pkg.PackageInfo -> Int -> @types.CheckMode -> MutableMap String String ->
+  MutableArray @types.PackageInput -> Unit ! [IoError] with { Fs, Mut }
+fn buildAllInputsMode pkgs idx mode fileContents out =
+  if idx < 0 || idx >= @array.len pkgs then ()
+  else
+    let _ = @mutableArray.push out (@types.makePackageInput (@array.at pkgs idx) mode fileContents)
+    buildAllInputsMode pkgs (idx + 1) mode fileContents out
+
+fn pkgHasAnyComptimeFn : @types.CheckedPkg -> Int -> Bool
+fn pkgHasAnyComptimeFn pkg idx =
+  if idx < 0 || idx >= @array.len pkg.fnNames then false
+  else
+    let name = @array.at pkg.fnNames idx
+    match @map.getOpt pkg.fns name with
+      | Some info ->
+        if @types.fnHasComptimeParam info then true
+        else pkgHasAnyComptimeFn pkg (idx + 1)
+      | None -> pkgHasAnyComptimeFn pkg (idx + 1)
+
+fn filterPublicFns :
+  @types.CheckedPkg -> Int -> MutableMap String @types.FnInfo -> MutableArray String ->
+  MutableMap String (Array Int) -> (Map String @types.FnInfo, Array String, Map String (Array Int)) with { Mut }
+fn filterPublicFns pkg idx fnsOut namesOut spawnOut =
+  if idx < 0 || idx >= @array.len pkg.fnNames then
+    (@mutableMap.toMap fnsOut, @mutableArray.toArray namesOut, @mutableMap.toMap spawnOut)
+  else
+    let name = @array.at pkg.fnNames idx
+    let _ =
+      match @map.getOpt pkg.fns name with
+        | Some info ->
+          match info.vis with
+            | @syntax.VisPrivate -> ()
+            | _ ->
+              let _ = @mutableMap.set fnsOut name info
+              let _ = @mutableArray.push namesOut name
+              match @map.getOpt pkg.fiberSpawnParams name with
+                | Some spawnParams -> @mutableMap.set spawnOut name spawnParams
+                | None -> ()
+        | None -> ()
+    filterPublicFns pkg (idx + 1) fnsOut namesOut spawnOut
+
+fn leanDepCheckedPkg : @types.CheckedPkg -> @types.CheckedPkg with { Mut }
+fn leanDepCheckedPkg pkg =
+  let (depFns, depFnNames, depFiberSpawn) =
+    if pkgHasAnyComptimeFn pkg 0 then
+      (pkg.fns, pkg.fnNames, pkg.fiberSpawnParams)
+    else
+      filterPublicFns pkg 0 (@mutableMap.new ()) (@mutableArray.new ()) (@mutableMap.new ())
+  @types.CheckedPkg {
+    pkgId = pkg.pkgId,
+    path = pkg.path,
+    dir = pkg.dir,
+    isMain = pkg.isMain,
+    isStd = pkg.isStd,
+    supportedTargets = pkg.supportedTargets,
+    activeTarget = pkg.activeTarget,
+    cSources = pkg.cSources,
+    nativeLibs = pkg.nativeLibs,
+    linkFlags = pkg.linkFlags,
+    darwinLinkFlags = pkg.darwinLinkFlags,
+    linuxLinkFlags = pkg.linuxLinkFlags,
+    e2eForeign = pkg.e2eForeign,
+    jsHosts = pkg.jsHosts,
+    witPlugs = pkg.witPlugs,
+    imports = pkg.imports,
+    reexports = pkg.reexports,
+    customPreludes = pkg.customPreludes,
+    redundantPreludeQuals = [],
+    adts = pkg.adts,
+    ctors = pkg.ctors,
+    refinements = pkg.refinements,
+    records = pkg.records,
+    errors = pkg.errors,
+    caps = pkg.caps,
+    layers = pkg.layers,
+    foreignFns = pkg.foreignFns,
+    fns = depFns,
+    fnNames = depFnNames,
+    layerNames = pkg.layerNames,
+    refinementNames = pkg.refinementNames,
+    foreignFnNames = pkg.foreignFnNames,
+    errorNames = pkg.errorNames,
+    capNames = pkg.capNames,
+    uiViews = pkg.uiViews,
+    uiViewNames = pkg.uiViewNames,
+    uiPlans = pkg.uiPlans,
+    fiberSpawnParams = depFiberSpawn,
+    traits = pkg.traits,
+    impls = pkg.impls,
+    traitNames = pkg.traitNames,
+    implNames = pkg.implNames,
+    traitPackages = pkg.traitPackages,
+    exprTys = @map.empty (),
+    callInsts = @map.empty (),
+    opImpls = @map.empty ()
+  }
+
+fn indexDepCheckedByPath :
+  Array @pkg.PackageInfo -> Map Int @types.CheckedPkg -> Int ->
+  MutableMap String @types.CheckedPkg -> Map String @types.CheckedPkg with { Mut }
+fn indexDepCheckedByPath pkgs depById idx out =
+  if idx < 0 || idx >= @array.len pkgs then @mutableMap.toMap out
+  else
+    let pkg = @array.at pkgs idx
+    let _ =
+      match @map.getOpt depById pkg.pkgId with
+        | Some depPkg -> @mutableMap.set out pkg.path depPkg
+        | None -> ()
+    indexDepCheckedByPath pkgs depById (idx + 1) out
+
+pub fn runCheckNormalFrontendFast :
+  String -> String -> Array @pkg.PackageInfo -> Map String Int -> Map String String ->
+  CheckFrontendResult ! [IoError] with { Fs, Mut, Async }
+pub fn runCheckNormalFrontendFast modName rootDir pkgs byPathMap fcMap =
+  let graph = @pkg.WorkspaceGraph {
+    moduleName = modName,
+    rootDir = rootDir,
+    packages = pkgs,
+    byPath = @mutableMap.fromMap byPathMap,
+    reqSpecs = [],
+    moduleDirs = @map.empty ()
+  }
+  let fileContents = @mutableMap.fromMap fcMap
+  if graphHasCustomPreludeOrRedundantStd pkgs 0 then
+    let res = @types.checkWorkspaceIncrementalWithDiagnostics graph @types.ModeNormal fileContents (@mutableMap.new ()) true
+    CheckFrontendResult {
+      checked = res.inc.ws,
+      depCheckedByPath = @map.empty (),
+      diags = res.diags,
+      sources = res.sources,
+      packagesCompiled = @array.len pkgs
+    }
+  else
+    let total = @array.len pkgs
+    let allImports = buildAllImportsMode graph @types.ModeNormal pkgs 0 (@mutableArray.new ())
+    let inputsVec = @mutableArray.withCapacity total
+    let _ = buildAllInputsMode pkgs 0 @types.ModeNormal fileContents inputsVec
+    let inputs = @mutableArray.toArray inputsVec
+    let preps = prepareInputsParallelFast inputs
+    let prepsById = @mutableMap.new ()
+    let idsById = @mutableMap.new ()
+    let _ = indexSuffixPrepsAndIds preps 0 0 0 prepsById idsById
+    let (depths, maxDepth) = @types.computePkgDepDepths pkgs allImports
+    let waves = @mutableArray.new ()
+    let _ = initEmptyWaves maxDepth waves
+    let _ = bucketSuffixIntoWaves depths 0 total waves
+    let wavesImm = freezeWaveBuckets waves 0 (@mutableArray.new ())
+    let prepsMap = @mutableMap.toMap prepsById
+    let idsMap = @mutableMap.toMap idsById
+    let (finalCheckedMap, finalDepMap, testsArr, diagsArr, sourcesMap) =
+      runWavesCoarseLoop pkgs allImports prepsMap idsMap wavesImm 0 @types.ModeNormal (@map.empty ()) (@map.empty ()) [] [] (@map.empty ())
+    let orderedChecked = buildOrderedCheckedPkgs pkgs (@mutableMap.fromMap finalCheckedMap) 0 (@mutableArray.new ())
+    let depByPath = indexDepCheckedByPath pkgs finalDepMap 0 (@mutableMap.new ())
+    let sourcesOut = @mutableMap.fromMap sourcesMap
+    let (ws, sortedDiags) = finalizeCheckedWorkspaceFast graph orderedChecked testsArr diagsArr sourcesOut false
+    CheckFrontendResult {
+      checked = ws,
+      depCheckedByPath = depByPath,
+      diags = sortedDiags,
+      sources = sourcesOut,
+      packagesCompiled = total
+    }
+
+pub fn isE2eTestPath : String -> Bool
+pub fn isE2eTestPath path =
+  @str.endsWith path "_e2e_test.tky" || @str.endsWith path "_e2e_wbtest.tky"
+
+fn anyPathMatchesE2e : Array String -> Int -> Bool -> Bool
+fn anyPathMatchesE2e paths i wantE2e =
+  if i < 0 || i >= @array.len paths then false
+  else if isE2eTestPath (@array.at paths i) == wantE2e then true
+  else anyPathMatchesE2e paths (i + 1) wantE2e
+
+fn graphHasMatchingTests : Array @pkg.PackageInfo -> Int -> Bool -> Bool
+fn graphHasMatchingTests pkgs i wantE2e =
+  if i < 0 || i >= @array.len pkgs then false
+  else
+    let pkg = @array.at pkgs i
+    if anyPathMatchesE2e pkg.wbtestFiles 0 wantE2e || anyPathMatchesE2e pkg.bbtestFiles 0 wantE2e then true
+    else graphHasMatchingTests pkgs (i + 1) wantE2e
+
+pub fn graphHasAnyTests : Array @pkg.PackageInfo -> Int -> Bool
+pub fn graphHasAnyTests pkgs i =
+  if i < 0 || i >= @array.len pkgs then false
+  else
+    let pkg = @array.at pkgs i
+    if @array.len pkg.wbtestFiles > 0 || @array.len pkg.bbtestFiles > 0 then true
+    else graphHasAnyTests pkgs (i + 1)
+
+pub fn graphHasE2eTests : Array @pkg.PackageInfo -> Bool
+pub fn graphHasE2eTests pkgs = graphHasMatchingTests pkgs 0 true
+
+pub fn graphHasOrdinaryTests : Array @pkg.PackageInfo -> Bool
+pub fn graphHasOrdinaryTests pkgs = graphHasMatchingTests pkgs 0 false
+
+fn isIdentStartByte : Int -> Bool
+fn isIdentStartByte byte =
+  (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) || byte == 95
+
+fn isIdentContByte : Int -> Bool
+fn isIdentContByte byte =
+  isIdentStartByte byte || (byte >= 48 && byte <= 57)
+
+fn scanIdentEnd : String -> Int -> Int -> Int
+fn scanIdentEnd src idx len =
+  if idx >= len then idx
+  else if isIdentContByte (@str.byteAtOr src idx 0) then scanIdentEnd src (idx + 1) len
+  else idx
+
+fn isBuiltinOrImplicitAlias : String -> Bool
+fn isBuiltinOrImplicitAlias alias =
+  alias == "test"
+    || alias == "io"
+    || alias == "int"
+    || alias == "float"
+    || alias == "str"
+    || alias == "array"
+    || alias == "list"
+    || alias == "map"
+    || alias == "set"
+    || alias == "mutableArray"
+    || alias == "mutableMap"
+    || alias == "mutableSet"
+    || alias == "mutableBuffer"
+    || alias == "ref"
+    || alias == "option"
+    || alias == "result"
+    || alias == "proc"
+    || alias == "fs"
+    || alias == "env"
+    || alias == "clock"
+    || alias == "fiber"
+    || alias == "queue"
+    || alias == "semaphore"
+    || alias == "scope"
+    || alias == "mut"
+    || alias == "math"
+    || alias == "char"
+    || alias == "bytes"
+    || alias == "u8"
+    || alias == "u16"
+    || alias == "u32"
+    || alias == "u64"
+    || alias == "i8"
+    || alias == "i16"
+    || alias == "i32"
+    || alias == "i64"
+    || alias == "f32"
+    || alias == "f64"
+    || alias == "bigint"
+    || alias == "bigdecimal"
+    || alias == "simd"
+    || alias == "arena"
+    || alias == "slab"
+    || alias == "task"
+    || alias == "chan"
+    || alias == "atomic"
+    || alias == "random"
+
+fn aliasKnownInPkg : @pkg.PackageInfo -> MutableMap String Int -> String -> Bool with { Mut }
+fn aliasKnownInPkg pkg byPath alias =
+  if isBuiltinOrImplicitAlias alias then true
+  else if alias == pkgOwnLeafName pkg.path then true
+  else if @mutableMap.has byPath ("std/" ++ alias) then true
+  else @array.fold (\found spec -> found || (spec : @pkg.ImportSpec).alias == alias) false pkg.imports
+
+fn testSourceUsesOnlyLoadedAliases : @pkg.PackageInfo -> MutableMap String Int -> String -> Int -> Int -> Bool with { Mut }
+fn testSourceUsesOnlyLoadedAliases pkg byPath src idx len =
+  if idx >= len then true
+  else if @str.byteAtOr src idx 0 == 64 && idx + 1 < len && isIdentStartByte (@str.byteAtOr src (idx + 1) 0) then
+    let endIdx = scanIdentEnd src (idx + 2) len
+    if endIdx < len && @str.byteAtOr src endIdx 0 == 46 then
+      let alias = @str.sliceClamped src (idx + 1) endIdx
+      if not (aliasKnownInPkg pkg byPath alias) then false
+      else testSourceUsesOnlyLoadedAliases pkg byPath src (endIdx + 1) len
+    else testSourceUsesOnlyLoadedAliases pkg byPath src endIdx len
+  else testSourceUsesOnlyLoadedAliases pkg byPath src (idx + 1) len
+
+fn checkTestFileListLoadedAliases :
+  @pkg.PackageInfo -> MutableMap String Int -> Array String -> Int -> Bool ->
+  MutableMap String String -> Bool ! [IoError] with { Fs, Mut }
+fn checkTestFileListLoadedAliases pkg byPath files idx wantE2e fileContents =
+  if idx < 0 || idx >= @array.len files then true
+  else
+    let path = @array.at files idx
+    let ok =
+      if isE2eTestPath path != wantE2e then true
+      else
+        let src =
+          match @mutableMap.getOpt fileContents path with
+            | Some cached -> cached
+            | None ->
+              let loaded = @fs.readFile path
+              let _ = @mutableMap.set fileContents path loaded
+              loaded
+        testSourceUsesOnlyLoadedAliases pkg byPath src 0 (@str.len src)
+    if not ok then false
+    else checkTestFileListLoadedAliases pkg byPath files (idx + 1) wantE2e fileContents
+
+fn checkPkgsTestReuseEligibility :
+  Array @pkg.PackageInfo -> MutableMap String Int -> Int -> Bool ->
+  MutableMap String String -> Bool ! [IoError] with { Fs, Mut }
+fn checkPkgsTestReuseEligibility pkgs byPath idx wantE2e fileContents =
+  if idx < 0 || idx >= @array.len pkgs then true
+  else
+    let pkg = @array.at pkgs idx
+    let hasMatching = anyPathMatchesE2e pkg.wbtestFiles 0 wantE2e || anyPathMatchesE2e pkg.bbtestFiles 0 wantE2e
+    if not hasMatching then checkPkgsTestReuseEligibility pkgs byPath (idx + 1) wantE2e fileContents
+    else if @array.len pkg.testImports > 0 then false
+    else if not (checkTestFileListLoadedAliases pkg byPath pkg.wbtestFiles 0 wantE2e fileContents) then false
+    else if not (checkTestFileListLoadedAliases pkg byPath pkg.bbtestFiles 0 wantE2e fileContents) then false
+    else checkPkgsTestReuseEligibility pkgs byPath (idx + 1) wantE2e fileContents
+
+pub fn canReuseGraphForTestMode :
+  @pkg.WorkspaceGraph -> String -> Bool -> MutableMap String String ->
+  Bool ! [IoError] with { Fs, Mut }
+pub fn canReuseGraphForTestMode graph dir wantE2e fileContents =
+  if @pkg.normDirPath dir != @pkg.normDirPath graph.rootDir then false
+  else checkPkgsTestReuseEligibility graph.packages graph.byPath 0 wantE2e fileContents
+
+fn filterPathsByE2e : Array String -> Int -> Bool -> MutableArray String -> Array String with { Mut }
+fn filterPathsByE2e paths idx wantE2e out =
+  if idx < 0 || idx >= @array.len paths then @mutableArray.toArray out
+  else
+    let path = @array.at paths idx
+    let _ = if isE2eTestPath path == wantE2e then @mutableArray.push out path else ()
+    filterPathsByE2e paths (idx + 1) wantE2e out
+
+fn clonePkgWithIdAndTests : @pkg.PackageInfo -> Int -> Array String -> Array String -> @pkg.PackageInfo
+fn clonePkgWithIdAndTests pkg pid wbFiles bbFiles =
+  @pkg.PackageInfo {
+    pkgId = pid,
+    path = pkg.path,
+    dir = pkg.dir,
+    isMain = pkg.isMain,
+    isStd = pkg.isStd,
+    supportedTargets = pkg.supportedTargets,
+    activeTarget = pkg.activeTarget,
+    imports = pkg.imports,
+    testImports = pkg.testImports,
+    preludes = pkg.preludes,
+    redundantStdPreludeLine = pkg.redundantStdPreludeLine,
+    cSources = pkg.cSources,
+    nativeLibs = pkg.nativeLibs,
+    linkFlags = pkg.linkFlags,
+    darwinLinkFlags = pkg.darwinLinkFlags,
+    linuxLinkFlags = pkg.linuxLinkFlags,
+    e2eForeign = pkg.e2eForeign,
+    jsHosts = pkg.jsHosts,
+    witPlugs = pkg.witPlugs,
+    bridges = pkg.bridges,
+    snapshots = pkg.snapshots,
+    runStore = pkg.runStore,
+    sourceFiles = pkg.sourceFiles,
+    wbtestFiles = wbFiles,
+    bbtestFiles = bbFiles
+  }
+
+pub fn filterGraphTestFiles : @pkg.WorkspaceGraph -> Bool -> @pkg.WorkspaceGraph with { Mut }
+pub fn filterGraphTestFiles graph wantE2e =
+  let filtered = @array.map (\item ->
+    let pkg : @pkg.PackageInfo = item
+    let wb = filterPathsByE2e pkg.wbtestFiles 0 wantE2e (@mutableArray.new ())
+    let bb = filterPathsByE2e pkg.bbtestFiles 0 wantE2e (@mutableArray.new ())
+    clonePkgWithIdAndTests pkg pkg.pkgId wb bb) graph.packages
+  @pkg.WorkspaceGraph {
+    moduleName = graph.moduleName,
+    rootDir = graph.rootDir,
+    packages = filtered,
+    byPath = graph.byPath,
+    reqSpecs = graph.reqSpecs,
+    moduleDirs = graph.moduleDirs
+  }
+
+fn pkgHasTests : @pkg.PackageInfo -> Bool
+fn pkgHasTests pkg = @array.len pkg.wbtestFiles > 0 || @array.len pkg.bbtestFiles > 0
+
+fn sameStringArray : Array String -> Array String -> Int -> Bool
+fn sameStringArray left right idx =
+  if @array.len left != @array.len right then false
+  else if idx < 0 || idx >= @array.len left then true
+  else if @array.at left idx != @array.at right idx then false
+  else sameStringArray left right (idx + 1)
+
+fn sameImportSpecArray : Array @pkg.ImportSpec -> Array @pkg.ImportSpec -> Int -> Bool
+fn sameImportSpecArray left right idx =
+  if @array.len left != @array.len right then false
+  else if idx < 0 || idx >= @array.len left then true
+  else
+    let leftImp = @array.at left idx
+    let rightImp = @array.at right idx
+    if leftImp.path != rightImp.path || leftImp.alias != rightImp.alias then false
+    else sameImportSpecArray left right (idx + 1)
+
+fn sameNormalPkgShapeFast : @pkg.PackageInfo -> @pkg.PackageInfo -> Bool
+fn sameNormalPkgShapeFast left right =
+  left.isMain == right.isMain
+    && left.isStd == right.isStd
+    && left.activeTarget == right.activeTarget
+    && sameStringArray left.sourceFiles right.sourceFiles 0
+    && sameImportSpecArray left.imports right.imports 0
+    && sameStringArray left.preludes right.preludes 0
+
+fn markTaintedDepsStep : Array @pkg.PackageInfo -> MutableMap String Bool -> Int -> Bool -> Bool with { Mut }
+fn markTaintedDepsStep pkgs tainted idx changed =
+  if idx < 0 || idx >= @array.len pkgs then changed
+  else
+    let pkg = @array.at pkgs idx
+    if @mutableMap.has tainted pkg.path then markTaintedDepsStep pkgs tainted (idx + 1) changed
+    else
+      let hitImp = @array.fold (\acc spec -> acc || @mutableMap.has tainted (spec : @pkg.ImportSpec).path) false pkg.imports
+      let hitTestImp = @array.fold (\acc spec -> acc || @mutableMap.has tainted (spec : @pkg.ImportSpec).path) false pkg.testImports
+      let hitPre = @array.fold (\acc pre -> acc || @mutableMap.has tainted pre) false pkg.preludes
+      if hitImp || hitTestImp || hitPre then
+        let _ = @mutableMap.set tainted pkg.path true
+        markTaintedDepsStep pkgs tainted (idx + 1) true
+      else markTaintedDepsStep pkgs tainted (idx + 1) changed
+
+fn closeTaintedDeps : Array @pkg.PackageInfo -> MutableMap String Bool -> Unit with { Mut }
+fn closeTaintedDeps pkgs tainted =
+  if markTaintedDepsStep pkgs tainted 0 false then closeTaintedDeps pkgs tainted else ()
+
+fn collectCleanPrefix :
+  Array @pkg.PackageInfo -> Int -> MutableMap String @pkg.PackageInfo -> MutableMap String Bool ->
+  MutableMap String @types.CheckedPkg -> Map String @types.CheckedPkg -> MutableArray @pkg.PackageInfo ->
+  MutableMap String Bool -> MutableMap Int @types.CheckedPkg -> MutableMap Int @types.CheckedPkg -> Unit with { Mut }
+fn collectCleanPrefix normPkgs idx testByPath tainted normCheckedByPath normDepByPath prefixVec inPrefix preseededFull preseededDep =
+  if idx < 0 || idx >= @array.len normPkgs then ()
+  else
+    let normPkg = @array.at normPkgs idx
+    if not (@mutableMap.has testByPath normPkg.path) || @mutableMap.has tainted normPkg.path then ()
+    else
+      match @mutableMap.getOpt normCheckedByPath normPkg.path with
+        | None -> ()
+        | Some checkedPkg ->
+          let depPkg =
+            match @map.getOpt normDepByPath normPkg.path with
+              | Some cachedDep -> cachedDep
+              | None -> leanDepCheckedPkg checkedPkg
+          let _ = @mutableArray.push prefixVec normPkg
+          let _ = @mutableMap.set inPrefix normPkg.path true
+          let _ = @mutableMap.set preseededFull normPkg.pkgId checkedPkg
+          let _ = @mutableMap.set preseededDep normPkg.pkgId depPkg
+          collectCleanPrefix normPkgs (idx + 1) testByPath tainted normCheckedByPath normDepByPath prefixVec inPrefix preseededFull preseededDep
+
+fn appendReindexedPkgs :
+  MutableArray @pkg.PackageInfo -> Int -> MutableArray @pkg.PackageInfo ->
+  MutableMap String Int -> Int -> Int with { Mut }
+fn appendReindexedPkgs src idx dst byPath nextId =
+  if idx < 0 || idx >= @mutableArray.len src then nextId
+  else
+    let orig = @mutableArray.at src idx
+    let pkg = clonePkgWithIdAndTests orig nextId orig.wbtestFiles orig.bbtestFiles
+    let _ = @mutableArray.push dst pkg
+    let _ = @mutableMap.set byPath pkg.path nextId
+    appendReindexedPkgs src (idx + 1) dst byPath (nextId + 1)
+
+fn buildAllImportsMode :
+  @pkg.WorkspaceGraph -> @types.CheckMode -> Array @pkg.PackageInfo -> Int ->
+  MutableArray (Map String Int) -> Array (Map String Int) ! [IoError] with { Mut }
+fn buildAllImportsMode graph mode pkgs idx out =
+  if idx < 0 || idx >= @array.len pkgs then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (@types.packageImportsForMode graph mode (@array.at pkgs idx))
+    buildAllImportsMode graph mode pkgs (idx + 1) out
+
+fn accumulatePrefixIds :
+  Array @pkg.PackageInfo -> Int -> Int -> MutableMap Int @types.CheckedPkg ->
+  Int -> Int -> (Int, Int) with { Mut }
+fn accumulatePrefixIds pkgs idx prefixLen checkedById errAcc capAcc =
+  if idx < 0 || idx >= prefixLen || idx >= @array.len pkgs then (errAcc, capAcc)
+  else
+    let pkg = @array.at pkgs idx
+    match @mutableMap.getOpt checkedById pkg.pkgId with
+      | Some checkedPkg ->
+        accumulatePrefixIds pkgs (idx + 1) prefixLen checkedById (errAcc + @array.len checkedPkg.errorNames) (capAcc + @array.len checkedPkg.capNames)
+      | None ->
+        accumulatePrefixIds pkgs (idx + 1) prefixLen checkedById errAcc capAcc
+
+fn buildSuffixInputs :
+  Array @pkg.PackageInfo -> Int -> MutableMap String String ->
+  MutableArray @types.PackageInput -> Unit ! [IoError] with { Fs, Mut }
+fn buildSuffixInputs pkgs idx fileContents out =
+  if idx < 0 || idx >= @array.len pkgs then ()
+  else
+    let _ = @mutableArray.push out (@types.makePackageInput (@array.at pkgs idx) @types.ModeTest fileContents)
+    buildSuffixInputs pkgs (idx + 1) fileContents out
+
+fn indexSuffixPrepsAndIds :
+  Array @types.PackagePreparation -> Int -> Int -> Int ->
+  MutableMap Int @types.PackagePreparation -> MutableMap Int @types.WavePkgIds -> Unit with { Mut }
+fn indexSuffixPrepsAndIds preps idx errAcc capAcc prepsById idsById =
+  if idx < 0 || idx >= @array.len preps then ()
+  else
+    let prep = @array.at preps idx
+    let _ = @mutableMap.set prepsById prep.id prep
+    let _ = @mutableMap.set idsById prep.id (@types.WavePkgIds { errors = errAcc, caps = capAcc })
+    let delta = @types.countDeclIds prep.decls
+    indexSuffixPrepsAndIds preps (idx + 1) (errAcc + delta.errors) (capAcc + delta.caps) prepsById idsById
+
+fn initEmptyWaves : Int -> MutableArray (MutableArray Int) -> Unit with { Mut }
+fn initEmptyWaves rem out =
+  if rem < 0 then ()
+  else
+    let _ = @mutableArray.push out (@mutableArray.new ())
+    initEmptyWaves (rem - 1) out
+
+fn bucketSuffixIntoWaves : Array Int -> Int -> Int -> MutableArray (MutableArray Int) -> Unit with { Mut }
+fn bucketSuffixIntoWaves depths idx total waves =
+  if idx < 0 || idx >= total || idx >= @array.len depths then ()
+  else
+    let depth = @array.at depths idx
+    let _ = if depth >= 0 && depth < @mutableArray.len waves then @mutableArray.push (@mutableArray.at waves depth) idx else ()
+    bucketSuffixIntoWaves depths (idx + 1) total waves
+
+fn freezeWaveBuckets : MutableArray (MutableArray Int) -> Int -> MutableArray (Array Int) -> Array (Array Int) with { Mut }
+fn freezeWaveBuckets waves idx out =
+  if idx < 0 || idx >= @mutableArray.len waves then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (@mutableArray.toArray (@mutableArray.at waves idx))
+    freezeWaveBuckets waves (idx + 1) out
+
+fn buildWaveSpecsForSuffix :
+  Array @pkg.PackageInfo -> Array (Map String Int) -> Map Int @types.PackagePreparation ->
+  Map Int @types.WavePkgIds -> Array Int -> Int ->
+  MutableArray (@pkg.PackageInfo, Map String Int, @types.PackagePreparation, @types.WavePkgIds) -> Unit with { Mut }
+fn buildWaveSpecsForSuffix pkgs allImports prepsById idsById idxs pos out =
+  if pos < 0 || pos >= @array.len idxs then ()
+  else
+    let idx = @array.at idxs pos
+    let _ =
+      if idx >= 0 && idx < @array.len pkgs && idx < @array.len allImports then
+        match (@map.getOpt prepsById idx, @map.getOpt idsById idx) with
+          | (Some prep, Some ids) ->
+            @mutableArray.push out (@array.at pkgs idx, @array.at allImports idx, prep, ids)
+          | _ -> ()
+      else ()
+    buildWaveSpecsForSuffix pkgs allImports prepsById idsById idxs (pos + 1) out
+
+fn storeSuffixInferResults :
+  Array @types.WaveInferResult -> Int -> MutableMap Int @types.CheckedPkg -> MutableMap Int @types.CheckedPkg ->
+  MutableArray @types.CheckedTest -> MutableArray @diag.Diagnostic -> MutableMap String String -> Unit with { Mut }
+fn storeSuffixInferResults results idx fullCheckedById depCheckedById testsOut diagsOut sourcesOut =
+  if idx < 0 || idx >= @array.len results then ()
+  else
+    let res = @array.at results idx
+    let _ = @mutableMap.set fullCheckedById res.pkg.pkgId res.pkg
+    let _ = @mutableMap.set depCheckedById res.pkg.pkgId (leanDepCheckedPkg res.pkg)
+    let _ = @array.fold (\_ item -> @mutableArray.push testsOut item) () res.tests
+    let _ = @array.fold (\_ item -> @mutableArray.push diagsOut item) () res.diags
+    let _ = @array.fold (\_ pair ->
+      let (filePath, src) = pair
+      @mutableMap.set sourcesOut filePath src) () res.files
+    storeSuffixInferResults results (idx + 1) fullCheckedById depCheckedById testsOut diagsOut sourcesOut
+
+fn inferWaveCoarse :
+  Map Int @types.CheckedPkg -> Map Int @types.CheckedPkg -> @types.CheckMode ->
+  Array (@pkg.PackageInfo, Map String Int, @types.PackagePreparation, @types.WavePkgIds) ->
+  Array @types.WaveInferResult with { Async }
+fn inferWaveCoarse depPublished fullPublished mode specs =
+  @parallelism.mapCoarse (\spec ->
+    let (info, imports, prep, ids) = spec
+    let res = @types.inferSinglePackage depPublished mode info imports prep ids
+    if @diag.hasErrorDiagnostics res.diags then
+      @types.inferSinglePackage fullPublished mode info imports prep ids
+    else res) specs
+
+fn runWavesCoarseLoop :
+  Array @pkg.PackageInfo -> Array (Map String Int) -> Map Int @types.PackagePreparation ->
+  Map Int @types.WavePkgIds -> Array (Array Int) -> Int -> @types.CheckMode ->
+  Map Int @types.CheckedPkg -> Map Int @types.CheckedPkg -> Array @types.CheckedTest ->
+  Array @diag.Diagnostic -> Map String String ->
+  (Map Int @types.CheckedPkg, Map Int @types.CheckedPkg, Array @types.CheckedTest, Array @diag.Diagnostic, Map String String) with { Mut, Async }
+fn runWavesCoarseLoop pkgs allImports prepsById idsById waves waveIdx mode fullCheckedMap depCheckedMap testsAcc diagsAcc sourcesMap =
+  if waveIdx < 0 || waveIdx >= @array.len waves then (fullCheckedMap, depCheckedMap, testsAcc, diagsAcc, sourcesMap)
+  else
+    let idxs = @array.at waves waveIdx
+    if @array.len idxs == 0 then
+      runWavesCoarseLoop pkgs allImports prepsById idsById waves (waveIdx + 1) mode fullCheckedMap depCheckedMap testsAcc diagsAcc sourcesMap
+    else
+      let specsVec = @mutableArray.new ()
+      let _ = buildWaveSpecsForSuffix pkgs allImports prepsById idsById idxs 0 specsVec
+      let specs = @mutableArray.toArray specsVec
+      if @array.len specs == 0 then
+        runWavesCoarseLoop pkgs allImports prepsById idsById waves (waveIdx + 1) mode fullCheckedMap depCheckedMap testsAcc diagsAcc sourcesMap
+      else
+        let results = inferWaveCoarse depCheckedMap fullCheckedMap mode specs
+        let fullCheckedMut = @mutableMap.fromMap fullCheckedMap
+        let depCheckedMut = @mutableMap.fromMap depCheckedMap
+        let testsMut = @mutableArray.fromArray testsAcc
+        let diagsMut = @mutableArray.fromArray diagsAcc
+        let sourcesMut = @mutableMap.fromMap sourcesMap
+        let _ = storeSuffixInferResults results 0 fullCheckedMut depCheckedMut testsMut diagsMut sourcesMut
+        let nextFullChecked = @mutableMap.toMap fullCheckedMut
+        let nextDepChecked = @mutableMap.toMap depCheckedMut
+        let nextTests = @mutableArray.toArray testsMut
+        let nextDiags = @mutableArray.toArray diagsMut
+        let nextSources = @mutableMap.toMap sourcesMut
+        runWavesCoarseLoop pkgs allImports prepsById idsById waves (waveIdx + 1) mode nextFullChecked nextDepChecked nextTests nextDiags nextSources
+
+fn buildOrderedCheckedPkgs :
+  Array @pkg.PackageInfo -> MutableMap Int @types.CheckedPkg -> Int ->
+  MutableArray @types.CheckedPkg -> Array @types.CheckedPkg with { Mut }
+fn buildOrderedCheckedPkgs pkgs checkedById idx out =
+  if idx < 0 || idx >= @array.len pkgs then @mutableArray.toArray out
+  else
+    let pkg = @array.at pkgs idx
+    let _ =
+      match @mutableMap.getOpt checkedById pkg.pkgId with
+        | Some checkedPkg -> @mutableArray.push out checkedPkg
+        | None -> ()
+    buildOrderedCheckedPkgs pkgs checkedById (idx + 1) out
+
+pub fn runCheckTestFrontendReuse :
+  Array @pkg.PackageInfo -> Array @types.CheckedPkg -> Map String @types.CheckedPkg ->
+  String -> String -> Array @pkg.PackageInfo -> Map String String ->
+  CheckFrontendResult ! [IoError] with { Fs, Mut, Async }
+pub fn runCheckTestFrontendReuse normPkgs normCheckedPkgs normDepByPath testModName testRootDir testPkgs fcMap =
+  let fileContents = @mutableMap.fromMap fcMap
+  let normByPath = @mutableMap.new ()
+  let _ = @array.fold (\_ item ->
+    let pkg : @pkg.PackageInfo = item
+    @mutableMap.set normByPath pkg.path pkg) () normPkgs
+  let testByPath = @mutableMap.new ()
+  let _ = @array.fold (\_ item ->
+    let pkg : @pkg.PackageInfo = item
+    @mutableMap.set testByPath pkg.path pkg) () testPkgs
+  let normCheckedByPath = @mutableMap.new ()
+  let _ = @array.fold (\_ item ->
+    let checkedPkg : @types.CheckedPkg = item
+    @mutableMap.set normCheckedByPath checkedPkg.path checkedPkg) () normCheckedPkgs
+  let tainted = @mutableMap.new ()
+  let _ = @array.fold (\_ item ->
+    let pkg : @pkg.PackageInfo = item
+    match @mutableMap.getOpt normByPath pkg.path with
+      | None -> @mutableMap.set tainted pkg.path true
+      | Some normPkg ->
+        if pkgHasTests pkg || not (sameNormalPkgShapeFast pkg normPkg) || not (@mutableMap.has normCheckedByPath pkg.path) then
+          @mutableMap.set tainted pkg.path true
+        else ()) () testPkgs
+  let _ = closeTaintedDeps testPkgs tainted
+  let prefixVec = @mutableArray.new ()
+  let inPrefix = @mutableMap.new ()
+  let fullCheckedById = @mutableMap.new ()
+  let depCheckedById = @mutableMap.new ()
+  let _ = collectCleanPrefix normPkgs 0 testByPath tainted normCheckedByPath normDepByPath prefixVec inPrefix fullCheckedById depCheckedById
+  let suffixVec = @mutableArray.new ()
+  let _ = @array.fold (\_ item ->
+    let pkg : @pkg.PackageInfo = item
+    if @mutableMap.has inPrefix pkg.path then () else @mutableArray.push suffixVec pkg) () testPkgs
+  let ordered = @mutableArray.new ()
+  let byPath = @mutableMap.new ()
+  let prefixLen = appendReindexedPkgs prefixVec 0 ordered byPath 0
+  let _ = appendReindexedPkgs suffixVec 0 ordered byPath prefixLen
+  let reusePkgs = @mutableArray.toArray ordered
+  let reuseGraph = @pkg.WorkspaceGraph {
+    moduleName = testModName,
+    rootDir = testRootDir,
+    packages = reusePkgs,
+    byPath = byPath,
+    reqSpecs = [],
+    moduleDirs = @map.empty ()
+  }
+  let allImports = buildAllImportsMode reuseGraph @types.ModeTest reusePkgs 0 (@mutableArray.new ())
+  let (baseErrs, baseCaps) = accumulatePrefixIds reusePkgs 0 prefixLen fullCheckedById 0 0
+  let suffixInputs = @mutableArray.new ()
+  let _ = buildSuffixInputs reusePkgs prefixLen fileContents suffixInputs
+  let suffixInputsArr = @mutableArray.toArray suffixInputs
+  let preps = prepareInputsParallelFast suffixInputsArr
+  let prepsById = @mutableMap.new ()
+  let idsById = @mutableMap.new ()
+  let _ = indexSuffixPrepsAndIds preps 0 baseErrs baseCaps prepsById idsById
+  let (depths, maxDepth) = @types.computePkgDepDepths reusePkgs allImports
+  let waves = @mutableArray.new ()
+  let _ = initEmptyWaves maxDepth waves
+  let _ = bucketSuffixIntoWaves depths prefixLen (@array.len reusePkgs) waves
+  let wavesImm = freezeWaveBuckets waves 0 (@mutableArray.new ())
+  let prepsMap = @mutableMap.toMap prepsById
+  let idsMap = @mutableMap.toMap idsById
+  let initialFullChecked = @mutableMap.toMap fullCheckedById
+  let initialDepChecked = @mutableMap.toMap depCheckedById
+  let (finalCheckedMap, _, testsArr, diagsArr, sourcesMap) =
+    runWavesCoarseLoop reusePkgs allImports prepsMap idsMap wavesImm 0 @types.ModeTest initialFullChecked initialDepChecked [] [] (@map.empty ())
+  let orderedChecked = buildOrderedCheckedPkgs reusePkgs (@mutableMap.fromMap finalCheckedMap) 0 (@mutableArray.new ())
+  let sourcesOut = @mutableMap.fromMap sourcesMap
+  let (ws, sortedDiags) = finalizeCheckedWorkspaceFast reuseGraph orderedChecked testsArr diagsArr sourcesOut true
+  CheckFrontendResult {
+    checked = ws,
+    depCheckedByPath = @map.empty (),
+    diags = sortedDiags,
+    sources = sourcesOut,
+    packagesCompiled = @array.len reusePkgs - prefixLen
+  }
+
+fn isExternalBridgeAbi : @syntax.ForeignAbi -> Bool
+fn isExternalBridgeAbi abi =
+  match abi with
+    | @syntax.AbiTs -> true
+    | @syntax.AbiSwift -> true
+    | @syntax.AbiKotlin -> true
+    | @syntax.AbiGo -> true
+    | @syntax.AbiWasm -> true
+    | _ -> false
+
+fn pkgHasExternalForeign : @types.CheckedPkg -> Int -> Bool
+fn pkgHasExternalForeign pkg idx =
+  if idx < 0 || idx >= @array.len pkg.foreignFnNames then false
+  else
+    let name = @array.at pkg.foreignFnNames idx
+    match @map.getOpt pkg.foreignFns name with
+      | Some info ->
+        if isExternalBridgeAbi info.abi then true
+        else pkgHasExternalForeign pkg (idx + 1)
+      | None -> pkgHasExternalForeign pkg (idx + 1)
+
+fn pkgHasProcFn : @types.CheckedPkg -> String -> Int -> Bool
+fn pkgHasProcFn pkg procKey idx =
+  if idx < 0 || idx >= @array.len pkg.fnNames then false
+  else
+    let name = @array.at pkg.fnNames idx
+    match @map.getOpt pkg.fns name with
+      | Some info ->
+        if @map.has info.effects.caps procKey then true
+        else pkgHasProcFn pkg procKey (idx + 1)
+      | None -> pkgHasProcFn pkg procKey (idx + 1)
+
+fn tyListHasProcCap : Array @types.Ty -> String -> Int -> Bool
+fn tyListHasProcCap tys procKey idx =
+  if idx < 0 || idx >= @array.len tys then false
+  else
+    let hasProc =
+      match @array.at tys idx with
+        | @types.TFn _ _ eff -> @map.has eff.caps procKey
+        | _ -> false
+    if hasProc then true else tyListHasProcCap tys procKey (idx + 1)
+
+fn pkgHasProcImpl : @types.CheckedPkg -> String -> Int -> Bool
+fn pkgHasProcImpl pkg procKey idx =
+  if idx < 0 || idx >= @array.len pkg.implNames then false
+  else
+    let name = @array.at pkg.implNames idx
+    match @map.getOpt pkg.impls name with
+      | Some imp ->
+        if tyListHasProcCap imp.methodTys procKey 0 then true
+        else pkgHasProcImpl pkg procKey (idx + 1)
+      | None -> pkgHasProcImpl pkg procKey (idx + 1)
+
+fn pkgsHaveExternalCallCandidate : Array @types.CheckedPkg -> String -> Int -> Bool
+fn pkgsHaveExternalCallCandidate pkgs procKey idx =
+  if idx < 0 || idx >= @array.len pkgs then false
+  else
+    let pkg = @array.at pkgs idx
+    if @array.len pkg.e2eForeign > 0
+      || pkgHasExternalForeign pkg 0
+      || pkgHasProcFn pkg procKey 0
+      || pkgHasProcImpl pkg procKey 0 then true
+    else pkgsHaveExternalCallCandidate pkgs procKey (idx + 1)
+
+fn testsMentionProc : Array @types.CheckedTest -> MutableMap String String -> Int -> Bool with { Mut }
+fn testsMentionProc tests sources idx =
+  if idx < 0 || idx >= @array.len tests then false
+  else
+    let testCase = @array.at tests idx
+    let maybeProc =
+      match @mutableMap.getOpt sources testCase.file with
+        | Some src -> @str.contains src "@proc."
+        | None -> true
+    if maybeProc then true else testsMentionProc tests sources (idx + 1)
+
+pub fn workspaceMayHaveExternalTestCalls : @types.CheckedWorkspace -> MutableMap String String -> Bool with { Mut }
+pub fn workspaceMayHaveExternalTestCalls ws sources =
+  let procKey = @types.capKey (@types.CapBuiltin "Proc")
+  if pkgsHaveExternalCallCandidate ws.packages procKey 0 then true
+  else testsMentionProc ws.tests sources 0
+
+fn isPreludeLintCode : String -> Bool
+fn isPreludeLintCode code =
+  code == "TKY-LINT-019" || code == "TKY-LINT-020" || code == "TKY-LINT-021"
+
+pub fn appendIncDiagsFiltered : Array @diag.Diagnostic -> Bool -> MutableArray @diag.Diagnostic -> Unit with { Mut }
+pub fn appendIncDiagsFiltered ds noLint out =
+  @array.fold (\_ item ->
+    let d : @diag.Diagnostic = item
+    if noLint && isPreludeLintCode d.code then () else @mutableArray.push out d) () ds
+
+pub fn buildPreludeFixMap : Array @types.CheckedPkg -> Map String (Array @check_lint.CheckDiag) with { Mut }
+pub fn buildPreludeFixMap pkgs =
+  let byFile = @mutableMap.new ()
+  let _ = @array.fold (\_ item ->
+    let cp : @types.CheckedPkg = item
+    @array.fold (\_ ritem ->
+      let (file, line, col, endCol, alias, name, preludePath) = ritem
+      if endCol > col then
+        let d = @check_lint.redundantPreludeQualToCheckDiag file line col endCol alias name preludePath
+        match @mutableMap.getOpt byFile file with
+          | Some vec -> @mutableArray.push vec d
+          | None ->
+            let vec = @mutableArray.new ()
+            let _ = @mutableArray.push vec d
+            @mutableMap.set byFile file vec
+      else ()) () (@types.redundantPreludeQualTuples cp)) () pkgs
+  let out = @mutableMap.new ()
+  let _ = @array.fold (\_ f ->
+    match @mutableMap.getOpt byFile f with
+      | Some vec -> @mutableMap.set out f (@mutableArray.toArray vec)
+      | None -> ()) () (@mutableMap.keys byFile)
+  @mutableMap.toMap out
+
+pub fn filterFixedPreludeDiags : Array @diag.Diagnostic -> MutableMap String Bool -> Array @diag.Diagnostic with { Mut }
+pub fn filterFixedPreludeDiags ds fixedFiles =
+  if @mutableMap.len fixedFiles == 0 then ds
+  else
+    let out = @mutableArray.new ()
+    let _ = @array.fold (\_ item ->
+      let d : @diag.Diagnostic = item
+      if d.code == "TKY-LINT-020" && @mutableMap.has fixedFiles d.span.file then ()
+      else @mutableArray.push out d) () ds
+    @mutableArray.toArray out
+
+pub fn indexCheckedPkgsByPath : Array @types.CheckedPkg -> Int -> MutableMap String @types.CheckedPkg -> Map String @types.CheckedPkg with { Mut }
+pub fn indexCheckedPkgsByPath pkgs idx out =
+  if idx < 0 || idx >= @array.len pkgs then @mutableMap.toMap out
+  else
+    let cp = @array.at pkgs idx
+    let _ = @mutableMap.set out cp.path cp
+    indexCheckedPkgsByPath pkgs (idx + 1) out
+
+fn diagDedupKey : @diag.Diagnostic -> String
+fn diagDedupKey d =
+  d.code ++ "|" ++ d.span.file ++ "|" ++ @int.toString d.span.startLine ++ "|" ++ @int.toString d.span.startCol ++ "|" ++ d.message
+
+fn indexExistingDiags : MutableArray @diag.Diagnostic -> Int -> Int -> MutableMap String Bool -> Unit with { Mut }
+fn indexExistingDiags out idx count seen =
+  if idx < 0 || idx >= count || idx >= @mutableArray.len out then ()
+  else
+    let _ = @mutableMap.set seen (diagDedupKey (@mutableArray.at out idx)) true
+    indexExistingDiags out (idx + 1) count seen
+
+fn appendDedupTestDiagsLoop : Array @diag.Diagnostic -> Int -> Int -> Bool -> MutableMap String Bool -> MutableArray @diag.Diagnostic -> Unit with { Mut }
+fn appendDedupTestDiagsLoop ds idx count noLint seen out =
+  if idx < 0 || idx >= count || idx >= @array.len ds then ()
+  else
+    let d : @diag.Diagnostic = @array.at ds idx
+    let _ =
+      if noLint && isPreludeLintCode d.code then ()
+      else
+        let key = diagDedupKey d
+        if @mutableMap.has seen key then ()
+        else
+          let _ = @mutableMap.set seen key true
+          @mutableArray.push out d
+    appendDedupTestDiagsLoop ds (idx + 1) count noLint seen out
+
+pub fn appendDedupTestDiags : Array @diag.Diagnostic -> Bool -> MutableArray @diag.Diagnostic -> Unit with { Mut }
+pub fn appendDedupTestDiags ds noLint out =
+  let seen = @mutableMap.new ()
+  let count = @mutableArray.len out
+  let _ = indexExistingDiags out 0 count seen
+  appendDedupTestDiagsLoop ds 0 (@array.len ds) noLint seen out
+
+pub(all) record OrdTestCheckOutput {
+  pkgDiags : Array @check_lint.CheckDiag,
+  unifiedDiags : Array @diag.Diagnostic,
+  sources : Map String String
+}
+
+pub fn runCheckOrdinaryTestsCollect :
+  String -> String -> String -> String -> String -> Array @pkg.PackageInfo ->
+  Map String Int -> Array @types.CheckedPkg -> Map String @types.CheckedPkg ->
+  Map String String -> Bool -> OrdTestCheckOutput ! [IoError] with { Fs, Env, Mut, Async }
+pub fn runCheckOrdinaryTestsCollect dir effTarget discoverCacheDir normModName normRootDir normPkgs normByPathMap normCheckedPkgs normDepByPath fcMap noLint =
+  let isRootDir = @pkg.normDirPath dir == @pkg.normDirPath normRootDir
+  if isRootDir && not (graphHasOrdinaryTests normPkgs) then
+    OrdTestCheckOutput { pkgDiags = [], unifiedDiags = [], sources = @map.empty () }
+  else
+    let normGraph = @pkg.WorkspaceGraph {
+      moduleName = normModName,
+      rootDir = normRootDir,
+      packages = normPkgs,
+      byPath = @mutableMap.fromMap normByPathMap,
+      reqSpecs = [],
+      moduleDirs = @map.empty ()
+    }
+    let testFc = @mutableMap.fromMap fcMap
+    let rawGraph =
+      if canReuseGraphForTestMode normGraph dir false testFc then
+        filterGraphTestFiles normGraph false
+      else
+        @pkg.discoverWorkspaceForTargetWithModeAndDiscoverCache dir effTarget @pkg.DiscoverTest discoverCacheDir testFc
+    if not (graphHasAnyTests rawGraph.packages 0) then
+      OrdTestCheckOutput { pkgDiags = [], unifiedDiags = [], sources = @map.empty () }
+    else
+      let rawModName = rawGraph.moduleName
+      let rawRootDir = rawGraph.rootDir
+      let rawPkgs = rawGraph.packages
+      let testFcMap = @mutableMap.toMap testFc
+      let res = runCheckTestFrontendReuse normPkgs normCheckedPkgs normDepByPath rawModName rawRootDir rawPkgs testFcMap
+      let mergedSources = @mutableMap.new ()
+      let _ = copySourcesMap testFc mergedSources
+      let _ = copySourcesMap res.sources mergedSources
+      let localPkgDiags = @mutableArray.new ()
+      let ws = res.checked
+      let _ =
+        if noLint || @diag.hasErrorDiagnostics res.diags || @array.len ws.tests == 0 then ()
+        else if workspaceMayHaveExternalTestCalls ws mergedSources then
+          let (program, _) = @mir.lowerWorkspaceWithModeAndMeta ws @mir.ModeTest
+          lintOrdinaryTestsChecked ws program localPkgDiags
+        else
+          @check_lint.lintIsolatedTests ws localPkgDiags
+      OrdTestCheckOutput {
+        pkgDiags = @mutableArray.toArray localPkgDiags,
+        unifiedDiags = res.diags,
+        sources = @mutableMap.toMap mergedSources
+      }
+
+pub fn mergeOrdTestOutputIntoUnified :
+  OrdTestCheckOutput -> Bool -> MutableArray @diag.Diagnostic ->
+  MutableMap String String -> Unit ! [IoError] with { Fs, Mut }
+pub fn mergeOrdTestOutputIntoUnified out noLint unifiedVec allSources =
+  let srcKeys = @map.keys out.sources
+  let _ = @array.fold (\_ k -> @mutableMap.set allSources k (@map.getOr out.sources k "")) () srcKeys
+  let _ = loadSourcesForCheckDiags out.pkgDiags 0 (@array.len out.pkgDiags) allSources
+  let _ = convertCheckDiagsToUnified out.pkgDiags 0 (@array.len out.pkgDiags) unifiedVec
+  appendDedupTestDiags out.unifiedDiags noLint unifiedVec
