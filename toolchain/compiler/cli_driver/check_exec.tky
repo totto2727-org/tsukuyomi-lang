@@ -323,7 +323,7 @@ fn buildTestBatchEnv snapCtxPath cliTimeoutMs pkgTimeoutMs =
 fn runNativeTestBatch :
   String -> String -> Array @pkg.PackageInfo -> String -> Bool ->
   String -> String -> String -> @mir.MirProgram -> @mir.MirOptMeta -> Bool ->
-  Array String -> Int -> String -> Bool -> SanitizeMode ->
+  Array String -> Int -> String -> Bool -> SanitizeMode -> Int -> Option Semaphore ->
   @cli_driver_check.BatchOutput ! [IoError] with { Io, Fs, Env, Proc, Clock, Mut, Async, @cache.CacheOs, Ffi }
 fn validateMirNativeLibsLoop : Array String -> String -> Int -> Unit ! [IoError] with { Fs, Env }
 fn validateMirNativeLibsLoop libs dir i =
@@ -345,7 +345,7 @@ fn validateMirNativeLibsLoop libs dir i =
     let _ = if not (inWs || inNative) then raise (IoError { message = "native_libs entry outside workspace and TKY_NATIVE_LIB_DIR: " ++ p }) else ()
     validateMirNativeLibsLoop libs dir (i + 1)
 
-fn runNativeTestBatch dir buildDir pkgs hostTriple coverage rtLib commonSalt stem mirProg optMeta capture extraEnv watchdogMs watchdogSrc release sanitize =
+fn runNativeTestBatch dir buildDir pkgs hostTriple coverage rtLib commonSalt stem mirProg optMeta capture extraEnv watchdogMs watchdogSrc release sanitize linkerThreads linkSemOpt =
   let started = @clock.nowMs ()
   let _ = @cli_driver_util.requireLinkFree "test build directory" buildDir
   let _ = @fs.mkdirAll buildDir
@@ -381,9 +381,9 @@ fn runNativeTestBatch dir buildDir pkgs hostTriple coverage rtLib commonSalt ste
   let generating = @clock.nowMs ()
   let coroPlan = @mir_coro.lowerCoroPlan mirProg None
   let sanOn = isSanitizeEnabled sanitize
-  let effNoLto = sanOn
   let optLevel = resolveLlvmOptLevel false false release sanOn
   let policy = resolveLlvmPipelinePolicy ()
+  let effNoLto = isEffectiveNoLto policy release false sanitize
   let effChunk = effectiveChunkPolicyForMode policy release effNoLto "ll"
   let objKind =
     (if release then (if effNoLto then "_llvm_rel_nolto" else "_llvm_rel_thinlto")
@@ -407,7 +407,15 @@ fn runNativeTestBatch dir buildDir pkgs hostTriple coverage rtLib commonSalt ste
   let _ = if usesIbex then @mutableArray.push libsVec "-lm" else ()
   let rtBc = @str.trim (@env.getOr "TKY_LLVM_RT_BC" "")
   let ltoDir = if not effNoLto then @cli_driver_util.joinPath3 root (if release then "thinlto-llvm" else "thinlto-llvm-dev") hostTriple else ""
-  let _ = linkLlvmDirectNativeWithSanitizer dt policy effChunk root hostTriple (@mutableArray.toArray linkObjs) (@mutableArray.toArray libsVec) rtLib rtBc binPath release effNoLto optLevel false ltoDir sanitize (collectTsAnchorExportSyms mirProg.foreignDecls)
+  let linkObjArr = @mutableArray.toArray linkObjs
+  let linkLibArr = @mutableArray.toArray libsVec
+  let linkAnchors = collectTsAnchorExportSyms mirProg.foreignDecls
+  let doLink = \() ->
+    linkLlvmDirectNativeWithSanitizer dt policy effChunk root hostTriple linkObjArr linkLibArr rtLib rtBc binPath release effNoLto optLevel false ltoDir sanitize linkAnchors linkerThreads
+  let _ =
+    match linkSemOpt with
+      | Some sem -> @semaphore.withPermits sem 1 doLink
+      | None -> doLink ()
   let linked = @clock.nowMs ()
   let _ = @llvm_inproc.emitLlvmProfile (@llvm_inproc.withLlvmStageContext llvmSt (@mutableArray.len triples) (@ref.get irBytesRef) (compiling - generating) (linked - tCg1))
   let timeoutBin = if watchdogMs > 0 then findTimeoutBinTest () else ""
@@ -447,33 +455,38 @@ fn runNativeTestBatch dir buildDir pkgs hostTriple coverage rtLib commonSalt ste
 
 fn runNativeTestBatchesLoop :
   Bool -> Bool -> String -> String -> Array @pkg.PackageInfo -> String -> String -> String ->
-  Array (@mir.MirProgram, @mir.MirOptMeta) -> Bool -> Array String -> Int -> String -> Bool -> SanitizeMode -> Int -> Int -> Int -> Int -> Ref -> Ref -> Ref ->
+  Array (@mir.MirProgram, @mir.MirOptMeta) -> Bool -> Array String -> Int -> String -> Bool -> SanitizeMode -> Int -> Int -> Int -> Int -> Int -> Ref -> Ref -> Ref ->
   (Int, Int) ! [IoError] with { Io, Fs, Env, Proc, Clock, Mut, Async, @cache.CacheOs, Ffi }
-fn runNativeTestBatchesLoop timings quiet dir buildDir pkgs hostTriple rtLib commonSalt batches coverage extraEnv watchdogMs watchdogSrc release sanitize idx total cgAcc linkAcc emitRef ccRef runRef =
+fn runNativeTestBatchesLoop timings quiet dir buildDir pkgs hostTriple rtLib commonSalt batches coverage extraEnv watchdogMs watchdogSrc release sanitize cliJobs idx total cgAcc linkAcc emitRef ccRef runRef =
   if idx < 0 || idx >= total || idx >= @array.len batches then (cgAcc, linkAcc)
   else if total == 1 || @parallelism.jobs () == 1 then
+    let totalLinkThreads = resolveLinkerThreads cliJobs
     let (mp, om) = @array.at batches idx
     let stem = if total == 1 then "tky_test_runner" else "tky_test_runner_" ++ @int.toString idx
-    let batch = runNativeTestBatch dir buildDir pkgs hostTriple coverage rtLib commonSalt stem mp om (total > 1) extraEnv watchdogMs watchdogSrc release sanitize
+    let batch = runNativeTestBatch dir buildDir pkgs hostTriple coverage rtLib commonSalt stem mp om (total > 1) extraEnv watchdogMs watchdogSrc release sanitize totalLinkThreads None
     let _ = @cli_driver_check.publishBatch timings quiet idx total batch
     let _ = @ref.set emitRef (@ref.get emitRef + batch.prepMs + batch.genMs)
     let _ = @ref.set ccRef (@ref.get ccRef + batch.compileMs)
     let _ = @ref.set runRef (@ref.get runRef + batch.runMs)
-    runNativeTestBatchesLoop timings quiet dir buildDir pkgs hostTriple rtLib commonSalt batches coverage extraEnv watchdogMs watchdogSrc release sanitize (idx + 1) total (cgAcc + batch.cgMs) (linkAcc + batch.linkMs) emitRef ccRef runRef
+    runNativeTestBatchesLoop timings quiet dir buildDir pkgs hostTriple rtLib commonSalt batches coverage extraEnv watchdogMs watchdogSrc release sanitize cliJobs (idx + 1) total (cgAcc + batch.cgMs) (linkAcc + batch.linkMs) emitRef ccRef runRef
   else
     let pending = @mutableArray.new ()
     let _ = @cli_driver_check.snapshotBatches batches 0 pending
     let inputs = @mutableArray.toArray pending
     let count = @array.len inputs
+    let jobs = @parallelism.jobs ()
+    let totalLinkThreads = resolveLinkerThreads cliJobs
+    let linkConc = @cli_driver_util.resolveTestLinkConcurrencyFrom jobs (@env.getOr "TKY_TEST_LINK_JOBS" "")
+    let perLinkThreads = @cli_driver_util.resolvePerLinkThreads totalLinkThreads linkConc
+    let linkSem = @semaphore.make linkConc
     let run = \i ->
       if i < 0 || i >= @array.len inputs then Err "invalid native test batch index"
       else
         let (mp, fast) = @array.at inputs i
         let om = @mir.MirOptMeta { fastFns = @mutableMap.fromMap fast, escapeFns = @mutableMap.new () }
         let stem = "tky_test_runner_" ++ @int.toString i
-        (Ok (runNativeTestBatch dir buildDir pkgs hostTriple coverage rtLib commonSalt stem mp om true extraEnv watchdogMs watchdogSrc release sanitize))
+        (Ok (runNativeTestBatch dir buildDir pkgs hostTriple coverage rtLib commonSalt stem mp om true extraEnv watchdogMs watchdogSrc release sanitize perLinkThreads (Some linkSem)))
           |> catch | IoError { message } -> Err message
-    let jobs = @parallelism.jobs ()
     let workers = if jobs < count then jobs else count
     let cursor = @ref.new 0
     let work = \_ ->
@@ -696,7 +709,9 @@ fn runTestsCoreUncached g tOpts fileFilters dirFilters t0 profOn dir buildDir co
         let pkgs = testGraph.packages
         let sanOn = isSanitizeEnabled tOpts.sanitize
         let optLevel = resolveLlvmOptLevel false false tOpts.release sanOn
-        let commonSalt = llvmObjectSaltWithPolicyAndSanitizer hostTriple tOpts.release sanOn "ll" optLevel (@str.trim (@env.getOr "TKY_LLVM_RT_BC" "")) (resolveLlvmPipelinePolicy ()) tOpts.sanitize
+        let testPolicy = resolveLlvmPipelinePolicy ()
+        let testNoLto = isEffectiveNoLto testPolicy tOpts.release false tOpts.sanitize
+        let commonSalt = llvmObjectSaltWithPolicyAndSanitizer hostTriple tOpts.release testNoLto "ll" optLevel (@str.trim (@env.getOr "TKY_LLVM_RT_BC" "")) testPolicy tOpts.sanitize
         let pkgMan = rseResolveManifest testGraph dir
         let extraEnv = buildTestBatchEnv snapSession.ctxPath tOpts.timeoutMs pkgMan.testTimeoutMs
         let (watchdogMs, watchdogSrc) = @cli_driver_check.computeBatchWatchdogMs checked checked.tests tOpts.timeoutMs pkgMan.testTimeoutMs
@@ -704,7 +719,7 @@ fn runTestsCoreUncached g tOpts fileFilters dirFilters t0 profOn dir buildDir co
         let ccRef = @ref.new 0
         let runRef = @ref.new 0
         let (totalCgMs, totalLinkMs) =
-          runNativeTestBatchesLoop tOpts.timings (g.quiet || size < 350) dir sanBuildDir pkgs hostTriple rtLib commonSalt incRes.batches false extraEnv watchdogMs watchdogSrc tOpts.release tOpts.sanitize 0 (@array.len incRes.batches) 0 0 emitRef ccRef runRef
+          runNativeTestBatchesLoop tOpts.timings (g.quiet || size < 350) dir sanBuildDir pkgs hostTriple rtLib commonSalt incRes.batches false extraEnv watchdogMs watchdogSrc tOpts.release tOpts.sanitize g.jobs 0 (@array.len incRes.batches) 0 0 emitRef ccRef runRef
         let _ = finalizeSnapshotSession g tOpts snapSession
         let testKind =
           match tOpts.discovery with
@@ -793,7 +808,7 @@ fn runTestsCoreUncached g tOpts fileFilters dirFilters t0 profOn dir buildDir co
           let objTmp = @cache.uniqueTmpPath objPath
           let llvmSt = compileLlvmDirectSingleUnitWithSanitizer dt ChunkPolicyC1ObjNoLto (@llvm_inproc.InprocUnit { name = wStem ++ "_test.ll", irText = irCode, tmpOut = objTmp, finalOut = objPath }) "wasm32-unknown-unknown" true tOpts.release optLevel SanitizeNone
           let tWasmObj1 = @clock.nowMs ()
-          let (wasmPath, mjsPath, _) = finalizeWasmTargetArtifacts dt llvmPolicy ChunkPolicyC1ObjNoLto effGlobal checked mirProg buildDir outWasm [objPath] opts (not isComponent) optLevel tOpts.release true "" wDir
+          let (wasmPath, mjsPath, _) = finalizeWasmTargetArtifacts dt llvmPolicy ChunkPolicyC1ObjNoLto effGlobal checked mirProg buildDir outWasm [objPath] opts (not isComponent) optLevel tOpts.release true "" wDir (resolveLinkerThreads g.jobs)
           let tCg1 = @clock.nowMs ()
           let _ = @llvm_inproc.emitLlvmProfile (@llvm_inproc.withLlvmStageContext llvmSt 1 (@str.len irCode) (tWasmEmit1 - tCg0) (tCg1 - tWasmObj1))
           let _ = emitTestTimings (tMir1 - tFe1) (tCg1 - tCg0) 0
@@ -831,7 +846,9 @@ fn runTestsCoreUncached g tOpts fileFilters dirFilters t0 profOn dir buildDir co
         let hostTriple = detectHostTriple ()
         let sanOn = isSanitizeEnabled tOpts.sanitize
         let optLevel = resolveLlvmOptLevel false false tOpts.release sanOn
-        let commonSalt = llvmObjectSaltWithPolicyAndSanitizer hostTriple tOpts.release sanOn "ll" optLevel (@str.trim (@env.getOr "TKY_LLVM_RT_BC" "")) (resolveLlvmPipelinePolicy ()) tOpts.sanitize
+        let testPolicy = resolveLlvmPipelinePolicy ()
+        let testNoLto = isEffectiveNoLto testPolicy tOpts.release false tOpts.sanitize
+        let commonSalt = llvmObjectSaltWithPolicyAndSanitizer hostTriple tOpts.release testNoLto "ll" optLevel (@str.trim (@env.getOr "TKY_LLVM_RT_BC" "")) testPolicy tOpts.sanitize
         let pkgMan = rseResolveManifest testGraph dir
         let extraEnv = buildTestBatchEnv snapSession.ctxPath tOpts.timeoutMs pkgMan.testTimeoutMs
         let (watchdogMs, watchdogSrc) = @cli_driver_check.computeBatchWatchdogMs checked checked.tests tOpts.timeoutMs pkgMan.testTimeoutMs
@@ -839,7 +856,7 @@ fn runTestsCoreUncached g tOpts fileFilters dirFilters t0 profOn dir buildDir co
         let ccRef = @ref.new 0
         let runRef = @ref.new 0
         let (totalCgMs, totalLinkMs) =
-          runNativeTestBatchesLoop tOpts.timings (g.quiet || size < 350) dir sanBuildDir pkgs hostTriple rtLib commonSalt batches tOpts.enableCoverage extraEnv watchdogMs watchdogSrc tOpts.release tOpts.sanitize 0 (@array.len batches) 0 0 emitRef ccRef runRef
+          runNativeTestBatchesLoop tOpts.timings (g.quiet || size < 350) dir sanBuildDir pkgs hostTriple rtLib commonSalt batches tOpts.enableCoverage extraEnv watchdogMs watchdogSrc tOpts.release tOpts.sanitize g.jobs 0 (@array.len batches) 0 0 emitRef ccRef runRef
         let _ = finalizeSnapshotSession g tOpts snapSession
         let _ =
           if not tOpts.enableCoverage then
@@ -948,8 +965,10 @@ fn execMutateTest g tOpts =
       let rtLib = @cli_driver_util.findRtLibPath dir
       let sanOn = isSanitizeEnabled tOpts.sanitize
       let optLevel = resolveLlvmOptLevel false false false sanOn
-      let commonSalt = llvmObjectSaltWithPolicyAndSanitizer hostTriple false sanOn "ll" optLevel (@str.trim (@env.getOr "TKY_LLVM_RT_BC" "")) (resolveLlvmPipelinePolicy ()) tOpts.sanitize ++ "|mutate=1"
-      let batch = runNativeTestBatch dir sanBuildDir testGraph.packages hostTriple false rtLib commonSalt "tky_mutate_runner" finalProg (@mir.emptyOptMeta ()) true [] 0 "" false tOpts.sanitize
+      let mutPolicy = resolveLlvmPipelinePolicy ()
+      let mutNoLto = isEffectiveNoLto mutPolicy false false tOpts.sanitize
+      let commonSalt = llvmObjectSaltWithPolicyAndSanitizer hostTriple false mutNoLto "ll" optLevel (@str.trim (@env.getOr "TKY_LLVM_RT_BC" "")) mutPolicy tOpts.sanitize ++ "|mutate=1"
+      let batch = runNativeTestBatch dir sanBuildDir testGraph.packages hostTriple false rtLib commonSalt "tky_mutate_runner" finalProg (@mir.emptyOptMeta ()) true [] 0 "" false tOpts.sanitize (resolveLinkerThreads g.jobs) None
       if batch.rc != 0 then
         let detail = @str.trim (if @str.len batch.stderr > 0 then batch.stderr else batch.stdout)
         raise (IoError { message = "mutation runner failed (exit " ++ @int.toString batch.rc ++ ")" ++ (if @str.len detail > 0 then ": " ++ detail else "") })

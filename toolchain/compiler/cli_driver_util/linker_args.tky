@@ -1,0 +1,222 @@
+-- Linker thread/concurrency policy helpers and allowlisted linker flag
+-- validation/unwrapping (@cli_driver_util).
+
+pub fn defaultMaxLinkerThreads : Unit -> Int
+pub fn defaultMaxLinkerThreads () = 4
+
+-- Resolve linker thread count from explicit CLI -j, TKY_JOBS env, and runtime jobs.
+-- Explicit -j / TKY_JOBS takes precedence (clamped to runtime jobs when known);
+-- when neither is specified, caps at defaultMaxLinkerThreads () to avoid saturating all cores.
+pub fn resolveLinkerThreadsFrom : Int -> String -> Int -> Int
+pub fn resolveLinkerThreadsFrom cliJobs envJobsStr runtimeJobs =
+  let hardCap = if runtimeJobs > 0 then runtimeJobs else 16
+  let requested =
+    if cliJobs > 0 then cliJobs
+    else @str.parseIntOr (@str.trim envJobsStr) 0
+  if requested > 0 then
+    if requested > hardCap then hardCap else requested
+  else
+    let defCap = defaultMaxLinkerThreads ()
+    if hardCap < defCap then hardCap else defCap
+
+-- Resolve max concurrent native link processes inside `tky test`.
+-- Defaults to 1 so multiple test batches never stack linker RSS; honors positive
+-- TKY_TEST_LINK_JOBS capped by the active job budget.
+pub fn resolveTestLinkConcurrencyFrom : Int -> String -> Int
+pub fn resolveTestLinkConcurrencyFrom jobs envOverride =
+  let ov = @str.parseIntOr (@str.trim envOverride) 0
+  if ov > 0 then
+    if jobs > 0 && ov > jobs then jobs else ov
+  else 1
+
+-- Split the total linker thread budget across concurrent test links.
+pub fn resolvePerLinkThreads : Int -> Int -> Int
+pub fn resolvePerLinkThreads totalThreads linkConcurrency =
+  let t = if totalThreads > 0 then totalThreads else 1
+  if linkConcurrency > 0 then
+    let per = t / linkConcurrency
+    if per < 1 then 1 else per
+  else t
+
+fn isSafeLibIdentByte : Int -> Bool
+fn isSafeLibIdentByte b =
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46 || b == 43
+
+fn allSafeLibIdentBytes : String -> Int -> Int -> Bool
+fn allSafeLibIdentBytes s i n =
+  if i >= n then n > 0
+  else if isSafeLibIdentByte (@str.byteAtOr s i (-1)) then allSafeLibIdentBytes s (i + 1) n
+  else false
+
+fn isAllowedSingleLinkFlag : String -> Bool
+fn isAllowedSingleLinkFlag tok =
+  tok == "-dynamic" || tok == "-static" || tok == "-shared" || tok == "-dynamiclib" || tok == "-dylib"
+    || tok == "-rdynamic" || tok == "-ObjC" || tok == "-all_load" || tok == "-dead_strip"
+    || tok == "--gc-sections" || tok == "--as-needed" || tok == "--no-as-needed"
+    || tok == "-Bdynamic" || tok == "-Bstatic" || tok == "-pie" || tok == "-no-pie"
+    || tok == "-pthread" || tok == "--export-dynamic" || tok == "-export_dynamic"
+    || tok == "-export-dynamic" || tok == "-no_dead_strip_inits_and_terms"
+
+fn isAllowedLinkArtifactPath : String -> Bool
+fn isAllowedLinkArtifactPath tok =
+  @str.len tok > 0 && not (hasUnitNul tok 0) && not (@str.startsWith tok "-") && not (@str.startsWith tok "@") && (@str.endsWith tok ".o" || @str.endsWith tok ".a" || @str.endsWith tok ".bc" || @str.endsWith tok ".dylib" || @str.endsWith tok ".so")
+
+fn validateUnwrappedLinkerTokens : Array String -> Int -> Unit ! [IoError]
+fn validateUnwrappedLinkerTokens toks i =
+  if i < 0 || i >= @array.len toks then ()
+  else
+    let t = @array.at toks i
+    if @str.len t == 0 || hasUnitNul t 0 then
+      raise (IoError { message = "rejected empty or NUL linker token" })
+    else if isAllowedSingleLinkFlag t then
+      validateUnwrappedLinkerTokens toks (i + 1)
+    else if @str.startsWith t "-l" && allSafeLibIdentBytes t 2 (@str.len t) then
+      validateUnwrappedLinkerTokens toks (i + 1)
+    else if t == "-z" && i + 1 < @array.len toks then
+      let v = @array.at toks (i + 1)
+      if v == "noexecstack" || v == "relro" || v == "now" then
+        validateUnwrappedLinkerTokens toks (i + 2)
+      else
+        raise (IoError { message = "rejected disallowed -z linker option: " ++ v })
+    else if (t == "-framework" || t == "-weak_framework" || t == "-u") && i + 1 < @array.len toks then
+      let v = @array.at toks (i + 1)
+      if allSafeLibIdentBytes v 0 (@str.len v) && not (@str.startsWith v "-") then
+        validateUnwrappedLinkerTokens toks (i + 2)
+      else
+        raise (IoError { message = "rejected unsafe argument to " ++ t ++ ": " ++ v })
+    else if isAllowedLinkArtifactPath t then
+      validateUnwrappedLinkerTokens toks (i + 1)
+    else
+      raise (IoError { message = "rejected disallowed linker flag: " ++ t })
+
+fn isSafeSwiftDirBytes : String -> Int -> Int -> Bool
+fn isSafeSwiftDirBytes s i n =
+  if i >= n then n > 0
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b >= 32 && b < 127 && b != 92 then isSafeSwiftDirBytes s (i + 1) n
+    else false
+
+fn hasUnsafePathSegment : Array String -> Int -> Bool
+fn hasUnsafePathSegment parts i =
+  if i < 0 || i >= @array.len parts then false
+  else
+    let p = @array.at parts i
+    if p == ".." || p == "." then true
+    else hasUnsafePathSegment parts (i + 1)
+
+fn isAllowedSwiftLibDirFlag : String -> Bool
+fn isAllowedSwiftLibDirFlag tok =
+  if not (@str.startsWith tok "-L") || @str.len tok <= 2 then false
+  else
+    let dir = @str.sliceClamped tok 2 (@str.len tok)
+    if not (isSafeSwiftDirBytes dir 0 (@str.len dir)) || hasUnitNul dir 0 then false
+    else if hasUnsafePathSegment (@str.split dir "/") 0 then false
+    else if dir == "/usr/lib/swift" then true
+    else
+      let okPrefix =
+        @str.startsWith dir "/nix/store/"
+          || @str.startsWith dir "/Library/Developer/"
+          || @str.startsWith dir "/Applications/Xcode"
+      let okSuffix =
+        @str.endsWith dir "/lib/swift/macosx"
+          || @str.endsWith dir "/lib/swift/linux"
+          || @str.endsWith dir "/usr/lib/swift"
+      okPrefix && okSuffix
+
+pub fn validateLinkerArgs : Array String -> Int -> Unit ! [IoError]
+pub fn validateLinkerArgs xs i =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let a = @array.at xs i
+    if a == "-lpthread" then
+      validateLinkerArgs xs (i + 1)
+    else if a == "-Wl,-rpath,/usr/lib/swift" then
+      validateLinkerArgs xs (i + 1)
+    else if isAllowedSwiftLibDirFlag a then
+      validateLinkerArgs xs (i + 1)
+    else if @str.startsWith a "-Wl," then
+      let parts = @str.split (@str.sliceClamped a 4 (@str.len a)) ","
+      let _ = validateUnwrappedLinkerTokens parts 0
+      validateLinkerArgs xs (i + 1)
+    else if a == "-z" && i + 1 < @array.len xs then
+      let v = @array.at xs (i + 1)
+      if v == "noexecstack" || v == "relro" || v == "now" then validateLinkerArgs xs (i + 2)
+      else raise (IoError { message = "rejected disallowed -z linker option: " ++ v })
+    else if (a == "-framework" || a == "-weak_framework" || a == "-u") && i + 1 < @array.len xs then
+      let v = @array.at xs (i + 1)
+      if allSafeLibIdentBytes v 0 (@str.len v) && not (@str.startsWith v "-") then validateLinkerArgs xs (i + 2)
+      else raise (IoError { message = "rejected unsafe argument to " ++ a ++ ": " ++ v })
+    else if isAllowedSingleLinkFlag a || (@str.startsWith a "-l" && allSafeLibIdentBytes a 2 (@str.len a)) || isAllowedLinkArtifactPath a then
+      validateLinkerArgs xs (i + 1)
+    else
+      raise (IoError { message = "rejected disallowed linker flag: " ++ a })
+
+fn appendValidatedUnwrappedTokens : Array String -> Int -> MutableArray String -> Unit with { Mut }
+fn appendValidatedUnwrappedTokens toks i out =
+  if i < 0 || i >= @array.len toks then ()
+  else
+    let t = @array.at toks i
+    if @str.len t == 0 || hasUnitNul t 0 then
+      appendValidatedUnwrappedTokens toks (i + 1) out
+    else if isAllowedSingleLinkFlag t || (@str.startsWith t "-l" && allSafeLibIdentBytes t 2 (@str.len t)) || isAllowedLinkArtifactPath t then
+      let _ = @mutableArray.push out t
+      appendValidatedUnwrappedTokens toks (i + 1) out
+    else if t == "-z" && i + 1 < @array.len toks then
+      let v = @array.at toks (i + 1)
+      let _ =
+        if v == "noexecstack" || v == "relro" || v == "now" then
+          let _ = @mutableArray.push out t
+          @mutableArray.push out v
+        else ()
+      appendValidatedUnwrappedTokens toks (i + 2) out
+    else if (t == "-framework" || t == "-weak_framework" || t == "-u") && i + 1 < @array.len toks then
+      let v = @array.at toks (i + 1)
+      let _ =
+        if allSafeLibIdentBytes v 0 (@str.len v) && not (@str.startsWith v "-") then
+          let _ = @mutableArray.push out t
+          @mutableArray.push out v
+        else ()
+      appendValidatedUnwrappedTokens toks (i + 2) out
+    else
+      appendValidatedUnwrappedTokens toks (i + 1) out
+
+pub fn appendUnwrappedWlFlags : Array String -> Int -> MutableArray String -> Unit with { Mut }
+pub fn appendUnwrappedWlFlags xs i out =
+  if i < 0 || i >= @array.len xs then ()
+  else
+    let a = @array.at xs i
+    if a == "-lpthread" then
+      appendUnwrappedWlFlags xs (i + 1) out
+    else if a == "-Wl,-rpath,/usr/lib/swift" then
+      let _ = @mutableArray.push out "-rpath"
+      let _ = @mutableArray.push out "/usr/lib/swift"
+      appendUnwrappedWlFlags xs (i + 1) out
+    else if isAllowedSwiftLibDirFlag a then
+      let _ = @mutableArray.push out a
+      appendUnwrappedWlFlags xs (i + 1) out
+    else if @str.startsWith a "-Wl," then
+      let parts = @str.split (@str.sliceClamped a 4 (@str.len a)) ","
+      let _ = appendValidatedUnwrappedTokens parts 0 out
+      appendUnwrappedWlFlags xs (i + 1) out
+    else if a == "-z" && i + 1 < @array.len xs then
+      let v = @array.at xs (i + 1)
+      let _ =
+        if v == "noexecstack" || v == "relro" || v == "now" then
+          let _ = @mutableArray.push out a
+          @mutableArray.push out v
+        else ()
+      appendUnwrappedWlFlags xs (i + 2) out
+    else if (a == "-framework" || a == "-weak_framework" || a == "-u") && i + 1 < @array.len xs then
+      let v = @array.at xs (i + 1)
+      let _ =
+        if allSafeLibIdentBytes v 0 (@str.len v) && not (@str.startsWith v "-") then
+          let _ = @mutableArray.push out a
+          @mutableArray.push out v
+        else ()
+      appendUnwrappedWlFlags xs (i + 2) out
+    else if isAllowedSingleLinkFlag a || (@str.startsWith a "-l" && allSafeLibIdentBytes a 2 (@str.len a)) || isAllowedLinkArtifactPath a then
+      let _ = @mutableArray.push out a
+      appendUnwrappedWlFlags xs (i + 1) out
+    else
+      appendUnwrappedWlFlags xs (i + 1) out
