@@ -31,8 +31,14 @@ public func tky_macos_run_appkit_main_loop<Caps: TkyDesktopEventSinkCapProxy>(
         : try TkyDesktopPanelSnapshot.fromJsonString(initialSnapshotJson)
 
     let sink = TkyClosureEventSink { ev in
-        Task {
-            try? caps.DesktopEventSink_onDesktopEvent(ev.kind, ev.identifier, ev.payload)
+        do {
+            try caps.DesktopEventSink_onDesktopEvent(ev.kind, ev.identifier, ev.payload)
+        } catch {
+            // Record sink failure to stderr without leaking event payload text.
+            let msg = "tky_macos_live_host: event sink delivery failed (kind=\(ev.kind))\n"
+            if let data = msg.data(using: .utf8) {
+                FileHandle.standardError.write(data)
+            }
         }
     }
 

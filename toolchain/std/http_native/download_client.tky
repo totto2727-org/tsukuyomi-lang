@@ -2,6 +2,72 @@
 -- Streams response bytes directly to disk (zero full-file heap buffering).
 
 foreign rust "tky_tls_download_bin" fn rtTlsDownloadBin : MutableBuffer -> MutableBuffer with { Ffi, Fs }
+foreign rust "tky_tls_progress_new" fn rtTlsProgressNew : Unit -> Int with { Ffi }
+foreign rust "tky_tls_progress_read_bin" fn rtTlsProgressReadBin : Int -> MutableBuffer with { Ffi }
+foreign rust "tky_tls_progress_free" fn rtTlsProgressFree : Int -> Int with { Ffi }
+
+pub(all) record DownloadProgressHandle {
+  progressHandle : Int
+}
+
+pub(all) record DownloadProgressSnapshot {
+  downloadedBytes : Int,
+  totalBytes : Option Int,
+  resumedFromBytes : Int,
+  done : Bool
+}
+
+pub fn noDownloadProgress : Unit -> DownloadProgressHandle
+pub fn noDownloadProgress () =
+  DownloadProgressHandle { progressHandle = 0 }
+
+pub fn downloadProgressNew : Unit -> DownloadProgressHandle with { Ffi }
+pub fn downloadProgressNew () =
+  DownloadProgressHandle { progressHandle = rtTlsProgressNew () }
+
+pub fn downloadProgressFree : DownloadProgressHandle -> Unit with { Ffi }
+pub fn downloadProgressFree prog =
+  if prog.progressHandle <= 0 then ()
+  else
+    let _ = rtTlsProgressFree prog.progressHandle
+    ()
+
+fn decodeDownloadProgressBin : MutableBuffer -> DownloadProgressSnapshot with { Mut }
+fn decodeDownloadProgressBin b =
+  let total = @mutableBuffer.len b
+  if total < 27 || @mutableBuffer.at b 0 == 0 then
+    DownloadProgressSnapshot {
+      downloadedBytes = 0,
+      totalBytes = None,
+      resumedFromBytes = 0,
+      done = false
+    }
+  else
+    let done = @mutableBuffer.at b 1 != 0
+    let hasTotal = @mutableBuffer.at b 2 != 0
+    let downloaded = binReadU64 b 3
+    let totalOpt = if hasTotal then Some (binReadU64 b 11) else None
+    let resumedFrom = binReadU64 b 19
+    DownloadProgressSnapshot {
+      downloadedBytes = downloaded,
+      totalBytes = totalOpt,
+      resumedFromBytes = resumedFrom,
+      done = done
+    }
+
+pub fn downloadProgressRead : DownloadProgressHandle -> DownloadProgressSnapshot with { Ffi }
+pub fn downloadProgressRead prog =
+  if prog.progressHandle <= 0 then
+    DownloadProgressSnapshot {
+      downloadedBytes = 0,
+      totalBytes = None,
+      resumedFromBytes = 0,
+      done = false
+    }
+  else
+    @mut.withLocalMut (\() ->
+      let raw = rtTlsProgressReadBin prog.progressHandle
+      decodeDownloadProgressBin raw)
 
 pub(all) type DownloadOutcome =
   | Downloaded
@@ -95,11 +161,12 @@ pub fn validateDownloadConfig cfg =
   else
     validateCrlPemsLoop cfg.crlPems 0 (@array.len cfg.crlPems)
 
-fn encodeDownloadBin : DownloadConfig -> CancelToken -> String -> String -> Bool -> MutableBuffer with { Mut }
-fn encodeDownloadBin cfg token url destPath resume =
-  let b = @mutableBuffer.withCapacity (160 + @str.len url + @str.len destPath)
+fn encodeDownloadBinWithProgress : DownloadConfig -> CancelToken -> DownloadProgressHandle -> String -> String -> Bool -> MutableBuffer with { Mut }
+fn encodeDownloadBinWithProgress cfg token progress url destPath resume =
+  let b = @mutableBuffer.withCapacity (168 + @str.len url + @str.len destPath)
   let _ = @mutableBuffer.pushByte b 1
   let hasCrls = @array.len cfg.crlPems > 0
+  let hasProgress = progress.progressHandle > 0
   let flags =
     (if cfg.allowHttp2 then 1 else 0)
       + (if cfg.ignoreEnvProxy then 2 else 0)
@@ -108,6 +175,7 @@ fn encodeDownloadBin cfg token url destPath resume =
       + (if cfg.httpsOnly then 16 else 0)
       + (if resume then 32 else 0)
       + (if cfg.acceptEncodingIdentity then 64 else 0)
+      + (if hasProgress then 128 else 0)
   let _ = @mutableBuffer.pushByte b flags
   let _ = @mutableBuffer.pushByte b (redirectPolicyCode cfg.redirectPolicy)
   let connectMs = if cfg.connectTimeoutMs > cfg.idleTimeoutMs then cfg.idleTimeoutMs else cfg.connectTimeoutMs
@@ -133,7 +201,12 @@ fn encodeDownloadBin cfg token url destPath resume =
       let _ = binPutU16 b count
       binWriteCrlPemsLoop b cfg.crlPems 0 count
     else ()
+  let _ = if hasProgress then binPutU64 b progress.progressHandle else ()
   b
+
+fn encodeDownloadBin : DownloadConfig -> CancelToken -> String -> String -> Bool -> MutableBuffer with { Mut }
+fn encodeDownloadBin cfg token url destPath resume =
+  encodeDownloadBinWithProgress cfg token (noDownloadProgress ()) url destPath resume
 
 fn decodeDownloadOutcome : Int -> DownloadOutcome ! [@platform.HttpError]
 fn decodeDownloadOutcome code =
@@ -194,8 +267,8 @@ fn decodeDownloadBin b =
           headers = hdrs
         }
 
-fn executeDownload : DownloadConfig -> CancelToken -> String -> String -> Bool -> DownloadResult ! [@platform.HttpError] with { Ffi, Fs }
-fn executeDownload cfg token url destPath resume =
+fn executeDownload : DownloadConfig -> CancelToken -> DownloadProgressHandle -> String -> String -> Bool -> DownloadResult ! [@platform.HttpError] with { Ffi, Fs }
+fn executeDownload cfg token progress url destPath resume =
   match validateDownloadConfig cfg with
     | Err err -> raise err
     | Ok () ->
@@ -214,21 +287,29 @@ fn executeDownload cfg token url destPath resume =
         })
       else
         @mut.withLocalMut (\() ->
-          let payload = encodeDownloadBin cfg token url destPath resume
+          let payload = encodeDownloadBinWithProgress cfg token progress url destPath resume
           let rawResp = rtTlsDownloadBin payload
           decodeDownloadBin rawResp)
 
+pub fn downloadToFileWithProgress : DownloadConfig -> CancelToken -> DownloadProgressHandle -> String -> String -> DownloadResult ! [@platform.HttpError] with { Ffi, Fs }
+pub fn downloadToFileWithProgress cfg token progress url destPath =
+  executeDownload cfg token progress url destPath false
+
 pub fn downloadToFileWithCancel : DownloadConfig -> CancelToken -> String -> String -> DownloadResult ! [@platform.HttpError] with { Ffi, Fs }
 pub fn downloadToFileWithCancel cfg token url destPath =
-  executeDownload cfg token url destPath false
+  downloadToFileWithProgress cfg token (noDownloadProgress ()) url destPath
 
 pub fn downloadToFile : DownloadConfig -> String -> String -> DownloadResult ! [@platform.HttpError] with { Ffi, Fs }
 pub fn downloadToFile cfg url destPath =
   downloadToFileWithCancel cfg (noCancelToken ()) url destPath
 
+pub fn downloadResumeWithProgress : DownloadConfig -> CancelToken -> DownloadProgressHandle -> String -> String -> DownloadResult ! [@platform.HttpError] with { Ffi, Fs }
+pub fn downloadResumeWithProgress cfg token progress url destPath =
+  executeDownload cfg token progress url destPath true
+
 pub fn downloadResumeWithCancel : DownloadConfig -> CancelToken -> String -> String -> DownloadResult ! [@platform.HttpError] with { Ffi, Fs }
 pub fn downloadResumeWithCancel cfg token url destPath =
-  executeDownload cfg token url destPath true
+  downloadResumeWithProgress cfg token (noDownloadProgress ()) url destPath
 
 pub fn downloadResume : DownloadConfig -> String -> String -> DownloadResult ! [@platform.HttpError] with { Ffi, Fs }
 pub fn downloadResume cfg url destPath =

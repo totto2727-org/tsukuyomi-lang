@@ -2038,6 +2038,7 @@ fn base_download_req(
         resume: false,
         accept_encoding_identity: true,
         cancel_handle: 0,
+        progress_handle: 0,
         allow_http2: false,
         ca_cert_pem: ca_pem,
         ssl_cert_file: None,
@@ -2653,7 +2654,9 @@ fn c_abi_stream_download_and_cancel_roundtrip() {
     assert_eq!(&chunk_bytes[6..], b"hello");
     assert_eq!(crate::tky_tls_stream_close(handle), 0);
 
-    let mut dl_frame = vec![BIN_WIRE_VERSION, 2 | 64, 2];
+    let prog = crate::tky_tls_progress_new();
+    assert!(prog > 0);
+    let mut dl_frame = vec![BIN_WIRE_VERSION, 2 | 64 | 128, 2];
     dl_frame.extend_from_slice(&5000u64.to_le_bytes());
     dl_frame.extend_from_slice(&5000u64.to_le_bytes());
     dl_frame.extend_from_slice(&3u32.to_le_bytes());
@@ -2665,6 +2668,7 @@ fn c_abi_stream_download_and_cancel_roundtrip() {
         bin_put_bytes_u32(&mut dl_frame, b"");
     }
     bin_write_headers(&mut dl_frame, &[]);
+    dl_frame.extend_from_slice(&(prog as u64).to_le_bytes());
     assert_eq!(
         unsafe {
             crate::tky_tls_download_bin(dl_frame.as_ptr(), dl_frame.len(), &mut out_ptr, &mut out_len)
@@ -2676,12 +2680,115 @@ fn c_abi_stream_download_and_cancel_roundtrip() {
     assert_eq!(dl_bytes[1], crate::download::DownloadOutcome::Downloaded as u8);
     assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
 
+    assert_eq!(
+        unsafe { crate::tky_tls_progress_read_bin(prog, &mut out_ptr, &mut out_len) },
+        STATUS_OK
+    );
+    let prog_bytes = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+    assert_eq!(prog_bytes.len(), 27);
+    assert_eq!(prog_bytes[0], 1);
+    assert_eq!(prog_bytes[1], 1); // done
+    assert_eq!(prog_bytes[2], 1); // has_total
+    assert_eq!(u64::from_le_bytes(prog_bytes[3..11].try_into().unwrap()), 5);
+    assert_eq!(u64::from_le_bytes(prog_bytes[11..19].try_into().unwrap()), 5);
+    assert_eq!(u64::from_le_bytes(prog_bytes[19..27].try_into().unwrap()), 0);
+    assert_eq!(crate::tky_tls_progress_free(prog), 0);
+
     let c = crate::tky_tls_cancel_new();
     assert!(c > 0);
+    assert_eq!(crate::tky_tls_cancel_is_cancelled(c), 0);
     assert_eq!(crate::tky_tls_cancel_trigger(c), 0);
+    assert_eq!(crate::tky_tls_cancel_is_cancelled(c), 1);
     assert_eq!(crate::tky_tls_cancel_free(c), 0);
+    assert_eq!(crate::tky_tls_cancel_is_cancelled(c), 0);
 
     stop_srv.store(true, Ordering::Release);
     server.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancel_trigger_before_subscribe_and_between_stream_chunks_never_hangs() {
+    // (a) Triggering CancelToken with 0 subscribers must still wake any later subscriber immediately.
+    let c = crate::client::cancel_new();
+    assert!(c > 0);
+    crate::client::cancel_trigger(c);
+    let tok = crate::client::cancel_lookup(c).unwrap();
+    assert!(tok.as_ref().is_some_and(|t| t.is_cancelled()));
+    shared_runtime().unwrap().block_on(async move {
+        let mut rx = tok.as_ref().unwrap().subscribe();
+        assert!(*rx.borrow());
+        let res = tokio::time::timeout(
+            Duration::from_millis(200),
+            crate::client::wait_cancel(&tok),
+        )
+        .await;
+        assert!(res.is_ok(), "wait_cancel hung after trigger-before-subscribe");
+        let _ = rx.wait_for(|v| *v).await;
+    });
+    crate::client::cancel_free(c);
+
+    // (b) Triggering CancelToken between stream chunks (when 0 subscribers are active)
+    // must abort the next read immediately without hanging until idle_timeout.
+    let release_server = Arc::new(AtomicBool::new(false));
+    let release_flag = Arc::clone(&release_server);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut req_buf = [0u8; 4096];
+        let _ = sock.read(&mut req_buf);
+        let _ = write!(
+            sock,
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n5\r\nfirst\r\n"
+        );
+        let _ = sock.flush();
+        while !release_flag.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let c2 = crate::client::cancel_new();
+    let open = crate::stream::open_http_stream_raw(crate::stream::StreamOpenRequest {
+        method: "GET".to_owned(),
+        url: format!("http://{addr}/sse"),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+        connect_timeout_ms: 5000,
+        idle_timeout_ms: 10_000,
+        redirect_policy: crate::client::RedirectPolicy::None,
+        max_redirects: 0,
+        https_only: false,
+        cancel_handle: c2,
+        allow_http2: false,
+        ca_cert_pem: None,
+        ssl_cert_file: None,
+        ssl_cert_dir: None,
+        http_proxy: None,
+        https_proxy: None,
+        no_proxy: None,
+        ignore_env_proxy: true,
+        pool_key: Some("between-chunks-cancel".to_owned()),
+        h2_config: None,
+        crl_pems: Vec::new(),
+        crl_only_end_entity: false,
+    })
+    .unwrap();
+    let chunk1 = crate::stream::read_http_stream_chunk_raw(open.handle, 64).unwrap();
+    assert!(!chunk1.eof);
+    assert_eq!(chunk1.data, b"first");
+
+    // Now 0 subscribers exist on `c2`; trigger cancel before calling read_chunk again.
+    crate::client::cancel_trigger(c2);
+    let started = std::time::Instant::now();
+    let err2 = crate::stream::read_http_stream_chunk_raw(open.handle, 64).unwrap_err();
+    assert_eq!(err2.kind(), ErrorKind::Aborted);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "second chunk read hung after between-chunk cancel"
+    );
+    crate::stream::close_http_stream(open.handle);
+    crate::client::cancel_free(c2);
+    release_server.store(true, Ordering::Release);
+    server.join().unwrap();
 }

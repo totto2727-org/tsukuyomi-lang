@@ -112,7 +112,7 @@ impl CancelToken {
 
     pub(crate) fn trigger(&self) {
         self.cancelled.store(true, Ordering::Release);
-        let _ = self.tx.send(true);
+        self.tx.send_replace(true);
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
@@ -148,6 +148,20 @@ pub fn cancel_trigger(id: i64) -> i64 {
         token.trigger();
     }
     0
+}
+
+pub fn cancel_is_cancelled(id: i64) -> i64 {
+    if id <= 0 {
+        return 0;
+    }
+    if let Ok(reg) = cancel_registry().read()
+        && let Some(token) = reg.get(&id)
+        && token.is_cancelled()
+    {
+        1
+    } else {
+        0
+    }
 }
 
 pub fn cancel_free(id: i64) -> i64 {
@@ -770,6 +784,9 @@ pub(crate) struct RedirectSendParams {
 pub(crate) async fn wait_cancel(cancel: &Option<Arc<CancelToken>>) {
     match cancel {
         Some(token) => {
+            if token.is_cancelled() {
+                return;
+            }
             let mut rx = token.subscribe();
             let _ = rx.wait_for(|v| *v).await;
         }
