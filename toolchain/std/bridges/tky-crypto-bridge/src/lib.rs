@@ -882,6 +882,7 @@ pub unsafe extern "C" fn tky_crypto_bytes(
 mod e2e;
 
 const FILE_DIGEST_CHUNK_BYTES: usize = 65_536;
+const FILE_DIGEST_STEP_BYTES: usize = 1_048_576;
 const MAX_FILE_PATH_BYTES: usize = 1_048_576;
 const STATUS_OK: i32 = 0;
 const STATUS_ERR: i32 = -1;
@@ -1104,6 +1105,294 @@ pub unsafe extern "C" fn tky_crypto_sha256_file_bin(
         }
     });
     STATUS_OK
+}
+
+struct Sha256FileHasher {
+    file: std::fs::File,
+    ctx: lc::SHA256_CTX,
+    path: String,
+    buf: Vec<u8>,
+}
+
+// SAFETY: `lc::SHA256_CTX` is a plain C value struct containing only integer/byte arrays
+// and no thread-affine pointers; access is serialized by the surrounding `Mutex`.
+unsafe impl Send for Sha256FileHasher {}
+
+static NEXT_FILE_DIGEST_HANDLE: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(1);
+static FILE_DIGEST_HANDLES: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::HashMap<i64, std::sync::Arc<std::sync::Mutex<Sha256FileHasher>>>>,
+> = std::sync::OnceLock::new();
+
+fn file_digest_handles() -> &'static std::sync::RwLock<
+    std::collections::HashMap<i64, std::sync::Arc<std::sync::Mutex<Sha256FileHasher>>>,
+> {
+    FILE_DIGEST_HANDLES.get_or_init(std::sync::RwLock::default)
+}
+
+fn open_regular_file_for_digest(path_bytes: &[u8]) -> Result<(std::fs::File, String), FileDigestError> {
+    if path_bytes.is_empty() {
+        return Err(FileDigestError::new(
+            FileDigestErrorKind::InvalidPath,
+            "file path must not be empty",
+        ));
+    }
+    if path_bytes.contains(&0) {
+        return Err(FileDigestError::new(
+            FileDigestErrorKind::InvalidPath,
+            "file path must not contain NUL bytes",
+        ));
+    }
+    let path = std::str::from_utf8(path_bytes).map_err(|e| {
+        FileDigestError::new(
+            FileDigestErrorKind::InvalidPath,
+            format!("file path is not valid UTF-8: {e}"),
+        )
+    })?;
+    let file = std::fs::File::open(path).map_err(|e| map_io_error(path, &e))?;
+    let meta = file.metadata().map_err(|e| map_io_error(path, &e))?;
+    if meta.is_dir() {
+        return Err(FileDigestError::new(
+            FileDigestErrorKind::IsDirectory,
+            format!("cannot compute SHA-256 of directory '{path}'"),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(FileDigestError::new(
+            FileDigestErrorKind::IoError,
+            format!("cannot compute SHA-256 of non-regular file '{path}'"),
+        ));
+    }
+    Ok((file, path.to_owned()))
+}
+
+pub fn sha256_file_open_bytes(path_bytes: &[u8]) -> Result<i64, FileDigestError> {
+    let (file, path) = open_regular_file_for_digest(path_bytes)?;
+    let mut ctx = std::mem::MaybeUninit::<lc::SHA256_CTX>::zeroed();
+    // SAFETY: `ctx` is initialized by `SHA256_Init` before any Update/Final call.
+    if unsafe { lc::SHA256_Init(ctx.as_mut_ptr()) } != 1 {
+        return Err(FileDigestError::new(
+            FileDigestErrorKind::IoError,
+            "SHA256_Init failed",
+        ));
+    }
+    // SAFETY: `SHA256_Init` succeeded above.
+    let ctx = unsafe { ctx.assume_init() };
+    let hasher = std::sync::Arc::new(std::sync::Mutex::new(Sha256FileHasher {
+        file,
+        ctx,
+        path,
+        buf: vec![0u8; FILE_DIGEST_CHUNK_BYTES],
+    }));
+    let handle = NEXT_FILE_DIGEST_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut guard = file_digest_handles().write().map_err(|_| {
+        FileDigestError::new(
+            FileDigestErrorKind::IoError,
+            "file digest registry lock poisoned",
+        )
+    })?;
+    guard.insert(handle, hasher);
+    Ok(handle)
+}
+
+pub fn sha256_file_close_handle(handle: i64) -> i64 {
+    if handle <= 0 {
+        return 0;
+    }
+    if let Ok(mut guard) = file_digest_handles().write() {
+        guard.remove(&handle);
+    }
+    0
+}
+
+pub fn sha256_file_step_handle(handle: i64) -> Result<Option<[u8; 32]>, FileDigestError> {
+    use std::io::Read;
+    if handle <= 0 {
+        return Err(FileDigestError::new(
+            FileDigestErrorKind::InvalidPath,
+            "invalid file digest handle",
+        ));
+    }
+    let entry = {
+        let guard = file_digest_handles().read().map_err(|_| {
+            FileDigestError::new(
+                FileDigestErrorKind::IoError,
+                "file digest registry lock poisoned",
+            )
+        })?;
+        guard.get(&handle).cloned()
+    }
+    .ok_or_else(|| {
+        FileDigestError::new(
+            FileDigestErrorKind::InvalidPath,
+            format!("unknown or closed file digest handle {handle}"),
+        )
+    })?;
+
+    let step_res: Result<Option<[u8; 32]>, FileDigestError> = (|| {
+        let mut st = entry.lock().map_err(|_| {
+            FileDigestError::new(
+                FileDigestErrorKind::IoError,
+                "file digest handle lock poisoned",
+            )
+        })?;
+        let mut processed = 0usize;
+        let mut reached_eof = false;
+        while processed < FILE_DIGEST_STEP_BYTES {
+            let remaining = FILE_DIGEST_STEP_BYTES - processed;
+            let to_read = remaining.min(st.buf.len());
+            let read_res = {
+                let Sha256FileHasher { file, buf, .. } = &mut *st;
+                file.read(&mut buf[..to_read])
+            };
+            match read_res {
+                Ok(0) => {
+                    reached_eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    // SAFETY: `st.ctx` was initialized by `SHA256_Init` and `st.buf[..n]` is valid.
+                    if unsafe { lc::SHA256_Update(&mut st.ctx, st.buf.as_ptr().cast(), n) } != 1 {
+                        return Err(FileDigestError::new(
+                            FileDigestErrorKind::IoError,
+                            "SHA256_Update failed",
+                        ));
+                    }
+                    processed += n;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(map_io_error(&st.path, &e)),
+            }
+        }
+        if reached_eof {
+            let mut out = [0u8; 32];
+            // SAFETY: `st.ctx` was initialized by `SHA256_Init` and `out` is 32 bytes.
+            if unsafe { lc::SHA256_Final(out.as_mut_ptr(), &mut st.ctx) } != 1 {
+                return Err(FileDigestError::new(
+                    FileDigestErrorKind::IoError,
+                    "SHA256_Final failed",
+                ));
+            }
+            Ok(Some(out))
+        } else {
+            Ok(None)
+        }
+    })();
+
+    if matches!(step_res, Ok(Some(_)) | Err(_)) {
+        sha256_file_close_handle(handle);
+    }
+    step_res
+}
+
+/// Binary wire ABI:
+/// - ok (9 bytes): `[1u8, <u64 handle LE>]`
+/// - err: `[0u8, <FileDigestErrorKind as u8>, <UTF-8 message bytes>]`
+///
+/// # Safety
+/// `path_ptr` must be readable for `path_len` bytes when `path_len > 0`.
+/// `out_ptr` and `out_len` must be valid writable pointers.
+#[cfg(feature = "c-abi")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_crypto_sha256_file_open_bin(
+    path_ptr: *const u8,
+    path_len: usize,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
+    if out_ptr.is_null() || out_len.is_null() {
+        return STATUS_ERR;
+    }
+    let result = if path_len > MAX_FILE_PATH_BYTES {
+        Err(FileDigestError::new(
+            FileDigestErrorKind::InvalidPath,
+            "file path exceeds maximum length",
+        ))
+    } else if path_len > 0 && path_ptr.is_null() {
+        Err(FileDigestError::new(
+            FileDigestErrorKind::InvalidPath,
+            "file path pointer is null",
+        ))
+    } else {
+        let bytes = if path_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller guarantees `path_ptr` is readable for `path_len` bytes.
+            unsafe { std::slice::from_raw_parts(path_ptr, path_len) }
+        };
+        sha256_file_open_bytes(bytes)
+    };
+    LAST_FILE_DIGEST_BIN.with_borrow_mut(|buf| {
+        buf.clear();
+        match result {
+            Ok(handle) => {
+                buf.push(1);
+                buf.extend_from_slice(&(handle as u64).to_le_bytes());
+            }
+            Err(err) => {
+                buf.push(0);
+                buf.push(err.kind() as u8);
+                buf.extend_from_slice(err.message().as_bytes());
+            }
+        }
+        // SAFETY: checked non-null output pointers above.
+        unsafe {
+            out_ptr.write(buf.as_ptr());
+            out_len.write(buf.len());
+        }
+    });
+    STATUS_OK
+}
+
+/// Binary wire ABI:
+/// - ok more (2 bytes): `[1u8, 0u8]`
+/// - ok done (34 bytes): `[1u8, 1u8, <32 SHA-256 bytes>]`
+/// - err: `[0u8, <FileDigestErrorKind as u8>, <UTF-8 message bytes>]`
+///
+/// # Safety
+/// `out_ptr` and `out_len` must be valid writable pointers.
+#[cfg(feature = "c-abi")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_crypto_sha256_file_step_bin(
+    handle: i64,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
+    if out_ptr.is_null() || out_len.is_null() {
+        return STATUS_ERR;
+    }
+    let result = sha256_file_step_handle(handle);
+    LAST_FILE_DIGEST_BIN.with_borrow_mut(|buf| {
+        buf.clear();
+        match result {
+            Ok(None) => {
+                buf.push(1);
+                buf.push(0);
+            }
+            Ok(Some(hash)) => {
+                buf.push(1);
+                buf.push(1);
+                buf.extend_from_slice(&hash);
+            }
+            Err(err) => {
+                buf.push(0);
+                buf.push(err.kind() as u8);
+                buf.extend_from_slice(err.message().as_bytes());
+            }
+        }
+        // SAFETY: checked non-null output pointers above.
+        unsafe {
+            out_ptr.write(buf.as_ptr());
+            out_len.write(buf.len());
+        }
+    });
+    STATUS_OK
+}
+
+#[cfg(feature = "c-abi")]
+#[unsafe(no_mangle)]
+pub extern "C" fn tky_crypto_sha256_file_close(handle: i64) -> i64 {
+    sha256_file_close_handle(handle)
 }
 
 #[cfg(test)]
@@ -1467,5 +1756,85 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn incremental_sha256_file_matches_one_shot_and_supports_early_close() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path: PathBuf = std::env::temp_dir().join(format!("tky-crypto-step-{nanos}.bin"));
+        // 2.5 MiB payload ensures at least 3 incremental 1 MiB steps before EOF.
+        let mut payload = vec![0u8; 2 * 1024 * 1024 + 524_288];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xff) as u8;
+        }
+        fs::write(&path, &payload).unwrap();
+        let path_bytes = path.to_str().unwrap().as_bytes();
+        let expected = sha256_file_bytes(path_bytes).unwrap();
+
+        let h = sha256_file_open_bytes(path_bytes).unwrap();
+        let mut steps = 0usize;
+        let final_hash = loop {
+            steps += 1;
+            if let Some(digest) = sha256_file_step_handle(h).unwrap() {
+                break digest;
+            }
+        };
+        assert!(steps >= 3, "expected >= 3 steps, got {steps}");
+        assert_eq!(to_hex(&final_hash), to_hex(&expected));
+        // Handle auto-closed at EOF; idempotent close succeeds, stepping again fails.
+        assert_eq!(sha256_file_close_handle(h), 0);
+        assert!(sha256_file_step_handle(h).is_err());
+
+        // Early close mid-file releases handle cleanly.
+        let h2 = sha256_file_open_bytes(path_bytes).unwrap();
+        assert!(sha256_file_step_handle(h2).unwrap().is_none());
+        assert_eq!(sha256_file_close_handle(h2), 0);
+        assert_eq!(sha256_file_close_handle(h2), 0);
+        assert!(sha256_file_step_handle(h2).is_err());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn incremental_sha256_file_error_auto_closes_handle() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path: PathBuf = std::env::temp_dir().join(format!("tky-crypto-step-err-{nanos}.bin"));
+        let write_only = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let mut ctx = std::mem::MaybeUninit::<lc::SHA256_CTX>::zeroed();
+        assert_eq!(unsafe { lc::SHA256_Init(ctx.as_mut_ptr()) }, 1);
+        let ctx = unsafe { ctx.assume_init() };
+        let handle = NEXT_FILE_DIGEST_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let hasher = std::sync::Arc::new(std::sync::Mutex::new(Sha256FileHasher {
+            file: write_only,
+            ctx,
+            path: path.to_string_lossy().into_owned(),
+            buf: vec![0u8; FILE_DIGEST_CHUNK_BYTES],
+        }));
+        file_digest_handles()
+            .write()
+            .unwrap()
+            .insert(handle, hasher);
+
+        let err = sha256_file_step_handle(handle).expect_err("write-only file must fail read");
+        assert_eq!(err.kind, FileDigestErrorKind::IoError);
+        assert!(
+            !file_digest_handles().read().unwrap().contains_key(&handle),
+            "handle must be removed from FILE_DIGEST_HANDLES on read error"
+        );
+        let err2 = sha256_file_step_handle(handle).expect_err("auto-closed handle must fail");
+        assert_eq!(err2.kind, FileDigestErrorKind::InvalidPath);
+
+        let _ = fs::remove_file(&path);
     }
 }

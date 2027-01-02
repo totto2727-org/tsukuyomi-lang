@@ -166,6 +166,49 @@ struct HostReplay {
             .buttonClicked(id: "quit"),
         ])
 
+        // Extended snapshot: subtitle, progress bar, dedicated statusAction separate from footer actions
+        let extSnapJson = """
+        {"title":"GlossShift","subtitle":"Model: plamo-3-translate-0.8b","toggleId":"plain_mode","toggleLabel":"Plain text","toggleOn":false,"statusText":"Downloading model…","isError":false,"progress":{"permille":420,"detail":"210 MB / 500 MB (42%)"},"statusAction":{"id":"cancel","title":"Cancel","isEnabled":true,"isPrimary":false},"leftPane":{"id":"source","title":"Source","content":"Hello","mode":"plain","copyButtonId":"copy_source","copyButtonTitle":"Copy"},"rightPane":{"id":"translation","title":"Translation","content":"","mode":"markdown","copyButtonId":"copy_translation","copyButtonTitle":"Copy"},"actions":[{"id":"hide","title":"Hide","isEnabled":true,"isPrimary":false},{"id":"quit","title":"Quit","isEnabled":true,"isPrimary":false}]}
+        """
+        let extSnap = try TkyDesktopPanelSnapshot.fromJsonString(extSnapJson)
+        panelEvents.removeAll()
+        panel.applySnapshot(extSnap)
+        precondition(!panel.subtitleLabel.isHidden && panel.subtitleLabel.stringValue == "Model: plamo-3-translate-0.8b")
+        precondition(!panel.progressIndicator.isHidden && !panel.progressIndicator.isIndeterminate && panel.progressIndicator.doubleValue == 420.0)
+        precondition(!panel.progressDetailLabel.isHidden && panel.progressDetailLabel.stringValue == "210 MB / 500 MB (42%)")
+        precondition(!panel.statusActionButton.isHidden && panel.statusActionButton.isEnabled && panel.actionButtons["cancel"] == nil)
+        let hideBtnBefore = panel.actionButtons["hide"]
+        precondition(panel.simulateButtonClick(id: "cancel"))
+        precondition(panelEvents == [.buttonClicked(id: "cancel")])
+        // Verify Auto Layout at standard (560x360) and compact (320x180) sizes,
+        // and confirm statusAction sits in statusRow distinctly above footer actions.
+        for size in [NSSize(width: 560, height: 360), NSSize(width: 320, height: 180)] {
+            panel.frame = NSRect(origin: .zero, size: size)
+            panel.layoutSubtreeIfNeeded()
+            let cancelFrame = panel.statusActionButton.convert(panel.statusActionButton.bounds, to: panel)
+            let hideFrame = hideBtnBefore!.convert(hideBtnBefore!.bounds, to: panel)
+            precondition(cancelFrame.width > 0 && cancelFrame.height > 0)
+            precondition(hideFrame.width > 0 && hideFrame.height > 0)
+            precondition(!cancelFrame.intersects(hideFrame))
+            precondition(cancelFrame.minY > hideFrame.maxY)
+            let progFrame = panel.progressIndicator.convert(panel.progressIndicator.bounds, to: panel)
+            precondition(progFrame.width > 0)
+        }
+        // Re-applying with same action IDs reuses footer buttons in-place and disables statusAction cleanly
+        let cancellingSnap = TkyDesktopPanelSnapshot(
+            title: "GlossShift",
+            subtitle: "Model: plamo-3-translate-0.8b",
+            statusText: "Cancelling…",
+            progress: TkyPanelProgress(permille: nil, detail: ""),
+            statusAction: TkyActionButtonSpec(id: "cancel", title: "Cancelling…", isEnabled: false),
+            leftPane: extSnap.leftPane,
+            rightPane: extSnap.rightPane,
+            actions: extSnap.actions
+        )
+        panel.applySnapshot(cancellingSnap)
+        precondition(panel.actionButtons["hide"] === hideBtnBefore)
+        precondition(!panel.statusActionButton.isEnabled && !panel.simulateButtonClick(id: "cancel"))
+
         final class Collector: TkyDesktopEventSink, @unchecked Sendable {
             let lock = NSLock()
             var items: [TkyDesktopEvent] = []
@@ -177,8 +220,19 @@ struct HostReplay {
         }
         let collector = Collector()
         let controller = TkyLiveAppKitController(useSystemCarbon: false, sink: collector)
-        controller.configureWindow(TkyDesktopWindowConfig(title: "Test", defaultVisible: false, hideOnClose: true))
+        controller.configureWindow(TkyDesktopWindowConfig(title: "Test", defaultVisible: false, hideOnClose: true, moveToActiveSpace: true))
         precondition(!controller.isWindowVisible)
+        precondition(controller.window is NSPanel)
+        if let win = controller.window {
+            precondition(win.collectionBehavior == [.moveToActiveSpace, .fullScreenAuxiliary])
+            precondition(!win.hidesOnDeactivate)
+        }
+        // Toggling moveToActiveSpace retires the old NSPanel and recreates an NSWindow.
+        controller.configureWindow(TkyDesktopWindowConfig(title: "Test", defaultVisible: false, hideOnClose: true, moveToActiveSpace: false))
+        precondition(!(controller.window is NSPanel))
+        if let win = controller.window {
+            precondition(win.collectionBehavior == [])
+        }
         let closeResult = controller.windowShouldClose(controller.window!)
         precondition(!closeResult && !controller.isWindowVisible)
         let t1 = controller.installTray(TkyStatusTrayConfig(tooltip: "T1", title: "T1"))

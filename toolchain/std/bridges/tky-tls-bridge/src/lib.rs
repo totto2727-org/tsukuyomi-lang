@@ -12,10 +12,12 @@ use std::ffi::{CStr, CString, c_char};
 use serde::Serialize;
 
 use crate::client::{
-    HttpSendRequest, RedirectPolicy, cancel_free, cancel_new, cancel_trigger, clear_client_pool,
-    execute_http_send_raw,
+    HttpSendRequest, RedirectPolicy, cancel_free, cancel_is_cancelled, cancel_new, cancel_trigger,
+    clear_client_pool, execute_http_send_raw,
 };
-use crate::download::{DownloadRequest, execute_download_raw};
+use crate::download::{
+    DownloadRequest, execute_download_raw, progress_free, progress_new, progress_read_raw,
+};
 use crate::security::{BridgeError, ErrorKind};
 use crate::server::{
     RawServerRespond, ServerStartRequest, close_loopback_server, poll_server_request_raw,
@@ -327,6 +329,7 @@ fn decode_download_bin(bytes: &[u8]) -> Result<DownloadRequest, BridgeError> {
     let https_only = (flags & 16) != 0;
     let resume = (flags & 32) != 0;
     let accept_encoding_identity = (flags & 64) != 0;
+    let has_progress = (flags & 128) != 0;
     let redirect_policy = RedirectPolicy::from_wire_u8(r.read_u8()?)?;
     let connect_timeout_ms = r.read_u64()?;
     let idle_timeout_ms = r.read_u64()?;
@@ -344,6 +347,11 @@ fn decode_download_bin(bytes: &[u8]) -> Result<DownloadRequest, BridgeError> {
     let pool_key = r.read_opt_str_u32()?;
     let headers = r.read_headers()?;
     let crl_pems = read_opt_crl_pems(&mut r, has_crls)?;
+    let progress_handle = if has_progress {
+        decode_cancel_handle(r.read_u64()?)?
+    } else {
+        0
+    };
     Ok(DownloadRequest {
         url,
         dest_path,
@@ -357,6 +365,7 @@ fn decode_download_bin(bytes: &[u8]) -> Result<DownloadRequest, BridgeError> {
         resume,
         accept_encoding_identity,
         cancel_handle,
+        progress_handle,
         allow_http2,
         ca_cert_pem,
         ssl_cert_file,
@@ -606,8 +615,57 @@ pub extern "C" fn tky_tls_cancel_trigger(cancel_handle: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tky_tls_cancel_is_cancelled(cancel_handle: i64) -> i64 {
+    cancel_is_cancelled(cancel_handle)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tky_tls_cancel_free(cancel_handle: i64) -> i64 {
     cancel_free(cancel_handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tky_tls_progress_new() -> i64 {
+    progress_new()
+}
+
+/// # Safety
+/// `out_ptr` and `out_len` must be valid writable pointers. Returned slice stays valid until the
+/// next `*_bin` call on this thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_tls_progress_read_bin(
+    progress_handle: i64,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
+    unsafe {
+        binary_call(
+            out_ptr,
+            out_len,
+            || progress_read_raw(progress_handle),
+            |buf, snap| {
+                buf.push(u8::from(snap.done));
+                match snap.total_bytes {
+                    Some(total) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&snap.downloaded_bytes.to_le_bytes());
+                        buf.extend_from_slice(&total.to_le_bytes());
+                    }
+                    None => {
+                        buf.push(0);
+                        buf.extend_from_slice(&snap.downloaded_bytes.to_le_bytes());
+                        buf.extend_from_slice(&0u64.to_le_bytes());
+                    }
+                }
+                buf.extend_from_slice(&snap.resumed_from_bytes.to_le_bytes());
+            },
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tky_tls_progress_free(progress_handle: i64) -> i64 {
+    progress_free(progress_handle)
 }
 
 /// # Safety

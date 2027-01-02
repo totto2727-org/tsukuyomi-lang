@@ -1335,7 +1335,7 @@ public final class TkyClosureEventSink: TkyDesktopEventSink, @unchecked Sendable
 }
 
 public final class TkyDesktopEventPump: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "dev.tsukuyomi.appkit.event-pump")
+    private let queue = DispatchQueue(label: "dev.tsukuyomi.appkit.event-pump", qos: .userInitiated)
     private let lock = NSLock()
     private var sink: (any TkyDesktopEventSink)?
     private var stopped = false
@@ -1357,10 +1357,10 @@ public final class TkyDesktopEventPump: @unchecked Sendable {
             lock.unlock()
             return
         }
-        lock.unlock()
         queue.async {
             currentSink.emit(event)
         }
+        lock.unlock()
     }
 
     public func stopAndDrain() {
@@ -1411,7 +1411,20 @@ public struct TkyDesktopWindowConfig: Equatable, Sendable, Codable {
     public let minHeight: Double
     public let defaultVisible: Bool
     public let hideOnClose: Bool
+    public let moveToActiveSpace: Bool
     public let bounds: TkyWindowBounds?
+
+    private enum CodingKeys: String, CodingKey {
+        case title
+        case width
+        case height
+        case minWidth
+        case minHeight
+        case defaultVisible
+        case hideOnClose
+        case moveToActiveSpace
+        case bounds
+    }
 
     public init(
         title: String = "Tsukuyomi",
@@ -1421,6 +1434,7 @@ public struct TkyDesktopWindowConfig: Equatable, Sendable, Codable {
         minHeight: Double = 300,
         defaultVisible: Bool = false,
         hideOnClose: Bool = true,
+        moveToActiveSpace: Bool = false,
         bounds: TkyWindowBounds? = nil
     ) {
         self.title = title
@@ -1430,7 +1444,21 @@ public struct TkyDesktopWindowConfig: Equatable, Sendable, Codable {
         self.minHeight = minHeight
         self.defaultVisible = defaultVisible
         self.hideOnClose = hideOnClose
+        self.moveToActiveSpace = moveToActiveSpace
         self.bounds = bounds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.width = try c.decode(Double.self, forKey: .width)
+        self.height = try c.decode(Double.self, forKey: .height)
+        self.minWidth = try c.decode(Double.self, forKey: .minWidth)
+        self.minHeight = try c.decode(Double.self, forKey: .minHeight)
+        self.defaultVisible = try c.decode(Bool.self, forKey: .defaultVisible)
+        self.hideOnClose = try c.decode(Bool.self, forKey: .hideOnClose)
+        self.moveToActiveSpace = try c.decodeIfPresent(Bool.self, forKey: .moveToActiveSpace) ?? false
+        self.bounds = try c.decodeIfPresent(TkyWindowBounds.self, forKey: .bounds)
     }
 }
 
@@ -1974,37 +2002,98 @@ public struct TkyPaneSnapshot: Equatable, Sendable, Codable {
     }
 }
 
+public struct TkyPanelProgress: Equatable, Sendable, Codable {
+    public let permille: Int?
+    public let detail: String
+
+    private enum CodingKeys: String, CodingKey {
+        case permille
+        case detail
+    }
+
+    public init(permille: Int? = nil, detail: String = "") {
+        self.permille = permille
+        self.detail = detail
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.permille = try c.decodeIfPresent(Int.self, forKey: .permille)
+        self.detail = try c.decodeIfPresent(String.self, forKey: .detail) ?? ""
+    }
+}
+
 public struct TkyDesktopPanelSnapshot: Equatable, Sendable, Codable {
     public let title: String
+    public let subtitle: String
     public let toggleId: String
     public let toggleLabel: String
     public let toggleOn: Bool
     public let statusText: String
     public let isError: Bool
+    public let progress: TkyPanelProgress?
+    public let statusAction: TkyActionButtonSpec?
     public let leftPane: TkyPaneSnapshot
     public let rightPane: TkyPaneSnapshot
     public let actions: [TkyActionButtonSpec]
 
+    private enum CodingKeys: String, CodingKey {
+        case title
+        case subtitle
+        case toggleId
+        case toggleLabel
+        case toggleOn
+        case statusText
+        case isError
+        case progress
+        case statusAction
+        case leftPane
+        case rightPane
+        case actions
+    }
+
     public init(
         title: String,
+        subtitle: String = "",
         toggleId: String = "plain_mode",
         toggleLabel: String = "Plain text",
         toggleOn: Bool = false,
         statusText: String = "",
         isError: Bool = false,
+        progress: TkyPanelProgress? = nil,
+        statusAction: TkyActionButtonSpec? = nil,
         leftPane: TkyPaneSnapshot,
         rightPane: TkyPaneSnapshot,
         actions: [TkyActionButtonSpec] = []
     ) {
         self.title = title
+        self.subtitle = subtitle
         self.toggleId = toggleId
         self.toggleLabel = toggleLabel
         self.toggleOn = toggleOn
         self.statusText = statusText
         self.isError = isError
+        self.progress = progress
+        self.statusAction = statusAction
         self.leftPane = leftPane
         self.rightPane = rightPane
         self.actions = actions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.subtitle = try c.decodeIfPresent(String.self, forKey: .subtitle) ?? ""
+        self.toggleId = try c.decode(String.self, forKey: .toggleId)
+        self.toggleLabel = try c.decode(String.self, forKey: .toggleLabel)
+        self.toggleOn = try c.decode(Bool.self, forKey: .toggleOn)
+        self.statusText = try c.decode(String.self, forKey: .statusText)
+        self.isError = try c.decode(Bool.self, forKey: .isError)
+        self.progress = try c.decodeIfPresent(TkyPanelProgress.self, forKey: .progress)
+        self.statusAction = try c.decodeIfPresent(TkyActionButtonSpec.self, forKey: .statusAction)
+        self.leftPane = try c.decode(TkyPaneSnapshot.self, forKey: .leftPane)
+        self.rightPane = try c.decode(TkyPaneSnapshot.self, forKey: .rightPane)
+        self.actions = try c.decodeIfPresent([TkyActionButtonSpec].self, forKey: .actions) ?? []
     }
 
     public static func fromJsonString(_ json: String) throws -> TkyDesktopPanelSnapshot {
@@ -2193,9 +2282,13 @@ public enum TkyMarkdownAttributedRenderer {
 @MainActor
 public final class TkyInteractivePanelView: NSView {
     public let titleLabel = NSTextField(labelWithString: "")
+    public let subtitleLabel = NSTextField(labelWithString: "")
     public let toggleLabel = NSTextField(labelWithString: "Plain text")
     public let modeSwitch = NSSwitch()
     public let statusLabel = NSTextField(labelWithString: "")
+    public let progressIndicator = NSProgressIndicator()
+    public let progressDetailLabel = NSTextField(labelWithString: "")
+    public let statusActionButton = NSButton(title: "", target: nil, action: nil)
 
     public let leftPaneTitle = NSTextField(labelWithString: "Source")
     public let leftCopyButton = NSButton(title: "Copy", target: nil, action: nil)
@@ -2213,8 +2306,10 @@ public final class TkyInteractivePanelView: NSView {
     public var onEvent: ((TkyDesktopEvent) -> Void)?
 
     private var currentToggleId: String = "plain_mode"
+    private var statusActionId: String = ""
     private var leftCopyId: String = ""
     private var rightCopyId: String = ""
+    private var actionOrder: [String] = []
     private var buttonIdsByObject: [ObjectIdentifier: String] = [:]
 
     public override init(frame frameRect: NSRect) {
@@ -2250,11 +2345,39 @@ public final class TkyInteractivePanelView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
 
         titleLabel.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        subtitleLabel.font = NSFont.systemFont(ofSize: 11)
+        subtitleLabel.textColor = .secondaryLabelColor
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.isHidden = true
+
         toggleLabel.font = NSFont.systemFont(ofSize: 12)
         toggleLabel.textColor = .secondaryLabelColor
-        statusLabel.font = NSFont.systemFont(ofSize: 12)
+        statusLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        progressIndicator.style = .bar
+        progressIndicator.controlSize = .small
+        progressIndicator.minValue = 0.0
+        progressIndicator.maxValue = 1000.0
+        progressIndicator.isDisplayedWhenStopped = false
+        progressIndicator.isHidden = true
+        progressIndicator.translatesAutoresizingMaskIntoConstraints = false
+
+        progressDetailLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        progressDetailLabel.textColor = .secondaryLabelColor
+        progressDetailLabel.lineBreakMode = .byTruncatingTail
+        progressDetailLabel.isHidden = true
+        progressDetailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        statusActionButton.target = self
+        statusActionButton.action = #selector(handleButtonAction(_:))
+        statusActionButton.controlSize = .small
+        statusActionButton.isHidden = true
+        statusActionButton.isEnabled = false
+        statusActionButton.setContentHuggingPriority(.required, for: .horizontal)
+        statusActionButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         modeSwitch.target = self
         modeSwitch.action = #selector(handleSwitchChanged(_:))
@@ -2273,6 +2396,19 @@ public final class TkyInteractivePanelView: NSView {
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
         headerRow.spacing = 8
+
+        let statusInfoStack = NSStackView(views: [statusLabel, progressIndicator, progressDetailLabel])
+        statusInfoStack.orientation = .vertical
+        statusInfoStack.alignment = .leading
+        statusInfoStack.spacing = 3
+        statusInfoStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        statusInfoStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let statusRow = NSStackView(views: [statusInfoStack, statusActionButton])
+        statusRow.orientation = .horizontal
+        statusRow.alignment = .centerY
+        statusRow.distribution = .fill
+        statusRow.spacing = 10
 
         let leftHeaderSpacer = NSView()
         leftHeaderSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -2311,7 +2447,7 @@ public final class TkyInteractivePanelView: NSView {
         footerRow.orientation = .horizontal
         footerRow.alignment = .centerY
 
-        let rootStack = NSStackView(views: [headerRow, statusLabel, panesRow, footerRow])
+        let rootStack = NSStackView(views: [headerRow, subtitleLabel, statusRow, panesRow, footerRow])
         rootStack.orientation = .vertical
         rootStack.alignment = .leading
         rootStack.spacing = 8
@@ -2324,7 +2460,9 @@ public final class TkyInteractivePanelView: NSView {
             rootStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             rootStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             headerRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
-            statusLabel.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            subtitleLabel.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            statusRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            progressIndicator.widthAnchor.constraint(equalTo: statusInfoStack.widthAnchor),
             panesRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             panesRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
             leftHeader.widthAnchor.constraint(equalTo: leftCol.widthAnchor),
@@ -2338,13 +2476,53 @@ public final class TkyInteractivePanelView: NSView {
     public func applySnapshot(_ snapshot: TkyDesktopPanelSnapshot) {
         currentSnapshot = snapshot
         titleLabel.stringValue = snapshot.title
+        subtitleLabel.stringValue = snapshot.subtitle
+        subtitleLabel.isHidden = snapshot.subtitle.isEmpty
         currentToggleId = snapshot.toggleId
         toggleLabel.stringValue = snapshot.toggleLabel
         modeSwitch.state = snapshot.toggleOn ? .on : .off
         statusLabel.stringValue = snapshot.statusText
         statusLabel.textColor = snapshot.isError ? .systemRed : .secondaryLabelColor
 
+        if let prog = snapshot.progress {
+            progressIndicator.isHidden = false
+            if let pm = prog.permille {
+                let clamped = Double(min(1000, max(0, pm)))
+                if progressIndicator.isIndeterminate {
+                    progressIndicator.stopAnimation(nil)
+                    progressIndicator.isIndeterminate = false
+                }
+                progressIndicator.doubleValue = clamped
+            } else {
+                if !progressIndicator.isIndeterminate {
+                    progressIndicator.isIndeterminate = true
+                }
+                progressIndicator.startAnimation(nil)
+            }
+            progressDetailLabel.stringValue = prog.detail
+            progressDetailLabel.isHidden = prog.detail.isEmpty
+        } else {
+            progressIndicator.stopAnimation(nil)
+            progressIndicator.isHidden = true
+            progressDetailLabel.stringValue = ""
+            progressDetailLabel.isHidden = true
+        }
+
         buttonIdsByObject.removeAll()
+        if let act = snapshot.statusAction, !act.id.isEmpty {
+            statusActionId = act.id
+            statusActionButton.title = act.title
+            statusActionButton.isEnabled = act.isEnabled
+            statusActionButton.keyEquivalent = act.isPrimary ? "\r" : ""
+            statusActionButton.isHidden = false
+            buttonIdsByObject[ObjectIdentifier(statusActionButton)] = act.id
+        } else {
+            statusActionId = ""
+            statusActionButton.isHidden = true
+            statusActionButton.isEnabled = false
+            statusActionButton.keyEquivalent = ""
+        }
+
         leftPaneTitle.stringValue = snapshot.leftPane.title
         leftCopyButton.title = snapshot.leftPane.copyButtonTitle
         leftCopyButton.isHidden = snapshot.leftPane.copyButtonId.isEmpty
@@ -2363,20 +2541,31 @@ public final class TkyInteractivePanelView: NSView {
         }
         Self.applyPaneContent(snapshot.rightPane, to: rightTextView)
 
-        for arranged in actionsStack.arrangedSubviews {
-            actionsStack.removeArrangedSubview(arranged)
-            arranged.removeFromSuperview()
-        }
-        actionButtons.removeAll()
-        for spec in snapshot.actions {
-            let btn = NSButton(title: spec.title, target: self, action: #selector(handleButtonAction(_:)))
-            btn.isEnabled = spec.isEnabled
-            if spec.isPrimary {
-                btn.keyEquivalent = "\r"
+        let nextIds = snapshot.actions.map { $0.id }
+        if nextIds == actionOrder {
+            for spec in snapshot.actions {
+                if let btn = actionButtons[spec.id] {
+                    btn.title = spec.title
+                    btn.isEnabled = spec.isEnabled
+                    btn.keyEquivalent = spec.isPrimary ? "\r" : ""
+                    buttonIdsByObject[ObjectIdentifier(btn)] = spec.id
+                }
             }
-            actionsStack.addArrangedSubview(btn)
-            actionButtons[spec.id] = btn
-            buttonIdsByObject[ObjectIdentifier(btn)] = spec.id
+        } else {
+            for arranged in actionsStack.arrangedSubviews {
+                actionsStack.removeArrangedSubview(arranged)
+                arranged.removeFromSuperview()
+            }
+            actionButtons.removeAll()
+            actionOrder = nextIds
+            for spec in snapshot.actions {
+                let btn = NSButton(title: spec.title, target: self, action: #selector(handleButtonAction(_:)))
+                btn.isEnabled = spec.isEnabled
+                btn.keyEquivalent = spec.isPrimary ? "\r" : ""
+                actionsStack.addArrangedSubview(btn)
+                actionButtons[spec.id] = btn
+                buttonIdsByObject[ObjectIdentifier(btn)] = spec.id
+            }
         }
     }
 
@@ -2413,6 +2602,13 @@ public final class TkyInteractivePanelView: NSView {
 
     @discardableResult
     public func simulateButtonClick(id: String) -> Bool {
+        if id == statusActionId && !statusActionId.isEmpty {
+            guard statusActionButton.isEnabled && !statusActionButton.isHidden else {
+                return false
+            }
+            onEvent?(.buttonClicked(id: id))
+            return true
+        }
         if id == leftCopyId && !leftCopyId.isEmpty {
             onEvent?(.buttonClicked(id: id))
             return true
@@ -2519,19 +2715,63 @@ public final class TkyLiveAppKitController: NSObject, NSApplicationDelegate, NSW
         }
     }
 
+    private func applyActiveSpaceBehavior(to win: NSWindow, enabled: Bool) {
+        if enabled {
+            // Full assignment guarantees no AppKit NSInvalidArgumentException from
+            // combining .canJoinAllSpaces with .moveToActiveSpace and clears any
+            // leftover .fullScreenPrimary / .fullScreenNone flags.
+            win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        } else {
+            win.collectionBehavior = []
+        }
+    }
+
+    private func activateApplication() {
+        // On macOS 14+, cooperative NSApp.activate() can be ignored when triggered
+        // from a global hotkey while another app owns foreground focus or another
+        // Space is active. Use NSApp.activate(ignoringOtherApps: true) so
+        // hotkey-driven reveals reliably foreground the panel across apps/Spaces
+        // with zero Swift 5/6 deprecation warnings.
+        NSApp?.activate(ignoringOtherApps: true)
+    }
+
     public func configureWindow(_ config: TkyDesktopWindowConfig) {
         self.windowConfig = config
-        let win = window ?? NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: max(1, config.width), height: max(1, config.height)),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
+        if let existing = window, (existing is NSPanel) != config.moveToActiveSpace {
+            existing.delegate = nil
+            existing.orderOut(nil)
+            existing.contentView = nil
+            window = nil
+            isWindowVisible = false
+        }
+        let win: NSWindow
+        if let existing = window {
+            win = existing
+        } else if config.moveToActiveSpace {
+            let panel = NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: max(1, config.width), height: max(1, config.height)),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            panel.hidesOnDeactivate = false
+            panel.isFloatingPanel = false
+            panel.becomesKeyOnlyIfNeeded = false
+            win = panel
+        } else {
+            win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: max(1, config.width), height: max(1, config.height)),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+        }
         win.title = config.title
         win.minSize = NSSize(width: max(0, config.minWidth), height: max(0, config.minHeight))
         win.isReleasedWhenClosed = false
         win.delegate = self
         win.contentView = panelView
+        applyActiveSpaceBehavior(to: win, enabled: config.moveToActiveSpace)
         if let bounds = config.bounds {
             win.setFrame(NSRect(x: bounds.x, y: bounds.y, width: max(1, bounds.width), height: max(1, bounds.height)), display: false)
         } else {
@@ -2553,8 +2793,19 @@ public final class TkyLiveAppKitController: NSObject, NSApplicationDelegate, NSW
 
     public func revealAndFocusWindow() {
         guard let win = window else { return }
+        if windowConfig.moveToActiveSpace {
+            applyActiveSpaceBehavior(to: win, enabled: true)
+            if !win.isOnActiveSpace {
+                // Detach from any previous Space before activating or ordering front so
+                // macOS never jumps back to an older Space when re-invoked on another Space.
+                win.orderOut(nil)
+            }
+        }
+        if win.isMiniaturized {
+            win.deminiaturize(nil)
+        }
+        activateApplication()
         win.makeKeyAndOrderFront(nil)
-        NSApp?.activate(ignoringOtherApps: true)
         isWindowVisible = true
         eventPump.enqueue(.windowFocused)
     }

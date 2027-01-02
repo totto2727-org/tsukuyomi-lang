@@ -105,6 +105,9 @@ fn remove_stream_slot(handle: i64) -> Option<Arc<StreamSlot>> {
 }
 
 async fn wait_slot_cancel(slot: &StreamSlot) {
+    if slot.is_cancelled() {
+        return;
+    }
     let mut local_rx = slot.cancel_tx.subscribe();
     tokio::select! {
         biased;
@@ -309,7 +312,7 @@ fn finish_stream(handle: i64, abort: bool) -> i64 {
     if abort {
         slot.aborted.store(true, Ordering::Release);
     }
-    let _ = slot.cancel_tx.send(true);
+    slot.cancel_tx.send_replace(true);
     if let Ok(mut g) = slot.state.try_lock() {
         g.take();
     }

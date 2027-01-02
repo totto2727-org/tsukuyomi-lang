@@ -44,7 +44,17 @@ int32_t tky_tls_server_respond_bin(
 /* Cooperative cancellation handles for streaming HTTP and file downloads. */
 int64_t tky_tls_cancel_new(void);
 int64_t tky_tls_cancel_trigger(int64_t cancel_handle);
+int64_t tky_tls_cancel_is_cancelled(int64_t cancel_handle);
 int64_t tky_tls_cancel_free(int64_t cancel_handle);
+
+/* Live progress tracking handles for resumable HTTP/HTTPS file downloads. */
+int64_t tky_tls_progress_new(void);
+int32_t tky_tls_progress_read_bin(
+    int64_t progress_handle,
+    const uint8_t** out_ptr,
+    size_t* out_len
+);
+int64_t tky_tls_progress_free(int64_t progress_handle);
 
 /* Streaming HTTP response handles (zero full-body RAM buffering). */
 int32_t tky_tls_stream_open_bin(

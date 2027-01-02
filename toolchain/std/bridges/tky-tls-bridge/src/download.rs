@@ -1,7 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use http::{HeaderValue, Method, header};
@@ -42,6 +44,7 @@ pub struct DownloadRequest {
     pub resume: bool,
     pub accept_encoding_identity: bool,
     pub cancel_handle: i64,
+    pub progress_handle: i64,
     pub allow_http2: bool,
     pub ca_cert_pem: Option<String>,
     pub ssl_cert_file: Option<String>,
@@ -68,6 +71,138 @@ pub struct RawDownloadResponse {
     pub total_file_bytes: u64,
     pub content_range_total: Option<u64>,
     pub headers: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawDownloadProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub resumed_from_bytes: u64,
+    pub done: bool,
+}
+
+pub(crate) struct DownloadProgress {
+    downloaded_bytes: AtomicU64,
+    total_bytes: AtomicI64,
+    resumed_from_bytes: AtomicU64,
+    done: AtomicBool,
+}
+
+impl DownloadProgress {
+    fn new() -> Self {
+        Self {
+            downloaded_bytes: AtomicU64::new(0),
+            total_bytes: AtomicI64::new(-1),
+            resumed_from_bytes: AtomicU64::new(0),
+            done: AtomicBool::new(false),
+        }
+    }
+
+    fn set_started(&self, resumed_from: u64, total: Option<u64>) {
+        self.resumed_from_bytes
+            .store(resumed_from, Ordering::Release);
+        self.downloaded_bytes.store(resumed_from, Ordering::Release);
+        let encoded_total = total.and_then(|v| i64::try_from(v).ok()).unwrap_or(-1);
+        self.total_bytes.store(encoded_total, Ordering::Release);
+    }
+
+    fn set_downloaded(&self, total_downloaded: u64) {
+        self.downloaded_bytes
+            .store(total_downloaded, Ordering::Release);
+    }
+
+    fn mark_done(&self) {
+        self.done.store(true, Ordering::Release);
+    }
+
+    fn snapshot(&self) -> RawDownloadProgress {
+        let done = self.done.load(Ordering::Acquire);
+        let downloaded_bytes = self.downloaded_bytes.load(Ordering::Acquire);
+        let resumed_from_bytes = self.resumed_from_bytes.load(Ordering::Acquire);
+        let raw_total = self.total_bytes.load(Ordering::Acquire);
+        let total_bytes = if raw_total >= 0 {
+            Some(raw_total as u64)
+        } else {
+            None
+        };
+        RawDownloadProgress {
+            downloaded_bytes,
+            total_bytes,
+            resumed_from_bytes,
+            done,
+        }
+    }
+}
+
+struct ProgressDoneGuard(Option<Arc<DownloadProgress>>);
+
+impl Drop for ProgressDoneGuard {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            p.mark_done();
+        }
+    }
+}
+
+static NEXT_PROGRESS_ID: AtomicI64 = AtomicI64::new(1);
+static PROGRESS_REGISTRY: OnceLock<RwLock<HashMap<i64, Arc<DownloadProgress>>>> = OnceLock::new();
+
+fn progress_registry() -> &'static RwLock<HashMap<i64, Arc<DownloadProgress>>> {
+    PROGRESS_REGISTRY.get_or_init(RwLock::default)
+}
+
+pub fn progress_new() -> i64 {
+    let id = NEXT_PROGRESS_ID.fetch_add(1, Ordering::Relaxed);
+    let progress = Arc::new(DownloadProgress::new());
+    if let Ok(mut reg) = progress_registry().write() {
+        reg.insert(id, progress);
+        id
+    } else {
+        0
+    }
+}
+
+pub fn progress_free(id: i64) -> i64 {
+    if id <= 0 {
+        return 0;
+    }
+    if let Ok(mut reg) = progress_registry().write()
+        && let Some(progress) = reg.remove(&id)
+    {
+        progress.mark_done();
+    }
+    0
+}
+
+pub(crate) fn progress_lookup(id: i64) -> Result<Option<Arc<DownloadProgress>>, BridgeError> {
+    if id == 0 {
+        return Ok(None);
+    }
+    if id < 0 {
+        return Err(err(
+            ErrorKind::InvalidInput,
+            "invalid negative progress handle",
+        ));
+    }
+    let reg = progress_registry()
+        .read()
+        .map_err(|_| err(ErrorKind::ConnectionFailed, "progress registry lock poisoned"))?;
+    reg.get(&id)
+        .cloned()
+        .map(Some)
+        .ok_or_else(|| err(ErrorKind::InvalidInput, format!("unknown progress handle {id}")))
+}
+
+pub fn progress_read_raw(id: i64) -> Result<RawDownloadProgress, BridgeError> {
+    match progress_lookup(id)? {
+        Some(p) => Ok(p.snapshot()),
+        None => Ok(RawDownloadProgress {
+            downloaded_bytes: 0,
+            total_bytes: None,
+            resumed_from_bytes: 0,
+            done: false,
+        }),
+    }
 }
 
 /// Parses an RFC 9110 `Content-Range` bytes header into `(start_offset, total_length)`.
@@ -247,8 +382,14 @@ pub fn execute_download_raw(req: DownloadRequest) -> Result<RawDownloadResponse,
     let url = validate_url_with_policy(&req.url, req.https_only)?;
     let mut headers = validate_header_map(&req.headers)?;
     let cancel = cancel_lookup(req.cancel_handle)?;
+    let progress = progress_lookup(req.progress_handle)?;
+    let _progress_guard = ProgressDoneGuard(progress.clone());
     let dest = Path::new(&req.dest_path);
     let (existed, existing_size) = inspect_dest(dest, req.resume)?;
+    if let Some(p) = &progress {
+        let initial_bytes = if req.resume { existing_size } else { 0 };
+        p.set_started(initial_bytes, None);
+    }
 
     if req.accept_encoding_identity {
         headers.insert(
@@ -320,6 +461,9 @@ pub fn execute_download_raw(req: DownloadRequest) -> Result<RawDownloadResponse,
         let content_range_total = parsed_range.and_then(|(_, total)| total);
 
         if status == 416 {
+            if let Some(p) = &progress {
+                p.set_started(existing_size, content_range_total);
+            }
             return Ok(RawDownloadResponse {
                 outcome: DownloadOutcome::RangeNotSatisfiable,
                 status,
@@ -385,6 +529,11 @@ pub fn execute_download_raw(req: DownloadRequest) -> Result<RawDownloadResponse,
         };
 
         let expected_len = resp.content_length();
+        let known_total = content_range_total
+            .or_else(|| expected_len.map(|len| resumed_from.saturating_add(len)));
+        if let Some(p) = &progress {
+            p.set_started(resumed_from, known_total);
+        }
         let mut bytes_written: u64 = 0;
 
         loop {
@@ -422,6 +571,9 @@ pub fn execute_download_raw(req: DownloadRequest) -> Result<RawDownloadResponse,
                         )
                     })?;
                     bytes_written = next_written;
+                    if let Some(p) = &progress {
+                        p.set_downloaded(next_total);
+                    }
                 }
                 Ok(None) => break,
                 Err(e) => {
