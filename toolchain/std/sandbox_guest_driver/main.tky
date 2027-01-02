@@ -1,5 +1,5 @@
--- Self-contained Sandbox guest driver CLI entrypoint (MODE JSON -> single JSON line).
--- Kept self-contained (no std/sandbox import) so it builds independently.
+-- Sandbox guest driver CLI entrypoint (MODE JSON -> single JSON line).
+-- Uses std/json for JSON parsing and string escaping (no std/sandbox import).
 
 foreign c "tky_guest_lstat_entry" fn guestLstatEntry : String -> String with { Ffi, Fs }
 foreign c "tky_guest_pty_start" fn guestPtyStart : String -> String with { Ffi, Fs, Io, Proc }
@@ -8,297 +8,89 @@ foreign c "tky_guest_pty_request" fn guestPtyRequest : String -> String with { F
 foreign c "tky_guest_self_exe" fn guestSelfExe : Unit -> String with { Ffi, Fs }
 foreign c "tky_guest_exit" fn guestExit : Int -> Unit with { Ffi, Proc }
 
-record StrParse {
-  ok : Bool,
-  pos : Int,
-  val : String,
-  err : String
-}
-
 record PathsParse {
   ok : Bool,
   paths : MutableArray String,
   err : String
 }
 
-fn okStr : Int -> String -> StrParse
-fn okStr pos val = StrParse { ok = true, pos = pos, val = val, err = "" }
-
-fn errStr : String -> StrParse
-fn errStr msg = StrParse { ok = false, pos = 0, val = "", err = msg }
-
-fn isWs : Int -> Bool
-fn isWs c = c == 32 || c == 9 || c == 10 || c == 13
-
-fn findNonWs : String -> Int -> Int -> Int
-fn findNonWs s lo hi =
-  if lo < 0 || lo >= hi || lo >= @str.len s then
-    -1
-  else if hi - lo == 1 then
-    if isWs (@str.at s lo) then -1 else lo
+fn hasUnescapedControlInString : String -> Int -> Int -> Bool -> Bool
+fn hasUnescapedControlInString s i n inStr =
+  if i < 0 || i >= n || i >= @str.len s then false
   else
-    let mid = lo + (hi - lo) / 2
-    let left = findNonWs s lo mid
-    if left >= 0 then left else findNonWs s mid hi
+    let b = @str.at s i
+    if inStr then
+      if b == 92 then hasUnescapedControlInString s (i + 2) n true
+      else if b == 34 then hasUnescapedControlInString s (i + 1) n false
+      else if b < 32 then true
+      else hasUnescapedControlInString s (i + 1) n true
+    else if b == 34 then hasUnescapedControlInString s (i + 1) n true
+    else hasUnescapedControlInString s (i + 1) n false
 
-fn skipWs : String -> Int -> Int -> Int
-fn skipWs s pos n =
-  let idx = findNonWs s pos n
-  if idx < 0 then n else idx
-
-fn isSpecialJsonChar : Int -> Bool
-fn isSpecialJsonChar c = c == 34 || c == 92 || c < 32
-
-fn findFirstSpecial : String -> Int -> Int -> Int
-fn findFirstSpecial s lo hi =
-  if lo < 0 || lo >= hi || lo >= @str.len s then
-    -1
-  else if hi - lo == 1 then
-    if isSpecialJsonChar (@str.at s lo) then lo else -1
+fn findUnknownKey : Array String -> Int -> Int -> Option String
+fn findUnknownKey keys i n =
+  if i < 0 || i >= n || i >= @array.len keys then None
   else
-    let mid = lo + (hi - lo) / 2
-    let left = findFirstSpecial s lo mid
-    if left >= 0 then left else findFirstSpecial s mid hi
+    let k = @array.at keys i
+    if k != "paths" then Some k
+    else findUnknownKey keys (i + 1) n
 
-fn hexDigit : Int -> Int
-fn hexDigit c =
-  if c >= 48 && c <= 57 then c - 48
-  else if c >= 65 && c <= 70 then c - 55
-  else if c >= 97 && c <= 102 then c - 87
-  else -1
-
-fn parseHex4 : String -> Int -> Int -> Int
-fn parseHex4 s pos n =
-  if pos < 0 || pos > n - 4 || pos > @str.len s - 4 then
-    -1
+fn collectPathsFromJson : Array @json.JsonValue -> Int -> Int -> String -> MutableArray String -> (Bool, String) with { Mut }
+fn collectPathsFromJson items i n nul out =
+  if i < 0 || i >= n || i >= @array.len items then
+    (true, "")
   else
-    let d0 = hexDigit (@str.at s pos)
-    let d1 = hexDigit (@str.at s (pos + 1))
-    let d2 = hexDigit (@str.at s (pos + 2))
-    let d3 = hexDigit (@str.at s (pos + 3))
-    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 then
-      -1
-    else
-      d0 * 4096 + d1 * 256 + d2 * 16 + d3
-
-fn pushUtf8 : MutableBuffer -> Int -> Unit with { Mut }
-fn pushUtf8 b cp =
-  if cp <= 127 then
-    @mutableBuffer.pushByte b cp
-  else if cp <= 2047 then
-    let _ = @mutableBuffer.pushByte b (192 + cp / 64)
-    @mutableBuffer.pushByte b (128 + cp % 64)
-  else if cp <= 65535 then
-    let _ = @mutableBuffer.pushByte b (224 + cp / 4096)
-    let _ = @mutableBuffer.pushByte b (128 + (cp / 64) % 64)
-    @mutableBuffer.pushByte b (128 + cp % 64)
-  else
-    let _ = @mutableBuffer.pushByte b (240 + cp / 262144)
-    let _ = @mutableBuffer.pushByte b (128 + (cp / 4096) % 64)
-    let _ = @mutableBuffer.pushByte b (128 + (cp / 64) % 64)
-    @mutableBuffer.pushByte b (128 + cp % 64)
-
-fn parseJsonStrLoop : String -> Int -> Int -> MutableBuffer -> StrParse with { Mut }
-fn parseJsonStrLoop s pos n buf =
-  let sp = findFirstSpecial s pos n
-  if pos < 0 || sp < 0 || sp >= @str.len s then
-    errStr "unterminated JSON string"
-  else
-    let _ = if sp > pos then @mutableBuffer.pushStr buf (@str.sliceAt s pos sp) else ()
-    let c = @str.at s sp
-    if c == 34 then
-      okStr (sp + 1) (@mutableBuffer.toString buf)
-    else if c < 32 then
-      errStr "unescaped control character in JSON string"
-    else
-      let escPos = sp + 1
-      if escPos < 0 || escPos >= n || escPos >= @str.len s then
-        errStr "unterminated escape in JSON string"
-      else
-        let e = @str.at s escPos
-        if e == 34 then
-          let _ = @mutableBuffer.pushByte buf 34
-          parseJsonStrLoop s (escPos + 1) n buf
-        else if e == 92 then
-          let _ = @mutableBuffer.pushByte buf 92
-          parseJsonStrLoop s (escPos + 1) n buf
-        else if e == 47 then
-          let _ = @mutableBuffer.pushByte buf 47
-          parseJsonStrLoop s (escPos + 1) n buf
-        else if e == 98 then
-          let _ = @mutableBuffer.pushByte buf 8
-          parseJsonStrLoop s (escPos + 1) n buf
-        else if e == 102 then
-          let _ = @mutableBuffer.pushByte buf 12
-          parseJsonStrLoop s (escPos + 1) n buf
-        else if e == 110 then
-          let _ = @mutableBuffer.pushByte buf 10
-          parseJsonStrLoop s (escPos + 1) n buf
-        else if e == 114 then
-          let _ = @mutableBuffer.pushByte buf 13
-          parseJsonStrLoop s (escPos + 1) n buf
-        else if e == 116 then
-          let _ = @mutableBuffer.pushByte buf 9
-          parseJsonStrLoop s (escPos + 1) n buf
-        else if e == 117 then
-          let u1 = parseHex4 s (escPos + 1) n
-          if u1 < 0 then
-            errStr "invalid unicode escape in JSON string"
-          else if u1 == 0 then
-            errStr "NUL byte is not allowed in snapshot path"
-          else if u1 >= 55296 && u1 <= 56319 then
-            let nextEsc = escPos + 5
-            if nextEsc + 6 <= n && @str.byteAtOr s nextEsc (-1) == 92 && @str.byteAtOr s (nextEsc + 1) (-1) == 117 then
-              let u2 = parseHex4 s (nextEsc + 2) n
-              if u2 >= 56320 && u2 <= 57343 then
-                let cp = 65536 + (u1 - 55296) * 1024 + (u2 - 56320)
-                let _ = pushUtf8 buf cp
-                parseJsonStrLoop s (nextEsc + 6) n buf
-              else
-                errStr "invalid low surrogate in JSON string"
-            else
-              errStr "unpaired high surrogate in JSON string"
-          else if u1 >= 56320 && u1 <= 57343 then
-            errStr "unpaired low surrogate in JSON string"
-          else
-            let _ = pushUtf8 buf u1
-            parseJsonStrLoop s (escPos + 5) n buf
+    match @array.at items i with
+      | @json.JString path ->
+        if @str.len path == 0 then
+          (false, "snapshot path must not be empty")
+        else if @str.contains path nul then
+          (false, "NUL byte is not allowed in snapshot path")
         else
-          errStr "invalid escape sequence in JSON string"
-
-fn parseJsonStr : String -> Int -> Int -> StrParse
-fn parseJsonStr s pos n =
-  if pos >= n || @str.byteAtOr s pos (-1) != 34 then
-    errStr "expected JSON string"
-  else
-    @mut.withLocalMut (\() -> parseJsonStrLoop s (pos + 1) n (@mutableBuffer.new ()))
-
-fn parsePathsItems : String -> Int -> Int -> MutableArray String -> (Bool, Int, String) with { Mut }
-fn parsePathsItems s pos n out =
-  let p = skipWs s pos n
-  if p >= n then
-    (false, p, "unterminated paths array")
-  else if @str.byteAtOr s p (-1) != 34 then
-    (false, p, "expected string in paths array")
-  else
-    let sr = parseJsonStr s p n
-    if not sr.ok then
-      (false, p, sr.err)
-    else if @str.len sr.val == 0 then
-      (false, sr.pos, "snapshot path must not be empty")
-    else
-      let _ = @mutableArray.push out sr.val
-      let p2 = skipWs s sr.pos n
-      if p2 >= n then
-        (false, p2, "unterminated paths array")
-      else
-        let sep = @str.byteAtOr s p2 (-1)
-        if sep == 44 then
-          parsePathsItems s (p2 + 1) n out
-        else if sep == 93 then
-          (true, p2 + 1, "")
-        else
-          (false, p2, "expected ',' or ']' in paths array")
-
-fn parsePathsArray : String -> Int -> Int -> (Bool, Int, MutableArray String, String) with { Mut }
-fn parsePathsArray s pos n =
-  let out = @mutableArray.new ()
-  if pos >= n || @str.byteAtOr s pos (-1) != 91 then
-    (false, pos, out, "expected '[' for paths")
-  else
-    let p = skipWs s (pos + 1) n
-    if p >= n then
-      (false, p, out, "unterminated paths array")
-    else if @str.byteAtOr s p (-1) == 93 then
-      (true, p + 1, out, "")
-    else
-      let res = parsePathsItems s p n out
-      match res with
-        | (ok, endPos, msg) -> (ok, endPos, out, msg)
+          let _ = @mutableArray.push out path
+          collectPathsFromJson items (i + 1) n nul out
+      | _ ->
+        (false, "expected string in paths array")
 
 fn parseSnapshotRequest : String -> PathsParse with { Mut }
 fn parseSnapshotRequest s =
-  let n = @str.len s
-  let p0 = skipWs s 0 n
-  if p0 >= n || @str.byteAtOr s p0 (-1) != 123 then
-    PathsParse { ok = false, paths = @mutableArray.new (), err = "expected JSON object for snapshot request" }
+  if hasUnescapedControlInString s 0 (@str.len s) false then
+    PathsParse { ok = false, paths = @mutableArray.new (), err = "unescaped control character in JSON string" }
   else
-    let p1 = skipWs s (p0 + 1) n
-    let kr = parseJsonStr s p1 n
-    if not kr.ok then
-      PathsParse { ok = false, paths = @mutableArray.new (), err = kr.err }
-    else if kr.val != "paths" then
-      PathsParse { ok = false, paths = @mutableArray.new (), err = "unknown snapshot request field: " ++ kr.val }
-    else
-      let p2 = skipWs s kr.pos n
-      if p2 >= n || @str.byteAtOr s p2 (-1) != 58 then
-        PathsParse { ok = false, paths = @mutableArray.new (), err = "expected ':' after paths" }
-      else
-        let p3 = skipWs s (p2 + 1) n
-        let arrRes = parsePathsArray s p3 n
-        match arrRes with
-          | (ok, afterArr, paths, msg) ->
-            if not ok then
-              PathsParse { ok = false, paths = @mutableArray.new (), err = msg }
-            else
-              let p4 = skipWs s afterArr n
-              if p4 >= n || @str.byteAtOr s p4 (-1) != 125 then
-                PathsParse { ok = false, paths = @mutableArray.new (), err = "expected '}' after paths array" }
-              else
-                let p5 = skipWs s (p4 + 1) n
-                if p5 != n then
-                  PathsParse { ok = false, paths = @mutableArray.new (), err = "unexpected trailing data in snapshot request" }
-                else
-                  PathsParse { ok = true, paths = paths, err = "" }
-
-fn firstDiffByte : String -> String -> Int -> Int -> Int
-fn firstDiffByte a b lo hi =
-  if lo < 0 || lo >= hi || lo >= @str.len a || lo >= @str.len b then
-    -1
-  else if hi - lo == 1 then
-    if @str.at a lo == @str.at b lo then -1 else lo
-  else
-    let mid = lo + (hi - lo) / 2
-    let left = firstDiffByte a b lo mid
-    if left >= 0 then left else firstDiffByte a b mid hi
-
-fn hexChar : Int -> Int
-fn hexChar v =
-  if v < 10 then 48 + v else 87 + v
-
-fn pushEscapedByte : MutableBuffer -> Int -> Unit with { Mut }
-fn pushEscapedByte b c =
-  if c == 34 then @mutableBuffer.pushStr b "\\\""
-  else if c == 92 then @mutableBuffer.pushStr b "\\\\"
-  else if c == 8 then @mutableBuffer.pushStr b "\\b"
-  else if c == 12 then @mutableBuffer.pushStr b "\\f"
-  else if c == 10 then @mutableBuffer.pushStr b "\\n"
-  else if c == 13 then @mutableBuffer.pushStr b "\\r"
-  else if c == 9 then @mutableBuffer.pushStr b "\\t"
-  else if c < 32 then
-    let _ = @mutableBuffer.pushStr b "\\u00"
-    let _ = @mutableBuffer.pushByte b (hexChar (c / 16))
-    @mutableBuffer.pushByte b (hexChar (c % 16))
-  else
-    @mutableBuffer.pushByte b c
-
-fn escapeJsonLoop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
-fn escapeJsonLoop s lo hi b =
-  if lo < 0 || lo >= hi || lo >= @str.len s then
-    ()
-  else if hi - lo == 1 then
-    pushEscapedByte b (@str.at s lo)
-  else
-    let mid = lo + (hi - lo) / 2
-    let _ = escapeJsonLoop s lo mid b
-    escapeJsonLoop s mid hi b
+    match @json.parse s with
+      | Err msg ->
+        PathsParse { ok = false, paths = @mutableArray.new (), err = msg }
+      | Ok val ->
+        match val with
+          | @json.JObject fields ->
+            let keys = @map.keys fields
+            match findUnknownKey keys 0 (@array.len keys) with
+              | Some badKey ->
+                PathsParse { ok = false, paths = @mutableArray.new (), err = "unknown snapshot request field: " ++ badKey }
+              | None ->
+                match @map.getOpt fields "paths" with
+                  | None ->
+                    PathsParse { ok = false, paths = @mutableArray.new (), err = "missing required snapshot request field: paths" }
+                  | Some pathsVal ->
+                    match pathsVal with
+                      | @json.JArray items ->
+                        let n = @array.len items
+                        let out = @mutableArray.withCapacity n
+                        let (ok, errMsg) = collectPathsFromJson items 0 n (@str.fromByte 0) out
+                        if ok then
+                          PathsParse { ok = true, paths = out, err = "" }
+                        else
+                          PathsParse { ok = false, paths = @mutableArray.new (), err = errMsg }
+                      | _ ->
+                        PathsParse { ok = false, paths = @mutableArray.new (), err = "expected array for paths" }
+          | _ ->
+            PathsParse { ok = false, paths = @mutableArray.new (), err = "expected JSON object for snapshot request" }
 
 fn jsonEscape : String -> String
 fn jsonEscape s =
-  @mut.withLocalMut (\() ->
-    let b = @mutableBuffer.new ()
-    let _ = escapeJsonLoop s 0 (@str.len s) b
-    @mutableBuffer.toString b)
+  let quoted = @json.escapeString s
+  let n = @str.len quoted
+  if n >= 2 then @str.sliceClamped quoted 1 (n - 1) else ""
 
 fn errEnvelope : String -> String
 fn errEnvelope msg =
